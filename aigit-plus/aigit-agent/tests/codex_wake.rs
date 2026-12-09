@@ -482,7 +482,7 @@ fn busy_codex_session_does_not_wake() {
     );
     assert!(fake.calls().is_empty());
 
-    // 3. Stop with active background tasks (settled: false): not idle.
+    // 3. Stop with active background tasks (WaitingBackground): not idle.
     tell_with_fake_codex(&scene, &fake, "a", &["--key", "k2", "--clear"]);
     assert_eq!(codex_stop(&scene, "a", session, Some(1)), Value::Null);
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -495,7 +495,7 @@ fn busy_codex_session_does_not_wake() {
     assert!(fake.calls().is_empty());
     assert!(scene.agent_status("a")["woken"].is_null());
 
-    // 4. Interrupt (settled: false): not idle.
+    // 4. Interrupt (Failed): not idle.
     tell_with_fake_codex(&scene, &fake, "a", &["--key", "k3", "--clear"]);
     assert_eq!(
         codex_hook(

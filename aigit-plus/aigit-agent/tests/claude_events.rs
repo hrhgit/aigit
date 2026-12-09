@@ -116,8 +116,8 @@ fn parse_stop_variants() {
         })
     );
 
-    // 2. 没有后台任务（仅有定时任务 session_crons 仍算 settled）
-    let settled = Claude
+    // 2. 没有后台任务（仅有定时任务 session_crons 仍算 Complete）
+    let complete = Claude
         .parse(
             Some("Stop"),
             &json!({
@@ -140,7 +140,7 @@ fn parse_stop_variants() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        settled.turn_end,
+        complete.turn_end,
         Some(TurnEnd {
             outcome: TurnOutcome::Normal,
             background: Some(false),

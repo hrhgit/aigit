@@ -102,8 +102,8 @@ impl LastLanded {
     }
 }
 
-/// Kernel's current landing view for one work directory's change.
-/// Shared by hook refresh (`Look`), turn-end wait, `on-event` (`aigit dirs --status`),
+/// Kernel's current landing view for one workdir's change.
+/// Shared by hook refresh (`Snapshot`), turn-end wait, `on-event` (`aigit dirs --status`),
 /// and `aigit agent status`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LandingView {
@@ -166,7 +166,7 @@ impl LandingView {
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Look {
+pub struct Snapshot {
     /// The directory's open change.
     pub change: Option<String>,
     /// This change's `opened` event sequence number when supplied by the kernel.
@@ -184,7 +184,7 @@ pub struct Look {
     /// The commit HEAD is at (`head`). Older pre-round-10 `aigit` versions omit
     /// it (`None`); the centralized compat fallback lives in `record::head_of`.
     pub head: Option<String>,
-    /// Main was brought into the directory; the main commit it was on before.
+    /// Main was caught up into the directory; the main commit it was on before.
     pub caught_up_from: Option<String>,
     /// Files in conflict with main.
     pub main_conflict: Vec<String>,
@@ -211,11 +211,11 @@ pub fn strings(value: &Value) -> Vec<String> {
         .collect()
 }
 
-impl Look {
-    pub fn from(value: &Value) -> Look {
+impl Snapshot {
+    pub fn from(value: &Value) -> Snapshot {
         let status = &value["status"];
         let open = status["change"]["state"] == "open";
-        let mut look = Look {
+        let mut snap = Snapshot {
             change: open.then(|| text(&status["change"]["id"])).flatten(),
             change_opened_seq: open
                 .then(|| status["change"]["opened_seq"].as_i64())
@@ -225,32 +225,32 @@ impl Look {
             main: text(&value["main"]),
             head: text(&value["head"]),
             caught_up_from: text(&value["caught_up_from"]),
-            ..Look::default()
+            ..Snapshot::default()
         };
-        if look.change.is_some() && status["version"].is_object() {
-            look.version = text(&status["version"]["commit"]);
-            look.version_seq = status["version"]["seq"].as_i64().unwrap_or(0);
-            look.version_tree = text(&status["version"]["tree"]);
-            look.version_base = text(&status["version"]["base"]);
+        if snap.change.is_some() && status["version"].is_object() {
+            snap.version = text(&status["version"]["commit"]);
+            snap.version_seq = status["version"]["seq"].as_i64().unwrap_or(0);
+            snap.version_tree = text(&status["version"]["tree"]);
+            snap.version_base = text(&status["version"]["base"]);
         }
         for conflict in status["conflicts"].as_array().into_iter().flatten() {
             let paths = strings(&conflict["paths"]);
             match conflict["with"].as_str() {
-                None => look.main_conflict.extend(paths),
-                Some(with) => look.peers.push(PeerConflict {
+                None => snap.main_conflict.extend(paths),
+                Some(with) => snap.peers.push(PeerConflict {
                     with: with.to_string(),
                     paths,
                     opened_seq: conflict["opened_seq"].as_i64(),
                 }),
             }
         }
-        look.main_conflict.sort();
-        look.main_conflict.dedup();
-        if look.change.is_some() {
-            look.last_entry = QueueEntry::from_value(&status["queue"]);
-            look.last_landed = LastLanded::from_value(&status["last_landed"]);
+        snap.main_conflict.sort();
+        snap.main_conflict.dedup();
+        if snap.change.is_some() {
+            snap.last_entry = QueueEntry::from_value(&status["queue"]);
+            snap.last_landed = LastLanded::from_value(&status["last_landed"]);
         }
-        look
+        snap
     }
 
     pub fn landing_view(&self) -> LandingView {

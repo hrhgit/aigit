@@ -3,9 +3,11 @@
 //! Code shaped hook payloads.
 #![allow(dead_code, unused_imports)]
 
+mod helpers;
 mod subagent;
 pub mod wake;
 pub use aigit_plugin_kit::testing::{expensive, test_path, wait_center_idle, write_exec};
+pub use helpers::*;
 pub use subagent::Sub;
 
 use serde_json::{Value, json};

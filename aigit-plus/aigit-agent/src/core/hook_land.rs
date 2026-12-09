@@ -2,8 +2,8 @@
 //! clean-commit landing, and unified landing message resolution (#97).
 //!
 //! Only two boundaries trigger landing:
-//! 1. Turn end (`turn.rs`): `settled == Some(true)`, or `settled == None` when
-//!    the current version matches `checked_version`.
+//! 1. Turn end (`turn.rs`): `TurnDisposition::Complete`, or `TurnDisposition::Unverified`
+//!    when the current version matches `checked_version`.
 //! 2. Clean agent commit (`AfterTool`): HEAD moved from this agent's previous
 //!    admitted hook with a non-catch-up local commit and clean working tree.
 
@@ -11,9 +11,9 @@ use super::agents::ActorRole;
 use super::config::Config;
 use super::hold;
 use super::hook::Call;
-use super::look::Look;
 use super::record::{self, Step};
 use super::run::now;
+use super::snapshot::Snapshot;
 use super::state::DirState;
 use super::timing::{self, Landing};
 use crate::contract::{HookEvent, Moment, Tool};
@@ -42,7 +42,7 @@ pub(super) fn maybe_land_after_tool<'a>(
     step: &Step,
     prev_agent_head: Option<&str>,
     head: Option<&str>,
-    look: &Option<Look>,
+    snap: &Option<Snapshot>,
     config: impl Fn() -> &'a Config,
 ) {
     let start_ver = state
@@ -50,13 +50,13 @@ pub(super) fn maybe_land_after_tool<'a>(
         .take_check_start(&hold::tool_key(agent, tool.id.as_deref()));
     let allowed = may_land(actor, call.event);
 
-    if let Some(cur_look) = step.look.as_ref() {
+    if let Some(cur_snap) = step.snapshot.as_ref() {
         if allowed
-            && is_verified_check(tool, step, cur_look, start_ver.as_deref(), || {
+            && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), || {
                 &config().checks
             })
         {
-            state.landing.checked_version = cur_look.version.clone();
+            state.landing.checked_version = cur_snap.version.clone();
         } else if step.touched || !step.files.is_empty() {
             state.landing.checked_version = None;
         }
@@ -68,42 +68,42 @@ pub(super) fn maybe_land_after_tool<'a>(
     {
         return;
     }
-    let Some(cur_look) = step.look.as_ref() else {
+    let Some(cur_snap) = step.snapshot.as_ref() else {
         return;
     };
     let Some(subject) = record::committed_subject(
         prev_agent_head,
         &call.place,
-        cur_look,
+        cur_snap,
         head,
         tool.writes.is_none(),
     ) else {
         return;
     };
-    let land_look = look.as_ref().unwrap_or(cur_look);
-    if land_look.version.is_some() {
-        land_with_subject(call, state, land_look, Some(&subject));
+    let land_snap = snap.as_ref().unwrap_or(cur_snap);
+    if land_snap.version.is_some() {
+        land_with_subject(call, state, land_snap, Some(&subject));
     }
 }
 
 /// Ask to land the version of this moment (turn end).
-pub fn land_now(call: &Call, state: &mut DirState, look: &Look) -> Landing {
-    land_with_subject(call, state, look, None)
+pub fn land_now(call: &Call, state: &mut DirState, snap: &Snapshot) -> Landing {
+    land_with_subject(call, state, snap, None)
 }
 
 fn land_with_subject(
     call: &Call,
     state: &mut DirState,
-    look: &Look,
+    snap: &Snapshot,
     subject: Option<&str>,
 ) -> Landing {
-    let Some(version) = look.version.as_deref() else {
+    let Some(version) = snap.version.as_deref() else {
         return Landing::Nothing;
     };
     let (place, aigit) = (&call.place, &call.aigit);
     let (message, use_files_summary) = if let Some(commit_subject) = subject {
         (commit_subject.to_string(), false)
-    } else if let Some(branch_msg) = record::unlanded_branch_subject(state, place, look) {
+    } else if let Some(branch_msg) = record::unlanded_branch_subject(state, place, snap) {
         (branch_msg, false)
     } else {
         let name = place.root.file_name().unwrap_or_default().to_string_lossy();
@@ -113,7 +113,7 @@ fn land_with_subject(
         state,
         place,
         aigit,
-        look,
+        snap,
         version,
         &message,
         use_files_summary,
@@ -135,7 +135,7 @@ fn land_with_subject(
 fn is_verified_check<'a>(
     tool: &Tool,
     step: &Step,
-    look: &Look,
+    snap: &Snapshot,
     start_ver: Option<&str>,
     checks: impl FnOnce() -> &'a [String],
 ) -> bool {
@@ -145,7 +145,7 @@ fn is_verified_check<'a>(
     if tool.background == Some(true) || tool.ok != Some(true) {
         return false;
     }
-    let version_unchanged = match look.version.as_deref() {
+    let version_unchanged = match snap.version.as_deref() {
         Some(cv) if cv == sv => true,
         Some(_) if step.catch_up_only && step.before.as_deref() == Some(sv) => true,
         _ => false,
@@ -178,16 +178,16 @@ mod tests {
 
     #[test]
     fn verified_check_requires_before_tool_snapshot_and_unchanged_version() {
-        let look = Look {
+        let snap = Snapshot {
             version: Some("v1".into()),
-            ..Look::default()
+            ..Snapshot::default()
         };
         let step = Step::default();
         // Without BeforeTool snapshot (e.g. foregroundHold == 0), never verified.
         assert!(!is_verified_check(
             &sample_tool(false),
             &step,
-            &look,
+            &snap,
             None,
             || &[]
         ));
@@ -195,19 +195,19 @@ mod tests {
         assert!(!is_verified_check(
             &sample_tool(true),
             &step,
-            &look,
+            &snap,
             Some("v1"),
             || &[]
         ));
         // Concurrent write produced v2 != start_ver v1 -> not verified.
-        let look_v2 = Look {
+        let snap_v2 = Snapshot {
             version: Some("v2".into()),
-            ..Look::default()
+            ..Snapshot::default()
         };
         assert!(!is_verified_check(
             &sample_tool(false),
             &step,
-            &look_v2,
+            &snap_v2,
             Some("v1"),
             || &[]
         ));
@@ -215,7 +215,7 @@ mod tests {
         assert!(is_verified_check(
             &sample_tool(false),
             &step,
-            &look,
+            &snap,
             Some("v1"),
             || &[]
         ));
@@ -228,7 +228,7 @@ mod tests {
         assert!(is_verified_check(
             &sample_tool(false),
             &catch_up_step,
-            &look_v2,
+            &snap_v2,
             Some("v1"),
             || &[]
         ));

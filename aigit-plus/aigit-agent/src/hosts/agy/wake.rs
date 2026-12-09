@@ -483,7 +483,7 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
     }
 
     #[test]
-    fn m14_bounded_scan_finds_session_at_tail_of_large_log_and_respects_budget() {
+    fn bounded_scan_finds_session_at_tail_of_large_log_and_respects_budget() {
         let dir = TestTempDir::new("agy-wake-bounded-large");
         let log = dir.path().join("cli-20261207_130000.log");
         let mut f = File::create(&log).unwrap();

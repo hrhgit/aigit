@@ -3,41 +3,16 @@
 
 mod common;
 
-use common::Scene;
+use common::wake::tell_cmd;
+use common::{Scene, tell as tell_dir, undelivered, wait_for, wait_hook_seq_after};
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Duration;
 
-/// What `compose` appends to words said after waiting for a confirmation in vain.
+/// What `compose` appends to notes said after waiting for a confirmation in vain.
 const MAYBE_STALE: &str = "可能已经过时";
 
-fn tell_raw(scene: &Scene, dir: &Path, args: &[&str]) -> (i32, Value) {
-    let mut cmd = Command::new(common::bin_dir().join("aigit"));
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["agent", "tell"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    scene.env(&mut cmd);
-    let out = cmd.output().expect("run aigit agent tell");
-    let value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-        panic!(
-            "agent tell {args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    (out.status.code().unwrap_or(-1), value)
-}
-
 fn tell(scene: &Scene, args: &[&str]) -> Value {
-    let (code, out) = tell_raw(scene, &scene.dir("a"), args);
-    assert_eq!(code, 0, "{out}");
-    out
+    tell_dir(scene, "a", args)
 }
 
 /// A note on f.txt worked out from `version`.
@@ -68,13 +43,6 @@ fn scene_with_version(label: &str) -> (Scene, String) {
     (scene, v1)
 }
 
-fn held(scene: &Scene) -> Vec<Value> {
-    scene.agent_status("a")["held"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-}
-
 #[test]
 fn an_old_version_waits_until_its_teller_confirms_the_new_one() {
     let (scene, v1) = scene_with_version("version-held");
@@ -86,7 +54,7 @@ fn an_old_version_waits_until_its_teller_confirms_the_new_one() {
     assert!(Scene::said(&answer).is_empty(), "{answer}");
     let v2 = scene.version("a");
     assert_ne!(v1, v2);
-    let h = held(&scene);
+    let h = undelivered(&scene, "a");
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!(h[0]["reason"], "unconfirmed", "{h:?}");
     assert_eq!(h[0]["version"], v1.as_str());
@@ -100,7 +68,7 @@ fn an_old_version_waits_until_its_teller_confirms_the_new_one() {
     assert_eq!(confirmed["waiting"], true, "{confirmed}");
     let said = Scene::said(&scene.read("a", "s1"));
     assert_eq!(said, "（aigit 转交）aigit-crosscheck：f.txt 和别人撞上了");
-    assert!(held(&scene).is_empty());
+    assert!(undelivered(&scene, "a").is_empty());
 }
 
 #[test]
@@ -114,7 +82,7 @@ fn a_word_taken_back_while_waiting_is_never_said() {
     assert!(Scene::said(&scene.read("a", "s1")).is_empty());
     assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "again\n")).is_empty());
     assert!(Scene::said(&scene.stop("a", "s1", None, false)).is_empty());
-    assert!(held(&scene).is_empty());
+    assert!(undelivered(&scene, "a").is_empty());
 }
 
 #[test]
@@ -171,9 +139,11 @@ fn never_confirmed_it_is_said_after_the_wait_marked_as_maybe_stale() {
     scene.config("aigit-agent.confirmWait", "1");
     note(&scene, &v1);
     assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "fixed\n")).is_empty());
-    std::thread::sleep(Duration::from_millis(2100));
-    let h = held(&scene);
-    assert_eq!(h[0]["reason"], "waiting", "the wait is over: {h:?}");
+    wait_for("confirmWait expires", || {
+        undelivered(&scene, "a")
+            .first()
+            .is_some_and(|h| h["reason"] == "waiting")
+    });
     let said = Scene::said(&scene.read("a", "s1"));
     assert!(said.starts_with("（aigit 转交）aigit-crosscheck：f.txt 和别人撞上了"));
     assert!(said.contains(MAYBE_STALE), "{said}");
@@ -202,12 +172,10 @@ fn todo_then_newer(label: &str) -> (Scene, String) {
 #[test]
 fn the_end_of_a_turn_waits_for_the_confirmation() {
     let (scene, v2) = todo_then_newer("version-turn-confirmed");
-    // Whether the confirmation comes before the end of the turn starts to
-    // wait or while it waits, the todo is handed over as confirmed: not
-    // marked as maybe stale (the wait, a minute here, is not over).
+    let seq_before = scene.state("a")["session"]["hook_seq"].as_u64().unwrap();
     let answer = std::thread::scope(|s| {
         let stop = s.spawn(|| scene.stop("a", "s1", None, false));
-        std::thread::sleep(Duration::from_millis(500));
+        wait_hook_seq_after(&scene, "a", seq_before);
         tell(
             &scene,
             &[
@@ -243,9 +211,10 @@ fn the_end_of_a_turn_hands_over_unconfirmed_todos_after_the_wait() {
 #[test]
 fn the_end_of_a_turn_says_nothing_when_the_todo_is_taken_back() {
     let (scene, _) = todo_then_newer("version-turn-cleared");
+    let seq_before = scene.state("a")["session"]["hook_seq"].as_u64().unwrap();
     let answer = std::thread::scope(|s| {
         let stop = s.spawn(|| scene.stop("a", "s1", None, false));
-        std::thread::sleep(Duration::from_millis(500));
+        wait_hook_seq_after(&scene, "a", seq_before);
         tell(&scene, &["--key", "t", "--clear"]);
         stop.join().unwrap()
     });
@@ -255,18 +224,16 @@ fn the_end_of_a_turn_says_nothing_when_the_todo_is_taken_back() {
 #[test]
 fn tell_refuses_what_is_not_a_version() {
     let (scene, v1) = scene_with_version("version-bad");
-    let dir = scene.dir("a");
     let base = ["--key", "k", "--path", "f.txt", "--text", "x", "--version"];
-    let (code, out) = tell_raw(&scene, &dir, &[&base[..], &["zzz"]].concat());
+    let (code, out) = tell_cmd(&scene, "a", &[&base[..], &["zzz"]].concat());
     assert_eq!((code, out["error"].as_str()), (1, Some("usage")), "{out}");
-    // A commit that is not a version aigit recorded (main's first commit).
     let init = scene.git(&scene.repo, &["rev-parse", "HEAD"]);
-    let (code, out) = tell_raw(&scene, &dir, &[&base[..], &[init.as_str()]].concat());
+    let (code, out) = tell_cmd(&scene, "a", &[&base[..], &[init.as_str()]].concat());
     assert_eq!(code, 1, "{out}");
     assert_eq!(out["error"], "unknown_version", "{out}");
-    let (code, out) = tell_raw(&scene, &dir, &["--key", "k", "--clear", "--version", &v1]);
+    let (code, out) = tell_cmd(&scene, "a", &["--key", "k", "--clear", "--version", &v1]);
     assert_eq!((code, out["error"].as_str()), (1, Some("usage")), "{out}");
-    assert!(held(&scene).is_empty(), "nothing saved");
+    assert!(undelivered(&scene, "a").is_empty(), "nothing saved");
 }
 
 #[test]
@@ -296,11 +263,73 @@ fn a_state_file_written_before_versions_is_read_as_it_was() {
         "version_tree is written"
     );
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let h = held(&scene);
+    let h = undelivered(&scene, "a");
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!(h[0]["version"], Value::Null);
     assert_eq!(h[0]["reason"], "waiting");
     assert_eq!(scene.state("a")["recovered"], false);
     let said = Scene::said(&scene.edit("a", "s1", "f.txt", "changed\n"));
     assert_eq!(said, "（aigit 转交）旧状态文件里的话");
+}
+
+#[test]
+fn lazy_confirm_wait_loads_after_due_tree_update_in_same_second() {
+    let scene = Scene::new("lazy-confirm-wait", &["a"]);
+    scene.config("aigit-agent.confirmWait", "60");
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "f.txt", "v1\n");
+    let v1 = scene.version("a");
+    tell(
+        &scene,
+        &[
+            "--key",
+            "check-v1",
+            "--todo",
+            "--version",
+            &v1,
+            "--path",
+            "f.txt",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：v1 需要核对",
+        ],
+    );
+
+    let said = Scene::said(&scene.edit("a", "sa", "g.txt", "v2\n"));
+    assert!(said.is_empty(), "{said}");
+    let held = undelivered(&scene, "a");
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["key"], "check-v1");
+    assert_eq!(held[0]["reason"], "unconfirmed");
+}
+
+#[test]
+fn reverting_files_clears_stale_since_and_drops_maybe_stale() {
+    let scene = Scene::new("stale-reset", &["a"]);
+    scene.config("aigit-agent.confirmWait", "60");
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "f.txt", "v1\n");
+    let v1 = scene.version("a");
+    scene.read_file("a", "sa", "g.txt");
+    tell(
+        &scene,
+        &[
+            "--key",
+            "v1-note",
+            "--version",
+            &v1,
+            "--path",
+            "f.txt",
+            "--text",
+            "aigit-x：v1 附注",
+        ],
+    );
+
+    assert!(Scene::said(&scene.edit("a", "sa", "f.txt", "v2\n")).is_empty());
+    assert_eq!(undelivered(&scene, "a")[0]["reason"], "unconfirmed");
+
+    let said = Scene::said(&scene.edit("a", "sa", "f.txt", "v1\n"));
+    assert!(said.contains("v1 附注"), "{said}");
+    assert!(!said.contains(MAYBE_STALE), "{said}");
 }

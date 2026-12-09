@@ -3,15 +3,11 @@
 
 mod common;
 
-use common::{Scene, wait_center_idle, wait_for};
+use common::{Scene, kernel_holds as held, wait_center_idle, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
-
-fn held(scene: &Scene, dir: &str) -> bool {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
-}
 
 fn load_fixture(name: &str, dir: &Path) -> Vec<(u64, String, String, Value)> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -282,17 +278,12 @@ fn replay_kiface_b_bg_commit_and_fg_commit_during_bg_defer_landing_preserving_su
     assert_eq!(subj, "feat: preserve subject after bg");
 }
 
-/// II.6: guard real wave4 `<conversationId>/task-<stepIdx>` format from
-/// `agentfix10-hooks.jsonl` L88/L117, and verify confirmed background `schedule`
-/// is released by both `manage_task(kill)` and `manage_task(status: DONE)`.
 #[test]
-fn agy_real_task_id_format_and_schedule_released_by_manage_task() {
+fn agy_real_task_id_format_releases_promoted_hold_on_status_done() {
     let scene = Scene::new("agy-task-id-guard", &["a"]);
     let dir_a = scene.dir("a");
     let conv = "4749f202-0d56-4302-8688-bbfa24da4dc3";
 
-    // Real capture shape from `agentfix10-hooks.jsonl` L88 + L117:
-    // PreToolUse(stepIdx=82) -> PreInvocation -> manage_task(status, TaskId=<conv>/task-82, Status: DONE).
     let pre_cmd = json!({
         "hookEventName": "PreToolUse",
         "conversationId": conv,
@@ -346,13 +337,15 @@ fn agy_real_task_id_format_and_schedule_released_by_manage_task() {
             .status
             .success()
     );
-    assert!(
-        !held(&scene, "a"),
-        "real <conv>/task-<stepIdx> status DONE must release promoted hold"
-    );
+    assert!(!held(&scene, "a"));
+}
 
-    // Confirmed background `schedule` (PostToolUse background=true) released by manage_task(kill)
-    // and by manage_task(status: DONE).
+#[test]
+fn agy_confirmed_schedule_hold_is_released_by_manage_task_kill_and_done() {
+    let scene = Scene::new("agy-sched-release", &["a"]);
+    let dir_a = scene.dir("a");
+    let conv = "4749f202-0d56-4302-8688-bbfa24da4dc3";
+
     for (step, call_id, manage_args, manage_res) in [
         (
             207,
@@ -387,7 +380,7 @@ fn agy_real_task_id_format_and_schedule_released_by_manage_task() {
                 .status
                 .success()
         );
-        assert!(held(&scene, "a"), "confirmed bg schedule must hold dir");
+        assert!(held(&scene, "a"));
 
         let post_manage = json!({
             "hookEventName": "PostToolUse",
@@ -409,21 +402,14 @@ fn agy_real_task_id_format_and_schedule_released_by_manage_task() {
                 .status
                 .success()
         );
-        assert!(
-            !held(&scene, "a"),
-            "manage_task must release confirmed background schedule task-{step}"
-        );
+        assert!(!held(&scene, "a"));
     }
 }
 
-/// II.7 & S-08: `agy/bg.rs` inspects `Duration:` only in `result_header` (not
-/// body stdout) and classifies `invoke_subagent` strictly from the result header
-/// (not body words like `started`/`conversationId`); dsh sync subagent stays non-bg.
-#[test]
-fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
-    let agy = aigit_agent::hosts::by_name("agy").unwrap();
-    let parse = |name: &str, args: Value, result: Value| {
-        agy.parse(
+fn parse_agy_post(name: &str, args: Value, result: Value) -> aigit_agent::contract::Tool {
+    aigit_agent::hosts::by_name("agy")
+        .unwrap()
+        .parse(
             Some("PostToolUse"),
             &json!({
                 "hookEventName": "PostToolUse",
@@ -438,20 +424,21 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         .unwrap()
         .tool
         .unwrap()
-    };
+}
 
-    // II.7(a): `\nDuration:` inside body output of a backgrounded `run_command` must NOT
-    // falsely classify it as finished.
-    let bg_with_body_duration = parse(
-        "run_command",
-        json!({"CommandLine": "cargo test", "WaitMsBeforeAsync": 500}),
-        json!(
-            "Command is running in the background (task id: c1/task-9).\n\n\n\n\nCommand output:\nDuration: 3s\nstill building...\n"
-        ),
-    );
-    assert_eq!(bg_with_body_duration.background, Some(true));
+#[test]
+fn agy_bg_header_only_classification_for_run_command_and_subagent() {
     assert_eq!(
-        parse(
+        parse_agy_post(
+            "run_command",
+            json!({"CommandLine": "cargo test", "WaitMsBeforeAsync": 500}),
+            json!("Command is running in the background (task id: c1/task-9).\n\n\n\n\nCommand output:\nDuration: 3s\nstill building...\n"),
+        )
+        .background,
+        Some(true)
+    );
+    assert_eq!(
+        parse_agy_post(
             "run_command",
             json!({"CommandLine": "echo hi"}),
             json!("Duration: 1s\nCommand exited with code 0.\n"),
@@ -459,10 +446,8 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         .background,
         Some(false)
     );
-
-    // II.7(b): `invoke_subagent` classified by header only, never body text.
     assert_eq!(
-        parse(
+        parse_agy_post(
             "invoke_subagent",
             json!({"TypeName": "research"}),
             json!("Summary report\nWe started investigating conversationId abc-123 and launched 2 checks."),
@@ -471,7 +456,7 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         Some(false)
     );
     assert_eq!(
-        parse(
+        parse_agy_post(
             "invoke_subagent",
             json!({"TypeName": "research"}),
             json!("Launched subagent conversationId: sub-42\nRole: Researcher"),
@@ -480,7 +465,7 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         Some(true)
     );
     assert_eq!(
-        parse(
+        parse_agy_post(
             "invoke_subagent",
             json!({"TypeName": "research"}),
             json!({"status": "completed", "output": "done"}),
@@ -488,10 +473,12 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         .background,
         Some(false)
     );
+}
 
-    // Completed schedule & sync/async workflow checks.
+#[test]
+fn agy_schedule_workflow_and_dsh_sync_subagent_background_classification() {
     assert_eq!(
-        parse(
+        parse_agy_post(
             "schedule",
             json!({"DurationSeconds": 90}),
             json!("Duration: 1m30s")
@@ -500,7 +487,7 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         Some(false)
     );
     assert_eq!(
-        parse(
+        parse_agy_post(
             "run_workflow",
             json!({"WaitMsBeforeAsync": 5000}),
             json!("Duration: 2s\nWorkflow completed with 3 results."),
@@ -509,7 +496,7 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         Some(false)
     );
     assert_eq!(
-        parse(
+        parse_agy_post(
             "run_workflow",
             json!({"WaitMsBeforeAsync": 0}),
             json!("Workflow is running in the background (task id: c1/wf-1)."),
@@ -518,7 +505,6 @@ fn agy_bg_header_only_classification_and_dsh_sync_subagent() {
         Some(true)
     );
 
-    // dsh synchronous `subagent` stays non-background at both before-tool and after-tool.
     let dsh = aigit_agent::hosts::by_name("dsh").unwrap();
     let dsh_after = dsh
         .parse(

@@ -2,15 +2,15 @@
 //! split from `deliver.rs` to keep each file focused on one responsibility.
 
 use super::deliver::{compose, stale_suffix};
+use super::note::{CORE, Note, path_matches};
 use super::place::Place;
 use super::premise::Wait;
 use super::run::now;
 use super::state::{self, DirState};
-use super::word::{CORE, Word, path_matches};
 use crate::contract::{HookEvent, Host, Reply};
 
-/// Read-only delivery for a visitor cross-directory write (S-01): report active
-/// words directly hung on `changed` files when the host can carry `Context`,
+/// Read-only delivery for a visitor cross-directory write: report active
+/// notes directly hung on `changed` files when the host can carry `Context`,
 /// without mutating target-directory session, `told`, `said`, `due`, or `owner`.
 pub fn say_visitor(
     state: &DirState,
@@ -30,8 +30,8 @@ pub fn say_visitor(
         return Reply::Nothing;
     }
     let at = now();
-    let mut matched: Vec<(&Word, Vec<String>, &'static str)> = Vec::new();
-    for w in &state.inbox.words {
+    let mut matched: Vec<(&Note, Vec<String>, &'static str)> = Vec::new();
+    for w in &state.inbox.notes {
         if w.finished()
             || w.read_clears
             || w.is_waking(at)
@@ -66,9 +66,9 @@ pub fn say_visitor(
 }
 
 /// Unified delivery for one-shot core notes (`main_warnings`) on `Visitor` and
-/// `OutsideMainWrite` calls: renders through `Word` + `compose` immediately when
-/// `host` can carry `Context`, otherwise persists them as unattached `Word`s in
-/// `origin_place`'s `inbox.words` so `agent` hears them on its next hook that
+/// `OutsideMainWrite` calls: renders through `Note` + `compose` immediately when
+/// `host` can carry `Context`, otherwise persists them as unattached `Note`s in
+/// `origin_place`'s `inbox.notes` so `agent` hears them on its next hook that
 /// can carry `Context` (e.g. `agy` `BeforeModel` / `TurnStart`).
 pub fn deliver_notes(
     host: &dyn Host,
@@ -87,12 +87,12 @@ pub fn deliver_notes(
             text: String::new(),
         },
     ) {
-        let words: Vec<Word> = notes
+        let items: Vec<Note> = notes
             .iter()
             .enumerate()
-            .map(|(i, text)| Word::new(CORE, &format!("note:{i}"), false, Vec::new(), text.clone()))
+            .map(|(i, text)| Note::new(CORE, &format!("note:{i}"), false, Vec::new(), text.clone()))
             .collect();
-        let formatted = compose(words.iter().map(|w| (w, [].as_slice(), ""))).text();
+        let formatted = compose(items.iter().map(|w| (w, [].as_slice(), ""))).text();
         return match reply {
             Reply::Nothing => Reply::Context { text: formatted },
             Reply::Context { mut text } => {

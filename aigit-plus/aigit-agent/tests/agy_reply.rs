@@ -8,8 +8,28 @@ use aigit_agent::{
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+fn make_event(moment: Moment, background: bool) -> HookEvent {
+    let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
+        outcome: TurnOutcome::Normal,
+        background: Some(background),
+        can_continue: true,
+        continued: false,
+    });
+    HookEvent {
+        host: "agy".into(),
+        moment,
+        hook_name: String::new(),
+        session: Some("conv-1".into()),
+        subagent: None,
+        cwd: Some(PathBuf::from("/workspace/project")),
+        tool: None,
+        turn_end,
+        raw: json!({}),
+    }
+}
+
 #[test]
-fn can_reply_and_render_cover_all_moments_and_replies() {
+fn can_reply_covers_all_moments_and_replies() {
     let host = Agy;
     let context = Reply::Context {
         text: "Main branch merged into your workspace.".into(),
@@ -18,7 +38,6 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         reason: "Landing rejected due to conflict; please resolve.".into(),
     };
 
-    // 核对每个时刻的 can_reply 矩阵
     for moment in [
         Moment::SessionStart,
         Moment::SessionEnd,
@@ -28,23 +47,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         Moment::AfterTool,
         Moment::TurnEnd,
     ] {
-        let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
-            outcome: TurnOutcome::Normal,
-            background: Some(true),
-            can_continue: true,
-            continued: false,
-        });
-        let event = HookEvent {
-            host: "agy".into(),
-            moment: moment.clone(),
-            hook_name: String::new(),
-            session: None,
-            subagent: None,
-            cwd: None,
-            tool: None,
-            turn_end,
-            raw: json!({}),
-        };
+        let event = make_event(moment.clone(), true);
         assert!(host.can_reply(&event, &Reply::Nothing));
         assert_eq!(
             host.can_reply(&event, &context),
@@ -57,49 +60,32 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             "Continue at {moment:?}"
         );
     }
+}
 
-    let make_event = |moment: Moment| {
-        let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
-            outcome: TurnOutcome::Normal,
-            background: Some(false),
-            can_continue: true,
-            continued: false,
-        });
-        HookEvent {
-            host: "agy".into(),
-            moment,
-            hook_name: String::new(),
-            session: Some("conv-1".into()),
-            subagent: None,
-            cwd: Some(PathBuf::from("/workspace/project")),
-            tool: None,
-            turn_end,
-            raw: json!({}),
-        }
+#[test]
+fn render_covers_all_moments_and_replies() {
+    let host = Agy;
+    let context = Reply::Context {
+        text: "Main branch merged into your workspace.".into(),
+    };
+    let cont = Reply::Continue {
+        reason: "Landing rejected due to conflict; please resolve.".into(),
     };
 
-    // 1. SessionStart 与 BeforeModel (PreInvocation) 带回 Context（按 docs/hooks.md "injectSteps" 协议）
     for moment in [Moment::SessionStart, Moment::BeforeModel] {
-        let out = host.render(&make_event(moment.clone()), &context);
+        let out = host.render(&make_event(moment.clone(), false), &context);
         assert_eq!(out.code, 0);
         assert!(out.stderr.is_empty());
-        let body: Value = serde_json::from_str(&out.stdout).unwrap();
         assert_eq!(
-            body,
+            serde_json::from_str::<Value>(&out.stdout).unwrap(),
             json!({
-                "injectSteps": [
-                    {
-                        "systemMessage": {
-                            "systemMessage": "Main branch merged into your workspace."
-                        }
-                    }
-                ]
+                "injectSteps": [{
+                    "systemMessage": {"systemMessage": "Main branch merged into your workspace."}
+                }]
             })
         );
-
-        // 无话可说或不支持的 Reply 输出无操作 JSON `{}`
         for unsupported in [&Reply::Nothing, &cont] {
-            let noop = host.render(&make_event(moment.clone()), unsupported);
+            let noop = host.render(&make_event(moment.clone(), false), unsupported);
             assert_eq!(noop.code, 0);
             assert_eq!(
                 serde_json::from_str::<Value>(&noop.stdout).unwrap(),
@@ -108,10 +94,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         }
     }
 
-    // 2. BeforeTool (PreToolUse)：始终放行，输出 decision=allow（不触发人工确认框）
-    // （按 docs/hooks.md "PreToolUse" 输出协议）
     for non_blocking in [&Reply::Nothing, &context, &cont] {
-        let out_allow = host.render(&make_event(Moment::BeforeTool), non_blocking);
+        let out_allow = host.render(&make_event(Moment::BeforeTool, false), non_blocking);
         assert_eq!(out_allow.code, 0);
         assert!(out_allow.stderr.is_empty());
         assert_eq!(
@@ -120,9 +104,8 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         );
     }
 
-    // 3. AfterTool (PostToolUse)：带不回 Context，始终回 `{}`（按 docs/hooks.md "PostToolUse"）
     for reply in [&Reply::Nothing, &context, &cont] {
-        let out_after = host.render(&make_event(Moment::AfterTool), reply);
+        let out_after = host.render(&make_event(Moment::AfterTool, false), reply);
         assert_eq!(out_after.code, 0);
         assert_eq!(
             serde_json::from_str::<Value>(&out_after.stdout).unwrap(),
@@ -130,9 +113,7 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
         );
     }
 
-    // 4. TurnEnd (Stop)：让回合接着做回 decision=continue，正常停下回 `{}`
-    // （按 docs/hooks.md "Stop" 与 docs/build-plugins.md "Lifecycle hooks"）
-    let out_cont = host.render(&make_event(Moment::TurnEnd), &cont);
+    let out_cont = host.render(&make_event(Moment::TurnEnd, false), &cont);
     assert_eq!(out_cont.code, 0);
     assert!(out_cont.stderr.is_empty());
     assert_eq!(
@@ -142,21 +123,18 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             "reason": "Landing rejected due to conflict; please resolve."
         })
     );
-
     for non_cont in [&Reply::Nothing, &context] {
-        let out_stop = host.render(&make_event(Moment::TurnEnd), non_cont);
+        let out_stop = host.render(&make_event(Moment::TurnEnd, false), non_cont);
         assert_eq!(out_stop.code, 0);
         assert_eq!(
             serde_json::from_str::<Value>(&out_stop.stdout).unwrap(),
             json!({})
         );
     }
-
-    // 无对应事件时也始终输出合法 JSON。
     assert_eq!(
         serde_json::from_str::<Value>(
             &host
-                .render(&make_event(Moment::TurnStart), &Reply::Nothing)
+                .render(&make_event(Moment::TurnStart, false), &Reply::Nothing)
                 .stdout
         )
         .unwrap(),

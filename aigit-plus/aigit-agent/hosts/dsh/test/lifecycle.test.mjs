@@ -55,7 +55,7 @@ function deferred() {
   return { promise, resolve, reject }
 }
 
-test('S-14: aborted turn-stopping and post-execute still deliver hooks without AbortSignal', async t => {
+test('aborted turn-stopping and post-execute still deliver hooks without AbortSignal', async t => {
   const { ctx, handlers, close } = createHarness()
   t.after(close)
 
@@ -86,7 +86,7 @@ test('S-14: aborted turn-stopping and post-execute still deliver hooks without A
   assert.equal(calls[1].signal, undefined, 'turn-end must not receive turn AbortSignal')
 })
 
-test('S-14: failed turn-stopping does not suppress fallback turn/end', async t => {
+test('failed turn-stopping does not suppress fallback turn/end', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'aigit-dsh-s14-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
 
@@ -126,7 +126,7 @@ echo '{"action":"nothing"}'
   assert.equal(count, 2, 'fallback turn/end must run when agent/turn-stopping failed')
 })
 
-test('M-15: concurrent turn/end and session/disposed serialize and do not resurrect disposed session', async t => {
+test('concurrent turn/end and session/disposed serialize and do not resurrect disposed session', async t => {
   const { ctx, handlers, close } = createHarness()
   t.after(close)
 
@@ -168,7 +168,7 @@ test('M-15: concurrent turn/end and session/disposed serialize and do not resurr
   assert.equal(order.length, 4, 'late turn/end after session/disposed must not run')
 })
 
-test('M-15: concurrent local subagent turn-stopping and parent subagent/end only report once', async t => {
+test('concurrent local subagent turn-stopping and parent subagent/end only report once', async t => {
   const { ctx, handlers, close } = createHarness()
   t.after(close)
 
@@ -219,7 +219,7 @@ test('M-15: concurrent local subagent turn-stopping and parent subagent/end only
   assert.deepEqual(turnEnds, ['agent/turn-stopping'], 'subagent/end must be deduplicated while turn-stopping is in flight')
 })
 
-test('L-07: missing jobs service reports active_jobs=0 while throwing jobs.list reports null', async t => {
+test('missing jobs service reports active_jobs=0 while throwing jobs.list reports null', async t => {
   const hMissing = createHarness({ jobsService: undefined })
   t.after(hMissing.close)
   const missingPayloads = []
@@ -296,7 +296,7 @@ test('tools/pre-execute forwards background and foreground-held tools only', asy
   ])
 })
 
-test('M-04(1): same-tick local subagent turn-stopping and parent subagent/end deduplicate', async t => {
+test('same-tick local subagent turn-stopping and parent subagent/end deduplicate', async t => {
   const { ctx, handlers, close } = createHarness()
   t.after(close)
 
@@ -344,7 +344,7 @@ test('M-04(1): same-tick local subagent turn-stopping and parent subagent/end de
   )
 })
 
-test('M-04(2): tools/post-execute serializes with session/disposed and drops late tool hooks', async t => {
+test('tools/post-execute serializes with session/disposed and drops late tool hooks', async t => {
   const { ctx, handlers, close } = createHarness()
   t.after(close)
 
@@ -389,7 +389,7 @@ test('M-04(2): tools/post-execute serializes with session/disposed and drops lat
   assert.equal(order.length, 4, 'M-04(2): late tool hooks after session/disposed must not run')
 })
 
-test('M-04(3): downstream deny in tools/pre-execute skips before-tool hook', async t => {
+test('downstream deny in tools/pre-execute skips before-tool hook', async t => {
   const savedLog = process.env.AIGIT_AGENT_LOG
   const savedReply = process.env.AIGIT_AGENT_REPLY
   delete process.env.AIGIT_AGENT_LOG
@@ -417,7 +417,7 @@ test('M-04(3): downstream deny in tools/pre-execute skips before-tool hook', asy
   assert.deepEqual(hooks, [], `M-04(3): denied tool must not trigger before-tool: ${JSON.stringify(hooks)}`)
 })
 
-test('M-04(4): subagent/end retains cached standalone child cwd after child agent is removed', async t => {
+test('subagent/end retains cached standalone child cwd after child agent is removed', async t => {
   const { ctx, handlers, agents, close } = createHarness()
   t.after(close)
 

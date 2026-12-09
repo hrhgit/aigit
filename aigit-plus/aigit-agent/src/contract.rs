@@ -186,25 +186,33 @@ pub struct TurnEnd {
     pub continued: bool,
 }
 
-impl TurnEnd {
-    /// Whether the turn is fully settled, derived in one place from the
-    /// orthogonal [`Self::outcome`] and [`Self::background`] facts:
-    /// - `Some(false)`: the turn failed/aborted, or background work still runs;
-    /// - `Some(true)`: the turn ended normally and no background work remains;
-    /// - `None`: either fact is unknown and there is no failure/background work.
-    pub fn settled(&self) -> Option<bool> {
-        if self.outcome == TurnOutcome::Failed || self.background == Some(true) {
-            Some(false)
-        } else if self.outcome == TurnOutcome::Normal && self.background == Some(false) {
-            Some(true)
-        } else {
-            None
-        }
-    }
+/// Unified turn-end classification derived in one place from the orthogonal
+/// [`TurnEnd::outcome`] and [`TurnEnd::background`] facts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnDisposition {
+    /// The turn failed, was aborted, or hit a limit: never land, never continue, stay busy.
+    Failed,
+    /// The turn did not fail, and the host reports background work still running.
+    WaitingBackground,
+    /// The turn ended normally and the host confirmed no background work remains.
+    Complete,
+    /// Neither failed nor confirmed complete (either outcome or background is unknown).
+    Unverified,
+}
 
-    /// Whether the turn stopped because of an error, interruption, or limit.
-    pub fn failed(&self) -> bool {
-        self.outcome == TurnOutcome::Failed
+impl TurnEnd {
+    /// Classify this turn end from its orthogonal [`Self::outcome`] and
+    /// [`Self::background`] facts.
+    pub fn disposition(&self) -> TurnDisposition {
+        if self.outcome == TurnOutcome::Failed {
+            TurnDisposition::Failed
+        } else if self.background == Some(true) {
+            TurnDisposition::WaitingBackground
+        } else if self.outcome == TurnOutcome::Normal && self.background == Some(false) {
+            TurnDisposition::Complete
+        } else {
+            TurnDisposition::Unverified
+        }
     }
 }
 
@@ -369,7 +377,7 @@ pub trait Host {
     fn capabilities(&self) -> HostCapabilities;
 
     /// Can this particular hook call carry this reply? When it cannot, the
-    /// core keeps the message in `inbox.words` for a later moment.
+    /// core keeps the note in `inbox.notes` for a later moment.
     fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
         match reply {
             Reply::Nothing => true,
@@ -408,10 +416,10 @@ pub trait Host {
         false
     }
 
-    /// Whether `wake` itself makes sure the session is idle (or holds the words
-    /// until the running turn is over), so the core may ring after a turn end
-    /// whose `settled` the host could not tell. Hosts that would cut into a
-    /// busy session say `false` and are rung only after a settled turn end.
+    /// Whether `wake` itself makes sure the session is idle (or holds the notes
+    /// until the running turn is over), so the core may wake after an unverified
+    /// turn end. Hosts that would cut into a busy session say `false` and are
+    /// woken only after a `TurnDisposition::Complete` turn end.
     fn wake_checks_idle(&self) -> bool {
         false
     }
@@ -459,21 +467,33 @@ pub struct WakeCall<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TurnEnd, TurnOutcome};
+    use super::{TurnDisposition, TurnEnd, TurnOutcome};
     use serde_json::json;
 
     #[test]
-    fn settled_is_derived_from_orthogonal_outcome_and_background() {
+    fn disposition_is_derived_from_orthogonal_outcome_and_background() {
         let cases = [
-            (TurnOutcome::Normal, Some(false), Some(true)),
-            (TurnOutcome::Normal, Some(true), Some(false)),
-            (TurnOutcome::Normal, None, None),
-            (TurnOutcome::Failed, Some(false), Some(false)),
-            (TurnOutcome::Failed, Some(true), Some(false)),
-            (TurnOutcome::Failed, None, Some(false)),
-            (TurnOutcome::Unknown, Some(false), None),
-            (TurnOutcome::Unknown, Some(true), Some(false)),
-            (TurnOutcome::Unknown, None, None),
+            (TurnOutcome::Normal, Some(false), TurnDisposition::Complete),
+            (
+                TurnOutcome::Normal,
+                Some(true),
+                TurnDisposition::WaitingBackground,
+            ),
+            (TurnOutcome::Normal, None, TurnDisposition::Unverified),
+            (TurnOutcome::Failed, Some(false), TurnDisposition::Failed),
+            (TurnOutcome::Failed, Some(true), TurnDisposition::Failed),
+            (TurnOutcome::Failed, None, TurnDisposition::Failed),
+            (
+                TurnOutcome::Unknown,
+                Some(false),
+                TurnDisposition::Unverified,
+            ),
+            (
+                TurnOutcome::Unknown,
+                Some(true),
+                TurnDisposition::WaitingBackground,
+            ),
+            (TurnOutcome::Unknown, None, TurnDisposition::Unverified),
         ];
         for (outcome, background, expected) in cases {
             let te = TurnEnd {
@@ -482,8 +502,7 @@ mod tests {
                 can_continue: false,
                 continued: false,
             };
-            assert_eq!(te.settled(), expected, "{outcome:?} / {background:?}");
-            assert_eq!(te.failed(), outcome == TurnOutcome::Failed);
+            assert_eq!(te.disposition(), expected, "{outcome:?} / {background:?}");
             let encoded = serde_json::to_value(&te).unwrap();
             let decoded: TurnEnd = serde_json::from_value(encoded).unwrap();
             assert_eq!(decoded, te);
@@ -492,7 +511,7 @@ mod tests {
         let minimal: TurnEnd = serde_json::from_value(json!({})).unwrap();
         assert_eq!(minimal.outcome, TurnOutcome::Unknown);
         assert_eq!(minimal.background, None);
-        assert_eq!(minimal.settled(), None);
+        assert_eq!(minimal.disposition(), TurnDisposition::Unverified);
         assert!(!minimal.can_continue);
         assert!(!minimal.continued);
     }

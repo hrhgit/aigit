@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::Scene;
+use common::{Scene, base, tell, undelivered, wait_for};
 use std::time::Instant;
 
 #[test]
@@ -217,19 +217,19 @@ fn failed_turn_end_publishes_only_without_landing_or_continuing() {
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");
 }
 
-/// Arch #14: even when `settled` is unknown (`None`), a finished turn end still
+/// Even when `TurnDisposition` is `Unverified`, a finished turn end still
 /// waits for a landing already enqueued earlier in the turn and hands over its
 /// rejection as `Continue`.
 #[test]
-fn unknown_settled_turn_end_still_waits_for_earlier_enqueued_landing() {
-    let scene = Scene::new("turn-wait-unknown-settled", &["a"]);
+fn unverified_turn_end_still_waits_for_earlier_enqueued_landing() {
+    let scene = Scene::new("turn-wait-unverified", &["a"]);
     scene.pre_land("sleep 0.2; echo 'lint failed'; exit 1");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 77; }\n");
     // Enqueue mid-turn via clean agent commit (does not wait).
     scene.git(&scene.dir("a"), &["commit", "-qam", "commit 77"]);
     scene.bash("a", "s1", "git commit -am 'commit 77'");
-    // Stop with `background_tasks` omitted (`settled == None`): must still wait
+    // Stop with `background_tasks` omitted (`Unverified`): must still wait
     // for the in-flight request and hand over the rejection.
     let answer = scene.stop("a", "s1", None, false);
     assert_eq!(answer["decision"], "block", "{answer}");
@@ -367,4 +367,67 @@ fn actionable_rejection_blocks_once_and_does_not_re_enqueue_unchanged_version() 
         1,
         "unchanged (version, main) must not be re-enqueued"
     );
+}
+
+#[test]
+fn failed_write_tool_does_not_pollute_state() {
+    let scene = Scene::new("failed-write-clean", &["a"]);
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 10; }\n");
+
+    let mut failed = base(&scene.dir("a"), "s1", "PostToolUseFailure");
+    failed["tool_name"] = serde_json::json!("Edit");
+    failed["tool_input"] = serde_json::json!({"file_path": scene.dir("a").join("docs/missing.md")});
+    failed["error"] = serde_json::json!("old_string not found");
+    scene.hook(&failed);
+
+    assert!(scene.queue().is_empty(), "{:?}", scene.queue());
+    let raw = scene.state("a").to_string();
+    assert!(!raw.contains("docs/missing.md"), "{raw}");
+}
+
+#[test]
+fn stale_stop_after_pause_does_not_overwrite_new_session() {
+    let scene = Scene::new("stale-stop-pause", &["a"]);
+    let started_flag = scene.root.join("hook-started");
+    let release_flag = scene.root.join("hook-release");
+    scene.pre_land(&format!(
+        "touch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\nexit 0",
+        started_flag.display(),
+        release_flag.display()
+    ));
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 11; }\n");
+
+    let scene_ref = &scene;
+    std::thread::scope(|s| {
+        let stop_thread = s.spawn(move || scene_ref.stop("a", "s1", Some(0), false));
+        wait_for("pre-land hook started", || started_flag.exists());
+
+        scene_ref.session_start("a", "s2");
+        tell(
+            scene_ref,
+            "a",
+            &["--key", "s2-todo", "--todo", "--text", "for s2"],
+        );
+        let mut pre_bg = base(&scene_ref.dir("a"), "s2", "PreToolUse");
+        pre_bg["tool_name"] = serde_json::json!("Bash");
+        pre_bg["tool_input"] =
+            serde_json::json!({"command": "sleep 60", "run_in_background": true});
+        scene_ref.hook(&pre_bg);
+
+        std::fs::write(&release_flag, "").unwrap();
+        let ans = stop_thread.join().unwrap();
+        assert!(ans.is_null(), "{ans}");
+    });
+
+    let st = scene.agent_status("a");
+    assert_eq!(st["session"], "s2", "{st}");
+    assert!(st["idle"].is_null(), "{st}");
+    assert!(
+        undelivered(&scene, "a")
+            .iter()
+            .any(|h| h["key"] == "s2-todo")
+    );
+    scene.session_end("a", "s2");
 }

@@ -100,12 +100,15 @@ fn parse_subagent_identity_and_previous_event_logs() {
     assert_eq!(restored.hook_name, "");
     assert_eq!(restored.subagent, None);
     let restored_turn_end = restored.turn_end.unwrap();
-    assert_eq!(restored_turn_end.settled(), Some(true));
+    assert_eq!(
+        restored_turn_end.disposition(),
+        aigit_agent::contract::TurnDisposition::Complete
+    );
     assert!(!restored_turn_end.can_continue);
 }
 
 #[test]
-fn parse_stop_and_unrelated_and_invalid_payloads() {
+fn parse_stop_dispositions_and_continued() {
     let host = Codex;
 
     // 按 Codex Hooks 文档（StopCommandInput）与旧版 adapters/spec.rs：正常结束
@@ -151,13 +154,44 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         })
     );
 
+    // A complete empty activity inventory is affirmative evidence. The current
+    // Codex Stop schema does not provide one, so ordinary Stop remains Unverified.
+    let stop_with_idle_inventory = host
+        .parse(
+            Some("Stop"),
+            &json!({
+                "hook_event_name": "Stop",
+                "background_tasks": []
+            }),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stop_with_idle_inventory.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Complete
+    );
+
+    // payload 不带 hook_event_name 时，回退到命令行 <hook> 参数
+    let cli_fallback = json!({
+        "session_id": "thr_6",
+        "cwd": "/work/repo",
+        "stop_hook_active": false
+    });
+    let ev = host.parse(Some("Stop"), &cli_fallback).unwrap().unwrap();
+    assert_eq!(ev.moment, Moment::TurnEnd);
+}
+
+#[test]
+fn parse_stop_failed_and_waiting_background_variants() {
+    let host = Codex;
+
     // Codex 报告被打断时有明确的未完成证据。
-    let stop_unsettled = json!({
+    let stop_interrupted = json!({
         "hook_event_name": "Stop",
         "stop_hook_active": false,
         "interrupted": true
     });
-    let ev = host.parse(None, &stop_unsettled).unwrap().unwrap();
+    let ev = host.parse(None, &stop_interrupted).unwrap().unwrap();
     assert_eq!(
         ev.turn_end,
         Some(TurnEnd {
@@ -175,7 +209,10 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(stop_with_error.turn_end.unwrap().settled(), Some(false));
+    assert_eq!(
+        stop_with_error.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Failed
+    );
 
     let stop_with_background = host
         .parse(
@@ -188,8 +225,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        stop_with_background.turn_end.unwrap().settled(),
-        Some(false)
+        stop_with_background.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::WaitingBackground
     );
 
     let stop_not_idle = host
@@ -199,33 +236,15 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(stop_not_idle.turn_end.unwrap().settled(), Some(false));
-
-    // A complete empty activity inventory is affirmative evidence. The current
-    // Codex Stop schema does not provide one, so ordinary Stop remains unknown.
-    let stop_with_idle_inventory = host
-        .parse(
-            Some("Stop"),
-            &json!({
-                "hook_event_name": "Stop",
-                "background_tasks": []
-            }),
-        )
-        .unwrap()
-        .unwrap();
     assert_eq!(
-        stop_with_idle_inventory.turn_end.unwrap().settled(),
-        Some(true)
+        stop_not_idle.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::WaitingBackground
     );
+}
 
-    // payload 不带 hook_event_name 时，回退到命令行 <hook> 参数
-    let cli_fallback = json!({
-        "session_id": "thr_6",
-        "cwd": "/work/repo",
-        "stop_hook_active": false
-    });
-    let ev = host.parse(Some("Stop"), &cli_fallback).unwrap().unwrap();
-    assert_eq!(ev.moment, Moment::TurnEnd);
+#[test]
+fn parse_unrelated_session_end_interrupt_and_invalid_payloads() {
+    let host = Codex;
 
     // 按 codex-cli 0.173.0 HooksListResponse：与本适配无关的 hook 返回 Ok(None)
     for unrelated in [
@@ -266,8 +285,8 @@ fn parse_stop_and_unrelated_and_invalid_payloads() {
         .unwrap();
     assert_eq!(interrupted.moment, Moment::TurnEnd);
     assert_eq!(
-        interrupted.turn_end.as_ref().unwrap().settled(),
-        Some(false)
+        interrupted.turn_end.as_ref().unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Failed
     );
     let continue_reply = Reply::Continue {
         reason: "retry".into(),

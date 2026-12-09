@@ -5,7 +5,7 @@ use super::config::Config;
 use super::hold::{
     BgSource, acquire_background, drain_agent_foreground, expire_stale, promote_to_background,
     refresh_background, release_agent_background, release_by_tool_id, release_matching,
-    remove_source, strip_provisional_bg, tool_key,
+    remove_source, strip_pending_bg, tool_key,
 };
 use super::place::Place;
 use super::state::{DirState, HoldKind};
@@ -36,7 +36,7 @@ fn collect_promotable_foreground(state: &DirState, agent: &str) -> Vec<(String, 
 ///   upgrade into `agent`'s confirmed `Background` sources in ONE `aigit hold` call,
 ///   then foreground holds are drained (acquire before release).
 /// - Strictly foreground holds (`may_promote_async == false`) and unconfirmed
-///   `Provisional` background sources are drained.
+///   `Pending` background sources are drained.
 pub fn on_before_model(state: &mut DirState, place: &Place, agent: &str, at: u64) {
     expire_stale(state, at);
     let to_promote = collect_promotable_foreground(state, agent);
@@ -44,21 +44,21 @@ pub fn on_before_model(state: &mut DirState, place: &Place, agent: &str, at: u64
         let secs = Config::load_for(place).background_hold;
         promote_to_background(state, place, agent, to_promote, at, secs);
     }
-    strip_provisional_bg(state, place, at, |a| a == agent);
+    strip_pending_bg(state, place, at, |a| a == agent);
     drain_agent_foreground(state, place, agent, at);
 }
 
 /// Handle `TurnStart` for `agent`: drain leftover foreground holds and
-/// provisional background sources.
+/// pending background sources.
 pub fn on_turn_start(state: &mut DirState, place: &Place, agent: &str, at: u64) {
     expire_stale(state, at);
     drain_agent_foreground(state, place, agent, at);
-    strip_provisional_bg(state, place, at, |a| a == agent);
+    strip_pending_bg(state, place, at, |a| a == agent);
 }
 
 /// Promote any unclosed async-capable foreground holds for `agent` and confirm
-/// `agent`'s background lease at `TurnEnd(background: true)` in ONE `aigit hold`
-/// call with zero unheld gap (S-05).
+/// `agent`'s background hold at `TurnEnd(background: true)` in ONE `aigit hold`
+/// call with zero unheld gap.
 pub fn confirm_turn_background(
     state: &mut DirState,
     place: &Place,

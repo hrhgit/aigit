@@ -5,26 +5,13 @@
 
 mod common;
 
-use common::{Scene, wait_for};
+use common::{Scene, alarm_kinds_from, tell, undelivered, undelivered_from, wait_for};
 use serde_json::Value;
 
-fn tell(scene: &Scene, dir: &str, args: &[&str]) -> Value {
-    let mut all = vec!["tell"];
-    all.extend_from_slice(args);
-    scene.agent(&scene.dir(dir), &all)
-}
-
-fn alarm_kinds(status: &Value) -> Vec<String> {
-    status["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["kind"].as_str().unwrap().to_string())
-        .collect()
-}
-
-fn held(status: &Value) -> Vec<Value> {
-    status["held"].as_array().unwrap().clone()
+fn run_plugins(scene: &Scene) {
+    wait_for("aigit plugin run finishes", || {
+        scene.aigit(&scene.repo, &["plugin", "run"])["running"] == false
+    });
 }
 
 #[test]
@@ -52,13 +39,13 @@ fn session_ended_with_only_notes_left_raises_no_alarm() {
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 1; }\n");
     // The plugin's note waits for a change of its file. Landing says nothing.
-    let before = held(&scene.agent_status("a"));
+    let before = undelivered_from(&scene.agent_status("a"));
     assert!(!before.is_empty(), "{before:?}");
     assert!(before.iter().all(|p| p["todo"] == false), "{before:?}");
     scene.session_end("a", "s1");
     let status = scene.agent_status("a");
-    assert!(held(&status).is_empty(), "{status}");
-    assert!(alarm_kinds(&status).is_empty(), "{status}");
+    assert!(undelivered_from(&status).is_empty(), "{status}");
+    assert!(alarm_kinds_from(&status).is_empty(), "{status}");
     // The next session hears only the reminder.
     let said = Scene::said(&scene.session_start("a", "s2"));
     assert!(said.contains("git commit"), "{said}");
@@ -89,10 +76,10 @@ fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session
     );
     scene.session_end("a", "s1");
     let status = scene.agent_status("a");
-    assert_eq!(alarm_kinds(&status), ["session_ended"], "{status}");
+    assert_eq!(alarm_kinds_from(&status), ["session_ended"], "{status}");
     let text = status["alarms"][0]["text"].as_str().unwrap();
     assert!(text.contains("要它办的事"), "{text}");
-    let left = held(&status);
+    let left = undelivered_from(&status);
     assert_eq!(left.len(), 1, "{status}");
     assert_eq!(left[0]["todo"], true);
     // The new session starts with the reminder only.
@@ -102,7 +89,7 @@ fn session_ended_with_a_todo_alarms_and_hands_it_over_at_a_turn_end_next_session
         !said.contains("主干坏了") && !said.contains("知道就行"),
         "{said}"
     );
-    assert!(alarm_kinds(&scene.agent_status("a")).is_empty());
+    assert!(alarm_kinds_from(&scene.agent_status("a")).is_empty());
     // Not touched in the turn: handed over at its end.
     let answer = scene.stop("a", "s2", None, false);
     assert_eq!(
@@ -141,9 +128,9 @@ fn notes_after_the_session_ended_are_not_kept() {
     scene.aigit(&scene.repo, &["plugin", "run"]);
     wait_for("a marked", || scene.state("a")["inbox"]["stirred"].is_u64());
     let status = scene.agent_status("a");
-    assert!(held(&status).is_empty(), "{status}");
+    assert!(undelivered_from(&status).is_empty(), "{status}");
     assert!(status["landing"].as_array().unwrap().is_empty(), "{status}");
-    assert!(alarm_kinds(&status).is_empty(), "{status}");
+    assert!(alarm_kinds_from(&status).is_empty(), "{status}");
     // A todo is kept.
     let told = tell(
         &scene,
@@ -218,19 +205,11 @@ fn publish_from_hook_sets_aigit_agent_with_host_and_session() {
     );
 }
 
-/// Arch #15:
-/// 1. Switching sessions without `SessionEnd` (e.g. agy) closes the old session
-///    and drops its notes instead of leaking them into the new session.
-/// 2. Leftover `due` marks from a previous finished turn do not leak into the
-///    next turn.
-/// 3. A subagent `SessionStart` is ignored and never overwrites `reminded` or
-///    clears the main session's `last_files`.
 #[test]
-fn session_switch_without_end_drops_notes_clears_due_and_ignores_subagent_start() {
-    let scene = Scene::new("arch15-session", &["a"]);
+fn subagent_session_start_is_ignored_and_due_clears_on_turn_end() {
+    let scene = Scene::new("sub-start-and-due", &["a"]);
     let dir = scene.dir("a");
 
-    // 1. Subagent SessionStart must not touch main session's `reminded` or `last_files`.
     let sub_start = serde_json::json!({
         "hookEventName": "SessionStart",
         "conversationId": "sub-1",
@@ -243,7 +222,7 @@ fn session_switch_without_end_drops_notes_clears_due_and_ignores_subagent_start(
         serde_json::from_slice::<Value>(&out.stdout).unwrap(),
         serde_json::json!({})
     );
-    // Main session still gets its own reminder afterwards.
+
     let main_start = serde_json::json!({
         "hookEventName": "SessionStart",
         "conversationId": "main-1",
@@ -251,13 +230,8 @@ fn session_switch_without_end_drops_notes_clears_due_and_ignores_subagent_start(
         "cwd": dir
     });
     let out = scene.host_hook("agy", "SessionStart", &main_start);
-    assert!(
-        String::from_utf8_lossy(&out.stdout).contains("git commit"),
-        "main session must still receive reminder after subagent SessionStart"
-    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("git commit"));
 
-    // 2. Hang a note in `main-1` on agy, trigger it (queues `due` because agy
-    //    cannot reply on PostToolUse), then finish the turn cleanly.
     tell(
         &scene,
         "a",
@@ -295,7 +269,6 @@ fn session_switch_without_end_drops_notes_clears_due_and_ignores_subagent_start(
         "continuationActive": false
     });
     assert!(scene.host_hook("agy", "Stop", &stop).status.success());
-    // Next turn's PreInvocation must NOT leak the old turn's leftover `due` note.
     let pre = serde_json::json!({
         "hookEventName": "PreInvocation",
         "conversationId": "main-1",
@@ -304,14 +277,39 @@ fn session_switch_without_end_drops_notes_clears_due_and_ignores_subagent_start(
         "invocationNum": 1
     });
     let out = scene.host_hook("agy", "PreInvocation", &pre);
-    assert!(
-        !String::from_utf8_lossy(&out.stdout).contains("旧回合的附注"),
-        "leftover due note must be cleared on finished turn end: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("旧回合的附注"));
+}
 
-    // 3. Switch directly to a brand-new conversation `main-2` without `SessionEnd`:
-    //    old session's notes must be dropped.
+#[test]
+fn session_switch_without_end_drops_old_notes() {
+    let scene = Scene::new("switch-no-end", &["a"]);
+    let dir = scene.dir("a");
+    let start1 = serde_json::json!({
+        "hookEventName": "SessionStart",
+        "conversationId": "main-1",
+        "rootConversationId": "main-1",
+        "cwd": dir
+    });
+    assert!(
+        scene
+            .host_hook("agy", "SessionStart", &start1)
+            .status
+            .success()
+    );
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "n1",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-x：旧附注",
+        ],
+    );
+    assert_eq!(undelivered(&scene, "a").len(), 1);
+
     let start2 = serde_json::json!({
         "hookEventName": "SessionStart",
         "conversationId": "main-2",
@@ -324,9 +322,80 @@ fn session_switch_without_end_drops_notes_clears_due_and_ignores_subagent_start(
             .status
             .success()
     );
+    assert!(undelivered(&scene, "a").is_empty());
+}
+
+#[test]
+fn late_turn_end_after_session_end_does_not_resurrect_session() {
+    let scene = Scene::new("late-turn-end-ended", &["a"]);
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "f.txt", "unlanded work\n");
+    scene.session_end("a", "sa");
+    assert!(scene.state("a")["session"]["ended"].is_u64());
+
+    assert!(scene.stop("a", "sa", None, false).is_null());
+    let st = scene.state("a");
+    assert!(st["session"]["ended"].is_u64(), "{st}");
+    assert!(st["session"]["idle"].is_null(), "{st}");
     assert!(
-        held(&scene.agent_status("a")).is_empty(),
-        "switching sessions without SessionEnd must drop old notes: {}",
-        scene.agent_status("a")
+        alarm_kinds_from(&scene.agent_status("a"))
+            .iter()
+            .any(|k| k == "session_ended")
     );
+}
+
+#[test]
+fn rejected_landing_then_session_end_still_raises_alarm() {
+    let scene = Scene::new("reject-session-end", &["a"]);
+    scene.pre_land("echo 'tests failed'; exit 1");
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "f.txt", "unlanded edit\n");
+
+    let stop1 = scene.stop("a", "s1", Some(0), false);
+    assert_eq!(stop1["decision"], "block", "{stop1}");
+    assert!(scene.stop("a", "s1", Some(0), true).is_null());
+    scene.session_end("a", "s1");
+
+    assert!(
+        alarm_kinds_from(&scene.agent_status("a"))
+            .iter()
+            .any(|k| k == "session_ended")
+    );
+    assert_eq!(scene.on_main("f.txt").unwrap(), "one\ntwo\nthree\n");
+}
+
+#[test]
+fn session_ended_alarm_clears_after_commits_land_cleanly() {
+    let scene = Scene::new("session-end-clear", &["a"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    let allow = scene.root.join("allow");
+    scene.pre_land(&format!(
+        "if [ -e '{}' ]; then exit 0; fi\necho 'deny once'; exit 1",
+        allow.display()
+    ));
+
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 102; }\n");
+    let stop1 = scene.stop("a", "s1", Some(0), false);
+    assert_eq!(stop1["decision"], "block", "{stop1}");
+    assert!(scene.stop("a", "s1", Some(0), true).is_null());
+    scene.session_end("a", "s1");
+    assert!(
+        alarm_kinds_from(&scene.agent_status("a"))
+            .iter()
+            .any(|k| k == "session_ended")
+    );
+
+    std::fs::write(&allow, "").unwrap();
+    scene.git(&scene.dir("a"), &["commit", "-qam", "fix 1"]);
+    assert_eq!(scene.aigit(&scene.dir("a"), &["land"])["ok"], true);
+    scene.write("a", "src/lib.rs", "pub fn x() { 103; }\n");
+    scene.git(&scene.dir("a"), &["commit", "-qam", "fix 2"]);
+    assert_eq!(scene.aigit(&scene.dir("a"), &["land"])["ok"], true);
+    scene.settle();
+    run_plugins(&scene);
+
+    let st = scene.agent_status("a");
+    assert!(alarm_kinds_from(&st).is_empty(), "{st}");
+    assert!(undelivered_from(&st).is_empty(), "{st}");
 }

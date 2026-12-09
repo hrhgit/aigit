@@ -234,7 +234,7 @@ fn caught_up_skip_and_status_hide_agree_via_is_idle_without_work() {
 }
 
 #[test]
-fn l10_codex_short_turn_idle_with_unlanded_work_raises_unlanded_alarm() {
+fn codex_short_turn_idle_with_unlanded_work_raises_unlanded_alarm() {
     let scene = Scene::new("l10-unlanded", &["a"]);
     scene.config("aigit-agent.alarmAfter", "0");
     let dir_a = scene.dir("a");

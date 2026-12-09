@@ -14,7 +14,7 @@ fn a_directory_that_took_in_what_was_dropped_is_left_a_note() {
     scene.session_start("b", "sb");
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("main brought into b", || {
+    wait_for("main caught up into b", || {
         std::fs::read_to_string(scene.dir("b").join("g.txt"))
             .ok()
             .as_deref()

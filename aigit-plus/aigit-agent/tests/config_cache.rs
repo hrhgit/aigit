@@ -4,69 +4,9 @@
 
 mod common;
 
-use common::Scene;
-use serde_json::{Value, json};
+use common::{Scene, hook_git_trace, post_tool};
+use serde_json::json;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
-
-fn collect_trace_git_cmds(trace_dir: &Path) -> Vec<String> {
-    let mut gits = Vec::new();
-    for entry in fs::read_dir(trace_dir).unwrap().flatten() {
-        for line in fs::read_to_string(entry.path()).unwrap_or_default().lines() {
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if event["event"] != "start" {
-                continue;
-            }
-            let Some(argv) = event["argv"].as_array() else {
-                continue;
-            };
-            let mut words = argv.iter().skip(1).filter_map(Value::as_str);
-            while let Some(word) = words.next() {
-                if word == "-C" || word == "-c" {
-                    words.next();
-                } else if !word.starts_with('-') {
-                    gits.push(word.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    gits
-}
-
-fn run_hook_traced(
-    scene: &Scene,
-    trace_name: &str,
-    hook: &str,
-    payload: &Value,
-) -> (Vec<String>, String) {
-    let trace = scene.root.join(trace_name);
-    fs::create_dir_all(&trace).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", hook])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    scene.env(&mut cmd);
-    cmd.env("GIT_TRACE2_EVENT", &trace);
-    let mut child = cmd.spawn().unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(payload.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    (
-        collect_trace_git_cmds(&trace),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
-}
 
 /// Regression for #11 item 4: `config-cache.json` is written on cold miss, warm
 /// hooks spawn 0 `git config`, and editing `.git/config`, an included file, or a
@@ -91,7 +31,7 @@ fn config_cache_hits_warm_and_invalidates_on_config_include_and_global_edits() {
     });
 
     // 1. Cold call populates `.git/aigit/agent/config-cache.json`.
-    let (cold_gits, _) = run_hook_traced(&scene, "tr-cold", "PreToolUse", &pre_bash);
+    let (cold_gits, _) = hook_git_trace(&scene, "tr-cold", "PreToolUse", &pre_bash);
     assert_eq!(
         cold_gits.iter().filter(|g| g.as_str() == "config").count(),
         1,
@@ -100,7 +40,7 @@ fn config_cache_hits_warm_and_invalidates_on_config_include_and_global_edits() {
     assert!(cache_file.is_file(), "config-cache.json must be created");
 
     // 2. Warm call hits cache with 0 `git config`.
-    let (warm_gits, _) = run_hook_traced(&scene, "tr-warm", "PreToolUse", &pre_bash);
+    let (warm_gits, _) = hook_git_trace(&scene, "tr-warm", "PreToolUse", &pre_bash);
     assert_eq!(
         warm_gits.iter().filter(|g| g.as_str() == "config").count(),
         0,
@@ -111,20 +51,20 @@ fn config_cache_hits_warm_and_invalidates_on_config_include_and_global_edits() {
     let extra = scene.root.join("extra.cfg");
     fs::write(&extra, "[aigit-agent]\n\tcheck = ./inc-check\n").unwrap();
     scene.config("include.path", extra.to_str().unwrap());
-    let (after_inc, _) = run_hook_traced(&scene, "tr-inc1", "PreToolUse", &pre_bash);
+    let (after_inc, _) = hook_git_trace(&scene, "tr-inc1", "PreToolUse", &pre_bash);
     assert_eq!(
         after_inc.iter().filter(|g| g.as_str() == "config").count(),
         1,
         "adding include.path must invalidate cache: {after_inc:?}"
     );
-    let (warm_inc, _) = run_hook_traced(&scene, "tr-inc-warm", "PreToolUse", &pre_bash);
+    let (warm_inc, _) = hook_git_trace(&scene, "tr-inc-warm", "PreToolUse", &pre_bash);
     assert_eq!(
         warm_inc.iter().filter(|g| g.as_str() == "config").count(),
         0,
         "warm hook with include must hit cache: {warm_inc:?}"
     );
     fs::write(&extra, "[aigit-agent]\n\tcheck = ./inc-check-v2\n").unwrap();
-    let (after_inc_edit, _) = run_hook_traced(&scene, "tr-inc2", "PreToolUse", &pre_bash);
+    let (after_inc_edit, _) = hook_git_trace(&scene, "tr-inc2", "PreToolUse", &pre_bash);
     assert_eq!(
         after_inc_edit
             .iter()
@@ -140,7 +80,7 @@ fn config_cache_hits_warm_and_invalidates_on_config_include_and_global_edits() {
         "[aigit-agent]\n\twake = false\n",
     )
     .unwrap();
-    let (after_global, _) = run_hook_traced(&scene, "tr-global", "PreToolUse", &pre_bash);
+    let (after_global, _) = hook_git_trace(&scene, "tr-global", "PreToolUse", &pre_bash);
     assert_eq!(
         after_global
             .iter()
@@ -191,9 +131,57 @@ fn fractional_turn_end_wait_reports_config_error() {
         "tool_name": "Bash",
         "tool_input": {"command": "ls"},
     });
-    let (_, stderr) = run_hook_traced(&scene, "tr-dec", "PreToolUse", &pre_bash);
+    let (_, stderr) = hook_git_trace(&scene, "tr-dec", "PreToolUse", &pre_bash);
     assert!(
         stderr.contains("turnEndWait") && stderr.contains("0.2"),
         "fractional turnEndWait must report error on stderr: {stderr}"
     );
+}
+
+#[test]
+fn hot_path_spawns_zero_git_config_when_unconfigured() {
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return;
+    }
+    let scene = Scene::new("zero-config-hot", &["a"]);
+    scene.session_start("a", "s1");
+
+    let ls = post_tool(&scene.dir("a"), "s1", "Bash", json!({"command": "ls"}));
+    let (gits_ls_cold, _) = hook_git_trace(&scene, "trace-ls-cold", "PostToolUse", &ls);
+    assert!(
+        gits_ls_cold
+            .iter()
+            .filter(|g| g.as_str() == "config")
+            .count()
+            <= 1
+    );
+    let (gits_ls_warm, _) = hook_git_trace(&scene, "trace-ls-warm", "PostToolUse", &ls);
+    assert!(
+        !gits_ls_warm.iter().any(|g| g == "config"),
+        "{gits_ls_warm:?}"
+    );
+
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 21; }\n");
+    let read = post_tool(
+        &scene.dir("a"),
+        "s1",
+        "Read",
+        json!({"file_path": scene.dir("a").join("f.txt")}),
+    );
+    let (gits_rd, _) = hook_git_trace(&scene, "trace-rd", "PostToolUse", &read);
+    assert!(!gits_rd.iter().any(|g| g == "config"), "{gits_rd:?}");
+
+    let ct = post_tool(
+        &scene.dir("a"),
+        "s1",
+        "Bash",
+        json!({"command": "cargo test"}),
+    );
+    let (gits_ct, _) = hook_git_trace(&scene, "trace-ct", "PostToolUse", &ct);
+    assert!(!gits_ct.iter().any(|g| g == "config"), "{gits_ct:?}");
+
+    scene.config("aigit-agent.check", "./custom-check");
+    scene.checked_bash("a", "s1", "./custom-check --fast");
+    assert!(scene.stop("a", "s1", None, false).is_null());
+    assert!(!scene.queue().is_empty());
 }

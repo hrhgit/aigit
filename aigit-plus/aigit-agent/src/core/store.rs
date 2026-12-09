@@ -4,12 +4,12 @@
 //! Each directory has two data files under `<data>/agent/dirs/`:
 //! - `<hash>.json`: full [`DirState`] (one type, one read path);
 //! - `<hash>.seen.json`: hook-only `seen`/`writers` sidecar (`seen_store.rs`),
-//!   plus append-fast `<data>/agent/reads/<hash>.log` (`readlog.rs`).
+//!   plus append-fast `<data>/agent/reads/<hash>.log` (`looklog.rs`).
 //!
 //! All writes hold `<hash>.lock` (`aigit_plugin_kit::fsutil::FileLock`) and use
 //! atomic temp-rename writes. Non-`NotFound` IO errors propagate loudly.
 
-use super::readlog;
+use super::looklog;
 use super::seen_store;
 use super::state::{DirState, FORMAT, Session};
 use aigit_plugin_kit::fsutil::{self, FileLock};
@@ -135,9 +135,9 @@ fn sync_sidecars(
 ) -> Result<(), String> {
     seen_store::save_if_dirty(state_path, session, sync_file, sync_parent)?;
     session.seen_dirty = false;
-    if session.readlog_reset {
-        readlog::remove_for_state(state_path)?;
-        session.readlog_reset = false;
+    if session.looklog_reset {
+        looklog::remove_for_state(state_path)?;
+        session.looklog_reset = false;
     }
     Ok(())
 }
@@ -184,8 +184,8 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
             if seen_store::sidecar_path(&path).exists() {
                 s.session.seen_dirty = true;
             }
-            if readlog::log_path_for_state(&path).is_some_and(|p| p.exists()) {
-                s.session.readlog_reset = true;
+            if looklog::log_path_for_state(&path).is_some_and(|p| p.exists()) {
+                s.session.looklog_reset = true;
             }
             (s, true)
         }
@@ -195,7 +195,7 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
                 ..DirState::fresh(dir)
             };
             s.session.seen_dirty = true;
-            s.session.readlog_reset = true;
+            s.session.looklog_reset = true;
             (s, true)
         }
     };

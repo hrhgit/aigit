@@ -175,7 +175,7 @@ fn remove_corrupt_key(data: &Path, target_key: &str) {
     let wake_lock_path = dirs_dir.join(format!("{target_key}.wake.lock"));
     let state_file = dirs_dir.join(format!("{target_key}.json"));
     let sidecar = dirs_dir.join(format!("{target_key}.seen.json"));
-    let read_log = reads_dir.join(format!("{target_key}.log"));
+    let look_log = reads_dir.join(format!("{target_key}.log"));
 
     let Ok(Some(_lock)) = fsutil::try_lock_exclusive_checked(&lock_path) else {
         return;
@@ -195,7 +195,7 @@ fn remove_corrupt_key(data: &Path, target_key: &str) {
 
     let _ = fsutil::remove_file_with_retry(&sidecar);
     let _ = fsutil::remove_file_with_retry(&state_file);
-    let _ = fsutil::remove_file_with_retry(&read_log);
+    let _ = fsutil::remove_file_with_retry(&look_log);
     remove_key_temps(&dirs_dir, target_key);
     remove_key_temps(&reads_dir, target_key);
 }
@@ -209,7 +209,7 @@ fn remove_dead_key(data: &Path, dead_key: &str, expected_dir: Option<&str>) {
     let wake_lock_path = dirs_dir.join(format!("{dead_key}.wake.lock"));
     let state_file = dirs_dir.join(format!("{dead_key}.json"));
     let sidecar = dirs_dir.join(format!("{dead_key}.seen.json"));
-    let read_log = reads_dir.join(format!("{dead_key}.log"));
+    let look_log = reads_dir.join(format!("{dead_key}.log"));
 
     let Ok(Some(lock)) = fsutil::try_lock_exclusive_checked(&lock_path) else {
         return;
@@ -235,7 +235,7 @@ fn remove_dead_key(data: &Path, dead_key: &str, expected_dir: Option<&str>) {
 
     let _ = fsutil::remove_file_with_retry(&sidecar);
     let _ = fsutil::remove_file_with_retry(&state_file);
-    let _ = fsutil::remove_file_with_retry(&read_log);
+    let _ = fsutil::remove_file_with_retry(&look_log);
     remove_key_temps(&dirs_dir, dead_key);
     remove_key_temps(&reads_dir, dead_key);
 

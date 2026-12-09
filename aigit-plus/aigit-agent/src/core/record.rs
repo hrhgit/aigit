@@ -2,8 +2,8 @@
 //! the host says were written, a full `publish` after shell-like or unknown
 //! tools, nothing after tools known not to write.
 
-use super::look::Look;
 use super::place::Place;
+use super::snapshot::Snapshot;
 use super::state::DirState;
 use crate::contract::Tool;
 use aigit_plugin_kit::center::Client;
@@ -12,19 +12,19 @@ use std::path::PathBuf;
 /// What one tool call did, as far as landing is concerned.
 #[derive(Debug, Default)]
 pub struct Step {
-    /// The directory after the call, when a version was recorded.
-    pub look: Option<Look>,
+    /// The directory snapshot after the call, when a version was recorded.
+    pub snapshot: Option<Snapshot>,
     /// The version recorded before this call, when it is certainly the one
-    /// right before (see `DirState::version_seq`).
+    /// right before (see `RepoTrack::version_seq`).
     pub before: Option<String>,
-    /// Files the host says the call wrote (relative to the work directory).
+    /// Files the host says the call wrote (relative to the workdir).
     pub writes: Vec<String>,
     /// Files the call changed, as far as can be told.
     pub files: Vec<String>,
     /// The call changed something, even if not which files.
     pub touched: bool,
     /// `publish` recorded a new version solely because main caught up into the
-    /// directory (base advanced while user files were unchanged, M-06).
+    /// directory (base advanced while user files were unchanged).
     pub catch_up_only: bool,
 }
 
@@ -51,75 +51,75 @@ pub fn after_tool(state: &DirState, place: &Place, aigit: &Client, tool: &Tool) 
         }
         return step;
     };
-    let look = Look::from(&out);
-    step.before = before(state, &look);
+    let snap = Snapshot::from(&out);
+    step.before = before(state, &snap);
     let base_moved = {
         let old = state
             .repo
             .version_base
             .as_deref()
             .or(state.repo.base.as_deref());
-        let new = look.version_base.as_deref().or(look.base.as_deref());
+        let new = snap.version_base.as_deref().or(snap.base.as_deref());
         matches!((old, new), (Some(o), Some(n)) if o != n)
     };
     if tool.ok == Some(false) && paths.is_some() {
-        let catch_up_only = look.published.is_some()
+        let catch_up_only = snap.published.is_some()
             && step.before.is_some()
             && base_moved
-            && changed(state, place, &look, step.before.as_deref()).is_empty();
-        if look.published.is_none() || catch_up_only {
-            // A file-writing tool that failed without changing user files wrote nothing (S-10).
+            && changed(state, place, &snap, step.before.as_deref()).is_empty();
+        if snap.published.is_none() || catch_up_only {
+            // A file-writing tool that failed without changing user files wrote nothing.
             step.writes.clear();
             step.catch_up_only = catch_up_only;
-            step.look = Some(look);
+            step.snapshot = Some(snap);
             return step;
         }
     }
     step.files = match paths {
         Some(_) => step.writes.clone(),
-        None => changed(state, place, &look, step.before.as_deref()),
+        None => changed(state, place, &snap, step.before.as_deref()),
     };
     step.catch_up_only = paths.is_none()
-        && look.published.is_some()
+        && snap.published.is_some()
         && step.before.is_some()
         && base_moved
         && step.files.is_empty();
     step.touched = !step.files.is_empty()
-        || (paths.is_none() && look.published.is_some() && !step.catch_up_only);
-    step.look = Some(look);
+        || (paths.is_none() && snap.published.is_some() && !step.catch_up_only);
+    step.snapshot = Some(snap);
     step
 }
 
 /// The version recorded before this step, when the state file certainly
 /// knows it: the same change, and this step's version is the next one (or
 /// nothing new was recorded and it is the same one).
-fn before(state: &DirState, look: &Look) -> Option<String> {
-    if look.change.is_none() || state.repo.change != look.change {
+fn before(state: &DirState, snap: &Snapshot) -> Option<String> {
+    if snap.change.is_none() || state.repo.change != snap.change {
         return None;
     }
-    let next = match look.published {
-        Some(_) => look.version_seq == state.repo.version_seq + 1,
-        None => look.version == state.repo.version,
+    let next = match snap.published {
+        Some(_) => snap.version_seq == state.repo.version_seq + 1,
+        None => snap.version == state.repo.version,
     };
     next.then(|| state.repo.version.clone()).flatten()
 }
 
 /// Files a shell-like call changed: between the version before and the one
-/// after, less what main brought in meanwhile. On the first version of a new
+/// after, less what main caught up meanwhile. On the first version of a new
 /// change (`before` is `None`, `version_seq == 1`), diff against the version's
 /// own base so `step.files` is not dropped.
-fn changed(state: &DirState, place: &Place, look: &Look, before: Option<&str>) -> Vec<String> {
-    let Some(after) = look.version.as_deref() else {
+fn changed(state: &DirState, place: &Place, snap: &Snapshot, before: Option<&str>) -> Vec<String> {
+    let Some(after) = snap.version.as_deref() else {
         return Vec::new();
     };
-    if look.published.is_none() {
+    if snap.published.is_none() {
         return Vec::new();
     }
     let Some(before) = before else {
-        if look.version_seq != 1 {
+        if snap.version_seq != 1 {
             return Vec::new();
         }
-        let Some(base) = look.version_base.as_deref().or(look.base.as_deref()) else {
+        let Some(base) = snap.version_base.as_deref().or(snap.base.as_deref()) else {
             return Vec::new();
         };
         return diff(place, base, after);
@@ -132,7 +132,7 @@ fn changed(state: &DirState, place: &Place, look: &Look, before: Option<&str>) -
         .version_base
         .as_deref()
         .or(state.repo.base.as_deref());
-    let new = look.version_base.as_deref().or(look.base.as_deref());
+    let new = snap.version_base.as_deref().or(snap.base.as_deref());
     if let (Some(old), Some(new)) = (old, new)
         && old != new
     {
@@ -147,21 +147,21 @@ pub fn diff(place: &Place, a: &str, b: &str) -> Vec<String> {
     aigit_plugin_kit::git::diff_names_at(&place.repo_dirs(), a, b).unwrap_or_default()
 }
 
-/// HEAD of the work directory.
+/// HEAD of the workdir.
 pub fn head(place: &Place) -> Option<String> {
     place
         .head_fast()
         .or_else(|| place.git(&["rev-parse", "--verify", "-q", "HEAD"]).ok())
 }
 
-/// HEAD of the work directory as aigit saw it when it said `look`, just now.
-pub fn head_of(place: &Place, look: &Look) -> Option<String> {
-    look.head.clone().or_else(|| compat_head_from_git(place))
+/// HEAD of the workdir as aigit saw it when it returned `snap`, just now.
+pub fn head_of(place: &Place, snap: &Snapshot) -> Option<String> {
+    snap.head.clone().or_else(|| compat_head_from_git(place))
 }
 
 /// 兼容过渡：第十轮之前的旧版 `aigit` 在 `status`/`publish` 回答里未带 `head`（或为 `null`），
 /// 此时退回读当前工作目录的 `HEAD`。
-/// 删除条件：确认所有已部署的 `aigit` 均返回 `head` 字段后，删掉此回退并直接用 `look.head`。
+/// 删除条件：确认所有已部署的 `aigit` 均返回 `head` 字段后，删掉此回退并直接用 `snap.head`。
 fn compat_head_from_git(place: &Place) -> Option<String> {
     head(place)
 }
@@ -177,37 +177,37 @@ pub fn clean(place: &Place) -> bool {
 /// (the HEAD recorded at this agent's previous admitted hook), ignoring commits
 /// from main and aigit's own catch-up merges, when HEAD moved and nothing is
 /// left uncommitted. When `prev_head` is `None` (first `AfterTool` after
-/// fresh/recovered state, M-17) and a shell-like tool ran, falls back to
-/// `look.base` as the comparison baseline.
+/// fresh/recovered state) and a shell-like tool ran, falls back to `snap.base`
+/// as the comparison baseline.
 pub fn committed_subject(
     prev_head: Option<&str>,
     place: &Place,
-    look: &Look,
+    snap: &Snapshot,
     head: Option<&str>,
     may_have_committed: bool,
 ) -> Option<String> {
     let new = head?;
     let old = match prev_head {
         Some(old) => old,
-        None if may_have_committed && look.version.is_some() => look.base.as_deref()?,
+        None if may_have_committed && snap.version.is_some() => snap.base.as_deref()?,
         None => return None,
     };
     if old == new {
         return None;
     }
-    let subject = own_commit_subject(place, new, &[old], look.base.as_deref())?;
+    let subject = own_commit_subject(place, new, &[old], snap.base.as_deref())?;
     clean(place).then_some(subject)
 }
 
 /// Subject of the newest unlanded local commit made on this directory's branch
 /// (between `base` / kernel `last_landed.head` and `HEAD`, skipping aigit
-/// catch-up merges), used by non-commit landing signals (#97) so agent-written
+/// catch-up merges), used by non-commit landing signals so agent-written
 /// commit messages are preserved instead of falling back to `dir：files`.
 /// Runs zero `git` commands when `HEAD == base` or `HEAD == last_landed.head`.
-pub fn unlanded_branch_subject(state: &DirState, place: &Place, look: &Look) -> Option<String> {
-    let head = look.head.as_deref().or(state.repo.head.as_deref())?;
-    let base = look.base.as_deref().or(state.repo.base.as_deref())?;
-    let landed_head = look.last_landed.as_ref().and_then(|ll| ll.head.as_deref());
+pub fn unlanded_branch_subject(state: &DirState, place: &Place, snap: &Snapshot) -> Option<String> {
+    let head = snap.head.as_deref().or(state.repo.head.as_deref())?;
+    let base = snap.base.as_deref().or(state.repo.base.as_deref())?;
+    let landed_head = snap.last_landed.as_ref().and_then(|ll| ll.head.as_deref());
     if head == base || landed_head == Some(head) {
         return None;
     }
@@ -304,26 +304,26 @@ fn is_legacy_catch_up_merge_subject(second_parent: &str, subject: &str) -> bool 
 
 /// The directory works on another change now (the old one landed or was
 /// closed): clear every field scoped to the previous change via `close_change`.
-pub fn switch(state: &mut DirState, look: &Look) {
-    if look.change != state.repo.change {
+pub fn switch(state: &mut DirState, snap: &Snapshot) {
+    if snap.change != state.repo.change {
         if state.repo.change.is_some() {
             state.close_change();
         }
-        state.repo.change = look.change.clone();
+        state.repo.change = snap.change.clone();
     }
 }
 
 /// Remember what the directory looks like after this step.
-pub fn observe(state: &mut DirState, look: &Look, head: Option<String>) {
-    switch(state, look);
-    state.repo.version = look.version.clone();
-    state.repo.version_seq = look.version_seq;
-    state.repo.version_tree = look.version_tree.clone();
-    state.repo.version_base = look.version_base.clone();
-    if look.version.is_some() {
-        state.repo.recorded = look.version.clone();
+pub fn observe(state: &mut DirState, snap: &Snapshot, head: Option<String>) {
+    switch(state, snap);
+    state.repo.version = snap.version.clone();
+    state.repo.version_seq = snap.version_seq;
+    state.repo.version_tree = snap.version_tree.clone();
+    state.repo.version_base = snap.version_base.clone();
+    if snap.version.is_some() {
+        state.repo.recorded = snap.version.clone();
     }
-    state.repo.base = look.base.clone();
+    state.repo.base = snap.base.clone();
     if head.is_some() {
         state.repo.head = head;
     }

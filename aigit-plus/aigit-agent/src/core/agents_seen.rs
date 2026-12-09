@@ -128,11 +128,11 @@ impl DirState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::word::MAIN;
+    use super::super::note::MAIN;
     use super::*;
 
     #[test]
-    fn m10_seen_and_writers_evict_lru_not_alphabetically() {
+    fn seen_and_writers_evict_lru_not_alphabetically() {
         let mut s = DirState::fresh("/w");
         s.note_seen(MAIN, "h1", &["Cargo.toml".into()]);
         for i in 0..MAX_WRITERS {

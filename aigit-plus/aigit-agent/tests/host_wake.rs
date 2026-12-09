@@ -194,91 +194,104 @@ fn codex_ephemeral_does_not_fall_back_to_caller_codex_home_env() {
 }
 
 #[cfg(unix)]
+struct UnixLineSink {
+    received: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl UnixLineSink {
+    fn start(sock: &Path) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let _ = fs::remove_file(sock);
+        let listener = UnixListener::bind(sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let recv_ref = Arc::clone(&received);
+        let stop_ref = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while !stop_ref.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let lines: Vec<String> = BufReader::new(stream)
+                            .lines()
+                            .map_while(Result::ok)
+                            .collect();
+                        recv_ref.lock().unwrap().extend(lines);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            received,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn has_lines(&self) -> bool {
+        !self.received.lock().unwrap().is_empty()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for UnixLineSink {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn run_claude_with_socket(scene: &Scene, hook: &str, payload: &Value, sock_path: &Path) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    cmd.args(["hook", "claude", hook])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    scene.env(&mut cmd);
+    cmd.env("CLAUDE_CODE_MESSAGING_SOCKET", sock_path)
+        .env("CLAUDE_CODE_MESSAGING_TOKEN", "tok-123");
+    let mut child = cmd.spawn().unwrap();
+    common::write_stdin(&mut child, payload.to_string().as_bytes(), false);
+    assert!(child.wait_with_output().unwrap().status.success());
+}
+
+#[cfg(unix)]
 #[test]
 fn claude_wake_direct_pid_lookup_and_unbounded_scan_past_128_files() {
-    use std::io::{BufRead, BufReader};
-    use std::os::unix::net::UnixListener;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
     let scene = Scene::new("host-wake-claude-direct", &["a"]);
     let sock = scene.root.join("77777.sock");
-    let _ = fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let sock_fallback = scene.root.join("fb.sock");
+    let sink_direct = UnixLineSink::start(&sock);
+    let sink_fb = UnixLineSink::start(&sock_fallback);
 
-    let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let recv_ref = Arc::clone(&received);
-    let stop_ref = Arc::clone(&stop);
-    let server = std::thread::spawn(move || {
-        while !stop_ref.load(Ordering::Relaxed) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let lines: Vec<String> = BufReader::new(stream)
-                        .lines()
-                        .map_while(Result::ok)
-                        .collect();
-                    recv_ref.lock().unwrap().extend(lines);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-
-    // Populate 200 session files (> old 128 cap):
-    // 1. Direct `<pid>.json` (`77777.json`) matching `/.../77777.sock`.
     let sessions_dir = scene.home.join(".claude/sessions");
     fs::create_dir_all(&sessions_dir).unwrap();
     fs::write(
         sessions_dir.join("77777.json"),
-        json!({
-            "sessionId": "sess-direct",
-            "messagingSocketPath": sock,
-            "status": "idle"
-        })
-        .to_string(),
+        json!({"sessionId": "sess-direct", "messagingSocketPath": sock, "status": "idle"})
+            .to_string(),
     )
     .unwrap();
-    // 2. Non-matching filename `00001.json` for fallback scan past 128 newer noise files.
-    let sock_fallback = scene.root.join("fb.sock");
-    let _ = fs::remove_file(&sock_fallback);
-    let listener_fb = UnixListener::bind(&sock_fallback).unwrap();
-    listener_fb.set_nonblocking(true).unwrap();
-    let recv_fb: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-    let recv_fb_ref = Arc::clone(&recv_fb);
-    let stop_fb = Arc::clone(&stop);
-    let server_fb = std::thread::spawn(move || {
-        while !stop_fb.load(Ordering::Relaxed) {
-            match listener_fb.accept() {
-                Ok((stream, _)) => {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    let lines: Vec<String> = BufReader::new(stream)
-                        .lines()
-                        .map_while(Result::ok)
-                        .collect();
-                    recv_fb_ref.lock().unwrap().extend(lines);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(_) => break,
-            }
-        }
-    });
     fs::write(
         sessions_dir.join("00001.json"),
-        json!({
-            "sessionId": "sess-fallback",
-            "messagingSocketPath": sock_fallback,
-            "status": "idle"
-        })
-        .to_string(),
+        json!({"sessionId": "sess-fallback", "messagingSocketPath": sock_fallback, "status": "idle"})
+            .to_string(),
     )
     .unwrap();
     for i in 2..202 {
@@ -294,67 +307,47 @@ fn claude_wake_direct_pid_lookup_and_unbounded_scan_past_128_files() {
         .unwrap();
     }
 
-    let run_claude = |hook: &str, payload: &Value, sock_path: &Path| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        cmd.args(["hook", "claude", hook])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        scene.env(&mut cmd);
-        cmd.env("CLAUDE_CODE_MESSAGING_SOCKET", sock_path)
-            .env("CLAUDE_CODE_MESSAGING_TOKEN", "tok-123");
-        let mut child = cmd.spawn().unwrap();
-        common::write_stdin(&mut child, payload.to_string().as_bytes(), false);
-        let out = child.wait_with_output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-    };
-
-    // Test 1: direct lookup hits `77777.json` immediately.
-    run_claude(
+    run_claude_with_socket(
+        &scene,
         "SessionStart",
         &common::base(&scene.dir("a"), "sess-direct", "SessionStart"),
         &sock,
     );
     let mut stop_ev = common::base(&scene.dir("a"), "sess-direct", "Stop");
     stop_ev["background_tasks"] = json!([]);
-    run_claude("Stop", &stop_ev, &sock);
-    let t0 = Instant::now();
-    let (code, told) = tell_cmd(
-        &scene,
-        "a",
-        &["--key", "k1", "--todo", "--text", "直接找到"],
+    run_claude_with_socket(&scene, "Stop", &stop_ev, &sock);
+    assert_eq!(
+        tell_cmd(
+            &scene,
+            "a",
+            &["--key", "k1", "--todo", "--text", "直接找到"]
+        )
+        .0,
+        0
     );
-    let direct_ms = t0.elapsed().as_millis();
-    assert_eq!(code, 0, "{told}");
     assert_eq!(scene.agent_status("a")["woken"]["ok"], true);
-    assert!(!received.lock().unwrap().is_empty(), "direct lookup woke");
+    assert!(sink_direct.has_lines());
 
-    // Test 2: fallback scan finds `00001.json` past 200 newer files (no 128 cap).
-    run_claude(
+    run_claude_with_socket(
+        &scene,
         "SessionStart",
         &common::base(&scene.dir("a"), "sess-fallback", "SessionStart"),
         &sock_fallback,
     );
     let mut stop_fb_ev = common::base(&scene.dir("a"), "sess-fallback", "Stop");
     stop_fb_ev["background_tasks"] = json!([]);
-    run_claude("Stop", &stop_fb_ev, &sock_fallback);
-    let t1 = Instant::now();
-    let (code, told) = tell_cmd(
-        &scene,
-        "a",
-        &["--key", "k2", "--todo", "--text", "越过128上限"],
+    run_claude_with_socket(&scene, "Stop", &stop_fb_ev, &sock_fallback);
+    assert_eq!(
+        tell_cmd(
+            &scene,
+            "a",
+            &["--key", "k2", "--todo", "--text", "越过128上限"]
+        )
+        .0,
+        0
     );
-    let fallback_ms = t1.elapsed().as_millis();
-    assert_eq!(code, 0, "{told}");
     assert_eq!(scene.agent_status("a")["woken"]["ok"], true);
-    assert!(
-        !recv_fb.lock().unwrap().is_empty(),
-        "unbounded fallback scan woke past 200 files (direct={direct_ms}ms, fallback={fallback_ms}ms)"
-    );
-
-    stop.store(true, Ordering::Relaxed);
-    let _ = server.join();
-    let _ = server_fb.join();
+    assert!(sink_fb.has_lines());
 }
 
 #[test]

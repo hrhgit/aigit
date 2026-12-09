@@ -1,22 +1,11 @@
-//! Main brought into a work directory (docs/plus/agent/README.md, "主干会
+//! Main caught up into a work directory (docs/plus/agent/README.md, "主干会
 //! 并进正在干活的目录"): a note hung on the files whose content in the
 //! directory changed, not on its own work coming back from main; said when
 //! the agent changes one of them or reads it again, once.
 
 mod common;
 
-use common::{Scene, wait_for};
-
-/// Wait until main has been brought into `dir` and `file` there reads `text`.
-fn brought(scene: &Scene, dir: &str, file: &str, text: &str) {
-    wait_for("main brought in", || {
-        scene.status(dir)["caught_up_from"].is_string()
-            && std::fs::read_to_string(scene.dir(dir).join(file))
-                .ok()
-                .as_deref()
-                == Some(text)
-    });
-}
+use common::{Scene, wait_caught_up, wait_for};
 
 const TOLD: &str = "`g.txt`（第 1 行） 刚被主干的新内容改过，请重新读一下，再核对你这次的修改。";
 
@@ -27,7 +16,7 @@ fn own_landing_brought_back_is_not_told() {
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 1; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 1; }\n");
-    wait_for("main brought back into a", || {
+    wait_for("main caught up back into a", || {
         scene.status("a")["caught_up_from"].is_string()
     });
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
@@ -51,7 +40,7 @@ fn another_landing_brought_in_is_said_when_its_file_is_changed() {
     scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 2; }\n");
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "from a\n");
+    wait_caught_up(&scene, "b", "g.txt", "from a\n");
     // Not at the start of a turn, not at a change elsewhere.
     assert!(Scene::said(&scene.prompt("b", "sb")).is_empty());
     let said = Scene::said(&scene.edit("b", "sb", "f.txt", "b\n"));
@@ -79,7 +68,7 @@ fn own_and_another_landing_brought_in_together_name_only_the_other() {
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     // No hook in b in between: both come in as one stretch.
-    brought(&scene, "b", "g.txt", "from a\n");
+    wait_caught_up(&scene, "b", "g.txt", "from a\n");
     scene.prompt("b", "sb");
     let held = &scene.agent_status("b")["held"];
     assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
@@ -96,7 +85,7 @@ fn a_file_read_again_after_main_came_in_clears_note_silently() {
     assert!(Scene::said(&scene.read_file("b", "sb", "g.txt")).is_empty());
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "from a\n");
+    wait_caught_up(&scene, "b", "g.txt", "from a\n");
     // Reading it again sees the newest content and silently clears the caught-up note.
     let said = Scene::said(&scene.read_file("b", "sb", "g.txt"));
     assert!(
@@ -117,8 +106,8 @@ fn first_read_after_main_landed_before_work_is_not_told() {
     scene.edit("a", "sa", "f.txt", "one\ntwo-from-a\nthree\n");
     scene.edit("a", "sa", "g.txt", "g-from-a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "f.txt", "one\ntwo-from-a\nthree\n");
-    brought(&scene, "c", "g.txt", "g-from-a\n");
+    wait_caught_up(&scene, "b", "f.txt", "one\ntwo-from-a\nthree\n");
+    wait_caught_up(&scene, "c", "g.txt", "g-from-a\n");
 
     // b starts a session after main already caught up, then reads & edits f.txt.
     scene.session_start("b", "sb");
@@ -140,7 +129,7 @@ fn read_after_m1_then_unrelated_m2_does_not_falsely_report_first_file() {
     // M1 changes f.txt and merges into b BEFORE b ever reads f.txt.
     scene.edit("a", "sa", "f.txt", "one\nm1\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "f.txt", "one\nm1\nthree\n");
+    wait_caught_up(&scene, "b", "f.txt", "one\nm1\nthree\n");
 
     // b's first read of f.txt (without SessionStart or on-event) sees M1.
     assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
@@ -148,7 +137,7 @@ fn read_after_m1_then_unrelated_m2_does_not_falsely_report_first_file() {
     // M2 changes unrelated g.txt and merges into b.
     scene.edit("a", "sa", "g.txt", "m2\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "m2\n");
+    wait_caught_up(&scene, "b", "g.txt", "m2\n");
 
     // f.txt has NOT changed since b read it at M1: neither reading nor editing it warns.
     assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
@@ -164,8 +153,8 @@ fn several_files_brought_in_are_told_at_the_first_change_of_each() {
     scene.edit("a", "sa", "g.txt", "new g\n");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "new g\n");
-    brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
+    wait_caught_up(&scene, "b", "g.txt", "new g\n");
+    wait_caught_up(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "new g\nb\n"));
     assert!(said.contains(TOLD), "{said}");
     assert!(!said.contains("src/lib.rs"), "{said}");
@@ -190,8 +179,8 @@ fn reading_one_of_several_brought_in_files_clears_only_that_file() {
     scene.edit("a", "sa", "g.txt", "new g\n");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "new g\n");
-    brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
+    wait_caught_up(&scene, "b", "g.txt", "new g\n");
+    wait_caught_up(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     scene.prompt("b", "sb");
     // Reading g.txt silently clears only g.txt; src/lib.rs remains held.
     let said = Scene::said(&scene.read_file("b", "sb", "g.txt"));
@@ -220,8 +209,8 @@ fn due_file_from_silent_host_names_only_that_file() {
     scene.edit("a", "sa", "g.txt", "new g\n");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "new g\n");
-    brought(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
+    wait_caught_up(&scene, "b", "g.txt", "new g\n");
+    wait_caught_up(&scene, "b", "src/lib.rs", "pub fn x() { 3; }\n");
     // On a host that cannot reply after a tool (agy), editing g.txt queues it
     // as due; the next PreInvocation names only g.txt, leaving f.txt and
     // src/lib.rs held for later.
@@ -273,7 +262,7 @@ fn stirred_read_updates_head_so_later_shell_does_not_falsely_trigger_commit_sign
     // a lands g.txt; b catches up with main, advancing b's HEAD and stirring b.
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "from a\n");
+    wait_caught_up(&scene, "b", "g.txt", "from a\n");
     scene.aigit(&scene.repo, &["plugin", "run"]);
     wait_for("b stirred", || {
         scene.state("b")["inbox"]["stirred"].is_u64()
@@ -314,7 +303,7 @@ fn ended_or_finished_idle_dir_does_not_show_caught_up_in_status() {
     // a lands g.txt; b catches up and `on-event` runs while b is idle with no active change.
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "from a\n");
+    wait_caught_up(&scene, "b", "g.txt", "from a\n");
     scene.aigit(&scene.repo, &["plugin", "run"]);
 
     // While b stays finished/idle with no active change, status shows no caught-up note.
@@ -326,23 +315,25 @@ fn ended_or_finished_idle_dir_does_not_show_caught_up_in_status() {
     assert!(said.contains(TOLD), "{said}");
 }
 
+fn agy_call_text(scene: &Scene, hook: &str, payload: serde_json::Value) -> String {
+    let out = scene.host_hook("agy", hook, &payload);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[test]
 fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_sync() {
     let scene = Scene::new("caught-agy-range-full", &["a", "b"]);
     let b_dir = scene.dir("b");
     let g_path = b_dir.join("g.txt");
-    let agy_call = |hook: &str, payload: serde_json::Value| -> String {
-        let out = scene.host_hook("agy", hook, &payload);
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
 
-    // 1. b reads g.txt before main moves.
-    agy_call(
+    agy_call_text(
+        &scene,
         "SessionStart",
         serde_json::json!({"hookEventName": "SessionStart", "conversationId": "cb", "cwd": b_dir}),
     );
-    agy_call(
+    agy_call_text(
+        &scene,
         "PostToolUse",
         serde_json::json!({
             "hookEventName": "PostToolUse",
@@ -353,13 +344,12 @@ fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_syn
         }),
     );
 
-    // 2. a lands a change to g.txt and main merges into b.
     scene.edit("a", "sa", "g.txt", "line1-from-a\nline2-from-a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "line1-from-a\nline2-from-a\n");
+    wait_caught_up(&scene, "b", "g.txt", "line1-from-a\nline2-from-a\n");
 
-    // 3. b re-reads g.txt with explicit StartLine=1, EndLine=100 covering the ENTIRE 2-line file.
-    agy_call(
+    agy_call_text(
+        &scene,
         "PostToolUse",
         serde_json::json!({
             "hookEventName": "PostToolUse",
@@ -374,10 +364,10 @@ fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_syn
         }),
     );
 
-    // 4. b runs `aigit sync`, then edits g.txt -> must NOT warn "请重新读一下"!
     scene.aigit(&b_dir, &["sync"]);
     scene.write("b", "g.txt", "line1-from-a\nline2-from-b\n");
-    agy_call(
+    agy_call_text(
+        &scene,
         "PostToolUse",
         serde_json::json!({
             "hookEventName": "PostToolUse",
@@ -387,22 +377,31 @@ fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_syn
             "result": "Edited"
         }),
     );
-    let pre_out = agy_call(
+    let pre_out = agy_call_text(
+        &scene,
         "PreInvocation",
         serde_json::json!({"hookEventName": "PreInvocation", "conversationId": "cb", "cwd": b_dir}),
     );
-    assert!(
-        !pre_out.contains("请重新读"),
-        "full read covering 1-2 of 2 must clear caught-up across sync: {pre_out}"
-    );
+    assert!(!pre_out.contains("请重新读"), "{pre_out}");
+}
 
-    // 5. Contrast: byte-truncated `Partial read` without range args must NOT clear caught-up!
+#[test]
+fn agy_byte_truncated_partial_read_does_not_clear_caught_up() {
+    let scene = Scene::new("caught-agy-partial-bytes", &["a", "b"]);
+    let b_dir = scene.dir("b");
+    let f_path = b_dir.join("f.txt");
+
+    agy_call_text(
+        &scene,
+        "SessionStart",
+        serde_json::json!({"hookEventName": "SessionStart", "conversationId": "cb", "cwd": b_dir}),
+    );
     scene.edit("a", "sa", "f.txt", "big-from-a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "f.txt", "big-from-a\n");
-    let f_path = b_dir.join("f.txt");
-    // Seed f.txt as previously seen before a second main update.
-    agy_call(
+    wait_caught_up(&scene, "b", "f.txt", "big-from-a\n");
+
+    agy_call_text(
+        &scene,
         "PostToolUse",
         serde_json::json!({
             "hookEventName": "PostToolUse",
@@ -414,9 +413,10 @@ fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_syn
     );
     scene.edit("a", "sa", "f.txt", "big-from-a-v2\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "f.txt", "big-from-a-v2\n");
-    // Byte-truncated read with NO StartLine/EndLine args -> must NOT count as full read!
-    agy_call(
+    wait_caught_up(&scene, "b", "f.txt", "big-from-a-v2\n");
+
+    agy_call_text(
+        &scene,
         "PostToolUse",
         serde_json::json!({
             "hookEventName": "PostToolUse",
@@ -427,7 +427,8 @@ fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_syn
         }),
     );
     scene.write("b", "f.txt", "big-from-b\n");
-    agy_call(
+    agy_call_text(
+        &scene,
         "PostToolUse",
         serde_json::json!({
             "hookEventName": "PostToolUse",
@@ -437,12 +438,10 @@ fn agy_read_file_covering_whole_file_with_line_range_clears_caught_up_across_syn
             "result": "Edited"
         }),
     );
-    let pre_out2 = agy_call(
+    let pre_out = agy_call_text(
+        &scene,
         "PreInvocation",
         serde_json::json!({"hookEventName": "PreInvocation", "conversationId": "cb", "cwd": b_dir}),
     );
-    assert!(
-        pre_out2.contains("请重新读"),
-        "byte-truncated Partial read must NOT clear caught-up: {pre_out2}"
-    );
+    assert!(pre_out.contains("请重新读"), "{pre_out}");
 }

@@ -9,13 +9,13 @@
 
 use super::conflict;
 use super::events_targets::resolve_targets;
-use super::look::{LandingView, strings};
+use super::note::{CORE, Note};
 use super::outcome;
 use super::place::Place;
 use super::run::now;
+use super::snapshot::{LandingView, strings};
 use super::state::{self, DirState};
-use super::word::{CORE, Word};
-use super::{wake, words};
+use super::{texts, wake};
 use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::DirMap;
 use aigit_plugin_kit::util::{for_each_parallel, for_each_parallel_until};
@@ -240,13 +240,13 @@ fn update_one(
         current_open,
         views,
     );
-    // Only invoke `wake::ring_dir` when this directory is wake-eligible AND
+    // Only invoke `wake::wake_dir` when this directory is wake-eligible AND
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
-    // avoiding subprocess + fsync storms across idle 0-todo dirs (M-01).
+    // avoiding subprocess + fsync storms across idle 0-todo dirs.
     let has_todo = locked
         .state
         .inbox
-        .words
+        .notes
         .iter()
         .any(|w| w.todo && !w.finished())
         || locked.state.inbox.wake_dirty;
@@ -370,8 +370,8 @@ fn apply_dropped(state: &mut DirState, carrier: &Value) {
         // A note needs files to hang on: none named, nothing to say.
         return;
     }
-    let text = words::dropped(&paths, &commits);
-    state.put(Word::new(CORE, DROPPED, false, paths, text), false);
+    let text = texts::dropped(&paths, &commits);
+    state.put(Note::new(CORE, DROPPED, false, paths, text), false);
 }
 
 fn apply_queue_alarm(state: &mut DirState, dir: &str, entry: i64, data: &Value) {
@@ -383,13 +383,13 @@ fn apply_queue_alarm(state: &mut DirState, dir: &str, entry: i64, data: &Value) 
     let message = data["message"].as_str();
     let paths = outcome::version_files(Path::new(dir), version);
     // Non-blocking note: never hung without files so it never interrupts
-    // unrelated work, blocks Stop, or wakes an idle session (M-20).
+    // unrelated work, blocks Stop, or wakes an idle session.
     if paths.is_empty() {
         return;
     }
-    let text = words::queue_alarm(entry, waited, qstate, ahead, by, message);
-    let word = Word::new(CORE, &outcome::queue_alarm_key(entry), false, paths, text);
-    state.put(word, false);
+    let text = texts::queue_alarm(entry, waited, qstate, ahead, by, message);
+    let note = Note::new(CORE, &outcome::queue_alarm_key(entry), false, paths, text);
+    state.put(note, false);
 }
 
 fn owns(
@@ -408,7 +408,7 @@ fn owns(
 fn wake_all(data: &Path, dirs: &[String]) {
     let deadline = (dirs.len() > 1).then(|| Instant::now() + WAKE_BUDGET);
     for_each_parallel_until(dirs, deadline, |dir| {
-        if let Err(e) = wake::ring_dir(data, dir) {
+        if let Err(e) = wake::wake_dir(data, dir) {
             eprintln!("aigit-agent: {e}");
         }
     });
@@ -419,7 +419,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn l02_wanted_events_exclude_waiting_and_version() {
+    fn wanted_events_exclude_waiting_and_version() {
         let wanted: Vec<&str> = WANTED.split_whitespace().collect();
         assert!(!wanted.contains(&"waiting"));
         assert!(!wanted.contains(&"version"));

@@ -5,10 +5,10 @@
 //! (no local queue mirrors).
 
 use super::conflict;
-use super::look::Look;
 use super::outcome;
 use super::place::Place;
 use super::run::MAIN_REF;
+use super::snapshot::Snapshot;
 use super::state::DirState;
 use aigit_plugin_kit::center::Client;
 use serde_json::{Value, json};
@@ -40,27 +40,27 @@ pub fn land(
     state: &mut DirState,
     place: &Place,
     aigit: &Client,
-    look: &Look,
+    snap: &Snapshot,
     version: &str,
     message: &str,
     use_files_summary: bool,
 ) -> Landing {
-    let Some(change) = look.change.as_deref() else {
+    let Some(change) = snap.change.as_deref() else {
         return Landing::Nothing;
     };
     if conflict::blocked(state) {
         return Landing::Blocked;
     }
-    let already_handled = look.last_entry.as_ref().is_some_and(|e| {
+    let already_handled = snap.last_entry.as_ref().is_some_and(|e| {
         e.kind == "land"
             && e.version == version
             && (e.is_active() || matches!(e.state.as_str(), "landed" | "noop"))
-    }) || look
+    }) || snap
         .last_landed
         .as_ref()
         .is_some_and(|ll| ll.version == version);
-    let cur_main = look.main.as_deref().unwrap_or("");
-    let same_rejected = look.last_entry.as_ref().is_some_and(|e| {
+    let cur_main = snap.main.as_deref().unwrap_or("");
+    let same_rejected = snap.last_entry.as_ref().is_some_and(|e| {
         e.kind == "land"
             && e.state == "rejected"
             && e.version == version
@@ -70,7 +70,7 @@ pub fn land(
     if already_handled || same_rejected {
         return Landing::Nothing;
     }
-    if same_as_main(state, place, look, version) {
+    if same_as_main(state, place, snap, version) {
         state.landing.checked_version = None;
         outcome::clear_landing_failures(state);
         return Landing::Nothing;
@@ -90,15 +90,15 @@ pub fn land(
 }
 
 /// The version holds exactly what main holds: nothing to land. Reuses
-/// `look.version_tree` and cached `state.repo.main_tree` when `main` has not
-/// moved to avoid spawning `git rev-parse` on every landing (M-22).
-fn same_as_main(state: &mut DirState, place: &Place, look: &Look, version: &str) -> bool {
-    let ours_known = look
+/// `snap.version_tree` and cached `state.repo.main_tree` when `main` has not
+/// moved to avoid spawning `git rev-parse` on every landing.
+fn same_as_main(state: &mut DirState, place: &Place, snap: &Snapshot, version: &str) -> bool {
+    let ours_known = snap
         .version
         .as_deref()
         .filter(|v| *v == version)
-        .and(look.version_tree.as_deref());
-    let main_commit = look.main.as_deref();
+        .and(snap.version_tree.as_deref());
+    let main_commit = snap.main.as_deref();
     let main_cached = main_commit.and_then(|m| {
         state
             .repo

@@ -4,7 +4,8 @@
 
 mod common;
 
-use common::{Scene, Sub, base, post_tool, wait_for};
+use common::wake::agy_hook;
+use common::{Scene, Sub, base, kernel_holds as held, main_subject, post_tool, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -15,24 +16,6 @@ fn newest(scene: &Scene) -> Option<(String, String)> {
             e["state"].as_str().unwrap_or("").to_string(),
         )
     })
-}
-
-fn main_subject(scene: &Scene) -> String {
-    scene.git(
-        &scene.repo,
-        &["log", "-1", "--format=%s", "refs/aigit/main"],
-    )
-}
-
-fn agy_hook(scene: &Scene, event: &str, payload: &Value) -> Value {
-    let out = scene.host_hook("agy", event, payload);
-    assert!(out.status.success(), "agy {event} failed: {out:?}");
-    let text = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(text.trim()).unwrap_or(Value::Null)
-}
-
-fn held(scene: &Scene, dir: &str) -> bool {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
 }
 
 #[test]
@@ -52,7 +35,7 @@ fn edit_records_a_version_and_read_does_not() {
 }
 
 #[test]
-fn turn_end_lands_when_settled() {
+fn turn_end_lands_when_complete() {
     let scene = Scene::new("turn-end", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
     let answer = scene.stop("a", "s1", Some(0), false);
@@ -61,7 +44,7 @@ fn turn_end_lands_when_settled() {
 }
 
 #[test]
-fn turn_end_with_unknown_or_unsettled_state_does_not_land() {
+fn turn_end_with_unverified_or_waiting_background_does_not_land() {
     let scene = Scene::new("unsettled", &["a"]);
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
     // `background_tasks` missing and version unverified -> does not land.
@@ -112,7 +95,7 @@ fn passing_check_requires_before_tool_snapshot_and_lands_at_turn_end() {
     assert!(scene.queue().is_empty());
 
     // 4. Passing foreground check with matching `BeforeTool` + unchanged version marks verified,
-    //    does not race mid-turn, and lands at unknown-settled TurnEnd.
+    //    does not race mid-turn, and lands at unverified TurnEnd.
     let said = Scene::said(&scene.checked_bash("a", "s1", "cd . && cargo test --workspace"));
     assert!(said.is_empty(), "recording check says nothing: {said}");
     assert!(scene.queue().is_empty(), "check waits until turn end");
@@ -215,7 +198,7 @@ fn check_changed_files_unknown_commands_and_wrapper_flags() {
     assert_eq!(newest(&scene).expect("asked").0, version);
     scene.settle();
 
-    // Configured `aigit-agent.check` marks verified and lands at unknown-settled TurnEnd.
+    // Configured `aigit-agent.check` marks verified and lands at unverified TurnEnd.
     scene.config("aigit-agent.check", "./run-checks");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 77; }\n");
     let v2 = scene.version("a");
@@ -436,7 +419,7 @@ fn late_events_after_session_end_only_release_holds_and_never_land() {
         "#01-4: late AfterTool commit after SessionEnd must not land"
     );
 
-    // 4. Late settled Stop must NOT land or resurrect session.ended.
+    // 4. Late complete Stop must NOT land or resurrect session.ended.
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert!(
         scene.queue().is_empty(),

@@ -1,19 +1,19 @@
-//! Keeping main out of a busy work directory via kernel `aigit hold`:
+//! Keeping main out of a busy workdir via kernel `aigit hold`:
 //!
-//! All foreground tool holds, per-agent background leases, and cross-directory
+//! All foreground tool holds, per-agent background holds, and cross-directory
 //! visitor holds live in one unified [`Session::holds`] table in the target
 //! directory's `DirState`:
 //! - **Single expiry (`until`)**: local state and kernel `aigit hold` share one
 //!   expiry timestamp; liveness is checked in one place ([`Hold::is_live`]);
 //!   `secs == 0` releases any existing hold instead of keeping local-only state.
-//! - **Source-tracked background holds**: each background lease maps
-//!   `source_id -> BgState::{Provisional, Confirmed}` (with optional `task_id`
-//!   aliases). Any remaining live source keeps the lease alive; releasing by
-//!   `tool_id` removes only that source; id-less provisional `BeforeTool` calls
+//! - **Source-tracked background holds**: each background hold maps
+//!   `source_id -> BgState::{Pending, Confirmed}` (with optional `task_id`
+//!   aliases). Any remaining live source keeps the hold alive; releasing by
+//!   `tool_id` removes only that source; id-less pending `BeforeTool` calls
 //!   key by call sequence so unrelated `AfterTool` calls cannot drop them.
 //! - **Single `aigit hold` per promotion**: promoting `K` unclosed foreground
-//!   holds into `agent`'s background lease calls `aigit hold` once.
-//! - **Unified visitor holds**: cross-directory visitors (from another worktree
+//!   holds into `agent`'s background hold calls `aigit hold` once.
+//! - **Unified visitor holds**: cross-directory visitors (from another workdir
 //!   or outside any repository, foreground or background) record holds directly
 //!   in the target directory's `DirState` under `"visitor:..."` and share the
 //!   exact same release and expiry functions.
@@ -40,10 +40,10 @@ pub fn is_visitor_agent(agent: &str) -> bool {
     agent == VISITOR_PREFIX || agent.starts_with("visitor:")
 }
 
-/// Source of a background lease acquisition or refresh.
+/// Source of a background hold acquisition or refresh.
 pub enum BgSource {
     /// Speculative `BeforeTool` launch before `AfterTool` / `TurnEnd` confirms it.
-    Provisional {
+    Pending {
         tool_id: Option<String>,
         task_id: Option<String>,
         call_seq: u64,
@@ -119,7 +119,7 @@ pub fn expire_stale(state: &mut DirState, at: u64) {
     state.session.holds.retain(|h| h.is_live(at));
 }
 
-/// Whether ANY live agent (local or visitor) holds a confirmed background lease.
+/// Whether ANY live agent (local or visitor) has a confirmed background hold.
 pub fn any_confirmed_background_active(state: &DirState, at: u64) -> bool {
     state
         .session
@@ -128,8 +128,8 @@ pub fn any_confirmed_background_active(state: &DirState, at: u64) -> bool {
         .any(|h| h.is_live(at) && h.has_confirmed_background())
 }
 
-/// Whether `actor` or any of its local descendants currently holds a live
-/// confirmed background lease (visitor holds belong to external callers).
+/// Whether `actor` or any of its local descendants currently has a live
+/// confirmed background hold (visitor holds belong to external callers).
 pub fn has_confirmed_background_in_subtree(state: &DirState, actor: &str, at: u64) -> bool {
     state.session.holds.iter().any(|h| {
         h.is_live(at)
@@ -214,8 +214,8 @@ pub fn acquire_foreground(
     });
 }
 
-/// Acquire or refresh `agent`'s background lease. `secs == 0` releases any
-/// existing background lease for `agent` instead of keeping local-only state.
+/// Acquire or refresh `agent`'s background hold. `secs == 0` releases any
+/// existing background hold for `agent` instead of keeping local-only state.
 pub fn acquire_background(
     state: &mut DirState,
     place: &Place,
@@ -238,7 +238,7 @@ pub fn acquire_background(
     });
 }
 
-/// Promote `K` foreground holds into `agent`'s background lease using ONE
+/// Promote `K` foreground holds into `agent`'s background hold using ONE
 /// `aigit hold` call for `bg_key(agent)`. `secs == 0` releases instead.
 pub(super) fn promote_to_background(
     state: &mut DirState,
@@ -267,8 +267,8 @@ pub(super) fn promote_to_background(
     });
 }
 
-/// Refresh an existing background lease for `agent` (updating both kernel and
-/// local `until` together). `secs == 0` releases the lease.
+/// Refresh an existing background hold for `agent` (updating both kernel and
+/// local `until` together). `secs == 0` releases the hold.
 pub(super) fn refresh_background(
     state: &mut DirState,
     place: &Place,
@@ -343,7 +343,7 @@ fn apply_bg_source(
     task_ids: &mut BTreeMap<String, String>,
 ) {
     match source {
-        BgSource::Provisional {
+        BgSource::Pending {
             tool_id,
             task_id,
             call_seq,
@@ -351,7 +351,7 @@ fn apply_bg_source(
             let key = clean_opt(tool_id.as_deref())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("call:{call_seq}"));
-            insert_source(key, BgState::Provisional, task_id, sources, task_ids);
+            insert_source(key, BgState::Pending, task_id, sources, task_ids);
         }
         BgSource::ConfirmedAfterTool {
             tool_id,
@@ -383,7 +383,7 @@ fn insert_source(
 ) {
     let next = match (sources.get(&source_key).copied(), bg_state) {
         (Some(BgState::Confirmed), _) | (_, BgState::Confirmed) => BgState::Confirmed,
-        _ => BgState::Provisional,
+        _ => BgState::Pending,
     };
     sources.insert(source_key.clone(), next);
     if let Some(task) = clean_opt(task_id.as_deref()) {
@@ -442,9 +442,9 @@ pub(super) fn release_by_tool_id(
     had_fg
 }
 
-/// Strip `BgState::Provisional` entries from matching agents' background holds,
+/// Strip `BgState::Pending` entries from matching agents' background holds,
 /// releasing any background hold whose `sources` becomes empty.
-pub(super) fn strip_provisional_bg(
+pub(super) fn strip_pending_bg(
     state: &mut DirState,
     place: &Place,
     at: u64,
@@ -494,7 +494,7 @@ pub fn drain_subtree_all(state: &mut DirState, place: &Place, actor: &str, at: u
     }
 }
 
-/// Release foreground holds and strip provisional background sources owned by
+/// Release foreground holds and strip pending background sources owned by
 /// `actor` or any of its local descendants, keeping confirmed background sources.
 pub fn drain_subtree_non_confirmed_bg(state: &mut DirState, place: &Place, actor: &str, at: u64) {
     let agents = subtree_hold_agents(state, actor);
@@ -504,7 +504,7 @@ pub fn drain_subtree_non_confirmed_bg(state: &mut DirState, place: &Place, actor
     release_matching(state, place, at, |h| {
         agents.contains(&h.agent) && matches!(h.kind, HoldKind::ForegroundTool { .. })
     });
-    strip_provisional_bg(state, place, at, |agent| agents.contains(agent));
+    strip_pending_bg(state, place, at, |agent| agents.contains(agent));
 }
 
 /// Release all local (non-visitor) holds in this directory (session end / switch).

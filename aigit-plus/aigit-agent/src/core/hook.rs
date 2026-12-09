@@ -6,24 +6,24 @@ use super::deliver::{self, refresh};
 use super::hold;
 use super::hook_after::after_tool;
 use super::hook_before::{before_tool_hold, visitor_after_tool};
-use super::look::Look;
+use super::looklog;
+use super::note::{CORE, agent_of};
 use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
-use super::readlog;
 use super::record;
 use super::run::now;
+use super::snapshot::Snapshot;
 use super::state::{self, DirState, IdleState, Locked};
+use super::texts;
 use super::turn;
 use super::where_dir::{self, Target};
-use super::word::{CORE, agent_of};
-use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply};
 use aigit_plugin_kit::center::Client;
 
 pub use super::hook_land::{land_now, may_land};
 
-/// One hook call in one work directory.
+/// One hook call in one workdir.
 pub struct Call<'a> {
     pub host: &'a dyn Host,
     pub event: &'a HookEvent,
@@ -71,7 +71,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         let _ = state::prune_missing(&call.place.data(), Some(&cur_key));
     }
     // Use `lock_light` by default and lazily load `<key>.seen.json` only on
-    // paths that read or write `seen`/`writers` (M-24).
+    // paths that read or write `seen`/`writers`.
     let mut locked = match state::lock_light(&call.place.data(), &dir) {
         Ok(locked) => locked,
         Err(e) => {
@@ -81,24 +81,11 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     };
     let at = now();
     if visitor {
-        if let Err(e) = locked.ensure_seen_loaded() {
-            eprintln!("aigit-agent: {e}");
-            return Reply::Nothing;
-        }
-        call.aigit
-            .set_agent(agent_env(host, event, event.session.as_deref()));
-        let reply = visitor_after_tool(&call, &mut locked.state, at);
-        if let Err(e) = locked.save(false) {
-            eprintln!("aigit-agent: {e}");
-        }
-        drop(locked);
-        let agent = agent_of(event);
-        return deliver::deliver_notes(
-            host,
-            event,
-            reply,
+        return decide_visitor(
+            &mut call,
+            locked,
+            at,
             resolved.cwd_place.as_ref(),
-            &agent,
             &resolved.main_warnings,
         );
     }
@@ -118,23 +105,59 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         .as_deref()
         .or(event.session.as_deref());
     call.aigit.set_agent(agent_env(host, event, session_id));
-    let reply = match &event.moment {
+    dispatch_moment(&call, locked, at, &resolved.main_warnings)
+}
+
+fn decide_visitor(
+    call: &mut Call,
+    mut locked: Locked,
+    at: u64,
+    cwd_place: Option<&Place>,
+    main_warnings: &[String],
+) -> Reply {
+    if let Err(e) = locked.ensure_seen_loaded() {
+        eprintln!("aigit-agent: {e}");
+        return Reply::Nothing;
+    }
+    call.aigit.set_agent(agent_env(
+        call.host,
+        call.event,
+        call.event.session.as_deref(),
+    ));
+    let reply = visitor_after_tool(call, &mut locked.state, at);
+    if let Err(e) = locked.save(false) {
+        eprintln!("aigit-agent: {e}");
+    }
+    drop(locked);
+    let agent = agent_of(call.event);
+    deliver::deliver_notes(
+        call.host,
+        call.event,
+        reply,
+        cwd_place,
+        &agent,
+        main_warnings,
+    )
+}
+
+fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {
+    let reply = match &call.event.moment {
         Moment::SessionStart => {
             if let Err(e) = locked.ensure_seen_loaded() {
                 eprintln!("aigit-agent: {e}");
                 return Reply::Nothing;
             }
-            session_start(&call, &mut locked.state)
+            session_start(call, &mut locked.state)
         }
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
-        Moment::TurnStart | Moment::BeforeModel => match due(&call, &mut locked, at) {
+        Moment::TurnStart | Moment::BeforeModel => match due(call, &mut locked, at) {
             Ok(reply) => reply,
             Err(e) => {
                 eprintln!("aigit-agent: {e}");
                 return Reply::Nothing;
             }
         },
-        Moment::AfterTool => match after_tool(&call, &mut locked, at, &resolved.main_warnings) {
+        Moment::AfterTool => match after_tool(call, &mut locked, at, main_warnings) {
             Ok(reply) => reply,
             Err(e) => {
                 eprintln!("aigit-agent: {e}");
@@ -142,7 +165,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             }
         },
         Moment::TaskUpdate { task_id, state } => {
-            let agent = agent_of(event);
+            let agent = agent_of(call.event);
             hold::on_task_update(
                 &mut locked.state,
                 &call.place,
@@ -154,7 +177,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             record_agent_head(&mut locked.state, &agent, call.place.head_fast().as_deref());
             Reply::Nothing
         }
-        Moment::TurnEnd => return turn::turn_end(&call, locked, at),
+        Moment::TurnEnd => return turn::turn_end(call, locked, at),
     };
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
@@ -279,8 +302,8 @@ pub(super) fn seen(
                 && state.session.look_agent.as_deref() != Some(id.as_str())
             {
                 state.session.look_agent = Some(id);
-                state.session.read_log = 0;
-                state.session.readlog_reset = true;
+                state.session.look_log = 0;
+                state.session.looklog_reset = true;
             }
             state.session.ended = None;
         }
@@ -307,7 +330,7 @@ pub(super) fn seen(
         if is_attach {
             locked.ensure_seen_loaded()?;
             let old_tag = locked.state.session.looklog_tag();
-            readlog::retag(
+            looklog::retag(
                 &place.data(),
                 &mut locked.state,
                 old_tag.as_deref(),
@@ -331,25 +354,25 @@ pub(super) fn seen(
     Ok(())
 }
 
-/// How the directory is now, and what is to be said brought up to date.
+/// How the directory is now, and what is to be said caught up.
 /// This is also the HEAD and version the next step is compared with.
-pub fn look_now(call: &Call, state: &mut DirState) -> Option<Look> {
-    let look = Look::from(&call.aigit.status().ok()?);
-    refresh(state, &call.place, &call.aigit, &look);
-    let head = record::head_of(&call.place, &look);
-    record::observe(state, &look, head);
-    Some(look)
+pub fn snapshot_now(call: &Call, state: &mut DirState) -> Option<Snapshot> {
+    let snap = Snapshot::from(&call.aigit.status().ok()?);
+    refresh(state, &call.place, &call.aigit, &snap);
+    let head = record::head_of(&call.place, &snap);
+    record::observe(state, &snap, head);
+    Some(snap)
 }
 
 /// Start of a session: only the reminder to commit (once a session). What
-/// is held is said by the usual rules once the agent is at work.
+/// is undelivered is said by the usual rules once the agent is at work.
 fn session_start(call: &Call, state: &mut DirState) -> Reply {
     let agent = agent_of(call.event);
     if call.event.subagent.is_some() {
         record_agent_head(state, &agent, call.place.head_fast().as_deref());
         return Reply::Nothing;
     }
-    if look_now(call, state).is_some() {
+    if snapshot_now(call, state).is_some() {
         let h = state.repo.head.clone();
         record_agent_head(state, &agent, h.as_deref());
     } else {
@@ -361,7 +384,7 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
         return Reply::Nothing;
     }
     let reply = Reply::Context {
-        text: words::SESSION_START.into(),
+        text: texts::SESSION_START.into(),
     };
     if !call.host.can_reply(call.event, &reply) {
         return Reply::Nothing;
@@ -372,8 +395,8 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 
 /// Start of a turn, or before a model call: promote/drain holds per host policy,
 /// record current HEAD directly from `.git` (so external commits between turns
-/// are never misattributed as agent commits), and deliver due words without
-/// reading `.seen.json` on ordinary `BeforeModel` calls (M-24, S-08).
+/// are never misattributed as agent commits), and deliver due notes without
+/// reading `.seen.json` on ordinary `BeforeModel` calls.
 fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     let agent = agent_of(call.event);
     if call.event.moment == Moment::TurnStart {
@@ -385,7 +408,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
         || (call.event.moment == Moment::BeforeModel && has_due_landing_failure(&locked.state))
     {
         locked.ensure_seen_loaded()?;
-        look_now(call, &mut locked.state);
+        snapshot_now(call, &mut locked.state);
         let h = locked
             .state
             .repo
@@ -413,16 +436,16 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
 pub(super) fn has_due_landing_failure(state: &DirState) -> bool {
     state
         .inbox
-        .words
+        .notes
         .iter()
         .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key) && !w.due.is_empty())
 }
 
-/// How long words wait for their teller (`aigit-agent.confirmWait`,
-/// `aigit-agent.checkWait`). The configuration is read only when some word
-/// not said yet may wait (see `premise.rs`): most calls have none.
+/// How long notes wait for their teller (`aigit-agent.confirmWait`,
+/// `aigit-agent.checkWait`). The configuration is read only when some note
+/// not delivered yet may wait (see `premise.rs`): most calls have none.
 pub fn confirm_wait(call: &Call, state: &DirState) -> Wait {
-    if state.inbox.words.iter().any(|w| state.awaits(w)) {
+    if state.inbox.notes.iter().any(|w| state.awaits(w)) {
         Config::load_for(&call.place).wait
     } else {
         Wait::default()

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 // ---------------------------------------------------------------------------
 
 #[test]
-fn parse_before_tool_file_writes_reads_and_shell() {
+fn parse_before_tool_write_and_apply_patch() {
     // 1) write / edit：按 @deepseek-ai/dsh-tool-fs README（参数 `file_path`）
     //    及旧版 ref/adapters/dsh/src/index.ts（兼容 `file_path ?? path`）。
     let write_payload = json!({
@@ -66,11 +66,11 @@ fn parse_before_tool_file_writes_reads_and_shell() {
             PathBuf::from("src/obsolete.rs"),
         ])
     );
+}
 
-    // 3) str_replace_editor：按 @deepseek-ai/dsh-tool-str-replace-editor README
-    //    （`command` 为 `view` | `create` | `str_replace` | `insert`）
-    //    及旧版 ref/crates/aigit-client/src/adapters/hosts/dsh.rs（`is_edit_tool`）：
-    //    `view` 不写文件（Some(vec![])），其余三个写 `path`。
+#[test]
+fn parse_before_tool_str_replace_readonly_and_shell() {
+    // 1) str_replace_editor：`view` 不写文件（Some(vec![])），其余三个写 `path`。
     let view_payload = json!({
         "tool_name": "str_replace_editor",
         "call_id": "call-sre-1",
@@ -108,8 +108,7 @@ fn parse_before_tool_file_writes_reads_and_shell() {
         Some(vec![PathBuf::from("/example/src/lib.rs")])
     );
 
-    // 4) 确定不写文件的工具：按 @deepseek-ai/dsh-tool-fs（`read`）与
-    //    @deepseek-ai/dsh-tool-fs-search（`glob`、`grep`）。
+    // 2) 确定不写文件的工具：`read`、`glob`、`grep`。
     for (tool_name, input) in [
         ("read", json!({"file_path": "README.md"})),
         ("glob", json!({"pattern": "**/*.rs"})),
@@ -127,8 +126,7 @@ fn parse_before_tool_file_writes_reads_and_shell() {
         assert_eq!(ro_tool.writes, Some(vec![]), "tool {tool_name}");
     }
 
-    // 5) shell 与未知工具：按 @deepseek-ai/dsh-tool-bash README
-    //    （参数 `description`、`command`、`run_in_background`）：writes 为 None，填 command 与 background。
+    // 3) shell 与未知工具：writes 为 None，填 command 与 background。
     let bash_bg = json!({
         "tool_name": "bash",
         "call_id": "call-b1",
@@ -169,7 +167,7 @@ fn parse_before_tool_file_writes_reads_and_shell() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn parse_after_tool_outcomes_and_background_modes() {
+fn parse_after_tool_edit_and_foreground_bash() {
     // 1) 普通编辑工具成功与失败：按 @deepseek-ai/dsh-tools contracts.d.ts（ToolExecutionResult.isError）。
     let edit_ok = Dsh
         .parse(
@@ -206,10 +204,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .unwrap();
     assert_eq!(edit_err.ok, Some(false));
 
-    // 2) 一次性 bash 前台退出码、超时转后台（promoted）与直接后台（background）：
-    //    按 @deepseek-ai/dsh-tool-bash（非零退出不设 isError，而是 value: { kind: 'foreground', exitCode }；
-    //    超时转后台为 value: { kind: 'promoted', jobId }；后台启动为 value: { kind: 'background', jobId }）
-    //    及旧版 ref/adapters/dsh/plugin.test.ts（meta: { kind: 'foreground', exitCode }）。
+    // 2) 一次性 bash 前台退出码（value / meta）。
     let bash_zero = Dsh
         .parse(
             Some("after-tool"),
@@ -255,7 +250,10 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .unwrap();
     assert_eq!(bash_fail.ok, Some(false));
     assert_eq!(bash_fail.background, Some(false));
+}
 
+#[test]
+fn parse_after_tool_background_and_persistent_bash() {
     let bash_promoted = Dsh
         .parse(
             Some("after-tool"),
@@ -294,8 +292,8 @@ fn parse_after_tool_outcomes_and_background_modes() {
     assert_eq!(bash_bg.ok, None);
     assert_eq!(bash_bg.background, Some(true));
 
-    // 3) 持久 bash（@deepseek-ai/dsh-tool-bash-persistent README）：
-    //    输出末尾追加 `[Command finished with exit code N]`，或交互等待 stdin 时无标记（填 None）。
+    // 持久 bash（@deepseek-ai/dsh-tool-bash-persistent README）：
+    // 输出末尾追加 `[Command finished with exit code N]`，或交互等待 stdin 时无标记（填 None）。
     let persistent_ok = Dsh
         .parse(
             Some("after-tool"),
@@ -331,9 +329,12 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .tool
         .unwrap();
     assert_eq!(persistent_unknown.ok, None);
+}
 
-    // 4) apply_patch 部分提交停止：按 @deepseek-ai/dsh-tool-fs README（进入提交后即使中途失败
-    //    isError 仍为 false，靠 operations[*].status 与 cancelled 判断是否全部完成）。
+#[test]
+fn parse_after_tool_apply_patch_and_subagent() {
+    // apply_patch 部分提交停止：按 @deepseek-ai/dsh-tool-fs README（进入提交后即使中途失败
+    // isError 仍为 false，靠 operations[*].status 与 cancelled 判断是否全部完成）。
     let patch_partial = Dsh
         .parse(
             Some("after-tool"),
@@ -359,7 +360,7 @@ fn parse_after_tool_outcomes_and_background_modes() {
         .unwrap();
     assert_eq!(patch_partial.ok, Some(false));
 
-    // 5) subagent 后台启动：按 @deepseek-ai/dsh-tool-subagent（value: { kind: 'activation', subagentId }）。
+    // subagent 后台启动：按 @deepseek-ai/dsh-tool-subagent（value: { kind: 'activation', subagentId }）。
     let subagent_started = Dsh
         .parse(
             Some("after-tool"),

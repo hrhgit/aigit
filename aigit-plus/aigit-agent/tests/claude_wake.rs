@@ -417,7 +417,7 @@ fn not_idle_session_does_not_send() {
     assert!(st["idle"].is_null(), "{st}");
     assert!(st["woken"].is_null(), "{st}");
 
-    // 2. Stop with active background_tasks (not settled).
+    // 2. Stop with active background_tasks (WaitingBackground).
     tell_cmd(&scene, "a", &["--key", "k1", "--clear"]);
     assert!(claude_stop(&scene, "a", "sess-act", 1, messaging).is_null());
     assert!(scene.agent_status("a")["idle"].is_null());
@@ -434,17 +434,17 @@ fn not_idle_session_does_not_send() {
 }
 
 #[test]
-fn unsure_idle_stop_without_background_tasks_checks_session_and_wakes() {
-    let scene = Scene::new("cw-unsure", &["a"]);
+fn unconfirmed_idle_stop_without_background_tasks_checks_session_and_wakes() {
+    let scene = Scene::new("cw-unconfirmed", &["a"]);
     let sock = scene.root.join("m.sock");
     let fake = FakeClaude::start(sock.clone());
-    let token = "tok-unsure";
+    let token = "tok-unconfirmed";
     let messaging = Some((sock.as_path(), token));
 
     write_claude_session(&scene, 5006, "sess-un", &sock, "busy", &scene.dir("a"));
     claude_session_start(&scene, "a", "sess-un", messaging);
 
-    // Stop without `background_tasks` -> settled is None (idle_unsure == true).
+    // Stop without `background_tasks` -> TurnDisposition::Unverified (unconfirmed idle).
     let mut stop_payload = common::base(&scene.dir("a"), "sess-un", "Stop");
     stop_payload["stop_hook_active"] = json!(false);
     assert!(claude_hook_env(&scene, "Stop", &stop_payload, messaging).is_null());
@@ -480,4 +480,95 @@ fn unsure_idle_stop_without_background_tasks_checks_session_and_wakes() {
     let st = scene.agent_status("a");
     assert_eq!(st["woken"]["ok"], true, "{st}");
     assert!(st["idle"].is_null(), "{st}");
+}
+
+#[test]
+fn claude_wake_persists_claude_config_dir_across_processes() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+
+    let scene = Scene::new("claude-cfg-dir", &["a"]);
+    let custom_cfg = scene.root.join("my-claude-cfg");
+    let sessions_dir = custom_cfg.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let sock_path = scene.root.join("cc.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let (msg_tx, msg_rx) = mpsc::channel::<Vec<Value>>();
+    let server = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+        let lines: Vec<Value> = BufReader::new(stream)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.is_empty())
+            .map(|l| serde_json::from_str(&l).unwrap())
+            .collect();
+        let _ = msg_tx.send(lines);
+    });
+
+    let run_claude_hook = |payload: &Value| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        cmd.args([
+            "hook",
+            "claude",
+            payload["hook_event_name"].as_str().unwrap(),
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+        scene.env(&mut cmd);
+        cmd.env("CLAUDE_CODE_MESSAGING_SOCKET", &sock_path)
+            .env("CLAUDE_CODE_MESSAGING_TOKEN", "cc-secret")
+            .env("CLAUDE_CONFIG_DIR", &custom_cfg);
+        let mut child = cmd.spawn().unwrap();
+        common::write_stdin(&mut child, payload.to_string().as_bytes(), false);
+        assert!(child.wait_with_output().unwrap().status.success());
+    };
+
+    let mut start = common::base(&scene.dir("a"), "sess-cc-cfg", "SessionStart");
+    start["source"] = json!("startup");
+    run_claude_hook(&start);
+    let mut stop = common::base(&scene.dir("a"), "sess-cc-cfg", "Stop");
+    stop["stop_hook_active"] = json!(false);
+    stop["background_tasks"] = json!([]);
+    run_claude_hook(&stop);
+
+    fs::write(
+        sessions_dir.join("4242.json"),
+        json!({
+            "sessionId": "sess-cc-cfg",
+            "cwd": scene.dir("a"),
+            "messagingSocketPath": sock_path,
+            "status": "idle"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cmd = std::process::Command::new(common::bin_dir().join("aigit"));
+    cmd.arg("-C")
+        .arg(scene.dir("a"))
+        .args([
+            "agent",
+            "tell",
+            "--key",
+            "k",
+            "--todo",
+            "--text",
+            "cross-proc",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    scene.env(&mut cmd);
+    cmd.env_remove("CLAUDE_CONFIG_DIR");
+    assert!(cmd.output().unwrap().status.success());
+
+    let received = msg_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert_eq!(received.len(), 2, "{received:?}");
+    assert_eq!(received[0]["type"], "auth");
+    assert_eq!(received[1]["message"]["content"], "aigit 转交：cross-proc");
 }

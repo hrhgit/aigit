@@ -6,7 +6,7 @@ use serde_json::json;
 use std::path::PathBuf;
 
 #[test]
-fn parse_pre_tool_use_edit_tools_and_apply_patch() {
+fn parse_pre_tool_use_apply_patch() {
     let host = Codex;
 
     // 按旧版 adapters/hosts/codex.rs 与 adapters/tests/agentic.rs、unified_pipeline.rs：
@@ -87,6 +87,11 @@ fn parse_pre_tool_use_edit_tools_and_apply_patch() {
     });
     let ev = host.parse(None, &patch_empty_payload).unwrap().unwrap();
     assert_eq!(ev.tool.unwrap().writes, None);
+}
+
+#[test]
+fn parse_pre_tool_use_edit_tools() {
+    let host = Codex;
 
     // 按旧版 adapters/hosts/codex.rs 与 adapters/spec.rs：Claude 兼容编辑工具
     for (tool_name, tool_input, expected) in [

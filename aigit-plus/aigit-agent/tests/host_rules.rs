@@ -1,7 +1,9 @@
 //! Shared four-host rules (`#08`), host timeout parity (`#07`), and generated
 //! `hosts/dsh/lib/` consistency checks.
 
-use aigit_agent::contract::{Host, Moment, Output, Reply, SubagentMoment, TurnOutcome};
+use aigit_agent::contract::{
+    Host, Moment, Output, Reply, SubagentMoment, TurnDisposition, TurnOutcome,
+};
 use aigit_agent::hosts::{agy::Agy, claude::Claude, codex::Codex, dsh::Dsh};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -11,7 +13,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[test]
-fn codex_subagent_stop_matches_claude_normal_outcome_and_settled() {
+fn codex_subagent_stop_matches_claude_normal_outcome_and_disposition() {
     let payload = json!({
         "hook_event_name": "SubagentStop",
         "session_id": "sess-root",
@@ -33,7 +35,7 @@ fn codex_subagent_stop_matches_claude_normal_outcome_and_settled() {
     let te = codex_ev.turn_end.as_ref().unwrap();
     assert_eq!(te.outcome, TurnOutcome::Normal);
     assert_eq!(te.background, Some(false));
-    assert_eq!(te.settled(), Some(true));
+    assert_eq!(te.disposition(), TurnDisposition::Complete);
     assert!(te.can_continue);
     assert!(codex_ev.is_subagent_end());
 
@@ -58,8 +60,7 @@ fn codex_subagent_stop_matches_claude_normal_outcome_and_settled() {
 }
 
 #[test]
-fn all_four_hosts_share_subagent_end_rule_background_not_true() {
-    // 1. agy subagent Stop: missing fullyIdle or failed without fullyIdle still marks End.
+fn agy_subagent_stop_marks_end_unless_fully_idle_is_false() {
     let agy_failed_no_idle = Agy
         .parse(
             Some("Stop"),
@@ -92,7 +93,6 @@ fn all_four_hosts_share_subagent_end_rule_background_not_true() {
         .unwrap();
     assert!(agy_missing_idle.is_subagent_end());
 
-    // agy subagent Stop with fullyIdle: false (background == Some(true)) does NOT end yet.
     let agy_waiting_bg = Agy
         .parse(
             Some("Stop"),
@@ -108,8 +108,10 @@ fn all_four_hosts_share_subagent_end_rule_background_not_true() {
         .unwrap();
     assert!(!agy_waiting_bg.is_subagent_end());
     assert_eq!(agy_waiting_bg.subagent.as_ref().unwrap().moment, None);
+}
 
-    // 2. Claude SubagentStop with active background_tasks does NOT end yet.
+#[test]
+fn claude_codex_and_dsh_subagent_end_follows_background_not_true() {
     let claude_bg = Claude
         .parse(
             Some("SubagentStop"),
@@ -124,7 +126,6 @@ fn all_four_hosts_share_subagent_end_rule_background_not_true() {
         .unwrap();
     assert!(!claude_bg.is_subagent_end());
 
-    // 3. Codex SubagentStop with active_jobs > 0 does NOT end yet.
     let codex_bg = Codex
         .parse(
             Some("SubagentStop"),
@@ -139,7 +140,6 @@ fn all_four_hosts_share_subagent_end_rule_background_not_true() {
         .unwrap();
     assert!(!codex_bg.is_subagent_end());
 
-    // 4. dsh subagent turn-end with active_jobs > 0 does NOT end; failed with null DOES end.
     let dsh_bg = Dsh
         .parse(
             Some("turn-end"),
@@ -178,7 +178,7 @@ fn all_four_hosts_share_subagent_end_rule_background_not_true() {
 }
 
 #[test]
-fn all_four_hosts_trim_whitespace_fields_and_suppress_blank_replies() {
+fn all_four_hosts_trim_whitespace_session_and_cwd_fields() {
     let claude_ev = Claude
         .parse(
             Some("SessionStart"),
@@ -235,8 +235,36 @@ fn all_four_hosts_trim_whitespace_fields_and_suppress_blank_replies() {
         .unwrap();
     assert_eq!(dsh_ev.session, None);
     assert_eq!(dsh_ev.cwd.as_deref(), Some(Path::new("/work/dsh")));
+}
 
-    // Blank Context and Continue replies never produce empty JSON text on any host.
+#[test]
+fn all_four_hosts_suppress_blank_replies_and_task_update_context() {
+    let claude_ev = Claude
+        .parse(
+            Some("SessionStart"),
+            &json!({"hook_event_name": "SessionStart"}),
+        )
+        .unwrap()
+        .unwrap();
+    let codex_ev = Codex
+        .parse(
+            Some("SessionStart"),
+            &json!({"hook_event_name": "SessionStart"}),
+        )
+        .unwrap()
+        .unwrap();
+    let agy_ev = Agy
+        .parse(
+            Some("SessionStart"),
+            &json!({"hookEventName": "SessionStart"}),
+        )
+        .unwrap()
+        .unwrap();
+    let dsh_ev = Dsh
+        .parse(Some("session-start"), &json!({"hook": "session-start"}))
+        .unwrap()
+        .unwrap();
+
     let blank_ctx = Reply::Context {
         text: "  \n\t ".into(),
     };
@@ -274,11 +302,51 @@ fn all_four_hosts_trim_whitespace_fields_and_suppress_blank_replies() {
     assert_eq!(Dsh.render(&dsh_stop, &blank_cont), Output::quiet());
     assert_eq!(Agy.render(&agy_stop, &blank_cont), Output::json(&json!({})));
 
-    // Confirm TaskUpdate never emits Context on any host.
     assert!(!Agy.capabilities().can_context(&Moment::TaskUpdate {
         task_id: None,
         state: aigit_agent::contract::TaskState::Finished,
     }));
+}
+
+#[test]
+fn codex_and_agy_failed_background_post_tool_clears_background() {
+    let failed_codex = Codex
+        .parse(
+            Some("PostToolUse"),
+            &json!({
+                "hook_event_name": "PostToolUse",
+                "session_id": "s1",
+                "cwd": "/tmp",
+                "tool_name": "Bash",
+                "tool_input": {"command": "sleep 10", "background": true},
+                "tool_response": {"exit_code": 1, "is_error": true}
+            }),
+        )
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(failed_codex.background, Some(false));
+    assert_eq!(failed_codex.ok, Some(false));
+
+    let failed_agy = Agy
+        .parse(
+            Some("PostToolUse"),
+            &json!({
+                "hookEventName": "PostToolUse",
+                "conversationId": "c1",
+                "rootConversationId": "c1",
+                "cwd": "/tmp",
+                "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "research"}},
+                "error": "quota exceeded"
+            }),
+        )
+        .unwrap()
+        .unwrap()
+        .tool
+        .unwrap();
+    assert_eq!(failed_agy.background, Some(false));
+    assert_eq!(failed_agy.ok, Some(false));
 }
 
 #[test]

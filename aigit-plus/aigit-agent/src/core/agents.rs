@@ -7,18 +7,18 @@
 //! Other tables (`holds`, `last_files`, `writers`, `words.owner`) only reference
 //! agent ids and never participate in deciding liveness.
 
+use super::note::{MAIN, drop_note};
 use super::run::now;
 use super::state::{AgentEntry, DirState};
-use super::word::{MAIN, drop_note};
 use crate::contract::HookEvent;
 use std::collections::HashSet;
 
-/// Role of the actor finishing a turn in this worktree.
+/// Role of the actor finishing a turn in this workdir.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActorRole {
-    /// Owns this worktree's full turn-end lifecycle (main agent or sole live standalone subagent).
+    /// Owns this workdir's full turn-end lifecycle (main agent or sole live standalone subagent).
     Lead { id: String, is_subagent: bool },
-    /// Subagent sharing this worktree with a live main session, a live superior,
+    /// Subagent sharing this workdir with a live main session, a live superior,
     /// or another live sibling subagent: manages only its own holds and todos.
     Helper(String),
 }
@@ -221,7 +221,7 @@ impl DirState {
     /// and clears its `seen`, `last_files`, `holds`, and `agent_heads`.
     fn clear_agent_data(&mut self, agent: &str, heir: &str) {
         let at = now();
-        self.inbox.words.retain_mut(|w| {
+        self.inbox.notes.retain_mut(|w| {
             if w.owner.as_deref() != Some(agent) {
                 return true;
             }
@@ -280,7 +280,7 @@ impl DirState {
         }
     }
 
-    /// Determine whether the actor of `event` owns this worktree's full turn-end
+    /// Determine whether the actor of `event` owns this workdir's full turn-end
     /// lifecycle (`Lead`) or shares it with a live main session, live superior,
     /// or another live sibling subagent (`Helper`). Reads ONLY `session.agents`.
     pub fn actor_role(&self, event: &HookEvent, at: u64) -> ActorRole {
@@ -291,7 +291,7 @@ impl DirState {
                 is_subagent: false,
             };
         }
-        let agent = super::word::agent_of(event);
+        let agent = super::note::agent_of(event);
         if self.session.id.is_some() && self.session.ended.is_none() {
             return ActorRole::Helper(agent);
         }
@@ -340,9 +340,9 @@ impl DirState {
     /// turn or session ends.
     pub fn clear_due(&mut self) {
         self.inbox
-            .words
-            .retain(|w| !(w.from == super::word::CORE && !w.todo && w.paths.is_empty() && !w.keep));
-        for w in &mut self.inbox.words {
+            .notes
+            .retain(|w| !(w.from == super::note::CORE && !w.todo && w.paths.is_empty() && !w.keep));
+        for w in &mut self.inbox.notes {
             w.due.clear();
             w.set_due_tree(None);
         }
@@ -353,7 +353,7 @@ impl DirState {
     pub fn close_session(&mut self) {
         self.end_subagents();
         let at = now();
-        self.inbox.words.retain_mut(|w| {
+        self.inbox.notes.retain_mut(|w| {
             if w.todo {
                 w.due.clear();
                 w.set_due_tree(None);
@@ -369,7 +369,7 @@ impl DirState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::word::{TELL, Word};
+    use super::super::note::{Note, TELL};
     use super::*;
 
     #[test]
@@ -407,17 +407,17 @@ mod tests {
         s.set_last_files("b", vec!["x".into()]);
         s.set_last_files(MAIN, vec!["m".into()]);
         s.put(
-            Word::new(TELL, "t", true, vec!["x".into()], "do".into()),
+            Note::new(TELL, "t", true, vec!["x".into()], "do".into()),
             false,
         );
         s.put(
-            Word::new(TELL, "n", false, vec!["x".into()], "fyi".into()),
+            Note::new(TELL, "n", false, vec!["x".into()], "fyi".into()),
             false,
         );
 
         s.end_agent("b", "a");
-        assert_eq!(s.word(TELL, "t").unwrap().owner.as_deref(), Some("a"));
-        assert!(s.word(TELL, "n").unwrap().finished());
+        assert_eq!(s.note(TELL, "t").unwrap().owner.as_deref(), Some("a"));
+        assert!(s.note(TELL, "n").unwrap().finished());
         assert_eq!(s.session.writers.get("x").map(String::as_str), Some("a"));
         assert!(s.session.agents.entry("b").unwrap().ended);
         assert!(!s.session.seen.contains_key("b"));
@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn m23_hears_matches_chain_including_cycles_and_unknown_parent() {
+    fn hears_matches_chain_including_cycles_and_unknown_parent() {
         let mut s = DirState::fresh("/w");
         s.register_agent("a", None, true, false, 1);
         s.register_agent("b", Some("a"), false, false, 2);

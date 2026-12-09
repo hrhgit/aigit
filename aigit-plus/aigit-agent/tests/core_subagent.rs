@@ -6,8 +6,7 @@
 
 mod common;
 
-use common::{Scene, Sub};
-use serde_json::Value;
+use common::{Scene, Sub, tell as tell_dir, undelivered};
 
 const ONE: Sub = Sub {
     id: "one",
@@ -23,10 +22,7 @@ const CHILD: Sub = Sub {
 };
 
 fn tell(scene: &Scene, args: &[&str]) {
-    let mut all = vec!["tell"];
-    all.extend_from_slice(args);
-    let out = scene.agent(&scene.dir("a"), &all);
-    assert_eq!(out["ok"], true, "{out}");
+    tell_dir(scene, "a", args);
 }
 
 const NOTE: &[&str] = &["--key", "n", "--path", "g.txt", "--text", "aigit-x：注意 g"];
@@ -46,17 +42,13 @@ fn worked(scene: &Scene, sub: Sub) {
     scene.sub_edit("a", "s1", sub, "f.txt", &format!("{}\n", sub.id));
 }
 
-fn held(scene: &Scene) -> Vec<Value> {
-    scene.agent_status("a")["held"].as_array().unwrap().clone()
-}
-
 #[test]
 fn a_subagents_word_is_not_told_to_another_agent() {
     let scene = Scene::new("sub-own", &["a"]);
     scene.session_start("a", "s1");
     worked(&scene, ONE);
     tell(&scene, NOTE);
-    assert_eq!(held(&scene)[0]["owner"], "one");
+    assert_eq!(undelivered(&scene, "a")[0]["owner"], "one");
     // Another subagent, or one below it, changing the file: not told.
     assert!(Scene::said(&scene.sub_edit("a", "s1", TWO, "g.txt", "two\n")).is_empty());
     assert!(Scene::said(&scene.sub_edit("a", "s1", CHILD, "g.txt", "c\n")).is_empty());
@@ -72,7 +64,7 @@ fn an_agent_above_hears_when_it_changes_the_file() {
     // `child` is seen under `one`; `one` is seen under the main agent.
     scene.sub_read("a", "s1", ONE, "f.txt");
     tell(&scene, NOTE);
-    assert_eq!(held(&scene)[0]["owner"], "child");
+    assert_eq!(undelivered(&scene, "a")[0]["owner"], "child");
     let said = Scene::said(&scene.sub_edit("a", "s1", ONE, "g.txt", "one\n"));
     assert_eq!(said, "（aigit 转交）aigit-x：注意 g");
     // The main agent is above everyone.
@@ -96,7 +88,7 @@ fn a_subagent_ending_with_an_unsaid_todo_is_kept_going_once() {
     assert_eq!(answer["decision"], "block", "{answer}");
     assert_eq!(Scene::said(&answer), "aigit 转交：aigit-x：要办 g");
     assert!(scene.sub_stop("a", "s1", ONE, true).is_null());
-    assert!(held(&scene).is_empty());
+    assert!(undelivered(&scene, "a").is_empty());
 }
 
 #[test]
@@ -109,9 +101,9 @@ fn a_subagent_already_kept_going_hands_todos_up_and_drops_notes() {
         &scene,
         &["--key", "n", "--path", "f.txt", "--text", "aigit-x：注意 f"],
     );
-    assert_eq!(held(&scene).len(), 2);
+    assert_eq!(undelivered(&scene, "a").len(), 2);
     assert!(scene.sub_stop("a", "s1", CHILD, true).is_null());
-    let left = held(&scene);
+    let left = undelivered(&scene, "a");
     assert_eq!(left.len(), 1, "{left:?}");
     assert_eq!(left[0]["key"], "t");
     assert_eq!(left[0]["owner"], "one", "its superior");
@@ -126,14 +118,14 @@ fn todos_of_a_subagent_above_which_nothing_is_known_go_to_the_main_agent() {
     worked(&scene, ONE);
     tell(&scene, TODO);
     assert!(scene.sub_stop("a", "s1", ONE, true).is_null());
-    assert_eq!(held(&scene)[0]["owner"], "");
+    assert_eq!(undelivered(&scene, "a")[0]["owner"], "");
     let said = Scene::said(&scene.stop("a", "s1", None, false));
     assert_eq!(said, "aigit 转交：aigit-x：要办 g");
 }
 
 #[test]
-fn a_settled_main_turn_end_ends_every_subagent() {
-    let scene = Scene::new("sub-settled", &["a"]);
+fn a_complete_main_turn_end_ends_every_subagent() {
+    let scene = Scene::new("sub-complete", &["a"]);
     worked(&scene, TWO);
     tell(&scene, TODO);
     // Background work still running: the subagent may still be at work.
@@ -141,4 +133,33 @@ fn a_settled_main_turn_end_ends_every_subagent() {
     let answer = scene.stop("a", "s1", Some(0), false);
     assert_eq!(answer["decision"], "block", "{answer}");
     assert!(Scene::said(&answer).contains("aigit-x：要办 g"), "{answer}");
+}
+
+#[test]
+fn last_files_is_per_agent_so_subagent_read_does_not_wipe_main_one_step_late() {
+    let scene = Scene::new("sub-last-files", &["a"]);
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "f.txt", "main edit f\n");
+    scene.sub_read(
+        "a",
+        "sa",
+        Sub {
+            id: "s1",
+            parent: None,
+        },
+        "g.txt",
+    );
+    tell(
+        &scene,
+        &[
+            "--key",
+            "late-f",
+            "--path",
+            "f.txt",
+            "--text",
+            "aigit-x：f.txt 刚改完有说明",
+        ],
+    );
+    let said = Scene::said(&scene.read_file("a", "sa", "g.txt"));
+    assert!(said.contains("f.txt 刚改完有说明"), "{said}");
 }

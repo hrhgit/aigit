@@ -2,13 +2,15 @@
 //! - Background and foreground tool holds keep main out of busy work directories.
 //! - Single shared expiry (`until`): local state and kernel hold expire together;
 //!   `backgroundHold = 0` / `foregroundHold = 0` releases any existing hold.
-//! - Source-tracked background holds (`tool_id -> Confirmed | Provisional`, id-less
-//!   provisional keyed by `call:<seq>`).
+//! - Source-tracked background holds (`tool_id -> Confirmed | Pending`, id-less
+//!   pending keyed by `call:<seq>`).
 //! - Promoting `K` foreground holds calls `aigit hold` once.
 
 mod common;
 
-use common::{Scene, base, post_tool, wait_center_idle, wait_for, write_exec};
+use common::{
+    Scene, base, hold_keys, kernel_holds as held, post_tool, wait_center_idle, wait_for, write_exec,
+};
 use serde_json::json;
 use std::fs;
 use std::time::{Duration, Instant};
@@ -24,19 +26,6 @@ fn has_bg_hold(scene: &Scene, dir: &str) -> bool {
     scene.state(dir)["session"]["holds"]
         .as_array()
         .is_some_and(|hs| hs.iter().any(|h| h["kind"]["kind"] == "background"))
-}
-
-fn held(scene: &Scene, dir: &str) -> bool {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
-}
-
-fn hold_keys(scene: &Scene, dir: &str) -> Vec<String> {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["holds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|h| h["key"].as_str().map(str::to_string))
-        .collect()
 }
 
 fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
@@ -75,7 +64,7 @@ fn a_turn_end_that_cannot_tell_keeps_hold_and_session_end_lets_go() {
     assert!(scene.stop("a", "sa", None, false).is_null());
     assert!(held(&scene, "a"), "unsure host must keep confirmed bg hold");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("let go at settled end", || !held(&scene, "a"));
+    wait_for("let go at complete end", || !held(&scene, "a"));
     background(&scene, "a", "sa", "sleep 100");
     assert!(held(&scene, "a"));
     background(&scene, "a", "sa", "sleep 200");
@@ -95,8 +84,10 @@ fn held_at_most_background_hold_seconds() {
     assert!(started.elapsed() < Duration::from_secs(10));
 }
 
+/// A completed foreground `PostToolUse` without a preceding `PreToolUse`
+/// acquires neither a foreground hold nor a background hold.
 #[test]
-fn a_foreground_command_holds_nothing() {
+fn foreground_post_tool_without_pre_tool_leaves_no_hold() {
     let scene = Scene::new("bg-none", &["a"]);
     scene.session_start("a", "sa");
     scene.bash("a", "sa", "cargo test");
@@ -216,7 +207,7 @@ fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
     ));
 
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("let go after settled stop", || !held(&scene, "a"));
+    wait_for("let go after complete stop", || !held(&scene, "a"));
     assert!(b_lands_and_a_follows(&scene, "from b after bg done\n"));
 }
 
@@ -317,18 +308,18 @@ fn single_expiry_zero_releases_and_short_ttl_expires_both() {
     });
 }
 
-/// II.2: background holds track a `tool_id -> Confirmed | Provisional` map:
-/// - adding a provisional source onto a confirmed lease keeps both states distinct;
+/// background holds track a `tool_id -> Confirmed | Pending` map:
+/// - adding a pending source onto a confirmed hold keeps both states distinct;
 /// - releasing one `tool_id` keeps other live sources alive;
-/// - an id-less provisional `BeforeTool` keys by call seq so unrelated `AfterTool`
+/// - an id-less pending `BeforeTool` keys by call seq so unrelated `AfterTool`
 ///   cannot drop it.
 #[test]
-fn background_sources_track_per_tool_id_provisional_and_idless_call_seq() {
+fn background_sources_track_per_tool_id_pending_and_idless_call_seq() {
     let scene = Scene::new("bg-sources", &["a"]);
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
 
-    // 1. Confirmed `t1` + provisional `t2`: both appear in `sources` with exact states.
+    // 1. Confirmed `t1` + pending `t2`: both appear in `sources` with exact states.
     let mut bg1 = post_tool(
         &dir_a,
         "s1",
@@ -347,9 +338,9 @@ fn background_sources_track_per_tool_id_provisional_and_idless_call_seq() {
 
     let sources = &scene.state("a")["session"]["holds"][0]["kind"]["sources"];
     assert_eq!(sources["t1"], json!("confirmed"), "{sources}");
-    assert_eq!(sources["t2"], json!("provisional"), "{sources}");
+    assert_eq!(sources["t2"], json!("pending"), "{sources}");
 
-    // 2. PostToolBatch strips provisional `t2` while keeping confirmed `t1` alive.
+    // 2. PostToolBatch strips pending `t2` while keeping confirmed `t1` alive.
     scene.hook(&base(&dir_a, "s1", "PostToolBatch"));
     let sources = &scene.state("a")["session"]["holds"][0]["kind"]["sources"];
     assert_eq!(sources["t1"], json!("confirmed"), "{sources}");
@@ -371,15 +362,15 @@ fn background_sources_track_per_tool_id_provisional_and_idless_call_seq() {
     done1["tool_use_id"] = json!("t1");
     done1["tool_response"] = json!({"stdout": "ok", "interrupted": false});
     scene.hook(&done1);
-    assert!(held(&scene, "a"), "t3 must keep background lease alive");
+    assert!(held(&scene, "a"), "t3 must keep background hold alive");
 
     let mut done3 = post_tool(&dir_a, "s1", "Bash", json!({"command": "sleep 60"}));
     done3["tool_use_id"] = json!("t3");
     done3["tool_response"] = json!({"stdout": "ok", "interrupted": false});
     scene.hook(&done3);
-    assert!(!held(&scene, "a"), "releasing last source must drop lease");
+    assert!(!held(&scene, "a"), "releasing last source must drop hold");
 
-    // 4. Id-less provisional `BeforeTool` uses `call:<seq>` so unrelated id-less `AfterTool`
+    // 4. Id-less pending `BeforeTool` uses `call:<seq>` so unrelated id-less `AfterTool`
     //    cannot release it.
     let mut pre_idless = base(&dir_a, "s1", "PreToolUse");
     pre_idless["tool_name"] = json!("Bash");
@@ -391,17 +382,17 @@ fn background_sources_track_per_tool_id_provisional_and_idless_call_seq() {
         .clone();
     assert!(
         src_obj.keys().any(|k| k.starts_with("call:")),
-        "id-less provisional must key by call:<seq>: {src_obj:?}"
+        "id-less pending must key by call:<seq>: {src_obj:?}"
     );
     scene.read("a", "s1");
     assert!(
         held(&scene, "a"),
-        "unrelated AfterTool must not release id-less provisional hold"
+        "unrelated AfterTool must not release id-less pending hold"
     );
 }
 
-/// II.3: promoting `K` unclosed foreground holds on `BeforeModel` acquires the
-/// background lease with ONE `aigit hold` call, not `K` calls.
+/// promoting `K` unclosed foreground holds on `BeforeModel` acquires the
+/// background hold with ONE `aigit hold` call, not `K` calls.
 #[test]
 fn promoting_k_foreground_holds_calls_aigit_hold_once() {
     let scene = Scene::new("promote-once", &["a"]);
@@ -468,4 +459,59 @@ fn promoting_k_foreground_holds_calls_aigit_hold_once() {
     for id in ["r1", "r2", "r3"] {
         assert_eq!(sources[id], json!("confirmed"), "{sources}");
     }
+}
+
+#[test]
+fn codex_and_agy_background_pre_tool_acquires_and_promotes_hold() {
+    let scene = Scene::new("codex-pre-bg", &["a"]);
+    let pre_codex = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "s-codex",
+        "cwd": scene.dir("a"),
+        "tool_name": "custom_runner",
+        "tool_input": {"background": true},
+    });
+    assert!(
+        scene
+            .host_hook("codex", "PreToolUse", &pre_codex)
+            .status
+            .success()
+    );
+    assert!(has_bg_hold(&scene, "a"), "{}", scene.state("a"));
+
+    let scene2 = Scene::new("agy-pre-wf", &["a"]);
+    let pre_agy = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "c1",
+        "rootConversationId": "c1",
+        "cwd": scene2.dir("a"),
+        "toolCall": {"name": "run_workflow", "id": "wf1", "args": {"Description": "fan out"}}
+    });
+    assert!(
+        scene2
+            .host_hook("agy", "PreToolUse", &pre_agy)
+            .status
+            .success()
+    );
+    let st2 = scene2.state("a");
+    assert!(
+        st2["session"]["holds"]
+            .as_array()
+            .is_some_and(|hs| hs.iter().any(|h| h["kind"]["may_promote_async"] == true)),
+        "{st2}"
+    );
+    let pre_inv = json!({
+        "hookEventName": "PreInvocation",
+        "conversationId": "c1",
+        "rootConversationId": "c1",
+        "cwd": scene2.dir("a"),
+        "invocationNum": 1
+    });
+    assert!(
+        scene2
+            .host_hook("agy", "PreInvocation", &pre_inv)
+            .status
+            .success()
+    );
+    assert!(has_bg_hold(&scene2, "a"), "{}", scene2.state("a"));
 }

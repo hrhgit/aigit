@@ -3,7 +3,13 @@
 
 mod common;
 
-use common::{Scene, wait_for};
+use common::{Scene, alarm_kinds, tell, undelivered, wait_for};
+use serde_json::json;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 fn no_kernel_words(text: &str) {
     for word in ["改动", "版本", "队列"] {
@@ -27,13 +33,54 @@ fn conflicted() -> Scene {
     scene
 }
 
-fn alarm_kinds(scene: &Scene, dir: &str) -> Vec<String> {
-    scene.agent_status(dir)["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["kind"].as_str().unwrap().to_string())
-        .collect()
+struct CountingWakeListener {
+    port: u16,
+    wakes: Arc<AtomicUsize>,
+    stop: Arc<AtomicUsize>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CountingWakeListener {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_bg = Arc::clone(&wakes);
+        let stop = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            while stop_bg.load(Ordering::Relaxed) == 0 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        wakes_bg.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(b"{\"ok\":true}\n");
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            port,
+            wakes,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn finish(mut self) -> usize {
+        self.stop.store(1, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+        self.wakes.load(Ordering::SeqCst)
+    }
 }
 
 #[test]
@@ -82,7 +129,7 @@ fn conflict_with_main_is_handed_over_at_turn_end_counts_and_alarms() {
     // Said: changing the file does not say it again.
     assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n")).is_empty());
     // Landing moments 2 and 3 (the second turn end was itself kept going;
-    // the third is a verified check hitting TurnEnd with unknown settled).
+    // the third is a verified check hitting TurnEnd with Unverified disposition).
     assert!(scene.stop("b", "sb", Some(0), true).is_null());
     assert!(alarm_kinds(&scene, "b").is_empty());
     assert!(Scene::said(&scene.checked_bash("b", "sb", "cargo test")).is_empty());
@@ -151,9 +198,7 @@ fn more_files_in_conflict_is_a_new_conflict_counted_from_the_start() {
     // `a` lands g.txt too: now two files.
     scene.edit("a", "sa", "g.txt", "g-a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    // Edit another doc file in the same place (moving to `src/lib.rs` would
-    // trigger a `new_place` landing moment now that `Landing::Blocked` keeps
-    // `state.batch`).
+    // Edit another file unrelated to the conflict.
     let said = Scene::said(&scene.edit("b", "sb", "h.txt", "h-b\n"));
     assert!(said.is_empty(), "not on these files: {said}");
     let status = scene.agent_status("b");
@@ -184,7 +229,7 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
     scene.read_file("b", "sb", "g.txt");
     scene.edit("a", "sa", "g.txt", "new g\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("main brought into b", || {
+    wait_for("main caught up into b", || {
         scene.status("b")["caught_up_from"].is_string()
     });
     scene.aigit(&scene.repo, &["plugin", "run"]);
@@ -205,4 +250,100 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
         .output()
         .unwrap();
     assert!(left.stdout.is_empty());
+}
+
+#[test]
+fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
+    let scene = Scene::new("conflict-no-loop", &["a", "b"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    let listener = CountingWakeListener::start();
+    let dir_a = scene.dir("a");
+    let wake_obj = json!({"port": listener.port, "token": "tok-loop"});
+
+    let dsh_start = json!({
+        "hook": "session-start",
+        "dsh_event": "agent/created",
+        "session_id": "sa-dsh",
+        "cwd": dir_a,
+        "source": "startup",
+        "aigit_wake": wake_obj
+    });
+    assert!(
+        scene
+            .host_hook("dsh", "session-start", &dsh_start)
+            .status
+            .success()
+    );
+
+    scene.write("a", "f.txt", "one\ntwo-a\nthree\n");
+    let dsh_edit = json!({
+        "hook": "after-tool",
+        "dsh_event": "tools/post-execute",
+        "session_id": "sa-dsh",
+        "cwd": dir_a,
+        "aigit_wake": wake_obj,
+        "tool_name": "edit",
+        "tool_input": {"file_path": dir_a.join("f.txt")},
+        "tool_result": {"is_error": false}
+    });
+    assert!(
+        scene
+            .host_hook("dsh", "after-tool", &dsh_edit)
+            .status
+            .success()
+    );
+
+    scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
+    scene.aigit(&scene.repo, &["plugin", "run"]);
+
+    let dsh_stop = |continued: bool| {
+        json!({
+            "hook": "turn-end",
+            "dsh_event": "agent/turn-stopping",
+            "session_id": "sa-dsh",
+            "cwd": dir_a,
+            "aigit_wake": wake_obj,
+            "stop_reason": "completed",
+            "active_jobs": 0,
+            "active_subagents": 0,
+            "continued": continued
+        })
+    };
+    let out1 = scene.host_hook("dsh", "turn-end", &dsh_stop(false));
+    assert!(out1.status.success() && String::from_utf8_lossy(&out1.stdout).contains("continue"));
+
+    let out2 = scene.host_hook("dsh", "turn-end", &dsh_stop(true));
+    assert!(out2.status.success() && String::from_utf8_lossy(&out2.stdout).trim().is_empty());
+    assert!(
+        !undelivered(&scene, "a")
+            .iter()
+            .any(|h| h["key"] == "main-conflict-again")
+    );
+
+    scene.edit("b", "sb", "g.txt", "unrelated b\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
+    scene.aigit(&scene.repo, &["plugin", "run"]);
+    assert_eq!(listener.finish(), 0);
+
+    tell(
+        &scene,
+        "a",
+        &[
+            "--key",
+            "skipped-todo",
+            "--todo",
+            "--text",
+            "aigit-x：跳过的待办",
+        ],
+    );
+    assert!(
+        scene
+            .host_hook("dsh", "turn-end", &dsh_stop(true))
+            .status
+            .success()
+    );
+    assert!(scene.agent_status("a")["idle"].is_null());
 }

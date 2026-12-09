@@ -9,7 +9,7 @@
 //! one path. A step only appends the paths it read, so a session that reads
 //! thousands of files does not rewrite them at every step. Paths read again
 //! are appended again; the file is rewritten without repeats only when it has
-//! grown to twice its size after the last rewrite (`DirState::read_log`), so
+//! grown to twice its size after the last rewrite (`Session::look_log`), so
 //! the cost per step stays constant on average.
 //!
 //! A new session starts the file again. A power cut may lose the last few
@@ -89,7 +89,7 @@ pub fn retag(
         whole.push('\n');
     }
     write_whole(&file, &whole)?;
-    state.session.read_log = whole.len() as u64;
+    state.session.look_log = whole.len() as u64;
     Ok(())
 }
 
@@ -116,8 +116,8 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let whole = format!("{header}{text}");
             write_whole(&file, &whole)?;
-            state.session.read_log = whole.len() as u64;
-            state.session.readlog_reset = false;
+            state.session.look_log = whole.len() as u64;
+            state.session.looklog_reset = false;
             return Ok(true);
         }
         Err(e) => return Err(read_err(e)),
@@ -127,14 +127,14 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         drop(f);
         let whole = format!("{header}{text}");
         write_whole(&file, &whole)?;
-        state.session.read_log = whole.len() as u64;
-        state.session.readlog_reset = false;
+        state.session.look_log = whole.len() as u64;
+        state.session.looklog_reset = false;
         return Ok(true);
     }
 
-    state.session.readlog_reset = false;
+    state.session.looklog_reset = false;
     let size = append_open(&mut f, &text).map_err(write_err)?;
-    if size <= SMALL.max(state.session.read_log * 2) {
+    if size <= SMALL.max(state.session.look_log * 2) {
         return Ok(false);
     }
     f.seek(SeekFrom::Start(0)).map_err(read_err)?;
@@ -148,7 +148,7 @@ pub fn record(data: &Path, state: &mut DirState, paths: &[String]) -> Result<boo
         whole.push('\n');
     }
     write_whole(&file, &whole)?;
-    state.session.read_log = whole.len() as u64;
+    state.session.look_log = whole.len() as u64;
     Ok(true)
 }
 
@@ -262,12 +262,12 @@ mod tests {
     }
 
     #[test]
-    fn m13_invalid_utf8_header_does_not_permanently_break_readlog() {
+    fn invalid_utf8_header_does_not_permanently_break_looklog() {
         let root =
-            std::env::temp_dir().join(format!("aigit-agent-readlog-m13-{}", std::process::id()));
+            std::env::temp_dir().join(format!("aigit-agent-looklog-utf8-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let data = root.join("data");
-        let dir = "/tmp/demo-readlog-m13";
+        let dir = "/tmp/demo-looklog";
         let log_path = path(&data, dir);
         fs::create_dir_all(log_path.parent().unwrap()).unwrap();
         // Corrupt line 1 with invalid UTF-8 bytes.

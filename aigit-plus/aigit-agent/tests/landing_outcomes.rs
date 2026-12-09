@@ -6,18 +6,10 @@ mod common;
 
 #[cfg(unix)]
 use common::base;
+use common::wake::agy_hook;
 use common::{Scene, wait_for};
 use serde_json::{Value, json};
 use std::fs;
-#[cfg(unix)]
-use std::time::Duration;
-
-fn agy_hook(scene: &Scene, event: &str, payload: &Value) -> Value {
-    let out = scene.host_hook("agy", event, payload);
-    assert!(out.status.success(), "agy {event} failed: {out:?}");
-    let text = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(text.trim()).unwrap_or(Value::Null)
-}
 
 fn run_plugins(scene: &Scene) {
     wait_for("aigit plugin run finishes", || {
@@ -34,12 +26,11 @@ fn has_key_prefix(st: &Value, prefix: &str) -> bool {
         .any(|w| w["key"].as_str().is_some_and(|k| k.starts_with(prefix)))
 }
 
-/// #112: once a newer version lands, hits `noop`/`same_as_main`, or is superseded by
-/// a newer pending entry, stale `land-failed:<entry>` clears cleanly everywhere.
+/// Once a newer version lands on agy, stale `land-failed:<entry>` clears before
+/// `PreInvocation`; reverting to main (`same_as_main`) also clears it.
 #[test]
-fn stale_rejection_clears_after_newer_version_lands_or_noop() {
-    // Part 1: agy `due` land-failed cleared before PreInvocation once newer version lands.
-    let scene = Scene::new("f112-agy-due", &["a"]);
+fn stale_rejection_clears_after_newer_version_lands_or_reverts_to_main() {
+    let scene = Scene::new("stale-rej-agy", &["a"]);
     let a = scene.dir("a");
     scene.pre_land(
         "cand=$(python3 -c 'import json,sys; print(json.load(sys.stdin)[\"candidate\"])')\n\
@@ -78,8 +69,7 @@ fn stale_rejection_clears_after_newer_version_lands_or_noop() {
             "error": "",
         }),
     );
-    let l2 = scene.aigit(&a, &["land"]);
-    assert_eq!(l2["ok"], true, "{l2}");
+    assert_eq!(scene.aigit(&a, &["land"])["ok"], true);
     scene.settle();
 
     let pre_reply = agy_hook(
@@ -96,8 +86,7 @@ fn stale_rejection_clears_after_newer_version_lands_or_noop() {
     assert_eq!(pre_reply, json!({}), "{pre_reply}");
     assert_eq!(scene.agent_status("a")["held"], json!([]));
 
-    // Part 2: reverting to main (`same_as_main`) clears stale `land-failed:<entry>`.
-    let scene2 = Scene::new("f112-same-as-main", &["a"]);
+    let scene2 = Scene::new("stale-rej-revert", &["a"]);
     scene2.pre_land("echo 'rustfmt fail' >&2; exit 1");
     scene2.session_start("a", "s1");
     scene2.edit("a", "s1", "src/lib.rs", "pub fn bad() {}\n");
@@ -105,17 +94,17 @@ fn stale_rejection_clears_after_newer_version_lands_or_noop() {
     let _ = scene2.aigit(&scene2.dir("a"), &["land", "--no-wait"]);
     scene2.settle();
     scene2.prompt("a", "s1");
-    assert!(
-        has_key_prefix(&scene2.agent_status("a"), "land-failed:"),
-        "precondition: land-failed:<entry> must be held"
-    );
+    assert!(has_key_prefix(&scene2.agent_status("a"), "land-failed:"));
 
     scene2.edit("a", "s1", "src/lib.rs", "pub fn x() {}\n");
     assert!(scene2.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(scene2.agent_status("a")["held"], json!([]));
+}
 
-    // Part 3: newer v2 landed externally AND v3 is pending -> stale v1 rejection clears.
-    let scene3 = Scene::new("f112-status-landed", &["a"]);
+/// Newer landed + pending queue entries supersede and clear stale `land-failed`.
+#[test]
+fn stale_rejection_clears_when_superseded_by_newer_landed_and_pending_entry() {
+    let scene3 = Scene::new("stale-rej-pending", &["a"]);
     let a3 = scene3.dir("a");
     scene3.pre_land(
         "cand=$(python3 -c 'import json,sys; print(json.load(sys.stdin)[\"candidate\"])')\n\
@@ -141,11 +130,7 @@ fn stale_rejection_clears_after_newer_version_lands_or_noop() {
     scene3.settle();
 
     scene3.prompt("a", "s1");
-    assert!(
-        !has_key_prefix(&scene3.agent_status("a"), "land-failed:"),
-        "#112: newer pending/landed entry must clear stale land-failed: {}",
-        scene3.agent_status("a")
-    );
+    assert!(!has_key_prefix(&scene3.agent_status("a"), "land-failed:"));
 }
 
 /// `detail.paths` narrows `land-failed:<entry>` to the blamed files only.
@@ -228,12 +213,17 @@ fn spoofed_chinese_error_prefix_without_detail_infra_is_land_failed() {
 #[cfg(unix)]
 #[test]
 fn stale_stop_wait_preserves_land_env_for_new_session() {
-    let scene = Scene::new("s12-stale-land-env", &["a"]);
+    let scene = Scene::new("stale-land-env", &["a"]);
     scene.config("aigit-agent.turnEndWait", "5");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "f.txt", "needs land\n");
-    // Malformed decision value triggers kernel `InfraKind::BadAnswer` -> `detail.infra: true`.
-    scene.pre_land("sleep 1.2\necho '{\"decision\":\"bogus\",\"reason\":\"bad hook\"}'");
+    let started = scene.root.join("bad-hook-started");
+    let release = scene.root.join("bad-hook-release");
+    scene.pre_land(&format!(
+        "touch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\necho '{{\"decision\":\"bogus\",\"reason\":\"bad hook\"}}'",
+        started.display(),
+        release.display()
+    ));
 
     let stop_s1 = json!({
         "hook_event_name": "Stop",
@@ -245,21 +235,15 @@ fn stale_stop_wait_preserves_land_env_for_new_session() {
     let scene_ref = &scene;
     let out = std::thread::scope(|scope| {
         let stop_thread = scope.spawn(|| scene_ref.hook_raw(&stop_s1));
-        std::thread::sleep(Duration::from_millis(400));
+        wait_for("pre-land hook started", || started.exists());
         scene_ref.session_start("a", "s2");
+        fs::write(&release, "").unwrap();
         stop_thread.join().unwrap()
     });
     assert!(out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.contains("落地因环境故障被退回"),
-        "S-12: stale s1 Stop must not print turn-end env_fault notice to dead stderr: {stderr}"
-    );
-    let st = scene.agent_status("a");
-    assert!(
-        has_key_prefix(&st, "land-env:"),
-        "S-12: stale s1 Stop must preserve land-env:<entry> note for active s2: {st}"
-    );
+    assert!(!stderr.contains("落地因环境故障被退回"), "{stderr}");
+    assert!(has_key_prefix(&scene.agent_status("a"), "land-env:"));
 }
 
 /// #03-1: when v1 lands on a change and later v2 on the SAME change is rejected,
@@ -431,7 +415,7 @@ fn turn_end_waits_for_externally_enqueued_landing() {
     let enq = scene.aigit(&scene.dir("a"), &["land", "--no-wait"]);
     assert_eq!(enq["ok"], true, "{enq}");
 
-    // Unknown-settled Stop waits for the active external entry and hands over its denial.
+    // Unverified Stop waits for the active external entry and hands over its denial.
     let ans = scene.stop("a", "s1", None, false);
     assert_eq!(
         ans["decision"], "block",

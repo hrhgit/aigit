@@ -131,10 +131,9 @@ fn parse_pre_invocation() {
 }
 
 #[test]
-fn parse_stop_settled_and_continued() {
+fn parse_stop_complete_waiting_and_continued() {
     let host = Agy;
 
-    // 1. 后台命令仍在跑时的中间 Stop（按旧版 ref/crates/aigit-client/src/adapters/tests/agy_stop.rs 实测捕获样例）
     let waiting_bg = json!({
         "continuationActive": false,
         "conversationId": "bf0ba1fb-0c22-4a19-b6b3-46c51dc177e9",
@@ -157,7 +156,6 @@ fn parse_stop_settled_and_continued() {
         })
     );
 
-    // 2. 全部后台任务完成后的最终 Stop（按 docs/hooks.md "Stop" 样例及旧版 tests/agy_stop.rs）
     let final_idle = json!({
         "executionNum": 0,
         "terminationReason": "NO_TOOL_CALL",
@@ -181,7 +179,6 @@ fn parse_stop_settled_and_continued() {
         })
     );
 
-    // 3. Stop hook 触发续行后的回合结束（按内置技能文档 agy-customizations/docs/hooks.md "Stop Contract"）
     let continued_stop = json!({
         "executionNum": 1,
         "terminationReason": "NO_TOOL_CALL",
@@ -201,8 +198,12 @@ fn parse_stop_settled_and_continued() {
             continued: true,
         })
     );
+}
 
-    // 4. 异常或被打断的 terminationReason / 非空 error 不算 settled（按 docs/hooks.md 与旧版 tests/agy_stop.rs）
+#[test]
+fn parse_stop_failed_and_unverified() {
+    let host = Agy;
+
     for reason in [
         "ERROR",
         "USER_CANCELED",
@@ -220,7 +221,11 @@ fn parse_stop_settled_and_continued() {
             "terminationReason": reason
         });
         let te = host.parse(None, &p).unwrap().unwrap().turn_end.unwrap();
-        assert_eq!(te.settled(), Some(false), "{reason} should not be settled");
+        assert_eq!(
+            te.disposition(),
+            aigit_agent::contract::TurnDisposition::Failed,
+            "{reason} should be Failed"
+        );
     }
 
     let with_err = json!({
@@ -235,11 +240,10 @@ fn parse_stop_settled_and_continued() {
             .unwrap()
             .turn_end
             .unwrap()
-            .settled(),
-        Some(false)
+            .disposition(),
+        aigit_agent::contract::TurnDisposition::Failed
     );
 
-    // 缺少正常结束原因时，即使其余字段看起来空闲也只能报告未知。
     let missing_reason = host
         .parse(
             None,
@@ -247,7 +251,10 @@ fn parse_stop_settled_and_continued() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(missing_reason.turn_end.unwrap().settled(), None);
+    assert_eq!(
+        missing_reason.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Unverified
+    );
 
     let missing_idle = host
         .parse(
@@ -260,7 +267,10 @@ fn parse_stop_settled_and_continued() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(missing_idle.turn_end.unwrap().settled(), None);
+    assert_eq!(
+        missing_idle.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Unverified
+    );
 }
 
 #[test]

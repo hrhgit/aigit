@@ -4,49 +4,11 @@
 
 mod common;
 
-use common::{Scene, wait_for};
-use serde_json::{Value, json};
+use common::{Scene, collect_git_trace as collect_trace_git_cmds, wait_caught_up};
+use serde_json::json;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
 use std::process::{Command, Stdio};
-
-fn collect_trace_git_cmds(trace_dir: &Path) -> Vec<String> {
-    let mut gits = Vec::new();
-    for entry in fs::read_dir(trace_dir).unwrap().flatten() {
-        for line in fs::read_to_string(entry.path()).unwrap_or_default().lines() {
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if event["event"] != "start" {
-                continue;
-            }
-            let Some(argv) = event["argv"].as_array() else {
-                continue;
-            };
-            let mut words = argv.iter().skip(1).filter_map(Value::as_str);
-            while let Some(word) = words.next() {
-                if word == "-C" || word == "-c" {
-                    words.next();
-                } else if !word.starts_with('-') {
-                    gits.push(word.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    gits
-}
-
-fn wait_brought(scene: &Scene, dir: &str, file: &str, text: &str) {
-    wait_for("main brought in", || {
-        scene.status(dir)["caught_up_from"].is_string()
-            && fs::read_to_string(scene.dir(dir).join(file))
-                .ok()
-                .as_deref()
-                == Some(text)
-    });
-}
 
 /// Regression for #11 inconsistency #1: `diff.relative = true` and `diff.external = false`
 /// must never corrupt or fail caught-up diffs / line detection.
@@ -60,7 +22,7 @@ fn caught_up_ignores_diff_relative_and_external_diff_config() {
     scene.read_file("b", "sb", "src/lib.rs");
     scene.edit("a", "sa", "src/lib.rs", "pub fn x() {}\npub fn y() {}\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_brought(&scene, "b", "src/lib.rs", "pub fn x() {}\npub fn y() {}\n");
+    wait_caught_up(&scene, "b", "src/lib.rs", "pub fn x() {}\npub fn y() {}\n");
 
     let said = Scene::said(&scene.edit(
         "b",
@@ -87,7 +49,7 @@ fn catch_up_batches_markdown_cat_file_and_merges_diff_subprocesses() {
         scene.edit("a", "sa", name, &format!("# {title}\nline1\nline2\n"));
     }
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_brought(&scene, "b", "d3.md", "# Gamma\nline1\nline2\n");
+    wait_caught_up(&scene, "b", "d3.md", "# Gamma\nline1\nline2\n");
 
     scene.session_start("b", "sb");
     for f in ["d1.md", "d2.md", "d3.md", "g.txt"] {
@@ -106,8 +68,8 @@ fn catch_up_batches_markdown_cat_file_and_merges_diff_subprocesses() {
     }
     scene.edit("a", "sa", "g.txt", "g\nadded\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_brought(&scene, "b", "d3.md", "# Gamma\nline1\nline2\nadded by a\n");
-    wait_brought(&scene, "b", "g.txt", "g\nadded\n");
+    wait_caught_up(&scene, "b", "d3.md", "# Gamma\nline1\nline2\nadded by a\n");
+    wait_caught_up(&scene, "b", "g.txt", "g\nadded\n");
 
     // Warm config cache once before tracing the catch-up refresh.
     let trace = scene.root.join("trace-catchup");
@@ -171,7 +133,7 @@ fn rejected_detail_paths_are_normalized_on_ingest() {
     scene.git(&scene.dir("a"), &["commit", "-qam", "try land"]);
     scene.bash("a", "sa", "true");
 
-    wait_for("queue rejected with normalized detail.paths", || {
+    common::wait_for("queue rejected with normalized detail.paths", || {
         scene.queue().iter().any(|e| e["state"] == "rejected")
     });
 

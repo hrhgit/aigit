@@ -4,40 +4,12 @@
 
 mod common;
 
-use common::Scene;
+use common::{Scene, collect_git_trace};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-
-fn collect_trace_git_cmds(trace_dir: &Path) -> Vec<String> {
-    let mut gits = Vec::new();
-    for entry in fs::read_dir(trace_dir).unwrap().flatten() {
-        for line in fs::read_to_string(entry.path()).unwrap_or_default().lines() {
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if event["event"] != "start" {
-                continue;
-            }
-            let Some(argv) = event["argv"].as_array() else {
-                continue;
-            };
-            let mut words = argv.iter().skip(1).filter_map(Value::as_str);
-            while let Some(word) = words.next() {
-                if word == "-C" || word == "-c" {
-                    words.next();
-                } else if !word.starts_with('-') {
-                    gits.push(word.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    gits.sort();
-    gits
-}
 
 /// Moved from `core_anywhere.rs`: repo-wide commands work directly inside `.git`.
 #[test]
@@ -86,7 +58,7 @@ fn on_event_in_the_git_directory_marks_dirs_with_zero_git_subprocesses() {
     assert!(child.wait().unwrap().success());
     assert!(scene.state("a")["inbox"]["stirred"].is_u64());
 
-    let gits = collect_trace_git_cmds(&trace);
+    let gits = collect_git_trace(&trace);
     assert!(
         gits.is_empty(),
         "on-event inside .git must spawn 0 git rev-parse processes, got {gits:?}"
@@ -243,4 +215,86 @@ fn symlink_parent_dir_path_resolution_does_not_misclassify_outside_files() {
         aigit_agent::core::place::relative_to(&wt, &in_link.join("..").join("f.txt")).as_deref(),
         Some("f.txt")
     );
+}
+
+#[test]
+fn aigit_dir_env_is_always_ignored_in_favor_of_common_aigit() {
+    let scene = Scene::new("ignore-aigit-dir", &["a"]);
+    let custom = scene.repo.join(".git").join("custom-aigit-data");
+    fs::create_dir_all(custom.join("hooks")).unwrap();
+
+    let run_with_dir = |cwd: &Path, env_dir: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        scene.env(&mut cmd);
+        cmd.env("AIGIT_DIR", env_dir);
+        cmd.output().unwrap()
+    };
+
+    assert!(
+        run_with_dir(&scene.dir("a"), &custom, &["--json", "wake-token"])
+            .status
+            .success()
+    );
+    assert!(scene.data().join("agent/wake-token").is_file());
+    assert!(!custom.join("agent/wake-token").exists());
+
+    assert!(
+        run_with_dir(
+            &scene.dir("a"),
+            &custom,
+            &["tell", "--key", "k", "--todo", "--text", "common dir"],
+        )
+        .status
+        .success()
+    );
+    assert!(scene.data().join("agent/dirs").is_dir());
+    assert!(!custom.join("agent/dirs").exists());
+
+    let st = run_with_dir(&scene.dir("a"), &custom, &["--json", "status"]);
+    assert!(st.status.success(), "{st:?}");
+    let parsed: Value = serde_json::from_slice(&st.stdout).unwrap();
+    assert_eq!(parsed["held"].as_array().map(Vec::len), Some(1), "{parsed}");
+
+    let foreign = scene.root.join("other-repo-aigit");
+    fs::create_dir_all(foreign.join("hooks")).unwrap();
+    assert!(
+        run_with_dir(&scene.dir("a"), &foreign, &["--json", "wake-token"])
+            .status
+            .success()
+    );
+    assert!(scene.data().join("agent/wake-token").is_file());
+    assert!(!foreign.join("agent/wake-token").exists());
+
+    let mut ev_cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    ev_cmd
+        .arg("on-event")
+        .current_dir(scene.repo.join(".git"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    scene.env(&mut ev_cmd);
+    ev_cmd.env("AIGIT_DIR", &foreign);
+    let mut ev_child = ev_cmd.spawn().unwrap();
+    let ev_line = json!({"kind": "main_advanced", "data": {"to": "1111111"}}).to_string() + "\n";
+    ev_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(ev_line.as_bytes())
+        .unwrap();
+    assert!(ev_child.wait_with_output().unwrap().status.success());
+    assert!(!foreign.join("agent").exists());
+
+    let plain = scene.root.join("plain-repo");
+    fs::create_dir_all(&plain).unwrap();
+    scene.git(&plain, &["init", "-q", "-b", "main"]);
+    let plain_st = run_with_dir(&plain, &scene.data(), &["--json", "status"]);
+    assert!(!plain_st.status.success(), "{plain_st:?}");
+    let plain_val: Value = serde_json::from_slice(&plain_st.stdout).unwrap();
+    assert_eq!(plain_val["error"], "not_aigit", "{plain_val}");
 }

@@ -6,11 +6,11 @@ use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold::{self, BgSource};
 use super::hook::{Call, handle_late_after_end, is_late_after_end, record_agent_head, seen};
+use super::note::agent_of;
 use super::record;
 use super::run::now;
 use super::state::{self, DirState};
 use super::where_dir::{self, Target};
-use super::word::agent_of;
 use crate::contract::{HookEvent, Host, Reply, Tool};
 
 /// Deterministic agent id under which a cross-directory visitor's holds are
@@ -90,7 +90,7 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
             &mut locked.state,
             &place,
             &agent,
-            BgSource::Provisional {
+            BgSource::Pending {
                 tool_id: tool.id.clone(),
                 task_id: tool.task_id.clone(),
                 call_seq,
@@ -126,9 +126,9 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
 
 /// Cross-directory visitor `AfterTool`: update/release visitor holds in the
 /// target directory's `DirState` via the same `hold::on_after_tool` path as
-/// local calls, record the written file(s) as a version in the target worktree,
-/// and report active words directly hung on those files without modifying the
-/// target's session identity or `readlog`.
+/// local calls, record the written file(s) as a version in the target workdir,
+/// and report active notes directly hung on those files without modifying the
+/// target's session identity or `looklog`.
 pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> Reply {
     let Some(tool) = call.event.tool.as_ref() else {
         return Reply::Nothing;
@@ -136,10 +136,10 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
     let v_agent = visitor_agent(call.event);
     hold::on_after_tool(state, &call.place, call.host, tool, &v_agent, at, at);
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
-    if let Some(look) = &step.look {
-        refresh(state, &call.place, &call.aigit, look);
-        conflict::peers(state, &call.aigit, look, &step.files);
-        record::observe(state, look, record::head_of(&call.place, look));
+    if let Some(snap) = &step.snapshot {
+        refresh(state, &call.place, &call.aigit, snap);
+        conflict::peers(state, &call.aigit, snap, &step.files);
+        record::observe(state, snap, record::head_of(&call.place, snap));
     }
     deliver::say_visitor(state, call.host, call.event, &step.files, || {
         Config::load_for(&call.place).wait

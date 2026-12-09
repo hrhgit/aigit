@@ -6,55 +6,13 @@ use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
 
-fn make_temp_dir(tag: &str) -> PathBuf {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!(
-        "aigit-agent-codex-{tag}-{}-{nanos}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-struct TempDirGuard(PathBuf);
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[test]
-fn end_to_end_binary_logs_event_and_renders_reply() {
-    let tmp = TempDirGuard(make_temp_dir("e2e"));
-    let log_path = tmp.0.join("events.jsonl");
-    let bin = env!("CARGO_BIN_EXE_aigit-agent");
-
-    // 1. PreToolUse (apply_patch) + Reply::Context
-    let pre_payload = json!({
-        "session_id": "thr_e2e",
-        "cwd": "/work/demo",
-        "hook_event_name": "PreToolUse",
-        "tool_name": "apply_patch",
-        "tool_use_id": "call_e2e_1",
-        "tool_input": {
-            "input": "*** Update File: src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
-        }
-    });
-    let reply_json = serde_json::to_string(&Reply::Context {
-        text: "src/lib.rs 与主干冲突".into(),
-    })
-    .unwrap();
-
-    let mut child = Command::new(bin)
-        .args(["hook", "codex", "PreToolUse"])
-        .env("AIGIT_AGENT_LOG", &log_path)
+fn run_codex_hook(log_path: &Path, reply: &Reply, args: &[&str], payload: &Value) -> Output {
+    let reply_json = serde_json::to_string(reply).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aigit-agent"))
+        .args(args)
+        .env("AIGIT_AGENT_LOG", log_path)
         .env("AIGIT_AGENT_REPLY", &reply_json)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -65,7 +23,7 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
         .stdin
         .take()
         .unwrap()
-        .write_all(pre_payload.to_string().as_bytes())
+        .write_all(payload.to_string().as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(
@@ -74,9 +32,34 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stderr.is_empty());
-    let stdout_val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    out
+}
+
+#[test]
+fn end_to_end_binary_logs_event_and_renders_reply() {
+    let tmp = common::TempDirGuard::new("aigit-agent-codex-e2e");
+    let log_path = tmp.path().join("events.jsonl");
+
+    // 1. PreToolUse (apply_patch) + Reply::Context
+    let pre_out = run_codex_hook(
+        &log_path,
+        &Reply::Context {
+            text: "src/lib.rs 与主干冲突".into(),
+        },
+        &["hook", "codex", "PreToolUse"],
+        &json!({
+            "session_id": "thr_e2e",
+            "cwd": "/work/demo",
+            "hook_event_name": "PreToolUse",
+            "tool_name": "apply_patch",
+            "tool_use_id": "call_e2e_1",
+            "tool_input": {
+                "input": "*** Update File: src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n"
+            }
+        }),
+    );
     assert_eq!(
-        stdout_val,
+        serde_json::from_slice::<Value>(&pre_out.stdout).unwrap(),
         json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
@@ -86,37 +69,22 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     );
 
     // 2. Stop + Reply::Continue
-    let stop_payload = json!({
-        "session_id": "thr_e2e",
-        "cwd": "/work/demo",
-        "hook_event_name": "Stop",
-        "stop_hook_active": false,
-        "last_assistant_message": "All set."
-    });
-    let continue_json = serde_json::to_string(&Reply::Continue {
-        reason: "请先解决主干冲突再结束".into(),
-    })
-    .unwrap();
-    let mut child = Command::new(bin)
-        .args(["hook", "codex", "Stop"])
-        .env("AIGIT_AGENT_LOG", &log_path)
-        .env("AIGIT_AGENT_REPLY", &continue_json)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stop_payload.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let stdout_val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let stop_out = run_codex_hook(
+        &log_path,
+        &Reply::Continue {
+            reason: "请先解决主干冲突再结束".into(),
+        },
+        &["hook", "codex", "Stop"],
+        &json!({
+            "session_id": "thr_e2e",
+            "cwd": "/work/demo",
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "last_assistant_message": "All set."
+        }),
+    );
     assert_eq!(
-        stdout_val,
+        serde_json::from_slice::<Value>(&stop_out.stdout).unwrap(),
         json!({
             "decision": "block",
             "reason": "请先解决主干冲突再结束"
@@ -124,39 +92,25 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     );
 
     // 3. PostToolUse (Bash) + Reply::Context
-    let post_payload = json!({
-        "session_id": "thr_e2e",
-        "cwd": "/work/demo",
-        "hook_event_name": "PostToolUse",
-        "tool_name": "Bash",
-        "tool_use_id": "call_e2e_2",
-        "tool_input": { "command": "cargo test" },
-        "tool_response": { "exit_code": 0, "stdout": "ok", "stderr": "" }
-    });
-    let context_json = serde_json::to_string(&Reply::Context {
+    let post_reply = Reply::Context {
         text: "已排队落地".into(),
-    })
-    .unwrap();
-    let mut child = Command::new(bin)
-        .args(["hook", "codex", "PostToolUse"])
-        .env("AIGIT_AGENT_LOG", &log_path)
-        .env("AIGIT_AGENT_REPLY", &context_json)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(post_payload.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    let stdout_val: Value = serde_json::from_slice(&out.stdout).unwrap();
+    };
+    let post_out = run_codex_hook(
+        &log_path,
+        &post_reply,
+        &["hook", "codex", "PostToolUse"],
+        &json!({
+            "session_id": "thr_e2e",
+            "cwd": "/work/demo",
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Bash",
+            "tool_use_id": "call_e2e_2",
+            "tool_input": { "command": "cargo test" },
+            "tool_response": { "exit_code": 0, "stdout": "ok", "stderr": "" }
+        }),
+    );
     assert_eq!(
-        stdout_val,
+        serde_json::from_slice::<Value>(&post_out.stdout).unwrap(),
         json!({
             "hookSpecificOutput": {
                 "hookEventName": "PostToolUse",
@@ -166,33 +120,24 @@ fn end_to_end_binary_logs_event_and_renders_reply() {
     );
 
     // 4. SessionEnd is observed without carrying a reply.
-    let unrelated_payload = json!({
-        "session_id": "thr_e2e",
-        "cwd": "/work/demo",
-        "hook_event_name": "SessionEnd"
-    });
-    let mut child = Command::new(bin)
-        .args(["hook", "codex"])
-        .env("AIGIT_AGENT_LOG", &log_path)
-        .env("AIGIT_AGENT_REPLY", &context_json)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(unrelated_payload.to_string().as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    assert!(out.stdout.is_empty());
-    assert!(out.stderr.is_empty());
+    let end_out = run_codex_hook(
+        &log_path,
+        &post_reply,
+        &["hook", "codex"],
+        &json!({
+            "session_id": "thr_e2e",
+            "cwd": "/work/demo",
+            "hook_event_name": "SessionEnd"
+        }),
+    );
+    assert!(end_out.stdout.is_empty());
 
     // 5. 验证 AIGIT_AGENT_LOG 记下三条操作事件和 SessionEnd
-    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert_logged_codex_events(&log_path);
+}
+
+fn assert_logged_codex_events(log_path: &Path) {
+    let log_text = fs::read_to_string(log_path).unwrap();
     let events: Vec<HookEvent> = log_text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -313,6 +258,46 @@ fn query_app_server_hooks(codex_bin: &Path, home: &Path, codex_home: &Path, cwd:
     hooks_resp
 }
 
+fn assert_codex_plugin_hooks(hooks_resp: &Value) {
+    let entry = &hooks_resp["result"]["data"][0];
+    assert_eq!(
+        entry["errors"],
+        json!([]),
+        "unexpected hook errors: {entry}"
+    );
+    assert_eq!(
+        entry["warnings"],
+        json!([]),
+        "unexpected hook warnings: {entry}"
+    );
+    let hooks = entry["hooks"].as_array().unwrap();
+    assert_eq!(hooks.len(), 8, "expected 8 plugin hooks, got: {hooks:?}");
+    for (event_name, expected_cmd) in [
+        ("sessionStart", "aigit-agent hook codex SessionStart"),
+        (
+            "userPromptSubmit",
+            "aigit-agent hook codex UserPromptSubmit",
+        ),
+        ("preToolUse", "aigit-agent hook codex PreToolUse"),
+        ("postToolUse", "aigit-agent hook codex PostToolUse"),
+        ("subagentStop", "aigit-agent hook codex SubagentStop"),
+        ("stop", "aigit-agent hook codex Stop"),
+        ("interrupt", "aigit-agent hook codex Interrupt"),
+        ("sessionEnd", "aigit-agent hook codex SessionEnd"),
+    ] {
+        let found = hooks
+            .iter()
+            .find(|h| h["eventName"] == event_name)
+            .unwrap_or_else(|| panic!("missing {event_name} in {hooks:?}"));
+        assert_eq!(found["source"], "plugin");
+        assert_eq!(found["pluginId"], "aigit-agent@aigit");
+        assert_eq!(found["command"], expected_cmd);
+        assert_eq!(found["enabled"], true);
+        assert_eq!(found["isManaged"], false);
+        assert_eq!(found["trustStatus"], "untrusted");
+    }
+}
+
 #[test]
 fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
     if !common::expensive() {
@@ -323,10 +308,10 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
         return;
     };
 
-    let tmp = TempDirGuard(make_temp_dir("plugin-check"));
-    let home = tmp.0.join("home");
+    let tmp = common::TempDirGuard::new("aigit-agent-codex-plugin-check");
+    let home = tmp.path().join("home");
     let codex_home = home.join(".codex");
-    let work_cwd = tmp.0.join("work");
+    let work_cwd = tmp.path().join("work");
     fs::create_dir_all(&codex_home).unwrap();
     fs::create_dir_all(&work_cwd).unwrap();
 
@@ -370,45 +355,9 @@ fn codex_cli_installs_validates_and_removes_plugin_package_offline() {
         p["pluginId"] == "aigit-agent@aigit" && p["installed"] == true && p["enabled"] == true
     }));
 
-    // 4. 通过离线 app-server hooks/list 校验 7 条 hook 加载无错误无警告
+    // 4. 通过离线 app-server hooks/list 校验 8 条 hook 加载无错误无警告
     let hooks_resp = query_app_server_hooks(&codex_bin, &home, &codex_home, &work_cwd);
-    let entry = &hooks_resp["result"]["data"][0];
-    assert_eq!(
-        entry["errors"],
-        json!([]),
-        "unexpected hook errors: {entry}"
-    );
-    assert_eq!(
-        entry["warnings"],
-        json!([]),
-        "unexpected hook warnings: {entry}"
-    );
-    let hooks = entry["hooks"].as_array().unwrap();
-    assert_eq!(hooks.len(), 8, "expected 8 plugin hooks, got: {hooks:?}");
-    for (event_name, expected_cmd) in [
-        ("sessionStart", "aigit-agent hook codex SessionStart"),
-        (
-            "userPromptSubmit",
-            "aigit-agent hook codex UserPromptSubmit",
-        ),
-        ("preToolUse", "aigit-agent hook codex PreToolUse"),
-        ("postToolUse", "aigit-agent hook codex PostToolUse"),
-        ("subagentStop", "aigit-agent hook codex SubagentStop"),
-        ("stop", "aigit-agent hook codex Stop"),
-        ("interrupt", "aigit-agent hook codex Interrupt"),
-        ("sessionEnd", "aigit-agent hook codex SessionEnd"),
-    ] {
-        let found = hooks
-            .iter()
-            .find(|h| h["eventName"] == event_name)
-            .unwrap_or_else(|| panic!("missing {event_name} in {hooks:?}"));
-        assert_eq!(found["source"], "plugin");
-        assert_eq!(found["pluginId"], "aigit-agent@aigit");
-        assert_eq!(found["command"], expected_cmd);
-        assert_eq!(found["enabled"], true);
-        assert_eq!(found["isManaged"], false);
-        assert_eq!(found["trustStatus"], "untrusted");
-    }
+    assert_codex_plugin_hooks(&hooks_resp);
 
     // 5. 卸载插件并移除本地市场
     let removed = run_codex(&["plugin", "remove", "aigit-agent@aigit", "--json"]);

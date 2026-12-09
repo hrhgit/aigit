@@ -4,44 +4,20 @@
 
 mod common;
 
-use common::{Scene, wait_for};
+use common::wake::tell_cmd;
+use common::{Scene, tell as tell_dir, undelivered, wait_for, wait_hook_seq_after};
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// What `compose` appends to words said after waiting in vain, for main
+/// What `compose` appends to notes said after waiting in vain, for main
 /// and for a check that never finished.
 const STALE_MAIN: &str = "主干又有了新的提交";
 const STALE_CHECKING: &str = "在重新核对这句话";
 const TODO: &str = "aigit-test：这次落地让 unit 的测试失败了，请修。";
 
-fn tell_raw(scene: &Scene, dir: &Path, args: &[&str]) -> (i32, Value) {
-    let mut cmd = Command::new(common::bin_dir().join("aigit"));
-    cmd.arg("-C")
-        .arg(dir)
-        .args(["agent", "tell"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    scene.env(&mut cmd);
-    let out = cmd.output().expect("run aigit agent tell");
-    let value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-        panic!(
-            "agent tell {args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    (out.status.code().unwrap_or(-1), value)
-}
-
 fn tell(scene: &Scene, args: &[&str]) -> Value {
-    let (code, out) = tell_raw(scene, &scene.dir("a"), args);
-    assert_eq!(code, 0, "{out}");
-    out
+    tell_dir(scene, "a", args)
 }
 
 fn main_now(scene: &Scene) -> String {
@@ -72,11 +48,12 @@ fn scene_with_todo(label: &str) -> (Scene, String) {
     (scene, m1)
 }
 
-/// What waits in `a` from `tell` (not the notes on main brought in).
-fn held(scene: &Scene) -> Vec<Value> {
-    let all = scene.agent_status("a")["held"].clone();
-    let all = all.as_array().into_iter().flatten();
-    all.filter(|w| w["from"] == "tell").cloned().collect()
+/// What waits in `a` from `tell` (not the notes on main caught up).
+fn undelivered_tell(scene: &Scene) -> Vec<Value> {
+    undelivered(scene, "a")
+        .into_iter()
+        .filter(|w| w["from"] == "tell")
+        .collect()
 }
 
 #[test]
@@ -85,7 +62,7 @@ fn a_todo_for_an_older_main_waits_until_its_teller_confirms_the_new_one() {
     let m2 = advance_main(&scene, "h.txt");
     // A step in `a` learns of the new main.
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    let h = held(&scene);
+    let h = undelivered_tell(&scene);
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!(h[0]["reason"], "unconfirmed", "{h:?}");
     assert_eq!(h[0]["main"], m1.as_str());
@@ -95,7 +72,7 @@ fn a_todo_for_an_older_main_waits_until_its_teller_confirms_the_new_one() {
     assert_eq!(confirmed["confirmed"], true, "{confirmed}");
     assert_eq!(confirmed["todo"], true, "{confirmed}");
     assert_eq!(confirmed["waiting"], true, "{confirmed}");
-    assert_eq!(held(&scene)[0]["reason"], "waiting");
+    assert_eq!(undelivered_tell(&scene)[0]["reason"], "waiting");
     let answer = scene.stop("a", "s1", None, false);
     assert_eq!(answer["decision"], "block", "{answer}");
     assert_eq!(answer["reason"], format!("aigit 转交：{TODO}"));
@@ -136,7 +113,7 @@ fn a_todo_taken_back_while_waiting_is_never_handed_over() {
     let cleared = tell(&scene, &["--key", "t", "--clear"]);
     assert_eq!(cleared["cleared"], true, "{cleared}");
     assert!(Scene::said(&scene.stop("a", "s1", None, false)).is_empty());
-    assert!(held(&scene).is_empty());
+    assert!(undelivered_tell(&scene).is_empty());
 }
 
 #[test]
@@ -160,9 +137,10 @@ fn the_end_of_a_turn_waits_for_the_confirmation() {
     let (scene, _) = scene_with_todo("main-turn-confirmed");
     let m2 = advance_main(&scene, "h.txt");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
+    let seq_before = scene.state("a")["session"]["hook_seq"].as_u64().unwrap();
     let answer = std::thread::scope(|s| {
         let stop = s.spawn(|| scene.stop("a", "s1", None, false));
-        std::thread::sleep(Duration::from_millis(500));
+        wait_hook_seq_after(&scene, "a", seq_before);
         tell(&scene, &["--key", "t", "--main", &m2]);
         stop.join().unwrap()
     });
@@ -198,13 +176,17 @@ fn a_todo_being_checked_again_waits_past_the_confirmation_wait() {
     let checking = tell(&scene, &["--key", "t", "--checking"]);
     assert_eq!(checking["checking"], true, "{checking}");
     assert_eq!(checking["waiting"], true, "{checking}");
-    std::thread::sleep(Duration::from_millis(2100));
-    let h = held(&scene);
+    // Confirm the todo stays unconfirmed even after `confirmWait = 1` elapses.
+    let started = Instant::now();
+    wait_for("confirmWait window elapses", || {
+        started.elapsed() >= Duration::from_secs(2)
+    });
+    let h = undelivered_tell(&scene);
     assert_eq!(h[0]["reason"], "unconfirmed", "{h:?}");
     assert!(h[0]["checking"].is_u64(), "{h:?}");
     // The end of the turn does not hand over what is still being checked.
     assert!(Scene::said(&scene.stop("a", "s1", None, false)).is_empty());
-    assert_eq!(held(&scene).len(), 1);
+    assert_eq!(undelivered_tell(&scene).len(), 1);
     // Confirmed: handed over at the next end of a turn, nothing added.
     tell(&scene, &["--key", "t", "--main", &m2]);
     let answer = scene.stop("a", "s1", None, false);
@@ -235,7 +217,7 @@ fn a_checking_todo_does_not_starve_a_second_unconfirmed_todo_at_turn_end() {
     assert!(reason.contains(second), "{reason}");
     assert!(reason.contains(STALE_MAIN), "{reason}");
     assert!(!reason.contains(TODO), "checking todo stays held: {reason}");
-    let remaining = held(&scene);
+    let remaining = undelivered_tell(&scene);
     assert_eq!(remaining.len(), 1, "{remaining:?}");
     assert_eq!(remaining[0]["key"], "t");
 }
@@ -246,11 +228,14 @@ fn a_check_that_never_finishes_ends_at_its_limit() {
     scene.config("aigit-agent.confirmWait", "1");
     // Main has not moved: the check alone holds the todo.
     tell(&scene, &["--key", "t", "--checking"]);
-    assert_eq!(held(&scene)[0]["reason"], "unconfirmed");
+    assert_eq!(undelivered_tell(&scene)[0]["reason"], "unconfirmed");
     // The limit is read when asked: a second from the start of the check.
     scene.config("aigit-agent.checkWait", "1");
-    std::thread::sleep(Duration::from_millis(2100));
-    assert_eq!(held(&scene)[0]["reason"], "waiting");
+    wait_for("checkWait expires", || {
+        undelivered_tell(&scene)
+            .first()
+            .is_some_and(|h| h["reason"] == "waiting")
+    });
     let answer = scene.stop("a", "s1", None, false);
     let reason = answer["reason"].as_str().unwrap();
     assert!(
@@ -271,7 +256,7 @@ fn a_main_event_makes_the_next_step_know_the_new_main() {
     // A step that changes nothing asks aigit because of the event.
     scene.read("a", "s1");
     assert_eq!(scene.state("a")["repo"]["main"], m2.as_str());
-    assert_eq!(held(&scene)[0]["reason"], "unconfirmed");
+    assert_eq!(undelivered_tell(&scene)[0]["reason"], "unconfirmed");
 }
 
 #[test]
@@ -291,13 +276,12 @@ fn words_without_a_main_are_not_held_when_main_moves() {
 #[test]
 fn tell_refuses_what_is_not_on_main_and_forms_that_do_not_fit() {
     let scene = Scene::new("main-bad", &["a"]);
-    let dir = scene.dir("a");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
     let version = scene.version("a");
     let m1 = main_now(&scene);
     let say = ["--key", "k", "--todo", "--text", "x", "--main"];
     let refused = |args: &[&str], error: &str| {
-        let (code, out) = tell_raw(&scene, &dir, args);
+        let (code, out) = tell_cmd(&scene, "a", args);
         assert_eq!(
             (code, out["error"].as_str()),
             (1, Some(error)),
@@ -312,7 +296,7 @@ fn tell_refuses_what_is_not_on_main_and_forms_that_do_not_fit() {
     refused(&["--key", "k", "--checking", "--main", &m1], "usage");
     refused(&["--key", "k", "--todo", "--main", &m1], "usage");
     refused(&["--key", "k"], "usage");
-    assert!(held(&scene).is_empty(), "nothing saved");
+    assert!(undelivered_tell(&scene).is_empty(), "nothing saved");
     // Nothing under the key: nothing confirmed, nothing checked.
     let out = tell(&scene, &["--key", "k", "--main", &m1]);
     assert_eq!(out["confirmed"], false, "{out}");
@@ -332,7 +316,7 @@ fn a_state_file_written_before_main_words_is_read_as_it_was() {
     let repo = state["repo"].as_object_mut().unwrap();
     assert!(repo.remove("main").is_some(), "repo.main is written");
     fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
-    let h = held(&scene);
+    let h = undelivered_tell(&scene);
     assert_eq!(h.len(), 1, "{h:?}");
     assert_eq!(h[0]["main"], Value::Null);
     assert_eq!(h[0]["reason"], "waiting");

@@ -17,9 +17,9 @@
 
 use super::alarms;
 use super::conflict;
-use super::look::LandingView;
+use super::note::{CORE, Note};
 use super::outcome;
-use super::word::{CORE, Word};
+use super::snapshot::LandingView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -41,13 +41,13 @@ pub struct DirState {
     pub dir: String,
     /// The file could not be read as valid current-format JSON and was started again.
     pub recovered: bool,
-    /// Host session lifecycle, idle/background lease, and per-session context.
+    /// Host session lifecycle, idle/background holds, and per-session context.
     pub session: Session,
     /// Observed repository, change, version, conflict, and catch-up tracking.
     pub repo: RepoTrack,
     /// Verified version tracking, check-start snapshots, and turn-end env report cursor.
     pub landing: LandingTrack,
-    /// Pending words, alarms, event cursor, and wake coordination.
+    /// Pending notes, alarms, event cursor, and wake coordination.
     pub inbox: Inbox,
 }
 
@@ -90,11 +90,13 @@ impl IdleState {
     }
 }
 
-/// Confirmation state of one source keeping a background lease alive.
+/// Confirmation state of one source keeping a background hold alive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BgState {
-    Provisional,
+    /// 过渡兼容：旧格式状态文件写的是 `"provisional"`；等 `FORMAT` 升级后删掉 alias。
+    #[serde(alias = "provisional")]
+    Pending,
     Confirmed,
 }
 
@@ -116,11 +118,11 @@ pub enum HoldKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         task_id: Option<String>,
     },
-    /// Background task or subagent lease for one agent, alive while any
-    /// source remains (`source_id -> Provisional | Confirmed`).
+    /// Background task or subagent hold for one agent, alive while any
+    /// source remains (`source_id -> Pending | Confirmed`).
     Background {
         /// Active background sources keyed by `tool_id` (or `"call:<seq>"` for
-        /// id-less provisional `BeforeTool`, or `"turn-end"` for host-reported
+        /// id-less pending `BeforeTool`, or `"turn-end"` for host-reported
         /// `TurnEnd(background: true)`).
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         sources: BTreeMap<String, BgState>,
@@ -140,19 +142,19 @@ pub struct Hold {
     pub kind: HoldKind,
     pub since: u64,
     /// Single shared expiry timestamp (Unix seconds) for both local state and
-    /// the kernel `aigit hold` lease.
+    /// the kernel `aigit hold`.
     pub until: u64,
 }
 
 impl Hold {
     /// Single liveness predicate used for local checks, expiry, and kernel
     /// release. The 1-second grace avoids skipping `--release` or losing a
-    /// hold across Unix second boundaries (L-07).
+    /// hold across Unix second boundaries.
     pub fn is_live(&self, at: u64) -> bool {
         self.until.saturating_add(1) > at
     }
 
-    /// Whether this hold is a background lease with at least one confirmed source.
+    /// Whether this hold is a background hold with at least one confirmed source.
     pub fn has_confirmed_background(&self) -> bool {
         matches!(
             &self.kind,
@@ -276,9 +278,11 @@ pub struct Session {
     /// The reminder to commit was given in this session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reminded: Option<String>,
-    /// Size of the record of what was read (`readlog.rs`) after last rewrite.
-    pub read_log: u64,
-    /// Active standalone subagent identity for `readlog` when `session.id` is `None`.
+    /// Size of the look log (`looklog.rs`) after last rewrite.
+    /// 过渡兼容：旧格式状态文件键名为 `"read_log"`；等 `FORMAT` 升级后删掉 alias。
+    #[serde(alias = "read_log")]
+    pub look_log: u64,
+    /// Active standalone subagent identity for `looklog` when `session.id` is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_agent: Option<String>,
     /// Who last changed each file in this session: `""` main agent, else subagent.
@@ -300,7 +304,7 @@ pub struct Session {
     pub seen_dirty: bool,
     /// Whether `reads/<key>.log` must be cleared alongside `<key>.seen.json` on next save.
     #[serde(skip)]
-    pub(crate) readlog_reset: bool,
+    pub(crate) looklog_reset: bool,
     /// Unique subagent registry (`id -> {parent, last_seen, ended}`).
     #[serde(skip_serializing_if = "AgentRegistry::is_empty")]
     pub agents: AgentRegistry,
@@ -329,9 +333,9 @@ impl Session {
     /// (`<key>.seen.json`), and read log (`reads/<key>.log`).
     pub(crate) fn reset_session_generation(&mut self) {
         self.session_gen = self.session_gen.wrapping_add(1);
-        self.read_log = 0;
+        self.look_log = 0;
         self.look_agent = None;
-        self.readlog_reset = true;
+        self.looklog_reset = true;
         // Preserve cross-directory visitor holds when the local session resets.
         self.holds
             .retain(|h| super::hold::is_visitor_agent(&h.agent));
@@ -403,7 +407,7 @@ pub struct RepoTrack {
     /// Cached `opened` event `seq` per change for peer-conflict ordering.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub opened: BTreeMap<String, i64>,
-    /// Main brought into this directory: up to which commit told (`caught_up_from`, base).
+    /// Main caught up into this directory: up to which commit told (`caught_up_from`, base).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caught_told: Option<(String, String)>,
     /// The newest version recorded here, of whatever change; kept when change closes.
@@ -420,8 +424,8 @@ const MAX_CHECK_STARTS: usize = 64;
 #[serde(default)]
 pub struct LandingTrack {
     /// Version that passed a foreground verification command whose version was
-    /// unchanged from `BeforeTool` to `AfterTool` (lands at `TurnEnd` when host
-    /// `settled` is unknown).
+    /// unchanged from `BeforeTool` to `AfterTool` (lands at `TurnEnd` when
+    /// turn disposition is `Unverified`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_version: Option<String>,
     /// Snapshot of `repo.version` captured when a foreground shell tool entered
@@ -452,14 +456,15 @@ impl LandingTrack {
     }
 }
 
-/// Pending words, event cursor, and wake coordination.
+/// Pending notes, event cursor, and wake coordination.
 /// Alarms are never persisted here; all alarms are computed dynamically in `alarms::compute`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Inbox {
-    /// Everything to be said: core words and `tell` words.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub words: Vec<Word>,
+    /// Everything to be said: core notes and `tell` notes.
+    /// 保持状态文件 `FORMAT = 8` JSON 键名 `"words"` 不变，避免破坏现有状态文件。
+    #[serde(rename = "words", skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<Note>,
     /// Highest kernel event sequence number already applied by `on-event`.
     pub event_seq: i64,
     /// When the event reader first noticed something for this directory.
@@ -550,12 +555,12 @@ impl DirState {
         self.landing.reported_env_entry = None;
         self.withdraw(CORE, conflict::FIRST);
         self.withdraw(CORE, conflict::AGAIN);
-        outcome::withdraw_landing_words(self);
+        outcome::withdraw_landing_notes(self);
         outcome::withdraw_queue_alarms(self);
     }
 
     /// Switch to a new session: close any unclosed prior session so its notes,
-    /// background lease, writers, and subagents never leak into the new one.
+    /// background holds, writers, and subagents never leak into the new one.
     /// Unfinished todos from the last session count as unsaid and are delivered
     /// again by the usual rules.
     pub fn switch_session(&mut self, new_id: String) {
@@ -564,7 +569,7 @@ impl DirState {
             self.close_session();
         } else {
             // Standalone subagents (session.id == None) or late subagents after
-            // SessionEnd may still own todos, writers, or lineage (S-19).
+            // SessionEnd may still own todos, writers, or lineage.
             self.end_subagents();
         }
         self.session.reset_for(new_id);
@@ -572,7 +577,7 @@ impl DirState {
         self.withdraw(CORE, alarms::WAKE_FAILED);
         for w in self
             .inbox
-            .words
+            .notes
             .iter_mut()
             .filter(|w| w.todo && !w.finished())
         {

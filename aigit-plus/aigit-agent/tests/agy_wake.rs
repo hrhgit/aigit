@@ -1,13 +1,13 @@
-//! Waking an idle session from outside (docs/plus/agent/wake.md).
+//! Waking an idle agy session from outside (docs/plus/agent/wake.md).
 
 mod common;
 
-use common::Scene;
 use common::wake::{
     FakeAgy, WAKE_ENDPOINT, agy_edit, agy_hook, agy_session_start, agy_stop, tell_cmd,
     wake_token_raw, write_agy_log,
 };
-use serde_json::{Value, json};
+use common::{Scene, undelivered};
+use serde_json::json;
 use std::fs;
 use std::process::Command;
 
@@ -95,8 +95,7 @@ fn busy_session_is_not_woken() {
     assert!(fake.take().is_empty());
     assert!(scene.agent_status("a")["idle"].is_null());
 
-    // 2. Stop with fullyIdle: false (waiting on background work): must NOT
-    //    hijack the turn with `continue` (arch #14) and must NOT mark idle.
+    // 2. Stop with fullyIdle: false (waiting on background work): must NOT mark idle.
     assert_eq!(agy_stop(&scene, "a", "sess-busy", false, false), json!({}));
     assert!(scene.agent_status("a")["idle"].is_null());
     tell_cmd(&scene, "a", &["--key", "k1", "--clear"]);
@@ -119,7 +118,7 @@ fn busy_session_is_not_woken() {
         &["--key", "k3", "--todo", "--text", "aigit-test：续行中"],
     );
     assert!(fake.take().is_empty());
-    assert_eq!(scene.agent_status("a")["held"].as_array().unwrap().len(), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
 
     // 4. A subagent hook after idle clears idle too.
     tell_cmd(&scene, "a", &["--key", "k3", "--clear"]);
@@ -160,11 +159,11 @@ fn idle_note_does_not_wake() {
     let st = scene.agent_status("a");
     assert!(st["idle"].is_u64(), "idle stays set: {st}");
     assert!(st["woken"].is_null(), "woken stays unset: {st}");
-    assert_eq!(st["held"].as_array().unwrap().len(), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
 }
 
 #[test]
-fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_word() {
+fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_note() {
     // 1. No wake-token file yet: fail without creating the token file.
     let scene = Scene::new("wake-no-token", &["a"]);
     let fake = FakeAgy::start("unused");
@@ -188,7 +187,7 @@ fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_word() {
         "{st}"
     );
     assert!(st["idle"].is_u64(), "idle stays on failure: {st}");
-    assert_eq!(st["held"].as_array().unwrap().len(), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
     let human = status_text(&scene);
     assert!(human.contains("叫醒失败"), "{human}");
 
@@ -210,7 +209,7 @@ fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_word() {
     assert_eq!(st["woken"]["ok"], false, "{st}");
     assert!(st["woken"]["why"].as_str().unwrap().contains("401"), "{st}");
     assert!(st["idle"].is_u64());
-    assert_eq!(st["held"].as_array().unwrap().len(), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
 
     // 3. Port not found in logs.
     let scene = Scene::new("wake-noport", &["a"]);
@@ -226,7 +225,7 @@ fn wrong_token_or_missing_port_or_no_token_records_failure_and_keeps_word() {
     let st = scene.agent_status("a");
     assert_eq!(st["woken"]["ok"], false, "{st}");
     assert!(!st["woken"]["why"].as_str().unwrap().is_empty(), "{st}");
-    assert_eq!(st["held"].as_array().unwrap().len(), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
 }
 
 #[test]
@@ -246,7 +245,6 @@ fn unconfirmed_version_todo_waits_and_wakes_once_confirmed() {
     assert_eq!(agy_stop(&scene, "a", "sess-prem", true, false), json!({}));
     assert!(scene.agent_status("a")["idle"].is_u64());
 
-    // Tell for stale v1: unconfirmed -> does not wake.
     let (code, told) = tell_cmd(
         &scene,
         "a",
@@ -267,7 +265,6 @@ fn unconfirmed_version_todo_waits_and_wakes_once_confirmed() {
     assert!(st["woken"].is_null(), "{st}");
     assert_eq!(st["held"][0]["reason"], "unconfirmed", "{st}");
 
-    // Confirm for v2: wakes immediately.
     let (code, conf) = tell_cmd(&scene, "a", &["--key", "x", "--version", &v2]);
     assert_eq!(code, 0, "{conf}");
     assert_eq!(conf["confirmed"], true, "{conf}");
@@ -298,12 +295,11 @@ fn wake_config_false_disables_waking() {
     let st = scene.agent_status("a");
     assert!(st["idle"].is_u64());
     assert!(st["woken"].is_null());
-    assert_eq!(st["held"].as_array().unwrap().len(), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
 }
 
 #[test]
 fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
-    // Part 1: landing rejected after turn end -> on-event refreshes and wakes.
     let scene = Scene::new("wake-event-reject", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.config("aigit-agent.turnEndWait", "0");
@@ -333,7 +329,6 @@ fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
     assert_eq!(st["woken"]["ok"], true, "{st}");
     assert_eq!(st["held"], json!([]), "{st}");
 
-    // Part 2: main conflict discovered via on-event while idle.
     let scene2 = Scene::new("wake-event-conflict", &["a", "b"]);
     scene2.agent(&scene2.repo, &["install", "--json"]);
     let (_, token2) = wake_token_raw(&scene2, &scene2.repo, &[]);
@@ -341,11 +336,9 @@ fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
     write_agy_log(&scene2, "cli-20261207_120000.log", "sess-b2", fake2.port);
     agy_session_start(&scene2, "b", "sess-b2");
     assert_eq!(agy_stop(&scene2, "b", "sess-b2", true, false), json!({}));
-    // Record a version in b outside a hook so b remains idle with an unlanded change.
     scene2.write("b", "f.txt", "one\ntwo-b\nthree\n");
     scene2.aigit(&scene2.dir("b"), &["publish"]);
     assert!(scene2.agent_status("b")["idle"].is_u64());
-    // `a` lands a conflicting edit on f.txt -> main_advanced + conflict_found -> on-event wakes b.
     scene2.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
     assert!(scene2.stop("a", "sa", Some(0), false).is_null());
     scene2.aigit(&scene2.repo, &["plugin", "run"]);
@@ -373,96 +366,31 @@ fn second_tell_immediately_after_wake_does_not_wake_again() {
     assert_eq!(fake.take().len(), 1);
     assert!(scene.agent_status("a")["idle"].is_null());
 
-    // Now the agent is working again: a second todo must wait, not interrupt.
     tell_cmd(
         &scene,
         "a",
         &["--key", "second", "--todo", "--text", "aigit-test：第二条"],
     );
     assert!(fake.take().is_empty());
-    let st = scene.agent_status("a");
-    assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
-    assert_eq!(st["held"][0]["key"], "second");
+    let held = undelivered(&scene, "a");
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["key"], "second");
 }
 
 #[test]
-fn wake_token_is_stable_has_json_and_600_mode_on_unix() {
-    let scene = Scene::new("wake-token-cmd", &["a"]);
-    let (c1, t1) = wake_token_raw(&scene, &scene.repo, &[]);
-    let (c2, t2) = wake_token_raw(&scene, &scene.dir("a"), &[]);
-    assert_eq!(c1, 0);
-    assert_eq!(c2, 0);
-    assert_eq!(t1, t2, "shared across repo and worktrees");
-    assert_eq!(t1.len(), 64, "32 bytes hex: {t1}");
-    assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
-
-    let (cj, raw_json) = wake_token_raw(&scene, &scene.repo, &["--json"]);
-    assert_eq!(cj, 0);
-    let parsed: Value = serde_json::from_str(&raw_json).unwrap();
-    assert_eq!(parsed, json!({"ok": true, "token": t1}));
-
-    // Outside an aigit repo: fails like other commands.
-    let (cerr, err_json) = wake_token_raw(&scene, &scene.home, &["--json"]);
-    assert_eq!(cerr, 1);
-    let err: Value = serde_json::from_str(&err_json).unwrap();
-    assert_eq!(err["ok"], false);
-    assert_eq!(err["error"], "not_aigit");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(scene.data().join("agent/wake-token"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600, "token file must be 0600, got {mode:o}");
-    }
-}
-
-#[test]
-fn unknown_host_idle_todo_does_not_wake_or_record_woken() {
-    let scene = Scene::new("wake-unknown-host", &["a"]);
-    let _ = wake_token_raw(&scene, &scene.repo, &[]);
-    scene.session_start("a", "sc");
-    assert!(scene.stop("a", "sc", Some(0), false).is_null());
-    assert!(scene.agent_status("a")["idle"].is_u64());
-
-    let path = scene.state_file("a");
-    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["session"]["host"] = json!("unknown");
-    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
-
-    let (code, told) = tell_cmd(
-        &scene,
-        "a",
-        &["--key", "k", "--todo", "--text", "aigit-test：未知宿主不叫"],
-    );
-    assert_eq!(code, 0, "{told}");
-    let st = scene.agent_status("a");
-    assert!(
-        st["woken"].is_null(),
-        "unknown host must not record woken: {st}"
-    );
-    assert!(st["idle"].is_u64());
-    assert_eq!(st["held"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn unsure_idle_does_not_ring_a_host_that_would_cut_in() {
-    let scene = Scene::new("wake-unsure", &["a"]);
+fn unconfirmed_idle_does_not_wake_a_host_that_would_cut_in() {
+    let scene = Scene::new("wake-unconfirmed", &["a"]);
     let (code, token) = wake_token_raw(&scene, &scene.repo, &[]);
     assert_eq!(code, 0);
     let fake = FakeAgy::start(&token);
-    write_agy_log(&scene, "cli-20261207_120000.log", "sess-unsure", fake.port);
-    agy_session_start(&scene, "a", "sess-unsure");
-    // No fullyIdle: agy cannot say the turn is settled.
+    write_agy_log(&scene, "cli-20261207_120000.log", "sess-unconf", fake.port);
+    agy_session_start(&scene, "a", "sess-unconf");
     agy_hook(
         &scene,
         "Stop",
         &json!({
             "hookEventName": "Stop",
-            "conversationId": "sess-unsure",
+            "conversationId": "sess-unconf",
             "cwd": scene.dir("a"),
             "terminationReason": "NO_TOOL_CALL",
             "error": "",
@@ -475,15 +403,13 @@ fn unsure_idle_does_not_ring_a_host_that_would_cut_in() {
     assert_eq!(code, 0, "{told}");
     assert!(
         fake.take().is_empty(),
-        "agy must not be rung on an unsure idle"
+        "agy must not be woken on an unconfirmed idle"
     );
     let st = scene.agent_status("a");
     assert!(st["woken"].is_null(), "{st}");
-    assert_eq!(st["held"].as_array().map(Vec::len), Some(1), "{st}");
+    assert_eq!(undelivered(&scene, "a").len(), 1, "{st}");
 }
 
-/// Arch #27-1: agy derives `<app_data_dir>` from `artifactDirectoryPath` into
-/// `wake_to`, so non-default app data dirs (IDE / custom CLI) find their logs.
 #[test]
 fn agy_wake_uses_app_data_dir_from_artifact_directory_path() {
     let scene = Scene::new("wake-agy-appdir", &["a"]);

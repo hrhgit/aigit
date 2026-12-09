@@ -2,56 +2,50 @@
 
 mod common;
 
-use common::{Scene, post_tool};
+#[cfg(unix)]
+use common::bin_dir;
+use common::{Scene, hook_git_trace, post_tool};
 use serde_json::{Value, json};
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
+use std::path::Path;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 
-/// Run the Claude `hook_name` hook with `payload`, tracing git; returns the
-/// git commands (the word after git's own options) started meanwhile, by the
-/// hook or by the aigit it ran.
 fn gits_of_hook(scene: &Scene, name: &str, hook_name: &str, payload: &Value) -> Vec<String> {
-    let trace = scene.dir(name);
-    fs::create_dir_all(&trace).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.args(["hook", "claude", hook_name])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    scene.env(&mut cmd);
-    cmd.env("GIT_TRACE2_EVENT", &trace);
-    let mut child = cmd.spawn().unwrap();
-    let input = payload.to_string();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let mut gits = vec![];
-    for file in fs::read_dir(&trace).unwrap() {
-        for line in fs::read_to_string(file.unwrap().path()).unwrap().lines() {
-            let event: Value = serde_json::from_str(line).unwrap();
-            if event["event"] != "start" {
-                continue;
-            }
-            let argv = event["argv"].as_array().unwrap();
-            let mut words = argv.iter().skip(1).filter_map(Value::as_str);
-            while let Some(word) = words.next() {
-                if word == "-C" || word == "-c" {
-                    words.next();
-                } else if !word.starts_with('-') {
-                    gits.push(word.to_string());
-                    break;
-                }
-            }
-        }
-    }
+    let mut gits = hook_git_trace(scene, name, hook_name, payload).0;
     gits.sort();
     gits
+}
+
+#[cfg(unix)]
+fn make_aigit_logger(dir: &Path, log_file: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let real_aigit = bin_dir().join("aigit");
+    let wrapper = dir.join("aigit-log-wrap");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = \"request\" ]; then\n\
+           body=$(cat)\n\
+           printf 'request %s\\n' \"$body\" >> '{}'\n\
+           printf '%s' \"$body\" | exec '{}' \"$@\"\n\
+         else\n\
+           printf '%s\\n' \"$*\" >> '{}'\n\
+           exec '{}' \"$@\"\n\
+         fi\n",
+        log_file.display(),
+        real_aigit.display(),
+        log_file.display(),
+        real_aigit.display(),
+    );
+    fs::write(&wrapper, script).unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+    wrapper
 }
 
 // 写文件之后，插件自己不起 git：仓库在哪里它自己找，HEAD 在哪个提交读 aigit 的回答，
@@ -112,4 +106,53 @@ fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
         gits_of_hook(&scene, "trace-pre-bash-warm", "PreToolUse", &pre_bash).is_empty(),
         "warm PreToolUse Bash must hit config-cache.json with zero git"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn turn_end_uses_queue_wait_and_skips_redundant_entry_queries() {
+    let scene = Scene::new("turn-queue-wait", &["a"]);
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 22; }\n");
+
+    let log_file = scene.root.join("turn-aigit.log");
+    let wrapper = make_aigit_logger(&scene.root, &log_file);
+    let stop = json!({
+        "session_id": "s1",
+        "cwd": scene.dir("a"),
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+        "background_tasks": [],
+    });
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    cmd.args(["hook", "claude", "Stop"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    scene.env(&mut cmd);
+    cmd.env("AIGIT_EXE", &wrapper);
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stop.to_string().as_bytes())
+        .unwrap();
+    assert!(child.wait_with_output().unwrap().status.success());
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn x() { 22; }\n")
+    );
+
+    let logged = fs::read_to_string(&log_file).unwrap_or_default();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert!(
+        lines.iter().any(|l| l.starts_with("queue wait ")),
+        "TurnEnd must use `aigit queue wait`, got:\n{logged}"
+    );
+    let entry_queries = lines
+        .iter()
+        .filter(|l| l.contains("\"op\":\"entry\"") || l.contains("\"op\":\"events\""))
+        .count();
+    assert_eq!(entry_queries, 0, "got:\n{logged}");
 }

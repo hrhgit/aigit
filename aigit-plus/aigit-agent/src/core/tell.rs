@@ -1,11 +1,11 @@
 //! Commands for people and other plugins: `aigit agent tell`, `install`,
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
+use super::note::{Note, TELL};
 use super::place::Place;
 use super::run::{MAIN_REF, now};
 use super::state;
 use super::wake;
-use super::word::{TELL, Word};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
@@ -265,7 +265,7 @@ fn main_commit(place: &Place, given: &str) -> Result<(String, String), Value> {
 /// with only `--version` and/or `--main` (confirm), `--checking` or
 /// `--clear`; acting on the current work directory (`aigit -C <dir>`).
 ///
-/// The words are held like the core's own (`word.rs`) and said by the same
+/// The notes are held like the core's own (`note.rs`) and said by the same
 /// rules. Saying again under the same key replaces what waits; the same
 /// words with the same paths and `todo` flag are not said twice (said again
 /// for another `--version` or `--main`, they are confirmed for it, as with
@@ -306,17 +306,17 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     match parsed.form {
         Form::Clear => cleared = state.withdraw(TELL, &key),
         Form::Say(text) => {
-            let mut word = Word::new(TELL, &key, todo, paths.clone(), text);
+            let mut note = Note::new(TELL, &key, todo, paths.clone(), text);
             if let Some((commit, tree)) = &version {
-                let p = word.premise_mut();
+                let p = note.premise_mut();
                 p.version = Some(commit.clone());
                 p.version_tree = Some(tree.clone());
             }
             if let Some(m) = &main {
-                word.premise_mut().main = Some(m.clone());
+                note.premise_mut().main = Some(m.clone());
             }
-            // Once the session has ended, a note is kept as said (see `put`).
-            waiting = state.put(word, false);
+            // Once the session has ended, a plain note is kept as delivered (see `put`).
+            waiting = state.put(note, false);
             should_wake = todo && waiting;
         }
         Form::Confirm | Form::Checking => {
@@ -326,8 +326,8 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
             } else {
                 state.checking(TELL, &key, at)
             };
-            if let (Some(waits), Some(word)) = (done, state.word(TELL, &key)) {
-                (todo, paths) = (word.todo, word.paths.clone());
+            if let (Some(waits), Some(note)) = (done, state.note(TELL, &key)) {
+                (todo, paths) = (note.todo, note.paths.clone());
                 waiting = waits;
                 confirmed = parsed.form == Form::Confirm;
                 checking = parsed.form == Form::Checking;
@@ -338,11 +338,11 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     // Told as done: on the disk first, before releasing the lock for wake I/O.
     locked.save(true).map_err(|e| failure("state", e))?;
     if should_wake {
-        match wake::ring(&place.data(), locked) {
+        match wake::wake(&place.data(), locked) {
             Ok(relocked) => {
                 waiting = relocked
                     .state
-                    .word(TELL, &key)
+                    .note(TELL, &key)
                     .is_some_and(|w| !w.finished());
             }
             Err(e) => {

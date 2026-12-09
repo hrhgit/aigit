@@ -3,38 +3,27 @@
 
 mod common;
 
-use common::{Scene, base, post_tool, wait_for, write_exec};
+use common::{
+    Scene, base, hold_keys, kernel_holds as held, post_tool, tell, wait_for, wait_hook_seq_after,
+    write_exec,
+};
 use serde_json::json;
 use std::fs;
-use std::time::Duration;
 
-fn hold_keys(scene: &Scene, dir: &str) -> Vec<String> {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["holds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|h| h["key"].as_str().map(str::to_string))
-        .collect()
-}
-
-fn held(scene: &Scene, dir: &str) -> bool {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
-}
-
-/// S-01: a stale `Stop` that wakes up after a new session `s2` acquires a
-/// background hold must not release `s2`'s active hold.
+/// A stale `Stop` that wakes up after a new session `s2` acquires a background
+/// hold must not release `s2`'s active hold.
 #[test]
-fn s01_stale_stop_after_wait_confirmed_does_not_release_new_session_hold() {
-    let scene = Scene::new("s01-stale-stop", &["a"]);
+fn stale_stop_after_wait_confirmed_does_not_release_new_session_hold() {
+    let scene = Scene::new("stale-stop-hold", &["a"]);
     scene.config("aigit-agent.confirmWait", "2");
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "f.txt", "v1\n");
     let v1 = scene.version("a");
-    let told = scene.agent(
-        &dir_a,
+    tell(
+        &scene,
+        "a",
         &[
-            "tell",
             "--key",
             "k1",
             "--todo",
@@ -46,7 +35,6 @@ fn s01_stale_stop_after_wait_confirmed_does_not_release_new_session_hold() {
             "fix v1",
         ],
     );
-    assert_eq!(told["ok"], true, "{told}");
     scene.edit("a", "s1", "f.txt", "v2\n");
 
     let mut bg1 = post_tool(
@@ -65,10 +53,11 @@ fn s01_stale_stop_after_wait_confirmed_does_not_release_new_session_hold() {
         "cwd": dir_a,
         "stop_hook_active": false,
     });
+    let seq_before = scene.state("a")["session"]["hook_seq"].as_u64().unwrap();
     let scene_ref = &scene;
     std::thread::scope(|scope| {
         let stop_thread = scope.spawn(|| scene_ref.host_hook("codex", "Stop", &stop_s1));
-        std::thread::sleep(Duration::from_millis(500));
+        wait_hook_seq_after(scene_ref, "a", seq_before);
         scene_ref.session_start("a", "s2");
         let mut bg2 = post_tool(
             &scene_ref.dir("a"),
@@ -84,14 +73,14 @@ fn s01_stale_stop_after_wait_confirmed_does_not_release_new_session_hold() {
 
     assert!(
         held(&scene, "a"),
-        "S-01: stale s1 Stop must not release s2's active kernel hold; keys={:?}",
+        "stale s1 Stop must not release s2's active kernel hold; keys={:?}",
         hold_keys(&scene, "a")
     );
 }
 
-/// S-02: late same-session hooks arriving after `SessionEnd` never acquire holds.
+/// Late same-session hooks arriving after `SessionEnd` never acquire holds.
 #[test]
-fn s02_late_hooks_after_session_end_never_acquire_holds() {
+fn late_hooks_after_session_end_never_acquire_holds() {
     let scene = Scene::new("s02-late-after-end", &["a"]);
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
@@ -120,10 +109,10 @@ fn s02_late_hooks_after_session_end_never_acquire_holds() {
     assert!(!held(&scene, "a"));
 }
 
-/// S-03: provisional background hold tracks `(agent, tool_id)` so a parallel
-/// `Read` or shared-dir subagent `read_file` never drops the parent's hold.
+/// Pending background hold tracks `(agent, tool_id)` so a parallel `Read` or
+/// shared-dir subagent `read_file` never drops the parent's hold.
 #[test]
-fn s03_provisional_bg_hold_survives_parallel_read_and_subagent_read() {
+fn pending_bg_hold_survives_parallel_read_and_subagent_read() {
     let scene = Scene::new("s03-parallel", &["a"]);
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
@@ -187,20 +176,15 @@ fn s03_provisional_bg_hold_survives_parallel_read_and_subagent_read() {
     assert!(held(&scene2, "a"));
 }
 
-/// II.8 & S-04: unified visitor holds cover (a) cross-directory `apply_patch`,
-/// (b) outside-repo `cwd` visitor foreground holds, and (c) visitor background
-/// holds recorded in target `DirState` under `"visitor:..."` and released on
-/// `AfterTool` by `tool_id` without polluting target session state.
+/// Cross-directory `apply_patch` acquires a visitor hold on the target workdir
+/// without polluting its session state.
 #[test]
-fn unified_visitor_holds_cover_cross_dir_outside_repo_and_background() {
-    let scene = Scene::new("visitor-holds", &["w1", "w2"]);
+fn visitor_cross_dir_apply_patch_holds_and_releases_target() {
+    let scene = Scene::new("visitor-patch", &["w1", "w2"]);
     let w1 = scene.dir("w1");
     let w2 = scene.dir("w2");
-    let outside = scene.root.join("outside-cwd");
-    fs::create_dir_all(&outside).unwrap();
     scene.session_start("w1", "s1");
 
-    // (a) Cross-dir apply_patch from w1 targeting w2/g.txt holds w2, not w1.
     let target_file = w2.join("g.txt");
     let patch = format!(
         "*** Begin Patch\n*** Update File: {}\n@@\n-g\n+g-patched\n*** End Patch",
@@ -245,9 +229,18 @@ fn unified_visitor_holds_cover_cross_dir_outside_repo_and_background() {
     );
     assert!(!held(&scene, "w2"));
     assert!(scene.agent_status("w2")["session"].is_null());
+}
 
-    // (b) Outside-repo cwd visitor foreground & background holds record in w2 DirState
-    //     and release uniformly by `tool_id` on AfterTool.
+/// Outside-repo `cwd` visitor foreground and background holds record in target
+/// `DirState` under `"visitor:..."` and release on `AfterTool` by `tool_id`.
+#[test]
+fn visitor_outside_repo_foreground_and_background_holds_release_by_tool_id() {
+    let scene = Scene::new("visitor-outside", &["w2"]);
+    let w2 = scene.dir("w2");
+    let outside = scene.root.join("outside-cwd");
+    fs::create_dir_all(&outside).unwrap();
+    let target_file = w2.join("g.txt");
+
     let mut pre_out_fg = base(&outside, "s-out", "PreToolUse");
     pre_out_fg["tool_name"] = json!("MultiEdit");
     pre_out_fg["tool_use_id"] = json!("v-fg");
@@ -291,17 +284,13 @@ fn unified_visitor_holds_cover_cross_dir_outside_repo_and_background() {
     );
     post_out_bg["tool_use_id"] = json!("v-bg");
     scene.hook(&post_out_bg);
-    assert!(
-        !held(&scene, "w2"),
-        "AfterTool must release visitor background hold by tool_id: {:?}",
-        hold_keys(&scene, "w2")
-    );
+    assert!(!held(&scene, "w2"), "keys={:?}", hold_keys(&scene, "w2"));
     assert!(scene.agent_status("w2")["session"].is_null());
 }
 
-/// M-02: holds are released BEFORE `aigit request enqueue`.
+/// Holds are released BEFORE `aigit request enqueue`.
 #[test]
-fn m02_hold_released_before_enqueue_on_commit_and_turn_end() {
+fn hold_released_before_enqueue_on_commit_and_turn_end() {
     let scene = Scene::new("m02-release-order", &["a"]);
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
@@ -365,9 +354,9 @@ fn m02_hold_released_before_enqueue_on_commit_and_turn_end() {
     assert!(rel_idx < enq_idx, "{lines:?}");
 }
 
-/// M-03 (per-agent scoping): foreground tool hold keys include `agent`.
+/// Foreground tool hold keys include `agent`.
 #[test]
-fn m03_foreground_tool_keys_scoped_per_agent_prevent_collision() {
+fn foreground_tool_keys_scoped_per_agent_prevent_collision() {
     let scene = Scene::new("m03-fg-agent", &["a"]);
     let dir_a = scene.dir("a");
     scene.session_start("a", "s1");
@@ -393,10 +382,10 @@ fn m03_foreground_tool_keys_scoped_per_agent_prevent_collision() {
     assert_eq!(hold_keys(&scene, "a").len(), 1);
 }
 
-/// M-03 (session switch): switching sessions without `SessionEnd` releases `hold`,
-/// and TTL expiry drops both kernel and disk holds.
+/// Switching sessions without `SessionEnd` releases `hold`, and TTL expiry
+/// drops both kernel and disk holds.
 #[test]
-fn m03_background_cleared_on_session_switch_and_hold_timeout() {
+fn background_cleared_on_session_switch_and_hold_timeout() {
     let scene = Scene::new("m03-bg-lifecycle", &["a"]);
     scene.config("aigit-agent.backgroundHold", "2");
     let dir = scene.dir("a");
@@ -448,10 +437,10 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     assert!(scene.stop("a", "c2", Some(0), false).is_null());
 }
 
-/// M-04: Codex `Stop(host_bg=None)` preserves confirmed bg hold until explicitly
+/// Codex `Stop(host_bg=None)` preserves confirmed bg hold until explicitly
 /// cleared; denied `PreToolUse(run_in_background)` clears on `PostToolBatch`.
 #[test]
-fn m04_unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_provisional() {
+fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
     let scene = Scene::new("m04-codex-bg", &["a"]);
     let dir = scene.dir("a");
 
@@ -503,9 +492,9 @@ fn m04_unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_provisional(
     assert!(!held(&scene, "a"));
 }
 
-/// M-22 & L-07: format 5 legacy state rebuilds cleanly; `backgroundHold` clamps to 86400s.
+/// Format 5 legacy state rebuilds cleanly; `backgroundHold` clamps to 86400s.
 #[test]
-fn m22_l07_legacy_format5_rebuilt_and_background_hold_clamped() {
+fn legacy_format5_rebuilt_and_background_hold_clamped() {
     let scene = Scene::new("m22-l07", &["a"]);
     scene.session_start("a", "s1");
     let state_path = scene.state_file("a");

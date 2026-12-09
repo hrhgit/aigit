@@ -4,6 +4,7 @@
 mod common;
 
 use common::Scene;
+use common::wake::tell_cmd;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -39,8 +40,8 @@ fn tell_raw(scene: &Scene, dir: &Path, args: &[&str], stdin: Option<&str>) -> (i
     (code, value)
 }
 
-fn tell(scene: &Scene, dir: &str, args: &[&str]) -> Value {
-    tell_raw(scene, &scene.dir(dir), args, None).1
+fn tell_value(scene: &Scene, dir: &str, args: &[&str]) -> Value {
+    tell_cmd(scene, dir, args).1
 }
 
 /// The agent in `a` changes src/lib.rs (each time differently).
@@ -54,7 +55,7 @@ fn edit_lib(scene: &Scene) -> Value {
 #[test]
 fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
     let scene = Scene::new("tell-note", &["a"]);
-    let told = tell(
+    let told = tell_value(
         &scene,
         "a",
         &[
@@ -72,7 +73,7 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
     assert_eq!(told["paths"], json!(["src/lib.rs"]));
     assert!(told.get("interrupt").is_none(), "{told}");
     // Said again before it was handed over: replaced, one message.
-    tell(
+    tell_value(
         &scene,
         "a",
         &[
@@ -96,7 +97,7 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
     assert_eq!(said, "（aigit 转交）aigit-bigfile：src/lib.rs 有 1200 行了");
     assert!(Scene::said(&edit_lib(&scene)).is_empty(), "once");
     // The same words and paths again are not said again; changed paths or words are.
-    let same = tell(
+    let same = tell_value(
         &scene,
         "a",
         &[
@@ -111,7 +112,7 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
     assert_eq!(same["waiting"], false);
     assert!(Scene::said(&edit_lib(&scene)).is_empty());
     // Same text, different paths: treated as changed and handed over again.
-    let changed_paths = tell(
+    let changed_paths = tell_value(
         &scene,
         "a",
         &[
@@ -128,7 +129,7 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
     assert_eq!(changed_paths["waiting"], true, "{changed_paths}");
     assert_eq!(changed_paths["paths"], json!(["f.txt", "src/lib.rs"]));
     assert!(Scene::said(&edit_lib(&scene)).contains("1200"));
-    tell(
+    tell_value(
         &scene,
         "a",
         &[
@@ -146,12 +147,12 @@ fn a_note_is_handed_over_once_and_replaced_by_the_same_key() {
 #[test]
 fn clear_takes_back_what_was_not_handed_over() {
     let scene = Scene::new("tell-clear", &["a"]);
-    tell(
+    tell_value(
         &scene,
         "a",
         &["--key", "k", "--todo", "--text", "aigit-test：主干坏了"],
     );
-    let cleared = tell(&scene, "a", &["--key", "k", "--clear"]);
+    let cleared = tell_value(&scene, "a", &["--key", "k", "--clear"]);
     assert_eq!(cleared["cleared"], true, "{cleared}");
     assert_eq!(cleared["waiting"], false);
     assert_eq!(cleared["paths"], json!([]));
@@ -162,14 +163,14 @@ fn clear_takes_back_what_was_not_handed_over() {
             .unwrap()
             .is_empty()
     );
-    let again = tell(&scene, "a", &["--key", "k", "--clear"]);
+    let again = tell_value(&scene, "a", &["--key", "k", "--clear"]);
     assert_eq!(again["cleared"], false);
 }
 
 #[test]
 fn a_todo_is_marked_as_aigit_and_keeps_the_turn_going() {
     let scene = Scene::new("tell-todo", &["a"]);
-    let told = tell(
+    let told = tell_value(
         &scene,
         "a",
         &[
@@ -183,7 +184,7 @@ fn a_todo_is_marked_as_aigit_and_keeps_the_turn_going() {
     assert_eq!(told["ok"], true, "{told}");
     assert_eq!(told["todo"], true);
     assert_eq!(told["paths"], json!([]));
-    tell(
+    tell_value(
         &scene,
         "a",
         &[
@@ -209,12 +210,12 @@ fn a_todo_is_marked_as_aigit_and_keeps_the_turn_going() {
 #[test]
 fn several_messages_at_once_become_one() {
     let scene = Scene::new("tell-merge", &["a"]);
-    tell(
+    tell_value(
         &scene,
         "a",
         &["--key", "one", "--path", "f.txt", "--text", "第一条"],
     );
-    tell(
+    tell_value(
         &scene,
         "a",
         &[
@@ -363,7 +364,7 @@ fn tell_refuses_no_paths_note_bad_paths_and_old_flags() {
 fn status_has_fixed_fields_and_a_waiting_alarm() {
     let scene = Scene::new("status", &["a"]);
     scene.config("aigit-agent.alarmAfter", "0");
-    tell(
+    tell_value(
         &scene,
         "a",
         &["--key", "k", "--todo", "--path", "f.txt", "--text", "x"],
@@ -391,38 +392,29 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
     }
     assert_eq!(item["paths"], json!(["f.txt"]));
     assert_eq!(item["reason"], "waiting");
-    let kinds: Vec<&str> = status["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|a| a["kind"].as_str().unwrap())
-        .collect();
-    assert_eq!(kinds, ["waiting"], "{status}");
+    assert_eq!(common::alarm_kinds(&scene, "a"), ["waiting"]);
 
-    // Top-level `alarms` and `held` align with the shared plugin status contract.
     let full = scene.agent(&scene.repo, &["status", "--json"]);
     assert_eq!(full["ok"], true, "{full}");
     let top_alarms = full["alarms"].as_array().expect("top-level alarms");
     assert_eq!(top_alarms.len(), 1, "{full}");
     assert_eq!(top_alarms[0]["kind"], "waiting", "{full}");
-    assert!(top_alarms[0]["text"].is_string(), "{full}");
-    assert!(top_alarms[0]["since"].is_u64(), "{full}");
-    assert!(top_alarms[0]["dir"].is_string(), "{full}");
-    let top_held = full["held"].as_array().expect("top-level held");
-    assert_eq!(top_held.len(), 1, "{full}");
-    assert_eq!(top_held[0]["key"], "k", "{full}");
+    assert!(top_alarms[0]["text"].is_string() && top_alarms[0]["since"].is_u64());
+    assert!(top_alarms[0]["dir"].is_string());
+    assert_eq!(full["held"].as_array().unwrap().len(), 1);
+    assert_eq!(full["held"][0]["key"], "k");
 
-    // For people.
     let mut cmd = Command::new(common::bin_dir().join("aigit-agent"));
     cmd.arg("status").current_dir(&scene.repo);
     scene.env(&mut cmd);
-    let text = cmd.output().unwrap();
-    let text = String::from_utf8_lossy(&text.stdout);
+    let text = String::from_utf8_lossy(&cmd.output().unwrap().stdout).into_owned();
     assert!(text.contains("1 条话没送"), "{text}");
+}
 
-    // install / uninstall output `changed` under `--json`, and `status --json`
-    // reports top-level `installed` based on `aigit.onEvent` + `aigit.status`.
-    let check = |r: &serde_json::Value, installed: bool, changed: bool| {
+#[test]
+fn install_and_uninstall_report_changed_and_status_tracks_installed() {
+    let scene = Scene::new("status-install", &["a"]);
+    let check = |r: &Value, installed: bool, changed: bool| {
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["installed"], installed, "{r}");
         assert_eq!(r["changed"], changed, "{r}");
@@ -445,7 +437,6 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
         true,
         false,
     );
-    // Removing only `aigit.status` leaves registration incomplete -> `installed: false`.
     scene.aigit(&scene.repo, &["plugin", "remove", "agent", "--status"]);
     assert_eq!(
         scene.agent(&scene.repo, &["status", "--json"])["installed"],

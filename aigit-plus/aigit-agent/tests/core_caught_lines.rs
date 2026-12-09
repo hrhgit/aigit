@@ -1,22 +1,11 @@
-//! Main brought into a work directory (docs/plus/agent/README.md, "主干会
+//! Main caught up into a work directory (docs/plus/agent/README.md, "主干会
 //! 并进正在干活的目录"): only what is not the agent's own is told, with
 //! where in the file main changed it; not when the agent's own command
 //! changes files; also when the agent reads the file again.
 
 mod common;
 
-use common::{Scene, wait_for};
-
-/// Wait until main has been brought into `dir` and `file` there reads `text`.
-fn brought(scene: &Scene, dir: &str, file: &str, text: &str) {
-    wait_for("main brought in", || {
-        scene.status(dir)["caught_up_from"].is_string()
-            && std::fs::read_to_string(scene.dir(dir).join(file))
-                .ok()
-                .as_deref()
-                == Some(text)
-    });
-}
+use common::{Scene, wait_caught_up};
 
 #[test]
 fn own_command_after_main_came_in_does_not_tell_mains_files() {
@@ -25,7 +14,7 @@ fn own_command_after_main_came_in_does_not_tell_mains_files() {
     scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 2; }\n");
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "g.txt", "from a\n");
+    wait_caught_up(&scene, "b", "g.txt", "from a\n");
     // The start of a turn sees main came in; a command of its own (like
     // `cargo fmt`) then changes src/lib.rs only.
     assert!(Scene::said(&scene.prompt("b", "sb")).is_empty());
@@ -58,7 +47,7 @@ fn own_landing_changed_further_and_brought_back_is_not_told() {
     scene.config("aigit.follow", "true");
     scene.edit("b", "sb", "g.txt", "from b\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    brought(&scene, "a", "g.txt", "from b\n");
+    wait_caught_up(&scene, "a", "g.txt", "from b\n");
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
     let held = &scene.agent_status("a")["held"];
     assert_eq!(held[0]["paths"], serde_json::json!(["g.txt"]), "{held}");
@@ -74,7 +63,7 @@ fn another_change_in_the_same_file_is_told_with_its_lines_and_heading() {
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "doc.md", DOC);
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "doc.md", DOC);
+    wait_caught_up(&scene, "b", "doc.md", DOC);
     scene.config("aigit.follow", "false");
     let mine = DOC.replace("a2", "a2 by a");
     scene.edit("a", "sa", "doc.md", &mine);
@@ -83,7 +72,7 @@ fn another_change_in_the_same_file_is_told_with_its_lines_and_heading() {
     scene.config("aigit.follow", "true");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     let both = mine.replace("c1", "c1 by b");
-    brought(&scene, "a", "doc.md", &both);
+    wait_caught_up(&scene, "a", "doc.md", &both);
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
     let said = Scene::said(&scene.edit("a", "sa", "doc.md", &format!("{both}end\n")));
     assert!(
@@ -102,8 +91,8 @@ fn reading_a_file_main_changed_clears_it_silently_while_direct_edit_tells_where(
     scene.edit("a", "sa", "f.txt", "one\ntwo\nthree\nfour\nfive\n");
     scene.edit("a", "sa", "g.txt", "g\nmore\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    brought(&scene, "b", "f.txt", "one\ntwo\nthree\nfour\nfive\n");
-    brought(&scene, "b", "g.txt", "g\nmore\n");
+    wait_caught_up(&scene, "b", "f.txt", "one\ntwo\nthree\nfour\nfive\n");
+    wait_caught_up(&scene, "b", "g.txt", "g\nmore\n");
     // Re-reading f.txt silently clears it: neither read nor subsequent edit warns.
     assert!(Scene::said(&scene.read_file("b", "sb", "f.txt")).is_empty());
     assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "x\n")).is_empty());

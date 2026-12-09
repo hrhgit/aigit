@@ -8,16 +8,16 @@ use super::deliver::{self, refresh};
 use super::hold;
 use super::hook::{Call, has_due_landing_failure, record_agent_head};
 use super::hook_land::maybe_land_after_tool;
-use super::look::Look;
-use super::readlog;
+use super::looklog;
+use super::note::agent_of;
 use super::record;
+use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};
-use super::word::agent_of;
 use crate::contract::{Reply, Tool};
 
-/// Whether `refresh` on `look` could read `session.seen` or `session.writers`.
-fn needs_seen_for_refresh(state: &DirState, look: &Look) -> bool {
-    let caught_up_pending = match (&look.caught_up_from, &look.base) {
+/// Whether `refresh` on `snap` could read `session.seen` or `session.writers`.
+fn needs_seen_for_refresh(state: &DirState, snap: &Snapshot) -> bool {
+    let caught_up_pending = match (&snap.caught_up_from, &snap.base) {
         (Some(from), Some(base)) => {
             let start = match &state.repo.caught_told {
                 Some((told_from, told_to)) if told_from == from => told_to.as_str(),
@@ -28,9 +28,9 @@ fn needs_seen_for_refresh(state: &DirState, look: &Look) -> bool {
         _ => false,
     };
     caught_up_pending
-        || !look.main_conflict.is_empty()
-        || !look.peers.is_empty()
-        || look.last_entry.is_some()
+        || !snap.main_conflict.is_empty()
+        || !snap.peers.is_empty()
+        || snap.last_entry.is_some()
         || state.inbox.stirred.is_some()
 }
 
@@ -39,9 +39,9 @@ fn need_seen_for_after_tool(state: &DirState, reads: &[String], step: &record::S
         || !step.files.is_empty()
         || state.inbox.stirred.is_some()
         || step
-            .look
+            .snapshot
             .as_ref()
-            .is_some_and(|l| needs_seen_for_refresh(state, l))
+            .is_some_and(|s| needs_seen_for_refresh(state, s))
 }
 
 /// After a tool: update holds before any landing `enqueue` (M-02), record the
@@ -85,14 +85,14 @@ pub(super) fn after_tool(
     let actor = state.actor_role(call.event, at);
     state.wrote(&agent, &step.files);
     let head = step
-        .look
+        .snapshot
         .as_ref()
-        .and_then(|look| record::head_of(&call.place, look));
-    let (look, fast_head) =
-        resolve_after_tool_look(call, state, &agent, &step, &reads, head.as_deref());
+        .and_then(|snap| record::head_of(&call.place, snap));
+    let (snap, fast_head) =
+        resolve_after_tool_snapshot(call, state, &agent, &step, &reads, head.as_deref());
     let cur_head = head
         .as_deref()
-        .or_else(|| look.as_ref().and_then(|l| l.head.as_deref()))
+        .or_else(|| snap.as_ref().and_then(|s| s.head.as_deref()))
         .or(fast_head.as_deref());
     maybe_land_after_tool(
         call,
@@ -103,17 +103,17 @@ pub(super) fn after_tool(
         &step,
         prev_agent_head.as_deref(),
         cur_head,
-        &look,
+        &snap,
         || Config::load_for(&call.place),
     );
     let observed_head = cur_head.map(str::to_string);
-    if let Some(look) = &look {
+    if let Some(snap) = &snap {
         record::observe(
             state,
-            look,
+            snap,
             observed_head
                 .clone()
-                .or_else(|| record::head_of(&call.place, look)),
+                .or_else(|| record::head_of(&call.place, snap)),
         );
     } else if let Some(h) = &observed_head {
         state.repo.head = Some(h.clone());
@@ -137,7 +137,7 @@ pub(super) fn after_tool(
         call,
         state,
         &agent,
-        look.as_ref(),
+        snap.as_ref(),
         fast_head.as_deref(),
         &reads,
         &step.files,
@@ -146,24 +146,24 @@ pub(super) fn after_tool(
     Ok(reply)
 }
 
-/// Fetch `Look` for a read-only tool when events marked the directory or HEAD
-/// moved since a read file was last seen, then refresh words and peers.
-fn resolve_after_tool_look(
+/// Fetch `Snapshot` for a read-only tool when events marked the directory or HEAD
+/// moved since a read file was last seen, then refresh notes and peers.
+fn resolve_after_tool_snapshot(
     call: &Call,
     state: &mut DirState,
     agent: &str,
     step: &record::Step,
     reads: &[String],
     head: Option<&str>,
-) -> (Option<Look>, Option<String>) {
-    let mut look = step.look.clone();
+) -> (Option<Snapshot>, Option<String>) {
+    let mut snap = step.snapshot.clone();
     let fast_head = if head.is_some() {
         None
     } else {
         call.place.head_fast()
     };
     let cur_head = head.or(fast_head.as_deref());
-    let reread_after_move = look.is_none()
+    let reread_after_move = snap.is_none()
         && cur_head.is_some_and(|h| {
             state.session.seen.get(agent).is_some_and(|seen| {
                 reads
@@ -171,16 +171,16 @@ fn resolve_after_tool_look(
                     .any(|p| seen.get(p).is_some_and(|old| old != h))
             })
         });
-    if look.is_none()
+    if snap.is_none()
         && (state.inbox.stirred.is_some() || reread_after_move || has_due_landing_failure(state))
     {
-        look = call.aigit.status().ok().map(|v| Look::from(&v));
+        snap = call.aigit.status().ok().map(|v| Snapshot::from(&v));
     }
-    if let Some(look) = &look {
-        refresh(state, &call.place, &call.aigit, look);
-        conflict::peers(state, &call.aigit, look, &step.files);
+    if let Some(snap) = &snap {
+        refresh(state, &call.place, &call.aigit, snap);
+        conflict::peers(state, &call.aigit, snap, &step.files);
     }
-    (look, fast_head)
+    (snap, fast_head)
 }
 
 /// Record what this step read or wrote AFTER `refresh` and `say_read`, so
@@ -190,7 +190,7 @@ fn record_seen(
     call: &Call,
     state: &mut DirState,
     agent: &str,
-    look: Option<&Look>,
+    snap: Option<&Snapshot>,
     fast_head: Option<&str>,
     reads: &[String],
     files: &[String],
@@ -198,8 +198,8 @@ fn record_seen(
     if reads.is_empty() && files.is_empty() {
         return;
     }
-    let seen_head = look
-        .and_then(|l| l.head.as_deref())
+    let seen_head = snap
+        .and_then(|s| s.head.as_deref())
         .or(fast_head)
         .or(state.repo.head.as_deref())
         .map(str::to_string)
@@ -210,9 +210,9 @@ fn record_seen(
     }
 }
 
-/// Record what a reading or searching tool looked in, relative to the work
-/// directory; paths outside it, and the whole directory, are not recorded.
-/// A call that failed read nothing.
+/// Record what a reading or searching tool looked in, relative to the workdir;
+/// paths outside it, and the whole directory, are not recorded.
+/// A call that failed looked at nothing.
 fn note_looks(call: &Call, state: &mut DirState, agent: &str, tool: &Tool) {
     if tool.ok == Some(false) {
         return;
@@ -228,7 +228,7 @@ fn note_looks(call: &Call, state: &mut DirState, agent: &str, tool: &Tool) {
     if state.session.id.is_none() && !agent.is_empty() {
         state.session.look_agent = Some(agent.to_string());
     }
-    if let Err(e) = readlog::record(&call.place.data(), state, &looks) {
+    if let Err(e) = looklog::record(&call.place.data(), state, &looks) {
         eprintln!("aigit-agent: {e}");
     }
 }

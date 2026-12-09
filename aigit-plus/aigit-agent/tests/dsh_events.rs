@@ -113,7 +113,7 @@ fn parse_session_end_and_subagent_identity() {
 }
 
 #[test]
-fn parse_subagent_lineage_and_end_variants() {
+fn parse_subagent_lineage_on_tool_events() {
     // 1) Depth-1 subagent tool event: parent_is_root=true, parent omitted (even if present in payload).
     let depth1_tool = Dsh
         .parse(
@@ -175,8 +175,10 @@ fn parse_subagent_lineage_and_end_variants() {
             moment: None,
         })
     );
+}
 
-    // 3) Local subagent agent/turn-stopping -> SubagentMoment::End, can_continue=true.
+#[test]
+fn parse_local_subagent_turn_stopping() {
     let stopping = Dsh
         .parse(
             Some("turn-end"),
@@ -210,7 +212,10 @@ fn parse_subagent_lineage_and_end_variants() {
         })
     );
     let stopping_end = stopping.turn_end.as_ref().unwrap();
-    assert_eq!(stopping_end.settled(), Some(true));
+    assert_eq!(
+        stopping_end.disposition(),
+        aigit_agent::contract::TurnDisposition::Complete
+    );
     assert!(stopping_end.can_continue);
     assert!(Dsh.can_reply(
         &stopping,
@@ -218,8 +223,11 @@ fn parse_subagent_lineage_and_end_variants() {
             reason: "再跑一轮".into(),
         }
     ));
+}
 
-    // 4) Abnormal turn/end and parent-side subagent/end -> SubagentMoment::End, can_continue=false.
+#[test]
+fn parse_post_hoc_subagent_end_and_missing_id() {
+    // Abnormal turn/end and parent-side subagent/end -> SubagentMoment::End, can_continue=false.
     for (dsh_event, stop_reason) in [
         (
             "turn/end",
@@ -253,7 +261,10 @@ fn parse_subagent_lineage_and_end_variants() {
             Some(SubagentMoment::End)
         );
         let turn_end = post_hoc.turn_end.as_ref().unwrap();
-        assert_eq!(turn_end.settled(), Some(false));
+        assert_eq!(
+            turn_end.disposition(),
+            aigit_agent::contract::TurnDisposition::Failed
+        );
         assert!(!turn_end.can_continue);
         assert!(!Dsh.can_reply(
             &post_hoc,
@@ -263,7 +274,7 @@ fn parse_subagent_lineage_and_end_variants() {
         ));
     }
 
-    // 5) Subagent end without id is rejected.
+    // Subagent end without id is rejected.
     assert!(
         Dsh.parse(
             Some("turn-end"),
@@ -344,10 +355,10 @@ fn parse_turn_start_and_before_model_from_pre_step() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn parse_turn_end_settled_and_continued_variants() {
+fn parse_turn_end_complete_and_waiting_background() {
     // 1) 正常收尾且无后台任务：按 @deepseek-ai/dsh-agent Events['agent/turn-stopping']
     //    及旧版 ref/adapters/dsh/src/index.ts。
-    let settled = Dsh
+    let complete = Dsh
         .parse(
             Some("turn-end"),
             &json!({
@@ -364,9 +375,9 @@ fn parse_turn_end_settled_and_continued_variants() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(settled.moment, Moment::TurnEnd);
+    assert_eq!(complete.moment, Moment::TurnEnd);
     assert_eq!(
-        settled.turn_end.unwrap(),
+        complete.turn_end.unwrap(),
         aigit_agent::contract::TurnEnd {
             outcome: aigit_agent::contract::TurnOutcome::Normal,
             background: Some(false),
@@ -375,7 +386,7 @@ fn parse_turn_end_settled_and_continued_variants() {
         }
     );
 
-    // 2) 同一轮已被 steer 续跑过、但仍有后台 bash 任务在跑：settled=false, continued=true。
+    // 2) 同一轮已被 steer 续跑过、但仍有后台 bash 任务在跑：WaitingBackground, continued=true。
     let bg_running = Dsh
         .parse(
             Some("agent/turn-stopping"),
@@ -392,11 +403,17 @@ fn parse_turn_end_settled_and_continued_variants() {
         .unwrap()
         .turn_end
         .unwrap();
-    assert_eq!(bg_running.settled(), Some(false));
+    assert_eq!(
+        bg_running.disposition(),
+        aigit_agent::contract::TurnDisposition::WaitingBackground
+    );
     assert!(bg_running.continued);
     assert!(bg_running.can_continue);
+}
 
-    // 3) 被用户打断或模型报错结束：按 @deepseek-ai/dsh-session types.d.ts（TurnEndReasonMap:
+#[test]
+fn parse_turn_end_failed_and_unverified() {
+    // 1) 被用户打断或模型报错结束：按 @deepseek-ai/dsh-session types.d.ts（TurnEndReasonMap:
     //    `{ kind: "aborted", reason: { kind: "user" } }` / `{ kind: "error", error: ... }`）。
     for reason in [
         json!({"kind": "aborted", "reason": {"kind": "user"}}),
@@ -416,19 +433,22 @@ fn parse_turn_end_settled_and_continued_variants() {
             .turn_end
             .unwrap();
         assert_eq!(
-            cut_short.settled(),
-            Some(false),
-            "reason {reason} must not be settled"
+            cut_short.disposition(),
+            aigit_agent::contract::TurnDisposition::Failed,
+            "reason {reason} must be Failed"
         );
         assert!(!cut_short.can_continue);
     }
 
-    // 缺少任一活动状态计数时报告未知。
+    // 2) 缺少任一活动状态计数时报告 Unverified。
     let unknown = Dsh
         .parse(Some("turn-end"), &json!({"stop_reason": "completed"}))
         .unwrap()
         .unwrap();
-    assert_eq!(unknown.turn_end.unwrap().settled(), None);
+    assert_eq!(
+        unknown.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Unverified
+    );
 
     let incomplete_activity = Dsh
         .parse(
@@ -440,7 +460,10 @@ fn parse_turn_end_settled_and_continued_variants() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(incomplete_activity.turn_end.unwrap().settled(), None);
+    assert_eq!(
+        incomplete_activity.turn_end.unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Unverified
+    );
 }
 
 #[test]

@@ -3,13 +3,13 @@
 //! (`wait_confirmed`), and freshness checks after re-acquiring the lock.
 
 use super::hook::Call;
-use super::look::{LandingView, Look, QueueEntry};
+use super::note::Premise;
 use super::outcome;
 use super::premise::{Wait, premise_unconfirmed};
 use super::run::{MAIN_REF, now};
+use super::snapshot::{LandingView, QueueEntry, Snapshot};
 use super::state::{self, DirState, Locked};
 use super::timing;
-use super::word::Premise;
 use crate::contract::Reply;
 use aigit_plugin_kit::git as kit_git;
 use aigit_plugin_kit::platform as kit_platform;
@@ -58,7 +58,7 @@ fn view_after_wait(
     call.aigit
         .status()
         .ok()
-        .map(|v| Look::from(&v).landing_view())
+        .map(|v| Snapshot::from(&v).landing_view())
 }
 
 /// Release the directory lock while waiting on landing `entry`; reconcile via
@@ -95,7 +95,7 @@ pub(super) fn wait_for_landing(
                 env_fault.shown
             );
             locked.state.landing.reported_env_entry = Some(env_fault.entry);
-            outcome::withdraw_land_env_words(&mut locked.state);
+            outcome::withdraw_land_env_notes(&mut locked.state);
         }
     }
     main_after_landing(call, &mut locked.state);
@@ -108,13 +108,13 @@ pub(super) fn wait_for_landing(
     None
 }
 
-/// The landing this turn end waited for may have moved main: words told
+/// The landing this turn end waited for may have moved main: notes told
 /// for main are checked against main as it is now. Read only when such
-/// words wait to be said.
+/// notes wait to be delivered.
 fn main_after_landing(call: &Call, state: &mut DirState) {
     if !state
         .inbox
-        .words
+        .notes
         .iter()
         .any(|w| w.main().is_some() && !w.finished())
     {
@@ -154,7 +154,7 @@ struct RepoProbe {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct WordProbe {
+struct NoteProbe {
     key: String,
     from: String,
     todo: bool,
@@ -166,7 +166,8 @@ struct WordProbe {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct InboxProbe {
-    words: Vec<WordProbe>,
+    #[serde(rename = "words")]
+    notes: Vec<NoteProbe>,
 }
 
 /// Minimal partial deserialization used while polling in `wait_confirmed`:
@@ -204,7 +205,7 @@ fn probe_watched_items(
         return Some(ProbeStatus::Stale);
     }
     let still_waiting = watched.iter().any(|(from, key)| {
-        probe.inbox.words.iter().any(|w| {
+        probe.inbox.notes.iter().any(|w| {
             w.from == *from
                 && w.key == *key
                 && w.todo
@@ -258,7 +259,7 @@ pub(super) fn wait_confirmed(
         let watched: Vec<(String, String)> = locked
             .state
             .inbox
-            .words
+            .notes
             .iter()
             .filter(|w| {
                 w.todo
@@ -323,7 +324,7 @@ pub(super) fn wait_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::word::{TELL, Word};
+    use crate::core::note::{Note, TELL};
 
     #[test]
     fn turn_is_fresh_rejects_session_change_hook_seq_advance_and_session_end() {
@@ -346,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_watched_items_tracks_only_watched_word_and_freshness_without_seen_sidecar() {
+    fn probe_watched_items_tracks_only_watched_note_and_freshness_without_seen_sidecar() {
         let tmp = std::env::temp_dir().join(format!(
             "aigit-agent-wait-probe-{}.json",
             std::process::id()
@@ -355,10 +356,10 @@ mod tests {
         st.session.id = Some("s1".into());
         st.session.hook_seq = 3;
         st.repo.main = Some("m2".into());
-        let mut w = Word::new(TELL, "tests", true, vec!["a.rs".into()], "fix".into());
+        let mut w = Note::new(TELL, "tests", true, vec!["a.rs".into()], "fix".into());
         w.since = 1000;
         w.premise_mut().main = Some("m1".into());
-        st.inbox.words.push(w);
+        st.inbox.notes.push(w);
         std::fs::write(&tmp, serde_json::to_vec(&st).unwrap()).unwrap();
 
         let watched = vec![(TELL.to_string(), "tests".to_string())];

@@ -1,17 +1,16 @@
 //! The core of aigit-agent: the same for every host. It records versions
-//! after tool calls, asks for landing at the five landing moments, and
-//! says to the agent, when it changes the files they hang on, what it has
-//! to know about conflicts, main and landings, and what other plugins ask
-//! it to say. It talks to aigit only through aigit's commands
-//! and their JSON; host differences stay in `hosts/` and `contract.rs`.
+//! after tool calls, asks for landing at turn end and agent commits, and
+//! delivers notes to the agent when it touches the files they hang on.
+//! It talks to aigit only through aigit's commands and their JSON; host
+//! differences stay in `hosts/` and `contract.rs`.
 //!
 //! The design is in docs/plus/agent/README.md.
 
 mod agents;
 mod agents_seen;
 pub mod alarms;
-mod brought;
 mod caught_up;
+mod caught_up_diff;
 mod check_cmd;
 mod config;
 mod conflict;
@@ -27,27 +26,27 @@ mod hook;
 mod hook_after;
 mod hook_before;
 mod hook_land;
-mod look;
+mod looklog;
+pub mod note;
 mod outcome;
 pub mod place;
 mod place_find;
 pub mod premise;
 mod prune;
-mod readlog;
 mod record;
 mod run;
 mod seen_store;
+mod snapshot;
 pub mod state;
 mod status;
 mod store;
 mod tell;
+mod texts;
 pub mod timing;
 mod turn;
 mod turn_wait;
 mod wake;
 mod where_dir;
-pub mod word;
-mod words;
 
 use aigit_plugin_kit::out::line;
 use serde_json::Value;

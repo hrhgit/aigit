@@ -4,12 +4,12 @@
 use super::alarms;
 use super::config::Config;
 use super::deliver::{self, PreparedRefresh};
+use super::note::{CORE, mains};
 use super::place::Place;
 use super::run::now;
 use super::state::{self, DirState, IdleState, Locked, Woken};
 use super::tell::failure;
-use super::word::{CORE, mains};
-use super::words;
+use super::texts;
 use crate::contract::{Host, WakeCall};
 use crate::hosts;
 use aigit_plugin_kit::fsutil;
@@ -105,8 +105,8 @@ fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> 
 /// Upper bound on wake re-check passes when concurrent callers mark `wake_dirty`
 /// or new events arrive during a lockless refresh.
 const MAX_WAKE_PASSES: usize = 4;
-/// Short lease protecting picked todos from duplicate delivery while `host.wake()`
-/// runs outside the directory lock (M-11). Auto-expires if the waker crashes.
+/// Short waking window protecting picked todos from duplicate delivery while
+/// `host.wake()` runs outside the directory lock. Auto-expires if the waker crashes.
 const WAKE_INFLIGHT_SECS: u64 = 30;
 
 /// Try to wake an idle session without holding the directory state lock across
@@ -115,7 +115,7 @@ const WAKE_INFLIGHT_SECS: u64 = 30;
 /// Lock ordering: `try_lock_wake` is non-blocking, so taking and dropping the
 /// wake lock while holding the directory state lock cannot deadlock, and
 /// linearizes `wake_dirty` handoffs against concurrent callers.
-pub fn ring(data: &Path, mut locked: Locked) -> Result<Locked, String> {
+pub fn wake(data: &Path, mut locked: Locked) -> Result<Locked, String> {
     if wake_candidate(&locked.state).is_none() {
         return Ok(locked);
     }
@@ -129,7 +129,7 @@ pub fn ring(data: &Path, mut locked: Locked) -> Result<Locked, String> {
         return Ok(locked);
     };
 
-    let result = ring_loop(data, &dir_str, locked);
+    let result = wake_loop(data, &dir_str, locked);
     // Drop `wake_guard` while `dir_lock` is still held (on Ok), or on error exit.
     drop(wake_guard);
     result
@@ -143,7 +143,7 @@ struct RefreshSnap {
     session: String,
 }
 
-fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, String> {
+fn wake_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, String> {
     for _ in 0..MAX_WAKE_PASSES {
         locked.state.inbox.wake_dirty = false;
         let Some((snap_session, _, dir)) = wake_candidate(&locked.state) else {
@@ -234,7 +234,7 @@ fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
     locked.state.inbox.wake_dirty = false;
     locked
         .state
-        .put_alarm_word(alarms::WAKE_FAILED, words::ALARM_WAKE_FAILED.to_string());
+        .put_alarm_note(alarms::WAKE_FAILED, texts::ALARM_WAKE_FAILED.to_string());
     locked.save(true)?;
     Ok(locked)
 }
@@ -280,7 +280,7 @@ fn record_wake_outcome(
     state: &mut DirState,
     session: &str,
     hook_seq_before: u64,
-    picked: &[deliver::PickedWord],
+    picked: &[deliver::PickedNote],
     at: u64,
     wake_res: Result<(), String>,
 ) {
@@ -308,16 +308,16 @@ fn record_wake_outcome(
 }
 
 /// Lock and attempt to wake one directory (used by `on-event` after durable marking).
-pub fn ring_dir(data: &Path, dir: &str) -> Result<(), String> {
+pub fn wake_dir(data: &Path, dir: &str) -> Result<(), String> {
     let locked = state::lock(data, dir)?;
-    let _ = ring(data, locked)?;
+    let _ = wake(data, locked)?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::word::{TELL, Word};
+    use crate::core::note::{Note, TELL};
 
     #[test]
     fn refresh_freshness_rejects_any_concurrent_state_change() {
@@ -369,15 +369,15 @@ mod tests {
             confirmed: true,
         };
         st.session.hook_seq = 10;
-        st.put(Word::new(TELL, "k", true, vec![], "do it".into()), false);
+        st.put(Note::new(TELL, "k", true, vec![], "do it".into()), false);
         let picked = deliver::snapshot_picked(&st, &[0]);
 
         record_wake_outcome(&mut st, "s1", 10, &picked, 205, Ok(()));
         assert!(st.session.woken.is_none());
         assert_eq!(st.session.idle.since(), Some(200));
-        assert!(!st.word(TELL, "k").unwrap().finished());
+        assert!(!st.note(TELL, "k").unwrap().finished());
 
-        // Same-second ABA (M-11): another turn started and became idle at the
+        // Same-second ABA: another turn started and became idle at the
         // exact same Unix second (200), advancing hook_seq from 10 to 12.
         // `idle` must NOT be cleared even though idle timestamp equals 200.
         let mut aba = st.clone();
@@ -389,12 +389,12 @@ mod tests {
             Some(200),
             "same-second ABA must keep idle"
         );
-        assert!(aba.word(TELL, "k").unwrap().finished());
+        assert!(aba.note(TELL, "k").unwrap().finished());
 
         // Matching session and unchanged hook_seq clears idle cleanly.
         record_wake_outcome(&mut st, "s2", 10, &picked, 205, Ok(()));
         assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(true));
         assert_eq!(st.session.idle, IdleState::Busy);
-        assert!(st.word(TELL, "k").unwrap().finished());
+        assert!(st.note(TELL, "k").unwrap().finished());
     }
 }

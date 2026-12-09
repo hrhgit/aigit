@@ -7,18 +7,18 @@
 //! and session/change state (`session_ended`, `waiting`, `unlanded`).
 
 use super::conflict;
-use super::look::LandingView;
+use super::note::{CORE, Note};
 use super::outcome;
+use super::snapshot::LandingView;
 use super::state::DirState;
-use super::word::{CORE, Word};
-use super::words;
+use super::texts;
 
-/// Key of the kept finished core word recording repeated wake exhaustion.
+/// Key of the kept finished core note recording repeated wake exhaustion.
 pub const WAKE_FAILED: &str = "wake-failed";
 
-/// Whether `word` backs a computed alarm and must not be evicted by `trim_kept_done`.
-pub fn is_alarm_backing_word(word: &Word) -> bool {
-    word.from == CORE && (word.key == conflict::FIRST || word.key == WAKE_FAILED)
+/// Whether `note` backs a computed alarm and must not be evicted by `trim_kept_done`.
+pub fn is_alarm_backing_note(note: &Note) -> bool {
+    note.from == CORE && (note.key == conflict::FIRST || note.key == WAKE_FAILED)
 }
 
 /// One computed alarm ready for `status` or hook inspection.
@@ -39,12 +39,12 @@ pub fn compute(
 ) -> Vec<ComputedAlarm> {
     let mut out = Vec::new();
 
-    if let Some(w) = state.word(CORE, conflict::FIRST)
+    if let Some(w) = state.note(CORE, conflict::FIRST)
         && w.blocked >= 3
     {
         out.push(ComputedAlarm {
             kind: "conflict",
-            text: words::alarm_conflict(&w.paths, w.blocked),
+            text: texts::alarm_conflict(&w.paths, w.blocked),
             since: w.since,
         });
     }
@@ -53,12 +53,12 @@ pub fn compute(
         let shown = outcome::why_entry(entry);
         out.push(ComputedAlarm {
             kind: "land_env",
-            text: words::alarm_land_env(&shown),
+            text: texts::alarm_land_env(&shown),
             since: entry.updated,
         });
     }
 
-    if let Some(w) = state.word(CORE, WAKE_FAILED) {
+    if let Some(w) = state.note(CORE, WAKE_FAILED) {
         out.push(ComputedAlarm {
             kind: "wake_failed",
             text: w.text.clone(),
@@ -70,9 +70,9 @@ pub fn compute(
     let has_active = DirState::has_active_landing(view);
     let has_unfinished_todo = state
         .inbox
-        .words
+        .notes
         .iter()
-        .any(|w| w.todo && !w.finished() && !outcome::is_stale_landing_word(w, view));
+        .any(|w| w.todo && !w.finished() && !outcome::is_stale_landing_note(w, view));
     let unfinished =
         has_unfinished_todo || has_unlanded || has_active || state.repo.main_conflict.is_some();
     if let Some(ended) = state.session.ended
@@ -80,17 +80,17 @@ pub fn compute(
     {
         out.push(ComputedAlarm {
             kind: "session_ended",
-            text: words::ALARM_SESSION_ENDED.to_string(),
+            text: texts::ALARM_SESSION_ENDED.to_string(),
             since: ended,
         });
     }
 
-    // Notes wait for the agent to come near their files, however long: only todos count.
+    // Plain notes wait for the agent to come near their files, however long: only todos count.
     let oldest_todo = state
         .inbox
-        .words
+        .notes
         .iter()
-        .filter(|w| w.todo && !w.finished() && !outcome::is_stale_landing_word(w, view))
+        .filter(|w| w.todo && !w.finished() && !outcome::is_stale_landing_note(w, view))
         .map(|w| w.since)
         .min();
     if let Some(since) = oldest_todo {
@@ -98,7 +98,7 @@ pub fn compute(
         if at.saturating_sub(since) >= lim && at.saturating_sub(state.session.last_hook) >= lim {
             out.push(ComputedAlarm {
                 kind: "waiting",
-                text: words::alarm_waiting(at.saturating_sub(since)),
+                text: texts::alarm_waiting(at.saturating_sub(since)),
                 since,
             });
         }
@@ -115,7 +115,7 @@ pub fn compute(
         if at.saturating_sub(idle) >= lim && at.saturating_sub(state.session.last_hook) >= lim {
             out.push(ComputedAlarm {
                 kind: "unlanded",
-                text: words::alarm_unlanded(at.saturating_sub(idle)),
+                text: texts::alarm_unlanded(at.saturating_sub(idle)),
                 since: idle,
             });
         }

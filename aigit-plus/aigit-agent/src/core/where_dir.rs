@@ -4,20 +4,20 @@
 //! main-checkout write warnings across all affected repositories in the same pass.
 
 use super::place::{self, Place};
-use super::words;
+use super::texts;
 use crate::contract::{HookEvent, Moment};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Resolved target of a hook call.
 pub enum Target {
-    /// Normal call belonging to the session's own work directory (`cwd`).
+    /// Normal call belonging to the session's own workdir (`cwd`).
     Local(Place),
-    /// Explicit cross-directory write into another worktree (not `aigit.main`):
-    /// record version and report direct write-related words without altering the
-    /// target directory's session or readlog.
+    /// Explicit cross-directory write into another workdir (not `aigit.main`):
+    /// record version and report direct write-related notes without altering the
+    /// target directory's session or looklog.
     Visitor(Place),
-    /// The session's `cwd` is outside any aigit worktree, yet one or more
+    /// The session's `cwd` is outside any aigit workdir, yet one or more
     /// explicit writes targeted an aigit repository's `aigit.main` checkout.
     OutsideMainWrite,
 }
@@ -25,7 +25,7 @@ pub enum Target {
 /// Complete single-pass resolution result for one hook call.
 pub struct Resolved {
     pub target: Target,
-    /// `Place::locate(cwd)` when `cwd` lies inside an aigit worktree.
+    /// `Place::locate(cwd)` when `cwd` lies inside an aigit workdir.
     pub cwd_place: Option<Place>,
     /// Main-checkout write warnings across every affected repository.
     pub main_warnings: Vec<String>,
@@ -101,7 +101,7 @@ pub fn resolve(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Resolved> {
         .map(|mut h| {
             h.files.sort();
             h.files.dedup();
-            words::wrote_main_checkout(&h.root.to_string_lossy(), &h.branch, &h.files)
+            texts::wrote_main_checkout(&h.root.to_string_lossy(), &h.branch, &h.files)
         })
         .collect();
 

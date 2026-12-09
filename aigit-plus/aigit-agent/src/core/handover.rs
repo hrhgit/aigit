@@ -1,5 +1,5 @@
-//! Turning unsaid todos into a continuation request at turn end, or picking
-//! and leasing them when waking an idle session.
+//! Turning undelivered todos into a continuation request at turn end, or picking
+//! and marking them in-flight when waking an idle session.
 
 use super::deliver::{compose, stale_suffix};
 use super::premise::Wait;
@@ -10,14 +10,14 @@ use crate::contract::{HookEvent, Host, Reply};
 /// Identity snapshot of a picked todo so it can be matched safely after
 /// releasing and re-acquiring the directory state lock around external wake I/O.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PickedWord {
+pub struct PickedNote {
     pub from: String,
     pub key: String,
     pub text: String,
     pub paths: Vec<String>,
 }
 
-/// Pick the unsaid todos owned by `mine` that are not waiting for their
+/// Pick the undelivered todos owned by `mine` that are not waiting for their
 /// teller to confirm them (see `premise.rs`) and not currently in-flight to a
 /// host wake call, and render them into one message. Shared by turn-end
 /// handover and waking an idle session.
@@ -29,7 +29,7 @@ pub fn pick_todos(
 ) -> Option<(Vec<usize>, String)> {
     let picked: Vec<usize> = state
         .inbox
-        .words
+        .notes
         .iter()
         .enumerate()
         .filter(|(_, w)| {
@@ -46,21 +46,21 @@ pub fn pick_todos(
     }
     let text = compose(picked.iter().map(|&i| {
         (
-            &state.inbox.words[i],
+            &state.inbox.notes[i],
             [].as_slice(),
-            stale_suffix(state, &state.inbox.words[i]),
+            stale_suffix(state, &state.inbox.notes[i]),
         )
     }))
     .text();
     Some((picked, text))
 }
 
-/// Snapshot the identities of words at `indices`.
-pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedWord> {
+/// Snapshot the identities of notes at `indices`.
+pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedNote> {
     indices
         .iter()
-        .filter_map(|&i| state.inbox.words.get(i))
-        .map(|w| PickedWord {
+        .filter_map(|&i| state.inbox.notes.get(i))
+        .map(|w| PickedNote {
             from: w.from.clone(),
             key: w.key.clone(),
             text: w.text.clone(),
@@ -72,16 +72,16 @@ pub fn snapshot_picked(state: &DirState, indices: &[usize]) -> Vec<PickedWord> {
 /// Mark `indices` as currently in-flight for an external wake call until `until`.
 pub fn mark_waking(state: &mut DirState, indices: &[usize], until: u64) {
     for &i in indices {
-        if let Some(w) = state.inbox.words.get_mut(i) {
+        if let Some(w) = state.inbox.notes.get_mut(i) {
             w.waking_until = Some(until);
         }
     }
 }
 
-/// Clear in-flight wake leases on words matching `picked`.
-pub fn clear_waking(state: &mut DirState, picked: &[PickedWord]) {
+/// Clear in-flight waking markers on notes matching `picked`.
+pub fn clear_waking(state: &mut DirState, picked: &[PickedNote]) {
     for item in picked {
-        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
+        if let Some(w) = state.inbox.notes.iter_mut().find(|w| {
             w.from == item.from && w.key == item.key && w.text == item.text && w.paths == item.paths
         }) {
             w.waking_until = None;
@@ -89,19 +89,19 @@ pub fn clear_waking(state: &mut DirState, picked: &[PickedWord]) {
     }
 }
 
-/// Mark the picked todos as handed over and drop finished non-kept words.
+/// Mark the picked todos as handed over and drop finished non-kept notes.
 fn finish_todos(state: &mut DirState, picked: &[usize], at: u64) {
     for &i in picked {
-        state.inbox.words[i].finish(at);
+        state.inbox.notes[i].finish(at);
     }
     state.tidy();
 }
 
 /// Mark todos that still match `picked` as handed over after re-locking.
-/// If a word was replaced with new text/paths or cleared meanwhile, it is left alone.
-pub fn finish_picked(state: &mut DirState, picked: &[PickedWord], at: u64) {
+/// If a note was replaced with new text/paths or cleared meanwhile, it is left alone.
+pub fn finish_picked(state: &mut DirState, picked: &[PickedNote], at: u64) {
     for item in picked {
-        if let Some(w) = state.inbox.words.iter_mut().find(|w| {
+        if let Some(w) = state.inbox.notes.iter_mut().find(|w| {
             w.from == item.from
                 && w.key == item.key
                 && w.text == item.text

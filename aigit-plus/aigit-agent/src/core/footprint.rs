@@ -1,11 +1,11 @@
 //! For `aigit agent status`: the paths each directory's session has read
-//! (`read`, from `readlog.rs`) and those its change in progress touched
+//! (`read`, from `looklog.rs`) and those its change in progress touched
 //! (`wrote`, from aigit's change and its newest version), and `--path`,
 //! keeping only the directories that read or wrote the given paths. Left
 //! for whoever hands out work later; nothing here says anything to an agent.
 
+use super::looklog;
 use super::place::Place;
-use super::readlog;
 use super::state::{self, DirState};
 use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::{self, DirMap};
@@ -149,7 +149,7 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
     dirs.iter()
         .zip(dir_changes)
         .map(|(s, change)| Footprint {
-            read: readlog::load(
+            read: looklog::load(
                 &data,
                 &s.dir,
                 s.session.session_gen,
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn l08_save_cache_reloads_and_merges_under_lock() {
+    fn save_cache_reloads_and_merges_under_lock() {
         let root = std::env::temp_dir().join(format!(
             "aigit-agent-footprint-merge-{}",
             std::process::id()

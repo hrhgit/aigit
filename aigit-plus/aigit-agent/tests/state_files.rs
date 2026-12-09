@@ -1,10 +1,9 @@
-//! State files, sidecar `<key>.seen.json`, readlog `reads/<key>.log`, single
-//! read path, corruption rules, `prune_missing` cleanup, and `is_attach` error
-//! propagation (consolidating migrated Round 8/9 state & sidecar tests).
+//! State files (`<key>.json`), single read path, corruption/format checks,
+//! `0600` privacy, locking, symlink key normalization, and `prune_missing`.
 
 mod common;
 
-use common::{Scene, Sub};
+use common::{Scene, tell, wait_for};
 use serde_json::{Value, json};
 use std::fs;
 #[cfg(unix)]
@@ -42,14 +41,10 @@ fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
 
     let state_path = scene.state_file("a");
     let sidecar_path = state_path.with_extension("seen.json");
-    assert!(
-        sidecar_path.is_file(),
-        "sidecar expected at {sidecar_path:?}"
-    );
+    assert!(sidecar_path.is_file());
     let raw_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(raw_state["session"].get("writers").is_none());
 
-    // Wrong formats 3/4/5/6 count as corrupt in `status` JSON (with `since`) and text.
     let dirs_home = scene.data().join("agent/dirs");
     for fmt in [3u32, 4, 5, 6] {
         let p = dirs_home.join(format!("legacy000000000{fmt}.json"));
@@ -67,13 +62,8 @@ fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
         .find(|a| a["kind"] == "corrupt_state")
         .expect("wrong formats must trigger corrupt_state alarm");
     assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
-    assert!(
-        status_text(&scene).contains("警报：4 个状态文件损坏"),
-        "wrong formats must print corrupt alarm in status text: {}",
-        status_text(&scene)
-    );
+    assert!(status_text(&scene).contains("警报：4 个状态文件损坏"));
 
-    // Format 5 on a live directory rebuilds cleanly on next lock/hook.
     fs::remove_file(&sidecar_path).unwrap();
     let mut legacy = raw_state;
     legacy["format"] = json!(5);
@@ -87,7 +77,6 @@ fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
     let rebuilt: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert_eq!(rebuilt["format"], aigit_agent::core::state::FORMAT);
 
-    // Unparseable JSON also increments `corrupt_state` in BOTH JSON and text output.
     fs::write(dirs_home.join("deadbeef00000000.json"), b"{corrupt json").unwrap();
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let alarm2 = st["alarms"]
@@ -97,10 +86,65 @@ fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
         .find(|a| a["kind"] == "corrupt_state")
         .expect("corrupt file must surface corrupt_state alarm");
     assert!(alarm2["since"].as_u64().is_some_and(|t| t > 0), "{alarm2}");
-    let txt = status_text(&scene);
+    assert!(status_text(&scene).contains("警报：5 个状态文件损坏"));
+}
+
+#[test]
+fn wrong_format_counts_as_corrupt_has_since_and_clears_for_inactive_worktrees_on_next_hook() {
+    let scene = Scene::new("corrupt-wrong-fmt-clear", &["a", "b"]);
+    scene.session_start("a", "sa");
+    scene.session_start("b", "sb");
+
+    let state_b = scene.state_file("b");
+    let dir_b = scene.git(&scene.dir("b"), &["rev-parse", "--show-toplevel"]);
+    fs::write(&state_b, format!(r#"{{"format":3,"dir":"{dir_b}"}}"#)).unwrap();
+
+    let st = scene.agent(&scene.repo, &["status", "--json"]);
+    let corrupt_alarm = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "corrupt_state")
+        .cloned()
+        .expect("wrong-format file must raise corrupt_state alarm");
+    assert!(corrupt_alarm["since"].as_u64().is_some_and(|t| t > 0));
+    assert!(status_text(&scene).contains("警报：1 个状态文件损坏"));
+
+    scene.session_start("a", "sa2");
+    let st_after = scene.agent(&scene.repo, &["status", "--json"]);
     assert!(
-        txt.contains("警报：5 个状态文件损坏"),
-        "status text must display top-level corrupt_state alarm: {txt}"
+        !st_after["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state"),
+        "corrupt_state must clear after next hook: {st_after}"
+    );
+
+    fs::write(&state_b, b"{broken").unwrap();
+    let st_bad = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        st_bad["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state")
+    );
+    run_on_event(
+        &scene,
+        &format!(
+            "{}\n",
+            json!({"seq": 1, "kind": "main_advanced", "to": "abc"})
+        ),
+    );
+    let st_after_ev = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        !st_after_ev["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state"),
+        "on-event must clear corrupt_state for inactive worktrees: {st_after_ev}"
     );
 }
 
@@ -111,10 +155,11 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
     scene.session_start("b", "sb");
     scene.read_file("b", "sb", "f.txt");
     scene.edit("b", "sb", "f.txt", "unlanded in b\n");
-    scene.agent(
-        &scene.dir("b"),
+    tell(
+        &scene,
+        "b",
         &[
-            "tell", "--todo", "--key", "t1", "--path", "f.txt", "--text", "fix b",
+            "--todo", "--key", "t1", "--path", "f.txt", "--text", "fix b",
         ],
     );
     scene.session_end("b", "sb");
@@ -142,10 +187,8 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
     fs::write(&corrupt_orphan, b"{bad").unwrap();
     fs::write(&legacy_hold, b"legacy").unwrap();
 
-    // Remove worktree `b` from disk (leaving aigit's dir registration untouched).
     fs::remove_dir_all(scene.dir("b")).unwrap();
 
-    // Status omits deleted dir `b` and does NOT report `session_ended` for it.
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let dir_b_str = scene.dir("b").to_string_lossy().into_owned();
     assert!(
@@ -153,20 +196,16 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
             .as_array()
             .unwrap()
             .iter()
-            .any(|d| d["dir"].as_str() == Some(&dir_b_str)),
-        "deleted dir must be omitted from status: {st}"
+            .any(|d| d["dir"].as_str() == Some(&dir_b_str))
     );
     assert!(
         !st["alarms"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|a| a["kind"] == "session_ended"),
-        "deleted dir must not emit session_ended alarm: {st}"
+            .any(|a| a["kind"] == "session_ended")
     );
 
-    // Without `on-event` installed, SessionStart in `a` prunes all files of `b`,
-    // corrupt/old orphans, and legacy `*.hold`, while keeping live dir `a`.
     scene.session_start("a", "sa2");
     for p in &files_b {
         assert!(!p.exists(), "SessionStart prune must remove {p:?}");
@@ -174,7 +213,6 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
     assert!(!old_orphan.exists() && !corrupt_orphan.exists() && !legacy_hold.exists());
     assert!(scene.state_file("a").is_file(), "live dir a must remain");
 
-    // `on-event` also runs `prune_missing`.
     fs::write(&legacy_hold, b"legacy2").unwrap();
     fs::write(&corrupt_orphan, b"{bad2").unwrap();
     run_on_event(
@@ -188,83 +226,97 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
 }
 
 #[test]
-fn readlog_carries_session_gen_and_resets_with_sidecar_on_same_id_restart() {
-    let scene = Scene::new("readlog-session-gen", &["a"]);
-    scene.session_start("a", "s1");
-    scene.read_file("a", "s1", "f.txt");
+fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
+    let scene = Scene::new("deleted-wt", &["a", "b", "c"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.config("aigit-agent.alarmAfter", "0");
 
-    let key = scene
-        .state_file("a")
-        .file_stem()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let log_path = scene.data().join("agent/reads").join(format!("{key}.log"));
-    let first_log = fs::read_to_string(&log_path).unwrap();
-    let gen1 = scene.state("a")["session"]["session_gen"].as_u64().unwrap();
-    assert!(
-        first_log.starts_with(&format!("#session {gen1} s1\n")),
-        "readlog header must record session_gen: {first_log:?}"
-    );
+    scene.session_start("a", "sa");
+    scene.session_start("b", "sb");
+    scene.session_start("c", "sc");
+    tell(&scene, "c", &["--key", "fix-c", "--todo", "--text", "修 c"]);
 
-    // End and restart the exact same session id `s1`: generation bumps and old reads clear.
-    scene.session_end("a", "s1");
-    scene.session_start("a", "s1");
-    scene.read_file("a", "s1", "g.txt");
-    let gen2 = scene.state("a")["session"]["session_gen"].as_u64().unwrap();
-    assert!(gen2 > gen1, "same-id restart must advance session_gen");
-    let second_log = fs::read_to_string(&log_path).unwrap();
-    assert!(
-        second_log.starts_with(&format!("#session {gen2} s1\n")),
-        "new readlog must carry bumped generation {gen2}: {second_log:?}"
-    );
-    assert!(
-        !second_log.contains("f.txt") && second_log.contains("g.txt"),
-        "old generation reads must be cleared: {second_log:?}"
-    );
-}
+    let b_state_path = scene.state_file("b");
+    let c_state_path = scene.state_file("c");
+    let mut b_state: Value = serde_json::from_slice(&fs::read(&b_state_path).unwrap()).unwrap();
+    b_state["inbox"]["stirred"] = json!(1);
+    fs::write(&b_state_path, serde_json::to_vec(&b_state).unwrap()).unwrap();
 
-#[test]
-fn is_attach_propagates_sidecar_io_error_instead_of_swallowing() {
-    let scene = Scene::new("is-attach-err", &["a"]);
-    let sub1 = Sub {
-        id: "sub1",
-        parent: None,
-    };
-    scene.sub_edit("a", "s-ext", sub1, "f.txt", "sub edit\n");
-    assert!(scene.state("a")["session"]["id"].is_null());
+    fs::remove_dir_all(scene.dir("b")).unwrap();
+    fs::remove_dir_all(scene.dir("c")).unwrap();
 
-    // Replace sidecar with a directory so `ensure_seen_loaded` returns EISDIR.
-    let sidecar = scene.state_file("a").with_extension("seen.json");
-    let _ = fs::remove_file(&sidecar);
-    fs::create_dir_all(&sidecar).unwrap();
+    let before = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        !before["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["dir"] == b_state["dir"])
+    );
+    assert!(before["alarms"].as_array().unwrap().is_empty());
 
-    // Main-agent mid-session hook (`is_attach`) must fail loudly and keep state untouched.
-    let payload = common::post_tool(
-        &scene.dir("a"),
-        "s-main",
-        "Bash",
-        json!({"command": "true"}),
-    );
-    let out = scene.hook_raw(&payload);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !stderr.trim().is_empty(),
-        "is_attach must report sidecar IO error to stderr"
-    );
-    assert!(
-        scene.state("a")["session"]["id"].is_null(),
-        "is_attach must not overwrite session.id after sidecar IO failure"
-    );
-    let _ = fs::remove_dir_all(&sidecar);
+    scene.edit("a", "sa", "f.txt", "one\nupdated\nthree\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.aigit(&scene.repo, &["plugin", "run"]);
+    wait_for("b and c pruned", || {
+        !b_state_path.exists() && !c_state_path.exists()
+    });
+    assert!(!b_state_path.with_extension("lock").exists());
+    assert!(!c_state_path.with_extension("lock").exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn l06_ask_git_symlink_normalizes_to_same_state_key() {
+fn state_file_with_wake_secret_is_private_0600() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scene = Scene::new("state-0600", &["a"]);
+    let payload = json!({
+        "hook": "session-start",
+        "dsh_event": "agent/created",
+        "session_id": "sess-secret",
+        "cwd": scene.dir("a"),
+        "source": "startup",
+        "aigit_wake": {"port": 45678, "token": "super-secret-token"}
+    });
+    assert!(
+        scene
+            .host_hook("dsh", "session-start", &payload)
+            .status
+            .success()
+    );
+
+    let mode = fs::metadata(scene.state_file("a"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "DirState file must be 0600, got {mode:o}");
+
+    scene.read_file("a", "sess-secret", "f.txt");
+    let root = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
+    let key = aigit_agent::core::state::key(&root);
+    let look_log = scene.data().join("agent/reads").join(format!("{key}.log"));
+    let read_mode = fs::metadata(&look_log).unwrap().permissions().mode() & 0o777;
+    assert_eq!(read_mode, 0o600, "looklog must be 0600, got {read_mode:o}");
+}
+
+#[test]
+fn state_lock_refuses_non_notfound_io_error() {
+    let scene = Scene::new("state-lock-io-err", &["a"]);
+    let root = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
+    let path = scene.state_file("a");
+    fs::create_dir_all(&path).unwrap();
+    assert!(aigit_agent::core::state::lock(&scene.data(), &root).is_err());
+    assert!(path.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn ask_git_symlink_normalizes_to_same_state_key() {
     use std::os::unix::fs::symlink;
 
-    let scene = Scene::new("l06-symlink-key", &["a"]);
+    let scene = Scene::new("symlink-key", &["a"]);
     let real_a = scene.dir("a");
     let link_a = scene.root.join("a-link");
     symlink(&real_a, &link_a).unwrap();
@@ -292,11 +344,7 @@ fn l06_ask_git_symlink_normalizes_to_same_state_key() {
             .write_all(payload.to_string().as_bytes())
             .unwrap();
         let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{out:?}");
     }
     let state_files: Vec<_> = fs::read_dir(scene.data().join("agent/dirs"))
         .unwrap()
@@ -306,314 +354,5 @@ fn l06_ask_git_symlink_normalizes_to_same_state_key() {
             n.ends_with(".json") && !n.ends_with(".seen.json")
         })
         .collect();
-    assert_eq!(
-        state_files.len(),
-        1,
-        "symlinked worktree must map to one key: {state_files:?}"
-    );
-}
-
-#[test]
-fn s18_stale_sidecar_from_prior_session_does_not_pollute_new_session() {
-    let scene = Scene::new("s18-sidecar-gen", &["a"]);
-    let dir = scene.dir("a");
-    scene.session_start("a", "s1");
-    scene.sub_edit(
-        "a",
-        "s1",
-        Sub {
-            id: "sub1",
-            parent: None,
-        },
-        "f.txt",
-        "from sub1\n",
-    );
-
-    let state_path = scene.state_file("a");
-    let sidecar_path = state_path.with_extension("seen.json");
-    let s1_sidecar = fs::read(&sidecar_path).expect("s1 sidecar exists");
-
-    // Put s1's sidecar back after switching to s2: s2 must ignore stale generation.
-    scene.session_start("a", "s2");
-    fs::write(&sidecar_path, &s1_sidecar).unwrap();
-    let told = scene.agent(
-        &dir,
-        &[
-            "tell",
-            "--key",
-            "k2",
-            "--todo",
-            "--path",
-            "f.txt",
-            "--text",
-            "fix f in s2",
-        ],
-    );
-    assert_eq!(told["ok"], true, "{told}");
-    let k2 = scene.agent_status("a")["held"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|w| w["key"] == "k2")
-        .cloned()
-        .expect("k2 held");
-    assert_ne!(
-        k2["owner"].as_str(),
-        Some("sub1"),
-        "stale sidecar leaked sub1: {k2}"
-    );
-
-    // Same-id session restart also rejects older generation sidecar.
-    scene.edit("a", "s2", "g.txt", "v1\n");
-    let s2_old = fs::read(&sidecar_path).expect("s2 sidecar exists");
-    let dir_a = scene.git(&dir, &["rev-parse", "--show-toplevel"]);
-    {
-        let mut locked = aigit_agent::core::state::lock(&scene.data(), &dir_a).unwrap();
-        locked.state.close_session();
-        locked.save(true).unwrap();
-    }
-    scene.session_start("a", "s2");
-    fs::write(&sidecar_path, &s2_old).unwrap();
-    let locked = aigit_agent::core::state::lock(&scene.data(), &dir_a).unwrap();
-    assert!(locked.state.session.writers.is_empty());
-}
-
-#[test]
-fn s18_failed_sidecar_removal_aborts_main_state_write() {
-    let scene = Scene::new("s18-remove-err", &["a"]);
-    let dir = scene.dir("a");
-    scene.session_start("a", "s1");
-    scene.edit("a", "s1", "g.txt", "v1\n");
-
-    let state_path = scene.state_file("a");
-    let sidecar_path = state_path.with_extension("seen.json");
-    let dir_a = scene.git(&dir, &["rev-parse", "--show-toplevel"]);
-    let before_main = fs::read(&state_path).unwrap();
-    let _ = fs::remove_file(&sidecar_path);
-    fs::create_dir_all(&sidecar_path).unwrap();
-    {
-        let mut locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
-        locked.state.switch_session("s2".into());
-        assert!(
-            locked.save(true).is_err(),
-            "failed sidecar removal must abort save"
-        );
-    }
-    assert_eq!(fs::read(&state_path).unwrap(), before_main);
-    fs::remove_dir_all(&sidecar_path).unwrap();
-}
-
-#[test]
-fn s19_recovered_state_ignores_orphan_sidecar_and_switch_session_ends_subagents() {
-    let scene = Scene::new("s19-orphan-sidecar", &["a"]);
-    let dir = scene.dir("a");
-    scene.session_start("a", "s1");
-    scene.sub_edit(
-        "a",
-        "s1",
-        Sub {
-            id: "sub1",
-            parent: None,
-        },
-        "f.txt",
-        "sub1 edit\n",
-    );
-
-    let state_path = scene.state_file("a");
-    let sidecar_path = state_path.with_extension("seen.json");
-    assert!(sidecar_path.is_file());
-    fs::write(&state_path, br#"{"format":5,"dir":"#).unwrap();
-
-    let told = scene.agent(
-        &dir,
-        &[
-            "tell", "--key", "k1", "--todo", "--path", "f.txt", "--text", "fix f",
-        ],
-    );
-    assert_eq!(told["ok"], true, "{told}");
-    let st = scene.agent_status("a");
-    assert_eq!(st["recovered"], true, "{st}");
-    assert!(st["held"][0]["owner"].is_null());
-    assert!(!sidecar_path.exists());
-
-    // Standalone subagent (session.id == None) todo transfers to MAIN on switch_session.
-    let scene2 = Scene::new("s19-switch-sub", &["a"]);
-    scene2.sub_edit(
-        "a",
-        "s-ext",
-        Sub {
-            id: "sub-orphan",
-            parent: None,
-        },
-        "f.txt",
-        "standalone edit\n",
-    );
-    scene2.agent(
-        &scene2.dir("a"),
-        &[
-            "tell",
-            "--key",
-            "k-sub",
-            "--todo",
-            "--path",
-            "f.txt",
-            "--text",
-            "must reach s2",
-        ],
-    );
-    assert_eq!(scene2.agent_status("a")["held"][0]["owner"], "sub-orphan");
-    scene2.session_start("a", "s2");
-    assert_eq!(scene2.agent_status("a")["held"][0]["owner"], "");
-}
-
-#[test]
-fn s20_sidecar_load_propagates_io_error_and_recovers_corrupt_json() {
-    let scene = Scene::new("s20-corrupt-sidecar", &["a"]);
-    scene.session_start("a", "s1");
-    scene.edit("a", "s1", "f.txt", "v1\n");
-    let sidecar = scene.state_file("a").with_extension("seen.json");
-    fs::write(&sidecar, b"{broken json").unwrap();
-    scene.read("a", "s1");
-    assert_eq!(scene.agent_status("a")["recovered"], true);
-
-    let scene2 = Scene::new("s20-eisdir-sidecar", &["a"]);
-    scene2.session_start("a", "s1");
-    scene2.edit("a", "s1", "f.txt", "v1\n");
-    let sidecar2 = scene2.state_file("a").with_extension("seen.json");
-    fs::remove_file(&sidecar2).unwrap();
-    fs::create_dir_all(&sidecar2).unwrap();
-
-    let dir_a = scene2.git(&scene2.dir("a"), &["rev-parse", "--show-toplevel"]);
-    assert!(aigit_agent::core::state::lock(&scene2.data(), &dir_a).is_err());
-    let told = scene2.agent(
-        &scene2.dir("a"),
-        &[
-            "tell", "--key", "k", "--todo", "--path", "f.txt", "--text", "hi",
-        ],
-    );
-    assert_eq!(
-        told["ok"], false,
-        "tell must fail loudly on sidecar IO error: {told}"
-    );
-    assert!(sidecar2.is_dir());
-}
-
-#[test]
-fn l10_single_file_read_does_not_rewrite_sidecar_and_save_clears_dirty() {
-    let scene = Scene::new("l10-single-lru", &["a"]);
-    scene.session_start("a", "s1");
-    scene.read_file("a", "s1", "f.txt");
-
-    let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
-    let mut locked = aigit_agent::core::state::lock(&scene.data(), &dir_a).unwrap();
-    assert!(!locked.state.session.seen_dirty);
-    let head = locked.state.repo.head.clone().unwrap();
-    locked.state.note_seen("", &head, &["f.txt".to_string()]);
-    assert!(!locked.state.session.seen_dirty);
-    locked.state.note_seen("", &head, &["g.txt".to_string()]);
-    assert!(locked.state.session.seen_dirty);
-    locked.save(false).unwrap();
-    assert!(!locked.state.session.seen_dirty);
-}
-
-#[test]
-fn standalone_subagent_readlog_tracks_agent_identity_and_resets_across_agents() {
-    let scene = Scene::new("readlog-subagent-id", &["a"]);
-    let a = scene.dir("a");
-
-    let read_as = |sub_id: &str, file: &str| {
-        let mut ev = common::post_tool(&a, "s-root", "Read", json!({"file_path": a.join(file)}));
-        ev["agent_id"] = json!(sub_id);
-        ev["tool_response"] = json!({"ok": true});
-        scene.hook(&ev);
-    };
-
-    read_as("sub-a", "f.txt");
-    assert_eq!(scene.agent_status("a")["read"], json!(["f.txt"]));
-
-    // Different standalone subagent in the same worktree starts a fresh looklog.
-    read_as("sub-b", "g.txt");
-    assert_eq!(
-        scene.agent_status("a")["read"],
-        json!(["g.txt"]),
-        "switching standalone subagent must reset readlog"
-    );
-
-    // Mid-session main-agent attach retags the existing subagent readlog cleanly.
-    let ev_main = common::post_tool(&a, "s-main", "Bash", json!({"command": "true"}));
-    scene.hook(&ev_main);
-    assert_eq!(
-        scene.agent_status("a")["read"],
-        json!(["g.txt"]),
-        "is_attach must preserve reads after retagging from agent:sub-b to s-main"
-    );
-}
-
-#[test]
-fn wrong_format_counts_as_corrupt_has_since_and_clears_for_inactive_worktrees_on_next_hook() {
-    let scene = Scene::new("corrupt-wrong-fmt-clear", &["a", "b"]);
-    scene.session_start("a", "sa");
-    scene.session_start("b", "sb");
-
-    // Corrupt inactive live worktree `b` with an old format (format 3, like /srv/aigit).
-    let state_b = scene.state_file("b");
-    let dir_b = scene.git(&scene.dir("b"), &["rev-parse", "--show-toplevel"]);
-    fs::write(&state_b, format!(r#"{{"format":3,"dir":"{dir_b}"}}"#)).unwrap();
-
-    let st = scene.agent(&scene.repo, &["status", "--json"]);
-    let corrupt_alarm = st["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["kind"] == "corrupt_state")
-        .cloned()
-        .expect("wrong-format file must raise corrupt_state alarm");
-    assert!(
-        corrupt_alarm["since"].as_u64().is_some_and(|t| t > 0),
-        "corrupt_state alarm must include non-zero since: {corrupt_alarm}"
-    );
-    assert!(
-        status_text(&scene).contains("警报：1 个状态文件损坏"),
-        "status text must display corrupt_state alarm"
-    );
-
-    // Next SessionStart hook in active worktree `a` must clean up `b`'s corrupt file
-    // so `corrupt_state` actually clears instead of lingering forever.
-    scene.session_start("a", "sa2");
-    let st_after = scene.agent(&scene.repo, &["status", "--json"]);
-    assert!(
-        !st_after["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state"),
-        "corrupt_state must clear after next hook: {st_after}"
-    );
-
-    // Also verify `on-event` clears a corrupt file in an inactive worktree.
-    fs::write(&state_b, b"{broken").unwrap();
-    let st_bad = scene.agent(&scene.repo, &["status", "--json"]);
-    assert!(
-        st_bad["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state")
-    );
-    run_on_event(
-        &scene,
-        &format!(
-            "{}\n",
-            json!({"seq": 1, "kind": "main_advanced", "to": "abc"})
-        ),
-    );
-    let st_after_ev = scene.agent(&scene.repo, &["status", "--json"]);
-    assert!(
-        !st_after_ev["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state"),
-        "on-event must clear corrupt_state for inactive worktrees: {st_after_ev}"
-    );
+    assert_eq!(state_files.len(), 1, "{state_files:?}");
 }

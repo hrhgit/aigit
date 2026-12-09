@@ -2,14 +2,14 @@
 //!
 //! 依赖的公开纯计算函数：
 //! - `aigit_agent::core::state::DirState`（`behind`、`awaits`、`confirm`、`checking`）
-//! - `aigit_agent::core::word::{TELL, Word}`
+//! - `aigit_agent::core::note::{Note, TELL}`
 //! - `aigit_agent::hosts::all`
 
 mod common;
 
+use aigit_agent::core::note::{Note, TELL};
 use aigit_agent::core::premise::Wait;
 use aigit_agent::core::state::DirState;
-use aigit_agent::core::word::{TELL, Word};
 use aigit_agent::hosts;
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ proptest! {
         let mut s = DirState::fresh("/w");
         s.repo.version_tree = Some("t0".into());
         s.repo.main = Some("m0".into());
-        let mut w = Word::new(TELL, "k", true, vec!["f.txt".into()], "fix".into());
+        let mut w = Note::new(TELL, "k", true, vec!["f.txt".into()], "fix".into());
         w.since = 1000;
         if track_version {
             let p = w.premise_mut();
@@ -85,7 +85,7 @@ proptest! {
         if track_main {
             w.premise_mut().main = Some("m0".into());
         }
-        s.inbox.words.push(w);
+        s.inbox.notes.push(w);
 
         let wait = Wait {
             confirm: 10,
@@ -95,37 +95,37 @@ proptest! {
         for op in ops {
             match op {
                 PremiseOp::NewCommitSameTree(commit) => {
-                    let before = s.behind(&s.inbox.words[0]);
-                    if s.inbox.words[0].version().is_some() {
-                        s.inbox.words[0].premise_mut().version = Some(commit);
+                    let before = s.behind(&s.inbox.notes[0]);
+                    if s.inbox.notes[0].version().is_some() {
+                        s.inbox.notes[0].premise_mut().version = Some(commit);
                     }
-                    prop_assert_eq!(s.behind(&s.inbox.words[0]), before);
+                    prop_assert_eq!(s.behind(&s.inbox.notes[0]), before);
                 }
                 PremiseOp::NewCommitNewTree(_commit, tree) => {
                     s.repo.version_tree = Some(tree.clone());
-                    if track_version && s.inbox.words[0].version_tree() != Some(tree.as_str()) {
-                        prop_assert!(s.behind(&s.inbox.words[0]));
-                        prop_assert!(s.awaits(&s.inbox.words[0]));
+                    if track_version && s.inbox.notes[0].version_tree() != Some(tree.as_str()) {
+                        prop_assert!(s.behind(&s.inbox.notes[0]));
+                        prop_assert!(s.awaits(&s.inbox.notes[0]));
                     }
                 }
                 PremiseOp::AdvanceMain(main) => {
                     s.repo.main = Some(main.clone());
-                    if track_main && s.inbox.words[0].main() != Some(main.as_str()) {
-                        prop_assert!(s.behind(&s.inbox.words[0]));
-                        prop_assert!(s.awaits(&s.inbox.words[0]));
+                    if track_main && s.inbox.notes[0].main() != Some(main.as_str()) {
+                        prop_assert!(s.behind(&s.inbox.notes[0]));
+                        prop_assert!(s.awaits(&s.inbox.notes[0]));
                     }
                 }
                 PremiseOp::MarkChecking(delta) => {
                     clock += delta;
                     prop_assert_eq!(s.checking(TELL, "k", clock), Some(true));
-                    prop_assert!(s.awaits(&s.inbox.words[0]));
+                    prop_assert!(s.awaits(&s.inbox.notes[0]));
                 }
                 PremiseOp::Confirm { version, main } => {
                     prop_assert_eq!(s.confirm(TELL, "k", version, main), Some(true));
-                    prop_assert_eq!(s.inbox.words[0].checking(), None);
-                    if !s.behind(&s.inbox.words[0]) {
-                        prop_assert!(!s.is_unconfirmed(&s.inbox.words[0], wait, clock));
-                        prop_assert!(!s.awaits(&s.inbox.words[0]));
+                    prop_assert_eq!(s.inbox.notes[0].checking(), None);
+                    if !s.behind(&s.inbox.notes[0]) {
+                        prop_assert!(!s.is_unconfirmed(&s.inbox.notes[0], wait, clock));
+                        prop_assert!(!s.awaits(&s.inbox.notes[0]));
                     }
                 }
                 PremiseOp::Tick(delta) => {
@@ -138,10 +138,10 @@ proptest! {
         let cur_tree = s.repo.version_tree.clone().map(|t| ("final".to_string(), t));
         let cur_main = s.repo.main.clone();
         s.confirm(TELL, "k", cur_tree, cur_main);
-        prop_assert!(!s.behind(&s.inbox.words[0]));
-        prop_assert_eq!(s.inbox.words[0].checking(), None);
-        prop_assert!(!s.is_unconfirmed(&s.inbox.words[0], wait, clock));
-        prop_assert!(!s.awaits(&s.inbox.words[0]));
+        prop_assert!(!s.behind(&s.inbox.notes[0]));
+        prop_assert_eq!(s.inbox.notes[0].checking(), None);
+        prop_assert!(!s.is_unconfirmed(&s.inbox.notes[0], wait, clock));
+        prop_assert!(!s.awaits(&s.inbox.notes[0]));
     }
 
     // B29：四家宿主适配器面对任意畸形/缺字段 JSON 不得 panic（来源：6ae904f、7756ee7）。

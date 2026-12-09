@@ -1,74 +1,29 @@
 //! End-to-end JS plugin bridge tests for dsh subagent lineage and subagent end flows.
+mod common;
 
 use aigit_agent::contract::{HookEvent, Moment, Subagent, SubagentMoment};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-struct TempSandbox {
-    root: PathBuf,
-}
-
-impl TempSandbox {
-    fn new(label: &str) -> Self {
-        let base = if let Some(dir) = std::env::var_os("TMPDIR") {
-            PathBuf::from(dir)
-        } else if Path::new("/dev/shm/aigit-agent-ws").is_dir() {
-            PathBuf::from("/dev/shm/aigit-agent-ws/tmp-dsh")
-        } else {
-            std::env::temp_dir()
-        };
-        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let root = base.join(format!(
-            "aigit-dsh-sub-test-{}-{}-{id}",
-            std::process::id(),
-            label
-        ));
-        fs::create_dir_all(&root).expect("create temp sandbox");
-        Self { root }
+fn apply_isolated_env(root: &Path, cmd: &mut Command) {
+    let home = root.join("home");
+    let dsh_home = root.join("dsh-home");
+    let tmp = root.join("tmp");
+    for dir in [&home, &dsh_home, &tmp] {
+        fs::create_dir_all(dir).expect("create isolated env subdir");
     }
-
-    fn apply_isolated_env(&self, cmd: &mut Command) {
-        let home = self.root.join("home");
-        let dsh_home = self.root.join("dsh-home");
-        let tmp = self.root.join("tmp");
-        for dir in [&home, &dsh_home, &tmp] {
-            fs::create_dir_all(dir).expect("create isolated env subdir");
-        }
-        cmd.env("HOME", &home)
-            .env("DSH_HOME", &dsh_home)
-            .env("TMPDIR", &tmp);
-    }
-}
-
-impl Drop for TempSandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
+    cmd.env("HOME", &home)
+        .env("DSH_HOME", &dsh_home)
+        .env("TMPDIR", &tmp);
 }
 
 fn package_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("hosts/dsh")
 }
 
-#[test]
-fn e2e_dsh_js_bridge_subagent_lineage_and_end_flows() {
-    let sandbox = TempSandbox::new("e2e-node-subagent");
-    let log_path = sandbox.root.join("subagent-bridge-events.jsonl");
-    let root_dir = sandbox.root.join("root-worktree");
-    let child_dir = sandbox.root.join("child-worktree");
-    fs::create_dir_all(&root_dir).unwrap();
-    fs::create_dir_all(&child_dir).unwrap();
-
-    let exe = env!("CARGO_BIN_EXE_aigit-agent");
-    let plugin_module = package_dir().join("lib/index.js");
-    let script_path = sandbox.root.join("drive-subagent.mjs");
-
-    let script = r#"
+const SUBAGENT_BRIDGE_SCRIPT: &str = r#"
 import assert from 'node:assert/strict'
 import { pathToFileURL } from 'node:url'
 
@@ -169,7 +124,7 @@ assert.equal(postRes.additionalContexts.length, 1)
 assert.equal(postRes.additionalContexts[0].content[0].text, '给子 agent 的提示')
 assert.deepEqual(rootInjected, [])
 
-// 2. Depth-1 subagent agent/turn-stopping -> Continue steers child (not root), then settles
+// 2. Depth-1 subagent agent/turn-stopping -> Continue steers child (not root), then finishes
 process.env.AIGIT_AGENT_REPLY = JSON.stringify({ kind: 'continue', reason: '子 agent 再补改一轮' })
 await handlers.get('agent/turn-stopping')({ agent: childD1Agent, turn: 1 })
 assert.deepEqual(childD1Steered, ['子 agent 再补改一轮'])
@@ -224,10 +179,23 @@ await rootSubagentListeners.get('subagent/end')({
 })
 assert.deepEqual(rootSteered, [])
 "#;
-    fs::write(&script_path, script).unwrap();
+
+#[test]
+fn e2e_dsh_js_bridge_subagent_lineage_and_end_flows() {
+    let sandbox = common::TempDirGuard::new("aigit-dsh-sub-test-e2e-node-subagent");
+    let log_path = sandbox.path().join("subagent-bridge-events.jsonl");
+    let root_dir = sandbox.path().join("root-workdir");
+    let child_dir = sandbox.path().join("child-workdir");
+    fs::create_dir_all(&root_dir).unwrap();
+    fs::create_dir_all(&child_dir).unwrap();
+
+    let exe = env!("CARGO_BIN_EXE_aigit-agent");
+    let plugin_module = package_dir().join("lib/index.js");
+    let script_path = sandbox.path().join("drive-subagent.mjs");
+    fs::write(&script_path, SUBAGENT_BRIDGE_SCRIPT).unwrap();
 
     let mut cmd = Command::new("node");
-    sandbox.apply_isolated_env(&mut cmd);
+    apply_isolated_env(sandbox.path(), &mut cmd);
     let out = cmd
         .arg(&script_path)
         .arg(&plugin_module)
@@ -266,13 +234,18 @@ assert.deepEqual(rootSteered, [])
         ]
     );
 
+    assert_root_and_depth1_events(&events, &child_dir);
+    assert_depth2_and_external_events(&events);
+}
+
+fn assert_root_and_depth1_events(events: &[HookEvent], child_dir: &Path) {
     // Root agent carries no subagent field.
     assert_eq!(events[0].subagent, None);
     assert!(events[0].raw.get("subagent").is_none());
 
     // Depth-1 child tool events carry parent_is_root=true without parent, and child's own cwd.
     for idx in [1, 2] {
-        assert_eq!(events[idx].cwd.as_deref(), Some(child_dir.as_path()));
+        assert_eq!(events[idx].cwd.as_deref(), Some(child_dir));
         assert_eq!(
             events[idx].subagent,
             Some(Subagent {
@@ -307,7 +280,9 @@ assert.deepEqual(rootSteered, [])
     assert!(events[4].is_subagent_end());
     assert!(events[4].turn_end.as_ref().unwrap().can_continue);
     assert!(events[4].turn_end.as_ref().unwrap().continued);
+}
 
+fn assert_depth2_and_external_events(events: &[HookEvent]) {
     // Depth-2 child tool & abnormal turn/end carry parent="session-child-d1", no parent_is_root.
     assert_eq!(
         events[5].subagent,
@@ -334,7 +309,10 @@ assert.deepEqual(rootSteered, [])
         })
     );
     assert!(!events[6].turn_end.as_ref().unwrap().can_continue);
-    assert_eq!(events[6].turn_end.as_ref().unwrap().settled(), Some(false));
+    assert_eq!(
+        events[6].turn_end.as_ref().unwrap().disposition(),
+        aigit_agent::contract::TurnDisposition::Failed
+    );
 
     // Unknown-parent child carries neither parent nor parent_is_root.
     assert_eq!(

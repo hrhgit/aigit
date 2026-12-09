@@ -50,29 +50,7 @@ fn run_agent_status(
 }
 
 fn git_commands(trace_dir: &Path) -> Vec<String> {
-    let mut gits = Vec::new();
-    for entry in fs::read_dir(trace_dir).unwrap().flatten() {
-        for line in fs::read_to_string(entry.path()).unwrap_or_default().lines() {
-            let Ok(event) = serde_json::from_str::<Value>(line) else {
-                continue;
-            };
-            if event["event"] != "start" {
-                continue;
-            }
-            let Some(argv) = event["argv"].as_array() else {
-                continue;
-            };
-            let mut words = argv.iter().skip(1).filter_map(Value::as_str);
-            while let Some(word) = words.next() {
-                if word == "-C" || word == "-c" {
-                    words.next();
-                } else if !word.starts_with('-') {
-                    gits.push(word.to_string());
-                    break;
-                }
-            }
-        }
-    }
+    let mut gits = common::collect_git_trace(trace_dir);
     gits.sort();
     gits
 }

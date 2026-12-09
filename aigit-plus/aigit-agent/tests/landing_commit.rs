@@ -4,8 +4,9 @@
 
 mod common;
 
-use common::{Scene, base, post_tool, wait_for};
-use serde_json::{Value, json};
+use common::wake::agy_hook;
+use common::{Scene, base, main_subject, post_tool, wait_caught_up};
+use serde_json::json;
 use std::fs;
 
 fn newest(scene: &Scene) -> Option<(String, String)> {
@@ -15,34 +16,6 @@ fn newest(scene: &Scene) -> Option<(String, String)> {
             e["state"].as_str().unwrap_or("").to_string(),
         )
     })
-}
-
-fn main_subject(scene: &Scene) -> String {
-    scene.git(
-        &scene.repo,
-        &["log", "-1", "--format=%s", "refs/aigit/main"],
-    )
-}
-
-fn agy_hook(scene: &Scene, event: &str, payload: &Value) -> Value {
-    let out = scene.host_hook("agy", event, payload);
-    assert!(out.status.success(), "agy {event} failed: {out:?}");
-    let text = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(text.trim()).unwrap_or(Value::Null)
-}
-
-/// Wait until `dir` has finished catching up to current `refs/aigit/main`
-/// (`base == main` and no in-progress merge).
-fn wait_caught_up(scene: &Scene, dir_name: &str, file: &str, expected: &str) {
-    let dir = scene.dir(dir_name);
-    let main = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
-    wait_for("main came into workdir", || {
-        if fs::read_to_string(dir.join(file)).ok().as_deref() != Some(expected) {
-            return false;
-        }
-        let st = scene.aigit(&dir, &["status", "--no-plugins"]);
-        st["base"].as_str() == Some(main.as_str()) && st["merging"].is_null()
-    });
 }
 
 #[test]
@@ -159,6 +132,33 @@ fn first_after_tool_commit_lands_without_prior_session_start() {
     assert_eq!(main_subject(&scene), "first tool commit");
 }
 
+fn agy_run_cmd(scene: &Scene, conv: &str, cwd: &std::path::Path, id: &str, cmd: &str) {
+    agy_hook(
+        scene,
+        "PreToolUse",
+        &json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": cwd,
+            "toolCall": {"id": id, "name": "run_command", "args": {"CommandLine": cmd}},
+        }),
+    );
+    agy_hook(
+        scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": cwd,
+            "toolCall": {"id": id, "name": "run_command", "args": {"CommandLine": cmd}},
+            "result": "Command exited with code 0.\nCommand output:\nok\n",
+            "error": "",
+        }),
+    );
+}
+
 #[test]
 fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
     let scene = Scene::new("wave4-97-103", &["a"]);
@@ -182,32 +182,6 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
             }),
         );
     };
-    let run_cmd = |id: &str, cmd: &str| {
-        agy_hook(
-            &scene,
-            "PreToolUse",
-            &json!({
-                "hookEventName": "PreToolUse",
-                "conversationId": "wave4-replay",
-                "rootConversationId": "wave4-replay",
-                "cwd": a,
-                "toolCall": {"id": id, "name": "run_command", "args": {"CommandLine": cmd}},
-            }),
-        );
-        agy_hook(
-            &scene,
-            "PostToolUse",
-            &json!({
-                "hookEventName": "PostToolUse",
-                "conversationId": "wave4-replay",
-                "rootConversationId": "wave4-replay",
-                "cwd": a,
-                "toolCall": {"id": id, "name": "run_command", "args": {"CommandLine": cmd}},
-                "result": "Command exited with code 0.\nCommand output:\nok\n",
-                "error": "",
-            }),
-        );
-    };
 
     pre_inv(1);
     let p = scene.write("a", "src/lib.rs", "pub fn x() { /* UNFORMATTED */ 97; }\n");
@@ -226,18 +200,22 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
     );
 
     pre_inv(2);
-    run_cmd("c2", "cargo check -p demo");
+    agy_run_cmd(&scene, "wave4-replay", &a, "c2", "cargo check -p demo");
     assert!(scene.queue().is_empty());
 
     pre_inv(3);
     scene.write("a", "src/lib.rs", "pub fn x() {\n    97;\n}\n");
-    run_cmd(
+    agy_run_cmd(
+        &scene,
+        "wave4-replay",
+        &a,
         "c3",
         "cargo fmt -p demo && cargo clippy && cargo test -p demo",
     );
     assert!(scene.queue().is_empty());
 
     pre_inv(4);
+    let commit_cmd = "git add src/lib.rs && git commit -m 'feat: 真实提交说明（#97/#103）'";
     agy_hook(
         &scene,
         "PreToolUse",
@@ -246,7 +224,7 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
             "conversationId": "wave4-replay",
             "rootConversationId": "wave4-replay",
             "cwd": a,
-            "toolCall": {"id": "c4", "name": "run_command", "args": {"CommandLine": "git add src/lib.rs && git commit -m 'feat: 真实提交说明（#97/#103）'"}},
+            "toolCall": {"id": "c4", "name": "run_command", "args": {"CommandLine": commit_cmd}},
         }),
     );
     scene.git(&a, &["add", "src/lib.rs"]);
@@ -259,7 +237,7 @@ fn wave4_replay_preserves_commit_and_avoids_pre_fmt_rejection() {
             "conversationId": "wave4-replay",
             "rootConversationId": "wave4-replay",
             "cwd": a,
-            "toolCall": {"id": "c4", "name": "run_command", "args": {"CommandLine": "git add src/lib.rs && git commit -m 'feat: 真实提交说明（#97/#103）'"}},
+            "toolCall": {"id": "c4", "name": "run_command", "args": {"CommandLine": commit_cmd}},
             "result": "Command exited with code 0.\nCommand output:\nok\n",
             "error": "",
         }),

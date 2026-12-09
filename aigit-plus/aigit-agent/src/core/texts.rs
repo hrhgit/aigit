@@ -4,7 +4,7 @@
 //! templates; anything quoted from elsewhere goes into a note marked as
 //! quoted material.
 
-use super::word::Word;
+use super::note::Note;
 use std::collections::BTreeMap;
 
 /// The most files named in one sentence.
@@ -194,8 +194,8 @@ pub const MAYBE_STALE_CHECKING: &str =
 
 /// What to add to a word said after waiting in vain for its teller: the
 /// check it never finished, else which premise(s) moved on.
-pub fn maybe_stale(word: &Word, behind_files: bool, behind_main: bool) -> &'static str {
-    if word.checking().is_some() {
+pub fn maybe_stale(note: &Note, behind_files: bool, behind_main: bool) -> &'static str {
+    if note.checking().is_some() {
         MAYBE_STALE_CHECKING
     } else if behind_files && behind_main {
         MAYBE_STALE_BOTH
@@ -203,9 +203,9 @@ pub fn maybe_stale(word: &Word, behind_files: bool, behind_main: bool) -> &'stat
         MAYBE_STALE
     } else if behind_main {
         MAYBE_STALE_MAIN
-    } else if word.version().is_some() && word.main().is_some() {
+    } else if note.version().is_some() && note.main().is_some() {
         MAYBE_STALE_BOTH
-    } else if word.version().is_some() {
+    } else if note.version().is_some() {
         MAYBE_STALE
     } else {
         MAYBE_STALE_MAIN

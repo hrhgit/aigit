@@ -9,13 +9,13 @@ use super::alarms;
 use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
-use super::look::LandingView;
+use super::note::CORE;
 use super::outcome;
 use super::place::{self, Place};
 use super::run::now;
+use super::snapshot::LandingView;
 use super::state::{self, DirState, ReadResult};
 use super::tell::failure;
-use super::word::CORE;
 use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
@@ -102,7 +102,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         });
     }
     let mut all_alarms = Vec::new();
-    let mut all_held = Vec::new();
+    let mut all_undelivered = Vec::new();
     for i in order {
         let dir = &dirs[i];
         let dir_path = dir["dir"].clone();
@@ -113,8 +113,8 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             }
             all_alarms.push(item);
         }
-        for h in dir["held"].as_array().into_iter().flatten() {
-            all_held.push(h.clone());
+        for item in dir["held"].as_array().into_iter().flatten() {
+            all_undelivered.push(item.clone());
         }
     }
     if corrupt > 0 {
@@ -124,7 +124,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             "since": corrupt_since.unwrap_or_else(now),
         }));
     }
-    json!({"ok": true, "installed": installed, "dirs": dirs, "alarms": all_alarms, "held": all_held})
+    json!({"ok": true, "installed": installed, "dirs": dirs, "alarms": all_alarms, "held": all_undelivered})
 }
 
 fn is_installed(place: &Place) -> Result<bool, String> {
@@ -173,7 +173,7 @@ fn fetch_kernel_views(
         let t = now();
         let needs_check = states.iter().any(|s| {
             if s.inbox
-                .words
+                .notes
                 .iter()
                 .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key))
             {
@@ -190,7 +190,7 @@ fn fetch_kernel_views(
             }
             let has_caught_up = s
                 .inbox
-                .words
+                .notes
                 .iter()
                 .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
             has_caught_up
@@ -205,34 +205,34 @@ fn fetch_kernel_views(
         .map(|resp| LandingView::from_dirs_status(&resp).0)
 }
 
-/// Words not finished yet, the core's and other plugins', with whose they are
+/// Undelivered notes, the core's and other plugins', with whose they are
 /// (`owner`: `null` nobody's yet, `""` the main agent, else a subagent).
-/// `reason` is `unconfirmed` while words wait for their teller (told for
+/// `reason` is `unconfirmed` while notes wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
-/// else `waiting`.
-fn held(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) -> Vec<Value> {
-    if !s.inbox.words.iter().any(|w| !w.finished()) {
+/// else `waiting`. Emitted under the fixed JSON key `"held"`.
+fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) -> Vec<Value> {
+    if !s.inbox.notes.iter().any(|w| !w.finished()) {
         return Vec::new();
     }
     let has_caught_up = s
         .inbox
-        .words
+        .notes
         .iter()
         .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
     let dormant_caught_up = has_caught_up
         && (s.session.ended.is_some()
             || s.is_idle_without_work(view, t, || Config::load_for(place).alarm_after));
-    let wait = if s.inbox.words.iter().any(|w| s.awaits(w)) {
+    let wait = if s.inbox.notes.iter().any(|w| s.awaits(w)) {
         Config::load_for(place).wait
     } else {
         Default::default()
     };
     s.inbox
-        .words
+        .notes
         .iter()
         .filter(|w| {
             !w.finished()
-                && !outcome::is_stale_landing_word(w, view)
+                && !outcome::is_stale_landing_note(w, view)
                 && !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
         })
         .map(|w| {
@@ -266,7 +266,7 @@ fn dir_json(
     print: Option<&Footprint>,
 ) -> Value {
     let t = now();
-    let held = held(place, s, view, t);
+    let undelivered_list = undelivered(place, s, view, t);
     let alarms: Vec<Value> = alarms::compute(s, view, t, || Config::load_for(place).alarm_after)
         .into_iter()
         .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
@@ -302,7 +302,7 @@ fn dir_json(
         "last_hook": s.session.last_hook,
         "idle": s.session.idle.since(),
         "woken": woken,
-        "held": held,
+        "held": undelivered_list,
         "alarms": alarms,
         "blocked": s.repo.blocked,
         "main_conflict": conflict,

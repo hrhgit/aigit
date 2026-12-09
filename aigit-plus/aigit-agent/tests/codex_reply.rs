@@ -6,103 +6,61 @@ use aigit_agent::hosts::codex::Codex;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+fn event_for(moment: Moment) -> HookEvent {
+    let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
+        outcome: TurnOutcome::Normal,
+        background: Some(false),
+        can_continue: true,
+        continued: false,
+    });
+    HookEvent {
+        host: "codex".into(),
+        moment,
+        hook_name: String::new(),
+        session: Some("thr_render".into()),
+        subagent: None,
+        cwd: Some(PathBuf::from("/work/repo")),
+        tool: None,
+        turn_end,
+        raw: json!({}),
+    }
+}
+
 #[test]
-fn can_reply_and_render_cover_all_moments_and_replies() {
+fn render_supported_moments_and_replies() {
     let host = Codex;
-    let event_for = |moment: Moment| {
-        let turn_end = (moment == Moment::TurnEnd).then_some(TurnEnd {
-            outcome: TurnOutcome::Normal,
-            background: Some(false),
-            can_continue: true,
-            continued: false,
-        });
-        HookEvent {
-            host: "codex".into(),
-            moment,
-            hook_name: String::new(),
-            session: Some("thr_render".into()),
-            subagent: None,
-            cwd: Some(PathBuf::from("/work/repo")),
-            tool: None,
-            turn_end,
-            raw: json!({}),
-        }
-    };
+    for (moment, event_name, text) in [
+        (Moment::SessionStart, "SessionStart", "请按步骤提交"),
+        (Moment::TurnStart, "UserPromptSubmit", "主干已更新"),
+        (
+            Moment::BeforeTool,
+            "PreToolUse",
+            "另一个改动也在改 src/lib.rs",
+        ),
+        (
+            Moment::AfterTool,
+            "PostToolUse",
+            "主干刚并进目录，src/a.rs 已更新",
+        ),
+    ] {
+        let ev = event_for(moment);
+        let reply = Reply::Context { text: text.into() };
+        assert!(host.can_reply(&ev, &reply));
+        let out = host.render(&ev, &reply);
+        assert_eq!(out.code, 0);
+        assert!(out.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_str::<Value>(&out.stdout).unwrap(),
+            json!({
+                "hookSpecificOutput": {
+                    "hookEventName": event_name,
+                    "additionalContext": text
+                }
+            })
+        );
+    }
 
-    // 1. SessionStart -> Context（按 Codex Hooks 文档与旧版 adapters/spec.rs）
-    let ev = event_for(Moment::SessionStart);
-    let reply = Reply::Context {
-        text: "请按步骤提交".into(),
-    };
-    assert!(host.can_reply(&ev, &reply));
-    let out = host.render(&ev, &reply);
-    assert_eq!(out.code, 0);
-    assert!(out.stderr.is_empty());
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.stdout).unwrap(),
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "SessionStart",
-                "additionalContext": "请按步骤提交"
-            }
-        })
-    );
-
-    // 2. TurnStart (UserPromptSubmit) -> Context
-    let ev = event_for(Moment::TurnStart);
-    let reply = Reply::Context {
-        text: "主干已更新".into(),
-    };
-    assert!(host.can_reply(&ev, &reply));
-    let out = host.render(&ev, &reply);
-    assert_eq!(out.code, 0);
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.stdout).unwrap(),
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "additionalContext": "主干已更新"
-            }
-        })
-    );
-
-    // 3. BeforeTool (PreToolUse) -> Context
-    let ev = event_for(Moment::BeforeTool);
-    let pre_ctx = Reply::Context {
-        text: "另一个改动也在改 src/lib.rs".into(),
-    };
-    assert!(host.can_reply(&ev, &pre_ctx));
-    let out = host.render(&ev, &pre_ctx);
-    assert_eq!(out.code, 0);
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.stdout).unwrap(),
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "additionalContext": "另一个改动也在改 src/lib.rs"
-            }
-        })
-    );
-
-    // 4. AfterTool (PostToolUse) -> Context
-    let ev = event_for(Moment::AfterTool);
-    let post_ctx = Reply::Context {
-        text: "主干刚并进目录，src/a.rs 已更新".into(),
-    };
-    assert!(host.can_reply(&ev, &post_ctx));
-    let out = host.render(&ev, &post_ctx);
-    assert_eq!(out.code, 0);
-    assert_eq!(
-        serde_json::from_str::<Value>(&out.stdout).unwrap(),
-        json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PostToolUse",
-                "additionalContext": "主干刚并进目录，src/a.rs 已更新"
-            }
-        })
-    );
-
-    // 5. TurnEnd (Stop) -> Continue（按 Codex Stop 文档与旧版 adapters/spec.rs：平铺 decision=block）
+    // TurnEnd (Stop) -> Continue（按 Codex Stop 文档与旧版 adapters/spec.rs：平铺 decision=block）
     let ev = event_for(Moment::TurnEnd);
     let cont = Reply::Continue {
         reason: "落地失败，请先解决冲突".into(),
@@ -118,8 +76,11 @@ fn can_reply_and_render_cover_all_moments_and_replies() {
             "reason": "落地失败，请先解决冲突"
         })
     );
+}
 
-    // 6. 所有不支持的组合、Reply::Nothing、空文本一律静默（Output::quiet()）
+#[test]
+fn unsupported_moments_and_empty_replies_render_quiet() {
+    let host = Codex;
     let all_moments = [
         Moment::SessionStart,
         Moment::SessionEnd,

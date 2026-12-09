@@ -4,9 +4,11 @@
 
 mod common;
 
-use common::Scene;
-use common::wake::{agy_session_start, agy_stop, tell_cmd, wake_token_raw, write_agy_log};
-use serde_json::json;
+use common::wake::{
+    FakeAgy, agy_edit, agy_session_start, agy_stop, tell_cmd, wake_token_raw, write_agy_log,
+};
+use common::{Scene, alarm_kinds, undelivered, wait_for};
+use serde_json::{Value, json};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -202,7 +204,7 @@ fn session_end_during_wake_io_does_not_finish_todo_or_write_woken() {
     );
     assert!(
         todo["waking_until"].is_null(),
-        "waking lease must be cleared: {todo}"
+        "waking lock must be cleared: {todo}"
     );
 }
 
@@ -239,4 +241,94 @@ fn on_event_redelivery_of_seen_batch_skips_rewrite_and_keeps_stirred_clear() {
         stir_seq_before
     );
     assert_eq!(fs::read(&sf).unwrap(), bytes_before);
+}
+
+#[test]
+fn wake_refresh_updates_observed_version_and_head() {
+    let scene = Scene::new("wake-observe", &["a", "b"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    let (_, token) = wake_token_raw(&scene, &scene.repo, &[]);
+    let fake = FakeAgy::start(&token);
+    write_agy_log(&scene, "cli-20261207_120000.log", "sess-obs", fake.port);
+
+    agy_session_start(&scene, "b", "sess-obs");
+    agy_edit(&scene, "b", "sess-obs", "f.txt", "one\ntwo-b\nthree\n");
+    assert_eq!(agy_stop(&scene, "b", "sess-obs", true, false), json!({}));
+    assert!(scene.agent_status("b")["idle"].is_u64());
+
+    scene.write("b", "f.txt", "one\ntwo-b-ext\nthree\n");
+    scene.aigit(&scene.dir("b"), &["publish"]);
+    let expected_ver = scene.version("b");
+
+    scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.aigit(&scene.repo, &["plugin", "run"]);
+    wait_for("b woken by conflict", || fake.count() > 0);
+
+    let raw_state = scene.state("b");
+    assert_eq!(
+        raw_state["repo"]["version"].as_str(),
+        Some(expected_ver.as_str()),
+        "wake refresh must update state.version: {raw_state}"
+    );
+}
+
+#[test]
+fn wake_token_is_stable_has_json_and_600_mode_on_unix() {
+    let scene = Scene::new("wake-token-cmd", &["a"]);
+    let (c1, t1) = wake_token_raw(&scene, &scene.repo, &[]);
+    let (c2, t2) = wake_token_raw(&scene, &scene.dir("a"), &[]);
+    assert_eq!(c1, 0);
+    assert_eq!(c2, 0);
+    assert_eq!(t1, t2, "shared across repo and worktrees");
+    assert_eq!(t1.len(), 64, "32 bytes hex: {t1}");
+    assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let (cj, raw_json) = wake_token_raw(&scene, &scene.repo, &["--json"]);
+    assert_eq!(cj, 0);
+    let parsed: Value = serde_json::from_str(&raw_json).unwrap();
+    assert_eq!(parsed, json!({"ok": true, "token": t1}));
+
+    let (cerr, err_json) = wake_token_raw(&scene, &scene.home, &["--json"]);
+    assert_eq!(cerr, 1);
+    let err: Value = serde_json::from_str(&err_json).unwrap();
+    assert_eq!(err["ok"], false);
+    assert_eq!(err["error"], "not_aigit");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(scene.data().join("agent/wake-token"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "token file must be 0600, got {mode:o}");
+    }
+}
+
+#[test]
+fn unknown_host_idle_todo_does_not_wake_or_record_woken() {
+    let scene = Scene::new("wake-unknown-host", &["a"]);
+    let _ = wake_token_raw(&scene, &scene.repo, &[]);
+    scene.session_start("a", "sc");
+    assert!(scene.stop("a", "sc", Some(0), false).is_null());
+    assert!(scene.agent_status("a")["idle"].is_u64());
+
+    let path = scene.state_file("a");
+    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["session"]["host"] = json!("unknown");
+    fs::write(&path, serde_json::to_vec_pretty(&state).unwrap()).unwrap();
+
+    let (code, told) = tell_cmd(
+        &scene,
+        "a",
+        &["--key", "k", "--todo", "--text", "aigit-test：未知宿主不叫"],
+    );
+    assert_eq!(code, 0, "{told}");
+    let st = scene.agent_status("a");
+    assert!(st["woken"].is_null(), "{st}");
+    assert!(st["idle"].is_u64());
+    assert_eq!(undelivered(&scene, "a").len(), 1);
+    assert!(alarm_kinds(&scene, "a").is_empty());
 }

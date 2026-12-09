@@ -2,13 +2,14 @@
 
 mod common;
 
+use common::wake::tell_cmd;
 use common::{Scene, bin_dir};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -179,27 +180,6 @@ fn dsh_stop(
             wake,
         ),
     )
-}
-
-fn tell_cmd(scene: &Scene, dir: &str, args: &[&str]) -> (i32, Value) {
-    let mut cmd = Command::new(bin_dir().join("aigit"));
-    cmd.arg("-C")
-        .arg(scene.dir(dir))
-        .args(["agent", "tell"])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    scene.env(&mut cmd);
-    let out = cmd.output().expect("run tell");
-    let value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
-        panic!(
-            "tell {args:?}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        )
-    });
-    (out.status.code().unwrap_or(-1), value)
 }
 
 #[test]

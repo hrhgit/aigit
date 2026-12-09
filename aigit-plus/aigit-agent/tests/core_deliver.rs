@@ -5,15 +5,11 @@
 
 mod common;
 
-use common::Scene;
+use common::{Scene, tell as tell_dir, undelivered};
 use serde_json::{Value, json};
 
 fn tell(scene: &Scene, args: &[&str]) -> Value {
-    let mut all = vec!["tell"];
-    all.extend_from_slice(args);
-    let out = scene.agent(&scene.dir("a"), &all);
-    assert_eq!(out["ok"], true, "{out}");
-    out
+    tell_dir(scene, "a", args)
 }
 
 const NOTE: &[&str] = &["--key", "n", "--path", "g.txt", "--text", "aigit-x：注意 g"];
@@ -181,4 +177,55 @@ fn directory_prefix_path_delivers_on_descendant_file_and_one_step_late() {
     );
     let late = Scene::said(&scene.read("a", "s1"));
     assert_eq!(late, "（aigit 转交）aigit-test：晚一步的 src 提醒");
+}
+
+#[test]
+fn first_shell_edit_on_new_change_preserves_step_files() {
+    let scene = Scene::new("shell-first-edit", &["a"]);
+    scene.session_start("a", "s1");
+    tell(
+        &scene,
+        &[
+            "--key",
+            "note-g",
+            "--path",
+            "g.txt",
+            "--text",
+            "aigit-bigfile：注意 g.txt",
+        ],
+    );
+
+    scene.write("a", "g.txt", "changed by shell\n");
+    let said = Scene::said(&scene.bash("a", "s1", "echo 'changed by shell' > g.txt"));
+    assert!(said.contains("注意 g.txt"), "{said:?}");
+    let st = scene.state("a");
+    assert!(st["session"].get("writers").is_none(), "{st}");
+    assert_eq!(st["session"]["last_files"][""], json!(["g.txt"]), "{st}");
+
+    tell(
+        &scene,
+        &[
+            "--key",
+            "owner-g",
+            "--path",
+            "g.txt",
+            "--text",
+            "owner check on g.txt",
+        ],
+    );
+    let held = undelivered(&scene, "a");
+    assert_eq!(
+        held.iter()
+            .find(|h| h["key"] == "owner-g")
+            .and_then(|h| h["owner"].as_str()),
+        Some(""),
+        "{held:?}"
+    );
+
+    let first_version = scene.version("a");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    let queue = scene.queue();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0]["version"], first_version);
+    assert_eq!(scene.on_main("g.txt").unwrap(), "changed by shell\n");
 }

@@ -9,19 +9,19 @@
 //! - With another change not landed yet: a note hung on the files both
 //!   change, only for the side that started later.
 
-use super::look::Look;
+use super::note::{CORE, MAIN, Note};
 use super::run::now;
+use super::snapshot::Snapshot;
 use super::state::{DirState, MainConflict};
-use super::word::{CORE, MAIN, Word};
-use super::words;
+use super::texts;
 use aigit_plugin_kit::center::Client;
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
 
-/// Bring the remembered conflict with main up to date with `look`.
-pub fn track_main(state: &mut DirState, look: &Look) {
-    track_main_paths(state, look.main_conflict.clone());
+/// Bring the remembered conflict with main up to date with `snap`.
+pub fn track_main(state: &mut DirState, snap: &Snapshot) {
+    track_main_paths(state, snap.main_conflict.clone());
 }
 
 /// Bring the remembered conflict with main up to date with `paths` (empty
@@ -35,20 +35,20 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
         state.withdraw(CORE, AGAIN);
         return;
     }
-    let text = words::main_conflict(&paths);
-    let mut first = Word::new(CORE, FIRST, true, paths.clone(), text);
+    let text = texts::main_conflict(&paths);
+    let mut first = Note::new(CORE, FIRST, true, paths.clone(), text);
     // Keep `main-conflict` after delivery so its `blocked` count stays available
     // for dynamically computing the `conflict` alarm until the conflict clears.
     first.keep = true;
     match &mut state.repo.main_conflict {
-        // The same conflict, maybe with fewer files: what is held names the
-        // files as they are now; what was said of them stays said.
+        // The same conflict, maybe with fewer files: undelivered notes name the
+        // files as they are now; what was delivered of them stays delivered.
         Some(known) if paths.iter().all(|p| known.paths.contains(p)) => {
             known.paths = paths;
-            if state.word(CORE, FIRST).is_some() {
+            if state.note(CORE, FIRST).is_some() {
                 state.put(first, true);
             }
-            if state.word(CORE, AGAIN).is_some() {
+            if state.note(CORE, AGAIN).is_some() {
                 again(state);
             }
         }
@@ -66,14 +66,14 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
 }
 
 /// The end of a turn with the conflict still there: ask for the merge, unless
-/// the first word, not said yet and deliverable to this turn's owner (`mine`),
+/// the first note, not delivered yet and deliverable to this turn's owner (`mine`),
 /// asks for it already.
 pub fn at_turn_end(state: &mut DirState, mine: impl Fn(Option<&str>) -> bool) {
     if state.repo.main_conflict.is_none() {
         return;
     }
     let first_waits = state
-        .word(CORE, FIRST)
+        .note(CORE, FIRST)
         .is_some_and(|w| !w.finished() && mine(w.owner.as_deref()));
     if !first_waits {
         again(state);
@@ -85,14 +85,14 @@ fn again(state: &mut DirState) {
     let Some(conflict) = &state.repo.main_conflict else {
         return;
     };
-    let text = words::main_conflict_again(&conflict.paths);
-    let mut word = Word::new(CORE, AGAIN, true, Vec::new(), text);
-    word.owner = Some(MAIN.into());
-    state.put(word, false);
+    let text = texts::main_conflict_again(&conflict.paths);
+    let mut note = Note::new(CORE, AGAIN, true, Vec::new(), text);
+    note.owner = Some(MAIN.into());
+    state.put(note, false);
 }
 
 /// A landing moment while there is a conflict with main: no landing; count
-/// it on the `main-conflict` word (the `conflict` alarm is computed dynamically
+/// it on the `main-conflict` note (the `conflict` alarm is computed dynamically
 /// once `blocked >= 3`). Returns whether landing is blocked.
 pub fn blocked(state: &mut DirState) -> bool {
     let Some(conflict) = state.repo.main_conflict.as_mut() else {
@@ -102,7 +102,7 @@ pub fn blocked(state: &mut DirState) -> bool {
     let count = conflict.count;
     state.repo.blocked += 1;
     if let Some(i) = state.find(CORE, FIRST) {
-        state.inbox.words[i].blocked = state.inbox.words[i].blocked.saturating_add(1).max(count);
+        state.inbox.notes[i].blocked = state.inbox.notes[i].blocked.saturating_add(1).max(count);
     }
     true
 }
@@ -110,34 +110,34 @@ pub fn blocked(state: &mut DirState) -> bool {
 /// The agent changed `files`: for each other change it conflicts with on
 /// one of them, a note on all the files they share, if this change started
 /// later. Notes on conflicts that went away are taken back.
-pub fn peers(state: &mut DirState, aigit: &Client, look: &Look, files: &[String]) {
-    let keep: Vec<String> = look
+pub fn peers(state: &mut DirState, aigit: &Client, snap: &Snapshot, files: &[String]) {
+    let keep: Vec<String> = snap
         .peers
         .iter()
         .map(|p| format!("peer:{}", p.with))
         .collect();
     state
         .inbox
-        .words
+        .notes
         .retain(|w| w.from != CORE || !w.key.starts_with("peer:") || keep.contains(&w.key));
-    let Some(own) = look.change.clone() else {
+    let Some(own) = snap.change.clone() else {
         return;
     };
-    if let Some(seq) = look.change_opened_seq {
+    if let Some(seq) = snap.change_opened_seq {
         cache_opened(state, &own, seq);
     }
-    for peer in &look.peers {
+    for peer in &snap.peers {
         if let Some(seq) = peer.opened_seq {
             cache_opened(state, &peer.with, seq);
         }
     }
     // Batch-resolve any change ids whose `opened_seq` was not already supplied
-    // in `Look` or cached in `state.repo.opened` (0 subprocesses on current kernels).
+    // in `Snapshot` or cached in `state.repo.opened` (0 subprocesses on current kernels).
     let mut need_opened: Vec<&str> = Vec::new();
-    for peer in &look.peers {
+    for peer in &snap.peers {
         let key = format!("peer:{}", peer.with);
-        let held = state.word(CORE, &key).is_some();
-        if !held && peer.paths.iter().any(|p| files.contains(p)) {
+        let existing = state.note(CORE, &key).is_some();
+        if !existing && peer.paths.iter().any(|p| files.contains(p)) {
             if !state.repo.opened.contains_key(&own) && !need_opened.contains(&own.as_str()) {
                 need_opened.push(&own);
             }
@@ -153,19 +153,19 @@ pub fn peers(state: &mut DirState, aigit: &Client, look: &Look, files: &[String]
     {
         eprintln!("aigit-agent: 没能查询改动顺序（{}）：{}", e.code, e.message);
     }
-    for peer in &look.peers {
+    for peer in &snap.peers {
         let key = format!("peer:{}", peer.with);
         let mut paths = peer.paths.clone();
         paths.sort();
-        let held = state.word(CORE, &key).is_some();
-        if !held
+        let existing = state.note(CORE, &key).is_some();
+        if !existing
             && (!paths.iter().any(|p| files.contains(p)) || !started_later(state, &own, &peer.with))
         {
             continue;
         }
-        let mut word = Word::new(CORE, &key, false, paths.clone(), words::peer(&paths));
-        word.keep = true;
-        state.put(word, true);
+        let mut note = Note::new(CORE, &key, false, paths.clone(), texts::peer(&paths));
+        note.keep = true;
+        state.put(note, true);
     }
 }
 

@@ -2,8 +2,21 @@
 
 mod common;
 
-use common::Scene;
+use common::{Scene, bin_dir};
+use serde_json::Value;
+use std::path::Path;
 use std::process::{Command, Stdio};
+
+fn run_aigit(scene: &Scene, cwd: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(bin_dir().join("aigit"));
+    cmd.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    scene.env(&mut cmd);
+    cmd.output().expect("run aigit")
+}
 
 #[test]
 fn help_prints_usage_and_runs_nothing() {
@@ -88,4 +101,56 @@ fn help_prints_usage_and_runs_nothing() {
         &["tell", "--key", "k", "--todo", "--text", "--help", "--json"],
     );
     assert_eq!(out["ok"], true, "{out}");
+}
+
+#[test]
+fn leading_json_and_human_error_contract() {
+    let scene = Scene::new("cli-contract", &["a"]);
+    let a = scene.dir("a");
+
+    for args in [
+        &["--json", "agent", "install"][..],
+        &["--json", "agent", "status"],
+        &["--json", "agent", "wake-token"],
+        &[
+            "--json", "agent", "tell", "--key", "k1", "--todo", "--text", "fix",
+        ],
+        &["--json", "agent", "uninstall"],
+    ] {
+        let out = run_aigit(&scene, &a, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["ok"], true, "{args:?}: {parsed}");
+    }
+
+    for args in [&["agent", "install"][..], &["agent", "uninstall"]] {
+        let out = run_aigit(&scene, &a, args);
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.trim_start().starts_with('{'), "{stdout}");
+        assert!(stdout.contains("aigit-agent"), "{stdout}");
+    }
+
+    for args in [
+        &["agent", "status"][..],
+        &["agent", "wake-token"],
+        &["agent", "status", "--unknown-flag"],
+    ] {
+        let cwd = if args.contains(&"--unknown-flag") {
+            &a
+        } else {
+            &scene.home
+        };
+        let out = run_aigit(&scene, cwd, args);
+        assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
+        assert!(out.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.trim().is_empty() && !stderr.trim_start().starts_with('{'));
+    }
+
+    let bad = run_aigit(&scene, &a, &["--json", "agent", "status", "--bogus"]);
+    assert!(!bad.status.success());
+    let val: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(val["ok"], false);
+    assert_eq!(val["error"], "usage");
 }

@@ -12,7 +12,7 @@ const PROGRAM_HELP: &str = "\
   uninstall   从 aigit.onEvent 和 aigit.status 撤掉登记
   status      查看各目录没送的话、警报、读过和改过的路径
   tell        给工作目录里的 agent 挂话、确认前提或撤回
-  wake-token  打印叫醒闲着会话用的令牌（没有就新建）
+  wake-token  打印叫醒闲着会话用的口令（没有就新建）
   hosts       列出支持的 agent 宿主
   hook        由宿主 hook 调用，从标准输入读事件 JSON
   on-event    由 aigit 调用：标准输入一行一个事件
@@ -47,7 +47,7 @@ pub fn text(command: Option<&str>) -> String {
         Some("status") => {
             "用法：aigit agent status [--json] [--path <路径>]...：每个目录没送的话、警报、读过和改过的路径；--path 只列读过或改过这些路径的目录（旧配置项 aigit-agent.idleSteps 已不用）"
         }
-        Some("wake-token") => "用法：aigit agent wake-token [--json]：打印叫醒用的令牌，没有就新建",
+        Some("wake-token") => "用法：aigit agent wake-token [--json]：打印叫醒用的口令，没有就新建",
         Some("install") => {
             "用法：aigit agent install [--json]：登记到 aigit.onEvent 和 aigit.status"
         }

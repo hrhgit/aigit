@@ -1,4 +1,4 @@
-//! What main brought into the directory, file by file, and where in each
+//! What main caught up into the directory, file by file, and where in each
 //! file: what the agent read before is what the directory held (the newest
 //! version recorded there); main's new content is merged into that as git
 //! would, and only what the merge changed counts. The agent's own work
@@ -28,7 +28,7 @@ pub struct Hunk {
 /// `before`: the version the directory held, `None` when it held main at `start`.
 /// When `merge-tree` or `diff` fails, returns `Err` instead of fabricating a
 /// fallback diff against the directory's own edits.
-pub fn brought_for(
+pub fn caught_up_spots(
     place: &Place,
     start: &str,
     before: Option<&str>,
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn merge_tree_failure_returns_error_instead_of_fallback() {
         let tmp =
-            std::env::temp_dir().join(format!("aigit-agent-brought-err-{}", std::process::id()));
+            std::env::temp_dir().join(format!("aigit-agent-caught-up-err-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         assert!(
@@ -277,7 +277,7 @@ mod tests {
                 .success()
         );
         let place = Place::dummy(tmp.clone());
-        let err = brought_for(
+        let err = caught_up_spots(
             &place,
             "1111111111111111111111111111111111111111",
             Some("2222222222222222222222222222222222222222"),

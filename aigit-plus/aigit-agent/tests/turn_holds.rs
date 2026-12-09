@@ -5,21 +5,8 @@
 
 mod common;
 
-use common::{Scene, Sub, base, post_tool};
+use common::{Scene, Sub, base, hold_keys, kernel_holds as held, post_tool};
 use serde_json::json;
-
-fn held(scene: &Scene, dir: &str) -> bool {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
-}
-
-fn hold_keys(scene: &Scene, dir: &str) -> Vec<String> {
-    scene.aigit(&scene.dir(dir), &["hold", "--list"])["holds"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|h| h["key"].as_str().map(str::to_string))
-        .collect()
-}
 
 /// S-05(1)(2): shared-dir subagent releases its own bg hold on `SubagentStop(bg: false)`
 /// and keeps bg hold on agy `Stop(fullyIdle: false)`.
@@ -216,7 +203,7 @@ fn codex_denied_fg_hold_reclaimed_and_failed_turn_end_drains_subagent_fg() {
     );
 }
 
-/// #02-2: when a subagent holds a confirmed background lease and main stops with
+/// #02-2: when a subagent holds a confirmed background hold and main stops with
 /// `host_bg == None` (Codex / omitted `background_tasks`), main publishes only,
 /// skips landing, and KEEPS the confirmed background hold intact.
 #[test]
@@ -266,7 +253,7 @@ fn main_stop_unknown_bg_with_subagent_confirmed_bg_keeps_hold_and_skips_landing(
 }
 
 /// #02-3: when host explicitly reports `host_bg == Some(false)` even with
-/// `outcome == Unknown` (`settled == None`), ALL holds of the actor and its
+/// `outcome == Unknown` (`Unverified`), ALL holds of the actor and its
 /// descendants (including a leftover subagent bg hold) are released.
 #[test]
 fn host_bg_false_with_unknown_outcome_releases_subtree_holds() {
@@ -285,7 +272,7 @@ fn host_bg_false_with_unknown_outcome_releases_subtree_holds() {
     scene.hook(&sub_bg);
     assert!(held(&scene, "a"));
 
-    // dsh turn-end with unknown stop_reason (outcome = Unknown, settled = None)
+    // dsh turn-end with unknown stop_reason (outcome = Unknown, Unverified)
     // but explicit active_jobs = 0, active_subagents = 0 -> host_bg = Some(false).
     let dsh_stop = json!({
         "hook": "turn-end",
@@ -310,19 +297,11 @@ fn host_bg_false_with_unknown_outcome_releases_subtree_holds() {
     );
 }
 
-/// #02-4: no `host == "dsh"` special case in core! Both `dsh` `subagent/end` and
-/// Claude `SubagentStop` follow the exact same rule:
-/// - `host_bg == None` (`active_jobs: null, active_subagents: null` or omitted) with a
-///   confirmed bg hold keeps the hold, skips landing, and does NOT mark `session_ended`;
-/// - `host_bg == Some(false)` (`active_jobs: 0, active_subagents: 0` or `[]`) releases
-///   holds, lands, and marks `session_ended`.
 #[test]
-fn standalone_subagent_end_treats_dsh_and_claude_identically_by_host_bg() {
-    let scene = Scene::new("c02-4-no-dsh-special", &["d", "c"]);
+fn dsh_standalone_subagent_end_follows_host_bg_uniformly() {
+    let scene = Scene::new("dsh-sub-host-bg", &["d"]);
     let dir_d = scene.dir("d");
-    let dir_c = scene.dir("c");
 
-    // --- dsh standalone subagent ---
     let dsh_bg = json!({
         "hook": "after-tool",
         "dsh_event": "tools/post-execute",
@@ -357,7 +336,6 @@ fn standalone_subagent_end_treats_dsh_and_claude_identically_by_host_bg() {
             .success()
     );
 
-    // `active_jobs: null, active_subagents: null` -> `host_bg == None` -> keeps hold, defers land!
     let dsh_end_null = json!({
         "hook": "turn-end",
         "dsh_event": "subagent/end",
@@ -373,36 +351,35 @@ fn standalone_subagent_end_treats_dsh_and_claude_identically_by_host_bg() {
     let out_null = scene.host_hook("dsh", "turn-end", &dsh_end_null);
     assert!(out_null.status.success(), "{out_null:?}");
     assert!(String::from_utf8_lossy(&out_null.stderr).contains("后台命令还在跑"));
-    assert!(
-        held(&scene, "d"),
-        "#02-4: dsh host_bg=None must keep bg hold"
-    );
+    assert!(held(&scene, "d"));
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn x() {}\n")
     );
-    assert!(
-        scene.agent_status("d")["session_ended"].is_null(),
-        "#02-4: must not mark session_ended while bg hold remains"
-    );
+    assert!(scene.agent_status("d")["session_ended"].is_null());
 
-    // `active_jobs: 0, active_subagents: 0` -> `host_bg == Some(false)` -> releases, lands, marks ended!
-    let mut dsh_end_zero = dsh_end_null.clone();
+    let mut dsh_end_zero = dsh_end_null;
     dsh_end_zero["active_jobs"] = json!(0);
     dsh_end_zero["active_subagents"] = json!(0);
-    let out_zero = scene.host_hook("dsh", "turn-end", &dsh_end_zero);
-    assert!(out_zero.status.success(), "{out_zero:?}");
     assert!(
-        !held(&scene, "d"),
-        "dsh host_bg=Some(false) must release hold"
+        scene
+            .host_hook("dsh", "turn-end", &dsh_end_zero)
+            .status
+            .success()
     );
+    assert!(!held(&scene, "d"));
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn from_dsh() {}\n")
     );
     assert!(scene.agent_status("d")["session_ended"].is_u64());
+}
 
-    // --- Claude standalone subagent: exact same behavior! ---
+#[test]
+fn claude_standalone_subagent_end_follows_host_bg_uniformly() {
+    let scene = Scene::new("claude-sub-host-bg", &["c"]);
+    let dir_c = scene.dir("c");
+
     let mut claude_bg = post_tool(
         &dir_c,
         "s-root",
@@ -420,12 +397,8 @@ fn standalone_subagent_end_treats_dsh_and_claude_identically_by_host_bg() {
     let mut claude_stop_none = base(&dir_c, "s-root", "SubagentStop");
     claude_stop_none["agent_id"] = json!("cl-sub");
     claude_stop_none["stop_hook_active"] = json!(false);
-    let out_cl_none = scene.hook_raw(&claude_stop_none);
-    assert!(out_cl_none.status.success(), "{out_cl_none:?}");
-    assert!(
-        held(&scene, "c"),
-        "#02-4: Claude host_bg=None must keep bg hold"
-    );
+    assert!(scene.hook_raw(&claude_stop_none).status.success());
+    assert!(held(&scene, "c"));
     assert_eq!(scene.on_main("g.txt").as_deref(), Some("g\n"));
     assert!(scene.agent_status("c")["session_ended"].is_null());
 
@@ -436,7 +409,7 @@ fn standalone_subagent_end_treats_dsh_and_claude_identically_by_host_bg() {
     assert!(scene.agent_status("c")["session_ended"].is_u64());
 }
 
-/// #02-5: a standalone subagent with a descendant holding a background lease releases
+/// #02-5: a standalone subagent with a descendant holding a background hold releases
 /// that descendant's hold BEFORE `enqueue` (verified inside `pre-land`, while the
 /// landing request is running!).
 #[test]

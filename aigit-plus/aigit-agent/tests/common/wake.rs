@@ -156,7 +156,12 @@ pub fn agy_hook(scene: &Scene, name: &str, payload: &Value) -> Value {
     let out = scene.host_hook("agy", name, payload);
     assert!(out.status.success(), "agy hook {name} failed: {out:?}");
     let text = String::from_utf8_lossy(&out.stdout);
-    serde_json::from_str(text.trim()).expect("agy hook returns JSON")
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(trimmed).expect("agy hook returns JSON")
+    }
 }
 
 pub fn agy_session_start(scene: &Scene, dir: &str, session: &str) -> Value {

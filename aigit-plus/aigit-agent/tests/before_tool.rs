@@ -5,9 +5,10 @@ mod common;
 
 use aigit_agent::contract::Host;
 use aigit_agent::hosts::{self, agy::Agy, claude::Claude, codex::Codex, dsh::Dsh};
+use common::{Scene, base, kernel_holds};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn manifest_dir() -> PathBuf {
@@ -250,4 +251,81 @@ fn parse_and_parse_owned_share_single_path_without_eager_disk_lineage() {
     // Lineage resolves lazily via Host::resolve_lineage.
     assert_eq!(Claude.resolve_lineage(&borrowed), Some((None, true)));
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn pre_tool_use_short_circuits_without_parsing_payload() {
+    let bin = env!("CARGO_BIN_EXE_aigit-agent");
+    for (host, payload, expected_stdout) in [
+        (
+            "claude",
+            br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"content":"Bash run_command IsDaemon"}}"#.as_slice(),
+            "",
+        ),
+        (
+            "codex",
+            br#"{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"content":"Bash run_command IsDaemon"}}"#.as_slice(),
+            "",
+        ),
+        (
+            "agy",
+            br#"{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"Bash run_command IsDaemon"}}}"#.as_slice(),
+            "{\"decision\":\"allow\"}\n",
+        ),
+    ] {
+        let mut child = Command::new(bin)
+            .args(["hook", host, "PreToolUse"])
+            .env_remove("AIGIT_AGENT_LOG")
+            .env_remove("AIGIT_AGENT_REPLY")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        common::write_stdin(&mut child, payload, true);
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{host}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected_stdout);
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn agy_pre_tool_matcher_narrows_and_big_write_short_circuits() {
+    let hooks_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("hosts/agy/hooks.json");
+    let hooks_json: Value =
+        serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let matcher = hooks_json["aigit"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    assert_ne!(matcher, "*");
+    for tool in [
+        "run_command",
+        "schedule",
+        "invoke_subagent",
+        "run_workflow",
+        "swarm",
+        "multi_edit_file",
+        "multi_replace_file_content",
+    ] {
+        assert!(
+            matcher.split('|').any(|m| m == tool),
+            "missing {tool}: {matcher}"
+        );
+    }
+
+    let scene = Scene::new("big-write-short", &["a"]);
+    let dir_a = scene.dir("a");
+    let big_content = format!(
+        "{} \"Bash\" \"run_in_background\": true {}",
+        "x".repeat(100_000),
+        "y".repeat(100_000)
+    );
+    let mut big_write = base(&dir_a, "s1", "PreToolUse");
+    big_write["tool_name"] = json!("Write");
+    big_write["tool_use_id"] = json!("t-big");
+    big_write["tool_input"] = json!({"file_path": dir_a.join("f.txt"), "content": big_content});
+    let out_big = scene.hook_raw(&big_write);
+    assert!(out_big.status.success(), "{out_big:?}");
+    assert!(!kernel_holds(&scene, "a"));
 }

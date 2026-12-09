@@ -1,24 +1,24 @@
-//! Main brought into the directory: a per-agent note hung on files that agent
+//! Main caught up into the directory: a per-agent note hung on files that agent
 //! had already read or written before the new main arrived, whose content in
-//! the directory then changed; said when that agent edits one of them without
-//! re-reading it first, and cleared silently when that agent reads the file
-//! whole (S-04, S-13).
+//! the directory then changed; delivered when that agent edits one of them
+//! without re-reading it first, and cleared silently when that agent reads the
+//! file whole.
 
-use super::brought::brought_for;
+use super::caught_up_diff::caught_up_spots;
 use super::config::Config;
-use super::look::Look;
+use super::note::{CORE, MAIN, Note, PerFile};
 use super::place::Place;
 use super::record::diff;
 use super::run::now;
+use super::snapshot::Snapshot;
 use super::state::DirState;
-use super::word::{CORE, MAIN, PerFile, Word};
-use super::words;
+use super::texts;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const CAUGHT_UP: &str = "caught-up";
 const SUB_PREFIX: &str = "caught-up:";
 
-/// Word key for `agent`'s caught-up note (`"caught-up"` for main,
+/// Note key for `agent`'s caught-up note (`"caught-up"` for main,
 /// `"caught-up:<agent>"` for a subagent).
 pub fn key_for(agent: &str) -> String {
     if agent == MAIN {
@@ -37,7 +37,7 @@ pub fn is_key(key: &str) -> bool {
 pub fn withdraw_all(state: &mut DirState) {
     state
         .inbox
-        .words
+        .notes
         .retain(|w| !(w.from == CORE && is_key(&w.key)));
 }
 
@@ -61,17 +61,17 @@ pub enum CaughtUpPlan {
 pub fn plan_caught_up(
     state: &DirState,
     place: &Place,
-    look: &Look,
+    snap: &Snapshot,
     alarm_after: impl FnOnce() -> u64,
 ) -> CaughtUpPlan {
     if state.session.ended.is_some() {
         return CaughtUpPlan::WithdrawAll;
     }
-    let view = look.landing_view();
+    let view = snap.landing_view();
     if state.is_idle_without_work(Some(&view), now(), alarm_after) {
         return CaughtUpPlan::Noop;
     }
-    let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {
+    let (Some(from), Some(base)) = (snap.caught_up_from.clone(), snap.base.clone()) else {
         return CaughtUpPlan::ClearTold;
     };
     let start = match &state.repo.caught_told {
@@ -151,9 +151,9 @@ pub fn apply_caught_up(state: &mut DirState, plan: CaughtUpPlan) {
 
 /// Only files an agent had already seen before this main arrived and whose
 /// content in the directory changed (excluding the directory's own work via
-/// `brought.rs`).
-pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
-    let plan = plan_caught_up(state, place, look, || Config::load_for(place).alarm_after);
+/// `caught_up_diff.rs`).
+pub fn caught_up(state: &mut DirState, place: &Place, snap: &Snapshot) {
+    let plan = plan_caught_up(state, place, snap, || Config::load_for(place).alarm_after);
     apply_caught_up(state, plan);
 }
 
@@ -296,7 +296,7 @@ fn compute_spots(
         if group_before.is_some() && same_tree {
             continue;
         }
-        match brought_for(place, &eff_start, group_before, base, &paths) {
+        match caught_up_spots(place, &eff_start, group_before, base, &paths) {
             Ok(spots) => {
                 for (path, spot) in spots {
                     computed.insert((eff_start.clone(), path), spot);
@@ -308,16 +308,16 @@ fn compute_spots(
     (computed, errors)
 }
 
-/// Merge new caught-up spots directly into `agent`'s caught-up word in place,
-/// preserving any unsaid paths, their queued `due` marks, and `since` from an
-/// earlier stretch without withdraw-and-reinsert workarounds.
+/// Merge new caught-up spots directly into `agent`'s caught-up note in place,
+/// preserving any undelivered paths, their queued `due` marks, and `since` from
+/// an earlier stretch without withdraw-and-reinsert workarounds.
 fn upsert_agent_caught_up(state: &mut DirState, agent: &str, mut spots: BTreeMap<String, String>) {
     let key = key_for(agent);
     if let Some(i) = state.find(CORE, &key) {
-        let mut word = std::mem::take(&mut state.inbox.words[i]);
-        let old_spots = word.per_file.as_ref().map(|pf| &pf.spots);
+        let mut note = std::mem::take(&mut state.inbox.notes[i]);
+        let old_spots = note.per_file.as_ref().map(|pf| &pf.spots);
         let mut kept_old = false;
-        for p in word.paths.iter().filter(|p| !word.told.contains(p)) {
+        for p in note.paths.iter().filter(|p| !note.told.contains(p)) {
             kept_old = true;
             let spot = old_spots
                 .and_then(|m| m.get(p))
@@ -325,35 +325,35 @@ fn upsert_agent_caught_up(state: &mut DirState, agent: &str, mut spots: BTreeMap
                 .unwrap_or_default();
             spots.entry(p.clone()).or_insert(spot);
         }
-        let old_told = std::mem::take(&mut word.told);
+        let old_told = std::mem::take(&mut note.told);
         let files: Vec<String> = spots.keys().cloned().collect();
-        word.text = words::caught_up(&files, &spots);
-        word.paths = files;
-        word.due
+        note.text = texts::caught_up(&files, &spots);
+        note.paths = files;
+        note.due
             .retain(|p| !old_told.contains(p) && spots.contains_key(p));
-        word.said = None;
-        word.waking_until = None;
+        note.said = None;
+        note.waking_until = None;
         if !kept_old {
-            word.since = now();
+            note.since = now();
         }
-        word.owner = Some(agent.to_string());
-        word.read_clears = true;
-        word.per_file = Some(PerFile {
-            template: words::CAUGHT_UP_TEMPLATE.into(),
+        note.owner = Some(agent.to_string());
+        note.read_clears = true;
+        note.per_file = Some(PerFile {
+            template: texts::CAUGHT_UP_TEMPLATE.into(),
             spots,
         });
-        state.apply_last_files_due(&mut word);
-        state.inbox.words[i] = word;
+        state.apply_last_files_due(&mut note);
+        state.inbox.notes[i] = note;
         return;
     }
     let files: Vec<String> = spots.keys().cloned().collect();
-    let text = words::caught_up(&files, &spots);
-    let mut word = Word::new(CORE, &key, false, files, text);
-    word.owner = Some(agent.to_string());
-    word.read_clears = true;
-    word.per_file = Some(PerFile {
-        template: words::CAUGHT_UP_TEMPLATE.into(),
+    let text = texts::caught_up(&files, &spots);
+    let mut note = Note::new(CORE, &key, false, files, text);
+    note.owner = Some(agent.to_string());
+    note.read_clears = true;
+    note.per_file = Some(PerFile {
+        template: texts::CAUGHT_UP_TEMPLATE.into(),
         spots,
     });
-    state.put(word, false);
+    state.put(note, false);
 }
