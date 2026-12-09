@@ -40,8 +40,17 @@ pub struct Hit {
     pub key: String,
     /// 会被坏到、该被告诉的改动：用了被删名字的一方，或后加重号的一方。
     pub change: String,
+    /// `change` 所在的工作目录路径；旧记录或未知目录为 `null`。
+    #[serde(default)]
+    pub dir: Option<String>,
     /// 另一方的改动号：删了名字的一方，或先有这个号的一方。在主干上又认不出是哪次落地时是 `null`。
     pub other: Option<String>,
+    /// 另一方在途改动所在的工作目录路径；另一方已落地、旧记录或未知目录为 `null`。
+    #[serde(default)]
+    pub other_dir: Option<String>,
+    /// 另一方已在主干时对应的主干完整提交号；未落地或旧记录为 `null`。
+    #[serde(default)]
+    pub other_commit: Option<String>,
     /// 另一方落没落地（在主干上就是落了）。
     pub other_landed: bool,
     /// `change` 这一方的那一行。

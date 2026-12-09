@@ -21,6 +21,8 @@ pub struct OpenChange {
     /// 最近一次从哪个工作目录交上来：本机目录，或 `dir_gone`（目录已删但改动仍开着，如排队中受
     /// `unless_queued` 保留或撤回重开且原目录已删）/`dir_remote`/`dir_unknown`。
     pub dir: std::result::Result<String, &'static str>,
+    /// 来源目录路径（本机、远端或已删只要中心记着都有），用于向别的目录展示名字。
+    pub dir_path: Option<String>,
 }
 
 /// 所有还开着、发过版本的改动：一次 `latest` 问完，不逐个 `show`。
@@ -48,6 +50,7 @@ pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
             origin: item["first_base"].as_str().unwrap_or(base).to_string(),
             created: v["created"].as_i64().unwrap_or(0),
             dir: aigit::parse_change_dir(&item["dir"]),
+            dir_path: item["dir"]["path"].as_str().map(str::to_string),
         });
     }
     Ok(res)

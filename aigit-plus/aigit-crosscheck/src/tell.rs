@@ -7,6 +7,7 @@
 use crate::aigit::{self, OpenChange};
 use crate::check::should_tell;
 use crate::git::Repo;
+use crate::peer::{collect_dirs, hit_main_label, hit_peer_label};
 use crate::state::{self, HeldNotice, Hit, State};
 use crate::{Result, names, signature, unique};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -45,14 +46,14 @@ fn key_file(key: &str) -> Option<&str> {
     }
 }
 
-/// 给正在干活的 agent 看的一句话（不含内部改动号与 aigit 术语）。
-pub fn describe_for_agent(h: &Hit) -> String {
+/// 给正在干活的 agent 看的一句话（指明对方目录名与改动短号，或主干提交短号）。
+pub fn describe_for_agent(h: &Hit, all_dirs: &[&str]) -> String {
     if h.kind == "unique" {
-        unique::describe_for_agent(h)
+        unique::describe_for_agent(h, all_dirs)
     } else if h.kind == "signature" {
-        signature::describe_for_agent(h)
+        signature::describe_for_agent(h, all_dirs)
     } else {
-        names::describe_for_agent(h)
+        names::describe_for_agent(h, all_dirs)
     }
 }
 
@@ -198,10 +199,11 @@ fn build_desired(
     prev_held: &HashMap<(String, String, String), i64>,
     now: i64,
 ) -> (Vec<SendItem>, Vec<HeldNotice>) {
+    let all_dirs = collect_dirs(&st.hits, changes);
     let mut to_send = Vec::new();
     let mut held = Vec::new();
     for c in changes {
-        let mut groups: BTreeMap<(String, bool), Vec<String>> = BTreeMap::new();
+        let mut groups: BTreeMap<(String, bool), (BTreeSet<String>, Vec<String>)> = BTreeMap::new();
         for h in st
             .hits
             .iter()
@@ -210,31 +212,38 @@ fn build_desired(
             if !h.other_landed && h.at.file.is_empty() {
                 continue;
             }
-            groups
+            let entry = groups
                 .entry((h.at.file.clone(), h.other_landed))
-                .or_default()
-                .push(describe_for_agent(h));
+                .or_default();
+            if h.other_landed {
+                if h.other_commit.is_some() {
+                    entry.0.insert(hit_main_label(h));
+                }
+            } else {
+                entry.0.insert(hit_peer_label(h, &all_dirs));
+            }
+            entry.1.push(describe_for_agent(h, &all_dirs));
         }
-        for (file, notes) in signature::widen_notes_for_agent(&st.hits, &c.id) {
+        for (file, notes) in signature::widen_notes_for_agent(&st.hits, &c.id, &all_dirs) {
             if !file.is_empty() {
-                groups.entry((file, false)).or_default().extend(notes);
+                let entry = groups.entry((file, false)).or_default();
+                for (labels, line) in notes {
+                    entry.0.extend(labels);
+                    entry.1.push(line);
+                }
             }
         }
         if groups.is_empty() {
             continue;
         }
-        for ((path, todo), lines) in groups {
+        for ((path, todo), (sources, lines)) in groups {
             let key = if todo {
                 todo_key(&path)
             } else {
                 note_key(&path)
             };
-            let head = if todo {
-                "aigit-crosscheck：主干 `aigit/main` 的新内容和这个文件有关，需要一并处理："
-            } else {
-                "aigit-crosscheck：另一个并行工作目录的修改和这个文件有关："
-            };
-            let mut text = String::from(head);
+            let head = group_header(todo, &sources);
+            let mut text = head;
             for line in lines {
                 text.push_str("\n- ");
                 text.push_str(&line);
@@ -271,6 +280,26 @@ fn build_desired(
         }
     }
     (to_send, held)
+}
+
+fn group_header(todo: bool, sources: &BTreeSet<String>) -> String {
+    if todo {
+        if sources.len() == 1
+            && let Some(only) = sources.iter().next()
+        {
+            return format!("aigit-crosscheck：{only} 和这个文件有关，需要一并处理：");
+        }
+        return "aigit-crosscheck：主干 `aigit/main` 的新内容和这个文件有关，需要一并处理："
+            .to_string();
+    }
+    if sources.is_empty() {
+        return "aigit-crosscheck：另一个并行工作目录的修改和这个文件有关：".to_string();
+    }
+    let joined: Vec<&str> = sources.iter().map(String::as_str).collect();
+    format!(
+        "aigit-crosscheck：{}的修改和这个文件有关：",
+        joined.join("、")
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

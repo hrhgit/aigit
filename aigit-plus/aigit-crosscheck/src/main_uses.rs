@@ -86,16 +86,24 @@ pub fn check(
             continue;
         }
         // 主干上新写这一行的是这个改动自己早先落地的版本：不算。
-        let Some(other) =
+        let Some(mut who) =
             repo.who_on_main_ident_except(&change.origin, main, &n, Some(u.path), &change.id)?
         else {
             continue;
         };
+        if who.commit.is_none()
+            && let Some(fallback) =
+                repo.who_on_main_except(&change.origin, main, None, Some(u.path), &change.id)?
+        {
+            who = fallback;
+        }
+        let other_commit = who.commit.or_else(|| Some(main.to_string()));
         hits.push(Hit {
             kind: "name".into(),
             key: n,
             change: change.id.clone(),
-            other,
+            other: who.change,
+            other_commit,
             other_landed: true,
             at: Place {
                 file: rem.file.clone(),

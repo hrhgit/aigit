@@ -9,6 +9,7 @@
 use crate::diff::FileDiff;
 use crate::git::Repo;
 use crate::names::clip;
+use crate::peer::{hit_main_label, hit_peer_label};
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
 use aigit_plugin_kit::aigit::MERGE_MAIN;
@@ -221,9 +222,17 @@ pub fn check(
                 continue;
             }
             let mk = main_keys.get(k).map_or(&[][..], Vec::as_slice);
-            if let Some((at, other, other_at)) = main_collision(repo, rule, main, s, k, places, mk)?
-            {
-                hits.push(hit(rule, k, s.change, other, true, at, other_at));
+            if let Some(m) = main_collision(repo, rule, main, s, k, places, mk)? {
+                hits.push(hit(
+                    rule,
+                    k,
+                    s.change,
+                    m.other,
+                    Some(m.commit),
+                    true,
+                    m.at,
+                    m.other_at,
+                ));
             }
             for o in sides {
                 if o.change == s.change || o.keys.net(k) <= 0 {
@@ -235,7 +244,16 @@ pub fn check(
                 let Some((at, op)) = pair_places(rule.by_path, places, &o.keys.added[k]) else {
                     continue;
                 };
-                hits.push(hit(rule, k, s.change, Some(o.change.into()), false, at, op));
+                hits.push(hit(
+                    rule,
+                    k,
+                    s.change,
+                    Some(o.change.into()),
+                    None,
+                    false,
+                    at,
+                    op,
+                ));
             }
         }
     }
@@ -259,6 +277,13 @@ fn pair_places<'a>(
     None
 }
 
+struct MainCollision<'a> {
+    at: &'a Place,
+    other: Option<String>,
+    commit: String,
+    other_at: &'a Place,
+}
+
 /// 改动 `s` 净加（`net > 0`）的编号 `k` 是否和主干上的 `mk` 真正重号。
 /// 排除同一路径（按路径查时）和 `s` 自己落地到主干上的条目。
 fn main_collision<'a>(
@@ -269,7 +294,7 @@ fn main_collision<'a>(
     k: &str,
     places: &'a [Place],
     mk: &'a [Place],
-) -> Result<Option<(&'a Place, Option<String>, &'a Place)>> {
+) -> Result<Option<MainCollision<'a>>> {
     if mk.is_empty() || places.is_empty() {
         return Ok(None);
     }
@@ -278,32 +303,45 @@ fn main_collision<'a>(
             let Some(at) = places.iter().find(|p| p.file != m.file) else {
                 continue;
             };
-            let other = repo
-                .who_added_on_main(s.origin, main, &m.file)?
-                .and_then(|w| w.1);
+            let found = repo.who_added_on_main(s.origin, main, &m.file)?;
+            let other = found.as_ref().and_then(|w| w.1.clone());
             if other.as_deref() == Some(s.change) {
                 continue;
             }
-            return Ok(Some((at, other, m)));
+            let commit = found.map_or_else(|| main.to_string(), |(c, _)| c);
+            return Ok(Some(MainCollision {
+                at,
+                other,
+                commit,
+                other_at: m,
+            }));
         }
         return Ok(None);
     }
     for m in mk {
-        let Some(other) =
+        let Some(who) =
             repo.who_on_main_except(s.origin, main, Some(k), Some(&m.file), s.change)?
         else {
             continue;
         };
-        return Ok(Some((&places[0], other, m)));
+        let commit = who.commit.unwrap_or_else(|| main.to_string());
+        return Ok(Some(MainCollision {
+            at: &places[0],
+            other: who.change,
+            commit,
+            other_at: m,
+        }));
     }
     Ok(None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn hit(
     rule: &Rule,
     key: &str,
     change: &str,
     other: Option<String>,
+    other_commit: Option<String>,
     other_landed: bool,
     at: &Place,
     other_at: &Place,
@@ -314,6 +352,7 @@ fn hit(
         key: key.to_string(),
         change: change.to_string(),
         other,
+        other_commit,
         other_landed,
         at: at.clone(),
         other_at: other_at.clone(),
@@ -322,11 +361,21 @@ fn hit(
 }
 
 /// 给人看的一句话。
-pub fn describe(h: &Hit) -> String {
-    let who = match (&h.other, h.other_landed) {
-        (Some(o), true) => format!("已经落地的改动 {}", short_id(o)),
-        (Some(o), false) => format!("还没落地的改动 {}", short_id(o)),
-        (None, _) => "主干".to_string(),
+pub fn describe(h: &Hit, all_dirs: &[&str]) -> String {
+    let who = if h.other_landed {
+        if h.other_commit.is_some() {
+            hit_main_label(h)
+        } else if let Some(o) = &h.other {
+            format!("已经落地的改动 {}", short_id(o))
+        } else {
+            "主干".to_string()
+        }
+    } else if h.other_dir.is_some() {
+        hit_peer_label(h, all_dirs)
+    } else if let Some(o) = &h.other {
+        format!("还没落地的改动 {}", short_id(o))
+    } else {
+        "另一个并行工作目录".to_string()
     };
     let at = |p: &Place| {
         if p.line == 0 {
@@ -345,8 +394,8 @@ pub fn describe(h: &Hit) -> String {
     )
 }
 
-/// 给正在干活的 agent 看的一句话（不含内部改动号与 aigit 术语）。
-pub fn describe_for_agent(h: &Hit) -> String {
+/// 给正在干活的 agent 看的一句话（指明对方目录名与改动短号，或主干提交短号）。
+pub fn describe_for_agent(h: &Hit, all_dirs: &[&str]) -> String {
     let at = |p: &Place| {
         if p.line == 0 {
             p.file.clone()
@@ -357,15 +406,17 @@ pub fn describe_for_agent(h: &Hit) -> String {
     let rule = h.rule.as_deref().unwrap_or("");
     if h.other_landed {
         format!(
-            "编号 `{}`（规则 {rule}）和主干 `aigit/main` 重了：这里 {}，主干 {}；{MERGE_MAIN}",
+            "编号 `{}`（规则 {rule}）和{}重了：这里 {}，那边 {}；{MERGE_MAIN}",
             h.key,
+            hit_main_label(h),
             at(&h.at),
             at(&h.other_at)
         )
     } else {
         format!(
-            "编号 `{}`（规则 {rule}）和另一个并行工作目录重了：这里 {}，那边 {}；若对方先合入主干，这里需要换号",
+            "编号 `{}`（规则 {rule}）和{}重了：这里 {}，那边 {}；若对方先合入主干，这里需要换号",
             h.key,
+            hit_peer_label(h, all_dirs),
             at(&h.at),
             at(&h.other_at)
         )

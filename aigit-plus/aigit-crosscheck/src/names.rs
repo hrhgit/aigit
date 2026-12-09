@@ -7,6 +7,7 @@
 use crate::code::{self, Name};
 use crate::diff::FileDiff;
 use crate::git::Repo;
+use crate::peer::{hit_main_label, hit_peer_label};
 use crate::resolve::{DefInfo, LangKey, PackageMap, RefInfo, lang_key, ref_matches_def};
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
@@ -357,22 +358,32 @@ pub fn check(
         if !in_base.contains(&(rem.lang.clone(), n.to_string())) {
             continue;
         }
-        let (other, other_landed) = match (d.change, d.main_range) {
-            (Some(c), _) => (Some(c.to_string()), false),
+        let (other, other_commit, other_landed) = match (d.change, d.main_range) {
+            (Some(c), _) => (Some(c.to_string()), None, false),
             (None, Some((from, to))) => {
                 // 是这个改动自己早先落地的版本删的：不算别人的改动。
-                match repo.who_on_main_ident_except(from, to, n, None, user.change)? {
-                    Some(who) => (who, true),
-                    None => continue,
+                let Some(mut who) =
+                    repo.who_on_main_ident_except(from, to, n, None, user.change)?
+                else {
+                    continue;
+                };
+                if who.commit.is_none()
+                    && let Some(fallback) =
+                        repo.who_on_main_except(from, to, None, Some(&rem.file), user.change)?
+                {
+                    who = fallback;
                 }
+                let commit = who.commit.or_else(|| Some(to.to_string()));
+                (who.change, commit, true)
             }
-            (None, None) => (None, true),
+            (None, None) => (None, Some(d.tip_commit.to_string()), true),
         };
         hits.push(Hit {
             kind: "name".into(),
             key: n.to_string(),
             change: user.change.to_string(),
             other,
+            other_commit,
             other_landed,
             at: u.place.clone(),
             other_at: Place {
@@ -387,21 +398,34 @@ pub fn check(
 }
 
 /// 给人看的一句话。
-pub fn describe(h: &Hit) -> String {
+pub fn describe(h: &Hit, all_dirs: &[&str]) -> String {
     if h.deletes {
-        let who = match &h.other {
-            Some(o) => format!("已经落地的改动 {}", short_id(o)),
-            None => "主干".to_string(),
+        let who = if h.other_commit.is_some() {
+            hit_main_label(h)
+        } else if let Some(o) = &h.other {
+            format!("已经落地的改动 {}", short_id(o))
+        } else {
+            "主干".to_string()
         };
         return format!(
             "这里把 `{}` 整个删掉了（在 {}），{}新写的地方还在用：{}:{}；这样落地主干会坏，跟上主干把那里一起改掉",
             h.key, h.at.file, who, h.other_at.file, h.other_at.line
         );
     }
-    let who = match (&h.other, h.other_landed) {
-        (Some(o), true) => format!("改动 {} 已经落地", short_id(o)),
-        (Some(o), false) => format!("改动 {} 还没落地", short_id(o)),
-        (None, _) => "主干上".to_string(),
+    let who = if h.other_landed {
+        if h.other_commit.is_some() {
+            hit_main_label(h)
+        } else if let Some(o) = &h.other {
+            format!("改动 {} 已经落地", short_id(o))
+        } else {
+            "主干上".to_string()
+        }
+    } else if h.other_dir.is_some() {
+        format!("{}还没落地", hit_peer_label(h, all_dirs))
+    } else if let Some(o) = &h.other {
+        format!("改动 {} 还没落地", short_id(o))
+    } else {
+        "另一个并行工作目录".to_string()
     };
     format!(
         "{who}，把 `{}` 整个删掉了（在 {}），这里还在用：{}:{}",
@@ -409,23 +433,35 @@ pub fn describe(h: &Hit) -> String {
     )
 }
 
-/// 给正在干活的 agent 看的一句话（不含内部改动号与 aigit 术语）。
-pub fn describe_for_agent(h: &Hit) -> String {
+/// 给正在干活的 agent 看的一句话（指明对方目录名与改动短号，或主干提交短号）。
+pub fn describe_for_agent(h: &Hit, all_dirs: &[&str]) -> String {
     if h.deletes {
         return format!(
-            "这里把 `{}` 整个删掉了（在 {}），但主干 `aigit/main` 新写的代码还在用：{}:{}；{MERGE_MAIN}",
-            h.key, h.at.file, h.other_at.file, h.other_at.line
+            "这里把 `{}` 整个删掉了（在 {}），但{}新写的代码还在用：{}:{}；{MERGE_MAIN}",
+            h.key,
+            h.at.file,
+            hit_main_label(h),
+            h.other_at.file,
+            h.other_at.line
         );
     }
     if h.other_landed {
         format!(
-            "主干 `aigit/main` 已经把 `{}` 整个删掉了（在 {}），这里还在用：{}:{}；{MERGE_MAIN}",
-            h.key, h.other_at.file, h.at.file, h.at.line
+            "{}已经把 `{}` 整个删掉了（在 {}），这里还在用：{}:{}；{MERGE_MAIN}",
+            hit_main_label(h),
+            h.key,
+            h.other_at.file,
+            h.at.file,
+            h.at.line
         )
     } else {
         format!(
-            "另一个并行工作目录正在把 `{}` 整个删掉（在 {}），这里还在用：{}:{}；若对方先合入主干，这里会编不过",
-            h.key, h.other_at.file, h.at.file, h.at.line
+            "{}正在把 `{}` 整个删掉（在 {}），这里还在用：{}:{}；若对方先合入主干，这里会编不过",
+            hit_peer_label(h, all_dirs),
+            h.key,
+            h.other_at.file,
+            h.at.file,
+            h.at.line
         )
     }
 }

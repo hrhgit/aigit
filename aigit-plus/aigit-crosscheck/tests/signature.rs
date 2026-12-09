@@ -92,7 +92,7 @@ fn both_in_flight_user_gets_note_changer_gets_warning() {
         "{told_b}"
     );
     assert!(told_b.contains("src/extra.rs:2"), "{told_b}");
-    // 改签名的一方：警告，还有几个并行工作目录在用，先把旧的留着；挂在改签名的文件上，不泄露内部改动号。
+    // 改签名的一方：警告，指明按旧签名在用的并行目录名、改动短号与位置，先把旧的留着；挂在改签名的文件上。
     let told_a = last_told(&lab, &a);
     assert!(
         told_a.contains("tell --key aigit-crosscheck:note:src/lib.rs --paths-from - --text")
@@ -101,8 +101,8 @@ fn both_in_flight_user_gets_note_changer_gets_warning() {
     );
     assert!(told_a.contains("还有 1 个并行工作目录"), "{told_a}");
     assert!(
-        !told_a.contains(&cb[..8]),
-        "话术不应泄露内部改动号：{told_a}"
+        told_a.contains(&format!("目录 b（{}）", &cb[..8])),
+        "应写明对方目录名与改动短号：{told_a}"
     );
     assert!(!told_a.contains("改动"), "话术不应出现内部术语：{told_a}");
     assert!(told_a.contains("先把旧的留着"), "{told_a}");

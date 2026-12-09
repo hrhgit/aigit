@@ -6,7 +6,7 @@ use crate::diff::{self, FileDiff};
 use crate::git::Repo;
 use crate::resolve::{LangKey, PackageMap, lang_key};
 use crate::state::{self, Hit};
-use crate::{Result, main_uses, names, signature, tell, unique};
+use crate::{Result, main_uses, names, peer, signature, tell, unique};
 use aigit_graph::{Graph, Lang, RefKind, SignatureChange, diff_signatures};
 use serde::Serialize;
 use std::cell::OnceCell;
@@ -103,6 +103,7 @@ fn find(repo: &Repo, main: &str, changes: &[OpenChange]) -> Result<(Vec<Hit>, Ve
             .collect::<Result<Vec<_>>>()?;
         hits.extend(unique::check(repo, rule, main, &main_keys, &sides)?);
     }
+    peer::attach_dirs(&mut hits, changes);
     Ok((hits, problems))
 }
 
@@ -554,12 +555,17 @@ fn removed_mentions_any_in_lang(files: &[FileDiff], wanted: &HashSet<(LangKey, &
 
 /// 给人和 agent 看的一句话。
 pub fn describe(h: &Hit) -> String {
+    describe_with(h, &[])
+}
+
+/// 给人和 agent 看的一句话，按全量目录表消除重名目录歧义。
+pub fn describe_with(h: &Hit, all_dirs: &[&str]) -> String {
     if h.kind == "unique" {
-        unique::describe(h)
+        unique::describe(h, all_dirs)
     } else if h.kind == "signature" {
-        signature::describe(h)
+        signature::describe(h, all_dirs)
     } else {
-        names::describe(h)
+        names::describe(h, all_dirs)
     }
 }
 

@@ -103,11 +103,16 @@ pub fn collect(repo: &Repo) -> Result<Status> {
     let (st, _) = state::load(repo, false)?;
     let log = repo.main_log(LOG_LIMIT)?;
     let blamed_set = blamed_landings(&log);
+    let all_dirs: Vec<String> = crate::peer::collect_dirs(&st.hits, &[])
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let dir_refs: Vec<&str> = all_dirs.iter().map(String::as_str).collect();
     let mut hits = Vec::new();
     let mut s = Summary::default();
     let mut hit_landings = HashSet::new();
     for h in st.hits {
-        let v = view(h, &log, &blamed_set);
+        let v = view(h, &log, &blamed_set, &dir_refs);
         s.hits += 1;
         s.active += v.hit.active as usize;
         if let Some(l) = &v.landing {
@@ -191,7 +196,7 @@ fn landing_of(log: &[MainCommit], change: &str, since: i64) -> Landing {
     )
 }
 
-fn view(hit: Hit, log: &[MainCommit], blamed: &HashSet<String>) -> HitView {
+fn view(hit: Hit, log: &[MainCommit], blamed: &HashSet<String>, all_dirs: &[&str]) -> HitView {
     let (landing, landed_at, lead_secs, tests) = landing_of(log, &hit.change, hit.first_seen);
     let (other_landing, other_landed_at, other_lead_secs, other_tests) = match &hit.other {
         Some(o) => landing_of(log, o, hit.first_seen),
@@ -201,7 +206,7 @@ fn view(hit: Hit, log: &[MainCommit], blamed: &HashSet<String>) -> HitView {
         .into_iter()
         .any(|l| l.as_ref().is_some_and(|l| blamed.contains(l)));
     HitView {
-        text: check::describe(&hit),
+        text: check::describe_with(&hit, all_dirs),
         landing,
         landed_at,
         lead_secs,

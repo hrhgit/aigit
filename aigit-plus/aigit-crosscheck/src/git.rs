@@ -38,6 +38,13 @@ pub struct MainCommit {
     pub note: String,
 }
 
+/// 在主干历史里查到的归因结果：对应的主干提交号与 `Aigit-Change` 改动号。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MainWho {
+    pub commit: Option<String>,
+    pub change: Option<String>,
+}
+
 impl Repo {
     /// 从 `start` 找仓库（忽略环境里的 `GIT_DIR` 等定位变量，避免覆盖 `-C`）。
     pub fn discover(start: &Path) -> Result<Self> {
@@ -256,7 +263,8 @@ impl Repo {
 
     /// 和 `who_on_main` 一样，但跳过改动 `me` 自己的落地：一个改动分几次落地，早先落地的版本
     /// 不算“别人的改动”。`from..to` 之间动过它的只有 `me` 自己时是 `Ok(None)`；
-    /// 找到别人的是 `Ok(Some(改动号))`，主干上认不出是哪次落地（没有提交或没有改动号）是 `Ok(Some(None))`。
+    /// 找到别人的是 `Ok(Some(MainWho { commit: Some(..), change }))`；
+    /// 主干上认不出是哪次落地时返回 `Ok(Some(MainWho { commit: None, change: None }))`。
     pub fn who_on_main_except(
         &self,
         from: &str,
@@ -264,7 +272,7 @@ impl Repo {
         needle: Option<&str>,
         path: Option<&str>,
         me: &str,
-    ) -> Result<Option<Option<String>>> {
+    ) -> Result<Option<MainWho>> {
         self.who_on_main_except_raw(from, to, needle, false, path, me)
     }
 
@@ -276,7 +284,7 @@ impl Repo {
         ident: &str,
         path: Option<&str>,
         me: &str,
-    ) -> Result<Option<Option<String>>> {
+    ) -> Result<Option<MainWho>> {
         let pattern = format!("(^|[^A-Za-z0-9_]){ident}([^A-Za-z0-9_]|$)");
         self.who_on_main_except_raw(from, to, Some(&pattern), true, path, me)
     }
@@ -289,7 +297,7 @@ impl Repo {
         pickaxe_regex: bool,
         path: Option<&str>,
         me: &str,
-    ) -> Result<Option<Option<String>>> {
+    ) -> Result<Option<MainWho>> {
         let range = format!("{from}..{to}");
         let s_arg = needle.map(|n| format!("-S{n}"));
         let mut args = vec![
@@ -316,13 +324,18 @@ impl Repo {
         let text = String::from_utf8_lossy(&out.stdout);
         let mut mine = false;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let (_, change) = line.split_once('\x1f').unwrap_or((line, ""));
+            let (commit, change) = line.split_once('\x1f').unwrap_or((line, ""));
             match first_change(change) {
                 Some(c) if c == me => mine = true,
-                other => return Ok(Some(other)),
+                other => {
+                    return Ok(Some(MainWho {
+                        commit: (!commit.is_empty()).then(|| commit.to_string()),
+                        change: other,
+                    }));
+                }
             }
         }
-        Ok(if mine { None } else { Some(None) })
+        Ok(if mine { None } else { Some(MainWho::default()) })
     }
 
     /// 主干第一父提交线，最新的在前，最多 `limit` 个，带落地的改动号和 `refs/notes/aigit` 的说明。

@@ -325,6 +325,7 @@ fn name_hits_skips_origin_and_non_graph_builds_when_unused() {
         origin: c0.clone(),
         created: 1,
         dir: Err("dir_unknown"),
+        dir_path: None,
     };
     let d_doc = diff::parse(&repo.diff(&c0, &tip_doc).unwrap());
     let hits = check::name_hits(&repo, &c1, &mut trees, &[chg_doc], &[d_doc]).unwrap();
@@ -345,6 +346,7 @@ fn name_hits_skips_origin_and_non_graph_builds_when_unused() {
         origin: c0.clone(),
         created: 2,
         dir: Err("dir_unknown"),
+        dir_path: None,
     };
     let d_rs = diff::parse(&repo.diff(&c1, &tip_rs).unwrap());
     let hits2 = check::name_hits(&repo, &c1, &mut trees2, &[chg_rs], &[d_rs]).unwrap();

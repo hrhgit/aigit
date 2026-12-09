@@ -81,7 +81,7 @@ fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
         "pub fn old_helper() {}\npub fn keep_me() {}\n",
     );
     let c_landed = lab.publish(&del_landed);
-    lab.land(&del_landed);
+    let landed_commit = lab.land(&del_landed);
 
     // del_open 在途删 old_helper。
     lab.write(
@@ -143,9 +143,18 @@ fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
         "已落地 todo 应给出统一的 aigit merge / sync 指令：{todo_b}"
     );
 
-    // 两条面向 agent 的话都不应出现内部术语或内部改动号。
+    // 两条面向 agent 的话应写明对方目录与改动短号 / 主干提交短号，且不出现多余内部术语。
+    assert!(
+        note_a.contains(&format!("目录 del_open（{}）", &c_open[..8])),
+        "未落地附注应指明对方目录与改动短号：{note_a}"
+    );
+    assert!(
+        todo_b.contains(&format!("主干的 {}", &landed_commit[..8])),
+        "已落地待办应写明主干提交短号：{todo_b}"
+    );
+    let _ = &c_landed;
     for msg in [note_a, todo_b] {
-        for forbidden in ["改动", "版本", "队列", &c_open[..8], &c_landed[..8]] {
+        for forbidden in ["改动", "版本", "队列"] {
             assert!(
                 !msg.contains(forbidden),
                 "面向 agent 的话不应包含 `{forbidden}`：{msg}"

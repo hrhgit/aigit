@@ -16,6 +16,7 @@ use crate::code;
 use crate::diff::FileDiff;
 use crate::git::Repo;
 use crate::names::{Use, clip};
+use crate::peer::{hit_main_label, hit_peer_label, target_peer_label};
 use crate::resolve::{DefInfo, PackageMap, RefInfo, ref_matches_def};
 use crate::short_id;
 use crate::state::{Hit, Place};
@@ -134,25 +135,33 @@ pub fn user_hits(
             }) else {
                 continue;
             };
-            let (other, other_landed) = match ch.change {
-                Some(c) => (Some(c.id.clone()), false),
+            let (other, other_commit, other_landed) = match ch.change {
+                Some(c) => (Some(c.id.clone()), None, false),
                 None => {
                     let me = &user.change.id;
                     let origin = &user.change.origin;
                     // 先按旧签名那一行找是哪次落地改的，找不到再按文件找最近动过它的那次。
-                    let mut who = repo.who_on_main_except(
+                    let Some(mut who) = repo.who_on_main_except(
                         origin,
                         main,
                         Some(&sc.old_signature),
                         Some(&sc.path),
                         me,
-                    )?;
-                    if who == Some(None) {
-                        who = repo.who_on_main_except(origin, main, None, Some(&sc.path), me)?;
+                    )?
+                    else {
+                        // 是这个改动自己早先落地的版本改的：不算别人的改动。
+                        continue;
+                    };
+                    if who.commit.is_none() {
+                        let Some(fallback) =
+                            repo.who_on_main_except(origin, main, None, Some(&sc.path), me)?
+                        else {
+                            continue;
+                        };
+                        who = fallback;
                     }
-                    // 是这个改动自己早先落地的版本改的：不算别人的改动。
-                    let Some(who) = who else { continue };
-                    (who, true)
+                    let commit = who.commit.or_else(|| Some(main.to_string()));
+                    (who.change, commit, true)
                 }
             };
             hits.push(Hit {
@@ -160,6 +169,7 @@ pub fn user_hits(
                 key: sc.name.clone(),
                 change: user.change.id.clone(),
                 other,
+                other_commit,
                 other_landed,
                 at: u.place.clone(),
                 other_at: def_place(sc),
@@ -234,16 +244,24 @@ pub fn main_user_hits(
     let mut hits = Vec::new();
     for (name, (sc, path, line, text)) in live {
         // 主干上新写这一行的是这个改动自己早先落地的版本：不算。
-        let Some(other) =
+        let Some(mut who) =
             repo.who_on_main_ident_except(&change.origin, main, name, Some(path), &change.id)?
         else {
             continue;
         };
+        if who.commit.is_none()
+            && let Some(fallback) =
+                repo.who_on_main_except(&change.origin, main, None, Some(path), &change.id)?
+        {
+            who = fallback;
+        }
+        let other_commit = who.commit.or_else(|| Some(main.to_string()));
         hits.push(Hit {
             kind: "signature".into(),
             key: name.to_string(),
             change: change.id.clone(),
-            other,
+            other: who.change,
+            other_commit,
             other_landed: true,
             at: def_place(sc),
             other_at: Place {
@@ -262,23 +280,40 @@ pub fn main_user_hits(
 }
 
 /// 给人和 agent 看的一句话。
-pub fn describe(h: &Hit) -> String {
+pub fn describe(h: &Hit, all_dirs: &[&str]) -> String {
     let old = h.old_signature.as_deref().unwrap_or("");
     let new = h.new_signature.as_deref().unwrap_or("");
     if h.deletes {
-        let who = match &h.other {
-            Some(o) => format!("已经落地的改动 {}", short_id(o)),
-            None => "主干".to_string(),
+        let who = if h.other_commit.is_some() {
+            hit_main_label(h)
+        } else if let Some(o) = &h.other {
+            format!("已经落地的改动 {}", short_id(o))
+        } else {
+            "主干".to_string()
         };
         return format!(
             "这里改了 `{}` 的签名（在 {}）：`{old}` → `{new}`，{who}新写的地方还按旧的用：{}:{}；这样落地主干会坏，先把旧的留着，或者跟上主干把那里一起改掉",
             h.key, h.at.file, h.other_at.file, h.other_at.line
         );
     }
-    let (who, then) = match (&h.other, h.other_landed) {
-        (Some(o), true) => (format!("改动 {} 已经落地", short_id(o)), "跟上主干按新的改"),
-        (None, _) => ("主干上".to_string(), "跟上主干按新的改"),
-        (Some(o), false) => (format!("改动 {} 还没落地", short_id(o)), "它落地后这里会坏"),
+    let (who, then) = if h.other_landed {
+        let w = if h.other_commit.is_some() {
+            hit_main_label(h)
+        } else if let Some(o) = &h.other {
+            format!("改动 {} 已经落地", short_id(o))
+        } else {
+            "主干上".to_string()
+        };
+        (w, "跟上主干按新的改")
+    } else {
+        let w = if h.other_dir.is_some() {
+            format!("{}还没落地", hit_peer_label(h, all_dirs))
+        } else if let Some(o) = &h.other {
+            format!("改动 {} 还没落地", short_id(o))
+        } else {
+            "另一个并行工作目录".to_string()
+        };
+        (w, "它落地后这里会坏")
     };
     format!(
         "{who}，把 `{}` 的签名改了（在 {}）：`{old}` → `{new}`；这里新写的地方还按旧的用：{}:{}，{then}",
@@ -286,32 +321,48 @@ pub fn describe(h: &Hit) -> String {
     )
 }
 
-/// 给正在干活的 agent 看的一句话（不含内部改动号与 aigit 术语）。
-pub fn describe_for_agent(h: &Hit) -> String {
+/// 给正在干活的 agent 看的一句话（指明对方目录名与改动短号，或主干提交短号）。
+pub fn describe_for_agent(h: &Hit, all_dirs: &[&str]) -> String {
     let old = h.old_signature.as_deref().unwrap_or("");
     let new = h.new_signature.as_deref().unwrap_or("");
     if h.deletes {
         return format!(
-            "这里改了 `{}` 的签名（在 {}）：`{old}` → `{new}`，主干 `aigit/main` 新写的代码还按旧签名在用：{}:{}；{MERGE_MAIN}",
-            h.key, h.at.file, h.other_at.file, h.other_at.line
+            "这里改了 `{}` 的签名（在 {}）：`{old}` → `{new}`，{}新写的代码还按旧签名在用：{}:{}；{MERGE_MAIN}",
+            h.key,
+            h.at.file,
+            hit_main_label(h),
+            h.other_at.file,
+            h.other_at.line
         );
     }
     if h.other_landed {
         format!(
-            "主干 `aigit/main` 已经把 `{}` 的签名改了（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}；{MERGE_MAIN}",
-            h.key, h.other_at.file, h.at.file, h.at.line
+            "{}已经把 `{}` 的签名改了（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}；{MERGE_MAIN}",
+            hit_main_label(h),
+            h.key,
+            h.other_at.file,
+            h.at.file,
+            h.at.line
         )
     } else {
         format!(
-            "另一个并行工作目录正在改 `{}` 的签名（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}，对方合入主干后这里会编不过",
-            h.key, h.other_at.file, h.at.file, h.at.line
+            "{}正在改 `{}` 的签名（在 {}）：`{old}` → `{new}`；这里新写的代码还按旧签名在用：{}:{}，对方合入主干后这里会编不过",
+            hit_peer_label(h, all_dirs),
+            h.key,
+            h.other_at.file,
+            h.at.file,
+            h.at.line
         )
     }
 }
 
-/// 先扩后收：给改了签名、尚未合入主干的工作目录的提醒，按改签名的文件分组（不含内部改动号与术语）。
-pub fn widen_notes_for_agent(hits: &[Hit], change: &str) -> BTreeMap<String, Vec<String>> {
-    let mut by_name: BTreeMap<&str, (BTreeSet<&str>, &Hit)> = BTreeMap::new();
+/// 先扩后收：给改了签名、尚未合入主干的工作目录的提醒，按改签名的文件分组，同时返回涉及的对方目录标签列表。
+pub fn widen_notes_for_agent(
+    hits: &[Hit],
+    change: &str,
+    all_dirs: &[&str],
+) -> BTreeMap<String, Vec<(Vec<String>, String)>> {
+    let mut by_name: BTreeMap<&str, (BTreeMap<String, String>, &Hit)> = BTreeMap::new();
     for h in hits {
         if h.active
             && h.kind == "signature"
@@ -319,26 +370,35 @@ pub fn widen_notes_for_agent(hits: &[Hit], change: &str) -> BTreeMap<String, Vec
             && !h.other_landed
             && h.other.as_deref() == Some(change)
         {
+            let label = target_peer_label(h, all_dirs);
+            let place = format!("{}:{}", h.at.file, h.at.line);
             by_name
                 .entry(&h.key)
-                .or_insert_with(|| (BTreeSet::new(), h))
+                .or_insert_with(|| (BTreeMap::new(), h))
                 .0
-                .insert(&h.change);
+                .entry(label)
+                .or_insert(place);
         }
     }
-    let mut by_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut by_file: BTreeMap<String, Vec<(Vec<String>, String)>> = BTreeMap::new();
     for (name, (users, h)) in by_name {
+        let labels: Vec<String> = users.keys().cloned().collect();
+        let details: Vec<String> = users
+            .into_iter()
+            .map(|(label, place)| format!("{label}，{place}"))
+            .collect();
         let line = format!(
-            "这里改了 `{name}` 的签名（在 {}）：`{}` → `{}`，还有 {} 个并行工作目录按旧签名在用。先把旧的留着（新签名换个名字，或留一个按旧签名转调的），等对方改完再收",
+            "这里改了 `{name}` 的签名（在 {}）：`{}` → `{}`，还有 {} 个并行工作目录按旧签名在用（{}）。先把旧的留着（新签名换个名字，或留一个按旧签名转调的），等对方改完再收",
             h.other_at.file,
             h.old_signature.as_deref().unwrap_or(""),
             h.new_signature.as_deref().unwrap_or(""),
-            users.len(),
+            labels.len(),
+            details.join("、"),
         );
         by_file
             .entry(h.other_at.file.clone())
             .or_default()
-            .push(line);
+            .push((labels, line));
     }
     by_file
 }
