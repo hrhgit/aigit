@@ -272,13 +272,15 @@ fn collect_local_mail_alarms(state: &State, alarms: &mut Vec<Value>) -> Result<(
                 m.id
             )
         };
-        alarms.push(json!({
+        let mut alarm = json!({
             "kind": format!("local_mail:{}:{}", m.state, m.id),
             "text": text,
             "since": m.updated,
-            "mail": m.id,
+            "id": m.id,
             "state": m.state,
-        }));
+        });
+        crate::compat::add_legacy_mail_id_field(&mut alarm, m.id);
+        alarms.push(alarm);
     }
     Ok(())
 }
@@ -322,16 +324,18 @@ fn collect_mail_status(
                     m.path,
                     s.as_str(),
                 );
-                alarms.push(json!({
+                let mut alarm = json!({
                     "kind": mail_alarm_kind(m.id, &m.state),
                     "text": text,
                     "since": m.created,
                     "machine": m.machine,
                     "path": m.path,
-                    "mail": m.id,
+                    "id": m.id,
                     "change": m.change,
                     "state": m.state,
-                }));
+                });
+                crate::compat::add_legacy_mail_id_field(&mut alarm, m.id);
+                alarms.push(alarm);
             }
             Some(s @ (MailState::New | MailState::Taken)) => {
                 let waited = now.saturating_sub(m.created);
@@ -347,17 +351,19 @@ fn collect_mail_status(
                             m.id, m.path, waited
                         )
                     };
-                    alarms.push(json!({
+                    let mut alarm = json!({
                         "kind": format!("mail:stale:{}", m.id),
                         "text": text,
                         "since": m.created,
                         "machine": m.machine,
                         "path": m.path,
-                        "mail": m.id,
+                        "id": m.id,
                         "change": m.change,
                         "state": m.state,
                         "waited": waited,
-                    }));
+                    });
+                    crate::compat::add_legacy_mail_id_field(&mut alarm, m.id);
+                    alarms.push(alarm);
                 }
             }
             Some(MailState::Done) => {}
@@ -367,16 +373,18 @@ fn collect_mail_status(
                     "信 {}（改动 {short_c}，机器 {short_m} 的目录 {}）处于不认识的状态 {:?}：可运行 aigit upstream dismiss {kind} 清除",
                     m.id, m.path, m.state,
                 );
-                alarms.push(json!({
+                let mut alarm = json!({
                     "kind": kind,
                     "text": text,
                     "since": m.created,
                     "machine": m.machine,
                     "path": m.path,
-                    "mail": m.id,
+                    "id": m.id,
                     "change": m.change,
                     "state": m.state,
-                }));
+                });
+                crate::compat::add_legacy_mail_id_field(&mut alarm, m.id);
+                alarms.push(alarm);
             }
         }
     }

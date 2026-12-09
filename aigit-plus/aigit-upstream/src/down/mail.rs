@@ -152,7 +152,8 @@ fn report_mail_done(
     state: &str,
     result: &str,
 ) -> Result<bool> {
-    let mut req = json!({"op": "mail_done", "mail": id, "state": state, "result": result});
+    let mut req = json!({"op": "mail_done", "id": id, "state": state, "result": result});
+    crate::compat::add_legacy_mail_id_field(&mut req, id);
     if !box_id.is_empty() {
         req["mail_box"] = json!(box_id);
     }
@@ -246,7 +247,8 @@ fn claim_mail(
         return Ok(None);
     }
     let claim = m.state.prepare_mail(box_id, mail.id)?;
-    let mut take_req = json!({"op": "mail_take", "mail": mail.id, "claim": claim});
+    let mut take_req = json!({"op": "mail_take", "id": mail.id, "claim": claim});
+    crate::compat::add_legacy_mail_id_field(&mut take_req, mail.id);
     if !box_id.is_empty() {
         take_req["mail_box"] = json!(box_id);
     }
@@ -313,26 +315,14 @@ fn check_mail_dir(m: &Machine, mail: &Mail) -> MailDir {
     MailDir::Ready
 }
 
-/// 在已核对存在的目录里跑那条 aigit 命令（有标准输入时原样透传）。
-/// 命令输出了含布尔 `ok` 的 JSON 对象时按 `ok` 判成败，否则按退出码判成败；失败输出按 64 KiB 截断。
+/// 在已核对存在的目录里跑那条 aigit 命令（与本机 `at` 共用 `run_aigit_in_dir`）；
+/// 写进信箱的失败结果在此按 64 KiB 截断。
 fn exec_mail(m: &Machine, mail: &Mail) -> (MailState, String) {
-    let runner = m.run.at(std::path::Path::new(&mail.path));
-    let mut args = vec!["-C", mail.path.as_str()];
-    args.extend(mail.args.iter().map(String::as_str));
-    let stdin = mail.stdin.as_deref().map(str::as_bytes);
-    match runner.aigit_out(&args, stdin) {
-        Ok(out) => {
-            let stdout = out.text();
-            let json_ok = serde_json::from_str::<Value>(stdout.trim())
-                .ok()
-                .filter(Value::is_object)
-                .and_then(|v| v.get("ok").and_then(Value::as_bool));
-            let succeeded = json_ok.unwrap_or(out.code == 0);
-            if succeeded {
-                return (MailState::Done, stdout);
-            }
-            let stdout_t = stdout.trim();
-            let stderr = out.stderr.trim();
+    match crate::at::run_aigit_in_dir(&m.run, &mail.path, &mail.args, mail.stdin.as_deref()) {
+        Ok(res) if res.code == 0 => (MailState::Done, res.output),
+        Ok(res) => {
+            let stdout_t = res.output.trim();
+            let stderr = res.stderr.trim();
             let body = match (stdout_t.is_empty(), stderr.is_empty()) {
                 (false, false) => format!("{stdout_t}\n{stderr}"),
                 (false, true) => stdout_t.to_string(),
@@ -341,9 +331,9 @@ fn exec_mail(m: &Machine, mail: &Mail) -> (MailState, String) {
             };
             let (head, truncated) = truncate_utf8(&body, MAX_FAILED_RESULT_BYTES);
             let msg = if truncated {
-                format!("退出码 {}：{head}\n…（输出已截断）", out.code)
+                format!("退出码 {}：{head}\n…（输出已截断）", res.code)
             } else {
-                format!("退出码 {}：{head}", out.code)
+                format!("退出码 {}：{head}", res.code)
             };
             (MailState::Failed, msg)
         }

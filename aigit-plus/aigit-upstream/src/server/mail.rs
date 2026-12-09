@@ -94,8 +94,10 @@ impl Server {
             Ok(m) => m,
             Err(rejected) => return Ok(rejected),
         };
-        let Some(id) = req["mail"].as_i64() else {
-            return Ok(fail("usage", "mail_take 要写 id"));
+        let id = match crate::compat::mail_id_from_req(req) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(fail("usage", "mail_take 要写 id")),
+            Err(msg) => return Ok(fail("usage", msg)),
         };
         let claim = req["claim"].as_str().unwrap_or("");
         if claim.is_empty() {
@@ -114,8 +116,10 @@ impl Server {
             Ok(m) => m,
             Err(rejected) => return Ok(rejected),
         };
-        let Some(id) = req["mail"].as_i64() else {
-            return Ok(fail("usage", "mail_done 要写 id"));
+        let id = match crate::compat::mail_id_from_req(req) {
+            Ok(Some(id)) => id,
+            Ok(None) => return Ok(fail("usage", "mail_done 要写 id")),
+            Err(msg) => return Ok(fail("usage", msg)),
         };
         let Some(state) = req["state"].as_str().filter(|s| !s.is_empty()) else {
             return Ok(fail("usage", "mail_done 要写 state"));

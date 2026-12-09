@@ -70,7 +70,7 @@ enum Cmd {
         /// 把标准输入原样透传给目标目录里运行的 aigit 命令（如 agent tell --paths-from -）
         #[arg(long)]
         stdin: bool,
-        /// 从标准输入读取 JSON 对象（`{"change","args","stdin","meta"}`，供插件库结构化调用）
+        /// 从标准输入读取 JSON 对象（`{"change","args","stdin","meta","machine","dir"}`，供插件库结构化调用）
         #[arg(long, conflicts_with_all = ["change", "stdin", "args"])]
         input_json: bool,
         /// aigit 命令的参数
@@ -286,7 +286,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                     .unwrap_or(1) as i32;
                 return Ok(code);
             }
-            let text = match v["mail"].as_i64() {
+            let text = match v["id"].as_i64().or_else(|| v["mail"].as_i64()) {
                 Some(id) => format!(
                     "放进了机器 {} 的信箱（第 {id} 封）",
                     v["machine"].as_str().unwrap_or("")

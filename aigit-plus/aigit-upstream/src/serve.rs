@@ -176,13 +176,13 @@ fn update_session(session: &Mutex<Session>, req: &Value, answer: &Value) {
             }
         }
         Some("mail_take") if answer["ok"] == true => {
-            if let Some(id) = req["mail"].as_i64() {
+            if let Ok(Some(id)) = crate::compat::mail_id_from_req(req) {
                 let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
                 s.told_mail.insert(id);
             }
         }
         Some("mail_done") if answer["ok"] == true => {
-            if let Some(id) = req["mail"].as_i64() {
+            if let Ok(Some(id)) = crate::compat::mail_id_from_req(req) {
                 let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
                 s.told_mail.remove(&id);
             }
@@ -504,7 +504,7 @@ mod tests {
         }
         update_session(
             &session,
-            &json!({"op": "mail_done", "mail": 7, "state": "done"}),
+            &json!({"op": "mail_done", "id": 7, "state": "done"}),
             &json!({"ok": true, "changed": true}),
         );
         assert!(!session.lock().unwrap().told_mail.contains(&7));

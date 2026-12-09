@@ -224,7 +224,29 @@ fn send_tell_by_change_routes_remote_through_upstream_at() {
         ])
     );
     assert_eq!(sent["stdin"], "a.rs\n");
+    assert_eq!(sent["machine"], "m-far");
+    assert_eq!(sent["dir"], "/far/w");
     assert!(sent.get("meta").is_none());
+
+    // 放信回答仅含新字段 `id`（不含旧字段 `mail`）时同样归类为 Queued。
+    let r_id_only = send_tell_with(
+        Path::new("."),
+        &TellReq {
+            target: TellTarget::RemoteChange("12345678"),
+            ..req
+        },
+        |_, _, _| {
+            ok_json(json!({
+                "ok": true,
+                "ran": false,
+                "id": 99,
+                "mail_box": "box-bbb",
+                "machine": "m-far",
+                "dir": "/far/w"
+            }))
+        },
+    );
+    assert_eq!(r_id_only.outcome.mail_id(), Some(99));
 }
 
 #[test]

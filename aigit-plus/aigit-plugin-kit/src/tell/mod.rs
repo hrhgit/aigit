@@ -174,9 +174,10 @@ where
     let input = stdin_text.as_deref().map(str::as_bytes);
     match resolved {
         ResolvedTarget::Local(dir) => run_local(cwd, &dir, &tell_args, input, &mut run),
-        ResolvedTarget::Remote(change) => run_remote(
+        ResolvedTarget::Remote { change, resolved } => run_remote(
             cwd,
             &change,
+            resolved.as_ref().map(|(m, d)| (m.as_str(), d.as_str())),
             &tell_args,
             stdin_text.as_deref(),
             confirm_only,
@@ -255,7 +256,10 @@ pub(crate) fn parse_mail_state_checked(said: &Value, expect: MailExpect<'_>) -> 
 
 enum ResolvedTarget {
     Local(String),
-    Remote(String),
+    Remote {
+        change: String,
+        resolved: Option<(String, String)>,
+    },
 }
 
 fn build_tell_args<'a>(
@@ -325,7 +329,10 @@ where
         TellTarget::LocalDir(dir) => Ok(ResolvedTarget::Local(dir.to_string())),
         TellTarget::RemoteChange(change) => {
             if allow_remote {
-                Ok(ResolvedTarget::Remote(change.to_string()))
+                Ok(ResolvedTarget::Remote {
+                    change: change.to_string(),
+                    resolved: None,
+                })
             } else {
                 Err(Box::new(simple_report(TellOutcome::DirRemote, Value::Null)))
             }
@@ -344,11 +351,19 @@ where
             if !exec.ok || !crate::center::is_ok_response(&shown) {
                 return Err(Box::new(simple_report(TellOutcome::DirUnknown, shown)));
             }
+            let full_change = shown["change"]["id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(change)
+                .to_string();
             match parse_change_side(&shown["dir"]) {
                 Ok(Side::Here(dir)) => Ok(ResolvedTarget::Local(dir)),
-                Ok(Side::Remote { .. }) => {
+                Ok(Side::Remote { machine, path }) => {
                     if allow_remote {
-                        Ok(ResolvedTarget::Remote(change.to_string()))
+                        Ok(ResolvedTarget::Remote {
+                            change: full_change,
+                            resolved: Some((machine, path)),
+                        })
                     } else {
                         Err(Box::new(simple_report(TellOutcome::DirRemote, shown)))
                     }
@@ -409,6 +424,7 @@ where
 fn run_remote<F>(
     cwd: &Path,
     change: &str,
+    resolved: Option<(&str, &str)>,
     tell_args: &[&str],
     stdin_text: Option<&str>,
     confirm_only: bool,
@@ -426,6 +442,10 @@ where
         "change": change,
         "args": child_args,
     });
+    if let Some((machine, dir)) = resolved {
+        payload["machine"] = json!(machine);
+        payload["dir"] = json!(dir);
+    }
     if let Some(s) = stdin_text {
         payload["stdin"] = json!(s);
     }
@@ -522,7 +542,7 @@ fn classify_remote_response(ok: bool, answer: &Value, stderr: &str) -> TellOutco
                 confirmed: child["confirmed"] == Value::Bool(true),
             };
         }
-        if let Some(mail_id) = answer["mail"].as_i64() {
+        if let Some(mail_id) = answer["id"].as_i64().or_else(|| answer["mail"].as_i64()) {
             return TellOutcome::Queued {
                 mail_id,
                 mail_box: answer["mail_box"]

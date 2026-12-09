@@ -150,6 +150,24 @@ pub fn server_supports_mail_take(m: &Machine) -> bool {
     m.supports_op("mail_take")
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认所有调用方均改为读 `id` 而不再读旧字段 `mail` 时删除）。
+/// 为 `at` 放信回答、`mail_take`/`mail_done` 请求与 `status.alarms[]` 保留同值的旧字段 `"mail"`。
+pub fn add_legacy_mail_id_field(out: &mut Value, id: i64) {
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("mail".into(), json!(id));
+    }
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认所有客户端均发送 `"id"` 而不再只发旧字段 `"mail"` 时删除）。
+/// 服务器 `mail_take`/`mail_done` 同时接受新字段 `"id"` 与旧字段 `"mail"`；两者同时存在但值不同时拒绝。
+pub fn mail_id_from_req(req: &Value) -> std::result::Result<Option<i64>, &'static str> {
+    match (req["id"].as_i64(), req["mail"].as_i64()) {
+        (Some(a), Some(b)) if a != b => Err("请求里的 id 与旧字段 mail 不一致"),
+        (Some(a), _) | (_, Some(a)) => Ok(Some(a)),
+        (None, None) => Ok(None),
+    }
+}
+
 /// 过渡兼容（删除条件：2027-03-01 之后确认所有调用方均改为读 `data.*` 而不再读顶层字段时删除）。
 /// 为 `at` 本机执行失败的回答在顶层保留旧的 `ran`/`machine`/`dir`/`code`/`output` 5 个字段。
 pub fn add_legacy_at_failure_fields(
