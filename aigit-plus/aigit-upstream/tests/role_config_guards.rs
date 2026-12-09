@@ -121,7 +121,7 @@ fn fatal_role_conflicts_rejected_uniformly_across_all_entrypoints() {
         w.git(&a.repo, &["config", "aigit-upstream.remote", "origin"]);
         let git = Git::discover(&a.repo, false).unwrap();
 
-        // 1. 服务器侧入口：hello、main_in、转发写请求、信箱 RPC。
+        // 1. 服务器侧入口：hello、main_in、转发写请求、信箱 RPC，以及全部 8 个只读转发 RPC。
         let srv = Server::open_with(&a.repo, w.runner(&git.common_dir)).unwrap();
         let mut conn = ConnSession::default();
         for req in [
@@ -133,6 +133,14 @@ fn fatal_role_conflicts_rejected_uniformly_across_all_entrypoints() {
             json!({"op": "mail", "machine": "m-other"}),
             json!({"op": "mail_take", "mail": 1, "claim": "c1"}),
             json!({"op": "mail_done", "mail": 1, "state": "done", "result": "ok"}),
+            json!({"op": "entry", "entry": 1}),
+            json!({"op": "show", "id": ca}),
+            json!({"op": "latest", "open": true}),
+            json!({"op": "events", "since": 0, "limit": 10}),
+            json!({"op": "main"}),
+            json!({"op": "queue", "all": false}),
+            json!({"op": "changes", "all": false}),
+            json!({"op": "status", "change": ca}),
         ] {
             let ans = srv.handle_in_session(&mut conn, &req);
             assert_eq!(

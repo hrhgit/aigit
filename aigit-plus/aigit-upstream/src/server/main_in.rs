@@ -295,6 +295,9 @@ mod tests {
         };
         let srv = Server {
             run: crate::run::Runner::new(&git.common_dir),
+            config_watch: std::sync::Mutex::new(aigit_plugin_kit::git::ConfigWatch::new(
+                &git.common_dir,
+            )),
             git,
             stream: std::sync::Mutex::new(None),
         };

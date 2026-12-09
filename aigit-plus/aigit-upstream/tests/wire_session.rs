@@ -112,6 +112,15 @@ fn server_session_guard_rejects_missing_and_stale_sessions_for_all_writes() {
     }));
     assert_eq!(stale["ok"], false, "旧会话 client_alarms 应被拒：{stale}");
     assert_eq!(stale["error"], "stale_session", "{stale}");
+
+    // 旧会话发 op:"mail" 同样按“要会话”拒绝，不在表里的操作仍回 usage。
+    let stale_mail = c1.rpc(json!({"op": "mail", "machine": "m1"}));
+    assert_eq!(stale_mail["ok"], false, "旧会话 mail 应被拒：{stale_mail}");
+    assert_eq!(stale_mail["error"], "stale_session", "{stale_mail}");
+
+    let unknown = c2.rpc(json!({"op": "no_such_server_op"}));
+    assert_eq!(unknown["ok"], false, "{unknown}");
+    assert_eq!(unknown["error"], "usage", "{unknown}");
 }
 
 #[test]
