@@ -103,7 +103,8 @@ pub fn mounted(mountpoint: &Path) -> bool {
         .any(|l| l.split(' ').nth(4) == Some(want.as_str()))
 }
 
-/// 隔离 git 全局/系统配置并把 `AIGIT_EXE` 指到本工作区编出的 `aigit`。
+/// 隔离 git 全局/系统配置，把 `AIGIT_EXE` 与 `PATH` 指到本工作区编出的 `aigit` 与 `aigit-readfs`，
+/// 防止宿主机已装的旧版本混入 `aigit.followCommand = "aigit readfs cow follow"` 调用。
 pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
     let config = lab.path("gitconfig");
     if !config.exists() {
@@ -112,9 +113,18 @@ pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
             "[user]\n\tname = t\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n",
         );
     }
-    let aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let readfs_bin = Path::new(env!("CARGO_BIN_EXE_aigit-readfs"));
+    let aigit = aigit_plugin_kit::testing::aigit_bin(readfs_bin);
+    let mut own_dirs = vec![readfs_bin.parent().unwrap().to_path_buf()];
+    if let Some(aigit_dir) = aigit.parent()
+        && !own_dirs.iter().any(|d| d == aigit_dir)
+    {
+        own_dirs.push(aigit_dir.to_path_buf());
+    }
+    let path = aigit_plugin_kit::testing::test_path(own_dirs);
     aigit_plugin_kit::aigit::clear_detached_env(cmd);
-    cmd.env("GIT_CONFIG_GLOBAL", config)
+    cmd.env("PATH", path)
+        .env("GIT_CONFIG_GLOBAL", config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("AIGIT_EXE", aigit)
 }

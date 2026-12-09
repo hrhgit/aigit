@@ -4,12 +4,7 @@
 //! 是 126（找不到是 127）；别的（卸不掉、写不了 `--out`）是 124。命令自己也可能用这几个
 //! 数，要分清就看 JSON 的 `ok`。
 
-mod cli_connect;
-mod cli_cow;
-mod cli_follow;
-mod cli_run;
-mod cli_setup;
-mod cli_setup_io;
+mod cli;
 
 use aigit_readfs::{Error, Mount, Record};
 use clap::{Parser, Subcommand};
@@ -55,7 +50,7 @@ enum Cmd {
     /// 写时复制：把一个层目录叠在只读的下层上挂出来
     Cow {
         #[command(subcommand)]
-        cmd: cli_cow::CowCmd,
+        cmd: cli::cow::CowCmd,
     },
     /// 卸掉被杀掉的进程留下的挂载点（不给参数时清全部；给了 --mountpoint 或 --layer 时只清那一处）
     Clean {
@@ -85,9 +80,9 @@ fn main() {
     let code = match cli.cmd {
         Cmd::Run { dir, out, command } => {
             let mount = |cwd: &Path| Mount::new(dir.as_deref().unwrap_or(cwd));
-            cli_run::run(mount, out.as_deref(), &command)
+            cli::run::run(mount, out.as_deref(), &command)
         }
-        Cmd::Cow { cmd } => cli_cow::main(cmd),
+        Cmd::Cow { cmd } => cli::cow::main(cmd),
         Cmd::Clean { mountpoint, layer } => clean(mountpoint.as_deref(), layer.as_deref()),
         Cmd::Check => match aigit_readfs::check() {
             Ok(()) => {

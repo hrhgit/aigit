@@ -117,12 +117,17 @@ pub fn prune(opts: &PruneOptions) -> Result<PruneReport> {
         Some(r) => Some(RepoCtx::discover(r)?),
         None => None,
     };
-    Ok(run_prune(
-        opts,
-        RunMode::Manual,
-        ctx.as_ref().map(|c| c.common_dir.as_path()),
-    )?
-    .expect("manual prune returns report"))
+    prune_with_common_dir(opts, ctx.as_ref().map(|c| c.common_dir.as_path()))
+}
+
+/// 已有 `common_dir` 时直接清理，避免重复发现仓库（C6）。
+#[doc(hidden)]
+pub fn prune_with_common_dir(
+    opts: &PruneOptions,
+    common_dir: Option<&Path>,
+) -> Result<PruneReport> {
+    crate::imp::check_platform()?;
+    Ok(run_prune(opts, RunMode::Manual, common_dir)?.expect("manual prune returns report"))
 }
 
 /// 供 `cow prune --auto` 调用：复用同一把 `.prune.lock`、同一冷却与同一清理实现。
@@ -130,13 +135,20 @@ pub fn prune(opts: &PruneOptions) -> Result<PruneReport> {
 pub fn prune_auto(repo: &Path, store: &Path) -> Result<Option<PruneReport>> {
     crate::imp::check_platform()?;
     let ctx = RepoCtx::from_gitdir(repo)?;
+    prune_auto_with_ctx(&ctx, store)
+}
+
+/// 已有 `RepoCtx` 时的自动清理入口（避免 `cow prune --auto` 重复发现仓库与读配置，C6）。
+#[doc(hidden)]
+pub fn prune_auto_with_ctx(ctx: &RepoCtx, store: &Path) -> Result<Option<PruneReport>> {
+    crate::imp::check_platform()?;
     let cfg = read_prune_config_from(&ctx.config)?;
     if cfg.threshold == 0 || is_never(cfg.expire) {
         return Ok(None);
     }
     let opts = PruneOptions {
         store: store.to_path_buf(),
-        repo: Some(repo.to_path_buf()),
+        repo: Some(ctx.git_dir.clone()),
         expire: cfg.expire,
         extra_layers: vec![],
         dry_run: false,

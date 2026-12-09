@@ -4,7 +4,14 @@
 //! - 读工作树配置只用一次 `git --git-dir=<wt_gitdir> config --includes --null --get-regexp ...`：
 //!   天然认 `config.worktree`、`[include]`/`[includeIf]`，工作树没挂着也能读，按 git 出现顺序后值覆盖前值；
 //! - 旧 `aigit.cow*` 键名与旧 `followCommand --layer` 兼容集中在 `compat.rs`；
-//! - 枚举工作树（含主工作树）、工作树→层发现与仓库查找各只保留唯一入口。
+//! - 枚举工作树（含主工作树）、工作树→层发现与仓库查找集中在 `config/worktrees.rs`。
+
+mod worktrees;
+
+pub use worktrees::{
+    WorktreeInfo, WorktreeLayer, find_repo, find_worktree_layer_by_path, layer_from_config,
+    layer_of, list_worktrees, read_layer_tree_gitdir, resolve_gitdir_pointer,
+};
 
 use crate::compat;
 use crate::slots::io_error;
@@ -50,27 +57,21 @@ pub struct RepoCtx {
     pub config: CowConfig,
 }
 
-/// 仓库里的一个工作树（含主工作树与 `<common_dir>/worktrees/*/` 链接工作树）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeInfo {
-    pub gitdir: PathBuf,
-    pub workdir: Option<PathBuf>,
-    pub is_main: bool,
-}
-
-/// 单个工作树对应的写时复制层信息。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeLayer {
-    /// 该工作树的主层目录（配置优先，兼容旧 `followCommand --layer`，再回退默认 `<gitdir>/aigit-cow`）。
-    pub layer: PathBuf,
-    pub layer_id: Option<String>,
-    /// 若工作树同时存在与 `layer` 不同的默认 `<gitdir>/aigit-cow`，一并记下供 `cow prune` 保护。
-    pub default_layer_dir: Option<PathBuf>,
-}
-
 impl RepoCtx {
     /// 从任意目录（仓根、链接工作树、`<wt_gitdir>` 或 bare 仓）建立一次仓库上下文。
     pub fn discover(dir: &Path) -> Result<Self> {
+        if let Some((git_dir, common_dir)) = fast_discover_gitdir(dir)? {
+            let data_dir = common_dir.join("aigit");
+            let config = read_cow_config(&git_dir)?;
+            let is_bare = config.repo_is_bare;
+            return Ok(Self {
+                git_dir,
+                common_dir,
+                data_dir,
+                is_bare,
+                config,
+            });
+        }
         let mut cmd = git::command(dir);
         cmd.args([
             "rev-parse",
@@ -160,6 +161,113 @@ impl RepoCtx {
             config_error: Some("config"),
         }
     }
+}
+
+fn has_git_env_override() -> bool {
+    const KEYS: [&str; 5] = [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_CEILING_DIRECTORIES",
+    ];
+    KEYS.iter().any(|k| std::env::var_os(k).is_some())
+}
+
+/// 零子进程快路识别仓根、链接工作树根、bare 仓与 `<wt_gitdir>`；
+/// 遇到子目录或设置 `GIT_*` 指路环境变量时返回 `Ok(None)`，由调用方回退 `git rev-parse`。
+fn fast_discover_gitdir(dir: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    if has_git_env_override() || !dir.is_dir() {
+        return Ok(None);
+    }
+    let root = fsutil::normalize_path(dir);
+    let dot_git = root.join(".git");
+    let candidate = if dot_git.is_dir() {
+        Some(dot_git)
+    } else if dot_git.is_file() {
+        std::fs::read_to_string(&dot_git)
+            .ok()
+            .map(|raw| resolve_gitdir_pointer(&root, &raw))
+    } else if root.join("HEAD").is_file() {
+        Some(root)
+    } else {
+        None
+    };
+    let Some(git_dir) = candidate else {
+        return Ok(None);
+    };
+    if !git_dir.join("HEAD").is_file() {
+        return Ok(None);
+    }
+    let common_dir = resolve_common_dir_from_gitdir(&git_dir)?;
+    if common_dir.join("objects").is_dir() && common_dir.join("refs").is_dir() {
+        Ok(Some((git_dir, common_dir)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// 仅解析仓库 `common_dir`（不读 `git config`）：优先走零子进程快路，子目录回退一次 `git rev-parse`。
+pub(crate) fn resolve_common_dir(dir: &Path) -> Result<PathBuf> {
+    if let Some((_, common)) = fast_discover_gitdir(dir)? {
+        return Ok(common);
+    }
+    let mut cmd = git::command(dir);
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    let out = git::output(&mut cmd, None)?;
+    if out.code != 0 {
+        return Err(Error::new(
+            "not_a_repo",
+            format!("{} 不在 git 仓库里：{}", dir.display(), out.stderr.trim()),
+        ));
+    }
+    Ok(fsutil::normalize_path(Path::new(out.text().trim())))
+}
+
+/// 原子写入全新工作树的 `<wt_gitdir>/config.worktree`（零 `git config` 子进程，C1 / C6）。
+/// `explicit_store` 仅在用户显式传 `--store` 时写入，默认不另记 `store`。
+pub fn write_worktree_config(
+    wt_gitdir: &Path,
+    bare: bool,
+    layer: &Path,
+    layer_id: &str,
+    explicit_store: Option<&Path>,
+) -> Result<()> {
+    let mut text = String::new();
+    if bare {
+        text.push_str("[core]\n\tbare = false\n");
+    }
+    text.push_str("[aigit]\n\tfollowCommand = ");
+    text.push_str(&quote_git_config_value(FOLLOW_COMMAND_VALUE));
+    text.push('\n');
+    text.push_str("[aigit-readfs]\n\tlayer = ");
+    text.push_str(&quote_git_config_value(&layer.display().to_string()));
+    text.push_str("\n\tlayerId = ");
+    text.push_str(&quote_git_config_value(layer_id));
+    text.push('\n');
+    if let Some(store) = explicit_store {
+        text.push_str("\tstore = ");
+        text.push_str(&quote_git_config_value(&store.display().to_string()));
+        text.push('\n');
+    }
+    let path = wt_gitdir.join("config.worktree");
+    fsutil::write_atomic(&path, text.as_bytes(), true, true).map_err(|e| io_error(&path, e))
+}
+
+fn quote_git_config_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn resolve_common_dir_from_gitdir(git_dir: &Path) -> Result<PathBuf> {
@@ -293,193 +401,12 @@ pub(crate) fn parse_config_records(stdout: &[u8]) -> CowConfig {
     cfg
 }
 
-/// 枚举仓库全部工作树（含主工作树与 `<common_dir>/worktrees/*/`），出错即报错不吞错（C4）。
-pub fn list_worktrees(common_dir: &Path) -> Result<Vec<WorktreeInfo>> {
-    let common_norm = fsutil::normalize_path(common_dir);
-    let main_workdir = if common_norm.file_name().and_then(|n| n.to_str()) == Some(".git") {
-        common_norm.parent().map(fsutil::normalize_path)
-    } else {
-        None
-    };
-    let mut out = vec![WorktreeInfo {
-        gitdir: common_norm.clone(),
-        workdir: main_workdir,
-        is_main: true,
-    }];
-
-    let wt_root = common_norm.join("worktrees");
-    let entries = match std::fs::read_dir(&wt_root) {
-        Ok(e) => e,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(out),
-        Err(e) => return Err(io_error(&wt_root, e)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| io_error(&wt_root, e))?;
-        let wt_gitdir = entry.path();
-        let meta = match std::fs::symlink_metadata(&wt_gitdir) {
-            Ok(m) => m,
-            Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(e) => return Err(io_error(&wt_gitdir, e)),
-        };
-        if !meta.is_dir() {
-            continue;
-        }
-        let workdir = match std::fs::read_to_string(wt_gitdir.join("gitdir")) {
-            Ok(raw) => resolve_gitdir_pointer(&wt_gitdir, &raw)
-                .parent()
-                .map(fsutil::normalize_path),
-            Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) => return Err(io_error(&wt_gitdir.join("gitdir"), e)),
-        };
-        out.push(WorktreeInfo {
-            gitdir: fsutil::normalize_path(&wt_gitdir),
-            workdir,
-            is_main: false,
-        });
-    }
-    Ok(out)
-}
-
-/// 唯一的工作树→层发现函数（C4）：`cow prune`、`cow unmount`/`mount`/`status` 与反查共用。
-pub fn layer_of(wt_gitdir: &Path) -> Result<Option<WorktreeLayer>> {
-    let cfg = read_cow_config(wt_gitdir)?;
-    layer_from_config(wt_gitdir, &cfg)
-}
-
-/// 已有 `CowConfig` 时直接推导层信息（避免重复跑 `git config`）。
-pub(crate) fn layer_from_config(
-    wt_gitdir: &Path,
-    cfg: &CowConfig,
-) -> Result<Option<WorktreeLayer>> {
-    let default_layer = wt_gitdir.join("aigit-cow");
-    let default_exists = match std::fs::symlink_metadata(&default_layer) {
-        Ok(m) if m.is_dir() => Some(fsutil::normalize_path(&default_layer)),
-        Ok(_) => None,
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(io_error(&default_layer, e)),
-    };
-    let configured = cfg
-        .layer
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(|| {
-            cfg.follow_cmd
-                .as_deref()
-                .and_then(compat::parse_follow_command_layer)
-        })
-        .map(|p| fsutil::normalize_path(&p));
-
-    let Some(layer) = configured.or_else(|| default_exists.clone()) else {
-        return Ok(None);
-    };
-    let extra_default = default_exists.filter(|d| *d != layer);
-    Ok(Some(WorktreeLayer {
-        layer,
-        layer_id: cfg.layer_id.clone(),
-        default_layer_dir: extra_default,
-    }))
-}
-
-/// 统一查仓库 `common_dir`（C11）：按 `--repo` → 当前目录 → 层的 `tree/.git` → 下层库 `.repo` 顺序查找，
-/// 不靠下层目录名猜。仅当显式 `--repo` 不是仓库时报错；其余顺序找不到返回 `Ok(None)`。
-pub fn find_repo(
-    explicit_repo: Option<&Path>,
-    cwd: Option<&Path>,
-    layer: Option<&Path>,
-    lower: Option<&Path>,
-) -> Result<Option<PathBuf>> {
-    if let Some(repo) = explicit_repo {
-        return Ok(Some(RepoCtx::discover(repo)?.common_dir));
-    }
-    if let Some(dir) = cwd
-        && let Ok(ctx) = RepoCtx::discover(dir)
-    {
-        return Ok(Some(ctx.common_dir));
-    }
-    if let Some(layer_dir) = layer
-        && let Some(wt_gitdir) = read_layer_tree_gitdir(layer_dir, None)
-        && let Ok(ctx) = RepoCtx::from_gitdir(&wt_gitdir)
-    {
-        return Ok(Some(ctx.common_dir));
-    }
-    if let Some(lower_dir) = lower
-        && let Some(store) = lower_dir.parent()
-        && let Some(recorded) = crate::lower::read_store_repo(store)
-        && let Ok(ctx) = RepoCtx::from_gitdir(&recorded)
-    {
-        return Ok(Some(ctx.common_dir));
-    }
-    Ok(None)
-}
-
-/// 从 `<layer>/tree/.git`（文件）解析层对应的 `<wt_gitdir>`。
-/// `base_hint` 在相对路径模式下是工作树/挂载点路径；若未给且 `<layer>` 本身是 `<wt_gitdir>/aigit-cow`，
-/// 优先识别 `<layer>/../gitdir` 对应的父目录。
-pub fn read_layer_tree_gitdir(layer: &Path, base_hint: Option<&Path>) -> Option<PathBuf> {
-    let dot_git = layer.join("tree").join(".git");
-    if dot_git.is_file()
-        && let Ok(raw) = std::fs::read_to_string(&dot_git)
-    {
-        let trimmed = raw.trim().trim_start_matches("gitdir:").trim();
-        let p = Path::new(trimmed);
-        if p.is_absolute() {
-            let resolved = fsutil::normalize_path(p);
-            if resolved.is_dir() {
-                return Some(resolved);
-            }
-        } else if let Some(base) = base_hint {
-            let resolved = resolve_gitdir_pointer(base, &raw);
-            if resolved.is_dir() {
-                return Some(resolved);
-            }
-        }
-    }
-    // 默认层位置 `<wt_gitdir>/aigit-cow`：直接从父目录找 `<wt_gitdir>/gitdir`。
-    if let Some(parent) = layer.parent()
-        && parent.join("gitdir").is_file()
-    {
-        return Some(fsutil::normalize_path(parent));
-    }
-    None
-}
-
-/// 在仓库 `common_dir` 里按工作树目录路径找对应的 `(WorktreeInfo, WorktreeLayer)`（C4）。
-pub fn find_worktree_layer_by_path(
-    common_dir: &Path,
-    target_workdir: &Path,
-) -> Result<Option<(WorktreeInfo, WorktreeLayer)>> {
-    let target_norm = fsutil::normalize_path(target_workdir);
-    for wt in list_worktrees(common_dir)? {
-        if wt.workdir.as_deref() == Some(target_norm.as_path()) {
-            if let Some(wl) = layer_of(&wt.gitdir)? {
-                return Ok(Some((wt, wl)));
-            }
-            return Ok(None);
-        }
-    }
-    Ok(None)
-}
-
-/// 解析 `.git` 文件或 `<wt_gitdir>/gitdir` 里的路径（兼容 `worktree.useRelativePaths = true`，M16）。
-/// `base_dir` 是指针文件所在的目录（对于 `<workdir>/.git` 是 `workdir`，对于 `<wt_gitdir>/gitdir` 是 `wt_gitdir`）。
-pub fn resolve_gitdir_pointer(base_dir: &Path, raw: &str) -> PathBuf {
-    let trimmed = raw.trim().trim_start_matches("gitdir:").trim();
-    let p = Path::new(trimmed);
-    let joined = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    };
-    fsutil::normalize_path(&joined)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parse_config_records_follows_git_last_wins_and_empty_clears() {
-        // 仓库级新键在前、工作树级旧键在后：后者胜出（作用域与 git 一致）；空值清空。
         let raw = b"core.bare\ntrue\0\
             extensions.worktreeconfig\ntrue\0\
             aigit-readfs.store\n/repo/store\0\
@@ -516,5 +443,47 @@ mod tests {
             PathBuf::from("/abs/path")
         );
         assert_eq!(expand_tilde("rel/path").unwrap(), PathBuf::from("rel/path"));
+    }
+
+    #[test]
+    fn write_worktree_config_roundtrips_special_chars_through_git() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-readfs-cfg-test-{}-{}",
+            std::process::id(),
+            crate::identity::random_hex_id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let status = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["init", "-q", "--bare"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(["config", "extensions.worktreeConfig", "true"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let wt_gitdir = root.join("worktrees").join("w1");
+        std::fs::create_dir_all(&wt_gitdir).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let tricky_layer = Path::new(r#"/tmp/dir with spaces/#hash;semi/"quote"\slash/layer"#);
+        let tricky_store = Path::new(r#"/tmp/my "store" #1/lowers"#);
+        let id = "0123456789abcdef0123456789abcdef";
+        write_worktree_config(&wt_gitdir, true, tricky_layer, id, Some(tricky_store)).unwrap();
+
+        let cfg = read_cow_config(&wt_gitdir).unwrap();
+        assert!(cfg.repo_is_bare);
+        assert!(cfg.worktree_config_enabled);
+        assert_eq!(cfg.follow_cmd.as_deref(), Some(FOLLOW_COMMAND_VALUE));
+        assert_eq!(cfg.layer.as_deref(), tricky_layer.to_str());
+        assert_eq!(cfg.layer_id.as_deref(), Some(id));
+        assert_eq!(cfg.store.as_deref(), tricky_store.to_str());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

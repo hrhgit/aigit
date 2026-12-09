@@ -6,15 +6,14 @@
 //!   宽限 2 秒内继续转发后续信号，超时仍未退出则补发 `SIGKILL`，保证不卡住卸载。
 
 use crate::{EXIT_NOT_FOUND, EXIT_SPAWN, add_record, emit, fail};
+use aigit_plugin_kit::fsutil::wait_backoff;
+use aigit_readfs::timeouts::{BACKOFF_INITIAL, BACKOFF_MAX, RUN_PGRP_EXIT_EXTRA, RUN_STOP_GRACE};
 use aigit_readfs::{Error, Mount, signal};
 use serde_json::json;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-
-/// 收到叫停信号后，给子进程（组）多长时间自行退出，超时再补 `SIGKILL`。
-const STOP_GRACE: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct RunSignals {
@@ -112,7 +111,7 @@ fn spawn_signal_watcher(state: Arc<(Mutex<RunSignals>, Condvar)>, own_pgrp: bool
             watch_signals_with(
                 &state,
                 own_pgrp,
-                STOP_GRACE,
+                RUN_STOP_GRACE,
                 signal::wait_stop,
                 signal::try_take_stop,
                 |pid, sig| signal::send(pid, sig, own_pgrp),
@@ -157,7 +156,7 @@ fn watch_signals_with(
             send(pid, next_sig);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let step = remaining.min(Duration::from_millis(50));
+        let step = remaining.min(BACKOFF_MAX);
         let s = lock.lock().unwrap_or_else(|e| e.into_inner());
         if s.done || (!own_pgrp && s.child_reaped) {
             return;
@@ -225,7 +224,7 @@ fn run_child(
         sig
     };
     if stop_sig.is_some() && own_pgrp {
-        wait_pgrp_exit(pid, STOP_GRACE + Duration::from_millis(500));
+        wait_pgrp_exit(pid, RUN_STOP_GRACE + RUN_PGRP_EXIT_EXTRA);
         finish_signals(state);
     }
     match status {
@@ -235,10 +234,9 @@ fn run_child(
 }
 
 fn wait_pgrp_exit(pid: u32, max_wait: Duration) {
-    let deadline = Instant::now() + max_wait;
-    while signal::pgrp_alive(pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let _ = wait_backoff(max_wait, BACKOFF_INITIAL, BACKOFF_MAX, || {
+        Ok::<Option<()>, ()>((!signal::pgrp_alive(pid)).then_some(()))
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -320,19 +318,17 @@ mod tests {
                 &watcher_state,
                 true,
                 Duration::from_millis(80),
-                || Ok(1), // 早到 SIGHUP
+                || Ok(1),
                 || extra.pop_front(),
                 |pid, sig| watcher_sent.lock().unwrap().push((pid, sig)),
             );
         });
 
-        // 等监听线程先记下早到信号并开始等 pid。
         let deadline = Instant::now() + Duration::from_secs(2);
         while state.0.lock().unwrap().first_sig.is_none() {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
         }
-        // 模拟 spawn 在早到信号之后完成：填上 pid 并通知。
         {
             let mut s = state.0.lock().unwrap();
             s.pid = Some(4242);
@@ -387,7 +383,6 @@ mod tests {
         let sent = Arc::new(Mutex::new(Vec::<(u32, i32)>::new()));
         let watcher_sent = Arc::clone(&sent);
 
-        // 非独立进程组模式下子进程已被回收，晚到信号既不向已复用风险的 PID 发信号，也不写入 first_sig。
         watch_signals_with(
             &state,
             false,

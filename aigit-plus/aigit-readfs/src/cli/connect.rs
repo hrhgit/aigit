@@ -1,15 +1,16 @@
-//! `aigit-readfs cow connect`、`cow unmount` 以及工作树层查找与挂载身份核对
-//! （S13、S14、S16、M11、M14、M16、M18）。
+//! `aigit-readfs cow connect`、`cow unmount` 以及工作树层查找（S13、S14、S16、M11、M14、M16、M18）。
 
-use crate::cli_setup::{SetupFailure, SetupWorktree, emit_setup_failure, setup_cow_worktree};
+use crate::cli::setup::{
+    SetupFailure, SetupMode, SetupWorktree, emit_setup_failure, setup_cow_worktree,
+};
 use crate::fail_with_data;
 use aigit_plugin_kit::{center, fsutil::normalize_path};
 use aigit_readfs::config::{RepoCtx, find_worktree_layer_by_path, layer_of};
 use aigit_readfs::teardown::{How, Target, teardown};
+use aigit_readfs::timeouts::UNMOUNT_WAIT;
 use aigit_readfs::{Error, Result, StopError, identity, lower};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// `cow connect` 的参数。
 pub struct Connect<'a> {
@@ -118,7 +119,7 @@ fn validate_name(path: &Path, explicit: Option<&str>) -> Result<String> {
 }
 
 /// M11：先核对中心已初始化并取当前主干；若传入 `--commit` 与主干不同，显式拒绝而不静默快进或误开改动。
-fn resolve_connect_commit(repo: &Path, commit: Option<&str>) -> Result<String> {
+fn resolve_connect_commit(ctx: &RepoCtx, repo: &Path, commit: Option<&str>) -> Result<String> {
     let said = center::request(repo, &json!({"op": "main"}))?;
     let main = said["main"]
         .as_str()
@@ -126,7 +127,7 @@ fn resolve_connect_commit(repo: &Path, commit: Option<&str>) -> Result<String> {
         .map(str::to_string)
         .ok_or_else(|| Error::new("no_main", "中心还没有主干提交，请先 aigit init"))?;
     if let Some(requested) = commit {
-        let resolved = lower::resolve(repo, requested)?;
+        let resolved = lower::resolve(&ctx.common_dir, requested)?;
         if resolved != main {
             return Err(Error::new(
                 "usage",
@@ -148,24 +149,27 @@ fn connect_inner(ask: &Connect) -> std::result::Result<Value, SetupFailure> {
         .map_err(|e| Error::new("io", format!("{}：{e}", ask.path.display())))?;
     let name = validate_name(&target_abs, ask.name)?;
     let branch = format!("aigit/{name}");
-    let commit = resolve_connect_commit(ask.repo, ask.commit)?;
+    let ctx = RepoCtx::discover(ask.repo)?;
+    let commit = resolve_connect_commit(&ctx, ask.repo, ask.commit)?;
 
     let done = setup_cow_worktree(&SetupWorktree {
-        repo: ask.repo,
+        ctx: &ctx,
         target: Some(ask.path),
         branch: &branch,
         store: ask.store,
         layer: ask.layer,
         commit: &commit,
-        keep_mounted: true,
-        enlist: true,
+        mode: SetupMode::Connect,
     })?;
 
+    let path_text = done.path.display().to_string();
     Ok(json!({
         "ok": true,
-        "path": done.path.display().to_string(),
+        "path": path_text,
+        "workdir": path_text,
         "branch": done.branch,
         "base": done.commit,
+        "commit": done.commit,
         "layer": done.layer.display().to_string(),
         "layer_id": done.layer_id,
         "lower": done.lower.display().to_string(),
@@ -216,7 +220,7 @@ fn unmount_inner(
                     layer: &layer_path,
                     mountpoint: mp.as_deref(),
                     expected_layer_id: expected_id.as_deref(),
-                    wait_timeout: Duration::from_secs(10),
+                    wait_timeout: UNMOUNT_WAIT,
                 },
                 how,
             )?;

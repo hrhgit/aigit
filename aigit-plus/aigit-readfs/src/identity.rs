@@ -10,8 +10,7 @@
 
 use crate::compat;
 use crate::config::{
-    self, WorktreeLayer, find_repo, find_worktree_layer_by_path, layer_of, read_layer_tree_gitdir,
-    resolve_gitdir_pointer,
+    self, WorktreeLayer, find_repo, layer_of, read_layer_tree_gitdir, resolve_gitdir_pointer,
 };
 use crate::slots::io_error;
 use crate::{Error, Result, imp};
@@ -376,42 +375,54 @@ pub fn verify_mount_identity(
     let mp_norm = target_mp.map(normalize_path);
 
     // 1. 若层自身关联着工作树（`tree/.git` 或 `<wt_gitdir>/aigit-cow`），核对工作树登记的层路径与层身份（M14）。
+    let mut checked_wt: Option<(PathBuf, WorktreeLayer)> = None;
     if let Some(wt_gitdir) = read_layer_tree_gitdir(&layer_norm, mp_norm.as_deref())
         && wt_gitdir.is_dir()
         && let Some(wl) = layer_of(&wt_gitdir)?
     {
         check_layer_matches_worktree(&layer_norm, actual_id.as_deref(), &wl, &wt_gitdir)?;
+        checked_wt = Some((wt_gitdir, wl));
     }
 
     // 2. 若目标挂载点属于仓库里已登记的某个工作树，核对注册层路径与层身份（M18 / C11）。
     let Some(mp) = mp_norm else {
         return Ok(());
     };
-    if let Some(common_dir) = find_repo(explicit_repo, cwd, Some(&layer_norm), lower)?
-        && let Some((_, wl)) = find_worktree_layer_by_path(&common_dir, &mp)?
-    {
-        if wl.layer != layer_norm {
-            return Err(Error::new(
-                "conflict",
-                format!(
-                    "挂载点 {} 已登记给写时复制层 {}，拒绝用 {} 顶替挂载",
-                    mp.display(),
-                    wl.layer.display(),
-                    layer_norm.display()
-                ),
-            ));
-        }
-        if let Some(want) = wl.layer_id.as_deref()
-            && actual_id.as_deref() != Some(want)
-        {
-            return Err(Error::new(
-                "conflict",
-                format!(
-                    "挂载点 {} 登记的层身份（{}）与当前层不符或缺失，拒绝挂载",
-                    mp.display(),
-                    &want[..8.min(want.len())]
-                ),
-            ));
+    if let Some(common_dir) = find_repo(explicit_repo, cwd, Some(&layer_norm), lower)? {
+        for wt in config::list_worktrees(&common_dir)? {
+            if wt.workdir.as_deref() != Some(mp.as_path()) {
+                continue;
+            }
+            let wl = match &checked_wt {
+                Some((gd, wl)) if *gd == wt.gitdir => Some(wl.clone()),
+                _ => layer_of(&wt.gitdir)?,
+            };
+            if let Some(wl) = wl {
+                if wl.layer != layer_norm {
+                    return Err(Error::new(
+                        "conflict",
+                        format!(
+                            "挂载点 {} 已登记给写时复制层 {}，拒绝用 {} 顶替挂载",
+                            mp.display(),
+                            wl.layer.display(),
+                            layer_norm.display()
+                        ),
+                    ));
+                }
+                if let Some(want) = wl.layer_id.as_deref()
+                    && actual_id.as_deref() != Some(want)
+                {
+                    return Err(Error::new(
+                        "conflict",
+                        format!(
+                            "挂载点 {} 登记的层身份（{}）与当前层不符或缺失，拒绝挂载",
+                            mp.display(),
+                            &want[..8.min(want.len())]
+                        ),
+                    ));
+                }
+            }
+            break;
         }
     }
     Ok(())

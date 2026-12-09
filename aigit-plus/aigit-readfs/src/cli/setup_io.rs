@@ -1,12 +1,14 @@
-//! 建写时复制工作树的底层 I/O、前置校验、可中断子进程与守护进程握手（S19、M10、M15）。
+//! 建写时复制工作树的底层 I/O、前置校验、可中断子进程（后台排空管道防死锁，C9）与守护进程握手（S19、M10、M15）。
 
 use crate::fail;
+use aigit_plugin_kit::fsutil::wait_backoff;
 use aigit_plugin_kit::{aigit, git};
+use aigit_readfs::timeouts::{BACKOFF_INITIAL, BACKOFF_MAX, DAEMON_EXIT_WAIT};
 use aigit_readfs::{Error, Result, signal};
 use serde_json::Value;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -42,11 +44,7 @@ pub(crate) fn check_interrupted() -> std::result::Result<(), SetupFailure> {
     Ok(())
 }
 
-pub(crate) fn canon(path: &Path) -> Result<PathBuf> {
-    std::fs::canonicalize(path).map_err(|e| Error::new("io", format!("{}：{e}", path.display())))
-}
-
-/// 可响应 `SIGINT`/`SIGTERM`/`SIGHUP` 中断的 git 子命令运行封装（M10）。
+/// 可响应 `SIGINT`/`SIGTERM`/`SIGHUP` 中断的 git 子命令运行封装（M10 / C9）。
 pub(crate) fn run_git_interruptible(
     cwd: &Path,
     args: &[&str],
@@ -59,14 +57,11 @@ pub(crate) fn run_git_interruptible(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| Error::new("git", format!("无法启动 git：{e}")))?;
-    let status = wait_child_interruptible(&mut child, "git", "等待 git 失败")?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| Error::new("git", format!("读取 git 输出失败：{e}")))?;
+    let (status, stdout, stderr) = wait_child_interruptible(&mut child, "git", "等待 git 失败")?;
     let got = git::Out {
         code: status.code().unwrap_or(-1),
-        stdout: out.stdout,
-        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
     };
     Ok(got.checked(|| format!("git {}", args.join(" ")))?.text())
 }
@@ -89,19 +84,18 @@ pub(crate) fn run_aigit_sync_interruptible(
     let mut child = cmd
         .spawn()
         .map_err(|e| Error::new("aigit", format!("没能运行 aigit sync：{e}")))?;
-    let status = wait_child_interruptible(&mut child, "aigit", "等待 aigit sync 失败")?;
-    let out = child
-        .wait_with_output()
-        .map_err(|e| Error::new("aigit", format!("读取 aigit sync 输出失败：{e}")))?;
+    let (status, stdout, stderr) =
+        wait_child_interruptible(&mut child, "aigit", "等待 aigit sync 失败")?;
     let sync_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    let said: Value = serde_json::from_slice(&stdout).unwrap_or(Value::Null);
     if !status.success() || said["ok"] == Value::Bool(false) {
+        let code = aigit_readfs::known_error_code(said["error"].as_str(), "aigit");
         let msg = said["message"]
             .as_str()
             .filter(|m| !m.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| {
-                let err = String::from_utf8_lossy(&out.stderr);
+                let err = String::from_utf8_lossy(&stderr);
                 let err = err.trim();
                 if err.is_empty() {
                     "aigit sync 失败".to_string()
@@ -109,30 +103,52 @@ pub(crate) fn run_aigit_sync_interruptible(
                     err.to_string()
                 }
             });
-        return Err(Error::new("aigit", msg).into());
+        return Err(Error::new(code, msg).into());
     }
     Ok((said, sync_ms))
 }
 
-fn wait_child_interruptible(
-    child: &mut std::process::Child,
+fn spawn_drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut r) = pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+/// 等子进程结束同时由后台线程持续排空 `stdout`/`stderr` 管道，避免输出超过 64 KiB 管道缓冲时父子死锁（C9）。
+pub(crate) fn wait_child_interruptible(
+    child: &mut Child,
     code: &'static str,
     label: &str,
-) -> std::result::Result<std::process::ExitStatus, SetupFailure> {
-    loop {
+) -> std::result::Result<(ExitStatus, Vec<u8>, Vec<u8>), SetupFailure> {
+    let out_reader = spawn_drain(child.stdout.take());
+    let err_reader = spawn_drain(child.stderr.take());
+    let mut step = BACKOFF_INITIAL;
+    let status = loop {
         if let Some(sig) = signal::try_take_stop() {
             let _ = child.kill();
             let _ = child.wait();
+            // 中断时不 join 管道读线程：子进程派生的孙进程（如脚本里的 sleep）可能仍握着写端，
+            // 立即返回中断信号以马上开始回滚。
+            drop(out_reader);
+            drop(err_reader);
             return Err(SetupFailure::Interrupted(sig));
         }
         if let Some(st) = child
             .try_wait()
             .map_err(|e| Error::new(code, format!("{label}：{e}")))?
         {
-            return Ok(st);
+            break st;
         }
-        std::thread::sleep(Duration::from_millis(15));
-    }
+        std::thread::sleep(step);
+        step = (step * 2).min(BACKOFF_MAX);
+    };
+    let stdout = out_reader.join().unwrap_or_default();
+    let stderr = err_reader.join().unwrap_or_default();
+    Ok((status, stdout, stderr))
 }
 
 /// 校验自定义 `--layer`：不能已被活挂载锁着，也不能是非空已有层（S19）。
@@ -219,6 +235,7 @@ pub(crate) fn spawn_mount_daemon(
     lower: &Path,
     layer: &Path,
     mountpoint: &Path,
+    common_dir: &Path,
 ) -> std::result::Result<(u32, Value), SetupFailure> {
     check_interrupted()?;
     let exe = std::env::current_exe().map_err(|e| Error::new("io", e.to_string()))?;
@@ -232,6 +249,8 @@ pub(crate) fn spawn_mount_daemon(
         .arg(layer)
         .arg("--mountpoint")
         .arg(mountpoint)
+        .arg("--repo")
+        .arg(common_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log));
@@ -246,7 +265,7 @@ pub(crate) fn spawn_mount_daemon(
 }
 
 fn wait_ready_line(
-    child: &mut std::process::Child,
+    child: &mut Child,
     mountpoint: &Path,
 ) -> std::result::Result<Option<std::io::Result<(usize, String)>>, SetupFailure> {
     let stdout = child.stdout.take().expect("piped stdout");
@@ -258,21 +277,25 @@ fn wait_ready_line(
         let _ = tx.send(res);
     });
     let deadline = Instant::now() + handshake_timeout();
+    let mut step = BACKOFF_INITIAL;
     loop {
         if let Some(sig) = signal::try_take_stop() {
             terminate_failed_daemon(child, mountpoint);
             return Err(SetupFailure::Interrupted(sig));
         }
-        match rx.recv_timeout(Duration::from_millis(25)) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(step.min(rem)) {
             Ok(res) => return Ok(Some(res)),
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline => {
+                step = (step * 2).min(BACKOFF_MAX);
+            }
             Err(_) => return Ok(None),
         }
     }
 }
 
 fn parse_daemon_ready(
-    child: &mut std::process::Child,
+    child: &mut Child,
     mountpoint: &Path,
     log_path: &Path,
     read_res: Option<std::io::Result<(usize, String)>>,
@@ -321,14 +344,11 @@ fn parse_daemon_ready(
     .into())
 }
 
-fn terminate_failed_daemon(child: &mut std::process::Child, mountpoint: &Path) {
+fn terminate_failed_daemon(child: &mut Child, mountpoint: &Path) {
     signal::send(child.id(), 15, false);
-    let exited = aigit_plugin_kit::fsutil::wait_backoff(
-        Duration::from_secs(1),
-        Duration::from_millis(5),
-        Duration::from_millis(50),
-        || Ok::<Option<()>, ()>(child.try_wait().ok().flatten().map(|_| ())),
-    )
+    let exited = wait_backoff(DAEMON_EXIT_WAIT, BACKOFF_INITIAL, BACKOFF_MAX, || {
+        Ok::<Option<()>, ()>(child.try_wait().ok().flatten().map(|_| ()))
+    })
     .ok()
     .flatten()
     .is_some();
@@ -340,4 +360,31 @@ fn terminate_failed_daemon(child: &mut std::process::Child, mountpoint: &Path) {
         aigit_readfs::Target::UnregisteredMount { mountpoint },
         aigit_readfs::How::Lazy,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// C9 第 3 条回归：子进程向 stdout 与 stderr 均写出远超 64 KiB 管道缓冲的数据时，
+    /// `wait_child_interruptible` 必须并发排空管道而不死锁，并完整收齐字节。
+    #[test]
+    fn wait_child_interruptible_drains_large_stdout_and_stderr_without_deadlock() {
+        let mut child = Command::new("sh")
+            .args([
+                "-c",
+                "head -c 262144 /dev/zero | tr '\\0' 'A'; head -c 262144 /dev/zero | tr '\\0' 'B' >&2",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (st, stdout, stderr) = wait_child_interruptible(&mut child, "io", "drain test")
+            .ok()
+            .unwrap();
+        assert!(st.success());
+        assert_eq!(stdout.len(), 262_144);
+        assert_eq!(stderr.len(), 262_144);
+    }
 }

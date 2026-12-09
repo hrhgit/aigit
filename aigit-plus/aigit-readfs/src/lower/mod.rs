@@ -20,8 +20,8 @@ pub use prune::{
 };
 #[doc(hidden)]
 pub use prune::{
-    PruneConfig, prune_auto, read_prune_config_from, read_prune_config_in,
-    spawn_auto_prune_if_needed,
+    PruneConfig, prune_auto, prune_auto_with_ctx, prune_with_common_dir, read_prune_config_from,
+    read_prune_config_in, spawn_auto_prune_if_needed,
 };
 
 use crate::linefile;

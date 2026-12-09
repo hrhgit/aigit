@@ -1,27 +1,41 @@
 //! 建写时复制工作树的唯一路径：`cow connect` 与 `cow init` 共用（M8、S19、S20、M10、M12、M15、M16）。
 //!
 //! 规则：
-//! - 建目录只走一条路：前置校验、信号屏蔽与中断检查、统一 `Rollback`（超时未卸时中止删底层防毁活挂）、
-//!   bare 仓库自动在 `config.worktree` 写 `core.bare = false`、兼容 `worktree.useRelativePaths`；
-//! - 配置键统一写 `aigit-readfs.*`（`layer`、`layerId`、`store`）与内核约定的 `aigit.followCommand`；
-//! - 追赶主干时传播 `swap_online` 错误，绝不吞错谎报下层（S20）。
+//! - 建目录只走一条路：共享一次 `RepoCtx`、前置校验、信号屏蔽与中断检查、统一 `Rollback`、
+//!   `git worktree add --lock` 一次原子加锁、零子进程原子写 `<wt_gitdir>/config.worktree`；
+//! - `aigit.followCommand` 固定写 `"aigit readfs cow follow"`，工作树配置只写 `aigit-readfs.layer`、
+//!   `aigit-readfs.layerId`（仅在显式传 `--store` 时另记 `aigit-readfs.store`）；
+//! - 追赶主干走统一的 `cli::swap::swap_to_commit`（含 `check-ignore` 拦截与错误传播，S20 / C8）。
 
-use crate::cli_follow::{move_dot_git, sh_quote};
-pub(crate) use crate::cli_setup_io::{SetupFailure, emit_setup_failure};
-use crate::cli_setup_io::{
-    attach_log_on_err, canon, check_custom_layer_unused, check_interrupted,
-    run_aigit_sync_interruptible, run_git_interruptible, run_git_quiet, spawn_mount_daemon,
+use crate::cli::canon;
+pub(crate) use crate::cli::setup_io::{SetupFailure, emit_setup_failure};
+use crate::cli::setup_io::{
+    attach_log_on_err, check_custom_layer_unused, check_interrupted, run_aigit_sync_interruptible,
+    run_git_interruptible, run_git_quiet, spawn_mount_daemon,
 };
-use aigit_readfs::config::{KEY_LAYER, KEY_LAYER_ID, KEY_STORE, RepoCtx, resolve_store};
+use crate::cli::swap::{CommitSwap, swap_to_commit};
+use aigit_readfs::config::{
+    FOLLOW_COMMAND_VALUE, RepoCtx, resolve_gitdir_pointer, write_worktree_config,
+};
 use aigit_readfs::teardown::{How, Target, teardown};
-use aigit_readfs::{Error, Mount, identity, lower, signal, slots};
+use aigit_readfs::timeouts::{ROLLBACK_KILL_WAIT, ROLLBACK_STOP_WAIT};
+use aigit_readfs::{Error, Mount, Result, identity, lower, signal, slots};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+/// 建写时复制工作树的模式：取代原来的 `keep_mounted`/`enlist` 双布尔组合（C6）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupMode {
+    /// `cow init`：建工作树并刷新 git 索引后即卸载。
+    Init,
+    /// `cow connect`：起后台 `cow mount` 守护，刷新索引后调 `aigit sync` 认领并追赶主干。
+    Connect,
+}
 
 /// 建写时复制工作树的统一输入。
 pub(crate) struct SetupWorktree<'a> {
-    pub repo: &'a Path,
+    pub ctx: &'a RepoCtx,
     /// `Some(path)`：挂到指定目录；`None`：用层目录对应的默认槽位（`cow init` 无 `--mountpoint`）。
     pub target: Option<&'a Path>,
     pub branch: &'a str,
@@ -30,10 +44,7 @@ pub(crate) struct SetupWorktree<'a> {
     pub layer: Option<&'a Path>,
     /// 已解析好的完整提交号。
     pub commit: &'a str,
-    /// `true`：`cow connect` 起后台 `cow mount` 守护；`false`：`cow init` 建完索引即卸载。
-    pub keep_mounted: bool,
-    /// `true`：`cow connect` 调 `aigit sync` 认领并追赶主干。
-    pub enlist: bool,
+    pub mode: SetupMode,
 }
 
 /// 统一建目录的产出。
@@ -95,7 +106,7 @@ impl Rollback {
                 layer,
                 mountpoint: self.workdir.as_deref(),
                 expected_layer_id: None,
-                wait_timeout: Duration::from_secs(5),
+                wait_timeout: ROLLBACK_STOP_WAIT,
             },
             How::Polite,
         );
@@ -107,7 +118,7 @@ impl Rollback {
                 layer,
                 mountpoint: self.workdir.as_deref(),
                 expected_layer_id: None,
-                wait_timeout: Duration::from_secs(3),
+                wait_timeout: ROLLBACK_KILL_WAIT,
             },
             How::Lazy,
         );
@@ -180,53 +191,38 @@ fn clean_custom_layer_dir(custom: &Path, preexisted: bool) {
     }
 }
 
+/// 把工作树里的 `.git` 文件挪进上层（支持跨文件系统与 `worktree.useRelativePaths`，M16）。
+fn move_dot_git(from: &Path, to: &Path) -> Result<PathBuf> {
+    let text = std::fs::read_to_string(from)
+        .map_err(|e| Error::new("io", format!("{}：{e}", from.display())))?;
+    aigit_plugin_kit::fsutil::write_atomic(to, text.as_bytes(), true, true)
+        .map_err(|e| Error::new("io", format!("{}：{e}", to.display())))?;
+    std::fs::remove_file(from).map_err(|e| Error::new("io", format!("{}：{e}", from.display())))?;
+    let base = from.parent().unwrap_or_else(|| Path::new("."));
+    Ok(resolve_gitdir_pointer(base, &text))
+}
+
 fn configure_worktree(
-    repo: &Path,
-    bare: bool,
-    workdir: &Path,
+    ctx: &RepoCtx,
     gitdir: &Path,
     layer: &Path,
     layer_id: &str,
-    store: &Path,
+    explicit_store: Option<&Path>,
 ) -> std::result::Result<String, SetupFailure> {
-    let exe = std::env::current_exe().map_err(|e| Error::new("io", e.to_string()))?;
-    let line = format!(
-        "{} cow follow --layer {} --store {}",
-        sh_quote(&exe.display().to_string()),
-        sh_quote(&layer.display().to_string()),
-        sh_quote(&store.display().to_string()),
-    );
-    let gd = format!("--git-dir={}", gitdir.display());
-    let layer_text = layer.display().to_string();
-    let store_text = store.display().to_string();
-    let wd_text = workdir.display().to_string();
-    run_git_interruptible(repo, &["config", "extensions.worktreeConfig", "true"])?;
-    // M12：bare 仓库启用 extensions.worktreeConfig 后，新链接工作树须显式写 core.bare = false。
-    if bare {
-        run_git_interruptible(repo, &[&gd, "config", "--worktree", "core.bare", "false"])?;
+    // 仅在仓库尚未开启 `extensions.worktreeConfig` 时写一次，避免每次建目录多起一个 git 进程（C6）。
+    if !ctx.config.worktree_config_enabled {
+        run_git_interruptible(
+            &ctx.common_dir,
+            &["config", "extensions.worktreeConfig", "true"],
+        )?;
     }
-    run_git_interruptible(
-        repo,
-        &[&gd, "config", "--worktree", "aigit.followCommand", &line],
-    )?;
-    run_git_interruptible(repo, &[&gd, "config", "--worktree", KEY_LAYER, &layer_text])?;
-    run_git_interruptible(repo, &[&gd, "config", "--worktree", KEY_LAYER_ID, layer_id])?;
-    run_git_interruptible(repo, &[&gd, "config", "--worktree", KEY_STORE, &store_text])?;
-    run_git_interruptible(
-        repo,
-        &[
-            "worktree",
-            "lock",
-            "--reason",
-            "aigit-readfs cow：挂上才有文件",
-            &wd_text,
-        ],
-    )?;
-    Ok(line)
+    write_worktree_config(gitdir, ctx.is_bare, layer, layer_id, explicit_store)?;
+    Ok(FOLLOW_COMMAND_VALUE.to_string())
 }
 
 fn enlist_and_catch_up(
-    repo: &Path,
+    ctx: &RepoCtx,
+    wt_gitdir: &Path,
     workdir: &Path,
     layer: &Path,
     store: &Path,
@@ -235,26 +231,30 @@ fn enlist_and_catch_up(
 ) -> std::result::Result<(String, PathBuf, f64), SetupFailure> {
     let (said, sync_ms) = run_aigit_sync_interruptible(workdir)?;
     check_interrupted()?;
-    // 若建目录间隙主干前进，换到新主干下层并严格传播 swap_online 错误，绝不吞错谎报（S20）。
+    // 若建目录间隙主干前进，走统一的 `swap_to_commit`（含 `check-ignore` 拦截与严格错误传播，S20 / C8）。
     if let Some(new_base) = said["base"].as_str()
         && !new_base.is_empty()
         && new_base != built_commit
     {
-        let held_next = lower::build_held(repo, store, new_base, Some(built_commit))?;
-        let next = held_next.built;
-        let paths = match held_next.diff_from {
-            Some(paths) => paths,
-            None => lower::diff_paths_raw(repo, built_commit, &next.commit)?,
-        };
-        aigit_readfs::swap_online(layer, &next.lower, Some(built_lower), &paths)?;
-        drop(held_next._lock);
-        return Ok((next.commit, next.lower, sync_ms));
+        let mut wt_ctx = ctx.clone();
+        wt_ctx.git_dir = wt_gitdir.to_path_buf();
+        let done = swap_to_commit(&CommitSwap {
+            ctx: &wt_ctx,
+            workdir,
+            layer,
+            store,
+            old_main: built_commit,
+            new_main: new_base,
+            told_paths: None,
+        })?;
+        return Ok((done.built.commit, done.built.lower, sync_ms));
     }
     Ok((built_commit.to_string(), built_lower.to_path_buf(), sync_ms))
 }
 
 struct PreparedWorktree {
     workdir: PathBuf,
+    gitdir: PathBuf,
     layer: PathBuf,
     layer_id: String,
     store: PathBuf,
@@ -267,28 +267,37 @@ fn prepare_worktree_and_layer(
     ask: &SetupWorktree,
     rollback: &mut Rollback,
     target_abs: &Path,
-    bare: bool,
     custom_layer_preexisted: Option<bool>,
 ) -> std::result::Result<PreparedWorktree, SetupFailure> {
-    let store_raw = resolve_store(ask.repo, ask.store)?;
+    let store_raw = ask.ctx.resolve_store(ask.store)?;
     std::fs::create_dir_all(&store_raw)
         .map_err(|e| Error::new("io", format!("{}：{e}", store_raw.display())))?;
     let store = canon(&store_raw)?;
 
     check_interrupted()?;
     let lower_start = Instant::now();
-    let from = lower::pick_from(ask.repo, &store, ask.commit);
-    let held_built = lower::build_held(ask.repo, &store, ask.commit, from.as_deref())?;
+    // 若目标下层已经在库里，直接跳过 `pick_from`（省去多余的 `git rev-parse commit^`）。
+    let from = if lower::path_in(&store, ask.commit).is_dir() {
+        None
+    } else {
+        lower::pick_from(&ask.ctx.common_dir, &store, ask.commit)
+    };
+    let held_built =
+        lower::build_held_resolved(&ask.ctx.common_dir, &store, ask.commit, from.as_deref())?;
     let lower_ms = lower_start.elapsed().as_secs_f64() * 1000.0;
 
     let target_text = target_abs.display().to_string();
+    // 原子加锁建工作树（单次 `git worktree add --lock`，省去单独 `git worktree lock` 子进程）。
     run_git_interruptible(
-        ask.repo,
+        &ask.ctx.common_dir,
         &[
             "worktree",
             "add",
             "-q",
             "--no-checkout",
+            "--lock",
+            "--reason",
+            "aigit-readfs cow：挂上才有文件",
             "-b",
             ask.branch,
             &target_text,
@@ -302,7 +311,7 @@ fn prepare_worktree_and_layer(
     let dot_git = workdir.join(".git");
     let raw_gitdir = std::fs::read_to_string(&dot_git)
         .map_err(|e| Error::new("io", format!("{}：{e}", dot_git.display())))?;
-    let gitdir_path = aigit_readfs::config::resolve_gitdir_pointer(&workdir, &raw_gitdir);
+    let gitdir_path = resolve_gitdir_pointer(&workdir, &raw_gitdir);
     rollback.gitdir = Some(gitdir_path.clone());
 
     let layer_raw = match ask.layer {
@@ -321,17 +330,12 @@ fn prepare_worktree_and_layer(
     let _ = move_dot_git(&dot_git, &upper_git)?;
     rollback.upper_git = Some(upper_git);
 
-    let follow_command = configure_worktree(
-        ask.repo,
-        bare,
-        &workdir,
-        &gitdir_path,
-        &layer,
-        &layer_id,
-        &store,
-    )?;
+    let explicit_store = ask.store.is_some().then_some(store.as_path());
+    let follow_command =
+        configure_worktree(ask.ctx, &gitdir_path, &layer, &layer_id, explicit_store)?;
     Ok(PreparedWorktree {
         workdir,
+        gitdir: gitdir_path,
         layer,
         layer_id,
         store,
@@ -350,8 +354,6 @@ pub(crate) fn setup_cow_worktree(
     let _ = signal::block_stop();
     check_interrupted()?;
 
-    let ctx = RepoCtx::discover(ask.repo)?;
-    let bare = ctx.is_bare;
     let custom_layer_preexisted = match ask.layer {
         Some(l) => Some(check_custom_layer_unused(l)?),
         None => None,
@@ -369,22 +371,16 @@ pub(crate) fn setup_cow_worktree(
         }
     };
     let (_, preexisted_target) = slots::preflight_mountpoint(&target_abs, None)?;
-    let mut rollback = Rollback::new(ask.repo, preexisted_target);
-    let prep = prepare_worktree_and_layer(
-        ask,
-        &mut rollback,
-        &target_abs,
-        bare,
-        custom_layer_preexisted,
-    )?;
-    if ask.keep_mounted {
-        finish_daemon_setup(ask, prep, &mut rollback, start)
-    } else {
-        finish_init_setup(ask, prep, &mut rollback, start)
+    let mut rollback = Rollback::new(&ask.ctx.common_dir, preexisted_target);
+    let prep =
+        prepare_worktree_and_layer(ask, &mut rollback, &target_abs, custom_layer_preexisted)?;
+    match ask.mode {
+        SetupMode::Connect => finish_connect_setup(ask, prep, &mut rollback, start),
+        SetupMode::Init => finish_init_setup(ask, prep, &mut rollback, start),
     }
 }
 
-fn finish_daemon_setup(
+fn finish_connect_setup(
     ask: &SetupWorktree,
     prep: PreparedWorktree,
     rollback: &mut Rollback,
@@ -392,7 +388,12 @@ fn finish_daemon_setup(
 ) -> std::result::Result<SetupDone, SetupFailure> {
     let built = prep.held_built.built;
     rollback.daemon_layer = Some(prep.layer.clone());
-    let (pid, ready) = spawn_mount_daemon(&built.lower, &prep.layer, &prep.workdir)?;
+    let (pid, ready) = spawn_mount_daemon(
+        &built.lower,
+        &prep.layer,
+        &prep.workdir,
+        &ask.ctx.common_dir,
+    )?;
     drop(prep.held_built._lock);
 
     let index_start = Instant::now();
@@ -400,20 +401,17 @@ fn finish_daemon_setup(
         .map_err(|f| attach_log_on_err(f, &prep.layer))?;
     let index_ms = index_start.elapsed().as_secs_f64() * 1000.0;
 
-    let (final_commit, final_lower, sync_ms) = if ask.enlist {
-        let (c, l, ms) = enlist_and_catch_up(
-            ask.repo,
-            &prep.workdir,
-            &prep.layer,
-            &prep.store,
-            &built.commit,
-            &built.lower,
-        )
-        .map_err(|f| attach_log_on_err(f, &prep.layer))?;
-        (c, l, Some(ms))
-    } else {
-        (built.commit, built.lower, None)
-    };
+    let (final_commit, final_lower, sync_ms) = enlist_and_catch_up(
+        ask.ctx,
+        &prep.gitdir,
+        &prep.workdir,
+        &prep.layer,
+        &prep.store,
+        &built.commit,
+        &built.lower,
+    )
+    .map_err(|f| attach_log_on_err(f, &prep.layer))?;
+
     rollback.disarm();
     Ok(SetupDone {
         path: prep.workdir,
@@ -428,7 +426,7 @@ fn finish_daemon_setup(
         lower_ms: prep.lower_ms,
         mount_ms: Some(ready["mount_ms"].clone()),
         index_ms,
-        sync_ms,
+        sync_ms: Some(sync_ms),
         total_ms: start.elapsed().as_secs_f64() * 1000.0,
     })
 }

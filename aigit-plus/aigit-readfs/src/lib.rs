@@ -27,8 +27,8 @@ pub mod slots;
 pub mod teardown;
 #[doc(hidden)]
 pub mod testhook;
-#[allow(dead_code)]
-pub(crate) mod timeouts;
+#[doc(hidden)]
+pub mod timeouts;
 mod whiteouts;
 
 #[cfg(target_os = "linux")]
