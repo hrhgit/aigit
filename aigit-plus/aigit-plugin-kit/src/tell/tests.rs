@@ -16,23 +16,42 @@ fn err_json(v: Value) -> Result<TellExec, String> {
     })
 }
 
-#[test]
-fn send_tell_local_uses_paths_from_stdin_and_classifies_errors() {
-    let mut seen_args: Vec<Vec<String>> = vec![];
-    let mut seen_stdin: Vec<Option<String>> = vec![];
-    let paths = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
-    let req = TellReq {
+fn local_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
+    TellReq {
         target: TellTarget::LocalDir("/work/a"),
         key: "demo",
         action: TellAction::Say {
             text: "please fix",
             todo: true,
-            paths: &paths,
+            paths,
             version: Some("v1"),
             main: Some("m1"),
         },
         allow_remote: false,
-    };
+    }
+}
+
+fn change_say_req<'a>(paths: &'a [String], allow_remote: bool) -> TellReq<'a> {
+    TellReq {
+        target: TellTarget::Change("12345678"),
+        key: "k",
+        action: TellAction::Say {
+            text: "hi",
+            todo: true,
+            paths,
+            version: None,
+            main: Some("m0"),
+        },
+        allow_remote,
+    }
+}
+
+#[test]
+fn send_tell_local_passes_paths_via_stdin_and_records_json_command() {
+    let mut seen_args: Vec<Vec<String>> = vec![];
+    let mut seen_stdin: Vec<Option<String>> = vec![];
+    let paths = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
+    let req = local_say_req(&paths);
     let report = send_tell_with(Path::new("."), &req, |_, args, stdin| {
         seen_args.push(args.iter().map(|s| (*s).to_string()).collect());
         seen_stdin.push(stdin.map(|b| String::from_utf8_lossy(b).into_owned()));
@@ -70,6 +89,12 @@ fn send_tell_local_uses_paths_from_stdin_and_classifies_errors() {
         ]
     );
     assert_eq!(seen_stdin[0].as_deref(), Some("src/a.rs\nsrc/b.rs\n"));
+}
+
+#[test]
+fn send_tell_local_classifies_no_paths_no_agent_and_failures() {
+    let paths = vec!["src/a.rs".to_string()];
+    let req = local_say_req(&paths);
 
     // Non-todo with empty paths rejected upfront as NoPaths without spawning aigit.
     let mut called = false;
@@ -93,7 +118,7 @@ fn send_tell_local_uses_paths_from_stdin_and_classifies_errors() {
     assert_eq!(r.outcome, TellOutcome::NoPaths);
     assert_eq!(r.outcome.held_reason(), Some("no_paths"));
 
-    // plugin_not_found -> NoAgent.
+    // Structured `plugin_not_found` for `agent` -> NoAgent.
     let r = send_tell_with(Path::new("."), &req, |_, _, _| {
         err_json(json!({
             "ok": false,
@@ -113,11 +138,7 @@ fn send_tell_local_uses_paths_from_stdin_and_classifies_errors() {
             stderr: "没有找到程序 aigit-agent".into(),
         })
     });
-    assert!(
-        matches!(r.outcome, TellOutcome::Failed { .. }),
-        "不得只凭中文报错文字判定 NoAgent：{:?}",
-        r.outcome
-    );
+    assert!(matches!(r.outcome, TellOutcome::Failed { .. }));
 
     // plugin_not_found for a different plugin is NOT NoAgent.
     let r = send_tell_with(Path::new("."), &req, |_, _, _| {
@@ -145,22 +166,10 @@ fn send_tell_local_uses_paths_from_stdin_and_classifies_errors() {
 }
 
 #[test]
-fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract() {
+fn send_tell_by_change_routes_remote_through_upstream_at() {
     let paths = vec!["a.rs".to_string()];
-    let req = TellReq {
-        target: TellTarget::Change("12345678"),
-        key: "k",
-        action: TellAction::Say {
-            text: "hi",
-            todo: true,
-            paths: &paths,
-            version: None,
-            main: Some("m0"),
-        },
-        allow_remote: true,
-    };
+    let req = change_say_req(&paths, true);
 
-    // 1. Remote change + upstream at succeeds with mail id.
     let mut calls = vec![];
     let r = send_tell_with(Path::new("."), &req, |_, args, stdin| {
         calls.push((
@@ -217,10 +226,12 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
         ]
     );
     assert_eq!(calls[1].1.as_deref(), Some("a.rs\n"));
+}
 
-    // 2. Remote change when allow_remote == false -> DirRemote without calling upstream.
-    let mut no_remote_req = req;
-    no_remote_req.allow_remote = false;
+#[test]
+fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
+    let paths = vec!["a.rs".to_string()];
+    let no_remote_req = change_say_req(&paths, false);
     let mut count = 0;
     let r = send_tell_with(Path::new("."), &no_remote_req, |_, _, _| {
         count += 1;
@@ -232,7 +243,8 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
     assert_eq!(count, 1);
     assert_eq!(r.outcome, TellOutcome::DirRemote);
 
-    // 3. Remote change when upstream plugin is not installed -> DirRemote (not NoAgent).
+    // Upstream plugin missing -> DirRemote (not NoAgent).
+    let req = change_say_req(&paths, true);
     let r = send_tell_with(Path::new("."), &req, |_, args, _| {
         if args[0] == "show" {
             ok_json(json!({
@@ -250,7 +262,7 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
     });
     assert_eq!(r.outcome, TellOutcome::DirRemote);
 
-    // 4. RemoteChange actually ran locally via upstream at and failed with missing agent -> NoAgent.
+    // RemoteChange ran locally via upstream at and failed with missing agent -> NoAgent.
     let r = send_tell_with(
         Path::new("."),
         &TellReq {
@@ -269,7 +281,7 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
     );
     assert_eq!(r.outcome, TellOutcome::NoAgent);
 
-    // 5. Confirm parses `confirmed: true` both locally and when `upstream at` ran locally.
+    // Confirm parses `confirmed: true` when `upstream at` ran locally.
     let confirm = TellReq {
         target: TellTarget::RemoteChange("12345678"),
         key: "k",
@@ -288,8 +300,10 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
     });
     assert_eq!(r.outcome, TellOutcome::Delivered { confirmed: true });
     assert!(r.outcome.confirmed());
+}
 
-    // 6. Mail state parsing matches `aigit upstream mail show <id> --json`.
+#[test]
+fn parse_mail_state_checks_confirm_result_and_mailbox_identity() {
     assert_eq!(
         parse_mail_state(&json!({"ok": true, "state": "done"})),
         MailState::Done
@@ -307,7 +321,7 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
         MailState::NotDone
     );
 
-    // 7. S18: confirm-only `agent tell --main` requires `confirmed: true` in `result` JSON.
+    // Confirm-only `agent tell --main` requires `confirmed: true` in `result` JSON.
     let confirm_args = json!(["agent", "tell", "--key", "aigit-test", "--main", "m1"]);
     assert_eq!(
         parse_mail_state(&json!({
@@ -316,8 +330,7 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
             "args": confirm_args,
             "result": "{\"ok\":true,\"confirmed\":false}\n"
         })),
-        MailState::NotDone,
-        "S18: confirmed:false must be treated as NotDone so caller resends full --todo"
+        MailState::NotDone
     );
     assert_eq!(
         parse_mail_state(&json!({
@@ -328,7 +341,6 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
         })),
         MailState::Done
     );
-    // Say (`--text`) with `confirmed: false` is normal and still Done.
     assert_eq!(
         parse_mail_state(&json!({
             "ok": true,
@@ -339,7 +351,7 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
         MailState::Done
     );
 
-    // 8. S19: mismatched mail_box / change / dir rejects rebuilt-mailbox ID collision.
+    // Mismatched mail_box / change / dir rejects rebuilt-mailbox ID collision.
     let expect = MailExpect {
         mail_box: Some("box-old"),
         change: Some("chg-1"),
@@ -356,8 +368,7 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
             }),
             expect
         ),
-        MailState::NotDone,
-        "S19: rebuilt mail.db with new mail_box must never misclassify as DirGone"
+        MailState::NotDone
     );
     assert_eq!(
         parse_mail_state_checked(

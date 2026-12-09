@@ -61,10 +61,10 @@ sub2="${{2:-}}"
 if [ "$sub1" = "plugin" ] && [ "$sub2" = "list" ]; then
   entries=""
   if [ -f ".claude/settings.json" ]; then
-    entries=$(printf '{{"id":"aigit-agent@aigit-local","scope":"project","enabled":true,"projectPath":"%s"}}' "$PWD")
+    entries=$(printf '{{"id":"aigit-agent@aigit","scope":"project","enabled":true,"projectPath":"%s"}}' "$PWD")
   fi
   if [ -f "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json" ]; then
-    user_entry='{{"id":"aigit-agent@aigit-local","scope":"user","enabled":true}}'
+    user_entry='{{"id":"aigit-agent@aigit","scope":"user","enabled":true}}'
     if [ -n "$entries" ]; then
       entries="$entries,$user_entry"
     else
@@ -90,10 +90,10 @@ if [ "$sub1" = "plugin" ] && [ "$sub2" = "install" ]; then
   done
   if [ "$scope" = "project" ]; then
     mkdir -p ".claude"
-    printf '{{"enabledPlugins":{{"aigit-agent@aigit-local":true}}}}\n' > ".claude/settings.json"
+    printf '{{"enabledPlugins":{{"aigit-agent@aigit":true}}}}\n' > ".claude/settings.json"
   else
     mkdir -p "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
-    printf '{{"enabledPlugins":{{"aigit-agent@aigit-local":true}}}}\n' > "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json"
+    printf '{{"enabledPlugins":{{"aigit-agent@aigit":true}}}}\n' > "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json"
   fi
   printf '{{"command":"install","outcome":"ok","scope":"%s"}}\n' "$scope"
   exit 0
@@ -442,12 +442,12 @@ sub1="${1:-}"
 sub2="${2:-}"
 if [ "$sub1" = "plugin" ] && [ "$sub2" = "list" ]; then
   out=""
-  if [ -f ".claude/settings.json" ] && grep -q 'aigit-agent@aigit-local' ".claude/settings.json"; then
-    out="{\"id\":\"aigit-agent@aigit-local\",\"scope\":\"project\",\"enabled\":true,\"projectPath\":\"$PWD\"}"
+  if [ -f ".claude/settings.json" ] && grep -q 'aigit-agent@aigit' ".claude/settings.json"; then
+    out="{\"id\":\"aigit-agent@aigit\",\"scope\":\"project\",\"enabled\":true,\"projectPath\":\"$PWD\"}"
   fi
   if [ -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" ]; then
     [ -n "$out" ] && out="$out,"
-    out="$out{\"id\":\"aigit-agent@aigit-local\",\"scope\":\"user\",\"enabled\":true}"
+    out="$out{\"id\":\"aigit-agent@aigit\",\"scope\":\"user\",\"enabled\":true}"
   fi
   printf '[%s]\n' "$out"
   exit 0
@@ -457,10 +457,10 @@ if [ "$sub1" = "plugin" ] && [ "$sub2" = "install" ]; then
   for a in "$@"; do [ "$prev" = "--scope" ] && scope="$a"; prev="$a"; done
   if [ "$scope" = "project" ]; then
     mkdir -p ".claude"
-    printf '{"enabledPlugins":{"aigit-agent@aigit-local":true}}\n' > ".claude/settings.json"
+    printf '{"enabledPlugins":{"aigit-agent@aigit":true}}\n' > ".claude/settings.json"
   else
     mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
-    printf '{"enabledPlugins":{"aigit-agent@aigit-local":true}}\n' > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+    printf '{"enabledPlugins":{"aigit-agent@aigit":true}}\n' > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
   fi
   printf '{"outcome":"ok"}\n'; exit 0
 fi
@@ -515,7 +515,7 @@ exit 1
     assert_eq!(env.setup(&["--only", "agent"]).code, 0);
     fs::write(
         env.repo.repo.join(".claude/settings.json"),
-        r#"{"enabledPlugins":{"aigit-agent@aigit-local":true},"permissions":{"allow":["Read"]}}"#,
+        r#"{"enabledPlugins":{"aigit-agent@aigit":true},"permissions":{"allow":["Read"]}}"#,
     )
     .unwrap();
     // 覆写 fake claude 让 uninstall 保留用户字段。
@@ -524,7 +524,7 @@ exit 1
         r#"#!/bin/sh
 set -eu
 if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
-  printf '[{"id":"aigit-agent@aigit-local","scope":"project","enabled":true,"projectPath":"%s"}]\n' "$PWD"
+  printf '[{"id":"aigit-agent@aigit","scope":"project","enabled":true,"projectPath":"%s"}]\n' "$PWD"
   exit 0
 fi
 if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then

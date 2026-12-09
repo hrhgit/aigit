@@ -339,8 +339,15 @@ fn build_host_check(
     let scope = insp.active_scope(global).map(str::to_string);
     let installed = scope.is_some();
     let (ok, note, problem, hint) = if global {
-        if insp.global_installed && !insp.global_disabled {
+        if insp.is_ready(true) {
             (true, insp.note.clone(), None, None)
+        } else if insp.global_outdated {
+            (
+                false,
+                None,
+                Some("用户全局宿主插件包仍为旧名称或旧版本".into()),
+                Some("运行 aigit setup --global 更新".into()),
+            )
         } else if insp.global_disabled {
             (
                 false,
@@ -357,7 +364,7 @@ fn build_host_check(
             )
         }
     } else if insp.host.supports_project() {
-        if installed && !insp.project_outdated {
+        if insp.is_ready(false) {
             (true, None, None, None)
         } else if insp.project_outdated {
             (
@@ -365,6 +372,13 @@ fn build_host_check(
                 None,
                 Some("仓库内宿主插件包与当前版本不一致".into()),
                 Some("运行 aigit setup 更新".into()),
+            )
+        } else if !insp.project_installed && insp.global_outdated {
+            (
+                false,
+                None,
+                Some("用户全局宿主插件包仍为旧名称".into()),
+                Some("运行 aigit setup --global 更新，或运行 aigit setup 安装项目级 hook".into()),
             )
         } else {
             (
@@ -374,8 +388,15 @@ fn build_host_check(
                 Some("运行 aigit setup 接入".into()),
             )
         }
-    } else if insp.global_installed {
+    } else if insp.is_ready(true) {
         (true, insp.note.clone(), None, None)
+    } else if insp.global_outdated {
+        (
+            false,
+            None,
+            Some("用户全局宿主插件包仍为旧名称".into()),
+            Some("运行 aigit setup --global 迁移到新名称".into()),
+        )
     } else {
         (
             true,

@@ -173,9 +173,9 @@ impl Target {
 /// Who to tell about what `change` did: its directory here, or on
 /// another machine through the mailbox. `Err`: `dir_gone` or `dir_unknown`.
 pub fn target_of(repo: &Repo, change: &str) -> Result<Target, &'static str> {
-    match aigit::change_place(&repo.common_dir, change)? {
-        aigit::Place::Here(dir) => Ok(Target::here(&dir)),
-        aigit::Place::Remote { machine, path } => Ok(Target::far(&machine, &path, change)),
+    match aigit::change_side(&repo.common_dir, change)? {
+        aigit::Side::Here(dir) => Ok(Target::here(&dir)),
+        aigit::Side::Remote { machine, path } => Ok(Target::far(&machine, &path, change)),
     }
 }
 

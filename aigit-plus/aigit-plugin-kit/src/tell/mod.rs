@@ -8,7 +8,7 @@
 #[cfg(test)]
 mod tests;
 
-use crate::aigit::{self, Place, parse_change_place};
+use crate::aigit::{self, Side, parse_change_side};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -358,9 +358,9 @@ where
             if !exec.ok || !crate::center::is_ok_response(&shown) {
                 return Err(Box::new(simple_report(TellOutcome::DirUnknown, shown)));
             }
-            match parse_change_place(&shown["dir"]) {
-                Ok(Place::Here(dir)) => Ok(ResolvedTarget::Local(dir)),
-                Ok(Place::Remote { .. }) => {
+            match parse_change_side(&shown["dir"]) {
+                Ok(Side::Here(dir)) => Ok(ResolvedTarget::Local(dir)),
+                Ok(Side::Remote { .. }) => {
                     if allow_remote {
                         Ok(ResolvedTarget::Remote(change.to_string()))
                     } else {

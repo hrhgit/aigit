@@ -26,9 +26,9 @@ sub1="${{1:-}}"
 sub2="${{2:-}}"
 if [ "$sub1" = "plugin" ] && [ "$sub2" = "list" ]; then
   if [ -f ".claude/settings.json" ]; then
-    printf '[{{"id":"aigit-agent@aigit-local","scope":"project","enabled":true,"projectPath":"%s"}}]\n' "$PWD"
+    printf '[{{"id":"aigit-agent@aigit","scope":"project","enabled":true,"projectPath":"%s"}}]\n' "$PWD"
   elif [ -f "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json" ]; then
-    printf '[{{"id":"aigit-agent@aigit-local","scope":"user","enabled":true}}]\n'
+    printf '[{{"id":"aigit-agent@aigit","scope":"user","enabled":true}}]\n'
   else
     printf '[]\n'
   fi
@@ -43,10 +43,10 @@ if [ "$sub1" = "plugin" ] && [ "$sub2" = "install" ]; then
   done
   if [ "$scope" = "project" ]; then
     mkdir -p ".claude"
-    printf '{{"enabledPlugins":{{"aigit-agent@aigit-local":true}}}}\n' > ".claude/settings.json"
+    printf '{{"enabledPlugins":{{"aigit-agent@aigit":true}}}}\n' > ".claude/settings.json"
   else
     mkdir -p "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
-    printf '{{"enabledPlugins":{{"aigit-agent@aigit-local":true}}}}\n' > "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json"
+    printf '{{"enabledPlugins":{{"aigit-agent@aigit":true}}}}\n' > "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json"
   fi
   printf '{{"command":"install","outcome":"ok","scope":"%s"}}\n' "$scope"
   exit 0
@@ -127,7 +127,7 @@ fn fake_claude_project_scope_rerun_check_and_remove() {
     assert_eq!(step_status(&rm.json, "host:claude"), Some("done"));
     let final_log = fs::read_to_string(&log).unwrap();
     assert!(
-        final_log.contains("plugin uninstall aigit-agent@aigit-local --scope project"),
+        final_log.contains("plugin uninstall aigit-agent@aigit --scope project"),
         "missing uninstall call:\n{final_log}"
     );
 }
@@ -231,7 +231,7 @@ action="$4"
 dir="$DSH_HOME/profiles/$profile"
 if [ "$action" = "add" ]; then
   mkdir -p "$dir"
-  printf '{{"dsh":{{"profile":{{"bundles":["aigit-dsh"]}}}}}}\n' > "$dir/package.json"
+  printf '{{"dsh":{{"profile":{{"bundles":["aigit-agent"]}}}}}}\n' > "$dir/package.json"
   exit 0
 fi
 if [ "$action" = "remove" ]; then
@@ -370,4 +370,149 @@ exit 1
     let chk_ok = env.setup(&["--check"]);
     assert_eq!(chk_ok.code, 0, "{} {}", chk_ok.out, chk_ok.err);
     assert_eq!(chk_ok.json["versions"]["consistent"], true);
+}
+
+#[test]
+fn setup_migrates_legacy_claude_marketplace_and_dsh_package_names() {
+    let env = Env::new("legacy-host-migration");
+    env.copy_host_package("claude");
+    env.copy_host_package("dsh");
+    let claude_log = env.repo.root.join("claude-mig.log");
+    let dsh_log = env.repo.root.join("dsh-mig.log");
+
+    // 预置旧版安装状态：Claude 装了 aigit-agent@aigit-local（含 known_marketplaces.json），
+    // dsh 的 headless/web profile 装了 aigit-dsh。
+    fs::create_dir_all(env.repo.repo.join(".claude")).unwrap();
+    fs::write(
+        env.repo.repo.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"aigit-agent@aigit-local":true}}"#,
+    )
+    .unwrap();
+    let claude_plugins = env.repo.root.join(".claude/plugins");
+    fs::create_dir_all(&claude_plugins).unwrap();
+    fs::write(
+        claude_plugins.join("known_marketplaces.json"),
+        r#"{"aigit-local":{"source":"directory"}}"#,
+    )
+    .unwrap();
+    for profile in ["headless", "web"] {
+        let dir = env.repo.root.join(".dsh/profiles").join(profile);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("package.json"),
+            r#"{"dsh":{"profile":{"bundles":["aigit-dsh"]}}}"#,
+        )
+        .unwrap();
+    }
+    write_legacy_migration_fakes(&env, &claude_log, &dsh_log);
+
+    // 1. --check 识别到旧名称，不视为就绪。
+    assert_eq!(env.setup(&["--only", "agent", "--check"]).code, 1);
+
+    // 2. 重跑 setup：迁移 Claude（先卸 aigit-agent@aigit-local、删旧市场、再装新包）。
+    let r_proj = env.setup(&["--only", "agent"]);
+    assert_eq!(r_proj.code, 0, "{} {}", r_proj.out, r_proj.err);
+    let claude_calls = fs::read_to_string(&claude_log).unwrap();
+    let idx_un = claude_calls
+        .find("plugin uninstall aigit-agent@aigit-local --scope project")
+        .expect("should uninstall legacy claude plugin");
+    let idx_mkt = claude_calls
+        .find("plugin marketplace remove aigit-local")
+        .expect("should remove unused legacy marketplace");
+    let idx_in = claude_calls
+        .find("plugin install aigit-agent --marketplace")
+        .expect("should install renamed claude plugin");
+    assert!(idx_un < idx_mkt && idx_mkt < idx_in, "{claude_calls}");
+
+    // 3. 跑 setup --global：迁移 dsh（先 remove aigit-dsh，再 add 新包）。
+    let r_glob = env.setup(&["--only", "agent", "--global"]);
+    assert_eq!(r_glob.code, 0, "{} {}", r_glob.out, r_glob.err);
+    let dsh_calls = fs::read_to_string(&dsh_log).unwrap();
+    let idx_dsh_rm = dsh_calls
+        .find("plugin --profile headless remove aigit-dsh")
+        .expect("should remove legacy aigit-dsh");
+    let idx_dsh_add = dsh_calls
+        .find("plugin --profile headless add")
+        .expect("should add renamed aigit-agent");
+    assert!(idx_dsh_rm < idx_dsh_add, "{dsh_calls}");
+
+    // 4. 迁移后 --check（项目级与全局）均通过。
+    let chk_proj = env.setup(&["--check"]);
+    assert_eq!(chk_proj.code, 0, "{} {}", chk_proj.out, chk_proj.err);
+    let chk_glob = env.setup(&["--check", "--global"]);
+    assert_eq!(chk_glob.code, 0, "{} {}", chk_glob.out, chk_glob.err);
+}
+
+fn write_legacy_migration_fakes(env: &Env, claude_log: &Path, dsh_log: &Path) {
+    env.write_bin(
+        "claude",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+echo "$*" >> "{log}"
+sub1="${{1:-}}"
+sub2="${{2:-}}"
+if [ "$sub1" = "plugin" ] && [ "$sub2" = "list" ]; then
+  entries=""
+  if [ -f ".claude/settings.json" ] && grep -q 'aigit-agent@aigit-local' ".claude/settings.json"; then
+    entries=$(printf '{{"id":"aigit-agent@aigit-local","scope":"project","enabled":true,"projectPath":"%s"}}' "$PWD")
+  elif [ -f ".claude/settings.json" ] && grep -q 'aigit-agent@aigit' ".claude/settings.json"; then
+    entries=$(printf '{{"id":"aigit-agent@aigit","scope":"project","enabled":true,"projectPath":"%s"}}' "$PWD")
+  fi
+  if [ -f "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json" ]; then
+    u='{{"id":"aigit-agent@aigit","scope":"user","enabled":true}}'
+    entries="${{entries:+$entries,}}$u"
+  fi
+  printf '[%s]\n' "$entries"
+  exit 0
+fi
+if [ "$sub1" = "plugin" ] && [ "$sub2" = "uninstall" ]; then
+  rm -f ".claude/settings.json"
+  printf '{{"outcome":"ok"}}\n'
+  exit 0
+fi
+if [ "$sub1" = "plugin" ] && [ "$sub2" = "marketplace" ] && [ "${{3:-}}" = "remove" ]; then
+  printf '{{}}\n' > "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/plugins/known_marketplaces.json"
+  exit 0
+fi
+if [ "$sub1" = "plugin" ] && [ "$sub2" = "install" ]; then
+  scope="user"; prev=""
+  for a in "$@"; do [ "$prev" = "--scope" ] && scope="$a"; prev="$a"; done
+  if [ "$scope" = "project" ]; then
+    mkdir -p ".claude"
+    printf '{{"enabledPlugins":{{"aigit-agent@aigit":true}}}}\n' > ".claude/settings.json"
+  else
+    mkdir -p "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+    printf '{{"enabledPlugins":{{"aigit-agent@aigit":true}}}}\n' > "${{CLAUDE_CONFIG_DIR:-$HOME/.claude}}/settings.json"
+  fi
+  printf '{{"outcome":"ok"}}\n'
+  exit 0
+fi
+exit 1
+"#,
+            log = claude_log.display()
+        ),
+    );
+    env.write_bin(
+        "dsh",
+        &format!(
+            r#"#!/bin/sh
+set -eu
+echo "$*" >> "{log}"
+profile="$3"
+action="$4"
+dir="$DSH_HOME/profiles/$profile"
+if [ "$action" = "remove" ]; then
+  printf '{{"dsh":{{"profile":{{"bundles":[]}}}}}}\n' > "$dir/package.json"
+  exit 0
+fi
+if [ "$action" = "add" ]; then
+  printf '{{"dsh":{{"profile":{{"bundles":["aigit-agent"]}}}}}}\n' > "$dir/package.json"
+  exit 0
+fi
+exit 1
+"#,
+            log = dsh_log.display()
+        ),
+    );
 }

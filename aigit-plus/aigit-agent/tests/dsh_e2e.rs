@@ -328,8 +328,8 @@ fn verify_dsh_plugin_package_offline_with_temp_home() {
         .as_array()
         .expect("dsh.profile.bundles array");
     assert!(
-        bundles.iter().any(|b| b.as_str() == Some("aigit-dsh")),
-        "expected aigit-dsh in bundles, got {bundles:?}"
+        bundles.iter().any(|b| b.as_str() == Some("aigit-agent")),
+        "expected aigit-agent in bundles, got {bundles:?}"
     );
 
     // 2) 离线导出合并后的配置树（--dump-config），确认 patch 层被正确合成
@@ -345,7 +345,10 @@ fn verify_dsh_plugin_package_offline_with_temp_home() {
         String::from_utf8_lossy(&dump_out.stderr)
     );
     let dump_yaml = String::from_utf8_lossy(&dump_out.stdout);
-    assert!(dump_yaml.contains("aigit-dsh"), "dump missing bundle label");
+    assert!(
+        dump_yaml.contains("aigit-agent"),
+        "dump missing bundle label"
+    );
     assert!(
         dump_yaml.contains("id: aigit-agent"),
         "dump missing inserted plugin entry"
@@ -371,7 +374,7 @@ fn verify_dsh_plugin_package_offline_with_temp_home() {
         .expect("x-cordis.entries");
     assert!(
         entries.iter().any(|e| e["id"] == "aigit-agent"
-            && e["name"] == "aigit-dsh"
+            && e["name"] == "aigit-agent"
             && e["status"] != "error"),
         "expected healthy aigit-agent entry in schema dump"
     );
@@ -380,7 +383,7 @@ fn verify_dsh_plugin_package_offline_with_temp_home() {
     let mut rm_cmd = Command::new("dsh");
     sandbox.apply_isolated_env(&mut rm_cmd);
     let rm_out = rm_cmd
-        .args(["plugin", "--profile", "headless", "remove", "aigit-dsh"])
+        .args(["plugin", "--profile", "headless", "remove", "aigit-agent"])
         .output()
         .expect("run dsh plugin remove");
     assert!(
@@ -395,6 +398,6 @@ fn verify_dsh_plugin_package_offline_with_temp_home() {
     assert!(
         !bundles_after
             .iter()
-            .any(|b| b.as_str() == Some("aigit-dsh"))
+            .any(|b| b.as_str() == Some("aigit-agent"))
     );
 }

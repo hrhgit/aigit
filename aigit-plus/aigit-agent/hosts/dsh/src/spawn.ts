@@ -130,7 +130,7 @@ export function spawnHookDetailed(
       }
     })
     child.on('error', err => {
-      console.error(`[aigit-dsh] ${hook}: spawn failed: ${err.message}`)
+      console.error(`[aigit-agent] ${hook}: spawn failed: ${err.message}`)
       finish({ reply: NOTHING, ok: false })
     })
     child.stdin.on('error', () => {
@@ -139,7 +139,7 @@ export function spawnHookDetailed(
     child.on('close', code => {
       const diag = stderr.trim()
       if (diag) {
-        console.error(`[aigit-dsh] ${hook}: ${diag}`)
+        console.error(`[aigit-agent] ${hook}: ${diag}`)
       }
       if (code !== 0) {
         finish({ reply: NOTHING, ok: false })

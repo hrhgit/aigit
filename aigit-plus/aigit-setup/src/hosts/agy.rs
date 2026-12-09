@@ -61,6 +61,7 @@ pub fn inspect(
         local_installed: false,
         global_installed,
         global_disabled,
+        global_outdated: false,
         dsh_installed_profiles: Vec::new(),
         dsh_missing_profiles: Vec::new(),
         affects_project,

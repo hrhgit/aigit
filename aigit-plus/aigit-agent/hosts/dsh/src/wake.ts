@@ -11,7 +11,7 @@ type WakeResponse = { ok: true } | { ok: false; why: string }
 
 function logWakeError(ctx: DshContext, err: unknown): void {
   const detail = err instanceof Error ? err.message : String(err)
-  const msg = `aigit-dsh: 叫醒入口启动失败（不影响 hook）：${detail}`
+  const msg = `aigit-agent: 叫醒入口启动失败（不影响 hook）：${detail}`
   if (typeof ctx.logger?.warn === 'function') {
     try {
       ctx.logger.warn(msg)

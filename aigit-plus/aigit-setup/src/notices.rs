@@ -28,7 +28,7 @@ pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bo
         if !global && !host.supports_project() {
             let insp =
                 hosts::inspect_one(host, workdirs.first().map(PathBuf::as_path), dsh_profiles);
-            if insp.is_some_and(|i| i.global_installed && !i.global_disabled) {
+            if insp.is_some_and(|i| i.is_ready(true)) {
                 if host == Host::Codex {
                     summary.codex_needs_trust = true;
                 }
@@ -41,7 +41,7 @@ pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bo
         if global {
             let insp =
                 hosts::inspect_one(host, workdirs.first().map(PathBuf::as_path), dsh_profiles);
-            if insp.is_some_and(|i| i.global_installed && !i.global_disabled) {
+            if insp.is_some_and(|i| i.is_ready(true)) {
                 if host == Host::Codex {
                     summary.codex_needs_trust = true;
                 }
@@ -54,7 +54,7 @@ pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bo
         // 支持项目级的宿主（claude、agy），逐个目录检查是否都已就绪。
         if workdirs.is_empty() {
             let insp = hosts::inspect_one(host, None, dsh_profiles);
-            if insp.is_some_and(|i| i.global_installed && !i.global_disabled) {
+            if insp.is_some_and(|i| i.is_ready(true)) {
                 summary.connected.push(name);
             } else {
                 summary.incomplete.push(name);

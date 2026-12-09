@@ -277,11 +277,11 @@ fn validate_and_smoke_install_plugin_package_in_temp_home() {
         .as_array()
         .expect("plugin list array")
         .iter()
-        .find(|entry| entry["id"] == "aigit-agent@aigit-local")
-        .expect("aigit-agent@aigit-local should appear in plugin list");
+        .find(|entry| entry["id"] == "aigit-agent@aigit")
+        .expect("aigit-agent@aigit should appear in plugin list");
     assert_eq!(installed_entry["enabled"], true);
 
-    let uninstall = run_claude(&["plugin", "uninstall", "aigit-agent@aigit-local"]);
+    let uninstall = run_claude(&["plugin", "uninstall", "aigit-agent@aigit"]);
     assert!(
         uninstall.status.success(),
         "uninstall failed:\nstdout: {}\nstderr: {}",
@@ -289,7 +289,7 @@ fn validate_and_smoke_install_plugin_package_in_temp_home() {
         String::from_utf8_lossy(&uninstall.stderr),
     );
 
-    let rm_mkt = run_claude(&["plugin", "marketplace", "remove", "aigit-local"]);
+    let rm_mkt = run_claude(&["plugin", "marketplace", "remove", "aigit"]);
     assert!(
         rm_mkt.status.success(),
         "marketplace remove failed:\nstdout: {}\nstderr: {}",
@@ -305,7 +305,7 @@ fn validate_and_smoke_install_plugin_package_in_temp_home() {
             .as_array()
             .expect("array")
             .iter()
-            .any(|entry| entry["id"] == "aigit-agent@aigit-local"),
-        "aigit-agent@aigit-local should be gone after uninstall"
+            .any(|entry| entry["id"] == "aigit-agent@aigit"),
+        "aigit-agent@aigit should be gone after uninstall"
     );
 }

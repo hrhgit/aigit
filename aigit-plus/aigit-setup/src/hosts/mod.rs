@@ -61,6 +61,7 @@ pub struct HostInspection {
     pub local_installed: bool,
     pub global_installed: bool,
     pub global_disabled: bool,
+    pub global_outdated: bool,
     pub dsh_installed_profiles: Vec<String>,
     pub dsh_missing_profiles: Vec<String>,
     pub affects_project: Vec<String>,
@@ -73,12 +74,15 @@ impl HostInspection {
     /// 非 `--global` 时，支持项目级的宿主若已经装在用户全局（且仓库内无过期副本），也算就绪。
     pub fn is_ready(&self, global: bool) -> bool {
         if global {
-            self.global_installed && !self.global_disabled
+            self.global_installed && !self.global_disabled && !self.global_outdated
         } else if self.host.supports_project() {
             (self.project_installed && !self.project_outdated)
-                || (!self.project_installed && self.global_installed && !self.global_disabled)
+                || (!self.project_installed
+                    && self.global_installed
+                    && !self.global_disabled
+                    && !self.global_outdated)
         } else {
-            self.global_installed && !self.global_disabled
+            self.global_installed && !self.global_disabled && !self.global_outdated
         }
     }
 
@@ -138,11 +142,9 @@ impl HostInspection {
     pub fn remove_command_label(&self, global: bool) -> String {
         match (self.host, global) {
             (Host::Claude, false) => {
-                "claude plugin uninstall aigit-agent@aigit-local --scope project".into()
+                "claude plugin uninstall aigit-agent@aigit --scope project".into()
             }
-            (Host::Claude, true) => {
-                "claude plugin uninstall aigit-agent@aigit-local --scope user".into()
-            }
+            (Host::Claude, true) => "claude plugin uninstall aigit-agent@aigit --scope user".into(),
             (Host::Agy, false) => "删除 .agents/plugins/aigit-agent/".into(),
             (Host::Agy, true) => "agy plugin uninstall aigit-agent".into(),
             (Host::Codex, _) => "codex plugin remove aigit-agent@aigit".into(),
@@ -152,7 +154,7 @@ impl HostInspection {
                 } else {
                     self.dsh_installed_profiles.join(",")
                 };
-                format!("dsh plugin --profile <{profiles}> remove aigit-dsh")
+                format!("dsh plugin --profile <{profiles}> remove aigit-agent")
             }
         }
     }

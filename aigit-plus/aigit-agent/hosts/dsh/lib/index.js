@@ -265,7 +265,7 @@ function attachToolHooks(rt) {
                     out = { ...downstream, additionalContexts: [...existing, msg] };
                 }
                 else {
-                    console.error(`[aigit-dsh] tools/post-execute: cannot attach context to non-object downstream (${typeof downstream})`);
+                    console.error(`[aigit-agent] tools/post-execute: cannot attach context to non-object downstream (${typeof downstream})`);
                 }
             }
         });

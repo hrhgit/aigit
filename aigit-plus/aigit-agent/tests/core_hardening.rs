@@ -500,7 +500,7 @@ assert.deepEqual(reply, { action: 'nothing' })
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("[aigit-dsh] after-tool:"));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("[aigit-agent] after-tool:"));
 
     // 2. Child process stderr (e.g. aigit-agent printing a parse error) is forwarded to stderr.
     let child_stderr_runner = r#"
@@ -530,7 +530,7 @@ assert.deepEqual(reply, { action: 'nothing' })
     assert!(out2.stdout.is_empty());
     let stderr2 = String::from_utf8_lossy(&out2.stderr);
     assert!(
-        stderr2.contains("[aigit-dsh] after-tool:") && stderr2.contains("aigit-agent:"),
+        stderr2.contains("[aigit-agent] after-tool:") && stderr2.contains("aigit-agent:"),
         "expected forwarded child stderr, got: {stderr2:?}"
     );
 }

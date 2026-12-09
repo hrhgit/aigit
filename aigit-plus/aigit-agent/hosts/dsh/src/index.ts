@@ -350,7 +350,7 @@ function attachToolHooks(rt: BridgeRuntime): void {
           out = { ...downstream, additionalContexts: [...existing, msg] }
         } else {
           console.error(
-            `[aigit-dsh] tools/post-execute: cannot attach context to non-object downstream (${typeof downstream})`,
+            `[aigit-agent] tools/post-execute: cannot attach context to non-object downstream (${typeof downstream})`,
           )
         }
       }

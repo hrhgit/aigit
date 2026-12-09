@@ -417,7 +417,7 @@ fn make_host_install_step(
     let name = insp.host.as_str();
     let affects = insp.affects(global);
     if !global && !insp.host.supports_project() {
-        let (cmd, note) = if insp.global_installed {
+        let (cmd, note) = if insp.is_ready(true) {
             (
                 "已装在用户全局",
                 format!("已在 {} 生效，跳过", affects.join("、")),
@@ -467,6 +467,8 @@ fn make_host_install_step(
     let (err_code, msg, hint) = host_blocker_reason(name, &insp, missing_pkg, bare_block);
     let note = if insp.project_outdated && !global {
         Some("仓库内插件包与当前版本不一致，更新覆盖".into())
+    } else if insp.global_outdated && global {
+        Some("用户全局插件包仍为旧名称，自动迁移到新名称".into())
     } else {
         insp.note.clone()
     };

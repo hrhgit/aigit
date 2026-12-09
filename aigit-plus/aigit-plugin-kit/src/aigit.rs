@@ -92,19 +92,19 @@ pub fn change_dir(cwd: &Path, change: &str) -> Result<String, &'static str> {
 
 /// 改动的目录在哪：在这台机器上，或者在别的机器上（`dir.gone` 是 `null`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Place {
+pub enum Side {
     Here(String),
     Remote { machine: String, path: String },
 }
 
-pub fn parse_change_place(dir: &Value) -> Result<Place, &'static str> {
+pub fn parse_change_side(dir: &Value) -> Result<Side, &'static str> {
     match (
         parse_change_dir(dir),
         dir["machine"].as_str(),
         dir["path"].as_str(),
     ) {
-        (Ok(path), _, _) => Ok(Place::Here(path)),
-        (Err("dir_remote"), Some(machine), Some(path)) => Ok(Place::Remote {
+        (Ok(path), _, _) => Ok(Side::Here(path)),
+        (Err("dir_remote"), Some(machine), Some(path)) => Ok(Side::Remote {
             machine: machine.to_string(),
             path: path.to_string(),
         }),
@@ -115,12 +115,12 @@ pub fn parse_change_place(dir: &Value) -> Result<Place, &'static str> {
 
 /// 同 `change_dir`，目录在别的机器上时也给出那台机器和目录（不报 `dir_remote`），
 /// 给要经多机同步的信箱把话送过去的插件用。
-pub fn change_place(cwd: &Path, change: &str) -> Result<Place, &'static str> {
+pub fn change_side(cwd: &Path, change: &str) -> Result<Side, &'static str> {
     let shown = json(cwd, &["show", change, "--json"]).filter(|(ok, _)| *ok);
     let dir = shown
         .as_ref()
         .map_or(&Value::Null, |(_, shown)| &shown["dir"]);
-    parse_change_place(dir)
+    parse_change_side(dir)
 }
 
 /// 经 `aigit plugin add|remove <name> --on-event --json` 登记或撤掉事件插件，
@@ -212,7 +212,7 @@ pub fn pre_land_answer(decision: &str, reason: &str, paths: &[&str], ask_cancel:
 
 #[cfg(test)]
 mod tests {
-    use super::{Place, parse_change_dir, parse_change_place};
+    use super::{Side, parse_change_dir, parse_change_side};
     use serde_json::{Value, json};
 
     #[test]
@@ -238,23 +238,23 @@ mod tests {
     }
 
     #[test]
-    fn change_place_says_which_machine() {
+    fn change_side_says_which_machine() {
         let local = json!({"machine": "m1", "path": "/work/a", "gone": false});
         assert_eq!(
-            parse_change_place(&local),
-            Ok(Place::Here("/work/a".to_string()))
+            parse_change_side(&local),
+            Ok(Side::Here("/work/a".to_string()))
         );
         let remote = json!({"machine": "m2", "path": "/work/a", "gone": null});
-        let far = Place::Remote {
+        let far = Side::Remote {
             machine: "m2".to_string(),
             path: "/work/a".to_string(),
         };
-        assert_eq!(parse_change_place(&remote), Ok(far));
+        assert_eq!(parse_change_side(&remote), Ok(far));
         let gone = json!({"machine": "m1", "path": "/work/a", "gone": true});
-        assert_eq!(parse_change_place(&gone), Err("dir_gone"));
+        assert_eq!(parse_change_side(&gone), Err("dir_gone"));
         let nameless = json!({"path": "/work/a", "gone": null});
-        assert_eq!(parse_change_place(&nameless), Err("dir_unknown"));
-        assert_eq!(parse_change_place(&Value::Null), Err("dir_unknown"));
+        assert_eq!(parse_change_side(&nameless), Err("dir_unknown"));
+        assert_eq!(parse_change_side(&Value::Null), Err("dir_unknown"));
     }
 
     #[test]
