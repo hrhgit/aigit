@@ -267,7 +267,7 @@ fn a_directory_whose_command_waits_for_its_landing_is_left_to_it() {
     let start = lab.main();
     let gate = lab.root.join("gate");
     fs::create_dir_all(&gate).unwrap();
-    let pause = format!("landed={}", gate.display());
+    let pause = format!("work_landed={}", gate.display());
     lab.write(&w2, "mine.txt", "mine\n");
     std::thread::scope(|s| {
         let landing = s.spawn(|| {
@@ -288,6 +288,9 @@ fn a_directory_whose_command_waits_for_its_landing_is_left_to_it() {
         let run = lab.ok(&repo, &["queue", "run"]);
         assert_eq!(run["processed"], 2, "{run}");
         assert_eq!(brought(&run), ["w1"], "{run}");
+        lab.wait_until("w2 land to reach work_landed pause", || {
+            gate.join("reached").exists() || landing.is_finished()
+        });
         assert!(gate.join("reached").exists(), "it was told, and waits");
         assert_eq!(head(&lab, &w2), start);
         assert_eq!(lab.line(&w2, "f.txt", 2), "2");

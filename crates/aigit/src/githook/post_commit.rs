@@ -8,7 +8,7 @@
 use super::journal::{self, PendingMove};
 use super::{enabled, find_aigit, find_orig};
 use crate::mirror::branch;
-use crate::workdir::{self, WorkDir};
+use crate::workdir::{self, TryOpen, WorkDir};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{MAIN, Store, failpoint, test_pause};
 use aigit_core::{Git, git};
@@ -309,13 +309,14 @@ fn try_run(dir: &Path) -> Result<Value> {
     {
         return Ok(json!({"action": "skip", "reason": "other_branch"}));
     }
+    // Global lock order: `aigit-work.lock` FIRST, then `branch.lock`.
+    let TryOpen::Free(wd) = WorkDir::open_if_free_at(&store, root, gitdir)? else {
+        return Ok(json!({"action": "skip", "reason": "workdir_busy"}));
+    };
     let Some(_branch_turn) = branch::branch_lock(&store, false)? else {
         return Ok(json!({"action": "skip", "reason": "locked"}));
     };
     journal::recover(&store)?;
-    let Some(wd) = WorkDir::open_if_free_at(&store, root, gitdir)? else {
-        return Ok(json!({"action": "skip", "reason": "workdir_busy"}));
-    };
     if wd.midway().is_some() || workdir::git_busy(&wd.gitdir).is_some() {
         return Ok(json!({"action": "skip", "reason": "busy"}));
     }

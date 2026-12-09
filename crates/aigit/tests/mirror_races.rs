@@ -154,7 +154,10 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
             lab.run(
                 &repo,
                 &["ls"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                &[
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                    ("AIGIT_NO_RUNNER", "1"),
+                ],
                 None,
             )
         });

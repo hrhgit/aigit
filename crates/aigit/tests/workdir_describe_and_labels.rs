@@ -176,14 +176,12 @@ fn describe_flags_never_resurrect_or_leak_into_clean_or_unrelated_changes() {
     let repo = lab.repo();
     let w1 = lab.connect("w1");
 
-    // 1. Blocking `land --title ... --label ...` paused at `landed` while c1 is closed
+    // 1. Blocking `land --title ... --label ...` paused at `work_landed` while c1 is closed
     //    externally and a brand-new unrelated file is created.
-    //    Drive `queue run` explicitly without `AIGIT_TEST_PAUSE` so `queue/runner.rs`'s
-    //    own `"landed"` pause point is not triggered in the background runner.
     lab.set_line(&w1, "f.txt", 2, "two");
     let gate = lab.root.join("land-gate");
     fs::create_dir_all(&gate).unwrap();
-    let pause = format!("landed={}", gate.display());
+    let pause = format!("work_landed={}", gate.display());
     let land_res = std::thread::scope(|s| {
         let landing = s.spawn(|| {
             lab.run(

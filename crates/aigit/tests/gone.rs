@@ -282,15 +282,29 @@ fn a_bare_repository_can_be_the_center() {
         Some("from b")
     );
 
-    // Back on b: main moved there by git, and the landing is known.
+    // Back on b: main moved there by git; b aligns cleanly, knows the landing, and closes the change.
     lab.git(&b, &["fetch", "-q", "origin", "main"]);
     lab.git(&b, &["update-ref", "refs/aigit/main", "origin/main"]);
     let s = lab.run(&b, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(
-        s.json["status"]["landed"][0]["version"],
-        version.as_str(),
+        s.json["last_landed"]["change"],
+        change.as_str(),
         "{}",
         s.out
+    );
+    assert_eq!(s.json["last_landed"]["main"], main.as_str(), "{}", s.out);
+    assert_eq!(s.json["mirror"]["state"], "level", "{}", s.out);
+    let shown = lab.run(&b, &["show", &change], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(
+        shown.json["landed"][0]["version"],
+        version.as_str(),
+        "{}",
+        shown.out
+    );
+    assert_eq!(
+        shown.json["change"]["close_reason"], "landed",
+        "{}",
+        shown.out
     );
 }
 

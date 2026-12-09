@@ -14,6 +14,7 @@ impl WorkDir {
     /// Change the files from tree `from` (what `snapshot` just saw) to tree `to`.
     /// If any file to be changed was touched in between, nothing is changed.
     pub(super) fn apply(&self, from: &str, to: &str) -> Result<()> {
+        self.ensure_worktree()?;
         if from == to {
             return Ok(());
         }
@@ -106,11 +107,33 @@ impl WorkDir {
         }
     }
 
-    /// Git moves it: it reads where the branch is while it holds the lock
-    /// (see `Git::update_ref`), and writes the line kept of the move.
+    /// Move a branch ref or detached `HEAD` from `from` to `to`.
+    /// When `branch` is `refs/heads/<main_branch>`, moves it atomically under
+    /// `branch.lock` via `mirror::move_branch_ref` (updating `branch_seen` and
+    /// clearing `branch_note` in the same lock hold).
     /// Returns `Ok(false)` when a concurrent git operation moved the ref or
-    /// held its lock (caller retries against the new HEAD).
-    pub(super) fn move_head(&self, branch: Option<&str>, to: &str, from: &str) -> Result<bool> {
+    /// held its lock (or `require_seen` saw `branch_seen != from`).
+    pub(super) fn move_head(
+        &self,
+        store: &Store,
+        branch: Option<&str>,
+        to: &str,
+        from: &str,
+        require_seen: bool,
+    ) -> Result<bool> {
+        let main_ref = mirror::branch::branch_ref(store);
+        if branch == Some(main_ref.as_str()) {
+            match mirror::move_branch_ref(store, from, to, "aigit sync", require_seen)? {
+                mirror::BranchMove::Moved => {
+                    self.at.replace(Some((to.to_string(), Some(main_ref))));
+                    return Ok(true);
+                }
+                mirror::BranchMove::Changed => {
+                    self.at.replace(None);
+                    return Ok(false);
+                }
+            }
+        }
         if to == from {
             return Ok(true);
         }
@@ -143,23 +166,72 @@ impl WorkDir {
     }
 
     /// The files are based on `merging.main` now; make history say the same.
-    /// `tree` is what the files contain.
+    /// `tree` is what the files contain. Called by user commands (`sync`, `merge`, `publish`).
     pub(super) fn finalize(&mut self, store: &Store, tree: &str) -> Result<()> {
-        self.finalize_with(store, tree, true)
+        self.finalize_inner(store, tree, None).map(|_| ())
     }
 
-    pub(super) fn finalize_with(
+    /// Automatic catch-up variant of `finalize`. Enforces two extra invariants on
+    /// the mirrored `aigit.main` branch: never move an unrelated branch if the user
+    /// switched away from `aigit.main`, and never build a merge commit or undo a
+    /// concurrent `git reset` on `refs/heads/<main>` (S1 / S4).
+    /// Returns whether `HEAD` actually moved onto `merging.main`.
+    pub(super) fn finalize_auto(
         &mut self,
         store: &Store,
         tree: &str,
-        note_main_branch: bool,
-    ) -> Result<()> {
+        expected_branch: Option<&str>,
+    ) -> Result<bool> {
+        self.finalize_inner(store, tree, Some(expected_branch))
+    }
+
+    /// Compute the target commit for `finalize`: fast-forward straight to `main`
+    /// when `head` is an ancestor of `main`, or build a merge commit joining local
+    /// commits with `main` (never called on automatic main-branch catch-up).
+    fn compute_finalize_head(
+        &self,
+        store: &Store,
+        head: &str,
+        main: &str,
+        fork: Option<String>,
+        tree: &str,
+    ) -> Result<String> {
+        if fork.as_deref() == Some(head) {
+            return Ok(main.to_string());
+        }
+        let fork =
+            fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
+        let (fork, ours, theirs) = (
+            store.git.tree_of(&fork)?,
+            store.git.tree_of(head)?,
+            store.git.tree_of(main)?,
+        );
+        let committed = store.merge3(&fork, &ours, &theirs)?;
+        let joined = if committed.clean() {
+            committed.tree
+        } else {
+            tree.to_string()
+        };
+        let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
+        store
+            .git
+            .commit_tree(&joined, &[head, main], &message, &self.ident(), now())
+    }
+
+    fn finalize_inner(
+        &mut self,
+        store: &Store,
+        tree: &str,
+        auto_branch: Option<Option<&str>>,
+    ) -> Result<bool> {
         let Some(m) = self.state.merging.clone() else {
-            return Ok(());
+            return Ok(false);
         };
         if !self.state.unresolved.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let is_auto = auto_branch.is_some();
+        let main_ref = mirror::branch::branch_ref(store);
         for attempt in 0..4 {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -171,47 +243,40 @@ impl WorkDir {
             let head = self.head()?;
             if !store.git.is_ancestor(&m.head, &head)? {
                 self.state.merging = None;
-                return self.save();
+                self.save()?;
+                return Ok(false);
             }
             let main = &m.main;
             let branch = self.branch()?;
-            // Where the two histories meet says which of them contains the other.
+            if let Some(Some(expected)) = auto_branch
+                && expected == main_ref
+                && branch.as_deref() != Some(main_ref.as_str())
+            {
+                // User switched away from `aigit.main` mid-catch-up: never advance another branch (S1).
+                self.state.merging = None;
+                self.save()?;
+                return Ok(false);
+            }
+            let on_main_branch = branch.as_deref() == Some(main_ref.as_str());
             let fork = store.git.merge_base(&head, main)?;
             if fork.as_deref() == Some(main.as_str()) {
-                // HEAD already contains that commit: an earlier run moved HEAD
-                // and died before it could clear the record.
-                if note_main_branch && head == *main {
-                    mirror::note_branch_moved(store, branch.as_deref(), &head)?;
+                if head == *main {
+                    mirror::sync_branch_seen_recovery(store, branch.as_deref(), &head);
                 }
                 self.state.merging = None;
-                return self.save();
+                self.save()?;
+                return Ok(true);
             }
-            let new_head = if fork.as_deref() == Some(head.as_str()) {
-                main.clone()
-            } else {
-                // The directory has commits of its own: join them with main. What
-                // was committed stays committed, what was not stays uncommitted.
-                let fork = fork
-                    .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
-                let (fork, ours, theirs) = (
-                    store.git.tree_of(&fork)?,
-                    store.git.tree_of(&head)?,
-                    store.git.tree_of(main)?,
-                );
-                let committed = store.merge3(&fork, &ours, &theirs)?;
-                let joined = if committed.clean() {
-                    committed.tree
-                } else {
-                    tree.to_string()
-                };
-                let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
-                store
-                    .git
-                    .commit_tree(&joined, &[&head, main], &message, &self.ident(), now())?
-            };
-            // git's index first, HEAD second. Stopped in between, the record is
-            // still there and the next run does both again. The other order could
-            // leave an index that describes the old HEAD under the new one.
+            if is_auto && on_main_branch {
+                let seen = store.meta(&mirror::branch::seen_key(store))?;
+                if fork.as_deref() != Some(head.as_str()) || seen.as_deref() != Some(head.as_str())
+                {
+                    self.state.merging = None;
+                    self.save()?;
+                    return Ok(false);
+                }
+            }
+            let new_head = self.compute_finalize_head(store, &head, main, fork, tree)?;
             let new_tree = store.git.tree_of(&new_head)?;
             if store.git.tree_of(&head)? != new_tree && !self.reset_index(&new_tree)? {
                 continue;
@@ -220,15 +285,25 @@ impl WorkDir {
             if attempt == 0 {
                 test_pause("finalize_move_head");
             }
-            if !self.move_head(branch.as_deref(), &new_head, &head)? {
+            let require_seen = is_auto && on_main_branch;
+            if !self.move_head(store, branch.as_deref(), &new_head, &head, require_seen)? {
+                if require_seen {
+                    let cur_branch = mirror::branch::branch_at(store)?;
+                    let cur_seen = store.meta(&mirror::branch::seen_key(store))?;
+                    if cur_branch.as_deref() != Some(head.as_str())
+                        || cur_seen.as_deref() != Some(head.as_str())
+                    {
+                        self.state.merging = None;
+                        self.save()?;
+                        return Ok(false);
+                    }
+                }
                 continue;
             }
             failpoint("merge_head");
-            if note_main_branch {
-                mirror::note_branch_moved(store, branch.as_deref(), &new_head)?;
-            }
             self.state.merging = None;
-            return self.save();
+            self.save()?;
+            return Ok(true);
         }
         err(
             "busy",

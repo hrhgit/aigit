@@ -403,7 +403,7 @@ fn a_landing_whose_main_cannot_be_read_is_left_for_the_next_check() {
     let id = entry["entry"].as_i64().unwrap();
     let gate = lab.root.join("gate-landed");
     std::fs::create_dir_all(&gate).unwrap();
-    let pause = format!("landed={}", gate.display());
+    let pause = format!("runner_landed={}", gate.display());
     let r = std::thread::scope(|s| {
         let runner = s.spawn(|| {
             lab.run(

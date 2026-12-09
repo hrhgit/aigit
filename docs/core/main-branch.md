@@ -39,10 +39,23 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 处理程序把队列处理完一批之后做一次，所以一口气落地很多个，分支只移动一次。别的命令开始时也看：队列里没有请求在等、分支又落后，就由这条命令带（处理程序死了、上次没带成，靠这个补上）；队列里有请求在等时留给处理程序。
 
 - **没有目录检出 `main`**：只移动分支这个引用，带着读到的旧位置（`git update-ref <分支> <新> <旧>`）。这中间有人往分支上推了提交，就不动，下次再看。有目录正在这个分支上做 `rebase`、`bisect` 时不动（做完时 git 会把分支写回去）。
-- **有目录检出了 `main`**：在那个目录里做 `git merge --ff-only`。git 把文件、索引、分支一起前进，或者一样都不动。那里没提交的修改留着；修改正好挡着要更新的文件时 git 拒绝，分支就先不动。被 git 忽略的文件挡在落地新增文件的位置上时，git 平时会直接盖掉它；这里不让它盖（`--no-overwrite-ignore`），分支先不动，说明原因。做的时候占着那个目录的 aigit 锁，和在那里跑一条 aigit 命令一样；那里正有 aigit 命令在跑、或者并入主干做到一半，就不动它。这次合并不让 git 顺带启动它的自动维护（`gc --auto`）：在放不到后台的系统上（Windows），合并要等维护做完，处理程序拿着队列的锁跟着等。那个目录里的 git hook（`post-merge`）照常由 git 叫起，见“用的人要知道的”。
+- **有目录检出了 `main`**：先占那个目录的 aigit 锁（`aigit-work.lock`），再拿 `branch.lock`，在那个目录里做 `git merge --ff-only`。git 把文件、索引、分支一起前进，或者一样都不动。那里没提交的修改留着；修改正好挡着要更新的文件时 git 拒绝，若是已入册的工作目录（例如它自己刚落地的未提交修改），放开 `branch.lock` 后按工作目录的自动跟主干规则（`catch_up`）推进并自动关闭已完结的改动，不发虚假 `branch_apart` 警报。被 git 忽略的文件挡在落地新增文件的位置上时不让它盖（`--no-overwrite-ignore`），分支先不动，说明原因。那里正有 aigit 命令在跑、有 `hold`、或者有未解冲突/git 做到一半的操作，就不动它。这次合并不启动 `gc --auto`，那个目录里的 git hook（`post-merge`）照常由 git 叫起，见“用的人要知道的”。
 - **目录已经不在了的 worktree 不算检出。** 检出 `main` 的目录被直接删掉、没有 `git worktree prune`，git 还列着它：当作没有目录检出，只移动引用。用 `git worktree lock` 锁住的（比如放在不常插着的盘上）仍然算，分支不动。
 - **只往前带。** 主干被人直接挪到了分支没有的位置（`git update-ref refs/aigit/main <提交>`），分支不跟着退：那会丢掉分支上的提交。`status` 里说明；要让分支过去，在检出它的目录里 `git reset --keep aigit/main`。
-- **同一时刻只有一个程序在看、在带**（文件锁 `branch.lock`）：从读记下的位置起，到带完分支、记下新的位置为止，都占着这把锁。命令开始时锁被别人占着，这一次就不看，留给占着的那个和下一条命令；处理程序每批之后排队等。不这样的话，处理程序刚把分支带到新主干、还没记下，这时有人用 git 把主干退回去，下一条命令会把带过去的分支当成“分支上有人提交了”，又把主干拉回来。git 拒绝过的同一对位置，命令不会每次都再试，等两边有一个动了再试；处理程序每批之后都试。
+- **同一时刻只有一个程序在看、在带**（文件锁 `branch.lock`）：所有移动 `refs/heads/<main>` 的路径（`follow`、`forward_ref`、`finalize`、`abandon`、`spread` 里的 `catch_up`）都在 `branch.lock` 内按期望旧值移动引用，并在同一把锁内把 `branch_seen:<main>` 落盘（`synchronous=FULL`）且清掉 `branch_note`；命令返回后断电不会丢掉 `branch_seen` 而把随后的 `git reset` 误当成未跟进（若在 git 移引用与写完 `branch_seen` 之间断电，下一条 aigit 命令对齐时自动补记）。自动路径（`follow`/`spread`）在检出 `main` 的目录里只在 `branch_seen == HEAD` 且严格快进时才移动，不替它建合并提交，也不撤销并发 `git reset`；重操作（快照、合并、写文件、关改动）都在 `branch.lock` 外完成。命令开始时锁被别人占着，这一次就不看，留给占着的那个和下一条命令；处理程序每批之后排队等。git 拒绝过的同一对位置，命令不会每次都再试，等两边有一个动了再试；处理程序每批之后都试。
+
+## 锁顺序
+
+全仓统一按以下顺序拿锁（`B`=阻塞、`T`=非阻塞、`S`=共享），绝不反向嵌套：
+
+| 路径 | 锁获取序列 |
+|---|---|
+| `queue run` 批落地 | `runner.lock(S,B)` → `queue.lock(T)` → `SQLite write` → 放 `queue.lock` → `refresh.lock(T)` → `SQLite write` |
+| `mirror::align`（未检出分支） | `branch.lock(B/T)` → `SQLite write` |
+| `mirror::align`（已检出分支） | `branch.lock(B/T)`（看）→ 放锁 → `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(B/T)`（`ff-only` 与记 `branch_seen`）→ 放 `branch.lock` → 锁外 `catch_up` / 关改动 → `move_branch_ref` 短持 `branch.lock(B)` |
+| `spread` | `runner.lock(S,B)` → `spread.lock(B)` → `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(B)`（仅主检出移动分支时）→ `SQLite write` |
+| `sync` / `merge` / `land` / `abandon` | `aigit-work.lock(B)` → `branch.lock(B)`（仅主检出移动分支时）→ `SQLite write` |
+| `main-hook` (`post-commit`) | `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(T)` → `SQLite write` |
 
 没带成不是错误：命令照常做完，同一提交上发一次 `branch_apart` 事件（`kind` 为 `blocked`，带 `why`，按分支和提交去重），`status`、`sync`、`land` 的输出里说明分支还没跟上并附上 git 的原话，同时进入 `status` 末尾的“警报：”段。在那个目录里跑一次 `aigit sync`，主干就并进去了（和别的工作目录一样，有冲突照常解）。
 

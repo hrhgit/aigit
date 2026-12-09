@@ -7,6 +7,7 @@ use crate::workdir::{self, tell_gone};
 use aigit_core::error::{Error, Result};
 use aigit_core::{Store, request};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::io::{BufRead, Write};
 
 /// Read and check one request: refused for how it is written, it has done
@@ -19,8 +20,21 @@ pub fn parse(input: &str) -> Result<Value> {
 }
 
 /// The answer to `req`, as `aigit request` gives it.
-pub fn answer(store: &Store, req: &Value) -> Result<Value> {
+/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch
+/// and owes `spread` so idle work directories follow even without a second
+/// command or local `main` branch (M10).
+pub fn answer(store: &Store, req: &Value, spread: &Cell<bool>) -> Result<Value> {
     let mut r = request::handle(store, req)?;
+    if req["op"] == "advance" && r["advanced"] == true {
+        if let Err(e) = crate::mirror::align(store, false, spread) {
+            let name = &store.main_branch;
+            eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+        }
+        if crate::mirror::branch::follows(store) && !spread.get() {
+            let _ = crate::workdir::spread::owe_spread(store);
+            spread.set(true);
+        }
+    }
     if req["op"] == "show" {
         tell_gone(store, &mut r);
     }
@@ -58,7 +72,7 @@ fn queues(req: &Value) -> bool {
 /// A line that is not a request is answered with its error, and the stream
 /// goes on. Empty lines are skipped. The center is opened once, at the
 /// first request (`center`): what every command does first is done once.
-pub fn stream<'a>(center: &dyn Fn() -> Result<&'a Store>) -> Result<()> {
+pub fn stream<'a>(center: &dyn Fn() -> Result<&'a Store>, spread: &Cell<bool>) -> Result<()> {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let mut line = String::new();
@@ -73,9 +87,10 @@ pub fn stream<'a>(center: &dyn Fn() -> Result<&'a Store>) -> Result<()> {
         }
         let said = parse(&line).and_then(|req| {
             let store = center()?;
-            let r = answer(store, &req);
-            if r.is_ok() && queues(&req) {
-                workdir::kick_runner(store, false);
+            let r = answer(store, &req, spread);
+            let need_spread = spread.replace(false);
+            if r.is_ok() && (queues(&req) || need_spread) {
+                workdir::kick_runner(store, need_spread);
             }
             // What it left for the plugins told of events goes to them now.
             if !request::reads(req["op"].as_str().unwrap_or("")) {

@@ -315,7 +315,7 @@ fn answered(
                 .git
                 .update_and_drop(MAIN, candidate, main, candidate_ref)?
             {
-                test_pause("landed");
+                test_pause("runner_landed");
                 failpoint("after_land");
                 store.record_main()?; // records the landing and marks the entry
                 return Ok(true);

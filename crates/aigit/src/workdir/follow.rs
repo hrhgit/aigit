@@ -40,12 +40,14 @@ impl WorkDir {
 
     /// Have `line` bring main in (see the top of this file). Returns whether
     /// it was brought in; HEAD and the rest are done by `taken_in`.
+    /// Failures are recorded in this directory's `catch_up_error` rather than
+    /// leaking onto another command's stderr (followups 130).
     pub(super) fn follow_by(
         &mut self,
         store: &Store,
         line: &str,
         run: Following,
-        note_main_branch: bool,
+        expected_branch: Option<&str>,
     ) -> Result<bool> {
         let paths = store.changed_paths(&run.from, &run.to)?;
         let input = json!({
@@ -73,17 +75,16 @@ impl WorkDir {
         failpoint("follow_ran");
         let said = ran.failure(limit, 400);
         // Only `paths` were for it to write: only they are read again.
-        let done = self.settle(store, note_main_branch, Some(&paths))?;
-        let shown = self.root.display();
-        match (said, done) {
-            (Some(why), false) => eprintln!("aigit: {KEY} 没有把主干并进 {shown}：{why}"),
-            (Some(why), true) => {
-                eprintln!("aigit: {KEY} 报错，但 {shown} 的文件已经是主干的样子，照并上算：{why}")
-            }
-            (None, false) => {
-                eprintln!("aigit: {KEY} 说做完了，但 {shown} 的文件不是主干的样子，这次不算并上")
-            }
-            (None, true) => {}
+        // If the worktree vanished/unmounted meanwhile, `settle` returns `Err`
+        // without clearing `following`, preserving recovery for when it returns.
+        let done = self.settle(store, Some(&paths), expected_branch)?;
+        if !done {
+            let msg = match said {
+                Some(why) => format!("{KEY} 没有把主干并进这个目录：{why}"),
+                None => format!("{KEY} 说做完了，但目录里的文件不是主干的样子，这次不算并上"),
+            };
+            self.state.catch_up_error = Some(msg);
+            self.save()?;
         }
         Ok(done)
     }
@@ -95,8 +96,12 @@ impl WorkDir {
     /// hold is theirs, as after any edit, and the next catch-up or `sync`
     /// takes it from there (paths already written count as the same edit on
     /// both sides). Returns whether main was brought in.
-    pub(super) fn settle_follow(&mut self, store: &Store, note_main_branch: bool) -> Result<bool> {
-        self.settle(store, note_main_branch, None)
+    pub(super) fn settle_follow(
+        &mut self,
+        store: &Store,
+        expected_branch: Option<&str>,
+    ) -> Result<bool> {
+        self.settle(store, None, expected_branch)
     }
 
     /// `settle_follow`; `named`: the files were read in full just before the
@@ -104,8 +109,8 @@ impl WorkDir {
     fn settle(
         &mut self,
         store: &Store,
-        note_main_branch: bool,
         named: Option<&[String]>,
+        expected_branch: Option<&str>,
     ) -> Result<bool> {
         let Some(run) = self.state.following.clone() else {
             return Ok(false);
@@ -129,7 +134,6 @@ impl WorkDir {
             main: run.main.clone(),
             head: run.head,
         });
-        self.taken_in(store, &now, &run.main, &run.base, note_main_branch)?;
-        Ok(true)
+        self.taken_in(store, &now, &run.main, &run.base, expected_branch)
     }
 }

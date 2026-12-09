@@ -103,41 +103,110 @@ pub(crate) fn forget_note(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// The two are level with the branch at `at`. Written only if nobody has
-/// written since `was` was read: of two commands, the one that looked
-/// earlier must not put back what it saw.
+/// The two are level with the branch at `at`. Written durably (`synchronous=FULL`)
+/// only if nobody has written since `was` was read: of two commands, the one that
+/// looked earlier must not put back what it saw, and once a command returns after
+/// moving `refs/heads/<main>`, a power cut cannot drop `branch_seen` back to an
+/// earlier commit and cause a subsequent `git reset` to be silently undone (L11).
 pub(crate) fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<()> {
     if was == Some(at) {
         return Ok(());
     }
     test_pause("seen");
     let key = seen_key(store);
-    store.cas_meta(&key, was, at)?;
+    store.cas_meta_durable(&key, was, at)?;
     Ok(())
 }
 
-/// Sync `branch_seen:<main_branch>` and clear `branch_note` after a workdir
-/// command (`finalize` / `abandon`) moved the checked-out `aigit.main` branch
-/// to a commit on `refs/aigit/main`'s history. No-op for any other branch.
-pub(crate) fn note_branch_moved(store: &Store, branch: Option<&str>, new_head: &str) -> Result<()> {
-    if branch != Some(branch_ref(store).as_str()) {
-        return Ok(());
-    }
+/// Outcome of attempting to move `refs/heads/<main_branch>` atomically under `branch.lock`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BranchMove {
+    /// Ref is now at `to` (or was already there), and `branch_seen` / `branch_note` are synced.
+    Moved,
+    /// Ref was not moved: concurrent git move/lock, or `require_seen` saw mismatch.
+    Changed,
+}
+
+/// Single atomic primitive for moving `refs/heads/<main_branch>` from `from` to `to`
+/// while holding `branch.lock`: verifies the current ref (and, when `require_seen`
+/// is true for automatic catch-up, verifies `branch_seen == from` and fast-forward
+/// on `refs/aigit/main`'s line), moves the ref with CAS, and updates `branch_seen` /
+/// clears `branch_note` in the same lock hold.
+pub(crate) fn move_branch_ref(
+    store: &Store,
+    from: &str,
+    to: &str,
+    message: &str,
+    require_seen: bool,
+) -> Result<BranchMove> {
+    let name = branch_ref(store);
     let Some(_turn) = branch_lock(store, true)? else {
-        return Ok(());
+        return Ok(BranchMove::Changed);
     };
     let seen = store.meta(&seen_key(store))?;
-    let Some(main) = store.git.ref_commit(MAIN)? else {
-        return Ok(());
+    if require_seen && seen.as_deref() != Some(from) {
+        return Ok(BranchMove::Changed);
+    }
+    if branch_at(store)?.as_deref() != Some(from) {
+        return Ok(BranchMove::Changed);
+    }
+    let main = store.git.ref_commit(MAIN)?;
+    let on_main_line = main
+        .as_deref()
+        .is_some_and(|m| m == to || store.git.is_ancestor(to, m).unwrap_or(false));
+    if require_seen && (!on_main_line || !store.git.is_ancestor(from, to)?) {
+        return Ok(BranchMove::Changed);
+    }
+    if from != to && !store.git.move_ref_or_head(&name, to, from, message)? {
+        return Ok(BranchMove::Changed);
+    }
+    if on_main_line {
+        // The ref has already moved on disk; meta failure must not abort callers
+        // before they clean up `merging` or finish `abandon` (M7).
+        if let Err(e) = remember(store, seen.as_deref(), to).and_then(|()| forget_note(store)) {
+            eprintln!(
+                "aigit: 分支 {} 已前进，但没能更新对齐记录：{}",
+                store.main_branch, e.message
+            );
+        }
+    }
+    Ok(BranchMove::Moved)
+}
+
+/// Best-effort recovery for `finalize` when `HEAD` already reached `main` before
+/// `merging` was cleared (e.g. interrupted under an older binary). Never moves
+/// `branch_seen` backwards and never fails the caller before clearing `merging`.
+pub(crate) fn sync_branch_seen_recovery(store: &Store, branch: Option<&str>, head: &str) {
+    if branch != Some(branch_ref(store).as_str()) {
+        return;
+    }
+    let run = || -> Result<()> {
+        let Some(_turn) = branch_lock(store, true)? else {
+            return Ok(());
+        };
+        let seen = store.meta(&seen_key(store))?;
+        let Some(main) = store.git.ref_commit(MAIN)? else {
+            return Ok(());
+        };
+        if branch_at(store)?.as_deref() != Some(head) {
+            return Ok(());
+        }
+        let on_main = main == head || store.git.is_ancestor(head, &main)?;
+        let forward = seen
+            .as_deref()
+            .is_none_or(|s| s == head || store.git.is_ancestor(s, head).unwrap_or(false));
+        if on_main && forward {
+            remember(store, seen.as_deref(), head)?;
+            forget_note(store)?;
+        }
+        Ok(())
     };
-    if branch_at(store)?.as_deref() != Some(new_head) {
-        return Ok(());
+    if let Err(e) = run() {
+        eprintln!(
+            "aigit: 没能补记分支 {} 的对齐位置：{}",
+            store.main_branch, e.message
+        );
     }
-    if main == new_head || store.git.is_ancestor(new_head, &main)? {
-        remember(store, seen.as_deref(), new_head)?;
-        forget_note(store)?;
-    }
-    Ok(())
 }
 
 /// The repository's work trees and the branch each is on, as git lists

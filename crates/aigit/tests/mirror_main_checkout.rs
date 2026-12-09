@@ -109,6 +109,16 @@ fn main_checkout_land_no_wait_then_queue_run_emits_no_spurious_branch_apart() {
 
     let run = lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(run["processed"], 1, "{run}");
+    let brought: Vec<&str> = run["brought"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        brought.iter().any(|p| std::path::Path::new(p) == repo),
+        "M8: queue run `brought` must include enlisted main checkout: {run}"
+    );
     let m1 = lab.main();
     assert_ne!(m1, m0);
     assert_eq!(lab.branch_main(), m1);

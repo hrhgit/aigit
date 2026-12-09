@@ -40,6 +40,16 @@ impl WorkDir {
         Ok(())
     }
 
+    /// If the worktree vanished while `git add` was scanning it, drop `aigit-index`
+    /// so bogus deletions recorded mid-unmount never persist once the worktree returns.
+    fn verify_worktree_after_add(&self) -> Result<()> {
+        if let Err(e) = self.ensure_worktree() {
+            let _ = fs::remove_file(self.gitdir.join(INDEX));
+            return Err(e);
+        }
+        Ok(())
+    }
+
     fn private_index(&self) -> Result<String> {
         let index = self.gitdir.join(INDEX);
         let _ = fs::remove_file(self.gitdir.join(format!("{INDEX}.lock")));
@@ -58,6 +68,7 @@ impl WorkDir {
         base: &str,
         head: &str,
     ) -> Result<Option<String>> {
+        self.ensure_worktree()?;
         let paths = self.pathspecs(paths, current_dir)?;
         let rules = [".gitignore", ".gitattributes"];
         let says_how = |part: Component| {
@@ -107,7 +118,9 @@ impl WorkDir {
             "--pathspec-from-file=-",
             "--pathspec-file-nul",
         ];
-        if self.git.exec_input(&add, &env, Some(&input))?.code != 0 {
+        let out = self.git.exec_input(&add, &env, Some(&input))?;
+        self.verify_worktree_after_add()?;
+        if out.code != 0 {
             return Ok(None);
         }
         // Directory pathspecs (including `.`) may contain a new/edited `.gitignore`
@@ -117,6 +130,7 @@ impl WorkDir {
         // Pure file pathspecs skip this and start no extra git process.
         if !dir_specs.is_empty() {
             self.drop_newly_ignored(&index, Some(&dir_specs))?;
+            self.verify_worktree_after_add()?;
         }
         failpoint("publish_paths_index");
         Ok(Some(self.git.write_tree(&index)?))
@@ -292,11 +306,15 @@ impl WorkDir {
     /// Everything in the directory as a tree: committed or not, staged or not,
     /// ignoring what `.gitignore` says to ignore. The user's index is not touched.
     pub(super) fn snapshot(&mut self) -> Result<String> {
+        self.ensure_worktree()?;
         self.clear_index_snapshot()?;
         let index = self.private_index()?;
         let env = [("GIT_INDEX_FILE", index.as_str())];
-        self.git.run_env(&["add", "-A"], &env, None)?;
+        let added = self.git.run_env(&["add", "-A"], &env, None);
+        self.verify_worktree_after_add()?;
+        added?;
         self.drop_newly_ignored(&index, None)?;
+        self.verify_worktree_after_add()?;
         failpoint("publish_full_index");
         self.git.write_tree(&index)
     }
@@ -305,6 +323,7 @@ impl WorkDir {
     /// program from outside was asked to write just these, `follow.rs`):
     /// only they are read again. A full one if git will not.
     pub(super) fn snapshot_named(&mut self, paths: &[String]) -> Result<String> {
+        self.ensure_worktree()?;
         self.clear_index_snapshot()?;
         let index = self.private_index()?;
         let env = [("GIT_INDEX_FILE", index.as_str())];
@@ -316,7 +335,9 @@ impl WorkDir {
             "--pathspec-from-file=-",
             "--pathspec-file-nul",
         ];
-        if self.git.exec_input(&add, &env, Some(&input))?.code != 0 {
+        let out = self.git.exec_input(&add, &env, Some(&input))?;
+        self.verify_worktree_after_add()?;
+        if out.code != 0 {
             return self.snapshot();
         }
         self.git.write_tree(&index)

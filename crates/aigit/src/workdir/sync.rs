@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 /// (`aigit merge`); without, a conflict changes nothing.
 pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe) -> Result<Value> {
     wd.check_idle()?;
-    wd.settle_follow(store, true)?;
+    wd.settle_follow(store, None)?;
     wd.check_resolved()?;
     wd.enlist()?;
     let mut out = Outcome::default();
@@ -221,7 +221,7 @@ pub fn land(
     wd.pause()?;
     store.git.rest(); // the wait may be long, and asks git nothing
     let waited = wait_for(store, entry["entry"].as_i64().unwrap_or(0));
-    test_pause("landed");
+    test_pause("work_landed");
     wd.resume(store)?;
     let entry = waited?;
     match entry["state"].as_str().unwrap_or("") {
@@ -301,7 +301,7 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
 /// taken back.
 pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.check_idle()?;
-    wd.settle_follow(store, true)?;
+    wd.settle_follow(store, None)?;
     let main = store.reconcile()?;
     let tree = wd.snapshot()?;
     let main_tree = store.git.tree_of(&main)?;
@@ -317,13 +317,12 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     // git's index first, HEAD second, as when main is merged in: stopped in
     // between, running this again finishes it.
     wd.git.run(&["read-tree", "--reset", &main_tree])?;
-    if !wd.move_head(branch.as_deref(), &main, &head)? {
+    if !wd.move_head(store, branch.as_deref(), &main, &head, false)? {
         return err(
             "busy",
             "这个目录的 HEAD 在放弃期间被别的 git 操作改了，再试一次",
         );
     }
-    crate::mirror::note_branch_moved(store, branch.as_deref(), &main)?;
     let change = wd.state.change.clone();
     if let Some(change) = &change {
         close_change(store, change, "abandoned")?;

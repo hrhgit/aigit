@@ -289,6 +289,20 @@ impl Store {
         })
     }
 
+    /// Like `cas_meta`, waiting for the commit to reach disk (`synchronous=FULL`).
+    /// Used when recording `branch_seen:<main>` after moving `refs/heads/<main>`,
+    /// so a power cut after a command returns cannot lose it and mistake a later
+    /// `git reset` for an un-followed branch.
+    pub fn cas_meta_durable(&self, key: &str, expected: Option<&str>, value: &str) -> Result<bool> {
+        debug_assert!(self.db.is_autocommit(), "durable inside a write");
+        self.db.execute_batch("PRAGMA synchronous=FULL")?;
+        let written = self.cas_meta(key, expected, value);
+        let reset = self.db.execute_batch("PRAGMA synchronous=NORMAL");
+        let written = written?;
+        reset?;
+        Ok(written)
+    }
+
     /// Atomically initialize `key` to the current newest event sequence if absent.
     pub fn init_meta_to_last_event(&self, key: &str) -> Result<bool> {
         self.write(|db| {

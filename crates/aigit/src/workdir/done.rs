@@ -3,7 +3,7 @@
 use super::state::LastLanded;
 use super::{StatusSnap, WorkDir, ask, ask_status, text};
 use aigit_core::error::Result;
-use aigit_core::store::{Store, failpoint, test_pause};
+use aigit_core::store::{MAIN, Store, failpoint, test_pause};
 use serde_json::{Value, json};
 
 /// What `end_if_done` closed, for callers that report or remember it.
@@ -115,21 +115,28 @@ impl WorkDir {
     /// The files hold `merged`, main `main` brought into what was based on
     /// `base`, and `merging` says so: HEAD and git's index follow, the
     /// catch-up is noted for the next report, and a change whose landing is
-    /// all in main ends.
+    /// all in main ends. Returns whether HEAD actually moved onto `main`.
     pub(super) fn taken_in(
         &mut self,
         store: &Store,
         merged: &str,
         main: &str,
         base: &str,
-        note_main_branch: bool,
-    ) -> Result<()> {
+        expected_branch: Option<&str>,
+    ) -> Result<bool> {
+        let prev_caught = self.state.caught_up_from.clone();
         self.state.caught_up_from.get_or_insert(base.to_string());
         self.state.catch_up_error = None;
         self.save()?;
         test_pause("catch_up_before_finalize");
-        self.finalize_with(store, merged, note_main_branch)?;
-        if self.state.merging.is_none()
+        let moved = self.finalize_auto(store, merged, expected_branch)?;
+        if !moved {
+            self.state.caught_up_from = prev_caught;
+            self.save()?;
+            return Ok(false);
+        }
+        if self.state.change.is_some()
+            && self.state.merging.is_none()
             && self.state.unresolved.is_empty()
             && self.base(store).ok().as_deref() == Some(main)
             && let Some(ended) = end_if_done(store, self, merged, main, None)?
@@ -142,6 +149,47 @@ impl WorkDir {
             });
             self.save()?;
         }
-        Ok(())
+        Ok(true)
     }
+}
+
+/// Called right after `mirror::follow` fast-forwarded an enlisted main checkout
+/// from `from` to `main` (and after `branch.lock` has been released).
+/// Records `caught_up_from`, clears `catch_up_error`, and closes an open change
+/// whose files already match `main` (#30 / #10) in place without scanning every
+/// already-at-main workdir in `spread` (M9).
+pub(crate) fn after_main_checkout_ff(
+    store: &Store,
+    wd: &mut WorkDir,
+    from: &str,
+    main: &str,
+) -> Result<()> {
+    wd.state.caught_up_from.get_or_insert(from.to_string());
+    wd.state.catch_up_error = None;
+    wd.save()?;
+    let Some(change) = wd.state.change.clone() else {
+        return Ok(());
+    };
+    let st = ask(store, json!({"op": "status", "change": change}))?;
+    let waiting = ["queued", "asking", "landing", "waiting"];
+    if waiting.iter().any(|state| st["queue"]["state"] == *state) {
+        return Ok(());
+    }
+    if store.git.ref_commit(MAIN)?.as_deref() != Some(main)
+        || wd.base(store).ok().as_deref() != Some(main)
+    {
+        return Ok(());
+    }
+    let tree = wd.snapshot()?;
+    if let Some(ended) = end_if_done(store, wd, &tree, main, Some(&st))?
+        && ended.reason == "landed"
+    {
+        wd.state.last_landed = Some(LastLanded {
+            change: ended.change,
+            title: ended.title,
+            main: ended.landed_main.unwrap_or_else(|| main.to_string()),
+        });
+        wd.save()?;
+    }
+    Ok(())
 }

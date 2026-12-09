@@ -26,6 +26,9 @@ pub fn init_command(
     };
     let _ = opened.set(Store::init(&found, dir, main)?);
     let store = opened.get().expect("initialized the center");
+    if let Some(cur_main) = store.git.ref_commit(MAIN)? {
+        store.cas_meta(super::spread::SPREAD_SEEN, None, &cur_main)?;
+    }
     mirror::align(store, false, spread)?;
     let hook = githook::install(store, dir)?;
     let data = store.dir.to_string_lossy().into_owned();

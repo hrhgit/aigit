@@ -399,10 +399,14 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                 QueueCmd::Run => {
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
-                    let after = |store: &Store| {
-                        if let Err(e) = mirror::align(store, true, spread) {
-                            let name = &store.main_branch;
-                            eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
+                    let after = |store: &Store| -> Option<String> {
+                        match mirror::align(store, true, spread) {
+                            Ok(brought) => brought.map(|p| p.to_string_lossy().into_owned()),
+                            Err(e) => {
+                                let name = &store.main_branch;
+                                eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
+                                None
+                            }
                         }
                     };
                     let (r, text) = workdir::run_queue(store, alive, &after)?;
@@ -465,14 +469,14 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
         },
         Cmd::Request { stream } => {
             if stream {
-                request_cmd::stream(&center)?;
+                request_cmd::stream(&center, spread)?;
                 return out(Value::Null, "");
             }
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
             let store = center()?;
-            out(request_cmd::answer(store, &req)?, "")
+            out(request_cmd::answer(store, &req, spread)?, "")
         }
         Cmd::MainHook { .. } => unreachable!("handled before nested check"),
         Cmd::External(mut args) => {

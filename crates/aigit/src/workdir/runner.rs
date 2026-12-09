@@ -5,6 +5,7 @@ use aigit_core::error::Result;
 use aigit_core::store::{Store, now};
 use aigit_core::{overdue, platform, queue};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::fs::File;
 use std::path::Path;
 
@@ -75,10 +76,12 @@ pub fn kick_runner(store: &Store, spread: bool) {
 
 /// `aigit queue run`: process the queue, run `after_batch` once a batch ends
 /// (to align the main branch), then spread new main to idle work directories.
+/// Any enlisted main checkout brought forward by `after_batch` is merged into
+/// `brought` alongside `spread`'s list (M8).
 pub fn run_queue(
     store: &Store,
     alive: Option<File>,
-    after_batch: &dyn Fn(&Store),
+    after_batch: &dyn Fn(&Store) -> Option<String>,
 ) -> Result<(Value, String)> {
     // A runner says that it lives for as long as it does.
     // Before it lands anything it notes that it owes the work
@@ -91,21 +94,41 @@ pub fn run_queue(
     if store.has_queue_work()? {
         owe_spread(store)?;
     }
-    let mut r = queue::run(store, after_batch)?;
+    let aligned = RefCell::new(Vec::new());
+    let after = |s: &Store| {
+        if let Some(dir) = after_batch(s) {
+            let mut list = aligned.borrow_mut();
+            if !list.contains(&dir) {
+                list.push(dir);
+            }
+        }
+    };
+    let mut r = queue::run(store, &after)?;
     r["brought"] = json!([]);
     // With the queue worked through and let go of, main goes
     // to the work directories nobody is at work in.
     if r["running"] == false {
         let owed_token = spread_owed_token(store).ok().flatten();
+        let mut all = aligned.into_inner();
         match spread(store) {
             Ok(dirs) => {
-                r["brought"] = json!(dirs);
+                for dir in dirs {
+                    if !all.contains(&dir) {
+                        all.push(dir);
+                    }
+                }
+                r["brought"] = json!(all);
                 // Only clear if spread succeeded and no newer main/owe arrived.
                 if let Err(e) = spread_paid(store, owed_token.as_deref()) {
                     eprintln!("aigit: 没能记下主干已经带到各个工作目录：{}", e.message);
                 }
             }
-            Err(e) => eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message),
+            Err(e) => {
+                if !all.is_empty() {
+                    r["brought"] = json!(all);
+                }
+                eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
+            }
         }
     }
     let text = if r["running"] == true {

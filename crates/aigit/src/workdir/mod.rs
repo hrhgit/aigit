@@ -22,6 +22,7 @@ mod sync;
 
 pub use connect::{connect_command, init_command};
 pub use dirs::{close_gone, dirs};
+pub(crate) use done::after_main_checkout_ff;
 pub use follow::KEY as FOLLOW_KEY;
 pub use publish::publish_only;
 pub use report::status_command;
@@ -39,7 +40,7 @@ use paths::has_markers;
 use serde_json::{Value, json};
 use std::cell::{OnceCell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "aigit-work.lock";
@@ -114,6 +115,16 @@ pub struct Outcome {
     /// Pre-fetched kernel `status` for this directory's change on the current
     /// main, reused by `report` only when nothing in the center changed since.
     pub status: Option<StatusSnap>,
+}
+
+/// Result of attempting to open a work directory without blocking (`open_if_free`).
+pub enum TryOpen {
+    /// Directory is free and now locked by this handle.
+    Free(Box<WorkDir>),
+    /// A short-lived aigit command holds `aigit-work.lock` (worth retrying briefly in `spread`).
+    CommandBusy,
+    /// Occupied for the long term by `aigit hold` or a waiting `land` (`aigit-wait.lock`).
+    Occupied,
 }
 
 pub struct WorkDir {
@@ -207,9 +218,9 @@ impl WorkDir {
     }
 
     /// The same, unless someone is at work in that directory: a command is
-    /// running there, one waits there for its landing (`pause`), or a hold
-    /// has not run out (`aigit hold`). Then `None`.
-    pub fn open_if_free(store: &Store, start: &Path) -> Result<Option<WorkDir>> {
+    /// running there (`CommandBusy`), or one waits there for its landing
+    /// (`aigit-wait.lock`) or holds it (`aigit hold`) (`Occupied`).
+    pub fn open_if_free(store: &Store, start: &Path) -> Result<TryOpen> {
         let (root, gitdir) = WorkDir::find(store, start)?;
         WorkDir::open_if_free_at(store, root, gitdir)
     }
@@ -219,23 +230,25 @@ impl WorkDir {
         store: &Store,
         root: PathBuf,
         gitdir: PathBuf,
-    ) -> Result<Option<WorkDir>> {
+    ) -> Result<TryOpen> {
         let lock = lock_at(&gitdir.join(LOCK))?;
         if !try_take(&lock)? {
-            return Ok(None);
+            return Ok(TryOpen::CommandBusy);
         }
         // With the directory held nobody can begin to wait in it: whoever
         // does holds it until it waits. No such file: nobody ever waited here.
         if let Ok(waiting) = File::open(gitdir.join(WAIT))
             && !try_take(&waiting)?
         {
-            return Ok(None);
+            return Ok(TryOpen::Occupied);
         }
         // Someone at work here who is not a command of ours (`hold.rs`).
         if hold::held(&gitdir) {
-            return Ok(None);
+            return Ok(TryOpen::Occupied);
         }
-        Ok(Some(WorkDir::held(store, root, gitdir, lock, true)))
+        Ok(TryOpen::Free(Box::new(WorkDir::held(
+            store, root, gitdir, lock, true,
+        ))))
     }
 
     /// The top of the work tree around `start`, and its git directory.
@@ -294,6 +307,30 @@ impl WorkDir {
         self.load(store, false);
         self.at.replace(None); // anything may have happened here meanwhile
         Ok(())
+    }
+
+    /// Clear the cached `(HEAD, branch)` so the next `head()` / `branch()` re-reads git.
+    pub(crate) fn refresh_position(&self) {
+        self.at.replace(None);
+    }
+
+    /// Verify that the worktree root and its `.git` entry currently exist and are
+    /// accessible (not deleted, unmounted, or a disconnected FUSE mount). Any
+    /// snapshot or working-tree check refuses to draw conclusions when the worktree
+    /// is missing, keeping in-progress state (`following`/`merging`/`unresolved`) intact.
+    pub(crate) fn ensure_worktree(&self) -> Result<()> {
+        if fs::metadata(&self.root).is_ok_and(|m| m.is_dir())
+            && fs::metadata(self.root.join(".git")).is_ok()
+        {
+            return Ok(());
+        }
+        err(
+            "worktree_missing",
+            format!(
+                "工作目录 {} 现在不在（目录不存在、已卸载或缺少 .git），保留进行中的状态等它回来再做",
+                self.root.display()
+            ),
+        )
     }
 
     /// The commit HEAD is at and the branch it is on, from one git.
@@ -387,6 +424,7 @@ impl WorkDir {
         if self.state.unresolved.is_empty() {
             return Ok(());
         }
+        self.ensure_worktree()?;
         let left: Vec<String> = self
             .state
             .unresolved
