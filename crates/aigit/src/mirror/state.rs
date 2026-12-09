@@ -93,6 +93,11 @@ pub(crate) fn set_note(store: &Store, (main, branch): (&str, &str), n: Note<'_>)
     });
     if let Some(reason) = n.reason {
         value["reason"] = json!(reason);
+        if reason == "landing_outside"
+            && let Ok(Some(vouched)) = aigit_core::advance::configured_landings_from(store)
+        {
+            value["landings_from"] = json!(vouched);
+        }
     }
     if let Some(d) = &dir_str {
         value["dir"] = json!(d);

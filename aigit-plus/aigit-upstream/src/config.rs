@@ -10,9 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// 一次 `git config --null --get-regexp` 匹配插件所需的全部键：
-/// `aigit-upstream.*`、`aigit.{landHere,preLand,onEvent,status,main}` 与全部 `remote.<名>.url`。
-const CONFIG_REGEXP: &str =
-    r"^(aigit-upstream\.|aigit\.(landhere|preland|onevent|status|main)$|remote\..+\.url$)";
+/// `aigit-upstream.*`、`aigit.{landHere,landingsFrom,preLand,onEvent,status,main}` 与全部 `remote.<名>.url`。
+const CONFIG_REGEXP: &str = r"^(aigit-upstream\.|aigit\.(landhere|landingsfrom|preland|onevent|status|main)$|remote\..+\.url$)";
 
 /// 单个仓库的一次完整配置快照（含角色判定与冲突/警告）。
 #[derive(Debug, Clone)]
@@ -33,6 +32,8 @@ pub struct Config {
     pub land_here_set: bool,
     /// `aigit.landHere` 的生效布尔值（走 `kit::Git::config_bool`，默认 `true`）。
     pub lands_here: bool,
+    /// `aigit.landingsFrom` 是否在任意配置层显式设置过。
+    pub landings_from_set: bool,
     /// `aigit.preLand` 是否登记了 `upstream`。
     pub has_pre_land: bool,
     /// `aigit.onEvent` 是否登记了 `upstream`。
@@ -60,6 +61,7 @@ impl Config {
         let mut ssh = None;
         let mut alarm_after_raw = None;
         let mut land_here_raw: Option<Option<String>> = None;
+        let mut landings_from_set = false;
         let mut has_pre_land = false;
         let mut has_on_event = false;
         let mut has_status = false;
@@ -76,6 +78,7 @@ impl Config {
                 "aigit-upstream.ssh" => ssh = non_empty(val_ref),
                 "aigit-upstream.alarmafter" => alarm_after_raw = Some(val_ref.to_string()),
                 "aigit.landhere" => land_here_raw = Some(val_opt),
+                "aigit.landingsfrom" => landings_from_set = true,
                 "aigit.preland" if val_ref.trim() == NAME => has_pre_land = true,
                 "aigit.onevent" if val_ref.trim() == NAME => has_on_event = true,
                 "aigit.status" if val_ref.trim() == NAME => has_status = true,
@@ -122,6 +125,7 @@ impl Config {
             alarm_after,
             land_here_set,
             lands_here,
+            landings_from_set,
             has_pre_land,
             has_on_event,
             has_status,

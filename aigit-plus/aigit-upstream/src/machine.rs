@@ -410,7 +410,9 @@ impl Machine {
             return Ok(());
         }
         let mut lands_here_disabled = !cfg.lands_here;
-        if !cfg.land_here_set && crate::compat::ensure_land_here_compat(&self.git, cfg)? {
+        if (!cfg.land_here_set || (!cfg.lands_here && !cfg.landings_from_set))
+            && crate::compat::ensure_land_here_compat(&self.git, cfg)?
+        {
             lands_here_disabled = true;
         }
         if lands_here_disabled && cfg.has_pre_land && cfg.has_on_event && cfg.has_status {

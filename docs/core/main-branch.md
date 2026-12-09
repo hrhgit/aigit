@@ -146,7 +146,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `base` | 可选。调用方以为的主干。中心的主干已经不在它后面（中间被 git 退回过）就报 `rewound`（`data` 里有 `base`、`main`），什么也不动：不然退掉的提交会被悄悄送回来 |
 | `merge` | 可选，默认 `false`。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated` |
 | `landings` | 可选，默认 `false`。`false` 时新来的提交里有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）的就报 `landing_outside`（`data.commits`）：落地只经队列。跟着一个会落地的中心走时写 `true`：它的主干原样接过来，主干只要是 `commit` 的祖先就前进（那边的第一父提交线才算数）；就算这样，也只有中心里有的版本才算落地（`storage.md`） |
-| `landings_from` | 可选，提交或引用，不能和 `landings: true` 同时写（同时写报 `usage`）。从这个提交能到的带落地说明行的提交由调用方担保是真落地，跳过 `landing_outside` 检查并按 `landings: true` 的规矩认（只认本中心有的版本）；其余在 `main..commit` 里带说明行的提交仍报 `landing_outside`。和 `landings: true` 不同，主干仍须在 `commit` 的第一父提交线上（不然需 `merge: true`，否则报 `not_fast_forward`） |
+| `landings_from` | 可选，提交或引用，不能和 `landings: true` 同时写（同时写报 `usage`）。从这个提交能到的带落地说明行的提交由调用方担保是真落地，跳过 `landing_outside` 检查并按 `landings: true` 的规矩认（只认本中心有的版本）；其余在 `main..commit` 里带说明行的提交仍报 `landing_outside`。和 `landings: true` 不同，主干仍须在 `commit` 的第一父提交线上（不然需 `merge: true`，否则报 `not_fast_forward`）。请求没写 `landings: true` 也没写 `landings_from` 时，若配置 `aigit.landingsFrom` 设了引用名且该引用存在，内核就当作调用方带了 `landings_from: <它>`（引用不存在当没设，显式参数优先）；镜像收 `main` 分支等所有走 `advance` 的路径统一适用 |
 | `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |
 
 回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 时什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。可以带 `request_id`，重发取回同一个回答。需要非快进地把主干改到指定提交（例如 `aigit upstream reset`）时，用 `{"op":"set_main","to":<提交>,"expect":<现在的主干>,"why":<一句话>}`（见 `commands.md`），不直接 `git update-ref refs/aigit/main`。

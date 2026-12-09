@@ -245,3 +245,97 @@ fn upstream_land_exits_zero_with_auto_pending_and_queue_wait_waits_for_settlemen
     assert_eq!(done.code, 0, "{} {}", done.out, done.err);
     assert_eq!(done.json["entry"]["state"], "landed", "{}", done.out);
 }
+
+#[test]
+fn client_config_sets_landings_from_and_mirror_accepts_server_merge() {
+    let w = World::new("landings-from-client");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let git_bin = aigit_plugin_kit::platform::git_program();
+
+    // 1. 客户端 install 写了 aigit.landingsFrom；服务器未设。
+    assert_eq!(
+        w.git(
+            &a.repo,
+            &["config", "--local", "--get", "aigit.landingsFrom"]
+        ),
+        "refs/aigit/upstream/main"
+    );
+    assert_ne!(
+        w.cmd(git_bin, &w.server)
+            .args(["config", "--local", "--get", "aigit.landingsFrom"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0),
+        "服务器不应设 aigit.landingsFrom"
+    );
+
+    // 2. 老客户端（已有 aigit.landHere=false，缺 aigit.landingsFrom）同步时自动补设。
+    w.git(
+        &a.repo,
+        &["config", "--local", "--unset-all", "aigit.landingsFrom"],
+    );
+    w.sync(&a);
+    assert_eq!(
+        w.git(
+            &a.repo,
+            &["config", "--local", "--get", "aigit.landingsFrom"]
+        ),
+        "refs/aigit/upstream/main"
+    );
+
+    // 3. 另一台机器落地到服务器，本机在 main 上做冲突提交并合并服务器主干，
+    //    直接跑 `aigit status`（未跑 `aigit upstream`）就能收进主干，不报 landing_outside。
+    w.edit(&b, "f0.txt", 1, "from-beta");
+    w.ok(&b.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&b);
+    w.sync(&b);
+    w.server_queue_run();
+
+    std::fs::write(a.repo.join("f0.txt"), "from-alpha\n2\n3\n4\n5\n").unwrap();
+    w.git(&a.repo, &["commit", "-q", "-am", "alpha main edit"]);
+    w.sync(&a);
+    let local_before = w.main_of(&a.repo);
+
+    let merged = w
+        .cmd(git_bin, &a.repo)
+        .args(["merge", "--no-edit", "refs/aigit/upstream/main"])
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "应产生文本冲突");
+    std::fs::write(a.repo.join("f0.txt"), "resolved\n2\n3\n4\n5\n").unwrap();
+    w.git(&a.repo, &["add", "f0.txt"]);
+    w.git(&a.repo, &["commit", "-q", "-m", "merge server main"]);
+    let merge_tip = w.git(&a.repo, &["rev-parse", "HEAD"]);
+
+    let st = w.ok(&a.repo, &["status", "--no-plugins"]);
+    assert_eq!(st["mirror"]["state"], "level", "{st}");
+    assert!(st["mirror"]["reason"].is_null(), "{st}");
+    assert_eq!(w.main_of(&a.repo), merge_tip);
+    assert_ne!(merge_tip, local_before);
+
+    // 4. 再加一个伪造说明行的本机提交：照样 landing_outside。
+    std::fs::write(a.repo.join("forged.txt"), "bad\n").unwrap();
+    w.git(&a.repo, &["add", "forged.txt"]);
+    let forged = "forged\n\nAigit-Change: deadbeef\nAigit-Version: 0123456789abcdef\n";
+    w.git(&a.repo, &["commit", "-q", "-m", forged]);
+    let st_bad = w.ok(&a.repo, &["status", "--no-plugins"]);
+    assert_eq!(st_bad["mirror"]["state"], "apart", "{st_bad}");
+    assert_eq!(st_bad["mirror"]["reason"], "landing_outside", "{st_bad}");
+    assert_eq!(w.main_of(&a.repo), merge_tip);
+
+    // 5. uninstall 清除 aigit.landingsFrom。
+    w.aigit(&a.repo, &["upstream", "uninstall", "--json"]);
+    assert_ne!(
+        w.cmd(git_bin, &a.repo)
+            .args(["config", "--local", "--get", "aigit.landingsFrom"])
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(0),
+        "uninstall 应清除 aigit.landingsFrom"
+    );
+}

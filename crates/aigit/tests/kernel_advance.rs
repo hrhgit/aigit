@@ -443,3 +443,131 @@ fn invalid_land_here_config_rejects_landing_with_config_error() {
     lab.git(&lab.repo(), &["config", "aigit.landHere", "2"]);
     assert_eq!(lab.request(json!({"op": "main"})).json["lands"], true);
 }
+
+#[test]
+fn config_landings_from_vouches_mirror_and_respects_missing_and_explicit() {
+    let lab = quiet_lab("cfg-landings-from");
+    let repo = lab.repo();
+    let start = lab.main();
+    let (_, change, entry) = queued(&lab, "a", 2, "from-server");
+    let version = entry["version"].as_str().unwrap().to_string();
+    let land_msg = format!("server land\n\nAigit-Change: {change}\nAigit-Version: {version}");
+    let server_l1 = commit(&lab, &start, 2, "from-server", &land_msg);
+    lab.git(
+        &repo,
+        &["update-ref", "refs/aigit/upstream/main", &server_l1],
+    );
+
+    // Local commit on `main`, then merge `refs/aigit/upstream/main` on `main`.
+    lab.set_line(&repo, "f.txt", 9, "local-nine");
+    lab.git(&repo, &["commit", "-q", "-am", "local nine"]);
+    lab.ok(&repo, &["status", "--no-plugins"]);
+    let local_c = lab.main();
+    lab.git(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge server",
+            "refs/aigit/upstream/main",
+        ],
+    );
+    let merged_tip = lab.git(&repo, &["rev-parse", "HEAD"]);
+
+    // 1. Unset config: mirror intake rejects the merge as `landing_outside`.
+    let st0 = lab.ok(&repo, &["status", "--no-plugins"]);
+    assert_eq!(st0["mirror"]["reason"], "landing_outside", "{st0}");
+    assert_eq!(lab.main(), local_c);
+
+    // 2. Config pointing to a missing ref behaves the same as unset.
+    lab.git(
+        &repo,
+        &[
+            "config",
+            "aigit.landingsFrom",
+            "refs/aigit/upstream/missing",
+        ],
+    );
+    let r_missing = advance(&lab, json!({"commit": merged_tip, "base": local_c}));
+    assert_eq!(
+        r_missing.json["error"], "landing_outside",
+        "{}",
+        r_missing.out
+    );
+
+    // 3. Explicit `landings_from` overrides config (and missing explicit ref is still `not_found`).
+    lab.git(
+        &repo,
+        &["config", "aigit.landingsFrom", "refs/aigit/upstream/main"],
+    );
+    let r_explicit_bad = advance(
+        &lab,
+        json!({"commit": merged_tip, "landings_from": "refs/aigit/no-such"}),
+    );
+    assert_eq!(
+        r_explicit_bad.json["error"], "not_found",
+        "{}",
+        r_explicit_bad.out
+    );
+
+    // 4. With `aigit.landingsFrom` set to the existing upstream ref, mirror intake advances cleanly.
+    let st1 = lab.ok(&repo, &["status", "--no-plugins"]);
+    assert_eq!(st1["mirror"]["state"], "level", "{st1}");
+    assert!(st1["mirror"]["reason"].is_null(), "{st1}");
+    assert_eq!(lab.main(), merged_tip);
+}
+
+#[test]
+fn config_landings_from_still_refuses_forged_local_commit() {
+    let lab = quiet_lab("cfg-landings-from-forged");
+    let repo = lab.repo();
+    let start = lab.main();
+    let (_, change, entry) = queued(&lab, "a", 2, "from-server");
+    let version = entry["version"].as_str().unwrap().to_string();
+    let land_msg = format!("server land\n\nAigit-Change: {change}\nAigit-Version: {version}");
+    let server_l1 = commit(&lab, &start, 2, "from-server", &land_msg);
+    lab.git(
+        &repo,
+        &["update-ref", "refs/aigit/upstream/main", &server_l1],
+    );
+    lab.git(
+        &repo,
+        &["config", "aigit.landingsFrom", "refs/aigit/upstream/main"],
+    );
+
+    lab.set_line(&repo, "f.txt", 9, "local-nine");
+    lab.git(&repo, &["commit", "-q", "-am", "local nine"]);
+    lab.ok(&repo, &["status", "--no-plugins"]);
+    let local_c = lab.main();
+    lab.git(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "-m",
+            "merge server",
+            "refs/aigit/upstream/main",
+        ],
+    );
+    lab.set_line(&repo, "f.txt", 5, "forged");
+    let forged_msg = "forged\n\nAigit-Change: deadbeef\nAigit-Version: 0123456789abcdef\n";
+    lab.git(&repo, &["commit", "-q", "-am", forged_msg]);
+    let forged_tip = lab.git(&repo, &["rev-parse", "HEAD"]);
+
+    let st = lab.ok(&repo, &["status", "--no-plugins"]);
+    assert_eq!(st["mirror"]["state"], "apart", "{st}");
+    assert_eq!(st["mirror"]["reason"], "landing_outside", "{st}");
+    assert_eq!(lab.main(), local_c);
+
+    let adv = advance(&lab, json!({"commit": forged_tip, "base": local_c}));
+    assert_eq!(adv.json["error"], "landing_outside", "{}", adv.out);
+    assert_eq!(
+        adv.json["data"]["commits"],
+        json!([forged_tip]),
+        "{}",
+        adv.out
+    );
+}

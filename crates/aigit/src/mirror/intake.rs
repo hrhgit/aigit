@@ -82,8 +82,15 @@ fn inspect_intake_locked(store: &Store) -> Result<IntakeStep> {
                 behind: Some((main, branch)),
             }));
         }
-        if note_for(store, &main, &branch).is_some() {
-            return Ok(IntakeStep::Done(Looked { behind: None }));
+        if let Some(note) = note_for(store, &main, &branch) {
+            let stale_vouch = note["reason"] == "landing_outside"
+                && note
+                    .get("landings_from")
+                    .and_then(serde_json::Value::as_str)
+                    != core_advance::configured_landings_from(store)?.as_deref();
+            if !stale_vouch {
+                return Ok(IntakeStep::Done(Looked { behind: None }));
+            }
         }
         return Ok(IntakeStep::Advance { main, branch, seen });
     }

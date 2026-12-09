@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 pub const LAND_HERE_KEY: &str = "aigit.landHere";
+pub const LANDINGS_FROM_KEY: &str = "aigit.landingsFrom";
 pub const REMOTE_KEY: &str = "aigit-upstream.remote";
 pub const REMOTE_AUTO_KEY: &str = "aigit-upstream.remoteAuto";
 
@@ -51,9 +52,15 @@ pub const SERVER_POINTS: &[HookPoint] = &[POINT_STATUS];
 pub const ALL_POINTS: &[HookPoint] = &[POINT_PRE_LAND, POINT_ON_EVENT, POINT_STATUS];
 
 /// 客户端写入的配置键（`REMOTE_KEY`/`REMOTE_AUTO_KEY` 仅在自动选远端时写入）。
-pub const CLIENT_CONFIG_KEYS: &[&str] = &[LAND_HERE_KEY, ROLE_KEY, REMOTE_KEY, REMOTE_AUTO_KEY];
+pub const CLIENT_CONFIG_KEYS: &[&str] = &[
+    LAND_HERE_KEY,
+    LANDINGS_FROM_KEY,
+    ROLE_KEY,
+    REMOTE_KEY,
+    REMOTE_AUTO_KEY,
+];
 /// 卸载时固定清除的本地配置键（自动写入的 `REMOTE_KEY` 与 `REMOTE_AUTO_KEY` 另按标记清除）。
-const UNINSTALL_ALWAYS_KEYS: &[&str] = &[LAND_HERE_KEY, ROLE_KEY];
+const UNINSTALL_ALWAYS_KEYS: &[&str] = &[LAND_HERE_KEY, LANDINGS_FROM_KEY, ROLE_KEY];
 
 fn join_point_keys(points: &[HookPoint]) -> String {
     points
@@ -114,9 +121,10 @@ fn unset_local_all(git: &Git, key: &str) -> Result<bool> {
     }
 }
 
-/// 把本仓库的 `aigit.landHere` 设成 `false` 并复核生效值（拦住 `--worktree` 等高优先级覆盖）。
+/// 把本仓库的 `aigit.landHere` 设成 `false`（同时设 `aigit.landingsFrom` 指向
+/// `refs/aigit/upstream/main`）并复核生效值（拦住 `--worktree` 等高优先级覆盖）。
 pub(crate) fn set_land_here_false(git: &Git) -> Result<bool> {
-    let changed = set_local_single(git, LAND_HERE_KEY, "false")?;
+    let mut changed = set_local_single(git, LAND_HERE_KEY, "false")?;
     if !lands_here_disabled(git)? {
         return crate::err(
             "config",
@@ -124,7 +132,25 @@ pub(crate) fn set_land_here_false(git: &Git) -> Result<bool> {
              请检查 git config --show-origin --get-all aigit.landHere",
         );
     }
+    changed |= set_landings_from_upstream(git)?;
     Ok(changed)
+}
+
+/// 把本仓库的 `aigit.landingsFrom` 设成 `refs/aigit/upstream/main`（区分大小写比对）。
+pub(crate) fn set_landings_from_upstream(git: &Git) -> Result<bool> {
+    let want = crate::up::UPSTREAM_MAIN;
+    let cur = git.config_local_all(LANDINGS_FROM_KEY)?;
+    if cur.len() == 1 && cur[0].trim() == want {
+        return Ok(false);
+    }
+    Runner::new(&git.common_dir).git_ok(&[
+        "config",
+        "--local",
+        "--replace-all",
+        LANDINGS_FROM_KEY,
+        want,
+    ])?;
+    Ok(true)
 }
 
 /// 把本仓库的 `aigit-upstream.role` 设成 `role` 并复核生效值。
@@ -414,6 +440,7 @@ pub fn install_server(git: &Git) -> Result<Value> {
         let rm = register_points(git, CLIENT_ONLY_POINTS, false, false)?;
         changed |= rm["changed"] == true;
         changed |= unset_local_all(git, LAND_HERE_KEY)?;
+        changed |= unset_local_all(git, LANDINGS_FROM_KEY)?;
         if cfg.remote_is_auto() {
             changed |= unset_local_all(git, REMOTE_KEY)?;
         }

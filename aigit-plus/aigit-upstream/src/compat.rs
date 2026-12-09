@@ -73,19 +73,25 @@ pub fn attach_legacy_local_main_on_client_alarms(
     Ok(())
 }
 
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再有 2026-12-08 之前装过、只登记了
-/// `aigit.preLand` 而未设 `aigit.landHere false` 的旧客户端机器在跑时删除）。
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有未设 `aigit.landHere false` 或未设
+/// `aigit.landingsFrom` 的旧客户端机器在跑时删除）。
 ///
-/// 仅对已配 `remote` 且当前未在任何配置层显式设置 `aigit.landHere` 的客户端生效；
-/// 若用户显式设了 `aigit.landHere = true`，绝不静默覆盖。
+/// 仅对已配 `remote` 且登记了 `aigit.preLand` 的客户端生效：
+/// - 未在任何配置层显式设置 `aigit.landHere` 时，同时写 `aigit.landHere = false`
+///   与 `aigit.landingsFrom = refs/aigit/upstream/main`（绝不静默覆盖用户显式设的 `true`）；
+/// - 已生效 `aigit.landHere = false` 但未在任何配置层设置 `aigit.landingsFrom` 时，
+///   补写 `aigit.landingsFrom = refs/aigit/upstream/main`。
 pub fn ensure_land_here_compat(git: &Git, cfg: &Config) -> Result<bool> {
     if cfg.role.role != Role::Client || cfg.remote.is_none() || !cfg.has_pre_land {
         return Ok(false);
     }
-    if cfg.land_here_set {
-        return Ok(false);
+    if !cfg.land_here_set {
+        return crate::install::set_land_here_false(git);
     }
-    crate::install::set_land_here_false(git)
+    if !cfg.lands_here && !cfg.landings_from_set {
+        return crate::install::set_landings_from_upstream(git);
+    }
+    Ok(false)
 }
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不认识 `op: "latest"` 或 `latest(open=true)` 的旧服务器时删除）。

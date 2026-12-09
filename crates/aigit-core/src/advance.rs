@@ -33,6 +33,23 @@ use serde_json::{Value, json};
 /// How often it starts over when main moves under it.
 const TRIES: usize = 5;
 
+/// Optional git config naming a ref whose reachable landing commits are vouched
+/// for whenever `advance` is called without `landings: true` or explicit
+/// `landings_from`. Unset by default; a missing ref is treated as unset.
+pub const LANDINGS_FROM_KEY: &str = "aigit.landingsFrom";
+
+/// Resolve `aigit.landingsFrom` to a commit id when configured and present.
+/// Missing or unresolvable refs return `Ok(None)`.
+pub fn configured_landings_from(store: &Store) -> Result<Option<String>> {
+    let Some(spec) = store.git.config(LANDINGS_FROM_KEY)? else {
+        return Ok(None);
+    };
+    if spec.starts_with('-') || spec.contains(['\n', '\r', '\0']) {
+        return Ok(None);
+    }
+    store.git.rev(&spec)
+}
+
 /// What an `advance` request asks for.
 pub struct Ask<'a> {
     pub commit: &'a str,
@@ -56,7 +73,11 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
     };
     let commit = found(ask.commit)?;
     let base = ask.base.map(found).transpose()?;
-    let landings_from = ask.landings_from.map(found).transpose()?;
+    let landings_from = match ask.landings_from {
+        Some(spec) => Some(found(spec)?),
+        None if !ask.landings => configured_landings_from(store)?,
+        None => None,
+    };
     for _ in 0..TRIES {
         let main = store.reconcile_for_write()?;
         if let Some(base) = &base
