@@ -247,37 +247,36 @@ fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
             ));
             (200, out)
         }
-        other => {
-            let code = out["answer"]["error"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| match &other {
-                    TellOutcome::Failed { code, .. } => code.clone(),
-                    _ => other.held_reason().unwrap_or("failed").to_string(),
-                });
-            let message = out["answer"]["message"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| match other {
-                    TellOutcome::Failed { message, .. } => message,
-                    TellOutcome::NoAgent => "没有找到程序 aigit-agent".to_string(),
-                    TellOutcome::NoPaths => {
-                        "知道就行的附注要挂在文件上（paths）；不挂文件的只能是要它办的事"
-                            .to_string()
-                    }
-                    TellOutcome::DirGone => "改动对应的工作目录已经没了".to_string(),
-                    TellOutcome::DirRemote => {
-                        "目录在别的机器上，没能经 aigit-upstream 投递".to_string()
-                    }
-                    TellOutcome::DirUnknown => "没找到这个改动的工作目录".to_string(),
-                    TellOutcome::Delivered { .. } | TellOutcome::Queued { .. } => unreachable!(),
-                });
-            failed(out, &code, with_path_hint(message))
-        }
+        other => tell_failure(out, other),
     }
+}
+
+fn tell_failure(out: Value, other: TellOutcome) -> (u16, Value) {
+    let code = out["answer"]["error"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match &other {
+            TellOutcome::Failed { code, .. } => code.clone(),
+            _ => other.held_reason().unwrap_or("failed").to_string(),
+        });
+    let message = out["answer"]["message"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| match other {
+            TellOutcome::Failed { message, .. } => message,
+            TellOutcome::NoAgent => "没有找到程序 aigit-agent".to_string(),
+            TellOutcome::NoPaths => {
+                "知道就行的附注要挂在文件上（paths）；不挂文件的只能是要它办的事".to_string()
+            }
+            TellOutcome::DirGone => "改动对应的工作目录已经没了".to_string(),
+            TellOutcome::DirRemote => "目录在别的机器上，没能经 aigit-upstream 投递".to_string(),
+            TellOutcome::DirUnknown => "没找到这个改动的工作目录".to_string(),
+            TellOutcome::Delivered { .. } | TellOutcome::Queued { .. } => unreachable!(),
+        });
+    failed(out, &code, with_path_hint(message))
 }
 
 enum TellChoice {
