@@ -67,8 +67,9 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
     if kind.starts_with("cancel_late:")
         || matches!(kind, "server_changed" | "mailbox_reset" | "machine_changed")
     {
-        let state = State::open(&git.data_dir)?;
-        if state.delete_alarm(kind)? {
+        if git.data_dir.join("upstream").join("state.db").is_file()
+            && State::open(&git.data_dir)?.delete_alarm(kind)?
+        {
             return Ok(json!({"ok": true, "dismissed": [kind]}));
         }
         return crate::err("not_found", format!("没有这条警报：{kind}"));
@@ -139,7 +140,11 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
 /// 清除当前仓库所有可清的一次性警报（`cancel_late:*` 与异常 `mail:*`）；
 /// 状态型警报和状态为 `new` 的信保持不动。
 pub fn dismiss_all(git: &Git) -> Result<Value> {
-    let mut dismissed = State::open(&git.data_dir)?.dismiss_one_shot_all()?;
+    let mut dismissed = if git.data_dir.join("upstream").join("state.db").is_file() {
+        State::open(&git.data_dir)?.dismiss_one_shot_all()?
+    } else {
+        vec![]
+    };
     if let Some(srv) = ServerState::open_existing(&git.data_dir)? {
         dismissed.extend(srv.dismiss_one_shot_all()?);
     }

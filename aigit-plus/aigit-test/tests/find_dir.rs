@@ -139,8 +139,16 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
     lab.install_mock_agent();
     let log = lab.root.join("upstream.log");
     let script = format!(
-        "#!/bin/sh\n{{ printf '%s' \"$*\" | tr '\\n' '~'; printf '|stdin='; tr '\\n' ','; }} >> '{0}'\necho >> '{0}'\necho '{{\"ok\":true,\"ran\":false,\"mail\":1,\"machine\":\"other-machine\"}}'\n",
-        log.display()
+        "#!/bin/sh\n\
+         if [ \"$1\" = mail ] && [ \"$2\" = show ]; then\n\
+           printf '{{\"ok\":true,\"id\":1,\"mail_box\":\"box-1\",\"change\":\"{chg}\",\"state\":\"done\",\"result\":\"ok\"}}\\n'\n\
+           exit 0\n\
+         fi\n\
+         {{ printf '%s' \"$*\" | tr '\\n' '~'; printf '|stdin='; tr '\\n' ','; }} >> '{log}'\n\
+         echo >> '{log}'\n\
+         echo '{{\"ok\":true,\"ran\":false,\"mail\":1,\"mail_box\":\"box-1\",\"machine\":\"other-machine\"}}'\n",
+        chg = FAR_CHANGE,
+        log = log.display()
     );
     // One line per call, the newlines of the words written as `~`.
     let bin = lab.root.join("bin").join("aigit-upstream");
@@ -191,15 +199,19 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
 }
 
 /// Install a stateful mock `aigit-upstream` that assigns incrementing mail IDs
-/// on `at`, logs every `at` invocation, and serves `mail show <id> --json` from
-/// per-id files (`<mail_dir>/<id>.json`).
+/// on `at` (tagged with the current `box_file` UUID), logs every `at` invocation,
+/// and serves `mail show <id> --json` from per-id files (`<mail_dir>/<id>.json`).
 fn install_stateful_upstream(
     lab: &Lab,
     log: &std::path::Path,
     seq_file: &std::path::Path,
+    box_file: &std::path::Path,
     mail_dir: &std::path::Path,
 ) {
     std::fs::create_dir_all(mail_dir).unwrap();
+    if !box_file.exists() {
+        std::fs::write(box_file, "box-1").unwrap();
+    }
     let script = format!(
         "#!/bin/sh\n\
          if [ \"$1\" = mail ] && [ \"$2\" = show ]; then\n\
@@ -215,11 +227,13 @@ fn install_stateful_upstream(
          n=$(cat '{seq}' 2>/dev/null || echo 0)\n\
          n=$((n + 1))\n\
          echo \"$n\" > '{seq}'\n\
+         box=$(cat '{boxf}' 2>/dev/null || echo box-1)\n\
          printf '%d|%s' \"$n\" \"$*\" | tr '\\n' '~' >> '{log}'\n\
          echo >> '{log}'\n\
-         printf '{{\"ok\":true,\"ran\":false,\"mail\":%d,\"machine\":\"other-machine\"}}\\n' \"$n\"\n",
+         printf '{{\"ok\":true,\"ran\":false,\"mail\":%d,\"mail_box\":\"%s\",\"machine\":\"other-machine\"}}\\n' \"$n\" \"$box\"\n",
         mdir = mail_dir.display(),
         seq = seq_file.display(),
+        boxf = box_file.display(),
         log = log.display(),
     );
     let bin = lab.root.join("bin").join("aigit-upstream");
@@ -231,18 +245,20 @@ fn install_stateful_upstream(
         .unwrap();
 }
 
-/// Followups #95 / #105: query `aigit upstream mail show <id> --json` so
-/// dismissed `failed`/`aborted` letters are NOT mistaken for `done` and still
-/// trigger a full `--todo` resend; once `mail show` explicitly reports `done`,
-/// switch back to lightweight `--main` confirmation; `dir_gone` (even if
-/// dismissed) moves the block to `held` (`dir_gone`).
+/// Followups #95 / #105 + M10: query `aigit upstream mail show <id> --json` so
+/// dismissed `failed`/`aborted` letters are NOT mistaken for `done`, do NOT trigger
+/// phantom `--checking` mails (M10), and still trigger a full `--todo` resend; once
+/// `mail show` explicitly reports `done`, send `--checking` and switch back to
+/// lightweight `--main` confirmation; `dir_gone` (even if dismissed) moves the block
+/// to `held` (`dir_gone`) without sending phantom `--checking`.
 #[test]
 fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
     let lab = Lab::new("find-dir-aborted-resend");
     let log = lab.root.join("upstream.log");
     let seq = lab.root.join("upstream.seq");
+    let box_file = lab.root.join("upstream.box");
     let mail_dir = lab.root.join("upstream-mail");
-    install_stateful_upstream(&lab, &log, &seq, &mail_dir);
+    install_stateful_upstream(&lab, &log, &seq, &box_file, &mail_dir);
     let set_mail = |id: i64, json: &str| {
         std::fs::write(mail_dir.join(format!("{id}.json")), json).unwrap();
     };
@@ -263,11 +279,11 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
     );
     assert!(lines1[0].ends_with(&format!("--main {m1}")), "{lines1:?}");
 
-    // Mail #1 was `aborted` AND dismissed by an operator -> MUST NOT be mistaken
-    // for `done` (would have been hidden from `status --json`), MUST resend full `--todo`!
+    // Mail #1 was `aborted` AND dismissed -> MUST NOT send phantom `--checking` (M10)
+    // and MUST resend full `--todo` as mail #2!
     set_mail(
         1,
-        r#"{"ok":true,"id":1,"state":"aborted","dismissed":1700000100,"result":"interrupted"}"#,
+        r#"{"ok":true,"id":1,"mail_box":"box-1","state":"aborted","dismissed":1700000100,"result":"interrupted"}"#,
     );
     let w2 = lab.connect("w2");
     let m2 = lab.land_file(&w2, "b/file.txt", "unrelated-1\n");
@@ -277,19 +293,22 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(lines2.len(), 3, "{lines2:?}");
-    assert!(lines2[1].contains("--checking"), "{lines2:?}");
+    assert_eq!(
+        lines2.len(),
+        2,
+        "M10: aborted mail must not emit phantom --checking: {lines2:?}"
+    );
     assert!(
-        lines2[2].starts_with("3|at ")
-            && lines2[2].contains("--todo --paths-from - --text aigit-test：")
-            && lines2[2].ends_with(&format!("--main {m2}")),
+        lines2[1].starts_with("2|at ")
+            && lines2[1].contains("--todo --paths-from - --text aigit-test：")
+            && lines2[1].ends_with(&format!("--main {m2}")),
         "dismissed aborted mail must trigger full --todo resend: {lines2:?}"
     );
 
-    // Mail #3 is still `new` (not finished yet) -> next failing round also resends full `--todo`.
+    // Mail #2 is still `new` -> NO phantom `--checking` (M10), resends full `--todo` as mail #3.
     set_mail(
-        3,
-        r#"{"ok":true,"id":3,"state":"new","dismissed":null,"result":""}"#,
+        2,
+        r#"{"ok":true,"id":2,"mail_box":"box-1","state":"new","dismissed":null,"result":""}"#,
     );
     let m3 = lab.land_file(&w2, "b/file.txt", "unrelated-2\n");
     assert_eq!(lab.test_run(false)["passed"], false);
@@ -298,18 +317,23 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(lines3.len(), 5, "{lines3:?}");
+    assert_eq!(
+        lines3.len(),
+        3,
+        "M10: new mail must not emit phantom --checking: {lines3:?}"
+    );
     assert!(
-        lines3[4].starts_with("5|at ")
-            && lines3[4].contains("--todo --paths-from - --text aigit-test：")
-            && lines3[4].ends_with(&format!("--main {m3}")),
+        lines3[2].starts_with("3|at ")
+            && lines3[2].contains("--todo --paths-from - --text aigit-test：")
+            && lines3[2].ends_with(&format!("--main {m3}")),
         "unfinished `new` mail must trigger full --todo resend: {lines3:?}"
     );
 
-    // Now mail #5 explicitly reports `state: "done"` -> next round sends bare `--main`!
+    // Now mail #3 explicitly reports `state: "done"` -> next round sends `--checking` (#4)
+    // and lightweight bare `--main` (#5)!
     set_mail(
-        5,
-        r#"{"ok":true,"id":5,"state":"done","dismissed":null,"result":"ok"}"#,
+        3,
+        r#"{"ok":true,"id":3,"mail_box":"box-1","state":"done","dismissed":null,"result":"ok"}"#,
     );
     let m4 = lab.land_file(&w2, "b/file.txt", "unrelated-3\n");
     assert_eq!(lab.test_run(false)["passed"], false);
@@ -318,20 +342,21 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         .lines()
         .map(str::to_string)
         .collect();
-    assert_eq!(lines4.len(), 7, "{lines4:?}");
+    assert_eq!(lines4.len(), 5, "{lines4:?}");
+    assert!(lines4[3].contains("--checking"), "{lines4:?}");
     assert!(
-        lines4[6].starts_with("7|at ")
-            && !lines4[6].contains("--todo")
-            && !lines4[6].contains("--text")
-            && lines4[6].ends_with(&format!("--main {m4}")),
+        lines4[4].starts_with("5|at ")
+            && !lines4[4].contains("--todo")
+            && !lines4[4].contains("--text")
+            && lines4[4].ends_with(&format!("--main {m4}")),
         "confirmed done mail should use lightweight --main confirmation: {lines4:?}"
     );
 
-    // If mail #7 reports `dir_gone` (even if dismissed!), move block to `held` (`dir_gone`)
-    // and stop sending further mailbox letters on subsequent failing rounds!
+    // If mail #5 reports `dir_gone` (even if dismissed!), do NOT send phantom `--checking`,
+    // move block to `held` (`dir_gone`), and stop sending further mailbox letters!
     set_mail(
-        7,
-        r#"{"ok":true,"id":7,"state":"dir_gone","dismissed":1700000200,"result":"missing"}"#,
+        5,
+        r#"{"ok":true,"id":5,"mail_box":"box-1","state":"dir_gone","dismissed":1700000200,"result":"missing"}"#,
     );
     lab.land_file(&w2, "b/file.txt", "unrelated-4\n");
     assert_eq!(lab.test_run(false)["passed"], false);
@@ -339,11 +364,116 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
     assert_eq!(st["held"].as_array().unwrap().len(), 1, "{st}");
     assert_eq!(st["held"][0]["reason"], "dir_gone", "{st}");
     let count_after_gone = std::fs::read_to_string(&log).unwrap().lines().count();
+    assert_eq!(
+        count_after_gone, 5,
+        "M10: dir_gone must not send phantom --checking"
+    );
     lab.land_file(&w2, "b/file.txt", "unrelated-5\n");
     assert_eq!(lab.test_run(false)["passed"], false);
     assert_eq!(
         std::fs::read_to_string(&log).unwrap().lines().count(),
         count_after_gone,
         "must not keep sending mails once remote dir_gone moved block to held"
+    );
+}
+
+/// 回归 S18：远端 `agent tell --main` 退出码 0 记成 `state: "done"`，但 `result` JSON 里
+/// `confirmed: false`（远端 todo 已被清掉）时，下一轮不得再发空 `--main` 确认，必须补发完整 `--todo`。
+#[test]
+fn remote_confirm_done_with_confirmed_false_triggers_full_todo_resend() {
+    let lab = Lab::new("find-dir-s18");
+    let log = lab.root.join("upstream.log");
+    let seq = lab.root.join("upstream.seq");
+    let box_file = lab.root.join("upstream.box");
+    let mail_dir = lab.root.join("upstream-mail");
+    install_stateful_upstream(&lab, &log, &seq, &box_file, &mail_dir);
+    let set_mail = |id: i64, json: &str| {
+        std::fs::write(mail_dir.join(format!("{id}.json")), json).unwrap();
+    };
+
+    land_from_afar(&lab);
+    assert_eq!(lab.test_run(false)["passed"], false);
+    // Mail #1 (--todo) finished done.
+    set_mail(
+        1,
+        r#"{"ok":true,"id":1,"mail_box":"box-1","args":["agent","tell","--key","aigit-test","--todo","--text","fix"],"state":"done","result":"{\"ok\":true,\"confirmed\":false}\n"}"#,
+    );
+    let w2 = lab.connect("w2");
+    let m2 = lab.land_file(&w2, "b/file.txt", "step-2\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    // #2 = --checking, #3 = bare --main confirmation.
+    let lines2: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines2.len(), 3, "{lines2:?}");
+    assert!(lines2[2].ends_with(&format!("--main {m2}")), "{lines2:?}");
+
+    // Mail #3 (confirm-only `--main`) finished `done`, but remote agent returned `confirmed: false`!
+    set_mail(
+        3,
+        r#"{"ok":true,"id":3,"mail_box":"box-1","args":["agent","tell","--key","aigit-test","--main","m2"],"state":"done","result":"{\"ok\":true,\"confirmed\":false}\n"}"#,
+    );
+    let m3 = lab.land_file(&w2, "b/file.txt", "step-3\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let lines3: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        lines3.len(),
+        4,
+        "S18: confirmed:false 不应发 --checking，应直接重发完整 --todo：{lines3:?}"
+    );
+    assert!(
+        lines3[3].contains("--todo --paths-from - --text aigit-test：")
+            && lines3[3].ends_with(&format!("--main {m3}")),
+        "S18: confirmed:false 必须补发完整 --todo：{lines3:?}"
+    );
+}
+
+/// 回归 S19：服务器重建 `mail.db` 后新信箱 `mail_box` 变了，新信复用旧号 #1 且状态是 `dir_gone`；
+/// `aigit-test` 按 `(told_mail_id, told_mail_box)` 核对出不匹配，不得误把活目录打入 `held(dir_gone)`。
+#[test]
+fn remote_rebuilt_mailbox_id_collision_never_marks_live_dir_gone() {
+    let lab = Lab::new("find-dir-s19");
+    let log = lab.root.join("upstream.log");
+    let seq = lab.root.join("upstream.seq");
+    let box_file = lab.root.join("upstream.box");
+    let mail_dir = lab.root.join("upstream-mail");
+    install_stateful_upstream(&lab, &log, &seq, &box_file, &mail_dir);
+
+    land_from_afar(&lab);
+    assert_eq!(lab.test_run(false)["passed"], false);
+
+    // 模拟服务器重建 mail.db：mail_box 换成了 box-rebuilt，且新信 #1（属于别的改动）是 dir_gone！
+    std::fs::write(&box_file, "box-rebuilt").unwrap();
+    std::fs::write(&seq, "1").unwrap();
+    std::fs::write(
+        mail_dir.join("1.json"),
+        r#"{"ok":true,"id":1,"mail_box":"box-rebuilt","change":"ffffffffffffffffffffffffffffffff","dir":"/other/gone","state":"dir_gone","result":"gone"}"#,
+    )
+    .unwrap();
+
+    let w2 = lab.connect("w2");
+    let m2 = lab.land_file(&w2, "b/file.txt", "step-2\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let st = lab.test_status();
+    assert!(
+        st["held"].as_array().unwrap().is_empty(),
+        "S19: 新信箱同号 dir_gone 绝不能把原活目录打入 held：{st}"
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[1].contains("--todo --paths-from - --text aigit-test：")
+            && lines[1].ends_with(&format!("--main {m2}")),
+        "S19: 识别出旧信箱失效后应向新信箱补发完整 --todo：{lines:?}"
     );
 }

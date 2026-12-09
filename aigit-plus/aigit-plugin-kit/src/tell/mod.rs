@@ -62,9 +62,10 @@ pub enum TellOutcome {
     /// 本机已送达（含 `aigit upstream at` 在本机直接跑完 `ran: true`）。
     /// `confirmed` 为 `true` 表示回答里有 `"confirmed": true`（前提确认命中原话）。
     Delivered { confirmed: bool },
-    /// 远端目录已放进 `aigit-upstream` 信箱（`ran: false`），附信件号与目标位置。
+    /// 远端目录已放进 `aigit-upstream` 信箱（`ran: false`），附信件号、信箱标识与目标位置。
     Queued {
         mail_id: i64,
+        mail_box: Option<String>,
         machine: String,
         dir: String,
     },
@@ -92,6 +93,16 @@ impl TellOutcome {
     pub fn mail_id(&self) -> Option<i64> {
         match self {
             Self::Queued { mail_id, .. } => Some(*mail_id),
+            _ => None,
+        }
+    }
+
+    /// 放进远端信箱时的 `(mail_id, mail_box)`；本机送达或失败时是 `None`。
+    pub fn mail_ref(&self) -> Option<(i64, Option<&str>)> {
+        match self {
+            Self::Queued {
+                mail_id, mail_box, ..
+            } => Some((*mail_id, mail_box.as_deref())),
             _ => None,
         }
     }
@@ -161,11 +172,11 @@ where
 {
     let (tell_args, stdin_text) = match build_tell_args(req.key, req.action) {
         Ok(built) => built,
-        Err(report) => return report,
+        Err(report) => return *report,
     };
     let resolved = match resolve_target(cwd, req.target, req.allow_remote, &mut run) {
         Ok(target) => target,
-        Err(report) => return report,
+        Err(report) => return *report,
     };
     let input = stdin_text.as_deref().map(str::as_bytes);
     match resolved {
@@ -174,26 +185,86 @@ where
     }
 }
 
+/// 校验远端信箱回执归属的期望字段（防服务器重建 `mail.db` 后新信复用旧号导致误判，S19）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailExpect<'a> {
+    pub mail_box: Option<&'a str>,
+    pub change: Option<&'a str>,
+    pub dir: Option<&'a str>,
+}
+
 /// 查远端信箱单封信的精确状态（`aigit upstream mail show <id> --json`），
 /// 区分明确 `done`、`dir_gone` 与其他未完成/失败/查不到的情况（不把 `dismiss` 误当成 `done`）。
 pub fn upstream_mail_state(cwd: &Path, mail_id: i64) -> MailState {
+    upstream_mail_state_checked(cwd, mail_id, MailExpect::default())
+}
+
+/// 同 [`upstream_mail_state`]，并核对 `mail_box`/`change`/`dir` 归属（S19），
+/// 且对仅确认前提的 `agent tell --main/--version` 信件校验 `result` 中的 `confirmed: true`（S18）。
+pub fn upstream_mail_state_checked(cwd: &Path, mail_id: i64, expect: MailExpect<'_>) -> MailState {
     let id_text = mail_id.to_string();
     let Some((true, said)) = aigit::json(cwd, &["upstream", "mail", "show", &id_text, "--json"])
     else {
         return MailState::NotDone;
     };
-    parse_mail_state(&said)
+    parse_mail_state_checked(&said, expect)
 }
 
+#[cfg(test)]
 pub(crate) fn parse_mail_state(said: &Value) -> MailState {
+    parse_mail_state_checked(said, MailExpect::default())
+}
+
+pub(crate) fn parse_mail_state_checked(said: &Value, expect: MailExpect<'_>) -> MailState {
     if said["ok"] != true {
         return MailState::NotDone;
     }
+    if let Some(want_box) = expect.mail_box
+        && said["mail_box"].as_str() != Some(want_box)
+    {
+        return MailState::NotDone;
+    }
+    if let Some(want_change) = expect.change
+        && let Some(got_change) = said["change"].as_str()
+        && got_change != want_change
+    {
+        return MailState::NotDone;
+    }
+    if let Some(want_dir) = expect.dir
+        && let Some(got_dir) = said["dir"].as_str()
+        && got_dir != want_dir
+    {
+        return MailState::NotDone;
+    }
     match said["state"].as_str() {
-        Some("done") => MailState::Done,
+        Some("done") => {
+            if said["args"]
+                .as_array()
+                .is_some_and(|args| is_confirm_only_tell_args(args))
+            {
+                let res = said["result"]
+                    .as_str()
+                    .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
+                    .unwrap_or(Value::Null);
+                if res["ok"] == Value::Bool(false) || res["confirmed"] != Value::Bool(true) {
+                    return MailState::NotDone;
+                }
+            }
+            MailState::Done
+        }
         Some("dir_gone") => MailState::DirGone,
         _ => MailState::NotDone,
     }
+}
+
+fn is_confirm_only_tell_args(args: &[Value]) -> bool {
+    let strs: Vec<&str> = args.iter().filter_map(Value::as_str).collect();
+    let is_agent_tell = strs.windows(2).any(|w| w == ["agent", "tell"]);
+    let has_premise = strs.iter().any(|&a| a == "--main" || a == "--version");
+    let has_mutation = strs
+        .iter()
+        .any(|&a| a == "--text" || a == "--clear" || a == "--checking");
+    is_agent_tell && has_premise && !has_mutation
 }
 
 enum ResolvedTarget {
@@ -204,7 +275,7 @@ enum ResolvedTarget {
 fn build_tell_args<'a>(
     key: &'a str,
     action: TellAction<'a>,
-) -> Result<(Vec<&'a str>, Option<String>), TellReport> {
+) -> Result<(Vec<&'a str>, Option<String>), Box<TellReport>> {
     let mut args = vec!["--key", key];
     let mut stdin_text = None;
     match action {
@@ -216,7 +287,7 @@ fn build_tell_args<'a>(
             main,
         } => {
             if !todo && paths.is_empty() {
-                return Err(TellReport {
+                return Err(Box::new(TellReport {
                     outcome: TellOutcome::NoPaths,
                     answer: json!({
                         "ok": false,
@@ -224,7 +295,7 @@ fn build_tell_args<'a>(
                         "message": "知道就行的附注必须挂在文件上（paths）"
                     }),
                     command: None,
-                });
+                }));
             }
             if todo {
                 args.push("--todo");
@@ -260,7 +331,7 @@ fn resolve_target<F>(
     target: TellTarget<'_>,
     allow_remote: bool,
     run: &mut F,
-) -> Result<ResolvedTarget, TellReport>
+) -> Result<ResolvedTarget, Box<TellReport>>
 where
     F: FnMut(&Path, &[&str], Option<&[u8]>) -> Result<TellExec, String>,
 {
@@ -270,22 +341,22 @@ where
             if allow_remote {
                 Ok(ResolvedTarget::Remote(change.to_string()))
             } else {
-                Err(simple_report(TellOutcome::DirRemote, Value::Null))
+                Err(Box::new(simple_report(TellOutcome::DirRemote, Value::Null)))
             }
         }
         TellTarget::Change(change) => {
             let exec = match run(cwd, &["show", change, "--json"], None) {
                 Ok(exec) => exec,
                 Err(msg) => {
-                    return Err(simple_report(
+                    return Err(Box::new(simple_report(
                         TellOutcome::DirUnknown,
                         json!({"ok": false, "error": "aigit", "message": msg}),
-                    ));
+                    )));
                 }
             };
             let shown: Value = serde_json::from_slice(&exec.stdout).unwrap_or(Value::Null);
             if !exec.ok || shown["ok"] == Value::Bool(false) {
-                return Err(simple_report(TellOutcome::DirUnknown, shown));
+                return Err(Box::new(simple_report(TellOutcome::DirUnknown, shown)));
             }
             match parse_change_place(&shown["dir"]) {
                 Ok(Place::Here(dir)) => Ok(ResolvedTarget::Local(dir)),
@@ -293,11 +364,11 @@ where
                     if allow_remote {
                         Ok(ResolvedTarget::Remote(change.to_string()))
                     } else {
-                        Err(simple_report(TellOutcome::DirRemote, shown))
+                        Err(Box::new(simple_report(TellOutcome::DirRemote, shown)))
                     }
                 }
-                Err("dir_gone") => Err(simple_report(TellOutcome::DirGone, shown)),
-                Err(_) => Err(simple_report(TellOutcome::DirUnknown, shown)),
+                Err("dir_gone") => Err(Box::new(simple_report(TellOutcome::DirGone, shown))),
+                Err(_) => Err(Box::new(simple_report(TellOutcome::DirUnknown, shown))),
             }
         }
     }
@@ -454,6 +525,10 @@ fn classify_remote_response(ok: bool, answer: &Value, stderr: &str) -> TellOutco
         if let Some(mail_id) = answer["mail"].as_i64() {
             return TellOutcome::Queued {
                 mail_id,
+                mail_box: answer["mail_box"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from),
                 machine: answer["machine"].as_str().unwrap_or("").to_string(),
                 dir: answer["dir"].as_str().unwrap_or("").to_string(),
             };

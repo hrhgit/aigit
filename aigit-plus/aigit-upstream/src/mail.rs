@@ -4,12 +4,23 @@
 //! 这里记成 `done`（跑成了）、`failed`（跑失败）、`aborted`（跑时被停掉）或 `dir_gone`（目录没了）。
 
 use crate::Result;
+pub use crate::db::open_db;
+use crate::db::{has_column, open_db_readonly, truncate_utf8};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::path::Path;
 
+/// 摘要视图（`status`、`mail ls`）里 `result` 的字节上限；完整内容用 `mail show <号>` 查看（S17/M11）。
+pub const MAX_SUMMARY_RESULT_BYTES: usize = 4096;
+/// 警报文字（`alarms[].text`）里附带的信件 `result` 字节上限，避免单封大输出撑破 4 MiB 限制（S17）。
+pub const MAX_ALARM_RESULT_BYTES: usize = 512;
+/// `mail_done` 接受的合法终态（S22）。
+pub const TERMINAL_STATES: [&str; 4] = ["done", "failed", "aborted", "dir_gone"];
+
 pub struct MailBox {
     db: Connection,
+    has_stdin: bool,
+    has_dismissed: bool,
 }
 
 /// 一封信。
@@ -40,10 +51,24 @@ pub struct MailFilter {
 }
 
 impl Mail {
-    pub fn to_json(&self) -> Value {
+    /// 完整信件 JSON（含原样 `stdin` 与完整 `result`）：只供 `op:"mail"` 投递与 `mail show <号>` 使用。
+    pub fn to_full_json(&self) -> Value {
         json!({
             "id": self.id, "machine": self.machine, "change": self.change, "dir": self.path,
             "args": self.args, "stdin": self.stdin, "state": self.state, "result": self.result,
+            "created": self.created, "updated": self.updated,
+            "dismissed": (self.dismissed != 0).then_some(self.dismissed),
+        })
+    }
+
+    /// 摘要信件 JSON（省略完整 `stdin`、附 `stdin_bytes`、截断 `result` 并标 `result_truncated`）：
+    /// 供 `status` 与 `mail ls` 使用，避免大标准输入或大输出撑爆 `aigit status`（S17/M11）。
+    pub fn to_summary_json(&self) -> Value {
+        let (result, truncated) = truncate_utf8(&self.result, MAX_SUMMARY_RESULT_BYTES);
+        json!({
+            "id": self.id, "machine": self.machine, "change": self.change, "dir": self.path,
+            "args": self.args, "stdin_bytes": self.stdin.as_ref().map(String::len),
+            "state": self.state, "result": result, "result_truncated": truncated,
             "created": self.created, "updated": self.updated,
             "dismissed": (self.dismissed != 0).then_some(self.dismissed),
         })
@@ -68,22 +93,6 @@ impl Mail {
             dismissed: v["dismissed"].as_i64().unwrap_or(0),
         })
     }
-}
-
-/// 打开一个 SQLite 库，几个进程同时用时等一等。
-/// 显式设 `synchronous = FULL`：取信（`take_mail`）与发请求前记 `sending` 都属于
-/// “交到外面的东西交出去之前先落盘”（见 AGENTS.md），不能因断电丢失尾部写入而重复执行或重复排队；
-/// 形式化模型里的 `Cfg.dbLoss` 因此只对应手工删库。
-pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let db = Connection::open(path)?;
-    db.execute_batch(
-        "PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
-    )?;
-    db.execute_batch(schema)?;
-    Ok(db)
 }
 
 /// 已完成的信保留这么久（30 天），之后在回报完成时自动清理（未完成或出错的信不删）。
@@ -156,15 +165,41 @@ impl MailBox {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("mail.db"), SCHEMA)?;
         migrate(&db)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            has_stdin: true,
+            has_dismissed: true,
+        })
     }
 
-    /// 仅当 `mail.db` 已存在时打开（只读查询不凭空建文件）。
+    /// 严格只读地打开已存在的 `mail.db`（不建文件、不切 WAL、不跑迁移 DDL，M1）。
+    pub fn open_readonly(data_dir: &Path) -> Result<Option<Self>> {
+        let Some(db) = open_db_readonly(&data_dir.join("upstream").join("mail.db"))? else {
+            return Ok(None);
+        };
+        let has_stdin = has_column(&db, "mail", "stdin").unwrap_or(false);
+        let has_dismissed = has_column(&db, "mail", "dismissed").unwrap_or(false);
+        Ok(Some(Self {
+            db,
+            has_stdin,
+            has_dismissed,
+        }))
+    }
+
+    /// 仅当 `mail.db` 已存在时按读写打开。
     pub fn open_existing(data_dir: &Path) -> Result<Option<Self>> {
         if !data_dir.join("upstream").join("mail.db").is_file() {
             return Ok(None);
         }
         Self::open(data_dir).map(Some)
+    }
+
+    fn select_cols(&self) -> String {
+        let stdin_col = if self.has_stdin { "stdin" } else { "NULL" };
+        let dis_col = if self.has_dismissed { "dismissed" } else { "0" };
+        format!(
+            "id, machine, change, path, args, {stdin_col}, state, result, created, updated, {dis_col}"
+        )
     }
 
     /// 这个信箱的持久随机标识（重建 `mail.db` 后会换一个，客户端按 `(box_id, id)` 防重）。
@@ -227,9 +262,8 @@ impl MailBox {
     }
 
     fn select(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Mail>> {
-        let sql = format!(
-            "SELECT id, machine, change, path, args, stdin, state, result, created, updated, dismissed FROM mail {filter} ORDER BY id"
-        );
+        let cols = self.select_cols();
+        let sql = format!("SELECT {cols} FROM mail {filter} ORDER BY id");
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map(params, read_mail)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -237,8 +271,9 @@ impl MailBox {
 
     /// 按信件号查完整记录（不论状态是否 `done` 或是否被 `dismiss`）。
     pub fn show(&self, id: i64) -> Result<Option<Mail>> {
-        let sql = "SELECT id, machine, change, path, args, stdin, state, result, created, updated, dismissed FROM mail WHERE id=?1";
-        Ok(self.db.query_row(sql, [id], read_mail).optional()?)
+        let cols = self.select_cols();
+        let sql = format!("SELECT {cols} FROM mail WHERE id=?1");
+        Ok(self.db.query_row(&sql, [id], read_mail).optional()?)
     }
 
     /// 按筛选条件列出信件（默认未完成且未清除；`--all` 含 `done` 与 `dismissed`；指定 `--state` 时按精确状态查）。
@@ -249,15 +284,21 @@ impl MailBox {
             vals.push(st.clone().into());
             conds.push(format!("state = ?{}", vals.len()));
         } else if !f.all {
-            conds.push("state != 'done' AND dismissed = 0".into());
+            if self.has_dismissed {
+                conds.push("state != 'done' AND dismissed = 0".into());
+            } else {
+                conds.push("state != 'done'".into());
+            }
         }
         if let Some(m) = &f.machine {
-            vals.push(format!("{m}%").into());
-            conds.push(format!("machine LIKE ?{}", vals.len()));
+            vals.push(m.clone().into());
+            let idx = vals.len();
+            conds.push(format!("substr(machine, 1, length(?{idx})) = ?{idx}"));
         }
         if let Some(c) = &f.change {
-            vals.push(format!("{c}%").into());
-            conds.push(format!("change LIKE ?{}", vals.len()));
+            vals.push(c.clone().into());
+            let idx = vals.len();
+            conds.push(format!("substr(change, 1, length(?{idx})) = ?{idx}"));
         }
         let where_sql = if conds.is_empty() {
             String::new()
@@ -268,9 +309,8 @@ impl MailBox {
             Some(n) => format!(" LIMIT {n}"),
             None => String::new(),
         };
-        let sql = format!(
-            "SELECT id, machine, change, path, args, stdin, state, result, created, updated, dismissed FROM mail {where_sql} ORDER BY id{limit_sql}"
-        );
+        let cols = self.select_cols();
+        let sql = format!("SELECT {cols} FROM mail {where_sql} ORDER BY id{limit_sql}");
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(vals), read_mail)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -283,15 +323,23 @@ impl MailBox {
 
     /// 还没跑完且未清除的信（`new`、`taken`、`failed`、`aborted`、`dir_gone`），`status` 用。
     pub fn undone(&self) -> Result<Vec<Mail>> {
-        self.select("WHERE state != 'done' AND dismissed = 0", [])
+        if self.has_dismissed {
+            self.select("WHERE state != 'done' AND dismissed = 0", [])
+        } else {
+            self.select("WHERE state != 'done'", [])
+        }
     }
 
     /// 回报了但不是好好跑完、且未清除的（`dir_gone`、`failed`、`aborted`）。
     pub fn troubles(&self) -> Result<Vec<Mail>> {
-        self.select(
-            "WHERE state NOT IN ('new', 'taken', 'done') AND dismissed = 0",
-            [],
-        )
+        if self.has_dismissed {
+            self.select(
+                "WHERE state NOT IN ('new', 'taken', 'done') AND dismissed = 0",
+                [],
+            )
+        } else {
+            self.select("WHERE state NOT IN ('new', 'taken', 'done')", [])
+        }
     }
 
     pub fn all(&self) -> Result<Vec<Mail>> {
@@ -372,12 +420,17 @@ impl MailBox {
             .collect())
     }
 
-    /// 那台机器回报了：记下结果。已经回报过的不改（重复的回报）。
+    /// 那台机器回报了：记下结果。非法终态显式报错（S22）；已经回报过的不改（重复的回报）。
     pub fn done(&self, id: i64, state: &str, result: &str) -> Result<bool> {
-        let state = match state {
-            "dir_gone" | "failed" | "aborted" => state,
-            _ => "done",
-        };
+        if !TERMINAL_STATES.contains(&state) {
+            return crate::err(
+                "usage",
+                format!(
+                    "不认识的信件终态：{state}（支持：{}）",
+                    TERMINAL_STATES.join("、")
+                ),
+            );
+        }
         let now = aigit_plugin_kit::now();
         let n = self.db.execute(
             "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state IN ('new', 'taken')",
@@ -428,7 +481,11 @@ mod tests {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(SCHEMA).unwrap();
         migrate(&db).unwrap();
-        MailBox { db }
+        MailBox {
+            db,
+            has_stdin: true,
+            has_dismissed: true,
+        }
     }
 
     fn query_plan(db: &Connection, sql: &str, params: impl rusqlite::Params) -> String {

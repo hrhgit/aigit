@@ -1,14 +1,18 @@
 //! 往下拿信箱：取信、核对目录、向服务器登记 `taken`（扛住 `state.db` 丢失）、执行并回报。
 
 use crate::Result;
+use crate::db::truncate_utf8;
 use crate::link::Link;
 use crate::machine::Machine;
 use crate::mail::Mail;
 use serde_json::json;
+use std::collections::HashSet;
 
 const ABORTED_CRASH: &str = "中断：本机服务在跑这封信时被停掉，不知道跑完了没有，没有再跑";
 const ABORTED_DB_LOST: &str =
     "中断：这封信之前已被取走但本机状态库丢失，不知道跑完了没有，没有再跑";
+/// 失败命令回传结果的字节上限（64 KiB），防超大 stderr 撑爆管道和信箱（S17/L7）。
+const MAX_FAILED_RESULT_BYTES: usize = 64 * 1024;
 
 /// 取信箱里给本机的信，在那个目录里跑，跑完回报。同一封只跑一次（按 `(box_id, id)` 与服务器 `mail_take` 防重）。
 pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
@@ -25,10 +29,13 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
         .to_string();
     let mut count = 0;
     let mut deferred_err = None;
+    let mut seen_ids = HashSet::new();
+    let mut stale_box = false;
     for v in got["mail"].as_array().cloned().unwrap_or_default() {
         let Some(mail) = Mail::from_json(&v) else {
             continue;
         };
+        seen_ids.insert(mail.id);
         match handle_one_mail(m, link, &box_id, &mail)? {
             MailStep::Ran => count += 1,
             MailStep::Done => {}
@@ -37,8 +44,14 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
                     deferred_err = Some(err);
                 }
             }
-            MailStep::StaleBox => break,
+            MailStep::StaleBox => {
+                stale_box = true;
+                break;
+            }
         }
+    }
+    if !stale_box {
+        reconcile_unreported_local_mail(m, link, &box_id, &seen_ids)?;
     }
     let _ = m
         .state
@@ -49,6 +62,39 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     Ok(count)
 }
 
+/// 补报服务器 `pending` 列表里已经不再出现的本机未回报记录（S21）：
+/// 例如服务器已收走终态但 `mail_done` 回答在半路丢失，避免 `local_mail:aborted:*` 永远滞留。
+fn reconcile_unreported_local_mail(
+    m: &Machine,
+    link: &mut dyn Link,
+    box_id: &str,
+    seen_ids: &HashSet<i64>,
+) -> Result<()> {
+    for local in m.state.unreported_mail(box_id)? {
+        if seen_ids.contains(&local.id) {
+            continue;
+        }
+        match local.state.as_str() {
+            "claiming" => {
+                m.state.mail_reported(box_id, local.id)?;
+            }
+            "running" => {
+                m.state
+                    .finish_mail(box_id, local.id, "aborted", ABORTED_CRASH)?;
+                if report_mail_done(m, link, box_id, local.id, "aborted", ABORTED_CRASH)? {
+                    break;
+                }
+            }
+            state => {
+                if report_mail_done(m, link, box_id, local.id, state, &local.result)? {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 enum MailStep {
     Ran,
     Done,
@@ -56,6 +102,8 @@ enum MailStep {
     StaleBox,
 }
 
+/// 向服务器回报一封信的终态；返回 `Ok(true)` 表示服务器提示 `stale_mailbox`（应停止本轮同箱回报）。
+/// 其他服务器错误（如 `usage`/`busy`）显式向上报错而不静默吞掉（L7）。
 fn report_mail_done(
     m: &Machine,
     link: &mut dyn Link,
@@ -63,16 +111,18 @@ fn report_mail_done(
     id: i64,
     state: &str,
     result: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let mut req = json!({"op": "mail_done", "mail": id, "state": state, "result": result});
     if !box_id.is_empty() {
         req["mail_box"] = json!(box_id);
     }
     let said = link.call(req)?;
-    if said["ok"] == true {
-        m.state.mail_reported(box_id, id)?;
+    let got = crate::machine::checked(said)?;
+    if got["stale_mailbox"] == true {
+        return Ok(true);
     }
-    Ok(())
+    m.state.mail_reported(box_id, id)?;
+    Ok(false)
 }
 
 fn handle_one_mail(
@@ -87,11 +137,15 @@ fn handle_one_mail(
             "running" => {
                 m.state
                     .finish_mail(box_id, mail.id, "aborted", ABORTED_CRASH)?;
-                report_mail_done(m, link, box_id, mail.id, "aborted", ABORTED_CRASH)?;
+                if report_mail_done(m, link, box_id, mail.id, "aborted", ABORTED_CRASH)? {
+                    return Ok(MailStep::StaleBox);
+                }
                 return Ok(MailStep::Done);
             }
             state => {
-                report_mail_done(m, link, box_id, mail.id, state, &local.result)?;
+                if report_mail_done(m, link, box_id, mail.id, state, &local.result)? {
+                    return Ok(MailStep::StaleBox);
+                }
                 return Ok(MailStep::Done);
             }
         }
@@ -99,7 +153,9 @@ fn handle_one_mail(
         // 服务器已经标成 taken 但本机 state.db 里没有记录（state.db 丢失）：绝不重跑，报 aborted。
         m.state
             .finish_mail(box_id, mail.id, "aborted", ABORTED_DB_LOST)?;
-        report_mail_done(m, link, box_id, mail.id, "aborted", ABORTED_DB_LOST)?;
+        if report_mail_done(m, link, box_id, mail.id, "aborted", ABORTED_DB_LOST)? {
+            return Ok(MailStep::StaleBox);
+        }
         return Ok(MailStep::Done);
     }
 
@@ -107,7 +163,9 @@ fn handle_one_mail(
         MailDir::Retry(err) => return Ok(MailStep::Retry(err)),
         MailDir::Gone(reason) => {
             m.state.finish_mail(box_id, mail.id, "dir_gone", &reason)?;
-            report_mail_done(m, link, box_id, mail.id, "dir_gone", &reason)?;
+            if report_mail_done(m, link, box_id, mail.id, "dir_gone", &reason)? {
+                return Ok(MailStep::StaleBox);
+            }
             return Ok(MailStep::Ran);
         }
         MailDir::Ready => {}
@@ -125,7 +183,9 @@ fn handle_one_mail(
             if srv_state == "taken" {
                 m.state
                     .finish_mail(box_id, mail.id, "aborted", ABORTED_DB_LOST)?;
-                report_mail_done(m, link, box_id, mail.id, "aborted", ABORTED_DB_LOST)?;
+                if report_mail_done(m, link, box_id, mail.id, "aborted", ABORTED_DB_LOST)? {
+                    return Ok(MailStep::StaleBox);
+                }
             } else if !srv_state.is_empty() {
                 m.state.finish_mail(box_id, mail.id, srv_state, "")?;
                 m.state.mail_reported(box_id, mail.id)?;
@@ -135,7 +195,7 @@ fn handle_one_mail(
     } else if taken["error"] == "stale_mailbox" {
         return Ok(MailStep::StaleBox);
     } else if taken["error"] != "usage" {
-        // 过渡兼容：旧服务器不认识 `mail_take` 时回 `usage`，退回仅本机记 `running`；
+        // 过渡兼容（2027-03-01 后可删）：旧服务器不认识 `mail_take` 时回 `usage`，退回仅本机记 `running`；
         // 确认不再兼容旧服务器后删去 `!= "usage"` 分支，直接报服务器错误。
         crate::machine::checked(taken)?;
     }
@@ -145,7 +205,9 @@ fn handle_one_mail(
     let (state, result) = exec_mail(m, mail);
     link.fault("mail_after_exec")?;
     m.state.finish_mail(box_id, mail.id, state, &result)?;
-    report_mail_done(m, link, box_id, mail.id, state, &result)?;
+    if report_mail_done(m, link, box_id, mail.id, state, &result)? {
+        return Ok(MailStep::StaleBox);
+    }
     Ok(MailStep::Ran)
 }
 
@@ -188,10 +250,24 @@ fn exec_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
     let stdin = mail.stdin.as_deref().map(str::as_bytes);
     match runner.aigit_out(&args, stdin) {
         Ok(out) if out.code == 0 => ("done", out.text()),
-        Ok(out) => (
-            "failed",
-            format!("退出码 {}：{}{}", out.code, out.text(), out.stderr.trim()),
-        ),
+        Ok(out) => {
+            let stdout = out.text();
+            let stdout = stdout.trim();
+            let stderr = out.stderr.trim();
+            let body = match (stdout.is_empty(), stderr.is_empty()) {
+                (false, false) => format!("{stdout}\n{stderr}"),
+                (false, true) => stdout.to_string(),
+                (true, false) => stderr.to_string(),
+                (true, true) => String::new(),
+            };
+            let (head, truncated) = truncate_utf8(&body, MAX_FAILED_RESULT_BYTES);
+            let msg = if truncated {
+                format!("退出码 {}：{head}\n…（输出已截断）", out.code)
+            } else {
+                format!("退出码 {}：{head}", out.code)
+            };
+            ("failed", msg)
+        }
         Err(e) => ("failed", e.message),
     }
 }

@@ -8,9 +8,9 @@ use crate::server_state::ServerState;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 
-/// 列出服务器上已接入的客户端机器。
+/// 列出服务器上已接入的客户端机器（严格只读，M1）。
 pub fn ls(git: &Git) -> Result<Value> {
-    let Some(srv) = ServerState::open_existing(&git.data_dir)? else {
+    let Some(srv) = ServerState::open_readonly(&git.data_dir)? else {
         return Ok(json!({"ok": true, "machines": []}));
     };
     let alarm_after = crate::status::alarm_after_secs(git);
@@ -64,7 +64,7 @@ pub fn forget(git: &Git, prefix: &str) -> Result<Value> {
     };
     srv.forget_machine(&target.machine_id)?;
 
-    let pending_mail: Vec<i64> = match MailBox::open_existing(&git.data_dir)? {
+    let pending_mail: Vec<i64> = match MailBox::open_readonly(&git.data_dir)? {
         Some(mb) => mb
             .undone()?
             .into_iter()

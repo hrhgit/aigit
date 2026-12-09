@@ -3,10 +3,19 @@
 use crate::engine::UnitSummary;
 use crate::git::{Repo, short_id};
 use crate::state::BlockRecord;
-use aigit_plugin_kit::aigit::{self, TellAction, TellOutcome, TellReport, TellReq, TellTarget};
+use aigit_plugin_kit::aigit::{
+    self, MailExpect, TellAction, TellOutcome, TellReport, TellReq, TellTarget,
+};
 use aigit_plugin_kit::notes;
 
 pub use aigit::MailState;
+
+/// Identity of a remote `aigit-upstream` mailbox letter (`id` + persistent `mail_box` UUID).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailRef {
+    pub id: i64,
+    pub box_id: Option<String>,
+}
 
 pub const TELL_KEY: &str = "aigit-test";
 pub const GONE_TELL_PREFIX: &str = "aigit-test-gone";
@@ -185,7 +194,7 @@ fn dispatch(repo: &Repo, target: &Target, key: &str, action: TellAction<'_>) -> 
 /// Attempt to tell the agent in `target` about the failure via `aigit agent
 /// tell`. `main`: the main commit the failure was seen on; the words hold
 /// only while main is there (`--main`, see `docs/plus/agent/`).
-/// Returns `Ok(Some(mail_id))` when queued into `aigit-upstream`'s mailbox,
+/// Returns `Ok(Some(mail_ref))` when queued into `aigit-upstream`'s mailbox,
 /// `Ok(None)` when delivered locally, or `Err(reason)` to hold in `status`.
 pub fn send_tell(
     repo: &Repo,
@@ -193,7 +202,7 @@ pub fn send_tell(
     text: &str,
     paths: &[String],
     main: &str,
-) -> Result<Option<i64>, &'static str> {
+) -> Result<Option<MailRef>, &'static str> {
     let report = dispatch(
         repo,
         target,
@@ -207,7 +216,10 @@ pub fn send_tell(
         },
     );
     match report.outcome.held_reason() {
-        None => Ok(report.outcome.mail_id()),
+        None => Ok(report.outcome.mail_ref().map(|(id, box_id)| MailRef {
+            id,
+            box_id: box_id.map(str::to_string),
+        })),
         Some(why) => Err(why),
     }
 }
@@ -292,10 +304,10 @@ pub fn mark_checking(repo: &Repo, target: &Target) {
 }
 
 /// Outcome of confirming previously delivered failure words for `main`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmOutcome {
-    /// Confirmed (`Some(mail_id)` when a new remote mailbox letter was queued).
-    Confirmed(Option<i64>),
+    /// Confirmed (`Some(mail_ref)` when a new remote mailbox letter was queued).
+    Confirmed(Option<MailRef>),
     /// Could not confirm (lost locally, or previous remote letter did not finish `done`).
     NeedsResend,
     /// Remote machine reported the target directory no longer exists (`dir_gone`).
@@ -303,20 +315,31 @@ pub enum ConfirmOutcome {
 }
 
 /// Query `aigit upstream mail show <mail_id> --json` to verify the terminal state
-/// of mailbox letter `mail_id` without confusing dismissed failures with `done`.
-pub fn check_mail(repo: &Repo, mail_id: i64) -> MailState {
-    aigit::upstream_mail_state(&repo.common_dir, mail_id)
+/// and identity (`mail_box`/`change`/`dir`) of mailbox letter `mail` without
+/// confusing dismissed failures, unconfirmed `--main` replies, or rebuilt-mailbox
+/// ID collisions with `done`/`dir_gone` (S18/S19).
+pub fn check_mail(repo: &Repo, target: &Target, mail: &MailRef) -> MailState {
+    let dir = crate::deliver::display_dir(target);
+    aigit::upstream_mail_state_checked(
+        &repo.common_dir,
+        mail.id,
+        MailExpect {
+            mail_box: mail.box_id.as_deref(),
+            change: target.via.as_deref(),
+            dir: (!dir.is_empty()).then_some(dir.as_str()),
+        },
+    )
 }
 
 /// Clear a pending `--checking` state without asserting that an untested main
 /// commit still fails (fallback when `confirm_tell` on the prior main fails,
-/// e.g. after history rewrite). Returns the queued mailbox ID if remote.
+/// e.g. after history rewrite). Returns the queued mailbox reference if remote.
 pub fn release_checking(
     repo: &Repo,
     target: &Target,
     texts: &[String],
     paths: &[String],
-) -> Option<i64> {
+) -> Option<MailRef> {
     if texts.is_empty() {
         let _ = dispatch(repo, target, TELL_KEY, TellAction::Clear);
         None
@@ -334,7 +357,10 @@ pub fn release_checking(
                 main: None,
             },
         );
-        report.outcome.mail_id()
+        report.outcome.mail_ref().map(|(id, box_id)| MailRef {
+            id,
+            box_id: box_id.map(str::to_string),
+        })
     }
 }
 
@@ -342,21 +368,21 @@ pub fn release_checking(
 /// text: the words stay as they were).
 ///
 /// For remote mailbox targets (`target.via.is_some()`), first verifies via
-/// `aigit upstream mail show <id> --json` that `prev_mail` actually finished
-/// (`done`) on the remote machine; if it is still `new`, `taken`, `aborted`,
-/// `failed` (even if dismissed), or unknown, returns `NeedsResend` so the
-/// caller resends the full `--todo`.
+/// `aigit upstream mail show <id> --json` that `prev_mail` belongs to the same
+/// `mail_box`/`change`/`dir` and actually finished (`done`, and if it was itself
+/// a confirm-only call, returned `confirmed: true`); otherwise returns `NeedsResend`
+/// so the caller resends the full `--todo`.
 pub fn confirm_tell(
     repo: &Repo,
     target: &Target,
     main: &str,
-    prev_mail: Option<i64>,
+    prev_mail: Option<&MailRef>,
 ) -> ConfirmOutcome {
     if target.via.is_some() {
-        let Some(mail_id) = prev_mail else {
+        let Some(mail) = prev_mail else {
             return ConfirmOutcome::NeedsResend;
         };
-        match check_mail(repo, mail_id) {
+        match check_mail(repo, target, mail) {
             MailState::Done => {}
             MailState::DirGone => return ConfirmOutcome::DirGone,
             MailState::NotDone => return ConfirmOutcome::NeedsResend,
@@ -372,7 +398,12 @@ pub fn confirm_tell(
         },
     );
     match report.outcome {
-        TellOutcome::Queued { mail_id, .. } => ConfirmOutcome::Confirmed(Some(mail_id)),
+        TellOutcome::Queued {
+            mail_id, mail_box, ..
+        } => ConfirmOutcome::Confirmed(Some(MailRef {
+            id: mail_id,
+            box_id: mail_box,
+        })),
         TellOutcome::Delivered { confirmed: true } => ConfirmOutcome::Confirmed(None),
         _ => ConfirmOutcome::NeedsResend,
     }

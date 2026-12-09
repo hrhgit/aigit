@@ -8,7 +8,7 @@
 //! - `server_alarms`：服务器端多机警报（`duplicate_machine:<id>`、`apart:<id>`），供 `aigit status` 展示。
 
 use crate::Result;
-use crate::mail::open_db;
+use crate::db::{open_db, open_db_readonly};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
@@ -57,7 +57,12 @@ impl ServerState {
         Ok(Self { db })
     }
 
-    /// 仅当 `server.db` 已存在时打开（只读路径不凭空建文件）。
+    /// 严格只读地打开已存在的 `server.db`（不建文件、不切 WAL、不跑 DDL，M1）。
+    pub fn open_readonly(data_dir: &Path) -> Result<Option<Self>> {
+        Ok(open_db_readonly(&Self::path(data_dir))?.map(|db| Self { db }))
+    }
+
+    /// 仅当 `server.db` 已存在时按读写打开。
     pub fn open_existing(data_dir: &Path) -> Result<Option<Self>> {
         if !Self::path(data_dir).is_file() {
             return Ok(None);

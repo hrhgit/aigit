@@ -115,11 +115,25 @@ impl State {
 
     /// 本机还没回报给服务器的 `running` / `aborted` 信件（供本机 `aigit upstream status` 报警）。
     pub fn unreported_trouble_mail(&self) -> Result<Vec<LocalMail>> {
+        let box_col = if self.has_mail_box { "box_id" } else { "''" };
+        let upd_col = if self.has_mail_box { "updated" } else { "0" };
+        let claim_col = if self.has_mail_claim { "claim" } else { "''" };
+        let sql = format!(
+            "SELECT {box_col}, id, state, result, reported, {upd_col}, {claim_col} FROM mail
+             WHERE reported = 0 AND state IN ('running', 'aborted') ORDER BY id"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let rows = stmt.query_map([], read_local_mail)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 给定信箱里本机尚未回报的所有记录（供 `down::mail` 补报服务器已经不在 pending 里的滞留行，S21）。
+    pub fn unreported_mail(&self, box_id: &str) -> Result<Vec<LocalMail>> {
         let mut stmt = self.db.prepare(
             "SELECT box_id, id, state, result, reported, updated, claim FROM mail
-             WHERE reported = 0 AND state IN ('running', 'aborted') ORDER BY id",
+             WHERE box_id = ?1 AND reported = 0 ORDER BY id",
         )?;
-        let rows = stmt.query_map([], read_local_mail)?;
+        let rows = stmt.query_map([box_id], read_local_mail)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

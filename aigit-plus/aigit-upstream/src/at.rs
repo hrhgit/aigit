@@ -112,6 +112,8 @@ pub fn at_with_stdin(
                     "stderr": stderr,
                     "child": child,
                 },
+                // 过渡兼容（2027-03-01 后可删）：旧调用方直接从顶层读 ran/machine/dir/code/output，
+                // 新调用方统一读 data.*。
                 "ran": true,
                 "machine": machine,
                 "dir": path,
@@ -121,9 +123,17 @@ pub fn at_with_stdin(
         }
         Some(true) => crate::err("dir_gone", format!("改动 {change} 的目录 {path} 已经没了")),
         None => {
-            let id =
-                MailBox::open(data_dir)?.put_with_stdin(machine, &change, path, args, stdin)?;
-            Ok(json!({"ok": true, "ran": false, "mail": id, "machine": machine, "dir": path}))
+            let mb = MailBox::open(data_dir)?;
+            let box_id = mb.box_id()?;
+            let id = mb.put_with_stdin(machine, &change, path, args, stdin)?;
+            Ok(json!({
+                "ok": true,
+                "ran": false,
+                "mail": id,
+                "mail_box": box_id,
+                "machine": machine,
+                "dir": path,
+            }))
         }
     }
 }

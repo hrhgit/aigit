@@ -11,7 +11,7 @@ mod migrate;
 pub use mail::LocalMail;
 
 use crate::Result;
-use crate::mail::open_db;
+use crate::db::{has_column, open_db, open_db_readonly};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::Path;
 
@@ -104,6 +104,9 @@ pub struct Superseded {
 
 pub struct State {
     pub db: Connection,
+    has_req_extras: bool,
+    has_mail_box: bool,
+    has_mail_claim: bool,
 }
 
 /// 已回报的信保留这么久（30 天）用于防重，过期后自动清理。
@@ -116,7 +119,38 @@ impl State {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
         migrate::migrate(&db)?;
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            has_req_extras: true,
+            has_mail_box: true,
+            has_mail_claim: true,
+        })
+    }
+
+    /// 严格只读地打开已存在的 `state.db`（不建文件、不切 WAL、不跑迁移 DDL，M1）。
+    pub fn open_readonly(data_dir: &Path) -> Result<Option<Self>> {
+        let Some(db) = open_db_readonly(&data_dir.join("upstream").join("state.db"))? else {
+            return Ok(None);
+        };
+        let has_req_extras = has_column(&db, "requests", "reverts").unwrap_or(false)
+            && has_column(&db, "requests", "rollback_to").unwrap_or(false)
+            && has_column(&db, "requests", "who").unwrap_or(false);
+        let has_mail_box = has_column(&db, "mail", "box_id").unwrap_or(false);
+        let has_mail_claim = has_column(&db, "mail", "claim").unwrap_or(false);
+        Ok(Some(Self {
+            db,
+            has_req_extras,
+            has_mail_box,
+            has_mail_claim,
+        }))
+    }
+
+    fn request_cols(&self) -> &'static str {
+        if self.has_req_extras {
+            REQUEST_COLS
+        } else {
+            "entry, change, version, state, server_entry, reason, '', '', ''"
+        }
     }
 
     /// 写事务一律用 `BEGIN IMMEDIATE`：先拿写锁再读，避免 `DEFERRED` 升级锁时绕过
@@ -252,7 +286,10 @@ impl State {
     }
 
     pub fn request(&self, entry: i64) -> Result<Option<Request>> {
-        let sql = format!("SELECT {REQUEST_COLS} FROM requests WHERE entry=?1");
+        let sql = format!(
+            "SELECT {} FROM requests WHERE entry=?1",
+            self.request_cols()
+        );
         Ok(self.db.query_row(&sql, [entry], read_request).optional()?)
     }
 
@@ -262,8 +299,10 @@ impl State {
             .map(|s| format!("'{s}'"))
             .collect::<Vec<_>>()
             .join(",");
-        let sql =
-            format!("SELECT {REQUEST_COLS} FROM requests WHERE state IN ({list}) ORDER BY entry");
+        let sql = format!(
+            "SELECT {} FROM requests WHERE state IN ({list}) ORDER BY entry",
+            self.request_cols()
+        );
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map([], read_request)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)

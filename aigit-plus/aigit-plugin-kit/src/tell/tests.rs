@@ -144,6 +144,7 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
                 "ok": true,
                 "ran": false,
                 "mail": 42,
+                "mail_box": "box-aaa",
                 "machine": "m-far",
                 "dir": "/far/w"
             }))
@@ -153,11 +154,13 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
         r.outcome,
         TellOutcome::Queued {
             mail_id: 42,
+            mail_box: Some("box-aaa".into()),
             machine: "m-far".into(),
             dir: "/far/w".into(),
         }
     );
     assert_eq!(r.outcome.mail_id(), Some(42));
+    assert_eq!(r.outcome.mail_ref(), Some((42, Some("box-aaa"))));
     assert_eq!(
         calls[1].0,
         vec![
@@ -269,5 +272,84 @@ fn send_tell_by_change_routes_local_and_remote_and_handles_upstream_at_contract(
     assert_eq!(
         parse_mail_state(&json!({"ok": false, "error": "not_found"})),
         MailState::NotDone
+    );
+
+    // 7. S18: confirm-only `agent tell --main` requires `confirmed: true` in `result` JSON.
+    let confirm_args = json!(["agent", "tell", "--key", "aigit-test", "--main", "m1"]);
+    assert_eq!(
+        parse_mail_state(&json!({
+            "ok": true,
+            "state": "done",
+            "args": confirm_args,
+            "result": "{\"ok\":true,\"confirmed\":false}\n"
+        })),
+        MailState::NotDone,
+        "S18: confirmed:false must be treated as NotDone so caller resends full --todo"
+    );
+    assert_eq!(
+        parse_mail_state(&json!({
+            "ok": true,
+            "state": "done",
+            "args": confirm_args,
+            "result": "{\"ok\":true,\"confirmed\":true}\n"
+        })),
+        MailState::Done
+    );
+    // Say (`--text`) with `confirmed: false` is normal and still Done.
+    assert_eq!(
+        parse_mail_state(&json!({
+            "ok": true,
+            "state": "done",
+            "args": ["agent", "tell", "--key", "aigit-test", "--todo", "--text", "fix", "--main", "m1"],
+            "result": "{\"ok\":true,\"confirmed\":false}\n"
+        })),
+        MailState::Done
+    );
+
+    // 8. S19: mismatched mail_box / change / dir rejects rebuilt-mailbox ID collision.
+    let expect = MailExpect {
+        mail_box: Some("box-old"),
+        change: Some("chg-1"),
+        dir: Some("/wt/a"),
+    };
+    assert_eq!(
+        parse_mail_state_checked(
+            &json!({
+                "ok": true,
+                "mail_box": "box-new",
+                "change": "chg-1",
+                "dir": "/wt/a",
+                "state": "dir_gone"
+            }),
+            expect
+        ),
+        MailState::NotDone,
+        "S19: rebuilt mail.db with new mail_box must never misclassify as DirGone"
+    );
+    assert_eq!(
+        parse_mail_state_checked(
+            &json!({
+                "ok": true,
+                "mail_box": "box-old",
+                "change": "chg-other",
+                "dir": "/wt/a",
+                "state": "dir_gone"
+            }),
+            expect
+        ),
+        MailState::NotDone
+    );
+    assert_eq!(
+        parse_mail_state_checked(
+            &json!({
+                "ok": true,
+                "mail_box": "box-old",
+                "change": "chg-1",
+                "dir": "/wt/a",
+                "state": "dir_gone"
+            }),
+            expect
+        ),
+        MailState::DirGone
     );
 }

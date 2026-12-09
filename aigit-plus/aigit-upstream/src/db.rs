@@ -1,0 +1,186 @@
+//! 共用的 SQLite 打开方式（读写与严格只读）和 UTF-8 安全截断。
+//!
+//! 只读查询（`status`、`mail show`/`mail ls`、`machine ls`）一律走 [`open_db_readonly`]：
+//! 不建目录、不建文件、不切换 WAL、不跑建表或迁移 DDL，在只读数据目录（如 `chmod 555`）下也能工作。
+
+use crate::Result;
+use rusqlite::{Connection, ErrorCode, OpenFlags};
+use std::ffi::OsString;
+use std::path::Path;
+
+/// 打开一个 SQLite 库，几个进程同时用时等一等。
+/// 显式设 `synchronous = FULL`：取信（`take_mail`）与发请求前记 `sending` 都属于
+/// “交到外面的东西交出去之前先落盘”（见 AGENTS.md），不能因断电丢失尾部写入而重复执行或重复排队；
+/// 形式化模型里的 `Cfg.dbLoss` 因此只对应手工删库。
+pub fn open_db(path: &Path, schema: &str) -> Result<Connection> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let db = Connection::open(path)?;
+    db.execute_batch(
+        "PRAGMA busy_timeout = 10000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
+    )?;
+    db.execute_batch(schema)?;
+    Ok(db)
+}
+
+/// 严格只读地打开已存在的 SQLite 库：文件不存在时返回 `Ok(None)`，绝不建文件、不切 WAL、不跑 DDL。
+///
+/// - 首选 `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`；
+/// - 若是未打开过 `-shm` 的 WAL 库且目录可写，回退 `SQLITE_OPEN_READ_WRITE` + `PRAGMA query_only = ON`
+///   （仍不写 WAL pragma、不跑 DDL）；
+/// - 若所在目录本身只读且 `-wal` 不存在或为 0 字节，再回退 `immutable=1` URI 只读打开。
+pub fn open_db_readonly(path: &Path) -> Result<Option<Connection>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    match probe_readonly(path, ro) {
+        Ok(conn) => Ok(Some(conn)),
+        Err(e) if is_readonly_open_err(&e) => match probe_readonly(path, rw) {
+            Ok(conn) => Ok(Some(conn)),
+            Err(e2) if is_readonly_open_err(&e2) && wal_is_empty(path) => {
+                let uri = sqlite_ro_immutable_uri(path);
+                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                    | OpenFlags::SQLITE_OPEN_URI;
+                let conn = Connection::open_with_flags(uri, flags)?;
+                conn.execute_batch("PRAGMA query_only = ON;")?;
+                let _: Option<i64> = conn
+                    .query_row("SELECT 1 FROM sqlite_master LIMIT 1", [], |r| r.get(0))
+                    .ok();
+                Ok(Some(conn))
+            }
+            Err(e2) => Err(e2.into()),
+        },
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn probe_readonly(path: &Path, flags: OpenFlags) -> rusqlite::Result<Connection> {
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.execute_batch("PRAGMA busy_timeout = 10000; PRAGMA query_only = ON;")?;
+    let mut stmt = conn.prepare("SELECT 1 FROM sqlite_master LIMIT 1")?;
+    let mut rows = stmt.query([])?;
+    let _ = rows.next()?;
+    drop(rows);
+    drop(stmt);
+    Ok(conn)
+}
+
+fn is_readonly_open_err(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
+    )
+}
+
+fn wal_is_empty(path: &Path) -> bool {
+    let mut wal = OsString::from(path.as_os_str());
+    wal.push("-wal");
+    match std::fs::metadata(wal) {
+        Ok(m) => m.len() == 0,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+fn sqlite_ro_immutable_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    if !raw.starts_with('/') {
+        encoded.push('/');
+    }
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            c => encoded.push(c),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    encoded
+}
+
+/// 检查表 `table` 里有没有列 `col`（供只读路径兼容未迁移旧库）。
+pub fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
+    let mut stmt = db.prepare(&format!("PRAGMA table_info({table})"))?;
+    let cols = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(cols.iter().any(|c| c == col))
+}
+
+/// 按字节上限在 UTF-8 字符边界截断字符串；返回 `(截断后的切片, 是否发生了截断)`。
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> (&str, bool) {
+    if s.len() <= max_bytes {
+        return (s, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&s[..end], true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_utf8_respects_char_boundaries() {
+        assert_eq!(truncate_utf8("hello", 10), ("hello", false));
+        assert_eq!(truncate_utf8("hello", 5), ("hello", false));
+        assert_eq!(truncate_utf8("hello", 3), ("hel", true));
+        // 每个汉字 3 字节。
+        assert_eq!(truncate_utf8("你好世界", 7), ("你好", true));
+        assert_eq!(truncate_utf8("你好", 2), ("", true));
+    }
+
+    #[test]
+    fn open_db_readonly_skips_missing_and_reads_rollback_journal_without_wal() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-db-ro-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let db_path = root.join("sub").join("demo.db");
+        assert!(open_db_readonly(&db_path).unwrap().is_none());
+        assert!(!root.exists(), "只读打开不存在的库不得建目录");
+
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let rw = Connection::open(&db_path).unwrap();
+        rw.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             CREATE TABLE kv(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO kv(k, v) VALUES('a', '1');",
+        )
+        .unwrap();
+        drop(rw);
+
+        let ro = open_db_readonly(&db_path).unwrap().expect("打开只读库");
+        let val: String = ro
+            .query_row("SELECT v FROM kv WHERE k='a'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(val, "1");
+        let mode: String = ro
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            mode.to_ascii_lowercase(),
+            "delete",
+            "只读打开不得把 DELETE 库切到 WAL"
+        );
+        assert!(
+            ro.execute("INSERT INTO kv(k, v) VALUES('b', '2')", [])
+                .is_err(),
+            "query_only=ON 应禁止写入"
+        );
+        drop(ro);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

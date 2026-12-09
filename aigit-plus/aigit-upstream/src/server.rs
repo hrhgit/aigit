@@ -227,7 +227,7 @@ impl Server {
         if machine.is_empty() {
             return Ok(None);
         }
-        let Some(st) = ServerState::open_existing(&self.git.data_dir)? else {
+        let Some(st) = ServerState::open_readonly(&self.git.data_dir)? else {
             return Ok(None);
         };
         if let Some(cur) = st.current_session(machine)?
@@ -508,12 +508,12 @@ impl Server {
         Ok(handle_main_in_advance_error(&st, machine, base, said))
     }
 
-    /// 给 `machine` 的、还没回报的信，连同信箱持久标识 `mail_box` 一起返回。
+    /// 给 `machine` 的、还没回报的信，连同信箱持久标识 `mail_box` 一起返回（完整视图，含原样 `stdin`）。
     fn mail(&self, machine: &str) -> Result<Value> {
         let mb = self.mailbox()?;
         let box_id = mb.box_id()?;
         let list = mb.pending(machine)?;
-        let list: Vec<Value> = list.iter().map(|m| m.to_json()).collect();
+        let list: Vec<Value> = list.iter().map(|m| m.to_full_json()).collect();
         Ok(json!({"ok": true, "mail_box": box_id, "mail": list}))
     }
 
@@ -541,7 +541,9 @@ impl Server {
         let Some(id) = req["mail"].as_i64() else {
             return Ok(fail("usage", "mail_done 要写 mail"));
         };
-        let state = req["state"].as_str().unwrap_or("done");
+        let Some(state) = req["state"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(fail("usage", "mail_done 要写 state"));
+        };
         let result = req["result"].as_str().unwrap_or("");
         let mb = self.mailbox()?;
         let cur_box = mb.box_id()?;

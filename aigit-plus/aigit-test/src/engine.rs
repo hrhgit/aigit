@@ -93,7 +93,7 @@ pub fn test_commit(
         ctx.fresh = true;
         ctx.clean = true;
     }
-    let told = mark_checking_if_new(repo, &existing, is_new_commit);
+    let (told, marked_checking) = mark_checking_if_new(repo, db, &existing, is_new_commit);
     let mut round = match run_units(
         &mut ctx,
         &units,
@@ -104,7 +104,13 @@ pub fn test_commit(
     ) {
         Ok(res) => res,
         Err(e) => {
-            deliver::release_checking_on_error(repo, db, config, &told, last_tested.as_deref());
+            deliver::release_checking_on_error(
+                repo,
+                db,
+                config,
+                &marked_checking,
+                last_tested.as_deref(),
+            );
             return Err(e);
         }
     };
@@ -207,12 +213,18 @@ fn plan_refresh(
     )
 }
 
+/// Returns `(all_told_targets, targets_marked_checking)`.
+/// For remote mailbox targets (`target.via.is_some()`), only sends `--checking`
+/// after confirming via `mail show` that the previous letter finished `done`
+/// (avoiding phantom `--checking` on `aborted`/`new`/`dir_gone` targets, M10).
 fn mark_checking_if_new(
     repo: &Repo,
+    db: &StateDb,
     existing: &BTreeMap<String, BlockRecord>,
     is_new_commit: bool,
-) -> BTreeSet<Target> {
+) -> (BTreeSet<Target>, BTreeSet<Target>) {
     let mut told = BTreeSet::new();
+    let mut checked = BTreeSet::new();
     if is_new_commit {
         told.extend(
             existing
@@ -221,10 +233,23 @@ fn mark_checking_if_new(
                 .filter_map(deliver::told_to),
         );
         for target in &told {
-            notify::mark_checking(repo, target);
+            let should_check = if target.via.is_some() {
+                deliver::target_mail_ref(db, &target.dir)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|m| {
+                        notify::check_mail(repo, target, &m) == notify::MailState::Done
+                    })
+            } else {
+                true
+            };
+            if should_check {
+                notify::mark_checking(repo, target);
+                checked.insert(target.clone());
+            }
         }
     }
-    told
+    (told, checked)
 }
 
 fn write_note_if_changed(

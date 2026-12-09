@@ -10,15 +10,15 @@ use serde_json::{Value, json};
 
 const VALID_STATES: [&str; 6] = ["new", "taken", "done", "failed", "aborted", "dir_gone"];
 
-/// `aigit upstream mail show <号>`：按信件号返回完整终态与 `dismissed`。
+/// `aigit upstream mail show <号>`：按信件号返回完整终态与 `dismissed`（含完整 `stdin`/`result`）。
 pub fn show(git: &Git, id: i64) -> Result<Value> {
-    let Some(mb) = MailBox::open_existing(&git.data_dir)? else {
+    let Some(mb) = MailBox::open_readonly(&git.data_dir)? else {
         return crate::err("not_found", format!("信箱里没有第 {id} 封信"));
     };
     let Some(mail) = mb.show(id)? else {
         return crate::err("not_found", format!("信箱里没有第 {id} 封信"));
     };
-    let mut v = mail.to_json();
+    let mut v = mail.to_full_json();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("ok".into(), json!(true));
         if let Ok(box_id) = mb.box_id() {
@@ -28,7 +28,7 @@ pub fn show(git: &Git, id: i64) -> Result<Value> {
     Ok(v)
 }
 
-/// `aigit upstream mail ls`：列出信箱里的信。
+/// `aigit upstream mail ls`：列出信箱里的信（摘要视图：省略完整 `stdin`、截断过长 `result`）。
 pub fn ls(git: &Git, filter: &MailFilter) -> Result<Value> {
     if let Some(st) = &filter.state
         && !VALID_STATES.contains(&st.as_str())
@@ -41,10 +41,14 @@ pub fn ls(git: &Git, filter: &MailFilter) -> Result<Value> {
             ),
         );
     }
-    let Some(mb) = MailBox::open_existing(&git.data_dir)? else {
-        return Ok(json!({"ok": true, "mail": []}));
+    let Some(mb) = MailBox::open_readonly(&git.data_dir)? else {
+        return Ok(json!({"ok": true, "mail_box": Value::Null, "mail": []}));
     };
-    let list: Vec<Value> = mb.list(filter)?.iter().map(|m| m.to_json()).collect();
+    let list: Vec<Value> = mb
+        .list(filter)?
+        .iter()
+        .map(|m| m.to_summary_json())
+        .collect();
     let box_id = mb.box_id().ok();
     Ok(json!({"ok": true, "mail_box": box_id, "mail": list}))
 }

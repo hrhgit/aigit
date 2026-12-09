@@ -59,6 +59,7 @@ CREATE TABLE IF NOT EXISTS block_state (
     failed_files TEXT NOT NULL DEFAULT '[]',
     cases_commit TEXT,
     told_mail_id INTEGER,
+    told_mail_box TEXT,
     read_set_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS cache (
@@ -207,6 +208,7 @@ fn migrate_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         ("block_state", "failed_files", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "cases_commit", "TEXT"),
         ("block_state", "told_mail_id", "INTEGER"),
+        ("block_state", "told_mail_box", "TEXT"),
         ("block_state", "read_set_at", "INTEGER"),
         ("cache", "report_error", "TEXT"),
         ("cache", "report_cases", "TEXT"),
@@ -348,6 +350,7 @@ mod tests {
         assert_eq!(a.cases_commit.as_deref(), Some("c0"));
         assert_eq!(a.read_set_at, Some(100));
         assert_eq!(a.told_mail_id, None);
+        assert_eq!(a.told_mail_box, None);
         // `block:b` had neither -> both stay `None`.
         let b = db.get_block("block:b").unwrap().unwrap();
         assert_eq!(b.cases_commit, None);

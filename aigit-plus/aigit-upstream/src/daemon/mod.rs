@@ -58,7 +58,7 @@ pub(super) fn write_lock_pid(file: &mut File, pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// 从已锁住的 `daemon.lock` 读 PID；仅在读操作本身报系统错误（如 Windows 强制锁）时回退 `state.db`。
+/// 从已锁住的 `daemon.lock` 读 PID；仅在读操作本身报系统错误（如 Windows 强制锁）时只读回退 `state.db`。
 fn read_locked_pid(file: &mut File, git: &Git) -> u32 {
     let mut text = String::new();
     match file
@@ -66,16 +66,12 @@ fn read_locked_pid(file: &mut File, git: &Git) -> u32 {
         .and_then(|_| file.read_to_string(&mut text))
     {
         Ok(_) => text.trim().parse().unwrap_or(0),
-        Err(_) => {
-            if !dir(git).join("state.db").is_file() {
-                return 0;
-            }
-            crate::local::State::open(&git.data_dir)
-                .ok()
-                .and_then(|s| s.meta(DAEMON_PID_META).ok().flatten())
-                .and_then(|p| p.trim().parse().ok())
-                .unwrap_or(0)
-        }
+        Err(_) => crate::local::State::open_readonly(&git.data_dir)
+            .ok()
+            .flatten()
+            .and_then(|s| s.meta(DAEMON_PID_META).ok().flatten())
+            .and_then(|p| p.trim().parse().ok())
+            .unwrap_or(0),
     }
 }
 
@@ -89,13 +85,30 @@ impl Drop for DaemonLock {
 }
 
 /// 本机服务在跑的话，它的进程号（0 表示刚拿锁、正在写入进程号）。
+/// 只读目录或只读锁文件下不得失败也不改写锁文件（M1）。
 pub fn running(git: &Git) -> Result<Option<u32>> {
-    let Some(mut file) = open_lock(git, false)? else {
+    let path = lock_path(git);
+    if !path.exists() {
         return Ok(None);
+    }
+    let (mut file, writable) = match File::options()
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            (File::options().read(true).open(&path)?, false)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
     };
     match file.try_lock() {
         Ok(()) => {
-            let _ = file.set_len(0);
+            if writable {
+                let _ = file.set_len(0);
+            }
             Ok(None)
         }
         Err(TryLockError::WouldBlock) => Ok(Some(read_locked_pid(&mut file, git))),
