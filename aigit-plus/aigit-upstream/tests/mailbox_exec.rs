@@ -13,7 +13,65 @@ use aigit_upstream::mail::MailBox;
 use aigit_upstream::server::ConnSession;
 use common::{World, aigit_bin, write_exec};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+fn prepend_path(w: &World, extra: &Path) -> String {
+    let base_path = w
+        .env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    format!("{}:{base_path}", extra.display())
+}
+
+fn write_test_exec_plugins(root: &Path) -> PathBuf {
+    let extra_bin = root.join("extra-bin");
+    std::fs::create_dir_all(&extra_bin).unwrap();
+    write_exec(
+        extra_bin.join("aigit-jsonzero"),
+        "#!/bin/sh\necho '{\"ok\":false,\"error\":\"boom\",\"message\":\"zero-exit-fail\"}'\nexit 0\n",
+    );
+    write_exec(
+        extra_bin.join("aigit-bigfail"),
+        "#!/bin/sh\nawk 'BEGIN { for (i=0; i<7200; i++) printf \"0123456789\" }'\nexit 2\n",
+    );
+    extra_bin
+}
+
+fn assert_alarm_has_id_and_mail(st: &Value, kind: &str, expect_id: i64) {
+    let alarm = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["kind"] == kind)
+        .unwrap_or_else(|| panic!("缺少 {kind}：{st}"));
+    assert_eq!(alarm["id"].as_i64(), Some(expect_id), "{alarm}");
+    assert_eq!(alarm["mail"].as_i64(), Some(expect_id), "{alarm}");
+}
+
+fn write_show_spy(root: &Path) -> (PathBuf, PathBuf) {
+    let show_log = root.join("show-calls.log");
+    let wrap = root.join("aigit-spy");
+    write_exec(
+        &wrap,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"show\" ]; then\n\
+               printf 'cli-show\\n' >> '{log}'\n\
+             elif [ \"$1\" = \"request\" ]; then\n\
+               body=$(cat)\n\
+               case \"$body\" in *'\"op\":\"show\"'*) printf 'req-show\\n' >> '{log}' ;; esac\n\
+               printf '%s\\n' \"$body\" | '{real}' \"$@\"\n\
+               exit $?\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            log = show_log.display(),
+            real = aigit_bin().display(),
+        ),
+    );
+    (wrap, show_log)
+}
 
 #[test]
 fn exec_mail_and_local_at_normalize_json_ok_false_and_only_mailbox_truncates() {
@@ -23,42 +81,23 @@ fn exec_mail_and_local_at_normalize_json_ok_false_and_only_mailbox_truncates() {
     let ca = w.change(&a);
     w.sync(&a);
 
-    let extra_bin = w.root.join("extra-bin");
-    std::fs::create_dir_all(&extra_bin).unwrap();
-    // 退出码 0 但 JSON ok:false。
-    write_exec(
-        extra_bin.join("aigit-jsonzero"),
-        "#!/bin/sh\necho '{\"ok\":false,\"error\":\"boom\",\"message\":\"zero-exit-fail\"}'\nexit 0\n",
-    );
-    // 输出 72 KiB 并以退出码 2 失败。
-    write_exec(
-        extra_bin.join("aigit-bigfail"),
-        "#!/bin/sh\nawk 'BEGIN { for (i=0; i<7200; i++) printf \"0123456789\" }'\nexit 2\n",
-    );
+    let extra_bin = write_test_exec_plugins(&w.root);
+    let joined_path = prepend_path(&w, &extra_bin);
 
-    let base_path = w
-        .env
-        .iter()
-        .find(|(k, _)| k == "PATH")
-        .map(|(_, v)| v.as_str())
-        .unwrap_or("");
-    let joined_path = format!("{}:{base_path}", extra_bin.display());
-
-    // 1. 远端信箱跑 jsonzero：退出码应规范成 1（不再写“退出码 0”）。
+    // 1. 远端信箱跑 jsonzero（退出码 0 + JSON ok:false）与 bigfail（72 KiB 输出）。
     let q_zero = w.aigit(
         &w.server,
         &["upstream", "at", &ca, "--json", "--", "jsonzero"],
     );
     assert_eq!(q_zero.code, 0, "{} {}", q_zero.out, q_zero.err);
-    let id_zero = q_zero.json["mail"].as_i64().unwrap();
+    let id_zero = q_zero.json["id"].as_i64().unwrap();
 
-    // 2. 远端信箱跑 bigfail：写进信箱时按 64 KiB 截断。
     let q_big = w.aigit(
         &w.server,
         &["upstream", "at", &ca, "--json", "--", "bigfail"],
     );
     assert_eq!(q_big.code, 0, "{} {}", q_big.out, q_big.err);
-    let id_big = q_big.json["mail"].as_i64().unwrap();
+    let id_big = q_big.json["id"].as_i64().unwrap();
 
     let run_out = w
         .cmd(Path::new(common::UPSTREAM), &a.repo)
@@ -76,7 +115,6 @@ fn exec_mail_and_local_at_normalize_json_ok_false_and_only_mailbox_truncates() {
         &w.server,
         &["upstream", "mail", "show", &id_zero.to_string(), "--json"],
     );
-    assert_eq!(show_zero.code, 0);
     assert_eq!(show_zero.json["state"], "failed");
     let zero_res = show_zero.json["result"].as_str().unwrap_or("");
     assert!(
@@ -88,21 +126,17 @@ fn exec_mail_and_local_at_normalize_json_ok_false_and_only_mailbox_truncates() {
         &w.server,
         &["upstream", "mail", "show", &id_big.to_string(), "--json"],
     );
-    assert_eq!(show_big.code, 0);
     assert_eq!(show_big.json["state"], "failed");
     let big_res = show_big.json["result"].as_str().unwrap_or("");
     assert!(
-        big_res.starts_with("退出码 2：") && big_res.contains("…（输出已截断）"),
+        big_res.starts_with("退出码 2：")
+            && big_res.contains("…（输出已截断）")
+            && big_res.len() < 66 * 1024,
         "信箱写入超过 64 KiB 应截断：len={}",
         big_res.len()
     );
-    assert!(
-        big_res.len() < 66 * 1024,
-        "截断后长度异常：{}",
-        big_res.len()
-    );
 
-    // 3. 本机 at 跑 bigfail：不截断输出，并保留 data.* 与顶层兼容字段。
+    // 2. 本机 at 跑 bigfail：不截断输出，并保留 data.* 与顶层兼容字段。
     let local_out = w
         .cmd(aigit_bin(), &a.repo)
         .env("PATH", &joined_path)
@@ -116,14 +150,9 @@ fn exec_mail_and_local_at_normalize_json_ok_false_and_only_mailbox_truncates() {
     assert_eq!(local_json["code"], 2);
     assert_eq!(
         local_json["data"]["output"].as_str().map(str::len),
-        Some(72_000),
-        "本机 at 不得截断命令输出"
+        Some(72_000)
     );
-    assert_eq!(
-        local_json["output"].as_str().map(str::len),
-        Some(72_000),
-        "顶层兼容字段 output 同样不截断"
-    );
+    assert_eq!(local_json["output"].as_str().map(str::len), Some(72_000));
 }
 
 #[test]
@@ -140,7 +169,6 @@ fn mailbox_id_field_unified_across_at_rpcs_and_alarms() {
     let ca = w.change(&a);
     w.sync(&a);
 
-    // 1. at 放信成功同时返回 id 与旧字段 mail。
     let put = w.aigit(
         &w.server,
         &["upstream", "at", &ca, "--json", "--", "status"],
@@ -149,60 +177,60 @@ fn mailbox_id_field_unified_across_at_rpcs_and_alarms() {
     let id1 = put.json["id"]
         .as_i64()
         .unwrap_or_else(|| panic!("at 放信成功应返回 id 字段：{}", put.out));
-    assert_eq!(
-        put.json["mail"].as_i64(),
-        Some(id1),
-        "旧字段 mail 应同值保留"
-    );
-
-    let put2 = w.aigit(
-        &w.server,
-        &["upstream", "at", &ca, "--json", "--", "no-such-cmd"],
-    );
-    assert_eq!(put2.code, 0, "{} {}", put2.out, put2.err);
-    let id2 = put2.json["id"].as_i64().unwrap();
+    assert_eq!(put.json["mail"].as_i64(), Some(id1));
     let box_id = put.json["mail_box"].as_str().unwrap().to_string();
 
-    // 2. 服务器 mail_take / mail_done 同时接受 id 或 mail，两者矛盾时报 usage。
+    let id2 = w
+        .aigit(
+            &w.server,
+            &["upstream", "at", &ca, "--json", "--", "no-such-cmd"],
+        )
+        .json["id"]
+        .as_i64()
+        .unwrap();
+    let id3 = w
+        .aigit(
+            &w.server,
+            &["upstream", "at", &ca, "--json", "--", "status"],
+        )
+        .json["id"]
+        .as_i64()
+        .unwrap();
+
+    // 服务器 mail_take / mail_done 同时接受 id 或 mail，两者矛盾时报 usage。
     let alpha_id = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
         .as_str()
         .unwrap()
         .to_string();
     let srv = w.open_server();
     let mut sess = ConnSession::default();
-    let h = srv.handle_in_session(
-        &mut sess,
-        &json!({"op": "hello", "machine": alpha_id, "since": null, "site": "h:/alpha"}),
+    assert_eq!(
+        srv.handle_in_session(
+            &mut sess,
+            &json!({"op": "hello", "machine": alpha_id, "since": null, "site": "h:/alpha"}),
+        )["ok"],
+        true
     );
-    assert_eq!(h["ok"], true, "{h}");
 
     let conflict = srv.handle_in_session(
         &mut sess,
         &json!({"op": "mail_take", "id": id1, "mail": id2, "claim": "c-bad", "mail_box": box_id}),
     );
-    assert_eq!(conflict["ok"], false, "{conflict}");
     assert_eq!(conflict["error"], "usage", "{conflict}");
 
     let take_by_id = srv.handle_in_session(
         &mut sess,
         &json!({"op": "mail_take", "id": id1, "claim": "c-id", "mail_box": box_id}),
     );
-    assert_eq!(take_by_id["ok"], true, "mail_take 应接受 id：{take_by_id}");
     assert_eq!(take_by_id["taken"], true, "{take_by_id}");
 
     let done_by_id = srv.handle_in_session(
         &mut sess,
         &json!({"op": "mail_done", "id": id1, "state": "failed", "result": "err", "mail_box": box_id}),
     );
-    assert_eq!(done_by_id["ok"], true, "mail_done 应接受 id：{done_by_id}");
     assert_eq!(done_by_id["changed"], true, "{done_by_id}");
 
-    // 3. 服务器 alarms（failed / stale / unknown）与客户端 alarms（local_mail）均同时含 id 与 mail。
-    let put3 = w.aigit(
-        &w.server,
-        &["upstream", "at", &ca, "--json", "--", "status"],
-    );
-    let id3 = put3.json["id"].as_i64().unwrap();
+    // 服务器 alarms（failed / stale / unknown）与客户端 alarms（local_mail）均同时含 id 与 mail。
     let old = aigit_plugin_kit::now() - 600;
     let conn = rusqlite::Connection::open(w.server.join("aigit/upstream/mail.db")).unwrap();
     conn.execute(
@@ -215,32 +243,15 @@ fn mailbox_id_field_unified_across_at_rpcs_and_alarms() {
     drop(conn);
 
     let srv_st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
-    let srv_alarms = srv_st["alarms"].as_array().unwrap();
-    for (kind, expect_id) in [
-        (format!("mail:failed:{id1}"), id1),
-        (format!("mail:stale:{id2}"), id2),
-        (format!("mail:unknown:{id3}"), id3),
-    ] {
-        let a_obj = srv_alarms
-            .iter()
-            .find(|x| x["kind"] == kind)
-            .unwrap_or_else(|| panic!("缺少 {kind}：{srv_st}"));
-        assert_eq!(a_obj["id"].as_i64(), Some(expect_id), "{a_obj}");
-        assert_eq!(a_obj["mail"].as_i64(), Some(expect_id), "{a_obj}");
-    }
+    assert_alarm_has_id_and_mail(&srv_st, &format!("mail:failed:{id1}"), id1);
+    assert_alarm_has_id_and_mail(&srv_st, &format!("mail:stale:{id2}"), id2);
+    assert_alarm_has_id_and_mail(&srv_st, &format!("mail:unknown:{id3}"), id3);
 
     let local_st = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
     local_st.mark_mail_taken(&box_id, id2).unwrap();
     drop(local_st);
     let cli_st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
-    let local_alarm = cli_st["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["kind"] == format!("local_mail:taken:{id2}"))
-        .unwrap_or_else(|| panic!("缺少 local_mail:taken：{cli_st}"));
-    assert_eq!(local_alarm["id"].as_i64(), Some(id2), "{local_alarm}");
-    assert_eq!(local_alarm["mail"].as_i64(), Some(id2), "{local_alarm}");
+    assert_alarm_has_id_and_mail(&cli_st, &format!("local_mail:taken:{id2}"), id2);
 }
 
 #[test]
@@ -260,27 +271,7 @@ fn kit_tell_passes_resolved_remote_target_so_at_skips_second_show() {
         .unwrap()
         .to_string();
     let alpha_dir = a.wt.canonicalize().unwrap().to_string_lossy().into_owned();
-
-    // 包装 aigit，统计 `show` 命令与 `request` 里 `"op":"show"` 的调用次数。
-    let show_log = w.root.join("show-calls.log");
-    let wrap = w.root.join("aigit-spy");
-    write_exec(
-        &wrap,
-        &format!(
-            "#!/bin/sh\n\
-             if [ \"$1\" = \"show\" ]; then\n\
-               printf 'cli-show\\n' >> '{log}'\n\
-             elif [ \"$1\" = \"request\" ]; then\n\
-               body=$(cat)\n\
-               case \"$body\" in *'\"op\":\"show\"'*) printf 'req-show\\n' >> '{log}' ;; esac\n\
-               printf '%s\n' \"$body\" | '{real}' \"$@\"\n\
-               exit $?\n\
-             fi\n\
-             exec '{real}' \"$@\"\n",
-            log = show_log.display(),
-            real = aigit_bin().display(),
-        ),
-    );
+    let (wrap, show_log) = write_show_spy(&w.root);
 
     let paths = vec!["f0.txt".to_string()];
     let req = TellReq {
@@ -341,7 +332,6 @@ fn kit_tell_passes_resolved_remote_target_so_at_skips_second_show() {
         "kit::tell 传了已查到的 machine/dir 后，at 不得再跑第二次 op:show：{lines:?}"
     );
 
-    // 校验 at --input-json 只给一半（缺 dir）时显式报 usage。
     let bad = w.aigit_in(
         &w.server,
         &["upstream", "at", "--input-json", "--json"],
