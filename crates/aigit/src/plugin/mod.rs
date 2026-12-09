@@ -89,7 +89,7 @@ pub fn notice(store: &Store) -> Result<Vec<String>> {
 /// Is anyone in `names` owed matching events, and is it time to hand them over?
 /// For plugins with `aigit.<name>.events` subscriptions, scans past unmatched
 /// events once and advances `event_seen:<name>` via CAS so they are not rescanned.
-fn pending_names(store: &Store, names: &[String], skip: &BTreeSet<String>) -> Result<bool> {
+fn events_due_for(store: &Store, names: &[String], skip: &BTreeSet<String>) -> Result<bool> {
     if names.is_empty() {
         return Ok(false);
     }
@@ -123,9 +123,9 @@ fn pending_names(store: &Store, names: &[String], skip: &BTreeSet<String>) -> Re
 
 /// Is anyone owed events, and is it time to hand them over? `skip`: names
 /// not to count.
-fn pending(store: &Store, skip: &BTreeSet<String>) -> Result<bool> {
+fn events_due(store: &Store, skip: &BTreeSet<String>) -> Result<bool> {
     let names = hook::names(store, POINT, KEY)?;
-    pending_names(store, &names, skip)
+    events_due_for(store, &names, skip)
 }
 
 enum Told {
@@ -301,7 +301,7 @@ pub fn run(store: &Store) -> Result<Value> {
             return Err(e);
         }
         // Events may have come while we were letting go, to someone who found the lock taken.
-        if !pending(store, &skip)? {
+        if !events_due(store, &skip)? {
             return Ok(json!({"running": false, "told": told}));
         }
     }
@@ -315,7 +315,7 @@ pub fn kick(store: &Store, names: &[String]) {
     if names.is_empty() || std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
-    if !pending_names(store, names, &BTreeSet::new()).unwrap_or(false) {
+    if !events_due_for(store, names, &BTreeSet::new()).unwrap_or(false) {
         return;
     }
     // Let go at once, before the one we start asks for it.

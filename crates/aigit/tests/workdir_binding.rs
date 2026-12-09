@@ -394,7 +394,7 @@ fn gone_directory_with_queued_landing_and_stream_once() {
         assert_eq!(lab.run(&w2, &["hold", "--list"], QUIET, None).code, 0);
     }
     assert_eq!(meta(&lab, "events_durable"), durable);
-    assert_eq!(lab.ok(&repo, &["show", &c1])["change"]["state"], "open");
+    assert_eq!(lab.quiet(&repo, &["show", &c1])["change"]["state"], "open");
 
     let c2 = lab.change(&w2);
     let mut child = Command::new(env!("CARGO_BIN_EXE_aigit"))
@@ -433,7 +433,7 @@ fn gone_directory_with_queued_landing_and_stream_once() {
     drop(input);
     assert!(child.wait().unwrap().success());
     assert_eq!(
-        lab.ok(&repo, &["show", &c2])["change"]["close_reason"],
+        lab.quiet(&repo, &["show", &c2])["change"]["close_reason"],
         "gone"
     );
 }

@@ -25,7 +25,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 120;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum FollowOutcome {
     /// Files match main and HEAD/index moved onto main.
-    Brought,
+    CaughtUp,
     /// Blocked by ignored files, failed followCommand, or files not matching main.
     Blocked,
     /// Worktree or branch lock busy / raced before finalize; retry next round.
@@ -160,7 +160,7 @@ impl WorkDir {
             auto: true,
         });
         match self.taken_in(store, &now, &run.main, &run.base)? {
-            FinalizeOutcome::Done => Ok(FollowOutcome::Brought),
+            FinalizeOutcome::Done => Ok(FollowOutcome::CaughtUp),
             FinalizeOutcome::Busy | FinalizeOutcome::Moved => Ok(FollowOutcome::Deferred),
         }
     }

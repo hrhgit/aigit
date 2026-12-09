@@ -63,7 +63,7 @@ pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<Vec<String>> {
             continue;
         };
         match catch_up_outcome(store, &mut wd, None, start_seen.as_deref()) {
-            Ok(CatchUpOutcome::Brought) => {
+            Ok(CatchUpOutcome::CaughtUp) => {
                 brought.push(wt.root.to_string_lossy().into_owned());
             }
             Ok(

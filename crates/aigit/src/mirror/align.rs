@@ -85,7 +85,7 @@ fn follow_via_catch_up(
     fallback_why: Option<String>,
 ) -> Result<AlignResult> {
     match catch_up_outcome(store, wd, Some(target.name), None) {
-        Ok(CatchUpOutcome::Brought) => Ok(AlignResult {
+        Ok(CatchUpOutcome::CaughtUp) => Ok(AlignResult {
             caught_up: Some(root),
             failed: None,
         }),

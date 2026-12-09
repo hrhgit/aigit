@@ -193,7 +193,7 @@ impl WorkDir {
     /// Open a work directory whose `(root, gitdir)` are already known.
     pub(crate) fn open_at(store: &Store, root: PathBuf, gitdir: PathBuf) -> Result<WorkDir> {
         let lock = take_lock(&gitdir.join(LOCK))?;
-        Ok(WorkDir::held(store, root, gitdir, lock, false))
+        Ok(WorkDir::with_lock(store, root, gitdir, lock, false))
     }
 
     /// Open a work directory without blocking on `aigit-work.lock`, ignoring
@@ -203,7 +203,7 @@ impl WorkDir {
         let Some(lock) = LockGuard::try_take(&gitdir.join(LOCK))? else {
             return Ok(TryOpen::CommandBusy);
         };
-        Ok(TryOpen::Free(Box::new(WorkDir::held(
+        Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
             store, root, gitdir, lock, true,
         ))))
     }
@@ -223,7 +223,7 @@ impl WorkDir {
         if crate::compat::legacy_wait_lock_held(&gitdir)? || hold::held(&gitdir) {
             return Ok(TryOpen::Occupied);
         }
-        Ok(TryOpen::Free(Box::new(WorkDir::held(
+        Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
             store, root, gitdir, lock, true,
         ))))
     }
@@ -256,7 +256,7 @@ impl WorkDir {
         Ok((usable_dir(&top)?, usable_dir(&found.gitdir)?))
     }
 
-    fn held(
+    fn with_lock(
         store: &Store,
         root: PathBuf,
         gitdir: PathBuf,

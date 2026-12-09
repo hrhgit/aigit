@@ -358,7 +358,7 @@ fn shared_entry_cancel_withdraws_one_requester_until_all_withdraw() {
     assert_eq!(c_a.json["withdrawn"], true);
     assert_eq!(c_a.json["state"], "canceled");
 
-    // Case 3: Anonymous creator (no request_id) + B merged -> B withdraws -> stays queued!
+    // Case 3: Anonymous creator (no request_id) + B merged -> B withdraws -> stays queued and lands!
     let (c3, v3) = publish_line(&lab, "w3", 6, "shared-3");
     let id3 = lab
         .request(json!({"op": "enqueue", "change": c3, "version": v3}))
@@ -369,17 +369,45 @@ fn shared_entry_cancel_withdraws_one_requester_until_all_withdraw() {
     let c_b3 = lab.request(json!({"op": "cancel", "entry": id3, "if_request": "up/mB/7/land/v3"}));
     assert_eq!(c_b3.json["withdrawn"], true);
     assert_eq!(c_b3.json["state"], "queued");
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entry(id3)["state"], "landed");
+    lab.settle();
 
-    // Case 4: Entry is already landing -> cancel(if_request) does NOT mark withdrawn.
+    // Case 4: Entry is genuinely in `landing` (live runner paused at `runner_landed`
+    // holding `queue.lock`) -> cancel(if_request) does NOT mark withdrawn.
     let (c4, v4) = publish_line(&lab, "w4", 8, "landing-late");
     let id4 = enqueue_with_rid(&lab, &c4, &v4, "up/mA/4/land/v4");
-    sql(
-        &lab,
-        &format!("UPDATE queue SET state='landing' WHERE id={id4}"),
-    );
-    let late = lab.request(json!({"op": "cancel", "entry": id4, "if_request": "up/mA/4/land/v4"}));
-    assert_eq!(late.json["state"], "landing");
-    assert_eq!(late.json["withdrawn"], false);
+    let gate = lab.root.join("gate-shared-landing");
+    std::fs::create_dir_all(&gate).unwrap();
+    let pause = format!("runner_landed={}", gate.display());
+    let runner_res = std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run(
+                &lab.repo(),
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+            )
+        });
+        lab.wait_until("runner paused in landing", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(
+            gate.join("reached").exists(),
+            "runner_landed pause point was never reached"
+        );
+        let late =
+            lab.request(json!({"op": "cancel", "entry": id4, "if_request": "up/mA/4/land/v4"}));
+        assert_eq!(late.code, 0, "{}", late.out);
+        assert_eq!(late.json["state"], "landing", "{}", late.out);
+        assert_eq!(late.json["withdrawn"], false, "{}", late.out);
+        std::fs::write(gate.join("go"), "").unwrap();
+        runner.join().unwrap()
+    });
+    assert_eq!(runner_res.code, 0, "{} {}", runner_res.out, runner_res.err);
+    assert_eq!(lab.entry(id4)["state"], "landed");
+    let e4 = lab.request(json!({"op": "entry", "request_id": "up/mA/4/land/v4"}));
+    assert_eq!(e4.json["withdrawn"], false, "{}", e4.out);
 }
 
 /// `entry_from_row` returns `who` for revert/rollback entries, and `op:"entry"`
