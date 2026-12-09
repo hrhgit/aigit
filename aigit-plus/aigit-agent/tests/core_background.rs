@@ -20,12 +20,12 @@ fn background(scene: &Scene, dir: &str, session: &str, command: &str) {
 
 /// Whether the kernel currently has any active `aigit hold` on `dir`.
 fn held(scene: &Scene, dir: &str) -> bool {
-    scene.aigit(&scene.dir(dir), &["hold"])["held"] == true
+    scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
 }
 
 /// Active kernel hold keys on `dir`.
 fn hold_keys(scene: &Scene, dir: &str) -> Vec<String> {
-    scene.aigit(&scene.dir(dir), &["hold"])["holds"]
+    scene.aigit(&scene.dir(dir), &["hold", "--list"])["holds"]
         .as_array()
         .into_iter()
         .flatten()
