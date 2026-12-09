@@ -389,20 +389,24 @@ impl WorkDir {
         Ok(paths)
     }
 
+    pub(super) fn head_opt(&self) -> Result<Option<String>> {
+        match self.head() {
+            Ok(head) => Ok(Some(head)),
+            Err(e) if e.code == "no_head" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn head_paths_present(&self, candidates: &[&str]) -> Result<BTreeSet<String>> {
-        let head = match self.head() {
-            Ok(head) => head,
-            Err(e) if e.code == "no_head" => return Ok(BTreeSet::new()),
-            Err(e) => return Err(e),
+        let Some(head) = self.head_opt()? else {
+            return Ok(BTreeSet::new());
         };
         self.git.tree_paths_present(&head, candidates)
     }
 
     pub(super) fn head_raw_paths_present(&self) -> Result<BTreeSet<Vec<u8>>> {
-        let head = match self.head() {
-            Ok(head) => head,
-            Err(e) if e.code == "no_head" => return Ok(BTreeSet::new()),
-            Err(e) => return Err(e),
+        let Some(head) = self.head_opt()? else {
+            return Ok(BTreeSet::new());
         };
         let out = self
             .git

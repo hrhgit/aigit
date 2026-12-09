@@ -199,19 +199,16 @@ fn parse_json(name: &str, raw: &str) -> Value {
             .to_string();
         return fail_entry(name, why);
     }
-    let alarms = match val.get("alarms") {
-        None => vec![],
-        Some(v) => match v.as_array() {
-            Some(arr) => arr.clone(),
-            None => return fail_entry(name, "返回的 alarms 不是数组".to_string()),
-        },
+    let opt_array = |field: &str| match val.get(field) {
+        None => Ok(vec![]),
+        Some(v) => v
+            .as_array()
+            .cloned()
+            .ok_or_else(|| format!("返回的 {field} 不是数组")),
     };
-    let held = match val.get("held") {
-        None => vec![],
-        Some(v) => match v.as_array() {
-            Some(arr) => arr.clone(),
-            None => return fail_entry(name, "返回的 held 不是数组".to_string()),
-        },
+    let (alarms, held) = match (opt_array("alarms"), opt_array("held")) {
+        (Ok(a), Ok(h)) => (a, h),
+        (Err(why), _) | (_, Err(why)) => return fail_entry(name, why),
     };
     json!({
         "name": name,

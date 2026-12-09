@@ -18,6 +18,10 @@ pub(super) fn enabled(git: &Git) -> bool {
     git.config_bool("aigit.mainHook", true)
 }
 
+pub(super) fn skip(reason: &str) -> Value {
+    json!({"action": "skip", "reason": reason})
+}
+
 pub(super) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
@@ -75,7 +79,7 @@ pub fn status(store: &Store, dir: &Path) -> Result<Option<Value>> {
 /// that aigit itself started, and never fails an already-finished git action.
 pub fn dispatch(dir: Option<&Path>, moved: bool) -> Value {
     if std::env::var_os(git::NESTED).is_some() {
-        return json!({"action": "skip", "reason": "nested"});
+        return skip("nested");
     }
     match dir
         .map(std::path::absolute)

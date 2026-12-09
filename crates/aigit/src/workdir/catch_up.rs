@@ -115,6 +115,22 @@ fn baseline_rewritten(
     Ok(false)
 }
 
+/// Whether this directory's bound change has an actively worked-on queue entry
+/// (`WORKED_ON`, excluding `waiting` per acceptance #84).
+pub(crate) fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
+    let Some(change) = wd.state.change.as_deref() else {
+        return Ok(false);
+    };
+    let st = match ask(store, json!({"op": "status", "change": change})) {
+        Ok(st) => st,
+        Err(e) if e.code == "not_found" => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(queue::is_worked_on(
+        st["queue"]["state"].as_str().unwrap_or(""),
+    ))
+}
+
 /// Unified catch-up used by both `spread` and `mirror::align` (always runs
 /// outside `branch.lock`; moving `refs/heads/<main>` goes through `mirror::advance`).
 pub(crate) fn catch_up_outcome(
@@ -137,57 +153,55 @@ pub(crate) fn catch_up_outcome(
     let progressed = settle_in_progress(store, wd)?;
     wd.refresh_merging(store)?;
     wd.save_if_dirty()?;
-    let or_caught_up = |other: CatchUpOutcome| {
-        if progressed {
-            CatchUpOutcome::CaughtUp
-        } else {
-            other
-        }
-    };
+    let outcome = catch_up_step(store, wd, &main_ref, on_main, prev_spread_seen)?;
+    Ok(if progressed {
+        CatchUpOutcome::CaughtUp
+    } else {
+        outcome
+    })
+}
+
+fn catch_up_step(
+    store: &Store,
+    wd: &mut WorkDir,
+    main_ref: &str,
+    on_main: bool,
+    prev_spread_seen: Option<&str>,
+) -> Result<CatchUpOutcome> {
     if let Some(why) = wd.midway(true) {
-        return Ok(or_caught_up(CatchUpOutcome::Blocked {
+        return Ok(CatchUpOutcome::Blocked {
             why: Some(format!("检出它的目录 {} 里{why}", wd.root.display())),
             dirty: false,
             failed: true,
-        }));
+        });
     }
     let Some(main_now) = store.git.ref_commit(MAIN)? else {
-        return Ok(or_caught_up(CatchUpOutcome::Deferred));
+        return Ok(CatchUpOutcome::Deferred);
     };
     let Ok(base) = wd.base_against(store, &main_now) else {
-        return Ok(or_caught_up(CatchUpOutcome::Deferred));
+        return Ok(CatchUpOutcome::Deferred);
     };
     if main_now == base {
         if wd.state.catch_up_error.clear() {
             wd.save()?;
         }
-        return Ok(or_caught_up(CatchUpOutcome::Deferred));
+        return Ok(CatchUpOutcome::Deferred);
     }
     let (head, cur_branch) = wd.position()?;
     if on_main
-        && (cur_branch.as_deref() != Some(main_ref.as_str())
+        && (cur_branch.as_deref() != Some(main_ref)
             || store.meta(&seen_key(store))?.as_deref() != Some(head.as_str())
             || !store.git.is_ancestor(&head, &main_now)?)
     {
-        return Ok(or_caught_up(CatchUpOutcome::Deferred));
+        return Ok(CatchUpOutcome::Deferred);
     }
     if baseline_rewritten(store, wd, &base, &head, &main_now, prev_spread_seen)? {
-        return Ok(or_caught_up(CatchUpOutcome::Deferred));
+        return Ok(CatchUpOutcome::Deferred);
     }
-    // Actively worked-on landing (`WORKED_ON`, excluding `waiting` per acceptance #84).
-    if let Some(change) = &wd.state.change {
-        match ask(store, json!({"op": "status", "change": change})) {
-            Ok(st) => {
-                let state = st["queue"]["state"].as_str().unwrap_or("");
-                if queue::is_worked_on(state) {
-                    return Ok(or_caught_up(CatchUpOutcome::Deferred));
-                }
-            }
-            Err(e) if e.code == "not_found" => {}
-            Err(e) => return Err(e),
-        }
+    if change_worked_on(store, wd)? {
+        return Ok(CatchUpOutcome::Deferred);
     }
-    apply_catch_up(store, wd, &base, &head, on_main, progressed)
+    apply_catch_up(store, wd, &base, &head, on_main)
 }
 
 fn apply_catch_up(
@@ -196,15 +210,7 @@ fn apply_catch_up(
     base: &str,
     head: &str,
     on_main: bool,
-    progressed: bool,
 ) -> Result<CatchUpOutcome> {
-    let or_caught_up = |other: CatchUpOutcome| {
-        if progressed {
-            CatchUpOutcome::CaughtUp
-        } else {
-            other
-        }
-    };
     let had_trust = wd.state.index.is_some();
     let tree = wd.snapshot(store)?;
     let m = ask(
@@ -214,28 +220,23 @@ fn apply_catch_up(
     let (main, merged) = (text(&m["main"]), text(&m["tree"]));
     if main == base {
         restore_trust(wd, had_trust, &tree, head, base)?;
-        return Ok(or_caught_up(CatchUpOutcome::Deferred));
+        return Ok(CatchUpOutcome::Deferred);
     }
-    if !strings(&m["conflicts"]).is_empty() {
+    let blocked_dirty = !strings(&m["conflicts"]).is_empty() || {
+        let written = store.changed_paths(&tree, &merged)?;
+        let own: HashSet<String> = store
+            .changed_paths(&text(&m["base_tree"]), &tree)?
+            .into_iter()
+            .collect();
+        written.iter().any(|path| own.contains(path))
+    };
+    if blocked_dirty {
         restore_trust(wd, had_trust, &tree, head, base)?;
-        return Ok(or_caught_up(CatchUpOutcome::Blocked {
+        return Ok(CatchUpOutcome::Blocked {
             why: None,
             dirty: true,
             failed: false,
-        }));
-    }
-    let written = store.changed_paths(&tree, &merged)?;
-    let own: HashSet<String> = store
-        .changed_paths(&text(&m["base_tree"]), &tree)?
-        .into_iter()
-        .collect();
-    if written.iter().any(|path| own.contains(path)) {
-        restore_trust(wd, had_trust, &tree, head, base)?;
-        return Ok(or_caught_up(CatchUpOutcome::Blocked {
-            why: None,
-            dirty: true,
-            failed: false,
-        }));
+        });
     }
     if on_main {
         let (now_head, now_branch) = wd.position()?;
@@ -245,7 +246,7 @@ fn apply_catch_up(
             || !store.git.is_ancestor(head, &main)?
         {
             restore_trust(wd, had_trust, &tree, head, base)?;
-            return Ok(or_caught_up(CatchUpOutcome::Deferred));
+            return Ok(CatchUpOutcome::Deferred);
         }
     }
     if let Some(line) = wd.follow_command()? {
@@ -259,31 +260,29 @@ fn apply_catch_up(
         };
         return match wd.follow_by(store, &line, run)? {
             FollowOutcome::CaughtUp => Ok(CatchUpOutcome::CaughtUp),
-            FollowOutcome::Blocked => Ok(or_caught_up(CatchUpOutcome::Blocked {
+            FollowOutcome::Blocked => Ok(CatchUpOutcome::Blocked {
                 why: wd.state.catch_up_error.message().map(str::to_string),
                 dirty: false,
                 failed: true,
-            })),
-            FollowOutcome::Deferred | FollowOutcome::Aborted => {
-                Ok(or_caught_up(CatchUpOutcome::Busy))
-            }
+            }),
+            FollowOutcome::Deferred | FollowOutcome::Aborted => Ok(CatchUpOutcome::Busy),
         };
     }
     match wd.apply(&tree, &merged) {
         Err(e) if e.code == "changed" && e.data["ignored"].is_array() => {
-            return Ok(or_caught_up(CatchUpOutcome::Blocked {
+            return Ok(CatchUpOutcome::Blocked {
                 why: Some(e.message),
                 dirty: false,
                 failed: true,
-            }));
+            });
         }
-        Err(e) if e.code == "changed" => return Ok(or_caught_up(CatchUpOutcome::Deferred)),
+        Err(e) if e.code == "changed" => return Ok(CatchUpOutcome::Deferred),
         other => other?,
     }
     wd.merging_in(main.clone(), true)?;
     match wd.taken_in(store, &merged, &main, base)? {
         FinalizeOutcome::Done => Ok(CatchUpOutcome::CaughtUp),
-        FinalizeOutcome::Busy => Ok(or_caught_up(CatchUpOutcome::Busy)),
-        FinalizeOutcome::Moved => Ok(or_caught_up(CatchUpOutcome::Deferred)),
+        FinalizeOutcome::Busy => Ok(CatchUpOutcome::Busy),
+        FinalizeOutcome::Moved => Ok(CatchUpOutcome::Deferred),
     }
 }

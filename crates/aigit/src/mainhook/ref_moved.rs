@@ -5,7 +5,7 @@
 //! back from main and left landings behind, and only then says so, in the
 //! terminal of the one who did it. The next aigit command takes main there
 //! as before (`mirror/align.rs`); it says the same when nobody has (`dropped_text`).
-use super::{enabled, find_aigit, find_orig};
+use super::{enabled, find_aigit, find_orig, skip};
 use crate::mirror::branch;
 use aigit_core::dropped;
 use aigit_core::error::Result;
@@ -71,9 +71,7 @@ pub(super) fn run(dir: &Path) -> Value {
     let _ = std::io::stdin().read_to_string(&mut input);
     match look(dir, &input) {
         Ok(found) => found,
-        Err(e) if matches!(e.code, "not_a_repo" | "not_initialized") => {
-            json!({"action": "skip", "reason": e.code})
-        }
+        Err(e) if matches!(e.code, "not_a_repo" | "not_initialized") => skip(e.code),
         Err(e) => {
             eprintln!(
                 "aigit: 主检出钩子（reference-transaction）没能看分支移动之后有没有落地被丢下：{}",
@@ -91,7 +89,7 @@ fn zero(id: &str) -> bool {
 fn look(dir: &Path, input: &str) -> Result<Value> {
     let store = Store::discover(dir)?;
     if !enabled(&store.git) {
-        return Ok(json!({"action": "skip", "reason": "disabled"}));
+        return Ok(skip("disabled"));
     }
     let main_ref = branch::branch_ref(&store);
     let moved = input.lines().find_map(|line| {
@@ -100,10 +98,10 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
         (name == main_ref && !zero(old) && !zero(new)).then(|| (old.to_string(), new.to_string()))
     });
     let Some((old, new)) = moved else {
-        return Ok(json!({"action": "skip", "reason": "other_ref"}));
+        return Ok(skip("other_ref"));
     };
     let Some(main) = store.git.ref_commit(MAIN)? else {
-        return Ok(json!({"action": "skip", "reason": "no_main"}));
+        return Ok(skip("no_main"));
     };
     if new == main {
         let _ = store.delete_metas(&[TOLD_HOOK]);
@@ -111,11 +109,11 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
     // Main follows the branch back only when the branch had all of main
     // (`mirror/align.rs`); and only a move that leaves something behind drops anything.
     if !store.git.is_ancestor(&main, &old)? || store.git.is_ancestor(&old, &new)? {
-        return Ok(json!({"action": "skip", "reason": "not_back"}));
+        return Ok(skip("not_back"));
     }
     let (lost, files) = dropped::lost_between(&store, &new, &main)?;
     if lost.is_empty() {
-        return Ok(json!({"action": "skip", "reason": "nothing_dropped"}));
+        return Ok(skip("nothing_dropped"));
     }
     let carriers = dropped::carrier_count(&store, &lost, &new)?;
     eprintln!("{}", words(lost.len(), &files, carriers, &old, &new));

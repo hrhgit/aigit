@@ -2,6 +2,7 @@
 //! (`queue cancel`, `queue retry`, `queue wait`) and for the alarms `aigit
 //! status` lists.
 use crate::text::{entry_line, s, short};
+use crate::workdir::items;
 use aigit_core::error::Error;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -259,10 +260,6 @@ impl Whose {
 /// A path written the one way, so two ways of writing it compare equal.
 fn same_form(dir: &str) -> PathBuf {
     std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir))
-}
-
-fn items(v: &Value) -> impl Iterator<Item = &Value> {
-    v.as_array().into_iter().flatten()
 }
 
 #[cfg(test)]

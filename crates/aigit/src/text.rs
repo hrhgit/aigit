@@ -389,14 +389,20 @@ fn work_events_lines(r: &Value) -> Vec<String> {
     lines
 }
 
-fn bare_center_text(r: &Value) -> String {
-    let mut lines = vec![format!("主干 {}（裸仓库中心）", short(&r["main"]))];
+fn split_mirror_for_alarms(r: &Value) -> (bool, Option<String>, Option<String>) {
     let has_alarm_section = r["queue_alarms"].is_array() || r["plugins"].is_array();
     let mirror_msg = mirror_line(&r["mirror"]);
-    let mirror_as_alarm = has_alarm_section && r["mirror"]["alarm"] == true;
-    if !mirror_as_alarm {
-        lines.extend(mirror_msg.clone());
+    if has_alarm_section && r["mirror"]["alarm"] == true {
+        (true, None, mirror_msg)
+    } else {
+        (has_alarm_section, mirror_msg, None)
     }
+}
+
+fn bare_center_text(r: &Value) -> String {
+    let mut lines = vec![format!("主干 {}（裸仓库中心）", short(&r["main"]))];
+    let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
+    lines.extend(inline_mirror);
     lines.extend(main_note_lines(&r["main_note"]));
     let entries: Vec<String> = items(&r["queue"]).map(entry_line).collect();
     if entries.is_empty() {
@@ -406,7 +412,6 @@ fn bare_center_text(r: &Value) -> String {
         lines.extend(entries.into_iter().map(|l| format!("  {l}")));
     }
     if has_alarm_section {
-        let mirror_alarm = mirror_as_alarm.then_some(mirror_msg).flatten();
         lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
     }
     lines.join("\n")
@@ -438,12 +443,8 @@ pub(crate) fn work_text(r: &Value) -> String {
             lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
         }
     }
-    let has_alarm_section = r["queue_alarms"].is_array() || r["plugins"].is_array();
-    let mirror_msg = mirror_line(&r["mirror"]);
-    let mirror_as_alarm = has_alarm_section && r["mirror"]["alarm"] == true;
-    if !mirror_as_alarm {
-        lines.extend(mirror_msg.clone());
-    }
+    let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
+    lines.extend(inline_mirror);
     lines.extend(carried_line(&r["carried"]));
     if let Some(why) = r["main_hook"]["why"].as_str() {
         lines.push(format!(
@@ -478,7 +479,6 @@ pub(crate) fn work_text(r: &Value) -> String {
     }
     lines.extend(work_events_lines(r));
     if has_alarm_section {
-        let mirror_alarm = mirror_as_alarm.then_some(mirror_msg).flatten();
         lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
     }
     lines.join("\n")
@@ -490,18 +490,14 @@ pub(crate) fn land_text(v: &Value) -> String {
     }
     let e = &v["entry"];
     match s(&e["state"]) {
-        "landed" if v["work"].is_null() => {
-            let why = s(&v["work_error"]["message"]);
-            let mut text = format!("已落地。但这个目录还没跟上主干：{why}\n处理后运行 aigit sync");
-            if let Some(line) = mirror_line(&v["mirror"]) {
-                text.push('\n');
-                text.push_str(&line);
-            }
-            text
-        }
         "landed" => {
-            let main = short(&v["work"]["main"]);
-            let mut text = format!("已落地，主干现在是 {main}。\n{}", work_text(&v["work"]));
+            let mut text = if v["work"].is_null() {
+                let why = s(&v["work_error"]["message"]);
+                format!("已落地。但这个目录还没跟上主干：{why}\n处理后运行 aigit sync")
+            } else {
+                let main = short(&v["work"]["main"]);
+                format!("已落地，主干现在是 {main}。\n{}", work_text(&v["work"]))
+            };
             if let Some(line) = mirror_line(&v["mirror"]) {
                 text.push('\n');
                 text.push_str(&line);

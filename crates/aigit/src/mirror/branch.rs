@@ -185,6 +185,41 @@ fn head_matches(wd: &WorkDir, branch: &str, commit: &str) -> Result<bool> {
     Ok(h == commit && b.as_deref() == Some(branch))
 }
 
+fn finish_update(
+    store: &Store,
+    req: &Advance<'_>,
+    res: RefUpdate,
+    seen: Option<&str>,
+    on_main_line: bool,
+) -> AdvanceOutcome {
+    if on_main_line {
+        finish_seen(store, seen, req.to, req.sync_seen);
+    }
+    if res == RefUpdate::Moved {
+        AdvanceOutcome::Advanced
+    } else {
+        AdvanceOutcome::AlreadyThere
+    }
+}
+
+fn check_live(wd: &WorkDir) -> Option<AdvanceOutcome> {
+    if matches!(
+        worktree::locate_at(&wd.git, &wd.root, &wd.gitdir),
+        Location::Live { .. }
+    ) {
+        return None;
+    }
+    Some(AdvanceOutcome::Busy {
+        detail: format!("工作目录 {} 暂时不可用", wd.root.display()),
+    })
+}
+
+fn moved_now(store: &Store, req: &Advance<'_>) -> Result<AdvanceOutcome> {
+    Ok(AdvanceOutcome::Moved {
+        now: store.git.ref_commit(req.branch)?,
+    })
+}
+
 fn advance_ref_only(
     store: &Store,
     req: &Advance<'_>,
@@ -213,21 +248,12 @@ fn advance_ref_only(
             return Ok(AdvanceOutcome::Blocked { why, dirty: false });
         }
     }
-    match store
+    let res = store
         .git
-        .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?
-    {
-        RefUpdate::Moved => {
-            if on_main_line {
-                finish_seen(store, seen, req.to, req.sync_seen);
-            }
-            Ok(AdvanceOutcome::Advanced)
-        }
-        RefUpdate::AlreadyThere => {
-            if on_main_line {
-                finish_seen(store, seen, req.to, req.sync_seen);
-            }
-            Ok(AdvanceOutcome::AlreadyThere)
+        .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?;
+    match res {
+        RefUpdate::Moved | RefUpdate::AlreadyThere => {
+            Ok(finish_update(store, req, res, seen, on_main_line))
         }
         RefUpdate::Raced { now } => Ok(AdvanceOutcome::Moved { now }),
         RefUpdate::LockBusy { detail } => Ok(AdvanceOutcome::Busy { detail }),
@@ -239,13 +265,8 @@ fn check_worktree_ready(
     req: &Advance<'_>,
     wd: &WorkDir,
 ) -> Result<Option<AdvanceOutcome>> {
-    if !matches!(
-        worktree::locate_at(&wd.git, &wd.root, &wd.gitdir),
-        Location::Live { .. }
-    ) {
-        return Ok(Some(AdvanceOutcome::Busy {
-            detail: format!("工作目录 {} 暂时不可用", wd.root.display()),
-        }));
+    if let Some(busy) = check_live(wd) {
+        return Ok(Some(busy));
     }
     if req.who == Who::Follow
         && let Some(why) = wd.midway(false)
@@ -274,9 +295,7 @@ fn check_worktree_ready(
         test_pause("follow_checked_out");
     }
     if !head_matches(wd, req.branch, req.from)? {
-        return Ok(Some(AdvanceOutcome::Moved {
-            now: store.git.ref_commit(req.branch)?,
-        }));
+        return Ok(Some(moved_now(store, req)?));
     }
     Ok(None)
 }
@@ -333,9 +352,7 @@ fn apply_worktree_tree(
         if store.git.ref_commit(req.branch)?.as_deref() != Some(req.from)
             || !head_matches(wd, req.branch, req.from)?
         {
-            return Ok(Some(AdvanceOutcome::Moved {
-                now: store.git.ref_commit(req.branch)?,
-            }));
+            return Ok(Some(moved_now(store, req)?));
         }
         let detail = out.stderr.trim();
         let why = format!(
@@ -421,9 +438,7 @@ fn advance_worktree(
             }
             let _ = rollback();
         }
-        return Ok(AdvanceOutcome::Moved {
-            now: store.git.ref_commit(req.branch)?,
-        });
+        return moved_now(store, req);
     }
     let res = store
         .git
@@ -433,14 +448,7 @@ fn advance_worktree(
             if use_journal && updated_tree {
                 journal::clear(store);
             }
-            if on_main_line {
-                finish_seen(store, seen, req.to, req.sync_seen);
-            }
-            Ok(if res == RefUpdate::Moved {
-                AdvanceOutcome::Advanced
-            } else {
-                AdvanceOutcome::AlreadyThere
-            })
+            Ok(finish_update(store, req, res, seen, on_main_line))
         }
         RefUpdate::Raced { now } => {
             if updated_tree {
@@ -472,18 +480,11 @@ fn advance_index_only(
     seen: Option<&str>,
     on_main_line: bool,
 ) -> Result<AdvanceOutcome> {
-    if !matches!(
-        worktree::locate_at(&wd.git, &wd.root, &wd.gitdir),
-        Location::Live { .. }
-    ) {
-        return Ok(AdvanceOutcome::Busy {
-            detail: format!("工作目录 {} 暂时不可用", wd.root.display()),
-        });
+    if let Some(busy) = check_live(wd) {
+        return Ok(busy);
     }
     if !head_matches(wd, req.branch, req.from)? {
-        return Ok(AdvanceOutcome::Moved {
-            now: store.git.ref_commit(req.branch)?,
-        });
+        return moved_now(store, req);
     }
     let from_tree = store.git.tree_of(req.from)?;
     let to_tree = store.git.tree_of(req.to)?;
@@ -502,44 +503,23 @@ fn advance_index_only(
         {
             let _ = wd.reset_index(&from_tree);
         }
-        return Ok(AdvanceOutcome::Moved {
-            now: store.git.ref_commit(req.branch)?,
-        });
+        return moved_now(store, req);
     }
     let res = store
         .git
         .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?;
     match res {
         RefUpdate::Moved | RefUpdate::AlreadyThere => {
-            if on_main_line {
-                finish_seen(store, seen, req.to, req.sync_seen);
-            }
-            Ok(if res == RefUpdate::Moved {
-                AdvanceOutcome::Advanced
-            } else {
-                AdvanceOutcome::AlreadyThere
-            })
+            Ok(finish_update(store, req, res, seen, on_main_line))
         }
         RefUpdate::Raced { now } => {
-            restore_index_if_at(wd, req.from, &from_tree, changed_index);
+            wd.restore_index_if_at(req.from, &from_tree, changed_index);
             Ok(AdvanceOutcome::Moved { now })
         }
         RefUpdate::LockBusy { detail } => {
-            restore_index_if_at(wd, req.from, &from_tree, changed_index);
+            wd.restore_index_if_at(req.from, &from_tree, changed_index);
             Ok(AdvanceOutcome::Busy { detail })
         }
-    }
-}
-
-fn restore_index_if_at(wd: &WorkDir, commit: &str, tree: &str, changed: bool) {
-    if changed
-        && wd
-            .git
-            .head_position(&wd.gitdir)
-            .ok()
-            .is_some_and(|(h, _)| h == commit)
-    {
-        let _ = wd.reset_index(tree);
     }
 }
 
@@ -553,9 +533,7 @@ fn record_blocked_locked(
     main_now: Option<&str>,
 ) -> Result<AdvanceOutcome> {
     if main_now != Some(req.to) || !head_matches(wd, req.branch, req.from)? {
-        return Ok(AdvanceOutcome::Moved {
-            now: store.git.ref_commit(req.branch)?,
-        });
+        return moved_now(store, req);
     }
     set_note(
         store,

@@ -21,8 +21,17 @@ pub fn parse(input: &str) -> Result<Value> {
 
 /// Whether `req` is a non-fast-forward `advance` (`rewind: true`), which skips
 /// pre-command `mirror::align` and calls `sync_seen_if_level` afterward.
-pub fn is_rewind_advance(req: &Value) -> bool {
+fn is_rewind_advance(req: &Value) -> bool {
     req["op"] == "advance" && req["rewind"] == true
+}
+
+/// Prepare `session` for `req`, skipping `mirror::align` on `advance` with `rewind: true`.
+pub fn prepare_for<'a>(session: &'a mut CenterSession, req: &Value) -> Result<&'a Store> {
+    if is_rewind_advance(req) {
+        session.prepare_without_align()
+    } else {
+        session.prepare()
+    }
 }
 
 /// The answer to `req`, as `aigit request` gives it.
@@ -91,11 +100,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
             continue;
         }
         let said = parse(&line).and_then(|req| {
-            let store = if is_rewind_advance(&req) {
-                session.prepare_without_align()?
-            } else {
-                session.prepare()?
-            };
+            let store = prepare_for(session, &req)?;
             let r = answer(store, &req);
             store.clear_reconcile_cache();
             r

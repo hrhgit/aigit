@@ -86,6 +86,14 @@ pub fn notice(store: &Store) -> Result<Vec<String>> {
     Ok(names)
 }
 
+fn advance_seen(store: &Store, name: &str, from: i64, to: i64) -> Result<()> {
+    if to > from {
+        let key = format!("{SEEN}:{name}");
+        let _ = store.cas_meta(&key, Some(&from.to_string()), &to.to_string())?;
+    }
+    Ok(())
+}
+
 /// Is anyone in `names` owed matching events, and is it time to hand them over?
 /// For plugins with `aigit.<name>.events` subscriptions, scans past unmatched
 /// events once and advances `event_seen:<name>` via CAS so they are not rescanned.
@@ -113,10 +121,7 @@ fn events_due_for(store: &Store, names: &[String], skip: &BTreeSet<String>) -> R
         if !matched.is_empty() {
             return Ok(true);
         }
-        if scanned_to > at {
-            let key = format!("{SEEN}:{name}");
-            let _ = store.cas_meta(&key, Some(&at.to_string()), &scanned_to.to_string())?;
-        }
+        advance_seen(store, name, at, scanned_to)?;
     }
     Ok(false)
 }
@@ -162,10 +167,7 @@ fn next_batch(
     let refs: Vec<&str> = kinds.iter().map(String::as_str).collect();
     let (list, scanned_to) = events::scan_kinds(store, at, BATCH, &refs)?;
     if list.is_empty() {
-        if scanned_to > at {
-            let key = format!("{SEEN}:{name}");
-            let _ = store.cas_meta(&key, Some(&at.to_string()), &scanned_to.to_string())?;
-        }
+        advance_seen(store, name, at, scanned_to)?;
         return Ok(None);
     }
     Ok(Some((list, scanned_to)))

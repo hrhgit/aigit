@@ -160,15 +160,14 @@ pub fn hold(start: &Path, ask: &Ask) -> Result<Value> {
     let listing = ask.list || (ask.key.is_none() && !ask.release && ask.secs.is_none());
     let key = if listing {
         None
-    } else if ask.release {
-        let Some(k) = ask.key else {
-            return err("usage", "放开占位要写清键名：aigit hold --release <键>");
-        };
-        hook::check_plain("占位键", k)?;
-        Some(k)
     } else {
         let Some(k) = ask.key else {
-            return err("usage", "占着目录要写清键名：aigit hold <键> [--for 秒]");
+            let msg = if ask.release {
+                "放开占位要写清键名：aigit hold --release <键>"
+            } else {
+                "占着目录要写清键名：aigit hold <键> [--for 秒]"
+            };
+            return err("usage", msg);
         };
         hook::check_plain("占位键", k)?;
         Some(k)

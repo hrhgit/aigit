@@ -111,19 +111,24 @@ fn close_change(store: &Store, change: &str, reason: &str) -> Result<Value> {
     )
 }
 
+/// Release `aigit-work.lock`, ask the center to close `change` (ignoring
+/// `not_found`), and re-acquire the lock.
+fn close_with_pause(store: &Store, wd: &mut WorkDir, change: &str, reason: &str) -> Result<()> {
+    wd.pause("cancel")?;
+    if let Err(e) = close_change(store, change, reason)
+        && e.code != "not_found"
+    {
+        wd.clear_pause();
+        return Err(e);
+    }
+    wd.resume(store)
+}
+
 /// `aigit new`: what is done here from now on is another change.
 pub fn new_change(store: &Store, wd: &mut WorkDir, title: Option<&str>) -> Result<Value> {
     let old = wd.state.change.clone();
     if let Some(change) = &old {
-        wd.pause("cancel")?;
-        let closed = close_change(store, change, "replaced");
-        if let Err(e) = closed
-            && e.code != "not_found"
-        {
-            wd.clear_pause();
-            return Err(e);
-        }
-        wd.resume(store)?;
+        close_with_pause(store, wd, change, "replaced")?;
     }
     if wd.state.change == old {
         wd.forget();
@@ -215,15 +220,7 @@ pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     // Close BEFORE touching worktree files, index, or HEAD (`pre-land(stage:"cancel")`).
     let change = wd.state.change.clone();
     if let Some(id) = &change {
-        wd.pause("cancel")?;
-        let closed = close_change(store, id, "abandoned");
-        if let Err(e) = closed
-            && e.code != "not_found"
-        {
-            wd.clear_pause();
-            return Err(e);
-        }
-        wd.resume(store)?;
+        close_with_pause(store, wd, id, "abandoned")?;
         if wd.state.change != change && wd.state.change.is_some() {
             return err(
                 "busy",

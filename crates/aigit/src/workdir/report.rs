@@ -92,76 +92,51 @@ fn compute_notes(
     mode: ReportMode,
 ) -> ReportNotes {
     let merging = wd.state.merging.is_some();
-    match mode {
-        ReportMode::Status => ReportNotes {
-            caught_up_from: wd.state.caught_up_from.clone(),
-            caught_up_to: wd.state.caught_up_to.clone(),
-            catch_up_error: wd
-                .state
-                .catch_up_error
-                .visible(main, at_main, merging)
-                .map(str::to_string),
+    if mode == ReportMode::Sync {
+        let caught_up_from = wd.state.caught_up_from.take();
+        let caught_up_to = wd.state.caught_up_to.take();
+        let taken_landed = wd.state.last_landed.take();
+        if caught_up_from.is_some()
+            || caught_up_to.is_some()
+            || wd.state.catch_up_error.clear()
+            || taken_landed.is_some()
+        {
+            wd.state_dirty.set(true);
+        }
+        return ReportNotes {
+            caught_up_from,
+            caught_up_to,
+            catch_up_error: None,
             last_landed: if has_change {
                 Value::Null
             } else {
-                json!(wd.state.last_landed)
+                json!(taken_landed)
             },
+        };
+    }
+    if mode == ReportMode::Publish {
+        if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
+            && wd.state.catch_up_error.clear()
+        {
+            wd.state_dirty.set(true);
+        }
+        if has_change && wd.state.last_landed.take().is_some() {
+            wd.state_dirty.set(true);
+        }
+    }
+    ReportNotes {
+        caught_up_from: wd.state.caught_up_from.clone(),
+        caught_up_to: wd.state.caught_up_to.clone(),
+        catch_up_error: wd
+            .state
+            .catch_up_error
+            .visible(main, at_main, merging)
+            .map(str::to_string),
+        last_landed: if has_change {
+            Value::Null
+        } else {
+            json!(wd.state.last_landed)
         },
-        ReportMode::Publish => {
-            if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
-                && wd.state.catch_up_error.clear()
-            {
-                wd.state_dirty.set(true);
-            }
-            let last_landed = if has_change {
-                if wd.state.last_landed.take().is_some() {
-                    wd.state_dirty.set(true);
-                }
-                Value::Null
-            } else {
-                // No-op background `publish` (no edits, no new change) leaves
-                // `last_landed` intact until `sync`/`land` or a new change replaces it.
-                json!(wd.state.last_landed)
-            };
-            ReportNotes {
-                caught_up_from: wd.state.caught_up_from.clone(),
-                caught_up_to: wd.state.caught_up_to.clone(),
-                catch_up_error: wd
-                    .state
-                    .catch_up_error
-                    .visible(main, at_main, merging)
-                    .map(str::to_string),
-                last_landed,
-            }
-        }
-        ReportMode::Sync => {
-            let caught_up_from = wd.state.caught_up_from.take();
-            let caught_up_to = wd.state.caught_up_to.take();
-            if caught_up_from.is_some() || caught_up_to.is_some() {
-                wd.state_dirty.set(true);
-            }
-            if wd.state.catch_up_error.clear() {
-                wd.state_dirty.set(true);
-            }
-            let last_landed = if has_change {
-                if wd.state.last_landed.take().is_some() {
-                    wd.state_dirty.set(true);
-                }
-                Value::Null
-            } else {
-                let taken = wd.state.last_landed.take();
-                if taken.is_some() {
-                    wd.state_dirty.set(true);
-                }
-                json!(taken)
-            };
-            ReportNotes {
-                caught_up_from,
-                caught_up_to,
-                catch_up_error: None,
-                last_landed,
-            }
-        }
     }
 }
 

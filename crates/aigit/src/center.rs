@@ -82,13 +82,7 @@ impl CenterSession {
     /// Record a store created by `aigit init` so `finish()` handles it uniformly.
     pub fn set_initialized(&mut self, store: Store) -> &Store {
         self.db_id = platform::file_identity(&store.dir.join("state.db"));
-        self.on_event_names = match plugin::notice(&store) {
-            Ok(names) => names,
-            Err(e) => {
-                eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
-                Vec::new()
-            }
-        };
+        self.on_event_names = load_on_event_names(&store);
         self.store = Some(store);
         self.store.as_ref().expect("initialized center")
     }
@@ -140,13 +134,7 @@ impl CenterSession {
                     .reload_config()?;
             }
             let store = self.store.as_ref().expect("opened center");
-            self.on_event_names = match plugin::notice(store) {
-                Ok(names) => names,
-                Err(e) => {
-                    eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
-                    Vec::new()
-                }
-            };
+            self.on_event_names = load_on_event_names(store);
             self.config_stamp = Some(cur_cfg);
         }
 
@@ -218,6 +206,16 @@ impl CenterSession {
         self.worktree_stamp = None;
         self.on_event_names.clear();
         self.align_result = mirror::AlignResult::default();
+    }
+}
+
+fn load_on_event_names(store: &Store) -> Vec<String> {
+    match plugin::notice(store) {
+        Ok(names) => names,
+        Err(e) => {
+            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
+            Vec::new()
+        }
     }
 }
 

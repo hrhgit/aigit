@@ -6,7 +6,7 @@
 //! and working tree while keeping uncommitted edits intact, and atomically moves
 //! the branch from the original commit to the new one.
 use super::journal;
-use super::{enabled, find_aigit, find_orig};
+use super::{enabled, find_aigit, find_orig, skip};
 use crate::mirror::branch::{self, Advance, AdvanceOutcome, Checkout, Who};
 use crate::workdir::{self, TryOpen, WorkDir};
 use aigit_core::error::{Result, err};
@@ -196,7 +196,7 @@ fn replay(
     main: &str,
 ) -> Result<Value> {
     let Some(chain) = linear_chain(&store.git, fork, head)? else {
-        return Ok(json!({"action": "skip", "reason": "unreplayable_chain"}));
+        return Ok(skip("unreplayable_chain"));
     };
     let mut onto = main.to_string();
     let mut onto_tree = store.git.tree_of(main)?;
@@ -239,7 +239,7 @@ fn replay(
         AdvanceOutcome::Moved { .. } => {
             let name = &store.main_branch;
             eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
-            Ok(json!({"action": "skip", "reason": "branch_moved"}))
+            Ok(skip("branch_moved"))
         }
         AdvanceOutcome::Busy { detail } => {
             let name = &store.main_branch;
@@ -255,60 +255,60 @@ fn try_run(dir: &Path) -> Result<Value> {
         workdir::worktree::locate_at(&store.git, &root, &gitdir),
         workdir::worktree::Location::Live { .. }
     ) {
-        return Ok(json!({"action": "skip", "reason": "worktree_missing"}));
+        return Ok(skip("worktree_missing"));
     }
     let git = store.git.for_worktree(&root, &gitdir);
     if !enabled(&git) {
-        return Ok(json!({"action": "skip", "reason": "disabled"}));
+        return Ok(skip("disabled"));
     }
     if git.config_bool("commit.gpgsign", false) {
-        return Ok(json!({"action": "skip", "reason": "gpgsign"}));
+        return Ok(skip("gpgsign"));
     }
     if let Some(what) = workdir::git_busy(&gitdir) {
-        return Ok(json!({"action": "skip", "reason": what}));
+        return Ok(skip(what));
     }
     let wanted_branch = branch::branch_ref(&store);
     if let Some((_, on)) = git.head_in(&gitdir)
         && on.as_deref() != Some(wanted_branch.as_str())
     {
-        return Ok(json!({"action": "skip", "reason": "other_branch"}));
+        return Ok(skip("other_branch"));
     }
     // Global lock order: `aigit-work.lock` FIRST, then `branch.lock`.
     // Foreground `aigit hold` only blocks automatic main catch-up, not post-commit (M-05).
     let TryOpen::Free(wd) = WorkDir::try_open_at(&store, root, gitdir)? else {
-        return Ok(json!({"action": "skip", "reason": "workdir_busy"}));
+        return Ok(skip("workdir_busy"));
     };
     let Some(_branch_turn) = branch::branch_lock(&store, false)? else {
-        return Ok(json!({"action": "skip", "reason": "locked"}));
+        return Ok(skip("locked"));
     };
     journal::recover(&store)?;
     if wd.midway(true).is_some() {
-        return Ok(json!({"action": "skip", "reason": "busy"}));
+        return Ok(skip("busy"));
     }
     if wd.branch()?.as_deref() != Some(wanted_branch.as_str()) {
-        return Ok(json!({"action": "skip", "reason": "other_branch"}));
+        return Ok(skip("other_branch"));
     }
     let head = wd.head()?;
     let branch_tip = match store.git.ref_commit(&wanted_branch) {
         Ok(Some(tip)) => tip,
-        Ok(None) => return Ok(json!({"action": "skip", "reason": "no_branch"})),
-        Err(e) if e.code == "bad_ref" => return Ok(json!({"action": "skip", "reason": "bad_ref"})),
+        Ok(None) => return Ok(skip("no_branch")),
+        Err(e) if e.code == "bad_ref" => return Ok(skip("bad_ref")),
         Err(e) => return Err(e),
     };
     if branch_tip != head {
-        return Ok(json!({"action": "skip", "reason": "moved"}));
+        return Ok(skip("moved"));
     }
     let seen = store.meta(&branch::seen_key(&store))?;
     let Some(main) = store.git.ref_commit(MAIN)? else {
-        return Ok(json!({"action": "skip", "reason": "no_main"}));
+        return Ok(skip("no_main"));
     };
     let info = store.git.commit_info(&head)?;
     if info.parents.len() != 1 {
-        return Ok(json!({"action": "skip", "reason": "not_single_parent"}));
+        return Ok(skip("not_single_parent"));
     }
     let parent = &info.parents[0];
     let Some(fork) = rebase_fork(&store, parent, &head, &main, seen.as_deref())? else {
-        return Ok(json!({"action": "skip", "reason": "up_to_date"}));
+        return Ok(skip("up_to_date"));
     };
     replay(&store, &wd, &wanted_branch, &head, &fork, &main)
 }
@@ -319,7 +319,7 @@ pub(super) fn run(dir: &Path) -> Value {
     match try_run(dir) {
         Ok(val) => val,
         Err(e) if matches!(e.code, "not_a_repo" | "not_initialized" | "not_a_workdir") => {
-            json!({"action": "skip", "reason": e.code})
+            skip(e.code)
         }
         Err(e) => {
             eprintln!(

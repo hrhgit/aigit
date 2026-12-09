@@ -97,17 +97,24 @@ fn resolve_dir_parts(
     Some((cur, missing))
 }
 
+fn clean_components(path: &Path) -> Vec<Component<'_>> {
+    path.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .collect()
+}
+
+fn join_missing(base: PathBuf, missing: Vec<OsString>) -> PathBuf {
+    missing.into_iter().fold(base, |p, part| p.join(part))
+}
+
 /// Resolve parent directory segments strictly, keeping the final normal name
 /// as written (so trailing symlinks and removed files stay intact).
 fn real_path(path: &Path, fold: bool, forbid: &GitBoundary) -> Option<PathBuf> {
-    let comps: Vec<Component<'_>> = path
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
+    let comps = clean_components(path);
     let last = comps.last()?;
     let Component::Normal(name) = last else {
         let (cur, missing) = resolve_dir_parts(&comps, forbid)?;
-        return Some(missing.into_iter().fold(cur, |p, part| p.join(part)));
+        return Some(join_missing(cur, missing));
     };
     let parent_comps = &comps[..comps.len() - 1];
     let (canon_parent, missing) = resolve_dir_parts(parent_comps, forbid)?;
@@ -116,10 +123,7 @@ fn real_path(path: &Path, fold: bool, forbid: &GitBoundary) -> Option<PathBuf> {
             kept(&canon_parent.join(name), fold).unwrap_or_else(|| name.to_os_string());
         Some(canon_parent.join(final_name))
     } else {
-        let dir = missing
-            .into_iter()
-            .fold(canon_parent, |p, part| p.join(part));
-        Some(dir.join(name))
+        Some(join_missing(canon_parent, missing).join(name))
     }
 }
 
@@ -156,15 +160,12 @@ fn explicit_dir(path: &Path) -> bool {
 /// Resolve every component as a directory (following a trailing symlink too,
 /// rejecting dangling symlinks, non-directories, and `.git`).
 fn resolve_dir_path(path: &Path, forbid: &GitBoundary) -> Option<PathBuf> {
-    let comps: Vec<Component<'_>> = path
-        .components()
-        .filter(|c| !matches!(c, Component::CurDir))
-        .collect();
+    let comps = clean_components(path);
     if comps.is_empty() {
         return None;
     }
     let (cur, missing) = resolve_dir_parts(&comps, forbid)?;
-    Some(missing.into_iter().fold(cur, |p, part| p.join(part)))
+    Some(join_missing(cur, missing))
 }
 
 /// Resolve a caller-named path relative to the canonical top of the worktree.

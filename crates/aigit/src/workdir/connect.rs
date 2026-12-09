@@ -76,30 +76,24 @@ fn connect_existing(store: &Store, wt: Worktree) -> Result<(Value, String)> {
     let branch = branch_full
         .as_deref()
         .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
-    if wd.is_enlisted() {
-        let value = json!({
-            "path": target,
-            "branch": branch,
-            "base": head,
-            "existing": true,
-            "already_connected": true,
-        });
-        let text = format!("工作目录 {target} 已接上");
-        return Ok((value, text));
-    }
-    wd.enlist()?;
-    store.record_dir_connected(&target, branch.as_deref())?;
+    let already_connected = wd.is_enlisted();
+    let text = if already_connected {
+        format!("工作目录 {target} 已接上")
+    } else {
+        wd.enlist()?;
+        store.record_dir_connected(&target, branch.as_deref())?;
+        match &branch {
+            Some(b) => format!("已接上已有工作目录 {target}（分支 {b}）"),
+            None => format!("已接上已有工作目录 {target}"),
+        }
+    };
     let value = json!({
         "path": target,
         "branch": branch,
         "base": head,
         "existing": true,
-        "already_connected": false,
+        "already_connected": already_connected,
     });
-    let text = match &branch {
-        Some(b) => format!("已接上已有工作目录 {target}（分支 {b}）"),
-        None => format!("已接上已有工作目录 {target}"),
-    };
     Ok((value, text))
 }
 

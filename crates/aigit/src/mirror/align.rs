@@ -9,13 +9,11 @@ use super::intake::take_in;
 use super::state::{
     Note, branch_at, branch_ref, follows, forget_note, note_for, remember, seen_key, set_note,
 };
-use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome};
+use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome, change_worked_on};
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
-use crate::workdir::{TryOpen, WorkDir, after_main_checkout_ff, ask};
+use crate::workdir::{TryOpen, WorkDir, after_main_checkout_ff};
 use aigit_core::error::Result;
-use aigit_core::queue;
 use aigit_core::store::{MAIN, Store};
-use serde_json::json;
 use std::path::PathBuf;
 
 pub(crate) use super::intake::ensure_intake_synced;
@@ -27,20 +25,6 @@ pub(crate) use super::intake::ensure_intake_synced;
 pub struct AlignResult {
     pub caught_up: Option<PathBuf>,
     pub failed: Option<PathBuf>,
-}
-
-fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
-    let Some(change) = wd.state.change.as_deref() else {
-        return Ok(false);
-    };
-    let st = match ask(store, json!({"op": "status", "change": change})) {
-        Ok(st) => st,
-        Err(e) if e.code == "not_found" => return Ok(false),
-        Err(e) => return Err(e),
-    };
-    Ok(queue::is_worked_on(
-        st["queue"]["state"].as_str().unwrap_or(""),
-    ))
 }
 
 /// Target `(branch_ref, main_sha, branch_sha)` for one follow attempt.

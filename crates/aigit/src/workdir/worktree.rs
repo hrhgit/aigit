@@ -130,6 +130,33 @@ pub(crate) fn warn_unreachable_once(key: &Path, why: &str) {
     }
 }
 
+fn join_relative(base: &Path, raw: &Path) -> PathBuf {
+    if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        base.join(raw)
+    }
+}
+
+fn resolve_gitdir(common: &Path, git_dir: &str) -> PathBuf {
+    if git_dir == "." {
+        common.to_path_buf()
+    } else {
+        common.join(git_dir)
+    }
+}
+
+fn check_gitdir(gitdir: &Path) -> Option<Location> {
+    match fs::metadata(gitdir) {
+        Ok(m) if m.is_dir() => None,
+        Ok(_) => Some(Location::Gone),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(Location::Gone),
+        Err(e) => Some(Location::Unreachable {
+            why: format!("无法访问 {}：{e}", gitdir.display()),
+        }),
+    }
+}
+
 /// Resolve the worktree root for `git_dir` (relative to `store.git.common`),
 /// following git's rules for bare repositories, `core.worktree`, and relative
 /// `<gitdir>/gitdir` pointers.
@@ -139,13 +166,10 @@ pub(crate) fn derive_root(store: &Store, git_dir: &str) -> Result<Option<PathBuf
             return Ok(None);
         }
         if let Some(wt) = store.git.config("core.worktree")? {
-            let raw = Path::new(wt.trim());
-            let path = if raw.is_absolute() {
-                raw.to_path_buf()
-            } else {
-                store.git.common.join(raw)
-            };
-            return Ok(Some(clean_path(&path)));
+            return Ok(Some(clean_path(&join_relative(
+                &store.git.common,
+                Path::new(wt.trim()),
+            ))));
         }
         return Ok((store.git.common.file_name() == Some(OsStr::new(".git")))
             .then(|| store.git.common.parent().map(clean_path))
@@ -157,12 +181,7 @@ pub(crate) fn derive_root(store: &Store, git_dir: &str) -> Result<Option<PathBuf
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::from(e)),
     };
-    let raw = Path::new(pointer.trim());
-    let dot_git = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        gitdir.join(raw)
-    };
+    let dot_git = join_relative(&gitdir, Path::new(pointer.trim()));
     Ok(clean_path(&dot_git).parent().map(Path::to_path_buf))
 }
 
@@ -177,20 +196,9 @@ pub(crate) fn derive_root_string(store: &Store, git_dir: &str) -> Option<String>
 /// Locate a worktree by its `git_dir` (relative to `store.git.common`) and
 /// optional `aigit-dir-id`.
 pub(crate) fn locate_gitdir(store: &Store, git_dir: &str, id: Option<&str>) -> Location {
-    let gitdir = if git_dir == "." {
-        store.git.common.clone()
-    } else {
-        store.git.common.join(git_dir)
-    };
-    match fs::metadata(&gitdir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Location::Gone,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Location::Gone,
-        Err(e) => {
-            return Location::Unreachable {
-                why: format!("无法访问 {}：{e}", gitdir.display()),
-            };
-        }
+    let gitdir = resolve_gitdir(&store.git.common, git_dir);
+    if let Some(early) = check_gitdir(&gitdir) {
+        return early;
     }
     if let Some(expected_id) = id {
         match fs::read_to_string(gitdir.join(DIR_ID)) {
@@ -229,15 +237,8 @@ pub(crate) fn locate_gitdir(store: &Store, git_dir: &str, id: Option<&str>) -> L
 /// Locate an already-known `(root, gitdir)` pair (used by `ensure_worktree`,
 /// `apply`, `follow_by`, `post_commit`, and `snapshot::base`).
 pub(crate) fn locate_at(git: &Git, root: &Path, gitdir: &Path) -> Location {
-    match fs::metadata(gitdir) {
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Location::Gone,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Location::Gone,
-        Err(e) => {
-            return Location::Unreachable {
-                why: format!("无法访问 {}：{e}", gitdir.display()),
-            };
-        }
+    if let Some(early) = check_gitdir(gitdir) {
+        return early;
     }
     let is_main = same_dir(gitdir, &git.common);
     let locked = !is_main && gitdir.join("locked").exists();
@@ -281,11 +282,7 @@ pub(crate) fn locate_from_root(store: &Store, root: &Path) -> Result<(PathBuf, P
 pub(crate) fn list(store: &Store) -> Result<Vec<Worktree>> {
     let mut live = vec![];
     for git_dir in registered_git_dirs(store) {
-        let gitdir = if git_dir == "." {
-            store.git.common.clone()
-        } else {
-            store.git.common.join(&git_dir)
-        };
+        let gitdir = resolve_gitdir(&store.git.common, &git_dir);
         match locate_gitdir(store, &git_dir, None) {
             Location::Live { root } => {
                 let branch = branch_of(store, &gitdir);
@@ -306,11 +303,7 @@ pub(crate) fn list(store: &Store) -> Result<Vec<Worktree>> {
 /// in any registered worktree (live or unreachable).
 pub(crate) fn checked_out(store: &Store, branch_ref: &str) -> Result<CheckedOut> {
     for git_dir in registered_git_dirs(store) {
-        let gitdir = if git_dir == "." {
-            store.git.common.clone()
-        } else {
-            store.git.common.join(&git_dir)
-        };
+        let gitdir = resolve_gitdir(&store.git.common, &git_dir);
         let branch = branch_of(store, &gitdir);
         if branch.as_deref() != Some(branch_ref) {
             continue;
@@ -417,12 +410,7 @@ fn parse_dot_git_pointer(root: &Path, text: &str) -> Option<PathBuf> {
     if raw.is_empty() {
         return None;
     }
-    let path = Path::new(raw);
-    Some(if path.is_absolute() {
-        clean_path(path)
-    } else {
-        clean_path(&root.join(path))
-    })
+    Some(clean_path(&join_relative(root, Path::new(raw))))
 }
 
 fn read_head_symref(gitdir: &Path) -> Option<String> {

@@ -530,11 +530,7 @@ impl WorkDir {
             return Ok(None);
         };
         let head_tree = if items.iter().any(|i| matches!(i.disk, DiskKind::Dir)) {
-            match self.head() {
-                Ok(h) => Some(self.git.tree_of(&h)?),
-                Err(e) if e.code == "no_head" => None,
-                Err(e) => return Err(e),
-            }
+            self.head_opt()?.map(|h| self.git.tree_of(&h)).transpose()?
         } else {
             None
         };

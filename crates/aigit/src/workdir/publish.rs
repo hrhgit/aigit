@@ -261,15 +261,13 @@ pub fn publish_only(
     release_holds: &[String],
     current_dir: &Path,
 ) -> Result<Value> {
+    const STALE_FOLLOW: &str = "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布";
     for key in release_holds {
         aigit_core::hook::check_plain("占位键", key)?;
     }
     wd.check_idle()?;
     if wd.settle_follow(store, Who::User)? == FollowOutcome::Aborted {
-        return err(
-            "stale_follow",
-            "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布",
-        );
+        return err("stale_follow", STALE_FOLLOW);
     }
     wd.check_resolved()?;
     let main = store.reconcile_for_write()?;
@@ -293,10 +291,7 @@ pub fn publish_only(
         let was_auto = wd.state.merging.as_ref().is_some_and(|m| m.auto);
         let outcome = wd.finalize(store, &tree, Who::User)?;
         if was_auto && outcome == super::finalize::FinalizeOutcome::Moved {
-            return err(
-                "stale_follow",
-                "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布",
-            );
+            return err("stale_follow", STALE_FOLLOW);
         }
         (wd.base_against(store, &main)?, wd.head()?)
     } else {

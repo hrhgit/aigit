@@ -76,7 +76,7 @@ impl WorkDir {
         res
     }
 
-    fn restore_index_if_at(&self, commit: &str, tree: &str, changed: bool) {
+    pub(crate) fn restore_index_if_at(&self, commit: &str, tree: &str, changed: bool) {
         if changed
             && self
                 .git

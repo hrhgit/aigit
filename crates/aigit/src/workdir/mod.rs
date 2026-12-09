@@ -236,7 +236,10 @@ impl WorkDir {
 
     /// Locate a work directory without opening the center (`Store`).
     pub(crate) fn find_at(git: &Git, start: &Path) -> Result<(PathBuf, PathBuf)> {
-        let Some(found) = git.discover_repo()? else {
+        let Some((top, gitdir)) = git
+            .discover_repo()?
+            .and_then(|found| found.top.map(|top| (top, found.gitdir)))
+        else {
             return err(
                 "not_a_workdir",
                 format!(
@@ -245,16 +248,7 @@ impl WorkDir {
                 ),
             );
         };
-        let Some(top) = found.top else {
-            return err(
-                "not_a_workdir",
-                format!(
-                    "{} 不是工作目录（要在仓库的某个检出里运行）",
-                    start.display()
-                ),
-            );
-        };
-        Ok((usable_dir(&top)?, usable_dir(&found.gitdir)?))
+        Ok((usable_dir(&top)?, usable_dir(&gitdir)?))
     }
 
     fn with_lock(
@@ -428,11 +422,12 @@ impl WorkDir {
     /// When `include_own_pending` is `false`, aigit's own `following`/`merging`
     /// records (which can still be settled automatically) are excluded.
     pub fn midway(&self, include_own_pending: bool) -> Option<String> {
+        const MERGING: &str = "并入主干做到一半，在那里运行 aigit sync 把它做完";
         if let Some(what) = git_busy(&self.gitdir) {
             return Some(format!(" git 的 {what} 还没做完"));
         }
         if !self.state.unresolved.is_empty() {
-            return Some("并入主干做到一半，在那里运行 aigit sync 把它做完".to_string());
+            return Some(MERGING.to_string());
         }
         if include_own_pending {
             if self.state.following.is_some() {
@@ -442,7 +437,7 @@ impl WorkDir {
                 );
             }
             if self.state.merging.is_some() {
-                return Some("并入主干做到一半，在那里运行 aigit sync 把它做完".to_string());
+                return Some(MERGING.to_string());
             }
         }
         None
