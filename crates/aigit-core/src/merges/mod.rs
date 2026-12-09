@@ -22,6 +22,8 @@ const RULES: &str = "merge_rules";
 /// A remembered merge is used again after this long: its time is renewed,
 /// so what is used stays, and what is not goes first (`trim_caches`).
 const TOUCH_AFTER: i64 = 3600;
+/// Merges worked out are written this many at a time (`merge_batched`).
+const WRITE_EVERY: usize = 1024;
 
 /// Merges worked out during one conflict refresh, written in one SQLite
 /// write transaction at the end of each round instead of one write each.
@@ -47,8 +49,7 @@ impl MergeBatch {
     /// Rows of rules that are no longer the ones in effect are not written.
     pub(crate) fn flush(&mut self, db: &Connection) -> Result<()> {
         let ts = now();
-        self.written += self.pending.len();
-        for (key, ask, merged) in self.pending.drain(..) {
+        for (key, ask, merged) in &self.pending {
             db.prepare_cached(INSERT)?.execute(params![
                 key,
                 ask.base,
@@ -59,10 +60,14 @@ impl MergeBatch {
                 ts
             ])?;
         }
-        for (key, ask) in self.touched.drain(..) {
+        for (key, ask) in &self.touched {
             db.prepare_cached(TOUCH)?
                 .execute(params![key, ask.base, ask.ours, ask.theirs, ts])?;
         }
+        // Kept until written: a write that fails is tried again later.
+        self.written += self.pending.len();
+        self.pending.clear();
+        self.touched.clear();
         Ok(())
     }
 
@@ -175,6 +180,29 @@ impl Store {
     /// Many merges at once, for a conflict refresh: what is remembered is
     /// used, the rest is asked of git together (`Git::merge_many`) and kept
     /// in `batch` for its write.
+    /// Writes a share of merges just worked out (`merge_batched`). It is
+    /// only a head start for others: on failure they stay pending and are
+    /// written with the rest.
+    fn remember_share(
+        &self,
+        share: &[MergeAsk],
+        answers: &[Result<Merge>],
+        key: &str,
+        batch: &mut MergeBatch,
+    ) {
+        for (ask, answer) in share.iter().zip(answers) {
+            if let Ok(merged) = answer {
+                let k = (key.to_string(), ask.clone());
+                if batch.seen.insert(k, merged.clone()).is_none() {
+                    batch
+                        .pending
+                        .push((key.to_string(), ask.clone(), merged.clone()));
+                }
+            }
+        }
+        let _ = self.write(|db| batch.flush(db));
+    }
+
     pub(crate) fn merge_batched(
         &self,
         asks: &[MergeAsk],
@@ -228,13 +256,26 @@ impl Store {
             }
         }
         let wanted: Vec<MergeAsk> = missing.iter().map(|&i| asks[i].clone()).collect();
-        let answers = self.git.merge_many(&wanted);
+        // A share at a time, each written as soon as it is known: whoever
+        // stops waiting for this refresh (`refresh.lock`) finds it.
+        let mut answers = Vec::with_capacity(wanted.len());
+        for share in wanted.chunks(WRITE_EVERY) {
+            answers.extend(self.git.merge_many(share));
+            if share.len() < wanted.len() && policy.clear {
+                self.remember_share(
+                    share,
+                    &answers[answers.len() - share.len()..],
+                    &policy.key,
+                    batch,
+                );
+            }
+        }
         test_pause("merge3_after_git");
         for (ask, answer) in wanted.into_iter().zip(answers) {
             if let Ok(merged) = &answer {
                 let k = (policy.key.clone(), ask.clone());
-                batch.seen.insert(k, merged.clone());
-                if policy.clear {
+                // Not yet in `seen`: not written with an earlier share.
+                if batch.seen.insert(k, merged.clone()).is_none() && policy.clear {
                     batch
                         .pending
                         .push((policy.key.clone(), ask, merged.clone()));

@@ -2,7 +2,8 @@
 //! (one `git merge-tree --stdin` per `.gitattributes` group, or the older
 //! fallbacks when run with `AIGIT_TEST_GIT_VERSION`) against one plain
 //! `git merge-tree` per merge. Same merged tree, same conflicted paths.
-//! Few cases by default, many with `AIGIT_TEST_LONG=1`. The oracle git is
+//! Up to 40 merges a case, so a group is split over several gits. Few
+//! cases by default, many with `AIGIT_TEST_LONG=1`. The oracle git is
 //! `AIGIT_TEST_ORACLE_GIT` when set, so the kernel can run an old git
 //! from `PATH` while a new one answers (docs/core/merge-check.md).
 mod common;
@@ -277,7 +278,7 @@ proptest! {
     // 与逐个 git merge-tree 比：合并出的树和冲突路径都一样。
     #[test]
     fn batched_merges_match_one_git_merge_tree_each(
-        cases in proptest::collection::vec(arb_case(), 1..8),
+        cases in proptest::collection::vec(arb_case(), 1..40),
     ) {
         check(&cases);
     }

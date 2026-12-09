@@ -14,6 +14,18 @@ const STDIN: (u32, u32) = (2, 40);
 const ATTR_SOURCE: (u32, u32) = (2, 43);
 /// A merge base and sides that are plain trees, not commits.
 const TREES: (u32, u32) = (2, 45);
+/// At most this many gits merge side by side for one refresh.
+const MAX_JOBS: usize = 16;
+/// Fewer merges than this per git are not worth another git.
+const MIN_SHARE: usize = 16;
+const BATCH_ARGS: [&str; 6] = [
+    "merge-tree",
+    "--write-tree",
+    "--name-only",
+    "--no-messages",
+    "--stdin",
+    "-z",
+];
 
 /// Result of a three-way merge of trees. With conflicts, `tree` holds conflict markers.
 #[derive(Clone, Debug)]
@@ -88,16 +100,7 @@ impl Git {
         for (attrs, idx) in groups {
             let group: Vec<&MergeAsk> = idx.iter().map(|&i| &asks[i]).collect();
             let results = match self.attrs_args(v, attrs) {
-                Ok((pre, _file)) => {
-                    let batched = (v >= STDIN && group.len() > 1)
-                        .then(|| self.merge_batch(v, &pre, &group).ok())
-                        .flatten();
-                    // One that cannot be merged stops the whole batch: then
-                    // each is asked on its own, so only that one fails.
-                    batched.unwrap_or_else(|| {
-                        group.iter().map(|a| self.merge_one(v, &pre, a)).collect()
-                    })
-                }
+                Ok((pre, _file)) => self.merge_group(v, &pre, &group),
                 Err(e) => group.iter().map(|_| Err(copy(&e))).collect(),
             };
             for (i, r) in idx.into_iter().zip(results) {
@@ -106,6 +109,55 @@ impl Git {
         }
         out.into_iter()
             .map(|r| r.unwrap_or_else(|| err("git", "合并没有结果")))
+            .collect()
+    }
+
+    /// The merges of one group: split over up to `MAX_JOBS` gits running
+    /// side by side, each taking a share on its standard input (one git per
+    /// merge before 2.40). A large file costs git some milliseconds per
+    /// merge, and a refresh can ask hundreds (docs/core/merge-check.md).
+    fn merge_group(
+        &self,
+        v: (u32, u32),
+        pre: &[String],
+        group: &[&MergeAsk],
+    ) -> Vec<Result<Merge>> {
+        let one_by_one =
+            |chunk: &[&MergeAsk]| chunk.iter().map(|a| self.merge_one(v, pre, a)).collect();
+        if v < STDIN || group.len() < 2 {
+            return one_by_one(group);
+        }
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        let jobs = cores
+            .min(MAX_JOBS)
+            .min(group.len().div_ceil(MIN_SHARE))
+            .max(1);
+        let chunks: Vec<&[&MergeAsk]> = group.chunks(group.len().div_ceil(jobs)).collect();
+        let mut args: Vec<&str> = pre.iter().map(String::as_str).collect();
+        args.extend(BATCH_ARGS);
+        let (mut runs, mut which) = (vec![], vec![]);
+        for (k, chunk) in chunks.iter().enumerate() {
+            if let Ok(input) = self.batch_input(v, chunk) {
+                runs.push((args.clone(), input.into_bytes()));
+                which.push(k);
+            }
+        }
+        let mut outs: Vec<Option<Out>> = chunks.iter().map(|_| None).collect();
+        for (k, out) in which
+            .into_iter()
+            .zip(self.at(&self.common).exec_many(&runs))
+        {
+            outs[k] = out.ok();
+        }
+        // One that cannot be merged stops a whole batch: then each of it
+        // is asked on its own, so only that one fails.
+        chunks
+            .iter()
+            .zip(outs)
+            .flat_map(|(chunk, out)| {
+                out.and_then(|out| self.read_batch(v, pre, chunk, out).ok())
+                    .unwrap_or_else(|| one_by_one(chunk))
+            })
             .collect()
     }
 
@@ -129,13 +181,8 @@ impl Git {
         })
     }
 
-    /// All of `asks` in one `git merge-tree --stdin`.
-    fn merge_batch(
-        &self,
-        v: (u32, u32),
-        pre: &[String],
-        asks: &[&MergeAsk],
-    ) -> Result<Vec<Result<Merge>>> {
+    /// The standard input of one `git merge-tree --stdin` for `asks`.
+    fn batch_input(&self, v: (u32, u32), asks: &[&MergeAsk]) -> Result<String> {
         let mut commits: HashMap<&str, String> = HashMap::new();
         let mut input = String::new();
         for a in asks {
@@ -147,8 +194,7 @@ impl Git {
                 if let Some(c) = commits.get(tree) {
                     return Ok(c.clone());
                 }
-                let c = self.synthetic(tree, None)?;
-                Ok(c)
+                self.synthetic(tree, None)
             };
             let (b, o, t) = (name(&a.base)?, name(&a.ours)?, name(&a.theirs)?);
             for (tree, c) in [(&a.base, &b), (&a.ours, &o), (&a.theirs, &t)] {
@@ -156,16 +202,17 @@ impl Git {
             }
             let _ = writeln!(input, "{b} -- {o} {t}");
         }
-        let mut args: Vec<&str> = pre.iter().map(String::as_str).collect();
-        args.extend([
-            "merge-tree",
-            "--write-tree",
-            "--name-only",
-            "--no-messages",
-            "--stdin",
-            "-z",
-        ]);
-        let out = self.at(&self.common).exec(&args, &[], Some(&input))?;
+        Ok(input)
+    }
+
+    /// What one `git merge-tree --stdin` answered for `asks`.
+    fn read_batch(
+        &self,
+        v: (u32, u32),
+        pre: &[String],
+        asks: &[&MergeAsk],
+        out: Out,
+    ) -> Result<Vec<Result<Merge>>> {
         if out.code != 0 {
             return err("git", format!("合并失败：{}", out.stderr.trim()));
         }

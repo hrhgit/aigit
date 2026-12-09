@@ -85,17 +85,7 @@ impl Git {
         envs: &[(&str, &str)],
         stdin: Option<&[u8]>,
     ) -> Result<Out> {
-        let raw = self.exec_bytes(args, envs, stdin)?;
-        let (stdout, text) = match String::from_utf8(raw.stdout) {
-            Ok(text) => (text, true),
-            Err(odd) => (String::from_utf8_lossy(odd.as_bytes()).into_owned(), false),
-        };
-        Ok(Out {
-            code: raw.code,
-            stdout,
-            stderr: raw.stderr,
-            text,
-        })
+        Ok(text_out(self.exec_bytes(args, envs, stdin)?))
     }
 
     pub fn exec_bytes(
@@ -104,53 +94,51 @@ impl Git {
         envs: &[(&str, &str)],
         stdin: Option<&[u8]>,
     ) -> Result<RawOut> {
+        let child = self.spawn(args, envs, stdin.is_some())?;
+        finish(child, stdin)
+    }
+
+    /// Several gits at once, each with its arguments and standard input:
+    /// started here, then fed and read side by side.
+    pub fn exec_many(&self, runs: &[(Vec<&str>, Vec<u8>)]) -> Vec<Result<Out>> {
+        let children: Vec<Result<std::process::Child>> = runs
+            .iter()
+            .map(|(args, _)| self.spawn(args, &[], true))
+            .collect();
+        let raw: Vec<Result<RawOut>> = std::thread::scope(|scope| {
+            let running: Vec<_> = children
+                .into_iter()
+                .zip(runs)
+                .map(|(child, (_, input))| {
+                    scope.spawn(move || finish(child?, Some(input.as_slice())))
+                })
+                .collect();
+            running
+                .into_iter()
+                .map(|job| {
+                    job.join()
+                        .unwrap_or_else(|_| err("git", "读 git 输出的线程出错"))
+                })
+                .collect()
+        });
+        raw.into_iter().map(|r| r.map(text_out)).collect()
+    }
+
+    fn spawn(
+        &self,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        piped: bool,
+    ) -> Result<std::process::Child> {
         self.started.fetch_add(1, Ordering::SeqCst);
         let mut c = self.command();
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, v) in envs {
             c.env(k, v);
         }
-        c.stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        });
-        let mut child = c
-            .spawn()
-            .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))?;
-        let (out, write_err) = std::thread::scope(|scope| {
-            let writer = match stdin {
-                Some(bytes) => {
-                    let mut pipe = child.stdin.take().expect("stdin was piped");
-                    match std::thread::Builder::new()
-                        .spawn_scoped(scope, move || pipe.write_all(bytes))
-                    {
-                        Ok(handle) => Some(handle),
-                        Err(e) => {
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            return (Err(e), None);
-                        }
-                    }
-                }
-                None => None,
-            };
-            let out = child.wait_with_output();
-            let write_err = writer.and_then(|handle| match handle.join() {
-                Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Some(e),
-                _ => None,
-            });
-            (out, write_err)
-        });
-        let out = out?;
-        if let Some(e) = write_err {
-            return Err(e.into());
-        }
-        Ok(RawOut {
-            code: out.status.code().unwrap_or(-1),
-            stdout: out.stdout,
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        })
+        c.stdin(if piped { Stdio::piped() } else { Stdio::null() });
+        c.spawn()
+            .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))
     }
 
     /// Run a git command that must succeed; returns its output without the final newline.
@@ -173,4 +161,54 @@ impl Git {
     pub fn run(&self, args: &[&str]) -> Result<String> {
         self.run_env(args, &[], None)
     }
+}
+
+fn text_out(raw: RawOut) -> Out {
+    let (stdout, text) = match String::from_utf8(raw.stdout) {
+        Ok(text) => (text, true),
+        Err(odd) => (String::from_utf8_lossy(odd.as_bytes()).into_owned(), false),
+    };
+    Out {
+        code: raw.code,
+        stdout,
+        stderr: raw.stderr,
+        text,
+    }
+}
+
+/// Feeds a started git `stdin` while reading all it prints, so neither
+/// side waits on a full pipe, then waits for it to end.
+fn finish(mut child: std::process::Child, stdin: Option<&[u8]>) -> Result<RawOut> {
+    let (out, write_err) = std::thread::scope(|scope| {
+        let writer = match stdin {
+            Some(bytes) => {
+                let mut pipe = child.stdin.take().expect("stdin was piped");
+                match std::thread::Builder::new().spawn_scoped(scope, move || pipe.write_all(bytes))
+                {
+                    Ok(handle) => Some(handle),
+                    Err(e) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return (Err(e), None);
+                    }
+                }
+            }
+            None => None,
+        };
+        let out = child.wait_with_output();
+        let write_err = writer.and_then(|handle| match handle.join() {
+            Ok(Err(e)) if e.kind() != std::io::ErrorKind::BrokenPipe => Some(e),
+            _ => None,
+        });
+        (out, write_err)
+    });
+    let out = out?;
+    if let Some(e) = write_err {
+        return Err(e.into());
+    }
+    Ok(RawOut {
+        code: out.status.code().unwrap_or(-1),
+        stdout: out.stdout,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
 }
