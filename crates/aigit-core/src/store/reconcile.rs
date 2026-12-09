@@ -1,7 +1,6 @@
 //! Reconciling SQLite state with `refs/aigit/main`: the single recovery path.
 use super::db::{
     column, event, failpoint, mark_stale, meta_get, meta_set, now, one, row, rows, test_pause,
-    try_take,
 };
 use super::{MAIN, Store};
 use crate::error::{Error, Result, err};
@@ -182,14 +181,17 @@ impl Store {
     /// Finish `dropped::resolved` pruning deferred by the contended write-lock
     /// fallback in `record_main` (#18), running git merges outside any write lock.
     fn prune_deferred_dropped(&self, main: &str) -> Result<()> {
+        if self.meta("dropped_check")?.is_none() {
+            return Ok(());
+        }
+        // One at a time, and the next one waits for it: whoever had the lock
+        // may have done it already. Going on without waiting would let this
+        // command read `dropped` before it is pruned.
+        let lock = self.open_lock("dropped.lock")?;
+        lock.lock()?;
         let Some(pending) = self.meta("dropped_check")? else {
             return Ok(());
         };
-        // One at a time: another process doing it now does it for us.
-        let lock = self.open_lock("dropped.lock")?;
-        if !try_take(&lock)? {
-            return Ok(());
-        }
         let done = crate::dropped::resolved(self, main)?;
         self.write(|db| {
             if meta_get(db, "last_main")?.as_deref() != Some(main)
