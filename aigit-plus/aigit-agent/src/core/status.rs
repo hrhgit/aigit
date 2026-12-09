@@ -33,6 +33,10 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         Ok(wanted) => wanted,
         Err(e) => return failure("usage", e),
     };
+    let installed = match is_installed(&place) {
+        Ok(installed) => installed,
+        Err(e) => return failure("config", e),
+    };
     let data = place.data();
     // Read-only: event updates (`main`, conflicts, finished landings, queue
     // alarms) are already persisted by `on-event` and hooks, so `status` never
@@ -101,7 +105,19 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             "text": format!("{corrupt} 个状态文件损坏，下次 hook 会自动重建"),
         }));
     }
-    json!({"ok": true, "dirs": dirs, "alarms": all_alarms, "held": all_held})
+    json!({"ok": true, "installed": installed, "dirs": dirs, "alarms": all_alarms, "held": all_held})
+}
+
+fn is_installed(place: &Place) -> Result<bool, String> {
+    let pairs = aigit_plugin_kit::git::config_regexp_in(&place.root, r"^aigit\.(onevent|status)$")
+        .map_err(|e| e.message)?;
+    let has_on_event = pairs
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("aigit.onevent") && v.trim() == "agent");
+    let has_status = pairs
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("aigit.status") && v.trim() == "agent");
+    Ok(has_on_event && has_status)
 }
 
 /// Concise label for each directory in `dirs`: basename when unique across all

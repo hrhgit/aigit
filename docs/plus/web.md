@@ -51,9 +51,11 @@
 
 | 命令 | 做什么 |
 |---|---|
+| `aigit web install` | 经 `aigit plugin add web --status` 把 `web` 登记到 `aigit.status`（不自动起服务；幂等，加 `--json` 输出 `ok`、`installed`、`changed`），同时撤掉旧版 `aigit.onEvent = web` |
+| `aigit web uninstall` | 服务在跑时先停掉，再从 `aigit.status` 撤掉登记（加 `--json` 输出 `ok`、`installed`、`changed`、`stopped`） |
 | `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。若仓库留有旧版登记的 `aigit.onEvent = web`，顺手撤掉 |
 | `aigit web stop` | 带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉；同时撤掉旧版遗留的 `aigit.onEvent = web` |
-| `aigit web status` | 在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |
+| `aigit web status` | 是否已登记（`installed`）、在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |
 
 每个仓库一个服务，照 `upstream/README.md` 的本机服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。占锁后先写 `"state": "starting"` 和当前进程号到 `web/server.json`（用带进程号的临时文件 `sync_all` 后改名），整理完第一份总览再写成 `"state": "ready"` 和地址、口令；`start`、`stop`、`status` 在启动窗口里按真实进程号处理，不读崩溃留下的旧 `server.json`。日志在 `web/server.log`。服务不登记 `aigit.onEvent`，停服后没有事件钩子空跑。
 

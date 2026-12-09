@@ -363,3 +363,47 @@ fn start_and_stop_unbind_legacy_on_event_and_stop_exits_promptly() {
         "stop 应清理旧版 web onEvent：{after_stop}"
     );
 }
+
+#[test]
+fn install_uninstall_and_status_installed_field() {
+    let lab = Lab::new("web-install");
+
+    let before = lab.web(&["status"]);
+    assert_eq!(before["ok"], true, "{before}");
+    assert_eq!(before["installed"], false, "{before}");
+    assert_eq!(before["running"], false, "{before}");
+
+    let i1 = lab.web(&["install"]);
+    assert_eq!(i1["ok"], true, "{i1}");
+    assert_eq!(i1["installed"], true, "{i1}");
+    assert_eq!(i1["changed"], true, "{i1}");
+
+    let i2 = lab.web(&["install"]);
+    assert_eq!(i2["ok"], true, "{i2}");
+    assert_eq!(i2["installed"], true, "{i2}");
+    assert_eq!(i2["changed"], false, "{i2}");
+
+    let st = lab.web(&["status"]);
+    assert_eq!(st["installed"], true, "{st}");
+    assert_eq!(st["running"], false, "{st}");
+
+    // 启动服务后 uninstall：必须先停掉服务，再撤掉 aigit.status 登记。
+    let _addr = lab.start();
+    assert_eq!(lab.web(&["status"])["running"], true);
+
+    let u1 = lab.web(&["uninstall"]);
+    assert_eq!(u1["ok"], true, "{u1}");
+    assert_eq!(u1["installed"], false, "{u1}");
+    assert_eq!(u1["changed"], true, "{u1}");
+    assert_eq!(u1["stopped"], true, "{u1}");
+
+    let after = lab.web(&["status"]);
+    assert_eq!(after["installed"], false, "{after}");
+    assert_eq!(after["running"], false, "{after}");
+
+    let u2 = lab.web(&["uninstall"]);
+    assert_eq!(u2["ok"], true, "{u2}");
+    assert_eq!(u2["installed"], false, "{u2}");
+    assert_eq!(u2["changed"], false, "{u2}");
+    assert_eq!(u2["stopped"], false, "{u2}");
+}

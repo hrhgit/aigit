@@ -420,27 +420,54 @@ fn status_has_fixed_fields_and_a_waiting_alarm() {
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains("1 条话没送"), "{text}");
 
-    // install / uninstall output `changed` under `--json`. Fields are only
-    // ever added to JSON output, so check the ones this test is about.
+    // install / uninstall output `changed` under `--json`, and `status --json`
+    // reports top-level `installed` based on `aigit.onEvent` + `aigit.status`.
     let check = |r: &serde_json::Value, installed: bool, changed: bool| {
         assert_eq!(r["ok"], true, "{r}");
         assert_eq!(r["installed"], installed, "{r}");
         assert_eq!(r["changed"], changed, "{r}");
     };
+    assert_eq!(
+        scene.agent(&scene.repo, &["status", "--json"])["installed"],
+        false
+    );
     check(
         &scene.agent(&scene.repo, &["install", "--json"]),
         true,
         true,
     );
+    assert_eq!(
+        scene.agent(&scene.repo, &["status", "--json"])["installed"],
+        true
+    );
     check(
         &scene.agent(&scene.repo, &["install", "--json"]),
         true,
         false,
+    );
+    // Removing only `aigit.status` leaves registration incomplete -> `installed: false`.
+    scene.aigit(&scene.repo, &["plugin", "remove", "agent", "--status"]);
+    assert_eq!(
+        scene.agent(&scene.repo, &["status", "--json"])["installed"],
+        false
+    );
+    check(
+        &scene.agent(&scene.repo, &["install", "--json"]),
+        true,
+        true,
+    );
+    assert_eq!(
+        scene.agent(&scene.repo, &["status", "--json"])["installed"],
+        true
     );
     check(
         &scene.agent(&scene.repo, &["uninstall", "--json"]),
         false,
         true,
+    );
+    assert_eq!(
+        scene.agent(&scene.repo, &["status", "--json"])["installed"],
+        false
     );
     check(
         &scene.agent(&scene.repo, &["uninstall", "--json"]),

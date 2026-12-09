@@ -22,6 +22,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// 登记到 aigit.status（不自动起服务）
+    Install,
+    /// 停掉服务（如果在跑）并从 aigit.status 撤掉登记
+    Uninstall,
     /// 在后台起服务（每个仓库一个）
     Start,
     /// 停掉服务
@@ -50,6 +54,23 @@ fn dispatch(cli: &Cli) -> Result<()> {
     let start = cli.global.start()?;
     let git = Git::discover(&start, false)?;
     let (said, text) = match &cli.cmd {
+        Cmd::Install => {
+            let r = server::install(&git)?;
+            let text = match r["changed"] == true {
+                true => "aigit-web：已登记到 aigit.status（需要看网页总览时运行 aigit web start）",
+                false => "aigit-web：已经登记在 aigit.status",
+            };
+            (r, text.to_string())
+        }
+        Cmd::Uninstall => {
+            let r = server::uninstall(&git)?;
+            let text = match (r["stopped"] == true, r["changed"] == true) {
+                (true, _) => "aigit-web：已停掉服务并从 aigit.status 撤掉登记",
+                (false, true) => "aigit-web：已从 aigit.status 撤掉登记",
+                (false, false) => "aigit-web：本来就没有登记在 aigit.status",
+            };
+            (r, text.to_string())
+        }
         Cmd::Start => {
             let r = server::start(&git, &start)?;
             let text = match r["started"] == true {
