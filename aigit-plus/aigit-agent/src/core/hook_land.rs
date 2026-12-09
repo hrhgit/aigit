@@ -91,6 +91,7 @@ pub(super) fn maybe_land_after_tool<'a>(
 
     if let Some(subject) = commit_subject(
         call,
+        state,
         tool,
         step,
         start_head.as_deref().or(prev_agent_head),
@@ -130,6 +131,7 @@ fn should_land_new_area(state: &DirState, agent: &str, step: &Step) -> bool {
 
 fn commit_subject(
     call: &Call,
+    state: &DirState,
     tool: &Tool,
     step: &Step,
     prev_head: Option<&str>,
@@ -141,6 +143,7 @@ fn commit_subject(
     }
     let cur_snap = step.snapshot.as_ref()?;
     record::committed_subject(
+        state,
         prev_head,
         handled_head,
         &call.place,

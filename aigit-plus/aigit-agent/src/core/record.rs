@@ -168,12 +168,16 @@ fn compat_head_from_git(place: &Place) -> Option<String> {
 
 /// The subject of the newest commit made by this directory since `prev_head`
 /// (the HEAD recorded when this tool started or at the agent's previous
-/// admitted hook), ignoring commits from main, aigit's own catch-up merges, and
-/// any commit already handled (`handled_head`). Uncommitted edits in the
-/// working tree do not block commit-boundary landing. When `prev_head` is
-/// `None` (first `AfterTool` after fresh/recovered state) and a shell-like tool
-/// ran, falls back to `snap.base` as the comparison baseline.
+/// admitted hook), ignoring commits from main, merge commits, and any commit
+/// already handled (`handled_head`).
+///
+/// Also treats merge finalization as a commit boundary: when `HEAD` moved to a
+/// new merge commit (excluding pure background catch-ups where `Aigit-Catch-Up`
+/// and `snap.caught_up_from` are both present) that carries unlanded own
+/// commits of this directory, returns those unlanded commits' title (never the
+/// merge commit's own `"Merge ..."` or `"aigit: 并入主干 ..."` title).
 pub fn committed_subject(
+    state: &DirState,
     prev_head: Option<&str>,
     handled_head: Option<&str>,
     place: &Place,
@@ -197,16 +201,60 @@ pub fn committed_subject(
     {
         exclude.push(h);
     }
-    own_commit_subject(place, new, &exclude, snap.base.as_deref())
+    if let Some(subject) = own_commit_subject(place, new, &exclude, snap.base.as_deref()) {
+        return Some(subject);
+    }
+    merge_finalize_subject(state, place, snap, new)
+}
+
+/// If `new` is a merge commit finalized by a tool call (not a pure background
+/// automatic catch-up) and carries unlanded own commits of this directory,
+/// return the newest unlanded own commit's subject.
+fn merge_finalize_subject(
+    state: &DirState,
+    place: &Place,
+    snap: &Snapshot,
+    new: &str,
+) -> Option<String> {
+    let out = place
+        .git(&[
+            "log",
+            "-1",
+            "--format=%P%x1f%s%x1f%(trailers:key=Aigit-Catch-Up,valueonly,separator=%x2c)",
+            new,
+        ])
+        .ok()?;
+    let mut parts = out.trim_end_matches(['\n', '\r']).splitn(3, '\x1f');
+    let (Some(parents), Some(subject), Some(trailer)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if parents.split_whitespace().count() < 2 {
+        return None;
+    }
+    if is_catch_up_merge(parents, subject, trailer) && snap.caught_up_from.is_some() {
+        return None;
+    }
+    unlanded_branch_subject_at(state, place, snap, new)
 }
 
 /// Subject of the newest unlanded local commit made on this directory's branch
-/// (between `base` / kernel `last_landed.head` and `HEAD`, skipping aigit
-/// catch-up merges), used by non-commit landing signals so agent-written
-/// commit messages are preserved instead of falling back to `dir：files`.
+/// (between `base` / kernel `last_landed.head` and `HEAD`, skipping merge
+/// commits), used by non-commit landing signals and merge finalization so
+/// agent-written commit messages are preserved instead of falling back to
+/// `dir：files` or merge commit titles.
 /// Runs zero `git` commands when `HEAD == base` or `HEAD == last_landed.head`.
 pub fn unlanded_branch_subject(state: &DirState, place: &Place, snap: &Snapshot) -> Option<String> {
     let head = snap.head.as_deref().or(state.repo.head.as_deref())?;
+    unlanded_branch_subject_at(state, place, snap, head)
+}
+
+fn unlanded_branch_subject_at(
+    state: &DirState,
+    place: &Place,
+    snap: &Snapshot,
+    head: &str,
+) -> Option<String> {
     let base = snap.base.as_deref().or(state.repo.base.as_deref())?;
     let landed_head = snap.last_landed.as_ref().and_then(|ll| ll.head.as_deref());
     if head == base || landed_head == Some(head) {
@@ -238,20 +286,15 @@ fn same_tree(place: &Place, a: &str, b: &str) -> bool {
     matches!((lines.next(), lines.next(), lines.next()), (Some(x), Some(y), None) if x == y)
 }
 
-/// Find the subject of the newest commit reachable from `new` that is not
-/// reachable from `exclude` or `base`, skipping aigit's catch-up merge commits.
+/// Find the subject of the newest non-merge commit reachable from `new` that
+/// is not reachable from `exclude` or `base`.
 pub fn own_commit_subject(
     place: &Place,
     new: &str,
     exclude: &[&str],
     base: Option<&str>,
 ) -> Option<String> {
-    let mut args = vec![
-        "log",
-        "--format=%P%x1f%s%x1f%(trailers:key=Aigit-Catch-Up,valueonly,separator=%x2c)%x00",
-        new,
-        "--not",
-    ];
+    let mut args = vec!["log", "--format=%P%x1f%s%x00", new, "--not"];
     args.extend_from_slice(exclude);
     if let Some(base) = base
         && !exclude.contains(&base)
@@ -264,13 +307,10 @@ pub fn own_commit_subject(
         if entry.is_empty() {
             continue;
         }
-        let mut parts = entry.splitn(3, '\x1f');
-        let (Some(parents), Some(subject), Some(trailer)) =
-            (parts.next(), parts.next(), parts.next())
-        else {
+        let Some((parents, subject)) = entry.split_once('\x1f') else {
             continue;
         };
-        if !is_catch_up_merge(parents, subject, trailer) {
+        if parents.split_whitespace().count() < 2 {
             return Some(subject.to_string());
         }
     }

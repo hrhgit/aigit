@@ -306,3 +306,88 @@ fn merge_finalize_with_multiple_unlanded_commits_lands_with_their_titles() {
         "multi-commit landing message should mention both unlanded commits: {body}"
     );
 }
+
+#[test]
+fn merge_finalize_without_unlanded_own_commits_does_not_trigger_commit_landing() {
+    let scene = Scene::new("merge-finalize-no-own", &["a", "b"]);
+    let a = scene.dir("a");
+    let conv = "conv-no-own";
+
+    agy_hook(
+        &scene,
+        "SessionStart",
+        &json!({"hookEventName": "SessionStart", "conversationId": conv, "rootConversationId": conv, "cwd": a}),
+    );
+    // `a` first lands one commit so its branch carries a landed commit history,
+    // then makes ONLY an uncommitted edit conflicting with `b`.
+    let p = scene.write("a", "g.txt", "landed g\n");
+    agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "toolCall": {"id": "e0", "name": "edit_file", "args": {"Path": p}},
+            "result": "ok",
+            "error": "",
+        }),
+    );
+    run_shell_tool(
+        &scene,
+        "a",
+        conv,
+        "c-first",
+        "git commit -am 'already landed commit'",
+        || {
+            scene.git(&a, &["add", "g.txt"]);
+            scene.git(&a, &["commit", "-qm", "already landed commit"]);
+        },
+    );
+    scene.settle();
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("landed g\n"));
+
+    // Uncommitted edit to f.txt in `a`, conflicting with `b`'s landed edit.
+    let pf = scene.write("a", "f.txt", "one\nuncommitted a\nthree\n");
+    agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": pf}},
+            "result": "ok",
+            "error": "",
+        }),
+    );
+    scene.edit("b", "sb", "f.txt", "one\nfrom b\nthree\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+
+    let queue_before = scene.queue().len();
+    run_shell_tool(
+        &scene,
+        "a",
+        conv,
+        "c-merge-only",
+        "aigit merge && resolve && aigit sync",
+        || {
+            let merge_out = scene.aigit(&a, &["merge"]);
+            assert_eq!(merge_out["ok"], true, "{merge_out}");
+            scene.write("a", "f.txt", "one\nmerged uncommitted\nthree\n");
+            let sync_out = scene.aigit(&a, &["sync"]);
+            assert_eq!(sync_out["ok"], true, "{sync_out}");
+        },
+    );
+    assert_eq!(
+        scene.queue().len(),
+        queue_before,
+        "merge finalization with no unlanded own commits must not land as commit boundary"
+    );
+    assert_eq!(
+        scene.on_main("f.txt").as_deref(),
+        Some("one\nfrom b\nthree\n")
+    );
+}
