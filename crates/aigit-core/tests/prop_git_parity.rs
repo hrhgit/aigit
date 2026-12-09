@@ -4,6 +4,7 @@
 
 mod common;
 
+use aigit_core::RefUpdate;
 use common::{How, Repo, library_is_off, logged, said};
 use proptest::prelude::*;
 use std::fs;
@@ -156,5 +157,53 @@ proptest! {
             .head_in(&gitdir)
             .expect("library must read HEAD in standard repo");
         prop_assert_eq!(lib_head, prog_head);
+    }
+
+    // B14（reference-transaction 钩子，docs/core/platforms.md“少启动 git”；来源：c0de048、b8db4ad）。
+    // 不变量：仓库里装着不是 aigit 的 reference-transaction 钩子时，经 Git 新建、移动、删除
+    // aigit 自己的引用都交给 git 做，钩子每次都被叫到。
+    #[test]
+    fn b14_reference_transaction_hook_always_runs(
+        ref_suffix in "[a-z0-9]{2,10}",
+    ) {
+        if library_is_off() {
+            return Ok(());
+        }
+        let repo = Repo::new("prop-refhook");
+        let c1 = repo.commit("c1");
+        let c2 = repo.commit("c2");
+
+        let log_file = repo.root.join("ref-tx.log");
+        let hook_path = repo.dir().join(".git").join("hooks").join("reference-transaction");
+        fs::create_dir_all(hook_path.parent().unwrap()).unwrap();
+        let body = format!(
+            "echo \"$1\" >> '{}'\n",
+            common::text(&log_file).replace('\\', "/")
+        );
+        aigit_core::platform::write_shell_script(&hook_path, &body).unwrap();
+
+        let git = repo.open(How::Library);
+        let rname = format!("refs/aigit/v/{ref_suffix}");
+        let committed = || {
+            fs::read_to_string(&log_file)
+                .unwrap_or_default()
+                .lines()
+                .filter(|l| l.trim() == "committed")
+                .count()
+        };
+        // 每一步之后钩子都多收到一次 committed（删除时 git 版本不同可能多叫一次 packed-refs 的）。
+        prop_assert_eq!(git.update_ref(&rname, &c1, None, None).unwrap(), RefUpdate::Moved);
+        let after_create = committed();
+        prop_assert!(after_create >= 1, "hook missed the create");
+        prop_assert_eq!(
+            git.update_ref(&rname, &c2, Some(&c1), None).unwrap(),
+            RefUpdate::Moved
+        );
+        let after_move = committed();
+        prop_assert!(after_move > after_create, "hook missed the move");
+        prop_assert_eq!(repo.git(&["rev-parse", &rname]), c2);
+        git.delete_ref(&rname);
+        prop_assert!(repo.git_at(&repo.dir(), &["rev-parse", "--verify", "-q", &rname]).is_none());
+        prop_assert!(committed() > after_move, "hook missed the delete");
     }
 }

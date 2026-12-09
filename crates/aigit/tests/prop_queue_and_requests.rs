@@ -1,9 +1,11 @@
-//! 队列交错、取消与中断恢复的属性测试（B08，docs/core/acceptance.md #1, #12, #15, #18, #110）。
+//! 队列交错、取消与中断恢复（B08，docs/core/acceptance.md #1, #12, #15, #18, #110）、
+//! 带号请求与格式版本（B09，#114, #115）、撤回与退回主干（B10，#139, #140）的属性测试。
 
 mod common;
 
 use common::{Lab, MAIN};
 use proptest::prelude::*;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug)]
@@ -138,6 +140,187 @@ proptest! {
                     landed_lines.contains_key(line),
                     "non-canceled job on line {line} blocked from landing: {entries:?}"
                 );
+            }
+        }
+    }
+
+    // B09：请求的格式版本和请求号（commands.md“请求的格式有版本号”“拒绝之前什么都不做”）：
+    // 版本不认或不是整数、request_id 不是字符串时拒绝且什么都不做，回答里带着 protocol；
+    // 同号重发（不写 protocol 和写 1 算同一个请求）只排一次、回答一致，同号换内容报 request_reused
+    // （来源：52cfc97、16da0eb、2a42643 M6）。
+    #[test]
+    fn b09_request_id_idempotency_and_protocol_validation(
+        req_id in "[a-z0-9]{4,12}",
+        bad_proto in prop_oneof![
+            Just(json!(0)),
+            Just(json!(-1)),
+            Just(json!(2)),
+            Just(json!(999_999_999_999_999i64)),
+            Just(json!("1")),
+        ],
+        replays in 2usize..=4,
+    ) {
+        let lab = Lab::new("prop-b09");
+        let w = lab.connect("w1");
+        lab.set_line(&w, "f.txt", 2, "payload");
+        let ver = lab.quiet(&w, &["publish"])["published"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let ch = lab.change(&w);
+
+        let before_events = lab.events().len();
+        let bad = lab.request(json!({
+            "protocol": bad_proto,
+            "request_id": format!("bad-{req_id}"),
+            "op": "enqueue",
+            "change": ch,
+            "version": ver,
+        }));
+        prop_assert_ne!(bad.code, 0);
+        let want = if bad_proto.is_string() { "usage" } else { "protocol" };
+        prop_assert_eq!(&bad.json["error"], want, "{}", bad.json);
+        prop_assert!(
+            bad.json["protocol"].is_i64(),
+            "error response must include protocol: {}",
+            bad.json
+        );
+        prop_assert_eq!(lab.events().len(), before_events);
+        prop_assert!(lab.entries().is_empty());
+
+        let bad_id = lab.request(json!({
+            "request_id": 12345,
+            "op": "enqueue",
+            "change": ch,
+            "version": ver,
+        }));
+        prop_assert_ne!(bad_id.code, 0);
+        prop_assert!(bad_id.json["protocol"].is_i64(), "{}", bad_id.json);
+        prop_assert_eq!(lab.events().len(), before_events);
+        prop_assert!(lab.entries().is_empty());
+
+        let mut first_answer: Option<Value> = None;
+        for i in 0..replays {
+            let req = if i % 2 == 0 {
+                json!({
+                    "request_id": req_id,
+                    "op": "enqueue",
+                    "change": ch,
+                    "version": ver,
+                    "message": "m1",
+                })
+            } else {
+                json!({
+                    "message": "m1",
+                    "version": ver,
+                    "change": ch,
+                    "op": "enqueue",
+                    "protocol": 1,
+                    "request_id": req_id,
+                })
+            };
+            let r = lab.request(req);
+            prop_assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+            match &first_answer {
+                None => first_answer = Some(r.json),
+                Some(prev) => prop_assert_eq!(&r.json, prev),
+            }
+        }
+        prop_assert_eq!(lab.entries().len(), 1);
+
+        let mismatch = lab.request(json!({
+            "request_id": req_id,
+            "op": "enqueue",
+            "change": ch,
+            "version": ver,
+            "message": "different-message",
+        }));
+        prop_assert_ne!(mismatch.code, 0);
+        prop_assert_eq!(&mismatch.json["error"], "request_reused", "{}", mismatch.json);
+        prop_assert_eq!(lab.entries().len(), 1);
+    }
+
+    // B10：撤回和退回（merge.md“撤回一次落地”“退回到某个提交”、main-branch.md“带着这些内容的目录”）：
+    // revert --to 后主干的树和那个提交一样；内容已被人改回时照样撤、改动重新打开；用 git 退回
+    // 主干后，并过那些落地的目录在 status 的 carried 里说出来（来源：2a42643 M2/M3a/M4/M5、aee587d）。
+    #[test]
+    fn b10_revert_and_revert_to_restore_exact_tree_and_track_dropped(
+        n_landings in 2usize..=3,
+        pick_idx in 0usize..3,
+        mode in 0u8..3,
+    ) {
+        let lab = Lab::new("prop-b10");
+        lab.no_follow();
+        let repo = lab.repo();
+        let mut mains = vec![lab.main()];
+        let mut changes = Vec::new();
+
+        for i in 0..n_landings {
+            let w = lab.connect(&format!("w{i}"));
+            // 互不相邻的行（1/4/7），每次落地都能单独撤回。
+            let line = i * 3 + 1;
+            lab.set_line(&w, "f.txt", line, &format!("v{i}"));
+            let r = lab.ok(&w, &["land"]);
+            prop_assert_eq!(&r["entry"]["state"], "landed");
+            changes.push(r["entry"]["change"].as_str().unwrap().to_string());
+            lab.settle();
+            mains.push(lab.main());
+        }
+
+        let target_i = pick_idx % n_landings;
+        let target_line = target_i * 3 + 1;
+        match mode {
+            0 => {
+                let target_commit = &mains[target_i];
+                let want_tree = lab.git(&repo, &["rev-parse", &format!("{target_commit}^{{tree}}")]);
+                let rev = lab.ok(&repo, &["revert", "--to", target_commit]);
+                prop_assert_eq!(&rev["entry"]["state"], "landed", "{}", rev);
+                let got_tree = lab.git(&repo, &["rev-parse", &format!("{MAIN}^{{tree}}")]);
+                prop_assert_eq!(got_tree, want_tree);
+                for ch in &changes[target_i..] {
+                    let show = lab.ok(&repo, &["show", ch]);
+                    prop_assert_eq!(&show["change"]["state"], "open", "{}", show);
+                }
+            }
+            1 => {
+                let landing_commit = &mains[target_i + 1];
+                let ch = &changes[target_i];
+                let w_manual = lab.connect("wmanual");
+                lab.set_line(&w_manual, "f.txt", target_line, &target_line.to_string());
+                prop_assert_eq!(&lab.ok(&w_manual, &["land"])["entry"]["state"], "landed");
+                lab.settle();
+                let before = lab.on_main("f.txt");
+
+                let rev = lab.ok(&repo, &["revert", landing_commit]);
+                prop_assert_eq!(&rev["entry"]["state"], "landed", "{}", rev);
+                prop_assert_eq!(lab.on_main("f.txt"), before, "content already gone stays the same");
+                let show = lab.ok(&repo, &["show", ch]);
+                prop_assert_eq!(&show["change"]["state"], "open", "{}", show);
+            }
+            _ => {
+                let w_carry = lab.connect("wcarry");
+                lab.ok(&w_carry, &["sync"]);
+
+                let back_to = &mains[target_i];
+                lab.git(&repo, &["update-ref", MAIN, back_to]);
+                lab.git(&repo, &["reset", "--hard", "-q", back_to]);
+
+                let st = lab.ok(&w_carry, &["status"]);
+                let carried = st["carried"].as_array().cloned().unwrap_or_default();
+                let dropped: Vec<&String> = changes[target_i..].iter().collect();
+                prop_assert_eq!(
+                    carried.len(),
+                    dropped.len(),
+                    "workdir holding dropped landings must report each in carried: {}",
+                    st
+                );
+                for c in &carried {
+                    prop_assert!(
+                        dropped.iter().any(|ch| c["change"] == ch.as_str()),
+                        "carried names a dropped landing's change: {}",
+                        st
+                    );
+                }
             }
         }
     }
