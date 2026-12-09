@@ -457,7 +457,7 @@ impl Store {
                 let make = ["update-ref", "--no-deref", &branch_ref, &first, &none];
                 git.exec(&make, &[], None)?;
             }
-            git.run(&["config", "aigit.main", &branch])?;
+            git.config_set("aigit.main", &branch)?;
             branch
         };
         std::fs::create_dir_all(dir.join("hooks"))?;
@@ -645,8 +645,7 @@ impl Store {
     }
 
     pub fn config_secs(&self, key: &str, default: u64) -> Duration {
-        let set = self.git.config(key).ok().flatten();
-        Duration::from_secs(set.and_then(|v| v.parse().ok()).unwrap_or(default))
+        self.git.config_secs(key, default)
     }
 
     /// Bring the database in line with main. This is the only recovery path:

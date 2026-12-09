@@ -90,19 +90,7 @@ impl Git {
         const PATTERN: &str = r"^(merge\.|diff\.(renames|renamelimit|algorithm)$|core\.(autocrlf|eol|attributesfile)$)";
         let entries = match self.inside(|lib| lib.merge_rule_config()) {
             Some(entries) => entries,
-            None if ask => {
-                let out = self.exec(&["config", "--null", "--get-regexp", PATTERN], &[], None)?;
-                match out.code {
-                    0 => parse_null_config(&out.stdout),
-                    1 => vec![],
-                    _ => {
-                        return err(
-                            "git",
-                            format!("git config --get-regexp 失败：{}", out.stderr.trim()),
-                        );
-                    }
-                }
-            }
+            None if ask => self.config_regexp(PATTERN)?,
             None => return Ok(None),
         };
         let mut effective = BTreeMap::new();
@@ -309,20 +297,6 @@ fn resolve_global_attributes(
             ))
         }
     }
-}
-
-fn parse_null_config(stdout: &str) -> Vec<(String, Option<String>)> {
-    let trimmed = stdout.strip_suffix('\0').unwrap_or(stdout);
-    if trimmed.is_empty() {
-        return vec![];
-    }
-    trimmed
-        .split('\0')
-        .map(|entry| match entry.split_once('\n') {
-            Some((k, v)) => (k.to_string(), Some(v.to_string())),
-            None => (entry.to_string(), None),
-        })
-        .collect()
 }
 
 /// The version of the git program, as (major, minor). Two things are done

@@ -21,6 +21,13 @@ pub struct Out {
     pub text: bool,
 }
 
+impl Out {
+    /// Refuse non-UTF-8 output when the caller interprets filenames as text.
+    pub fn require_utf8(&self) -> Result<()> {
+        names(self)
+    }
+}
+
 /// File names travel as text here. One that text cannot carry (bytes that
 /// are not UTF-8) is refused rather than half understood.
 pub(super) fn names(out: &Out) -> Result<()> {
@@ -91,10 +98,6 @@ impl Git {
         envs: &[(&str, &str)],
         stdin: Option<&[u8]>,
     ) -> Result<RawOut> {
-        if args.first() == Some(&"config") && !args.iter().any(|a| a.starts_with("--get")) {
-            // The configuration changes. The library read it when it opened.
-            self.lib.lock().unwrap().close();
-        }
         self.started.fetch_add(1, Ordering::SeqCst);
         let mut c = self.command();
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
