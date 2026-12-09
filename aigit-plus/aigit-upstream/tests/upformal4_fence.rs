@@ -6,8 +6,77 @@
 
 mod common;
 
-use common::World;
-use serde_json::json;
+use aigit_plugin_kit::fsutil::lock_exclusive;
+use aigit_plugin_kit::git::Git;
+use aigit_upstream::run::Runner;
+use aigit_upstream::server::{ConnSession, Server};
+use aigit_upstream::server_state::ServerState;
+use common::{World, aigit_bin, write_exec};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+struct ServeProc {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    call: i64,
+}
+
+impl ServeProc {
+    fn spawn(w: &World, extra_env: &[(&str, &str)]) -> Self {
+        let mut cmd = w.cmd(Path::new(common::UPSTREAM), &w.server);
+        cmd.args(["serve", w.server.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin,
+            stdout,
+            call: 1,
+        }
+    }
+
+    fn rpc(&mut self, mut req: Value) -> Value {
+        let id = self.call;
+        self.call += 1;
+        req["call"] = json!(id);
+        writeln!(self.stdin, "{req}").unwrap();
+        self.stdin.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(
+                self.stdout.read_line(&mut line).unwrap() > 0,
+                "serve 提前退出"
+            );
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("push").is_some() {
+                continue;
+            }
+            assert_eq!(v["re"], json!(id), "{v}");
+            return v;
+        }
+    }
+}
+
+impl Drop for ServeProc {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
 /// 第 21 条（`late_write_lands_unseen`）：
 /// 取消未排到服务器的请求后，即使旧连接/残留子进程把同一 `request_id` 的 `enqueue` 晚送到内核，
@@ -103,5 +172,242 @@ fn counterexample_21_late_write_after_cancel_is_blocked_as_withdrawn() {
         w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["state"],
         "canceled",
         "旧格式请求号对应的服务器条目也必须被取消"
+    );
+}
+
+fn machine_id_and_site(w: &World, m: &common::Mach) -> (String, String) {
+    let mid = w.aigit(&m.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let site = aigit_upstream::identity::client_site(&Git::discover(&m.repo, false).unwrap());
+    (mid, site)
+}
+
+fn write_pause_enqueue_wrapper(
+    w: &World,
+    gate: &Path,
+) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+    std::fs::create_dir_all(gate).unwrap();
+    let reached = gate.join("reached");
+    let go = gate.join("go");
+    let wrap = w.root.join("aigit-pause-enqueue");
+    write_exec(
+        &wrap,
+        &format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"request\" ] && [ \"$2\" = \"--stream\" ]; then\n\
+               while IFS= read -r line; do\n\
+                 case \"$line\" in\n\
+                   *'\"op\":\"enqueue\"'*)\n\
+                     touch '{reached}'\n\
+                     while [ ! -f '{go}' ]; do sleep 0.02; done\n\
+                     ;;\n\
+                 esac\n\
+                 printf '%s\\n' \"$line\" | '{real}' request\n\
+               done\n\
+               exit 0\n\
+             fi\n\
+             exec '{real}' \"$@\"\n",
+            reached = reached.display(),
+            go = go.display(),
+            real = aigit_bin().display(),
+        ),
+    );
+    (wrap, reached, go)
+}
+
+/// 第 23 条（两进程 `serve` 写锁）：
+/// 同一台机器的一次写操作从会话检查到写完全程持有 `<data_dir>/upstream/sessions/<m>.write.lock`，
+/// 期间同机新 `hello` 必须阻塞等待，别的机器的 `hello` 与只读请求不互相等。
+#[test]
+fn counterexample_23_write_lock_serializes_same_machine_write_and_hello() {
+    let w = World::new("upformal4-23-lock");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let v1 = w.edit(&a, "f0.txt", 1, "write-lock-v1")["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let change = w.change(&a);
+    w.sync(&a);
+    w.sync(&b);
+
+    let (alpha_id, alpha_site) = machine_id_and_site(&w, &a);
+    let (beta_id, beta_site) = machine_id_and_site(&w, &b);
+    let (wrap, reached, go) = write_pause_enqueue_wrapper(&w, &w.root.join("write-lock-gate"));
+
+    let mut serve1 = ServeProc::spawn(&w, &[("AIGIT_EXE", wrap.to_str().unwrap())]);
+    let h1 = serve1.rpc(json!({
+        "op": "hello", "machine": alpha_id, "since": null, "site": alpha_site,
+    }));
+    assert_eq!(h1["ok"], true, "{h1}");
+    let ep1 = h1["session"].as_i64().unwrap();
+
+    // 线程 1：serve1 发写操作 enqueue，进入门控后持续拿着 alpha 的写锁。
+    let t_write = std::thread::spawn(move || {
+        let ans = serve1.rpc(json!({
+            "op": "enqueue", "change": change, "version": v1, "request_id": "up/lock-test/1",
+        }));
+        (serve1, ans)
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !reached.exists() {
+        assert!(Instant::now() < deadline, "enqueue 未进入暂停门控");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // 1. 别的机器（beta）的 hello 与只读请求不互相等，立刻完成。
+    let mut serve_beta = ServeProc::spawn(&w, &[]);
+    let t0 = Instant::now();
+    let hb = serve_beta.rpc(json!({
+        "op": "hello", "machine": beta_id, "since": null, "site": beta_site,
+    }));
+    assert_eq!(hb["ok"], true, "{hb}");
+    let rd = serve_beta.rpc(json!({"op": "main"}));
+    assert_eq!(rd["ok"], true, "{rd}");
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "别的机器与只读请求不得被 alpha 写锁阻塞：{:?}",
+        t0.elapsed()
+    );
+
+    // 2. 同一台机器（alpha）的第二个 serve 进程发 hello：必须阻塞直到 serve1 写完放锁。
+    let mut serve2 = ServeProc::spawn(&w, &[]);
+    let hello2_done = Arc::new(AtomicBool::new(false));
+    let hello2_done_bg = Arc::clone(&hello2_done);
+    let t_hello2 = std::thread::spawn(move || {
+        let ans = serve2.rpc(json!({
+            "op": "hello",
+            "machine": alpha_id,
+            "since": null,
+            "site": alpha_site,
+            "client_alarms": [],
+        }));
+        hello2_done_bg.store(true, Ordering::SeqCst);
+        (serve2, ans)
+    });
+
+    std::thread::sleep(Duration::from_millis(250));
+    let still_waiting = !hello2_done.load(Ordering::SeqCst);
+    // 先写 go 放行子进程，防止断言失败时残留包装脚本。
+    std::fs::write(&go, "").unwrap();
+    let (_serve1, enq_ans) = t_write.join().unwrap();
+    let (_serve2, h2_ans) = t_hello2.join().unwrap();
+
+    assert!(
+        still_waiting,
+        "第 23 条：同机写操作持写锁期间，新 hello 必须阻塞等待"
+    );
+    assert_eq!(enq_ans["ok"], true, "{enq_ans}");
+    assert_eq!(h2_ans["ok"], true, "{h2_ans}");
+    assert!(
+        h2_ans["session"].as_i64().unwrap() > ep1,
+        "hello2 应推进会话代数：ep1={ep1} h2={h2_ans}"
+    );
+}
+
+/// 第 23 条（`alarm_clear_wipes_new_alarm`）：
+/// 清警报的 `client_alarms: []` 也受每机写锁保护：持锁期间同机换了会话并新报了 `apart:<m>`，
+/// 晚到的 `client_alarms: []` 拿到写锁后在检查会话时被 `stale_session` 拒掉，不得抹掉 `apart:<m>`；
+/// 克隆旧 `ConnSession` 重放同样被拒且保留 `apart:<m>`。
+#[test]
+fn counterexample_23_alarm_clear_waits_on_write_lock_and_cannot_wipe_new_apart() {
+    let w = World::new("upformal4-23-alarm");
+    let a = w.machine("alpha");
+    w.sync(&a);
+    let alpha_id = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alpha_site = aigit_upstream::identity::client_site(&Git::discover(&a.repo, false).unwrap());
+
+    let mut serve1 = ServeProc::spawn(&w, &[]);
+    let h1 = serve1.rpc(json!({
+        "op": "hello",
+        "machine": alpha_id,
+        "since": null,
+        "site": alpha_site,
+    }));
+    assert_eq!(h1["ok"], true, "{h1}");
+
+    // 抢先持住 alpha 的每机写锁（模拟并发 hello 正在换会话）。
+    let write_lock_path = w
+        .server
+        .join("aigit")
+        .join("upstream")
+        .join("sessions")
+        .join(format!("{alpha_id}.write.lock"));
+    let lock = lock_exclusive(&write_lock_path).unwrap();
+
+    let clear_done = Arc::new(AtomicBool::new(false));
+    let clear_done_bg = Arc::clone(&clear_done);
+    let mid_bg = alpha_id.clone();
+    let site_bg = alpha_site.clone();
+    let t_clear = std::thread::spawn(move || {
+        let ans = serve1.rpc(json!({
+            "op": "client_alarms",
+            "machine": mid_bg,
+            "site": site_bg,
+            "client_alarms": [],
+        }));
+        clear_done_bg.store(true, Ordering::SeqCst);
+        (serve1, ans)
+    });
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !clear_done.load(Ordering::SeqCst),
+        "第 23 条：client_alarms 写操作必须先拿每机写锁再检查会话与写库"
+    );
+
+    // 换会话并新报 apart:<alpha_id>，再释放写锁。
+    let st = ServerState::open(&w.server.join("aigit")).unwrap();
+    st.next_session(&alpha_id, "").unwrap();
+    let apart_key = format!("apart:{alpha_id}");
+    st.alarm(&apart_key, "pushed commit rewound", aigit_plugin_kit::now())
+        .unwrap();
+    drop(lock);
+
+    let (_serve1, clear_ans) = t_clear.join().unwrap();
+    assert_eq!(clear_ans["ok"], false, "{clear_ans}");
+    assert_eq!(clear_ans["error"], "stale_session", "{clear_ans}");
+    assert!(
+        st.alarms().unwrap().iter().any(|(k, _, _)| k == &apart_key),
+        "晚到的 client_alarms: [] 不得抹掉新报的 {apart_key}"
+    );
+
+    // 同步用克隆旧 ConnSession 重放 client_alarms: []，同样必须被 stale_session 拒掉且保留 apart。
+    let mut run = Runner::new(&w.server);
+    run.envs = w.env.clone();
+    run.exe = Some(aigit_bin().into());
+    let srv = Server::open_with(&w.server, run).unwrap();
+    let mut sess_old = ConnSession::default();
+    let h_old = srv.handle_in_session(
+        &mut sess_old,
+        &json!({"op": "hello", "machine": alpha_id, "since": null, "site": alpha_site}),
+    );
+    assert_eq!(h_old["ok"], true, "{h_old}");
+    let mut cloned_old = sess_old.clone();
+    sess_old.disconnect();
+
+    let mut sess_new = ConnSession::default();
+    let h_new = srv.handle_in_session(
+        &mut sess_new,
+        &json!({"op": "hello", "machine": alpha_id, "since": null, "site": alpha_site}),
+    );
+    assert_eq!(h_new["ok"], true, "{h_new}");
+    st.alarm(&apart_key, "new apart after hello", aigit_plugin_kit::now())
+        .unwrap();
+
+    let replay = srv.handle_in_session(
+        &mut cloned_old,
+        &json!({"op": "client_alarms", "machine": alpha_id, "client_alarms": []}),
+    );
+    assert_eq!(replay["ok"], false, "{replay}");
+    assert_eq!(replay["error"], "stale_session", "{replay}");
+    assert!(
+        st.alarms().unwrap().iter().any(|(k, _, _)| k == &apart_key),
+        "克隆旧会话重放 client_alarms: [] 不得抹掉 {apart_key}"
     );
 }

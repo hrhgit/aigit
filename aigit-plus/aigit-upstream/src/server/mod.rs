@@ -16,7 +16,7 @@ use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
 use aigit_plugin_kit::center::{Stream, StreamBreak};
-use aigit_plugin_kit::fsutil::{FileLock, try_lock_exclusive};
+use aigit_plugin_kit::fsutil::{FileLock, lock_exclusive, try_lock_exclusive};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -84,8 +84,8 @@ impl ConnSession {
     }
 }
 
-fn session_lock_path(data_dir: &Path, machine_id: &str) -> PathBuf {
-    let safe: String = machine_id
+fn safe_machine_file_stem(machine_id: &str) -> String {
+    machine_id
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
@@ -94,11 +94,22 @@ fn session_lock_path(data_dir: &Path, machine_id: &str) -> PathBuf {
                 '_'
             }
         })
-        .collect();
+        .collect()
+}
+
+fn session_lock_path(data_dir: &Path, machine_id: &str) -> PathBuf {
     data_dir
         .join("upstream")
         .join("sessions")
-        .join(format!("{safe}.lock"))
+        .join(format!("{}.lock", safe_machine_file_stem(machine_id)))
+}
+
+/// 每台机器一把跨进程阻塞写锁：把该机器的写操作（从会话检查到写完）和 `hello` 换会话串行化。
+fn write_lock_path(data_dir: &Path, machine_id: &str) -> PathBuf {
+    data_dir
+        .join("upstream")
+        .join("sessions")
+        .join(format!("{}.write.lock", safe_machine_file_stem(machine_id)))
 }
 
 pub struct Server {
@@ -236,13 +247,26 @@ impl Server {
                 return e.to_json();
             }
         }
-        if is_write_op(op) {
+        let _write_lock = if is_write_op(op) {
+            if conn.epoch.is_none() || conn.machine.is_empty() {
+                return fail(
+                    "stale_session",
+                    "写请求缺少有效会话（请先发 hello 建立会话）",
+                );
+            }
+            let lock = match lock_exclusive(&write_lock_path(&self.git.data_dir, &conn.machine)) {
+                Ok(lock) => lock,
+                Err(e) => return crate::Error::from(e).to_json(),
+            };
             match self.check_session(conn) {
                 Ok(Some(rejected)) => return rejected,
                 Ok(None) => {}
                 Err(e) => return e.to_json(),
             }
-        }
+            Some(lock)
+        } else {
+            None
+        };
         let answer = match op {
             "hello" => self.hello(conn, req),
             "client_alarms" => self.report_client_alarms(conn, req),
@@ -344,6 +368,7 @@ impl Server {
                 Ok(lock) => lock,
                 Err(rejected) => return Ok(rejected),
             };
+            let _write_lock = lock_exclusive(&write_lock_path(&self.git.data_dir, client_machine))?;
             self.sync_client_apart_alarm(&st, client_machine, client_site, req)?;
             let epoch = st.next_session(client_machine, req_instance)?;
             if conn.machine != client_machine {

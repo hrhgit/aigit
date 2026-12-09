@@ -470,11 +470,12 @@ fn main_in_stream_reopen_rechecks_session_and_rejects_stale_session() {
         ],
     );
 
-    // 造一个流包装脚本：收到 sync_rewound 的 events 时，先在返回前另起一个 serve 发 hello 推进代数，
-    // 再吐回 events 回答并立刻退出流；紧接着 main_in 发 advance 遇到 BeforeSend 重开流时，
-    // 必须经 request_checked 复检会话并拒为 stale_session！
+    // 造一个流包装脚本：收到 sync_rewound 的 events 时触碰 marker 并等测试线程直接推进会话代数
+    // （真实 concurrent hello 会等每机写锁，不会与 main_in 交错；这里模拟库中会话被推进或注销后
+    // 断流重开的场景，验证 request_checked 重开流前仍会复检会话并拒为 stale_session）。
     let site = aigit_upstream::identity::client_site(&Git::discover(&a.repo, false).unwrap());
     let marker = w.root.join("bumped-once");
+    let go = w.root.join("bumped-go");
     let wrap = w.root.join("aigit-bump-on-events");
     write_exec(
         &wrap,
@@ -485,9 +486,8 @@ fn main_in_stream_reopen_rechecks_session_and_rejects_stale_session() {
                  case \"$line\" in\n\
                    *'\"op\":\"events\"'*)\n\
                      touch '{marker}'\n\
-                     ans=$(printf '%s\\n' \"$line\" | '{real}' request)\n\
-                     printf '{{\"call\":1,\"op\":\"hello\",\"machine\":\"{mid}\",\"since\":null,\"site\":\"{site}\"}}\\n' | '{up}' serve '{srv}' >/dev/null\n\
-                     printf '%s\\n' \"$ans\"\n\
+                     while [ ! -f '{go}' ]; do sleep 0.01; done\n\
+                     printf '%s\\n' \"$line\" | '{real}' request\n\
                      exit 0\n\
                      ;;\n\
                    *)\n\
@@ -499,11 +499,8 @@ fn main_in_stream_reopen_rechecks_session_and_rejects_stale_session() {
              fi\n\
              exec '{real}' \"$@\"\n",
             marker = marker.display(),
+            go = go.display(),
             real = aigit_bin().display(),
-            up = common::UPSTREAM,
-            srv = w.server.display(),
-            mid = alpha_id,
-            site = site,
         ),
     );
     let mut run = aigit_upstream::run::Runner::new(&w.server);
@@ -517,12 +514,28 @@ fn main_in_stream_reopen_rechecks_session_and_rejects_stale_session() {
     );
     assert_eq!(h1["ok"], true, "{h1}");
 
-    // main_in 入口校验通过 -> sync_rewound 读 events 后流死且会话被另一连接推进 ->
+    let marker_bg = marker.clone();
+    let go_bg = go.clone();
+    let srv_data = w.server.join("aigit");
+    let mid_bg = alpha_id.clone();
+    let bumper = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !marker_bg.exists() {
+            assert!(Instant::now() < deadline, "events 未命中包装脚本");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let st = aigit_upstream::server_state::ServerState::open(&srv_data).unwrap();
+        st.next_session(&mid_bg, "").unwrap();
+        std::fs::write(&go_bg, "").unwrap();
+    });
+
+    // main_in 入口校验通过 -> sync_rewound 读 events 后流死且会话代数推进 ->
     // advance 遇 BeforeSend 重开流前复检会话，必须返回 stale_session 且不推主干！
     let rejected = srv.handle_in_session(
         &mut sess1,
         &json!({"op": "main_in", "commit": commit, "machine": alpha_id, "base": base}),
     );
+    bumper.join().unwrap();
     assert!(marker.exists(), "应确实命中 main_in 途中流死与代数递增窗口");
     assert_eq!(rejected["ok"], false, "{rejected}");
     assert_eq!(rejected["error"], "stale_session", "{rejected}");
