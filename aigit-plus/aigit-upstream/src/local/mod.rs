@@ -158,6 +158,24 @@ impl State {
             .optional()?)
     }
 
+    /// 唯一判定“这个本机排队请求被拒了没有”的函数（同时查现行与 `compat` 旧格式请求号）：
+    /// 阶段 B、`pre-land(land)`、取消（`pre_land_cancel`）与 `status` 共用。
+    pub fn denial_for(
+        &self,
+        machine_id: &str,
+        ask: &crate::up::LocalAsk,
+    ) -> Result<Option<String>> {
+        let rid = ask.request_id(machine_id);
+        if let Some(why) = self.denial(&rid)? {
+            return Ok(Some(why));
+        }
+        let legacy = ask.legacy_request_id(machine_id);
+        if legacy != rid {
+            return self.denial(&legacy);
+        }
+        Ok(None)
+    }
+
     pub fn clear_denial(&self, request_id: &str) -> Result<()> {
         let tx = self.write_tx()?;
         tx.execute("DELETE FROM denials WHERE request_id=?1", [request_id])?;

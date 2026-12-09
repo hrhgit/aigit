@@ -286,6 +286,14 @@ fn send_missing_requests(
         if ctx.handled_entries.contains(&ask.entry) {
             continue;
         }
+        if m.state.denial_for(ctx.machine_id, ask)?.is_some() {
+            // 已有拒绝记录：不再重送（第 22 条）；若本机仍在 waiting，顺手补一次 retry 收尾。
+            let said = m.local_raw(&json!({"op": "retry", "entry": ask.entry}));
+            if said["ok"] == true && said["retried"] == true {
+                report.results += 1;
+            }
+            continue;
+        }
         let new_rid = ask.request_id(ctx.machine_id);
         let old_rid = ask.legacy_request_id(ctx.machine_id);
         if ctx.server_active.contains_key(&new_rid) || ctx.server_active.contains_key(&old_rid) {

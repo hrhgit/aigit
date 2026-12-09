@@ -150,13 +150,9 @@ fn lookup_readonly_notes(git: &Git, ask: &LocalAsk) -> Result<(Option<String>, b
     let Some(mid) = local_main["machine"].as_str().filter(|s| !s.is_empty()) else {
         return Ok((None, false));
     };
+    let denial = st.denial_for(mid, ask)?;
     let rid = ask.request_id(mid);
     let legacy = ask.legacy_request_id(mid);
-    let denial = match st.denial(&rid)? {
-        Some(why) => Some(why),
-        None if legacy != rid => st.denial(&legacy)?,
-        None => None,
-    };
     let want_cancel =
         st.has_want_cancel(&rid)? || (legacy != rid && st.has_want_cancel(&legacy)?);
     Ok((denial, want_cancel))
@@ -299,7 +295,7 @@ fn pre_land_cancel(
         Ok(s) => s,
         Err(e) => return Ok(Decision::InfraDeny(e.message)),
     };
-    if state.denial(&input_rid)?.is_some() {
+    if state.denial_for(&machine_id, &ask)?.is_some() {
         return Ok(Decision::Allow);
     }
     // 非阻塞尝试拿 pass.lock；同步正在持锁时记 want_cancel 立刻答 pending 防死锁。

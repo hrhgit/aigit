@@ -229,7 +229,7 @@ fn collect_client_requests(
                 let rid = ask.request_id(mid);
                 if st.has_want_cancel(&rid)? {
                     ("cancel_pending", String::new())
-                } else if let Some(why) = st.denial(&rid)? {
+                } else if let Some(why) = st.denial_for(mid, &ask)? {
                     ("denied", why)
                 } else {
                     ("waiting", String::new())
