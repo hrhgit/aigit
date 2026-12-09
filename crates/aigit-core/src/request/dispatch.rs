@@ -54,7 +54,7 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
             let change = a.need("change")?;
             match req.get("events") {
                 None | Some(Value::Null) => publish::status(store, change),
-                Some(ask) => status_with_events(store, change, ask),
+                Some(ask) => status_with_events(store, change, ask, a.flag("on_disk")),
             }
         }
         "changes" => {
@@ -223,7 +223,12 @@ fn events_ask<'a>(
 /// events after `since` read in one snapshot, so the two never disagree. The
 /// reader's place is its own: nothing is moved, nothing is written for it
 /// (`next` is made durable before the answer leaves, `request::handle`).
-fn status_with_events(store: &Store, change: &str, ask: &Value) -> Result<Value> {
+fn status_with_events(
+    store: &Store,
+    change: &str,
+    ask: &Value,
+    top_on_disk: bool,
+) -> Result<Value> {
     if !ask.is_object() {
         return err("usage", "请求的 events 要是一个 JSON 对象");
     }
@@ -231,7 +236,8 @@ fn status_with_events(store: &Store, change: &str, ask: &Value) -> Result<Value>
     let skip = kinds(ask, "exclude")?;
     let only: Vec<&str> = only.iter().map(String::as_str).collect();
     let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-    let ask = events_ask(ask, Some(change), &only, &skip);
+    let mut ask = events_ask(ask, Some(change), &only, &skip);
+    ask.on_disk |= top_on_disk;
     let machine = store.machine_id()?;
     let rules = store.merge_rules_synced()?;
     events::snapshot(store, |db| {

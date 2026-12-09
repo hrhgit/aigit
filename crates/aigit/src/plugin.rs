@@ -136,6 +136,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
             return Ok(Told::All(told));
         };
         let (first, last) = (first["seq"].as_i64(), last["seq"].as_i64().unwrap_or(at));
+        store.durable_to(last)?;
         let input: String = events.iter().map(|event| format!("{event}\n")).collect();
         test_pause("tell");
         // It holds nothing of ours and may run any command of ours

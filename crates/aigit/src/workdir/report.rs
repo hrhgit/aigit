@@ -83,13 +83,37 @@ fn take_one_shot_notes(
     }
 }
 
+/// Whether a `rejected` event should still be shown for a change whose status
+/// is `status`: only when the change's latest landing request (`last_entry`)
+/// is itself `rejected` (and matches this event's entry when known), never by
+/// scanning a bounded event window. Non-`land` (`revert`/`rollback`)
+/// rejections are kept.
+pub(crate) fn show_rejection(status: &Value, event: &Value) -> bool {
+    if matches!(event["data"]["kind"].as_str(), Some("revert" | "rollback")) {
+        return true;
+    }
+    let state = status["last_entry_state"]
+        .as_str()
+        .or_else(|| status["queue"]["state"].as_str());
+    if state != Some("rejected") {
+        return false;
+    }
+    match (
+        event["data"]["entry"].as_i64(),
+        status["queue"]["entry"].as_i64(),
+    ) {
+        (Some(ev_id), Some(last_id)) => ev_id == last_id,
+        _ => true,
+    }
+}
+
 /// The change and its events after this directory's place, from one
 /// kernel read (`status` with `events`: one snapshot, so the two never
 /// disagree). Only `sync` and `land` (`read`) move the place: the others
 /// (`status`, `publish`) show what is new since without taking it as seen,
 /// and `publish` (`on_disk`) only what is already on the disk, waiting on
-/// none. A rejection a later request of the same change has since taken the
-/// place of is not news any more (followups 112): left out.
+/// none. A landing rejection is shown only while the change's latest landing
+/// request (`last_entry`) is still `rejected` (`show_rejection`).
 fn change_report(
     store: &Store,
     wd: &mut WorkDir,
@@ -113,17 +137,8 @@ fn change_report(
         }
         None => Value::Null,
     };
-    let newest = status["queue"]["entry"].as_i64();
-    let landed_after =
-        |seq: i64| items(&events).any(|e| e["kind"] == "landed" && e["seq"].as_i64() > Some(seq));
     let news = items(&events)
-        .filter(|e| {
-            e["kind"] != "rejected" || {
-                let entry = e["data"]["entry"].as_i64();
-                let seq = e["seq"].as_i64().unwrap_or(0);
-                !(entry < newest || landed_after(seq))
-            }
-        })
+        .filter(|e| e["kind"] != "rejected" || show_rejection(&status, e))
         .cloned()
         .collect();
     Ok((status, news))

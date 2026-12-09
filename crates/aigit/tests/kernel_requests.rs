@@ -513,7 +513,7 @@ fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_u
     assert_eq!(lab.request(req2).json, res2.json);
 }
 
-// #15：带 request_id 的 publish 崩在 after_version 后，同号重放应补算冲突、清掉 stale 并回填缓存回答。
+// #15：带 request_id 的 publish 崩在 after_version 后，同号重放应补算冲突、清掉 stale 并按当前库现算回答。
 #[test]
 fn publish_request_id_replay_after_crash_backfills_conflicts_and_clears_stale() {
     let lab = Lab::new("pub-replay-stale");
@@ -560,6 +560,6 @@ fn publish_request_id_replay_after_crash_backfills_conflicts_and_clears_stale() 
         .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
         .unwrap();
     assert_eq!(stale_left, 0, "replay must clear stale");
-    // A subsequent replay returns the updated stored answer identically.
+    // A subsequent replay recomputes the same current status from the database.
     assert_eq!(lab.request(req).json, replay.json);
 }

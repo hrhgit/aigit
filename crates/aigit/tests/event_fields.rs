@@ -3,7 +3,7 @@
 mod common;
 use common::*;
 use rusqlite::Connection;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const ASK: &str = "aigit.preLand";
 
@@ -174,4 +174,145 @@ fn conflict_and_back_in_line_rejected_events_have_complete_fields() {
     assert_eq!(c_ev["data"]["entry"], first_id, "{c_ev}");
     assert_eq!(c_ev["data"]["kind"], "land", "{c_ev}");
     assert_eq!(c_ev["data"]["reason"], "replaced", "{c_ev}");
+}
+
+fn durable_events(conn: &Connection) -> i64 {
+    conn.query_row(
+        "SELECT value FROM meta WHERE key='events_durable'",
+        [],
+        |r| r.get::<_, String>(0),
+    )
+    .ok()
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(0)
+}
+
+fn data_version(conn: &Connection) -> i64 {
+    conn.query_row("PRAGMA data_version", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[test]
+fn on_disk_requests_never_flush_wal_and_cap_handed_out_seqs() {
+    let lab = quiet_lab("on-disk-cap");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "v1");
+    lab.quiet(&w, &["sync"]);
+    let change = lab.change(&w);
+
+    let conn = Connection::open(lab.data().join("state.db")).unwrap();
+    let top: i64 = conn
+        .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+        .unwrap();
+    let opened: i64 = conn
+        .query_row(
+            "SELECT seq FROM events WHERE change_id=?1 AND kind='opened'",
+            [&change],
+            |r| r.get(0),
+        )
+        .unwrap();
+    // Simulate unflushed events in `(durable, top]` with `opened > durable`.
+    let fake_durable = (opened - 1).max(0);
+    conn.execute(
+        "INSERT OR REPLACE INTO meta(key, value) VALUES('events_durable', ?1)",
+        [fake_durable.to_string()],
+    )
+    .unwrap();
+    assert!(top > fake_durable);
+    let dv0 = data_version(&conn);
+
+    // 1. `op:"events"` with `on_disk: true` and `since` in `(durable, top]`:
+    //    must clamp `next` to `durable` and not flush WAL.
+    let ev = lab.request(json!({
+        "op": "events", "since": opened, "on_disk": true
+    }));
+    assert_eq!(ev.code, 0, "{}", ev.out);
+    assert_eq!(ev.json["next"], fake_durable, "{}", ev.out);
+    assert_eq!(durable_events(&conn), fake_durable);
+    assert_eq!(data_version(&conn), dv0);
+
+    // 2. `op:"main"` with `on_disk: true`: clamps `last_event` to `durable`.
+    let main = lab.request(json!({"op": "main", "on_disk": true}));
+    assert_eq!(main.code, 0, "{}", main.out);
+    assert_eq!(main.json["last_event"], fake_durable, "{}", main.out);
+    assert_eq!(durable_events(&conn), fake_durable);
+    assert_eq!(data_version(&conn), dv0);
+
+    // 3. `op:"status"` with `on_disk: true` (and `events.on_disk: true`):
+    //    masks `opened_seq > durable` to null, clamps `next`, and does not flush.
+    let st = lab.request(json!({
+        "op": "status", "change": change,
+        "events": {"since": opened, "on_disk": true}
+    }));
+    assert_eq!(st.code, 0, "{}", st.out);
+    assert!(st.json["change"]["opened_seq"].is_null(), "{}", st.out);
+    assert_eq!(st.json["next"], fake_durable, "{}", st.out);
+    assert_eq!(durable_events(&conn), fake_durable);
+    assert_eq!(data_version(&conn), dv0);
+}
+
+#[test]
+fn superseded_rejection_uses_last_entry_state_beyond_200_event_window() {
+    let lab = quiet_lab("superseded-rej-200");
+    lab.no_follow();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "v1");
+    lab.hook("cat >/dev/null; echo nope >&2; exit 1");
+    let enq1 = lab.quiet(&w, &["land", "--no-wait"]);
+    let id1 = enq1["entry"]["entry"].as_i64().unwrap();
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entry(id1)["state"], "rejected");
+
+    let change = lab.change(&w);
+    let st_rej = lab.request(json!({"op": "status", "change": change})).json;
+    assert_eq!(st_rej["last_entry_state"], "rejected", "{st_rej}");
+    let cli_rej = lab.quiet(&w, &["status", "--no-plugins"]);
+    assert!(
+        cli_rej["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "rejected"),
+        "{cli_rej}"
+    );
+
+    // Push >210 events for this change AFTER the rejection so the later `landed`
+    // falls outside the 200-event page starting at the workdir's cursor.
+    {
+        let conn = Connection::open(lab.data().join("state.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "INSERT INTO events(time, kind, change_id, data) VALUES(1, 'version', ?1, '{}')",
+            )
+            .unwrap();
+        for _ in 0..210 {
+            stmt.execute([&change]).unwrap();
+        }
+    }
+
+    // Remove failing hook and land the version in a second entry.
+    std::fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();
+    let version = st_rej["version"]["commit"].as_str().unwrap();
+    let enq2 = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
+    assert_eq!(enq2.code, 0, "{}", enq2.out);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+
+    // Kernel `op:"status"` exposes `last_entry_state: "landed"`.
+    let st_land = lab.request(json!({"op": "status", "change": change})).json;
+    assert_eq!(st_land["last_entry_state"], "landed", "{st_land}");
+
+    // Even though the 200-event window only covers the old `rejected` + filler
+    // events (not the later `landed`), `aigit status` omits the superseded rejection
+    // in both JSON and text output.
+    let cli_land = lab.quiet(&w, &["status", "--no-plugins"]);
+    assert!(
+        !cli_land["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "rejected"),
+        "superseded rejection must not reappear outside 200-event window: {cli_land}"
+    );
+    let text = lab.text(&w, &["status", "--no-plugins"]);
+    assert!(!text.contains("被退回"), "{text}");
 }

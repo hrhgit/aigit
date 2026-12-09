@@ -157,7 +157,13 @@ fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Re
         item["conflicts"] = json!(conflicts_of(db, &change)?);
     }
     if include_queue {
-        item["queue"] = json!(queue::last_entry(db, &change)?);
+        let last_entry = queue::last_entry(db, &change)?;
+        let last_entry_state = last_entry
+            .as_ref()
+            .and_then(|e| e["state"].as_str())
+            .map(str::to_string);
+        item["queue"] = json!(last_entry);
+        item["last_entry_state"] = json!(last_entry_state);
         item["last_landed"] = last_landed_of(db, &change)?;
     }
     Ok(item)

@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS events_change_kind ON events(change_id, seq, kind);
+CREATE INDEX IF NOT EXISTS events_non_main ON events(seq, kind) WHERE kind <> 'main_advanced';
+CREATE INDEX IF NOT EXISTS events_change_non_main ON events(change_id, seq, kind) WHERE kind <> 'main_advanced';
 CREATE TABLE IF NOT EXISTS conflicts(
   a TEXT NOT NULL, b TEXT NOT NULL, a_version TEXT NOT NULL, b_version TEXT NOT NULL,
   paths TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(a, b));

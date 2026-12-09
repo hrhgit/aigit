@@ -318,8 +318,12 @@ fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
 fn work_events_lines(r: &Value) -> Vec<String> {
     let news: Vec<String> = items(&r["events"])
         .filter(|e| {
+            let kind = s(&e["kind"]);
+            if kind == "rejected" && !workdir::show_rejection(&r["status"], e) {
+                return false;
+            }
             !matches!(
-                s(&e["kind"]),
+                kind,
                 "opened"
                     | "version"
                     | "enqueued"

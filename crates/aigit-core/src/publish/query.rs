@@ -198,6 +198,11 @@ pub(crate) fn status_in(
     let behind = latest
         .as_ref()
         .is_some_and(|l| Some(&l.base) != main.as_ref());
+    let last_entry = queue::last_entry(db, change)?;
+    let last_entry_state = last_entry
+        .as_ref()
+        .and_then(|e| e["state"].as_str())
+        .map(str::to_string);
     Ok(json!({
         "change": change_val,
         "version": latest.map(|v| v.json),
@@ -207,7 +212,8 @@ pub(crate) fn status_in(
         "merge_rules": merge_rules,
         "behind": behind,
         "conflicts": conflicts_of(db, change)?,
-        "queue": queue::last_entry(db, change)?,
+        "queue": last_entry,
+        "last_entry_state": last_entry_state,
         "landed": landed,
         "last_landed": last_landed,
     }))
@@ -240,6 +246,8 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
                    AND l.main_commit NOT IN (SELECT landing FROM reverted)),
                 (SELECT COUNT(*) FROM conflicts x WHERE x.a=c.id)
                   + (SELECT COUNT(*) FROM conflicts x WHERE x.b=c.id),
+                (SELECT q.state FROM queue q WHERE q.change_id=c.id AND q.kind='land'
+                   ORDER BY q.id DESC LIMIT 1),
                 lv.name, lv.email, lv.machine, lv.machine_id, lv.agent
          FROM changes c
          LEFT JOIN versions lv ON lv.change_id=c.id
@@ -260,10 +268,25 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let mut found = vec![];
-    for (id, title, name, state, created, versions, landed, conflicts, vn, ve, vm, vmid, va) in
-        rows::<Change>(&store.db, &sql, [])?
+    for (
+        id,
+        title,
+        name,
+        state,
+        created,
+        versions,
+        landed,
+        conflicts,
+        last_entry_state,
+        vn,
+        ve,
+        vm,
+        vmid,
+        va,
+    ) in rows::<Change>(&store.db, &sql, [])?
     {
         let who = who_or_name((vn, ve, vm, vmid, va), &name);
         let shown_name = who.name.clone();
@@ -271,6 +294,7 @@ pub fn changes(store: &Store, all: bool) -> Result<Value> {
             "id": id, "title": title, "name": shown_name, "who": who.to_json(),
             "state": state, "created": created,
             "versions": versions, "landed": landed, "conflicts": conflicts,
+            "last_entry_state": last_entry_state,
         }));
     }
     Ok(json!({"changes": found}))

@@ -27,6 +27,7 @@ pub(crate) use done::after_main_checkout_ff;
 pub use follow::KEY as FOLLOW_KEY;
 pub use land::{land, not_landed, rejection};
 pub use publish::publish_only;
+pub(crate) use report::show_rejection;
 pub use report::status_command;
 pub use runner::{kick_runner, run_queue, runner_lives};
 pub use state::State;

@@ -91,8 +91,6 @@ pub(crate) struct PreparedPublish {
     pub title: Option<String>,
     pub dir: Option<Value>,
     pub head: Option<String>,
-    pub machine: String,
-    pub merge_rules: String,
 }
 
 /// Phase 1 of `publish`: validate commit/trailers, reconcile main, and write
@@ -148,8 +146,6 @@ pub(crate) fn prepare_publish(
     // The ref first: a ref without a row is harmless, a row without a ref could lose its commit.
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
     store.git.update_ref(&version_ref, &commit, None)?;
-    let machine = store.machine_id()?;
-    let merge_rules = store.merge_rules_synced()?;
     Ok(PreparedPublish {
         change: change.to_string(),
         commit,
@@ -164,8 +160,6 @@ pub(crate) fn prepare_publish(
         title: title.map(str::to_string),
         dir: dir.cloned(),
         head: head.filter(|h| !h.is_empty()).map(str::to_string),
-        machine,
-        merge_rules,
     })
 }
 
@@ -280,10 +274,10 @@ pub(crate) fn after_publish(store: &Store, change: &str, added: bool) -> bool {
 }
 
 /// A `publish` sent again under its request id gets what a fresh one gets:
-/// the change as it is now, conflicts a refresh owes worked out first (the
-/// first one may have died before it did, #15). Nothing is written back into
-/// the kept answer, so whatever moment the first one died at, the one sent
-/// again reads what is there. Only `added` is the kept answer's.
+/// reconcile main first, refresh this change's conflicts only if this change
+/// itself is still marked stale (e.g. the first attempt died before it ran,
+/// #15), and compute the status answer fresh from the database. Only `added`
+/// comes from `requests.response`.
 pub(crate) fn after_replay(store: &Store, op: &str, req: &Value, cached: Value) -> Result<Value> {
     if op != "publish" {
         return Ok(cached);
@@ -291,7 +285,8 @@ pub(crate) fn after_replay(store: &Store, op: &str, req: &Value, cached: Value) 
     let Some(change) = req.get("change").and_then(Value::as_str) else {
         return Ok(cached);
     };
-    let owed = "SELECT 1 FROM stale WHERE change_id='' OR change_id=?1 LIMIT 1";
+    store.reconcile()?;
+    let owed = "SELECT 1 FROM stale WHERE change_id=?1 LIMIT 1";
     if one::<i64>(&store.db, owed, [change])?.is_some()
         && let Err(error) = conflict::refresh(store, Some(change))
     {

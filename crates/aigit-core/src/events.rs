@@ -64,36 +64,70 @@ fn query_events(
         };
     }
     let marks = |n: usize| vec!["?"; n].join(", ");
+    // SQLite matches the partial indexes `events_non_main` and
+    // `events_change_non_main` only when `kind <> 'main_advanced'` appears as
+    // a literal conjunct in WHERE (not behind a bound `NOT IN (?)` parameter).
+    let skip_main = kinds.skip.contains(&"main_advanced")
+        || (!kinds.only.is_empty() && !kinds.only.contains(&"main_advanced"));
+    let rest_skip: Vec<&str> = kinds
+        .skip
+        .iter()
+        .copied()
+        .filter(|&k| !skip_main || k != "main_advanced")
+        .collect();
     let mut filter = String::new();
+    if skip_main {
+        filter.push_str(" AND kind <> 'main_advanced'");
+    }
     if !kinds.only.is_empty() {
         filter.push_str(&format!(" AND kind IN ({})", marks(kinds.only.len())));
     }
-    if !kinds.skip.is_empty() {
-        filter.push_str(&format!(" AND kind NOT IN ({})", marks(kinds.skip.len())));
+    if !rest_skip.is_empty() {
+        filter.push_str(&format!(" AND kind NOT IN ({})", marks(rest_skip.len())));
     }
     let upto_clause = if upto.is_some() { " AND seq<=?" } else { "" };
-    let ch_clause = if change.is_some() {
-        " AND (change_id=? OR change_id IS NULL)"
-    } else {
-        ""
+    let push_branch = |vals: &mut Vec<rusqlite::types::Value>, ch: Option<&str>| {
+        if let Some(ch) = ch {
+            vals.push(ch.to_string().into());
+        }
+        vals.push(since.into());
+        if let Some(upto) = upto {
+            vals.push(upto.into());
+        }
+        for &kind in kinds.only.iter().chain(rest_skip.iter()) {
+            vals.push(kind.to_string().into());
+        }
     };
-    let sql = format!(
-        "SELECT seq, time, kind, change_id, data FROM events
-         WHERE seq>?{upto_clause}{ch_clause}{filter}
-         ORDER BY seq LIMIT ?"
-    );
-    let mut vals: Vec<rusqlite::types::Value> =
-        Vec::with_capacity(4 + kinds.only.len() + kinds.skip.len());
-    vals.push(since.into());
-    if let Some(upto) = upto {
-        vals.push(upto.into());
-    }
-    if let Some(ch) = change {
-        vals.push(ch.to_string().into());
-    }
-    for &kind in kinds.only.iter().chain(kinds.skip) {
-        vals.push(kind.to_string().into());
-    }
+    let (sql, mut vals) = match change {
+        Some(ch) => {
+            // `UNION ALL` over disjoint `(change_id=? , change_id IS NULL)` lets
+            // SQLite do a streaming `MERGE (UNION ALL)` using `events_change_non_main`
+            // without a temp B-tree (where `MULTI-INDEX OR` falls back to
+            // `events_change_kind` and scans all `main_advanced` rows).
+            let sql = format!(
+                "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE change_id=? AND seq>?{upto_clause}{filter}
+                 UNION ALL
+                 SELECT seq, time, kind, change_id, data FROM events
+                 WHERE change_id IS NULL AND seq>?{upto_clause}{filter}
+                 ORDER BY seq LIMIT ?"
+            );
+            let mut vals = Vec::with_capacity(8 + 2 * (kinds.only.len() + rest_skip.len()));
+            push_branch(&mut vals, Some(ch));
+            push_branch(&mut vals, None);
+            (sql, vals)
+        }
+        None => {
+            let sql = format!(
+                "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?{upto_clause}{filter}
+                 ORDER BY seq LIMIT ?"
+            );
+            let mut vals = Vec::with_capacity(4 + kinds.only.len() + rest_skip.len());
+            push_branch(&mut vals, None);
+            (sql, vals)
+        }
+    };
     vals.push(capped.into());
     let mut stmt = db.prepare(&sql)?;
     let iter = stmt.query_map(rusqlite::params_from_iter(vals), |r| EventRow::try_from(r))?;
@@ -172,17 +206,52 @@ pub(crate) fn read_in(store: &Store, db: &Connection, ask: &Ask<'_>) -> Result<V
     if let Some(max_seq) = max_seq {
         next = next.max(max_seq);
     }
+    if ask.on_disk {
+        next = next.min(durable);
+    }
     Ok(json!({"events": list, "next": next}))
 }
 
-/// Events after `since`, in order (`read_in`), read in one snapshot and on
-/// the disk before they are handed out (`Store::durable_to`; nothing waited
-/// for with `on_disk`).
+/// Events after `since`, in order (`read_in`), read in one snapshot.
+/// Whoever hands returned sequence numbers out ensures they are durable
+/// (`request::handle` for JSON requests, `Store::durable_to` for direct callers).
 pub fn events(store: &Store, ask: &Ask<'_>) -> Result<Value> {
-    let read = snapshot(store, |db| read_in(store, db, ask))?;
-    let next = read["next"].as_i64().unwrap_or(ask.since);
-    if next > ask.since && !ask.on_disk {
-        store.durable_to(next)?;
+    snapshot(store, |db| read_in(store, db, ask))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclude_main_advanced_queries_use_partial_indexes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(crate::store::SCHEMA).unwrap();
+        let plan = |sql: &str| -> String {
+            let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+                .join(" | ")
+        };
+        let global = plan(
+            "SELECT seq, time, kind, change_id, data FROM events
+             WHERE seq>0 AND seq<=1000 AND kind <> 'main_advanced'
+             ORDER BY seq LIMIT 200",
+        );
+        assert!(global.contains("events_non_main"), "{global}");
+        let by_change = plan(
+            "SELECT seq, time, kind, change_id, data FROM events
+             WHERE change_id='c1' AND seq>0 AND seq<=1000
+               AND kind <> 'main_advanced' AND kind NOT IN ('dir_connected')
+             UNION ALL
+             SELECT seq, time, kind, change_id, data FROM events
+             WHERE change_id IS NULL AND seq>0 AND seq<=1000
+               AND kind <> 'main_advanced' AND kind NOT IN ('dir_connected')
+             ORDER BY seq LIMIT 200",
+        );
+        assert!(by_change.contains("events_change_non_main"), "{by_change}");
+        assert!(!by_change.contains("TEMP B-TREE"), "{by_change}");
     }
-    Ok(read)
 }

@@ -130,11 +130,11 @@ impl PreparedWrite {
         match self {
             PreparedWrite::Publish(prep) => {
                 let added = publish::commit_publish(db, prep)?;
-                let mut out =
-                    publish::status_in(db, &prep.change, &prep.machine, &prep.merge_rules)?;
-                out["added"] = json!(added);
+                // `requests.response` only keeps what `publish::after_replay`
+                // needs (`added`); the full status is computed fresh after
+                // conflict refresh (or on replay).
                 Ok((
-                    out,
+                    json!({"added": added}),
                     Post::RefreshPublish {
                         change: prep.change.clone(),
                         added,
@@ -216,11 +216,65 @@ enum WriteOutcome {
 /// `last_event`, any `opened_seq`) is on the disk before it leaves: a number
 /// lost to a power cut would be given again to another event, and whoever
 /// kept it would pass that one by (`Store::durable_to`; nothing is written
-/// when they are already there).
+/// when they are already there). When the request asks for `on_disk: true`,
+/// handed-out sequence numbers are capped to `events_durable` instead of
+/// flushing WAL to disk.
 pub fn handle(store: &Store, req: &Value) -> Result<Value> {
-    let answer = answer(store, req)?;
-    store.durable_to(handed(&answer))?;
+    let mut answer = answer(store, req)?;
+    if wants_on_disk(req) {
+        cap_on_disk(&mut answer, store.durable_events()?);
+    } else {
+        store.durable_to(handed(&answer))?;
+    }
     Ok(answer)
+}
+
+fn wants_on_disk(req: &Value) -> bool {
+    req.get("on_disk").and_then(Value::as_bool) == Some(true)
+        || req
+            .get("events")
+            .and_then(|e| e.get("on_disk"))
+            .and_then(Value::as_bool)
+            == Some(true)
+}
+
+/// Cap sequence numbers in `answer` to `durable` (`events_durable`) when the
+/// caller requested `on_disk: true`: `next` and `last_event` clamp to
+/// `durable`, and any `opened_seq > durable` becomes `null` (never inventing
+/// a seq that belongs to another event).
+fn cap_on_disk(answer: &mut Value, durable: i64) {
+    fn cap_opened(v: &mut Value, durable: i64) {
+        match v {
+            Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    if k == "opened_seq" {
+                        if val.as_i64().is_some_and(|seq| seq > durable) {
+                            *val = Value::Null;
+                        }
+                    } else {
+                        cap_opened(val, durable);
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    cap_opened(item, durable);
+                }
+            }
+            _ => {}
+        }
+    }
+    cap_opened(answer, durable);
+    if let Some(map) = answer.as_object_mut() {
+        for key in ["next", "last_event"] {
+            if let Some(val) = map.get_mut(key)
+                && let Some(seq) = val.as_i64()
+                && seq > durable
+            {
+                *val = json!(durable);
+            }
+        }
+    }
 }
 
 /// The newest event number `answer` hands out.
