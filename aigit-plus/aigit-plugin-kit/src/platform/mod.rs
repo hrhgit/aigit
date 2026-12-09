@@ -209,6 +209,38 @@ pub fn file_inode(meta: &Metadata) -> u64 {
     imp::file_inode(meta)
 }
 
+/// 现有文件或目录在系统上的稳定身份（Unix 为设备号与 inode，Windows 为卷序列号与文件索引）；
+/// 文件被原子替换时会变化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    a: u64,
+    b: u64,
+}
+
+impl FileIdentity {
+    pub(crate) fn new(a: u64, b: u64) -> Self {
+        Self { a, b }
+    }
+}
+
+/// 文件或目录的身份、字节长度与修改时间戳，用于零子进程感知配置文件变化。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub id: FileIdentity,
+    pub len: u64,
+    pub modified: u128,
+}
+
+/// 读取 `path` 的文件戳（不存在或不可访问时返回 `None`）。
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    imp::file_stamp(path)
+}
+
+/// 读取 `path` 的稳定文件身份（不存在或不可访问时返回 `None`）。
+pub fn file_identity(path: &Path) -> Option<FileIdentity> {
+    file_stamp(path).map(|s| s.id)
+}
+
 /// 给脚本或程序文件加上可执行权限（Unix 在原有权限位上 `| 0o111`，Windows 无操作）。
 pub fn set_executable(path: &Path) -> io::Result<()> {
     imp::set_executable(path)

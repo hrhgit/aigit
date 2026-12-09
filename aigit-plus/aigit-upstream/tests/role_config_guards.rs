@@ -7,6 +7,8 @@
 mod common;
 
 use aigit_plugin_kit::git::Git;
+use aigit_upstream::config::Config;
+use aigit_upstream::role::{self, Need, Role};
 use aigit_upstream::server::{ConnSession, Server};
 use common::{World, wait_for_ok};
 use serde_json::json;
@@ -305,5 +307,198 @@ fn at_never_creates_mail_db_on_non_server_and_server_files_only_warn() {
             .as_array()
             .is_some_and(|ws| !ws.is_empty()),
         "未配 role 但靠 server.db 兼容推导时应报警告：{srv_st}"
+    );
+}
+
+#[test]
+fn server_only_rejects_every_fatal_server_conflict_regardless_of_order() {
+    let w = World::new("role-server-only-all");
+    assert_eq!(
+        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
+            .code,
+        0
+    );
+    // 同时设 aigit.landHere=false 与客户端钩子 aigit.preLand=upstream：
+    // conflicts[0] 为 lands_here_disabled、conflicts[1] 为 role_conflict，
+    // Need::ServerOnly 必须和 Need::ServerRpc 一样拒绝，不得因只看 conflicts.first() 而放行。
+    w.git(&w.server, &["config", "--local", "aigit.landHere", "false"]);
+    w.git(
+        &w.server,
+        &["config", "--local", "aigit.preLand", "upstream"],
+    );
+
+    let git = Git::discover(&w.server, false).unwrap();
+    let cfg = Config::load(&git).unwrap();
+    assert_eq!(cfg.role.role, Role::Server);
+    let rpc_err = role::check(&cfg, Need::ServerRpc).unwrap_err();
+    let only_err = role::check(&cfg, Need::ServerOnly).unwrap_err();
+    assert_eq!(
+        only_err.code, rpc_err.code,
+        "ServerOnly 与 ServerRpc 对同一组服务器致命冲突应采用同一判定：only={only_err:?} rpc={rpc_err:?}"
+    );
+
+    // 仅设 aigit.landHere=false（不留客户端钩子）时同样拒绝。
+    w.git(
+        &w.server,
+        &["config", "--local", "--unset-all", "aigit.preLand"],
+    );
+    let cfg_land = Config::load(&git).unwrap();
+    let rpc_err2 = role::check(&cfg_land, Need::ServerRpc).unwrap_err();
+    let only_err2 = role::check(&cfg_land, Need::ServerOnly).unwrap_err();
+    assert_eq!(only_err2.code, "lands_here_disabled");
+    assert_eq!(only_err2.code, rpc_err2.code);
+}
+
+#[test]
+fn config_load_and_server_requests_reuse_cached_config_until_files_change() {
+    let w = World::new("cfg-watch-count");
+    assert_eq!(
+        w.aigit(&w.server, &["upstream", "install", "--server", "--json"])
+            .code,
+        0
+    );
+    let a = w.machine("alpha");
+    w.sync(&a);
+
+    let git_log = w.root.join("git-config.log");
+    let bin = w.root.join("wrap-git");
+    std::fs::create_dir_all(&bin).unwrap();
+    let real_git = aigit_plugin_kit::platform::on_path("git").unwrap();
+    common::write_exec(
+        bin.join("git"),
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then shift 2; fi\nif [ \"$1\" = \"config\" ]; then printf '%s\\n' \"$*\" >> '{}'; fi\nexec '{}' \"$@\"\n",
+            git_log.display(),
+            real_git.display(),
+        ),
+    );
+    let base_path = w
+        .env
+        .iter()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.as_str())
+        .unwrap_or("");
+    let wrapped_path = format!("{}:{base_path}", bin.display());
+
+    // 1. 客户端设了 aigit.landHere = false 时，一次 `aigit upstream status --json` 中 Config::load 只应起 1 次 git config。
+    let st = w
+        .cmd(std::path::Path::new(common::UPSTREAM), &a.repo)
+        .env("PATH", &wrapped_path)
+        .args(["status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let client_cfg_calls: Vec<String> = std::fs::read_to_string(&git_log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("--get-regexp") || l.contains("--type=bool"))
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        client_cfg_calls.len(),
+        1,
+        "Config::load 设了 aigit.landHere 时只应起 1 次 git config，不再另起 --type=bool：{client_cfg_calls:?}"
+    );
+
+    // 2. 服务器连着处理多条 hello / mail / 写请求，配置未变只应读一次；修改 config 后立刻重读并拒绝。
+    let _ = std::fs::write(&git_log, "");
+    let mut cmd = w.cmd(std::path::Path::new(common::UPSTREAM), &w.server);
+    cmd.env("PATH", &wrapped_path)
+        .args(["serve", w.server.to_str().unwrap()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut call_id = 1i64;
+    let mut rpc = |mut req: serde_json::Value| -> serde_json::Value {
+        use std::io::{BufRead, Write};
+        let id = call_id;
+        call_id += 1;
+        req["call"] = json!(id);
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(stdout.read_line(&mut line).unwrap() > 0, "serve exited");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v.get("push").is_none() {
+                assert_eq!(v["re"], json!(id), "{v}");
+                return v;
+            }
+        }
+    };
+
+    for _ in 0..4 {
+        let h = rpc(
+            json!({"op": "hello", "machine": "m-cfg", "since": null, "site": "h:/cfg", "instance": "i-cfg"}),
+        );
+        assert_eq!(h["ok"], true, "{h}");
+        let m = rpc(json!({"op": "mail", "machine": "m-cfg"}));
+        assert_eq!(m["ok"], true, "{m}");
+        let ca = rpc(json!({"op": "client_alarms", "machine": "m-cfg", "client_alarms": []}));
+        assert_eq!(ca["ok"], true, "{ca}");
+    }
+    let srv_cfg_calls: Vec<String> = std::fs::read_to_string(&git_log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("--get-regexp") || l.contains("--type=bool"))
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        srv_cfg_calls.len(),
+        1,
+        "服务器 12 条请求期间配置未变只应读 1 次 git config：{srv_cfg_calls:?}"
+    );
+
+    // 改服务器配置为 aigit.landHere = false，下一条请求立刻重读并拒收。
+    w.git(&w.server, &["config", "--local", "aigit.landHere", "false"]);
+    let blocked = rpc(json!({"op": "client_alarms", "machine": "m-cfg", "client_alarms": []}));
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert_eq!(blocked["error"], "lands_here_disabled", "{blocked}");
+
+    drop(stdin);
+    let _ = child.wait();
+
+    // 3. 空闲守护跨越多次每秒热检周期（3.5s），配置未变只应在启动时读 1 次，不再每秒起 git config。
+    w.git(
+        &w.server,
+        &["config", "--local", "--unset-all", "aigit.landHere"],
+    );
+    let _ = std::fs::write(&git_log, "");
+    let mut daemon = w
+        .cmd(std::path::Path::new(common::UPSTREAM), &a.repo)
+        .env("PATH", &wrapped_path)
+        .args(["_daemon"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let git_a = Git::discover(&a.repo, false).unwrap();
+    wait_for_ok(
+        "守护持锁运行中",
+        || match aigit_upstream::daemon::running(&git_a).unwrap() {
+            Some(pid) if pid != 0 => Ok(()),
+            other => Err(format!("daemon::running() = {other:?}")),
+        },
+    );
+    std::thread::sleep(std::time::Duration::from_millis(3500));
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let daemon_cfg_calls: Vec<String> = std::fs::read_to_string(&git_log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("--get-regexp") || l.contains("--type=bool"))
+        .map(String::from)
+        .collect();
+    assert!(
+        daemon_cfg_calls.len() <= 2,
+        "空闲守护跨越 3.5 秒不得每秒重读配置（客户端+服务端各最多 1 次）：{daemon_cfg_calls:?}"
     );
 }

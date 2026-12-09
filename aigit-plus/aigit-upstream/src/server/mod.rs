@@ -11,13 +11,14 @@
 mod mail;
 mod main_in;
 
+use crate::config::Config;
 use crate::mail::MailBox;
 use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
 use aigit_plugin_kit::center::{Stream, StreamBreak};
 use aigit_plugin_kit::fsutil::{FileLock, lock_exclusive, try_lock_exclusive};
-use aigit_plugin_kit::git::{Git, MAIN_REF};
+use aigit_plugin_kit::git::{ConfigWatch, Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -117,6 +118,8 @@ pub struct Server {
     pub git: Git,
     /// 复用同一条 `aigit request --stream` 子进程；流断了自动重开。
     stream: Mutex<Option<Stream>>,
+    /// 配置文件戳未变时复用上次读到的 `Config`，不起 `git config`。
+    config_watch: Mutex<ConfigWatch<Config>>,
 }
 
 pub(super) fn can_retry_after_send(req: &Value) -> bool {
@@ -147,10 +150,12 @@ impl Server {
     }
 
     fn open_with_git(path: &Path, git: Git, run: Runner) -> Result<Self> {
+        let config_watch = Mutex::new(ConfigWatch::new(&git.common_dir));
         let server = Self {
             run,
             git,
             stream: Mutex::new(None),
+            config_watch,
         };
         let said = server.request(&json!({"op": "main"}));
         if said["ok"] != true {
@@ -231,6 +236,12 @@ impl Server {
         MailBox::open(&self.git.data_dir)
     }
 
+    fn check_server_role(&self) -> Result<()> {
+        let mut watch = self.config_watch.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = watch.get_or_load(|| Config::load(&self.git))?;
+        crate::role::check(cfg, crate::role::Need::ServerRpc)
+    }
+
     /// 服务器唯一请求入口：在连接会话 `conn` 上核对权限并处理请求。
     /// 出了错也给一个回答（`ok` 是 `false`），不断开连接。
     pub fn handle_in_session(&self, conn: &mut ConnSession, req: &Value) -> Value {
@@ -238,14 +249,10 @@ impl Server {
         if !SERVER_OPS.contains(&op) && !FORWARDED.contains(&op) {
             return fail("usage", format!("服务器不认识的请求：{op}"));
         }
-        if needs_server_role_check(op) {
-            let cfg = match crate::config::Config::load(&self.git) {
-                Ok(c) => c,
-                Err(e) => return e.to_json(),
-            };
-            if let Err(e) = crate::role::check(&cfg, crate::role::Need::ServerRpc) {
-                return e.to_json();
-            }
+        if needs_server_role_check(op)
+            && let Err(e) = self.check_server_role()
+        {
+            return e.to_json();
         }
         let _write_lock = if is_write_op(op) {
             if conn.epoch.is_none() || conn.machine.is_empty() {

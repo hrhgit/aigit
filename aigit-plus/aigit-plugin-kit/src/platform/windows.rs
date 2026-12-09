@@ -4,6 +4,7 @@ use super::on_path;
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,30 @@ const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const STILL_ACTIVE: u32 = 259;
 const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+const OPEN_EXISTING: u32 = 3;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const INVALID_HANDLE_VALUE: *mut c_void = -1isize as *mut c_void;
+
+#[repr(C)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+#[repr(C)]
+struct ByHandleFileInformation {
+    file_attributes: u32,
+    creation_time: FileTime,
+    last_access_time: FileTime,
+    last_write_time: FileTime,
+    volume_serial_number: u32,
+    file_size_high: u32,
+    file_size_low: u32,
+    number_of_links: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
 
 #[repr(C)]
 struct JobObjectBasicLimitInformation {
@@ -70,6 +95,16 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
     fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
     fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> i32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sec: *mut c_void,
+        disp: u32,
+        flags: u32,
+        tmpl: *mut c_void,
+    ) -> *mut c_void;
+    fn GetFileInformationByHandle(handle: *mut c_void, info: *mut ByHandleFileInformation) -> i32;
 }
 
 pub fn hostname() -> Option<String> {
@@ -298,6 +333,44 @@ pub fn is_transient_fs_lock_error(err: &io::Error) -> bool {
 
 pub fn file_inode(_meta: &Metadata) -> u64 {
     0
+}
+
+pub fn file_stamp(path: &Path) -> Option<super::FileStamp> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated; access=0 queries metadata only.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_ALL,
+            null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `handle` is valid and `info` points to writable memory.
+    let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+    unsafe {
+        CloseHandle(handle);
+    }
+    if ok == 0 {
+        return None;
+    }
+    let info = unsafe { info.assume_init() };
+    let idx = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    let len = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+    let mtime = (u64::from(info.last_write_time.high) << 32) | u64::from(info.last_write_time.low);
+    Some(super::FileStamp {
+        id: super::FileIdentity::new(u64::from(info.volume_serial_number), idx),
+        len,
+        modified: u128::from(mtime),
+    })
 }
 
 pub fn set_executable(_path: &Path) -> io::Result<()> {

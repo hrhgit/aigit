@@ -2,6 +2,7 @@
 
 mod diff;
 mod discover;
+mod watch;
 
 pub use diff::{
     ConfigOriginEntry, DiffEntry, DiffHunk, cat_file_batch, cat_file_batch_at,
@@ -11,6 +12,7 @@ pub use discover::{
     RepoDirs, command_at, command_for, discover_dirs, is_reftable, lookup_packed_ref,
     normalize_repo_path, resolve_ref_fast,
 };
+pub use watch::ConfigWatch;
 
 use crate::{Error, Result, err, platform};
 use std::path::{Path, PathBuf};
@@ -111,14 +113,115 @@ fn config_records_from(
     }
 }
 
-fn parse_config_pairs(records: Vec<String>) -> Vec<(String, String)> {
+fn parse_config_pairs_opt(records: Vec<String>) -> Vec<(String, Option<String>)> {
     records
         .into_iter()
         .map(|rec| match rec.split_once('\n') {
-            Some((key, val)) => (key.to_string(), val.to_string()),
-            None => (rec, String::new()),
+            Some((key, val)) => (key.to_string(), Some(val.to_string())),
+            None => (rec, None),
         })
         .collect()
+}
+
+fn parse_config_pairs(records: Vec<String>) -> Vec<(String, String)> {
+    parse_config_pairs_opt(records)
+        .into_iter()
+        .map(|(k, v)| (k, v.unwrap_or_default()))
+        .collect()
+}
+
+/// 按 `git config --type=bool` 同一套规则解析原始配置值（`None` 表示只写键不写值）：
+/// - `None` -> `true`；`Some("")` -> `false`；
+/// - 大小写不敏感 `true`/`yes`/`on` -> `true`，`false`/`no`/`off` -> `false`；
+/// - 合法的 git 32 位有符号整数（十进制、`0x` 十六进制、`0` 八进制、可选 `k`/`m`/`g` 单位）-> 非 0 为 `true`、0 为 `false`；
+/// - 其它值按 git 一致格式报 `config` 错。
+pub fn parse_bool(key: &str, value: Option<&str>) -> Result<bool> {
+    let Some(raw) = value else {
+        return Ok(true);
+    };
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    if raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("on")
+    {
+        return Ok(true);
+    }
+    if raw.eq_ignore_ascii_case("false")
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("off")
+    {
+        return Ok(false);
+    }
+    if let Some(n) = parse_git_int(raw) {
+        return Ok(n != 0);
+    }
+    err(
+        "config",
+        format!(
+            "读配置 {key} 失败：fatal: bad boolean config value '{raw}' for '{}'",
+            key.to_ascii_lowercase()
+        ),
+    )
+}
+
+/// 照 git `config.c::git_parse_signed` 解析 32 位有符号整数（允许前导空白与 `k`/`m`/`g` 单位）。
+fn parse_git_int(raw: &str) -> Option<i32> {
+    let s = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    if s.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let (radix, digits_and_unit) =
+        if let Some(hex) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16u32, hex)
+        } else if rest.starts_with('0') && rest.len() > 1 {
+            let second = rest.as_bytes()[1];
+            if second.is_ascii_digit() {
+                (8u32, rest)
+            } else {
+                (10u32, rest)
+            }
+        } else {
+            (10u32, rest)
+        };
+    let digit_end = digits_and_unit
+        .bytes()
+        .position(|b| !(b as char).is_digit(radix))
+        .unwrap_or(digits_and_unit.len());
+    if digit_end == 0 {
+        return None;
+    }
+    let digits = &digits_and_unit[..digit_end];
+    let unit = &digits_and_unit[digit_end..];
+    let mult: i128 = match unit {
+        "" => 1,
+        "k" | "K" => 1024,
+        "m" | "M" => 1024 * 1024,
+        "g" | "G" => 1024 * 1024 * 1024,
+        _ => return None,
+    };
+    let mut mag: i128 = 0;
+    for b in digits.bytes() {
+        let d = i128::from((b as char).to_digit(radix)?);
+        mag = mag.checked_mul(i128::from(radix))?.checked_add(d)?;
+        if mag > i128::from(i32::MAX) + 1 {
+            return None;
+        }
+    }
+    let scaled = mag.checked_mul(mult)?;
+    let signed = if neg { -scaled } else { scaled };
+    i32::try_from(signed).ok()
 }
 
 /// 在 `cwd` 里直接跑一次 `git config --null --get-regexp <regex>`（无需先 `Git::discover`）。
@@ -206,6 +309,13 @@ impl Git {
     pub fn config_regexp(&self, regex: &str) -> Result<Vec<(String, String)>> {
         let records = self.config_records(regex, &["--get-regexp", regex])?;
         Ok(parse_config_pairs(records))
+    }
+
+    /// 同 [`Self::config_regexp`]，保留无值键（`None`）与空值（`Some("")`）的区别，
+    /// 便于配合 [`parse_bool`] 在一次正则查询内解析布尔配置项。
+    pub fn config_regexp_opt(&self, regex: &str) -> Result<Vec<(String, Option<String>)>> {
+        let records = self.config_records(regex, &["--get-regexp", regex])?;
+        Ok(parse_config_pairs_opt(records))
     }
 
     /// 仅本仓库（`--local`）一个配置项的所有值（NUL 分隔），不读全局/系统配置。

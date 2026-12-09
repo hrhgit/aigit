@@ -298,19 +298,7 @@ pub fn check(cfg: &Config, need: Need) -> Result<()> {
                     "目标仓库配置为客户端角色（含 aigit-upstream.remote 或 role=client），拒绝作为服务器同步",
                 );
             }
-            if !cfg.lands_here {
-                return crate::err(
-                    "lands_here_disabled",
-                    "服务器仓库设置了 aigit.landHere false，无法推进主干落地，已拒绝同步；请检查服务器 git config aigit.landHere",
-                );
-            }
-            if cfg.has_pre_land || cfg.has_on_event {
-                return crate::err(
-                    "role_conflict",
-                    "服务器仓库仍登记了客户端钩子（aigit.preLand / aigit.onEvent），拒绝作为服务器同步",
-                );
-            }
-            Ok(())
+            check_server_fatal(cfg)
         }
         Need::ServerOnly => {
             if cfg.role.role != Role::Server {
@@ -319,12 +307,30 @@ pub fn check(cfg: &Config, need: Need) -> Result<()> {
                     "当前仓库不是服务器角色，不能向远端信箱写入命令（请先在服务器仓库运行 aigit upstream install --server）",
                 );
             }
-            if let Some((code, msg)) = cfg.role.conflicts.first()
-                && *code == "role_conflict"
-            {
-                return crate::err("role_conflict", msg.clone());
-            }
-            Ok(())
+            check_server_fatal(cfg)
         }
     }
+}
+
+/// 服务器致命配置冲突的统一判断（`Need::ServerRpc` 与 `Need::ServerOnly` 共用）：
+/// 检查全部冲突，只要命中 `lands_here_disabled` 或 `role_conflict` 就拒。
+fn check_server_fatal(cfg: &Config) -> Result<()> {
+    if !cfg.lands_here {
+        return crate::err(
+            "lands_here_disabled",
+            "服务器仓库设置了 aigit.landHere false，无法推进主干落地，已拒绝同步；请检查服务器 git config aigit.landHere",
+        );
+    }
+    if cfg.has_pre_land || cfg.has_on_event {
+        return crate::err(
+            "role_conflict",
+            "服务器仓库仍登记了客户端钩子（aigit.preLand / aigit.onEvent），拒绝作为服务器同步",
+        );
+    }
+    for (code, msg) in &cfg.role.conflicts {
+        if *code == "lands_here_disabled" || *code == "role_conflict" {
+            return crate::err(*code, msg.clone());
+        }
+    }
+    Ok(())
 }

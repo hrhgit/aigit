@@ -125,6 +125,20 @@ pub fn file_inode(meta: &Metadata) -> u64 {
     meta.ino()
 }
 
+pub fn file_stamp(path: &Path) -> Option<super::FileStamp> {
+    let m = std::fs::metadata(path).ok()?;
+    let modified = m
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(super::FileStamp {
+        id: super::FileIdentity::new(m.dev(), m.ino()),
+        len: m.len(),
+        modified,
+    })
+}
+
 pub fn set_executable(path: &Path) -> io::Result<()> {
     let mode = std::fs::metadata(path)?.permissions().mode();
     std::fs::set_permissions(path, Permissions::from_mode(mode | 0o111))

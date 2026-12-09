@@ -8,7 +8,7 @@ use crate::link::Link;
 use crate::machine::{Machine, SERVER_SEQ};
 use crate::pipe::PipeLink;
 use crate::reaction::{self, Reaction};
-use aigit_plugin_kit::git::Git;
+use aigit_plugin_kit::git::{ConfigWatch, Git};
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -175,13 +175,14 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
     // 等 state.db 完成建表后再向 daemon.lock 写 PID，让 `start` 返回后紧跟的只读 `status` 立即可读。
     guard.publish_pid(&machine.state, pid)?;
     let local = watch_local(git);
+    let mut cfg_watch = ConfigWatch::new(&git.common_dir);
     let mut backoff = Backoff::default();
     loop {
         if !git.data_dir.is_dir() {
             return Ok(()); // 仓库没了
         }
-        let mut cfg = match Config::load(git) {
-            Ok(cfg) => cfg,
+        let mut cfg = match cfg_watch.get_or_load(|| Config::load(git)) {
+            Ok(cfg) => cfg.clone(),
             Err(e) => {
                 let _ = machine.state.alarm("config", &e.message, clock.unix());
                 eprintln!("aigit-upstream：读配置出错：{}", e.message);
@@ -205,6 +206,7 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
                 &mut machine,
                 &mut link,
                 &mut cfg,
+                &mut cfg_watch,
                 &local,
                 clock,
                 &mut backoff,
@@ -231,13 +233,20 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
     }
 }
 
-/// 热检配置：角色变化或配错立刻退出；仅 `interval`/`alarmAfter` 变化原位生效；连接参数变化或读错则重连。
-fn reload_config(machine: &Machine, cfg: &mut Config) -> Reload {
-    let now = match Config::load(&machine.git) {
-        Ok(now) => now,
+/// 热检配置：文件戳未变不起 `git config`；角色变化或配错立刻退出；仅 `interval`/`alarmAfter` 变化原位生效；连接参数变化或读错则重连。
+fn reload_config(
+    machine: &Machine,
+    cfg: &mut Config,
+    cfg_watch: &mut ConfigWatch<Config>,
+) -> Reload {
+    let (now, changed) = match cfg_watch.get_or_load_changed(|| Config::load(&machine.git)) {
+        Ok(res) => res,
         Err(_) => return Reload::Reconnect,
     };
-    if let Err(e) = crate::role::check(&now, crate::role::Need::Client) {
+    if !changed {
+        return Reload::Keep;
+    }
+    if let Err(e) = crate::role::check(now, crate::role::Need::Client) {
         eprintln!(
             "aigit-upstream：角色或远端变化，本机服务退出：{}",
             e.message
@@ -248,10 +257,10 @@ fn reload_config(machine: &Machine, cfg: &mut Config) -> Reload {
         return Reload::Reconnect;
     }
     let _ = machine.state.clear_alarm("config");
-    if cfg.connection_changed(&now) {
+    if cfg.connection_changed(now) {
         return Reload::Reconnect;
     }
-    *cfg = now;
+    *cfg = now.clone();
     Reload::Keep
 }
 
@@ -261,11 +270,12 @@ enum WakeBy {
     Timer,
 }
 
-/// 等待下一次同步触发（本机事件、服务器推送、定时兜底，期间每秒检查一次配置热变更）。
+/// 等待下一次同步触发（本机事件、服务器推送、定时兜底，期间每秒检查一次配置文件戳热变更）。
 fn wait_next(
     machine: &Machine,
     link: &mut PipeLink,
     cfg: &mut Config,
+    cfg_watch: &mut ConfigWatch<Config>,
     local: &Receiver<LocalWake>,
 ) -> std::result::Result<WakeBy, LoopEnd> {
     let mut waited = Duration::ZERO;
@@ -289,7 +299,7 @@ fn wait_next(
         waited += Duration::from_millis(100);
         if waited - last_cfg >= Duration::from_secs(1) {
             last_cfg = waited;
-            match reload_config(machine, cfg) {
+            match reload_config(machine, cfg, cfg_watch) {
                 Reload::Keep => {}
                 Reload::Reconnect => return Err(LoopEnd::Reconnect),
                 Reload::Exit => return Err(LoopEnd::Exit),
@@ -306,6 +316,7 @@ fn connected(
     machine: &mut Machine,
     link: &mut PipeLink,
     cfg: &mut Config,
+    cfg_watch: &mut ConfigWatch<Config>,
     local: &Receiver<LocalWake>,
     clock: &dyn Clock,
     backoff: &mut Backoff,
@@ -350,7 +361,7 @@ fn connected(
                         e.code, e.message
                     );
                     clock.sleep(backoff.wait());
-                    match reload_config(machine, cfg) {
+                    match reload_config(machine, cfg, cfg_watch) {
                         Reload::Keep => {}
                         Reload::Reconnect => return LoopEnd::Reconnect,
                         Reload::Exit => return LoopEnd::Exit,
@@ -361,7 +372,7 @@ fn connected(
                     let _ = reaction::record_pass_error(machine, cfg, clock, &e);
                     eprintln!("aigit-upstream：同步出错（{}）：{}", e.code, e.message);
                     clock.sleep(backoff.wait());
-                    match reload_config(machine, cfg) {
+                    match reload_config(machine, cfg, cfg_watch) {
                         Reload::Keep => {}
                         Reload::Reconnect => return LoopEnd::Reconnect,
                         Reload::Exit => return LoopEnd::Exit,
@@ -370,7 +381,7 @@ fn connected(
                 }
             },
         }
-        let wake = match wait_next(machine, link, cfg, local) {
+        let wake = match wait_next(machine, link, cfg, cfg_watch, local) {
             Ok(w) => w,
             Err(end) => return end,
         };
@@ -381,7 +392,7 @@ fn connected(
         {
             clock.sleep(interval);
         }
-        match reload_config(machine, cfg) {
+        match reload_config(machine, cfg, cfg_watch) {
             Reload::Keep => {}
             Reload::Reconnect => return LoopEnd::Reconnect,
             Reload::Exit => return LoopEnd::Exit,

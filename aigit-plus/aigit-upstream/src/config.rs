@@ -1,5 +1,5 @@
-//! 配置：一次 `git config --null --get-regexp` 读出全部相关配置（外加按需一次
-//! `kit::Git::config_bool` 解析 `aigit.landHere`），解析成单一结构往下传。
+//! 配置：一次 `git config --null --get-regexp` 读出全部相关配置（含按 git 规则解析
+//! `aigit.landHere`），解析成单一结构往下传。
 
 use crate::install::LAND_HERE_KEY;
 use crate::role::{RoleInput, RoleReport};
@@ -45,54 +45,57 @@ pub struct Config {
     pub remotes: BTreeMap<String, String>,
     /// 基于本次配置快照计算的角色、冲突与警告。
     pub role: RoleReport,
+    /// 数据目录（用于 `with_remote` 重算角色）。
+    data_dir: PathBuf,
 }
 
 impl Config {
-    /// 一次读完插件所需的全部配置并解析角色（最多起 2 个 `git config` 进程；未设 `aigit.landHere` 时仅 1 个）。
+    /// 一次读完插件所需的全部配置并解析角色（始终只起 1 个 `git config` 进程）。
     pub fn load(git: &Git) -> Result<Self> {
-        let entries = git.config_regexp(CONFIG_REGEXP)?;
+        let entries = git.config_regexp_opt(CONFIG_REGEXP)?;
         let mut role_raw = None;
         let mut remote = None;
         let mut remote_auto = None;
         let mut interval_raw = None;
         let mut ssh = None;
         let mut alarm_after_raw = None;
-        let mut land_here_set = false;
+        let mut land_here_raw: Option<Option<String>> = None;
         let mut has_pre_land = false;
         let mut has_on_event = false;
         let mut has_status = false;
         let mut main_branch = None;
         let mut remotes = BTreeMap::new();
 
-        for (key, val) in entries {
+        for (key, val_opt) in entries {
+            let val_ref = val_opt.as_deref().unwrap_or("");
             match key.as_str() {
-                "aigit-upstream.role" => role_raw = non_empty(&val),
-                "aigit-upstream.remote" => remote = non_empty(&val),
-                "aigit-upstream.remoteauto" => remote_auto = non_empty(&val),
-                "aigit-upstream.interval" => interval_raw = Some(val),
-                "aigit-upstream.ssh" => ssh = non_empty(&val),
-                "aigit-upstream.alarmafter" => alarm_after_raw = Some(val),
-                "aigit.landhere" => land_here_set = true,
-                "aigit.preland" if val.trim() == NAME => has_pre_land = true,
-                "aigit.onevent" if val.trim() == NAME => has_on_event = true,
-                "aigit.status" if val.trim() == NAME => has_status = true,
-                "aigit.main" => main_branch = non_empty(&val),
+                "aigit-upstream.role" => role_raw = non_empty(val_ref),
+                "aigit-upstream.remote" => remote = non_empty(val_ref),
+                "aigit-upstream.remoteauto" => remote_auto = non_empty(val_ref),
+                "aigit-upstream.interval" => interval_raw = Some(val_ref.to_string()),
+                "aigit-upstream.ssh" => ssh = non_empty(val_ref),
+                "aigit-upstream.alarmafter" => alarm_after_raw = Some(val_ref.to_string()),
+                "aigit.landhere" => land_here_raw = Some(val_opt),
+                "aigit.preland" if val_ref.trim() == NAME => has_pre_land = true,
+                "aigit.onevent" if val_ref.trim() == NAME => has_on_event = true,
+                "aigit.status" if val_ref.trim() == NAME => has_status = true,
+                "aigit.main" => main_branch = non_empty(val_ref),
                 other => {
                     if let Some(name) = other
                         .strip_prefix("remote.")
                         .and_then(|s| s.strip_suffix(".url"))
                         && !name.is_empty()
                     {
-                        remotes.insert(name.to_string(), val);
+                        remotes.insert(name.to_string(), val_ref.to_string());
                     }
                 }
             }
         }
 
-        let lands_here = if land_here_set {
-            git.config_bool(LAND_HERE_KEY, true)?
-        } else {
-            true
+        let land_here_set = land_here_raw.is_some();
+        let lands_here = match land_here_raw {
+            Some(raw) => aigit_plugin_kit::git::parse_bool(LAND_HERE_KEY, raw.as_deref())?,
+            None => true,
         };
         let interval = parse_duration_secs("aigit-upstream.interval", interval_raw.as_deref(), 1.0);
         let alarm_after = parse_duration_secs(
@@ -125,6 +128,7 @@ impl Config {
             main_branch: main_branch.unwrap_or_else(|| "main".to_string()),
             remotes,
             role,
+            data_dir: git.data_dir.clone(),
         })
     }
 
@@ -192,10 +196,19 @@ impl Config {
         auto == cur || auto.eq_ignore_ascii_case("true")
     }
 
-    /// 构造把 `remote` 暂定为 `name` 的配置副本（供 `install` 写盘前探测连通性）。
+    /// 构造把 `remote` 暂定为 `name` 的配置副本并重算角色（供 `install` 写盘前探测连通性）。
     pub(crate) fn with_remote(&self, name: &str) -> Self {
         let mut copy = self.clone();
         copy.remote = Some(name.to_string());
+        copy.role = crate::role::resolve(RoleInput {
+            configured: copy.role_raw.as_deref(),
+            remote: copy.remote.as_deref(),
+            lands_here_disabled: !copy.lands_here,
+            has_pre_land: copy.has_pre_land,
+            has_on_event: copy.has_on_event,
+            has_status: copy.has_status,
+            data_dir: &copy.data_dir,
+        });
         copy
     }
 
@@ -355,5 +368,47 @@ mod tests {
     fn quoting_survives_quotes() {
         assert_eq!(sq("a b"), "'a b'");
         assert_eq!(sq("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn with_remote_recomputes_role_and_conflicts() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-with-remote-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let out = aigit_plugin_kit::git::output(
+            aigit_plugin_kit::git::command(&root).args(["init", "-q"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.code, 0);
+        let git = Git::discover(&root, false).unwrap();
+
+        let standalone = Config::load(&git).unwrap();
+        assert_eq!(standalone.role.role, crate::role::Role::Standalone);
+        let as_client = standalone.with_remote("origin");
+        assert_eq!(
+            as_client.role.role,
+            crate::role::Role::Client,
+            "with_remote 换了 remote 后应重算角色为 Client"
+        );
+        assert_eq!(as_client.role.remote.as_deref(), Some("origin"));
+
+        let out = git
+            .run(&["config", "--local", "aigit-upstream.role", "server"])
+            .unwrap();
+        assert_eq!(out.code, 0);
+        let srv = Config::load(&git).unwrap();
+        assert_eq!(srv.role.role, crate::role::Role::Server);
+        assert!(srv.role.fatal_conflict.is_none());
+        let srv_with_remote = srv.with_remote("origin");
+        assert!(
+            srv_with_remote.role.fatal_conflict.is_some(),
+            "server 配置经 with_remote 设上 remote 后应重算出 fatal_conflict"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
