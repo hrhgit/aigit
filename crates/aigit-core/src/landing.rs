@@ -77,10 +77,12 @@ fn add(
     }
     // Back in main: no longer one it was put back from.
     db.execute("DELETE FROM dropped WHERE landing=?1", [commit])?;
-    let made = crate::store::landed_candidate(db, commit)?;
-    let mut entry = made.last().copied();
-    // So has one asking for the same version, landed some other way.
+    let mut entry = None;
+    // A landing taken back in the same batch does not advance any request:
+    // neither the one that made this candidate nor one asking for the same version.
     if !taken.contains(commit) {
+        let made = crate::store::landed_candidate(db, commit)?;
+        entry = made.last().copied();
         let asked = column(
             db,
             "SELECT id FROM queue WHERE change_id=?1 AND version=?2 AND kind='land' ORDER BY id",

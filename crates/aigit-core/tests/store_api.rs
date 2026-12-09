@@ -173,3 +173,70 @@ fn store_meta_helpers_and_try_take_lock_contract() {
     drop(first);
     assert!(try_take(&second).unwrap());
 }
+
+#[test]
+fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
+    let repo = Repo::new("reverted-candidate-same-batch");
+    let base = repo.commit("base");
+    let base_tree = repo.git(&["rev-parse", &format!("{base}^{{tree}}")]);
+    repo.git(&["config", "aigit.landHere", "false"]);
+    let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
+
+    let change = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tree1 = {
+        fs::write(repo.dir().join("a.txt"), "from-a\n").unwrap();
+        repo.git(&["add", "a.txt"]);
+        repo.git(&["write-tree"])
+    };
+    let v1 = publish_version(&store, change, &tree1, &base, "add a");
+    let enq = request::handle(
+        &store,
+        &json!({"op": "enqueue", "change": change, "version": v1}),
+    )
+    .unwrap();
+    let entry_id = enq["entry"].as_i64().unwrap();
+
+    // `aigit.landHere = false` builds `candidate`, records it on the queue row,
+    // and leaves the entry in `waiting` without advancing `refs/aigit/main`.
+    aigit_core::queue::run(&store, &|_| {}).unwrap();
+    let waiting = request::handle(&store, &json!({"op": "entry", "entry": entry_id})).unwrap();
+    assert_eq!(waiting["state"], "waiting", "{waiting}");
+    let cand = waiting["candidate"]
+        .as_str()
+        .expect("waiting entry should record candidate")
+        .to_string();
+    assert_eq!(
+        store.git.ref_commit(MAIN).unwrap().as_deref(),
+        Some(base.as_str())
+    );
+
+    // Advance main in a single batch to `[cand, r1]` where `r1` reverts `cand`.
+    let revert_msg = format!("revert a\n\nAigit-Revert: {cand}\n");
+    let r1 = store
+        .git
+        .commit_tree(
+            &base_tree,
+            &[&cand],
+            &revert_msg,
+            &store.git.ident(),
+            1_700_000_010,
+        )
+        .unwrap();
+    assert!(
+        store
+            .git
+            .update_ref(MAIN, &r1, Some(&base), None)
+            .unwrap()
+            .is_at_target()
+    );
+    assert_eq!(store.reconcile().unwrap(), r1);
+
+    let after = request::handle(&store, &json!({"op": "entry", "entry": entry_id})).unwrap();
+    assert_eq!(
+        after["state"], "waiting",
+        "same-batch reverted landing must not mark its candidate entry landed: {after}"
+    );
+    let shown = request::handle(&store, &json!({"op": "show", "id": change})).unwrap();
+    assert_eq!(shown["landed"][0]["main"], cand.as_str(), "{shown}");
+    assert_eq!(shown["landed"][0]["reverted"], r1.as_str(), "{shown}");
+}
