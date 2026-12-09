@@ -17,7 +17,7 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// 崩溃残留的 `*.tmp` 文件超过这个时间就可以清理（默认 1 小时）。
 pub const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
@@ -186,6 +186,86 @@ fn lexical(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// 尽力规范化路径：只读（不建目录），先 `canonicalize`；遇到不存在或断连 FUSE（`ENOTCONN`）
+/// 时跟踪非悬空符号链接，再规范化最长现存祖先目录并拼回尾段。
+pub fn normalize_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut cur = lexical(&abs);
+    // 最多跟踪 40 跳符号链接（防环），保留悬空符号链接本身以便调用方检出。
+    for _ in 0..40 {
+        if let Ok(canon) = fs::canonicalize(&cur) {
+            return canon;
+        }
+        if let Ok(lmeta) = fs::symlink_metadata(&cur)
+            && lmeta.file_type().is_symlink()
+            && let Ok(target) = fs::read_link(&cur)
+        {
+            let next = if target.is_absolute() {
+                lexical(&target)
+            } else {
+                lexical(&cur.parent().unwrap_or_else(|| Path::new("")).join(target))
+            };
+            // 若目标只是 NotFound（悬空符号链接），停在链接本身不展开。
+            if let Err(e) = fs::metadata(&next)
+                && e.kind() == io::ErrorKind::NotFound
+            {
+                break;
+            }
+            cur = next;
+            continue;
+        }
+        break;
+    }
+    let mut tail = Vec::new();
+    let mut probe = cur.as_path();
+    while let Some(name) = probe.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        if let Ok(canon_parent) = fs::canonicalize(parent) {
+            let mut out = canon_parent;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return out;
+        }
+        probe = parent;
+    }
+    cur
+}
+
+/// 带指数退避的等待：先立刻轮询一次，未就绪时在 `timeout` 内以 `initial` 起倍增至 `max_step`
+/// 退避重试；`poll` 返回 `Ok(Some(v))` 立刻成功，`Err(e)` 立刻中断传播，超时返回 `Ok(None)`。
+pub fn wait_backoff<T, E>(
+    timeout: Duration,
+    initial: Duration,
+    max_step: Duration,
+    mut poll: impl FnMut() -> std::result::Result<Option<T>, E>,
+) -> std::result::Result<Option<T>, E> {
+    if let Some(v) = poll()? {
+        return Ok(Some(v));
+    }
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let start = Instant::now();
+    let mut step = initial.max(Duration::from_millis(1));
+    let cap = max_step.max(step);
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return Ok(None);
+        }
+        let sleep_for = step.min(timeout - elapsed);
+        std::thread::sleep(sleep_for);
+        if let Some(v) = poll()? {
+            return Ok(Some(v));
+        }
+        step = step.saturating_mul(2).min(cap);
+    }
 }
 
 /// 两个路径是否指向同一个目录（先做词法比较，不等再 `canonicalize()` 处理软链）。
@@ -379,5 +459,69 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn normalize_path_cleans_nonexistent_and_preserves_dangling_symlink() {
+        let root = temp_root("norm");
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let real_canon = real.canonicalize().unwrap();
+
+        assert_eq!(
+            normalize_path(&real.join("..").join("real").join("missing").join("sub")),
+            real_canon.join("missing").join("sub")
+        );
+        // Never creates missing directories on disk.
+        assert!(!real.join("missing").exists());
+
+        #[cfg(unix)]
+        {
+            let link = root.join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(
+                normalize_path(&link.join("child")),
+                real_canon.join("child")
+            );
+
+            let dangling = root.join("dangling");
+            std::os::unix::fs::symlink(root.join("nowhere"), &dangling).unwrap();
+            let got = normalize_path(&dangling);
+            assert_eq!(got, root.canonicalize().unwrap().join("dangling"));
+            assert!(fs::symlink_metadata(&got).unwrap().file_type().is_symlink());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wait_backoff_returns_immediately_propagates_err_and_times_out() {
+        let mut calls = 0u32;
+        let ok: std::result::Result<Option<u32>, &str> = wait_backoff(
+            Duration::from_millis(200),
+            Duration::from_millis(2),
+            Duration::from_millis(20),
+            || {
+                calls += 1;
+                Ok((calls >= 3).then_some(calls))
+            },
+        );
+        assert_eq!(ok, Ok(Some(3)));
+
+        let err: std::result::Result<Option<u32>, &str> = wait_backoff(
+            Duration::from_millis(200),
+            Duration::from_millis(2),
+            Duration::from_millis(20),
+            || Err("stop"),
+        );
+        assert_eq!(err, Err("stop"));
+
+        let timed: std::result::Result<Option<u32>, &str> = wait_backoff(
+            Duration::from_millis(25),
+            Duration::from_millis(5),
+            Duration::from_millis(15),
+            || Ok(None),
+        );
+        assert_eq!(timed, Ok(None));
     }
 }

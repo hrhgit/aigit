@@ -10,11 +10,20 @@ pub const BROKEN_PIPE: i32 = 141;
 
 /// 写一行到标准输出。读的一头关掉了就安静退出；别的写错误写到标准错误。
 pub fn line(text: impl Display) {
+    line_or(text, || {});
+}
+
+/// 同 [`line`]，但遇到 `BrokenPipe` 时先调用 `on_broken_pipe`（例如卸载挂载点）再以 141 退出。
+pub fn line_or(text: impl Display, on_broken_pipe: impl FnOnce()) {
     let mut out = std::io::stdout().lock();
     let wrote = writeln!(out, "{text}").and_then(|()| out.flush());
     match wrote {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::BrokenPipe => std::process::exit(BROKEN_PIPE),
+        Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+            drop(out);
+            on_broken_pipe();
+            std::process::exit(BROKEN_PIPE);
+        }
         Err(e) => eprintln!("写标准输出出错：{e}"),
     }
 }
