@@ -33,6 +33,18 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
     if wd.settle_follow(store, note_main_branch)? {
         return Ok(true);
     }
+    // A previous merge already wrote main into the files and has no unresolved
+    // conflict markers left (e.g. interrupted at `merge_index`/`merge_head` or
+    // resolved by an older CLI): finish moving HEAD and git's index first.
+    let mut finalized_merge = false;
+    if wd.state.merging.is_some()
+        && wd.state.unresolved.is_empty()
+        && super::git_busy(&wd.gitdir).is_none()
+    {
+        let tree = wd.snapshot()?;
+        wd.finalize_with(store, &tree, note_main_branch)?;
+        finalized_merge = wd.state.merging.is_none();
+    }
     // Half way through something: for a command run here to finish.
     if wd.midway().is_some() {
         return Ok(false);
@@ -50,7 +62,7 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
             wd.save()?;
         }
         close_at_main(store, wd, &main_now)?;
-        return Ok(false);
+        return Ok(finalized_merge);
     }
     // Its landing is waiting in the queue. The command that asked for it
     // takes main in when that is done, or the next one run here does.
@@ -115,7 +127,7 @@ fn close_at_main(store: &Store, wd: &mut WorkDir, main_now: &str) -> Result<()> 
     let had_trust = wd.state.index_tree.is_some();
     let head = wd.head()?;
     let tree = wd.snapshot()?;
-    if let Some(ended) = end_if_done(store, wd, &tree, main_now, true, Some(&st))? {
+    if let Some(ended) = end_if_done(store, wd, &tree, main_now, Some(&st))? {
         if ended.reason == "landed" {
             wd.state.last_landed = Some(LastLanded {
                 change: ended.change,
@@ -151,7 +163,7 @@ impl WorkDir {
         if self.state.merging.is_none()
             && self.state.unresolved.is_empty()
             && self.base(store).ok().as_deref() == Some(main)
-            && let Some(ended) = end_if_done(store, self, merged, main, true, None)?
+            && let Some(ended) = end_if_done(store, self, merged, main, None)?
             && ended.reason == "landed"
         {
             self.state.last_landed = Some(LastLanded {
@@ -293,6 +305,9 @@ pub(super) fn report_with(
             // A program asked to bring this main in (`aigit.followCommand`)
             // that nobody has yet looked at the files after.
             "following": wd.state.following.as_ref().map(|f| f.main.clone()),
+            // Main already written into the files (`aigit merge` / interrupted sync),
+            // waiting for HEAD and git's index to finish catching up.
+            "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),
             "published": out.published,
             "pending": out.pending,
             "unresolved": wd.state.unresolved,

@@ -309,6 +309,11 @@ pub(crate) fn work_text(r: &Value) -> String {
         lines.push(format!(
             "这些文件里有冲突标记要解，解完运行 aigit sync：{unresolved}"
         ));
+    } else if r["merging"].is_string() {
+        let to = short(&r["merging"]);
+        lines.push(format!(
+            "主干 {to} 已并进文件，但 HEAD 还没跟上，运行 aigit sync 把它做完。"
+        ));
     } else if !pending.is_empty() {
         lines.push(format!("有新内容和这里的修改冲突，没有并入：{pending}"));
         lines.push("运行 aigit merge 把冲突写进文件来解。".to_string());

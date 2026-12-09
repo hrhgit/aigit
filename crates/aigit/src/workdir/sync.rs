@@ -4,7 +4,7 @@ use super::report::report_with;
 use super::runner::spawn_runner;
 use super::{Describe, Outcome, StatusSnap, WorkDir, ask, ask_status, clean, strings, text};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::store::{Store, now, test_pause};
+use aigit_core::store::{Store, failpoint, now, test_pause};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -113,7 +113,6 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
             wd,
             &tree,
             &main,
-            false,
             round_status.as_ref().map(|s| &s.value),
         )? {
             out.closed = Some((ended.change, ended.reason));
@@ -127,19 +126,42 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
     Ok(report_with(store, wd, out, true, false)?.0)
 }
 
+/// Whether `st` records a reverted landing whose revert commit is not yet an
+/// ancestor of the change's latest version base. In that case, local files
+/// matching `main` reflect absorbing the revert (e.g. a crash between
+/// `op:"close"` and saving `aigit-work.json` before `revert`), not the author
+/// undoing a new post-revert version.
+fn reverted_without_followup(store: &Store, st: &Value) -> Result<bool> {
+    let Some(landings) = st["landed"].as_array() else {
+        return Ok(false);
+    };
+    let latest_base = st["version"]["base"].as_str();
+    for landing in landings {
+        let Some(rev_main) = landing["reverted"].as_str() else {
+            continue;
+        };
+        let after_revert = match latest_base {
+            Some(base) => store.git.is_ancestor(rev_main, base)?,
+            None => false,
+        };
+        if !after_revert {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The files hold exactly what main holds, and the directory is at main
 /// with nothing half done: everything its change had is in main, or was
 /// taken back out of the files. The change ends, as landed if a landing of
 /// it is in effect, else as empty. The caller has checked that the
-/// directory is at `main` and settled. With `unless_queued` it stays open
-/// while a landing of it is still on its way. Returns details of the closed
-/// change when it ended.
+/// directory is at `main` and settled. Always passes `unless_queued: true`
+/// so an in-flight landing request decides the outcome.
 pub(super) fn end_if_done(
     store: &Store,
     wd: &mut WorkDir,
     tree: &str,
     main: &str,
-    unless_queued: bool,
     known_status: Option<&Value>,
 ) -> Result<Option<ClosedChange>> {
     let Some(change) = wd.state.change.clone() else {
@@ -172,17 +194,22 @@ pub(super) fn end_if_done(
         .and_then(|a| a.iter().rfind(|l| l["reverted"].is_null()))
         .and_then(|l| l["main"].as_str())
         .map(str::to_string);
+    if landed_main.is_none() && reverted_without_followup(store, st)? {
+        wd.forget();
+        wd.save()?;
+        return Ok(None);
+    }
     let reason = if landed_main.is_some() {
         "landed"
     } else {
         "empty"
     };
-    let req =
-        json!({"op": "close", "change": change, "reason": reason, "unless_queued": unless_queued});
+    let req = json!({"op": "close", "change": change, "reason": reason, "unless_queued": true});
     let closed = ask_status(store, req)?;
     if closed.value["change"]["state"] == "open" {
         return Ok(None);
     }
+    failpoint("close_forget");
     let title = text(&st["change"]["title"]);
     wd.forget();
     wd.save()?;

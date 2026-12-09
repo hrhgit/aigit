@@ -2,8 +2,9 @@
 //! and unified change-origin tracking (#19).
 mod common;
 
-use common::{Lab, MAIN};
+use common::{Lab, MAIN, landed};
 use serde_json::json;
+use std::fs;
 
 /// Create a landing commit directly on `refs/aigit/main` without going through
 /// the center's queue (simulating remote fetch/push to `refs/aigit/main`).
@@ -353,4 +354,129 @@ fn dirs_shows_kernel_title_and_hides_externally_closed_changes() {
         "dirs must not show externally closed change as active: {row}"
     );
     assert!(row["title"].is_null(), "{row}");
+}
+
+// M20: `aigit merge` 解完冲突后只跑 `aigit publish`（不跑 `sync`）也能完成 `finalize` 清掉 `merging`，
+// 不挡住后续 `spread`/`#30` 与主检出 `mirror::follow`；`merging` 未收尾时 `status` JSON 与文本都要显式报告。
+#[test]
+fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
+    // Case A: main checkout resolves conflict with `merge` -> edit -> `publish` -> `enqueue` -> `queue run`.
+    let lab = Lab::new("m20-main-publish-after-merge");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.set_line(&repo, "f.txt", 5, "main five");
+    lab.set_line(&w1, "f.txt", 5, "w1 five");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+
+    let merged = lab.ok(&repo, &["merge"]);
+    assert_eq!(merged["unresolved"], json!(["f.txt"]), "{merged}");
+    assert!(
+        merged["merging"].is_string(),
+        "merge must report merging in JSON: {merged}"
+    );
+
+    // Resolve markers and run ONLY `publish` (no `sync`).
+    lab.set_line(&repo, "f.txt", 5, "both five");
+    let pub_r = lab.ok(&repo, &["publish"]);
+    assert!(
+        pub_r["merging"].is_null(),
+        "publish after resolving merge must finalize merging: {pub_r}"
+    );
+    assert_eq!(pub_r["unresolved"], json!([]), "{pub_r}");
+    assert_eq!(pub_r["behind"], false, "{pub_r}");
+
+    // Enqueue and run queue: main checkout catches up cleanly, closes change (#30), no branch_apart.
+    let c1 = pub_r["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let v = pub_r["published"].as_str().unwrap().to_string();
+    let enq = lab.request(json!({"op": "enqueue", "change": c1, "version": v}));
+    assert_eq!(enq.code, 0, "{}", enq.out);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    let st = lab.ok(&repo, &["status", "--no-plugins"]);
+    assert!(st["merging"].is_null(), "{st}");
+    assert!(
+        st["status"].is_null(),
+        "change must auto-close via #30: {st}"
+    );
+    assert_eq!(st["mirror"]["state"], "level", "{st}");
+    assert_eq!(
+        lab.ok(&repo, &["show", &c1])["change"]["close_reason"],
+        "landed"
+    );
+
+    // Case B: interrupted merge (`merge_index` failpoint leaves `merging` with empty `unresolved`):
+    // `status` JSON and text both report `merging`, and idle `catch_up` can finish it.
+    let lab = Lab::new("m20-status-merging");
+    lab.no_follow();
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "w1-two");
+    lab.set_line(&w2, "f.txt", 9, "w2-nine");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    let m1 = lab.main();
+
+    let died = lab.run(&w1, &["sync"], &[("AIGIT_FAILPOINT", "merge_index")], None);
+    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+
+    let st = lab.ok(&w1, &["status", "--no-plugins"]);
+    assert_eq!(
+        st["merging"],
+        json!(m1),
+        "status JSON must expose pending merging commit: {st}"
+    );
+    let txt = lab.text(&w1, &["status", "--no-plugins"]);
+    assert!(
+        txt.contains("HEAD 还没跟上") && txt.contains("aigit sync"),
+        "status text must mention pending merging: {txt}"
+    );
+
+    // Re-enabling follow and advancing main lets catch_up finalize the resolved merging state.
+    lab.git(&repo, &["config", "--unset", "aigit.follow"]);
+    lab.write(&w2, "extra.txt", "extra\n");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), lab.main());
+    assert!(lab.ok(&w1, &["status", "--no-plugins"])["merging"].is_null());
+}
+
+// L13: `git worktree move` 移动工作目录后，`show.dir.gone` 必须按 `<git_dir>/gitdir` 的实际路径判为 `false`；
+// 真正删掉移动后的目录后，`show.dir.gone` 才为 `true`。
+#[test]
+fn show_dir_gone_follows_git_worktree_move() {
+    let lab = Lab::new("l13-worktree-move");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "moved-edit");
+    lab.ok(&w1, &["publish"]);
+    let c1 = lab.change(&w1);
+
+    let w1_moved = lab.root.join("w1-moved");
+    lab.git(
+        &repo,
+        &[
+            "worktree",
+            "move",
+            w1.to_str().unwrap(),
+            w1_moved.to_str().unwrap(),
+        ],
+    );
+
+    let shown = lab.ok(&repo, &["show", &c1]);
+    assert_eq!(shown["change"]["state"], "open", "{shown}");
+    assert_eq!(
+        shown["dir"]["gone"], false,
+        "dir.gone must be false after git worktree move: {shown}"
+    );
+
+    // Deleting the moved directory without pruning must now report dir.gone = true.
+    fs::remove_dir_all(&w1_moved).unwrap();
+    let shown_after_rm = lab.ok(&repo, &["show", &c1]);
+    assert_eq!(
+        shown_after_rm["dir"]["gone"], true,
+        "dir.gone must be true after removing moved worktree directory: {shown_after_rm}"
+    );
 }

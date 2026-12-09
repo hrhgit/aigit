@@ -5,8 +5,9 @@ use aigit_core::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const STATE: &str = "aigit-work.json";
 /// In a work directory's git directory: an id of its own, made when it first
@@ -73,6 +74,26 @@ fn dir_id(gitdir: &Path) -> Option<String> {
     Some(text.trim().to_string()).filter(|id| !id.is_empty())
 }
 
+/// The live worktree root path on disk for `git_dir` (relative to `common`).
+/// Follows `<gitdir>/gitdir` so `git worktree move` does not leave `dir.gone`
+/// falsely true while the moved worktree is still present.
+fn live_worktree_path(store: &Store, git_dir: &str) -> Option<PathBuf> {
+    if git_dir == "." {
+        return (store.git.common.file_name() == Some(OsStr::new(".git")))
+            .then(|| store.git.common.parent().map(Path::to_path_buf))
+            .flatten();
+    }
+    let gitdir = store.git.common.join(git_dir);
+    let pointer = fs::read_to_string(gitdir.join("gitdir")).ok()?;
+    let raw = Path::new(pointer.trim());
+    let dot_git = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        gitdir.join(raw)
+    };
+    dot_git.parent().map(Path::to_path_buf)
+}
+
 /// Whether the work directory a change was published from (`dir` of `show`,
 /// as `own` said it) is gone: git no longer has it, the one there now is a
 /// later one of the same name, or its files are not there. `None`: it is
@@ -86,7 +107,9 @@ fn origin_gone(store: &Store, dir: &Value) -> Option<bool> {
     if !super::runner::dir_there(store, git_dir, dir["id"].as_str()) {
         return Some(true);
     }
-    match dir["path"].as_str() {
+    let path =
+        live_worktree_path(store, git_dir).or_else(|| dir["path"].as_str().map(PathBuf::from));
+    match path {
         Some(path) => {
             Some(matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
         }

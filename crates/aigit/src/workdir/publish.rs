@@ -417,13 +417,19 @@ pub fn publish_only(
     } else {
         (wd.snapshot()?, "full")
     };
+    let (base, head) = if wd.state.merging.is_some() {
+        wd.finalize(store, &tree)?;
+        (wd.base(store)?, wd.head()?)
+    } else {
+        (base, head)
+    };
     // At main and the same as main (it landed and main was brought in,
     // or the edits were taken back): the change ends here as in `sync`.
     // Not while a landing of it is on its way: that one says how it ends.
     let mut out = Outcome::default();
     if base == main
         && wd.state.merging.is_none()
-        && let Some(ended) = end_if_done(store, wd, &tree, &main, true, None)?
+        && let Some(ended) = end_if_done(store, wd, &tree, &main, None)?
     {
         out.closed = Some((ended.change, ended.reason));
         out.status = Some(ended.status);
