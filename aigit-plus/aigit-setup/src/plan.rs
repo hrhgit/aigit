@@ -1,8 +1,16 @@
-//! `aigit setup` 与 `--dry-run` 的步骤规划与顺序执行（遇错即停、不回滚、可重跑补齐）。
+//! `aigit setup` 与 `--dry-run` 的编排与顺序执行（遇错即停、不回滚、可重跑补齐）。
 
 use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
+use crate::exclude;
 use crate::hosts::{self, HostInspection};
-use crate::plugins::{self, PluginInspection};
+use crate::notices;
+use crate::on_event;
+use crate::plan_steps::{
+    add_host_install_steps, append_remaining_placeholders, append_stale_steps, make_config_step,
+    make_dir_hook_step, make_exclude_step, make_init_step, make_plugin_install_step,
+    upstream_prereq_blocker,
+};
+use crate::plugins;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
@@ -19,18 +27,27 @@ pub struct SetupOpts {
     pub main_branch: Option<String>,
 }
 
-enum Action {
-    Init { main_branch: Option<String> },
+pub(crate) enum Action {
+    Init {
+        main_branch: Option<String>,
+    },
     SaveConfig,
     UninstallPlugin(Plugin),
+    UnregisterDirHook,
+    RemoveExclude,
     InstallPlugin(Plugin),
-    InstallHost(Box<HostInspection>),
+    RegisterDirHook,
+    ApplyExclude,
+    InstallHost {
+        insp: Box<HostInspection>,
+        target_dir: Option<PathBuf>,
+    },
 }
 
-struct PlannedStep {
-    record: StepRecord,
-    action: Option<Action>,
-    disclose_global: bool,
+pub(crate) struct PlannedStep {
+    pub(crate) record: StepRecord,
+    pub(crate) action: Option<Action>,
+    pub(crate) disclose_global: bool,
 }
 
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup`。
@@ -49,33 +66,57 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
         RunMode::Setup
     };
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
-    let plan = build_setup_plan(&ctx, &resolved, opts, &mut report.notices)?;
+    let plan = build_setup_plan(&ctx, &resolved, opts)?;
 
     if opts.dry_run {
         finish_dry_run(&mut report, plan);
+        attach_post_notices(&ctx, &resolved, opts.global, false, &mut report);
         return Ok(report);
     }
     execute_setup_plan(&mut ctx, &resolved, opts, plan, &mut report, emit);
+    attach_post_notices(&ctx, &resolved, opts.global, true, &mut report);
     Ok(report)
+}
+
+fn attach_post_notices(
+    ctx: &RepoContext,
+    cfg: &ResolvedConfig,
+    global: bool,
+    query_test: bool,
+    report: &mut RunReport,
+) {
+    if cfg.plugins.contains(&Plugin::Agent) {
+        let workdirs = repo::list_workdirs(ctx);
+        report.host_summary = Some(notices::summarize_hosts(
+            &workdirs,
+            &cfg.dsh_profiles,
+            global,
+        ));
+    }
+    if query_test && report.ok && cfg.plugins.contains(&Plugin::Test) {
+        let test_st = plugins::query_plugin_status(ctx, Plugin::Test);
+        if let Some(notice) = notices::unconfigured_test_notice(test_st.as_ref(), ctx.project_dir())
+        {
+            report.notices.push(notice);
+        }
+    }
 }
 
 fn build_setup_plan(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
     opts: &SetupOpts,
-    notices: &mut Vec<String>,
 ) -> Result<Vec<PlannedStep>> {
     let mut steps = Vec::new();
     let center = repo::inspect_center(ctx);
     let init_step = make_init_step(&center, opts.main_branch.as_deref());
 
-    // client/server 含 upstream 时，先检查 upstream 前置条件（如缺少 remote），
-    // 防止在无远端的 client 仓库里先建中心或装一半插件。
+    // 过渡：等 connect 任务在 aigit-upstream 里补上无远端校验后简化这里的前置拦截。
     let upstream_first =
         cfg.plugins.contains(&Plugin::Upstream) && matches!(cfg.role, Role::Client | Role::Server);
 
     if upstream_first {
-        let up_insp = plugins::inspect_plugin(ctx, Plugin::Upstream, cfg.role)?;
+        let up_insp = plugins::inspect_plugin(ctx, Plugin::Upstream, cfg.role, center.initialized)?;
         if let Some(blocker) = upstream_prereq_blocker(&up_insp) {
             steps.push(blocker);
             append_remaining_placeholders(ctx, cfg, opts, &mut steps, true);
@@ -89,368 +130,26 @@ fn build_setup_plan(
         steps.push(make_config_step(cfg));
     }
 
-    if let Some(git) = &ctx.git {
-        for &stale in &cfg.stale_plugins {
-            if plugins::is_installed_any(git, stale)? {
-                steps.push(make_stale_uninstall_step(stale));
-            }
-        }
-    }
+    append_stale_steps(ctx, cfg, &mut steps)?;
 
     for &plugin in &cfg.plugins {
         if upstream_first && plugin == Plugin::Upstream {
             continue;
         }
-        let insp = plugins::inspect_plugin(ctx, plugin, cfg.role)?;
+        let insp = plugins::inspect_plugin(ctx, plugin, cfg.role, center.initialized)?;
         steps.push(make_plugin_install_step(&insp, cfg.role));
     }
 
     if cfg.plugins.contains(&Plugin::Agent) {
-        add_host_install_steps(ctx, cfg, opts.global, &mut steps, notices);
+        if !ctx.bare {
+            steps.push(make_dir_hook_step(ctx)?);
+            if !opts.global {
+                steps.push(make_exclude_step(ctx)?);
+            }
+        }
+        add_host_install_steps(ctx, cfg, opts.global, &mut steps);
     }
     Ok(steps)
-}
-
-fn append_remaining_placeholders(
-    ctx: &RepoContext,
-    cfg: &ResolvedConfig,
-    opts: &SetupOpts,
-    steps: &mut Vec<PlannedStep>,
-    skip_upstream: bool,
-) {
-    for &plugin in &cfg.plugins {
-        if skip_upstream && plugin == Plugin::Upstream {
-            continue;
-        }
-        let name = plugin.as_str();
-        let rec = StepRecord::simple(
-            format!("plugin:{name}"),
-            "plugin_install",
-            name,
-            StepStatus::NotRun,
-            plugins::install_command_label(plugin, cfg.role),
-        );
-        steps.push(PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        });
-    }
-    if cfg.plugins.contains(&Plugin::Agent) {
-        let mut ignored = Vec::new();
-        add_host_install_steps(ctx, cfg, opts.global, steps, &mut ignored);
-        for s in steps.iter_mut().filter(|s| s.record.kind == "host_install") {
-            s.record.status = StepStatus::NotRun;
-            s.action = None;
-        }
-    }
-}
-
-fn upstream_prereq_blocker(insp: &PluginInspection) -> Option<PlannedStep> {
-    if !insp.on_path {
-        return None;
-    }
-    let problem = insp.problem.as_ref()?;
-    if !problem.contains("aigit-upstream.remote") {
-        return None;
-    }
-    let (code, role) = if problem.contains("服务器仓库不能再接上游") {
-        ("role_conflict", Role::Server)
-    } else {
-        ("no_remote", Role::Client)
-    };
-    let rec = StepRecord::simple(
-        "plugin:upstream",
-        "plugin_install",
-        "upstream",
-        StepStatus::Blocked,
-        plugins::install_command_label(Plugin::Upstream, role),
-    )
-    .with_error(Some(code.into()), Some(problem.clone()), insp.hint.clone());
-    Some(PlannedStep {
-        record: rec,
-        action: Some(Action::InstallPlugin(Plugin::Upstream)),
-        disclose_global: false,
-    })
-}
-
-fn make_init_step(center: &repo::CenterState, main_branch: Option<&str>) -> PlannedStep {
-    let command = match main_branch {
-        Some(b) => format!("aigit init --main {b}"),
-        None => "aigit init".into(),
-    };
-    if center.initialized {
-        let rec = StepRecord::simple("init", "init", "center", StepStatus::Skip, command)
-            .with_note(Some("中心已存在，跳过".into()));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    let blocked = repo::find_aigit_on_path().is_none()
-        && std::env::var_os("AIGIT_EXE")
-            .filter(|v| !v.is_empty())
-            .is_none();
-    let rec = StepRecord::simple(
-        "init",
-        "init",
-        "center",
-        if blocked {
-            StepStatus::Blocked
-        } else {
-            StepStatus::Planned
-        },
-        command,
-    )
-    .with_affects(vec![".git/aigit/".into(), ".git/hooks/".into()])
-    .with_error(
-        blocked.then(|| "aigit_not_found".into()),
-        blocked.then(|| "PATH 上找不到程序 aigit".into()),
-        blocked.then(|| "请先安装 aigit 并将其 bin 目录加入 PATH".into()),
-    );
-    PlannedStep {
-        record: rec,
-        action: Some(Action::Init {
-            main_branch: main_branch.map(str::to_string),
-        }),
-        disclose_global: false,
-    }
-}
-
-fn make_config_step(cfg: &ResolvedConfig) -> PlannedStep {
-    let cmd = format!("git config --local aigit-setup.role {}", cfg.role.as_str());
-    if !cfg.config_changed {
-        let rec = StepRecord::simple("config", "config", "aigit-setup.*", StepStatus::Skip, cmd)
-            .with_note(Some("配置与当前一致，跳过".into()));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    let rec = StepRecord::simple(
-        "config",
-        "config",
-        "aigit-setup.*",
-        StepStatus::Planned,
-        cmd,
-    )
-    .with_affects(vec![".git/config (aigit-setup.*)".into()]);
-    PlannedStep {
-        record: rec,
-        action: Some(Action::SaveConfig),
-        disclose_global: false,
-    }
-}
-
-fn make_stale_uninstall_step(plugin: Plugin) -> PlannedStep {
-    let name = plugin.as_str();
-    let rec = StepRecord::simple(
-        format!("uninstall:{name}"),
-        "plugin_uninstall",
-        name,
-        StepStatus::Planned,
-        plugins::uninstall_command_label(plugin),
-    )
-    .with_affects(vec![".git/config".into()])
-    .with_note(Some("新配置不再包含此插件，自动撤掉登记".into()));
-    PlannedStep {
-        record: rec,
-        action: Some(Action::UninstallPlugin(plugin)),
-        disclose_global: false,
-    }
-}
-
-fn make_plugin_install_step(insp: &PluginInspection, role: Role) -> PlannedStep {
-    let name = insp.plugin.as_str();
-    let command = plugins::install_command_label(insp.plugin, role);
-    if insp.registered && insp.on_path && !insp.needs_reinstall && !insp.needs_upstream_reset {
-        let rec = StepRecord::simple(
-            format!("plugin:{name}"),
-            "plugin_install",
-            name,
-            StepStatus::Skip,
-            command,
-        )
-        .with_note(Some("已装好，跳过".into()));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    let blocked = !insp.on_path
-        || insp
-            .problem
-            .as_deref()
-            .is_some_and(|p| p.contains("已被其他驱动占用") || p.contains("aigit-upstream.remote"));
-    let err_code = if !insp.on_path {
-        Some("plugin_not_found".into())
-    } else if blocked {
-        Some("config".into())
-    } else {
-        None
-    };
-    let note = if insp.plugin == Plugin::Web && !blocked {
-        Some("aigit-web 无 install 子命令，登记到 aigit.status".into())
-    } else if insp.needs_upstream_reset {
-        Some("切换角色前先撤掉旧的 upstream 登记".into())
-    } else {
-        None
-    };
-    let rec = StepRecord::simple(
-        format!("plugin:{name}"),
-        "plugin_install",
-        name,
-        if blocked {
-            StepStatus::Blocked
-        } else {
-            StepStatus::Planned
-        },
-        command,
-    )
-    .with_affects(vec![".git/config".into()])
-    .with_note(note)
-    .with_error(
-        err_code,
-        blocked.then(|| insp.problem.clone()).flatten(),
-        blocked.then(|| insp.hint.clone()).flatten(),
-    );
-    PlannedStep {
-        record: rec,
-        action: Some(Action::InstallPlugin(insp.plugin)),
-        disclose_global: false,
-    }
-}
-
-fn add_host_install_steps(
-    ctx: &RepoContext,
-    cfg: &ResolvedConfig,
-    global: bool,
-    steps: &mut Vec<PlannedStep>,
-    notices: &mut Vec<String>,
-) {
-    let detected = hosts::detect_all(ctx.project_dir(), &cfg.dsh_profiles);
-    if detected.is_empty() {
-        notices.push(
-            "未在 PATH 上发现已安装的 agent 宿主（claude、codex、agy、dsh），跳过宿主 hook 安装（装好宿主后重跑 aigit setup 即可补上）"
-                .into(),
-        );
-        return;
-    }
-    for insp in detected {
-        steps.push(make_host_install_step(ctx, insp, global));
-    }
-}
-
-fn make_host_install_step(ctx: &RepoContext, insp: HostInspection, global: bool) -> PlannedStep {
-    let name = insp.host.as_str();
-    let affects = insp.affects(global);
-    if !global && !insp.host.supports_project() {
-        let (cmd, note) = if insp.global_installed {
-            (
-                "已装在用户全局",
-                format!("已在 {} 生效，跳过", affects.join("、")),
-            )
-        } else {
-            (
-                "仅支持用户全局安装",
-                format!(
-                    "默认不改全局文件 {}；如需接入请运行 aigit setup --global",
-                    affects.join("、")
-                ),
-            )
-        };
-        let rec = StepRecord::simple(
-            format!("host:{name}"),
-            "host_install",
-            name,
-            StepStatus::Skip,
-            cmd,
-        )
-        .with_affects(affects)
-        .with_note(Some(note));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    if insp.is_ready(global) {
-        let scope_label = if global { "用户全局" } else { "本仓库" };
-        let rec = StepRecord::simple(
-            format!("host:{name}"),
-            "host_install",
-            name,
-            StepStatus::Skip,
-            insp.install_command_label(global),
-        )
-        .with_affects(affects)
-        .with_note(Some(format!("已在{scope_label}装好，跳过")));
-        return PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
-    }
-    let missing_pkg = insp.package.is_none();
-    let bare_block = !global && ctx.bare;
-    let blocked = missing_pkg || bare_block;
-    let (err_code, msg, hint) = host_blocker_reason(name, &insp, missing_pkg, bare_block);
-    let note = if insp.project_outdated && !global {
-        Some("仓库内插件包与当前版本不一致，更新覆盖".into())
-    } else {
-        insp.note.clone()
-    };
-    let rec = StepRecord::simple(
-        format!("host:{name}"),
-        "host_install",
-        name,
-        if blocked {
-            StepStatus::Blocked
-        } else {
-            StepStatus::Planned
-        },
-        insp.install_command_label(global),
-    )
-    .with_affects(affects)
-    .with_note(note)
-    .with_error(err_code, msg, hint);
-    PlannedStep {
-        record: rec,
-        action: Some(Action::InstallHost(Box::new(insp))),
-        disclose_global: global,
-    }
-}
-
-fn host_blocker_reason(
-    name: &str,
-    insp: &HostInspection,
-    missing_pkg: bool,
-    bare_block: bool,
-) -> (Option<String>, Option<String>, Option<String>) {
-    if missing_pkg {
-        let tried = insp
-            .searched_packages
-            .iter()
-            .map(|p| p.display().to_string())
-            .collect::<Vec<_>>()
-            .join("、");
-        (
-            Some("host_package_not_found".into()),
-            Some(format!("找不到 {name} 的宿主插件包（已查找：{tried}）")),
-            Some("请使用包含 hosts/ 目录的完整安装包，或在 aigit 源码仓库中运行".into()),
-        )
-    } else if bare_block {
-        (
-            Some("bare_repo".into()),
-            Some(format!("裸仓库没有工作目录，无法安装项目级 {name} hook")),
-            Some("请加 --global 安装到用户全局，或加 --skip agent".into()),
-        )
-    } else {
-        (None, None, None)
-    }
 }
 
 fn finish_dry_run(report: &mut RunReport, plan: Vec<PlannedStep>) {
@@ -547,8 +246,21 @@ fn run_one_action(
                 .map_err(|e| (e.clone(), hint_for_error(e.code, Some(plugin), cfg.role)))?;
             Ok((out.changed, out.note))
         }
+        Action::UnregisterDirHook => {
+            let changed = on_event::unregister(ctx).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
+        Action::RemoveExclude => {
+            let git = ctx
+                .git
+                .as_ref()
+                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
+            let changed = exclude::remove(git).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
         Action::InstallPlugin(plugin) => {
-            let insp = plugins::inspect_plugin(ctx, plugin, cfg.role).map_err(|e| (e, None))?;
+            let insp =
+                plugins::inspect_plugin(ctx, plugin, cfg.role, true).map_err(|e| (e, None))?;
             let out = plugins::install_plugin(ctx, plugin, cfg.role, &insp).map_err(|e| {
                 let hint = insp
                     .hint
@@ -558,24 +270,38 @@ fn run_one_action(
             })?;
             Ok((out.changed, out.note))
         }
-        Action::InstallHost(insp) => {
+        Action::RegisterDirHook => {
+            let changed = on_event::register(ctx).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
+        Action::ApplyExclude => {
+            let git = ctx
+                .git
+                .as_ref()
+                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
+            let changed = exclude::apply(git, ctx.project_dir()).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
+        Action::InstallHost { insp, target_dir } => {
             let host_name = insp.host.as_str();
-            hosts::install_host(&insp, ctx.project_dir(), ctx.aigit_cwd(), opts.global).map_err(
-                |e| {
-                    let hint = match e.code {
-                        "host_package_not_found" => Some(
-                            "请使用包含 hosts/ 目录的完整安装包，或在 aigit 源码仓库中运行".into(),
-                        ),
-                        "bare_repo" => {
-                            Some("请加 --global 安装到用户全局，或加 --skip agent".into())
-                        }
-                        _ => Some(format!(
-                            "请检查 {host_name} CLI 状态，修好后重跑 aigit setup 即可从这步继续"
-                        )),
-                    };
-                    (e, hint)
-                },
-            )
+            let dir = target_dir.as_deref().or(ctx.project_dir());
+            let cwd = dir.unwrap_or_else(|| ctx.aigit_cwd());
+            let res = hosts::install_host(&insp, dir, cwd, opts.global).map_err(|e| {
+                let hint = match e.code {
+                    "host_package_not_found" => {
+                        Some("请使用包含 hosts/ 目录的完整安装包，或在 aigit 源码仓库中运行".into())
+                    }
+                    "bare_repo" => Some("请加 --global 安装到用户全局，或加 --skip agent".into()),
+                    _ => Some(format!(
+                        "请检查 {host_name} CLI 状态，修好后重跑 aigit setup 即可从这步继续"
+                    )),
+                };
+                (e, hint)
+            })?;
+            if let (Some(git), Some(d)) = (&ctx.git, dir) {
+                on_event::clear_alarm(&git.data_dir, d, host_name);
+            }
+            Ok(res)
         }
     }
 }

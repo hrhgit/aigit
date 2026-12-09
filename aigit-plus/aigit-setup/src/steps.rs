@@ -1,6 +1,7 @@
 //! 步骤报告的固定数据结构与通用步骤构造器（setup / `--dry-run` / `--remove` 共用）。
 
 use crate::config::{Plugin, Role};
+use crate::notices::HostSummary;
 use serde::Serialize;
 
 /// 运行模式（JSON `mode` 固定字段值）。
@@ -105,6 +106,8 @@ pub struct RunReport {
     pub data: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_summary: Option<HostSummary>,
 }
 
 impl RunReport {
@@ -123,6 +126,7 @@ impl RunReport {
             hint: None,
             data: None,
             notices: Vec::new(),
+            host_summary: None,
         }
     }
 

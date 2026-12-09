@@ -2,6 +2,7 @@
 
 use crate::check::{CheckReport, VersionStatus};
 use crate::config::Role;
+use crate::notices;
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus};
 
 /// 渲染 `aigit setup` / `--dry-run` / `--remove` 的终端文本。
@@ -46,6 +47,10 @@ pub fn render_run(r: &RunReport) -> String {
         if let Some(hint) = &step.hint {
             lines.push(format!("    怎么修：{hint}"));
         }
+    }
+
+    if let Some(summary) = &r.host_summary {
+        lines.push(notices::format_host_summary(summary));
     }
 
     for notice in &r.notices {
@@ -158,6 +163,13 @@ pub fn render_check(r: &CheckReport) -> String {
     render_check_plugins_and_hosts(r, &mut lines);
     render_check_versions(r, &mut lines);
 
+    if let Some(summary) = &r.host_summary {
+        lines.push(notices::format_host_summary(summary));
+    }
+    for notice in &r.notices {
+        lines.push(format!("提示：{notice}"));
+    }
+
     if r.ok {
         lines.push("检查通过。".into());
     } else {
@@ -223,6 +235,18 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
             lines.push(format!("    怎么修：{hint}"));
         }
     }
+    if let Some(reg) = r.dir_hook_registered {
+        if reg {
+            lines.push(
+                "  [正常] 新工作目录自动接入：setup 已登记到 aigit.onEvent / aigit.status".into(),
+            );
+        } else {
+            lines.push(
+                "  [缺失] 新工作目录自动接入：setup 未登记到 aigit.onEvent / aigit.status".into(),
+            );
+            lines.push("    怎么修：运行 aigit setup 自动登记".into());
+        }
+    }
     if r.hosts.is_empty() && r.plugins.iter().any(|p| p.name == "agent") {
         lines.push("  [提示] 宿主：未在 PATH 上发现 claude、codex、agy、dsh".into());
     }
@@ -234,11 +258,16 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
         } else {
             "提示"
         };
-        let state = match (&h.scope, h.installed) {
+        let state = match (h.scope.as_deref(), h.installed) {
+            (Some("partial"), _) => "部分目录已接入".into(),
             (Some(s), true) => format!("已接入（{s}）"),
             _ => "未接入".into(),
         };
         let mut line = format!("  [{tag}] 宿主 {}：{state}", h.name);
+        if h.dirs.len() > 1 {
+            let ready = h.dirs.iter().filter(|d| d.ok).count();
+            line.push_str(&format!("（{ready}/{} 个目录）", h.dirs.len()));
+        }
         if let Some(note) = &h.note {
             line.push_str(&format!("（{note}）"));
         }

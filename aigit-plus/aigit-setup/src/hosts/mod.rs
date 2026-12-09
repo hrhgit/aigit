@@ -70,11 +70,13 @@ pub struct HostInspection {
 
 impl HostInspection {
     /// 目标作用域下是否已装好（且无过期文件）。
+    /// 非 `--global` 时，支持项目级的宿主若已经装在用户全局（且仓库内无过期副本），也算就绪。
     pub fn is_ready(&self, global: bool) -> bool {
         if global {
             self.global_installed && !self.global_disabled
         } else if self.host.supports_project() {
-            self.project_installed && !self.project_outdated
+            (self.project_installed && !self.project_outdated)
+                || (!self.project_installed && self.global_installed && !self.global_disabled)
         } else {
             self.global_installed && !self.global_disabled
         }
@@ -230,26 +232,54 @@ fn add_source_ancestors(exe: &Path, name: &str, push: &mut impl FnMut(PathBuf)) 
     }
 }
 
+/// 探测单个指定宿主的状态（不在 PATH 上返回 `None`）。
+pub fn inspect_one(
+    host: Host,
+    repo_root: Option<&Path>,
+    dsh_profiles: &[String],
+) -> Option<HostInspection> {
+    let program = platform::find_program(host.as_str())?;
+    let (package, searched_packages) = match find_package(host, repo_root) {
+        Ok(p) => (Some(p), Vec::new()),
+        Err(searched) => (None, searched),
+    };
+    let insp = match host {
+        Host::Claude => claude::inspect(program, package, searched_packages, repo_root),
+        Host::Codex => codex::inspect(program, package, searched_packages, repo_root),
+        Host::Agy => agy::inspect(program, package, searched_packages, repo_root),
+        Host::Dsh => dsh::inspect(program, package, searched_packages, dsh_profiles),
+    };
+    Some(insp)
+}
+
 /// 探测本机 PATH 上已安装的宿主并检查各自 hook 状态（只读）。
 pub fn detect_all(repo_root: Option<&Path>, dsh_profiles: &[String]) -> Vec<HostInspection> {
-    let mut out = Vec::new();
-    for host in Host::ALL {
-        let Some(program) = platform::find_program(host.as_str()) else {
-            continue;
-        };
-        let (package, searched_packages) = match find_package(host, repo_root) {
-            Ok(p) => (Some(p), Vec::new()),
-            Err(searched) => (None, searched),
-        };
-        let insp = match host {
-            Host::Claude => claude::inspect(program, package, searched_packages, repo_root),
-            Host::Codex => codex::inspect(program, package, searched_packages, repo_root),
-            Host::Agy => agy::inspect(program, package, searched_packages, repo_root),
-            Host::Dsh => dsh::inspect(program, package, searched_packages, dsh_profiles),
-        };
-        out.push(insp);
+    Host::ALL
+        .into_iter()
+        .filter_map(|host| inspect_one(host, repo_root, dsh_profiles))
+        .collect()
+}
+
+/// 多个工作目录并列展示时的简短标签：目录名唯一时用目录名，重名时用完整路径。
+pub fn dir_label(dir: &Path, all: &[PathBuf]) -> String {
+    let base = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty());
+    if let Some(name) = base {
+        let same_name = all
+            .iter()
+            .filter(|other| {
+                other
+                    .file_name()
+                    .is_some_and(|n| n.to_string_lossy() == name)
+            })
+            .count();
+        if same_name <= 1 {
+            return name;
+        }
     }
-    out
+    dir.display().to_string()
 }
 
 /// 安装一个宿主的 hook。返回是否实际产生改动及可选附注。

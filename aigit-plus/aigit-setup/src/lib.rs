@@ -4,14 +4,19 @@
 
 pub mod check;
 pub mod config;
+pub mod exclude;
 pub mod hosts;
+pub mod notices;
+pub mod on_event;
 pub mod plan;
+mod plan_steps;
 pub mod platform;
 pub mod plugins;
 pub mod remove;
 pub mod render;
 pub mod repo;
 pub mod steps;
+pub mod versions;
 
 pub use aigit_plugin_kit::{Error, Result, err};
 

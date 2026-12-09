@@ -3,10 +3,11 @@
 use aigit_plugin_kit::{Global, out};
 use aigit_setup::check::{self, CheckOpts};
 use aigit_setup::config::Role;
+use aigit_setup::on_event;
 use aigit_setup::plan::{self, SetupOpts};
 use aigit_setup::remove::{self, RemoveOpts};
 use aigit_setup::{PROGRAM, render};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use serde_json::json;
 
 #[derive(Parser)]
@@ -54,6 +55,18 @@ struct Cli {
     /// 建中心时指定主干起始分支（透传给 aigit init --main）
     #[arg(long, value_name = "分支")]
     main: Option<String>,
+
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 查看 setup 的事件钩子登记与警报（供 `aigit status` 调用）
+    Status,
+    /// 内部入口：由 `aigit` 在有事件时调用，处理 `dir_connected`
+    #[command(name = "on-event", hide = true)]
+    OnEvent,
 }
 
 fn wants_json_from_args() -> bool {
@@ -95,6 +108,20 @@ fn main() {
 
 fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
     let start = cli.global.start()?;
+    if let Some(cmd) = &cli.cmd {
+        return match cmd {
+            Cmd::Status => {
+                let val = on_event::run_status(&start)?;
+                cli.global
+                    .say(val.to_string(), on_event::render_status_text(&val));
+                Ok(0)
+            }
+            Cmd::OnEvent => {
+                on_event::run_on_event(&start)?;
+                Ok(0)
+            }
+        };
+    }
     let json = cli.global.json;
     let mut emit = |msg: &str| {
         if !json {

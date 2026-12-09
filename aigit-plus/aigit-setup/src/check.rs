@@ -1,16 +1,22 @@
-//! `aigit setup --check`：只读检查中心、插件登记与 PATH、宿主 hook、版本一致性（`--version --json`）。
+//! `aigit setup --check`：只读检查中心、插件登记与 PATH、宿主 hook（含所有本机工作目录）、
+//! 新建目录事件钩子、版本一致性（`--version --json`）与未配测试命令提示。
 
+use crate::Result;
 use crate::config::{self, Plugin, Role, SavedConfig};
-use crate::hosts::{self, HostInspection};
+use crate::hosts::{self, Host, HostInspection};
+use crate::notices::{self, HostSummary};
+use crate::on_event;
 use crate::plugins::{self, PluginInspection};
 use crate::repo::{self, CenterState, RepoContext};
-use crate::{PROGRAM, Result, VERSION, platform};
-use aigit_plugin_kit::{aigit, git};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
+
+pub use crate::versions::{
+    ProgramVersion, VersionMismatch, VersionStatus, VersionSummary, parse_version_json,
+    probe_binary_version,
+};
+use crate::versions::{own_setup_version, probe_aigit_version, summarize_versions};
 
 /// `--check` 的参数。
 pub struct CheckOpts {
@@ -19,47 +25,6 @@ pub struct CheckOpts {
     pub only: Option<Vec<String>>,
     pub skip: Option<Vec<String>>,
     pub global: bool,
-}
-
-/// 单个程序的 `--version --json` 检查状态。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VersionStatus {
-    Ok,
-    Unknown,
-    Missing,
-}
-
-/// 单个程序的版本信息。
-#[derive(Debug, Clone, Serialize)]
-pub struct ProgramVersion {
-    pub program: String,
-    pub on_path: bool,
-    pub path: Option<String>,
-    pub version: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub commit: Option<String>,
-    pub status: VersionStatus,
-}
-
-/// 版本不一致项。
-#[derive(Debug, Clone, Serialize)]
-pub struct VersionMismatch {
-    pub program: String,
-    pub version: String,
-    pub expected: String,
-}
-
-/// 版本一致性汇总。
-#[derive(Debug, Clone, Serialize)]
-pub struct VersionSummary {
-    pub consistent: bool,
-    pub expected: Option<String>,
-    pub aigit: ProgramVersion,
-    pub setup: ProgramVersion,
-    pub plugins: Vec<ProgramVersion>,
-    pub mismatches: Vec<VersionMismatch>,
-    pub unknown: Vec<String>,
 }
 
 /// 单个插件的检查项（固定 JSON 字段）。
@@ -78,7 +43,16 @@ pub struct PluginCheck {
     pub hint: Option<String>,
 }
 
-/// 单个宿主的检查项（固定 JSON 字段）。
+/// 单个工作目录的宿主 hook 检查结果。
+#[derive(Debug, Clone, Serialize)]
+pub struct HostDirCheck {
+    pub dir: String,
+    pub installed: bool,
+    pub outdated: bool,
+    pub ok: bool,
+}
+
+/// 单个宿主的检查项（固定 JSON 字段，新增 `dirs` 与 `missing_dirs`）。
 #[derive(Debug, Clone, Serialize)]
 pub struct HostCheck {
     pub name: String,
@@ -91,6 +65,10 @@ pub struct HostCheck {
     pub note: Option<String>,
     pub problem: Option<String>,
     pub hint: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dirs: Vec<HostDirCheck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_dirs: Vec<String>,
 }
 
 /// `--check` 的完整只读检查报告。
@@ -106,6 +84,12 @@ pub struct CheckReport {
     pub hosts: Vec<HostCheck>,
     pub versions: VersionSummary,
     pub problems: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir_hook_registered: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_summary: Option<HostSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
 }
 
 /// 执行只读检查，绝不修改仓库或全局配置。
@@ -121,6 +105,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
 
     let center = repo::inspect_center(&ctx);
     let mut problems = Vec::new();
+    let mut notices = Vec::new();
     if !center.ok {
         problems.push(
             center
@@ -136,33 +121,14 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     }
     let setup_ver = own_setup_version();
 
-    let mut plugin_checks = Vec::new();
-    let mut plugin_versions = Vec::new();
-    for &plugin in &resolved.plugins {
-        let insp = plugins::inspect_plugin(&ctx, plugin, resolved.role)?;
-        let ver = probe_binary_version(plugin.program_name(), insp.path.as_deref());
-        let check = build_plugin_check(&insp, &ver);
-        if !check.ok
-            && let Some(p) = &check.problem
-        {
-            problems.push(format!("{}：{p}", check.name));
-        }
-        plugin_versions.push(ver);
-        plugin_checks.push(check);
+    let (plugin_checks, plugin_versions, test_status) =
+        check_plugins(&ctx, &resolved, center.initialized, &mut problems)?;
+    if let Some(n) = notices::unconfigured_test_notice(test_status.as_ref(), ctx.project_dir()) {
+        notices.push(n);
     }
 
-    let mut host_checks = Vec::new();
-    if resolved.plugins.contains(&Plugin::Agent) {
-        for insp in hosts::detect_all(ctx.project_dir(), &resolved.dsh_profiles) {
-            let hc = build_host_check(&insp, opts.global);
-            if !hc.ok
-                && let Some(p) = &hc.problem
-            {
-                problems.push(format!("宿主 {}：{p}", hc.name));
-            }
-            host_checks.push(hc);
-        }
-    }
+    let (host_checks, dir_hook_registered, host_summary) =
+        check_hosts_and_dir_hook(&ctx, &resolved, opts.global, &mut problems)?;
 
     let versions = summarize_versions(aigit_ver, setup_ver, plugin_versions);
     if !versions.consistent {
@@ -177,6 +143,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     let ok = center.ok
         && versions.aigit.on_path
         && versions.consistent
+        && dir_hook_registered.unwrap_or(true)
         && plugin_checks.iter().all(|p| p.ok)
         && host_checks.iter().all(|h| h.ok);
 
@@ -191,6 +158,157 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
         hosts: host_checks,
         versions,
         problems,
+        dir_hook_registered,
+        host_summary,
+        notices,
+    })
+}
+
+fn check_plugins(
+    ctx: &RepoContext,
+    resolved: &config::ResolvedConfig,
+    center_initialized: bool,
+    problems: &mut Vec<String>,
+) -> Result<(Vec<PluginCheck>, Vec<ProgramVersion>, Option<Value>)> {
+    let mut plugin_checks = Vec::new();
+    let mut plugin_versions = Vec::new();
+    let mut test_status: Option<Value> = None;
+    for &plugin in &resolved.plugins {
+        let insp = plugins::inspect_plugin(ctx, plugin, resolved.role, center_initialized)?;
+        if plugin == Plugin::Test {
+            test_status = insp.status.clone();
+        }
+        let ver = probe_binary_version(plugin.program_name(), insp.path.as_deref());
+        let check = build_plugin_check(&insp, &ver);
+        if !check.ok
+            && let Some(p) = &check.problem
+        {
+            problems.push(format!("{}：{p}", check.name));
+        }
+        plugin_versions.push(ver);
+        plugin_checks.push(check);
+    }
+    Ok((plugin_checks, plugin_versions, test_status))
+}
+
+fn check_hosts_and_dir_hook(
+    ctx: &RepoContext,
+    resolved: &config::ResolvedConfig,
+    global: bool,
+    problems: &mut Vec<String>,
+) -> Result<(Vec<HostCheck>, Option<bool>, Option<HostSummary>)> {
+    if !resolved.plugins.contains(&Plugin::Agent) {
+        return Ok((Vec::new(), None, None));
+    }
+    let dir_hook_registered = if !ctx.bare {
+        let reg = match &ctx.git {
+            Some(git) => on_event::is_registered(git)?,
+            None => false,
+        };
+        if !reg {
+            problems.push(
+                "aigit-setup 未登记到 aigit.onEvent / aigit.status（新建工作目录不会自动接入宿主 hook）"
+                    .into(),
+            );
+        }
+        Some(reg)
+    } else {
+        None
+    };
+    let workdirs = repo::list_workdirs(ctx);
+    let mut host_checks = Vec::new();
+    for host in Host::ALL {
+        if let Some(hc) = check_one_host(host, &workdirs, &resolved.dsh_profiles, global) {
+            if !hc.ok
+                && let Some(p) = &hc.problem
+            {
+                problems.push(format!("宿主 {}：{p}", hc.name));
+            }
+            host_checks.push(hc);
+        }
+    }
+    let host_summary = Some(notices::summarize_hosts(
+        &workdirs,
+        &resolved.dsh_profiles,
+        global,
+    ));
+    Ok((host_checks, dir_hook_registered, host_summary))
+}
+
+fn check_one_host(
+    host: Host,
+    workdirs: &[PathBuf],
+    dsh_profiles: &[String],
+    global: bool,
+) -> Option<HostCheck> {
+    if global || !host.supports_project() || workdirs.is_empty() {
+        let insp = hosts::inspect_one(host, workdirs.first().map(PathBuf::as_path), dsh_profiles)?;
+        return Some(build_host_check(&insp, global, Vec::new(), Vec::new()));
+    }
+    let mut dirs = Vec::new();
+    let mut missing = Vec::new();
+    let mut outdated_dirs = Vec::new();
+    let mut first_insp: Option<HostInspection> = None;
+    for dir in workdirs {
+        let insp = hosts::inspect_one(host, Some(dir.as_path()), dsh_profiles)?;
+        let ready = insp.is_ready(false);
+        let dir_str = dir.display().to_string();
+        if !ready {
+            if insp.project_outdated {
+                outdated_dirs.push(dir_str.clone());
+            } else {
+                missing.push(dir_str.clone());
+            }
+        }
+        dirs.push(HostDirCheck {
+            dir: dir_str,
+            installed: ready,
+            outdated: insp.project_outdated,
+            ok: ready,
+        });
+        if first_insp.is_none() {
+            first_insp = Some(insp);
+        }
+    }
+    let insp = first_insp?;
+    let mut missing_all = missing.clone();
+    missing_all.extend(outdated_dirs.iter().cloned());
+    if workdirs.len() == 1 {
+        return Some(build_host_check(&insp, false, dirs, missing_all));
+    }
+    let all_ok = missing_all.is_empty();
+    let scope = if all_ok {
+        insp.active_scope(false).map(str::to_string)
+    } else if dirs.iter().any(|d| d.ok) {
+        Some("partial".into())
+    } else {
+        None
+    };
+    let (problem, hint) = if all_ok {
+        (None, None)
+    } else {
+        let mut parts = Vec::new();
+        if !missing.is_empty() {
+            parts.push(format!("尚未接入：{}", missing.join("、")));
+        }
+        if !outdated_dirs.is_empty() {
+            parts.push(format!("插件包版本不一致：{}", outdated_dirs.join("、")));
+        }
+        (Some(parts.join("；")), Some("运行 aigit setup 补齐".into()))
+    };
+    Some(HostCheck {
+        name: insp.host.as_str().into(),
+        program: insp.program.display().to_string(),
+        package: insp.package.as_ref().map(|p| p.display().to_string()),
+        supports_project: true,
+        installed: all_ok,
+        scope,
+        ok: all_ok,
+        note: None,
+        problem,
+        hint,
+        dirs,
+        missing_dirs: missing_all,
     })
 }
 
@@ -211,7 +329,12 @@ fn build_plugin_check(insp: &PluginInspection, ver: &ProgramVersion) -> PluginCh
     }
 }
 
-fn build_host_check(insp: &HostInspection, global: bool) -> HostCheck {
+fn build_host_check(
+    insp: &HostInspection,
+    global: bool,
+    dirs: Vec<HostDirCheck>,
+    missing_dirs: Vec<String>,
+) -> HostCheck {
     let name = insp.host.as_str().to_string();
     let scope = insp.active_scope(global).map(str::to_string);
     let installed = scope.is_some();
@@ -272,201 +395,7 @@ fn build_host_check(insp: &HostInspection, global: bool) -> HostCheck {
         note,
         problem,
         hint,
-    }
-}
-
-fn probe_aigit_version() -> ProgramVersion {
-    let on_path = repo::find_aigit_on_path();
-    let query_path = on_path.clone().or_else(|| {
-        std::env::var_os("AIGIT_EXE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_file())
-    });
-    let mut ver = probe_binary_version("aigit", query_path.as_deref());
-    ver.on_path = on_path.is_some();
-    ver.path = on_path.map(|p| p.display().to_string());
-    if !ver.on_path && ver.status == VersionStatus::Missing {
-        ver.status = VersionStatus::Missing;
-    }
-    ver
-}
-
-fn own_setup_version() -> ProgramVersion {
-    let on_path = platform::find_program(PROGRAM);
-    let path = on_path
-        .clone()
-        .or_else(|| std::env::current_exe().ok())
-        .map(|p| p.display().to_string());
-    let info = aigit_plugin_kit::version::Info::current(PROGRAM, VERSION);
-    ProgramVersion {
-        program: PROGRAM.into(),
-        on_path: on_path.is_some(),
-        path,
-        version: Some(info.version.into()),
-        commit: Some(info.commit.into()),
-        status: VersionStatus::Ok,
-    }
-}
-
-/// 调用 `<program> --version --json` 解析版本；不支持 JSON 版本输出的程序按“版本未知”返回，不报错。
-pub fn probe_binary_version(program: &str, path: Option<&Path>) -> ProgramVersion {
-    let Some(bin) = path else {
-        return ProgramVersion {
-            program: program.into(),
-            on_path: false,
-            path: None,
-            version: None,
-            commit: None,
-            status: VersionStatus::Missing,
-        };
-    };
-    let mut cmd = Command::new(bin);
-    cmd.args(["--version", "--json"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for var in git::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
-    for var in aigit::HOOK_ENV_VARS {
-        cmd.env_remove(var);
-    }
-    let parsed = cmd
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| parse_version_json(&o.stdout));
-    match parsed {
-        Some((version, commit)) => ProgramVersion {
-            program: program.into(),
-            on_path: true,
-            path: Some(bin.display().to_string()),
-            version: Some(version),
-            commit,
-            status: VersionStatus::Ok,
-        },
-        None => ProgramVersion {
-            program: program.into(),
-            on_path: true,
-            path: Some(bin.display().to_string()),
-            version: None,
-            commit: None,
-            status: VersionStatus::Unknown,
-        },
-    }
-}
-
-/// 从 `--version --json` 的 stdout 提取 `(version, optional_commit)`。
-pub fn parse_version_json(stdout: &[u8]) -> Option<(String, Option<String>)> {
-    let text = std::str::from_utf8(stdout).ok()?.trim();
-    if !text.starts_with('{') {
-        return None;
-    }
-    let val: Value = serde_json::from_str(text).ok()?;
-    let version = val.get("version")?.as_str()?.trim();
-    if version.is_empty() {
-        return None;
-    }
-    let commit = ["commit", "git_sha", "git_commit", "rev"]
-        .iter()
-        .find_map(|k| val.get(*k).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    Some((version.to_string(), commit))
-}
-
-fn summarize_versions(
-    aigit: ProgramVersion,
-    setup: ProgramVersion,
-    plugins: Vec<ProgramVersion>,
-) -> VersionSummary {
-    let mut unknown = Vec::new();
-    let mut known: Vec<(&str, &str)> = Vec::new();
-    for item in std::iter::once(&aigit)
-        .chain(std::iter::once(&setup))
-        .chain(plugins.iter())
-    {
-        match (item.status, item.version.as_deref()) {
-            (VersionStatus::Ok, Some(v)) => known.push((item.program.as_str(), v)),
-            (VersionStatus::Unknown, _) => unknown.push(item.program.clone()),
-            _ => {}
-        }
-    }
-    let expected = aigit
-        .version
-        .clone()
-        .or_else(|| known.first().map(|(_, v)| (*v).to_string()));
-    let mut mismatches = Vec::new();
-    let distinct: BTreeSet<&str> = known.iter().map(|(_, v)| *v).collect();
-    if distinct.len() > 1
-        && let Some(ref exp) = expected
-    {
-        for (prog, ver) in &known {
-            if *ver != exp.as_str() {
-                mismatches.push(VersionMismatch {
-                    program: (*prog).into(),
-                    version: (*ver).into(),
-                    expected: exp.clone(),
-                });
-            }
-        }
-    }
-    VersionSummary {
-        consistent: mismatches.is_empty(),
-        expected,
-        aigit,
-        setup,
-        plugins,
-        mismatches,
-        unknown,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_version_json_and_treats_plain_text_as_unknown() {
-        assert_eq!(
-            parse_version_json(br#"{"ok":true,"name":"aigit","version":"0.2.0"}"#),
-            Some(("0.2.0".into(), None))
-        );
-        assert_eq!(
-            parse_version_json(br#"{"version":"0.2.0","commit":"abc1234"}"#),
-            Some(("0.2.0".into(), Some("abc1234".into())))
-        );
-        assert_eq!(parse_version_json(b"aigit 0.1.0\n"), None);
-        assert_eq!(parse_version_json(b""), None);
-    }
-
-    #[test]
-    fn summarize_versions_ignores_unknown_and_flags_mismatch() {
-        let mk = |prog: &str, ver: Option<&str>, status| ProgramVersion {
-            program: prog.into(),
-            on_path: true,
-            path: Some(format!("/bin/{prog}")),
-            version: ver.map(str::to_string),
-            commit: None,
-            status,
-        };
-        let ok_sum = summarize_versions(
-            mk("aigit", None, VersionStatus::Unknown),
-            mk("aigit-setup", Some("0.1.0"), VersionStatus::Ok),
-            vec![mk("aigit-test", None, VersionStatus::Unknown)],
-        );
-        assert!(ok_sum.consistent);
-        assert_eq!(ok_sum.unknown, vec!["aigit", "aigit-test"]);
-
-        let bad_sum = summarize_versions(
-            mk("aigit", Some("0.2.0"), VersionStatus::Ok),
-            mk("aigit-setup", Some("0.1.0"), VersionStatus::Ok),
-            vec![mk("aigit-test", Some("0.2.0"), VersionStatus::Ok)],
-        );
-        assert!(!bad_sum.consistent);
-        assert_eq!(bad_sum.mismatches.len(), 1);
-        assert_eq!(bad_sum.mismatches[0].program, "aigit-setup");
+        dirs,
+        missing_dirs,
     }
 }

@@ -330,6 +330,14 @@ fi
 if [ "${{1:-}}" = "uninstall" ]; then
   exec aigit plugin remove bigfile --on-event --status --json
 fi
+if [ "${{1:-}}" = "status" ]; then
+  if git config --get-all aigit.onEvent 2>/dev/null | grep -qx bigfile; then
+    printf '{{"ok":true,"installed":true,"alarms":[],"held":[]}}\n'
+  else
+    printf '{{"ok":true,"installed":false,"alarms":[],"held":[]}}\n'
+  fi
+  exit 0
+fi
 exit 1
 "#
             ),

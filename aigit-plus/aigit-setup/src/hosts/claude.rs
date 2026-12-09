@@ -125,12 +125,15 @@ fn parse_claude_list(entries: &[Value], repo_root: Option<&Path>) -> (bool, bool
         }
         let enabled = entry["enabled"].as_bool().unwrap_or(true);
         let scope = entry["scope"].as_str().unwrap_or("user");
+        let has_project_settings =
+            repo_root.is_none_or(|root| settings_enabled(&root.join(".claude/settings.json")));
         let path_matches = match (entry["projectPath"].as_str(), repo_root) {
             (Some(p), Some(root)) => platform::same_path(Path::new(p), root),
+            (None, Some(_)) => has_project_settings,
             _ => true,
         };
         match scope {
-            "project" if path_matches && enabled => project = true,
+            "project" if path_matches && has_project_settings && enabled => project = true,
             "local" if path_matches && enabled => local = true,
             "user" => {
                 if enabled {

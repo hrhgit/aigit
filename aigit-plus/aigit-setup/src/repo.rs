@@ -239,6 +239,35 @@ pub fn find_aigit_on_path() -> Option<PathBuf> {
     platform::find_program("aigit")
 }
 
+/// 列出本机所有需要装项目级宿主 hook 的工作目录：当前工作目录（若非裸仓）加上 `aigit dirs --json`
+/// 列出的所有仍存在的本机目录，按真实路径去重并保持顺序。
+pub fn list_workdirs(ctx: &RepoContext) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if p.is_dir()
+            && !dirs
+                .iter()
+                .any(|existing| platform::same_path(existing, &p))
+        {
+            dirs.push(p);
+        }
+    };
+    if let Some(root) = ctx.project_dir() {
+        push_unique(root.to_path_buf());
+    }
+    if ctx.git.is_some()
+        && let Some((true, val)) = aigit::json(ctx.aigit_cwd(), &["dirs", "--json"])
+        && let Some(items) = val["dirs"].as_array()
+    {
+        for item in items {
+            if let Some(dir) = item["dir"].as_str().filter(|s| !s.is_empty()) {
+                push_unique(PathBuf::from(dir));
+            }
+        }
+    }
+    dirs
+}
+
 /// 从 JSON 回答或 stderr 提取人类可读错误信息。
 pub fn extract_error_message(val: &Value, stderr: &[u8], fallback: &str) -> String {
     if let Some(m) = val["message"].as_str().filter(|s| !s.trim().is_empty()) {

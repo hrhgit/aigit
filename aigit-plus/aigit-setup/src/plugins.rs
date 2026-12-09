@@ -1,4 +1,5 @@
-//! 各内置插件的只读检查、安装和卸载（只经 `aigit` 命令和 git 配置来往）。
+//! 各内置插件的只读检查、安装和卸载：统一经 `install` / `uninstall` / `status --json`
+//! （顶层 `installed` 布尔字段）与插件来往，不为单个插件开特例。
 
 use crate::config::{Plugin, Role};
 use crate::repo::{RepoContext, extract_error_message, map_error_code};
@@ -7,8 +8,6 @@ use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::Git;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-const MERGEDRIVER_NAME: &str = "aigit-mergedriver";
 
 /// 单个插件的只读检查结果。
 #[derive(Debug, Clone)]
@@ -23,6 +22,8 @@ pub struct PluginInspection {
     pub needs_upstream_reset: bool,
     pub problem: Option<String>,
     pub hint: Option<String>,
+    /// 最近一次 `aigit <插件> status --json` 的原始返回（供后续提示复用，避免重复调用）。
+    pub status: Option<Value>,
 }
 
 /// 一次插件安装或卸载的结果。
@@ -42,7 +43,7 @@ pub fn install_command_label(plugin: Plugin, role: Role) -> &'static str {
         (Plugin::Bigfile, _) => "aigit bigfile install",
         (Plugin::Mergedriver, _) => "aigit mergedriver install",
         (Plugin::Test, _) => "aigit test install",
-        (Plugin::Web, _) => "aigit plugin add web --status",
+        (Plugin::Web, _) => "aigit web install",
     }
 }
 
@@ -55,12 +56,18 @@ pub fn uninstall_command_label(plugin: Plugin) -> &'static str {
         Plugin::Bigfile => "aigit bigfile uninstall",
         Plugin::Mergedriver => "aigit mergedriver uninstall",
         Plugin::Test => "aigit test uninstall",
-        Plugin::Web => "aigit plugin remove web --status",
+        Plugin::Web => "aigit web uninstall",
     }
 }
 
-/// 只读检查一个插件在当前仓库的登记与 PATH 状态。
-pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<PluginInspection> {
+/// 只读检查一个插件在当前仓库的安装与 PATH 状态：中心已就绪时统一调
+/// `aigit <插件> status --json` 读顶层 `installed`；未建中心时不调插件 `status`，避免只读检查产生副作用。
+pub fn inspect_plugin(
+    ctx: &RepoContext,
+    plugin: Plugin,
+    role: Role,
+    center_initialized: bool,
+) -> Result<PluginInspection> {
     let program = plugin.program_name();
     let path = platform::find_program(program);
     let on_path = path.is_some();
@@ -75,12 +82,14 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<P
         needs_upstream_reset: false,
         problem: None,
         hint: None,
+        status: None,
     };
     if !on_path {
         insp.problem = Some(format!("PATH 上找不到程序 {program}"));
         insp.hint = Some("确认已完整安装 aigit-plus 并且其 bin 目录在 PATH 里".into());
     }
     let Some(git) = &ctx.git else {
+        // 过渡：等 connect 任务在 aigit-upstream 里补上无远端校验后删掉这里的代检。
         if plugin == Plugin::Upstream && role == Role::Client && insp.problem.is_none() {
             insp.problem = Some(
                 "当前目录还不是 git 仓库，也未配置上游远端（aigit-upstream.remote），不能按 client 角色安装"
@@ -93,218 +102,112 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<P
         }
         return Ok(insp);
     };
-    match plugin {
-        Plugin::Agent | Plugin::Crosscheck | Plugin::Bigfile | Plugin::Test => {
-            inspect_event_status_plugin(git, &mut insp)?;
+
+    check_recorded_program(git, plugin.as_str(), &mut insp)?;
+
+    if center_initialized && on_path && !insp.needs_reinstall {
+        match query_status(ctx.aigit_cwd(), plugin) {
+            StatusQuery::Ok(val) => {
+                insp.registered = val["installed"] == true;
+                insp.status = Some(val);
+            }
+            StatusQuery::NotInitialized => {
+                insp.registered = false;
+            }
+            StatusQuery::Failed(msg) => {
+                insp.registered = false;
+                if insp.problem.is_none() {
+                    insp.problem = Some(msg);
+                    insp.hint = Some("运行 aigit setup 重新安装或检查插件状态".into());
+                }
+            }
         }
-        Plugin::Mergedriver => inspect_mergedriver(git, &mut insp)?,
-        Plugin::Upstream => inspect_upstream(git, role, &mut insp)?,
-        Plugin::Web => inspect_web(git, &mut insp)?,
+    }
+
+    // 过渡：aigit-upstream 的无远端校验和角色原地切换留给 connect 任务改，落地后删掉这里的代检。
+    if plugin == Plugin::Upstream {
+        inspect_upstream_compat(git, role, &mut insp)?;
+    }
+
+    if !insp.registered && insp.problem.is_none() {
+        insp.problem = Some("尚未安装".into());
+        insp.hint = Some("运行 aigit setup 自动补齐".into());
     }
     Ok(insp)
 }
 
-fn inspect_event_status_plugin(git: &Git, insp: &mut PluginInspection) -> Result<()> {
-    let name = insp.plugin.as_str();
-    let has_event = has_point(git, "aigit.onEvent", name)?;
-    let has_status = has_point(git, "aigit.status", name)?;
-    if !has_event {
-        insp.missing_points.push("aigit.onEvent".into());
-    }
-    if !has_status {
-        insp.missing_points.push("aigit.status".into());
-    }
-    insp.registered = insp.missing_points.is_empty();
-    check_recorded_program(git, name, insp)?;
-    if !insp.registered && insp.problem.is_none() {
-        insp.problem = Some(format!(
-            "尚未完整登记（缺少 {}）",
-            insp.missing_points.join("、")
-        ));
-        insp.hint = Some("运行 aigit setup 自动补齐".into());
-    }
-    Ok(())
-}
-
-fn inspect_web(git: &Git, insp: &mut PluginInspection) -> Result<()> {
-    let has_status = has_point(git, "aigit.status", "web")?;
-    if !has_status {
-        insp.missing_points.push("aigit.status".into());
-    }
-    insp.registered = has_status;
-    check_recorded_program(git, "web", insp)?;
-    if !insp.registered && insp.problem.is_none() {
-        insp.problem = Some("尚未登记到 aigit.status".into());
-        insp.hint = Some("运行 aigit setup --role server 自动登记".into());
-    }
-    Ok(())
-}
-
-fn inspect_mergedriver(git: &Git, insp: &mut PluginInspection) -> Result<()> {
-    let driver_key = format!("merge.{MERGEDRIVER_NAME}.driver");
-    let driver = git.config(&driver_key)?.filter(|s| !s.trim().is_empty());
-    let default = git
-        .config("merge.default")?
-        .filter(|s| !s.trim().is_empty());
-    if driver.is_none() {
-        insp.missing_points.push(driver_key);
-    }
-    match default.as_deref() {
-        Some(MERGEDRIVER_NAME) => {}
-        Some(other) => {
-            insp.missing_points
-                .push("merge.default=aigit-mergedriver".into());
-            if insp.problem.is_none() {
-                insp.problem = Some(format!("merge.default 已被其他驱动占用（{other}）"));
-                insp.hint = Some(
-                    "如需改用 aigit-mergedriver，先清除 merge.default；或跳过它：aigit setup --skip mergedriver"
-                        .into(),
-                );
-            }
-        }
-        None => insp
-            .missing_points
-            .push("merge.default=aigit-mergedriver".into()),
-    }
-    insp.registered = insp.missing_points.is_empty();
-    if !insp.registered && insp.problem.is_none() {
-        insp.problem = Some(format!(
-            "合并驱动尚未完整配置（缺少 {}）",
-            insp.missing_points.join("、")
-        ));
-        insp.hint = Some("运行 aigit setup（或 aigit mergedriver install）配置".into());
-    }
-    Ok(())
-}
-
-fn inspect_upstream(git: &Git, role: Role, insp: &mut PluginInspection) -> Result<()> {
+/// 过渡：等 connect 任务在 `aigit-upstream` 里补上无远端拒绝与角色原地切换后删除本函数。
+fn inspect_upstream_compat(git: &Git, role: Role, insp: &mut PluginInspection) -> Result<()> {
     let remote = git
         .config("aigit-upstream.remote")?
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let up_role = git
-        .config("aigit-upstream.role")?
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let land_here_off = lands_here_disabled(git)?;
-    let has_pre = has_point(git, "aigit.preLand", "upstream")?;
-    let has_event = has_point(git, "aigit.onEvent", "upstream")?;
-    let has_status = has_point(git, "aigit.status", "upstream")?;
+    let current_role = insp
+        .status
+        .as_ref()
+        .and_then(|v| v["role"].as_str())
+        .filter(|r| matches!(*r, "client" | "server"))
+        .map(str::to_string)
+        .or_else(|| {
+            git.config("aigit-upstream.role")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+        });
 
     match role {
-        Role::Client => inspect_upstream_client(
-            git,
-            remote.as_deref(),
-            up_role.as_deref(),
-            land_here_off,
-            (has_pre, has_event, has_status),
-            insp,
-        )?,
-        Role::Server => inspect_upstream_server(
-            remote.as_deref(),
-            up_role.as_deref(),
-            land_here_off,
-            (has_pre, has_event, has_status),
-            insp,
-        ),
+        Role::Client => {
+            if let Some(rname) = remote.as_deref() {
+                let url_key = format!("remote.{rname}.url");
+                if git
+                    .config(&url_key)?
+                    .filter(|s| !s.trim().is_empty())
+                    .is_none()
+                {
+                    insp.problem = Some(format!(
+                        "aigit-upstream.remote 指着远端 {rname}，但 git 里还没有这个远端（缺少 {url_key}）"
+                    ));
+                    insp.hint = Some(format!(
+                        "先运行 git remote add {rname} <服务器地址>，再重跑 aigit setup --role client"
+                    ));
+                }
+            } else {
+                insp.problem =
+                    Some("未配置上游远端（aigit-upstream.remote），不能按 client 角色安装".into());
+                insp.hint = Some(
+                    "先运行 git remote add origin <服务器地址> 和 git config aigit-upstream.remote origin，再重跑 aigit setup --role client"
+                        .into(),
+                );
+            }
+            if current_role.as_deref() == Some("server") {
+                insp.needs_upstream_reset = true;
+            }
+        }
+        Role::Server => {
+            if let Some(rname) = remote.as_deref() {
+                insp.problem = Some(format!(
+                    "仓库已配置 aigit-upstream.remote={rname}，服务器仓库不能再接上游"
+                ));
+                insp.hint = Some(
+                    "如果是客户端请改用 aigit setup --role client；如确为服务器请先清除 aigit-upstream.remote"
+                        .into(),
+                );
+            }
+            if remote.is_none() && current_role.as_deref() == Some("client") {
+                insp.needs_upstream_reset = true;
+            }
+        }
         Role::Local => {
             insp.problem = Some("local 角色不安装 upstream 插件".into());
             insp.hint = Some("改用 --role client 或 --role server".into());
         }
     }
-    insp.registered = insp.missing_points.is_empty() && insp.problem.is_none();
-    check_recorded_program(git, "upstream", insp)?;
-    if !insp.registered && insp.problem.is_none() {
-        insp.problem = Some(format!(
-            "upstream 尚未按 {} 角色完整登记（缺少 {}）",
-            role.as_str(),
-            insp.missing_points.join("、")
-        ));
-        insp.hint = Some(format!(
-            "运行 aigit setup --role {} 自动补齐",
-            role.as_str()
-        ));
-    }
-    Ok(())
-}
 
-fn inspect_upstream_client(
-    git: &Git,
-    remote: Option<&str>,
-    up_role: Option<&str>,
-    land_here_off: bool,
-    points: (bool, bool, bool),
-    insp: &mut PluginInspection,
-) -> Result<()> {
-    let (has_pre, has_event, has_status) = points;
-    if let Some(rname) = remote {
-        let url_key = format!("remote.{rname}.url");
-        if git
-            .config(&url_key)?
-            .filter(|s| !s.trim().is_empty())
-            .is_none()
-        {
-            insp.problem = Some(format!(
-                "aigit-upstream.remote 指着远端 {rname}，但 git 里还没有这个远端（缺少 {url_key}）"
-            ));
-            insp.hint = Some(format!(
-                "先运行 git remote add {rname} <服务器地址>，再重跑 aigit setup --role client"
-            ));
-        }
-    } else {
-        insp.problem =
-            Some("未配置上游远端（aigit-upstream.remote），不能按 client 角色安装".into());
-        insp.hint = Some(
-            "先运行 git remote add origin <服务器地址> 和 git config aigit-upstream.remote origin，再重跑 aigit setup --role client"
-                .into(),
-        );
-    }
-    if up_role == Some("server") {
-        insp.needs_upstream_reset = true;
-    }
-    for (present, label) in [
-        (has_pre, "aigit.preLand"),
-        (has_event, "aigit.onEvent"),
-        (has_status, "aigit.status"),
-        (land_here_off, "aigit.landHere=false"),
-        (up_role == Some("client"), "aigit-upstream.role=client"),
-    ] {
-        if !present {
-            insp.missing_points.push(label.into());
-        }
-    }
+    let role_matches = current_role.as_deref() == Some(role.as_str());
+    insp.registered =
+        insp.registered && role_matches && !insp.needs_upstream_reset && insp.problem.is_none();
     Ok(())
-}
-
-fn inspect_upstream_server(
-    remote: Option<&str>,
-    up_role: Option<&str>,
-    land_here_off: bool,
-    points: (bool, bool, bool),
-    insp: &mut PluginInspection,
-) {
-    let (has_pre, has_event, has_status) = points;
-    if let Some(rname) = remote {
-        insp.problem = Some(format!(
-            "仓库已配置 aigit-upstream.remote={rname}，服务器仓库不能再接上游"
-        ));
-        insp.hint = Some(
-            "如果是客户端请改用 aigit setup --role client；如确为服务器请先清除 aigit-upstream.remote"
-                .into(),
-        );
-    }
-    if remote.is_none() && (up_role == Some("client") || land_here_off || has_pre || has_event) {
-        insp.needs_upstream_reset = true;
-        insp.missing_points
-            .push("移除客户端钩子与 aigit.landHere=false".into());
-    }
-    if !has_status {
-        insp.missing_points.push("aigit.status".into());
-    }
-    if up_role != Some("server") {
-        insp.missing_points
-            .push("aigit-upstream.role=server".into());
-    }
 }
 
 /// 检查 `aigit.<name>.program` 是否指向已失效路径；若失效且 PATH 上已有新程序，标记需要重装修复。
@@ -329,34 +232,58 @@ fn check_recorded_program(git: &Git, name: &str, insp: &mut PluginInspection) ->
     Ok(())
 }
 
-/// 检查某个插件在当前仓库是否有任何已装配置或登记（供 `--remove` 与角色切换清理用）。
-pub fn is_installed_any(git: &Git, plugin: Plugin) -> Result<bool> {
+/// 查询某个插件现在是否已安装（供 `--remove` 与角色切换清理用）：
+/// 统一走 `aigit <插件> status --json` 的顶层 `installed`；仅在二进制缺失时退回查通用登记点，
+/// 防止程序已被删时静默跳过卸载提示。
+pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
+    let Some(git) = &ctx.git else {
+        return Ok(false);
+    };
+    if git.data_dir.is_dir() && platform::find_program(plugin.program_name()).is_some() {
+        let mut stale = false;
+        let key = format!("aigit.{}.program", plugin.as_str());
+        if let Some(recorded) = git.config(&key)?.filter(|s| !s.trim().is_empty())
+            && !Path::new(&recorded).is_file()
+        {
+            stale = true;
+        }
+        if !stale {
+            match query_status(ctx.aigit_cwd(), plugin) {
+                StatusQuery::Ok(val) => {
+                    if val["installed"] == true {
+                        return Ok(true);
+                    }
+                    // 过渡：等 connect 落地后删掉；upstream 半装状态也允许卸载清干净。
+                    if plugin == Plugin::Upstream
+                        && matches!(val["role"].as_str(), Some("client" | "server"))
+                    {
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                StatusQuery::NotInitialized => return Ok(false),
+                StatusQuery::Failed(_) => {}
+            }
+        }
+    }
     let name = plugin.as_str();
-    match plugin {
-        Plugin::Mergedriver => {
-            let driver = git
-                .config_local(&format!("merge.{MERGEDRIVER_NAME}.driver"))?
-                .is_some();
-            let default = git.config_local("merge.default")?.as_deref() == Some(MERGEDRIVER_NAME);
-            Ok(driver || default)
-        }
-        Plugin::Upstream => {
-            let has_role = git.config_local("aigit-upstream.role")?.is_some();
-            let land_off = lands_here_disabled(git)?;
-            Ok(has_role
-                || land_off
-                || has_point(git, "aigit.preLand", name)?
-                || has_point(git, "aigit.onEvent", name)?
-                || has_point(git, "aigit.status", name)?)
-        }
-        Plugin::Web => Ok(has_point(git, "aigit.status", name)?),
-        _ => Ok(has_point(git, "aigit.onEvent", name)?
-            || has_point(git, "aigit.status", name)?
-            || has_point(git, "aigit.preLand", name)?),
+    Ok(has_point(git, "aigit.onEvent", name)?
+        || has_point(git, "aigit.status", name)?
+        || has_point(git, "aigit.preLand", name)?)
+}
+
+/// 查询单个插件的 `status --json`（只读）。
+pub fn query_plugin_status(ctx: &RepoContext, plugin: Plugin) -> Option<Value> {
+    if ctx.git.is_none() || platform::find_program(plugin.program_name()).is_none() {
+        return None;
+    }
+    match query_status(ctx.aigit_cwd(), plugin) {
+        StatusQuery::Ok(v) => Some(v),
+        StatusQuery::NotInitialized | StatusQuery::Failed(_) => None,
     }
 }
 
-/// 执行单个插件的安装。
+/// 执行单个插件的安装：统一调 `aigit <插件> install [--server] --json`。
 pub fn install_plugin(
     ctx: &RepoContext,
     plugin: Plugin,
@@ -373,16 +300,6 @@ pub fn install_plugin(
     if let Some(git) = &ctx.git {
         clear_stale_recorded_program(git, plugin.as_str())?;
     }
-    if plugin == Plugin::Web {
-        let val = run_aigit_checked(cwd, &["plugin", "add", "web", "--status", "--json"])?;
-        return Ok(PluginActionOutcome {
-            changed: val["changed"] == true,
-            note: Some(
-                "aigit-web 没有 install 子命令，已登记到 aigit.status；需要打开总览页时运行 aigit web start"
-                    .into(),
-            ),
-        });
-    }
     if plugin == Plugin::Upstream {
         return install_upstream(ctx, role, insp);
     }
@@ -394,6 +311,7 @@ pub fn install_plugin(
     })
 }
 
+/// 过渡：等 connect 任务在 `aigit-upstream` 里补上无远端拒绝与角色原地切换后删掉这里的代检与先卸再装。
 fn install_upstream(
     ctx: &RepoContext,
     role: Role,
@@ -430,25 +348,8 @@ fn install_upstream(
     })
 }
 
-/// 执行单个插件的卸载。
+/// 执行单个插件的卸载：统一调 `aigit <插件> uninstall --json`。
 pub fn uninstall_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActionOutcome> {
-    let cwd = ctx.aigit_cwd();
-    if plugin == Plugin::Web {
-        let mut changed = false;
-        if platform::find_program("aigit-web").is_some()
-            && let Some((true, st)) = aigit::json(cwd, &["web", "status", "--json"])
-            && st["running"] == true
-        {
-            let _ = run_aigit_checked(cwd, &["web", "stop", "--json"])?;
-            changed = true;
-        }
-        let val = run_aigit_checked(cwd, &["plugin", "remove", "web", "--status", "--json"])?;
-        changed |= val["changed"] == true;
-        return Ok(PluginActionOutcome {
-            changed,
-            note: None,
-        });
-    }
     if platform::find_program(plugin.program_name()).is_none() {
         return err(
             "plugin_not_found",
@@ -461,11 +362,33 @@ pub fn uninstall_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginActio
     if let Some(git) = &ctx.git {
         clear_stale_recorded_program(git, plugin.as_str())?;
     }
-    let val = run_aigit_checked(cwd, &[plugin.as_str(), "uninstall", "--json"])?;
+    let val = run_aigit_checked(ctx.aigit_cwd(), &[plugin.as_str(), "uninstall", "--json"])?;
     Ok(PluginActionOutcome {
         changed: val["changed"] == true,
         note: None,
     })
+}
+
+enum StatusQuery {
+    Ok(Value),
+    NotInitialized,
+    Failed(String),
+}
+
+fn query_status(cwd: &Path, plugin: Plugin) -> StatusQuery {
+    let args = [plugin.as_str(), "status", "--json"];
+    let Some(out) = aigit::run(cwd, &args, None) else {
+        return StatusQuery::Failed("无法运行 aigit：请确认 aigit 在 PATH 中".into());
+    };
+    let val: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
+    if out.status.success() && val["ok"] == true {
+        return StatusQuery::Ok(val);
+    }
+    if matches!(val["error"].as_str(), Some("not_aigit" | "not_initialized")) {
+        return StatusQuery::NotInitialized;
+    }
+    let fallback = format!("aigit {} status 失败", plugin.as_str());
+    StatusQuery::Failed(extract_error_message(&val, &out.stderr, &fallback))
 }
 
 /// 若本地 `aigit.<name>.program` 指着已删掉的路径，清掉它以便 `aigit` 从 PATH 找到现存程序。
@@ -495,12 +418,4 @@ fn run_aigit_checked(cwd: &Path, args: &[&str]) -> Result<Value> {
 
 fn has_point(git: &Git, key: &str, name: &str) -> Result<bool> {
     Ok(git.config_all(key)?.iter().any(|v| v.trim() == name))
-}
-
-fn lands_here_disabled(git: &Git) -> Result<bool> {
-    let v = git.config("aigit.landHere")?;
-    Ok(matches!(
-        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-        Some("false" | "no" | "off" | "0")
-    ))
 }
