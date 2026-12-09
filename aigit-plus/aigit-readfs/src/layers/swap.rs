@@ -7,7 +7,7 @@
 //! 一起扔掉。`paths` 上真改过的（和新旧下层都不一样），说明这个目录自己改了主干也改的
 //! 文件：整个不换，报出来。
 
-use super::{Cow, Layers};
+use super::{Cow, Layers, LowerSlot};
 use std::io::{Error, ErrorKind, Result, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -81,17 +81,35 @@ impl Layers {
         let Some(cow) = &self.cow else {
             return Err(Error::new(ErrorKind::Unsupported, "照穿的目录没有下层可换"));
         };
-        let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
-        let current = cow.lower.read().unwrap_or_else(|e| e.into_inner()).clone();
-        let old = old.map_or(current, Path::to_path_buf);
-        let plan = self.plan(cow, new, &old, paths)?;
-        write_record(&cow.record, new)?;
-        for rel in &plan.dropped {
-            std::fs::remove_file(self.upper(rel))?;
-        }
-        let unwhited: Vec<&Path> = plan.unwhited.iter().map(PathBuf::as_path).collect();
-        cow.whiteouts.remove_many(&unwhited)?;
-        *cow.lower.write().unwrap_or_else(|e| e.into_inner()) = new.to_path_buf();
+        let new_lock = crate::lower::hold_lower(new)
+            .map_err(|e| Error::new(ErrorKind::NotFound, e.message))?;
+        let (plan, old_slot) = {
+            let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
+            let current = cow
+                .lower
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .path
+                .clone();
+            let old = old.map_or(current, Path::to_path_buf);
+            let plan = self.plan(cow, new, &old, paths)?;
+            write_record(&cow.record, new)?;
+            for rel in &plan.dropped {
+                std::fs::remove_file(self.upper(rel))?;
+            }
+            let unwhited: Vec<&Path> = plan.unwhited.iter().map(PathBuf::as_path).collect();
+            cow.whiteouts.remove_many(&unwhited)?;
+            let old_slot = std::mem::replace(
+                &mut *cow.lower.write().unwrap_or_else(|e| e.into_inner()),
+                LowerSlot {
+                    path: new.to_path_buf(),
+                    lock: new_lock,
+                },
+            );
+            (plan, old_slot)
+        };
+        // 放开写锁后再丢旧下层：Drop 自动刷新旧下层锁文件时间并释放共享锁。
+        drop(old_slot);
         Ok(plan)
     }
 

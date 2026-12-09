@@ -95,9 +95,80 @@ fn follow_inner(layer: &Path, store: &Path) -> Result<Value> {
         .records();
     let paths: Vec<PathBuf> = changed.iter().map(PathBuf::from).collect();
     let mut value = aigit_readfs::swap(&layer, &built.lower, old.as_deref(), &paths)?;
+    match lower::auto_prune_if_needed(&repo, &store) {
+        Ok(Some(pruned)) if !pruned.pruned.is_empty() || !pruned.pruned_tmp.is_empty() => {
+            value["pruned"] = json!(pruned.pruned);
+        }
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "aigit-readfs：顺带清理旧下层未完成（不影响跟主干）：{}",
+            e.message
+        ),
+    }
     value["built"] = json!(built);
     value["paths"] = json!(changed.len());
     value["follow_ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
+    Ok(value)
+}
+
+/// `cow prune` 的参数。
+pub struct Prune<'a> {
+    pub store: Option<&'a Path>,
+    pub repo: Option<&'a Path>,
+    pub expire: Option<&'a str>,
+    pub layers: &'a [PathBuf],
+    pub dry_run: bool,
+}
+
+/// `cow prune`：清理下层库里不再使用且已过宽限期的旧下层。
+pub fn prune(ask: &Prune) -> i32 {
+    ok_or_fail(prune_inner(ask))
+}
+
+fn prune_inner(ask: &Prune) -> Result<Value> {
+    let start = Instant::now();
+    let repo_dir = ask.repo.unwrap_or_else(|| Path::new("."));
+    let (store, discovered_repo) = match ask.store {
+        Some(store) => {
+            let repo = match ask.repo {
+                Some(r) => {
+                    git::Git::discover(r, false)?;
+                    Some(r.to_path_buf())
+                }
+                None => git::Git::discover(repo_dir, false)
+                    .ok()
+                    .map(|_| repo_dir.to_path_buf()),
+            };
+            (store.to_path_buf(), repo)
+        }
+        None => {
+            let store = crate::cli_connect::resolve_store(repo_dir, None)?;
+            (store, Some(repo_dir.to_path_buf()))
+        }
+    };
+    let expire = match ask.expire {
+        Some(text) => lower::parse_duration(text)?,
+        None => match &discovered_repo {
+            Some(r) => {
+                let g = git::Git::discover(r, false)?;
+                match g.config("aigit.cowPruneExpire")? {
+                    Some(v) if !v.trim().is_empty() => lower::parse_duration(&v)?,
+                    _ => std::time::Duration::from_secs(lower::DEFAULT_EXPIRE_SECS),
+                }
+            }
+            None => std::time::Duration::from_secs(lower::DEFAULT_EXPIRE_SECS),
+        },
+    };
+    let report = lower::prune(&lower::PruneOptions {
+        store,
+        repo: discovered_repo,
+        expire,
+        extra_layers: ask.layers.to_vec(),
+        dry_run: ask.dry_run,
+    })?;
+    let mut value = json!(report);
+    value["ok"] = json!(true);
+    value["ms"] = json!(start.elapsed().as_secs_f64() * 1000.0);
     Ok(value)
 }
 

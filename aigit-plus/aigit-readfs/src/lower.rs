@@ -5,11 +5,21 @@
 //! 硬链接过来，只写变了的：开销随变了的文件数增长，没变的文件修改时间也不变，构建工具
 //! 不会白白重编。先建在库里的临时目录，建完一次改名进去，中途断了不会留下半份。
 
-use crate::slots::io_error;
+mod prune;
+
+pub use prune::{
+    AUTO_PRUNE_THRESHOLD_DEFAULT, DEFAULT_EXPIRE_SECS, KeptCounts, PruneOptions, PruneReport,
+    auto_prune_if_needed, parse_duration, prune,
+};
+
+use crate::slots::{SharedLock, io_error};
 use crate::{Error, Result};
 use aigit_plugin_kit::git;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+/// 下层库里放各提交共享锁的隐藏目录：挂载、换下层、硬链接读取时持共享锁，清理时抢排他锁。
+pub(crate) const LOCKS_DIR: &str = ".locks";
 
 /// 建好的一份下层。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -79,6 +89,56 @@ pub fn pick_from(repo: &Path, store: &Path, commit: &str) -> Option<String> {
     resolve(repo, &candidate).ok()
 }
 
+/// 若 `lower` 位于下层库（目录名是提交号或上级已有 `.locks`），返回它的锁文件路径。
+pub(crate) fn lock_path_for(lower: &Path) -> Option<PathBuf> {
+    let parent = lower.parent()?;
+    let name = lower.file_name()?.to_str()?;
+    if is_commit_hex(name) || parent.join(LOCKS_DIR).is_dir() {
+        Some(parent.join(LOCKS_DIR).join(format!("{name}.lock")))
+    } else {
+        None
+    }
+}
+
+/// 持住下层 `lower` 的共享锁并复核它仍是目录：只要这把锁还在，任何并发 `cow prune` 都不可能删掉它。
+/// 不在下层库里的普通目录返回 `Ok(None)`。
+pub(crate) fn hold_lower(lower: &Path) -> Result<Option<SharedLock>> {
+    let Some(lock_path) = lock_path_for(lower) else {
+        return Ok(None);
+    };
+    if let Some(locks_dir) = lock_path.parent()
+        && let Err(e) = std::fs::create_dir_all(locks_dir)
+    {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            return Ok(None);
+        }
+        return Err(io_error(locks_dir, e));
+    }
+    let guard = crate::slots::lock_shared_checked(&lock_path)?;
+    if !lower.is_dir() {
+        return Err(Error::new(
+            "io",
+            format!("下层 {} 不存在或已被清理", lower.display()),
+        ));
+    }
+    Ok(Some(guard))
+}
+
+/// 刷新 `lower` 对应锁文件的修改时间，让宽限期从最近一次使用算起。
+pub(crate) fn touch_lock(store: &Path, commit: &str) {
+    let locks = store.join(LOCKS_DIR);
+    if std::fs::create_dir_all(&locks).is_ok()
+        && let Ok(f) = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(locks.join(format!("{commit}.lock")))
+    {
+        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+        let _ = f.set_times(times);
+    }
+}
+
 /// 库 `store` 里提交 `commit` 的那一份在哪（不管建没建）。
 pub fn path_in(store: &Path, commit: &str) -> PathBuf {
     store.join(commit)
@@ -118,12 +178,26 @@ pub fn build(repo: &Path, store: &Path, commit: &str, from: Option<&str>) -> Res
         linked,
         written,
     };
-    if target.is_dir() {
+    if target.is_dir()
+        && let Ok(Some(guard)) = hold_lower(&target)
+    {
+        guard.touch();
         return Ok(built(true, 0, 0));
     }
-    let from = match from {
-        Some(from) => Some(resolve(repo, from)?).filter(|f| path_in(&store, f).is_dir()),
-        None => None,
+    std::fs::create_dir_all(store.join(LOCKS_DIR)).map_err(|e| io_error(&store, e))?;
+    // 读 `from` 硬链接期间持共享锁，避免并发 `cow prune` 删掉正在读的源下层。
+    let (from, _from_lock) = match from {
+        Some(from) => match resolve(repo, from) {
+            Ok(f) => {
+                let p = path_in(&store, &f);
+                match hold_lower(&p) {
+                    Ok(lock) if p.is_dir() => (Some(f), lock),
+                    _ => (None, None),
+                }
+            }
+            Err(_) => (None, None),
+        },
+        None => (None, None),
     };
     let changed: Option<HashSet<String>> = match &from {
         Some(from) => {
@@ -142,6 +216,9 @@ pub fn build(repo: &Path, store: &Path, commit: &str, from: Option<&str>) -> Res
     };
     let tmp = store.join(format!(".tmp-{commit}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| io_error(&tmp, e))?;
+    // 锁住 `.tmp-*` 目录本身：并发 `cow prune` 抢不到锁就跳过，不会删正在构建中的临时目录。
+    let _tmp_lock = crate::slots::try_lock_dir(&tmp)?;
     let result = fill(
         repo,
         &tmp,
@@ -152,18 +229,22 @@ pub fn build(repo: &Path, store: &Path, commit: &str, from: Option<&str>) -> Res
     let (linked, written) = match result {
         Ok(counts) => counts,
         Err(e) => {
+            drop(_tmp_lock);
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(e);
         }
     };
+    drop(_tmp_lock);
     if let Err(e) = std::fs::rename(&tmp, &target) {
         let _ = std::fs::remove_dir_all(&tmp);
         // 别人同时建好了同一份。
         if target.is_dir() {
+            touch_lock(&store, &commit);
             return Ok(built(true, 0, 0));
         }
         return Err(io_error(&target, e));
     }
+    touch_lock(&store, &commit);
     Ok(built(false, linked, written))
 }
 

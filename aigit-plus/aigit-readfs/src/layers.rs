@@ -34,9 +34,23 @@ pub struct Layers {
     cow: Option<Cow>,
 }
 
+/// 当前下层的路径和它的共享锁（防并发 `cow prune` 误删）；换走或卸载时自动刷新锁文件时间再放锁。
+pub(super) struct LowerSlot {
+    pub(super) path: PathBuf,
+    pub(super) lock: Option<crate::slots::SharedLock>,
+}
+
+impl Drop for LowerSlot {
+    fn drop(&mut self) {
+        if let Some(lock) = &self.lock {
+            lock.touch();
+        }
+    }
+}
+
 struct Cow {
     /// 换下层（`swap.rs`）时整个换掉；读它要先拿着 `op`，换它要拿着 `op` 的写锁。
-    lower: RwLock<PathBuf>,
+    lower: RwLock<LowerSlot>,
     /// 层目录里记着现在用哪个下层的文件（`LOWER`）。
     record: PathBuf,
     /// 复制先写到这里，写完再改名进上层，中途断了上层不会留下半个文件。
@@ -59,6 +73,8 @@ impl Layers {
 
     /// 两层：下层 `lower`，上层和白名单在层目录 `layer` 里（没有就建）。
     pub fn cow(lower: &Path, layer: &Path) -> Result<Self> {
+        let lower_lock = crate::lower::hold_lower(lower)
+            .map_err(|e| Error::new(ErrorKind::NotFound, e.message))?;
         let upper = layer.join(TREE);
         let work = layer.join(WORK);
         std::fs::create_dir_all(&upper)?;
@@ -69,7 +85,10 @@ impl Layers {
         Ok(Self {
             upper,
             cow: Some(Cow {
-                lower: RwLock::new(lower.to_path_buf()),
+                lower: RwLock::new(LowerSlot {
+                    path: lower.to_path_buf(),
+                    lock: lower_lock,
+                }),
                 record: layer.join(LOWER),
                 work,
                 whiteouts: Whiteouts::load(&layer.join(WHITEOUTS))?,
@@ -101,6 +120,7 @@ impl Layers {
             .lower
             .read()
             .unwrap_or_else(|e| e.into_inner())
+            .path
             .join(rel);
         let meta = std::fs::symlink_metadata(&p).ok()?;
         Some((p, meta))

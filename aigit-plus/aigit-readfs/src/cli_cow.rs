@@ -113,6 +113,24 @@ pub enum CowCmd {
         #[arg(long, value_name = "目录")]
         store: PathBuf,
     },
+    /// 清理下层库里不再被引用、已过宽限期、且没有活挂载锁着的旧下层
+    Prune {
+        /// 下层库（默认读 `aigit.cowStore`，再默认 `<数据目录>/cow/lowers`）
+        #[arg(long, value_name = "目录")]
+        store: Option<PathBuf>,
+        /// 仓库（默认当前目录）
+        #[arg(long, value_name = "目录")]
+        repo: Option<PathBuf>,
+        /// 宽限期（如 `now`、`0`、`1h`、`24h`、`7d`；默认读 `aigit.cowPruneExpire` 或 24h）
+        #[arg(long, value_name = "时长")]
+        expire: Option<String>,
+        /// 额外要保留其下层的层目录（可写多次，给不经 git 工作树挂的层用）
+        #[arg(long = "layer", value_name = "目录")]
+        layers: Vec<PathBuf>,
+        /// 只看哪些会被删，不真的删
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// 把层建成仓库的一个工作树（挂载点就是工作树），配好 aigit.followCommand
     Init {
         #[arg(long, value_name = "目录")]
@@ -221,6 +239,19 @@ pub fn main(cmd: CowCmd) -> i32 {
             paths,
         } => cli_follow::swap(&layer, &lower, old.as_deref(), &paths),
         CowCmd::Follow { layer, store } => cli_follow::follow(&layer, &store),
+        CowCmd::Prune {
+            store,
+            repo,
+            expire,
+            layers,
+            dry_run,
+        } => cli_follow::prune(&cli_follow::Prune {
+            store: store.as_deref(),
+            repo: repo.as_deref(),
+            expire: expire.as_deref(),
+            layers: &layers,
+            dry_run,
+        }),
         CowCmd::Init {
             layer,
             store,

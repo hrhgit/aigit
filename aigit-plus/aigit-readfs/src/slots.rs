@@ -30,6 +30,78 @@ impl Drop for Lock {
     }
 }
 
+/// 持有的共享文件锁（用于保护正在被挂载、换下层或硬链接读取的下层目录不被清理）。
+#[derive(Debug)]
+pub struct SharedLock(File);
+
+impl SharedLock {
+    /// 更新锁文件的修改时间，表示这份下层刚刚被用过（宽限期从此刻起算）。
+    pub fn touch(&self) {
+        let times = std::fs::FileTimes::new().set_modified(std::time::SystemTime::now());
+        let _ = self.0.set_times(times);
+    }
+}
+
+impl Drop for SharedLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// 拿共享锁并核对打开的句柄和路径仍是同一个 inode（防止 `prune` 删旧锁文件造成的锁分裂）。
+pub fn lock_shared_checked(path: &Path) -> Result<SharedLock> {
+    loop {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| io_error(path, e))?;
+        file.lock_shared().map_err(|e| io_error(path, e))?;
+        if imp::same_inode(&file, path).map_err(|e| io_error(path, e))? {
+            return Ok(SharedLock(file));
+        }
+        let _ = file.unlock();
+    }
+}
+
+/// 非阻塞抢排他锁并核对 inode；别人正持共享锁或排他锁时返回 `Ok(None)`。
+pub fn try_lock_exclusive_checked(path: &Path) -> Result<Option<Lock>> {
+    loop {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|e| io_error(path, e))?;
+        match file.try_lock() {
+            Ok(()) => {
+                if imp::same_inode(&file, path).map_err(|e| io_error(path, e))? {
+                    return Ok(Some(Lock(file)));
+                }
+                let _ = file.unlock();
+            }
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(io_error(path, e)),
+        }
+    }
+}
+
+/// 对已有目录非阻塞抢排他锁（用于识别正在构建中的 `.tmp-*` 目录）。
+pub fn try_lock_dir(dir: &Path) -> Result<Option<Lock>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .open(dir)
+        .map_err(|e| io_error(dir, e))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Lock(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(io_error(dir, e)),
+    }
+}
+
 /// 占住的一个挂载点。锁跟着它走，丢掉就放开（指定挂载点不旁建 `.lock`，由层锁和内核挂载表护着）。
 #[derive(Debug)]
 pub struct Slot {

@@ -151,6 +151,18 @@ pub fn dead_explicit_mounts() -> Result<Vec<PathBuf>> {
         .collect())
 }
 
+/// 打开着的 `file` 和路径 `path` 是否指向同一个文件（同设备、同 inode），用于 `flock` 防 unlink 竞态。
+pub fn same_inode(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let fm = file.metadata()?;
+    let pm = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    Ok(fm.dev() == pm.dev() && fm.ino() == pm.ino())
+}
+
 /// `/proc/self/mountinfo` 里有没有挂在 `mountpoint` 上的。
 pub fn is_mounted(mountpoint: &Path) -> Result<bool> {
     let info = std::fs::read("/proc/self/mountinfo")

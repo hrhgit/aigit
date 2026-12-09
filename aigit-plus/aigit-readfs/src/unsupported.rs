@@ -44,6 +44,10 @@ pub fn dead_explicit_mounts() -> Result<Vec<PathBuf>> {
     Err(unsupported())
 }
 
+pub fn same_inode(_file: &std::fs::File, _path: &Path) -> std::io::Result<bool> {
+    Ok(true)
+}
+
 pub fn mounted_under(_base: &Path) -> Result<Vec<PathBuf>> {
     Err(unsupported())
 }
