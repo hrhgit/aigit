@@ -78,34 +78,12 @@ impl MergeBatch {
 }
 
 impl Store {
-    /// The merge policy in effect, as `status` shows it: 16 hex digits.
-    pub fn merge_rules_fingerprint(&self) -> Result<String> {
-        Ok(self.policy()?.fingerprint.clone())
-    }
-
     /// The merge policy in effect (asking git when the library cannot say).
-    pub(crate) fn policy(&self) -> Result<Arc<MergePolicy>> {
+    pub fn policy(&self) -> Result<Arc<MergePolicy>> {
         match self.git.merge_policy(true)? {
             Some(p) => Ok(p),
             None => crate::error::err("git", "读不出合并规则"),
         }
-    }
-
-    /// Active merge-rules fingerprint, syncing `meta.merge_rules` and catching
-    /// up stale conflicts when rules changed since the last check (e.g. under
-    /// `AIGIT_NO_LIB=1`, `includeIf`, or `worktreeConfig` where `reconcile`'s
-    /// `same_rules(false)` skipped spawning git). Reuses the cached policy
-    /// with zero extra git invocations.
-    pub(crate) fn merge_rules_synced(&self) -> Result<String> {
-        let policy = self.policy()?;
-        if self.rules_checked.borrow().as_deref() != Some(policy.key.as_str())
-            && self.db.is_autocommit()
-            && meta_get(&self.db, RULES)?.as_deref() != Some(policy.key.as_str())
-        {
-            self.same_rules(true)?;
-            crate::conflict::catch_up(self);
-        }
-        Ok(policy.fingerprint.clone())
     }
 
     /// The kernel's single merge, remembered: the same three trees give the
@@ -121,47 +99,23 @@ impl Store {
     }
 
     fn merge3_with(&self, base: &str, ours: &str, theirs: &str, persist: bool) -> Result<Merge> {
-        if let Some(trivial) = trivial_merge(base, ours, theirs) {
-            return Ok(trivial);
-        }
-        let synced = if persist {
-            self.same_rules(true)?
-        } else {
-            None
-        };
-        let policy = match synced {
-            Some(policy) => policy,
-            None => self.policy()?,
-        };
         let ask = MergeAsk::new(base, ours, theirs);
-        if policy.clear
-            && let Some((merged, time)) = self.remembered(&policy.key, &ask)?
-        {
-            if persist && now() - time > TOUCH_AFTER {
-                self.db.prepare_cached(TOUCH)?.execute(params![
-                    policy.key,
-                    base,
-                    ours,
-                    theirs,
-                    now()
-                ])?;
-            }
-            return Ok(merged);
-        }
-        let merged = self.git.merge3(base, ours, theirs)?;
-        test_pause("merge3_after_git");
-        if persist && policy.clear {
-            self.db.prepare_cached(INSERT)?.execute(params![
-                policy.key,
-                base,
-                ours,
-                theirs,
-                merged.tree,
-                serde_json::to_string(&merged.conflicts)?,
-                now()
-            ])?;
-        }
-        Ok(merged)
+        let mut batch = MergeBatch::default();
+        self.merge_cached(std::slice::from_ref(&ask), &mut batch, persist, persist)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| crate::error::err("git", "合并没有结果"))
+    }
+
+    /// Many merges at once, for a conflict refresh: what is remembered is
+    /// used, the rest is asked of git together (`Git::merge_many`) and kept
+    /// in `batch` for its write.
+    pub(crate) fn merge_batched(
+        &self,
+        asks: &[MergeAsk],
+        batch: &mut MergeBatch,
+    ) -> Vec<Result<Merge>> {
+        self.merge_cached(asks, batch, true, false)
     }
 
     fn remembered(&self, key: &str, ask: &MergeAsk) -> Result<Option<(Merge, i64)>> {
@@ -177,43 +131,76 @@ impl Store {
         Ok(Some((Merge { tree, conflicts }, time)))
     }
 
-    /// Writes a share of merges just worked out (`merge_batched`). It is
-    /// only a head start for others: on failure they stay pending and are
-    /// written with the rest.
-    fn remember_share(
+    /// Single cache lookup, touch renewal, and write-back path shared by
+    /// `merge3_with` and `merge_batched`.
+    fn merge_cached(
         &self,
-        share: &[MergeAsk],
-        answers: &[Result<Merge>],
-        key: &str,
+        asks: &[MergeAsk],
         batch: &mut MergeBatch,
-    ) {
-        for (ask, answer) in share.iter().zip(answers) {
-            if let Ok(merged) = answer {
-                let k = (key.to_string(), ask.clone());
-                if batch.seen.insert(k, merged.clone()).is_none() {
-                    batch
-                        .pending
-                        .push((key.to_string(), ask.clone(), merged.clone()));
-                }
-            }
+        persist: bool,
+        flush_now: bool,
+    ) -> Vec<Result<Merge>> {
+        let mut out: Vec<Option<Result<Merge>>> = asks
+            .iter()
+            .map(|a| trivial_merge(&a.base, &a.ours, &a.theirs).map(Ok))
+            .collect();
+        if out.iter().all(Option::is_some) {
+            return out.into_iter().map(Option::unwrap).collect();
         }
-        let _ = self.write(|db| batch.flush(db));
+        let policy = match self.policy() {
+            Ok(p) => p,
+            Err(e) => {
+                return out
+                    .into_iter()
+                    .map(|r| {
+                        r.unwrap_or_else(|| {
+                            Err(crate::error::Error::new(e.code, e.message.clone()))
+                        })
+                    })
+                    .collect();
+            }
+        };
+        let missing = self.look_up_cache(&policy, asks, &mut out, batch, persist);
+        let wanted: Vec<MergeAsk> = missing.iter().map(|&i| asks[i].clone()).collect();
+        if !wanted.is_empty() {
+            self.compute_and_record(&policy, asks, &wanted, &mut out, batch, persist);
+        }
+        if flush_now
+            && persist
+            && (!batch.pending.is_empty() || !batch.touched.is_empty())
+            && let Err(e) = self.write(|db| batch.flush(db))
+        {
+            return asks
+                .iter()
+                .map(|_| Err(crate::error::Error::new(e.code, e.message.clone())))
+                .collect();
+        }
+        out.into_iter()
+            .zip(asks)
+            .map(|(r, ask)| {
+                r.unwrap_or_else(|| {
+                    let k = (policy.key.clone(), ask.clone());
+                    batch
+                        .seen
+                        .get(&k)
+                        .cloned()
+                        .ok_or_else(|| crate::error::Error::new("git", "合并没有结果"))
+                })
+            })
+            .collect()
     }
 
-    /// What of `asks` is known without git: trivial merges, ones this
-    /// refresh already has, and remembered ones (when the rules are clear).
-    /// The rest are `missing`, each different merge once.
-    fn look_up(
+    fn look_up_cache(
         &self,
         policy: &MergePolicy,
         asks: &[MergeAsk],
+        out: &mut [Option<Result<Merge>>],
         batch: &mut MergeBatch,
-    ) -> (Vec<Option<Result<Merge>>>, Vec<usize>) {
-        let mut out: Vec<Option<Result<Merge>>> = asks.iter().map(|_| None).collect();
-        let mut missing: Vec<usize> = vec![];
+        persist: bool,
+    ) -> Vec<usize> {
+        let mut missing = vec![];
         for (i, ask) in asks.iter().enumerate() {
-            if let Some(trivial) = trivial_merge(&ask.base, &ask.ours, &ask.theirs) {
-                out[i] = Some(Ok(trivial));
+            if out[i].is_some() {
                 continue;
             }
             let k = (policy.key.clone(), ask.clone());
@@ -224,7 +211,7 @@ impl Store {
             if policy.clear {
                 match self.remembered(&policy.key, ask) {
                     Ok(Some((merged, time))) => {
-                        if now() - time > TOUCH_AFTER {
+                        if persist && now() - time > TOUCH_AFTER {
                             batch.touched.push(k.clone());
                         }
                         batch.seen.insert(k, merged.clone());
@@ -243,95 +230,69 @@ impl Store {
                 missing.push(i);
             }
         }
-        (out, missing)
+        missing
     }
 
-    /// Many merges at once, for a conflict refresh: what is remembered is
-    /// used, the rest is asked of git together (`Git::merge_many`) and kept
-    /// in `batch` for its write.
-    pub(crate) fn merge_batched(
+    fn compute_and_record(
         &self,
+        policy: &MergePolicy,
         asks: &[MergeAsk],
+        wanted: &[MergeAsk],
+        out: &mut [Option<Result<Merge>>],
         batch: &mut MergeBatch,
-    ) -> Vec<Result<Merge>> {
-        let policy = match self.same_rules(true) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                return asks
-                    .iter()
-                    .map(|_| crate::error::err("git", "读不出合并规则"))
-                    .collect();
-            }
-            Err(e) => {
-                let copy = |_| Err(crate::error::Error::new(e.code, e.message.clone()));
-                return asks.iter().map(copy).collect();
-            }
-        };
-        let (mut out, missing) = self.look_up(&policy, asks, batch);
-        let wanted: Vec<MergeAsk> = missing.iter().map(|&i| asks[i].clone()).collect();
+        persist: bool,
+    ) {
+        let mut answers = Vec::with_capacity(wanted.len());
         // A share at a time, each written as soon as it is known: whoever
         // stops waiting for this refresh (`refresh.lock`) finds it.
-        let mut answers = Vec::with_capacity(wanted.len());
         for share in wanted.chunks(WRITE_EVERY) {
             answers.extend(self.git.merge_many(share));
-            if share.len() < wanted.len() && policy.clear {
-                self.remember_share(
-                    share,
-                    &answers[answers.len() - share.len()..],
-                    &policy.key,
-                    batch,
-                );
+            if persist && share.len() < wanted.len() && policy.clear {
+                for (ask, answer) in share.iter().zip(&answers[answers.len() - share.len()..]) {
+                    if let Ok(merged) = answer {
+                        let k = (policy.key.clone(), ask.clone());
+                        if batch.seen.insert(k, merged.clone()).is_none() {
+                            batch
+                                .pending
+                                .push((policy.key.clone(), ask.clone(), merged.clone()));
+                        }
+                    }
+                }
+                let _ = self.write(|db| batch.flush(db));
             }
         }
         test_pause("merge3_after_git");
-        for (ask, answer) in wanted.into_iter().zip(answers) {
+        for (ask, answer) in wanted.iter().zip(answers) {
             if let Ok(merged) = &answer {
                 let k = (policy.key.clone(), ask.clone());
-                // Not yet in `seen`: not written with an earlier share.
-                if batch.seen.insert(k, merged.clone()).is_none() && policy.clear {
+                if batch.seen.insert(k, merged.clone()).is_none() && persist && policy.clear {
                     batch
                         .pending
-                        .push((policy.key.clone(), ask, merged.clone()));
+                        .push((policy.key.clone(), ask.clone(), merged.clone()));
                 }
-            }
-            // Failures are not remembered: every one asking gets it.
-            else if let Err(e) = &answer {
+            } else if let Err(e) = &answer {
+                // Failures are not remembered: every one asking gets it.
                 for (i, a) in asks.iter().enumerate() {
-                    if out[i].is_none() && *a == ask {
+                    if out[i].is_none() && a == ask {
                         out[i] = Some(Err(crate::error::Error::new(e.code, e.message.clone())));
                     }
                 }
             }
         }
-        out.into_iter()
-            .zip(asks)
-            .map(|(r, ask)| {
-                r.unwrap_or_else(|| {
-                    let k = (policy.key.clone(), ask.clone());
-                    batch
-                        .seen
-                        .get(&k)
-                        .cloned()
-                        .ok_or_else(|| crate::error::Error::new("git", "合并没有结果"))
-                })
-            })
-            .collect()
     }
 
-    /// Once per merge policy: when it is not the one the remembered merges
-    /// were made under (a merge driver put in or taken out, a new git, say),
-    /// forget older rows and have every conflict worked out again
-    /// atomically. `ask`: start a git to read the rules if the library
-    /// cannot; at the start of a command it does not, and the first merge or
-    /// status check looks instead.
-    pub(crate) fn same_rules(&self, ask: bool) -> Result<Option<Arc<MergePolicy>>> {
-        let Some(policy) = self.git.merge_policy(ask)? else {
-            return Ok(None);
-        };
+    /// Single place (`reconcile`) that checks whether the active merge policy
+    /// changed since the remembered merges were made. Always reads via git
+    /// when the library cannot answer (never skips). When the key differs,
+    /// clears older rows and marks every conflict stale atomically. Returns
+    /// `true` if the stored rules changed.
+    pub(crate) fn sync_merge_rules(&self) -> Result<bool> {
+        let policy = self.policy()?;
         let mark = policy.key.as_str();
         if self.rules_checked.borrow().as_deref() == Some(mark) {
-            return Ok(Some(policy));
+            return Ok(false);
         }
+        let mut changed = false;
         if meta_get(&self.db, RULES)?.as_deref() != Some(mark) {
             self.write(|db| {
                 let noted = meta_get(db, RULES)?;
@@ -341,6 +302,7 @@ impl Store {
                     // there are now, or under none that differ from git's own.
                     if noted.is_some() {
                         mark_stale(db, "")?;
+                        changed = true;
                     }
                     meta_set(db, RULES, mark)?;
                 }
@@ -348,7 +310,7 @@ impl Store {
             })?;
         }
         *self.rules_checked.borrow_mut() = Some(mark.to_string());
-        Ok(Some(policy))
+        Ok(changed)
     }
 
     /// Keep the remembered merges and diffs within bounds, in a short write

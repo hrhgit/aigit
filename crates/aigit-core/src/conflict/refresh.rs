@@ -121,9 +121,7 @@ fn refresh_locked(store: &Store, scopes: &[String]) -> Result<()> {
         return Ok(());
     };
     // What the result is good for: this main, under these rules.
-    let Some(policy) = store.same_rules(true)? else {
-        return err("git", "读不出合并规则");
-    };
+    let policy = store.policy()?;
     let rules = policy.key.clone();
     let main_tree = store.git.tree_of(&main)?;
     let mut computed = compute_conflicts(store, &main, &main_tree, scopes, policy)?;
@@ -158,9 +156,6 @@ fn refresh_locked(store: &Store, scopes: &[String]) -> Result<()> {
 /// before doing them, or is about to. Advice only, so a failure here is not
 /// the caller's failure; the note stays and the next command tries again.
 pub fn catch_up(store: &Store) {
-    // Merge rules changed since the conflicts were worked out: they are
-    // owed again (`merges.rs`).
-    let _ = store.same_rules(false);
     let owed = column::<String>(&store.db, "SELECT DISTINCT change_id FROM stale", []);
     let Ok(owed) = owed else { return };
     if owed.is_empty() {

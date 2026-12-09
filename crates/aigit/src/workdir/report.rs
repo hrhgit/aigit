@@ -246,7 +246,7 @@ pub(super) fn report_with(
             };
             let merge_rules = match st["merge_rules"].as_str() {
                 Some(m) if !m.is_empty() => m.to_string(),
-                _ => store.merge_rules_fingerprint()?,
+                _ => store.policy()?.fingerprint.clone(),
             };
             (st, ev, main, machine, merge_rules)
         }
@@ -255,7 +255,7 @@ pub(super) fn report_with(
             vec![],
             store.reconcile()?,
             store.machine_id()?,
-            store.merge_rules_fingerprint()?,
+            store.policy()?.fingerprint.clone(),
         ),
     };
     let base = wd.base_against(store, &main)?;

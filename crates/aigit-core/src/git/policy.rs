@@ -1,7 +1,7 @@
 //! What decides how `git merge-tree` merges besides the three trees, read in
 //! one place (docs/core/merge-check.md). Remembered merges are keyed by it,
 //! and every shortcut that skips a merge asks it first.
-use super::Git;
+use super::{Git, parse_bool};
 use crate::error::{Result, err};
 use crate::platform::{self, TildePath};
 use std::collections::BTreeMap;
@@ -120,14 +120,14 @@ fn read_policy(
     };
     let renormalize = match effective.get("merge.renormalize") {
         None => false,
-        Some(v) => understood(git_bool(v.as_deref())),
+        Some(v) => understood(parse_bool(v.as_deref())),
     };
     let dir_renames = match effective.get("merge.directoryrenames") {
         None => false,
         // Git refuses a key with no value here.
         Some(None) => understood(None),
-        Some(Some(v)) if v.eq_ignore_ascii_case("conflict") => false,
-        Some(Some(v)) => understood(git_bool(Some(v))),
+        Some(Some(v)) if v.trim().eq_ignore_ascii_case("conflict") => false,
+        Some(Some(v)) => understood(parse_bool(Some(v))),
     };
     let custom_driver = effective.keys().any(|k| {
         k.strip_prefix("merge.")
@@ -173,18 +173,6 @@ fn read_policy(
         dir_renames,
         global_attributes: global,
     }))
-}
-
-/// A value as git reads a boolean: `None` when git would not take it.
-fn git_bool(value: Option<&str>) -> Option<bool> {
-    let Some(v) = value else {
-        return Some(true); // a key with no value is true
-    };
-    match v.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" => Some(true),
-        "false" | "no" | "off" | "" => Some(false),
-        n => n.parse::<i64>().ok().map(|n| n != 0),
-    }
 }
 
 type Found = std::result::Result<Option<PathBuf>, ()>;
@@ -259,7 +247,7 @@ fn global_attributes(
 /// `GIT_ATTR_NOSYSTEM` says not to read it. `Err`: not known.
 fn system_attributes() -> Found {
     if let Some(v) = std::env::var_os("GIT_ATTR_NOSYSTEM") {
-        match git_bool(v.to_str()) {
+        match v.to_str().and_then(|s| parse_bool(Some(s))) {
             Some(true) => return Ok(None),
             Some(false) => {}
             None => return Err(()),
@@ -269,20 +257,4 @@ fn system_attributes() -> Found {
         .or_else(|| gix::path::env::system_config().and_then(|p| p.parent()))
         .ok_or(())?;
     Ok(Some(dir.join("gitattributes")))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::git_bool;
-
-    #[test]
-    fn booleans_read_as_git_reads_them() {
-        assert_eq!(git_bool(None), Some(true));
-        assert_eq!(git_bool(Some("Yes")), Some(true));
-        assert_eq!(git_bool(Some("")), Some(false));
-        assert_eq!(git_bool(Some("0")), Some(false));
-        assert_eq!(git_bool(Some("2")), Some(true));
-        // Git does not trim: this is no boolean, and git stops on it.
-        assert_eq!(git_bool(Some(" false ")), None);
-    }
 }

@@ -579,9 +579,10 @@ fn store_caches_machine_id_and_changed_in_memory_before_sqlite() {
         "L1 memory hit must not re-query/write SQLite"
     );
 
-    let fp1 = store.merge_rules_fingerprint().unwrap();
+    let fp1 = store.policy().unwrap().fingerprint.clone();
     repo.git(&["config", "merge.default", "union"]);
     store.git.rest();
-    let fp2 = store.merge_rules_fingerprint().unwrap();
+    store.reconcile().unwrap();
+    let fp2 = store.policy().unwrap().fingerprint.clone();
     assert_ne!(fp1, fp2);
 }

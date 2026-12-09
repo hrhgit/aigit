@@ -10,6 +10,7 @@ mod policy;
 mod read;
 mod write;
 
+pub(crate) use config::{normalize_config_key, parse_bool};
 pub use exec::{LOCATION_VARS, Out, RawOut};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;

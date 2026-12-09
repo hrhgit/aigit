@@ -174,11 +174,14 @@ impl Store {
     /// of its history is read again: a landing that is no longer in main is no
     /// longer a landing.
     pub fn reconcile(&self) -> Result<String> {
+        let rules_changed = self.sync_merge_rules()?;
         let cached = self.reconciled_main.borrow().clone();
-        if let Some(cached) = cached {
+        if !rules_changed && let Some(cached) = cached {
             if self.git.ref_commit(MAIN)?.as_deref() == Some(cached.as_str()) {
                 return Ok(cached);
             }
+            self.reconciled_main.borrow_mut().take();
+        } else if rules_changed {
             self.reconciled_main.borrow_mut().take();
         }
         let (main, news) = self.record_main()?;

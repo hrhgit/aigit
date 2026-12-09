@@ -44,14 +44,20 @@ impl Git {
         }
     }
 
-    /// A boolean git setting; anything other than the standard git literals
-    /// (or an unset/unreadable key) falls back to `default`.
+    /// A boolean git setting parsed by the single git boolean rule (`parse_bool`);
+    /// an unset, unreadable, or unrecognized value falls back to `default`.
     pub fn config_bool(&self, key: &str, default: bool) -> bool {
-        let set = self.config(key).ok().flatten().unwrap_or_default();
-        match set.to_ascii_lowercase().as_str() {
-            "false" | "no" | "off" | "0" => false,
-            "true" | "yes" | "on" | "1" => true,
-            _ => default,
+        let last = if let Some(values) = self.inside(|lib| lib.config_opt(key)) {
+            values.into_iter().last()
+        } else {
+            let pat = exact_key_pattern(key);
+            self.config_regexp(&pat)
+                .ok()
+                .and_then(|entries| entries.into_iter().last().map(|(_, v)| v))
+        };
+        match last {
+            None => default,
+            Some(val) => parse_bool(val.as_deref()).unwrap_or(default),
         }
     }
 
@@ -211,4 +217,77 @@ pub(super) fn parse_null_config(stdout: &str) -> Vec<(String, Option<String>)> {
             None => (entry.to_string(), None),
         })
         .collect()
+}
+
+/// Normalize a git config key: lowercase section and variable name, keeping
+/// any subsection case-sensitive (matching `git config --get-regexp`).
+pub(crate) fn normalize_config_key(key: &str) -> String {
+    let Some((section, rest)) = key.split_once('.') else {
+        return key.to_ascii_lowercase();
+    };
+    match rest.rsplit_once('.') {
+        Some((sub, var)) => format!(
+            "{}.{sub}.{}",
+            section.to_ascii_lowercase(),
+            var.to_ascii_lowercase()
+        ),
+        None => format!(
+            "{}.{}",
+            section.to_ascii_lowercase(),
+            rest.to_ascii_lowercase()
+        ),
+    }
+}
+
+fn exact_key_pattern(key: &str) -> String {
+    let norm = normalize_config_key(key);
+    let mut pat = String::with_capacity(norm.len() + 8);
+    pat.push('^');
+    for c in norm.chars() {
+        if matches!(
+            c,
+            '.' | '+' | '*' | '?' | '^' | '$' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '\\'
+        ) {
+            pat.push('\\');
+        }
+        pat.push(c);
+    }
+    pat.push('$');
+    pat
+}
+
+/// Single git boolean parser shared by `Git::config_bool`, `git/policy.rs`, and
+/// `Inside::usual_histories`:
+/// - `None` (key with no value) -> `Some(true)`;
+/// - trimmed case-insensitive `true`/`yes`/`on` or non-zero integer -> `Some(true)`;
+/// - trimmed case-insensitive `false`/`no`/`off`/`0` or empty string -> `Some(false)`;
+/// - anything else -> `None`.
+pub(crate) fn parse_bool(value: Option<&str>) -> Option<bool> {
+    let Some(raw) = value else {
+        return Some(true);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => Some(true),
+        "false" | "no" | "off" | "" => Some(false),
+        n => n.parse::<i64>().ok().map(|n| n != 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_bool;
+
+    #[test]
+    fn parse_bool_follows_single_git_rule() {
+        assert_eq!(parse_bool(None), Some(true));
+        for truthy in ["true", "TRUE", "Yes", "on", "1", "2", "-5", "  yes \t"] {
+            assert_eq!(parse_bool(Some(truthy)), Some(true), "{truthy:?}");
+        }
+        for falsy in ["false", "FALSE", "No", "off", "0", "", "   ", " false "] {
+            assert_eq!(parse_bool(Some(falsy)), Some(false), "{falsy:?}");
+        }
+        for invalid in ["always", "maybe", "conflict", "1.5"] {
+            assert_eq!(parse_bool(Some(invalid)), None, "{invalid:?}");
+        }
+    }
 }

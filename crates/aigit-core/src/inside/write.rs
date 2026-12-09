@@ -11,10 +11,11 @@ impl Inside {
     /// HEAD, nothing of ours. That is so when nothing is set about it, and
     /// with what `git init` sets in a repository with a work tree.
     fn usual_histories(&self) -> bool {
-        let yes =
-            |value: &String| ["true", "yes", "on", "1"].contains(&value.to_lowercase().as_str());
-        self.config("core.logAllRefUpdates")
-            .is_some_and(|set| set.last().is_none_or(yes))
+        self.config_opt("core.logAllRefUpdates")
+            .is_some_and(|set| match set.last() {
+                None => true,
+                Some(val) => crate::git::parse_bool(val.as_deref()) == Some(true),
+            })
     }
 
     /// Whether git would run nothing of the repository's own when a ref

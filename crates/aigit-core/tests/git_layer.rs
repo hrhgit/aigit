@@ -207,3 +207,81 @@ fn head_position_stays_pinned_to_gitdir_and_reads_packed_refs() {
     assert_eq!(prog.at(&nested).head_position(&wt_gitdir).unwrap(), expect);
     assert_eq!(lib.at(&nested).head_position(&wt_gitdir).unwrap(), expect);
 }
+
+// W13: Git 布尔解析在内置库与 git 进程下保持一致（true/yes/on/非零整数、false/no/off/0/空串、
+// 无值键为真、大小写不敏感、去掉首尾空白；非法值退回默认），Inside::usual_histories 同样遵循。
+#[test]
+fn config_bool_and_usual_histories_follow_unified_git_bool_rules() {
+    let repo = Repo::new("git-bool-unified");
+    let one = repo.commit("one");
+    let cfg_path = repo.dir().join(".git/config");
+    let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+    cfg.push_str(
+        "\n[aigit]\n\
+         \tboolNoVal\n\
+         \tboolEmpty =\n\
+         \tboolTwo = 2\n\
+         \tboolNeg = -3\n\
+         \tboolZero = 0\n\
+         \tboolYesMixed = \" YeS \"\n\
+         \tboolFalseSpaced = \" false \"\n\
+         \tboolOn = ON\n\
+         \tboolOff = Off\n\
+         \tboolBad = maybe\n",
+    );
+    fs::write(&cfg_path, cfg).unwrap();
+
+    for how in [How::Library, How::Program] {
+        let git = repo.open(how);
+        for key in [
+            "aigit.boolNoVal",
+            "aigit.boolTwo",
+            "aigit.boolNeg",
+            "aigit.boolYesMixed",
+            "aigit.boolOn",
+        ] {
+            assert!(git.config_bool(key, false), "{how:?} {key} must be true");
+        }
+        for key in [
+            "aigit.boolEmpty",
+            "aigit.boolZero",
+            "aigit.boolFalseSpaced",
+            "aigit.boolOff",
+        ] {
+            assert!(!git.config_bool(key, true), "{how:?} {key} must be false");
+        }
+        assert!(git.config_bool("aigit.boolBad", true));
+        assert!(!git.config_bool("aigit.boolBad", false));
+        assert!(git.config_bool("aigit.boolUnset", true));
+        assert!(!git.config_bool("aigit.boolUnset", false));
+    }
+
+    if !library_is_off() {
+        // core.logAllRefUpdates = 2 is true under git bool rules -> gix handles ref creation.
+        repo.git(&["config", "core.logAllRefUpdates", "2"]);
+        let lib = repo.open(How::Library);
+        let before = lib.started();
+        lib.update_ref("refs/aigit/t/b1", &one, None, None).unwrap();
+        assert_eq!(lib.started(), before, "logAllRefUpdates=2 is usual");
+
+        // Valueless core.logAllRefUpdates is true -> gix handles ref creation.
+        repo.git(&["config", "--unset-all", "core.logAllRefUpdates"]);
+        let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str("\n[core]\n\tlogAllRefUpdates\n");
+        fs::write(&cfg_path, cfg).unwrap();
+        lib.rest();
+        let before = lib.started();
+        lib.update_ref("refs/aigit/t/b2", &one, None, None).unwrap();
+        assert_eq!(lib.started(), before, "valueless logAllRefUpdates is usual");
+
+        // core.logAllRefUpdates = always is not a bool -> falls back to git.
+        repo.git(&["config", "core.logAllRefUpdates", "always"]);
+        lib.rest();
+        let before = lib.started();
+        lib.update_ref("refs/aigit/t/b3", &one, None, None).unwrap();
+        assert!(
+            lib.started() > before,
+            "logAllRefUpdates=always must use git"
+        );
+    }
+}

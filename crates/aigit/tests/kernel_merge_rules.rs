@@ -342,3 +342,115 @@ fn concurrent_rule_switch_cannot_poison_merges_cache_and_old_table_migrates() {
         .unwrap();
     assert_eq!(rows_left, 0, "untagged old merges rows must be discarded");
 }
+
+fn enable_fallback_mode(lab: &mut Lab, mode: &str) {
+    let repo = lab.repo();
+    match mode {
+        "nolib" => lab.env.push(("AIGIT_NO_LIB".into(), "1".into())),
+        "includeif" => {
+            let inc = lab.root.join("extra.gitconfig");
+            std::fs::write(&inc, "[user]\n\tname = tester\n").unwrap();
+            let cfg_path = repo.join(".git/config");
+            let mut txt = std::fs::read_to_string(&cfg_path).unwrap();
+            txt.push_str(&format!(
+                "\n[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+                lab.root.display(),
+                inc.display()
+            ));
+            std::fs::write(&cfg_path, txt).unwrap();
+        }
+        "worktree_config" => {
+            lab.git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+        }
+        other => panic!("unknown fallback mode: {other}"),
+    }
+}
+
+fn conflict_rows(lab: &Lab) -> i64 {
+    rusqlite::Connection::open(lab.data().join("state.db"))
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM conflicts", [], |r| r.get(0))
+        .unwrap()
+}
+
+// W13: AIGIT_NO_LIB=1、includeIf、extensions.worktreeConfig 下切换合并规则后，
+// op: main/changes/latest/close 和空闲目录的 aigit status 都要同步规则并重算冲突。
+#[test]
+fn rule_switch_recomputes_conflicts_for_all_entries_under_fallback_modes() {
+    for mode in ["nolib", "includeif", "worktree_config"] {
+        for entry in ["main", "changes", "latest", "close", "idle_status"] {
+            let mut lab = Lab::new(&format!("w13-{mode}-{entry}"));
+            lab.env.push(("AIGIT_NO_RUNNER".into(), "1".into()));
+            enable_fallback_mode(&mut lab, mode);
+            let repo = lab.repo();
+            let (w1, w2, idle) = (lab.connect("w1"), lab.connect("w2"), lab.connect("idle"));
+            lab.set_line(&w1, "f.txt", 2, "from-w1");
+            lab.set_line(&w2, "f.txt", 2, "from-w2");
+            lab.quiet(&w1, &["publish"]);
+            lab.quiet(&w2, &["publish"]);
+            let c1 = lab.change(&w1);
+            let c2 = lab.change(&w2);
+            assert_eq!(conflict_rows(&lab), 1, "{mode}/{entry}: initial conflict");
+
+            let w3 = (entry == "close").then(|| {
+                let w = lab.connect("w3");
+                lab.write(&w, "other.txt", "x\n");
+                lab.quiet(&w, &["publish"]);
+                w
+            });
+
+            let trigger = |tag: &str, expect_conflicts: i64| match entry {
+                "main" => {
+                    let r = lab.request(serde_json::json!({"op": "main"}));
+                    assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
+                }
+                "changes" => {
+                    let r = lab.request(serde_json::json!({"op": "changes"}));
+                    assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
+                    let list = r.json["changes"].as_array().unwrap();
+                    let found = list.iter().find(|c| c["id"] == c1.as_str()).unwrap();
+                    assert_eq!(
+                        found["conflicts"], expect_conflicts,
+                        "{mode}/{entry}/{tag}: {found}"
+                    );
+                }
+                "latest" => {
+                    let r = lab.request(serde_json::json!({
+                        "op": "latest", "ids": [&c1, &c2], "conflicts": true
+                    }));
+                    assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
+                    let got = r.json["changes"][0]["conflicts"].as_array().unwrap().len() as i64;
+                    assert_eq!(got, expect_conflicts, "{mode}/{entry}/{tag}: {}", r.out);
+                }
+                "close" => {
+                    let c3 = lab.change(w3.as_ref().unwrap());
+                    let r = lab.request(serde_json::json!({"op": "close", "change": c3}));
+                    assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
+                }
+                "idle_status" => {
+                    let st = lab.ok(&idle, &["status", "--no-plugins"]);
+                    assert!(st["status"].is_null(), "{mode}/{entry}/{tag}: {st}");
+                }
+                _ => unreachable!(),
+            };
+
+            // Switch to union merge -> conflicts must clear on this entry alone.
+            lab.git(&repo, &["config", "merge.default", "union"]);
+            trigger("clear", 0);
+            assert_eq!(
+                conflict_rows(&lab),
+                0,
+                "{mode}/{entry}: switching to union must recompute and clear conflicts"
+            );
+
+            // Switch back to default -> conflict must reappear on this entry alone.
+            lab.git(&repo, &["config", "--unset", "merge.default"]);
+            trigger("restore", 1);
+            assert_eq!(
+                conflict_rows(&lab),
+                1,
+                "{mode}/{entry}: unsetting union must recompute and restore conflicts"
+            );
+        }
+    }
+}

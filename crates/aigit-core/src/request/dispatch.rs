@@ -44,7 +44,7 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
                 "ref": MAIN,
                 "branch": store.main_branch,
                 "machine": store.machine_id()?,
-                "merge_rules": store.merge_rules_fingerprint()?,
+                "merge_rules": store.policy()?.fingerprint,
                 "last_event": last_event,
                 "lands": queue::lands_here(store),
             }))
@@ -102,6 +102,7 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             publish_head(req)?,
         )?))),
         "close" => {
+            store.reconcile()?;
             let change = a.need("change")?;
             // Its requests are canceled the one way requests are: the plugin
             // that holds one is asked first (`queue/cancel.rs`). One that
@@ -203,7 +204,7 @@ fn close(store: &Store, req: &Value, change: &str) -> Result<PreparedWrite> {
         reason: text("reason").unwrap_or("closed").to_string(),
         unless_queued: req.get("unless_queued").and_then(Value::as_bool) == Some(true),
         machine: store.machine_id()?,
-        merge_rules: store.merge_rules_fingerprint()?,
+        merge_rules: store.policy()?.fingerprint.clone(),
     })
 }
 
@@ -245,7 +246,7 @@ fn status_with_events(
     let mut ask = events_ask(ask, Some(change), &only, &skip);
     ask.on_disk |= top_on_disk;
     let machine = store.machine_id()?;
-    let rules = store.merge_rules_synced()?;
+    let rules = store.policy()?.fingerprint.clone();
     events::snapshot(store, |db| {
         let mut out = publish::status_in(db, change, &machine, &rules)?;
         let read = events::read_in(store, db, &ask)?;

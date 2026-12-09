@@ -44,6 +44,25 @@ impl Inside {
         )
     }
 
+    /// Every value set for `key`, preserving implicit valueless keys as `None`
+    /// (e.g. `[aigit]\n follow`) distinct from explicit empty values `Some("")`.
+    /// Outer `None`: config depends on the work tree.
+    pub(crate) fn config_opt(&self, key: &str) -> Option<Vec<Option<String>>> {
+        let Some((section, rest)) = key.split_once('.') else {
+            return Some(vec![]);
+        };
+        let normalized = crate::git::normalize_config_key(key);
+        let section_lower = section.to_ascii_lowercase();
+        let _ = rest;
+        let entries = self.config_entries(&section_lower)?;
+        Some(
+            entries
+                .into_iter()
+                .filter_map(|(k, v)| (k == normalized).then_some(v))
+                .collect(),
+        )
+    }
+
     /// Every key-value entry in sections named `name` (with any subsection),
     /// canonicalized to match `git config --null --get-regexp`: lowercase
     /// section and variable names, case-preserving subsection, normalized
