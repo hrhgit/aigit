@@ -1,167 +1,166 @@
-//! Resolving which work directory a hook call belongs to, separating
-//! cross-directory visitor writes from session ownership, and warning when a
-//! tool writes outside the session's worktree into the repository's
-//! `aigit.main` checkout (S-01, S-05, M-24).
+//! Single-pass work-directory resolution for hook calls: locates each unique
+//! parent directory of `Tool::writes` once (no path count cap), determines
+//! whether the call is `Local`, `Visitor`, or `OutsideMainWrite`, and collects
+//! main-checkout write warnings across all affected repositories in the same pass.
 
-use super::hook::Call;
 use super::place::{self, Place};
 use super::words;
-use crate::contract::{HookEvent, Moment, Tool};
+use crate::contract::{HookEvent, Moment};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-/// The most write paths of one call looked at to find its work directory.
-const MAX_LOCATED: usize = 8;
 
 /// Resolved target of a hook call.
 pub enum Target {
-    /// Normal call belonging to the session's own work directory (or `cwd` absent).
+    /// Normal call belonging to the session's own work directory (`cwd`).
     Local(Place),
     /// Explicit cross-directory write into another worktree (not `aigit.main`):
     /// record version and report direct write-related words without altering the
-    /// target directory's session or readlog (S-01).
+    /// target directory's session or readlog.
     Visitor(Place),
-    /// The session's `cwd` is outside any aigit worktree, yet an explicit write
-    /// targeted an aigit repository's `aigit.main` checkout: warn directly
-    /// without creating a state file for the main checkout (S-05).
-    OutsideMainWrite(String),
+    /// The session's `cwd` is outside any aigit worktree, yet one or more
+    /// explicit writes targeted an aigit repository's `aigit.main` checkout.
+    OutsideMainWrite,
 }
 
-/// Resolve which work directory a call acts on.
-///
-/// Only explicit write paths (`Tool::writes` on `AfterTool`) route across
-/// worktrees; read-only and search calls always stay on `event.cwd` (S-01, M-24).
-/// Main-checkout detection uses canonical path equality (`same_dir`) and caches
-/// the lookup in [`Place`] so nested worktrees (e.g. `.claude/worktrees/agent-*`)
-/// are never confused with the main checkout (S-05, M-24).
-pub fn resolve_target(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Target> {
+/// Complete single-pass resolution result for one hook call.
+pub struct Resolved {
+    pub target: Target,
+    /// `Place::locate(cwd)` when `cwd` lies inside an aigit worktree.
+    pub cwd_place: Option<Place>,
+    /// Main-checkout write warnings across every affected repository.
+    pub main_warnings: Vec<String>,
+}
+
+type MainCheckoutCache = Vec<(PathBuf, Option<(PathBuf, String)>)>;
+
+struct MainHit {
+    root: PathBuf,
+    branch: String,
+    files: Vec<String>,
+}
+
+/// Resolve target worktree, origin `cwd` place, and all main-checkout write
+/// warnings in a single pass over `tool.writes`, caching `Place::locate` per
+/// parent directory and `main_checkout` per repository.
+pub fn resolve(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Resolved> {
     let cwd_place = cwd.as_deref().and_then(Place::locate);
     let writes = matches!(event.moment, Moment::BeforeTool | Moment::AfterTool)
         .then(|| event.tool.as_ref().and_then(|t| t.writes.as_deref()))
         .flatten()
         .unwrap_or(&[]);
-    let mut main_cache: Option<(PathBuf, Option<(PathBuf, String)>)> = None;
-    let mut outside_main: Option<(PathBuf, String, Vec<String>)> = None;
 
-    for path in writes.iter().take(MAX_LOCATED) {
+    let mut dir_cache: HashMap<PathBuf, Option<Place>> = HashMap::new();
+    if let Some(c) = &cwd {
+        dir_cache.insert(c.clone(), cwd_place.clone());
+    }
+    let mut main_cache: MainCheckoutCache = Vec::new();
+    let mut main_hits: Vec<MainHit> = Vec::new();
+    let mut first_target: Option<Target> = None;
+
+    for path in writes {
         let abs = match (&cwd, path.is_absolute()) {
             (_, true) => path.clone(),
-            (Some(cwd), false) => cwd.join(path),
+            (Some(c), false) => c.join(path),
             (None, false) => continue,
         };
         let Some(dir) = abs.ancestors().find(|d| d.is_dir()) else {
             continue;
         };
-        let Some(mut place) = Place::locate(dir) else {
+        let located = locate_cached(dir, &mut dir_cache);
+        let Some(mut place) = located else {
             continue;
         };
         if let Some(cp) = &cwd_place
             && place::same_dir(&place.root, &cp.root)
         {
-            seed_if_same_repo(cp, &main_cache);
-            return Some(Target::Local(cp.clone()));
-        }
-        let mc = cached_main_checkout(&place, &mut main_cache);
-        if let Some((main_root, branch)) = mc
-            && place::same_dir(&place.root, &main_root)
-        {
-            if cwd_place.is_none()
-                && let Some(rel) = place::relative_to(&main_root, &abs)
-            {
-                let entry =
-                    outside_main.get_or_insert_with(|| (main_root.clone(), branch, Vec::new()));
-                entry.2.push(rel);
+            if first_target.is_none() {
+                first_target = Some(Target::Local(cp.clone()));
             }
             continue;
         }
-        place.cwd = cwd.unwrap_or_else(|| dir.to_path_buf());
-        return Some(Target::Visitor(place));
+        if let Some((main_root, branch)) = cached_main_checkout(&place, &mut main_cache)
+            && place::same_dir(&place.root, &main_root)
+        {
+            let cwd_is_same_main = cwd_place
+                .as_ref()
+                .is_some_and(|cp| place::same_dir(&cp.root, &main_root));
+            if !cwd_is_same_main && let Some(rel) = place::relative_to(&main_root, &abs) {
+                record_main_hit(&mut main_hits, main_root, branch, rel);
+            }
+            continue;
+        }
+        if first_target.is_none() {
+            place.cwd = cwd.clone().unwrap_or_else(|| dir.to_path_buf());
+            first_target = Some(Target::Visitor(place));
+        }
     }
 
-    if let Some(cp) = cwd_place {
-        seed_if_same_repo(&cp, &main_cache);
-        return Some(Target::Local(cp));
+    let main_warnings: Vec<String> = main_hits
+        .into_iter()
+        .filter(|h| !h.files.is_empty())
+        .map(|mut h| {
+            h.files.sort();
+            h.files.dedup();
+            words::wrote_main_checkout(&h.root.to_string_lossy(), &h.branch, &h.files)
+        })
+        .collect();
+
+    let target = match first_target {
+        Some(t) => t,
+        None => match &cwd_place {
+            Some(cp) => Target::Local(cp.clone()),
+            None if !main_warnings.is_empty() => Target::OutsideMainWrite,
+            None => return None,
+        },
+    };
+    if let Target::Local(place) | Target::Visitor(place) = &target {
+        seed_if_cached(place, &main_cache);
     }
-    if let Some((main_root, branch, mut hit)) = outside_main
-        && !hit.is_empty()
-    {
-        hit.sort();
-        hit.dedup();
-        return Some(Target::OutsideMainWrite(words::wrote_main_checkout(
-            &main_root.to_string_lossy(),
-            &branch,
-            &hit,
-        )));
-    }
-    None
+    Some(Resolved {
+        target,
+        cwd_place,
+        main_warnings,
+    })
 }
 
-fn cached_main_checkout(
-    place: &Place,
-    cache: &mut Option<(PathBuf, Option<(PathBuf, String)>)>,
-) -> Option<(PathBuf, String)> {
-    if let Some((common, mc)) = cache
-        && place::same_dir(&place.common, common)
-    {
-        place.seed_main_checkout(mc.clone());
-        return mc.clone();
+fn locate_cached(dir: &Path, cache: &mut HashMap<PathBuf, Option<Place>>) -> Option<Place> {
+    if let Some(cached) = cache.get(dir) {
+        return cached.clone();
+    }
+    let found = Place::locate(dir);
+    cache.insert(dir.to_path_buf(), found.clone());
+    found
+}
+
+fn cached_main_checkout(place: &Place, cache: &mut MainCheckoutCache) -> Option<(PathBuf, String)> {
+    for (common, mc) in cache.iter() {
+        if place::same_dir(&place.common, common) {
+            place.seed_main_checkout(mc.clone());
+            return mc.clone();
+        }
     }
     let mc = place.main_checkout();
-    *cache = Some((place.common.clone(), mc.clone()));
+    cache.push((place.common.clone(), mc.clone()));
     mc
 }
 
-fn seed_if_same_repo(target: &Place, cache: &Option<(PathBuf, Option<(PathBuf, String)>)>) {
-    if let Some((common, mc)) = cache
-        && place::same_dir(&target.common, common)
-    {
-        target.seed_main_checkout(mc.clone());
+fn seed_if_cached(target: &Place, cache: &MainCheckoutCache) {
+    for (common, mc) in cache {
+        if place::same_dir(&target.common, common) {
+            target.seed_main_checkout(mc.clone());
+            return;
+        }
     }
 }
 
-/// Whether `abs` belongs directly to the worktree rooted at `root` (and NOT to
-/// a nested worktree inside `root`, such as `.claude/worktrees/agent-<id>`).
-fn belongs_to_worktree(abs: &Path, root: &Path) -> bool {
-    if !place::is_within(abs, root) {
-        return false;
+fn record_main_hit(hits: &mut Vec<MainHit>, root: PathBuf, branch: String, rel: String) {
+    if let Some(existing) = hits.iter_mut().find(|h| place::same_dir(&h.root, &root)) {
+        existing.files.push(rel);
+    } else {
+        hits.push(MainHit {
+            root,
+            branch,
+            files: vec![rel],
+        });
     }
-    abs.ancestors()
-        .find(|d| d.is_dir())
-        .and_then(Place::locate)
-        .is_some_and(|p| place::same_dir(&p.root, root))
-}
-
-/// When a tool wrote to target(s) outside `call.place`'s worktree that land
-/// directly inside the repository's `aigit.main` checkout, return a warning
-/// message. Runs zero `git` commands when all write targets stay in `call.place`
-/// (including subdirectory-to-sibling edits), and reuses `Place`'s cached
-/// `main_checkout` lookup when already resolved (S-05, M-24).
-pub fn main_checkout_warning(call: &Call, tool: &Tool) -> Option<String> {
-    let writes = tool.writes.as_deref()?;
-    let outside: Vec<PathBuf> = writes
-        .iter()
-        .map(|p| call.place.absolute(p))
-        .filter(|abs| !belongs_to_worktree(abs, &call.place.root))
-        .collect();
-    if outside.is_empty() {
-        return None;
-    }
-    let (main_root, branch) = call.place.main_checkout()?;
-    if place::same_dir(&call.place.root, &main_root) {
-        return None;
-    }
-    let mut hit: Vec<String> = outside
-        .iter()
-        .filter(|abs| belongs_to_worktree(abs, &main_root))
-        .filter_map(|abs| place::relative_to(&main_root, abs))
-        .collect();
-    if hit.is_empty() {
-        return None;
-    }
-    hit.sort();
-    hit.dedup();
-    Some(words::wrote_main_checkout(
-        &main_root.to_string_lossy(),
-        &branch,
-        &hit,
-    ))
 }

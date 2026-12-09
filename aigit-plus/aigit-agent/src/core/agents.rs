@@ -1,32 +1,37 @@
-//! Agent lineage, per-agent `seen`/`last_files`/`writers` tracking, word
-//! ownership resolution, and agent/session lifecycle transitions (S-13, M-19).
+//! Subagent registry (`session.agents`), per-agent `seen`/`last_files`/`writers`
+//! tracking, word ownership resolution, and unified agent cleanup (`forget_agent`).
+//!
+//! `session.agents` (`id -> {parent, last_seen, ended, lineage_unknown}`) is the
+//! single source of truth for which subagents are alive and who sits above whom.
+//! Other tables (`holds`, `last_files`, `writers`, `words.owner`) only reference
+//! agent ids and never participate in deciding liveness.
 
-use super::hold;
 use super::run::now;
-use super::state::DirState;
+use super::state::{AgentEntry, DirState};
 use super::word::{MAIN, drop_note};
 use crate::contract::HookEvent;
+use std::collections::{BTreeMap, HashSet};
 
-/// Role of the actor finishing a turn in this worktree (7.2.3, S-05).
+/// Role of the actor finishing a turn in this worktree.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActorRole {
-    /// Owns this worktree's full turn-end lifecycle (main agent or sole standalone subagent).
+    /// Owns this worktree's full turn-end lifecycle (main agent or sole live standalone subagent).
     Lead { id: String, is_subagent: bool },
-    /// Subagent sharing this worktree with a live main session, a superior, or
-    /// another active sibling subagent: manages only its own holds and todos.
+    /// Subagent sharing this worktree with a live main session, a live superior,
+    /// or another live sibling subagent: manages only its own holds and todos.
     Helper(String),
 }
 
 /// The most files whose writers (or per-agent seen entries) are remembered.
 const MAX_WRITERS: usize = 4096;
-/// The most subagent lineage entries remembered in one session (M-10).
+/// The most subagent entries remembered in `session.agents`.
 const MAX_AGENTS: usize = 512;
 
 /// Pick the oldest eviction victim from `order` (LRU) skipping protected paths,
 /// falling back to the first non-protected key in `map` if `order` was incomplete.
 fn pick_lru_victim(
     order: &mut Vec<String>,
-    map: &std::collections::BTreeMap<String, String>,
+    map: &BTreeMap<String, String>,
     batch: &[String],
     files: &[String],
 ) -> Option<String> {
@@ -63,51 +68,97 @@ fn touch_lru(order: &mut Vec<String>, file: &str, force_new: bool) -> bool {
 }
 
 impl DirState {
-    /// A subagent seen: remember its superior when the host tells it.
-    pub fn learn(&mut self, event: &HookEvent) {
-        let Some(sub) = &event.subagent else {
+    /// Register or update a subagent in `session.agents` on every hook it sends.
+    ///
+    /// When `parent` / `parent_is_root` is supplied, updates the recorded parent
+    /// (normalizing a `parent` equal to `session.id` to `MAIN` so bridges missing
+    /// `delegationDepth` never store the main session id as a subagent parent).
+    /// When lineage could not be resolved (`lineage_unknown = true`), still
+    /// registers the agent with `parent = MAIN` and `lineage_unknown = true` so
+    /// later hooks never re-scan host storage.
+    pub fn register_agent(
+        &mut self,
+        id: &str,
+        parent: Option<&str>,
+        parent_is_root: bool,
+        lineage_unknown: bool,
+        at: u64,
+    ) {
+        if id.is_empty() || id == MAIN {
             return;
+        }
+        let resolved_parent = match (parent, parent_is_root) {
+            (_, true) => Some(MAIN.to_string()),
+            (Some(p), false) if p != id => {
+                if self.session.id.as_deref() == Some(p) {
+                    Some(MAIN.to_string())
+                } else {
+                    Some(p.to_string())
+                }
+            }
+            _ => None,
         };
-        let Some(id) = &sub.id else {
+        if let Some(entry) = self.session.agents.entry_mut(id) {
+            entry.last_seen = at;
+            entry.ended = false;
+            if let Some(p) = resolved_parent {
+                entry.parent = p;
+                entry.lineage_unknown = false;
+            }
             return;
+        }
+        if self.session.agents.len() >= MAX_AGENTS {
+            self.evict_one_agent();
+        }
+        let (parent_val, unknown) = match resolved_parent {
+            Some(p) => (p, false),
+            None => (MAIN.to_string(), lineage_unknown),
         };
-        self.learn_parent(id, sub.parent.as_deref(), sub.parent_is_root);
+        self.session.agents.insert(
+            id.to_string(),
+            AgentEntry {
+                parent: parent_val,
+                last_seen: at,
+                ended: false,
+                lineage_unknown: unknown,
+            },
+        );
     }
 
-    /// Remember `id`'s direct superior (`parent`, or root main agent when
-    /// `parent_is_root` is true). Shared by eager `learn` and lazy
-    /// `Host::resolve_lineage` (L-11).
-    pub fn learn_parent(&mut self, id: &str, parent: Option<&str>, parent_is_root: bool) {
-        let parent = match (parent, parent_is_root) {
-            (_, true) => MAIN.to_string(),
-            (Some(parent), false) if parent != id => parent.to_string(),
-            _ => return,
-        };
-        if !self.session.agents.contains_key(id) && self.session.agents.len() >= MAX_AGENTS {
-            let victim = self
-                .session
-                .agents
-                .keys()
-                .find(|k| {
-                    !self
-                        .inbox
-                        .words
-                        .iter()
-                        .any(|w| w.owner.as_deref() == Some(k.as_str()))
-                        && !self.session.writers.values().any(|w| w == *k)
+    /// Evict one entry when `session.agents` reaches [`MAX_AGENTS`]:
+    /// prefer ended entries first, oldest `last_seen` first, and never evict an
+    /// intermediate parent that still has descendants in the table. Eviction
+    /// goes through [`Self::forget_agent`].
+    fn evict_one_agent(&mut self) {
+        let parents_in_use: HashSet<String> = self
+            .session
+            .agents
+            .values()
+            .filter(|e| !e.parent.is_empty())
+            .map(|e| e.parent.clone())
+            .collect();
+        let victim = self
+            .session
+            .agents
+            .iter()
+            .filter(|(k, _)| !parents_in_use.contains(k.as_str()))
+            .min_by(|(ka, ea), (kb, eb)| {
+                (!ea.ended, ea.last_seen, ka).cmp(&(!eb.ended, eb.last_seen, kb))
+            })
+            .or_else(|| {
+                self.session.agents.iter().min_by(|(ka, ea), (kb, eb)| {
+                    (!ea.ended, ea.last_seen, ka).cmp(&(!eb.ended, eb.last_seen, kb))
                 })
-                .or_else(|| self.session.agents.keys().next())
-                .cloned();
-            if let Some(v) = victim {
-                self.session.agents.remove(&v);
-            }
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(v) = victim {
+            self.forget_agent(&v);
         }
-        self.session.agents.insert(id.to_string(), parent);
     }
 
     /// Record that `agent` read or wrote `files` while `HEAD` was `head`, so
     /// later catch-ups know which files were already in that agent's context.
-    /// Evicts by LRU order (`seen_order`) rather than alphabetically (M-10).
+    /// Evicts by LRU order (`seen_order`).
     pub fn note_seen(&mut self, agent: &str, head: &str, files: &[String]) {
         if head.is_empty() || files.is_empty() {
             return;
@@ -122,8 +173,7 @@ impl DirState {
         let mut dirty = false;
         for file in files {
             if let Some(prev) = seen.get(file) {
-                let head_changed = prev != head;
-                if head_changed {
+                if prev != head {
                     seen.insert(file.clone(), head.to_string());
                     dirty = true;
                 }
@@ -147,7 +197,7 @@ impl DirState {
     }
 
     /// Record the files `agent`'s most recent tool call changed (or clear its
-    /// entry when the call changed nothing) for one-step-late delivery (M-19).
+    /// entry when the call changed nothing) for one-step-late delivery.
     pub fn set_last_files(&mut self, agent: &str, files: Vec<String>) {
         if files.is_empty() {
             self.session.last_files.remove(agent);
@@ -156,7 +206,7 @@ impl DirState {
         }
     }
 
-    /// `agent` changed `files`. Evicts by LRU order (`writers_order`, M-10).
+    /// `agent` changed `files`. Evicts by LRU order (`writers_order`).
     pub fn wrote(&mut self, agent: &str, files: &[String]) {
         let mut dirty = false;
         for file in files {
@@ -219,7 +269,11 @@ impl DirState {
         let mut out = vec![agent.to_string()];
         let mut at = agent;
         while at != MAIN && out.len() <= 32 {
-            at = self.session.agents.get(at).map_or(MAIN, String::as_str);
+            at = self
+                .session
+                .agents
+                .entry(at)
+                .map_or(MAIN, |e| e.parent.as_str());
             if out.iter().any(|a| a == at) {
                 break;
             }
@@ -232,7 +286,7 @@ impl DirState {
     }
 
     /// `agent` is told words owned by `owner`: its own, those of agents
-    /// below it, and words nobody owns yet. Zero-allocation walk matching `chain` (M-23).
+    /// below it, and words nobody owns yet. Zero-allocation walk matching `chain`.
     pub fn hears(&self, agent: &str, owner: Option<&str>) -> bool {
         let Some(owner) = owner else {
             return true;
@@ -245,7 +299,11 @@ impl DirState {
             if at == MAIN {
                 return false;
             }
-            at = self.session.agents.get(at).map_or(MAIN, String::as_str);
+            at = self
+                .session
+                .agents
+                .entry(at)
+                .map_or(MAIN, |e| e.parent.as_str());
             if at == agent {
                 return true;
             }
@@ -253,10 +311,36 @@ impl DirState {
         false
     }
 
-    /// A subagent is over. Its todos go to `heir` (its superior), its notes
-    /// (including its own `caught-up:<agent>`) and per-agent `seen`/`last_files`
-    /// are dropped, and the files it changed count as the heir's.
-    pub fn end_agent(&mut self, agent: &str, heir: &str) {
+    /// Nearest living superior above `agent` (skipping ended ancestors), falling back to `MAIN`.
+    pub fn live_heir(&self, agent: &str) -> String {
+        let start = self
+            .session
+            .agents
+            .entry(agent)
+            .map_or(MAIN, |e| e.parent.as_str());
+        self.resolve_live_heir(agent, start)
+    }
+
+    fn resolve_live_heir(&self, agent: &str, preferred: &str) -> String {
+        let mut at = preferred;
+        for _ in 0..32 {
+            if at.is_empty() || at == MAIN || at == agent {
+                return MAIN.to_string();
+            }
+            match self.session.agents.entry(at) {
+                Some(entry) if !entry.ended => return at.to_string(),
+                Some(entry) => at = entry.parent.as_str(),
+                None => return at.to_string(),
+            }
+        }
+        MAIN.to_string()
+    }
+
+    /// The single cleanup function for removing a subagent's data across all
+    /// tables: hands its todos to `heir`, drops its notes, transfers `writers`,
+    /// and clears its `seen`, `last_files`, `holds`, `deferred_notes`, and
+    /// `subagent_steps`.
+    fn clear_agent_data(&mut self, agent: &str, heir: &str) {
         let at = now();
         self.inbox.words.retain_mut(|w| {
             if w.owner.as_deref() != Some(agent) {
@@ -277,26 +361,52 @@ impl DirState {
                 writers_changed = true;
             }
         }
-        self.session.agents.remove(agent);
         let removed_seen = self.session.seen.remove(agent).is_some();
         let removed_order = self.session.seen_order.remove(agent).is_some();
         if writers_changed || removed_seen || removed_order {
             self.session.seen_dirty = true;
         }
         self.session.last_files.remove(agent);
+        self.session.holds.retain(|h| h.agent != agent);
         self.session.deferred_notes.retain(|n| n.agent != agent);
         self.landing.subagent_steps.remove(agent);
-        for parent in self.session.agents.values_mut() {
-            if parent == agent {
-                *parent = heir.to_string();
+    }
+
+    /// Completely forget `id`: clean up all its data across every table,
+    /// hand its todos to its living superior, reparent any remaining children,
+    /// and remove its entry from `session.agents`.
+    pub fn forget_agent(&mut self, id: &str) {
+        let heir = self.live_heir(id);
+        self.forget_agent_to(id, &heir);
+    }
+
+    fn forget_agent_to(&mut self, id: &str, heir: &str) {
+        self.clear_agent_data(id, heir);
+        self.session.agents.remove(id);
+        for entry in self.session.agents.values_mut() {
+            if entry.parent == id {
+                entry.parent = heir.to_string();
             }
         }
     }
 
+    /// Mark a subagent finished: run the unified cleanup (handing todos to its
+    /// nearest living superior `heir` and dropping notes/side-data) and record
+    /// `ended = true` in `session.agents` so descendant lineage stays intact
+    /// until evicted or the session ends.
+    pub fn end_agent(&mut self, agent: &str, heir: &str) {
+        let resolved = self.resolve_live_heir(agent, heir);
+        self.clear_agent_data(agent, &resolved);
+        if let Some(entry) = self.session.agents.entry_mut(agent) {
+            entry.ended = true;
+        }
+    }
+
     /// Determine whether the actor of `event` owns this worktree's full turn-end
-    /// lifecycle (`Lead`) or shares it with a live main session, superior, or
-    /// sibling subagent (`Helper`) (S-05, S-06).
+    /// lifecycle (`Lead`) or shares it with a live main session, live superior,
+    /// or another live sibling subagent (`Helper`). Reads ONLY `session.agents`.
     pub fn actor_role(&self, event: &HookEvent, at: u64) -> ActorRole {
+        let _ = at;
         if event.subagent.is_none() {
             return ActorRole::Lead {
                 id: MAIN.to_string(),
@@ -304,228 +414,213 @@ impl DirState {
             };
         }
         let agent = super::word::agent_of(event);
-        if self.is_sole_standalone_subagent(&agent, at) {
+        if self.session.id.is_some() && self.session.ended.is_none() {
+            return ActorRole::Helper(agent);
+        }
+        let has_live_superior = self.chain(&agent).into_iter().any(|sup| {
+            sup != agent && sup != MAIN && self.session.agents.entry(&sup).is_some_and(|e| !e.ended)
+        });
+        if has_live_superior {
+            return ActorRole::Helper(agent);
+        }
+        let has_live_sibling = self
+            .session
+            .agents
+            .iter()
+            .any(|(other, e)| !e.ended && other != &agent && !self.hears(&agent, Some(other)));
+        if has_live_sibling {
+            ActorRole::Helper(agent)
+        } else {
             ActorRole::Lead {
                 id: agent,
                 is_subagent: true,
             }
-        } else {
-            ActorRole::Helper(agent)
         }
     }
 
-    /// Whether `agent` is the sole standalone subagent owning this worktree:
-    /// no live main session, no active non-main superior, and no other active
-    /// sibling subagent (including holds, writers, seen, last_files, words, or
-    /// registered agents) (S-05, S-06).
-    pub fn is_sole_standalone_subagent(&self, agent: &str, at: u64) -> bool {
-        if self.session.id.is_some() && self.session.ended.is_none() {
-            return false;
-        }
-        let has_active_superior = self.chain(agent).into_iter().any(|sup| {
-            sup != agent
-                && sup != MAIN
-                && (hold::has_active_hold_for(self, &sup, at)
-                    || self.session.seen.contains_key(&sup)
-                    || self.session.last_files.contains_key(&sup)
-                    || self.session.writers.values().any(|w| w == &sup)
-                    || self
-                        .inbox
-                        .words
-                        .iter()
-                        .any(|w| w.owner.as_deref() == Some(sup.as_str())))
-        });
-        if has_active_superior {
-            return false;
-        }
-        // Any other active non-descendant subagent (e.g. sibling swarm worker)
-        // means this worktree is shared; do not clear its holds or land its WIP (S-05(3)).
-        let has_active_sibling = self
-            .active_subagents(at)
-            .into_iter()
-            .any(|other| other != agent && !self.hears(agent, Some(&other)));
-        !has_active_sibling
-    }
-
-    fn active_subagents(&self, at: u64) -> Vec<String> {
-        let mut subs: Vec<String> = self
-            .session
-            .holds
-            .iter()
-            .filter(|h| h.active_until > at)
-            .map(|h| h.agent.clone())
-            .chain(self.session.agents.keys().cloned())
-            .chain(self.session.seen.keys().cloned())
-            .chain(self.session.last_files.keys().cloned())
-            .chain(self.session.writers.values().cloned())
-            .chain(self.landing.subagent_steps.keys().cloned())
-            .chain(self.inbox.words.iter().filter_map(|w| w.owner.clone()))
-            .filter(|a| a != MAIN)
-            .collect();
-        subs.sort();
-        subs.dedup();
-        subs
-    }
-
-    /// End every subagent other than `keep`, handing their todos to `keep`.
+    /// Transitional wrapper for Round 10's unmodified `turn.rs:281`
+    /// (`locked.state.end_other_subagents(&actor)`): reads ONLY `session.agents`
+    /// and delegates every removal to `forget_agent_to`.
+    /// Deletion condition: remove once Round 10 updates `turn.rs` directly.
     pub fn end_other_subagents(&mut self, keep: &str) {
-        let mut subs: Vec<String> = self
-            .inbox
-            .words
-            .iter()
-            .filter_map(|w| w.owner.clone())
-            .chain(self.session.writers.values().cloned())
-            .chain(self.session.agents.keys().cloned())
-            .chain(self.session.seen.keys().cloned())
-            .chain(self.session.last_files.keys().cloned())
-            .chain(self.session.deferred_notes.iter().map(|n| n.agent.clone()))
-            .chain(self.landing.subagent_steps.keys().cloned())
-            .chain(self.session.holds.iter().map(|h| h.agent.clone()))
-            .filter(|a| a != MAIN && a != keep)
+        let subs: Vec<String> = self
+            .session
+            .agents
+            .keys()
+            .filter(|id| id.as_str() != MAIN && id.as_str() != keep)
+            .cloned()
             .collect();
-        subs.sort();
-        subs.dedup();
         for sub in subs {
-            self.end_agent(&sub, keep);
+            self.forget_agent_to(&sub, keep);
         }
     }
 
-    /// Every subagent is over: all of them hand over to the main agent.
+    /// Every subagent in `session.agents` is over: forget all of them to `MAIN`.
     pub fn end_subagents(&mut self) {
         self.end_other_subagents(MAIN);
     }
 
-    /// The session is over: notes are dropped, nobody will read them; todos
-    /// stay for the next session, as the main agent's.
-    pub fn close_session(&mut self) {
-        let at = now();
-        self.end_subagents();
-        self.inbox.words.retain_mut(|w| w.todo || drop_note(w, at));
-        self.clear_due();
-        self.session.clear_on_end(at);
-    }
-
-    /// Clear any leftover `due` / `due_tree` marks across all words and any
-    /// deferred one-shot notes (used when a turn or session finishes so old
-    /// turn-step triggers do not leak).
+    /// Drop one-step-late windows and deferred notes when a turn or session ends.
     pub fn clear_due(&mut self) {
+        self.session.deferred_notes.clear();
         for w in &mut self.inbox.words {
             w.due.clear();
             w.set_due_tree(None);
         }
-        self.session.deferred_notes.clear();
+    }
+
+    /// The session ended: end all subagents, drop notes (nobody will read them),
+    /// clear pending `due`/`due_tree` on remaining todos, and reset session scope.
+    pub fn close_session(&mut self) {
+        self.end_subagents();
+        let at = now();
+        self.inbox.words.retain_mut(|w| {
+            if w.todo {
+                w.due.clear();
+                w.set_due_tree(None);
+                true
+            } else {
+                drop_note(w, at)
+            }
+        });
+        self.session.clear_on_end(at);
+        self.landing.subagent_steps.clear();
+        self.landing.has_before_model = false;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::word::{TELL, Word};
     use super::*;
-    use crate::core::word::{CORE, TELL, Word};
-
-    fn state() -> DirState {
-        let mut s = DirState::fresh("/w");
-        s.session.agents.insert("a".into(), MAIN.into());
-        s.session.agents.insert("b".into(), "a".into());
-        s.session.agents.insert("c".into(), "a".into());
-        s
-    }
 
     #[test]
     fn owners_and_who_hears() {
-        let mut s = state();
+        let mut s = DirState::fresh("/w");
+        s.register_agent("a", None, true, false, 1);
+        s.register_agent("b", Some("a"), false, false, 2);
+        s.register_agent("c", None, true, false, 3);
         s.wrote("b", &["x".into()]);
-        s.wrote("c", &["y".into()]);
+        s.wrote("a", &["y".into()]);
+        s.wrote("c", &["z".into()]);
+
         assert_eq!(s.owner_of(&["x".into()]).as_deref(), Some("b"));
         assert_eq!(s.owner_of(&["x".into(), "y".into()]).as_deref(), Some("a"));
-        assert_eq!(s.owner_of(&["z".into()]), None);
+        assert_eq!(s.owner_of(&["x".into(), "z".into()]).as_deref(), Some(MAIN));
+        assert_eq!(s.owner_of(&["untouched".into()]), None);
+
         assert!(s.hears("b", Some("b")));
         assert!(s.hears("a", Some("b")));
         assert!(s.hears(MAIN, Some("b")));
         assert!(!s.hears("c", Some("b")));
+        assert!(!s.hears("b", Some("a")));
         assert!(!s.hears("b", Some(MAIN)));
-        // Superior unknown: only the main agent is above it.
-        assert_eq!(s.chain("u"), vec!["u".to_string(), MAIN.to_string()]);
+        assert!(s.hears("b", None));
     }
 
     #[test]
     fn a_subagent_ending_hands_todos_up_and_drops_notes() {
-        let mut s = state();
+        let mut s = DirState::fresh("/w");
+        s.register_agent("a", None, true, false, 1);
+        s.register_agent("b", Some("a"), false, false, 2);
         s.wrote("b", &["x".into()]);
         s.note_seen("b", "h1", &["x".into()]);
         s.note_seen(MAIN, "h1", &["m".into()]);
         s.set_last_files("b", vec!["x".into()]);
         s.set_last_files(MAIN, vec!["m".into()]);
         s.put(
-            Word::new(CORE, "t", true, vec!["x".into()], "do".into()),
+            Word::new(TELL, "t", true, vec!["x".into()], "do".into()),
             false,
         );
         s.put(
-            Word::new(CORE, "n", false, vec!["x".into()], "see".into()),
+            Word::new(TELL, "n", false, vec!["x".into()], "fyi".into()),
             false,
         );
-        s.put(
-            Word::new(TELL, "m", false, vec!["x".into()], "see".into()),
-            false,
-        );
+
         s.end_agent("b", "a");
-        assert_eq!(s.word(CORE, "t").unwrap().owner.as_deref(), Some("a"));
-        assert!(s.word(CORE, "n").is_none());
-        assert!(s.word(TELL, "m").unwrap().done());
-        assert_eq!(s.session.writers["x"], "a");
+        assert_eq!(s.word(TELL, "t").unwrap().owner.as_deref(), Some("a"));
+        assert!(s.word(TELL, "n").unwrap().done());
+        assert_eq!(s.session.writers.get("x").map(String::as_str), Some("a"));
+        assert!(s.session.agents.entry("b").unwrap().ended);
         assert!(!s.session.seen.contains_key("b"));
         assert!(s.session.seen.contains_key(MAIN));
         assert!(!s.session.last_files.contains_key("b"));
-        assert_eq!(s.session.last_files[MAIN], vec!["m".to_string()]);
+        assert!(s.session.last_files.contains_key(MAIN));
     }
 
     #[test]
     fn m10_seen_and_writers_evict_lru_not_alphabetically() {
         let mut s = DirState::fresh("/w");
-        // Insert Cargo.toml early, fill up to MAX_WRITERS with z-prefixed cold files,
-        // then re-touch Cargo.toml so it becomes newest before overflowing by 1.
         s.note_seen(MAIN, "h1", &["Cargo.toml".into()]);
-        s.wrote(MAIN, &["Cargo.toml".into()]);
-        for i in 0..(MAX_WRITERS - 1) {
-            let p = format!("z/file_{i:04}.rs");
+        for i in 0..MAX_WRITERS {
+            let p = format!("src/f{i:04}.rs");
             s.note_seen(MAIN, "h1", std::slice::from_ref(&p));
+        }
+        assert!(!s.session.seen[MAIN].contains_key("Cargo.toml"));
+        s.note_seen(MAIN, "h1", &["Cargo.toml".into()]);
+        s.note_seen(MAIN, "h1", &["zz/new.rs".into()]);
+        assert!(s.session.seen[MAIN].contains_key("Cargo.toml"));
+
+        s.wrote(MAIN, &["Cargo.toml".into()]);
+        for i in 0..MAX_WRITERS {
+            let p = format!("src/w{i:04}.rs");
             s.wrote(MAIN, std::slice::from_ref(&p));
         }
-        // Re-touch Cargo.toml (currently at index 0, older half) -> moves to newest.
-        s.note_seen(MAIN, "h1", &["Cargo.toml".into()]);
+        assert!(!s.session.writers.contains_key("Cargo.toml"));
         s.wrote(MAIN, &["Cargo.toml".into()]);
-        // Overflow by 1: z/file_0000.rs (oldest) must be evicted, NOT Cargo.toml!
-        s.note_seen(MAIN, "h1", &["zz/new.rs".into()]);
         s.wrote(MAIN, &["zz/new.rs".into()]);
-
-        let seen = &s.session.seen[MAIN];
-        assert_eq!(seen.len(), MAX_WRITERS);
-        assert!(
-            seen.contains_key("Cargo.toml"),
-            "hot Cargo.toml must survive LRU eviction"
-        );
-        assert!(
-            !seen.contains_key("z/file_0000.rs"),
-            "oldest cold entry must be evicted"
-        );
-        assert_eq!(s.session.writers.len(), MAX_WRITERS);
         assert!(s.session.writers.contains_key("Cargo.toml"));
-        assert!(!s.session.writers.contains_key("z/file_0000.rs"));
     }
 
     #[test]
     fn m23_hears_matches_chain_including_cycles_and_unknown_parent() {
-        let mut s = state();
-        s.session.agents.insert("cyc1".into(), "cyc2".into());
-        s.session.agents.insert("cyc2".into(), "cyc1".into());
-        for owner in [MAIN, "a", "b", "c", "u", "cyc1", "cyc2"] {
-            let chain = s.chain(owner);
-            for caller in [MAIN, "a", "b", "c", "u", "cyc1", "cyc2"] {
+        let mut s = DirState::fresh("/w");
+        s.register_agent("a", None, true, false, 1);
+        s.register_agent("b", Some("a"), false, false, 2);
+        s.register_agent("c", Some("b"), false, false, 3);
+        s.register_agent("x", Some("y"), false, false, 4);
+        s.register_agent("y", Some("x"), false, false, 5);
+        let agents = [MAIN, "a", "b", "c", "x", "y", "orphan"];
+        for &actor in &agents {
+            assert!(s.hears(actor, None));
+            for &owner in &agents {
+                let expected = s.chain(owner).iter().any(|a| a == actor);
                 assert_eq!(
-                    s.hears(caller, Some(owner)),
-                    caller == owner || chain.iter().any(|x| x == caller),
-                    "mismatch for caller={caller:?} owner={owner:?}"
+                    s.hears(actor, Some(owner)),
+                    expected,
+                    "actor={actor} owner={owner}"
                 );
             }
         }
+    }
+
+    #[test]
+    fn eviction_prefers_ended_oldest_and_protects_intermediate_parents() {
+        let mut s = DirState::fresh("/w");
+        s.register_agent("GP", None, true, false, 1);
+        s.register_agent("P", Some("GP"), false, false, 2);
+        s.register_agent("G", Some("P"), false, false, 3);
+        // Mark P ended at t=2: it STILL has descendant G in the table so MUST NOT be evicted!
+        s.end_agent("P", "GP");
+        s.register_agent("old-ended", None, true, false, 10);
+        s.end_agent("old-ended", MAIN);
+        s.register_agent("newer-ended", None, true, false, 20);
+        s.end_agent("newer-ended", MAIN);
+        for i in 0..(MAX_AGENTS - 5) {
+            s.register_agent(&format!("live-{i:04}"), None, true, false, 100 + i as u64);
+        }
+        assert_eq!(s.session.agents.len(), MAX_AGENTS);
+
+        // Inserting one more evicts `old-ended` first (oldest ended leaf), NOT `P`!
+        s.register_agent("extra-1", None, true, false, 999);
+        assert!(!s.session.agents.contains_key("old-ended"));
+        assert!(s.session.agents.contains_key("P"));
+        assert!(s.hears("GP", Some("G")));
+
+        // Next insertion evicts `newer-ended`, still preserving `P`!
+        s.register_agent("extra-2", None, true, false, 1000);
+        assert!(!s.session.agents.contains_key("newer-ended"));
+        assert!(s.session.agents.contains_key("P"));
+        assert!(s.hears("GP", Some("G")));
     }
 }

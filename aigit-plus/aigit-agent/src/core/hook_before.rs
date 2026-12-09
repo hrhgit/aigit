@@ -10,26 +10,27 @@ use super::place::Place;
 use super::record;
 use super::run::now;
 use super::state::{self, DirState};
-use super::where_dir::{Target, main_checkout_warning, resolve_target};
+use super::where_dir::{self, Target};
 use super::word::agent_of;
 use crate::contract::{HookEvent, Host, Reply, Tool};
-use std::path::PathBuf;
 
 /// Pre-acquire kernel `aigit hold` before a declared background tool or
-/// foreground shell/multi-file tool starts executing (uses `lock_light` per M-24,
-/// logs lock errors per L-08, respects `late_after_end` per S-02, and routes
-/// cross-dir patches to the target worktree without mutating its state per S-04).
+/// foreground shell/multi-file tool starts executing (uses `lock_light`,
+/// logs lock errors, respects `late_after_end`, and routes cross-dir patches
+/// to the target worktree without mutating its state, reusing `where_dir`'s
+/// single `Place::locate(cwd)` result).
 pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) {
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let target = resolve_target(event, cwd.clone());
-    let (owner_place, visitor_target) = match target {
-        Some(Target::Local(place)) => (Some(place), None),
-        Some(Target::Visitor(target_place)) if !tool.background => {
-            let cwd_place = cwd.as_deref().and_then(Place::locate);
-            (cwd_place, Some(target_place))
+    let Some(resolved) = where_dir::resolve(event, cwd) else {
+        return;
+    };
+    let (owner_place, visitor_target) = match resolved.target {
+        Target::Local(place) => (Some(place), None),
+        Target::Visitor(target_place) if !tool.background => {
+            (resolved.cwd_place, Some(target_place))
         }
-        Some(Target::Visitor(_)) => (cwd.as_deref().and_then(Place::locate), None),
-        Some(Target::OutsideMainWrite(_)) | None => return,
+        Target::Visitor(_) => (resolved.cwd_place, None),
+        Target::OutsideMainWrite => return,
     };
 
     let agent = agent_of(event);
@@ -103,12 +104,12 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
     }
 }
 
-/// Release any foreground hold recorded in `cwd`'s state (or directly on `target`)
-/// before `AfterTool` enters the `Target::Visitor` branch (S-04).
+/// Release any foreground hold recorded in `origin_place`'s state (or directly
+/// on `target`) before `AfterTool` enters the `Target::Visitor` branch.
 pub(super) fn release_visitor_origin_hold(
     host: &dyn Host,
     event: &HookEvent,
-    cwd: &Option<PathBuf>,
+    origin_place: Option<&Place>,
     target: &Place,
 ) {
     let Some(tool) = event.tool.as_ref() else {
@@ -119,12 +120,12 @@ pub(super) fn release_visitor_origin_hold(
     }
     let agent = agent_of(event);
     let at = now();
-    if let Some(cwd_place) = cwd.as_deref().and_then(Place::locate) {
+    if let Some(cwd_place) = origin_place {
         let dir = cwd_place.root.to_string_lossy().into_owned();
         if let Ok(mut locked) = state::lock_light(&cwd_place.data(), &dir) {
             hold::release_foreground_for_visitor(
                 &mut locked.state,
-                &cwd_place,
+                cwd_place,
                 &agent,
                 tool.id.as_deref(),
                 at,
@@ -138,10 +139,14 @@ pub(super) fn release_visitor_origin_hold(
     }
 }
 
-/// Cross-directory visitor write (S-01): record the written file(s) as a
-/// version in the target worktree and report active words directly hung on
-/// those files, without modifying target session state, `readlog`, or `hold`.
-pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
+/// Cross-directory visitor write: record the written file(s) as a version in
+/// the target worktree and report active words directly hung on those files,
+/// without modifying target session state, `readlog`, or `hold`.
+pub(super) fn visitor_after_tool(
+    call: &Call,
+    state: &mut DirState,
+    main_warnings: &[String],
+) -> Reply {
     let Some(tool) = call.event.tool.as_ref() else {
         return Reply::Nothing;
     };
@@ -155,8 +160,8 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
     let mut reply = deliver::say_visitor(state, call.host, call.event, &step.files, || {
         *wait_cache.get_or_init(|| Config::load_for(&call.place).wait)
     });
-    if let Some(warn) = main_checkout_warning(call, tool) {
-        reply = deliver::attach_note_only(call.host, call.event, reply, warn);
+    for warn in main_warnings {
+        reply = deliver::attach_note_only(call.host, call.event, reply, warn.clone());
     }
     reply
 }

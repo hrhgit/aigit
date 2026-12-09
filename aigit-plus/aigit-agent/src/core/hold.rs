@@ -165,15 +165,6 @@ pub fn any_confirmed_background_active(state: &DirState, at: u64) -> bool {
     })
 }
 
-/// Whether `agent` currently holds any unexpired foreground or background lease.
-pub fn has_active_hold_for(state: &DirState, agent: &str, at: u64) -> bool {
-    state
-        .session
-        .holds
-        .iter()
-        .any(|h| h.agent == agent && h.active_until > at)
-}
-
 /// Release every hold matching `pred`. Holds whose kernel `--release` fails stay
 /// in `state.session.holds` so a later hook retries cleanly (S-01).
 pub(super) fn release_matching(

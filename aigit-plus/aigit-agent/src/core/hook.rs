@@ -15,7 +15,7 @@ use super::record;
 use super::run::{Aigit, now};
 use super::state::{self, DirState, IdleState, Locked};
 use super::turn;
-use super::where_dir::{Target, main_checkout_warning, resolve_target};
+use super::where_dir::{self, Target};
 use super::word::{CORE, agent_of};
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
@@ -40,16 +40,22 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         return Reply::Nothing;
     }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let (place, visitor) = match resolve_target(event, cwd.clone()) {
-        Some(Target::Local(place)) => (place, false),
-        Some(Target::Visitor(place)) => (place, true),
-        Some(Target::OutsideMainWrite(warn)) => {
-            return deliver::attach_note_only(host, event, Reply::Nothing, warn);
+    let Some(resolved) = where_dir::resolve(event, cwd) else {
+        return Reply::Nothing;
+    };
+    let (place, visitor) = match resolved.target {
+        Target::Local(place) => (place, false),
+        Target::Visitor(place) => (place, true),
+        Target::OutsideMainWrite => {
+            let mut reply = Reply::Nothing;
+            for warn in resolved.main_warnings {
+                reply = deliver::attach_note_only(host, event, reply, warn);
+            }
+            return reply;
         }
-        None => return Reply::Nothing,
     };
     if visitor {
-        release_visitor_origin_hold(host, event, &cwd, &place);
+        release_visitor_origin_hold(host, event, resolved.cwd_place.as_ref(), &place);
     }
     let mut call = Call {
         host,
@@ -77,7 +83,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
         call.aigit
             .set_agent(agent_env(host, event, event.session.as_deref()));
-        let reply = visitor_after_tool(&call, &mut locked.state);
+        let reply = visitor_after_tool(&call, &mut locked.state, &resolved.main_warnings);
         if let Err(e) = locked.save(false) {
             eprintln!("aigit-agent: {e}");
         }
@@ -117,13 +123,21 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
                 }
             }
         }
-        Moment::AfterTool => match after_tool(&call, &mut locked, late_after_end, at) {
-            Ok(reply) => reply,
-            Err(e) => {
-                eprintln!("aigit-agent: {e}");
-                return Reply::Nothing;
+        Moment::AfterTool => {
+            match after_tool(
+                &call,
+                &mut locked,
+                late_after_end,
+                at,
+                &resolved.main_warnings,
+            ) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    eprintln!("aigit-agent: {e}");
+                    return Reply::Nothing;
+                }
             }
-        },
+        }
         Moment::TurnEnd => return turn::turn_end(&call, locked, late_after_end, at),
     };
     if let Err(e) = locked.save(false) {
@@ -168,15 +182,25 @@ pub(super) fn seen(
     state.session.last_hook = at;
     state.session.host = Some(event.host.clone());
     state.session.idle = IdleState::Busy;
-    state.learn(event);
-    if let Some(sub) = &event.subagent
-        && let Some(id) = &sub.id
-        && sub.parent.is_none()
-        && !sub.parent_is_root
-        && !state.session.agents.contains_key(id)
-        && let Some((parent, is_root)) = host.resolve_lineage(event)
-    {
-        state.learn_parent(id, parent.as_deref(), is_root);
+    if let Some(sub) = &event.subagent {
+        let id = agent_of(event);
+        let needs_resolve = sub.id.is_some()
+            && sub.parent.is_none()
+            && !sub.parent_is_root
+            && !state.session.agents.contains_key(&id);
+        let (parent, is_root, unknown) = if sub.parent_is_root {
+            (None, true, false)
+        } else if sub.parent.is_some() {
+            (sub.parent.clone(), false, false)
+        } else if needs_resolve {
+            match host.resolve_lineage(event) {
+                Some((p, r)) => (p, r, false),
+                None => (None, false, true),
+            }
+        } else {
+            (None, false, false)
+        };
+        state.register_agent(&id, parent.as_deref(), is_root, unknown, at);
     }
     if event.subagent.is_some() {
         // Multi-turn standalone worktree subagent resuming after an earlier exit:
@@ -375,6 +399,7 @@ fn after_tool(
     locked: &mut Locked,
     late_after_end: bool,
     at: u64,
+    main_warnings: &[String],
 ) -> Result<Reply, String> {
     let Some(tool) = call.event.tool.as_ref() else {
         return Ok(Reply::Nothing);
@@ -444,8 +469,15 @@ fn after_tool(
         &reads,
         || config().wait,
     );
-    if let Some(warn) = main_checkout_warning(call, tool) {
-        reply = deliver::attach_or_defer_note(state, call.host, call.event, &agent, reply, warn);
+    for warn in main_warnings {
+        reply = deliver::attach_or_defer_note(
+            state,
+            call.host,
+            call.event,
+            &agent,
+            reply,
+            warn.clone(),
+        );
     }
     record_seen(
         call,

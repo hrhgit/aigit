@@ -18,8 +18,9 @@ export function buildSubagent(session) {
         return undefined;
     const id = subagentIdOf(session);
     const kind = nonEmptyString(header.agentPreset);
-    const parentIsRoot = header.delegationDepth === 1;
-    const parent = nonEmptyString(header.parentSession);
+    const depth = typeof header.delegationDepth === 'number' ? header.delegationDepth : undefined;
+    const parentIsRoot = depth === 1;
+    const parent = depth !== undefined && depth > 1 ? nonEmptyString(header.parentSession) : undefined;
     return {
         ...(id !== undefined ? { id } : {}),
         ...(kind !== undefined ? { kind } : {}),

@@ -162,6 +162,86 @@ pub struct DeferredNote {
     pub text: String,
 }
 
+/// One subagent registered in `session.agents`: its parent, last hook time,
+/// whether it has ended, and whether host lineage lookup failed (cached so
+/// subsequent hooks do not re-scan host storage).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentEntry {
+    /// Direct superior (`""` = main agent).
+    pub parent: String,
+    /// When a hook from this subagent was last observed.
+    pub last_seen: u64,
+    /// Whether this subagent has finished.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+    /// True when host lineage could not be resolved on disk.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lineage_unknown: bool,
+}
+
+/// Unique subagent registry for a directory (`id -> {parent, last_seen, ended}`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentRegistry(pub BTreeMap<String, AgentEntry>);
+
+impl AgentRegistry {
+    pub fn entry(&self, id: &str) -> Option<&AgentEntry> {
+        self.0.get(id)
+    }
+
+    pub fn entry_mut(&mut self, id: &str) -> Option<&mut AgentEntry> {
+        self.0.get_mut(id)
+    }
+
+    /// Transitional parent lookup for Round 10's unmodified `turn.rs:126`
+    /// (`state.session.agents.get(agent)`).
+    /// Deletion condition: remove once Round 10 updates `turn.rs` to use `entry`/`live_heir`.
+    pub fn get(&self, id: &str) -> Option<&String> {
+        self.0.get(id).map(|e| &e.parent)
+    }
+
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn insert(&mut self, id: String, entry: AgentEntry) -> Option<AgentEntry> {
+        self.0.insert(id, entry)
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<AgentEntry> {
+        self.0.remove(id)
+    }
+
+    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, String, AgentEntry> {
+        self.0.iter()
+    }
+
+    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, String, AgentEntry> {
+        self.0.keys()
+    }
+
+    pub fn values(&self) -> std::collections::btree_map::Values<'_, String, AgentEntry> {
+        self.0.values()
+    }
+
+    pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, String, AgentEntry> {
+        self.0.values_mut()
+    }
+}
+
 /// Session-scoped state for one work directory. Reset in one place (`reset_for`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -221,9 +301,9 @@ pub struct Session {
     /// Whether `reads/<key>.log` must be cleared alongside `<key>.seen.json` on next save.
     #[serde(skip)]
     pub(crate) readlog_reset: bool,
-    /// The direct superior of each subagent seen (`""`: the main agent).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub agents: BTreeMap<String, String>,
+    /// Unique subagent registry (`id -> {parent, last_seen, ended}`).
+    #[serde(skip_serializing_if = "AgentRegistry::is_empty")]
+    pub agents: AgentRegistry,
     /// Files each agent's last tool call changed (for one-step-late delivery,
     /// keyed by agent id so concurrent subagents do not overwrite each other).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
