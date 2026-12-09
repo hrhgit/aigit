@@ -106,20 +106,18 @@ impl SubscribedEvent {
     }
 }
 
+const SUBSCRIBED_EVENT_NAMES: [&str; SubscribedEvent::ALL.len()] = {
+    let mut names = [""; SubscribedEvent::ALL.len()];
+    let mut i = 0;
+    while i < SubscribedEvent::ALL.len() {
+        names[i] = SubscribedEvent::ALL[i].as_str();
+        i += 1;
+    }
+    names
+};
+
 /// Exact list of kernel event kinds registered under `aigit.agent.events`.
-pub const SUBSCRIBED_EVENTS: &[&str] = &[
-    SubscribedEvent::ConflictFound.as_str(),
-    SubscribedEvent::ConflictCleared.as_str(),
-    SubscribedEvent::Landed.as_str(),
-    SubscribedEvent::Rejected.as_str(),
-    SubscribedEvent::Noop.as_str(),
-    SubscribedEvent::Canceled.as_str(),
-    SubscribedEvent::Reverted.as_str(),
-    SubscribedEvent::Closed.as_str(),
-    SubscribedEvent::MainAdvanced.as_str(),
-    SubscribedEvent::LandingsDropped.as_str(),
-    SubscribedEvent::QueueAlarm.as_str(),
-];
+pub const SUBSCRIBED_EVENTS: &[&str] = &SUBSCRIBED_EVENT_NAMES;
 
 /// Total time budget before `wake_all` stops starting new wake attempts (M-14).
 const WAKE_BUDGET: Duration = Duration::from_secs(10);
