@@ -46,6 +46,7 @@ const STATE_TEXT = { busy: "忙着", idle: "闲着", stuck: "卡住了", none: "
 function renderWho() {
   const machines = state.machines || [];
   const withAgent = installed("agent");
+  const withUpstream = installed("upstream");
   if (!machines.length) return NONE("没有工作目录");
   let busy = 0;
   const parts = machines.map((m) => {
@@ -61,7 +62,7 @@ function renderWho() {
       const gone = d.gone === true ? '<span class="chip warn">目录没了</span>' : "";
       const held = d.agent && d.agent.held ? `<span class="chip warn">话 ${d.agent.held}</span>` : "";
       const meta = d.change ? `<span class="muted">${d.versions} 版 · 落地 ${d.landed} 次 · ${ago(d.updated)}</span>` : "";
-      const acts = actButtons(m, d, withAgent);
+      const acts = actButtons(m, d, withAgent, withUpstream);
       return `<tr>
         <td class="mono">${esc(d.dir || "?")}${d.branch ? `<div class="muted">${esc(d.branch)}</div>` : ""}</td>
         <td>${esc(d.who_text || "")}</td>
@@ -76,8 +77,8 @@ function renderWho() {
   return parts.join("");
 }
 
-// 这一行能做的事：落地页面上看到的这一版；本机、装了 aigit-agent 的目录可以挂一句话。
-function actButtons(m, d, withAgent) {
+// 这一行能做的事：落地页面上看到的这一版；本机装了 aigit-agent 或远端装了 aigit-upstream 的目录可以挂一句话。
+function actButtons(m, d, withAgent, withUpstream) {
   const b = [];
   if (d.change && d.version) {
     b.push(`<button class="act" data-act="land" data-change="${esc(d.change)}" data-version="${esc(d.version)}"
@@ -86,6 +87,8 @@ function actButtons(m, d, withAgent) {
   }
   if (m.local && withAgent && d.dir && d.gone !== true) {
     b.push(`<button class="act" data-act="tell" data-dir="${esc(d.dir)}">挂一句话</button>`);
+  } else if (!m.local && withUpstream && d.change) {
+    b.push(`<button class="act" data-act="tell" data-change="${esc(d.change)}" data-dir="${esc(d.dir || "")}">挂一句话</button>`);
   }
   return b.length ? `<div class="acts">${b.join("")}</div>` : "";
 }

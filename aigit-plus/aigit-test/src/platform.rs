@@ -62,18 +62,6 @@ pub fn terminate_stale_group(pgid: u32, started_at: i64) {
     imp::terminate_stale_group(pgid, started_at, TERM_GRACE);
 }
 
-/// Whether `name` exists on `PATH` (in an absolute directory, matching `aigit`'s
-/// external-plugin lookup).
-pub fn has_program(name: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let names = imp::program_candidates(name);
-    std::env::split_paths(&path)
-        .filter(|dir| dir.is_absolute())
-        .any(|dir| names.iter().any(|n| dir.join(n).is_file()))
-}
-
 /// Run `program args…` with nothing in or out; whether it succeeded.
 fn quietly(program: &str, args: &[&str]) -> bool {
     Command::new(program)
@@ -171,10 +159,6 @@ mod imp {
         }
     }
 
-    pub fn program_candidates(name: &str) -> Vec<String> {
-        vec![name.to_string()]
-    }
-
     pub fn alternates_path(path: &Path) -> String {
         path.to_string_lossy().into_owned()
     }
@@ -211,15 +195,6 @@ mod imp {
             return;
         }
         quietly("taskkill", &["/T", "/F", "/PID", &pid.to_string()]);
-    }
-
-    pub fn program_candidates(name: &str) -> Vec<String> {
-        vec![
-            format!("{name}.exe"),
-            format!("{name}.cmd"),
-            format!("{name}.bat"),
-            name.to_string(),
-        ]
     }
 
     pub fn alternates_path(path: &Path) -> String {

@@ -7,7 +7,7 @@ use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub use crate::cmd::{Fetched, Ran, aigit_command, aigit_json, run_aigit};
+pub use crate::cmd::{Fetched, Ran, aigit_command, aigit_json, run_aigit, run_aigit_raw};
 
 /// 不登记在 `aigit.preLand`、`aigit.onEvent` 里也要问一问的插件（比如合并驱动只登记在
 /// git 的配置里，服务器上 `upstream` 也不登记在钩子里）。PATH 上没有这个程序就算没装。

@@ -112,7 +112,10 @@ fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
     let entries = log_entries(&lab);
     let note_a = entries
         .iter()
-        .find(|e| e.contains("--key aigit-crosscheck:note:src/a.rs --path src/a.rs --text"))
+        .find(|e| {
+            e.contains("--key aigit-crosscheck:note:src/a.rs --paths-from - --text")
+                && e.contains("stdin=src/a.rs,")
+        })
         .unwrap_or_else(|| panic!("应为 src/a.rs 单独发 note 键：{entries:?}"));
     assert!(
         !note_a.contains("--todo"),
@@ -125,7 +128,10 @@ fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
 
     let todo_b = entries
         .iter()
-        .find(|e| e.contains("--key aigit-crosscheck:todo:src/b.rs --todo --path src/b.rs --text"))
+        .find(|e| {
+            e.contains("--key aigit-crosscheck:todo:src/b.rs --todo --paths-from - --text")
+                && e.contains("stdin=src/b.rs,")
+        })
         .unwrap_or_else(|| panic!("应为 src/b.rs 单独发 todo 键：{entries:?}"));
     assert!(
         !todo_b.contains("src/a.rs"),

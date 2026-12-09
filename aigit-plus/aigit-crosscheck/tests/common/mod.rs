@@ -251,7 +251,7 @@ impl Lab {
         fs::write(
             &path,
             format!(
-                "#!/bin/sh\nprintf 'cwd=%s args=%s\\n' \"$PWD\" \"$*\" >> '{}'\nexit 0\n",
+                "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nexit 0\n",
                 log.display()
             ),
         )
@@ -266,7 +266,7 @@ impl Lab {
         fs::write(
             &path,
             format!(
-                "#!/bin/sh\nprintf 'cwd=%s args=%s\\n' \"$PWD\" \"$*\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--text\" ]; then exit 1; fi\ndone\nexit 0\n",
+                "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--text\" ]; then exit 1; fi\ndone\nexit 0\n",
                 log.display()
             ),
         )
@@ -281,7 +281,7 @@ impl Lab {
         fs::write(
             &path,
             format!(
-                "#!/bin/sh\nprintf 'cwd=%s args=%s\\n' \"$PWD\" \"$*\" >> '{}'\nexit 1\n",
+                "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nexit 1\n",
                 log.display()
             ),
         )

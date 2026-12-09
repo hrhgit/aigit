@@ -270,7 +270,7 @@ impl Lab {
     pub fn mock_agent(&self) {
         let path = self.root.join("bin").join("aigit-agent");
         let script = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> '{}'\nstdin=$(cat)\n{{ for a in \"$@\"; do printf '%s\\037' \"$a\"; done; if [ -n \"$stdin\" ]; then printf 'stdin=%s\\037' \"$stdin\"; fi; printf '\\036\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
             self.root.join("agent.cwd").display(),
             self.root.join("agent.log").display()
         );

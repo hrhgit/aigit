@@ -60,28 +60,37 @@ pub struct Words<'a> {
     pub paths: &'a [String],
 }
 
-/// 经 `aigit -C <目录> agent tell --key <key>` 把话交给目录里的 agent；`words` 是 `None` 时撤掉。
-/// 失败时区分 `no_agent`（未安装 `aigit-agent`）与 `tell_failed`。
+/// 经 `aigit -C <目录> agent tell --key <key>` 把话交给目录里的 agent（路径经 `--paths-from -`
+/// 标准输入传入）；`words` 是 `None` 时撤掉。失败时区分 `no_agent`、`no_paths` 与 `tell_failed`。
 pub fn tell(
     repo: &Repo,
     dir: &str,
     key: &str,
     words: Option<Words>,
 ) -> std::result::Result<(), &'static str> {
-    let mut args = vec![];
-    match words {
-        Some(w) => {
-            if w.todo {
-                args.push("--todo");
-            }
-            for p in w.paths {
-                args.extend(["--path", p]);
-            }
-            args.extend(["--text", w.text, "--version", w.version]);
-        }
-        None => args.push("--clear"),
+    let action = match words {
+        Some(w) => aigit::TellAction::Say {
+            text: w.text,
+            todo: w.todo,
+            paths: w.paths,
+            version: Some(w.version),
+            main: None,
+        },
+        None => aigit::TellAction::Clear,
+    };
+    let report = aigit::send_tell(
+        &repo.common_dir,
+        &aigit::TellReq {
+            target: aigit::TellTarget::LocalDir(dir),
+            key,
+            action,
+            allow_remote: false,
+        },
+    );
+    match report.outcome.held_reason() {
+        None => Ok(()),
+        Some(why) => Err(why),
     }
-    aigit::tell_result(&repo.common_dir, dir, key, &args, None)
 }
 
 /// 本机已知还存在的工作目录（`aigit dirs --json`），供损坏恢复兜底清理旧键。

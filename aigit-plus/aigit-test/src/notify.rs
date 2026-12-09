@@ -3,8 +3,10 @@
 use crate::engine::UnitSummary;
 use crate::git::{Repo, short_id};
 use crate::state::BlockRecord;
-use aigit_plugin_kit::{aigit, notes};
-use serde_json::Value;
+use aigit_plugin_kit::aigit::{self, TellAction, TellOutcome, TellReport, TellReq, TellTarget};
+use aigit_plugin_kit::notes;
+
+pub use aigit::MailState;
 
 pub const TELL_KEY: &str = "aigit-test";
 pub const GONE_TELL_PREFIX: &str = "aigit-test-gone";
@@ -150,6 +152,13 @@ impl Target {
             via: Some(change.to_string()),
         }
     }
+
+    fn as_tell_target(&self) -> TellTarget<'_> {
+        match &self.via {
+            Some(change) => TellTarget::RemoteChange(change),
+            None => TellTarget::LocalDir(&self.dir),
+        }
+    }
 }
 
 /// Who to tell about what `change` did: its directory here, or on
@@ -161,88 +170,16 @@ pub fn target_of(repo: &Repo, change: &str) -> Result<Target, &'static str> {
     }
 }
 
-/// What a tell came to: whether it went, and what `aigit agent tell` said
-/// on its standard output (for one sent through the mailbox and not yet
-/// run there, `aigit upstream at`'s own answer).
-struct Told {
-    ok: bool,
-    said: Value,
-}
-
-/// Run `aigit agent tell --key <key> <args…>` for `target`, with `paths`
-/// attached via `--paths-from -` on standard input (locally via `aigit -C <dir>`,
-/// or remotely via `aigit upstream at <change> --stdin --json -- agent tell …`).
-/// `None`: it could not be started.
-fn tell(repo: &Repo, target: &Target, key: &str, args: &[&str], paths: &[String]) -> Option<Told> {
-    let (tell_args, input) = if paths.is_empty() {
-        (args.to_vec(), None)
-    } else {
-        let input: String = paths.iter().map(|p| format!("{p}\n")).collect();
-        // After `--todo`, as it always was written.
-        let at = usize::from(args.first() == Some(&"--todo"));
-        let tell_args = [&args[..at], &["--paths-from", "-"], &args[at..]].concat();
-        (tell_args, Some(input))
-    };
-    let input_bytes = input.as_deref().map(str::as_bytes);
-    let Some(change) = &target.via else {
-        let out = aigit::tell(&repo.common_dir, &target.dir, key, &tell_args, input_bytes)?;
-        return Some(Told {
-            ok: out.status.success(),
-            said: serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
-        });
-    };
-    let mut full = vec!["upstream", "at", change.as_str()];
-    if input_bytes.is_some() {
-        full.push("--stdin");
-    }
-    full.extend(["--json", "--", "agent", "tell", "--key", key]);
-    full.extend_from_slice(&tell_args);
-    let out = aigit::run(&repo.common_dir, &full, input_bytes)?;
-    let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    let ok = out.status.success() && answer["ok"] == true;
-    // Ran right away (the directory is on this machine after all): what it said.
-    let said = match answer["output"].as_str() {
-        Some(output) if answer["ran"] == true => {
-            serde_json::from_str(output.trim()).unwrap_or(Value::Null)
-        }
-        _ => answer.clone(),
-    };
-    Some(Told { ok, said })
-}
-
-/// Why words could not be delivered, determined from structured JSON output
-/// and `PATH` availability (never fragile error-message substring matching).
-/// Through the mailbox any failure means it cannot be reached (`dir_remote`).
-fn why_not(target: &Target, told: Option<Told>) -> Result<(), &'static str> {
-    let far = target.via.is_some();
-    let Some(told) = told else {
-        return Err(if far { "dir_remote" } else { "no_agent" });
-    };
-    if told.ok {
-        return Ok(());
-    }
-    if far {
-        return Err("dir_remote");
-    }
-    if told.said["error"].as_str() == Some("no_paths") {
-        return Err("no_paths");
-    }
-    if told.said.is_object() {
-        return Err("tell_failed");
-    }
-    if !crate::platform::has_program("aigit-agent") {
-        Err("no_agent")
-    } else {
-        Err("tell_failed")
-    }
-}
-
-/// Extract the queued mailbox letter ID when `told` went through `aigit upstream at`
-/// without running locally (`ran != true`).
-fn mail_id_of(target: &Target, told: &Told) -> Option<i64> {
-    (target.via.is_some() && told.said["ran"] != true)
-        .then(|| told.said["mail"].as_i64())
-        .flatten()
+fn dispatch(repo: &Repo, target: &Target, key: &str, action: TellAction<'_>) -> TellReport {
+    aigit::send_tell(
+        &repo.common_dir,
+        &TellReq {
+            target: target.as_tell_target(),
+            key,
+            action,
+            allow_remote: true,
+        },
+    )
 }
 
 /// Attempt to tell the agent in `target` about the failure via `aigit agent
@@ -257,13 +194,22 @@ pub fn send_tell(
     paths: &[String],
     main: &str,
 ) -> Result<Option<i64>, &'static str> {
-    let args = ["--todo", "--text", text, "--main", main];
-    let told = tell(repo, target, TELL_KEY, &args, paths);
-    let mail_id = told
-        .as_ref()
-        .filter(|t| t.ok)
-        .and_then(|t| mail_id_of(target, t));
-    why_not(target, told).map(|()| mail_id)
+    let report = dispatch(
+        repo,
+        target,
+        TELL_KEY,
+        TellAction::Say {
+            text,
+            todo: true,
+            paths,
+            version: None,
+            main: Some(main),
+        },
+    );
+    match report.outcome.held_reason() {
+        None => Ok(report.outcome.mail_id()),
+        Some(why) => Err(why),
+    }
 }
 
 /// Key under which `tests_gone` non-todo notes are stored for `block_name`.
@@ -294,15 +240,27 @@ pub fn send_gone_note_key(
     text: &str,
     paths: &[String],
 ) -> Result<(), &'static str> {
-    if paths.is_empty() {
-        return Err("no_paths");
+    let report = dispatch(
+        repo,
+        target,
+        key,
+        TellAction::Say {
+            text,
+            todo: false,
+            paths,
+            version: None,
+            main: None,
+        },
+    );
+    match report.outcome.held_reason() {
+        None => Ok(()),
+        Some(why) => Err(why),
     }
-    why_not(target, tell(repo, target, key, &["--text", text], paths))
 }
 
 /// Clear any previously delivered `aigit-agent` message under `key` on `target`.
 pub fn clear_key(repo: &Repo, target: &Target, key: &str) {
-    tell(repo, target, key, &["--clear"], &[]);
+    let _ = dispatch(repo, target, key, TellAction::Clear);
 }
 
 /// Clear a previously delivered `aigit-test` message on `target`.
@@ -330,20 +288,7 @@ pub fn clear_or_update_tell(
 /// Main moved on and is being tested: what was told to `target` may no longer
 /// hold, so the agent waits for the result (`tell --checking`).
 pub fn mark_checking(repo: &Repo, target: &Target) {
-    tell(repo, target, TELL_KEY, &["--checking"], &[]);
-}
-
-/// Status of a previously queued `aigit-upstream` mailbox letter as reported
-/// by `aigit upstream mail show <id> --json`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MailState {
-    /// Explicitly reported `state == "done"`.
-    Done,
-    /// Still `new`/`taken`, failed/aborted (even if dismissed), `not_found`, or
-    /// `aigit upstream mail show` unavailable.
-    NotDone,
-    /// Remote machine reported the target directory is gone (`dir_gone`, even if dismissed).
-    DirGone,
+    let _ = dispatch(repo, target, TELL_KEY, TellAction::Checking);
 }
 
 /// Outcome of confirming previously delivered failure words for `main`.
@@ -360,26 +305,7 @@ pub enum ConfirmOutcome {
 /// Query `aigit upstream mail show <mail_id> --json` to verify the terminal state
 /// of mailbox letter `mail_id` without confusing dismissed failures with `done`.
 pub fn check_mail(repo: &Repo, mail_id: i64) -> MailState {
-    let id_text = mail_id.to_string();
-    let Some(out) = aigit::run(
-        &repo.common_dir,
-        &["upstream", "mail", "show", &id_text, "--json"],
-        None,
-    ) else {
-        return MailState::NotDone;
-    };
-    if !out.status.success() {
-        return MailState::NotDone;
-    }
-    let said: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    if said["ok"] != true {
-        return MailState::NotDone;
-    }
-    match said["state"].as_str() {
-        Some("done") => MailState::Done,
-        Some("dir_gone") => MailState::DirGone,
-        _ => MailState::NotDone,
-    }
+    aigit::upstream_mail_state(&repo.common_dir, mail_id)
 }
 
 /// Clear a pending `--checking` state without asserting that an untested main
@@ -392,18 +318,23 @@ pub fn release_checking(
     paths: &[String],
 ) -> Option<i64> {
     if texts.is_empty() {
-        tell(repo, target, TELL_KEY, &["--clear"], &[]);
+        let _ = dispatch(repo, target, TELL_KEY, TellAction::Clear);
         None
     } else {
         let joined = texts.join("\n\n---\n\n");
-        let told = tell(
+        let report = dispatch(
             repo,
             target,
             TELL_KEY,
-            &["--todo", "--text", &joined],
-            paths,
+            TellAction::Say {
+                text: &joined,
+                todo: true,
+                paths,
+                version: None,
+                main: None,
+            },
         );
-        told.filter(|t| t.ok).and_then(|t| mail_id_of(target, &t))
+        report.outcome.mail_id()
     }
 }
 
@@ -431,21 +362,19 @@ pub fn confirm_tell(
             MailState::NotDone => return ConfirmOutcome::NeedsResend,
         }
     }
-    let Some(t) = tell(repo, target, TELL_KEY, &["--main", main], &[]) else {
-        return ConfirmOutcome::NeedsResend;
-    };
-    if !t.ok {
-        return ConfirmOutcome::NeedsResend;
-    }
-    if target.via.is_some() && t.said["ran"] != true {
-        match t.said["mail"].as_i64() {
-            Some(id) => ConfirmOutcome::Confirmed(Some(id)),
-            None => ConfirmOutcome::NeedsResend,
-        }
-    } else if t.said["confirmed"] == true {
-        ConfirmOutcome::Confirmed(None)
-    } else {
-        ConfirmOutcome::NeedsResend
+    let report = dispatch(
+        repo,
+        target,
+        TELL_KEY,
+        TellAction::Confirm {
+            version: None,
+            main: Some(main),
+        },
+    );
+    match report.outcome {
+        TellOutcome::Queued { mail_id, .. } => ConfirmOutcome::Confirmed(Some(mail_id)),
+        TellOutcome::Delivered { confirmed: true } => ConfirmOutcome::Confirmed(None),
+        _ => ConfirmOutcome::NeedsResend,
     }
 }
 

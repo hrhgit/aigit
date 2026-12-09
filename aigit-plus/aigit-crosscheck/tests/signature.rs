@@ -86,14 +86,16 @@ fn both_in_flight_user_gets_note_changer_gets_warning() {
     // 用旧签名的一方：附注，挂在用的文件上。
     let told_b = last_told(&lab, &b);
     assert!(
-        told_b.contains("tell --key aigit-crosscheck:note:src/extra.rs --path src/extra.rs --text"),
+        told_b.contains("tell --key aigit-crosscheck:note:src/extra.rs --paths-from - --text")
+            && told_b.contains("stdin=src/extra.rs,"),
         "{told_b}"
     );
     assert!(told_b.contains("src/extra.rs:2"), "{told_b}");
     // 改签名的一方：警告，还有几个并行工作目录在用，先把旧的留着；挂在改签名的文件上，不泄露内部改动号。
     let told_a = last_told(&lab, &a);
     assert!(
-        told_a.contains("tell --key aigit-crosscheck:note:src/lib.rs --path src/lib.rs --text"),
+        told_a.contains("tell --key aigit-crosscheck:note:src/lib.rs --paths-from - --text")
+            && told_a.contains("stdin=src/lib.rs,"),
         "{told_a}"
     );
     assert!(told_a.contains("还有 1 个并行工作目录"), "{told_a}");
@@ -142,9 +144,9 @@ fn changer_lands_first_user_gets_todo() {
     assert_eq!(h["other_landed"], true);
     let told_b = last_told_text(&lab, &b);
     assert!(
-        told_b.contains(
-            "tell --key aigit-crosscheck:todo:src/extra.rs --todo --path src/extra.rs --text"
-        ),
+        told_b
+            .contains("tell --key aigit-crosscheck:todo:src/extra.rs --todo --paths-from - --text")
+            && told_b.contains("stdin=src/extra.rs,"),
         "{told_b}"
     );
     assert!(told_b.contains("git merge aigit/main"), "{told_b}");
@@ -183,9 +185,8 @@ fn user_lands_first_changer_gets_todo() {
     assert_eq!(h["other_at"]["line"], 2);
     let told_a = last_told_text(&lab, &a);
     assert!(
-        told_a.contains(
-            "tell --key aigit-crosscheck:todo:src/lib.rs --todo --path src/lib.rs --text"
-        ),
+        told_a.contains("tell --key aigit-crosscheck:todo:src/lib.rs --todo --paths-from - --text")
+            && told_a.contains("stdin=src/lib.rs,"),
         "{told_a}"
     );
     assert!(told_a.contains("src/extra.rs:2"), "{told_a}");

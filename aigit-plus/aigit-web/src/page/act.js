@@ -41,14 +41,17 @@ const PLANS = {
   }),
   tell: (ds) => ({
     title: "给这个目录挂一句话",
-    body: `<p>挂在 <span class="mono">${esc(ds.dir)}</span> 上，由 aigit-agent 在合适的时候交给那里的 agent，不打断它（<code>aigit agent tell</code>）。</p>
+    body: `<p>挂在 <span class="mono">${esc(ds.dir || short(ds.change))}</span> 上，${ds.change ? "经 aigit-upstream 放进那台机器的信箱，" : ""}由 aigit-agent 在合适的时候交给那里的 agent，不打断它（<code>${ds.change ? "aigit upstream at" : "aigit agent tell"}</code>）。</p>
       <p><textarea id="tell-text" rows="4" placeholder="要说的话"></textarea></p>
       <p><label><input type="checkbox" id="tell-todo" checked> 要它办的事（不挂文件时这一轮做完时交）</label></p>
       <p><input type="text" id="tell-paths" placeholder="挂在哪些文件上，空格隔开，从仓库顶层算（可以不填）"></p>`,
     ok: "挂上",
     req: () => {
       const paths = $("tell-paths").value.split(/\s+/).filter(Boolean);
-      return { op: "tell", dir: ds.dir, text: $("tell-text").value, todo: $("tell-todo").checked, paths };
+      const req = { op: "tell", text: $("tell-text").value, todo: $("tell-todo").checked, paths };
+      if (ds.change) req.change = ds.change;
+      else req.dir = ds.dir;
+      return req;
     },
   }),
 };

@@ -282,12 +282,22 @@ fn a_note_for_a_dir_goes_through_agent_tell() {
     let args = std::fs::read_to_string(&log).unwrap();
     let args: Vec<&str> = args.lines().collect();
     assert_eq!(args[0], "tell");
-    assert!(args.iter().any(|a| a.starts_with("--key=web-")), "{args:?}");
     assert!(
-        args.contains(&"--todo") && args.contains(&"--path=f.txt"),
+        args.windows(2)
+            .any(|w| w[0] == "--key" && w[1].starts_with("web-")),
         "{args:?}"
     );
-    assert!(args.contains(&"--text=aigit-web：先别动 f.txt"), "{args:?}");
+    assert!(
+        args.contains(&"--todo") && args.windows(2).any(|w| w == ["--paths-from", "-"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--text", "aigit-web：先别动 f.txt"]),
+        "{args:?}"
+    );
+    let stdin = std::fs::read_to_string(log.with_extension("stdin")).unwrap();
+    assert_eq!(stdin, "f.txt\n");
     let cwd = std::fs::read_to_string(log.with_extension("cwd")).unwrap();
     assert_eq!(
         Path::new(cwd.trim()).canonicalize().unwrap(),
@@ -295,14 +305,79 @@ fn a_note_for_a_dir_goes_through_agent_tell() {
     );
 }
 
-/// 一个假的 `aigit-agent`：`tell` 把参数和所在目录记下来，回答成了；`status` 说没装。
+/// 远端机器上的改动挂话：传 `change` 自动经 `aigit upstream at <change> --stdin --json -- agent tell …` 放进信箱。
+#[test]
+fn a_note_for_a_remote_change_goes_through_upstream_at() {
+    let lab = Lab::new("tell-remote");
+    let w = lab.connect("w");
+    let main = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
+    lab.write(&w, "f.txt", "remote\n");
+    lab.git(&w, &["add", "-A"]);
+    let tree = lab.git(&w, &["write-tree"]);
+    let far_change = "0123456789abcdef0123456789abcdef";
+    let msg = format!("remote change\n\nAigit-Change: {far_change}\n");
+    let commit = lab.git(&w, &["commit-tree", &tree, "-p", &main, "-m", &msg]);
+    let pub_req = json!({
+        "op": "publish",
+        "change": far_change,
+        "commit": commit,
+        "dir": {"machine": "other-machine", "path": "/far/w", "git_dir": "worktrees/w", "id": "rid"}
+    })
+    .to_string();
+    let (ok, pub_out) = lab.try_aigit(&lab.repo(), &["request"], Some(pub_req.as_bytes()));
+    assert!(ok, "{pub_out}");
+
+    let up_log = lab.root.join("upstream-args.txt");
+    let up_stdin = lab.root.join("upstream-stdin.txt");
+    write_exec(
+        &lab.root.join("bin").join("aigit-upstream"),
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\nat) printf '%s\\n' \"$@\" > '{}'; cat > '{}'; \
+             echo '{{\"ok\":true,\"ran\":false,\"mail\":7,\"machine\":\"other-machine\",\"dir\":\"/far/w\"}}' ;;\n\
+             *) echo '{{\"ok\":true,\"installed\":true,\"alarms\":[],\"held\":[]}}' ;;\nesac\n",
+            up_log.display(),
+            up_stdin.display()
+        ),
+    );
+
+    let addr = lab.start();
+    let token = page_token(addr);
+    let body =
+        json!({"op": "tell", "change": far_change, "text": "远端请修 f.txt", "paths": ["f.txt"]});
+    let (code, out) = act(addr, &token, &body);
+    assert_eq!(code, 200, "{out}");
+    assert_eq!(out["ok"], true, "{out}");
+    assert_eq!(out["answer"]["mail"], 7, "{out}");
+    let args: Vec<String> = std::fs::read_to_string(&up_log)
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        &args[..6],
+        ["at", far_change, "--stdin", "--json", "--", "agent"]
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--paths-from", "-"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--text", "aigit-web：远端请修 f.txt"]),
+        "{args:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&up_stdin).unwrap(), "f.txt\n");
+}
+
+/// 一个假的 `aigit-agent`：`tell` 把参数、标准输入和所在目录记下来，回答成了；`status` 说没装。
 fn fake_agent(lab: &Lab) -> std::path::PathBuf {
     let log = lab.root.join("agent-args.txt");
     let path = lab.root.join("bin").join("aigit-agent");
     let script = format!(
-        "#!/bin/sh\ncase \"$1\" in\ntell) printf '%s\\n' \"$@\" > '{log}'; pwd > '{cwd}'; \
+        "#!/bin/sh\ncase \"$1\" in\ntell) printf '%s\\n' \"$@\" > '{log}'; cat > '{stdin}'; pwd > '{cwd}'; \
          echo '{{\"ok\":true,\"waiting\":true}}' ;;\n*) echo '{{\"ok\":true,\"installed\":false}}' ;;\nesac\n",
         log = log.display(),
+        stdin = log.with_extension("stdin").display(),
         cwd = log.with_extension("cwd").display()
     );
     std::fs::write(&path, script).unwrap();

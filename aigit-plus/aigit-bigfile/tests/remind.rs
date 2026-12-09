@@ -30,7 +30,8 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
         "附注，不加 --todo：{call:?}"
     );
     assert!(
-        call.windows(2).any(|w| w == ["--path", "src/big.rs"]),
+        call.windows(2).any(|w| w == ["--paths-from", "-"])
+            && call.iter().any(|a| a == "stdin=src/big.rs"),
         "附注要挂在文件上：{call:?}"
     );
     assert_eq!(
@@ -60,9 +61,8 @@ fn crossing_the_max_is_told_updated_and_taken_back() {
     let more_calls = lab.tells(NOTICE_MORE);
     assert_eq!(more_calls.len(), 1, "{more_calls:?}");
     assert!(
-        more_calls[0]
-            .windows(2)
-            .any(|w| w == ["--path", "src/more.rs"]),
+        more_calls[0].windows(2).any(|w| w == ["--paths-from", "-"])
+            && more_calls[0].iter().any(|a| a == "stdin=src/more.rs"),
         "{:?}",
         more_calls[0]
     );
@@ -118,7 +118,8 @@ fn already_over_and_growing_asks_not_to_add() {
     assert!(text.contains("请别再往里加"), "{text}");
     assert!(!last.contains(&"--todo".to_string()));
     assert!(
-        last.windows(2).any(|w| w == ["--path", "src/big.rs"]),
+        last.windows(2).any(|w| w == ["--paths-from", "-"])
+            && last.iter().any(|a| a == "stdin=src/big.rs"),
         "{last:?}"
     );
     // 不催它拆：请求落地时也不插话。
@@ -155,7 +156,8 @@ fn landing_interrupts_once_per_file() {
     assert_eq!(splits.len(), 1, "{splits:?}");
     assert!(splits[0].contains(&"--todo".to_string()));
     assert!(
-        splits[0].windows(2).any(|w| w == ["--path", "src/big.rs"]),
+        splits[0].windows(2).any(|w| w == ["--paths-from", "-"])
+            && splits[0].iter().any(|a| a == "stdin=src/big.rs"),
         "{:?}",
         splits[0]
     );

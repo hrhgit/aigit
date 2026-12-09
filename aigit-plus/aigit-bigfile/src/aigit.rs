@@ -78,7 +78,7 @@ pub fn dir_of(repo: &Repo, change: &str) -> std::result::Result<String, &'static
     aigit::change_dir(&repo.common_dir, change)
 }
 
-/// 交一句话；失败时区分 `no_agent` 与 `tell_failed`。
+/// 交一句话（路径经 `--paths-from -` 标准输入传入）；失败时区分 `no_agent`、`no_paths` 与 `tell_failed`。
 pub fn tell(
     repo: &Repo,
     dir: &str,
@@ -87,18 +87,36 @@ pub fn tell(
     paths: &[String],
     text: &str,
 ) -> std::result::Result<(), &'static str> {
-    let mut args: Vec<&str> = vec![];
-    if todo {
-        args.push("--todo");
+    let report = aigit::send_tell(
+        &repo.common_dir,
+        &aigit::TellReq {
+            target: aigit::TellTarget::LocalDir(dir),
+            key,
+            action: aigit::TellAction::Say {
+                text,
+                todo,
+                paths,
+                version: None,
+                main: None,
+            },
+            allow_remote: false,
+        },
+    );
+    match report.outcome.held_reason() {
+        None => Ok(()),
+        Some(why) => Err(why),
     }
-    for path in paths {
-        args.extend(["--path", path]);
-    }
-    args.extend(["--text", text]);
-    aigit::tell_result(&repo.common_dir, dir, key, &args, None)
 }
 
 /// 撤掉一句话。没装 aigit-agent 时没什么可撤的，不管结果。
 pub fn clear(repo: &Repo, dir: &str, key: &str) {
-    let _ = aigit::tell(&repo.common_dir, dir, key, &["--clear"], None);
+    let _ = aigit::send_tell(
+        &repo.common_dir,
+        &aigit::TellReq {
+            target: aigit::TellTarget::LocalDir(dir),
+            key,
+            action: aigit::TellAction::Clear,
+            allow_remote: false,
+        },
+    );
 }

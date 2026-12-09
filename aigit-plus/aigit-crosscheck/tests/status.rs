@@ -177,22 +177,21 @@ fn tell_is_on_by_default() {
     let log = lab.agent_log();
     assert!(log.contains(&format!("cwd={}", b.display())), "{log}");
     assert!(
-        log.contains(
-            "args=tell --key aigit-crosscheck:note:src/extra.rs --path src/extra.rs --text"
-        ),
+        log.contains("args=tell --key aigit-crosscheck:note:src/extra.rs --paths-from - --text")
+            && log.contains("stdin=src/extra.rs,"),
         "{log}"
     );
     assert!(log.contains("old_helper"), "{log}");
     assert!(!log.contains("--todo"), "删的一方还没落地，只附注：{log}");
 
-    // 删的一方落地后再查：升级为 todo 键并带上 --todo 和 --path，同时撤掉旧 note 键。
+    // 删的一方落地后再查：升级为 todo 键并带上 --todo 和 --paths-from -，同时撤掉旧 note 键。
     lab.land(&a);
     lab.check();
     let log = lab.agent_log();
     assert!(
         log.contains(
-            "args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --path src/extra.rs --text"
-        ),
+            "args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --paths-from - --text"
+        ) && log.contains("stdin=src/extra.rs,"),
         "另一方落地后要加 --todo：{log}"
     );
     assert!(
@@ -464,16 +463,16 @@ fn doc_and_comment_mentions_do_not_hide_real_code_use() {
     let log = lab.agent_log();
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --path src/extra.rs",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/extra.rs --todo --paths-from -",
             b.display()
-        )),
+        )) && log.contains("stdin=src/extra.rs,"),
         "文档提及不能吞掉真实代码调用的 --todo：{log}"
     );
     assert!(
         log.contains(&format!(
-            "cwd={} args=tell --key aigit-crosscheck:todo:src/app.c --todo --path src/app.c",
+            "cwd={} args=tell --key aigit-crosscheck:todo:src/app.c --todo --paths-from -",
             c.display()
-        )),
+        )) && log.contains("stdin=src/app.c,"),
         "前置注释不能吞掉后续代码行的 --todo：{log}"
     );
 }

@@ -84,6 +84,26 @@ pub fn run_aigit(
     })
 }
 
+/// 跑一条原样参数的 aigit（不额外拼接 `--json`，供 `aigit_plugin_kit::aigit::send_tell_with` 等使用）。
+pub fn run_aigit_raw(
+    cwd: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    path_env: Option<&OsStr>,
+) -> Result<aigit_plugin_kit::aigit::TellExec, String> {
+    let mut cmd = aigit_command(cwd, path_env);
+    cmd.args(args);
+    let what = format!("aigit {}", args.join(" "));
+    let (ok, stdout, stderr) =
+        run_timed(&mut cmd, input, timeout).map_err(|e| format!("{what}：{e}"))?;
+    Ok(aigit_plugin_kit::aigit::TellExec {
+        ok,
+        stdout,
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
+    })
+}
+
 /// 跑起来，最多等 `timeout`，过了就杀掉。退出码是不是 0、标准输出、标准错误。
 fn run_timed(
     cmd: &mut Command,
