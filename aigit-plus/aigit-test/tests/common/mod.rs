@@ -308,7 +308,7 @@ impl Lab {
     pub fn install_mock_agent(&self) {
         let log = self.root.join("agent.log");
         let script = format!(
-            "#!/bin/sh\nstdin_data=$(cat | tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin_data\" >> '{}'\nexit 0\n",
+            "#!/bin/sh\nstdin_data=$(cat | tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin_data\" >> '{}'\nprintf '{{\"ok\":true}}\\n'\nexit 0\n",
             log.display()
         );
         self.write_exec(self.bin_dir.join("aigit-agent"), &script);
