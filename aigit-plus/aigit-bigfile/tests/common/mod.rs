@@ -225,3 +225,19 @@ pub fn text_of(call: &[String]) -> Option<&str> {
     let i = call.iter().position(|a| a == "--text")?;
     call.get(i + 1).map(String::as_str)
 }
+
+/// 属性测试的用例数随测试级别变（`AIGIT_TEST_LONG=1`、`PROPTEST_CASES`），见 docs/core/testing.md。
+pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_runner::Config {
+    let mut c = proptest::test_runner::Config {
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        c.cases = if expensive() {
+            long_cases
+        } else {
+            default_cases
+        };
+    }
+    c
+}
