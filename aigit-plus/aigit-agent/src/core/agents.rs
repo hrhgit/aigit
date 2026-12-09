@@ -260,10 +260,9 @@ impl DirState {
             }
         }
         self.session.agents.remove(agent);
-        if writers_changed
-            || self.session.seen.remove(agent).is_some()
-            || self.session.seen_order.remove(agent).is_some()
-        {
+        let removed_seen = self.session.seen.remove(agent).is_some();
+        let removed_order = self.session.seen_order.remove(agent).is_some();
+        if writers_changed || removed_seen || removed_order {
             self.session.seen_dirty = true;
         }
         self.session.last_files.remove(agent);
