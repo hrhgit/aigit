@@ -1,12 +1,12 @@
 //! Telling whoever puts the branch `main` back with git that landings are
-//! dropped (docs/core/main-branch.md, "退回主干"). git's
+//! dropped (`docs/core/main-branch.md`, "退回主干"). git's
 //! `reference-transaction` hook sees every ref git moves; once a move of
 //! `aigit.main` is done, `aigit main-hook --moved` looks whether it went
 //! back from main and left landings behind, and only then says so, in the
 //! terminal of the one who did it. The next aigit command takes main there
-//! as before (`mirror.rs`); it says the same when nobody has (`dropped_text`).
-use crate::mainhook::{enabled, find_aigit, find_orig};
-use crate::mirror;
+//! as before (`mirror/align.rs`); it says the same when nobody has (`dropped_text`).
+use super::{enabled, find_aigit, find_orig};
+use crate::mirror::branch;
 use aigit_core::dropped;
 use aigit_core::error::Result;
 use aigit_core::git;
@@ -16,9 +16,9 @@ use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
-pub const HOOK_NAME: &str = "reference-transaction";
-pub const ORIG_NAME: &str = "reference-transaction.aigit-orig";
-pub const MARKER: &str = "# aigit-moved-hook";
+pub(super) const HOOK_NAME: &str = "reference-transaction";
+pub(super) const ORIG_NAME: &str = "reference-transaction.aigit-orig";
+pub(super) const MARKER: &str = "# aigit-moved-hook";
 
 /// Where the meta table notes the main a person was told about by the hook.
 const TOLD: &str = "told_dropped";
@@ -27,7 +27,7 @@ const TOLD: &str = "told_dropped";
 /// what git said on standard input, and its answer is git's answer. Ours
 /// only looks once a transaction is done, and not at those of a git aigit
 /// itself started.
-pub fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
+pub(super) fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
     let mut lines = vec![MARKER.to_string(), "rc=0".to_string()];
     match orig {
         Some(orig_name) => {
@@ -63,7 +63,7 @@ pub fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
 }
 
 /// `aigit main-hook --moved`: never fails what git has done already.
-pub fn run(dir: &Path) -> Value {
+pub(super) fn run(dir: &Path) -> Value {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     match look(dir, &input) {
@@ -87,11 +87,11 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
     if !enabled(&store.git) {
         return Ok(json!({"action": "skip", "reason": "disabled"}));
     }
-    let branch = format!("refs/heads/{}", store.main_branch);
+    let main_ref = branch::branch_ref(&store);
     let moved = input.lines().find_map(|line| {
         let mut words = line.split(' ');
         let (old, new, name) = (words.next()?, words.next()?, words.next()?);
-        (name == branch && !zero(old) && !zero(new)).then(|| (old.to_string(), new.to_string()))
+        (name == main_ref && !zero(old) && !zero(new)).then(|| (old.to_string(), new.to_string()))
     });
     let Some((old, new)) = moved else {
         return Ok(json!({"action": "skip", "reason": "other_ref"}));
@@ -100,7 +100,7 @@ fn look(dir: &Path, input: &str) -> Result<Value> {
         return Ok(json!({"action": "skip", "reason": "no_main"}));
     };
     // Main follows the branch back only when the branch had all of main
-    // (`mirror.rs`); and only a move that leaves something behind drops anything.
+    // (`mirror/align.rs`); and only a move that leaves something behind drops anything.
     if !store.git.is_ancestor(&main, &old)? || store.git.is_ancestor(&old, &new)? {
         return Ok(json!({"action": "skip", "reason": "not_back"}));
     }
@@ -122,7 +122,7 @@ fn carrier_dirs(store: &Store, lost: &[String]) -> Result<usize> {
         return Ok(0);
     }
     let mut carriers = 0;
-    for (path, _) in mirror::worktrees(store)? {
+    for (path, _) in branch::worktrees(store)? {
         let dir = Path::new(&path);
         let mut heads = vec![];
         if let Some(head) = store.git.at(dir).rev("HEAD").ok().flatten() {

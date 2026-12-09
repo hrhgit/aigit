@@ -5,149 +5,22 @@
 //! merge, preserving author, committer, timestamps and message), updates the index
 //! and working tree while keeping uncommitted edits intact, and atomically moves
 //! the branch from the original commit to the new one.
+use super::journal::{self, PendingMove};
+use super::{enabled, find_aigit, find_orig};
+use crate::mirror::branch;
 use crate::workdir::{self, WorkDir};
-use crate::{backhook, mirror};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{MAIN, Store, failpoint, test_pause};
-use aigit_core::{Git, git, platform};
-use serde::{Deserialize, Serialize};
+use aigit_core::{Git, git};
 use serde_json::{Value, json};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
-const HOOK_NAME: &str = "post-commit";
-const ORIG_NAME: &str = "post-commit.aigit-orig";
-const MARKER: &str = "# aigit-main-hook";
-const JOURNAL: &str = "mainhook.json";
+pub(super) const HOOK_NAME: &str = "post-commit";
+pub(super) const ORIG_NAME: &str = "post-commit.aigit-orig";
+pub(super) const MARKER: &str = "# aigit-main-hook";
 const MAX_CHAIN: usize = 32;
 
-#[derive(Serialize, Deserialize)]
-struct PendingMove {
-    branch: String,
-    from: String,
-    to: String,
-}
-
-fn save_journal(store: &Store, move_: &PendingMove) -> Result<()> {
-    let path = store.dir.join(JOURNAL);
-    let tmp = store.dir.join(format!("{JOURNAL}.tmp"));
-    let body = serde_json::to_string(move_)?;
-    if let Err(e) = fs::write(&tmp, body).and_then(|()| fs::rename(&tmp, &path)) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok(())
-}
-
-fn clear_journal(store: &Store) {
-    let _ = fs::remove_file(store.dir.join(JOURNAL));
-}
-
-/// Complete a branch-ref move left unfinished if `main-hook` crashed or hit a
-/// transient ref-lock error between `read-tree -m -u` and `update-ref`.
-pub fn recover(store: &Store) -> Result<()> {
-    let path = store.dir.join(JOURNAL);
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    let Ok(pending) = serde_json::from_str::<PendingMove>(&text) else {
-        clear_journal(store);
-        return Ok(());
-    };
-    if store.git.ref_commit(&pending.branch)?.as_deref() == Some(pending.from.as_str()) {
-        store
-            .git
-            .update_ref_msg(
-                &pending.branch,
-                &pending.to,
-                Some(&pending.from),
-                Some("aigit: main-hook"),
-            )
-            .map_err(|e| {
-                let detail = e.data["detail"].as_str().unwrap_or(e.message.as_str());
-                aigit_core::Error::new(
-                    "git",
-                    format!("恢复主干分支 {} 失败：{detail}", pending.branch),
-                )
-            })?;
-    }
-    clear_journal(store);
-    Ok(())
-}
-
-/// When `core.hooksPath` keeps our hooks out: the path, and why that matters.
-fn hooks_elsewhere(store: &Store, dir: &Path) -> Result<Option<(String, String)>> {
-    let Some(path) = store.git.at(dir).config("core.hooksPath")? else {
-        return Ok(None);
-    };
-    let branch = &store.main_branch;
-    let why = format!(
-        "仓库设置了 core.hooksPath（{path}），钩子目录在别处，aigit 不改动那里的文件；在 {branch} 分支上的 git 提交会在下一条 aigit 命令时对齐"
-    );
-    Ok(Some((path, why)))
-}
-
-/// Report for `aigit status` when `core.hooksPath` prevents installing our hook.
-pub fn status(store: &Store, dir: &Path) -> Result<Option<Value>> {
-    let found = hooks_elsewhere(store, dir)?;
-    Ok(found.map(|(path, why)| json!({"state": "skipped", "hooks_path": path, "why": why})))
-}
-
-fn has_marker(bytes: &[u8], marker: &str) -> bool {
-    bytes
-        .windows(marker.len())
-        .any(|window| window == marker.as_bytes())
-}
-
-/// `orig_name`, or `orig_name.<n>` for the first n that is not taken.
-fn pick_backup_name(hooks_dir: &Path, orig_name: &str) -> String {
-    let name = |n: u64| match n {
-        0 => orig_name.to_string(),
-        n => format!("{orig_name}.{n}"),
-    };
-    let free = |name: &String| fs::symlink_metadata(hooks_dir.join(name)).is_err();
-    (0..).map(name).find(free).expect("infinite counter")
-}
-
-pub(crate) fn sh_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
-}
-
-/// Lines that set `$aigit` to the aigit program to run, or to nothing.
-pub(crate) fn find_aigit(exe: Option<&str>) -> Vec<String> {
-    let mut lines = vec![
-        "aigit=\"\"".to_string(),
-        "if [ -n \"${AIGIT_EXE:-}\" ] && [ -x \"$AIGIT_EXE\" ]; then".to_string(),
-        "  aigit=\"$AIGIT_EXE\"".to_string(),
-    ];
-    if let Some(exe) = exe {
-        let quoted = sh_quote(exe);
-        lines.push(format!("elif [ -x {quoted} ]; then"));
-        lines.push(format!("  aigit={quoted}"));
-    }
-    lines.extend([
-        "elif command -v aigit >/dev/null 2>&1; then".to_string(),
-        "  aigit=\"aigit\"".to_string(),
-        "fi".to_string(),
-    ]);
-    lines
-}
-
-/// Lines that set `$orig` to the hook that was there before ours.
-pub(crate) fn find_orig(orig_name: &str) -> Vec<String> {
-    vec![
-        "case \"$0\" in".to_string(),
-        "  */*) hook_dir=\"${0%/*}\" ;;".to_string(),
-        "  *) hook_dir=\".\" ;;".to_string(),
-        "esac".to_string(),
-        format!("orig=\"$hook_dir/\"{}", sh_quote(orig_name)),
-    ]
-}
-
-fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
+pub(super) fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
     let mut lines = vec![MARKER.to_string(), "rc=0".to_string()];
     if let Some(orig_name) = orig {
         lines.extend(find_orig(orig_name));
@@ -167,105 +40,6 @@ fn build_script(exe: Option<&str>, orig: Option<&str>) -> String {
         "exit \"$rc\"".to_string(),
     ]);
     lines.join("\n") + "\n"
-}
-
-/// Install the shared `post-commit` hook in `<git-common-dir>/hooks`, and
-/// the `reference-transaction` hook beside it (`backhook.rs`, `moved`).
-///
-/// Skips repositories with `core.hooksPath` configured (`why` says so).
-/// Preserves an existing non-aigit hook by renaming it alongside ours
-/// (`orig`) and calling it first. Safe to call repeatedly: an
-/// already-installed hook is left alone, unless it is ours alone and this
-/// aigit writes it differently (state `upgraded`).
-pub fn install(store: &Store, dir: &Path) -> Result<Value> {
-    if let Some((path, why)) = hooks_elsewhere(store, dir)? {
-        let why = format!("未安装 post-commit 钩子：{why}。");
-        return Ok(json!({"state": "skipped", "hooks_path": path, "why": why}));
-    }
-    let _turn = mirror::branch_lock(store, true)?;
-    let (state, orig) = install_one(store, HOOK_NAME, ORIG_NAME, MARKER, build_script)?;
-    let (b_name, b_orig, b_marker) = (backhook::HOOK_NAME, backhook::ORIG_NAME, backhook::MARKER);
-    let (moved, _) = install_one(store, b_name, b_orig, b_marker, backhook::build_script)?;
-    let mut said = json!({"state": state, "moved": moved});
-    if let Some(orig) = orig {
-        said["orig"] = json!(orig);
-    }
-    Ok(said)
-}
-
-type Build = fn(Option<&str>, Option<&str>) -> String;
-
-/// Install one hook: returns the state and where one that was there went.
-fn install_one(
-    store: &Store,
-    name: &str,
-    orig_name: &str,
-    marker: &str,
-    build: Build,
-) -> Result<(&'static str, Option<String>)> {
-    let hooks_dir = store.git.common.join("hooks");
-    let hook_path = hooks_dir.join(name);
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|path| platform::shell_path(&path));
-    let mut upgraded = false;
-    let orig = match fs::symlink_metadata(&hook_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => return Err(e.into()),
-        Ok(meta) => {
-            if meta.is_dir() {
-                let text = format!("{} 是一个目录，没法安装 {name} 钩子", hook_path.display());
-                return err("hook", text);
-            }
-            match fs::read(&hook_path) {
-                // Ours, and alone: written again when this aigit would
-                // write it differently, so a repository set up by an older
-                // one gets what is new. One that calls a hook from before
-                // is left as it is: which one it calls is in it.
-                Ok(bytes) if has_marker(&bytes, marker) => {
-                    let now = platform::shell_script(&build(exe.as_deref(), None));
-                    if chained(&bytes) || bytes == now.as_bytes() {
-                        return Ok(("existing", None));
-                    }
-                    upgraded = true;
-                    None
-                }
-                _ => Some(pick_backup_name(&hooks_dir, orig_name)),
-            }
-        }
-    };
-    fs::create_dir_all(&hooks_dir)?;
-    let body = build(exe.as_deref(), orig.as_deref());
-    let tmp = hooks_dir.join(format!("{name}.aigit-tmp.{}", std::process::id()));
-    platform::write_shell_script(&tmp, &body)?;
-    // The one that was there steps aside first, and comes back if ours
-    // cannot take its place.
-    let orig_path = orig.as_ref().map(|name| hooks_dir.join(name));
-    let aside = orig_path
-        .as_ref()
-        .map_or(Ok(()), |o| fs::rename(&hook_path, o));
-    let placed = aside.and_then(|()| {
-        fs::rename(&tmp, &hook_path).inspect_err(|_| {
-            if let Some(o) = &orig_path {
-                let _ = fs::rename(o, &hook_path);
-            }
-        })
-    });
-    if let Err(e) = placed {
-        let _ = fs::remove_file(&tmp);
-        return Err(e.into());
-    }
-    Ok((if upgraded { "upgraded" } else { "installed" }, orig))
-}
-
-/// Whether a hook of ours hands each call to one that was there before
-/// (`find_orig`).
-fn chained(bytes: &[u8]) -> bool {
-    has_marker(bytes, "orig=\"$hook_dir/\"")
-}
-
-pub(crate) fn enabled(git: &Git) -> bool {
-    git.config_bool("aigit.mainHook", true)
 }
 
 /// A commit as git keeps it, to be made again on another parent.
@@ -432,7 +206,7 @@ fn apply_rebased_tree(
             );
             return Ok(json!({"action": "blocked", "detail": out.stderr.trim()}));
         }
-        if let Err(e) = save_journal(store, pending) {
+        if let Err(e) = journal::save(store, pending) {
             let _ = read_tree(onto_tree, head_tree);
             return Err(e);
         }
@@ -450,7 +224,7 @@ fn apply_rebased_tree(
         Ok(false) => {
             let name = &store.main_branch;
             if updated_tree {
-                clear_journal(store);
+                journal::clear(store);
                 let back = read_tree(onto_tree, head_tree)?;
                 if back.code != 0 {
                     return err("git", format!("撤回工作区更新失败：{}", back.stderr.trim()));
@@ -466,7 +240,7 @@ fn apply_rebased_tree(
         }
     }
     if updated_tree {
-        clear_journal(store);
+        journal::clear(store);
     }
     Ok(json!({"action": "rebased", "from": pending.from, "to": pending.to, "main": main}))
 }
@@ -529,17 +303,17 @@ fn try_run(dir: &Path) -> Result<Value> {
     if let Some(what) = workdir::git_busy(&gitdir) {
         return Ok(json!({"action": "skip", "reason": what}));
     }
-    let wanted_branch = format!("refs/heads/{}", store.main_branch);
+    let wanted_branch = branch::branch_ref(&store);
     if let Some((_, on)) = git.head_in(&gitdir)
         && on.as_deref() != Some(wanted_branch.as_str())
     {
         return Ok(json!({"action": "skip", "reason": "other_branch"}));
     }
-    let Some(_branch_turn) = mirror::branch_lock(&store, false)? else {
+    let Some(_branch_turn) = branch::branch_lock(&store, false)? else {
         return Ok(json!({"action": "skip", "reason": "locked"}));
     };
-    recover(&store)?;
-    let Some(wd) = WorkDir::open_if_free(&store, &root)? else {
+    journal::recover(&store)?;
+    let Some(wd) = WorkDir::open_if_free_at(&store, root, gitdir)? else {
         return Ok(json!({"action": "skip", "reason": "workdir_busy"}));
     };
     if wd.midway().is_some() || workdir::git_busy(&wd.gitdir).is_some() {
@@ -558,7 +332,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     if branch_tip != head {
         return Ok(json!({"action": "skip", "reason": "moved"}));
     }
-    let seen = store.meta(&mirror::seen_key(&store))?;
+    let seen = store.meta(&branch::seen_key(&store))?;
     let Some(main) = store.git.ref_commit(MAIN)? else {
         return Ok(json!({"action": "skip", "reason": "no_main"}));
     };
@@ -575,7 +349,7 @@ fn try_run(dir: &Path) -> Result<Value> {
 
 /// Entry point for `aigit main-hook`. Never fails loudly: the git commit is
 /// already done, so any unexpected error is reported as a single line on stderr.
-pub fn run(dir: &Path) -> Value {
+pub(super) fn run(dir: &Path) -> Value {
     match try_run(dir) {
         Ok(val) => val,
         Err(e) if matches!(e.code, "not_a_repo" | "not_initialized" | "not_a_workdir") => {

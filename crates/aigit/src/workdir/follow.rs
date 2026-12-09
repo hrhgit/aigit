@@ -15,12 +15,11 @@
 //! the command that ran it was killed half way (the record of the run is
 //! still there, and the next command looks).
 use super::WorkDir;
-use super::state::Merging;
+use super::state::{Following, Merging};
 use aigit_core::error::Result;
 use aigit_core::hook::{self, Called, Places};
 use aigit_core::platform;
 use aigit_core::store::{Store, failpoint};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -31,20 +30,6 @@ pub const KEY: &str = "aigit.followCommand";
 /// How long it may take.
 const TIMEOUT_KEY: &str = "aigit.followTimeout";
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
-
-/// A program was asked to bring `main` in. Written before it is run, so a
-/// command killed while it ran is found out by the next one.
-#[derive(Serialize, Deserialize, Clone)]
-pub struct Following {
-    /// The main it was to bring in, and the one the files were based on.
-    pub main: String,
-    pub base: String,
-    /// HEAD when it was asked.
-    pub head: String,
-    /// The files' tree then, and the tree they are to have.
-    pub from: String,
-    pub to: String,
-}
 
 impl WorkDir {
     /// `aigit.followCommand` as git reads it here, worktree configuration
@@ -62,7 +47,7 @@ impl WorkDir {
         run: Following,
         note_main_branch: bool,
     ) -> Result<bool> {
-        let paths = store.git.changed_paths(&run.from, &run.to)?;
+        let paths = store.changed_paths(&run.from, &run.to)?;
         let input = json!({
             "dir": self.root.to_string_lossy(),
             "git_dir": self.gitdir.to_string_lossy(),
@@ -130,11 +115,10 @@ impl WorkDir {
             None => self.snapshot()?,
         };
         let paths: HashSet<String> = store
-            .git
             .changed_paths(&run.from, &run.to)?
             .into_iter()
             .collect();
-        let left = store.git.changed_paths(&now, &run.to)?;
+        let left = store.changed_paths(&now, &run.to)?;
         let done = !left.iter().any(|path| paths.contains(path));
         self.state.following = None;
         if !done {

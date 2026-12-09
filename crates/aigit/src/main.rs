@@ -1,7 +1,6 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
-mod backhook;
-mod mainhook;
+mod githook;
 mod mirror;
 mod notes;
 mod plugin;
@@ -366,7 +365,7 @@ fn main() {
         }
         // Main was found put back from landings, and nobody was told.
         for said in store.take_dropped() {
-            if let Some(text) = backhook::dropped_text(&store, &said) {
+            if let Some(text) = githook::dropped_text(&store, &said) {
                 eprintln!("{text}");
             }
         }
@@ -386,23 +385,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
     // The git post-commit hook exits quietly when invoked inside a git that
     // aigit itself started, and never fails the already-finished commit.
     if let Cmd::MainHook { moved } = cli.cmd {
-        if std::env::var_os(git::NESTED).is_some() {
-            return out(json!({"action": "skip", "reason": "nested"}), "");
-        }
-        let value = match cli
-            .dir
-            .as_deref()
-            .map(std::path::absolute)
-            .unwrap_or_else(std::env::current_dir)
-        {
-            Ok(dir) if moved => backhook::run(&dir),
-            Ok(dir) => mainhook::run(&dir),
-            Err(e) => {
-                eprintln!("aigit: 提交后钩子没能确定当前目录：{e}");
-                json!({"action": "error", "error": e.to_string()})
-            }
-        };
-        return out(value, "");
+        return out(githook::dispatch(cli.dir.as_deref(), moved), "");
     }
     // Run by a hook of a git that a command of ours started: that command
     // holds its locks (a work directory, the queue) until git is done, and
@@ -453,7 +436,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             let _ = opened.set(Store::init(&found, &dir, main.as_deref())?);
             let store = opened.get().expect("initialized the center");
             mirror::align(store, false, spread)?;
-            let hook = mainhook::install(store, &dir)?;
+            let hook = githook::install(store, &dir)?;
             let data = store.dir.to_string_lossy().into_owned();
             let branch = &store.main_branch;
             let mut text =
@@ -553,7 +536,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                 let mut wd = WorkDir::open(store, &dir)?;
                 let (mut r, flush_to) = workdir::report_status(store, &mut wd)?;
                 r["mirror"] = mirror::state(store)?;
-                if let Some(hook) = mainhook::status(store, &wd.root)? {
+                if let Some(hook) = githook::status(store, &wd.root)? {
                     r["main_hook"] = hook;
                 }
                 (r, wd.root.clone(), flush_to)
@@ -690,7 +673,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                         None => workdir::runner_lives(&store.dir)?,
                     };
                     if store.has_queue_work()? {
-                        mirror::owe_spread(store)?;
+                        workdir::owe_spread(store)?;
                     }
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
@@ -705,12 +688,12 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                     // With the queue worked through and let go of, main goes
                     // to the work directories nobody is at work in.
                     if r["running"] == false {
-                        let owed_token = mirror::spread_owed_token(store).ok().flatten();
-                        match mirror::spread(store) {
+                        let owed_token = workdir::spread_owed_token(store).ok().flatten();
+                        match workdir::spread(store) {
                             Ok(dirs) => {
                                 r["brought"] = json!(dirs);
                                 // Only clear if spread succeeded and no newer main/owe arrived.
-                                if let Err(e) = mirror::spread_paid(store, owed_token.as_deref()) {
+                                if let Err(e) = workdir::spread_paid(store, owed_token.as_deref()) {
                                     eprintln!(
                                         "aigit: 没能记下主干已经带到各个工作目录：{}",
                                         e.message
@@ -755,7 +738,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
         }
         Cmd::Dirs => {
             let store = center()?;
-            let r = mirror::dirs(store)?;
+            let r = workdir::dirs(store)?;
             told(r, dirs_text)
         }
         Cmd::Plugin { cmd } => match cmd {

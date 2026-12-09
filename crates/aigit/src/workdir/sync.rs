@@ -1,21 +1,13 @@
 //! Work-directory commands: `sync`, `land`, `new`, `close`, and `abandon`.
+use super::done::end_if_done;
 use super::publish::Adopt;
 use super::report::report_with;
 use super::runner::spawn_runner;
-use super::{Describe, Outcome, StatusSnap, WorkDir, ask, ask_status, clean, strings, text};
+use super::{Describe, Outcome, StatusSnap, WorkDir, ask, clean, strings, text};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::store::{Store, failpoint, now, test_pause};
+use aigit_core::store::{Store, now, test_pause};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-
-/// What `end_if_done` closed, for callers that report or remember it.
-pub(super) struct ClosedChange {
-    pub change: String,
-    pub reason: String,
-    pub title: String,
-    pub landed_main: Option<String>,
-    pub status: StatusSnap,
-}
 
 /// `aigit sync`: record the current version, bring main into the files,
 /// report. With `markers`, conflicts are written into the files to be resolved
@@ -135,102 +127,6 @@ fn finish_sync_outcome(
         out.status = round_status;
     }
     Ok(())
-}
-
-/// Whether `st` records a reverted landing whose revert commit is not yet an
-/// ancestor of the change's latest version base. In that case, local files
-/// matching `main` reflect absorbing the revert (e.g. a crash between
-/// `op:"close"` and saving `aigit-work.json` before `revert`), not the author
-/// undoing a new post-revert version.
-fn reverted_without_followup(store: &Store, st: &Value) -> Result<bool> {
-    let Some(landings) = st["landed"].as_array() else {
-        return Ok(false);
-    };
-    let latest_base = st["version"]["base"].as_str();
-    for landing in landings {
-        let Some(rev_main) = landing["reverted"].as_str() else {
-            continue;
-        };
-        let after_revert = match latest_base {
-            Some(base) => store.git.is_ancestor(rev_main, base)?,
-            None => false,
-        };
-        if !after_revert {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// The files hold exactly what main holds, and the directory is at main
-/// with nothing half done: everything its change had is in main, or was
-/// taken back out of the files. The change ends, as landed if a landing of
-/// it is in effect, else as empty. The caller has checked that the
-/// directory is at `main` and settled. Always passes `unless_queued: true`
-/// so an in-flight landing request decides the outcome.
-pub(super) fn end_if_done(
-    store: &Store,
-    wd: &mut WorkDir,
-    tree: &str,
-    main: &str,
-    known_status: Option<&Value>,
-) -> Result<Option<ClosedChange>> {
-    let Some(change) = wd.state.change.clone() else {
-        return Ok(None);
-    };
-    if tree != store.git.tree_of(main)? {
-        return Ok(None);
-    }
-    let fetched;
-    let st = match known_status {
-        Some(st) if st["change"]["id"].as_str() == Some(change.as_str()) => st,
-        _ => {
-            fetched = ask(store, json!({"op": "status", "change": change}))?;
-            &fetched
-        }
-    };
-    if st["change"]["state"] != "open" {
-        wd.forget();
-        wd.save()?;
-        return Ok(None);
-    }
-    // Someone else has published a newer one (`adopt` takes it in): what
-    // it has is not in the files yet.
-    let newest = st["version"]["commit"].as_str();
-    if newest.is_some() && newest != wd.state.last_version.as_deref() {
-        return Ok(None);
-    }
-    let landed_main = st["landed"]
-        .as_array()
-        .and_then(|a| a.iter().rfind(|l| l["reverted"].is_null()))
-        .and_then(|l| l["main"].as_str())
-        .map(str::to_string);
-    if landed_main.is_none() && reverted_without_followup(store, st)? {
-        wd.forget();
-        wd.save()?;
-        return Ok(None);
-    }
-    let reason = if landed_main.is_some() {
-        "landed"
-    } else {
-        "empty"
-    };
-    let req = json!({"op": "close", "change": change, "reason": reason, "unless_queued": true});
-    let closed = ask_status(store, req)?;
-    if closed.value["change"]["state"] == "open" {
-        return Ok(None);
-    }
-    failpoint("close_forget");
-    let title = text(&st["change"]["title"]);
-    wd.forget();
-    wd.save()?;
-    Ok(Some(ClosedChange {
-        change,
-        reason: reason.to_string(),
-        title,
-        landed_main,
-        status: closed,
-    }))
 }
 
 /// Ask the center to close `change`, saying why.

@@ -1,7 +1,7 @@
 //! Publishing versions, recovering from center/local loss, and adopting helper versions.
+use super::done::end_if_done;
 use super::index::INDEX;
 use super::report::report_with;
-use super::sync::end_if_done;
 use super::{Describe, Outcome, StatusSnap, WorkDir, ask, ask_status, data_version, text};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;

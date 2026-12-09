@@ -35,7 +35,7 @@ pub struct State {
     /// A program from outside was asked to bring main in
     /// (`aigit.followCommand`), and nobody has looked yet whether it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub following: Option<super::follow::Following>,
+    pub following: Option<Following>,
     /// Files that were left with conflict markers.
     pub unresolved: Vec<String>,
     /// Events up to here have been shown.
@@ -60,12 +60,45 @@ pub struct Merging {
     pub head: String,
 }
 
+/// A program was asked to bring `main` in. Written before it is run, so a
+/// command killed while it ran is found out by the next one.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Following {
+    /// The main it was to bring in, and the one the files were based on.
+    pub main: String,
+    pub base: String,
+    /// HEAD when it was asked.
+    pub head: String,
+    /// The files' tree then, and the tree they are to have.
+    pub from: String,
+    pub to: String,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct LastLanded {
     pub change: String,
     #[serde(default)]
     pub title: String,
     pub main: String,
+}
+
+/// Whether git still has the work directory whose git directory is
+/// `git_dir` (relative to the repository's), and it is the one with `id`.
+/// Cannot tell: taken for yes.
+pub(super) fn dir_there(store: &Store, git_dir: &str, id: Option<&str>) -> bool {
+    let gitdir = store.git.common.join(git_dir);
+    let there = match fs::metadata(&gitdir) {
+        Ok(found) => found.is_dir(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    match (there, id) {
+        (false, _) => false,
+        (true, None) => true,
+        (true, Some(id)) => match fs::read_to_string(gitdir.join(DIR_ID)) {
+            Ok(found) => found.trim() == id,
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        },
+    }
 }
 
 /// The id of the work directory whose git directory is `gitdir`, if it has one.
@@ -104,7 +137,7 @@ fn origin_gone(store: &Store, dir: &Value) -> Option<bool> {
         return None;
     }
     let git_dir = dir["git_dir"].as_str()?;
-    if !super::runner::dir_there(store, git_dir, dir["id"].as_str()) {
+    if !dir_there(store, git_dir, dir["id"].as_str()) {
         return Some(true);
     }
     let path =
@@ -135,14 +168,6 @@ fn cursor_now(store: &Store) -> i64 {
 }
 
 impl WorkDir {
-    /// Whether aigit has been put to work in the work directory around
-    /// `start`: `connect` made it, `sync` or `land` was run there, or a
-    /// version was recorded from there. Main is brought into such a directory as it moves
-    /// (`catch_up`); any other work tree of the repository is git's alone.
-    pub fn is_ours(store: &Store, start: &Path) -> bool {
-        WorkDir::find(store, start).is_ok_and(|(_, gitdir)| gitdir.join(STATE).is_file())
-    }
-
     /// What a work directory of ours remembers, read without holding it: a
     /// command at work there may be about to change it. `None`: not ours.
     pub fn glance(store: &Store, start: &Path) -> Option<State> {

@@ -1,72 +1,11 @@
-//! Closing changes of gone work directories, and starting/tracking the queue runner.
-use super::origin::open_local_origins;
-use super::state::DIR_ID;
-use super::{ask, lock_at, try_take};
+//! Starting and tracking the queue runner (`runner.lock`, `spawn_runner`, `kick_runner`).
+use super::spread::spread_owed;
+use super::{lock_at, try_take};
 use aigit_core::error::Result;
 use aigit_core::store::{Store, now};
 use aigit_core::{overdue, platform};
-use serde_json::json;
-use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::Path;
-
-/// Close the changes of this machine's work directories that are gone: git no
-/// longer has the directory (`git worktree remove`, or `git worktree prune`
-/// after it was deleted), or the one there now is a later one of the same
-/// name (it has another id, or none). What a directory remembers is not
-/// asked: that may be lost, or put back to an older copy, while the
-/// directory is the same one (`worked_here`). The side that published a
-/// change ends it; a change that came from another machine (`aigit
-/// request`) is not noted here and is ended there. A change with a landing
-/// asked for is left to what comes of it, in the same write that would end
-/// it. Nothing is asked of git: one look in the database and, for each noted
-/// change, one at a file.
-pub fn close_gone(store: &Store) -> Result<Vec<String>> {
-    let mut closed = vec![];
-    let mut checked: HashMap<(String, Option<String>), bool> = HashMap::new();
-    for origin in open_local_origins(store)? {
-        let key = (origin.git_dir, origin.id);
-        let alive = *checked
-            .entry(key)
-            .or_insert_with_key(|(git_dir, id)| dir_there(store, git_dir, id.as_deref()));
-        if alive {
-            continue;
-        }
-        let close = json!({
-            "op": "close",
-            "change": origin.change,
-            "reason": "gone",
-            "unless_queued": true,
-        });
-        let ended = ask(store, close)?;
-        if ended["change"]["state"] == "open" {
-            continue; // a landing of it is asked for
-        }
-        if ended["change"]["close_reason"] == "gone" {
-            closed.push(origin.change);
-        }
-    }
-    Ok(closed)
-}
-
-/// Whether git still has the work directory whose git directory is
-/// `git_dir` (relative to the repository's), and it is the one with `id`.
-/// Cannot tell: taken for yes.
-pub(super) fn dir_there(store: &Store, git_dir: &str, id: Option<&str>) -> bool {
-    let gitdir = store.git.common.join(git_dir);
-    let there = match fs::metadata(&gitdir) {
-        Ok(found) => found.is_dir(),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    };
-    match (there, id) {
-        (false, _) => false,
-        (true, None) => true,
-        (true, Some(id)) => match fs::read_to_string(gitdir.join(DIR_ID)) {
-            Ok(found) => found.trim() == id,
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        },
-    }
-}
 
 /// Held, shared, by every runner while it lives: one that dies lets go of
 /// it with everything else it held.
@@ -126,7 +65,7 @@ pub fn kick_runner(store: &Store, spread: bool) {
         return;
     }
     // A runner that died after it moved main owes the work directories main.
-    let owed = || crate::mirror::spread_owed(store) && !runner_alive(&store.dir);
+    let owed = || spread_owed(store) && !runner_alive(&store.dir);
     if !spread && !look.work && !reask && !owed() {
         return;
     }

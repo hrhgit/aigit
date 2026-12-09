@@ -4,6 +4,8 @@
 //! Two facts are never stored, because git already knows them:
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
+mod dirs;
+mod done;
 mod follow;
 pub mod hold;
 mod index;
@@ -12,14 +14,16 @@ mod paths;
 mod publish;
 mod report;
 mod runner;
+pub(crate) mod spread;
 mod state;
 mod sync;
 
+pub use dirs::{close_gone, dirs};
 pub use follow::KEY as FOLLOW_KEY;
 pub use publish::publish_only;
-pub(crate) use report::catch_up_in_branch_lock;
-pub use report::{catch_up, report_status};
-pub use runner::{close_gone, kick_runner, runner_lives, spawn_runner};
+pub use report::report_status;
+pub use runner::{kick_runner, runner_lives, spawn_runner};
+pub use spread::{owe_spread, spread, spread_owed_token, spread_paid};
 pub use state::State;
 pub use state::tell_gone;
 pub use sync::{abandon, close, land, new_change, not_landed, rejection, sync, wait_for};
@@ -205,6 +209,15 @@ impl WorkDir {
     /// has not run out (`aigit hold`). Then `None`.
     pub fn open_if_free(store: &Store, start: &Path) -> Result<Option<WorkDir>> {
         let (root, gitdir) = WorkDir::find(store, start)?;
+        WorkDir::open_if_free_at(store, root, gitdir)
+    }
+
+    /// `open_if_free` reusing `(root, gitdir)` already resolved by `WorkDir::find`.
+    pub(crate) fn open_if_free_at(
+        store: &Store,
+        root: PathBuf,
+        gitdir: PathBuf,
+    ) -> Result<Option<WorkDir>> {
         let lock = lock_at(&gitdir.join(LOCK))?;
         if !try_take(&lock)? {
             return Ok(None);
