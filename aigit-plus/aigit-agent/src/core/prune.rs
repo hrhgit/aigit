@@ -36,6 +36,13 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
                     dead_keys.push((entry.key, Some(st.dir)));
                 }
             }
+            Ok(ReadResult::OldFormat { dir, .. }) => {
+                if Path::new(&dir).is_dir() {
+                    live_keys.insert(entry.key);
+                } else {
+                    dead_keys.push((entry.key, Some(dir)));
+                }
+            }
             Ok(ReadResult::Corrupt { dir, .. }) => {
                 let is_live = dir.as_deref().is_some_and(|d| Path::new(d).is_dir())
                     || (dir.is_none() && live_keys.contains(&entry.key));
@@ -226,11 +233,15 @@ fn remove_dead_key(data: &Path, dead_key: &str, expected_dir: Option<&str>) {
     if expected_dir.is_some_and(|d| Path::new(d).is_dir()) {
         return;
     }
-    if expected_dir.is_none()
-        && let Ok(ReadResult::Ok(st)) = read_path(&state_file, None)
-        && Path::new(&st.dir).is_dir()
-    {
-        return;
+    if expected_dir.is_none() {
+        let still_live = match read_path(&state_file, None) {
+            Ok(ReadResult::Ok(st)) => Path::new(&st.dir).is_dir(),
+            Ok(ReadResult::OldFormat { dir, .. }) => Path::new(&dir).is_dir(),
+            _ => false,
+        };
+        if still_live {
+            return;
+        }
     }
 
     let _ = fsutil::remove_file_with_retry(&sidecar);

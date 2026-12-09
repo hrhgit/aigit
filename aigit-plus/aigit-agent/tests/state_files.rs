@@ -34,7 +34,50 @@ fn run_on_event(scene: &Scene, jsonl: &str) {
 }
 
 #[test]
-fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
+fn previous_format_is_not_corrupt_and_rebuilds_on_next_hook() {
+    let scene = Scene::new("old-fmt-not-corrupt", &["a"]);
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "f.txt", "before upgrade\n");
+
+    let state_path = scene.state_file("a");
+    let mut prev: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let prev_fmt = aigit_agent::core::state::FORMAT - 1;
+    prev["format"] = json!(prev_fmt);
+    fs::write(&state_path, serde_json::to_vec(&prev).unwrap()).unwrap();
+
+    // Previous format version is old-format, not corrupt: status must not alarm.
+    let st = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        !st["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state"),
+        "previous format {prev_fmt} must not trigger corrupt_state alarm: {st}"
+    );
+    assert!(!status_text(&scene).contains("状态文件损坏"));
+
+    // Next hook quietly rebuilds the state file to current FORMAT.
+    scene.read_file("a", "sa", "f.txt");
+    let rebuilt: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(rebuilt["format"], aigit_agent::core::state::FORMAT);
+
+    // Unparseable/corrupt garbage file still reports corrupt_state as before.
+    let garbage = scene.data().join("agent/dirs/deadbeef12345678.json");
+    fs::write(&garbage, b"not-json-at-all{{{{").unwrap();
+    let st_bad = scene.agent(&scene.repo, &["status", "--json"]);
+    let alarm = st_bad["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "corrupt_state")
+        .expect("garbage state file must still raise corrupt_state alarm");
+    assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
+    assert!(status_text(&scene).contains("警报：1 个状态文件损坏"));
+}
+
+#[test]
+fn old_formats_stay_silent_while_bad_json_and_invalid_fields_report_corrupt() {
     let scene = Scene::new("wrong-fmt-corrupt", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "f.txt", "edited by main\n");
@@ -46,7 +89,7 @@ fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
     assert!(raw_state["session"].get("writers").is_none());
 
     let dirs_home = scene.data().join("agent/dirs");
-    for fmt in [3u32, 4, 5, 6] {
+    for fmt in [3u32, 4, 5, 6, 7] {
         let p = dirs_home.join(format!("legacy000000000{fmt}.json"));
         fs::write(
             &p,
@@ -55,14 +98,15 @@ fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
         .unwrap();
     }
     let st = scene.agent(&scene.repo, &["status", "--json"]);
-    let alarm = st["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["kind"] == "corrupt_state")
-        .expect("wrong formats must trigger corrupt_state alarm");
-    assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
-    assert!(status_text(&scene).contains("警报：4 个状态文件损坏"));
+    assert!(
+        !st["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state"),
+        "older formats must not trigger corrupt_state alarm: {st}"
+    );
+    assert!(!status_text(&scene).contains("状态文件损坏"));
 
     fs::remove_file(&sidecar_path).unwrap();
     let mut legacy = raw_state;
@@ -78,26 +122,37 @@ fn wrong_format_and_bad_json_both_report_corrupt_and_rebuild_on_lock() {
     assert_eq!(rebuilt["format"], aigit_agent::core::state::FORMAT);
 
     fs::write(dirs_home.join("deadbeef00000000.json"), b"{corrupt json").unwrap();
+    fs::write(
+        dirs_home.join("deadbeef00000001.json"),
+        r#"{"format":7,"dir":"/nonexistent/bad","session":"not-an-object"}"#,
+    )
+    .unwrap();
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let alarm2 = st["alarms"]
         .as_array()
         .unwrap()
         .iter()
         .find(|a| a["kind"] == "corrupt_state")
-        .expect("corrupt file must surface corrupt_state alarm");
+        .expect("corrupt files must surface corrupt_state alarm");
     assert!(alarm2["since"].as_u64().is_some_and(|t| t > 0), "{alarm2}");
-    assert!(status_text(&scene).contains("警报：5 个状态文件损坏"));
+    assert!(status_text(&scene).contains("警报：2 个状态文件损坏"));
 }
 
 #[test]
-fn wrong_format_counts_as_corrupt_has_since_and_clears_for_inactive_worktrees_on_next_hook() {
+fn corrupt_state_has_since_and_clears_for_inactive_worktrees_on_next_hook() {
     let scene = Scene::new("corrupt-wrong-fmt-clear", &["a", "b"]);
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");
 
     let state_b = scene.state_file("b");
     let dir_b = scene.git(&scene.dir("b"), &["rev-parse", "--show-toplevel"]);
-    fs::write(&state_b, format!(r#"{{"format":3,"dir":"{dir_b}"}}"#)).unwrap();
+    // Unsupported future format still counts as corrupt.
+    let future = aigit_agent::core::state::FORMAT + 1;
+    fs::write(
+        &state_b,
+        format!(r#"{{"format":{future},"dir":"{dir_b}"}}"#),
+    )
+    .unwrap();
 
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let corrupt_alarm = st["alarms"]
@@ -106,7 +161,7 @@ fn wrong_format_counts_as_corrupt_has_since_and_clears_for_inactive_worktrees_on
         .iter()
         .find(|a| a["kind"] == "corrupt_state")
         .cloned()
-        .expect("wrong-format file must raise corrupt_state alarm");
+        .expect("unsupported future format must raise corrupt_state alarm");
     assert!(corrupt_alarm["since"].as_u64().is_some_and(|t| t > 0));
     assert!(status_text(&scene).contains("警报：1 个状态文件损坏"));
 

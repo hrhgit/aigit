@@ -56,7 +56,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
                     states.push(*st);
                 }
             }
-            Ok(ReadResult::Missing) => {}
+            Ok(ReadResult::Missing | ReadResult::OldFormat { .. }) => {}
             Ok(ReadResult::Corrupt { mtime, .. }) => {
                 corrupt += 1;
                 if let Some(t) = mtime {
