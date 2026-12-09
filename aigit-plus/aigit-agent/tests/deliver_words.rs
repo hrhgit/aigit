@@ -1,0 +1,275 @@
+//! Word delivery, single completion predicate `Word::finished()`, pure premise
+//! staleness checks, dynamically computed alarms (no `inbox.alarms`), and
+//! unified `is_idle_without_work` across `caught_up` and `status`.
+
+mod common;
+
+use common::{Scene, post_tool, wait_for};
+use serde_json::{Value, json};
+use std::fs;
+
+#[test]
+fn multifile_todo_finishes_once_delivered_in_full_across_all_readers() {
+    let scene = Scene::new("todo-finished-once", &["a"]);
+    scene.config("aigit-agent.alarmAfter", "0");
+    scene.session_start("a", "s1");
+    let head = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+    let tell = scene.agent(
+        &scene.dir("a"),
+        &[
+            "tell",
+            "--todo",
+            "--key",
+            "t1",
+            "--main",
+            &head,
+            "--path",
+            "f.txt",
+            "--path",
+            "g.txt",
+            "--text",
+            "fix both files",
+        ],
+    );
+    assert_eq!(tell["ok"], true, "{tell}");
+    assert_eq!(tell["waiting"], true);
+
+    // Editing f.txt delivers the full todo text -> todo is immediately finished.
+    let ans = scene.edit("a", "s1", "f.txt", "edited f\n");
+    assert!(Scene::said(&ans).contains("fix both files"), "{ans}");
+
+    // Editing g.txt does NOT repeat the full-text todo.
+    assert!(Scene::said(&scene.edit("a", "s1", "g.txt", "edited g\n")).is_empty());
+
+    // Stop succeeds (does not block), status shows empty `held` and NO `waiting` alarm.
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    scene.settle();
+    let st = scene.agent_status("a");
+    assert!(st["held"].as_array().unwrap().is_empty(), "held={st}");
+    assert!(
+        !st["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "waiting"),
+        "already-said multi-file todo must not trigger waiting alarm: {st}"
+    );
+
+    // Re-confirming via `tell --main` reports `waiting: false`.
+    let new_head = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+    let confirm = scene.agent(
+        &scene.dir("a"),
+        &["tell", "--key", "t1", "--main", &new_head],
+    );
+    assert_eq!(confirm["waiting"], false, "{confirm}");
+}
+
+#[test]
+fn per_file_note_waits_for_all_paths_while_unattached_note_finishes_once() {
+    let scene = Scene::new("note-completion", &["a"]);
+    scene.session_start("a", "s1");
+    let tell = scene.agent(
+        &scene.dir("a"),
+        &[
+            "tell",
+            "--key",
+            "n1",
+            "--path",
+            "f.txt",
+            "--path",
+            "g.txt",
+            "--text",
+            "note both",
+        ],
+    );
+    assert_eq!(tell["waiting"], true);
+
+    // Touching f.txt says the note once, but g.txt still waits.
+    assert!(Scene::said(&scene.edit("a", "s1", "f.txt", "f1\n")).contains("note both"));
+    assert_eq!(scene.agent_status("a")["held"].as_array().unwrap().len(), 1);
+
+    // Touching g.txt says the note on g.txt and finishes it.
+    assert!(Scene::said(&scene.edit("a", "s1", "g.txt", "g1\n")).contains("note both"));
+    assert!(
+        scene.agent_status("a")["held"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn say_visitor_appends_maybe_stale_under_pure_premise_without_stale_since() {
+    let scene = Scene::new("visitor-maybe-stale", &["a", "b"]);
+    scene.config("aigit-agent.confirmWait", "0");
+    scene.session_start("a", "sa");
+    scene.session_start("b", "sb");
+    let old_head = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+    let t = scene.agent(
+        &scene.dir("b"),
+        &[
+            "tell",
+            "--key",
+            "n1",
+            "--main",
+            &old_head,
+            "--path",
+            "f.txt",
+            "--text",
+            "check note",
+        ],
+    );
+    assert_eq!(t["ok"], true, "{t}");
+
+    // Advance main via `a` on g.txt.
+    scene.edit("a", "sa", "g.txt", "advance main\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
+
+    // `a` visits `b/f.txt`: say_visitor must include MAYBE_STALE suffix and persist no `stale_since`.
+    let b_f = scene.write("b", "f.txt", "visitor touched\n");
+    let ans = scene.hook(&post_tool(
+        &scene.dir("a"),
+        "sa",
+        "Edit",
+        json!({"file_path": b_f}),
+    ));
+    let said = Scene::said(&ans);
+    assert!(said.contains("check note"), "{said}");
+    assert!(
+        said.contains("可能已经过时"),
+        "say_visitor must attach MAYBE_STALE under pure premise check: {said}"
+    );
+    let raw_b = scene.state("b");
+    assert!(
+        raw_b["inbox"]["words"][0]["premise"]
+            .get("stale_since")
+            .is_none(),
+        "stale_since must never be persisted: {raw_b}"
+    );
+}
+
+#[test]
+fn alarms_are_computed_dynamically_with_no_inbox_alarms_persisted() {
+    let scene = Scene::new("computed-alarms", &["a", "b"]);
+    scene.session_start("a", "sa");
+    scene.session_start("b", "sb");
+
+    // Create a main conflict on f.txt in `b`.
+    scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
+    scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n");
+
+    // Three blocked landing moments trigger computed `conflict` alarm from `main-conflict.blocked`.
+    scene.stop("b", "sb", Some(0), false);
+    scene.stop("b", "sb", Some(0), true);
+    scene.stop("b", "sb", Some(0), true);
+
+    let raw = scene.state("b");
+    assert!(
+        raw["inbox"].get("alarms").is_none(),
+        "inbox.alarms must not exist in persisted state: {raw}"
+    );
+    let st = scene.agent_status("b");
+    assert!(
+        st["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "conflict"),
+        "conflict alarm must be computed dynamically from main-conflict word: {st}"
+    );
+}
+
+#[test]
+fn caught_up_skip_and_status_hide_agree_via_is_idle_without_work() {
+    let scene = Scene::new("caught-up-idle-unified", &["a", "b"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.session_start("a", "sa");
+    scene.read_file("a", "sa", "f.txt");
+    scene.edit("a", "sa", "g.txt", "a edit g\n");
+
+    // Land `a`'s change normally so `a` goes idle with no unlanded work.
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
+    assert_eq!(scene.state("a")["session"]["idle"]["state"], "idle");
+
+    // `b` edits `f.txt` and lands -> `a` auto-catches up while idle.
+    scene.edit("b", "sb", "f.txt", "b updated f\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
+    wait_for("a caught up with f.txt", || {
+        fs::read_to_string(scene.dir("a").join("f.txt"))
+            .ok()
+            .as_deref()
+            == Some("b updated f\n")
+    });
+
+    // Trigger refresh while `a` is idle: caught_up skips writing note AND status shows none.
+    scene.agent(
+        &scene.dir("a"),
+        &["tell", "--todo", "--key", "ping", "--text", "ping"],
+    );
+    let words = scene.state("a")["inbox"]["words"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !words.iter().any(|w| w["key"] == "caught-up"),
+        "idle directory without work must skip writing caught-up note: {words:?}"
+    );
+    let st = scene.agent_status("a");
+    assert!(
+        !st["held"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|w| w["key"] == "caught-up"),
+        "status must agree with caught_up and show no caught-up: {st}"
+    );
+    let _ = Value::Null;
+}
+
+#[test]
+fn l10_codex_short_turn_idle_with_unlanded_work_raises_unlanded_alarm() {
+    let scene = Scene::new("l10-unlanded", &["a"]);
+    scene.config("aigit-agent.alarmAfter", "0");
+    let dir_a = scene.dir("a");
+
+    let edit_path = scene.write("a", "f.txt", "codex short edit\n");
+    let post = json!({
+        "hook_event_name": "PostToolUse",
+        "session_id": "codex-1",
+        "cwd": dir_a,
+        "tool_name": "Edit",
+        "tool_input": {"file_path": edit_path},
+        "tool_response": {"ok": true}
+    });
+    assert!(
+        scene
+            .host_hook("codex", "PostToolUse", &post)
+            .status
+            .success()
+    );
+
+    let stop = json!({
+        "hook_event_name": "Stop",
+        "session_id": "codex-1",
+        "cwd": dir_a,
+        "stop_hook_active": false
+    });
+    assert!(scene.host_hook("codex", "Stop", &stop).status.success());
+
+    let st = scene.agent_status("a");
+    assert!(
+        st["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["kind"] == "unlanded"),
+        "long-idle workdir with unlanded changes must surface unlanded alarm: {st}"
+    );
+}

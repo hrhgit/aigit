@@ -1,117 +1,11 @@
-//! Round 8 (`agentfix8`) integration tests: sidecar `writers`, `corrupt_state`
-//! alarm, symlink `Place::locate` normalization (L-06), plugin interface
-//! migrations, host bridging fixes, and foreground tool holds.
+//! Round 8 (`agentfix8`) integration tests for host background-tool bridging
+//! and late `TurnEnd` after `SessionEnd` (state/sidecar/alarm tests migrated
+//! to `tests/state_files.rs` and `tests/deliver_words.rs`).
 
 mod common;
 
 use common::Scene;
 use serde_json::{Value, json};
-use std::fs;
-use std::process::Command;
-
-#[test]
-fn writers_sidecar_migration_and_corrupt_state_alarm() {
-    let scene = Scene::new("writers-sidecar-corrupt", &["a", "b"]);
-    scene.session_start("a", "sa");
-    scene.edit("a", "sa", "f.txt", "edited by main\n");
-
-    let state_path = scene.state_file("a");
-    let sidecar_path = state_path.with_extension("seen.json");
-    assert!(
-        sidecar_path.is_file(),
-        "expected sidecar at {sidecar_path:?}"
-    );
-    let raw_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert!(
-        raw_state["session"].get("writers").is_none(),
-        "state JSON must not inline writers: {raw_state}"
-    );
-
-    // Format 5 legacy state rebuilds cleanly on Format 6 (inline migration removed on FORMAT bump).
-    fs::remove_file(&sidecar_path).unwrap();
-    let mut legacy = raw_state;
-    legacy["format"] = json!(5);
-    legacy["session"]["writers"] = json!({"f.txt": "sub-1"});
-    fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-
-    let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
-    {
-        let mut locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
-        assert!(locked.state.recovered, "legacy format 5 must rebuild");
-        locked.save(true).unwrap();
-    }
-    let rebuilt_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(rebuilt_state["format"], aigit_agent::core::state::FORMAT);
-    assert!(rebuilt_state["session"].get("writers").is_none());
-
-    // L-11(2): corrupt state JSON surfaces a `corrupt_state` alarm in `aigit agent status`.
-    let corrupt_file = scene.data().join("agent/dirs/deadbeef00000000.json");
-    fs::write(&corrupt_file, b"{corrupt json").unwrap();
-    let st = scene.agent(&scene.repo, &["status", "--json"]);
-    assert!(
-        st["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state"),
-        "corrupt state file must surface corrupt_state alarm: {st}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn l06_ask_git_symlink_normalizes_to_same_state_key() {
-    use std::io::Write;
-    use std::os::unix::fs::symlink;
-
-    let scene = Scene::new("l06-symlink-key", &["a"]);
-    let real_a = scene.dir("a");
-    let link_a = scene.root.join("a-link");
-    symlink(&real_a, &link_a).unwrap();
-
-    let payload = json!({
-        "hook_event_name": "SessionStart",
-        "session_id": "s1",
-        "cwd": link_a,
-    });
-    for force_ask_git in [false, true] {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-        cmd.args(["hook", "claude", "SessionStart"]);
-        scene.env(&mut cmd);
-        if force_ask_git {
-            cmd.env("GIT_CONFIG_COUNT", "0");
-        }
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        let mut child = cmd.spawn().unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(payload.to_string().as_bytes())
-            .unwrap();
-        let out = child.wait_with_output().unwrap();
-        assert!(
-            out.status.success(),
-            "{:?}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-    let state_files: Vec<_> = fs::read_dir(scene.data().join("agent/dirs"))
-        .unwrap()
-        .flatten()
-        .filter(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.ends_with(".json") && !n.ends_with(".seen.json")
-        })
-        .collect();
-    assert_eq!(
-        state_files.len(),
-        1,
-        "Found::Here and Found::AskGit must map symlinked worktree to the same state file: {state_files:?}"
-    );
-}
 
 #[test]
 fn m05_codex_and_agy_background_pre_tool_and_failed_post_tool() {
@@ -227,47 +121,5 @@ fn m15_late_turn_end_after_session_end_does_not_resurrect_session() {
             .iter()
             .any(|a| a["kind"] == "session_ended"),
         "session_ended alarm must stay raised: {status}"
-    );
-}
-
-#[test]
-fn l10_codex_short_turn_idle_with_unlanded_work_raises_unlanded_alarm() {
-    let scene = Scene::new("l10-unlanded", &["a"]);
-    scene.config("aigit-agent.alarmAfter", "0");
-    let dir_a = scene.dir("a");
-
-    // Codex edits a file and stops without background inventory (`settled: None`).
-    let edit_path = scene.write("a", "f.txt", "codex short edit\n");
-    let post = json!({
-        "hook_event_name": "PostToolUse",
-        "session_id": "codex-1",
-        "cwd": dir_a,
-        "tool_name": "Edit",
-        "tool_input": {"file_path": edit_path},
-        "tool_response": {"ok": true}
-    });
-    assert!(
-        scene
-            .host_hook("codex", "PostToolUse", &post)
-            .status
-            .success()
-    );
-
-    let stop = json!({
-        "hook_event_name": "Stop",
-        "session_id": "codex-1",
-        "cwd": dir_a,
-        "stop_hook_active": false
-    });
-    assert!(scene.host_hook("codex", "Stop", &stop).status.success());
-
-    let st = scene.agent_status("a");
-    assert!(
-        st["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "unlanded"),
-        "long-idle workdir with unlanded changes must surface unlanded alarm: {st}"
     );
 }
