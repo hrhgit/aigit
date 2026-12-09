@@ -7,7 +7,7 @@ pub use render::render;
 
 use crate::config::{Config, alarm_elapsed};
 use crate::db::truncate_utf8;
-use crate::local::{DivergenceKind, State};
+use crate::local::{Denial, DivergenceKind, State};
 use crate::mail::{MAX_ALARM_RESULT_BYTES, MailBox, MailState, mail_alarm_kind};
 use crate::role::{self, Need, Role};
 use crate::run::Runner;
@@ -228,7 +228,7 @@ fn collect_client_requests(
                 let rid = ask.request_id(mid);
                 if st.has_want_cancel(&rid)? {
                     ("cancel_pending", String::new())
-                } else if let Some(why) = st.denial_for(mid, &ask)? {
+                } else if let Some(Denial::Rejected(why)) = st.denial_for(mid, &ask)? {
                     ("denied", why)
                 } else {
                     ("waiting", String::new())

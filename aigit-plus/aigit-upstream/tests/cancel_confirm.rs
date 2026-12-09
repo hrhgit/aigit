@@ -263,3 +263,129 @@ fn interrupted_cancel_midway_recovers_cleanly_on_next_sync() {
     w.sync(&a);
     assert_eq!(w.local_entries(&a).last().unwrap()["state"], "canceled");
 }
+
+#[test]
+fn local_cancel_relies_on_denial_not_allow_cancel_env() {
+    let w = World::new("cancel-no-env");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "no-env");
+    land(&w, &a);
+    w.sync(&a);
+    let e1 = w.local_entries(&a)[0].clone();
+    let e1_id = e1["entry"].as_i64().unwrap();
+    let v1 = e1["version"].as_str().unwrap().to_string();
+    let mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let rid = format!("up/{mid}/{e1_id}/land/{v1}");
+
+    // 1. 仅设旧环境变量 AIGIT_UPSTREAM_ALLOW_CANCEL 不再绕过 pass.lock 放行。
+    let lock_file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(a.repo.join(".git/aigit/upstream/pass.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+    let r = w
+        .cmd(common::aigit_bin(), &a.repo)
+        .env("AIGIT_UPSTREAM_ALLOW_CANCEL", &rid)
+        .args(["queue", "cancel", &e1_id.to_string(), "--json"])
+        .output()
+        .unwrap();
+    drop(lock_file);
+    let parsed: serde_json::Value = serde_json::from_slice(&r.stdout).unwrap();
+    assert_ne!(r.status.code(), Some(0), "旧环境变量不再放行取消：{parsed}");
+    assert_eq!(parsed["error"], "cancel_pending", "{parsed}");
+    assert_eq!(w.local_entries(&a)[0]["state"], "waiting");
+
+    // 2. 正常同步经 denial + 本地长连接完成取消并清理交接行。
+    w.sync(&a);
+    assert_eq!(w.local_entries(&a)[0]["state"], "canceled");
+    assert_eq!(
+        w.ok(&w.server, &["queue", "ls", "--all"])["entries"][0]["state"],
+        "canceled"
+    );
+    // 下一轮同步后 denials 已被 prune_denials 清理干净。
+    w.sync(&a);
+    let st = aigit_upstream::local::State::open_readonly(&a.repo.join(".git/aigit"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        st.denial(&rid).unwrap().is_none(),
+        "条目离开活跃队列后 prune_denials 应清理该 denial 行"
+    );
+
+    // 3. 模拟写下服务器已取消 denial 后、尚未完成本机取消时中断：
+    //    status 不报 denied、pre-land(land) 不变 rejected、pre-land(cancel) 持锁且断网也放行、
+    //    下轮同步阶段 B 不重送并把本机收尾成 canceled。
+    w.edit(&a, "f0.txt", 2, "interrupted-cancel-denial");
+    land(&w, &a);
+    let e2 = w.local_entries(&a).last().unwrap().clone();
+    let e2_id = e2["entry"].as_i64().unwrap();
+    let v2 = e2["version"].as_str().unwrap().to_string();
+    let rid2 = format!("up/{mid}/{e2_id}/land/{v2}");
+    let git_a = aigit_plugin_kit::git::Git::discover(&a.repo, false).unwrap();
+    aigit_upstream::local::State::open(&git_a.data_dir)
+        .unwrap()
+        .set_canceled_denial(&rid2)
+        .unwrap();
+
+    let st_mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert_eq!(
+        st_mid["requests"][0]["state"], "waiting",
+        "服务器已取消 denial 不应让 status 报成 denied：{st_mid}"
+    );
+    let land_in = json!({
+        "stage": "land",
+        "machine": mid,
+        "entry": e2_id,
+        "change": {"id": e2["change"]},
+        "version": v2,
+    });
+    assert!(matches!(
+        aigit_upstream::land::pre_land(&git_a, &land_in).unwrap(),
+        aigit_upstream::land::Decision::Pending { .. }
+    ));
+
+    // 持 pass.lock 且断网时 pre-land(cancel) 仍直接经 denial 放行，不碰锁不连网。
+    let good_url = w.git(&a.repo, &["config", "remote.origin.url"]);
+    w.git(
+        &a.repo,
+        &["config", "remote.origin.url", "/no/such/server.git"],
+    );
+    let lock_file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(a.repo.join(".git/aigit/upstream/pass.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+    let mut cancel_in = e2.clone();
+    cancel_in["stage"] = json!("cancel");
+    cancel_in["machine"] = json!(mid);
+    assert_eq!(
+        aigit_upstream::land::pre_land(&git_a, &cancel_in).unwrap(),
+        aigit_upstream::land::Decision::Allow,
+        "服务器已取消 denial 必须在持 pass.lock 且断网时直接放行"
+    );
+    drop(lock_file);
+    w.git(&a.repo, &["config", "remote.origin.url", &good_url]);
+
+    // 恢复网络后同步：阶段 B 不重送给服务器，且顺手把本机条目收尾成 canceled。
+    let srv_before = w.ok(&w.server, &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .unwrap()
+        .len();
+    w.sync(&a);
+    let srv_after = w.ok(&w.server, &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(
+        srv_after, srv_before,
+        "阶段 B 不得重送已记取消 denial 的请求"
+    );
+    assert_eq!(w.local_entries(&a).last().unwrap()["state"], "canceled");
+}

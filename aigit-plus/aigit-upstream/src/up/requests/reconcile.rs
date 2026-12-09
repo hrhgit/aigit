@@ -14,6 +14,7 @@ use super::outcome::{
 use super::{cancel_local_entry, deny_and_retry_local, show_on_server};
 use crate::Result;
 use crate::link::Link;
+use crate::local::Denial;
 use crate::machine::{Machine, Report};
 use crate::up::push_change_for_request;
 use aigit_plugin_kit::git::MAIN_REF;
@@ -119,15 +120,11 @@ fn cancel_orphans_and_wanted(
     for (srv_rid, srv_e) in active_list {
         let local_idx = ctx.waiting_by_rid.get(srv_rid).copied();
         let canonical_rid = local_idx.map(|i| local_queue.waiting[i].request_id(ctx.machine_id));
-        let is_wanted = wanted.contains(srv_rid)
-            || canonical_rid
-                .as_ref()
-                .is_some_and(|r| wanted.contains(r.as_str()));
+        let is_wanted = canonical_rid.as_deref().is_some_and(|r| wanted.contains(r));
         let is_orphan = !local_queue.in_line_rids.contains(srv_rid);
         if !is_wanted && !is_orphan {
             continue;
         }
-        processed_wanted.insert(srv_rid.clone());
         if let Some(ref c) = canonical_rid {
             processed_wanted.insert(c.clone());
         }
@@ -211,8 +208,7 @@ fn apply_async_cancel(
             ReqKind::Rollback => srv_e["to"].as_str().unwrap_or(""),
             ReqKind::Land => srv_e["version"].as_str().unwrap_or(""),
         });
-    let clear_both = || -> Result<()> {
-        m.state.clear_want_cancel(matched_rid)?;
+    let clear_wanted = || -> Result<()> {
         if let Some(c) = canonical_rid {
             m.state.clear_want_cancel(c)?;
         }
@@ -220,7 +216,7 @@ fn apply_async_cancel(
     };
     match res {
         CancelResult::Canceled => {
-            clear_both()?;
+            clear_wanted()?;
             if let Some(idx) = local_idx {
                 let ask = &local_queue.waiting[idx];
                 cancel_local_entry(m, ask.entry, alarm_rid)?;
@@ -241,7 +237,7 @@ fn apply_async_cancel(
                 server_entry,
                 LATE_LANDED_NOTE,
             )?;
-            clear_both()?;
+            clear_wanted()?;
             if state == "landed" {
                 ctx.need_follow_main = true;
                 if let Some(idx) = local_idx {
@@ -259,7 +255,7 @@ fn apply_async_cancel(
         } => {
             let note = format!("取消被服务器拒绝：{reason}");
             record_cancel_late(m, alarm_rid, kind, change, target, server_entry, &note)?;
-            clear_both()?;
+            clear_wanted()?;
             if let Some(idx) = local_idx {
                 ctx.handled_entries.insert(local_queue.waiting[idx].entry);
             }
@@ -286,11 +282,21 @@ fn send_missing_requests(
         if ctx.handled_entries.contains(&ask.entry) {
             continue;
         }
-        if m.state.denial_for(ctx.machine_id, ask)?.is_some() {
-            // 已有拒绝记录：不再重送（第 22 条）；若本机仍在 waiting，顺手补一次 retry 收尾。
-            let said = m.local_raw(&json!({"op": "retry", "entry": ask.entry}));
-            if said["ok"] == true && said["retried"] == true {
-                report.results += 1;
+        if let Some(denial) = m.state.denial_for(ctx.machine_id, ask)? {
+            // 已有拒绝或取消确认记录：不再重送（第 22 条）；若本机仍在 waiting，顺手补一次收尾。
+            match denial {
+                Denial::Rejected(_) => {
+                    let said = m.local_raw(&json!({"op": "retry", "entry": ask.entry}));
+                    if said["ok"] == true && said["retried"] == true {
+                        report.results += 1;
+                    }
+                }
+                Denial::Canceled => {
+                    let rid = ask.request_id(ctx.machine_id);
+                    if cancel_local_entry(m, ask.entry, &rid)? {
+                        report.results += 1;
+                    }
+                }
             }
             continue;
         }

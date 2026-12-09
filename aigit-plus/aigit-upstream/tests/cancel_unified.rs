@@ -485,3 +485,105 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     // 4. S11：误删 remote 且仍设 aigit.landHere false 时保持挂起保护，卸载后放行。
     check_missing_remote_guards(&w, &a.repo, &git_a);
 }
+
+fn run_pre_land_raw(
+    w: &World,
+    repo: &std::path::Path,
+    extra_env: &[(&str, &str)],
+    input: &Value,
+) -> (i32, Value) {
+    let mut cmd = w.cmd(std::path::Path::new(common::UPSTREAM), repo);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd
+        .args(["pre-land"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())?;
+            child.wait_with_output()
+        })
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed = if stdout.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("bad json {stdout:?}: {e}"))
+    };
+    (out.status.code().unwrap_or(-1), parsed)
+}
+
+#[test]
+fn pre_land_land_uses_input_machine_and_returns_infra_deny_when_fallback_fails() {
+    let w = World::new("preland-machine-infra");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "m-in");
+    w.ok(&a.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&a);
+    w.sync(&a);
+    let e1 = w.local_entries(&a)[0].clone();
+    let e1_id = e1["entry"].as_i64().unwrap();
+    let ver = e1["version"].as_str().unwrap().to_string();
+    let mid = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let git_a = Git::discover(&a.repo, false).unwrap();
+    State::open(&git_a.data_dir)
+        .unwrap()
+        .set_denial(&format!("up/{mid}/{e1_id}/land/{ver}"), "server denied")
+        .unwrap();
+
+    // 1. 新内核输入带 `machine`：即使 AIGIT_EXE 不可用也不起子进程，直接命中 denials 返 deny（非 infra）。
+    let with_machine = json!({
+        "stage": "land",
+        "machine": mid,
+        "entry": e1_id,
+        "change": {"id": e1["change"]},
+        "version": ver,
+    });
+    let (code, reply) = run_pre_land_raw(
+        &w,
+        &a.repo,
+        &[("AIGIT_EXE", "/no/such/aigit-binary")],
+        &with_machine,
+    );
+    assert_eq!(code, 0, "{reply}");
+    assert_eq!(reply["decision"], "deny", "{reply}");
+    assert_ne!(reply["infra"], true, "{reply}");
+    assert_eq!(reply["reason"], "server denied", "{reply}");
+
+    // 2. 旧内核输入缺 `machine` 且读取失败：`stage: "land"` 与 `stage: "cancel"` 统一答 InfraDeny。
+    let without_machine = json!({
+        "stage": "land",
+        "entry": e1_id,
+        "change": {"id": e1["change"]},
+        "version": ver,
+    });
+    let (code_fail, reply_fail) = run_pre_land_raw(
+        &w,
+        &a.repo,
+        &[("AIGIT_EXE", "/no/such/aigit-binary")],
+        &without_machine,
+    );
+    assert_eq!(code_fail, 0, "{reply_fail}");
+    assert_eq!(reply_fail["decision"], "deny", "{reply_fail}");
+    assert_eq!(
+        reply_fail["infra"], true,
+        "缺 machine 且 op:main 失败时 land 阶段必须统一答 InfraDeny：{reply_fail}"
+    );
+
+    // 3. 旧内核输入缺 `machine` 但本机 aigit 正常：compat 回退读 op:main，仍命中 denials。
+    let (code_ok, reply_ok) = run_pre_land_raw(&w, &a.repo, &[], &without_machine);
+    assert_eq!(code_ok, 0, "{reply_ok}");
+    assert_eq!(reply_ok["decision"], "deny", "{reply_ok}");
+    assert_ne!(reply_ok["infra"], true, "{reply_ok}");
+}

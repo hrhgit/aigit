@@ -19,16 +19,12 @@ use crate::link::{Link, answer};
 use crate::machine::Machine;
 use serde_json::{Value, json};
 
-/// 本机同步持 `pass.lock` 确认服务器取消后，调用本机 `op:"cancel"` 时传给
-/// `pre-land(stage="cancel")` 的放行信号（值必须精确等于当前条目的 `request_id`）。
-pub(crate) const ALLOW_CANCEL_ENV: &str = "AIGIT_UPSTREAM_ALLOW_CANCEL";
-
-/// 通过 `op:"cancel"` 取消本机仍在排队的条目，携带 `ALLOW_CANCEL_ENV` 避免重入 `pass.lock`；
-/// `pre-land(stage="cancel")` 会复核 `request_id`，若本机已原位换版绝不误杀新版。
+/// 先在 `state.db:denials` 记下服务器已取消，再经本机长连接发 `op:"cancel"`；
+/// `pre-land(stage="cancel")` 核对本机条目并命中 `denial_for` 后直接放行，
+/// 不拿 `pass.lock`、不连服务器、不另起一次 `aigit request` 进程。
 pub(crate) fn cancel_local_entry(m: &Machine, entry: i64, rid: &str) -> Result<bool> {
-    let mut run = m.run.clone();
-    run.envs.push((ALLOW_CANCEL_ENV.into(), rid.to_string()));
-    let said = run.request(&json!({"op": "cancel", "entry": entry}));
+    m.state.set_canceled_denial(rid)?;
+    let said = m.local_raw(&json!({"op": "cancel", "entry": entry}));
     let state = said["state"].as_str().unwrap_or("");
     Ok(said["ok"] == true || matches!(state, "canceled" | "landed" | "rejected" | "noop"))
 }

@@ -13,11 +13,10 @@
 use crate::Result;
 use crate::config::Config;
 use crate::link::Link;
-use crate::local::State;
+use crate::local::{Denial, State};
 use crate::machine::{Machine, try_acquire_pass_lock};
 use crate::pipe::PipeLink;
 use crate::run::Runner;
-use crate::up::ALLOW_CANCEL_ENV;
 use crate::up::id::LocalAsk;
 use crate::up::outcome::{CancelResult, cancel_ask_on_server, cancel_hook_decision};
 use aigit_plugin_kit::aigit::pre_land_answer;
@@ -141,21 +140,45 @@ fn read_local_in_hook(git: &Git, req: Value) -> Value {
     run.request(&req)
 }
 
-/// 只读检查交接表里的拒绝原因或 `want_cancel`（本机号现取，支持新旧两种请求号）。
-fn lookup_readonly_notes(git: &Git, ask: &LocalAsk) -> Result<(Option<String>, bool)> {
+/// 优先从内核传入的 `pre-land` 输入读取中心机器号；旧内核未传时走 `compat` 回退读 `op:"main"`。
+fn machine_id_from_input(git: &Git, input: &Value) -> std::result::Result<String, String> {
+    if let Some(mid) = input["machine"].as_str().filter(|s| !s.is_empty()) {
+        return Ok(mid.to_string());
+    }
+    crate::compat::read_machine_id_in_hook(git)
+}
+
+enum ReadonlyNotes {
+    Notes {
+        denial: Option<Denial>,
+        want_cancel: bool,
+    },
+    InfraDeny(String),
+}
+
+/// 只读检查交接表里的拒绝/取消记录或 `want_cancel`（机器号直接取自输入，旧内核回退读 `op:"main"`）。
+fn lookup_readonly_notes(git: &Git, input: &Value, ask: &LocalAsk) -> Result<ReadonlyNotes> {
+    let mid = match machine_id_from_input(git, input) {
+        Ok(mid) => mid,
+        Err(msg) => {
+            return Ok(ReadonlyNotes::InfraDeny(format!(
+                "拿不到本机机器号，无法检查交接记录：{msg}"
+            )));
+        }
+    };
     let Some(st) = State::open_readonly(&git.data_dir)? else {
-        return Ok((None, false));
+        return Ok(ReadonlyNotes::Notes {
+            denial: None,
+            want_cancel: false,
+        });
     };
-    let local_main = read_local_in_hook(git, json!({"op": "main"}));
-    let Some(mid) = local_main["machine"].as_str().filter(|s| !s.is_empty()) else {
-        return Ok((None, false));
-    };
-    let denial = st.denial_for(mid, ask)?;
-    let rid = ask.request_id(mid);
-    let legacy = ask.legacy_request_id(mid);
-    let want_cancel =
-        st.has_want_cancel(&rid)? || (legacy != rid && st.has_want_cancel(&legacy)?);
-    Ok((denial, want_cancel))
+    let denial = st.denial_for(&mid, ask)?;
+    let rid = ask.request_id(&mid);
+    let want_cancel = st.has_want_cancel(&rid)?;
+    Ok(ReadonlyNotes::Notes {
+        denial,
+        want_cancel,
+    })
 }
 
 /// `remote` 为空时的统一判定：仍由客户端拦住本机落地（如误删 `remote` 未卸载）时保留挂起保护，
@@ -163,18 +186,30 @@ fn lookup_readonly_notes(git: &Git, ask: &LocalAsk) -> Result<(Option<String>, b
 fn decision_without_remote(
     git: &Git,
     config: &Config,
+    input: &Value,
     ask: &LocalAsk,
     is_cancel: bool,
 ) -> Result<Decision> {
-    let (denial, want_cancel) = lookup_readonly_notes(git, ask)?;
-    if let Some(reason) = denial {
-        return Ok(if is_cancel {
-            Decision::Allow
-        } else {
-            Decision::Deny(reason)
-        });
+    let (denial, want_cancel) = match lookup_readonly_notes(git, input, ask)? {
+        ReadonlyNotes::Notes {
+            denial,
+            want_cancel,
+        } => (denial, want_cancel),
+        ReadonlyNotes::InfraDeny(why) => return Ok(Decision::InfraDeny(why)),
+    };
+    match denial {
+        Some(Denial::Rejected(reason)) => {
+            return Ok(if is_cancel {
+                Decision::Allow
+            } else {
+                Decision::Deny(reason)
+            });
+        }
+        Some(Denial::Canceled) if is_cancel => return Ok(Decision::Allow),
+        _ => {}
     }
-    let blocked = config.role.lands_here_disabled || want_cancel;
+    let blocked =
+        config.role.lands_here_disabled || want_cancel || matches!(denial, Some(Denial::Canceled));
     if !blocked {
         return Ok(Decision::Allow);
     }
@@ -198,16 +233,21 @@ fn pre_land_land(git: &Git, config: &Config, input: &Value) -> Result<Decision> 
         Err(e) => return Err(e),
     };
     let Some(remote) = config.remote.as_deref() else {
-        return decision_without_remote(git, config, &ask, false);
+        return decision_without_remote(git, config, input, &ask, false);
     };
-    let (denial, want_cancel) = lookup_readonly_notes(git, &ask)?;
-    if let Some(reason) = denial {
-        return Ok(Decision::Deny(reason));
+    let (denial, want_cancel) = match lookup_readonly_notes(git, input, &ask)? {
+        ReadonlyNotes::Notes {
+            denial,
+            want_cancel,
+        } => (denial, want_cancel),
+        ReadonlyNotes::InfraDeny(why) => return Ok(Decision::InfraDeny(why)),
+    };
+    match denial {
+        Some(Denial::Rejected(reason)) => Ok(Decision::Deny(reason)),
+        Some(Denial::Canceled) => Ok(Decision::pending_auto_hold(cancel_waiting_reason(remote))),
+        None if want_cancel => Ok(Decision::pending_auto_hold(cancel_waiting_reason(remote))),
+        None => Ok(Decision::pending_auto_hold(waiting_reason(remote))),
     }
-    if want_cancel {
-        return Ok(Decision::pending_auto_hold(cancel_waiting_reason(remote)));
-    }
-    Ok(Decision::pending_auto_hold(waiting_reason(remote)))
 }
 
 enum LocalVerify {
@@ -220,7 +260,7 @@ enum LocalVerify {
 
 /// 在钩子内向本机中心核对 `entry` 与本机 `machine_id`：
 /// 调不起 `aigit` 或非 `not_found` 错误返 [`Decision::InfraDeny`]，已被原位换版返 `Deny`。
-fn verify_local_cancel_target(git: &Git, ask: &LocalAsk) -> LocalVerify {
+fn verify_local_cancel_target(git: &Git, input: &Value, ask: &LocalAsk) -> LocalVerify {
     let local_entry = read_local_in_hook(git, json!({"op": "entry", "entry": ask.entry}));
     if local_entry["ok"] != true {
         if local_entry["error"] == "not_found" {
@@ -234,19 +274,13 @@ fn verify_local_cancel_target(git: &Git, ask: &LocalAsk) -> LocalVerify {
             "查不到本机排队记录，无法确认取消：{msg}"
         )));
     }
-    let local_main = read_local_in_hook(git, json!({"op": "main"}));
-    let Some(machine_id) = local_main["machine"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-    else {
-        let msg = local_main["message"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("拿不到本机机器号");
-        return LocalVerify::Early(Decision::InfraDeny(format!(
-            "拿不到本机机器号，无法确认取消：{msg}"
-        )));
+    let machine_id = match machine_id_from_input(git, input) {
+        Ok(mid) => mid,
+        Err(msg) => {
+            return LocalVerify::Early(Decision::InfraDeny(format!(
+                "拿不到本机机器号，无法确认取消：{msg}"
+            )));
+        }
     };
     let live_ask = match LocalAsk::from_json(&local_entry) {
         Ok(a) => a,
@@ -272,13 +306,13 @@ fn pre_land_cancel(
 ) -> Result<Decision> {
     let ask = LocalAsk::from_json(input)?;
     if config.remote.is_none() {
-        return match decision_without_remote(git, config, &ask, true) {
+        return match decision_without_remote(git, config, input, &ask, true) {
             Ok(dec) => Ok(dec),
             Err(e) => Ok(Decision::InfraDeny(e.message)),
         };
     }
 
-    let (machine_id, input_rid) = match verify_local_cancel_target(git, &ask) {
+    let (machine_id, input_rid) = match verify_local_cancel_target(git, input, &ask) {
         LocalVerify::Ready {
             machine_id,
             input_rid,
@@ -286,18 +320,18 @@ fn pre_land_cancel(
         LocalVerify::Early(dec) => return Ok(dec),
     };
 
-    // 本机同步已在持有 pass.lock 时确认服务器取消，精准核对 request_id 后直接放行。
-    if std::env::var(ALLOW_CANCEL_ENV).ok().as_deref() == Some(input_rid.as_str()) {
-        return Ok(Decision::Allow);
+    // 已有服务器拒绝或服务器已取消记录时直接放行，不碰 `pass.lock`、不连服务器。
+    match State::open_readonly(&git.data_dir) {
+        Ok(Some(ro)) if ro.denial_for(&machine_id, &ask)?.is_some() => {
+            return Ok(Decision::Allow);
+        }
+        Ok(_) => {}
+        Err(e) => return Ok(Decision::InfraDeny(e.message)),
     }
-
     let state = match State::open(&git.data_dir) {
         Ok(s) => s,
         Err(e) => return Ok(Decision::InfraDeny(e.message)),
     };
-    if state.denial_for(&machine_id, &ask)?.is_some() {
-        return Ok(Decision::Allow);
-    }
     // 非阻塞尝试拿 pass.lock；同步正在持锁时记 want_cancel 立刻答 pending 防死锁。
     let _lock = match try_acquire_pass_lock(&git.data_dir) {
         Ok(Some(lock)) => lock,

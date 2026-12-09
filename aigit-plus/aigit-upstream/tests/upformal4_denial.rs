@@ -1,8 +1,7 @@
 //! 回归 Lean `upformal4` 第 22 条（`older_resent_lands_denied`）：
 //! - 请求因比服务器在排版本旧（`older`/`replaced`）而记入 `denials` 后，即便更新版本被退回，
 //!   阶段 B 也不再重送它，服务器不会落地它；
-//! - `State::denial_for` 是唯一判定入口，阶段 B、`pre-land(land)`、取消与 `status` 共用，
-//!   同时识别旧格式请求号；
+//! - `State::denial_for` 是唯一判定入口，阶段 B、`pre-land(land)`、取消与 `status` 共用；
 //! - `state.db` 丢失时 `denials` 一并丢失，`pre-land` 不再拒、阶段 B 正常重送，两边一致。
 
 mod common;
@@ -124,10 +123,10 @@ fn counterexample_22_older_denial_is_not_resent_after_newer_version_rejected() {
 }
 
 #[test]
-fn counterexample_22_unified_denial_handles_legacy_rid_and_state_db_loss() {
+fn counterexample_22_unified_denial_and_state_db_loss() {
     let w = World::new("upformal4-22-unified");
     let a = w.machine("alpha");
-    let v1 = w.edit(&a, "f0.txt", 1, "legacy-denial-v1")["published"]
+    let v1 = w.edit(&a, "f0.txt", 1, "unified-denial-v1")["published"]
         .as_str()
         .unwrap()
         .to_string();
@@ -143,22 +142,31 @@ fn counterexample_22_unified_denial_handles_legacy_rid_and_state_db_loss() {
         .to_string();
     let git_a = Git::discover(&a.repo, false).unwrap();
 
-    // 以旧格式请求号 `up/<mid>/<entry>/<ver>` 写入 denials。
+    // 以现行请求号写入 denials；旧格式请求号从未写入过本机表，不再匹配。
+    let rid = format!("up/{mid}/{e1_id}/land/{v1}");
     let legacy_rid = format!("up/{mid}/{e1_id}/{v1}");
     let st = aigit_upstream::local::State::open(&git_a.data_dir).unwrap();
-    st.set_denial(&legacy_rid, "旧格式记录：版本太旧").unwrap();
+    st.set_denial(&legacy_rid, "死旧号").unwrap();
+    let ask = aigit_upstream::up::LocalAsk::from_json(&e1).unwrap();
+    assert!(
+        st.denial_for(&mid, &ask).unwrap().is_none(),
+        "本机 denials 不应再匹配从未写入过的旧格式请求号"
+    );
+    st.clear_denial(&legacy_rid).unwrap();
+    st.set_denial(&rid, "版本太旧").unwrap();
     drop(st);
 
     // 1. status 认出 denied。
     let status_out = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert_eq!(
         status_out["requests"][0]["state"], "denied",
-        "status 应经统一函数认出旧格式 denials：{status_out}"
+        "status 应经统一函数认出 denials：{status_out}"
     );
 
     // 2. pre-land(stage="land") 认出 Deny。
     let land_in = json!({
         "stage": "land",
+        "machine": mid,
         "entry": e1_id,
         "change": {"id": e1["change"]},
         "version": v1,
@@ -184,10 +192,10 @@ fn counterexample_22_unified_denial_handles_legacy_rid_and_state_db_loss() {
     assert_eq!(
         w.ok(&w.server, &["queue", "ls", "--all"])["entries"],
         json!([]),
-        "阶段 B 应经统一函数认出旧格式 denials 不重送"
+        "阶段 B 应经统一函数认出 denials 不重送"
     );
 
-    // 4. pre-land(stage="cancel") 即使断网也直接认出旧格式 denials 放行。
+    // 4. pre-land(stage="cancel") 即使断网也直接认出 denials 放行。
     let good_url = w.git(&a.repo, &["config", "remote.origin.url"]);
     w.git(
         &a.repo,
@@ -195,10 +203,11 @@ fn counterexample_22_unified_denial_handles_legacy_rid_and_state_db_loss() {
     );
     let mut cancel_in = e1.clone();
     cancel_in["stage"] = json!("cancel");
+    cancel_in["machine"] = json!(mid);
     assert_eq!(
         aigit_upstream::land::pre_land(&git_a, &cancel_in).unwrap(),
         aigit_upstream::land::Decision::Allow,
-        "pre_land_cancel 应经统一函数认出旧格式 denials 直接放行"
+        "pre_land_cancel 应经统一函数认出 denials 直接放行"
     );
     w.git(&a.repo, &["config", "remote.origin.url", &good_url]);
 

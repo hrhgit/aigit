@@ -39,12 +39,21 @@ impl DivergenceKind {
     }
 }
 
+/// `state.db:denials` 记录的拒绝种类。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Denial {
+    /// 服务器因内容原因拒绝（冲突、hook 拒绝、版本过旧、已退回等）；本机应经 `retry` 结成 `rejected`。
+    Rejected(String),
+    /// 服务器已确认取消或撤回，不再要这个请求；本机应经 `cancel` 结成 `canceled`。
+    Canceled,
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 -- 断网或抢锁失败时暂存的取消意图（按确定请求号记）；联网对账完成后删除。
 CREATE TABLE IF NOT EXISTS want_cancel(request_id TEXT PRIMARY KEY);
--- 本轮对账从服务器收到的拒绝原因，供本机重问 pre-land(stage=land) 读取；条目离开活跃队列后清理。
-CREATE TABLE IF NOT EXISTS denials(request_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
+-- 本轮对账从服务器收到的拒绝或取消确认，供本机重问 pre-land 读取；条目离开活跃队列后清理。
+CREATE TABLE IF NOT EXISTS denials(request_id TEXT PRIMARY KEY, reason TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'rejected');
 -- 待报给服务器的信箱状态：发 mail_take 前落盘的口令（new）、正在跑的口令（taken）或尚未确认收到的结果，服务器确认收到即删。
 CREATE TABLE IF NOT EXISTS mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
     state TEXT NOT NULL, claim TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
@@ -57,17 +66,20 @@ CREATE TABLE IF NOT EXISTS alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, sin
 pub struct State {
     pub db: Connection,
     pub(super) mail_compat: LocalMailReadCompat,
+    denials_has_kind: bool,
 }
 
 impl State {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
         crate::compat::migrate_state_mail_table(&db)?;
+        crate::compat::migrate_state_denials_table(&db)?;
         crate::compat::drop_legacy_state_tables(&db)?;
         crate::compat::migrate_state_alarms(&db)?;
         Ok(Self {
             db,
             mail_compat: LocalMailReadCompat::CURRENT,
+            denials_has_kind: true,
         })
     }
 
@@ -77,7 +89,12 @@ impl State {
             return Ok(None);
         };
         let mail_compat = LocalMailReadCompat::probe(&db);
-        Ok(Some(Self { db, mail_compat }))
+        let denials_has_kind = crate::compat::denials_has_kind(&db);
+        Ok(Some(Self {
+            db,
+            mail_compat,
+            denials_has_kind,
+        }))
     }
 
     /// 写事务一律用 `BEGIN IMMEDIATE`。
@@ -151,48 +168,70 @@ impl State {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// 记下服务器对某条排队请求的拒绝原因，供本机重问 `pre-land(stage="land")` 读取。
+    /// 记下服务器对某条排队请求的内容拒绝原因，供本机重问 `pre-land(stage="land")` 读取。
     pub fn set_denial(&self, request_id: &str, reason: &str) -> Result<()> {
         let tx = self.write_tx()?;
         tx.execute(
-            "INSERT INTO denials(request_id, reason) VALUES(?1, ?2)
-             ON CONFLICT(request_id) DO UPDATE SET reason=excluded.reason",
+            "INSERT INTO denials(request_id, reason, kind) VALUES(?1, ?2, 'rejected')
+             ON CONFLICT(request_id) DO UPDATE SET reason=excluded.reason, kind='rejected'",
             params![request_id, reason],
         )?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn denial(&self, request_id: &str) -> Result<Option<String>> {
+    /// 记下服务器已确认取消/撤回该请求，供本机 `pre-land(stage="cancel")` 放行并阻止阶段 B 重送。
+    pub fn set_canceled_denial(&self, request_id: &str) -> Result<()> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "INSERT INTO denials(request_id, reason, kind) VALUES(?1, '', 'canceled')
+             ON CONFLICT(request_id) DO UPDATE SET reason='', kind='canceled'",
+            [request_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn denial(&self, request_id: &str) -> Result<Option<Denial>> {
         if !has_table(&self.db, "denials")? {
             return Ok(None);
         }
-        Ok(self
+        if self.denials_has_kind {
+            let row: Option<(String, String)> = self
+                .db
+                .query_row(
+                    "SELECT kind, reason FROM denials WHERE request_id=?1",
+                    [request_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            return Ok(row.map(|(kind, reason)| {
+                if kind == "canceled" {
+                    Denial::Canceled
+                } else {
+                    Denial::Rejected(reason)
+                }
+            }));
+        }
+        let reason: Option<String> = self
             .db
             .query_row(
                 "SELECT reason FROM denials WHERE request_id=?1",
                 [request_id],
                 |r| r.get(0),
             )
-            .optional()?)
+            .optional()?;
+        Ok(reason.map(Denial::Rejected))
     }
 
-    /// 唯一判定“这个本机排队请求被拒了没有”的函数（同时查现行与 `compat` 旧格式请求号）：
+    /// 唯一判定“这个本机排队请求是否已被服务器拒收或取消”的函数：
     /// 阶段 B、`pre-land(land)`、取消（`pre_land_cancel`）与 `status` 共用。
     pub fn denial_for(
         &self,
         machine_id: &str,
         ask: &crate::up::LocalAsk,
-    ) -> Result<Option<String>> {
-        let rid = ask.request_id(machine_id);
-        if let Some(why) = self.denial(&rid)? {
-            return Ok(Some(why));
-        }
-        let legacy = ask.legacy_request_id(machine_id);
-        if legacy != rid {
-            return self.denial(&legacy);
-        }
-        Ok(None)
+    ) -> Result<Option<Denial>> {
+        self.denial(&ask.request_id(machine_id))
     }
 
     pub fn clear_denial(&self, request_id: &str) -> Result<()> {
