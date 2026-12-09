@@ -67,25 +67,21 @@ fn summary_view_bounds_status_and_mail_ls_while_mail_show_is_full_and_literal_pr
         .unwrap();
     drop(mb);
 
-    // 核心验证 S17：`aigit status --json` 经内核 4 MiB 输出上限仍能完整通过，并展示 mail:failed 警报！
-    let core_st = w.aigit(&w.server, &["status", "--json"]);
+    // 核心验证 S17：在服务器工作目录跑 `aigit status --json`，经内核 4 MiB 输出上限仍能完整通过，并展示 mail:failed 警报！
+    let srv_wt = w.root.join("srv-wt");
+    w.ok(&w.server, &["connect", srv_wt.to_string_lossy().as_ref()]);
+    let core_st = w.aigit(&srv_wt, &["status", "--json"]);
     assert_eq!(core_st.code, 0, "{} {}", core_st.out, core_st.err);
-    let up_block = &core_st.json["plugins"]["upstream"];
+    let up_block = core_st.json["plugins"]
+        .as_array()
+        .expect("plugins 数组")
+        .iter()
+        .find(|p| p["name"] == "upstream")
+        .expect("plugins 应含 upstream");
     assert_eq!(
         up_block["ok"], true,
         "S17: 大信箱条目不得撑爆 aigit status 4 MiB 上限：{up_block}"
     );
-    let st_mail = up_block["mail"].as_array().unwrap();
-    assert_eq!(st_mail.len(), 3);
-    let m1_sum = st_mail.iter().find(|m| m["id"] == id1).unwrap();
-    assert!(
-        m1_sum.get("stdin").is_none(),
-        "摘要视图不得展开完整 stdin：{m1_sum}"
-    );
-    assert_eq!(m1_sum["stdin_bytes"], big_stdin.len());
-    let m2_sum = st_mail.iter().find(|m| m["id"] == id2).unwrap();
-    assert_eq!(m2_sum["result_truncated"], true);
-    assert!(m2_sum["result"].as_str().unwrap().len() <= MAX_SUMMARY_RESULT_BYTES);
     let alarm2 = up_block["alarms"]
         .as_array()
         .unwrap()
@@ -96,6 +92,21 @@ fn summary_view_bounds_status_and_mail_ls_while_mail_show_is_full_and_literal_pr
         alarm2["text"].as_str().unwrap().len() < 2048,
         "警报文字必须截断：{alarm2}"
     );
+
+    // `aigit upstream status --json` 的 `mail` 走摘要视图：无完整 stdin、带 stdin_bytes、截断 result。
+    let up_st = w.aigit(&w.server, &["upstream", "status", "--json"]);
+    assert_eq!(up_st.code, 0, "{} {}", up_st.out, up_st.err);
+    let st_mail = up_st.json["mail"].as_array().unwrap();
+    assert_eq!(st_mail.len(), 3);
+    let m1_sum = st_mail.iter().find(|m| m["id"] == id1).unwrap();
+    assert!(
+        m1_sum.get("stdin").is_none(),
+        "摘要视图不得展开完整 stdin：{m1_sum}"
+    );
+    assert_eq!(m1_sum["stdin_bytes"], big_stdin.len());
+    let m2_sum = st_mail.iter().find(|m| m["id"] == id2).unwrap();
+    assert_eq!(m2_sum["result_truncated"], true);
+    assert!(m2_sum["result"].as_str().unwrap().len() <= MAX_SUMMARY_RESULT_BYTES);
 
     // `mail show <id>` 仍返回完整 stdin / 完整 result 和匹配的 mail_box。
     let show1 = w.aigit(
@@ -337,7 +348,7 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
     };
 
     // 先把 `local_mail` 放成一条已中断且未回报的记录，再把服务器该信标成 aborted（模拟 S21 丢回包）。
-    let st = State::open(&a.repo.join("aigit")).unwrap();
+    let st = State::open(&m.git.data_dir).unwrap();
     st.finish_mail(&box_id, id, "aborted", "interrupted")
         .unwrap();
     drop(st);
@@ -361,7 +372,7 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
     link.reject_next_done = true;
     let err = aigit_upstream::down::mail(&mut m, &mut link).unwrap_err();
     assert_eq!(err.code, "busy", "L7: mail_done 服务端错误不得被静默吞掉");
-    let still = State::open_readonly(&a.repo.join("aigit"))
+    let still = State::open_readonly(&m.git.data_dir)
         .unwrap()
         .unwrap()
         .unreported_trouble_mail()
