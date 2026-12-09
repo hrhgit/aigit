@@ -55,6 +55,27 @@ fn need_seen_for_after_tool(
                 >= Config::load_for(&call.place).idle_steps)
 }
 
+fn collect_reads(call: &Call, tool: &Tool) -> (Vec<String>, Vec<(String, usize, usize)>) {
+    if tool.ok != Some(true) {
+        return (Vec::new(), Vec::new());
+    }
+    let reads = tool
+        .reads
+        .iter()
+        .filter_map(|p| call.place.relative(p))
+        .collect();
+    let ranges = tool
+        .read_ranges
+        .iter()
+        .filter_map(|r| {
+            call.place
+                .relative(&r.path)
+                .map(|rel| (rel, r.start, r.end))
+        })
+        .collect();
+    (reads, ranges)
+}
+
 /// After a tool: update holds before any landing `enqueue` (M-02), record the
 /// version, lazily load `.seen.json` only when needed (M-24), evaluate explicit
 /// landing boundaries, record HEAD for this agent, and deliver words.
@@ -80,22 +101,7 @@ pub(super) fn after_tool(
         call_seq,
     );
 
-    let reads: Vec<String> = tool
-        .reads
-        .iter()
-        .filter(|_| tool.ok == Some(true))
-        .filter_map(|p| call.place.relative(p))
-        .collect();
-    let read_ranges: Vec<(String, usize, usize)> = tool
-        .read_ranges
-        .iter()
-        .filter(|_| tool.ok == Some(true))
-        .filter_map(|r| {
-            call.place
-                .relative(&r.path)
-                .map(|rel| (rel, r.start, r.end))
-        })
-        .collect();
+    let (reads, read_ranges) = collect_reads(call, tool);
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
     if need_seen_for_after_tool(call, &locked.state, &reads, &read_ranges, &step) {
         locked.ensure_seen_loaded()?;

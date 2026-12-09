@@ -61,32 +61,79 @@ pub fn caught_up_spots(
     if main_files.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let (from, to, left_out) = match before {
-        BeforeRef::None => (start.to_string(), base.to_string(), Vec::new()),
+    let Some((from, to, left_out)) = diff_endpoints(place, start, before, base)? else {
+        return Ok(BTreeMap::new());
+    };
+    let dirs = place.repo_dirs();
+    let path_refs: Vec<&str> = main_files.iter().map(String::as_str).collect();
+    let entries = kit_git::diff_raw_hunks_at(&dirs, &from, &to, &path_refs)
+        .map_err(|e| format!("算不出主干带来了什么：{}", e.message))?;
+
+    let (mut found, in_place, md_oids) = collect_diff_entries(entries, &left_out);
+    let md_blobs = fetch_md_blobs(&dirs, &md_oids)?;
+    for (path, hunks, md_oid) in in_place {
+        let per_hunk_headings = md_oid
+            .as_deref()
+            .and_then(|oid| md_blobs.get(oid))
+            .map(|text| hunk_headings(text, &hunks));
+        let file_hunks: Vec<FileHunk> = hunks
+            .iter()
+            .enumerate()
+            .map(|(i, h)| FileHunk {
+                start: h.start,
+                len: h.len,
+                removed: h.removed,
+                heading: per_hunk_headings
+                    .as_ref()
+                    .and_then(|hs| hs.get(i).cloned())
+                    .flatten(),
+            })
+            .collect();
+        let text = where_text_for_file_hunks(&file_hunks);
+        found.insert(
+            path,
+            FileSpot {
+                text,
+                hunks: file_hunks,
+            },
+        );
+    }
+    Ok(found)
+}
+
+fn diff_endpoints(
+    place: &Place,
+    start: &str,
+    before: BeforeRef<'_>,
+    base: &str,
+) -> Result<Option<(String, String, Vec<String>)>, String> {
+    match before {
+        BeforeRef::None => Ok(Some((start.to_string(), base.to_string(), Vec::new()))),
         BeforeRef::Direct { before } => {
             let (tree, conflicted) = merged(place, start, before, base)?;
-            (before.to_string(), tree, conflicted)
+            Ok(Some((before.to_string(), tree, conflicted)))
         }
         BeforeRef::Rebased { v_base, before } => {
             let (from_tree, mut left_from) = merged(place, v_base, before, start)?;
             let (to_tree, left_to) = merged(place, v_base, before, base)?;
             left_from.extend(left_to);
             if from_tree == to_tree && left_from.is_empty() {
-                return Ok(BTreeMap::new());
+                return Ok(None);
             }
-            (from_tree, to_tree, left_from)
+            Ok(Some((from_tree, to_tree, left_from)))
         }
-    };
+    }
+}
 
-    let dirs = place.repo_dirs();
-    let path_refs: Vec<&str> = main_files.iter().map(String::as_str).collect();
-    let entries = kit_git::diff_raw_hunks_at(&dirs, &from, &to, &path_refs)
-        .map_err(|e| format!("算不出主干带来了什么：{}", e.message))?;
+type InPlaceEntry = (String, Vec<Hunk>, Option<String>);
 
+fn collect_diff_entries(
+    entries: Vec<kit_git::DiffEntry>,
+    left_out: &[String],
+) -> (BTreeMap<String, FileSpot>, Vec<InPlaceEntry>, Vec<String>) {
     let mut found = BTreeMap::new();
-    let mut in_place: Vec<(String, Vec<Hunk>, Option<String>)> = Vec::new();
-    let mut md_oids: Vec<String> = Vec::new();
-
+    let mut in_place = Vec::new();
+    let mut md_oids = Vec::new();
     for entry in entries {
         if entry.path.is_empty() || left_out.iter().any(|c| c == &entry.path) {
             continue;
@@ -134,36 +181,7 @@ pub fn caught_up_spots(
             }
         }
     }
-
-    let md_blobs = fetch_md_blobs(&dirs, &md_oids)?;
-    for (path, hunks, md_oid) in in_place {
-        let per_hunk_headings = md_oid
-            .as_deref()
-            .and_then(|oid| md_blobs.get(oid))
-            .map(|text| hunk_headings(text, &hunks));
-        let file_hunks: Vec<FileHunk> = hunks
-            .iter()
-            .enumerate()
-            .map(|(i, h)| FileHunk {
-                start: h.start,
-                len: h.len,
-                removed: h.removed,
-                heading: per_hunk_headings
-                    .as_ref()
-                    .and_then(|hs| hs.get(i).cloned())
-                    .flatten(),
-            })
-            .collect();
-        let text = where_text_for_file_hunks(&file_hunks);
-        found.insert(
-            path,
-            FileSpot {
-                text,
-                hunks: file_hunks,
-            },
-        );
-    }
-    Ok(found)
+    (found, in_place, md_oids)
 }
 
 fn fetch_md_blobs(
@@ -433,5 +451,40 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("算不出主干带来了什么"), "{err}");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn subtract_read_range_removes_covered_shrinks_overlap_and_drops_heading() {
+        let mut hunks = vec![
+            FileHunk {
+                start: 3,
+                len: 2,
+                removed: 1,
+                heading: Some("A".into()),
+            },
+            FileHunk {
+                start: 10,
+                len: 6,
+                removed: 0,
+                heading: Some("B".into()),
+            },
+            FileHunk {
+                start: 20,
+                len: 0,
+                removed: 3,
+                heading: Some("C".into()),
+            },
+        ];
+        assert!(!subtract_read_range(&mut hunks, 6, 9));
+        assert!(subtract_read_range(&mut hunks, 1, 12));
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].start, 13);
+        assert_eq!(hunks[0].len, 3);
+        assert_eq!(
+            where_text_for_file_hunks(&hunks),
+            "第 13–15 行、第 20 行后删了 3 行，在「B」「C」下"
+        );
+        assert!(subtract_read_range(&mut hunks, 13, 25));
+        assert!(hunks.is_empty());
     }
 }

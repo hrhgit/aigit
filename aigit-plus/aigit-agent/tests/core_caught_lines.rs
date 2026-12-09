@@ -144,6 +144,33 @@ fn first_read_after_catch_up_does_not_warn_on_edit() {
     );
 }
 
+fn agy_hook(scene: &Scene, name: &str, payload: serde_json::Value) -> String {
+    let out = scene.host_hook("agy", name, &payload);
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn agy_post(
+    scene: &Scene,
+    b_dir: &std::path::Path,
+    id: &str,
+    tool: &str,
+    args: serde_json::Value,
+    result: &str,
+) {
+    agy_hook(
+        scene,
+        "PostToolUse",
+        serde_json::json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": "cb",
+            "cwd": b_dir,
+            "toolCall": {"id": id, "name": tool, "args": args},
+            "result": result
+        }),
+    );
+}
+
 #[test]
 fn partial_read_excludes_read_lines_and_keeps_only_unread_hunks() {
     let scene = Scene::new("lines-partial-hunks", &["a", "b"]);
@@ -155,26 +182,19 @@ fn partial_read_excludes_read_lines_and_keeps_only_unread_hunks() {
     wait_caught_up(&scene, "b", "f.txt", &orig);
     wait_caught_up(&scene, "b", "g.txt", &orig);
 
-    // b reads both files whole before main's next changes arrive.
-    let agy_hook = |name: &str, payload: serde_json::Value| {
-        let out = scene.host_hook("agy", name, &payload);
-        assert!(out.status.success(), "{out:?}");
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    };
     agy_hook(
+        &scene,
         "SessionStart",
         serde_json::json!({"hookEventName": "SessionStart", "conversationId": "cb", "cwd": b_dir}),
     );
     for file in ["f.txt", "g.txt"] {
-        agy_hook(
-            "PostToolUse",
-            serde_json::json!({
-                "hookEventName": "PostToolUse",
-                "conversationId": "cb",
-                "cwd": b_dir,
-                "toolCall": {"id": format!("r-{file}"), "name": "read_file", "args": {"Path": b_dir.join(file)}},
-                "result": "Showing lines 1-20 of 20\n"
-            }),
+        agy_post(
+            &scene,
+            &b_dir,
+            &format!("r-{file}"),
+            "read_file",
+            serde_json::json!({"Path": b_dir.join(file)}),
+            "Showing lines 1-20 of 20\n",
         );
     }
 
@@ -190,49 +210,35 @@ fn partial_read_excludes_read_lines_and_keeps_only_unread_hunks() {
     wait_caught_up(&scene, "b", "g.txt", &g_new);
 
     // Partial read of g.txt lines 1-15 covers line 10 -> clears g.txt completely.
-    agy_hook(
-        "PostToolUse",
-        serde_json::json!({
-            "hookEventName": "PostToolUse",
-            "conversationId": "cb",
-            "cwd": b_dir,
-            "toolCall": {
-                "id": "rp-g",
-                "name": "read_file",
-                "args": {"Path": b_dir.join("g.txt"), "StartLine": 1, "EndLine": 15}
-            },
-            "result": "Showing lines 1-15 of 20\n"
-        }),
+    agy_post(
+        &scene,
+        &b_dir,
+        "rp-g",
+        "read_file",
+        serde_json::json!({"Path": b_dir.join("g.txt"), "StartLine": 1, "EndLine": 15}),
+        "Showing lines 1-15 of 20\n",
     );
     // Partial read of f.txt lines 1-5 covers line 2, leaves line 18 unread.
-    agy_hook(
-        "PostToolUse",
-        serde_json::json!({
-            "hookEventName": "PostToolUse",
-            "conversationId": "cb",
-            "cwd": b_dir,
-            "toolCall": {
-                "id": "rp-f",
-                "name": "read_file",
-                "args": {"Path": b_dir.join("f.txt"), "StartLine": 1, "EndLine": 5}
-            },
-            "result": "Showing lines 1-5 of 20\n"
-        }),
+    agy_post(
+        &scene,
+        &b_dir,
+        "rp-f",
+        "read_file",
+        serde_json::json!({"Path": b_dir.join("f.txt"), "StartLine": 1, "EndLine": 5}),
+        "Showing lines 1-5 of 20\n",
     );
 
-    // Editing g.txt produces no caught-up warning.
     scene.write("b", "g.txt", &format!("{g_new}b-edit\n"));
-    agy_hook(
-        "PostToolUse",
-        serde_json::json!({
-            "hookEventName": "PostToolUse",
-            "conversationId": "cb",
-            "cwd": b_dir,
-            "toolCall": {"id": "eg", "name": "edit_file", "args": {"Path": b_dir.join("g.txt")}},
-            "result": "Edited"
-        }),
+    agy_post(
+        &scene,
+        &b_dir,
+        "eg",
+        "edit_file",
+        serde_json::json!({"Path": b_dir.join("g.txt")}),
+        "Edited",
     );
     let pre_g = agy_hook(
+        &scene,
         "PreInvocation",
         serde_json::json!({"hookEventName": "PreInvocation", "conversationId": "cb", "cwd": b_dir}),
     );
@@ -241,19 +247,17 @@ fn partial_read_excludes_read_lines_and_keeps_only_unread_hunks() {
         "partial read covering changed line 10 must clear g.txt: {pre_g}"
     );
 
-    // Editing f.txt warns ONLY about unread line 18 (not already-read line 2).
     scene.write("b", "f.txt", &format!("{f_new}b-edit\n"));
-    agy_hook(
-        "PostToolUse",
-        serde_json::json!({
-            "hookEventName": "PostToolUse",
-            "conversationId": "cb",
-            "cwd": b_dir,
-            "toolCall": {"id": "ef", "name": "edit_file", "args": {"Path": b_dir.join("f.txt")}},
-            "result": "Edited"
-        }),
+    agy_post(
+        &scene,
+        &b_dir,
+        "ef",
+        "edit_file",
+        serde_json::json!({"Path": b_dir.join("f.txt")}),
+        "Edited",
     );
     let pre_f = agy_hook(
+        &scene,
         "PreInvocation",
         serde_json::json!({"hookEventName": "PreInvocation", "conversationId": "cb", "cwd": b_dir}),
     );
