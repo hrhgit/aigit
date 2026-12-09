@@ -24,6 +24,7 @@ mod snapshot;
 pub(crate) mod spread;
 mod state;
 mod sync;
+mod tree_snap;
 pub(crate) mod worktree;
 
 pub use connect::{connect_command, init_command};

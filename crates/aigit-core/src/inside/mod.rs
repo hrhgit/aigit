@@ -9,6 +9,7 @@
 //! are never touched from here; an index is only read, to store its tree
 //! (`tree.rs`).
 mod config;
+mod edit_tree;
 mod query;
 mod read;
 mod tree;

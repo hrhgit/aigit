@@ -94,7 +94,7 @@ impl Drop for TempIndex {
 
 /// Run `op`; if it fails and the worktree vanished mid-command, report
 /// `worktree_missing` instead of a generic git error.
-fn check_wt_on_err<T>(wd: &WorkDir, res: Result<T>) -> Result<T> {
+pub(super) fn check_wt_on_err<T>(wd: &WorkDir, res: Result<T>) -> Result<T> {
     match res {
         Ok(v) => {
             wd.ensure_worktree()?;
@@ -108,7 +108,7 @@ fn check_wt_on_err<T>(wd: &WorkDir, res: Result<T>) -> Result<T> {
 }
 
 impl WorkDir {
-    fn clear_index_snapshot(&mut self) -> Result<()> {
+    pub(super) fn clear_index_snapshot(&mut self) -> Result<()> {
         if self.state.index.clear() && self.gitdir.join(STATE).is_file() {
             self.save()?;
         }
@@ -200,10 +200,21 @@ impl WorkDir {
                             if rules.iter().any(|r| name.eq_ignore_ascii_case(r)))
                     })
                 });
-                if !touches_rules && self.index_trusted(base, head) {
-                    let raw: Vec<Vec<u8>> = specs.into_iter().map(|(b, _)| b).collect();
+                if !touches_rules
+                    && self.index_trusted(base, head)
+                    && let Some(prev_tree) = self.state.last_tree.clone()
+                {
+                    if specs.iter().any(|(b, _)| b.as_slice() == b".") {
+                        let tree = self
+                            .run_snapshot(None, Some("publish_paths_index"))?
+                            .unwrap();
+                        return Ok(Snapshot {
+                            tree,
+                            mode: "paths",
+                        });
+                    }
                     if let Some(tree) =
-                        self.run_snapshot(Some(&raw), Some("publish_paths_index"))?
+                        self.snapshot_tree_paths(&prev_tree, &specs, Some("publish_paths_index"))?
                     {
                         return Ok(Snapshot {
                             tree,
@@ -378,7 +389,7 @@ impl WorkDir {
         Ok(paths)
     }
 
-    fn head_paths_present(&self, candidates: &[&str]) -> Result<BTreeSet<String>> {
+    pub(super) fn head_paths_present(&self, candidates: &[&str]) -> Result<BTreeSet<String>> {
         let head = match self.head() {
             Ok(head) => head,
             Err(e) if e.code == "no_head" => return Ok(BTreeSet::new()),
@@ -387,7 +398,7 @@ impl WorkDir {
         self.git.tree_paths_present(&head, candidates)
     }
 
-    fn head_raw_paths_present(&self) -> Result<BTreeSet<Vec<u8>>> {
+    pub(super) fn head_raw_paths_present(&self) -> Result<BTreeSet<Vec<u8>>> {
         let head = match self.head() {
             Ok(head) => head,
             Err(e) if e.code == "no_head" => return Ok(BTreeSet::new()),

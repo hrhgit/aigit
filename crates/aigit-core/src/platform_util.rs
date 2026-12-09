@@ -120,3 +120,37 @@ pub fn lock_timeout(file: File, timeout: Duration) -> io::Result<Option<File>> {
         | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
     }
 }
+
+/// A shell script as `write_shell_script` writes it.
+pub fn shell_script(body: &str) -> String {
+    format!("#!/bin/sh\n{body}")
+}
+
+/// Whether `path` has a Windows directly-executable extension (`.exe`/`.cmd`/`.bat`),
+/// matching `hook_candidates`. Files without one — including dotted plugin names
+/// like `aigit-x_y.z` — are treated as shell scripts on Windows.
+pub fn is_windows_executable(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("exe")
+            || e.eq_ignore_ascii_case("cmd")
+            || e.eq_ignore_ascii_case("bat")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_windows_executable;
+    use std::path::Path;
+
+    #[test]
+    fn windows_executable_recognizes_dotted_scripts() {
+        assert!(is_windows_executable(Path::new("aigit-foo.exe")));
+        assert!(is_windows_executable(Path::new("aigit-foo.EXE")));
+        assert!(is_windows_executable(Path::new("aigit-foo.cmd")));
+        assert!(is_windows_executable(Path::new("aigit-foo.bat")));
+        assert!(is_windows_executable(Path::new("aigit-x_y.z.exe")));
+        assert!(!is_windows_executable(Path::new("pre-land")));
+        assert!(!is_windows_executable(Path::new("aigit-x_y.z")));
+        assert!(!is_windows_executable(Path::new("aigit-v1.2")));
+    }
+}

@@ -3,8 +3,8 @@
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
 pub use crate::platform_util::{
-    find_hook, find_program, hostname, kill_tree, lock_timeout, shell_command, shell_path,
-    spawn_detached, username,
+    find_hook, find_program, hostname, is_windows_executable, kill_tree, lock_timeout,
+    shell_command, shell_path, shell_script, spawn_detached, username,
 };
 use std::ffi::OsStr;
 use std::io;
@@ -151,6 +151,19 @@ pub fn path_bytes(path: &OsStr) -> io::Result<Vec<u8>> {
     imp::path_bytes(path)
 }
 
+/// Convert raw git path bytes back into an `OsString` (lossless on Unix, UTF-8 on Windows).
+pub fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+    imp::os_str_from_bytes(bytes)
+}
+
+/// Whether `meta` has an executable permission bit set (Unix only; `false` on Windows).
+pub fn is_executable(meta: &std::fs::Metadata) -> bool {
+    imp::is_executable(meta)
+}
+
+/// Default value of git's `core.fileMode` on this operating system.
+pub const DEFAULT_FILE_MODE: bool = !cfg!(windows);
+
 /// A path as git prints it.
 pub(crate) fn printed_path(path: &Path) -> Option<String> {
     let text = path.to_str()?;
@@ -171,11 +184,6 @@ pub(crate) fn printed_path(path: &Path) -> Option<String> {
 pub fn write_shell_script(path: &Path, body: &str) -> io::Result<()> {
     std::fs::write(path, shell_script(body))?;
     imp::make_executable(path)
-}
-
-/// A shell script as `write_shell_script` writes it.
-pub fn shell_script(body: &str) -> String {
-    format!("#!/bin/sh\n{body}")
 }
 
 /// Whether a file is found under a name written with other capitals than
@@ -232,6 +240,14 @@ mod imp {
     }
     pub fn path_bytes(path: &std::ffi::OsStr) -> std::io::Result<Vec<u8>> {
         Ok(path.as_bytes().to_vec())
+    }
+    pub fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(bytes.to_vec()))
+    }
+    pub fn is_executable(meta: &std::fs::Metadata) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
     }
     pub fn make_executable(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::PermissionsExt;
@@ -474,6 +490,14 @@ mod imp {
                 std::io::Error::new(std::io::ErrorKind::InvalidInput, "路径不能转换成 UTF-8")
             })
     }
+    pub fn os_str_from_bytes(bytes: &[u8]) -> Option<std::ffi::OsString> {
+        std::str::from_utf8(bytes)
+            .ok()
+            .map(std::ffi::OsString::from)
+    }
+    pub fn is_executable(_meta: &std::fs::Metadata) -> bool {
+        false
+    }
     pub fn make_executable(_path: &Path) -> std::io::Result<()> {
         Ok(())
     }
@@ -560,36 +584,8 @@ mod imp {
     }
 }
 
-/// Whether `path` has a Windows directly-executable extension (`.exe`/`.cmd`/`.bat`),
-/// matching `hook_candidates`. Files without one — including dotted plugin names
-/// like `aigit-x_y.z` — are treated as shell scripts on Windows.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn is_windows_executable(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        e.eq_ignore_ascii_case("exe")
-            || e.eq_ignore_ascii_case("cmd")
-            || e.eq_ignore_ascii_case("bat")
-    })
-}
-
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
-    use super::is_windows_executable;
-    use std::path::Path;
-
-    #[test]
-    fn windows_executable_recognizes_dotted_scripts() {
-        assert!(is_windows_executable(Path::new("aigit-foo.exe")));
-        assert!(is_windows_executable(Path::new("aigit-foo.EXE")));
-        assert!(is_windows_executable(Path::new("aigit-foo.cmd")));
-        assert!(is_windows_executable(Path::new("aigit-foo.bat")));
-        assert!(is_windows_executable(Path::new("aigit-x_y.z.exe")));
-        assert!(!is_windows_executable(Path::new("pre-land")));
-        assert!(!is_windows_executable(Path::new("aigit-x_y.z")));
-        assert!(!is_windows_executable(Path::new("aigit-v1.2")));
-    }
-
-    #[cfg(unix)]
     #[test]
     fn kill_group_rejects_zero_one_and_overflow() {
         assert_eq!(super::imp::group_target(0), None);

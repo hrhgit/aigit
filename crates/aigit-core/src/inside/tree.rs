@@ -130,7 +130,7 @@ impl Inside {
     /// every file it names is there; the trees in it were stored just before.
     /// A tree that is stored already is taken as it is, as git takes one
     /// its index remembers: the files in it were there when it was stored.
-    fn store_tree(&self, tree: &gix::objs::Tree) -> Option<gix::ObjectId> {
+    pub(super) fn store_tree(&self, tree: &gix::objs::Tree) -> Option<gix::ObjectId> {
         use gix::objs::WriteTo;
         let mut bytes = Vec::with_capacity(tree.size() as usize);
         tree.write_to(&mut bytes).ok()?;

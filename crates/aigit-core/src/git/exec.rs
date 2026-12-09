@@ -114,6 +114,29 @@ impl Git {
         finish(child, stdin)
     }
 
+    pub fn exec_bytes_os(
+        &self,
+        args: &[&std::ffi::OsStr],
+        envs: &[(&str, &str)],
+        stdin: Option<&[u8]>,
+    ) -> Result<RawOut> {
+        self.started.fetch_add(1, Ordering::SeqCst);
+        let mut c = self.command();
+        c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        for (k, v) in envs {
+            c.env(k, v);
+        }
+        c.stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+        let child = c
+            .spawn()
+            .map_err(|e| Error::new("git", format!("无法运行 git：{e}")))?;
+        finish(child, stdin)
+    }
+
     /// Several gits at once, each with its arguments and standard input:
     /// started here, then fed and read side by side.
     pub fn exec_many(&self, runs: &[(Vec<&str>, Vec<u8>)]) -> Vec<Result<Out>> {

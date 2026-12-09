@@ -46,9 +46,9 @@ fn started(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> Vec<String> {
     gits.into_iter().map(|(_, git)| git).collect()
 }
 
-// 改了一个文件之后的 publish 只起读文件、写索引的那一个 git（`git add`）：索引的树
-// 在进程里写；新版本的引用在进程里建，安装主检出钩子时记在 git 配置里的
-// `aigit.mainHookChained=none` 说明了 reference-transaction 钩子只看分支，不用为它交给 git。
+// 改了一个文件之后的 publish 直接沿路径编辑上一版的树，不拷不写私有索引，
+// 有库模式下不起任何 git 进程（新版本的引用也在进程里建，安装主检出钩子时记在 git 配置里的
+// `aigit.mainHookChained=none` 说明了 reference-transaction 钩子只看分支，不用为它交给 git）。
 #[test]
 fn publishing_one_file_starts_only_the_gits_that_read_it() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
@@ -62,7 +62,7 @@ fn publishing_one_file_starts_only_the_gits_that_read_it() {
     lab.ok(&w, &["publish", "--path", "f.txt"]);
     lab.set_line(&w, "f.txt", 3, "three");
     let gits = started(&lab, &w, "trace-publish", &["publish", "--path", "f.txt"]);
-    assert_eq!(gits, ["add"]);
+    assert!(gits.is_empty(), "{gits:?}");
     // Looking starts none.
     let gits = started(&lab, &w, "trace-status", &["status"]);
     assert!(gits.is_empty(), "{gits:?}");
@@ -98,4 +98,145 @@ fn publish_reused_status_matches_status_shape() {
     assert!(pub2["published"].is_null(), "{pub2}");
     assert!(pub2["status"].get("added").is_none(), "{pub2}");
     assert_eq!(pub2["status"], st1["status"]);
+}
+
+/// Seed a repo with `dirs * per_dir` files using `git fast-import` so setup stays fast.
+fn seed_many_files(lab: &Lab, dirs: usize, per_dir: usize) -> std::path::PathBuf {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let repo = lab.repo();
+    let mut child = Command::new("git")
+        .current_dir(&repo)
+        .args(["fast-import", "--quiet"])
+        .env("HOME", &lab.root)
+        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = std::io::BufWriter::new(child.stdin.take().unwrap());
+        let parent = lab.git(&repo, &["rev-parse", "refs/heads/main"]);
+        writeln!(stdin, "commit refs/heads/main").unwrap();
+        writeln!(
+            stdin,
+            "committer tester <tester@example.invalid> 1700000000 +0000"
+        )
+        .unwrap();
+        let msg = format!("seed {} files", dirs * per_dir);
+        writeln!(stdin, "data {}\n{msg}", msg.len()).unwrap();
+        writeln!(stdin, "from {parent}").unwrap();
+        let body = b"line 1\nline 2\nline 3\n";
+        for d in 0..dirs {
+            for f in 0..per_dir {
+                writeln!(stdin, "M 100644 inline d{d:03}/f{f:03}.txt").unwrap();
+                writeln!(stdin, "data {}", body.len()).unwrap();
+                stdin.write_all(body).unwrap();
+            }
+        }
+        writeln!(stdin, "done").unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    lab.git(&repo, &["reset", "--hard", "-q", "refs/heads/main"]);
+    let head = lab.git(&repo, &["rev-parse", "HEAD"]);
+    lab.git(&repo, &["update-ref", "refs/aigit/main", &head]);
+    let w = lab.connect("w");
+    lab.write(&w, "d000/f000.txt", "warm\n");
+    let first = lab.ok(&w, &["publish"]);
+    assert_eq!(first["snapshot"], "full");
+    w
+}
+
+// `publish --path <单个文件>` 直接沿改到的路径编辑上一版的树，不拷不写整个私有索引，
+// 耗时不随仓库文件数线性增长（50 倍文件数下中位数比值远低于线性，且不改写 aigit-index）。
+#[test]
+fn publish_path_does_not_scale_linearly_with_file_count() {
+    use std::time::{Duration, Instant};
+
+    let (large_dirs, large_per_dir) = if common::expensive() {
+        (100, 200) // 20,000 files (100x)
+    } else {
+        (100, 100) // 10,000 files (50x)
+    };
+    let small_lab = Lab::new("speed-scale-small");
+    let large_lab = Lab::new("speed-scale-large");
+    let small_w = seed_many_files(&small_lab, 20, 10); // 200 files
+    let large_w = seed_many_files(&large_lab, large_dirs, large_per_dir);
+
+    let index_stamp = |lab: &Lab, w: &Path| {
+        let gd = lab.git(w, &["rev-parse", "--absolute-git-dir"]);
+        aigit_core::platform::file_stamp(&Path::new(&gd).join("aigit-index")).unwrap()
+    };
+    let small_idx_before = index_stamp(&small_lab, &small_w);
+    let large_idx_before = index_stamp(&large_lab, &large_w);
+
+    // One warmup pass each.
+    for (lab, w) in [(&small_lab, &small_w), (&large_lab, &large_w)] {
+        lab.write(w, "d000/f000.txt", "warmup\n");
+        let r = lab.ok(w, &["publish", "--path", "d000/f000.txt"]);
+        assert_eq!(r["snapshot"], "paths", "{r}");
+    }
+
+    let iters = 7usize;
+    let mut small_times: Vec<Duration> = Vec::with_capacity(iters);
+    let mut large_times: Vec<Duration> = Vec::with_capacity(iters);
+    for i in 0..iters {
+        let content = format!("iter {i}\n");
+        small_lab.write(&small_w, "d000/f000.txt", &content);
+        let t0 = Instant::now();
+        let r_s = small_lab.ok(&small_w, &["publish", "--path", "d000/f000.txt"]);
+        small_times.push(t0.elapsed());
+        assert_eq!(r_s["snapshot"], "paths", "{r_s}");
+        let c_s = r_s["published"].as_str().unwrap();
+        assert_eq!(
+            small_lab.git(&small_w, &["show", &format!("{c_s}:d000/f000.txt")]),
+            format!("iter {i}")
+        );
+
+        large_lab.write(&large_w, "d000/f000.txt", &content);
+        let t1 = Instant::now();
+        let r_l = large_lab.ok(&large_w, &["publish", "--path", "d000/f000.txt"]);
+        large_times.push(t1.elapsed());
+        assert_eq!(r_l["snapshot"], "paths", "{r_l}");
+        let c_l = r_l["published"].as_str().unwrap();
+        assert_eq!(
+            large_lab.git(&large_w, &["show", &format!("{c_l}:d000/f000.txt")]),
+            format!("iter {i}")
+        );
+    }
+
+    assert_eq!(
+        index_stamp(&small_lab, &small_w),
+        small_idx_before,
+        "publish --path must not rewrite aigit-index (small repo)"
+    );
+    assert_eq!(
+        index_stamp(&large_lab, &large_w),
+        large_idx_before,
+        "publish --path must not rewrite aigit-index (large repo)"
+    );
+
+    small_times.sort();
+    large_times.sort();
+    let small_med = small_times[iters / 2];
+    let large_med = large_times[iters / 2];
+    let ratio = large_med.as_secs_f64() / small_med.as_secs_f64().max(1e-6);
+    eprintln!(
+        "publish --path scaling: 200 files median={:.2}ms, {} files median={:.2}ms, ratio={ratio:.2}x",
+        small_med.as_secs_f64() * 1000.0,
+        large_dirs * large_per_dir,
+        large_med.as_secs_f64() * 1000.0,
+    );
+    assert!(
+        ratio < 4.0,
+        "publish --path scaled too steeply with file count: small={small_med:?}, large={large_med:?}, ratio={ratio:.2}x"
+    );
 }

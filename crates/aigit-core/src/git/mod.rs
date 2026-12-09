@@ -8,6 +8,7 @@ mod merge;
 mod merge_old;
 mod policy;
 mod read;
+pub(crate) mod tree_edit;
 mod write;
 
 pub(crate) use config::{normalize_config_key, parse_bool};
@@ -16,6 +17,7 @@ pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;
 pub(crate) use policy::{POLICY_CORE_KEYS, POLICY_SECTIONS};
 pub use read::parse_actor;
+pub use tree_edit::{ExistingEntry, TreeEdit, TreeEditor, TreeMode};
 pub use write::RefUpdate;
 
 use crate::error::{Result, err};
