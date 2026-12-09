@@ -2,12 +2,12 @@
 //! directories (`aigit connect`).
 use super::WorkDir;
 use super::worktree::{self, Worktree};
+use crate::center::CenterSession;
 use crate::{mainhook, mirror};
 use aigit_core::error::{Result, err};
 use aigit_core::store::MAIN;
 use aigit_core::{Git, Store};
 use serde_json::{Value, json};
-use std::cell::OnceCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub fn init_command(
     dir: &Path,
     main: Option<&str>,
-    opened: &OnceCell<Store>,
+    session: &mut CenterSession,
 ) -> Result<(Value, String)> {
     let found = match Store::common_dir(dir) {
         Ok(common) => common,
@@ -26,8 +26,7 @@ pub fn init_command(
         }
         Err(e) => return Err(e),
     };
-    let _ = opened.set(Store::init(&found, dir, main)?);
-    let store = opened.get().expect("initialized the center");
+    let store = session.set_initialized(Store::init(&found, dir, main)?);
     mirror::align(store, false)?;
     let hook = mainhook::install(store, dir)?;
     let data = store.dir.to_string_lossy().into_owned();

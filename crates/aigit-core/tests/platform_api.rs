@@ -1,0 +1,87 @@
+//! Integration tests for cross-platform helpers in `aigit_core::platform`.
+use aigit_core::platform;
+use std::fs::{self, OpenOptions};
+use std::time::{Duration, Instant};
+
+#[test]
+fn file_identity_and_stamp_track_replacement_and_edits() {
+    let dir = std::env::temp_dir().join(format!(
+        "aigit-platform-id-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f");
+    assert_eq!(platform::file_identity(&path), None);
+    assert_eq!(platform::file_stamp(&path), None);
+
+    fs::write(&path, "abc").unwrap();
+    let held = fs::File::open(&path).unwrap();
+    let id1 = platform::file_identity(&path).unwrap();
+    let st1 = platform::file_stamp(&path).unwrap();
+    assert_eq!(st1.id, id1);
+    assert_eq!(st1.len, 3);
+
+    // Replacing via temp + rename while an open handle holds the old inode yields a new identity.
+    let tmp = dir.join("f.tmp");
+    fs::write(&tmp, "abcdef").unwrap();
+    fs::rename(&tmp, &path).unwrap();
+    let id2 = platform::file_identity(&path).unwrap();
+    let st2 = platform::file_stamp(&path).unwrap();
+    assert_ne!(id2, id1);
+    assert_ne!(st2, st1);
+    assert_eq!(st2.len, 6);
+
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn kill_tree_terminates_process_group_without_external_kill() {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "sleep 60 & wait"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    platform::own_group(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    platform::kill_tree(&mut child);
+    assert!(child.try_wait().unwrap().is_some());
+}
+
+#[test]
+fn lock_timeout_waits_for_release_and_times_out_when_held() {
+    let path = std::env::temp_dir().join(format!(
+        "aigit-platform-lock-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .unwrap()
+    };
+    let holder = open();
+    holder.lock().unwrap();
+
+    let got = platform::lock_timeout(open(), Duration::from_millis(40)).unwrap();
+    assert!(got.is_none());
+
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(holder);
+    });
+    let start = Instant::now();
+    let got = platform::lock_timeout(open(), Duration::from_secs(2)).unwrap();
+    assert!(got.is_some());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    drop(got);
+    t.join().unwrap();
+    let _ = fs::remove_file(&path);
+}

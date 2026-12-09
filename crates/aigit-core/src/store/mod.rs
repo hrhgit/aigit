@@ -154,6 +154,17 @@ impl Store {
         self.reconciled_main.borrow_mut().take();
     }
 
+    /// Re-read config-derived fields after repository configuration changed.
+    pub fn reload_config(&mut self) -> Result<()> {
+        self.git.rest();
+        self.rules_checked.borrow_mut().take();
+        self.main_branch = self
+            .git
+            .config("aigit.main")?
+            .unwrap_or_else(|| "main".into());
+        Ok(())
+    }
+
     pub fn open(common: &Path) -> Result<Store> {
         Store::open_with(Git::new(common))
     }

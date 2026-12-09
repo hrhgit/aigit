@@ -436,11 +436,3 @@ fn needs_answer_record(op: &str) -> bool {
         "publish" | "close" | "enqueue" | "revert" | "cancel" | "retry" | "advance"
     )
 }
-
-/// Whether `op` only reads: it changes nothing and leaves no events.
-pub fn reads(op: &str) -> bool {
-    matches!(
-        op,
-        "status" | "show" | "latest" | "events" | "queue" | "entry" | "main" | "changes" | "merge"
-    )
-}

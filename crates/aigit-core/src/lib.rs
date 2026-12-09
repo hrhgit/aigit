@@ -16,6 +16,7 @@ mod message;
 pub mod names;
 pub mod overdue;
 pub mod platform;
+mod platform_util;
 pub mod publish;
 pub mod queue;
 pub mod request;

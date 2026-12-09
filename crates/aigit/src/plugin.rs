@@ -18,8 +18,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::File;
-use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::path::Path;
 
 pub const POINT: &str = "on-event";
 pub const KEY: &str = "aigit.onEvent";
@@ -30,9 +29,6 @@ const FAILED: &str = "event_failed";
 const LOCK: &str = "event.lock";
 /// So many events at a time.
 const BATCH: i64 = 1000;
-
-/// The repository of this command, once it is known to have someone to tell.
-static TELLING: OnceLock<PathBuf> = OnceLock::new();
 
 fn seen(store: &Store, name: &str) -> Result<Option<i64>> {
     let text = store.meta(&format!("{SEEN}:{name}"))?;
@@ -61,41 +57,42 @@ fn retry_at(store: &Store, failed: &Value) -> i64 {
     failed["time"].as_i64().unwrap_or(0).saturating_add(wait)
 }
 
-/// When a command starts: whoever is named and has not been seen before is
-/// told of what happens from here on, this command's own events included.
-/// What happened before it was named is not sent after it.
-pub fn notice(store: &Store) -> Result<()> {
+/// When a command starts (or repository config changes): whoever is named and
+/// has not been seen before is told of what happens from here on, this
+/// command's own events included. Returns the current `on-event` program names.
+pub fn notice(store: &Store) -> Result<Vec<String>> {
     let names = hook::names(store, POINT, KEY)?;
-    if names.is_empty() {
-        return Ok(());
-    }
-    let _ = TELLING.set(store.git.common.clone());
-    for name in names {
-        if seen(store, &name)?.is_none() {
+    for name in &names {
+        if seen(store, name)?.is_none() {
             // The newest event as it is in the write that notes it: one
             // written in between is not left out of what is sent.
             store.init_meta_to_last_event(&format!("{SEEN}:{name}"))?;
         }
     }
-    Ok(())
+    Ok(names)
+}
+
+/// Is anyone in `names` owed events, and is it time to hand them over?
+fn pending_names(store: &Store, names: &[String], skip: &BTreeSet<String>) -> Result<bool> {
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let last = events::last_event(store)?;
+    for name in names {
+        let behind = seen(store, name)?.is_some_and(|seen| seen < last);
+        let waits = || failure(store, name).is_some_and(|failed| now() < retry_at(store, &failed));
+        if behind && !skip.contains(name) && !waits() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Is anyone owed events, and is it time to hand them over? `skip`: names
 /// not to count.
 fn pending(store: &Store, skip: &BTreeSet<String>) -> Result<bool> {
     let names = hook::names(store, POINT, KEY)?;
-    if names.is_empty() {
-        return Ok(false);
-    }
-    let last = events::last_event(store)?;
-    for name in names {
-        let behind = seen(store, &name)?.is_some_and(|seen| seen < last);
-        let waits = || failure(store, &name).is_some_and(|failed| now() < retry_at(store, &failed));
-        if behind && !skip.contains(&name) && !waits() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    pending_names(store, &names, skip)
 }
 
 enum Told {
@@ -249,29 +246,15 @@ pub fn run(store: &Store) -> Result<Value> {
     }
 }
 
-/// After a command: if anyone is owed events, start a program that hands
-/// them over. Nobody waits for it. While one is handing over none is
-/// started: that one looks again before it ends (`run`), and what this
-/// command left is there for it to find. Reuses `opened` when available.
-pub fn kick(opened: Option<&Store>) {
-    let Some(common) = TELLING.get() else {
+/// After a command (or request stream line): if anyone in `names` is owed
+/// events, start a program that hands them over. Nobody waits for it. While
+/// one is handing over none is started: that one looks again before it ends
+/// (`run`), and what this command left is there for it to find.
+pub fn kick(store: &Store, names: &[String]) {
+    if names.is_empty() || std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
-    };
-    if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
-        return; // tests hand them over themselves
     }
-    let fallback;
-    let store = match opened.filter(|s| s.git.common == *common) {
-        Some(store) => store,
-        None => match Store::discover(common) {
-            Ok(store) => {
-                fallback = store;
-                &fallback
-            }
-            Err(_) => return,
-        },
-    };
-    if !pending(store, &BTreeSet::new()).unwrap_or(false) {
+    if !pending_names(store, names, &BTreeSet::new()).unwrap_or(false) {
         return;
     }
     // Let go at once, before the one we start asks for it.
@@ -282,6 +265,7 @@ pub fn kick(opened: Option<&Store>) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    let common = &store.git.common;
     let at = common.to_string_lossy().into_owned();
     let log = store.dir.join("plugin.log");
     if let Err(e) = platform::spawn_detached(&exe, &["-C", &at, "plugin", "run"], common, &log) {

@@ -2,26 +2,19 @@
 //!
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
+pub use crate::platform_util::{
+    find_hook, find_program, kill_tree, lock_timeout, spawn_detached, username,
+};
 use std::ffi::OsStr;
-use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 /// The git program to start.
 pub fn git_program() -> &'static Path {
     static GIT: OnceLock<PathBuf> = OnceLock::new();
     GIT.get_or_init(imp::git_program)
-}
-
-/// The login name of the current user, if the environment tells us.
-pub fn username() -> Option<String> {
-    ["USER", "LOGNAME", "USERNAME"]
-        .iter()
-        .filter_map(|k| std::env::var(k).ok())
-        .find(|v| !v.trim().is_empty())
 }
 
 /// The user's home directory as git resolves `~` and default XDG config files.
@@ -86,6 +79,32 @@ pub fn program_identity(program: &Path) -> Option<String> {
     Some(format!("{}:{}:{written}", found.display(), meta.len()))
 }
 
+/// Stable OS identity of an existing file or directory (device/inode on Unix,
+/// volume serial + file index on Windows). Changes when a file is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    a: u64,
+    b: u64,
+}
+
+/// Identity, byte length, and modification timestamp of an existing file or directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub id: FileIdentity,
+    pub len: u64,
+    pub modified: u128,
+}
+
+/// OS identity of `path` (`None` when absent or inaccessible).
+pub fn file_identity(path: &Path) -> Option<FileIdentity> {
+    imp::file_stamp(path).map(|s| s.id)
+}
+
+/// Identity, length, and modification time of `path` (`None` when absent or inaccessible).
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    imp::file_stamp(path)
+}
+
 /// This machine's hostname, if the operating system gives a usable one.
 pub fn hostname() -> Option<String> {
     imp::hostname()
@@ -93,28 +112,16 @@ pub fn hostname() -> Option<String> {
         .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
 }
 
-/// The log of a program in the background starts afresh once it is this long.
-const LOG_MAX: u64 = 1 << 20;
+pub(crate) fn detach_command(cmd: &mut Command) {
+    imp::detach(cmd);
+}
 
-/// Start `exe args…` so that it keeps running after the caller exits or is killed.
-/// Its output is appended to `log`, which is emptied first when it has
-/// grown long: a few lines are added by every start, for as long as the
-/// repository is used.
-pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::Result<()> {
-    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_MAX) {
-        // Whoever still writes to it goes on at its end: it is opened to append.
-        let _ = File::create(log);
-    }
-    let out = File::options().create(true).append(true).open(log)?;
-    let err = out.try_clone()?;
-    let mut cmd = Command::new(exe);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(out)
-        .stderr(err);
-    imp::detach(&mut cmd);
-    cmd.spawn().map(|_| ())
+pub(crate) fn kill_group_id(pid: u32) {
+    imp::kill_group(pid);
+}
+
+pub(crate) fn hook_candidates(name: &str) -> Vec<String> {
+    imp::hook_candidates(name)
 }
 
 /// Put a child we may have to kill into its own process group.
@@ -122,35 +129,9 @@ pub fn own_group(cmd: &mut Command) {
     imp::own_group(cmd);
 }
 
-/// Kill a child started with `own_group`, together with what it started.
-pub fn kill_tree(child: &mut Child) {
-    imp::kill_group(child.id());
-    let _ = child.kill();
-    let _ = child.wait();
-}
-
 /// File names git looks for when running a hook named `name`.
 pub fn git_hook_names(name: &str) -> Vec<String> {
     imp::git_hook_names(name)
-}
-
-/// Find the hook program `name` in `dir`, if one is installed.
-pub fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
-    imp::hook_candidates(name)
-        .into_iter()
-        .map(|n| dir.join(n))
-        .find(|p| p.is_file())
-}
-
-/// Find the program `name` on PATH, under any of the names a program of
-/// that name can have on this system. Only in directories given in full: an
-/// empty or relative entry of PATH means wherever the caller happens to be.
-pub fn find_program(name: &str) -> Option<PathBuf> {
-    let names = imp::hook_candidates(name);
-    std::env::split_paths(&std::env::var_os("PATH")?)
-        .filter(|dir| dir.is_absolute())
-        .flat_map(|dir| names.iter().map(|name| dir.join(name)).collect::<Vec<_>>())
-        .find(|p| p.is_file())
 }
 
 /// The command that runs a program found by `find_hook` or `find_program`.
@@ -203,35 +184,6 @@ pub fn write_shell_script(path: &Path, body: &str) -> io::Result<()> {
 /// A shell script as `write_shell_script` writes it.
 pub fn shell_script(body: &str) -> String {
     format!("#!/bin/sh\n{body}")
-}
-
-/// Acquire an exclusive lock on `file`, blocking up to `timeout` without
-/// polling. Returns `Ok(Some(file))` when acquired, or `Ok(None)` if the lock
-/// remained busy until `timeout` elapsed.
-pub fn lock_timeout(file: File, timeout: Duration) -> io::Result<Option<File>> {
-    match file.try_lock() {
-        Ok(()) => return Ok(Some(file)),
-        Err(std::fs::TryLockError::WouldBlock) => {}
-        Err(std::fs::TryLockError::Error(e)) => return Err(e),
-    }
-    if timeout.is_zero() {
-        return Ok(None);
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<File>>(0);
-    std::thread::Builder::new()
-        .name("aigit-lock-wait".into())
-        .spawn(move || {
-            let res = file.lock().map(|()| file);
-            // If the caller timed out and dropped `rx`, `send` fails and drops
-            // `file`, releasing the OS lock immediately.
-            let _ = tx.send(res);
-        })?;
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(file)) => Ok(Some(file)),
-        Ok(Err(e)) => Err(e),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
-    }
 }
 
 /// Whether a file is found under a name written with other capitals than
@@ -309,6 +261,23 @@ mod imp {
         let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
         Some(String::from_utf8_lossy(&buf[..end]).into_owned())
     }
+    pub fn file_stamp(path: &Path) -> Option<super::FileStamp> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::metadata(path).ok()?;
+        let modified = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        Some(super::FileStamp {
+            id: super::FileIdentity {
+                a: m.dev(),
+                b: m.ino(),
+            },
+            len: m.len(),
+            modified,
+        })
+    }
 }
 
 #[cfg(windows)]
@@ -374,11 +343,49 @@ mod imp {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
     const HANDLE_FLAG_INHERIT: u32 = 1;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct ByHandleFileInformation {
+        file_attributes: u32,
+        creation_time: FileTime,
+        last_access_time: FileTime,
+        last_write_time: FileTime,
+        volume_serial_number: u32,
+        file_size_high: u32,
+        file_size_low: u32,
+        number_of_links: u32,
+        file_index_high: u32,
+        file_index_low: u32,
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn SetHandleInformation(handle: *mut std::ffi::c_void, mask: u32, flags: u32) -> i32;
         fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> i32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            sec: *mut std::ffi::c_void,
+            disp: u32,
+            flags: u32,
+            tmpl: *mut std::ffi::c_void,
+        ) -> *mut std::ffi::c_void;
+        fn GetFileInformationByHandle(
+            handle: *mut std::ffi::c_void,
+            info: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     }
 
     /// The detached program gets a console of its own that has no window.
@@ -479,6 +486,47 @@ mod imp {
         }
         set("USERPROFILE").map(PathBuf::from)
     }
+    pub fn file_stamp(path: &Path) -> Option<super::FileStamp> {
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        wide.push(0);
+        // SAFETY: `wide` is NUL-terminated; access=0 queries metadata only.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_ALL,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+        // SAFETY: `handle` is valid and `info` points to writable memory.
+        let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        let idx = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+        let len = (u64::from(info.file_size_high) << 32) | u64::from(info.file_size_low);
+        let mtime =
+            (u64::from(info.last_write_time.high) << 32) | u64::from(info.last_write_time.low);
+        Some(super::FileStamp {
+            id: super::FileIdentity {
+                a: u64::from(info.volume_serial_number),
+                b: idx,
+            },
+            len,
+            modified: u128::from(mtime),
+        })
+    }
 }
 
 /// Whether `path` has a Windows directly-executable extension (`.exe`/`.cmd`/`.bat`),
@@ -528,61 +576,6 @@ mod tests {
         super::imp::make_executable(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o750);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn kill_tree_terminates_process_group_without_external_kill() {
-        use std::process::{Command, Stdio};
-        let mut cmd = Command::new("sh");
-        cmd.args(["-c", "sleep 60 & wait"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        super::own_group(&mut cmd);
-        let mut child = cmd.spawn().unwrap();
-        super::kill_tree(&mut child);
-        // `kill_tree` already waited; verify child is gone.
-        assert!(child.try_wait().unwrap().is_some());
-    }
-
-    #[test]
-    fn lock_timeout_waits_for_release_and_times_out_when_held() {
-        use std::fs::OpenOptions;
-        use std::time::{Duration, Instant};
-
-        let path = std::env::temp_dir().join(format!(
-            "aigit-platform-lock-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let open = || {
-            OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(&path)
-                .unwrap()
-        };
-        let holder = open();
-        holder.lock().unwrap();
-
-        // Held past timeout -> returns None cleanly.
-        let got = super::lock_timeout(open(), Duration::from_millis(40)).unwrap();
-        assert!(got.is_none());
-
-        // Released during wait -> wakes promptly and acquires.
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(50));
-            drop(holder);
-        });
-        let start = Instant::now();
-        let got = super::lock_timeout(open(), Duration::from_secs(2)).unwrap();
-        assert!(got.is_some());
-        assert!(start.elapsed() < Duration::from_secs(1));
-        drop(got);
-        t.join().unwrap();
         let _ = std::fs::remove_file(&path);
     }
 

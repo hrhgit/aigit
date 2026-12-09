@@ -3,7 +3,8 @@
 //! in order, until the input ends: a program that asks a lot (a server
 //! that forwards requests, a batch of reads) starts one aigit for all of
 //! them. Still no service: it ends when its input does.
-use crate::workdir::{self, tell_gone};
+use crate::center::{CenterSession, FinishOpts};
+use crate::workdir::tell_gone;
 use aigit_core::error::{Error, Result};
 use aigit_core::{Store, request};
 use serde_json::{Value, json};
@@ -19,9 +20,7 @@ pub fn parse(input: &str) -> Result<Value> {
 }
 
 /// The answer to `req`, as `aigit request` gives it.
-/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch
-/// and owes `spread` so idle work directories follow even without a second
-/// command or local `main` branch (M10).
+/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch.
 pub fn answer(store: &Store, req: &Value) -> Result<Value> {
     let mut r = request::handle(store, req)?;
     if req["op"] == "advance"
@@ -61,9 +60,10 @@ pub fn refused(e: &Error) -> Value {
 /// `aigit request --stream`. Each line of the input is one request; each
 /// is answered with one line, `ok` true or false, before the next is read.
 /// A line that is not a request is answered with its error, and the stream
-/// goes on. Empty lines are skipped. The center is opened once, at the
-/// first request (`center`): what every command does first is done once.
-pub fn stream<'a>(center: &dyn Fn() -> Result<&'a Store>) -> Result<()> {
+/// goes on. Empty lines are skipped. Each line prepares the center via the
+/// same stamped `CenterSession` and finishes via the same `finish()` path as a
+/// standalone command.
+pub fn stream(session: &mut CenterSession) -> Result<()> {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
     let mut line = String::new();
@@ -77,19 +77,12 @@ pub fn stream<'a>(center: &dyn Fn() -> Result<&'a Store>) -> Result<()> {
             continue;
         }
         let said = parse(&line).and_then(|req| {
-            let store = center()?;
+            let store = session.prepare()?;
             let r = answer(store, &req);
-            if r.is_ok() {
-                workdir::kick_runner(store);
-            }
-            // What it left for the plugins told of events goes to them now.
-            if !request::reads(req["op"].as_str().unwrap_or("")) {
-                crate::plugin::kick(Some(store));
-            }
-            store.git.rest(); // the next line may be long in coming
             store.clear_reconcile_cache();
             r
         });
+        session.finish(FinishOpts::default());
         let mut value = match said {
             Ok(value) => value,
             Err(e) => refused(&e),

@@ -1,5 +1,6 @@
 //! The `aigit` command. Every subcommand is a thin wrapper around the
 //! kernel's request interface and the work-directory side.
+mod center;
 mod cli;
 mod compat;
 mod mainhook;
@@ -17,10 +18,10 @@ mod workdir;
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::{Store, git};
+use center::{CenterSession, FinishOpts};
 use clap::{Parser, error::ErrorKind};
 use cli::{Cli, Cmd, PluginCmd, QueueCmd};
 use serde_json::{Value, json};
-use std::cell::OnceCell;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use text::{
@@ -115,36 +116,11 @@ fn emit_result(result: Result<Out>, is_external: bool, as_json: bool, requesting
     }
 }
 
-fn finish_after_command(opened: OnceCell<Store>, queue_run: bool, handing: bool, is_hook: bool) {
-    // Before the plugins are kicked: an alarm said here is theirs too.
-    if !queue_run
-        && !is_hook
-        && let Some(store) = opened.get()
-    {
-        workdir::kick_runner(store);
-    }
-    // Whatever this command left behind for the plugins that are told of
-    // events is handed to them by a program of its own. Nobody waits for it.
-    if !handing && !is_hook {
-        plugin::kick(opened.get());
-    }
-    if let Some(store) = opened.into_inner() {
-        for error in store.take_refresh_errors() {
-            eprintln!("aigit: 没能重算冲突：{}", error.message);
-        }
-        // Main was found put back from landings, and nobody was told.
-        for said in store.take_dropped() {
-            if let Some(text) = mainhook::dropped_text(&store, &said) {
-                eprintln!("{text}");
-            }
-        }
-    }
-}
-
 fn main() {
     version::handle();
     let cli = parse_cli();
     let requesting = matches!(cli.cmd, Cmd::Request { .. });
+    let streaming = matches!(cli.cmd, Cmd::Request { stream: true });
     // A stream says its answers itself, a line each.
     let is_external = matches!(cli.cmd, Cmd::External(_) | Cmd::Request { stream: true });
     let ext_json = matches!(
@@ -152,19 +128,23 @@ fn main() {
         Cmd::External(args) if has_json_flag(args.iter().skip(1).map(OsString::as_os_str))
     );
     let as_json = cli.json || requesting || ext_json;
-    let queue_run = matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run });
-    let is_hook = matches!(cli.cmd, Cmd::MainHook { .. });
-    // The command that hands events over does not start another of itself.
-    let handing = matches!(
-        cli.cmd,
-        Cmd::Plugin {
-            cmd: PluginCmd::Run
-        }
-    );
-    let opened = OnceCell::new();
-    let result = run(cli, &opened);
+    let finish_opts = FinishOpts {
+        queue_run: matches!(&cli.cmd, Cmd::Queue { cmd: QueueCmd::Run }),
+        handing_events: matches!(
+            cli.cmd,
+            Cmd::Plugin {
+                cmd: PluginCmd::Run
+            }
+        ),
+        is_hook: matches!(cli.cmd, Cmd::MainHook { .. }),
+    };
+    let mut session: Option<CenterSession> = None;
+    let result = run(cli, &mut session);
     let code = emit_result(result, is_external, as_json, requesting);
-    finish_after_command(opened, queue_run, handing, is_hook);
+    // A stream already runs `session.finish(...)` after every line.
+    if !streaming && let Some(mut session) = session {
+        session.finish(finish_opts);
+    }
     std::process::exit(code);
 }
 
@@ -176,7 +156,7 @@ fn say(text: &str) {
     let _ = writeln!(std::io::stdout().lock(), "{text}");
 }
 
-fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
+fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
     if let Cmd::MainHook { moved } = cli.cmd {
         return out(mainhook::dispatch(cli.dir.as_deref(), moved), "");
     }
@@ -194,50 +174,21 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
         Some(d) => std::path::absolute(d)?,
         None => std::env::current_dir()?,
     };
-    // Every command first looks at what git has done to the branch `main`
-    // since the last one (`mirror/align.rs`). If that cannot be done, the command
-    // works with main as it is: nothing it does depends on the branch.
-    // Done once a process: a stream of requests (`request --stream`) asks
-    // for the center before each line.
-    let center_aligned = std::cell::RefCell::new(mirror::AlignResult::default());
-    let center = || -> Result<&Store> {
-        if let Some(store) = opened.get() {
-            return Ok(store);
-        }
-        let _ = opened.set(Store::discover(&dir)?);
-        let store = opened.get().expect("opened the center");
-        // Whoever was named since the last command is told of events from
-        // here on: of what this command does first too.
-        if let Err(e) = plugin::notice(store) {
-            eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
-        }
-        match mirror::align(store, false) {
-            Ok(res) => *center_aligned.borrow_mut() = res,
-            Err(e) => {
-                let name = &store.main_branch;
-                eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
-            }
-        }
-        // The changes of work directories that are gone are ended.
-        if let Err(e) = workdir::close_gone(store) {
-            eprintln!("aigit: 没能结束工作目录已经不在的改动：{}", e.message);
-        }
-        Ok(store)
-    };
+    let session = session_slot.insert(CenterSession::new(dir.clone()));
     let markers = matches!(cli.cmd, Cmd::Merge(_));
     match cli.cmd {
         Cmd::Init { main } => {
-            let (value, text) = workdir::init_command(&dir, main.as_deref(), opened)?;
+            let (value, text) = workdir::init_command(&dir, main.as_deref(), session)?;
             out(value, text)
         }
         Cmd::Connect { path, name } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let (value, text) = workdir::connect_command(store, &dir, path, name)?;
             out(value, text)
         }
         Cmd::Sync(d) | Cmd::Merge(d) => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let store = center()?;
+            let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let mut r = workdir::sync(store, &mut wd, markers, &desc)?;
             let main = r["main"].as_str().map(str::to_string);
@@ -251,7 +202,7 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
         } => {
             wait::guard_in_hook("land", no_wait)?;
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let store = center()?;
+            let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let (mut value, code) = workdir::land(
                 store,
@@ -273,7 +224,7 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             no_wait,
         } => {
             wait::guard_in_hook("revert", no_wait)?;
-            let store = center()?;
+            let store = session.prepare()?;
             let (value, code) = revert::run(
                 store,
                 &dir,
@@ -286,18 +237,18 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             Ok(Out { value, text, code })
         }
         Cmd::Status { no_plugins } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let r = workdir::status_command(store, &dir, no_plugins)?;
             told(r, work_text)
         }
         Cmd::New { title } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let r = workdir::new_change(store, &mut wd, title.as_deref())?;
             out(r, "好，从现在起算另一个改动")
         }
         Cmd::Close { id } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir).ok();
             let r = workdir::close(store, wd.as_mut(), id.as_deref())?;
             let text = format!("已关闭改动 {}", short(&r["change"]["id"]));
@@ -309,7 +260,7 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             release,
             list,
         } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let secs = (!list && !release).then(|| secs.unwrap_or(workdir::hold::DEFAULT_SECS));
             let ask = workdir::hold::Ask {
                 key: &key,
@@ -321,7 +272,7 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             out(r, text)
         }
         Cmd::Abandon => {
-            let store = center()?;
+            let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let r = workdir::abandon(store, &mut wd)?;
             let backup = r["backup"].as_str().unwrap_or("").to_string();
@@ -334,7 +285,7 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
         }
         Cmd::Publish { paths, describe: d } => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let store = center()?;
+            let store = session.prepare()?;
             let mut wd = WorkDir::open(store, &dir)?;
             let mut r = workdir::publish_only(store, &mut wd, &desc, &paths, &dir)?;
             let main = r["main"].as_str().map(str::to_string);
@@ -349,7 +300,7 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             kinds,
             exclude,
         } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let ask_for = wait::EventsAsk {
                 since,
                 change,
@@ -364,13 +315,13 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             out(r, text)
         }
         Cmd::Ls { all } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let r = ask(store, json!({"op": "changes", "all": all}))?;
             let text = lines_or(&r["changes"], change_line, "没有进行中的改动");
             out(r, text)
         }
         Cmd::Show { id } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let mut r = ask(store, json!({"op": "show", "id": id}))?;
             workdir::tell_gone(store, &mut r);
             told(r, show_text)
@@ -379,9 +330,9 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             if matches!(cmd, QueueCmd::Wait { .. }) {
                 wait::guard_in_hook("queue wait", false)?;
             }
-            // Take the shared runner-alive lock before `center()` runs `mirror::align`
+            // Take the shared runner-alive lock before `session.prepare()` runs `mirror::align`
             // so callers checking `runner_alive` (and tests waiting for runners to exit)
-            // see this runner for its whole lifetime, not only after `center()` finishes.
+            // see this runner for its whole lifetime, not only after `prepare()` finishes.
             let alive = if matches!(cmd, QueueCmd::Run)
                 && let Ok(found) = Store::common_dir(&dir)
                 && found.join("aigit").join("state.db").is_file()
@@ -390,7 +341,7 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             } else {
                 None
             };
-            let store = center()?;
+            let (store, initial) = session.prepare_with_align()?;
             match cmd {
                 QueueCmd::Ls { all } => {
                     let r = ask(store, json!({"op": "queue", "all": all}))?;
@@ -400,7 +351,6 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
                 QueueCmd::Run => {
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
-                    let initial = std::mem::take(&mut *center_aligned.borrow_mut());
                     let after = |store: &Store| -> mirror::AlignResult {
                         match mirror::align(store, true) {
                             Ok(res) => res,
@@ -436,18 +386,18 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
             }
         }
         Cmd::Dirs { status } => {
-            let store = center()?;
+            let store = session.prepare()?;
             let r = workdir::dirs(store, status)?;
             told(r, dirs_text)
         }
         Cmd::Plugin { cmd } => match cmd {
             PluginCmd::Ls => {
-                let store = center()?;
+                let store = session.prepare()?;
                 let r = plugin::list(store)?;
                 told(r, plugin::list_text)
             }
             PluginCmd::Run => {
-                let store = center()?;
+                let store = session.prepare()?;
                 let r = plugin::run(store)?;
                 let text = if r["running"] == true {
                     "已经有一个程序在送事件".to_string()
@@ -471,13 +421,13 @@ fn run(cli: Cli, opened: &OnceCell<Store>) -> Result<Out> {
         },
         Cmd::Request { stream } => {
             if stream {
-                request_cmd::stream(&center)?;
+                request_cmd::stream(session)?;
                 return out(Value::Null, "");
             }
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
-            let store = center()?;
+            let store = session.prepare()?;
             out(request_cmd::answer(store, &req)?, "")
         }
         Cmd::MainHook { .. } => unreachable!("handled before nested check"),
