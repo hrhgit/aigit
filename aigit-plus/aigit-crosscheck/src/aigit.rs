@@ -18,7 +18,8 @@ pub struct OpenChange {
     pub origin: String,
     /// 最新一版是什么时候记下的。
     pub created: i64,
-    /// 最近一次从哪个工作目录交上来：本机目录，或 `dir_gone`/`dir_remote`/`dir_unknown`。
+    /// 最近一次从哪个工作目录交上来：本机目录，或 `dir_gone`（目录已删但改动仍开着，如排队中受
+    /// `unless_queued` 保留或撤回重开且原目录已删）/`dir_remote`/`dir_unknown`。
     pub dir: std::result::Result<String, &'static str>,
 }
 

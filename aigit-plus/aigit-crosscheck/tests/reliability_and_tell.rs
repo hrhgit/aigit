@@ -382,10 +382,45 @@ fn held_reports_no_agent_tell_failed_dir_gone_and_by_within_excludes_signature()
     let st_fail = lab.status();
     assert_eq!(st_fail["held"][0]["reason"], "tell_failed", "{st_fail}");
 
-    // 删掉工作目录 b：reason 变为 dir_gone 且 dir 为 null。
+    // 删掉未排队的工作目录 b：改动立即以 gone 关闭，held 不再列它。
     fs::remove_dir_all(&b).unwrap();
     lab.check();
     let st_gone = lab.status();
-    assert_eq!(st_gone["held"][0]["reason"], "dir_gone", "{st_gone}");
-    assert!(st_gone["held"][0]["dir"].is_null(), "{st_gone}");
+    assert_eq!(
+        st_gone["held"],
+        serde_json::json!([]),
+        "删掉未排队工作目录后改动已关，held 应清空：{st_gone}"
+    );
+
+    // 排队中的改动（`unless_queued` 保留为 open）删掉工作目录：改动仍开着且 dir.gone=true，
+    // `held` 仍报告 `dir_gone` 且 `dir` 为 null。
+    let c_del = lab.connect("c_del");
+    let c_use = lab.connect("c_use");
+    lab.write(
+        &c_use,
+        "src/extra_q.rs",
+        "fn extra_q() {\n    keep_me(1);\n}\n",
+    );
+    let c_use_id = lab.publish(&c_use);
+    lab.write(&c_del, "src/lib.rs", "pub fn other_fn() {}\n");
+    lab.write(&c_del, "src/main.rs", "fn main() {\n    other_fn();\n}\n");
+    lab.publish(&c_del);
+    lab.land(&c_del);
+
+    lab.git(&lab.repo(), &["config", "aigit.landHere", "false"]);
+    lab.aigit(&c_use, &["land", "--no-wait"]);
+    lab.aigit(&lab.repo(), &["queue", "run"]);
+    fs::remove_dir_all(&c_use).unwrap();
+
+    lab.check();
+    let st_q_gone = lab.status();
+    let q_held = st_q_gone["held"].as_array().unwrap();
+    assert_eq!(
+        q_held.len(),
+        1,
+        "排队中删目录应记 1 条 dir_gone：{st_q_gone}"
+    );
+    assert_eq!(q_held[0]["change"], c_use_id.as_str(), "{q_held:?}");
+    assert_eq!(q_held[0]["reason"], "dir_gone", "{q_held:?}");
+    assert!(q_held[0]["dir"].is_null(), "{q_held:?}");
 }
