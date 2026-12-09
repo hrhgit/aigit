@@ -35,6 +35,8 @@ pub struct Config {
     pub lands_here: bool,
     /// `aigit.landingsFrom` 是否在任意配置层显式设置过。
     pub landings_from_set: bool,
+    /// `aigit.landingsFrom` 的生效值（去首尾空白，空串视为 `None`）。
+    pub landings_from: Option<String>,
     /// `aigit.preLand` 是否登记了 `upstream`。
     pub has_pre_land: bool,
     /// `aigit.onEvent` 是否登记了 `upstream`。
@@ -63,6 +65,7 @@ impl Config {
         let mut alarm_after_raw = None;
         let mut land_here_raw: Option<Option<String>> = None;
         let mut landings_from_set = false;
+        let mut landings_from = None;
         let mut has_pre_land = false;
         let mut has_on_event = false;
         let mut has_status = false;
@@ -79,7 +82,10 @@ impl Config {
                 "aigit-upstream.ssh" => ssh = non_empty(val_ref),
                 "aigit-upstream.alarmafter" => alarm_after_raw = Some(val_ref.to_string()),
                 "aigit.landhere" => land_here_raw = Some(val_opt),
-                "aigit.landingsfrom" => landings_from_set = true,
+                "aigit.landingsfrom" => {
+                    landings_from_set = true;
+                    landings_from = non_empty(val_ref);
+                }
                 "aigit.preland" if val_ref.trim() == NAME => has_pre_land = true,
                 "aigit.onevent" if val_ref.trim() == NAME => has_on_event = true,
                 "aigit.status" if val_ref.trim() == NAME => has_status = true,
@@ -127,6 +133,7 @@ impl Config {
             land_here_set,
             lands_here,
             landings_from_set,
+            landings_from,
             has_pre_land,
             has_on_event,
             has_status,

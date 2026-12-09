@@ -54,10 +54,11 @@ pub fn reset_with_config(git: &Git, cfg: &Config) -> Result<Value> {
     }
 
     let said = match previous.as_deref() {
-        Some(expect) => run.request(&json!({
-            "op": "set_main",
-            "to": target,
-            "expect": expect,
+        Some(base) => run.request(&json!({
+            "op": "advance",
+            "commit": target,
+            "base": base,
+            "rewind": true,
             "why": "aigit upstream reset",
         })),
         None => run.request(&json!({"op": "main"})),

@@ -388,17 +388,31 @@ impl Machine {
             return Ok(());
         }
         let mut lands_here_disabled = !cfg.lands_here;
+        let mut landings_from_ok = cfg.landings_from.as_deref() == Some(crate::up::UPSTREAM_MAIN);
         if (!cfg.land_here_set || (!cfg.lands_here && !cfg.landings_from_set))
             && crate::compat::ensure_land_here_compat(&self.git, cfg)?
         {
-            lands_here_disabled = true;
+            if !cfg.land_here_set {
+                lands_here_disabled = true;
+                landings_from_ok = true;
+            } else if !cfg.lands_here && !cfg.landings_from_set {
+                landings_from_ok = true;
+            }
         }
-        if lands_here_disabled && cfg.has_pre_land && cfg.has_on_event && cfg.has_status {
+        if lands_here_disabled
+            && landings_from_ok
+            && cfg.has_pre_land
+            && cfg.has_on_event
+            && cfg.has_status
+        {
             return self.state.clear_alarm("not_installed");
         }
         let mut missing = vec![];
         if !lands_here_disabled {
             missing.push("aigit.landHere false");
+        }
+        if !landings_from_ok {
+            missing.push("aigit.landingsFrom");
         }
         if !cfg.has_pre_land {
             missing.push("aigit.preLand");

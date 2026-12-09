@@ -19,23 +19,30 @@ pub fn parse(input: &str) -> Result<Value> {
     Ok(req)
 }
 
+/// Whether `req` is a non-fast-forward `advance` (`rewind: true`), which skips
+/// pre-command `mirror::align` and calls `sync_seen_if_level` afterward.
+pub fn is_rewind_advance(req: &Value) -> bool {
+    req["op"] == "advance" && req["rewind"] == true
+}
+
 /// The answer to `req`, as `aigit request` gives it.
-/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch.
+/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch
+/// (or syncs `branch_seen` when `rewind: true` and the branch is already level).
 pub fn answer(store: &Store, req: &Value) -> Result<Value> {
     let mut r = request::handle(store, req)?;
-    if req["op"] == "advance"
+    if is_rewind_advance(req) {
+        if let Some(new_main) = r["main"].as_str()
+            && let Err(e) = crate::mirror::sync_seen_if_level(store, new_main)
+        {
+            let name = &store.main_branch;
+            eprintln!("aigit: 没能更新分支 {name} 的对齐记录：{}", e.message);
+        }
+    } else if req["op"] == "advance"
         && r["advanced"] == true
         && let Err(e) = crate::mirror::align(store, false)
     {
         let name = &store.main_branch;
         eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
-    }
-    if req["op"] == "set_main"
-        && let Some(new_main) = r["main"].as_str()
-        && let Err(e) = crate::mirror::sync_seen_if_level(store, new_main)
-    {
-        let name = &store.main_branch;
-        eprintln!("aigit: 没能更新分支 {name} 的对齐记录：{}", e.message);
     }
     if req["op"] == "main" {
         let main = r["main"].as_str().map(str::to_string);
@@ -84,7 +91,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
             continue;
         }
         let said = parse(&line).and_then(|req| {
-            let store = if req["op"] == "set_main" {
+            let store = if is_rewind_advance(&req) {
                 session.prepare_without_align()?
             } else {
                 session.prepare()?

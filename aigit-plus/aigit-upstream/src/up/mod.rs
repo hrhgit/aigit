@@ -96,8 +96,9 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
 }
 
 /// 本机 `main` 分支停在解决冲突后的合并提交上（带着服务器主干的真落地）时，
-/// 由 upstream 担保 `refs/aigit/upstream/main` 能到的落地提交，请本机内核前进。
-/// 返回 `false` 表示已停止本轮（记了分叉或遇瞬时错）。
+/// 核对本机已配 `aigit.landingsFrom = refs/aigit/upstream/main` 后请本机内核前进
+/// （由该配置担保服务器主干能到的落地提交；若本机另有手写假说明行，内核拒收并记入
+/// `main_conflict`）。返回 `false` 表示已停止本轮（记了分叉或遇瞬时错）。
 fn take_resolved_merge(
     m: &Machine,
     info: &Value,
@@ -113,11 +114,20 @@ fn take_resolved_merge(
     {
         return Ok(true);
     }
+    let configured = m.git.config(crate::install::LANDINGS_FROM_KEY)?;
+    if configured.as_deref().map(str::trim) != Some(UPSTREAM_MAIN) {
+        return crate::err(
+            "config",
+            format!(
+                "本机未将 {} 设为 {UPSTREAM_MAIN}，无法认服务器主干上的落地：请运行 aigit upstream install",
+                crate::install::LANDINGS_FROM_KEY
+            ),
+        );
+    }
     let said = m.local_raw(&json!({
         "op": "advance",
         "commit": branch,
         "base": local,
-        "landings_from": UPSTREAM_MAIN,
     }));
     match answer(&said) {
         Ok(v) => {

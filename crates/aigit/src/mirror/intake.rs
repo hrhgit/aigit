@@ -132,8 +132,9 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
         base: None,
         merge: true,
         landings: false,
-        landings_from: None,
+        rewind: false,
         message: Some(&msg),
+        why: None,
         who: None,
     };
     match core_advance::advance(store, &ask) {

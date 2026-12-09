@@ -220,7 +220,7 @@ fn conflict_merge_on_local_main_preserves_server_first_parent_history() {
 }
 
 // 回归测试：本机 main 分支上既有服务器主干的真落地（冲突合并带入），又有一条手写假说明行时，
-// upstream 用 `landings_from` 担保服务器主干也不会放行手写的那条：内核报 landing_outside，
+// 客户端凭 `aigit.landingsFrom` 担保服务器主干也不会放行手写的那条：内核报 landing_outside，
 // upstream 原样放进 main_conflict 警报，两边主干都不动。
 #[test]
 fn conflict_merge_with_forged_trailer_is_refused_despite_vouching() {

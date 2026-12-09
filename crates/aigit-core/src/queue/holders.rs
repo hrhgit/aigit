@@ -9,7 +9,7 @@
 //! `aigit.landHere = false` never wipes a holder out.
 use super::health;
 use super::pre_land::{self, Decision, Said};
-use super::runner::LAND_HERE_BY;
+use super::runner::is_land_here_wait;
 use super::{KEY, POINT, UNSTARTED, entry_json};
 use crate::error::{Error, Result};
 use crate::hook;
@@ -20,7 +20,7 @@ use serde_json::json;
 /// Inside a write: note that plugin `by` holds `entry` (keeps its original
 /// `since` if it already held it).
 pub(crate) fn set_hold(db: &Connection, entry: i64, by: &str) -> Result<()> {
-    if by.is_empty() || by == LAND_HERE_BY {
+    if by.is_empty() || is_land_here_wait(by) {
         return Ok(());
     }
     db.prepare_cached("INSERT OR IGNORE INTO queue_holders(entry, by, since) VALUES(?1, ?2, ?3)")?

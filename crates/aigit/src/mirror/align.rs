@@ -281,9 +281,10 @@ pub fn align(store: &Store, after_batch: bool) -> Result<AlignResult> {
     Ok(result)
 }
 
-/// After `op:"set_main"` sets `refs/aigit/main` to `main`, if `refs/heads/<main>`
-/// is already at `main` (for instance `aigit upstream reset` moved the branch
-/// first), update `branch_seen` and clear any stale `branch_note` under `branch.lock`.
+/// After `op:"advance"` (`rewind: true`) sets `refs/aigit/main` to `main`, if
+/// `refs/heads/<main>` is already at `main` (for instance `aigit upstream reset`
+/// moved the branch first), update `branch_seen` and clear any stale `branch_note`
+/// under `branch.lock`.
 pub fn sync_seen_if_level(store: &Store, main: &str) -> Result<()> {
     let Some(_turn) = branch_lock(store, true)? else {
         return Ok(());

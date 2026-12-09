@@ -46,6 +46,7 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
+| `kernel-interface.md` | 内核接口清单：全部请求 `op` 与 `aigit.*` 配置项 |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |
 | `example-tell.md` | 一个完整的例子：`aigit-tell` |

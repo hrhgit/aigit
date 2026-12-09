@@ -233,11 +233,6 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
         "retry" => Ok(PreparedWrite::Retry { id: a.entry()? }),
         "advance" => {
             let who = opt_who(req)?;
-            let landings_from = match req.get("landings_from") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return err("usage", "请求的 landings_from 要是字符串"),
-            };
             let rewind = match req.get("rewind") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
@@ -253,7 +248,6 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                 base: a.text("base"),
                 merge: a.flag("merge"),
                 landings: a.flag("landings"),
-                landings_from,
                 rewind,
                 message: a.text("message"),
                 why,

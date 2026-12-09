@@ -136,21 +136,33 @@ pub(crate) fn set_land_here_false(git: &Git) -> Result<bool> {
     Ok(changed)
 }
 
-/// 把本仓库的 `aigit.landingsFrom` 设成 `refs/aigit/upstream/main`（区分大小写比对）。
+/// 把本仓库的 `aigit.landingsFrom` 设成 `refs/aigit/upstream/main`（区分大小写比对）并复核生效值。
 pub(crate) fn set_landings_from_upstream(git: &Git) -> Result<bool> {
     let want = crate::up::UPSTREAM_MAIN;
     let cur = git.config_local_all(LANDINGS_FROM_KEY)?;
-    if cur.len() == 1 && cur[0].trim() == want {
-        return Ok(false);
+    let changed = if cur.len() == 1 && cur[0].trim() == want {
+        false
+    } else {
+        Runner::new(&git.common_dir).git_ok(&[
+            "config",
+            "--local",
+            "--replace-all",
+            LANDINGS_FROM_KEY,
+            want,
+        ])?;
+        true
+    };
+    let eff = git.config(LANDINGS_FROM_KEY)?;
+    if eff.as_deref().map(str::trim) != Some(want) {
+        return crate::err(
+            "config",
+            format!(
+                "已写入本地 {LANDINGS_FROM_KEY} = {want}，但当前生效值被更高优先级配置覆盖；\
+                 请检查 git config --show-origin --get-all {LANDINGS_FROM_KEY}"
+            ),
+        );
     }
-    Runner::new(&git.common_dir).git_ok(&[
-        "config",
-        "--local",
-        "--replace-all",
-        LANDINGS_FROM_KEY,
-        want,
-    ])?;
-    Ok(true)
+    Ok(changed)
 }
 
 /// 把本仓库的 `aigit-upstream.role` 设成 `role` 并复核生效值。

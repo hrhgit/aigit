@@ -251,8 +251,9 @@ fn merge_commit(
 }
 
 #[test]
-fn advance_landings_from_vouches_reachable_landings_and_refuses_others() {
+fn config_landings_from_vouches_reachable_landings_and_refuses_others() {
     let lab = quiet_lab("advance-landings-from");
+    let repo = lab.repo();
     let start = lab.main();
     // Prepare a real landing commit `server_l1` on `start`, and a local outside commit `local_c`.
     let (_, change, entry) = queued(&lab, "a", 2, "from-server");
@@ -261,39 +262,22 @@ fn advance_landings_from_vouches_reachable_landings_and_refuses_others() {
     let land_msg = format!("server land\n\nAigit-Change: {change}\nAigit-Version: {version}");
     let server_l1 = commit(&lab, &start, 2, "from-server", &land_msg);
     let local_c = commit(&lab, &start, 2, "from-local", "local work");
-
-    // Validation errors: combining `landings: true` + `landings_from`, bad type, missing commit.
-    let both = advance(
-        &lab,
-        json!({"commit": server_l1, "landings": true, "landings_from": server_l1}),
+    lab.git(
+        &repo,
+        &["update-ref", "refs/aigit/upstream/main", &server_l1],
     );
-    assert_eq!(both.json["error"], "usage", "{}", both.out);
-    let bad_type = advance(&lab, json!({"commit": local_c, "landings_from": 123}));
-    assert_eq!(bad_type.json["error"], "usage", "{}", bad_type.out);
-    let missing = advance(
-        &lab,
-        json!({"commit": local_c, "landings_from": "refs/aigit/no-such-ref"}),
-    );
-    assert_eq!(missing.json["error"], "not_found", "{}", missing.out);
 
     // Move main to `local_c` (an outside commit on local main).
     assert_eq!(advance(&lab, json!({"commit": local_c})).code, 0);
     assert_eq!(lab.main(), local_c);
 
-    // Reversed merge (^1 = server_l1, ^2 = local_c) does NOT continue `local_c`'s first-parent
-    // line: `landings_from` keeps `is_first_parent_ancestor` and refuses without `merge: true`.
-    let reversed = merge_commit(&lab, &server_l1, &local_c, 2, "resolved", "reversed merge");
-    let rev_res = advance(
-        &lab,
-        json!({"commit": reversed, "base": local_c, "landings_from": server_l1}),
-    );
-    assert_eq!(rev_res.json["error"], "not_fast_forward", "{}", rev_res.out);
-    assert_eq!(lab.main(), local_c);
-
-    // Local conflict-resolution merge (^1 = local_c, ^2 = server_l1): refused without
-    // `landings_from`, accepted with `landings_from: server_l1`.
+    // Local conflict-resolution merge (^1 = local_c, ^2 = server_l1): without `aigit.landingsFrom`,
+    // refused with `landing_outside` even if the removed `landings_from` request field is passed.
     let local_merge = merge_commit(&lab, &local_c, &server_l1, 2, "resolved", "merge server");
-    let unvouched = advance(&lab, json!({"commit": local_merge, "base": local_c}));
+    let unvouched = advance(
+        &lab,
+        json!({"commit": local_merge, "base": local_c, "landings_from": server_l1}),
+    );
     assert_eq!(
         unvouched.json["error"], "landing_outside",
         "{}",
@@ -306,14 +290,24 @@ fn advance_landings_from_vouches_reachable_landings_and_refuses_others() {
         unvouched.out
     );
 
-    // A forged commit on top of `local_merge` is still refused even with `landings_from: server_l1`,
+    // Enable `aigit.landingsFrom` pointing to `refs/aigit/upstream/main` (`server_l1`).
+    lab.git(
+        &repo,
+        &["config", "aigit.landingsFrom", "refs/aigit/upstream/main"],
+    );
+
+    // Reversed merge (^1 = server_l1, ^2 = local_c) does NOT continue `local_c`'s first-parent
+    // line: `aigit.landingsFrom` keeps `is_first_parent_ancestor` and refuses without `merge: true`.
+    let reversed = merge_commit(&lab, &server_l1, &local_c, 2, "resolved", "reversed merge");
+    let rev_res = advance(&lab, json!({"commit": reversed, "base": local_c}));
+    assert_eq!(rev_res.json["error"], "not_fast_forward", "{}", rev_res.out);
+    assert_eq!(lab.main(), local_c);
+
+    // A forged commit on top of `local_merge` is still refused even with `aigit.landingsFrom`,
     // and only the forged commit is reported (not `server_l1`).
     let forged_msg = "forged\n\nAigit-Change: deadbeef\nAigit-Version: 0123456789abcdef";
     let forged_after = commit(&lab, &local_merge, 5, "forged", forged_msg);
-    let ref_after = advance(
-        &lab,
-        json!({"commit": forged_after, "base": local_c, "landings_from": server_l1}),
-    );
+    let ref_after = advance(&lab, json!({"commit": forged_after, "base": local_c}));
     assert_eq!(
         ref_after.json["error"], "landing_outside",
         "{}",
@@ -337,10 +331,7 @@ fn advance_landings_from_vouches_reachable_landings_and_refuses_others() {
         "resolved",
         "merge after forged",
     );
-    let ref_before = advance(
-        &lab,
-        json!({"commit": merge_with_forged, "base": local_c, "landings_from": server_l1}),
-    );
+    let ref_before = advance(&lab, json!({"commit": merge_with_forged, "base": local_c}));
     assert_eq!(
         ref_before.json["error"], "landing_outside",
         "{}",
@@ -354,25 +345,18 @@ fn advance_landings_from_vouches_reachable_landings_and_refuses_others() {
     );
     assert_eq!(lab.main(), local_c);
 
-    // Clean conflict-resolution merge succeeds with `landings_from: server_l1`.
-    let ok_merge = advance(
-        &lab,
-        json!({"commit": local_merge, "base": local_c, "landings_from": server_l1}),
-    );
+    // Clean conflict-resolution merge succeeds via `aigit.landingsFrom`.
+    let ok_merge = advance(&lab, json!({"commit": local_merge, "base": local_c}));
     assert_eq!(ok_merge.code, 0, "{}", ok_merge.out);
     assert_eq!(ok_merge.json["advanced"], true, "{}", ok_merge.out);
     assert_eq!(ok_merge.json["merged"], false, "{}", ok_merge.out);
     assert_eq!(lab.main(), local_merge);
 
     // First-parent vouched landing is recognized as a real landing by `reconcile`:
-    // reset main back to `start`, build an external commit on top of `server_l1`, and advance
-    // with `landings_from: server_l1`.
-    lab.git(&lab.repo(), &["update-ref", MAIN, &start]);
+    // reset main back to `start`, build an external commit on top of `server_l1`, and advance.
+    lab.git(&repo, &["update-ref", MAIN, &start]);
     let after_l1 = commit(&lab, &server_l1, 8, "extra", "outside after server landing");
-    let ok_fp = advance(
-        &lab,
-        json!({"commit": after_l1, "base": start, "landings_from": server_l1}),
-    );
+    let ok_fp = advance(&lab, json!({"commit": after_l1, "base": start}));
     assert_eq!(ok_fp.code, 0, "{}", ok_fp.out);
     assert_eq!(lab.main(), after_l1);
     assert_eq!(
@@ -445,7 +429,7 @@ fn invalid_land_here_config_rejects_landing_with_config_error() {
 }
 
 #[test]
-fn config_landings_from_vouches_mirror_and_respects_missing_and_explicit() {
+fn config_landings_from_vouches_mirror_and_treats_missing_as_unset() {
     let lab = quiet_lab("cfg-landings-from");
     let repo = lab.repo();
     let start = lab.main();
@@ -497,22 +481,11 @@ fn config_landings_from_vouches_mirror_and_respects_missing_and_explicit() {
         r_missing.out
     );
 
-    // 3. Explicit `landings_from` overrides config (and missing explicit ref is still `not_found`).
+    // 3. With `aigit.landingsFrom` set to the existing upstream ref, mirror intake advances cleanly.
     lab.git(
         &repo,
         &["config", "aigit.landingsFrom", "refs/aigit/upstream/main"],
     );
-    let r_explicit_bad = advance(
-        &lab,
-        json!({"commit": merged_tip, "landings_from": "refs/aigit/no-such"}),
-    );
-    assert_eq!(
-        r_explicit_bad.json["error"], "not_found",
-        "{}",
-        r_explicit_bad.out
-    );
-
-    // 4. With `aigit.landingsFrom` set to the existing upstream ref, mirror intake advances cleanly.
     let st1 = lab.ok(&repo, &["status", "--no-plugins"]);
     assert_eq!(st1["mirror"]["state"], "level", "{st1}");
     assert!(st1["mirror"]["reason"].is_null(), "{st1}");

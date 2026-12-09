@@ -108,8 +108,9 @@ impl CenterSession {
         self.prepare_inner(true)
     }
 
-    /// Same as `prepare`, but skips `mirror::align` (used by `op: "set_main"` so
-    /// pre-command intake does not move `refs/aigit/main` before `expect` is checked).
+    /// Same as `prepare`, but skips `mirror::align` (used by `op: "advance"`
+    /// with `rewind: true` so pre-command intake does not move `refs/aigit/main`
+    /// before `base` is checked).
     pub fn prepare_without_align(&mut self) -> Result<&Store> {
         self.prepare_inner(false)
     }

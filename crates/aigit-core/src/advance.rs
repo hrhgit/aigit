@@ -18,9 +18,9 @@
 //!   are. A conflict is refused with the files (`conflict`).
 //! - Commits from outside are not landings: one that carries a landing's
 //!   trailers is refused (`landing_outside`), unless the caller follows a
-//!   center that lands (`landings: true`) or vouches for commits reachable from
-//!   a given commit (`landings_from`); even then only versions this center has
-//!   count (`landing.rs`).
+//!   center that lands (`landings: true`) or `aigit.landingsFrom` points to a
+//!   ref whose reachable commits are vouched for; even then only versions this
+//!   center has count (`landing.rs`).
 //! - Main moves only from the main it was read at; moved meanwhile, it is
 //!   all read again, a few times at most (`main_moved`).
 use crate::error::{Error, Result, err};
@@ -34,8 +34,8 @@ use serde_json::{Value, json};
 const TRIES: usize = 5;
 
 /// Optional git config naming a ref whose reachable landing commits are vouched
-/// for whenever `advance` is called without `landings: true` or explicit
-/// `landings_from`. Unset by default; a missing ref is treated as unset.
+/// for whenever `advance` is called without `landings: true`. Unset by default;
+/// a missing ref is treated as unset.
 pub const LANDINGS_FROM_KEY: &str = "aigit.landingsFrom";
 
 /// Resolve `aigit.landingsFrom` to a commit id when configured and present.
@@ -56,7 +56,6 @@ pub struct Ask<'a> {
     pub base: Option<&'a str>,
     pub merge: bool,
     pub landings: bool,
-    pub landings_from: Option<&'a str>,
     pub rewind: bool,
     pub message: Option<&'a str>,
     pub why: Option<&'a str>,
@@ -66,9 +65,6 @@ pub struct Ask<'a> {
 pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
     if ask.rewind && ask.merge {
         return err("usage", "rewind 和 merge 不能同时写");
-    }
-    if ask.landings && ask.landings_from.is_some() {
-        return err("usage", "landings 和 landings_from 不能同时写");
     }
     let found = |spec: &str| -> Result<String> {
         if spec.is_empty() || spec.starts_with('-') || spec.contains(['\n', '\r', '\0']) {
@@ -87,10 +83,10 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
         return advance_rewind(store, &commit, base, ask.why);
     }
     let base = ask.base.map(found).transpose()?;
-    let landings_from = match ask.landings_from {
-        Some(spec) => Some(found(spec)?),
-        None if !ask.landings => configured_landings_from(store)?,
-        None => None,
+    let landings_from = if !ask.landings {
+        configured_landings_from(store)?
+    } else {
+        None
     };
     for _ in 0..TRIES {
         let main = store.reconcile_for_write()?;
@@ -112,7 +108,7 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
         }
         // Following a center that lands (`landings: true`), its main is taken
         // as it is: its first-parent line is the one that counts. With
-        // `landings_from`, `commit` is still an outside commit (e.g. a local
+        // `aigit.landingsFrom`, `commit` is still an outside commit (e.g. a local
         // conflict-resolution merge), so main must stay on its own first-parent
         // line (`is_first_parent_ancestor`).
         let continues = if ask.landings {
@@ -152,7 +148,7 @@ fn answer(store: &Store, main: &str, from: &str, merged: bool) -> Result<Value> 
 }
 
 /// Refuse commits in `commit` and not in `main` (nor reachable from
-/// `landings_from`, when vouched by the caller) that carry a landing's
+/// `aigit.landingsFrom`, when configured) that carry a landing's
 /// trailers: only the queue lands.
 fn outside_only(
     store: &Store,

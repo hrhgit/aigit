@@ -46,7 +46,7 @@
 - `paths`：这个回答说的是哪几个文件（文件名的列表）。不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里，接 agent 的插件可以把话只挂在这几个文件上。不是文件名的列表时按不放行。
 - `infra: true`（只对不放行 `deny` 有用）：表示插件自己遇到了环境或协议故障（不是内容审查拒绝），内核照环境故障记入 `detail.infra: true`、`detail.kind: "infra"` 与 `hook_infra` 中心级警报（`stage: "cancel"` 时带在 `cancel_refused` 的 `data` 里）。
 - `ask_cancel: true`（只对还要等有用）：这个请求拿到别处去了，取消或原位换版本之前要先问你，见下面。
-- `auto: true`（只对还要等有用）：我会自己接着办，结果出来会收尾。记进请求的 `detail.auto` 和 `waiting` 事件。带 `auto: true` 时，`aigit land` / `aigit revert` 说“已交给 `<程序>`，会自动收尾”并返回退出码 0（不再提示 `aigit queue retry`）；`aigit queue wait` 遇到带 `auto: true` 的等待会接着等到终结或到时限。`aigit.landHere = false` 产生的等待记成 `by: "aigit.landHere"`（说明“本机设了不落地，要别处来落”），不带 `auto` 也不带 `ask_cancel`。
+- `auto: true`（只对还要等有用）：我会自己接着办，结果出来会收尾。记进请求的 `detail.auto` 和 `waiting` 事件。带 `auto: true` 时，`aigit land` / `aigit revert` 说“已交给 `<程序>`，会自动收尾”并返回退出码 0（不再提示 `aigit queue retry`）；`aigit queue wait` 遇到带 `auto: true` 的等待会接着等到终结或到时限。`aigit.landHere = false` 的等待形态见 `../core/main-branch.md` 的“这个中心跟着别的中心”。
 
 标准输出是带 `decision` 的 JSON 对象时，按 `decision` 算：只认 `allow`、`deny`、`pending` 三个值，别的值（拼错的、以后才有的、不是字符串的）一律按不放行，原因里写着它答了什么。答 `allow` 或 `pending` 却退出非 0，也按不放行，原因照“不放行”那样取输出的文字。
 

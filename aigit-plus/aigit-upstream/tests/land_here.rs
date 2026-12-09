@@ -339,3 +339,56 @@ fn client_config_sets_landings_from_and_mirror_accepts_server_merge() {
         "uninstall 应清除 aigit.landingsFrom"
     );
 }
+
+#[test]
+fn wrong_landings_from_alarms_not_installed_and_errors_on_resolved_merge() {
+    let w = World::new("landings-from-guard");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let git_bin = aigit_plugin_kit::platform::git_program();
+
+    w.edit(&b, "f0.txt", 1, "from-beta");
+    w.ok(&b.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&b);
+    w.sync(&b);
+    w.server_queue_run();
+
+    std::fs::write(a.repo.join("f0.txt"), "from-alpha\n2\n3\n4\n5\n").unwrap();
+    w.git(&a.repo, &["commit", "-q", "-am", "alpha main edit"]);
+    w.sync(&a);
+
+    // 手工把 aigit.landingsFrom 改成错误引用：不悄悄当成未担保，应报 not_installed 警报，
+    // 且遇到解冲突合并提交时直接报 config 错而非把服务器真落地错报成 landing_outside。
+    w.git(
+        &a.repo,
+        &[
+            "config",
+            "--local",
+            "aigit.landingsFrom",
+            "refs/heads/wrong",
+        ],
+    );
+    let merged = w
+        .cmd(git_bin, &a.repo)
+        .args(["merge", "--no-edit", "refs/aigit/upstream/main"])
+        .output()
+        .unwrap();
+    assert!(!merged.status.success(), "应产生文本冲突");
+    std::fs::write(a.repo.join("f0.txt"), "resolved\n2\n3\n4\n5\n").unwrap();
+    w.git(&a.repo, &["add", "f0.txt"]);
+    w.git(&a.repo, &["commit", "-q", "-m", "merge server main"]);
+
+    let res = w.aigit(&a.repo, &["upstream", "--json"]);
+    assert_ne!(res.code, 0, "错误 landingsFrom 下应显式报错：{}", res.out);
+    assert_eq!(res.json["error"], "config", "{}", res.out);
+    let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
+    assert!(
+        st["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().any(|x| x["kind"] == "not_installed"
+                && x["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("aigit.landingsFrom")))),
+        "应记 not_installed 警报并指出 aigit.landingsFrom：{st}"
+    );
+}
