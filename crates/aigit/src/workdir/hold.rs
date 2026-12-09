@@ -14,7 +14,7 @@
 //! holder lets go of its own. It is written with the directory's lock held,
 //! so once `hold` returns, no command that brings main in is under way.
 use super::{LOCK, WorkDir, take_lock};
-use aigit_core::error::{Result, err};
+use aigit_core::error::Result;
 use aigit_core::hook;
 use aigit_core::store::{Store, now};
 use serde_json::{Value, json};
@@ -71,13 +71,7 @@ pub(crate) fn held(gitdir: &Path) -> bool {
 /// `aigit hold`: hold the directory around `start` for `ask.secs` under
 /// `ask.key`, or let go of that hold, or only say what holds it.
 pub fn hold(store: &Store, start: &Path, ask: &Ask) -> Result<Value> {
-    if !hook::plain(ask.key) {
-        let shown = ask.key.escape_debug();
-        return err(
-            "usage",
-            format!("--key {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"),
-        );
-    }
+    hook::check_plain("--key", ask.key)?;
     let (root, gitdir) = WorkDir::find(store, start)?;
     let file = holds_dir(&gitdir).join(ask.key);
     if ask.release || ask.secs.is_some() {

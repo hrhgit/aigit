@@ -378,7 +378,33 @@ fn work_events_lines(r: &Value) -> Vec<String> {
     lines
 }
 
+fn bare_center_text(r: &Value) -> String {
+    let mut lines = vec![format!("主干 {}（裸仓库中心）", short(&r["main"]))];
+    let has_alarm_section = r["queue_alarms"].is_array() || r["plugins"].is_array();
+    let mirror_msg = mirror_line(&r["mirror"]);
+    let mirror_as_alarm = has_alarm_section && r["mirror"]["alarm"] == true;
+    if !mirror_as_alarm {
+        lines.extend(mirror_msg.clone());
+    }
+    lines.extend(main_note_lines(&r["main_note"]));
+    let entries: Vec<String> = items(&r["queue"]).map(entry_line).collect();
+    if entries.is_empty() {
+        lines.push("队列是空的。".to_string());
+    } else {
+        lines.push(format!("队列（{} 条）：", entries.len()));
+        lines.extend(entries.into_iter().map(|l| format!("  {l}")));
+    }
+    if has_alarm_section {
+        let mirror_alarm = mirror_as_alarm.then_some(mirror_msg).flatten();
+        lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
+    }
+    lines.join("\n")
+}
+
 pub(crate) fn work_text(r: &Value) -> String {
+    if r["workdir"].is_null() {
+        return bare_center_text(r);
+    }
     let st = &r["status"];
     let mut lines = work_header_lines(r, st);
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));

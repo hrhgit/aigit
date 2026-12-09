@@ -207,6 +207,9 @@ pub(crate) enum PluginCmd {
         name: String,
         #[command(flatten)]
         points: plugin::Points,
+        /// 只订阅这几种事件（配合 --on-event，写进 aigit.<名字>.events，可以重复）
+        #[arg(long = "events", value_name = "种类")]
+        events: Vec<String>,
     },
     /// 撤掉插件的登记（不说点时每个点都撤）
     Remove {

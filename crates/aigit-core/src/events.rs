@@ -219,6 +219,41 @@ pub fn events(store: &Store, ask: &Ask<'_>) -> Result<Value> {
     snapshot(store, |db| read_in(store, db, ask))
 }
 
+/// Scan up to `limit` events after `since` matching `only` in one WAL snapshot.
+/// Returns `(matching_events, scanned_to)` where `scanned_to` is the highest
+/// sequence number examined in this snapshot (the last matching event when the
+/// batch hit `limit`, or the snapshot's `MAX(seq)` when fewer than `limit`
+/// matched) so internal cursors such as `event_seen:<plugin>` advance past
+/// unmatched events without rescanning.
+pub fn scan_kinds(
+    store: &Store,
+    since: i64,
+    limit: i64,
+    only: &[&str],
+) -> Result<(Vec<Value>, i64)> {
+    let capped = limit.clamp(1, 100_000);
+    snapshot(store, |db| {
+        let kinds = Kinds { only, skip: &[] };
+        let found = query_events(db, since, None, None, capped, kinds)?;
+        let scanned_to = if (found.len() as i64) < capped {
+            db.query_row(
+                "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1",
+                params![since],
+                |r| r.get::<_, i64>(0),
+            )?
+        } else {
+            found.last().map_or(since, |row| row.0)
+        };
+        let list = rows_to_json(found);
+        let next = list
+            .last()
+            .and_then(|e| e["seq"].as_i64())
+            .unwrap_or(since)
+            .max(scanned_to);
+        Ok((list, next))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

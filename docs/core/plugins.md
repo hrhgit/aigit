@@ -7,7 +7,7 @@
 | 来往 | 怎么接上 | aigit 给它什么 | 它怎么回答 |
 |---|---|---|---|
 | 落地前被问 | `aigit plugin add <名字> --pre-land`（写 `aigit.preLand`） | 参数 `pre-land`；标准输入是候选的 JSON | 放行、不放行、还要等，见 `merge.md` 的“落地前问 hook” |
-| 有事件时被告诉 | `aigit plugin add <名字> --on-event`（写 `aigit.onEvent`） | 参数 `on-event`；标准输入一行一个事件 | 退出码 0 表示接住了 |
+| 有事件时被告诉 | `aigit plugin add <名字> --on-event [--events <种类>…]`（写 `aigit.onEvent` 与可选 `aigit.<名字>.events`） | 参数 `on-event`；标准输入一行一个事件 | 退出码 0 表示接住了 |
 | 被问情况 | `aigit plugin add <名字> --status`（写 `aigit.status`） | 参数 `status --json`，`aigit status` 时 | 一个 JSON 对象，`alarms`、`held` 汇总进 `aigit status` |
 | 加命令 | 不用登记 | `aigit <名字> 参数…` 原样转给它，在运行命令的那个目录里；`--json` 写在名字前面也交给它；找不到程序报 `plugin_not_found` | 它的退出码就是这条命令的退出码 |
 | 自己去查、去做 | 不用登记 | 所有命令加 `--json`；`aigit request`（`--stream` 时一行一个）；`aigit events --since N --kind K --wait S`；`aigit queue wait <号>` | |
@@ -18,7 +18,7 @@
 
 **插件程序在哪，由登记说了算。** `aigit plugin add` 在 PATH 上找到 `aigit-<名字>` 时，把它的完整路径记在本仓库配置 `aigit.<名字>.program` 里（再 `add` 一次按当时的 PATH 重记；没找到时原来记的不动）。之后找这个插件只有一种找法（`hook::locate`）：有这条配置就用它，没有才在调用者的 PATH 上找。三个点和 `aigit <名字>` 都这样找，所以后台的队列处理程序、送事件的程序、`aigit status` 和人敲的命令，不管各自的 PATH 是什么，找到的是同一个程序。记下的程序不在了就明说（带着配置名），不去 PATH 上另找；每个点都撤掉时这条配置也撤掉。照的是 git 的 `core.hooksPath`：钩子在哪由仓库的配置说，不由调用者的环境说。没照 `GIT_EXEC_PATH` 加一个仓库级的目录列表，是因为一个列表还是要有人去配，配之前的问题照旧；登记时记下，装插件的那一步就顺带配好了。
 
-`aigit plugin ls` 列出三个点上登记的每个程序：找到的程序在哪里，找不到是为什么；被告诉事件的程序还有多少个事件没送到，上次为什么没送成。`aigit status` 并行问 `status` 点上的每个程序（插件是 `aigit-<名字> status --json`，单个时限 `aigit.pluginStatusTimeout`，默认 2 秒），把警报和未交出的话汇总到 `plugins` 字段；找不到程序、超时或输出不是 JSON 对象时记为 `ok: false` 并写明原因。只接事件、只在落地前被问的插件不用写 `status`，也就不被问。过渡：`status` 点上一个都没有（文件和名字都没有）时，照旧问 `aigit.preLand`、`aigit.onEvent` 里的每个插件；aigit-plus 的插件 `install` 时已登记 `--status`，重跑一次 `install` 就换过来。这段兼容写在 `crates/aigit/src/plugin_status.rs` 的 `legacy`，2027-03-01 以后删。
+`aigit plugin ls` 列出三个点上登记的每个程序：找到的程序在哪里，找不到是为什么；被告诉事件的程序订阅了哪些种类（`events`，空数组表示全部）、还有多少个事件没送到，上次为什么没送成。`aigit status` 并行问 `status` 点上的每个程序（插件若在 `.git/aigit/<名字>/status.json` 写了状态文件则直接读文件不起进程，否则运行 `aigit-<名字> status --json`，单个时限 `aigit.pluginStatusTimeout`，默认 2 秒），把警报和未交出的话汇总到 `plugins` 字段；找不到程序、超时或输出不是 JSON 对象时记为 `ok: false` 并写明原因。只接事件、只在落地前被问的插件不用写 `status`，也就不被问。过渡：`status` 点上一个都没有（文件和名字都没有）时，照旧经 `hook::programs` 问 `aigit.preLand`、`aigit.onEvent` 里的每个插件（报错同样带配置键名）；aigit-plus 的插件 `install` 时已登记 `--status`，重跑一次 `install` 就换过来。这段兼容写在 `crates/aigit/src/plugin_status.rs` 的 `legacy`，2027-03-01 以后删。
 
 ## 有事件时告诉
 

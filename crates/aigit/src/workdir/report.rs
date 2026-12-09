@@ -22,18 +22,45 @@ pub(super) enum ReportMode {
     Sync,
 }
 
-/// `aigit status [--no-plugins]`: gather workdir, mirror, hook, notes, overdue
-/// queue alarms, and (after releasing the workdir lock) plugin status reports.
+/// `aigit status [--no-plugins]`: gather workdir (or bare center), mirror, hook,
+/// notes, overdue queue alarms, and (after releasing the workdir lock) plugin
+/// status reports. In a bare repository, returns the center portion (main,
+/// queue, alarms, plugins) with workdir fields set to `null`.
 pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Value> {
-    let (mut r, wd_root) = {
-        let mut wd = WorkDir::open(store, dir)?;
-        let mut r = report_with(store, &mut wd, Outcome::default(), ReportMode::Status)?;
-        let main = r["main"].as_str().map(str::to_string);
-        r["mirror"] = mirror::state_at(store, main.as_deref())?;
-        if let Some(hook) = mainhook::status(store, &wd.root)? {
-            r["main_hook"] = hook;
+    let (mut r, plugin_cwd) = match WorkDir::open(store, dir) {
+        Ok(mut wd) => {
+            let mut r = report_with(store, &mut wd, Outcome::default(), ReportMode::Status)?;
+            let main = r["main"].as_str().map(str::to_string);
+            r["mirror"] = mirror::state_at(store, main.as_deref())?;
+            if let Some(hook) = mainhook::status(store, &wd.root)? {
+                r["main_hook"] = hook;
+            }
+            (r, wd.root.clone())
         }
-        (r, wd.root.clone())
+        Err(e) if e.code == "not_a_workdir" && store.git.config_bool("core.bare", false) => {
+            let main = store.reconcile()?;
+            let machine = store.machine_id()?;
+            let merge_rules = store.policy()?.fingerprint.clone();
+            let mirror = mirror::state_at(store, Some(&main))?;
+            let queue = ask(store, json!({"op": "queue", "all": false}))?;
+            let r = json!({
+                "workdir": Value::Null,
+                "branch": Value::Null,
+                "main": main,
+                "machine": machine,
+                "merge_rules": merge_rules,
+                "base": Value::Null,
+                "head": Value::Null,
+                "behind": Value::Null,
+                "mirror": mirror,
+                "queue": queue["entries"],
+                "status": Value::Null,
+                "events": [],
+                "carried": [],
+            });
+            (r, store.git.common.clone())
+        }
+        Err(e) => return Err(e),
     };
     let main = r["main"].as_str().map(str::to_string);
     r["main_note"] =
@@ -45,7 +72,7 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
     r["plugins"] = if no_plugins || plugin_status::in_plugin_status() {
         json!([])
     } else {
-        plugin_status::collect(store, &wd_root)?
+        plugin_status::collect(store, &plugin_cwd)?
     };
     Ok(r)
 }

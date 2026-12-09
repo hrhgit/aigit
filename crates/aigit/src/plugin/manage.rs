@@ -1,0 +1,313 @@
+//! Plugin registration (`aigit plugin ls|add|remove`) and external subcommand
+//! dispatch (`aigit <name> …`).
+use super::{FAILED, KEY, POINT, SEEN, failure, seen, subscribed_events};
+use crate::plugin_status;
+use crate::text::{lines_or, s};
+use aigit_core::error::{Error, Result, err};
+use aigit_core::{Git, Store, events, hook, platform, queue};
+use serde_json::{Value, json};
+use std::ffi::OsString;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+/// Everyone named, at every point, and how each stands.
+pub fn list(store: &Store) -> Result<Value> {
+    let last = events::last_event(store)?;
+    store.durable_to(last)?; // told: one may start counting from it
+    let mut rows = vec![];
+    for (point, key) in all_points() {
+        for program in hook::programs(store, point, key)? {
+            let mut row = json!({
+                "point": point, "name": program.name, "program": program.shown(point),
+                "path": program.path.as_ref().ok().map(|path| path.to_string_lossy().into_owned()),
+                "problem": program.path.as_ref().err().map(|m| m.message.as_str()),
+            });
+            if point == POINT {
+                let at = seen(store, &program.name)?;
+                row["behind"] = json!(at.map_or(0, |at| (last - at).max(0)));
+                row["failed"] = failure(store, &program.name).unwrap_or(Value::Null);
+                row["events"] = json!(subscribed_events(store, &program.name)?);
+            }
+            rows.push(row);
+        }
+    }
+    Ok(json!({"plugins": rows, "last_event": last}))
+}
+
+pub fn list_text(listed: &Value) -> String {
+    let line = |row: &Value| {
+        let what = match row["point"].as_str() {
+            Some(POINT) => "有事件时告诉",
+            Some(plugin_status::POINT) => "问情况",
+            _ => "落地前问",
+        };
+        let mut line = format!("{what} {}", s(&row["program"]));
+        if let Some(problem) = row["problem"].as_str() {
+            line.push_str(&format!("：{problem}"));
+        }
+        if let Some(behind) = row["behind"].as_i64().filter(|behind| *behind > 0) {
+            line.push_str(&format!("，还有 {behind} 个事件没送"));
+        }
+        if let Some(why) = row["failed"]["why"].as_str() {
+            let why = hook::tail(why.lines().last().unwrap_or(""), 200);
+            line.push_str(&format!("，上次没送成：{why}"));
+        }
+        line
+    };
+    lines_or(&listed["plugins"], line, "没有登记的程序")
+}
+
+fn check_name(name: &str) -> Result<()> {
+    hook::check_plain("插件名", name)
+}
+
+/// The points a plugin can be registered at, and their keys: asked before a
+/// landing, told of events, asked how it stands for `aigit status`.
+fn all_points() -> [(&'static str, &'static str); 3] {
+    [
+        (queue::POINT, queue::KEY),
+        (POINT, KEY),
+        (plugin_status::POINT, plugin_status::KEY),
+    ]
+}
+
+/// Which points `aigit plugin add|remove` is about.
+#[derive(Clone, Copy, Default, clap::Args)]
+pub struct Points {
+    /// 落地前问它（aigit.preLand）
+    #[arg(long)]
+    pub pre_land: bool,
+    /// 有事件时告诉它（aigit.onEvent）
+    #[arg(long)]
+    pub on_event: bool,
+    /// aigit status 问它的情况（aigit.status）
+    #[arg(long)]
+    pub status: bool,
+}
+
+impl Points {
+    /// The points chosen, with their keys; with none chosen and `default_all`, every one.
+    fn chosen(self, default_all: bool) -> Result<Vec<(&'static str, &'static str)>> {
+        let none = !self.pre_land && !self.on_event && !self.status;
+        let wanted = [self.pre_land, self.on_event, self.status];
+        let list: Vec<_> = all_points()
+            .into_iter()
+            .zip(wanted)
+            .filter(|(_, on)| *on || (none && default_all))
+            .map(|(point, _)| point)
+            .collect();
+        if list.is_empty() {
+            return err(
+                "usage",
+                "请说明登记在哪个点：--on-event、--pre-land 或 --status（可以写几个）",
+            );
+        }
+        Ok(list)
+    }
+}
+
+/// Register plugin `name` on the chosen points in local git config
+/// (idempotent), optionally record subscribed `events` under
+/// `aigit.<name>.events` (requires `--on-event`), and write down where its
+/// program is now (`hook::program_key`).
+pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Result<Value> {
+    check_name(name)?;
+    let list = points.chosen(false)?;
+    if !events.is_empty() && !points.on_event {
+        return err("usage", "--events 只能和 --on-event 一起用");
+    }
+    let mut want_events = Vec::new();
+    for kind in events {
+        hook::check_plain("事件种类", kind)?;
+        if !want_events.contains(kind) {
+            want_events.push(kind.clone());
+        }
+    }
+    let git = Git::new(common);
+    let mut changed = false;
+    for (_, key) in &list {
+        if !git.config_local_all(key)?.iter().any(|v| v == name) {
+            git.config_local_add(key, name)?;
+            changed = true;
+        }
+    }
+    let ev_key = hook::events_key(name);
+    if !want_events.is_empty() {
+        let before_events = git.config_local_all(&ev_key)?;
+        if before_events != want_events {
+            if !before_events.is_empty() {
+                git.config_local_unset_all(&ev_key, None)?;
+            }
+            for kind in &want_events {
+                git.config_local_add(&ev_key, kind)?;
+            }
+            changed = true;
+        }
+    }
+    let key = hook::program_key(name);
+    let before = git.config_local_all(&key)?.pop();
+    let found = platform::find_program(&format!("aigit-{name}"));
+    let found = found.map(|path| path.to_string_lossy().into_owned());
+    if let Some(path) = &found
+        && before.as_ref() != Some(path)
+    {
+        git.config_local_set(&key, path)?;
+        changed = true;
+    }
+    let points_list: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
+    let mut out = json!({
+        "name": name,
+        "installed": true,
+        "changed": changed,
+        "points": points_list,
+        "program": found.or(before),
+    });
+    if points.on_event {
+        out["events"] = json!(git.config_all(&ev_key)?);
+    }
+    Ok(out)
+}
+
+/// Remove plugin `name` from the chosen points (every one if none is
+/// given). Also removes `aigit.<name>.events` when removing `on-event`,
+/// removes `.git/aigit/<name>/status.json` when removing `status`, and forgets
+/// `aigit.<name>.program` once off every point.
+pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
+    check_name(name)?;
+    let list = points.chosen(true)?;
+    let git = Git::new(common);
+    let pattern = format!("^[ \t]*{}[ \t]*$", name.replace('.', r"\."));
+    let mut changed = false;
+    for (_, key) in &list {
+        if git.config_local_all(key)?.iter().any(|v| v == name) {
+            git.config_local_unset_all(key, Some(&pattern))?;
+            changed = true;
+        }
+    }
+    let removing_on_event = list.iter().any(|(p, _)| *p == POINT);
+    if removing_on_event {
+        let ev_key = hook::events_key(name);
+        if !git.config_local_all(&ev_key)?.is_empty() {
+            git.config_local_unset_all(&ev_key, None)?;
+            changed = true;
+        }
+    }
+    let mut left = false;
+    for (_, key) in all_points() {
+        left |= git.config_local_all(key)?.iter().any(|v| v == name);
+    }
+    let key = hook::program_key(name);
+    if !left && !git.config_local_all(&key)?.is_empty() {
+        git.config_local_unset_all(&key, None)?;
+    }
+    let mut still = vec![];
+    for (point, key) in &list {
+        if git.config_all(key)?.iter().any(|v| v == name) {
+            still.push(*point);
+        }
+    }
+    if !git.config_all(KEY)?.iter().any(|v| v == name)
+        && let Ok(store) = Store::open(common)
+    {
+        let seen_key = format!("{SEEN}:{name}");
+        let failed_key = format!("{FAILED}:{name}");
+        store.delete_metas(&[&seen_key, &failed_key])?;
+    }
+    let removing_status = list.iter().any(|(p, _)| *p == plugin_status::POINT);
+    if removing_status
+        && !git
+            .config_all(plugin_status::KEY)?
+            .iter()
+            .any(|v| v == name)
+    {
+        let file = plugin_status::status_file(&common.join("aigit"), name);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let points_list: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
+    Ok(json!({
+        "name": name,
+        "installed": !still.is_empty(),
+        "changed": changed,
+        "points": points_list,
+        "still": still,
+    }))
+}
+
+fn point_keys(points: &Value) -> String {
+    let said: Vec<&str> = points
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let keys: Vec<&str> = all_points()
+        .into_iter()
+        .filter(|(point, _)| said.contains(point))
+        .map(|(_, key)| key)
+        .collect();
+    keys.join("、")
+}
+
+pub fn add_text(r: &Value) -> String {
+    let (name, keys) = (s(&r["name"]), point_keys(&r["points"]));
+    if r["changed"] == true {
+        format!("已把插件 {name} 登记到 {keys}")
+    } else {
+        format!("插件 {name} 已经登记在 {keys}")
+    }
+}
+
+pub fn remove_text(r: &Value) -> String {
+    let (name, keys) = (s(&r["name"]), point_keys(&r["points"]));
+    let mut text = if r["changed"] == true {
+        format!("已从 {keys} 撤掉插件 {name}")
+    } else {
+        format!("插件 {name} 没有登记在本仓库的 {keys}")
+    };
+    if r["still"].as_array().is_some_and(|still| !still.is_empty()) {
+        let still = point_keys(&r["still"]);
+        text.push_str(&format!(
+            "；{still} 里还有它，登记在本仓库以外的配置里（全局、系统或 include），要在那里撤掉"
+        ));
+    }
+    text
+}
+
+/// `aigit <name> …` for a name we do not know runs the plugin of that name:
+/// the program `aigit-<name>`, found the way the plugins named for a point
+/// are (`hook::locate`), so that one plugin is the same program wherever it
+/// is called from. Returns the plugin's exit code.
+pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result<i32> {
+    let name = args
+        .first()
+        .map(|a| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let program = format!("aigit-{name}");
+    if !hook::plain(&name) {
+        return err("usage", format!("不认识的命令：{name}"));
+    }
+    let found = match Store::common_dir(dir) {
+        Ok(common) => hook::locate(&Git::new(&common), &name).map_err(|m| m.message),
+        Err(_) => platform::find_program(&program).ok_or_else(|| format!("没有找到程序 {program}")),
+    };
+    let path = match found {
+        Ok(path) => path,
+        Err(why) => {
+            let text = format!("不认识的命令：{name}（{why}）");
+            let data = json!({"name": name, "program": program});
+            return Err(Error::new("plugin_not_found", text).with(data));
+        }
+    };
+    let mut cmd = platform::hook_command(&path);
+    cmd.args(&args[1.min(args.len())..]).current_dir(dir);
+    hook::as_command(&mut cmd, switched_dir);
+    match cmd.status() {
+        Ok(status) => Ok(status.code().unwrap_or(1)),
+        Err(e) => err("usage", format!("没能运行 {}：{e}", path.display())),
+    }
+}

@@ -408,9 +408,13 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 };
                 out(r, text)
             }
-            PluginCmd::Add { name, points } => {
+            PluginCmd::Add {
+                name,
+                points,
+                events,
+            } => {
                 let common = Store::common_dir(&dir)?;
-                let r = plugin::add(&common, &name, points)?;
+                let r = plugin::add(&common, &name, points, &events)?;
                 told(r, plugin::add_text)
             }
             PluginCmd::Remove { name, points } => {

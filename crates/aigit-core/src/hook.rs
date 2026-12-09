@@ -78,6 +78,20 @@ pub fn plain(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(part)
 }
 
+/// Single invalid-name message shared by hooks, plugins, and holds.
+pub fn bad_name_message(label: &str, name: &str) -> String {
+    let shown = name.escape_debug();
+    format!("{label} {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头")
+}
+
+/// Validate a plain identifier (`plain(name)`), returning a `usage` error on failure.
+pub fn check_plain(label: &str, name: &str) -> Result<()> {
+    if plain(name) {
+        return Ok(());
+    }
+    crate::error::err("usage", bad_name_message(label, name))
+}
+
 /// Who there is for `point`, by name: "" for the file `hooks/<point>` if
 /// there is one, then every name under `key` in the configuration, in the
 /// order written there. A name written twice counts once.
@@ -98,6 +112,12 @@ pub fn names(store: &Store, point: &str, key: &str) -> Result<Vec<String>> {
 /// down when it is registered (`aigit plugin add`): `aigit.<name>.program`.
 pub fn program_key(name: &str) -> String {
     format!("aigit.{name}.program")
+}
+
+/// The multi-valued configuration key listing which event kinds plugin `name`
+/// subscribes to (`aigit.<name>.events`). Absent means all event kinds.
+pub fn events_key(name: &str) -> String {
+    format!("aigit.{name}.events")
 }
 
 /// Where plugin `name`'s program `aigit-<name>` is: the one written down
@@ -145,12 +165,9 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
                 message: format!("hooks/{point} 不见了"),
             })
         } else if !plain(&name) {
-            let shown = name.escape_debug();
             Err(Missing {
                 kind: InfraKind::BadConfig,
-                message: format!(
-                    "配置 {key} 里的名字 {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头"
-                ),
+                message: bad_name_message(&format!("配置 {key} 里的名字"), &name),
             })
         } else {
             locate(&store.git, &name).map_err(|mut why| {

@@ -14,6 +14,10 @@ git notes --ref=aigit append -m "tests: pass" <主干上的提交>
 
 测试类插件（如 `aigit-test`）使用来源 `tests`：通过时第一行写 `tests: pass`（可带括号列块名），失败时第一行写 `tests: fail`，段内附给人看的明细行，并在有确定失败归因时附结构化 `culprit: <完整提交号>` 行（时好时坏不写 `culprit:`）。`aigit-plugin-kit::notes` 提供统一的按来源取末段与 `tests:` 段落读写实现，供测试插件写入、交叉检查和网页等插件直接读取（不再嵌套调 `aigit test status`）。
 
+## 不起进程给 `aigit status` 报情况
+
+登记在 `aigit.status` 里的插件，除了响应 `aigit-<名字> status --json`，还可以把同样结构的 JSON 原子写到自己数据目录下的 `.git/aigit/<名字>/status.json`（先写临时文件再 `rename` 到位）。`aigit status` 发现这个文件存在时直接读文件并按同样规则解析，不再起插件进程；文件不存在时照旧起 `aigit-<名字> status --json`。插件从 `status` 撤掉（`aigit plugin remove <名字>`）时，这个文件会一并删除。
+
 ## 看插件的情况
 
 ```
