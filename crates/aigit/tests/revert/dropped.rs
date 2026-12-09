@@ -395,7 +395,10 @@ fn unrelated_conflicting_edit_on_main_does_not_drop_tracked_landing() {
 fn traced_merge_trees(lab: &Lab, dir: &std::path::Path, name: &str, args: &[&str]) -> usize {
     let trace = lab.root.join(name);
     std::fs::create_dir_all(&trace).unwrap();
-    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let traced = [
+        ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ("AIGIT_NO_RUNNER", "1"),
+    ];
     let r = lab.run(dir, args, &traced, None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     let mut count = 0;
@@ -448,7 +451,7 @@ fn dropped_checks_avoid_merge_tree_storm_with_library() {
     drop(db);
 
     // 1. Carrier status must report all 5 dropped landings with 0 merge-tree processes.
-    let st = lab.ok(&w2, &["status", "--no-plugins"]);
+    let st = lab.quiet(&w2, &["status", "--no-plugins"]);
     assert_eq!(st["carried"].as_array().unwrap().len(), 5, "{st}");
     assert_eq!(
         traced_merge_trees(&lab, &w2, "t-status", &["status", "--no-plugins"]),
@@ -520,7 +523,7 @@ fn carrier_disjoint_edit_on_dropped_file_avoids_merge_tree() {
 
     let mt = traced_merge_trees(&lab, &w2, "t-disjoint", &["status", "--no-plugins"]);
     assert_eq!(mt, 0, "disjoint carrier edit should avoid git merge-tree");
-    let st = lab.ok(&w2, &["status", "--no-plugins"]);
+    let st = lab.quiet(&w2, &["status", "--no-plugins"]);
     assert_eq!(st["carried"].as_array().unwrap().len(), 1, "{st}");
     let cached: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
         .unwrap()
@@ -559,7 +562,12 @@ fn deferred_dropped_cleanup_runs_on_next_uncontended_reconcile() {
     let restored = lab.git(&repo, &["rev-parse", "HEAD"]);
     lab.git(&repo, &["update-ref", "refs/aigit/main", &restored]);
     let req = serde_json::json!({"op": "main"}).to_string();
-    let held = lab.run(&repo, &["request"], &[("AIGIT_TEST_HELD", "1")], Some(&req));
+    let held = lab.run(
+        &repo,
+        &["request"],
+        &[("AIGIT_TEST_HELD", "1"), ("AIGIT_NO_RUNNER", "1")],
+        Some(&req),
+    );
     assert_eq!(held.code, 0, "{} {}", held.out, held.err);
     assert_eq!(
         count_dropped(),
@@ -568,7 +576,7 @@ fn deferred_dropped_cleanup_runs_on_next_uncontended_reconcile() {
     );
 
     // Next non-contended reconcile (without advancing main) prunes the resolved row.
-    let next = lab.run(&repo, &["request"], &[], Some(&req));
+    let next = lab.run(&repo, &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&req));
     assert_eq!(next.code, 0, "{} {}", next.out, next.err);
     assert_eq!(
         count_dropped(),
