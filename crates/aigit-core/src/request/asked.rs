@@ -57,6 +57,7 @@ pub(super) fn withdrawn_unqueued_json(id: &str) -> Value {
         "withdrawn": true,
         "replaced": false,
         "queued": false,
+        "live": Value::Null,
     })
 }
 

@@ -95,6 +95,7 @@ pub(crate) fn ask_replace_holders(store: &Store, id: i64) -> Result<()> {
 
 fn ask_cancel_holders_with(store: &Store, ids: &[i64], mode: AskMode) -> Result<()> {
     let mut programs = None;
+    let mut machine: Option<String> = None;
     for &id in ids {
         let holders = holders_of(&store.db, id)?;
         if holders.is_empty() {
@@ -111,8 +112,13 @@ fn ask_cancel_holders_with(store: &Store, ids: &[i64], mode: AskMode) -> Result<
             Some(list) => list,
             None => programs.insert(hook::programs(store, POINT, KEY)?),
         };
+        let machine_id = match &machine {
+            Some(m) => m.as_str(),
+            None => machine.insert(store.machine_id()?).as_str(),
+        };
         let mut input = entry.clone();
         input["stage"] = json!("cancel");
+        input["machine"] = json!(machine_id);
         let input_text = input.to_string();
         for by in holders {
             let Some(program) = list.iter().find(|p| p.name == by) else {

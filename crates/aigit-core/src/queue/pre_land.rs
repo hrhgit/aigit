@@ -119,9 +119,11 @@ pub(super) fn ask_hook(
     }
     let [main_tree, tree] = trees;
     let paths = store.changed_paths(main_tree, tree)?;
+    let machine = store.machine_id()?;
     store.git.rest(); // a hook may run for a long time
     let mut input = json!({
         "stage": "land", "entry": e.id, "kind": e.kind.as_str(), "attempt": e.attempts + 1,
+        "machine": machine,
         "who": made_who.to_json(),
         "change": {
             "id": e.change, "title": title(&store.db, &e.change)?,

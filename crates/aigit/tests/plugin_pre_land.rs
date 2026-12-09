@@ -450,3 +450,59 @@ fn missing_rejections_mark_detail_infra() {
     assert_eq!(e_miss["reason"], "missing", "{e_miss}");
     assert_eq!(e_miss["detail"]["infra"], true, "{e_miss}");
 }
+
+#[test]
+fn pre_land_receives_center_machine_id_in_land_and_cancel_stages() {
+    let lab = quiet_lab("pre-land-machine");
+    let repo = lab.repo();
+    let dir = work(&lab, "a", 2);
+    let expected = lab.request(serde_json::json!({"op": "main"})).json["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!expected.is_empty());
+
+    let land_seen = lab.root.join("land-machine.json");
+    let cancel_seen = lab.root.join("cancel-machine.json");
+    lab.plugin(
+        "capmach",
+        &format!(
+            "in=$(cat)\n\
+             case \"$in\" in\n\
+               *'\"stage\":\"cancel\"'*)\n\
+                 printf '%s' \"$in\" > '{cancel}'\n\
+                 exit 0\n\
+                 ;;\n\
+               *)\n\
+                 printf '%s' \"$in\" > '{land}'\n\
+                 echo '{{\"decision\":\"pending\",\"reason\":\"hold\",\"ask_cancel\":true}}'\n\
+                 ;;\n\
+             esac\n",
+            land = land_seen.display(),
+            cancel = cancel_seen.display(),
+        ),
+    );
+    lab.name_plugin(ASK, "capmach");
+
+    let id = lab.ok(&dir, &["land", "--no-wait"])["entry"]["entry"]
+        .as_i64()
+        .unwrap();
+    lab.ok(&repo, &["queue", "run"]);
+    let land_in: Value =
+        serde_json::from_str(&std::fs::read_to_string(&land_seen).unwrap()).unwrap();
+    assert_eq!(
+        land_in["machine"].as_str(),
+        Some(expected.as_str()),
+        "stage=land stdin must carry center machine id: {land_in}"
+    );
+
+    let canceled = lab.ok(&repo, &["queue", "cancel", &id.to_string()]);
+    assert_eq!(canceled["state"], "canceled", "{canceled}");
+    let cancel_in: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cancel_seen).unwrap()).unwrap();
+    assert_eq!(
+        cancel_in["machine"].as_str(),
+        Some(expected.as_str()),
+        "stage=cancel stdin must carry center machine id: {cancel_in}"
+    );
+}

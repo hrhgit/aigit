@@ -70,8 +70,31 @@ fn lookup_request(db: &Connection, id: &str, digest: &str, cutoff: i64) -> Resul
 
 enum Post {
     None,
+    EntryLive,
     DeleteCandRefs(Vec<i64>),
     RefreshPublish { change: String, added: bool },
+}
+
+/// Attach `live` (matching `op:"entry"`) to any single-entry answer.
+/// When `state == "landed"`, reconciles main first if `main` was not already reconciled.
+pub(super) fn entry_answer(store: &Store, out: Value, main: Option<&str>) -> Result<Value> {
+    let live = if out["state"].as_str() == Some("landed") {
+        match main {
+            Some(m) => queue::entry_live(store, &out, m)?,
+            None => {
+                let m = store.reconcile()?;
+                queue::entry_live(store, &out, &m)?
+            }
+        }
+    } else {
+        None
+    };
+    Ok(with_live(out, live))
+}
+
+fn with_live(mut out: Value, live: Option<bool>) -> Value {
+    out["live"] = json!(live);
+    out
 }
 
 pub(super) enum PreparedWrite {
@@ -176,19 +199,19 @@ impl PreparedWrite {
                 let id = queue::commit_enqueue(db, change, version, asked)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((out, Post::None, false))
+                Ok((with_live(out, None), Post::None, false))
             }
             PreparedWrite::Rollback(prep) => {
                 let id = rollback::commit_enqueue(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((out, Post::None, false))
+                Ok((with_live(out, None), Post::None, false))
             }
             PreparedWrite::Revert(prep) => {
                 let id = queue::commit_revert(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((out, Post::None, false))
+                Ok((with_live(out, None), Post::None, false))
             }
             PreparedWrite::Cancel {
                 id,
@@ -197,7 +220,11 @@ impl PreparedWrite {
             } => commit_cancel_request(db, *id, if_request.as_deref(), *asked_holders),
             PreparedWrite::Retry { id } => {
                 let out = queue::commit_retry(db, *id)?;
-                Ok((out, Post::None, false))
+                if out["retried"] == true {
+                    Ok((with_live(out, None), Post::None, false))
+                } else {
+                    Ok((out, Post::EntryLive, false))
+                }
             }
             PreparedWrite::Ready(value) => Ok((value.clone(), Post::None, false)),
         }
@@ -213,12 +240,11 @@ fn commit_cancel_request(
     match (id, if_request) {
         (Some(id), None) => {
             let (out, moved) = queue::commit_cancel(db, id)?;
-            let post = if moved {
-                Post::DeleteCandRefs(vec![id])
+            if moved {
+                Ok((with_live(out, None), Post::DeleteCandRefs(vec![id]), false))
             } else {
-                Post::None
-            };
-            Ok((out, post, false))
+                Ok((out, Post::EntryLive, false))
+            }
         }
         (Some(id), Some(request)) => {
             commit_cancel_entry_for_request(db, id, request, asked_holders)
@@ -246,20 +272,20 @@ fn commit_cancel_entry_for_request(
         let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
         out["withdrawn"] = json!(true);
         out["queued"] = json!(true);
-        return Ok((out, Post::None, false));
+        return Ok((out, Post::EntryLive, false));
     }
     if !queue::UNSTARTED.contains(&check.state.as_str()) {
         let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
         out["withdrawn"] = json!(false);
         out["queued"] = json!(true);
-        return Ok((out, Post::None, false));
+        return Ok((out, Post::EntryLive, false));
     }
     if check.has_others {
         asked::mark_withdrawn(db, request)?;
         let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
         out["withdrawn"] = json!(true);
         out["queued"] = json!(true);
-        return Ok((out, Post::None, true));
+        return Ok((with_live(out, None), Post::None, true));
     }
     if !asked_holders && queue::first_holder(db, id)?.is_some() {
         return err(
@@ -276,7 +302,7 @@ fn commit_cancel_entry_for_request(
     } else {
         Post::None
     };
-    Ok((out, post, true))
+    Ok((with_live(out, None), post, true))
 }
 
 enum WriteOutcome {
@@ -385,7 +411,7 @@ fn answer(store: &Store, req: &Value) -> Result<Value> {
         }
         let queues = asked::queues(op);
         if queues && let Some(entry) = asked::lookup(&store.db, id, &digest)? {
-            return Ok(entry);
+            return entry_answer(store, entry, None);
         }
         // Phase 1: all reconcile/git work runs outside SQLite's write lock so
         // it can never invert lock order with `conflict::refresh`'s `refresh.lock`.
@@ -427,6 +453,9 @@ fn answer(store: &Store, req: &Value) -> Result<Value> {
         };
         // Phase 3: advisory conflict refresh / ref cleanup outside the write lock.
         match outcome {
+            WriteOutcome::Cached(resp) if queues && resp.get("live").is_none() => {
+                entry_answer(store, resp, None)
+            }
             WriteOutcome::Cached(resp) => publish::after_replay(store, op, req, resp),
             WriteOutcome::Fresh(response, post) => finish_post(store, response, post),
         }
@@ -459,6 +488,7 @@ fn cleanup_failed_prepare(store: &Store, prepared: &PreparedWrite) {
 fn finish_post(store: &Store, response: Value, post: Post) -> Result<Value> {
     match post {
         Post::None => Ok(response),
+        Post::EntryLive => entry_answer(store, response, None),
         Post::DeleteCandRefs(ids) => {
             for id in ids {
                 queue::delete_cand_ref(store, id);

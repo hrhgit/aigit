@@ -94,12 +94,11 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
         // By its number, or by the number of a request that got it.
         "entry" => {
             let main = store.reconcile()?;
-            let mut out = match (a.int("entry"), a.text("request_id")) {
+            let out = match (a.int("entry"), a.text("request_id")) {
                 (None, Some(id)) => super::asked::entry_of(&store.db, id)?,
                 _ => queue::entry(store, a.entry()?)?,
             };
-            out["live"] = json!(queue::entry_live(store, &out, &main)?);
-            Ok(out)
+            super::entry_answer(store, out, Some(&main))
         }
         "merge" => merge(store, a.text("change"), a.need("tree")?, a.need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),

@@ -8,6 +8,7 @@
  "candidate":"113b64b76efd8b16b8f84c085110b4eada71c68e",
  "change":{"id":"479a3c5554d02e64ac5660cee5803b83","labels":{},"name":"demo","title":"a 的改动"},
  "entry":1,
+ "machine":"0123456789abcdef0123456789abcdef",
  "main":"0f9cb57da70f7b56123afc09e82dda823b030c0d",
  "paths":["f.txt"],
  "stage":"land",
@@ -24,6 +25,7 @@
 | `change` | 改动号、作者的名字、三段名字 `who`、标题、标签 |
 | `who` | 这次候选的三段名字（`name`、`email`、`machine`、`machine_id`、`agent`，见 `docs/core/names.md`）；落地时同 `change.who`，撤回时是发起撤回的一方 |
 | `entry` | 这次落地请求在队列里的号 |
+| `machine` | 这个中心的机器号（`land` 和 `cancel` 两个阶段都有） |
 | `kind` | 请求种类：`land`、`revert` 或 `rollback` |
 | `attempt` | 第几次试（主干被别人抢先动了会重做候选再问） |
 | `stage` | 落地前是 `land`，取消前是 `cancel` |
@@ -61,7 +63,7 @@
 
 **一条规则、一张表。** 哪个插件对一条请求答过“还要等”并带 `ask_cancel: true`，内核在独立表 `queue_holders` 里记下它拿着这条请求；从那时起直到这条请求终结（`landed`、`rejected`、`canceled`、`noop`），或者这个插件自己后来的回答不再拿着（答放行、答还要等但不带 `ask_cancel`、或对取消询问答放行），它都算拿着这条请求。重问（`queue retry` / `aigit.reaskAfter`）、换版本、另一个插件的回答或 `aigit.landHere = false` 都不会抹掉它的持有记录；每个插件的新回答只更新它自己那一行。请求终结时在同一个写事务里清掉它的持有行。
 
-**取消与关闭。** 谁要取消这条尚未开始落地的请求（`aigit queue cancel`，或关闭改动；无论此时处在 `waiting`、`queued` 还是 `asking`），aigit 先按表问拿着它的每个插件，别的插件不问：照样是 `aigit-<名字> pre-land`，标准输入是 `aigit queue --json` 里这条请求的样子，另加 `"stage":"cancel"`。回答和落地前一样：
+**取消与关闭。** 谁要取消这条尚未开始落地的请求（`aigit queue cancel`，或关闭改动；无论此时处在 `waiting`、`queued` 还是 `asking`），aigit 先按表问拿着它的每个插件，别的插件不问：照样是 `aigit-<名字> pre-land`，标准输入是 `aigit queue --json` 里这条请求的样子，另加 `"stage":"cancel"` 和 `"machine"`（中心的机器号）。回答和落地前一样：
 
 - 放行：解除该插件的持有，全部放行后取消。
 - 不放行：不取消，取消的人得到 `cancel_refused` 和你的原因（比如“服务器上已经在落了”）。
@@ -74,4 +76,4 @@
 
 这样“已取消”和原位换版都只在拿着请求的那一方确认了之后才生效。只问拿着请求的插件，从不把请求带到别处的插件不用认 `stage: "cancel"`。插件已经从 `aigit.preLand` 撤掉了，就不再拿着什么，直接放行。
 
-**幂等要求。** 同一条请求的 `stage: "cancel"` 可能被调用不止一次（例如 `cancel` / `close` 在插件返回后、内核写库前断流，按同一 `request_id` 重试时内核会再次询问；或者上次回答了 `pending` 后再次取消）。实现 `stage: "cancel"` 的插件必须保持幂等：对已经取消或正在收尾（`canceling` / `canceled`）的同一请求再次被问时应稳定放行，对已确认落地或合并在他机排队项的应稳定拒绝，不得因重复调用误操作其他版本或报错。
+**幂等要求。** 同一条请求的 `stage: "cancel"` 可能被调用不止一次（例如 `cancel` / `close` 在插件返回后、内核写库前断流，按同一 `request_id` 重试时内核会再次询问；或者上次回答了 `pending` 后再次取消）。实现 `stage: "cancel"` 的插件必须保持幂等：对已经取消或本请求已单方撤回（`canceled` / `withdrawn`）的同一请求再次被问时应稳定放行（合并在他机排队项的只撤回本请求，留条目给别机继续落地，同样放行），对已在落地或已确认落地（`landing` / `landed`）的应稳定拒绝，不得因重复调用误操作其他版本或报错。
