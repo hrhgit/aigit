@@ -4,7 +4,7 @@
 
 1. **实测**：固定 1.5.22 的项目 hook 收到 `write_file` 前后两条，`conversationId` 是同一个子 id，与 `rootConversationId` 不同。主调用两者相等。不要假定所有旧安装都有根 id：1.5.23 的官方更新记录说修复过漏传。
 2. **实测 1.5.25**：孙会话的根 id 仍是主 agent，工具载荷没有直接上级。其 `artifactDirectoryPath/.system_generated/messages` 下派发消息的 `recipient` 是子 id，`sourceMetadata.tool.toolCall.name` 为 `invoke_subagent`、`swarm` 或 `run_workflow`（见 `src/hosts/lineage.rs`），`sourceMetadata.tool.conversationId` 是派发方。普通 `send_message` 的发送方不是上级关系。
-3. **实测 1.5.25**：子会话 `Stop` 回 `decision:continue` 和 `reason` 后，原子 id 写了 `continued.txt`。`fullyIdle:false` 是等待中的停顿，不当作子 agent 结束。
+3. **实测 1.5.25**：子会话 `Stop` 回 `decision:continue` 和 `reason` 后，原子 id 写了 `continued.txt`。四家统一规则：`background != Some(true)`（即没有明确后台证据，包含 `fullyIdle: true`、缺失或失败）就算子 agent 结束；仅 `fullyIdle: false`（`background == Some(true)`）视为等待中的中间停顿。
 4. **官方文档、适配器源码**：`PostToolUse` 只有 `overwriteResult`，不是附加文字，当前不返回 `Context`；`PreInvocation.injectSteps` 是另一时刻。
 5. **实测**：子 agent 尚在工作时主 `Stop.fullyIdle:false`，收到子消息后主会话再 `PreInvocation`，最后一次可为 `fullyIdle:true`。结束还是要结合原因和错误判断。
 6. **实测**：主、子和孙工具的 `cwd` 都指向同一临时仓库。**没查清**：能否显式选独立工作目录。
@@ -54,9 +54,9 @@
 | `Moment::SessionEnd` | _（无）_ | agy 当前插件包没有会话结束 hook |
 | `Moment::TurnStart` | _（无）_ | 原生 `agy` `hooks.json` 没有独立的 `UserPromptSubmit` 事件 |
 | `Moment::BeforeModel` | `PreInvocation` | 每次调用模型前触发（含 `invocationNum == 0` 和工具调用后的后续模型调用） |
-| `Moment::BeforeTool` | `PreToolUse` | 工具执行前触发（插件包 `matcher` 收窄为 `run_command\|schedule\|invoke_subagent\|run_workflow\|swarm\|multi_edit_file\|multi_replace_file_content`；后台工具占后台 `hold`，前台 `run_command`/多文件编辑占前台 `hold`，其余由结构化快扫短路） |
-| `Moment::AfterTool` | `PostToolUse` | 工具执行后触发（插件包 `matcher` 设为 `"*"`） |
-| `Moment::TurnEnd` | `Stop` | 执行循环退出时触发 |
+| `Moment::BeforeTool` | `PreToolUse` | 工具执行前触发（插件包 `matcher` 由 `aigit-agent hosts --emit-matchers` 与 `ToolHoldSpec` 保持一致；可异步工具 `run_command`/`schedule`/`invoke_subagent`/`run_workflow`/`swarm(add)` 在工具前报 `background = None`，未闭合并跨过 `PreInvocation` 时升格为后台占位；其余由轻量 serde 窥探短路） |
+| `Moment::AfterTool` / `TaskUpdate` | `PostToolUse` | 工具执行后触发（插件包 `matcher` 设为 `"*"`）；`manage_task` 直接译为通用的 `Moment::TaskUpdate { task_id, state }` |
+| `Moment::TurnEnd` | `Stop` | 执行循环退出时触发（插件包超时统一为 630 秒，见 `README.md`） |
 
 其余事件（如 `PostInvocation` 或未识别的事件名）`parse` 返回 `Ok(None)`。当命令行传入了 `<hook 名>` 而载荷中缺省 `hookEventName` 时用命令行参数补齐；两边都给了但名字不一致，或载荷结构/字段类型不对，返回 `Err(原因)`。
 
@@ -88,10 +88,10 @@
   - 已知写文件工具（包含当前官方文档工具 `write_file`、`edit_file`，以及旧版/历史工具 `write_to_file`、`multi_edit_file`、`replace_file_content`、`multi_replace_file_content`、`delete_file`）：按顺序从 `toolCall.args` 的 `Path`、`TargetFile`、`file_path`、`path` 取路径；对 `multi_edit_file` 还会扫描 `Edits` / `edits` 数组各条目的路径并去重保序。抽到路径返回 `Some(paths)`；若是已知写文件工具却没抽到路径，返回 `None` 让核心退回整目录扫描，避免误判成“没写文件”。
   - 已知不写工作区文件的工具（`read_file`、`view_file`、`view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search`、`search_web`、`read_url_content`、`list_resources`、`read_resource`、`ask_question`、`update_steps`、`update_focus`、`define_subagent`、`schedule`、`read_board`、`post_message`、`swarm_wait`、`search_marketplace`、`list_plugin_accounts`，以及 `Action` 为 `list`/`status` 的 `manage_task` 和 `Action` 为 `list` 的 `manage_subagents`）：返回 `Some(vec![])`。
   - Shell 工具 `run_command`、外部 MCP 工具（`call_mcp_tool`、`mcp_*`）、子 agent / 工作流（`invoke_subagent`、`run_workflow`、`swarm`）、`generate_image` 及其他未识别工具：返回 `None`。
-- **`reads` 与 `looks`（读过的路径）**：`read_file`、`view_file` 不带非零范围参数（`StartLine`、`EndLine`、`ByteOffset` 等）时记入 `reads`（完整读过文件）；带范围参数或 `view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search` 只记入 `looks`（依次取 `AbsolutePath`/`File`/`DirectoryPath`/`SearchDirectory`/`SearchPath`，兜底取 `Path`/`TargetFile`/`file_path`/`path`）。参数名按 Windsurf 一系的工具定义，没在 1.5.25 上逐个实测。其他工具为空。
+- **`reads` 与 `looks`（读过的路径）**：`read_file`、`view_file` 在 `PostToolUse` 先看字符串 `result` 首行：`Partial read...`（字节截断）永不计入 `reads`，`File is empty` 或 `Showing lines 1-N of N`（覆盖全文，即使传了 `StartLine`/`EndLine`）计入 `reads`，其余无标准结果头时退回按是否带范围参数（`StartLine`、`EndLine`、`ByteOffset` 等）判；非完整读以及 `view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search` 只记入 `looks`（依次取 `AbsolutePath`/`File`/`DirectoryPath`/`SearchDirectory`/`SearchPath`，兜底取 `Path`/`TargetFile`/`file_path`/`path`）。其他工具为空。
 - **`command`、`background` 与 `ok`**：
   - `run_command` 从 `toolCall.args.CommandLine`（回退 `command`）提取 `tool.command`。
-  - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`run_workflow`、`swarm`（`action == "add"`）在 `PreToolUse` 标 `true`；异步 `run_command` 到下一次 `PreInvocation` 仍未收 `PostToolUse` 时升级为按 `tool_id`/`<conversationId>/task-<stepIdx>` 跟踪的后台占位，并在 `PostToolUse` 或 `manage_task`（`status: DONE` / `kill` 取消 / `list` 无任务）收回后释放。`PostToolUse` 若 `error` 非空或退出码非 `0` 则一律标 `false`（失败的工具没在后台继续跑），`schedule`/`run_workflow`/`invoke_subagent` 按 `result` 判断是否已结束（如 `Duration:`/`completed` 标 `false`），`run_command` 仅在头部无退出码且明确运行在后台时标 `true`。
+  - `background` 与 `task_id`：`PreToolUse` 中可异步工具（`run_command`、`schedule`、`invoke_subagent`、`run_workflow`、`swarm(action == "add")`）报 `None`，未在下次 `PreInvocation` 前收到 `PostToolUse` 时升格为后台占位；`run_command` 与 `schedule` 均在 `Tool.task_id` 里填入 `<conversationId>/task-<stepIdx>`，供 `manage_task` 译成的 `Moment::TaskUpdate`（`status: DONE` / `kill` 取消 / `list` 无任务）精确释放。`PostToolUse` 若 `error` 非空或退出码非 `0` 则一律标 `Some(false)`；`run_command` 仅在 `result_header`（不查命令输出正文）里检查退出码和 `Duration:`；`invoke_subagent` 仅按结果首行（不按正文词语）判同步还是异步；`schedule`/`run_workflow` 按 `result` 判是否已结束。
   - `ok`：`PreToolUse` 恒为 `None`。`PostToolUse` 先看 `error`：非空字符串（例如官方文档样例 `"error": "exit status 1"`、旧版测试 `"exit status 101"`）或非空对象/布尔真为 `Some(false)`；`error` 为空时，对 `run_command`：若已标后台则填 `None`，否则按 `1.5.23+` `result`（对象型看 `exitCode`/`exit_code`，字符串型在 `Command output:` 之前的头部各行扫描 `"Command exited with code <N>"`，容忍 `Created At:`、`Completed At:`、`Duration:` 与截断提示行）中的退出码是否为 `0` 判定，解析不出退出码（含缺省 `result`）时返回 `None`（不默认成 `Some(true)`）；其余为空 `error` 的完成调用若无非 0 对象退出码则填 `Some(true)`。
 - **`settled`（回合真的结束）**：
   - `terminationReason == "NO_TOOL_CALL"`、`error` 为空且 `fullyIdle == true` 时为 `Some(true)`。
@@ -104,7 +104,7 @@
 
 ## 3. 闲着时怎么叫醒
 
-已接入：启动 `agy` 时用 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)` 传入插件保管的口令，会话闲着时插件优先从 `artifactDirectoryPath`/`transcriptPath` 推导出 `<app_data_dir>`（推不出时退回 `$HOME/.gemini/antigravity-cli`），再从 `<app_data_dir>/log/cli-*.log` 取该会话最新的 HTTP 端口，调用本机 `SendUserCascadeMessage`（`DELIVERY_STRATEGY_WHEN_IDLE`）开一轮把话交过去。完整规则、失败退路和局限见 `../wake.md`。
+已接入：启动 `agy` 时用 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)` 传入插件保管的口令；插件优先从 `artifactDirectoryPath`/`transcriptPath` 推导出 `<app_data_dir>`（推不出时退回 `$HOME/.gemini/antigravity-cli`），再从 `<app_data_dir>/log/` 找该会话最新的 HTTP 端口（仅目录基名为 `antigravity-cli` 时过滤 `cli-*.log`，其余目录扫 `*.log`），首次找到后缓存在 `session.wake_to`（后续直接复连，连不上再重扫日志），调用本机 `SendUserCascadeMessage`（`DELIVERY_STRATEGY_WHEN_IDLE`）开一轮把话交过去。完整规则、口令作用域差异、失败退路和局限见 `../wake.md`。
 
 （此前核对过的官方公开入口——`remote-control`、`agy acp`、`--input-format stream-json`、`agy -p --conversation`、`ConversationService`——仍不支持在不独占进程的前提下往已有交互会话推消息，因此采用上述本机接口。）
 
@@ -133,4 +133,4 @@
 3. **没有独立 `TurnStart`，且注入内容会留在对话历史（还留着）**：`PreInvocation` 统一映射为 `BeforeModel`；核心实现时必须控制通知消费，避免跨多个模型调用重复生成同一通知。
 4. **空闲唤醒依赖未公开本机接口（已接入，有局限）**：需启动时传入 `ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token)`，且 `agy` 升级可能改变本机端口日志或接口格式；失败时自动退回等下一次 hook 送达，详见 `../wake.md`。
 5. **ACP 插件管理界面与远程会话（已查清）**：公开资料未确认所有 ACP 编辑器都有独立插件管理界面；通过本机 `agy acp` 的配置可复用。`--remote-agent` 不携带本机插件或 `PATH` 程序，README 已标明此限制。
-6. **共用约定建议（已解决）**：新增宿主专属 `Host::noop`，agy 的错误或未使用 hook 也输出 JSON 对象；新增 `SessionEnd`、事件级 `can_reply` 和 `HookEvent.subagent`。agy 没有原生 `SessionEnd` hook，子会话身份从 `conversationId` 与 `rootConversationId` 推导。四家完整对照见本目录的 [适配对照](README.md)。
+6. **共用约定建议（已解决）**：`Host::render_hook` 统一接管静默/出错占位渲染（agy 出错或未用 hook 仍输出 JSON 对象）；新增 `HostCapabilities`、`SessionEnd`、`Moment::TaskUpdate`、事件级 `can_reply` 和 `HookEvent.subagent`。agy 没有原生 `SessionEnd` hook，子会话身份从 `conversationId` 与 `rootConversationId` 推导。四家完整对照见本目录的 [适配对照](README.md)。

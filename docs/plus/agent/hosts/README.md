@@ -9,7 +9,9 @@
 | 新增 `Moment::SessionEnd` | Claude Code、Codex 和 dsh 能报告会话结束或释放。核心需要区分会话生命周期结束与单轮结束。agy 没有对应的原生 hook。 |
 | `Host::can_reply` 接收完整 `&HookEvent`，`TurnEnd` 增加 `can_continue` | Claude `StopFailure`、Codex `Interrupt` 和 dsh 事后的 `turn/end` 与正常 `Stop` 同属回合结束，但不能续行。回复能力必须按具体 hook 判断。 |
 | `HookEvent` 保存规范化的 `hook_name` 与可选 `subagent` | 有的宿主只在命令行参数里给 hook 名，有的把子 agent 工具调用混在父会话事件中。核心使用统一字段，无需依赖宿主原始 JSON。 |
-| 增加 `Host::noop`，主程序在解析错误或未使用事件时调用 | agy 要求 hook 输出合法 JSON 对象，`PreToolUse` 还需要 `decision`。其他宿主默认可静默退出。 |
+| `Host::capabilities()` 与 `Host::render_hook(...)` | 宿主通过 `HostCapabilities` 统一声明是否产生 `BeforeModel` 及各时刻是否可回 `Context`/`Continue`，`quiet`/`noop` 归入宿主渲染函数，不再另挂 `emits_before_model` 或单独的 `noop` 方法。 |
+| 通用工具事实与 `Moment::TaskUpdate` | 删除 `Host` 上仅 `agy` 使用的四个策略方法；改为 `Tool.task_id`、`Tool.background: Option<bool>`（`None` 表示可异步转后台）与 `Moment::TaskUpdate { task_id, state }`，核心只看通用事实。 |
+| 四家共用规则收在 `hosts/mod.rs` | 回合结束（`RawTurnEnd`/`build_turn_end`）、子 agent 结束（统一 `background != Some(true)`，失败也算结束）、去空白与空回复静默（`trim_non_empty`/`non_empty_reply`）、以及命令行与载荷 hook 名冲突报 `usage` 错误均在 `hosts/mod.rs` 写一次。 |
 | `TurnEnd` 收为正交的 `outcome`（`normal`/`failed`/`unknown`）与 `background: Option<bool>`，由 `TurnEnd::settled()` 统一推导 | 四个宿主各自只报回合本身是否正常停下（`outcome`）以及后台任务是否仍在运行（`background`），不再重复手写推导逻辑。`settled()` 返 `Some(true)` 表示正常停下且确认无后台工作，`Some(false)` 表示回合失败/打断或有后台在跑，`None` 表示任一项未知且无明确未完成证据。 |
 | Codex 与 dsh 共用 `apply_patch` 路径提取 | 两家使用相同补丁头格式，共用解析可保持路径、移动两端与空补丁语义一致。 |
 
@@ -20,7 +22,7 @@
 | 宿主 | 确认结束 `Some(true)` | 确认未结束 `Some(false)` | 未知 `None` |
 |---|---|---|---|
 | Claude Code | `Stop.background_tasks` 是空数组且无报错/中断标志。 | `Stop.background_tasks` 非空，或 `StopFailure`，或 `Stop` 带非空 `error`/`is_error`/`interrupted`/`aborted`/异常 `stop_reason`。 | `background_tasks` 缺失或为 `null` 且无报错/中断标志。 |
-| Codex | 载荷明确给出完整空闲证据，例如空 `background_tasks`、`fully_idle: true` / `fullyIdle: true`，或 `has_background_tasks: false` / `has_background_work: false`。 | `Interrupt`、明确错误或打断字段、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空后台任务清单或正数活动计数。 | 标准 Codex `Stop` schema 没有后台活动清单，普通 `Stop` 返回 `null`。此前 `PostToolUse` 的 `tool.background` 事件可由核心与后续事件合并判断。 |
+| Codex | `Stop` 或 `SubagentStop` 未报错且载荷明确给出完整空闲证据，例如空 `background_tasks`、`fully_idle: true` / `fullyIdle: true`，或 `has_background_tasks: false` / `has_background_work: false`（`SubagentStop` 与 Claude 同规则，无失败即 `Normal`）。 | `Interrupt`、明确错误或打断字段、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空后台任务清单或正数活动计数。 | 标准 Codex `Stop` schema 没有后台活动清单，普通 `Stop` 返回 `null`。此前 `PostToolUse` 的 `tool.background` 事件可由核心与后续事件合并判断。 |
 | agy | `terminationReason == "NO_TOOL_CALL"`、`fullyIdle == true` 且没有非空 `error`。 | 非空且非 `NO_TOOL_CALL` 的结束原因、`fullyIdle == false` 或非空 `error`。 | 结束原因或 `fullyIdle` 缺失 / 空 / `null`，且没有其它明确未完成证据。 |
 | dsh | `stop_reason` / `reason` 为 `completed`，`active_jobs == 0`、`active_subagents == 0`，且没有非空 `error` 或其它未完成证据。 | 已知非完成原因、`aborted == true`、`has_background_work == true`、任一活动计数大于零或非空 `error`。 | 原因或任一活动计数缺失、原因不认识，且没有明确未完成证据。 |
 
@@ -28,7 +30,7 @@
 
 ## 时刻与回话能力
 
-`N` 表示 `Reply::Nothing`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。没有拦下工具调用的回复：改文件前不拦，话放在改完的那次结果里（见 `../README.md` 的“送话”）。核心在 `BeforeTool` 一律回 `N`，普通只读和单文件编辑在解析 JSON 前按各宿主 `ToolHoldSpec` 经零分配结构化扫描（跳过字符串正文）短路返回（不拿锁、不查 aigit），仅后台启动工具占按 agent 分键的后台 `aigit hold`（`aigit-agent-bg` / `aigit-agent-bg-<散列>`）、前台 shell 与多文件改写工具占前台 `aigit hold`（`aigit-agent-tool-...`，可配 `aigit-agent.foregroundHold`）；agy `hooks.json` 在宿主侧把 `PreToolUse` `matcher` 收窄到这 7 个工具，dsh 桥接在进程内过滤普通工具并在下游 `deny`/`block` 时跳过 `before-tool`。
+`N` 表示 `Reply::Nothing`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `capabilities()` / `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。没有拦下工具调用的回复：改文件前不拦，话放在改完的工具结果里（见 `../README.md` 的“送话”）。**核心在 `BeforeTool` 一律回 `N`**（下表 Claude/Codex/dsh 列的 `C` 仅表示宿主适配器具备在 `BeforeTool` 渲染 `Context` 的能力）；普通只读和单文件编辑在完整解析前按各宿主唯一的 `ToolHoldSpec` 表经轻量 serde 窥探（跳过未知字段）短路返回（不拿锁、不查 aigit），仅后台启动工具占按 agent 分键的后台 `aigit hold`（`aigit-agent-bg` / `aigit-agent-bg-<散列>`）、前台 shell 与多文件改写工具占前台 `aigit hold`（`aigit-agent-tool-...`，可配 `aigit-agent.foregroundHold`）；`hosts/agy/hooks.json` 的 `matcher` 与 `hosts/dsh/src/index.ts` 的 `FOREGROUND_HOLD_TOOLS` 均是该表的副本，由 `aigit-agent hosts --emit-matchers` 生成并由测试守住一致。
 
 | 时刻 | Claude Code | Codex | agy | dsh |
 |---|---|---|---|---|
@@ -36,11 +38,16 @@
 | `SessionEnd` | N | N | 无原生 hook，若被调用则 N | N |
 | `TurnStart` | N、C | N、C | 无原生 hook，若被调用则 N | N、C |
 | `BeforeModel` | N（登记 `PostToolBatch` 分隔批次） | N，未登记 `PreModelRequest` | N、C | N、C |
-| `BeforeTool` | N、C | N、C | N | N、C |
+| `BeforeTool` | N（适配器支持 C，核心恒回 N） | N（适配器支持 C，核心恒回 N） | N | N（适配器支持 C，核心恒回 N） |
 | `AfterTool` | N、C | N、C | N | N、C |
+| `TaskUpdate` | 无 | 无 | N（`manage_task` 译入） | 无 |
 | `TurnEnd` | Stop / SubagentStop 为 N、K；StopFailure 为 N | Stop / SubagentStop 为 N、K；Interrupt 为 N | Stop 为 N、K | `agent/turn-stopping` 为 N、K；事后的 `turn/end` 与 `subagent/end` 为 N |
 
 `SessionEnd` 的回复都不可带回。Claude 的 `SessionEnd`、Codex 的 `SessionEnd` 和 dsh 的 `session/disposed` 只用于观察。agy 没有原生会话结束 hook。
+
+### 回合结束 hook 超时统一为 630 秒
+
+四家宿主插件包（Claude `Stop`/`SubagentStop`、Codex `Stop`/`SubagentStop`、agy `Stop`、dsh `turn-end`）统一设 **630 秒**超时。算法：`aigit-agent.turnEndWait` 上限 600 秒 + 默认 `confirmWait`（10 秒）+ 落地发布与进程收尾余量（20 秒）= 630 秒，避免 `turnEndWait` 调大时宿主先掐断 hook（原 agy 与 dsh 的 60 秒偏短）。
 
 ## 空闲时的唤醒
 
@@ -88,5 +95,5 @@
 |---|---|---|---|---|---|
 | Claude | `agent_id`（实测） | 旁文件 `parentAgentId`（实测） | `SubagentStop`（实测） | `decision:block`（实测） | 调工具的子 agent（实测） |
 | Codex | `agent_id`（实测） | 子 transcript 首行 `parent_thread_id`；临时会话可缺（实测、源码） | `SubagentStop`（实测） | `decision:block`（实测） | 调工具的子 agent（实测） |
-| agy | `conversationId != rootConversationId`（实测） | 派发消息的 `sourceMetadata.tool.conversationId`（实测） | 子会话的 `Stop`，排除等待后台的中间停顿（实测） | `decision:continue`（实测） | 原生只能替换结果；适配器不追加（官方文档、源码） |
+| agy | `conversationId != rootConversationId`（实测） | 派发消息的 `sourceMetadata.tool.conversationId`（实测） | 子会话的 `Stop`，四家统一规则 `background != Some(true)` 即算结束（含失败，不再要求 `fullyIdle == true`） | `decision:continue`（实测） | 原生只能替换结果；适配器不追加（官方文档、源码） |
 | dsh | `origin:subagent` 和子 session id（源码） | `header.parentSession`（源码） | 本地 `agent/turn-stopping` 或事后 `turn/end`；外部 `subagent/end`（源码） | 只在本地停止前 `steer`（源码） | 执行工具的 agent（源码） |

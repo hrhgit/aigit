@@ -68,9 +68,9 @@
 | `SessionEnd` | `SessionEnd` | 支持（静默） | 不支持 | 不支持 | 是 |
 | `TurnStart` | `UserPromptSubmit` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
 | `BeforeModel` | `PreModelRequest` | 支持（静默） | 不支持（Codex 仅观测） | 不支持 | **否**（避免每次模型请求白起子进程） |
-| `BeforeTool` | `PreToolUse` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是（后台与前台 shell/`apply_patch` 占 `hold`，其余短路） |
+| `BeforeTool` | `PreToolUse` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`；核心恒回 `Nothing`） | 不支持 | 是（后台与前台 `Bash`/`bash`/`shell`/`shell_command`/`exec_command`/`local_shell`/`apply_patch`/`MultiEdit` 占 `hold`，其余经轻量 serde 窥探短路） |
 | `AfterTool` | `PostToolUse` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `TurnEnd` | `Stop` / `SubagentStop` / `Interrupt` | 支持（静默） | 不支持（`Stop` 严格拒绝 `hookSpecificOutput`） | `Stop` 与 `SubagentStop` 支持（平铺 `{"decision":"block","reason":...}`）；`Interrupt` 不支持 | 是 |
+| `TurnEnd` | `Stop` / `SubagentStop` / `Interrupt` | 支持（静默） | 不支持（`Stop` 严格拒绝 `hookSpecificOutput`） | `Stop` 与 `SubagentStop` 支持（平铺 `{"decision":"block","reason":...}`，超时统一 630 秒）；`Interrupt` 不支持 | 是 |
 
 - `SubagentStop` 记录为子 agent 结束。未使用的 `SubagentStart`、`PostModelRequest`、`PermissionRequest`、`PreCompact`、`PostCompact` 及未知事件返回 `Ok(None)`。`Interrupt` 作为 `TurnEnd` 记录，但不允许续行。
 - 无法带回的 `(Moment, Reply)` 组合、`Reply::Nothing`，以及空文本/空原因，一律返回 `Output::quiet()`（stdout/stderr 为空，退出码 0）。
@@ -94,7 +94,7 @@
   - 当 `tool_response` 只是纯字符串且没有顶层状态，或没有结构化退出状态时，**填 `None`**（避免从命令输出文本猜退出码导致把失败的测试误判成验证通过）。
 - **`tool.background`**：`PreToolUse` 按 Codex 自声明字节表识别 `tool_input.run_in_background == true` 或 `tool_input.background == true`（与 `parse_tool` 同处维护，不再漏检 `background`）；`PostToolUse` 若 `parse_tool_ok` 明确判失败（`Some(false)`）则置 `background = false`，否则结合上述入参与对象型 `tool_response` 中的 `background == true`、`running == true`、非空 `backgroundTaskId` / `background_task_id`，或有 `process_id` 且无 `exit_code`（`exec_command` 保持存活的后台 PTY）判定。
 - **`turn_end.continued`**：读取 `Stop` 载荷的 `stop_hook_active`（布尔，缺失默认为 `false`，类型不对报错）。
-- **`turn_end.settled`**：`Interrupt`、载荷明确报告错误 / 打断、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空 `background_tasks` 或正数 `active_jobs` / `active_subagents` 时为 `Some(false)`。若载荷提供空 `background_tasks`、`fully_idle: true` / `fullyIdle: true` 或 `has_background_tasks: false` / `has_background_work: false`，且没有相反证据，则为 `Some(true)`。标准 Codex `Stop` schema 不含这些空闲字段，普通 `Stop` 为 `None`；短回合未触发提交或验证检查而滞留时，若目录闲着超过 `alarmAfter` 且无在途落地请求，`aigit agent status` 会发出 `unlanded` 警报提示。
+- **`turn_end.settled`**：`Interrupt`、载荷明确报告错误 / 打断、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空 `background_tasks` 或正数 `active_jobs` / `active_subagents` 时为 `Some(false)`。`Stop` 与 `SubagentStop` 同规则（没失败即 `Normal`）：若载荷提供空 `background_tasks`、`fully_idle: true` / `fullyIdle: true` 或 `has_background_tasks: false` / `has_background_work: false`，且没有相反证据，则为 `Some(true)`。标准 Codex `Stop` schema 不含这些空闲字段，普通 `Stop` 为 `None`；短回合未触发提交或验证检查而滞留时，若目录闲着超过 `alarmAfter` 且无在途落地请求，`aigit agent status` 会发出 `unlanded` 警报提示。
 
 ---
 
@@ -103,7 +103,7 @@
 已在 `codex-cli 0.173.0` 上实测接入（完整触发与退路规则见 `../wake.md`）：
 
 - **怎么做的**：
-  - 主 agent 触发 hook 时，通过 `wake_address` 从载荷 `transcript_path`（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-….jsonl`）反推出 `sessions` 的上一级作为 `$CODEX_HOME`；取不到时在叫醒时依次退回环境变量 `CODEX_HOME` 和 `$HOME/.codex`。
+  - 主 agent 触发 hook 时，通过 `wake_address` 从载荷 `transcript_path`（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-….jsonl`）反推出 `sessions` 的上一级作为 `$CODEX_HOME`；拿不到（例如 `--ephemeral` 会话没有持久化 `sessions/` 目录）时明确返回“叫不醒”，**不再退回**调用方环境的 `CODEX_HOME` 或 `$HOME/.codex`。
   - 排队前先用 `File::try_lock_shared` 检查 `$CODEX_HOME/thread-writer-locks/<session_id>.lock`：只有返回 `WouldBlock`（活着的 TUI 独占持锁）才算会话活着；锁文件不存在或未被占用说明会话已退出，直接记失败、不排队（避免消息留在库里，等用户下次 `codex resume` 时过时执行）。
   - 确认活着后，带上 `CODEX_HOME` 运行 `PATH` 上的 `codex queue --thread <session_id> --message <text>`（不加 `--resume`、`-c`、`-m`）；若 `$CODEX_HOME/app-server-control/app-server-control.sock` 探测可连接（用户自己开着活着的 app-server daemon，而非崩溃残留的坏文件），额外加上 `--remote unix://`。
   - 命令设 10 秒超时；超时杀掉子进程，非零退出码时截取 stderr 前一两行记入 `aigit agent status` 的 `woken.why`，话原样留着。
@@ -112,7 +112,7 @@
   - 依赖实验性的 `codex queue` 命令，后续版本可能变动；失败时不影响 hook 与 `tell`，话照旧留到下一轮。
   - 活着的 TUI 按轮询取走队列消息，约有 **5 秒**延迟（闲着就开新一轮，忙就排到本轮结束后，不插话）。
   - 在 TUI 里切换到别的线程后，旧线程若仍持锁，排给旧线程的消息会在后台跑起来。
-  - 标准 Codex `Stop` 载荷不含后台任务清单（`settled` 为 `None`），核心会将其记为“不确定的闲着”（`idle_unsure`）；因为 Codex 适配器标明 `wake_checks_idle`（`codex queue` 不会打断进行中的回合），此时仍会正常唤醒，仅不以 `Stop` 触发回合结束落地（见下方第 3 项与 `../wake.md`）。
+  - 标准 Codex `Stop` 载荷不含后台任务清单（`settled` 为 `None`），核心会将其记为“不确定的闲着”（`IdleState::Unsure`）；因为 Codex 适配器标明 `wake_checks_idle`（`codex queue` 不会打断进行中的回合），此时仍会正常唤醒，仅不以 `Stop` 触发回合结束落地（见下方第 3 项与 `../wake.md`）。
   - 桌面端与 VS Code 扩展下 `codex queue` 唤醒未做真机实测。
 
 ---

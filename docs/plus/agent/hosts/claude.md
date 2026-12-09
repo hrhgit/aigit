@@ -67,9 +67,9 @@
 | `SessionEnd` | `SessionEnd` | 只观察会话退出，不支持回复 |
 | `TurnStart` | `UserPromptSubmit` | 用户提问及宿主自动开启的回合 |
 | `BeforeModel` | `PostToolBatch` | 回收权限被拒漏掉 `AfterTool` 的试探/前台占位并直接从 `.git` 刷新当前 HEAD（0 子进程/0 fsync，中位 1–2 ms），`can_reply` 除 `Nothing` 外全 `false` |
-| `BeforeTool` | `PreToolUse` | 核心不说话、不拦；后台启动占后台 `hold`，前台 `Bash`/`PowerShell` 占前台 `hold`，其余普通工具短路返回；适配器能带回 `additionalContext` |
+| `BeforeTool` | `PreToolUse` | 核心不说话、不拦；后台启动（`Monitor` 或 `run_in_background: true`）占后台 `hold`，前台 `Bash`/`PowerShell`/`MultiEdit`/`REPL` 占前台 `hold`，其余普通工具经轻量 serde 窥探短路返回；适配器能带回 `additionalContext` |
 | `AfterTool` | `PostToolUse` 与 `PostToolUseFailure` | 成功与失败都能通知核心记版本、判验证成败、送上下文；`render` 依据 `event.hook_name` 回填对应的 `hookEventName` |
-| `TurnEnd` | `Stop`、`SubagentStop` 与 `StopFailure` | `Stop` 与 `SubagentStop` 可续行；`StopFailure` 只观测，不可续行 |
+| `TurnEnd` | `Stop`、`SubagentStop` 与 `StopFailure` | `Stop` 与 `SubagentStop` 可续行（插件包超时统一为 630 秒，见 `README.md`）；`StopFailure` 只观测，不可续行 |
 
 接入 `PostToolBatch` 的权衡：与 `UserPromptSubmit` 配合，每批工具结束后立刻回收权限被拒残留的前台/试探占位并同步当前 HEAD，每批仅多一次约 1–2 ms、零子进程的轻量 hook，`claude plugin validate --strict` 已验证。
 
@@ -97,7 +97,7 @@
   - `NotebookEdit`：取 `tool_input.notebook_path`（兜底 `file_path`）-> `Some(vec![path])`，缺失返回 `None`。
   - 已核对的内置只读工具列表 -> `Some(vec![])`。
   - `Bash` / `PowerShell` / `Monitor` / `Agent` / `Task` / `Workflow` / `REPL` / `Skill` / `EnterWorktree` / `ExitWorktree` / `mcp__*` / 未知工具 -> 一律 `None`。虽然新版 `Bash` 在部分模式下有 `tool_response.bashEditDiff`，但官方文档明确称其为 beta、尽力而为、可能遗漏或混入并发修改，因此不采用。
-- **`reads` 与 `looks`（读过的路径）**：`Read` 不带范围/分页参数（`offset`、`limit`、`pages`）时取 `file_path` 记入 `reads`（表示完整读过文件，成功时可静默清除主干并入提醒），带范围参数时只记入 `looks`；`Read` 与 `NotebookRead` 在 `looks` 中均先取 `file_path` 兜底 `notebook_path`；`Grep`/`Glob`/`LS` 取 `tool_input.path` 记入 `looks`，没给就是搜整个目录，不记。其他工具为空。
+- **`reads` 与 `looks`（读过的路径）**：`Read` 不带范围/分页参数（`offset`、`limit`、`pages`）时，或 `PostToolUse` 无 `pages` 且 `tool_response.file` 明确返回整文件（`startLine == 1 && numLines >= totalLines`）时取 `file_path` 记入 `reads`（表示完整读过文件，成功时可静默清除主干并入提醒），带局部范围参数时只记入 `looks`；`Read` 与 `NotebookRead` 在 `looks` 中均先取 `file_path` 兜底 `notebook_path`；`Grep`/`Glob`/`LS` 取 `tool_input.path` 记入 `looks`，没给就是搜整个目录，不记。其他工具为空。
 - **`command`**：`Bash`、`PowerShell`、`Monitor` 取 `tool_input.command`；其他工具填 `None`。
 - **`background`**：
   - `PreToolUse`：`tool_input.run_in_background == true` 或工具为 `Monitor`。
@@ -122,7 +122,7 @@
 
 - **怎么做**：
   - 主 agent 每次跑 hook 时，`wake_address` 从环境变量读 `CLAUDE_CODE_MESSAGING_SOCKET`、`CLAUDE_CODE_MESSAGING_TOKEN` 与可选的 `CLAUDE_CONFIG_DIR`，一并记进 aigit-agent 的目录状态文件（`.git/aigit/agent/dirs/<hash>.json`，Unix 权限 `0600`）；换会话时清掉。跨进程由 `tell` 或 `on-event` 叫醒时优先使用记下的 `config_dir`，不依赖调用方继承 `CLAUDE_CONFIG_DIR`。这个口令是会话级的，会话结束就没用了。
-  - 会话闲着且来了要办的事时，先扫 `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/*.json`（按修改时间从新到旧最多 128 个文件、单文件不超过 64 KiB）找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
+  - 会话闲着且来了要办的事时，先直接按套接字文件名查 `${CLAUDE_CONFIG_DIR:-~/.claude}/sessions/<stem>.json`，未命中再按修改时间从新到旧扫描目录内全部 `*.json`（去掉原 128 文件上限，只保留单文件不超过 64 KiB 的上限）找 `messagingSocketPath` 匹配的登记文件，核对 `sessionId` 等于当前会话（防止 `/clear` 复用同一个 socket 后把话送进新对话）且 `status == "idle"`（忙时不插话）；核对不过或连不上就不发，记失败原因，话照旧留到下一轮。
   - 核对通过后连上套接字（连接、写入各 3 秒超时），发送 `{"type":"auth","token":"..."}` 与 `{"type":"user","from":"aigit-agent","message":{"role":"user","content":"..."}}` 两行 JSON 后关闭连接。带上 `auth` 行是为了在 `bypassPermissions` 模式下不被扣下等人批准。
 - **用户要做什么**：什么都不用做，照常启动 Claude Code 即可（无需像 `agy` 那样配 `wake-token`）。
 - **局限**：

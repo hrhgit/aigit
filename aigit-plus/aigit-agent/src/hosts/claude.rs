@@ -1,7 +1,8 @@
 //! Claude Code host adapter.
 //!
-//! Translates Claude Code hook payloads (`SessionStart`, `UserPromptSubmit`,
-//! `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`) to and from the
+//! Translates Claude Code hook payloads (`SessionStart`, `SessionEnd`,
+//! `UserPromptSubmit`, `PostToolBatch`, `PreToolUse`, `PostToolUse`,
+//! `PostToolUseFailure`, `SubagentStop`, `Stop`, `StopFailure`) to and from the
 //! unified `aigit-agent` contract (`crate::contract`).
 
 mod wake;

@@ -28,9 +28,9 @@
 | `agent/created` | `ctx.on('agent/created', fn)`（`serial`，逐个 `await`） | 新建或恢复会话的 `Agent` 实例刚就绪时 | `{ agent, source: 'startup' \| 'resume' \| 'clear' \| 'compact', signal }` | 无返回值；可调 `agent.inject(msg)` 把消息放进 `inbox.nextStep`（不唤醒闲置循环，随下一步一起被模型读到） | 查 `@deepseek-ai/dsh-agent` 的 `README.zh.md` 与 `runtime-types.d.ts` 确认（文档注明 `'clear'` 和 `'compact'` 目前尚无发射方） |
 | `agent/pre-step` | `ctx.on('agent/pre-step', (payload, next) => ...)`（洋葱瀑布流） | 每一轮中每次调用模型前（含 `step === 1` 首步与工具返回后的 `step >= 2` 续步） | `{ agent, messages, turn, step, signal, modelSelection }` | `decision = await next()` 返回 `{ kind: 'enter', messages, modelSelection? }` 或 `{ kind: 'close' }`；可追加/改写 `decision.messages` 送进本步上下文，或直接返回 `{ kind: 'close' }` 结束本轮 | 查 `dsh-agent` 类型定义与 `dsh-agent-loop/lib/index.js` 源码确认；旧版 `ref/adapters/dsh/src/index.ts` 也挂此事件 |
 | `tools/pre-execute` | `ctx.on('tools/pre-execute', (exec, next) => ...)`（洋葱瀑布流） | 模型发出工具调用、实际执行工具前 | `exec = { name, callId, arguments, agent, signal, sessionState }` | 返回 `{ kind: 'deny', reason }` 可拦截本次工具调用并把 `reason` 作为错误回给模型；放行时可调 `exec.agent.inject(msg)` 附带下一步上下文，再返回 `next()`（或改写 `updatedInput`） | 查 `@deepseek-ai/dsh-tools` 的 `README.zh.md` 与 `events.d.ts` 确认 |
-| `tools/post-execute` | `ctx.on('tools/post-execute', (exec, result, next) => ...)`（洋葱瀑布流） | 工具执行完毕后（无论成功还是 `result.isError === true` 都会触发） | `exec` 同上；`result = { isError, value, meta, llmContent, display }` | `downstream = await next()` 默认返回 `{ kind: 'accept', additionalContexts }`（或 `{ kind: 'block', reason }`）；往 `additionalContexts` 追加 `UserMessage` 会紧挨在 `tool_result` 后交给模型 | 查 `dsh-tools` `events.d.ts`、`contracts.d.ts` 及各 `dsh-tool-*` 源码确认（修掉了旧版插件在 `result.isError` 时直接跳过不报的问题） |
+| `tools/post-execute` | `ctx.on('tools/post-execute', (exec, result, next) => ...)`（洋葱瀑布流） | 工具执行完毕后（无论成功还是 `result.isError === true` 都会触发） | `exec` 同上；`result = { isError, value, meta, llmContent, display }` | `downstream = await next()` 默认返回 `{ kind: 'accept', additionalContexts }`（或 `{ kind: 'block', reason }`）；下游为 `undefined` 时新建 `{ kind: 'accept', additionalContexts }` 附上话，遇到其他非对象类型则打日志不静默丢弃 | 查 `dsh-tools` `events.d.ts`、`contracts.d.ts` 及各 `dsh-tool-*` 源码确认（修掉了旧版插件在 `result.isError` 时直接跳过不报的问题） |
 | `agent/turn-stopping` | `ctx.on('agent/turn-stopping', fn)`（`serial`，逐个 `await`） | 模型不再调工具、一轮即将正常收尾（含 `completed` 与 `max-tokens`）前 | `{ agent, turn, signal }` | 无返回值；若在回调内调用 `agent.steer(msg)`，消息进入 `inbox.steer`，`ReactLoopAgent` 会留在当前 `turn` 内继续跑下一 `step` | 查 `dsh-agent-loop/lib/index.js` 确认 |
-| `session/event` | `ctx.on('session/event', (session, event) => ...)`（并行通知） | 会话日志追加任意事件时：`working-directory/change`、`compaction/end`、`turn/start`、`turn/end` 等 | `session` 对象与 `{ seq, timestamp, type, data }` | 纯观察接口，无返回值。其中 `compaction/end`（`data.error === undefined`）弥补了 `agent/created` 尚未发射 `'compact'` 的缺口；`turn/end`（`data = { turn, reason }`）在出错、用户 `Ctrl-C` 取消或 `blocked` 等跳过 `agent/turn-stopping` 的异常收尾时仍会触发 | 查 `@deepseek-ai/dsh-session`、`dsh-compaction-basic`、`dsh-working-directory`、`dsh-agent-loop` 源码确认 |
+| `session/event` | `ctx.on('session/event', (session, event) => ...)`（并行通知） | 会话日志追加任意事件时：`working-directory/change`、`compaction/end`、`turn/start`、`turn/end` 等 | `session` 对象与 `{ seq, timestamp, type, data }` | 纯观察接口，无返回值。其中 `compaction/end` 统一用 `data.error !== undefined && data.error !== null` 判失败，弥补了 `agent/created` 尚未发射 `'compact'` 的缺口；`turn/end`（`data = { turn, reason }`）在出错、用户 `Ctrl-C` 取消或 `blocked` 等跳过 `agent/turn-stopping` 的异常收尾时仍会触发 | 查 `@deepseek-ai/dsh-session`、`dsh-compaction-basic`、`dsh-working-directory`、`dsh-agent-loop` 源码确认 |
 | `subagent/start` / `subagent/end` | `agent.ctx.on(...)`（会话作用域事件） | 父会话派生子 agent 开始/结束时 | `{ runId, id, agentType, description, parentTurn, local }` | 供插件统计当前会话尚未结束的后台子 agent 数量 | 查 `@deepseek-ai/dsh-subagent` 源码与类型定义确认 |
 
 此外，`dsh` 还有 `agent/status`、`agent/disposed`、`tools/change`、`session/created`、`session/opened`、`compaction/compact` 等事件，与 `aigit-agent` 的 moments 无关，插件不转发；`session/disposed` 本轮单独映射为 `SessionEnd`。源码中该事件也可能伴随回滚或移除会话，因此它表示宿主 session 对象已 dispose，不保证一定是用户正常退出。
@@ -41,7 +41,7 @@
 
 ### 2. `hosts/dsh/` 与 `aigit-agent hook dsh <hook>` 的 JSON 协议
 
-TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 因可能等待落地与确认默认超时 60s；Unix 用独立进程组、Windows 用 `taskkill /T /F` 杀整棵超时子进程树），在 `stdin` 写入单行 JSON：
+TS 插件以工作目录 `cwd`（优先调 `workingDirectory.get`、再回退 `state.cwd ?? header.cwd`）启动子进程 `aigit-agent hook dsh <hook>`（普通事件默认超时 10s，`turn-end` 统一超时 **630s**，见 `../README.md`；Unix 用独立进程组、Windows 用 `taskkill /T /F` 杀整棵超时子进程树），在 `stdin` 写入单行 JSON（TS 只转原始事实，不做结果分类，也不传 Rust 不读的冗余字段；`hosts/dsh/lib/` 由 `tsc` 从 `src/` 编译生成并随仓库入库，测试比对一致性）：
 
 - 公共字段：`hook`（CLI 同名）、`dsh_event`（原始 `dsh` 事件名）、`session_id`、`cwd`、`origin`（若有）、`subagent`（`origin === 'subagent'` 时附 `id`/`kind`/`parent_is_root`/`parent`）、`aigit_wake`（本机叫醒入口的 `{"port", "token"}`，入口未开时不带）。
 - `session-start`：附带 `source`（`"startup"` | `"resume"` | `"compact"` | `"clear"`）。
@@ -69,9 +69,9 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 | `SessionEnd` | `session-end` | `session/disposed` | `Nothing` | 只记录结束/释放事件，不支持回话 |
 | `TurnStart` | `turn-start` | `agent/pre-step`（`step == 1` 且本步确有输入消息） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
 | `BeforeModel` | `before-model` | `agent/pre-step`（`step >= 2`） | `Nothing`、`Context` | 追加到 `PreStepDecision.messages` 末尾 |
-| `BeforeTool` | `before-tool` | `tools/pre-execute`（进程内放行后台启动、`subagent`/`subagent_*`、前台占位工具 `bash`/`pwsh`/`terminal_send`/`run_code`/`apply_patch` 或测试覆盖环境变量，其余普通工具跳过不起子进程） | `Nothing`、`Context` | 一律放行（`next()`）；`Context` 先调 `exec.agent.inject(msg)` |
-| `AfterTool` | `after-tool` | `tools/post-execute`（不绑定 `exec.signal`，避免被中止的工具丢 `after-tool`） | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts` |
-| `TurnEnd` | `turn-end` | `agent/turn-stopping`（不绑定 `AbortSignal`，仅成功送达且未续行后登记 `lastStoppingTurn`）；异常中断或前者失败时由 `session/event` (`turn/end`) 补报；外部/未去重子 agent 由 `subagent/end` 补报。同会话的 `turn-stopping`、`turn/end`、`session/disposed` 串行执行，本地子 agent 在 `await` 前即登记去重 | `Nothing`；仅 `agent/turn-stopping` 可 `Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step`；事后 `turn/end` 与 `subagent/end` 只能观察 |
+| `BeforeTool` | `before-tool` | `tools/pre-execute`（按 `ToolHoldSpec` 副本 `FOREGROUND_HOLD_TOOLS` 和 `run_in_background === true` 放行，由 `aigit-agent hosts --emit-matchers` 对齐；其余普通工具跳过不起子进程） | `Nothing`、`Context`（核心恒回 `Nothing`） | 一律放行（`next()`）；`Context` 先调 `exec.agent.inject(msg)` |
+| `AfterTool` | `after-tool` | `tools/post-execute`（不绑定 `exec.signal`，避免被中止的工具丢 `after-tool`） | `Nothing`、`Context` | 追加到 `PostExecuteDecision.additionalContexts`（`downstream` 为 `undefined` 时新建对象） |
+| `TurnEnd` | `turn-end` | `agent/turn-stopping`（不绑定 `AbortSignal`，`'unknown'` 原样传给 `dsh.rs` 判定，不再由 TS 另行重发 `turn-end`）；未走 `turn-stopping` 的异常结束由 `session/event` (`turn/end`) 补报；外部/未去重子 agent 由 `subagent/end` 补报。同会话串行执行，`subagents.ts` 512 上限按更新刷新序且仅淘汰已结束子 agent | `Nothing`；仅 `agent/turn-stopping` 可 `Continue` | `Continue` 在 `agent/turn-stopping` 中调 `agent.steer(msg)` 阻止本轮收尾并进入下一 `step`；事后 `turn/end` 与 `subagent/end` 只能观察 |
 
 **带不回的组合说明**：
 - 没有拦截工具调用的回复：桥接在 `tools/pre-execute` 里总是放行。
@@ -94,7 +94,7 @@ TS 插件以工作目录 `cwd`（若存在）启动子进程 `aigit-agent hook d
 - **`tool.reads` 与 `tool.looks`（读过的路径）**：`read` 和 `command: view` 的 `str_replace_editor` 在不带范围参数（`offset`、`limit`、`pages`、`view_range`、`start_line`、`end_line`）时记入 `reads`（完整读过文件），带范围参数时只记入 `looks`；`glob`、`grep` 取 `path`（`@deepseek-ai/dsh-tool-fs-search` 的参数）记入 `looks`，没给就是搜整个目录，不记。其他工具为空。
 - **`tool.command`**：`bash` 与 `pwsh` 取 `command`；`terminal_send` 在 `submit != false` 时取 `text`；其余为 `None`。
 - **`tool.background` 与 `tool.ok`**：
-  - `BeforeTool`：`ok` 恒为 `None`；`run_in_background == true` 或 `subagent*` 工具时 `background = true`。
+  - `BeforeTool`：`ok` 恒为 `None`；仅 `run_in_background == true` 时 `background = true`（`subagent*` 不在工具前预标后台）。
   - `AfterTool`：
     - `is_error == true`（或下游 `post-execute` 返回 `block`）→ `ok = Some(false), background = false`。
     - 一次性 `bash` / `pwsh`：`value.kind == "background"` → `(None, true)`；`value.kind == "promoted"`（前台超时转后台）→ `(None, true)`；`value.kind == "foreground"` → 检查 `exitCode == 0` 且未 `timedOut` / `aborted` / `stopped` / 沙箱拒绝，`background = false`。

@@ -26,7 +26,7 @@
 | 每次工具调用之后 | 知道改了哪些文件就 `publish --path`，命令行类工具整目录 `publish`，只读不记；看是否到落地边界；送出该说的话（见 `delivery.md`） |
 | 回合结束 | 落地边界之一，见下；正常结束且无后台任务时，把未说完的待办或未解的主干冲突交出去续行 |
 | 子 agent 结束 | 只看 `session.agents` 判角色：共目录（`Helper`）只管自身占位与移交代办、不落地；独立 worktree 且无其他活着会话/兄弟（`Lead`）走完整回合结束表（见 `subagents.md`） |
-| 工具调用之前、回合开始、模型调用前 | 工具调用前只对 `ToolHoldSpec` 声明的后台/前台 shell/多文件工具提前占 `hold`，其余普通调用经零分配字节扫描直接短路返回；宿主工具后带不回话时（agy），留在 `inbox.words` 的话在下一次能带的时刻说 |
+| 工具调用之前、回合开始、模型调用前 | 工具调用前只按各宿主唯一的 `ToolHoldSpec` 表（宿主包里的过滤由 `aigit-agent hosts --emit-matchers` 对齐）对后台/前台 shell/多文件工具提前占 `hold`，其余普通调用经轻量 serde 窥探（跳过未知字段）直接短路返回；宿主工具后带不回话时（agy），留在 `inbox.words` 的话在下一次能带的时刻说 |
 
 **每次工具调用的开销**（2026-12-07 WSL2 release 初测；最新一轮改后实测见 `state.md` 与 `bench/hookbench.py`）：
 
@@ -53,11 +53,11 @@
 **落地入口与迟到事件**：全部入口统一过 `may_land(actor, event)`（`Helper` 永不落地）；`SessionEnd` 后迟到的同会话事件在入口统一拦截，只放自身占位，不落地也不复活会话。
 
 **落地结果按内核现状算（`outcome::settle`）**：所有入口（hook 刷新、`on-event` 经单次 `aigit dirs --status --json` 批量查询、回合结束等结果）共用幂等的 `outcome::settle(state, place, view)`：
-- `kind == "land"` 且被退回、未被 `last_landed` 覆盖时：只认内核结构化 `detail.infra == true` 判环境故障（挂 `land-env:<entry>` 附注与 `land-env-alarm` 警报词条），否则挂 `land-failed:<entry>` 待办；退回别人的 `kind == "revert"` 不挂原作者。
-- 落成、`noop`、取消、版本前进或改动切换/关闭时自动撤回旧失败话、警报词条和过期 `queue-alarm:*`。同一版本在当前主干已退回则主干未动不重排。
+- `kind == "land"` 且被退回、未被 `last_landed` 覆盖时：只认内核结构化 `detail.infra == true` 判环境故障（挂 `land-env:<entry>` 附注；`land_env` 警报直接从内核现状现算，不再存隐藏词条），否则挂 `land-failed:<entry>` 待办；退回别人的 `kind == "revert"` 不挂原作者。
+- 落成、`noop`、取消、版本前进或改动切换/关闭时自动撤回旧失败话和过期 `queue-alarm:*`。同一版本在当前主干已退回则主干未动不重排。
 - 回合结束经 `aigit queue wait --settled --json` 最多等 `turnEndWait`（默认 20 秒），放锁重锁后核对 `hook_seq` 与会话号；环境故障按 `reported_env_entry` 每条目标准错误提示一次后放行。
 
-**占位与回合结束统一决策表（`turn::decide_turn`）**：全部前后占位收在按 `agent` 分键的 `session.holds` 中，所有 `aigit hold` 释放一律在 `enqueue` 前同步完成。回合结束按角色、`settled`、宿主报的后台（`true`/`false`/空）、是否出错及该 agent 与子孙的确认后台占位一次决策：报有后台则升格占位不落；报无后台则放掉本人及子孙全部占位；未知时保留确认过的后台占位、否则按 `checked_version` 落。
+**占位与回合结束统一决策表（`turn::decide_turn`）**：全部前后占位及跨目录访客占位收在目标目录按 `agent` 分键的 `session.holds` 中，每条只有一个到期时间 `until`（`secs == 0` 即放掉），后台占位按来源（`tool_id -> Confirmed | Provisional`）记，多个前台占位升格只调一次 `aigit hold`，所有释放一律在 `enqueue` 前同步完成。回合结束按角色、`settled`、宿主报的后台（`true`/`false`/空）、是否出错及该 agent 与子孙的确认后台占位一次决策：报有后台则升格占位不落；报无后台则放掉本人及子孙全部占位；未知时保留确认过的后台占位、否则按 `checked_version` 落。
 
 **主干并入、主干退回与队列告警**：
 - 主干退回（`landings_dropped`）：给受影响目录挂 `dropped` 附注，说明要去掉时用 `git revert --no-edit <提交>`。

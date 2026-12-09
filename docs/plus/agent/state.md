@@ -4,11 +4,11 @@
 
 状态存在仓库数据目录 `<data>/agent/` 下，文件名按规范工作目录路径散列（`<hash>`）：
 
-1. **`dirs/<hash>.json`**（格式号 `7`）：唯一的 `DirState` 类型，分 `session`、`repo`、`landing`、`inbox` 四组。不另存派生警报列表（见 `delivery.md`）、不存 `DeferredNote` 或 `stale_since`。
+1. **`dirs/<hash>.json`**（格式号 `8`）：唯一的 `DirState` 类型，分 `session`、`repo`、`landing`、`inbox` 四组。`session.holds` 统一保存本目录与跨目录访客占位（每条唯一到期时间 `until`，后台占位按 `tool_id -> Confirmed | Provisional` 跟踪来源）。不另存派生警报列表（见 `delivery.md`）、不存 `DeferredNote` 或 `stale_since`。
 2. **`dirs/<hash>.seen.json`**：只给 hook 用的大字段侧车（按 agent 记的 `seen`、`writers` 与 LRU 顺序），带 `session` 与单调代际 `session_gen`。`lock_light` 懒加载它，不碰 `seen`/`writers` 的 `BeforeTool`、`BeforeModel` 与无读写的 `AfterTool` 零侧车 I/O；`status` 不读它，`on-event` 按目录按需读取。
 3. **`reads/<hash>.log`**：追加写的读路径记录（见 `README.md` 的“读过什么”），首行带 `#session <gen> <id>`。
 
-**新会话/会话结束统一清零**：`Session::reset_session_generation` 同时推进 `session_gen`、清空 `seen`/`writers`/`agents`/`last_files`/`holds`/`agent_heads` 并标记侧车与读记录重置；写主状态前先同步更新或删除侧车与读记录（`sync_sidecars`），避免旧代际侧车或读记录串进新会话（含同会话号重启）。
+**新会话/会话结束统一清零**：`Session::reset_session_generation` 同时推进 `session_gen`、清空 `seen`/`writers`/`agents`/`last_files`/`holds`/`agent_heads` 并标记侧车与读记录重置；`Session::clear_on_end` 同步清零 `wake_to`；写主状态前先同步更新或删除侧车与读记录（`sync_sidecars`），避免旧代际侧车或读记录串进新会话（含同会话号重启）。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的话限 256 条（按最早 `said`/`since` 淘汰，未说完和支撑警报的话永不淘汰）；`agents` 限 512；`opened` 限 64。
 
@@ -50,13 +50,13 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 | `aigit-agent.checkWait` | 1800 秒 | 插件声明 `--checking` 时的等待上限（上限 86400） |
 | `aigit-agent.alarmAfter` | 1800 秒 | 未送待办或空闲未落地触发警报的静默时长 |
 | `aigit-agent.wake` | `true` | 空闲时是否从外面叫醒（见 `wake.md`） |
-| `aigit-agent.backgroundHold` | 7200 秒 | 后台任务挡住主干并入上限（上限 86400，`0` 仅跳过内核 `hold`） |
-| `aigit-agent.foregroundHold` | 600 秒 | 前台 shell/多文件工具占位上限（上限 7200，`0` 关闭） |
+| `aigit-agent.backgroundHold` | 7200 秒 | 后台任务挡住主干并入上限（上限 86400，`0` 表示放掉已有后台占位、不再占） |
+| `aigit-agent.foregroundHold` | 600 秒 | 前台 shell/多文件工具占位上限（上限 7200，`0` 表示放掉已有前台占位、关闭） |
 | `aigit-agent.idleSteps` | 已弃用 | 保留容忍不报错，不再使用 |
 
 ## `aigit agent status`、`install`、`uninstall`
 
-- `aigit agent status` 只读各目录状态文件，不逐目录起 `aigit status` 刷新；在 `AIGIT_IN_PLUGIN_STATUS=1` 下跳过 `read`/`wrote` 计算，仅在存在待核对的结束/空闲/休眠 `caught-up` 目录时调一次 `aigit dirs --status --json`。
+- `aigit agent status` 只读各目录状态文件，不逐目录起 `aigit status` 刷新；在 `AIGIT_IN_PLUGIN_STATUS=1` 下跳过 `read`/`wrote` 计算，仅在存在待核对的结束/空闲/休眠 `caught-up` 或环境故障记录的目录时调一次 `aigit dirs --status --json`。
 - `--json` 顶层输出 `ok`、`installed`、`dirs`、`alarms`（当前目录优先，目录警报带 `dir` 并在顶层 `text` 前冠以 `目录 <名>：`，另含仓库级 `corrupt_state`）、`held`（当前目录优先）。文字输出同时显示各目录行和顶层仓库级警报（如损坏状态文件计数）。
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
 - `install` / `uninstall` 经 `aigit plugin add|remove agent --on-event --status` 登记或撤销，支持 `--json`。
