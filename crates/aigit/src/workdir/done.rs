@@ -142,13 +142,16 @@ impl WorkDir {
         base: &str,
     ) -> Result<FinalizeOutcome> {
         let prev_caught = self.state.caught_up_from.clone();
+        let prev_to = self.state.caught_up_to.clone();
         self.state.caught_up_from.get_or_insert(base.to_string());
+        self.state.caught_up_to = Some(main.to_string());
         self.state.catch_up_error.clear();
         self.save()?;
         test_pause("catch_up_before_finalize");
         let outcome = self.finalize(store, merged, Who::Follow)?;
         if outcome != FinalizeOutcome::Done {
             self.state.caught_up_from = prev_caught;
+            self.state.caught_up_to = prev_to;
             self.save()?;
             return Ok(outcome);
         }
@@ -167,6 +170,7 @@ pub(crate) fn after_main_checkout_ff(
     main: &str,
 ) -> Result<()> {
     wd.state.caught_up_from.get_or_insert(from.to_string());
+    wd.state.caught_up_to = Some(main.to_string());
     wd.state.catch_up_error.clear();
     wd.save()?;
     if wd.state.change.is_none() {

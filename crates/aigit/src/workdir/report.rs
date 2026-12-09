@@ -79,6 +79,7 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
 
 struct ReportNotes {
     caught_up_from: Option<String>,
+    caught_up_to: Option<String>,
     catch_up_error: Option<String>,
     last_landed: Value,
 }
@@ -94,6 +95,7 @@ fn compute_notes(
     match mode {
         ReportMode::Status => ReportNotes {
             caught_up_from: wd.state.caught_up_from.clone(),
+            caught_up_to: wd.state.caught_up_to.clone(),
             catch_up_error: wd
                 .state
                 .catch_up_error
@@ -123,6 +125,7 @@ fn compute_notes(
             };
             ReportNotes {
                 caught_up_from: wd.state.caught_up_from.clone(),
+                caught_up_to: wd.state.caught_up_to.clone(),
                 catch_up_error: wd
                     .state
                     .catch_up_error
@@ -133,7 +136,8 @@ fn compute_notes(
         }
         ReportMode::Sync => {
             let caught_up_from = wd.state.caught_up_from.take();
-            if caught_up_from.is_some() {
+            let caught_up_to = wd.state.caught_up_to.take();
+            if caught_up_from.is_some() || caught_up_to.is_some() {
                 wd.state_dirty.set(true);
             }
             if wd.state.catch_up_error.clear() {
@@ -153,6 +157,7 @@ fn compute_notes(
             };
             ReportNotes {
                 caught_up_from,
+                caught_up_to,
                 catch_up_error: None,
                 last_landed,
             }
@@ -382,6 +387,7 @@ pub(super) fn report_with(
         "behind": base != main,
         "merged": out.merged,
         "caught_up_from": notes.caught_up_from,
+        "caught_up_to": notes.caught_up_to,
         "catch_up_error": notes.catch_up_error,
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
         "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),

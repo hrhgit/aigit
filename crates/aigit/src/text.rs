@@ -308,9 +308,20 @@ fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
     }
     if r["caught_up_from"].is_string() {
         let from = short(&r["caught_up_from"]);
-        lines.push(format!(
-            "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {from}）。"
-        ));
+        let to = if r["caught_up_to"].is_string() {
+            short(&r["caught_up_to"])
+        } else {
+            short(&r["base"])
+        };
+        if to.is_empty() {
+            lines.push(format!(
+                "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {from}）。"
+            ));
+        } else {
+            lines.push(format!(
+                "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {from}，并到 {to}）。"
+            ));
+        }
     }
     if r["following"].is_string() {
         let to = short(&r["following"]);
@@ -421,7 +432,11 @@ pub(crate) fn work_text(r: &Value) -> String {
         lines.push(format!("有新内容和这里的修改冲突，没有并入：{pending}"));
         lines.push("运行 aigit merge 把冲突写进文件来解。".to_string());
     } else if r["behind"] == true {
-        lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
+        if r["caught_up_from"].is_string() {
+            lines.push("在那之后主干又有新内容还没并入，运行 aigit sync。".to_string());
+        } else {
+            lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
+        }
     }
     let has_alarm_section = r["queue_alarms"].is_array() || r["plugins"].is_array();
     let mirror_msg = mirror_line(&r["mirror"]);

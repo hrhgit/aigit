@@ -47,6 +47,10 @@ pub struct State {
     /// Main was brought in here while no command was running here (`catch_up`),
     /// and no writing command run here has cleared it yet.
     pub caught_up_from: Option<String>,
+    /// Baseline `main` commit reached by the latest automatic catch-up before
+    /// a writing command clears it (`caught_up_from`..`caught_up_to`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caught_up_to: Option<String>,
     /// A change closed automatically by `catch_up` after its landing reached
     /// main; shown by `status` until the next writing command replaces/clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

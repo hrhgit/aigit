@@ -35,7 +35,7 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 
 ## 工作目录自己记的
 
-存在这个 worktree 的 git 目录里（`aigit-work.json`），不在工作文件里，只存中心不知道的事：上次记下的版本（`last_version`/`last_tree`/`last_base`/`last_head`）、索引可信三元组（`index_tree`/`index_head`/`index_base`）、未走完的跟随/并入和冲突文件（`following`/`merging`/`unresolved`）、事件游标 `cursor`、`caught_up_from`、`last_landed`、`catch_up_error`（连同出错时的主干 `catch_up_error_main`）、`aigit new <标题>` 尚未发第一版前暂存的 `next_title`，以及本地绑定的改动号 `change`（只是中心 `origins.attached` 的缓存）。**标题和标签不再存本地**：要用时直接从中心读，`--title`/`--label` 直接交给 `publish`，旧 `aigit-work.json` 里的 `title`/`labels` 读时忽略。
+存在这个 worktree 的 git 目录里（`aigit-work.json`），不在工作文件里，只存中心不知道的事：上次记下的版本（`last_version`/`last_tree`/`last_base`/`last_head`）、索引可信三元组（`index_tree`/`index_head`/`index_base`）、未走完的跟随/并入和冲突文件（`following`/`merging`/`unresolved`）、事件游标 `cursor`、`caught_up_from`/`caught_up_to`、`last_landed`、`catch_up_error`（连同出错时的主干 `catch_up_error_main`）、`aigit new <标题>` 尚未发第一版前暂存的 `next_title`，以及本地绑定的改动号 `change`（只是中心 `origins.attached` 的缓存）。**标题和标签不再存本地**：要用时直接从中心读，`--title`/`--label` 直接交给 `publish`，旧 `aigit-work.json` 里的 `title`/`labels` 读时忽略。
 
 `WorkDir::load` 时只在一处和中心对齐绑定（中心 `origins.attached` 为准；中心已关就清本地绑定），之后本条命令里都信它；发布中途撞上 `closed` 只在 `WorkDir::publish` 的有界循环（最多 8 轮）里清绑定并按新改动重发一次。`aigit status` 严格只读，绝不写 `aigit-work.json`（绑定对齐、过时 `merging`/`unresolved` 清理、`last_landed` 和 `catch_up_error` 都只在内存里现算，留到下一条会写的命令再落盘或清除），且顶层 `main`/`base`/`behind` 与 `status`/`mirror` 共享同一次主干快照。一个目录同一时刻只运行一条 aigit 命令（文件锁）；`land` 等结果的时候把锁放开，`status` 读中心之前就放开。“事件读到第几号”只有 `sync` 和 `land` 往前挪：`status` 和 `publish` 给出那之后的新事件，不当成已经看过；被同一改动后来的请求接替了的退回不再当新消息给出。
 
@@ -102,7 +102,7 @@ HEAD 怎么动：
 
 **不替这个目录记新版本；已经全部落地时自动关改动。** 落地时没有等结果（`--no-wait`）或经 `enqueue` 落地的目录，自动并入后文件已经和主干一模一样、且没有排队中的落地请求和未并入的新版时，改动随即自动关闭，并记下 `last_landed` 提示：`status` 只读展示“没有进行中的改动”与“上一个改动 … 已落地”，直到下一条会写的命令（`sync`、`publish`、`land`）把它换掉或清掉。HEAD 怎么动和 `sync` 一样：没有自己提交过的，分支直接指向新主干；提交过的，接一个合并提交。暂存状态同样会被清掉。git 的 reflog 里写着是 aigit 动的。
 
-**怎么知道发生过。** 那个目录里下一条命令的输出里有 `caught_up_from`：自动并入之前，文件基于主干的哪个提交。`status` 每次都说；`sync` 或 `land` 说过一次之后不再说。`aigit queue run` 的 JSON 输出总带 `brought`：这一遍把主干并进了哪些目录（没有并进任何目录、已有别的处理程序在跑或并入出错时是空列表 `[]`）。
+**怎么知道发生过。** 那个目录里下一条命令的输出里有 `caught_up_from` 和 `caught_up_to`：自动并入之前基于哪个提交、并到了哪一版主干（连续多次自动并入时 `caught_up_from` 记最早的、`caught_up_to` 记最新的）。`status` 每次都说（若之后主干又有新内容还没并入，后一句写“在那之后主干又有新内容还没并入，运行 aigit sync”）；`sync` 或 `land` 说过一次之后不再说。`aigit queue run` 的 JSON 输出总带 `brought`：这一遍把主干并进了哪些目录（没有并进任何目录、已有别的处理程序在跑或并入出错时是空列表 `[]`）。
 
 **开关。** 和带动 `main` 分支是同一个：`git config aigit.follow false` 之后，没有哪个目录会自己变，各自运行 `sync` 才跟上。
 

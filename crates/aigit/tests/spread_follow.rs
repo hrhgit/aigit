@@ -300,3 +300,78 @@ fn spread_seen_cas_does_not_overwrite_newer_main_during_spread() {
     assert!(w2.join("m2.txt").exists(), "runner1 must also spread M2");
     assert_eq!(lab.read(&w2, "m2.txt"), "m2\n");
 }
+
+#[test]
+fn status_distinguishes_caught_up_range_and_subsequent_behind() {
+    let lab = Lab::new("s-caught-up-behind");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let m0 = lab.main();
+
+    // 1. First automatic catch-up: M0 -> M1.
+    lab.set_line(&w1, "f.txt", 2, "m1");
+    land(&lab, &w1);
+    let m1 = lab.main();
+    let st1 = lab.ok(&w2, &["status", "--no-plugins"]);
+    assert_eq!(st1["caught_up_from"], m0.as_str(), "{st1}");
+    assert_eq!(st1["caught_up_to"], m1.as_str(), "{st1}");
+    assert_eq!(st1["behind"], false, "{st1}");
+    let t1 = lab.text(&w2, &["status", "--no-plugins"]);
+    assert!(
+        t1.contains(&format!(
+            "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {}，并到 {}）。",
+            &m0[..8],
+            &m1[..8]
+        )),
+        "{t1}"
+    );
+    assert!(!t1.contains("还没并入"), "{t1}");
+
+    // 2. Second automatic catch-up before any sync: range extends to M0 -> M2.
+    lab.write(&w1, "second.txt", "m2\n");
+    land(&lab, &w1);
+    let m2 = lab.main();
+    let st2 = lab.ok(&w2, &["status", "--no-plugins"]);
+    assert_eq!(st2["caught_up_from"], m0.as_str(), "{st2}");
+    assert_eq!(st2["caught_up_to"], m2.as_str(), "{st2}");
+
+    // 3. Hold w2 so M3 does not auto-catch-up: both caught-up and behind appear clearly.
+    lab.ok(&w2, &["hold", "busy"]);
+    lab.write(&w1, "third.txt", "m3\n");
+    land(&lab, &w1);
+    let st3 = lab.ok(&w2, &["status", "--no-plugins"]);
+    assert_eq!(st3["caught_up_from"], m0.as_str(), "{st3}");
+    assert_eq!(st3["caught_up_to"], m2.as_str(), "{st3}");
+    assert_eq!(st3["behind"], true, "{st3}");
+    let t3 = lab.text(&w2, &["status", "--no-plugins"]);
+    assert!(
+        t3.contains(&format!(
+            "这里没有命令在用的时候，主干的新内容已经自动并进了这个目录（之前基于 {}，并到 {}）。",
+            &m0[..8],
+            &m2[..8]
+        )),
+        "{t3}"
+    );
+    assert!(
+        t3.contains("在那之后主干又有新内容还没并入，运行 aigit sync。"),
+        "{t3}"
+    );
+
+    // 4. After sync clears caught_up, a later behind alone uses the plain sentence.
+    lab.ok(&w2, &["hold", "--release", "busy"]);
+    let synced = lab.ok(&w2, &["sync"]);
+    assert_eq!(synced["caught_up_from"], m0.as_str(), "{synced}");
+    assert_eq!(synced["caught_up_to"], m2.as_str(), "{synced}");
+    let after_sync = lab.ok(&w2, &["status", "--no-plugins"]);
+    assert!(after_sync["caught_up_from"].is_null(), "{after_sync}");
+    assert!(after_sync["caught_up_to"].is_null(), "{after_sync}");
+
+    lab.ok(&w2, &["hold", "busy"]);
+    lab.write(&w1, "fourth.txt", "m4\n");
+    land(&lab, &w1);
+    let t4 = lab.text(&w2, &["status", "--no-plugins"]);
+    assert!(
+        t4.contains("主干有新内容还没并入，运行 aigit sync。"),
+        "{t4}"
+    );
+    assert!(!t4.contains("在那之后"), "{t4}");
+}
