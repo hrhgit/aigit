@@ -150,6 +150,7 @@ pub fn say_read(
     read_ranges: &[(String, usize, usize)],
     mut wait: impl FnMut() -> Wait,
 ) -> Reply {
+    state.prune_missing_note_paths();
     let carry = host.can_reply(
         event,
         &Reply::Context {

@@ -227,36 +227,46 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
     } else {
         Default::default()
     };
-    s.inbox
-        .notes
-        .iter()
-        .filter(|w| {
-            !w.finished()
-                && !outcome::is_stale_landing_note(w, view)
-                && !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
-        })
-        .map(|w| {
-            let reason = if s.is_unconfirmed(w, wait, t) {
-                "unconfirmed"
-            } else {
-                "waiting"
-            };
-            json!({
-                "dir": s.dir,
-                "key": w.key,
-                "todo": w.todo,
-                "paths": w.paths,
-                "text": w.text,
-                "reason": reason,
-                "since": w.since,
-                "from": w.from,
-                "owner": w.owner,
-                "version": w.version(),
-                "main": w.main(),
-                "checking": w.checking(),
-            })
-        })
-        .collect()
+    let workdir = Path::new(&s.dir);
+    let mut out = Vec::new();
+    for w in &s.inbox.notes {
+        if w.finished()
+            || outcome::is_stale_landing_note(w, view)
+            || (dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
+        {
+            continue;
+        }
+        let mut pruned;
+        let note = if !w.todo && !w.paths.is_empty() {
+            pruned = w.clone();
+            if !pruned.prune_missing_paths(workdir) || pruned.finished() {
+                continue;
+            }
+            &pruned
+        } else {
+            w
+        };
+        let reason = if s.is_unconfirmed(note, wait, t) {
+            "unconfirmed"
+        } else {
+            "waiting"
+        };
+        out.push(json!({
+            "dir": s.dir,
+            "key": note.key,
+            "todo": note.todo,
+            "paths": note.paths,
+            "text": note.text,
+            "reason": reason,
+            "since": note.since,
+            "from": note.from,
+            "owner": note.owner,
+            "version": note.version(),
+            "main": note.main(),
+            "checking": note.checking(),
+        }));
+    }
+    out
 }
 
 fn dir_json(

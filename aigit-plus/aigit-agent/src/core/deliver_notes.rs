@@ -8,6 +8,7 @@ use super::premise::Wait;
 use super::run::now;
 use super::state::{self, DirState};
 use crate::contract::{HookEvent, Host, Reply};
+use std::path::Path;
 
 /// Read-only delivery for a visitor cross-directory write: report active
 /// notes directly hung on `changed` files when the host can carry `Context`,
@@ -30,6 +31,8 @@ pub fn say_visitor(
         return Reply::Nothing;
     }
     let at = now();
+    let workdir = Path::new(&state.dir);
+    let check_exists = workdir.is_dir();
     let mut matched: Vec<(&Note, Vec<String>, &'static str)> = Vec::new();
     for w in &state.inbox.notes {
         if w.finished()
@@ -43,7 +46,11 @@ pub fn say_visitor(
             .paths
             .iter()
             .filter(|target| {
-                changed.iter().any(|f| path_matches(f, target)) && !w.told.contains(target)
+                changed.iter().any(|f| path_matches(f, target))
+                    && !w.told.contains(target)
+                    && (w.todo
+                        || !check_exists
+                        || std::fs::symlink_metadata(workdir.join(target)).is_ok())
             })
             .cloned()
             .collect();

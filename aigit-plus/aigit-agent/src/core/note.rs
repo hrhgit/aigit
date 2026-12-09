@@ -14,6 +14,7 @@ use super::texts;
 use crate::contract::HookEvent;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 /// Whether concrete file `file` matches a word's target path `target`:
 /// either the exact file or a file beneath directory prefix `target`.
@@ -251,6 +252,49 @@ impl Note {
         self.waking_until = None;
         self.said.get_or_insert(at);
     }
+
+    /// Check this plain note's paths against `workdir` on disk, dropping any
+    /// path that no longer exists. Returns `false` if every path is gone and
+    /// the whole note should be removed. Todos and unattached notes are kept.
+    pub fn prune_missing_paths(&mut self, workdir: &Path) -> bool {
+        if self.todo || self.paths.is_empty() || !workdir.is_dir() {
+            return true;
+        }
+        let before = self.paths.len();
+        self.paths
+            .retain(|p| std::fs::symlink_metadata(workdir.join(p)).is_ok());
+        if self.paths.len() == before {
+            return true;
+        }
+        if self.paths.is_empty() {
+            return false;
+        }
+        self.told = keep_in(&self.told, &self.paths);
+        self.due = keep_in(&self.due, &self.paths);
+        if self.due.is_empty() {
+            self.set_due_tree(None);
+        }
+        if let Some(pf) = self.per_file.as_mut() {
+            let keep: Option<HashSet<&str>> =
+                (self.paths.len() > 32).then(|| self.paths.iter().map(String::as_str).collect());
+            let has = |p: &String| match &keep {
+                Some(set) => set.contains(p.as_str()),
+                None => self.paths.contains(p),
+            };
+            pf.spots.retain(|p, _| has(p));
+            pf.hunks.retain(|p, _| has(p));
+            let remaining: Vec<String> = self
+                .paths
+                .iter()
+                .filter(|p| !self.told.contains(p))
+                .cloned()
+                .collect();
+            if !remaining.is_empty() {
+                self.text = texts::fill_at(&pf.template, &remaining, &pf.spots);
+            }
+        }
+        true
+    }
 }
 
 /// The agent behind a call: `""` for the main agent.
@@ -435,6 +479,16 @@ impl DirState {
             .notes
             .retain(|w| !(w.from == from && w.key == key));
         self.inbox.notes.len() != before
+    }
+
+    /// Drop missing workdir paths from plain notes; remove notes left empty.
+    pub fn prune_missing_note_paths(&mut self) {
+        let workdir = Path::new(&self.dir);
+        if workdir.is_dir() {
+            self.inbox
+                .notes
+                .retain_mut(|w| w.prune_missing_paths(workdir));
+        }
     }
 
     /// Forget what is finished, except what is kept (bounded to `MAX_KEPT_DONE`).
