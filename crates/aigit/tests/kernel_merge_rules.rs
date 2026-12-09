@@ -392,11 +392,11 @@ fn rule_switch_recomputes_conflicts_for_all_entries_under_fallback_modes() {
             let c2 = lab.change(&w2);
             assert_eq!(conflict_rows(&lab), 1, "{mode}/{entry}: initial conflict");
 
-            let w3 = (entry == "close").then(|| {
+            let c3 = (entry == "close").then(|| {
                 let w = lab.connect("w3");
                 lab.write(&w, "other.txt", "x\n");
                 lab.quiet(&w, &["publish"]);
-                w
+                lab.change(&w)
             });
 
             let trigger = |tag: &str, expect_conflicts: i64| match entry {
@@ -423,8 +423,8 @@ fn rule_switch_recomputes_conflicts_for_all_entries_under_fallback_modes() {
                     assert_eq!(got, expect_conflicts, "{mode}/{entry}/{tag}: {}", r.out);
                 }
                 "close" => {
-                    let c3 = lab.change(w3.as_ref().unwrap());
-                    let r = lab.request(serde_json::json!({"op": "close", "change": c3}));
+                    let id = c3.as_deref().unwrap();
+                    let r = lab.request(serde_json::json!({"op": "close", "change": id}));
                     assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
                 }
                 "idle_status" => {

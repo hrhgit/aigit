@@ -47,8 +47,8 @@ fn started(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> Vec<String> {
 }
 
 // 改了一个文件之后的 publish 只起读文件、写索引的那一个 git（`git add`）：索引的树
-// 在进程里写；新版本的引用在进程里建，aigit 自己装的 reference-transaction hook
-// 说明了它只看分支，不用为它交给 git。
+// 在进程里写；新版本的引用在进程里建，安装主检出钩子时记在 git 配置里的
+// `aigit.mainHookChained=none` 说明了 reference-transaction 钩子只看分支，不用为它交给 git。
 #[test]
 fn publishing_one_file_starts_only_the_gits_that_read_it() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
@@ -56,9 +56,8 @@ fn publishing_one_file_starts_only_the_gits_that_read_it() {
     }
     let lab = Lab::new("speed-publish");
     let w = lab.connect("w1");
-    let hook = lab.repo().join(".git/hooks/reference-transaction");
-    let installed = fs::read_to_string(&hook).unwrap_or_default();
-    assert!(installed.contains("only refs/heads/"), "{installed}");
+    let chained = lab.git(&lab.repo(), &["config", "--get", "aigit.mainHookChained"]);
+    assert_eq!(chained.trim(), "none");
     lab.set_line(&w, "f.txt", 2, "two");
     lab.ok(&w, &["publish", "--path", "f.txt"]);
     lab.set_line(&w, "f.txt", 3, "three");
