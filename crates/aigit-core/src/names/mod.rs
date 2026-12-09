@@ -4,15 +4,21 @@
 //! Owner comes from the commit author; machine (`Aigit-Machine: <id> <name>`)
 //! and agent (`Aigit-Agent: <vendor>/<session>`) live as trailers on the
 //! version commit and are copied onto the landing commit.
+mod db;
+#[cfg(test)]
+mod tests;
+
+pub(crate) use db::{change_who, landing_who, opt_who, version_who, who_or_name};
+
 use crate::error::{Result, err};
 use crate::git::{Git, Ident, trailers};
-use crate::store::{Store, one, row};
+use crate::message::trailers as key;
+use crate::store::Store;
 use crate::{hook, platform};
-use rusqlite::Connection;
 use serde_json::{Value, json};
 
-pub const MACHINE_TRAILER: &str = "Aigit-Machine";
-pub const AGENT_TRAILER: &str = "Aigit-Agent";
+pub const MACHINE_TRAILER: &str = key::MACHINE;
+pub const AGENT_TRAILER: &str = key::AGENT;
 pub const AGENT_ENV: &str = "AIGIT_AGENT";
 pub const MACHINE_NAME_KEY: &str = "aigit.machineName";
 pub const MACHINE_META: &str = "machine";
@@ -406,211 +412,4 @@ pub fn format_who(who: &Value, fallback_name: &str) -> String {
     let machine = obj.get("machine").and_then(Value::as_str);
     let agent = obj.get("agent").and_then(Value::as_str);
     format_parts(name, machine, agent)
-}
-
-type WhoRow = (
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
-
-fn from_row((name, email, machine, machine_id, agent): WhoRow) -> Who {
-    Who {
-        name,
-        email,
-        machine,
-        machine_id,
-        agent,
-    }
-}
-
-/// The `Who` of one recorded version.
-pub(crate) fn version_who(db: &Connection, sha: &str) -> Result<Option<Who>> {
-    let sql = "SELECT name, email, machine, machine_id, agent FROM versions WHERE commit_sha=?1";
-    Ok(row::<WhoRow>(db, sql, [sha])?.map(from_row))
-}
-
-/// The `Who` of a change: its latest version's `Who`, falling back to
-/// `changes.name` when no version row is present.
-pub(crate) fn change_who(db: &Connection, change: &str) -> Result<Option<Who>> {
-    let sql = "SELECT name, email, machine, machine_id, agent FROM versions
-               WHERE change_id=?1 ORDER BY seq DESC LIMIT 1";
-    if let Some(r) = row::<WhoRow>(db, sql, [change])? {
-        return Ok(Some(from_row(r)));
-    }
-    let name: Option<String> = one(db, "SELECT name FROM changes WHERE id=?1", [change])?;
-    Ok(name.map(|name| Who {
-        name,
-        ..Who::default()
-    }))
-}
-
-pub(crate) type OptWhoRow = (
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
-
-/// Build `Who` from joined optional columns (e.g. `LEFT JOIN versions`),
-/// returning `None` when no name is present.
-pub(crate) fn opt_who((name, email, machine, machine_id, agent): OptWhoRow) -> Option<Who> {
-    Some(Who {
-        name: name?,
-        email: email.unwrap_or_default(),
-        machine,
-        machine_id,
-        agent,
-    })
-}
-
-/// Build a change's `Who` from an optional joined latest-version `Who`,
-/// falling back to `changes.name` when no version row is present.
-pub(crate) fn who_or_name(row: OptWhoRow, fallback_name: &str) -> Who {
-    opt_who(row).unwrap_or_else(|| Who {
-        name: fallback_name.to_string(),
-        ..Who::default()
-    })
-}
-
-/// The `Who` of a recorded landing (preferring what was read from the landing
-/// commit on main, falling back to the version table for pre-migration rows).
-///
-/// Transitional compat: the `LEFT JOIN versions` / `COALESCE` fallback exists
-/// only for `landings` rows written before 2026-12-08 (when `name..agent`
-/// columns were added to `landings`). Remove together with `migrate.rs` when
-/// `FORMAT` (`store.rs`) is next raised.
-pub(crate) fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
-    let sql = "SELECT COALESCE(l.name, v.name), COALESCE(l.email, v.email),
-                      COALESCE(l.machine, v.machine), COALESCE(l.machine_id, v.machine_id),
-                      COALESCE(l.agent, v.agent)
-               FROM landings l LEFT JOIN versions v ON v.commit_sha=l.version
-               WHERE l.main_commit=?1";
-    Ok(row::<OptWhoRow>(db, sql, [landing])?.and_then(opt_who))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn agent_validation() {
-        for good in [
-            "claude/5f3a1234",
-            "codex/thread-1",
-            "agy/conv_2.0",
-            "dsh/a/b",
-            "9agent/x",
-        ] {
-            assert!(check_agent(good).is_ok(), "{good}");
-        }
-        for bad in [
-            "",
-            "claude",
-            "/5f3a",
-            "-claude/5f3a",
-            ".claude/5f3a",
-            "claude code/5f3a",
-            "中文/5f3a",
-            "claude/",
-            "claude/  ",
-            "claude/5f3a ",
-            "claude/5f3a\nnext",
-            "claude/5f3a\rnext",
-        ] {
-            let err = check_agent(bad).unwrap_err();
-            assert_eq!(err.code, "bad_name", "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn machine_name_validation() {
-        assert_eq!(
-            check_machine_name("laptop").unwrap(),
-            Some("laptop".to_string())
-        );
-        assert_eq!(
-            check_machine_name("alice's laptop").unwrap(),
-            Some("alice's laptop".to_string())
-        );
-        assert_eq!(check_machine_name("").unwrap(), None);
-        assert_eq!(check_machine_name("   ").unwrap(), None);
-        for bad in ["foo\nbar", "foo\n", "foo\rbar", "\nfoo"] {
-            assert_eq!(check_machine_name(bad).unwrap_err().code, "bad_name");
-        }
-    }
-
-    #[test]
-    fn machine_trailer_parsing() {
-        assert_eq!(
-            parse_machine("7f3c9a01 laptop").unwrap(),
-            ("7f3c9a01".into(), "laptop".into())
-        );
-        assert_eq!(
-            parse_machine("7f3c9a01 alice's big laptop").unwrap(),
-            ("7f3c9a01".into(), "alice's big laptop".into())
-        );
-        for bad in ["", "onlyid", "id ", " name", "id\tfoo name"] {
-            assert_eq!(parse_machine(bad).unwrap_err().code, "bad_name", "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn human_formatting() {
-        assert_eq!(
-            format_parts("alice", Some("laptop"), Some("claude/5f3a9876")),
-            "alice@laptop/claude#5f3a"
-        );
-        assert_eq!(format_parts("alice", Some("laptop"), None), "alice@laptop");
-        assert_eq!(
-            format_parts("alice", None, Some("claude/5f3a9876")),
-            "alice/claude#5f3a"
-        );
-        assert_eq!(format_parts("alice", None, None), "alice");
-        assert_eq!(
-            format_parts("alice", Some("laptop"), Some("codex/ab")),
-            "alice@laptop/codex#ab"
-        );
-    }
-
-    #[test]
-    fn trailers_round_trip() {
-        let mut msg = "title\n\nAigit-Change: 0123456789abcdef\n".to_string();
-        push_trailers(
-            &mut msg,
-            Some("7f3c9a01"),
-            Some("my laptop"),
-            Some("claude/5f3a9999"),
-        );
-        let author = Ident {
-            name: "alice".into(),
-            email: "alice@example.com".into(),
-        };
-        let who = from_commit_strict(&author, &msg).unwrap();
-        assert_eq!(who.machine_id.as_deref(), Some("7f3c9a01"));
-        assert_eq!(who.machine.as_deref(), Some("my laptop"));
-        assert_eq!(who.agent.as_deref(), Some("claude/5f3a9999"));
-        assert_eq!(who.display(), "alice@my laptop/claude#5f3a");
-    }
-
-    #[test]
-    fn from_request_rejects_half_filled_machine() {
-        let only_name = json!({"name": "alice", "email": "a@b", "machine": "laptop"});
-        assert_eq!(Who::from_request(&only_name).unwrap_err().code, "bad_name");
-        let only_id = json!({"name": "alice", "email": "a@b", "machine_id": "7f3c9a01"});
-        assert_eq!(Who::from_request(&only_id).unwrap_err().code, "bad_name");
-        let blank_name = json!({"name": "alice", "machine": "   ", "machine_id": "7f3c9a01"});
-        assert_eq!(Who::from_request(&blank_name).unwrap_err().code, "bad_name");
-        let both = json!({"name": "alice", "machine": "laptop", "machine_id": "7f3c9a01"});
-        let ok = Who::from_request(&both).unwrap().unwrap();
-        assert_eq!(ok.machine.as_deref(), Some("laptop"));
-        assert_eq!(ok.machine_id.as_deref(), Some("7f3c9a01"));
-        let neither = json!({"name": "alice"});
-        let ok = Who::from_request(&neither).unwrap().unwrap();
-        assert_eq!(ok.machine, None);
-        assert_eq!(ok.machine_id, None);
-    }
 }

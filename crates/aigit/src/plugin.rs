@@ -13,7 +13,7 @@ use crate::text::{lines_or, s};
 use crate::workdir::{lock_at, try_take};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{now, test_pause};
-use aigit_core::{Git, Store, hook, platform, publish, queue};
+use aigit_core::{Git, Store, events, hook, platform, queue};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -86,7 +86,7 @@ fn pending(store: &Store, skip: &BTreeSet<String>) -> Result<bool> {
     if names.is_empty() {
         return Ok(false);
     }
-    let last = publish::last_event(store)?;
+    let last = events::last_event(store)?;
     for name in names {
         let behind = seen(store, &name)?.is_some_and(|seen| seen < last);
         let waits = || failure(store, &name).is_some_and(|failed| now() < retry_at(store, &failed));
@@ -124,7 +124,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
     let scratch = hook::scratch(&store.dir, &format!("event-{}", part.unwrap_or("hook")))?;
     let mut told = 0;
     loop {
-        let batch = publish::events(store, at, None, BATCH, false, Default::default())?;
+        let batch = events::events(store, at, None, BATCH, false, Default::default())?;
         let events = batch["events"].as_array().cloned().unwrap_or_default();
         let (Some(first), Some(last)) = (events.first(), events.last()) else {
             return Ok(Told::All(told));
@@ -284,7 +284,7 @@ pub fn kick(opened: Option<&Store>) {
 
 /// Everyone named, at every point, and how each stands.
 pub fn list(store: &Store) -> Result<Value> {
-    let last = publish::last_event(store)?;
+    let last = events::last_event(store)?;
     store.durable_to(last)?; // told: one may start counting from it
     let mut rows = vec![];
     for (point, key) in all_points() {

@@ -237,7 +237,7 @@ pub(super) fn report_with(
             snap.value["change"]["id"].as_str() == Some(change.as_str())
                 && snap.value["main"].as_str() == Some(main.as_str())
                 && data_version(store) == snap.dv_before
-                && aigit_core::publish::last_event(store).ok() == Some(snap.seq_after)
+                && aigit_core::events::last_event(store).ok() == Some(snap.seq_after)
                 && !has_stale_for(store, change)
         });
         status = if reuse {
@@ -248,7 +248,7 @@ pub(super) fn report_with(
         if !read && !on_disk {
             // Read-only `status`: fetch visible events without advancing any
             // global cursor or writing SQLite while holding `aigit-work.lock`.
-            let (peeked, need_flush) = aigit_core::publish::peek_events(
+            let (peeked, need_flush) = aigit_core::events::peek_events(
                 store,
                 wd.state.cursor,
                 change,

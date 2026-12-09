@@ -3,9 +3,10 @@
 //! them in still has them in its files, and its next landing brings them
 //! back. The kernel says so: an event when main is read anew, and for any
 //! commit (a directory's HEAD) which of them it carries.
-use crate::conflict;
 use crate::error::Result;
 use crate::git::{Logged, trailers};
+use crate::message::trailers as key;
+use crate::publish;
 use crate::store::{Store, event, now, parsed, rows};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -66,7 +67,7 @@ pub(crate) fn carriers(store: &Store, lost: &[Lost], main: &str) -> Result<Vec<V
     if lost.is_empty() {
         return Ok(out);
     }
-    for v in conflict::latest_open(&store.db)? {
+    for v in publish::latest_open(&store.db)? {
         if store.git.is_ancestor(&v.base, main).unwrap_or(true) {
             continue; // everything its base has, main has
         }
@@ -314,7 +315,7 @@ pub fn lost_between(store: &Store, from: &str, to: &str) -> Result<(Vec<String>,
     let mut lost = vec![];
     let mut files = BTreeSet::new();
     for c in store.git.log_first_parent(Some(from), to)? {
-        if trailers(&c.message, "Aigit-Version").is_empty() {
+        if trailers(&c.message, key::VERSION).is_empty() {
             continue;
         }
         if store.is_live_landing(&c.id)? {

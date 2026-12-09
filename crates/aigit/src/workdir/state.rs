@@ -130,7 +130,7 @@ pub fn tell_gone(store: &Store, shown: &mut Value) {
 /// The newest event, as a cursor kept outside the center: on the disk
 /// first, as for any number told. 0 if that cannot be done.
 fn cursor_now(store: &Store) -> i64 {
-    let cursor = aigit_core::publish::last_event(store).unwrap_or(0);
+    let cursor = aigit_core::events::last_event(store).unwrap_or(0);
     store.durable_to(cursor).map_or(0, |_| cursor)
 }
 

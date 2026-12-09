@@ -5,6 +5,7 @@ use super::db::{
 use super::{MAIN, Store};
 use crate::error::{Error, Result, err};
 use crate::git::{Git, Logged, trailers};
+use crate::message::trailers as key;
 use crate::queue;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -129,11 +130,11 @@ fn record_commit(
 ) -> Result<bool> {
     // Main put back to an earlier commit (`queue/rollback.rs`): one commit
     // takes back every landing it names.
-    let rollback = !trailers(&c.message, crate::rollback::TRAILER).is_empty();
+    let rollback = !trailers(&c.message, key::ROLLBACK).is_empty();
     if rollback {
         landed_candidate(db, &c.id)?;
     }
-    let reverts = trailers(&c.message, "Aigit-Revert");
+    let reverts = trailers(&c.message, key::REVERT);
     if rollback || !reverts.is_empty() {
         let mut any = false;
         for landing in &reverts {
@@ -141,8 +142,8 @@ fn record_commit(
         }
         return Ok(!any && !rollback);
     }
-    let change = trailers(&c.message, "Aigit-Change").pop();
-    let version = trailers(&c.message, "Aigit-Version").pop();
+    let change = trailers(&c.message, key::CHANGE).pop();
+    let version = trailers(&c.message, key::VERSION).pop();
     let (Some(change), Some(version)) = (change, version) else {
         return Ok(true);
     };
@@ -303,7 +304,7 @@ impl Store {
         let taken: HashSet<String> = seen
             .commits
             .iter()
-            .flat_map(|c| trailers(&c.message, "Aigit-Revert"))
+            .flat_map(|c| trailers(&c.message, key::REVERT))
             .collect();
         let mut external = 0;
         for c in &seen.commits {

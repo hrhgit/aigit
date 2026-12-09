@@ -1,6 +1,19 @@
-//! What the commits the queue puts on main say.
+//! What the commits the queue puts on main say, and the shared `Aigit-*`
+//! trailer key constants read and written across the kernel and CLI.
 use crate::names::Who;
 use serde_json::Value;
+
+/// Single source of truth for `Aigit-*` commit trailer keys.
+pub mod trailers {
+    pub const CHANGE: &str = "Aigit-Change";
+    pub const VERSION: &str = "Aigit-Version";
+    pub const PREVIOUS: &str = "Aigit-Previous";
+    pub const LABEL: &str = "Aigit-Label";
+    pub const REVERT: &str = "Aigit-Revert";
+    pub const ROLLBACK: &str = "Aigit-Rollback";
+    pub const MACHINE: &str = "Aigit-Machine";
+    pub const AGENT: &str = "Aigit-Agent";
+}
 
 /// A request that lands a version: what it says, and about whom.
 pub(crate) struct Landing<'a> {
@@ -37,13 +50,17 @@ pub(crate) fn landing(l: &Landing, changed: &[String]) -> String {
         text = format!("{subject}：{}{rest}", files_named(changed, l.files));
     }
     text.push_str(&format!(
-        "\n\nAigit-Change: {}\nAigit-Version: {}\n",
-        l.change, l.version
+        "\n\n{}: {}\n{}: {}\n",
+        trailers::CHANGE,
+        l.change,
+        trailers::VERSION,
+        l.version
     ));
     l.who.push_trailers(&mut text);
     for (k, val) in l.labels.as_object().into_iter().flatten() {
         text.push_str(&format!(
-            "Aigit-Label: {k}={}\n",
+            "{}: {k}={}\n",
+            trailers::LABEL,
             val.as_str().unwrap_or("")
         ));
     }
@@ -76,7 +93,7 @@ pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, wh
         };
         text = format!("撤回：{what}");
     }
-    text.push_str(&format!("\n\nAigit-Revert: {landing}\n"));
+    text.push_str(&format!("\n\n{}: {landing}\n", trailers::REVERT));
     who.push_trailers(&mut text);
     text
 }
@@ -96,10 +113,10 @@ pub(crate) fn rollback(
         let at = &target[..12.min(target.len())];
         text = format!("退回到 {at}：{subject}");
     }
-    let trailer = crate::rollback::TRAILER;
+    let trailer = trailers::ROLLBACK;
     text.push_str(&format!("\n\n{trailer}: {target}\n"));
     for landing in landings {
-        text.push_str(&format!("Aigit-Revert: {landing}\n"));
+        text.push_str(&format!("{}: {landing}\n", trailers::REVERT));
     }
     who.push_trailers(&mut text);
     text

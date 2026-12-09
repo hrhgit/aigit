@@ -1,7 +1,8 @@
 //! Applying a precomputed conflict diff sparsely inside SQLite's write lock (#21).
-use super::{announce, latest_open};
+use super::announce;
 use crate::error::Result;
 use crate::merges::MergeBatch;
+use crate::publish::latest_open;
 use crate::store::{now, rows};
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap, HashSet};

@@ -109,7 +109,7 @@ impl WorkDir {
         if let Some(obj) = status.as_object_mut() {
             obj.remove("added");
         }
-        let seq_after = aigit_core::publish::last_event(store).unwrap_or(-1);
+        let seq_after = aigit_core::events::last_event(store).unwrap_or(-1);
         self.state.title = next_title;
         self.state.labels = next_labels;
         self.note_last_with_index(&commit, tree, base, index_head)?;
@@ -188,15 +188,15 @@ impl WorkDir {
     ) -> Result<(String, String)> {
         let stamp = names::resolve_stamp(store, configured_machine, agent)?;
         let title = self.title_for(store, explicit_title);
-        let mut message = format!("{title}\n\nAigit-Change: {change}\n");
+        let mut message = format!("{title}\n\n{}: {change}\n", aigit_core::trailers::CHANGE);
         // The version this one follows here: if the center loses some, the
         // newest of them it still has is found by going back (`newest_kept`).
         if let Some(previous) = &self.state.last_version {
-            message.push_str(&format!("Aigit-Previous: {previous}\n"));
+            message.push_str(&format!("{}: {previous}\n", aigit_core::trailers::PREVIOUS));
         }
         stamp.push_trailers(&mut message);
         for (k, v) in labels {
-            message.push_str(&format!("Aigit-Label: {k}={v}\n"));
+            message.push_str(&format!("{}: {k}={v}\n", aigit_core::trailers::LABEL));
         }
         let commit = store
             .git
@@ -288,7 +288,7 @@ impl WorkDir {
                 return Some(kept.clone());
             }
             let info = store.git.commit_info(&commit).ok()?;
-            at = trailers(&info.message, "Aigit-Previous").pop();
+            at = trailers(&info.message, aigit_core::trailers::PREVIOUS).pop();
         }
         None
     }

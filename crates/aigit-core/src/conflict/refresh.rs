@@ -3,10 +3,11 @@
 use super::apply::{Computed, Found, apply_computed};
 use super::filter::{Footprint, MainDiff, attr_dir, candidate_pairs};
 use super::text::TextScreen;
-use super::{Latest, effective_base, latest_open};
 use crate::error::{Result, err};
 use crate::git::{DiffEntry, DiffKind, Merge};
 use crate::merges::MergeBatch;
+use crate::merges::effective_base;
+use crate::publish::{VersionSnap, latest_open};
 use crate::store::{Store, column, meta_get, try_take};
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -33,7 +34,7 @@ impl OntoMain {
 }
 
 struct Shape {
-    latest: Latest,
+    latest: VersionSnap,
     base_tree: String,
     diff: Arc<[DiffEntry]>,
     /// `diff(main_tree, onto_main.tree)` when `base_tree != main_tree` and the
@@ -50,13 +51,14 @@ struct Shape {
 impl Shape {
     fn build(
         store: &Store,
-        latest: Latest,
+        latest: VersionSnap,
         main_tree: &str,
         main_diffs: &mut HashMap<String, MainDiff>,
         screen: &mut TextScreen,
         batch: &mut MergeBatch,
     ) -> Option<Shape> {
-        let base_tree = effective_base(store, &latest).ok()?;
+        let base_tree =
+            effective_base(store, &latest.change, Some(latest.seq), &latest.base).ok()?;
         let diff = store.diff(&base_tree, &latest.tree).ok()?;
         let has_add = diff.iter().any(|e| e.kind == DiffKind::Added);
         let has_del = diff.iter().any(|e| e.kind == DiffKind::Deleted);
@@ -365,7 +367,7 @@ fn compute_conflicts(
     let mut main_diffs: HashMap<String, MainDiff> = HashMap::new();
     let mut screen = TextScreen::new(store);
     let mut shapes: Vec<Shape> = vec![];
-    let mut deferred: Vec<Latest> = vec![];
+    let mut deferred: Vec<VersionSnap> = vec![];
     let mut any_clean_scoped = false;
 
     // Phase 1: build scoped changes (or all changes on full refresh).

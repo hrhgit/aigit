@@ -141,7 +141,7 @@ pub(super) fn has_stale_for(store: &Store, change: &str) -> bool {
 pub(super) fn ask_status(store: &Store, req: Value) -> Result<StatusSnap> {
     let dv_before = data_version(store);
     let value = ask(store, req)?;
-    let seq_after = aigit_core::publish::last_event(store).unwrap_or(-1);
+    let seq_after = aigit_core::events::last_event(store).unwrap_or(-1);
     Ok(StatusSnap {
         value,
         dv_before,

@@ -24,6 +24,7 @@
 //!   all read again, a few times at most (`main_moved`).
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
+use crate::message::trailers as key;
 use crate::names::{Who, local_who};
 use crate::store::{MAIN, Store, now};
 use serde_json::{Value, json};
@@ -98,7 +99,7 @@ pub(crate) fn advance(store: &Store, ask: &Ask) -> Result<Value> {
 /// What `advance` answers: main now and before, and whether a merge commit
 /// was made. Its events are on the disk before it is told.
 fn answer(store: &Store, main: &str, from: &str, merged: bool) -> Result<Value> {
-    store.durable_to(crate::publish::last_event(store)?)?;
+    store.durable_to(crate::events::last_event(store)?)?;
     Ok(json!({"main": main, "from": from, "advanced": main != from, "merged": merged}))
 }
 
@@ -107,12 +108,7 @@ fn answer(store: &Store, main: &str, from: &str, merged: bool) -> Result<Value> 
 fn outside_only(store: &Store, main: &str, commit: &str) -> Result<()> {
     let range = format!("{main}..{commit}");
     let out = store.git.run(&["log", "-z", "--format=%H%n%B", &range])?;
-    let keys = [
-        "Aigit-Change",
-        "Aigit-Version",
-        "Aigit-Revert",
-        crate::queue::rollback::TRAILER,
-    ];
+    let keys = [key::CHANGE, key::VERSION, key::REVERT, key::ROLLBACK];
     let marked: Vec<&str> = out
         .split('\0')
         .filter_map(|rec| {
