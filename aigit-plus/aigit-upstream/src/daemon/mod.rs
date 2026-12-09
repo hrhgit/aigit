@@ -113,11 +113,17 @@ pub fn running(git: &Git) -> Result<Option<u32>> {
 
 /// 起本机服务（已经在跑就什么也不做）。返回它的进程号。
 pub fn start(git: &Git) -> Result<u32> {
+    let cfg = Config::load(git)?;
+    start_with_config(git, &cfg)
+}
+
+/// 同 [`start`]，复用已读配置快照。
+pub fn start_with_config(git: &Git, cfg: &Config) -> Result<u32> {
+    crate::role::check(cfg, crate::role::Need::Client)?;
+    cfg.validate_timing()?;
     if let Some(pid) = wait_running_pid(git, Duration::from_millis(500))? {
         return Ok(pid);
     }
-    crate::role::require_client(git)?;
-    Config::load(git)?.remote()?;
     let common = git.common_dir.to_string_lossy().into_owned();
     let exe = aigit_plugin_kit::aigit::exe();
     let spawned = platform::spawn_detached(
@@ -155,18 +161,24 @@ fn wait_running_pid(git: &Git, limit: Duration) -> Result<Option<u32>> {
     }
 }
 
-/// 需要同步时看一眼本机服务在不在，不在就拉起。没配上游或角色不是客户端时什么也不做。
+/// 需要同步时看一眼本机服务在不在，不在就拉起。单机无上游时什么也不做；角色错配一律报 `role_conflict`。
 pub fn ensure(git: &Git) -> Result<()> {
+    let cfg = Config::load(git)?;
+    ensure_with_config(git, &cfg)
+}
+
+/// 同 [`ensure`]，复用已读配置快照。
+pub fn ensure_with_config(git: &Git, cfg: &Config) -> Result<()> {
+    match crate::role::check(cfg, crate::role::Need::Client) {
+        Ok(()) => {}
+        Err(e) if e.code == "no_remote" => return Ok(()),
+        Err(e) => return Err(e),
+    }
     let off = std::env::var_os(NO_DAEMON_ENV).is_some_and(|v| !v.is_empty() && v != "0");
     if off {
         return Ok(());
     }
-    let role = crate::role::inspect(git)?;
-    if role.role != crate::role::Role::Client || role.remote.is_none() || !role.conflicts.is_empty()
-    {
-        return Ok(());
-    }
-    start(git).map(|_| ())
+    start_with_config(git, cfg).map(|_| ())
 }
 
 /// 停掉本机服务。停了是 `true`，本来就没在跑是 `false`。
@@ -198,25 +210,35 @@ pub fn on_event(git: &Git) -> Result<()> {
     ensure(git)
 }
 
-/// 前台同步一次（`aigit upstream`）：先校验客户端角色（不建库、不写警报），再连上、送、拿并退出。
+/// 同 [`on_event`]，复用已读配置快照。
+pub fn on_event_with_config(git: &Git, cfg: &Config) -> Result<()> {
+    ensure_with_config(git, cfg)
+}
+
+/// 前台同步一次（`aigit upstream`）：单次读配置校验客户端角色（不建库、不写警报），再连上、送、拿并退出。
 pub fn once(git: &Git) -> Result<crate::machine::Report> {
-    crate::role::require_client(git)?;
-    let config = Config::load(git)?;
-    config.remote()?;
+    let cfg = Config::load(git)?;
+    once_with_config(git, &cfg)
+}
+
+/// 同 [`once`]，复用已读配置快照（本轮同步不再起 `git config`）。
+pub fn once_with_config(git: &Git, cfg: &Config) -> Result<crate::machine::Report> {
+    crate::role::check(cfg, crate::role::Need::Client)?;
+    cfg.validate_timing()?;
     let mut machine = Machine::from_git(git.clone())?;
-    let mut link = match PipeLink::connect(git, &config) {
+    let mut link = match PipeLink::connect(git, cfg) {
         Ok(l) => l,
         Err(e) => {
-            let _ = machine.check_installed();
-            offline(&machine, &config, &crate::clock::SystemClock::default())?;
+            let _ = machine.check_installed_with(cfg);
+            offline(&machine, cfg, &crate::clock::SystemClock::default())?;
             return Err(e);
         }
     };
-    let report = machine.pass(&mut link as &mut dyn Link);
+    let report = machine.pass_with_config(&mut link as &mut dyn Link, cfg);
     if report.is_ok() {
         machine.state.set_meta("offline_since", "")?;
     } else if report.as_ref().is_err_and(|e| e.code == "offline") {
-        offline(&machine, &config, &crate::clock::SystemClock::default())?;
+        offline(&machine, cfg, &crate::clock::SystemClock::default())?;
     }
     report
 }

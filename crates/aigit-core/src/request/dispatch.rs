@@ -46,7 +46,7 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
                 "machine": store.machine_id()?,
                 "merge_rules": store.policy()?.fingerprint,
                 "last_event": last_event,
-                "lands": queue::lands_here(store),
+                "lands": queue::lands_here(store)?,
             }))
         }
         "status" => {

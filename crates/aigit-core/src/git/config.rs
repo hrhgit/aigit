@@ -47,17 +47,34 @@ impl Git {
     /// A boolean git setting parsed by the single git boolean rule (`parse_bool`);
     /// an unset, unreadable, or unrecognized value falls back to `default`.
     pub fn config_bool(&self, key: &str, default: bool) -> bool {
+        self.config_bool_strict(key, default).unwrap_or(default)
+    }
+
+    /// Strict variant of [`config_bool`](Self::config_bool): uses the single git
+    /// boolean rule (`parse_bool`), returns `default` when unset, and fails with
+    /// error code `"config"` when git config cannot be read or the value is not a
+    /// valid git boolean.
+    pub fn config_bool_strict(&self, key: &str, default: bool) -> Result<bool> {
         let last = if let Some(values) = self.inside(|lib| lib.config_opt(key)) {
             values.into_iter().last()
         } else {
             let pat = exact_key_pattern(key);
-            self.config_regexp(&pat)
-                .ok()
-                .and_then(|entries| entries.into_iter().last().map(|(_, v)| v))
+            let entries = self
+                .config_regexp(&pat)
+                .map_err(|e| crate::error::Error::new("config", e.message))?;
+            entries.into_iter().last().map(|(_, v)| v)
         };
         match last {
-            None => default,
-            Some(val) => parse_bool(val.as_deref()).unwrap_or(default),
+            None => Ok(default),
+            Some(val) => parse_bool(val.as_deref()).ok_or_else(|| {
+                crate::error::Error::new(
+                    "config",
+                    format!(
+                        "配置 {key} 不是合法的布尔值：{:?}",
+                        val.as_deref().unwrap_or("")
+                    ),
+                )
+            }),
         }
     }
 

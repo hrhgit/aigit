@@ -6,7 +6,7 @@
 //! [`LinkError::Protocol`] 失败并附上 stderr；每次调用只有一个 [`PipeLink::timeout`]，
 //! 覆盖连接、写、读全过程；`Drop` 关闭 stdin/stdout 并经 `kit::util::reap_child` 回收子进程。
 
-use crate::config::{Config, Where, remote_where, sq};
+use crate::config::{Config, Where, sq};
 use crate::db::truncate_utf8;
 use crate::link::{Link, LinkError, LinkResult};
 use crate::run::Runner;
@@ -52,8 +52,7 @@ pub struct PipeLink {
 
 /// 起服务器那一端的命令。
 fn serve_command(git: &Git, config: &Config) -> Result<Command> {
-    let remote = config.remote()?;
-    Ok(match remote_where(git, remote)? {
+    Ok(match config.remote_where(git)? {
         Where::Local(path) => {
             let mut cmd = Command::new(std::env::current_exe()?);
             cmd.arg("serve").arg(path);

@@ -98,9 +98,16 @@ const CANCEL_LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 回答一次 `pre-land` 询问：按 `stage` 分派给落地（`"land"`）或取消（`"cancel"`）。
 pub fn pre_land(git: &Git, input: &Value) -> Result<Decision> {
+    let config = Config::load(git)?;
+    pre_land_with_config(git, &config, input)
+}
+
+/// 同 [`pre_land`]，复用已读配置快照。
+pub fn pre_land_with_config(git: &Git, config: &Config, input: &Value) -> Result<Decision> {
+    crate::role::check(config, crate::role::Need::ClientHook)?;
     match input["stage"].as_str() {
-        Some("cancel") => pre_land_cancel(git, input, None),
-        _ => pre_land_land(git, input),
+        Some("cancel") => pre_land_cancel(git, config, input, None),
+        _ => pre_land_land(git, config, input),
     }
 }
 
@@ -110,7 +117,9 @@ pub fn pre_land_cancel_with_link(
     input: &Value,
     link: &mut dyn Link,
 ) -> Result<Decision> {
-    pre_land_cancel(git, input, Some(link))
+    let config = Config::load(git)?;
+    crate::role::check(&config, crate::role::Need::ClientHook)?;
+    pre_land_cancel(git, &config, input, Some(link))
 }
 
 /// `remote` 临时为空时先只读核对 `state.db`（S11）：若该 `entry` 已送到服务器或在收尾，
@@ -157,8 +166,7 @@ fn decision_without_remote(git: &Git, input: &Value) -> Result<Decision> {
 }
 
 /// 回答一次落地前的问（普通落地、单次撤回和退回主干走同一套排队转发）。
-fn pre_land_land(git: &Git, input: &Value) -> Result<Decision> {
-    let config = Config::load(git)?;
+fn pre_land_land(git: &Git, config: &Config, input: &Value) -> Result<Decision> {
     if config.remote.is_none() {
         return decision_without_remote(git, input);
     }
@@ -328,11 +336,11 @@ fn handle_cancel_target_mismatch(
 /// 回答一次 `stage: "cancel"` 询问：绝不阻塞等 `pass.lock`（S3），统一走 [`find_and_cancel_on_server`]。
 fn pre_land_cancel(
     git: &Git,
+    config: &Config,
     input: &Value,
     custom_link: Option<&mut dyn Link>,
 ) -> Result<Decision> {
     let ci = CancelInput::parse(input)?;
-    let config = Config::load(git)?;
     if config.remote.is_none() {
         // S11：即使删了 remote，若旧 state.db 里该请求已 settling/landed 仍拒绝谎报取消；
         // 若仍在途（sending/sent/cancel_pending）无法问服务器，答 pending 防止本地谎报已取消。
@@ -379,7 +387,7 @@ fn pre_land_cancel(
     let machine = Machine::from_git(git.clone())?;
     let outcome = match custom_link {
         Some(link) => confirm_cancel_on_link(&machine, link, &r),
-        None => connect_and_confirm_cancel(git, &config, &machine, &r),
+        None => connect_and_confirm_cancel(git, config, &machine, &r),
     };
     apply_cancel_outcome(&state, &r, outcome)
 }

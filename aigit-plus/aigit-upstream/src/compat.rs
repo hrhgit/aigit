@@ -1,10 +1,11 @@
 //! 过渡兼容：全插件所有兼容旧版本格式/协议/安装的分支集中在这里，每项注明删除条件。
 
 use crate::Result;
+use crate::config::Config;
 use crate::db::{has_column, has_table, write_tx};
 use crate::link::Link;
 use crate::machine::{MACHINE_KEY, Machine};
-use crate::role::{self, Role};
+use crate::role::Role;
 use aigit_plugin_kit::git::Git;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
@@ -15,12 +16,11 @@ use std::path::Path;
 ///
 /// 仅对已配 `remote` 且当前未在任何配置层显式设置 `aigit.landHere` 的客户端生效；
 /// 若用户显式设了 `aigit.landHere = true`，绝不静默覆盖。
-pub fn ensure_land_here_compat(git: &Git) -> Result<bool> {
-    let info = role::inspect(git)?;
-    if info.role != Role::Client || info.remote.is_none() || !info.has_pre_land {
+pub fn ensure_land_here_compat(git: &Git, cfg: &Config) -> Result<bool> {
+    if cfg.role.role != Role::Client || cfg.remote.is_none() || !cfg.has_pre_land {
         return Ok(false);
     }
-    if git.config(crate::install::LAND_HERE_KEY)?.is_some() {
+    if cfg.land_here_set {
         return Ok(false);
     }
     crate::install::set_land_here_false(git)

@@ -3,7 +3,8 @@
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Global, Result};
 use aigit_upstream::{
-    at, daemon, dismiss, install, land, machine_cmd, mail, mail_cmd, reset, serve, status,
+    at, config::Config, daemon, dismiss, install, land, machine_cmd, mail, mail_cmd, reset, serve,
+    status,
 };
 use clap::{Parser, Subcommand};
 use serde_json::json;
@@ -185,7 +186,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
     let g = &cli.global;
     match &cli.cmd {
         None => {
-            let report = daemon::once(&git)?;
+            let cfg = Config::load(&git)?;
+            let report = daemon::once_with_config(&git, &cfg)?;
             let mut v = report.to_json();
             v["ok"] = json!(true);
             let text = format!(
@@ -218,7 +220,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             g.say(&v, "aigit-upstream：已撤掉登记");
         }
         Some(Cmd::Start) => {
-            let pid = daemon::start(&git)?;
+            let cfg = Config::load(&git)?;
+            let pid = daemon::start_with_config(&git, &cfg)?;
             g.say(
                 json!({"ok": true, "pid": pid}),
                 format!("本机服务在跑（进程 {pid}）"),
@@ -234,19 +237,22 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             g.say(json!({"ok": true, "stopped": stopped}), text);
         }
         Some(Cmd::Status) => {
-            let v = status::collect(&git)?;
+            let cfg = Config::load(&git)?;
+            let v = status::collect_with_config(&git, &cfg)?;
             g.say(&v, status::render(&v));
         }
         Some(Cmd::Dismiss { kind, all }) => {
+            let cfg = Config::load(&git)?;
             let v = if *all {
-                dismiss::dismiss_all(&git)?
+                dismiss::dismiss_all_with_config(&git, &cfg)?
             } else {
-                dismiss::dismiss_one(&git, kind.as_deref().unwrap_or(""))?
+                dismiss::dismiss_one_with_config(&git, &cfg, kind.as_deref().unwrap_or(""))?
             };
             g.say(&v, dismiss::render(&v));
         }
         Some(Cmd::Reset) => {
-            let v = reset::reset(&git)?;
+            let cfg = Config::load(&git)?;
+            let v = reset::reset_with_config(&git, &cfg)?;
             g.say(&v, reset::render(&v));
         }
         Some(Cmd::At {
@@ -255,13 +261,14 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             input_json,
             args,
         }) => {
+            let cfg = Config::load(&git)?;
             let v = if *input_json {
                 let raw = read_at_stdin()?;
-                at::at_json_input(&git, &raw)?
+                at::at_json_input_with_config(&git, &cfg, &raw)?
             } else {
                 let input = if *stdin { Some(read_at_stdin()?) } else { None };
                 let chg = change.as_deref().unwrap_or("");
-                at::at_stdin(&git, chg, args, input.as_deref())?
+                at::at_stdin_with_config(&git, &cfg, chg, args, input.as_deref())?
             };
             if v["ok"] != true {
                 if g.json {
@@ -287,57 +294,65 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             };
             g.say(&v, text);
         }
-        Some(Cmd::Mail { cmd }) => match cmd {
-            MailCmd::Show { id } => {
-                let v = mail_cmd::show(&git, *id)?;
-                g.say(&v, mail_cmd::render_show(&v));
+        Some(Cmd::Mail { cmd }) => {
+            let cfg = Config::load(&git)?;
+            match cmd {
+                MailCmd::Show { id } => {
+                    let v = mail_cmd::show_with_config(&git, &cfg, *id)?;
+                    g.say(&v, mail_cmd::render_show(&v));
+                }
+                MailCmd::Ls {
+                    all,
+                    state,
+                    machine,
+                    change,
+                    limit,
+                } => {
+                    let filter = mail::MailFilter {
+                        all: *all,
+                        state: state.clone(),
+                        machine: machine.clone(),
+                        change: change.clone(),
+                        limit: *limit,
+                    };
+                    let v = mail_cmd::ls_with_config(&git, &cfg, &filter)?;
+                    g.say(&v, mail_cmd::render_ls(&v));
+                }
             }
-            MailCmd::Ls {
-                all,
-                state,
-                machine,
-                change,
-                limit,
-            } => {
-                let filter = mail::MailFilter {
-                    all: *all,
-                    state: state.clone(),
-                    machine: machine.clone(),
-                    change: change.clone(),
-                    limit: *limit,
-                };
-                let v = mail_cmd::ls(&git, &filter)?;
-                g.say(&v, mail_cmd::render_ls(&v));
+        }
+        Some(Cmd::Machine { cmd }) => {
+            let cfg = Config::load(&git)?;
+            match cmd {
+                MachineCmd::Ls => {
+                    let v = machine_cmd::ls_with_config(&git, &cfg)?;
+                    g.say(&v, machine_cmd::render_ls(&v));
+                }
+                MachineCmd::Forget { prefix } => {
+                    let v = machine_cmd::forget_with_config(&git, &cfg, prefix)?;
+                    g.say(&v, machine_cmd::render_forget(&v));
+                }
             }
-        },
-        Some(Cmd::Machine { cmd }) => match cmd {
-            MachineCmd::Ls => {
-                let v = machine_cmd::ls(&git)?;
-                g.say(&v, machine_cmd::render_ls(&v));
-            }
-            MachineCmd::Forget { prefix } => {
-                let v = machine_cmd::forget(&git, prefix)?;
-                g.say(&v, machine_cmd::render_forget(&v));
-            }
-        },
+        }
         Some(Cmd::PreLand) => {
+            let cfg = Config::load(&git)?;
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let input: serde_json::Value = serde_json::from_str(&input)?;
-            let decision = land::pre_land(&git, &input)?;
+            let decision = land::pre_land_with_config(&git, &cfg, &input)?;
             if let Some(line) = decision.to_json() {
                 aigit_plugin_kit::out::line(line);
             }
             if matches!(decision, land::Decision::Pending { .. })
-                && let Err(e) = daemon::ensure(&git)
+                && let Err(e) = daemon::ensure_with_config(&git, &cfg)
             {
                 eprintln!("aigit-upstream：本机服务起不来：{}", e.message);
             }
         }
         Some(Cmd::OnEvent) => {
+            let cfg = Config::load(&git)?;
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
-            daemon::on_event(&git)?;
+            daemon::on_event_with_config(&git, &cfg)?;
         }
         Some(Cmd::Daemon) => {
             daemon::run(&git, &aigit_upstream::clock::SystemClock::default())?;

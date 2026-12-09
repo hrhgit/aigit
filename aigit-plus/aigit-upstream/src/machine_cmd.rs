@@ -3,24 +3,33 @@
 //! 解决退役/重建客户端导致服务器 `machine_offline:<id>` 与 `apart:<id>` 永久滞留的问题（M8）。
 
 use crate::Result;
+use crate::config::{Config, alarm_elapsed};
 use crate::mail::MailBox;
+use crate::role::{self, Need};
 use crate::server_state::ServerState;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 
 /// 列出服务器上已接入的客户端机器（严格只读，M1）。
 pub fn ls(git: &Git) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    ls_with_config(git, &cfg)
+}
+
+/// 同 [`ls`]，复用单次读出的配置快照。
+pub fn ls_with_config(git: &Git, cfg: &Config) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
+    let alarm_after = cfg.alarm_after()?;
     let Some(srv) = ServerState::open_readonly(&git.data_dir)? else {
         return Ok(json!({"ok": true, "machines": []}));
     };
-    let alarm_after = crate::status::alarm_after_secs(git);
     let now = aigit_plugin_kit::now();
     let list: Vec<Value> = srv
         .machines()?
         .into_iter()
         .map(|m| {
             let waited = now.saturating_sub(m.last_seen);
-            let offline = m.last_seen > 0 && waited >= alarm_after;
+            let offline = m.last_seen > 0 && alarm_elapsed(waited, alarm_after);
             json!({
                 "machine": m.machine_id,
                 "site": m.site,
@@ -36,6 +45,13 @@ pub fn ls(git: &Git) -> Result<Value> {
 /// 注销一台退役或已重建的客户端机器：清理 `machines`、`sessions` 与对应的 `apart`/`duplicate_machine` 警报，
 /// 并回报该机器在信箱中仍未完成/未清除的信件号（不静默丢弃审计记录）。
 pub fn forget(git: &Git, prefix: &str) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    forget_with_config(git, &cfg, prefix)
+}
+
+/// 同 [`forget`]，复用单次读出的配置快照。
+pub fn forget_with_config(git: &Git, cfg: &Config, prefix: &str) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
     let prefix = prefix.trim();
     if prefix.is_empty() {
         return crate::err("usage", "要写要注销的机器号或前缀：machine forget <机器号>");

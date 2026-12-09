@@ -413,3 +413,33 @@ fn main_request_exposes_mirror_and_landing_outside_reason() {
     );
     assert_eq!(info1.json["mirror"]["alarm"], true, "{}", info1.out);
 }
+
+#[test]
+fn invalid_land_here_config_rejects_landing_with_config_error() {
+    let lab = quiet_lab("land-here-invalid");
+    let start = lab.main();
+
+    // 1. 非法布尔值：`op:"main"` 报 config 错；排队落地被拒绝（code="config"），主干不动。
+    lab.git(&lab.repo(), &["config", "aigit.landHere", "not-a-bool"]);
+    let main_err = lab.request(json!({"op": "main"}));
+    assert_ne!(
+        main_err.code, 0,
+        "非法 landHere 时 main 应报错：{}",
+        main_err.out
+    );
+    assert_eq!(main_err.json["error"], "config", "{}", main_err.out);
+
+    let (_, _, entry) = queued(&lab, "a", 2, "bad-bool");
+    let id = entry["entry"].as_i64().unwrap();
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let now = lab.entry(id);
+    assert_eq!(now["state"], "rejected", "{now}");
+    assert_eq!(now["detail"]["code"], "config", "{now}");
+    assert_eq!(lab.main(), start, "非法 aigit.landHere 不得推进主干");
+
+    // 2. 合法的 git 布尔值：空字符串为 false，非零整数（如 2）为 true。
+    lab.git(&lab.repo(), &["config", "aigit.landHere", ""]);
+    assert_eq!(lab.request(json!({"op": "main"})).json["lands"], false);
+    lab.git(&lab.repo(), &["config", "aigit.landHere", "2"]);
+    assert_eq!(lab.request(json!({"op": "main"})).json["lands"], true);
+}

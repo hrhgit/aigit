@@ -47,6 +47,10 @@ pub(crate) fn is_write_op(op: &str) -> bool {
     !READ_ONLY_OPS.contains(&op)
 }
 
+fn needs_server_role_check(op: &str) -> bool {
+    op == "hello" || op == "mail" || is_write_op(op)
+}
+
 fn supported_ops() -> Vec<&'static str> {
     SERVER_OPS.into_iter().chain(FORWARDED).collect()
 }
@@ -184,6 +188,15 @@ impl Server {
         if !SERVER_OPS.contains(&op) && !FORWARDED.contains(&op) {
             return fail("usage", format!("服务器不认识的请求：{op}"));
         }
+        if needs_server_role_check(op) {
+            let cfg = match crate::config::Config::load(&self.git) {
+                Ok(c) => c,
+                Err(e) => return e.to_json(),
+            };
+            if let Err(e) = crate::role::check(&cfg, crate::role::Need::ServerRpc) {
+                return e.to_json();
+            }
+        }
         if is_write_op(op) {
             match self.check_session(conn) {
                 Ok(Some(rejected)) => return rejected,
@@ -265,13 +278,6 @@ impl Server {
             return Ok(fail(
                 "lands_here_disabled",
                 "服务器仓库设置了 aigit.landHere false，无法推进主干落地，已拒绝同步；请检查服务器 git config aigit.landHere",
-            ));
-        }
-        let role_info = crate::role::inspect(&self.git)?;
-        if role_info.role == crate::role::Role::Client {
-            return Ok(fail(
-                "role_conflict",
-                "目标仓库配置为客户端角色（含 aigit-upstream.remote 或 role=client），拒绝作为服务器同步",
             ));
         }
         let main = match info["main"].as_str() {

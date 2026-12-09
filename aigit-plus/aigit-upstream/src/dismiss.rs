@@ -7,15 +7,24 @@
 
 use crate::Result;
 use crate::alarms::{self, Store as AlarmStore};
+use crate::config::Config;
 use crate::local::State;
 use crate::machine::Machine;
 use crate::mail::{MailBox, MailState};
+use crate::role::{self, Need};
 use crate::server_state::ServerState;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 
 /// 清除单条一次性警报（`kind` 直接取 `status --json` 的 `alarms[].kind`）。
 pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    dismiss_one_with_config(git, &cfg, kind)
+}
+
+/// 同 [`dismiss_one`]，复用单次读出的配置快照。
+pub fn dismiss_one_with_config(git: &Git, cfg: &Config, kind: &str) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
     let Some(spec) = alarms::lookup(kind) else {
         return crate::err(
             "cannot_dismiss",
@@ -113,6 +122,13 @@ fn dismiss_mail(git: &Git, kind: &str) -> Result<Value> {
 /// 清除当前仓库所有可清的一次性警报（`cancel_late:*` 与异常 `mail:*`）；
 /// 状态型警报和状态为 `new` 的信保持不动。
 pub fn dismiss_all(git: &Git) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    dismiss_all_with_config(git, &cfg)
+}
+
+/// 同 [`dismiss_all`]，复用单次读出的配置快照。
+pub fn dismiss_all_with_config(git: &Git, cfg: &Config) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
     let mut dismissed = if git.data_dir.join("upstream").join("state.db").is_file() {
         State::open(&git.data_dir)?.dismiss_one_shot_all()?
     } else {

@@ -6,6 +6,7 @@
 //! 代替手工分步运行 `git reset` 与额外 `aigit` 命令。
 
 use crate::Result;
+use crate::config::Config;
 use crate::local::State;
 use crate::run::Runner;
 use crate::up::UPSTREAM_MAIN;
@@ -14,6 +15,13 @@ use serde_json::{Value, json};
 
 /// 把本机主干退回到上次拉回的服务器主干（`refs/aigit/upstream/main`）。
 pub fn reset(git: &Git) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    reset_with_config(git, &cfg)
+}
+
+/// 同 [`reset`]，复用单次读出的配置快照。
+pub fn reset_with_config(git: &Git, cfg: &Config) -> Result<Value> {
+    crate::role::check(cfg, crate::role::Need::Client)?;
     let _lock = crate::machine::acquire_pass_lock(&git.data_dir)?;
 
     let run = Runner::new(&git.common_dir);
@@ -24,11 +32,7 @@ pub fn reset(git: &Git) -> Result<Value> {
         );
     };
     let previous = run.rev(MAIN_REF)?;
-    let branch = git
-        .config("aigit.main")?
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "main".to_string());
+    let branch = &cfg.main_branch;
     let branch_ref = format!("refs/heads/{branch}");
 
     // 先处理检出 main 分支的非裸、非 prunable 工作树：若有未提交且冲突的修改，

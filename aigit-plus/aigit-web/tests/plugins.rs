@@ -241,19 +241,32 @@ fn real_aigit_upstream_uninstalled_server_with_mail_alarm_surfaces_in_web() {
     let (ok, pub_out) = lab.try_aigit(&repo, &["request"], Some(&pub_req.to_string()));
     assert!(ok, "publish 失败：{pub_out}");
 
+    // 先经 `aigit upstream serve` 做一次 `hello` 建立未装 `--server` 的旧服务器状态，
+    // 再用真实 `aigit upstream at` 投一封信并回报为 `aborted`，全程不跑 `install --server`。
+    let hello_line = json!({
+        "call": 1, "op": "hello", "machine": "m-remote-1", "since": null, "site": "remote:/wt"
+    })
+    .to_string();
+    let (ok, _) = lab.try_aigit(
+        &repo,
+        &["upstream", "serve", repo.to_str().unwrap()],
+        Some(&format!("{hello_line}\n")),
+    );
+    assert!(ok, "serve hello 失败");
+
     let (ok, put_out) = lab.try_aigit(&repo, &["upstream", "at", far_change, "--", "status"], None);
     assert!(ok, "upstream at 失败：{put_out}");
     let id = put_out["mail"].as_i64().expect("mail id");
 
     // 经 `aigit upstream serve` 回报为 aborted（全程纯 CLI/协议，无私有库依赖）。
     let done_line = json!({
-        "call": 1, "op": "mail_done", "mail": id, "state": "aborted", "result": "interrupted"
+        "call": 2, "op": "mail_done", "mail": id, "state": "aborted", "result": "interrupted"
     })
     .to_string();
     let (ok, _) = lab.try_aigit(
         &repo,
         &["upstream", "serve", repo.to_str().unwrap()],
-        Some(&format!("{done_line}\n")),
+        Some(&format!("{hello_line}\n{done_line}\n")),
     );
     assert!(ok, "serve mail_done 失败");
 

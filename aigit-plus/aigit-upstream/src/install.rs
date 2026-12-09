@@ -1,7 +1,8 @@
 //! `install` / `uninstall`：按明确角色（`aigit-upstream.role` = `client` | `server`）
 //! 登记本机或服务器插件；客户端先设 `aigit.landHere false` 再登记，卸载反序执行。
 
-use crate::role::{self, ROLE_KEY};
+use crate::config::Config;
+use crate::role::ROLE_KEY;
 use crate::{NAME, Result};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
@@ -76,21 +77,17 @@ fn set_role(git: &Git, role: &str) -> Result<bool> {
     Ok(changed)
 }
 
-/// 本机中心当前是否已关掉自己推进主干（`aigit.landHere` 为 `false`/`no`/`off`/`0`，
-/// 与内核 `crates/aigit-core/src/queue/runner.rs::lands_here` 口径一致）。
+/// 本机中心当前是否已关掉自己推进主干（走 `kit::Git::config_bool`，照 git 的布尔规则）。
 pub fn lands_here_disabled(git: &Git) -> Result<bool> {
-    let set = git.config(LAND_HERE_KEY)?;
-    Ok(matches!(
-        set.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
-        Some("false" | "no" | "off" | "0")
-    ))
+    Ok(!git.config_bool(LAND_HERE_KEY, true)?)
 }
 
 /// 客户端登记：先核对角色与 `aigit-upstream.remote`，再设 `aigit.landHere false` 与
 /// `aigit-upstream.role = client`，最后一次原子登记到 `aigit.preLand`、`aigit.onEvent`、`aigit.status`
 /// （不再先删后加制造 `preLand` 空窗）。
 pub fn install(git: &Git) -> Result<Value> {
-    let info = role::inspect(git)?;
+    let cfg = Config::load(git)?;
+    let info = &cfg.role;
     if info
         .configured
         .as_deref()
@@ -125,7 +122,8 @@ pub fn install(git: &Git) -> Result<Value> {
 /// 服务器登记：核对无 `remote`、无 `aigit.landHere false` 且无客户端钩子残留，写入
 /// `aigit-upstream.role = server` 并只登记到 `aigit.status`；顺带缓存服务器机器号供只读 `status` 复用。
 pub fn install_server(git: &Git) -> Result<Value> {
-    let info = role::inspect(git)?;
+    let cfg = Config::load(git)?;
+    let info = &cfg.role;
     if info.remote.is_some() {
         return crate::err(
             "usage",
@@ -170,9 +168,9 @@ pub fn install_server(git: &Git) -> Result<Value> {
     Ok(json!({"ok": true, "installed": true, "changed": changed, "role": "server"}))
 }
 
-/// 当前仓库是否已按对应角色完整安装好插件（统一委派给 `role::inspect`）。
+/// 当前仓库是否已按对应角色完整安装好插件（统一委派给单次 `Config::load`）。
 pub fn is_installed(git: &Git) -> Result<bool> {
-    Ok(role::inspect(git)?.installed)
+    Ok(Config::load(git)?.role.installed)
 }
 
 /// 撤掉登记：先撤掉插件登记并停本机服务（停服失败直接报错，绝不提前放开 `aigit.landHere`），

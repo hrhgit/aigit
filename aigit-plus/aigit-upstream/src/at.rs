@@ -3,7 +3,9 @@
 //! 目录在哪台机器，就放进那台机器的信箱；就在这台机器上就直接跑。只能放 aigit 的命令。
 
 use crate::Result;
+use crate::config::Config;
 use crate::mail::MailBox;
+use crate::role::{self, Need};
 use crate::run::Runner;
 use aigit_plugin_kit::aigit::{Side, parse_change_side};
 use aigit_plugin_kit::git::Git;
@@ -18,9 +20,22 @@ pub fn at(git: &Git, change: &str, args: &[String]) -> Result<Value> {
 }
 
 pub fn at_stdin(git: &Git, change: &str, args: &[String], stdin: Option<&str>) -> Result<Value> {
-    at_with_full(
+    let cfg = Config::load(git)?;
+    at_stdin_with_config(git, &cfg, change, args, stdin)
+}
+
+/// 同 [`at_stdin`]，复用单次读出的配置快照并做统一角色把关（非服务器仓绝不建 `mail.db`）。
+pub fn at_stdin_with_config(
+    git: &Git,
+    cfg: &Config,
+    change: &str,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<Value> {
+    at_with_checked(
         &Runner::new(&git.common_dir),
         &git.data_dir,
+        Some(cfg),
         change,
         args,
         stdin,
@@ -31,6 +46,13 @@ pub fn at_stdin(git: &Git, change: &str, args: &[String], stdin: Option<&str>) -
 /// 供 `aigit-plugin-kit::tell` 使用的结构化 JSON 入口：从标准输入读取
 /// `{"change": ..., "args": [...], "stdin": ..., "meta": {...}}`。
 pub fn at_json_input(git: &Git, raw: &str) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    at_json_input_with_config(git, &cfg, raw)
+}
+
+/// 同 [`at_json_input`]，复用单次读出的配置快照并做统一角色把关。
+pub fn at_json_input_with_config(git: &Git, cfg: &Config, raw: &str) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
     let req: Value = serde_json::from_str(raw)
         .map_err(|e| crate::Error::new("usage", format!("at --input-json 不是合法 JSON：{e}")))?;
     let Some(change) = req["change"].as_str().filter(|s| !s.is_empty()) else {
@@ -57,9 +79,10 @@ pub fn at_json_input(git: &Git, raw: &str) -> Result<Value> {
     {
         return crate::err("usage", "at --input-json 的 meta 必须是 JSON 对象或 null");
     }
-    at_with_full(
+    at_with_checked(
         &Runner::new(&git.common_dir),
         &git.data_dir,
+        Some(cfg),
         change,
         &args,
         stdin,
@@ -69,7 +92,7 @@ pub fn at_json_input(git: &Git, raw: &str) -> Result<Value> {
 
 /// 同 `at`，用给的 `run` 跑 aigit（`data_dir` 是服务器的数据目录，信箱在那里）。
 pub fn at_with(run: &Runner, data_dir: &Path, change: &str, args: &[String]) -> Result<Value> {
-    at_with_full(run, data_dir, change, args, None, None)
+    at_with_checked(run, data_dir, None, change, args, None, None)
 }
 
 /// 同 `at_with`，并支持把可选标准输入透传给本机命令或存入远端信箱。
@@ -80,7 +103,7 @@ pub fn at_with_stdin(
     args: &[String],
     stdin: Option<&str>,
 ) -> Result<Value> {
-    at_with_full(run, data_dir, change, args, stdin, None)
+    at_with_checked(run, data_dir, None, change, args, stdin, None)
 }
 
 /// 完整入口：支持透传 `stdin` 与结构化 `meta`（存入远端信箱供 `mail show` 返回）。
@@ -92,6 +115,21 @@ pub fn at_with_full(
     stdin: Option<&str>,
     meta: Option<&Value>,
 ) -> Result<Value> {
+    at_with_checked(run, data_dir, None, change, args, stdin, meta)
+}
+
+fn at_with_checked(
+    run: &Runner,
+    data_dir: &Path,
+    cfg: Option<&Config>,
+    change: &str,
+    args: &[String],
+    stdin: Option<&str>,
+    meta: Option<&Value>,
+) -> Result<Value> {
+    if let Some(cfg) = cfg {
+        role::check(cfg, Need::Any)?;
+    }
     if args.is_empty() {
         return crate::err(
             "usage",
@@ -119,6 +157,9 @@ pub fn at_with_full(
             run_local_at(run, machine, &path, args, stdin)
         }
         Ok(Side::Remote { machine, path }) => {
+            if let Some(cfg) = cfg {
+                role::check(cfg, Need::ServerOnly)?;
+            }
             let mb = MailBox::open(data_dir)?;
             let box_id = mb.box_id()?;
             let id = mb.put_full(&machine, &change, &path, args, stdin, meta)?;

@@ -4,12 +4,21 @@
 //! 让放信的插件（如 `aigit-test`）能分清“已跑完的信”和“被人清除警报的失败信”。
 
 use crate::Result;
+use crate::config::Config;
 use crate::mail::{MailBox, MailFilter, MailState};
+use crate::role::{self, Need};
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 
 /// `aigit upstream mail show <号>`：按信件号返回完整终态与 `dismissed`（含完整 `stdin`/`result`）。
 pub fn show(git: &Git, id: i64) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    show_with_config(git, &cfg, id)
+}
+
+/// 同 [`show`]，复用单次读出的配置快照。
+pub fn show_with_config(git: &Git, cfg: &Config, id: i64) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
     let Some(mb) = MailBox::open_readonly(&git.data_dir)? else {
         return crate::err("not_found", format!("信箱里没有第 {id} 封信"));
     };
@@ -27,6 +36,13 @@ pub fn show(git: &Git, id: i64) -> Result<Value> {
 
 /// `aigit upstream mail ls`：列出信箱里的信（摘要视图：省略完整 `stdin`、截断过长 `result`）。
 pub fn ls(git: &Git, filter: &MailFilter) -> Result<Value> {
+    let cfg = Config::load(git)?;
+    ls_with_config(git, &cfg, filter)
+}
+
+/// 同 [`ls`]，复用单次读出的配置快照。
+pub fn ls_with_config(git: &Git, cfg: &Config, filter: &MailFilter) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
     if let Some(st) = &filter.state
         && MailState::parse(st).is_none()
     {

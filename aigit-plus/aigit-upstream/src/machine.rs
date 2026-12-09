@@ -166,16 +166,26 @@ impl Machine {
 
     /// 一次同步：连上、往上送、往下拿。一轮同步内共用一条本机 `aigit request --stream`，结束自动关闭。
     pub fn pass(&mut self, link: &mut dyn Link) -> Result<Report> {
-        let res = self.pass_inner(link);
+        let cfg = crate::config::Config::load(&self.git)?;
+        self.pass_with_config(link, &cfg)
+    }
+
+    /// 同 [`pass`](Self::pass)，复用调用方已读好的单次配置快照，本轮不再起 `git config`。
+    pub fn pass_with_config(
+        &mut self,
+        link: &mut dyn Link,
+        cfg: &crate::config::Config,
+    ) -> Result<Report> {
+        let res = self.pass_inner(link, cfg);
         self.close_local_stream();
         res
     }
 
-    fn pass_inner(&mut self, link: &mut dyn Link) -> Result<Report> {
+    fn pass_inner(&mut self, link: &mut dyn Link, cfg: &crate::config::Config) -> Result<Report> {
         // 一次只有一个同步在做（本机服务和前台的 `aigit upstream` 可能同时来）。
         let _lock = acquire_pass_lock(&self.git.data_dir)?;
         // 只看本机的配置，断网时也看。
-        self.check_installed()?;
+        self.check_installed_with(cfg)?;
         let mut report = Report::default();
         // 发 `hello` 前先核对本机中心当前的机器号（M14）：变了就更新缓存并提示重连长连接。
         let local_info = self.local_raw(&json!({"op": "main"}));
@@ -327,26 +337,33 @@ impl Machine {
     /// `aigit.preLand`/`aigit.onEvent`/`aigit.status` 登记：缺任一项就记 `not_installed`（断网也查）。
     /// 非客户端角色或未配 `remote` 时绝不执行（防止污染服务器仓，S13）。
     pub fn check_installed(&self) -> Result<()> {
-        let info = crate::role::inspect(&self.git)?;
-        if info.role != crate::role::Role::Client || info.remote.is_none() {
+        let cfg = crate::config::Config::load(&self.git)?;
+        self.check_installed_with(&cfg)
+    }
+
+    /// 同 [`check_installed`](Self::check_installed)，直接复用单次读出的配置快照。
+    pub fn check_installed_with(&self, cfg: &crate::config::Config) -> Result<()> {
+        if cfg.role.role != crate::role::Role::Client || cfg.remote.is_none() {
             return Ok(());
         }
-        crate::compat::ensure_land_here_compat(&self.git)?;
-        let info = crate::role::inspect(&self.git)?;
-        if info.lands_here_disabled && info.has_pre_land && info.has_on_event && info.has_status {
+        let mut lands_here_disabled = !cfg.lands_here;
+        if !cfg.land_here_set && crate::compat::ensure_land_here_compat(&self.git, cfg)? {
+            lands_here_disabled = true;
+        }
+        if lands_here_disabled && cfg.has_pre_land && cfg.has_on_event && cfg.has_status {
             return self.state.clear_alarm("not_installed");
         }
         let mut missing = vec![];
-        if !info.lands_here_disabled {
+        if !lands_here_disabled {
             missing.push("aigit.landHere false");
         }
-        if !info.has_pre_land {
+        if !cfg.has_pre_land {
             missing.push("aigit.preLand");
         }
-        if !info.has_on_event {
+        if !cfg.has_on_event {
             missing.push("aigit.onEvent");
         }
-        if !info.has_status {
+        if !cfg.has_status {
             missing.push("aigit.status");
         }
         let text = format!(

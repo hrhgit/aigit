@@ -150,30 +150,6 @@ fn watch_local(git: &Git) -> Receiver<LocalWake> {
     rx
 }
 
-/// 完整配置快照：覆盖 `aigit-upstream.*` 和 `remote.<name>.url`，改任何一项都能热检生效。
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct LiveConfig {
-    config: Config,
-    remote_url: Option<String>,
-}
-
-impl LiveConfig {
-    fn load(git: &Git) -> Result<Self> {
-        let config = Config::load(git)?;
-        let remote_url = match config.remote.as_deref() {
-            Some(r) => git.config(&format!("remote.{r}.url"))?,
-            None => None,
-        };
-        Ok(Self { config, remote_url })
-    }
-
-    fn needs_reconnect(&self, other: &Self) -> bool {
-        self.config.remote != other.config.remote
-            || self.remote_url != other.remote_url
-            || self.config.ssh != other.config.ssh
-    }
-}
-
 enum LoopEnd {
     /// 配置或本机身份改了，立刻重连。
     Reconnect,
@@ -181,6 +157,14 @@ enum LoopEnd {
     Offline,
     /// 协议不匹配或同号等错误，断开连接并退避重连，但不误算作断网。
     Backoff,
+    /// 角色改了或不再是合法客户端，守护进程退出。
+    Exit,
+}
+
+enum Reload {
+    Keep,
+    Reconnect,
+    Exit,
 }
 
 /// 本机服务的主循环（`_daemon`）。拿不到锁（已经有一个在跑）就退出。
@@ -199,11 +183,8 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
         if !git.data_dir.is_dir() {
             return Ok(()); // 仓库没了
         }
-        let mut live = match LiveConfig::load(git) {
-            Ok(live) => {
-                let _ = machine.state.clear_alarm("config");
-                live
-            }
+        let mut cfg = match Config::load(git) {
+            Ok(cfg) => cfg,
             Err(e) => {
                 let _ = machine.state.alarm("config", &e.message, clock.unix());
                 eprintln!("aigit-upstream：读配置出错：{}", e.message);
@@ -211,23 +192,28 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
                 continue;
             }
         };
-        if live.config.remote.is_none()
-            || crate::role::inspect(git)
-                .ok()
-                .is_some_and(|r| r.role == crate::role::Role::Server)
-        {
-            return Ok(()); // 上游拿掉了或切成了服务器角色
+        if let Err(e) = crate::role::check(&cfg, crate::role::Need::Client) {
+            eprintln!("aigit-upstream：本机服务退出：{}", e.message);
+            return Ok(());
         }
-        match PipeLink::connect(git, &live.config) {
+        if let Err(e) = cfg.validate_timing() {
+            let _ = machine.state.alarm("config", &e.message, clock.unix());
+            eprintln!("aigit-upstream：读配置出错：{}", e.message);
+            clock.sleep(backoff.wait());
+            continue;
+        }
+        let _ = machine.state.clear_alarm("config");
+        match PipeLink::connect(git, &cfg) {
             Ok(mut link) => match connected(
                 &mut machine,
                 &mut link,
-                &mut live,
+                &mut cfg,
                 &local,
                 clock,
                 &mut backoff,
             ) {
                 LoopEnd::Reconnect => continue,
+                LoopEnd::Exit => return Ok(()),
                 LoopEnd::Backoff => {
                     clock.sleep(backoff.wait());
                     continue;
@@ -242,25 +228,34 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
             }
             Err(e) => eprintln!("aigit-upstream：连不上服务器：{}", e.message),
         }
-        let _ = machine.check_installed();
-        offline(&machine, &live.config, clock)?;
+        let _ = machine.check_installed_with(&cfg);
+        offline(&machine, &cfg, clock)?;
         clock.sleep(backoff.wait());
     }
 }
 
-/// 热检配置：仅 `interval`/`alarmAfter` 变化时原位生效；`remote`/`url`/`ssh` 变化或读错则重连。
-fn reload_config(machine: &Machine, live: &mut LiveConfig) -> bool {
-    match LiveConfig::load(&machine.git) {
-        Ok(now) => {
-            let _ = machine.state.clear_alarm("config");
-            if live.needs_reconnect(&now) {
-                return true;
-            }
-            *live = now;
-            false
-        }
-        Err(_) => true,
+/// 热检配置：角色变化或配错立刻退出；仅 `interval`/`alarmAfter` 变化原位生效；连接参数变化或读错则重连。
+fn reload_config(machine: &Machine, cfg: &mut Config) -> Reload {
+    let now = match Config::load(&machine.git) {
+        Ok(now) => now,
+        Err(_) => return Reload::Reconnect,
+    };
+    if let Err(e) = crate::role::check(&now, crate::role::Need::Client) {
+        eprintln!(
+            "aigit-upstream：角色或远端变化，本机服务退出：{}",
+            e.message
+        );
+        return Reload::Exit;
     }
+    if now.validate_timing().is_err() {
+        return Reload::Reconnect;
+    }
+    let _ = machine.state.clear_alarm("config");
+    if cfg.connection_changed(&now) {
+        return Reload::Reconnect;
+    }
+    *cfg = now;
+    Reload::Keep
 }
 
 enum WakeBy {
@@ -273,7 +268,7 @@ enum WakeBy {
 fn wait_next(
     machine: &Machine,
     link: &mut PipeLink,
-    live: &mut LiveConfig,
+    cfg: &mut Config,
     local: &Receiver<LocalWake>,
 ) -> std::result::Result<WakeBy, LoopEnd> {
     let mut waited = Duration::ZERO;
@@ -297,8 +292,10 @@ fn wait_next(
         waited += Duration::from_millis(100);
         if waited - last_cfg >= Duration::from_secs(1) {
             last_cfg = waited;
-            if reload_config(machine, live) {
-                return Err(LoopEnd::Reconnect);
+            match reload_config(machine, cfg) {
+                Reload::Keep => {}
+                Reload::Reconnect => return Err(LoopEnd::Reconnect),
+                Reload::Exit => return Err(LoopEnd::Exit),
             }
         }
         if waited >= Duration::from_secs(30) || !machine.git.data_dir.is_dir() {
@@ -311,7 +308,7 @@ fn wait_next(
 fn connected(
     machine: &mut Machine,
     link: &mut PipeLink,
-    live: &mut LiveConfig,
+    cfg: &mut Config,
     local: &Receiver<LocalWake>,
     clock: &dyn Clock,
     backoff: &mut Backoff,
@@ -320,7 +317,7 @@ fn connected(
         if !machine.git.data_dir.is_dir() {
             return LoopEnd::Offline;
         }
-        match machine.pass(link) {
+        match machine.pass_with_config(link, cfg) {
             Ok(report) => {
                 backoff.reset();
                 let _ = machine.state.set_meta("offline_since", "");
@@ -358,29 +355,36 @@ fn connected(
                 let _ = machine.state.alarm("sync", &e.message, clock.unix());
                 eprintln!("aigit-upstream：同步出错：{}", e.message);
                 clock.sleep(backoff.wait());
-                if reload_config(machine, live) {
-                    return LoopEnd::Reconnect;
+                match reload_config(machine, cfg) {
+                    Reload::Keep => {}
+                    Reload::Reconnect => return LoopEnd::Reconnect,
+                    Reload::Exit => return LoopEnd::Exit,
                 }
                 continue;
             }
         }
-        let wake = match wait_next(machine, link, live, local) {
+        let wake = match wait_next(machine, link, cfg, local) {
             Ok(w) => w,
             Err(end) => return end,
         };
         let _ = link.pushes();
         // 本机事件攒 `interval` 秒一起送；服务器推下来的马上处理。
-        if matches!(wake, WakeBy::Local) {
-            clock.sleep(live.config.interval);
+        if matches!(wake, WakeBy::Local)
+            && let Ok(interval) = cfg.interval()
+        {
+            clock.sleep(interval);
         }
-        if reload_config(machine, live) {
-            return LoopEnd::Reconnect;
+        match reload_config(machine, cfg) {
+            Reload::Keep => {}
+            Reload::Reconnect => return LoopEnd::Reconnect,
+            Reload::Exit => return LoopEnd::Exit,
         }
     }
 }
 
 /// 连不上：记下从什么时候起，超过 `aigit-upstream.alarmAfter` 记一条警报。
 pub fn offline(machine: &Machine, config: &Config, clock: &dyn Clock) -> Result<()> {
+    let alarm_after = config.alarm_after()?;
     let now = clock.unix();
     let since = machine.state.meta("offline_since")?;
     let since = match since.and_then(|s| s.parse::<i64>().ok()) {
@@ -390,7 +394,7 @@ pub fn offline(machine: &Machine, config: &Config, clock: &dyn Clock) -> Result<
             now
         }
     };
-    if now - since >= config.alarm_after.as_secs() as i64 {
+    if crate::config::alarm_elapsed(now - since, alarm_after) {
         let text = format!("连不上服务器已经 {} 秒，本机服务一直在重连", now - since);
         machine.state.alarm("offline", &text, since)?;
     }

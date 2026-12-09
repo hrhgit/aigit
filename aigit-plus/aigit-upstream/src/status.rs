@@ -1,15 +1,17 @@
 //! `aigit upstream status`：按明确角色（`client`/`server`/`none`）展示本机服务、两边主干、
 //! 警报、还在等的落地请求、信箱与已接入机器。
 
+use crate::config::{Config, alarm_elapsed};
 use crate::db::truncate_utf8;
 use crate::local::State;
 use crate::mail::{MAX_ALARM_RESULT_BYTES, MailBox, MailState, mail_alarm_kind};
-use crate::role::{self, Role};
+use crate::role::{self, Need, Role};
 use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{Result, daemon};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 #[derive(Default)]
 struct StatusFields {
@@ -24,10 +26,17 @@ struct StatusFields {
 }
 
 pub fn collect(git: &Git) -> Result<Value> {
-    let role_info = role::inspect(git)?;
+    let cfg = Config::load(git)?;
+    collect_with_config(git, &cfg)
+}
+
+/// 同 [`collect`]，复用单次读出的配置快照（不再起 `git config`）。
+pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
+    role::check(cfg, Need::Any)?;
+    let role_info = &cfg.role;
     let run = Runner::new(&git.common_dir);
     let now = aigit_plugin_kit::now();
-    let alarm_after = alarm_after_secs(git);
+    let alarm_after = cfg.alarm_after()?;
 
     let mut alarms: Vec<Value> = role_info
         .conflicts
@@ -36,16 +45,9 @@ pub fn collect(git: &Git) -> Result<Value> {
         .collect();
 
     let f = match role_info.role {
-        Role::Client => collect_client_fields(
-            git,
-            &run,
-            role_info.remote.is_some(),
-            alarm_after,
-            &mut alarms,
-        )?,
+        Role::Client => collect_client_fields(git, &run, role_info.remote.is_some(), &mut alarms)?,
         Role::Server => collect_server_fields(git, &run, alarm_after, &mut alarms)?,
         Role::Standalone => StatusFields {
-            mail: collect_mail_status(git, alarm_after, &mut alarms)?,
             machine: read_live_machine_id(&run),
             ..Default::default()
         },
@@ -69,6 +71,7 @@ pub fn collect(git: &Git) -> Result<Value> {
         "merge_rules": f.local_merge_rules,
         "upstream_merge_rules": f.upstream_merge_rules,
         "last_ok": f.last_ok,
+        "warnings": role_info.warnings,
         "alarms": alarms,
         "requests": f.requests,
         "mail": f.mail,
@@ -81,7 +84,6 @@ fn collect_client_fields(
     git: &Git,
     run: &Runner,
     has_remote: bool,
-    alarm_after: i64,
     alarms: &mut Vec<Value>,
 ) -> Result<StatusFields> {
     let mut f = StatusFields::default();
@@ -101,7 +103,6 @@ fn collect_client_fields(
         f.upstream_merge_rules = u;
         f.last_ok = st.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok());
     }
-    f.mail = collect_mail_status(git, alarm_after, alarms)?;
     f.machine = cached_machine.or_else(|| read_live_machine_id(run));
     f.upstream_main = if has_remote {
         run.rev(crate::up::UPSTREAM_MAIN)?
@@ -114,7 +115,7 @@ fn collect_client_fields(
 fn collect_server_fields(
     git: &Git,
     run: &Runner,
-    alarm_after: i64,
+    alarm_after: Duration,
     alarms: &mut Vec<Value>,
 ) -> Result<StatusFields> {
     let mail = collect_mail_status(git, alarm_after, alarms)?;
@@ -207,7 +208,11 @@ fn collect_local_mail_alarms(state: &State, alarms: &mut Vec<Value>) -> Result<(
     Ok(())
 }
 
-fn collect_mail_status(git: &Git, alarm_after: i64, alarms: &mut Vec<Value>) -> Result<Vec<Value>> {
+fn collect_mail_status(
+    git: &Git,
+    alarm_after: Duration,
+    alarms: &mut Vec<Value>,
+) -> Result<Vec<Value>> {
     let Some(mb) = MailBox::open_readonly(&git.data_dir)? else {
         return Ok(vec![]);
     };
@@ -240,8 +245,8 @@ fn collect_mail_status(git: &Git, alarm_after: i64, alarms: &mut Vec<Value>) -> 
                 }));
             }
             Some(s @ (MailState::New | MailState::Taken)) => {
-                if m.created > 0 && now.saturating_sub(m.created) >= alarm_after {
-                    let waited = now.saturating_sub(m.created);
+                let waited = now.saturating_sub(m.created);
+                if m.created > 0 && alarm_elapsed(waited, alarm_after) {
                     let text = if s == MailState::New {
                         format!(
                             "信 {}（给机器 {}，改动 {}，目录 {}）在信箱里停了 {} 秒还没被取走：对方可能离线、停服或换了机器号",
@@ -303,7 +308,7 @@ fn collect_mail_status(git: &Git, alarm_after: i64, alarms: &mut Vec<Value>) -> 
 /// 对超过 `alarmAfter` 未同步的机器生成 `machine_offline:<id>` 警报，顺带返回缓存的服务器机器号。
 fn collect_server_status(
     git: &Git,
-    alarm_after: i64,
+    alarm_after: Duration,
     alarms: &mut Vec<Value>,
 ) -> Result<(Vec<Value>, Option<String>)> {
     let Some(srv) = ServerState::open_readonly(&git.data_dir)? else {
@@ -331,7 +336,7 @@ fn collect_server_status(
     let mut out = Vec::with_capacity(list.len());
     for m in list {
         let waited = now.saturating_sub(m.last_seen);
-        let offline = m.last_seen > 0 && waited >= alarm_after;
+        let offline = m.last_seen > 0 && alarm_elapsed(waited, alarm_after);
         if offline {
             alarms.push(json!({
                 "kind": format!("machine_offline:{}", m.machine_id),
@@ -441,6 +446,11 @@ pub fn render(v: &Value) -> String {
             offline
         ));
     }
+    for w in v["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = w.as_str() {
+            out.push(format!("警告：{text}"));
+        }
+    }
     for a in v["alarms"].as_array().into_iter().flatten() {
         out.push(format!("警报：{}", a["text"].as_str().unwrap_or("")));
     }
@@ -480,16 +490,6 @@ pub fn render(v: &Value) -> String {
         ));
     }
     out.join("\n")
-}
-
-/// 警报时长阈值（秒）：读取 `aigit-upstream.alarmAfter`，默认 300 秒；配置异常时回退默认。
-pub(crate) fn alarm_after_secs(git: &Git) -> i64 {
-    git.config("aigit-upstream.alarmAfter")
-        .ok()
-        .flatten()
-        .and_then(|t| t.trim().parse::<f64>().ok())
-        .filter(|v| *v >= 0.0)
-        .map_or(300, |v| v as i64)
 }
 
 /// 信的状态给人看的说法。

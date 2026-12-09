@@ -1,45 +1,130 @@
-//! 配置：都在 git 配置的 `aigit-upstream.*` 里，都有默认值。
+//! 配置：一次 `git config --null --get-regexp` 读出全部相关配置（外加按需一次
+//! `kit::Git::config_bool` 解析 `aigit.landHere`），解析成单一结构往下传。
 
-use crate::Result;
+use crate::install::LAND_HERE_KEY;
+use crate::role::{RoleInput, RoleReport};
+use crate::{NAME, Result};
 use aigit_plugin_kit::git::Git;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// 本机服务和一次性同步用的配置。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 一次 `git config --null --get-regexp` 匹配插件所需的全部键：
+/// `aigit-upstream.*`、`aigit.{landHere,preLand,onEvent,status,main}` 与全部 `remote.<名>.url`。
+const CONFIG_REGEXP: &str =
+    r"^(aigit-upstream\.|aigit\.(landhere|preland|onevent|status|main)$|remote\..+\.url$)";
+
+/// 单个仓库的一次完整配置快照（含角色判定与冲突/警告）。
+#[derive(Debug, Clone)]
 pub struct Config {
+    /// `aigit-upstream.role` 的原始配置值（去首尾空白，空串视为未配）。
+    pub role_raw: Option<String>,
     /// `aigit-upstream.remote`：git 远端的名字。不写就不同步。
     pub remote: Option<String>,
+    /// `aigit-upstream.remoteAuto`：是否是 `install` 自动选并写入的远端。
+    pub remote_auto: bool,
     /// `aigit-upstream.interval`：本机有事后攒几秒一起送，默认 1。
-    pub interval: Duration,
+    interval: std::result::Result<Duration, String>,
     /// `aigit-upstream.ssh`：照 `GIT_SSH_COMMAND`，默认 `ssh`。
     pub ssh: String,
-    /// `aigit-upstream.alarmAfter`：连不上超过这么多秒记一条警报，默认 300。
-    pub alarm_after: Duration,
+    /// `aigit-upstream.alarmAfter`：连不上/未同步/信箱滞留超过这么多秒记警报，默认 300。
+    alarm_after: std::result::Result<Duration, String>,
+    /// `aigit.landHere` 是否在任意配置层显式设置过。
+    pub land_here_set: bool,
+    /// `aigit.landHere` 的生效布尔值（走 `kit::Git::config_bool`，默认 `true`）。
+    pub lands_here: bool,
+    /// `aigit.preLand` 是否登记了 `upstream`。
+    pub has_pre_land: bool,
+    /// `aigit.onEvent` 是否登记了 `upstream`。
+    pub has_on_event: bool,
+    /// `aigit.status` 是否登记了 `upstream`。
+    pub has_status: bool,
+    /// `aigit.main` 分支名（默认 `"main"`）。
+    pub main_branch: String,
+    /// 所有 `remote.<name>.url`（同名取最后一个值）。
+    pub remotes: BTreeMap<String, String>,
+    /// 基于本次配置快照计算的角色、冲突与警告。
+    pub role: RoleReport,
 }
 
 impl Config {
+    /// 一次读完插件所需的全部配置并解析角色（最多起 2 个 `git config` 进程；未设 `aigit.landHere` 时仅 1 个）。
     pub fn load(git: &Git) -> Result<Self> {
-        let secs = |key: &str, default: f64| -> Result<Duration> {
-            let set = git.config(key)?;
-            let v = match set {
-                Some(text) => text.trim().parse::<f64>().ok().filter(|v| *v >= 0.0),
-                None => Some(default),
-            };
-            match v {
-                Some(v) => Ok(Duration::from_secs_f64(v)),
-                None => crate::err("config", format!("{key} 要写一个不小于 0 的秒数")),
+        let entries = git.config_regexp(CONFIG_REGEXP)?;
+        let mut role_raw = None;
+        let mut remote = None;
+        let mut remote_auto = false;
+        let mut interval_raw = None;
+        let mut ssh = None;
+        let mut alarm_after_raw = None;
+        let mut land_here_set = false;
+        let mut has_pre_land = false;
+        let mut has_on_event = false;
+        let mut has_status = false;
+        let mut main_branch = None;
+        let mut remotes = BTreeMap::new();
+
+        for (key, val) in entries {
+            match key.as_str() {
+                "aigit-upstream.role" => role_raw = non_empty(&val),
+                "aigit-upstream.remote" => remote = non_empty(&val),
+                "aigit-upstream.remoteauto" => remote_auto = is_truthy(&val),
+                "aigit-upstream.interval" => interval_raw = Some(val),
+                "aigit-upstream.ssh" => ssh = non_empty(&val),
+                "aigit-upstream.alarmafter" => alarm_after_raw = Some(val),
+                "aigit.landhere" => land_here_set = true,
+                "aigit.preland" if val.trim() == NAME => has_pre_land = true,
+                "aigit.onevent" if val.trim() == NAME => has_on_event = true,
+                "aigit.status" if val.trim() == NAME => has_status = true,
+                "aigit.main" => main_branch = non_empty(&val),
+                other => {
+                    if let Some(name) = other
+                        .strip_prefix("remote.")
+                        .and_then(|s| s.strip_suffix(".url"))
+                        && !name.is_empty()
+                    {
+                        remotes.insert(name.to_string(), val);
+                    }
+                }
             }
+        }
+
+        let lands_here = if land_here_set {
+            git.config_bool(LAND_HERE_KEY, true)?
+        } else {
+            true
         };
-        let remote = git.config("aigit-upstream.remote")?;
+        let interval = parse_duration_secs("aigit-upstream.interval", interval_raw.as_deref(), 1.0);
+        let alarm_after = parse_duration_secs(
+            "aigit-upstream.alarmAfter",
+            alarm_after_raw.as_deref(),
+            300.0,
+        );
+        let role = crate::role::resolve(RoleInput {
+            configured: role_raw.as_deref(),
+            remote: remote.as_deref(),
+            lands_here_disabled: !lands_here,
+            has_pre_land,
+            has_on_event,
+            has_status,
+            data_dir: &git.data_dir,
+        });
+
         Ok(Self {
-            remote: remote.filter(|r| !r.trim().is_empty()),
-            interval: secs("aigit-upstream.interval", 1.0)?,
-            ssh: git
-                .config("aigit-upstream.ssh")?
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "ssh".to_string()),
-            alarm_after: secs("aigit-upstream.alarmAfter", 300.0)?,
+            role_raw,
+            remote,
+            remote_auto,
+            interval,
+            ssh: ssh.unwrap_or_else(|| "ssh".to_string()),
+            alarm_after,
+            land_here_set,
+            lands_here,
+            has_pre_land,
+            has_on_event,
+            has_status,
+            main_branch: main_branch.unwrap_or_else(|| "main".to_string()),
+            remotes,
+            role,
         })
     }
 
@@ -52,6 +137,92 @@ impl Config {
                 "没有配 aigit-upstream.remote（一个 git 远端的名字），不同步",
             ),
         }
+    }
+
+    /// 当前所配远端的地址（来自本次快照的 `remote.<name>.url`，不再起 `git config`）。
+    pub fn remote_url(&self) -> Option<&str> {
+        self.remote
+            .as_deref()
+            .and_then(|name| self.remotes.get(name))
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    /// 解析当前远端的地址（本机路径或 ssh），不再起 `git config`。
+    pub fn remote_where(&self, git: &Git) -> Result<Where> {
+        let name = self.remote()?;
+        let Some(url) = self.remotes.get(name).filter(|s| !s.trim().is_empty()) else {
+            return crate::err(
+                "no_remote",
+                format!("aigit-upstream.remote 写的远端 {name} 没有地址（remote.{name}.url）"),
+            );
+        };
+        parse_url(url, &git.common_dir)
+    }
+
+    /// `aigit-upstream.interval`（非法时报 `config` 错）。
+    pub fn interval(&self) -> Result<Duration> {
+        self.interval
+            .clone()
+            .map_err(|msg| crate::Error::new("config", msg))
+    }
+
+    /// `aigit-upstream.alarmAfter`（非法时报 `config` 错，全程保持 `Duration` 不截成整数）。
+    pub fn alarm_after(&self) -> Result<Duration> {
+        self.alarm_after
+            .clone()
+            .map_err(|msg| crate::Error::new("config", msg))
+    }
+
+    /// 一次校验定时参数（`interval` 与 `alarmAfter`）。
+    pub fn validate_timing(&self) -> Result<()> {
+        let _ = self.interval()?;
+        let _ = self.alarm_after()?;
+        Ok(())
+    }
+
+    /// 连接参数（`remote` / `remote.<name>.url` / `ssh`）相对上次快照是否变化，决定守护是否重连。
+    pub fn connection_changed(&self, other: &Self) -> bool {
+        self.remote != other.remote
+            || self.remote_url() != other.remote_url()
+            || self.ssh != other.ssh
+    }
+}
+
+/// 统一时长阈值比较：全程以 `Duration` 比较，小数秒（如 `0.5`）不会截断成 `0` 误触发立即报警。
+pub fn alarm_elapsed(waited_secs: i64, alarm_after: Duration) -> bool {
+    Duration::from_secs(waited_secs.max(0) as u64) >= alarm_after
+}
+
+fn non_empty(val: &str) -> Option<String> {
+    let trimmed = val.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn is_truthy(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "true" | "yes" | "on" | "1"
+    )
+}
+
+fn parse_duration_secs(
+    key: &str,
+    raw: Option<&str>,
+    default: f64,
+) -> std::result::Result<Duration, String> {
+    let Some(text) = raw else {
+        return Ok(Duration::from_secs_f64(default));
+    };
+    let parsed = text
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0);
+    match parsed {
+        Some(v) => Duration::try_from_secs_f64(v)
+            .map_err(|_| format!("{key} 要写一个不小于 0 的有限秒数：{text}")),
+        None => Err(format!("{key} 要写一个不小于 0 的有限秒数：{text}")),
     }
 }
 
@@ -113,18 +284,6 @@ pub fn parse_url(url: &str, base: &Path) -> Result<Where> {
     }))
 }
 
-/// 远端 `name` 的地址（`remote.<name>.url`）。
-pub fn remote_where(git: &Git, name: &str) -> Result<Where> {
-    let key = format!("remote.{name}.url");
-    let Some(url) = git.config(&key)? else {
-        return crate::err(
-            "no_remote",
-            format!("aigit-upstream.remote 写的远端 {name} 没有地址（{key}）"),
-        );
-    };
-    parse_url(&url, &git.common_dir)
-}
-
 /// 给远端 shell 的一个参数加上单引号，照 git 叫 `git-receive-pack '<路径>'` 的写法。
 pub fn sq(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', "'\\''"))
@@ -158,6 +317,27 @@ mod tests {
             assert_eq!(parse_url(url, base).unwrap(), want, "{url}");
         }
         assert!(parse_url("https://h/x.git", base).is_err());
+    }
+
+    #[test]
+    fn duration_parsing_rejects_non_finite_and_negative_and_keeps_fractions() {
+        for bad in [
+            "-1", "-0.1", "abc", "", "inf", "+inf", "-inf", "NaN", "1e30",
+        ] {
+            assert!(
+                parse_duration_secs("aigit-upstream.alarmAfter", Some(bad), 300.0).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert_eq!(
+            parse_duration_secs("aigit-upstream.alarmAfter", None, 300.0).unwrap(),
+            Duration::from_secs(300)
+        );
+        let half = parse_duration_secs("aigit-upstream.alarmAfter", Some("0.5"), 300.0).unwrap();
+        assert_eq!(half, Duration::from_millis(500));
+        assert!(!alarm_elapsed(0, half));
+        assert!(alarm_elapsed(1, half));
+        assert!(alarm_elapsed(0, Duration::ZERO));
     }
 
     #[test]

@@ -299,7 +299,7 @@ fn answered(
     // to a candidate, whoever allows it: it waits, for the landing that the
     // center that lands makes; following that center's main marks it landed.
     let (decision, by) = match outcome.decision {
-        Decision::Allow if !lands_here(store) => (
+        Decision::Allow if !lands_here(store)? => (
             Decision::Pending(Said::new(format!("{LAND_HERE_BY}：{NOT_HERE}"))),
             LAND_HERE_BY.to_string(),
         ),
@@ -395,10 +395,8 @@ const NOT_HERE: &str = "本机设了不落地，要别处来落";
 /// Whether this center lands what is allowed (`aigit.landHere`, default
 /// true). A center that follows another one which lands says false, so it
 /// never lands on its own, whatever plugins are or are not installed.
-pub(crate) fn lands_here(store: &Store) -> bool {
-    let set = store.git.config("aigit.landHere").ok().flatten();
-    !matches!(
-        set.map(|v| v.to_ascii_lowercase()).as_deref(),
-        Some("false" | "no" | "off" | "0")
-    )
+/// Unreadable or invalid values fail with error code `"config"` instead of
+/// falling back to `true`.
+pub(crate) fn lands_here(store: &Store) -> Result<bool> {
+    store.git.config_bool_strict("aigit.landHere", true)
 }
