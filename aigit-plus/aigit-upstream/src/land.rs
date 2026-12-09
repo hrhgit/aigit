@@ -31,15 +31,30 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decision {
     Allow,
-    Pending { reason: String, ask_cancel: bool },
+    Pending {
+        reason: String,
+        ask_cancel: bool,
+        auto: bool,
+    },
     Deny(String),
 }
 
 impl Decision {
+    /// 自动收尾并持有取消权（`auto: true, ask_cancel: true`）：常驻同步会自动跟进并收尾。
+    pub fn pending_auto_hold(reason: impl Into<String>) -> Self {
+        Self::Pending {
+            reason: reason.into(),
+            ask_cancel: true,
+            auto: true,
+        }
+    }
+
+    /// 需人工介入但仍持有取消权（`auto: false, ask_cancel: true`），例如在途请求缺 `remote`。
     pub fn pending_hold(reason: impl Into<String>) -> Self {
         Self::Pending {
             reason: reason.into(),
             ask_cancel: true,
+            auto: false,
         }
     }
 
@@ -47,6 +62,7 @@ impl Decision {
         Self::Pending {
             reason: reason.into(),
             ask_cancel: false,
+            auto: false,
         }
     }
 
@@ -54,8 +70,16 @@ impl Decision {
     pub fn to_json(&self) -> Option<Value> {
         match self {
             Decision::Allow => None,
-            Decision::Pending { reason, ask_cancel } => {
-                Some(pre_land_answer("pending", reason, &[], *ask_cancel))
+            Decision::Pending {
+                reason,
+                ask_cancel,
+                auto,
+            } => {
+                let mut val = pre_land_answer("pending", reason, &[], *ask_cancel);
+                if *auto {
+                    val["auto"] = Value::Bool(true);
+                }
+                Some(val)
             }
             Decision::Deny(why) => Some(pre_land_answer("deny", why, &[], false)),
         }
@@ -192,8 +216,8 @@ fn pre_land_land(git: &Git, input: &Value) -> Result<Decision> {
             Ok(Decision::Deny(why.to_string()))
         }
         // M5：`canceling` 仍在等内核提交取消，重问时继续答 pending（不误判为 rejected）。
-        "cancel_pending" | "canceling" => Ok(Decision::pending_hold(CANCEL_WAITING)),
-        _ => Ok(Decision::pending_hold(WAITING)),
+        "cancel_pending" | "canceling" => Ok(Decision::pending_auto_hold(CANCEL_WAITING)),
+        _ => Ok(Decision::pending_auto_hold(WAITING)),
     }
 }
 
