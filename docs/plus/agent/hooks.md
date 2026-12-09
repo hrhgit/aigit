@@ -4,7 +4,8 @@
 
 - **用各家自己的插件系统。** 一个核心程序配四家薄插件包（Claude Code、Codex、
   `agy`、dsh），四家包名与 `displayName` 都是 `aigit-agent`，市场名都是 `aigit`。
-  仓库侧用 `aigit agent install` 登记 `aigit.onEvent` 和 `aigit.status`。
+  仓库侧用 `aigit agent install` 登记 `aigit.onEvent`（带 `--events` 仅订阅核心实际处理的
+  11 种事件，见 `SUBSCRIBED_EVENTS`）和 `aigit.status`。
 - **命令行、TUI、桌面端共用同一套引擎。** 不靠外部常驻服务或替换启动方式。
   四家支持矩阵统一见 [hosts/README.md](hosts/README.md)。
 - **只经命令和 JSON 与 aigit 来往。** 统一走 `aigit-plugin-kit::center`
@@ -17,14 +18,14 @@
 | 时刻 | 做什么 |
 |---|---|
 | `SessionStart` | 用普通 git 说法提醒一次（每会话一次）：做完能跑的一步就 `git commit`，提交会自动进主干；顺手清理已删目录状态 |
-| `BeforeTool` | 按宿主唯一的 `ToolHoldSpec` 表对后台与前台 shell/多文件工具占 `hold`；其余普通工具经轻量 serde 窥探直接短路返回，不回话 |
+| `BeforeTool` | 按宿主唯一的 `ToolHoldSpec` 表对后台与前台 shell/多文件工具占 `hold`；对整文件覆写工具检查未读的 `caught-up`，命中则回 `Reply::Deny` 要求先读再写（不占 `hold`）；其余普通工具经轻量 serde 窥探直接短路返回 |
 | `AfterTool` | 知道改了哪些文件就 `publish --path`，命令类整目录 `publish`，只读不记；按时机请求落地（提交、检查通过、信号 4/5）；送出该说的话 |
 | `BeforeModel` | 清理未确认的试探占位并同步 HEAD；宿主工具后带不回话时（`agy`）在此送出 `inbox.notes` 里的话；是否能回话由 `can_reply` 决定 |
 | `TurnEnd` | 先放掉这一轮该放的占位，一律落当前版本（见 [landing.md](landing.md)），并按边界结算退回、交出未说完的待办或冲突 |
 | 子 agent 结束 | 只看 `session.agents` 判角色：共目录（`Helper`）只放自身占位并移交代办、不落地；独立工作目录（`Lead`）走完整回合结束表 |
 
-`BeforeTool` 的宿主过滤清单（`agy` 的 `hooks.json` 与 `dsh` 的 `FOREGROUND_HOLD_TOOLS`）
-由 `aigit-agent hosts --emit-matchers` 与核心表保持一致。
+`BeforeTool` 的宿主过滤清单（`agy` 的 `hooks.json` 与 `dsh` 的 `FOREGROUND_HOLD_TOOLS`/
+`WHOLE_FILE_WRITE_TOOLS`）由 `aigit-agent hosts --emit-matchers` 与核心表保持一致。
 
 ## 每次工具调用的开销
 

@@ -26,7 +26,9 @@ Cordis 事件并通过 stdin/stdout JSON 调用 `aigit-agent hook dsh <hook>`：
 - `session/disposed` → `session-end`（仅观察）
 - `agent/pre-step`（`step == 1` → `turn-start`，`step >= 2` → `before-model`；`Context` 追加到 `messages`）
 - `tools/pre-execute` → `before-tool`（按与 `aigit-agent hosts --emit-matchers` 对齐的
-  `FOREGROUND_HOLD_TOOLS` 和 `run_in_background === true` 放行，其余跳过不起子进程；总是放行）
+  `FOREGROUND_HOLD_TOOLS`、`WHOLE_FILE_WRITE_TOOLS`（`write`）和 `run_in_background === true`
+  转发，其余跳过不起子进程；收到 `{"action":"deny","reason":...}` 时返回 `{ kind: 'deny', reason }`
+  拦下未读整文件覆写，含 `write` 与 `apply_patch` 的 `*** Add File:`）
 - `tools/post-execute` → `after-tool`（不绑 `exec.signal`；`Context` 追加到 `additionalContexts`）
 - `agent/turn-stopping` / 未经前者上报的 `turn/end` / 未去重的 `subagent/end` → `turn-end`
   （不绑 `AbortSignal`，超时统一 **630 秒**；仅 `agent/turn-stopping` 可 `Continue` 调 `agent.steer`）
@@ -34,7 +36,7 @@ Cordis 事件并通过 stdin/stdout JSON 调用 `aigit-agent hook dsh <hook>`：
 普通事件超时 10 秒；超时时 Unix 用进程组、Windows 用 `taskkill /T /F` 杀整棵子进程树。
 同会话的 `before-tool`、`after-tool`、`pre-step`、`turn-end` 与 `session-end` 串行执行。
 `stdout` 协议：`Nothing` 为空，`Context` 为 `{"action":"context","text":"..."}`，
-`Continue` 为 `{"action":"continue","reason":"..."}`。
+`Deny` 为 `{"action":"deny","reason":"..."}`，`Continue` 为 `{"action":"continue","reason":"..."}`。
 
 ## 2. 字段解析规则
 

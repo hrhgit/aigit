@@ -30,8 +30,9 @@
   发 `SessionStart(source: "compact")`）及其他无关事件均不登记。
 - **渲染格式**：
   - `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure`
-    带回 `Reply::Context` 时输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`
-    （核心在 `BeforeTool` 恒回 `Nothing`，不用 `permissionDecision: "deny"`）。
+    带回 `Reply::Context` 时输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`；
+    `PreToolUse` 拦下未读整文件覆写（`Reply::Deny`）时输出
+    `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":...}}`。
   - `Stop` / `SubagentStop`（超时 630 秒）带回 `Reply::Continue` 时输出
     `{"decision":"block","reason":...}`；`StopFailure` 与 `SessionEnd` 只观察不回话。
 
@@ -40,6 +41,7 @@
 - **前台与后台占位工具（`ToolHoldSpec`）**：
   - 后台启动：`Monitor` 或 `tool_input.run_in_background == true`；
   - 前台占位：`Bash`、`PowerShell`、`MultiEdit`、`REPL`；
+  - 整文件覆写检查：`Write`（不占 `hold`，仅在目标文件已存在且挂着未读 `caught-up` 时拦下）；
   - 其余普通工具在 `BeforeTool` 经轻量 serde 窥探直接短路返回。
 - **`writes`**：
   - `Edit`、`Write`、`MultiEdit` 取 `tool_input.file_path`（`MultiEdit` 另扫 `edits`）；

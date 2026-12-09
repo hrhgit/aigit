@@ -38,9 +38,10 @@
 
 ## 时刻与回话能力
 
-`N` = `Reply::Nothing`，`C` = `Reply::Context`，`K` = `Reply::Continue`。
-**核心在 `BeforeTool` 恒回 `N`**（下表注明的 `C` 仅指适配器渲染能力）；普通工具经各宿主
-`ToolHoldSpec` 与轻量 serde 窥探短路，`agy`/`dsh` 过滤清单由 `aigit-agent hosts --emit-matchers` 对齐。
+`N` = `Reply::Nothing`，`C` = `Reply::Context`，`D` = `Reply::Deny`，`K` = `Reply::Continue`。
+**核心在 `BeforeTool` 仅对未读 `caught-up` 的整文件覆写回 `D`**（其余情形恒回 `N`，下表注明的 `C`
+仅指适配器渲染能力）；普通工具经各宿主 `ToolHoldSpec` 与轻量 serde 窥探短路，`agy`/`dsh` 过滤清单
+由 `aigit-agent hosts --emit-matchers` 对齐。
 
 | 时刻 | Claude Code | Codex | agy | dsh |
 |---|---|---|---|---|
@@ -48,7 +49,7 @@
 | `SessionEnd` | N | N | 无原生 hook（调用则 N） | N |
 | `TurnStart` | N、C | N、C | 无原生 hook（调用则 N） | N、C |
 | `BeforeModel` | N（`PostToolBatch`，不可回话） | N（未登记 `PreModelRequest`） | N、C（`PreInvocation`） | N、C（`pre-step` `step>=2`） |
-| `BeforeTool` | N（适配器支持 C） | N（适配器支持 C） | N | N（适配器支持 C） |
+| `BeforeTool` | N、D（适配器支持 C） | N、D（适配器支持 C） | N、D | N、D（适配器支持 C） |
 | `AfterTool` | N、C | N、C | N（留到下次 `BeforeModel`） | N、C |
 | `TaskUpdate` | 无 | 无 | N（`manage_task` 译入） | 无 |
 | `TurnEnd` | `Stop`/`SubagentStop` N、K；`StopFailure` N | `Stop`/`SubagentStop` N、K；`Interrupt` N | `Stop` N、K | `turn-stopping` N、K；事后 `turn/end`、`subagent/end` N |

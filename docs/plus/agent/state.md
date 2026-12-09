@@ -25,12 +25,14 @@
 ## 一条读路径与损坏重建
 
 hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `scan_all`，
-返回三种结果：
+返回四种结果：
 
 - **`Ok(Box<DirState>)`**：当前格式有效状态；
+- **`OldFormat { format, dir }`**：读得出、字段符合旧版结构且格式号低于当前 `FORMAT`（`1..FORMAT`）
+  的状态文件；`status` 不报损坏，下次该目录 hook 运行时悄悄重建为新格式（已删目录的旧格式仍照常清理）；
 - **`Missing`**：文件不存在或并发被删，不算损坏；
-- **`Corrupt { reason, dir, mtime }`**：不可解析的 JSON、**格式号不等于当前 `FORMAT`**、
-  缺必填字段或目录不匹配，均算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
+- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON、不支持的格式号（`0` 或高于 `FORMAT`）、
+  字段对不上新旧任何一版或目录不匹配，才算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
 
 **`corrupt_state` 警报与自动重建**：
 - 存在损坏文件时，`aigit agent status` 在 `--json` 与文字输出里都报仓库级
@@ -55,7 +57,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 - **原子写**：经 `fsutil::write_private_atomic` 写唯一临时文件再改名换上。
   hook 不等落盘；`tell`、`on-event` 返回前落盘。
 - **读写错误不吞**：主文件与侧车的非 `NotFound` 磁盘错误一律向上报错，不拿空白状态覆盖活文件；
-  仅 JSON 损坏或格式号不对时重建并置 `recovered = true`。
+  仅 JSON 损坏或旧格式时重建并置 `recovered = true`。
 
 ## 配置
 
@@ -81,7 +83,8 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
   `read`/`wrote` 计算，仅在存在待核对目录时调一次 `aigit dirs --status --json`。
 - `--json` 顶层输出 `ok`、`installed`、`dirs`、`alarms`、`held`（当前目录优先）。
   - JSON 字段 **`"held"`** 表示还没交出去的话（代码里叫 `undelivered`，与内核目录占锁
-    `hold` 区分；字段名保持 `"held"` 不改）。
+    `hold` 区分；字段名保持 `"held"` 不改）；列 `held` 前按对应工作目录核对附注路径，
+    工作目录里已不存在的路径去掉，路径全没了的附注整条省略。
   - 每目录新增 **`"rejected"`** 字段（`{entry, version, reason, infra}` 或 `null`），
     直接展示最新版本的当前退回（含尚未到边界挂入 `held` 的中途退回）；文字模式同样输出。
   - 目录警报带 `dir`，插件**不再**给 `text` 拼 `目录 <名>：` 前缀（由内核 `aigit status`
@@ -89,5 +92,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
 - `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`
-  （`Point::OnEvent`、`Point::Status`，对应 `aigit.onEvent` 和 `aigit.status`），经 `aigit plugin add|remove agent --on-event --status`
-  登记或撤销。
+  （`Point::OnEvent`、`Point::Status`，对应 `aigit.onEvent` 和 `aigit.status`），经
+  `aigit plugin add|remove agent --on-event --events <11 种事件> --status` 登记或撤销
+  （事件清单单一来源为 `events::SUBSCRIBED_EVENTS`，重跑 `install` 可为旧配置补齐
+  `aigit.agent.events`）。

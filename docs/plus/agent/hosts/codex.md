@@ -26,8 +26,9 @@
   `PermissionRequest`、`PreCompact`/`PostCompact`、`SubagentStart` 及未知事件返回 `Ok(None)`。
 - **渲染格式**：
   - `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` 回 `Reply::Context`
-    输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`（核心在
-    `BeforeTool` 恒回 `Nothing`）。
+    输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`；`PreToolUse`
+    拦下未读整文件覆写（`Reply::Deny`）输出
+    `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":...}}`。
   - `Stop` / `SubagentStop`（超时 630 秒）回 `Reply::Continue` 输出平铺
     `{"decision":"block","reason":...}`（`Stop` 拒绝 `hookSpecificOutput`）；
     `Interrupt` 与 `SessionEnd` 不可续行。
@@ -38,6 +39,8 @@
   - 后台启动：`tool_input.run_in_background == true` 或 `tool_input.background == true`；
   - 前台占位：`Bash`、`bash`、`shell`、`shell_command`、`exec_command`、`local_shell`、
     `apply_patch`、`MultiEdit`；
+  - 整文件覆写检查：`Write` 及 `apply_patch` 的 `*** Add File:`（`Add File` 会静默覆写已有文件，
+    命中未读 `caught-up` 时在 `PreToolUse` 拦下且不占 `hold`；`Update File` 不拦）；
   - 其余普通工具在 `BeforeTool` 经轻量 serde 窥探短路返回。
 - **`writes`**：
   - `apply_patch`：从 `tool_input.input`/`patch`/`command` 或纯字符串解析 `Add`/`Update`/

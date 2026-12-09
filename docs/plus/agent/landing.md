@@ -16,12 +16,16 @@
 独立工作目录里的子 agent 角色为 `Lead`，按同一套规则落地（见 [holds.md](holds.md)
 与 [subagents.md](subagents.md)）。
 
-1. **做了一次 git 提交**：每次放行的 hook 直接读 `.git` 记下该 agent 上次看到的 HEAD
-   （不起 git 进程），`BeforeTool` 同时按 `(agent, tool_id)` 记下命令开始时的 HEAD。
-   前台调用或后台命令跑完补来的 `AfterTool` 时，只要 HEAD 相对开始时（或上次所见）移到了
-   本目录新的非自动并入提交上（且未被 `last_commit_head` 处理过），即使工作区还有未提交的
-   改动也当场用该提交标题请求落地。用合并提交末尾的 `Aigit-Catch-Up: <main>` trailer 识别
-   自动并入提交（旧式 `aigit: 并入主干` 仅保留一处过渡兼容）。
+1. **做了一次 git 提交或完成并入收尾**：每次放行的 hook 直接读 `.git` 记下该 agent 上次看到的
+   HEAD（不起 git 进程），`BeforeTool` 同时按 `(agent, tool_id)` 记下命令开始时的 HEAD。
+   前台调用或后台命令跑完补来的 `AfterTool` 时：
+   - 若 HEAD 相对开始时（或上次所见）移到了本目录新的非合并提交上（且未被 `last_commit_head`
+     处理过），即使工作区还有未提交的改动也当场用该提交标题请求落地；
+   - 若 HEAD 移到了一个新的合并提交（如一次调用里完成 `aigit merge`、解冲突、`aigit sync`，
+     或 `git merge` + `git commit`；排除纯后台自动并入），且它带着本目录尚未落地的自有提交，
+     同样算落地边界当场落，标题沿用未落地自有提交的标题，不用合并提交的 `"Merge ..."` 或
+     `"aigit: 并入主干 ..."` 标题。用 `Aigit-Catch-Up: <main>` trailer 与 `caught_up_from`
+     区分纯后台自动并入（旧式 `aigit: 并入主干` 仅保留一处过渡兼容）。
 2. **每次回合结束**：主 agent（或独立工作目录的 `Lead` 子 agent）的 `TurnEnd`
    一律落当前版本，不再看 `TurnDisposition` 是否确认、有没有后台任务在跑、是不是压缩
    停顿，也不看回合是否出错或被打断。宿主报的这些事实只用来决定三件事：占位
