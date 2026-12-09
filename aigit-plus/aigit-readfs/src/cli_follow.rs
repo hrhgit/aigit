@@ -108,6 +108,7 @@ pub struct Init<'a> {
     pub store: &'a Path,
     pub commit: &'a str,
     pub branch: &'a str,
+    pub mountpoint: Option<&'a Path>,
 }
 
 /// `cow init`：把层建成仓库的一个工作树，配好 `aigit.followCommand`。
@@ -115,8 +116,23 @@ pub fn init(ask: &Init) -> i32 {
     ok_or_fail(init_inner(ask))
 }
 
-fn sh_quote(text: &str) -> String {
+pub(crate) fn sh_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// 把工作树里的 `.git` 文件挪进上层（支持跨文件系统：先写到同目录临时文件再改名，最后删源）。
+pub(crate) fn move_dot_git(from: &Path, to: &Path) -> Result<String> {
+    let text = std::fs::read_to_string(from)
+        .map_err(|e| Error::new("io", format!("{}：{e}", from.display())))?;
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::new("io", format!("{}：{e}", parent.display())))?;
+    }
+    let tmp = to.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, &text).map_err(|e| Error::new("io", format!("{}：{e}", tmp.display())))?;
+    std::fs::rename(&tmp, to).map_err(|e| Error::new("io", format!("{}：{e}", to.display())))?;
+    std::fs::remove_file(from).map_err(|e| Error::new("io", format!("{}：{e}", from.display())))?;
+    Ok(text.trim().trim_start_matches("gitdir:").trim().to_string())
 }
 
 fn init_inner(ask: &Init) -> Result<Value> {
@@ -126,7 +142,14 @@ fn init_inner(ask: &Init) -> Result<Value> {
         .map_err(|e| Error::new("io", format!("{}：{e}", ask.layer.display())))?;
     let layer = canon(ask.layer)?;
     let store = canon(ask.store)?;
-    let at = aigit_readfs::cow_mountpoint(&layer)?;
+    let at = match ask.mountpoint {
+        Some(mp) => {
+            std::fs::create_dir_all(mp)
+                .map_err(|e| Error::new("io", format!("{}：{e}", mp.display())))?;
+            canon(mp)?
+        }
+        None => aigit_readfs::cow_mountpoint(&layer)?,
+    };
     let upper_git = layer.join("tree").join(".git");
     if upper_git.exists() {
         return Err(Error::new(
@@ -161,13 +184,7 @@ fn init_inner(ask: &Init) -> Result<Value> {
             &built.commit,
         ],
     )?;
-    std::fs::create_dir_all(upper_git.parent().unwrap_or(&layer))
-        .map_err(|e| Error::new("io", e.to_string()))?;
-    std::fs::rename(at.join(".git"), &upper_git)
-        .map_err(|e| Error::new("io", format!("{}：{e}", upper_git.display())))?;
-    let text = std::fs::read_to_string(&upper_git)
-        .map_err(|e| Error::new("io", format!("{}：{e}", upper_git.display())))?;
-    let gitdir = text.trim().trim_start_matches("gitdir:").trim().to_string();
+    let gitdir = move_dot_git(&at.join(".git"), &upper_git)?;
     let exe = std::env::current_exe().map_err(|e| Error::new("io", e.to_string()))?;
     let line = format!(
         "{} cow follow --layer {} --store {}",
@@ -176,10 +193,20 @@ fn init_inner(ask: &Init) -> Result<Value> {
         sh_quote(&store.display().to_string()),
     );
     let gd = format!("--git-dir={gitdir}");
+    let layer_text = layer.display().to_string();
+    let store_text = store.display().to_string();
     run(ask.repo, &["config", "extensions.worktreeConfig", "true"])?;
     run(
         ask.repo,
         &[&gd, "config", "--worktree", "aigit.followCommand", &line],
+    )?;
+    run(
+        ask.repo,
+        &[&gd, "config", "--worktree", "aigit.cowLayer", &layer_text],
+    )?;
+    run(
+        ask.repo,
+        &[&gd, "config", "--worktree", "aigit.cowStore", &store_text],
     )?;
     // 没挂着的时候挂载点是空的，git 会当这个工作树没了；锁上，`git worktree prune` 不删它。
     run(
@@ -192,14 +219,17 @@ fn init_inner(ask: &Init) -> Result<Value> {
             &at_text,
         ],
     )?;
-    // 挂上，经挂载点建 git 的索引（读一遍文件），卸下。
-    let mount = Mount::cow(&built.lower, &layer)?;
+    // 挂上，经挂载点建 git 的索引（读一遍文件），卸下（挂上时自动记下挂载点路径）。
+    let mount = match ask.mountpoint {
+        Some(_) => Mount::cow_at(&built.lower, &layer, &at)?,
+        None => Mount::cow(&built.lower, &layer)?,
+    };
     let index_start = Instant::now();
     run(mount.mountpoint(), &["reset", "-q"])?;
     let index_ms = index_start.elapsed().as_secs_f64() * 1000.0;
     mount.unmount()?;
     Ok(json!({
-        "ok": true, "workdir": at_text, "layer": layer.display().to_string(),
+        "ok": true, "workdir": at_text, "layer": layer_text,
         "lower": built.lower.display().to_string(), "commit": built.commit,
         "branch": ask.branch, "follow_command": line,
         "index_ms": index_ms, "ms": start.elapsed().as_secs_f64() * 1000.0,

@@ -13,6 +13,7 @@
 mod swap;
 
 pub use swap::{Swapped, read_record};
+pub(crate) use swap::{read_path_file, write_record};
 
 use crate::whiteouts::Whiteouts;
 use std::fs::{DirEntry, FileTimes, Metadata};

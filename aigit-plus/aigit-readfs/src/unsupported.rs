@@ -20,11 +20,27 @@ pub fn check() -> Result<()> {
     Err(unsupported())
 }
 
+pub fn create_private_dir(_path: &Path) -> Result<PathBuf> {
+    Err(unsupported())
+}
+
 pub fn base_dir() -> Result<PathBuf> {
     Err(unsupported())
 }
 
+pub fn short_control_dir() -> Result<PathBuf> {
+    Err(unsupported())
+}
+
 pub fn is_mounted(_mountpoint: &Path) -> Result<bool> {
+    Err(unsupported())
+}
+
+pub fn is_dead_readfs_mount(_mountpoint: &Path) -> Result<bool> {
+    Err(unsupported())
+}
+
+pub fn dead_explicit_mounts() -> Result<Vec<PathBuf>> {
     Err(unsupported())
 }
 
@@ -80,6 +96,8 @@ pub fn pgrp_alive(_pid: u32) -> bool {
     false
 }
 
+pub fn prepare_detached(_cmd: &mut std::process::Command) {}
+
 pub const SIGKILL: i32 = 9;
 
 pub struct Session;
@@ -97,6 +115,7 @@ pub fn mount(
     _mountpoint: &Path,
     _recorder: Arc<Recorder>,
     _control: Option<&Path>,
+    _allow_stop: bool,
 ) -> Result<Session> {
     Err(unsupported())
 }

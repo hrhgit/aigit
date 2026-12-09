@@ -54,8 +54,15 @@ enum Cmd {
         #[command(subcommand)]
         cmd: cli_cow::CowCmd,
     },
-    /// 卸掉被杀掉的进程留下的挂载点
-    Clean,
+    /// 卸掉被杀掉的进程留下的挂载点（不给参数时清全部；给了 --mountpoint 或 --layer 时只清那一处）
+    Clean {
+        /// 只清这个挂载点上的残留
+        #[arg(long, value_name = "目录", conflicts_with = "layer")]
+        mountpoint: Option<PathBuf>,
+        /// 只清这个层目录记着的挂载点上的残留
+        #[arg(long, value_name = "目录", conflicts_with = "mountpoint")]
+        layer: Option<PathBuf>,
+    },
     /// 看这台机器能不能挂
     Check,
 }
@@ -77,14 +84,7 @@ fn main() {
             cli_run::run(mount, out.as_deref(), &command)
         }
         Cmd::Cow { cmd } => cli_cow::main(cmd),
-        Cmd::Clean => match aigit_readfs::clean_stale() {
-            Ok(cleaned) => {
-                let cleaned: Vec<_> = cleaned.iter().map(|p| p.display().to_string()).collect();
-                aigit_plugin_kit::out::line(json!({"ok": true, "cleaned": cleaned}));
-                0
-            }
-            Err(e) => fail(&e, None),
-        },
+        Cmd::Clean { mountpoint, layer } => clean(mountpoint.as_deref(), layer.as_deref()),
         Cmd::Check => match aigit_readfs::check() {
             Ok(()) => {
                 aigit_plugin_kit::out::line(json!({"ok": true}));
@@ -94,6 +94,30 @@ fn main() {
         },
     };
     std::process::exit(code);
+}
+
+fn clean(mountpoint: Option<&Path>, layer: Option<&Path>) -> i32 {
+    let target = match (mountpoint, layer) {
+        (Some(mp), _) => Ok(Some(mp.to_path_buf())),
+        (None, Some(layer)) => aigit_readfs::cow_mountpoint(layer).map(Some),
+        (None, None) => Ok(None),
+    };
+    let done = target.and_then(|mp| match mp {
+        Some(mp) => Ok(if aigit_readfs::clean_mountpoint(&mp)? {
+            vec![mp]
+        } else {
+            vec![]
+        }),
+        None => aigit_readfs::clean_stale(),
+    });
+    match done {
+        Ok(cleaned) => {
+            let cleaned: Vec<_> = cleaned.iter().map(|p| p.display().to_string()).collect();
+            aigit_plugin_kit::out::line(json!({"ok": true, "cleaned": cleaned}));
+            0
+        }
+        Err(e) => fail(&e, None),
+    }
 }
 
 pub(crate) fn add_record(res: &mut Value, record: &Record) {

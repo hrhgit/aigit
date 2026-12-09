@@ -26,11 +26,13 @@ pub struct Control {
 }
 
 /// 开始在 `path` 上收命令。调用方拿着层目录的锁：那里原有的套接字是死掉的进程留下的。
+/// `allow_stop` 为真时（`cow mount` 守护进程）接受 `{"op":"stop"}`，给自己发 `SIGTERM` 干净卸载。
 pub fn serve(
     path: &Path,
     layers: Arc<Layers>,
     nodes: Arc<Nodes>,
     notifier: Notifier,
+    allow_stop: bool,
 ) -> Result<Control> {
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).map_err(|e| crate::slots::io_error(path, e))?;
@@ -42,7 +44,7 @@ pub fn serve(
                 break;
             }
             if let Ok(conn) = conn {
-                let _ = answer(conn, &layers, &nodes, &notifier);
+                let _ = answer(conn, &layers, &nodes, &notifier, allow_stop);
             }
         }
     });
@@ -65,7 +67,13 @@ impl Drop for Control {
     }
 }
 
-fn answer(conn: UnixStream, layers: &Layers, nodes: &Nodes, notifier: &Notifier) -> Result<()> {
+fn answer(
+    conn: UnixStream,
+    layers: &Layers,
+    nodes: &Nodes,
+    notifier: &Notifier,
+    allow_stop: bool,
+) -> Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(10))).ok();
     let mut line = String::new();
     BufReader::new(&conn)
@@ -74,13 +82,30 @@ fn answer(conn: UnixStream, layers: &Layers, nodes: &Nodes, notifier: &Notifier)
     if line.trim().is_empty() {
         return Ok(()); // 叫醒用的空连接
     }
+    let mut should_stop = false;
     let reply = match serde_json::from_str::<Value>(&line) {
+        Ok(req) if req["op"] == "stop" => {
+            if allow_stop {
+                should_stop = true;
+                json!({"ok": true, "stopping": true, "pid": std::process::id()})
+            } else {
+                Error::new(
+                    "unsupported",
+                    "这个挂载不是由 cow mount 守护的，不能经控制套接字停下",
+                )
+                .to_json()
+            }
+        }
         Ok(req) => swap(&req, layers, nodes, notifier).unwrap_or_else(|e| e.to_json()),
         Err(e) => Error::new("usage", format!("看不懂的命令：{e}")).to_json(),
     };
-    (&conn)
+    let res = (&conn)
         .write_all(format!("{reply}\n").as_bytes())
-        .map_err(|e| Error::new("io", e.to_string()))
+        .map_err(|e| Error::new("io", e.to_string()));
+    if should_stop {
+        super::send_signal(std::process::id(), libc::SIGTERM, false);
+    }
+    res
 }
 
 fn swap(req: &Value, layers: &Layers, nodes: &Nodes, notifier: &Notifier) -> Result<Value> {

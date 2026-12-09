@@ -51,28 +51,104 @@ pub fn check() -> Result<()> {
     Ok(())
 }
 
-/// 每个用户一份放挂载点的目录，只有自己能进。
-/// 规范化路径：`$TMPDIR` 含符号链接时仍与 `/proc/self/mountinfo` 对得上。
-pub fn base_dir() -> Result<PathBuf> {
-    // SAFETY: geteuid 不会失败，也不碰内存。
-    let uid = unsafe { libc::geteuid() };
-    let base = std::env::temp_dir().join(format!("aigit-readfs-{uid}"));
-    match std::fs::DirBuilder::new().mode(0o700).create(&base) {
+/// 建一个只有当前用户能进的目录（0700），并返回规范化路径。
+pub fn create_private_dir(path: &Path) -> Result<PathBuf> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| crate::slots::io_error(parent, e))?;
+    }
+    match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(crate::slots::io_error(&base, e)),
+        Err(e) => return Err(crate::slots::io_error(path, e)),
     }
-    let canon = std::fs::canonicalize(&base).map_err(|e| crate::slots::io_error(&base, e))?;
+    let canon = std::fs::canonicalize(path).map_err(|e| crate::slots::io_error(path, e))?;
     if !canon.is_dir() {
         return Err(Error::new("io", format!("{} 不是目录", canon.display())));
     }
     Ok(canon)
 }
 
+/// 每个用户一份放挂载点的目录，只有自己能进。
+/// 规范化路径：`$TMPDIR` 含符号链接时仍与 `/proc/self/mountinfo` 对得上。
+pub fn base_dir() -> Result<PathBuf> {
+    // SAFETY: geteuid 不会失败，也不碰内存。
+    let uid = unsafe { libc::geteuid() };
+    create_private_dir(&std::env::temp_dir().join(format!("aigit-readfs-{uid}")))
+}
+
+/// 兜底用的短路径目录（`/tmp/aigit-readfs-<uid>`），当层路径和 `$TMPDIR` 都超过 Unix 套接字上限时用。
+pub fn short_control_dir() -> Result<PathBuf> {
+    // SAFETY: geteuid 不会失败，也不碰内存。
+    let uid = unsafe { libc::geteuid() };
+    create_private_dir(&PathBuf::from(format!("/tmp/aigit-readfs-{uid}")))
+}
+
 fn parse_mountpoints(info: &[u8]) -> impl Iterator<Item = PathBuf> + '_ {
     info.split(|&b| b == b'\n')
         .filter_map(|line| line.split(|&b| b == b' ').nth(4))
         .map(|field| path_from_bytes(&unescape(field)))
+}
+
+/// `/proc/self/mountinfo` 里属于当前用户的 `fuse.aigit-readfs` 挂载点。
+fn parse_readfs_mounts(info: &[u8], uid: u32) -> Vec<PathBuf> {
+    let want_uid = format!("user_id={uid}");
+    let mut out = Vec::new();
+    for line in info.split(|&b| b == b'\n') {
+        let fields: Vec<&[u8]> = line.split(|&b| b == b' ').collect();
+        let Some(mp) = fields.get(4) else { continue };
+        let Some(sep) = fields.iter().skip(6).position(|f| *f == b"-") else {
+            continue;
+        };
+        let sep = sep + 6;
+        if fields.get(sep + 1) != Some(&b"fuse.aigit-readfs".as_slice()) {
+            continue;
+        }
+        if let Some(opts) = fields.get(sep + 3) {
+            let mut uid_opt = opts
+                .split(|&b| b == b',')
+                .filter(|o| o.starts_with(b"user_id="));
+            if let Some(found) = uid_opt.next()
+                && found != want_uid.as_bytes()
+            {
+                continue;
+            }
+        }
+        out.push(path_from_bytes(&unescape(mp)));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn is_enotconn(path: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.raw_os_error() == Some(libc::ENOTCONN)
+    )
+}
+
+/// `mountpoint` 是不是一个已断连（进程被强杀、`ENOTCONN`）的 `aigit-readfs` 残留挂载。
+pub fn is_dead_readfs_mount(mountpoint: &Path) -> Result<bool> {
+    let info = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
+    // SAFETY: geteuid 不会失败，也不碰内存。
+    let uid = unsafe { libc::geteuid() };
+    let ours = parse_readfs_mounts(&info, uid)
+        .into_iter()
+        .any(|p| p == mountpoint);
+    Ok(ours && is_enotconn(mountpoint))
+}
+
+/// 所有挂在指定路径（不在 `aigit-readfs-<uid>` 槽位目录下）且已断连的 `aigit-readfs` 残留挂载。
+pub fn dead_explicit_mounts() -> Result<Vec<PathBuf>> {
+    let info = std::fs::read("/proc/self/mountinfo")
+        .map_err(|e| crate::slots::io_error(Path::new("/proc/self/mountinfo"), e))?;
+    // SAFETY: geteuid 不会失败，也不碰内存。
+    let uid = unsafe { libc::geteuid() };
+    Ok(parse_readfs_mounts(&info, uid)
+        .into_iter()
+        .filter(|mp| !crate::slots::is_slot_mountpoint(mp) && is_enotconn(mp))
+        .collect())
 }
 
 /// `/proc/self/mountinfo` 里有没有挂在 `mountpoint` 上的。
@@ -273,6 +349,20 @@ pub fn pgrp_alive(pid: u32) -> bool {
     rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+/// 让后台守护子进程建独立会话（`setsid`），不随调用方终端退出收到 `SIGHUP`。
+pub fn prepare_detached(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: `setsid` 是 POSIX 异步信号安全函数，无内存访问。
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// 强杀信号号（`SIGKILL`）。
 pub const SIGKILL: i32 = libc::SIGKILL;
 
@@ -282,12 +372,13 @@ pub struct Session {
     session: BackgroundSession,
 }
 
-/// 挂上。给了 `control`（写时复制时）就在那里收换下层的命令。
+/// 挂上。给了 `control`（写时复制时）就在那里收换下层的命令；`allow_stop` 为真时也收停止命令。
 pub fn mount(
     layers: Layers,
     mountpoint: &Path,
     recorder: Arc<Recorder>,
     control: Option<&Path>,
+    allow_stop: bool,
 ) -> Result<Session> {
     let fs = Fs::new(layers, recorder);
     let (layers, nodes) = (fs.layers.clone(), fs.nodes.clone());
@@ -303,7 +394,13 @@ pub fn mount(
     let session = fuser::spawn_mount(fs, mountpoint, &config)
         .map_err(|e| Error::new("mount", format!("挂不上 {}：{e}", mountpoint.display())))?;
     let control = match control {
-        Some(path) => Some(control::serve(path, layers, nodes, session.notifier())?),
+        Some(path) => Some(control::serve(
+            path,
+            layers,
+            nodes,
+            session.notifier(),
+            allow_stop,
+        )?),
         None => None,
     };
     Ok(Session { control, session })
@@ -345,6 +442,15 @@ mod tests {
                 PathBuf::from("/tmp/base/dir-1"),
                 PathBuf::from("/tmp/base/dir 2")
             ]
+        );
+
+        let mixed = b"1 0 0:1 / /work/w1 rw shared:1 - fuse.aigit-readfs aigit-readfs rw,user_id=1000,group_id=1000\n\
+                      2 0 0:2 / /work/w2 rw - fuse.aigit-readfs aigit-readfs rw,user_id=2000\n\
+                      3 0 0:3 / /work/ext rw - ext4 /dev/sda1 rw\n\
+                      4 0 0:4 / /work/w\\0403 rw master:2 shared:3 - fuse.aigit-readfs aigit-readfs rw,user_id=1000\n";
+        assert_eq!(
+            parse_readfs_mounts(mixed, 1000),
+            vec![PathBuf::from("/work/w 3"), PathBuf::from("/work/w1")]
         );
     }
 

@@ -20,21 +20,21 @@ pub struct Swapped {
     pub unwhited: Vec<PathBuf>,
 }
 
-/// 把“现在用哪个下层”原子写进层目录的记录文件。
-pub(crate) fn write_record(record: &Path, lower: &Path) -> Result<()> {
-    let tmp = record.with_extension("tmp");
+/// 把一个路径原子写进记录文件（如 `lower`、`mountpoint`、`control`）。
+pub(crate) fn write_record(record: &Path, path: &Path) -> Result<()> {
+    let tmp = record.with_extension(format!("tmp-{}", std::process::id()));
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&crate::imp::path_bytes(lower))?;
+        f.write_all(&crate::imp::path_bytes(path))?;
         f.write_all(b"\n")?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp, record)
 }
 
-/// 层目录记着的下层；没记过是 `None`。
-pub fn read_record(layer: &Path) -> Result<Option<PathBuf>> {
-    match std::fs::read(layer.join(super::LOWER)) {
+/// 读一个由 [`write_record`] 写下的路径记录文件；不存在或为空时是 `None`。
+pub(crate) fn read_path_file(path: &Path) -> Result<Option<PathBuf>> {
+    match std::fs::read(path) {
         Ok(bytes) => {
             let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
             Ok((!line.is_empty()).then(|| crate::imp::path_from_bytes(line)))
@@ -42,6 +42,11 @@ pub fn read_record(layer: &Path) -> Result<Option<PathBuf>> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// 层目录记着的下层；没记过是 `None`。
+pub fn read_record(layer: &Path) -> Result<Option<PathBuf>> {
+    read_path_file(&layer.join(super::LOWER))
 }
 
 /// `a` 和 `b` 是不是一样的东西：都没有，或者同为内容相同的文件、指向相同的符号链接。

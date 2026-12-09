@@ -34,7 +34,7 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
-pub use cow::{Changes, changes, swap};
+pub use cow::{Changes, changes, read_mountpoint, stop_mount, swap};
 pub use layers::Swapped;
 pub use record::{Kind, Record};
 
@@ -103,16 +103,26 @@ pub fn read_lower(layer: &Path) -> Result<Option<PathBuf>> {
     layers::read_record(layer).map_err(|e| slots::io_error(layer, e))
 }
 
-/// 写时复制层 `layer`（绝对路径）挂上时的挂载点：同一个层每次挂到这里。
+/// 写时复制层 `layer`（绝对路径）挂上时的挂载点：优先用层目录里记着的（不依赖 `$TMPDIR`），
+/// 没记过时回退到默认的 `$TMPDIR/aigit-readfs-<uid>/` 槽位。
 pub fn cow_mountpoint(layer: &Path) -> Result<PathBuf> {
+    if let Some(mp) = cow::read_mountpoint(layer)? {
+        return Ok(mp);
+    }
     imp::check()?;
     Ok(slots::first_mountpoint(&imp::base_dir()?, layer))
 }
 
-/// 卸掉被杀掉的进程留下的挂载点，返回卸了哪些。[`Mount::new`] 每次都会先做一遍。
+/// 卸掉指定挂载点上的断连残留挂载，返回是否确实卸掉了。
+pub fn clean_mountpoint(mountpoint: &Path) -> Result<bool> {
+    imp::check()?;
+    slots::clean_stale_at(mountpoint)
+}
+
+/// 卸掉被杀掉的进程留下的挂载点（默认槽位目录和挂在指定路径上的断连残留），返回卸了哪些。
 pub fn clean_stale() -> Result<Vec<PathBuf>> {
     imp::check()?;
-    slots::clean_stale(&imp::base_dir()?)
+    slots::clean_stale_all(&imp::base_dir()?)
 }
 
 /// 命令行内部用的信号原语，不作为库对外 API 承诺。
@@ -157,6 +167,11 @@ pub mod signal {
     pub fn pgrp_alive(pid: u32) -> bool {
         imp::pgrp_alive(pid)
     }
+
+    /// 让后台守护子进程建独立会话（`setsid`）。
+    pub fn prepare_detached(cmd: &mut std::process::Command) {
+        imp::prepare_detached(cmd);
+    }
 }
 
 /// 卸载以后交出来的东西。
@@ -193,7 +208,7 @@ impl Mount {
         let slot = slots::claim(&base, &source)?;
         let recorder = Arc::new(Recorder::default());
         let layers = Layers::single(&source);
-        let session = imp::mount(layers, &slot.mountpoint, recorder.clone(), None)?;
+        let session = imp::mount(layers, &slot.mountpoint, recorder.clone(), None, false)?;
         Ok(Self {
             source,
             lower: None,
@@ -207,24 +222,76 @@ impl Mount {
     /// 写时复制：把层目录 `layer`（没有就建）叠在只读的下层 `lower` 上挂出来。
     ///
     /// 读先找层里的，再找下层；写先把文件复制到层里再写；删除在层里记白名单。下层一个字节
-    /// 都不改，几个层可以共用一个下层。同一个层每次挂到同一个地方，同时只能挂一次（`busy`）。
+    /// 都不改，几个层可以共用一个下层。层目录里已记着挂载点时仍挂到那里（不受 `$TMPDIR`
+    /// 变化影响），没记过时挂到默认槽位并记下；同时只能挂一次（`busy`）。
     /// 记录里的 `written` 是这次挂着时改过的；层里一共改了什么见 [`changes`]。
     pub fn cow(lower: impl AsRef<Path>, layer: impl AsRef<Path>) -> Result<Self> {
+        Self::cow_inner(lower.as_ref(), layer.as_ref(), None, false)
+    }
+
+    /// 写时复制，挂到指定的空目录 `mountpoint`（没有就建）并记进层目录，不依赖 `$TMPDIR`。
+    pub fn cow_at(
+        lower: impl AsRef<Path>,
+        layer: impl AsRef<Path>,
+        mountpoint: impl AsRef<Path>,
+    ) -> Result<Self> {
+        Self::cow_inner(
+            lower.as_ref(),
+            layer.as_ref(),
+            Some(mountpoint.as_ref()),
+            false,
+        )
+    }
+
+    /// 命令行 `cow mount` 内部用：允许经控制套接字 `{"op":"stop"}` 给自己发 `SIGTERM` 干净卸载。
+    #[doc(hidden)]
+    pub fn cow_daemon(
+        lower: impl AsRef<Path>,
+        layer: impl AsRef<Path>,
+        mountpoint: Option<&Path>,
+    ) -> Result<Self> {
+        Self::cow_inner(lower.as_ref(), layer.as_ref(), mountpoint, true)
+    }
+
+    fn cow_inner(
+        lower: &Path,
+        layer: &Path,
+        explicit_mp: Option<&Path>,
+        allow_stop: bool,
+    ) -> Result<Self> {
         imp::check()?;
-        let (lower, layer, lock) = cow::claim(lower.as_ref(), layer.as_ref())?;
-        let base = imp::base_dir()?;
-        if base.starts_with(&lower) {
-            return Err(Error::new(
-                "mount",
-                format!("挂载点所在的目录 {} 在下层里面", base.display()),
-            ));
-        }
-        slots::clean_stale(&base)?;
-        let slot = slots::claim_within(&base, &layer, cow::PATIENCE)?;
+        let (lower, layer, lock) = cow::claim(lower, layer)?;
+        let recorded = match explicit_mp {
+            Some(mp) => Some(mp.to_path_buf()),
+            None => cow::read_mountpoint(&layer)?,
+        };
+        let (slot, dir_lock) = match recorded {
+            Some(mp) => slots::claim_explicit(&mp, &lower, &layer, cow::PATIENCE)?,
+            None => {
+                let base = imp::base_dir()?;
+                if base.starts_with(&lower) {
+                    return Err(Error::new(
+                        "mount",
+                        format!("挂载点所在的目录 {} 在下层里面", base.display()),
+                    ));
+                }
+                slots::clean_stale(&base)?;
+                (slots::claim_within(&base, &layer, cow::PATIENCE)?, None)
+            }
+        };
         let layers = Layers::cow(&lower, &layer).map_err(|e| slots::io_error(&layer, e))?;
         let recorder = Arc::new(Recorder::default());
-        let control = slots::control_path(&base, &layer);
-        let session = imp::mount(layers, &slot.mountpoint, recorder.clone(), Some(&control))?;
+        let control = cow::pick_control_path(&layer)?;
+        let session = imp::mount(
+            layers,
+            &slot.mountpoint,
+            recorder.clone(),
+            Some(&control),
+            allow_stop,
+        )?;
+        drop(dir_lock);
+        cow::write_mountpoint(&layer, &slot.mountpoint)?;
+        cow::write_control(&layer, &control)?;
         Ok(Self {
             source: layer,
             lower: Some(lower),
@@ -284,7 +351,12 @@ impl Mount {
 
     fn unmount_inner(&mut self) -> Result<bool> {
         match self.session.take() {
-            Some(session) => session.unmount(&self.slot.mountpoint),
+            Some(session) => {
+                if self.lower.is_some() {
+                    cow::remove_control(&self.source);
+                }
+                session.unmount(&self.slot.mountpoint)
+            }
             None => Ok(false),
         }
     }

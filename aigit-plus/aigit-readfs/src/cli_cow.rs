@@ -18,6 +18,9 @@ pub enum CowCmd {
         /// 这个目录自己的层：上层的文件和白名单（没有就建）
         #[arg(long, value_name = "目录")]
         layer: PathBuf,
+        /// 挂到这个空目录（没有就建，记在层目录里，不依赖 `$TMPDIR`）
+        #[arg(long, value_name = "目录")]
+        mountpoint: Option<PathBuf>,
         /// JSON 写到这个文件，不写到标准输出
         #[arg(long, value_name = "文件")]
         out: Option<PathBuf>,
@@ -31,6 +34,9 @@ pub enum CowCmd {
         lower: Option<PathBuf>,
         #[arg(long, value_name = "目录")]
         layer: PathBuf,
+        /// 挂到这个空目录（没有就建，记在层目录里，不依赖 `$TMPDIR`）
+        #[arg(long, value_name = "目录")]
+        mountpoint: Option<PathBuf>,
     },
     /// 层里一共改了什么：上层里有的文件、删掉的路径（挂着的时候也能看）
     Status {
@@ -83,6 +89,9 @@ pub enum CowCmd {
         /// 新建的分支，比如 aigit/<名字>
         #[arg(long, value_name = "分支")]
         branch: String,
+        /// 工作树和挂载点的位置（不给就按层路径放到默认槽位，记在层目录里）
+        #[arg(long, value_name = "目录")]
+        mountpoint: Option<PathBuf>,
         #[arg(long, value_name = "目录")]
         repo: Option<PathBuf>,
     },
@@ -106,15 +115,26 @@ pub fn main(cmd: CowCmd) -> i32 {
         CowCmd::Run {
             lower,
             layer,
+            mountpoint,
             out,
             command,
         } => run(
-            |_| Mount::cow(lower_of(lower.clone(), &layer)?, &layer),
+            |_| {
+                let lower = lower_of(lower.clone(), &layer)?;
+                match &mountpoint {
+                    Some(mp) => Mount::cow_at(lower, &layer, mp),
+                    None => Mount::cow(lower, &layer),
+                }
+            },
             out.as_deref(),
             &command,
         ),
-        CowCmd::Mount { lower, layer } => match lower_of(lower, &layer) {
-            Ok(lower) => mount(&lower, &layer),
+        CowCmd::Mount {
+            lower,
+            layer,
+            mountpoint,
+        } => match lower_of(lower, &layer) {
+            Ok(lower) => mount(&lower, &layer, mountpoint.as_deref()),
             Err(e) => fail(&e, None),
         },
         CowCmd::Lower {
@@ -138,6 +158,7 @@ pub fn main(cmd: CowCmd) -> i32 {
             store,
             commit,
             branch,
+            mountpoint,
             repo,
         } => {
             let repo = repo.unwrap_or_else(|| PathBuf::from("."));
@@ -147,11 +168,25 @@ pub fn main(cmd: CowCmd) -> i32 {
                 store: &store,
                 commit: &commit,
                 branch: &branch,
+                mountpoint: mountpoint.as_deref(),
             })
         }
         CowCmd::Status { layer } => match aigit_readfs::changes(&layer) {
             Ok(changes) => {
-                let mut res = json!({"ok": true, "layer": layer.display().to_string()});
+                let mountpoint = aigit_readfs::read_mountpoint(&layer)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.display().to_string());
+                let lower = aigit_readfs::read_lower(&layer)
+                    .ok()
+                    .flatten()
+                    .map(|p| p.display().to_string());
+                let mut res = json!({
+                    "ok": true,
+                    "layer": layer.display().to_string(),
+                    "mountpoint": mountpoint,
+                    "lower": lower,
+                });
                 if let (Some(map), serde_json::Value::Object(c)) =
                     (res.as_object_mut(), json!(changes))
                 {
@@ -165,18 +200,19 @@ pub fn main(cmd: CowCmd) -> i32 {
     }
 }
 
-fn mount(lower: &Path, layer: &Path) -> i32 {
+fn mount(lower: &Path, layer: &Path, mountpoint: Option<&Path>) -> i32 {
     // 先挡住信号再挂：挂载的线程跟着挡，叫停时由这里卸载，不留残留。
     if let Err(e) = signal::block_stop() {
         return fail(&e, None);
     }
     let start = Instant::now();
-    let mount = match Mount::cow(lower, layer) {
+    let mount = match Mount::cow_daemon(lower, layer, mountpoint) {
         Ok(mount) => mount,
         Err(e) => return fail(&e, None),
     };
     let ready = json!({
         "ok": true,
+        "pid": std::process::id(),
         "mountpoint": mount.mountpoint().display().to_string(),
         "lower": mount.lower().map(|p| p.display().to_string()),
         "layer": mount.layer().map(|p| p.display().to_string()),

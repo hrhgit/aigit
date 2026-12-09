@@ -3,13 +3,97 @@
 //! 层目录里有 `tree/`（上层的文件）、`whiteouts`（删掉的路径）、`work/`（复制时的临时文件）
 //! 和 `lock`（挂着的进程一直锁着，同一个层同时只能挂一次）。
 
-use crate::layers::{Layers, Swapped, TREE, WHITEOUTS};
+use crate::layers::{Layers, Swapped, TREE, WHITEOUTS, read_path_file, write_record};
 use crate::record::key;
 use crate::slots::{Lock, io_error};
 use crate::whiteouts::Whiteouts;
 use crate::{Error, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
+
+/// 层目录里记着的挂载点路径和控制套接字路径（不依赖调用方的 `$TMPDIR`）。
+pub(crate) const MOUNTPOINT: &str = "mountpoint";
+pub(crate) const CONTROL: &str = "control";
+/// Unix 套接字路径的安全字节上限（Linux `sun_path` 为 108 字节含末尾 NUL）。
+const MAX_SOCKET_BYTES: usize = 100;
+
+/// 层目录记着的挂载点；没记过是 `None`。
+pub fn read_mountpoint(layer: &Path) -> Result<Option<PathBuf>> {
+    read_path_file(&layer.join(MOUNTPOINT)).map_err(|e| io_error(layer, e))
+}
+
+/// 把挂载点路径原子写进层目录。
+pub(crate) fn write_mountpoint(layer: &Path, mountpoint: &Path) -> Result<()> {
+    write_record(&layer.join(MOUNTPOINT), mountpoint).map_err(|e| io_error(layer, e))
+}
+
+/// 层目录记着的控制套接字路径；没记过是 `None`。
+pub(crate) fn read_control(layer: &Path) -> Result<Option<PathBuf>> {
+    read_path_file(&layer.join(CONTROL)).map_err(|e| io_error(layer, e))
+}
+
+pub(crate) fn write_control(layer: &Path, control: &Path) -> Result<()> {
+    write_record(&layer.join(CONTROL), control).map_err(|e| io_error(layer, e))
+}
+
+pub(crate) fn remove_control(layer: &Path) {
+    let _ = std::fs::remove_file(layer.join(CONTROL));
+}
+
+/// 选一个控制套接字路径：优先放层目录自己的 `run/ctl`（0700，完全不碰 `$TMPDIR`）；
+/// 层路径太长超过 Unix 套接字上限时回退到用户临时目录，再长则回退到 `/tmp/aigit-readfs-<uid>`。
+pub(crate) fn pick_control_path(layer: &Path) -> Result<PathBuf> {
+    let run = layer.join("run");
+    let local = run.join("ctl");
+    if crate::imp::path_bytes(&local).len() <= MAX_SOCKET_BYTES {
+        let run = crate::imp::create_private_dir(&run)?;
+        let sock = run.join("ctl");
+        if crate::imp::path_bytes(&sock).len() <= MAX_SOCKET_BYTES {
+            return Ok(sock);
+        }
+    }
+    let base = crate::imp::base_dir()?;
+    let sock = crate::slots::control_path(&base, layer);
+    if crate::imp::path_bytes(&sock).len() <= MAX_SOCKET_BYTES {
+        return Ok(sock);
+    }
+    let short = crate::imp::short_control_dir()?;
+    Ok(crate::slots::control_path(&short, layer))
+}
+
+/// 找 `layer` 当前挂着的控制套接字：优先读层目录记着的，兼容旧版再查当前 `$TMPDIR`。
+fn control_of(layer: &Path) -> Option<PathBuf> {
+    if let Ok(Some(path)) = read_control(layer) {
+        return Some(path);
+    }
+    crate::imp::base_dir()
+        .ok()
+        .map(|base| crate::slots::control_path(&base, layer))
+}
+
+/// 让挂着 `layer` 的 `cow mount` 守护进程干净卸载并退出。没挂着时返回 `Ok(None)`。
+pub fn stop_mount(layer: &Path) -> Result<Option<u32>> {
+    let layer = std::fs::canonicalize(layer).map_err(|e| io_error(layer, e))?;
+    let Some(control) = control_of(&layer) else {
+        return Ok(None);
+    };
+    let req = serde_json::json!({"op": "stop"});
+    let Some(reply) = crate::imp::control_request(&control, &req)? else {
+        return Ok(None);
+    };
+    if reply["ok"] == true {
+        return Ok(reply["pid"].as_u64().and_then(|p| u32::try_from(p).ok()));
+    }
+    let code = match reply["error"].as_str() {
+        Some("unsupported") => "unsupported",
+        Some("usage") => "usage",
+        _ => "io",
+    };
+    Err(Error::new(
+        code,
+        reply["message"].as_str().unwrap_or("没能停下挂载进程"),
+    ))
+}
 
 /// 上层比下层改了什么。路径相对根、用 `/` 分隔。
 ///
@@ -149,13 +233,10 @@ pub fn swap(
         "op": "swap", "lower": lower.display().to_string(),
         "old": old.map(|p| p.display().to_string()), "paths": paths_text,
     });
-    let control = crate::imp::base_dir()
-        .ok()
-        .map(|base| crate::slots::control_path(&base, &layer));
     // 两次：第一次问的时候没人收、去锁层目录时又有人正挂上，再问一次挂着的。
     for _ in 0..2 {
-        if let Some(control) = &control
-            && let Some(reply) = crate::imp::control_request(control, &req)?
+        if let Some(control) = control_of(&layer)
+            && let Some(reply) = crate::imp::control_request(&control, &req)?
         {
             if reply["ok"] == true {
                 return Ok(reply);
