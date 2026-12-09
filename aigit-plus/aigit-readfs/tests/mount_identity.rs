@@ -8,7 +8,7 @@ mod common;
 use aigit_readfs::Mount;
 use common::{
     MountCleanup, Scratch, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
-    init_cow_repo, mounted, parse_json as json, readfs, wait_until,
+    global_clean_lock, init_cow_repo, mounted, parse_json as json, readfs, wait_until,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -276,6 +276,8 @@ fn relative_worktree_paths_and_out_of_repo_dead_unmount() {
     assert!(!mounted(&w2.path));
 
     // 按工作目录路径重挂后强杀，再从仓外按路径 `cow unmount` 清理。
+    // 持全局 clean 锁，避免并发的全局 `aigit-readfs clean` 抢先卸掉死挂载。
+    let _clean_lock = global_clean_lock();
     let mut remount = readfs();
     remount
         .current_dir(&repo)

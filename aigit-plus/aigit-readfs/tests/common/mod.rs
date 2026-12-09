@@ -106,6 +106,7 @@ pub fn mounted(mountpoint: &Path) -> bool {
 }
 
 /// 跨进程（跨多个集成测试二进制）互斥全局 `aigit-readfs clean` 的文件锁（C14）。
+/// 故意制造死挂载并依赖它保持已挂载的测试也必须持这把锁，否则并发的全局 `clean` 会抢先卸掉死挂载。
 pub fn global_clean_lock() -> aigit_plugin_kit::fsutil::FileLock {
     let path = std::env::temp_dir().join("aigit-readfs-test-global-clean.lock");
     aigit_plugin_kit::fsutil::lock_exclusive(&path).expect("acquire global clean test lock")

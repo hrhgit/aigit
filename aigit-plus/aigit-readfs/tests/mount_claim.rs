@@ -76,6 +76,7 @@ fn concurrent_clean_cannot_unmount_freshly_remounted_mount() {
     if !fuse_or_skip("concurrent_clean_cannot_unmount_freshly_remounted_mount") {
         return;
     }
+    let _lock = global_clean_lock();
     let lab = Scratch::new("claim-s15");
     lab.write("lower/a.txt", "alive\n");
     let (lower, layer, mp) = (lab.path("lower"), lab.path("layer"), lab.path("mp"));
@@ -156,6 +157,7 @@ fn symlink_to_enotconn_mountpoint_cleaned_and_matched() {
     if !fuse_or_skip("symlink_to_enotconn_mountpoint_cleaned_and_matched") {
         return;
     }
+    let _lock = global_clean_lock();
     let lab = Scratch::new("claim-sym-enotconn");
     lab.write("lower/a.txt", "a\n");
     let real_parent = lab.path("real-dir");
@@ -195,6 +197,7 @@ fn foreign_dead_mount_refused_by_connect_init_and_clean_layer() {
     if !fuse_or_skip("foreign_dead_mount_refused_by_connect_init_and_clean_layer") {
         return;
     }
+    let _lock = global_clean_lock();
     let lab = Scratch::new("claim-c3-m18");
     let repo = init_cow_repo(&lab);
     lab.write("la/a.txt", "a\n");
