@@ -121,36 +121,59 @@ pub fn lock_timeout(file: File, timeout: Duration) -> io::Result<Option<File>> {
     }
 }
 
-/// A shell script as `write_shell_script` writes it.
-pub fn shell_script(body: &str) -> String {
-    format!("#!/bin/sh\n{body}")
+/// Stable OS identity of an existing file or directory (device/inode on Unix,
+/// volume serial + file index on Windows). Changes when a file is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    a: u64,
+    b: u64,
 }
 
-/// Whether `path` has a Windows directly-executable extension (`.exe`/`.cmd`/`.bat`),
-/// matching `hook_candidates`. Files without one — including dotted plugin names
-/// like `aigit-x_y.z` — are treated as shell scripts on Windows.
-pub fn is_windows_executable(path: &Path) -> bool {
-    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-        e.eq_ignore_ascii_case("exe")
-            || e.eq_ignore_ascii_case("cmd")
-            || e.eq_ignore_ascii_case("bat")
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_windows_executable;
-    use std::path::Path;
-
-    #[test]
-    fn windows_executable_recognizes_dotted_scripts() {
-        assert!(is_windows_executable(Path::new("aigit-foo.exe")));
-        assert!(is_windows_executable(Path::new("aigit-foo.EXE")));
-        assert!(is_windows_executable(Path::new("aigit-foo.cmd")));
-        assert!(is_windows_executable(Path::new("aigit-foo.bat")));
-        assert!(is_windows_executable(Path::new("aigit-x_y.z.exe")));
-        assert!(!is_windows_executable(Path::new("pre-land")));
-        assert!(!is_windows_executable(Path::new("aigit-x_y.z")));
-        assert!(!is_windows_executable(Path::new("aigit-v1.2")));
+impl FileIdentity {
+    pub(crate) fn new(a: u64, b: u64) -> Self {
+        Self { a, b }
     }
+}
+
+/// Identity, byte length, and modification timestamp of an existing file or directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub id: FileIdentity,
+    pub len: u64,
+    pub modified: u128,
+}
+
+/// OS identity of `path` (`None` when absent or inaccessible).
+pub fn file_identity(path: &Path) -> Option<FileIdentity> {
+    platform::raw_file_stamp(path).map(|s| s.id)
+}
+
+/// Identity, length, and modification time of `path` (`None` when absent or inaccessible).
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    platform::raw_file_stamp(path)
+}
+
+/// What tells this git program apart from another one: where it is, how
+/// long it is and when it was written. A new git is a new file, so this
+/// changes with it, and is read without starting it. `None`: not found.
+pub fn program_identity(program: &Path) -> Option<String> {
+    let found = if program.components().count() > 1 {
+        Some(program.to_path_buf())
+    } else {
+        let path = std::env::var_os("PATH")?;
+        let names = platform::program_candidates(program);
+        std::env::split_paths(&path).find_map(|dir| {
+            names
+                .iter()
+                .map(|name| dir.join(name))
+                .find(|p| p.is_file())
+        })
+    }?;
+    let meta = std::fs::metadata(&found).ok()?;
+    let written = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some(format!("{}:{}:{written}", found.display(), meta.len()))
 }

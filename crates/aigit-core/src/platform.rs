@@ -3,8 +3,8 @@
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
 pub use crate::platform_util::{
-    find_hook, find_program, hostname, is_windows_executable, kill_tree, lock_timeout,
-    shell_command, shell_path, shell_script, spawn_detached, username,
+    FileIdentity, FileStamp, file_identity, file_stamp, find_hook, find_program, hostname,
+    kill_tree, lock_timeout, program_identity, shell_command, shell_path, spawn_detached, username,
 };
 use std::ffi::OsStr;
 use std::io;
@@ -53,56 +53,15 @@ pub fn expand_tilde(raw: &str) -> TildePath {
     TildePath::Home(home_dir().map(|h| if rest.is_empty() { h } else { h.join(rest) }))
 }
 
-/// What tells this git program apart from another one: where it is, how
-/// long it is and when it was written. A new git is a new file, so this
-/// changes with it, and is read without starting it. `None`: not found.
-pub fn program_identity(program: &Path) -> Option<String> {
-    let found = if program.components().count() > 1 {
-        Some(program.to_path_buf())
+pub(crate) fn program_candidates(program: &Path) -> Vec<PathBuf> {
+    if cfg!(windows) {
+        vec![program.to_path_buf(), program.with_extension("exe")]
     } else {
-        let path = std::env::var_os("PATH")?;
-        std::env::split_paths(&path).find_map(|dir| {
-            let names = [program.to_path_buf(), program.with_extension("exe")];
-            let take = if cfg!(windows) { 2 } else { 1 };
-            names
-                .into_iter()
-                .take(take)
-                .map(|name| dir.join(name))
-                .find(|p| p.is_file())
-        })
-    }?;
-    let meta = std::fs::metadata(&found).ok()?;
-    let written = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Some(format!("{}:{}:{written}", found.display(), meta.len()))
+        vec![program.to_path_buf()]
+    }
 }
 
-/// Stable OS identity of an existing file or directory (device/inode on Unix,
-/// volume serial + file index on Windows). Changes when a file is replaced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileIdentity {
-    a: u64,
-    b: u64,
-}
-
-/// Identity, byte length, and modification timestamp of an existing file or directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FileStamp {
-    pub id: FileIdentity,
-    pub len: u64,
-    pub modified: u128,
-}
-
-/// OS identity of `path` (`None` when absent or inaccessible).
-pub fn file_identity(path: &Path) -> Option<FileIdentity> {
-    imp::file_stamp(path).map(|s| s.id)
-}
-
-/// Identity, length, and modification time of `path` (`None` when absent or inaccessible).
-pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub(crate) fn raw_file_stamp(path: &Path) -> Option<FileStamp> {
     imp::file_stamp(path)
 }
 
@@ -184,6 +143,11 @@ pub(crate) fn printed_path(path: &Path) -> Option<String> {
 pub fn write_shell_script(path: &Path, body: &str) -> io::Result<()> {
     std::fs::write(path, shell_script(body))?;
     imp::make_executable(path)
+}
+
+/// A shell script as `write_shell_script` writes it.
+pub fn shell_script(body: &str) -> String {
+    format!("#!/bin/sh\n{body}")
 }
 
 /// Whether a file is found under a name written with other capitals than
@@ -278,10 +242,7 @@ mod imp {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
         Some(super::FileStamp {
-            id: super::FileIdentity {
-                a: m.dev(),
-                b: m.ino(),
-            },
+            id: super::FileIdentity::new(m.dev(), m.ino()),
             len: m.len(),
             modified,
         })
@@ -560,10 +521,7 @@ mod imp {
         let mtime =
             (u64::from(info.last_write_time.high) << 32) | u64::from(info.last_write_time.low);
         Some(super::FileStamp {
-            id: super::FileIdentity {
-                a: u64::from(info.volume_serial_number),
-                b: idx,
-            },
+            id: super::FileIdentity::new(u64::from(info.volume_serial_number), idx),
             len,
             modified: u128::from(mtime),
         })
@@ -584,8 +542,36 @@ mod imp {
     }
 }
 
-#[cfg(all(test, unix))]
+/// Whether `path` has a Windows directly-executable extension (`.exe`/`.cmd`/`.bat`),
+/// matching `hook_candidates`. Files without one — including dotted plugin names
+/// like `aigit-x_y.z` — are treated as shell scripts on Windows.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_executable(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        e.eq_ignore_ascii_case("exe")
+            || e.eq_ignore_ascii_case("cmd")
+            || e.eq_ignore_ascii_case("bat")
+    })
+}
+
+#[cfg(test)]
 mod tests {
+    use super::is_windows_executable;
+    use std::path::Path;
+
+    #[test]
+    fn windows_executable_recognizes_dotted_scripts() {
+        assert!(is_windows_executable(Path::new("aigit-foo.exe")));
+        assert!(is_windows_executable(Path::new("aigit-foo.EXE")));
+        assert!(is_windows_executable(Path::new("aigit-foo.cmd")));
+        assert!(is_windows_executable(Path::new("aigit-foo.bat")));
+        assert!(is_windows_executable(Path::new("aigit-x_y.z.exe")));
+        assert!(!is_windows_executable(Path::new("pre-land")));
+        assert!(!is_windows_executable(Path::new("aigit-x_y.z")));
+        assert!(!is_windows_executable(Path::new("aigit-v1.2")));
+    }
+
+    #[cfg(unix)]
     #[test]
     fn kill_group_rejects_zero_one_and_overflow() {
         assert_eq!(super::imp::group_target(0), None);
