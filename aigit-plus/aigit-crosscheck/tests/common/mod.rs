@@ -1,16 +1,14 @@
 //! 用真的 `aigit` 和 `aigit-crosscheck` 在临时仓库里跑场景。
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
+pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, TestRepo, expensive};
 use serde_json::Value;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const CROSSCHECK: &str = env!("CARGO_BIN_EXE_aigit-crosscheck");
-pub const MAIN: &str = "refs/aigit/main";
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// 和 `aigit-crosscheck` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
@@ -18,34 +16,24 @@ pub fn aigit_bin() -> &'static Path {
 }
 
 pub struct Lab {
-    pub root: PathBuf,
+    inner: TestRepo,
+}
+
+impl Deref for Lab {
+    type Target = TestRepo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Lab {
     /// 新仓库：`src/lib.rs` 里有 `old_helper` 和 `keep_me`，一个迁移、一张错误码表。
     pub fn new(name: &str) -> Self {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!(
-            "aigit-crosscheck-it-{}-{n}-{name}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("bin")).unwrap();
-        fs::write(
-            root.join("gitconfig"),
-            "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n",
-        )
-        .unwrap();
-        let dst = root
-            .join("bin")
-            .join(format!("aigit-crosscheck{}", std::env::consts::EXE_SUFFIX));
-        if fs::hard_link(CROSSCHECK, &dst).is_err() {
-            fs::copy(CROSSCHECK, &dst).unwrap();
-        }
-        let lab = Self { root };
+        let inner = TestRepo::new("aigit-crosscheck-it", name, CROSSCHECK);
+        inner.link_bin(CROSSCHECK, "aigit-crosscheck");
+        let lab = Self { inner };
         let repo = lab.repo();
-        fs::create_dir_all(&repo).unwrap();
-        lab.git(&repo, &["init", "-q", "-b", "main"]);
         lab.write(
             &repo,
             "src/lib.rs",
@@ -56,77 +44,19 @@ impl Lab {
         lab.write(&repo, "errors.txt", "E100 not found\nE200 denied\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
-        lab.aigit(&repo, &["init"]);
+        lab.init_aigit();
         lab
     }
 
     pub fn repo(&self) -> PathBuf {
-        self.root.join("repo")
-    }
-
-    fn cmd(&self, program: &Path, dir: &Path) -> Command {
-        let mut c = Command::new(program);
-        c.current_dir(dir)
-            .env("HOME", &self.root)
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .stdin(Stdio::null());
-        let mut path = vec![self.root.join("bin")];
-        let keep = |dir: &Path| {
-            !["aigit", "aigit-agent", "aigit-test"].iter().any(|name| {
-                dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
-                    .is_file()
-            })
-        };
-        path.extend(
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .filter(|d| keep(d)),
-        );
-        c.env("PATH", std::env::join_paths(path).unwrap());
-        for k in [
-            "AIGIT_DIR",
-            "AIGIT_EXE",
-            "AIGIT_HOOK",
-            "AIGIT_NESTED",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(k);
-        }
-        c
-    }
-
-    pub fn git(&self, dir: &Path, args: &[&str]) -> String {
-        let out = self.cmd(Path::new("git"), dir).args(args).output().unwrap();
-        assert!(
-            out.status.success(),
-            "git {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim_end().to_string()
-    }
-
-    /// `aigit --json <args>`，要求成功。
-    pub fn aigit(&self, dir: &Path, args: &[&str]) -> Value {
-        self.aigit_with_env(dir, args, &[])
+        self.inner.repo.clone()
     }
 
     /// `aigit --json <args>`，带额外环境变量，要求成功。
     pub fn aigit_with_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
-        let mut c = self.cmd(aigit_bin(), dir);
-        c.arg("--json").args(args);
-        for (k, v) in envs {
-            c.env(k, v);
-        }
-        let out = c.output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(
-            out.status.success(),
-            "aigit {args:?}: {text} {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_str(text.trim()).unwrap_or(Value::Null)
+        let r = self.inner.aigit_raw(dir, args, envs, None);
+        assert_eq!(r.code, 0, "aigit {args:?}: {} {}", r.out, r.err);
+        r.json
     }
 
     /// `aigit crosscheck <args> --json`，经 aigit 转给插件。
@@ -140,17 +70,9 @@ impl Lab {
 
     /// Run `aigit-crosscheck` directly with isolated lab environment and return stdout text.
     pub fn crosscheck_text(&self, args: &[&str]) -> String {
-        let out = self
-            .cmd(Path::new(CROSSCHECK), &self.repo())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "aigit-crosscheck {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        let r = self.inner.exec(CROSSCHECK, &self.repo(), args, &[], None);
+        assert_eq!(r.code, 0, "aigit-crosscheck {args:?}: {}", r.err);
+        r.out
     }
 
     pub fn check(&self) -> Value {
@@ -172,18 +94,6 @@ impl Lab {
             .collect()
     }
 
-    pub fn connect(&self, name: &str) -> PathBuf {
-        let path = self.root.join(name);
-        self.aigit(&self.repo(), &["connect", path.to_str().unwrap()]);
-        path
-    }
-
-    pub fn write(&self, dir: &Path, file: &str, content: &str) {
-        let path = dir.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
     pub fn remove(&self, dir: &Path, file: &str) {
         fs::remove_file(dir.join(file)).unwrap();
     }
@@ -199,7 +109,7 @@ impl Lab {
     pub fn land(&self, dir: &Path) -> String {
         let r = self.aigit(dir, &["land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
-        self.git(&self.repo(), &["rev-parse", MAIN])
+        self.main_commit()
     }
 
     /// 落地当前这一版但不关闭该工作目录的改动（模拟中途落地、目录接着改的窗口）。
@@ -233,106 +143,57 @@ impl Lab {
                 })
         });
         fs::remove_file(&wip).unwrap();
-        self.git(&self.repo(), &["rev-parse", MAIN])
+        self.main_commit()
     }
 
-    pub fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
-        let until = Instant::now() + Duration::from_secs(30);
-        while !done() {
-            assert!(Instant::now() < until, "timed out waiting for: {what}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+    pub fn wait_until(&self, what: &str, done: impl FnMut() -> bool) {
+        aigit_plugin_kit::testing::wait_until(what, Duration::from_secs(30), done);
     }
 
-    /// 假的 `aigit-agent`：把每次的工作目录和参数记一行到 `<root>/agent.log`。
+    /// 假的 `aigit-agent`：把每次的工作目录、参数和标准输入记一行到 `<root>/agent.log`。
     pub fn install_mock_agent(&self) {
         let log = self.root.join("agent.log");
-        let path = self.root.join("bin").join("aigit-agent");
-        fs::write(
-            &path,
-            format!(
+        self.write_exec(
+            self.bin_dir.join("aigit-agent"),
+            &format!(
                 "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nexit 0\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        let _ = Command::new("chmod").arg("+x").arg(&path).status();
+        );
     }
 
     /// 假的 `aigit-agent`：遇到 `--text` 时失败（模拟单次 tell 失败），遇到 `--clear` 时成功并记日志。
     pub fn install_failing_tell_mock_agent(&self) {
         let log = self.root.join("agent.log");
-        let path = self.root.join("bin").join("aigit-agent");
-        fs::write(
-            &path,
-            format!(
+        self.write_exec(
+            self.bin_dir.join("aigit-agent"),
+            &format!(
                 "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--text\" ]; then exit 1; fi\ndone\nexit 0\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        let _ = Command::new("chmod").arg("+x").arg(&path).status();
+        );
     }
 
     /// 假的 `aigit-agent`：所有调用都失败并记日志（模拟临时故障）。
     pub fn install_always_failing_mock_agent(&self) {
         let log = self.root.join("agent.log");
-        let path = self.root.join("bin").join("aigit-agent");
-        fs::write(
-            &path,
-            format!(
+        self.write_exec(
+            self.bin_dir.join("aigit-agent"),
+            &format!(
                 "#!/bin/sh\nstdin=$(tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin\" >> '{}'\nexit 1\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        let _ = Command::new("chmod").arg("+x").arg(&path).status();
+        );
     }
 
     pub fn crosscheck_with_env(&self, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
-        let mut c = self.cmd(Path::new(CROSSCHECK), dir);
-        c.args(args);
-        for (k, v) in envs {
-            c.env(k, v);
-        }
-        let out = c.output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        assert!(
-            out.status.success(),
-            "aigit-crosscheck {args:?}: {text} {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_str(text.trim()).unwrap_or(Value::Null)
+        let r = self.inner.exec(CROSSCHECK, dir, args, envs, None);
+        assert_eq!(r.code, 0, "aigit-crosscheck {args:?}: {} {}", r.out, r.err);
+        r.json
     }
 
     pub fn agent_log(&self) -> String {
         fs::read_to_string(self.root.join("agent.log")).unwrap_or_default()
-    }
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
-            return;
-        }
-        let data = self.repo().join(".git/aigit");
-        let free =
-            |name: &str| fs::File::open(data.join(name)).map_or(true, |f| f.try_lock().is_ok());
-        let until = Instant::now() + Duration::from_secs(10);
-        let mut quiet = 0;
-        while quiet < 2 && Instant::now() < until {
-            let locks = [
-                "runner.lock",
-                "queue.lock",
-                "branch.lock",
-                "spread.lock",
-                "event.lock",
-            ];
-            let all = locks.iter().all(|name| free(name));
-            quiet = if all { quiet + 1 } else { 0 };
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -348,14 +209,6 @@ pub fn next_second() {
     while now_sec() == start {
         std::thread::sleep(Duration::from_millis(20));
     }
-}
-
-/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`).
-pub fn expensive() -> bool {
-    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        !v.is_empty() && v != "0" && v != "false" && v != "no"
-    })
 }
 
 /// Proptest configuration scaled by test tier (`AIGIT_TEST_LONG=1` / `PROPTEST_CASES`).
