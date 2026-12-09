@@ -492,15 +492,13 @@ fn m22_l07_legacy_format5_rebuilt_and_background_hold_clamped() {
     });
     fs::write(&state_path, serde_json::to_vec(&legacy_f5).unwrap()).unwrap();
 
-    // Edit src/lib.rs then switch to docs/a.md: legacy 1970 lease must NOT block Signal 4.
+    // Edit src/lib.rs then end turn: legacy 1970 lease must NOT block landing.
     scene.edit("a", "s1", "src/lib.rs", "pub fn ok() {}\n");
-    scene.prompt("a", "s1");
-    scene.edit("a", "s1", "docs/a.md", "# doc\n");
-    scene.settle();
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn ok() {}\n"),
-        "M-22: legacy format 5 background(since=1) must not block Signal 4"
+        "M-22: legacy format 5 background(since=1) must not block TurnEnd landing"
     );
     assert_eq!(
         scene.agent_status("a")["recovered"],

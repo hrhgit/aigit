@@ -88,12 +88,14 @@ fn s03_on_event_rejected_missing_from_requests_still_surfaces_land_failed() {
     let st = scene.agent_status("a");
     let held = st["held"].as_array().unwrap();
     assert!(
-        held.iter().any(|w| w["key"] == "land-failed"
+        held.iter().any(|w| w["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("land-failed:"))
             && w["text"]
                 .as_str()
                 .unwrap_or("")
                 .contains("external fmt fail")),
-        "S-03: on-event must create land-failed even when entry was not in requests: {st}"
+        "S-03: on-event must create land-failed:<entry> even when externally enqueued: {st}"
     );
     let answer = scene.stop("a", "s1", None, false);
     assert_eq!(
@@ -126,64 +128,23 @@ fn s07_rejected_landing_then_session_end_still_raises_alarm() {
     assert_eq!(scene.on_main("f.txt").unwrap(), "one\ntwo\nthree\n");
 }
 
-/// S-07 (mid-turn): when a mid-turn landing is rejected, its files are restored
-/// to `batch` so once main advances (lifting `same_rejected`), Signal 4 / Signal 5
-/// can land the change again.
-#[test]
-fn s07_mid_turn_rejection_restores_batch_for_later_signals() {
-    let scene = Scene::new("s07-mid-turn-batch", &["a", "b"]);
-    let flag = scene.root.join("allow-land");
-    scene.pre_land(&format!(
-        "if [ -e '{}' ]; then exit 0; fi\necho 'temporary deny'; exit 1",
-        flag.display()
-    ));
-    scene.config("aigit-agent.idleSteps", "2");
-    scene.session_start("a", "sa");
-    scene.edit("a", "sa", "src/lib.rs", "pub fn x() { 7; }\n");
-    scene.read("a", "sa");
-    scene.read("a", "sa");
-    scene.settle();
-    scene.prompt("a", "sa");
-    assert_eq!(scene.queue().len(), 1);
-
-    // Allow landings and let `b` advance main so `(version, main)` changes.
-    fs::write(&flag, "").unwrap();
-    scene.edit("b", "sb", "g.txt", "b moved main\n");
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    wait_for("b landed", || {
-        scene.on_main("g.txt").as_deref() == Some("b moved main\n")
-    });
-
-    // `a` reads twice (Signal 5 = idleSteps 2) -> restored batch lets it land again.
-    scene.prompt("a", "sa");
-    scene.read("a", "sa");
-    scene.read("a", "sa");
-    scene.settle();
-    assert_eq!(
-        scene.on_main("src/lib.rs").unwrap(),
-        "pub fn x() { 7; }\n",
-        "S-07: restored batch must allow Signal 5 to land after main moved"
-    );
-}
-
-/// L-03: `on-event` receiving `closed` must clear `state.requests` symmetrically
-/// with `record::switch`, leaving no phantom pending landing or `session_ended` alarm.
+/// L-03: `on-event` receiving `closed` clears live landing view and `session_ended` alarm.
 #[test]
 fn l03_closed_event_clears_pending_requests() {
     let scene = Scene::new("l03-closed-requests", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.pre_land("echo '{\"decision\":\"pending\",\"reason\":\"wait\"}'");
-    scene.config("aigit-agent.idleSteps", "1");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 30; }\n");
-    scene.read("a", "s1");
+    let land = scene.aigit(&scene.dir("a"), &["land", "--no-wait"]);
+    assert_eq!(land["ok"], true, "{land}");
     scene.settle();
     assert!(
         !scene.agent_status("a")["landing"]
             .as_array()
             .unwrap()
             .is_empty(),
-        "request must be tracked before close"
+        "active landing must appear in status before close"
     );
 
     scene.session_end("a", "s1");

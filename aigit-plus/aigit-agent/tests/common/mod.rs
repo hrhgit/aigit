@@ -226,6 +226,27 @@ impl Scene {
         self.hook(&payload)
     }
 
+    /// `PreToolUse` for a foreground `Bash` command with an explicit `tool_use_id`.
+    pub fn pre_bash(&self, dir: &str, session: &str, tool_id: &str, command: &str) -> Value {
+        let mut payload = base(&self.dir(dir), session, "PreToolUse");
+        payload["tool_name"] = json!("Bash");
+        payload["tool_use_id"] = json!(tool_id);
+        payload["tool_input"] = json!({"command": command});
+        self.hook(&payload)
+    }
+
+    /// Foreground `Bash` tool with matching `PreToolUse` + `PostToolUse` so check
+    /// verification snapshots the pre-command version as a real host does.
+    pub fn checked_bash(&self, dir: &str, session: &str, command: &str) -> Value {
+        static CALL_SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = format!("chk-{}", CALL_SEQ.fetch_add(1, Ordering::Relaxed));
+        self.pre_bash(dir, session, &id, command);
+        let mut payload = post_tool(&self.dir(dir), session, "Bash", json!({"command": command}));
+        payload["tool_use_id"] = json!(id);
+        payload["tool_response"] = json!({"stdout": "", "stderr": "", "interrupted": false});
+        self.hook(&payload)
+    }
+
     /// Stop. `background`: `None` leaves `background_tasks` out (unknown).
     pub fn stop(&self, dir: &str, session: &str, background: Option<usize>, active: bool) -> Value {
         let mut payload = base(&self.dir(dir), session, "Stop");

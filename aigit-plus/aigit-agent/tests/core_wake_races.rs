@@ -203,25 +203,27 @@ fn recovered_state_reconciles_rejected_queue_entry() {
 
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
-    // Enqueue mid-turn via Signal 4 (new_place, does not wait), then wait for rejection.
-    scene.edit("a", "s1", "docs/note.md", "# note\n");
+    // Enqueue without waiting, then wait for rejection.
+    let _ = scene.aigit(&scene.dir("a"), &["land", "--no-wait"]);
     scene.settle();
 
-    // Simulate power cut corrupting the state file so `state.requests` is lost.
+    // Simulate power cut corrupting the state file so all local state is lost.
     fs::write(scene.state_file("a"), b"{truncated").unwrap();
 
-    // Next TurnStart looks at aigit status and reconciles the rejected queue entry.
+    // Next TurnStart looks at aigit status and settles from the kernel's last_entry.
     scene.prompt("a", "s1");
     let st = scene.agent_status("a");
     assert_eq!(st["recovered"], true, "{st}");
     let held = st["held"].as_array().unwrap();
     assert!(
-        held.iter().any(|h| h["key"] == "land-failed"
+        held.iter().any(|h| h["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("land-failed:"))
             && h["text"]
                 .as_str()
                 .unwrap_or("")
                 .contains("fmt check failed")),
-        "recovered state must surface rejected landing from look.queue: {st}"
+        "recovered state must surface rejected landing from kernel view: {st}"
     );
 }
 

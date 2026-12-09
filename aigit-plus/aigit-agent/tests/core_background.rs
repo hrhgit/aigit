@@ -72,16 +72,20 @@ fn main_stays_out_while_a_background_command_runs() {
 }
 
 #[test]
-fn a_turn_end_that_cannot_tell_or_the_session_end_lets_go() {
+fn a_turn_end_that_cannot_tell_keeps_hold_and_session_end_lets_go() {
     let scene = Scene::new("bg-unsure", &["a"]);
     scene.session_start("a", "sa");
     background(&scene, "a", "sa", "sleep 100");
     assert!(held(&scene, "a"));
+    // Host cannot tell (`background_tasks` omitted): confirmed bg hold stays active.
     assert!(scene.stop("a", "sa", None, false).is_null());
-    wait_for("let go at an unsure end", || !held(&scene, "a"));
+    assert!(held(&scene, "a"), "unsure host must keep confirmed bg hold");
+    // Host confirms no background work: releases hold.
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    wait_for("let go at settled end", || !held(&scene, "a"));
     background(&scene, "a", "sa", "sleep 100");
     assert!(held(&scene, "a"));
-    // A second background command: still one holder.
+    // A second background command: still one holder; SessionEnd lets go.
     background(&scene, "a", "sa", "sleep 200");
     scene.session_end("a", "sa");
     wait_for("let go at the session's end", || !held(&scene, "a"));
@@ -159,7 +163,8 @@ fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
     background(&scene, "a", "sa", "sleep 100");
     assert!(held(&scene, "a"));
 
-    // Host does not report background_tasks: `hold` is alive -> notice emitted, no landing.
+    // Host does not report background_tasks: `hold` is alive -> notice emitted,
+    // no landing, and hold stays active until it expires (2s `backgroundHold`).
     let mut stop_unknown = common::base(&scene.dir("a"), "sa", "Stop");
     stop_unknown["stop_hook_active"] = json!(false);
     let out = scene.hook_raw(&stop_unknown);
@@ -167,14 +172,12 @@ fn unsure_host_uses_hold_liveness_and_hold_timeout_does_not_self_land() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("后台命令还在跑，这一版先不落地"), "{err}");
     assert!(scene.queue().is_empty());
-    wait_for("hold releases after unknown turn end", || {
-        !held(&scene, "a")
-    });
+    assert!(
+        held(&scene, "a"),
+        "unsure host must keep confirmed bg hold intact"
+    );
 
-    // Restart background command and let `backgroundHold` expire on its own:
-    // expiring does NOT land by itself; the next settled turn end lands.
-    background(&scene, "a", "sa", "sleep 100");
-    assert!(held(&scene, "a"));
+    // Expiring after `backgroundHold` does NOT land on its own; next settled turn end lands.
     wait_for("hold expires after limit", || !held(&scene, "a"));
     assert!(scene.queue().is_empty(), "timeout must not land on its own");
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() {}\n");

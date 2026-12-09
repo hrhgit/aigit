@@ -123,40 +123,21 @@ fn s08_replay_agentfix6_post_stop_bg_releases_on_post_tool_use() {
             .status
             .success()
     );
-    let pre_inv = json!({
-        "hookEventName": "PreInvocation",
+    let stop = json!({
+        "hookEventName": "Stop",
         "conversationId": session,
         "rootConversationId": session,
         "cwd": dir_a,
-        "invocationNum": 1
-    });
-    assert!(
-        scene
-            .host_hook("agy", "PreInvocation", &pre_inv)
-            .status
-            .success()
-    );
-    scene.write("a", "docs/guide.md", "# guide\n");
-    let edit2 = json!({
-        "hookEventName": "PostToolUse",
-        "conversationId": session,
-        "rootConversationId": session,
-        "cwd": dir_a,
+        "terminationReason": "NO_TOOL_CALL",
+        "fullyIdle": true,
         "error": "",
-        "result": "ok",
-        "toolCall": {"id": "e2", "name": "write_file", "args": {"Path": dir_a.join("docs/guide.md")}}
+        "continuationActive": false
     });
-    assert!(
-        scene
-            .host_hook("agy", "PostToolUse", &edit2)
-            .status
-            .success()
-    );
-    scene.settle();
+    assert!(scene.host_hook("agy", "Stop", &stop).status.success());
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn after_bg() {}\n"),
-        "S-08(agentfix6): Signal 4 must fire normally once async run_command finished"
+        "S-08(agentfix6): TurnEnd must land normally once async run_command finished"
     );
 }
 

@@ -16,7 +16,7 @@ fn turn_end_not_landed_keeps_the_turn_going_once() {
     assert_eq!(answer["decision"], "block", "{answer}");
     let reason = answer["reason"].as_str().unwrap();
     assert!(reason.starts_with("aigit："), "{reason}");
-    assert!(reason.contains("上一轮的修改没能进主干"), "{reason}");
+    assert!(reason.contains("前面的修改没能进主干"), "{reason}");
     assert!(
         reason.contains("转述的资料") && reason.contains("3 failed"),
         "{reason}"
@@ -68,8 +68,9 @@ fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
     scene.pre_land("echo 'lint: trailing space'; exit 1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 3; }\n");
     let started = Instant::now();
-    // Moving to a new place (Signal 4) lands the prior batch mid-turn without waiting.
-    scene.edit("a", "s1", "docs/note.md", "# note\n");
+    // Clean agent commit lands mid-turn without waiting.
+    scene.git(&scene.dir("a"), &["commit", "-qam", "mid-turn commit"]);
+    scene.bash("a", "s1", "git commit -am 'mid-turn commit'");
     assert!(started.elapsed().as_secs() < 5);
     scene.settle();
     // Not said when the agent only reads, nor when it changes another file.
@@ -221,8 +222,9 @@ fn unknown_settled_turn_end_still_waits_for_earlier_enqueued_landing() {
     scene.pre_land("sleep 0.2; echo 'lint failed'; exit 1");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 77; }\n");
-    // Enqueue mid-turn via Signal 4 (new_place, does not wait).
-    scene.edit("a", "s1", "docs/note.md", "# note\n");
+    // Enqueue mid-turn via clean agent commit (does not wait).
+    scene.git(&scene.dir("a"), &["commit", "-qam", "commit 77"]);
+    scene.bash("a", "s1", "git commit -am 'commit 77'");
     // Stop with `background_tasks` omitted (`settled == None`): must still wait
     // for the in-flight request and hand over the rejection.
     let answer = scene.stop("a", "s1", None, false);

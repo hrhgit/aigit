@@ -85,7 +85,7 @@ fn conflict_with_main_is_handed_over_at_turn_end_counts_and_alarms() {
     // the third is a verified check hitting TurnEnd with unknown settled).
     assert!(scene.stop("b", "sb", Some(0), true).is_null());
     assert!(alarm_kinds(&scene, "b").is_empty());
-    assert!(Scene::said(&scene.bash("b", "sb", "cargo test")).is_empty());
+    assert!(Scene::said(&scene.checked_bash("b", "sb", "cargo test")).is_empty());
     assert!(scene.stop("b", "sb", None, true).is_null());
     let status = scene.agent_status("b");
     assert_eq!(status["blocked"], 3, "{status}");
@@ -205,61 +205,4 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
         .output()
         .unwrap();
     assert!(left.stdout.is_empty());
-}
-
-#[test]
-fn blocked_landing_keeps_batch_so_later_signals_and_conflict_alarm_keep_working() {
-    let scene = conflicted();
-    scene.config("aigit-agent.idleSteps", "2");
-    // Refresh b's view so it observes the conflict with main.
-    scene.prompt("b", "sb");
-    assert_eq!(
-        scene.agent_status("b")["main_conflict"]["paths"],
-        serde_json::json!(["f.txt"])
-    );
-    assert_eq!(
-        scene.state("b")["landing"]["batch"],
-        serde_json::json!(["f.txt"])
-    );
-
-    // First idle landing is blocked by conflict with main; batch must stay intact.
-    scene.read("b", "sb");
-    scene.read("b", "sb");
-    assert_eq!(scene.agent_status("b")["main_conflict"]["count"], 1);
-    assert_eq!(
-        scene.state("b")["landing"]["batch"],
-        serde_json::json!(["f.txt"]),
-        "Landing::Blocked must not clear state.landing.batch"
-    );
-
-    // Subsequent idle signals keep firing because state.landing.batch is still non-empty,
-    // incrementing the conflict counter up to the alarm threshold (3).
-    scene.read("b", "sb");
-    scene.read("b", "sb");
-    assert_eq!(scene.agent_status("b")["main_conflict"]["count"], 2);
-    assert!(alarm_kinds(&scene, "b").is_empty());
-
-    // Moving to a new place (doc -> code) also triggers Signal 4 (`new_place`)
-    // because `state.landing.batch` was kept, reaching the alarm threshold (3).
-    scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 99; }\n");
-    assert_eq!(scene.agent_status("b")["main_conflict"]["count"], 3);
-    assert_eq!(alarm_kinds(&scene, "b"), ["conflict"]);
-    assert_eq!(
-        scene.state("b")["landing"]["batch"],
-        serde_json::json!(["f.txt", "src/lib.rs"])
-    );
-}
-
-#[test]
-fn idle_signal_refreshes_main_conflict_even_without_prior_turn_start() {
-    let scene = conflicted();
-    scene.config("aigit-agent.idleSteps", "2");
-    // No `prompt()` and no `on-event` installed: the 2nd read fetches `look`
-    // lazily right before evaluating Signal 5 (`idle`) and must refresh
-    // `main_conflict` so landing is blocked instead of enqueued.
-    let entries_before = scene.queue().len();
-    scene.read("b", "sb");
-    scene.read("b", "sb");
-    assert_eq!(scene.agent_status("b")["main_conflict"]["count"], 1);
-    assert_eq!(scene.queue().len(), entries_before);
 }

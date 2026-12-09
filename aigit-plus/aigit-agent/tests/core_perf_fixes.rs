@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{Scene, bin_dir, post_tool};
+use common::{Scene, base, bin_dir, post_tool};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -338,12 +338,13 @@ fn m21_hot_path_spawns_zero_git_config_when_unconfigured() {
         "M-21: built-in cargo test must spawn 0 git config, got {gits_ct:?}"
     );
 
-    // 4. Once `aigit-agent.idleSteps = 2` IS configured, it is still honored.
-    scene.config("aigit-agent.idleSteps", "2");
-    scene.read("a", "s1");
+    // 4. Once `aigit-agent.check = "./custom-check"` IS configured, it is still honored.
+    scene.config("aigit-agent.check", "./custom-check");
+    scene.checked_bash("a", "s1", "./custom-check --fast");
+    assert!(scene.stop("a", "s1", None, false).is_null());
     assert!(
         !scene.queue().is_empty(),
-        "M-21: configured aigit-agent.idleSteps=2 must still trigger Signal 5"
+        "M-21: configured aigit-agent.check must still verify and land at TurnEnd"
     );
 }
 
@@ -399,5 +400,98 @@ fn m22_turn_end_uses_queue_wait_and_skips_redundant_entry_queries() {
     assert_eq!(
         entry_queries, 0,
         "M-22: TurnEnd must reuse queue wait entry with 0 extra entry/events queries, got:\n{logged}"
+    );
+}
+
+/// M-24 & L-12:
+/// (1) `PreToolUse(Bash)`, `PostToolBatch`, `PostToolUse(Grep)` do not touch `.seen.json`;
+/// (2) `hosts/agy/hooks.json` `PreToolUse` narrows `matcher` away from `"*"`;
+/// (3) 200 KB `PreToolUse(Write)` whose content contains `"Bash"` short-circuits cleanly.
+#[test]
+fn m24_l12_light_lock_skips_sidecar_and_big_write_literal_short_circuits() {
+    let scene = Scene::new("m24-l12", &["a"]);
+    let dir_a = scene.dir("a");
+    let held = || scene.aigit(&dir_a, &["hold", "--list"])["held"] == true;
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "f.txt", "v1\n");
+
+    let sidecar = scene.state_file("a").with_extension("seen.json");
+    assert!(sidecar.is_file());
+    fs::remove_file(&sidecar).unwrap();
+    fs::create_dir_all(&sidecar).unwrap();
+
+    let mut pre_bash = base(&dir_a, "s1", "PreToolUse");
+    pre_bash["tool_name"] = json!("Bash");
+    pre_bash["tool_use_id"] = json!("t-light");
+    pre_bash["tool_input"] = json!({"command": "ls"});
+    let out = scene.hook_raw(&pre_bash);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).trim().is_empty(),
+        "M-24: PreToolUse(Bash) must not read sidecar: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(held(), "M-24: PreToolUse(Bash) must still hold");
+
+    let batch = base(&dir_a, "s1", "PostToolBatch");
+    let out_batch = scene.hook_raw(&batch);
+    assert!(out_batch.status.success(), "{out_batch:?}");
+    assert!(
+        String::from_utf8_lossy(&out_batch.stderr).trim().is_empty(),
+        "M-24: PostToolBatch must not read sidecar: {}",
+        String::from_utf8_lossy(&out_batch.stderr)
+    );
+    assert!(!held(), "PostToolBatch must drain fg hold");
+
+    let mut grep = post_tool(&dir_a, "s1", "Grep", json!({"pattern": "foo"}));
+    grep["tool_use_id"] = json!("t-grep");
+    let out_grep = scene.hook_raw(&grep);
+    assert!(out_grep.status.success(), "{out_grep:?}");
+    assert!(
+        String::from_utf8_lossy(&out_grep.stderr).trim().is_empty(),
+        "M-24: PostToolUse(Grep) must not read sidecar: {}",
+        String::from_utf8_lossy(&out_grep.stderr)
+    );
+    fs::remove_dir_all(&sidecar).unwrap();
+
+    let hooks_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("hosts/agy/hooks.json");
+    let hooks_json: Value =
+        serde_json::from_str(&fs::read_to_string(&hooks_path).unwrap()).unwrap();
+    let matcher = hooks_json["aigit"]["PreToolUse"][0]["matcher"]
+        .as_str()
+        .unwrap();
+    assert_ne!(
+        matcher, "*",
+        "L-12: agy PreToolUse matcher must be narrowed"
+    );
+    for tool in [
+        "run_command",
+        "schedule",
+        "invoke_subagent",
+        "run_workflow",
+        "swarm",
+        "multi_edit_file",
+        "multi_replace_file_content",
+    ] {
+        assert!(
+            matcher.split('|').any(|m| m == tool),
+            "L-12: agy PreToolUse matcher missing {tool}: {matcher}"
+        );
+    }
+
+    let big_content = format!(
+        "{} \"Bash\" \"run_in_background\": true {}",
+        "x".repeat(100_000),
+        "y".repeat(100_000)
+    );
+    let mut big_write = base(&dir_a, "s1", "PreToolUse");
+    big_write["tool_name"] = json!("Write");
+    big_write["tool_use_id"] = json!("t-big");
+    big_write["tool_input"] = json!({"file_path": dir_a.join("f.txt"), "content": big_content});
+    let out_big = scene.hook_raw(&big_write);
+    assert!(out_big.status.success(), "{out_big:?}");
+    assert!(
+        !held(),
+        "L-12: big Write with literal Bash in content must not acquire hold"
     );
 }

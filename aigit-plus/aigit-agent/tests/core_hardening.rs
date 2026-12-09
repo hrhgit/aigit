@@ -161,7 +161,6 @@ fn first_shell_edit_on_new_change_preserves_step_files() {
         "note hung on g.txt must be delivered on first shell edit: {said:?}"
     );
     let st = scene.state("a");
-    assert_eq!(st["landing"]["batch"], json!(["g.txt"]), "{st}");
     assert!(
         st["session"].get("writers").is_none(),
         "writers must live in <key>.seen.json sidecar, not inline in <key>.json: {st}"
@@ -192,16 +191,13 @@ fn first_shell_edit_on_new_change_preserves_step_files() {
         "writer attribution for g.txt must survive sidecar storage: {held}"
     );
 
-    // Moving to a new place afterwards (Doc `g.txt` -> Code `src/new_mod.rs`) must trigger
-    // Signal 4 and land the shell edit without landing `src/new_mod.rs`.
+    // Settled turn end lands the first shell edit cleanly.
     let first_version = scene.version("a");
-    scene.edit("a", "s1", "src/new_mod.rs", "pub fn f() {}\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
     let queue = scene.queue();
-    assert!(!queue.is_empty(), "Signal 4 must land the first shell edit");
+    assert_eq!(queue.len(), 1);
     assert_eq!(queue[0]["version"], first_version);
-    scene.settle();
     assert_eq!(scene.on_main("g.txt").unwrap(), "changed by shell\n");
-    assert!(scene.on_main("src/new_mod.rs").is_none());
 }
 
 #[test]

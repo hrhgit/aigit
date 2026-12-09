@@ -273,6 +273,8 @@ fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() 
         })],
     );
     assert_eq!(scene.agent_status("a")["held"].as_array().unwrap().len(), 1);
+    let cancel = scene.aigit(&scene.repo, &["queue", "cancel", &entry_id.to_string()]);
+    assert_eq!(cancel["ok"], true, "{cancel}");
     feed_events(
         &scene,
         &[json!({

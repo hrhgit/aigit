@@ -66,12 +66,12 @@
 | `SessionStart` | `SessionStart` | 覆盖 `startup`、`resume`、`clear`、`compact`、`fork` |
 | `SessionEnd` | `SessionEnd` | 只观察会话退出，不支持回复 |
 | `TurnStart` | `UserPromptSubmit` | 用户提问及宿主自动开启的回合 |
-| `BeforeModel` | `PostToolBatch` | 仅用于按 agent 递增 `model_step` 分隔并行工具批次（S-08，0 子进程/0 fsync，中位 2–3 ms），`can_reply` 除 `Nothing` 外全 `false` |
+| `BeforeModel` | `PostToolBatch` | 回收权限被拒漏掉 `AfterTool` 的试探/前台占位并直接从 `.git` 刷新当前 HEAD（0 子进程/0 fsync，中位 1–2 ms），`can_reply` 除 `Nothing` 外全 `false` |
 | `BeforeTool` | `PreToolUse` | 核心不说话、不拦；后台启动占后台 `hold`，前台 `Bash`/`PowerShell` 占前台 `hold`，其余普通工具短路返回；适配器能带回 `additionalContext` |
 | `AfterTool` | `PostToolUse` 与 `PostToolUseFailure` | 成功与失败都能通知核心记版本、判验证成败、送上下文；`render` 依据 `event.hook_name` 回填对应的 `hookEventName` |
 | `TurnEnd` | `Stop`、`SubagentStop` 与 `StopFailure` | `Stop` 与 `SubagentStop` 可续行；`StopFailure` 只观测，不可续行 |
 
-接入 `PostToolBatch` 的权衡：与 `UserPromptSubmit` 配合，保证并行多文件编辑在同一批内不误触发信号 4、下一批再换地方时仍正常触发；每批多一次约 2–3 ms、零子进程的轻量 hook，`claude plugin validate --strict` 与 wave4 真实会话日志（`upformal3-hooks.jsonl` 71 条）均已验证。
+接入 `PostToolBatch` 的权衡：与 `UserPromptSubmit` 配合，每批工具结束后立刻回收权限被拒残留的前台/试探占位并同步当前 HEAD，每批仅多一次约 1–2 ms、零子进程的轻量 hook，`claude plugin validate --strict` 已验证。
 
 ### `can_reply` 与 `render` 能力表
 

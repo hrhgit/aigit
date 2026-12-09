@@ -18,51 +18,10 @@ use std::net::TcpListener;
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// S-09: while a background command is running (`hold` active), neither Signal 4
-/// (`new_place`) nor Signal 5 (`idle`) may land work-in-progress mid-turn.
-#[test]
-fn s09_signals_4_and_5_do_not_land_while_background_work_runs() {
-    let scene = Scene::new("s09-bg-signals", &["a"]);
-    scene.config("aigit-agent.idleSteps", "2");
-    scene.session_start("a", "sa");
-    scene.edit("a", "sa", "src/lib.rs", "pub fn wip() {}\n");
-
-    let mut bg = post_tool(
-        &scene.dir("a"),
-        "sa",
-        "Bash",
-        json!({"command": "cargo test", "run_in_background": true}),
-    );
-    bg["tool_response"] = json!({"backgroundTaskId": "bg1"});
-    scene.hook(&bg);
-
-    // 3 read steps (> idleSteps=2): Signal 5 must NOT fire while background runs.
-    scene.read("a", "sa");
-    scene.read("a", "sa");
-    scene.read("a", "sa");
-    assert!(
-        scene.queue().is_empty(),
-        "S-09: Signal 5 must not land while background runs: {:?}",
-        scene.queue()
-    );
-
-    // Editing docs (new place): Signal 4 must NOT fire while background runs.
-    scene.edit("a", "sa", "docs/notes.md", "# wip\n");
-    assert!(
-        scene.queue().is_empty(),
-        "S-09: Signal 4 must not land while background runs: {:?}",
-        scene.queue()
-    );
-
-    // Settled Stop after background finishes lands normally.
-    assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn wip() {}\n");
-}
-
 /// S-10: a failed write tool (`PostToolUseFailure`, disk unchanged) must NOT
-/// trigger Signal 4 or pollute `batch`/`writers`/`seen`.
+/// pollute `writers`/`seen`/`last_files` or trigger landing.
 #[test]
-fn s10_failed_write_tool_does_not_trigger_signal_4_or_pollute_state() {
+fn s10_failed_write_tool_does_not_pollute_state() {
     let scene = Scene::new("s10-failed-write", &["a"]);
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 10; }\n");
@@ -213,13 +172,20 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     );
 }
 
-/// M-04: on a host where `Stop` has `host_bg == None` (Codex), a pending todo
-/// is NOT swallowed when a prior background tool ran (we release hold and hand
-/// over todos), and a denied `PreToolUse(run_in_background)` clears on the next tool.
+/// M-04: on a host where `Stop` has `host_bg == None` (Codex), a confirmed
+/// background hold stays alive and defers handover/landing (while once cleared,
+/// `host_bg == None` hands over todos normally), and a denied
+/// `PreToolUse(run_in_background)` clears on `PostToolBatch`.
 #[test]
-fn m04_unknown_host_bg_hands_over_todos_and_denied_pretool_clears_provisional() {
+fn m04_unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_provisional() {
     let scene = Scene::new("m04-codex-bg", &["a"]);
     let dir = scene.dir("a");
+    let bg_held = || {
+        let out = scene.aigit(&dir, &["hold", "--list"]);
+        out["holds"]
+            .as_array()
+            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent-bg"))
+    };
 
     let mut bg = post_tool(
         &dir,
@@ -240,11 +206,26 @@ fn m04_unknown_host_bg_hands_over_todos_and_denied_pretool_clears_provisional() 
     });
     let out = scene.host_hook("codex", "Stop", &codex_stop);
     assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        bg_held(),
+        "Codex Stop(host_bg=None) must keep confirmed bg hold intact"
+    );
+    // Once host explicitly reports no background work, hold releases and todo hands over.
+    let codex_clear = json!({
+        "hook_event_name": "Stop",
+        "session_id": "sc",
+        "cwd": dir,
+        "stop_hook_active": false,
+        "background_tasks": []
+    });
+    let out_clear = scene.host_hook("codex", "Stop", &codex_clear);
+    assert!(out_clear.status.success(), "{out_clear:?}");
+    assert!(!bg_held());
+    let stdout = String::from_utf8_lossy(&out_clear.stdout);
     assert!(
         stdout.contains("fix me"),
-        "M-04: Codex Stop with host_bg=None must hand over todo: stdout={stdout} stderr={}",
-        String::from_utf8_lossy(&out.stderr)
+        "Stop with cleared bg must hand over todo: stdout={stdout} stderr={}",
+        String::from_utf8_lossy(&out_clear.stderr)
     );
 
     // Denied PreToolUse(run_in_background: true): parallel Read keeps provisional
@@ -255,12 +236,6 @@ fn m04_unknown_host_bg_hands_over_todos_and_denied_pretool_clears_provisional() 
     pre_bg["tool_input"] = json!({"command": "sleep 100", "run_in_background": true});
     scene.hook(&pre_bg);
     scene.read("a", "sc");
-    let bg_held = || {
-        let out = scene.aigit(&dir, &["hold", "--list"]);
-        out["holds"]
-            .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent-bg"))
-    };
     assert!(
         bg_held(),
         "S-03: parallel Read must not drop in-flight provisional bg hold"
