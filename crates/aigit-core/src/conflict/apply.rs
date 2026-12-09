@@ -27,17 +27,16 @@ pub(super) struct Computed {
 }
 
 type ExistingRow = (String, String, String, String, String);
+type Open = HashMap<String, String>;
 
+/// Writes what was worked out outside the write lock: new and changed
+/// conflicts, then clears those that were checked again and are gone.
 pub(super) fn apply_computed(
     db: &Connection,
     scopes: &[String],
     computed: &Computed,
 ) -> Result<()> {
-    let scope_set: Option<HashSet<&str>> =
-        (!scopes.is_empty()).then(|| scopes.iter().map(String::as_str).collect());
-    let in_scope = |id: &str| scope_set.as_ref().is_none_or(|s| s.contains(id));
-
-    let current_open: HashMap<String, String> = latest_open(db)?
+    let current_open: Open = latest_open(db)?
         .into_iter()
         .map(|l| (l.change, l.version))
         .collect();
@@ -54,6 +53,18 @@ pub(super) fn apply_computed(
             [],
         )?
     };
+    write_active(db, computed, &current_open, &existing)?;
+    clear_gone(db, scopes, computed, &current_open, &existing)
+}
+
+/// Inserts or updates the conflicts found, skipping rows that did not change
+/// and those worked out from a version replaced since.
+fn write_active(
+    db: &Connection,
+    computed: &Computed,
+    current_open: &Open,
+    existing: &[ExistingRow],
+) -> Result<()> {
     let existing_map: HashMap<(&str, &str), (&str, &str, &str)> = existing
         .iter()
         .map(|(a, b, av, bv, p)| {
@@ -63,8 +74,6 @@ pub(super) fn apply_computed(
             )
         })
         .collect();
-
-    // 1. Insert or update active conflicts (skipping unchanged rows).
     for f in computed.active.values() {
         if current_open.get(&f.a).map(String::as_str) != Some(f.a_version.as_str())
             || (!f.b.is_empty()
@@ -109,15 +118,27 @@ pub(super) fn apply_computed(
             }
         }
     }
+    Ok(())
+}
 
-    // 2. Delete conflicts that were evaluated in scope and no longer exist, or
-    //    that involve a change no longer open (replaces trailing full-table `purge`).
+/// Deletes conflicts that were checked again in scope and no longer hold,
+/// and those of a change no longer open.
+fn clear_gone(
+    db: &Connection,
+    scopes: &[String],
+    computed: &Computed,
+    current_open: &Open,
+    existing: &[ExistingRow],
+) -> Result<()> {
+    let scope_set: Option<HashSet<&str>> =
+        (!scopes.is_empty()).then(|| scopes.iter().map(String::as_str).collect());
+    let in_scope = |id: &str| scope_set.as_ref().is_none_or(|s| s.contains(id));
     let still = |map: &HashMap<String, String>, id: &str| -> bool {
         current_open
             .get(id)
             .is_some_and(|cur| map.get(id) == Some(cur))
     };
-    for (a, b, _, _, _) in &existing {
+    for (a, b, _, _, _) in existing {
         let closed =
             !current_open.contains_key(a) || (!b.is_empty() && !current_open.contains_key(b));
         if closed {

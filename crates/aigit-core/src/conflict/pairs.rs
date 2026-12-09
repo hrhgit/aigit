@@ -5,7 +5,7 @@ use super::apply::{Computed, Found};
 use super::filter::{Footprint, candidate_pairs};
 use super::shape::{Context, Onto, Shape};
 use crate::error::Result;
-use crate::git::MergeAsk;
+use crate::git::{Merge, MergeAsk};
 use std::collections::HashSet;
 
 /// One candidate pair and what it is merged against.
@@ -65,7 +65,7 @@ pub(super) fn eval_pairs(
     if candidates.is_empty() {
         return Ok(());
     }
-    let mut pairs: Vec<Pair> = candidates
+    let pairs: Vec<Pair> = candidates
         .into_iter()
         .map(|(x, y)| Pair {
             x,
@@ -76,39 +76,7 @@ pub(super) fn eval_pairs(
         })
         .collect();
 
-    // Round 1: the merged trees on main of those that need them.
-    let need: Vec<usize> = pairs
-        .iter()
-        .filter(|p| !p.project)
-        .flat_map(|p| [p.x, p.y])
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-    cx.settle(shapes, &need, true, &mut out.batch)?;
-    for p in &mut pairs {
-        if p.project {
-            p.x_lands = Some(projected(cx, &shapes[p.x]));
-            p.y_lands = Some(projected(cx, &shapes[p.y]));
-        } else {
-            p.x_lands = cx.onto_tree(&shapes[p.x]);
-            p.y_lands = cx.onto_tree(&shapes[p.y]);
-        }
-    }
-    let failed = |s: &Shape| matches!(s.onto, Onto::Failed);
-    let ids = |p: &Pair, shapes: &[Shape]| {
-        (
-            shapes[p.x].latest.change.clone(),
-            shapes[p.y].latest.change.clone(),
-        )
-    };
-    let mut ready = vec![];
-    for p in pairs {
-        if p.x_lands.is_some() && p.y_lands.is_some() {
-            ready.push(p);
-        } else if failed(&shapes[p.x]) || failed(&shapes[p.y]) {
-            out.skipped_pairs.insert(ids(&p, shapes));
-        }
-    }
+    let ready = land_all(cx, shapes, pairs, out)?;
 
     // Round 2: does `y` still go onto main after `x` lands?
     let ask = |s: &Shape, lands: &(String, String)| MergeAsk {
@@ -142,6 +110,66 @@ pub(super) fn eval_pairs(
     let second = cx.store.merge_batched(&second, &mut out.batch);
     cx.store.write(|db| out.batch.flush(db))?;
 
+    record(shapes, &ready, &first, &second_of, &second, out);
+    Ok(())
+}
+
+fn ids(p: &Pair, shapes: &[Shape]) -> (String, String) {
+    (
+        shapes[p.x].latest.change.clone(),
+        shapes[p.y].latest.change.clone(),
+    )
+}
+
+/// Round 1: what each of a pair lands as. Merges onto main the changes
+/// that need it, all at once. Pairs one of which cannot be merged onto main
+/// keep what was known; pairs one of which conflicts with main are left out.
+fn land_all(
+    cx: &mut Context<'_>,
+    shapes: &mut [Shape],
+    mut pairs: Vec<Pair>,
+    out: &mut Computed,
+) -> Result<Vec<Pair>> {
+    let need: Vec<usize> = pairs
+        .iter()
+        .filter(|p| !p.project)
+        .flat_map(|p| [p.x, p.y])
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    cx.settle(shapes, &need, true, &mut out.batch)?;
+    for p in &mut pairs {
+        if p.project {
+            p.x_lands = Some(projected(cx, &shapes[p.x]));
+            p.y_lands = Some(projected(cx, &shapes[p.y]));
+        } else {
+            p.x_lands = cx.onto_tree(&shapes[p.x]);
+            p.y_lands = cx.onto_tree(&shapes[p.y]);
+        }
+    }
+    let failed = |s: &Shape| matches!(s.onto, Onto::Failed);
+    let mut ready = vec![];
+    for p in pairs {
+        if p.x_lands.is_some() && p.y_lands.is_some() {
+            ready.push(p);
+        } else if failed(&shapes[p.x]) || failed(&shapes[p.y]) {
+            out.skipped_pairs.insert(ids(&p, shapes));
+        }
+    }
+
+    Ok(ready)
+}
+
+/// What the rounds found, into `out`: a conflict either way, or none; no
+/// answer from git keeps what was known.
+fn record(
+    shapes: &[Shape],
+    ready: &[Pair],
+    first: &[Result<Merge>],
+    second_of: &[Option<usize>],
+    second: &[Result<Merge>],
+    out: &mut Computed,
+) {
     for (k, p) in ready.iter().enumerate() {
         let found = match (&first[k], second_of[k].map(|j| &second[j])) {
             (Err(_), _) | (Ok(_), Some(Err(_))) => None,
@@ -168,5 +196,4 @@ pub(super) fn eval_pairs(
             }
         }
     }
-    Ok(())
 }
