@@ -2,13 +2,13 @@
 
 照插件现在的做法（`aigit-plus/aigit-upstream`）和 `docs/plus/upstream/gaps.md` 建模，模型怎么记的写在 `Model.lean` 开头，类型在 `Types.lean`。模型里有服务器上的中心（主干、队列表、内核 7 天的回答记录 `requests`、git 退回丢掉的提交 `rewound_tips`、每台机器的会话代数、路上的写请求、每台机器的信箱、取走的信 `mail_take`、跑完的和报成中断的信）、任意多台机器（本机中心：主干、排队记录、下一个记录号；`aigit-upstream` 的 `state.db`：每条本机请求一行、`superseded` 表、取了、跑完、记成中断的信；拉回来的和见过的服务器主干；内存里开始了还没跑、跑了还没记下的信）。
 
-来往都是机器发起的一问一答（插件的 `link.call`；服务器推下来的只是提醒，不建）：服务器那边一步做完，回答可能丢。请求丢了就是这一步没走；回答丢了就是本机那一半不做（`sendEnq … false`、`pushMain … false`、`cancelSrv … false`）。旧连接上的写请求可以晚到（`sendLate`）：服务器先查会话（`check_session`，`checkFly`），再交给 `aigit request` 子进程写（`commitFly`），中间可以插任意多步。每次 `hello`（同步开头、取消前）都让这台机器的会话代数加一。每一问都能重复任意次、和别的动作任意交错，本机服务在任意两步之间都可能被杀（`crash`）。每个动作都是全函数，对手任选动作序列。`Cfg` 打开设计允许出的错（`localLand`、`forge`、`dbLoss`），放回修之前的做法（`oldAsk`、`oldSeen`、`noBase`、`noTips`、`noSettle`、`noSession`、`noGrace`），或者打开建议的修法（`settleCheck`、`newById`），`Counter.lean`、`CounterCancel.lean` 拿它跑出修掉的和没修的问题。
+来往都是机器发起的一问一答（插件的 `link.call`；服务器推下来的只是提醒，不建）：服务器那边一步做完，回答可能丢。请求丢了就是这一步没走；回答丢了就是本机那一半不做（`sendEnq … false`、`pushMain … false`、`cancelSrv … false`）。旧连接上的写请求可以晚到（`sendLate`）：服务器先查会话（`check_session`，`checkFly`），再交给 `aigit request` 子进程写（`commitFly`），中间可以插任意多步。每次 `hello`（同步开头、取消前）都让这台机器的会话代数加一。每一问都能重复任意次、和别的动作任意交错，本机服务在任意两步之间都可能被杀（`crash`）。每个动作都是全函数，对手任选动作序列。`Cfg` 打开设计允许出的错（`localLand`、`forge`、`dbLoss`）或放回修之前的做法（`oldAsk`、`oldSeen`、`noBase`、`noTips`、`noSettle`、`noSession`、`noGrace`、`oldMergedCancel`、`oldRebuildNew`，以及把 `settleCheck`/`newById` 关回 `false`），`Counter.lean`、`CounterCancel.lean` 拿它跑出修掉的和仍留给内核的问题。
 
 ## 这一轮新建的
 
 | 新建的 | 照的实现 | 模型里 |
 |---|---|---|
-| 取消 | `land.rs` `pre_land_cancel`、`confirm_cancel_on_link`；`up/requests/settle.rs` `cancel_request_on_server`、`try_cancel_server_entry`、`process_cancel_pending`、`forward_cancels`、`cancel_superseded`（`SUPERSEDED_KEEP_SECS = 600`）；内核只取消没开始的条目 | `askCancel`、`cancelSrv`、`fwdCancel`、`cancelSup`、`cancelOn`、`lateSt`、`graceOver`；`DSt.cancelPending`；晚了记进 `late`（`cancel_refused` / `cancel_late`） |
+| 取消 | `land.rs` `pre_land_cancel`、`confirm_cancel_on_link`；`up/requests/cancel_rpc.rs` `find_and_cancel_on_server`、`up/requests/cancel.rs` `process_cancel_pending`、`forward_cancels`、`cancel_superseded`（`SUPERSEDED_KEEP_SECS = 600`）；内核只取消没开始的条目 | `askCancel`、`cancelSrv`、`fwdCancel`、`cancelSup`、`cancelOn`、`lateSt`、`graceOver`；`DSt.cancelPending`；合单或晚了记进 `late`（`cancel_refused` / `cancel_late`） |
 | 原位换版本 | 内核 `commit_enqueue`：没开始的排队/等待条目原位换成新版、新请求号 | `replace`：旧的本机条目取消，新版是 `next` 上的新条目 |
 | `recover_waiting` | 整行丢了按本机还在排的条目重建成 `sending` | `recover`（上一轮就有）；重建时读本机中心别的字段仍不建 |
 | `noop`、`landing` | 内核 `noop` 结束、开始落地后不能取消 | `Act.noop`、`Act.start`，`SSt.noop`、`SSt.landing`，`inLine` |
@@ -60,9 +60,9 @@
 | `rewind_undone_by_old_seen` / `rewind_kept_by_seen`，`git_reset_undone_by_old_seen` / `git_reset_kept_by_seen` | 第 14 条（S4） |
 | `s7_stuck_without_settle` / `s7_ends_and_retries`、`s7_rewound_ends` | 落了又撤回时不收尾就一直 `waiting`；现在收尾成不放行（S7） |
 | `db_loss_old_queued_twice` / `db_loss_recognized` | 第 15 条（过了 7 天才会发生） |
-| `db_loss_queued_twice_overtaken`、`db_deleted_queued_twice_overtaken` / `db_deleted_overtaken_in_7_days`、`db_deleted_overtaken_by_id` | 第 16 条，upstream3 之后还在：删掉 `state.db` 后内核重问、行重建成 `new`；7 天内回答记录认下；按建议修了也认下 |
-| `lost_answer_merged_requeued` / `lost_answer_merged_in_7_days` | 第 17 条：过了 7 天再排一次；7 天内回答记录给回别人那条，行拿到它的退回 |
-| `rewound_revert_told_reverted` / `rewound_revert_kept_by_check` | 第 18 条：怀疑证实 |
+| `db_loss_queued_twice_overtaken`、`db_deleted_queued_twice_overtaken` / `db_deleted_overtaken_in_7_days`、`db_deleted_overtaken_by_id` | 第 16 条（upstream4 已修，`newById` 默认 `true`）：`new` 行也按精确 `request_id` 翻服务器整个队列 |
+| `lost_answer_merged_requeued` / `lost_answer_merged_in_7_days` | 第 17 条（内核 wdfixk 待修）：过了 7 天再排一次；7 天内回答记录给回别人那条，行拿到它的退回 |
+| `rewound_revert_told_reverted` / `rewound_revert_kept_by_check` | 第 18 条（upstream4 已修，`settleCheck` 默认 `true`）：判撤回前先核对 `UPSTREAM_MAIN` 上该版是否仍落着 |
 | `local_landing_refused`、`forged_landing_counts`、`mail_aborted_not_run`、`mail_aborted_ran`、`mail_db_lost_not_rerun` | M6、M7 |
 
 `CounterCancel.lean`：
@@ -72,8 +72,8 @@
 | `cancel_late_told` | 取消到服务器前已落地：服务器说晚了，行回到 `settling`，报 `cancel_late` |
 | `stale_write_refused` / `stale_write_lands_without_session` | 送出后服务重启、人取消：取消的 `hello` 让旧连接的写被拒；没有会话（`noSession`）就在取消之后进队、落地，谁也不知道 |
 | `late_write_lands_without_grace` / `late_write_caught_by_grace` | 过了会话检查、取消之后才写进去的：没有宽限期就落地没人知道；有宽限期 `superseded` 留着，下一次取消掉或报 `cancel_late` |
-| `merged_cancel_lands` | 第 19 条 |
-| `db_loss_new_cancel_lands` | 第 20 条 |
+| `merged_cancel_lands` / `merged_cancel_refused` | 第 19 条（upstream4 已修，`oldMergedCancel` 默认 `false`）：取消合单条目返回拒绝/记 `late`，不再谎报取消 |
+| `db_loss_new_cancel_lands` / `db_loss_rebuild_sending_cancels` | 第 20 条（upstream4 已修，`oldRebuildNew` 默认 `false`）：删库后 `attempt > 1` 重建为 `sending`，取消必查服务器 |
 
 ## 前提
 
