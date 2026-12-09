@@ -385,3 +385,26 @@ fn who_text_follows_the_three_part_name() {
     assert_eq!(who_text(&who, "x"), "alice@laptop");
     assert_eq!(who_text(&Value::Null, "aigit"), "aigit");
 }
+
+#[test]
+fn note_tests_uses_latest_tests_paragraph_and_ignores_body_lines() {
+    let mut raw = raw();
+    raw.landings = Some(Ok(json!([
+        {
+            "commit": "m3", "time": 10, "author": "x", "subject": "retested",
+            "change": A, "version": "v3",
+            "note": "tests: fail\n- all：失败\n\nlint: ok\n\ntests: pass (all)\n\nreview: ok\ntests: fail in prose"
+        },
+        {
+            "commit": "m2", "time": 9, "author": "x", "subject": "other source mentions tests",
+            "change": B, "version": "v2",
+            "note": "review: ok\ntests: pass in body"
+        },
+    ])));
+    let v = build(&raw, 1000);
+    let landings = v["main"]["landings"].as_array().unwrap();
+    assert_eq!(landings[0]["tests"], json!("pass"));
+    assert_eq!(landings[1]["tests"], Value::Null);
+    assert_eq!(v["main"]["tests"]["source"], "note");
+    assert_eq!(v["main"]["tests"]["state"], "pass");
+}

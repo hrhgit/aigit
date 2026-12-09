@@ -11,7 +11,6 @@ pub mod fetch;
 pub mod guard;
 pub mod http;
 pub mod hub;
-pub mod platform;
 mod routes;
 pub mod server;
 pub mod view;

@@ -146,7 +146,7 @@ pub(crate) fn fail(e: &Error, out: Option<&Path>) -> i32 {
     if let Err(write_err) = emit(&value, out) {
         eprintln!("aigit-readfs：{}", write_err.message);
     }
-    if e.is_mount_failure() {
+    if aigit_readfs::is_mount_failure(e) {
         EXIT_MOUNT
     } else {
         EXIT_OTHER

@@ -6,9 +6,10 @@
 //! 连接活着。
 
 use crate::mail::MailBox;
-use crate::run::{RequestStream, Runner, StreamBreak};
+use crate::run::Runner;
 use crate::server_state::ServerState;
 use crate::{PROTOCOL, Result};
+use aigit_plugin_kit::center::{Stream, StreamBreak};
 use aigit_plugin_kit::git::{Git, MAIN_REF};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -61,7 +62,7 @@ pub struct Server {
     pub run: Runner,
     pub git: Git,
     /// 复用同一条 `aigit request --stream` 子进程；流断了自动重开。
-    stream: Mutex<Option<RequestStream>>,
+    stream: Mutex<Option<Stream>>,
 }
 
 fn can_retry_after_send(req: &Value) -> bool {
@@ -119,7 +120,7 @@ impl Server {
         let mut guard = self.stream.lock().unwrap_or_else(|e| e.into_inner());
         for attempt in 0..2 {
             if guard.is_none() {
-                match RequestStream::open(&self.run) {
+                match Stream::open_command(self.run.aigit_command(&["request", "--stream"])) {
                     Ok(s) => *guard = Some(s),
                     Err(e) => return e.to_json(),
                 }
@@ -150,7 +151,7 @@ impl Server {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(RequestStream::pid)
+            .map(Stream::pid)
     }
 
     pub fn mailbox(&self) -> Result<MailBox> {

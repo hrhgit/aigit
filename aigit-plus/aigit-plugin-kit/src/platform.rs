@@ -16,6 +16,11 @@ pub fn git_program() -> &'static Path {
     GIT.get_or_init(imp::git_program)
 }
 
+/// 要跑的 POSIX shell（Unix 上为 `sh`，Windows 上优先找 PATH 或 Git for Windows 自带的 `sh.exe`）。
+pub fn shell_program() -> PathBuf {
+    imp::shell_program()
+}
+
 /// PATH 上叫 `name` 的文件。
 pub fn on_path(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -122,6 +127,10 @@ mod imp {
         "git".into()
     }
 
+    pub fn shell_program() -> PathBuf {
+        "sh".into()
+    }
+
     pub fn detach(cmd: &mut Command) {
         cmd.process_group(0);
     }
@@ -207,6 +216,23 @@ mod imp {
         "git".into()
     }
 
+    /// Git for Windows 带的 `sh.exe`。
+    pub fn shell_program() -> PathBuf {
+        if let Some(sh) = on_path("sh.exe") {
+            return sh;
+        }
+        let git = on_path("git.exe");
+        for root in git.iter().flat_map(|g| g.ancestors().skip(2).take(2)) {
+            for dir in ["bin", "usr\\bin"] {
+                let sh = root.join(dir).join("sh.exe");
+                if sh.is_file() {
+                    return sh;
+                }
+            }
+        }
+        "sh".into()
+    }
+
     /// 不让后台进程继承我们的标准输入输出：不然等我们输出的人要一直等到它退出。
     pub fn detach(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
@@ -262,7 +288,7 @@ mod imp {
 mod tests {
     use super::{
         LOG_MAX, create_private_file, detach, git_program, is_process_alive, is_sharing_violation,
-        kill_pid, spawn_detached, terminate_pid,
+        kill_pid, shell_program, spawn_detached, terminate_pid,
     };
     use std::ffi::OsStr;
     use std::time::{Duration, Instant};
@@ -294,6 +320,13 @@ mod tests {
         detach(&mut cmd);
         let out = cmd.output().unwrap();
         assert!(out.status.success());
+
+        let sh_out = std::process::Command::new(shell_program())
+            .args(["-c", "printf ok"])
+            .output()
+            .unwrap();
+        assert!(sh_out.status.success());
+        assert_eq!(sh_out.stdout, b"ok");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

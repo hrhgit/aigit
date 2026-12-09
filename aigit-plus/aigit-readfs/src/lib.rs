@@ -43,50 +43,16 @@ use record::Recorder;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// 出错时给人和程序看的东西：一个错误码和一句话。
+/// 出错时给人和程序看的东西：沿用 `aigit_plugin_kit::Error`（错误码与一句话）。
 ///
-/// 错误码：`unsupported`（这个系统不支持，或者这台机器没有 FUSE）、`mount`（挂不上）、
+/// 常见错误码：`unsupported`（这个系统不支持，或者这台机器没有 FUSE）、`mount`（挂不上）、
 /// `unmount`（卸不掉）、`busy`（同一个目录挂了太多次，或者写时复制的同一层已经挂着了）、`io`。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Error {
-    pub code: &'static str,
-    pub message: String,
+pub use aigit_plugin_kit::{Error, Result, err};
+
+/// 是不是“挂不上”：这个系统、这台机器用不了，或者挂的那一步失败了。
+pub fn is_mount_failure(err: &Error) -> bool {
+    matches!(err.code, "unsupported" | "mount" | "busy")
 }
-
-pub type Result<T> = std::result::Result<T, Error>;
-
-impl Error {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    /// 是不是“挂不上”：这个系统、这台机器用不了，或者挂的那一步失败了。
-    pub fn is_mount_failure(&self) -> bool {
-        matches!(self.code, "unsupported" | "mount" | "busy")
-    }
-
-    /// 按插件统一格式序列化错误 JSON。
-    pub fn to_json(&self) -> serde_json::Value {
-        aigit_plugin_kit::Error::new(self.code, self.message.clone()).to_json()
-    }
-}
-
-impl From<aigit_plugin_kit::Error> for Error {
-    fn from(e: aigit_plugin_kit::Error) -> Self {
-        Self::new(e.code, e.message)
-    }
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for Error {}
 
 /// 这台机器能不能挂：不能时说明为什么。不真的挂。
 pub fn check() -> Result<()> {

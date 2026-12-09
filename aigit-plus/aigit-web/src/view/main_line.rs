@@ -56,14 +56,9 @@ fn note_tests(note: &Value) -> Value {
     let Some(text) = note.as_str() else {
         return Value::Null;
     };
-    let line = text
-        .lines()
-        .rev()
-        .find(|l| l.trim_start().starts_with("tests:"));
-    match line.map(|l| l.trim_start()["tests:".len()..].trim()) {
-        Some(r) if r.starts_with("pass") => json!("pass"),
-        Some(r) if r.starts_with("fail") => json!("fail"),
-        _ => Value::Null,
+    match aigit_plugin_kit::notes::parse_tests_note(text) {
+        Some(parsed) => json!(parsed.outcome.as_str()),
+        None => Value::Null,
     }
 }
 

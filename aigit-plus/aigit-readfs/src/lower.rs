@@ -41,7 +41,7 @@ struct Entry {
 
 fn git_ok(repo: &Path, args: &[&str]) -> Result<git::Out> {
     let out = git::output(git::command(repo).args(args), None)?;
-    Ok(out.checked(|| format!("git {}", args.join(" ")))?)
+    out.checked(|| format!("git {}", args.join(" ")))
 }
 
 /// 提交的完整编号。

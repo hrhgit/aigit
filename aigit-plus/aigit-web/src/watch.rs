@@ -3,7 +3,7 @@
 
 use crate::fetch::{Source, aigit_command};
 use crate::hub::Hub;
-use crate::platform;
+use aigit_plugin_kit::platform;
 use serde_json::Value;
 use std::io::Read;
 use std::process::Stdio;

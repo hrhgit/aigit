@@ -18,7 +18,7 @@ use std::fmt::Display;
 use std::path::PathBuf;
 
 /// 出错时给人和程序看的东西：一个错误码和一句话。
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     pub code: &'static str,
     pub message: String,
@@ -36,6 +36,14 @@ impl Error {
         json!({"ok": false, "error": self.code, "message": self.message, "data": null})
     }
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Error {}
 
 pub fn err<T>(code: &'static str, message: impl Into<String>) -> Result<T> {
     Err(Error::new(code, message))
@@ -133,6 +141,11 @@ mod tests {
             e.to_json(),
             serde_json::json!({"ok": false, "error": "config", "message": "bad value", "data": null})
         );
+        assert_eq!(e.clone(), e);
+        assert_ne!(e, Error::new("config", "other"));
+        assert_eq!(e.to_string(), "bad value");
+        let dyn_err: &dyn std::error::Error = &e;
+        assert_eq!(dyn_err.to_string(), "bad value");
     }
 
     #[test]

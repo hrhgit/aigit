@@ -12,47 +12,6 @@ pub fn state_dir(repo: &Repo) -> PathBuf {
     repo.data_dir.join("mergedriver")
 }
 
-/// 一个配置项的值（有几个取最后一个），没有就是 `None`。照 `--get-all` 的文字输出
-/// 取最后一行、去掉末尾空白，和这个插件一向的读法一样（共用库的 `Git::config`
-/// 按 NUL 分，值带换行或尾部空白时取到的不同）。
-pub fn config(repo: &Repo, key: &str) -> Result<Option<String>> {
-    let out = repo.run(&["config", "--get-all", key])?;
-    match out.code {
-        0 => Ok(out.text().lines().last().map(str::to_string)),
-        1 => Ok(None),
-        _ => err(
-            "config",
-            format!("读配置 {key} 失败：{}", out.stderr.trim()),
-        ),
-    }
-}
-
-/// 仅读本仓库（`--local`）的单个配置项，不读全局/系统配置。
-pub fn local_config(repo: &Repo, key: &str) -> Result<Option<String>> {
-    let out = repo.run(&["config", "--local", "--get-all", key])?;
-    match out.code {
-        0 => Ok(out.text().lines().last().map(str::to_string)),
-        1 => Ok(None),
-        _ => err(
-            "config",
-            format!("读本地配置 {key} 失败：{}", out.stderr.trim()),
-        ),
-    }
-}
-
-/// 本仓库（`--local`）里有没有匹配 `pattern` 的配置项。
-pub fn has_local_regexp(repo: &Repo, pattern: &str) -> Result<bool> {
-    let out = repo.run(&["config", "--local", "--get-regexp", pattern])?;
-    match out.code {
-        0 => Ok(true),
-        1 => Ok(false),
-        _ => err(
-            "config",
-            format!("读本地配置 {pattern} 失败：{}", out.stderr.trim()),
-        ),
-    }
-}
-
 /// git 的版本，(主, 次)。
 pub fn version(repo: &Repo) -> Result<(u32, u32)> {
     let text = repo.ok(&["version"])?;

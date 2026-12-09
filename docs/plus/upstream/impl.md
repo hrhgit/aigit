@@ -1,6 +1,6 @@
 # `aigit-upstream`：这一版怎么做的
 
-**线上说什么。** 一行一个 JSON。往上是请求 `{"call":<号>,"op":…}`，回答 `{"re":<号>,"ok":…}`；服务器主动推的是轻量提示 `{"push":"events","next":<序号>}` 和 `{"push":"mail","count":<封数>}`（不双传完整载荷，服务端按连接游标与机器号过滤掉该机器自己的版本/关闭事件及冲突事件，避免自回声）。`op` 是 `publish`、`close`、`enqueue`、`revert`、`cancel`、`entry`、`show`、`latest`、`events`、`main`、`queue`、`changes`、`status` 时，去掉 `call`/`session`/`session_machine` 原样经 `serve` 持有的单条 `aigit request --stream` 长连接转给服务器上的中心（未直接用 `aigit-plugin-kit::center::Stream`，因为后者吞掉 `data` 和原始错误码；流断开时自动重开，发送前断开或只读/带精确 `request_id` 的幂等写重试一次，非幂等写发送后断开直接返回错误不盲重试，排队请求号由内核 `queue.request_id` 持久保存并返回）；写操作（`main_in`、`mail_take`、`mail_done`、`publish`、`close`、`enqueue`、`revert`、`cancel`）携带 `hello` 返回的单调会话代数 `session`（`serve` 也按本连接代数盖章），旧连接晚到的写一律拒收（`stale_session`）。另有这里自己的五个操作：
+**线上说什么。** 一行一个 JSON。往上是请求 `{"call":<号>,"op":…}`，回答 `{"re":<号>,"ok":…}`；服务器主动推的是轻量提示 `{"push":"events","next":<序号>}` 和 `{"push":"mail","count":<封数>}`（不双传完整载荷，服务端按连接游标与机器号过滤掉该机器自己的版本/关闭事件及冲突事件，避免自回声）。`op` 是 `publish`、`close`、`enqueue`、`revert`、`cancel`、`entry`、`show`、`latest`、`events`、`main`、`queue`、`changes`、`status` 时，去掉 `call`/`session`/`session_machine` 原样经 `serve` 持有的单条 `aigit request --stream` 长连接转给服务器上的中心（经 `aigit-plugin-kit::center::Stream::raw_ask` 原样透传 JSON 回答与 `data`/原始错误码；流断开时自动重开，发送前断开或只读/带精确 `request_id` 的幂等写重试一次，非幂等写发送后断开直接返回错误不盲重试，排队请求号由内核 `queue.request_id` 持久保存并返回）；写操作（`main_in`、`mail_take`、`mail_done`、`publish`、`close`、`enqueue`、`revert`、`cancel`）携带 `hello` 返回的单调会话代数 `session`（`serve` 也按本连接代数盖章），旧连接晚到的写一律拒收（`stale_session`）。另有这里自己的五个操作：
 
 | `op` | 做什么 |
 |---|---|

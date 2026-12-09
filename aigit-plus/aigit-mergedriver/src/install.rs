@@ -42,8 +42,8 @@ pub struct State {
 
 /// 读取当前生效的安装状态。
 pub fn state(repo: &Repo) -> Result<State> {
-    let default = git::config(repo, "merge.default")?;
-    let driver = git::config(repo, &driver_key())?.filter(|s| !s.trim().is_empty());
+    let default = repo.config("merge.default")?;
+    let driver = repo.config(&driver_key())?.filter(|s| !s.trim().is_empty());
     let installed = driver.is_some();
     let as_default = installed && default.as_deref() == Some(NAME);
     Ok(State {
@@ -69,9 +69,9 @@ pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
     let default = if no_default {
         None
     } else {
-        let cur = git::config(repo, "merge.default")?;
+        let cur = repo.config("merge.default")?;
         if let Some(other) = cur.as_deref().filter(|d| *d != NAME) {
-            let is_local = git::local_config(repo, "merge.default")?.is_some();
+            let is_local = repo.config_local("merge.default")?.is_some();
             let hint = if is_local {
                 "要换成这个驱动，先 git config --local --unset merge.default（或用 --no-default 只装驱动供 .gitattributes 使用）"
             } else {
@@ -93,7 +93,7 @@ pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
         (driver_key(), driver_command(git::version(repo)?)),
     ];
     for (key, value) in want {
-        if git::config(repo, &key)?.as_deref() != Some(value.as_str()) {
+        if repo.config(&key)?.as_deref() != Some(value.as_str()) {
             repo.ok(&["config", "--local", "--replace-all", &key, &value])?;
             changed = true;
         }
@@ -109,13 +109,13 @@ pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
 /// 和驱动的 `name`/`driver`（节里没有别的键如 `tool` 时再删空节），不因全局配置而失败。记下的不删。
 pub fn uninstall(repo: &Repo) -> Result<bool> {
     let mut changed = false;
-    if git::local_config(repo, "merge.default")?.as_deref() == Some(NAME) {
+    if repo.config_local("merge.default")?.as_deref() == Some(NAME) {
         repo.ok(&["config", "--local", "--unset-all", "merge.default"])?;
         changed = true;
     }
     let mut section_touched = false;
     for key in [name_key(), driver_key()] {
-        if git::local_config(repo, &key)?.is_some() {
+        if repo.config_local(&key)?.is_some() {
             repo.ok(&["config", "--local", "--unset-all", &key])?;
             changed = true;
             section_touched = true;
@@ -124,7 +124,7 @@ pub fn uninstall(repo: &Repo) -> Result<bool> {
     if section_touched {
         let section = format!("merge.{NAME}");
         let pattern = format!("^merge\\.{NAME}\\.");
-        if !git::has_local_regexp(repo, &pattern)? {
+        if repo.config_local_regexp(&pattern)?.is_empty() {
             // 新版 git 在最后一个键 unset 后会自动删掉空节；旧版可能留空节头，这里尽力清掉。
             let _ = repo.run(&["config", "--local", "--remove-section", &section]);
         }
