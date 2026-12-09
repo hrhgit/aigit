@@ -175,15 +175,12 @@ fn conflict_merge_on_local_main_preserves_server_first_parent_history() {
     let local_merge = w.git(&a.repo, &["rev-parse", "HEAD"]);
     assert_eq!(w.git(&a.repo, &["rev-parse", "HEAD^1"]), c_alpha);
     assert_eq!(w.git(&a.repo, &["rev-parse", "HEAD^2"]), server_before);
-    // 同步前内核的 take_in 不认识服务器主干落地，本机主干暂留在 c_alpha，mirror 记 landing_outside；
-    // 同步时由 upstream 担保 refs/aigit/upstream/main 接过去。
+    // 客户端配了 aigit.landingsFrom=refs/aigit/upstream/main：同步前内核的 take_in 已替
+    // 服务器主干真落地担保，status 直接推进本机主干到 local_merge，不再记 landing_outside。
     let pre_sync = w.ok(&a.repo, &["status"]);
-    assert_eq!(w.main_of(&a.repo), c_alpha);
-    assert_eq!(pre_sync["mirror"]["state"], "apart", "{pre_sync}");
-    assert_eq!(
-        pre_sync["mirror"]["reason"], "landing_outside",
-        "{pre_sync}"
-    );
+    assert_eq!(w.main_of(&a.repo), local_merge);
+    assert_eq!(pre_sync["mirror"]["state"], "level", "{pre_sync}");
+    assert!(pre_sync["mirror"]["reason"].is_null(), "{pre_sync}");
     assert_eq!(pre_sync["mirror"]["at"], local_merge.as_str(), "{pre_sync}");
 
     // 再同步：upstream 担保 refs/aigit/upstream/main 让本机主干前进到 local_merge，

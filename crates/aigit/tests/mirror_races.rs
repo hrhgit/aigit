@@ -183,8 +183,9 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
     assert_eq!(lab.branch_main(), one);
 }
 
-// 带动分支用的是 git read-tree 与 update-ref，不启动 git 的自动维护（gc --auto）：在放不到后台的
-// 系统上（Windows），维护若阻塞合并，处理程序拿着锁会跟着等。
+// 带动分支用的是 git read-tree 与 update-ref，本身不启动 git 的自动维护（gc --auto）：在放不到后台的
+// 系统上（Windows），维护若阻塞合并，处理程序拿着锁会跟着等。批落地后处理程序在放开锁后单独跑
+// `git maintenance run --auto`，而带动分支本身（`ls` 补带及 `read-tree`/`update-ref` 进程）绝不起维护。
 #[test]
 fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
     let lab = Lab::new("m-upkeep");
@@ -199,13 +200,44 @@ fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.line(&repo, "f.txt", 2), "two");
-    let mut started = String::new();
+    let mut saw_read_tree = false;
+    let mut saw_update_ref = false;
     for file in fs::read_dir(&trace).unwrap() {
-        started += &fs::read_to_string(file.unwrap().path()).unwrap();
+        let body = fs::read_to_string(file.unwrap().path()).unwrap();
+        let is_read_tree = body.contains("\"name\":\"read-tree\"");
+        let is_update_ref = body.contains("\"name\":\"update-ref\"");
+        saw_read_tree |= is_read_tree;
+        saw_update_ref |= is_update_ref;
+        if is_read_tree || is_update_ref {
+            assert!(
+                !body.contains("\"maintenance\"") && !body.contains("\"gc\""),
+                "branch advance itself must not spawn maintenance/gc: {body}"
+            );
+        }
     }
-    assert!(started.contains("\"read-tree\""), "the advance: {started}");
-    assert!(started.contains("\"update-ref\""), "the advance: {started}");
-    assert!(!started.contains("\"maintenance\""), "{started}");
+    assert!(saw_read_tree, "the advance must use read-tree");
+    assert!(saw_update_ref, "the advance must use update-ref");
+
+    // Standalone branch catch-up via `ls` (no landing batch) never runs maintenance either.
+    lab.git(&repo, &["config", "aigit.follow", "false"]);
+    lab.set_line(&w1, "f.txt", 3, "three");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+    lab.ok(&repo, &["queue", "run"]);
+    assert_ne!(lab.branch_main(), lab.main());
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    let trace_ls = lab.root.join("trace-ls");
+    fs::create_dir_all(&trace_ls).unwrap();
+    let traced_ls = [("GIT_TRACE2_EVENT", trace_ls.to_str().unwrap())];
+    let r_ls = lab.run(&repo, &["ls"], &traced_ls, None);
+    assert_eq!(r_ls.code, 0, "{} {}", r_ls.out, r_ls.err);
+    assert_eq!(lab.branch_main(), lab.main());
+    let mut ls_started = String::new();
+    for file in fs::read_dir(&trace_ls).unwrap() {
+        ls_started += &fs::read_to_string(file.unwrap().path()).unwrap();
+    }
+    assert!(ls_started.contains("\"read-tree\""), "{ls_started}");
+    assert!(ls_started.contains("\"update-ref\""), "{ls_started}");
+    assert!(!ls_started.contains("\"maintenance\""), "{ls_started}");
 }
 
 // 带动分支时会调用 git update-ref，git 会叫仓库里的钩子（reference-transaction）。钩子里再运行 aigit：
