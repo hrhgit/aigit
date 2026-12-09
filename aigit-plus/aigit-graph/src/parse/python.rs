@@ -356,11 +356,9 @@ fn walk(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
         }
         "attribute" => {
             if let Some(obj) = node.child_by_field_name("object") {
-                let obj_text = node_text(obj, src);
-                let is_self_or_local =
-                    obj_text == "self" || obj_text == "cls" || scope.is_local(obj_text);
+                let is_instance = is_instance_expr(obj, src, scope);
                 walk(obj, src, out, scope);
-                if !is_self_or_local && let Some(attr) = node.child_by_field_name("attribute") {
+                if !is_instance && let Some(attr) = node.child_by_field_name("attribute") {
                     out.add_ref(node_text(attr, src), RefKind::Value, line_of(attr));
                 }
             }
@@ -443,6 +441,20 @@ fn is_dotted_ident(node: Node) -> bool {
         "attribute" => node
             .child_by_field_name("object")
             .is_some_and(is_dotted_ident),
+        _ => false,
+    }
+}
+
+fn is_instance_expr(node: Node, src: &str, scope: &Scope) -> bool {
+    match node.kind() {
+        "identifier" => {
+            let text = node_text(node, src);
+            text == "self" || text == "cls" || scope.is_local(text)
+        }
+        "attribute" => node
+            .child_by_field_name("object")
+            .is_some_and(|obj| is_instance_expr(obj, src, scope)),
+        "call" | "subscript" | "parenthesized_expression" => true,
         _ => false,
     }
 }

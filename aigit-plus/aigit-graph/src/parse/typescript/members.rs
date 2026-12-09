@@ -294,12 +294,26 @@ pub(super) fn handle_jsx(node: Node, src: &str, out: &mut Collector, scope: &mut
 
 pub(super) fn handle_member(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
     if let Some(obj) = node.child_by_field_name("object") {
-        let obj_text = node_text(obj, src);
-        let is_this_or_local = obj_text == "this" || scope.is_local(obj_text);
+        let is_instance = is_instance_expr(obj, src, scope);
         walk(obj, src, out, scope, None);
-        if !is_this_or_local && let Some(prop) = node.child_by_field_name("property") {
+        if !is_instance && let Some(prop) = node.child_by_field_name("property") {
             out.add_ref(node_text(prop, src), RefKind::Value, line_of(prop));
         }
+    }
+}
+
+fn is_instance_expr(node: Node, src: &str, scope: &Scope) -> bool {
+    match node.kind() {
+        "this" | "super" => true,
+        "identifier" => {
+            let text = node_text(node, src);
+            text == "this" || scope.is_local(text)
+        }
+        "member_expression" => node
+            .child_by_field_name("object")
+            .is_some_and(|obj| is_instance_expr(obj, src, scope)),
+        "call_expression" | "subscript_expression" | "parenthesized_expression" => true,
+        _ => false,
     }
 }
 

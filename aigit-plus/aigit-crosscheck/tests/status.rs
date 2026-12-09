@@ -276,12 +276,20 @@ fn blamed_from_structured_culprit_note_without_chinese() {
 fn comments_strings_and_docs_do_not_trigger_tell_alerts() {
     let lab = Lab::new("status-within-filter");
     lab.install_mock_agent();
+    let r = lab.repo();
+    lab.write(&r, "src/lib.c", "void old_helper(void);\n");
+    lab.write(&r, "docs/ref.md", "See old_helper.\n");
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "seed c and md"]);
+    lab.aigit(&r, &["status"]);
+
     let del = lab.connect("del");
     let c_comment = lab.connect("comment");
     let c_string = lab.connect("string");
     let c_doc = lab.connect("doc");
 
-    lab.write(&del, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.write(&del, "src/lib.c", "void keep_me(void);\n");
+    lab.write(&del, "docs/ref.md", "See keep_me.\n");
     lab.publish(&del);
     lab.write(&c_comment, "src/a.c", "// old_helper\n");
     lab.publish(&c_comment);
@@ -434,11 +442,20 @@ fn retest_pass_overrides_earlier_fail_and_ignores_flaky_without_culprit() {
 fn doc_and_comment_mentions_do_not_hide_real_code_use() {
     let lab = Lab::new("status-doc-priority");
     lab.install_mock_agent();
+    let r = lab.repo();
+    lab.write(&r, "src/lib.c", "void old_helper(void);\n");
+    lab.write(&r, "docs/ref.md", "See old_helper.\n");
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "seed c and md"]);
+    lab.aigit(&r, &["status"]);
+
     let del = lab.connect("del");
     let b = lab.connect("b");
     let c = lab.connect("c");
 
     lab.write(&del, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.write(&del, "src/lib.c", "void keep_me(void);\n");
+    lab.write(&del, "docs/ref.md", "See keep_me.\n");
     lab.publish(&del);
     // docs/ 字典序在 src/ 之前，不能遮蔽 src/extra.rs 里的真实代码调用。
     lab.write(&b, "docs/guide.md", "Mentions old_helper in docs.\n");

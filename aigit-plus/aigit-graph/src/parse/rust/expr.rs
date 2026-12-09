@@ -77,9 +77,112 @@ pub(super) fn handle_macro_call(node: Node, src: &str, out: &mut Collector, scop
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceMode {
+    Other,
+    ImportList,
+    StructLike,
+}
+
 pub(super) fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope: &mut Scope) {
+    walk_token_tree_in(node, src, out, scope, BraceMode::Other);
+}
+
+fn brace_mode_for(children: &[Node], idx: usize, src: &str, after_colon: bool) -> BraceMode {
+    if !node_text(children[idx], src).starts_with('{') {
+        return BraceMode::Other;
+    }
+    if after_colon {
+        return BraceMode::ImportList;
+    }
+    let Some(prev) = idx.checked_sub(1).and_then(|i| children.get(i)) else {
+        return BraceMode::Other;
+    };
+    if prev.kind() != "identifier" {
+        return BraceMode::Other;
+    }
+    let text = node_text(*prev, src);
+    if SKIP_IDENTS.contains(&text) {
+        return BraceMode::Other;
+    }
+    let prev2 = idx
+        .checked_sub(2)
+        .and_then(|i| children.get(i))
+        .map(Node::kind);
+    if matches!(
+        prev2,
+        Some(
+            "->" | "fn" | "mod" | "trait" | "impl" | "enum" | "struct" | "union" | "for" | "where"
+        )
+    ) {
+        return BraceMode::Other;
+    }
+    if prev2 == Some("::") || text.chars().next().is_some_and(char::is_uppercase) {
+        BraceMode::StructLike
+    } else {
+        BraceMode::Other
+    }
+}
+
+fn is_shorthand_field_token(
+    in_brace: bool,
+    mode: BraceMode,
+    prev: Option<Node>,
+    next_kind: Option<&str>,
+    src: &str,
+) -> bool {
+    if !in_brace || mode == BraceMode::ImportList {
+        return false;
+    }
+    let prev_ok = prev.is_some_and(|p| {
+        matches!(p.kind(), "{" | "," | "mutable_specifier" | "ref" | "mut")
+            || (p.kind() == "identifier" && matches!(node_text(p, src), "ref" | "mut"))
+    });
+    if !prev_ok {
+        return false;
+    }
+    let prev_is_comma = prev.is_some_and(|p| p.kind() == ",");
+    next_kind == Some(",")
+        || (next_kind == Some("}") && (prev_is_comma || mode == BraceMode::StructLike))
+}
+
+fn record_token_ident(
+    child: Node,
+    name: &str,
+    path_segs: &[&str],
+    next_is_call: bool,
+    out: &mut Collector,
+    scope: &Scope,
+) {
+    let qualifier = (!path_segs.is_empty()).then(|| path_segs.join("::"));
+    if child.kind() != "identifier"
+        || SKIP_IDENTS.contains(&name)
+        || (qualifier.is_none() && scope.is_local(name))
+    {
+        return;
+    }
+    if next_is_call {
+        let form = if qualifier.is_some() {
+            call_form_for_path(None, qualifier.as_deref())
+        } else {
+            RefForm::Free
+        };
+        out.add_ref_full(name, RefKind::Call, line_of(child), Some(form), qualifier);
+    } else {
+        out.add_ref_full(name, RefKind::Value, line_of(child), None, qualifier);
+    }
+}
+
+fn walk_token_tree_in(
+    node: Node,
+    src: &str,
+    out: &mut Collector,
+    scope: &mut Scope,
+    mode: BraceMode,
+) {
     let mut cursor = node.walk();
     let children: Vec<Node> = node.children(&mut cursor).collect();
+    let in_brace = node_text(node, src).starts_with('{');
     let mut path_segs: Vec<&str> = Vec::new();
     let mut after_dot = false;
     let mut after_colon = false;
@@ -93,7 +196,12 @@ pub(super) fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope:
             | "byte_string_literal"
             | "byte_literal" => {}
             "token_tree" | "token_repetition" => {
-                walk_token_tree(child, src, out, scope);
+                let child_mode = if child.kind() == "token_tree" {
+                    brace_mode_for(&children, idx, src, after_colon)
+                } else {
+                    BraceMode::Other
+                };
+                walk_token_tree_in(child, src, out, scope, child_mode);
                 path_segs.clear();
                 after_dot = false;
                 after_colon = false;
@@ -109,8 +217,8 @@ pub(super) fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope:
             }
             "identifier" | "crate" | "self" | "super" => {
                 let name = node_text(child, src);
+                let prev = idx.checked_sub(1).and_then(|i| children.get(i)).copied();
                 let next_kind = children.get(idx + 1).map(Node::kind);
-                let next_is_colon = next_kind == Some("::");
                 let next_is_call = children.get(idx + 1).is_some_and(|n| {
                     n.kind() == "token_tree" && node_text(*n, src).starts_with('(')
                 });
@@ -125,33 +233,17 @@ pub(super) fn walk_token_tree(node: Node, src: &str, out: &mut Collector, scope:
                         );
                     }
                     path_segs.clear();
+                } else if !after_colon
+                    && (next_kind == Some(":")
+                        || is_shorthand_field_token(in_brace, mode, prev, next_kind, src))
+                {
+                    path_segs.clear();
                 } else {
                     if !after_colon {
                         path_segs.clear();
                     }
-                    let qualifier = (!path_segs.is_empty()).then(|| path_segs.join("::"));
-                    if child.kind() == "identifier"
-                        && !SKIP_IDENTS.contains(&name)
-                        && (qualifier.is_some() || !scope.is_local(name))
-                    {
-                        if next_is_call {
-                            let form = if qualifier.is_some() {
-                                call_form_for_path(None, qualifier.as_deref())
-                            } else {
-                                RefForm::Free
-                            };
-                            out.add_ref_full(
-                                name,
-                                RefKind::Call,
-                                line_of(child),
-                                Some(form),
-                                qualifier,
-                            );
-                        } else {
-                            out.add_ref_full(name, RefKind::Value, line_of(child), None, qualifier);
-                        }
-                    }
-                    if next_is_colon {
+                    record_token_ident(child, name, &path_segs, next_is_call, out, scope);
+                    if next_kind == Some("::") {
                         path_segs.push(name);
                     } else {
                         path_segs.clear();

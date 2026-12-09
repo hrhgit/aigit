@@ -93,3 +93,75 @@ fn test_macro() {
         a.refs
     );
 }
+
+#[test]
+fn rust_struct_fields_and_patterns_are_skipped_inside_and_outside_macros() {
+    let code = r#"
+struct TurnPlan {
+    land: bool,
+    holds: u32,
+}
+
+fn demo(p: TurnPlan) -> bool {
+    let direct = TurnPlan { land: true, holds: make_holds() };
+    let short = TurnPlan { land, holds: 1 };
+    let TurnPlan { land: flag, holds } = direct;
+    let TurnPlan { ref land, .. } = short;
+    assert_eq!(p, TurnPlan { land: true, holds: 0 });
+    assert_eq!(p, TurnPlan { land, holds: 0 });
+    assert_eq!(p, TurnPlan { land });
+    assert!(matches!(p, TurnPlan { land: true, .. }));
+    assert!(matches!(p, TurnPlan { land, .. }));
+    let _ = (flag, holds, land);
+    p.land
+}
+fn demo_macros_without_local_binding(p: TurnPlan) {
+    assert_eq!(p, TurnPlan { land: true, holds: DEFAULT_HOLDS });
+    assert_eq!(p, TurnPlan { land, holds: 0 });
+    assert_eq!(p, TurnPlan { holds: 0, land });
+    assert_eq!(p, TurnPlan { land });
+    assert!(matches!(p, TurnPlan { land: true, .. }));
+    assert!(matches!(p, TurnPlan { land, .. }));
+    assert!(matches!(p, TurnPlan { ref land }));
+}
+
+macro_rules! const_body {
+    () => {
+        MACRO_BODY_CONST
+    };
+}
+"#;
+    let a = parse_bytes(Lang::Rust, code.as_bytes());
+    assert_eq!(a.status, FileStatus::Ok);
+    assert!(
+        !a.refs.iter().any(|r| r.name == "land"),
+        "struct fields/patterns/field-access must not become symbol refs: {:?}",
+        a.refs
+    );
+    assert!(
+        !a.refs.iter().any(|r| r.name == "holds"),
+        "holds field must not become symbol ref: {:?}",
+        a.refs
+    );
+    assert!(
+        a.refs
+            .iter()
+            .any(|r| r.name == "make_holds" && r.kind == RefKind::Call),
+        "field value expression must still be walked: {:?}",
+        a.refs
+    );
+    assert!(
+        a.refs
+            .iter()
+            .any(|r| r.name == "DEFAULT_HOLDS" && r.kind == RefKind::Value),
+        "field value const inside macro must still be extracted: {:?}",
+        a.refs
+    );
+    assert!(
+        a.refs
+            .iter()
+            .any(|r| r.name == "MACRO_BODY_CONST" && r.kind == RefKind::Value),
+        "single-ident macro body block must not be mistaken for struct literal: {:?}",
+        a.refs
+    );
+}

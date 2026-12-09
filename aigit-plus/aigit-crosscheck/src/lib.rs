@@ -10,12 +10,14 @@ pub mod git;
 pub mod main_uses;
 pub mod names;
 pub mod pkgmap;
+pub mod presence;
 pub mod report;
 pub mod resolve;
 pub mod signature;
 pub mod state;
 pub mod tell;
 pub mod unique;
+pub mod within;
 
 pub use aigit_plugin_kit::aigit::Point;
 pub use aigit_plugin_kit::{Error, Result, err, now, short_id};

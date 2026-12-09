@@ -93,6 +93,7 @@ pub(super) fn walk(
             }
             return;
         }
+        "shorthand_field_initializer" => return,
         "let_declaration" => {
             if let Some(ty) = node.child_by_field_name("type") {
                 walk(ty, src, out, scope, false);

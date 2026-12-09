@@ -4,7 +4,7 @@ use crate::aigit::{self, OpenChange};
 use crate::code::Trees;
 use crate::diff::{self, FileDiff};
 use crate::git::Repo;
-use crate::resolve::PackageMap;
+use crate::resolve::{LangKey, PackageMap, lang_key};
 use crate::state::{self, Hit};
 use crate::{Result, main_uses, names, signature, tell, unique};
 use aigit_graph::{Graph, Lang, RefKind, SignatureChange, diff_signatures};
@@ -330,6 +330,14 @@ fn collect_main_user_hits(
     Ok(hits)
 }
 
+type RemovedMap = HashMap<(LangKey, String), names::RemovedName>;
+
+struct InFlightRemoved {
+    base: Rc<Graph>,
+    tip: Rc<Graph>,
+    removed: RemovedMap,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_in_flight_user_hits(
     env: &mut CheckEnv<'_>,
@@ -340,39 +348,54 @@ fn collect_in_flight_user_hits(
     uses: &[HashMap<String, Vec<names::Use>>],
     user_count: usize,
 ) -> Result<Vec<Hit>> {
-    let gone = collect_in_flight_gone(env, changes, diffs, shapes, uses, user_count)?;
-    let (main_gone, main_sigs) = collect_main_deletions_and_sigs(env, changes, uses)?;
-    let empty = HashMap::new();
+    let removed = collect_in_flight_removed(env, changes, diffs, shapes, uses, user_count)?;
+    let (main_removed, main_sigs) = collect_main_deletions_and_sigs(env, changes, uses)?;
+    let main_graph = env.main_graph.clone();
     let mut hits = Vec::new();
     for (i, u) in changes.iter().enumerate() {
         if uses[i].is_empty() {
             continue;
         }
-        let mut deleters = vec![names::Deleter {
-            change: None,
-            main_range: Some((&u.origin, env.main)),
-            gone: main_gone.get(u.origin.as_str()).unwrap_or(&empty),
-        }];
+        let mut deleters = Vec::new();
+        if let Some((og, rem)) = main_removed.get(u.origin.as_str()) {
+            deleters.push(names::Deleter {
+                change: None,
+                main_range: Some((&u.origin, env.main)),
+                base_graph: og,
+                tip_graph: &main_graph,
+                tip_commit: env.main,
+                removed: rem,
+            });
+        }
         let mut changers = vec![signature::Changer {
             change: None,
             sigs: main_sigs.get(u.origin.as_str()).map_or(&[], Vec::as_slice),
         }];
         for (j, d) in changes.iter().enumerate() {
             if j != i {
-                deleters.push(names::Deleter {
-                    change: Some(&d.id),
-                    main_range: None,
-                    gone: &gone[j],
-                });
+                if let Some(ir) = &removed[j] {
+                    deleters.push(names::Deleter {
+                        change: Some(&d.id),
+                        main_range: None,
+                        base_graph: &ir.base,
+                        tip_graph: &ir.tip,
+                        tip_commit: &d.commit,
+                        removed: &ir.removed,
+                    });
+                }
                 changers.push(signature::Changer {
                     change: Some(d),
                     sigs: &sigs[j],
                 });
             }
         }
-        let has_name_cand = deleters
-            .iter()
-            .any(|d| d.gone.keys().any(|k| uses[i].contains_key(k)));
+        let has_name_cand = deleters.iter().any(|d| {
+            d.removed.keys().any(|(lang, k)| {
+                uses[i]
+                    .get(k)
+                    .is_some_and(|list| list.iter().any(|u| lang_key(&u.place.file) == *lang))
+            })
+        });
         if has_name_cand {
             let origin_graph = env.origin_graph(u)?;
             let pkgs = env.pkgs();
@@ -403,37 +426,50 @@ fn collect_in_flight_user_hits(
     Ok(hits)
 }
 
-fn collect_in_flight_gone(
+fn collect_in_flight_removed(
     env: &mut CheckEnv<'_>,
     changes: &[OpenChange],
     diffs: &[Vec<FileDiff>],
     shapes: &[DiffShape],
     uses: &[HashMap<String, Vec<names::Use>>],
     user_count: usize,
-) -> Result<Vec<HashMap<String, names::GoneName>>> {
+) -> Result<Vec<Option<InFlightRemoved>>> {
     let mut out = Vec::with_capacity(changes.len());
     for (j, c) in changes.iter().enumerate() {
         if !shapes[j].has_removed || !other_has_uses(user_count, &uses[j]) {
-            out.push(HashMap::new());
+            out.push(None);
             continue;
         }
-        let wanted: HashSet<&str> = uses
+        let wanted: HashSet<(LangKey, &str)> = uses
             .iter()
             .enumerate()
             .filter(|&(i, _)| i != j)
-            .flat_map(|(_, u)| u.keys().map(String::as_str))
+            .flat_map(|(_, u)| {
+                u.iter().flat_map(|(k, list)| {
+                    list.iter()
+                        .map(move |it| (lang_key(&it.place.file), k.as_str()))
+                })
+            })
             .collect();
+        if !removed_mentions_any_in_lang(&diffs[j], &wanted) {
+            out.push(None);
+            continue;
+        }
         let base = env.base_graph(c)?;
         let tip = env.tip_graph(c, shapes[j])?;
-        out.push(names::gone_in(
-            env.repo, &base, &tip, &diffs[j], &c.commit, &wanted,
-        )?);
+        let mut removed = names::removed_names(&base, &tip, &diffs[j]);
+        removed.retain(|(lang, name), _| wanted.contains(&(lang.clone(), name.as_str())));
+        if removed.is_empty() {
+            out.push(None);
+        } else {
+            out.push(Some(InFlightRemoved { base, tip, removed }));
+        }
     }
     Ok(out)
 }
 
 type MainOriginData = (
-    HashMap<String, HashMap<String, names::GoneName>>,
+    HashMap<String, (Rc<Graph>, RemovedMap)>,
     HashMap<String, Vec<SignatureChange>>,
 );
 
@@ -455,20 +491,18 @@ fn collect_main_deletions_and_sigs(
             .push(i);
     }
     let main_graph = env.main_graph.clone();
-    let mut main_gone = HashMap::new();
+    let mut main_removed = HashMap::new();
     let mut main_sigs = HashMap::new();
     for (origin, (near_base, idxs)) in by_origin {
-        let mut missing_on_main: HashSet<&str> = HashSet::new();
+        let mut wanted_by_lang: HashSet<(LangKey, &str)> = HashSet::new();
         let mut has_sig_candidate = false;
         for &i in &idxs {
             for (name, list) in &uses[i] {
-                let has_defs = main_graph.has_def(name);
-                let has_refs = main_graph.has_ref(name);
-                if !has_defs && !has_refs {
-                    missing_on_main.insert(name.as_str());
+                for u in list {
+                    wanted_by_lang.insert((lang_key(&u.place.file), name.as_str()));
                 }
                 if !has_sig_candidate
-                    && has_defs
+                    && main_graph.has_def(name)
                     && list
                         .iter()
                         .any(|u| matches!(u.kind, Some(k) if k != RefKind::Import))
@@ -478,14 +512,16 @@ fn collect_main_deletions_and_sigs(
             }
         }
         let mut origin_graph: Option<Rc<Graph>> = None;
-        if !missing_on_main.is_empty() {
+        if !wanted_by_lang.is_empty() {
             let md = env.main_diff(origin)?.to_vec();
-            if removed_mentions_any(&md, &missing_on_main) {
+            if removed_mentions_any_in_lang(&md, &wanted_by_lang) {
                 let og = env.trees.get_from(origin, near_base)?;
-                let g =
-                    names::gone_in(env.repo, &og, &main_graph, &md, env.main, &missing_on_main)?;
-                if !g.is_empty() {
-                    main_gone.insert(origin.to_string(), g);
+                let mut rem = names::removed_names(&og, &main_graph, &md);
+                rem.retain(|(lang, name), _| {
+                    wanted_by_lang.contains(&(lang.clone(), name.as_str()))
+                });
+                if !rem.is_empty() {
+                    main_removed.insert(origin.to_string(), (og.clone(), rem));
                 }
                 origin_graph = Some(og);
             }
@@ -501,14 +537,18 @@ fn collect_main_deletions_and_sigs(
             }
         }
     }
-    Ok((main_gone, main_sigs))
+    Ok((main_removed, main_sigs))
 }
 
-fn removed_mentions_any(files: &[FileDiff], wanted: &HashSet<&str>) -> bool {
+fn removed_mentions_any_in_lang(files: &[FileDiff], wanted: &HashSet<(LangKey, &str)>) -> bool {
     files.iter().any(|f| {
+        if f.removed.is_empty() {
+            return false;
+        }
+        let lang = lang_key(&f.path);
         f.removed
             .iter()
-            .any(|line| names::names_in(line).any(|tok| wanted.contains(tok)))
+            .any(|line| names::names_in(line).any(|tok| wanted.contains(&(lang.clone(), tok))))
     })
 }
 

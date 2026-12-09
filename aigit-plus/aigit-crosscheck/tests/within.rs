@@ -11,8 +11,17 @@ use std::fs;
 #[test]
 fn within_classifies_all_contexts_end_to_end() {
     let lab = Lab::new("within-kinds");
+    let r = lab.repo();
+    lab.write(&r, "src/lib.c", "void old_helper(void);\n");
+    lab.write(&r, "src/lib.sh", "old_helper() { :; }\n");
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "seed c and sh"]);
+    lab.aigit(&r, &["status"]);
+
     let deleter = lab.connect("del");
     lab.write(&deleter, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.write(&deleter, "src/lib.c", "void keep_me(void);\n");
+    lab.write(&deleter, "src/lib.sh", "keep_me() { :; }\n");
     lab.publish(&deleter);
 
     let cases = [
@@ -100,8 +109,14 @@ fn summary_by_within_tracks_tested_and_blamed_and_renders_text() {
         &["config", "aigit-crosscheck.unique.migration.in", "path"],
     );
 
+    lab.write(&r, "src/lib.c", "void old_helper(void);\n");
+    lab.git(&r, &["add", "-A"]);
+    lab.git(&r, &["commit", "-q", "-m", "seed c"]);
+    lab.aigit(&r, &["status"]);
+
     let del = lab.connect("del");
     lab.write(&del, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.write(&del, "src/lib.c", "void keep_me(void);\n");
     lab.publish(&del);
 
     let c_code = lab.connect("c-code");

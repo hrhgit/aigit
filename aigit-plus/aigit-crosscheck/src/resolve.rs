@@ -2,8 +2,43 @@
 //! 以及限定路径前缀 `A::B`（所属类型名或模块名）判断一处引用是否可能指向某个定义。
 
 use aigit_graph::{DefKind, Graph, Lang, RefForm, RefKind};
+use std::path::Path;
 
 pub use crate::pkgmap::PackageMap;
+
+/// 文件所属语言分组：图支持的语言按 `Lang::family` 归组，其余按规范化扩展名归组。
+/// 名字交叉检查只在同语言分组的文件之间配对与查存活。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum LangKey {
+    Graph(Lang),
+    Ext(String),
+}
+
+/// 推算路径所属的语言分组。
+pub fn lang_key(path: &str) -> LangKey {
+    if let Some(lang) = Lang::from_path(path) {
+        return LangKey::Graph(lang.family());
+    }
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    let group = match ext.as_str() {
+        "md" | "markdown" => "md",
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hh" | "hpp" | "hxx" => "c_cpp",
+        "sh" | "bash" | "zsh" => "sh",
+        "yml" | "yaml" => "yaml",
+        "adoc" | "asciidoc" => "adoc",
+        other => other,
+    };
+    LangKey::Ext(group.to_string())
+}
+
+/// 两个文件是否属于同一种语言分组。
+pub fn same_language(a: &str, b: &str) -> bool {
+    lang_key(a) == lang_key(b)
+}
 
 /// Rust 标准库内置 crate 名：只要工作区里没有同名包，带此前缀的限定路径一定不指向仓内定义。
 const RUST_STD_CRATES: &[&str] = &["std", "core", "alloc", "proc_macro", "test"];
@@ -49,10 +84,8 @@ pub fn ref_matches_def(
 ) -> bool {
     let def_lang = Lang::from_path(def.path);
     let use_lang = Lang::from_path(usage.path);
-    // 1. 两个文件都有已知语言时，语言家族必须一致（TS/TSX 归为一族）。
-    if let (Some(dl), Some(ul)) = (def_lang, use_lang)
-        && dl.family() != ul.family()
-    {
+    // 1. 只在同语言分组的文件之间配对（Markdown 与 Rust/Python/TS 等绝不互配）。
+    if !same_language(def.path, usage.path) {
         return false;
     }
 
@@ -377,6 +410,9 @@ pub fn in_module_or_submodule(def_path: &str, use_path: &str) -> bool {
     let Some(prefix) = module_subtree_dir(def_path) else {
         return false;
     };
+    if module_subtree_dir(use_path) == Some(prefix) {
+        return true;
+    }
     use_path.starts_with(&format!("{prefix}/"))
 }
 
@@ -484,97 +520,5 @@ fn ident_in_text(text: &str, ident: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn visibility_check_distinguishes_pub_from_private_and_pub_crate() {
-        assert!(is_rust_cross_crate_visible(
-            DefKind::Fn,
-            "pub fn try_lock(p: &Path)",
-            None
-        ));
-        assert!(is_rust_cross_crate_visible(
-            DefKind::Fn,
-            "pub async fn run()",
-            None
-        ));
-        assert!(!is_rust_cross_crate_visible(
-            DefKind::Fn,
-            "fn try_lock(p: &Path)",
-            None
-        ));
-        assert!(!is_rust_cross_crate_visible(
-            DefKind::Fn,
-            "pub(crate) fn try_lock(p: &Path)",
-            None
-        ));
-        assert!(!is_rust_cross_crate_visible(
-            DefKind::Fn,
-            "pub(super) fn try_lock(p: &Path)",
-            None
-        ));
-        assert!(is_rust_cross_crate_visible(
-            DefKind::Method,
-            "fn fmt(&self)",
-            Some("impl Display for Foo")
-        ));
-        assert!(is_rust_cross_crate_visible(
-            DefKind::Method,
-            "fn exec(&self)",
-            Some("trait Runner")
-        ));
-        assert!(!is_rust_cross_crate_visible(
-            DefKind::Method,
-            "fn inner(&self)",
-            Some("impl Foo")
-        ));
-
-        assert_eq!(parse_rust_visibility("fn f()"), RustVis::Private);
-        assert_eq!(parse_rust_visibility("pub(self) fn f()"), RustVis::Private);
-        assert_eq!(parse_rust_visibility("pub(super) fn f()"), RustVis::Super);
-        assert_eq!(parse_rust_visibility("pub(crate) fn f()"), RustVis::Crate);
-        assert_eq!(
-            parse_rust_visibility("pub(in crate::foo) fn f()"),
-            RustVis::Crate
-        );
-        assert_eq!(parse_rust_visibility("pub fn f()"), RustVis::Public);
-    }
-
-    #[test]
-    fn module_and_parent_containment_follows_rust_layout() {
-        assert!(in_module_or_submodule("src/a.rs", "src/a.rs"));
-        assert!(in_module_or_submodule("src/a.rs", "src/a/sub.rs"));
-        assert!(!in_module_or_submodule("src/a.rs", "src/b.rs"));
-        assert!(!in_module_or_submodule("src/a.rs", "src/a_extra.rs"));
-
-        assert!(in_module_or_submodule("src/a/mod.rs", "src/a/sub.rs"));
-        assert!(!in_module_or_submodule("src/a/mod.rs", "src/b.rs"));
-
-        assert!(in_module_or_submodule(
-            "crates/x/src/lib.rs",
-            "crates/x/src/sub.rs"
-        ));
-        assert!(!in_module_or_submodule(
-            "crates/x/src/lib.rs",
-            "crates/x/src/main.rs"
-        ));
-        assert!(!in_module_or_submodule(
-            "crates/x/src/lib.rs",
-            "crates/x/tests/it.rs"
-        ));
-
-        assert!(in_parent_module_or_submodule(
-            "src/core/hook.rs",
-            "src/core/agents.rs"
-        ));
-        assert!(in_parent_module_or_submodule(
-            "src/core/hook.rs",
-            "src/core.rs"
-        ));
-        assert!(!in_parent_module_or_submodule(
-            "src/core/hook.rs",
-            "src/other/x.rs"
-        ));
-    }
-}
+#[path = "resolve_tests.rs"]
+mod tests;

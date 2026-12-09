@@ -7,13 +7,16 @@
 use crate::code::{self, Name};
 use crate::diff::FileDiff;
 use crate::git::Repo;
-use crate::resolve::{DefInfo, PackageMap, RefInfo, ref_matches_def};
+use crate::resolve::{DefInfo, LangKey, PackageMap, RefInfo, lang_key, ref_matches_def};
 use crate::state::{Hit, Place};
 use crate::{Result, short_id};
 use aigit_graph::{DefKind, Graph, RefForm, RefKind};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
+
+pub(crate) use crate::presence::is_still_present;
+pub use crate::within::{within, within_at};
 
 /// 名字至少几个字符：太短的（`i`、`id`）到处都是，删不干净，算了也没用。
 pub const MIN_NAME: usize = 3;
@@ -62,12 +65,13 @@ pub(crate) fn use_rank(path: &str, within: &str, kind: Option<RefKind>) -> u8 {
     }
 }
 
-/// 一组改动新写的行里用到的名字，按 `(form, qualifier)` 分别保留优先级最高的一处，
-/// 防止同一改动里既写了方法调用（如 `f.try_lock()`）又写了自由调用（如 `try_lock()`）时互相遮蔽。
+/// 一组改动新写的行里用到的名字，按 `(语言分组, form, qualifier)` 分别保留优先级最高的一处，
+/// 防止同一改动里不同语言或不同调用形态互相遮蔽。
 pub fn uses_all(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Vec<Use>> {
-    type VariantKey = (Option<RefForm>, Option<String>);
+    type VariantKey = (LangKey, Option<RefForm>, Option<String>);
     let mut by_name: HashMap<String, Vec<(VariantKey, u8, Use)>> = HashMap::new();
     for f in files {
+        let lang = lang_key(&f.path);
         for (line, text, names) in code::added_names(tip, f, false) {
             for Name {
                 name,
@@ -78,7 +82,7 @@ pub fn uses_all(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Vec<Use>> {
             } in names
             {
                 let rank = use_rank(&f.path, within, kind);
-                let vkey = (form, qualifier.clone());
+                let vkey = (lang.clone(), form, qualifier.clone());
                 let entry = by_name.entry(name).or_default();
                 let candidate = Use {
                     place: Place {
@@ -121,137 +125,6 @@ pub fn uses(tip: &Graph, files: &[FileDiff]) -> HashMap<String, Use> {
         .collect()
 }
 
-/// 判断 `line` 里第一次出现的名字 `name` 是在 `code`、`comment` 还是 `string` 里。
-pub fn within(line: &str, name: &str) -> &'static str {
-    let Some(m) = ident_re().find_iter(line).find(|m| m.as_str() == name) else {
-        return "code";
-    };
-    within_at(line, m.start())
-}
-
-/// 判断 `line` 里位于字节偏移 `pos` 处的名字是在 `code`、`comment` 还是 `string` 里。
-///
-/// 不分语言、不解析语法，只看这一行从开头到 `pos`：
-/// - 去掉开头空白后以 `*` 开头（块注释的中间行）算 `comment`。
-/// - 在字符串外遇到 `//`、`#`、`--`（后跟空白或行尾）算 `comment`；遇到 `/*` 或 `<!--` 进入块注释，
-///   同行遇到 `*/` 或 `-->` 结束，未结束前算 `comment`。
-///   唯一例外：`#` 后面紧跟 ASCII 字母、`[`、`!`（如 `#include`、`#define`、`#[...]`、`#!`）不当成注释。
-/// - 在字符串外遇到 `"`、`'`、`` ` `` 进入字符串，内部处理 `\` 转义，遇到同种引号结束，未结束前算 `string`。
-/// - 其余算 `code`。
-///
-/// 已知偏差（不为它们加特例）：
-/// - 跨行块注释里不以 `*` 开头的行、跨行字符串的续行会判错（只看当前这一行）。
-/// - 把 `#` 或 `'` 用于非注释/非字符串的写法（如 Rust 生命周期 `'a`、原始字符串 `r#"..."#`、
-///   某些语言里的 `#` 或 `-- `）会判错。
-/// - 行首解引用 `*p = ...` 会被当成块注释中间行。
-pub fn within_at(line: &str, pos: usize) -> &'static str {
-    if line.trim_start().starts_with('*') {
-        return "comment";
-    }
-    enum Mode {
-        Code,
-        Str(u8),
-        Block,
-        Html,
-    }
-    let bytes = line.as_bytes();
-    let end = pos.min(bytes.len());
-    let mut mode = Mode::Code;
-    let mut i = 0;
-    while i < end {
-        match mode {
-            Mode::Code => {
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
-                    return "comment";
-                }
-                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                    mode = Mode::Block;
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == b'#' {
-                    let keep = matches!(
-                        bytes.get(i + 1),
-                        Some(b) if b.is_ascii_alphabetic() || *b == b'[' || *b == b'!'
-                    );
-                    if !keep {
-                        return "comment";
-                    }
-                }
-                if bytes[i] == b'-'
-                    && bytes.get(i + 1) == Some(&b'-')
-                    && bytes.get(i + 2).is_none_or(|b| b.is_ascii_whitespace())
-                {
-                    return "comment";
-                }
-                if bytes[i..].starts_with(b"<!--") {
-                    mode = Mode::Html;
-                    i += 4;
-                    continue;
-                }
-                if matches!(bytes[i], b'"' | b'\'' | b'`') {
-                    mode = Mode::Str(bytes[i]);
-                }
-                i += 1;
-            }
-            Mode::Str(q) => {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    mode = Mode::Code;
-                }
-                i += 1;
-            }
-            Mode::Block => {
-                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
-                    mode = Mode::Code;
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-            }
-            Mode::Html => {
-                if bytes[i..].starts_with(b"-->") {
-                    mode = Mode::Code;
-                    i += 3;
-                    continue;
-                }
-                i += 1;
-            }
-        }
-    }
-    match mode {
-        Mode::Code => "code",
-        Mode::Str(_) => "string",
-        Mode::Block | Mode::Html => "comment",
-    }
-}
-
-/// 一组改动删掉的行里有、加的行里没有的名字（定义和引用都算），各记第一次删在哪个文件、哪一行。
-/// `base`、`tip` 是改动之前、之后那两棵树的图。
-pub fn removed_names(base: &Graph, tip: &Graph, files: &[FileDiff]) -> HashMap<String, Place> {
-    let added: HashSet<String> = files
-        .iter()
-        .flat_map(|f| code::added_names(tip, f, true))
-        .flat_map(|(_, _, ns)| ns.into_iter().map(|n| n.name))
-        .collect();
-    let mut res = HashMap::new();
-    for f in files {
-        for (line, text, names) in code::removed_names(base, f, true) {
-            for n in names.into_iter().filter(|n| !added.contains(&n.name)) {
-                res.entry(n.name).or_insert_with(|| Place {
-                    file: f.path.clone(),
-                    line,
-                    text: text.to_string(),
-                });
-            }
-        }
-    }
-    res
-}
-
 /// 被删名字在改前图里的定义快照（用于区分方法与自由函数、跨 crate 与可见性）。
 #[derive(Debug, Clone)]
 pub struct DeletedDef {
@@ -261,22 +134,112 @@ pub struct DeletedDef {
     pub container: Option<String>,
 }
 
-/// 一方整个删掉的一个名字：首次删掉的文件以及改前图里被删的定义列表。
+/// 被删名字的来源范围：图已解析的文件必须对应被删定义，图不知道的文件按同语言文本比对。
 #[derive(Debug, Clone)]
-pub struct GoneName {
-    pub file: String,
-    pub defs: Vec<DeletedDef>,
+pub enum DeletedScope {
+    GraphDefs(Vec<DeletedDef>),
+    TextOnly,
 }
 
-/// 从 `base` 图中提取 `touched` 文件集合里对 `name` 的所有定义。
+/// 一组改动按语言分组删掉的一个名字。
+#[derive(Debug, Clone)]
+pub struct RemovedName {
+    pub lang: LangKey,
+    pub file: String,
+    pub text: String,
+    pub scope: DeletedScope,
+}
+
+/// 一组改动删掉的行里有、且真正被移除的名字（图知道的文件须删掉定义，图不知道的文件按同语言文本比对）。
+/// `base`、`tip` 是改动之前、之后那两棵树的图。
+pub fn removed_names(
+    base: &Graph,
+    tip: &Graph,
+    files: &[FileDiff],
+) -> HashMap<(LangKey, String), RemovedName> {
+    let added: HashSet<(LangKey, String)> = files
+        .iter()
+        .flat_map(|f| {
+            let lang = lang_key(&f.path);
+            code::added_names(tip, f, true)
+                .into_iter()
+                .flat_map(|(_, _, ns)| ns.into_iter())
+                .map(move |n| (lang.clone(), n.name))
+        })
+        .collect();
+    let mut raw: HashMap<(LangKey, String), (Place, bool)> = HashMap::new();
+    let mut touched_by_lang: HashMap<LangKey, HashSet<&str>> = HashMap::new();
+    for f in files {
+        let lang = lang_key(&f.path);
+        let is_unknown = code::known(base, &f.path).is_none();
+        touched_by_lang
+            .entry(lang.clone())
+            .or_default()
+            .insert(f.path.as_str());
+        for (line, text, names) in code::removed_names(base, f, true) {
+            for n in names {
+                let key = (lang.clone(), n.name);
+                let entry = raw.entry(key).or_insert_with(|| {
+                    (
+                        Place {
+                            file: f.path.clone(),
+                            line,
+                            text: text.to_string(),
+                        },
+                        false,
+                    )
+                });
+                entry.1 |= is_unknown;
+            }
+        }
+    }
+    let mut res = HashMap::new();
+    for ((lang, name), (at, had_unknown)) in raw {
+        let touched = &touched_by_lang[&lang];
+        let defs = deleted_defs_in(base, tip, touched, &lang, &name);
+        let (file, scope) = if !defs.is_empty() {
+            let file = if defs.iter().any(|d| d.path == at.file) {
+                at.file
+            } else {
+                defs[0].path.clone()
+            };
+            (file, DeletedScope::GraphDefs(defs))
+        } else if had_unknown && !added.contains(&(lang.clone(), name.clone())) {
+            (at.file, DeletedScope::TextOnly)
+        } else {
+            continue;
+        };
+        res.insert(
+            (lang.clone(), name),
+            RemovedName {
+                lang,
+                file,
+                text: at.text,
+                scope,
+            },
+        );
+    }
+    res
+}
+
+/// 从 `base` 图中提取 `touched` 同语言文件集合里、在 `tip` 对应位置不再存在的定义。
 pub(crate) fn deleted_defs_in(
     base: &Graph,
+    tip: &Graph,
     touched: &HashSet<&str>,
+    lang: &LangKey,
     name: &str,
 ) -> Vec<DeletedDef> {
+    let live = tip.defs_of(name);
     base.defs_of(name)
         .into_iter()
-        .filter(|d| touched.contains(d.path.as_str()))
+        .filter(|d| {
+            touched.contains(d.path.as_str())
+                && lang_key(&d.path) == *lang
+                && !live
+                    .iter()
+                    .any(|t| t.path == d.path && t.kind == d.kind && t.container == d.container)
+        })
         .map(|d| DeletedDef {
             path: d.path,
             kind: d.kind,
@@ -286,85 +249,30 @@ pub(crate) fn deleted_defs_in(
         .collect()
 }
 
-/// 判断一处引用是否能对上被删名字的任一定义（非图文件没有定义信息时保守放行）。
-pub(crate) fn matches_deleted_defs(
+/// 判断一处引用是否能对上被删名字（必须同语言；图定义还须通过调用形态、可见性与限定路径校验）。
+pub(crate) fn matches_removed(
     pkgs: &PackageMap,
     graph: &Graph,
     name: &str,
-    defs: &[DeletedDef],
+    removed: &RemovedName,
     usage: &RefInfo<'_>,
 ) -> bool {
-    if defs.is_empty() {
-        return true;
+    if lang_key(usage.path) != removed.lang {
+        return false;
     }
-    defs.iter().any(|d| {
-        let info = DefInfo {
-            name,
-            path: &d.path,
-            kind: d.kind,
-            signature: &d.signature,
-            container: d.container.as_deref(),
-        };
-        ref_matches_def(pkgs, graph, &info, usage)
-    })
-}
-
-/// 一组改动把哪些名字整个删掉了：删掉的行里有、加的行里没有、`tip` 整棵树的代码里也没有。
-pub fn gone(
-    repo: &Repo,
-    base: &Graph,
-    tip: &Graph,
-    files: &[FileDiff],
-    tip_commit: &str,
-) -> Result<HashMap<String, GoneName>> {
-    gone_filtered(repo, base, tip, files, tip_commit, None)
-}
-
-/// 同 `gone`，但只检查落在 `wanted` 里的候选名字；无交集时直接跳过整树 `git grep`。
-pub fn gone_in(
-    repo: &Repo,
-    base: &Graph,
-    tip: &Graph,
-    files: &[FileDiff],
-    tip_commit: &str,
-    wanted: &HashSet<&str>,
-) -> Result<HashMap<String, GoneName>> {
-    if wanted.is_empty() {
-        return Ok(HashMap::new());
+    match &removed.scope {
+        DeletedScope::TextOnly => true,
+        DeletedScope::GraphDefs(defs) => defs.iter().any(|d| {
+            let info = DefInfo {
+                name,
+                path: &d.path,
+                kind: d.kind,
+                signature: &d.signature,
+                container: d.container.as_deref(),
+            };
+            ref_matches_def(pkgs, graph, &info, usage)
+        }),
     }
-    gone_filtered(repo, base, tip, files, tip_commit, Some(wanted))
-}
-
-fn gone_filtered(
-    repo: &Repo,
-    base: &Graph,
-    tip: &Graph,
-    files: &[FileDiff],
-    tip_commit: &str,
-    wanted: Option<&HashSet<&str>>,
-) -> Result<HashMap<String, GoneName>> {
-    let touched: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
-    let mut cand: HashMap<String, GoneName> = removed_names(base, tip, files)
-        .into_iter()
-        .filter(|(n, _)| wanted.is_none_or(|w| w.contains(n.as_str())))
-        .map(|(n, at)| {
-            let defs = deleted_defs_in(base, &touched, &n);
-            (
-                n,
-                GoneName {
-                    file: at.file,
-                    defs,
-                },
-            )
-        })
-        .collect();
-    if cand.is_empty() {
-        return Ok(cand);
-    }
-    let list: Vec<&str> = cand.keys().map(String::as_str).collect();
-    let present = code::present(repo, tip, tip_commit, &list)?;
-    cand.retain(|n, _| !present.contains(n));
-    Ok(cand)
 }
 
 /// 被删的一方。
@@ -373,7 +281,10 @@ pub struct Deleter<'a> {
     pub change: Option<&'a str>,
     /// 主干这一方时，从哪个提交（用的一方开始时的基线）看到哪个提交（主干）。
     pub main_range: Option<(&'a str, &'a str)>,
-    pub gone: &'a HashMap<String, GoneName>,
+    pub base_graph: &'a Graph,
+    pub tip_graph: &'a Graph,
+    pub tip_commit: &'a str,
+    pub removed: &'a HashMap<(LangKey, String), RemovedName>,
 }
 
 /// 用的一方。
@@ -386,7 +297,7 @@ pub struct User<'a> {
 }
 
 /// 对一个用的一方，查所有删的一方，给出命中。
-/// 只算改动开始时的基线里原本就有的名字：这个改动自己新起的名字不算“还在用”。
+/// 只算改动开始时的基线里同语言原本就有的名字：这个改动自己新起的名字不算“还在用”。
 /// 用开始时的基线，不用最新一版的：工作目录跟上主干以后，基线里已经没有被删的名字了。
 pub fn check(
     repo: &Repo,
@@ -394,34 +305,55 @@ pub fn check(
     user: &User,
     deleters: &[Deleter],
 ) -> Result<Vec<Hit>> {
-    let mut pairs: Vec<(&Deleter, &str, &Use)> = Vec::new();
+    let mut pairs: Vec<(&Deleter, &str, &Use, &RemovedName)> = Vec::new();
     for d in deleters {
         for (n, list) in user.uses {
-            let Some(gone) = d.gone.get(n) else {
-                continue;
-            };
-            let matched = list.iter().find(|u| {
+            let mut matched_use = None;
+            for u in list {
+                let lang = lang_key(&u.place.file);
+                let Some(rem) = d.removed.get(&(lang, n.clone())) else {
+                    continue;
+                };
                 let rinfo = RefInfo {
                     path: &u.place.file,
                     kind: u.kind,
                     form: u.form,
                     qualifier: u.qualifier.as_deref(),
                 };
-                matches_deleted_defs(pkgs, user.origin_graph, n, &gone.defs, &rinfo)
-            });
-            if let Some(u) = matched {
-                pairs.push((d, n, u));
+                if !matches_removed(pkgs, d.base_graph, n, rem, &rinfo) {
+                    continue;
+                }
+                if !is_still_present(
+                    repo,
+                    pkgs,
+                    d.base_graph,
+                    d.tip_graph,
+                    d.tip_commit,
+                    rem,
+                    n,
+                    &rinfo,
+                    None,
+                )? {
+                    matched_use = Some((u, rem));
+                    break;
+                }
+            }
+            if let Some((u, rem)) = matched_use {
+                pairs.push((d, n, u, rem));
             }
         }
     }
     if pairs.is_empty() {
         return Ok(vec![]);
     }
-    let names: Vec<&str> = pairs.iter().map(|(_, n, _)| *n).collect();
-    let in_base = code::present(repo, user.origin_graph, user.origin, &names)?;
+    let queries: Vec<(LangKey, &str)> = pairs
+        .iter()
+        .map(|(_, n, _, rem)| (rem.lang.clone(), *n))
+        .collect();
+    let in_base = code::present_in_lang(repo, user.origin_graph, user.origin, &queries)?;
     let mut hits = Vec::new();
-    for (d, n, u) in pairs {
-        if !in_base.contains(n) {
+    for (d, n, u, rem) in pairs {
+        if !in_base.contains(&(rem.lang.clone(), n.to_string())) {
             continue;
         }
         let (other, other_landed) = match (d.change, d.main_range) {
@@ -443,7 +375,7 @@ pub fn check(
             other_landed,
             at: u.place.clone(),
             other_at: Place {
-                file: d.gone[n].file.clone(),
+                file: rem.file.clone(),
                 ..Place::default()
             },
             within: Some(u.within.to_string()),
