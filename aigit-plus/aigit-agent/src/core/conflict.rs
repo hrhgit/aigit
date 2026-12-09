@@ -14,6 +14,7 @@ use super::run::{Aigit, now};
 use super::state::{DirState, MainConflict};
 use super::word::{CORE, MAIN, Word};
 use super::words;
+use serde_json::json;
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
@@ -111,7 +112,7 @@ pub fn peers(state: &mut DirState, aigit: &Aigit, look: &Look, files: &[String])
     let keep: Vec<String> = look
         .peers
         .iter()
-        .map(|(w, _)| format!("peer:{w}"))
+        .map(|p| format!("peer:{}", p.with))
         .collect();
     state
         .inbox
@@ -120,14 +121,41 @@ pub fn peers(state: &mut DirState, aigit: &Aigit, look: &Look, files: &[String])
     let Some(own) = look.change.clone() else {
         return;
     };
-    for (with, paths) in &look.peers {
-        let key = format!("peer:{with}");
-        let mut paths = paths.clone();
+    if let Some(seq) = look.change_opened_seq {
+        cache_opened(state, &own, seq);
+    }
+    for peer in &look.peers {
+        if let Some(seq) = peer.opened_seq {
+            cache_opened(state, &peer.with, seq);
+        }
+    }
+    // Batch-resolve any change ids whose `opened_seq` was not already supplied
+    // in `Look` or cached in `state.repo.opened` (0 subprocesses on current kernels).
+    let mut need_opened: Vec<&str> = Vec::new();
+    for peer in &look.peers {
+        let key = format!("peer:{}", peer.with);
+        let held = state.word(CORE, &key).is_some();
+        if !held && peer.paths.iter().any(|p| files.contains(p)) {
+            if !state.repo.opened.contains_key(&own) && !need_opened.contains(&own.as_str()) {
+                need_opened.push(&own);
+            }
+            if !state.repo.opened.contains_key(&peer.with)
+                && !need_opened.contains(&peer.with.as_str())
+            {
+                need_opened.push(&peer.with);
+            }
+        }
+    }
+    if !need_opened.is_empty() {
+        fetch_opened_batch(state, aigit, &need_opened);
+    }
+    for peer in &look.peers {
+        let key = format!("peer:{}", peer.with);
+        let mut paths = peer.paths.clone();
         paths.sort();
         let held = state.word(CORE, &key).is_some();
         if !held
-            && (!paths.iter().any(|p| files.contains(p))
-                || !started_later(state, aigit, &own, with))
+            && (!paths.iter().any(|p| files.contains(p)) || !started_later(state, &own, &peer.with))
         {
             continue;
         }
@@ -139,23 +167,32 @@ pub fn peers(state: &mut DirState, aigit: &Aigit, look: &Look, files: &[String])
 
 /// This change started after the other one. Unknown order: say it did, so
 /// that someone is told.
-fn started_later(state: &mut DirState, aigit: &Aigit, own: &str, other: &str) -> bool {
-    match (opened(state, aigit, own), opened(state, aigit, other)) {
+fn started_later(state: &DirState, own: &str, other: &str) -> bool {
+    match (state.repo.opened.get(own), state.repo.opened.get(other)) {
         (Some(a), Some(b)) => a > b,
         _ => true,
     }
 }
 
-/// The number of a change's `opened` event: the order changes started in.
-fn opened(state: &mut DirState, aigit: &Aigit, change: &str) -> Option<i64> {
-    if let Some(seq) = state.repo.opened.get(change) {
-        return Some(*seq);
+fn fetch_opened_batch(state: &mut DirState, aigit: &Aigit, ids: &[&str]) {
+    let Ok(out) = aigit.request(&json!({"op": "latest", "ids": ids})) else {
+        return;
+    };
+    for item in out["changes"].as_array().into_iter().flatten() {
+        if item["ok"] != true {
+            continue;
+        }
+        if let (Some(id), Some(seq)) = (item["id"].as_str(), item["change"]["opened_seq"].as_i64())
+        {
+            cache_opened(state, id, seq);
+        }
     }
-    let out = aigit
-        .json(&["events", "--change", change, "--since", "0", "--limit", "1"])
-        .ok()?;
-    let first = out["events"].as_array()?.first()?;
-    let seq = (first["kind"] == "opened").then(|| first["seq"].as_i64())??;
+}
+
+fn cache_opened(state: &mut DirState, change: &str, seq: i64) {
+    if state.repo.opened.contains_key(change) {
+        return;
+    }
     while state.repo.opened.len() >= 64 {
         let Some(oldest) = state
             .repo
@@ -169,5 +206,4 @@ fn opened(state: &mut DirState, aigit: &Aigit, change: &str) -> Option<i64> {
         state.repo.opened.remove(&oldest);
     }
     state.repo.opened.insert(change.to_string(), seq);
-    Some(seq)
 }

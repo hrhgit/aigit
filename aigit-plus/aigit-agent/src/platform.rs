@@ -4,8 +4,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub use aigit_plugin_kit::platform::detach;
-
 /// 系统级 git 配置文件路径（Unix 为 `/etc/gitconfig`；其余平台返回 `None`）。
 pub fn system_git_config() -> Option<PathBuf> {
     imp::system_git_config()

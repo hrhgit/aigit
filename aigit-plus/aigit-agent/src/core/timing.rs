@@ -6,14 +6,14 @@
 //! (`enqueue` with `version`), so whatever is written afterwards stays out.
 
 use super::conflict;
-use super::look::Look;
-use super::outcome::{self, EntryOutcome, OutcomeApplied};
+use super::look::{self, Look};
+use super::outcome::{self, EntryOutcome, FailureDetail, OutcomeApplied};
 use super::place::Place;
 use super::run::{Aigit, MAIN_REF, git, now};
 use super::state::{DirState, Request};
 use super::word::CORE;
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub use super::check_cmd::{is_check, is_check_lazy};
 pub use super::outcome::{
@@ -165,12 +165,6 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
     };
     match aigit.queue_wait(entry, timeout, true) {
         Ok((_, val)) => {
-            // 兼容过渡：旧版 `aigit` 不含 `queue wait` 子命令时会返回 `usage`，
-            // 回退到旧的 `events --wait` + `entry` 轮询。
-            // 删除条件：确认所有已部署的 `aigit` 都包含 `aigit queue wait` 后删掉 `wait_legacy`。
-            if val["error"].as_str() == Some("usage") {
-                return wait_legacy(aigit, entry, limit);
-            }
             if val["error"].as_str() == Some("not_found") {
                 return Some(json!({"entry": entry, "state": "canceled"}));
             }
@@ -184,111 +178,6 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
                 .cloned()
         }
         Err(_) => None,
-    }
-}
-
-/// Event kinds irrelevant when establishing a legacy wait cursor.
-const WAIT_EXCLUDED_EVENTS: &[&str] = &[
-    "main_advanced",
-    "landings_dropped",
-    "reverted",
-    "branch_apart",
-    "version",
-    "conflict_found",
-    "conflict_cleared",
-];
-
-fn latest_seq(aigit: &Aigit, change: &str, until: Instant) -> Option<i64> {
-    let mut since = 0i64;
-    loop {
-        if Instant::now() >= until {
-            return None;
-        }
-        let out = aigit
-            .request(&json!({
-                "op": "events",
-                "change": change,
-                "since": since,
-                "limit": 1000,
-                "exclude": WAIT_EXCLUDED_EVENTS,
-            }))
-            .ok()?;
-        let next = out["next"].as_i64().unwrap_or(since);
-        let count = out["events"].as_array().map_or(0, Vec::len);
-        if count < 1000 || next <= since {
-            return Some(next);
-        }
-        since = next;
-    }
-}
-
-fn wait_legacy(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
-    let until = Instant::now() + limit;
-    let first = aigit.request(&json!({"op": "entry", "entry": entry}));
-    if let Ok(val) = &first
-        && (outcome::entry_done(val) || limit.is_zero())
-    {
-        return Some(val.clone());
-    }
-    if limit.is_zero() {
-        return None;
-    }
-    let change = first
-        .as_ref()
-        .ok()
-        .and_then(|e| e["change"].as_str())
-        .map(str::to_owned);
-    let mut cursor = change.and_then(|c| {
-        let seq = latest_seq(aigit, &c, until)?;
-        Some((c, seq))
-    });
-    if cursor.is_some()
-        && let Ok(val) = aigit.request(&json!({"op": "entry", "entry": entry}))
-        && outcome::entry_done(&val)
-    {
-        return Some(val);
-    }
-
-    loop {
-        let remaining = until.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        if let Some((change, since)) = cursor.as_mut()
-            && remaining >= Duration::from_secs(1)
-        {
-            let wait_secs = remaining.as_secs().min(30);
-            let since_str = since.to_string();
-            let wait_str = wait_secs.to_string();
-            match aigit.json(&[
-                "events",
-                "--change",
-                change.as_str(),
-                "--since",
-                &since_str,
-                "--wait",
-                &wait_str,
-            ]) {
-                Ok(ev) => {
-                    *since = ev["next"].as_i64().unwrap_or(*since);
-                    if let Ok(val) = aigit.request(&json!({"op": "entry", "entry": entry}))
-                        && outcome::entry_done(&val)
-                    {
-                        return Some(val);
-                    }
-                    continue;
-                }
-                Err(_) => {
-                    cursor = None;
-                }
-            }
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(200)));
-        if let Ok(val) = aigit.request(&json!({"op": "entry", "entry": entry}))
-            && outcome::entry_done(&val)
-        {
-            return Some(val);
-        }
     }
 }
 
@@ -319,31 +208,30 @@ pub fn results_with_mode(
         .collect();
     let mut printed_env_fault = false;
     for (entry_id, version) in &entries {
-        let (st, reason_code, reason_text, entry_main) =
-            if let Some(e) = prefetched.filter(|e| e["entry"].as_i64() == Some(*entry_id)) {
-                extract_entry_outcome(e)
-            } else {
-                let known = look
-                    .and_then(|l| l.queue.as_ref())
-                    .filter(|(entry, _, _)| entry == entry_id)
-                    .map(|(_, st, _)| st.clone());
-                match known {
-                    Some(st) if !matches!(st.as_str(), "rejected" | "canceled") => {
-                        (st, String::new(), String::new(), None)
-                    }
-                    _ => fetch_entry_outcome(aigit, *entry_id),
+        let fetched = if let Some(e) = prefetched.filter(|e| e["entry"].as_i64() == Some(*entry_id))
+        {
+            extract_entry_outcome(e)
+        } else {
+            let known = look
+                .and_then(|l| l.queue.as_ref())
+                .filter(|(entry, _, _)| entry == entry_id)
+                .map(|(_, st, _)| st.clone());
+            match known {
+                Some(st) if !matches!(st.as_str(), "rejected" | "canceled") => {
+                    FetchedOutcome::state_only(st)
                 }
-            };
-        let main_ref = entry_main
+                _ => fetch_entry_outcome(aigit, *entry_id),
+            }
+        };
+        let main_ref = fetched
+            .main
             .as_deref()
             .or_else(|| look.and_then(|l| l.main.as_deref()));
         let applied = apply_fetched_outcome(
             state,
             *entry_id,
-            &st,
+            &fetched,
             Some(version.as_str()),
-            &reason_code,
-            &reason_text,
             main_ref,
             from_turn_end,
         );
@@ -394,31 +282,45 @@ fn reconcile_landed_from_look(state: &mut DirState, look: Option<&Look>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct FetchedOutcome {
+    state: String,
+    reason_code: String,
+    reason_text: String,
+    main: Option<String>,
+    paths: Vec<String>,
+    infra: bool,
+}
+
+impl FetchedOutcome {
+    fn state_only(state: String) -> Self {
+        Self {
+            state,
+            ..Self::default()
+        }
+    }
+}
+
 fn apply_fetched_outcome(
     state: &mut DirState,
     entry_id: i64,
-    st: &str,
+    fetched: &FetchedOutcome,
     version: Option<&str>,
-    reason_code: &str,
-    reason_text: &str,
     main_ref: Option<&str>,
     from_turn_end: bool,
 ) -> OutcomeApplied {
-    let entry_outcome = match st {
+    let detail = FailureDetail {
+        reason_code: &fetched.reason_code,
+        why_text: &fetched.reason_text,
+        main_commit: main_ref,
+        paths: &fetched.paths,
+        infra: fetched.infra,
+    };
+    let entry_outcome = match fetched.state.as_str() {
         "landed" => EntryOutcome::Landed { version },
         "noop" => EntryOutcome::Noop { version },
-        "rejected" => EntryOutcome::Rejected {
-            version,
-            reason_code,
-            why_text: reason_text,
-            main_commit: main_ref,
-        },
-        "canceled" => EntryOutcome::Canceled {
-            version,
-            reason_code,
-            why_text: reason_text,
-        },
+        "rejected" => EntryOutcome::Rejected { version, detail },
+        "canceled" => EntryOutcome::Canceled { version, detail },
         _ => return OutcomeApplied::default(),
     };
     outcome::apply_entry_outcome(
@@ -430,22 +332,25 @@ fn apply_fetched_outcome(
     )
 }
 
-fn extract_entry_outcome(e: &Value) -> (String, String, String, Option<String>) {
-    (
-        e["state"].as_str().unwrap_or("").to_string(),
-        e["reason"].as_str().unwrap_or("").to_string(),
-        outcome::why(e),
-        e["detail"]["main"].as_str().map(str::to_string),
-    )
+fn extract_entry_outcome(e: &Value) -> FetchedOutcome {
+    let mut paths = look::strings(&e["detail"]["paths"]);
+    paths.sort();
+    paths.dedup();
+    FetchedOutcome {
+        state: e["state"].as_str().unwrap_or("").to_string(),
+        reason_code: e["reason"].as_str().unwrap_or("").to_string(),
+        reason_text: outcome::why(e),
+        main: e["detail"]["main"].as_str().map(str::to_string),
+        paths,
+        infra: e["detail"]["infra"] == Value::Bool(true),
+    }
 }
 
-fn fetch_entry_outcome(aigit: &Aigit, entry: i64) -> (String, String, String, Option<String>) {
+fn fetch_entry_outcome(aigit: &Aigit, entry: i64) -> FetchedOutcome {
     match aigit.request(&json!({"op": "entry", "entry": entry})) {
         Ok(e) => extract_entry_outcome(&e),
-        Err(e) if e.starts_with("not_found") => {
-            ("canceled".into(), String::new(), String::new(), None)
-        }
-        Err(_) => (String::new(), String::new(), String::new(), None),
+        Err(e) if e.starts_with("not_found") => FetchedOutcome::state_only("canceled".into()),
+        Err(_) => FetchedOutcome::default(),
     }
 }
 
@@ -467,25 +372,22 @@ fn reconcile_queue_from_look(
         "landed" | "noop" => apply_fetched_outcome(
             state,
             *entry,
-            st,
+            &FetchedOutcome::state_only(st.clone()),
             Some(version.as_str()),
-            "",
-            "",
             None,
             from_turn_end,
         ),
         "rejected" | "canceled" => {
-            let (_, reason_code, reason_text, entry_main) = fetch_entry_outcome(aigit, *entry);
-            let main_ref = entry_main
+            let fetched = fetch_entry_outcome(aigit, *entry);
+            let main_ref = fetched
+                .main
                 .as_deref()
                 .or_else(|| look.and_then(|l| l.main.as_deref()));
             apply_fetched_outcome(
                 state,
                 *entry,
-                st,
+                &fetched,
                 Some(version.as_str()),
-                &reason_code,
-                &reason_text,
                 main_ref,
                 from_turn_end,
             )

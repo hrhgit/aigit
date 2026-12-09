@@ -38,6 +38,19 @@ pub fn entry_done(entry: &Value) -> bool {
     )
 }
 
+/// Structured detail attached to a `rejected` or `canceled` queue entry/event.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FailureDetail<'a> {
+    pub reason_code: &'a str,
+    pub why_text: &'a str,
+    pub main_commit: Option<&'a str>,
+    /// Specific files blamed by a `pre-land` hook (`detail.paths`); empty means
+    /// hang the failure word on all files in the landing request.
+    pub paths: &'a [String],
+    /// `detail.infra == true` emitted by the kernel for hook infrastructure faults.
+    pub infra: bool,
+}
+
 /// Terminal outcome of a single queue entry, unified across `aigit request`
 /// polling (`results_with_mode`), `aigit status` recovery (`reconcile_queue_from_look`),
 /// and `on-event` (`events.rs`).
@@ -50,14 +63,11 @@ pub enum EntryOutcome<'a> {
     },
     Rejected {
         version: Option<&'a str>,
-        reason_code: &'a str,
-        why_text: &'a str,
-        main_commit: Option<&'a str>,
+        detail: FailureDetail<'a>,
     },
     Canceled {
         version: Option<&'a str>,
-        reason_code: &'a str,
-        why_text: &'a str,
+        detail: FailureDetail<'a>,
     },
 }
 
@@ -115,36 +125,23 @@ pub fn apply_entry_outcome(
         EntryOutcome::Noop { .. } => {
             apply_settled_outcome(state, req_pos, entry, outcome_ver, false)
         }
-        EntryOutcome::Rejected {
-            reason_code,
-            why_text,
-            main_commit,
-            ..
-        } => apply_failed_outcome(
+        EntryOutcome::Rejected { detail, .. } => apply_failed_outcome(
             state,
             req_pos,
             entry,
             outcome_ver,
             "rejected",
-            reason_code,
-            why_text,
-            main_commit,
+            detail,
             fallback_files,
             from_turn_end,
         ),
-        EntryOutcome::Canceled {
-            reason_code,
-            why_text,
-            ..
-        } => apply_failed_outcome(
+        EntryOutcome::Canceled { detail, .. } => apply_failed_outcome(
             state,
             req_pos,
             entry,
             outcome_ver,
             "canceled",
-            reason_code,
-            why_text,
-            None,
+            detail,
             fallback_files,
             from_turn_end,
         ),
@@ -219,30 +216,22 @@ fn apply_failed_outcome(
     entry: Option<i64>,
     outcome_ver: Option<&str>,
     state_name: &str,
-    reason_code: &str,
-    why_text: &str,
-    main_commit: Option<&str>,
+    detail: FailureDetail<'_>,
     fallback_files: impl FnOnce(&str) -> Vec<String>,
     from_turn_end: bool,
 ) -> OutcomeApplied {
     let was_tracked = req_pos.is_some();
     let req = take_or_recover_request(state, req_pos, entry, outcome_ver, fallback_files);
-    if state_name == "canceled" && (matches!(reason_code, "replaced" | "closed") || !was_tracked) {
+    if state_name == "canceled"
+        && (matches!(detail.reason_code, "replaced" | "closed") || !was_tracked)
+    {
         return OutcomeApplied {
             handled: true,
             env_fault: false,
         };
     }
     restore_batch_on_failure(state, &req);
-    let env_fault = handle_terminal_failure(
-        state,
-        &req,
-        state_name,
-        reason_code,
-        why_text,
-        main_commit,
-        from_turn_end,
-    );
+    let env_fault = handle_terminal_failure(state, &req, state_name, detail, from_turn_end);
     OutcomeApplied {
         handled: true,
         env_fault,
@@ -305,7 +294,9 @@ pub fn why(entry: &Value) -> String {
     let reason = entry["reason"].as_str().unwrap_or("");
     let by = detail["by"].as_str().filter(|s| !s.is_empty());
     match (by, message.is_empty()) {
-        (_, true) => reason.to_string(),
+        (Some(by), true) if !reason.is_empty() => format!("{by}：{reason}"),
+        (Some(by), true) => by.to_string(),
+        (None, true) => reason.to_string(),
         (Some(by), false) => {
             let already_named = message == format!("aigit-{by}")
                 || message.starts_with(&format!("aigit-{by}："))
@@ -321,8 +312,8 @@ pub fn why(entry: &Value) -> String {
 }
 
 /// Build the `land-failed` todo for a request that ended as `rejected` or
-/// `canceled`.
-pub fn fail_word(request: &Request, state_name: &str, reason: &str) -> Word {
+/// `canceled`, attaching it to `files` (either `detail.paths` or `request.files`).
+pub fn fail_word(request: &Request, files: &[String], state_name: &str, reason: &str) -> Word {
     let reason = if reason.is_empty() {
         state_name
     } else {
@@ -333,7 +324,7 @@ pub fn fail_word(request: &Request, state_name: &str, reason: &str) -> Word {
         words::not_landed(&request.signal),
         words::quoted(reason)
     );
-    Word::new(CORE, LAND_FAILED, true, request.files.clone(), text)
+    Word::new(CORE, LAND_FAILED, true, files.to_vec(), text)
 }
 
 /// Whether a rejected landing was caused by an environment / infrastructure /
@@ -386,26 +377,26 @@ pub fn handle_terminal_failure(
     state: &mut DirState,
     request: &Request,
     state_name: &str,
-    reason_code: &str,
-    why_text: &str,
-    main_commit: Option<&str>,
+    detail: FailureDetail<'_>,
     from_turn_end: bool,
 ) -> bool {
-    if state_name == "canceled" && reason_code == "replaced" {
+    if state_name == "canceled" && detail.reason_code == "replaced" {
         return false;
     }
-    let shown = if why_text.is_empty() {
-        if reason_code.is_empty() {
+    let shown = if detail.why_text.is_empty() {
+        if detail.reason_code.is_empty() {
             state_name
         } else {
-            reason_code
+            detail.reason_code
         }
     } else {
-        why_text
+        detail.why_text
     };
-    let env_fault = state_name == "rejected" && is_env_fault(reason_code, why_text);
+    let env_fault = state_name == "rejected"
+        && (detail.infra || is_env_fault(detail.reason_code, detail.why_text));
     if state_name == "rejected" {
-        let main = main_commit
+        let main = detail
+            .main_commit
             .filter(|s| !s.is_empty())
             .or(state.repo.main.as_deref())
             .unwrap_or("")
@@ -417,17 +408,22 @@ pub fn handle_terminal_failure(
             env_fault,
         });
     }
+    let word_files = if !detail.paths.is_empty() {
+        detail.paths
+    } else {
+        &request.files
+    };
     if env_fault {
         state.raise("land_env", words::alarm_land_env(shown));
         state.withdraw(CORE, LAND_FAILED);
         if from_turn_end {
             eprintln!("aigit-agent: 落地因环境故障被退回（{shown}），已记入警报，先放行回合结束");
-        } else if !request.files.is_empty() {
+        } else if !word_files.is_empty() {
             let note = Word::new(
                 CORE,
                 LAND_ENV,
                 false,
-                request.files.clone(),
+                word_files.to_vec(),
                 words::land_env_note(shown),
             );
             state.put(note, false);
@@ -435,7 +431,7 @@ pub fn handle_terminal_failure(
     } else {
         state.clear_alarm("land_env");
         state.withdraw(CORE, LAND_ENV);
-        state.put(fail_word(request, state_name, shown), false);
+        state.put(fail_word(request, word_files, state_name, shown), false);
     }
     env_fault
 }
@@ -498,5 +494,34 @@ mod tests {
         assert!(!is_env_fault("main_moved", "main moved"));
         // Actionable code rejection must remain actionable.
         assert!(!is_env_fault("hook", "aigit-fmt：src/lib.rs 需要格式化"));
+    }
+
+    #[test]
+    fn detail_infra_classifies_env_fault_regardless_of_message_wording() {
+        let mut st = DirState::fresh("/tmp/demo");
+        let req = Request {
+            entry: 1,
+            version: "v1".into(),
+            signal: "turn_end".into(),
+            at: 10,
+            files: vec!["a.rs".into(), "b.rs".into()],
+            head: None,
+        };
+        let env = handle_terminal_failure(
+            &mut st,
+            &req,
+            "rejected",
+            FailureDetail {
+                reason_code: "hook",
+                why_text: "custom plugin infra crash",
+                main_commit: Some("m1"),
+                paths: &["b.rs".into()],
+                infra: true,
+            },
+            false,
+        );
+        assert!(env);
+        assert!(st.alarm_text("land_env").is_some());
+        assert_eq!(st.word(CORE, LAND_ENV).unwrap().paths, vec!["b.rs"]);
     }
 }

@@ -3,10 +3,21 @@
 
 use serde_json::Value;
 
+/// One conflict with another open change reported by `aigit status`/`publish`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerConflict {
+    pub with: String,
+    pub paths: Vec<String>,
+    /// The other change's `opened` event sequence number when supplied by the kernel.
+    pub opened_seq: Option<i64>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Look {
     /// The directory's open change.
     pub change: Option<String>,
+    /// This change's `opened` event sequence number when supplied by the kernel.
+    pub change_opened_seq: Option<i64>,
     /// Its newest version: commit, number within the change, tree.
     pub version: Option<String>,
     pub version_seq: i64,
@@ -24,8 +35,8 @@ pub struct Look {
     pub caught_up_from: Option<String>,
     /// Files in conflict with main.
     pub main_conflict: Vec<String>,
-    /// Conflicts with other open changes: the other change and the files.
-    pub peers: Vec<(String, Vec<String>)>,
+    /// Conflicts with other open changes: the other change, paths, and `opened_seq`.
+    pub peers: Vec<PeerConflict>,
     /// The change's newest landing request: entry, state, version.
     pub queue: Option<(i64, String, String)>,
     /// Unreverted versions of this change already recorded as landed on main.
@@ -53,6 +64,9 @@ impl Look {
         let open = status["change"]["state"] == "open";
         let mut look = Look {
             change: open.then(|| text(&status["change"]["id"])).flatten(),
+            change_opened_seq: open
+                .then(|| status["change"]["opened_seq"].as_i64())
+                .flatten(),
             published: text(&value["published"]),
             base: text(&value["base"]),
             main: text(&value["main"]),
@@ -70,7 +84,11 @@ impl Look {
             let paths = strings(&conflict["paths"]);
             match conflict["with"].as_str() {
                 None => look.main_conflict.extend(paths),
-                Some(with) => look.peers.push((with.to_string(), paths)),
+                Some(with) => look.peers.push(PeerConflict {
+                    with: with.to_string(),
+                    paths,
+                    opened_seq: conflict["opened_seq"].as_i64(),
+                }),
             }
         }
         look.main_conflict.sort();

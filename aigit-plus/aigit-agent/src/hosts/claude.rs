@@ -19,37 +19,33 @@ impl Host for Claude {
     }
 
     fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        let obj = object(payload)?;
-        let event_name = super::payload_first(obj, "hook_event_name", hook)?;
-        // For a tool hook: whether the call is over, and whether it failed.
-        let (moment, phase) = match event_name {
-            "SessionStart" => (Moment::SessionStart, None),
-            "UserPromptSubmit" => (Moment::TurnStart, None),
-            "PostToolBatch" => (Moment::BeforeModel, None),
-            "PreToolUse" => (Moment::BeforeTool, Some(None)),
-            "PostToolUse" => (Moment::AfterTool, Some(Some(false))),
-            "PostToolUseFailure" => (Moment::AfterTool, Some(Some(true))),
-            "SubagentStop" | "Stop" | "StopFailure" => (Moment::TurnEnd, None),
-            "SessionEnd" => (Moment::SessionEnd, None),
-            _ => return Ok(None),
+        parse_payload(self.name(), hook, payload, true)
+    }
+
+    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
+        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
+            Some(ev) => ev,
+            None => return Ok(None),
         };
-        let end = event_name == "SubagentStop";
-        let subagent = super::agent_field(obj, end, opt_str, |actor| {
-            super::lineage::claude(actor, payload);
-        })?;
-        Ok(Some(HookEvent {
-            host: self.name().into(),
-            moment,
-            hook_name: event_name.into(),
-            session: opt_str(obj, "session_id")?,
-            subagent,
-            cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
-            tool: phase.map(|after| parse_tool(obj, after)).transpose()?,
-            turn_end: (moment == Moment::TurnEnd)
-                .then(|| parse_turn_end(obj, event_name))
-                .transpose()?,
-            raw: payload.clone(),
-        }))
+        ev.raw = payload;
+        Ok(Some(ev))
+    }
+
+    fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
+        let mut actor = event.subagent.clone()?;
+        super::lineage::claude(&mut actor, &event.raw)?;
+        Some((actor.parent, actor.parent_is_root))
+    }
+
+    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
+        BEFORE_TOOL_NEEDLES
+    }
+
+    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
+        matches!(
+            tool.name.as_str(),
+            "Bash" | "PowerShell" | "MultiEdit" | "REPL"
+        )
     }
 
     fn context_at(&self) -> &'static [Moment] {
@@ -81,6 +77,60 @@ impl Host for Claude {
     fn wake(&self, call: &WakeCall) -> Result<(), String> {
         wake::wake(call.session, call.address, call.text)
     }
+}
+
+/// Byte needles in Claude `PreToolUse` stdin that need parsing: background
+/// launches (`run_in_background`, `Monitor`) and foreground-held shell /
+/// multi-file tools (`Bash`, `PowerShell`, `MultiEdit`, `REPL`). Maintained
+/// right beside [`parse_tool`] (M-05).
+const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
+    b"run_in_background",
+    b"\"Monitor\"",
+    b"\"Bash\"",
+    b"\"PowerShell\"",
+    b"\"MultiEdit\"",
+    b"\"REPL\"",
+];
+
+fn parse_payload(
+    host_name: &str,
+    hook: Option<&str>,
+    payload: &Value,
+    eager: bool,
+) -> Result<Option<HookEvent>, String> {
+    let obj = object(payload)?;
+    let event_name = super::payload_first(obj, "hook_event_name", hook)?;
+    // For a tool hook: whether the call is over, and whether it failed.
+    let (moment, phase) = match event_name {
+        "SessionStart" => (Moment::SessionStart, None),
+        "UserPromptSubmit" => (Moment::TurnStart, None),
+        "PostToolBatch" => (Moment::BeforeModel, None),
+        "PreToolUse" => (Moment::BeforeTool, Some(None)),
+        "PostToolUse" => (Moment::AfterTool, Some(Some(false))),
+        "PostToolUseFailure" => (Moment::AfterTool, Some(Some(true))),
+        "SubagentStop" | "Stop" | "StopFailure" => (Moment::TurnEnd, None),
+        "SessionEnd" => (Moment::SessionEnd, None),
+        _ => return Ok(None),
+    };
+    let end = event_name == "SubagentStop";
+    let subagent = super::agent_field(obj, end, opt_str, |actor| {
+        if eager {
+            super::lineage::claude(actor, payload);
+        }
+    })?;
+    Ok(Some(HookEvent {
+        host: host_name.into(),
+        moment,
+        hook_name: event_name.into(),
+        session: opt_str(obj, "session_id")?,
+        subagent,
+        cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
+        tool: phase.map(|after| parse_tool(obj, after)).transpose()?,
+        turn_end: (moment == Moment::TurnEnd)
+            .then(|| parse_turn_end(obj, event_name))
+            .transpose()?,
+        raw: if eager { payload.clone() } else { Value::Null },
+    }))
 }
 
 /// `after`: `None` before the call, else whether it failed.

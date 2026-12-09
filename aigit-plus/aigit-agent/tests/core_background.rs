@@ -18,14 +18,19 @@ fn background(scene: &Scene, dir: &str, session: &str, command: &str) {
     scene.hook(&payload);
 }
 
-/// Whether someone holds the wait lock in `dir`'s git directory.
+/// Whether the kernel currently has any active `aigit hold` on `dir`.
 fn held(scene: &Scene, dir: &str) -> bool {
-    let gitdir = scene.git(&scene.dir(dir), &["rev-parse", "--absolute-git-dir"]);
-    let path = std::path::Path::new(gitdir.trim()).join("aigit-wait.lock");
-    let Ok(file) = OpenOptions::new().write(true).open(path) else {
-        return false;
-    };
-    file.try_lock().is_err()
+    scene.aigit(&scene.dir(dir), &["hold"])["held"] == true
+}
+
+/// Active kernel hold keys on `dir`.
+fn hold_keys(scene: &Scene, dir: &str) -> Vec<String> {
+    scene.aigit(&scene.dir(dir), &["hold"])["holds"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|h| h["key"].as_str().map(str::to_string))
+        .collect()
 }
 
 /// b lands a new `g.txt`; whether it then came into a. Looked at once
@@ -232,36 +237,59 @@ fn agy_background_turn_end_skips_landing_until_fully_idle() {
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 9; }\n");
 }
 
-/// Followups #15: when the host declares `run_in_background: true` in
-/// `PreToolUse`, `hold` is acquired before the tool starts executing so
-/// landings from other directories cannot merge into the worktree during the
-/// `PreToolUse` -> `PostToolUse` window; ordinary `PreToolUse` still takes no
-/// hold and creates no state file.
+/// Followups #15 & foreground tool hold:
+/// - Single-file `Edit` / `Read` `PreToolUse` short-circuits with zero hold and no state file.
+/// - Foreground `Bash` `PreToolUse` acquires a per-call foreground hold (`aigit-agent-tool-...`)
+///   so catch-up merges stay out while the command runs, and `PostToolUse` releases it.
+/// - Declared background `PreToolUse` acquires the background hold (`aigit-agent`) immediately.
 #[test]
 fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
     let scene = Scene::new("bg-pre-tool", &["a", "b", "c"]);
 
-    // Ordinary PreToolUse (Edit / foreground Bash) must not acquire hold or touch state.
+    // Ordinary single-file PreToolUse (Edit) must not acquire hold or touch state.
     assert!(scene.pre_edit("a", "sa", "f.txt").is_null());
     assert!(!held(&scene, "a"));
     assert!(!scene.state_file("a").exists());
 
+    // Foreground Bash PreToolUse acquires a foreground tool hold and blocks catch-up until PostToolUse.
     let mut pre_fg = common::base(&scene.dir("a"), "sa", "PreToolUse");
     pre_fg["tool_name"] = json!("Bash");
+    pre_fg["tool_use_id"] = json!("call-fg-1");
     pre_fg["tool_input"] = json!({"command": "cargo test", "run_in_background": false});
     assert!(scene.hook(&pre_fg).is_null());
-    assert!(!held(&scene, "a"));
-    assert!(!scene.state_file("a").exists());
+    assert!(scene.state("a")["session"]["background"].is_null());
+    assert!(
+        hold_keys(&scene, "a")
+            .iter()
+            .any(|k| k.starts_with("aigit-agent-tool-")),
+        "foreground Bash PreToolUse must acquire a foreground tool hold: {:?}",
+        hold_keys(&scene, "a")
+    );
+    assert!(!b_lands_and_a_follows(&scene, "from b during fg bash\n"));
 
-    // Declared background PreToolUse acquires hold immediately, before PostToolUse ever runs.
+    let mut post_fg = post_tool(
+        &scene.dir("a"),
+        "sa",
+        "Bash",
+        json!({"command": "cargo test", "run_in_background": false}),
+    );
+    post_fg["tool_use_id"] = json!("call-fg-1");
+    assert!(scene.hook(&post_fg).is_null());
+    assert!(
+        !held(&scene, "a"),
+        "PostToolUse must release foreground hold"
+    );
+
+    // Declared background PreToolUse acquires background hold (`aigit-agent`), before PostToolUse ever runs.
     let mut pre_bg = common::base(&scene.dir("a"), "sa", "PreToolUse");
     pre_bg["tool_name"] = json!("Bash");
     pre_bg["tool_input"] = json!({"command": "cargo test", "run_in_background": true});
     assert!(scene.hook(&pre_bg).is_null());
     assert!(scene.state("a")["session"]["background"]["since"].is_u64());
     assert!(
-        held(&scene, "a"),
-        "hold must be active right after PreToolUse"
+        hold_keys(&scene, "a").iter().any(|k| k == "aigit-agent"),
+        "background PreToolUse must hold aigit-agent: {:?}",
+        hold_keys(&scene, "a")
     );
 
     // Another dir landing while the command is still starting/running must stay out of `a`.
@@ -274,6 +302,69 @@ fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     wait_for("let go after settled stop", || !held(&scene, "a"));
     assert!(b_lands_and_a_follows(&scene, "from b after bg done\n"));
+}
+
+#[test]
+fn foreground_tool_hold_parallel_promotion_denial_and_disable() {
+    let scene = Scene::new("fg-hold-edges", &["a"]);
+    scene.session_start("a", "sa");
+
+    // 1. Two parallel foreground Bash calls hold distinct keys; finishing one keeps the other held.
+    for id in ["t1", "t2"] {
+        let mut pre = common::base(&scene.dir("a"), "sa", "PreToolUse");
+        pre["tool_name"] = json!("Bash");
+        pre["tool_use_id"] = json!(id);
+        pre["tool_input"] = json!({"command": "sleep 1"});
+        assert!(scene.hook(&pre).is_null());
+    }
+    assert_eq!(
+        hold_keys(&scene, "a").len(),
+        2,
+        "{:?}",
+        hold_keys(&scene, "a")
+    );
+
+    let mut post1 = post_tool(&scene.dir("a"), "sa", "Bash", json!({"command": "sleep 1"}));
+    post1["tool_use_id"] = json!("t1");
+    assert!(scene.hook(&post1).is_null());
+    assert_eq!(
+        hold_keys(&scene, "a").len(),
+        1,
+        "releasing t1 must keep t2 held: {:?}",
+        hold_keys(&scene, "a")
+    );
+
+    // 2. t2 auto-promotes to background in PostToolUse: switches to `aigit-agent` cleanly.
+    let mut post2 = post_tool(&scene.dir("a"), "sa", "Bash", json!({"command": "sleep 1"}));
+    post2["tool_use_id"] = json!("t2");
+    post2["tool_response"] = json!({"backgroundTaskId": "bg-promoted"});
+    assert!(scene.hook(&post2).is_null());
+    assert_eq!(hold_keys(&scene, "a"), vec!["aigit-agent"]);
+
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    assert!(!held(&scene, "a"));
+
+    // 3. Permission-denied PreToolUse (no PostToolUse) is cleaned up on next TurnStart.
+    let mut denied = common::base(&scene.dir("a"), "sa", "PreToolUse");
+    denied["tool_name"] = json!("Bash");
+    denied["tool_use_id"] = json!("t-denied");
+    denied["tool_input"] = json!({"command": "rm -rf /tmp/x"});
+    assert!(scene.hook(&denied).is_null());
+    assert!(held(&scene, "a"));
+    scene.prompt("a", "sa");
+    assert!(
+        !held(&scene, "a"),
+        "TurnStart must drain leftover foreground hold"
+    );
+
+    // 4. `foregroundHold = 0` disables foreground holds completely.
+    scene.config("aigit-agent.foregroundHold", "0");
+    let mut disabled = common::base(&scene.dir("a"), "sa", "PreToolUse");
+    disabled["tool_name"] = json!("Bash");
+    disabled["tool_use_id"] = json!("t-disabled");
+    disabled["tool_input"] = json!({"command": "cargo test"});
+    assert!(scene.hook(&disabled).is_null());
+    assert!(!held(&scene, "a"), "foregroundHold=0 must hold nothing");
 }
 
 /// Agentfix3 regression (followups #15 on agy): when a foreground `run_command`

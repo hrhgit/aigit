@@ -3,6 +3,27 @@ use crate::contract::Tool;
 use serde_json::Value;
 use std::path::PathBuf;
 
+/// Byte needles in dsh `before-tool` stdin that need parsing: background
+/// launches (`run_in_background`, `subagent*`) and foreground-held shell /
+/// multi-file tools (`bash`, `pwsh`, `terminal_send`, `run_code`, `apply_patch`).
+/// Maintained right beside [`parse_tool`] (M-05).
+pub(super) const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
+    b"run_in_background",
+    b"\"subagent",
+    b"\"bash\"",
+    b"\"pwsh\"",
+    b"\"terminal_send\"",
+    b"\"run_code\"",
+    b"\"apply_patch\"",
+];
+
+pub(super) fn needs_foreground_hold(tool: &Tool) -> bool {
+    matches!(
+        tool.name.as_str(),
+        "bash" | "pwsh" | "terminal_send" | "run_code" | "apply_patch"
+    )
+}
+
 pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
     let name = opt_str(obj, "tool_name")?
         .or(opt_str(obj, "name")?)
@@ -24,10 +45,8 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         _ => None,
     };
     let requested_bg = args.map_or(Ok(None), |a| opt_bool(a, "run_in_background"))? == Some(true)
-        || matches!(
-            name.as_str(),
-            "subagent" | "subagent_fork" | "subagent_claude_code" | "subagent_codex"
-        );
+        || name == "subagent"
+        || name.starts_with("subagent_");
     let (ok, background) = match after {
         true => classify_after_tool(&name, requested_bg, obj)?,
         false => (None, requested_bg),

@@ -60,9 +60,16 @@ impl DirState {
         let Some(id) = &sub.id else {
             return;
         };
-        let parent = match (&sub.parent, sub.parent_is_root) {
+        self.learn_parent(id, sub.parent.as_deref(), sub.parent_is_root);
+    }
+
+    /// Remember `id`'s direct superior (`parent`, or root main agent when
+    /// `parent_is_root` is true). Shared by eager `learn` and lazy
+    /// `Host::resolve_lineage` (L-11).
+    pub fn learn_parent(&mut self, id: &str, parent: Option<&str>, parent_is_root: bool) {
+        let parent = match (parent, parent_is_root) {
             (_, true) => MAIN.to_string(),
-            (Some(parent), false) if parent != id => parent.clone(),
+            (Some(parent), false) if parent != id => parent.to_string(),
             _ => return,
         };
         if !self.session.agents.contains_key(id) && self.session.agents.len() >= MAX_AGENTS {
@@ -84,7 +91,7 @@ impl DirState {
                 self.session.agents.remove(&v);
             }
         }
-        self.session.agents.insert(id.clone(), parent);
+        self.session.agents.insert(id.to_string(), parent);
     }
 
     /// Record that `agent` read or wrote `files` while `HEAD` was `head`, so

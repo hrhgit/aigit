@@ -224,6 +224,24 @@ fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) ->
             out.push(json!({"kind": "waiting", "text": text, "since": since}));
         }
     }
+    // L-10: a session that went idle (e.g. Codex short turn with `settled: None`)
+    // and still holds unlanded changes past `alarmAfter` surfaces an observable
+    // `unlanded` alarm so humans notice stranded edits in `aigit status`.
+    if s.session.ended.is_none()
+        && let Some(idle) = s.session.idle
+        && s.has_unlanded_work()
+        && s.landing.requests.is_empty()
+        && s.repo.main_conflict.is_none()
+    {
+        let t = now();
+        let alarm_after = config().alarm_after;
+        if t.saturating_sub(idle) >= alarm_after
+            && t.saturating_sub(s.session.last_hook) >= alarm_after
+        {
+            let text = words::alarm_unlanded(t.saturating_sub(idle));
+            out.push(json!({"kind": "unlanded", "text": text, "since": idle}));
+        }
+    }
     out
 }
 

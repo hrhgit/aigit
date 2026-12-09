@@ -231,6 +231,35 @@ pub trait Host {
     /// `Ok(None)`: a hook this adapter does not use.
     fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String>;
 
+    /// Same as [`Self::parse`], taking ownership of `payload` so production
+    /// hook calls can move it into `HookEvent::raw` without deep-cloning large
+    /// tool payloads (L-11) and defer disk-based subagent lineage resolution to
+    /// [`Self::resolve_lineage`].
+    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
+        self.parse(hook, &payload)
+    }
+
+    /// Lazily resolve a subagent's `(parent, parent_is_root)` from host disk
+    /// logs only when the core has not yet recorded that subagent in state (L-11).
+    fn resolve_lineage(&self, _event: &HookEvent) -> Option<(Option<String>, bool)> {
+        None
+    }
+
+    /// Byte substrings in raw `BeforeTool` stdin that require full parsing
+    /// (background launch fields or foreground-held shell/multi-file tools).
+    /// Payloads matching none of these needles short-circuit with zero JSON
+    /// parsing, locks, or subprocesses (M-05).
+    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
+        &[]
+    }
+
+    /// Whether a foreground `BeforeTool` call should acquire a short-lived
+    /// kernel `aigit hold` until `AfterTool` (shell commands and multi-file
+    /// edits whose execution would be disrupted by a background catch-up merge).
+    fn needs_foreground_hold(&self, _tool: &Tool) -> bool {
+        false
+    }
+
     /// The moments whose hook can carry `Reply::Context`.
     fn context_at(&self) -> &'static [Moment];
 

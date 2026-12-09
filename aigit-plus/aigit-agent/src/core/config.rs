@@ -35,6 +35,10 @@ pub struct Config {
     /// main out of the directory (`aigit-agent.backgroundHold`, seconds,
     /// default 7200).
     pub background_hold: u64,
+    /// How long, at most, a foreground shell/multi-file tool keeps main out
+    /// of the directory via kernel `aigit hold` (`aigit-agent.foregroundHold`,
+    /// seconds, default 600; `0` disables foreground tool holds).
+    pub foreground_hold: u64,
 }
 
 impl Default for Config {
@@ -50,6 +54,7 @@ impl Default for Config {
             },
             wake: true,
             background_hold: 7200,
+            foreground_hold: 600,
         }
     }
 }
@@ -133,6 +138,9 @@ impl Config {
                 }
                 "aigit-agent.backgroundhold" => {
                     c.background_hold = secs.unwrap_or(c.background_hold);
+                }
+                "aigit-agent.foregroundhold" => {
+                    c.foreground_hold = secs.map_or(c.foreground_hold, |n| n.min(7200));
                 }
                 "aigit-agent.wake" => {
                     c.wake = parse_bool(value).unwrap_or(c.wake);

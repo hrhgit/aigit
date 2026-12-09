@@ -64,20 +64,12 @@ fn is_before_tool(hook_name: Option<&str>, payload: Option<&Value>) -> bool {
     )
 }
 
-/// Fast byte-level scan on raw `BeforeTool` stdin: ordinary tool calls do not
-/// mention any background-launch fields and can short-circuit without JSON
-/// parsing, directory locks, or git calls.
-fn may_start_background(raw: &[u8]) -> bool {
-    const NEEDLES: &[&[u8]] = &[
-        b"run_in_background",
-        b"IsDaemon",
-        b"\"Monitor\"",
-        b"\"schedule\"",
-        b"\"invoke_subagent\"",
-        b"\"swarm\"",
-        b"\"subagent",
-    ];
-    NEEDLES
+/// Fast byte-level scan on raw `BeforeTool` stdin using the host adapter's own
+/// needle table: ordinary single-file/read-only tool calls match none of the
+/// host's needles and short-circuit without JSON parsing, directory locks, or
+/// subprocesses (M-05).
+fn may_need_before_tool(host: &dyn aigit_agent::contract::Host, raw: &[u8]) -> bool {
+    host.before_tool_needles()
         .iter()
         .any(|needle| raw.windows(needle.len()).any(|w| w == *needle))
 }
@@ -93,7 +85,7 @@ fn hook(args: &[String]) -> i32 {
         || std::env::var_os("AIGIT_AGENT_REPLY").is_some();
     let mut raw = Vec::new();
     let _ = std::io::stdin().lock().read_to_end(&mut raw);
-    if !override_active && is_before_tool(hook_name, None) && !may_start_background(&raw) {
+    if !override_active && is_before_tool(hook_name, None) && !may_need_before_tool(&*host, &raw) {
         let out = host.noop(hook_name, None);
         let _ = std::io::stdout().write_all(out.stdout.as_bytes());
         let _ = std::io::stderr().write_all(out.stderr.as_bytes());
@@ -103,18 +95,38 @@ fn hook(args: &[String]) -> i32 {
         Ok(payload)
             if !override_active
                 && is_before_tool(hook_name, Some(&payload))
-                && !may_start_background(&raw) =>
+                && !may_need_before_tool(&*host, &raw) =>
         {
             host.noop(hook_name, Some(&payload))
         }
-        Ok(payload) => match host.parse(hook_name, &payload) {
-            Ok(Some(event)) => host.render(&event, &decide::decide(&*host, &event)),
-            Ok(None) => host.noop(hook_name, Some(&payload)),
-            Err(e) => {
-                eprintln!("aigit-agent: {}: {e}", host.name());
-                host.noop(hook_name, Some(&payload))
+        Ok(payload) => {
+            let fallback_hook = hook_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+                .then(|| {
+                    let obj = payload.as_object()?;
+                    ["hookEventName", "hook_event_name", "hook", "event"]
+                        .iter()
+                        .find_map(|key| obj.get(*key)?.as_str())
+                        .map(|s| s.trim().to_string())
+                })
+                .flatten();
+            let parsed = if override_active {
+                host.parse(hook_name, &payload)
+            } else {
+                host.parse_owned(hook_name, payload)
+            };
+            let noop_name = hook_name.or(fallback_hook.as_deref());
+            match parsed {
+                Ok(Some(event)) => host.render(&event, &decide::decide(&*host, &event)),
+                Ok(None) => host.noop(noop_name, None),
+                Err(e) => {
+                    eprintln!("aigit-agent: {}: {e}", host.name());
+                    host.noop(noop_name, None)
+                }
             }
-        },
+        }
         Err(e) => {
             eprintln!("aigit-agent: cannot read JSON payload: {e}");
             host.noop(hook_name, None)

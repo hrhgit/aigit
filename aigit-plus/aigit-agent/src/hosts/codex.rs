@@ -22,36 +22,31 @@ impl Host for Codex {
     }
 
     fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        let obj = object(payload)?;
-        let event_name = super::payload_first(obj, "hook_event_name", hook)?;
-        let moment = match event_name {
-            "SessionStart" => Moment::SessionStart,
-            "SessionEnd" => Moment::SessionEnd,
-            "UserPromptSubmit" => Moment::TurnStart,
-            "PreModelRequest" => Moment::BeforeModel,
-            "PreToolUse" => Moment::BeforeTool,
-            "PostToolUse" => Moment::AfterTool,
-            "SubagentStop" | "Stop" | "Interrupt" => Moment::TurnEnd,
-            _ => return Ok(None),
+        parse_payload(self.name(), hook, payload, true)
+    }
+
+    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
+        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
+            Some(ev) => ev,
+            None => return Ok(None),
         };
-        let end = event_name == "SubagentStop";
-        let subagent = super::agent_field(obj, end, opt_trimmed, |actor| {
-            super::lineage::codex(actor, payload, end);
-        })?;
-        let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
-        Ok(Some(HookEvent {
-            host: self.name().to_string(),
-            moment,
-            hook_name: event_name.into(),
-            session: opt_trimmed(obj, "session_id")?,
-            subagent,
-            cwd: opt_trimmed(obj, "cwd")?.map(PathBuf::from),
-            tool: tool.then(|| parse_tool(moment, obj)).transpose()?,
-            turn_end: (moment == Moment::TurnEnd)
-                .then(|| parse_turn_end(obj, event_name))
-                .transpose()?,
-            raw: payload.clone(),
-        }))
+        ev.raw = payload;
+        Ok(Some(ev))
+    }
+
+    fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
+        let mut actor = event.subagent.clone()?;
+        let end = event.hook_name == "SubagentStop";
+        super::lineage::codex(&mut actor, &event.raw, end)?;
+        Some((actor.parent, actor.parent_is_root))
+    }
+
+    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
+        BEFORE_TOOL_NEEDLES
+    }
+
+    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
+        listed(SHELL_TOOLS, &tool.name) || matches!(tool.name.as_str(), "apply_patch" | "MultiEdit")
     }
 
     fn context_at(&self) -> &'static [Moment] {
@@ -90,6 +85,62 @@ impl Host for Codex {
     }
 }
 
+/// Byte needles in Codex `PreToolUse` stdin that need parsing: background
+/// flags (`run_in_background`, `background`) and foreground-held shell /
+/// multi-file edit tools. Maintained right beside [`parse_tool`] (M-05).
+const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
+    b"run_in_background",
+    b"\"background\"",
+    b"\"Bash\"",
+    b"\"bash\"",
+    b"\"shell\"",
+    b"\"shell_command\"",
+    b"\"exec_command\"",
+    b"\"local_shell\"",
+    b"\"apply_patch\"",
+    b"\"MultiEdit\"",
+];
+
+fn parse_payload(
+    host_name: &str,
+    hook: Option<&str>,
+    payload: &Value,
+    eager: bool,
+) -> Result<Option<HookEvent>, String> {
+    let obj = object(payload)?;
+    let event_name = super::payload_first(obj, "hook_event_name", hook)?;
+    let moment = match event_name {
+        "SessionStart" => Moment::SessionStart,
+        "SessionEnd" => Moment::SessionEnd,
+        "UserPromptSubmit" => Moment::TurnStart,
+        "PreModelRequest" => Moment::BeforeModel,
+        "PreToolUse" => Moment::BeforeTool,
+        "PostToolUse" => Moment::AfterTool,
+        "SubagentStop" | "Stop" | "Interrupt" => Moment::TurnEnd,
+        _ => return Ok(None),
+    };
+    let end = event_name == "SubagentStop";
+    let subagent = super::agent_field(obj, end, opt_trimmed, |actor| {
+        if eager {
+            super::lineage::codex(actor, payload, end);
+        }
+    })?;
+    let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
+    Ok(Some(HookEvent {
+        host: host_name.to_string(),
+        moment,
+        hook_name: event_name.into(),
+        session: opt_trimmed(obj, "session_id")?,
+        subagent,
+        cwd: opt_trimmed(obj, "cwd")?.map(PathBuf::from),
+        tool: tool.then(|| parse_tool(moment, obj)).transpose()?,
+        turn_end: (moment == Moment::TurnEnd)
+            .then(|| parse_turn_end(obj, event_name))
+            .transpose()?,
+        raw: if eager { payload.clone() } else { Value::Null },
+    }))
+}
+
 /// A string field, trimmed; blank counts as missing.
 fn opt_trimmed(obj: &Obj, key: &str) -> Result<Option<String>, String> {
     let s = super::opt(obj, key, "a string", Value::as_str)?;
@@ -122,10 +173,20 @@ fn parse_tool(moment: Moment, obj: &Obj) -> Result<Tool, String> {
     };
     let reads = read_paths(&name, input);
     let looks = look_paths(&name, input);
-    let background = is_background_tool(moment, input, obj.get("tool_response"));
-    let ok = match moment {
-        Moment::AfterTool if !background => parse_tool_ok(obj),
-        _ => None,
+    let (ok, background) = if moment == Moment::AfterTool {
+        let raw_ok = parse_tool_ok(obj);
+        if raw_ok == Some(false) {
+            // A failed background tool launch did not leave work running (M-05).
+            (Some(false), false)
+        } else {
+            let bg = is_background_tool(moment, input, obj.get("tool_response"));
+            ((!bg).then_some(raw_ok).flatten(), bg)
+        }
+    } else {
+        (
+            None,
+            is_background_tool(moment, input, obj.get("tool_response")),
+        )
     };
     Ok(Tool {
         name,

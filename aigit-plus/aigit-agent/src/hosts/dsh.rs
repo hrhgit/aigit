@@ -8,14 +8,14 @@
 
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
-    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, TurnEnd, TurnOutcome, WakeCall,
+    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, Tool, TurnEnd, TurnOutcome, WakeCall,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod tools;
 mod wake;
-use tools::parse_tool;
+use tools::{BEFORE_TOOL_NEEDLES, needs_foreground_hold, parse_tool};
 
 pub struct Dsh;
 
@@ -25,54 +25,24 @@ impl Host for Dsh {
     }
 
     fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        let obj = object(payload)?;
-        let body = super::hook_field(obj.get("hook").or_else(|| obj.get("event")), "hook")?;
-        let hook_name = super::command_first(hook, body, |a, b| family(a) == family(b))?;
-        let Some(moment) = resolve_moment(hook_name, obj)? else {
-            return Ok(None);
+        parse_payload(self.name(), hook, payload, true)
+    }
+
+    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
+        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
+            Some(ev) => ev,
+            None => return Ok(None),
         };
-        let session = opt_str(obj, "session_id")?.or(opt_str(obj, "session")?);
-        let turn_end = (moment == Moment::TurnEnd)
-            .then(|| parse_turn_end(obj, hook_name))
-            .transpose()?;
-        let subagent = match obj.get("subagent") {
-            None | Some(Value::Null) => None,
-            Some(Value::Object(actor)) => {
-                let id = opt_str(actor, "id")?;
-                let kind = opt_str(actor, "kind")?;
-                // A subagent pausing with active background jobs/subagents is not
-                // finished yet (M-07).
-                let end = moment == Moment::TurnEnd
-                    && turn_end.as_ref().is_none_or(|t| t.background != Some(true));
-                if end && id.is_none() {
-                    return Err("subagent end requires id".into());
-                }
-                let raw_parent = opt_str(actor, "parent")?;
-                let parent_is_root = opt_bool(actor, "parent_is_root")?.unwrap_or(false);
-                Some(Subagent {
-                    id,
-                    kind,
-                    parent: (!parent_is_root).then_some(raw_parent).flatten(),
-                    parent_is_root,
-                    moment: end.then_some(SubagentMoment::End),
-                })
-            }
-            Some(_) => return Err("subagent must be an object".into()),
-        };
-        let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
-        Ok(Some(HookEvent {
-            host: self.name().to_string(),
-            moment,
-            hook_name: hook_name.into(),
-            session,
-            subagent,
-            cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
-            tool: tool
-                .then(|| parse_tool(obj, moment == Moment::AfterTool))
-                .transpose()?,
-            turn_end,
-            raw: payload.clone(),
-        }))
+        ev.raw = payload;
+        Ok(Some(ev))
+    }
+
+    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
+        BEFORE_TOOL_NEEDLES
+    }
+
+    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
+        needs_foreground_hold(tool)
     }
 
     fn context_at(&self) -> &'static [Moment] {
@@ -109,6 +79,66 @@ impl Host for Dsh {
     fn wake(&self, call: &WakeCall) -> Result<(), String> {
         wake::wake(call.session, call.address, call.text)
     }
+}
+
+fn parse_payload(
+    host_name: &str,
+    hook: Option<&str>,
+    payload: &Value,
+    clone_raw: bool,
+) -> Result<Option<HookEvent>, String> {
+    let obj = object(payload)?;
+    let body = super::hook_field(obj.get("hook").or_else(|| obj.get("event")), "hook")?;
+    let hook_name = super::command_first(hook, body, |a, b| family(a) == family(b))?;
+    let Some(moment) = resolve_moment(hook_name, obj)? else {
+        return Ok(None);
+    };
+    let session = opt_str(obj, "session_id")?.or(opt_str(obj, "session")?);
+    let turn_end = (moment == Moment::TurnEnd)
+        .then(|| parse_turn_end(obj, hook_name))
+        .transpose()?;
+    let subagent = match obj.get("subagent") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(actor)) => {
+            let id = opt_str(actor, "id")?;
+            let kind = opt_str(actor, "kind")?;
+            // A subagent pausing with active background jobs/subagents is not
+            // finished yet (M-07).
+            let end = moment == Moment::TurnEnd
+                && turn_end.as_ref().is_none_or(|t| t.background != Some(true));
+            if end && id.is_none() {
+                return Err("subagent end requires id".into());
+            }
+            let raw_parent = opt_str(actor, "parent")?;
+            let parent_is_root = opt_bool(actor, "parent_is_root")?.unwrap_or(false);
+            Some(Subagent {
+                id,
+                kind,
+                parent: (!parent_is_root).then_some(raw_parent).flatten(),
+                parent_is_root,
+                moment: end.then_some(SubagentMoment::End),
+            })
+        }
+        Some(_) => return Err("subagent must be an object".into()),
+    };
+    let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
+    Ok(Some(HookEvent {
+        host: host_name.to_string(),
+        moment,
+        hook_name: hook_name.into(),
+        session,
+        subagent,
+        cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
+        tool: tool
+            .then(|| parse_tool(obj, moment == Moment::AfterTool))
+            .transpose()?,
+        turn_end,
+        raw: if clone_raw {
+            payload.clone()
+        } else {
+            Value::Null
+        },
+    }))
 }
 
 /// The names that mean the same hook: the bundle's own and dsh's events.

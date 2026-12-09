@@ -27,7 +27,7 @@ pub(super) fn maybe_land_after_tool<'a>(
     look: &mut Option<Look>,
     config: impl Fn() -> &'a Config,
 ) {
-    let bg_active = hold::background_active(&call.place.data(), state);
+    let bg_active = hold::background_active(state);
     // Signal 4: written into a new place. Paused while background work is
     // active (S-09), while still inside the same model step (S-08), or when a
     // single multi-file tool also edits the current batch (all non-test writes

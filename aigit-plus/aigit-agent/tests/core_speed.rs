@@ -76,7 +76,8 @@ fn a_hook_starts_no_git_of_its_own() {
     assert!(gits.iter().all(|git| git == "config"), "{gits:?}");
 }
 
-// 普通 PreToolUse（非后台工具）走原始字节快速短路：不解析 JSON、不碰锁、不起 git/aigit。
+// 普通 PreToolUse（单文件 Edit/Read）走原始字节快速短路：不解析 JSON、不碰锁、不起 git/aigit；
+// 前台 Bash PreToolUse 经内核 `aigit hold` 占住目录，在默认内置 git 库模式下仍起 0 个 git 进程。
 #[test]
 fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
     let scene = Scene::new("speed-pre", &["a"]);
@@ -92,6 +93,9 @@ fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
         gits_of_hook(&scene, "trace-pre-edit", "PreToolUse", &pre_edit).is_empty(),
         "ordinary PreToolUse Edit must not start git"
     );
+    if std::env::var_os("AIGIT_NO_LIB").is_some() {
+        return; // without its git library, `aigit hold` asks git where the repo is
+    }
     let pre_bash = json!({
         "session_id": "s1",
         "cwd": scene.dir("a"),
@@ -101,6 +105,6 @@ fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
     });
     assert!(
         gits_of_hook(&scene, "trace-pre-bash", "PreToolUse", &pre_bash).is_empty(),
-        "ordinary foreground PreToolUse Bash must not start git"
+        "foreground PreToolUse Bash must not start git"
     );
 }

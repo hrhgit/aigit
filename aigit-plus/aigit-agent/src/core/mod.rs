@@ -14,6 +14,7 @@ mod check_cmd;
 mod config;
 mod conflict;
 mod deliver;
+mod deliver_notes;
 mod events;
 mod events_targets;
 mod footprint;
@@ -24,6 +25,7 @@ mod hook_land;
 mod look;
 mod outcome;
 pub mod place;
+mod place_find;
 mod place_kind;
 mod premise;
 mod readlog;
@@ -36,6 +38,7 @@ mod store;
 mod tell;
 pub mod timing;
 mod turn;
+mod turn_wait;
 mod wake;
 mod where_dir;
 pub mod word;
@@ -67,7 +70,6 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
     let cwd = std::env::current_dir().unwrap_or_default();
     match name {
         "on-event" => Some(events::on_event()),
-        "hold" => Some(hold::hold(rest)),
         "tell" => {
             let value = tell::tell(&cwd, rest).unwrap_or_else(|refused| refused);
             Some(print_json(&value))
@@ -76,14 +78,14 @@ pub fn command_with_json(args: &[String], leading_json: bool) -> Option<i32> {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = tell::install(&cwd, rest, true);
             Some(finish(&value, json, |_| {
-                "aigit-agent：已登记到 aigit.onEvent".into()
+                "aigit-agent：已登记到 aigit.onEvent 和 aigit.status".into()
             }))
         }
         "uninstall" => {
             let json = leading_json || rest.iter().any(|a| a == "--json");
             let value = tell::install(&cwd, rest, false);
             Some(finish(&value, json, |_| {
-                "aigit-agent：已从 aigit.onEvent 撤掉登记".into()
+                "aigit-agent：已从 aigit.onEvent 和 aigit.status 撤掉登记".into()
             }))
         }
         "status" => {

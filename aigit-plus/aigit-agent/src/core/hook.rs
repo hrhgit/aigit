@@ -3,7 +3,7 @@
 use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
-use super::hold;
+use super::hold::{self, HoldPlan};
 use super::hook_land::maybe_land_after_tool;
 use super::look::Look;
 use super::outcome::{LAND_ENV, LAND_FAILED};
@@ -31,13 +31,14 @@ pub struct Call<'a> {
 
 pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     // Nothing is said or refused before a tool runs: what is to be said goes
-    // into its result. Only when the host explicitly declares a background
-    // tool up front (e.g. Claude Bash `run_in_background: true`, Monitor, agy
-    // `IsDaemon: true`) do we pre-acquire `hold` so catch-up merges stay out
-    // between `PreToolUse` and `PostToolUse`.
+    // into its result. Acquire kernel `aigit hold` before background launches
+    // and foreground shell/multi-file tools so catch-up merges stay out while
+    // the tool runs.
     if event.moment == Moment::BeforeTool {
-        if event.tool.as_ref().is_some_and(|t| t.background) {
-            before_tool_background(host, event);
+        if let Some(tool) = event.tool.as_ref()
+            && (tool.background || host.needs_foreground_hold(tool))
+        {
+            before_tool_hold(host, event, tool);
         }
         return Reply::Nothing;
     }
@@ -73,7 +74,10 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
         return reply;
     }
-    seen(&mut locked.state, host, event);
+    let at = now();
+    let mut plan = HoldPlan::default();
+    hold::expire_stale_bg(&mut locked.state, at);
+    seen(&mut locked.state, host, event, &mut plan, at);
     let session_id = locked
         .state
         .session
@@ -84,42 +88,63 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     let reply = match event.moment {
         Moment::SessionStart => session_start(&call, &mut locked.state),
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
-        Moment::TurnStart | Moment::BeforeModel => due(&call, &mut locked.state),
-        Moment::AfterTool => after_tool(&call, &mut locked.state),
-        Moment::TurnEnd => return turn::turn_end(&call, locked),
+        Moment::TurnStart | Moment::BeforeModel => due(&call, &mut locked.state, &mut plan, at),
+        Moment::AfterTool => after_tool(&call, &mut locked.state, &mut plan, at),
+        Moment::TurnEnd => return turn::turn_end(&call, locked, plan),
     };
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
-    let needs_hold = locked.state.session.background.is_some();
     drop(locked);
-    hold::ensure(&call.place, needs_hold);
+    plan.apply(&call.place);
     reply
 }
 
-/// Pre-acquire the directory's `hold` lock before a declared background tool
-/// starts executing, closing the catch-up merge race between `PreToolUse` and
-/// `PostToolUse`.
-fn before_tool_background(host: &dyn Host, event: &HookEvent) {
+/// Pre-acquire kernel `aigit hold` before a declared background tool or
+/// foreground shell/multi-file tool starts executing, preventing background
+/// catch-up merges from disrupting the running command or patch.
+fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) {
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(place) = cwd.and_then(|c| Place::locate(&c)) else {
         return;
     };
+    let config = Config::load_for(&place);
+    if !tool.background && config.foreground_hold == 0 {
+        return;
+    }
     let dir = place.root.to_string_lossy().into_owned();
     let Ok(mut locked) = state::lock(&place.data(), &dir) else {
         return;
     };
-    seen(&mut locked.state, host, event);
-    let tool_id = event.tool.as_ref().and_then(|t| t.id.clone());
-    locked
-        .state
-        .session
-        .mark_background_provisional(now(), tool_id);
+    let at = now();
+    let mut plan = HoldPlan::default();
+    hold::expire_stale_bg(&mut locked.state, at);
+    seen(&mut locked.state, host, event, &mut plan, at);
+    if tool.background {
+        hold::acquire_bg(
+            &mut locked.state,
+            &mut plan,
+            at,
+            config.background_hold,
+            true,
+            tool.id.clone(),
+        );
+    } else {
+        let agent = agent_of(event);
+        hold::acquire_tool(
+            &mut locked.state,
+            &mut plan,
+            &agent,
+            tool.id.as_deref(),
+            at,
+            config.foreground_hold,
+        );
+    }
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
     drop(locked);
-    hold::ensure(&place, true);
+    plan.apply(&place);
 }
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions.
@@ -168,13 +193,22 @@ fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
 
 /// Note which session works here, whether it has ended, and who is above
 /// a subagent. Only the main agent's session counts as the session.
-fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent) {
+fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent, plan: &mut HoldPlan, at: u64) {
     state.session.hook_seq = state.session.hook_seq.saturating_add(1);
-    state.session.last_hook = now();
+    state.session.last_hook = at;
     state.session.host = Some(event.host.clone());
     state.session.idle = None;
     state.session.idle_unsure = false;
     state.learn(event);
+    if let Some(sub) = &event.subagent
+        && let Some(id) = &sub.id
+        && sub.parent.is_none()
+        && !sub.parent_is_root
+        && !state.session.agents.contains_key(id)
+        && let Some((parent, is_root)) = host.resolve_lineage(event)
+    {
+        state.learn_parent(id, parent.as_deref(), is_root);
+    }
     if event.subagent.is_some() {
         // Multi-turn standalone worktree subagent resuming after an earlier exit:
         // reopen `session.ended` only when no main session owns this directory (S-06).
@@ -186,6 +220,7 @@ fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent) {
     }
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session.id {
+            hold::drain_all_holds(state, plan, at);
             state.close_session();
         }
         return;
@@ -193,7 +228,19 @@ fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent) {
     if let Some(new_id) = &event.session
         && state.session.id.as_deref() != Some(new_id.as_str())
     {
+        hold::drain_all_holds(state, plan, at);
         state.switch_session(new_id.clone());
+    }
+    // M-15: a racing late TurnEnd / tool hook for an already-ended same session
+    // must not resurrect `session.ended` or clear the `session_ended` alarm.
+    // Only a fresh SessionStart / TurnStart / BeforeModel reopens the session.
+    if state.session.ended.is_some()
+        && matches!(
+            event.moment,
+            Moment::BeforeTool | Moment::AfterTool | Moment::TurnEnd
+        )
+    {
+        return;
     }
     if let Some(to) = host.wake_address(event) {
         state.session.wake_to = Some(to);
@@ -239,10 +286,11 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 /// agent's). Both `TurnStart` and `BeforeModel` advance the agent's
 /// `model_step` so parallel multi-file edits inside one model step never split
 /// prematurely via Signal 4 (S-08).
-fn due(call: &Call, state: &mut DirState) -> Reply {
+fn due(call: &Call, state: &mut DirState, plan: &mut HoldPlan, at: u64) -> Reply {
     let agent = agent_of(call.event);
+    hold::drain_agent_tool_holds(state, plan, &agent, at);
     if call.event.subagent.is_none() {
-        state.session.clear_provisional_background();
+        hold::release_provisional_bg(state, plan, at);
     }
     if matches!(call.event.moment, Moment::TurnStart | Moment::BeforeModel) {
         state
@@ -282,20 +330,23 @@ pub fn confirm_wait(call: &Call, state: &DirState) -> Wait {
 
 /// After a tool: record the version, look for a landing moment, say the
 /// words hung on the files it changed.
-fn after_tool(call: &Call, state: &mut DirState) -> Reply {
+fn after_tool(call: &Call, state: &mut DirState, plan: &mut HoldPlan, at: u64) -> Reply {
     let Some(tool) = call.event.tool.as_ref() else {
         return Reply::Nothing;
     };
     let agent = agent_of(call.event);
-    if tool.background && tool.ok != Some(false) {
-        state.session.mark_background_confirmed(now());
-    } else {
-        state.session.clear_provisional_background();
-    }
     // Read only when a rule needs it: most steps need none, and reading
     // starts a git.
     let config = std::cell::OnceCell::new();
     let config = || config.get_or_init(|| Config::load_for(&call.place));
+    // Acquire background hold BEFORE releasing any foreground tool hold so
+    // foreground->background auto-promotion never leaves an unheld gap.
+    if tool.background && tool.ok != Some(false) {
+        hold::acquire_bg(state, plan, at, config().background_hold, false, None);
+    } else {
+        hold::release_provisional_bg(state, plan, at);
+    }
+    hold::release_tool(state, plan, tool.id.as_deref(), at);
     // Only a reading call confirmed to have succeeded counts as having read
     // the file whole (S-12: e.g. Codex returns `tool.ok == None` on plain-string
     // read errors).

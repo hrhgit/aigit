@@ -8,7 +8,7 @@
 use super::conflict;
 use super::events_targets::{prune_missing, resolve_targets};
 use super::look::strings;
-use super::outcome::{self, EntryOutcome};
+use super::outcome::{self, EntryOutcome, FailureDetail};
 use super::run::now;
 use super::state::{self, DirState};
 use super::word::{CORE, Word};
@@ -282,19 +282,20 @@ fn apply_one(
             let reason_code = data["reason"].as_str().unwrap_or("");
             let why_text = outcome::why(data);
             let entry_main = data["detail"]["main"].as_str();
+            let mut detail_paths = strings(&data["detail"]["paths"]);
+            detail_paths.sort();
+            detail_paths.dedup();
+            let detail = FailureDetail {
+                reason_code,
+                why_text: &why_text,
+                main_commit: if kind == "rejected" { entry_main } else { None },
+                paths: &detail_paths,
+                infra: data["detail"]["infra"] == Value::Bool(true),
+            };
             let res = if kind == "rejected" {
-                EntryOutcome::Rejected {
-                    version,
-                    reason_code,
-                    why_text: &why_text,
-                    main_commit: entry_main,
-                }
+                EntryOutcome::Rejected { version, detail }
             } else {
-                EntryOutcome::Canceled {
-                    version,
-                    reason_code,
-                    why_text: &why_text,
-                }
+                EntryOutcome::Canceled { version, detail }
             };
             outcome::apply_entry_outcome(
                 state,
@@ -438,5 +439,19 @@ fn wake_all(data: &Path, dirs: &[String]) {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l02_wanted_events_exclude_waiting_and_version() {
+        let wanted: Vec<&str> = WANTED.split_whitespace().collect();
+        assert!(!wanted.contains(&"waiting"));
+        assert!(!wanted.contains(&"version"));
+        assert!(wanted.contains(&"rejected"));
+        assert!(wanted.contains(&"main_advanced"));
     }
 }

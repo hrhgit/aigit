@@ -23,9 +23,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use super::store::{
-    DirMeta, HoldState, Locked, STALE_TMP_AGE, all, all_for_status, all_meta, home, key, lock,
-    lock_light, peek_hold_result, peek_result, prune_stale_temps, rename_with_retry, state_path,
-    sync_dirs, temp_path, try_lock_wake,
+    DirMeta, Locked, STALE_TMP_AGE, all, all_for_status, all_meta, home, key, lock, lock_light,
+    prune_stale_temps, rename_with_retry, state_path, sync_dirs, temp_path, try_lock_wake,
 };
 
 /// The format of the files. A file of another format is read as lost.
@@ -55,6 +54,9 @@ pub struct DirState {
 pub struct Background {
     /// Since when the current background lease started (seconds since epoch).
     pub since: u64,
+    /// Unix second when the kernel `aigit hold` lease expires (`0` on legacy files).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub until: u64,
     /// True when acquired speculatively at `BeforeTool` before `AfterTool` or
     /// `TurnEnd(background: true)` confirmed that background work launched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -62,6 +64,22 @@ pub struct Background {
     /// Tool call id from `BeforeTool` when supplied by the host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_id: Option<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Active foreground tool hold (`aigit hold --key aigit-agent-tool-...`)
+/// acquired at `BeforeTool` and released at `AfterTool` (or recovered on
+/// agent/turn/session boundaries and kernel TTL).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolHold {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    pub until: u64,
 }
 
 /// One-shot core note that the host could not carry at the moment it was
@@ -111,6 +129,9 @@ pub struct Session {
     /// Active background work lease: while set, `hold.rs` keeps main from merging in.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background: Option<Background>,
+    /// Active foreground shell/multi-file tool holds (`aigit hold`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_holds: Vec<ToolHold>,
     /// The reminder to commit was given in this session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reminded: Option<String>,
@@ -158,6 +179,7 @@ impl Session {
         self.woken = None;
         self.wake_to = None;
         self.background = None;
+        self.tool_holds.clear();
         self.reminded = None;
         self.read_log = 0;
         self.writers.clear();
@@ -176,6 +198,7 @@ impl Session {
         self.idle = None;
         self.idle_unsure = false;
         self.background = None;
+        self.tool_holds.clear();
         self.writers.clear();
         self.seen.clear();
         self.seen_order.clear();
@@ -188,12 +211,16 @@ impl Session {
 
     /// Record or refresh a speculative `BeforeTool` background lease without
     /// downgrading an already confirmed background lease.
-    pub fn mark_background_provisional(&mut self, at: u64, tool_id: Option<String>) {
+    pub fn mark_background_provisional(&mut self, at: u64, until: u64, tool_id: Option<String>) {
         match &mut self.background {
-            Some(bg) if !bg.provisional => bg.since = at,
+            Some(bg) if !bg.provisional => {
+                bg.since = at;
+                bg.until = until;
+            }
             _ => {
                 self.background = Some(Background {
                     since: at,
+                    until,
                     provisional: true,
                     tool_id,
                 });
@@ -202,18 +229,22 @@ impl Session {
     }
 
     /// Record or refresh a confirmed background lease (`AfterTool` or `TurnEnd`).
-    pub fn mark_background_confirmed(&mut self, at: u64) {
+    pub fn mark_background_confirmed(&mut self, at: u64, until: u64) {
         self.background = Some(Background {
             since: at,
+            until,
             provisional: false,
             tool_id: None,
         });
     }
 
-    /// Clear a speculative `BeforeTool` lease if no confirming hook arrived.
-    pub fn clear_provisional_background(&mut self) {
+    /// Clear a speculative `BeforeTool` lease if no confirming hook arrived;
+    /// returns the removed lease so callers can release its kernel hold.
+    pub fn take_provisional_background(&mut self) -> Option<Background> {
         if self.background.as_ref().is_some_and(|b| b.provisional) {
-            self.background = None;
+            self.background.take()
+        } else {
+            None
         }
     }
 }

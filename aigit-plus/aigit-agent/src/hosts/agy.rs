@@ -22,50 +22,33 @@ impl Host for Agy {
     }
 
     fn parse(&self, hook: Option<&str>, payload: &Value) -> Result<Option<HookEvent>, String> {
-        let obj = object(payload)?;
-        let body = super::hook_field(obj.get("hookEventName"), "hookEventName")?;
-        let event_name = super::command_first(hook, body, |a, b| a == b)?;
-        let moment = match event_name {
-            "SessionStart" => Moment::SessionStart,
-            "PreInvocation" => Moment::BeforeModel,
-            "PreToolUse" => Moment::BeforeTool,
-            "PostToolUse" => Moment::AfterTool,
-            "Stop" => Moment::TurnEnd,
-            // Other hooks (such as `PostInvocation`) are unused by aigit-agent.
-            _ => return Ok(None),
+        parse_payload(self.name(), hook, payload, true)
+    }
+
+    fn parse_owned(&self, hook: Option<&str>, payload: Value) -> Result<Option<HookEvent>, String> {
+        let mut ev = match parse_payload(self.name(), hook, &payload, false)? {
+            Some(ev) => ev,
+            None => return Ok(None),
         };
-        if moment == Moment::BeforeModel {
-            opt_u64(obj, "invocationNum")?;
-        }
-        let session = opt_str(obj, "conversationId")?;
-        let root_session = opt_str(obj, "rootConversationId")?;
-        let subagent = match (session.as_deref(), root_session) {
-            (Some(session_id), Some(root_id)) if session_id != root_id => {
-                let end = moment == Moment::TurnEnd
-                    && obj.get("fullyIdle").and_then(Value::as_bool) == Some(true);
-                let mut actor = super::lineage::actor(session_id.to_owned(), None, end);
-                super::lineage::agy(&mut actor, payload);
-                Some(actor)
-            }
-            _ => None,
-        };
-        let cwd = parse_cwd(obj)?;
-        let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
-        Ok(Some(HookEvent {
-            host: self.name().into(),
-            moment,
-            hook_name: event_name.into(),
-            session,
-            subagent,
-            cwd,
-            tool: tool
-                .then(|| parse_tool(obj, moment == Moment::AfterTool))
-                .transpose()?,
-            turn_end: (moment == Moment::TurnEnd)
-                .then(|| parse_turn_end(obj))
-                .transpose()?,
-            raw: payload.clone(),
-        }))
+        ev.raw = payload;
+        Ok(Some(ev))
+    }
+
+    fn resolve_lineage(&self, event: &HookEvent) -> Option<(Option<String>, bool)> {
+        let mut actor = event.subagent.clone()?;
+        super::lineage::agy(&mut actor, &event.raw)?;
+        Some((actor.parent, actor.parent_is_root))
+    }
+
+    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
+        BEFORE_TOOL_NEEDLES
+    }
+
+    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
+        matches!(
+            tool.name.as_str(),
+            "run_command" | "multi_edit_file" | "multi_replace_file_content"
+        )
     }
 
     fn context_at(&self) -> &'static [Moment] {
@@ -106,6 +89,75 @@ impl Host for Agy {
     fn wake(&self, call: &WakeCall) -> Result<(), String> {
         wake::wake(call.session, call.address, call.token, call.text)
     }
+}
+
+/// Byte needles in agy `PreToolUse` stdin that need parsing: background
+/// launchers (`IsDaemon`, `schedule`, `invoke_subagent`, `swarm`, `run_workflow`)
+/// and foreground-held shell / multi-file edit tools. Maintained right beside
+/// [`parse_tool`] (M-05).
+const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
+    b"IsDaemon",
+    b"\"schedule\"",
+    b"\"invoke_subagent\"",
+    b"\"swarm\"",
+    b"\"run_workflow\"",
+    b"\"run_command\"",
+    b"\"multi_edit_file\"",
+    b"\"multi_replace_file_content\"",
+];
+
+fn parse_payload(
+    host_name: &str,
+    hook: Option<&str>,
+    payload: &Value,
+    eager: bool,
+) -> Result<Option<HookEvent>, String> {
+    let obj = object(payload)?;
+    let body = super::hook_field(obj.get("hookEventName"), "hookEventName")?;
+    let event_name = super::command_first(hook, body, |a, b| a == b)?;
+    let moment = match event_name {
+        "SessionStart" => Moment::SessionStart,
+        "PreInvocation" => Moment::BeforeModel,
+        "PreToolUse" => Moment::BeforeTool,
+        "PostToolUse" => Moment::AfterTool,
+        "Stop" => Moment::TurnEnd,
+        // Other hooks (such as `PostInvocation`) are unused by aigit-agent.
+        _ => return Ok(None),
+    };
+    if moment == Moment::BeforeModel {
+        opt_u64(obj, "invocationNum")?;
+    }
+    let session = opt_str(obj, "conversationId")?;
+    let root_session = opt_str(obj, "rootConversationId")?;
+    let subagent = match (session.as_deref(), root_session) {
+        (Some(session_id), Some(root_id)) if session_id != root_id => {
+            let end = moment == Moment::TurnEnd
+                && obj.get("fullyIdle").and_then(Value::as_bool) == Some(true);
+            let mut actor = super::lineage::actor(session_id.to_owned(), None, end);
+            if eager {
+                super::lineage::agy(&mut actor, payload);
+            }
+            Some(actor)
+        }
+        _ => None,
+    };
+    let cwd = parse_cwd(obj)?;
+    let tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
+    Ok(Some(HookEvent {
+        host: host_name.into(),
+        moment,
+        hook_name: event_name.into(),
+        session,
+        subagent,
+        cwd,
+        tool: tool
+            .then(|| parse_tool(obj, moment == Moment::AfterTool))
+            .transpose()?,
+        turn_end: (moment == Moment::TurnEnd)
+            .then(|| parse_turn_end(obj))
+            .transpose()?,
+        raw: if eager { payload.clone() } else { Value::Null },
+    }))
 }
 
 /// Antigravity command hooks must write a JSON object on stdout and exit 0.
@@ -273,9 +325,13 @@ fn first_path_in_map(map: &Obj) -> Option<&str> {
 }
 
 fn detect_background(name: &str, args: &Obj, obj: &Obj, after: bool) -> bool {
+    if after && (has_non_empty_error(obj) || result_exit_ok(obj) == Some(false)) {
+        // A failed background tool launch did not leave work running (M-05).
+        return false;
+    }
     let from_call = match name {
         "run_command" => args.get("IsDaemon").and_then(Value::as_bool) == Some(true),
-        "schedule" | "invoke_subagent" => true,
+        "schedule" | "invoke_subagent" | "run_workflow" => true,
         "swarm" => args.get("action").and_then(Value::as_str) == Some("add"),
         _ => false,
     };

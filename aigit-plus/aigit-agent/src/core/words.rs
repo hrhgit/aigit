@@ -220,6 +220,10 @@ pub fn alarm_waiting(secs: u64) -> String {
     format!("有要它办的事等了 {} 分钟还没能交给 agent", secs / 60)
 }
 
+pub fn alarm_unlanded(secs: u64) -> String {
+    format!("会话已空闲 {} 分钟，但还有改动未落地", secs / 60)
+}
+
 /// Things to say at one moment, merged into one message. Each line is
 /// marked as it is added: aigit's own requests, what aigit passes on from
 /// another plugin, and notes.

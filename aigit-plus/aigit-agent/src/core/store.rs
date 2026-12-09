@@ -7,8 +7,7 @@
 
 use super::seen_store;
 use super::state::{
-    Background, DirState, FORMAT, Inbox, LandingTrack, MainConflict, RepoTrack, Request, Session,
-    Woken,
+    DirState, FORMAT, Inbox, LandingTrack, MainConflict, RepoTrack, Request, Session, Woken,
 };
 use aigit_plugin_kit::fsutil;
 use serde::Deserialize;
@@ -143,54 +142,6 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
         path,
         state,
     })
-}
-
-/// Minimal state projection needed by `hold.rs` (skips `writers`, `words`,
-/// `seen`, etc. on 4 Hz polls, M-10).
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-pub struct HoldState {
-    pub background: Option<Background>,
-    pub ended: Option<u64>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default)]
-struct HoldFile {
-    format: u32,
-    dir: String,
-    session: HoldState,
-}
-
-/// Read only `session.background` and `session.ended` without taking the lock
-/// or parsing heavy maps (`hold.rs`, M-10).
-pub fn peek_hold_result(data: &Path, dir: &str) -> io::Result<Option<HoldState>> {
-    let path = state_path(data, dir);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let Ok(file) = serde_json::from_slice::<HoldFile>(&bytes) else {
-        return Ok(None);
-    };
-    Ok((file.format == FORMAT && file.dir == dir).then_some(file.session))
-}
-
-/// A directory's state as last written, without its lock; distinguishes
-/// transient IO errors (e.g. Windows sharing violations) from missing/corrupt
-/// state so lockless pollers (`hold.rs`) can retry safely.
-pub fn peek_result(data: &Path, dir: &str) -> io::Result<Option<DirState>> {
-    let path = state_path(data, dir);
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let Ok(state) = serde_json::from_slice::<DirState>(&bytes) else {
-        return Ok(None);
-    };
-    Ok((state.format == FORMAT && state.dir == dir).then_some(state))
 }
 
 /// Read a state file. Missing (`NotFound`): fresh state. Corrupt or wrong
