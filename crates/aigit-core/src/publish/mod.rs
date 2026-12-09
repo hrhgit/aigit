@@ -90,6 +90,7 @@ pub(crate) struct PreparedPublish {
     pub previous: Option<String>,
     pub title: Option<String>,
     pub dir: Option<Value>,
+    pub head: Option<String>,
     pub machine: String,
     pub merge_rules: String,
 }
@@ -103,6 +104,7 @@ pub(crate) fn prepare_publish(
     previous: Option<&str>,
     title: Option<&str>,
     dir: Option<&Value>,
+    head: Option<&str>,
 ) -> Result<PreparedPublish> {
     check_id(change)?;
     let main = store.reconcile()?;
@@ -161,6 +163,7 @@ pub(crate) fn prepare_publish(
         previous: previous.map(str::to_string),
         title: title.map(str::to_string),
         dir: dir.cloned(),
+        head: head.filter(|h| !h.is_empty()).map(str::to_string),
         machine,
         merge_rules,
     })
@@ -173,6 +176,14 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
     if let Some(owner) = one::<String>(db, sql, [&p.commit])? {
         if owner != change {
             return err("invalid", "这个提交已经是另一个改动的版本");
+        }
+        if let Some(head) = p.head.as_deref() {
+            db.execute(
+                "UPDATE versions SET head=?2 WHERE commit_sha=?1 AND change_id=?3
+                 AND seq=(SELECT MAX(seq) FROM versions WHERE change_id=?3)
+                 AND EXISTS(SELECT 1 FROM changes WHERE id=?3 AND state='open')",
+                params![p.commit, head, change],
+            )?;
         }
         note_origin(db, change, p.dir.as_ref())?;
         return Ok(false);
@@ -220,8 +231,8 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
     }
     let seq = latest.map(|l| l.seq).unwrap_or(0) + 1;
     db.execute(
-        "INSERT INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        "INSERT INTO versions(commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent, head)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             p.commit,
             change,
@@ -236,6 +247,7 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
             p.who.machine,
             p.who.machine_id,
             p.who.agent,
+            p.head,
         ],
     )?;
     // A commit on main that named this version before it was here lands it now.

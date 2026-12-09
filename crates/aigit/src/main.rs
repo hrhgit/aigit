@@ -440,9 +440,9 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                 }
             }
         }
-        Cmd::Dirs => {
+        Cmd::Dirs { status } => {
             let store = center()?;
-            let r = workdir::dirs(store)?;
+            let r = workdir::dirs(store, status)?;
             told(r, dirs_text)
         }
         Cmd::Plugin { cmd } => match cmd {

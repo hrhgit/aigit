@@ -212,7 +212,11 @@ impl WorkDir {
         } else {
             tree.to_string()
         };
-        let message = format!("aigit: 并入主干 {}\n", &main[..main.len().min(12)]);
+        let message = format!(
+            "aigit: 并入主干 {}\n\n{}: {main}\n",
+            &main[..main.len().min(12)],
+            aigit_core::trailers::CATCH_UP
+        );
         store
             .git
             .commit_tree(&joined, &[head, main], &message, &self.ident(), now())

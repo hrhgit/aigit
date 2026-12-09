@@ -154,6 +154,9 @@ const STEPS: &[Step] = &[
         table: "events",
         sql: "DROP INDEX IF EXISTS events_change",
     },
+    // 2026-12-12: `versions.head`, the work directory's HEAD when the version
+    // was published (`null` for versions recorded by older centers).
+    col("versions", "head", "TEXT"),
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
@@ -531,5 +534,30 @@ mod tests {
         .unwrap();
         assert_eq!(asked, vec![("r1".into(), 1, "v1".into(), "d-r1".into())]);
         db.execute_batch(crate::store::LATE_INDEXES).unwrap();
+    }
+
+    #[test]
+    fn legacy_versions_without_head_migrates_with_null() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "DROP TABLE versions;
+             CREATE TABLE versions(
+               commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL,
+               tree TEXT NOT NULL, base TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
+               title TEXT NOT NULL, labels TEXT NOT NULL, created INTEGER NOT NULL,
+               machine TEXT, machine_id TEXT, agent TEXT,
+               UNIQUE(change_id, seq));
+             INSERT INTO versions VALUES
+               ('v1', 'c1', 1, 't1', 'b1', 'n', 'e', 'title', '{}', 1, NULL, NULL, NULL);",
+        )
+        .unwrap();
+        columns(&db).unwrap();
+        assert!(has_column(&db, "versions", "head").unwrap());
+        let head: Option<String> =
+            crate::store::one(&db, "SELECT head FROM versions WHERE commit_sha='v1'", [])
+                .unwrap()
+                .flatten();
+        assert_eq!(head, None);
     }
 }

@@ -54,7 +54,7 @@
 
 **最新的事件序号：`main` 的 `last_event`。** `{"op":"main"}` 的回答带 `last_event`：现在最新的事件序号，交出来之前已落盘，从它往后读不会漏，也不会被以后的事件占用。要“从现在起看”的插件问它，不再借 `aigit plugin ls` 或从 `since: 0` 翻到头。只加字段。
 
-**一次看所有开着的改动：`latest` 的 `open` 和 `conflicts`。** `{"op":"latest","open":true}` 不写 `ids`，给出所有开着的改动，先开始的在前（同一秒按号）；`ids` 和 `open` 只能写一个，都不写报 `usage`。每项另有 `latest_landed`（最新的一版已经落地、没被撤回）、`first_base`（第一版的基线：目录后来跟上了主干，基线往前走，这个不变）；带 `"conflicts": true` 时每项另有 `conflicts`，和 `status` 的一样。回答顶层有 `main`：读这一批的那一刻的主干，和各项在同一次读里。看所有改动的插件（`aigit-bigfile`、`aigit-crosscheck`、`aigit-web`）用一次 `latest`，不再 `ls` 之后一个一个 `show`。
+**一次看所有开着的改动：`latest` 的 `open`、`conflicts` 和 `queue`。** `{"op":"latest","open":true}` 不写 `ids`，给出所有开着的改动，先开始的在前（同一秒按号）；`ids` 和 `open` 只能写一个，都不写报 `usage`。每项另有 `latest_landed`（最新的一版已经落地、没被撤回）、`first_base`（第一版的基线：目录后来跟上了主干，基线往前走，这个不变）；带 `"conflicts": true` 时每项另有 `conflicts`，和 `status` 的一样；带 `"queue": true` 时每项另有 `queue`（最近一次落地请求）和 `last_landed`（`{version, head, main}`，最近一次落成且未撤回的版本）。回答顶层有 `main`：读这一批的那一刻的主干，和各项在同一次读里。看所有改动的插件（`aigit-bigfile`、`aigit-crosscheck`、`aigit-web`）用一次 `latest`，不再 `ls` 之后一个一个 `show`。`aigit dirs --status --json` 复用这一条查询，一次给出全部工作目录及其当前开着改动的 `status`（含 `version`、`queue`、`last_landed`、`conflicts`）与顶层 `main`，给按批次处理事件的插件一次读全多个目录的现状。
 
 **改动是什么时候开始的：`opened_seq`。** `status`、`show`、`latest` 里的 `change` 和 `status` 的每个冲突都带 `opened_seq`：那个改动的 `opened` 事件的序号（和主干的冲突是 `null`；事件没了也是 `null`）。两个改动谁先开始，比这两个数就知道，不用读事件。只加字段。
 
@@ -62,3 +62,5 @@
 
 **一个进程问很多句：`aigit request --stream`。** 从标准输入一行读一个请求，一行写一个回答，按次序，答完一句才读下一句；不是请求的那一行回答它的错误（带 `protocol`），接着读；空行跳过；读到头就退出，所以内核仍然不常驻。打开中心、对齐分支这些每条命令开头的事只在第一句之前做一次。排进队列的请求答完就拉起处理程序，留下的事件答完就交给插件，不等流结束。转发很多请求的程序（`aigit-upstream` 的服务器那一端）、要连着问很多句的插件用它，整批只起一个 aigit。
 **把别处的提交并进主干：`advance`。** `{"op":"advance","commit":…}` 带可选的 `base`、`merge`、`landings`、`message`、`who`，按主干本来的规则把用 git 做的提交并进主干，见 `main-branch.md` 的“把用 git 做的提交并进主干”。新加的操作，不加协议版本；旧的中心报 `usage`。`{"op":"main"}` 的回答另带 `lands`（`aigit.landHere`）。
+
+**版本的 HEAD 与最近落成：`head` 和 `last_landed`。** `publish` 可以带可选字符串 `head`（工作目录当时的 `HEAD` 提交号），存在版本记录里（老库或没传的旧版本为 `null`）；`status`、`show`、`latest` 里的每个版本和排队记录（`entry`、`queue`、`status.queue`）都带 `head`。`status`、`show` 以及带 `"queue": true` 的 `latest` 另带 `last_landed`：`{version, head, main}`（这个改动最近一次落成且没被撤回的版本，没有是 `null`）。只加字段。

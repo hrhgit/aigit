@@ -41,12 +41,33 @@ impl WorkDir {
     ) -> Result<Option<String>> {
         let (configured_machine, agent) = names::validate_local(&self.git)?;
         self.recall(store)?;
+        let head = self.head()?;
         let force = !describe.is_empty();
         if self.state.last_tree.as_deref() == Some(tree)
             && self.state.last_base.as_deref() == Some(base)
         {
             match self.center_state(store)? {
-                CenterState::Current if !force => return Ok(None),
+                CenterState::Current if !force => {
+                    if self.state.last_head.as_deref() != Some(head.as_str())
+                        && let (Some(change), Some(commit)) = (
+                            self.state.change.as_deref(),
+                            self.state.last_version.as_deref(),
+                        )
+                    {
+                        let from = self.own(store)?;
+                        let req = json!({
+                            "op": "publish",
+                            "change": change,
+                            "commit": commit,
+                            "head": head,
+                            "dir": from,
+                        });
+                        ask(store, req)?;
+                        self.state.last_head = Some(head);
+                        self.save()?;
+                    }
+                    return Ok(None);
+                }
                 CenterState::Current | CenterState::Lost => {}
                 CenterState::Closed => {
                     self.forget();
@@ -78,7 +99,7 @@ impl WorkDir {
         )?;
         let from = self.own(store)?;
         let previous = self.state.last_version.clone().unwrap_or_default();
-        let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title, "dir": from});
+        let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title, "dir": from, "head": head});
         match ask(store, req) {
             Ok(_) => {}
             Err(e) => {
@@ -92,7 +113,7 @@ impl WorkDir {
         }
         self.state.title = next_title;
         self.state.labels = next_labels;
-        self.note_last_with_index(&commit, tree, base, index_head)?;
+        self.note_last_with_index(&commit, tree, base, Some(&head), index_head)?;
         Ok(Some(commit))
     }
 
@@ -118,7 +139,8 @@ impl WorkDir {
             && info.tree == tree
             && info.parents.first().map(String::as_str) == Some(base)
         {
-            self.note_last_with_index(latest, tree, base, index_head)?;
+            let head = self.head().ok();
+            self.note_last_with_index(latest, tree, base, head.as_deref(), index_head)?;
             if !describe.is_empty() {
                 return Ok(None);
             }
@@ -175,8 +197,14 @@ impl WorkDir {
     }
 
     /// Note `version`, made of `tree` on `base`, as the last one recorded here.
-    fn note_last(&mut self, version: &str, tree: &str, base: &str) -> Result<()> {
-        self.note_last_with_index(version, tree, base, None)
+    fn note_last(
+        &mut self,
+        version: &str,
+        tree: &str,
+        base: &str,
+        head: Option<&str>,
+    ) -> Result<()> {
+        self.note_last_with_index(version, tree, base, head, None)
     }
 
     fn note_last_with_index(
@@ -184,20 +212,27 @@ impl WorkDir {
         version: &str,
         tree: &str,
         base: &str,
+        head: Option<&str>,
         index_head: Option<&str>,
     ) -> Result<()> {
         self.state.last_version = Some(version.to_string());
         self.state.last_tree = Some(tree.to_string());
         self.state.last_base = Some(base.to_string());
+        self.state.last_head = head.map(str::to_string);
         if let Some(head) = index_head {
             self.state.index.set(tree, head, base);
         }
         self.save()
     }
 
-    /// The same for a version as the center shows it (`commit`, `tree`, `base`).
+    /// The same for a version as the center shows it (`commit`, `tree`, `base`, `head`).
     fn note_shown(&mut self, v: &Value) -> Result<()> {
-        self.note_last(&text(&v["commit"]), &text(&v["tree"]), &text(&v["base"]))
+        self.note_last(
+            &text(&v["commit"]),
+            &text(&v["tree"]),
+            &text(&v["base"]),
+            v["head"].as_str(),
+        )
     }
 
     /// A change of ours with no version of ours noted: a publish that was
@@ -290,6 +325,7 @@ impl WorkDir {
         self.state.last_version = latest.map(str::to_string);
         self.state.last_tree = None;
         self.state.last_base = None;
+        self.state.last_head = None;
         self.save()
     }
 

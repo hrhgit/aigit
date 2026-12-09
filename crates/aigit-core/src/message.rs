@@ -13,6 +13,7 @@ pub mod trailers {
     pub const ROLLBACK: &str = "Aigit-Rollback";
     pub const MACHINE: &str = "Aigit-Machine";
     pub const AGENT: &str = "Aigit-Agent";
+    pub const CATCH_UP: &str = "Aigit-Catch-Up";
 }
 
 /// A request that lands a version: what it says, and about whom.

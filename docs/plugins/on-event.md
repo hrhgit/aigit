@@ -22,7 +22,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `candidate` | 候选做好了 | `entry`，`version`，`candidate`，`main` |
 | `waiting` | 有程序说还要等 | `entry`，`version`，`message`。由登记的插件回答时有 `by`（插件名）；它说了哪些文件时有 `paths`，要先问它才能取消时有 `ask_cancel: true` |
 | `queue_alarm` | 一个请求排上队超过 `aigit.queueAlarm` 还没离开队列，每个请求只记一次 | `entry`，`version`，`state`（现在卡在哪），`enqueued`，`waited`（排了几秒），`ahead`（前面几个），停在一边等时有 `by`、`message`；把主干退回的请求 `change` 是 `null` |
-| `landed` | 落地了 | `version`，`main` 新的主干 |
+| `landed` | 落地了 | `entry` 对应的队列号（无本机排队记录时为 `null`），`version`，`main` 新的主干 |
 | `reverted` | 一次落地被撤回了 | `landing` 被撤回的落地提交，`version` 它落的那一版，`main` 撤回它的提交，`reopened` 改动是不是因此重新打开 |
 | `rejected` | 被退回 | `entry`，`version`，`reason`，`detail` 处理结果的详细信息 |
 | `noop` | 内容已经在主干里 | `entry`，`version`，`reason`，`detail` |

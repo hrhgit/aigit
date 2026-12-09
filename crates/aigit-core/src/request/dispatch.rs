@@ -99,6 +99,7 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             a.text("previous"),
             a.text("title"),
             origin(req)?,
+            publish_head(req)?,
         )?))),
         "close" => {
             let change = a.need("change")?;
@@ -294,6 +295,15 @@ fn origin(req: &Value) -> Result<Option<&Value>> {
             Ok(Some(dir))
         }
         Some(_) => err("usage", "请求的 dir 要是一个 JSON 对象"),
+    }
+}
+
+/// Optional work-directory `HEAD` commit sent with `publish`: a string or null.
+fn publish_head(req: &Value) -> Result<Option<&str>> {
+    match req.get("head") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => err("usage", "请求的 head 要是字符串"),
     }
 }
 

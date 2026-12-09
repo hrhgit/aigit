@@ -63,10 +63,12 @@ impl Kind {
 const ENTRY_SELECT: &str =
     "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail, q.candidate,
             q.main_at, q.attempts, q.enqueued, q.updated,
-            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), q.request_id, q.kind
+            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), q.request_id, q.kind,
+            v.head
      FROM queue q
      LEFT JOIN reverts rv ON q.kind='revert' AND rv.entry=q.id
-     LEFT JOIN rollbacks rb ON q.kind='rollback' AND rb.entry=q.id";
+     LEFT JOIN rollbacks rb ON q.kind='rollback' AND rb.entry=q.id
+     LEFT JOIN versions v ON v.commit_sha=q.version";
 
 fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let change: String = r.get(1)?;
@@ -81,6 +83,7 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
         "files": r.get::<_, i64>(15)?, "request_id": r.get::<_, Option<String>>(16)?,
         "kind": r.get::<_, String>(17)?,
+        "head": r.get::<_, Option<String>>(18)?,
     }))
 }
 
@@ -105,8 +108,10 @@ pub fn entry(store: &Store, id: i64) -> Result<Value> {
 pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
     let sql = "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail,
                       q.candidate, q.main_at, q.attempts, q.enqueued, q.updated,
-                      NULL, NULL, NULL, COALESCE(q.files, 0), q.request_id, q.kind
+                      NULL, NULL, NULL, COALESCE(q.files, 0), q.request_id, q.kind,
+                      v.head
                FROM queue q
+               LEFT JOIN versions v ON v.commit_sha=q.version
                WHERE q.change_id=?1 AND q.kind='land'
                ORDER BY q.id DESC LIMIT 1";
     Ok(db

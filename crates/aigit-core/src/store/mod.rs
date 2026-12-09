@@ -68,7 +68,7 @@ CREATE TABLE IF NOT EXISTS versions(
   commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL,
   tree TEXT NOT NULL, base TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
   title TEXT NOT NULL, labels TEXT NOT NULL, created INTEGER NOT NULL,
-  machine TEXT, machine_id TEXT, agent TEXT,
+  machine TEXT, machine_id TEXT, agent TEXT, head TEXT,
   UNIQUE(change_id, seq));
 CREATE TABLE IF NOT EXISTS landings(
   main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,

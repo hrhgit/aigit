@@ -32,12 +32,16 @@ struct Seen {
     checked_resolved: bool,
 }
 
-/// The entry whose candidate `commit` is has landed, whatever its state
-/// says: it may have been canceled a moment too late.
-pub(crate) fn landed_candidate(db: &Connection, commit: &str) -> Result<()> {
-    let made = column(db, "SELECT id FROM queue WHERE candidate=?1", [commit])?;
+/// The entries whose candidate `commit` is have landed, whatever their state
+/// says: one may have been canceled a moment too late. Returns their entry ids.
+pub(crate) fn landed_candidate(db: &Connection, commit: &str) -> Result<Vec<i64>> {
+    let made = column(
+        db,
+        "SELECT id FROM queue WHERE candidate=?1 ORDER BY id",
+        [commit],
+    )?;
     queue::shift_all(db, &made, queue::NOT_LANDED, queue::To::Landed)?;
-    Ok(())
+    Ok(made)
 }
 
 /// Inside `record`: `commit` on main takes `landing` back out. `false`: what

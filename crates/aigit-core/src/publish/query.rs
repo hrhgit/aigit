@@ -7,7 +7,7 @@ use crate::store::{Store, column, meta_get, one, parsed, rows};
 use rusqlite::{Connection, OptionalExtension, Row};
 use serde_json::{Value, json};
 
-const VERSION_COLS: &str = "commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent";
+const VERSION_COLS: &str = "commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent, head";
 
 pub(super) struct VersionRow {
     pub(super) json: Value,
@@ -37,6 +37,7 @@ pub(super) fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<Vers
         "title": r.get::<_, String>(off + 7)?,
         "labels": parsed(r.get(off + 8)?),
         "created": r.get::<_, i64>(off + 9)?,
+        "head": r.get::<_, Option<String>>(off + 13)?,
     });
     Ok(VersionRow { json, base, who })
 }
@@ -162,7 +163,7 @@ pub(crate) fn status_in(
     let sql = "SELECT l.version, l.main_commit, r.main_commit,
                       COALESCE(l.name, v.name), COALESCE(l.email, v.email),
                       COALESCE(l.machine, v.machine), COALESCE(l.machine_id, v.machine_id),
-                      COALESCE(l.agent, v.agent)
+                      COALESCE(l.agent, v.agent), v.head
                FROM landings l
                LEFT JOIN reverted r ON r.landing=l.main_commit
                LEFT JOIN versions v ON v.commit_sha=l.version
@@ -176,13 +177,20 @@ pub(crate) fn status_in(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
     );
     let mut landed = vec![];
-    for (version, at, reverted, name, email, mach, mid, agent) in
+    let mut last_landed = Value::Null;
+    for (version, at, reverted, name, email, mach, mid, agent, head) in
         rows::<LandedRow>(db, sql, [change])?
     {
+        if reverted.is_none() {
+            last_landed = json!({"version": &version, "head": &head, "main": &at});
+        }
         let who = opt_who((name, email, mach, mid, agent)).map(|w| w.to_json());
-        landed.push(json!({"version": version, "main": at, "reverted": reverted, "who": who}));
+        landed.push(
+            json!({"version": version, "main": at, "reverted": reverted, "who": who, "head": head}),
+        );
     }
     let change_val = change_json_with_who(db, change, latest.as_ref().map(|v| &v.who))?
         .map(|c| with_opened(db, c))
@@ -201,7 +209,26 @@ pub(crate) fn status_in(
         "conflicts": conflicts_of(db, change)?,
         "queue": queue::last_entry(db, change)?,
         "landed": landed,
+        "last_landed": last_landed,
     }))
+}
+
+/// The most recent unreverted landing of `change`: `{version, head, main}`, or `null`.
+pub(super) fn last_landed_of(db: &Connection, change: &str) -> Result<Value> {
+    let sql = "SELECT l.version, v.head, l.main_commit
+               FROM landings l
+               LEFT JOIN versions v ON v.commit_sha=l.version
+               WHERE l.change_id=?1
+                 AND NOT EXISTS(SELECT 1 FROM reverted r WHERE r.landing=l.main_commit)
+               ORDER BY l.rowid DESC LIMIT 1";
+    let found: Option<(String, Option<String>, String)> = db
+        .prepare_cached(sql)?
+        .query_row([change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    Ok(match found {
+        Some((version, head, main)) => json!({"version": version, "head": head, "main": main}),
+        None => Value::Null,
+    })
 }
 
 pub fn changes(store: &Store, all: bool) -> Result<Value> {

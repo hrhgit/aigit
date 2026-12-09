@@ -12,15 +12,52 @@ use std::collections::HashMap;
 /// it: for whoever has to find the directory that belongs to a change.
 /// Read without holding any of them, checked against the center's open changes
 /// so titles are filled and externally closed changes are not shown as active.
-pub fn dirs(store: &Store) -> Result<Value> {
-    let open = ask(store, json!({"op": "changes", "all": false}))?;
-    let open_titles: HashMap<String, String> = items(&open["changes"])
-        .filter_map(|c| {
-            let id = c["id"].as_str()?;
-            let title = c["title"].as_str().unwrap_or("");
-            Some((id.to_string(), title.to_string()))
-        })
-        .collect();
+/// With `with_status`, fetches all open changes' latest version, `queue`
+/// (`last_entry`), `last_landed`, and `conflicts` in one kernel read and
+/// attaches `status` to each directory (plus top-level `main`).
+pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
+    let mut main = Value::Null;
+    let mut open_titles: HashMap<String, String> = HashMap::new();
+    let mut open_status: HashMap<String, Value> = HashMap::new();
+    if with_status {
+        let req = json!({"op": "latest", "open": true, "queue": true, "conflicts": true});
+        let latest = ask(store, req)?;
+        main = latest["main"].clone();
+        for item in items(&latest["changes"]) {
+            if item["ok"] != true {
+                continue;
+            }
+            let Some(id) = item["change"]["id"].as_str() else {
+                continue;
+            };
+            let title = item["change"]["title"].as_str().unwrap_or("");
+            open_titles.insert(id.to_string(), title.to_string());
+            let behind = item["version"]["base"]
+                .as_str()
+                .is_some_and(|b| Some(b) != main.as_str());
+            open_status.insert(
+                id.to_string(),
+                json!({
+                    "change": item["change"],
+                    "version": item["version"],
+                    "versions": item["versions"],
+                    "main": main,
+                    "behind": behind,
+                    "conflicts": item["conflicts"],
+                    "queue": item["queue"],
+                    "last_landed": item["last_landed"],
+                }),
+            );
+        }
+    } else {
+        let open = ask(store, json!({"op": "changes", "all": false}))?;
+        for c in items(&open["changes"]) {
+            if let Some(id) = c["id"].as_str() {
+                let title = c["title"].as_str().unwrap_or("");
+                open_titles.insert(id.to_string(), title.to_string());
+            }
+        }
+    }
     let mut found = vec![];
     for (dir, branch) in worktrees(store)? {
         let Ok(path) = usable_dir(&dir) else {
@@ -48,12 +85,25 @@ pub fn dirs(store: &Store) -> Result<Value> {
             },
             None => (None, state.title, state.labels),
         };
-        found.push(json!({
+        let mut entry = json!({
             "dir": dir, "branch": branch, "change": change,
             "title": title, "labels": labels,
-        }));
+        });
+        if with_status {
+            let st = change
+                .as_deref()
+                .and_then(|id| open_status.get(id))
+                .cloned()
+                .unwrap_or(Value::Null);
+            entry["status"] = st;
+        }
+        found.push(entry);
     }
-    Ok(json!({"dirs": found}))
+    if with_status {
+        Ok(json!({"dirs": found, "main": main}))
+    } else {
+        Ok(json!({"dirs": found}))
+    }
 }
 
 /// Close the changes this machine's work directories are at work on

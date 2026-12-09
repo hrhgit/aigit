@@ -1,9 +1,12 @@
 //! `latest`: the newest version of many changes in one read, like
 //! `git cat-file --batch`. What plugins that look at every change ask,
 //! instead of one `show` each.
-use super::query::{change_from_row, conflicts_of, resolve, version_from_row, with_opened};
+use super::query::{
+    change_from_row, conflicts_of, last_landed_of, resolve, version_from_row, with_opened,
+};
 use crate::error::{Result, err};
 use crate::names::Who;
+use crate::queue;
 use crate::store::{Store, column, meta_get, parsed};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde_json::{Value, json};
@@ -12,11 +15,13 @@ use serde_json::{Value, json};
 pub const LATEST_MAX: usize = 1000;
 
 /// What a `latest` request asks for: the changes named in `ids`, or every
-/// open change (`open`); and with `conflicts`, what each is in conflict with.
+/// open change (`open`); with `conflicts`, what each is in conflict with;
+/// with `queue`, each change's `queue` (`last_entry`) and `last_landed`.
 pub struct LatestAsk {
     /// `None`: every open change.
     ids: Option<Vec<Value>>,
     conflicts: bool,
+    queue: bool,
 }
 
 impl LatestAsk {
@@ -44,6 +49,7 @@ impl LatestAsk {
         Ok(Self {
             ids,
             conflicts: flag("conflicts"),
+            queue: flag("queue"),
         })
     }
 }
@@ -75,7 +81,7 @@ pub fn latest(store: &Store, ask: &LatestAsk) -> Result<Value> {
     };
     let mut items = Vec::with_capacity(ids.len());
     for id in &ids {
-        items.push(item(db, id, ask.conflicts)?);
+        items.push(item(db, id, ask.conflicts, ask.queue)?);
     }
     if let Some(tx) = tx {
         tx.commit()?;
@@ -84,7 +90,7 @@ pub fn latest(store: &Store, ask: &LatestAsk) -> Result<Value> {
 }
 
 /// One item of `latest`, for the id asked.
-fn item(db: &Connection, id: &Value, conflicts: bool) -> Result<Value> {
+fn item(db: &Connection, id: &Value, conflicts: bool, include_queue: bool) -> Result<Value> {
     let found = match id.as_str() {
         Some(text) => resolve(db, text),
         None => err("usage", "ids 里要写字符串"),
@@ -96,7 +102,7 @@ fn item(db: &Connection, id: &Value, conflicts: bool) -> Result<Value> {
     let sql = "SELECT c.id, c.title, c.name, c.state, c.created, c.closed, c.close_reason,
                       o.dir, (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
                       v.commit_sha, v.change_id, v.seq, v.tree, v.base, v.name, v.email,
-                      v.title, v.labels, v.created, v.machine, v.machine_id, v.agent,
+                      v.title, v.labels, v.created, v.machine, v.machine_id, v.agent, v.head,
                       EXISTS(SELECT 1 FROM landings l
                              WHERE l.change_id=c.id AND l.version=v.commit_sha
                                AND NOT EXISTS(SELECT 1 FROM reverted r
@@ -134,8 +140,8 @@ fn item(db: &Connection, id: &Value, conflicts: bool) -> Result<Value> {
                 "version": ver.map(|v| v.json),
                 "versions": count,
                 "dir": dir.map(parsed).unwrap_or(Value::Null),
-                "latest_landed": r.get::<_, bool>(22)?,
-                "first_base": r.get::<_, Option<String>>(23)?,
+                "latest_landed": r.get::<_, bool>(23)?,
+                "first_base": r.get::<_, Option<String>>(24)?,
             }))
         })
         .optional()?;
@@ -149,6 +155,10 @@ fn item(db: &Connection, id: &Value, conflicts: bool) -> Result<Value> {
     item["change"] = with_opened(db, item["change"].take())?;
     if conflicts {
         item["conflicts"] = json!(conflicts_of(db, &change)?);
+    }
+    if include_queue {
+        item["queue"] = json!(queue::last_entry(db, &change)?);
+        item["last_landed"] = last_landed_of(db, &change)?;
     }
     Ok(item)
 }

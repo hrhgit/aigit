@@ -25,6 +25,8 @@ pub struct State {
     pub last_version: Option<String>,
     pub last_tree: Option<String>,
     pub last_base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_head: Option<String>,
     /// The private index is usable for a path-only publish only while it
     /// still contains this last recorded version on the same base and HEAD.
     #[serde(flatten, default)]
@@ -349,6 +351,7 @@ impl WorkDir {
                 self.state.last_version = Some(c.to_string());
                 self.state.last_tree = Some(t.to_string());
                 self.state.last_base = Some(b.to_string());
+                self.state.last_head = v["head"].as_str().map(str::to_string);
             }
         }
         if self.state.cursor == 0 {
@@ -373,6 +376,7 @@ impl WorkDir {
         self.state.last_version = None;
         self.state.last_tree = None;
         self.state.last_base = None;
+        self.state.last_head = None;
         self.state.index.clear();
     }
 

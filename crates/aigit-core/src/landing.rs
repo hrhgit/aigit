@@ -77,18 +77,23 @@ fn add(
     }
     // Back in main: no longer one it was put back from.
     db.execute("DELETE FROM dropped WHERE landing=?1", [commit])?;
-    crate::store::landed_candidate(db, commit)?;
+    let made = crate::store::landed_candidate(db, commit)?;
+    let mut entry = made.last().copied();
     // So has one asking for the same version, landed some other way.
     if !taken.contains(commit) {
         let asked = column(
             db,
-            "SELECT id FROM queue WHERE change_id=?1 AND version=?2 AND kind='land'",
+            "SELECT id FROM queue WHERE change_id=?1 AND version=?2 AND kind='land' ORDER BY id",
             [change, version],
         )?;
-        queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+        let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+        if entry.is_none() {
+            entry = shifted.last().copied();
+        }
     }
     if announce {
-        let data = json!({"version": version, "main": commit, "who": who.to_json()});
+        let data =
+            json!({"entry": entry, "version": version, "main": commit, "who": who.to_json()});
         event(db, "landed", Some(change), data)?;
     }
     Ok(())
