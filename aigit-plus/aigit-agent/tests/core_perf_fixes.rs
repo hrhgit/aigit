@@ -9,7 +9,9 @@
 
 mod common;
 
-use common::{Scene, base, bin_dir, post_tool};
+#[cfg(unix)]
+use common::bin_dir;
+use common::{Scene, base, post_tool};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -293,8 +295,8 @@ fn m14_on_event_isolates_single_dir_lock_failure_from_healthy_siblings() {
     assert!(st_b["inbox"]["stirred"].is_u64(), "{st_b}");
 }
 
-/// M-21: hot-path hooks spawn 0 `git config` subprocesses when no `aigit-agent.*`
-/// config is present, while still honoring configured `aigit-agent.*` keys.
+/// M-21: hot-path hooks spawn 0 `git config` subprocesses once `config-cache.json`
+/// is warm, while invalidating immediately when `aigit-agent.*` config changes.
 #[test]
 fn m21_hot_path_spawns_zero_git_config_when_unconfigured() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
@@ -303,12 +305,22 @@ fn m21_hot_path_spawns_zero_git_config_when_unconfigured() {
     let scene = Scene::new("m21-zero-config", &["a"]);
     scene.session_start("a", "s1");
 
-    // 1. Clean Bash("ls"): 0 `git config` calls.
+    // 1. Clean Bash("ls"): cold cache may run at most 1 `git config` to populate
+    //    `config-cache.json`, then warm Bash("ls") spawns 0 `git config`.
     let ls = post_tool(&scene.dir("a"), "s1", "Bash", json!({"command": "ls"}));
-    let gits_ls = git_trace_commands(&scene, "ls", "PostToolUse", &ls);
+    let gits_ls_cold = git_trace_commands(&scene, "ls-cold", "PostToolUse", &ls);
     assert!(
-        !gits_ls.iter().any(|g| g == "config"),
-        "M-21: clean Bash(ls) must spawn 0 git config, got {gits_ls:?}"
+        gits_ls_cold
+            .iter()
+            .filter(|g| g.as_str() == "config")
+            .count()
+            <= 1,
+        "M-21: cold Bash(ls) must run at most 1 git config, got {gits_ls_cold:?}"
+    );
+    let gits_ls_warm = git_trace_commands(&scene, "ls-warm", "PostToolUse", &ls);
+    assert!(
+        !gits_ls_warm.iter().any(|g| g == "config"),
+        "M-21: warm Bash(ls) must hit config-cache.json with 0 git config, got {gits_ls_warm:?}"
     );
 
     // 2. Dirty Read (idle step 1): 0 `git config` calls.

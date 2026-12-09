@@ -4,9 +4,12 @@
 
 mod common;
 
-use common::{Scene, base, wait_for};
+#[cfg(unix)]
+use common::base;
+use common::{Scene, wait_for};
 use serde_json::{Value, json};
 use std::fs;
+#[cfg(unix)]
 use std::time::Duration;
 
 fn agy_hook(scene: &Scene, event: &str, payload: &Value) -> Value {

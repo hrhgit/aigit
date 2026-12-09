@@ -9,13 +9,45 @@
 //! `checking + wait.check` — no `stale_since` state is persisted.
 
 use super::state::DirState;
-use super::word::Word;
+use super::word::{Premise, Word};
+
+/// Pure premise check shared by `DirState::is_unconfirmed` and lightweight
+/// polling in `turn_wait.rs`.
+pub fn premise_unconfirmed(
+    version_tree: Option<&str>,
+    main: Option<&str>,
+    since: u64,
+    premise: Option<&Premise>,
+    wait: Wait,
+    at: u64,
+) -> bool {
+    let Some(p) = premise else {
+        return false;
+    };
+    let behind_files = p.version_tree.is_some()
+        && version_tree.is_some()
+        && p.version_tree.as_deref() != version_tree
+        && p.version_tree != p.due_tree;
+    let behind_main = p.main.is_some() && main.is_some() && p.main.as_deref() != main;
+    let behind = behind_files || behind_main;
+    let checking = p.checking;
+    if !behind && checking.is_none() {
+        return false;
+    }
+    let confirm = if behind {
+        since.saturating_add(wait.confirm)
+    } else {
+        0
+    };
+    let check = checking.map_or(0, |c| c.saturating_add(wait.check));
+    at < confirm.max(check)
+}
 
 /// How long words wait for their teller, in seconds: after what they were
 /// worked out from moved on (`aigit-agent.confirmWait`), and after the
 /// teller said it is checking them again (`aigit-agent.checkWait`). Zero:
 /// nothing waits.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Wait {
     pub confirm: u64,
     pub check: u64,
@@ -55,18 +87,14 @@ impl DirState {
     /// Behind deadline is `word.since + wait.confirm`; active re-check deadline
     /// is `checking + wait.check`.
     pub fn is_unconfirmed(&self, word: &Word, wait: Wait, at: u64) -> bool {
-        let behind = self.behind(word);
-        let checking = word.checking();
-        if !behind && checking.is_none() {
-            return false;
-        }
-        let confirm = if behind {
-            word.since.saturating_add(wait.confirm)
-        } else {
-            0
-        };
-        let check = checking.map_or(0, |c| c.saturating_add(wait.check));
-        at < confirm.max(check)
+        premise_unconfirmed(
+            self.repo.version_tree.as_deref(),
+            self.repo.main.as_deref(),
+            word.since,
+            word.premise.as_ref(),
+            wait,
+            at,
+        )
     }
 
     /// The teller says the words under `key` still hold for this version

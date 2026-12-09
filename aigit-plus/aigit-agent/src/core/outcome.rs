@@ -101,6 +101,45 @@ pub fn clear_landing_failures(state: &mut DirState) {
 /// Idempotent: calling `settle` repeatedly with the same `view` produces the
 /// exact same state without re-delivering already-delivered entry-keyed words.
 pub fn settle(state: &mut DirState, place: &Place, view: &LandingView) -> Settled {
+    settle_with_resolver(state, view, |entry| failure_files(place, entry))
+}
+
+/// Precompute rejection failure files outside a directory lock so
+/// [`settle_precomputed`] performs zero `git` calls while holding the lock.
+pub fn prefetch_failure_files(place: &Place, view: &LandingView) -> Option<Vec<String>> {
+    let entry = view.last_entry.as_ref()?;
+    if view.change.is_none() || entry.kind != "land" || entry.state != "rejected" {
+        return None;
+    }
+    let paths = entry.detail_paths();
+    if !paths.is_empty() {
+        return Some(paths);
+    }
+    Some(version_files_at(place, &entry.version))
+}
+
+/// Pure in-memory variant of [`settle`] using files precomputed outside the
+/// directory lock via [`prefetch_failure_files`].
+pub fn settle_precomputed(
+    state: &mut DirState,
+    view: &LandingView,
+    prefetched: Option<&[String]>,
+) -> Settled {
+    settle_with_resolver(state, view, |entry| {
+        let paths = entry.detail_paths();
+        if !paths.is_empty() {
+            paths
+        } else {
+            prefetched.unwrap_or(&[]).to_vec()
+        }
+    })
+}
+
+fn settle_with_resolver(
+    state: &mut DirState,
+    view: &LandingView,
+    resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
+) -> Settled {
     if view.main.is_some() {
         state.repo.main = view.main.clone();
     }
@@ -163,18 +202,18 @@ pub fn settle(state: &mut DirState, place: &Place, view: &LandingView) -> Settle
 
     let shown = why_entry(entry);
     if entry.is_infra() {
-        apply_env_fault(state, place, entry, shown)
+        apply_env_fault(state, entry, shown, resolve_files)
     } else {
-        apply_land_failed(state, place, entry, &shown);
+        apply_land_failed(state, entry, &shown, resolve_files);
         Settled::default()
     }
 }
 
 fn apply_env_fault(
     state: &mut DirState,
-    place: &Place,
     entry: &QueueEntry,
     shown: String,
+    resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) -> Settled {
     state.put_alarm_word(alarms::LAND_ENV_ALARM, words::alarm_land_env(&shown));
     let key = land_env_key(entry.entry);
@@ -182,7 +221,7 @@ fn apply_env_fault(
     if state.landing.reported_env_entry == Some(entry.entry) {
         state.withdraw(CORE, &key);
     } else if state.word(CORE, &key).is_none() {
-        let files = failure_files(&place.root, entry);
+        let files = resolve_files(entry);
         if !files.is_empty() {
             let mut word = Word::new(CORE, &key, false, files, words::land_env_note(&shown));
             word.keep = true;
@@ -197,12 +236,17 @@ fn apply_env_fault(
     }
 }
 
-fn apply_land_failed(state: &mut DirState, place: &Place, entry: &QueueEntry, shown: &str) {
+fn apply_land_failed(
+    state: &mut DirState,
+    entry: &QueueEntry,
+    shown: &str,
+    resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
+) {
     state.withdraw(CORE, alarms::LAND_ENV_ALARM);
     let key = land_failed_key(entry.entry);
     retain_only_landing_key(state, &key);
     if state.word(CORE, &key).is_none() {
-        let files = failure_files(&place.root, entry);
+        let files = resolve_files(entry);
         let text = format!("{}\n{}", words::not_landed(""), words::quoted(shown));
         let mut word = Word::new(CORE, &key, true, files, text);
         word.keep = true;
@@ -226,12 +270,25 @@ fn withdraw_stale_queue_alarms(state: &mut DirState, active_entry: Option<i64>) 
     });
 }
 
-fn failure_files(dir: &Path, entry: &QueueEntry) -> Vec<String> {
+fn failure_files(place: &Place, entry: &QueueEntry) -> Vec<String> {
     let paths = entry.detail_paths();
     if !paths.is_empty() {
         return paths;
     }
-    version_files(dir, &entry.version)
+    version_files_at(place, &entry.version)
+}
+
+/// Files changed by a version commit using an explicit [`Place`].
+pub fn version_files_at(place: &Place, version: &str) -> Vec<String> {
+    if version.is_empty() {
+        return Vec::new();
+    }
+    let parent = format!("{version}^");
+    let mut files =
+        kit_git::diff_names_at(&place.repo_dirs(), &parent, version).unwrap_or_default();
+    files.sort();
+    files.dedup();
+    files
 }
 
 /// Files changed by a version commit (relative to its sole parent, its base).

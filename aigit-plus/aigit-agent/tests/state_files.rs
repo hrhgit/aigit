@@ -7,6 +7,7 @@ mod common;
 use common::{Scene, Sub};
 use serde_json::{Value, json};
 use std::fs;
+#[cfg(unix)]
 use std::io::Write;
 use std::process::{Command, Stdio};
 

@@ -3,9 +3,8 @@
 
 use super::alarms;
 use super::config::Config;
-use super::deliver;
+use super::deliver::{self, PreparedRefresh};
 use super::place::Place;
-use super::record;
 use super::run::now;
 use super::state::{self, DirState, IdleState, Locked, Woken};
 use super::tell::failure;
@@ -157,6 +156,7 @@ fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
             hook_seq: locked.state.session.hook_seq,
             session: snap_session,
         };
+        let snap_state = needs_refresh.then(|| locked.state.clone());
         locked.save(true)?;
         drop(locked);
 
@@ -164,9 +164,9 @@ fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
         if !config.wake {
             return state::lock(data, dir_str);
         }
-        let fetched = needs_refresh
-            .then(|| deliver::fetch_stirred(&dir))
-            .flatten();
+        let fetched = snap_state
+            .as_ref()
+            .and_then(|st| deliver::prepare_stirred(&dir, st, config.alarm_after));
 
         locked = state::lock(data, dir_str)?;
         if let Some(refresh_data) = fetched {
@@ -256,14 +256,14 @@ fn is_refresh_fresh(state: &DirState, snap: &RefreshSnap) -> bool {
 fn apply_refresh(
     state: &mut DirState,
     snap: &RefreshSnap,
-    (dir_place, aigit, look): (Place, super::run::Aigit, super::look::Look),
+    prepared: PreparedRefresh,
 ) -> RefreshOutcome {
     if wake_candidate(state).is_none() {
         return RefreshOutcome::Stop;
     }
     if is_refresh_fresh(state, snap) {
-        deliver::refresh(state, &dir_place, &aigit, &look);
-        record::observe(state, &look, record::head_of(&dir_place, &look));
+        // Pure in-memory update: all `aigit` / `git` work was precomputed outside the lock.
+        deliver::apply_prepared_refresh(state, prepared);
         RefreshOutcome::Applied
     } else if state.inbox.stirred.is_some() {
         RefreshOutcome::Retry

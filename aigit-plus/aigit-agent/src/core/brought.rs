@@ -6,110 +6,11 @@
 //! already in what it held and changes nothing.
 
 use super::place::Place;
-use super::run::{git, git_code};
+use aigit_plugin_kit::git as kit_git;
 use std::collections::BTreeMap;
 
 /// The most stretches of lines named for one file.
 const MAX_STRETCHES: usize = 4;
-
-/// The files among `main_files` (changed by main between `start` and `base`)
-/// whose content in the directory changed, each with where (`第 3 行、第 10–12 行`,
-/// for Markdown also under which headings; empty when that cannot be said).
-/// `before`: the version the directory held, `None` when it held main at
-/// `start`. Files the merge cannot tell apart from the agent's own work
-/// (git would stop at a conflict in them) are left out: a file of its own
-/// changed further after landing is the usual one, and main did not change
-/// it under the agent's hands (the directory follows main only when it
-/// does not change the agent's own files).
-pub fn brought_for(
-    place: &Place,
-    start: &str,
-    before: Option<&str>,
-    base: &str,
-    main_files: &[String],
-) -> BTreeMap<String, String> {
-    if main_files.is_empty() {
-        return BTreeMap::new();
-    }
-    let (from, to, left_out) = match before {
-        None => (start.to_string(), base.to_string(), Vec::new()),
-        Some(before) => match merged(place, start, before, base) {
-            Some((tree, conflicted)) => (before.to_string(), tree, conflicted),
-            // A git without `merge-tree --write-tree` (before 2.38): as it
-            // was, every file whose content differs from main's.
-            None => (before.to_string(), base.to_string(), Vec::new()),
-        },
-    };
-    let mut args = vec![
-        "diff",
-        "--name-status",
-        "--no-renames",
-        "-z",
-        &from,
-        &to,
-        "--",
-    ];
-    args.extend(main_files.iter().map(String::as_str));
-    let changed = git(&place.root, &args).unwrap_or_default();
-    let mut found = BTreeMap::new();
-    let mut fields = changed.split('\0');
-    while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
-        if path.is_empty() || left_out.iter().any(|c| c == path) {
-            continue;
-        }
-        let whole = match status {
-            "A" => "新加的文件",
-            "D" => "删掉了",
-            _ => "",
-        };
-        found.insert(path.to_string(), whole.to_string());
-    }
-    // Line by line only for files changed in place.
-    let paths: Vec<String> = found
-        .iter()
-        .filter(|(_, whole)| whole.is_empty())
-        .map(|(p, _)| p.clone())
-        .collect();
-    for (path, hunks) in hunks(place, &from, &to, &paths) {
-        if let Some(slot) = found.get_mut(&path) {
-            let headings = if is_markdown(&path) {
-                let text = git(&place.root, &["cat-file", "blob", &format!("{to}:{path}")]);
-                headings(&text.unwrap_or_default(), &hunks)
-            } else {
-                Vec::new()
-            };
-            *slot = where_text(&hunks, &headings);
-        }
-    }
-    found
-}
-
-/// `before` with main's changes since `start` merged in, as git would: the
-/// tree, and the files git would stop at. `None` when git cannot say.
-fn merged(place: &Place, start: &str, before: &str, base: &str) -> Option<(String, Vec<String>)> {
-    let merge_base = format!("--merge-base={start}");
-    let args = [
-        "merge-tree",
-        "--write-tree",
-        "--name-only",
-        "--no-messages",
-        &merge_base,
-        before,
-        base,
-    ];
-    let (code, out) = git_code(&place.root, &args).ok()?;
-    let mut lines = out.lines();
-    let tree = lines.next()?.trim().to_string();
-    let conflicted = if code == 1 {
-        lines
-            .map(str::to_string)
-            .filter(|l| !l.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Some((tree, conflicted))
-}
 
 /// One stretch the merge changed, in the file as it is now: from line
 /// `start`, `len` lines (`len` 0: `removed` lines taken out after `start`).
@@ -120,75 +21,143 @@ pub struct Hunk {
     pub removed: usize,
 }
 
-/// The stretches each file changed between two commits.
-fn hunks(place: &Place, from: &str, to: &str, paths: &[String]) -> BTreeMap<String, Vec<Hunk>> {
-    if paths.is_empty() {
-        return BTreeMap::new();
+/// The files among `main_files` (changed by main between `start` and `base`)
+/// whose content in the directory changed, each with where (`第 3 行、第 10–12 行`,
+/// for Markdown also under which headings; empty when that cannot be said).
+///
+/// `before`: the version the directory held, `None` when it held main at `start`.
+/// When `merge-tree` or `diff` fails, returns `Err` instead of fabricating a
+/// fallback diff against the directory's own edits.
+pub fn brought_for(
+    place: &Place,
+    start: &str,
+    before: Option<&str>,
+    base: &str,
+    main_files: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    if main_files.is_empty() {
+        return Ok(BTreeMap::new());
     }
-    let mut args = vec![
-        "-c",
-        "core.quotePath=false",
-        "diff",
-        "-U0",
-        "--no-color",
-        "--no-ext-diff",
-        "--no-renames",
-        from,
-        to,
-        "--",
+    let (from, to, left_out) = match before {
+        None => (start.to_string(), base.to_string(), Vec::new()),
+        Some(before) => {
+            let (tree, conflicted) = merged(place, start, before, base)?;
+            (before.to_string(), tree, conflicted)
+        }
+    };
+
+    let dirs = place.repo_dirs();
+    let path_refs: Vec<&str> = main_files.iter().map(String::as_str).collect();
+    let entries = kit_git::diff_raw_hunks_at(&dirs, &from, &to, &path_refs)
+        .map_err(|e| format!("算不出主干带来了什么：{}", e.message))?;
+
+    let mut found = BTreeMap::new();
+    let mut in_place: Vec<(String, Vec<Hunk>, Option<String>)> = Vec::new();
+    let mut md_oids: Vec<String> = Vec::new();
+
+    for entry in entries {
+        if entry.path.is_empty() || left_out.iter().any(|c| c == &entry.path) {
+            continue;
+        }
+        match entry.status {
+            'A' => {
+                found.insert(entry.path, "新加的文件".to_string());
+            }
+            'D' => {
+                found.insert(entry.path, "删掉了".to_string());
+            }
+            _ => {
+                let hunks: Vec<Hunk> = entry
+                    .hunks
+                    .into_iter()
+                    .map(|h| Hunk {
+                        start: h.new_start,
+                        len: h.new_count,
+                        removed: h.old_count,
+                    })
+                    .collect();
+                let md_oid = if is_markdown(&entry.path)
+                    && !hunks.is_empty()
+                    && !entry.new_oid.is_empty()
+                    && !entry.new_oid.bytes().all(|b| b == b'0')
+                {
+                    md_oids.push(entry.new_oid.clone());
+                    Some(entry.new_oid)
+                } else {
+                    None
+                };
+                in_place.push((entry.path, hunks, md_oid));
+            }
+        }
+    }
+
+    // Fetch all Markdown blobs in a single `git cat-file --batch` subprocess.
+    let md_blobs: BTreeMap<String, String> = if md_oids.is_empty() {
+        BTreeMap::new()
+    } else {
+        let mut unique_oids: Vec<&str> = Vec::with_capacity(md_oids.len());
+        for oid in &md_oids {
+            if !unique_oids.contains(&oid.as_str()) {
+                unique_oids.push(oid.as_str());
+            }
+        }
+        let fetched = kit_git::cat_file_batch_at(&dirs, &unique_oids)
+            .map_err(|e| format!("算不出主干带来了什么：{}", e.message))?;
+        unique_oids
+            .into_iter()
+            .zip(fetched)
+            .filter_map(|(oid, bytes)| {
+                let text = String::from_utf8_lossy(&bytes?).into_owned();
+                Some((oid.to_string(), text))
+            })
+            .collect()
+    };
+
+    for (path, hunks, md_oid) in in_place {
+        let md_headings = md_oid
+            .as_deref()
+            .and_then(|oid| md_blobs.get(oid))
+            .map(|text| headings(text, &hunks))
+            .unwrap_or_default();
+        found.insert(path, where_text(&hunks, &md_headings));
+    }
+    Ok(found)
+}
+
+/// `before` with main's changes since `start` merged in, as git would: the
+/// tree, and the files git would stop at.
+fn merged(
+    place: &Place,
+    start: &str,
+    before: &str,
+    base: &str,
+) -> Result<(String, Vec<String>), String> {
+    let merge_base = format!("--merge-base={start}");
+    let args = [
+        "merge-tree",
+        "--write-tree",
+        "--name-only",
+        "--no-messages",
+        &merge_base,
+        before,
+        base,
     ];
-    args.extend(paths.iter().map(String::as_str));
-    parse_hunks(&git(&place.root, &args).unwrap_or_default())
-}
-
-/// The stretches in `git diff -U0` output, by file (the new side's path).
-pub fn parse_hunks(patch: &str) -> BTreeMap<String, Vec<Hunk>> {
-    let mut all: BTreeMap<String, Vec<Hunk>> = BTreeMap::new();
-    let (mut old_path, mut path, mut in_header) = (None::<String>, None::<String>, false);
-    for line in patch.lines() {
-        if line.starts_with("diff --git ") {
-            (old_path, path, in_header) = (None, None, true);
-        } else if in_header && let Some(p) = line.strip_prefix("--- ") {
-            old_path = side_path(p, "a/");
-        } else if in_header && let Some(p) = line.strip_prefix("+++ ") {
-            path = side_path(p, "b/").or(old_path.clone());
-            in_header = false;
-        } else if let (Some(at), Some(p)) = (line.strip_prefix("@@ -"), &path)
-            && let Some(hunk) = parse_header(at)
-        {
-            in_header = false;
-            all.entry(p.clone()).or_default().push(hunk);
-        }
-    }
-    all
-}
-
-/// `a/x` or `"b/x y"` in a patch header; `None` for `/dev/null`.
-fn side_path(p: &str, prefix: &str) -> Option<String> {
-    let p = p.trim_end();
-    let p = match p.strip_prefix('"').and_then(|q| q.strip_suffix('"')) {
-        Some(quoted) => quoted.replace("\\\"", "\"").replace("\\\\", "\\"),
-        None => p.to_string(),
+    let (code, out) = place
+        .git_code(&args)
+        .map_err(|e| format!("算不出主干带来了什么：{e}"))?;
+    let mut lines = out.lines();
+    let Some(tree) = lines.next().map(str::trim).filter(|t| !t.is_empty()) else {
+        return Err("算不出主干带来了什么：merge-tree 未输出树对象".to_string());
     };
-    p.strip_prefix(prefix).map(str::to_string)
-}
-
-/// `-a,b +c,d @@` (counts left out mean 1).
-fn parse_header(at: &str) -> Option<Hunk> {
-    let (ranges, _) = at.split_once(" @@")?;
-    let (old, new) = ranges.split_once(" +")?;
-    let count = |r: &str| -> Option<(usize, usize)> {
-        match r.split_once(',') {
-            Some((s, n)) => Some((s.parse().ok()?, n.parse().ok()?)),
-            None => Some((r.parse().ok()?, 1)),
-        }
+    let conflicted = if code == 1 {
+        lines
+            .map(str::to_string)
+            .filter(|l| !l.is_empty())
+            .collect()
+    } else {
+        Vec::new()
     };
-    let ((_, removed), (start, len)) = (count(old)?, count(new)?);
-    Some(Hunk {
-        start,
-        len,
-        removed,
-    })
+    Ok((tree.to_string(), conflicted))
 }
 
 fn is_markdown(path: &str) -> bool {
@@ -261,29 +230,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hunks_are_read_by_the_new_path() {
-        let patch = "diff --git a/f.txt b/f.txt\nindex 1..2 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -3 +3 @@ x\n-a\n+b\n@@ -10,0 +11,2 @@\n+c\n+d\ndiff --git a/g b/g\ndeleted file mode 100644\n--- a/g\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n";
-        let all = parse_hunks(patch);
-        assert_eq!(
-            all["f.txt"],
-            vec![
-                Hunk {
-                    start: 3,
-                    len: 1,
-                    removed: 1
-                },
-                Hunk {
-                    start: 11,
-                    len: 2,
-                    removed: 0
-                }
-            ]
-        );
-        assert_eq!(all["g"][0].len, 0);
-        assert_eq!(where_text(&all["f.txt"], &[]), "第 3 行、第 11–12 行");
-    }
-
-    #[test]
     fn headings_skip_code_and_name_each_once() {
         let text = "# Top\n\n## 送话\nline\n```\n# not a heading\n```\nmore\n## 说什么\nx\n";
         let at = |start| Hunk {
@@ -296,37 +242,50 @@ mod tests {
         assert_eq!(headings(text, &[at(1)]), vec!["Top"]);
         let many: Vec<Hunk> = (1..=6).map(at).collect();
         assert!(where_text(&many, &[]).ends_with("另外 2 处"));
+        assert_eq!(
+            where_text(
+                &[
+                    Hunk {
+                        start: 3,
+                        len: 1,
+                        removed: 1,
+                    },
+                    Hunk {
+                        start: 11,
+                        len: 2,
+                        removed: 0,
+                    },
+                ],
+                &[]
+            ),
+            "第 3 行、第 11–12 行"
+        );
     }
 
     #[test]
-    fn l09_parse_hunks_ignores_diff_body_markers_outside_header() {
-        let patch = concat!(
-            "diff --git a/f.sql b/f.sql\n",
-            "index 1..2 100644\n",
-            "--- a/f.sql\n",
-            "+++ b/f.sql\n",
-            "@@ -1,2 +1,2 @@\n",
-            "--- old sql comment\n",
-            "+++ new line\n",
-            "@@ -20 +20 @@\n",
-            "-old\n",
-            "+new\n",
+    fn merge_tree_failure_returns_error_instead_of_fallback() {
+        let tmp =
+            std::env::temp_dir().join(format!("aigit-agent-brought-err-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&tmp)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
         );
-        let all = parse_hunks(patch);
-        assert_eq!(
-            all.get("f.sql"),
-            Some(&vec![
-                Hunk {
-                    start: 1,
-                    len: 2,
-                    removed: 2
-                },
-                Hunk {
-                    start: 20,
-                    len: 1,
-                    removed: 1
-                },
-            ])
-        );
+        let place = Place::dummy(tmp.clone());
+        let err = brought_for(
+            &place,
+            "1111111111111111111111111111111111111111",
+            Some("2222222222222222222222222222222222222222"),
+            "3333333333333333333333333333333333333333",
+            &["a.txt".into()],
+        )
+        .unwrap_err();
+        assert!(err.contains("算不出主干带来了什么"), "{err}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

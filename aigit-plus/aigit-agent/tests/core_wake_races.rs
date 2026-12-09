@@ -7,10 +7,13 @@ use common::Scene;
 use common::wake::{
     FakeAgy, agy_edit, agy_session_start, agy_stop, tell_cmd, wake_token_raw, write_agy_log,
 };
-use serde_json::{Value, json};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+#[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;

@@ -5,14 +5,18 @@
 use super::hook::Call;
 use super::look::{LandingView, Look, QueueEntry};
 use super::outcome;
-use super::premise::Wait;
-use super::run::{MAIN_REF, git, now};
+use super::premise::{Wait, premise_unconfirmed};
+use super::run::{MAIN_REF, now};
 use super::state::{self, DirState, Locked};
 use super::timing;
+use super::word::Premise;
 use crate::contract::Reply;
+use aigit_plugin_kit::git as kit_git;
+use aigit_plugin_kit::platform as kit_platform;
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// Whether this `finish_lead` invocation is still the newest hook for the
 /// same active session after releasing and re-acquiring the directory lock.
@@ -116,21 +120,117 @@ fn main_after_landing(call: &Call, state: &mut DirState) {
     {
         return;
     }
-    if let Ok(main) = git(&call.place.root, &["rev-parse", "--verify", "-q", MAIN_REF]) {
+    if let Some(main) = kit_git::resolve_ref_fast(&call.place.gitdir, &call.place.common, MAIN_REF)
+    {
         state.repo.main = Some(main);
     }
 }
 
-/// Snapshot of a state file's size and modification time so `wait_confirmed`
-/// can detect external `tell` updates without rewriting or relocking 10x/sec.
-fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+/// Snapshot of a state file's size, mtime, and inode so `wait_confirmed`
+/// detects atomic replacements even within the same filesystem timestamp tick.
+fn file_stamp(path: &Path) -> Option<(u64, Option<SystemTime>, u64)> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+    Some((
+        meta.len(),
+        meta.modified().ok(),
+        kit_platform::file_inode(&meta),
+    ))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SessionProbe {
+    id: Option<String>,
+    hook_seq: u64,
+    ended: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct RepoProbe {
+    main: Option<String>,
+    version_tree: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WordProbe {
+    key: String,
+    from: String,
+    todo: bool,
+    since: u64,
+    said: Option<u64>,
+    premise: Option<Premise>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct InboxProbe {
+    words: Vec<WordProbe>,
+}
+
+/// Minimal partial deserialization used while polling in `wait_confirmed`:
+/// reads only freshness headers and the watched word entries' premise fields,
+/// skipping full `DirState` fields and never locking or loading `<key>.seen.json`.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct WaitProbe {
+    session: SessionProbe,
+    repo: RepoProbe,
+    inbox: InboxProbe,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeStatus {
+    StillWaiting,
+    Resolved,
+    Stale,
+}
+
+fn probe_watched_items(
+    path: &Path,
+    watched: &[(String, String)],
+    wait: Wait,
+    at: u64,
+    snap_session: &Option<String>,
+    snap_seq: u64,
+) -> Option<ProbeStatus> {
+    let bytes = std::fs::read(path).ok()?;
+    let probe: WaitProbe = serde_json::from_slice(&bytes).ok()?;
+    if probe.session.id != *snap_session
+        || probe.session.hook_seq != snap_seq
+        || probe.session.ended.is_some()
+    {
+        return Some(ProbeStatus::Stale);
+    }
+    let still_waiting = watched.iter().any(|(from, key)| {
+        probe.inbox.words.iter().any(|w| {
+            w.from == *from
+                && w.key == *key
+                && w.todo
+                && w.said.is_none()
+                && premise_unconfirmed(
+                    probe.repo.version_tree.as_deref(),
+                    probe.repo.main.as_deref(),
+                    w.since,
+                    w.premise.as_ref(),
+                    wait,
+                    at,
+                )
+        })
+    });
+    Some(if still_waiting {
+        ProbeStatus::StillWaiting
+    } else {
+        ProbeStatus::Resolved
+    })
 }
 
 /// Todos to hand over now that wait for their teller (see `premise.rs`):
 /// the end of the turn waits for that (letting go of the lock meanwhile),
 /// at most until their wait is over and at most `confirmWait` seconds.
+/// During polling, only `stat`s the state file and parses the watched items
+/// via [`WaitProbe`] without acquiring the lock or loading `<key>.seen.json`.
 /// Returns `None` if a newer hook or session invalidated this turn end.
 pub(super) fn wait_confirmed(
     call: &Call,
@@ -155,13 +255,20 @@ pub(super) fn wait_confirmed(
     let mut saved_initial = false;
     loop {
         let at = now();
-        let any_unconfirmed = locked.state.inbox.words.iter().any(|w| {
-            w.todo
-                && !w.finished()
-                && mine(w.owner.as_deref())
-                && locked.state.is_unconfirmed(w, wait, at)
-        });
-        if !any_unconfirmed || at >= until {
+        let watched: Vec<(String, String)> = locked
+            .state
+            .inbox
+            .words
+            .iter()
+            .filter(|w| {
+                w.todo
+                    && !w.finished()
+                    && mine(w.owner.as_deref())
+                    && locked.state.is_unconfirmed(w, wait, at)
+            })
+            .map(|w| (w.from.clone(), w.key.clone()))
+            .collect();
+        if watched.is_empty() || at >= until {
             return Some(locked);
         }
         if !saved_initial {
@@ -171,18 +278,35 @@ pub(super) fn wait_confirmed(
             }
             saved_initial = true;
         }
-        let last_stamp = file_stamp(&state_path);
+        let mut last_stamp = file_stamp(&state_path);
         drop(locked);
 
-        let recheck_at = Instant::now() + Duration::from_millis(500);
+        // Poll lock-free: only re-read minimal watched entries when the state
+        // file changes, and re-acquire the directory lock once resolved/stale/expired.
         let mut step = Duration::from_millis(50);
-        while now() < until && Instant::now() < recheck_at {
+        while now() < until {
             std::thread::sleep(step);
-            if file_stamp(&state_path) != last_stamp {
-                break;
+            let cur_stamp = file_stamp(&state_path);
+            if cur_stamp != last_stamp {
+                last_stamp = cur_stamp;
+                match probe_watched_items(
+                    &state_path,
+                    &watched,
+                    wait,
+                    now(),
+                    snap_session,
+                    snap_seq,
+                ) {
+                    Some(ProbeStatus::StillWaiting) => {
+                        step = Duration::from_millis(50);
+                        continue;
+                    }
+                    Some(ProbeStatus::Resolved | ProbeStatus::Stale) | None => break,
+                }
             }
             step = (step * 2).min(Duration::from_millis(200));
         }
+
         locked = match state::lock(&data, &dir) {
             Ok(locked) => locked,
             Err(e) => {
@@ -199,6 +323,7 @@ pub(super) fn wait_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::word::{TELL, Word};
 
     #[test]
     fn turn_is_fresh_rejects_session_change_hook_seq_advance_and_session_end() {
@@ -218,5 +343,47 @@ mod tests {
         let mut ended = st.clone();
         ended.session.ended = Some(100);
         assert!(!turn_is_fresh(&ended, &Some("s1".into()), 7));
+    }
+
+    #[test]
+    fn probe_watched_items_tracks_only_watched_word_and_freshness_without_seen_sidecar() {
+        let tmp = std::env::temp_dir().join(format!(
+            "aigit-agent-wait-probe-{}.json",
+            std::process::id()
+        ));
+        let mut st = DirState::fresh("/tmp/demo");
+        st.session.id = Some("s1".into());
+        st.session.hook_seq = 3;
+        st.repo.main = Some("m2".into());
+        let mut w = Word::new(TELL, "tests", true, vec!["a.rs".into()], "fix".into());
+        w.since = 1000;
+        w.premise_mut().main = Some("m1".into());
+        st.inbox.words.push(w);
+        std::fs::write(&tmp, serde_json::to_vec(&st).unwrap()).unwrap();
+
+        let watched = vec![(TELL.to_string(), "tests".to_string())];
+        let wait = Wait {
+            confirm: 10,
+            check: 60,
+        };
+        assert_eq!(
+            probe_watched_items(&tmp, &watched, wait, 1005, &Some("s1".into()), 3),
+            Some(ProbeStatus::StillWaiting)
+        );
+        // Confirming the watched word flips to Resolved immediately.
+        st.confirm(TELL, "tests", None, Some("m2".into()));
+        std::fs::write(&tmp, serde_json::to_vec(&st).unwrap()).unwrap();
+        assert_eq!(
+            probe_watched_items(&tmp, &watched, wait, 1005, &Some("s1".into()), 3),
+            Some(ProbeStatus::Resolved)
+        );
+        // Advancing hook_seq flips to Stale.
+        st.session.hook_seq = 4;
+        std::fs::write(&tmp, serde_json::to_vec(&st).unwrap()).unwrap();
+        assert_eq!(
+            probe_watched_items(&tmp, &watched, wait, 1005, &Some("s1".into()), 3),
+            Some(ProbeStatus::Stale)
+        );
+        let _ = std::fs::remove_file(&tmp);
     }
 }

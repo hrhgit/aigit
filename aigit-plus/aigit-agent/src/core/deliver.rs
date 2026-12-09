@@ -7,7 +7,7 @@
 //! The cost of a call does not grow with what is held: one pass over the
 //! words, no aigit command.
 
-use super::caught_up::caught_up;
+use super::caught_up::{CaughtUpPlan, apply_caught_up, caught_up, plan_caught_up};
 use super::conflict;
 pub use super::deliver_notes::{deliver_notes, say_visitor};
 pub use super::handover::{
@@ -38,15 +38,53 @@ pub fn refresh(state: &mut DirState, place: &Place, _aigit: &Aigit, look: &Look)
     state.inbox.stirred = None;
 }
 
-/// Fetch `aigit status` for a stirred directory without holding a directory state lock.
-pub fn fetch_stirred(dir: &Path) -> Option<(Place, Aigit, Look)> {
+/// Data precomputed outside the directory lock for `wake::apply_refresh` so
+/// applying the refresh under the lock runs zero external `aigit`/`git` commands.
+pub struct PreparedRefresh {
+    pub look: Look,
+    pub head: Option<String>,
+    pub rejection_files: Option<Vec<String>>,
+    pub caught_up: CaughtUpPlan,
+}
+
+/// Fetch `aigit status` and compute all `git` data (`head`, rejection files,
+/// caught-up diffs/hunks/headings) for a stirred directory OUTSIDE any directory lock.
+pub fn prepare_stirred(
+    dir: &Path,
+    snap_state: &DirState,
+    alarm_after: u64,
+) -> Option<PreparedRefresh> {
     if !dir.is_dir() {
         return None;
     }
     let dir_place = Place::locate_at(dir)?;
     let aigit = Aigit::new(&dir_place.root);
     let out = aigit.status().ok()?;
-    Some((dir_place, aigit, Look::from(&out)))
+    let look = Look::from(&out);
+    let head = record::head_of(&dir_place, &look);
+    let view = look.landing_view();
+    let rejection_files = outcome::prefetch_failure_files(&dir_place, &view);
+    let caught_up = plan_caught_up(snap_state, &dir_place, &look, || alarm_after);
+    Some(PreparedRefresh {
+        look,
+        head,
+        rejection_files,
+        caught_up,
+    })
+}
+
+/// Apply a [`PreparedRefresh`] purely in memory (zero external `aigit`/`git` calls).
+pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
+    if prepared.look.main.is_some() {
+        state.repo.main = prepared.look.main.clone();
+    }
+    record::switch(state, &prepared.look);
+    let view = prepared.look.landing_view();
+    outcome::settle_precomputed(state, &view, prepared.rejection_files.as_deref());
+    conflict::track_main(state, &prepared.look);
+    apply_caught_up(state, prepared.caught_up);
+    state.inbox.stirred = None;
+    record::observe(state, &prepared.look, prepared.head);
 }
 
 /// One message from several words: todos first, then notes, each marked

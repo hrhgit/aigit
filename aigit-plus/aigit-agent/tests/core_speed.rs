@@ -77,7 +77,7 @@ fn a_hook_starts_no_git_of_its_own() {
 }
 
 // 普通 PreToolUse（单文件 Edit/Read）走原始字节快速短路：不解析 JSON、不碰锁、不起 git/aigit；
-// 前台 Bash PreToolUse 经内核 `aigit hold` 占住目录，在默认内置 git 库模式下仍起 0 个 git 进程。
+// 前台 Bash PreToolUse 经 `config-cache.json` 缓存在热路径上起 0 个 git 进程（仅冷缓存时跑 1 次 `git config`）。
 #[test]
 fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
     let scene = Scene::new("speed-pre", &["a"]);
@@ -103,8 +103,13 @@ fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
         "tool_name": "Bash",
         "tool_input": {"command": "cargo test"},
     });
+    let cold = gits_of_hook(&scene, "trace-pre-bash-cold", "PreToolUse", &pre_bash);
     assert!(
-        gits_of_hook(&scene, "trace-pre-bash", "PreToolUse", &pre_bash).is_empty(),
-        "foreground PreToolUse Bash must not start git"
+        cold.len() <= 1 && cold.iter().all(|g| g == "config"),
+        "cold PreToolUse Bash may run at most 1 git config to warm config-cache.json, got {cold:?}"
+    );
+    assert!(
+        gits_of_hook(&scene, "trace-pre-bash-warm", "PreToolUse", &pre_bash).is_empty(),
+        "warm PreToolUse Bash must hit config-cache.json with zero git"
     );
 }

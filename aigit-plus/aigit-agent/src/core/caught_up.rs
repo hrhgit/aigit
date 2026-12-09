@@ -9,7 +9,7 @@ use super::config::Config;
 use super::look::Look;
 use super::place::Place;
 use super::record::diff;
-use super::run::{git, now};
+use super::run::now;
 use super::state::DirState;
 use super::word::{CORE, MAIN, PerFile, Word};
 use super::words;
@@ -41,51 +41,71 @@ pub fn withdraw_all(state: &mut DirState) {
         .retain(|w| !(w.from == CORE && is_key(&w.key)));
 }
 
-/// Only files an agent had already seen before this main arrived and whose
-/// content in the directory changed (excluding the directory's own work via
-/// `brought.rs`): files that already had main's new content when the agent
-/// first read them are never reported. Stretches not yet said for that agent
-/// merge into one note while preserving previously queued `due` files (S-13).
-pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
+/// Pure in-memory plan computed by [`plan_caught_up`] (using git I/O) and
+/// applied by [`apply_caught_up`] (under lock, zero external commands).
+#[derive(Debug, Default)]
+pub enum CaughtUpPlan {
+    #[default]
+    Noop,
+    WithdrawAll,
+    ClearTold,
+    Advance {
+        told: Option<(String, String)>,
+        per_agent: BTreeMap<String, BTreeMap<String, String>>,
+        errors: Vec<String>,
+    },
+}
+
+/// Compute caught-up changes without mutating `state` (safe to run outside a
+/// directory lock).
+pub fn plan_caught_up(
+    state: &DirState,
+    place: &Place,
+    look: &Look,
+    alarm_after: impl FnOnce() -> u64,
+) -> CaughtUpPlan {
     if state.session.ended.is_some() {
-        withdraw_all(state);
-        return;
+        return CaughtUpPlan::WithdrawAll;
     }
-    // Skip computing new caught-up notes while this directory is idle without
-    // active work (exact same predicate used by `status` to hide dormant
-    // `caught-up`). Keep `caught_told` untouched so a resumed turn still sees
-    // what changed in files it previously read.
     let view = look.landing_view();
-    if state.is_idle_without_work(Some(&view), now(), || Config::load_for(place).alarm_after) {
-        return;
+    if state.is_idle_without_work(Some(&view), now(), alarm_after) {
+        return CaughtUpPlan::Noop;
     }
     let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {
-        state.repo.caught_told = None;
-        return;
+        return CaughtUpPlan::ClearTold;
     };
     let start = match &state.repo.caught_told {
         Some((told_from, told_to)) if *told_from == from => told_to.clone(),
         _ => from.clone(),
     };
     if start == base {
-        return;
+        return CaughtUpPlan::Noop;
     }
     if state.session.seen.values().all(BTreeMap::is_empty) {
-        state.repo.caught_told = Some((from, base));
-        return;
+        return CaughtUpPlan::Advance {
+            told: Some((from, base)),
+            per_agent: BTreeMap::new(),
+            errors: Vec::new(),
+        };
     }
     let changed = diff(place, &start, &base);
     if changed.is_empty() {
-        state.repo.caught_told = Some((from, base));
-        return;
+        return CaughtUpPlan::Advance {
+            told: Some((from, base)),
+            per_agent: BTreeMap::new(),
+            errors: Vec::new(),
+        };
     }
     let groups = collect_agent_groups(place, state, &start, &base, &changed);
     if groups.shared.is_empty() {
-        state.repo.caught_told = Some((from, base));
-        return;
+        return CaughtUpPlan::Advance {
+            told: Some((from, base)),
+            per_agent: BTreeMap::new(),
+            errors: Vec::new(),
+        };
     }
-    let computed = compute_spots(place, state, &base, groups.shared);
-    state.repo.caught_told = Some((from, base));
+    let (computed, errors) = compute_spots(place, state, &base, groups.shared);
+    let mut per_agent = BTreeMap::new();
     for (agent, pairs) in groups.per_agent {
         let mut spots = BTreeMap::new();
         for (eff_start, path) in pairs {
@@ -94,9 +114,47 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
             }
         }
         if !spots.is_empty() {
-            upsert_agent_caught_up(state, &agent, spots);
+            per_agent.insert(agent, spots);
         }
     }
+    let told = errors.is_empty().then_some((from, base));
+    CaughtUpPlan::Advance {
+        told,
+        per_agent,
+        errors,
+    }
+}
+
+/// Apply a precomputed [`CaughtUpPlan`] purely in memory (zero `git`/`aigit` calls).
+pub fn apply_caught_up(state: &mut DirState, plan: CaughtUpPlan) {
+    match plan {
+        CaughtUpPlan::Noop => {}
+        CaughtUpPlan::WithdrawAll => withdraw_all(state),
+        CaughtUpPlan::ClearTold => state.repo.caught_told = None,
+        CaughtUpPlan::Advance {
+            told,
+            per_agent,
+            errors,
+        } => {
+            for err in errors {
+                eprintln!("aigit-agent: {err}");
+            }
+            if let Some(pair) = told {
+                state.repo.caught_told = Some(pair);
+            }
+            for (agent, spots) in per_agent {
+                upsert_agent_caught_up(state, &agent, spots);
+            }
+        }
+    }
+}
+
+/// Only files an agent had already seen before this main arrived and whose
+/// content in the directory changed (excluding the directory's own work via
+/// `brought.rs`).
+pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
+    let plan = plan_caught_up(state, place, look, || Config::load_for(place).alarm_after);
+    apply_caught_up(state, plan);
 }
 
 struct AgentGroups {
@@ -167,7 +225,7 @@ fn resolve_eff_start(
     } else {
         base_cache
             .entry(seen_head.to_string())
-            .or_insert_with(|| git(&place.root, &["merge-base", seen_head, base]).ok())
+            .or_insert_with(|| place.git(&["merge-base", seen_head, base]).ok())
             .clone()
     }?;
     if seen_base == base {
@@ -177,44 +235,44 @@ fn resolve_eff_start(
         return Some(start.to_string());
     }
     let newer = *newer_cache.entry(seen_base.clone()).or_insert_with(|| {
-        git(
-            &place.root,
-            &["merge-base", "--is-ancestor", start, &seen_base],
-        )
-        .is_ok()
+        place
+            .git(&["merge-base", "--is-ancestor", start, &seen_base])
+            .is_ok()
     });
     Some(if newer { seen_base } else { start.to_string() })
 }
 
-/// Compute changed-line spots per `(eff_start, path)`. Always verifies
-/// `merge-base --is-ancestor <eff_start> <before>` for EVERY group (S-04) so a
-/// stale `state.repo.recorded` from an earlier main never triggers false
-/// `merge-tree` conflicts. When `before` is valid for a group and already has
-/// the exact same tree as `base` (e.g. after catching up to this directory's
-/// own landing), short-circuits without running `merge-tree`/`diff` (L-11).
+/// Compute changed-line spots per `(eff_start, path)`. Combines `rev-parse` and
+/// parent inspection into a single `git show -s --format=%H%x1f%T%x1f%P` call,
+/// skipping `merge-base --is-ancestor` whenever `eff_start` is an immediate
+/// parent of `before` (the normal version-commit case).
 fn compute_spots(
     place: &Place,
     state: &DirState,
     base: &str,
     shared_groups: BTreeMap<String, BTreeSet<String>>,
-) -> HashMap<(String, String), String> {
+) -> (HashMap<(String, String), String>, Vec<String>) {
     let mut before = None;
     let mut same_tree = false;
-    if let Some(v) = state.repo.recorded.as_deref() {
-        let rev_args = [
-            "rev-parse",
-            "-q",
-            &format!("{v}^{{commit}}"),
-            &format!("{v}^{{tree}}"),
-            &format!("{base}^{{tree}}"),
-        ];
-        if let Ok(out) = git(&place.root, &rev_args) {
-            let mut lines = out.lines();
-            if let (Some(_commit), Some(v_tree), Some(b_tree), None) =
-                (lines.next(), lines.next(), lines.next(), lines.next())
-            {
+    let mut before_parents: Vec<String> = Vec::new();
+    if let Some(v) = state.repo.recorded.as_deref()
+        && let Ok(out) = place.git(&["show", "-s", "--format=%H%x1f%T%x1f%P", v, base])
+    {
+        let mut lines = out.lines();
+        if let (Some(v_line), Some(b_line), None) = (lines.next(), lines.next(), lines.next()) {
+            let mut vp = v_line.splitn(3, '\x1f');
+            let mut bp = b_line.splitn(3, '\x1f');
+            if let (Some(_v_sha), Some(v_tree), Some(v_pars), Some(_b_sha), Some(b_tree), Some(_)) = (
+                vp.next(),
+                vp.next(),
+                vp.next(),
+                bp.next(),
+                bp.next(),
+                bp.next(),
+            ) {
                 before = Some(v.to_string());
                 same_tree = v_tree == b_tree;
+                before_parents = v_pars.split_whitespace().map(str::to_string).collect();
             }
         }
     }
@@ -225,20 +283,29 @@ fn compute_spots(
         .filter(|v| Some(*v) == before.as_deref())
         .and(state.repo.version_base.as_deref());
     let mut computed = HashMap::new();
+    let mut errors = Vec::new();
     for (eff_start, path_set) in shared_groups {
         let paths: Vec<String> = path_set.into_iter().collect();
         let group_before = before.as_deref().filter(|v| {
             known_version_base == Some(eff_start.as_str())
-                || git(&place.root, &["merge-base", "--is-ancestor", &eff_start, v]).is_ok()
+                || before_parents.iter().any(|p| p == &eff_start)
+                || place
+                    .git(&["merge-base", "--is-ancestor", &eff_start, v])
+                    .is_ok()
         });
         if group_before.is_some() && same_tree {
             continue;
         }
-        for (path, spot) in brought_for(place, &eff_start, group_before, base, &paths) {
-            computed.insert((eff_start.clone(), path), spot);
+        match brought_for(place, &eff_start, group_before, base, &paths) {
+            Ok(spots) => {
+                for (path, spot) in spots {
+                    computed.insert((eff_start.clone(), path), spot);
+                }
+            }
+            Err(err) => errors.push(err),
         }
     }
-    computed
+    (computed, errors)
 }
 
 /// Merge new caught-up spots directly into `agent`'s caught-up word in place,
