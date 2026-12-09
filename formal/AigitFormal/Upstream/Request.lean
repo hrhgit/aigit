@@ -83,33 +83,51 @@ theorem keepQ_recon {s s' : St} {m : Nat} (h : List Commit)
     · subst_vars; exact Or.inl (recon_some hy)
     · exact Or.inl ⟨y, hy, rfl, rfl⟩
 
+theorem put_apply (q : Nat → Nat → Option LEnt) (m n : Nat) (w : Option LEnt) (m' e' : Nat) :
+    upd q m (upd (q m) n w) m' e' = if m' = m ∧ e' = n then w else q m' e' := by
+  simp only [upd_apply]; by_cases h1 : m' = m <;> by_cases h2 : e' = n <;> simp_all [upd_apply]
+
+/-- A new entry at `next` on top of a queue change `q` that `KeepQ` allows. -/
+theorem keepQ_new {s s' : St} {m : Nat} (hb : ∀ m e x, s.lq m e = some x → e < s.next m)
+    {q : Nat → Nat → Option LEnt} (w : LEnt)
+    (h1 : s'.lq = upd q m (upd (q m) (s.next m) (some w)))
+    (h2 : s'.next = upd s.next m (s.next m + 1))
+    (hq : KeepQ s { s with lq := q }) : KeepQ s s' := by
+  refine ⟨fun m' e x hx => ?_, fun m' e y hy => ?_, fun m' => ?_⟩
+  · obtain ⟨y, hy, h3, h4⟩ := hq.1 m' e x hx
+    rw [h1, put_apply]; split
+    · next h => obtain ⟨rfl, rfl⟩ := h; exact absurd (hb _ _ _ hx) (Nat.lt_irrefl _)
+    · exact ⟨y, hy, h3, h4⟩
+  · rw [h1, put_apply] at hy; split at hy
+    · next h =>
+      obtain ⟨rfl, rfl⟩ := h
+      right; refine ⟨?_, by rw [h2]; simp⟩
+      cases hx : s.lq m' (s.next m') with
+      | none => rfl
+      | some x => exact absurd (hb _ _ _ hx) (Nat.lt_irrefl _)
+    · rcases hq.2.1 m' e y hy with h | ⟨h, h'⟩
+      · exact Or.inl h
+      · right; refine ⟨h, ?_⟩
+        rw [h2]; simp only [upd_apply]; dsimp only at h'; split <;> (try subst_vars) <;> omega
+  · rw [h2]; simp only [upd_apply]; split <;> (try subst_vars) <;> omega
+
 theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e < s.next m)
     (a : Act) : KeepQ s (step cfg s a) := by
   cases a with
   | request m ch v =>
     simp only [step]; split
-    · have hnone : s.lq m (s.next m) = none := by
-        cases h : s.lq m (s.next m) with
-        | none => rfl
-        | some x => exact absurd (hb _ _ _ h) (Nat.lt_irrefl _)
-      refine ⟨fun m' e x hx => ?_, fun m' e y hy => ?_, fun m' => ?_⟩
-      · dsimp only; rw [setL_apply]; split
-        · next he => obtain ⟨rfl, rfl⟩ := he; rw [hnone] at hx; cases hx
-        · exact ⟨x, hx, rfl, rfl⟩
-      · dsimp only at hy; rw [setL_apply] at hy; split at hy
-        · next he => obtain ⟨rfl, rfl⟩ := he; exact Or.inr ⟨hnone, by simp⟩
-        · exact Or.inl ⟨y, hy, rfl, rfl⟩
-      · dsimp only; simp only [upd_apply]; split <;> (try subst_vars) <;> omega
+    · exact keepQ_new hb (q := s.lq) ⟨ch, v, .waiting⟩ rfl rfl (keepQ_same rfl rfl)
+    · exact keepQ_same rfl rfl
+  | replace m e v =>
+    simp only [step]; split
+    · next l hl =>
+      split
+      · exact keepQ_new hb _ rfl rfl (keepQ_setL hl .canceled rfl rfl)
+      · exact keepQ_same rfl rfl
     · exact keepQ_same rfl rfl
   | forge m n v =>
     simp only [step]; split
     · exact keepQ_recon _ rfl rfl
-    · exact keepQ_same rfl rfl
-  | localLand m e =>
-    simp only [step]; split
-    · next x hx => split
-                   · exact keepQ_setL hx _ rfl rfl
-                   · exact keepQ_same rfl rfl
     · exact keepQ_same rfl rfl
   | reset m => exact keepQ_recon _ rfl rfl
   | gitReset m => exact keepQ_recon _ rfl rfl
@@ -117,32 +135,11 @@ theorem keepQ_step {cfg : Cfg} {s : St} (hb : ∀ m e x, s.lq m e = some x → e
     simp only [step]; split
     · exact keepQ_recon _ rfl rfl
     · exact keepQ_same rfl rfl
-  | preLand m e =>
-    simp only [step]; split
-    · next l hl =>
-      split
-      · split
-        · exact keepQ_same rfl rfl
-        · split
-          · exact keepQ_setL hl _ rfl rfl
-          · exact keepQ_setL hl _ rfl rfl
-          · split
-            · exact keepQ_same rfl rfl
-            · exact keepQ_setL hl _ rfl rfl
-          · exact keepQ_same rfl rfl
-      · exact keepQ_same rfl rfl
-    · exact keepQ_same rfl rfl
-  | settle m e =>
-    simp only [step]; split
-    · next x l hx hl =>
-      split
-      · (repeat' split) <;> exact keepQ_same rfl rfl
-      · split
-        · exact keepQ_setL hl _ rfl rfl
-        · exact keepQ_same rfl rfl
-      · exact keepQ_same rfl rfl
-    · exact keepQ_same rfl rfl
-  | _ => simp only [step]; (repeat' split) <;> exact keepQ_same rfl rfl
+  | _ =>
+    simp only [step]; (repeat' split) <;>
+      first
+      | exact keepQ_same rfl rfl
+      | exact keepQ_setL (by assumption) _ rfl rfl
 
 theorem fromSetD {s : St} {m e m' e' : Nat} {o : Option Row} {x : Row}
     (hrow : ∀ m e x, s.db m e = some x → ∃ l, s.lq m e = some l ∧ l.ch = x.ch ∧ l.v = x.v)
@@ -161,73 +158,15 @@ theorem row_old {cfg : Cfg} {s : St} (hs : InvB s) (a : Act) {m e : Nat} {x : Ro
       some ({ x with st := st } : Row) = some y → ∃ l, s.lq m e = some l ∧ l.ch = y.ch ∧ l.v = y.v := by
     intro m e x st hx y hy; cases hy
     obtain ⟨l, hl, h1, h2⟩ := hs.row _ _ _ hx; exact ⟨l, hl, h1, h2⟩
-  cases a with
-  | preLand m' e' =>
-    simp only [step] at hx; split at hx
-    · next l hl =>
-      split at hx
-      · split at hx
-        · exact fromSetD hs.row hx (fun y h => by cases h; exact ⟨l, hl, rfl, rfl⟩)
-        · next x' hx' =>
-          split at hx
-          · exact fromSetD hs.row hx (rowOf _ hx')
-          · exact same hx
-          · split at hx
-            · exact same hx
-            · exact fromSetD hs.row hx (rowOf _ hx')
-          · exact same hx
-      · exact same hx
-    · exact same hx
-  | markSending m' e' =>
-    simp only [step] at hx; split at hx
-    · next x' hx' => split at hx
-                     · exact fromSetD hs.row hx (rowOf _ hx')
-                     · exact same hx
-    · exact same hx
-  | sendEnq m' e' got =>
-    simp only [step] at hx; split at hx
-    · next x' l hx' hl =>
-      split at hx
-      · split at hx
-        · exact fromSetD hs.row hx (rowOf _ hx')
-        · exact fromSetD hs.row hx (rowOf _ hx')
-      · exact same hx
-    · exact same hx
-  | query m' e' =>
-    simp only [step] at hx; split at hx
-    · next x' hx' =>
-      (repeat' split at hx) <;>
-        first
-        | exact same hx
-        | exact fromSetD hs.row hx (rowOf _ hx')
-    · exact same hx
-  | settle m' e' =>
-    simp only [step] at hx; split at hx
-    · next x' l hx' hl =>
-      (repeat' split at hx) <;>
-        first
-        | exact same hx
-        | exact fromSetD hs.row hx (rowOf _ hx')
-    · exact same hx
-  | lose m' e' all =>
-    simp only [step] at hx; split at hx
-    · split at hx
-      · next x' hx' =>
-        (repeat' split at hx) <;>
-          first
-          | exact same hx
-          | exact fromSetD hs.row hx (rowOf _ hx')
-          | exact fromSetD hs.row hx (fun _ h => by cases h)
-      · exact same hx
-    · exact same hx
-  | recover m' e' =>
-    simp only [step] at hx; split at hx
-    · next l hl _ =>
-      split at hx
-      · exact fromSetD hs.row hx (fun y h => by cases h; exact ⟨l, hl, rfl, rfl⟩)
-      · exact same hx
-    · exact same hx
-  | _ => simp only [step] at hx; (repeat' split at hx) <;> exact same hx
+  have fromL : ∀ {m e : Nat} {l : LEnt} (st : DSt), s.lq m e = some l → ∀ y,
+      some (⟨l.ch, l.v, st⟩ : Row) = some y → ∃ l', s.lq m e = some l' ∧ l'.ch = y.ch ∧ l'.v = y.v := by
+    intro m e l st hl y hy; cases hy; exact ⟨l, hl, rfl, rfl⟩
+  cases a <;> simp only [step] at hx <;> (repeat' split at hx) <;>
+    first
+    | exact same hx
+    | exact fromSetD hs.row hx (rowOf _ (by assumption))
+    | exact fromSetD hs.row hx (fromL _ (by assumption))
+    | exact fromSetD hs.row hx (fun _ h => by cases h)
 
 theorem invB_step {cfg : Cfg} {s : St} (hs : InvB s) (a : Act) : InvB (step cfg s a) := by
   have hq := keepQ_step (cfg := cfg) hs.bound a

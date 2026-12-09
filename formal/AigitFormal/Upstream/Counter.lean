@@ -26,17 +26,22 @@ fix (`Cfg` with an `old…`/`no…` switch on) and as it is now (the switch off)
   waits forever and the same version cannot be asked again; now it is turned down and asked
   again it is a new request.
 * `db_loss_old_queued_twice`, `db_loss_recognized` (`README` 15): `state.db` loses the
-  `sending` write after the server rejected the request; by exact request id it is not queued
-  again.
-* `db_loss_queued_twice_overtaken`: what is left of 15. A `new` row only looks at the change's
-  last request; another machine asked for the same change since, so the server's last request
-  is not this one, and it is queued a second time (the core's 7-day request-id cache, not
-  modelled, catches it if it has not expired).
-* `lost_answer_merged_requeued`: machine 0 asks for the version machine 1 already has in line,
-  the server lists it on machine 1's entry and the answer is lost; the entry is rejected; on
-  asking again, neither the change's last entry nor an entry under machine 0's id is its own,
-  so it is put in line again. The core's 7-day request answer record (not modelled) answers
-  the old entry instead, so this needs the answer lost for 7 days.
+  `sending` write after the server rejected the request, and the core's answer record expired;
+  by exact request id it is not queued again.
+* `db_loss_queued_twice_overtaken`, `db_deleted_queued_twice_overtaken` (`README` 16): what is
+  left of 15. A `new` row only looks at the change's last request; another machine asked for
+  the same change since, so the server's last request is not this one, and it is queued a
+  second time once the core's 7-day answer record expired (`expire`;
+  `db_deleted_overtaken_in_7_days` before that). Still so after upstream3, now by deleting
+  `state.db`; `db_deleted_overtaken_by_id` with the proposed fix.
+* `lost_answer_merged_requeued` (`README` 17): machine 0 asks for the version machine 1 already
+  has in line, the server lists it on machine 1's entry and the answer is lost; the entry is
+  rejected; on asking again after 7 days, neither the change's last entry nor an entry under
+  machine 0's id is its own, so it is put in line again (`lost_answer_merged_in_7_days`
+  before).
+* `rewound_revert_told_reverted`, `rewound_revert_kept_by_check` (`README` 18): a landing that
+  is reverted and the revert rewound away is turned down as taken back while it is on the
+  server's main.
 * `local_landing_refused`, `forged_landing_counts`: a local center that lands by itself, or a
   hand-written landing trailer of a version the local center has: the local center counts it
   as landed, the server never takes it.
@@ -133,7 +138,7 @@ theorem s7_rewound_ends :
 
 def dbLossRun : List Act :=
   [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 false, .reject ⟨0, 0⟩, .lose 0 0 false,
-   .sendEnq 0 0 true]
+   .expire ⟨0, 0⟩, .sendEnq 0 0 true]
 
 theorem db_loss_old_queued_twice :
     ((run { dbLoss := true, oldAsk := true } St.init dbLossRun).tab.filter
@@ -145,18 +150,73 @@ theorem db_loss_recognized :
     (s.tab.filter (·.rid == ⟨0, 0⟩)).length = 1 ∧ s.db 0 0 = some ⟨0, 5, .sent ⟨0, 0⟩⟩ := by
   decide
 
+/-- Machine 0's request is rejected, machine 1 asks for a newer version of the change (also
+rejected), then machine 0's row goes back to `new` and it sends again. -/
+def overtakenRun (loss : List Act) (gap : List Act) : List Act :=
+  [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 false, .reject ⟨0, 0⟩,
+   .request 1 0 6, .preLand 1 0, .sendEnq 1 0 true, .reject ⟨1, 0⟩] ++ loss ++ gap ++
+  [.sendEnq 0 0 true]
+
+def ownCount (s : St) : Nat := (s.tab.filter (·.rid == ⟨0, 0⟩)).length
+
 theorem db_loss_queued_twice_overtaken :
-    ((run { dbLoss := true } St.init
-      [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 false, .reject ⟨0, 0⟩,
-       .request 1 0 6, .preLand 1 0, .sendEnq 1 0 true, .reject ⟨1, 0⟩,
-       .lose 0 0 false, .sendEnq 0 0 true]).tab.filter (·.rid == ⟨0, 0⟩)).length = 2 := by
+    ownCount (run { dbLoss := true } St.init (overtakenRun [.lose 0 0 false] [.expire ⟨0, 0⟩])) = 2 := by
   decide
 
+/-- The same after upstream3, with `state.db` deleted (`synchronous=FULL` keeps the last writes
+through a power loss): the core asks again (`reaskAfter`) before the service rebuilds the row,
+so `pre-land` writes it `new`. -/
+theorem db_deleted_queued_twice_overtaken :
+    ownCount (run { dbLoss := true } St.init
+      (overtakenRun [.lose 0 0 true, .preLand 0 0] [.expire ⟨0, 0⟩])) = 2 := by
+  decide
+
+/-- Within the core's 7 days the answer record gives the old entry back. -/
+theorem db_deleted_overtaken_in_7_days :
+    ownCount (run { dbLoss := true } St.init (overtakenRun [.lose 0 0 true, .preLand 0 0] [])) = 1 := by
+  decide
+
+/-- The proposed fix (`README` 16): a `new` row looks for its exact id everywhere too. -/
+theorem db_deleted_overtaken_by_id :
+    ownCount (run { dbLoss := true, newById := true } St.init
+      (overtakenRun [.lose 0 0 true, .preLand 0 0] [.expire ⟨0, 0⟩])) = 1 := by
+  decide
+
+def mergedRun (gap : List Act) : List Act :=
+  [.request 1 0 5, .preLand 1 0, .sendEnq 1 0 true, .request 0 0 5, .preLand 0 0,
+   .sendEnq 0 0 false, .reject ⟨1, 0⟩] ++ gap ++ [.sendEnq 0 0 true]
+
 theorem lost_answer_merged_requeued :
-    let s := run {} St.init
-      [.request 1 0 5, .preLand 1 0, .sendEnq 1 0 true, .request 0 0 5, .preLand 0 0,
-       .sendEnq 0 0 false, .reject ⟨1, 0⟩, .sendEnq 0 0 true]
+    let s := run {} St.init (mergedRun [.expire ⟨0, 0⟩])
     (s.tab.filter (fun y => decide ((⟨0, 0⟩ : Rid) ∈ y.who))).length = 2 := by
+  decide
+
+/-- Within the 7 days the record answers machine 1's entry again: the row takes its rejection. -/
+theorem lost_answer_merged_in_7_days :
+    let s := run {} St.init (mergedRun [] ++ [.query 0 0])
+    (s.tab.filter (fun y => decide ((⟨0, 0⟩ : Rid) ∈ y.who))).length = 1 ∧
+      s.db 0 0 = some ⟨0, 5, .denied .rejected⟩ := by
+  decide
+
+/-- The suspicion upformal2 left open, confirmed (`README` 18): landed, reverted, the machine
+follows both; the server rewinds the revert away and the machine fetches. Its local main still
+has the revert (it is in `rewound`), so the local entry still waits; the fetched server main is
+contained in the local main, so `finish_settling` turns the request down as taken back, though
+the server's main has the version landed. -/
+def suspRun : List Act :=
+  [.request 0 0 5, .preLand 0 0, .sendEnq 0 0 true, .land ⟨0, 0⟩, .query 0 0, .revert ⟨0, 0⟩,
+   .fetchMain 0, .follow 0, .rewind 1, .fetchMain 0, .settle 0 0, .preLand 0 0]
+
+theorem rewound_revert_told_reverted :
+    let s := run {} St.init suspRun
+    s.db 0 0 = some ⟨0, 5, .told .reverted⟩ ∧ s.lq 0 0 = some ⟨0, 5, .denied⟩ ∧
+      landedIn s.main 5 = true := by
+  decide
+
+/-- With the proposed check the row waits; after `aigit upstream reset` it is landed. -/
+theorem rewound_revert_kept_by_check :
+    let s := run { settleCheck := true } St.init (suspRun ++ [.reset 0, .settle 0 0])
+    s.db 0 0 = some ⟨0, 5, .landed⟩ ∧ s.lq 0 0 = some ⟨0, 5, .landed⟩ := by
   decide
 
 theorem local_landing_refused :

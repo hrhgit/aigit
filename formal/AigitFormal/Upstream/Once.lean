@@ -1,4 +1,4 @@
-import AigitFormal.Upstream.Reaches
+import AigitFormal.Upstream.ReachesStep
 import AigitFormal.Upstream.Landed
 import AigitFormal.Upstream.Rewind
 
@@ -21,58 +21,143 @@ set_option linter.unusedSimpArgs false
 
 namespace Upstream
 
-/-! ## Entries leave `queued` for good -/
+/-! ## Entries leave the line for good -/
 
-def Settled (s : St) (r : Rid) : Prop := ∃ y, findR s.tab r = some y ∧ y.st ≠ .queued
+def Settled (s : St) (r : Rid) : Prop := ∃ y, findR s.tab r = some y ∧ y.st.inLine = false
 
 theorem Settled.tab {s s' : St} {r : Rid} (h : Settled s r) (f : SEnt → SEnt)
-    (hf : ∀ y, (f y).rid = y.rid) (hq : ∀ y, y.st ≠ .queued → (f y).st ≠ .queued)
+    (hf : ∀ y, (f y).rid = y.rid) (hq : ∀ y, y.st.inLine = false → (f y).st.inLine = false)
     (t : List SEnt) (htab : s'.tab = s.tab.map f ++ t) : Settled s' r := by
   obtain ⟨y, hy, hn⟩ := h
   refine ⟨f y, ?_, hq y hn⟩
   rw [htab]; apply findR_append; rw [findR_map f hf, hy]; rfl
 
-theorem settled_step {cfg : Cfg} {s : St} {r : Rid} (h : Settled s r) (a : Act) :
-    Settled (step cfg s a) r := by
-  have same : ∀ s' : St, s'.tab = s.tab → Settled s' r := fun s' ht =>
-    h.tab id (fun _ => rfl) (fun _ h => h) [] (by simp [ht])
-  have mk : ∀ s' : St, ∀ r' st, s'.tab = mark s.tab r' st → Settled s' r := fun s' r' st ht =>
-    h.tab (markF r' st) (markF_rid r' st) (fun y hy => by unfold markF; split <;> simp_all) []
-      (by rw [ht]; simp [mark, markF])
+/-- A server step that moves some entries in line to another state. -/
+def Moves (f : SEnt → SEnt) : Prop :=
+  (∀ y, (f y).rid = y.rid ∧ (f y).ch = y.ch) ∧ (∀ y, (f y).st = .queued → y.st = .queued) ∧
+  (∀ y, y.st.inLine = false → (f y).st.inLine = false)
+
+theorem moves_if (g : SEnt → Prop) [DecidablePred g] (st : SSt) (hst : st ≠ .queued)
+    (hg : ∀ y, g y → y.st.inLine = true) :
+    Moves fun y => if g y then { y with st := st } else y := by
+  refine ⟨fun y => by by_cases h : g y <;> simp [h], fun y hy => ?_, fun y hy => ?_⟩
+  · by_cases h : g y
+    · simp only [h, ite_true] at hy; exact absurd hy hst
+    · simp only [h, ite_false] at hy; exact hy
+  · by_cases h : g y
+    · rw [hg y h] at hy; cases hy
+    · simp only [h, ite_false]; exact hy
+
+theorem moves_mark (r : Rid) (st : SSt) (hst : st ≠ .queued) :
+    Moves fun y => if y.rid = r ∧ y.st.inLine then { y with st := st } else y :=
+  moves_if _ st hst (fun _ h => h.2)
+
+theorem moves_queued (r : Rid) (st : SSt) (hst : st ≠ .queued) :
+    Moves fun y => if y.rid = r ∧ y.st = .queued then { y with st := st } else y :=
+  moves_if _ st hst (fun _ h => by rw [h.2]; rfl)
+
+/-- How the server's table changes in one step: not at all, entries moved out of line or into
+`landing`, or `enqueue`. -/
+theorem tab_step (cfg : Cfg) (s : St) (a : Act) :
+    (step cfg s a).tab = s.tab ∨ (∃ f, Moves f ∧ (step cfg s a).tab = s.tab.map f) ∨
+    (∃ r ch v, (step cfg s a).tab = (enq s.tab r ch v).1) := by
+  have mk : ∀ r st, st ≠ .queued → ∀ t, t = mark s.tab r st →
+      (∃ f, Moves f ∧ t = s.tab.map f) := fun r st hst t ht =>
+    ⟨_, moves_mark r st hst, by rw [ht]; rfl⟩
+  have mq : ∀ r st, st ≠ .queued → ∀ t,
+      t = s.tab.map (fun y => if y.rid = r ∧ y.st = .queued then { y with st := st } else y) →
+      (∃ f, Moves f ∧ t = s.tab.map f) := fun r st hst t ht => ⟨_, moves_queued r st hst, ht⟩
+  have er : ∀ rec r ch v, ∀ t, t = (enqR rec s.tab r ch v).1 →
+      t = s.tab ∨ (∃ f, Moves f ∧ t = s.tab.map f) ∨ (∃ r ch v, t = (enq s.tab r ch v).1) := by
+    intro rec r ch v t ht
+    rcases enqR_spec rec s.tab r ch v with ⟨i, -, he⟩ | ⟨-, he, -⟩ <;> rw [he] at ht
+    · exact Or.inl ht
+    · exact Or.inr (Or.inr ⟨r, ch, v, ht⟩)
+  have co : ∀ t sp me io, cancelOn s.tab me io = .done t sp →
+      t = s.tab ∨ (∃ f, Moves f ∧ t = s.tab.map f) := by
+    intro t sp me io hc
+    rcases cancelOn_tab _ _ _ hc with rfl | rfl
+    · exact Or.inl rfl
+    · exact Or.inr (mq me .canceled (by simp) _ rfl)
   cases a with
-  | land r' =>
+  | start r =>
     simp only [step]; split
     · split
-      · exact mk _ r' .landed rfl
-      · exact h
-    · exact h
-  | reject r' => exact mk _ r' .rejected rfl
+      · exact Or.inr (Or.inl (mq r .landing (by simp) _ rfl))
+      · exact Or.inl rfl
+    · exact Or.inl rfl
+  | land r =>
+    simp only [step]; split
+    · split
+      · exact Or.inr (Or.inl (mk r .landed (by simp) _ rfl))
+      · exact Or.inl rfl
+    · exact Or.inl rfl
+  | reject r => exact Or.inr (Or.inl (mk r .rejected (by simp) _ rfl))
+  | noop r => exact Or.inr (Or.inl (mk r .noop (by simp) _ rfl))
+  | commitFly k =>
+    simp only [step]; split
+    · split
+      · exact er _ _ _ _ _ rfl
+      · exact Or.inl rfl
+    · exact Or.inl rfl
   | sendEnq m e got =>
     simp only [step]; split
     · split
       · split
-        · exact same _ rfl
-        · next x _ _ _ _ _ _ =>
-          rcases enq_spec s.tab ⟨m, e⟩ x.ch x.v with ⟨y, -, -, -, -, he⟩ | ⟨-, -, -, -, -, he⟩ | he
-          · exact h.tab (fun z => if z.rid = y.rid then { z with who := z.who ++ [⟨m, e⟩] } else z)
-              (fun z => by split <;> rfl) (fun z h => by split <;> exact h) [] (by simp [he])
-          · exact same _ (by simp [he])
-          · exact h.tab (fun z => if z.ch = x.ch ∧ z.st = .queued then { z with st := .gone } else z)
-              (fun z => by split <;> rfl) (fun z hz => by split <;> simp_all)
-              [⟨⟨m, e⟩, x.ch, x.v, .queued, [⟨m, e⟩]⟩] (by simp [he])
-      · exact h
-    all_goals exact h
-  | _ => exact same _ (by simp only [step]; try ((repeat' split) <;> rfl))
+        · exact Or.inl rfl
+        · exact er _ _ _ _ _ rfl
+      · exact Or.inl rfl
+    all_goals exact Or.inl rfl
+  | cancelSrv m e got =>
+    simp only [step]; split
+    · split
+      · split
+        · next t sp hc =>
+          rcases co _ _ _ _ hc with h | h <;> split
+          all_goals first
+            | exact Or.inl h
+            | exact Or.inr (Or.inl h)
+        · split <;> exact Or.inl rfl
+      · exact Or.inl rfl
+    · exact Or.inl rfl
+  | fwdCancel m e =>
+    simp only [step]; split
+    · split
+      · split
+        all_goals first
+          | exact Or.inl rfl
+          | (split
+             · split
+               · exact Or.inr (Or.inl (mq _ .canceled (by simp) _ rfl))
+               · split <;> exact Or.inl rfl
+             · exact Or.inl rfl)
+      · exact Or.inl rfl
+    · exact Or.inl rfl
+  | cancelSup m e =>
+    simp only [step]; split
+    · split
+      · split
+        · exact Or.inr (Or.inl (mq _ .canceled (by simp) _ rfl))
+        · split <;> exact Or.inl rfl
+      · split <;> exact Or.inl rfl
+    · exact Or.inl rfl
+  | _ => exact Or.inl (by simp only [step]; try ((repeat' split) <;> rfl))
 
-def landRids : List Commit → List Rid
-  | [] => []
-  | .land r _ :: cs => r :: landRids cs
-  | _ :: cs => landRids cs
-
-theorem landRids_append (a b : List Commit) : landRids (a ++ b) = landRids a ++ landRids b := by
-  induction a with
-  | nil => rfl
-  | cons c cs ih => cases c <;> simp [landRids, ih]
+theorem settled_step {cfg : Cfg} {s : St} {r : Rid} (h : Settled s r) (a : Act) :
+    Settled (step cfg s a) r := by
+  rcases tab_step cfg s a with ht | ⟨f, ⟨h1, -, h3⟩, ht⟩ | ⟨r', ch, v, ht⟩
+  · exact h.tab id (fun _ => rfl) (fun _ h => h) [] (by simp [ht])
+  · exact h.tab f (fun y => (h1 y).1) h3 [] (by simp [ht])
+  · rcases enq_spec s.tab r' ch v with ⟨y, -, -, -, -, he⟩ | ⟨-, -, -, -, -, he⟩ | he <;> rw [he] at ht
+    · exact h.tab (fun z => if z.rid = y.rid then { z with who := z.who ++ [r'] } else z)
+        (fun z => by split <;> rfl) (fun z h => by split <;> exact h) [] (by simp [ht])
+    · exact h.tab id (fun _ => rfl) (fun _ h => h) [] (by simp [ht])
+    · exact h.tab (fun z => if z.ch = ch ∧ z.st = .queued then { z with st := .gone } else z)
+        (fun z => by split <;> rfl)
+        (fun z hz => by
+          by_cases hc : z.ch = ch ∧ z.st = .queued
+          · rw [hc.2] at hz; cases hz
+          · simp only [hc, ite_false]; exact hz) _ ht
 
 structure InvLd (s : St) : Prop where
   nd   : (landRids s.landings).Nodup
@@ -81,11 +166,11 @@ structure InvLd (s : St) : Prop where
 theorem invLd_step {cfg : Cfg} {s : St} (hs : InvLd s) (a : Act) : InvLd (step cfg s a) := by
   by_cases hl : (step cfg s a).landings = s.landings
   · exact ⟨hl ▸ hs.nd, fun r hr => settled_step (hs.done r (hl ▸ hr)) a⟩
-  · obtain ⟨r, y, hy, ⟨rfl, hq, he⟩ | ⟨rfl, he⟩⟩ := landings_only_by_server cfg s a hl
+  · rcases landings_only_by_server cfg s a hl with ⟨r, y, hy, ⟨rfl, hq, he⟩ | ⟨rfl, he⟩⟩ | ⟨n, rfl, he⟩
     · have hnot : r ∉ landRids s.landings := fun h => by
-        obtain ⟨z, hz, hn⟩ := hs.done r h; rw [hy] at hz; cases hz; exact hn hq
+        obtain ⟨z, hz, hn⟩ := hs.done r h; rw [hy] at hz; cases hz; rw [hn] at hq; cases hq
       have hset : Settled (step cfg s (.land r)) r := by
-        refine ⟨{ y with st := .landed }, ?_, by simp⟩
+        refine ⟨{ y with st := .landed }, ?_, by simp [SSt.inLine]⟩
         simp only [step, hy, hq, ite_true]
         have : mark s.tab r .landed = s.tab.map (markF r .landed) := by simp [mark, markF]
         rw [this, findR_map _ (markF_rid r .landed), hy]
@@ -103,6 +188,9 @@ theorem invLd_step {cfg : Cfg} {s : St} (hs : InvLd s) (a : Act) : InvLd (step c
     · have hl' : landRids (step cfg s (.revert r)).landings = landRids s.landings := by
         rw [he, landRids_append]; simp [landRids]
       exact ⟨hl' ▸ hs.nd, fun r' hr' => settled_step (hs.done r' (hl' ▸ hr')) _⟩
+    · have hl' : landRids (step cfg s (.rollback n)).landings = landRids s.landings := by
+        rw [he, landRids_append]; simp [landRids]
+      exact ⟨hl' ▸ hs.nd, fun r' hr' => settled_step (hs.done r' (hl' ▸ hr')) _⟩
 
 theorem invLd_reach {cfg : Cfg} {s : St} (h : Reach cfg s) : InvLd s := by
   induction h with
@@ -114,29 +202,6 @@ theorem lands_once {cfg : Cfg} {s : St} (hr : Reach cfg s) (r : Rid) :
   rw [List.Nodup.count (invLd_reach hr).nd]; split <;> omega
 
 /-! ## At most one entry of a change in line -/
-
-/-- How the server's table changes in one step: not at all, an entry moved out of line, or
-`enqueue`. -/
-theorem tab_step (cfg : Cfg) (s : St) (a : Act) :
-    (step cfg s a).tab = s.tab ∨ (∃ r st, st ≠ .queued ∧ (step cfg s a).tab = mark s.tab r st) ∨
-    (∃ r ch v, (step cfg s a).tab = (enq s.tab r ch v).1) := by
-  cases a with
-  | land r =>
-    simp only [step]; split
-    · split
-      · exact Or.inr (Or.inl ⟨r, .landed, by simp, rfl⟩)
-      · exact Or.inl rfl
-    · exact Or.inl rfl
-  | reject r => exact Or.inr (Or.inl ⟨r, .rejected, by simp, rfl⟩)
-  | sendEnq m e got =>
-    simp only [step]; split
-    · split
-      · split
-        · exact Or.inl rfl
-        · exact Or.inr (Or.inr ⟨_, _, _, rfl⟩)
-      · exact Or.inl rfl
-    all_goals exact Or.inl rfl
-  | _ => exact Or.inl (by simp only [step]; try ((repeat' split) <;> rfl))
 
 def cntQ (tab : List SEnt) (ch : Nat) : Nat :=
   (tab.filter fun y => decide (y.ch = ch ∧ y.st = .queued)).length
@@ -172,12 +237,9 @@ theorem one_queued {cfg : Cfg} {s : St} (hr : Reach cfg s) (ch : Nat) : cntQ s.t
   induction hr generalizing ch with
   | init => simp [St.init, cntQ]
   | @step s a _ ih =>
-    rcases tab_step cfg s a with h | ⟨r, st, hst, h⟩ | ⟨r, c, v, h⟩ <;> rw [h]
+    rcases tab_step cfg s a with h | ⟨f, ⟨h1, h2, -⟩, h⟩ | ⟨r, c, v, h⟩ <;> rw [h]
     · exact ih ch
-    · exact Nat.le_trans (cntQ_map_le _ _ _ (fun y hy => by
-        split at hy
-        · next h' => exact absurd hy.2 hst
-        · exact hy)) (ih ch)
+    · exact Nat.le_trans (cntQ_map_le _ _ _ (fun y hy => ⟨(h1 y).2 ▸ hy.1, h2 y hy.2⟩)) (ih ch)
     · rcases enq_spec s.tab r c v with ⟨y, -, -, -, -, he⟩ | ⟨-, -, -, -, -, he⟩ | he <;> rw [he]
       · exact Nat.le_trans (cntQ_map_le _ _ _ (fun z hz => by split at hz <;> exact hz)) (ih ch)
       · exact ih ch

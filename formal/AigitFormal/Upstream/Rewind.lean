@@ -1,4 +1,4 @@
-import AigitFormal.Upstream.Tab
+import AigitFormal.Upstream.Reaches
 
 /-!
 # (e) A rewound server main is not silently undone; a push keeps what the pusher saw
@@ -28,13 +28,13 @@ namespace Upstream
 
 structure InvT (s : St) : Prop where
   land : ∀ r v, (Commit.land r v ∈ s.main ∨ Commit.land r v ∈ s.dropped) →
-           ∃ y, findR s.tab r = some y ∧ y.st ≠ .queued
-  back : ∀ c ∈ s.main, c ∈ s.dropped → ∃ r v, c = .rev r v
+           ∃ y, findR s.tab r = some y ∧ y.st.inLine = false
+  back : ∀ c ∈ s.main, c ∈ s.dropped → (∃ r v, c = .rev r v) ∨ ∃ rs, c = .rb rs
 
-/-- A table change entry by entry that keeps ids and never makes an entry queued again, plus
+/-- A table change entry by entry that keeps ids and never puts an entry back in line, plus
 new entries at the end. -/
 theorem InvT.tab {s s' : St} (hs : InvT s) (f : SEnt → SEnt) (hf : ∀ y, (f y).rid = y.rid)
-    (hq : ∀ y, y.st ≠ .queued → (f y).st ≠ .queued) (t : List SEnt) (htab : s'.tab = s.tab.map f ++ t)
+    (hq : ∀ y, y.st.inLine = false → (f y).st.inLine = false) (t : List SEnt) (htab : s'.tab = s.tab.map f ++ t)
     (hm : s'.main = s.main) (hd : s'.dropped = s.dropped) : InvT s' := by
   refine ⟨fun r v h => ?_, fun c h1 h2 => ?_⟩
   · rw [hm, hd] at h
@@ -52,14 +52,21 @@ theorem InvT.enq {s s' : St} (hs : InvT s) {r : Rid} {ch v : Nat}
       (fun z => by split <;> rfl) (fun z h => by split <;> exact h) [] (by simpa using h1) h2 h3
   · exact hs.tab id (fun _ => rfl) (fun _ h => h) [] (by simpa using h1) h2 h3
   · exact hs.tab (fun z => if z.ch = ch ∧ z.st = .queued then { z with st := .gone } else z)
-      (fun z => by split <;> rfl) (fun z hz => by split <;> simp_all) _ h1 h2 h3
+      (fun z => by split <;> rfl) (fun z hz => by split <;> simp_all [SSt.inLine]) _ h1 h2 h3
+
+theorem InvT.enqR {s s' : St} (hs : InvT s) {rec : List (Rid × Rid)} {r : Rid} {ch v : Nat}
+    (h1 : s'.tab = (enqR rec s.tab r ch v).1) (h2 : s'.main = s.main) (h3 : s'.dropped = s.dropped) :
+    InvT s' := by
+  rcases enqR_spec rec s.tab r ch v with ⟨i, -, he⟩ | ⟨-, he, -⟩ <;> rw [he] at h1
+  · exact hs.tab id (fun _ => rfl) (fun _ h => h) [] (by simpa using h1) h2 h3
+  · exact hs.enq h1 h2 h3
 
 theorem InvT.same {s s' : St} (hs : InvT s) (h1 : s'.tab = s.tab) (h2 : s'.main = s.main)
     (h3 : s'.dropped = s.dropped) : InvT s' :=
   hs.tab id (fun _ => rfl) (fun _ h => h) [] (by simp [h1]) h2 h3
 
 def markF (r : Rid) (st : SSt) (y : SEnt) : SEnt :=
-  if y.rid = r ∧ y.st = .queued then { y with st := st } else y
+  if y.rid = r ∧ y.st.inLine then { y with st := st } else y
 
 theorem markF_rid (r : Rid) (st : SSt) (y : SEnt) : (markF r st y).rid = y.rid := by
   unfold markF; split <;> rfl
@@ -68,6 +75,18 @@ theorem mark_tab (r : Rid) (st : SSt) {s s' : St} (hs : InvT s) (h1 : s'.tab = m
     (h2 : s'.main = s.main) (h3 : s'.dropped = s.dropped) : InvT s' :=
   hs.tab (markF r st) (markF_rid r st) (fun y hy => by unfold markF; split <;> simp_all) []
     (by rw [h1]; simp [mark, markF]) h2 h3
+
+/-- A server step that moves queued entries of request `r` to `st` (`start`, `cancelE`). -/
+theorem queued_tab (r : Rid) (st : SSt) {s s' : St} (hs : InvT s)
+    (h1 : s'.tab = s.tab.map fun y => if y.rid = r ∧ y.st = .queued then { y with st := st } else y)
+    (h2 : s'.main = s.main) (h3 : s'.dropped = s.dropped) : InvT s' :=
+  hs.tab (fun y => if y.rid = r ∧ y.st = .queued then { y with st := st } else y)
+    (fun y => by by_cases h : y.rid = r ∧ y.st = .queued <;> simp [h])
+    (fun y hy => by
+      by_cases h : y.rid = r ∧ y.st = .queued
+      · rw [h.2] at hy; simp [SSt.inLine] at hy
+      · simp only [h, ite_false]; exact hy) []
+    (by rw [h1]; simp) h2 h3
 
 theorem invT_step {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hs : InvT s) (a : Act) :
     InvT (step cfg s a) := by
@@ -84,13 +103,13 @@ theorem invT_step {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hs : InvT s) (
           simp [markF, (findR_mem hy).2, hq]
         have hnot : Commit.land r y.v ∉ s.main ∧ Commit.land r y.v ∉ s.dropped := by
           constructor <;> intro h
-          · obtain ⟨z, hz, hn⟩ := hs.land r y.v (Or.inl h); rw [hy] at hz; cases hz; exact hn hq
-          · obtain ⟨z, hz, hn⟩ := hs.land r y.v (Or.inr h); rw [hy] at hz; cases hz; exact hn hq
+          · obtain ⟨z, hz, hn⟩ := hs.land r y.v (Or.inl h); rw [hy] at hz; cases hz; simp_all
+          · obtain ⟨z, hz, hn⟩ := hs.land r y.v (Or.inr h); rw [hy] at hz; cases hz; simp_all
         refine ⟨fun r' v h => ?_, fun c h1 h2 => ?_⟩
         · simp only [List.mem_append, List.mem_singleton] at h
           rcases h with (h | h) | h
           · exact h2.land r' v (Or.inl h)
-          · cases h; exact ⟨_, hf, by simp⟩
+          · cases h; exact ⟨_, hf, by simp [SSt.inLine]⟩
           · exact h2.land r' v (Or.inr h)
         · simp only [List.mem_append, List.mem_singleton] at h1
           rcases h1 with h1 | rfl
@@ -99,6 +118,66 @@ theorem invT_step {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hs : InvT s) (
       · exact hs
     · exact hs
   | reject r => exact mark_tab r .rejected hs rfl rfl rfl
+  | noop r => exact mark_tab r .noop hs rfl rfl rfl
+  | start r =>
+    simp only [step]; split
+    · split
+      · exact queued_tab r .landing hs rfl rfl rfl
+      · exact hs
+    · exact hs
+  | rollback n =>
+    simp only [step]; split
+    · exact hs
+    · refine ⟨fun r' v h => ?_, fun c h1 h2 => ?_⟩
+      · simp only [List.mem_append, List.mem_singleton, reduceCtorEq, or_false] at h
+        exact hs.land r' v h
+      · simp only [List.mem_append, List.mem_singleton] at h1
+        rcases h1 with h1 | rfl
+        · exact hs.back c h1 h2
+        · exact Or.inr ⟨_, rfl⟩
+  | commitFly k =>
+    simp only [step]; split
+    · split
+      · exact hs.enqR rfl rfl rfl
+      · exact hs
+    · exact hs
+  | cancelSrv m e got =>
+    simp only [step]; split
+    · split
+      · split
+        · next t sp hc =>
+          have h0 : InvT { s with tab := t } := by
+            rcases cancelOn_tab _ _ _ hc with rfl | rfl
+            · exact hs
+            · exact queued_tab _ .canceled hs rfl rfl rfl
+          split
+          · exact h0.same rfl rfl rfl
+          · exact h0.same rfl rfl rfl
+        · split <;> exact hs.same rfl rfl rfl
+      · exact hs
+    · exact hs
+  | fwdCancel m e =>
+    simp only [step]; split
+    · split
+      · split
+        all_goals first
+          | exact hs.same rfl rfl rfl
+          | exact hs
+          | (split
+             · split
+               · exact queued_tab _ .canceled hs rfl rfl rfl
+               · split <;> exact hs.same rfl rfl rfl
+             · exact hs.same rfl rfl rfl)
+      · exact hs
+    · exact hs
+  | cancelSup m e =>
+    simp only [step]; split
+    · split
+      · split
+        · exact queued_tab _ .canceled hs rfl rfl rfl
+        · split <;> exact hs.same rfl rfl rfl
+      · split <;> exact hs.same rfl rfl rfl
+    · exact hs
   | revert r =>
     simp only [step]; split
     · split
@@ -108,7 +187,7 @@ theorem invT_step {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hs : InvT s) (
         · simp only [List.mem_append, List.mem_singleton] at h1
           rcases h1 with h1 | rfl
           · exact hs.back c h1 h2
-          · exact ⟨_, _, rfl⟩
+          · exact Or.inl ⟨_, _, rfl⟩
       · exact hs
     · exact hs
   | rewind n =>
@@ -161,7 +240,7 @@ theorem invT_step {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hs : InvT s) (
     · split
       · split
         · exact hs.same rfl rfl rfl
-        · exact hs.enq rfl rfl rfl
+        · exact hs.enqR rfl rfl rfl
       · exact hs
     all_goals exact hs
   | _ =>
@@ -175,7 +254,8 @@ theorem invT_reach {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (h : Reach cfg
   | step a _ ih => exact invT_step ht ih a
 
 theorem dropped_stays_out {cfg : Cfg} (ht : cfg.noTips = false) {s : St} (hr : Reach cfg s)
-    {c : Commit} (hm : c ∈ s.main) (hd : c ∈ s.dropped) : ∃ r v, c = .rev r v :=
+    {c : Commit} (hm : c ∈ s.main) (hd : c ∈ s.dropped) :
+    (∃ r v, c = .rev r v) ∨ ∃ rs, c = .rb rs :=
   (invT_reach ht hr).back c hm hd
 
 theorem no_push_dropped {cfg : Cfg} (ht : cfg.noTips = false) (s : St) (m : Nat) (got : Bool)

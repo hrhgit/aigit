@@ -33,6 +33,13 @@ theorem setD_apply (s : St) (m e : Nat) (x : Option Row) (m' e' : Nat) :
     setD s m e x m' e' = if m' = m ∧ e' = e then x else s.db m' e' := by
   simp only [setD, upd_apply]; by_cases h1 : m' = m <;> by_cases h2 : e' = e <;> simp_all [upd_apply]
 
+/-- The local queue after `replace`: the old entry set to `c`, the new one at `n`. -/
+theorem replace_apply (s : St) (m e n : Nat) (c w : Option LEnt) (m' e' : Nat) :
+    upd (setL s m e c) m (upd (setL s m e c m) n w) m' e' =
+      if m' = m ∧ e' = n then w else if m' = m ∧ e' = e then c else s.lq m' e' := by
+  simp only [setL, upd_apply]
+  by_cases h1 : m' = m <;> by_cases h2 : e' = n <;> by_cases h3 : e' = e <;> simp_all [upd_apply]
+
 theorem local_main_ff (cfg : Cfg) (s : St) (a : Act) (ha : ∀ m', a ≠ .reset m' ∧ a ≠ .gitReset m')
     (m : Nat) : ∀ c ∈ s.lmain m, c ∈ (step cfg s a).lmain m := by
   intro c hc
@@ -66,22 +73,28 @@ theorem local_main_ff (cfg : Cfg) (s : St) (a : Act) (ha : ∀ m', a ≠ .reset 
 
 theorem landings_only_by_server (cfg : Cfg) (s : St) (a : Act)
     (h : (step cfg s a).landings ≠ s.landings) :
-    ∃ r y, findR s.tab r = some y ∧
-      ((a = .land r ∧ y.st = .queued ∧ (step cfg s a).landings = s.landings ++ [.land r y.v]) ∨
-       (a = .revert r ∧ (step cfg s a).landings = s.landings ++ [.rev r y.v])) := by
+    (∃ r y, findR s.tab r = some y ∧
+      ((a = .land r ∧ y.st.inLine ∧ (step cfg s a).landings = s.landings ++ [.land r y.v]) ∨
+       (a = .revert r ∧ (step cfg s a).landings = s.landings ++ [.rev r y.v]))) ∨
+    (∃ n, a = .rollback n ∧
+      (step cfg s a).landings = s.landings ++ [.rb (landRids (s.main.drop n))]) := by
   cases a with
   | land r =>
     simp only [step] at h ⊢; split at h
     · next y hy => split at h
-                   · next hq => exact ⟨r, y, hy, Or.inl ⟨rfl, hq, by simp [hy, hq]⟩⟩
+                   · next hq => exact Or.inl ⟨r, y, hy, Or.inl ⟨rfl, hq, by simp [hy, hq]⟩⟩
                    · exact absurd rfl h
     · exact absurd rfl h
   | revert r =>
     simp only [step] at h ⊢; split at h
     · next y hy => split at h
-                   · next hc => exact ⟨r, y, hy, Or.inr ⟨rfl, by simp [hy, hc]⟩⟩
+                   · next hc => exact Or.inl ⟨r, y, hy, Or.inr ⟨rfl, by simp [hy, hc]⟩⟩
                    · exact absurd rfl h
     · exact absurd rfl h
+  | rollback n =>
+    simp only [step] at h ⊢; split at h
+    · exact absurd rfl h
+    · next hn => exact Or.inr ⟨n, rfl, by simp [hn]⟩
   | _ => exfalso; apply h; simp only [step] <;> (repeat' split) <;> rfl
 
 theorem lands_isLand {c : Commit} {v : Nat} (h : c.lands v = true) : c.isLand = true := by
@@ -128,6 +141,13 @@ theorem invS_step {cfg : Cfg} {s : St} (hs : InvS s) (a : Act) : InvS (step cfg 
         · simp [hc]
       · exact hs
     · exact hs
+  | rollback n =>
+    simp only [step]; split
+    · exact hs
+    · refine ⟨fun c hc hl => ?_, grow _⟩
+      simp at hc; rcases hc with hc | hc
+      · simp [hs.main c hc hl]
+      · simp [hc]
   | rewind n => exact ⟨fun c hc => hs.main c (List.mem_of_mem_take hc), hs.smain⟩
   | fetchMain m =>
     refine ⟨hs.main, fun m' c hc => ?_⟩
@@ -160,31 +180,23 @@ theorem server_main_landings {cfg : Cfg} {s : St} (hr : Reach cfg s) {c : Commit
     (hc : c ∈ s.main) (hl : c.isLand = true) : c ∈ s.landings :=
   (invS_reach hr).main c hc hl
 
-/-- The server's landings are its landing and revert commits. -/
+/-- The server's landings are its landing, revert and rollback commits. -/
 theorem landings_server {cfg : Cfg} {s : St} (hr : Reach cfg s) :
-    ∀ c ∈ s.landings, ∃ r v, c = .land r v ∨ c = .rev r v := by
+    ∀ c ∈ s.landings, (∃ r v, c = .land r v ∨ c = .rev r v) ∨ ∃ rs, c = .rb rs := by
   induction hr with
   | init => simp [St.init]
-  | step a _ ih =>
+  | @step s a _ ih =>
     intro c hc
-    cases a with
-    | land r =>
-      simp only [step] at hc; split at hc
-      · split at hc
-        · simp at hc; rcases hc with hc | rfl
-          · exact ih c hc
-          · exact ⟨_, _, Or.inl rfl⟩
-        · exact ih c hc
+    by_cases he : (step cfg s a).landings = s.landings
+    · rw [he] at hc; exact ih c hc
+    · rcases landings_only_by_server cfg s a he with ⟨r, y, -, ⟨-, -, h⟩ | ⟨-, h⟩⟩ | ⟨n, -, h⟩ <;>
+        rw [h] at hc <;> simp at hc <;> rcases hc with hc | rfl
       · exact ih c hc
-    | revert r =>
-      simp only [step] at hc; split at hc
-      · split at hc
-        · simp at hc; rcases hc with hc | rfl
-          · exact ih c hc
-          · exact ⟨_, _, Or.inr rfl⟩
-        · exact ih c hc
+      · exact Or.inl ⟨_, _, Or.inl rfl⟩
       · exact ih c hc
-    | _ => simp only [step] at hc; (repeat' split at hc) <;> exact ih c hc
+      · exact Or.inl ⟨_, _, Or.inr rfl⟩
+      · exact ih c hc
+      · exact Or.inr ⟨_, rfl⟩
 
 /-- Local mains and local records of "landed" come only from the server's landings. -/
 structure InvL (s : St) : Prop where
@@ -272,18 +284,49 @@ theorem invL_step {cfg : Cfg} (hc : cfg.localLand = false) (hf : cfg.forge = fal
     simp only [step]; split
     · exact hs.setL (by simp) rfl rfl rfl
     · exact hs
+  | rollback n =>
+    simp only [step]; split
+    · exact hs
+    · constructor
+      · intro m c hc hl; simp [hs.lmain m c hc hl]
+      · intro m e x hx hst
+        obtain ⟨c, hc, hl⟩ := hs.landed m e x hx hst
+        exact ⟨c, by simp [hc], hl⟩
+  | replace m e v =>
+    simp only [step]; split
+    · next l hl =>
+      split
+      · refine ⟨hs.lmain, fun m' e' x hx hst => ?_⟩
+        simp only [replace_apply] at hx
+        split at hx
+        · cases hx; simp at hst
+        · split at hx
+          · cases hx; simp at hst
+          · exact hs.landed _ _ _ hx hst
+      · exact hs
+    · exact hs
   | preLand m e =>
     simp only [step]; split
     · split
       · split
         · exact ⟨hs.1, hs.2⟩
         · split
-          · exact hs.setL (by simp) rfl rfl rfl
-          · exact hs.setL (by simp) rfl rfl rfl
-          · split
-            · exact hs
-            · exact hs.setL (by simp) rfl rfl rfl
-          · exact hs
+          all_goals first
+            | exact hs.setL (by simp) rfl rfl rfl
+            | exact hs
+            | (split <;> first | exact hs | exact hs.setL (by simp) rfl rfl rfl)
+      · exact hs
+    · exact hs
+  | askCancel m e =>
+    simp only [step]; split
+    · split
+      · split
+        · exact ⟨hs.1, hs.2⟩
+        · split
+          all_goals first
+            | exact hs.setL (by simp) rfl rfl rfl
+            | exact hs
+            | exact ⟨hs.1, hs.2⟩
       · exact hs
     · exact hs
   | settle m e =>
@@ -307,8 +350,9 @@ theorem landed_by_server {cfg : Cfg} (hc : cfg.localLand = false) (hf : cfg.forg
     {s : St} (hr : Reach cfg s) {m e : Nat} {x : LEnt} (h : s.lq m e = some x)
     (hl : x.st = .landed) : ∃ r, Commit.land r x.v ∈ s.landings := by
   obtain ⟨c, hc', hlv⟩ := (invL_reach hc hf hr).landed m e x h hl
-  obtain ⟨r, v, rfl | rfl⟩ := landings_server hr c hc'
+  rcases landings_server hr c hc' with ⟨r, v, rfl | rfl⟩ | ⟨rs, rfl⟩
   · simp [Commit.lands] at hlv; subst hlv; exact ⟨r, hc'⟩
+  · simp [Commit.lands] at hlv
   · simp [Commit.lands] at hlv
 
 theorem local_main_landings {cfg : Cfg} (hc : cfg.localLand = false) (hf : cfg.forge = false)

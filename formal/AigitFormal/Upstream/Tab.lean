@@ -52,16 +52,20 @@ theorem lastOf_of_mem {tab : List SEnt} {ch : Nat} {y : SEnt} (hy : y ∈ tab) (
 def Keeps (f : SEnt → SEnt) : Prop := ∀ y, (f y).rid = y.rid ∧ (f y).ch = y.ch ∧ (f y).v = y.v
 
 theorem mark_keeps (r : Rid) (st : SSt) :
-    Keeps fun y => if y.rid = r ∧ y.st = .queued then { y with st := st } else y := by
+    Keeps fun y => if y.rid = r ∧ y.st.inLine then { y with st := st } else y := by
+  intro y; dsimp only; split <;> simp
+
+theorem cancelE_keeps (r : Rid) :
+    Keeps fun y => if y.rid = r ∧ y.st = .queued then { y with st := .canceled } else y := by
   intro y; dsimp only; split <;> simp
 
 /-- What `enqueue` does: the same version in line takes the request into its `who`; a newer one
-in line refuses it; otherwise the change's entries in line are `gone` and it goes in line. -/
+in line refuses it; otherwise the change's queued entries are `gone` and it goes in line. -/
 theorem enq_spec (tab : List SEnt) (r : Rid) (ch v : Nat) :
-    (∃ y ∈ tab, y.ch = ch ∧ y.st = .queued ∧ y.v = v ∧
+    (∃ y ∈ tab, y.ch = ch ∧ y.st.inLine ∧ y.v = v ∧
       enq tab r ch v = (tab.map fun z => if z.rid = y.rid then { z with who := z.who ++ [r] } else z,
         .entry y.rid)) ∨
-    (∃ y ∈ tab, y.ch = ch ∧ y.st = .queued ∧ v < y.v ∧ enq tab r ch v = (tab, .older)) ∨
+    (∃ y ∈ tab, y.ch = ch ∧ y.st.inLine ∧ v < y.v ∧ enq tab r ch v = (tab, .older)) ∨
     enq tab r ch v = (tab.map (fun y => if y.ch = ch ∧ y.st = .queued then { y with st := .gone } else y)
       ++ [⟨r, ch, v, .queued, [r]⟩], .entry r) := by
   unfold enq
@@ -77,6 +81,36 @@ theorem enq_spec (tab : List SEnt) (r : Rid) (ch v : Nat) :
       obtain ⟨y, hy, ⟨h1, h2⟩, h3⟩ := hany
       exact Or.inr (Or.inl ⟨y, hy, h1, h2, h3, rfl⟩)
     · exact Or.inr (Or.inr rfl)
+
+/-- `enqueue` with the answer record: a recorded request is given its entry again and nothing
+changes; otherwise it is `enq`, and the record may grow by an entry answer. -/
+theorem enqR_spec (rec : List (Rid × Rid)) (tab : List SEnt) (r : Rid) (ch v : Nat) :
+    (∃ i, recOf rec r = some i ∧ enqR rec tab r ch v = (tab, .entry i, rec)) ∨
+    (recOf rec r = none ∧ (enqR rec tab r ch v).1 = (enq tab r ch v).1 ∧
+      (enqR rec tab r ch v).2.1 = (enq tab r ch v).2 ∧
+      ((enqR rec tab r ch v).2.2 = rec ∨
+        ∃ i, (enq tab r ch v).2 = .entry i ∧ (enqR rec tab r ch v).2.2 = rec ++ [(r, i)])) := by
+  unfold enqR
+  cases h : recOf rec r with
+  | some i => exact Or.inl ⟨i, rfl, rfl⟩
+  | none =>
+    right; refine ⟨rfl, ?_⟩
+    rcases hq : enq tab r ch v with ⟨t, a⟩
+    cases a with
+    | entry i => exact ⟨rfl, rfl, Or.inr ⟨i, rfl, rfl⟩⟩
+    | older => exact ⟨rfl, rfl, Or.inl rfl⟩
+
+theorem recOf_some {rec : List (Rid × Rid)} {r i : Rid} (h : recOf rec r = some i) :
+    (r, i) ∈ rec := by
+  unfold recOf at h
+  cases hf : rec.find? (·.1 == r) with
+  | none => simp [hf] at h
+  | some p =>
+    simp [hf] at h
+    have hm := List.mem_of_find?_eq_some hf
+    have hp := List.find?_some hf
+    simp only [beq_iff_eq] at hp
+    obtain ⟨a, b⟩ := p; simp at hp h; subst hp; subst h; exact hm
 
 theorem who_keeps (i r : Rid) :
     Keeps fun z => if z.rid = i then { z with who := z.who ++ [r] } else z := by
