@@ -77,6 +77,11 @@ pub fn is_sharing_violation(err: &io::Error) -> bool {
     imp::is_sharing_violation(err)
 }
 
+/// 给脚本或程序文件加上可执行权限（Unix 设 `0o755`，Windows 无操作）。
+pub fn set_executable(path: &Path) -> io::Result<()> {
+    imp::set_executable(path)
+}
+
 /// 强制杀掉一个进程（Unix 发 SIGKILL，Windows 跑 `taskkill /F /PID`）。
 /// `pid == 0` 直接返回 `false`，不误伤当前进程组。
 pub fn kill_pid(pid: u32) -> bool {
@@ -148,6 +153,10 @@ mod imp {
 
     pub fn is_sharing_violation(_err: &io::Error) -> bool {
         false
+    }
+
+    pub fn set_executable(path: &Path) -> io::Result<()> {
+        std::fs::set_permissions(path, Permissions::from_mode(0o755))
     }
 
     pub fn kill_pid(pid: u32) -> bool {
@@ -259,6 +268,10 @@ mod imp {
 
     pub fn is_sharing_violation(err: &io::Error) -> bool {
         matches!(err.raw_os_error(), Some(32 | 33))
+    }
+
+    pub fn set_executable(_path: &Path) -> io::Result<()> {
+        Ok(())
     }
 
     pub fn kill_pid(pid: u32) -> bool {
