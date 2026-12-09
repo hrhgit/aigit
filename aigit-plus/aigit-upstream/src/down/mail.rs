@@ -22,14 +22,20 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     let Some(me) = m.machine_id()? else {
         return Ok(0);
     };
-    let said = link.call(json!({"op": "mail", "machine": me}))?;
+    let box_id = m.mail_box.clone().unwrap_or_default();
+    let said = link.call(json!({
+        "op": "mail",
+        "machine": me,
+        "mail_box": m.mail_box,
+    }))?;
+    if handle_stale_mailbox(m, &box_id, &said)? {
+        return Ok(0);
+    }
     let got = crate::machine::checked(said)?;
-    let box_id = got["mail_box"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .or(m.mail_box.as_deref())
-        .unwrap_or("")
-        .to_string();
+    if box_id.is_empty() && got["mail_box"].as_str().is_some_and(|s| !s.is_empty()) {
+        // hello 时服务器尚无信箱，中途才建出：不采信回答里带来的 mail_box，等下轮 hello 核对后再取。
+        return Ok(0);
+    }
     let mut count = 0;
     let mut deferred_err = None;
     let mut seen_ids = HashSet::new();
@@ -64,8 +70,12 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
     Ok(count)
 }
 
-/// 收到 `stale_mailbox` 时丢掉属于旧信箱的待报结果（已经报不过去）并写一行日志。
-fn drop_stale_box_results(m: &Machine, box_id: &str) -> Result<()> {
+/// 三处信箱请求（`mail`/`mail_take`/`mail_done`）共用的 `stale_mailbox` 处理：
+/// 丢掉属于旧信箱的待报结果并写一行日志，返回 `Ok(true)` 表示已处理并应中止本轮信箱操作。
+fn handle_stale_mailbox(m: &Machine, box_id: &str, said: &Value) -> Result<bool> {
+    if said["ok"] == true || said["error"] != "stale_mailbox" {
+        return Ok(false);
+    }
     let dropped = if box_id.is_empty() {
         0
     } else {
@@ -75,7 +85,7 @@ fn drop_stale_box_results(m: &Machine, box_id: &str) -> Result<()> {
         "aigit-upstream：服务器信箱已更换（旧标识 {}），已丢弃 {dropped} 条旧信箱待报结果",
         aigit_plugin_kit::short_id(box_id)
     );
-    Ok(())
+    Ok(true)
 }
 
 /// 把本机非 `new` 的残留记录收尾并回报服务器：
@@ -147,8 +157,7 @@ fn report_mail_done(
         req["mail_box"] = json!(box_id);
     }
     let said = link.call(req)?;
-    if said["ok"] != true && said["error"] == "stale_mailbox" {
-        drop_stale_box_results(m, box_id)?;
+    if handle_stale_mailbox(m, box_id, &said)? {
         return Ok(true);
     }
     crate::machine::checked(said)?;
@@ -242,14 +251,10 @@ fn claim_mail(
         take_req["mail_box"] = json!(box_id);
     }
     let taken = link.call(take_req)?;
-    if taken["ok"] != true {
-        if taken["error"] == "stale_mailbox" {
-            drop_stale_box_results(m, box_id)?;
-            return Ok(Some(MailStep::StaleBox));
-        }
-        crate::machine::checked(taken)?;
-        return Ok(None);
+    if handle_stale_mailbox(m, box_id, &taken)? {
+        return Ok(Some(MailStep::StaleBox));
     }
+    let taken = crate::machine::checked(taken)?;
     if taken["taken"] == true {
         return Ok(None);
     }

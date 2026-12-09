@@ -172,6 +172,7 @@ fn stale_mailbox_unified_error_drops_old_client_pending_results() {
 
     // 2. 客户端侧：收到 stale_mailbox 后必须丢弃属于旧信箱的待报结果。
     let mut m = w.open_machine(&a);
+    m.mail_box = Some("old-box".into());
     m.state.finish_mail("old-box", 9, "done", "ok").unwrap();
     assert!(m.state.mail_entry("old-box", 9).unwrap().is_some());
     let mut link = MockServerLink {
@@ -232,6 +233,7 @@ fn mail_take_usage_error_is_not_mistaken_for_legacy_server_and_json_ok_false_mar
 
     // 1. 现代服务器在 mail_take 返回 usage 时必须报错，不能当旧服务器直接执行。
     let mut m = w.open_machine(&a);
+    m.mail_box = Some("b1".into());
     let mid = m.machine_id().unwrap().unwrap();
     let shown = m.local(json!({"op": "show", "id": &ca})).unwrap();
     let wt = shown["dir"]["path"].as_str().unwrap().to_string();
@@ -377,6 +379,7 @@ fn legacy_server_without_hello_ops_skips_mail_take() {
     let mut m = w.open_machine(&a);
     // 模拟已收到旧服务器 hello（未带 ops 字段）-> server_ops = Some([])。
     m.server_ops = Some(vec![]);
+    m.mail_box = Some("legacy-box".into());
     let mid = m.machine_id().unwrap().unwrap();
     let shown = m.local(json!({"op": "show", "id": &ca})).unwrap();
     let wt = shown["dir"]["path"].as_str().unwrap().to_string();

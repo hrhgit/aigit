@@ -279,9 +279,9 @@ impl Server {
                 ),
                 None => Ok(fail("usage", "main_in 要写 commit")),
             },
-            "mail" => self.mail(req),
-            "mail_take" => self.mail_take(req),
-            "mail_done" => self.mail_done(req),
+            "mail" => self.mail(conn, req),
+            "mail_take" => self.mail_take(conn, req),
+            "mail_done" => self.mail_done(conn, req),
             _ => {
                 let mut forwarded = req.clone();
                 if let Some(o) = forwarded.as_object_mut() {

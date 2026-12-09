@@ -212,13 +212,34 @@ impl MailBox {
     /// - 不同口令（上次取走后客户端 `state.db` 丢失）：返回 `(false, "taken")`，客户端绝不重跑；
     /// - 已终结或不存在：返回 `(false, state)`。
     pub fn take(&self, id: i64, claim: &str) -> Result<(bool, String)> {
+        self.take_inner(None, id, claim)
+    }
+
+    /// 同 [`take`](Self::take)，但校验信件归属 `machine`（不存在或属于别机时一律报 `not_found`）。
+    pub fn take_for(&self, machine: &str, id: i64, claim: &str) -> Result<(bool, String)> {
+        self.take_inner(Some(machine), id, claim)
+    }
+
+    fn take_inner(&self, owner: Option<&str>, id: i64, claim: &str) -> Result<(bool, String)> {
         let tx = write_tx(&self.db)?;
-        let found: Option<(String, String)> = tx
-            .query_row("SELECT state, claim FROM mail WHERE id=?1", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()?;
+        let found: Option<(String, String)> = match owner {
+            Some(machine) => tx
+                .query_row(
+                    "SELECT state, claim FROM mail WHERE id=?1 AND machine=?2",
+                    params![id, machine],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?,
+            None => tx
+                .query_row("SELECT state, claim FROM mail WHERE id=?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?,
+        };
         let Some((state, old_claim)) = found else {
+            if owner.is_some() {
+                return crate::err("not_found", format!("信箱里没有给本机的第 {id} 封信"));
+            }
             return Ok((false, String::new()));
         };
         let out = match MailState::parse(&state) {
@@ -478,6 +499,15 @@ impl MailBox {
     /// 那台机器回报了：记下结果。非法终态显式报错（S22）；已经回报过的不改（重复的回报）。
     /// 任意终态落盘后按统一规则清理 30 天前已结束的信件。
     pub fn done(&self, id: i64, state: &str, result: &str) -> Result<bool> {
+        self.done_inner(None, id, state, result)
+    }
+
+    /// 同 [`done`](Self::done)，但校验信件归属 `machine`（不存在或属于别机时一律报 `not_found`）。
+    pub fn done_for(&self, machine: &str, id: i64, state: &str, result: &str) -> Result<bool> {
+        self.done_inner(Some(machine), id, state, result)
+    }
+
+    fn done_inner(&self, owner: Option<&str>, id: i64, state: &str, result: &str) -> Result<bool> {
         if !MailState::parse(state).is_some_and(MailState::is_terminal) {
             return crate::err(
                 "usage",
@@ -488,11 +518,31 @@ impl MailBox {
             );
         }
         let now = aigit_plugin_kit::now();
-        let sql = format!(
-            "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state IN ({})",
-            sql_in_states(&MailState::ACTIVE_NAMES)
-        );
-        let n = self.db.execute(&sql, params![id, state, result, now])?;
+        let active = sql_in_states(&MailState::ACTIVE_NAMES);
+        let n = if let Some(machine) = owner {
+            let tx = write_tx(&self.db)?;
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM mail WHERE id=?1 AND machine=?2",
+                    params![id, machine],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return crate::err("not_found", format!("信箱里没有给本机的第 {id} 封信"));
+            }
+            let sql = format!(
+                "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND machine=?5 AND state IN ({active})"
+            );
+            let n = tx.execute(&sql, params![id, state, result, now, machine])?;
+            tx.commit()?;
+            n
+        } else {
+            let sql = format!(
+                "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state IN ({active})"
+            );
+            self.db.execute(&sql, params![id, state, result, now])?
+        };
         if n > 0 {
             let _ = self.prune_ended(now - MAIL_KEEP_SECS);
         }

@@ -365,6 +365,7 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
         &json!({"op": "hello", "machine": m.machine_id().unwrap().unwrap(), "since": null, "site": site}),
     );
     assert_eq!(h["ok"], true, "{h}");
+    m.mail_box = h["mail_box"].as_str().map(String::from);
     let mut link = DropOneMailDoneReply {
         server,
         session,

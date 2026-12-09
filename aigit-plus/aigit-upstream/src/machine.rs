@@ -22,7 +22,7 @@ pub struct Machine {
     pub state: State,
     /// 本次同步时服务器的主干（`hello` 的回答）。
     pub server_main: Option<String>,
-    /// 当前服务器信箱的持久标识（`hello` 或 `mail` 的回答）。
+    /// 当前服务器信箱的持久标识（`hello` 的回答）。
     pub mail_box: Option<String>,
     /// 服务器在 `hello` 中声明支持的操作清单（`None` 表示尚未 `hello`，`Some([])` 表示旧服）。
     pub server_ops: Option<Vec<String>>,
