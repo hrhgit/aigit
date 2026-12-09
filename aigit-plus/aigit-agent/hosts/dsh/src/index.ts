@@ -71,13 +71,6 @@ function shouldForwardBeforeTool(toolName: string, toolInput: Record<string, unk
   return FOREGROUND_HOLD_TOOLS.has(toolName) || BACKGROUND_HOLD_TOOLS.has(toolName)
 }
 
-function isAbnormalTurnEndReason(reason: unknown): boolean {
-  if (reason === undefined || reason === null) return false
-  if (typeof reason === 'string') return reason !== 'completed'
-  if (isRecord(reason) && typeof reason.kind === 'string') return reason.kind !== 'completed'
-  return false
-}
-
 function createRuntime(ctx: DshContext, callOutcome: OutcomeCaller): BridgeRuntime {
   const wake = startWakeServer(ctx)
   const states = new WeakMap<object, SessionState>()
@@ -136,12 +129,8 @@ async function handleTurnEnd(
     if (turn === undefined || state.continuedTurn === turn) state.continuedTurn = undefined
     state.continuedFallback = false
 
-    const alreadyReported =
-      turn !== undefined &&
-      state.lastStoppingTurn === turn &&
-      !(state.lastStoppingReason === 'completed' && isAbnormalTurnEndReason(reason))
+    const alreadyReported = turn !== undefined && state.lastStoppingTurn === turn
     state.lastStoppingTurn = undefined
-    state.lastStoppingReason = undefined
     if (alreadyReported) return
 
     const cwd = resolveCwd(ctx, session, state)
@@ -156,7 +145,7 @@ async function handleTurnEnd(
     const { ok } = await sendHook(
       'turn-end',
       {
-        ...basePayload('turn-end', 'turn/end', session, cwd),
+        ...basePayload('turn-end', 'turn/end', session, cwd, ctx),
         ...(turn !== undefined ? { turn } : {}),
         ...(reason !== undefined ? { stop_reason: reason } : {}),
         active_jobs: activeJobs,
@@ -187,7 +176,7 @@ function attachSessionLifecycle(rt: BridgeRuntime): void {
       rememberSubagent(session, state, cwd)
       const { reply } = await sendHook(
         'session-start',
-        { ...basePayload('session-start', 'agent/created', session, cwd), source },
+        { ...basePayload('session-start', 'agent/created', session, cwd, ctx), source },
         cwd,
         signal,
       )
@@ -210,14 +199,14 @@ function attachSessionLifecycle(rt: BridgeRuntime): void {
       return
     }
     if (type === 'compaction/end') {
-      if (state.disposed || (isRecord(data) && data.error !== undefined)) return
+      if (state.disposed || (isRecord(data) && data.error !== undefined && data.error !== null)) return
       await enqueueLifecycle(state, async () => {
         if (state.disposed) return
         const cwd = resolveCwd(ctx, session, state)
         rememberSubagent(session, state, cwd)
         const { reply } = await sendHook(
           'session-start',
-          { ...basePayload('session-start', 'compaction/end', session, cwd), source: 'compact' },
+          { ...basePayload('session-start', 'compaction/end', session, cwd, ctx), source: 'compact' },
           cwd,
         )
         if (reply.action === 'context' && reply.text && typeof session.id === 'string') {
@@ -240,7 +229,7 @@ function attachSessionLifecycle(rt: BridgeRuntime): void {
       state.disposed = true
       forgetSubagentState(session)
       const cwd = resolveCwd(ctx, session, state)
-      await sendHook('session-end', basePayload('session-end', 'session/disposed', session, cwd), cwd)
+      await sendHook('session-end', basePayload('session-end', 'session/disposed', session, cwd, ctx), cwd)
     })
   })
 }
@@ -276,7 +265,7 @@ function attachStepHooks(rt: BridgeRuntime): void {
       rememberSubagent(session, state, cwd)
       const { reply } = await sendHook(
         hook,
-        { ...basePayload(hook, 'agent/pre-step', session, cwd), ...(turn !== undefined ? { turn } : {}), step },
+        { ...basePayload(hook, 'agent/pre-step', session, cwd, ctx), ...(turn !== undefined ? { turn } : {}), step },
         cwd,
         signal,
       )
@@ -310,7 +299,7 @@ function attachToolHooks(rt: BridgeRuntime): void {
       const { reply } = await sendHook(
         'before-tool',
         {
-          ...basePayload('before-tool', 'tools/pre-execute', session, cwd),
+          ...basePayload('before-tool', 'tools/pre-execute', session, cwd, ctx),
           tool_name: exec.name,
           ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
           tool_input: toolInput,
@@ -344,7 +333,7 @@ function attachToolHooks(rt: BridgeRuntime): void {
       const { reply } = await sendHook(
         'after-tool',
         {
-          ...basePayload('after-tool', 'tools/post-execute', session, cwd),
+          ...basePayload('after-tool', 'tools/post-execute', session, cwd, ctx),
           tool_name: toolName,
           ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
           tool_input: isRecord(exec.arguments) ? exec.arguments : {},
@@ -425,7 +414,7 @@ function attachTurnStopping(rt: BridgeRuntime): void {
       const { reply, ok } = await sendHook(
         'turn-end',
         {
-          ...basePayload('turn-end', 'agent/turn-stopping', session, cwd),
+          ...basePayload('turn-end', 'agent/turn-stopping', session, cwd, ctx),
           ...(turn !== undefined ? { turn } : {}),
           stop_reason: stopReason,
           active_jobs: activeJobs,
@@ -444,7 +433,6 @@ function attachTurnStopping(rt: BridgeRuntime): void {
         if (turn !== undefined) {
           state.continuedTurn = turn
           state.lastStoppingTurn = undefined
-          state.lastStoppingReason = undefined
         } else {
           state.continuedFallback = true
         }
@@ -452,7 +440,6 @@ function attachTurnStopping(rt: BridgeRuntime): void {
       } else {
         if (turn !== undefined) {
           state.lastStoppingTurn = turn
-          state.lastStoppingReason = stopReason
         } else {
           state.continuedFallback = false
         }

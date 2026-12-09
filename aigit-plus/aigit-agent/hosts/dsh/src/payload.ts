@@ -17,18 +17,39 @@ export function subagentIdOf(session: DshSession | undefined): string | undefine
   return nonEmptyString(session?.id) ?? nonEmptyString(session?.header?.id)
 }
 
-export function buildSubagent(session: DshSession | undefined): Record<string, unknown> | undefined {
+export function resolveSubagentParent(
+  session: DshSession | undefined,
+  parentSession?: DshSession,
+): { parent_is_root?: true; parent?: string } {
+  const header = session?.header
+  const depth = typeof header?.delegationDepth === 'number' ? header.delegationDepth : undefined
+  if (depth === 1) return { parent_is_root: true }
+  if (depth !== undefined && depth > 1) {
+    const parent = nonEmptyString(header?.parentSession)
+    return parent !== undefined ? { parent } : {}
+  }
+  if (parentSession !== undefined) {
+    if (parentSession.header?.origin === 'subagent') {
+      const parent = subagentIdOf(parentSession)
+      return parent !== undefined ? { parent } : {}
+    }
+    return { parent_is_root: true }
+  }
+  return {}
+}
+
+export function buildSubagent(
+  session: DshSession | undefined,
+  parentSession?: DshSession,
+): Record<string, unknown> | undefined {
   const header = session?.header
   if (header?.origin !== 'subagent') return undefined
   const id = subagentIdOf(session)
   const kind = nonEmptyString(header.agentPreset)
-  const depth = typeof header.delegationDepth === 'number' ? header.delegationDepth : undefined
-  const parentIsRoot = depth === 1
-  const parent = depth !== undefined && depth > 1 ? nonEmptyString(header.parentSession) : undefined
   return {
     ...(id !== undefined ? { id } : {}),
     ...(kind !== undefined ? { kind } : {}),
-    ...(parentIsRoot ? { parent_is_root: true } : parent !== undefined ? { parent } : {}),
+    ...resolveSubagentParent(session, parentSession),
   }
 }
 
@@ -37,11 +58,8 @@ export function resolveCwd(
   session: DshSession | undefined,
   state: SessionState,
 ): string | undefined {
-  const headerCwd = nonEmptyString(session?.header?.cwd)
-  const known = state.cwd ?? headerCwd
-  if (known === undefined) return undefined
   const wd = ctx.get?.('workingDirectory')
-  if (wd && typeof wd.get === 'function') {
+  if (session !== undefined && wd && typeof wd.get === 'function') {
     try {
       const current = wd.get(session)
       if (typeof current === 'string' && current.length > 0) return current
@@ -49,7 +67,7 @@ export function resolveCwd(
       // Fall back to tracked session directory when projection is not ready.
     }
   }
-  return known
+  return state.cwd ?? nonEmptyString(session?.header?.cwd)
 }
 
 export function countActiveJobs(ctx: DshContext, sessionId: string | undefined): number | null {
@@ -141,32 +159,20 @@ export function summarizeToolResult(
     for (const key of [
       'kind',
       'exitCode',
-      'signal',
       'timedOut',
       'aborted',
       'stopped',
-      'timeoutMs',
-      'jobId',
-      'runId',
-      'subagentId',
-      'cwd',
       'sandbox',
       'waitReason',
       'sessionStatus',
       'phase',
       'cancelled',
-      'affectedPaths',
     ]) {
       if (val[key] !== undefined) picked[key] = val[key]
     }
     if (Array.isArray(val.operations)) {
       picked.operations = val.operations.filter(isRecord).map(op => ({
-        ...(op.index !== undefined ? { index: op.index } : {}),
-        ...(op.kind !== undefined ? { kind: op.kind } : {}),
-        ...(op.path !== undefined ? { path: op.path } : {}),
-        ...(op.destination !== undefined ? { destination: op.destination } : {}),
         ...(op.status !== undefined ? { status: op.status } : {}),
-        ...(op.code !== undefined ? { code: op.code } : {}),
       }))
     }
     summary.value = picked
@@ -176,7 +182,7 @@ export function summarizeToolResult(
 
   if (isRecord(result.meta)) {
     const metaPicked: Record<string, unknown> = {}
-    for (const key of ['kind', 'exitCode', 'signal', 'timedOut', 'aborted', 'stopped', 'cwd']) {
+    for (const key of ['kind', 'exitCode', 'timedOut', 'aborted', 'stopped']) {
       if (result.meta[key] !== undefined) metaPicked[key] = result.meta[key]
     }
     if (Object.keys(metaPicked).length > 0) summary.meta = metaPicked
@@ -190,8 +196,17 @@ export function basePayload(
   dshEvent: string,
   session: DshSession | undefined,
   cwd: string | undefined,
+  ctx?: DshContext,
 ): Record<string, unknown> {
-  const subagent = buildSubagent(session)
+  const parentId =
+    session?.header?.origin === 'subagent' && typeof session.header.delegationDepth !== 'number'
+      ? nonEmptyString(session.header.parentSession)
+      : undefined
+  const parentSession =
+    parentId !== undefined
+      ? (ctx?.get?.('agents')?.get?.(parentId) as DshAgent | undefined)?.session
+      : undefined
+  const subagent = buildSubagent(session, parentSession)
   return {
     hook,
     dsh_event: dshEvent,
@@ -218,20 +233,14 @@ export function buildSubagentEndPayload(
   const childCwd = liveChildCwd ?? nonEmptyString(info.cwd) ?? cachedChildCwd
   const spawnCwd = childCwd ?? resolveCwd(ctx, parentAgent.session, parentState)
 
-  const fromChild = buildSubagent(childSession)
-  const subagent: Record<string, unknown> = { ...(fromChild ?? {}), id: childId }
+  const fromChild = buildSubagent(childSession, parentAgent.session)
+  const subagent: Record<string, unknown> = {
+    ...(fromChild ?? resolveSubagentParent(childSession, parentAgent.session)),
+    id: childId,
+  }
   if (subagent.kind === undefined) {
     const infoKind = nonEmptyString(info.agentType)
     if (infoKind !== undefined) subagent.kind = infoKind
-  }
-  if (subagent.parent === undefined && subagent.parent_is_root !== true) {
-    const parentSession = parentAgent.session
-    if (parentSession?.header?.origin === 'subagent') {
-      const parentId = subagentIdOf(parentSession)
-      if (parentId !== undefined) subagent.parent = parentId
-    } else if (parentSession !== undefined) {
-      subagent.parent_is_root = true
-    }
   }
 
   const stopReason = nonEmptyString(info.stopReason)

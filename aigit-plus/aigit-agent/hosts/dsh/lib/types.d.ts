@@ -85,7 +85,6 @@ export interface SessionState {
     continuedTurn?: number;
     continuedFallback: boolean;
     lastStoppingTurn?: number;
-    lastStoppingReason?: string;
     disposed: boolean;
     lifecycleTail: Promise<void>;
     subagents: Map<string, TrackedSubagent>;

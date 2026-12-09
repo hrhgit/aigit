@@ -1,9 +1,9 @@
+use super::util::scan_dir_sorted;
 use crate::contract::{Subagent, SubagentMoment};
 use serde_json::Value;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::path::Path;
 
 const LIMIT: u64 = 64 * 1024;
 const HEADER_LIMIT: u64 = 1024 * 1024;
@@ -94,37 +94,17 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
     if directory.file_name()?.to_str()? != id {
         return None;
     }
-    let entries = directory
-        .join(".system_generated/messages")
-        .read_dir()
-        .ok()?;
-    let mut candidates: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json")
-            || name == "read.json"
-            || !file_type.is_file()
-        {
-            continue;
-        }
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        candidates.push((modified, name.to_owned(), path));
-    }
     // Check oldest messages first (with deterministic filename tie-break) so the
     // initial dispatch message is found first even on busy subagents with >32 messages.
-    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    candidates.truncate(MAX_AGY_MESSAGES);
+    let candidates = scan_dir_sorted(
+        &directory.join(".system_generated/messages"),
+        false,
+        Some(MAX_AGY_MESSAGES),
+        |name, _| name != "read.json" && Path::new(name).extension().is_some_and(|e| e == "json"),
+    )
+    .ok()?;
 
-    for (_, _, path) in candidates {
+    for path in candidates {
         let Some(msg) = json(&path, false) else {
             continue;
         };
@@ -157,39 +137,17 @@ pub(super) fn agy(actor: &mut Subagent, payload: &Value) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::util::TestTempDir;
     use super::*;
     use serde_json::json;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDir(std::path::PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static COUNTER: AtomicU64 = AtomicU64::new(0);
-            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-            let path = std::env::temp_dir().join(format!(
-                "aigit-agent-lineage-{label}-{}-{n}",
-                std::process::id()
-            ));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn agy_lineage_skips_system_and_other_messages_to_find_parent() {
         // Run across several file layouts so filesystem read_dir order cannot
         // accidentally visit the spawn message first in every case.
         for case in 0..4 {
-            let tmp = TempDir::new("agy");
+            let tmp = TestTempDir::new("lineage-agy");
             let child_id = format!("child-{case}");
             let parent_id = "parent-conv";
             let root_id = if case == 0 { parent_id } else { "root-conv" };
@@ -283,7 +241,7 @@ mod tests {
     #[test]
     fn agy_lineage_recognizes_swarm_and_run_workflow_past_32_messages() {
         for tool_name in ["swarm", "run_workflow"] {
-            let tmp = TempDir::new(tool_name);
+            let tmp = TestTempDir::new(tool_name);
             let child_id = format!("worker-{tool_name}");
             let parent_id = "coord-conv";
             let artifact_dir = tmp.0.join(&child_id);

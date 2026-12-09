@@ -6,29 +6,76 @@ export function enqueueLifecycle(state, task) {
     state.lifecycleTail = next.catch(() => { });
     return next;
 }
-function boundedSet(map, key, value, limit) {
-    if (!map.has(key) && map.size >= limit) {
-        const oldest = map.keys().next().value;
-        if (oldest !== undefined)
-            map.delete(oldest);
+function lruSet(map, key, value, limit, canEvict) {
+    if (map.has(key)) {
+        map.delete(key);
+        map.set(key, value);
+        return;
+    }
+    while (map.size >= limit) {
+        let victim;
+        for (const candidate of map.keys()) {
+            if (canEvict(candidate)) {
+                victim = candidate;
+                break;
+            }
+        }
+        if (victim === undefined)
+            break;
+        map.delete(victim);
     }
     map.set(key, value);
+}
+function lruAdd(set, key, limit, canEvict) {
+    if (set.has(key)) {
+        set.delete(key);
+        set.add(key);
+        return;
+    }
+    while (set.size >= limit) {
+        let victim;
+        for (const candidate of set.values()) {
+            if (canEvict(candidate)) {
+                victim = candidate;
+                break;
+            }
+        }
+        if (victim === undefined)
+            break;
+        set.delete(victim);
+    }
+    set.add(key);
+}
+function isEndedSubagent(ctx, maps, id) {
+    if ((maps.activeRuns.get(id) ?? 0) > 0)
+        return false;
+    const agent = ctx.get?.('agents')?.get?.(id);
+    if (agent?.status === 'running')
+        return false;
+    if (maps.reportedLocalSubagentEnd.has(id))
+        return true;
+    const st = maps.subagentStates.get(id);
+    if (st)
+        return st.disposed || (agent?.status !== undefined && agent.status !== 'running');
+    return true;
 }
 export function createSubagentTracker(ctx, sendHook, stateOf) {
     const maps = {
         reportedLocalSubagentEnd: new Set(),
         subagentCwds: new Map(),
         subagentStates: new Map(),
+        activeRuns: new Map(),
     };
+    const canEvict = (id) => isEndedSubagent(ctx, maps, id);
     function rememberSubagent(session, state, cwd) {
         if (session?.header?.origin !== 'subagent')
             return;
         const id = subagentIdOf(session);
         if (id === undefined)
             return;
-        boundedSet(maps.subagentStates, id, state, MAX_TRACKED_SUBAGENTS);
+        lruSet(maps.subagentStates, id, state, MAX_TRACKED_SUBAGENTS, canEvict);
         if (cwd !== undefined)
-            boundedSet(maps.subagentCwds, id, cwd, MAX_TRACKED_SUBAGENTS);
+            lruSet(maps.subagentCwds, id, cwd, MAX_TRACKED_SUBAGENTS, canEvict);
     }
     function forgetSubagentState(session) {
         if (session?.header?.origin !== 'subagent')
@@ -43,12 +90,7 @@ export function createSubagentTracker(ctx, sendHook, stateOf) {
         const id = subagentIdOf(session);
         if (id === undefined)
             return false;
-        if (maps.reportedLocalSubagentEnd.size >= MAX_TRACKED_SUBAGENTS) {
-            const oldest = maps.reportedLocalSubagentEnd.values().next().value;
-            if (oldest !== undefined)
-                maps.reportedLocalSubagentEnd.delete(oldest);
-        }
-        maps.reportedLocalSubagentEnd.add(id);
+        lruAdd(maps.reportedLocalSubagentEnd, id, MAX_TRACKED_SUBAGENTS, canEvict);
         return true;
     }
     function unmarkLocalSubagentEnded(session) {
@@ -90,8 +132,10 @@ function handleSubagentStart(ctx, stateOf, maps, rememberSubagent, state, info) 
         local: info.local === true,
         ...(childCwd !== undefined ? { cwd: childCwd } : {}),
     });
-    if (childCwd !== undefined)
-        boundedSet(maps.subagentCwds, info.id, childCwd, MAX_TRACKED_SUBAGENTS);
+    maps.activeRuns.set(info.id, (maps.activeRuns.get(info.id) ?? 0) + 1);
+    if (childCwd !== undefined) {
+        lruSet(maps.subagentCwds, info.id, childCwd, MAX_TRACKED_SUBAGENTS, id => isEndedSubagent(ctx, maps, id));
+    }
     if (childAgent && childState)
         rememberSubagent(childAgent.session, childState, childCwd);
     maps.reportedLocalSubagentEnd.delete(info.id);
@@ -105,6 +149,15 @@ async function handleSubagentEnd(ctx, sendHook, stateOf, maps, agent, state, inf
     const childId = nonEmptyString(info.id) ?? tracked?.id;
     if (childId === undefined)
         return;
+    if (tracked !== undefined) {
+        const nextRuns = (maps.activeRuns.get(childId) ?? 1) - 1;
+        if (nextRuns <= 0) {
+            maps.activeRuns.delete(childId);
+        }
+        else {
+            maps.activeRuns.set(childId, nextRuns);
+        }
+    }
     const isLocal = info.local === true || (info.local === undefined && tracked?.local === true);
     const cachedCwd = tracked?.cwd ?? maps.subagentCwds.get(childId);
     const childAgent = ctx.get?.('agents')?.get?.(childId);

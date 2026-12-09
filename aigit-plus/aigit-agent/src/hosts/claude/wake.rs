@@ -8,14 +8,15 @@
 //! that `status` is `"idle"`, then send two newline-terminated JSON lines
 //! (`auth` + `user`) and close the socket.
 
+use crate::hosts::util::scan_dir_sorted;
 use crate::platform;
 use serde::Deserialize;
 use serde_json::json;
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 const SOCKET_ENV: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 const TOKEN_ENV: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
@@ -138,33 +139,18 @@ pub(crate) fn verify_session_idle(
     if session.is_empty() {
         return Err("缺少会话号".into());
     }
-    let entries = fs::read_dir(sessions_dir).map_err(|e| {
+    // Newest modification time first; tie-break by filename, capped at MAX_SESSION_FILES (M-14).
+    let files = scan_dir_sorted(sessions_dir, true, Some(MAX_SESSION_FILES), |name, meta| {
+        name.ends_with(".json") && meta.len() <= MAX_SESSION_FILE_BYTES
+    })
+    .map_err(|e| {
         format!(
             "读不了 Claude Code 会话目录 {}：{e}",
             sessions_dir.display()
         )
     })?;
 
-    let mut files: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".json") {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() || meta.len() > MAX_SESSION_FILE_BYTES {
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((modified, name, entry.path()));
-    }
-    // Newest modification time first; tie-break by filename, capped at MAX_SESSION_FILES (M-14).
-    files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    files.truncate(MAX_SESSION_FILES);
-
-    for (_, _, path) in files {
+    for path in files {
         let Ok(file) = File::open(&path) else {
             continue;
         };
@@ -232,20 +218,9 @@ pub(crate) fn format_wire_messages(token: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hosts::util::TestTempDir;
     use serde_json::Value;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn temp_dir(label: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "aigit-agent-claude-wake-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use std::fs;
 
     #[test]
     fn encode_and_parse_address_roundtrip_and_reject_incomplete() {
@@ -314,12 +289,12 @@ mod tests {
 
     #[test]
     fn verify_session_idle_matches_idle_and_rejects_busy_or_mismatch() {
-        let dir = temp_dir("verify");
+        let dir = TestTempDir::new("claude-wake-verify");
         // Unrelated non-json and corrupt json files must be skipped gracefully.
-        fs::write(dir.join("notes.txt"), "ignore me").unwrap();
-        fs::write(dir.join("broken.json"), "{not json").unwrap();
+        fs::write(dir.path().join("notes.txt"), "ignore me").unwrap();
+        fs::write(dir.path().join("broken.json"), "{not json").unwrap();
         fs::write(
-            dir.join("1001.json"),
+            dir.path().join("1001.json"),
             json!({
                 "sessionId": "sess-other",
                 "cwd": "/tmp/other",
@@ -331,7 +306,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.join("1002.json"),
+            dir.path().join("1002.json"),
             json!({
                 "sessionId": "sess-ok",
                 "cwd": "/tmp/work",
@@ -343,7 +318,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.join("1003.json"),
+            dir.path().join("1003.json"),
             json!({
                 "sessionId": "sess-busy",
                 "cwd": "/tmp/work",
@@ -355,7 +330,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.join("1004.json"),
+            dir.path().join("1004.json"),
             json!({
                 "messagingSocketPath": "/tmp/no-sess.sock",
                 "status": "idle"
@@ -364,7 +339,7 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            dir.join("1005.json"),
+            dir.path().join("1005.json"),
             json!({
                 "sessionId": "sess-no-status",
                 "messagingSocketPath": "/tmp/no-status.sock"
@@ -373,29 +348,27 @@ mod tests {
         )
         .unwrap();
 
-        assert!(verify_session_idle(&dir, "/tmp/ok.sock", "sess-ok").is_ok());
+        assert!(verify_session_idle(dir.path(), "/tmp/ok.sock", "sess-ok").is_ok());
 
-        let err_mismatch = verify_session_idle(&dir, "/tmp/ok.sock", "sess-old").unwrap_err();
+        let err_mismatch = verify_session_idle(dir.path(), "/tmp/ok.sock", "sess-old").unwrap_err();
         assert!(err_mismatch.contains("会话号不符"), "{err_mismatch}");
 
-        let err_busy = verify_session_idle(&dir, "/tmp/busy.sock", "sess-busy").unwrap_err();
+        let err_busy = verify_session_idle(dir.path(), "/tmp/busy.sock", "sess-busy").unwrap_err();
         assert!(err_busy.contains("busy"), "{err_busy}");
 
-        assert!(verify_session_idle(&dir, "/tmp/no-sess.sock", "sess-x").is_err());
-        assert!(verify_session_idle(&dir, "/tmp/no-status.sock", "sess-no-status").is_err());
-        assert!(verify_session_idle(&dir, "/tmp/missing.sock", "sess-ok").is_err());
+        assert!(verify_session_idle(dir.path(), "/tmp/no-sess.sock", "sess-x").is_err());
+        assert!(verify_session_idle(dir.path(), "/tmp/no-status.sock", "sess-no-status").is_err());
+        assert!(verify_session_idle(dir.path(), "/tmp/missing.sock", "sess-ok").is_err());
 
-        let missing_dir = dir.join("does-not-exist");
+        let missing_dir = dir.path().join("does-not-exist");
         assert!(verify_session_idle(&missing_dir, "/tmp/ok.sock", "sess-ok").is_err());
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn verify_session_idle_prefers_newest_file_for_same_socket() {
-        let dir = temp_dir("newest");
+        let dir = TestTempDir::new("claude-wake-newest");
         fs::write(
-            dir.join("100.json"),
+            dir.path().join("100.json"),
             json!({
                 "sessionId": "sess-stale",
                 "messagingSocketPath": "/tmp/reused.sock",
@@ -406,7 +379,7 @@ mod tests {
         .unwrap();
         std::thread::sleep(Duration::from_millis(20));
         fs::write(
-            dir.join("200.json"),
+            dir.path().join("200.json"),
             json!({
                 "sessionId": "sess-fresh",
                 "messagingSocketPath": "/tmp/reused.sock",
@@ -416,10 +389,8 @@ mod tests {
         )
         .unwrap();
 
-        assert!(verify_session_idle(&dir, "/tmp/reused.sock", "sess-fresh").is_ok());
-        assert!(verify_session_idle(&dir, "/tmp/reused.sock", "sess-stale").is_err());
-
-        let _ = fs::remove_dir_all(&dir);
+        assert!(verify_session_idle(dir.path(), "/tmp/reused.sock", "sess-fresh").is_ok());
+        assert!(verify_session_idle(dir.path(), "/tmp/reused.sock", "sess-stale").is_err());
     }
 
     #[test]
@@ -440,20 +411,20 @@ mod tests {
 
     #[test]
     fn m14_verify_skips_oversized_and_caps_scanned_session_files() {
-        let dir = temp_dir("bounded-cap");
+        let dir = TestTempDir::new("claude-wake-bounded-cap");
         // Write an oversized 100 KiB file matching the socket (must be skipped).
         let huge = format!(
             "{{\"sessionId\":\"sess-huge\",\"messagingSocketPath\":\"/tmp/huge.sock\",\"status\":\"idle\",\"pad\":\"{}\"}}",
             "a".repeat(100 * 1024)
         );
-        fs::write(dir.join("999999.json"), huge).unwrap();
-        assert!(verify_session_idle(&dir, "/tmp/huge.sock", "sess-huge").is_err());
+        fs::write(dir.path().join("999999.json"), huge).unwrap();
+        assert!(verify_session_idle(dir.path(), "/tmp/huge.sock", "sess-huge").is_err());
 
         // Write MAX_SESSION_FILES + 20 files; the oldest one is outside the cap,
         // while a newest one is found cleanly.
         for i in 0..(MAX_SESSION_FILES + 20) {
             fs::write(
-                dir.join(format!("{i:05}.json")),
+                dir.path().join(format!("{i:05}.json")),
                 json!({
                     "sessionId": format!("sess-{i}"),
                     "messagingSocketPath": format!("/tmp/s-{i}.sock"),
@@ -466,12 +437,11 @@ mod tests {
         let newest_idx = MAX_SESSION_FILES + 19;
         assert!(
             verify_session_idle(
-                &dir,
+                dir.path(),
                 &format!("/tmp/s-{newest_idx}.sock"),
                 &format!("sess-{newest_idx}")
             )
             .is_ok()
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

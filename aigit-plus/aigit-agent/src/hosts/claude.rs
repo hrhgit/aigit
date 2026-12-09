@@ -6,10 +6,9 @@
 
 mod wake;
 
-use super::{Obj, exit_code, listed, object, opt_bool, opt_str};
+use super::{Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use crate::contract::{
-    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome,
-    WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, WakeCall,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -99,11 +98,11 @@ fn parse_payload(
         "SessionEnd" => (Moment::SessionEnd, None),
         _ => return Ok(None),
     };
-    let end = event_name == "SubagentStop";
-    let subagent = super::agent_field(obj, end, opt_str, |_| {})?;
     let turn_end = (moment == Moment::TurnEnd)
         .then(|| parse_turn_end(obj, event_name))
         .transpose()?;
+    let end = super::is_subagent_end(&moment, turn_end.as_ref());
+    let subagent = super::agent_field(obj, event_name == "SubagentStop", end)?;
     Ok(Some(HookEvent {
         host: host_name.into(),
         moment,
@@ -195,17 +194,13 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
             .get("stop_reason")
             .and_then(Value::as_str)
             .is_some_and(super::is_failed_stop_reason);
-    let outcome = if failed {
-        TurnOutcome::Failed
-    } else {
-        TurnOutcome::Normal
-    };
-    Ok(TurnEnd {
-        outcome,
+    Ok(super::build_turn_end(RawTurnEnd {
+        failed,
+        normal: true,
         background,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
-    })
+    }))
 }
 
 const SHELL: &str = "Bash PowerShell Monitor";

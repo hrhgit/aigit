@@ -2,10 +2,9 @@
 
 mod wake;
 
-use super::{Obj, any_bool, exit_code, listed, object};
+use super::{Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty};
 use crate::contract::{
-    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome,
-    WakeCall,
+    HookEvent, Host, HostCapabilities, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, WakeCall,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -113,36 +112,25 @@ fn parse_payload(
         "SubagentStop" | "Stop" | "Interrupt" => Moment::TurnEnd,
         _ => return Ok(None),
     };
-    let end = event_name == "SubagentStop";
-    let subagent = super::agent_field(obj, end, opt_trimmed, |_| {})?;
     let parsed_tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool)
         .then(|| parse_tool(&moment, obj))
         .transpose()?;
     let turn_end = (moment == Moment::TurnEnd)
         .then(|| parse_turn_end(obj, event_name))
         .transpose()?;
+    let end = super::is_subagent_end(&moment, turn_end.as_ref());
+    let subagent = super::agent_field(obj, event_name == "SubagentStop", end)?;
     Ok(Some(HookEvent {
         host: host_name.to_string(),
         moment,
         hook_name: event_name.into(),
-        session: opt_trimmed(obj, "session_id")?,
+        session: opt_str(obj, "session_id")?,
         subagent,
-        cwd: opt_trimmed(obj, "cwd")?.map(PathBuf::from),
+        cwd: opt_str(obj, "cwd")?.map(PathBuf::from),
         tool: parsed_tool,
         turn_end,
         raw: Value::Null,
     }))
-}
-
-/// A string field, trimmed; blank counts as missing.
-fn opt_trimmed(obj: &Obj, key: &str) -> Result<Option<String>, String> {
-    let s = super::opt(obj, key, "a string", Value::as_str)?;
-    Ok(s.and_then(text))
-}
-
-/// Trimmed text, when there is any.
-fn text(s: &str) -> Option<String> {
-    Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
@@ -183,7 +171,7 @@ fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
     };
     Ok(Tool {
         name,
-        id: opt_trimmed(obj, "tool_use_id")?,
+        id: opt_str(obj, "tool_use_id")?,
         writes,
         reads,
         looks,
@@ -246,11 +234,11 @@ fn look_paths(name: &str, input: Option<&Value>) -> Vec<PathBuf> {
 fn shell_command(input: Option<&Value>) -> Option<String> {
     let input = input?;
     if let Some(s) = input.as_str() {
-        return text(s);
+        return trim_non_empty(s);
     }
     let obj = input.as_object()?;
     let from_command = match obj.get("command") {
-        Some(Value::String(s)) => text(s),
+        Some(Value::String(s)) => trim_non_empty(s),
         Some(Value::Array(arr)) => {
             let parts: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
             let script = match parts[..] {
@@ -258,17 +246,21 @@ fn shell_command(input: Option<&Value>) -> Option<String> {
                     "bash" | "sh" | "zsh" | "/bin/bash" | "/bin/sh",
                     "-c" | "-lc",
                     script,
-                ] => text(script),
+                ] => trim_non_empty(script),
                 _ => None,
             };
             let whole = parts.len() == arr.len() && !parts.is_empty();
             whole
-                .then(|| script.or_else(|| text(&parts.join(" "))))
+                .then(|| script.or_else(|| trim_non_empty(&parts.join(" "))))
                 .flatten()
         }
         _ => None,
     };
-    from_command.or_else(|| obj.get("cmd").and_then(Value::as_str).and_then(text))
+    from_command.or_else(|| {
+        obj.get("cmd")
+            .and_then(Value::as_str)
+            .and_then(trim_non_empty)
+    })
 }
 
 fn apply_patch_paths(input: Option<&Value>) -> Option<Vec<PathBuf>> {
@@ -311,7 +303,7 @@ fn edit_tool_paths(name: &str, input: Option<&Value>) -> Vec<PathBuf> {
 
 /// Push a path once, trimmed; blank ones are left out.
 fn push_path(paths: &mut Vec<PathBuf>, raw: &str) {
-    if let Some(path) = text(raw).map(PathBuf::from)
+    if let Some(path) = trim_non_empty(raw).map(PathBuf::from)
         && !paths.contains(&path)
     {
         paths.push(path);
@@ -364,7 +356,10 @@ fn is_background_tool(moment: &Moment, input: Option<&Value>, response: Option<&
     let task = ["backgroundTaskId", "background_task_id"]
         .iter()
         .find_map(|key| resp.get(*key).and_then(Value::as_str));
-    if yes(resp, "background") || yes(resp, "running") || task.is_some_and(|s| text(s).is_some()) {
+    if yes(resp, "background")
+        || yes(resp, "running")
+        || task.is_some_and(|s| trim_non_empty(s).is_some())
+    {
         return true;
     }
     let present = |v: Option<&Value>| v.is_some_and(|v| !v.is_null());
@@ -409,19 +404,12 @@ fn parse_turn_end(obj: &Obj, event_name: &str) -> Result<TurnEnd, String> {
     } else {
         None
     };
-    // Codex's standard Stop payload has no activity inventory. A prior tool
-    // event can still provide background evidence to the core via Tool.
-    let outcome = if failed {
-        TurnOutcome::Failed
-    } else if event_name == "Stop" {
-        TurnOutcome::Normal
-    } else {
-        TurnOutcome::Unknown
-    };
-    Ok(TurnEnd {
-        outcome,
+    // Both Stop and SubagentStop are Normal when not failed (matching Claude).
+    Ok(super::build_turn_end(RawTurnEnd {
+        failed,
+        normal: matches!(event_name, "Stop" | "SubagentStop"),
         background,
         can_continue: matches!(event_name, "Stop" | "SubagentStop"),
         continued,
-    })
+    }))
 }

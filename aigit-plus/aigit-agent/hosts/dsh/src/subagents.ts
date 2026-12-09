@@ -17,12 +17,55 @@ export function enqueueLifecycle(state: SessionState, task: () => Promise<void>)
   return next
 }
 
-function boundedSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
-  if (!map.has(key) && map.size >= limit) {
-    const oldest = map.keys().next().value
-    if (oldest !== undefined) map.delete(oldest)
+function lruSet<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  limit: number,
+  canEvict: (id: string) => boolean,
+): void {
+  if (map.has(key)) {
+    map.delete(key)
+    map.set(key, value)
+    return
+  }
+  while (map.size >= limit) {
+    let victim: string | undefined
+    for (const candidate of map.keys()) {
+      if (canEvict(candidate)) {
+        victim = candidate
+        break
+      }
+    }
+    if (victim === undefined) break
+    map.delete(victim)
   }
   map.set(key, value)
+}
+
+function lruAdd(
+  set: Set<string>,
+  key: string,
+  limit: number,
+  canEvict: (id: string) => boolean,
+): void {
+  if (set.has(key)) {
+    set.delete(key)
+    set.add(key)
+    return
+  }
+  while (set.size >= limit) {
+    let victim: string | undefined
+    for (const candidate of set.values()) {
+      if (canEvict(candidate)) {
+        victim = candidate
+        break
+      }
+    }
+    if (victim === undefined) break
+    set.delete(victim)
+  }
+  set.add(key)
 }
 
 export interface SubagentTracker {
@@ -37,6 +80,17 @@ interface TrackerMaps {
   reportedLocalSubagentEnd: Set<string>
   subagentCwds: Map<string, string>
   subagentStates: Map<string, SessionState>
+  activeRuns: Map<string, number>
+}
+
+function isEndedSubagent(ctx: DshContext, maps: TrackerMaps, id: string): boolean {
+  if ((maps.activeRuns.get(id) ?? 0) > 0) return false
+  const agent = ctx.get?.('agents')?.get?.(id) as DshAgent | undefined
+  if (agent?.status === 'running') return false
+  if (maps.reportedLocalSubagentEnd.has(id)) return true
+  const st = maps.subagentStates.get(id)
+  if (st) return st.disposed || (agent?.status !== undefined && agent.status !== 'running')
+  return true
 }
 
 export function createSubagentTracker(
@@ -48,7 +102,9 @@ export function createSubagentTracker(
     reportedLocalSubagentEnd: new Set(),
     subagentCwds: new Map(),
     subagentStates: new Map(),
+    activeRuns: new Map(),
   }
+  const canEvict = (id: string) => isEndedSubagent(ctx, maps, id)
 
   function rememberSubagent(
     session: DshSession | undefined,
@@ -58,8 +114,8 @@ export function createSubagentTracker(
     if (session?.header?.origin !== 'subagent') return
     const id = subagentIdOf(session)
     if (id === undefined) return
-    boundedSet(maps.subagentStates, id, state, MAX_TRACKED_SUBAGENTS)
-    if (cwd !== undefined) boundedSet(maps.subagentCwds, id, cwd, MAX_TRACKED_SUBAGENTS)
+    lruSet(maps.subagentStates, id, state, MAX_TRACKED_SUBAGENTS, canEvict)
+    if (cwd !== undefined) lruSet(maps.subagentCwds, id, cwd, MAX_TRACKED_SUBAGENTS, canEvict)
   }
 
   function forgetSubagentState(session: DshSession | undefined): void {
@@ -72,11 +128,7 @@ export function createSubagentTracker(
     if (session?.header?.origin !== 'subagent') return false
     const id = subagentIdOf(session)
     if (id === undefined) return false
-    if (maps.reportedLocalSubagentEnd.size >= MAX_TRACKED_SUBAGENTS) {
-      const oldest = maps.reportedLocalSubagentEnd.values().next().value
-      if (oldest !== undefined) maps.reportedLocalSubagentEnd.delete(oldest)
-    }
-    maps.reportedLocalSubagentEnd.add(id)
+    lruAdd(maps.reportedLocalSubagentEnd, id, MAX_TRACKED_SUBAGENTS, canEvict)
     return true
   }
 
@@ -126,7 +178,12 @@ function handleSubagentStart(
     local: info.local === true,
     ...(childCwd !== undefined ? { cwd: childCwd } : {}),
   })
-  if (childCwd !== undefined) boundedSet(maps.subagentCwds, info.id, childCwd, MAX_TRACKED_SUBAGENTS)
+  maps.activeRuns.set(info.id, (maps.activeRuns.get(info.id) ?? 0) + 1)
+  if (childCwd !== undefined) {
+    lruSet(maps.subagentCwds, info.id, childCwd, MAX_TRACKED_SUBAGENTS, id =>
+      isEndedSubagent(ctx, maps, id),
+    )
+  }
   if (childAgent && childState) rememberSubagent(childAgent.session, childState, childCwd)
   maps.reportedLocalSubagentEnd.delete(info.id)
 }
@@ -145,6 +202,14 @@ async function handleSubagentEnd(
   if (typeof info.runId === 'string') state.subagents.delete(info.runId)
   const childId = nonEmptyString(info.id) ?? tracked?.id
   if (childId === undefined) return
+  if (tracked !== undefined) {
+    const nextRuns = (maps.activeRuns.get(childId) ?? 1) - 1
+    if (nextRuns <= 0) {
+      maps.activeRuns.delete(childId)
+    } else {
+      maps.activeRuns.set(childId, nextRuns)
+    }
+  }
   const isLocal = info.local === true || (info.local === undefined && tracked?.local === true)
   const cachedCwd = tracked?.cwd ?? maps.subagentCwds.get(childId)
   const childAgent = ctx.get?.('agents')?.get?.(childId) as DshAgent | undefined

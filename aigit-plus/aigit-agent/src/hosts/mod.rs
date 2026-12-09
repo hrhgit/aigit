@@ -6,8 +6,9 @@ pub mod claude;
 pub mod codex;
 pub mod dsh;
 mod lineage;
+mod util;
 
-use crate::contract::{Host, Moment, Reply, Subagent};
+use crate::contract::{Host, Moment, Reply, Subagent, TurnEnd, TurnOutcome};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -36,10 +37,59 @@ fn opt<'a, T>(
     }
 }
 
-/// A string field; empty counts as missing.
+/// Trimmed non-empty string (`None` when empty or whitespace-only).
+pub(super) fn trim_non_empty(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// A string field, trimmed; empty or whitespace-only counts as missing.
 fn opt_str(obj: &Obj, key: &str) -> Result<Option<String>, String> {
     let s = opt(obj, key, "a string", Value::as_str)?;
-    Ok(s.filter(|s| !s.is_empty()).map(str::to_string))
+    Ok(s.and_then(trim_non_empty))
+}
+
+/// Single empty-reply rule for all four hosts: whitespace-only `Context` or
+/// `Continue` becomes `Reply::Nothing` so no host emits empty JSON text.
+pub fn non_empty_reply(reply: &Reply) -> &Reply {
+    match reply {
+        Reply::Context { text } if text.trim().is_empty() => &Reply::Nothing,
+        Reply::Continue { reason } if reason.trim().is_empty() => &Reply::Nothing,
+        other => other,
+    }
+}
+
+/// Raw turn-end facts supplied by one host adapter.
+pub(super) struct RawTurnEnd {
+    pub failed: bool,
+    pub normal: bool,
+    pub background: Option<bool>,
+    pub can_continue: bool,
+    pub continued: bool,
+}
+
+/// Single turn-end rule for all four hosts.
+pub(super) fn build_turn_end(raw: RawTurnEnd) -> TurnEnd {
+    let outcome = if raw.failed {
+        TurnOutcome::Failed
+    } else if raw.normal {
+        TurnOutcome::Normal
+    } else {
+        TurnOutcome::Unknown
+    };
+    TurnEnd {
+        outcome,
+        background: raw.background,
+        can_continue: raw.can_continue,
+        continued: raw.continued,
+    }
+}
+
+/// Single subagent-end rule for all four hosts: a subagent's `TurnEnd` (whether
+/// normal, failed, or unknown) ends the subagent and hands over its todos unless
+/// the host reports active background work (`Some(true)`).
+pub(super) fn is_subagent_end(moment: &Moment, turn_end: Option<&TurnEnd>) -> bool {
+    *moment == Moment::TurnEnd && turn_end.is_none_or(|t| t.background != Some(true))
 }
 
 fn opt_bool(obj: &Obj, key: &str) -> Result<Option<bool>, String> {
@@ -116,28 +166,21 @@ pub fn resolve_hook_name<'a>(
 }
 
 /// The child agent behind a call, for hosts that name it `agent_id` (and
-/// `agent_type`) and end it with `SubagentStop`; `str` reads a string field.
-fn agent_field(
-    obj: &Obj,
-    end: bool,
-    str: fn(&Obj, &str) -> Result<Option<String>, String>,
-    lineage: impl FnOnce(&mut Subagent),
-) -> Result<Option<Subagent>, String> {
-    let Some(id) = str(obj, "agent_id")? else {
-        return match end {
+/// `agent_type`) and end it with `SubagentStop`.
+fn agent_field(obj: &Obj, require_id: bool, end: bool) -> Result<Option<Subagent>, String> {
+    let Some(id) = opt_str(obj, "agent_id")? else {
+        return match require_id {
             true => Err("SubagentStop requires agent_id".into()),
             false => Ok(None),
         };
     };
-    let mut actor = lineage::actor(id, str(obj, "agent_type")?, end);
-    lineage(&mut actor);
-    Ok(Some(actor))
+    Ok(Some(lineage::actor(id, opt_str(obj, "agent_type")?, end)))
 }
 
 /// Claude Code's and Codex's answer: context for the hook of the moment,
 /// or a request to go on at the end of a turn.
 fn hook_output(moment: &Moment, reply: &Reply, failure: bool) -> Option<Value> {
-    let text = match reply {
+    let text = match non_empty_reply(reply) {
         Reply::Nothing => return None,
         Reply::Continue { reason } => return Some(json!({"decision": "block", "reason": reason})),
         Reply::Context { text } => text,

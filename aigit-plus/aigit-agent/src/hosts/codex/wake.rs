@@ -261,30 +261,8 @@ fn run_codex_queue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hosts::util::TestTempDir;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(label: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "aigit-agent-codex-wake-unit-{label}-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn codex_home_from_transcript_parses_standard_nested_and_invalid_paths() {
@@ -392,7 +370,7 @@ mod tests {
 
     #[test]
     fn check_session_alive_distinguishes_missing_unlocked_and_exclusively_locked() {
-        let tmp = TempDir::new("lock");
+        let tmp = TestTempDir::new("codex-wake-lock");
         let locks_dir = tmp.0.join("thread-writer-locks");
         fs::create_dir_all(&locks_dir).unwrap();
 
@@ -423,7 +401,7 @@ mod tests {
 
     #[test]
     fn build_queue_args_adds_remote_only_when_control_socket_is_live() {
-        let tmp = TempDir::new("args");
+        let tmp = TestTempDir::new("codex-wake-args");
         assert_eq!(
             build_queue_args(&tmp.0, "thr-42", "hello"),
             vec!["queue", "--thread", "thr-42", "--message", "hello"]
@@ -474,7 +452,7 @@ mod tests {
 
     #[test]
     fn run_codex_queue_reports_missing_binary_and_timeout() {
-        let tmp = TempDir::new("run");
+        let tmp = TestTempDir::new("codex-wake-run");
         let missing = run_codex_queue(
             OsStr::new("definitely-no-such-codex-binary-xyz"),
             &tmp.0,

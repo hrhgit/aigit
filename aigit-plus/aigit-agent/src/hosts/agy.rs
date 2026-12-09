@@ -11,10 +11,9 @@ mod wake;
 use self::bg::{
     HOLD_SPEC, detect_background, determine_tool_ok, has_non_empty_error, parse_manage_task_update,
 };
-use super::{Obj, object, opt_bool, opt_str, opt_u64};
+use super::{Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64, trim_non_empty};
 use crate::contract::{
-    HookEvent, Host, HostCapabilities, Moment, Output, Reply, Tool, ToolHoldSpec, TurnEnd,
-    TurnOutcome, WakeCall, normalize_reply,
+    HookEvent, Host, HostCapabilities, Moment, Output, Reply, Tool, ToolHoldSpec, TurnEnd, WakeCall,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -58,7 +57,7 @@ impl Host for Agy {
     }
 
     fn body(&self, _event: &HookEvent, reply: &Reply) -> Option<Value> {
-        match reply {
+        match super::non_empty_reply(reply) {
             Reply::Nothing => None,
             Reply::Context { text } => Some(json!({
                 "injectSteps": [{"systemMessage": {"systemMessage": text}}]
@@ -68,7 +67,7 @@ impl Host for Agy {
     }
 
     fn render_hook(&self, event: Option<&HookEvent>, hook: Option<&str>, reply: &Reply) -> Output {
-        let reply = normalize_reply(reply);
+        let reply = super::non_empty_reply(reply);
         if let Some(ev) = event
             && self.can_reply(ev, reply)
             && let Some(body) = self.body(ev, reply)
@@ -116,14 +115,6 @@ fn parse_payload(
     }
     let session = opt_str(obj, "conversationId")?;
     let root_session = opt_str(obj, "rootConversationId")?;
-    let subagent = match (session.as_deref(), root_session) {
-        (Some(session_id), Some(root_id)) if session_id != root_id => {
-            let end = moment == Moment::TurnEnd
-                && obj.get("fullyIdle").and_then(Value::as_bool) == Some(true);
-            Some(super::lineage::actor(session_id.to_owned(), None, end))
-        }
-        _ => None,
-    };
     let cwd = parse_cwd(obj)?;
     let has_tool = matches!(moment, Moment::BeforeTool | Moment::AfterTool);
     let parsed_tool = has_tool
@@ -140,17 +131,25 @@ fn parse_payload(
     } else {
         moment
     };
+    let turn_end = (moment == Moment::TurnEnd)
+        .then(|| parse_turn_end(obj))
+        .transpose()?;
+    let subagent = match (session.as_deref(), root_session) {
+        (Some(session_id), Some(root_id)) if session_id != root_id => {
+            let end = super::is_subagent_end(&moment, turn_end.as_ref());
+            Some(super::lineage::actor(session_id.to_owned(), None, end))
+        }
+        _ => None,
+    };
     Ok(Some(HookEvent {
         host: host_name.into(),
-        moment: moment.clone(),
+        moment,
         hook_name: event_name.into(),
         session,
         subagent,
         cwd,
         tool: parsed_tool,
-        turn_end: (moment == Moment::TurnEnd)
-            .then(|| parse_turn_end(obj))
-            .transpose()?,
+        turn_end,
         raw: Value::Null,
     }))
 }
@@ -168,13 +167,11 @@ fn parse_cwd(obj: &Obj) -> Result<Option<PathBuf>, String> {
     let direct = opt_str(obj, "cwd")?.map(PathBuf::from);
     let from_workspaces = match obj.get("workspacePaths") {
         None | Some(Value::Null) => None,
-        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
-            let first = items
-                .iter()
-                .filter_map(Value::as_str)
-                .find(|s| !s.is_empty());
-            first.map(PathBuf::from)
-        }
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .find_map(trim_non_empty)
+            .map(PathBuf::from),
         Some(Value::Array(_)) => return Err("workspacePaths entries must be strings".into()),
         Some(_) => return Err("workspacePaths must be an array of strings".into()),
     };
@@ -198,11 +195,7 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         Some(_) => return Err("toolCall.args must be an object".into()),
     };
     let command = match name.as_str() {
-        "run_command" => match args.get("CommandLine").or_else(|| args.get("command")) {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => return Err("run_command CommandLine must be a string".into()),
-        },
+        "run_command" => opt_str(args, "CommandLine")?.or(opt_str(args, "command")?),
         _ => None,
     };
     let background = detect_background(&name, args, obj, after);
@@ -329,29 +322,19 @@ fn first_path_in_map(map: &Obj) -> Option<&str> {
     ["Path", "TargetFile", "file_path", "path"]
         .iter()
         .filter_map(|key| map.get(*key).and_then(Value::as_str))
+        .map(str::trim)
         .find(|s| !s.is_empty())
 }
 
 fn parse_turn_end(obj: &Obj) -> Result<TurnEnd, String> {
     let continued = opt_bool(obj, "continuationActive")?.unwrap_or(false);
-    let normal_reason = match obj.get("terminationReason") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(reason)) if reason.is_empty() => None,
-        Some(Value::String(reason)) => Some(reason == "NO_TOOL_CALL"),
-        Some(_) => return Err("terminationReason must be a string".into()),
-    };
+    let normal_reason = opt_str(obj, "terminationReason")?.map(|r| r == "NO_TOOL_CALL");
     let fully_idle = opt_bool(obj, "fullyIdle")?;
-    let outcome = if normal_reason == Some(false) || has_non_empty_error(obj) {
-        TurnOutcome::Failed
-    } else if normal_reason == Some(true) {
-        TurnOutcome::Normal
-    } else {
-        TurnOutcome::Unknown
-    };
-    Ok(TurnEnd {
-        outcome,
+    Ok(super::build_turn_end(RawTurnEnd {
+        failed: normal_reason == Some(false) || has_non_empty_error(obj),
+        normal: normal_reason == Some(true),
         background: fully_idle.map(|idle| !idle),
         can_continue: true,
         continued,
-    })
+    }))
 }

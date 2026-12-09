@@ -8,13 +8,13 @@
 //! send a `SendUserCascadeMessage` POST with the CSRF token the user passed
 //! via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
 
+use crate::hosts::util::{LocalTcpError, scan_dir_sorted, send_local_tcp};
 use crate::platform;
 use serde_json::{Value, json};
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::net::TcpStream;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime};
 
 const MAX_LOGS: usize = 50;
 /// Maximum head bytes scanned for the HTTP port (logged near startup, M-14).
@@ -24,7 +24,6 @@ const MAX_TAIL_BYTES: u64 = 1024 * 1024;
 /// Total byte budget across all log files scanned in one wake lookup (M-14).
 const MAX_TOTAL_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const NO_TOKEN_WHY: &str = "没有叫醒口令：启动 agy 时没带 aigit agent wake-token";
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ERROR_BODY: usize = 512;
 const PORT_MARKER: &str = "Language server listening on random port at ";
 const ENDPOINT: &str = "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage";
@@ -126,29 +125,14 @@ fn find_port_in_dir_filtered(log_dir: &Path, session: &str, cli_only: bool) -> R
     if session.is_empty() {
         return Err("缺少会话号".into());
     }
-    let entries = fs::read_dir(log_dir)
-        .map_err(|e| format!("读不了 agy 日志目录 {}：{e}", log_dir.display()))?;
-    let mut logs: Vec<(SystemTime, String, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".log") || (cli_only && !name.starts_with("cli-")) {
-            continue;
-        }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        logs.push((modified, name, entry.path()));
-    }
     // Newest modification time first; tie-break by filename (`cli-YYYYMMDD_HHMMSS.log`).
-    logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    logs.truncate(MAX_LOGS);
+    let logs = scan_dir_sorted(log_dir, true, Some(MAX_LOGS), |name, _| {
+        name.ends_with(".log") && (!cli_only || name.starts_with("cli-"))
+    })
+    .map_err(|e| format!("读不了 agy 日志目录 {}：{e}", log_dir.display()))?;
 
     let mut remaining_budget = MAX_TOTAL_SCAN_BYTES;
-    for (_, _, path) in logs {
+    for path in logs {
         if remaining_budget == 0 {
             break;
         }
@@ -219,12 +203,6 @@ fn scan_log_bounded(path: &Path, session: &str, budget: &mut u64) -> Option<u16>
 }
 
 fn post_message(port: u16, session: &str, token: &str, text: &str) -> Result<(), String> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, IO_TIMEOUT)
-        .map_err(|e| format!("连不上本机 agy 端口 {port}：{e}"))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-
     let body = json!({
         "cascadeId": session,
         "items": [{"text": text}],
@@ -243,10 +221,10 @@ fn post_message(port: u16, session: &str, token: &str, text: &str) -> Result<(),
          {body}",
         body.len()
     );
-    stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("往 agy 发消息失败：{e}"))?;
+    let stream = send_local_tcp(port, request.as_bytes()).map_err(|e| match e {
+        LocalTcpError::Connect(err) => format!("连不上本机 agy 端口 {port}：{err}"),
+        LocalTcpError::Write(err) => format!("往 agy 发消息失败：{err}"),
+    })?;
 
     read_status(stream)
 }
@@ -307,19 +285,10 @@ fn read_error_body(reader: &mut BufReader<TcpStream>, content_length: Option<usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn temp_dir(label: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "aigit-agent-agy-wake-{label}-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::hosts::util::TestTempDir;
+    use std::fs;
+    use std::io::Write;
+    use std::time::Duration;
 
     #[test]
     fn parse_http_port_ignores_https_and_picks_http() {
@@ -334,10 +303,10 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
 
     #[test]
     fn find_port_picks_newest_log_with_session_and_skips_unrelated() {
-        let dir = temp_dir("newest");
-        let old = dir.join("cli-20261207_100000.log");
-        let newer_match = dir.join("cli-20261207_110000.log");
-        let newest_other = dir.join("cli-20261207_120000.log");
+        let dir = TestTempDir::new("agy-wake-newest");
+        let old = dir.path().join("cli-20261207_100000.log");
+        let newer_match = dir.path().join("cli-20261207_110000.log");
+        let newest_other = dir.path().join("cli-20261207_120000.log");
 
         fs::write(
             &old,
@@ -360,29 +329,26 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
         )
         .unwrap();
 
-        assert_eq!(find_port_in_dir(&dir, "sess-abc").unwrap(), 40002);
-        assert_eq!(find_port_in_dir(&dir, "sess-other").unwrap(), 40003);
-        assert!(find_port_in_dir(&dir, "sess-missing").is_err());
-
-        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(find_port_in_dir(dir.path(), "sess-abc").unwrap(), 40002);
+        assert_eq!(find_port_in_dir(dir.path(), "sess-other").unwrap(), 40003);
+        assert!(find_port_in_dir(dir.path(), "sess-missing").is_err());
     }
 
     #[test]
     fn find_port_skips_https_only_log_and_non_cli_files() {
-        let dir = temp_dir("https-skip");
+        let dir = TestTempDir::new("agy-wake-https-skip");
         fs::write(
-            dir.join("other.log"),
+            dir.path().join("other.log"),
             "server.go:1427] Language server listening on random port at 41000 for HTTP\nsess-1\n",
         )
         .unwrap();
         fs::write(
-            dir.join("cli-20261207_100000.log"),
+            dir.path().join("cli-20261207_100000.log"),
             "server.go:1420] Language server listening on random port at 42000 for HTTPS (gRPC)\nsess-1\n",
         )
         .unwrap();
 
-        assert!(find_port_in_dir(&dir, "sess-1").is_err());
-        let _ = fs::remove_dir_all(&dir);
+        assert!(find_port_in_dir(dir.path(), "sess-1").is_err());
     }
 
     #[test]
@@ -408,8 +374,8 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
 
     #[test]
     fn m14_bounded_scan_finds_session_at_tail_of_large_log_and_respects_budget() {
-        let dir = temp_dir("bounded-large");
-        let log = dir.join("cli-20261207_130000.log");
+        let dir = TestTempDir::new("agy-wake-bounded-large");
+        let log = dir.path().join("cli-20261207_130000.log");
         let mut f = File::create(&log).unwrap();
         writeln!(
             f,
@@ -424,7 +390,7 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
         writeln!(f, "\ncascadeId: sess-at-tail").unwrap();
         drop(f);
 
-        assert_eq!(find_port_in_dir(&dir, "sess-at-tail").unwrap(), 45678);
+        assert_eq!(find_port_in_dir(dir.path(), "sess-at-tail").unwrap(), 45678);
         // Miss must consume at most MAX_HEAD_BYTES + MAX_TAIL_BYTES, not the entire 3+ MiB.
         let mut budget = MAX_TOTAL_SCAN_BYTES;
         assert_eq!(scan_log_bounded(&log, "sess-missing", &mut budget), None);
@@ -433,6 +399,5 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
             consumed <= MAX_HEAD_BYTES + MAX_TAIL_BYTES,
             "consumed {consumed} bytes"
         );
-        let _ = fs::remove_dir_all(&dir);
     }
 }

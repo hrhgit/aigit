@@ -6,9 +6,9 @@
 - `session/disposed` → `aigit-agent hook dsh session-end`
 - `agent/pre-step`（`step == 1`）→ `aigit-agent hook dsh turn-start`
 - `agent/pre-step`（`step > 1`）→ `aigit-agent hook dsh before-model`
-- `tools/pre-execute` → `aigit-agent hook dsh before-tool`（先等下游中间件决策，被 `deny`/`block` 时跳过；进程内过滤普通工具，仅后台工具、`subagent`/`subagent_*`、前台占位工具 `bash`/`pwsh`/`terminal_send`/`run_code`/`apply_patch` 或测试覆盖环境变量时起子进程；与 `tools/post-execute`、`agent/pre-step` 及 `session/disposed` 按会话串行）
+- `tools/pre-execute` → `aigit-agent hook dsh before-tool`（先等下游中间件决策，被 `deny`/`block` 时跳过；进程内过滤与 `aigit-agent hosts --emit-matchers` 一致，仅 `run_in_background: true`、前台占位工具 `bash`/`pwsh`/`terminal_send`/`run_code`/`apply_patch` 或测试覆盖环境变量时起子进程；与 `tools/post-execute`、`agent/pre-step` 及 `session/disposed` 按会话串行）
 - `tools/post-execute` → `aigit-agent hook dsh after-tool`
-- `agent/turn-stopping` / 异常结束或补报的 `turn/end` / 外部或未去重的 `subagent/end` → `aigit-agent hook dsh turn-end`（事后补报不会返回续行）
+- `agent/turn-stopping` / 未经前者上报的 `turn/end` / 外部或未去重的 `subagent/end` → `aigit-agent hook dsh turn-end`（事后补报不会返回续行；停止原因由 `aigit-agent` 侧统一判断）
 
 此外，桥接会在本机 `127.0.0.1` 随机端口开一个带随机口令的叫醒入口，供 `aigit-agent` 在会话闲着时主动开新一轮（装上本包即可，无需额外配置；`headless` 一轮结束即退出，仅常驻会话可用）。
 
@@ -70,7 +70,7 @@ dsh plugin --profile web remove aigit-dsh
 
 ## 开发、构建与测试
 
-修改 `src/*.ts` 后，用 TypeScript 编译生成 `lib/`（需要 `tsc` 与 `@types/node`，运行时仍零第三方依赖）并跑桥接单测：
+`lib/` 由 `src/*.ts` 经 `tsc` 编译生成，供 Cordis 直接加载 JS 而入库（属于 `AGENTS.md` 中的“生成的文件”，不计入手写源码大小上限）。修改 `src/*.ts` 后必须重新编译同步 `lib/`（`cargo test` 中的一致性测试在机器有 `tsc` 时会核对两者一致）并跑桥接单测：
 
 ```sh
 npm run build

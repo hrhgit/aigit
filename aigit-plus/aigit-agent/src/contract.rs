@@ -297,11 +297,7 @@ impl HostCapabilities {
 
 /// Normalize a reply by turning whitespace-only `Context`/`Continue` into `Nothing`.
 pub fn normalize_reply(reply: &Reply) -> &Reply {
-    match reply {
-        Reply::Context { text } if text.trim().is_empty() => &Reply::Nothing,
-        Reply::Continue { reason } if reason.trim().is_empty() => &Reply::Nothing,
-        other => other,
-    }
+    crate::hosts::non_empty_reply(reply)
 }
 
 /// One host's adapter.

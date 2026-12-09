@@ -7,14 +7,13 @@
 //! idle.
 
 use crate::contract::HookEvent;
+use crate::hosts::util::{LocalTcpError, send_local_tcp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::time::Duration;
+use std::io::{BufRead, BufReader, Read};
+use std::net::TcpStream;
 
 const NO_ADDRESS_WHY: &str = "没有 dsh 叫醒入口：dsh 桥接没开入口或者版本太旧";
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,12 +70,6 @@ pub(super) fn wake(session: &str, address: Option<&str>, text: &str) -> Result<(
 }
 
 fn send_request(addr: &WakeAddress, session: &str, text: &str) -> Result<(), String> {
-    let socket = SocketAddr::from(([127, 0, 0, 1], addr.port));
-    let mut stream = TcpStream::connect_timeout(&socket, IO_TIMEOUT)
-        .map_err(|e| format!("连不上本机 dsh 叫醒入口（端口 {}）：{e}", addr.port))?;
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-
     let mut line = json!({
         "token": addr.token,
         "session": session,
@@ -84,10 +77,12 @@ fn send_request(addr: &WakeAddress, session: &str, text: &str) -> Result<(), Str
     })
     .to_string();
     line.push('\n');
-    stream
-        .write_all(line.as_bytes())
-        .and_then(|()| stream.flush())
-        .map_err(|e| format!("往 dsh 叫醒入口发请求失败：{e}"))?;
+    let stream = send_local_tcp(addr.port, line.as_bytes()).map_err(|e| match e {
+        LocalTcpError::Connect(err) => {
+            format!("连不上本机 dsh 叫醒入口（端口 {}）：{err}", addr.port)
+        }
+        LocalTcpError::Write(err) => format!("往 dsh 叫醒入口发请求失败：{err}"),
+    })?;
 
     read_response(stream)
 }
