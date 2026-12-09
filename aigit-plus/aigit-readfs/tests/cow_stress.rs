@@ -126,14 +126,14 @@ if [ "$n" -le 2 ]; then
     rm -rf "$pdir"
     tmp=$(mktemp)
     cat > "$tmp"
-    AIGIT_READFS_TEST_PAUSE="lower_build_before_rename:$pdir" sh -c "exec $1" < "$tmp" &
+    AIGIT_READFS_TEST_PAUSE="lower_build_before_rename:$pdir" setsid sh -c "exec $1" < "$tmp" &
     pid=$!
     i=0
     while [ ! -f "$pdir/reached" ] && [ "$i" -lt 400 ]; do
         sleep 0.01
         i=$((i + 1))
     done
-    kill -9 "$pid" 2>/dev/null || true
+    kill -9 -"$pid" 2>/dev/null || kill -9 "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     rm -f "$tmp"
     printf '%s\n' "$n" > '{done_counter}'
@@ -197,10 +197,12 @@ fn stop_target_round(
         }
         _ => {
             send_sig(pid, "-9");
-            if let Some(mut g) = guard_slot.take()
-                && let Some(mut c) = g.child.take()
-            {
-                let _ = c.wait();
+            if let Some(mut g) = guard_slot.take() {
+                if let Some(mut c) = g.child.take() {
+                    let _ = c.wait();
+                }
+                // 故意留着断连挂载点测后续 `clean_mountpoint` 或直接重挂自愈（外层已有 `MountCleanup` 兜底）。
+                g.disarm_mount_cleanup();
             }
             wait_until("dead after kill", Duration::from_secs(5), || {
                 std::fs::read_dir(&target.path).is_err()
@@ -339,6 +341,7 @@ fn kill_follow_mid_swap_recovers_cleanly_without_leaks() {
     aigit(&lab, &w2.path, &["publish"]);
 
     let done_counter = install_kill_follow_wrapper(&lab, &w2.path);
+    let mut saw_orphan_tmp = false;
     for i in 1..=3 {
         lab.write("w1/dir0/shared_0.txt", &format!("after-kill-{i}\n"));
         aigit(&lab, &w1, &["land"]);
@@ -349,7 +352,17 @@ fn kill_follow_mid_swap_recovers_cleanly_without_leaks() {
                 .unwrap_or(0)
                 >= i
         });
+        if i <= 2
+            && std::fs::read_dir(&w2.store)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        {
+            saw_orphan_tmp = true;
+        }
     }
+    assert!(saw_orphan_tmp, "强杀建下层应留下孤儿 .tmp-* 目录");
     let main3 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
     assert!(lab.path("pause-follow-1/reached").is_file());
     assert!(lab.path("pause-follow-2/reached").is_file());
@@ -380,12 +393,20 @@ fn kill_follow_mid_swap_recovers_cleanly_without_leaks() {
         [".git", "w2_keep.txt"]
     );
 
-    let prune_res = run_prune(
+    // 孤儿 `.tmp-*` 可能已由第 3 轮成功 `cow follow` 顺带自动清理（C7 #2），或由本次手动 `prune` 清理；
+    // 无论哪条路径清掉，最终都不能有 `.tmp-*`/`.trash-*` 残留，且只剩 `main5`。
+    run_prune(
         &lab,
         &repo,
         &["--store", w2.store.to_str().unwrap(), "--expire", "0"],
     );
-    assert!(!prune_res["pruned_tmp"].as_array().unwrap().is_empty());
+    assert!(
+        !std::fs::read_dir(&w2.store).unwrap().flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".tmp-") || n.starts_with(".trash-")
+        }),
+        "清理后不应残留孤儿 .tmp-* 或 .trash-*"
+    );
     assert_eq!(store_commit_dirs(&w2.store), vec![main5]);
 
     cow_unmount(&lab, &w2.layer);

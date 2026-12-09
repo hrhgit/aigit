@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_EXPIRE_SECS: u64 = 7 * 24 * 3600;
 /// 永不按时间删除提交下层的哨兵时长（对应 `never`，仍清理孤儿 `.tmp-*`/`.trash-*`）。
 pub const EXPIRE_NEVER: Duration = Duration::MAX;
-/// `cow follow` 顺带清理的默认触发阈值：已过宽限期的下层数超过此值才触发（`aigit-readfs.autoPrune`，0 关闭）。
+/// `cow follow` 顺带清理的默认触发阈值：存在孤儿目录或已过宽限期的下层数超过此值才触发（`aigit-readfs.autoPrune`，0 关闭）。
 pub const AUTO_PRUNE_THRESHOLD_DEFAULT: usize = 32;
 /// 自动清理基础冷却时长（5 分钟）和删 0 份退避上限（6 小时）。
 const BASE_COOLDOWN_SECS: u64 = 300;

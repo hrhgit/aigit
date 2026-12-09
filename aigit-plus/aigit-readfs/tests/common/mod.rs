@@ -366,6 +366,11 @@ pub struct DaemonGuard {
 
 #[cfg(target_os = "linux")]
 impl DaemonGuard {
+    /// 仅解除 `Drop` 时的挂载点清理（供测试故意留下断连挂载点验证自动清理；调用方须另用 `MountCleanup` 兜底）。
+    pub fn disarm_mount_cleanup(&mut self) {
+        self.mp.clear();
+    }
+
     /// 读取守护退出前的第二行 JSON（如 `cow unmount` 或 `SIGTERM` 后的退出汇报）。
     pub fn read_exit_json(&mut self) -> Value {
         use std::io::BufRead;
@@ -401,9 +406,9 @@ impl Drop for DaemonGuard {
                 let _ = c.wait();
             }
         }
-        if mounted(&self.mp) {
+        if !self.mp.as_os_str().is_empty() && mounted(&self.mp) {
             let _ = aigit_readfs::clean_mountpoint(&self.mp);
-            if mounted(&self.mp) {
+            if !self.mp.as_os_str().is_empty() && mounted(&self.mp) {
                 let _ = Command::new("fusermount3")
                     .args(["-u", "-z", "--"])
                     .arg(&self.mp)

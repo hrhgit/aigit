@@ -285,7 +285,7 @@ impl Mount {
         let layers = Arc::new(Layers::cow(&lower, &layer)?);
         let recorder = Arc::new(Recorder::default());
         let candidates = cow::control_candidates(&layer, &layer_id)?;
-        let mount_id = identity::new_mount_identity(&layer, lock.file(), &layer_id)?;
+        let mount_identity = identity::new_mount_identity(&layer, lock.file(), &layer_id)?;
         let session = imp::mount(
             layers.clone(),
             &claimed.mountpoint,
@@ -293,7 +293,7 @@ impl Mount {
             Some(imp::ControlConfig {
                 candidates: &candidates,
                 layer_path: &layer,
-                identity: mount_id.clone(),
+                identity: mount_identity.clone(),
                 allow_stop,
             }),
         )?;
@@ -310,7 +310,7 @@ impl Mount {
             claimed.mountpoint.clone(),
             actual_control,
             lower,
-            &mount_id,
+            &mount_identity,
         );
         identity::write_live_record(&layer, &live)?;
         Ok(Self {
