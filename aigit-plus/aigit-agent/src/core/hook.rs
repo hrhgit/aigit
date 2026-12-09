@@ -7,7 +7,7 @@ use super::hold;
 use super::hook_before::{before_tool_hold, release_visitor_origin_hold, visitor_after_tool};
 use super::hook_land::maybe_land_after_tool;
 use super::look::Look;
-use super::outcome::{LAND_ENV, LAND_FAILED};
+use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
 use super::readlog;
@@ -20,7 +20,7 @@ use super::word::{CORE, agent_of};
 use super::words;
 use crate::contract::{HookEvent, Host, Moment, Reply, Tool};
 
-pub use super::hook_land::land_now;
+pub use super::hook_land::{land_now, may_land};
 
 /// One hook call in one work directory.
 pub struct Call<'a> {
@@ -91,13 +91,14 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     }
     let at = now();
     hold::expire_stale(&mut locked.state, at);
-    let late_after_end = match seen(&mut locked, &call.place, host, event, at) {
-        Ok(late) => late,
-        Err(e) => {
-            eprintln!("aigit-agent: {e}");
-            return Reply::Nothing;
-        }
-    };
+    if is_late_after_end(&locked.state, event) {
+        handle_late_after_end(&mut locked, &call.place, event, at);
+        return Reply::Nothing;
+    }
+    if let Err(e) = seen(&mut locked, &call.place, host, event, at) {
+        eprintln!("aigit-agent: {e}");
+        return Reply::Nothing;
+    }
     let session_id = locked
         .state
         .session
@@ -114,36 +115,70 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
             session_start(&call, &mut locked.state)
         }
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
-        Moment::TurnStart | Moment::BeforeModel => {
-            match due(&call, &mut locked, late_after_end, at) {
-                Ok(reply) => reply,
-                Err(e) => {
-                    eprintln!("aigit-agent: {e}");
-                    return Reply::Nothing;
-                }
+        Moment::TurnStart | Moment::BeforeModel => match due(&call, &mut locked, at) {
+            Ok(reply) => reply,
+            Err(e) => {
+                eprintln!("aigit-agent: {e}");
+                return Reply::Nothing;
             }
-        }
-        Moment::AfterTool => {
-            match after_tool(
-                &call,
-                &mut locked,
-                late_after_end,
-                at,
-                &resolved.main_warnings,
-            ) {
-                Ok(reply) => reply,
-                Err(e) => {
-                    eprintln!("aigit-agent: {e}");
-                    return Reply::Nothing;
-                }
+        },
+        Moment::AfterTool => match after_tool(&call, &mut locked, at, &resolved.main_warnings) {
+            Ok(reply) => reply,
+            Err(e) => {
+                eprintln!("aigit-agent: {e}");
+                return Reply::Nothing;
             }
-        }
-        Moment::TurnEnd => return turn::turn_end(&call, locked, late_after_end, at),
+        },
+        Moment::TurnEnd => return turn::turn_end(&call, locked, at),
     };
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
     reply
+}
+
+/// Whether `event` is a late arrival for an already-ended session. Handled once
+/// at hook entry (`decide` and `before_tool_hold`): releases only this actor's
+/// holds without landing, resurrecting `session.ended`, or mutating other state.
+pub(super) fn is_late_after_end(state: &DirState, event: &HookEvent) -> bool {
+    if state.session.ended.is_none() {
+        return false;
+    }
+    if event.subagent.is_some() {
+        return state.session.id.is_some();
+    }
+    let same_session = event.session.is_none() || event.session == state.session.id;
+    same_session
+        && matches!(
+            event.moment,
+            Moment::BeforeTool | Moment::BeforeModel | Moment::AfterTool | Moment::TurnEnd
+        )
+}
+
+/// Unified late-after-end handler: release only this actor's holds and persist.
+pub(super) fn handle_late_after_end(
+    locked: &mut Locked,
+    place: &Place,
+    event: &HookEvent,
+    at: u64,
+) {
+    let agent = agent_of(event);
+    hold::drain_agent_all(&mut locked.state, place, &agent, at);
+    if let Err(e) = locked.save(false) {
+        eprintln!("aigit-agent: {e}");
+    }
+}
+
+/// Record the HEAD observed by `agent` at an admitted hook (read directly from
+/// `.git` with zero subprocesses when `head` comes from `Place::head_fast`).
+pub(super) fn record_agent_head(state: &mut DirState, agent: &str, head: Option<&str>) {
+    let Some(h) = head.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    state
+        .session
+        .agent_heads
+        .insert(agent.to_string(), h.to_string());
 }
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions.
@@ -168,15 +203,15 @@ fn agent_env(host: &dyn Host, event: &HookEvent, session: Option<&str>) -> Optio
 }
 
 /// Note which session works here, whether it has ended, and who is above a
-/// subagent. Returns `true` when this hook is a late same-session event after
-/// `SessionEnd` so callers never acquire new holds or resurrect `ended` (S-02).
+/// subagent. Late events after `SessionEnd` have already been intercepted by
+/// [`is_late_after_end`] before reaching here.
 pub(super) fn seen(
     locked: &mut Locked,
     place: &Place,
     host: &dyn Host,
     event: &HookEvent,
     at: u64,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     let state = &mut locked.state;
     state.session.hook_seq = state.session.hook_seq.saturating_add(1);
     state.session.last_hook = at;
@@ -209,14 +244,15 @@ pub(super) fn seen(
             state.session.ended = None;
             state.clear_alarm("session_ended");
         }
-        return Ok(state.session.id.is_some() && state.session.ended.is_some());
+        return Ok(());
     }
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session.id {
             hold::drain_all(state, place, at);
             state.close_session();
+            state.landing.check_starts.clear();
         }
-        return Ok(false);
+        return Ok(());
     }
     if let Some(new_id) = &event.session
         && state.session.id.as_deref() != Some(new_id.as_str())
@@ -241,22 +277,12 @@ pub(super) fn seen(
         }
     }
     let state = &mut locked.state;
-    // M-15 / S-02: a racing late TurnEnd / tool hook for an already-ended same
-    // session must not resurrect `session.ended` or acquire new holds.
-    if state.session.ended.is_some()
-        && matches!(
-            event.moment,
-            Moment::BeforeTool | Moment::AfterTool | Moment::TurnEnd
-        )
-    {
-        return Ok(true);
-    }
     if let Some(to) = host.wake_address(event) {
         state.session.wake_to = Some(to);
     }
     state.session.ended = None;
     state.clear_alarm("session_ended");
-    Ok(false)
+    Ok(())
 }
 
 /// How the directory is now, and what is to be said brought up to date.
@@ -264,17 +290,25 @@ pub(super) fn seen(
 pub fn look_now(call: &Call, state: &mut DirState) -> Option<Look> {
     let look = Look::from(&call.aigit.status().ok()?);
     refresh(state, &call.place, &call.aigit, &look);
-    record::observe(state, &look, record::head_of(&call.place, &look));
+    let head = record::head_of(&call.place, &look);
+    record::observe(state, &look, head);
     Some(look)
 }
 
 /// Start of a session: only the reminder to commit (once a session). What
 /// is held is said by the usual rules once the agent is at work.
 fn session_start(call: &Call, state: &mut DirState) -> Reply {
+    let agent = agent_of(call.event);
     if call.event.subagent.is_some() {
+        record_agent_head(state, &agent, call.place.head_fast().as_deref());
         return Reply::Nothing;
     }
-    look_now(call, state);
+    if look_now(call, state).is_some() {
+        let h = state.repo.head.clone();
+        record_agent_head(state, &agent, h.as_deref());
+    } else {
+        record_agent_head(state, &agent, call.place.head_fast().as_deref());
+    }
     state.session.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
     if state.session.reminded.as_deref() == Some(session.as_str()) {
@@ -291,15 +325,16 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 }
 
 /// Start of a turn, or before a model call: promote/drain holds per host policy,
-/// advance `model_step`, and deliver due words without reading `.seen.json` on
-/// ordinary `BeforeModel` calls (M-24, S-08).
-fn due(call: &Call, locked: &mut Locked, late_after_end: bool, at: u64) -> Result<Reply, String> {
+/// record current HEAD directly from `.git` (so external commits between turns
+/// are never misattributed as agent commits), and deliver due words without
+/// reading `.seen.json` on ordinary `BeforeModel` calls (M-24, S-08).
+fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     let agent = agent_of(call.event);
     let config = std::cell::OnceCell::new();
     let get_config = || config.get_or_init(|| Config::load_for(&call.place));
     if call.event.moment == Moment::TurnStart {
         hold::on_turn_start(&mut locked.state, &call.place, &agent, at);
-    } else if !late_after_end {
+    } else {
         hold::on_before_model(
             &mut locked.state,
             &call.place,
@@ -308,20 +343,25 @@ fn due(call: &Call, locked: &mut Locked, late_after_end: bool, at: u64) -> Resul
             at,
             || get_config().background_hold,
         );
-    } else {
-        hold::drain_agent_all(&mut locked.state, &call.place, &agent, at);
-    }
-    if matches!(call.event.moment, Moment::TurnStart | Moment::BeforeModel) {
-        locked
-            .state
-            .landing
-            .bump_step(&agent, call.event.moment == Moment::BeforeModel);
     }
     if call.event.moment == Moment::TurnStart
         || (call.event.moment == Moment::BeforeModel && has_due_landing_failure(&locked.state))
     {
         locked.ensure_seen_loaded()?;
         look_now(call, &mut locked.state);
+        let h = locked
+            .state
+            .repo
+            .head
+            .clone()
+            .or_else(|| call.place.head_fast());
+        record_agent_head(&mut locked.state, &agent, h.as_deref());
+    } else {
+        let h = call.place.head_fast();
+        if let Some(h) = h.as_deref() {
+            locked.state.repo.head = Some(h.to_string());
+            record_agent_head(&mut locked.state, &agent, Some(h));
+        }
     }
     Ok(deliver::say(
         &mut locked.state,
@@ -334,9 +374,11 @@ fn due(call: &Call, locked: &mut Locked, late_after_end: bool, at: u64) -> Resul
 }
 
 fn has_due_landing_failure(state: &DirState) -> bool {
-    state.inbox.words.iter().any(|w| {
-        w.from == CORE && matches!(w.key.as_str(), LAND_FAILED | LAND_ENV) && !w.due.is_empty()
-    })
+    state
+        .inbox
+        .words
+        .iter()
+        .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key) && !w.due.is_empty())
 }
 
 /// How long words wait for their teller (`aigit-agent.confirmWait`,
@@ -365,39 +407,26 @@ fn needs_seen_for_refresh(state: &DirState, look: &Look) -> bool {
     caught_up_pending
         || !look.main_conflict.is_empty()
         || !look.peers.is_empty()
-        || !state.landing.requests.is_empty()
-        || look.queue.is_some()
+        || look.last_entry.is_some()
         || state.inbox.stirred.is_some()
 }
 
-fn need_seen_for_after_tool<'a>(
-    state: &DirState,
-    reads: &[String],
-    step: &record::Step,
-    config: impl FnOnce() -> &'a Config,
-) -> bool {
-    if !reads.is_empty()
+fn need_seen_for_after_tool(state: &DirState, reads: &[String], step: &record::Step) -> bool {
+    !reads.is_empty()
         || !step.files.is_empty()
         || state.inbox.stirred.is_some()
         || step
             .look
             .as_ref()
             .is_some_and(|l| needs_seen_for_refresh(state, l))
-    {
-        return true;
-    }
-    !state.landing.batch.is_empty()
-        && !step.touched
-        && state.landing.idle_steps.saturating_add(1) >= config().idle_steps
 }
 
 /// After a tool: update holds before any landing `enqueue` (M-02), record the
-/// version, lazily load `.seen.json` only when needed (M-24), evaluate signals,
-/// and deliver words.
+/// version, lazily load `.seen.json` only when needed (M-24), evaluate explicit
+/// landing boundaries, record HEAD for this agent, and deliver words.
 fn after_tool(
     call: &Call,
     locked: &mut Locked,
-    late_after_end: bool,
     at: u64,
     main_warnings: &[String],
 ) -> Result<Reply, String> {
@@ -405,6 +434,7 @@ fn after_tool(
         return Ok(Reply::Nothing);
     };
     let agent = agent_of(call.event);
+    let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
     let config = std::cell::OnceCell::new();
     let config = || config.get_or_init(|| Config::load_for(&call.place));
     hold::on_after_tool(
@@ -414,7 +444,6 @@ fn after_tool(
         call.event,
         tool,
         &agent,
-        late_after_end,
         at,
         || config().background_hold,
     );
@@ -426,40 +455,51 @@ fn after_tool(
         .filter_map(|p| call.place.relative(p))
         .collect();
     let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
-    if need_seen_for_after_tool(&locked.state, &reads, &step, config) {
+    if need_seen_for_after_tool(&locked.state, &reads, &step) {
         locked.ensure_seen_loaded()?;
     }
     note_looks(call, &mut locked.state, tool);
 
     let state = &mut locked.state;
+    let actor = state.actor_role(call.event, at);
     state.wrote(&agent, &step.files);
     let head = step
         .look
         .as_ref()
         .and_then(|look| record::head_of(&call.place, look));
-    let (mut look, fast_head) =
+    let (look, fast_head) =
         resolve_after_tool_look(call, state, &agent, &step, &reads, head.as_deref());
+    let cur_head = head
+        .as_deref()
+        .or_else(|| look.as_ref().and_then(|l| l.head.as_deref()))
+        .or(fast_head.as_deref());
     maybe_land_after_tool(
         call,
         state,
+        &actor,
         &agent,
         tool,
         &step,
-        head.as_deref(),
-        &mut look,
+        prev_agent_head.as_deref(),
+        cur_head,
+        &look,
         config,
     );
+    let observed_head = cur_head.map(str::to_string);
     if let Some(look) = &look {
         record::observe(
             state,
             look,
-            head.or_else(|| record::head_of(&call.place, look)),
+            observed_head
+                .clone()
+                .or_else(|| record::head_of(&call.place, look)),
         );
-    } else if state.repo.head.is_none()
-        && let Some(h) = &fast_head
-    {
+    } else if let Some(h) = &observed_head {
         state.repo.head = Some(h.clone());
     }
+    let final_head = state.repo.head.clone().or(observed_head);
+    record_agent_head(state, &agent, final_head.as_deref());
+
     let mut reply = deliver::say_read(
         state,
         call.host,
@@ -503,7 +543,7 @@ fn resolve_after_tool_look(
     head: Option<&str>,
 ) -> (Option<Look>, Option<String>) {
     let mut look = step.look.clone();
-    let fast_head = if head.is_some() || (reads.is_empty() && step.files.is_empty()) {
+    let fast_head = if head.is_some() {
         None
     } else {
         call.place.head_fast()
@@ -523,7 +563,6 @@ fn resolve_after_tool_look(
     if let Some(look) = &look {
         refresh(state, &call.place, &call.aigit, look);
         conflict::peers(state, &call.aigit, look, &step.files);
-        record::switch(state, look);
     }
     (look, fast_head)
 }

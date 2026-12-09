@@ -132,7 +132,8 @@ pub fn confirm_turn_background(
     drain_agent_foreground(state, place, agent, at);
 }
 
-/// Handle `AfterTool` hold transitions for `agent` (S-02, S-03, S-07, S-08, M-02, M-03, M-06).
+/// Handle `AfterTool` hold transitions for `agent` (S-03, S-07, S-08, M-02, M-03, M-06).
+/// Late events after `SessionEnd` are intercepted once at hook entry and never reach here.
 #[allow(clippy::too_many_arguments)]
 pub fn on_after_tool(
     state: &mut DirState,
@@ -141,7 +142,6 @@ pub fn on_after_tool(
     event: &HookEvent,
     tool: &Tool,
     agent: &str,
-    late_after_end: bool,
     at: u64,
     bg_secs: impl FnOnce() -> u64,
 ) {
@@ -154,25 +154,22 @@ pub fn on_after_tool(
         place,
         agent,
         host.background_task_update(event),
-        late_after_end,
         at,
         &mut get_bg_secs,
     );
 
     let fg_key = tool_key(agent, tool.id.as_deref());
     if tool.background && tool.ok != Some(false) {
-        if !late_after_end {
-            acquire_background(
-                state,
-                place,
-                agent,
-                BgSource::ConfirmedAfterTool {
-                    tool_id: tool.id.clone(),
-                },
-                at,
-                get_bg_secs(),
-            );
-        }
+        acquire_background(
+            state,
+            place,
+            agent,
+            BgSource::ConfirmedAfterTool {
+                tool_id: tool.id.clone(),
+            },
+            at,
+            get_bg_secs(),
+        );
         release_matching(state, place, at, |h| {
             h.agent == agent && h.key == fg_key && matches!(h.kind, HoldKind::ForegroundTool { .. })
         });
@@ -235,16 +232,12 @@ fn apply_task_update(
     place: &Place,
     agent: &str,
     update: BackgroundTaskUpdate,
-    late_after_end: bool,
     at: u64,
     get_bg_secs: &mut impl FnMut() -> u64,
 ) {
     match update {
         BackgroundTaskUpdate::None => {}
         BackgroundTaskUpdate::Running => {
-            if late_after_end {
-                return;
-            }
             let needs_refresh = state
                 .session
                 .holds

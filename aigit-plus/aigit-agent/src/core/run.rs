@@ -5,6 +5,40 @@ pub use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// Structured error returned by `aigit --json` or `aigit request` (or why
+/// `aigit` could not be invoked / parsed). Carries `code` directly so callers
+/// never parse `"code: message"` strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AigitError {
+    pub code: String,
+    pub message: String,
+}
+
+impl AigitError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub fn is_code(&self, code: &str) -> bool {
+        self.code == code
+    }
+}
+
+impl std::fmt::Display for AigitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.message.is_empty() {
+            f.write_str(&self.code)
+        } else if self.code.is_empty() {
+            f.write_str(&self.message)
+        } else {
+            write!(f, "{}: {}", self.code, self.message)
+        }
+    }
+}
+
 /// aigit commands run in one work directory.
 #[derive(Clone, Debug)]
 pub struct Aigit {
@@ -28,13 +62,13 @@ impl Aigit {
     }
 
     /// `aigit <args…>` in `self.dir`, answering in JSON. `Err` carries aigit's
-    /// error code and message (or why it could not run).
+    /// structured error `code` and `message` (or why it could not run).
     fn run(
         &self,
         args: &[&str],
         paths: &[PathBuf],
         input: Option<&Value>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, AigitError> {
         let mut cmd = aigit_plugin_kit::aigit::command(&self.dir);
         cmd.args(args);
         if let Some(agent) = &self.agent {
@@ -48,38 +82,36 @@ impl Aigit {
         }
         let body = input.map(Value::to_string);
         let out = aigit_plugin_kit::aigit::output(&mut cmd, body.as_deref().map(str::as_bytes))
-            .ok_or_else(|| "没能运行 aigit".to_string())?;
+            .ok_or_else(|| AigitError::new("spawn", "没能运行 aigit"))?;
         let text = String::from_utf8_lossy(&out.stdout);
         let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
             let err = String::from_utf8_lossy(&out.stderr);
-            format!("aigit 的输出不是 JSON：{}", err.trim())
+            AigitError::new("protocol", format!("aigit 的输出不是 JSON：{}", err.trim()))
         })?;
         if value["ok"] == Value::Bool(true) {
             return Ok(value);
         }
         let code = value["error"].as_str().unwrap_or("error");
-        Err(format!(
-            "{code}: {}",
-            value["message"].as_str().unwrap_or("")
-        ))
+        let message = value["message"].as_str().unwrap_or("");
+        Err(AigitError::new(code, message))
     }
 
     /// `aigit <args…> --json`.
-    pub fn json(&self, args: &[&str]) -> Result<Value, String> {
+    pub fn json(&self, args: &[&str]) -> Result<Value, AigitError> {
         self.run(args, &[], None)
     }
 
     /// `aigit request`: one kernel operation as JSON.
-    pub fn request(&self, req: &Value) -> Result<Value, String> {
+    pub fn request(&self, req: &Value) -> Result<Value, AigitError> {
         self.run(&["request"], &[], Some(req))
     }
 
     /// Record the directory's current version. `paths` empty: a full scan.
-    pub fn publish(&self, paths: &[PathBuf]) -> Result<Value, String> {
+    pub fn publish(&self, paths: &[PathBuf]) -> Result<Value, AigitError> {
         self.run(&["publish"], paths, None)
     }
 
-    pub fn status(&self) -> Result<Value, String> {
+    pub fn status(&self) -> Result<Value, AigitError> {
         self.json(&["status", "--no-plugins"])
     }
 

@@ -1,19 +1,20 @@
 //! Lock-releasing waits at `TurnEnd`: waiting for a requested landing to settle
 //! (`wait_for_landing`), waiting for external `tell` premises to be confirmed
-//! (`wait_confirmed`), and freshness / race checks after re-acquiring the lock.
+//! (`wait_confirmed`), and freshness checks after re-acquiring the lock.
 
 use super::hook::Call;
+use super::look::{LandingView, Look, QueueEntry};
 use super::outcome;
 use super::premise::Wait;
 use super::run::{MAIN_REF, git, now};
 use super::state::{self, DirState, Locked};
 use super::timing;
-use super::word::CORE;
 use crate::contract::Reply;
+use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
-/// Whether this `finish_turn` invocation is still the newest hook for the
+/// Whether this `finish_lead` invocation is still the newest hook for the
 /// same active session after releasing and re-acquiring the directory lock.
 pub(super) fn turn_is_fresh(
     state: &DirState,
@@ -25,37 +26,41 @@ pub(super) fn turn_is_fresh(
         && state.session.ended.is_none()
 }
 
-/// If `on-event` raced `Stop`'s wait and consumed a new `land_env` rejection
-/// first, emit the turn-end stderr notice anyway and withdraw the redundant
-/// mid-turn `LAND_ENV` note (L-08).
-pub(super) fn report_raced_land_env(
-    state: &mut DirState,
-    land_env_before: Option<&str>,
-    already_printed: bool,
-) -> bool {
-    if already_printed {
-        return false;
+/// Build a [`LandingView`] after `timing::wait` returns `waited`: reuses the
+/// returned entry without an extra `aigit status` subprocess when this turn
+/// is still fresh and the entry belongs to the current change (M-22); falls
+/// back to a live `aigit status` read if stale or timed out.
+fn view_after_wait(
+    call: &Call,
+    state: &DirState,
+    fresh: bool,
+    waited: Option<&Value>,
+) -> Option<LandingView> {
+    if fresh
+        && let Some(raw) = waited
+        && let Some(qe) = QueueEntry::from_value(raw)
+    {
+        let entry_change = raw["change"].as_str();
+        if entry_change.is_none() || entry_change == state.repo.change.as_deref() {
+            return Some(LandingView {
+                change: state.repo.change.clone(),
+                version: state.repo.version.clone(),
+                main: state.repo.main.clone(),
+                last_entry: Some(qe),
+                last_landed: None,
+            });
+        }
     }
-    let Some(alarm_text) = state.alarm_text("land_env") else {
-        return false;
-    };
-    if land_env_before == Some(alarm_text) {
-        return false;
-    }
-    let shown = state
-        .landing
-        .last_rejected
-        .as_ref()
-        .filter(|r| r.env_fault && !r.reason.is_empty())
-        .map_or(alarm_text, |r| r.reason.as_str());
-    eprintln!("aigit-agent: 落地因环境故障被退回（{shown}），已记入警报，先放行回合结束");
-    state.withdraw(CORE, outcome::LAND_ENV);
-    true
+    call.aigit
+        .status()
+        .ok()
+        .map(|v| Look::from(&v).landing_view())
 }
 
-/// Release the directory lock while waiting on landing `entry`; process the
-/// result using `from_turn_end = fresh` so a stale `Stop` never swallows
-/// `LAND_ENV` away from a newer session (S-12), and return `None` if superseded.
+/// Release the directory lock while waiting on landing `entry`; reconcile via
+/// `outcome::settle`, print an environment-fault notice on stderr at most once
+/// per entry id when still fresh (preserving `land-env:<entry>` for a newer
+/// session when stale, S-12), and return `None` if superseded.
 pub(super) fn wait_for_landing(
     call: &Call,
     mut locked: Locked,
@@ -64,7 +69,6 @@ pub(super) fn wait_for_landing(
     snap_seq: u64,
     limit: Duration,
 ) -> Option<Locked> {
-    let land_env_before = locked.state.alarm_text("land_env").map(str::to_string);
     let mut waited = None;
     locked = match locked.pause(&call.place.data(), || {
         waited = timing::wait(&call.aigit, entry, limit);
@@ -76,15 +80,22 @@ pub(super) fn wait_for_landing(
         }
     };
     let fresh = turn_is_fresh(&locked.state, snap_session, snap_seq);
-    let printed_env_fault =
-        timing::results_with_mode(&mut locked.state, &call.aigit, None, fresh, waited.as_ref());
+    if let Some(view) = view_after_wait(call, &locked.state, fresh, waited.as_ref()) {
+        let settled = outcome::settle(&mut locked.state, &call.place, &view);
+        if fresh
+            && let Some(env_fault) = settled.env_fault
+            && locked.state.landing.reported_env_entry != Some(env_fault.entry)
+        {
+            eprintln!(
+                "aigit-agent: 落地因环境故障被退回（{}），已记入警报，先放行回合结束",
+                env_fault.shown
+            );
+            locked.state.landing.reported_env_entry = Some(env_fault.entry);
+            outcome::withdraw_land_env_words(&mut locked.state);
+        }
+    }
     main_after_landing(call, &mut locked.state);
     if fresh {
-        report_raced_land_env(
-            &mut locked.state,
-            land_env_before.as_deref(),
-            printed_env_fault,
-        );
         return Some(locked);
     }
     if let Err(e) = locked.save(false) {
@@ -195,8 +206,6 @@ pub(super) fn wait_confirmed(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::state::RejectedLanding;
-    use crate::core::word::Word;
 
     #[test]
     fn turn_is_fresh_rejects_session_change_hook_seq_advance_and_session_end() {
@@ -216,41 +225,5 @@ mod tests {
         let mut ended = st.clone();
         ended.session.ended = Some(100);
         assert!(!turn_is_fresh(&ended, &Some("s1".into()), 7));
-    }
-
-    #[test]
-    fn report_raced_land_env_reports_once_and_withdraws_mid_turn_note() {
-        let mut st = DirState::fresh("/tmp/demo");
-        st.raise("land_env", "环境故障：missing".into());
-        st.landing.last_rejected = Some(RejectedLanding {
-            version: "v1".into(),
-            main: "m1".into(),
-            reason: "hook 无法启动：perm".into(),
-            env_fault: true,
-        });
-        st.put(
-            Word::new(
-                CORE,
-                outcome::LAND_ENV,
-                false,
-                vec!["f.txt".into()],
-                "note".into(),
-            ),
-            false,
-        );
-
-        assert!(!report_raced_land_env(&mut st, None, true));
-        assert!(!report_raced_land_env(
-            &mut st,
-            Some("环境故障：missing"),
-            false
-        ));
-        assert!(report_raced_land_env(&mut st, None, false));
-        assert!(
-            !st.inbox
-                .words
-                .iter()
-                .any(|w| w.from == CORE && w.key == outcome::LAND_ENV)
-        );
     }
 }

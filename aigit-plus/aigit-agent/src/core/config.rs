@@ -16,9 +16,6 @@ pub struct Config {
     /// How long the end of a turn waits for its landing
     /// (`aigit-agent.turnEndWait`, seconds, default 20).
     pub turn_end_wait: Duration,
-    /// Steps in a row without touching the files written since the last
-    /// landing before landing anyway (`aigit-agent.idleSteps`, default 10).
-    pub idle_steps: u32,
     /// How long something may wait to be said before it is an alarm
     /// (`aigit-agent.alarmAfter`, seconds, default 1800).
     pub alarm_after: u64,
@@ -46,7 +43,6 @@ impl Default for Config {
         Config {
             checks: Vec::new(),
             turn_end_wait: Duration::from_secs(20),
-            idle_steps: 10,
             alarm_after: 1800,
             wait: Wait {
                 confirm: 10,
@@ -125,10 +121,8 @@ impl Config {
                         c.turn_end_wait = Duration::from_secs_f64(secs.min(600.0));
                     }
                 }
-                "aigit-agent.idlesteps" => {
-                    let n = value.parse::<u32>().ok().filter(|&n| n > 0);
-                    c.idle_steps = n.unwrap_or(c.idle_steps);
-                }
+                // Retired config key (`aigit-agent.idleSteps`): ignored without error.
+                "aigit-agent.idlesteps" => {}
                 "aigit-agent.alarmafter" => c.alarm_after = secs.unwrap_or(c.alarm_after),
                 "aigit-agent.confirmwait" => {
                     c.wait.confirm = secs.map_or(c.wait.confirm, |n| n.min(600));
@@ -424,28 +418,31 @@ mod tests {
                 .unwrap()
                 .success()
         );
-        // Plain [aigit-agent] settings parse via fast path matching git config.
+        // Plain [aigit-agent] settings parse via fast path matching git config;
+        // retired `idleSteps` is tolerated without error.
         let cfg_path = tmp.0.join(".git/config");
         let base = fs::read_to_string(&cfg_path).unwrap();
         fs::write(
             &cfg_path,
-            format!("{base}\n[aigit-agent]\n\tidleSteps = 4\n\twake = false\n\tcheck = ./verify\n"),
+            format!(
+                "{base}\n[aigit-agent]\n\tidleSteps = 4\n\talarmAfter = 42\n\twake = false\n\tcheck = ./verify\n"
+            ),
         )
         .unwrap();
         let loaded = Config::try_load(&tmp.0).expect("plain config");
-        assert_eq!(loaded.idle_steps, 4);
+        assert_eq!(loaded.alarm_after, 42);
         assert!(!loaded.wake);
         assert_eq!(loaded.checks, vec!["./verify"]);
 
         // `[include]` falls back to `git config` and honors included keys.
         let extra = tmp.0.join("extra.gitconfig");
-        fs::write(&extra, "[aigit-agent]\n\tidleSteps = 7\n").unwrap();
+        fs::write(&extra, "[aigit-agent]\n\talarmAfter = 77\n").unwrap();
         fs::write(
             &cfg_path,
             format!("{base}\n[include]\n\tpath = {}\n", extra.display()),
         )
         .unwrap();
         let included = Config::try_load(&tmp.0).expect("included config");
-        assert_eq!(included.idle_steps, 7);
+        assert_eq!(included.alarm_after, 77);
     }
 }

@@ -1,25 +1,83 @@
-//! Unified landing-outcome state transitions shared by `timing`, `deliver`,
-//! `turn`, and `events` (`on-event`): reconciling finished queue entries
-//! (`landed`, `noop`, `rejected`, `canceled`), classifying actionable code
-//! rejections vs environment / hook-infrastructure faults, and managing
-//! `land-failed` / `land-env` / `queue-alarm:*` words and alarms.
+//! Stateless landing-outcome reconciliation shared by hook refresh, turn-end
+//! wait, and `on-event`.
+//!
+//! Instead of mirroring kernel queue state in `DirState`, `settle(state, place, view)`
+//! derives the exact words and alarms that should exist from the kernel's
+//! [`LandingView`]: hanging entry-keyed `land-failed:<entry>` or `land-env:<entry>`
+//! words on active `land` rejections and withdrawing stale words/alarms when
+//! requests land, noop, cancel, get superseded, or the change switches/closes.
 
-use super::run::now;
-use super::state::{DirState, RejectedLanding, Request};
+use super::look::{LandingView, QueueEntry};
+use super::place::Place;
+use super::state::DirState;
 use super::word::{CORE, Word};
 use super::words;
+use aigit_plugin_kit::git as kit_git;
 use serde_json::Value;
+use std::path::Path;
 
-/// The key of the todo on a landing that did not land.
-pub const LAND_FAILED: &str = "land-failed";
-/// The key of the non-blocking note on a landing that failed from an
-/// environment or hook-infrastructure fault.
-pub const LAND_ENV: &str = "land-env";
-/// Prefix of keys for queue-alarm todos (`queue-alarm:<entry>`).
+/// Key prefix for actionable landing failure todos (`land-failed:<entry>`).
+pub const LAND_FAILED_PREFIX: &str = "land-failed:";
+/// Key prefix for non-blocking environment/hook-infra fault notes (`land-env:<entry>`).
+pub const LAND_ENV_PREFIX: &str = "land-env:";
+/// Legacy exact keys (kept for clean withdrawal of pre-entry-keyed state files).
+const LAND_FAILED_LEGACY: &str = "land-failed";
+const LAND_ENV_LEGACY: &str = "land-env";
+/// Prefix of keys for queue-alarm notes (`queue-alarm:<entry>`).
 pub const QUEUE_ALARM_PREFIX: &str = "queue-alarm:";
+
+pub fn land_failed_key(entry: i64) -> String {
+    format!("{LAND_FAILED_PREFIX}{entry}")
+}
+
+pub fn land_env_key(entry: i64) -> String {
+    format!("{LAND_ENV_PREFIX}{entry}")
+}
 
 pub fn queue_alarm_key(entry: i64) -> String {
     format!("{QUEUE_ALARM_PREFIX}{entry}")
+}
+
+pub fn is_land_failed_key(key: &str) -> bool {
+    key == LAND_FAILED_LEGACY || key.starts_with(LAND_FAILED_PREFIX)
+}
+
+pub fn is_land_env_key(key: &str) -> bool {
+    key == LAND_ENV_LEGACY || key.starts_with(LAND_ENV_PREFIX)
+}
+
+pub fn is_landing_failure_key(key: &str) -> bool {
+    is_land_failed_key(key) || is_land_env_key(key)
+}
+
+/// Environment fault observed by [`settle`] on the current change's latest entry,
+/// returned so turn-end wait can emit a single stderr notice per entry id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvFault {
+    pub entry: i64,
+    pub shown: String,
+}
+
+/// Result returned by [`settle`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Settled {
+    pub env_fault: Option<EnvFault>,
+}
+
+/// Remove every `land-failed*` and `land-env*` word held for this directory.
+pub fn withdraw_landing_words(state: &mut DirState) {
+    state
+        .inbox
+        .words
+        .retain(|w| !(w.from == CORE && is_landing_failure_key(&w.key)));
+}
+
+/// Remove every `land-env*` note (used after turn-end prints the stderr notice).
+pub fn withdraw_land_env_words(state: &mut DirState) {
+    state
+        .inbox
+        .words
+        .retain(|w| !(w.from == CORE && is_land_env_key(&w.key)));
 }
 
 /// Remove every queue-alarm word held for this directory.
@@ -30,268 +88,184 @@ pub fn withdraw_queue_alarms(state: &mut DirState) {
         .retain(|w| !(w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX)));
 }
 
-/// Whether a queue entry has reached a terminal state.
-pub fn entry_done(entry: &Value) -> bool {
-    matches!(
-        entry["state"].as_str(),
-        Some("landed" | "rejected" | "noop" | "canceled")
-    )
+/// Clear all landing-failure words and the `land_env` alarm.
+pub fn clear_landing_failures(state: &mut DirState) {
+    state.clear_alarm("land_env");
+    withdraw_landing_words(state);
 }
 
-/// Structured detail attached to a `rejected` or `canceled` queue entry/event.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct FailureDetail<'a> {
-    pub reason_code: &'a str,
-    pub why_text: &'a str,
-    pub main_commit: Option<&'a str>,
-    /// Specific files blamed by a `pre-land` hook (`detail.paths`); empty means
-    /// hang the failure word on all files in the landing request.
-    pub paths: &'a [String],
-    /// `detail.infra == true` emitted by the kernel for hook infrastructure faults.
-    pub infra: bool,
-}
-
-/// Terminal outcome of a single queue entry, unified across `aigit request`
-/// polling (`results_with_mode`), `aigit status` recovery (`reconcile_queue_from_look`),
-/// and `on-event` (`events.rs`).
-pub enum EntryOutcome<'a> {
-    Landed {
-        version: Option<&'a str>,
-    },
-    Noop {
-        version: Option<&'a str>,
-    },
-    Rejected {
-        version: Option<&'a str>,
-        detail: FailureDetail<'a>,
-    },
-    Canceled {
-        version: Option<&'a str>,
-        detail: FailureDetail<'a>,
-    },
-}
-
-/// Summary returned by [`apply_entry_outcome`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OutcomeApplied {
-    pub handled: bool,
-    pub env_fault: bool,
-}
-
-/// Apply one terminal queue outcome to `state`.
+/// Reconcile landing failure words, `land_env` alarm, and `queue-alarm:*` notes
+/// solely from the kernel's current [`LandingView`].
 ///
-/// Shared by `events.rs`, `results_with_mode`, and `reconcile_queue_from_look`
-/// so `handled_entry`, `requests`, `batch` recovery, `landed_version`, alarms,
-/// and `land-failed` / `land-env` / `queue-alarm:*` words always transition in
-/// lockstep.
-pub fn apply_entry_outcome(
-    state: &mut DirState,
-    entry: Option<i64>,
-    outcome: EntryOutcome<'_>,
-    fallback_files: impl FnOnce(&str) -> Vec<String>,
-    from_turn_end: bool,
-) -> OutcomeApplied {
-    let outcome_ver = match &outcome {
-        EntryOutcome::Landed { version }
-        | EntryOutcome::Noop { version }
-        | EntryOutcome::Rejected { version, .. }
-        | EntryOutcome::Canceled { version, .. } => version.filter(|s| !s.is_empty()),
-    };
-    let req_pos = entry
-        .and_then(|id| state.landing.requests.iter().position(|r| r.entry == id))
-        .or_else(|| {
-            if matches!(
-                outcome,
-                EntryOutcome::Landed { .. } | EntryOutcome::Noop { .. }
-            ) {
-                outcome_ver.and_then(|v| state.landing.requests.iter().position(|r| r.version == v))
-            } else {
-                None
-            }
-        });
+/// Idempotent: calling `settle` repeatedly with the same `view` produces the
+/// exact same state without re-delivering already-delivered entry-keyed words.
+pub fn settle(state: &mut DirState, place: &Place, view: &LandingView) -> Settled {
+    if view.main.is_some() {
+        state.repo.main = view.main.clone();
+    }
+    // Switch/close change BEFORE applying the new change's landing view so
+    // `close_change()` never wipes out the new change's rejection.
+    if view.change != state.repo.change {
+        if state.repo.change.is_some() {
+            state.close_change();
+        }
+        state.repo.change = view.change.clone();
+    }
+    let active_entry = view
+        .last_entry
+        .as_ref()
+        .filter(|e| e.kind == "land" && e.is_active())
+        .map(|e| e.entry);
+    withdraw_stale_queue_alarms(state, active_entry);
 
-    if let Some(id) = entry {
-        if req_pos.is_none() && id <= state.landing.handled_entry {
-            return OutcomeApplied::default();
-        }
-        state.landing.handled_entry = state.landing.handled_entry.max(id);
-        state.withdraw(CORE, &queue_alarm_key(id));
+    if view.change.is_none() {
+        clear_landing_failures(state);
+        return Settled::default();
     }
-
-    match outcome {
-        EntryOutcome::Landed { .. } => {
-            apply_settled_outcome(state, req_pos, entry, outcome_ver, true)
-        }
-        EntryOutcome::Noop { .. } => {
-            apply_settled_outcome(state, req_pos, entry, outcome_ver, false)
-        }
-        EntryOutcome::Rejected { detail, .. } => apply_failed_outcome(
-            state,
-            req_pos,
-            entry,
-            outcome_ver,
-            "rejected",
-            detail,
-            fallback_files,
-            from_turn_end,
-        ),
-        EntryOutcome::Canceled { detail, .. } => apply_failed_outcome(
-            state,
-            req_pos,
-            entry,
-            outcome_ver,
-            "canceled",
-            detail,
-            fallback_files,
-            from_turn_end,
-        ),
-    }
-}
-
-fn apply_settled_outcome(
-    state: &mut DirState,
-    req_pos: Option<usize>,
-    entry: Option<i64>,
-    outcome_ver: Option<&str>,
-    is_landed: bool,
-) -> OutcomeApplied {
-    let req = req_pos.map(|pos| state.landing.requests.remove(pos));
-    if let Some(r) = &req {
-        state.landing.handled_entry = state.landing.handled_entry.max(r.entry);
-        state.withdraw(CORE, &queue_alarm_key(r.entry));
-    }
-    let ver = outcome_ver
-        .map(str::to_string)
-        .or_else(|| req.as_ref().map(|r| r.version.clone()));
-    if is_landed {
-        let mut cleared_ids = Vec::new();
-        state.landing.requests.retain(|r| {
-            let stale =
-                entry.is_some_and(|id| r.entry <= id) || ver.as_deref() == Some(r.version.as_str());
-            if stale {
-                cleared_ids.push(r.entry);
-                false
-            } else {
-                true
-            }
-        });
-        for id in cleared_ids {
-            state.landing.handled_entry = state.landing.handled_entry.max(id);
-            state.withdraw(CORE, &queue_alarm_key(id));
-        }
-    }
-    if let Some(ver) = ver {
-        if state.repo.version.as_deref() == Some(ver.as_str()) {
-            state.landing.clear_batch();
-            state.landing.idle_steps = 0;
-        }
-        if state.landing.checked_version.as_deref() == Some(ver.as_str()) {
+    let current_already_landed = view
+        .version
+        .as_deref()
+        .is_some_and(|v| view.last_landed.as_ref().is_some_and(|ll| ll.version == v));
+    if current_already_landed {
+        if state.landing.checked_version.as_deref() == view.version.as_deref() {
             state.landing.checked_version = None;
         }
-        state.landing.landed_version = Some(ver);
+        clear_landing_failures(state);
+        return Settled::default();
     }
-    if let Some(head) = req
+
+    let Some(entry) = view.last_entry.as_ref() else {
+        clear_landing_failures(state);
+        return Settled::default();
+    };
+    if entry.kind != "land" {
+        clear_landing_failures(state);
+        return Settled::default();
+    }
+    if entry.state != "rejected" || entry.version.is_empty() {
+        if matches!(entry.state.as_str(), "landed" | "noop")
+            && state.landing.checked_version.as_deref() == Some(entry.version.as_str())
+        {
+            state.landing.checked_version = None;
+        }
+        clear_landing_failures(state);
+        return Settled::default();
+    }
+    if view
+        .last_landed
         .as_ref()
-        .and_then(|r| r.head.clone())
-        .or_else(|| state.repo.head.clone())
+        .is_some_and(|ll| ll.version == entry.version)
     {
-        state.landing.landed_head = Some(head);
+        clear_landing_failures(state);
+        return Settled::default();
     }
-    // Both `landed` and `noop` prove the work is already on main: clear any
-    // stale rejection todo/alarm from an earlier version (#112).
-    clear_landing_failures(state);
-    if is_landed && state.landing.requests.is_empty() {
-        withdraw_queue_alarms(state);
-    }
-    OutcomeApplied {
-        handled: true,
-        env_fault: false,
+
+    let shown = why_entry(entry);
+    if entry.is_infra() {
+        apply_env_fault(state, place, entry, shown)
+    } else {
+        apply_land_failed(state, place, entry, &shown);
+        Settled::default()
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_failed_outcome(
+fn apply_env_fault(
     state: &mut DirState,
-    req_pos: Option<usize>,
-    entry: Option<i64>,
-    outcome_ver: Option<&str>,
-    state_name: &str,
-    detail: FailureDetail<'_>,
-    fallback_files: impl FnOnce(&str) -> Vec<String>,
-    from_turn_end: bool,
-) -> OutcomeApplied {
-    let was_tracked = req_pos.is_some();
-    let req = take_or_recover_request(state, req_pos, entry, outcome_ver, fallback_files);
-    if state_name == "canceled"
-        && (matches!(detail.reason_code, "replaced" | "closed") || !was_tracked)
-    {
-        return OutcomeApplied {
-            handled: true,
-            env_fault: false,
-        };
-    }
-    restore_batch_on_failure(state, &req);
-    let env_fault = handle_terminal_failure(state, &req, state_name, detail, from_turn_end);
-    OutcomeApplied {
-        handled: true,
-        env_fault,
-    }
-}
-
-fn take_or_recover_request(
-    state: &mut DirState,
-    req_pos: Option<usize>,
-    entry: Option<i64>,
-    version: Option<&str>,
-    fallback_files: impl FnOnce(&str) -> Vec<String>,
-) -> Request {
-    match req_pos {
-        Some(pos) => state.landing.requests.remove(pos),
-        None => {
-            let ver = version.unwrap_or("").to_string();
-            let files = if !state.landing.batch.is_empty() {
-                state.landing.batch.clone()
-            } else {
-                fallback_files(&ver)
-            };
-            Request {
-                entry: entry.unwrap_or(0),
-                version: ver,
-                signal: String::new(),
-                at: now(),
-                files,
-                head: None,
-            }
+    place: &Place,
+    entry: &QueueEntry,
+    shown: String,
+) -> Settled {
+    state.set_alarm("land_env", words::alarm_land_env(&shown));
+    let key = land_env_key(entry.entry);
+    retain_only_landing_key(state, &key);
+    if state.landing.reported_env_entry == Some(entry.entry) {
+        state.withdraw(CORE, &key);
+    } else if state.word(CORE, &key).is_none() {
+        let files = failure_files(&place.root, entry);
+        if !files.is_empty() {
+            let mut word = Word::new(CORE, &key, false, files, words::land_env_note(&shown));
+            word.keep = true;
+            state.put(word, false);
         }
     }
+    Settled {
+        env_fault: Some(EnvFault {
+            entry: entry.entry,
+            shown,
+        }),
+    }
 }
 
-/// Restore the rejected/canceled request's files back into `landing.batch` while
-/// the change is still open and that version has not landed, so later signals
-/// (Signal 4 / Signal 5) can re-attempt landing once main advances or files change.
-fn restore_batch_on_failure(state: &mut DirState, req: &Request) {
-    if state.repo.change.is_none() {
-        return;
+fn apply_land_failed(state: &mut DirState, place: &Place, entry: &QueueEntry, shown: &str) {
+    state.clear_alarm("land_env");
+    let key = land_failed_key(entry.entry);
+    retain_only_landing_key(state, &key);
+    if state.word(CORE, &key).is_none() {
+        let files = failure_files(&place.root, entry);
+        let text = format!("{}\n{}", words::not_landed(""), words::quoted(shown));
+        let mut word = Word::new(CORE, &key, true, files, text);
+        word.keep = true;
+        state.put(word, false);
     }
-    if !req.version.is_empty()
-        && state.landing.landed_version.as_deref() == Some(req.version.as_str())
-    {
-        return;
+}
+
+fn retain_only_landing_key(state: &mut DirState, keep_key: &str) {
+    state
+        .inbox
+        .words
+        .retain(|w| !(w.from == CORE && is_landing_failure_key(&w.key) && w.key != keep_key));
+}
+
+fn withdraw_stale_queue_alarms(state: &mut DirState, active_entry: Option<i64>) {
+    let keep = active_entry.map(queue_alarm_key);
+    state.inbox.words.retain(|w| {
+        !(w.from == CORE
+            && w.key.starts_with(QUEUE_ALARM_PREFIX)
+            && keep.as_deref() != Some(w.key.as_str()))
+    });
+}
+
+fn failure_files(dir: &Path, entry: &QueueEntry) -> Vec<String> {
+    let paths = entry.detail_paths();
+    if !paths.is_empty() {
+        return paths;
     }
-    for f in &req.files {
-        if !state.landing.batch.contains(f) {
-            state.landing.batch.push(f.clone());
-        }
+    version_files(dir, &entry.version)
+}
+
+/// Files changed by a version commit (relative to its sole parent, its base).
+pub fn version_files(dir: &Path, version: &str) -> Vec<String> {
+    if version.is_empty() {
+        return Vec::new();
     }
+    let parent = format!("{version}^");
+    let mut files = kit_git::diff_names(dir, &parent, version).unwrap_or_default();
+    files.sort();
+    files.dedup();
+    files
 }
 
 /// Why a landing request ended as it did: the words of whoever refused
-/// it (and who that was), else aigit's reason code. Avoids repeating `by：`
-/// when the kernel already prefixed `aigit-{by}：` or `{by}：`.
+/// it (and who that was), else aigit's reason code, else the entry state.
+pub fn why_entry(entry: &QueueEntry) -> String {
+    let text = why_parts(&entry.reason, &entry.detail);
+    if !text.is_empty() {
+        text
+    } else if !entry.reason.is_empty() {
+        entry.reason.clone()
+    } else {
+        entry.state.clone()
+    }
+}
+
+/// Why a raw JSON queue entry ended as it did.
+#[cfg(test)]
 pub fn why(entry: &Value) -> String {
-    let detail = &entry["detail"];
+    why_parts(entry["reason"].as_str().unwrap_or(""), &entry["detail"])
+}
+
+fn why_parts(reason: &str, detail: &Value) -> String {
     let message = detail["message"].as_str().unwrap_or("").trim();
-    let reason = entry["reason"].as_str().unwrap_or("");
     let by = detail["by"].as_str().filter(|s| !s.is_empty());
     match (by, message.is_empty()) {
         (Some(by), true) if !reason.is_empty() => format!("{by}：{reason}"),
@@ -311,143 +285,29 @@ pub fn why(entry: &Value) -> String {
     }
 }
 
-/// Build the `land-failed` todo for a request that ended as `rejected` or
-/// `canceled`, attaching it to `files` (either `detail.paths` or `request.files`).
-pub fn fail_word(request: &Request, files: &[String], state_name: &str, reason: &str) -> Word {
-    let reason = if reason.is_empty() {
-        state_name
-    } else {
-        reason
-    };
-    let text = format!(
-        "{}\n{}",
-        words::not_landed(&request.signal),
-        words::quoted(reason)
-    );
-    Word::new(CORE, LAND_FAILED, true, files.to_vec(), text)
-}
-
-/// Whether a rejected landing was caused by an environment / infrastructure /
-/// hook-execution fault that the agent cannot fix by editing repository code.
-pub fn is_env_fault(reason_code: &str, message: &str) -> bool {
-    if matches!(reason_code, "error" | "missing") {
-        return true;
-    }
-    if reason_code != "hook" {
-        return false;
-    }
-    let body = strip_program_prefixes(message);
-    const HOOK_INFRA_PREFIXES: &[&str] = &[
-        "hook 无法启动：",
-        "hooks/pre-land 不见了",
-        "没有找到程序 ",
-        "登记时记下的程序 ",
-        "读不出配置 ",
-        "配置 aigit.preLand 里的名字 ",
-        "hook 超时",
-        "hook 的输出超过 ",
-        "hook 的回答里 decision 是 ",
-        "hook 的回答里 paths 是 ",
-    ];
-    HOOK_INFRA_PREFIXES.iter().any(|p| body.starts_with(p))
-}
-
-fn strip_program_prefixes(mut msg: &str) -> &str {
-    loop {
-        let trimmed = msg.trim_start();
-        let Some((prefix, rest)) = trimmed.split_once('：') else {
-            return trimmed;
-        };
-        let rest = rest.trim_start();
-        let is_program = prefix.starts_with("aigit-") || prefix.starts_with("hooks/");
-        let is_dup_by = !prefix.is_empty()
-            && (rest.starts_with(&format!("aigit-{prefix}："))
-                || rest.starts_with(&format!("{prefix}：")));
-        if is_program || is_dup_by {
-            msg = rest;
-        } else {
-            return trimmed;
-        }
-    }
-}
-
-/// Handle a terminal rejected/canceled landing uniformly for both `results`
-/// and `on-event`. Returns `true` if classified as an environment fault.
-pub fn handle_terminal_failure(
-    state: &mut DirState,
-    request: &Request,
-    state_name: &str,
-    detail: FailureDetail<'_>,
-    from_turn_end: bool,
-) -> bool {
-    if state_name == "canceled" && detail.reason_code == "replaced" {
-        return false;
-    }
-    let shown = if detail.why_text.is_empty() {
-        if detail.reason_code.is_empty() {
-            state_name
-        } else {
-            detail.reason_code
-        }
-    } else {
-        detail.why_text
-    };
-    let env_fault = state_name == "rejected"
-        && (detail.infra || is_env_fault(detail.reason_code, detail.why_text));
-    if state_name == "rejected" {
-        let main = detail
-            .main_commit
-            .filter(|s| !s.is_empty())
-            .or(state.repo.main.as_deref())
-            .unwrap_or("")
-            .to_string();
-        state.landing.last_rejected = Some(RejectedLanding {
-            version: request.version.clone(),
-            main,
-            reason: shown.to_string(),
-            env_fault,
-        });
-    }
-    let word_files = if !detail.paths.is_empty() {
-        detail.paths
-    } else {
-        &request.files
-    };
-    if env_fault {
-        state.raise("land_env", words::alarm_land_env(shown));
-        state.withdraw(CORE, LAND_FAILED);
-        if from_turn_end {
-            eprintln!("aigit-agent: 落地因环境故障被退回（{shown}），已记入警报，先放行回合结束");
-        } else if !word_files.is_empty() {
-            let note = Word::new(
-                CORE,
-                LAND_ENV,
-                false,
-                word_files.to_vec(),
-                words::land_env_note(shown),
-            );
-            state.put(note, false);
-        }
-    } else {
-        state.clear_alarm("land_env");
-        state.withdraw(CORE, LAND_ENV);
-        state.put(fail_word(request, word_files, state_name, shown), false);
-    }
-    env_fault
-}
-
-/// Clear rejection tracking and environment-fault alarm once a landing succeeds.
-pub fn clear_landing_failures(state: &mut DirState) {
-    state.landing.last_rejected = None;
-    state.clear_alarm("land_env");
-    state.withdraw(CORE, LAND_FAILED);
-    state.withdraw(CORE, LAND_ENV);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::look::LastLanded;
     use serde_json::json;
+    use std::path::PathBuf;
+
+    fn dummy_place() -> Place {
+        Place::dummy(PathBuf::from("/tmp/aigit-agent-outcome-unit"))
+    }
+
+    fn rejected_entry(id: i64, version: &str, detail: Value) -> QueueEntry {
+        QueueEntry {
+            entry: id,
+            kind: "land".into(),
+            state: "rejected".into(),
+            version: version.into(),
+            reason: "hook".into(),
+            main_at: Some("m1".into()),
+            detail,
+            head: Some("h1".into()),
+        }
+    }
 
     #[test]
     fn why_does_not_repeat_aigit_plugin_prefix() {
@@ -470,58 +330,123 @@ mod tests {
     }
 
     #[test]
-    fn is_env_fault_covers_plugin_infra_and_excludes_main_moved() {
-        assert!(is_env_fault(
-            "hook",
-            "aigit-ghost：没有找到程序 aigit-ghost（配置 aigit.preLand 里登记了 ghost）"
-        ));
-        assert!(is_env_fault(
-            "hook",
-            "ghost：aigit-ghost：登记时记下的程序 /x/aigit-ghost 不在了"
-        ));
-        assert!(is_env_fault(
-            "hook",
-            "aigit-test：读不出配置 aigit.program.test：boom"
-        ));
-        assert!(is_env_fault("hook", "aigit-test：hook 超时"));
-        assert!(is_env_fault(
-            "hook",
-            "aigit-test：hook 的回答里 paths 是 123，要是文件名的列表，按不放行"
-        ));
-        assert!(is_env_fault("error", "git failed"));
-        assert!(is_env_fault("missing", "commit gone"));
-        // L-08(b): main_moved is a retriable race, not an environment fault.
-        assert!(!is_env_fault("main_moved", "main moved"));
-        // Actionable code rejection must remain actionable.
-        assert!(!is_env_fault("hook", "aigit-fmt：src/lib.rs 需要格式化"));
+    fn settle_is_idempotent_and_keys_words_by_entry() {
+        let place = dummy_place();
+        let mut st = DirState::fresh("/tmp/demo");
+        let view = LandingView {
+            change: Some("c1".into()),
+            version: Some("v1".into()),
+            main: Some("m1".into()),
+            last_entry: Some(rejected_entry(
+                7,
+                "v1",
+                json!({"message": "fmt needed", "paths": ["a.rs"]}),
+            )),
+            last_landed: None,
+        };
+        settle(&mut st, &place, &view);
+        let w = st.word(CORE, "land-failed:7").expect("entry-keyed word");
+        assert!(w.todo && w.keep && !w.done());
+        assert_eq!(w.paths, vec!["a.rs"]);
+
+        // Simulate delivery (`finish`): repeated settle on same view does NOT re-open it.
+        let i = st.find(CORE, "land-failed:7").unwrap();
+        st.inbox.words[i].finish(100);
+        settle(&mut st, &place, &view);
+        assert!(st.word(CORE, "land-failed:7").unwrap().done());
+
+        // A new rejected entry #8 replaces #7 with a fresh unsaid word.
+        let view2 = LandingView {
+            last_entry: Some(rejected_entry(
+                8,
+                "v2",
+                json!({"message": "fmt needed", "paths": ["a.rs"]}),
+            )),
+            version: Some("v2".into()),
+            ..view
+        };
+        settle(&mut st, &place, &view2);
+        assert!(st.word(CORE, "land-failed:7").is_none());
+        let w2 = st.word(CORE, "land-failed:8").expect("new entry word");
+        assert!(!w2.done());
     }
 
     #[test]
-    fn detail_infra_classifies_env_fault_regardless_of_message_wording() {
+    fn settle_classifies_env_fault_solely_by_detail_infra() {
+        let place = dummy_place();
         let mut st = DirState::fresh("/tmp/demo");
-        let req = Request {
-            entry: 1,
-            version: "v1".into(),
-            signal: "turn_end".into(),
-            at: 10,
-            files: vec!["a.rs".into(), "b.rs".into()],
-            head: None,
+        // Chinese prefix WITHOUT `detail.infra: true` is actionable `land-failed`.
+        let no_infra = LandingView {
+            change: Some("c1".into()),
+            version: Some("v1".into()),
+            main: Some("m1".into()),
+            last_entry: Some(rejected_entry(
+                1,
+                "v1",
+                json!({"message": "hook 无法启动：spoofed", "paths": ["a.rs"]}),
+            )),
+            last_landed: None,
         };
-        let env = handle_terminal_failure(
-            &mut st,
-            &req,
-            "rejected",
-            FailureDetail {
-                reason_code: "hook",
-                why_text: "custom plugin infra crash",
-                main_commit: Some("m1"),
-                paths: &["b.rs".into()],
-                infra: true,
-            },
-            false,
+        let res = settle(&mut st, &place, &no_infra);
+        assert!(res.env_fault.is_none());
+        assert!(st.word(CORE, "land-failed:1").is_some());
+        assert!(st.inbox.alarms.is_empty());
+
+        // `detail.infra: true` classifies as `land_env` regardless of message text.
+        let with_infra = LandingView {
+            last_entry: Some(rejected_entry(
+                2,
+                "v1",
+                json!({"message": "custom infra crash", "paths": ["b.rs"], "infra": true}),
+            )),
+            ..no_infra
+        };
+        let res2 = settle(&mut st, &place, &with_infra);
+        assert_eq!(res2.env_fault.as_ref().map(|e| e.entry), Some(2));
+        assert!(st.word(CORE, "land-failed:1").is_none());
+        assert_eq!(st.word(CORE, "land-env:2").unwrap().paths, vec!["b.rs"]);
+        assert!(st.inbox.alarms.iter().any(|a| a.kind == "land_env"));
+    }
+
+    #[test]
+    fn settle_ignores_revert_preserves_v2_rejection_over_v1_landed_and_handles_change_switch() {
+        let place = dummy_place();
+        let mut st = DirState::fresh("/tmp/demo");
+        st.repo.change = Some("c1".into());
+
+        // Switching from c1 to c2 must close c1 FIRST and still hang c2's rejection.
+        let c2_rej = LandingView {
+            change: Some("c2".into()),
+            version: Some("v2".into()),
+            main: Some("m2".into()),
+            last_entry: Some(rejected_entry(
+                10,
+                "v2",
+                json!({"message": "c2 denied", "paths": ["c2.rs"]}),
+            )),
+            last_landed: Some(LastLanded {
+                version: "v1".into(),
+                head: Some("h1".into()),
+                main: "m1".into(),
+            }),
+        };
+        settle(&mut st, &place, &c2_rej);
+        assert_eq!(st.repo.change.as_deref(), Some("c2"));
+        assert!(
+            st.word(CORE, "land-failed:10").is_some(),
+            "v1 in last_landed must not erase v2 rejection, and change switch must not eat c2 rejection"
         );
-        assert!(env);
-        assert!(st.alarm_text("land_env").is_some());
-        assert_eq!(st.word(CORE, LAND_ENV).unwrap().paths, vec!["b.rs"]);
+
+        // `kind == "revert"` is never hung on the author.
+        let revert_view = LandingView {
+            last_entry: Some(QueueEntry {
+                kind: "revert".into(),
+                ..rejected_entry(11, "v2", json!({"message": "revert denied"}))
+            }),
+            ..c2_rej
+        };
+        settle(&mut st, &place, &revert_view);
+        assert!(st.word(CORE, "land-failed:11").is_none());
+        assert!(st.word(CORE, "land-failed:10").is_none());
     }
 }

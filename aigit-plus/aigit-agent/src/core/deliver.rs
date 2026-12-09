@@ -15,24 +15,25 @@ pub use super::handover::{
     PickedWord, clear_waking, finish_picked, hand_over, mark_waking, pick_todos, snapshot_picked,
 };
 use super::look::Look;
+use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
 use super::run::{Aigit, now};
 use super::state::DirState;
-use super::timing;
 use super::word::{TELL, Word, path_matches};
 use super::words::{self, Message};
 use crate::contract::{HookEvent, Host, Reply};
 use std::path::Path;
 
 /// Bring what is to be said up to date with the directory as it is now.
-pub fn refresh(state: &mut DirState, place: &Place, aigit: &Aigit, look: &Look) {
+pub fn refresh(state: &mut DirState, place: &Place, _aigit: &Aigit, look: &Look) {
     if look.main.is_some() {
         state.repo.main = look.main.clone();
     }
-    timing::results(state, aigit, Some(look));
     record::switch(state, look);
+    let view = look.landing_view();
+    outcome::settle(state, place, &view);
     conflict::track_main(state, look);
     caught_up(state, place, look);
     state.inbox.stirred = None;

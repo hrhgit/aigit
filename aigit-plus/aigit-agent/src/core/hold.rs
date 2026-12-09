@@ -165,6 +165,32 @@ pub fn any_confirmed_background_active(state: &DirState, at: u64) -> bool {
     })
 }
 
+/// Whether `actor` or any of its descendants currently holds an active
+/// confirmed background lease.
+pub fn has_confirmed_background_in_subtree(state: &DirState, actor: &str, at: u64) -> bool {
+    state.session.holds.iter().any(|h| {
+        h.active_until > at
+            && state.hears(actor, Some(&h.agent))
+            && matches!(
+                h.kind,
+                HoldKind::Background {
+                    provisional: false,
+                    ..
+                }
+            )
+    })
+}
+
+fn subtree_hold_agents(state: &DirState, actor: &str) -> BTreeSet<String> {
+    state
+        .session
+        .holds
+        .iter()
+        .map(|h| h.agent.as_str())
+        .filter(|a| state.hears(actor, Some(a)))
+        .map(str::to_string)
+        .collect()
+}
 /// Release every hold matching `pred`. Holds whose kernel `--release` fails stay
 /// in `state.session.holds` so a later hook retries cleanly (S-01).
 pub(super) fn release_matching(
@@ -375,38 +401,41 @@ pub fn release_agent_background(state: &mut DirState, place: &Place, agent: &str
     });
 }
 
-pub fn release_agent_provisional_background(
-    state: &mut DirState,
-    place: &Place,
-    agent: &str,
-    at: u64,
-) {
-    release_matching(state, place, at, |h| {
-        h.agent == agent
-            && matches!(
-                h.kind,
-                HoldKind::Background {
-                    provisional: true,
-                    ..
-                }
-            )
-    });
-}
-
 pub fn drain_agent_foreground(state: &mut DirState, place: &Place, agent: &str, at: u64) {
     release_matching(state, place, at, |h| {
         h.agent == agent && matches!(h.kind, HoldKind::ForegroundTool { .. })
     });
 }
 
-pub fn drain_all_foreground(state: &mut DirState, place: &Place, at: u64) {
-    release_matching(state, place, at, |h| {
-        matches!(h.kind, HoldKind::ForegroundTool { .. })
-    });
-}
-
 pub fn drain_agent_all(state: &mut DirState, place: &Place, agent: &str, at: u64) {
     release_matching(state, place, at, |h| h.agent == agent);
+}
+
+/// Release every hold owned by `actor` or any of its descendants.
+pub fn drain_subtree_all(state: &mut DirState, place: &Place, actor: &str, at: u64) {
+    let agents = subtree_hold_agents(state, actor);
+    if !agents.is_empty() {
+        release_matching(state, place, at, |h| agents.contains(&h.agent));
+    }
+}
+
+/// Release foreground and provisional background holds owned by `actor` or any
+/// of its descendants, keeping confirmed background leases intact.
+pub fn drain_subtree_non_confirmed_bg(state: &mut DirState, place: &Place, actor: &str, at: u64) {
+    let agents = subtree_hold_agents(state, actor);
+    if !agents.is_empty() {
+        release_matching(state, place, at, |h| {
+            agents.contains(&h.agent)
+                && matches!(
+                    h.kind,
+                    HoldKind::ForegroundTool { .. }
+                        | HoldKind::Background {
+                            provisional: true,
+                            ..
+                        }
+                )
+        });
+    }
 }
 
 pub fn drain_all(state: &mut DirState, place: &Place, at: u64) {

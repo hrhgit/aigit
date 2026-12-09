@@ -1,32 +1,26 @@
-//! When to land. Five signals, each landing the version of its own moment:
-//! the turn really ended; a commit left the directory clean; a verification
-//! command passed with the version unchanged; the agent moved on to a new
-//! place; ten steps in a row did not touch the files written since the
-//! last landing. Landing asks the kernel for one exact version
-//! (`enqueue` with `version`), so whatever is written afterwards stays out.
+//! Requesting landings and waiting for them to settle.
+//!
+//! Landing asks the kernel for one exact version (`enqueue` with `version`),
+//! deduplicating solely against the kernel's `last_entry` and `last_landed`
+//! (no local queue mirrors).
 
 use super::conflict;
-use super::look::{self, Look};
-use super::outcome::{self, EntryOutcome, FailureDetail, OutcomeApplied};
+use super::look::Look;
+use super::outcome;
 use super::place::Place;
-use super::run::{Aigit, MAIN_REF, git, now};
-use super::state::{DirState, Request};
-use super::word::CORE;
+use super::run::{Aigit, MAIN_REF, git};
+use super::state::DirState;
 use serde_json::{Value, json};
 use std::time::Duration;
 
 pub use super::check_cmd::{is_check, is_check_lazy};
-pub use super::outcome::{
-    LAND_ENV, LAND_FAILED, QUEUE_ALARM_PREFIX, clear_landing_failures, fail_word,
-    handle_terminal_failure, is_env_fault, queue_alarm_key, why, withdraw_queue_alarms,
-};
 
 /// What asking to land came to.
 #[derive(Debug, PartialEq)]
 pub enum Landing {
     /// In conflict with main: not asked; counted.
     Blocked,
-    /// Nothing to land, or this version was asked for already.
+    /// Nothing to land, or this version is already queued/landed or rejected on this main.
     Nothing,
     /// Asked; the entry's number.
     Asked(i64),
@@ -36,7 +30,7 @@ pub enum Landing {
 /// names: `dir：a、b、c 等 N 个文件`.
 const LANDED_FILES: i64 = 3;
 
-/// Ask to land `version` of the directory's change, for `signal`.
+/// Ask to land `version` of the directory's change.
 /// When `use_files_summary` is true, asks aigit to append the changed-file
 /// summary (`files: 3`) to `message`; otherwise `message` is used verbatim
 /// (a commit subject written by the agent).
@@ -47,7 +41,6 @@ pub fn land(
     aigit: &Aigit,
     look: &Look,
     version: &str,
-    signal: &str,
     message: &str,
     use_files_summary: bool,
 ) -> Landing {
@@ -57,30 +50,27 @@ pub fn land(
     if conflict::blocked(state) {
         return Landing::Blocked;
     }
-    let asked = state.landing.requests.iter().any(|r| r.version == version)
-        || look.queue.as_ref().is_some_and(|(_, st, v)| {
-            v == version && matches!(st.as_str(), "queued" | "asking" | "landing" | "landed")
-        });
-    let cur_main = look
-        .main
-        .as_deref()
-        .or(state.repo.main.as_deref())
-        .unwrap_or("");
-    let same_rejected =
-        state.landing.last_rejected.as_ref().is_some_and(|rej| {
-            rej.version == version && !cur_main.is_empty() && rej.main == cur_main
-        });
-    if asked || same_rejected {
+    let already_handled = look.last_entry.as_ref().is_some_and(|e| {
+        e.kind == "land"
+            && e.version == version
+            && (e.is_active() || matches!(e.state.as_str(), "landed" | "noop"))
+    }) || look
+        .last_landed
+        .as_ref()
+        .is_some_and(|ll| ll.version == version);
+    let cur_main = look.main.as_deref().unwrap_or("");
+    let same_rejected = look.last_entry.as_ref().is_some_and(|e| {
+        e.kind == "land"
+            && e.state == "rejected"
+            && e.version == version
+            && !cur_main.is_empty()
+            && e.rejected_main() == Some(cur_main)
+    });
+    if already_handled || same_rejected {
         return Landing::Nothing;
     }
     if same_as_main(state, place, look, version) {
-        state.landing.landed_version = Some(version.to_string());
-        state.landing.clear_batch();
         state.landing.checked_version = None;
-        state.landing.idle_steps = 0;
-        if let Some(head) = look.head.as_deref().or(state.repo.head.as_deref()) {
-            state.landing.landed_head = Some(head.to_string());
-        }
         outcome::clear_landing_failures(state);
         return Landing::Nothing;
     }
@@ -95,16 +85,6 @@ pub fn land(
     let Some(id) = entry["entry"].as_i64() else {
         return Landing::Nothing;
     };
-    state.landing.requests.retain(|r| r.entry != id);
-    state.landing.requests.push(Request {
-        entry: id,
-        version: version.to_string(),
-        signal: signal.to_string(),
-        at: now(),
-        files: state.landing.batch.clone(),
-        head: look.head.clone().or_else(|| state.repo.head.clone()),
-    });
-    state.landing.idle_steps = 0;
     Landing::Asked(id)
 }
 
@@ -166,7 +146,7 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
     match aigit.queue_wait(entry, timeout, true) {
         Ok((_, val)) => {
             if val["error"].as_str() == Some("not_found") {
-                return Some(json!({"entry": entry, "state": "canceled"}));
+                return Some(json!({"entry": entry, "kind": "land", "state": "canceled"}));
             }
             val.get("entry")
                 .filter(|v| v.is_object())
@@ -178,253 +158,5 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
                 .cloned()
         }
         Err(_) => None,
-    }
-}
-
-/// Deal with finished landings. Landed: nothing is said, and an earlier
-/// failure is taken back. Not landed: classified into actionable rejection
-/// vs environment fault via `outcome::apply_entry_outcome`. Any queue alarm
-/// for a finished entry is withdrawn.
-pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
-    let _ = results_with_mode(state, aigit, look, false, None);
-}
-
-/// Same as [`results`], with `from_turn_end` indicating this check ran at the
-/// end of a turn right after `wait`. Reuses `prefetched` (returned by `wait`)
-/// when it matches an entry id, avoiding a redundant `request entry` (M-22).
-/// Returns `true` if a `land_env` notice was printed directly on stderr.
-pub fn results_with_mode(
-    state: &mut DirState,
-    aigit: &Aigit,
-    look: Option<&Look>,
-    from_turn_end: bool,
-    prefetched: Option<&Value>,
-) -> bool {
-    let entries: Vec<(i64, String)> = state
-        .landing
-        .requests
-        .iter()
-        .map(|r| (r.entry, r.version.clone()))
-        .collect();
-    let mut printed_env_fault = false;
-    for (entry_id, version) in &entries {
-        let fetched = if let Some(e) = prefetched.filter(|e| e["entry"].as_i64() == Some(*entry_id))
-        {
-            extract_entry_outcome(e)
-        } else {
-            let known = look
-                .and_then(|l| l.queue.as_ref())
-                .filter(|(entry, _, _)| entry == entry_id)
-                .map(|(_, st, _)| st.clone());
-            match known {
-                Some(st) if !matches!(st.as_str(), "rejected" | "canceled") => {
-                    FetchedOutcome::state_only(st)
-                }
-                _ => fetch_entry_outcome(aigit, *entry_id),
-            }
-        };
-        let main_ref = fetched
-            .main
-            .as_deref()
-            .or_else(|| look.and_then(|l| l.main.as_deref()));
-        let applied = apply_fetched_outcome(
-            state,
-            *entry_id,
-            &fetched,
-            Some(version.as_str()),
-            main_ref,
-            from_turn_end,
-        );
-        if from_turn_end && applied.env_fault {
-            printed_env_fault = true;
-        }
-    }
-    if reconcile_queue_from_look(state, aigit, look, from_turn_end).env_fault && from_turn_end {
-        printed_env_fault = true;
-    }
-    reconcile_landed_from_look(state, look);
-    clear_finished_queue_alarms(state, aigit, look);
-    printed_env_fault
-}
-
-/// If `status.landed` shows that the current version or a newer unreverted
-/// version of this change has already landed on main, clear any stale
-/// rejection word/alarm from an earlier version (#112) even if `status.queue`
-/// was superseded by a later queued request or `on-event` lagged.
-fn reconcile_landed_from_look(state: &mut DirState, look: Option<&Look>) {
-    let Some(look) = look else {
-        return;
-    };
-    let Some(newest_landed) = look.landed.last() else {
-        return;
-    };
-    let current_is_landed = look
-        .version
-        .as_deref()
-        .is_some_and(|v| look.landed.iter().any(|l| l == v));
-    let newer_than_seen = state.landing.landed_version.as_deref() != Some(newest_landed.as_str())
-        && state
-            .landing
-            .last_rejected
-            .as_ref()
-            .is_none_or(|rej| rej.version != *newest_landed);
-    if current_is_landed || newer_than_seen {
-        state.landing.landed_version = Some(newest_landed.clone());
-        if current_is_landed {
-            state.landing.clear_batch();
-            state.landing.checked_version = None;
-            state.landing.idle_steps = 0;
-            if let Some(head) = look.head.as_deref().or(state.repo.head.as_deref()) {
-                state.landing.landed_head = Some(head.to_string());
-            }
-        }
-        outcome::clear_landing_failures(state);
-    }
-}
-
-#[derive(Default)]
-struct FetchedOutcome {
-    state: String,
-    reason_code: String,
-    reason_text: String,
-    main: Option<String>,
-    paths: Vec<String>,
-    infra: bool,
-}
-
-impl FetchedOutcome {
-    fn state_only(state: String) -> Self {
-        Self {
-            state,
-            ..Self::default()
-        }
-    }
-}
-
-fn apply_fetched_outcome(
-    state: &mut DirState,
-    entry_id: i64,
-    fetched: &FetchedOutcome,
-    version: Option<&str>,
-    main_ref: Option<&str>,
-    from_turn_end: bool,
-) -> OutcomeApplied {
-    let detail = FailureDetail {
-        reason_code: &fetched.reason_code,
-        why_text: &fetched.reason_text,
-        main_commit: main_ref,
-        paths: &fetched.paths,
-        infra: fetched.infra,
-    };
-    let entry_outcome = match fetched.state.as_str() {
-        "landed" => EntryOutcome::Landed { version },
-        "noop" => EntryOutcome::Noop { version },
-        "rejected" => EntryOutcome::Rejected { version, detail },
-        "canceled" => EntryOutcome::Canceled { version, detail },
-        _ => return OutcomeApplied::default(),
-    };
-    outcome::apply_entry_outcome(
-        state,
-        Some(entry_id),
-        entry_outcome,
-        |_| Vec::new(),
-        from_turn_end,
-    )
-}
-
-fn extract_entry_outcome(e: &Value) -> FetchedOutcome {
-    let mut paths = look::strings(&e["detail"]["paths"]);
-    paths.sort();
-    paths.dedup();
-    FetchedOutcome {
-        state: e["state"].as_str().unwrap_or("").to_string(),
-        reason_code: e["reason"].as_str().unwrap_or("").to_string(),
-        reason_text: outcome::why(e),
-        main: e["detail"]["main"].as_str().map(str::to_string),
-        paths,
-        infra: e["detail"]["infra"] == Value::Bool(true),
-    }
-}
-
-fn fetch_entry_outcome(aigit: &Aigit, entry: i64) -> FetchedOutcome {
-    match aigit.request(&json!({"op": "entry", "entry": entry})) {
-        Ok(e) => extract_entry_outcome(&e),
-        Err(e) if e.starts_with("not_found") => FetchedOutcome::state_only("canceled".into()),
-        Err(_) => FetchedOutcome::default(),
-    }
-}
-
-/// Reconcile a terminal queue entry reported by the kernel even if
-/// `state.requests` lost it (e.g. after a power cut or recovery).
-fn reconcile_queue_from_look(
-    state: &mut DirState,
-    aigit: &Aigit,
-    look: Option<&Look>,
-    from_turn_end: bool,
-) -> OutcomeApplied {
-    let Some((entry, st, version)) = look.and_then(|l| l.queue.as_ref()) else {
-        return OutcomeApplied::default();
-    };
-    if *entry <= state.landing.handled_entry {
-        return OutcomeApplied::default();
-    }
-    match st.as_str() {
-        "landed" | "noop" => apply_fetched_outcome(
-            state,
-            *entry,
-            &FetchedOutcome::state_only(st.clone()),
-            Some(version.as_str()),
-            None,
-            from_turn_end,
-        ),
-        "rejected" | "canceled" => {
-            let fetched = fetch_entry_outcome(aigit, *entry);
-            let main_ref = fetched
-                .main
-                .as_deref()
-                .or_else(|| look.and_then(|l| l.main.as_deref()));
-            apply_fetched_outcome(
-                state,
-                *entry,
-                &fetched,
-                Some(version.as_str()),
-                main_ref,
-                from_turn_end,
-            )
-        }
-        _ => OutcomeApplied::default(),
-    }
-}
-
-/// Withdraw any `queue-alarm:<entry>` word whose entry is no longer in
-/// `state.requests` (e.g., enqueued outside hooks) and has reached a terminal
-/// state.
-fn clear_finished_queue_alarms(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
-    let extras: Vec<(String, i64)> = state
-        .inbox
-        .words
-        .iter()
-        .filter(|w| w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX))
-        .filter_map(|w| {
-            let id = w
-                .key
-                .strip_prefix(QUEUE_ALARM_PREFIX)?
-                .parse::<i64>()
-                .ok()?;
-            (!state.landing.requests.iter().any(|r| r.entry == id)).then(|| (w.key.clone(), id))
-        })
-        .collect();
-    for (key, id) in extras {
-        let done = match look.and_then(|l| l.queue.as_ref()) {
-            Some((entry, st, _)) if *entry == id => outcome::entry_done(&json!({"state": st})),
-            _ => match aigit.request(&json!({"op": "entry", "entry": id})) {
-                Ok(e) => outcome::entry_done(&e),
-                Err(e) if e.starts_with("not_found") => true,
-                Err(_) => false,
-            },
-        };
-        if done {
-            state.withdraw(CORE, &key);
-        }
     }
 }

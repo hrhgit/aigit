@@ -1,14 +1,16 @@
-//! The end of a turn: classified once by [`ActorRole`] (`Lead` vs `Helper`) and
-//! [`TurnDisposition`] (`Failed`, `WaitingBackground`, `Settled`, `UnverifiedNormal`).
-//! All `aigit hold` operations execute synchronously under the directory lock
-//! before `enqueue` and before any lock-releasing wait (S-01, S-05, S-11, S-12, M-02, M-06).
+//! The end of a turn: unified decision table over [`ActorRole`] (`Lead` vs `Helper`),
+//! `settled`, host `background`, `failed`, and active confirmed background holds in the
+//! actor's subtree (actor + all descendants).
+//!
+//! All `aigit hold` operations execute synchronously under the directory lock BEFORE
+//! `enqueue` and BEFORE any lock-releasing wait; the core never inspects host names.
 
 use super::agents::ActorRole;
 use super::config::Config;
 use super::conflict;
 use super::deliver::{hand_over, refresh};
 use super::hold;
-use super::hook::{Call, confirm_wait, land_now};
+use super::hook::{Call, confirm_wait, land_now, may_land, record_agent_head};
 use super::look::Look;
 use super::premise::Wait;
 use super::record;
@@ -20,85 +22,202 @@ use super::word::{MAIN, mains};
 use crate::contract::{Reply, TurnEnd};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TurnDisposition {
-    /// Error, interruption, or limit: publish only, no landing/continuation/idle.
-    Failed,
-    /// Background work still runs: `confirmed_by_host == true` keeps bg hold and
-    /// skips handover/idle; `false` (Codex unknown `host_bg` with local bg hold)
-    /// emits notice, releases bg hold, still hands over todos and marks unconfirmed idle.
-    WaitingBackground { confirmed_by_host: bool },
-    /// Normal settled stop (or cleanly terminated standalone subagent, incl. dsh
-    /// `subagent/end`, S-11): land `turn_end`, wait, end subagents, hand over, mark settled idle/ended.
-    Settled,
-    /// Normal stop without host background confirmation and no active bg hold:
-    /// land `check` only if `checked_version` matches, hand over, mark unconfirmed idle.
-    UnverifiedNormal,
+struct TurnInput {
+    /// True for `ActorRole::Lead`, false for `ActorRole::Helper`.
+    is_lead: bool,
+    /// `TurnEnd::settled()` (`Some(true)` / `Some(false)` / `None`).
+    settled: Option<bool>,
+    /// Host-reported background status (`TurnEnd.background`).
+    host_bg: Option<bool>,
+    /// Error, interruption, or limit (`TurnEnd::failed()`).
+    failed: bool,
+    /// Whether `actor` or any of its descendants holds a confirmed background lease.
+    subtree_bg: bool,
 }
 
-impl TurnDisposition {
-    fn is_unfinished(self) -> bool {
-        matches!(
-            self,
-            TurnDisposition::Failed
-                | TurnDisposition::WaitingBackground {
-                    confirmed_by_host: true
-                }
-        )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldAction {
+    /// Promote unclosed async foreground holds and confirm `actor`'s background hold.
+    ConfirmBackground,
+    /// Release every hold owned by `actor` and all its descendants.
+    ReleaseSubtreeAll,
+    /// Release foreground and provisional background holds of `actor` and all its
+    /// descendants, keeping confirmed background leases intact.
+    ReleaseSubtreeNonConfirmedBg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LandAction {
+    None,
+    /// Publish only and emit the background-running notice when a version exists.
+    DeferBackground,
+    /// Land unconditionally (`settled == Some(true)`).
+    TurnEnd,
+    /// Land only if the current version equals `checked_version` (`settled == None`).
+    CheckedOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleMark {
+    Busy,
+    Idle { confirmed: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TurnPlan {
+    holds: HoldAction,
+    land: LandAction,
+    can_continue: bool,
+    idle: IdleMark,
+}
+
+impl TurnPlan {
+    fn bg_running(input: TurnInput) -> bool {
+        input.host_bg == Some(true) || (input.host_bg.is_none() && input.subtree_bg)
     }
 }
 
-pub fn turn_end(call: &Call, mut locked: Locked, late_after_end: bool, at: u64) -> Reply {
+/// Single pure turn-end decision table for both `Lead` and `Helper`.
+fn decide_turn(input: TurnInput) -> TurnPlan {
+    let holds = match input.host_bg {
+        Some(true) => HoldAction::ConfirmBackground,
+        Some(false) => HoldAction::ReleaseSubtreeAll,
+        None => HoldAction::ReleaseSubtreeNonConfirmedBg,
+    };
+    let bg_running = TurnPlan::bg_running(input);
+    if !input.is_lead {
+        return TurnPlan {
+            holds,
+            land: LandAction::None,
+            can_continue: !input.failed && !bg_running,
+            idle: IdleMark::Busy,
+        };
+    }
+    if input.failed {
+        return TurnPlan {
+            holds,
+            land: LandAction::None,
+            can_continue: false,
+            idle: IdleMark::Busy,
+        };
+    }
+    if bg_running {
+        return TurnPlan {
+            holds,
+            land: LandAction::DeferBackground,
+            can_continue: false,
+            idle: IdleMark::Busy,
+        };
+    }
+    match input.settled {
+        Some(true) => TurnPlan {
+            holds,
+            land: LandAction::TurnEnd,
+            can_continue: true,
+            idle: IdleMark::Idle { confirmed: true },
+        },
+        _ => TurnPlan {
+            holds,
+            land: LandAction::CheckedOnly,
+            can_continue: true,
+            idle: IdleMark::Idle { confirmed: false },
+        },
+    }
+}
+
+fn apply_hold_action(
+    state: &mut DirState,
+    place: &super::place::Place,
+    actor: &str,
+    action: HoldAction,
+    at: u64,
+    bg_secs: impl FnOnce() -> u64,
+) {
+    match action {
+        HoldAction::ConfirmBackground => {
+            hold::confirm_turn_background(state, place, actor, at, bg_secs());
+        }
+        HoldAction::ReleaseSubtreeAll => {
+            hold::drain_subtree_all(state, place, actor, at);
+        }
+        HoldAction::ReleaseSubtreeNonConfirmedBg => {
+            hold::drain_subtree_non_confirmed_bg(state, place, actor, at);
+        }
+    }
+}
+
+pub fn turn_end(call: &Call, mut locked: Locked, at: u64) -> Reply {
     if let Err(e) = locked.ensure_seen_loaded() {
         eprintln!("aigit-agent: {e}");
         return Reply::Nothing;
     }
-    match locked.state.actor_role(call.event, at) {
-        ActorRole::Helper(agent) => helper_turn_end(call, locked, &agent, late_after_end, at),
-        ActorRole::Lead { id, is_subagent } => {
-            finish_turn(call, locked, id, is_subagent, late_after_end, at)
-        }
+    let actor = locked.state.actor_role(call.event, at);
+    let (is_lead, actor_id, is_subagent) = match &actor {
+        ActorRole::Lead { id, is_subagent } => (true, id.clone(), *is_subagent),
+        ActorRole::Helper(id) => (false, id.clone(), true),
+    };
+    let turn_end = call.event.turn_end.as_ref();
+    let input = TurnInput {
+        is_lead,
+        settled: turn_end.and_then(TurnEnd::settled),
+        host_bg: turn_end.and_then(|t| t.background),
+        failed: turn_end.is_some_and(TurnEnd::failed),
+        subtree_bg: hold::has_confirmed_background_in_subtree(&locked.state, &actor_id, at),
+    };
+    let plan = decide_turn(input);
+    let config = std::cell::OnceCell::new();
+    let get_config = || config.get_or_init(|| Config::load_for(&call.place));
+
+    // All hold updates execute synchronously BEFORE any publish/enqueue/wait.
+    apply_hold_action(
+        &mut locked.state,
+        &call.place,
+        &actor_id,
+        plan.holds,
+        at,
+        || get_config().background_hold,
+    );
+
+    if !is_lead {
+        return finish_helper(call, locked, &actor_id, input, plan);
     }
+    finish_lead(
+        call,
+        locked,
+        &actor,
+        &actor_id,
+        is_subagent,
+        plan,
+        &get_config,
+    )
 }
 
-/// Shared-directory subagent turn end (`Helper`): manages only its own foreground
-/// and background holds (S-05) and hands over or transfers its own todos (M-07).
-fn helper_turn_end(
+fn finish_helper(
     call: &Call,
     mut locked: Locked,
     agent: &str,
-    late_after_end: bool,
-    at: u64,
+    input: TurnInput,
+    plan: TurnPlan,
 ) -> Reply {
-    let turn_end = call.event.turn_end.as_ref();
-    let host_bg = turn_end.and_then(|t| t.background);
-    if late_after_end {
-        hold::drain_agent_all(&mut locked.state, &call.place, agent, at);
-    } else {
-        match host_bg {
-            Some(true) => {
-                let bg_secs = Config::load_for(&call.place).background_hold;
-                hold::confirm_turn_background(&mut locked.state, &call.place, agent, at, bg_secs);
-            }
-            Some(false) => {
-                hold::drain_agent_all(&mut locked.state, &call.place, agent, at);
-            }
-            None if call.event.is_subagent_end() => {
-                hold::drain_agent_all(&mut locked.state, &call.place, agent, at);
-            }
-            None => {
-                hold::drain_agent_foreground(&mut locked.state, &call.place, agent, at);
-                hold::release_agent_provisional_background(
-                    &mut locked.state,
-                    &call.place,
-                    agent,
-                    at,
-                );
+    let bg_running = TurnPlan::bg_running(input);
+    let reply = if call.event.is_subagent_end() && !bg_running {
+        if plan.can_continue {
+            let wait = confirm_wait(call, &locked.state);
+            let its_own = |owner: Option<&str>| owner == Some(agent);
+            let reply = hand_over(&mut locked.state, call.host, call.event, its_own, wait);
+            if reply != Reply::Nothing {
+                record_agent_head(&mut locked.state, agent, call.place.head_fast().as_deref());
+                if let Err(e) = locked.save(false) {
+                    eprintln!("aigit-agent: {e}");
+                }
+                return reply;
             }
         }
-    }
-    let reply = if !late_after_end && call.event.is_subagent_end() {
-        subagent_end(call, &mut locked.state, agent)
+        let heir = locked.state.live_heir(agent);
+        locked.state.end_agent(agent, &heir);
+        Reply::Nothing
     } else {
+        record_agent_head(&mut locked.state, agent, call.place.head_fast().as_deref());
         Reply::Nothing
     };
     if let Err(e) = locked.save(false) {
@@ -107,161 +226,27 @@ fn helper_turn_end(
     reply
 }
 
-fn subagent_end(call: &Call, state: &mut DirState, agent: &str) -> Reply {
-    let turn_end = call.event.turn_end.as_ref();
-    if turn_end.and_then(|t| t.background) == Some(true) {
-        return Reply::Nothing;
-    }
-    if !turn_end.is_some_and(TurnEnd::failed) {
-        let wait = confirm_wait(call, state);
-        let its_own = |owner: Option<&str>| owner == Some(agent);
-        let reply = hand_over(state, call.host, call.event, its_own, wait);
-        if reply != Reply::Nothing {
-            return reply;
-        }
-    }
-    let heir = state
-        .session
-        .agents
-        .get(agent)
-        .cloned()
-        .unwrap_or_else(|| MAIN.into());
-    state.end_agent(agent, &heir);
-    Reply::Nothing
-}
-
-fn is_dsh_subagent_end(call: &Call) -> bool {
-    call.event.host == "dsh"
-        && call.event.is_subagent_end()
-        && (call.event.hook_name == "subagent/end"
-            || call.event.raw.get("dsh_event").and_then(|v| v.as_str()) == Some("subagent/end"))
-}
-
-/// Resolve [`TurnDisposition`] and synchronize all pre-landing holds (always
-/// releasing holds BEFORE `enqueue` per M-02, and forbidding new acquires on
-/// late events after `SessionEnd` per S-02).
-fn resolve_disposition(
-    call: &Call,
-    state: &mut DirState,
-    actor: &str,
-    is_subagent: bool,
-    late_after_end: bool,
-    at: u64,
-    bg_secs: impl FnOnce() -> u64,
-) -> TurnDisposition {
-    if late_after_end {
-        hold::drain_all(state, &call.place, at);
-        return TurnDisposition::Failed;
-    }
-    let turn_end = call.event.turn_end.as_ref();
-    let settled = turn_end.and_then(TurnEnd::settled);
-    let failed = turn_end.is_some_and(TurnEnd::failed);
-    let host_bg = turn_end.and_then(|t| t.background);
-    let sub_ending = is_subagent && call.event.is_subagent_end();
-
-    if failed {
-        if is_subagent {
-            hold::drain_agent_foreground(state, &call.place, actor, at);
-        } else {
-            // M-06(2): Interrupt / StopFailure drains leftover subagent foreground holds too.
-            hold::drain_all_foreground(state, &call.place, at);
-        }
-        match host_bg {
-            Some(true) => {
-                hold::confirm_turn_background(state, &call.place, actor, at, bg_secs());
-            }
-            Some(false) => hold::release_agent_background(state, &call.place, actor, at),
-            None => hold::release_agent_provisional_background(state, &call.place, actor, at),
-        }
-        return TurnDisposition::Failed;
-    }
-
-    match host_bg {
-        Some(true) => {
-            hold::confirm_turn_background(state, &call.place, actor, at, bg_secs());
-            TurnDisposition::WaitingBackground {
-                confirmed_by_host: true,
-            }
-        }
-        Some(false) => {
-            if settled == Some(true) && !is_subagent {
-                hold::drain_all(state, &call.place, at);
-            } else {
-                if !is_subagent {
-                    hold::drain_all_foreground(state, &call.place, at);
-                }
-                hold::drain_agent_all(state, &call.place, actor, at);
-            }
-            if settled == Some(true) || (sub_ending && settled != Some(false)) {
-                TurnDisposition::Settled
-            } else {
-                TurnDisposition::UnverifiedNormal
-            }
-        }
-        None => {
-            if is_subagent {
-                hold::drain_agent_foreground(state, &call.place, actor, at);
-            } else {
-                // M-06(2): non-settled main Stop clears leftover foreground holds.
-                hold::drain_all_foreground(state, &call.place, at);
-            }
-            hold::release_agent_provisional_background(state, &call.place, actor, at);
-            if is_dsh_subagent_end(call) {
-                // S-11: terminated dsh `subagent/end` confirms no lingering bg work.
-                hold::release_agent_background(state, &call.place, actor, at);
-                return TurnDisposition::Settled;
-            }
-            if hold::any_confirmed_background_active(state, at) {
-                TurnDisposition::WaitingBackground {
-                    confirmed_by_host: false,
-                }
-            } else if sub_ending {
-                TurnDisposition::Settled
-            } else {
-                TurnDisposition::UnverifiedNormal
-            }
-        }
-    }
-}
-
-/// Full turn-end flow for the main agent or a sole standalone-worktree subagent.
-fn finish_turn(
+#[allow(clippy::too_many_arguments)]
+fn finish_lead<'a>(
     call: &Call,
     mut locked: Locked,
-    actor: String,
+    actor: &ActorRole,
+    actor_id: &str,
     is_subagent: bool,
-    late_after_end: bool,
-    at: u64,
+    plan: TurnPlan,
+    get_config: &impl Fn() -> &'a Config,
 ) -> Reply {
-    let config = std::cell::OnceCell::new();
-    let get_config = || config.get_or_init(|| Config::load_for(&call.place));
     let continued = call.event.turn_end.as_ref().is_some_and(|t| t.continued);
     let sub_ending = is_subagent && call.event.is_subagent_end();
+    if plan.land == LandAction::TurnEnd {
+        locked.state.landing.check_starts.clear();
+    }
 
-    let disp = resolve_disposition(
-        call,
-        &mut locked.state,
-        &actor,
-        is_subagent,
-        late_after_end,
-        at,
-        || get_config().background_hold,
-    );
     let snap_session = locked.state.session.id.clone();
     let snap_seq = locked.state.session.hook_seq;
-    let (mut asked, publish_ok) = publish_and_land_at_turn_end(call, &mut locked.state, disp);
-    if disp
-        == (TurnDisposition::WaitingBackground {
-            confirmed_by_host: false,
-        })
-    {
-        // Codex `Stop` rule (preserved): release bg hold immediately after notice,
-        // before any lock-releasing wait (S-01).
-        hold::release_agent_background(&mut locked.state, &call.place, &actor, now());
-    }
-    if !disp.is_unfinished() && asked.is_none() {
-        asked = locked.state.landing.requests.last().map(|r| r.entry);
-    }
+    let (asked, publish_ok) =
+        publish_and_land_at_turn_end(call, &mut locked.state, actor, actor_id, plan);
+
     if let Some(entry) = asked {
         locked = match wait_for_landing(
             call,
@@ -276,32 +261,31 @@ fn finish_turn(
         };
     }
 
-    if disp == TurnDisposition::Settled {
+    if plan.land == LandAction::TurnEnd {
         if is_subagent {
-            locked.state.end_other_subagents(&actor);
+            locked.state.end_other_subagents(actor_id);
         } else {
             locked.state.end_subagents();
         }
-        hold::drain_all(&mut locked.state, &call.place, now());
     }
-    if !disp.is_unfinished() {
+    if plan.can_continue {
         locked.state.session.last_files.clear();
         locked.state.clear_due();
     }
 
-    let standalone = is_subagent.then_some(actor.as_str());
+    let standalone = is_subagent.then_some(actor_id);
     let (mut locked, reply) = match hand_over_turn(
         call,
         locked,
         standalone,
-        disp,
+        plan,
         continued,
         &snap_session,
         snap_seq,
-        &get_config,
+        get_config,
     ) {
         Some(pair) => pair,
-        // S-01: superseded turn end returns immediately without touching any holds.
+        // Superseded turn end returns immediately without touching holds or idle.
         None => return Reply::Nothing,
     };
 
@@ -309,7 +293,7 @@ fn finish_turn(
         &mut locked.state,
         standalone,
         sub_ending,
-        disp,
+        plan,
         continued,
         publish_ok,
         &reply,
@@ -325,13 +309,13 @@ fn hand_over_turn<'a>(
     call: &Call,
     mut locked: Locked,
     standalone_agent: Option<&str>,
-    disp: TurnDisposition,
+    plan: TurnPlan,
     continued: bool,
     snap_session: &Option<String>,
     snap_seq: u64,
     get_config: &impl Fn() -> &'a Config,
 ) -> Option<(Locked, Reply)> {
-    if disp.is_unfinished() {
+    if !plan.can_continue {
         return Some((locked, Reply::Nothing));
     }
     let mine = |owner: Option<&str>| match standalone_agent {
@@ -365,13 +349,13 @@ fn finalize_turn_state(
     state: &mut DirState,
     standalone_agent: Option<&str>,
     sub_ending: bool,
-    disp: TurnDisposition,
+    plan: TurnPlan,
     continued: bool,
     publish_ok: bool,
     reply: &Reply,
 ) {
     if let Some(agent) = standalone_agent {
-        if sub_ending && !disp.is_unfinished() && *reply == Reply::Nothing {
+        if sub_ending && plan.can_continue && *reply == Reply::Nothing {
             state.end_agent(agent, MAIN);
             state.session.ended = Some(now());
         }
@@ -379,62 +363,196 @@ fn finalize_turn_state(
         return;
     }
     let skipped_todos = continued && !state.unsaid_todos(mains).is_empty();
-    if !disp.is_unfinished()
-        && !skipped_todos
-        && publish_ok
-        && *reply == Reply::Nothing
-        && state.session.ended.is_none()
-    {
-        state.session.idle = IdleState::Idle {
-            since: now(),
-            confirmed: disp == TurnDisposition::Settled,
-        };
-    } else {
-        state.session.idle = IdleState::Busy;
+    match plan.idle {
+        IdleMark::Idle { confirmed }
+            if !skipped_todos
+                && publish_ok
+                && *reply == Reply::Nothing
+                && state.session.ended.is_none() =>
+        {
+            state.session.idle = IdleState::Idle {
+                since: now(),
+                confirmed,
+            };
+        }
+        _ => {
+            state.session.idle = IdleState::Busy;
+        }
     }
 }
 
-/// Publish the directory at turn end and, when `disp` allows, request landing.
-/// Holds have already been released before calling `land_now` (M-02).
+/// Publish the directory at turn end and, when `plan` and `may_land` allow,
+/// request landing. Returns `(entry_to_wait, publish_ok)`; `entry_to_wait`
+/// includes any active landing request already in the kernel queue (e.g. from
+/// an external `aigit land`).
 fn publish_and_land_at_turn_end(
     call: &Call,
     state: &mut DirState,
-    disp: TurnDisposition,
+    actor: &ActorRole,
+    actor_id: &str,
+    plan: TurnPlan,
 ) -> (Option<i64>, bool) {
     let out = match call.aigit.publish(&[]) {
         Ok(out) => out,
         Err(e) => {
             eprintln!("aigit-agent: 回合结束时没能记下版本：{e}");
+            record_agent_head(state, actor_id, call.place.head_fast().as_deref());
             return (None, false);
         }
     };
     let look = Look::from(&out);
     refresh(state, &call.place, &call.aigit, &look);
-    let mut asked = None;
+    let active_in_kernel = look
+        .last_entry
+        .as_ref()
+        .filter(|e| e.kind == "land" && e.is_active())
+        .map(|e| e.entry);
+    let allowed = may_land(actor, call.event);
     let version_checked = look.version.is_some()
         && state.landing.checked_version.as_deref() == look.version.as_deref();
-    match disp {
-        TurnDisposition::WaitingBackground { .. } => {
+
+    let asked = match plan.land {
+        LandAction::DeferBackground => {
             if look.version.is_some() {
                 eprintln!("aigit-agent: 后台命令还在跑，这一版先不落地");
             }
+            None
         }
-        TurnDisposition::Settled if look.version.is_some() => {
-            asked = match land_now(call, state, &look, "turn_end") {
+        LandAction::TurnEnd if allowed && look.version.is_some() => {
+            match land_now(call, state, &look) {
                 Landing::Asked(entry) => Some(entry),
-                Landing::Nothing => state.landing.requests.last().map(|r| r.entry),
+                Landing::Nothing => active_in_kernel,
                 Landing::Blocked => None,
-            };
+            }
         }
-        TurnDisposition::UnverifiedNormal if version_checked => {
-            asked = match land_now(call, state, &look, "check") {
+        LandAction::CheckedOnly if allowed && version_checked => {
+            match land_now(call, state, &look) {
                 Landing::Asked(entry) => Some(entry),
-                Landing::Nothing => state.landing.requests.last().map(|r| r.entry),
+                Landing::Nothing => active_in_kernel,
                 Landing::Blocked => None,
-            };
+            }
         }
-        _ => {}
-    }
-    record::observe(state, &look, record::head_of(&call.place, &look));
+        LandAction::CheckedOnly if plan.can_continue => active_in_kernel,
+        LandAction::TurnEnd if plan.can_continue => active_in_kernel,
+        _ => None,
+    };
+
+    let head = record::head_of(&call.place, &look);
+    record::observe(state, &look, head);
+    let final_head = state.repo.head.clone().or_else(|| call.place.head_fast());
+    record_agent_head(state, actor_id, final_head.as_deref());
     (asked, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_table_covers_host_bg_false_none_true_for_lead_and_helper() {
+        // Host says no background (`Some(false)`): ALWAYS release actor + descendants.
+        for (is_lead, settled, failed, subtree_bg) in [
+            (true, Some(true), false, true),
+            (true, None, false, true),
+            (true, Some(false), true, true),
+            (false, Some(true), false, true),
+            (false, None, false, true),
+            (false, Some(false), true, true),
+        ] {
+            let p = decide_turn(TurnInput {
+                is_lead,
+                settled,
+                host_bg: Some(false),
+                failed,
+                subtree_bg,
+            });
+            assert_eq!(p.holds, HoldAction::ReleaseSubtreeAll);
+        }
+
+        // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, no land/continue/idle.
+        let lead_bg = decide_turn(TurnInput {
+            is_lead: true,
+            settled: None,
+            host_bg: None,
+            failed: false,
+            subtree_bg: true,
+        });
+        assert_eq!(
+            lead_bg,
+            TurnPlan {
+                holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
+                land: LandAction::DeferBackground,
+                can_continue: false,
+                idle: IdleMark::Busy,
+            }
+        );
+
+        let helper_bg = decide_turn(TurnInput {
+            is_lead: false,
+            settled: None,
+            host_bg: None,
+            failed: false,
+            subtree_bg: true,
+        });
+        assert_eq!(
+            helper_bg,
+            TurnPlan {
+                holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
+                land: LandAction::None,
+                can_continue: false,
+                idle: IdleMark::Busy,
+            }
+        );
+
+        // Lead settled (`Some(true)`): land TurnEnd, release subtree, can continue, confirmed idle.
+        assert_eq!(
+            decide_turn(TurnInput {
+                is_lead: true,
+                settled: Some(true),
+                host_bg: Some(false),
+                failed: false,
+                subtree_bg: false,
+            }),
+            TurnPlan {
+                holds: HoldAction::ReleaseSubtreeAll,
+                land: LandAction::TurnEnd,
+                can_continue: true,
+                idle: IdleMark::Idle { confirmed: true },
+            }
+        );
+
+        // Lead unknown settled without bg: CheckedOnly, unconfirmed idle.
+        assert_eq!(
+            decide_turn(TurnInput {
+                is_lead: true,
+                settled: None,
+                host_bg: None,
+                failed: false,
+                subtree_bg: false,
+            }),
+            TurnPlan {
+                holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
+                land: LandAction::CheckedOnly,
+                can_continue: true,
+                idle: IdleMark::Idle { confirmed: false },
+            }
+        );
+
+        // Helper settled: never lands, stays busy, can continue to hand over own todos.
+        assert_eq!(
+            decide_turn(TurnInput {
+                is_lead: false,
+                settled: Some(true),
+                host_bg: Some(false),
+                failed: false,
+                subtree_bg: false,
+            }),
+            TurnPlan {
+                holds: HoldAction::ReleaseSubtreeAll,
+                land: LandAction::None,
+                can_continue: true,
+                idle: IdleMark::Busy,
+            }
+        );
+    }
 }

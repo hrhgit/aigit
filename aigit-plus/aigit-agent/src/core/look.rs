@@ -1,7 +1,9 @@
-//! What `aigit publish --json` and `aigit status --json` say about a work
-//! directory, in the few fields the core uses.
+//! What `aigit publish --json`, `aigit status --json`, and `aigit dirs --status --json`
+//! say about a work directory, in the structured fields the core uses.
 
+use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::Value;
+use std::path::PathBuf;
 
 /// One conflict with another open change reported by `aigit status`/`publish`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -10,6 +12,148 @@ pub struct PeerConflict {
     pub paths: Vec<String>,
     /// The other change's `opened` event sequence number when supplied by the kernel.
     pub opened_seq: Option<i64>,
+}
+
+/// Kernel queue entry for a change (`status.queue` / `entry_json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueEntry {
+    pub entry: i64,
+    pub kind: String,
+    pub state: String,
+    pub version: String,
+    pub reason: String,
+    pub main_at: Option<String>,
+    pub detail: Value,
+    pub head: Option<String>,
+}
+
+impl QueueEntry {
+    pub fn from_value(value: &Value) -> Option<QueueEntry> {
+        let entry = value["entry"].as_i64()?;
+        let state = value["state"].as_str()?.to_string();
+        let kind = value["kind"].as_str().unwrap_or("land").to_string();
+        Some(QueueEntry {
+            entry,
+            kind,
+            state,
+            version: value["version"].as_str().unwrap_or("").to_string(),
+            reason: value["reason"].as_str().unwrap_or("").to_string(),
+            main_at: text(&value["main_at"]),
+            detail: value.get("detail").cloned().unwrap_or(Value::Null),
+            head: text(&value["head"]),
+        })
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.state.as_str(),
+            "queued" | "asking" | "landing" | "waiting"
+        )
+    }
+
+    pub fn is_infra(&self) -> bool {
+        self.detail["infra"] == Value::Bool(true)
+    }
+
+    pub fn detail_paths(&self) -> Vec<String> {
+        let mut paths = strings(&self.detail["paths"]);
+        paths.sort();
+        paths.dedup();
+        paths
+    }
+
+    /// Main commit against which this rejection was evaluated: kernel top-level
+    /// `main_at` first, falling back to `detail.main` (used by pre-candidate
+    /// conflict rejections where `main_at` is null).
+    pub fn rejected_main(&self) -> Option<&str> {
+        self.main_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.detail["main"].as_str().filter(|s| !s.is_empty()))
+    }
+}
+
+/// Latest unreverted landing recorded by the kernel for a change (`status.last_landed`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LastLanded {
+    pub version: String,
+    pub head: Option<String>,
+    pub main: String,
+}
+
+impl LastLanded {
+    pub fn from_value(value: &Value) -> Option<LastLanded> {
+        let version = text(&value["version"]).filter(|s| !s.is_empty())?;
+        let main = text(&value["main"]).unwrap_or_default();
+        Some(LastLanded {
+            version,
+            head: text(&value["head"]),
+            main,
+        })
+    }
+}
+
+/// Kernel's current landing view for one work directory's change.
+/// Shared by hook refresh (`Look`), turn-end wait, `on-event` (`aigit dirs --status`),
+/// and `aigit agent status`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LandingView {
+    pub change: Option<String>,
+    pub version: Option<String>,
+    pub main: Option<String>,
+    pub last_entry: Option<QueueEntry>,
+    pub last_landed: Option<LastLanded>,
+}
+
+impl LandingView {
+    /// Whether this directory currently has an open change whose latest version
+    /// has not landed yet.
+    pub fn has_unlanded_work(&self) -> bool {
+        match (&self.change, &self.version) {
+            (Some(_), Some(ver)) => {
+                self.last_landed.as_ref().map(|ll| ll.version.as_str()) != Some(ver.as_str())
+            }
+            _ => false,
+        }
+    }
+
+    /// Parse one directory object from `aigit dirs --status --json`.
+    pub fn from_dir_status(dir_obj: &Value, top_main: Option<&str>) -> LandingView {
+        let change = text(&dir_obj["change"]);
+        let status = &dir_obj["status"];
+        let main = text(&status["main"]).or_else(|| top_main.map(str::to_string));
+        if change.is_none() || !status.is_object() {
+            return LandingView {
+                change: None,
+                version: None,
+                main,
+                last_entry: None,
+                last_landed: None,
+            };
+        }
+        LandingView {
+            change,
+            version: text(&status["version"]["commit"]),
+            main,
+            last_entry: QueueEntry::from_value(&status["queue"]),
+            last_landed: LastLanded::from_value(&status["last_landed"]),
+        }
+    }
+
+    /// Parse all directory views from one `aigit dirs --status --json` response.
+    pub fn from_dirs_status(resp: &Value) -> (DirMap<LandingView>, Option<String>) {
+        let top_main = text(&resp["main"]);
+        let map: DirMap<LandingView> = resp["dirs"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|d| {
+                let dir = PathBuf::from(d["dir"].as_str()?);
+                Some((dir, LandingView::from_dir_status(d, top_main.as_deref())))
+            })
+            .collect();
+        (map, top_main)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -37,10 +181,10 @@ pub struct Look {
     pub main_conflict: Vec<String>,
     /// Conflicts with other open changes: the other change, paths, and `opened_seq`.
     pub peers: Vec<PeerConflict>,
-    /// The change's newest landing request: entry, state, version.
-    pub queue: Option<(i64, String, String)>,
-    /// Unreverted versions of this change already recorded as landed on main.
-    pub landed: Vec<String>,
+    /// The change's newest landing request from the kernel (`status.queue`).
+    pub last_entry: Option<QueueEntry>,
+    /// The change's newest unreverted landing from the kernel (`status.last_landed`).
+    pub last_landed: Option<LastLanded>,
 }
 
 /// A string field of a JSON value, when it is one.
@@ -93,19 +237,20 @@ impl Look {
         }
         look.main_conflict.sort();
         look.main_conflict.dedup();
-        let queue = &status["queue"];
-        if let (Some(entry), Some(state)) = (queue["entry"].as_i64(), queue["state"].as_str()) {
-            let version = queue["version"].as_str().unwrap_or("").to_string();
-            look.queue = Some((entry, state.to_string(), version));
-        }
-        for item in status["landed"].as_array().into_iter().flatten() {
-            if item["reverted"].is_null()
-                && let Some(ver) = item["version"].as_str()
-                && !ver.is_empty()
-            {
-                look.landed.push(ver.to_string());
-            }
+        if look.change.is_some() {
+            look.last_entry = QueueEntry::from_value(&status["queue"]);
+            look.last_landed = LastLanded::from_value(&status["last_landed"]);
         }
         look
+    }
+
+    pub fn landing_view(&self) -> LandingView {
+        LandingView {
+            change: self.change.clone(),
+            version: self.version.clone(),
+            main: self.main.clone(),
+            last_entry: self.last_entry.clone(),
+            last_landed: self.last_landed.clone(),
+        }
     }
 }

@@ -1,11 +1,11 @@
-//! `BeforeTool` hold pre-acquisition and cross-directory visitor write helpers
-//! extracted from `hook.rs` to keep each module focused and concise.
+//! `BeforeTool` hold pre-acquisition, verification-start version snapshots,
+//! and cross-directory visitor write helpers.
 
 use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
 use super::hold::{self, BgSource};
-use super::hook::{Call, seen};
+use super::hook::{Call, handle_late_after_end, is_late_after_end, record_agent_head, seen};
 use super::place::Place;
 use super::record;
 use super::run::now;
@@ -15,10 +15,11 @@ use super::word::agent_of;
 use crate::contract::{HookEvent, Host, Reply, Tool};
 
 /// Pre-acquire kernel `aigit hold` before a declared background tool or
-/// foreground shell/multi-file tool starts executing (uses `lock_light`,
-/// logs lock errors, respects `late_after_end`, and routes cross-dir patches
-/// to the target worktree without mutating its state, reusing `where_dir`'s
-/// single `Place::locate(cwd)` result).
+/// foreground shell/multi-file tool starts executing, and snapshot the current
+/// version for foreground shell commands so `AfterTool` can verify it did not
+/// change during execution (uses `lock_light`, handles late events once via
+/// `is_late_after_end`, and routes cross-dir patches without mutating target
+/// state, reusing `where_dir`'s single `Place::locate(cwd)` result).
 pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) {
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(resolved) = where_dir::resolve(event, cwd) else {
@@ -65,38 +66,45 @@ pub(super) fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) 
         }
     };
     hold::expire_stale(&mut locked.state, at);
-    let late_after_end = match seen(&mut locked, &place, host, event, at) {
-        Ok(late) => late,
-        Err(e) => {
-            eprintln!("aigit-agent: {e}");
-            return;
-        }
-    };
-    if !late_after_end {
-        if tool.background {
-            hold::acquire_background(
-                &mut locked.state,
-                &place,
-                &agent,
-                BgSource::Provisional {
-                    tool_id: tool.id.clone(),
-                    task_id: host.tool_task_id(event),
-                },
-                at,
-                config.background_hold,
-            );
-        } else {
-            hold::acquire_foreground(
-                &mut locked.state,
-                &place,
-                visitor_target.as_ref().map(|p| p.root.as_path()),
-                &agent,
-                tool.id.as_deref(),
-                visitor_target.is_none() && host.may_promote_foreground_to_async(tool),
-                host.tool_task_id(event),
-                at,
-                config.foreground_hold,
-            );
+    if is_late_after_end(&locked.state, event) {
+        handle_late_after_end(&mut locked, &place, event, at);
+        return;
+    }
+    if let Err(e) = seen(&mut locked, &place, host, event, at) {
+        eprintln!("aigit-agent: {e}");
+        return;
+    }
+    record_agent_head(&mut locked.state, &agent, place.head_fast().as_deref());
+    if tool.background {
+        hold::acquire_background(
+            &mut locked.state,
+            &place,
+            &agent,
+            BgSource::Provisional {
+                tool_id: tool.id.clone(),
+                task_id: host.tool_task_id(event),
+            },
+            at,
+            config.background_hold,
+        );
+    } else {
+        hold::acquire_foreground(
+            &mut locked.state,
+            &place,
+            visitor_target.as_ref().map(|p| p.root.as_path()),
+            &agent,
+            tool.id.as_deref(),
+            visitor_target.is_none() && host.may_promote_foreground_to_async(tool),
+            host.tool_task_id(event),
+            at,
+            config.foreground_hold,
+        );
+        if visitor_target.is_none()
+            && tool.command.is_some()
+            && let Some(ver) = locked.state.repo.version.clone()
+        {
+            let key = hold::tool_key(&agent, tool.id.as_deref());
+            locked.state.landing.record_check_start(key, ver);
         }
     }
     if let Err(e) = locked.save(false) {

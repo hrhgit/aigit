@@ -8,12 +8,14 @@
 use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
+use super::look::LandingView;
 use super::place::{self, Place};
-use super::run::now;
+use super::run::{Aigit, now};
 use super::state::{self, DirState, ReadResult};
 use super::tell::failure;
 use super::word::CORE;
 use super::words;
+use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -61,10 +63,12 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let config = OnceCell::new();
     let get_config = || config.get_or_init(|| Config::load_for(&place));
     let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
+    let views = fetch_kernel_views(&place, &states, fast_plugin, &get_config);
+    let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
     let dirs: Vec<Value> = if fast_plugin {
         states
             .iter()
-            .map(|s| dir_json(s, None, &get_config))
+            .map(|s| dir_json(s, view_of(s), None, &get_config))
             .collect()
     } else {
         let prints = footprint::of_all(&place, &states);
@@ -72,7 +76,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .iter()
             .zip(&prints)
             .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
-            .map(|(s, f)| dir_json(s, Some(f), &get_config))
+            .map(|(s, f)| dir_json(s, view_of(s), Some(f), &get_config))
             .collect()
     };
     let labels = dir_labels(&dirs);
@@ -162,12 +166,67 @@ fn dir_labels(dirs: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.
+/// In `AIGIT_IN_PLUGIN_STATUS=1` fast mode, only queries the kernel when some
+/// directory with an open change is ended, idle, or has a dormant caught-up
+/// candidate so active worktrees stay O(0) git subprocesses.
+fn fetch_kernel_views<'a>(
+    place: &Place,
+    states: &[DirState],
+    fast_plugin: bool,
+    config: &impl Fn() -> &'a Config,
+) -> Option<DirMap<LandingView>> {
+    if states.is_empty() {
+        return None;
+    }
+    if fast_plugin {
+        let t = now();
+        let needs_check = states.iter().any(|s| {
+            if s.repo.change.is_none() {
+                return false;
+            }
+            if s.session.ended.is_some() || s.session.idle.is_idle() {
+                return true;
+            }
+            let has_caught_up = s
+                .inbox
+                .words
+                .iter()
+                .any(|w| !w.done() && w.from == CORE && caught_up::is_key(&w.key));
+            has_caught_up && t.saturating_sub(s.session.last_hook) >= config().alarm_after
+        });
+        if !needs_check {
+            return None;
+        }
+    }
+    Aigit::new(&place.root)
+        .json(&["dirs", "--status"])
+        .ok()
+        .map(|resp| LandingView::from_dirs_status(&resp).0)
+}
+
+fn dir_has_unlanded_work(s: &DirState, view: Option<&LandingView>) -> bool {
+    match view {
+        Some(v) => v.has_unlanded_work(),
+        None => s.repo.change.is_some() && s.repo.version.is_some(),
+    }
+}
+
+fn dir_has_active_landing(view: Option<&LandingView>) -> bool {
+    view.and_then(|v| v.last_entry.as_ref())
+        .is_some_and(|e| e.kind == "land" && e.is_active())
+}
+
 /// Words not done yet, the core's and other plugins', with whose they are
 /// (`owner`: `null` nobody's yet, `""` the main agent, else a subagent).
 /// `reason` is `unconfirmed` while words wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
 /// else `waiting`.
-fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
+fn held<'a>(
+    s: &DirState,
+    view: Option<&LandingView>,
+    config: &impl Fn() -> &'a Config,
+) -> Vec<Value> {
     if !s.inbox.words.iter().any(|w| !w.done()) {
         return Vec::new();
     }
@@ -177,8 +236,9 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
         .iter()
         .any(|w| !w.done() && w.from == CORE && caught_up::is_key(&w.key));
     let t = now();
-    let no_active_work =
-        !s.has_unlanded_work() && s.landing.requests.is_empty() && s.repo.main_conflict.is_none();
+    let no_active_work = !dir_has_unlanded_work(s, view)
+        && !dir_has_active_landing(view)
+        && s.repo.main_conflict.is_none();
     let dormant_caught_up = has_caught_up
         && (s.session.ended.is_some()
             || !Path::new(&s.dir).is_dir()
@@ -221,16 +281,23 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
 }
 
 /// Alarms kept in the state, and those that hold now.
-fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) -> Vec<Value> {
+fn alarms<'a>(
+    s: &DirState,
+    view: Option<&LandingView>,
+    held: &[Value],
+    config: &impl Fn() -> &'a Config,
+) -> Vec<Value> {
     let mut out: Vec<Value> = s
         .inbox
         .alarms
         .iter()
         .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
         .collect();
+    let has_unlanded = dir_has_unlanded_work(s, view);
+    let has_active = dir_has_active_landing(view);
     let unfinished = held.iter().any(|p| p["todo"] == true)
-        || s.has_unlanded_work()
-        || !s.landing.requests.is_empty()
+        || has_unlanded
+        || has_active
         || s.repo.main_conflict.is_some();
     if let Some(ended) = s.session.ended
         && unfinished
@@ -261,8 +328,8 @@ fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) ->
     // `unlanded` alarm so humans notice stranded edits in `aigit status`.
     if s.session.ended.is_none()
         && let Some(idle) = s.session.idle.since()
-        && s.has_unlanded_work()
-        && s.landing.requests.is_empty()
+        && has_unlanded
+        && !has_active
         && s.repo.main_conflict.is_none()
     {
         let t = now();
@@ -279,22 +346,22 @@ fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) ->
 
 fn dir_json<'a>(
     s: &DirState,
+    view: Option<&LandingView>,
     print: Option<&Footprint>,
     config: &impl Fn() -> &'a Config,
 ) -> Value {
-    let held = held(s, config);
-    let alarms = alarms(s, &held, config);
+    let held = held(s, view, config);
+    let alarms = alarms(s, view, &held, config);
     let conflict = s
         .repo
         .main_conflict
         .as_ref()
         .map(|c| json!({"paths": c.paths, "count": c.count, "since": c.since}));
-    let landing: Vec<Value> = s
-        .landing
-        .requests
-        .iter()
-        .map(|r| json!({"entry": r.entry, "version": r.version, "signal": r.signal, "at": r.at}))
-        .collect();
+    let landing: Vec<Value> = view
+        .and_then(|v| v.last_entry.as_ref())
+        .filter(|e| e.kind == "land" && e.is_active())
+        .map(|e| vec![json!({"entry": e.entry, "version": e.version, "state": e.state})])
+        .unwrap_or_default();
     let woken = s
         .session
         .woken

@@ -1,20 +1,22 @@
 //! `on-event`: aigit hands over new events. They update each concerned
 //! directory's durable state (`main`, main conflicts, finished landings,
 //! dropped-landing notes, queue alarms) and mark it `stirred` so the next
-//! hook refreshes catch-up state; `aigit agent status` reads these saved
-//! states directly instead of spawning per-directory refreshes. Idle sessions
-//! are woken afterward without holding directory state locks across I/O.
+//! hook refreshes catch-up state. For landing outcome events (`landed`,
+//! `rejected`, `canceled`, `noop`), one batched `aigit dirs --status --json`
+//! call fetches live kernel [`LandingView`]s for all directories and runs the
+//! same `outcome::settle` function used by hooks. Idle sessions are woken
+//! afterward without holding directory state locks across I/O.
 
 use super::conflict;
 use super::events_targets::resolve_targets;
-use super::look::strings;
-use super::outcome::{self, EntryOutcome, FailureDetail};
+use super::look::{LandingView, strings};
+use super::outcome;
 use super::place::Place;
-use super::run::now;
+use super::run::{Aigit, now};
 use super::state::{self, DirState};
 use super::word::{CORE, Word};
 use super::{wake, words};
-use aigit_plugin_kit::git as kit_git;
+use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
@@ -34,6 +36,10 @@ const WANTED: &str = "conflict_found conflict_cleared landed rejected noop cance
 const MAX_WORKERS: usize = 8;
 /// Total time budget before `wake_all` stops starting new wake attempts (M-14).
 const WAKE_BUDGET: Duration = Duration::from_secs(10);
+
+fn is_landing_event_kind(kind: &str) -> bool {
+    matches!(kind, "landed" | "rejected" | "canceled" | "noop")
+}
 
 /// Read the events on standard input; the exit code says whether they
 /// were taken care of.
@@ -71,8 +77,29 @@ pub fn on_event() -> i32 {
         return 0;
     }
 
-    let (wake_dirs, saved, failed) =
-        update_targets(&data, &live_targets, &events, &change_dirs, &current_open);
+    let has_landing = events
+        .iter()
+        .any(|ev| ev["kind"].as_str().is_some_and(is_landing_event_kind));
+    let views = if has_landing {
+        match Aigit::new(&cwd).json(&["dirs", "--status"]) {
+            Ok(resp) => Some(LandingView::from_dirs_status(&resp).0),
+            Err(e) => {
+                eprintln!("aigit-agent: 没能读取各目录现状：{e}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+
+    let (wake_dirs, saved, failed) = update_targets(
+        &data,
+        &live_targets,
+        &events,
+        &change_dirs,
+        &current_open,
+        views.as_ref(),
+    );
     if saved > 0 {
         state::sync_dirs(&data);
     }
@@ -92,10 +119,11 @@ fn update_targets(
     events: &[Value],
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
+    views: Option<&DirMap<LandingView>>,
 ) -> (Vec<String>, usize, usize) {
     if targets.len() == 1 {
         let mut wake_dirs = Vec::new();
-        return match update_one(data, &targets[0], events, change_dirs, current_open) {
+        return match update_one(data, &targets[0], events, change_dirs, current_open, views) {
             Ok((saved, should_wake)) => {
                 if should_wake {
                     wake_dirs.push(targets[0].clone());
@@ -122,7 +150,7 @@ fn update_targets(
                     let Some(dir) = targets.get(idx) else {
                         break;
                     };
-                    match update_one(data, dir, events, change_dirs, current_open) {
+                    match update_one(data, dir, events, change_dirs, current_open, views) {
                         Ok((did_save, should_wake)) => {
                             if did_save {
                                 saved.fetch_add(1, Ordering::Relaxed);
@@ -156,7 +184,12 @@ fn needs_writers_for_dir(
     dir: &str,
     events: &[Value],
     change_dirs: &HashMap<String, BTreeSet<String>>,
+    views: Option<&DirMap<LandingView>>,
 ) -> bool {
+    let view_has_rejection = views
+        .and_then(|m| m.get(Path::new(dir)))
+        .and_then(|v| v.last_entry.as_ref())
+        .is_some_and(|e| e.kind == "land" && e.state == "rejected");
     events.iter().any(|ev| {
         let seq = ev["seq"].as_i64().unwrap_or(0);
         if seq > 0 && seq <= state.inbox.event_seq {
@@ -165,20 +198,20 @@ fn needs_writers_for_dir(
         let kind = ev["kind"].as_str().unwrap_or("");
         let change = ev["change"].as_str();
         let data = &ev["data"];
-        let entry = data["entry"].as_i64();
         match kind {
-            "conflict_found" => {
-                data["with"].is_null() && owns(state, dir, change, entry, change_dirs)
-            }
-            "rejected" | "canceled" => owns(state, dir, change, entry, change_dirs),
+            "conflict_found" => data["with"].is_null() && owns(state, dir, change, change_dirs),
+            "rejected" | "canceled" => owns(state, dir, change, change_dirs),
+            "landed" | "noop" => view_has_rejection && owns(state, dir, change, change_dirs),
             "queue_alarm" => {
-                change.is_some() && entry.is_some() && owns(state, dir, change, entry, change_dirs)
+                change.is_some()
+                    && data["entry"].as_i64().is_some()
+                    && owns(state, dir, change, change_dirs)
             }
             "landings_dropped" => data["carriers"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|c| owns(state, dir, c["change"].as_str(), None, change_dirs)),
+                .any(|c| owns(state, dir, c["change"].as_str(), change_dirs)),
             _ => false,
         }
     })
@@ -192,6 +225,7 @@ fn update_one(
     events: &[Value],
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
+    views: Option<&DirMap<LandingView>>,
 ) -> Result<(bool, bool), ()> {
     let mut locked = match state::lock_light(data, dir) {
         Ok(locked) => locked,
@@ -209,7 +243,7 @@ fn update_one(
         let should_wake = wake::may_wake(&locked.state) && locked.state.inbox.wake_dirty;
         return Ok((false, should_wake));
     }
-    if needs_writers_for_dir(&locked.state, dir, events, change_dirs)
+    if needs_writers_for_dir(&locked.state, dir, events, change_dirs, views)
         && let Err(e) = locked.ensure_seen_loaded()
     {
         eprintln!("aigit-agent: {dir}: {e}");
@@ -217,7 +251,14 @@ fn update_one(
     }
     locked.state.inbox.stirred.get_or_insert(now());
     locked.state.inbox.stir_seq = locked.state.inbox.stir_seq.wrapping_add(1);
-    apply_events(&mut locked.state, dir, events, change_dirs, current_open);
+    apply_events(
+        &mut locked.state,
+        dir,
+        events,
+        change_dirs,
+        current_open,
+        views,
+    );
     // Only invoke `wake::ring_dir` when this directory is wake-eligible AND
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs (M-01).
@@ -232,15 +273,18 @@ fn update_one(
 }
 
 /// Apply all events in `events` relevant to `dir` in order, skipping any
-/// already applied (`seq <= state.event_seq`).
+/// already applied (`seq <= state.event_seq`), then reconcile landing outcomes
+/// from the batched kernel [`LandingView`] via `outcome::settle`.
 fn apply_events(
     state: &mut DirState,
     dir: &str,
     events: &[Value],
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
+    views: Option<&DirMap<LandingView>>,
 ) {
     let mut max_seq = state.inbox.event_seq;
+    let mut settle_landing = false;
     for ev in events {
         let seq = ev["seq"].as_i64().unwrap_or(0);
         if seq > 0 && seq <= state.inbox.event_seq {
@@ -249,23 +293,32 @@ fn apply_events(
         if seq > max_seq {
             max_seq = seq;
         }
-        apply_one(state, dir, ev, change_dirs, current_open);
+        if apply_one(state, dir, ev, change_dirs, current_open) {
+            settle_landing = true;
+        }
+    }
+    if settle_landing
+        && let Some(view) = views.and_then(|m| m.get(Path::new(dir)))
+        && let Some(place) = Place::locate(Path::new(dir))
+    {
+        outcome::settle(state, &place, view);
     }
     state.inbox.event_seq = max_seq;
 }
 
+/// Apply one non-landing event; returns `true` when this event is a landing
+/// outcome event (`landed`/`rejected`/`canceled`/`noop`) concerning `dir`.
 fn apply_one(
     state: &mut DirState,
     dir: &str,
     ev: &Value,
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
-) {
+) -> bool {
     let kind = ev["kind"].as_str().unwrap_or("");
     let change = ev["change"].as_str();
     let data = &ev["data"];
-    let entry = data["entry"].as_i64();
-    let mine = owns(state, dir, change, entry, change_dirs);
+    let mine = owns(state, dir, change, change_dirs);
     match kind {
         "main_advanced" => {
             if let Some(to) = data["to"].as_str() {
@@ -281,56 +334,10 @@ fn apply_one(
             if let Some(main) = data["main"].as_str() {
                 state.repo.main = Some(main.to_string());
             }
-            if mine {
-                outcome::apply_entry_outcome(
-                    state,
-                    entry,
-                    EntryOutcome::Landed {
-                        version: data["version"].as_str(),
-                    },
-                    |_| Vec::new(),
-                    false,
-                );
-            }
+            return mine;
         }
-        "noop" if mine => {
-            outcome::apply_entry_outcome(
-                state,
-                entry,
-                EntryOutcome::Noop {
-                    version: data["version"].as_str(),
-                },
-                |_| Vec::new(),
-                false,
-            );
-        }
-        "rejected" | "canceled" if mine => {
-            let version = data["version"].as_str();
-            let reason_code = data["reason"].as_str().unwrap_or("");
-            let why_text = outcome::why(data);
-            let entry_main = data["detail"]["main"].as_str();
-            let mut detail_paths = strings(&data["detail"]["paths"]);
-            detail_paths.sort();
-            detail_paths.dedup();
-            let detail = FailureDetail {
-                reason_code,
-                why_text: &why_text,
-                main_commit: if kind == "rejected" { entry_main } else { None },
-                paths: &detail_paths,
-                infra: data["detail"]["infra"] == Value::Bool(true),
-            };
-            let res = if kind == "rejected" {
-                EntryOutcome::Rejected { version, detail }
-            } else {
-                EntryOutcome::Canceled { version, detail }
-            };
-            outcome::apply_entry_outcome(
-                state,
-                entry,
-                res,
-                |ver| version_files(Path::new(dir), ver),
-                false,
-            );
+        "rejected" | "canceled" | "noop" => {
+            return mine;
         }
         "conflict_found" if mine && data["with"].is_null() => {
             if state.repo.change.is_none() || state.repo.change.as_deref() == change {
@@ -354,20 +361,21 @@ fn apply_one(
         "landings_dropped" => {
             for carrier in data["carriers"].as_array().into_iter().flatten() {
                 let c = carrier["change"].as_str();
-                if owns(state, dir, c, None, change_dirs) {
+                if owns(state, dir, c, change_dirs) {
                     apply_dropped(state, carrier);
                 }
             }
         }
         "queue_alarm" => {
-            if let (Some(c), Some(id)) = (change, entry)
-                && owns(state, dir, Some(c), Some(id), change_dirs)
+            if let (Some(c), Some(id)) = (change, data["entry"].as_i64())
+                && owns(state, dir, Some(c), change_dirs)
             {
-                apply_queue_alarm(state, dir, c, id, data);
+                apply_queue_alarm(state, dir, id, data);
             }
         }
         _ => {}
     }
+    false
 }
 
 fn apply_dropped(state: &mut DirState, carrier: &Value) {
@@ -380,20 +388,14 @@ fn apply_dropped(state: &mut DirState, carrier: &Value) {
     state.put(Word::new(CORE, DROPPED, false, paths, text), false);
 }
 
-fn apply_queue_alarm(state: &mut DirState, dir: &str, _change: &str, entry: i64, data: &Value) {
+fn apply_queue_alarm(state: &mut DirState, dir: &str, entry: i64, data: &Value) {
     let version = data["version"].as_str().unwrap_or("");
     let qstate = data["state"].as_str().unwrap_or("queued");
     let waited = data["waited"].as_i64().unwrap_or(0);
     let ahead = data["ahead"].as_i64().unwrap_or(0);
     let by = data["by"].as_str();
     let message = data["message"].as_str();
-    let paths = state
-        .landing
-        .requests
-        .iter()
-        .find(|r| r.entry == entry && !r.files.is_empty())
-        .map(|r| r.files.clone())
-        .unwrap_or_else(|| version_files(Path::new(dir), version));
+    let paths = outcome::version_files(Path::new(dir), version);
     // Non-blocking note: never hung without files so it never interrupts
     // unrelated work, blocks Stop, or wakes an idle session (M-20).
     if paths.is_empty() {
@@ -404,34 +406,17 @@ fn apply_queue_alarm(state: &mut DirState, dir: &str, _change: &str, entry: i64,
     state.put(word, false);
 }
 
-/// Files changed by a version commit (relative to its sole parent, its base).
-fn version_files(dir: &Path, version: &str) -> Vec<String> {
-    if version.is_empty() {
-        return Vec::new();
-    }
-    let parent = format!("{version}^");
-    let mut files = kit_git::diff_names(dir, &parent, version).unwrap_or_default();
-    files.sort();
-    files.dedup();
-    files
-}
-
 fn owns(
     state: &DirState,
     dir: &str,
     change: Option<&str>,
-    entry: Option<i64>,
     change_dirs: &HashMap<String, BTreeSet<String>>,
 ) -> bool {
-    if let Some(c) = change {
-        if state.repo.change.as_deref() == Some(c) {
-            return true;
-        }
-        if change_dirs.get(c).is_some_and(|dirs| dirs.contains(dir)) {
-            return true;
-        }
-    }
-    entry.is_some_and(|id| state.landing.requests.iter().any(|r| r.entry == id))
+    let Some(c) = change else {
+        return false;
+    };
+    state.repo.change.as_deref() == Some(c)
+        || change_dirs.get(c).is_some_and(|dirs| dirs.contains(dir))
 }
 
 fn wake_all(data: &Path, dirs: &[String]) {

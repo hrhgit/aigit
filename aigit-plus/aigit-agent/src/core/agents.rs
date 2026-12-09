@@ -163,7 +163,6 @@ impl DirState {
         if head.is_empty() || files.is_empty() {
             return;
         }
-        let batch = &self.landing.batch;
         let seen = self.session.seen.entry(agent.to_string()).or_default();
         let order = self
             .session
@@ -183,7 +182,7 @@ impl DirState {
                 continue;
             }
             if seen.len() >= MAX_WRITERS
-                && let Some(victim) = pick_lru_victim(order, seen, batch, files)
+                && let Some(victim) = pick_lru_victim(order, seen, &[], files)
             {
                 seen.remove(&victim);
             }
@@ -216,7 +215,7 @@ impl DirState {
                 && let Some(victim) = pick_lru_victim(
                     &mut self.session.writers_order,
                     &self.session.writers,
-                    &self.landing.batch,
+                    &[],
                     files,
                 )
             {
@@ -369,7 +368,7 @@ impl DirState {
         self.session.last_files.remove(agent);
         self.session.holds.retain(|h| h.agent != agent);
         self.session.deferred_notes.retain(|n| n.agent != agent);
-        self.landing.subagent_steps.remove(agent);
+        self.session.agent_heads.remove(agent);
     }
 
     /// Completely forget `id`: clean up all its data across every table,
@@ -484,8 +483,7 @@ impl DirState {
             }
         });
         self.session.clear_on_end(at);
-        self.landing.subagent_steps.clear();
-        self.landing.has_before_model = false;
+        self.landing.check_starts.clear();
     }
 }
 

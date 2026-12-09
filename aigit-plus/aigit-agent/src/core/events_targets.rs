@@ -26,7 +26,6 @@ pub(super) fn resolve_targets(
         .map(|s| (PathBuf::from(&s.dir), s.dir.clone()))
         .collect();
     let mut change_dirs: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
     let mut current_open: HashMap<String, Option<String>> = HashMap::new();
     for s in &known {
         if let Some(c) = &s.repo.change {
@@ -35,16 +34,9 @@ pub(super) fn resolve_targets(
                 .or_default()
                 .insert(s.dir.clone());
         }
-        for req in &s.landing.requests {
-            entry_dirs
-                .entry(req.entry)
-                .or_default()
-                .insert(s.dir.clone());
-        }
     }
 
     let mut changes = BTreeSet::new();
-    let mut entries = BTreeSet::new();
     let mut everyone = false;
     for ev in events {
         let kind = ev["kind"].as_str().unwrap_or("");
@@ -53,9 +45,6 @@ pub(super) fn resolve_targets(
         }
         if let Some(c) = ev["change"].as_str() {
             changes.insert(c.to_string());
-        }
-        if let Some(id) = ev["data"]["entry"].as_i64() {
-            entries.insert(id);
         }
         if kind == "landings_dropped" {
             for carrier in ev["data"]["carriers"].as_array().into_iter().flatten() {
@@ -109,11 +98,6 @@ pub(super) fn resolve_targets(
                 out.extend(ds.iter().cloned());
             }
         }
-        for id in &entries {
-            if let Some(ds) = entry_dirs.get(id) {
-                out.extend(ds.iter().cloned());
-            }
-        }
         out
     };
     (targets.into_iter().collect(), change_dirs, current_open)
@@ -151,7 +135,7 @@ fn resolve_closed_changes(
                 }
             }
         }
-        Err(e) if e.starts_with("usage:") => {
+        Err(e) if e.is_code("usage") => {
             for id in missing {
                 if let Ok(out) = aigit.json(&["show", id])
                     && let Some(path) = origin_path(&out["dir"])

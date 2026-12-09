@@ -224,11 +224,23 @@ fn split_unquoted_and(s: &str) -> Vec<&str> {
 
 fn command_words(segment: &str) -> Vec<&str> {
     let mut words: Vec<&str> = segment.split_whitespace().collect();
-    while words.first().is_some_and(|w| is_wrapper(w)) {
-        words.remove(0);
-    }
-    if words.first() == Some(&"timeout") {
-        words.drain(..2.min(words.len()));
+    loop {
+        if words.first().is_some_and(|w| is_wrapper(w)) {
+            words.remove(0);
+        } else if words.first() == Some(&"timeout") {
+            words.remove(0);
+            while words.first().is_some_and(|w| w.starts_with('-')) {
+                let flag = words.remove(0);
+                if matches!(flag, "-s" | "-k" | "--signal" | "--kill-after") && !words.is_empty() {
+                    words.remove(0);
+                }
+            }
+            if !words.is_empty() {
+                words.remove(0);
+            }
+        } else {
+            break;
+        }
     }
     words
 }
@@ -248,6 +260,9 @@ mod tests {
             "echo 'foo || bar' && cargo clippy",
             "cargo test -- --nocapture; cargo check",
             "timeout 60 cargo test",
+            "timeout 60 env VAR=1 cargo test",
+            "timeout -s KILL 60 cargo test",
+            "env FOO=1 timeout --signal=KILL 30 cargo check",
         ] {
             assert!(is_check(cmd, &[]), "expected check: {cmd}");
         }

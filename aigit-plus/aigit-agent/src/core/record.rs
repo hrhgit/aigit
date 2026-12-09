@@ -53,12 +53,6 @@ pub fn after_tool(state: &DirState, place: &Place, aigit: &Aigit, tool: &Tool) -
     };
     let look = Look::from(&out);
     step.before = before(state, &look);
-    if tool.ok == Some(false) && paths.is_some() && look.published.is_none() {
-        // A file-writing tool that failed without changing disk wrote nothing (S-10).
-        step.writes.clear();
-        step.look = Some(look);
-        return step;
-    }
     let base_moved = {
         let old = state
             .repo
@@ -68,6 +62,19 @@ pub fn after_tool(state: &DirState, place: &Place, aigit: &Aigit, tool: &Tool) -
         let new = look.version_base.as_deref().or(look.base.as_deref());
         matches!((old, new), (Some(o), Some(n)) if o != n)
     };
+    if tool.ok == Some(false) && paths.is_some() {
+        let catch_up_only = look.published.is_some()
+            && step.before.is_some()
+            && base_moved
+            && changed(state, place, &look, step.before.as_deref()).is_empty();
+        if look.published.is_none() || catch_up_only {
+            // A file-writing tool that failed without changing user files wrote nothing (S-10).
+            step.writes.clear();
+            step.catch_up_only = catch_up_only;
+            step.look = Some(look);
+            return step;
+        }
+    }
     step.files = match paths {
         Some(_) => step.writes.clone(),
         None => changed(state, place, &look, step.before.as_deref()),
@@ -156,20 +163,21 @@ pub fn clean(place: &Place) -> bool {
     git(&place.root, &["status", "--porcelain"]).is_ok_and(|out| out.trim().is_empty())
 }
 
-/// The subject of the newest commit made by this directory since `state.head`
-/// (ignoring commits from main and aigit's own catch-up merges), when HEAD
-/// moved and nothing is left uncommitted. When `state.head` is `None` (first
-/// `AfterTool` after fresh/recovered state, M-17) and a shell-like tool ran,
-/// falls back to `look.base` as the comparison baseline.
+/// The subject of the newest commit made by this directory since `prev_head`
+/// (the HEAD recorded at this agent's previous admitted hook), ignoring commits
+/// from main and aigit's own catch-up merges, when HEAD moved and nothing is
+/// left uncommitted. When `prev_head` is `None` (first `AfterTool` after
+/// fresh/recovered state, M-17) and a shell-like tool ran, falls back to
+/// `look.base` as the comparison baseline.
 pub fn committed_subject(
-    state: &DirState,
+    prev_head: Option<&str>,
     place: &Place,
     look: &Look,
     head: Option<&str>,
     may_have_committed: bool,
 ) -> Option<String> {
     let new = head?;
-    let old = match state.repo.head.as_deref() {
+    let old = match prev_head {
         Some(old) => old,
         None if may_have_committed && look.version.is_some() => look.base.as_deref()?,
         None => return None,
@@ -182,24 +190,41 @@ pub fn committed_subject(
 }
 
 /// Subject of the newest unlanded local commit made on this directory's branch
-/// (between `base`/`landed_head` and `HEAD`, skipping aigit catch-up merges),
-/// used by non-commit landing signals (#97) so agent-written commit messages are
-/// preserved instead of falling back to `dir：files`. Runs zero `git` commands
-/// when `HEAD == base` or `HEAD == landed_head`.
+/// (between `base` / kernel `last_landed.head` and `HEAD`, skipping aigit
+/// catch-up merges), used by non-commit landing signals (#97) so agent-written
+/// commit messages are preserved instead of falling back to `dir：files`.
+/// Runs zero `git` commands when `HEAD == base` or `HEAD == last_landed.head`.
 pub fn unlanded_branch_subject(state: &DirState, place: &Place, look: &Look) -> Option<String> {
     let head = look.head.as_deref().or(state.repo.head.as_deref())?;
     let base = look.base.as_deref().or(state.repo.base.as_deref())?;
-    if head == base || state.landing.landed_head.as_deref() == Some(head) {
+    let landed_head = look.last_landed.as_ref().and_then(|ll| ll.head.as_deref());
+    if head == base || landed_head == Some(head) {
+        return None;
+    }
+    // If a previous change landed and closed via a catch-up merge commit
+    // `[old_commit, main]`, the new change has `last_landed == None` while
+    // `HEAD`'s tree already equals `base`'s tree; do not reuse that old title.
+    if same_tree(place, head, base) {
         return None;
     }
     let mut stop = vec![base];
-    if let Some(lh) = state.landing.landed_head.as_deref()
+    if let Some(lh) = landed_head
         && !lh.is_empty()
         && lh != base
     {
         stop.push(lh);
     }
     own_commit_subject(place, head, &stop, Some(base)).filter(|s| !s.trim().is_empty())
+}
+
+fn same_tree(place: &Place, a: &str, b: &str) -> bool {
+    let ta = format!("{a}^{{tree}}");
+    let tb = format!("{b}^{{tree}}");
+    let Ok(out) = git(&place.root, &["rev-parse", &ta, &tb]) else {
+        return false;
+    };
+    let mut lines = out.lines();
+    matches!((lines.next(), lines.next(), lines.next()), (Some(x), Some(y), None) if x == y)
 }
 
 /// Find the subject of the newest commit reachable from `new` that is not
@@ -210,7 +235,12 @@ pub fn own_commit_subject(
     exclude: &[&str],
     base: Option<&str>,
 ) -> Option<String> {
-    let mut args = vec!["log", "--format=%P%x1f%s", new, "--not"];
+    let mut args = vec![
+        "log",
+        "--format=%P%x1f%s%x1f%(trailers:key=Aigit-Catch-Up,valueonly,separator=%x2c)%x00",
+        new,
+        "--not",
+    ];
     args.extend_from_slice(exclude);
     if let Some(base) = base
         && !exclude.contains(&base)
@@ -218,29 +248,48 @@ pub fn own_commit_subject(
         args.push(base);
     }
     let out = git(&place.root, &args).ok()?;
-    for line in out.lines() {
-        let Some((parents, subject)) = line.split_once('\x1f') else {
+    for entry in out.split('\0') {
+        let entry = entry.trim_start_matches(['\n', '\r']);
+        if entry.is_empty() {
+            continue;
+        }
+        let mut parts = entry.splitn(3, '\x1f');
+        let (Some(parents), Some(subject), Some(trailer)) =
+            (parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
-        if !is_catch_up_merge(parents, subject) {
+        if !is_catch_up_merge(parents, subject, trailer) {
             return Some(subject.to_string());
         }
     }
     None
 }
 
-/// Whether a commit is a catch-up merge created by aigit (`finalize`):
-/// two parents `[head, main]` and subject `aigit: 并入主干 <main-prefix>`.
-fn is_catch_up_merge(parents: &str, subject: &str) -> bool {
+/// Whether a commit is a catch-up merge created by aigit (`apply.rs`):
+/// two parents `[head, main]` and an `Aigit-Catch-Up: <main>` trailer
+/// (with centralized legacy-title fallback for pre-trailer commits).
+fn is_catch_up_merge(parents: &str, subject: &str, catch_up_trailer: &str) -> bool {
     let mut ps = parents.split_whitespace();
     let (Some(_p1), Some(p2), None) = (ps.next(), ps.next(), ps.next()) else {
         return false;
     };
+    let trailer = catch_up_trailer.trim();
+    if !trailer.is_empty() {
+        return trailer.split(',').map(str::trim).any(|v| v == p2);
+    }
+    is_legacy_catch_up_merge_subject(p2, subject)
+}
+
+/// 兼容过渡：旧版 `aigit` 建并入主干合并提交时未带 `Aigit-Catch-Up` trailer，
+/// 只写中文标题 `aigit: 并入主干 <main 前缀>`。
+/// 删除条件：所有工作目录的未落地提交里不再有旧式并入提交后删掉此函数。
+fn is_legacy_catch_up_merge_subject(second_parent: &str, subject: &str) -> bool {
     let Some(rest) = subject.strip_prefix("aigit: 并入主干 ") else {
         return false;
     };
     let rest = rest.trim();
-    !rest.is_empty() && p2.starts_with(rest)
+    !rest.is_empty() && second_parent.starts_with(rest)
 }
 
 /// The directory works on another change now (the old one landed or was
@@ -275,22 +324,38 @@ mod tests {
     use super::is_catch_up_merge;
 
     #[test]
-    fn catch_up_merge_matches_only_aigit_two_parent_merges() {
+    fn catch_up_merge_matches_trailer_and_legacy_subject() {
+        // Structured `Aigit-Catch-Up` trailer matches regardless of subject wording.
         assert!(is_catch_up_merge(
             "1111111111111111 222222222222abcd",
-            "aigit: 并入主干 222222222222"
-        ));
-        assert!(!is_catch_up_merge(
-            "1111111111111111 222222222222abcd",
-            "Merge branch 'aigit/main' into aigit/a"
-        ));
-        assert!(!is_catch_up_merge(
-            "222222222222abcd",
-            "aigit: 并入主干 222222222222"
+            "any custom subject",
+            "222222222222abcd\n"
         ));
         assert!(!is_catch_up_merge(
             "1111111111111111 333333333333abcd",
-            "aigit: 并入主干 222222222222"
+            "aigit: 并入主干 333333333333",
+            "222222222222abcd"
+        ));
+        // Centralized legacy title fallback when trailer is absent.
+        assert!(is_catch_up_merge(
+            "1111111111111111 222222222222abcd",
+            "aigit: 并入主干 222222222222",
+            ""
+        ));
+        assert!(!is_catch_up_merge(
+            "1111111111111111 222222222222abcd",
+            "Merge branch 'aigit/main' into aigit/a",
+            ""
+        ));
+        assert!(!is_catch_up_merge(
+            "222222222222abcd",
+            "aigit: 并入主干 222222222222",
+            "222222222222abcd"
+        ));
+        assert!(!is_catch_up_merge(
+            "1111111111111111 333333333333abcd",
+            "aigit: 并入主干 222222222222",
+            ""
         ));
     }
 }

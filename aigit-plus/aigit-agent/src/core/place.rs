@@ -1,12 +1,10 @@
-//! Where a hook runs: the work directory, the repository's data directory,
-//! and what kind of place (directory, code / test / doc) a file is in.
+//! Where a hook runs: the work directory and the repository's data directory.
 
 use super::place_find::{Found, find, normalize_git_path, resolve_data, resolve_ref};
 use super::run::git;
 use std::cell::OnceCell;
 use std::path::{Component, Path, PathBuf};
 
-pub use super::place_kind::{Kind, is_new_place, kind, parent};
 pub use aigit_plugin_kit::fsutil::same_dir;
 
 /// A work directory of a repository that has an aigit center.
@@ -151,6 +149,20 @@ impl Place {
     /// same repository already queried it.
     pub fn seed_main_checkout(&self, value: Option<(PathBuf, String)>) {
         let _ = self.main_checkout.set(value);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dummy(root: PathBuf) -> Place {
+        let gitdir = root.join(".git");
+        let data_dir = gitdir.join("aigit");
+        Place {
+            cwd: root.clone(),
+            common: gitdir.clone(),
+            root,
+            gitdir,
+            data_dir,
+            main_checkout: OnceCell::new(),
+        }
     }
 }
 

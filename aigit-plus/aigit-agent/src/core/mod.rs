@@ -28,7 +28,6 @@ mod look;
 mod outcome;
 pub mod place;
 mod place_find;
-mod place_kind;
 mod premise;
 mod readlog;
 mod record;

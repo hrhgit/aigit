@@ -1,59 +1,17 @@
-//! `aigit-agent` 换地方判定、话的前提规则状态机与宿主解析属性测试（B16、B19、B29）。
+//! `aigit-agent` 话的前提规则状态机与宿主解析属性测试（B19、B29）。
 //!
 //! 依赖的公开纯计算函数：
-//! - `aigit_agent::core::place::{Kind, is_new_place, kind, parent}`
 //! - `aigit_agent::core::state::DirState`（`behind`、`awaits`、`confirm`、`checking`）
 //! - `aigit_agent::core::word::{TELL, Word}`
 //! - `aigit_agent::hosts::all`
 
 mod common;
 
-use aigit_agent::core::place::{Kind, is_new_place, kind, parent};
 use aigit_agent::core::state::DirState;
 use aigit_agent::core::word::{TELL, Word};
 use aigit_agent::hosts;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-
-fn arb_seg() -> impl Strategy<Value = String> {
-    prop_oneof![
-        Just("src".to_string()),
-        Just("pkg".to_string()),
-        Just("pkg2".to_string()),
-        Just("ops".to_string()),
-        Just("lib".to_string()),
-        Just("core".to_string()),
-    ]
-}
-
-fn arb_code_path() -> impl Strategy<Value = String> {
-    (prop::collection::vec(arb_seg(), 0..=3), "[a-z]{1,6}").prop_map(|(dirs, name)| {
-        if dirs.is_empty() {
-            format!("{name}.rs")
-        } else {
-            format!("{}/{name}.rs", dirs.join("/"))
-        }
-    })
-}
-
-fn arb_test_path() -> impl Strategy<Value = String> {
-    prop_oneof![
-        (prop::collection::vec(arb_seg(), 0..=2), "[a-z]{1,5}").prop_map(|(dirs, name)| {
-            if dirs.is_empty() {
-                format!("tests/{name}.rs")
-            } else {
-                format!("{}/tests/{name}.rs", dirs.join("/"))
-            }
-        }),
-        (prop::collection::vec(arb_seg(), 0..=2), "[a-z]{1,5}").prop_map(|(dirs, name)| {
-            if dirs.is_empty() {
-                format!("test_{name}.py")
-            } else {
-                format!("{}/{name}_test.go", dirs.join("/"))
-            }
-        }),
-    ]
-}
 
 #[derive(Clone, Debug)]
 enum PremiseOp {
@@ -101,40 +59,6 @@ fn arb_json_value() -> impl Strategy<Value = Value> {
 
 proptest! {
     #![proptest_config(common::proptest_config(64, 256))]
-
-    // B16：信号 4 换地方判定不看测试文件、按路径段判断上下级目录（来源：df50d5d、0bdcc28）。
-    #[test]
-    fn b16_place_ancestor_and_test_filter_invariants(
-        code_batch in prop::collection::vec(arb_code_path(), 1..=4),
-        test_batch in prop::collection::vec(arb_test_path(), 0..=3),
-        candidate_code in arb_code_path(),
-        candidate_test in arb_test_path(),
-        prefix_base in "[a-z]{2,5}",
-        extra_char in "[a-z0-9]",
-    ) {
-        prop_assert_eq!(kind(&candidate_test), Kind::Test);
-        prop_assert!(!is_new_place(&code_batch, &candidate_test));
-        prop_assert!(!is_new_place(&test_batch, &candidate_code));
-
-        let mut mixed = code_batch.clone();
-        mixed.extend(test_batch.iter().cloned());
-        prop_assert_eq!(
-            is_new_place(&code_batch, &candidate_code),
-            is_new_place(&mixed, &candidate_code)
-        );
-
-        let top_file = format!("{prefix_base}/a.rs");
-        let nested_file = format!("{prefix_base}/sub/b.rs");
-        prop_assert!(!is_new_place(std::slice::from_ref(&top_file), &nested_file));
-        prop_assert!(!is_new_place(std::slice::from_ref(&nested_file), &top_file));
-
-        let sibling_prefix = format!("{prefix_base}{extra_char}/b.rs");
-        prop_assert_ne!(parent(&top_file), parent(&sibling_prefix));
-        prop_assert!(is_new_place(std::slice::from_ref(&top_file), &sibling_prefix));
-
-        prop_assert!(!is_new_place(&["root.rs".to_string()], &nested_file));
-        prop_assert!(!is_new_place(&[nested_file], "root.rs"));
-    }
 
     // B19（纯计算部分）：话的前提规则状态机（来源：premise.rs + W-20261207-002）。
     // 验证行为不变量：

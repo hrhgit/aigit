@@ -98,7 +98,10 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
         return Vec::new();
     }
     let aigit = Aigit::new(&place.root);
-    let changes = aigit.json(&["dirs"]).map(|v| changes_by_dir(&v));
+    let changes = aigit
+        .json(&["dirs"])
+        .map(|v| changes_by_dir(&v))
+        .map_err(|e| e.to_string());
     let dir_changes: Vec<Result<Option<String>, String>> = dirs
         .iter()
         .map(|s| match &changes {
@@ -275,17 +278,19 @@ fn fetch_versions(
             // 此时才回退到逐条 `aigit show`。其余真实错误（锁超时、数据库损坏、程序
             // 缺失等）直接向上报出，不退化成 N 次串行进程。
             // 删除条件：确认所有已部署的 `aigit` 都包含 `op: "latest"` 后删掉此分支。
-            Err(e) if e.starts_with("usage:") => {
+            Err(e) if e.is_code("usage") => {
                 for id in chunk {
                     let res = aigit
                         .json(&["show", id])
-                        .map(|shown| version_pair(&shown["version"]));
+                        .map(|shown| version_pair(&shown["version"]))
+                        .map_err(|err| err.to_string());
                     out.insert(id.clone(), res);
                 }
             }
             Err(e) => {
+                let msg = e.to_string();
                 for id in chunk {
-                    out.insert(id.clone(), Err(e.clone()));
+                    out.insert(id.clone(), Err(msg.clone()));
                 }
             }
         }
