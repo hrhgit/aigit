@@ -1,40 +1,26 @@
 //! 测试场地：一台机器上用几个仓库扮服务器（裸仓库加 aigit）和几台机器（各自
 //! 一个克隆、一个本机中心、一个工作目录）。程序都是刚编出来的 `aigit` 和
 //! `aigit-upstream`，另有一个数次数的小插件 `aigit-count`。
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
-mod path;
-pub use path::test_path;
-
+pub use aigit_plugin_kit::testing::{
+    MAIN_REF as MAIN, RunOut, TestRepo, expensive, link_bin, test_path, wait_center_idle,
+    write_exec,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 pub const UPSTREAM: &str = env!("CARGO_BIN_EXE_aigit-upstream");
-pub const MAIN: &str = "refs/aigit/main";
 pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
 /// 服务器的检查不放行时说的话。
 pub const DENY_TEXT: &str = "服务器上的检查不放行：测试要它不放行";
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// 和 `aigit-upstream` 在同一个目录里的 `aigit`；每进程首次用到时按源码变化重编一次。
 pub fn aigit_bin() -> &'static Path {
     aigit_plugin_kit::testing::aigit_bin(UPSTREAM)
-}
-
-/// `AIGIT_TEST_LONG` 设了：跑重度的。
-pub fn expensive() -> bool {
-    std::env::var("AIGIT_TEST_LONG")
-        .is_ok_and(|v| !v.is_empty() && !matches!(v.as_str(), "0" | "false" | "no"))
-}
-
-pub struct RunOut {
-    pub code: i32,
-    pub out: String,
-    pub err: String,
-    pub json: Value,
 }
 
 /// 一台机器：克隆出来的仓库（检出 main）和一个工作目录。
@@ -46,60 +32,44 @@ pub struct Mach {
 }
 
 pub struct World {
+    _scratch: TestRepo,
     pub root: PathBuf,
     pub server: PathBuf,
     pub env: Vec<(String, String)>,
 }
 
-fn link_into(bin: &Path, from: &Path, name: &str) {
-    let dst = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
-    if fs::hard_link(from, &dst).is_err() {
-        fs::copy(from, &dst).unwrap();
-    }
-}
-
-pub fn write_exec(path: &Path, content: &str) {
-    fs::write(path, content).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
-
 impl World {
     /// 服务器：一个裸仓库加 aigit，里面有 `f0.txt`…`f3.txt` 各十行。
     pub fn new(name: &str) -> Self {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::temp_dir().join(format!("aigit-up-{}-{n}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let bin = root.join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        link_into(&bin, aigit_bin(), "aigit");
-        link_into(&bin, Path::new(UPSTREAM), "aigit-upstream");
+        let scratch = TestRepo::scratch("aigit-up", name);
+        let root = scratch.root.clone();
+        let bin = scratch.bin_dir.clone();
+        link_bin(&bin, aigit_bin(), "aigit");
+        link_bin(&bin, Path::new(UPSTREAM), "aigit-upstream");
         let count = root.join("count.log");
         write_exec(
-            &bin.join("aigit-count"),
+            bin.join("aigit-count"),
             &format!("#!/bin/sh\necho \"$1 $(pwd)\" >> '{}'\n", count.display()),
         );
         let config = "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n[aigit]\n\thookTimeout = 120\n";
-        fs::write(root.join("gitconfig"), config).unwrap();
+        fs::write(&scratch.gitconfig, config).unwrap();
         let env = vec![
             ("HOME".into(), root.to_string_lossy().into_owned()),
             (
                 "GIT_CONFIG_GLOBAL".into(),
-                root.join("gitconfig").to_string_lossy().into_owned(),
+                scratch.gitconfig.to_string_lossy().into_owned(),
             ),
             ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
             (
                 "PATH".into(),
-                test_path([bin.clone()]).to_string_lossy().into_owned(),
+                test_path([bin]).to_string_lossy().into_owned(),
             ),
             ("AIGIT_NO_RUNNER".into(), "1".into()),
             ("AIGIT_UPSTREAM_NO_DAEMON".into(), "1".into()),
         ];
         let server = root.join("server.git");
         let w = Self {
+            _scratch: scratch,
             root: root.clone(),
             server: server.clone(),
             env,
@@ -119,7 +89,7 @@ impl World {
         fs::create_dir_all(&hooks).unwrap();
         let deny = root.join("deny");
         write_exec(
-            &hooks.join("pre-land"),
+            hooks.join("pre-land"),
             &format!(
                 "#!/bin/sh\ncat >/dev/null\nif [ -f '{}' ]; then echo '{{\"decision\":\"deny\",\"reason\":\"{DENY_TEXT}\"}}'; fi\n",
                 deny.display()
@@ -160,17 +130,8 @@ impl World {
     pub fn cmd(&self, program: &Path, dir: &Path) -> Command {
         let mut c = Command::new(program);
         c.current_dir(dir);
-        for k in [
-            "AIGIT_DIR",
-            "AIGIT_EXE",
-            "AIGIT_HOOK",
-            "AIGIT_NESTED",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(k);
-        }
+        aigit_plugin_kit::aigit::clear_detached_env(&mut c);
+        c.env_remove("AIGIT_EXE");
         for (k, v) in &self.env {
             c.env(k, v);
         }
@@ -179,7 +140,7 @@ impl World {
 
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
         let out = self
-            .cmd(Path::new("git"), dir)
+            .cmd(aigit_plugin_kit::platform::git_program(), dir)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -308,8 +269,9 @@ impl World {
 
 impl Drop for World {
     fn drop(&mut self) {
-        if !std::thread::panicking() {
-            let _ = fs::remove_dir_all(&self.root);
+        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
+            return;
         }
+        wait_center_idle(&self.server.join("aigit"), &[], Duration::from_secs(5));
     }
 }

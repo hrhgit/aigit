@@ -394,7 +394,7 @@ fn mail_show_ls_distinguishes_dismissed_failures_and_at_supports_stdin_and_error
     // 放一个会回显标准输入到日志的小插件 `aigit-echoin`，用来验证本机和远端 stdin 透传。
     let stdin_log = w.root.join("stdin.log");
     common::write_exec(
-        &w.root.join("bin/aigit-echoin"),
+        w.root.join("bin/aigit-echoin"),
         &format!(
             "#!/bin/sh\n{{ printf '%s|' \"$*\"; tr '\\n' ','; printf '\\n'; }} >> '{}'\necho '{{\"ok\":true}}'\n",
             stdin_log.display()
