@@ -145,7 +145,10 @@ pub(crate) fn prepare_publish(
     }
     // The ref first: a ref without a row is harmless, a row without a ref could lose its commit.
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
-    store.git.update_ref(&version_ref, &commit, None)?;
+    store
+        .git
+        .update_ref(&version_ref, &commit, None, None)?
+        .require_moved(&version_ref)?;
     Ok(PreparedPublish {
         change: change.to_string(),
         commit,

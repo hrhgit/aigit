@@ -69,7 +69,7 @@ fn what_conflicts_with_main_is_left_to_whoever_works_there() {
     assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["g.txt"]);
 }
 
-// 55. 那里正有命令在跑：等它一会儿，还没跑完这次就不动它。主干下次再动时跟上，中间不反复去试。
+// 55. 那里正有命令在跑：不持全局锁空等，立刻跳过留给下一轮。主干下次再动时跟上，中间不反复去试。
 #[test]
 fn a_directory_is_not_moved_under_a_command_running_in_it() {
     let lab = Lab::new("s-busy");
@@ -101,8 +101,9 @@ fn a_directory_is_not_moved_under_a_command_running_in_it() {
         let run = lab.ok(&repo, &["queue", "run"]);
         assert_eq!(brought(&run), ["w1"], "{run}");
         assert!(
-            waited.elapsed() >= Duration::from_secs(2),
-            "it was waited for"
+            waited.elapsed() < Duration::from_secs(2),
+            "spread must not hold spread.lock spinning 2s (took {:?})",
+            waited.elapsed()
         );
         assert_eq!(head(&lab, &w2), start);
         assert_eq!(lab.line(&w2, "f.txt", 2), "2");
@@ -116,19 +117,25 @@ fn a_directory_is_not_moved_under_a_command_running_in_it() {
         [""; 0],
         "not tried again for the same main"
     );
-    assert_eq!(lab.ok(&w2, &["status"])["behind"], true);
+    let st = lab.ok(&w2, &["status"]);
+    assert_eq!(st["behind"], true);
+    assert!(
+        st["catch_up_error"].is_null(),
+        "Busy never writes catch_up_error: {st}"
+    );
     lab.set_line(&w1, "f.txt", 3, "three");
     land(&lab, &w1);
     assert_eq!(head(&lab, &w2), lab.main());
     assert_eq!(lab.line(&w2, "f.txt", 3), "three");
 }
 
-// 55. 那里的命令很快就跑完了：等到它跑完，照样并进去。
+// 55. 正忙的目录跳过后不记 catch_up_error，空闲后下一次主干推进或 sync 即跟上。
 #[test]
-fn a_command_that_ends_soon_is_waited_for() {
-    let lab = Lab::new("s-wait");
+fn a_busy_directory_skips_immediately_and_catches_up_next_round() {
+    let lab = Lab::new("s-busy-skip");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
     let gate = lab.root.join("gate");
     fs::create_dir_all(&gate).unwrap();
     let pause = format!("report={}", gate.display());
@@ -144,24 +151,23 @@ fn a_command_that_ends_soon_is_waited_for() {
         lab.wait_until("the command to be in the directory", || {
             gate.join("reached").exists() || looking.is_finished()
         });
-        assert!(
-            gate.join("reached").exists(),
-            "pause point report was never reached"
-        );
+        assert!(gate.join("reached").exists());
         lab.set_line(&w1, "f.txt", 2, "two");
         lab.quiet(&w1, &["land", "--no-wait"]);
-        let running = s.spawn(|| lab.ok(&repo, &["queue", "run"]));
-        lab.wait_until("the runner to come to the directories", || {
-            let lock = fs::File::open(lab.data().join("spread.lock"));
-            lock.is_ok_and(|lock| lock.try_lock().is_err()) || running.is_finished()
-        });
-        std::thread::sleep(Duration::from_millis(250));
-        assert!(!running.is_finished(), "it is waiting for w2");
+        let started = Instant::now();
+        let run = lab.ok(&repo, &["queue", "run"]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(brought(&run), ["w1"], "{run}");
+        assert_eq!(head(&lab, &w2), start);
         fs::write(gate.join("go"), "").unwrap();
         assert_eq!(looking.join().unwrap().code, 0);
-        let run = running.join().unwrap();
-        assert_eq!(brought(&run), ["w1", "w2"], "{run}");
     });
+    assert!(lab.ok(&w2, &["status"])["catch_up_error"].is_null());
+    lab.ok(&w2, &["sync"]);
     assert_eq!(head(&lab, &w2), lab.main());
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
 }
@@ -403,9 +409,10 @@ fn nor_is_it_beside_a_file_everyone_has() {
 }
 
 // 并发 git commit 与 spread 竞争 refs/heads/aigit/<目录>：
-// move_head CAS 失败后按新 HEAD 自动重试合并，不往当前命令的 stderr 漏出 cannot lock ref。
+// 不做 4×20ms 自旋重试，也不往当前命令的 stderr 漏出 cannot lock ref 或写 catch_up_error；
+// 该目录保留并发提交，下次 sync 干净合入主干。
 #[test]
-fn concurrent_git_commit_during_spread_retries_without_stderr_leak() {
+fn concurrent_git_commit_during_spread_defers_cleanly_without_stderr_leak() {
     let lab = Lab::new("s-race-commit");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -454,11 +461,16 @@ fn concurrent_git_commit_during_spread_retries_without_stderr_leak() {
             "spread must not leak ref-lock contention to stderr: {}",
             r.err
         );
-        assert_eq!(brought(&r.json), ["web"], "{}", r.out);
+        assert_eq!(brought(&r.json), [""; 0], "{}", r.out);
         committed
     });
 
-    // `web` kept its concurrent git commit AND merged main cleanly.
+    // `web` preserved its concurrent commit and has no spurious `catch_up_error`;
+    // next `sync` joins `web_commit` and `main` cleanly.
+    assert_eq!(head(&lab, &web), web_commit);
+    assert!(lab.quiet(&web, &["status"])["catch_up_error"].is_null());
+    let synced = lab.quiet(&web, &["sync"]);
+    assert_eq!(synced["behind"], false, "{synced}");
     assert_eq!(lab.line(&web, "f.txt", 2), "two");
     assert_eq!(lab.read(&web, "web_local.txt"), "from web\n");
     let web_head = head(&lab, &web);

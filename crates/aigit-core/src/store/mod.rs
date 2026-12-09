@@ -111,7 +111,8 @@ impl Store {
                 // still none: a first commit made at this moment stays.
                 let tree = git.empty_tree()?;
                 let first = git.commit_tree(&tree, &[], "init\n", &git.ident(), now())?;
-                git.create_ref_if_missing(&branch_ref, &first)?;
+                git.update_ref(&branch_ref, &first, Some(""), None)?
+                    .require_moved(&branch_ref)?;
             }
             git.config_set("aigit.main", &branch)?;
             branch
@@ -216,20 +217,6 @@ impl Store {
             meta_set(db, key, value)?;
             Ok(true)
         })
-    }
-
-    /// Like `cas_meta`, waiting for the commit to reach disk (`synchronous=FULL`).
-    /// Used when recording `branch_seen:<main>` after moving `refs/heads/<main>`,
-    /// so a power cut after a command returns cannot lose it and mistake a later
-    /// `git reset` for an un-followed branch.
-    pub fn cas_meta_durable(&self, key: &str, expected: Option<&str>, value: &str) -> Result<bool> {
-        debug_assert!(self.db.is_autocommit(), "durable inside a write");
-        self.db.execute_batch("PRAGMA synchronous=FULL")?;
-        let written = self.cas_meta(key, expected, value);
-        let reset = self.db.execute_batch("PRAGMA synchronous=NORMAL");
-        let written = written?;
-        reset?;
-        Ok(written)
     }
 
     /// Atomically initialize `key` to the current newest event sequence if absent.

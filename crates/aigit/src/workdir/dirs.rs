@@ -1,12 +1,12 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
 use super::origin::attached_here;
-use super::state::dir_there;
+use super::worktree::{self, Location};
 use super::{WorkDir, ask, items};
-use crate::mirror::branch::worktrees;
 use aigit_core::error::Result;
-use aigit_core::store::{Store, usable_dir};
+use aigit_core::store::Store;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::Path;
 
 /// The work directories of ours, each with the open change being worked on in
 /// it: for whoever has to find the directory that belongs to a change.
@@ -59,14 +59,12 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
         }
     }
     let mut found = vec![];
-    for (dir, branch) in worktrees(store)? {
-        let Ok(path) = usable_dir(&dir) else {
+    for wt in worktree::list(store)? {
+        let Some(state) = WorkDir::glance_gitdir(&wt.gitdir) else {
             continue;
         };
-        let Some(state) = WorkDir::glance(store, &path) else {
-            continue;
-        };
-        let branch = branch.map(|name| {
+        let dir = wt.root.to_string_lossy().into_owned();
+        let branch = wt.branch.map(|name| {
             name.strip_prefix("refs/heads/")
                 .unwrap_or(&name)
                 .to_string()
@@ -121,14 +119,19 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
 /// change, one at a file.
 pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     let mut closed = vec![];
-    let mut checked: HashMap<(String, Option<String>), bool> = HashMap::new();
+    let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
     for origin in attached_here(store)? {
         let key = (origin.git_dir, origin.id);
-        let alive = *checked
-            .entry(key)
-            .or_insert_with_key(|(git_dir, id)| dir_there(store, git_dir, id.as_deref()));
-        if alive {
-            continue;
+        let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
+            worktree::locate_gitdir(store, git_dir, id.as_deref())
+        });
+        match loc {
+            Location::Live { .. } => continue,
+            Location::Unreachable { why } => {
+                worktree::warn_unreachable_once(Path::new(&origin.change), why);
+                continue;
+            }
+            Location::Gone => {}
         }
         let close = json!({
             "op": "close",

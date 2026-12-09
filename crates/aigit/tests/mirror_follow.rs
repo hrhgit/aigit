@@ -70,11 +70,17 @@ fn an_edit_in_the_way_keeps_the_branch_back() {
     assert_eq!(lab.line(&repo, "f.txt", 5), "local five");
     assert_eq!(lab.status(&repo), " M f.txt");
     let m = mirror(&lab, &w1);
-    assert_eq!(m["state"], "behind", "{m}");
+    assert_eq!(m["state"], "blocked", "{m}");
+    assert_eq!(m["dirty"], true, "{m}");
+    assert_eq!(m["alarm"], false, "{m}");
     let why = m["why"].as_str().unwrap_or("");
     assert!(why.contains("f.txt"), "git's own words are passed on: {m}");
     let said = lab.text(&w1, &["status"]);
-    assert!(said.contains("分支 main 还没跟上主干"), "{said}");
+    assert!(
+        said.contains("主检出") && said.contains("有没提交的修改") && said.contains("aigit sync"),
+        "{said}"
+    );
+    assert!(!said.contains("警报："), "{said}");
 
     // Settled there the way any directory takes main in.
     let st = lab.ok(&repo, &["sync"]);

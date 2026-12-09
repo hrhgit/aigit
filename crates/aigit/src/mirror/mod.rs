@@ -1,7 +1,9 @@
-//! Keeping the branch named by `aigit.main` level with `refs/aigit/main`.
-pub(crate) mod align;
-pub(crate) mod branch;
+//! Mirroring between `refs/aigit/main` and the git branch named by `aigit.main`.
+pub mod align;
+pub mod branch;
+mod intake;
+pub mod state;
 
-pub use align::align;
-pub use branch::state;
-pub(crate) use branch::{BranchMove, move_branch_ref, sync_branch_seen_recovery};
+pub use align::{AlignResult, align};
+pub(crate) use branch::{Advance, AdvanceOutcome, Checkout, Who, advance};
+pub use state::state;

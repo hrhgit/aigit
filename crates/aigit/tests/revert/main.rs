@@ -361,7 +361,9 @@ fn a_landing_undone_by_hand_is_taken_back_all_the_same() {
     assert_eq!(lab.count("reverted", Some(&c1)), 1);
 }
 
-// 撤回在等 hook 批的时候，有人用 git 提交了带正确撤回标记的反向改动：这条撤回算落了，不一直等着。
+// 撤回在等 hook 批的时候：
+// 1) 在 main 分支手写 Aigit-Revert trailer 的普通 git 提交会被统一的 advance 规则拒收（landing_outside）；
+// 2) 经 op:"advance"（landings:true）从推进主干的中心收到带正确撤回标记的提交后，等待中的撤回算落了。
 #[test]
 fn a_waiting_revert_done_by_hand_is_settled() {
     let lab = Lab::new("revert-waiting-by-hand");
@@ -377,7 +379,19 @@ fn a_waiting_revert_done_by_hand_is_settled() {
     lab.set_line(&repo, "f.txt", 2, "2");
     let message = format!("undo\n\nAigit-Revert: {landing}");
     lab.git(&repo, &["commit", "-q", "-am", &message]);
+    let hand_commit = lab.branch_main();
+
+    // Forged Aigit-Revert trailer on `refs/heads/main` is rejected by unified `take_in` -> `advance`.
     lab.quiet(&repo, &["ls"]);
+    assert_eq!(lab.entry(id)["state"], "waiting");
+    assert_eq!(lab.count("reverted", Some(&c1)), 0);
+    let st = lab.quiet(&repo, &["status"]);
+    assert_eq!(st["mirror"]["state"], "apart", "{st}");
+
+    // Advancing `refs/aigit/main` via authoritative `op:"advance"` (`landings: true`) settles it.
+    let adv = lab.request(json!({"op": "advance", "commit": hand_commit, "landings": true}));
+    assert_eq!(adv.code, 0, "{}", adv.out);
+    assert_eq!(adv.json["advanced"], true, "{}", adv.out);
     assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.count("reverted", Some(&c1)), 1);
 }

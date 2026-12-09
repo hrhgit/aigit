@@ -1,9 +1,11 @@
 //! Publishing versions, recovering from center/local loss, and adopting helper versions.
-use super::done::end_if_done;
+use super::done::reached_main;
+use super::follow::FollowOutcome;
 use super::report::report_with;
 use super::snapshot::INDEX;
 use super::{Describe, Outcome, WorkDir, ask, text};
-use aigit_core::error::{Error, Result};
+use crate::mirror::Who;
+use aigit_core::error::{Error, Result, err};
 use aigit_core::git::trailers;
 use aigit_core::names;
 use aigit_core::store::{Store, now};
@@ -75,10 +77,12 @@ impl WorkDir {
                 }
             }
         }
+        // Single empty-version guard shared by `sync` and `publish_only` (W05 #6):
+        // when the worktree matches its base tree, there is nothing new to publish.
+        if store.git.tree_of(base)? == tree {
+            return Ok(None);
+        }
         if self.state.change.is_none() {
-            if store.git.tree_of(base)? == tree {
-                return Ok(None); // nothing differs from main: there is no change to speak of
-            }
             self.state.change = Some(store.new_id()?);
             self.state.last_landed = None;
             self.save()?; // before publishing, so that a retry uses the same id
@@ -409,7 +413,7 @@ impl WorkDir {
         }
         self.apply(tree, &merged.tree)?;
         if !store.git.is_ancestor(&their_base, base)? {
-            self.merging_in(their_base)?;
+            self.merging_in(their_base, false)?;
         }
         self.state.unresolved = merged.conflicts;
         self.note_shown(latest)?;
@@ -426,7 +430,12 @@ pub fn publish_only(
     current_dir: &Path,
 ) -> Result<Value> {
     wd.check_idle()?;
-    wd.settle_follow(store, None)?;
+    if wd.settle_follow(store, Who::User)? == FollowOutcome::Aborted {
+        return err(
+            "stale_follow",
+            "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布",
+        );
+    }
     wd.check_resolved()?;
     let main = store.reconcile()?;
     let base = wd.base(store)?;
@@ -439,18 +448,22 @@ pub fn publish_only(
         (wd.snapshot()?, "full")
     };
     let (base, head) = if wd.state.merging.is_some() {
-        wd.finalize(store, &tree)?;
+        let was_auto = wd.state.merging.as_ref().is_some_and(|m| m.auto);
+        let outcome = wd.finalize(store, &tree, Who::User)?;
+        if was_auto && outcome == super::finalize::FinalizeOutcome::Moved {
+            return err(
+                "stale_follow",
+                "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布",
+            );
+        }
         (wd.base(store)?, wd.head()?)
     } else {
         (base, head)
     };
-    // At main and the same as main (it landed and main was brought in,
-    // or the edits were taken back): the change ends here as in `sync`.
-    // Not while a landing of it is on its way: that one says how it ends.
+    // Single catch-up tail (`reached_main`): closes if files equal main and nothing is in line.
     let mut out = Outcome::default();
     if base == main
-        && wd.state.merging.is_none()
-        && let Some(ended) = end_if_done(store, wd, &tree, &main, None)?
+        && let Some(ended) = reached_main(store, wd, Some(&tree), &main, false)?
     {
         out.closed = Some((ended.change, ended.reason));
     }

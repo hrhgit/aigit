@@ -17,6 +17,16 @@ pub const IN_LINE: &[&str] = &["queued", "asking", "landing", "waiting"];
 pub(crate) const UNSTARTED: &[&str] = &["queued", "asking", "waiting"];
 /// The states the runner can end it from (a waiting request is left alone).
 pub const WORKED_ON: &[&str] = &["queued", "asking", "landing"];
+
+/// Whether `state` is still in the queue (`queued`, `asking`, `landing`, or `waiting`).
+pub fn is_in_line(state: &str) -> bool {
+    IN_LINE.contains(&state)
+}
+
+/// Whether the runner is actively processing `state` (`queued`, `asking`, or `landing`).
+pub fn is_worked_on(state: &str) -> bool {
+    WORKED_ON.contains(&state)
+}
 /// Any state but landed: a candidate found in main has landed, whatever the
 /// request's state says (it may have been canceled a moment too late).
 pub(crate) const NOT_LANDED: &[&str] = &[

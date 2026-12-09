@@ -1,13 +1,14 @@
 //! Starting and tracking the queue runner (`runner.lock`, `spawn_runner`, `kick_runner`).
 use super::spread::{owe_spread, spread, spread_owed, spread_owed_token, spread_paid};
 use super::{lock_at, try_take};
+use crate::mirror::AlignResult;
 use aigit_core::error::Result;
 use aigit_core::store::{Store, now};
 use aigit_core::{overdue, platform, queue};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Held, shared, by every runner while it lives: one that dies lets go of
 /// it with everything else it held.
@@ -76,17 +77,15 @@ pub fn kick_runner(store: &Store, spread: bool) {
 
 /// `aigit queue run`: process the queue, run `after_batch` once a batch ends
 /// (to align the main branch), then spread new main to idle work directories.
-/// Any enlisted main checkout brought forward by `after_batch` is merged into
-/// `brought` alongside `spread`'s list (M8).
+/// Preserves any enlisted main checkout brought forward by `center()` or `after_batch`
+/// (even when another runner held `queue.lock`), and passes directories whose `align`
+/// already failed to `spread` so `followCommand` runs at most once per round.
 pub fn run_queue(
     store: &Store,
     alive: Option<File>,
-    after_batch: &dyn Fn(&Store) -> Option<String>,
+    initial: AlignResult,
+    after_batch: &dyn Fn(&Store) -> AlignResult,
 ) -> Result<(Value, String)> {
-    // A runner says that it lives for as long as it does.
-    // Before it lands anything it notes that it owes the work
-    // directories main: dead before it has gone through
-    // them, it is followed by another (`kick_runner`).
     let _alive = match alive {
         Some(lock) => lock,
         None => runner_lives(&store.dir)?,
@@ -94,23 +93,34 @@ pub fn run_queue(
     if overdue::has_work_now(store)? {
         owe_spread(store)?;
     }
-    let aligned = RefCell::new(Vec::new());
-    let after = |s: &Store| {
-        if let Some(dir) = after_batch(s) {
+    let aligned = RefCell::new(Vec::<String>::new());
+    let failed = RefCell::new(Vec::<PathBuf>::new());
+    let record = |res: AlignResult| {
+        if let Some(dir) = res.brought {
+            let s = dir.to_string_lossy().into_owned();
             let mut list = aligned.borrow_mut();
+            if !list.contains(&s) {
+                list.push(s);
+            }
+        }
+        if let Some(dir) = res.failed {
+            let mut list = failed.borrow_mut();
             if !list.contains(&dir) {
                 list.push(dir);
             }
         }
     };
+    record(initial);
+    let after = |s: &Store| record(after_batch(s));
     let mut r = queue::run(store, &after)?;
-    r["brought"] = json!([]);
+    let mut all = aligned.into_inner();
+    let skip = failed.into_inner();
+    r["brought"] = json!(all);
     // With the queue worked through and let go of, main goes
     // to the work directories nobody is at work in.
     if r["running"] == false {
         let owed_token = spread_owed_token(store).ok().flatten();
-        let mut all = aligned.into_inner();
-        match spread(store) {
+        match spread(store, &skip) {
             Ok(dirs) => {
                 for dir in dirs {
                     if !all.contains(&dir) {
@@ -124,9 +134,7 @@ pub fn run_queue(
                 }
             }
             Err(e) => {
-                if !all.is_empty() {
-                    r["brought"] = json!(all);
-                }
+                r["brought"] = json!(all);
                 eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
             }
         }

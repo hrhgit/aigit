@@ -1,0 +1,195 @@
+//! Mirror metadata (`branch_seen`, `branch_note`) and read-only mirror status reporting.
+use crate::workdir::WorkDir;
+use crate::workdir::worktree::{self, CheckedOut};
+use aigit_core::error::Result;
+use aigit_core::store::{MAIN, Store, now, test_pause};
+use serde_json::{Value, json};
+use std::path::Path;
+
+/// Where the branch was when it and main were last level. Kept per branch.
+const SEEN: &str = "branch_seen";
+/// What was found for one pair of positions, until one of the two moves.
+const NOTE: &str = "branch_note";
+/// Normal dirty main checkout escalates to an alarm after one full day.
+const BLOCKED_ALARM_SECS: i64 = 86_400;
+
+/// Structured note stored in `meta["branch_note"]`.
+pub(crate) struct Note<'a> {
+    pub kind: &'a str,
+    pub paths: &'a [String],
+    pub why: &'a str,
+    pub dir: Option<&'a Path>,
+    pub dirty: bool,
+    pub failed: bool,
+}
+
+pub(crate) fn branch_ref(store: &Store) -> String {
+    format!("refs/heads/{}", store.main_branch)
+}
+
+pub(crate) fn seen_key(store: &Store) -> String {
+    format!("{SEEN}:{}", store.main_branch)
+}
+
+pub(crate) fn branch_at(store: &Store) -> Result<Option<String>> {
+    store.git.ref_commit(&branch_ref(store))
+}
+
+pub(crate) fn follows(store: &Store) -> bool {
+    store.git.config_bool("aigit.follow", true)
+}
+
+fn note(store: &Store) -> Option<Value> {
+    let text = store.meta(NOTE).ok().flatten()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub(crate) fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value> {
+    let name = store.main_branch.as_str();
+    note(store).filter(|n| n["name"] == name && n["main"] == main && n["branch"] == branch)
+}
+
+pub(crate) fn set_note(store: &Store, (main, branch): (&str, &str), n: Note<'_>) -> Result<()> {
+    let name = store.main_branch.as_str();
+    let prev = note(store);
+    let same = prev
+        .as_ref()
+        .filter(|p| p["name"] == name && p["kind"] == n.kind && p["branch"] == branch);
+    let told = same.is_some();
+    let since = same.and_then(|p| p["since"].as_i64()).unwrap_or_else(now);
+    let dir_str = n.dir.map(|d| d.to_string_lossy().into_owned());
+    let mut value = json!({
+        "name": name, "main": main, "branch": branch, "kind": n.kind,
+        "paths": n.paths, "why": n.why, "since": since,
+        "dirty": n.dirty, "failed": n.failed,
+    });
+    if let Some(d) = &dir_str {
+        value["dir"] = json!(d);
+    }
+    let emit = (!told).then(|| {
+        let mut data =
+            json!({"name": name, "at": branch, "main": main, "kind": n.kind, "paths": n.paths});
+        if !n.why.is_empty() {
+            data["why"] = json!(n.why);
+        }
+        if n.kind == "blocked" {
+            if let Some(d) = &dir_str {
+                data["dir"] = json!(d);
+            }
+            data["dirty"] = json!(n.dirty);
+            data["failed"] = json!(n.failed);
+        }
+        data
+    });
+    store.record_branch_apart(NOTE, &value.to_string(), emit)
+}
+
+pub(crate) fn forget_note(store: &Store) -> Result<()> {
+    if store.meta(NOTE)?.is_some_and(|n| !n.is_empty()) {
+        store.set_meta(NOTE, "")?;
+    }
+    Ok(())
+}
+
+/// Record `branch_seen:<main>` with an ordinary SQLite CAS write (never stronger
+/// than the git ref itself; power-cut loss is detected via reflog in `take_in`).
+pub(crate) fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<()> {
+    if was == Some(at) {
+        return Ok(());
+    }
+    test_pause("seen");
+    let key = seen_key(store);
+    store.cas_meta(&key, was, at)?;
+    Ok(())
+}
+
+pub(crate) fn finish_seen(store: &Store, seen: Option<&str>, to: &str, sync_seen: bool) {
+    if !sync_seen {
+        return;
+    }
+    if let Err(e) = remember(store, seen, to).and_then(|()| forget_note(store)) {
+        eprintln!(
+            "aigit: 分支 {} 已前进，但没能更新对齐记录：{}",
+            store.main_branch, e.message
+        );
+    }
+}
+
+/// How `aigit.main` and `refs/aigit/main` stand, for reports. Changes nothing.
+///
+/// `state`: `level`, `behind`, `blocked`, `apart`, `conflict`, `unrelated`, `none`, `bad_ref`.
+/// `alarm`: `true` only when genuinely stuck (conflict/unrelated/bad_ref/apart, a failed
+/// sync or catch-up, or blocked for at least 24 hours). Normal uncommitted edits in the
+/// main checkout have `state: "blocked"`, `dirty: true`, `alarm: false`.
+pub fn state(store: &Store) -> Result<Value> {
+    let mut said = json!({
+        "branch": store.main_branch,
+        "follow": follows(store),
+        "state": "none",
+        "alarm": false,
+    });
+    let branch = match branch_at(store) {
+        Ok(Some(branch)) => branch,
+        Ok(None) => return Ok(said),
+        Err(e) if e.code == "bad_ref" => {
+            said["state"] = json!("bad_ref");
+            said["why"] = json!(e.message);
+            said["alarm"] = json!(true);
+            return Ok(said);
+        }
+        Err(e) => return Err(e),
+    };
+    let main = store.git.ref_commit(MAIN)?.unwrap_or_default();
+    said["at"] = json!(branch);
+    said["state"] = json!("level");
+    if main == branch {
+        return Ok(said);
+    }
+    let behind = store.git.is_ancestor(&branch, &main)?;
+    said["state"] = json!(if behind { "behind" } else { "apart" });
+    if behind {
+        let count = store
+            .git
+            .log_first_parent(Some(&branch), &main)
+            .map(|h| h.len())
+            .unwrap_or(0);
+        said["behind_count"] = json!(count);
+    }
+    if let Some(note) = note_for(store, &main, &branch) {
+        apply_note_to_state(store, &mut said, &note);
+    }
+    Ok(said)
+}
+
+fn apply_note_to_state(store: &Store, said: &mut Value, note: &Value) {
+    let kind = note["kind"].as_str().unwrap_or("");
+    if !kind.is_empty() {
+        said["state"] = json!(kind);
+    }
+    said["paths"] = note["paths"].clone();
+    said["why"] = note["why"].clone();
+    if let Some(dir) = note["dir"].as_str() {
+        said["dir"] = json!(dir);
+    }
+    let since = note["since"].as_i64();
+    if let Some(ts) = since {
+        said["since"] = json!(ts);
+    }
+    let dirty = note["dirty"].as_bool().unwrap_or(false);
+    let mut failed = note["failed"].as_bool().unwrap_or(!dirty);
+    if !failed
+        && let Ok(CheckedOut::Live(wt)) = worktree::checked_out(store, &branch_ref(store))
+        && WorkDir::glance_gitdir(&wt.gitdir).is_some_and(|st| st.catch_up_error.is_some())
+    {
+        failed = true;
+    }
+    said["dirty"] = json!(dirty);
+    said["failed"] = json!(failed);
+    let overdue = since.is_some_and(|ts| now().saturating_sub(ts) >= BLOCKED_ALARM_SECS);
+    let is_alarm = match kind {
+        "conflict" | "unrelated" | "bad_ref" | "apart" => true,
+        "blocked" => failed || !dirty || overdue,
+        _ => false,
+    };
+    said["alarm"] = json!(is_alarm);
+}

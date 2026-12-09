@@ -54,7 +54,7 @@ impl Inside {
     /// The commit HEAD is at and the full name of the branch it is on
     /// (`None` when it is on no branch). For a work tree's own git directory.
     pub(crate) fn head(&self) -> Option<(String, Option<String>)> {
-        if let Some(found) = self.loose_head() {
+        if let Some(found) = self.head_at(self.repo.git_dir()) {
             return Some(found);
         }
         self.fresh()?;
@@ -64,9 +64,11 @@ impl Inside {
         Some((commit.id.to_string(), branch))
     }
 
-    /// Fast path for `head()` when `HEAD` (and any branch it points to) is loose.
-    fn loose_head(&self) -> Option<(String, Option<String>)> {
-        let file = self.repo.git_dir().join("HEAD");
+    /// Read `gitdir/HEAD` directly, resolving loose or packed `refs/heads/*`
+    /// refs and detached commit ids through this repository handle.
+    pub(crate) fn head_at(&self, gitdir: &std::path::Path) -> Option<(String, Option<String>)> {
+        let file = gitdir.join("HEAD");
+        // A HEAD kept as a link (`core.preferSymlinkRefs`) falls back to git/head().
         if !std::fs::symlink_metadata(&file).ok()?.is_file() {
             return None;
         }
@@ -74,12 +76,11 @@ impl Inside {
         let text = text.trim_end();
         match text.strip_prefix("ref: ") {
             Some(name) if name.starts_with("refs/heads/") => {
-                let id = self.loose_ref_id(name)?;
-                let header = self.repo.try_find_header(id).ok()??;
-                (header.kind() == Kind::Commit).then(|| (id.to_string(), Some(name.to_string())))
+                let commit = self.ref_commit(name)?;
+                Some((commit, Some(name.to_string())))
             }
             Some(_) => None,
-            None if is_id(text) => Some((self.commit(text)?.to_string(), None)),
+            None if is_id(text) => Some((self.commit_id(text)?, None)),
             None => None,
         }
     }

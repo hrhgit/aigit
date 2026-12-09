@@ -350,11 +350,20 @@ impl WorkDir {
             if store.git.is_ancestor(&m.head, &head)? {
                 return Ok(m.main.clone());
             }
-            self.state.merging = None; // HEAD was moved elsewhere: that merge is gone
-            self.state
-                .unresolved
-                .retain(|p| has_markers(&self.root.join(p)));
-            self.save()?;
+            if matches!(
+                super::worktree::locate_at(&self.git, &self.root, &self.gitdir),
+                super::worktree::Location::Live { .. }
+            ) {
+                self.state.merging = None; // HEAD was moved elsewhere: that merge is gone
+                let mut left = vec![];
+                for p in &self.state.unresolved {
+                    if has_markers(&self.root.join(p)).unwrap_or(true) {
+                        left.push(p.clone());
+                    }
+                }
+                self.state.unresolved = left;
+                self.save()?;
+            }
         }
         let main = store
             .git

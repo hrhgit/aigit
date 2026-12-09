@@ -158,34 +158,14 @@ fn queue_alarm_line(a: &Value) -> String {
     format!("  队列：{what}排了 {waited}，{at}")
 }
 
-/// A problem keeping the `main` branch from staying level with main, shown as
-/// one alarm line in `aigit status`.
-fn mirror_alarm_line(m: &Value) -> Option<String> {
-    let name = s(&m["branch"]);
-    let why = s(&m["why"]).lines().next().unwrap_or("");
-    let line = match s(&m["state"]) {
-        "conflict" => {
-            let paths: Vec<&str> = items(&m["paths"]).map(s).collect();
-            format!(
-                "分支 {name} 和主干有冲突，没有并入主干：{}",
-                paths.join("、")
-            )
-        }
-        "unrelated" => format!("分支 {name} 和主干没有共同的历史，无法自动对齐"),
-        "bad_ref" => format!("分支 {name} 没有和主干对齐：{why}"),
-        "behind" if !why.is_empty() => format!("分支 {name} 还没跟上主干：{why}"),
-        "apart" if !why.is_empty() => format!("分支 {name} 和主干不在一条线上：{why}"),
-        _ => return None,
-    };
-    Some(format!("  主干分支：{line}"))
-}
-
-/// The alarms `aigit status` says, queue, main-branch mirror, and plugins
-/// alike: one line each, the first line of what was said. Plugins that could
-/// not be asked follow.
-pub(crate) fn alarm_lines(r: &Value) -> Vec<String> {
+/// The alarms `aigit status` says, queue, main-branch mirror (formatted via
+/// `text::mirror_line` by the caller), and plugins alike: one line each.
+/// Plugins that could not be asked follow.
+pub(crate) fn alarm_lines(r: &Value, mirror_alarm: Option<String>) -> Vec<String> {
     let mut alarms: Vec<String> = items(&r["queue_alarms"]).map(queue_alarm_line).collect();
-    alarms.extend(mirror_alarm_line(&r["mirror"]));
+    if let Some(line) = mirror_alarm {
+        alarms.push(format!("  主干分支：{line}"));
+    }
     let mut failed = vec![];
     for p in items(&r["plugins"]) {
         let name = s(&p["name"]);
@@ -311,7 +291,7 @@ mod tests {
             .collect();
         let r =
             json!({"plugins": [{"name": "agent", "ok": true, "alarm_count": 5, "alarms": alarms}]});
-        let lines = alarm_lines(&r);
+        let lines = alarm_lines(&r, None);
         assert_eq!(lines[0], "警报：");
         assert_eq!(lines[1], "  aigit-agent：第 1 条");
         assert_eq!(lines[3], "  aigit-agent：第 3 条");
@@ -329,7 +309,7 @@ mod tests {
             {"kind": "k", "text": "这里的", "dir": "/no/such/repo/w1"},
             {"kind": "k", "text": "整个仓库的"},
         ]}]});
-        let lines = alarm_lines(&r);
+        let lines = alarm_lines(&r, None);
         assert_eq!(lines[1], "  aigit-agent：本目录：这里的");
         assert_eq!(lines[2], "  aigit-agent：目录 /no/such/repo/w2：别处的");
         assert_eq!(lines[3], "  aigit-agent：目录 w3：说过了");

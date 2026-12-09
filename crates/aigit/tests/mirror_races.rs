@@ -183,8 +183,8 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
     assert_eq!(lab.branch_main(), one);
 }
 
-// 带动分支用的是 git 自己的合并，但不让它顺带启动 git 的自动维护（gc --auto）：在放不到后台的
-// 系统上（Windows），合并要等它跑完，处理程序拿着队列的锁跟着等。
+// 带动分支用的是 git read-tree 与 update-ref，不启动 git 的自动维护（gc --auto）：在放不到后台的
+// 系统上（Windows），维护若阻塞合并，处理程序拿着锁会跟着等。
 #[test]
 fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
     let lab = Lab::new("m-upkeep");
@@ -203,12 +203,13 @@ fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
     for file in fs::read_dir(&trace).unwrap() {
         started += &fs::read_to_string(file.unwrap().path()).unwrap();
     }
-    assert!(started.contains("\"--ff-only\""), "the merge: {started}");
+    assert!(started.contains("\"read-tree\""), "the advance: {started}");
+    assert!(started.contains("\"update-ref\""), "the advance: {started}");
     assert!(!started.contains("\"maintenance\""), "{started}");
 }
 
-// 带动分支用的是 git 自己的快进，git 会叫那个目录里的 hook（post-merge）。hook 里再运行 aigit：
-// 外面那条命令拿着那个目录和分支的锁在等 git，里面这条再去等，两边都走不了。所以里面这条直接拒绝。
+// 带动分支时会调用 git update-ref，git 会叫仓库里的钩子（reference-transaction）。钩子里再运行 aigit：
+// 外面那条命令拿着目录和分支的锁在等 git，里面这条再去等，两边都走不了。所以里面这条直接拒绝。
 #[test]
 fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
     let lab = Lab::new("m-nested");
@@ -218,10 +219,10 @@ fn aigit_run_by_a_hook_of_a_git_we_started_refuses_instead_of_waiting() {
     // The hook does not wait for it. Were it not refused, it would go ahead
     // once the command outside is done: the test would fail, not hang.
     let script = format!(
-        "#!/bin/sh\n'{AIGIT}' --json status > '{}' 2>&1 &\n",
+        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\ngrep -q ' refs/heads/main$' || exit 0\n'{AIGIT}' --json status > '{}' 2>&1 &\n",
         said.display()
     );
-    let hook = repo.join(".git/hooks/post-merge");
+    let hook = repo.join(".git/hooks/reference-transaction");
     common::write_exec(&hook, &script);
     lab.set_line(&w1, "f.txt", 2, "two");
     lab.quiet(&w1, &["land", "--no-wait"]);
@@ -304,11 +305,11 @@ fn a_slow_hook_on_the_branch_does_not_hold_up_landings() {
     let (inside, go) = (lab.root.join("hook-in"), lab.root.join("hook-go"));
     // Bounded: were landings held up, the test fails instead of hanging.
     let script = format!(
-        "#!/bin/sh\ntouch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done\n",
+        "#!/bin/sh\n[ \"$1\" = committed ] || exit 0\ngrep -q ' refs/heads/main$' || exit 0\ntouch '{}'\ni=0\nwhile [ ! -e '{}' ] && [ $i -lt 3000 ]; do sleep 0.01; i=$((i+1)); done\n",
         inside.display(),
         go.display()
     );
-    let hook = repo.join(".git/hooks/post-merge");
+    let hook = repo.join(".git/hooks/reference-transaction");
     common::write_exec(&hook, &script);
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));

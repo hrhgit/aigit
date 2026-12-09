@@ -122,13 +122,14 @@ fn carrier_dirs(store: &Store, lost: &[String]) -> Result<usize> {
         return Ok(0);
     }
     let mut carriers = 0;
-    for (path, _) in branch::worktrees(store)? {
-        let dir = Path::new(&path);
+    for wt in crate::workdir::worktree::list(store)? {
         let mut heads = vec![];
-        if let Some(head) = store.git.at(dir).rev("HEAD").ok().flatten() {
+        if let Ok((head, _)) = store.git.head_position(&wt.gitdir) {
             heads.push(head);
         }
-        if let Some(merging) = crate::workdir::WorkDir::glance(store, dir).and_then(|s| s.merging) {
+        if let Some(merging) =
+            crate::workdir::WorkDir::glance_gitdir(&wt.gitdir).and_then(|s| s.merging)
+        {
             heads.push(merging.main);
         }
         let has = |l: &String| {

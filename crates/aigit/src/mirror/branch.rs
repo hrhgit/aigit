@@ -1,44 +1,88 @@
-//! Leaf primitives for reading and locking the mirrored `aigit.main` branch
-//! and listing repository worktrees. Has no dependency on `workdir` or `githook`.
-use aigit_core::error::Result;
-use aigit_core::store::{MAIN, Store, lock_at, now, test_pause, try_take, usable_dir};
-use serde_json::{Value, json};
+//! Single entry point (`advance`) for every move of the mirrored `aigit.main` branch.
+use super::state::{Note, finish_seen, set_note};
+use crate::githook::journal::{self, PendingMove};
+use crate::workdir::WorkDir;
+use crate::workdir::apply::IndexReset;
+use crate::workdir::worktree::{self, Location};
+use aigit_core::RefUpdate;
+use aigit_core::error::{Result, err};
+use aigit_core::store::{MAIN, Store, failpoint, lock_at, test_pause, try_take};
 use std::fs::File;
-use std::path::PathBuf;
 
-/// Where the branch was when it and main were last level. Kept per branch:
-/// what is remembered of one says nothing of another that `aigit.main` is
-/// made to name later.
-const SEEN: &str = "branch_seen";
-/// What was found for one pair of positions, so that it is neither worked
-/// out nor told again until one of the two moves.
-const NOTE: &str = "branch_note";
-/// One program at a time looks at the branch and moves it (`align`).
+pub(crate) use super::state::{branch_ref, follows, seen_key};
+
+/// One program at a time looks at the branch and moves it (`align` / `advance`).
 const LOCK: &str = "branch.lock";
 
-pub(crate) fn branch_ref(store: &Store) -> String {
-    format!("refs/heads/{}", store.main_branch)
+/// Who initiated the move of `refs/heads/<main>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Who {
+    /// User-initiated (`sync`, `abandon`, `post-commit`, crash recovery):
+    /// waits on `branch.lock` and is not restricted by `branch_seen`.
+    User,
+    /// Automatic follow (`align`, `spread`, `follow_by`):
+    /// never blocks on `branch.lock`; requires `branch_seen == from` and strict
+    /// fast-forward along `refs/aigit/main`.
+    Follow,
 }
 
-pub(crate) fn seen_key(store: &Store) -> String {
-    format!("{SEEN}:{}", store.main_branch)
+/// How a checked-out worktree participates inside `branch.lock`.
+pub(crate) enum Checkout<'a> {
+    /// Update index and files with `git read-tree -m -u <from> <to>`, guarded by
+    /// `locate`, double `<gitdir>/HEAD` check, `ignored_in_the_way`, and rollback.
+    /// When `record_dirty_note` is `false` (enlisted main checkout), a local-edit
+    /// `read-tree` block is returned as `Blocked { dirty: true }` without writing
+    /// `branch_note` yet so the caller can attempt 3-way `catch_up` first.
+    Worktree {
+        wd: &'a WorkDir,
+        journal: bool,
+        record_dirty_note: bool,
+    },
+    /// Files were already updated; update index (`read-tree --reset <to_tree>`)
+    /// inside `branch.lock`, guarded by double `<gitdir>/HEAD` check and rollback.
+    IndexOnly(&'a WorkDir),
+    /// Record a `Blocked` note inside `branch.lock` only if branch, `branch_seen`,
+    /// `refs/aigit/main`, and `<gitdir>/HEAD` are all still at the expected commit.
+    RecordBlocked {
+        wd: &'a WorkDir,
+        why: &'a str,
+        dirty: bool,
+        failed: bool,
+    },
 }
 
-/// Where the branch is. `None`: there is none; then there is nothing to
-/// keep level. A branch that is a symbolic ref is an error (`bad_ref`), as
-/// it is for main: to move it would be to move what it points at.
-pub(crate) fn branch_at(store: &Store) -> Result<Option<String>> {
-    store.git.ref_commit(&branch_ref(store))
+/// Parameters for the single `advance` entry point.
+pub(crate) struct Advance<'a> {
+    pub branch: &'a str,
+    pub from: &'a str,
+    pub to: &'a str,
+    pub checkout: Option<Checkout<'a>>,
+    pub who: Who,
+    /// Reflog message; must start with `"aigit: "` so power-cut recovery recognizes it.
+    pub message: &'a str,
+    /// Update `branch_seen` and clear `branch_note` after moving (`false` for
+    /// `post-commit` / `journal::recover` so `align::take_in` ingests the commit).
+    pub sync_seen: bool,
+    /// Caller already holds `branch.lock` (e.g. `post_commit`, `journal`).
+    pub lock_held: bool,
 }
 
-/// `aigit.follow`: whether landings are carried to the branch. On unless
-/// set to something that says no. What git did to the branch is taken into
-/// main either way.
-pub(crate) fn follows(store: &Store) -> bool {
-    store.git.config_bool("aigit.follow", true)
+/// Result decided inside `branch.lock`; callers never re-read outside the lock to guess.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum AdvanceOutcome {
+    /// Branch ref moved from `from` to `to` (and checkout updated if requested).
+    Advanced,
+    /// Branch ref was already at `to` (before or via a concurrent writer).
+    AlreadyThere,
+    /// Branch ref, `HEAD`, `branch_seen`, or `refs/aigit/main` moved elsewhere.
+    Moved { now: Option<String> },
+    /// Blocked by local edits (`dirty: true`), or ignored files / `git_busy` / `branch_in_use`.
+    Blocked { why: String, dirty: bool },
+    /// `branch.lock`, ref `.lock`, or `index.lock` is busy right now: retry next round.
+    Busy { detail: String },
 }
 
-/// The branch's lock: waited for, or (`wait` false) only if it is free.
+/// Take `branch.lock` (blocking when `wait`, non-blocking otherwise).
 pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
     let lock = lock_at(&store.dir.join(LOCK))?;
     if wait {
@@ -49,239 +93,481 @@ pub(crate) fn branch_lock(store: &Store, wait: bool) -> Result<Option<File>> {
     Ok(Some(lock))
 }
 
-fn note(store: &Store) -> Option<Value> {
-    let text = store.meta(NOTE).ok().flatten()?;
-    serde_json::from_str(&text).ok()
-}
-
-/// The note, if it is about this branch and exactly these two positions.
-/// (`aigit.main` may have been made to name another branch since it was
-/// written: what held that one back says nothing of this one, even at the
-/// same commit.)
-pub(crate) fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value> {
-    let name = store.main_branch.as_str();
-    note(store).filter(|n| n["name"] == name && n["main"] == main && n["branch"] == branch)
-}
-
-/// `kind`: `conflict` and `unrelated` (the two cannot be joined by a
-/// program), or `blocked` (git would not bring the branch forward).
-pub(crate) fn set_note(
-    store: &Store,
-    (main, branch): (&str, &str),
-    kind: &str,
-    paths: &[String],
-    why: &str,
-) -> Result<()> {
-    // That the branch cannot stay level is told once for one position of the
-    // branch, however often main moves meanwhile.
-    let name = store.main_branch.as_str();
-    let prev = note(store);
-    let same = prev
-        .as_ref()
-        .filter(|n| n["name"] == name && n["kind"] == kind && n["branch"] == branch);
-    let told = same.is_some();
-    let since = same.and_then(|n| n["since"].as_i64()).unwrap_or_else(now);
-    let value = json!({
-        "name": name, "main": main, "branch": branch, "kind": kind,
-        "paths": paths, "why": why, "since": since,
-    });
-    let emit = (!told).then(|| {
-        let mut data =
-            json!({"name": name, "at": branch, "main": main, "kind": kind, "paths": paths});
-        if !why.is_empty() {
-            data["why"] = json!(why);
+/// Single entry point for moving `refs/heads/<main>` (with optional checkout
+/// update) inside `branch.lock`.
+pub(crate) fn advance(store: &Store, req: Advance<'_>) -> Result<AdvanceOutcome> {
+    let _turn = if req.lock_held {
+        None
+    } else {
+        match branch_lock(store, req.who == Who::User)? {
+            Some(lock) => Some(lock),
+            None => {
+                return Ok(AdvanceOutcome::Busy {
+                    detail: "branch.lock 被别的命令占用".to_string(),
+                });
+            }
         }
-        data
-    });
-    store.record_branch_apart(NOTE, &value.to_string(), emit)
-}
-
-pub(crate) fn forget_note(store: &Store) -> Result<()> {
-    if store.meta(NOTE)?.is_some_and(|n| !n.is_empty()) {
-        store.set_meta(NOTE, "")?;
-    }
-    Ok(())
-}
-
-/// The two are level with the branch at `at`. Written durably (`synchronous=FULL`)
-/// only if nobody has written since `was` was read: of two commands, the one that
-/// looked earlier must not put back what it saw, and once a command returns after
-/// moving `refs/heads/<main>`, a power cut cannot drop `branch_seen` back to an
-/// earlier commit and cause a subsequent `git reset` to be silently undone (L11).
-pub(crate) fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<()> {
-    if was == Some(at) {
-        return Ok(());
-    }
-    test_pause("seen");
-    let key = seen_key(store);
-    store.cas_meta_durable(&key, was, at)?;
-    Ok(())
-}
-
-/// Outcome of attempting to move `refs/heads/<main_branch>` atomically under `branch.lock`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum BranchMove {
-    /// Ref is now at `to` (or was already there), and `branch_seen` / `branch_note` are synced.
-    Moved,
-    /// Ref was not moved: concurrent git move/lock, or `require_seen` saw mismatch.
-    Changed,
-}
-
-/// Single atomic primitive for moving `refs/heads/<main_branch>` from `from` to `to`
-/// while holding `branch.lock`: verifies the current ref (and, when `require_seen`
-/// is true for automatic catch-up, verifies `branch_seen == from` and fast-forward
-/// on `refs/aigit/main`'s line), moves the ref with CAS, and updates `branch_seen` /
-/// clears `branch_note` in the same lock hold.
-pub(crate) fn move_branch_ref(
-    store: &Store,
-    from: &str,
-    to: &str,
-    message: &str,
-    require_seen: bool,
-) -> Result<BranchMove> {
-    let name = branch_ref(store);
-    let Some(_turn) = branch_lock(store, true)? else {
-        return Ok(BranchMove::Changed);
     };
+
+    let current = store.git.ref_commit(req.branch)?;
     let seen = store.meta(&seen_key(store))?;
-    if require_seen && seen.as_deref() != Some(from) {
-        return Ok(BranchMove::Changed);
-    }
-    if branch_at(store)?.as_deref() != Some(from) {
-        return Ok(BranchMove::Changed);
-    }
-    let main = store.git.ref_commit(MAIN)?;
-    let on_main_line = main
+    let main_now = store.git.ref_commit(MAIN)?;
+    let on_main_line = main_now
         .as_deref()
-        .is_some_and(|m| m == to || store.git.is_ancestor(to, m).unwrap_or(false));
-    if require_seen && (!on_main_line || !store.git.is_ancestor(from, to)?) {
-        return Ok(BranchMove::Changed);
+        .is_some_and(|m| m == req.to || store.git.is_ancestor(req.to, m).unwrap_or(false));
+
+    if req.from == req.to {
+        return finish_same_commit(store, &req, current, seen.as_deref(), on_main_line);
     }
-    if from != to && !store.git.move_ref_or_head(&name, to, from, message)? {
-        return Ok(BranchMove::Changed);
-    }
-    if on_main_line {
-        // The ref has already moved on disk; meta failure must not abort callers
-        // before they clean up `merging` or finish `abandon` (M7).
-        if let Err(e) = remember(store, seen.as_deref(), to).and_then(|()| forget_note(store)) {
-            eprintln!(
-                "aigit: 分支 {} 已前进，但没能更新对齐记录：{}",
-                store.main_branch, e.message
-            );
+    if current.as_deref() == Some(req.to) && req.checkout.is_none() {
+        if on_main_line {
+            finish_seen(store, seen.as_deref(), req.to, req.sync_seen);
         }
+        return Ok(AdvanceOutcome::AlreadyThere);
     }
-    Ok(BranchMove::Moved)
+    if current.as_deref() != Some(req.from) {
+        return Ok(AdvanceOutcome::Moved { now: current });
+    }
+    if req.who == Who::Follow
+        && (seen.as_deref() != Some(req.from)
+            || !on_main_line
+            || !store.git.is_ancestor(req.from, req.to)?)
+    {
+        return Ok(AdvanceOutcome::Moved { now: current });
+    }
+
+    match req.checkout {
+        None => advance_ref_only(store, &req, seen.as_deref(), on_main_line),
+        Some(Checkout::Worktree {
+            wd,
+            journal,
+            record_dirty_note,
+        }) => advance_worktree(
+            store,
+            &req,
+            wd,
+            journal,
+            record_dirty_note,
+            seen.as_deref(),
+            on_main_line,
+        ),
+        Some(Checkout::IndexOnly(wd)) => {
+            advance_index_only(store, &req, wd, seen.as_deref(), on_main_line)
+        }
+        Some(Checkout::RecordBlocked {
+            wd,
+            why,
+            dirty,
+            failed,
+        }) => record_blocked_locked(store, &req, wd, why, dirty, failed, main_now.as_deref()),
+    }
 }
 
-/// Best-effort recovery for `finalize` when `HEAD` already reached `main` before
-/// `merging` was cleared (e.g. interrupted under an older binary). Never moves
-/// `branch_seen` backwards and never fails the caller before clearing `merging`.
-pub(crate) fn sync_branch_seen_recovery(store: &Store, branch: Option<&str>, head: &str) {
-    if branch != Some(branch_ref(store).as_str()) {
-        return;
+fn finish_same_commit(
+    store: &Store,
+    req: &Advance<'_>,
+    current: Option<String>,
+    seen: Option<&str>,
+    on_main_line: bool,
+) -> Result<AdvanceOutcome> {
+    if current.as_deref() != Some(req.to) {
+        return Ok(AdvanceOutcome::Moved { now: current });
     }
-    let run = || -> Result<()> {
-        let Some(_turn) = branch_lock(store, true)? else {
-            return Ok(());
-        };
-        let seen = store.meta(&seen_key(store))?;
-        let Some(main) = store.git.ref_commit(MAIN)? else {
-            return Ok(());
-        };
-        if branch_at(store)?.as_deref() != Some(head) {
-            return Ok(());
+    let forward =
+        seen.is_none_or(|s| s == req.to || store.git.is_ancestor(s, req.to).unwrap_or(false));
+    if on_main_line && forward {
+        finish_seen(store, seen, req.to, req.sync_seen);
+    }
+    Ok(AdvanceOutcome::AlreadyThere)
+}
+
+fn head_matches(wd: &WorkDir, branch: &str, commit: &str) -> Result<bool> {
+    let (h, b) = wd.git.head_position(&wd.gitdir)?;
+    Ok(h == commit && b.as_deref() == Some(branch))
+}
+
+fn advance_ref_only(
+    store: &Store,
+    req: &Advance<'_>,
+    seen: Option<&str>,
+    on_main_line: bool,
+) -> Result<AdvanceOutcome> {
+    if req.who == Who::Follow {
+        test_pause("follow");
+        if let Some(what) =
+            worktree::branch_in_use(store, req.branch, &store.main_branch, Some(req.from))
+        {
+            let why = format!("有目录正在这个分支上做 git {what}，做完之前不动它");
+            set_note(
+                store,
+                (req.to, req.from),
+                Note {
+                    kind: "blocked",
+                    paths: &[],
+                    why: &why,
+                    dir: None,
+                    dirty: false,
+                    failed: true,
+                },
+            )?;
+            return Ok(AdvanceOutcome::Blocked { why, dirty: false });
         }
-        let on_main = main == head || store.git.is_ancestor(head, &main)?;
-        let forward = seen
-            .as_deref()
-            .is_none_or(|s| s == head || store.git.is_ancestor(s, head).unwrap_or(false));
-        if on_main && forward {
-            remember(store, seen.as_deref(), head)?;
-            forget_note(store)?;
+    }
+    match store
+        .git
+        .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?
+    {
+        RefUpdate::Moved => {
+            if on_main_line {
+                finish_seen(store, seen, req.to, req.sync_seen);
+            }
+            Ok(AdvanceOutcome::Advanced)
         }
-        Ok(())
-    };
-    if let Err(e) = run() {
-        eprintln!(
-            "aigit: 没能补记分支 {} 的对齐位置：{}",
-            store.main_branch, e.message
+        RefUpdate::AlreadyThere => {
+            if on_main_line {
+                finish_seen(store, seen, req.to, req.sync_seen);
+            }
+            Ok(AdvanceOutcome::AlreadyThere)
+        }
+        RefUpdate::Raced { now } => Ok(AdvanceOutcome::Moved { now }),
+        RefUpdate::LockBusy { detail } => Ok(AdvanceOutcome::Busy { detail }),
+    }
+}
+
+fn check_worktree_ready(
+    store: &Store,
+    req: &Advance<'_>,
+    wd: &WorkDir,
+) -> Result<Option<AdvanceOutcome>> {
+    if !matches!(
+        worktree::locate_at(&wd.git, &wd.root, &wd.gitdir),
+        Location::Live { .. }
+    ) {
+        return Ok(Some(AdvanceOutcome::Busy {
+            detail: format!("工作目录 {} 暂时不可用", wd.root.display()),
+        }));
+    }
+    if req.who == Who::Follow
+        && let Some(why) = wd.midway(false)
+    {
+        let note_why = format!("检出它的目录 {} 里{why}", wd.root.display());
+        set_note(
+            store,
+            (req.to, req.from),
+            Note {
+                kind: "blocked",
+                paths: &[],
+                why: &note_why,
+                dir: Some(&wd.root),
+                dirty: false,
+                failed: true,
+            },
+        )?;
+        return Ok(Some(AdvanceOutcome::Blocked {
+            why: note_why,
+            dirty: false,
+        }));
+    }
+    if req.who == Who::Follow {
+        test_pause("follow");
+        test_pause("follow_checked_out");
+    }
+    if !head_matches(wd, req.branch, req.from)? {
+        return Ok(Some(AdvanceOutcome::Moved {
+            now: store.git.ref_commit(req.branch)?,
+        }));
+    }
+    Ok(None)
+}
+
+fn apply_worktree_tree(
+    store: &Store,
+    req: &Advance<'_>,
+    wd: &WorkDir,
+    from_tree: &str,
+    to_tree: &str,
+    use_journal: bool,
+    record_dirty_note: bool,
+) -> Result<Option<AdvanceOutcome>> {
+    if req.who == Who::Follow {
+        test_pause("follow_merge");
+    }
+    let real_index = wd.gitdir.join("index").to_string_lossy().into_owned();
+    let ignored = wd.ignored_in_the_way(from_tree, to_tree, &real_index)?;
+    if !ignored.is_empty() {
+        let named: Vec<&str> = ignored.iter().take(20).map(String::as_str).collect();
+        let why = format!(
+            "检出它的目录 {} 里有被 git 忽略的文件挡着新文件：{}。把它们挪走或者删掉后运行 aigit sync",
+            wd.root.display(),
+            named.join("、")
         );
-    }
-}
-
-/// The repository's work trees and the branch each is on, as git lists
-/// them. Left out: the repository itself when it is bare, and a work tree
-/// whose directory is gone (git says it can be pruned), unless it is locked:
-/// that is how one on a disk that is not always there is marked.
-pub(crate) fn worktrees(store: &Store) -> Result<Vec<(String, Option<String>)>> {
-    let listed = store.git.run(&["worktree", "list", "--porcelain", "-z"])?;
-    let mut found = vec![];
-    // A group of lines for each work tree, and an empty line after it.
-    for group in listed.split("\0\0") {
-        let lines: Vec<&str> = group.split('\0').collect();
-        let has = |word: &str| {
-            lines
-                .iter()
-                .any(|line| line.split(' ').next() == Some(word))
-        };
-        let Some(path) = lines.iter().find_map(|line| line.strip_prefix("worktree ")) else {
-            continue;
-        };
-        if has("bare") || (has("prunable") && !has("locked")) {
-            continue;
+        if req.who == Who::Follow {
+            set_note(
+                store,
+                (req.to, req.from),
+                Note {
+                    kind: "blocked",
+                    paths: &ignored,
+                    why: &why,
+                    dir: Some(&wd.root),
+                    dirty: false,
+                    failed: true,
+                },
+            )?;
         }
-        let branch = lines.iter().find_map(|line| line.strip_prefix("branch "));
-        found.push((path.to_string(), branch.map(str::to_string)));
+        return Ok(Some(AdvanceOutcome::Blocked { why, dirty: false }));
     }
-    Ok(found)
-}
-
-/// The work tree that has the branch checked out, if any.
-pub(crate) fn checked_out(store: &Store, name: &str) -> Result<Option<PathBuf>> {
-    let on = |(_, branch): &(String, Option<String>)| branch.as_deref() == Some(name);
-    let found = worktrees(store)?.into_iter().find(on);
-    found.map(|(dir, _)| usable_dir(&dir)).transpose()
-}
-
-/// How the two stand, for reports. Changes nothing.
-///
-/// `state`: `level`; `behind` (main has more, and the branch has yet to be
-/// brought forward); `apart` (the branch has commits main lacks: nobody has
-/// looked yet, or main was put elsewhere by hand); `conflict` (each has
-/// commits the other lacks, and they conflict in `paths`); `unrelated` (no
-/// common history); `none` (there is no such branch); `bad_ref` (it is a
-/// symbolic ref, and is left alone). `why`: what git said when it would not
-/// bring the branch forward, or what is wrong with the branch.
-pub fn state(store: &Store) -> Result<Value> {
-    let mut said = json!({"branch": store.main_branch, "follow": follows(store), "state": "none"});
-    let branch = match branch_at(store) {
-        Ok(Some(branch)) => branch,
-        Ok(None) => return Ok(said),
-        // Said, not failed: the command that asks has done its own work.
-        Err(e) if e.code == "bad_ref" => {
-            said["state"] = json!("bad_ref");
-            said["why"] = json!(e.message);
-            return Ok(said);
+    let out = wd
+        .git
+        .exec(&["read-tree", "-m", "-u", from_tree, to_tree], &[], None)?;
+    if out.code != 0 {
+        if wd.gitdir.join("index.lock").exists() {
+            return Ok(Some(AdvanceOutcome::Busy {
+                detail: out.stderr.trim().to_string(),
+            }));
         }
-        Err(e) => return Err(e),
+        // Re-check branch & HEAD so a concurrent switch/commit/reset during `read-tree`
+        // is never mistaken for a local-edit block (no spurious `branch_apart`).
+        if store.git.ref_commit(req.branch)?.as_deref() != Some(req.from)
+            || !head_matches(wd, req.branch, req.from)?
+        {
+            return Ok(Some(AdvanceOutcome::Moved {
+                now: store.git.ref_commit(req.branch)?,
+            }));
+        }
+        let detail = out.stderr.trim();
+        let why = format!(
+            "git 没有让检出它的目录 {} 前进（多半是那里有没提交的改动挡着）。在那里运行 aigit sync 可以把主干并进去。git 的原话：{detail}",
+            wd.root.display()
+        );
+        if req.who == Who::Follow && record_dirty_note {
+            set_note(
+                store,
+                (req.to, req.from),
+                Note {
+                    kind: "blocked",
+                    paths: &[],
+                    why: &why,
+                    dir: Some(&wd.root),
+                    dirty: true,
+                    failed: false,
+                },
+            )?;
+        }
+        return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
+    }
+    if use_journal {
+        let pending = PendingMove {
+            branch: req.branch.to_string(),
+            from: req.from.to_string(),
+            to: req.to.to_string(),
+        };
+        if let Err(e) = journal::save(store, &pending) {
+            let _ = wd
+                .git
+                .exec(&["read-tree", "-m", "-u", to_tree, from_tree], &[], None);
+            return Err(e);
+        }
+    }
+    Ok(None)
+}
+
+fn advance_worktree(
+    store: &Store,
+    req: &Advance<'_>,
+    wd: &WorkDir,
+    use_journal: bool,
+    record_dirty_note: bool,
+    seen: Option<&str>,
+    on_main_line: bool,
+) -> Result<AdvanceOutcome> {
+    if let Some(early) = check_worktree_ready(store, req, wd)? {
+        return Ok(early);
+    }
+    let from_tree = store.git.tree_of(req.from)?;
+    let to_tree = store.git.tree_of(req.to)?;
+    let updated_tree = from_tree != to_tree;
+    if updated_tree {
+        if let Some(early) = apply_worktree_tree(
+            store,
+            req,
+            wd,
+            &from_tree,
+            &to_tree,
+            use_journal,
+            record_dirty_note,
+        )? {
+            return Ok(early);
+        }
+    } else if req.who == Who::Follow {
+        test_pause("follow_merge");
+    }
+    if use_journal {
+        test_pause("main_hook_move");
+        failpoint("main_hook_before_ref");
+    }
+    let rollback = || {
+        wd.git
+            .exec(&["read-tree", "-m", "-u", &to_tree, &from_tree], &[], None)
     };
-    let main = store.git.ref_commit(MAIN)?.unwrap_or_default();
-    said["at"] = json!(branch);
-    said["state"] = json!("level");
-    if main == branch {
-        return Ok(said);
-    }
-    let behind = store.git.is_ancestor(&branch, &main)?;
-    said["state"] = json!(if behind { "behind" } else { "apart" });
-    if let Some(note) = note_for(store, &main, &branch) {
-        if let Some(kind) = note["kind"].as_str().filter(|kind| *kind != "blocked") {
-            said["state"] = json!(kind);
+    // Check 2: verify `<gitdir>/HEAD` still points to `branch` at `from` before moving the ref.
+    if !head_matches(wd, req.branch, req.from)? {
+        if updated_tree {
+            if use_journal {
+                journal::clear(store);
+            }
+            let _ = rollback();
         }
-        said["paths"] = note["paths"].clone();
-        said["why"] = note["why"].clone();
-        if note["since"].is_i64() {
-            said["since"] = note["since"].clone();
+        return Ok(AdvanceOutcome::Moved {
+            now: store.git.ref_commit(req.branch)?,
+        });
+    }
+    let res = store
+        .git
+        .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?;
+    match res {
+        RefUpdate::Moved | RefUpdate::AlreadyThere => {
+            if use_journal && updated_tree {
+                journal::clear(store);
+            }
+            if on_main_line {
+                finish_seen(store, seen, req.to, req.sync_seen);
+            }
+            Ok(if res == RefUpdate::Moved {
+                AdvanceOutcome::Advanced
+            } else {
+                AdvanceOutcome::AlreadyThere
+            })
+        }
+        RefUpdate::Raced { now } => {
+            if updated_tree {
+                if use_journal {
+                    journal::clear(store);
+                }
+                let back = rollback()?;
+                if back.code != 0 && use_journal {
+                    return err("git", format!("撤回工作区更新失败：{}", back.stderr.trim()));
+                }
+            }
+            Ok(AdvanceOutcome::Moved { now })
+        }
+        RefUpdate::LockBusy { detail } => {
+            // For `post-commit` journal, keep both the updated tree and journal so `recover`
+            // finishes the ref move once the transient lock clears.
+            if updated_tree && !use_journal {
+                let _ = rollback();
+            }
+            Ok(AdvanceOutcome::Busy { detail })
         }
     }
-    Ok(said)
+}
+
+fn advance_index_only(
+    store: &Store,
+    req: &Advance<'_>,
+    wd: &WorkDir,
+    seen: Option<&str>,
+    on_main_line: bool,
+) -> Result<AdvanceOutcome> {
+    if !matches!(
+        worktree::locate_at(&wd.git, &wd.root, &wd.gitdir),
+        Location::Live { .. }
+    ) {
+        return Ok(AdvanceOutcome::Busy {
+            detail: format!("工作目录 {} 暂时不可用", wd.root.display()),
+        });
+    }
+    if !head_matches(wd, req.branch, req.from)? {
+        return Ok(AdvanceOutcome::Moved {
+            now: store.git.ref_commit(req.branch)?,
+        });
+    }
+    let from_tree = store.git.tree_of(req.from)?;
+    let to_tree = store.git.tree_of(req.to)?;
+    let changed_index = from_tree != to_tree;
+    if changed_index && wd.reset_index(&to_tree)? == IndexReset::LockBusy {
+        return Ok(AdvanceOutcome::Busy {
+            detail: "index.lock 被占用".to_string(),
+        });
+    }
+    failpoint("merge_index");
+    test_pause("finalize_move_head");
+    if !head_matches(wd, req.branch, req.from)? {
+        if changed_index
+            && let Ok((cur_head, _)) = wd.git.head_position(&wd.gitdir)
+            && store.git.tree_of(&cur_head).ok().as_deref() == Some(from_tree.as_str())
+        {
+            let _ = wd.reset_index(&from_tree);
+        }
+        return Ok(AdvanceOutcome::Moved {
+            now: store.git.ref_commit(req.branch)?,
+        });
+    }
+    let res = store
+        .git
+        .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?;
+    match res {
+        RefUpdate::Moved | RefUpdate::AlreadyThere => {
+            if on_main_line {
+                finish_seen(store, seen, req.to, req.sync_seen);
+            }
+            Ok(if res == RefUpdate::Moved {
+                AdvanceOutcome::Advanced
+            } else {
+                AdvanceOutcome::AlreadyThere
+            })
+        }
+        RefUpdate::Raced { now } => {
+            restore_index_if_at(wd, req.from, &from_tree, changed_index);
+            Ok(AdvanceOutcome::Moved { now })
+        }
+        RefUpdate::LockBusy { detail } => {
+            restore_index_if_at(wd, req.from, &from_tree, changed_index);
+            Ok(AdvanceOutcome::Busy { detail })
+        }
+    }
+}
+
+fn restore_index_if_at(wd: &WorkDir, commit: &str, tree: &str, changed: bool) {
+    if changed
+        && wd
+            .git
+            .head_position(&wd.gitdir)
+            .ok()
+            .is_some_and(|(h, _)| h == commit)
+    {
+        let _ = wd.reset_index(tree);
+    }
+}
+
+fn record_blocked_locked(
+    store: &Store,
+    req: &Advance<'_>,
+    wd: &WorkDir,
+    why: &str,
+    dirty: bool,
+    failed: bool,
+    main_now: Option<&str>,
+) -> Result<AdvanceOutcome> {
+    if main_now != Some(req.to) || !head_matches(wd, req.branch, req.from)? {
+        return Ok(AdvanceOutcome::Moved {
+            now: store.git.ref_commit(req.branch)?,
+        });
+    }
+    set_note(
+        store,
+        (req.to, req.from),
+        Note {
+            kind: "blocked",
+            paths: &[],
+            why,
+            dir: Some(&wd.root),
+            dirty,
+            failed,
+        },
+    )?;
+    Ok(AdvanceOutcome::Blocked {
+        why: why.to_string(),
+        dirty,
+    })
 }

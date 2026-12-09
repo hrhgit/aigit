@@ -157,19 +157,30 @@ fn inside(top: &Path, path: &Path, fold: bool, traverse: bool) -> Option<PathBuf
     None
 }
 
-pub(super) fn has_markers(path: &Path) -> bool {
-    let Ok(data) = fs::read(path) else {
-        return false;
+/// Whether `path` still contains conflict markers.
+/// - `NotFound` -> `Ok(false)` (the file was deleted)
+/// - any other I/O error (`EACCES`, `ENOTCONN`, etc.) -> `Err` so callers never
+///   clear `unresolved` while a file is temporarily unreadable.
+pub(super) fn has_markers(path: &Path) -> Result<bool> {
+    let data = match fs::read(path) {
+        Ok(data) => data,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return err(
+                "worktree_missing",
+                format!("无法读取冲突文件 {}：{e}（保留冲突状态）", path.display()),
+            );
+        }
     };
     let mut open = false;
     for line in data.split(|b| *b == b'\n') {
         if line.starts_with(b"<<<<<<< ") {
             open = true;
         } else if open && line.starts_with(b">>>>>>> ") {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// Test hook: imitate an editor saving a file at the worst moment.

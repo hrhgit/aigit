@@ -1,6 +1,6 @@
 //! Parity and contract tests for consolidated `Git` abstractions:
 //! `ident` (`--null` parity), `commit_raw`/`commit_info` resolved SHA,
-//! `discover_repo` caching, `head_position`, `update_ref_msg`, `create_ref_if_missing`,
+//! `discover_repo` caching, `head_position`, `update_ref` CAS states, `last_reflog_message`,
 //! `config_set`/`config_local_*`, and `empty_tree`.
 mod common;
 
@@ -91,37 +91,67 @@ fn discover_repo_caches_git_fallback_and_handles_bare_and_non_repo() {
 }
 
 #[test]
-fn update_ref_msg_create_if_missing_config_writers_and_empty_tree() {
+fn update_ref_states_reflog_config_writers_and_empty_tree() {
+    use aigit_core::RefUpdate;
     let repo = Repo::new("git-write-helpers");
     let one = repo.commit("one");
     let two = repo.commit("two");
     let lib = repo.open(How::Library);
 
-    // `create_ref_if_missing` creates once and returns false when already present.
-    assert!(
-        lib.create_ref_if_missing("refs/aigit/newref", &one)
-            .unwrap()
+    // Create-if-missing (`old = Some("")`): Moved, then AlreadyThere, then Raced.
+    assert_eq!(
+        lib.update_ref("refs/aigit/newref", &one, Some(""), None)
+            .unwrap(),
+        RefUpdate::Moved
     );
-    assert!(
-        !lib.create_ref_if_missing("refs/aigit/newref", &two)
-            .unwrap()
+    assert_eq!(
+        lib.update_ref("refs/aigit/newref", &one, Some(""), None)
+            .unwrap(),
+        RefUpdate::AlreadyThere
+    );
+    assert_eq!(
+        lib.update_ref("refs/aigit/newref", &two, Some(""), None)
+            .unwrap(),
+        RefUpdate::Raced {
+            now: Some(one.clone())
+        }
     );
     assert_eq!(
         lib.ref_commit("refs/aigit/newref").unwrap().as_deref(),
         Some(one.as_str())
     );
 
-    // `update_ref_msg` writes reflog message and honors CAS.
-    assert!(
-        lib.update_ref_msg("refs/heads/main", &one, Some(&two), Some("custom-note"))
-            .unwrap()
+    // CAS with reflog message: Moved, AlreadyThere, Raced, and LockBusy.
+    assert_eq!(
+        lib.update_ref("refs/heads/main", &one, Some(&two), Some("aigit: custom"))
+            .unwrap(),
+        RefUpdate::Moved
     );
-    assert!(
-        !lib.update_ref_msg("refs/heads/main", &two, Some(&two), Some("stale"))
+    assert_eq!(
+        lib.last_reflog_message("refs/heads/main")
             .unwrap()
+            .as_deref(),
+        Some("aigit: custom")
     );
-    let log = repo.git(&["reflog", "-1", "--format=%gs", "refs/heads/main"]);
-    assert_eq!(log, "custom-note");
+    assert_eq!(
+        lib.update_ref("refs/heads/main", &one, Some(&two), Some("aigit: again"))
+            .unwrap(),
+        RefUpdate::AlreadyThere
+    );
+    assert_eq!(
+        lib.update_ref("refs/heads/main", &two, Some(&two), Some("aigit: stale"))
+            .unwrap(),
+        RefUpdate::Raced {
+            now: Some(one.clone())
+        }
+    );
+    let lock = repo.dir().join(".git/refs/heads/main.lock");
+    fs::write(&lock, "").unwrap();
+    let busy = lib
+        .update_ref("refs/heads/main", &two, Some(&one), Some("aigit: locked"))
+        .unwrap();
+    fs::remove_file(&lock).unwrap();
+    assert!(matches!(busy, RefUpdate::LockBusy { .. }), "{busy:?}");
 
     // Config writers invalidate cached library config snapshot.
     lib.config_set("aigit.testKey", "v1").unwrap();
@@ -144,4 +174,36 @@ fn update_ref_msg_create_if_missing_config_writers_and_empty_tree() {
     let e2 = lib.empty_tree().unwrap();
     assert_eq!(e1, e2);
     assert_eq!(lib.started(), after);
+}
+
+#[test]
+fn head_position_stays_pinned_to_gitdir_and_reads_packed_refs() {
+    let repo = Repo::new("git-head-pinned");
+    let one = repo.commit("one");
+    let nested = repo.dir().join("sub/nested");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    repo.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "nested-br",
+        nested.to_str().unwrap(),
+    ]);
+    let wt_gitdir = repo.dir().join(".git/worktrees/nested");
+    repo.git(&["pack-refs", "--all", "--prune"]);
+
+    let lib = repo.open(How::Library);
+    let prog = repo.open(How::Program);
+    let expect = (one.clone(), Some("refs/heads/nested-br".to_string()));
+    if !library_is_off() {
+        assert_eq!(lib.head_in(&wt_gitdir), Some(expect.clone()));
+    }
+    assert_eq!(lib.head_position(&wt_gitdir).unwrap(), expect);
+    assert_eq!(prog.head_position(&wt_gitdir).unwrap(), expect);
+
+    // Even if `nested/.git` is removed, `head_position` with `only_git()` stays pinned
+    // to `wt_gitdir` instead of walking upward into the outer repository.
+    fs::remove_file(nested.join(".git")).unwrap();
+    assert_eq!(prog.at(&nested).head_position(&wt_gitdir).unwrap(), expect);
+    assert_eq!(lib.at(&nested).head_position(&wt_gitdir).unwrap(), expect);
 }

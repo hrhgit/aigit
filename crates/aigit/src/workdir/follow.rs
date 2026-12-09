@@ -1,21 +1,12 @@
-//! Main brought into a directory's files by a program from outside
-//! (`aigit.followCommand`), for a directory whose files aigit should not
-//! write itself: a copy-on-write directory that changes its lower layer, one
-//! whose files are on another machine or in a container.
-//!
-//! When and whether are decided here, as for any directory (`catch_up`):
-//! nobody at work there, and main writes no file the directory changed
-//! itself. Only the writing is the program's. It is told, on its standard
-//! input, the directory, main before and after, and the paths to change;
-//! what HEAD, git's index and the record of the catch-up say is ours.
-//!
-//! Whether it did is not taken from it, but looked at: the files on those
-//! paths hold what main has now, or they do not. That one look is the end
-//! of every run: the program said yes, said no, failed, ran out of time, or
-//! the command that ran it was killed half way (the record of the run is
-//! still there, and the next command looks).
+//! Main brought into a directory's files by an external program (`aigit.followCommand`),
+//! for a directory whose files aigit should not write itself (e.g. CoW lower swap,
+//! remote/container filesystem).
 use super::WorkDir;
-use super::state::{Following, Merging};
+use super::finalize::FinalizeOutcome;
+use super::snapshot::INDEX;
+use super::state::{Following, Merging, recorded_branch_matches};
+use crate::mirror::Who;
+use crate::mirror::branch::{branch_ref, seen_key};
 use aigit_core::error::Result;
 use aigit_core::hook::{self, Called, Places};
 use aigit_core::platform;
@@ -24,31 +15,52 @@ use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
 
-/// The program, a command line run as git runs `core.editor`. Read from the
-/// work tree's own configuration (`git config --worktree`) as from any other.
+/// The program, a command line run as git runs `core.editor`.
 pub const KEY: &str = "aigit.followCommand";
-/// How long it may take.
 const TIMEOUT_KEY: &str = "aigit.followTimeout";
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 
+/// Outcome of `follow_by` / `settle_follow`: cleanly distinguishes content mismatch
+/// (`Blocked`) from finalize lock/race (`Deferred`) and stale-branch/HEAD abort (`Aborted`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FollowOutcome {
+    /// Files match main and HEAD/index moved onto main.
+    Brought,
+    /// Blocked by ignored files, failed followCommand, or files not matching main.
+    Blocked,
+    /// Worktree or branch lock busy / raced before finalize; retry next round.
+    Deferred,
+    /// Leftover `following` cleared because branch or HEAD moved away since it started.
+    Aborted,
+}
+
 impl WorkDir {
-    /// `aigit.followCommand` as git reads it here, worktree configuration
-    /// included (via `Git::config`, which bypasses `gix` when `worktreeConfig` is set).
+    /// `aigit.followCommand` as git reads it here, worktree configuration included.
     pub(crate) fn follow_command(&self) -> Result<Option<String>> {
         self.git.config(KEY)
     }
 
-    /// Have `line` bring main in (see the top of this file). Returns whether
-    /// it was brought in; HEAD and the rest are done by `taken_in`.
-    /// Failures are recorded in this directory's `catch_up_error` rather than
-    /// leaking onto another command's stderr (followups 130).
+    /// Run `aigit.followCommand` to update worktree files, guarding `locate` and
+    /// `ignored_in_the_way` first, then settle via `taken_in` -> `reached_main`.
     pub(super) fn follow_by(
         &mut self,
         store: &Store,
         line: &str,
         run: Following,
-        expected_branch: Option<&str>,
-    ) -> Result<bool> {
+    ) -> Result<FollowOutcome> {
+        self.ensure_worktree()?;
+        let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
+        let lost = self.ignored_in_the_way(&run.from, &run.to, &index)?;
+        if !lost.is_empty() {
+            let named: Vec<&str> = lost.iter().take(20).map(String::as_str).collect();
+            let msg = format!(
+                "没有运行 {KEY}：有被 git 忽略的文件挡着主干的新文件（{}）。把它们挪走或者删掉后再试",
+                named.join("、")
+            );
+            self.state.catch_up_error = Some(msg);
+            self.save()?;
+            return Ok(FollowOutcome::Blocked);
+        }
         let paths = store.changed_paths(&run.from, &run.to)?;
         let input = json!({
             "dir": self.root.to_string_lossy(),
@@ -74,11 +86,10 @@ impl WorkDir {
         let ran = hook::run(cmd, &scratch, &format!("{input}\n"), limit, &|| Ok(false))?;
         failpoint("follow_ran");
         let said = ran.failure(limit, 400);
-        // Only `paths` were for it to write: only they are read again.
-        // If the worktree vanished/unmounted meanwhile, `settle` returns `Err`
-        // without clearing `following`, preserving recovery for when it returns.
-        let done = self.settle(store, Some(&paths), expected_branch)?;
-        if !done {
+        // Only `paths` were for it to write. If the worktree vanished meanwhile,
+        // `settle` returns `Err("worktree_missing")` without clearing `following`.
+        let outcome = self.settle(store, Some(&paths), Who::Follow)?;
+        if outcome == FollowOutcome::Blocked {
             let msg = match said {
                 Some(why) => format!("{KEY} 没有把主干并进这个目录：{why}"),
                 None => format!("{KEY} 说做完了，但目录里的文件不是主干的样子，这次不算并上"),
@@ -86,35 +97,43 @@ impl WorkDir {
             self.state.catch_up_error = Some(msg);
             self.save()?;
         }
-        Ok(done)
+        Ok(outcome)
     }
 
-    /// A program was asked to bring main in (`following`): look whether it
-    /// did. The files on the paths main changes hold what main has now: then
-    /// HEAD and the index follow, as after the files are written by us.
-    /// Otherwise the record goes and nothing else is done: what the files
-    /// hold is theirs, as after any edit, and the next catch-up or `sync`
-    /// takes it from there (paths already written count as the same edit on
-    /// both sides). Returns whether main was brought in.
-    pub(super) fn settle_follow(
-        &mut self,
-        store: &Store,
-        expected_branch: Option<&str>,
-    ) -> Result<bool> {
-        self.settle(store, None, expected_branch)
+    /// Settle a leftover `following` record (from a previously killed `followCommand`).
+    pub(super) fn settle_follow(&mut self, store: &Store, who: Who) -> Result<FollowOutcome> {
+        self.settle(store, None, who)
     }
 
-    /// `settle_follow`; `named`: the files were read in full just before the
-    /// program ran, and only these can have changed since.
     fn settle(
         &mut self,
         store: &Store,
         named: Option<&[String]>,
-        expected_branch: Option<&str>,
-    ) -> Result<bool> {
+        who: Who,
+    ) -> Result<FollowOutcome> {
         let Some(run) = self.state.following.clone() else {
-            return Ok(false);
+            return Ok(FollowOutcome::Deferred);
         };
+        self.ensure_worktree()?;
+        let (cur_head, cur_branch) = self.position()?;
+        let main_ref = branch_ref(store);
+        let on_main = cur_branch.as_deref() == Some(main_ref.as_str());
+        let seen_ok =
+            !on_main || store.meta(&seen_key(store))?.as_deref() == Some(cur_head.as_str());
+        if cur_head != run.head
+            || !recorded_branch_matches(run.branch.as_deref(), cur_branch.as_deref(), &main_ref)
+            || !seen_ok
+        {
+            self.state.following = None;
+            self.save()?;
+            if who == Who::User {
+                eprintln!(
+                    "aigit: 先前未完成的自动跟主干（目标 {}）已作废：当前分支或 HEAD 已被改动，未自动快进。",
+                    &run.main[..run.main.len().min(12)]
+                );
+            }
+            return Ok(FollowOutcome::Aborted);
+        }
         let now = match named {
             Some(paths) => self.snapshot_named(paths)?,
             None => self.snapshot()?,
@@ -128,12 +147,17 @@ impl WorkDir {
         self.state.following = None;
         if !done {
             self.save()?;
-            return Ok(false);
+            return Ok(FollowOutcome::Blocked);
         }
         self.state.merging = Some(Merging {
             main: run.main.clone(),
             head: run.head,
+            branch: run.branch,
+            auto: true,
         });
-        self.taken_in(store, &now, &run.main, &run.base, expected_branch)
+        match self.taken_in(store, &now, &run.main, &run.base)? {
+            FinalizeOutcome::Done => Ok(FollowOutcome::Brought),
+            FinalizeOutcome::Busy | FinalizeOutcome::Moved => Ok(FollowOutcome::Deferred),
+        }
     }
 }

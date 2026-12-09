@@ -244,7 +244,10 @@ pub(super) fn try_land(
         now(),
     )?;
     let candidate_ref = format!("refs/aigit/cand/{}", e.id);
-    store.git.update_ref(&candidate_ref, &candidate, None)?;
+    store
+        .git
+        .update_ref(&candidate_ref, &candidate, None, None)?
+        .require_moved(&candidate_ref)?;
     test_pause("claim");
     // Only if the entry still asks for the version this candidate was made
     // from: asking again meanwhile puts a newer version into a waiting entry.
@@ -354,10 +357,13 @@ fn answered(
             // The answer is for this candidate on this main. If main is no
             // longer that commit, the answer is void and we start over.
             // Main moves and the candidate's ref goes away in one step.
-            if store
+            let landed = store
                 .git
-                .update_and_drop(MAIN, candidate, main, candidate_ref)?
-            {
+                .update_and_drop(MAIN, candidate, main, candidate_ref)?;
+            if matches!(landed, crate::git::RefUpdate::AlreadyThere) {
+                store.git.delete_ref(candidate_ref);
+            }
+            if landed.require_moved(MAIN)? {
                 test_pause("runner_landed");
                 failpoint("after_land");
                 store.record_main()?; // records the landing and marks the entry

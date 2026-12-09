@@ -164,19 +164,8 @@ pub(crate) fn event_line(e: &Value) -> String {
         }
         "main_advanced" if d["rewritten"] == true => format!("主干被改写，现在在 {}", sh("to")),
         "main_advanced" => format!("主干前进到 {}", sh("to")),
-        "branch_apart" if d["kind"] == "unrelated" => {
-            format!("分支 {} 和主干没有共同的历史，没有并入主干", s(&d["name"]))
-        }
-        "branch_apart" if d["kind"] == "blocked" => {
-            let (name, why) = (s(&d["name"]), s(&d["why"]));
-            match why.is_empty() {
-                true => format!("分支 {name} 还没跟上主干"),
-                false => format!("分支 {name} 还没跟上主干：{why}"),
-            }
-        }
         "branch_apart" => {
-            let (name, paths) = (s(&d["name"]), paths(&d["paths"]));
-            format!("分支 {name} 上的新提交和主干冲突，没有并入主干：{paths}")
+            mirror_line(d).unwrap_or_else(|| format!("分支 {} 和主干不在一条线上", s(&d["name"])))
         }
         "dir_connected" => {
             let (dir, branch) = (s(&d["dir"]), s(&d["branch"]));
@@ -195,17 +184,39 @@ pub(crate) fn event_line(e: &Value) -> String {
     }
 }
 
-/// What stands between the branch `main` and main, when something does.
-fn mirror_line(m: &Value) -> Option<String> {
-    let (name, why, paths) = (s(&m["branch"]), s(&m["why"]), paths(&m["paths"]));
-    Some(match s(&m["state"]) {
+/// Single formatter for mirror status across `status`, `sync`, `publish`, `land`,
+/// alarms, and `branch_apart` events.
+pub(crate) fn mirror_line(m: &Value) -> Option<String> {
+    let name = match s(&m["branch"]) {
+        "" => s(&m["name"]),
+        b => b,
+    };
+    let state = match s(&m["state"]) {
+        "" => s(&m["kind"]),
+        st => st,
+    };
+    let (why, paths) = (s(&m["why"]), paths(&m["paths"]));
+    Some(match state {
         "conflict" => format!(
             "分支 {name} 上的新提交和主干有冲突，没有并入主干：{paths}。在检出 {name} 的目录里运行 git merge aigit/main，解决后提交，两边就对齐了。"
         ),
         "bad_ref" => format!("分支 {name} 没有和主干对齐：{why}"),
         "unrelated" => format!("分支 {name} 和主干没有共同的历史，aigit 不会让它们对齐。"),
-        "behind" if !why.is_empty() => format!("分支 {name} 还没跟上主干：{why}"),
         "apart" if !why.is_empty() => format!("分支 {name} 和主干不在一条线上：{why}"),
+        "blocked" if m["dirty"] == true && m["failed"] != true => {
+            let dir = s(&m["dir"]);
+            let lag = match m["behind_count"].as_u64().unwrap_or(0) {
+                0 => format!("{name} 落后主干"),
+                n => format!("{name} 落后主干 {n} 次落地"),
+            };
+            if dir.is_empty() {
+                format!("主检出有没提交的修改，{lag}；在那里运行 aigit sync 跟上")
+            } else {
+                format!("主检出 {dir} 有没提交的修改，{lag}；在那里运行 aigit sync 跟上")
+            }
+        }
+        "blocked" | "behind" if !why.is_empty() => format!("分支 {name} 还没跟上主干：{why}"),
+        "blocked" => format!("分支 {name} 还没跟上主干"),
         _ => return None,
     })
 }
@@ -368,7 +379,12 @@ pub(crate) fn work_text(r: &Value) -> String {
     } else if r["behind"] == true {
         lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
     }
-    lines.extend(mirror_line(&r["mirror"]));
+    let has_alarm_section = r["queue_alarms"].is_array() || r["plugins"].is_array();
+    let mirror_msg = mirror_line(&r["mirror"]);
+    let mirror_as_alarm = has_alarm_section && r["mirror"]["alarm"] == true;
+    if !mirror_as_alarm {
+        lines.extend(mirror_msg.clone());
+    }
     lines.extend(carried_line(&r["carried"]));
     if let Some(why) = r["main_hook"]["why"].as_str() {
         lines.push(format!("未安装 post-commit 钩子：{why}。"));
@@ -379,13 +395,20 @@ pub(crate) fn work_text(r: &Value) -> String {
     if queue::IN_LINE.contains(&s(&q["state"])) {
         lines.push(format!("落地请求：{}", entry_line(q)));
     }
-    if r["closed"].is_null()
-        && let Some(cur) = st["version"]["commit"].as_str()
-        && let Some(hit) = items(&st["landed"])
-            .filter(|l| l["reverted"].is_null() && l["version"].as_str() == Some(cur))
-            .last()
-    {
-        lines.push(format!("当前版本已落地（主干 {}）。", short(&hit["main"])));
+    if r["closed"].is_null() && st.is_object() {
+        let active_landed = st["version"]["commit"].as_str().and_then(|cur| {
+            items(&st["landed"])
+                .filter(|l| l["reverted"].is_null() && l["version"].as_str() == Some(cur))
+                .last()
+        });
+        if let Some(hit) = active_landed {
+            lines.push(format!("当前版本已落地（主干 {}）。", short(&hit["main"])));
+        } else if items(&st["landed"]).any(|l| l["reverted"].is_string())
+            && items(&st["landed"]).all(|l| l["reverted"].is_string())
+        {
+            let id = short(&st["change"]["id"]);
+            lines.push(format!("改动 {id} 已撤回，可以接着改或者 aigit abandon。"));
+        }
     }
     match s(&r["closed"]) {
         "landed" => lines.push("这个改动已全部落地，已关闭。".to_string()),
@@ -393,7 +416,10 @@ pub(crate) fn work_text(r: &Value) -> String {
         _ => {}
     }
     lines.extend(work_events_lines(r));
-    lines.extend(crate::queue_text::alarm_lines(r));
+    if has_alarm_section {
+        let mirror_alarm = mirror_as_alarm.then_some(mirror_msg).flatten();
+        lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
+    }
     lines.join("\n")
 }
 
@@ -405,7 +431,12 @@ pub(crate) fn land_text(v: &Value) -> String {
     match s(&e["state"]) {
         "landed" if v["work"].is_null() => {
             let why = s(&v["work_error"]["message"]);
-            format!("已落地。但这个目录还没跟上主干：{why}\n处理后运行 aigit sync")
+            let mut text = format!("已落地。但这个目录还没跟上主干：{why}\n处理后运行 aigit sync");
+            if let Some(line) = mirror_line(&v["mirror"]) {
+                text.push('\n');
+                text.push_str(&line);
+            }
+            text
         }
         "landed" => {
             let main = short(&v["work"]["main"]);

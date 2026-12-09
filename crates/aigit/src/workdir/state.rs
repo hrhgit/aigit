@@ -5,9 +5,8 @@ use aigit_core::store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::ffi::OsStr;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(super) const STATE: &str = "aigit-work.json";
 /// In a work directory's git directory: an id of its own, made when it first
@@ -133,10 +132,46 @@ impl IndexTrustSlot {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+/// Check whether `cur_branch` matches a branch recorded in `Following`/`Merging`.
+/// - `Some("")`: was detached (`cur_branch` must be `None`).
+/// - `Some(b)`: was on branch `b` (`cur_branch` must equal `Some(b)`).
+/// - `None` (legacy state written before branch recording): allow `None`, `main_ref`,
+///   or an `aigit/*` branch, but refuse an unrelated branch such as `topic`.
+pub(super) fn recorded_branch_matches(
+    recorded: Option<&str>,
+    cur_branch: Option<&str>,
+    main_ref: &str,
+) -> bool {
+    match recorded {
+        Some("") => cur_branch.is_none(),
+        Some(b) => cur_branch == Some(b),
+        None => match cur_branch {
+            None => true,
+            Some(b) => b == main_ref || b.starts_with("refs/heads/aigit/"),
+        },
+    }
+}
+
+/// Encode `cur_branch` for persistence in `Following`/`Merging`:
+/// `Some(name)` for a branch, `Some("")` for detached HEAD.
+pub(super) fn encode_branch(cur_branch: Option<String>) -> Option<String> {
+    Some(cur_branch.unwrap_or_default())
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Merging {
     pub main: String,
     pub head: String,
+    /// Branch HEAD was on when the merge began (`Some("")` if detached, `None` if legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// `true` when initiated by automatic follow/spread rather than a user command.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub auto: bool,
 }
 
 /// A program was asked to bring `main` in. Written before it is run, so a
@@ -148,6 +183,9 @@ pub struct Following {
     pub base: String,
     /// HEAD when it was asked.
     pub head: String,
+    /// Branch HEAD was on when it was asked (`Some("")` if detached, `None` if legacy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     /// The files' tree then, and the tree they are to have.
     pub from: String,
     pub to: String,
@@ -161,72 +199,25 @@ pub struct LastLanded {
     pub main: String,
 }
 
-/// Whether git still has the work directory whose git directory is
-/// `git_dir` (relative to the repository's), and it is the one with `id`.
-/// Cannot tell: taken for yes.
-pub(super) fn dir_there(store: &Store, git_dir: &str, id: Option<&str>) -> bool {
-    let gitdir = store.git.common.join(git_dir);
-    let there = match fs::metadata(&gitdir) {
-        Ok(found) => found.is_dir(),
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-    };
-    match (there, id) {
-        (false, _) => false,
-        (true, None) => true,
-        (true, Some(id)) => match fs::read_to_string(gitdir.join(DIR_ID)) {
-            Ok(found) => found.trim() == id,
-            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        },
-    }
-}
-
 /// The id of the work directory whose git directory is `gitdir`, if it has one.
 fn dir_id(gitdir: &Path) -> Option<String> {
     let text = fs::read_to_string(gitdir.join(DIR_ID)).ok()?;
     Some(text.trim().to_string()).filter(|id| !id.is_empty())
 }
 
-/// The live worktree root path on disk for `git_dir` (relative to `common`).
-/// Follows `<gitdir>/gitdir` so `git worktree move` does not leave `dir.gone`
-/// falsely true while the moved worktree is still present.
-fn live_worktree_path(store: &Store, git_dir: &str) -> Option<PathBuf> {
-    if git_dir == "." {
-        return (store.git.common.file_name() == Some(OsStr::new(".git")))
-            .then(|| store.git.common.parent().map(Path::to_path_buf))
-            .flatten();
-    }
-    let gitdir = store.git.common.join(git_dir);
-    let pointer = fs::read_to_string(gitdir.join("gitdir")).ok()?;
-    let raw = Path::new(pointer.trim());
-    let dot_git = if raw.is_absolute() {
-        raw.to_path_buf()
-    } else {
-        gitdir.join(raw)
-    };
-    dot_git.parent().map(Path::to_path_buf)
-}
-
 /// Whether the work directory a change was published from (`dir` of `show`,
-/// as `own` said it) is gone: git no longer has it, the one there now is a
-/// later one of the same name, or its files are not there. `None`: it is
-/// on another machine, or nothing says where it was.
+/// as `own` said it) is gone, using the unified `worktree::locate_gitdir`
+/// check. `None`: another machine, or no `git_dir` recorded.
 fn origin_gone(store: &Store, dir: &Value) -> Option<bool> {
     let ours = store.meta(aigit_core::names::MACHINE_META).ok().flatten()?;
     if dir["machine"].as_str() != Some(ours.as_str()) {
         return None;
     }
     let git_dir = dir["git_dir"].as_str()?;
-    if !dir_there(store, git_dir, dir["id"].as_str()) {
-        return Some(true);
-    }
-    let path =
-        live_worktree_path(store, git_dir).or_else(|| dir["path"].as_str().map(PathBuf::from));
-    match path {
-        Some(path) => {
-            Some(matches!(fs::metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound))
-        }
-        None => Some(false),
-    }
+    Some(matches!(
+        super::worktree::locate_gitdir(store, git_dir, dir["id"].as_str()),
+        super::worktree::Location::Gone
+    ))
 }
 
 /// `show`'s answer, with whether the directory of the change is gone
@@ -247,10 +238,9 @@ fn cursor_now(store: &Store) -> i64 {
 }
 
 impl WorkDir {
-    /// What a work directory of ours remembers, read without holding it: a
-    /// command at work there may be about to change it. `None`: not ours.
-    pub fn glance(store: &Store, start: &Path) -> Option<State> {
-        let (_, gitdir) = WorkDir::find(store, start).ok()?;
+    /// What a work directory of ours remembers, read directly from its known
+    /// `gitdir` without walking parent directories or holding its lock.
+    pub fn glance_gitdir(gitdir: &Path) -> Option<State> {
         let text = fs::read_to_string(gitdir.join(STATE)).ok()?;
         serde_json::from_str(&text).ok()
     }

@@ -273,34 +273,60 @@ fn what_the_library_writes_is_what_git_writes() {
         (&lib, "refs/heads/by-library", "refs/aigit/t/library"),
         (&program, "refs/heads/by-program", "refs/aigit/t/program"),
     ] {
-        assert!(git.update_ref(branch, &one, None).unwrap(), "made");
-        assert!(
-            git.update_ref(branch, &two, Some(&one)).unwrap(),
+        assert_eq!(
+            git.update_ref(branch, &one, None, None).unwrap(),
+            aigit_core::RefUpdate::Moved,
+            "made"
+        );
+        assert_eq!(
+            git.update_ref(branch, &two, Some(&one), None).unwrap(),
+            aigit_core::RefUpdate::Moved,
             "from where it is"
         );
-        assert!(
-            !git.update_ref(branch, &three, Some(&one)).unwrap(),
+        assert_eq!(
+            git.update_ref(branch, &three, Some(&one), None).unwrap(),
+            aigit_core::RefUpdate::Raced {
+                now: Some(two.clone())
+            },
             "not from where it is not"
         );
         assert_eq!(repo.git(&["rev-parse", branch]), two);
-        assert!(
-            git.update_ref(branch, &one, None).unwrap(),
+        assert_eq!(
+            git.update_ref(branch, &one, None, None).unwrap(),
+            aigit_core::RefUpdate::Moved,
             "wherever it is"
         );
         assert_eq!(repo.git(&["rev-parse", branch]), one);
 
-        assert!(git.update_ref(own, &three, None).unwrap());
+        assert_eq!(
+            git.update_ref(own, &three, None, None).unwrap(),
+            aigit_core::RefUpdate::Moved
+        );
         assert_eq!(repo.git(&["rev-parse", own]), three);
-        assert!(git.update_ref(own, &two, Some(&three)).unwrap());
-        assert!(!git.update_ref(own, &one, Some(&three)).unwrap());
+        assert_eq!(
+            git.update_ref(own, &two, Some(&three), None).unwrap(),
+            aigit_core::RefUpdate::Moved
+        );
+        assert_eq!(
+            git.update_ref(own, &one, Some(&three), None).unwrap(),
+            aigit_core::RefUpdate::Raced {
+                now: Some(two.clone())
+            }
+        );
         assert_eq!(git.ref_commit(own).unwrap(), Some(two.clone()));
         git.delete_ref(own);
         assert_eq!(git.ref_commit(own).unwrap(), None);
         // The same when it is in the packed list.
-        assert!(git.update_ref(own, &two, None).unwrap());
+        assert_eq!(
+            git.update_ref(own, &two, None, None).unwrap(),
+            aigit_core::RefUpdate::Moved
+        );
         repo.git(&["pack-refs", "--all", "--prune"]);
         assert_eq!(git.ref_commit(own).unwrap(), Some(two.clone()));
-        assert!(git.update_ref(own, &three, Some(&two)).unwrap());
+        assert_eq!(
+            git.update_ref(own, &three, Some(&two), None).unwrap(),
+            aigit_core::RefUpdate::Moved
+        );
         assert_eq!(git.ref_commit(own).unwrap(), Some(three.clone()));
         git.delete_ref(own);
         assert_eq!(git.ref_commit(own).unwrap(), None);
@@ -320,24 +346,52 @@ fn what_the_library_writes_is_what_git_writes() {
         what();
         lib.started() - before
     };
-    let made = || assert!(lib.update_ref(own, &one, None).unwrap());
+    let made = || {
+        assert_eq!(
+            lib.update_ref(own, &one, None, None).unwrap(),
+            aigit_core::RefUpdate::Moved
+        )
+    };
     assert_eq!(gits(&made), 0, "made inside");
     let read = || assert_eq!(lib.ref_commit(own).unwrap(), Some(one.clone()));
     assert_eq!(gits(&read), 0, "read inside");
-    let moved = || assert!(lib.update_ref(own, &two, Some(&one)).unwrap());
+    let moved = || {
+        assert_eq!(
+            lib.update_ref(own, &two, Some(&one), None).unwrap(),
+            aigit_core::RefUpdate::Moved
+        )
+    };
     assert_eq!(gits(&moved), 1, "moved by a git");
     // Main moves and the spent ref goes in one step: both, or neither.
-    let both = || assert!(lib.update_and_drop(MAIN, &two, &three, own).unwrap());
+    let both = || {
+        assert_eq!(
+            lib.update_and_drop(MAIN, &two, &three, own).unwrap(),
+            aigit_core::RefUpdate::Moved
+        )
+    };
     assert_eq!(gits(&both), 1);
     assert_eq!(repo.git(&["rev-parse", MAIN]), two);
     assert_eq!(lib.ref_commit(own).unwrap(), None);
     made();
-    let neither = || assert!(!lib.update_and_drop(MAIN, &one, &three, own).unwrap());
+    let neither = || {
+        assert_eq!(
+            lib.update_and_drop(MAIN, &one, &three, own).unwrap(),
+            aigit_core::RefUpdate::Raced {
+                now: Some(two.clone())
+            }
+        )
+    };
     assert_eq!(gits(&neither), 1);
     assert_eq!(repo.git(&["rev-parse", MAIN]), two);
     read();
     assert_eq!(gits(&|| lib.delete_ref(own)), 1, "deleted by a git");
-    let branch = || assert!(lib.update_ref("refs/heads/other", &one, None).unwrap());
+    let branch = || {
+        assert_eq!(
+            lib.update_ref("refs/heads/other", &one, None, None)
+                .unwrap(),
+            aigit_core::RefUpdate::Moved
+        )
+    };
     assert_eq!(gits(&branch), 1, "a branch is not ours to make");
 }
 
@@ -354,7 +408,10 @@ fn a_repository_with_a_hook_on_refs_has_them_made_by_git() {
     // How many gits it took to make the ref.
     let made = |name: &str| {
         let before = lib.started();
-        assert!(lib.update_ref(name, &one, None).unwrap());
+        assert_eq!(
+            lib.update_ref(name, &one, None, None).unwrap(),
+            aigit_core::RefUpdate::Moved
+        );
         assert_eq!(repo.git(&["rev-parse", name]), one);
         lib.started() - before
     };

@@ -61,7 +61,13 @@ fn lost_between_reconciles_unseen_landings_and_handles_reverts_and_roots() {
         .git
         .commit_tree(&tree2, &[&land1], &msg2, &store.git.ident(), 1_700_000_002)
         .unwrap();
-    assert!(store.git.update_ref(MAIN, &land2, Some(&base)).unwrap());
+    assert!(
+        store
+            .git
+            .update_ref(MAIN, &land2, Some(&base), None)
+            .unwrap()
+            .is_at_target()
+    );
 
     let (lost, files) = dropped::lost_between(&store, &base, &land2).unwrap();
     assert_eq!(lost, vec![land1.clone(), land2.clone()]);
@@ -79,7 +85,13 @@ fn lost_between_reconciles_unseen_landings_and_handles_reverts_and_roots() {
             1_700_000_003,
         )
         .unwrap();
-    assert!(store.git.update_ref(MAIN, &reverted, Some(&land2)).unwrap());
+    assert!(
+        store
+            .git
+            .update_ref(MAIN, &reverted, Some(&land2), None)
+            .unwrap()
+            .is_at_target()
+    );
     let (lost_after, files_after) = dropped::lost_between(&store, &base, &reverted).unwrap();
     assert_eq!(lost_after, vec![land2]);
     assert_eq!(files_after, vec!["b.txt"]);
@@ -93,8 +105,9 @@ fn lost_between_reconciles_unseen_landings_and_handles_reverts_and_roots() {
     assert!(
         store
             .git
-            .update_ref(MAIN, &root_land, Some(&reverted))
+            .update_ref(MAIN, &root_land, Some(&reverted), None)
             .unwrap()
+            .is_at_target()
     );
     let (root_lost, root_files) = dropped::lost_between(&store, &base, &root_land).unwrap();
     assert_eq!(root_lost, vec![root_land]);

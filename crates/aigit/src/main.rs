@@ -205,6 +205,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
     // works with main as it is: nothing it does depends on the branch.
     // Done once a process: a stream of requests (`request --stream`) asks
     // for the center before each line.
+    let center_aligned = std::cell::RefCell::new(mirror::AlignResult::default());
     let center = || -> Result<&Store> {
         if let Some(store) = opened.get() {
             return Ok(store);
@@ -216,9 +217,12 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
         if let Err(e) = plugin::notice(store) {
             eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
         }
-        if let Err(e) = mirror::align(store, false, spread) {
-            let name = &store.main_branch;
-            eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+        match mirror::align(store, false, spread) {
+            Ok(res) => *center_aligned.borrow_mut() = res,
+            Err(e) => {
+                let name = &store.main_branch;
+                eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
+            }
         }
         // The changes of work directories that are gone are ended.
         if let Err(e) = workdir::close_gone(store) {
@@ -400,17 +404,18 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
                 QueueCmd::Run => {
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
-                    let after = |store: &Store| -> Option<String> {
+                    let initial = std::mem::take(&mut *center_aligned.borrow_mut());
+                    let after = |store: &Store| -> mirror::AlignResult {
                         match mirror::align(store, true, spread) {
-                            Ok(brought) => brought.map(|p| p.to_string_lossy().into_owned()),
+                            Ok(res) => res,
                             Err(e) => {
                                 let name = &store.main_branch;
                                 eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
-                                None
+                                mirror::AlignResult::default()
                             }
                         }
                     };
-                    let (r, text) = workdir::run_queue(store, alive, &after)?;
+                    let (r, text) = workdir::run_queue(store, alive, initial, &after)?;
                     out(r, text)
                 }
                 QueueCmd::Retry { entry } => {

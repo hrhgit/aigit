@@ -177,9 +177,13 @@ fn main_notes_look_back_per_source_and_label_older_commits() {
     );
 }
 
-// #55: 主检出有没提交的改动挡住 `main`（blocked）时，发一次 `branch_apart`（沿用 told 去重）并进 `status` 末尾“警报：”段。
+// #55 + kstream #13: 主检出有没提交的改动挡住 `main`（blocked）时：
+// 1) 正常状态下不算警报（`mirror.state == "blocked"`, `dirty == true`, `alarm == false`），
+//    所有工作目录的 `status` 正文用同一句单次提示（不出空的或重复的“警报：”段）；
+// 2) `branch_apart` 按提交去重，事件文字与 `status` 共用 `mirror_line`；
+// 3) 落后超过一天（或真的失败）时升级进“警报：”段，且仍只输出一次不重复。
 #[test]
-fn blocked_main_checkout_emits_branch_apart_once_and_shows_in_status_alarms() {
+fn blocked_main_checkout_emits_branch_apart_once_and_escalates_only_when_stuck() {
     let lab = Lab::new("mirror-blocked-alarm");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
@@ -192,7 +196,7 @@ fn blocked_main_checkout_emits_branch_apart_once_and_shows_in_status_alarms() {
     lab.settle();
     assert_eq!(lab.branch_main(), start);
 
-    // One `branch_apart` event with `kind == "blocked"` and non-empty `why`.
+    // One `branch_apart` event with `kind == "blocked"`, `dirty: true`, `failed: false`.
     let apart: Vec<_> = lab
         .events()
         .into_iter()
@@ -202,6 +206,8 @@ fn blocked_main_checkout_emits_branch_apart_once_and_shows_in_status_alarms() {
     assert_eq!(apart[0]["data"]["kind"], "blocked", "{apart:?}");
     assert_eq!(apart[0]["data"]["name"], "main", "{apart:?}");
     assert_eq!(apart[0]["data"]["at"], start.as_str(), "{apart:?}");
+    assert_eq!(apart[0]["data"]["dirty"], true, "{apart:?}");
+    assert_eq!(apart[0]["data"]["failed"], false, "{apart:?}");
     assert!(
         apart[0]["data"]["why"]
             .as_str()
@@ -209,11 +215,13 @@ fn blocked_main_checkout_emits_branch_apart_once_and_shows_in_status_alarms() {
         "blocked event must carry git's reason: {apart:?}"
     );
 
-    // Event text is formatted as blocked (not conflict).
+    // Event text uses unified `mirror_line` wording (not conflict).
     let ev_text = lab.text(&w1, &["events"]);
     assert!(
-        ev_text.contains("分支 main 还没跟上主干"),
-        "events text must format blocked branch_apart properly: {ev_text}"
+        ev_text.contains("主检出")
+            && ev_text.contains("有没提交的修改")
+            && ev_text.contains("aigit sync"),
+        "events text must format dirty blocked branch_apart via mirror_line: {ev_text}"
     );
     assert!(!ev_text.contains("冲突，没有并入主干"), "{ev_text}");
 
@@ -227,14 +235,63 @@ fn blocked_main_checkout_emits_branch_apart_once_and_shows_in_status_alarms() {
         "blocked branch_apart must be deduped for the same branch commit"
     );
 
-    // `aigit status` includes the blocked mirror state under the trailing `警报：` section.
+    // Normal dirty state: JSON `state == "blocked"`, `alarm == false`; status shows one
+    // normal line across all workdirs with lag count and NO `警报：` block.
+    let st_json = lab.ok(&w1, &["status"]);
+    assert_eq!(st_json["mirror"]["state"], "blocked", "{st_json}");
+    assert_eq!(st_json["mirror"]["dirty"], true, "{st_json}");
+    assert_eq!(st_json["mirror"]["alarm"], false, "{st_json}");
+    assert_eq!(st_json["mirror"]["behind_count"], 2, "{st_json}");
     let status_text = lab.text(&w1, &["status"]);
-    let alarm_pos = status_text
-        .find("警报：")
-        .unwrap_or_else(|| panic!("status must include 警报： section:\n{status_text}"));
-    let alarm_section = &status_text[alarm_pos..];
     assert!(
-        alarm_section.contains("分支 main 还没跟上主干"),
-        "alarm section must report blocked main branch:\n{status_text}"
+        status_text.contains("main 落后主干 2 次落地")
+            && status_text.contains("有没提交的修改")
+            && status_text.contains("aigit sync"),
+        "status body must explain dirty main checkout:\n{status_text}"
+    );
+    assert!(
+        !status_text.contains("警报："),
+        "normal dirty main checkout must not trigger alarm block:\n{status_text}"
+    );
+    assert_eq!(
+        status_text.matches("有没提交的修改").count(),
+        1,
+        "mirror status must appear once:\n{status_text}"
+    );
+
+    // `sync` and `publish` never print an empty `警报：` block either.
+    for cmd in [&["sync"][..], &["publish"][..]] {
+        let out = lab.text(&w1, cmd);
+        assert!(!out.contains("警报："), "{cmd:?}:\n{out}");
+        assert_eq!(out.matches("有没提交的修改").count(), 1, "{cmd:?}:\n{out}");
+    }
+
+    // Backdate `branch_note.since` past 24 hours: now escalates into `警报：`, still once!
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let raw: String = db
+        .query_row("SELECT value FROM meta WHERE key='branch_note'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let mut note_val: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    note_val["since"] = json!(1_000_000_i64);
+    db.execute(
+        "UPDATE meta SET value=?1 WHERE key='branch_note'",
+        [note_val.to_string()],
+    )
+    .unwrap();
+    drop(db);
+
+    let overdue_json = lab.ok(&w1, &["status"]);
+    assert_eq!(overdue_json["mirror"]["alarm"], true, "{overdue_json}");
+    let overdue_text = lab.text(&w1, &["status"]);
+    let alarm_pos = overdue_text
+        .find("警报：")
+        .unwrap_or_else(|| panic!("overdue blocked must include 警报：:\n{overdue_text}"));
+    assert!(overdue_text[alarm_pos..].contains("有没提交的修改"));
+    assert_eq!(
+        overdue_text.matches("有没提交的修改").count(),
+        1,
+        "overdue mirror alarm must appear ONCE (in 警报： only, never duplicated in body):\n{overdue_text}"
     );
 }

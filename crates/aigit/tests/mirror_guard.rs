@@ -49,7 +49,8 @@ fn a_branch_nobody_has_checked_out_is_moved_as_a_ref() {
     lab.settle();
     assert_eq!(lab.branch_main(), held);
     let m = mirror(&lab, &w1);
-    assert_eq!(m["state"], "behind", "{m}");
+    assert_eq!(m["state"], "blocked", "{m}");
+    assert_eq!(m["alarm"], true, "{m}");
     assert!(m["why"].as_str().unwrap_or("").contains("rebase"), "{m}");
     // Done with, the next runner brings the branch forward.
     lab.git(&repo, &["rebase", "--abort"]);
@@ -171,7 +172,8 @@ fn an_ignored_file_in_the_way_is_not_written_over() {
     assert_eq!(lab.read(&repo, "local.txt"), "kept here only\n");
     assert_eq!(lab.branch_main(), start);
     let m = mirror(&lab, &w1);
-    assert_eq!(m["state"], "behind", "{m}");
+    assert_eq!(m["state"], "blocked", "{m}");
+    assert_eq!(m["alarm"], true, "{m}");
     assert!(m["why"].as_str().unwrap_or("").contains("local.txt"), "{m}");
 
     fs::rename(repo.join("local.txt"), lab.root.join("aside.txt")).unwrap();

@@ -156,11 +156,11 @@ fn sync_does_not_close_change_with_in_flight_landing_or_waiting_entry() {
     assert_eq!(open_changes(&lab), 1);
 }
 
-// M22: `end_if_done` 在 `op:"close"` 落盘后、`aigit-work.json` 未落盘时崩溃（或断电丢失写盘），
-// 随后 `aigit revert` 重开该改动并跑 `queue run` 或 `sync`，绝不能把刚重开的改动误关为 `empty`。
-// 若之后在撤回提交之上真正发了新版再撤回本地修改，则照常自动关为 `empty`。
+// W05 #1 / M22: 撤回一次落地后改动重新打开，无论是否曾发生 close/forget 崩溃：
+// 不把重开的改动误关成 `empty`，也不清本地绑定制造 `forget <-> worked_here` 循环；
+// `status` 明确提示“改动 X 已撤回，可以接着改或者 aigit abandon”，`abandon` 可干净关闭。
 #[test]
-fn revert_after_close_forget_crash_is_not_misclosed_as_empty() {
+fn reverted_change_keeps_binding_and_prompts_continue_or_abandon() {
     for follow_mode in [true, false] {
         let lab = Lab::new(&format!("m22-close-forget-{follow_mode}"));
         if !follow_mode {
@@ -177,8 +177,7 @@ fn revert_after_close_forget_crash_is_not_misclosed_as_empty() {
         let pre_forget = std::fs::read(&work_json).unwrap();
 
         // Land c1 and close it, then simulate crashing right between `op:"close"`
-        // and saving `wd.forget()` (`close_forget` failpoint in non-follow mode,
-        // and restoring pre-forget `aigit-work.json` in follow mode).
+        // and saving `wd.forget()`.
         lab.quiet(&w1, &["land", "--no-wait"]);
         if follow_mode {
             lab.quiet(&repo, &["queue", "run"]);
@@ -211,55 +210,26 @@ fn revert_after_close_forget_crash_is_not_misclosed_as_empty() {
         let shown = lab.ok(&repo, &["show", &c1]);
         assert_eq!(
             shown["change"]["state"], "open",
-            "reopened change must not be misclosed as empty after close/forget crash (follow={follow_mode}): {shown}"
+            "reopened change must not be misclosed as empty (follow={follow_mode}): {shown}"
         );
-        // w1 must have detached its stale pointer cleanly.
+        // w1 keeps local binding and `status` prompts to continue editing or run `aigit abandon`.
+        let st = lab.ok(&w1, &["status"]);
+        assert_eq!(
+            st["status"]["change"]["id"],
+            c1.as_str(),
+            "w1 must keep binding to reverted c1 (follow={follow_mode}): {st}"
+        );
+        let text = lab.text(&w1, &["status"]);
         assert!(
-            lab.ok(&w1, &["status"])["status"].is_null(),
-            "w1 must detach stale pointer to reopened c1 (follow={follow_mode})"
+            text.contains("已撤回，可以接着改或者 aigit abandon"),
+            "follow={follow_mode}: {text}"
         );
-    }
 
-    // Legitimate follow-up published on/after the revert commit still auto-closes as empty when undone.
-    let lab = Lab::new("m22-followup-after-revert");
-    let repo = lab.repo();
-    let w1 = lab.connect("w1");
-    let w2 = lab.connect("w2");
-    lab.set_line(&w1, "f.txt", 2, "v1");
-    let c1 = lab.ok(&w1, &["land"])["entry"]["change"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    lab.settle();
-    lab.ok(&repo, &["revert", &c1]);
-    lab.settle();
-    let rev_main = lab.main();
-    // Publish a new version of reopened c1 on top of rev_main via request, attach w2 to it,
-    // then undo w2's local edit back to rev_main: now it may close as `empty`.
-    lab.set_line(&w2, "f.txt", 4, "v2-after-revert");
-    let tree = {
-        lab.git(&w2, &["add", "-A"]);
-        lab.git(&w2, &["write-tree"])
-    };
-    let prev = lab.ok(&repo, &["show", &c1])["version"]["commit"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let msg = format!("retry\n\nAigit-Change: {c1}\nAigit-Previous: {prev}\n");
-    let v2 = lab.git(&repo, &["commit-tree", &tree, "-p", &rev_main, "-m", &msg]);
-    let pub_r = lab.request(json!({
-        "op": "publish", "change": c1, "commit": v2, "previous": prev,
-    }));
-    assert_eq!(pub_r.code, 0, "{}", pub_r.out);
-    let gitdir2 = std::path::PathBuf::from(lab.git(&w2, &["rev-parse", "--absolute-git-dir"]));
-    let wf2 = gitdir2.join("aigit-work.json");
-    let mut st2: serde_json::Value = serde_json::from_slice(&std::fs::read(&wf2).unwrap()).unwrap();
-    st2["change"] = json!(c1);
-    st2["last_version"] = json!(v2);
-    st2["last_tree"] = json!(tree);
-    st2["last_base"] = json!(rev_main);
-    std::fs::write(&wf2, serde_json::to_vec_pretty(&st2).unwrap()).unwrap();
-    lab.git(&w2, &["checkout", "-q", "HEAD", "--", "f.txt"]);
-    let closed = lab.ok(&w2, &["sync"]);
-    assert_eq!(closed["closed"], "empty", "{closed}");
+        // `aigit abandon` cleanly closes c1 as `abandoned` and clears local binding.
+        lab.ok(&w1, &["abandon"]);
+        let after = lab.ok(&repo, &["show", &c1]);
+        assert_eq!(after["change"]["state"], "closed", "{after}");
+        assert_eq!(after["change"]["close_reason"], "abandoned", "{after}");
+        assert!(lab.ok(&w1, &["status"])["status"].is_null());
+    }
 }

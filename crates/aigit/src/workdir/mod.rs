@@ -4,10 +4,12 @@
 //! Two facts are never stored, because git already knows them:
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
-mod apply;
+pub(crate) mod apply;
+pub(crate) mod catch_up;
 mod connect;
 mod dirs;
 mod done;
+mod finalize;
 mod follow;
 pub mod hold;
 mod land;
@@ -20,11 +22,11 @@ mod snapshot;
 pub(crate) mod spread;
 mod state;
 mod sync;
+pub(crate) mod worktree;
 
 pub use connect::{connect_command, init_command};
 pub use dirs::{close_gone, dirs};
 pub(crate) use done::after_main_checkout_ff;
-pub use follow::KEY as FOLLOW_KEY;
 pub use land::{land, not_landed, rejection};
 pub use publish::publish_only;
 pub(crate) use report::show_rejection;
@@ -33,6 +35,7 @@ pub use runner::{kick_runner, run_queue, runner_lives};
 pub use state::State;
 pub use state::tell_gone;
 pub use sync::{abandon, close, new_change, sync};
+pub(crate) use worktree::git_busy;
 
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
@@ -41,9 +44,9 @@ use aigit_core::store::{Store, usable_dir};
 pub(crate) use aigit_core::store::{lock_at, try_take};
 use paths::has_markers;
 use serde_json::{Value, json};
-use std::cell::{OnceCell, RefCell};
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "aigit-work.lock";
@@ -126,12 +129,6 @@ pub struct WorkDir {
     pub state: State,
     lock: Option<File>,
     waiting: Option<File>,
-    /// HEAD and the branch it is on. Asked once: while a command holds the
-    /// directory's lock, it is the only program of ours that moves them.
-    /// (From outside the directory only the queue runner moves them, when
-    /// it carries main to the directories, and it holds this lock as well:
-    /// `mirror.rs`.)
-    pub(super) at: RefCell<Option<(String, Option<String>)>>,
     ident: OnceCell<Ident>,
 }
 
@@ -166,39 +163,23 @@ pub(crate) fn take_lock(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-/// What git itself is in the middle of in the git directory `gitdir`.
-pub(crate) fn git_busy(gitdir: &Path) -> Option<&'static str> {
-    [
-        ("rebase-merge", "rebase"),
-        ("rebase-apply", "rebase"),
-        ("MERGE_HEAD", "merge"),
-        ("CHERRY_PICK_HEAD", "cherry-pick"),
-        ("REVERT_HEAD", "revert"),
-        ("sequencer", "sequencer"),
-        ("BISECT_LOG", "bisect"),
-    ]
-    .into_iter()
-    .find(|(file, _)| gitdir.join(file).exists())
-    .map(|(_, what)| what)
-}
-
 impl WorkDir {
     /// Open the work directory that contains `start`. One command at a time per directory.
     pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
         let (root, gitdir) = WorkDir::find(store, start)?;
+        WorkDir::open_at(store, root, gitdir)
+    }
+
+    /// Open a work directory whose `(root, gitdir)` are already known.
+    pub(crate) fn open_at(store: &Store, root: PathBuf, gitdir: PathBuf) -> Result<WorkDir> {
         let lock = take_lock(&gitdir.join(LOCK))?;
         Ok(WorkDir::held(store, root, gitdir, lock, false))
     }
 
-    /// The same, unless someone is at work in that directory: a command is
-    /// running there (`CommandBusy`), or one waits there for its landing
-    /// (`aigit-wait.lock`) or holds it (`aigit hold`) (`Occupied`).
-    pub fn open_if_free(store: &Store, start: &Path) -> Result<TryOpen> {
-        let (root, gitdir) = WorkDir::find(store, start)?;
-        WorkDir::open_if_free_at(store, root, gitdir)
-    }
-
-    /// `open_if_free` reusing `(root, gitdir)` already resolved by `WorkDir::find`.
+    /// Open a work directory whose `(root, gitdir)` are already resolved, unless
+    /// someone is at work in that directory: a command is running there
+    /// (`CommandBusy`), or one waits there for its landing (`aigit-wait.lock`)
+    /// or holds it (`aigit hold`) (`Occupied`).
     pub(crate) fn open_if_free_at(
         store: &Store,
         root: PathBuf,
@@ -250,13 +231,12 @@ impl WorkDir {
 
     fn held(store: &Store, root: PathBuf, gitdir: PathBuf, lock: File, quiet: bool) -> WorkDir {
         let mut wd = WorkDir {
-            git: store.git.at(&root),
+            git: store.git.for_worktree(&root, &gitdir),
             root,
             gitdir,
             state: State::default(),
             lock: Some(lock),
             waiting: None,
-            at: RefCell::new(None),
             ident: OnceCell::new(),
         };
         wd.load(store, quiet);
@@ -284,39 +264,33 @@ impl WorkDir {
         self.lock = Some(take_lock(&self.gitdir.join(LOCK))?);
         self.waiting = None;
         self.load(store, false);
-        self.at.replace(None); // anything may have happened here meanwhile
         Ok(())
     }
 
-    /// Clear the cached `(HEAD, branch)` so the next `head()` / `branch()` re-reads git.
-    pub(crate) fn refresh_position(&self) {
-        self.at.replace(None);
-    }
-
-    /// Verify that the worktree root and its `.git` entry currently exist and are
-    /// accessible (not deleted, unmounted, or a disconnected FUSE mount). Any
-    /// snapshot or working-tree check refuses to draw conclusions when the worktree
-    /// is missing, keeping in-progress state (`following`/`merging`/`unresolved`) intact.
+    /// Verify that the worktree root exists and `<root>/.git` points back to
+    /// `self.gitdir` (not deleted, unmounted, replaced, or an unreadable FUSE mount).
     pub(crate) fn ensure_worktree(&self) -> Result<()> {
-        if fs::metadata(&self.root).is_ok_and(|m| m.is_dir())
-            && fs::metadata(self.root.join(".git")).is_ok()
-        {
-            return Ok(());
-        }
-        err(
-            "worktree_missing",
-            format!(
-                "工作目录 {} 现在不在（目录不存在、已卸载或缺少 .git），保留进行中的状态等它回来再做",
-                self.root.display()
+        match worktree::locate_at(&self.git, &self.root, &self.gitdir) {
+            worktree::Location::Live { .. } => Ok(()),
+            worktree::Location::Gone => err(
+                "worktree_missing",
+                format!(
+                    "工作目录 {} 现在不在（目录不存在、已卸载或 .git 未指向该工作目录），保留进行中的状态等它回来再做",
+                    self.root.display()
+                ),
             ),
-        )
+            worktree::Location::Unreachable { why } => err(
+                "worktree_missing",
+                format!(
+                    "工作目录 {} 暂时无法访问（{why}），保留进行中的状态等它回来再做",
+                    self.root.display()
+                ),
+            ),
+        }
     }
 
-    /// The commit HEAD is at and the branch it is on, from one git.
+    /// The commit HEAD is at and the branch it is on, read directly from `<gitdir>/HEAD`.
     fn position(&self) -> Result<(String, Option<String>)> {
-        if let Some(known) = self.at.borrow().as_ref() {
-            return Ok(known.clone());
-        }
         let at = self.git.head_position(&self.gitdir)?;
         // Put there by hand (`git symbolic-ref`): what moves HEAD here would
         // move main or a version, and a landing would move HEAD under the files.
@@ -326,7 +300,6 @@ impl WorkDir {
             );
             return err("odd_head", text);
         }
-        self.at.replace(Some(at.clone()));
         Ok(at)
     }
 
@@ -383,17 +356,25 @@ impl WorkDir {
 
     /// What this directory is half way through, if anything: then its files
     /// and its HEAD are for a command run here to move, and for no one else.
-    pub fn midway(&self) -> Option<String> {
+    /// When `include_own_pending` is `false`, aigit's own `following`/`merging`
+    /// records (which can still be settled automatically) are excluded.
+    pub fn midway(&self, include_own_pending: bool) -> Option<String> {
         if let Some(what) = git_busy(&self.gitdir) {
             return Some(format!(" git 的 {what} 还没做完"));
         }
-        if self.state.following.is_some() {
-            return Some(
-                "跟主干做到一半（aigit.followCommand），在那里运行 aigit sync 把它做完".to_string(),
-            );
-        }
-        if self.state.merging.is_some() || !self.state.unresolved.is_empty() {
+        if !self.state.unresolved.is_empty() {
             return Some("并入主干做到一半，在那里运行 aigit sync 把它做完".to_string());
+        }
+        if include_own_pending {
+            if self.state.following.is_some() {
+                return Some(
+                    "跟主干做到一半（aigit.followCommand），在那里运行 aigit sync 把它做完"
+                        .to_string(),
+                );
+            }
+            if self.state.merging.is_some() {
+                return Some("并入主干做到一半，在那里运行 aigit sync 把它做完".to_string());
+            }
         }
         None
     }
@@ -404,13 +385,12 @@ impl WorkDir {
             return Ok(());
         }
         self.ensure_worktree()?;
-        let left: Vec<String> = self
-            .state
-            .unresolved
-            .iter()
-            .filter(|p| has_markers(&self.root.join(p)))
-            .cloned()
-            .collect();
+        let mut left = vec![];
+        for p in &self.state.unresolved {
+            if has_markers(&self.root.join(p))? {
+                left.push(p.clone());
+            }
+        }
         if left.is_empty() {
             self.state.unresolved.clear();
             return self.save();

@@ -185,13 +185,13 @@ pub(super) fn report_with(
     // Landings main was put back from with git that this directory took in
     // (HEAD, or a main it is part way through taking in): its next landing
     // brings them back.
-    let head = wd.head()?;
+    let (head, branch) = wd.position()?;
     let mut heads = vec![head.clone()];
     heads.extend(wd.state.merging.as_ref().map(|m| m.main.clone()));
     let carried = aigit_core::dropped::carried(store, &heads, &main)?;
     Ok(json!({
         "workdir": wd.root.to_string_lossy(),
-        "branch": wd.branch()?,
+        "branch": branch,
         "main": main,
         "machine": store.machine_id()?,
         "merge_rules": store.merge_rules_fingerprint()?,

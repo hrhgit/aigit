@@ -59,13 +59,29 @@ pub(super) fn unreadable_name<T>() -> Result<T> {
 impl Git {
     pub fn command(&self) -> Command {
         let mut c = Command::new(platform::git_program());
-        match &self.work {
-            Some(w) => c.arg("-C").arg(w),
-            None => c.arg("--git-dir").arg(&self.common),
-        };
         // Do not let a surrounding git process (a hook, an alias) redirect us.
         for k in LOCATION_VARS {
             c.env_remove(k);
+        }
+        match (&self.work, &self.gitdir) {
+            (Some(w), Some(gd)) => {
+                // Pin gitdir + worktree via environment so `git` never escapes
+                // into a parent repository if `<w>/.git` disappears, while keeping
+                // argv clean (`git -C <w> <subcommand> ...`) for trace2 observers.
+                c.arg("-C")
+                    .arg(w)
+                    .env("GIT_DIR", gd)
+                    .env("GIT_WORK_TREE", w);
+            }
+            (Some(w), None) => {
+                c.arg("-C").arg(w);
+            }
+            (None, Some(gd)) => {
+                c.arg("--git-dir").arg(gd);
+            }
+            (None, None) => {
+                c.arg("--git-dir").arg(&self.common);
+            }
         }
         c.env("GIT_TERMINAL_PROMPT", "0");
         // What is recorded is what the objects say. A replacement set up in

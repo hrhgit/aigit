@@ -14,6 +14,7 @@ pub use exec::{LOCATION_VARS, Out, RawOut};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;
 pub use read::parse_actor;
+pub use write::RefUpdate;
 
 use crate::error::{Result, err};
 use crate::inside::{self, Inside};
@@ -59,6 +60,9 @@ pub struct Git {
     pub common: PathBuf,
     /// A work tree to run in, for the commands that need one.
     pub work: Option<PathBuf>,
+    /// This work tree's own git directory, passed explicitly as `--git-dir`
+    /// so git never walks upward into an outer repository.
+    pub gitdir: Option<PathBuf>,
     /// Answers that can never change, such as the tree of a commit named by
     /// its full id. Starting git is the expensive part of most commands, so
     /// these are asked once per process.
@@ -192,6 +196,7 @@ impl Git {
         Git {
             common: common.into(),
             work: None,
+            gitdir: None,
             facts: Arc::default(),
             diffs: Arc::default(),
             lib: Arc::default(),
@@ -222,14 +227,31 @@ impl Git {
 
     /// The same repository, with commands run inside the work tree `work`.
     pub fn at(&self, work: &Path) -> Git {
-        self.sharing(self.common.clone(), Some(work.to_path_buf()))
+        self.sharing(self.common.clone(), Some(work.to_path_buf()), None)
+    }
+
+    /// The same repository, pinned to both the work tree root `work` and its
+    /// own git directory `gitdir` (`--git-dir` + `--work-tree`).
+    pub fn for_worktree(&self, work: &Path, gitdir: &Path) -> Git {
+        self.sharing(
+            self.common.clone(),
+            Some(work.to_path_buf()),
+            Some(gitdir.to_path_buf()),
+        )
+    }
+
+    /// The same repository, pinned only to a work tree's git directory
+    /// (`--git-dir <gitdir>`, no `-C <work>` so it works even if the root is gone).
+    pub fn for_gitdir(&self, gitdir: &Path) -> Git {
+        self.sharing(self.common.clone(), None, Some(gitdir.to_path_buf()))
     }
 
     /// Another handle that shares what this one knows and has open.
-    fn sharing(&self, common: PathBuf, work: Option<PathBuf>) -> Git {
+    fn sharing(&self, common: PathBuf, work: Option<PathBuf>, gitdir: Option<PathBuf>) -> Git {
         Git {
             common,
             work,
+            gitdir,
             facts: self.facts.clone(),
             diffs: self.diffs.clone(),
             lib: self.lib.clone(),
@@ -265,34 +287,15 @@ impl Git {
     /// the commit, and the full name of the branch it is on (`None` when it
     /// is on no branch). The outer `None`: not answered here, ask git.
     pub fn head_in(&self, gitdir: &Path) -> Option<(String, Option<String>)> {
-        self.head_read(gitdir)
-            .or_else(|| self.tree(gitdir, Inside::head))
-    }
-
-    /// `head_in` from the HEAD file, with the commit asked of the shared
-    /// repository: opening the library a second time for the work tree costs
-    /// more than the question. Only for a HEAD on a branch or on a commit, in
-    /// a work tree with no config of its own; the rest is asked of the work tree.
-    fn head_read(&self, gitdir: &Path) -> Option<(String, Option<String>)> {
-        if gitdir.as_os_str().is_empty() || gitdir.join("config.worktree").exists() {
+        if gitdir.as_os_str().is_empty() {
             return None;
         }
-        let file = gitdir.join("HEAD");
-        // A HEAD kept as a link (`core.preferSymlinkRefs`) reads as a commit.
-        if !file.symlink_metadata().ok()?.is_file() {
-            return None;
+        if !gitdir.join("config.worktree").exists()
+            && let Some(found) = self.inside(|lib| lib.head_at(gitdir))
+        {
+            return Some(found);
         }
-        let text = std::fs::read_to_string(file).ok()?;
-        let text = text.trim_end();
-        match text.strip_prefix("ref: ") {
-            Some(name) if name.starts_with("refs/heads/") => {
-                let commit = self.inside(|lib| lib.ref_commit(name))?;
-                Some((commit, Some(name.to_string())))
-            }
-            Some(_) => None,
-            None if is_id(text) => Some((self.inside(|lib| lib.commit_id(text))?, None)),
-            None => None,
-        }
+        self.tree(gitdir, Inside::head)
     }
 
     /// Put a question to the library about the work tree with the git
@@ -409,13 +412,18 @@ impl Git {
     }
 
     /// The commit HEAD is at and the full branch name it points to (`None` when
-    /// detached), answered via `head_in` when possible or `git rev-parse` otherwise.
+    /// detached), answered via `head_in` when possible or `git --git-dir <gitdir> rev-parse`
+    /// otherwise (never walking parent directories into an outer repository).
     pub fn head_position(&self, gitdir: &Path) -> Result<(String, Option<String>)> {
         if let Some(at) = self.head_in(gitdir) {
             return Ok(at);
         }
         let ask = ["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"];
-        let out = self.exec(&ask, &[], None)?;
+        let out = if gitdir.as_os_str().is_empty() {
+            self.exec(&ask, &[], None)?
+        } else {
+            self.for_gitdir(gitdir).exec(&ask, &[], None)?
+        };
         let mut lines = out.stdout.lines();
         // The commit, then the full name of the branch, or `HEAD` when detached.
         let (0, Some(head), Some(name)) = (out.code, lines.next(), lines.next()) else {
@@ -424,11 +432,20 @@ impl Git {
         Ok((head.to_string(), (name != "HEAD").then(|| name.to_string())))
     }
 
+    /// Last reflog message (`%gs`) for `name`, or `None` when the ref has no reflog.
+    pub fn last_reflog_message(&self, name: &str) -> Result<Option<String>> {
+        let out = self.exec(&["log", "-g", "-1", "--format=%gs", name], &[], None)?;
+        if out.code != 0 || out.stdout.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(out.stdout.trim_end_matches(['\r', '\n']).to_string()))
+    }
+
     /// The handle for the repository whose shared git directory `common`
     /// was found with this one (`locate`): what the library opened and
     /// found on the way is kept.
     pub fn found_at(&self, common: &Path) -> Git {
-        self.sharing(common.to_path_buf(), None)
+        self.sharing(common.to_path_buf(), None, None)
     }
 
     /// Ask once what cannot change: when `keep` (it is asked of full ids

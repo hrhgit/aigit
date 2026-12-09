@@ -250,12 +250,16 @@ fn uncommitted_edit_and_ignored_file_block_without_conflict() {
     let st = lab.ok(&w1, &["status"]);
     assert_eq!(parents(&lab, &lab.main()), [landing, own.clone()]);
     assert_eq!(lab.branch_main(), own);
-    assert_eq!(st["mirror"]["state"], "behind", "{st}");
+    assert_eq!(st["mirror"]["state"], "blocked", "{st}");
+    assert_eq!(st["mirror"]["dirty"], true, "{st}");
+    assert_eq!(st["mirror"]["alarm"], false, "{st}");
     assert!(st["mirror"]["why"].as_str().unwrap_or("").contains("f.txt"));
+    let text = lab.text(&w1, &["status"]);
     assert!(
-        lab.text(&w1, &["status"])
-            .contains("分支 main 还没跟上主干")
+        text.contains("主检出") && text.contains("有没提交的修改") && text.contains("aigit sync"),
+        "{text}"
     );
+    assert!(!text.contains("警报："), "{text}");
 
     let lab2 = Lab::new("mh-ignored");
     let repo2 = lab2.repo();

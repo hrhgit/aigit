@@ -112,18 +112,15 @@ fn start_main(git: &Git, branch: &str) -> Result<String> {
         let text = format!("主干 {MAIN} 不存在，也没有分支 {branch} 可以让它从那里开始");
         return err("no_main", text);
     };
-    match git.create_ref_if_missing(MAIN, &tip) {
-        Ok(true) => Ok(tip),
-        Ok(false) => match git.ref_commit(MAIN)? {
-            Some(main) => Ok(main),
-            None => err("no_main", format!("没能建立主干 {MAIN}")),
-        },
-        Err(made) => match git.ref_commit(MAIN)? {
+    match git.update_ref(MAIN, &tip, Some(""), None)? {
+        crate::git::RefUpdate::Moved | crate::git::RefUpdate::AlreadyThere => Ok(tip),
+        crate::git::RefUpdate::Raced { now: Some(main) } => Ok(main),
+        crate::git::RefUpdate::Raced { now: None } => {
+            err("no_main", format!("没能建立主干 {MAIN}"))
+        }
+        crate::git::RefUpdate::LockBusy { detail } => match git.ref_commit(MAIN)? {
             Some(main) => Ok(main),
             None => {
-                let detail = made.data["detail"]
-                    .as_str()
-                    .unwrap_or(made.message.as_str());
                 let e = Error::new("no_main", format!("没能建立主干 {MAIN}"));
                 Err(e.with(json!({"detail": detail})))
             }

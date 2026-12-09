@@ -5,12 +5,12 @@
 //! merge, preserving author, committer, timestamps and message), updates the index
 //! and working tree while keeping uncommitted edits intact, and atomically moves
 //! the branch from the original commit to the new one.
-use super::journal::{self, PendingMove};
+use super::journal;
 use super::{enabled, find_aigit, find_orig};
-use crate::mirror::branch;
+use crate::mirror::branch::{self, Advance, AdvanceOutcome, Checkout, Who};
 use crate::workdir::{self, TryOpen, WorkDir};
 use aigit_core::error::{Result, err};
-use aigit_core::store::{MAIN, Store, failpoint, test_pause};
+use aigit_core::store::{MAIN, Store};
 use aigit_core::{Git, git};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -187,64 +187,6 @@ fn linear_chain(git: &Git, fork: &str, head: &str) -> Result<Option<Vec<(String,
     Ok(Some(chain))
 }
 
-fn apply_rebased_tree(
-    store: &Store,
-    wd: &WorkDir,
-    pending: &PendingMove,
-    head_tree: &str,
-    onto_tree: &str,
-    main: &str,
-) -> Result<Value> {
-    let updated_tree = head_tree != onto_tree;
-    let read_tree =
-        |from: &str, to: &str| wd.git.exec(&["read-tree", "-m", "-u", from, to], &[], None);
-    if updated_tree {
-        let out = read_tree(head_tree, onto_tree)?;
-        if out.code != 0 {
-            eprintln!(
-                "aigit: 有未提交的修改挡着要更新的文件，这次提交暂不接到主干后面，将在下次 aigit 命令时并入主干。"
-            );
-            return Ok(json!({"action": "blocked", "detail": out.stderr.trim()}));
-        }
-        if let Err(e) = journal::save(store, pending) {
-            let _ = read_tree(onto_tree, head_tree);
-            return Err(e);
-        }
-    }
-    test_pause("main_hook_move");
-    failpoint("main_hook_before_ref");
-    let moved = wd.git.update_ref_msg(
-        &pending.branch,
-        &pending.to,
-        Some(&pending.from),
-        Some("aigit: main-hook"),
-    );
-    match moved {
-        Ok(true) => {}
-        Ok(false) => {
-            let name = &store.main_branch;
-            if updated_tree {
-                journal::clear(store);
-                let back = read_tree(onto_tree, head_tree)?;
-                if back.code != 0 {
-                    return err("git", format!("撤回工作区更新失败：{}", back.stderr.trim()));
-                }
-            }
-            eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
-            return Ok(json!({"action": "skip", "reason": "branch_moved"}));
-        }
-        Err(e) => {
-            let name = &store.main_branch;
-            let detail = e.data["detail"].as_str().unwrap_or(e.message.as_str());
-            return err("git", format!("移动分支 {name} 失败：{detail}"));
-        }
-    }
-    if updated_tree {
-        journal::clear(store);
-    }
-    Ok(json!({"action": "rebased", "from": pending.from, "to": pending.to, "main": main}))
-}
-
 fn replay(
     store: &Store,
     wd: &WorkDir,
@@ -270,30 +212,52 @@ fn replay(
         onto = create_commit(&wd.git, &merged.tree, &onto, raw)?;
         onto_tree = merged.tree;
     }
-    let head_tree = store.git.tree_of(head)?;
-    if head_tree != onto_tree {
-        let real_index = wd.gitdir.join("index").to_string_lossy().into_owned();
-        let ignored = wd.ignored_in_the_way(&head_tree, &onto_tree, &real_index)?;
-        if !ignored.is_empty() {
-            let list = ignored.join("、");
-            eprintln!(
-                "aigit: 有被 git 忽略的文件挡着主干的新文件（{list}），这次提交暂不接到主干后面。"
-            );
-            return Ok(json!({"action": "blocked", "ignored": ignored}));
+    match branch::advance(
+        store,
+        Advance {
+            branch: wanted_branch,
+            from: head,
+            to: &onto,
+            checkout: Some(Checkout::Worktree {
+                wd,
+                journal: true,
+                record_dirty_note: false,
+            }),
+            who: Who::User,
+            message: "aigit: main-hook",
+            sync_seen: false,
+            lock_held: true,
+        },
+    )? {
+        AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere => {
+            Ok(json!({"action": "rebased", "from": head, "to": onto, "main": main}))
+        }
+        AdvanceOutcome::Blocked { why, .. } => {
+            eprintln!("aigit: {why}");
+            Ok(json!({"action": "blocked", "detail": why}))
+        }
+        AdvanceOutcome::Moved { .. } => {
+            let name = &store.main_branch;
+            eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
+            Ok(json!({"action": "skip", "reason": "branch_moved"}))
+        }
+        AdvanceOutcome::Busy { detail } => {
+            let name = &store.main_branch;
+            err("git", format!("移动分支 {name} 失败：{detail}"))
         }
     }
-    let pending = PendingMove {
-        branch: wanted_branch.to_string(),
-        from: head.to_string(),
-        to: onto,
-    };
-    apply_rebased_tree(store, wd, &pending, &head_tree, &onto_tree, main)
 }
 
 fn try_run(dir: &Path) -> Result<Value> {
     let store = Store::discover(dir)?;
     let (root, gitdir) = WorkDir::find(&store, dir)?;
-    let git = store.git.at(&root);
+    if !matches!(
+        workdir::worktree::locate_at(&store.git, &root, &gitdir),
+        workdir::worktree::Location::Live { .. }
+    ) {
+        return Ok(json!({"action": "skip", "reason": "worktree_missing"}));
+    }
+    let git = store.git.for_worktree(&root, &gitdir);
     if !enabled(&git) {
         return Ok(json!({"action": "skip", "reason": "disabled"}));
     }
@@ -317,7 +281,7 @@ fn try_run(dir: &Path) -> Result<Value> {
         return Ok(json!({"action": "skip", "reason": "locked"}));
     };
     journal::recover(&store)?;
-    if wd.midway().is_some() || workdir::git_busy(&wd.gitdir).is_some() {
+    if wd.midway(true).is_some() {
         return Ok(json!({"action": "skip", "reason": "busy"}));
     }
     if wd.branch()?.as_deref() != Some(wanted_branch.as_str()) {

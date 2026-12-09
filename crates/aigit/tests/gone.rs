@@ -53,7 +53,8 @@ fn a_change_whose_directory_was_removed_is_ended() {
 }
 
 #[test]
-fn a_directory_deleted_without_git_is_gone_once_git_lets_go_of_it() {
+fn a_directory_deleted_without_git_is_gone_unless_locked() {
+    // Unlocked `rm -rf`: unified `worktree::locate` returns `Gone` immediately.
     let lab = Lab::new("gone-rm");
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "one");
@@ -61,13 +62,23 @@ fn a_directory_deleted_without_git_is_gone_once_git_lets_go_of_it() {
     let c1 = lab.change(&w1);
 
     fs::remove_dir_all(&w1).unwrap();
-    assert_eq!(
-        state(&lab, &c1).0,
-        "open",
-        "git still has it, as git would say"
-    );
-    lab.git(&lab.repo(), &["worktree", "prune"]);
     assert_eq!(state(&lab, &c1), ("closed".to_string(), "gone".to_string()));
+
+    // Locked worktree (`git worktree lock`) whose directory disappeared: `Unreachable`,
+    // never closed as gone until unlocked/pruned.
+    let w2 = lab.connect("w2");
+    lab.set_line(&w2, "f.txt", 8, "two");
+    lab.ok(&w2, &["publish"]);
+    let c2 = lab.change(&w2);
+    lab.git(&lab.repo(), &["worktree", "lock", w2.to_str().unwrap()]);
+    fs::remove_dir_all(&w2).unwrap();
+    assert_eq!(
+        state(&lab, &c2).0,
+        "open",
+        "locked missing worktree is unreachable"
+    );
+    lab.git(&lab.repo(), &["worktree", "unlock", w2.to_str().unwrap()]);
+    assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
 }
 
 #[test]

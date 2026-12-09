@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 const TRIES: usize = 5;
 
 /// What an `advance` request asks for.
-pub(crate) struct Ask<'a> {
+pub struct Ask<'a> {
     pub commit: &'a str,
     pub base: Option<&'a str>,
     pub merge: bool,
@@ -42,11 +42,11 @@ pub(crate) struct Ask<'a> {
     pub who: Option<Who>,
 }
 
-pub(crate) fn advance(store: &Store, ask: &Ask) -> Result<Value> {
+pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
     let found = |spec: &str| -> Result<String> {
         store
             .git
-            .rev(&format!("{spec}^{{commit}}"))?
+            .rev(spec)?
             .ok_or_else(|| Error::new("not_found", format!("找不到提交 {spec}")))
     };
     let commit = found(ask.commit)?;
@@ -88,7 +88,11 @@ pub(crate) fn advance(store: &Store, ask: &Ask) -> Result<Value> {
             );
             return Err(Error::new("not_fast_forward", text).with(json!({"main": main})));
         };
-        if store.git.update_ref(MAIN, &new, Some(&main))? {
+        if store
+            .git
+            .update_ref(MAIN, &new, Some(&main), None)?
+            .require_moved(MAIN)?
+        {
             let now = store.reconcile()?;
             return answer(store, &now, &main, new != commit);
         }

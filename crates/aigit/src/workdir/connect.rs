@@ -72,10 +72,11 @@ pub fn connect_command(
     let target = path.to_string_lossy().into_owned();
     let add = ["worktree", "add", "-q", "-b", &branch, &target, &main];
     store.git.at(dir).run(&add)?;
-    let target = store.git.at(&path).run(&["rev-parse", "--show-toplevel"])?;
+    let (root, gitdir) = super::worktree::locate_from_root(store, &path)?;
+    let target = root.to_string_lossy().into_owned();
     // A work directory of ours from the start: main is brought into it
     // as it moves.
-    WorkDir::open(store, &path)?.enlist()?;
+    WorkDir::open_at(store, root, gitdir)?.enlist()?;
     store.record_dir_connected(&target, Some(&branch))?;
     let value = json!({"path": target, "branch": branch, "base": main});
     let text = format!("已建好工作目录 {target}（分支 {branch}）");

@@ -213,7 +213,10 @@ fn configuration_that_differs_by_work_tree_reads_as_git_reads_it_there() {
     assert!(lib.has_library());
     assert_eq!(lib.rev(MAIN).unwrap(), Some(one.clone()));
     assert_eq!(lib.started(), before);
-    assert!(lib.update_ref(own, &one, None).unwrap());
+    assert_eq!(
+        lib.update_ref(own, &one, None, None).unwrap(),
+        aigit_core::RefUpdate::Moved
+    );
     assert_eq!(lib.started() - before, 1);
     assert_eq!(lib.rev(own).unwrap(), Some(one.clone()));
     lib.delete_ref(own);
@@ -252,7 +255,10 @@ fn configuration_that_differs_by_work_tree_reads_as_git_reads_it_there() {
     lib.rest();
     let before = lib.started();
     assert_eq!(same("nothing set any more")[..3], ["", "", ""]);
-    assert!(lib.update_ref(own, &one, None).unwrap());
+    assert_eq!(
+        lib.update_ref(own, &one, None, None).unwrap(),
+        aigit_core::RefUpdate::Moved
+    );
     assert!(Git::around(&linked).locate().is_some());
     assert_eq!(lib.started(), before);
 }

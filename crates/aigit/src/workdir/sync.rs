@@ -1,8 +1,10 @@
 //! Work-directory commands: `sync`, `new`, `close`, and `abandon`.
-use super::done::end_if_done;
+use super::done::reached_main;
 use super::publish::Adopt;
 use super::report::report_with;
+use super::snapshot::INDEX;
 use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
+use crate::mirror::{Who, align::ensure_intake_synced, branch::branch_ref};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{Store, now, test_pause};
 use serde_json::{Value, json};
@@ -12,7 +14,10 @@ use serde_json::{Value, json};
 /// (`aigit merge`); without, a conflict changes nothing.
 pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe) -> Result<Value> {
     wd.check_idle()?;
-    wd.settle_follow(store, None)?;
+    if wd.branch()?.as_deref() == Some(branch_ref(store).as_str()) {
+        ensure_intake_synced(store)?;
+    }
+    wd.settle_follow(store, Who::User)?;
     wd.check_resolved()?;
     wd.enlist()?;
     let mut out = Outcome::default();
@@ -28,7 +33,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         if round > 8 {
             return err("busy", "这个改动一直有别人在发新版本，稍后再试");
         }
-        wd.finalize(store, &tree)?;
+        wd.finalize(store, &tree, Who::User)?;
         let base = wd.base(store)?;
         match wd.adopt(store, &tree, &base, markers)? {
             Adopt::No => {}
@@ -45,17 +50,15 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
                 continue;
             }
         }
-        // Files that equal their base say nothing new; the change ends below.
-        if store.git.tree_of(&base)? != tree {
-            match wd.publish(store, &tree, &base, describe, None) {
-                Ok(Some(version)) => {
-                    out.published = Some(version);
-                    describe = &empty;
-                }
-                Ok(None) => {}
-                Err(e) if e.code == "stale" || e.code == "closed" => continue,
-                Err(e) => return Err(e),
+        // Empty-version guard lives in one place (`WorkDir::publish`).
+        match wd.publish(store, &tree, &base, describe, None) {
+            Ok(Some(version)) => {
+                out.published = Some(version);
+                describe = &empty;
             }
+            Ok(None) => {}
+            Err(e) if e.code == "stale" || e.code == "closed" => continue,
+            Err(e) => return Err(e),
         }
         if base == main {
             break base;
@@ -65,10 +68,6 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
             store,
             json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
         )?;
-        // Main may have moved since we looked. The main this merge was made
-        // with is the one we take in, and there we stop: a main that keeps
-        // moving could be chased for ever, and the queue forms its candidate
-        // on the newest main whatever this directory is based on.
         main = text(&m["main"]);
         if base == main {
             break base;
@@ -82,7 +81,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         wd.apply(&tree, &merged)?;
         out.merged |= merged != tree;
         tree = merged;
-        wd.merging_in(main.clone())?;
+        wd.merging_in(main.clone(), false)?;
         wd.state.unresolved = conflicts;
         wd.save()?;
         if !wd.state.unresolved.is_empty() {
@@ -90,27 +89,13 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         }
         // Next round: move HEAD, and publish the version on its new base.
     };
-    // Everything this directory had is in main: the change is done.
-    finish_sync_outcome(store, wd, &mut out, &tree, &base, &main)?;
-    report_with(store, wd, out, true, false)
-}
-
-fn finish_sync_outcome(
-    store: &Store,
-    wd: &mut WorkDir,
-    out: &mut Outcome,
-    tree: &str,
-    base: &str,
-    main: &str,
-) -> Result<()> {
-    let settled = base == main
+    if base == main
         && out.pending.is_empty()
-        && wd.state.unresolved.is_empty()
-        && wd.state.merging.is_none();
-    if settled && let Some(ended) = end_if_done(store, wd, tree, main, None)? {
+        && let Some(ended) = reached_main(store, wd, Some(&tree), &main, false)?
+    {
         out.closed = Some((ended.change, ended.reason));
     }
-    Ok(())
+    report_with(store, wd, out, true, false)
 }
 
 /// Ask the center to close `change`, saying why.
@@ -156,37 +141,41 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
     Ok(status)
 }
 
-/// `aigit abandon`: drop what this directory has that main does not, and be
-/// at main as it is now. The content is kept under a ref first, so it can be
-/// taken back.
+/// `aigit abandon`: ask the center to close the change FIRST (including any
+/// `pre-land(stage:"cancel")` hook); only once allowed, save a backup commit
+/// and reset files, index, and HEAD to main.
 pub fn abandon(store: &Store, wd: &mut WorkDir) -> Result<Value> {
     wd.check_idle()?;
-    wd.settle_follow(store, None)?;
+    if wd.branch()?.as_deref() == Some(branch_ref(store).as_str()) {
+        ensure_intake_synced(store)?;
+    }
+    wd.settle_follow(store, Who::User)?;
+    wd.ensure_worktree()?;
     let main = store.reconcile()?;
     let tree = wd.snapshot()?;
     let main_tree = store.git.tree_of(&main)?;
-    let head = wd.head()?;
-    let branch = wd.branch()?;
+    let (head, branch) = wd.position()?;
+    // Guard ignored files before closing the change so a blocked abandon leaves state untouched.
+    let index = wd.gitdir.join(INDEX).to_string_lossy().into_owned();
+    if tree != main_tree && !wd.ignored_in_the_way(&tree, &main_tree, &index)?.is_empty() {
+        wd.apply(&tree, &main_tree)?;
+    }
+    // Close BEFORE touching worktree files, index, or HEAD (`pre-land(stage:"cancel")`).
+    let change = wd.state.change.clone();
+    if let Some(change) = &change {
+        close_change(store, change, "abandoned")?;
+    }
     let note = "aigit: 放弃前的备份\n";
     let backup = store
         .git
         .commit_tree(&tree, &[&head], note, &wd.ident(), now())?;
     let kept = format!("refs/aigit/abandoned/{backup}");
-    store.git.update_ref(&kept, &backup, None)?;
+    store
+        .git
+        .update_ref(&kept, &backup, None, None)?
+        .require_moved(&kept)?;
     wd.apply(&tree, &main_tree)?;
-    // git's index first, HEAD second, as when main is merged in: stopped in
-    // between, running this again finishes it.
-    wd.git.run(&["read-tree", "--reset", &main_tree])?;
-    if !wd.move_head(store, branch.as_deref(), &main, &head, false)? {
-        return err(
-            "busy",
-            "这个目录的 HEAD 在放弃期间被别的 git 操作改了，再试一次",
-        );
-    }
-    let change = wd.state.change.clone();
-    if let Some(change) = &change {
-        close_change(store, change, "abandoned")?;
-    }
+    wd.reset_head_and_index(store, branch.as_deref(), &head, &main)?;
     wd.forget();
     wd.state.last_landed = None;
     wd.state.catch_up_error = None;
