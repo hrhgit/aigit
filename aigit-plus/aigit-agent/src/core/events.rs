@@ -31,16 +31,98 @@ use std::time::{Duration, Instant};
 /// The key of the note on landings main was put back from.
 const DROPPED: &str = "dropped";
 
-/// The kinds of event that may change what an agent is to be told.
-const WANTED: &str = "conflict_found conflict_cleared landed rejected noop canceled
-    reverted closed main_advanced landings_dropped queue_alarm";
+/// Single-source enum of every kernel event kind that `on-event` acts on.
+/// Both `aigit.agent.events` registration (`SUBSCRIBED_EVENTS`) and all
+/// `on-event` dispatch `match` arms come from this enum so adding a kind
+/// cannot forget registration or handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SubscribedEvent {
+    ConflictFound,
+    ConflictCleared,
+    Landed,
+    Rejected,
+    Noop,
+    Canceled,
+    Reverted,
+    Closed,
+    MainAdvanced,
+    LandingsDropped,
+    QueueAlarm,
+}
+
+impl SubscribedEvent {
+    pub(super) const ALL: &'static [Self] = &[
+        Self::ConflictFound,
+        Self::ConflictCleared,
+        Self::Landed,
+        Self::Rejected,
+        Self::Noop,
+        Self::Canceled,
+        Self::Reverted,
+        Self::Closed,
+        Self::MainAdvanced,
+        Self::LandingsDropped,
+        Self::QueueAlarm,
+    ];
+
+    pub(super) const fn as_str(self) -> &'static str {
+        match self {
+            Self::ConflictFound => "conflict_found",
+            Self::ConflictCleared => "conflict_cleared",
+            Self::Landed => "landed",
+            Self::Rejected => "rejected",
+            Self::Noop => "noop",
+            Self::Canceled => "canceled",
+            Self::Reverted => "reverted",
+            Self::Closed => "closed",
+            Self::MainAdvanced => "main_advanced",
+            Self::LandingsDropped => "landings_dropped",
+            Self::QueueAlarm => "queue_alarm",
+        }
+    }
+
+    pub(super) fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "conflict_found" => Some(Self::ConflictFound),
+            "conflict_cleared" => Some(Self::ConflictCleared),
+            "landed" => Some(Self::Landed),
+            "rejected" => Some(Self::Rejected),
+            "noop" => Some(Self::Noop),
+            "canceled" => Some(Self::Canceled),
+            "reverted" => Some(Self::Reverted),
+            "closed" => Some(Self::Closed),
+            "main_advanced" => Some(Self::MainAdvanced),
+            "landings_dropped" => Some(Self::LandingsDropped),
+            "queue_alarm" => Some(Self::QueueAlarm),
+            _ => None,
+        }
+    }
+
+    fn is_landing(self) -> bool {
+        matches!(
+            self,
+            Self::Landed | Self::Rejected | Self::Canceled | Self::Noop
+        )
+    }
+}
+
+/// Exact list of kernel event kinds registered under `aigit.agent.events`.
+pub const SUBSCRIBED_EVENTS: &[&str] = &[
+    SubscribedEvent::ConflictFound.as_str(),
+    SubscribedEvent::ConflictCleared.as_str(),
+    SubscribedEvent::Landed.as_str(),
+    SubscribedEvent::Rejected.as_str(),
+    SubscribedEvent::Noop.as_str(),
+    SubscribedEvent::Canceled.as_str(),
+    SubscribedEvent::Reverted.as_str(),
+    SubscribedEvent::Closed.as_str(),
+    SubscribedEvent::MainAdvanced.as_str(),
+    SubscribedEvent::LandingsDropped.as_str(),
+    SubscribedEvent::QueueAlarm.as_str(),
+];
 
 /// Total time budget before `wake_all` stops starting new wake attempts (M-14).
 const WAKE_BUDGET: Duration = Duration::from_secs(10);
-
-fn is_landing_event_kind(kind: &str) -> bool {
-    matches!(kind, "landed" | "rejected" | "canceled" | "noop")
-}
 
 /// Read the events on standard input; the exit code says whether they
 /// were taken care of.
@@ -55,7 +137,8 @@ pub fn on_event() -> i32 {
         .filter(|e: &Value| {
             e["kind"]
                 .as_str()
-                .is_some_and(|k| WANTED.split_whitespace().any(|w| w == k))
+                .and_then(SubscribedEvent::parse)
+                .is_some()
         })
         .collect();
     if events.is_empty() {
@@ -84,9 +167,12 @@ pub fn on_event() -> i32 {
         return 0;
     }
 
-    let has_landing = events
-        .iter()
-        .any(|ev| ev["kind"].as_str().is_some_and(is_landing_event_kind));
+    let has_landing = events.iter().any(|ev| {
+        ev["kind"]
+            .as_str()
+            .and_then(SubscribedEvent::parse)
+            .is_some_and(SubscribedEvent::is_landing)
+    });
     let views = if has_landing {
         match center::command_json(&cwd, &["dirs", "--status"]) {
             Ok(resp) => Some(LandingView::from_dirs_status(&resp).0),
@@ -178,25 +264,33 @@ fn needs_writers_for_dir(
         if seq > 0 && seq <= state.inbox.event_seq {
             return false;
         }
-        let kind = ev["kind"].as_str().unwrap_or("");
+        let Some(kind) = ev["kind"].as_str().and_then(SubscribedEvent::parse) else {
+            return false;
+        };
         let change = ev["change"].as_str();
         let data = &ev["data"];
         match kind {
-            "conflict_found" => data["with"].is_null() && owns(state, dir, change, change_dirs),
-            "rejected" | "canceled" | "landed" | "noop" => {
-                idle_rejection && owns(state, dir, change, change_dirs)
+            SubscribedEvent::ConflictFound => {
+                data["with"].is_null() && owns(state, dir, change, change_dirs)
             }
-            "queue_alarm" => {
+            SubscribedEvent::Rejected
+            | SubscribedEvent::Canceled
+            | SubscribedEvent::Landed
+            | SubscribedEvent::Noop => idle_rejection && owns(state, dir, change, change_dirs),
+            SubscribedEvent::QueueAlarm => {
                 change.is_some()
                     && data["entry"].as_i64().is_some()
                     && owns(state, dir, change, change_dirs)
             }
-            "landings_dropped" => data["carriers"]
+            SubscribedEvent::LandingsDropped => data["carriers"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .any(|c| owns(state, dir, c["change"].as_str(), change_dirs)),
-            _ => false,
+            SubscribedEvent::ConflictCleared
+            | SubscribedEvent::Reverted
+            | SubscribedEvent::Closed
+            | SubscribedEvent::MainAdvanced => false,
         }
     })
 }
@@ -312,41 +406,49 @@ fn apply_one(
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
 ) -> bool {
-    let kind = ev["kind"].as_str().unwrap_or("");
+    let Some(kind) = ev["kind"].as_str().and_then(SubscribedEvent::parse) else {
+        return false;
+    };
     let change = ev["change"].as_str();
     let data = &ev["data"];
     let mine = owns(state, dir, change, change_dirs);
     match kind {
-        "main_advanced" => {
+        SubscribedEvent::MainAdvanced => {
             if let Some(to) = data["to"].as_str() {
                 state.repo.main = Some(to.to_string());
             }
         }
-        "reverted" => {
+        SubscribedEvent::Reverted => {
             if let Some(main) = data["main"].as_str() {
                 state.repo.main = Some(main.to_string());
             }
         }
-        "landed" => {
+        SubscribedEvent::Landed => {
             if let Some(main) = data["main"].as_str() {
                 state.repo.main = Some(main.to_string());
             }
             return mine;
         }
-        "rejected" | "canceled" | "noop" => {
+        SubscribedEvent::Rejected | SubscribedEvent::Canceled | SubscribedEvent::Noop => {
             return mine;
         }
-        "conflict_found" if mine && data["with"].is_null() => {
-            if state.repo.change.is_none() || state.repo.change.as_deref() == change {
+        SubscribedEvent::ConflictFound => {
+            if mine
+                && data["with"].is_null()
+                && (state.repo.change.is_none() || state.repo.change.as_deref() == change)
+            {
                 conflict::track_main_paths(state, strings(&data["paths"]));
             }
         }
-        "conflict_cleared" if mine && data["with"].is_null() => {
-            if state.repo.change.is_none() || state.repo.change.as_deref() == change {
+        SubscribedEvent::ConflictCleared => {
+            if mine
+                && data["with"].is_null()
+                && (state.repo.change.is_none() || state.repo.change.as_deref() == change)
+            {
                 conflict::track_main_paths(state, Vec::new());
             }
         }
-        "closed" => {
+        SubscribedEvent::Closed => {
             let same_change = change.is_some() && state.repo.change.as_deref() == change;
             let dir_clean = mine
                 && (state.repo.change.is_none()
@@ -355,7 +457,7 @@ fn apply_one(
                 state.close_change();
             }
         }
-        "landings_dropped" => {
+        SubscribedEvent::LandingsDropped => {
             for carrier in data["carriers"].as_array().into_iter().flatten() {
                 let c = carrier["change"].as_str();
                 if owns(state, dir, c, change_dirs) {
@@ -363,14 +465,13 @@ fn apply_one(
                 }
             }
         }
-        "queue_alarm" => {
+        SubscribedEvent::QueueAlarm => {
             if let (Some(c), Some(id)) = (change, data["entry"].as_i64())
                 && owns(state, dir, Some(c), change_dirs)
             {
                 apply_queue_alarm(state, dir, id, data);
             }
         }
-        _ => {}
     }
     false
 }
@@ -430,11 +531,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wanted_events_exclude_waiting_and_version() {
-        let wanted: Vec<&str> = WANTED.split_whitespace().collect();
-        assert!(!wanted.contains(&"waiting"));
-        assert!(!wanted.contains(&"version"));
-        assert!(wanted.contains(&"rejected"));
-        assert!(wanted.contains(&"main_advanced"));
+    fn subscribed_events_match_enum_and_exclude_unhandled_kinds() {
+        let from_enum: Vec<&str> = SubscribedEvent::ALL.iter().map(|e| e.as_str()).collect();
+        assert_eq!(SUBSCRIBED_EVENTS, from_enum.as_slice());
+        for &ev in SubscribedEvent::ALL {
+            assert_eq!(SubscribedEvent::parse(ev.as_str()), Some(ev));
+        }
+        for ignored in [
+            "opened",
+            "version",
+            "branch_apart",
+            "enqueued",
+            "candidate",
+            "waiting",
+            "dir_connected",
+        ] {
+            assert!(
+                SubscribedEvent::parse(ignored).is_none() && !SUBSCRIBED_EVENTS.contains(&ignored),
+                "{ignored} must not be subscribed"
+            );
+        }
     }
 }

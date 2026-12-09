@@ -217,7 +217,25 @@ pub fn set_registered_points(
     points: &[Point],
     on: bool,
 ) -> crate::Result<Value> {
-    let flags: Vec<&str> = points.iter().map(|p| p.flag()).collect();
+    set_registered_points_with_events(cwd, name, points, &[], on)
+}
+
+/// 经 `aigit plugin add|remove` 把插件登记到 `points` 清单或撤掉；登记且包含
+/// [`Point::OnEvent`] 时一并传入 `--events <种类>` 只订阅关心的事件种类。
+pub fn set_registered_points_with_events(
+    cwd: &Path,
+    name: &str,
+    points: &[Point],
+    events: &[&str],
+    on: bool,
+) -> crate::Result<Value> {
+    let mut flags: Vec<&str> = points.iter().map(|p| p.flag()).collect();
+    if on && points.contains(&Point::OnEvent) {
+        for kind in events {
+            flags.push("--events");
+            flags.push(kind);
+        }
+    }
     set_points(cwd, name, &flags, on)
 }
 

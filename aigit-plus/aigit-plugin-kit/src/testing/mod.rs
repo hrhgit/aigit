@@ -201,7 +201,8 @@ pub fn local_config_keys(repo: &TestRepo) -> std::collections::BTreeSet<String> 
 
 /// 断言插件 `--help`（主帮助的 `install`/`uninstall` 行以及 `install --help`、`uninstall --help`）
 /// 列出的配置键，与实际运行 `install` 后本地 git 配置里新增的键完全一致（排除 `aigit plugin add`
-/// 自动缓存程序路径用的 `aigit.<name>.program`），且 `uninstall` 后这些键全部撤干净。
+/// 随登记点附带管理的 `aigit.<name>.program` 和 `aigit.<name>.events`），且 `uninstall` 后
+/// 这些键（含 `aigit.<name>.events`）全部撤干净。
 pub fn assert_help_matches_install_config(
     repo: &TestRepo,
     plugin_bin: &str,
@@ -241,9 +242,14 @@ pub fn assert_help_matches_install_config(
     let after = local_config_keys(repo);
 
     let program_key = plugin_name.map(|n| format!("aigit.{n}.program"));
-    let added: std::collections::BTreeSet<String> = after
-        .difference(&before)
-        .filter(|k| program_key.as_deref() != Some(k.as_str()))
+    let events_key = plugin_name.map(|n| format!("aigit.{n}.events"));
+    let all_added: std::collections::BTreeSet<String> =
+        after.difference(&before).cloned().collect();
+    let added: std::collections::BTreeSet<String> = all_added
+        .iter()
+        .filter(|k| {
+            program_key.as_deref() != Some(k.as_str()) && events_key.as_deref() != Some(k.as_str())
+        })
         .cloned()
         .collect();
     assert!(!added.is_empty(), "install added no git config keys");
@@ -285,7 +291,10 @@ pub fn assert_help_matches_install_config(
         uninst.out, uninst.err
     );
     let after_uninst = local_config_keys(repo);
-    let leftover: Vec<&String> = added.iter().filter(|k| after_uninst.contains(*k)).collect();
+    let leftover: Vec<&String> = all_added
+        .iter()
+        .filter(|k| program_key.as_deref() != Some(k.as_str()) && after_uninst.contains(*k))
+        .collect();
     assert!(
         leftover.is_empty(),
         "uninstall left keys behind: {leftover:?}"

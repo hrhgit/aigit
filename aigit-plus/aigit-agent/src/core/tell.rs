@@ -385,7 +385,13 @@ pub fn install(dir: &Path, args: &[String], on: bool) -> Value {
         let cmd = if on { "install" } else { "uninstall" };
         return failure("usage", format!("用法：aigit agent {cmd} [--json]"));
     }
-    match aigit_plugin_kit::aigit::set_registered_points(dir, NAME, REGISTER_POINTS, on) {
+    match aigit_plugin_kit::aigit::set_registered_points_with_events(
+        dir,
+        NAME,
+        REGISTER_POINTS,
+        super::events::SUBSCRIBED_EVENTS,
+        on,
+    ) {
         Ok(v) => v,
         Err(e) => e.to_json(),
     }

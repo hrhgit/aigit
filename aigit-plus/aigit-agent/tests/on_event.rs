@@ -256,3 +256,127 @@ fn closed_event_clears_pending_requests() {
         "closed change must clear session_ended alarm: {st}"
     );
 }
+
+/// `install` subscribes `aigit.agent.events` strictly to handled kinds (also
+/// backfilling older installs on re-run); unsubscribed events (`opened`,
+/// `version`) never spawn `aigit-agent`, while subscribed events do.
+#[cfg(unix)]
+#[test]
+fn install_subscribes_only_handled_events_and_skips_unmatched() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scene = Scene::new("on-event-subscribe", &["a"]);
+    let expected = [
+        "conflict_found",
+        "conflict_cleared",
+        "landed",
+        "rejected",
+        "noop",
+        "canceled",
+        "reverted",
+        "closed",
+        "main_advanced",
+        "landings_dropped",
+        "queue_alarm",
+    ];
+
+    // Simulate an older install that registered onEvent/status without `aigit.agent.events`.
+    scene.git(&scene.repo, &["config", "--add", "aigit.onEvent", "agent"]);
+    scene.git(&scene.repo, &["config", "--add", "aigit.status", "agent"]);
+    let upgraded = scene.agent(&scene.repo, &["install", "--json"]);
+    assert_eq!(upgraded["ok"], true, "{upgraded}");
+    assert_eq!(upgraded["changed"], true, "{upgraded}");
+
+    let cfg = scene.git(
+        &scene.repo,
+        &["config", "--local", "--get-all", "aigit.agent.events"],
+    );
+    let subscribed: Vec<&str> = cfg.lines().collect();
+    assert_eq!(subscribed, expected, "unexpected subscribed events");
+    assert_eq!(subscribed, aigit_agent::core::SUBSCRIBED_EVENTS);
+
+    // Re-running install is idempotent.
+    let again = scene.agent(&scene.repo, &["install", "--json"]);
+    assert_eq!(again["changed"], false, "{again}");
+
+    // Wrap `aigit.agent.program` to log every `on-event` spawn and received JSONL.
+    let calls_log = scene.root.join("agent-spawns.log");
+    let recv_log = scene.root.join("agent-events.jsonl");
+    let wrapper = scene.root.join("aigit-agent-wrap");
+    let script = format!(
+        "#!/bin/sh\n\
+         if [ \"$1\" = on-event ]; then\n\
+           echo hit >> '{}'\n\
+           body=$(cat)\n\
+           printf '%s\\n' \"$body\" >> '{}'\n\
+           printf '%s\\n' \"$body\" | exec '{}' \"$@\"\n\
+         fi\n\
+         exec '{}' \"$@\"\n",
+        calls_log.display(),
+        recv_log.display(),
+        env!("CARGO_BIN_EXE_aigit-agent"),
+        env!("CARGO_BIN_EXE_aigit-agent"),
+    );
+    fs::write(&wrapper, script).unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+    scene.git(
+        &scene.repo,
+        &[
+            "config",
+            "--local",
+            "aigit.agent.program",
+            wrapper.to_str().unwrap(),
+        ],
+    );
+
+    // Unsubscribed events (`opened`, `version`): must NOT spawn `aigit-agent`.
+    scene.write("a", "f.txt", "one\ntwo-unsub\nthree\n");
+    let pub_out = scene.aigit(&scene.dir("a"), &["publish"]);
+    assert_eq!(pub_out["ok"], true, "{pub_out}");
+    run_plugins(&scene);
+    assert!(
+        !calls_log.exists(),
+        "unsubscribed publish events must not spawn aigit-agent, log={:?}",
+        fs::read_to_string(&calls_log).ok()
+    );
+
+    // Subscribed events (`landed`, `main_advanced`, `closed`): must spawn and deliver only subscribed kinds.
+    let land = scene.aigit(&scene.dir("a"), &["land"]);
+    assert_eq!(land["ok"], true, "{land}");
+    run_plugins(&scene);
+    wait_for("aigit-agent spawned for subscribed landing events", || {
+        fs::read_to_string(&recv_log)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|e| e["kind"] == "landed" || e["kind"] == "main_advanced")
+    });
+    let received: Vec<Value> = fs::read_to_string(&recv_log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    assert!(!received.is_empty());
+    assert!(
+        received
+            .iter()
+            .all(|e| e["kind"].as_str().is_some_and(|k| expected.contains(&k))),
+        "received unsubscribed event kind: {received:?}"
+    );
+
+    // `uninstall` clears `aigit.agent.events`.
+    let removed = scene.agent(&scene.repo, &["uninstall", "--json"]);
+    assert_eq!(removed["ok"], true, "{removed}");
+    let mut git = Command::new("git");
+    git.arg("-C")
+        .arg(&scene.repo)
+        .args(["config", "--local", "--get-all", "aigit.agent.events"]);
+    scene.env(&mut git);
+    let check = git.output().unwrap();
+    assert!(
+        !check.status.success(),
+        "uninstall must clear aigit.agent.events: {check:?}"
+    );
+}

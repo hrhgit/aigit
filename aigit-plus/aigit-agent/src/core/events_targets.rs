@@ -1,6 +1,7 @@
 //! Target directory resolution for `on-event`, reusing the live [`DirState`]
 //! list returned by [`super::state::prune_missing`].
 
+use super::events::SubscribedEvent;
 use super::state::DirState;
 use aigit_plugin_kit::aigit::parse_change_dir;
 use aigit_plugin_kit::center;
@@ -43,14 +44,17 @@ pub(super) fn resolve_targets(
     let mut changes = BTreeSet::new();
     let mut everyone = false;
     for ev in events {
-        let kind = ev["kind"].as_str().unwrap_or("");
-        if matches!(kind, "main_advanced" | "reverted") {
+        let kind = ev["kind"].as_str().and_then(SubscribedEvent::parse);
+        if matches!(
+            kind,
+            Some(SubscribedEvent::MainAdvanced | SubscribedEvent::Reverted)
+        ) {
             everyone = true;
         }
         if let Some(c) = ev["change"].as_str() {
             changes.insert(c.to_string());
         }
-        if kind == "landings_dropped" {
+        if kind == Some(SubscribedEvent::LandingsDropped) {
             for carrier in ev["data"]["carriers"].as_array().into_iter().flatten() {
                 if let Some(c) = carrier["change"].as_str() {
                     changes.insert(c.to_string());
