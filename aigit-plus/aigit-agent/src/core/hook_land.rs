@@ -121,7 +121,7 @@ fn landing_signal<'a>(
 fn count_step(state: &mut DirState, agent: &str, step: &Step) {
     if step.touched || !step.files.is_empty() {
         state.landing.idle_steps = 0;
-    } else {
+    } else if !state.landing.batch.is_empty() {
         state.landing.idle_steps += 1;
     }
     if step.look.as_ref().is_some_and(|l| l.change.is_none()) {
