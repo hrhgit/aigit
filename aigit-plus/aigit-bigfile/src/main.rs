@@ -42,6 +42,7 @@ enum Cmd {
 }
 
 fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
     if let Err(e) = dispatch(&cli) {
         cli.global.fail("aigit-bigfile", &e, 1);

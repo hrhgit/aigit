@@ -69,6 +69,7 @@ enum Cmd {
 }
 
 fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let cli = Cli::parse();
     if let Some(ref dir) = cli.global.dir
         && let Err(e) = std::env::set_current_dir(dir)

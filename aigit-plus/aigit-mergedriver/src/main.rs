@@ -39,6 +39,7 @@ enum Cmd {
 }
 
 fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let raw: Vec<String> = std::env::args().collect();
     // git 叫的入口不经过参数解析：文件名可能以 `-` 开头。只给一个
     // `--help`（或 `-h`）是人在问用法，git 至少给五个参数。

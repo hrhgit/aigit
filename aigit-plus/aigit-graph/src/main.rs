@@ -42,6 +42,7 @@ enum Cmd {
 }
 
 fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let mut cli = Cli::parse();
     // `aigit graph` 是给程序查的接口，无论有没有传 `--json` 都输出固定 JSON。
     cli.global.json = true;

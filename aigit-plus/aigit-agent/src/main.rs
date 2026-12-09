@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 
 fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let mut leading_json = false;
     let mut start = 0;

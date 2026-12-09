@@ -150,6 +150,7 @@ fn wants_json_from_args() -> bool {
 }
 
 fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
     let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
