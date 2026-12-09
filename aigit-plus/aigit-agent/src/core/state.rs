@@ -101,6 +101,10 @@ pub struct Session {
     /// The session last seen working here.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Monotonic generation bumped on session reset/end so sidecar files from
+    /// an earlier session or crashed write can never attach to this state (S-18).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub session_gen: u64,
     /// When that session ended (`SessionEnd`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<u64>,
@@ -173,6 +177,7 @@ impl Session {
     /// keeping monotonic `hook_seq`, current `host`, and `last_hook`.
     pub fn reset_for(&mut self, id: String) {
         self.id = Some(id);
+        self.session_gen = self.session_gen.wrapping_add(1);
         self.ended = None;
         self.idle = None;
         self.idle_unsure = false;
@@ -194,6 +199,7 @@ impl Session {
 
     /// Clear active session state when the session ends.
     pub fn clear_on_end(&mut self, at: u64) {
+        self.session_gen = self.session_gen.wrapping_add(1);
         self.ended = Some(at);
         self.idle = None;
         self.idle_unsure = false;
@@ -529,6 +535,10 @@ impl DirState {
         let had_session = self.session.id.is_some();
         if had_session && self.session.ended.is_none() {
             self.close_session();
+        } else {
+            // Standalone subagents (session.id == None) or late subagents after
+            // SessionEnd may still own todos, writers, or lineage (S-19).
+            self.end_subagents();
         }
         self.session.reset_for(new_id);
         self.landing.subagent_steps.clear();

@@ -36,7 +36,7 @@ fn writers_sidecar_migration_and_corrupt_state_alarm() {
 
     let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     {
-        let locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
+        let mut locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
         locked.save(true).unwrap();
     }
     let migrated_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();

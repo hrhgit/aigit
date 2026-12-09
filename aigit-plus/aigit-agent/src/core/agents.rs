@@ -42,7 +42,7 @@ fn touch_lru(order: &mut Vec<String>, file: &str, force_new: bool) -> bool {
         return true;
     }
     if let Some(pos) = order.iter().rposition(|k| k == file) {
-        if pos * 2 >= order.len() {
+        if pos + 1 == order.len() || pos * 2 >= order.len() {
             return false;
         }
         order.remove(pos);

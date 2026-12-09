@@ -126,7 +126,7 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
         .into_iter()
         .collect();
     let data = place.data();
-    let mut cache = load_cache(&data);
+    let cache = load_cache(&data);
     let mut diffs: HashMap<(String, String), Result<Vec<String>, String>> = HashMap::new();
     let mut missing = Vec::new();
     for pair in &pairs {
@@ -139,16 +139,15 @@ pub fn of_all(place: &Place, dirs: &[DirState]) -> Vec<Footprint> {
     }
     if !missing.is_empty() {
         let fresh = diff_all(&place.root, &missing);
-        let mut updated = false;
+        let mut added: Vec<(String, Vec<String>)> = Vec::new();
         for (pair, res) in fresh {
             if let Ok(files) = &res {
-                cache.insert(cache_key(&pair.0, &pair.1), files.clone());
-                updated = true;
+                added.push((cache_key(&pair.0, &pair.1), files.clone()));
             }
             diffs.insert(pair, res);
         }
-        if updated {
-            save_cache(&data, &mut cache, &pairs);
+        if !added.is_empty() {
+            save_cache(&data, &added, &pairs);
         }
     }
 
@@ -218,16 +217,21 @@ fn trim_cache(cache: &mut BTreeMap<String, Vec<String>>, keep: &[(String, String
     }
 }
 
-fn save_cache(data: &Path, cache: &mut BTreeMap<String, Vec<String>>, keep: &[(String, String)]) {
+fn save_cache(data: &Path, added: &[(String, Vec<String>)], keep: &[(String, String)]) {
     let path = cache_path(data);
     let lock_path = state::home(data).join("wrote-cache.lock");
     // Best-effort lock: skip writing if another concurrent `status` holds it,
-    // so two readers never clobber each other's cache updates (L-11).
+    // and reload under the lock before merging so concurrent processes' entries
+    // are never clobbered (L-08).
     let Ok(Some(_guard)) = fsutil::try_lock_file(&lock_path) else {
         return;
     };
-    trim_cache(cache, keep);
-    let Ok(bytes) = serde_json::to_vec(cache) else {
+    let mut merged = load_cache(data);
+    for (k, v) in added {
+        merged.insert(k.clone(), v.clone());
+    }
+    trim_cache(&mut merged, keep);
+    let Ok(bytes) = serde_json::to_vec(&merged) else {
         return;
     };
     if bytes.len() > MAX_CACHE_BYTES {
@@ -343,7 +347,7 @@ fn changes_by_dir(value: &Value) -> DirMap<Option<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::touches;
+    use super::{cache_key, load_cache, save_cache, touches};
 
     #[test]
     fn same_path_below_or_above_touches() {
@@ -357,5 +361,43 @@ mod tests {
         assert!(!want("sr"));
         assert!(!want("crates"));
         assert!(!touches(&[], &["".to_string()]));
+    }
+
+    #[test]
+    fn l08_save_cache_reloads_and_merges_under_lock() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-agent-footprint-merge-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data = root.join("data");
+        std::fs::create_dir_all(&data).unwrap();
+
+        let p1 = ("b1".to_string(), "c1".to_string());
+        let p2 = ("b2".to_string(), "c2".to_string());
+        // Writer A persists p1.
+        save_cache(
+            &data,
+            &[(cache_key(&p1.0, &p1.1), vec!["a.rs".into()])],
+            std::slice::from_ref(&p1),
+        );
+        // Writer B computed p2 from an older snapshot and now saves p2;
+        // reloading under the lock must preserve p1 alongside p2.
+        save_cache(
+            &data,
+            &[(cache_key(&p2.0, &p2.1), vec!["b.rs".into()])],
+            std::slice::from_ref(&p2),
+        );
+
+        let merged = load_cache(&data);
+        assert_eq!(
+            merged.get(&cache_key(&p1.0, &p1.1)),
+            Some(&vec!["a.rs".to_string()])
+        );
+        assert_eq!(
+            merged.get(&cache_key(&p2.0, &p2.1)),
+            Some(&vec!["b.rs".to_string()])
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

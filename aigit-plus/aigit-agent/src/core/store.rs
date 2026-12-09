@@ -48,6 +48,7 @@ pub struct Locked {
     _lock: File,
     path: PathBuf,
     pub state: DirState,
+    seen_loaded: bool,
 }
 
 impl Locked {
@@ -56,24 +57,43 @@ impl Locked {
         &self.path
     }
 
+    /// Lazily load `<key>.seen.json` when this handle was acquired with
+    /// [`lock_light`] and has not yet loaded its sidecar.
+    pub fn ensure_seen_loaded(&mut self) -> Result<(), String> {
+        if self.seen_loaded {
+            return Ok(());
+        }
+        if seen_store::load(&self.path, &mut self.state.session)? {
+            self.state.recovered = true;
+        }
+        self.seen_loaded = true;
+        Ok(())
+    }
+
     /// Write the state back. `durable`: wait for the disk, for what is
     /// about to be told as done to someone outside.
-    pub fn save(&self, durable: bool) -> Result<(), String> {
-        write_atomic(&self.path, &self.state, durable, durable)?;
-        seen_store::save_if_dirty(&self.path, &self.state.session, durable, durable)
+    ///
+    /// Sidecar is persisted or removed *before* `<key>.json` so a crash
+    /// between the two writes never pairs a new main generation with an older
+    /// sidecar (S-18), and `seen_dirty` is cleared after persisting (L-08).
+    pub fn save(&mut self, durable: bool) -> Result<(), String> {
+        seen_store::save_if_dirty(&self.path, &self.state.session, durable, durable)?;
+        self.state.session.seen_dirty = false;
+        write_atomic(&self.path, &self.state, durable, durable)
     }
 
     /// Write the state back with `file.sync_all()` + atomic rename, deferring
     /// the parent directory `sync_all()` to a single batch [`sync_dirs`] call (M-01).
-    pub fn save_file_durable(&self) -> Result<(), String> {
-        write_atomic(&self.path, &self.state, true, false)?;
-        seen_store::save_if_dirty(&self.path, &self.state.session, true, false)
+    pub fn save_file_durable(&mut self) -> Result<(), String> {
+        seen_store::save_if_dirty(&self.path, &self.state.session, true, false)?;
+        self.state.session.seen_dirty = false;
+        write_atomic(&self.path, &self.state, true, false)
     }
 
     /// Let go of the lock while `meanwhile` runs (writing current state back
     /// first and propagating any save error), then take it again and read the
     /// state as others left it.
-    pub fn pause(self, data: &Path, meanwhile: impl FnOnce()) -> Result<Locked, String> {
+    pub fn pause(mut self, data: &Path, meanwhile: impl FnOnce()) -> Result<Locked, String> {
         self.save(false)?;
         let dir = self.state.dir.clone();
         drop(self);
@@ -81,17 +101,17 @@ impl Locked {
         lock(data, &dir)
     }
 
-    /// Remove a deleted worktree's state file, sidecar, and read log. Lock files
+    /// Remove a deleted worktree's sidecar, state file, and read log. Lock files
     /// (`.lock` / `.wake.lock`) are intentionally left in place so concurrent
     /// `flock` callers never lock different inodes.
     pub fn remove(self, data: &Path) -> Result<(), String> {
         let key = key(&self.state.dir);
+        seen_store::remove(&self.path, false)?;
         if let Err(e) = fs::remove_file(&self.path)
             && e.kind() != io::ErrorKind::NotFound
         {
             return Err(format!("没能删 {}：{e}", self.path.display()));
         }
-        seen_store::remove(&self.path);
         let read_log = home(data).join("reads").join(format!("{key}.log"));
         let _ = fs::remove_file(read_log);
         Ok(())
@@ -101,7 +121,7 @@ impl Locked {
 /// Fsync `<data>/agent/dirs` once after a batch of [`Locked::save_file_durable`] writes (M-01).
 pub fn sync_dirs(data: &Path) {
     let dirs = home(data).join("dirs");
-    let _ = File::open(&dirs).and_then(|d| d.sync_all());
+    let _ = fsutil::sync_dir(&dirs);
 }
 
 /// Take a non-blocking per-directory wake lock so concurrent `tell`/`on-event`
@@ -124,6 +144,12 @@ pub fn lock_light(data: &Path, dir: &str) -> Result<Locked, String> {
     lock_inner(data, dir, false)
 }
 
+enum ReadOutcome {
+    Loaded(DirState),
+    Fresh(DirState),
+    Recovered(DirState),
+}
+
 fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
     let dirs = home(data).join("dirs");
     let key = key(dir);
@@ -131,32 +157,58 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
     let lock = fsutil::lock_file(&lock_path, LOCK_WAIT)
         .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?;
     let path = dirs.join(format!("{key}.json"));
-    let mut state = read(&path, dir)?;
-    if load_seen {
-        seen_store::load(&path, &mut state.session);
-    } else {
-        seen_store::check_legacy_inline(&path, &mut state.session);
+    let (mut state, mut seen_loaded) = match read(&path, dir)? {
+        ReadOutcome::Loaded(s) => (s, false),
+        ReadOutcome::Fresh(mut s) => {
+            // S-19(1): never attach an orphan sidecar to a brand-new state.
+            if seen_store::sidecar_path(&path).exists() {
+                s.session.seen_dirty = true;
+            }
+            (s, true)
+        }
+        ReadOutcome::Recovered(mut s) => {
+            // S-19(1): never resurrect an orphan sidecar when rebuilding corrupt
+            // or old-format state; force removal on next save.
+            s.session.seen_dirty = true;
+            (s, true)
+        }
+    };
+    if !seen_loaded {
+        if load_seen {
+            if seen_store::load(&path, &mut state.session)? {
+                state.recovered = true;
+            }
+            seen_loaded = true;
+        } else if seen_store::check_legacy_inline(&path, &mut state.session)? {
+            state.recovered = true;
+            seen_loaded = true;
+        }
     }
     Ok(Locked {
         _lock: lock,
         path,
         state,
+        seen_loaded,
     })
 }
 
 /// Read a state file. Missing (`NotFound`): fresh state. Corrupt or wrong
 /// format: fresh state marked `recovered`. Other IO errors (`PermissionDenied`,
 /// `EIO`, `EISDIR`, etc.) fail loudly so live state is never overwritten.
-fn read(path: &Path, dir: &str) -> Result<DirState, String> {
+fn read(path: &Path, dir: &str) -> Result<ReadOutcome, String> {
     match fs::read(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(DirState::fresh(dir)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(ReadOutcome::Fresh(DirState::fresh(dir)))
+        }
         Err(e) => Err(format!("没能读 {}：{e}", path.display())),
         Ok(bytes) => match serde_json::from_slice::<DirState>(&bytes) {
-            Ok(state) if state.format == FORMAT && state.dir == dir => Ok(state),
-            _ => Ok(DirState {
+            Ok(state) if state.format == FORMAT && state.dir == dir => {
+                Ok(ReadOutcome::Loaded(state))
+            }
+            _ => Ok(ReadOutcome::Recovered(DirState {
                 recovered: true,
                 ..DirState::fresh(dir)
-            }),
+            })),
         },
     }
 }
