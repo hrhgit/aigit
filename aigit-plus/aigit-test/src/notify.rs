@@ -170,35 +170,34 @@ struct Told {
 }
 
 /// Run `aigit agent tell --key <key> <args…>` for `target`, with `paths`
-/// attached. Here: `aigit -C <dir>`, the paths on standard input. On
-/// another machine: `aigit upstream at <change> -- agent tell …`, the paths
-/// as `--path` (a letter in the mailbox has no standard input).
+/// attached via `--paths-from -` on standard input (locally via `aigit -C <dir>`,
+/// or remotely via `aigit upstream at <change> --stdin --json -- agent tell …`).
 /// `None`: it could not be started.
 fn tell(repo: &Repo, target: &Target, key: &str, args: &[&str], paths: &[String]) -> Option<Told> {
+    let (tell_args, input) = if paths.is_empty() {
+        (args.to_vec(), None)
+    } else {
+        let input: String = paths.iter().map(|p| format!("{p}\n")).collect();
+        // After `--todo`, as it always was written.
+        let at = usize::from(args.first() == Some(&"--todo"));
+        let tell_args = [&args[..at], &["--paths-from", "-"], &args[at..]].concat();
+        (tell_args, Some(input))
+    };
+    let input_bytes = input.as_deref().map(str::as_bytes);
     let Some(change) = &target.via else {
-        let (args, input) = if paths.is_empty() {
-            (args.to_vec(), None)
-        } else {
-            let input: String = paths.iter().map(|p| format!("{p}\n")).collect();
-            // After `--todo`, as it always was written.
-            let at = usize::from(args.first() == Some(&"--todo"));
-            let args = [&args[..at], &["--paths-from", "-"], &args[at..]].concat();
-            (args, Some(input))
-        };
-        let input = input.as_ref().map(String::as_bytes);
-        let out = aigit::tell(&repo.common_dir, &target.dir, key, &args, input)?;
+        let out = aigit::tell(&repo.common_dir, &target.dir, key, &tell_args, input_bytes)?;
         return Some(Told {
             ok: out.status.success(),
             said: serde_json::from_slice(&out.stdout).unwrap_or(Value::Null),
         });
     };
-    let mut full = vec!["upstream", "at", change.as_str(), "--json", "--"];
-    full.extend(["agent", "tell", "--key", key]);
-    for p in paths {
-        full.extend(["--path", p.as_str()]);
+    let mut full = vec!["upstream", "at", change.as_str()];
+    if input_bytes.is_some() {
+        full.push("--stdin");
     }
-    full.extend_from_slice(args);
-    let out = aigit::run(&repo.common_dir, &full, None)?;
+    full.extend(["--json", "--", "agent", "tell", "--key", key]);
+    full.extend_from_slice(&tell_args);
+    let out = aigit::run(&repo.common_dir, &full, input_bytes)?;
     let answer: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
     let ok = out.status.success() && answer["ok"] == true;
     // Ran right away (the directory is on this machine after all): what it said.
@@ -335,14 +334,15 @@ pub fn mark_checking(repo: &Repo, target: &Target) {
 }
 
 /// Status of a previously queued `aigit-upstream` mailbox letter as reported
-/// by `aigit upstream status --json`.
+/// by `aigit upstream mail show <id> --json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MailState {
-    /// No longer in `status.mail` (finished `done`), or explicitly marked `done`.
+    /// Explicitly reported `state == "done"`.
     Done,
-    /// Still `new`, `aborted`, or `failed`, or `aigit upstream status` unavailable.
+    /// Still `new`/`taken`, failed/aborted (even if dismissed), `not_found`, or
+    /// `aigit upstream mail show` unavailable.
     NotDone,
-    /// Remote machine reported the target directory is gone (`dir_gone`).
+    /// Remote machine reported the target directory is gone (`dir_gone`, even if dismissed).
     DirGone,
 }
 
@@ -357,10 +357,15 @@ pub enum ConfirmOutcome {
     DirGone,
 }
 
-/// Query `aigit upstream status --json` to verify whether mailbox letter `mail_id`
-/// finished running (`done`) on the remote machine.
+/// Query `aigit upstream mail show <mail_id> --json` to verify the terminal state
+/// of mailbox letter `mail_id` without confusing dismissed failures with `done`.
 pub fn check_mail(repo: &Repo, mail_id: i64) -> MailState {
-    let Some(out) = aigit::run(&repo.common_dir, &["upstream", "status", "--json"], None) else {
+    let id_text = mail_id.to_string();
+    let Some(out) = aigit::run(
+        &repo.common_dir,
+        &["upstream", "mail", "show", &id_text, "--json"],
+        None,
+    ) else {
         return MailState::NotDone;
     };
     if !out.status.success() {
@@ -370,16 +375,10 @@ pub fn check_mail(repo: &Repo, mail_id: i64) -> MailState {
     if said["ok"] != true {
         return MailState::NotDone;
     }
-    let Some(mails) = said["mail"].as_array() else {
-        return MailState::NotDone;
-    };
-    match mails.iter().find(|m| m["id"].as_i64() == Some(mail_id)) {
-        Some(m) => match m["state"].as_str() {
-            Some("done") => MailState::Done,
-            Some("dir_gone") => MailState::DirGone,
-            _ => MailState::NotDone,
-        },
-        None => MailState::Done,
+    match said["state"].as_str() {
+        Some("done") => MailState::Done,
+        Some("dir_gone") => MailState::DirGone,
+        _ => MailState::NotDone,
     }
 }
 
@@ -412,9 +411,10 @@ pub fn release_checking(
 /// text: the words stay as they were).
 ///
 /// For remote mailbox targets (`target.via.is_some()`), first verifies via
-/// `aigit upstream status --json` that `prev_mail` actually finished (`done`)
-/// on the remote machine; if it is still `new`, `aborted`, or `failed` (or
-/// unknown), returns `NeedsResend` so the caller resends the full `--todo`.
+/// `aigit upstream mail show <id> --json` that `prev_mail` actually finished
+/// (`done`) on the remote machine; if it is still `new`, `taken`, `aborted`,
+/// `failed` (even if dismissed), or unknown, returns `NeedsResend` so the
+/// caller resends the full `--todo`.
 pub fn confirm_tell(
     repo: &Repo,
     target: &Target,

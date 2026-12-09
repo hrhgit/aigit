@@ -2,7 +2,7 @@
 
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Global, Result};
-use aigit_upstream::{at, daemon, dismiss, install, land, reset, serve, status};
+use aigit_upstream::{at, daemon, dismiss, install, land, mail, mail_cmd, reset, serve, status};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::Read;
@@ -49,9 +49,17 @@ enum Cmd {
     At {
         /// 改动号（可以只写前几位）
         change: String,
+        /// 把标准输入原样透传给目标目录里运行的 aigit 命令（如 agent tell --paths-from -）
+        #[arg(long)]
+        stdin: bool,
         /// aigit 命令的参数
         #[arg(last = true, required = true)]
         args: Vec<String>,
+    },
+    /// 在服务器上：查信箱里的信（回执终态与列表）
+    Mail {
+        #[command(subcommand)]
+        cmd: MailCmd,
     },
     /// 服务器那一端：经 ssh 叫起，按行收发 JSON
     Serve {
@@ -67,6 +75,33 @@ enum Cmd {
     /// 内部命令：本机服务的主循环
     #[command(name = "_daemon", hide = true)]
     Daemon,
+}
+
+#[derive(Subcommand)]
+enum MailCmd {
+    /// 按信件号查看一封信的完整状态（含 state、dismissed 与结果说明）
+    Show {
+        /// 信件号
+        id: i64,
+    },
+    /// 列出信箱里的信（默认只列未完成且未清除的，--all 含已完成与已清除）
+    Ls {
+        /// 包括已完成（done）和已清除警报（dismissed）的信
+        #[arg(long)]
+        all: bool,
+        /// 只看指定状态（new / taken / done / failed / aborted / dir_gone）
+        #[arg(long)]
+        state: Option<String>,
+        /// 按目标机器号前缀过滤
+        #[arg(long)]
+        machine: Option<String>,
+        /// 按改动号前缀过滤
+        #[arg(long)]
+        change: Option<String>,
+        /// 最多列出多少条
+        #[arg(long)]
+        limit: Option<usize>,
+    },
 }
 
 fn main() {
@@ -150,8 +185,28 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             let v = reset::reset(&git)?;
             g.say(&v, reset::render(&v));
         }
-        Some(Cmd::At { change, args }) => {
-            let v = at::at(&git, change, args)?;
+        Some(Cmd::At {
+            change,
+            stdin,
+            args,
+        }) => {
+            let input = if *stdin { Some(read_at_stdin()?) } else { None };
+            let v = at::at_stdin(&git, change, args, input.as_deref())?;
+            if v["ok"] != true {
+                if g.json {
+                    aigit_plugin_kit::out::line(&v);
+                } else {
+                    eprintln!(
+                        "aigit-upstream：{}",
+                        v["message"].as_str().unwrap_or("命令执行失败")
+                    );
+                }
+                let code = v["code"]
+                    .as_i64()
+                    .filter(|c| *c > 0 && *c <= 255)
+                    .unwrap_or(1) as i32;
+                return Ok(code);
+            }
             let text = match v["mail"].as_i64() {
                 Some(id) => format!(
                     "放进了机器 {} 的信箱（第 {id} 封）",
@@ -161,6 +216,29 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             };
             g.say(&v, text);
         }
+        Some(Cmd::Mail { cmd }) => match cmd {
+            MailCmd::Show { id } => {
+                let v = mail_cmd::show(&git, *id)?;
+                g.say(&v, mail_cmd::render_show(&v));
+            }
+            MailCmd::Ls {
+                all,
+                state,
+                machine,
+                change,
+                limit,
+            } => {
+                let filter = mail::MailFilter {
+                    all: *all,
+                    state: state.clone(),
+                    machine: machine.clone(),
+                    change: change.clone(),
+                    limit: *limit,
+                };
+                let v = mail_cmd::ls(&git, &filter)?;
+                g.say(&v, mail_cmd::render_ls(&v));
+            }
+        },
         Some(Cmd::PreLand) => {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
@@ -186,4 +264,18 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         Some(Cmd::Serve { .. }) => unreachable!("handled above"),
     }
     Ok(0)
+}
+
+fn read_at_stdin() -> Result<String> {
+    let mut buf = Vec::new();
+    let limit = (at::MAX_STDIN_BYTES + 1) as u64;
+    std::io::stdin().take(limit).read_to_end(&mut buf)?;
+    if buf.len() > at::MAX_STDIN_BYTES {
+        return aigit_upstream::err(
+            "usage",
+            format!("标准输入超过上限（{} 字节）", at::MAX_STDIN_BYTES),
+        );
+    }
+    String::from_utf8(buf)
+        .map_err(|_| aigit_upstream::Error::new("usage", "标准输入不是合法的 UTF-8 文本"))
 }

@@ -130,8 +130,8 @@ fn remote_machine_dir_is_held_as_dir_remote() {
 }
 
 /// With `aigit-upstream` installed, the words for a directory on another
-/// machine go through its mailbox (`aigit upstream at <change> -- agent tell
-/// …`), the files as `--path`; so do `--checking`, the confirmation and
+/// machine go through its mailbox (`aigit upstream at <change> --stdin -- agent tell
+/// --paths-from - …`); so do `--checking`, the confirmation and
 /// `--clear` after (`docs/plus/upstream/README.md`, the mailbox).
 #[test]
 fn remote_machine_dir_is_told_through_the_mailbox() {
@@ -139,7 +139,7 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
     lab.install_mock_agent();
     let log = lab.root.join("upstream.log");
     let script = format!(
-        "#!/bin/sh\nprintf '%s' \"$*\" | tr '\\n' '~' >> '{0}'\necho >> '{0}'\necho '{{\"ok\":true,\"ran\":false,\"mail\":1,\"machine\":\"other-machine\"}}'\n",
+        "#!/bin/sh\nin=$(cat)\nprintf '%s|stdin=%s' \"$*\" \"$(printf '%s' \"$in\" | tr '\\n' ',')\" | tr '\\n' '~' >> '{0}'\necho >> '{0}'\necho '{{\"ok\":true,\"ran\":false,\"mail\":1,\"machine\":\"other-machine\"}}'\n",
         log.display()
     );
     // One line per call, the newlines of the words written as `~`.
@@ -158,15 +158,19 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
     assert!(st["held"].as_array().unwrap().is_empty(), "{st}");
     assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
     let said = std::fs::read_to_string(&log).unwrap();
+    let head_stdin = format!("at {FAR_CHANGE} --stdin --json -- agent tell --key aigit-test");
     let head = format!("at {FAR_CHANGE} --json -- agent tell --key aigit-test");
     let first = said.lines().next().unwrap_or("");
     assert!(
         first.starts_with(&format!(
-            "{head} --path a/file.txt --todo --text aigit-test："
+            "{head_stdin} --todo --paths-from - --text aigit-test："
         )),
         "{said}"
     );
-    assert!(first.ends_with(&format!("--main {broken}")), "{said}");
+    assert!(
+        first.ends_with(&format!("--main {broken}|stdin=a/file.txt,")),
+        "{said}"
+    );
 
     // Fixed here: main moves on, the remote directory is told it is being
     // checked, then the words are taken back, both through the mailbox.
@@ -177,25 +181,36 @@ fn remote_machine_dir_is_told_through_the_mailbox() {
     let rest: Vec<&str> = said.lines().skip(1).collect();
     assert_eq!(
         rest,
-        [format!("{head} --checking"), format!("{head} --clear")],
+        [
+            format!("{head} --checking|stdin="),
+            format!("{head} --clear|stdin=")
+        ],
         "{said}"
     );
     assert!(lab.agent_log().trim().is_empty(), "{}", lab.agent_log());
 }
 
 /// Install a stateful mock `aigit-upstream` that assigns incrementing mail IDs
-/// on `at`, logs every `at` invocation, and serves `status --json` from `status_file`.
+/// on `at`, logs every `at` invocation, and serves `mail show <id> --json` from
+/// per-id files (`<mail_dir>/<id>.json`).
 fn install_stateful_upstream(
     lab: &Lab,
     log: &std::path::Path,
     seq_file: &std::path::Path,
-    status_file: &std::path::Path,
+    mail_dir: &std::path::Path,
 ) {
+    std::fs::create_dir_all(mail_dir).unwrap();
     let script = format!(
         "#!/bin/sh\n\
-         if [ \"$1\" = status ]; then\n\
-           cat '{status}'\n\
-           exit 0\n\
+         if [ \"$1\" = mail ] && [ \"$2\" = show ]; then\n\
+           id=\"$3\"\n\
+           f='{mdir}/'\"$id\"'.json'\n\
+           if [ -f \"$f\" ]; then\n\
+             cat \"$f\"\n\
+             exit 0\n\
+           fi\n\
+           printf '{{\"ok\":false,\"error\":\"not_found\",\"message\":\"missing %s\"}}\\n' \"$id\"\n\
+           exit 1\n\
          fi\n\
          n=$(cat '{seq}' 2>/dev/null || echo 0)\n\
          n=$((n + 1))\n\
@@ -203,7 +218,7 @@ fn install_stateful_upstream(
          printf '%d|%s' \"$n\" \"$*\" | tr '\\n' '~' >> '{log}'\n\
          echo >> '{log}'\n\
          printf '{{\"ok\":true,\"ran\":false,\"mail\":%d,\"machine\":\"other-machine\"}}\\n' \"$n\"\n",
-        status = status_file.display(),
+        mdir = mail_dir.display(),
         seq = seq_file.display(),
         log = log.display(),
     );
@@ -216,19 +231,21 @@ fn install_stateful_upstream(
         .unwrap();
 }
 
-/// Followups #95: if a remote `--todo` mailbox letter was `aborted` (or stayed
-/// `new`/`failed`) on the other machine, the next failing round MUST resend the
-/// full `--todo --text ... --main <sha>` rather than only sending `--main`.
-/// Once `aigit upstream status --json` shows the letter finished (`done`), the
-/// following failing round switches back to lightweight `--main` confirmation.
+/// Followups #95 / #105: query `aigit upstream mail show <id> --json` so
+/// dismissed `failed`/`aborted` letters are NOT mistaken for `done` and still
+/// trigger a full `--todo` resend; once `mail show` explicitly reports `done`,
+/// switch back to lightweight `--main` confirmation; `dir_gone` (even if
+/// dismissed) moves the block to `held` (`dir_gone`).
 #[test]
 fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
     let lab = Lab::new("find-dir-aborted-resend");
     let log = lab.root.join("upstream.log");
     let seq = lab.root.join("upstream.seq");
-    let status = lab.root.join("upstream-status.json");
-    std::fs::write(&status, r#"{"ok":true,"mail":[]}"#).unwrap();
-    install_stateful_upstream(&lab, &log, &seq, &status);
+    let mail_dir = lab.root.join("upstream-mail");
+    install_stateful_upstream(&lab, &log, &seq, &mail_dir);
+    let set_mail = |id: i64, json: &str| {
+        std::fs::write(mail_dir.join(format!("{id}.json")), json).unwrap();
+    };
 
     land_from_afar(&lab);
     let m1 = lab.main();
@@ -241,17 +258,17 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
     assert_eq!(lines1.len(), 1, "{lines1:?}");
     assert!(lines1[0].starts_with("1|at "), "{lines1:?}");
     assert!(
-        lines1[0].contains("--todo --text aigit-test："),
+        lines1[0].contains("--todo --paths-from - --text aigit-test："),
         "{lines1:?}"
     );
     assert!(lines1[0].ends_with(&format!("--main {m1}")), "{lines1:?}");
 
-    // Mail #1 was picked up by the remote machine and `aborted` before finishing!
-    std::fs::write(
-        &status,
-        r#"{"ok":true,"mail":[{"id":1,"state":"aborted","result":"interrupted"}]}"#,
-    )
-    .unwrap();
+    // Mail #1 was `aborted` AND dismissed by an operator -> MUST NOT be mistaken
+    // for `done` (would have been hidden from `status --json`), MUST resend full `--todo`!
+    set_mail(
+        1,
+        r#"{"ok":true,"id":1,"state":"aborted","dismissed":1700000100,"result":"interrupted"}"#,
+    );
     let w2 = lab.connect("w2");
     let m2 = lab.land_file(&w2, "b/file.txt", "unrelated-1\n");
     assert_eq!(lab.test_run(false)["passed"], false);
@@ -260,18 +277,20 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         .lines()
         .map(str::to_string)
         .collect();
-    // Call 2 is `--checking`; Call 3 MUST be a full `--todo --text` resend, NOT bare `--main`!
     assert_eq!(lines2.len(), 3, "{lines2:?}");
     assert!(lines2[1].contains("--checking"), "{lines2:?}");
     assert!(
         lines2[2].starts_with("3|at ")
-            && lines2[2].contains("--todo --text aigit-test：")
+            && lines2[2].contains("--todo --paths-from - --text aigit-test：")
             && lines2[2].ends_with(&format!("--main {m2}")),
-        "aborted mail must trigger full --todo resend: {lines2:?}"
+        "dismissed aborted mail must trigger full --todo resend: {lines2:?}"
     );
 
     // Mail #3 is still `new` (not finished yet) -> next failing round also resends full `--todo`.
-    std::fs::write(&status, r#"{"ok":true,"mail":[{"id":3,"state":"new"}]}"#).unwrap();
+    set_mail(
+        3,
+        r#"{"ok":true,"id":3,"state":"new","dismissed":null,"result":""}"#,
+    );
     let m3 = lab.land_file(&w2, "b/file.txt", "unrelated-2\n");
     assert_eq!(lab.test_run(false)["passed"], false);
     let lines3: Vec<String> = std::fs::read_to_string(&log)
@@ -282,13 +301,16 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
     assert_eq!(lines3.len(), 5, "{lines3:?}");
     assert!(
         lines3[4].starts_with("5|at ")
-            && lines3[4].contains("--todo --text aigit-test：")
+            && lines3[4].contains("--todo --paths-from - --text aigit-test：")
             && lines3[4].ends_with(&format!("--main {m3}")),
         "unfinished `new` mail must trigger full --todo resend: {lines3:?}"
     );
 
-    // Now mail #5 finished `done` (absent from `undone` list) -> next round sends bare `--main`!
-    std::fs::write(&status, r#"{"ok":true,"mail":[]}"#).unwrap();
+    // Now mail #5 explicitly reports `state: "done"` -> next round sends bare `--main`!
+    set_mail(
+        5,
+        r#"{"ok":true,"id":5,"state":"done","dismissed":null,"result":"ok"}"#,
+    );
     let m4 = lab.land_file(&w2, "b/file.txt", "unrelated-3\n");
     assert_eq!(lab.test_run(false)["passed"], false);
     let lines4: Vec<String> = std::fs::read_to_string(&log)
@@ -305,13 +327,12 @@ fn remote_aborted_mail_resends_full_todo_until_confirmed_done() {
         "confirmed done mail should use lightweight --main confirmation: {lines4:?}"
     );
 
-    // If mail #7 (`--main`) itself reports `dir_gone`, move block to `held` (`dir_gone`)
+    // If mail #7 reports `dir_gone` (even if dismissed!), move block to `held` (`dir_gone`)
     // and stop sending further mailbox letters on subsequent failing rounds!
-    std::fs::write(
-        &status,
-        r#"{"ok":true,"mail":[{"id":7,"state":"dir_gone","result":"missing"}]}"#,
-    )
-    .unwrap();
+    set_mail(
+        7,
+        r#"{"ok":true,"id":7,"state":"dir_gone","dismissed":1700000200,"result":"missing"}"#,
+    );
     lab.land_file(&w2, "b/file.txt", "unrelated-4\n");
     assert_eq!(lab.test_run(false)["passed"], false);
     let st = lab.test_status();

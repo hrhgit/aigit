@@ -20,6 +20,7 @@ pub mod link;
 pub mod local;
 pub mod machine;
 pub mod mail;
+pub mod mail_cmd;
 pub mod mainline;
 pub mod pipe;
 pub mod platform;

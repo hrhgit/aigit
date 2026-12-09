@@ -180,12 +180,13 @@ fn check_mail_dir(run: &crate::run::Runner, mail: &Mail) -> MailDir {
     MailDir::Ready
 }
 
-/// 在已核对存在的目录里跑那条 aigit 命令。
+/// 在已核对存在的目录里跑那条 aigit 命令（有标准输入时原样透传）。
 fn exec_mail(m: &Machine, mail: &Mail) -> (&'static str, String) {
     let runner = m.run.at(std::path::Path::new(&mail.path));
     let mut args = vec!["-C", mail.path.as_str()];
     args.extend(mail.args.iter().map(String::as_str));
-    match runner.aigit_out(&args, None) {
+    let stdin = mail.stdin.as_deref().map(str::as_bytes);
+    match runner.aigit_out(&args, stdin) {
         Ok(out) if out.code == 0 => ("done", out.text()),
         Ok(out) => (
             "failed",

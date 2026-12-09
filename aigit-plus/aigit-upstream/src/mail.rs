@@ -20,17 +20,31 @@ pub struct Mail {
     pub change: String,
     pub path: String,
     pub args: Vec<String>,
+    /// 可选标准输入文本（透传给目标目录里的 aigit 命令，如 `agent tell --paths-from -`）。
+    pub stdin: Option<String>,
     pub state: String,
     pub result: String,
     pub created: i64,
+    pub updated: i64,
     pub dismissed: i64,
+}
+
+/// 列出信箱时的筛选条件（`aigit upstream mail ls`）。
+#[derive(Debug, Default, Clone)]
+pub struct MailFilter {
+    pub all: bool,
+    pub state: Option<String>,
+    pub machine: Option<String>,
+    pub change: Option<String>,
+    pub limit: Option<usize>,
 }
 
 impl Mail {
     pub fn to_json(&self) -> Value {
         json!({
             "id": self.id, "machine": self.machine, "change": self.change, "dir": self.path,
-            "args": self.args, "state": self.state, "result": self.result, "created": self.created,
+            "args": self.args, "stdin": self.stdin, "state": self.state, "result": self.result,
+            "created": self.created, "updated": self.updated,
             "dismissed": (self.dismissed != 0).then_some(self.dismissed),
         })
     }
@@ -46,9 +60,11 @@ impl Mail {
                 .iter()
                 .filter_map(|a| a.as_str().map(String::from))
                 .collect(),
+            stdin: v["stdin"].as_str().map(String::from),
             state: v["state"].as_str().unwrap_or("new").to_string(),
             result: v["result"].as_str().unwrap_or("").to_string(),
             created: v["created"].as_i64().unwrap_or(0),
+            updated: v["updated"].as_i64().unwrap_or(0),
             dismissed: v["dismissed"].as_i64().unwrap_or(0),
         })
     }
@@ -79,13 +95,13 @@ const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mail(
     id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
-    path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
+    path TEXT NOT NULL, args TEXT NOT NULL, stdin TEXT, state TEXT NOT NULL DEFAULT 'new',
     result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
     dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS mail_done_old ON mail(updated) WHERE state = 'done';";
 
-/// 过渡兼容：旧版 `mail.db` 缺 `dismissed`/`claim` 列、旧 `mail_pending` 索引或 `meta.box_id` 时
-/// 在线补齐（集中在一处）；确认不再兼容 2026-12-08 之前创建的旧版 `mail.db` 后可删除加列和删旧索引分支。
+/// 过渡兼容：旧版 `mail.db` 缺 `dismissed`/`claim`/`stdin` 列、旧 `mail_pending` 索引或 `meta.box_id` 时
+/// 在线补齐（集中在一处）；确认不再兼容 2026-12-09 之前创建的旧版 `mail.db` 后可删除加列和删旧索引分支。
 /// 依赖新增列的部分索引放在加列之后建，避免旧库打开时先报 `no such column`。
 fn migrate(db: &Connection) -> Result<()> {
     let mut stmt = db.prepare("PRAGMA table_info(mail)")?;
@@ -95,12 +111,13 @@ fn migrate(db: &Connection) -> Result<()> {
     drop(stmt);
     let need_dismissed = !cols.iter().any(|c| c == "dismissed");
     let need_claim = !cols.iter().any(|c| c == "claim");
+    let need_stdin = !cols.iter().any(|c| c == "stdin");
     let has_box: Option<String> = db
         .query_row("SELECT value FROM meta WHERE key=?1", [BOX_ID_KEY], |r| {
             r.get(0)
         })
         .optional()?;
-    if need_dismissed || need_claim || has_box.is_none() {
+    if need_dismissed || need_claim || need_stdin || has_box.is_none() {
         let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
         if need_dismissed {
             tx.execute(
@@ -113,6 +130,9 @@ fn migrate(db: &Connection) -> Result<()> {
                 "ALTER TABLE mail ADD COLUMN claim TEXT NOT NULL DEFAULT ''",
                 [],
             )?;
+        }
+        if need_stdin {
+            tx.execute("ALTER TABLE mail ADD COLUMN stdin TEXT", [])?;
         }
         tx.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, lower(hex(randomblob(16))))",
@@ -137,6 +157,14 @@ impl MailBox {
         let db = open_db(&data_dir.join("upstream").join("mail.db"), SCHEMA)?;
         migrate(&db)?;
         Ok(Self { db })
+    }
+
+    /// 仅当 `mail.db` 已存在时打开（只读查询不凭空建文件）。
+    pub fn open_existing(data_dir: &Path) -> Result<Option<Self>> {
+        if !data_dir.join("upstream").join("mail.db").is_file() {
+            return Ok(None);
+        }
+        Self::open(data_dir).map(Some)
     }
 
     /// 这个信箱的持久随机标识（重建 `mail.db` 后会换一个，客户端按 `(box_id, id)` 防重）。
@@ -179,20 +207,72 @@ impl MailBox {
     }
 
     pub fn put(&self, machine: &str, change: &str, path: &str, args: &[String]) -> Result<i64> {
+        self.put_with_stdin(machine, change, path, args, None)
+    }
+
+    pub fn put_with_stdin(
+        &self,
+        machine: &str,
+        change: &str,
+        path: &str,
+        args: &[String],
+        stdin: Option<&str>,
+    ) -> Result<i64> {
         let now = aigit_plugin_kit::now();
         self.db.execute(
-            "INSERT INTO mail(machine, change, path, args, created, updated) VALUES(?1, ?2, ?3, ?4, ?5, ?5)",
-            params![machine, change, path, json!(args).to_string(), now],
+            "INSERT INTO mail(machine, change, path, args, stdin, created, updated) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            params![machine, change, path, json!(args).to_string(), stdin, now],
         )?;
         Ok(self.db.last_insert_rowid())
     }
 
     fn select(&self, filter: &str, params: impl rusqlite::Params) -> Result<Vec<Mail>> {
         let sql = format!(
-            "SELECT id, machine, change, path, args, state, result, created, dismissed FROM mail {filter} ORDER BY id"
+            "SELECT id, machine, change, path, args, stdin, state, result, created, updated, dismissed FROM mail {filter} ORDER BY id"
         );
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map(params, read_mail)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 按信件号查完整记录（不论状态是否 `done` 或是否被 `dismiss`）。
+    pub fn show(&self, id: i64) -> Result<Option<Mail>> {
+        let sql = "SELECT id, machine, change, path, args, stdin, state, result, created, updated, dismissed FROM mail WHERE id=?1";
+        Ok(self.db.query_row(sql, [id], read_mail).optional()?)
+    }
+
+    /// 按筛选条件列出信件（默认未完成且未清除；`--all` 含 `done` 与 `dismissed`；指定 `--state` 时按精确状态查）。
+    pub fn list(&self, f: &MailFilter) -> Result<Vec<Mail>> {
+        let mut conds: Vec<String> = vec![];
+        let mut vals: Vec<rusqlite::types::Value> = vec![];
+        if let Some(st) = &f.state {
+            vals.push(st.clone().into());
+            conds.push(format!("state = ?{}", vals.len()));
+        } else if !f.all {
+            conds.push("state != 'done' AND dismissed = 0".into());
+        }
+        if let Some(m) = &f.machine {
+            vals.push(format!("{m}%").into());
+            conds.push(format!("machine LIKE ?{}", vals.len()));
+        }
+        if let Some(c) = &f.change {
+            vals.push(format!("{c}%").into());
+            conds.push(format!("change LIKE ?{}", vals.len()));
+        }
+        let where_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        let limit_sql = match f.limit {
+            Some(n) => format!(" LIMIT {n}"),
+            None => String::new(),
+        };
+        let sql = format!(
+            "SELECT id, machine, change, path, args, stdin, state, result, created, updated, dismissed FROM mail {where_sql} ORDER BY id{limit_sql}"
+        );
+        let mut stmt = self.db.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(vals), read_mail)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
@@ -331,10 +411,12 @@ fn read_mail(r: &rusqlite::Row) -> rusqlite::Result<Mail> {
         change: r.get(2)?,
         path: r.get(3)?,
         args: serde_json::from_str(&args).unwrap_or_default(),
-        state: r.get(5)?,
-        result: r.get(6)?,
-        created: r.get(7)?,
-        dismissed: r.get(8)?,
+        stdin: r.get(5)?,
+        state: r.get(6)?,
+        result: r.get(7)?,
+        created: r.get(8)?,
+        updated: r.get(9)?,
+        dismissed: r.get(10)?,
     })
 }
 
@@ -460,6 +542,12 @@ mod tests {
         let all = mb.all().unwrap();
         assert_eq!(all.len(), 2, "审计记录必须保留");
         assert!(all[0].dismissed > 0);
+        assert!(all[0].stdin.is_none());
+        let id3 = mb
+            .put_with_stdin("m1", "eeeeeeee", "/wt", &["status".into()], Some("a.rs\n"))
+            .unwrap();
+        let m3 = mb.show(id3).unwrap().unwrap();
+        assert_eq!(m3.stdin.as_deref(), Some("a.rs\n"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

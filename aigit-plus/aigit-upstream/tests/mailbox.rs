@@ -377,3 +377,181 @@ fn m15_local_unreported_mail_and_server_stale_mail_surface_in_status() {
         "回报后不应再报 mail:stale:{id}：{srv_after}"
     );
 }
+
+// #37 / followups #105：
+// 1. `aigit upstream mail show <号> --json` 返回精确终态与 `dismissed`（区分“被人 dismiss 的失败信”
+//    和“已经跑完的 done 信”）；`mail ls` 默认列未完成未清除，`--all` / `--state` 可查历史审计；
+// 2. `aigit upstream at` 本机命令失败时退出码非 0 且给出规范 `ok:false/error/message` JSON；
+// 3. `aigit upstream at --stdin` 把标准输入透传给本机与远端目录里运行的 aigit 命令。
+#[test]
+fn mail_show_ls_distinguishes_dismissed_failures_and_at_supports_stdin_and_error_format() {
+    let w = World::new("mail-receipt-stdin");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "a");
+    w.sync(&a);
+    let ca = w.change(&a);
+
+    // 放一个会回显标准输入到日志的小插件 `aigit-echoin`，用来验证本机和远端 stdin 透传。
+    let stdin_log = w.root.join("stdin.log");
+    common::write_exec(
+        &w.root.join("bin/aigit-echoin"),
+        &format!(
+            "#!/bin/sh\nbody=$(cat)\nprintf '%s|%s\\n' \"$*\" \"$(printf '%s' \"$body\" | tr '\\n' ',')\" >> '{}'\necho '{{\"ok\":true}}'\n",
+            stdin_log.display()
+        ),
+    );
+
+    // 1. 远端 `at --stdin`：stdin 经信箱送到 alpha 并在目标目录里原样喂给 aigit 命令。
+    let put_ok = w.aigit_in(
+        &w.server,
+        &[
+            "upstream",
+            "at",
+            &ca,
+            "--stdin",
+            "--json",
+            "--",
+            "echoin",
+            "--paths-from",
+            "-",
+        ],
+        Some("src/a.rs\nsrc/b.rs\n"),
+    );
+    assert_eq!(put_ok.code, 0, "{} {}", put_ok.out, put_ok.err);
+    let id_done = put_ok.json["mail"].as_i64().unwrap();
+
+    // 再放一封会失败的信，执行后 dismiss 掉。
+    let put_fail = at(&w, &ca, &["definitely-not-a-cmd"]);
+    assert_eq!(put_fail.code, 0, "{} {}", put_fail.out, put_fail.err);
+    let id_failed = put_fail.json["mail"].as_i64().unwrap();
+
+    w.sync(&a);
+    let got_stdin = std::fs::read_to_string(&stdin_log).unwrap_or_default();
+    assert!(
+        got_stdin.contains("--paths-from -|src/a.rs,src/b.rs,"),
+        "远端信箱必须原样透传 stdin：{got_stdin}"
+    );
+
+    // dismiss 掉失败的信：它从 `status.mail` 里消失，但 `mail show <id>` 仍能分清它是 dismissed 的 failed！
+    let d = w.aigit(
+        &w.server,
+        &[
+            "upstream",
+            "dismiss",
+            &format!("mail:failed:{id_failed}"),
+            "--json",
+        ],
+    );
+    assert_eq!(d.code, 0, "{} {}", d.out, d.err);
+    let srv_st = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
+    assert_eq!(
+        srv_st["mail"],
+        json!([]),
+        "dismiss 后 status.mail 为空：{srv_st}"
+    );
+
+    let show_done = w.aigit(
+        &w.server,
+        &["upstream", "mail", "show", &id_done.to_string(), "--json"],
+    );
+    assert_eq!(show_done.code, 0, "{} {}", show_done.out, show_done.err);
+    assert_eq!(show_done.json["ok"], true);
+    assert_eq!(show_done.json["id"], id_done);
+    assert_eq!(show_done.json["state"], "done");
+    assert!(show_done.json["dismissed"].is_null());
+    assert_eq!(show_done.json["stdin"], "src/a.rs\nsrc/b.rs\n");
+
+    let show_failed = w.aigit(
+        &w.server,
+        &["upstream", "mail", "show", &id_failed.to_string(), "--json"],
+    );
+    assert_eq!(
+        show_failed.code, 0,
+        "{} {}",
+        show_failed.out, show_failed.err
+    );
+    assert_eq!(show_failed.json["ok"], true);
+    assert_eq!(show_failed.json["id"], id_failed);
+    assert_eq!(show_failed.json["state"], "failed");
+    assert!(
+        show_failed.json["dismissed"]
+            .as_i64()
+            .is_some_and(|t| t > 0),
+        "dismissed 应记时间戳，不能和 done 混淆：{}",
+        show_failed.out
+    );
+    assert!(
+        !show_failed.json["result"].as_str().unwrap_or("").is_empty(),
+        "应带结果说明：{}",
+        show_failed.out
+    );
+
+    let show_missing = w.aigit(&w.server, &["upstream", "mail", "show", "99999", "--json"]);
+    assert_ne!(show_missing.code, 0);
+    assert_eq!(show_missing.json["ok"], false);
+    assert_eq!(show_missing.json["error"], "not_found");
+
+    // `mail ls` 默认只列未完成且未清除（现为空），`--all` 列出全部，`--state failed` 查到被 dismiss 的失败信。
+    let ls_def = w.aigit(&w.server, &["upstream", "mail", "ls", "--json"]);
+    assert_eq!(ls_def.code, 0, "{} {}", ls_def.out, ls_def.err);
+    assert_eq!(ls_def.json["mail"], json!([]));
+    let ls_all = w.aigit(&w.server, &["upstream", "mail", "ls", "--all", "--json"]);
+    assert_eq!(ls_all.code, 0, "{} {}", ls_all.out, ls_all.err);
+    assert_eq!(ls_all.json["mail"].as_array().map(Vec::len), Some(2));
+    let ls_failed = w.aigit(
+        &w.server,
+        &["upstream", "mail", "ls", "--state", "failed", "--json"],
+    );
+    assert_eq!(ls_failed.code, 0, "{} {}", ls_failed.out, ls_failed.err);
+    assert_eq!(ls_failed.json["mail"].as_array().map(Vec::len), Some(1));
+    assert_eq!(ls_failed.json["mail"][0]["id"], id_failed);
+
+    // 2. 本机 `at`：stdin 透传成功；本机子命令失败时退出码非 0 且按规范给 `error`/`message`。
+    let local_ok = w.aigit_in(
+        &a.repo,
+        &[
+            "upstream", "at", &ca, "--stdin", "--json", "--", "echoin", "--local",
+        ],
+        Some("x.txt\ny.txt\n"),
+    );
+    assert_eq!(local_ok.code, 0, "{} {}", local_ok.out, local_ok.err);
+    assert_eq!(local_ok.json["ok"], true);
+    assert_eq!(local_ok.json["ran"], true);
+    let got_stdin2 = std::fs::read_to_string(&stdin_log).unwrap_or_default();
+    assert!(
+        got_stdin2.contains("--local|x.txt,y.txt,"),
+        "本机 at --stdin 必须透传标准输入：{got_stdin2}"
+    );
+
+    let local_fail = w.aigit(
+        &a.repo,
+        &[
+            "upstream",
+            "at",
+            &ca,
+            "--json",
+            "--",
+            "definitely-not-a-cmd",
+        ],
+    );
+    assert_ne!(
+        local_fail.code, 0,
+        "本机命令失败时 `at` 退出码必须非 0：{}",
+        local_fail.out
+    );
+    assert_eq!(local_fail.json["ok"], false, "{}", local_fail.out);
+    assert!(
+        local_fail.json["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "本机失败 JSON 必须有 error 字段：{}",
+        local_fail.out
+    );
+    assert!(
+        local_fail.json["message"]
+            .as_str()
+            .is_some_and(|m| !m.is_empty()),
+        "本机失败 JSON 必须有 message 字段：{}",
+        local_fail.out
+    );
+}
