@@ -6,9 +6,8 @@ use crate::hosts::{self, HostInspection};
 use crate::notices;
 use crate::on_event;
 use crate::plan_steps::{
-    add_host_install_steps, append_remaining_placeholders, append_stale_steps, make_config_step,
-    make_dir_hook_step, make_exclude_step, make_init_step, make_plugin_install_step,
-    upstream_prereq_blocker,
+    add_host_install_steps, append_stale_steps, make_config_step, make_dir_hook_step,
+    make_exclude_step, make_init_step, make_plugin_install_step,
 };
 use crate::plugins;
 use crate::repo::{self, RepoContext};
@@ -111,19 +110,15 @@ fn build_setup_plan(
     let center = repo::inspect_center(ctx);
     let init_step = make_init_step(&center, opts.main_branch.as_deref());
 
-    // 过渡：等 connect 任务在 aigit-upstream 里补上无远端校验后简化这里的前置拦截。
+    // client / server 角色先把 `plugin:upstream` 排在 `init` 之前：由 `aigit upstream install` 自己
+    // 校验远端、连通性与角色冲突，不满足直接停下，绝不提前建中心或降级成本机模式。
     let upstream_first =
         cfg.plugins.contains(&Plugin::Upstream) && matches!(cfg.role, Role::Client | Role::Server);
 
     if upstream_first {
         let up_insp = plugins::inspect_plugin(ctx, Plugin::Upstream, cfg.role)?;
-        if let Some(blocker) = upstream_prereq_blocker(&up_insp) {
-            steps.push(blocker);
-            append_remaining_placeholders(ctx, cfg, opts, &mut steps, true);
-            return Ok(steps);
-        }
-        steps.push(init_step);
         steps.push(make_plugin_install_step(&up_insp, cfg.role));
+        steps.push(init_step);
         steps.push(make_config_step(cfg));
     } else {
         steps.push(init_step);
@@ -261,10 +256,8 @@ fn run_one_action(
         Action::InstallPlugin(plugin) => {
             let insp = plugins::inspect_plugin(ctx, plugin, cfg.role).map_err(|e| (e, None))?;
             let out = plugins::install_plugin(ctx, plugin, cfg.role, &insp).map_err(|e| {
-                let hint = insp
-                    .hint
-                    .clone()
-                    .or_else(|| hint_for_error(&e.code, Some(plugin), cfg.role));
+                let hint =
+                    hint_for_error(&e.code, Some(plugin), cfg.role).or_else(|| insp.hint.clone());
                 (e, hint)
             })?;
             Ok((out.changed, out.note))

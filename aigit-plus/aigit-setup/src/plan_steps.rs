@@ -5,7 +5,7 @@ use crate::config::{Plugin, ResolvedConfig, Role};
 use crate::exclude;
 use crate::hosts::{self, Host, HostInspection};
 use crate::on_event;
-use crate::plan::{Action, PlannedStep, SetupOpts};
+use crate::plan::{Action, PlannedStep};
 use crate::plugins::{self, PluginInspection};
 use crate::repo::{self, RepoContext};
 use crate::steps::{StepRecord, StepStatus};
@@ -148,68 +148,6 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext) -> Result<PlannedStep> {
     })
 }
 
-pub(crate) fn append_remaining_placeholders(
-    ctx: &RepoContext,
-    cfg: &ResolvedConfig,
-    opts: &SetupOpts,
-    steps: &mut Vec<PlannedStep>,
-    skip_upstream: bool,
-) {
-    for &plugin in &cfg.plugins {
-        if skip_upstream && plugin == Plugin::Upstream {
-            continue;
-        }
-        let name = plugin.as_str();
-        let rec = StepRecord::simple(
-            format!("plugin:{name}"),
-            "plugin_install",
-            name,
-            StepStatus::NotRun,
-            plugins::install_command_label(plugin, cfg.role),
-        );
-        steps.push(PlannedStep {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        });
-    }
-    if cfg.plugins.contains(&Plugin::Agent) {
-        add_host_install_steps(ctx, cfg, opts.global, steps);
-        for s in steps.iter_mut().filter(|s| s.record.kind == "host_install") {
-            s.record.status = StepStatus::NotRun;
-            s.action = None;
-        }
-    }
-}
-
-pub(crate) fn upstream_prereq_blocker(insp: &PluginInspection) -> Option<PlannedStep> {
-    if !insp.on_path {
-        return None;
-    }
-    let problem = insp.problem.as_ref()?;
-    if !problem.contains("aigit-upstream.remote") {
-        return None;
-    }
-    let (code, role) = if problem.contains("服务器仓库不能再接上游") {
-        ("role_conflict", Role::Server)
-    } else {
-        ("no_remote", Role::Client)
-    };
-    let rec = StepRecord::simple(
-        "plugin:upstream",
-        "plugin_install",
-        "upstream",
-        StepStatus::Blocked,
-        plugins::install_command_label(Plugin::Upstream, role),
-    )
-    .with_error(Some(code.into()), Some(problem.clone()), insp.hint.clone());
-    Some(PlannedStep {
-        record: rec,
-        action: Some(Action::InstallPlugin(Plugin::Upstream)),
-        disclose_global: false,
-    })
-}
-
 pub(crate) fn make_init_step(center: &repo::CenterState, main_branch: Option<&str>) -> PlannedStep {
     let command = match main_branch {
         Some(b) => format!("aigit init --main {b}"),
@@ -301,7 +239,7 @@ fn make_stale_uninstall_step(plugin: Plugin) -> PlannedStep {
 pub(crate) fn make_plugin_install_step(insp: &PluginInspection, role: Role) -> PlannedStep {
     let name = insp.plugin.as_str();
     let command = plugins::install_command_label(insp.plugin, role);
-    if insp.registered && insp.on_path && !insp.needs_reinstall && !insp.needs_upstream_reset {
+    if insp.registered && insp.on_path && !insp.needs_reinstall {
         let rec = StepRecord::simple(
             format!("plugin:{name}"),
             "plugin_install",
@@ -316,21 +254,8 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection, role: Role) -> P
             disclose_global: false,
         };
     }
-    let blocked = !insp.on_path
-        || insp
-            .problem
-            .as_deref()
-            .is_some_and(|p| p.contains("aigit-upstream.remote"));
-    let err_code = if !insp.on_path {
-        Some("plugin_not_found".into())
-    } else if blocked {
-        Some("config".into())
-    } else {
-        None
-    };
-    let note = insp
-        .needs_upstream_reset
-        .then(|| "切换角色前先撤掉旧的 upstream 登记".into());
+    let blocked = !insp.on_path;
+    let err_code = blocked.then(|| "plugin_not_found".into());
     let rec = StepRecord::simple(
         format!("plugin:{name}"),
         "plugin_install",
@@ -343,7 +268,6 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection, role: Role) -> P
         command,
     )
     .with_affects(vec![".git/config".into()])
-    .with_note(note)
     .with_error(
         err_code,
         blocked.then(|| insp.problem.clone()).flatten(),

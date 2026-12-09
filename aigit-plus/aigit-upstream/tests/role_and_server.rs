@@ -24,7 +24,7 @@ fn server_role_guards_land_here_rejects_client_commands_and_renders_server_text(
         "裸服务器不能跑客户端 install：{}",
         bad_inst.out
     );
-    assert_eq!(bad_inst.json["error"], "usage", "{}", bad_inst.out);
+    assert_eq!(bad_inst.json["error"], "no_remote", "{}", bad_inst.out);
 
     // 2. 正常 `install --server` 设 `aigit-upstream.role = server`，文本输出无客户端专属行（L4）。
     let inst = w.aigit(&w.server, &["upstream", "install", "--server", "--json"]);

@@ -312,7 +312,7 @@ fn check_one_host(
 }
 
 fn build_plugin_check(insp: &PluginInspection, ver: &ProgramVersion) -> PluginCheck {
-    let ok = insp.on_path && insp.registered && !insp.needs_reinstall && !insp.needs_upstream_reset;
+    let ok = insp.on_path && insp.registered && !insp.needs_reinstall;
     PluginCheck {
         name: insp.plugin.as_str().into(),
         program: insp.program.into(),

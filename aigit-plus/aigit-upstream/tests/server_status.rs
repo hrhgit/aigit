@@ -61,10 +61,10 @@ fn server_install_registers_only_status_and_keeps_local_landing_working() {
     assert!(!w.server.join("aigit/upstream/server.db").exists());
     assert!(!w.server.join("aigit/upstream/mail.db").exists());
 
-    // 客户端仓库配有 aigit-upstream.remote 时，install --server 必须显式拒绝。
+    // 客户端仓库手工配有 aigit-upstream.remote 时，install --server 拒绝并报 role_conflict。
     let bad = w.aigit(&a.repo, &["upstream", "install", "--server", "--json"]);
     assert_ne!(bad.code, 0, "客户端不应接受 install --server：{}", bad.out);
-    assert_eq!(bad.json["error"], "usage", "{}", bad.out);
+    assert_eq!(bad.json["error"], "role_conflict", "{}", bad.out);
 
     // 服务器 install --server 只登记 aigit.status，不设 aigit.landHere false 也不登记 pre-land / on-event。
     let inst = w.aigit(&w.server, &["upstream", "install", "--server", "--json"]);

@@ -4,7 +4,6 @@ mod common;
 
 use common::Env;
 use serde_json::Value;
-use std::fs;
 
 fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
     json["steps"]
@@ -96,15 +95,23 @@ fn client_role_requires_remote_and_never_degrades_to_local() {
     );
     assert_eq!(step_status(&fail.json, "plugin:agent"), Some("not_run"));
 
-    // 2. 配好远端后重跑，一次通过。
+    // 2. 配好真实可达的服务器远端 `origin`（无需手动写 aigit-upstream.remote），一次通过。
     let bare = env.repo.root.join("srv.git");
-    fs::create_dir_all(&bare).unwrap();
-    env.repo.git(&bare, &["init", "--bare", "-q", "-b", "main"]);
+    env.repo.git(
+        &env.repo.root,
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            env.repo.repo.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    env.repo.aigit(&bare, &["init"]);
     env.repo.git(
         &env.repo.repo,
         &["remote", "add", "origin", bare.to_str().unwrap()],
     );
-    env.repo.config("aigit-upstream.remote", "origin");
 
     let ok = env.setup(&["--role", "client"]);
     assert_eq!(ok.code, 0, "{} {}", ok.out, ok.err);
@@ -113,6 +120,11 @@ fn client_role_requires_remote_and_never_degrades_to_local() {
     assert_eq!(
         env.repo.git(&env.repo.repo, &["config", "aigit.landHere"]),
         "false"
+    );
+    assert_eq!(
+        env.repo
+            .git(&env.repo.repo, &["config", "aigit-upstream.remote"]),
+        "origin"
     );
     assert_eq!(
         env.repo
@@ -130,6 +142,27 @@ fn client_role_requires_remote_and_never_degrades_to_local() {
     assert_eq!(rerun.code, 0, "{} {}", rerun.out, rerun.err);
     assert_eq!(rerun.json["role"], "client");
     assert_eq!(rerun.json["changed"], false);
+    assert_eq!(env.setup(&["--check"]).code, 0);
+
+    // 4. 直接从 client 切到 server 再切回 client（无需先 uninstall）。
+    let to_srv = env.setup(&["--role", "server"]);
+    assert_eq!(to_srv.code, 0, "{} {}", to_srv.out, to_srv.err);
+    assert_eq!(to_srv.json["role"], "server");
+    assert_eq!(
+        env.repo
+            .git(&env.repo.repo, &["config", "aigit-upstream.role"]),
+        "server"
+    );
+    assert_eq!(env.setup(&["--check"]).code, 0);
+
+    let to_cli = env.setup(&["--role", "client"]);
+    assert_eq!(to_cli.code, 0, "{} {}", to_cli.out, to_cli.err);
+    assert_eq!(to_cli.json["role"], "client");
+    assert_eq!(
+        env.repo
+            .git(&env.repo.repo, &["config", "aigit-upstream.role"]),
+        "client"
+    );
     assert_eq!(env.setup(&["--check"]).code, 0);
 }
 
@@ -238,13 +271,17 @@ fn dry_run_does_not_mutate_repository() {
         "dry-run wrote git config"
     );
 
-    // 缺少远端的 client --dry-run 提前标出 blocked 并返回非 0，同样不动仓库。
-    let blocked = env.setup(&["--role", "client", "--dry-run"]);
-    assert_eq!(blocked.code, 1);
-    assert_eq!(blocked.json["ok"], false);
+    // client --dry-run 把 plugin:upstream 排在首位且绝不改仓库（不做联网探测）。
+    let cli_dry = env.setup(&["--role", "client", "--dry-run"]);
+    assert_eq!(cli_dry.code, 0, "{} {}", cli_dry.out, cli_dry.err);
+    assert_eq!(cli_dry.json["ok"], true);
     assert_eq!(
-        step_status(&blocked.json, "plugin:upstream"),
-        Some("blocked")
+        cli_dry.json["steps"][0]["id"].as_str(),
+        Some("plugin:upstream")
+    );
+    assert_eq!(
+        step_status(&cli_dry.json, "plugin:upstream"),
+        Some("planned")
     );
     assert!(!env.repo.data_dir().exists());
 }

@@ -19,7 +19,6 @@ pub struct PluginInspection {
     pub registered: bool,
     pub missing_points: Vec<String>,
     pub needs_reinstall: bool,
-    pub needs_upstream_reset: bool,
     pub problem: Option<String>,
     pub hint: Option<String>,
     /// 最近一次 `aigit <插件> status --json` 的原始返回（供后续提示复用，避免重复调用）。
@@ -74,7 +73,6 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<P
         registered: false,
         missing_points: Vec::new(),
         needs_reinstall: false,
-        needs_upstream_reset: false,
         problem: None,
         hint: None,
         status: None,
@@ -84,17 +82,6 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<P
         insp.hint = Some("确认已完整安装 aigit-plus 并且其 bin 目录在 PATH 里".into());
     }
     let Some(git) = &ctx.git else {
-        // 过渡：等 connect 任务在 aigit-upstream 里补上无远端校验后删掉这里的代检。
-        if plugin == Plugin::Upstream && role == Role::Client && insp.problem.is_none() {
-            insp.problem = Some(
-                "当前目录还不是 git 仓库，也未配置上游远端（aigit-upstream.remote），不能按 client 角色安装"
-                    .into(),
-            );
-            insp.hint = Some(
-                "请先 git clone <服务器地址>（或 git init 后配置远端与 aigit-upstream.remote），再运行 aigit setup --role client"
-                    .into(),
-            );
-        }
         return Ok(insp);
     };
 
@@ -103,7 +90,19 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<P
     if on_path && !insp.needs_reinstall {
         match query_status(ctx.aigit_cwd(), plugin) {
             StatusQuery::Ok(val) => {
-                insp.registered = val["installed"] == true;
+                let role_ok = match val["role"].as_str() {
+                    Some(r) => r == role.as_str(),
+                    None => true,
+                };
+                insp.registered = val["installed"] == true && role_ok;
+                if val["installed"] == true && !role_ok && insp.problem.is_none() {
+                    let cur = val["role"].as_str().unwrap_or("");
+                    insp.problem = Some(format!("当前角色为 {cur}，目标角色为 {}", role.as_str()));
+                    insp.hint = Some(format!(
+                        "运行 aigit setup --role {} 直接切换角色",
+                        role.as_str()
+                    ));
+                }
                 insp.status = Some(val);
             }
             StatusQuery::NotInitialized => {
@@ -119,90 +118,11 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<P
         }
     }
 
-    // 过渡：aigit-upstream 的无远端校验和角色原地切换留给 connect 任务改，落地后删掉这里的代检。
-    if plugin == Plugin::Upstream {
-        inspect_upstream_compat(git, role, &mut insp)?;
-    }
-
     if !insp.registered && insp.problem.is_none() {
         insp.problem = Some("尚未安装".into());
         insp.hint = Some("运行 aigit setup 自动补齐".into());
     }
     Ok(insp)
-}
-
-/// 过渡：等 connect 任务在 `aigit-upstream` 里补上无远端拒绝与角色原地切换后删除本函数。
-fn inspect_upstream_compat(git: &Git, role: Role, insp: &mut PluginInspection) -> Result<()> {
-    let remote = git
-        .config("aigit-upstream.remote")?
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let current_role = insp
-        .status
-        .as_ref()
-        .and_then(|v| v["role"].as_str())
-        .filter(|r| matches!(*r, "client" | "server"))
-        .map(str::to_string)
-        .or_else(|| {
-            git.config("aigit-upstream.role")
-                .ok()
-                .flatten()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty())
-        });
-
-    match role {
-        Role::Client => {
-            if let Some(rname) = remote.as_deref() {
-                let url_key = format!("remote.{rname}.url");
-                if git
-                    .config(&url_key)?
-                    .filter(|s| !s.trim().is_empty())
-                    .is_none()
-                {
-                    insp.problem = Some(format!(
-                        "aigit-upstream.remote 指着远端 {rname}，但 git 里还没有这个远端（缺少 {url_key}）"
-                    ));
-                    insp.hint = Some(format!(
-                        "先运行 git remote add {rname} <服务器地址>，再重跑 aigit setup --role client"
-                    ));
-                }
-            } else {
-                insp.problem =
-                    Some("未配置上游远端（aigit-upstream.remote），不能按 client 角色安装".into());
-                insp.hint = Some(
-                    "先运行 git remote add origin <服务器地址> 和 git config aigit-upstream.remote origin，再重跑 aigit setup --role client"
-                        .into(),
-                );
-            }
-            if current_role.as_deref() == Some("server") {
-                insp.needs_upstream_reset = true;
-            }
-        }
-        Role::Server => {
-            if let Some(rname) = remote.as_deref() {
-                insp.problem = Some(format!(
-                    "仓库已配置 aigit-upstream.remote={rname}，服务器仓库不能再接上游"
-                ));
-                insp.hint = Some(
-                    "如果是客户端请改用 aigit setup --role client；如确为服务器请先清除 aigit-upstream.remote"
-                        .into(),
-                );
-            }
-            if remote.is_none() && current_role.as_deref() == Some("client") {
-                insp.needs_upstream_reset = true;
-            }
-        }
-        Role::Local => {
-            insp.problem = Some("local 角色不安装 upstream 插件".into());
-            insp.hint = Some("改用 --role client 或 --role server".into());
-        }
-    }
-
-    let role_matches = current_role.as_deref() == Some(role.as_str());
-    insp.registered =
-        insp.registered && role_matches && !insp.needs_upstream_reset && insp.problem.is_none();
-    Ok(())
 }
 
 /// 检查 `aigit.<name>.program` 是否指向已失效路径；若失效且 PATH 上已有新程序，标记需要重装修复。
@@ -248,13 +168,6 @@ pub fn is_installed_any(ctx: &RepoContext, plugin: Plugin) -> Result<bool> {
                     if val["installed"] == true {
                         return Ok(true);
                     }
-                    // 过渡：等 connect 落地后删掉；upstream 半装状态也允许卸载清干净。
-                    if plugin == Plugin::Upstream
-                        && matches!(val["role"].as_str(), Some("client" | "server"))
-                    {
-                        return Ok(true);
-                    }
-                    return Ok(false);
                 }
                 StatusQuery::NotInitialized => return Ok(false),
                 StatusQuery::Failed(_) => {}
@@ -295,50 +208,15 @@ pub fn install_plugin(
     if let Some(git) = &ctx.git {
         clear_stale_recorded_program(git, plugin.as_str())?;
     }
-    if plugin == Plugin::Upstream {
-        return install_upstream(ctx, role, insp);
-    }
-    let args = [plugin.as_str(), "install", "--json"];
-    let val = run_aigit_checked(cwd, &args)?;
+    let val = match (plugin, role) {
+        (Plugin::Upstream, Role::Server) => {
+            run_aigit_checked(cwd, &["upstream", "install", "--server", "--json"])?
+        }
+        (Plugin::Upstream, Role::Local) => return err("usage", "local 角色不能安装 upstream 插件"),
+        _ => run_aigit_checked(cwd, &[plugin.as_str(), "install", "--json"])?,
+    };
     Ok(PluginActionOutcome {
         changed: val["changed"] == true,
-        note: None,
-    })
-}
-
-/// 过渡：等 connect 任务在 `aigit-upstream` 里补上无远端拒绝与角色原地切换后删掉这里的代检与先卸再装。
-fn install_upstream(
-    ctx: &RepoContext,
-    role: Role,
-    insp: &PluginInspection,
-) -> Result<PluginActionOutcome> {
-    if role == Role::Client
-        && let Some(problem) = &insp.problem
-        && problem.contains("aigit-upstream.remote")
-    {
-        return err("no_remote", problem.clone());
-    }
-    if role == Role::Server
-        && let Some(problem) = &insp.problem
-        && problem.contains("aigit-upstream.remote")
-    {
-        return err("role_conflict", problem.clone());
-    }
-    let cwd = ctx.aigit_cwd();
-    let mut changed = false;
-    if insp.needs_upstream_reset {
-        let _ = run_aigit_checked(cwd, &["upstream", "uninstall", "--json"])?;
-        changed = true;
-    }
-    let args: &[&str] = match role {
-        Role::Server => &["upstream", "install", "--server", "--json"],
-        Role::Client => &["upstream", "install", "--json"],
-        Role::Local => return err("usage", "local 角色不能安装 upstream 插件"),
-    };
-    let val = run_aigit_checked(cwd, args)?;
-    changed |= val["changed"] == true;
-    Ok(PluginActionOutcome {
-        changed,
         note: None,
     })
 }

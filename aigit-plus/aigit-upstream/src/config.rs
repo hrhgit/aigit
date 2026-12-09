@@ -21,8 +21,8 @@ pub struct Config {
     pub role_raw: Option<String>,
     /// `aigit-upstream.remote`：git 远端的名字。不写就不同步。
     pub remote: Option<String>,
-    /// `aigit-upstream.remoteAuto`：是否是 `install` 自动选并写入的远端。
-    pub remote_auto: bool,
+    /// `aigit-upstream.remoteAuto`：若是 `install` 自动选并写入的远端，记该远端名（兼容旧 `"true"`）。
+    pub remote_auto: Option<String>,
     /// `aigit-upstream.interval`：本机有事后攒几秒一起送，默认 1。
     interval: std::result::Result<Duration, String>,
     /// `aigit-upstream.ssh`：照 `GIT_SSH_COMMAND`，默认 `ssh`。
@@ -53,7 +53,7 @@ impl Config {
         let entries = git.config_regexp(CONFIG_REGEXP)?;
         let mut role_raw = None;
         let mut remote = None;
-        let mut remote_auto = false;
+        let mut remote_auto = None;
         let mut interval_raw = None;
         let mut ssh = None;
         let mut alarm_after_raw = None;
@@ -68,7 +68,7 @@ impl Config {
             match key.as_str() {
                 "aigit-upstream.role" => role_raw = non_empty(&val),
                 "aigit-upstream.remote" => remote = non_empty(&val),
-                "aigit-upstream.remoteauto" => remote_auto = is_truthy(&val),
+                "aigit-upstream.remoteauto" => remote_auto = non_empty(&val),
                 "aigit-upstream.interval" => interval_raw = Some(val),
                 "aigit-upstream.ssh" => ssh = non_empty(&val),
                 "aigit-upstream.alarmafter" => alarm_after_raw = Some(val),
@@ -181,6 +181,24 @@ impl Config {
         Ok(())
     }
 
+    /// 当前 `aigit-upstream.remote` 是否是由 `install` 自动选并写入的。
+    pub fn remote_is_auto(&self) -> bool {
+        let Some(cur) = self.remote.as_deref() else {
+            return false;
+        };
+        let Some(auto) = self.remote_auto.as_deref() else {
+            return false;
+        };
+        auto == cur || auto.eq_ignore_ascii_case("true")
+    }
+
+    /// 构造把 `remote` 暂定为 `name` 的配置副本（供 `install` 写盘前探测连通性）。
+    pub(crate) fn with_remote(&self, name: &str) -> Self {
+        let mut copy = self.clone();
+        copy.remote = Some(name.to_string());
+        copy
+    }
+
     /// 连接参数（`remote` / `remote.<name>.url` / `ssh`）相对上次快照是否变化，决定守护是否重连。
     pub fn connection_changed(&self, other: &Self) -> bool {
         self.remote != other.remote
@@ -197,13 +215,6 @@ pub fn alarm_elapsed(waited_secs: i64, alarm_after: Duration) -> bool {
 fn non_empty(val: &str) -> Option<String> {
     let trimmed = val.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-fn is_truthy(val: &str) -> bool {
-    matches!(
-        val.trim().to_ascii_lowercase().as_str(),
-        "true" | "yes" | "on" | "1"
-    )
 }
 
 fn parse_duration_secs(

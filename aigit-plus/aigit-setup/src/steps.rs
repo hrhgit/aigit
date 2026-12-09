@@ -153,7 +153,18 @@ impl RunReport {
 pub(crate) fn hint_for_error(code: &str, plugin: Option<Plugin>, role: Role) -> Option<String> {
     match code {
         "no_remote" => Some(
-            "先运行 git remote add origin <服务器地址> 和 git config aigit-upstream.remote origin，再重跑 aigit setup --role client"
+            "先运行 git remote add origin <服务器地址>（或用 git config aigit-upstream.remote <远端名> 指定已有远端），再重跑 aigit setup --role client"
+                .into(),
+        ),
+        "role_conflict" => Some(
+            "检查 aigit-upstream.remote 与角色配置（或改用对应的 --role），再重跑 aigit setup"
+                .into(),
+        ),
+        "offline" => Some(
+            "确认上游服务器地址可达且已完成 aigit init，再重跑 aigit setup --role client".into(),
+        ),
+        "lands_here_disabled" => Some(
+            "服务器仓库设置了 aigit.landHere false，请清除服务器上的该配置后再重跑 aigit setup --role client"
                 .into(),
         ),
         "plugin_not_found" => {
