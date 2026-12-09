@@ -5,6 +5,7 @@
 //! read and its change wrote (`footprint.rs`); `--path` keeps only the
 //! directories that read or wrote the given paths.
 
+use super::alarms;
 use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
@@ -14,10 +15,8 @@ use super::run::{Aigit, now};
 use super::state::{self, DirState, ReadResult};
 use super::tell::failure;
 use super::word::CORE;
-use super::words;
 use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::{Value, json};
-use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -60,15 +59,13 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         }
     }
     states.sort_by(|a, b| a.dir.cmp(&b.dir));
-    let config = OnceCell::new();
-    let get_config = || config.get_or_init(|| Config::load_for(&place));
     let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
-    let views = fetch_kernel_views(&place, &states, fast_plugin, &get_config);
+    let views = fetch_kernel_views(&place, &states, fast_plugin);
     let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
     let dirs: Vec<Value> = if fast_plugin {
         states
             .iter()
-            .map(|s| dir_json(s, view_of(s), None, &get_config))
+            .map(|s| dir_json(&place, s, view_of(s), None))
             .collect()
     } else {
         let prints = footprint::of_all(&place, &states);
@@ -76,7 +73,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .iter()
             .zip(&prints)
             .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
-            .map(|(s, f)| dir_json(s, view_of(s), Some(f), &get_config))
+            .map(|(s, f)| dir_json(&place, s, view_of(s), Some(f)))
             .collect()
     };
     let labels = dir_labels(&dirs);
@@ -170,11 +167,10 @@ fn dir_labels(dirs: &[Value]) -> Vec<String> {
 /// In `AIGIT_IN_PLUGIN_STATUS=1` fast mode, only queries the kernel when some
 /// directory with an open change is ended, idle, or has a dormant caught-up
 /// candidate so active worktrees stay O(0) git subprocesses.
-fn fetch_kernel_views<'a>(
+fn fetch_kernel_views(
     place: &Place,
     states: &[DirState],
     fast_plugin: bool,
-    config: &impl Fn() -> &'a Config,
 ) -> Option<DirMap<LandingView>> {
     if states.is_empty() {
         return None;
@@ -192,8 +188,9 @@ fn fetch_kernel_views<'a>(
                 .inbox
                 .words
                 .iter()
-                .any(|w| !w.done() && w.from == CORE && caught_up::is_key(&w.key));
-            has_caught_up && t.saturating_sub(s.session.last_hook) >= config().alarm_after
+                .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
+            has_caught_up
+                && t.saturating_sub(s.session.last_hook) >= Config::load_for(place).alarm_after
         });
         if !needs_check {
             return None;
@@ -205,48 +202,25 @@ fn fetch_kernel_views<'a>(
         .map(|resp| LandingView::from_dirs_status(&resp).0)
 }
 
-fn dir_has_unlanded_work(s: &DirState, view: Option<&LandingView>) -> bool {
-    match view {
-        Some(v) => v.has_unlanded_work(),
-        None => s.repo.change.is_some() && s.repo.version.is_some(),
-    }
-}
-
-fn dir_has_active_landing(view: Option<&LandingView>) -> bool {
-    view.and_then(|v| v.last_entry.as_ref())
-        .is_some_and(|e| e.kind == "land" && e.is_active())
-}
-
-/// Words not done yet, the core's and other plugins', with whose they are
+/// Words not finished yet, the core's and other plugins', with whose they are
 /// (`owner`: `null` nobody's yet, `""` the main agent, else a subagent).
 /// `reason` is `unconfirmed` while words wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
 /// else `waiting`.
-fn held<'a>(
-    s: &DirState,
-    view: Option<&LandingView>,
-    config: &impl Fn() -> &'a Config,
-) -> Vec<Value> {
-    if !s.inbox.words.iter().any(|w| !w.done()) {
+fn held(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) -> Vec<Value> {
+    if !s.inbox.words.iter().any(|w| !w.finished()) {
         return Vec::new();
     }
     let has_caught_up = s
         .inbox
         .words
         .iter()
-        .any(|w| !w.done() && w.from == CORE && caught_up::is_key(&w.key));
-    let t = now();
-    let no_active_work = !dir_has_unlanded_work(s, view)
-        && !dir_has_active_landing(view)
-        && s.repo.main_conflict.is_none();
+        .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
     let dormant_caught_up = has_caught_up
         && (s.session.ended.is_some()
-            || !Path::new(&s.dir).is_dir()
-            || (no_active_work
-                && (s.session.idle.is_idle()
-                    || t.saturating_sub(s.session.last_hook) >= config().alarm_after)));
+            || s.is_idle_without_work(view, t, || Config::load_for(place).alarm_after));
     let wait = if s.inbox.words.iter().any(|w| s.awaits(w)) {
-        config().wait
+        Config::load_for(place).wait
     } else {
         Default::default()
     };
@@ -254,7 +228,7 @@ fn held<'a>(
         .words
         .iter()
         .filter(|w| {
-            !w.done() && !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
+            !w.finished() && !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
         })
         .map(|w| {
             let reason = if s.is_unconfirmed(w, wait, t) {
@@ -280,78 +254,18 @@ fn held<'a>(
         .collect()
 }
 
-/// Alarms kept in the state, and those that hold now.
-fn alarms<'a>(
-    s: &DirState,
-    view: Option<&LandingView>,
-    held: &[Value],
-    config: &impl Fn() -> &'a Config,
-) -> Vec<Value> {
-    let mut out: Vec<Value> = s
-        .inbox
-        .alarms
-        .iter()
-        .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
-        .collect();
-    let has_unlanded = dir_has_unlanded_work(s, view);
-    let has_active = dir_has_active_landing(view);
-    let unfinished = held.iter().any(|p| p["todo"] == true)
-        || has_unlanded
-        || has_active
-        || s.repo.main_conflict.is_some();
-    if let Some(ended) = s.session.ended
-        && unfinished
-    {
-        out.push(
-            json!({"kind": "session_ended", "text": words::ALARM_SESSION_ENDED, "since": ended}),
-        );
-    }
-    // Notes wait for the agent to come near their files, however long:
-    // only todos count.
-    let oldest = held
-        .iter()
-        .filter(|p| p["todo"] == true)
-        .filter_map(|p| p["since"].as_u64())
-        .min();
-    if let Some(since) = oldest {
-        let t = now();
-        let alarm_after = config().alarm_after;
-        if t.saturating_sub(since) >= alarm_after
-            && t.saturating_sub(s.session.last_hook) >= alarm_after
-        {
-            let text = words::alarm_waiting(t - since);
-            out.push(json!({"kind": "waiting", "text": text, "since": since}));
-        }
-    }
-    // L-10: a session that went idle (e.g. Codex short turn with `settled: None`)
-    // and still holds unlanded changes past `alarmAfter` surfaces an observable
-    // `unlanded` alarm so humans notice stranded edits in `aigit status`.
-    if s.session.ended.is_none()
-        && let Some(idle) = s.session.idle.since()
-        && has_unlanded
-        && !has_active
-        && s.repo.main_conflict.is_none()
-    {
-        let t = now();
-        let alarm_after = config().alarm_after;
-        if t.saturating_sub(idle) >= alarm_after
-            && t.saturating_sub(s.session.last_hook) >= alarm_after
-        {
-            let text = words::alarm_unlanded(t.saturating_sub(idle));
-            out.push(json!({"kind": "unlanded", "text": text, "since": idle}));
-        }
-    }
-    out
-}
-
-fn dir_json<'a>(
+fn dir_json(
+    place: &Place,
     s: &DirState,
     view: Option<&LandingView>,
     print: Option<&Footprint>,
-    config: &impl Fn() -> &'a Config,
 ) -> Value {
-    let held = held(s, view, config);
-    let alarms = alarms(s, view, &held, config);
+    let t = now();
+    let held = held(place, s, view, t);
+    let alarms: Vec<Value> = alarms::compute(s, view, t, || Config::load_for(place).alarm_after)
+        .into_iter()
+        .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
+        .collect();
     let conflict = s
         .repo
         .main_conflict

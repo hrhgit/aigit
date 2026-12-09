@@ -5,10 +5,11 @@
 //! whole (S-04, S-13).
 
 use super::brought::brought_for;
+use super::config::Config;
 use super::look::Look;
 use super::place::Place;
 use super::record::diff;
-use super::run::git;
+use super::run::{git, now};
 use super::state::DirState;
 use super::word::{CORE, MAIN, PerFile, Word};
 use super::words;
@@ -50,11 +51,12 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
         withdraw_all(state);
         return;
     }
-    // Skip computing new caught-up notes while the session is idle with no
-    // open change (e.g. finished worktrees on hosts without SessionEnd). Keep
-    // `caught_told` untouched so a resumed turn in the same session still sees
+    // Skip computing new caught-up notes while this directory is idle without
+    // active work (exact same predicate used by `status` to hide dormant
+    // `caught-up`). Keep `caught_told` untouched so a resumed turn still sees
     // what changed in files it previously read.
-    if state.session.idle.is_idle() && look.change.is_none() {
+    let view = look.landing_view();
+    if state.is_idle_without_work(Some(&view), now(), || Config::load_for(place).alarm_after) {
         return;
     }
     let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {
@@ -239,16 +241,16 @@ fn compute_spots(
     computed
 }
 
-/// Merge new caught-up spots into `agent`'s caught-up word, preserving any
-/// unsaid paths, their queued `due` marks, and `since` from an earlier stretch.
+/// Merge new caught-up spots directly into `agent`'s caught-up word in place,
+/// preserving any unsaid paths, their queued `due` marks, and `since` from an
+/// earlier stretch without withdraw-and-reinsert workarounds.
 fn upsert_agent_caught_up(state: &mut DirState, agent: &str, mut spots: BTreeMap<String, String>) {
     let key = key_for(agent);
-    let mut old_due = Vec::new();
-    let mut old_since = None;
-    if let Some(old) = state.word(CORE, &key) {
-        let old_spots = old.per_file.as_ref().map(|pf| &pf.spots);
+    if let Some(i) = state.find(CORE, &key) {
+        let mut word = std::mem::take(&mut state.inbox.words[i]);
+        let old_spots = word.per_file.as_ref().map(|pf| &pf.spots);
         let mut kept_old = false;
-        for p in old.paths.iter().filter(|p| !old.told.contains(p)) {
+        for p in word.paths.iter().filter(|p| !word.told.contains(p)) {
             kept_old = true;
             let spot = old_spots
                 .and_then(|m| m.get(p))
@@ -256,17 +258,28 @@ fn upsert_agent_caught_up(state: &mut DirState, agent: &str, mut spots: BTreeMap
                 .unwrap_or_default();
             spots.entry(p.clone()).or_insert(spot);
         }
-        if kept_old {
-            old_since = Some(old.since);
+        let old_told = std::mem::take(&mut word.told);
+        let files: Vec<String> = spots.keys().cloned().collect();
+        word.text = words::caught_up(&files, &spots);
+        word.paths = files;
+        word.due
+            .retain(|p| !old_told.contains(p) && spots.contains_key(p));
+        word.said = None;
+        word.waking_until = None;
+        if !kept_old {
+            word.since = now();
         }
-        for p in &old.due {
-            if !old.told.contains(p) && spots.contains_key(p) {
-                old_due.push(p.clone());
-            }
-        }
+        word.owner = Some(agent.to_string());
+        word.read_clears = true;
+        word.per_file = Some(PerFile {
+            template: words::CAUGHT_UP_TEMPLATE.into(),
+            spots,
+        });
+        state.apply_last_files_due(&mut word);
+        state.inbox.words[i] = word;
+        return;
     }
     let files: Vec<String> = spots.keys().cloned().collect();
-    state.withdraw(CORE, &key);
     let text = words::caught_up(&files, &spots);
     let mut word = Word::new(CORE, &key, false, files, text);
     word.owner = Some(agent.to_string());
@@ -276,15 +289,4 @@ fn upsert_agent_caught_up(state: &mut DirState, agent: &str, mut spots: BTreeMap
         spots,
     });
     state.put(word, false);
-    if let Some(i) = state.find(CORE, &key) {
-        let w = &mut state.inbox.words[i];
-        if let Some(since) = old_since {
-            w.since = since;
-        }
-        for p in old_due {
-            if !w.due.contains(&p) {
-                w.due.push(p);
-            }
-        }
-    }
 }

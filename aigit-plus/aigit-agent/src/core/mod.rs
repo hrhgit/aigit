@@ -8,6 +8,7 @@
 //! The design is in docs/plus/agent/README.md.
 
 mod agents;
+pub mod alarms;
 mod brought;
 mod caught_up;
 mod check_cmd;
@@ -28,7 +29,7 @@ mod look;
 mod outcome;
 pub mod place;
 mod place_find;
-mod premise;
+pub mod premise;
 mod readlog;
 mod record;
 mod run;

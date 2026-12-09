@@ -150,11 +150,7 @@ pub(super) fn release_visitor_origin_hold(
 /// Cross-directory visitor write: record the written file(s) as a version in
 /// the target worktree and report active words directly hung on those files,
 /// without modifying target session state, `readlog`, or `hold`.
-pub(super) fn visitor_after_tool(
-    call: &Call,
-    state: &mut DirState,
-    main_warnings: &[String],
-) -> Reply {
+pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
     let Some(tool) = call.event.tool.as_ref() else {
         return Reply::Nothing;
     };
@@ -164,12 +160,7 @@ pub(super) fn visitor_after_tool(
         conflict::peers(state, &call.aigit, look, &step.files);
         record::observe(state, look, record::head_of(&call.place, look));
     }
-    let wait_cache = std::cell::OnceCell::new();
-    let mut reply = deliver::say_visitor(state, call.host, call.event, &step.files, || {
-        *wait_cache.get_or_init(|| Config::load_for(&call.place).wait)
-    });
-    for warn in main_warnings {
-        reply = deliver::attach_note_only(call.host, call.event, reply, warn.clone());
-    }
-    reply
+    deliver::say_visitor(state, call.host, call.event, &step.files, || {
+        Config::load_for(&call.place).wait
+    })
 }

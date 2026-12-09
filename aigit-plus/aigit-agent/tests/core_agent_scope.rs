@@ -481,15 +481,16 @@ fn m09_reverting_files_clears_stale_since_and_drops_maybe_stale() {
     );
     assert_eq!(told["ok"], true, "{told}");
 
-    // Step 2: edit `f.txt` to `"v2\n"` (T2 != T1) -> enters unconfirmed wait, sets `stale_since`.
+    // Step 2: edit `f.txt` to `"v2\n"` (T2 != T1) -> enters unconfirmed wait.
     let reply_v2 = scene.edit("a", "sa", "f.txt", "v2\n");
     assert!(
         Scene::said(&reply_v2).is_empty(),
         "should wait while behind: {reply_v2}"
     );
-    assert!(
-        scene.state("a")["inbox"]["words"][0]["premise"]["stale_since"].is_u64(),
-        "stale_since must be recorded when held behind"
+    assert_eq!(
+        scene.agent_status("a")["held"][0]["reason"],
+        "unconfirmed",
+        "word must report reason=unconfirmed while held behind"
     );
 
     // Step 3: revert `f.txt` back to `"v1\n"` (tree matches T1 again!).

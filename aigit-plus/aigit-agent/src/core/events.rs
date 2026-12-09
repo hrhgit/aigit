@@ -239,7 +239,7 @@ fn update_one(
             let seq = ev["seq"].as_i64().unwrap_or(0);
             seq > 0 && seq <= locked.state.inbox.event_seq
         });
-    if all_seen && locked.state.inbox.stirred.is_some() {
+    if all_seen {
         let should_wake = wake::may_wake(&locked.state) && locked.state.inbox.wake_dirty;
         return Ok((false, should_wake));
     }
@@ -262,7 +262,12 @@ fn update_one(
     // Only invoke `wake::ring_dir` when this directory is wake-eligible AND
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs (M-01).
-    let has_todo = locked.state.inbox.words.iter().any(|w| w.todo && !w.done())
+    let has_todo = locked
+        .state
+        .inbox
+        .words
+        .iter()
+        .any(|w| w.todo && !w.finished())
         || locked.state.inbox.wake_dirty;
     let should_wake = has_todo && wake::may_wake(&locked.state);
     if let Err(e) = locked.save_file_durable() {

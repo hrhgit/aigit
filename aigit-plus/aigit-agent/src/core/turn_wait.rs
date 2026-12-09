@@ -112,7 +112,7 @@ fn main_after_landing(call: &Call, state: &mut DirState) {
         .inbox
         .words
         .iter()
-        .any(|w| w.main().is_some() && !w.done())
+        .any(|w| w.main().is_some() && !w.finished())
     {
         return;
     }
@@ -152,26 +152,19 @@ pub(super) fn wait_confirmed(
     let dir = locked.state.dir.clone();
     let state_path = locked.path().to_path_buf();
 
-    // Visit every pending todo once to initialize `stale_since` before releasing the lock.
     let mut saved_initial = false;
     loop {
         let at = now();
-        let pending = locked.state.unsaid_todos(mine);
-        let mut dirty = false;
-        let mut any_unconfirmed = false;
-        for i in pending {
-            let had_stale = locked.state.inbox.words[i].stale_since().is_some();
-            if locked.state.unconfirmed(i, wait, at) {
-                any_unconfirmed = true;
-            }
-            if !had_stale && locked.state.inbox.words[i].stale_since().is_some() {
-                dirty = true;
-            }
-        }
+        let any_unconfirmed = locked.state.inbox.words.iter().any(|w| {
+            w.todo
+                && !w.finished()
+                && mine(w.owner.as_deref())
+                && locked.state.is_unconfirmed(w, wait, at)
+        });
         if !any_unconfirmed || at >= until {
             return Some(locked);
         }
-        if dirty || !saved_initial {
+        if !saved_initial {
             if let Err(e) = locked.save(false) {
                 eprintln!("aigit-agent: {e}");
                 return None;

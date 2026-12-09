@@ -216,6 +216,8 @@ pub fn alarm_conflict(paths: &[String], count: u32) -> String {
 pub const ALARM_SESSION_ENDED: &str =
     "会话已经结束，还有没进主干的修改、和主干的冲突或没说出去的要它办的事";
 
+pub const ALARM_WAKE_FAILED: &str = "连续多轮未能叫醒空闲会话，请检查会话状态";
+
 pub fn alarm_waiting(secs: u64) -> String {
     format!("有要它办的事等了 {} 分钟还没能交给 agent", secs / 60)
 }

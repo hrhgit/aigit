@@ -22,15 +22,24 @@ pub struct PickedWord {
 /// host wake call, and render them into one message. Shared by turn-end
 /// handover and waking an idle session.
 pub fn pick_todos(
-    state: &mut DirState,
+    state: &DirState,
     mine: impl Fn(Option<&str>) -> bool,
     wait: Wait,
     at: u64,
 ) -> Option<(Vec<usize>, String)> {
-    let unsaid = state.unsaid_todos(mine);
-    let picked: Vec<usize> = unsaid
-        .into_iter()
-        .filter(|&i| !state.inbox.words[i].is_waking(at) && !state.unconfirmed(i, wait, at))
+    let picked: Vec<usize> = state
+        .inbox
+        .words
+        .iter()
+        .enumerate()
+        .filter(|(_, w)| {
+            w.todo
+                && !w.finished()
+                && mine(w.owner.as_deref())
+                && !w.is_waking(at)
+                && !state.is_unconfirmed(w, wait, at)
+        })
+        .map(|(i, _)| i)
         .collect();
     if picked.is_empty() {
         return None;
@@ -97,7 +106,7 @@ pub fn finish_picked(state: &mut DirState, picked: &[PickedWord], at: u64) {
                 && w.key == item.key
                 && w.text == item.text
                 && w.paths == item.paths
-                && !w.done()
+                && !w.finished()
         }) {
             w.finish(at);
         }

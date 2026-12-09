@@ -7,6 +7,7 @@
 
 mod common;
 
+use aigit_agent::core::premise::Wait;
 use aigit_agent::core::state::DirState;
 use aigit_agent::core::word::{TELL, Word};
 use aigit_agent::hosts;
@@ -75,6 +76,7 @@ proptest! {
         s.repo.version_tree = Some("t0".into());
         s.repo.main = Some("m0".into());
         let mut w = Word::new(TELL, "k", true, vec!["f.txt".into()], "fix".into());
+        w.since = 1000;
         if track_version {
             let p = w.premise_mut();
             p.version = Some("c0".into());
@@ -85,6 +87,10 @@ proptest! {
         }
         s.inbox.words.push(w);
 
+        let wait = Wait {
+            confirm: 10,
+            check: 100,
+        };
         let mut clock = 1000u64;
         for op in ops {
             match op {
@@ -118,7 +124,7 @@ proptest! {
                     prop_assert_eq!(s.confirm(TELL, "k", version, main), Some(true));
                     prop_assert_eq!(s.inbox.words[0].checking(), None);
                     if !s.behind(&s.inbox.words[0]) {
-                        prop_assert_eq!(s.inbox.words[0].stale_since(), None);
+                        prop_assert!(!s.is_unconfirmed(&s.inbox.words[0], wait, clock));
                         prop_assert!(!s.awaits(&s.inbox.words[0]));
                     }
                 }
@@ -134,7 +140,7 @@ proptest! {
         s.confirm(TELL, "k", cur_tree, cur_main);
         prop_assert!(!s.behind(&s.inbox.words[0]));
         prop_assert_eq!(s.inbox.words[0].checking(), None);
-        prop_assert_eq!(s.inbox.words[0].stale_since(), None);
+        prop_assert!(!s.is_unconfirmed(&s.inbox.words[0], wait, clock));
         prop_assert!(!s.awaits(&s.inbox.words[0]));
     }
 

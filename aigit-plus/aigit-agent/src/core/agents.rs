@@ -337,8 +337,7 @@ impl DirState {
 
     /// The single cleanup function for removing a subagent's data across all
     /// tables: hands its todos to `heir`, drops its notes, transfers `writers`,
-    /// and clears its `seen`, `last_files`, `holds`, `deferred_notes`, and
-    /// `subagent_steps`.
+    /// and clears its `seen`, `last_files`, `holds`, and `agent_heads`.
     fn clear_agent_data(&mut self, agent: &str, heir: &str) {
         let at = now();
         self.inbox.words.retain_mut(|w| {
@@ -367,7 +366,6 @@ impl DirState {
         }
         self.session.last_files.remove(agent);
         self.session.holds.retain(|h| h.agent != agent);
-        self.session.deferred_notes.retain(|n| n.agent != agent);
         self.session.agent_heads.remove(agent);
     }
 
@@ -437,11 +435,9 @@ impl DirState {
         }
     }
 
-    /// Transitional wrapper for Round 10's unmodified `turn.rs:281`
-    /// (`locked.state.end_other_subagents(&actor)`): reads ONLY `session.agents`
-    /// and delegates every removal to `forget_agent_to`.
-    /// Deletion condition: remove once Round 10 updates `turn.rs` directly.
-    pub fn end_other_subagents(&mut self, keep: &str) {
+    /// Forget every subagent in `session.agents` except `keep`, handing their
+    /// todos and writers to `keep`.
+    pub fn forget_other_agents(&mut self, keep: &str) {
         let subs: Vec<String> = self
             .session
             .agents
@@ -456,20 +452,24 @@ impl DirState {
 
     /// Every subagent in `session.agents` is over: forget all of them to `MAIN`.
     pub fn end_subagents(&mut self) {
-        self.end_other_subagents(MAIN);
+        self.forget_other_agents(MAIN);
     }
 
-    /// Drop one-step-late windows and deferred notes when a turn or session ends.
+    /// Drop one-step-late windows and unattached one-shot core notes when a
+    /// turn or session ends.
     pub fn clear_due(&mut self) {
-        self.session.deferred_notes.clear();
+        self.inbox
+            .words
+            .retain(|w| !(w.from == super::word::CORE && !w.todo && w.paths.is_empty() && !w.keep));
         for w in &mut self.inbox.words {
             w.due.clear();
             w.set_due_tree(None);
         }
     }
 
-    /// The session ended: end all subagents, drop notes (nobody will read them),
-    /// clear pending `due`/`due_tree` on remaining todos, and reset session scope.
+    /// The session ended: end all subagents, drop session notes (keeping
+    /// repo-level `land_env` alarm words until the change settles), clear
+    /// pending `due`/`due_tree` on remaining todos, and reset session scope.
     pub fn close_session(&mut self) {
         self.end_subagents();
         let at = now();
@@ -477,6 +477,8 @@ impl DirState {
             if w.todo {
                 w.due.clear();
                 w.set_due_tree(None);
+                true
+            } else if w.from == super::word::CORE && w.key == super::alarms::LAND_ENV_ALARM {
                 true
             } else {
                 drop_note(w, at)
@@ -537,7 +539,7 @@ mod tests {
 
         s.end_agent("b", "a");
         assert_eq!(s.word(TELL, "t").unwrap().owner.as_deref(), Some("a"));
-        assert!(s.word(TELL, "n").unwrap().done());
+        assert!(s.word(TELL, "n").unwrap().finished());
         assert_eq!(s.session.writers.get("x").map(String::as_str), Some("a"));
         assert!(s.session.agents.entry("b").unwrap().ended);
         assert!(!s.session.seen.contains_key("b"));

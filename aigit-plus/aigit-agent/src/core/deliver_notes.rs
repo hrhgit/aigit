@@ -1,12 +1,12 @@
-//! Visitor cross-directory delivery and one-shot deferred core notes, split
-//! from `deliver.rs` to keep each file focused on one responsibility.
+//! Visitor cross-directory delivery and unified one-shot core note delivery,
+//! split from `deliver.rs` to keep each file focused on one responsibility.
 
 use super::deliver::{compose, stale_suffix};
+use super::place::Place;
 use super::premise::Wait;
 use super::run::now;
-use super::state::{DeferredNote, DirState};
-use super::word::{Word, path_matches};
-use super::words::Message;
+use super::state::{self, DirState};
+use super::word::{CORE, Word, path_matches};
 use crate::contract::{HookEvent, Host, Reply};
 
 /// Read-only delivery for a visitor cross-directory write (S-01): report active
@@ -32,7 +32,7 @@ pub fn say_visitor(
     let at = now();
     let mut matched: Vec<(&Word, Vec<String>, &'static str)> = Vec::new();
     for w in &state.inbox.words {
-        if w.done()
+        if w.finished()
             || w.read_clears
             || w.is_waking(at)
             || (state.awaits(w) && state.is_unconfirmed(w, wait(), at))
@@ -65,72 +65,56 @@ pub fn say_visitor(
     }
 }
 
-/// Attach a one-shot core note directly to `reply` when the host can carry
-/// `Context`, otherwise drop it (used when there is no owning session to defer into).
-pub fn attach_note_only(host: &dyn Host, event: &HookEvent, reply: Reply, note: String) -> Reply {
-    if !host.can_reply(
-        event,
-        &Reply::Context {
-            text: String::new(),
-        },
-    ) {
-        return reply;
-    }
-    append_core_note(reply, &note)
-}
-
-/// Attach a one-shot core note directly to `reply` when the host can carry
-/// `Context`, otherwise queue it in `state.session.deferred_notes` for that
-/// agent's next `BeforeModel` / `TurnStart` (M-16).
-pub fn attach_or_defer_note(
-    state: &mut DirState,
+/// Unified delivery for one-shot core notes (`main_warnings`) on `Visitor` and
+/// `OutsideMainWrite` calls: renders through `Word` + `compose` immediately when
+/// `host` can carry `Context`, otherwise persists them as unattached `Word`s in
+/// `origin_place`'s `inbox.words` so `agent` hears them on its next hook that
+/// can carry `Context` (e.g. `agy` `BeforeModel` / `TurnStart`).
+pub fn deliver_notes(
     host: &dyn Host,
     event: &HookEvent,
-    agent: &str,
     reply: Reply,
-    note: String,
+    origin_place: Option<&Place>,
+    agent: &str,
+    notes: &[String],
 ) -> Reply {
+    if notes.is_empty() {
+        return reply;
+    }
     if host.can_reply(
         event,
         &Reply::Context {
             text: String::new(),
         },
     ) {
-        return append_core_note(reply, &note);
+        let words: Vec<Word> = notes
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Word::new(CORE, &format!("note:{i}"), false, Vec::new(), text.clone()))
+            .collect();
+        let formatted = compose(words.iter().map(|w| (w, [].as_slice(), ""))).text();
+        return match reply {
+            Reply::Nothing => Reply::Context { text: formatted },
+            Reply::Context { mut text } => {
+                text.push('\n');
+                text.push_str(&formatted);
+                Reply::Context { text }
+            }
+            other => other,
+        };
     }
-    let item = DeferredNote {
-        agent: agent.to_string(),
-        text: note,
-    };
-    if !state.session.deferred_notes.contains(&item) {
-        state.session.deferred_notes.push(item);
+    if let Some(origin) = origin_place {
+        let dir = origin.root.to_string_lossy().into_owned();
+        if let Ok(mut locked) = state::lock_light(&origin.data(), &dir)
+            && locked.state.session.ended.is_none()
+        {
+            for note in notes {
+                locked.state.queue_unattached_note(agent, note.clone());
+            }
+            if let Err(e) = locked.save(false) {
+                eprintln!("aigit-agent: {e}");
+            }
+        }
     }
     reply
-}
-
-fn append_core_note(reply: Reply, note: &str) -> Reply {
-    let mut msg = Message::default();
-    msg.add(false, false, note);
-    let formatted = msg.text();
-    match reply {
-        Reply::Nothing => Reply::Context { text: formatted },
-        Reply::Context { mut text } => {
-            text.push('\n');
-            text.push_str(&formatted);
-            Reply::Context { text }
-        }
-        other => other,
-    }
-}
-
-pub(super) fn drain_deferred_notes(state: &mut DirState, agent: &str, message: &mut Message) {
-    let mut kept = Vec::new();
-    for note in std::mem::take(&mut state.session.deferred_notes) {
-        if note.agent == agent {
-            message.add(false, false, &note.text);
-        } else {
-            kept.push(note);
-        }
-    }
-    state.session.deferred_notes = kept;
 }

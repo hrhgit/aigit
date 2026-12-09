@@ -7,6 +7,7 @@
 //! words on active `land` rejections and withdrawing stale words/alarms when
 //! requests land, noop, cancel, get superseded, or the change switches/closes.
 
+use super::alarms;
 use super::look::{LandingView, QueueEntry};
 use super::place::Place;
 use super::state::DirState;
@@ -88,9 +89,9 @@ pub fn withdraw_queue_alarms(state: &mut DirState) {
         .retain(|w| !(w.from == CORE && w.key.starts_with(QUEUE_ALARM_PREFIX)));
 }
 
-/// Clear all landing-failure words and the `land_env` alarm.
+/// Clear all landing-failure words and the `land_env` alarm word.
 pub fn clear_landing_failures(state: &mut DirState) {
-    state.clear_alarm("land_env");
+    state.withdraw(CORE, alarms::LAND_ENV_ALARM);
     withdraw_landing_words(state);
 }
 
@@ -175,7 +176,7 @@ fn apply_env_fault(
     entry: &QueueEntry,
     shown: String,
 ) -> Settled {
-    state.set_alarm("land_env", words::alarm_land_env(&shown));
+    state.put_alarm_word(alarms::LAND_ENV_ALARM, words::alarm_land_env(&shown));
     let key = land_env_key(entry.entry);
     retain_only_landing_key(state, &key);
     if state.landing.reported_env_entry == Some(entry.entry) {
@@ -197,7 +198,7 @@ fn apply_env_fault(
 }
 
 fn apply_land_failed(state: &mut DirState, place: &Place, entry: &QueueEntry, shown: &str) {
-    state.clear_alarm("land_env");
+    state.withdraw(CORE, alarms::LAND_ENV_ALARM);
     let key = land_failed_key(entry.entry);
     retain_only_landing_key(state, &key);
     if state.word(CORE, &key).is_none() {
@@ -346,14 +347,14 @@ mod tests {
         };
         settle(&mut st, &place, &view);
         let w = st.word(CORE, "land-failed:7").expect("entry-keyed word");
-        assert!(w.todo && w.keep && !w.done());
+        assert!(w.todo && w.keep && !w.finished());
         assert_eq!(w.paths, vec!["a.rs"]);
 
         // Simulate delivery (`finish`): repeated settle on same view does NOT re-open it.
         let i = st.find(CORE, "land-failed:7").unwrap();
         st.inbox.words[i].finish(100);
         settle(&mut st, &place, &view);
-        assert!(st.word(CORE, "land-failed:7").unwrap().done());
+        assert!(st.word(CORE, "land-failed:7").unwrap().finished());
 
         // A new rejected entry #8 replaces #7 with a fresh unsaid word.
         let view2 = LandingView {
@@ -368,7 +369,7 @@ mod tests {
         settle(&mut st, &place, &view2);
         assert!(st.word(CORE, "land-failed:7").is_none());
         let w2 = st.word(CORE, "land-failed:8").expect("new entry word");
-        assert!(!w2.done());
+        assert!(!w2.finished());
     }
 
     #[test]
@@ -390,7 +391,7 @@ mod tests {
         let res = settle(&mut st, &place, &no_infra);
         assert!(res.env_fault.is_none());
         assert!(st.word(CORE, "land-failed:1").is_some());
-        assert!(st.inbox.alarms.is_empty());
+        assert!(alarms::compute(&st, None, super::super::run::now(), || 1800).is_empty());
 
         // `detail.infra: true` classifies as `land_env` regardless of message text.
         let with_infra = LandingView {
@@ -405,7 +406,11 @@ mod tests {
         assert_eq!(res2.env_fault.as_ref().map(|e| e.entry), Some(2));
         assert!(st.word(CORE, "land-failed:1").is_none());
         assert_eq!(st.word(CORE, "land-env:2").unwrap().paths, vec!["b.rs"]);
-        assert!(st.inbox.alarms.iter().any(|a| a.kind == "land_env"));
+        assert!(
+            alarms::compute(&st, None, super::super::run::now(), || 1800)
+                .iter()
+                .any(|a| a.kind == "land_env")
+        );
     }
 
     #[test]

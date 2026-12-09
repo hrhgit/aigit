@@ -48,9 +48,10 @@ pub struct Premise {
     /// When the teller said it is checking the words again (`tell --checking`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checking: Option<u64>,
-    /// When the words were first due while behind (`confirmWait` deadline).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub stale_since: Option<u64>,
+}
+
+fn is_zero_u32(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Per-file template rendering for words like `caught-up`.
@@ -111,6 +112,10 @@ pub struct Word {
     /// runs outside the directory lock, preventing duplicate delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waking_until: Option<u64>,
+    /// Number of landing moments blocked by this conflict word (used to compute
+    /// the `conflict` alarm when `>= 3`).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub blocked: u32,
 }
 
 /// Maximum finished `keep = true` words retained per directory (M-10).
@@ -170,10 +175,6 @@ impl Word {
         self.premise.as_ref()?.checking
     }
 
-    pub fn stale_since(&self) -> Option<u64> {
-        self.premise.as_ref()?.stale_since
-    }
-
     pub fn set_due_tree(&mut self, tree: Option<String>) {
         match (&mut self.premise, tree) {
             (Some(p), tree) => p.due_tree = tree,
@@ -200,16 +201,19 @@ impl Word {
         }
     }
 
-    /// Nothing more to say: said at every file, or said once if it has none.
-    pub fn done(&self) -> bool {
-        if self.paths.is_empty() {
+    /// Single completion rule:
+    /// - Todo (`todo == true`): finished once delivered in full (`said.is_some()`).
+    /// - Unattached note (`!todo && paths.is_empty()`): finished once delivered (`said.is_some()`).
+    /// - Per-file note (`!todo && !paths.is_empty()`): finished once every file in `paths` is in `told`.
+    pub fn finished(&self) -> bool {
+        if self.todo || self.paths.is_empty() {
             return self.said.is_some();
         }
         if self.told.len() < self.paths.len() {
             return false;
         }
         // Fast O(P) zero-allocation check: `Word::finish` sets `told = paths.clone()`,
-        // so finished `keep=true` words avoid building a `HashSet` on every hook (M-23).
+        // so finished `keep=true` words avoid building a `HashSet` on every hook.
         if self.told == self.paths {
             return true;
         }
@@ -294,7 +298,7 @@ impl DirState {
                     p.main = new_main;
                 }
                 self.settle(i, moved);
-                return !self.inbox.words[i].done();
+                return !self.inbox.words[i].finished();
             }
         }
         let old = old.map(|i| self.inbox.words.remove(i));
@@ -308,12 +312,31 @@ impl DirState {
             }
             word.said = o.said;
             word.owner = o.owner.clone();
+            word.blocked = o.blocked;
         }
         if word.owner.is_none() {
             word.owner = self.owner_of(&word.paths);
         }
         // Changed by the step just before by this word's owner (or any agent if
         // unowned): said at the next step (M-19).
+        self.apply_last_files_due(&mut word);
+        if self.session.ended.is_some() && !word.todo {
+            if word.from == CORE {
+                return false;
+            }
+            word.finish(at);
+        }
+        let waits = !word.finished();
+        self.inbox.words.push(word);
+        if !waits {
+            self.trim_kept_done();
+        }
+        waits
+    }
+
+    /// Queue any path of `word` that its owner changed on the immediately
+    /// preceding step into `word.due` (shared by `put` and direct `caught_up` updates).
+    pub(crate) fn apply_last_files_due(&self, word: &mut Word) {
         let last_files: Vec<&String> = match word.owner.as_deref() {
             Some(owner) => self
                 .session
@@ -336,25 +359,55 @@ impl DirState {
         if added_due && word.premise.is_some() {
             word.set_due_tree(self.repo.version_tree.clone());
         }
-        if self.session.ended.is_some() && !word.todo {
-            if word.from == CORE {
-                return false;
-            }
-            word.finish(at);
-        }
-        let waits = !word.done();
-        self.inbox.words.push(word);
-        if !waits {
-            self.trim_kept_done();
-        }
-        waits
     }
 
-    /// Todos never said whose owner `mine` picks.
-    pub fn unsaid_todos(&self, mine: impl Fn(Option<&str>) -> bool) -> Vec<usize> {
-        let words = self.inbox.words.iter().enumerate();
-        let unsaid = words.filter(|(_, w)| w.todo && w.said.is_none() && mine(w.owner.as_deref()));
-        unsaid.map(|(i, _)| i).collect()
+    /// Queue an unattached one-shot core note for `agent` in `inbox.words`,
+    /// deduplicating identical unfinished notes already queued for that agent.
+    /// Delivered on the current hook when the host can carry `Context`, or kept
+    /// for `agent`'s next hook that can carry `Context` (and dropped at turn end).
+    pub fn queue_unattached_note(&mut self, agent: &str, text: String) {
+        let already = self.inbox.words.iter().any(|w| {
+            w.from == CORE
+                && !w.todo
+                && w.paths.is_empty()
+                && !w.finished()
+                && w.owner.as_deref() == Some(agent)
+                && w.text == text
+        });
+        if already {
+            return;
+        }
+        let mut idx = 0usize;
+        let key = loop {
+            let candidate = format!("note:{agent}:{idx}");
+            if self.find(CORE, &candidate).is_none() {
+                break candidate;
+            }
+            idx += 1;
+        };
+        let mut w = Word::new(CORE, &key, false, Vec::new(), text);
+        w.since = now();
+        w.owner = Some(agent.to_string());
+        self.inbox.words.push(w);
+    }
+
+    /// Store or update a kept finished core word used solely to compute a
+    /// dynamic alarm (never delivered as hook text and never listed in `held`).
+    /// Updating an existing alarm word preserves its original `since`.
+    pub fn put_alarm_word(&mut self, key: &str, text: String) {
+        if let Some(i) = self.find(CORE, key) {
+            let w = &mut self.inbox.words[i];
+            w.text = text;
+            w.keep = true;
+            w.finish(w.since);
+            return;
+        }
+        let at = now();
+        let mut w = Word::new(CORE, key, false, Vec::new(), text);
+        w.since = at;
+        w.keep = true;
+        w.finish(at);
+        self.inbox.words.push(w);
     }
 
     /// Take a word back. Returns whether there was one.
@@ -366,21 +419,22 @@ impl DirState {
         self.inbox.words.len() != before
     }
 
-    /// Forget what is done, except what is kept (bounded to `MAX_KEPT_DONE`, M-10).
+    /// Forget what is finished, except what is kept (bounded to `MAX_KEPT_DONE`).
     pub fn tidy(&mut self) {
-        self.inbox.words.retain(|w| w.keep || !w.done());
+        self.inbox.words.retain(|w| w.keep || !w.finished());
         self.trim_kept_done();
     }
 
     /// Cap finished `keep = true` words at `MAX_KEPT_DONE`, evicting the oldest
-    /// `said.or(since)` entries first while never evicting unfinished words.
+    /// `said.or(since)` entries first while never evicting unfinished words or
+    /// active alarm-backing words.
     fn trim_kept_done(&mut self) {
         let mut done_kept: Vec<(usize, u64)> = self
             .inbox
             .words
             .iter()
             .enumerate()
-            .filter(|(_, w)| w.keep && w.done())
+            .filter(|(_, w)| w.keep && w.finished() && !super::alarms::is_alarm_backing_word(w))
             .map(|(i, w)| (i, w.said.unwrap_or(w.since)))
             .collect();
         if done_kept.len() <= MAX_KEPT_DONE {
@@ -463,9 +517,9 @@ mod tests {
         paths.push("src/f0000.rs".into());
         let mut w = Word::new(TELL, "big", false, paths, "msg".into());
         assert_eq!(w.paths.len(), 2000);
-        assert!(!w.done());
+        assert!(!w.finished());
         w.finish(42);
-        assert!(w.done());
+        assert!(w.finished());
         let subset: Vec<String> = w.paths.iter().take(1000).cloned().collect();
         let kept = keep_in(&w.told, &subset);
         assert_eq!(kept.len(), 1000);

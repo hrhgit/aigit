@@ -328,7 +328,10 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     if should_wake {
         match wake::ring(&place.data(), locked) {
             Ok(relocked) => {
-                waiting = relocked.state.word(TELL, &key).is_some_and(|w| !w.done());
+                waiting = relocked
+                    .state
+                    .word(TELL, &key)
+                    .is_some_and(|w| !w.finished());
             }
             Err(e) => {
                 // Words are already durably saved; waking is best-effort and

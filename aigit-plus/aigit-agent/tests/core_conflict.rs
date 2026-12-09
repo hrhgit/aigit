@@ -162,12 +162,12 @@ fn more_files_in_conflict_is_a_new_conflict_counted_from_the_start() {
         status["main_conflict"]["paths"],
         serde_json::json!(["f.txt", "g.txt"])
     );
-    // Said anew, at each file the first time it is changed.
+    // Said anew once in full (a todo finishes once delivered in full); subsequent
+    // edits on either file do not repeat the full-text todo before turn end.
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "g-b2\n"));
     assert!(said.contains("`f.txt`、`g.txt` 冲突"), "{said}");
     assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "g-b3\n")).is_empty());
-    let said = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b4\nthree\n"));
-    assert!(said.contains("`f.txt`、`g.txt` 冲突"), "{said}");
+    assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b4\nthree\n")).is_empty());
     assert!(Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b5\nthree\n")).is_empty());
 }
 

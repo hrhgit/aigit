@@ -1,5 +1,6 @@
 //! What the core does at each moment a host calls.
 
+use super::alarms;
 use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
@@ -47,11 +48,15 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         Target::Local(place) => (place, false),
         Target::Visitor(place) => (place, true),
         Target::OutsideMainWrite => {
-            let mut reply = Reply::Nothing;
-            for warn in resolved.main_warnings {
-                reply = deliver::attach_note_only(host, event, reply, warn);
-            }
-            return reply;
+            let agent = agent_of(event);
+            return deliver::deliver_notes(
+                host,
+                event,
+                Reply::Nothing,
+                None,
+                &agent,
+                &resolved.main_warnings,
+            );
         }
     };
     if visitor {
@@ -83,11 +88,20 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
         call.aigit
             .set_agent(agent_env(host, event, event.session.as_deref()));
-        let reply = visitor_after_tool(&call, &mut locked.state, &resolved.main_warnings);
+        let reply = visitor_after_tool(&call, &mut locked.state);
         if let Err(e) = locked.save(false) {
             eprintln!("aigit-agent: {e}");
         }
-        return reply;
+        drop(locked);
+        let agent = agent_of(event);
+        return deliver::deliver_notes(
+            host,
+            event,
+            reply,
+            resolved.cwd_place.as_ref(),
+            &agent,
+            &resolved.main_warnings,
+        );
     }
     let at = now();
     hold::expire_stale(&mut locked.state, at);
@@ -217,6 +231,7 @@ pub(super) fn seen(
     state.session.last_hook = at;
     state.session.host = Some(event.host.clone());
     state.session.idle = IdleState::Busy;
+    state.withdraw(CORE, alarms::WAKE_FAILED);
     if let Some(sub) = &event.subagent {
         let id = agent_of(event);
         let needs_resolve = sub.id.is_some()
@@ -242,7 +257,6 @@ pub(super) fn seen(
         // reopen `session.ended` only when no main session owns this directory (S-06).
         if state.session.id.is_none() && !event.is_subagent_end() {
             state.session.ended = None;
-            state.clear_alarm("session_ended");
         }
         return Ok(());
     }
@@ -281,7 +295,6 @@ pub(super) fn seen(
         state.session.wake_to = Some(to);
     }
     state.session.ended = None;
-    state.clear_alarm("session_ended");
     Ok(())
 }
 
@@ -330,8 +343,6 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
 /// reading `.seen.json` on ordinary `BeforeModel` calls (M-24, S-08).
 fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     let agent = agent_of(call.event);
-    let config = std::cell::OnceCell::new();
-    let get_config = || config.get_or_init(|| Config::load_for(&call.place));
     if call.event.moment == Moment::TurnStart {
         hold::on_turn_start(&mut locked.state, &call.place, &agent, at);
     } else {
@@ -341,7 +352,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
             &agent,
             call.host.async_tool_policy(),
             at,
-            || get_config().background_hold,
+            || Config::load_for(&call.place).background_hold,
         );
     }
     if call.event.moment == Moment::TurnStart
@@ -369,7 +380,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
         call.event,
         &agent,
         &[],
-        || get_config().wait,
+        || Config::load_for(&call.place).wait,
     ))
 }
 
@@ -435,8 +446,6 @@ fn after_tool(
     };
     let agent = agent_of(call.event);
     let prev_agent_head = locked.state.session.agent_heads.get(&agent).cloned();
-    let config = std::cell::OnceCell::new();
-    let config = || config.get_or_init(|| Config::load_for(&call.place));
     hold::on_after_tool(
         &mut locked.state,
         &call.place,
@@ -445,7 +454,7 @@ fn after_tool(
         tool,
         &agent,
         at,
-        || config().background_hold,
+        || Config::load_for(&call.place).background_hold,
     );
 
     let reads: Vec<String> = tool
@@ -483,7 +492,7 @@ fn after_tool(
         prev_agent_head.as_deref(),
         cur_head,
         &look,
-        config,
+        || Config::load_for(&call.place),
     );
     let observed_head = cur_head.map(str::to_string);
     if let Some(look) = &look {
@@ -500,25 +509,18 @@ fn after_tool(
     let final_head = state.repo.head.clone().or(observed_head);
     record_agent_head(state, &agent, final_head.as_deref());
 
-    let mut reply = deliver::say_read(
+    for warn in main_warnings {
+        state.queue_unattached_note(&agent, warn.clone());
+    }
+    let reply = deliver::say_read(
         state,
         call.host,
         call.event,
         &agent,
         &step.files,
         &reads,
-        || config().wait,
+        || Config::load_for(&call.place).wait,
     );
-    for warn in main_warnings {
-        reply = deliver::attach_or_defer_note(
-            state,
-            call.host,
-            call.event,
-            &agent,
-            reply,
-            warn.clone(),
-        );
-    }
     record_seen(
         call,
         state,

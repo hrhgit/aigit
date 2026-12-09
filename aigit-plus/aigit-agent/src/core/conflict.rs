@@ -31,13 +31,15 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
     paths.dedup();
     if paths.is_empty() {
         state.repo.main_conflict = None;
-        state.clear_alarm("conflict");
         state.withdraw(CORE, FIRST);
         state.withdraw(CORE, AGAIN);
         return;
     }
     let text = words::main_conflict(&paths);
-    let first = Word::new(CORE, FIRST, true, paths.clone(), text);
+    let mut first = Word::new(CORE, FIRST, true, paths.clone(), text);
+    // Keep `main-conflict` after delivery so its `blocked` count stays available
+    // for dynamically computing the `conflict` alarm until the conflict clears.
+    first.keep = true;
     match &mut state.repo.main_conflict {
         // The same conflict, maybe with fewer files: what is held names the
         // files as they are now; what was said of them stays said.
@@ -56,7 +58,6 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
                 since: now(),
                 ..MainConflict::default()
             });
-            state.clear_alarm("conflict");
             state.withdraw(CORE, AGAIN);
             state.withdraw(CORE, FIRST);
             state.put(first, false);
@@ -73,7 +74,7 @@ pub fn at_turn_end(state: &mut DirState, mine: impl Fn(Option<&str>) -> bool) {
     }
     let first_waits = state
         .word(CORE, FIRST)
-        .is_some_and(|w| w.said.is_none() && mine(w.owner.as_deref()));
+        .is_some_and(|w| !w.finished() && mine(w.owner.as_deref()));
     if !first_waits {
         again(state);
     }
@@ -91,16 +92,17 @@ fn again(state: &mut DirState) {
 }
 
 /// A landing moment while there is a conflict with main: no landing; count
-/// it, nothing is said. Returns whether landing is blocked.
+/// it on the `main-conflict` word (the `conflict` alarm is computed dynamically
+/// once `blocked >= 3`). Returns whether landing is blocked.
 pub fn blocked(state: &mut DirState) -> bool {
     let Some(conflict) = state.repo.main_conflict.as_mut() else {
         return false;
     };
     conflict.count += 1;
-    let (paths, count) = (conflict.paths.clone(), conflict.count);
+    let count = conflict.count;
     state.repo.blocked += 1;
-    if count >= 3 {
-        state.raise("conflict", words::alarm_conflict(&paths, count));
+    if let Some(i) = state.find(CORE, FIRST) {
+        state.inbox.words[i].blocked = state.inbox.words[i].blocked.saturating_add(1).max(count);
     }
     true
 }

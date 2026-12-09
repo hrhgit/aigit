@@ -9,8 +9,7 @@
 
 use super::caught_up::caught_up;
 use super::conflict;
-use super::deliver_notes::drain_deferred_notes;
-pub use super::deliver_notes::{attach_note_only, attach_or_defer_note, say_visitor};
+pub use super::deliver_notes::{deliver_notes, say_visitor};
 pub use super::handover::{
     PickedWord, clear_waking, finish_picked, hand_over, mark_waking, pick_todos, snapshot_picked,
 };
@@ -21,7 +20,7 @@ use super::premise::Wait;
 use super::record;
 use super::run::{Aigit, now};
 use super::state::DirState;
-use super::word::{TELL, Word, path_matches};
+use super::word::{CORE, TELL, Word, path_matches};
 use super::words::{self, Message};
 use crate::contract::{HookEvent, Host, Reply};
 use std::path::Path;
@@ -67,7 +66,7 @@ pub fn compose<'a>(
 }
 
 pub(super) fn stale_suffix(state: &DirState, word: &Word) -> &'static str {
-    if word.stale_since().is_none() || !state.awaits(word) {
+    if !state.behind(word) && word.checking().is_none() {
         return "";
     }
     words::maybe_stale(word, state.behind_files(word), state.behind_main(word))
@@ -113,14 +112,23 @@ pub fn say_read(
     let mut said: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
     for i in 0..state.inbox.words.len() {
         let w = &state.inbox.words[i];
-        // `read_clears` words (`caught-up`) belong strictly to their owning agent
-        // so neither superiors nor subagents clear or steal each other's notes (S-13).
-        let audible = if w.read_clears && w.owner.is_some() {
+        let unattached_note = w.from == CORE && !w.todo && w.paths.is_empty();
+        // `read_clears` (`caught-up`) and unattached one-shot core notes belong
+        // strictly to their owning agent so neither superiors nor subagents
+        // clear or steal each other's notes (S-13).
+        let audible = if (w.read_clears || unattached_note) && w.owner.is_some() {
             w.owner.as_deref() == Some(agent)
         } else {
             state.hears(agent, w.owner.as_deref())
         };
-        if w.done() || w.is_waking(at) || !audible {
+        if w.finished() || w.is_waking(at) || !audible {
+            continue;
+        }
+        if unattached_note {
+            if carry {
+                state.inbox.words[i].finish(at);
+                said.push((i, Vec::new(), ""));
+            }
             continue;
         }
         let hit_changed: Vec<String> = w
@@ -145,14 +153,9 @@ pub fn say_read(
                 state.inbox.words[i].set_due_tree(tree);
             }
         }
-        // Load `Wait` lazily AFTER updating `due_tree` (M-08), and clear any
-        // leftover `stale_since` if files/main returned to match premise (M-09).
-        let held = if state.awaits(&state.inbox.words[i]) {
-            state.unconfirmed(i, wait(), at)
-        } else {
-            state.clear_stale(i);
-            false
-        };
+        // Pure premise check after updating `due_tree` (M-08).
+        let held = state.awaits(&state.inbox.words[i])
+            && state.is_unconfirmed(&state.inbox.words[i], wait(), at);
         let suffix = stale_suffix(state, &state.inbox.words[i]);
         let w = &mut state.inbox.words[i];
         w.owner.get_or_insert_with(|| agent.to_string());
@@ -164,16 +167,17 @@ pub fn say_read(
         if mentioned.is_empty() {
             continue;
         }
-        w.said.get_or_insert(at);
+        if w.todo {
+            w.finish(at);
+        } else {
+            w.said.get_or_insert(at);
+        }
         said.push((i, mentioned, suffix));
     }
-    let mut message = compose(
+    let message = compose(
         said.iter()
             .map(|(i, files, suffix)| (&state.inbox.words[*i], files.as_slice(), *suffix)),
     );
-    if carry && !state.session.deferred_notes.is_empty() {
-        drain_deferred_notes(state, agent, &mut message);
-    }
     state.tidy();
     if message.is_empty() {
         return Reply::Nothing;
@@ -452,7 +456,6 @@ mod tests {
             p.version = Some("v1".into());
             p.version_tree = Some("t1".into());
             p.main = Some("m1".into());
-            p.stale_since = Some(10);
         }
         s.inbox.words.push(w);
 

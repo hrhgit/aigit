@@ -165,8 +165,7 @@ pub fn turn_end(call: &Call, mut locked: Locked, at: u64) -> Reply {
         subtree_bg: hold::has_confirmed_background_in_subtree(&locked.state, &actor_id, at),
     };
     let plan = decide_turn(input);
-    let config = std::cell::OnceCell::new();
-    let get_config = || config.get_or_init(|| Config::load_for(&call.place));
+    let get_config = || Config::load_for(&call.place);
 
     // All hold updates execute synchronously BEFORE any publish/enqueue/wait.
     apply_hold_action(
@@ -263,7 +262,7 @@ fn finish_lead<'a>(
 
     if plan.land == LandAction::TurnEnd {
         if is_subagent {
-            locked.state.end_other_subagents(actor_id);
+            locked.state.forget_other_agents(actor_id);
         } else {
             locked.state.end_subagents();
         }
@@ -362,7 +361,12 @@ fn finalize_turn_state(
         state.session.idle = IdleState::Busy;
         return;
     }
-    let skipped_todos = continued && !state.unsaid_todos(mains).is_empty();
+    let skipped_todos = continued
+        && state
+            .inbox
+            .words
+            .iter()
+            .any(|w| w.todo && !w.finished() && mains(w.owner.as_deref()));
     match plan.idle {
         IdleMark::Idle { confirmed }
             if !skipped_todos

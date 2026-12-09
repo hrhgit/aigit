@@ -4,9 +4,31 @@
 use super::place::Place;
 use super::premise::Wait;
 use crate::platform;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+/// Per-process cache keyed by git directory so each process reads git config
+/// at most once per repository instead of repeating lazy loads across modules.
+fn process_cache() -> &'static Mutex<HashMap<PathBuf, &'static Config>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static Config>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_or_load(key: PathBuf, load: impl FnOnce() -> Config) -> &'static Config {
+    if let Ok(guard) = process_cache().lock()
+        && let Some(cached) = guard.get(&key)
+    {
+        return cached;
+    }
+    let loaded = Box::leak(Box::new(load()));
+    if let Ok(mut guard) = process_cache().lock() {
+        return guard.entry(key).or_insert(loaded);
+    }
+    loaded
+}
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -56,35 +78,50 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Read settings for a resolved [`Place`], avoiding `git config` when no
-    /// config file mentions `aigit-agent` or `include` (M-21).
-    pub fn load_for(place: &Place) -> Config {
-        match Self::try_load_with_dirs(&place.root, Some(&place.gitdir), Some(&place.common)) {
-            Ok(config) => config,
-            Err(e) => {
-                eprintln!("aigit-agent: {e}");
-                Config::default()
+    /// Read settings for a resolved [`Place`], cached once per repository per
+    /// process and avoiding `git config` when no config file mentions
+    /// `aigit-agent` or `include`.
+    pub fn load_for(place: &Place) -> &'static Config {
+        cache_or_load(place.gitdir.clone(), || {
+            match Self::try_load_with_dirs(&place.root, Some(&place.gitdir), Some(&place.common)) {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!("aigit-agent: {e}");
+                    Config::default()
+                }
             }
-        }
+        })
     }
 
     /// Read with one `git config --null --get-regexp` run in `dir` (skipped via
-    /// fast negative scan when unconfigured, M-21).
+    /// fast negative scan when unconfigured), cached once per repository per process.
     /// Logs genuine git config failures to stderr instead of silently swallowing them,
     /// falling back to defaults so hooks stay fail-open.
-    pub fn load(dir: &Path) -> Config {
-        match Self::try_load(dir) {
-            Ok(config) => config,
-            Err(e) => {
-                eprintln!("aigit-agent: {e}");
-                Config::default()
+    pub fn load(dir: &Path) -> &'static Config {
+        let resolved = resolve_git_dirs(dir);
+        let key = resolved
+            .as_ref()
+            .map(|(g, _)| g.clone())
+            .unwrap_or_else(|| dir.to_path_buf());
+        cache_or_load(key, || {
+            let res = match &resolved {
+                Some((g, c)) => Self::try_load_with_dirs(dir, Some(g), Some(c)),
+                None => Self::try_load_with_dirs(dir, None, None),
+            };
+            match res {
+                Ok(config) => config,
+                Err(e) => {
+                    eprintln!("aigit-agent: {e}");
+                    Config::default()
+                }
             }
-        }
+        })
     }
 
     /// Read with one `git config --null --get-regexp` run in `dir` (skipped via
     /// fast negative scan when unconfigured, M-21).
     /// Missing keys (exit code 1) yield defaults; genuine git/config errors return `Err`.
+    #[cfg(test)]
     pub fn try_load(dir: &Path) -> Result<Config, String> {
         Self::try_load_with_dirs(dir, None, None)
     }

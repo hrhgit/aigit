@@ -1,6 +1,7 @@
 //! Waking an idle session from outside when todos arrive (`tell`, `on-event`),
 //! and managing the repository's wake token (`aigit agent wake-token`).
 
+use super::alarms;
 use super::config::Config;
 use super::deliver;
 use super::place::Place;
@@ -8,7 +9,8 @@ use super::record;
 use super::run::now;
 use super::state::{self, DirState, IdleState, Locked, Woken};
 use super::tell::failure;
-use super::word::mains;
+use super::word::{CORE, mains};
+use super::words;
 use crate::contract::{Host, WakeCall};
 use crate::hosts;
 use aigit_plugin_kit::fsutil;
@@ -182,8 +184,7 @@ fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
             return Ok(locked);
         };
         let at = now();
-        let Some((picked_idx, text)) =
-            deliver::pick_todos(&mut locked.state, mains, config.wait, at)
+        let Some((picked_idx, text)) = deliver::pick_todos(&locked.state, mains, config.wait, at)
         else {
             let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
             if locked.state.inbox.wake_dirty || newly_stirred {
@@ -228,6 +229,13 @@ fn ring_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
             return Ok(locked);
         }
     }
+    // Exhausted all wake passes without settling: clear `wake_dirty` so it
+    // does not stay stranded on disk and surface a computed `wake_failed` alarm.
+    locked.state.inbox.wake_dirty = false;
+    locked
+        .state
+        .put_alarm_word(alarms::WAKE_FAILED, words::ALARM_WAKE_FAILED.to_string());
+    locked.save(true)?;
     Ok(locked)
 }
 
@@ -264,9 +272,10 @@ fn apply_refresh(
     }
 }
 
-/// Apply the wake result only when the directory is still on the same session
-/// we woke, so a new session started during wake I/O never loses its own todos;
-/// only clear `idle` when `hook_seq` has not advanced (avoiding same-second ABA).
+/// Apply the wake result only when the directory is still on the same live
+/// session we woke, so a new session or an ended session during wake I/O never
+/// marks todos finished or writes stale `woken`; only clear `idle` when
+/// `hook_seq` has not advanced (avoiding same-second ABA).
 fn record_wake_outcome(
     state: &mut DirState,
     session: &str,
@@ -276,12 +285,13 @@ fn record_wake_outcome(
     wake_res: Result<(), String>,
 ) {
     deliver::clear_waking(state, picked);
-    if state.session.id.as_deref() != Some(session) {
+    if state.session.id.as_deref() != Some(session) || state.session.ended.is_some() {
         return;
     }
     match wake_res {
         Ok(()) => {
             deliver::finish_picked(state, picked, at);
+            state.withdraw(CORE, alarms::WAKE_FAILED);
             if state.session.hook_seq == hook_seq_before {
                 state.session.idle = IdleState::Busy;
             }
@@ -365,7 +375,7 @@ mod tests {
         record_wake_outcome(&mut st, "s1", 10, &picked, 205, Ok(()));
         assert!(st.session.woken.is_none());
         assert_eq!(st.session.idle.since(), Some(200));
-        assert!(!st.word(TELL, "k").unwrap().done());
+        assert!(!st.word(TELL, "k").unwrap().finished());
 
         // Same-second ABA (M-11): another turn started and became idle at the
         // exact same Unix second (200), advancing hook_seq from 10 to 12.
@@ -379,12 +389,12 @@ mod tests {
             Some(200),
             "same-second ABA must keep idle"
         );
-        assert!(aba.word(TELL, "k").unwrap().done());
+        assert!(aba.word(TELL, "k").unwrap().finished());
 
         // Matching session and unchanged hook_seq clears idle cleanly.
         record_wake_outcome(&mut st, "s2", 10, &picked, 205, Ok(()));
         assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(true));
         assert_eq!(st.session.idle, IdleState::Busy);
-        assert!(st.word(TELL, "k").unwrap().done());
+        assert!(st.word(TELL, "k").unwrap().finished());
     }
 }

@@ -5,9 +5,8 @@
 //! again (`tell --checking`), they wait; confirmed, they are said as usual;
 //! taken back, never; not confirmed in time, said marked as maybe stale.
 //!
-//! Telling whether something moved on needs no clock and no command: the
-//! directory's newest tree is recorded at each step, and main as aigit said
-//! it at the last look (`DirState::repo.main`).
+//! Staleness is a pure function of `word.since + wait.confirm` and
+//! `checking + wait.check` — no `stale_since` state is persisted.
 
 use super::state::DirState;
 use super::word::Word;
@@ -46,57 +45,28 @@ impl DirState {
         self.behind_files(word) || self.behind_main(word)
     }
 
-    /// The word, not done yet, may have to wait for its teller.
+    /// The word, not finished yet, may have to wait for its teller.
     pub fn awaits(&self, word: &Word) -> bool {
-        !word.done() && (self.behind(word) || word.checking().is_some())
+        !word.finished() && (self.behind(word) || word.checking().is_some())
     }
 
-    /// Read-only check whether `word` would wait for its teller at `at`
-    /// without mutating `stale_since` (used by `status.rs` to avoid cloning `DirState`).
+    /// Pure check: whether `word` waits for its teller at `at`.
+    ///
+    /// Behind deadline is `word.since + wait.confirm`; active re-check deadline
+    /// is `checking + wait.check`.
     pub fn is_unconfirmed(&self, word: &Word, wait: Wait, at: u64) -> bool {
         let behind = self.behind(word);
         let checking = word.checking();
         if !behind && checking.is_none() {
             return false;
         }
-        let since = word.stale_since().unwrap_or(at);
         let confirm = if behind {
-            since.saturating_add(wait.confirm)
+            word.since.saturating_add(wait.confirm)
         } else {
             0
         };
         let check = checking.map_or(0, |c| c.saturating_add(wait.check));
         at < confirm.max(check)
-    }
-
-    /// Word `i` waits for its teller now: it is behind and less than
-    /// `confirm` seconds have passed since it was first due while waiting
-    /// (noted now if it was not), or its teller said it is checking it
-    /// again less than `check` seconds ago. When neither behind nor checking,
-    /// any earlier `stale_since` mark is cleared (M-09).
-    pub fn unconfirmed(&mut self, i: usize, wait: Wait, at: u64) -> bool {
-        let behind = self.behind(&self.inbox.words[i]);
-        let checking = self.inbox.words[i].checking();
-        if !behind && checking.is_none() {
-            self.clear_stale(i);
-            return false;
-        }
-        let p = self.inbox.words[i].premise_mut();
-        let since = *p.stale_since.get_or_insert(at);
-        let confirm = if behind {
-            since.saturating_add(wait.confirm)
-        } else {
-            0
-        };
-        let check = checking.map_or(0, |c| c.saturating_add(wait.check));
-        at < confirm.max(check)
-    }
-
-    /// Clear `stale_since` on word `i` when its premise is no longer behind or checking.
-    pub fn clear_stale(&mut self, i: usize) {
-        if let Some(p) = &mut self.inbox.words[i].premise {
-            p.stale_since = None;
-        }
     }
 
     /// The teller says the words under `key` still hold for this version
@@ -123,19 +93,13 @@ impl DirState {
             p.main = Some(main);
         }
         self.settle(i, moved);
-        Some(!self.inbox.words[i].done())
+        Some(!self.inbox.words[i].finished())
     }
 
-    /// The teller looked at word `i` again and spoke: it is not checking
-    /// any more, and the wait starts again if what it holds for changed
-    /// (or nothing is behind any more).
-    pub fn settle(&mut self, i: usize, moved: bool) {
-        let behind = self.behind(&self.inbox.words[i]);
+    /// The teller looked at word `i` again and spoke: it is no longer checking.
+    pub fn settle(&mut self, i: usize, _moved: bool) {
         if let Some(p) = &mut self.inbox.words[i].premise {
             p.checking = None;
-            if moved || !behind {
-                p.stale_since = None;
-            }
         }
     }
 
@@ -144,7 +108,7 @@ impl DirState {
     pub fn checking(&mut self, from: &str, key: &str, at: u64) -> Option<bool> {
         let i = self.find(from, key)?;
         self.inbox.words[i].premise_mut().checking = Some(at);
-        Some(!self.inbox.words[i].done())
+        Some(!self.inbox.words[i].finished())
     }
 }
 
@@ -162,6 +126,7 @@ mod tests {
 
     fn todo() -> Word {
         let mut w = Word::new(TELL, "k", true, vec![], "fix".into());
+        w.since = 1000;
         w.premise_mut().main = Some("m1".into());
         w
     }
@@ -174,16 +139,17 @@ mod tests {
     #[test]
     fn main_moving_on_holds_words_until_confirmed() {
         let mut s = state_with(todo());
-        assert!(!s.unconfirmed(0, WAIT, 1000));
+        assert!(!s.is_unconfirmed(&s.inbox.words[0], WAIT, 1000));
         s.repo.main = Some("m2".into());
         assert!(s.is_unconfirmed(&s.inbox.words[0], WAIT, 1000));
-        assert!(s.unconfirmed(0, WAIT, 1000));
-        assert!(s.unconfirmed(0, WAIT, 1009));
-        assert!(!s.unconfirmed(0, WAIT, 1010), "the wait is over");
-        assert_eq!(s.inbox.words[0].stale_since(), Some(1000));
+        assert!(s.is_unconfirmed(&s.inbox.words[0], WAIT, 1009));
+        assert!(
+            !s.is_unconfirmed(&s.inbox.words[0], WAIT, 1010),
+            "the wait is over"
+        );
         assert_eq!(s.confirm(TELL, "k", None, Some("m2".into())), Some(true));
-        assert!(!s.unconfirmed(0, WAIT, 1011));
-        assert_eq!(s.inbox.words[0].stale_since(), None, "confirmed: not stale");
+        assert!(!s.is_unconfirmed(&s.inbox.words[0], WAIT, 1011));
+        assert!(!s.awaits(&s.inbox.words[0]), "confirmed: not awaiting");
     }
 
     #[test]
@@ -192,17 +158,19 @@ mod tests {
         s.repo.main = Some("m2".into());
         assert_eq!(s.checking(TELL, "k", 1000), Some(true));
         assert!(
-            s.unconfirmed(0, WAIT, 1050),
+            s.is_unconfirmed(&s.inbox.words[0], WAIT, 1050),
             "past confirmWait, still checking"
         );
-        assert!(!s.unconfirmed(0, WAIT, 1100), "past checkWait");
+        assert!(
+            !s.is_unconfirmed(&s.inbox.words[0], WAIT, 1100),
+            "past checkWait"
+        );
         // Checking with nothing moved on holds the words too.
         let mut s = state_with(todo());
         s.checking(TELL, "k", 1000);
-        assert!(s.unconfirmed(0, WAIT, 1001));
+        assert!(s.is_unconfirmed(&s.inbox.words[0], WAIT, 1001));
         s.confirm(TELL, "k", None, Some("m1".into()));
-        assert!(!s.unconfirmed(0, WAIT, 1002));
-        assert_eq!(s.inbox.words[0].stale_since(), None);
+        assert!(!s.is_unconfirmed(&s.inbox.words[0], WAIT, 1002));
         assert_eq!(s.checking(TELL, "none", 1000), None);
     }
 }

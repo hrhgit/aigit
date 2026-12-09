@@ -15,9 +15,10 @@
 //! out again from aigit; non-`NotFound` IO errors propagate so a transient
 //! read error never overwrites live state with a blank file.
 
+use super::alarms;
 use super::conflict;
+use super::look::LandingView;
 use super::outcome;
-use super::run::now;
 use super::word::{CORE, Word};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,18 +151,6 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// One-shot core note that the host could not carry at the moment it was
-/// produced (e.g. agy `PostToolUse`), delivered on that agent's next moment
-/// that can carry `Reply::Context` and cleared on turn/agent/session end (M-16).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct DeferredNote {
-    /// Which agent should receive this note (`""` = main agent).
-    pub agent: String,
-    /// Unformatted core note body (rendered via `words::Message`).
-    pub text: String,
-}
-
 /// One subagent registered in `session.agents`: its parent, last hook time,
 /// whether it has ended, and whether host lineage lookup failed (cached so
 /// subsequent hooks do not re-scan host storage).
@@ -192,13 +181,6 @@ impl AgentRegistry {
 
     pub fn entry_mut(&mut self, id: &str) -> Option<&mut AgentEntry> {
         self.0.get_mut(id)
-    }
-
-    /// Transitional parent lookup for Round 10's unmodified `turn.rs:126`
-    /// (`state.session.agents.get(agent)`).
-    /// Deletion condition: remove once Round 10 updates `turn.rs` to use `entry`/`live_heir`.
-    pub fn get(&self, id: &str) -> Option<&String> {
-        self.0.get(id).map(|e| &e.parent)
     }
 
     pub fn contains_key(&self, id: &str) -> bool {
@@ -308,9 +290,6 @@ pub struct Session {
     /// keyed by agent id so concurrent subagents do not overwrite each other).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub last_files: BTreeMap<String, Vec<String>>,
-    /// One-shot core notes deferred for hosts that cannot reply after a tool.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub deferred_notes: Vec<DeferredNote>,
     /// Last HEAD observed by each agent (`""` = main) at any admitted hook,
     /// used to detect agent-initiated commits without misattributing external commits.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -332,7 +311,6 @@ impl Session {
         self.seen_dirty = true;
         self.agents.clear();
         self.last_files.clear();
-        self.deferred_notes.clear();
         self.agent_heads.clear();
     }
 
@@ -442,16 +420,14 @@ impl LandingTrack {
     }
 }
 
-/// Pending words, alarms, event cursor, and wake coordination.
+/// Pending words, event cursor, and wake coordination.
+/// Alarms are never persisted here; all alarms are computed dynamically in `alarms::compute`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Inbox {
     /// Everything to be said: core words and `tell` words.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub words: Vec<Word>,
-    /// Alarms kept until what caused them goes away.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub alarms: Vec<Alarm>,
     /// Highest kernel event sequence number already applied by `on-event`.
     pub event_seq: i64,
     /// When the event reader first noticed something for this directory.
@@ -475,14 +451,6 @@ pub struct MainConflict {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Alarm {
-    pub kind: String,
-    pub text: String,
-    pub since: u64,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
 pub struct Woken {
     pub at: u64,
     pub ok: bool,
@@ -498,32 +466,42 @@ impl DirState {
         }
     }
 
-    /// Put up an alarm of this kind, unless one is up already.
-    pub fn raise(&mut self, kind: &str, text: String) {
-        if !self.inbox.alarms.iter().any(|a| a.kind == kind) {
-            self.inbox.alarms.push(Alarm {
-                kind: kind.into(),
-                text,
-                since: now(),
-            });
+    /// Whether this directory currently has an open change whose latest version
+    /// has not landed yet (using the kernel `LandingView` when available).
+    pub fn has_unlanded_work(&self, view: Option<&LandingView>) -> bool {
+        match view {
+            Some(v) => v.has_unlanded_work(),
+            None => self.repo.change.is_some() && self.repo.version.is_some(),
         }
     }
 
-    /// Put up or update an alarm of this kind (replacing its text if changed).
-    pub fn set_alarm(&mut self, kind: &str, text: String) {
-        if let Some(existing) = self.inbox.alarms.iter_mut().find(|a| a.kind == kind) {
-            existing.text = text;
-        } else {
-            self.inbox.alarms.push(Alarm {
-                kind: kind.into(),
-                text,
-                since: now(),
-            });
-        }
+    /// Whether the kernel view shows an active in-flight landing request.
+    pub fn has_active_landing(view: Option<&LandingView>) -> bool {
+        view.and_then(|v| v.last_entry.as_ref())
+            .is_some_and(|e| e.kind == "land" && e.is_active())
     }
 
-    pub fn clear_alarm(&mut self, kind: &str) {
-        self.inbox.alarms.retain(|a| a.kind != kind);
+    /// Single predicate shared by `caught_up` (skip writing) and `status` (hide
+    /// dormant `caught-up`): this directory has no unlanded work, no active
+    /// landing request, no main conflict, and the session is either idle or
+    /// quiet past a positive `alarm_after`.
+    pub fn is_idle_without_work(
+        &self,
+        view: Option<&LandingView>,
+        at: u64,
+        alarm_after: impl FnOnce() -> u64,
+    ) -> bool {
+        if self.has_unlanded_work(view)
+            || Self::has_active_landing(view)
+            || self.repo.main_conflict.is_some()
+        {
+            return false;
+        }
+        if self.session.idle.is_idle() {
+            return true;
+        }
+        let lim = alarm_after();
+        lim > 0 && self.session.last_hook > 0 && at.saturating_sub(self.session.last_hook) >= lim
     }
 
     /// Clear every field scoped to an open change. Shared by `events.rs`
@@ -538,8 +516,7 @@ impl DirState {
         self.landing.checked_version = None;
         self.landing.check_starts.clear();
         self.landing.reported_env_entry = None;
-        self.clear_alarm("conflict");
-        self.clear_alarm("land_env");
+        self.withdraw(CORE, alarms::LAND_ENV_ALARM);
         self.withdraw(CORE, conflict::FIRST);
         self.withdraw(CORE, conflict::AGAIN);
         outcome::withdraw_landing_words(self);
@@ -561,7 +538,13 @@ impl DirState {
         }
         self.session.reset_for(new_id);
         self.landing.check_starts.clear();
-        for w in self.inbox.words.iter_mut().filter(|w| w.todo && !w.done()) {
+        self.withdraw(CORE, alarms::WAKE_FAILED);
+        for w in self
+            .inbox
+            .words
+            .iter_mut()
+            .filter(|w| w.todo && !w.finished())
+        {
             w.said = None;
             w.told.clear();
             w.waking_until = None;
