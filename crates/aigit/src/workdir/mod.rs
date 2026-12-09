@@ -96,14 +96,6 @@ impl Describe {
     }
 }
 
-/// Pre-fetched kernel `status` paired with DB change tokens so `report_with`
-/// reuses it only when neither another connection nor this one changed the DB.
-pub struct StatusSnap {
-    pub value: Value,
-    pub dv_before: i64,
-    pub seq_after: i64,
-}
-
 /// What one run did, for the report.
 #[derive(Default)]
 pub struct Outcome {
@@ -112,9 +104,6 @@ pub struct Outcome {
     /// Paths that conflict; nothing was changed because of them.
     pub pending: Vec<String>,
     pub closed: Option<(String, String)>,
-    /// Pre-fetched kernel `status` for this directory's change on the current
-    /// main, reused by `report` only when nothing in the center changed since.
-    pub status: Option<StatusSnap>,
 }
 
 /// Result of attempting to open a work directory without blocking (`open_if_free`).
@@ -145,25 +134,6 @@ pub struct WorkDir {
 
 pub fn ask(store: &Store, req: Value) -> Result<Value> {
     request::handle(store, &req)
-}
-
-pub(super) fn data_version(store: &Store) -> i64 {
-    store.db_data_version()
-}
-
-pub(super) fn has_stale_for(store: &Store, change: &str) -> bool {
-    store.has_stale_for(change)
-}
-
-pub(super) fn ask_status(store: &Store, req: Value) -> Result<StatusSnap> {
-    let dv_before = data_version(store);
-    let value = ask(store, req)?;
-    let seq_after = aigit_core::events::last_event(store).unwrap_or(-1);
-    Ok(StatusSnap {
-        value,
-        dv_before,
-        seq_after,
-    })
 }
 
 /// The items of a JSON array; none when it is not one.
@@ -299,6 +269,12 @@ impl WorkDir {
         self.waiting = Some(waiting);
         self.lock = None;
         Ok(())
+    }
+
+    /// Done moving anything here: from now on this command only reads, and
+    /// lets other commands at the directory while it does.
+    pub(super) fn let_go(&mut self) {
+        self.lock = None;
     }
 
     pub(super) fn resume(&mut self, store: &Store) -> Result<()> {

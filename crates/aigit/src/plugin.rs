@@ -125,7 +125,12 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
     let scratch = hook::scratch(&store.dir, &format!("event-{}", part.unwrap_or("hook")))?;
     let mut told = 0;
     loop {
-        let batch = events::events(store, at, None, BATCH, false, Default::default())?;
+        let ask = events::Ask {
+            since: at,
+            limit: BATCH,
+            ..Default::default()
+        };
+        let batch = events::events(store, &ask)?;
         let events = batch["events"].as_array().cloned().unwrap_or_default();
         let (Some(first), Some(last)) = (events.first(), events.last()) else {
             return Ok(Told::All(told));

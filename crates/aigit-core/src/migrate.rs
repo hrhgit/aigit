@@ -24,8 +24,9 @@ enum Step {
         col: &'static str,
         decl: &'static str,
     },
-    /// Add a column with a default and run an idempotent backfill statement
-    /// in the same migration transaction.
+    /// Add a column with a default and, only when it was added just now,
+    /// fill it in from what the older center has, in the same migration
+    /// transaction (a power cut loses both, and the next open does both).
     ColumnBackfill {
         table: &'static str,
         col: &'static str,
@@ -38,6 +39,12 @@ enum Step {
         table: &'static str,
         col: &'static str,
         ddl: &'static str,
+    },
+    /// Fill a table `SCHEMA` adds from what an older center has: idempotent,
+    /// run with every migration (`INSERT OR IGNORE`).
+    Fill {
+        table: &'static str,
+        sql: &'static str,
     },
 }
 
@@ -102,6 +109,51 @@ const STEPS: &[Step] = &[
                    UPDATE queue SET kind='rollback'
                      WHERE kind='land' AND id IN (SELECT entry FROM rollbacks);",
     },
+    // 2026-12-11: `origins` keeps where a change is published from as
+    // columns, and `attached`: the directory that published it last is
+    // still at work on it (`publish` with `dir` sets it, every close clears
+    // it in the same write). An older center said so only through events;
+    // a change is taken for attached when it is open and no landing of it
+    // was taken back since it was last published from there.
+    col("origins", "machine", "TEXT"),
+    col("origins", "dir_id", "TEXT"),
+    col("origins", "git_dir", "TEXT"),
+    Step::ColumnBackfill {
+        table: "origins",
+        col: "attached",
+        decl: "INTEGER NOT NULL DEFAULT 0",
+        backfill: "UPDATE origins SET
+                     machine = CASE WHEN json_valid(dir) AND json_type(dir, '$.machine')='text'
+                                    THEN json_extract(dir, '$.machine') END,
+                     dir_id = CASE WHEN json_valid(dir) AND json_type(dir, '$.id')='text'
+                                   THEN json_extract(dir, '$.id') END,
+                     git_dir = CASE WHEN json_valid(dir) AND json_type(dir, '$.git_dir')='text'
+                                    THEN json_extract(dir, '$.git_dir') END;
+                   UPDATE origins SET attached=1
+                     WHERE change_id IN (SELECT id FROM changes WHERE state='open')
+                       AND NOT EXISTS (SELECT 1 FROM landings l
+                                       JOIN reverted r ON r.landing=l.main_commit
+                                       WHERE l.change_id=origins.change_id
+                                         AND r.created>=origins.time);",
+    },
+    // 2026-12-11: `asked`, the entry each queue request got, for good. An
+    // older center knew only the request that put an entry in line; the
+    // content is known for those still in `requests`.
+    Step::Fill {
+        table: "asked",
+        sql: "INSERT OR IGNORE INTO asked(request_id, entry, version, digest)
+              SELECT q.request_id, q.id, q.version,
+                     COALESCE((SELECT r.digest FROM requests r WHERE r.id=q.request_id), '')
+              FROM queue q WHERE q.request_id IS NOT NULL ORDER BY q.id",
+    },
+    // 2026-12-11: `events_change_kind` (`change_id, seq, kind`) takes the place
+    // of `events_change` (`change_id, seq`): a read of one change's events
+    // that leaves some kinds out tells them from the index, not the rows
+    // (wdreview M12).
+    Step::Fill {
+        table: "events",
+        sql: "DROP INDEX IF EXISTS events_change",
+    },
 ];
 
 fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
@@ -130,6 +182,12 @@ fn hash_slice(mut h: u64, steps: &[Step]) -> u64 {
                     h = fnv_more(h, b"\0");
                 }
             }
+            Step::Fill { table, sql } => {
+                for part in ["fill", *table, *sql] {
+                    h = fnv_more(h, part.as_bytes());
+                    h = fnv_more(h, b"\0");
+                }
+            }
         }
     }
     h
@@ -145,33 +203,38 @@ fn has_column(db: &Connection, table: &str, col: &str) -> Result<bool> {
     Ok(db.query_row(&sql, [col], |r| r.get(0))?)
 }
 
-/// Add `col` to `table` unless it has it.
-fn ensure_column(db: &Connection, table: &str, col: &str, decl: &str) -> Result<()> {
-    if !has_column(db, table, col)? {
-        db.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+/// Add `col` to `table` unless it has it. Says whether it did.
+fn ensure_column(db: &Connection, table: &str, col: &str, decl: &str) -> Result<bool> {
+    if has_column(db, table, col)? {
+        return Ok(false);
     }
-    Ok(())
+    db.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"), [])?;
+    Ok(true)
 }
 
 /// Apply every migration step in `STEPS` inside an existing write transaction.
 pub(crate) fn apply(db: &Connection) -> Result<()> {
     for step in STEPS {
         match step {
-            Step::Column { table, col, decl } => ensure_column(db, table, col, decl)?,
+            Step::Column { table, col, decl } => {
+                ensure_column(db, table, col, decl)?;
+            }
             Step::ColumnBackfill {
                 table,
                 col,
                 decl,
                 backfill,
             } => {
-                ensure_column(db, table, col, decl)?;
-                db.execute_batch(backfill)?;
+                if ensure_column(db, table, col, decl)? {
+                    db.execute_batch(backfill)?;
+                }
             }
             Step::RebuildCache { table, col, ddl } => {
                 if !has_column(db, table, col)? {
                     db.execute_batch(ddl)?;
                 }
             }
+            Step::Fill { sql, .. } => db.execute_batch(sql)?,
         }
     }
     Ok(())
@@ -220,6 +283,7 @@ mod tests {
                 Step::RebuildCache { table, col, ddl } => {
                     extended.push(Step::RebuildCache { table, col, ddl })
                 }
+                Step::Fill { table, sql } => extended.push(Step::Fill { table, sql }),
             }
         }
         extended.push(col("meta", "extra", "TEXT"));
@@ -236,6 +300,7 @@ mod tests {
                 Step::Column { table, col, .. }
                 | Step::ColumnBackfill { table, col, .. }
                 | Step::RebuildCache { table, col, .. } => (*table, *col),
+                Step::Fill { .. } => continue,
             };
             let sql =
                 format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)");
@@ -320,14 +385,25 @@ mod tests {
             latest_open_plan.contains("change_id=? AND seq=?"),
             "latest_open must point-seek on (change_id, seq): {latest_open_plan}"
         );
-        // #24: `publish::events` with a change filter must use `events_change` via MULTI-INDEX OR.
+        // wdfixk M2: which changes this machine's directories are at work on
+        // is one partial-index seek, whatever the events or the closed changes.
+        db.execute_batch(crate::store::LATE_INDEXES).unwrap();
+        let attached = plan(
+            "SELECT change_id FROM origins WHERE attached=1 AND machine='m' AND dir_id='d' LIMIT 2",
+        );
+        assert!(attached.contains("origins_attached"), "{attached}");
+        let here = plan(
+            "SELECT change_id FROM origins WHERE attached=1 AND machine='m' AND git_dir IS NOT NULL",
+        );
+        assert!(here.contains("origins_attached"), "{here}");
+        // #24: `publish::events` with a change filter must use `events_change_kind` via MULTI-INDEX OR.
         let events_plan = plan(
             "SELECT seq, time, kind, change_id, data FROM events
              WHERE seq>0 AND seq<=100 AND (change_id='c1' OR change_id IS NULL)
              ORDER BY seq LIMIT 100",
         );
         assert!(
-            events_plan.contains("events_change"),
+            events_plan.contains("events_change_kind"),
             "events query should use events_change index: {events_plan}"
         );
     }
@@ -385,5 +461,75 @@ mod tests {
                 (3, "rollback".to_string()),
             ]
         );
+    }
+
+    /// An older center's `origins` (JSON only) and queue request numbers:
+    /// the columns are filled from the JSON (text only, broken JSON passed
+    /// over), `attached` from the facts git can give again (open, and no
+    /// landing of it taken back since it was published), and `asked` from
+    /// the entries' own request numbers. A migration cut short by a power
+    /// cut is one transaction lost: done again whole next time.
+    #[test]
+    fn older_origins_and_queue_numbers_are_brought_up() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute_batch(
+            "DROP TABLE origins;
+             CREATE TABLE origins(change_id TEXT PRIMARY KEY, dir TEXT NOT NULL, time INTEGER NOT NULL);
+             INSERT INTO changes(id, title, name, state, created) VALUES
+               ('c1', 't', 'n', 'open', 1), ('c2', 't', 'n', 'closed', 1),
+               ('c3', 't', 'n', 'open', 1), ('c4', 't', 'n', 'open', 1),
+               ('c5', 't', 'n', 'open', 1);
+             INSERT INTO origins VALUES
+               ('c1', '{\"machine\":\"m\",\"git_dir\":\"w/1\",\"id\":\"d1\"}', 10),
+               ('c2', '{\"machine\":\"m\",\"git_dir\":\"w/2\",\"id\":\"d2\"}', 10),
+               ('c3', '{\"machine\":\"m\",\"git_dir\":\"w/3\",\"id\":\"d3\"}', 10),
+               ('c4', '{\"machine\":\"m\",\"git_dir\":\"w/4\",\"id\":\"d4\"}', 50),
+               ('c5', '{broken', 10);
+             INSERT INTO landings(main_commit, change_id, version, created) VALUES
+               ('L3', 'c3', 'v3', 5), ('L4', 'c4', 'v4', 5);
+             INSERT INTO reverted(landing, main_commit, created) VALUES ('L3', 'R3', 20), ('L4', 'R4', 20);
+             INSERT INTO queue(change_id, version, state, enqueued, updated, request_id)
+               VALUES ('c1', 'v1', 'queued', 1, 1, 'r1'), ('c1', 'v0', 'landed', 1, 1, NULL);
+             INSERT INTO requests(id, digest, response, time) VALUES ('r1', 'd-r1', '{}', 1);",
+        )
+        .unwrap();
+        // Cut short: nothing of it stays.
+        {
+            let tx =
+                rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)
+                    .unwrap();
+            apply(&tx).unwrap();
+            drop(tx);
+        }
+        assert!(!has_column(&db, "origins", "attached").unwrap());
+        columns(&db).unwrap();
+        columns(&db).unwrap(); // and again: nothing changes
+        type Row = (String, Option<String>, Option<String>, Option<String>, i64);
+        let got: Vec<Row> = crate::store::rows(
+            &db,
+            "SELECT change_id, machine, dir_id, git_dir, attached FROM origins ORDER BY change_id",
+            [],
+        )
+        .unwrap();
+        let s = |v: &str| Some(v.to_string());
+        assert_eq!(
+            got,
+            vec![
+                ("c1".into(), s("m"), s("d1"), s("w/1"), 1),
+                ("c2".into(), s("m"), s("d2"), s("w/2"), 0),
+                ("c3".into(), s("m"), s("d3"), s("w/3"), 0),
+                ("c4".into(), s("m"), s("d4"), s("w/4"), 1),
+                ("c5".into(), None, None, None, 1),
+            ]
+        );
+        let asked: Vec<(String, i64, String, String)> = crate::store::rows(
+            &db,
+            "SELECT request_id, entry, version, digest FROM asked",
+            [],
+        )
+        .unwrap();
+        assert_eq!(asked, vec![("r1".into(), 1, "v1".into(), "d-r1".into())]);
+        db.execute_batch(crate::store::LATE_INDEXES).unwrap();
     }
 }

@@ -1,7 +1,7 @@
 //! Closing a work directory's change once its files match main (`end_if_done`),
 //! and finalizing a catch-up/follow once main is in the files (`taken_in`).
 use super::state::LastLanded;
-use super::{StatusSnap, WorkDir, ask, ask_status, text};
+use super::{WorkDir, ask, text};
 use aigit_core::error::Result;
 use aigit_core::store::{MAIN, Store, failpoint, test_pause};
 use serde_json::{Value, json};
@@ -12,7 +12,6 @@ pub(super) struct ClosedChange {
     pub reason: String,
     pub title: String,
     pub landed_main: Option<String>,
-    pub status: StatusSnap,
 }
 
 /// Whether `st` records a reverted landing whose revert commit is not yet an
@@ -59,6 +58,7 @@ pub(super) fn end_if_done(
     if tree != store.git.tree_of(main)? {
         return Ok(None);
     }
+    // A status the caller has just read for this change (`spread`), or read now.
     let fetched;
     let st = match known_status {
         Some(st) if st["change"]["id"].as_str() == Some(change.as_str()) => st,
@@ -94,8 +94,8 @@ pub(super) fn end_if_done(
         "empty"
     };
     let req = json!({"op": "close", "change": change, "reason": reason, "unless_queued": true});
-    let closed = ask_status(store, req)?;
-    if closed.value["change"]["state"] == "open" {
+    let closed = ask(store, req)?;
+    if closed["change"]["state"] == "open" {
         return Ok(None);
     }
     failpoint("close_forget");
@@ -107,7 +107,6 @@ pub(super) fn end_if_done(
         reason: reason.to_string(),
         title,
         landed_main,
-        status: closed,
     }))
 }
 

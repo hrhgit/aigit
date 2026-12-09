@@ -7,7 +7,7 @@ mod origins;
 mod reconcile;
 
 pub use db::{failpoint, lock_at, now, test_pause, try_take, usable_dir};
-pub use origins::LocalOrigin;
+pub use origins::{LegacyOrigin, LocalOrigin};
 
 pub(crate) use db::{
     column, event, fnv, fnv_more, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
@@ -89,7 +89,7 @@ CREATE TABLE IF NOT EXISTS dropped(
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS events_change ON events(change_id, seq);
+CREATE INDEX IF NOT EXISTS events_change_kind ON events(change_id, seq, kind);
 CREATE TABLE IF NOT EXISTS conflicts(
   a TEXT NOT NULL, b TEXT NOT NULL, a_version TEXT NOT NULL, b_version TEXT NOT NULL,
   paths TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(a, b));
@@ -105,11 +105,15 @@ CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
 CREATE INDEX IF NOT EXISTS queue_change ON queue(change_id, id);
 CREATE INDEX IF NOT EXISTS queue_candidate ON queue(candidate) WHERE candidate IS NOT NULL;
 CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS asked(
+  request_id TEXT PRIMARY KEY, entry INTEGER NOT NULL, version TEXT NOT NULL, digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS merges(
   rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
   PRIMARY KEY(rules, base, ours, theirs));
-CREATE TABLE IF NOT EXISTS origins(change_id TEXT PRIMARY KEY, dir TEXT NOT NULL, time INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS origins(
+  change_id TEXT PRIMARY KEY, dir TEXT NOT NULL, time INTEGER NOT NULL,
+  machine TEXT, dir_id TEXT, git_dir TEXT, attached INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS diffs(
   a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
@@ -119,11 +123,18 @@ CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 ";
 
+/// Indexes over columns an older center gains only in `migrate.rs`: made
+/// after the migration steps, so that an older center has those columns.
+pub(crate) const LATE_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS origins_attached ON origins(machine, dir_id) WHERE attached=1;
+";
+
 /// What `SCHEMA` and the migration steps (`migrate.rs`) together are, in the
 /// 31 bits SQLite keeps for it (`user_version`).
 pub(crate) fn schema_mark() -> i64 {
     let h = fnv_more(fnv(SCHEMA.as_bytes()), b"\0");
     let h = crate::migrate::hash_steps(h);
+    let h = fnv_more(fnv_more(h, LATE_INDEXES.as_bytes()), b"\0");
     (h & 0x7fff_ffff) as i64
 }
 
@@ -376,26 +387,6 @@ impl Store {
         db::is_live_landing(&self.db, commit)
     }
 
-    /// SQLite `PRAGMA data_version` for this connection.
-    /// Temporary helper for CLI `StatusSnap`; remove when `wdfixk` removes `StatusSnap`.
-    pub fn db_data_version(&self) -> i64 {
-        self.db
-            .query_row("PRAGMA data_version", [], |r| r.get(0))
-            .unwrap_or(0)
-    }
-
-    /// Whether a conflict refresh is owed for `change` (or for all changes).
-    /// Temporary helper for CLI `StatusSnap`; remove when `wdfixk` removes `StatusSnap`.
-    pub fn has_stale_for(&self, change: &str) -> bool {
-        self.db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM stale WHERE change_id='' OR change_id=?1)",
-                [change],
-                |r| r.get::<_, bool>(0),
-            )
-            .unwrap_or(true)
-    }
-
     /// Make sure the events up to `seq` survive a power cut. Commits are not
     /// each waited onto the disk (`synchronous=NORMAL`: as with git, the last
     /// moments before a power cut may be lost). Sequence numbers that leave
@@ -436,17 +427,31 @@ impl Store {
     }
 
     /// Everything written up to now is on the disk, and `key` says up to `seq`.
+    /// Only ever raised: looked at again inside the write, so two that race
+    /// cannot put it back below what the other made durable (wdreview M11).
     fn durable(&self, key: &str, seq: i64) -> Result<()> {
         if seq <= 0 || self.durable_at(key)? >= seq {
             return Ok(());
         }
+        test_pause("durable_checked");
         // The level of waiting is the connection's, taken at commit: an
         // outer write would commit without it.
         debug_assert!(self.db.is_autocommit(), "durable inside a write");
         // Written only this way, so what it says is on the disk, and so is
         // everything written before it.
         self.db.execute_batch("PRAGMA synchronous=FULL")?;
-        let written = self.write(|db| meta_set(db, key, &seq.to_string()));
+        // Read again under the lock, and only ever raised (M11). A number
+        // past the newest event was never handed out by us (a `since` past
+        // the end comes back as its `next`): nothing to make durable.
+        let written = self.write(|db| {
+            let now: i64 = meta_get(db, key)?.and_then(|v| v.parse().ok()).unwrap_or(0);
+            let top: i64 =
+                db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
+            if now < seq && seq <= top {
+                meta_set(db, key, &seq.to_string())?;
+            }
+            Ok(())
+        });
         self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
         written
     }
@@ -538,6 +543,7 @@ fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
     crate::migrate::apply(&tx)?;
+    tx.execute_batch(LATE_INDEXES)?;
     tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     if write_format {
         meta_new(&tx, "format", FORMAT)?;

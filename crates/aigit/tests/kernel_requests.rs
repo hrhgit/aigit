@@ -1,5 +1,5 @@
 //! Kernel request idempotency, request_id reuse and concurrency, crash
-//! rollback, expiry, and protocol/format validation
+//! rollback, expiry of answers, and protocol/format validation
 //! (docs/core/acceptance.md #4, #108, #109, #114, #115, #127;
 //! docs/core/commands.md).
 mod common;
@@ -236,40 +236,6 @@ fn a_request_without_an_answer_leaves_no_queue_entry() {
 }
 
 #[test]
-fn request_answers_older_than_seven_days_are_replaced() {
-    let lab = Lab::new("request-expiry");
-    let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
-    let version = entry["version"].as_str().unwrap();
-    let first = lab.request(json!({
-        "op": "enqueue", "change": entry["change"], "version": version,
-        "message": "old", "request_id": "expires"
-    }));
-    assert_eq!(first.code, 0, "{}", first.out);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute(
-        "UPDATE requests SET time=?1 WHERE id='expires'",
-        [unix_now() - 7 * 86400 - 1],
-    )
-    .unwrap();
-    drop(db);
-
-    let replay = lab.request(json!({
-        "op": "enqueue", "change": entry["change"], "version": version,
-        "message": "new", "request_id": "expires"
-    }));
-    assert_eq!(replay.code, 0, "{}", replay.out);
-    assert_ne!(replay.json["error"], "request_reused");
-    // The refreshed record now carries a digest, so reusing the same id with
-    // different content is rejected.
-    let conflict = lab.request(json!({
-        "op": "enqueue", "change": entry["change"], "version": version,
-        "message": "other", "request_id": "expires"
-    }));
-    assert_ne!(conflict.code, 0, "{}", conflict.out);
-    assert_eq!(conflict.json["error"], "request_reused", "{}", conflict.out);
-}
-
-#[test]
 fn a_request_written_for_a_newer_way_is_refused() {
     let lab = Lab::new("protocol");
     let (_w, change, _entry) = queued(&lab, "w1", 2, "two");
@@ -457,8 +423,9 @@ fn main_and_status_expose_machine_and_merge_rules_before_first_publish() {
     assert_eq!(req_st["merge_rules"], rules2.as_str(), "{req_st}");
 }
 
-// #7: Phase 3 finish_post 不重读整个 status：并发发布了新版本或关闭改动时，原 request_id
-// 应答和缓存都保持提交时的版本与状态，只在本版本仍是最新且改动仍开放时回填 conflicts。
+// #7 / wdreview M13: `publish` 的回答是冲突重算之后读的现状（加上 `added`），同号重发也一样：
+// 并发发布了新版本，回答里的 `version` 是更新的那一版（发的人按 `commit` 认出自己的不再是最新）；
+// 并发关闭了改动，回答说已关。存下的回答不回填。
 #[test]
 fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_updates() {
     let lab = Lab::new("pub-finish-race");
@@ -498,8 +465,8 @@ fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_u
         t1.join().unwrap()
     });
     assert_eq!(res1.code, 0, "{} {}", res1.out, res1.err);
-    assert_eq!(res1.json["version"]["commit"], v1.as_str(), "{}", res1.out);
-    assert_eq!(res1.json["versions"], 1, "{}", res1.out);
+    assert_eq!(res1.json["version"]["commit"], v2.as_str(), "{}", res1.out);
+    assert_eq!(res1.json["versions"], 2, "{}", res1.out);
     assert_eq!(res1.json["added"], true, "{}", res1.out);
     assert_eq!(lab.request(req1).json, res1.json);
 
@@ -535,7 +502,7 @@ fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_u
         t2.join().unwrap()
     });
     assert_eq!(res2.code, 0, "{} {}", res2.out, res2.err);
-    assert_eq!(res2.json["change"]["state"], "open", "{}", res2.out);
+    assert_eq!(res2.json["change"]["state"], "closed", "{}", res2.out);
     assert_eq!(
         res2.json["version"]["commit"],
         v2_1.as_str(),

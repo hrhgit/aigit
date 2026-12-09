@@ -212,7 +212,12 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
     // Every command first looks at what git has done to the branch `main`
     // since the last one (`mirror/align.rs`). If that cannot be done, the command
     // works with main as it is: nothing it does depends on the branch.
+    // Done once a process: a stream of requests (`request --stream`) asks
+    // for the center before each line.
     let center = || -> Result<&Store> {
+        if let Some(store) = opened.get() {
+            return Ok(store);
+        }
         let _ = opened.set(Store::discover(&dir)?);
         let store = opened.get().expect("opened the center");
         // Whoever was named since the last command is told of events from

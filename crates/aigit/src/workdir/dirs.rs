@@ -1,5 +1,5 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
-use super::origin::open_local_origins;
+use super::origin::attached_here;
 use super::state::dir_there;
 use super::{WorkDir, ask, items};
 use crate::mirror::branch::worktrees;
@@ -56,7 +56,9 @@ pub fn dirs(store: &Store) -> Result<Value> {
     Ok(json!({"dirs": found}))
 }
 
-/// Close the changes of this machine's work directories that are gone: git no
+/// Close the changes this machine's work directories are at work on
+/// (`origins.attached`, the record `worked_here` reads too) whose directory
+/// is gone: git no
 /// longer has the directory (`git worktree remove`, or `git worktree prune`
 /// after it was deleted), or the one there now is a later one of the same
 /// name (it has another id, or none). What a directory remembers is not
@@ -70,7 +72,7 @@ pub fn dirs(store: &Store) -> Result<Value> {
 pub fn close_gone(store: &Store) -> Result<Vec<String>> {
     let mut closed = vec![];
     let mut checked: HashMap<(String, Option<String>), bool> = HashMap::new();
-    for origin in open_local_origins(store)? {
+    for origin in attached_here(store)? {
         let key = (origin.git_dir, origin.id);
         let alive = *checked
             .entry(key)

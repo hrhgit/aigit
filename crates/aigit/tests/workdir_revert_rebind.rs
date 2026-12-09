@@ -93,7 +93,7 @@ fn reopened_single_version_change_is_not_closed_as_empty_by_sync() {
 }
 
 #[test]
-fn reopened_change_is_not_rebound_even_if_work_state_file_is_lost_yet_closes_when_gone() {
+fn reopened_change_is_not_rebound_even_if_work_state_file_is_lost_nor_closed_when_gone() {
     let lab = Lab::new("revert-rebind-lost-state");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -115,12 +115,13 @@ fn reopened_change_is_not_rebound_even_if_work_state_file_is_lost_yet_closes_whe
         "missing state file must not rebind already-closed-and-reopened change: {st}"
     );
 
-    // Removing w1 still closes reopened c1 via origins (`close_gone`).
+    // w1 is not at work on reopened c1 (`origins.attached`, the one record
+    // `worked_here` and `close_gone` both read): removing w1 leaves it open
+    // for whoever takes it up (review M5).
     lab.git(
         &repo,
         &["worktree", "remove", "--force", w1.to_str().unwrap()],
     );
     let shown = lab.ok(&repo, &["show", &c1]);
-    assert_eq!(shown["change"]["state"], "closed", "{shown}");
-    assert_eq!(shown["change"]["close_reason"], "gone", "{shown}");
+    assert_eq!(shown["change"]["state"], "open", "{shown}");
 }

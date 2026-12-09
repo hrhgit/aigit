@@ -1,44 +1,54 @@
-//! Reading local work-directory origins from the kernel's `origins` table,
-//! plus one-shot transitional migration of legacy CLI `meta["dir:<change>"]` rows.
+//! Which changes this machine's work directories are at work on, as the
+//! kernel's `origins` says (`attached`), plus one-shot transitional migration
+//! of legacy CLI `meta["dir:<change>"]` rows.
 use aigit_core::error::Result;
-use aigit_core::store::{LocalOrigin, Store};
+use aigit_core::store::{LegacyOrigin, LocalOrigin, Store};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-/// Open changes originating from work directories on this machine, read from
-/// the kernel's `origins` table joined with `changes`.
-pub(super) fn open_local_origins(store: &Store) -> Result<Vec<LocalOrigin>> {
+/// The changes this machine's work directories are at work on, but for
+/// those with a landing on its way.
+pub(super) fn attached_here(store: &Store) -> Result<Vec<LocalOrigin>> {
     migrate_legacy_dir_meta(store)?;
     let machine = store.machine_id()?;
-    store.open_local_origins(&machine)
+    store.attached_on(&machine)
 }
 
-/// Open changes originating from the work directory with `dir_id` on this
-/// machine that have never been closed (nor reopened by a revert). Used only
-/// by `worked_here()` to recover a lost/corrupted/rewound `aigit-work.json`
-/// without rebinding a directory to a change it already finished and forgot.
-pub(super) fn unclosed_dir_changes(store: &Store, dir_id: &str) -> Result<Vec<String>> {
+/// The changes the work directory with `dir_id` on this machine is at work
+/// on. Used by `worked_here()` to recover a lost/corrupted/rewound
+/// `aigit-work.json`: by the same record `close_gone` reads, so a change
+/// this directory finished (closed, or opened again by a revert since) is
+/// not bound to it again.
+pub(super) fn attached_to(store: &Store, dir_id: &str) -> Result<Vec<String>> {
     migrate_legacy_dir_meta(store)?;
     let machine = store.machine_id()?;
-    store.unclosed_dir_changes(&machine, dir_id)
+    store.attached_to(&machine, dir_id)
 }
 
 /// Transitional compat: migrate legacy `meta["dir:<change>"]` rows written by
 /// older CLIs (both `{"dir","id"}` JSON and pre-`a7409bf` raw paths) into the
-/// kernel's `origins` table once, then remove all `dir:*` keys from `meta`.
+/// kernel's `origins` table once, removing exactly the keys migrated. Looked
+/// for once per process.
 ///
 /// Delete when `FORMAT` (`crates/aigit-core/src/store/mod.rs`) is next raised:
 /// centers from older versions will no longer be opened then.
 fn migrate_legacy_dir_meta(store: &Store) -> Result<()> {
+    thread_local! {
+        static DONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if DONE.with(std::cell::Cell::get) {
+        return Ok(());
+    }
     let legacy = store.legacy_dir_metas()?;
     if legacy.is_empty() {
+        DONE.with(|d| d.set(true));
         return Ok(());
     }
     let machine = store.machine_id()?;
     let common = &store.git.common;
     // Resolve worktree paths from disk outside the SQLite write lock.
-    let prepared: Vec<(String, String)> = legacy
+    let prepared: Vec<LegacyOrigin> = legacy
         .into_iter()
         .map(|(key, note)| {
             let change = key["dir:".len()..].to_string();
@@ -50,10 +60,19 @@ fn migrate_legacy_dir_meta(store: &Store) -> Result<()> {
                 "git_dir": git_dir,
                 "id": id,
             });
-            (change, dir.to_string())
+            LegacyOrigin {
+                key,
+                change,
+                dir: dir.to_string(),
+                machine: machine.clone(),
+                git_dir,
+                id,
+            }
         })
         .collect();
-    store.apply_legacy_dir_origins(&prepared)
+    store.apply_legacy_dir_origins(&prepared)?;
+    DONE.with(|d| d.set(true));
+    Ok(())
 }
 
 fn parse_legacy_note(note: &str) -> (String, Option<String>) {

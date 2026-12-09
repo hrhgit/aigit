@@ -301,13 +301,21 @@ impl WorkDir {
 
     /// No change is noted here (what this directory remembers was lost, or
     /// put back to an older copy), while the center's `origins` notes this
-    /// very directory (its id) as where an open change that was never closed
-    /// is published from: that is the change worked on here.
+    /// very directory (its id) as at work on a change (`attached`): that is
+    /// the change worked on here.
     fn worked_here(&mut self, store: &Store, quiet: bool) {
         let Some(me) = dir_id(&self.gitdir) else {
             return; // nothing was ever published from here
         };
-        let open = super::origin::unclosed_dir_changes(store, &me).unwrap_or_default();
+        let open = match super::origin::attached_to(store, &me) {
+            Ok(open) => open,
+            Err(e) => {
+                if !quiet {
+                    eprintln!("aigit: 没能查中心记着这个目录在做哪个改动：{}", e.message);
+                }
+                return;
+            }
+        };
         // Two of them cannot both be this directory's: left for a person.
         let [change] = open.as_slice() else {
             return;
@@ -330,6 +338,17 @@ impl WorkDir {
                         self.state.labels.insert(k.clone(), val.to_string());
                     }
                 }
+            }
+            // What it noted last is lost with the rest: the change's newest
+            // version is taken for it (`recall` would take the first, which
+            // is right only for a change that never got further).
+            let v = &st["version"];
+            if let (Some(c), Some(t), Some(b)) =
+                (v["commit"].as_str(), v["tree"].as_str(), v["base"].as_str())
+            {
+                self.state.last_version = Some(c.to_string());
+                self.state.last_tree = Some(t.to_string());
+                self.state.last_base = Some(b.to_string());
             }
         }
         if self.state.cursor == 0 {

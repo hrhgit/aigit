@@ -4,6 +4,7 @@
 use crate::text::{entry_line, s, short};
 use aigit_core::error::Error;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 
 /// How many alarms of one plugin `aigit status` lists; it counts the rest.
 const SHOWN: usize = 3;
@@ -152,15 +153,18 @@ pub(crate) fn alarm_lines(r: &Value) -> Vec<String> {
             ));
             continue;
         }
-        let said: Vec<&Value> = items(&p["alarms"]).collect();
+        let mut said: Vec<&Value> = items(&p["alarms"]).collect();
         let count = (p["alarm_count"].as_u64().unwrap_or(0) as usize).max(said.len());
+        let whose = Whose::of(&r["workdir"], &said);
+        // This directory's first, so the few shown are the ones about it.
+        said.sort_by_key(|a| !whose.here(a));
         for a in said.iter().take(SHOWN) {
             let text = s(&a["text"]).lines().next().unwrap_or("");
             let text = match text.is_empty() {
                 true => s(&a["kind"]),
                 false => text,
             };
-            alarms.push(format!("  aigit-{name}：{text}"));
+            alarms.push(format!("  aigit-{name}：{}", whose.label(a, text)));
         }
         let shown = said.len().min(SHOWN);
         if count > shown {
@@ -177,6 +181,68 @@ pub(crate) fn alarm_lines(r: &Value) -> Vec<String> {
     }
     out.extend(failed);
     out
+}
+
+/// Which directory a plugin's alarm is about (its `dir`, a path; none: the
+/// repository's as a whole): this one, or another one named by the last part
+/// of its path (the whole path where two share that).
+struct Whose {
+    here: Option<PathBuf>,
+    dirs: Vec<String>,
+}
+
+impl Whose {
+    fn of(workdir: &Value, alarms: &[&Value]) -> Whose {
+        let here = workdir.as_str().map(same_form);
+        let dirs = alarms
+            .iter()
+            .filter_map(|a| a["dir"].as_str().map(str::to_string))
+            .collect();
+        Whose { here, dirs }
+    }
+
+    fn here(&self, a: &Value) -> bool {
+        let dir = a["dir"].as_str().map(same_form);
+        dir.is_some() && dir == self.here
+    }
+
+    fn label(&self, a: &Value, text: &str) -> String {
+        let Some(dir) = a["dir"].as_str() else {
+            return text.to_string();
+        };
+        if self.here(a) {
+            return format!("本目录：{text}");
+        }
+        let base = |d: &str| {
+            Path::new(d)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        };
+        let name = match base(dir) {
+            Some(b)
+                if self
+                    .dirs
+                    .iter()
+                    .all(|d| d == dir || base(d).as_deref() != Some(b.as_str())) =>
+            {
+                b
+            }
+            _ => dir.to_string(),
+        };
+        let said = format!("目录 {name}：");
+        // Transition: aigit-agent put the label into `text` itself
+        // (followups 126). Can go once the aigit-agent installed everywhere
+        // leaves `text` as it is.
+        match text.starts_with(&said) {
+            true => text.to_string(),
+            false => format!("{said}{text}"),
+        }
+    }
+}
+
+/// A path written the one way, so two ways of writing it compare equal.
+fn same_form(dir: &str) -> PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|_| PathBuf::from(dir))
 }
 
 fn items(v: &Value) -> impl Iterator<Item = &Value> {
@@ -208,6 +274,23 @@ mod tests {
         assert_eq!(lines[3], "  aigit-agent：第 3 条");
         assert_eq!(lines[4], "  aigit-agent：还有 2 条（aigit agent status）");
         assert_eq!(lines.len(), 5);
+    }
+
+    #[test]
+    fn plugin_alarms_say_which_directory_this_one_first() {
+        let r = json!({"workdir": "/no/such/repo/w1", "plugins": [{"name": "agent", "ok": true,
+        "alarms": [
+            {"kind": "k", "text": "别处的", "dir": "/no/such/repo/w2"},
+            {"kind": "k", "text": "目录 w3：说过了", "dir": "/no/such/repo/w3"},
+            {"kind": "k", "text": "同名", "dir": "/no/such/other/w2"},
+            {"kind": "k", "text": "这里的", "dir": "/no/such/repo/w1"},
+            {"kind": "k", "text": "整个仓库的"},
+        ]}]});
+        let lines = alarm_lines(&r);
+        assert_eq!(lines[1], "  aigit-agent：本目录：这里的");
+        assert_eq!(lines[2], "  aigit-agent：目录 /no/such/repo/w2：别处的");
+        assert_eq!(lines[3], "  aigit-agent：目录 w3：说过了");
+        assert_eq!(lines[4], "  aigit-agent：还有 2 条（aigit agent status）");
     }
 
     #[test]

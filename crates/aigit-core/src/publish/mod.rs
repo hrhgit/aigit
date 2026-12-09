@@ -1,9 +1,9 @@
 //! Duty 1: record the versions of a change and what each is based on.
 mod latest;
 mod query;
-pub use crate::events::{Kinds, events, last_event, peek_events};
+pub use crate::events::{Ask, Kinds, events, last_event};
 pub(crate) use latest::{LatestAsk, latest};
-pub(crate) use query::{changes, conflicts_of, show, status, status_in};
+pub(crate) use query::{changes, show, status, status_in};
 
 use crate::conflict;
 use crate::error::{Error, Result, err};
@@ -267,86 +267,55 @@ pub(crate) fn after_publish(store: &Store, change: &str, added: bool) -> bool {
     }
 }
 
-/// Replay recovery for `request_id`-deduplicated `publish` (#15): if the
-/// original request crashed after Phase 2 committed `requests.response` (with
-/// pre-refresh `conflicts: []`) and left `stale` pending, finish the conflict
-/// refresh and backfill `conflicts` into both the returned and stored answer
-/// while `commit` is still the open change's latest version.
-pub(crate) fn after_replay(
-    store: &Store,
-    op: &str,
-    req: &Value,
-    request_id: &str,
-    mut cached: Value,
-) -> Result<Value> {
-    if op != "publish" || cached.get("added").and_then(Value::as_bool) != Some(true) {
+/// A `publish` sent again under its request id gets what a fresh one gets:
+/// the change as it is now, conflicts a refresh owes worked out first (the
+/// first one may have died before it did, #15). Nothing is written back into
+/// the kept answer, so whatever moment the first one died at, the one sent
+/// again reads what is there. Only `added` is the kept answer's.
+pub(crate) fn after_replay(store: &Store, op: &str, req: &Value, cached: Value) -> Result<Value> {
+    if op != "publish" {
         return Ok(cached);
     }
     let Some(change) = req.get("change").and_then(Value::as_str) else {
         return Ok(cached);
     };
-    let Some(commit) = cached
-        .get("version")
-        .and_then(|v| v.get("commit"))
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    else {
-        return Ok(cached);
-    };
-    let stale_all = one::<i64>(
-        &store.db,
-        "SELECT 1 FROM stale WHERE change_id='' LIMIT 1",
-        [],
-    )?
-    .is_some();
-    let stale_me = !stale_all
-        && one::<i64>(
-            &store.db,
-            "SELECT 1 FROM stale WHERE change_id=?1 LIMIT 1",
-            [change],
-        )?
-        .is_some();
-    if !stale_all && !stale_me {
-        return Ok(cached);
-    }
-    let scope = (!stale_all).then_some(change);
-    if let Err(error) = conflict::refresh(store, scope) {
-        store.note_refresh_error(error);
-        return Ok(cached);
-    }
-    let mut candidate = cached.clone();
-    if store
-        .write(|db| {
-            let state = one::<String>(db, "SELECT state FROM changes WHERE id=?1", [change])?;
-            let latest = latest_version(db, change)?;
-            if state.as_deref() != Some("open") || !latest.is_some_and(|l| l.version == commit) {
-                return Ok(false);
-            }
-            candidate["conflicts"] = json!(conflicts_of(db, change)?);
-            db.execute(
-                "UPDATE requests SET response=?2 WHERE id=?1",
-                params![request_id, candidate.to_string()],
-            )?;
-            Ok(true)
-        })
-        .unwrap_or(false)
+    let owed = "SELECT 1 FROM stale WHERE change_id='' OR change_id=?1 LIMIT 1";
+    if one::<i64>(&store.db, owed, [change])?.is_some()
+        && let Err(error) = conflict::refresh(store, Some(change))
     {
-        cached = candidate;
+        store.note_refresh_error(error);
     }
-    Ok(cached)
+    let mut fresh = status(store, change)?;
+    fresh["added"] = cached["added"].clone();
+    Ok(fresh)
 }
 
 /// Where `change` was last published from, as the publisher said (`dir`
-/// of `publish`). Kept after the change is closed: whoever finds a
-/// landing of it later still finds where it was worked on.
+/// of `publish`), and that the directory there is at work on it
+/// (`attached`) until the change is closed (`commit_close`, same write). Kept
+/// after the change is closed: whoever finds a landing of it later still
+/// finds where it was worked on. A change a revert opens again stays
+/// unattached until some directory publishes it again.
 fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()> {
-    if let Some(dir) = dir {
-        db.execute(
-            "INSERT INTO origins(change_id, dir, time) VALUES(?1, ?2, ?3)
-             ON CONFLICT(change_id) DO UPDATE SET dir=excluded.dir, time=excluded.time",
-            params![change, dir.to_string(), now()],
-        )?;
-    }
+    let Some(dir) = dir else {
+        return Ok(());
+    };
+    let field = |k: &str| dir.get(k).and_then(Value::as_str);
+    db.prepare_cached(
+        "INSERT INTO origins(change_id, dir, time, machine, dir_id, git_dir, attached)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1)
+         ON CONFLICT(change_id) DO UPDATE SET dir=excluded.dir, time=excluded.time,
+           machine=excluded.machine, dir_id=excluded.dir_id, git_dir=excluded.git_dir,
+           attached=1",
+    )?
+    .execute(params![
+        change,
+        dir.to_string(),
+        now(),
+        field("machine"),
+        field("id"),
+        field("git_dir"),
+    ])?;
     Ok(())
 }
 
@@ -372,6 +341,8 @@ pub(crate) fn commit_close(
     if n == 0 {
         return Ok(vec![]);
     }
+    // Nobody is at work on it any more, wherever it was published from.
+    db.execute("UPDATE origins SET attached=0 WHERE change_id=?1", [change])?;
     let asked = column::<i64>(
         db,
         "SELECT id FROM queue WHERE change_id=?1 AND kind='land'",

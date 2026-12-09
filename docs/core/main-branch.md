@@ -55,6 +55,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `mirror::align`（已检出分支） | `branch.lock(B/T)`（看）→ 放锁 → `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(B/T)`（`ff-only` 与记 `branch_seen`）→ 放 `branch.lock` → 锁外 `catch_up` / 关改动 → `move_branch_ref` 短持 `branch.lock(B)` |
 | `spread` | `runner.lock(S,B)` → `spread.lock(B)` → `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(B)`（仅主检出移动分支时）→ `SQLite write` |
 | `sync` / `merge` / `land` / `abandon` | `aigit-work.lock(B)` → `branch.lock(B)`（仅主检出移动分支时）→ `SQLite write` |
+| `status` | `aigit-work.lock(B)`（存一次性提示）→ 放锁 → SQLite 一次读（交出的序号还没落盘时才写一次） |
 | `main-hook` (`post-commit`) | `aigit-work.lock(T)` → `aigit-wait.lock(T)` → `branch.lock(T)` → `SQLite write` |
 
 没带成不是错误：命令照常做完，同一提交上发一次 `branch_apart` 事件（`kind` 为 `blocked`，带 `why`，按分支和提交去重），`status`、`sync`、`land` 的输出里说明分支还没跟上并附上 git 的原话，同时进入 `status` 末尾的“警报：”段。在那个目录里跑一次 `aigit sync`，主干就并进去了（和别的工作目录一样，有冲突照常解）。

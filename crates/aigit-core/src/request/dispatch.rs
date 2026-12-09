@@ -36,10 +36,9 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
     match op {
         "main" => {
             let main = store.reconcile()?;
-            // The newest event, on the disk before it is told: a reader
-            // starts counting from it (`events` with `since`).
+            // The newest event: a reader starts counting from it (`events`
+            // with `since`). On the disk before it is told (`handle`).
             let last_event = events::last_event(store)?;
-            store.durable_to(last_event)?;
             Ok(json!({
                 "main": main,
                 "ref": MAIN,
@@ -52,7 +51,11 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
         }
         "status" => {
             store.reconcile()?;
-            publish::status(store, a.need("change")?)
+            let change = a.need("change")?;
+            match req.get("events") {
+                None | Some(Value::Null) => publish::status(store, change),
+                Some(ask) => status_with_events(store, change, ask),
+            }
         }
         "changes" => {
             store.reconcile()?;
@@ -71,20 +74,14 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
             let skip = kinds(req, "exclude")?;
             let only: Vec<&str> = only.iter().map(String::as_str).collect();
             let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-            events::events(
-                store,
-                a.int("since").unwrap_or(0),
-                a.text("change"),
-                a.int("limit").unwrap_or(1000),
-                a.flag("on_disk"),
-                events::Kinds {
-                    only: &only,
-                    skip: &skip,
-                },
-            )
+            events::events(store, &events_ask(req, a.text("change"), &only, &skip))
         }
         "queue" => queue::list(store, a.flag("all")),
-        "entry" => queue::entry(store, a.entry()?),
+        // By its number, or by the number of a request that got it.
+        "entry" => match (a.int("entry"), a.text("request_id")) {
+            (None, Some(id)) => super::asked::entry_of(&store.db, id),
+            _ => queue::entry(store, a.entry()?),
+        },
         "merge" => merge(store, a.text("change"), a.need("tree")?, a.need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
     }
@@ -159,8 +156,18 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
         }
         "cancel" => {
             let id = a.entry()?;
+            let if_request = match req.get("if_request") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(r)) => Some(r.clone()),
+                Some(_) => return err("usage", "请求的 if_request 要是字符串"),
+            };
+            // Refused before the plugin holding it is asked (it may act on
+            // a cancel), and checked again in the write.
+            if let Some(request) = &if_request {
+                super::asked::check_cancel(&store.db, id, request)?;
+            }
             queue::ask_holders(store, &[id])?;
-            Ok(PreparedWrite::Cancel { id })
+            Ok(PreparedWrite::Cancel { id, if_request })
         }
         "retry" => Ok(PreparedWrite::Retry { id: a.entry()? }),
         "advance" => {
@@ -187,6 +194,48 @@ fn close(store: &Store, req: &Value, change: &str) -> Result<PreparedWrite> {
         unless_queued: req.get("unless_queued").and_then(Value::as_bool) == Some(true),
         machine: store.machine_id()?,
         merge_rules: store.merge_rules_fingerprint()?,
+    })
+}
+
+/// What `events` asks for, read from `req` (`since`, `limit`, `on_disk`).
+fn events_ask<'a>(
+    req: &Value,
+    change: Option<&'a str>,
+    only: &'a [&'a str],
+    skip: &'a [&'a str],
+) -> events::Ask<'a> {
+    let a = Args(req);
+    events::Ask {
+        since: a.int("since").unwrap_or(0),
+        change,
+        limit: a.int("limit").unwrap_or(1000),
+        on_disk: a.flag("on_disk"),
+        kinds: events::Kinds { only, skip },
+    }
+}
+
+/// `status` with `events` (`{"since", "limit", "kinds", "exclude",
+/// "on_disk"}`, as for `op:"events"` about this change): the change and the
+/// events after `since` read in one snapshot, so the two never disagree. The
+/// reader's place is its own: nothing is moved, nothing is written for it
+/// (`next` is made durable before the answer leaves, `request::handle`).
+fn status_with_events(store: &Store, change: &str, ask: &Value) -> Result<Value> {
+    if !ask.is_object() {
+        return err("usage", "请求的 events 要是一个 JSON 对象");
+    }
+    let only = kinds(ask, "kinds")?;
+    let skip = kinds(ask, "exclude")?;
+    let only: Vec<&str> = only.iter().map(String::as_str).collect();
+    let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
+    let ask = events_ask(ask, Some(change), &only, &skip);
+    let machine = store.machine_id()?;
+    let rules = store.merge_rules_synced()?;
+    events::snapshot(store, |db| {
+        let mut out = publish::status_in(db, change, &machine, &rules)?;
+        let read = events::read_in(store, db, &ask)?;
+        out["events"] = read["events"].clone();
+        out["next"] = read["next"].clone();
+        Ok(out)
     })
 }
 
@@ -230,11 +279,20 @@ fn files(req: &Value) -> Result<i64> {
 }
 
 /// Where a version is sent from (`publish`'s `dir`): an object, kept as
-/// written, or nothing.
+/// written, or nothing. The fields the kernel reads itself (`machine`,
+/// `path`, `git_dir`, `id`) are text when they are there: one of another
+/// kind is refused here rather than taken for some other directory.
 fn origin(req: &Value) -> Result<Option<&Value>> {
     match req.get("dir") {
         None | Some(Value::Null) => Ok(None),
-        Some(dir) if dir.is_object() => Ok(Some(dir)),
+        Some(dir) if dir.is_object() => {
+            for key in ["machine", "path", "git_dir", "id"] {
+                if dir.get(key).is_some_and(|v| !v.is_string() && !v.is_null()) {
+                    return err("usage", format!("请求的 dir.{key} 要是字符串"));
+                }
+            }
+            Ok(Some(dir))
+        }
         Some(_) => err("usage", "请求的 dir 要是一个 JSON 对象"),
     }
 }

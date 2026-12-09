@@ -177,8 +177,19 @@ fn status_does_not_write_db_when_workdir_has_no_unflushed_visible_events() {
     let max0 = max_event(&conn);
     assert_eq!(dur0, max0);
 
-    // w2 publishes, creating unflushed events strictly for w2 (max_seq > events_durable).
+    // w2 publishes: opening its change hands out the change's `opened_seq`,
+    // so that one is made durable (L10); a later version of the same change
+    // hands out no new event number and flushes nothing, leaving events
+    // strictly for w2 above the durable mark.
     lab.set_line(&w2, "g.txt", 1, "w2-g");
+    let first = lab.quiet(&w2, &["publish"]);
+    let opened = first["status"]["change"]["opened_seq"].as_i64().unwrap();
+    let dur0 = durable_events(&conn);
+    assert!(
+        dur0 >= opened,
+        "a handed out opened_seq is durable: {first}"
+    );
+    lab.set_line(&w2, "g.txt", 1, "w2-g2");
     lab.quiet(&w2, &["publish"]);
     let dur1 = durable_events(&conn);
     let max1 = max_event(&conn);
@@ -261,4 +272,39 @@ fn status_does_not_write_db_when_workdir_has_no_unflushed_visible_events() {
         dur3 < max_after_w2,
         "w1 status must not flush w2's unrelated later event ({dur3} vs {max_after_w2})"
     );
+}
+
+// followups 112/132: a rejection a later request of the same change has
+// since taken the place of (it landed after all) is not news any more:
+// `status` leaves it out and shows the landing.
+#[test]
+fn a_rejection_a_later_landing_took_the_place_of_is_not_shown() {
+    let lab = Lab::new("old-rejection");
+    lab.no_follow();
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.hook("cat > /dev/null; echo no >&2; exit 1");
+    let denied = lab.run(&w1, &["land"], &[], None);
+    assert_eq!(denied.json["error"], "rejected", "{}", denied.out);
+    let st = lab.quiet(&w1, &["status", "--no-plugins"]);
+    let kinds = |st: &serde_json::Value| -> Vec<String> {
+        st["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap_or("").to_string())
+            .collect()
+    };
+    assert!(kinds(&st).contains(&"rejected".into()), "{st}");
+
+    std::fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();
+    let change = lab.change(&w1);
+    let version = st["status"]["version"]["commit"].as_str().unwrap();
+    let enq = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
+    assert_eq!(enq.code, 0, "{}", enq.out);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let st = lab.quiet(&w1, &["status", "--no-plugins"]);
+    let seen = kinds(&st);
+    assert!(seen.contains(&"landed".into()), "{st}");
+    assert!(!seen.contains(&"rejected".into()), "{st}");
 }

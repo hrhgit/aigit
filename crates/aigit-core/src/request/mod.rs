@@ -2,10 +2,11 @@
 //!
 //! Every command is a wrapper around this. Sending the same request to a
 //! center on another machine is all a remote transport has to do.
+mod asked;
 mod dispatch;
 
 use crate::error::{Error, Result, err};
-use crate::store::{Store, failpoint, now, one, row, test_pause};
+use crate::store::{Store, failpoint, now, row, test_pause};
 use crate::{publish, queue, rollback};
 use dispatch::{execute_read, prepare_write};
 use rusqlite::{Connection, params};
@@ -70,11 +71,7 @@ fn lookup_request(db: &Connection, id: &str, digest: &str, cutoff: i64) -> Resul
 enum Post {
     None,
     DeleteCandRefs(Vec<i64>),
-    RefreshPublish {
-        change: String,
-        commit: String,
-        added: bool,
-    },
+    RefreshPublish { change: String, added: bool },
 }
 
 pub(super) enum PreparedWrite {
@@ -97,6 +94,8 @@ pub(super) enum PreparedWrite {
     Revert(queue::PreparedRevert),
     Cancel {
         id: i64,
+        /// Only if the entry is still what this request asked for (`asked.rs`).
+        if_request: Option<String>,
     },
     Retry {
         id: i64,
@@ -106,22 +105,25 @@ pub(super) enum PreparedWrite {
 }
 
 impl PreparedWrite {
-    fn commit(&self, store: &Store, db: &Connection) -> Result<(Value, Post)> {
-        let answer = self.commit_in(db)?;
-        // What the queue answers is on the disk before it is told. Closing
-        // a change cancels its requests: the same.
-        if matches!(
-            self,
-            PreparedWrite::Close { .. }
-                | PreparedWrite::Enqueue { .. }
-                | PreparedWrite::Rollback(_)
-                | PreparedWrite::Revert(_)
-                | PreparedWrite::Cancel { .. }
-                | PreparedWrite::Retry { .. }
-        ) {
+    /// Inside the write: what it answers, what is left to do after it, and
+    /// whether it changed anything (left an event: every write that moves a
+    /// change, the queue or main says so with one).
+    fn commit(&self, store: &Store, db: &Connection) -> Result<(Value, Post, bool)> {
+        let newest = || -> Result<i64> {
+            Ok(db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
+        };
+        let before = newest()?;
+        let (answer, post) = self.commit_in(db)?;
+        let moved = newest()? > before;
+        // What a write answers is on the disk before it is told: a queue
+        // number handed out, a request said to be canceled. One that moved
+        // nothing has nothing of its own to hand out (`close` with
+        // `unless_queued` that found a request in line, a `cancel` of one
+        // already landing), and waits on no disk.
+        if moved && !matches!(self, PreparedWrite::Publish(_)) {
             store.hand_out(db)?;
         }
-        Ok(answer)
+        Ok((answer, post, moved))
     }
 
     fn commit_in(&self, db: &Connection) -> Result<(Value, Post)> {
@@ -135,7 +137,6 @@ impl PreparedWrite {
                     out,
                     Post::RefreshPublish {
                         change: prep.change.clone(),
-                        commit: prep.commit.clone(),
                         added,
                     },
                 ))
@@ -185,7 +186,10 @@ impl PreparedWrite {
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
                 Ok((out, Post::None))
             }
-            PreparedWrite::Cancel { id } => {
+            PreparedWrite::Cancel { id, if_request } => {
+                if let Some(request) = if_request {
+                    asked::check_cancel(db, *id, request)?;
+                }
                 let (out, moved) = queue::commit_cancel(db, *id)?;
                 let post = if moved {
                     Post::DeleteCandRefs(vec![*id])
@@ -208,7 +212,38 @@ enum WriteOutcome {
     Fresh(Value, Post),
 }
 
+/// One request, answered. Every event number in the answer (`next`,
+/// `last_event`, any `opened_seq`) is on the disk before it leaves: a number
+/// lost to a power cut would be given again to another event, and whoever
+/// kept it would pass that one by (`Store::durable_to`; nothing is written
+/// when they are already there).
 pub fn handle(store: &Store, req: &Value) -> Result<Value> {
+    let answer = answer(store, req)?;
+    store.durable_to(handed(&answer))?;
+    Ok(answer)
+}
+
+/// The newest event number `answer` hands out.
+fn handed(answer: &Value) -> i64 {
+    fn opened(v: &Value) -> i64 {
+        match v {
+            Value::Object(map) => map
+                .iter()
+                .map(|(k, v)| match (k.as_str(), v.as_i64()) {
+                    ("opened_seq", Some(seq)) => seq,
+                    _ => opened(v),
+                })
+                .max()
+                .unwrap_or(0),
+            Value::Array(items) => items.iter().map(opened).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+    let top = |k: &str| answer.get(k).and_then(Value::as_i64).unwrap_or(0);
+    opened(answer).max(top("next")).max(top("last_event"))
+}
+
+fn answer(store: &Store, req: &Value) -> Result<Value> {
     check(req)?;
     let request_id = req.get("request_id").and_then(Value::as_str);
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
@@ -220,7 +255,11 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
         let cutoff = now() - 7 * 86400;
         // Fast-path read-only lookup avoids reconcile/git work on replays.
         if let Some(cached) = lookup_request(&store.db, id, &digest, cutoff)? {
-            return publish::after_replay(store, op, req, id, cached);
+            return publish::after_replay(store, op, req, cached);
+        }
+        let queues = asked::queues(op);
+        if queues && let Some(entry) = asked::lookup(&store.db, id, &digest)? {
+            return Ok(entry);
         }
         // Phase 1: all reconcile/git work runs outside SQLite's write lock so
         // it can never invert lock order with `conflict::refresh`'s `refresh.lock`.
@@ -232,36 +271,47 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
             if let Some(cached) = lookup_request(db, id, &digest, cutoff)? {
                 return Ok(WriteOutcome::Cached(cached));
             }
+            if queues && let Some(entry) = asked::lookup(db, id, &digest)? {
+                return Ok(WriteOutcome::Cached(entry));
+            }
             test_pause("request_checked");
-            let (response, post) = prepared.commit(store, db)?;
+            let (response, post, moved) = prepared.commit(store, db)?;
             failpoint("request_before_record");
-            db.execute(
-                "INSERT INTO requests(id, digest, response, time) VALUES(?1, ?2, ?3, ?4)",
-                params![id, digest, response.to_string(), now()],
-            )?;
+            if queues {
+                asked::note(db, id, &digest, &response)?;
+            }
+            // Kept as this request's answer only when it changed something
+            // (or is `advance`, done before this write). One that changed
+            // nothing is done again when sent again: by then the state may
+            // let it (a cancel that found the request landing, which went
+            // back in line since).
+            if moved || matches!(prepared, PreparedWrite::Ready(_)) {
+                db.execute(
+                    "INSERT INTO requests(id, digest, response, time) VALUES(?1, ?2, ?3, ?4)",
+                    params![id, digest, response.to_string(), now()],
+                )?;
+            }
             Ok(WriteOutcome::Fresh(response, post))
         })?;
         // Phase 3: advisory conflict refresh / ref cleanup outside the write lock.
         match outcome {
-            WriteOutcome::Cached(resp) => publish::after_replay(store, op, req, id, resp),
-            WriteOutcome::Fresh(response, post) => finish_post(store, response, post, Some(id)),
+            WriteOutcome::Cached(resp) => publish::after_replay(store, op, req, resp),
+            WriteOutcome::Fresh(response, post) => finish_post(store, response, post),
         }
     } else {
         let prepared = prepare_write(store, req)?;
         let (response, post) = match prepared {
             PreparedWrite::Ready(value) => (value, Post::None),
-            other => store.write(|db| other.commit(store, db))?,
+            other => {
+                let (answer, post, _) = store.write(|db| other.commit(store, db))?;
+                (answer, post)
+            }
         };
-        finish_post(store, response, post, None)
+        finish_post(store, response, post)
     }
 }
 
-fn finish_post(
-    store: &Store,
-    response: Value,
-    post: Post,
-    request_id: Option<&str>,
-) -> Result<Value> {
+fn finish_post(store: &Store, response: Value, post: Post) -> Result<Value> {
     match post {
         Post::None => Ok(response),
         Post::DeleteCandRefs(ids) => {
@@ -270,47 +320,15 @@ fn finish_post(
             }
             Ok(response)
         }
-        Post::RefreshPublish {
-            change,
-            commit,
-            added,
-        } => {
-            if !publish::after_publish(store, &change, added) {
-                return Ok(response);
-            }
+        Post::RefreshPublish { change, added, .. } => {
+            publish::after_publish(store, &change, added);
             test_pause("publish_after_refresh");
-            let mut updated = response;
-            let fill = |db: &Connection, resp: &mut Value| -> Result<bool> {
-                let state = one::<String>(db, "SELECT state FROM changes WHERE id=?1", [&change])?;
-                let latest = publish::latest_version(db, &change)?;
-                if state.as_deref() != Some("open") || !latest.is_some_and(|l| l.version == commit)
-                {
-                    return Ok(false);
-                }
-                resp["conflicts"] = json!(publish::conflicts_of(db, &change)?);
-                Ok(true)
-            };
-            if let Some(id) = request_id {
-                let mut candidate = updated.clone();
-                if store
-                    .write(|db| {
-                        if !fill(db, &mut candidate)? {
-                            return Ok(false);
-                        }
-                        db.execute(
-                            "UPDATE requests SET response=?2 WHERE id=?1",
-                            params![id, candidate.to_string()],
-                        )?;
-                        Ok(true)
-                    })
-                    .unwrap_or(false)
-                {
-                    updated = candidate;
-                }
-            } else {
-                let _ = fill(&store.db, &mut updated);
-            }
-            Ok(updated)
+            // The answer is the change as it is now, conflicts worked out:
+            // read once more, after the refresh, so that what others did
+            // meanwhile (closed it, asked to land it) is in it too.
+            let mut fresh = publish::status(store, &change)?;
+            fresh["added"] = json!(added);
+            Ok(fresh)
         }
     }
 }

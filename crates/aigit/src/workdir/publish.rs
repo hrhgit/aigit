@@ -2,7 +2,7 @@
 use super::done::end_if_done;
 use super::report::report_with;
 use super::snapshot::INDEX;
-use super::{Describe, Outcome, StatusSnap, WorkDir, ask, ask_status, data_version, text};
+use super::{Describe, Outcome, WorkDir, ask, text};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
 use aigit_core::names;
@@ -13,30 +13,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(super) enum Adopt {
-    /// Nothing to adopt; carries the `status` already fetched for this change, if any.
-    No(Option<StatusSnap>),
+    /// Nothing to adopt.
+    No,
     /// Taken in; the files now contain this tree.
     Done(String),
     Conflict(Vec<String>),
 }
 
-/// Result of `WorkDir::publish`: newly published version id (if any) and the
-/// kernel `status` snapshot already computed along the way.
-pub(super) struct Published {
-    pub version: Option<String>,
-    pub status: Option<StatusSnap>,
-}
-
 enum CenterState {
-    Current(Option<StatusSnap>),
+    Current,
     Lost,
     Closed,
 }
 
 impl WorkDir {
-    /// Record the files as the next version of this directory's change.
-    /// `describe` (`--title`/`--label`) is applied to `state` only once the
-    /// center accepts the version, in the same `aigit-work.json` save.
+    /// Record the files as the next version of this directory's change; the
+    /// version recorded, if one was. `describe` (`--title`/`--label`) is
+    /// applied to `state` only once the center accepts the version, in the
+    /// same `aigit-work.json` save.
     pub(super) fn publish(
         &mut self,
         store: &Store,
@@ -44,22 +38,16 @@ impl WorkDir {
         base: &str,
         describe: &Describe,
         index_head: Option<&str>,
-        known_status: Option<StatusSnap>,
-    ) -> Result<Published> {
+    ) -> Result<Option<String>> {
         let (configured_machine, agent) = names::validate_local(&self.git)?;
         self.recall(store)?;
         let force = !describe.is_empty();
         if self.state.last_tree.as_deref() == Some(tree)
             && self.state.last_base.as_deref() == Some(base)
         {
-            match self.center_state(store, known_status)? {
-                CenterState::Current(status) if !force => {
-                    return Ok(Published {
-                        version: None,
-                        status,
-                    });
-                }
-                CenterState::Current(_) | CenterState::Lost => {}
+            match self.center_state(store)? {
+                CenterState::Current if !force => return Ok(None),
+                CenterState::Current | CenterState::Lost => {}
                 CenterState::Closed => {
                     self.forget();
                     self.save()?;
@@ -68,10 +56,7 @@ impl WorkDir {
         }
         if self.state.change.is_none() {
             if store.git.tree_of(base)? == tree {
-                return Ok(Published {
-                    version: None,
-                    status: None,
-                }); // nothing differs from main: there is no change to speak of
+                return Ok(None); // nothing differs from main: there is no change to speak of
             }
             self.state.change = Some(store.new_id()?);
             self.state.last_landed = None;
@@ -94,37 +79,25 @@ impl WorkDir {
         let from = self.own(store)?;
         let previous = self.state.last_version.clone().unwrap_or_default();
         let req = json!({"op": "publish", "change": change, "commit": commit, "previous": previous, "title": title, "dir": from});
-        let dv_before = data_version(store);
-        let mut status = match ask(store, req) {
-            Ok(st) => st,
+        match ask(store, req) {
+            Ok(_) => {}
             Err(e) => {
                 if let Some(recovered) =
                     self.recover_publish_error(store, e, &change, tree, base, describe, index_head)?
                 {
                     return Ok(recovered);
                 }
-                return self.publish(store, tree, base, describe, index_head, None);
+                return self.publish(store, tree, base, describe, index_head);
             }
-        };
-        if let Some(obj) = status.as_object_mut() {
-            obj.remove("added");
         }
-        let seq_after = aigit_core::events::last_event(store).unwrap_or(-1);
         self.state.title = next_title;
         self.state.labels = next_labels;
         self.note_last_with_index(&commit, tree, base, index_head)?;
-        Ok(Published {
-            version: Some(commit),
-            status: Some(StatusSnap {
-                value: status,
-                dv_before,
-                seq_after,
-            }),
-        })
+        Ok(Some(commit))
     }
 
     /// Handle recoverable `op:"publish"` errors: `Ok(Some(p))` finishes the
-    /// publish without retrying, `Ok(None)` asks the caller to retry once
+    /// publish without retrying (`Some(None)`: nothing new recorded), `Ok(None)` asks the caller to retry once
     /// after state recovery, and `Err(e)` propagates the error after cleanup.
     #[allow(clippy::too_many_arguments)]
     fn recover_publish_error(
@@ -136,7 +109,7 @@ impl WorkDir {
         base: &str,
         describe: &Describe,
         index_head: Option<&str>,
-    ) -> Result<Option<Published>> {
+    ) -> Result<Option<Option<String>>> {
         // The newest version says exactly what we were about to record:
         // a later publish of ours that was recorded and never noted here.
         if e.code == "stale"
@@ -149,10 +122,7 @@ impl WorkDir {
             if !describe.is_empty() {
                 return Ok(None);
             }
-            return Ok(Some(Published {
-                version: None,
-                status: None,
-            }));
+            return Ok(Some(None));
         }
         if e.code == "stale"
             && let Some(all) = self.center_lost(store, change)?
@@ -294,15 +264,11 @@ impl WorkDir {
     /// Whether the center still holds this directory's newest version as an
     /// open change, has lost it (record again), or has closed it elsewhere
     /// (forget and start a new change if files still differ from base).
-    fn center_state(&self, store: &Store, known_status: Option<StatusSnap>) -> Result<CenterState> {
+    fn center_state(&self, store: &Store) -> Result<CenterState> {
         let (Some(change), Some(mine)) = (&self.state.change, &self.state.last_version) else {
-            return Ok(CenterState::Current(None));
+            return Ok(CenterState::Current);
         };
-        let snap = match known_status {
-            Some(snap) if snap.value["change"]["id"].as_str() == Some(change.as_str()) => snap,
-            _ => ask_status(store, json!({"op": "status", "change": change}))?,
-        };
-        let st = &snap.value;
+        let st = ask(store, json!({"op": "status", "change": change}))?;
         if st["change"].is_null() {
             return Ok(CenterState::Lost);
         }
@@ -310,11 +276,11 @@ impl WorkDir {
             return Ok(CenterState::Closed);
         }
         if st["version"]["commit"].as_str() == Some(mine.as_str()) {
-            return Ok(CenterState::Current(Some(snap)));
+            return Ok(CenterState::Current);
         }
         Ok(match self.center_lost(store, change)?.is_some() {
             true => CenterState::Lost,
-            false => CenterState::Current(Some(snap)),
+            false => CenterState::Current,
         })
     }
 
@@ -338,32 +304,31 @@ impl WorkDir {
     ) -> Result<Adopt> {
         self.recall(store)?;
         let Some(change) = self.state.change.clone() else {
-            return Ok(Adopt::No(None));
+            return Ok(Adopt::No);
         };
-        let snap = match ask_status(store, json!({"op": "status", "change": change})) {
-            Ok(snap) if !snap.value["change"].is_null() => snap,
+        let st = match ask(store, json!({"op": "status", "change": change})) {
+            Ok(st) if !st["change"].is_null() => st,
             // It never got to the center, or the center lost it: recorded
             // afresh by the publish that follows.
             Ok(_) => {
                 if self.state.last_version.is_some() {
                     self.go_on_from(None)?;
                 }
-                return Ok(Adopt::No(None));
+                return Ok(Adopt::No);
             }
             Err(e) => return Err(e),
         };
-        let st = &snap.value;
         if st["change"]["state"] != "open" {
             self.forget(); // closed from elsewhere: what is here now is a new change
             self.save()?;
-            return Ok(Adopt::No(None));
+            return Ok(Adopt::No);
         }
         let latest = &st["version"];
         let Some(commit) = latest["commit"].as_str() else {
-            return Ok(Adopt::No(Some(snap)));
+            return Ok(Adopt::No);
         };
         if self.state.last_version.as_deref() == Some(commit) {
-            return Ok(Adopt::No(Some(snap)));
+            return Ok(Adopt::No);
         }
         // The center lost ours. Its newest, taken for someone else's newer
         // one, would take the files back to what it has.
@@ -372,7 +337,7 @@ impl WorkDir {
                 // The newest it has is ours: the files go on from there.
                 Some(kept) if kept["commit"] == commit => {
                     self.go_on_from(Some(commit))?;
-                    return Ok(Adopt::No(None));
+                    return Ok(Adopt::No);
                 }
                 // Someone else's is on top of what it kept of ours: taken
                 // in like any other, from what it kept.
@@ -388,7 +353,7 @@ impl WorkDir {
         }
         let (their_tree, their_base) = (text(&latest["tree"]), text(&latest["base"]));
         let Some(mine) = self.state.last_version.clone() else {
-            return Ok(Adopt::No(None)); // recorded this very moment; the publish that follows is told
+            return Ok(Adopt::No); // recorded this very moment; the publish that follows is told
         };
         let my_base = self
             .state
@@ -452,20 +417,17 @@ pub fn publish_only(
         && let Some(ended) = end_if_done(store, wd, &tree, &main, None)?
     {
         out.closed = Some((ended.change, ended.reason));
-        out.status = Some(ended.status);
     }
     if out.closed.is_none() {
-        let published = match wd.publish(store, &tree, &base, describe, Some(&head), None) {
+        out.published = match wd.publish(store, &tree, &base, describe, Some(&head)) {
             Err(e) if e.code == "closed" => {
-                wd.publish(store, &tree, &base, describe, Some(&head), None)?
+                wd.publish(store, &tree, &base, describe, Some(&head))?
             }
             other => other?,
         };
-        out.published = published.version;
-        out.status = published.status;
     }
     wd.remember_index_snapshot(&tree, &head, &base)?;
-    let (mut result, _) = report_with(store, wd, out, false, true)?;
+    let mut result = report_with(store, wd, out, false, true)?;
     result["snapshot"] = json!(scan);
     Ok(result)
 }

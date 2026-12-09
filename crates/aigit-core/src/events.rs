@@ -1,4 +1,5 @@
-//! Kernel event stream reads (`last_event`, `events`, `peek_events`).
+//! Kernel event stream reads (`last_event`, `events`), and the one read
+//! snapshot a reader's answer is taken in (`snapshot`).
 use crate::error::Result;
 use crate::store::{Store, parsed, rows, test_pause};
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -108,100 +109,80 @@ fn rows_to_json(found: Vec<EventRow>) -> Vec<Value> {
     list
 }
 
-/// Events after `since`, in order. With `change`: that change's events plus
+/// One read: all of `f` sees the database as it was at one moment (one WAL
+/// snapshot), whatever others write meanwhile. Inside a write it is that
+/// write's view already.
+pub(crate) fn snapshot<T>(store: &Store, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let tx = store
+        .db
+        .is_autocommit()
+        .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
+        .transpose()?;
+    let db: &Connection = tx.as_deref().unwrap_or(&store.db);
+    let value = f(db)?;
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
+    Ok(value)
+}
+
+/// What a read of events asks for. With `change`: that change's events plus
 /// the ones that concern everybody (main advancing). `kinds`: event kinds to
-/// keep or omit in SQL before `limit` (advancing `next` past trailing
-/// filtered-out rows when fewer than `limit` rows match, so a reader that
-/// wants few kinds is not handed the same window again). On the disk before
-/// they are handed out (`Store::durable_to`). `on_disk`: only those already
-/// on the disk, and nothing is waited for; the rest come with a later read.
-pub fn events(
-    store: &Store,
-    since: i64,
-    change: Option<&str>,
-    limit: i64,
-    on_disk: bool,
-    kinds: Kinds<'_>,
-) -> Result<Value> {
-    let capped = limit.clamp(1, 100_000);
-    // Keep both queries (and `durable_events`) on a single WAL read snapshot so
-    // concurrent writes cannot push `MAX(seq)` past events query 1 did not see.
-    let (found, max_seq) = {
-        let tx = store
-            .db
-            .is_autocommit()
-            .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
-            .transpose()?;
-        let db: &Connection = tx.as_deref().unwrap_or(&store.db);
-        let upto = match on_disk {
-            true => store.durable_events()?,
-            false => i64::MAX,
-        };
-        let found = query_events(db, since, Some(upto), change, capped, kinds)?;
-        let max_seq = if kinds.any() && (found.len() as i64) < capped {
-            test_pause("events_exclude_after_select");
-            Some(db.query_row(
-                "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",
-                params![since, upto],
-                |r| r.get::<_, i64>(0),
-            )?)
-        } else {
-            None
-        };
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
-        (found, max_seq)
+/// keep or omit in SQL before `limit`. `on_disk`: only those already on the
+/// disk; the rest come with a later read.
+#[derive(Clone, Copy, Default)]
+pub struct Ask<'a> {
+    pub since: i64,
+    pub change: Option<&'a str>,
+    pub limit: i64,
+    pub on_disk: bool,
+    pub kinds: Kinds<'a>,
+}
+
+/// Inside a read snapshot: `{"events": […], "next": …}`. `next` goes past
+/// trailing filtered-out rows when fewer than `limit` rows match, so a reader
+/// that wants few kinds is not handed the same window again. Nothing is
+/// written: the numbers are made durable by whoever hands them out.
+pub(crate) fn read_in(store: &Store, db: &Connection, ask: &Ask<'_>) -> Result<Value> {
+    let capped = ask.limit.clamp(1, 100_000);
+    let durable = store.durable_events()?;
+    let upto = match ask.on_disk {
+        true => durable,
+        false => i64::MAX,
+    };
+    let found = query_events(db, ask.since, Some(upto), ask.change, capped, ask.kinds)?;
+    // Past the events left out (`kinds`), the place jumps only as far as
+    // what is already on the disk: a number handed out must be durable, and
+    // making other readers' events durable is not this reader's to pay for.
+    let max_seq = if ask.kinds.any() && (found.len() as i64) < capped {
+        test_pause("events_exclude_after_select");
+        Some(db.query_row(
+            "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1 AND seq<=?2",
+            params![ask.since, durable],
+            |r| r.get::<_, i64>(0),
+        )?)
+    } else {
+        None
     };
     let list = rows_to_json(found);
-    let mut next = list.last().and_then(|e| e["seq"].as_i64()).unwrap_or(since);
+    let mut next = list
+        .last()
+        .and_then(|e| e["seq"].as_i64())
+        .unwrap_or(ask.since);
     if let Some(max_seq) = max_seq {
         next = next.max(max_seq);
-    }
-    if next > since && !on_disk {
-        store.durable_to(next)?;
     }
     Ok(json!({"events": list, "next": next}))
 }
 
-/// Read visible events for one change after `since` without advancing a global
-/// cursor or writing to the database. Used by read-only `aigit status` so it
-/// never acquires a SQLite write lock or fsyncs when the directory has no
-/// unflushed visible events; returns the newest returned `seq` when it still
-/// lies above `events_durable` so the caller can flush it outside directory locks.
-pub fn peek_events(
-    store: &Store,
-    since: i64,
-    change: &str,
-    limit: i64,
-    skip: &[&str],
-) -> Result<(Vec<Value>, Option<i64>)> {
-    let capped = limit.clamp(1, 100_000);
-    let (found, durable) = {
-        let tx = store
-            .db
-            .is_autocommit()
-            .then(|| Transaction::new_unchecked(&store.db, TransactionBehavior::Deferred))
-            .transpose()?;
-        let db: &Connection = tx.as_deref().unwrap_or(&store.db);
-        let durable = store.durable_events()?;
-        let found = query_events(
-            db,
-            since,
-            None,
-            Some(change),
-            capped,
-            Kinds { only: &[], skip },
-        )?;
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
-        (found, durable)
-    };
-    let list = rows_to_json(found);
-    let flush_to = list
-        .last()
-        .and_then(|e| e["seq"].as_i64())
-        .filter(|&seq| seq > durable);
-    Ok((list, flush_to))
+/// Events after `since`, in order (`read_in`), read in one snapshot and on
+/// the disk before they are handed out (`Store::durable_to`; nothing waited
+/// for with `on_disk`).
+pub fn events(store: &Store, ask: &Ask<'_>) -> Result<Value> {
+    let read = snapshot(store, |db| read_in(store, db, ask))?;
+    let next = read["next"].as_i64().unwrap_or(ask.since);
+    if next > ask.since && !ask.on_disk {
+        store.durable_to(next)?;
+    }
+    Ok(read)
 }

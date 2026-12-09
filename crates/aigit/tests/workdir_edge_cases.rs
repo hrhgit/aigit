@@ -192,9 +192,11 @@ fn base_clearing_merging_also_clears_resolved_unresolved_list() {
     );
 }
 
-// #19-1: 发布不再写 meta["dir:*"]；落地关闭后再 revert 重开，删掉目录后 close_gone 仍能凭 origins 关掉它。
+// #19-1: 发布不再写 meta["dir:*"]。落地关闭后再 revert 重开的改动不属于哪个目录
+// （`origins.attached` 在关闭时清掉，revert 不置回，wdfixk M1/M2），删掉原来的目录
+// 也不会把它当“目录没了”关掉；哪个目录再发它一版才又归那个目录。
 #[test]
-fn origins_only_no_dir_meta_and_reopened_change_closes_when_gone() {
+fn origins_only_no_dir_meta_and_reopened_change_stays_open_when_gone() {
     let lab = Lab::new("origins-only");
     let repo = lab.repo();
     let w = lab.connect("w1");
@@ -224,18 +226,18 @@ fn origins_only_no_dir_meta_and_reopened_change_closes_when_gone() {
     let st = lab.request(json!({"op": "status", "change": change}));
     assert_eq!(st.json["change"]["state"], "open", "{}", st.out);
 
-    // Removing the worktree must now close the reopened change via `origins`.
+    // Removing the worktree leaves the reopened change open: no directory has it.
     lab.git(
         &repo,
         &["worktree", "remove", "--force", w.to_str().unwrap()],
     );
+    lab.ok(&repo, &["status"]);
     let st = lab.request(json!({"op": "status", "change": change}));
     assert_eq!(
-        st.json["change"]["state"], "closed",
-        "reopened change must close when its workdir is removed: {}",
+        st.json["change"]["state"], "open",
+        "a reopened change nobody took up again is not closed as gone: {}",
         st.out
     );
-    assert_eq!(st.json["change"]["close_reason"], "gone", "{}", st.out);
 }
 
 // #19-2: 旧中心里已有的 meta["dir:<change>"]（新版 JSON 和早于 a7409bf 的纯路径）在首次打开时一次性迁入 origins 并清掉。

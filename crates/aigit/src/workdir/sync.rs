@@ -3,7 +3,7 @@ use super::done::end_if_done;
 use super::publish::Adopt;
 use super::report::report_with;
 use super::runner::spawn_runner;
-use super::{Describe, Outcome, StatusSnap, WorkDir, ask, clean, strings, text};
+use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{Store, now, test_pause};
 use serde_json::{Value, json};
@@ -25,44 +25,42 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
     // by what this command itself puts into them, and that it knows.
     let mut tree = wd.snapshot()?;
     let mut round = 0;
-    let (base, round_status) = loop {
+    let base = loop {
         round += 1;
         if round > 8 {
             return err("busy", "这个改动一直有别人在发新版本，稍后再试");
         }
         wd.finalize(store, &tree)?;
         let base = wd.base(store)?;
-        let mut round_status = match wd.adopt(store, &tree, &base, markers)? {
-            Adopt::No(st) => st,
+        match wd.adopt(store, &tree, &base, markers)? {
+            Adopt::No => {}
             Adopt::Conflict(paths) => {
                 out.pending = paths;
-                break (base, None);
+                break base;
             }
             Adopt::Done(taken) => {
                 tree = taken;
                 out.merged = true;
                 if !wd.state.unresolved.is_empty() {
-                    break (base, None);
+                    break base;
                 }
                 continue;
             }
-        };
+        }
         // Files that equal their base say nothing new; the change ends below.
         if store.git.tree_of(&base)? != tree {
-            match wd.publish(store, &tree, &base, describe, None, round_status.take()) {
-                Ok(published) => {
-                    if let Some(version) = published.version {
-                        out.published = Some(version);
-                        describe = &empty;
-                    }
-                    round_status = published.status;
+            match wd.publish(store, &tree, &base, describe, None) {
+                Ok(Some(version)) => {
+                    out.published = Some(version);
+                    describe = &empty;
                 }
+                Ok(None) => {}
                 Err(e) if e.code == "stale" || e.code == "closed" => continue,
                 Err(e) => return Err(e),
             }
         }
         if base == main {
-            break (base, round_status);
+            break base;
         }
         test_pause("merge");
         let m = ask(
@@ -75,12 +73,12 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         // on the newest main whatever this directory is based on.
         main = text(&m["main"]);
         if base == main {
-            break (base, None);
+            break base;
         }
         let conflicts = strings(&m["conflicts"]);
         if !conflicts.is_empty() && !markers {
             out.pending = conflicts;
-            break (base, None);
+            break base;
         }
         let merged = text(&m["tree"]);
         wd.apply(&tree, &merged)?;
@@ -90,13 +88,13 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         wd.state.unresolved = conflicts;
         wd.save()?;
         if !wd.state.unresolved.is_empty() {
-            break (base, None);
+            break base;
         }
         // Next round: move HEAD, and publish the version on its new base.
     };
     // Everything this directory had is in main: the change is done.
-    finish_sync_outcome(store, wd, &mut out, &tree, &base, &main, round_status)?;
-    Ok(report_with(store, wd, out, true, false)?.0)
+    finish_sync_outcome(store, wd, &mut out, &tree, &base, &main)?;
+    report_with(store, wd, out, true, false)
 }
 
 fn finish_sync_outcome(
@@ -106,25 +104,13 @@ fn finish_sync_outcome(
     tree: &str,
     base: &str,
     main: &str,
-    round_status: Option<StatusSnap>,
 ) -> Result<()> {
     let settled = base == main
         && out.pending.is_empty()
         && wd.state.unresolved.is_empty()
         && wd.state.merging.is_none();
-    if settled
-        && let Some(ended) = end_if_done(
-            store,
-            wd,
-            tree,
-            main,
-            round_status.as_ref().map(|s| &s.value),
-        )?
-    {
+    if settled && let Some(ended) = end_if_done(store, wd, tree, main, None)? {
         out.closed = Some((ended.change, ended.reason));
-        out.status = Some(ended.status);
-    } else {
-        out.status = round_status;
     }
     Ok(())
 }

@@ -221,6 +221,9 @@ fn many_requests_on_one_stream() {
     lab.set_line(&a, "f.txt", 2, "two");
     let version = lab.ok(&a, &["publish"])["published"].clone();
     let change = lab.change(&a);
+    // Main before the stream: the enqueue on it starts a runner, which may
+    // land before the stream is done (followups 145).
+    let main = lab.main();
     let lines = [
         json!({"op": "main"}).to_string(),
         "not json".to_string(),
@@ -252,7 +255,7 @@ fn many_requests_on_one_stream() {
         .collect();
     assert_eq!(said.len(), 4, "{said:?}");
     assert_eq!(said[0]["ok"], true);
-    assert_eq!(said[0]["main"], lab.main());
+    assert_eq!(said[0]["main"], main);
     assert_eq!(said[1]["ok"], false);
     assert_eq!(said[1]["error"], "usage");
     assert_eq!(said[1]["protocol"], 1);
