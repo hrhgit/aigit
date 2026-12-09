@@ -243,7 +243,16 @@ impl Server {
         let mut session = None;
         if !client_machine.is_empty() {
             let short = aigit_plugin_kit::short_id(client_machine);
+            let st = ServerState::open(&self.git.data_dir)?;
             if server_machine == Some(client_machine) {
+                let srv_text = format!(
+                    "机器号 {short} 与服务器中心相同（来自 {client_site}），已拒绝同步；请清理重复仓库的 .git/aigit/ 并重建中心，处理后运行 aigit upstream dismiss duplicate_machine:{client_machine}"
+                );
+                st.alarm(
+                    &format!("duplicate_machine:{client_machine}"),
+                    &srv_text,
+                    aigit_plugin_kit::now(),
+                )?;
                 return Ok(fail(
                     "duplicate_machine",
                     format!(
@@ -252,10 +261,17 @@ impl Server {
                     ),
                 ));
             }
-            let st = ServerState::open(&self.git.data_dir)?;
             if !client_site.is_empty()
                 && let Some(known_site) = st.check_or_record_machine(client_machine, client_site)?
             {
+                let srv_text = format!(
+                    "机器号 {short} 同时出现在 {known_site} 和 {client_site}，已拒绝同步；请清理重复仓库的 .git/aigit/ 并重建中心，处理后运行 aigit upstream dismiss duplicate_machine:{client_machine}"
+                );
+                st.alarm(
+                    &format!("duplicate_machine:{client_machine}"),
+                    &srv_text,
+                    aigit_plugin_kit::now(),
+                )?;
                 let mut v = fail(
                     "duplicate_machine",
                     format!(
@@ -271,6 +287,7 @@ impl Server {
                 });
                 return Ok(v);
             }
+            self.sync_client_apart_alarm(&st, client_machine, client_site, &main, req)?;
             session = Some(st.next_session(client_machine)?);
         }
         let mail_box = self.mailbox()?.box_id()?;
@@ -287,6 +304,45 @@ impl Server {
             "mail_box": mail_box,
             "session": session,
         }))
+    }
+
+    /// 同步客户端在 `hello` 中上报的主干分叉警报状态，并记录或自动清除服务器上的 `apart:<machine>`。
+    fn sync_client_apart_alarm(
+        &self,
+        st: &ServerState,
+        client_machine: &str,
+        client_site: &str,
+        main: &str,
+        req: &Value,
+    ) -> Result<()> {
+        let Some(arr) = req["client_alarms"].as_array() else {
+            return Ok(());
+        };
+        let active: Vec<&str> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|k| matches!(*k, "apart" | "rewound" | "main_conflict"))
+            .collect();
+        let kind = format!("apart:{client_machine}");
+        if !active.is_empty() {
+            let short = aigit_plugin_kit::short_id(client_machine);
+            let where_s = if client_site.is_empty() {
+                String::new()
+            } else {
+                format!("（{client_site}）")
+            };
+            let text = format!(
+                "机器 {short}{where_s} 的主干与服务器分叉（{}）：需在该机器对齐主干并同步",
+                active.join("、")
+            );
+            st.alarm(&kind, &text, aigit_plugin_kit::now())?;
+        } else if req["local_main"]
+            .as_str()
+            .is_some_and(|lm| self.run.is_ancestor(lm, main).unwrap_or(false))
+        {
+            st.clear_alarm(&kind)?;
+        }
+        Ok(())
     }
 
     /// 扫描中心主干改写事件并核对上次记录的 `last_main`，把被 git 退回掉的旧主干 tip 记入 `server.db`。
@@ -369,6 +425,19 @@ impl Server {
         if !self.run.is_ancestor(&commit, &main)?
             && let Some(tip) = self.carries_rewound(&st, &commit, &main)?
         {
+            if !machine.is_empty() {
+                let srv_text = format!(
+                    "机器 {} 的主干 {} 带着服务器已退回的提交 {}，已拒绝并入：需在该机器运行 aigit upstream reset",
+                    short(machine),
+                    short(&commit),
+                    short(&tip)
+                );
+                let _ = st.alarm(
+                    &format!("apart:{machine}"),
+                    &srv_text,
+                    aigit_plugin_kit::now(),
+                );
+            }
             let text = format!(
                 "服务器主干曾从 {} 退回到 {}，本机主干 {} 还带着被退掉的提交，不收。\
                  要跟服务器：在本机运行 aigit upstream reset",
@@ -396,13 +465,17 @@ impl Server {
         if said["ok"] == true {
             let new = said["main"].as_str().unwrap_or(&main).to_string();
             let _ = st.set_meta(LAST_MAIN, &new);
+            if !machine.is_empty() {
+                let _ = st.clear_alarm(&format!("apart:{machine}"));
+            }
             // `main` 分支跟上。
             let _ = self.request(&json!({"op": "main"}));
             let merged = said["advanced"] == true;
             return Ok(json!({"ok": true, "main": new, "merged": merged}));
         }
         let data = &said["data"];
-        let text = match said["error"].as_str().unwrap_or("") {
+        let err_code = said["error"].as_str().unwrap_or("");
+        let text = match err_code {
             "rewound" => format!(
                 "本机看到的服务器主干 {} 已经被退回掉了（现在是 {}），不收，免得把退掉的提交送回去。\
                  要跟服务器：在本机运行 aigit upstream reset",
@@ -427,7 +500,18 @@ impl Server {
             "main_moved" => return Ok(fail("busy", "主干一直在动，下次再并")),
             _ => return Ok(said),
         };
-        let mut v = fail(said["error"].as_str().unwrap_or(""), text);
+        if !machine.is_empty() && matches!(err_code, "rewound" | "landing_outside" | "conflict") {
+            let srv_text = format!(
+                "机器 {} 并入主干失败（{err_code}）：需在该机器处理主干分叉后重同步",
+                short(machine)
+            );
+            let _ = st.alarm(
+                &format!("apart:{machine}"),
+                &srv_text,
+                aigit_plugin_kit::now(),
+            );
+        }
+        let mut v = fail(err_code, text);
         v["data"] = data.clone();
         Ok(v)
     }

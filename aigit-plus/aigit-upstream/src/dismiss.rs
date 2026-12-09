@@ -9,6 +9,7 @@ use crate::Result;
 use crate::local::State;
 use crate::machine::Machine;
 use crate::mail::MailBox;
+use crate::server_state::ServerState;
 use aigit_plugin_kit::git::Git;
 use serde_json::{Value, json};
 
@@ -31,6 +32,8 @@ fn state_alarm_reason(kind: &str) -> Option<&'static str> {
         "duplicate_machine" => Some(
             "各自删掉重复仓库的 .git/aigit/ 并重新 git clone / aigit init 重建中心后会自动清除",
         ),
+        k if k.starts_with("apart:") => Some("该机器对齐主干并同步后会自动清除"),
+        k if k.starts_with("machine_offline:") => Some("该机器重新连上服务器并同步后会自动清除"),
         k if k.starts_with("send:") => Some("该改动成功送到服务器或关闭后会自动清除"),
         k if k.starts_with("server_closed:") => {
             Some("本机关掉该改动（或服务器重开并成功发送）后会自动清除")
@@ -56,6 +59,14 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
     {
         let state = State::open(&git.data_dir)?;
         if state.delete_alarm(kind)? {
+            return Ok(json!({"ok": true, "dismissed": [kind]}));
+        }
+        return crate::err("not_found", format!("没有这条警报：{kind}"));
+    }
+    if kind.starts_with("duplicate_machine:") {
+        if let Some(srv) = ServerState::open_existing(&git.data_dir)?
+            && srv.delete_alarm(kind)?
+        {
             return Ok(json!({"ok": true, "dismissed": [kind]}));
         }
         return crate::err("not_found", format!("没有这条警报：{kind}"));
@@ -119,6 +130,9 @@ pub fn dismiss_one(git: &Git, kind: &str) -> Result<Value> {
 /// 状态型警报和状态为 `new` 的信保持不动。
 pub fn dismiss_all(git: &Git) -> Result<Value> {
     let mut dismissed = State::open(&git.data_dir)?.dismiss_one_shot_all()?;
+    if let Some(srv) = ServerState::open_existing(&git.data_dir)? {
+        dismissed.extend(srv.dismiss_one_shot_all()?);
+    }
     if git.data_dir.join("upstream").join("mail.db").is_file() {
         dismissed.extend(MailBox::open(&git.data_dir)?.dismiss_all()?);
     }

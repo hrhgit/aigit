@@ -108,7 +108,40 @@ pub fn install(git: &Git) -> Result<Value> {
     }
     let v = plugin(git, &["add", NAME, "--pre-land", "--on-event", "--status"])?;
     changed |= v["changed"] == true;
-    Ok(json!({"ok": true, "installed": true, "changed": changed}))
+    Ok(json!({"ok": true, "installed": true, "changed": changed, "role": "client"}))
+}
+
+/// 服务器登记：只登记到 `aigit.status`，让服务器的 `aigit status` 显示信箱与多机警报；
+/// 不设 `aigit.landHere false` 也不登记 `pre-land`/`on-event`，避免干扰服务器正常落地。
+pub fn install_server(git: &Git) -> Result<Value> {
+    if git
+        .config("aigit-upstream.remote")?
+        .is_some_and(|r| !r.trim().is_empty())
+    {
+        return crate::err(
+            "usage",
+            "已配上游（aigit-upstream.remote），这是客户端仓库不是服务器；请去掉 --server 运行 aigit upstream install",
+        );
+    }
+    let v = plugin(git, &["add", NAME, "--status"])?;
+    let changed = v["changed"] == true;
+    Ok(json!({"ok": true, "installed": true, "changed": changed, "role": "server"}))
+}
+
+/// 当前仓库是否已按对应角色安装好插件（客户端查 `landHere false` + `preLand`，服务器查 `aigit.status`）。
+pub fn is_installed(git: &Git, has_remote: bool) -> Result<bool> {
+    if has_remote {
+        Ok(lands_here_disabled(git)?
+            && git
+                .config_all("aigit.preLand")?
+                .iter()
+                .any(|s| s.trim() == NAME))
+    } else {
+        Ok(git
+            .config_all("aigit.status")?
+            .iter()
+            .any(|s| s.trim() == NAME))
+    }
 }
 
 /// 撤掉登记：先撤掉插件登记并停本机服务，最后再拿掉 `aigit.landHere`（即使中途被杀也不会提前放开本机落地）。

@@ -1,11 +1,11 @@
 //! 服务器端插件状态：数据目录的 `upstream/server.db`。
 //!
-//! 存三件服务器本机内核不持久化的辅助信息：
+//! 存四件服务器本机内核不持久化的辅助信息：
 //! - `rewound_tips`：服务器主干被 git 退回/改写时丢掉的旧主干 tip，用于拦住从未拉回过
 //!   该提交的机器把它经 `main_in` 送回去（Lean `rewind_undone_if_unseen`）。
-//! - `machines`：每台客户端机器首次出现的仓库位置指纹，用于发现跨机拷贝 `.git/aigit/state.db`
-//!   导致的同号冲突。
+//! - `machines`：每台客户端机器首次出现的仓库位置指纹及最近同步时间，用于发现同号冲突和掉线。
 //! - `sessions`：每台客户端机器单调递增的会话代数，新 `hello` 推进代数后拒绝旧会话晚到的写请求。
+//! - `server_alarms`：服务器端多机警报（`duplicate_machine:<id>`、`apart:<id>`），供 `aigit status` 展示。
 
 use crate::Result;
 use crate::mail::open_db;
@@ -25,7 +25,21 @@ CREATE TABLE IF NOT EXISTS sessions(
     machine_id TEXT PRIMARY KEY,
     epoch INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS server_alarms(
+    kind TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    since INTEGER NOT NULL
+);
 ";
+
+/// 服务器记下的一台已接入客户端机器。
+#[derive(Debug, Clone)]
+pub struct MachineRecord {
+    pub machine_id: String,
+    pub site: String,
+    pub first_seen: i64,
+    pub last_seen: i64,
+}
 
 pub struct ServerState {
     db: Connection,
@@ -172,5 +186,72 @@ impl ServerState {
                 Ok(Some(old))
             }
         }
+    }
+
+    /// 列出所有已登记的客户端机器，按最近同步时间从旧到新排。
+    pub fn machines(&self) -> Result<Vec<MachineRecord>> {
+        let mut stmt = self.db.prepare(
+            "SELECT machine_id, site, first_seen, last_seen FROM machines ORDER BY last_seen ASC, machine_id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(MachineRecord {
+                machine_id: r.get(0)?,
+                site: r.get(1)?,
+                first_seen: r.get(2)?,
+                last_seen: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 记一条服务器警报（同一 `kind` 已有时只更新文字、保留最早发现时间）。
+    pub fn alarm(&self, kind: &str, text: &str, since: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO server_alarms(kind, text, since) VALUES(?1, ?2, ?3)
+             ON CONFLICT(kind) DO UPDATE SET text=excluded.text",
+            params![kind, text, since],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_alarm(&self, kind: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM server_alarms WHERE kind=?1", [kind])?;
+        Ok(())
+    }
+
+    pub fn delete_alarm(&self, kind: &str) -> Result<bool> {
+        let n = self
+            .db
+            .execute("DELETE FROM server_alarms WHERE kind=?1", [kind])?;
+        Ok(n > 0)
+    }
+
+    pub fn alarms(&self) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT kind, text, since FROM server_alarms ORDER BY since, kind")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 清除所有一次性服务器警报（`duplicate_machine:*`），返回清掉的 `kind` 列表。
+    pub fn dismiss_one_shot_all(&self) -> Result<Vec<String>> {
+        let tx = self.write_tx()?;
+        let kinds: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT kind FROM server_alarms WHERE kind LIKE 'duplicate_machine:%' ORDER BY since, kind",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !kinds.is_empty() {
+            tx.execute(
+                "DELETE FROM server_alarms WHERE kind LIKE 'duplicate_machine:%'",
+                [],
+            )?;
+        }
+        tx.commit()?;
+        Ok(kinds)
     }
 }

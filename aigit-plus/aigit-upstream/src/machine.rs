@@ -115,11 +115,20 @@ impl Machine {
             json!(since)
         };
         let site = crate::identity::client_site(&self.git);
+        let client_alarms: Vec<String> = self
+            .state
+            .alarms()?
+            .into_iter()
+            .map(|(k, _, _)| k)
+            .filter(|k| matches!(k.as_str(), "apart" | "rewound" | "main_conflict"))
+            .collect();
         let hello = link.call(json!({
             "op": "hello",
             "machine": id,
             "since": hello_since,
             "site": site,
+            "local_main": local_info["main"],
+            "client_alarms": client_alarms,
         }))?;
         if hello["ok"] != true && hello["error"] == "duplicate_machine" {
             let msg = hello["message"]

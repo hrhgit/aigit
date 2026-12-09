@@ -24,8 +24,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 登记到 aigit.preLand（排在最后）和 aigit.onEvent
-    Install,
+    /// 登记插件（客户端设 aigit.landHere false 并登记 pre-land/on-event/status；加 --server 在服务器只登记 status）
+    Install {
+        /// 服务器端登记：只登记到 aigit.status，不设 aigit.landHere false 也不拦本机落地
+        #[arg(long)]
+        server: bool,
+    },
     /// 撤掉登记
     Uninstall,
     /// 起本机服务
@@ -142,12 +146,17 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             );
             g.say(v, text);
         }
-        Some(Cmd::Install) => {
-            let v = install::install(&git)?;
-            g.say(
-                &v,
-                "aigit-upstream：已设 aigit.landHere false 并登记（aigit.preLand、aigit.onEvent、aigit.status）",
-            );
+        Some(Cmd::Install { server }) => {
+            if *server {
+                let v = install::install_server(&git)?;
+                g.say(&v, "aigit-upstream：已登记为服务器状态插件（aigit.status）");
+            } else {
+                let v = install::install(&git)?;
+                g.say(
+                    &v,
+                    "aigit-upstream：已设 aigit.landHere false 并登记（aigit.preLand、aigit.onEvent、aigit.status）",
+                );
+            }
         }
         Some(Cmd::Uninstall) => {
             let v = install::uninstall(&git)?;
