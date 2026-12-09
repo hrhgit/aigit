@@ -1,21 +1,17 @@
 //! Integration test harness driving the real `aigit` and `aigit-test` binaries
 //! in isolated temporary git repositories.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 
-mod path;
-pub use path::test_path;
-
+pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, RunOut, TestRepo, expensive, test_path};
 use serde_json::Value;
 use std::fs;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 pub const AIGIT_TEST: &str = env!("CARGO_BIN_EXE_aigit-test");
-pub const MAIN: &str = "refs/aigit/main";
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Locate the real `aigit` binary in the same target directory as `aigit-test`,
 /// rebuilding it once per test process when sources change.
@@ -39,41 +35,31 @@ pub fn agent_bin() -> &'static Path {
     })
 }
 
-pub struct RunOut {
-    pub code: i32,
-    pub out: String,
-    pub err: String,
-    pub json: Value,
+pub struct Lab {
+    inner: TestRepo,
+    pub env: Vec<(String, String)>,
 }
 
-pub struct Lab {
-    pub root: PathBuf,
-    pub env: Vec<(String, String)>,
+impl Deref for Lab {
+    type Target = TestRepo;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
 }
 
 impl Lab {
     /// Create a fresh repository initialized with `aigit init` and `aigit-test` on PATH.
     pub fn new(name: &str) -> Self {
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let root =
-            std::env::temp_dir().join(format!("aigit-test-it-{}-{n}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(root.join("bin")).unwrap();
-        let config = "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n[aigit]\n\thookTimeout = 120\n";
-        fs::write(root.join("gitconfig"), config).unwrap();
-
+        let mut inner = TestRepo::new("aigit-test-it", name, AIGIT_TEST);
+        inner.append_gitconfig("[aigit]\n\thookTimeout = 120\n");
         // Put ONLY `aigit-test` into `<root>/bin` so `aigit-agent` is absent unless installed explicitly.
-        let dst = root
-            .join("bin")
-            .join(format!("aigit-test{}", std::env::consts::EXE_SUFFIX));
-        if fs::hard_link(AIGIT_TEST, &dst).is_err() {
-            fs::copy(AIGIT_TEST, &dst).unwrap();
-        }
+        inner.link_bin(AIGIT_TEST, "aigit-test");
+        let worker_lock = inner.data_dir().join("test").join("worker.lock");
+        inner.add_extra_lock(worker_lock);
 
-        let lab = Self { root, env: vec![] };
+        let lab = Self { inner, env: vec![] };
         let repo = lab.repo();
-        fs::create_dir_all(&repo).unwrap();
-        lab.git(&repo, &["init", "-q", "-b", "main"]);
         lab.write(&repo, "a/file.txt", "ok\n");
         lab.write(&repo, "b/file.txt", "ok\n");
         lab.write(&repo, "global.cfg", "v1\n");
@@ -85,11 +71,11 @@ impl Lab {
     }
 
     pub fn repo(&self) -> PathBuf {
-        self.root.join("repo")
+        self.inner.repo.clone()
     }
 
     pub fn data(&self) -> PathBuf {
-        self.repo().join(".git").join("aigit")
+        self.inner.data_dir()
     }
 
     pub fn test_state_dir(&self) -> PathBuf {
@@ -97,24 +83,8 @@ impl Lab {
     }
 
     fn base_cmd(&self, program: &Path, dir: &Path) -> Command {
-        let mut c = Command::new(program);
-        c.current_dir(dir)
-            .env("HOME", &self.root)
-            .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1");
-        c.env("PATH", test_path([self.root.join("bin")]));
-        for k in [
-            "AIGIT_DIR",
-            "AIGIT_EXE",
-            "AIGIT_HOOK",
-            "AIGIT_NESTED",
-            "AIGIT_NO_RUNNER",
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-        ] {
-            c.env_remove(k);
-        }
+        let mut c = self.inner.command(program, dir);
+        c.env_remove("AIGIT_NO_RUNNER");
         for (k, v) in &self.env {
             c.env(k, v);
         }
@@ -123,7 +93,7 @@ impl Lab {
 
     pub fn git(&self, dir: &Path, args: &[&str]) -> String {
         let out = self
-            .base_cmd(Path::new("git"), dir)
+            .base_cmd(aigit_plugin_kit::platform::git_program(), dir)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -138,7 +108,7 @@ impl Lab {
 
     pub fn git_code(&self, dir: &Path, args: &[&str]) -> (i32, String) {
         let out = self
-            .base_cmd(Path::new("git"), dir)
+            .base_cmd(aigit_plugin_kit::platform::git_program(), dir)
             .args(args)
             .stdin(Stdio::null())
             .output()
@@ -270,24 +240,12 @@ impl Lab {
         )
     }
 
-    pub fn connect(&self, name: &str) -> PathBuf {
-        let path = self.root.join(name);
-        self.aigit_ok(&self.repo(), &["connect", path.to_str().unwrap()]);
-        path
-    }
-
-    pub fn write(&self, dir: &Path, file: &str, content: &str) {
-        let path = dir.join(file);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
-    }
-
     pub fn read(&self, dir: &Path, file: &str) -> String {
         fs::read_to_string(dir.join(file)).unwrap_or_default()
     }
 
     pub fn main(&self) -> String {
-        self.git(&self.repo(), &["rev-parse", MAIN])
+        self.main_commit()
     }
 
     /// Edit `file` in `dir`, land synchronously, and return the resulting main commit.
@@ -349,22 +307,17 @@ impl Lab {
     /// every invocation's cwd, arguments, and stdin into `<root>/agent.log`.
     pub fn install_mock_agent(&self) {
         let log = self.root.join("agent.log");
-        let path = self.root.join("bin").join("aigit-agent");
         let script = format!(
             "#!/bin/sh\nstdin_data=$(cat | tr '\\n' ',')\nprintf 'cwd=%s args=%s stdin=%s\\n' \"$PWD\" \"$*\" \"$stdin_data\" >> '{}'\nexit 0\n",
             log.display()
         );
-        fs::write(&path, script).unwrap();
-        make_executable(&path);
+        self.write_exec(self.bin_dir.join("aigit-agent"), &script);
     }
 
     /// Put the real `aigit-readfs` on `PATH`. Whether it can mount here
     /// (`aigit-readfs check`); tests that need it return when it cannot.
     pub fn install_readfs(&self) -> bool {
-        let dst = self.root.join("bin").join("aigit-readfs");
-        if fs::hard_link(readfs_bin(), &dst).is_err() {
-            fs::copy(readfs_bin(), &dst).unwrap();
-        }
+        let dst = self.link_bin(readfs_bin(), "aigit-readfs");
         let ok = Command::new(&dst)
             .arg("check")
             .output()
@@ -390,43 +343,6 @@ impl Lab {
             st["last_tested"].as_str() == Some(target) && st["running"].is_null()
         });
     }
-}
-
-fn make_executable(path: &Path) {
-    let _ = Command::new("chmod").args(["+x"]).arg(path).status();
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
-            return;
-        }
-        let free = |path: PathBuf| fs::File::open(path).map_or(true, |f| f.try_lock().is_ok());
-        let until = Instant::now() + Duration::from_secs(10);
-        let mut quiet = 0;
-        while quiet < 2 && Instant::now() < until {
-            let locks = [
-                self.data().join("runner.lock"),
-                self.data().join("queue.lock"),
-                self.data().join("branch.lock"),
-                self.data().join("spread.lock"),
-                self.data().join("event.lock"),
-                self.test_state_dir().join("worker.lock"),
-            ];
-            let all_free = locks.into_iter().all(free);
-            quiet = if all_free { quiet + 1 } else { 0 };
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-/// Whether expensive / long-running tests are enabled (`AIGIT_TEST_LONG=1`).
-pub fn expensive() -> bool {
-    std::env::var("AIGIT_TEST_LONG").is_ok_and(|v| {
-        let v = v.trim().to_ascii_lowercase();
-        !v.is_empty() && v != "0" && v != "false" && v != "no"
-    })
 }
 
 /// Proptest configuration scaled by test tier (`AIGIT_TEST_LONG=1` / `PROPTEST_CASES`).
