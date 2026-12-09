@@ -223,7 +223,7 @@ fn catch_up_inner(store: &Store, wd: &mut WorkDir, note_main_branch: bool) -> Re
             return Ok(false);
         }
     }
-    let had_trust = wd.state.index_tree.is_some();
+    let had_trust = wd.state.index.is_some();
     let head = wd.head()?;
     let tree = wd.snapshot()?;
     let m = ask(
@@ -277,7 +277,7 @@ fn close_at_main(store: &Store, wd: &mut WorkDir, main_now: &str) -> Result<()> 
     if waiting.iter().any(|state| st["queue"]["state"] == *state) {
         return Ok(());
     }
-    let had_trust = wd.state.index_tree.is_some();
+    let had_trust = wd.state.index.is_some();
     let head = wd.head()?;
     let tree = wd.snapshot()?;
     if let Some(ended) = end_if_done(store, wd, &tree, main_now, Some(&st))? {

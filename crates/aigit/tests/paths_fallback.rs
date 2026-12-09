@@ -554,3 +554,30 @@ fn path_publish_recovers_after_stopping_during_index_update() {
         );
     }
 }
+
+#[test]
+fn spread_skip_on_file_overlap_preserves_trusted_index() {
+    let lab = Lab::new("paths-spread-skip-trust");
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+
+    // w1 edits f.txt line 8 and publishes so its private index is trusted.
+    lab.set_line(&w1, "f.txt", 8, "w1-first");
+    let first = lab.ok(&w1, &["publish"]);
+    assert_eq!(first["snapshot"], "full");
+
+    // w2 lands a disjoint edit on the same file f.txt line 2.
+    lab.set_line(&w2, "f.txt", 2, "w2-landed");
+    let landed = lab.ok(&w2, &["land"]);
+    assert_eq!(landed["entry"]["state"], "landed", "{landed}");
+    lab.settle();
+
+    // `spread` skipped w1 because both touched f.txt, yet w1's trusted index
+    // must remain intact so its next `publish --path` stays on the fast path.
+    lab.set_line(&w1, "f.txt", 8, "w1-second");
+    let next = lab.ok(&w1, &["publish", "--path", "f.txt"]);
+    assert_eq!(next["snapshot"], "paths", "{next}");
+    let commit = next["published"].as_str().unwrap();
+    let content = lab.git(&w1, &["show", &format!("{commit}:f.txt")]);
+    assert!(content.contains("w1-second"), "{content}");
+}

@@ -1,9 +1,10 @@
 //! Starting and tracking the queue runner (`runner.lock`, `spawn_runner`, `kick_runner`).
-use super::spread::spread_owed;
+use super::spread::{owe_spread, spread, spread_owed, spread_owed_token, spread_paid};
 use super::{lock_at, try_take};
 use aigit_core::error::Result;
 use aigit_core::store::{Store, now};
-use aigit_core::{overdue, platform};
+use aigit_core::{overdue, platform, queue};
+use serde_json::{Value, json};
 use std::fs::File;
 use std::path::Path;
 
@@ -70,6 +71,54 @@ pub fn kick_runner(store: &Store, spread: bool) {
         return;
     }
     spawn_runner(&store.git.common, &store.dir);
+}
+
+/// `aigit queue run`: process the queue, run `after_batch` once a batch ends
+/// (to align the main branch), then spread new main to idle work directories.
+pub fn run_queue(
+    store: &Store,
+    alive: Option<File>,
+    after_batch: &dyn Fn(&Store),
+) -> Result<(Value, String)> {
+    // A runner says that it lives for as long as it does.
+    // Before it lands anything it notes that it owes the work
+    // directories main: dead before it has gone through
+    // them, it is followed by another (`kick_runner`).
+    let _alive = match alive {
+        Some(lock) => lock,
+        None => runner_lives(&store.dir)?,
+    };
+    if store.has_queue_work()? {
+        owe_spread(store)?;
+    }
+    let mut r = queue::run(store, after_batch)?;
+    r["brought"] = json!([]);
+    // With the queue worked through and let go of, main goes
+    // to the work directories nobody is at work in.
+    if r["running"] == false {
+        let owed_token = spread_owed_token(store).ok().flatten();
+        match spread(store) {
+            Ok(dirs) => {
+                r["brought"] = json!(dirs);
+                // Only clear if spread succeeded and no newer main/owe arrived.
+                if let Err(e) = spread_paid(store, owed_token.as_deref()) {
+                    eprintln!("aigit: 没能记下主干已经带到各个工作目录：{}", e.message);
+                }
+            }
+            Err(e) => eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message),
+        }
+    }
+    let text = if r["running"] == true {
+        "已经有一个处理程序在跑".to_string()
+    } else {
+        let dirs = r["brought"].as_array().map_or(0, Vec::len);
+        let more = match dirs {
+            0 => String::new(),
+            n => format!("，把主干并进了 {n} 个工作目录"),
+        };
+        format!("处理了 {} 个请求{more}", r["processed"])
+    };
+    Ok((r, text))
 }
 
 /// Say the requests in line too long, now, without waiting for a runner

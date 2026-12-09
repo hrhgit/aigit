@@ -11,11 +11,12 @@
 use crate::plugin_status;
 use crate::text::{lines_or, s};
 use crate::workdir::{lock_at, try_take};
-use aigit_core::error::{Result, err};
+use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{now, test_pause};
 use aigit_core::{Git, Store, events, hook, platform, queue};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -509,6 +510,43 @@ pub fn remove_text(r: &Value) -> String {
         ));
     }
     text
+}
+
+/// `aigit <name> …` for a name we do not know runs the plugin of that name:
+/// the program `aigit-<name>`, found the way the plugins named for a point
+/// are (`hook::locate`), so that one plugin is the same program wherever it
+/// is called from. Returns the plugin's exit code.
+pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result<i32> {
+    let name = args
+        .first()
+        .map(|a| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let program = format!("aigit-{name}");
+    if !hook::plain(&name) {
+        return err("usage", format!("不认识的命令：{name}"));
+    }
+    // Inside a repository, where its registration says (`hook::locate`).
+    let found = match Store::common_dir(dir) {
+        Ok(common) => hook::locate(&Git::new(&common), &name).map_err(|m| m.message),
+        Err(_) => platform::find_program(&program).ok_or_else(|| format!("没有找到程序 {program}")),
+    };
+    let path = match found {
+        Ok(path) => path,
+        // Its own code: a caller can tell "no such plugin" from a plugin
+        // that refused its arguments (`usage`).
+        Err(why) => {
+            let text = format!("不认识的命令：{name}（{why}）");
+            let data = json!({"name": name, "program": program});
+            return Err(Error::new("plugin_not_found", text).with(data));
+        }
+    };
+    let mut cmd = platform::hook_command(&path);
+    cmd.args(&args[1.min(args.len())..]).current_dir(dir);
+    hook::as_command(&mut cmd, switched_dir);
+    match cmd.status() {
+        Ok(status) => Ok(status.code().unwrap_or(1)),
+        Err(e) => err("usage", format!("没能运行 {}：{e}", path.display())),
+    }
 }
 
 #[cfg(test)]

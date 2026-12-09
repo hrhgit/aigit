@@ -1,0 +1,213 @@
+//! Clap argument schema for the `aigit` command.
+use crate::plugin;
+use clap::{Args, Parser, Subcommand};
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "aigit",
+    version,
+    about = "面向 agent 的版本管理：改动互相看得见，冲突早发现，排队原子落地"
+)]
+pub(crate) struct Cli {
+    /// 在这个目录里运行
+    #[arg(short = 'C', global = true, value_name = "目录")]
+    pub dir: Option<PathBuf>,
+    /// 输出 JSON
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub cmd: Cmd,
+}
+
+#[derive(Args)]
+pub(crate) struct Describe {
+    /// 这个改动的标题
+    #[arg(long)]
+    pub title: Option<String>,
+    /// 标签，可以写多个；内核只存不解释
+    #[arg(long = "label", value_name = "键=值")]
+    pub labels: Vec<String>,
+}
+
+#[derive(Subcommand)]
+pub(crate) enum Cmd {
+    /// 在这个仓库里建立 aigit 中心
+    Init {
+        /// 主干从哪个分支现在的提交开始，默认是当前分支
+        #[arg(long)]
+        main: Option<String>,
+    },
+    /// 新建一个工作目录
+    Connect {
+        path: PathBuf,
+        /// 分支叫 aigit/<名字>，默认用目录名
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 记下当前版本，并入主干的新内容，报告冲突
+    Sync(Describe),
+    /// 和 sync 一样，但有冲突时把冲突标记写进文件来解
+    Merge(Describe),
+    /// 请求把当前版本落地到主干
+    Land {
+        /// 落地提交的说明，默认用改动的标题
+        #[arg(short, long)]
+        message: Option<String>,
+        /// 排上队就返回，不等结果
+        #[arg(long)]
+        no_wait: bool,
+        #[command(flatten)]
+        describe: Describe,
+    },
+    /// 撤回一次落地，或者把主干退回到某个提交（主干的历史不改，加一个撤回提交）
+    Revert {
+        /// 要撤回的落地：主干上的落地提交，或者改动号（撤它最近一次还算数的落地）
+        #[arg(conflicts_with = "to", required_unless_present = "to")]
+        what: Option<String>,
+        /// 把主干退回到这个提交的内容；它要在主干的第一父提交这条线上
+        #[arg(long, value_name = "提交")]
+        to: Option<String>,
+        /// 撤回提交的说明
+        #[arg(short, long)]
+        message: Option<String>,
+        /// 排上队就返回，不等结果
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// 看这个目录和它的改动现在怎么样
+    Status {
+        /// 不查各插件的状态（只看这个目录本身）
+        #[arg(long)]
+        no_plugins: bool,
+    },
+    /// 从现在起算另一个改动
+    New { title: Option<String> },
+    /// 关闭改动（默认是这个目录的），文件不动
+    Close { id: Option<String> },
+    /// 丢掉这个目录里主干没有的内容（先留备份）
+    Abandon,
+    /// 只记下当前版本，不动任何文件
+    Publish {
+        /// 只更新这些相对或绝对路径，可以写多个
+        #[arg(long = "path", value_name = "路径")]
+        paths: Vec<PathBuf>,
+        #[command(flatten)]
+        describe: Describe,
+    },
+    /// 按序号读事件
+    Events {
+        /// 只要序号大于它的
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+        #[arg(long)]
+        change: Option<String>,
+        #[arg(long, default_value_t = 1000)]
+        limit: i64,
+        /// 没有新事件时最多等这么多秒
+        #[arg(long)]
+        wait: Option<u64>,
+        /// 只要这几种事件，可以写多个
+        #[arg(long = "kind", value_name = "种类")]
+        kinds: Vec<String>,
+        /// 不要这几种事件，可以写多个
+        #[arg(long, value_name = "种类")]
+        exclude: Vec<String>,
+    },
+    /// 列出改动
+    Ls {
+        /// 包括已关闭的
+        #[arg(long)]
+        all: bool,
+    },
+    /// 看一个改动和它的所有版本
+    Show { id: String },
+    /// 落地队列
+    Queue {
+        #[command(subcommand)]
+        cmd: QueueCmd,
+    },
+    /// 列出这个仓库里用着 aigit 的工作目录，和各自正在做的改动
+    Dirs,
+    /// 占着这个目录一阵：这期间主干的新内容不自动并进来（后台命令、构建、测试在用它时）
+    Hold {
+        /// 谁占着（几个可以同时占，各放各的）
+        #[arg(long, default_value = "default")]
+        key: String,
+        /// 占这么多秒，到时自动放开（默认 600）
+        #[arg(long = "for", value_name = "秒")]
+        secs: Option<u64>,
+        /// 放开这个 key 的占用
+        #[arg(long, conflicts_with = "secs")]
+        release: bool,
+        /// 只看谁占着，不占
+        #[arg(long, conflicts_with_all = ["secs", "release"])]
+        list: bool,
+    },
+    /// 插件：落地前要问的程序、有事件时要告诉的程序
+    Plugin {
+        #[command(subcommand)]
+        cmd: PluginCmd,
+    },
+    /// 从标准输入读一个 JSON 请求，输出 JSON 回答
+    Request {
+        /// 一行一个请求，一行一个回答，读到标准输入结束
+        #[arg(long)]
+        stream: bool,
+    },
+    /// git post-commit 钩子内部入口
+    #[command(hide = true)]
+    MainHook {
+        /// git reference-transaction 钩子：分支移动之后
+        #[arg(long)]
+        moved: bool,
+    },
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
+}
+
+#[derive(Subcommand)]
+pub(crate) enum QueueCmd {
+    /// 列出排队的请求
+    Ls {
+        #[arg(long)]
+        all: bool,
+    },
+    /// 把队列处理完（平时由 aigit 命令自动拉起）
+    Run,
+    /// 让 hook 说“还要等”的请求重新问一遍
+    Retry { entry: i64 },
+    /// 取消一个请求
+    Cancel { entry: i64 },
+    /// 等一个请求离开队列（和 land 等的一样）
+    Wait {
+        entry: i64,
+        /// 最多等这么多秒；到时还在排，退出码 3
+        #[arg(long, value_name = "秒")]
+        timeout: Option<u64>,
+        /// hook 说还要等时也接着等，直到落了、被退回或取消
+        #[arg(long)]
+        settled: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum PluginCmd {
+    /// 列出登记的程序和各自的情况
+    Ls,
+    /// 把还没送出的事件交给登记的程序（平时由留下事件的命令自动拉起）
+    Run,
+    /// 把插件登记到 aigit.preLand、aigit.onEvent、aigit.status 里的一个或几个，并记下程序在哪
+    Add {
+        name: String,
+        #[command(flatten)]
+        points: plugin::Points,
+    },
+    /// 撤掉插件的登记（不说点时每个点都撤）
+    Remove {
+        name: String,
+        #[command(flatten)]
+        points: plugin::Points,
+    },
+}

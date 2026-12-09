@@ -27,9 +27,8 @@ pub struct State {
     pub last_base: Option<String>,
     /// The private index is usable for a path-only publish only while it
     /// still contains this last recorded version on the same base and HEAD.
-    pub index_tree: Option<String>,
-    pub index_head: Option<String>,
-    pub index_base: Option<String>,
+    #[serde(flatten, default)]
+    pub index: IndexTrustSlot,
     /// The files already contain `main`, but HEAD does not say so yet.
     pub merging: Option<Merging>,
     /// A program from outside was asked to bring main in
@@ -52,6 +51,84 @@ pub struct State {
     /// own state rather than leaking into another command's stderr.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catch_up_error: Option<String>,
+}
+
+/// Atomic triple recording when `aigit-index` can be trusted for `publish --path`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexTrust {
+    pub tree: String,
+    pub head: String,
+    pub base: String,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct RawIndexTrust {
+    index_tree: Option<String>,
+    index_head: Option<String>,
+    index_base: Option<String>,
+}
+
+/// Optional `IndexTrust` serialized as the flat top-level keys
+/// `index_tree` / `index_head` / `index_base` in `aigit-work.json` so existing
+/// files and tests see the exact same schema. Any missing or partial triple
+/// loads as `None`.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(from = "RawIndexTrust", into = "RawIndexTrust")]
+pub struct IndexTrustSlot(Option<IndexTrust>);
+
+impl From<RawIndexTrust> for IndexTrustSlot {
+    fn from(raw: RawIndexTrust) -> Self {
+        match (raw.index_tree, raw.index_head, raw.index_base) {
+            (Some(tree), Some(head), Some(base)) => Self(Some(IndexTrust { tree, head, base })),
+            _ => Self(None),
+        }
+    }
+}
+
+impl From<IndexTrustSlot> for RawIndexTrust {
+    fn from(slot: IndexTrustSlot) -> Self {
+        match slot.0 {
+            Some(IndexTrust { tree, head, base }) => Self {
+                index_tree: Some(tree),
+                index_head: Some(head),
+                index_base: Some(base),
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+impl IndexTrustSlot {
+    pub fn get(&self) -> Option<&IndexTrust> {
+        self.0.as_ref()
+    }
+
+    pub fn is_some(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// Update the trust triple. Returns `true` when it changed.
+    pub fn set(&mut self, tree: &str, head: &str, base: &str) -> bool {
+        if let Some(cur) = &self.0
+            && cur.tree == tree
+            && cur.head == head
+            && cur.base == base
+        {
+            return false;
+        }
+        self.0 = Some(IndexTrust {
+            tree: tree.to_string(),
+            head: head.to_string(),
+            base: base.to_string(),
+        });
+        true
+    }
+
+    /// Clear the trust triple. Returns `true` if one was set.
+    pub fn clear(&mut self) -> bool {
+        self.0.take().is_some()
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -277,9 +354,7 @@ impl WorkDir {
         self.state.last_version = None;
         self.state.last_tree = None;
         self.state.last_base = None;
-        self.state.index_tree = None;
-        self.state.index_head = None;
-        self.state.index_base = None;
+        self.state.index.clear();
     }
 
     /// Build the `dir` origin object told to the kernel along with `publish`:
@@ -307,5 +382,56 @@ impl WorkDir {
             "machine": store.machine_id()?, "path": self.root.to_string_lossy(),
             "git_dir": dir, "id": id,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_trust_preserves_flat_json_keys_and_rejects_partial_state() {
+        // Missing keys -> None.
+        let empty: State = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.index.get(), None);
+
+        // Legacy all-null keys -> None.
+        let nulls: State =
+            serde_json::from_str(r#"{"index_tree": null, "index_head": null, "index_base": null}"#)
+                .unwrap();
+        assert_eq!(nulls.index.get(), None);
+
+        // Partial keys (e.g. corrupted or half-cleared) -> None.
+        let partial: State =
+            serde_json::from_str(r#"{"index_tree": "t1", "index_head": null, "index_base": "b1"}"#)
+                .unwrap();
+        assert_eq!(partial.index.get(), None);
+
+        // Complete triple -> Some and round-trips to exact flat keys.
+        let mut full = State::default();
+        assert!(full.index.set("t1", "h1", "b1"));
+        assert!(!full.index.set("t1", "h1", "b1"));
+        let v: Value = serde_json::to_value(&full).unwrap();
+        assert_eq!(v["index_tree"], "t1");
+        assert_eq!(v["index_head"], "h1");
+        assert_eq!(v["index_base"], "b1");
+        let back: State = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            back.index.get(),
+            Some(&IndexTrust {
+                tree: "t1".into(),
+                head: "h1".into(),
+                base: "b1".into(),
+            })
+        );
+
+        // Cleared serializes all three flat keys as null.
+        let mut cleared = back;
+        assert!(cleared.index.clear());
+        assert!(!cleared.index.clear());
+        let v: Value = serde_json::to_value(&cleared).unwrap();
+        assert!(v["index_tree"].is_null());
+        assert!(v["index_head"].is_null());
+        assert!(v["index_base"].is_null());
     }
 }

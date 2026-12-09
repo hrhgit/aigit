@@ -1,7 +1,7 @@
 //! Publishing versions, recovering from center/local loss, and adopting helper versions.
 use super::done::end_if_done;
-use super::index::INDEX;
 use super::report::report_with;
+use super::snapshot::INDEX;
 use super::{Describe, Outcome, StatusSnap, WorkDir, ask, ask_status, data_version, text};
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
@@ -220,9 +220,7 @@ impl WorkDir {
         self.state.last_tree = Some(tree.to_string());
         self.state.last_base = Some(base.to_string());
         if let Some(head) = index_head {
-            self.state.index_tree = Some(tree.to_string());
-            self.state.index_head = Some(head.to_string());
-            self.state.index_base = Some(base.to_string());
+            self.state.index.set(tree, head, base);
         }
         self.save()
     }

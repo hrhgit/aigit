@@ -4,26 +4,28 @@
 //! Two facts are never stored, because git already knows them:
 //! - what the files are based on: the merge base of HEAD and main;
 //! - what the files contain: a snapshot taken through a private index.
+mod apply;
+mod connect;
 mod dirs;
 mod done;
 mod follow;
 pub mod hold;
-mod index;
 mod origin;
 mod paths;
 mod publish;
 mod report;
 mod runner;
+mod snapshot;
 pub(crate) mod spread;
 mod state;
 mod sync;
 
+pub use connect::{connect_command, init_command};
 pub use dirs::{close_gone, dirs};
 pub use follow::KEY as FOLLOW_KEY;
 pub use publish::publish_only;
-pub use report::report_status;
-pub use runner::{kick_runner, runner_lives, spawn_runner};
-pub use spread::{owe_spread, spread, spread_owed_token, spread_paid};
+pub use report::status_command;
+pub use runner::{kick_runner, run_queue, runner_lives, spawn_runner};
 pub use state::State;
 pub use state::tell_gone;
 pub use sync::{abandon, close, land, new_change, not_landed, rejection, sync, wait_for};

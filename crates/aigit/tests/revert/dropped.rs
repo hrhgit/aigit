@@ -199,6 +199,10 @@ fn a_hook_that_was_there_still_gets_every_call() {
     lab.git(&repo, &["commit", "-q", "-m", "init"]);
     let r = lab.ok(&repo, &["init"]);
     assert_eq!(r["main_hook"]["moved"], "installed", "{r}");
+    assert_eq!(
+        r["main_hook"]["moved_orig"], "reference-transaction.aigit-orig",
+        "{r}"
+    );
     assert!(
         repo.join(".git/hooks/reference-transaction.aigit-orig")
             .exists()

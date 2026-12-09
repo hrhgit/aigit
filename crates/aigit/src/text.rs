@@ -259,9 +259,8 @@ fn main_note_lines(note: &Value) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn work_text(r: &Value) -> String {
+fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
     let mut lines = vec![];
-    let st = &r["status"];
     if st.is_null() {
         lines.push("这个目录没有进行中的改动。".to_string());
         let last = &r["last_landed"];
@@ -304,6 +303,41 @@ pub(crate) fn work_text(r: &Value) -> String {
             "上次自动跟主干没成功：{why}。运行 aigit sync 可以再试。"
         ));
     }
+    lines
+}
+
+fn work_events_lines(r: &Value) -> Vec<String> {
+    let news: Vec<String> = items(&r["events"])
+        .filter(|e| {
+            !matches!(
+                s(&e["kind"]),
+                "opened"
+                    | "version"
+                    | "enqueued"
+                    | "candidate"
+                    | "closed"
+                    | "canceled"
+                    // Conflicts are said above as they are now; one found
+                    // and since cleared is not news to act on.
+                    | "conflict_found"
+                    | "conflict_cleared"
+                    | "branch_apart" // said above for as long as it stands
+            )
+        })
+        .map(event_line)
+        .collect();
+    if news.is_empty() {
+        return vec![];
+    }
+    let mut lines = Vec::with_capacity(news.len() + 1);
+    lines.push("新消息：".to_string());
+    lines.extend(news.into_iter().map(|l| format!("  {l}")));
+    lines
+}
+
+pub(crate) fn work_text(r: &Value) -> String {
+    let st = &r["status"];
+    let mut lines = work_header_lines(r, st);
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
     if !unresolved.is_empty() {
         lines.push(format!(
@@ -344,29 +378,7 @@ pub(crate) fn work_text(r: &Value) -> String {
         "empty" => lines.push("这个目录已经和主干一样，改动已关闭。".to_string()),
         _ => {}
     }
-    let news: Vec<String> = items(&r["events"])
-        .filter(|e| {
-            !matches!(
-                s(&e["kind"]),
-                "opened"
-                    | "version"
-                    | "enqueued"
-                    | "candidate"
-                    | "closed"
-                    | "canceled"
-                    // Conflicts are said above as they are now; one found
-                    // and since cleared is not news to act on.
-                    | "conflict_found"
-                    | "conflict_cleared"
-                    | "branch_apart" // said above for as long as it stands
-            )
-        })
-        .map(event_line)
-        .collect();
-    if !news.is_empty() {
-        lines.push("新消息：".to_string());
-        lines.extend(news.into_iter().map(|l| format!("  {l}")));
-    }
+    lines.extend(work_events_lines(r));
     lines.extend(crate::queue_text::alarm_lines(r));
     lines.join("\n")
 }
