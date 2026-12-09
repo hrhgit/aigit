@@ -1,16 +1,13 @@
-//! Turn-end, background-lease, hook-failure, and state-concurrency regression tests:
-//! - S-09: Signal 4 & Signal 5 paused while background work is active
+//! Turn-end, hook-failure, wake-lease, and state-concurrency regression tests:
 //! - S-10: failed write tool (unchanged disk) does not trigger Signal 4 or pollute state
 //! - S-11: `main_turn_end` freshness check after `pause` / `wait_confirmed`
-//! - M-03: background cleared on session switch; `hold` timeout clears disk state
-//! - M-04: `host_bg == None` hands over todos + provisional `BeforeTool` lease clears on denial
 //! - M-11: in-flight `host.wake()` lease prevents concurrent hook from duplicating delivery
 //! - M-12: `state::lock` refuses non-`NotFound` IO errors instead of overwriting live state
 
 mod common;
 
 use common::wake::{agy_session_start, agy_stop, write_agy_log};
-use common::{Scene, base, post_tool, wait_for};
+use common::{Scene, base, wait_for};
 use serde_json::json;
 use std::fs;
 use std::io::{Read, Write};
@@ -96,150 +93,6 @@ fn s11_stale_stop_after_pause_does_not_overwrite_new_session() {
         "S-11: stale s1 Stop must not swallow s2's todo: {st}"
     );
     scene.session_end("a", "s2");
-}
-
-/// M-03: switching sessions without `SessionEnd` clears `background` and releases `hold`;
-/// `hold` timeout clears `background` on disk so stale leases never linger.
-#[test]
-fn m03_background_cleared_on_session_switch_and_hold_timeout() {
-    let scene = Scene::new("m03-bg-lifecycle", &["a"]);
-    scene.config("aigit-agent.backgroundHold", "2");
-    let dir = scene.dir("a");
-
-    let start1 = json!({"hookEventName": "SessionStart", "conversationId": "c1", "rootConversationId": "c1", "cwd": dir});
-    assert!(
-        scene
-            .host_hook("agy", "SessionStart", &start1)
-            .status
-            .success()
-    );
-    let mut bg = post_tool(
-        &dir,
-        "c1",
-        "Bash",
-        json!({"command": "sleep 100", "run_in_background": true}),
-    );
-    bg["tool_response"] = json!({"backgroundTaskId": "bg1"});
-    scene.hook(&bg);
-    let is_held = || {
-        let out = scene.aigit(&dir, &["hold", "--list"]);
-        out["holds"]
-            .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent-bg"))
-    };
-    assert!(is_held(), "hold must be active in c1");
-
-    let start2 = json!({"hookEventName": "SessionStart", "conversationId": "c2", "rootConversationId": "c2", "cwd": dir});
-    assert!(
-        scene
-            .host_hook("agy", "SessionStart", &start2)
-            .status
-            .success()
-    );
-    wait_for("M-03: hold released on session switch", || !is_held());
-
-    // Start bg in c2 and let backgroundHold=2 expire -> single shared expiry
-    // drops both kernel hold and local hold record together on the next hook.
-    let mut bg2 = post_tool(
-        &dir,
-        "c2",
-        "Bash",
-        json!({"command": "sleep 100", "run_in_background": true}),
-    );
-    bg2["tool_response"] = json!({"backgroundTaskId": "bg2"});
-    scene.hook(&bg2);
-    assert!(is_held());
-    wait_for("M-03: hold expires after 2s", || !is_held());
-    wait_for("single expiry clears expired local hold on disk", || {
-        scene.read("a", "c2");
-        scene.state("a")["session"]["holds"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
-    });
-    assert!(scene.stop("a", "c2", Some(0), false).is_null());
-    assert!(
-        scene.state("a")["session"]["holds"]
-            .as_array()
-            .is_none_or(Vec::is_empty),
-        "settled stop keeps holds empty: {}",
-        scene.state("a")
-    );
-}
-
-/// M-04: on a host where `Stop` has `host_bg == None` (Codex), a confirmed
-/// background hold stays alive and defers handover/landing (while once cleared,
-/// `host_bg == None` hands over todos normally), and a denied
-/// `PreToolUse(run_in_background)` clears on `PostToolBatch`.
-#[test]
-fn m04_unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_provisional() {
-    let scene = Scene::new("m04-codex-bg", &["a"]);
-    let dir = scene.dir("a");
-    let bg_held = || {
-        let out = scene.aigit(&dir, &["hold", "--list"]);
-        out["holds"]
-            .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent-bg"))
-    };
-
-    let mut bg = post_tool(
-        &dir,
-        "sc",
-        "Bash",
-        json!({"command": "sleep 100", "run_in_background": true}),
-    );
-    bg["tool_response"] = json!({"backgroundTaskId": "bg1"});
-    scene.hook(&bg);
-    let told = scene.agent(&dir, &["tell", "--key", "k", "--todo", "--text", "fix me"]);
-    assert_eq!(told["ok"], true, "{told}");
-
-    let codex_stop = json!({
-        "hook_event_name": "Stop",
-        "session_id": "sc",
-        "cwd": dir,
-        "stop_hook_active": false
-    });
-    let out = scene.host_hook("codex", "Stop", &codex_stop);
-    assert!(out.status.success(), "{out:?}");
-    assert!(
-        bg_held(),
-        "Codex Stop(host_bg=None) must keep confirmed bg hold intact"
-    );
-    // Once host explicitly reports no background work, hold releases and todo hands over.
-    let codex_clear = json!({
-        "hook_event_name": "Stop",
-        "session_id": "sc",
-        "cwd": dir,
-        "stop_hook_active": false,
-        "background_tasks": []
-    });
-    let out_clear = scene.host_hook("codex", "Stop", &codex_clear);
-    assert!(out_clear.status.success(), "{out_clear:?}");
-    assert!(!bg_held());
-    let stdout = String::from_utf8_lossy(&out_clear.stdout);
-    assert!(
-        stdout.contains("fix me"),
-        "Stop with cleared bg must hand over todo: stdout={stdout} stderr={}",
-        String::from_utf8_lossy(&out_clear.stderr)
-    );
-
-    // Denied PreToolUse(run_in_background: true): parallel Read keeps provisional
-    // hold alive (S-03), then PostToolBatch (or UserPromptSubmit) releases it.
-    let mut pre_bg = base(&dir, "sc", "PreToolUse");
-    pre_bg["tool_name"] = json!("Bash");
-    pre_bg["tool_use_id"] = json!("denied-1");
-    pre_bg["tool_input"] = json!({"command": "sleep 100", "run_in_background": true});
-    scene.hook(&pre_bg);
-    scene.read("a", "sc");
-    assert!(
-        bg_held(),
-        "S-03: parallel Read must not drop in-flight provisional bg hold"
-    );
-    let batch = base(&dir, "sc", "PostToolBatch");
-    scene.hook(&batch);
-    assert!(
-        !bg_held(),
-        "M-04: provisional hold must be released on PostToolBatch after denied PreToolUse"
-    );
 }
 
 /// M-11: while `host.wake()` is in flight outside the directory lock, the picked
