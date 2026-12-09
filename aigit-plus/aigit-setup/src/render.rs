@@ -1,0 +1,281 @@
+//! 给人看的中文终端输出：清晰列出每一步、跳过原因、失败位置与修复方式。
+
+use crate::check::{CheckReport, VersionStatus};
+use crate::config::Role;
+use crate::steps::{RunMode, RunReport, StepRecord, StepStatus};
+
+/// 渲染 `aigit setup` / `--dry-run` / `--remove` 的终端文本。
+pub fn render_run(r: &RunReport) -> String {
+    let mut lines = Vec::new();
+    let scope = if r.global {
+        "用户全局"
+    } else {
+        "本仓库"
+    };
+    let title = match r.mode {
+        RunMode::Setup => format!(
+            "aigit setup（角色：{}，宿主范围：{scope}）",
+            r.role.as_str()
+        ),
+        RunMode::DryRun => format!(
+            "aigit setup --dry-run（预览，不动手；角色：{}，宿主范围：{scope}）",
+            r.role.as_str()
+        ),
+        RunMode::Remove => format!(
+            "aigit setup --remove（角色：{}，宿主范围：{scope}）",
+            r.role.as_str()
+        ),
+        RunMode::RemoveDryRun => format!(
+            "aigit setup --remove --dry-run（预览，不动手；角色：{}，宿主范围：{scope}）",
+            r.role.as_str()
+        ),
+    };
+    lines.push(title);
+
+    for step in &r.steps {
+        lines.push(render_step(step));
+        if step.status == StepStatus::Planned
+            && !step.affects.is_empty()
+            && matches!(r.mode, RunMode::DryRun | RunMode::RemoveDryRun)
+        {
+            lines.push(format!("    影响：{}", step.affects.join("、")));
+        }
+        if let Some(msg) = &step.message {
+            lines.push(format!("    原因：{msg}"));
+        }
+        if let Some(hint) = &step.hint {
+            lines.push(format!("    怎么修：{hint}"));
+        }
+    }
+
+    for notice in &r.notices {
+        lines.push(format!("提示：{notice}"));
+    }
+
+    lines.push(render_summary(r));
+    lines.join("\n")
+}
+
+fn render_step(step: &StepRecord) -> String {
+    let tag = match step.status {
+        StepStatus::Done => "完成",
+        StepStatus::Skip => "跳过",
+        StepStatus::Planned => "计划",
+        StepStatus::Blocked => "受阻",
+        StepStatus::Failed => "失败",
+        StepStatus::NotRun => "未执行",
+    };
+    let mut line = format!("  [{tag}] {} — {}", step.id, step.command);
+    if let Some(note) = &step.note
+        && !note.is_empty()
+    {
+        line.push_str(&format!("（{note}）"));
+    }
+    line
+}
+
+fn render_summary(r: &RunReport) -> String {
+    if !r.ok {
+        let step = r.failed_step.as_deref().unwrap_or("未知步骤");
+        return match r.mode {
+            RunMode::DryRun | RunMode::RemoveDryRun => {
+                format!("预览发现前置条件未满足（卡在 {step}），请先按上面提示处理。")
+            }
+            RunMode::Setup | RunMode::Remove => format!(
+                "已停在 {step}，后续步骤未执行，已完成步骤已保留；修好后重跑同一条命令即可继续。"
+            ),
+        };
+    }
+    match r.mode {
+        RunMode::DryRun => {
+            let todo = r
+                .steps
+                .iter()
+                .filter(|s| s.status == StepStatus::Planned)
+                .count();
+            if todo == 0 {
+                "预览完成：所有步骤都已就绪，无需改动。".into()
+            } else {
+                format!("预览完成：共 {todo} 步待执行，去掉 --dry-run 即可应用。")
+            }
+        }
+        RunMode::RemoveDryRun => {
+            let todo = r
+                .steps
+                .iter()
+                .filter(|s| s.status == StepStatus::Planned)
+                .count();
+            if todo == 0 {
+                "预览完成：没有需要撤掉的配置。".into()
+            } else {
+                format!("预览完成：共 {todo} 步待执行，去掉 --dry-run 即可卸载。")
+            }
+        }
+        RunMode::Remove => {
+            if r.changed {
+                "卸载完成。".into()
+            } else {
+                "已是干净状态，没有改动。".into()
+            }
+        }
+        RunMode::Setup => {
+            let mut msg = if r.changed {
+                "配置完成。".to_string()
+            } else {
+                "一切已就绪，本次无改动。".to_string()
+            };
+            let next = match r.role {
+                Role::Local => "下一步：用 aigit connect <目录> 新建工作目录，或直接开始干活。",
+                Role::Client => "下一步：运行 aigit upstream start（或 aigit upstream）同步上游。",
+                Role::Server => {
+                    "下一步：需要网页总览时运行 aigit web start；客户端接入后用 aigit status 查看状态。"
+                }
+            };
+            msg.push_str(next);
+            msg
+        }
+    }
+}
+
+/// 渲染 `aigit setup --check` 的终端文本。
+pub fn render_check(r: &CheckReport) -> String {
+    let mut lines = Vec::new();
+    let scope = if r.global {
+        "用户全局"
+    } else {
+        "本仓库"
+    };
+    let cfg_role = r
+        .configured_role
+        .map(Role::as_str)
+        .unwrap_or("未写入配置，按默认");
+    lines.push(format!(
+        "aigit setup --check（角色：{}，配置：{cfg_role}，宿主范围：{scope}）",
+        r.role.as_str()
+    ));
+
+    render_check_center_and_aigit(r, &mut lines);
+    render_check_plugins_and_hosts(r, &mut lines);
+    render_check_versions(r, &mut lines);
+
+    if r.ok {
+        lines.push("检查通过。".into());
+    } else {
+        lines.push(format!(
+            "检查发现 {} 项问题，请按上面提示处理或重跑 aigit setup。",
+            r.problems.len()
+        ));
+    }
+    lines.join("\n")
+}
+
+fn render_check_center_and_aigit(r: &CheckReport, lines: &mut Vec<String>) {
+    if r.center.ok {
+        let main = r
+            .center
+            .main
+            .as_deref()
+            .map(aigit_plugin_kit::short_id)
+            .unwrap_or("无");
+        let kind = if r.center.bare {
+            "裸仓库"
+        } else {
+            "工作仓库"
+        };
+        lines.push(format!("  [正常] 中心：已初始化（{kind}，主干 {main}）"));
+    } else {
+        let why = r.center.problem.as_deref().unwrap_or("未初始化");
+        lines.push(format!("  [缺失] 中心：{why}"));
+        if let Some(hint) = &r.center.hint {
+            lines.push(format!("    怎么修：{hint}"));
+        }
+    }
+    if r.versions.aigit.on_path {
+        let ver = format_ver(&r.versions.aigit.version, r.versions.aigit.status);
+        lines.push(format!("  [正常] aigit：在 PATH 上（{ver}）"));
+    } else {
+        lines.push("  [缺失] aigit：不在 PATH 上".into());
+    }
+}
+
+fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
+    for p in &r.plugins {
+        let tag = if p.ok { "正常" } else { "缺失" };
+        let ver = format_ver(&p.version, p.version_status);
+        let reg = if p.registered {
+            "已登记"
+        } else {
+            "未完整登记"
+        };
+        let on_path = if p.on_path {
+            "在 PATH 上"
+        } else {
+            "不在 PATH 上"
+        };
+        lines.push(format!(
+            "  [{tag}] 插件 {}：{reg}，{on_path}（{ver}）",
+            p.name
+        ));
+        if let Some(prob) = &p.problem {
+            lines.push(format!("    原因：{prob}"));
+        }
+        if let Some(hint) = &p.hint {
+            lines.push(format!("    怎么修：{hint}"));
+        }
+    }
+    if r.hosts.is_empty() && r.plugins.iter().any(|p| p.name == "agent") {
+        lines.push("  [提示] 宿主：未在 PATH 上发现 claude、codex、agy、dsh".into());
+    }
+    for h in &r.hosts {
+        let tag = if !h.ok {
+            "缺失"
+        } else if h.installed {
+            "正常"
+        } else {
+            "提示"
+        };
+        let state = match (&h.scope, h.installed) {
+            (Some(s), true) => format!("已接入（{s}）"),
+            _ => "未接入".into(),
+        };
+        let mut line = format!("  [{tag}] 宿主 {}：{state}", h.name);
+        if let Some(note) = &h.note {
+            line.push_str(&format!("（{note}）"));
+        }
+        lines.push(line);
+        if let Some(prob) = &h.problem {
+            lines.push(format!("    原因：{prob}"));
+        }
+        if let Some(hint) = &h.hint {
+            lines.push(format!("    怎么修：{hint}"));
+        }
+    }
+}
+
+fn render_check_versions(r: &CheckReport, lines: &mut Vec<String>) {
+    if !r.versions.consistent {
+        let items: Vec<String> = r
+            .versions
+            .mismatches
+            .iter()
+            .map(|m| format!("{}={}（预期 {}）", m.program, m.version, m.expected))
+            .collect();
+        lines.push(format!("  [异常] 版本不一致：{}", items.join("、")));
+    } else if !r.versions.unknown.is_empty() {
+        lines.push(format!(
+            "  [提示] 版本一致性：已知版本一致；尚不支持 --version --json（版本未知）：{}",
+            r.versions.unknown.join("、")
+        ));
+    } else if let Some(exp) = &r.versions.expected {
+        lines.push(format!("  [正常] 版本一致性：全部一致（{exp}）"));
+    }
+}
+
+fn format_ver(version: &Option<String>, status: VersionStatus) -> String {
+    match (status, version.as_deref()) {
+        (VersionStatus::Ok, Some(v)) => format!("版本 {v}"),
+        (VersionStatus::Unknown, _) => "版本未知".into(),
+        (VersionStatus::Missing, _) => "程序缺失".into(),
+        _ => "版本未知".into(),
+    }
+}

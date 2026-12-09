@@ -114,6 +114,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-setup"
+version = "0.1.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-test"
 version = "0.1.0"
 dependencies = [

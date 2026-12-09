@@ -1,0 +1,453 @@
+//! 角色、插件集合与 `aigit-setup.*` git 配置的读写和解析。
+
+use crate::{Result, err};
+use aigit_plugin_kit::git::Git;
+use clap::ValueEnum;
+use serde::Serialize;
+
+pub const KEY_ROLE: &str = "aigit-setup.role";
+pub const KEY_ONLY: &str = "aigit-setup.only";
+pub const KEY_SKIP: &str = "aigit-setup.skip";
+pub const KEY_PLUGINS: &str = "aigit-setup.plugins";
+pub const KEY_DSH_PROFILES: &str = "aigit-setup.dshProfiles";
+
+const DEFAULT_DSH_PROFILES: [&str; 2] = ["headless", "web"];
+
+/// 仓库在协作拓扑里的角色。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// 单机多工作目录（默认）
+    Local,
+    /// 连接上游服务器的客户端机器
+    Client,
+    /// 集中排队、测试与展示的服务器仓库
+    Server,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Client => "client",
+            Self::Server => "server",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "local" => Ok(Self::Local),
+            "client" => Ok(Self::Client),
+            "server" => Ok(Self::Server),
+            other => err(
+                "config",
+                format!("不认识的角色 {other:?}（只支持 local、client、server）"),
+            ),
+        }
+    }
+
+    /// 该角色默认要装的插件（顺序有意义：client/server 先装 upstream 以便缺配置或角色冲突时立刻停下）。
+    pub fn default_plugins(self) -> Vec<Plugin> {
+        match self {
+            Self::Local => vec![
+                Plugin::Agent,
+                Plugin::Crosscheck,
+                Plugin::Bigfile,
+                Plugin::Mergedriver,
+                Plugin::Test,
+            ],
+            Self::Client => vec![
+                Plugin::Upstream,
+                Plugin::Agent,
+                Plugin::Crosscheck,
+                Plugin::Bigfile,
+                Plugin::Mergedriver,
+            ],
+            Self::Server => vec![
+                Plugin::Upstream,
+                Plugin::Test,
+                Plugin::Mergedriver,
+                Plugin::Web,
+            ],
+        }
+    }
+}
+
+/// `aigit-setup` 管理的内置插件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Plugin {
+    Upstream,
+    Agent,
+    Crosscheck,
+    Bigfile,
+    Mergedriver,
+    Test,
+    Web,
+}
+
+impl Plugin {
+    pub const ALL: [Self; 7] = [
+        Self::Upstream,
+        Self::Agent,
+        Self::Crosscheck,
+        Self::Bigfile,
+        Self::Mergedriver,
+        Self::Test,
+        Self::Web,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Upstream => "upstream",
+            Self::Agent => "agent",
+            Self::Crosscheck => "crosscheck",
+            Self::Bigfile => "bigfile",
+            Self::Mergedriver => "mergedriver",
+            Self::Test => "test",
+            Self::Web => "web",
+        }
+    }
+
+    pub fn program_name(self) -> &'static str {
+        match self {
+            Self::Upstream => "aigit-upstream",
+            Self::Agent => "aigit-agent",
+            Self::Crosscheck => "aigit-crosscheck",
+            Self::Bigfile => "aigit-bigfile",
+            Self::Mergedriver => "aigit-mergedriver",
+            Self::Test => "aigit-test",
+            Self::Web => "aigit-web",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "upstream" => Ok(Self::Upstream),
+            "agent" => Ok(Self::Agent),
+            "crosscheck" => Ok(Self::Crosscheck),
+            "bigfile" => Ok(Self::Bigfile),
+            "mergedriver" => Ok(Self::Mergedriver),
+            "test" => Ok(Self::Test),
+            "web" => Ok(Self::Web),
+            other => {
+                let valid = Self::ALL.map(Self::as_str).join("、");
+                err("usage", format!("不认识的插件名：{other}（可选：{valid}）"))
+            }
+        }
+    }
+}
+
+/// 仓库 git 配置里已经记下的 `aigit-setup.*` 值。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedConfig {
+    pub role: Option<Role>,
+    pub only: Option<Vec<Plugin>>,
+    pub skip: Option<Vec<Plugin>>,
+    pub managed: Vec<Plugin>,
+    pub dsh_profiles: Option<Vec<String>>,
+}
+
+impl SavedConfig {
+    /// 只读加载 `aigit-setup.*`；如果不在仓库里则返空默认值。
+    pub fn load(git: Option<&Git>) -> Result<Self> {
+        let Some(git) = git else {
+            return Ok(Self::default());
+        };
+        let role = match git.config(KEY_ROLE)? {
+            Some(v) if !v.trim().is_empty() => Some(Role::parse(&v)?),
+            _ => None,
+        };
+        let only = parse_saved_plugins(git.config(KEY_ONLY)?, KEY_ONLY)?;
+        let skip = parse_saved_plugins(git.config(KEY_SKIP)?, KEY_SKIP)?;
+        let managed =
+            parse_saved_plugins(git.config(KEY_PLUGINS)?, KEY_PLUGINS)?.unwrap_or_default();
+        let dsh_profiles = git.config(KEY_DSH_PROFILES)?.map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        });
+        Ok(Self {
+            role,
+            only,
+            skip,
+            managed,
+            dsh_profiles,
+        })
+    }
+}
+
+fn parse_saved_plugins(raw: Option<String>, key: &str) -> Result<Option<Vec<Plugin>>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let items: Vec<&str> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    for item in items {
+        let p = Plugin::parse(item).map_err(|_| {
+            let valid = Plugin::ALL.map(Plugin::as_str).join("、");
+            crate::Error::new(
+                "config",
+                format!("配置 {key} 里包含不认识的插件名：{item}（可选：{valid}）"),
+            )
+        })?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// 合并命令行参数和已有配置后得到的生效配置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedConfig {
+    pub role: Role,
+    pub only: Option<Vec<Plugin>>,
+    pub skip: Option<Vec<Plugin>>,
+    pub plugins: Vec<Plugin>,
+    /// 之前由 `aigit-setup` 管着、这次不再装的插件（重跑改配置时要卸掉）。
+    pub stale_plugins: Vec<Plugin>,
+    pub dsh_profiles: Vec<String>,
+    /// 本仓库的 `aigit-setup.*` 是否需要写入或更新。
+    pub config_changed: bool,
+}
+
+/// 解析本次生效的角色和插件清单；规则覆盖不到的组合显式报错拒绝。
+pub fn resolve(
+    saved: &SavedConfig,
+    cli_role: Option<Role>,
+    cli_only: Option<&[String]>,
+    cli_skip: Option<&[String]>,
+) -> Result<ResolvedConfig> {
+    if cli_only.is_some() && cli_skip.is_some() {
+        return err("usage", "--only 和 --skip 不能同时使用");
+    }
+    let role = cli_role.or(saved.role).unwrap_or(Role::Local);
+    let role_switched = cli_role.is_some() && saved.role.is_some_and(|prev| prev != role);
+
+    let (only, skip) = if let Some(raw) = cli_only {
+        (parse_cli_plugins(raw)?, None)
+    } else if let Some(raw) = cli_skip {
+        (None, parse_cli_plugins(raw)?)
+    } else if role_switched {
+        // 显式切换角色且未重申 --only/--skip 时，清掉旧角色的筛选，按新角色默认走。
+        (None, None)
+    } else if saved.only.is_some() && saved.skip.is_some() {
+        return err(
+            "config",
+            "git 配置里同时设置了 aigit-setup.only 和 aigit-setup.skip，请只留其中一个",
+        );
+    } else {
+        (saved.only.clone(), saved.skip.clone())
+    };
+
+    let plugins = compute_plugins(role, only.as_deref(), skip.as_deref())?;
+    let stale_plugins: Vec<Plugin> = saved
+        .managed
+        .iter()
+        .copied()
+        .filter(|p| !plugins.contains(p))
+        .collect();
+    let dsh_profiles = saved
+        .dsh_profiles
+        .clone()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| DEFAULT_DSH_PROFILES.iter().map(|s| (*s).into()).collect());
+
+    let config_changed = saved.role != Some(role)
+        || saved.only != only
+        || saved.skip != skip
+        || saved.managed != plugins;
+
+    Ok(ResolvedConfig {
+        role,
+        only,
+        skip,
+        plugins,
+        stale_plugins,
+        dsh_profiles,
+        config_changed,
+    })
+}
+
+fn parse_cli_plugins(raw: &[String]) -> Result<Option<Vec<Plugin>>> {
+    let mut out = Vec::new();
+    for item in raw.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let p = Plugin::parse(item)?;
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
+}
+
+fn compute_plugins(
+    role: Role,
+    only: Option<&[Plugin]>,
+    skip: Option<&[Plugin]>,
+) -> Result<Vec<Plugin>> {
+    let list = match (only, skip) {
+        (Some(only), _) => {
+            // 按规范顺序排列（保证 client/server 下 upstream 始终排在最前面）。
+            Plugin::ALL
+                .into_iter()
+                .filter(|p| only.contains(p))
+                .collect()
+        }
+        (None, Some(skip)) => role
+            .default_plugins()
+            .into_iter()
+            .filter(|p| !skip.contains(p))
+            .collect(),
+        (None, None) => role.default_plugins(),
+    };
+    if role == Role::Local && list.contains(&Plugin::Upstream) {
+        return err(
+            "usage",
+            "upstream 插件只在 client 或 server 角色下安装；请显式指定 --role client 或 --role server",
+        );
+    }
+    Ok(list)
+}
+
+/// 写入本仓库的 `aigit-setup.*` 本地配置；返回是否改了配置。
+pub fn save(git: &Git, cfg: &ResolvedConfig) -> Result<bool> {
+    let mut changed = false;
+    changed |= set_local(git, KEY_ROLE, cfg.role.as_str())?;
+    changed |= set_or_unset_list(git, KEY_ONLY, cfg.only.as_deref())?;
+    changed |= set_or_unset_list(git, KEY_SKIP, cfg.skip.as_deref())?;
+    changed |= set_or_unset_list(git, KEY_PLUGINS, Some(&cfg.plugins))?;
+    Ok(changed)
+}
+
+/// 清除本仓库里的 `aigit-setup.*` 本地配置；返回是否改了配置。
+pub fn clear(git: &Git) -> Result<bool> {
+    let mut changed = false;
+    for key in [KEY_ROLE, KEY_ONLY, KEY_SKIP, KEY_PLUGINS] {
+        changed |= unset_local(git, key)?;
+    }
+    if git.config_local_regexp(r"^aigit-setup\.")?.is_empty() {
+        let _ = git.run(&["config", "--local", "--remove-section", "aigit-setup"]);
+    }
+    Ok(changed)
+}
+
+fn format_plugins(list: &[Plugin]) -> String {
+    list.iter()
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn set_or_unset_list(git: &Git, key: &str, list: Option<&[Plugin]>) -> Result<bool> {
+    match list {
+        Some(items) if !items.is_empty() => set_local(git, key, &format_plugins(items)),
+        _ => unset_local(git, key),
+    }
+}
+
+fn set_local(git: &Git, key: &str, value: &str) -> Result<bool> {
+    let cur = git.config_local_all(key)?;
+    if cur.len() == 1 && cur[0] == value {
+        return Ok(false);
+    }
+    git.checked(&["config", "--local", "--replace-all", key, value])?;
+    Ok(true)
+}
+
+fn unset_local(git: &Git, key: &str) -> Result<bool> {
+    if git.config_local_all(key)?.is_empty() {
+        return Ok(false);
+    }
+    let out = git.run(&["config", "--local", "--unset-all", key])?;
+    match out.code {
+        0 => Ok(true),
+        5 => Ok(false),
+        _ => err("git", format!("清理配置 {key} 失败：{}", out.stderr.trim())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn role_defaults_match_design() {
+        assert_eq!(
+            Role::Local.default_plugins(),
+            vec![
+                Plugin::Agent,
+                Plugin::Crosscheck,
+                Plugin::Bigfile,
+                Plugin::Mergedriver,
+                Plugin::Test,
+            ]
+        );
+        assert_eq!(
+            Role::Client.default_plugins(),
+            vec![
+                Plugin::Upstream,
+                Plugin::Agent,
+                Plugin::Crosscheck,
+                Plugin::Bigfile,
+                Plugin::Mergedriver,
+            ]
+        );
+        assert_eq!(
+            Role::Server.default_plugins(),
+            vec![
+                Plugin::Upstream,
+                Plugin::Test,
+                Plugin::Mergedriver,
+                Plugin::Web
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_preserves_saved_and_resets_filters_on_role_switch() {
+        let saved = SavedConfig {
+            role: Some(Role::Local),
+            only: None,
+            skip: Some(vec![Plugin::Bigfile]),
+            managed: vec![
+                Plugin::Agent,
+                Plugin::Crosscheck,
+                Plugin::Mergedriver,
+                Plugin::Test,
+            ],
+            dsh_profiles: None,
+        };
+        let rerun = resolve(&saved, None, None, None).unwrap();
+        assert_eq!(rerun.role, Role::Local);
+        assert_eq!(rerun.skip, Some(vec![Plugin::Bigfile]));
+        assert!(!rerun.plugins.contains(&Plugin::Bigfile));
+        assert!(!rerun.config_changed);
+
+        let switched = resolve(&saved, Some(Role::Server), None, None).unwrap();
+        assert_eq!(switched.role, Role::Server);
+        assert_eq!(switched.skip, None);
+        assert_eq!(switched.plugins, Role::Server.default_plugins());
+        assert!(switched.stale_plugins.contains(&Plugin::Agent));
+        assert!(switched.config_changed);
+    }
+
+    #[test]
+    fn rejects_upstream_in_local_and_unknown_plugin() {
+        let saved = SavedConfig::default();
+        let err_local =
+            resolve(&saved, Some(Role::Local), Some(&["upstream".into()]), None).unwrap_err();
+        assert_eq!(err_local.code, "usage");
+        let err_unknown = resolve(&saved, None, Some(&["bogus".into()]), None).unwrap_err();
+        assert_eq!(err_unknown.code, "usage");
+    }
+}

@@ -1,0 +1,23 @@
+//! `aigit-setup`：一条命令把一个仓库的中心、插件和 agent 宿主 hook 配好。
+//!
+//! 只经命令和 JSON 和 aigit、各插件来往，不依赖内核和其他插件的 Rust 代码。
+
+pub mod check;
+pub mod config;
+pub mod hosts;
+pub mod plan;
+pub mod platform;
+pub mod plugins;
+pub mod remove;
+pub mod render;
+pub mod repo;
+pub mod steps;
+
+pub use aigit_plugin_kit::{Error, Result, err};
+
+/// 插件名（`aigit setup`）。
+pub const NAME: &str = "setup";
+/// 可执行文件名。
+pub const PROGRAM: &str = env!("CARGO_PKG_NAME");
+/// 当前包版本。
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

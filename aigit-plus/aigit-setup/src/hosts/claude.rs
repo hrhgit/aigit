@@ -1,0 +1,229 @@
+//! Claude Code 宿主的探测、安装与卸载。
+//!
+//! 照 `aigit-plus/aigit-agent/hosts/claude/README.md`：
+//! - 默认（项目级）：`claude plugin install aigit-agent --marketplace <pkg> --scope project`
+//!   写入 `<repo>/.claude/settings.json`（Claude CLI 同时会在 `~/.claude/plugins/known_marketplaces.json` 登记本地市场）。
+//! - 全局（`--global`）：`claude plugin install aigit-agent --marketplace <pkg> --scope user`
+//!   写入 `~/.claude/settings.json`。
+
+use super::{Host, HostInspection, format_host_failure, run_host_cmd};
+use crate::{Error, Result, platform};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+const PLUGIN_NAME: &str = "aigit-agent";
+const PLUGIN_ID: &str = "aigit-agent@aigit-local";
+
+fn claude_config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    platform::home_dir().map(|h| h.join(".claude"))
+}
+
+/// 只读检查 Claude Code 插件状态：当仓库 `.claude` 和 `~/.claude` 都不存在时不调 `claude plugin list`，
+/// 避免在全新 `$HOME` 里提前生成 `~/.claude` 目录。
+pub fn inspect(
+    program: PathBuf,
+    package: Option<PathBuf>,
+    searched_packages: Vec<PathBuf>,
+    repo_root: Option<&Path>,
+) -> HostInspection {
+    let config_dir = claude_config_dir();
+    let project_claude = repo_root.map(|r| r.join(".claude"));
+    let mut affects_project = Vec::new();
+    if let Some(root) = repo_root {
+        affects_project.push(root.join(".claude/settings.json").display().to_string());
+    } else {
+        affects_project.push(".claude/settings.json".into());
+    }
+    let mut affects_global = Vec::new();
+    if let Some(dir) = &config_dir {
+        let mp = dir
+            .join("plugins/known_marketplaces.json")
+            .display()
+            .to_string();
+        affects_project.push(mp.clone());
+        affects_global.push(dir.join("settings.json").display().to_string());
+        affects_global.push(mp);
+    } else {
+        affects_global.push("~/.claude/settings.json".into());
+    }
+
+    let should_query = project_claude.as_ref().is_some_and(|p| p.exists())
+        || config_dir.as_ref().is_some_and(|p| p.exists());
+
+    let (project_installed, local_installed, global_installed, global_disabled) = if should_query {
+        query_installed(&program, repo_root, config_dir.as_deref())
+    } else {
+        (false, false, false, false)
+    };
+
+    HostInspection {
+        host: Host::Claude,
+        program,
+        package,
+        searched_packages,
+        project_installed,
+        project_outdated: false,
+        local_installed,
+        global_installed,
+        global_disabled,
+        dsh_installed_profiles: Vec::new(),
+        dsh_missing_profiles: Vec::new(),
+        affects_project,
+        affects_global,
+        note: None,
+    }
+}
+
+fn query_installed(
+    program: &Path,
+    repo_root: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> (bool, bool, bool, bool) {
+    let cwd = repo_root.unwrap_or_else(|| Path::new("."));
+    if let Ok(out) = run_host_cmd(program, cwd, &["plugin", "list", "--json"])
+        && out.success
+        && let Ok(val) = serde_json::from_str::<Value>(out.stdout.trim())
+        && let Some(entries) = extract_entries(&val)
+    {
+        return parse_claude_list(entries, repo_root);
+    }
+    // 退回到直接读 settings.json 的 enabledPlugins。
+    let proj = repo_root
+        .map(|r| settings_enabled(&r.join(".claude/settings.json")))
+        .unwrap_or(false);
+    let local = repo_root
+        .map(|r| settings_enabled(&r.join(".claude/settings.local.json")))
+        .unwrap_or(false);
+    let global = config_dir
+        .map(|d| settings_enabled(&d.join("settings.json")))
+        .unwrap_or(false);
+    (proj, local, global, false)
+}
+
+fn extract_entries(val: &Value) -> Option<&Vec<Value>> {
+    val.as_array()
+        .or_else(|| val.get("plugins").and_then(Value::as_array))
+        .or_else(|| val.get("installed").and_then(Value::as_array))
+}
+
+fn parse_claude_list(entries: &[Value], repo_root: Option<&Path>) -> (bool, bool, bool, bool) {
+    let mut project = false;
+    let mut local = false;
+    let mut global = false;
+    let mut global_disabled = false;
+    for entry in entries {
+        let id = entry["id"]
+            .as_str()
+            .or_else(|| entry["pluginId"].as_str())
+            .or_else(|| entry["name"].as_str())
+            .unwrap_or("");
+        if id != PLUGIN_ID && id != PLUGIN_NAME && !id.starts_with("aigit-agent@") {
+            continue;
+        }
+        let enabled = entry["enabled"].as_bool().unwrap_or(true);
+        let scope = entry["scope"].as_str().unwrap_or("user");
+        let path_matches = match (entry["projectPath"].as_str(), repo_root) {
+            (Some(p), Some(root)) => platform::same_path(Path::new(p), root),
+            _ => true,
+        };
+        match scope {
+            "project" if path_matches && enabled => project = true,
+            "local" if path_matches && enabled => local = true,
+            "user" => {
+                if enabled {
+                    global = true;
+                } else {
+                    global_disabled = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (project, local, global, global_disabled)
+}
+
+fn settings_enabled(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    val["enabledPlugins"].as_object().is_some_and(|map| {
+        map.iter()
+            .any(|(k, v)| (k == PLUGIN_ID || k.starts_with("aigit-agent@")) && v == true)
+    })
+}
+
+pub fn install(
+    program: &Path,
+    pkg_dir: &Path,
+    repo_root: Option<&Path>,
+    cwd: &Path,
+    global: bool,
+) -> Result<(bool, Option<String>)> {
+    let scope = if global { "user" } else { "project" };
+    let run_cwd = if global {
+        cwd
+    } else {
+        repo_root.ok_or_else(|| {
+            Error::new(
+                "bare_repo",
+                "裸仓库没有工作目录，无法安装项目级 claude hook；请加 --global 或 --skip agent",
+            )
+        })?
+    };
+    let pkg = pkg_dir.to_string_lossy().into_owned();
+    let args = [
+        "plugin",
+        "install",
+        PLUGIN_NAME,
+        "--marketplace",
+        &pkg,
+        "--scope",
+        scope,
+        "--json",
+    ];
+    let out = run_host_cmd(program, run_cwd, &args)?;
+    let parsed = serde_json::from_str::<Value>(out.stdout.trim()).ok();
+    let json_err = parsed
+        .as_ref()
+        .is_some_and(|v| v["outcome"] == "error" || v["ok"] == false);
+    if !out.success || json_err {
+        return Err(Error::new(
+            "host_install",
+            format_host_failure("claude", "plugin install", &out),
+        ));
+    }
+    let note = if !global {
+        Some("项目级配置已写入 .claude/settings.json；本地市场索引登记在 ~/.claude/plugins/".into())
+    } else {
+        None
+    };
+    Ok((true, note))
+}
+
+pub fn remove(program: &Path, repo_root: Option<&Path>, cwd: &Path, global: bool) -> Result<bool> {
+    let scope = if global { "user" } else { "project" };
+    let run_cwd = if global {
+        cwd
+    } else {
+        repo_root.unwrap_or(cwd)
+    };
+    let args = ["plugin", "uninstall", PLUGIN_ID, "--scope", scope, "--json"];
+    let out = run_host_cmd(program, run_cwd, &args)?;
+    let parsed = serde_json::from_str::<Value>(out.stdout.trim()).ok();
+    let json_err = parsed
+        .as_ref()
+        .is_some_and(|v| v["outcome"] == "error" || v["ok"] == false);
+    if !out.success || json_err {
+        return Err(Error::new(
+            "host_remove",
+            format_host_failure("claude", "plugin uninstall", &out),
+        ));
+    }
+    Ok(true)
+}

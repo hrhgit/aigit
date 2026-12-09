@@ -9,6 +9,7 @@ members = [
     "aigit-plus/aigit-mergedriver",
     "aigit-plus/aigit-plugin-kit",
     "aigit-plus/aigit-readfs",
+    "aigit-plus/aigit-setup",
     "aigit-plus/aigit-test",
     "aigit-plus/aigit-upstream",
     "aigit-plus/aigit-web",
