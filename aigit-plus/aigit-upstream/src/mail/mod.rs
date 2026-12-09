@@ -8,24 +8,31 @@
 mod tests;
 
 use crate::Result;
-use crate::db::{has_column, has_table, open_db, open_db_readonly, truncate_utf8, write_tx};
+use crate::compat::MailReadCompat;
+use crate::db::{has_table, open_db, open_db_readonly, truncate_utf8, write_tx};
 pub use aigit_plugin_kit::tell::{MAIL_KEEP_SECS, MailState};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 摘要视图（`status`、`mail ls`）里 `result` 的字节上限；完整内容用 `mail show <号>` 查看（S17/M11）。
 pub const MAX_SUMMARY_RESULT_BYTES: usize = 4096;
 /// 警报文字（`alarms[].text`）里附带的信件 `result` 字节上限，避免单封大输出撑破 4 MiB 限制（S17）。
 pub const MAX_ALARM_RESULT_BYTES: usize = 512;
 
+/// 把一组状态常量拼成 SQL `IN (...)` 字面量列表（保持部分索引谓词可被 SQLite 查询计划命中）。
+pub(crate) fn sql_in_states(states: &[&str]) -> String {
+    states
+        .iter()
+        .map(|s| format!("'{s}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub struct MailBox {
     db: Connection,
-    has_stdin: bool,
-    has_dismissed: bool,
-    has_meta: bool,
-    has_meta_table: bool,
+    compat: MailReadCompat,
 }
 
 /// 一封信。
@@ -109,18 +116,26 @@ impl Mail {
 
 const BOX_ID_KEY: &str = "box_id";
 
-const SCHEMA: &str = "
+fn schema() -> String {
+    format!(
+        "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mail(
     id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
     path TEXT NOT NULL, args TEXT NOT NULL, stdin TEXT, meta TEXT,
-    state TEXT NOT NULL DEFAULT 'new',
+    state TEXT NOT NULL DEFAULT '{}',
     result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
     dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
-CREATE INDEX IF NOT EXISTS mail_pending_active ON mail(machine, id) WHERE state IN ('new', 'taken');
-CREATE INDEX IF NOT EXISTS mail_undone_active ON mail(id) WHERE state != 'done' AND dismissed = 0;
-CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ('done', 'failed', 'aborted', 'dir_gone');
-CREATE INDEX IF NOT EXISTS mail_state ON mail(state);";
+CREATE INDEX IF NOT EXISTS mail_pending_active ON mail(machine, id) WHERE state IN ({});
+CREATE INDEX IF NOT EXISTS mail_undone_active ON mail(id) WHERE state != '{}' AND dismissed = 0;
+CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ({});
+CREATE INDEX IF NOT EXISTS mail_state ON mail(state);",
+        MailState::New.as_str(),
+        sql_in_states(&MailState::ACTIVE_NAMES),
+        MailState::Done.as_str(),
+        sql_in_states(&MailState::TERMINAL_NAMES),
+    )
+}
 
 /// 一封未完成/异常信件对应的警报 `kind`（不认识的状态归入 `mail:unknown:<id>`）。
 pub fn mail_alarm_kind(id: i64, state: &str) -> String {
@@ -132,52 +147,50 @@ pub fn mail_alarm_kind(id: i64, state: &str) -> String {
 }
 
 impl MailBox {
+    fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("upstream").join("mail.db")
+    }
+
     /// 写路径打开 `mail.db`：建表、迁移与建索引全部在事务内完成。
     pub fn open(data_dir: &Path) -> Result<Self> {
-        let db = open_db(&data_dir.join("upstream").join("mail.db"), SCHEMA)?;
+        let db = open_db(&Self::path(data_dir), &schema())?;
         crate::compat::migrate_mail_db(&db, BOX_ID_KEY)?;
         Ok(Self {
             db,
-            has_stdin: true,
-            has_dismissed: true,
-            has_meta: true,
-            has_meta_table: true,
+            compat: MailReadCompat::CURRENT,
         })
+    }
+
+    /// 仅当 `mail.db` 已存在时按读写打开（避免在无信箱仓库上凭空建库）。
+    pub fn open_existing(data_dir: &Path) -> Result<Option<Self>> {
+        if !Self::path(data_dir).is_file() {
+            return Ok(None);
+        }
+        Self::open(data_dir).map(Some)
     }
 
     /// 严格只读地打开已存在的 `mail.db`（不建文件、不切 WAL、不跑迁移 DDL）。
     pub fn open_readonly(data_dir: &Path) -> Result<Option<Self>> {
-        let Some(db) = open_db_readonly(&data_dir.join("upstream").join("mail.db"))? else {
+        let Some(db) = open_db_readonly(&Self::path(data_dir))? else {
             return Ok(None);
         };
         if !has_table(&db, "mail")? {
             return Ok(None);
         }
-        let has_stdin = has_column(&db, "mail", "stdin").unwrap_or(false);
-        let has_dismissed = has_column(&db, "mail", "dismissed").unwrap_or(false);
-        let has_meta = has_column(&db, "mail", "meta").unwrap_or(false);
-        let has_meta_table = has_table(&db, "meta").unwrap_or(false);
-        Ok(Some(Self {
-            db,
-            has_stdin,
-            has_dismissed,
-            has_meta,
-            has_meta_table,
-        }))
+        let compat = MailReadCompat::probe(&db);
+        Ok(Some(Self { db, compat }))
     }
 
     fn select_cols(&self) -> String {
-        let stdin_col = if self.has_stdin { "stdin" } else { "NULL" };
-        let meta_col = if self.has_meta { "meta" } else { "NULL" };
-        let dis_col = if self.has_dismissed { "dismissed" } else { "0" };
+        let meta_col = self.compat.meta_col_expr();
         format!(
-            "id, machine, change, path, args, {stdin_col}, {meta_col}, state, result, created, updated, {dis_col}"
+            "id, machine, change, path, args, stdin, {meta_col}, state, result, created, updated, dismissed"
         )
     }
 
     /// 这个信箱的持久随机标识；只读打开缺 `meta` 表的旧库时返回 `Ok(None)`。
     pub fn box_id_opt(&self) -> Result<Option<String>> {
-        if !self.has_meta_table {
+        if !self.compat.has_meta_table {
             return Ok(None);
         }
         Ok(self
@@ -212,8 +225,14 @@ impl MailBox {
             Some(MailState::New) => {
                 let now = aigit_plugin_kit::now();
                 tx.execute(
-                    "UPDATE mail SET state='taken', claim=?2, updated=?3 WHERE id=?1 AND state='new'",
-                    params![id, claim, now],
+                    "UPDATE mail SET state=?4, claim=?2, updated=?3 WHERE id=?1 AND state=?5",
+                    params![
+                        id,
+                        claim,
+                        now,
+                        MailState::Taken.as_str(),
+                        MailState::New.as_str()
+                    ],
                 )?;
                 (true, MailState::Taken.as_str().to_string())
             }
@@ -278,11 +297,10 @@ impl MailBox {
             vals.push(st.clone().into());
             conds.push(format!("state = ?{}", vals.len()));
         } else if !f.all {
-            if self.has_dismissed {
-                conds.push("state != 'done' AND dismissed = 0".into());
-            } else {
-                conds.push("state != 'done'".into());
-            }
+            conds.push(format!(
+                "state != '{}' AND dismissed = 0",
+                MailState::Done.as_str()
+            ));
         }
         if let Some(m) = &f.machine {
             vals.push(m.clone().into());
@@ -312,16 +330,20 @@ impl MailBox {
 
     /// 还没回报的信，给 `machine` 的（含 `new` 和已取走未回报的 `taken`）。
     pub fn pending(&self, machine: &str) -> Result<Vec<Mail>> {
-        self.select("WHERE machine=?1 AND state IN ('new', 'taken')", [machine])
+        let filter = format!(
+            "WHERE machine=?1 AND state IN ({})",
+            sql_in_states(&MailState::ACTIVE_NAMES)
+        );
+        self.select(&filter, [machine])
     }
 
     /// 还没跑完且未清除的信（含异常终态与不认识的状态），`status` 用。
     pub fn undone(&self) -> Result<Vec<Mail>> {
-        if self.has_dismissed {
-            self.select("WHERE state != 'done' AND dismissed = 0", [])
-        } else {
-            self.select("WHERE state != 'done'", [])
-        }
+        let filter = format!(
+            "WHERE state != '{}' AND dismissed = 0",
+            MailState::Done.as_str()
+        );
+        self.select(&filter, [])
     }
 
     /// 按状态统计信箱里全部信件的封数（严格只读，供服务器 `status` 全局汇总使用）。
@@ -341,19 +363,22 @@ impl MailBox {
     /// 把发往已注销机器的所有未完成（`new`/`taken`）信标成 `aborted`，不再报 `mail:stale`。
     pub fn abort_for_machine(&self, machine: &str, reason: &str) -> Result<Vec<i64>> {
         let tx = write_tx(&self.db)?;
+        let active = sql_in_states(&MailState::ACTIVE_NAMES);
         let ids: Vec<i64> = {
-            let mut stmt = tx.prepare(
-                "SELECT id FROM mail WHERE machine=?1 AND state IN ('new', 'taken') ORDER BY id",
-            )?;
+            let sql =
+                format!("SELECT id FROM mail WHERE machine=?1 AND state IN ({active}) ORDER BY id");
+            let mut stmt = tx.prepare(&sql)?;
             let rows = stmt.query_map([machine], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         if !ids.is_empty() {
             let now = aigit_plugin_kit::now();
+            let sql = format!(
+                "UPDATE mail SET state=?4, result=?2, updated=?3 WHERE machine=?1 AND state IN ({active})"
+            );
             tx.execute(
-                "UPDATE mail SET state='aborted', result=?2, updated=?3 \
-                 WHERE machine=?1 AND state IN ('new', 'taken')",
-                params![machine, reason, now],
+                &sql,
+                params![machine, reason, now, MailState::Aborted.as_str()],
             )?;
         }
         tx.commit()?;
@@ -398,7 +423,7 @@ impl MailBox {
                 }
             }
             None => {
-                if expected_state != "unknown" && expected_state != state {
+                if expected_state != "unknown" {
                     return crate::err(
                         "not_found",
                         format!("信 {id} 的状态 {state:?} 不在已知状态里，请用 mail:unknown:{id}"),
@@ -423,19 +448,25 @@ impl MailBox {
     /// 保留审计记录；`new`/`taken`/`done` 不动。
     pub fn dismiss_all(&self) -> Result<Vec<String>> {
         let tx = write_tx(&self.db)?;
+        let skip = sql_in_states(&[
+            MailState::New.as_str(),
+            MailState::Taken.as_str(),
+            MailState::Done.as_str(),
+        ]);
         let items: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, state FROM mail WHERE state NOT IN ('new', 'taken', 'done') AND dismissed = 0 ORDER BY id",
-            )?;
+            let sql = format!(
+                "SELECT id, state FROM mail WHERE state NOT IN ({skip}) AND dismissed = 0 ORDER BY id"
+            );
+            let mut stmt = tx.prepare(&sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         if !items.is_empty() {
             let now = aigit_plugin_kit::now().max(1);
-            tx.execute(
-                "UPDATE mail SET dismissed=?1 WHERE state NOT IN ('new', 'taken', 'done') AND dismissed = 0",
-                [now],
-            )?;
+            let sql = format!(
+                "UPDATE mail SET dismissed=?1 WHERE state NOT IN ({skip}) AND dismissed = 0"
+            );
+            tx.execute(&sql, [now])?;
         }
         tx.commit()?;
         Ok(items
@@ -457,10 +488,11 @@ impl MailBox {
             );
         }
         let now = aigit_plugin_kit::now();
-        let n = self.db.execute(
-            "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state IN ('new', 'taken')",
-            params![id, state, result, now],
-        )?;
+        let sql = format!(
+            "UPDATE mail SET state=?2, result=?3, updated=?4 WHERE id=?1 AND state IN ({})",
+            sql_in_states(&MailState::ACTIVE_NAMES)
+        );
+        let n = self.db.execute(&sql, params![id, state, result, now])?;
         if n > 0 {
             let _ = self.prune_ended(now - MAIL_KEEP_SECS);
         }
@@ -470,10 +502,11 @@ impl MailBox {
     /// 清理超过 30 天保留期且已结束（`done`/`failed`/`aborted`/`dir_gone`）的信件；
     /// `new`/`taken` 永不自动删。与客户端 `State::prune_mail` 采用同一条规则。
     pub fn prune_ended(&self, before: i64) -> Result<usize> {
-        Ok(self.db.execute(
-            "DELETE FROM mail WHERE state IN ('done', 'failed', 'aborted', 'dir_gone') AND updated < ?1",
-            [before],
-        )?)
+        let sql = format!(
+            "DELETE FROM mail WHERE state IN ({}) AND updated < ?1",
+            sql_in_states(&MailState::TERMINAL_NAMES)
+        );
+        Ok(self.db.execute(&sql, [before])?)
     }
 }
 

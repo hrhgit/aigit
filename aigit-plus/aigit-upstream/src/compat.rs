@@ -240,13 +240,62 @@ pub fn drop_legacy_state_tables(db: &Connection) -> Result<()> {
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再有含 `reported`/`claiming`/`running` 旧格式 `mail` 表的
 /// `state.db` 时删除；2026-12-08 之前的旧列迁移已过期删除）。
+/// 只读打开未迁移 `state.db` 时探测 `reported` 列。
+#[derive(Debug, Clone, Copy)]
+pub struct LocalMailReadCompat {
+    pub has_reported: bool,
+}
+
+impl LocalMailReadCompat {
+    pub const CURRENT: Self = Self {
+        has_reported: false,
+    };
+
+    pub fn probe(db: &Connection) -> Self {
+        Self {
+            has_reported: has_column(db, "mail", "reported").unwrap_or(false),
+        }
+    }
+
+    pub const fn reported_and_clause(self) -> &'static str {
+        if self.has_reported {
+            " AND reported = 0"
+        } else {
+            ""
+        }
+    }
+
+    pub const fn reported_where_prefix(self) -> &'static str {
+        if self.has_reported {
+            "reported = 0 AND "
+        } else {
+            ""
+        }
+    }
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有含 `running` 旧状态行的 `state.db:mail` 时删除）。
+pub const LEGACY_LOCAL_MAIL_RUNNING: &str = "running";
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有含 `claiming`/`running` 旧状态行的 `state.db:mail` 时删除）。
+/// 只读打开未迁移 `state.db` 时把旧状态名归一化到现行 `MailState`。
+pub fn normalize_legacy_local_mail_state(state: String) -> String {
+    match state.as_str() {
+        "claiming" => crate::mail::MailState::New.as_str().to_string(),
+        LEGACY_LOCAL_MAIL_RUNNING => crate::mail::MailState::Taken.as_str().to_string(),
+        _ => state,
+    }
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有含 `reported`/`claiming`/`running` 旧格式 `mail` 表的
+/// `state.db` 时删除；2026-12-08 之前的旧列迁移已过期删除）。
 pub fn migrate_state_mail_table(db: &Connection) -> Result<()> {
     if !has_column(db, "mail", "reported")? {
         return Ok(());
     }
     let tx = write_tx(db)?;
     if has_column(&tx, "mail", "reported")? {
-        tx.execute_batch(
+        let sql = format!(
             "DROP INDEX IF EXISTS mail_reported_old;
              CREATE TABLE mail_new(
                  box_id TEXT NOT NULL DEFAULT '',
@@ -259,12 +308,16 @@ pub fn migrate_state_mail_table(db: &Connection) -> Result<()> {
              );
              INSERT INTO mail_new(box_id, id, state, claim, result, updated)
                  SELECT box_id, id,
-                     CASE state WHEN 'claiming' THEN 'new' WHEN 'running' THEN 'taken' ELSE state END,
+                     CASE state WHEN 'claiming' THEN '{}' WHEN '{}' THEN '{}' ELSE state END,
                      claim, result, updated
                  FROM mail WHERE reported = 0;
              DROP TABLE mail;
              ALTER TABLE mail_new RENAME TO mail;",
-        )?;
+            crate::mail::MailState::New.as_str(),
+            LEGACY_LOCAL_MAIL_RUNNING,
+            crate::mail::MailState::Taken.as_str(),
+        );
+        tx.execute_batch(&sql)?;
     }
     tx.commit()?;
     Ok(())
@@ -324,6 +377,32 @@ pub fn migrate_state_alarms(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有缺少 `mail.meta` 列或 `meta` 表的 `mail.db` 时删除；
+/// 2026-12-09 之前的 `dismissed`/`claim`/`stdin` 旧列迁移已过期，读路径不再嗅探）。
+#[derive(Debug, Clone, Copy)]
+pub struct MailReadCompat {
+    pub has_meta: bool,
+    pub has_meta_table: bool,
+}
+
+impl MailReadCompat {
+    pub const CURRENT: Self = Self {
+        has_meta: true,
+        has_meta_table: true,
+    };
+
+    pub fn probe(db: &Connection) -> Self {
+        Self {
+            has_meta: has_column(db, "mail", "meta").unwrap_or(false),
+            has_meta_table: has_table(db, "meta").unwrap_or(false),
+        }
+    }
+
+    pub const fn meta_col_expr(self) -> &'static str {
+        if self.has_meta { "meta" } else { "NULL" }
+    }
+}
+
 fn has_index(db: &Connection, name: &str) -> Result<bool> {
     let mut stmt =
         db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1 LIMIT 1")?;
@@ -357,10 +436,11 @@ pub fn migrate_mail_db(db: &Connection, box_id_key: &str) -> Result<()> {
         [box_id_key],
     )?;
     tx.execute("DROP INDEX IF EXISTS mail_done_old", [])?;
-    tx.execute(
-        "CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ('done', 'failed', 'aborted', 'dir_gone')",
-        [],
-    )?;
+    let ended_sql = format!(
+        "CREATE INDEX IF NOT EXISTS mail_ended_old ON mail(updated) WHERE state IN ({})",
+        crate::mail::sql_in_states(&crate::mail::MailState::TERMINAL_NAMES)
+    );
+    tx.execute(&ended_sql, [])?;
     tx.commit()?;
     Ok(())
 }

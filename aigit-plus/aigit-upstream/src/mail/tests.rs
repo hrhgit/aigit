@@ -2,14 +2,11 @@ use super::*;
 
 fn mem_mailbox() -> MailBox {
     let db = Connection::open_in_memory().unwrap();
-    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch(&schema()).unwrap();
     crate::compat::migrate_mail_db(&db, BOX_ID_KEY).unwrap();
     MailBox {
         db,
-        has_stdin: true,
-        has_dismissed: true,
-        has_meta: true,
-        has_meta_table: true,
+        compat: crate::compat::MailReadCompat::CURRENT,
     }
 }
 
@@ -166,5 +163,179 @@ fn open_db_sets_synchronous_full() {
         assert_eq!(sync, 2, "PRAGMA synchronous 应为 FULL(2)");
     }
     drop(srv);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn status_and_mail_cmd_render_unified_state_labels() {
+    let cases = [
+        ("new", "待领"),
+        ("taken", "已取"),
+        ("done", "完成"),
+        ("failed", "失败"),
+        ("aborted", "中断"),
+        ("dir_gone", "目录没了"),
+        ("mystery", "mystery"),
+    ];
+    for (raw, label) in cases {
+        let item = json!({
+            "id": 7,
+            "machine": "aaaa1111bbbb2222",
+            "change": "cccc3333dddd4444",
+            "dir": "/wt/a",
+            "args": ["status"],
+            "state": raw,
+            "result": "detail",
+            "dismissed": null,
+        });
+        let status_text = crate::status::render(&json!({
+            "role": "server",
+            "installed": true,
+            "main": "12345678",
+            "machines": [],
+            "queue": [],
+            "mail_counts": {raw: 1},
+            "warnings": [],
+            "alarms": [],
+            "requests": [],
+            "mail": [item],
+        }));
+        let show_text = crate::mail_cmd::render_show(&item);
+        let ls_text = crate::mail_cmd::render_ls(&json!({"mail": [item]}));
+        assert!(
+            status_text.contains(&format!("目录 /wt/a：{label} detail")),
+            "status 展示应使用统一状态文字 {label}（raw={raw}）：\n{status_text}"
+        );
+        assert!(
+            show_text.contains(&format!("信 7：{label}")),
+            "mail show 应使用统一状态文字 {label}（raw={raw}）：\n{show_text}"
+        );
+        assert!(
+            ls_text.contains(&format!("#7 [{label}]")),
+            "mail ls 应使用统一状态文字 {label}（raw={raw}）：\n{ls_text}"
+        );
+    }
+}
+
+#[test]
+fn client_and_server_prune_handle_zero_updated_identically() {
+    let root = std::env::temp_dir().join(format!(
+        "aigit-up-prune-zero-{}-{}",
+        std::process::id(),
+        aigit_plugin_kit::now()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let cutoff = 1_000;
+
+    let st = crate::local::State::open(&root).unwrap();
+    st.finish_mail("box1", 1, "done", "ok").unwrap();
+    st.finish_mail("box1", 2, "failed", "err").unwrap();
+    st.mark_mail_taken("box1", 3).unwrap();
+    st.db
+        .execute("UPDATE mail SET updated = 0 WHERE box_id = 'box1'", [])
+        .unwrap();
+    let local_pruned = st.prune_mail(cutoff).unwrap();
+
+    let mb = MailBox::open(&root).unwrap();
+    let args = vec!["status".to_string()];
+    let id1 = mb.put_with_stdin("m1", "c1", "/w", &args, None).unwrap();
+    let id2 = mb.put_with_stdin("m1", "c2", "/w", &args, None).unwrap();
+    let id3 = mb.put_with_stdin("m1", "c3", "/w", &args, None).unwrap();
+    mb.done(id1, "done", "ok").unwrap();
+    mb.done(id2, "failed", "err").unwrap();
+    mb.db.execute("UPDATE mail SET updated = 0", []).unwrap();
+    let srv_pruned = mb.prune_ended(cutoff).unwrap();
+
+    assert_eq!(
+        local_pruned, srv_pruned,
+        "客户端与服务器清理 updated=0 已结束行的条件必须一致"
+    );
+    assert_eq!(local_pruned, 2, "updated=0 的已结束行两边均应清理");
+    assert!(
+        st.mail_entry("box1", 3).unwrap().is_some(),
+        "taken 不应清理"
+    );
+    assert!(mb.show(id3).unwrap().is_some(), "new 不应清理");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn readonly_mail_compat_drops_expired_columns_and_keeps_meta_compat() {
+    let root = std::env::temp_dir().join(format!(
+        "aigit-up-mail-ro-compat-{}-{}",
+        std::process::id(),
+        aigit_plugin_kit::now()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+
+    // 1. 缺已过期旧列（stdin/dismissed）的库，只读查询不再兼容嗅探。
+    let expired_root = root.join("expired");
+    std::fs::create_dir_all(expired_root.join("upstream")).unwrap();
+    let conn = Connection::open(expired_root.join("upstream/mail.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE mail(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
+            path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
+            result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+         INSERT INTO mail(machine, change, path, args, state, result, created, updated)
+            VALUES('m1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '/wt', '[\"status\"]', 'failed', 'err', 10, 10);",
+    )
+    .unwrap();
+    drop(conn);
+    let expired_mb = MailBox::open_readonly(&expired_root).unwrap().unwrap();
+    assert!(
+        expired_mb.undone().is_err(),
+        "写路径已过期的 stdin/dismissed 旧列不再保留读路径兼容"
+    );
+
+    // 2. 仍具 stdin/dismissed 但缺 meta 列和 meta 表的库，通过 compat 正常只读。
+    let meta_root = root.join("no-meta");
+    std::fs::create_dir_all(meta_root.join("upstream")).unwrap();
+    let conn = Connection::open(meta_root.join("upstream/mail.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE mail(
+            id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
+            path TEXT NOT NULL, args TEXT NOT NULL, stdin TEXT, state TEXT NOT NULL DEFAULT 'new',
+            result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
+            dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
+         INSERT INTO mail(machine, change, path, args, state, result, created, updated)
+            VALUES('m1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '/wt', '[\"status\"]', 'failed', 'err', 10, 10);",
+    )
+    .unwrap();
+    drop(conn);
+    let meta_mb = MailBox::open_readonly(&meta_root).unwrap().unwrap();
+    assert_eq!(meta_mb.box_id_opt().unwrap(), None);
+    let undone = meta_mb.undone().unwrap();
+    assert_eq!(undone.len(), 1);
+    assert!(undone[0].meta.is_none());
+
+    // 3. 含 reported 列与 claiming/running 旧状态的 state.db 只读打开仍正常过滤与归一化。
+    let state_root = root.join("legacy-state");
+    std::fs::create_dir_all(state_root.join("upstream")).unwrap();
+    let conn = Connection::open(state_root.join("upstream/state.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         CREATE TABLE mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
+             state TEXT NOT NULL, result TEXT NOT NULL DEFAULT '', reported INTEGER NOT NULL DEFAULT 0,
+             updated INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '',
+             PRIMARY KEY(box_id, id));
+         INSERT INTO mail(box_id, id, state, result, reported, updated, claim)
+             VALUES('b1', 1, 'done', 'ok', 1, 10, ''),
+                   ('b1', 2, 'running', '', 0, 11, 'c2'),
+                   ('b1', 3, 'claiming', '', 0, 12, 'c3');",
+    )
+    .unwrap();
+    drop(conn);
+    let st = crate::local::State::open_readonly(&state_root)
+        .unwrap()
+        .unwrap();
+    assert!(st.mail_entry("b1", 1).unwrap().is_none());
+    assert_eq!(st.mail_entry("b1", 2).unwrap().unwrap().state, "taken");
+    assert_eq!(st.mail_entry("b1", 3).unwrap().unwrap().state, "new");
+    let trouble = st.unreported_trouble_mail().unwrap();
+    assert_eq!(trouble.len(), 1);
+    assert_eq!(trouble[0].id, 2);
+    assert_eq!(trouble[0].state, "taken");
+
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -416,3 +416,13 @@ fn parse_mail_state_checks_mailbox_identity() {
         Some(MailState::DirGone)
     );
 }
+
+#[test]
+fn mail_state_labels_and_active_names_cover_all_states() {
+    assert_eq!(MailState::ACTIVE_NAMES, ["new", "taken"]);
+    for s in MailState::ALL {
+        assert!(!s.label().is_empty());
+        assert_eq!(MailState::label_of(s.as_str()), s.label());
+    }
+    assert_eq!(MailState::label_of("mystery"), "mystery");
+}

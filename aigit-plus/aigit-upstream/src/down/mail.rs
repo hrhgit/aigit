@@ -78,6 +78,32 @@ fn drop_stale_box_results(m: &Machine, box_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// 把本机非 `new` 的残留记录收尾并回报服务器：
+/// - `taken` 先改写成 `aborted` 再回报（崩溃中断不再重跑）；
+/// - 终态直接回报。
+///
+/// 返回 `Ok(true)` 表示服务器回答 `stale_mailbox`（已清理旧箱记录，调用方应停止本轮处理）。
+fn report_local_mail(
+    m: &Machine,
+    link: &mut dyn Link,
+    box_id: &str,
+    local: &crate::local::LocalMail,
+) -> Result<bool> {
+    if MailState::parse(&local.state) == Some(MailState::Taken) {
+        m.state
+            .finish_mail(box_id, local.id, MailState::Aborted.as_str(), ABORTED_CRASH)?;
+        return report_mail_done(
+            m,
+            link,
+            box_id,
+            local.id,
+            MailState::Aborted.as_str(),
+            ABORTED_CRASH,
+        );
+    }
+    report_mail_done(m, link, box_id, local.id, &local.state, &local.result)
+}
+
 /// 补报服务器 `pending` 列表里已经不再出现的本机待报记录（S21）：
 /// 例如服务器已收走终态但 `mail_done` 回答在半路丢失，避免 `local_mail:aborted:*` 永远滞留。
 fn reconcile_unreported_local_mail(
@@ -90,33 +116,10 @@ fn reconcile_unreported_local_mail(
         if seen_ids.contains(&local.id) {
             continue;
         }
-        match MailState::parse(&local.state) {
-            Some(MailState::New) => {
-                m.state.delete_mail(box_id, local.id)?;
-            }
-            Some(MailState::Taken) => {
-                m.state.finish_mail(
-                    box_id,
-                    local.id,
-                    MailState::Aborted.as_str(),
-                    ABORTED_CRASH,
-                )?;
-                if report_mail_done(
-                    m,
-                    link,
-                    box_id,
-                    local.id,
-                    MailState::Aborted.as_str(),
-                    ABORTED_CRASH,
-                )? {
-                    break;
-                }
-            }
-            _ => {
-                if report_mail_done(m, link, box_id, local.id, &local.state, &local.result)? {
-                    break;
-                }
-            }
+        if MailState::parse(&local.state) == Some(MailState::New) {
+            m.state.delete_mail(box_id, local.id)?;
+        } else if report_local_mail(m, link, box_id, &local)? {
+            break;
         }
     }
     Ok(())
@@ -160,29 +163,12 @@ fn handle_one_mail(
     mail: &Mail,
 ) -> Result<MailStep> {
     if let Some(local) = m.state.mail_entry(box_id, mail.id)? {
-        match MailState::parse(&local.state) {
-            Some(MailState::New) => {}
-            Some(MailState::Taken) => {
-                m.state
-                    .finish_mail(box_id, mail.id, MailState::Aborted.as_str(), ABORTED_CRASH)?;
-                if report_mail_done(
-                    m,
-                    link,
-                    box_id,
-                    mail.id,
-                    MailState::Aborted.as_str(),
-                    ABORTED_CRASH,
-                )? {
-                    return Ok(MailStep::StaleBox);
-                }
-                return Ok(MailStep::Done);
-            }
-            _ => {
-                if report_mail_done(m, link, box_id, mail.id, &local.state, &local.result)? {
-                    return Ok(MailStep::StaleBox);
-                }
-                return Ok(MailStep::Done);
-            }
+        if MailState::parse(&local.state) != Some(MailState::New) {
+            return Ok(if report_local_mail(m, link, box_id, &local)? {
+                MailStep::StaleBox
+            } else {
+                MailStep::Done
+            });
         }
     } else if mail.state == MailState::Taken.as_str() {
         // 服务器已经标成 taken 但本机 state.db 里没有记录（state.db 丢失）：绝不重跑，报 aborted。

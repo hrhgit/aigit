@@ -82,7 +82,7 @@ fn render_at(v: &Value, now: i64) -> String {
                 .as_str()
                 .map_or("-", aigit_plugin_kit::short_id),
             m["dir"].as_str().unwrap_or(""),
-            mail_state(m["state"].as_str().unwrap_or("")),
+            MailState::label_of(m["state"].as_str().unwrap_or("")),
             m["result"].as_str().unwrap_or("")
         ));
     }
@@ -168,25 +168,18 @@ fn render_mail_counts(v: &Value, out: &mut Vec<String>) {
         out.push("信箱：空".to_string());
         return;
     }
-    let known = [
-        ("new", "待领"),
-        ("taken", "已取"),
-        ("done", "完成"),
-        ("failed", "失败"),
-        ("aborted", "中断"),
-        ("dir_gone", "目录没了"),
-    ];
-    let mut parts: Vec<String> = known
+    let mut parts: Vec<String> = MailState::ALL
         .iter()
-        .map(|(k, label)| {
+        .map(|s| {
             format!(
-                "{label} {}",
-                counts.get(*k).and_then(Value::as_i64).unwrap_or(0)
+                "{} {}",
+                s.label(),
+                counts.get(s.as_str()).and_then(Value::as_i64).unwrap_or(0)
             )
         })
         .collect();
     for (k, val) in counts {
-        if !known.iter().any(|(known_k, _)| known_k == k) {
+        if MailState::parse(k).is_none() {
             let n = val.as_i64().unwrap_or(0);
             if n > 0 {
                 parts.push(format!("未知({k}) {n}"));
@@ -240,19 +233,6 @@ fn how_long(secs: i64) -> String {
             0 => format!("{} 天", s / 86_400),
             h => format!("{} 天 {h} 小时", s / 86_400),
         },
-    }
-}
-
-/// 信的状态给人看的说法。
-fn mail_state(state: &str) -> &str {
-    match MailState::parse(state) {
-        Some(MailState::New) => "还没送到",
-        Some(MailState::Taken) => "已被取走，等对方回报",
-        Some(MailState::Done) => "跑完了",
-        Some(MailState::Failed) => "跑失败了",
-        Some(MailState::Aborted) => "中断了（跑的时候本机服务被停掉，没有再跑）",
-        Some(MailState::DirGone) => "目录没了",
-        None => state,
     }
 }
 

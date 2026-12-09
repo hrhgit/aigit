@@ -197,8 +197,9 @@ fn mail_show_and_ls_both_emit_null_mail_box_when_meta_missing() {
     conn.execute_batch(
         "CREATE TABLE mail(
             id INTEGER PRIMARY KEY AUTOINCREMENT, machine TEXT NOT NULL, change TEXT NOT NULL,
-            path TEXT NOT NULL, args TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'new',
-            result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL);
+            path TEXT NOT NULL, args TEXT NOT NULL, stdin TEXT, state TEXT NOT NULL DEFAULT 'new',
+            result TEXT NOT NULL DEFAULT '', created INTEGER NOT NULL, updated INTEGER NOT NULL,
+            dismissed INTEGER NOT NULL DEFAULT 0, claim TEXT NOT NULL DEFAULT '');
          INSERT INTO mail(machine, change, path, args, state, result, created, updated)
             VALUES('m1', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', '/wt', '[\"status\"]', 'done', 'ok', 10, 10);",
     )
@@ -406,4 +407,85 @@ fn legacy_server_without_hello_ops_skips_mail_take() {
     assert_eq!(ran, 1);
     assert_eq!(done_seen.borrow().as_deref(), Some("done"));
     assert_eq!(w.count_log().len(), 1);
+}
+
+#[test]
+fn dismiss_mail_delegates_all_validation_to_mailbox() {
+    let w = World::new("wire-mb-dismiss-single");
+    w.aigit(&w.server, &["upstream", "install", "--server"]);
+
+    // 1. 无 mail.db 时，mail:new:999 / mail:done:999 均报 not_found（而非 cannot_dismiss）。
+    for kind in ["mail:new:999", "mail:taken:999", "mail:done:999"] {
+        let r = w.aigit(&w.server, &["upstream", "dismiss", kind, "--json"]);
+        assert_ne!(r.code, 0, "{kind}: {}", r.out);
+        assert_eq!(r.json["error"], "not_found", "{kind}: {}", r.out);
+    }
+
+    // 2. 建出 mail.db，包含 new / taken / done / mystery 四种状态的信。
+    let mb = MailBox::open(&w.server.join("aigit")).unwrap();
+    let put = |tag: &str| {
+        mb.put_with_stdin("m1", &tag.repeat(32), "/wt", &["status".into()], None)
+            .unwrap()
+    };
+    let id_new = put("a");
+    let id_taken = put("b");
+    let id_done = put("c");
+    let id_mystery = put("d");
+    assert!(mb.take(id_taken, "claim-1").unwrap().0);
+    assert!(mb.done(id_done, "done", "ok").unwrap());
+    drop(mb);
+    let conn = Connection::open(w.server.join("aigit/upstream/mail.db")).unwrap();
+    conn.execute("UPDATE mail SET state='mystery' WHERE id=?1", [id_mystery])
+        .unwrap();
+    drop(conn);
+
+    // 3. 信不存在一律回 not_found，即使写成 new/taken/done。
+    for kind in ["mail:new:999", "mail:taken:999", "mail:done:999"] {
+        let r = w.aigit(&w.server, &["upstream", "dismiss", kind, "--json"]);
+        assert_ne!(r.code, 0, "{kind}: {}", r.out);
+        assert_eq!(r.json["error"], "not_found", "{kind}: {}", r.out);
+    }
+
+    // 4. 信存在且为 new/taken/done 一律回 cannot_dismiss。
+    for kind in [
+        format!("mail:new:{id_new}"),
+        format!("mail:failed:{id_new}"),
+        format!("mail:taken:{id_taken}"),
+        format!("mail:done:{id_done}"),
+    ] {
+        let r = w.aigit(&w.server, &["upstream", "dismiss", &kind, "--json"]);
+        assert_ne!(r.code, 0, "{kind}: {}", r.out);
+        assert_eq!(r.json["error"], "cannot_dismiss", "{kind}: {}", r.out);
+    }
+
+    // 5. 未知状态只能按 mail:unknown:<id> 清，不能按原始状态名清。
+    let raw_unknown = w.aigit(
+        &w.server,
+        &[
+            "upstream",
+            "dismiss",
+            &format!("mail:mystery:{id_mystery}"),
+            "--json",
+        ],
+    );
+    assert_ne!(raw_unknown.code, 0, "{}", raw_unknown.out);
+    assert_eq!(
+        raw_unknown.json["error"], "not_found",
+        "{}",
+        raw_unknown.out
+    );
+    let ok_unknown = w.aigit(
+        &w.server,
+        &[
+            "upstream",
+            "dismiss",
+            &format!("mail:unknown:{id_mystery}"),
+            "--json",
+        ],
+    );
+    assert_eq!(ok_unknown.code, 0, "{} {}", ok_unknown.out, ok_unknown.err);
+    assert_eq!(
+        ok_unknown.json["dismissed"],
+        json!([format!("mail:unknown:{id_mystery}")])
+    );
 }

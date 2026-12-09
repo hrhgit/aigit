@@ -85,7 +85,7 @@ pub fn render_show(v: &Value) -> String {
         .filter_map(Value::as_str)
         .collect();
     let mut lines = vec![
-        format!("信 {id}：{state}{dismissed}"),
+        format!("信 {id}：{}{dismissed}", MailState::label_of(state)),
         format!("目标：机器 {machine}，改动 {change}，目录 {dir}"),
         format!("命令：aigit {}", args.join(" ")),
     ];
@@ -114,7 +114,7 @@ pub fn render_ls(v: &Value) -> String {
             format!(
                 "#{} [{}]{dismissed} 机器 {} 改动 {} 目录 {} {}",
                 m["id"],
-                m["state"].as_str().unwrap_or(""),
+                MailState::label_of(m["state"].as_str().unwrap_or("")),
                 m["machine"]
                     .as_str()
                     .map_or("-", aigit_plugin_kit::short_id),

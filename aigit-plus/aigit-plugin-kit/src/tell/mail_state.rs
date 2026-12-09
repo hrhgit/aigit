@@ -25,12 +25,29 @@ impl MailState {
         Self::DirGone,
     ];
 
-    pub const ALL_NAMES: [&'static str; 6] =
-        ["new", "taken", "done", "failed", "aborted", "dir_gone"];
+    pub const ALL_NAMES: [&'static str; 6] = [
+        Self::New.as_str(),
+        Self::Taken.as_str(),
+        Self::Done.as_str(),
+        Self::Failed.as_str(),
+        Self::Aborted.as_str(),
+        Self::DirGone.as_str(),
+    ];
 
-    pub const TERMINAL_NAMES: [&'static str; 4] = ["done", "failed", "aborted", "dir_gone"];
+    pub const ACTIVE_NAMES: [&'static str; 2] = [Self::New.as_str(), Self::Taken.as_str()];
 
-    pub const TROUBLE_NAMES: [&'static str; 3] = ["failed", "aborted", "dir_gone"];
+    pub const TERMINAL_NAMES: [&'static str; 4] = [
+        Self::Done.as_str(),
+        Self::Failed.as_str(),
+        Self::Aborted.as_str(),
+        Self::DirGone.as_str(),
+    ];
+
+    pub const TROUBLE_NAMES: [&'static str; 3] = [
+        Self::Failed.as_str(),
+        Self::Aborted.as_str(),
+        Self::DirGone.as_str(),
+    ];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -40,6 +57,26 @@ impl MailState {
             Self::Failed => "failed",
             Self::Aborted => "aborted",
             Self::DirGone => "dir_gone",
+        }
+    }
+
+    /// 给人看的简短中文状态名（`status`、`mail show`、`mail ls` 共用这一份映射）。
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::New => "待领",
+            Self::Taken => "已取",
+            Self::Done => "完成",
+            Self::Failed => "失败",
+            Self::Aborted => "中断",
+            Self::DirGone => "目录没了",
+        }
+    }
+
+    /// 把原始状态字符串转成给人看的中文状态名；不认识的状态原样返回。
+    pub fn label_of(state: &str) -> &str {
+        match Self::parse(state) {
+            Some(s) => s.label(),
+            None => state,
         }
     }
 

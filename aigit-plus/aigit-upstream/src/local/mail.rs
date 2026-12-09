@@ -8,7 +8,8 @@
 
 use super::State;
 use crate::Result;
-use crate::mail::MailState;
+use crate::compat::{LEGACY_LOCAL_MAIL_RUNNING, normalize_legacy_local_mail_state};
+use crate::mail::{MailState, sql_in_states};
 use rusqlite::{OptionalExtension, params};
 
 /// 本机库里记着的一封待报信件。
@@ -22,21 +23,9 @@ pub struct LocalMail {
     pub updated: i64,
 }
 
-fn normalize_legacy_state(state: String) -> String {
-    match state.as_str() {
-        "claiming" => MailState::New.as_str().to_string(),
-        "running" => MailState::Taken.as_str().to_string(),
-        _ => state,
-    }
-}
-
 impl State {
     pub fn mail_entry(&self, box_id: &str, id: i64) -> Result<Option<LocalMail>> {
-        let where_extra = if self.has_mail_reported {
-            " AND reported = 0"
-        } else {
-            ""
-        };
+        let where_extra = self.mail_compat.reported_and_clause();
         let sql = format!(
             "SELECT box_id, id, state, claim, result, updated
              FROM mail WHERE box_id=?1 AND id=?2{where_extra}"
@@ -66,9 +55,9 @@ impl State {
         let now = aigit_plugin_kit::now();
         tx.execute(
             "INSERT INTO mail(box_id, id, state, claim, result, updated)
-             VALUES(?1, ?2, 'new', ?3, '', ?4)
+             VALUES(?1, ?2, ?5, ?3, '', ?4)
              ON CONFLICT(box_id, id) DO UPDATE SET claim=excluded.claim, updated=excluded.updated",
-            params![box_id, id, &claim, now],
+            params![box_id, id, &claim, now, MailState::New.as_str()],
         )?;
         tx.commit()?;
         Ok(claim)
@@ -78,9 +67,14 @@ impl State {
     pub fn mark_mail_taken(&self, box_id: &str, id: i64) -> Result<()> {
         self.db.execute(
             "INSERT INTO mail(box_id, id, state, claim, result, updated)
-             VALUES(?1, ?2, 'taken', '', '', ?3)
-             ON CONFLICT(box_id, id) DO UPDATE SET state='taken', updated=excluded.updated",
-            params![box_id, id, aigit_plugin_kit::now()],
+             VALUES(?1, ?2, ?4, '', '', ?3)
+             ON CONFLICT(box_id, id) DO UPDATE SET state=excluded.state, updated=excluded.updated",
+            params![
+                box_id,
+                id,
+                aigit_plugin_kit::now(),
+                MailState::Taken.as_str()
+            ],
         )?;
         Ok(())
     }
@@ -106,10 +100,11 @@ impl State {
 
     /// 按统一规则清理超过 30 天保留期的已结束记录（与服务器 `MailBox::prune_ended` 同一规则）。
     pub fn prune_mail(&self, before: i64) -> Result<usize> {
-        Ok(self.db.execute(
-            "DELETE FROM mail WHERE state IN ('done', 'failed', 'aborted', 'dir_gone') AND updated > 0 AND updated < ?1",
-            [before],
-        )?)
+        let sql = format!(
+            "DELETE FROM mail WHERE state IN ({}) AND updated < ?1",
+            sql_in_states(&MailState::TERMINAL_NAMES)
+        );
+        Ok(self.db.execute(&sql, [before])?)
     }
 
     /// 服务器重建信箱后清掉旧信箱的待报记录（返回清理条数）。
@@ -128,14 +123,15 @@ impl State {
 
     /// 本机还没回报给服务器的 `taken`（正在跑/曾中断）/ `aborted` 信件（供本机 `status` 报警）。
     pub fn unreported_trouble_mail(&self) -> Result<Vec<LocalMail>> {
-        let reported_filter = if self.has_mail_reported {
-            "reported = 0 AND "
-        } else {
-            ""
-        };
+        let reported_filter = self.mail_compat.reported_where_prefix();
+        let states = sql_in_states(&[
+            MailState::Taken.as_str(),
+            LEGACY_LOCAL_MAIL_RUNNING,
+            MailState::Aborted.as_str(),
+        ]);
         let sql = format!(
             "SELECT box_id, id, state, claim, result, updated FROM mail
-             WHERE {reported_filter}state IN ('taken', 'running', 'aborted') ORDER BY id"
+             WHERE {reported_filter}state IN ({states}) ORDER BY id"
         );
         let mut stmt = self.db.prepare(&sql)?;
         let rows = stmt.query_map([], read_local_mail)?;
@@ -144,11 +140,7 @@ impl State {
 
     /// 给定信箱里本机所有尚未确认回报的记录（供 `down::mail` 补报服务器已经不在 pending 里的滞留行，S21）。
     pub fn unreported_mail(&self, box_id: &str) -> Result<Vec<LocalMail>> {
-        let reported_filter = if self.has_mail_reported {
-            " AND reported = 0"
-        } else {
-            ""
-        };
+        let reported_filter = self.mail_compat.reported_and_clause();
         let sql = format!(
             "SELECT box_id, id, state, claim, result, updated FROM mail
              WHERE box_id = ?1{reported_filter} ORDER BY id"
@@ -163,7 +155,7 @@ fn read_local_mail(r: &rusqlite::Row) -> rusqlite::Result<LocalMail> {
     Ok(LocalMail {
         box_id: r.get(0)?,
         id: r.get(1)?,
-        state: normalize_legacy_state(r.get(2)?),
+        state: normalize_legacy_local_mail_state(r.get(2)?),
         claim: r.get(3)?,
         result: r.get(4)?,
         updated: r.get(5)?,

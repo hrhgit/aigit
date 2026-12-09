@@ -10,7 +10,7 @@ use crate::alarms::{self, Store as AlarmStore};
 use crate::config::Config;
 use crate::local::State;
 use crate::machine::Machine;
-use crate::mail::{MailBox, MailState};
+use crate::mail::MailBox;
 use crate::role::{self, Need};
 use crate::server_state::ServerState;
 use aigit_plugin_kit::git::Git;
@@ -70,52 +70,24 @@ fn dismiss_mail(git: &Git, kind: &str) -> Result<Value> {
     let Some((state_name, id_str)) = rest.split_once(':') else {
         return crate::err(
             "usage",
-            format!("信箱警报格式不对：{kind}（应为 mail:<failed|aborted|dir_gone>:<号>）"),
+            format!("信箱警报格式不对：{kind}（应为 mail:<failed|aborted|dir_gone|unknown>:<号>）"),
         );
     };
     let Ok(id) = id_str.parse::<i64>() else {
         return crate::err(
             "usage",
             format!(
-                "信箱警报里的信件号不是整数：{kind}（应为 mail:<failed|aborted|dir_gone>:<号>）"
+                "信箱警报里的信件号不是整数：{kind}（应为 mail:<failed|aborted|dir_gone|unknown>:<号>）"
             ),
         );
     };
-    match MailState::parse(state_name) {
-        Some(s) if s.is_active() => {
-            return crate::err(
-                "cannot_dismiss",
-                format!(
-                    "信 {id} 还在等待本机执行或回报（{state_name}），不能清除：等对方跑完回报，或排查对方为什么没连上"
-                ),
-            );
-        }
-        Some(MailState::Done) => {
-            return crate::err(
-                "cannot_dismiss",
-                format!("信 {id} 已经正常跑完，不是警报，无需清除"),
-            );
-        }
-        Some(_) => {}
-        None if state_name == "unknown" => {}
-        None => {
-            return crate::err(
-                "usage",
-                format!(
-                    "不认识的信箱警报状态：{kind}（支持 {} 或 unknown）",
-                    MailState::TROUBLE_NAMES.join("、")
-                ),
-            );
-        }
-    }
-    let mail_db = git.data_dir.join("upstream").join("mail.db");
-    if !mail_db.is_file() {
+    let Some(mb) = MailBox::open_existing(&git.data_dir)? else {
         return crate::err(
             "not_found",
             format!("当前仓库没有信箱记录，找不到 {kind}（信箱警报请在服务器仓库执行 dismiss）"),
         );
-    }
-    let cleared = MailBox::open(&git.data_dir)?.dismiss(id, state_name)?;
+    };
+    let cleared = mb.dismiss(id, state_name)?;
     Ok(json!({"ok": true, "dismissed": [cleared]}))
 }
 
@@ -137,8 +109,8 @@ pub fn dismiss_all_with_config(git: &Git, cfg: &Config) -> Result<Value> {
     if let Some(srv) = ServerState::open_existing(&git.data_dir)? {
         dismissed.extend(srv.dismiss_one_shot_all()?);
     }
-    if git.data_dir.join("upstream").join("mail.db").is_file() {
-        dismissed.extend(MailBox::open(&git.data_dir)?.dismiss_all()?);
+    if let Some(mb) = MailBox::open_existing(&git.data_dir)? {
+        dismissed.extend(mb.dismiss_all()?);
     }
     Ok(json!({"ok": true, "dismissed": dismissed}))
 }

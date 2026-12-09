@@ -13,7 +13,8 @@ pub use mail::LocalMail;
 
 use crate::Result;
 use crate::alarms::{Store as AlarmStore, is_dismissible_in};
-use crate::db::{has_column, has_table, open_db, open_db_readonly, write_tx};
+use crate::compat::LocalMailReadCompat;
+use crate::db::{has_table, open_db, open_db_readonly, write_tx};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashSet;
 use std::path::Path;
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS want_cancel(request_id TEXT PRIMARY KEY);
 -- 本轮对账从服务器收到的拒绝原因，供本机重问 pre-land(stage=land) 读取；条目离开活跃队列后清理。
 CREATE TABLE IF NOT EXISTS denials(request_id TEXT PRIMARY KEY, reason TEXT NOT NULL);
--- 待报给服务器的信箱状态：正在跑的口令（taken）或尚未确认收到的结果，服务器确认收到即删。
+-- 待报给服务器的信箱状态：发 mail_take 前落盘的口令（new）、正在跑的口令（taken）或尚未确认收到的结果，服务器确认收到即删。
 CREATE TABLE IF NOT EXISTS mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
     state TEXT NOT NULL, claim TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
     updated INTEGER NOT NULL DEFAULT 0,
@@ -55,7 +56,7 @@ CREATE TABLE IF NOT EXISTS alarms(kind TEXT PRIMARY KEY, text TEXT NOT NULL, sin
 
 pub struct State {
     pub db: Connection,
-    pub(super) has_mail_reported: bool,
+    pub(super) mail_compat: LocalMailReadCompat,
 }
 
 impl State {
@@ -66,7 +67,7 @@ impl State {
         crate::compat::migrate_state_alarms(&db)?;
         Ok(Self {
             db,
-            has_mail_reported: false,
+            mail_compat: LocalMailReadCompat::CURRENT,
         })
     }
 
@@ -75,11 +76,8 @@ impl State {
         let Some(db) = open_db_readonly(&data_dir.join("upstream").join("state.db"))? else {
             return Ok(None);
         };
-        let has_mail_reported = has_column(&db, "mail", "reported").unwrap_or(false);
-        Ok(Some(Self {
-            db,
-            has_mail_reported,
-        }))
+        let mail_compat = LocalMailReadCompat::probe(&db);
+        Ok(Some(Self { db, mail_compat }))
     }
 
     /// 写事务一律用 `BEGIN IMMEDIATE`。
