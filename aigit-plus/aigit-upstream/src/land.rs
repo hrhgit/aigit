@@ -228,10 +228,6 @@ fn fast_cancel_decision(state: &State, r: &Request) -> Result<Option<Decision>> 
     }
 }
 
-/// 处理 `state.db` 已有 `entry` 但目标与本次 `stage: "cancel"` 输入不符的情形（S5）：
-/// - 若本机内核队列该 `entry` 已是别的目标，说明本次取消请求过时，拒绝并不碰新版；
-/// - 若内核队列该 `entry` 确实是本次输入（原位换版后尚未触发 `pre-land(land)` 即取消新版），
-///   把旧行（若曾送出）移进 `superseded`，将本行改为新版的 `canceling` 并放行。
 /// 在 `pre-land` 钩子内部只读查询本机队列项：显式传 `AIGIT_HOOK=1` 与 `AIGIT_NO_RUNNER=1`，
 /// 防止子 `aigit request` 递归触发 `onEvent`/拉起后台守护进程或队列执行器。
 fn read_local_entry_in_hook(git: &Git, entry: i64) -> Value {
@@ -241,6 +237,10 @@ fn read_local_entry_in_hook(git: &Git, entry: i64) -> Value {
     run.request(&json!({"op": "entry", "entry": entry}))
 }
 
+/// 处理 `state.db` 已有 `entry` 但目标与本次 `stage: "cancel"` 输入不符的情形（S5）：
+/// - 若本机内核队列该 `entry` 已是别的目标，说明本次取消请求过时，拒绝并不碰新版；
+/// - 若内核队列该 `entry` 确实是本次输入（原位换版后尚未触发 `pre-land(land)` 即取消新版），
+///   把旧行（若曾送出）移进 `superseded`，将本行改为新版的 `canceling` 并放行。
 fn handle_cancel_target_mismatch(
     git: &Git,
     state: &State,

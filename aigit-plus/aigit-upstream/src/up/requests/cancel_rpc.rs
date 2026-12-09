@@ -255,26 +255,6 @@ fn try_cancel_server_entry(
     }
 }
 
-fn find_active_shared_entry(
-    link: &mut dyn Link,
-    target: &CancelTarget<'_>,
-) -> Result<Option<(i64, String)>> {
-    let said = link.call(json!({"op": "queue", "all": false}))?;
-    let got = crate::machine::checked(said)?;
-    let found = got["entries"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|e| server_target_matches(e, target))
-        .and_then(|e| {
-            let se = e["entry"].as_i64()?;
-            let st = e["state"].as_str().unwrap_or("queued").to_string();
-            Some((se, st))
-        });
-    Ok(found)
-}
-
 /// 唯一入口：到服务器上查找并取消目标请求。
 pub fn find_and_cancel_on_server(
     m: &Machine,
@@ -317,19 +297,6 @@ pub fn find_and_cancel_on_server(
     };
     if let Some(se) = found {
         return try_cancel_server_entry(link, se, Some(&rid), target);
-    }
-    if let Some((se, state)) = find_active_shared_entry(link, target)? {
-        return Ok(if state == "landing" {
-            CancelServerOutcome::TooLate {
-                server_entry: se,
-                state,
-            }
-        } else {
-            CancelServerOutcome::SharedInLine {
-                server_entry: se,
-                state,
-            }
-        });
     }
     Ok(CancelServerOutcome::Canceled {
         server_entry: None,
