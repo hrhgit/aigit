@@ -143,13 +143,20 @@ fn dismiss_clears_one_shot_alarms_and_refuses_state_or_new_mail() {
     let w = World::new("dismiss-alarms");
     let a = w.machine("alpha");
 
-    // 1. 制造本机 cancel_late:* 警报（落地后取消）。
+    // 1. 制造本机 cancel_late:* 警报（断网发起取消 -> cancel_pending -> 服务器落地 -> 恢复同步）。
     w.edit(&a, "f0.txt", 1, "late-1");
     land(&w, &a);
     w.sync(&a);
-    w.server_queue_run();
     let entry = w.local_entries(&a)[0]["entry"].to_string();
-    w.ok(&a.repo, &["queue", "cancel", &entry]);
+    let good_url = w.git(&a.repo, &["config", "remote.origin.url"]);
+    w.git(
+        &a.repo,
+        &["config", "remote.origin.url", "/no/such/repo.git"],
+    );
+    let pend = w.aigit(&a.repo, &["queue", "cancel", &entry, "--json"]);
+    assert_eq!(pend.json["error"], "cancel_pending", "{}", pend.out);
+    w.server_queue_run();
+    w.git(&a.repo, &["config", "remote.origin.url", &good_url]);
     w.sync(&a);
 
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
@@ -336,12 +343,18 @@ fn reverted_landing_auto_clears_cancel_late_alarm_on_sync() {
     w.edit(&a, "f0.txt", 1, "oops");
     land(&w, &a);
     w.sync(&a);
+    // 本机断网取消 -> cancel_pending -> 期间服务器落地 -> 联网同步记 cancel_late:<改动>@<版本>。
+    let entry = w.local_entries(&a)[0]["entry"].to_string();
+    let good_url = w.git(&a.repo, &["config", "remote.origin.url"]);
+    w.git(
+        &a.repo,
+        &["config", "remote.origin.url", "/no/such/repo.git"],
+    );
+    let pend = w.aigit(&a.repo, &["queue", "cancel", &entry, "--json"]);
+    assert_eq!(pend.json["error"], "cancel_pending", "{}", pend.out);
     w.server_queue_run();
     let landing = w.main_of(&w.server);
-
-    // 本机晚了一步取消 -> 记 cancel_late:<改动>@<版本>。
-    let entry = w.local_entries(&a)[0]["entry"].to_string();
-    w.ok(&a.repo, &["queue", "cancel", &entry]);
+    w.git(&a.repo, &["config", "remote.origin.url", &good_url]);
     w.sync(&a);
     let st = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert!(

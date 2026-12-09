@@ -6,6 +6,7 @@ use super::{
 };
 use crate::Result;
 use crate::link::{Link, answer};
+use crate::local::Request;
 use crate::machine::Machine;
 use crate::up::report_error;
 use aigit_plugin_kit::git::MAIN_REF;
@@ -15,8 +16,185 @@ use serde_json::{Value, json};
 /// 防止旧连接已派生的 `aigit request` 子进程晚到落库后漏取消。
 const SUPERSEDED_KEEP_SECS: i64 = 600;
 
+/// 向服务器确认取消一条请求的结果（`pre-land(stage="cancel")` 与异步 `forward_cancels` 共用）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelServerOutcome {
+    /// 服务器已确认取消、已终结（`rejected`/`noop`/`canceled`）、被新版顶替或服务器上不存在。
+    /// `note_superseded` 为真表示本机从未拿到 `server_entry` 且服务器上暂未找到（可能仍在途），
+    /// 需写入 `superseded` 在宽限期内继续兜底补取消。
+    Canceled {
+        server_entry: Option<i64>,
+        note_superseded: bool,
+    },
+    /// 服务器已经在落地或已经落地（`state` 为 `"landing"` 或 `"landed"`），无法取消。
+    TooLate { server_entry: i64, state: String },
+}
+
+/// 取消晚了时的警报种类与说明（普通落地、单次撤回、退回主干统一口径）。
+fn cancel_late_alarm_spec(
+    entry: i64,
+    change: &str,
+    version: &str,
+    reverts: &str,
+    rollback_to: &str,
+) -> (String, String) {
+    let short = aigit_plugin_kit::short_id;
+    if !reverts.is_empty() {
+        let l = short(reverts);
+        (
+            format!("cancel_late:revert@{l}"),
+            format!(
+                "本机取消了撤回 {l} 的请求，但服务器上的请求 {entry} 已经在落地或落了：以服务器的主干为准"
+            ),
+        )
+    } else if !rollback_to.is_empty() {
+        let t = short(rollback_to);
+        (
+            format!("cancel_late:to@{t}"),
+            format!(
+                "本机取消了退回到 {t} 的请求，但服务器上的请求 {entry} 已经在落地或落了：以服务器的主干为准"
+            ),
+        )
+    } else {
+        let (c, v) = (short(change), short(version));
+        (
+            format!("cancel_late:{c}@{v}"),
+            format!(
+                "本机取消了改动 {c} 这一版 {v} 的落地请求，但服务器上的请求 {entry} 已经在落地或落了：以服务器的主干为准，要撤回请在服务器上 aigit revert"
+            ),
+        )
+    }
+}
+
+/// 同步拒绝本机取消（`cancel_refused`）时返回给调用方的原因。
+pub fn late_cancel_reason(r: &Request, server_entry: Option<i64>) -> String {
+    let which = server_entry.map_or_else(String::new, |se| format!("（服务器请求 {se}）"));
+    if r.is_revert() {
+        format!("服务器上的撤回请求{which}已经在落地或已经落了，取消不了；以服务器的主干为准")
+    } else if r.is_rollback() {
+        format!("服务器上的退回主干请求{which}已经在落地或已经落了，取消不了；以服务器的主干为准")
+    } else {
+        format!(
+            "服务器上的落地请求{which}已经在落地或已经落了，取消不了；以服务器的主干为准，要撤回请在服务器上 aigit revert"
+        )
+    }
+}
+
+/// 异步取消晚了（断网 `cancel_pending` 或原位换版 `superseded`）时记录 `cancel_late:*` 警报。
+fn record_cancel_late(
+    m: &Machine,
+    entry: i64,
+    change: &str,
+    version: &str,
+    reverts: &str,
+    rollback_to: &str,
+) -> Result<()> {
+    let (kind, text) = cancel_late_alarm_spec(entry, change, version, reverts, rollback_to);
+    m.state.alarm(&kind, &text, aigit_plugin_kit::now())
+}
+
+/// 核对服务器 `entry` 的 `request_id` 确属本请求后再取消：返回精确结果而不直接写警报。
+fn try_cancel_server_entry(
+    link: &mut dyn Link,
+    entry: i64,
+    expected_rid: Option<&str>,
+) -> Result<CancelServerOutcome> {
+    if let Some(rid) = expected_rid {
+        let said = link.call(json!({"op": "entry", "entry": entry}))?;
+        match answer(&said) {
+            Ok(e) => {
+                if e["request_id"].as_str() != Some(rid) {
+                    return Ok(CancelServerOutcome::Canceled {
+                        server_entry: None,
+                        note_superseded: false,
+                    });
+                }
+                match e["state"].as_str() {
+                    Some("canceled" | "rejected" | "noop") => {
+                        return Ok(CancelServerOutcome::Canceled {
+                            server_entry: Some(entry),
+                            note_superseded: false,
+                        });
+                    }
+                    Some(st @ ("landing" | "landed")) => {
+                        return Ok(CancelServerOutcome::TooLate {
+                            server_entry: entry,
+                            state: st.to_string(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Err((code, _)) if code == "not_found" => {
+                return Ok(CancelServerOutcome::Canceled {
+                    server_entry: Some(entry),
+                    note_superseded: false,
+                });
+            }
+            Err(_) => return report_error(&said),
+        }
+    }
+    let req = json!({"op": "cancel", "entry": entry, "request_id": format!("up/cancel/{entry}")});
+    let said = link.call(req)?;
+    match answer(&said) {
+        Ok(v) if matches!(v["state"].as_str(), Some("landing" | "landed")) => {
+            Ok(CancelServerOutcome::TooLate {
+                server_entry: entry,
+                state: v["state"].as_str().unwrap_or("landed").to_string(),
+            })
+        }
+        Ok(_) => Ok(CancelServerOutcome::Canceled {
+            server_entry: Some(entry),
+            note_superseded: false,
+        }),
+        Err(_) if said["error"] == "not_found" => Ok(CancelServerOutcome::Canceled {
+            server_entry: Some(entry),
+            note_superseded: false,
+        }),
+        Err(_) => report_error(&said),
+    }
+}
+
+/// 按精确 `request_id` 在服务器上找到并取消本机请求 `r`（同步 `stage="cancel"` 与异步
+/// `forward_cancels` 共用同一套核对与取消逻辑）。
+pub fn cancel_request_on_server(
+    m: &Machine,
+    link: &mut dyn Link,
+    r: &Request,
+) -> Result<CancelServerOutcome> {
+    let id = m.machine_id()?.unwrap_or_default();
+    let expected_rid = request_id_of(&id, r);
+    if let Some(se) = r.server_entry {
+        return try_cancel_server_entry(link, se, expected_rid.as_deref());
+    }
+    let Some(rid) = expected_rid else {
+        return Ok(CancelServerOutcome::Canceled {
+            server_entry: None,
+            note_superseded: false,
+        });
+    };
+    let found = if r.is_land() {
+        match show_on_server(link, &r.change)? {
+            Some(shown) if shown["queue"]["request_id"].as_str() == Some(rid.as_str()) => {
+                shown["queue"]["entry"].as_i64()
+            }
+            Some(shown) if !shown["queue"].is_null() => find_server_queue_entry_by_rid(link, &rid)?,
+            _ => None,
+        }
+    } else {
+        find_server_queue_entry_by_rid(link, &rid)?
+    };
+    match found {
+        Some(se) => try_cancel_server_entry(link, se, Some(&rid)),
+        None => Ok(CancelServerOutcome::Canceled {
+            server_entry: None,
+            note_superseded: true,
+        }),
+    }
+}
+
 /// 核对服务器 `entry` 的 `request_id` 确属本请求后再取消：若已被新版原位顶替或属于他机，
-/// 绝不误杀也不记假 `cancel_late`。
+/// 绝不误杀也不记假 `cancel_late`；取消晚了时记 `cancel_late:*` 警报。
 #[allow(clippy::too_many_arguments)]
 fn cancel_if_ours(
     m: &Machine,
@@ -28,70 +206,11 @@ fn cancel_if_ours(
     reverts: &str,
     rollback_to: &str,
 ) -> Result<()> {
-    if let Some(rid) = expected_rid {
-        let said = link.call(json!({"op": "entry", "entry": entry}))?;
-        match answer(&said) {
-            Ok(e) => {
-                if e["request_id"].as_str() != Some(rid) {
-                    return Ok(());
-                }
-                if matches!(e["state"].as_str(), Some("canceled" | "rejected" | "noop")) {
-                    return Ok(());
-                }
-            }
-            Err((code, _)) if code == "not_found" => return Ok(()),
-            Err(_) => return report_error(&said),
+    match try_cancel_server_entry(link, entry, expected_rid)? {
+        CancelServerOutcome::Canceled { .. } => Ok(()),
+        CancelServerOutcome::TooLate { server_entry, .. } => {
+            record_cancel_late(m, server_entry, change, version, reverts, rollback_to)
         }
-    }
-    cancel_on_server(m, link, entry, change, version, reverts, rollback_to)
-}
-
-/// 在服务器上取消排队号 `entry`。取消晚了（服务器已经在落或落了）：以服务器的主干为准，
-/// 记一条警报 `cancel_late:<目标>`，不当成取消了。
-fn cancel_on_server(
-    m: &Machine,
-    link: &mut dyn Link,
-    entry: i64,
-    change: &str,
-    version: &str,
-    reverts: &str,
-    rollback_to: &str,
-) -> Result<()> {
-    let req = json!({"op": "cancel", "entry": entry, "request_id": format!("up/cancel/{entry}")});
-    let said = link.call(req)?;
-    match answer(&said) {
-        Ok(v) if matches!(v["state"].as_str(), Some("landing" | "landed")) => {
-            let short = aigit_plugin_kit::short_id;
-            let (kind, text) = if !reverts.is_empty() {
-                let l = short(reverts);
-                (
-                    format!("cancel_late:revert@{l}"),
-                    format!(
-                        "本机取消了撤回 {l} 的请求，但服务器上的请求 {entry} 已经在落地或落了：以服务器的主干为准"
-                    ),
-                )
-            } else if !rollback_to.is_empty() {
-                let t = short(rollback_to);
-                (
-                    format!("cancel_late:to@{t}"),
-                    format!(
-                        "本机取消了退回到 {t} 的请求，但服务器上的请求 {entry} 已经在落地或落了：以服务器的主干为准"
-                    ),
-                )
-            } else {
-                let (c, v) = (short(change), short(version));
-                (
-                    format!("cancel_late:{c}@{v}"),
-                    format!(
-                        "本机取消了改动 {c} 这一版 {v} 的落地请求，但服务器上的请求 {entry} 已经在落地或落了：以服务器的主干为准，要撤回请在服务器上 aigit revert"
-                    ),
-                )
-            };
-            m.state.alarm(&kind, &text, aigit_plugin_kit::now())
-        }
-        Ok(_) => Ok(()),
-        Err(_) if said["error"] == "not_found" => Ok(()),
-        Err(_) => report_error(&said),
     }
 }
 
@@ -161,9 +280,113 @@ pub(super) fn cancel_superseded(m: &mut Machine, link: &mut dyn Link) -> Result<
     Ok(())
 }
 
-/// 本机取消或原位换掉版本的请求：已经送上去的，服务器上也按 `request_id` 取消；
-/// 从未送出（`new`）的不记 `superseded`（M9 第 3 点）。
+/// 处理断网时或中途被杀留下的 `cancel_pending` 请求：向服务器确认取消后转入 `canceling`
+/// （随后由 `finish_canceling` 调本机 `queue cancel` 放行）；若服务器已落则记 `cancel_late`
+/// 并转入 `settling`/`sent` 让本机认出落地。
+fn process_cancel_pending(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
+    for r in m.state.requests(&["cancel_pending"])? {
+        let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));
+        let same_target = local["ok"] == true && local_target_matches(&local, &r);
+        let local_still_waiting = same_target
+            && matches!(
+                local["state"].as_str(),
+                Some("waiting" | "queued" | "asking")
+            );
+        if same_target
+            && matches!(
+                local["state"].as_str(),
+                Some("landed" | "rejected" | "noop")
+            )
+        {
+            let to = if local["state"] == "landed" {
+                "landed"
+            } else {
+                "told"
+            };
+            m.state
+                .move_request(r.entry, &r.version, "cancel_pending", to, None, "")?;
+            continue;
+        }
+        match cancel_request_on_server(m, link, &r)? {
+            CancelServerOutcome::Canceled {
+                server_entry,
+                note_superseded,
+            } => {
+                if note_superseded {
+                    m.state.note_superseded(
+                        r.entry,
+                        &r.change,
+                        &r.version,
+                        &r.reverts,
+                        &r.rollback_to,
+                        None,
+                    )?;
+                }
+                let next_state = if local_still_waiting {
+                    "canceling"
+                } else {
+                    "canceled"
+                };
+                m.state.move_request(
+                    r.entry,
+                    &r.version,
+                    "cancel_pending",
+                    next_state,
+                    server_entry,
+                    "服务器已确认取消",
+                )?;
+            }
+            CancelServerOutcome::TooLate {
+                server_entry,
+                state,
+            } => {
+                record_cancel_late(
+                    m,
+                    server_entry,
+                    &r.change,
+                    &r.version,
+                    &r.reverts,
+                    &r.rollback_to,
+                )?;
+                if !local_still_waiting {
+                    m.state.move_request(
+                        r.entry,
+                        &r.version,
+                        "cancel_pending",
+                        "canceled",
+                        Some(server_entry),
+                        "服务器已落地，本机条目已结束",
+                    )?;
+                } else if state == "landed" {
+                    m.state.move_request(
+                        r.entry,
+                        &r.version,
+                        "cancel_pending",
+                        "settling",
+                        Some(server_entry),
+                        "",
+                    )?;
+                    m.server_main = None;
+                } else {
+                    m.state.move_request(
+                        r.entry,
+                        &r.version,
+                        "cancel_pending",
+                        "sent",
+                        Some(server_entry),
+                        "",
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 本机取消或原位换掉版本的请求：先处理断网/中断留下的 `cancel_pending`，再检查
+/// `new`/`sending`/`sent` 中已被本机原位换版或直接取消的记录；从未送出（`new`）的不记 `superseded`（M9 第 3 点）。
 pub(super) fn forward_cancels(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
+    process_cancel_pending(m, link)?;
     let id = m.machine_id()?.unwrap_or_default();
     for r in m.state.requests(&["new", "sending", "sent"])? {
         let local = m.run.request(&json!({"op": "entry", "entry": r.entry}));

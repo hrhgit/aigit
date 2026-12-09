@@ -2,7 +2,10 @@
 
 mod requests;
 
-pub use requests::{check_requests, recover_waiting, send_requests};
+pub use requests::{
+    CancelServerOutcome, cancel_request_on_server, check_requests, late_cancel_reason,
+    recover_waiting, send_requests,
+};
 
 use crate::Result;
 use crate::batch;

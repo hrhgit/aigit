@@ -53,6 +53,19 @@ pub const SERVER_SEQ: &str = "server_seq";
 pub const MERGE_RULES_KEY: &str = "merge_rules";
 pub const UPSTREAM_MERGE_RULES_KEY: &str = "upstream_merge_rules";
 
+/// 串行化本机同步、重置与取消确认的文件锁（`upstream/pass.lock`）。
+pub(crate) fn acquire_pass_lock(data_dir: &Path) -> Result<std::fs::File> {
+    let dir = data_dir.join("upstream");
+    std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("pass.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 impl Machine {
     pub fn open(start: &Path) -> Result<Self> {
         let git = Git::discover(start, false)?;
@@ -85,13 +98,7 @@ impl Machine {
     /// 一次同步：连上、往上送、往下拿。
     pub fn pass(&mut self, link: &mut dyn Link) -> Result<Report> {
         // 一次只有一个同步在做（本机服务和前台的 `aigit upstream` 可能同时来）。
-        let lock_path = self.git.data_dir.join("upstream").join("pass.lock");
-        let lock = std::fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(lock_path)?;
-        lock.lock()?;
+        let _lock = acquire_pass_lock(&self.git.data_dir)?;
         // 只看本机的配置，断网时也看。
         self.check_installed()?;
         let mut report = Report::default();
@@ -253,10 +260,10 @@ pub fn merge_rules_mismatch_text(local: &str, server: &str) -> String {
 
 /// 给本次同步期间发出的所有写请求附带 `hello` 返回的会话代数，
 /// 防止断线后旧连接或延迟消息晚到改写服务器状态（M11）。
-struct SessionLink<'a> {
-    inner: &'a mut dyn Link,
-    machine: String,
-    epoch: i64,
+pub(crate) struct SessionLink<'a> {
+    pub(crate) inner: &'a mut dyn Link,
+    pub(crate) machine: String,
+    pub(crate) epoch: i64,
 }
 
 impl Link for SessionLink<'_> {

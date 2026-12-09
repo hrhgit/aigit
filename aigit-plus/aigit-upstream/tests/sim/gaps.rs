@@ -79,8 +79,9 @@ fn expired_request_id_does_not_queue_twice() {
     assert_eq!(sim.w.server_landings(), vec![v], "再请求一次照常落地");
 }
 
-// 第 4 条：本机取消已经送上去的请求，服务器上也取消；服务器已经落了时取消
-// 不了，以主干为准，记警报 `cancel_late:…`。
+// 第 4 条：本机取消已经送上去的请求先问服务器：服务器取消成了才放行；服务器已经
+// 落了时在线取消报 `cancel_refused` 并保留等待状态，断网取消报 `cancel_pending`、
+// 联网同步后以主干为准并记警报 `cancel_late:…`。
 #[test]
 fn local_cancel_is_forwarded_or_reported_late() {
     let mut sim = Sim::new("gap-cancel", 1, 22);
@@ -88,27 +89,54 @@ fn local_cancel_is_forwarded_or_reported_late() {
     sim.pass(0, Faults::none(), None).unwrap();
     let entry = sim.w.local_entries(&sim.ms[0])[0]["entry"].to_string();
     sim.w.ok(&sim.ms[0].repo, &["queue", "cancel", &entry]);
-    sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(server_entries(&sim)[0]["state"], "canceled");
     sim.w.server_queue_run();
     assert!(sim.w.server_landings().is_empty(), "取消了的不落地");
 
+    // 服务器已经落了：在线取消直接以 `cancel_refused` 拒绝，同步后认出落地。
     let v = request(&sim, 0, "b");
     sim.pass(0, Faults::none(), None).unwrap();
     sim.w.server_queue_run();
     let local = sim.w.local_entries(&sim.ms[0]);
     let entry = local.last().unwrap()["entry"].to_string();
-    sim.w.ok(&sim.ms[0].repo, &["queue", "cancel", &entry]);
+    let refused = sim
+        .w
+        .aigit(&sim.ms[0].repo, &["queue", "cancel", &entry, "--json"]);
+    assert_ne!(refused.code, 0, "服务器已落地应拒绝取消：{}", refused.out);
+    assert_eq!(refused.json["error"], "cancel_refused", "{}", refused.out);
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(sim.w.server_landings(), vec![v.clone()], "服务器已经落了");
+    assert_eq!(
+        sim.w.local_entries(&sim.ms[0]).last().unwrap()["state"],
+        "landed"
+    );
+    assert_eq!(sim.w.main_of(&sim.ms[0].repo), sim.w.main_of(&sim.w.server));
+
+    // 断网取消返回 `cancel_pending`，断网期间服务器落地 -> 联网同步后本机认出落地并记 `cancel_late`。
+    let v2 = request(&sim, 0, "c");
+    sim.pass(0, Faults::none(), None).unwrap();
+    let entry2 = sim.w.local_entries(&sim.ms[0]).last().unwrap()["entry"].to_string();
+    let repo0 = sim.ms[0].repo.clone();
+    let good_url = sim.w.git(&repo0, &["config", "remote.origin.url"]);
+    sim.w.git(
+        &repo0,
+        &["config", "remote.origin.url", "/no/such/repo.git"],
+    );
+    let pend = sim.w.aigit(&repo0, &["queue", "cancel", &entry2, "--json"]);
+    assert_eq!(pend.json["error"], "cancel_pending", "{}", pend.out);
+    sim.w.server_queue_run();
+    sim.w
+        .git(&repo0, &["config", "remote.origin.url", &good_url]);
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.server_landings(), vec![v2, v]);
     assert!(
         alarm_kinds(&sim, 0)
             .iter()
             .any(|k| k.starts_with("cancel_late:")),
-        "取消晚了要报警：{:?}",
+        "断网取消晚了要报警：{:?}",
         alarm_kinds(&sim, 0)
     );
-    assert_eq!(sim.w.main_of(&sim.ms[0].repo), sim.w.main_of(&sim.w.server));
+    assert_eq!(sim.w.main_of(&repo0), sim.w.main_of(&sim.w.server));
 }
 
 // 第 6 条：读服务器事件的位置只是个记号。服务器的事件从头来过（重建、从备份

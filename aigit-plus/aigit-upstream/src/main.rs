@@ -169,7 +169,7 @@ fn dispatch(cli: &Cli) -> Result<i32> {
             if let Some(line) = decision.to_json() {
                 aigit_plugin_kit::out::line(line);
             }
-            if matches!(decision, land::Decision::Pending(_))
+            if matches!(decision, land::Decision::Pending { .. })
                 && let Err(e) = daemon::ensure(&git)
             {
                 eprintln!("aigit-upstream：本机服务起不来：{}", e.message);

@@ -286,7 +286,7 @@ impl State {
             let now = aigit_plugin_kit::now();
             // 从没送出过（`new`）的请求被原位换掉时不写 `superseded`（M9 第 3 点）。
             if let Some(old) = &old
-                && matches!(old.state.as_str(), "sending" | "sent")
+                && matches!(old.state.as_str(), "sending" | "sent" | "cancel_pending")
             {
                 tx.execute(
                     "INSERT INTO superseded(change, version, server_entry, reverts, rollback_to, local_entry, created)
@@ -393,6 +393,21 @@ impl State {
         Ok(())
     }
 
+    /// 原子把还在路上的请求（`sending`/`sent`）标成 `cancel_pending` 并返回最新行
+    /// （保留并发 `send_requests` 刚写进去的 `server_entry`）；若已进入终态则不覆盖。
+    pub fn mark_cancel_pending(&self, entry: i64, version: &str) -> Result<Option<Request>> {
+        let tx = self.write_tx()?;
+        tx.execute(
+            "UPDATE requests SET state='cancel_pending', updated=?3
+             WHERE entry=?1 AND version=?2 AND state IN ('sending', 'sent', 'cancel_pending')",
+            params![entry, version, aigit_plugin_kit::now()],
+        )?;
+        let sql = format!("SELECT {REQUEST_COLS} FROM requests WHERE entry=?1");
+        let row = tx.query_row(&sql, [entry], read_request).optional()?;
+        tx.commit()?;
+        Ok(row)
+    }
+
     /// 把请求从 `from` 改成 `to`；请求已经不在 `from`（被别的进程改了）时什么也不做。
     pub fn move_request(
         &self,
@@ -424,8 +439,11 @@ impl State {
              DELETE FROM down_dirty;
              DELETE FROM superseded;
              UPDATE requests SET server_entry = NULL;
+             UPDATE requests SET state = 'canceling', reason = '上游服务器已更换'
+               WHERE state = 'cancel_pending';
              UPDATE requests SET state = 'new', reason = ''
-               WHERE state IN ('sending', 'sent', 'settling', 'noop', 'canceling', 'denied');
+               WHERE state IN ('sending', 'sent', 'settling', 'noop', 'canceling', 'denied')
+                 AND reason != '上游服务器已更换';
              DELETE FROM meta WHERE key IN ('server_seq', 'queue_checked', 'upstream_merge_rules');
              DELETE FROM alarms WHERE kind IN ('rewound', 'apart', 'main_conflict', 'merge_rules_mismatch')
                OR kind LIKE 'server_closed:%';",

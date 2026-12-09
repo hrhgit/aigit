@@ -41,3 +41,73 @@ fn main_in_refuses_what_the_server_put_back_meanwhile() {
     assert_eq!(said["error"], "rewound", "{said}");
     assert_eq!(sim.w.main_of(&server), start, "退掉的 c1 没有被送回去");
 }
+
+// 第 4 条故障注入：`pre_land_cancel_with_link` 在 cancel 请求丢包或丢回答时返回 `Pending`
+// （`cancel_pending`），本机请求不提前取消；网络恢复后下一次同步把两边 cleanly 收尾。
+#[test]
+fn cancel_confirm_survives_dropped_request_and_lost_answer() {
+    use crate::net::FakeLink;
+    use aigit_upstream::land::{Decision, pre_land_cancel_with_link};
+
+    let mut sim = Sim::new("gap-cancel-faults", 1, 81);
+    let m0 = sim.ms[0].clone();
+
+    // 场景 1：cancel 请求到达服务器前丢包 -> 返回 Pending，本机保持 waiting，下次同步取消两边。
+    sim.w.edit(&m0, "f0.txt", 1, "drop-cancel");
+    sim.w.ok(&m0.wt, &["land", "--no-wait"]);
+    sim.w.local_queue_run(&m0);
+    sim.pass(0, Faults::none(), None).unwrap();
+    let entry1 = sim.w.local_entries(&m0)[0].clone();
+    let mut input1 = entry1.clone();
+    input1["stage"] = json!("cancel");
+    let git0 = aigit_plugin_kit::git::Git::discover(&m0.repo, false).unwrap();
+    {
+        let m = sim.machine(0);
+        let mut link = FakeLink::new(&sim.net, &sim.server, m.run.clone());
+        link.drop_req_of = Some("cancel".into());
+        let dec = pre_land_cancel_with_link(&git0, &input1, &mut link).unwrap();
+        assert!(
+            matches!(dec, Decision::Pending { .. }),
+            "cancel 丢包应返回 Pending：{dec:?}"
+        );
+    }
+    assert_eq!(sim.w.local_entries(&m0)[0]["state"], "waiting");
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(sim.w.local_entries(&m0)[0]["state"], "canceled");
+    assert_eq!(
+        sim.w.ok(&sim.w.server, &["queue", "ls", "--all"])["entries"][0]["state"],
+        "canceled"
+    );
+
+    // 场景 2：服务器已经取消，但回答在路上丢了 -> 返回 Pending，下次同步看到服务器已是 canceled，
+    // 本机自动放行取消且不报警。
+    sim.w.edit(&m0, "f0.txt", 2, "lose-cancel-ans");
+    sim.w.ok(&m0.wt, &["land", "--no-wait"]);
+    sim.w.local_queue_run(&m0);
+    sim.pass(0, Faults::none(), None).unwrap();
+    let entry2 = sim.w.local_entries(&m0).last().unwrap().clone();
+    let mut input2 = entry2.clone();
+    input2["stage"] = json!("cancel");
+    {
+        let m = sim.machine(0);
+        let mut link = FakeLink::new(&sim.net, &sim.server, m.run.clone());
+        link.lose_answer_of = Some("cancel".into());
+        let dec = pre_land_cancel_with_link(&git0, &input2, &mut link).unwrap();
+        assert!(
+            matches!(dec, Decision::Pending { .. }),
+            "cancel 丢回答应返回 Pending：{dec:?}"
+        );
+    }
+    assert_eq!(
+        sim.w.ok(&sim.w.server, &["queue", "ls", "--all"])["entries"][1]["state"],
+        "canceled",
+        "服务器应已收到并取消"
+    );
+    sim.pass(0, Faults::none(), None).unwrap();
+    assert_eq!(
+        sim.w.local_entries(&m0).last().unwrap()["state"],
+        "canceled"
+    );
+    sim.w.server_queue_run();
+    assert!(sim.w.server_landings().is_empty());
+}

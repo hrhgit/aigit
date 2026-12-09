@@ -5,7 +5,9 @@
 
 mod settle;
 
-pub use settle::check_requests;
+pub use settle::{
+    CancelServerOutcome, cancel_request_on_server, check_requests, late_cancel_reason,
+};
 
 use super::{report_error, send_change};
 use crate::Result;

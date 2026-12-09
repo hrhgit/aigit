@@ -413,6 +413,7 @@ fn has_in_flight_request(m: &Machine, change: &str, local_shown: &Value) -> Resu
         "new",
         "sending",
         "sent",
+        "cancel_pending",
         "settling",
         "noop",
         "canceling",
