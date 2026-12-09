@@ -8,14 +8,15 @@
 
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
-    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, Tool, TurnEnd, TurnOutcome, WakeCall,
+    HookEvent, Host, Moment, Reply, Subagent, SubagentMoment, ToolHoldSpec, TurnEnd, TurnOutcome,
+    WakeCall,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod tools;
 mod wake;
-use tools::{BEFORE_TOOL_NEEDLES, needs_foreground_hold, parse_tool};
+use tools::{HOLD_SPEC, parse_tool};
 
 pub struct Dsh;
 
@@ -37,12 +38,8 @@ impl Host for Dsh {
         Ok(Some(ev))
     }
 
-    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
-        BEFORE_TOOL_NEEDLES
-    }
-
-    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
-        needs_foreground_hold(tool)
+    fn before_tool_spec(&self) -> ToolHoldSpec {
+        HOLD_SPEC
     }
 
     fn context_at(&self) -> &'static [Moment] {

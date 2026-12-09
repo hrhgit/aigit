@@ -2,7 +2,6 @@
 //! (`wait_for_landing`), waiting for external `tell` premises to be confirmed
 //! (`wait_confirmed`), and freshness / race checks after re-acquiring the lock.
 
-use super::hold::HoldPlan;
 use super::hook::Call;
 use super::outcome;
 use super::premise::Wait;
@@ -54,13 +53,12 @@ pub(super) fn report_raced_land_env(
     true
 }
 
-/// Release the directory lock while applying `pre_wait` holds and waiting on
-/// landing `entry`; process the result and return `None` if a newer hook or
-/// session superseded this turn.
+/// Release the directory lock while waiting on landing `entry`; process the
+/// result using `from_turn_end = fresh` so a stale `Stop` never swallows
+/// `LAND_ENV` away from a newer session (S-12), and return `None` if superseded.
 pub(super) fn wait_for_landing(
     call: &Call,
     mut locked: Locked,
-    pre_wait: HoldPlan,
     entry: i64,
     snap_session: &Option<String>,
     snap_seq: u64,
@@ -69,7 +67,6 @@ pub(super) fn wait_for_landing(
     let land_env_before = locked.state.alarm_text("land_env").map(str::to_string);
     let mut waited = None;
     locked = match locked.pause(&call.place.data(), || {
-        pre_wait.apply(&call.place);
         waited = timing::wait(&call.aigit, entry, limit);
     }) {
         Ok(relocked) => relocked,
@@ -78,21 +75,22 @@ pub(super) fn wait_for_landing(
             return None;
         }
     };
+    let fresh = turn_is_fresh(&locked.state, snap_session, snap_seq);
     let printed_env_fault =
-        timing::results_with_mode(&mut locked.state, &call.aigit, None, true, waited.as_ref());
+        timing::results_with_mode(&mut locked.state, &call.aigit, None, fresh, waited.as_ref());
     main_after_landing(call, &mut locked.state);
-    report_raced_land_env(
-        &mut locked.state,
-        land_env_before.as_deref(),
-        printed_env_fault,
-    );
-    if !turn_is_fresh(&locked.state, snap_session, snap_seq) {
-        if let Err(e) = locked.save(false) {
-            eprintln!("aigit-agent: {e}");
-        }
-        return None;
+    if fresh {
+        report_raced_land_env(
+            &mut locked.state,
+            land_env_before.as_deref(),
+            printed_env_fault,
+        );
+        return Some(locked);
     }
-    Some(locked)
+    if let Err(e) = locked.save(false) {
+        eprintln!("aigit-agent: {e}");
+    }
+    None
 }
 
 /// The landing this turn end waited for may have moved main: words told

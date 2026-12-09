@@ -112,7 +112,7 @@ fn an_older_format_state_file_is_recovered_cleanly() {
     .unwrap();
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 2; }\n");
     let st = scene.state("a");
-    assert_eq!(st["format"], 5, "{st}");
+    assert_eq!(st["format"], 6, "{st}");
     assert_eq!(st["recovered"], true, "{st}");
     let answer = scene.stop("a", "s1", Some(0), false);
     assert!(answer.is_null(), "{answer}");

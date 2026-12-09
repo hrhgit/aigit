@@ -20,7 +20,7 @@ use super::outcome;
 use super::run::now;
 use super::word::{CORE, Word};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use super::store::{
     DirMeta, Locked, STALE_TMP_AGE, all, all_for_status, all_meta, home, key, lock, lock_light,
@@ -28,7 +28,7 @@ pub use super::store::{
 };
 
 /// The format of the files. A file of another format is read as lost.
-pub const FORMAT: u32 = 5;
+pub const FORMAT: u32 = 6;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -48,38 +48,105 @@ pub struct DirState {
     pub inbox: Inbox,
 }
 
-/// Active background command or subagent lease for a work directory.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Background {
-    /// Since when the current background lease started (seconds since epoch).
+/// Whether the main session is currently busy or idle after a turn end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum IdleState {
+    #[default]
+    Busy,
+    Idle {
+        since: u64,
+        confirmed: bool,
+    },
+}
+
+impl IdleState {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, IdleState::Busy)
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self, IdleState::Idle { .. })
+    }
+
+    pub fn since(&self) -> Option<u64> {
+        match *self {
+            IdleState::Busy => None,
+            IdleState::Idle { since, .. } => Some(since),
+        }
+    }
+
+    pub fn is_unconfirmed(&self) -> bool {
+        matches!(
+            self,
+            IdleState::Idle {
+                confirmed: false,
+                ..
+            }
+        )
+    }
+}
+
+/// Kind of directory hold tracked in [`Session::holds`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HoldKind {
+    /// Short-lived foreground shell or multi-file edit tool hold (`BeforeTool`..`AfterTool`).
+    ForegroundTool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_id: Option<String>,
+        /// True when an unclosed foreground hold at `BeforeModel` upgrades into
+        /// a tracked background lease (e.g. agy async `run_command`, S-08).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        may_promote_async: bool,
+        /// Optional host task id (e.g. agy `<conv>/task-<stepIdx>`) carried across
+        /// async promotion so `manage_task` can retire it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+    },
+    /// Background task or subagent lease for one agent.
+    Background {
+        /// True when acquired speculatively at `BeforeTool` before confirmation.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        provisional: bool,
+        /// True when an untracked background source is active (e.g. Claude/Codex/dsh
+        /// `AfterTool(background: true)` or `TurnEnd(background: true)` with no tracked
+        /// `tool_ids`), so draining `tool_ids` alone does not release the lease.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        untracked: bool,
+        /// In-flight tool call ids tracked under this background lease.
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        tool_ids: BTreeSet<String>,
+        /// Host task id (e.g. `<conv>/task-<stepIdx>`) -> tool call id.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        task_ids: BTreeMap<String, String>,
+    },
+}
+
+/// Active directory hold owned by one agent (`""` = main, non-empty = subagent).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hold {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub agent: String,
+    pub key: String,
+    pub kind: HoldKind,
     pub since: u64,
-    /// Unix second when the kernel `aigit hold` lease expires (`0` on legacy files).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub until: u64,
-    /// True when acquired speculatively at `BeforeTool` before `AfterTool` or
-    /// `TurnEnd(background: true)` confirmed that background work launched.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub provisional: bool,
-    /// Tool call id from `BeforeTool` when supplied by the host.
+    /// Kernel `aigit hold` expiry (Unix seconds). `None` when `backgroundHold == 0`
+    /// skipped spawning kernel `aigit hold`, or after a short kernel TTL expired
+    /// while local background state remains active (S-07).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_id: Option<String>,
+    pub kernel_until: Option<u64>,
+    /// Local state expiry (Unix seconds): equals `kernel_until` for foreground tools;
+    /// decoupled from short `backgroundHold` TTL for background leases (S-07).
+    pub active_until: u64,
+    /// Target worktree root when holding another directory for a cross-dir visitor
+    /// write (S-04); `None` means this directory itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_dir: Option<String>,
 }
 
 fn is_zero(n: &u64) -> bool {
     *n == 0
-}
-
-/// Active foreground tool hold (`aigit hold --key aigit-agent-tool-...`)
-/// acquired at `BeforeTool` and released at `AfterTool` (or recovered on
-/// agent/turn/session boundaries and kernel TTL).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ToolHold {
-    pub key: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub agent: String,
-    pub until: u64,
 }
 
 /// One-shot core note that the host could not carry at the moment it was
@@ -116,40 +183,30 @@ pub struct Session {
     pub hook_seq: u64,
     /// When a hook last ran here.
     pub last_hook: u64,
-    /// When the main agent became idle after a turn end with nothing left to
-    /// continue; cleared on any subsequent hook or session end.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub idle: Option<u64>,
-    /// The turn end behind `idle` was not known to be settled (`settled()` was
-    /// `None`), so only a host whose wake checks idleness may ring on it.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub idle_unsure: bool,
+    /// Whether the main agent is busy or idle after a turn end.
+    #[serde(default, skip_serializing_if = "IdleState::is_busy")]
+    pub idle: IdleState,
     /// Result of the most recent attempt to wake an idle session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub woken: Option<Woken>,
     /// Where to reach the session to wake it (`Host::wake_address`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub wake_to: Option<String>,
-    /// Active background work lease: while set, `hold.rs` keeps main from merging in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub background: Option<Background>,
-    /// Active foreground shell/multi-file tool holds (`aigit hold`).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tool_holds: Vec<ToolHold>,
+    /// Active foreground tool and per-agent background holds (`aigit hold`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holds: Vec<Hold>,
     /// The reminder to commit was given in this session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reminded: Option<String>,
     /// Size of the record of what was read (`readlog.rs`) after last rewrite.
     pub read_log: u64,
     /// Who last changed each file in this session: `""` main agent, else subagent.
-    /// Persisted compactly in `<key>.seen.json` (`seen_store.rs`); still
-    /// deserialized here to migrate legacy files.
-    #[serde(skip_serializing)]
+    /// Persisted compactly in `<key>.seen.json` (`seen_store.rs`).
+    #[serde(skip)]
     pub writers: BTreeMap<String, String>,
     /// Files each agent read or wrote, mapped to `HEAD` at that moment
-    /// (`agent -> (path -> head)`). Persisted compactly in `<key>.seen.json`
-    /// (`seen_store.rs`); still deserialized here to migrate legacy files.
-    #[serde(skip_serializing)]
+    /// (`agent -> (path -> head)`). Persisted compactly in `<key>.seen.json`.
+    #[serde(skip)]
     pub seen: BTreeMap<String, BTreeMap<String, String>>,
     /// Per-agent LRU access order for `seen` (oldest first), persisted in `<key>.seen.json`.
     #[serde(skip)]
@@ -179,12 +236,10 @@ impl Session {
         self.id = Some(id);
         self.session_gen = self.session_gen.wrapping_add(1);
         self.ended = None;
-        self.idle = None;
-        self.idle_unsure = false;
+        self.idle = IdleState::Busy;
         self.woken = None;
         self.wake_to = None;
-        self.background = None;
-        self.tool_holds.clear();
+        self.holds.clear();
         self.reminded = None;
         self.read_log = 0;
         self.writers.clear();
@@ -201,10 +256,8 @@ impl Session {
     pub fn clear_on_end(&mut self, at: u64) {
         self.session_gen = self.session_gen.wrapping_add(1);
         self.ended = Some(at);
-        self.idle = None;
-        self.idle_unsure = false;
-        self.background = None;
-        self.tool_holds.clear();
+        self.idle = IdleState::Busy;
+        self.holds.clear();
         self.writers.clear();
         self.seen.clear();
         self.seen_order.clear();
@@ -213,45 +266,6 @@ impl Session {
         self.agents.clear();
         self.last_files.clear();
         self.deferred_notes.clear();
-    }
-
-    /// Record or refresh a speculative `BeforeTool` background lease without
-    /// downgrading an already confirmed background lease.
-    pub fn mark_background_provisional(&mut self, at: u64, until: u64, tool_id: Option<String>) {
-        match &mut self.background {
-            Some(bg) if !bg.provisional => {
-                bg.since = at;
-                bg.until = until;
-            }
-            _ => {
-                self.background = Some(Background {
-                    since: at,
-                    until,
-                    provisional: true,
-                    tool_id,
-                });
-            }
-        }
-    }
-
-    /// Record or refresh a confirmed background lease (`AfterTool` or `TurnEnd`).
-    pub fn mark_background_confirmed(&mut self, at: u64, until: u64) {
-        self.background = Some(Background {
-            since: at,
-            until,
-            provisional: false,
-            tool_id: None,
-        });
-    }
-
-    /// Clear a speculative `BeforeTool` lease if no confirming hook arrived;
-    /// returns the removed lease so callers can release its kernel hold.
-    pub fn take_provisional_background(&mut self) -> Option<Background> {
-        if self.background.as_ref().is_some_and(|b| b.provisional) {
-            self.background.take()
-        } else {
-            None
-        }
     }
 }
 

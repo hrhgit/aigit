@@ -8,12 +8,6 @@
 //! a crash or torn delete never attaches an older session's `seen`/`writers`
 //! to a newer session (S-18, S-19). Non-`NotFound` IO errors propagate instead
 //! of silently returning empty state (S-20).
-//!
-//! 兼容过渡：旧版 `<key>.json` 若内联带了 `session.seen` 或 `session.writers`，
-//! 读状态时仍从 `DirState::session` 接过来并在下次保存时迁到侧车文件；旧版侧车
-//! 文件里的 `writers_order` 也继续只读迁入。
-//! 删除条件：升到 FORMAT = 6 后把 `Session::seen` 与 `Session::writers` 改成
-//! `#[serde(skip)]` 并删掉这里的迁移分支。
 
 use super::state::Session;
 use aigit_plugin_kit::{fsutil, platform};
@@ -49,9 +43,6 @@ struct SeenFile {
     /// Ordered `(path, agent_index)` pairs in LRU write order (oldest first).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     writers: Vec<(String, u32)>,
-    /// Legacy write recency order from pre-sidecar-writers files (read-only).
-    #[serde(skip_serializing)]
-    writers_order: Vec<String>,
 }
 
 /// Sidecar path beside `<key>.json`: `<key>.seen.json`.
@@ -77,8 +68,8 @@ pub fn load(state_path: &Path, session: &mut Session) -> Result<bool, String> {
     let bytes = match fs::read(&path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            // 兼容过渡：旧版 `<key>.json` 内联的 `seen`/`writers` 迁入侧车。
-            migrate_inline(session);
+            clear_seen(session);
+            session.seen_dirty = false;
             return Ok(false);
         }
         Err(e) => return Err(format!("没能读 {}：{e}", path.display())),
@@ -121,63 +112,17 @@ fn apply_sidecar(file: SeenFile, session: &mut Session) {
             session.seen_order.insert(agent, order);
         }
     }
-    if !file.writers.is_empty() {
-        session.writers.clear();
-        session.writers_order.clear();
-        for (rel, idx) in file.writers {
-            let Some(agent) = file.agents.get(idx as usize) else {
-                continue;
-            };
-            if session.writers.insert(rel.clone(), agent.clone()).is_none() {
-                session.writers_order.push(rel);
-            }
-        }
-        session.seen_dirty = false;
-    } else if !session.writers.is_empty() {
-        // 兼容过渡：旧版 `<key>.json` 仍内联 `writers`，而侧车只存了 `seen`/`writers_order`。
-        session.writers_order = if !file.writers_order.is_empty() {
-            file.writers_order
-        } else {
-            session.writers.keys().cloned().collect()
+    session.writers.clear();
+    session.writers_order.clear();
+    for (rel, idx) in file.writers {
+        let Some(agent) = file.agents.get(idx as usize) else {
+            continue;
         };
-        session.seen_dirty = true;
-    } else {
-        session.writers.clear();
-        session.writers_order.clear();
-        session.seen_dirty = false;
-    }
-}
-
-/// For `lock_light` callers: skip reading `<key>.seen.json` on migrated files
-/// (0 syscalls), but if a legacy `<key>.json` still carries inline `seen` or
-/// `writers`, load + mark dirty once so saving `<key>.json` migrates cleanly.
-pub fn check_legacy_inline(state_path: &Path, session: &mut Session) -> Result<bool, String> {
-    if !session.seen.is_empty() || !session.writers.is_empty() {
-        load(state_path, session)
-    } else {
-        session.seen_dirty = false;
-        Ok(false)
-    }
-}
-
-fn migrate_inline(session: &mut Session) {
-    let mut dirty = false;
-    if !session.seen.is_empty() {
-        session.seen_order.clear();
-        for (agent, map) in &session.seen {
-            if !map.is_empty() {
-                session
-                    .seen_order
-                    .insert(agent.clone(), map.keys().cloned().collect());
-            }
+        if session.writers.insert(rel.clone(), agent.clone()).is_none() {
+            session.writers_order.push(rel);
         }
-        dirty = true;
     }
-    if !session.writers.is_empty() {
-        session.writers_order = session.writers.keys().cloned().collect();
-        dirty = true;
-    }
-    session.seen_dirty = dirty;
+    session.seen_dirty = false;
 }
 
 /// Persist `<key>.seen.json` atomically when `session.seen_dirty` is set

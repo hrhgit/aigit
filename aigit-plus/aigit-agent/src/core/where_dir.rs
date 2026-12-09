@@ -35,7 +35,7 @@ pub enum Target {
 /// are never confused with the main checkout (S-05, M-24).
 pub fn resolve_target(event: &HookEvent, cwd: Option<PathBuf>) -> Option<Target> {
     let cwd_place = cwd.as_deref().and_then(Place::locate);
-    let writes = (event.moment == Moment::AfterTool)
+    let writes = matches!(event.moment, Moment::BeforeTool | Moment::AfterTool)
         .then(|| event.tool.as_ref().and_then(|t| t.writes.as_deref()))
         .flatten()
         .unwrap_or(&[]);

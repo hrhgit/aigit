@@ -7,7 +7,8 @@
 
 use super::seen_store;
 use super::state::{
-    DirState, FORMAT, Inbox, LandingTrack, MainConflict, RepoTrack, Request, Session, Woken,
+    DirState, FORMAT, IdleState, Inbox, LandingTrack, MainConflict, RepoTrack, Request, Session,
+    Woken,
 };
 use aigit_plugin_kit::fsutil;
 use serde::Deserialize;
@@ -173,16 +174,11 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
             (s, true)
         }
     };
-    if !seen_loaded {
-        if load_seen {
-            if seen_store::load(&path, &mut state.session)? {
-                state.recovered = true;
-            }
-            seen_loaded = true;
-        } else if seen_store::check_legacy_inline(&path, &mut state.session)? {
+    if !seen_loaded && load_seen {
+        if seen_store::load(&path, &mut state.session)? {
             state.recovered = true;
-            seen_loaded = true;
         }
+        seen_loaded = true;
     }
     Ok(Locked {
         _lock: lock,
@@ -320,7 +316,7 @@ struct StatusSession {
     id: Option<String>,
     ended: Option<u64>,
     last_hook: u64,
-    idle: Option<u64>,
+    idle: IdleState,
     woken: Option<Woken>,
 }
 

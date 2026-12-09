@@ -3,7 +3,8 @@
 use super::config::Config;
 use super::conflict;
 use super::deliver::{self, refresh};
-use super::hold::{self, HoldPlan};
+use super::hold;
+use super::hook_before::{before_tool_hold, release_visitor_origin_hold, visitor_after_tool};
 use super::hook_land::maybe_land_after_tool;
 use super::look::Look;
 use super::outcome::{LAND_ENV, LAND_FAILED};
@@ -12,7 +13,7 @@ use super::premise::Wait;
 use super::readlog;
 use super::record;
 use super::run::{Aigit, now};
-use super::state::{self, DirState};
+use super::state::{self, DirState, IdleState, Locked};
 use super::turn;
 use super::where_dir::{Target, main_checkout_warning, resolve_target};
 use super::word::{CORE, agent_of};
@@ -30,10 +31,6 @@ pub struct Call<'a> {
 }
 
 pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
-    // Nothing is said or refused before a tool runs: what is to be said goes
-    // into its result. Acquire kernel `aigit hold` before background launches
-    // and foreground shell/multi-file tools so catch-up merges stay out while
-    // the tool runs.
     if event.moment == Moment::BeforeTool {
         if let Some(tool) = event.tool.as_ref()
             && (tool.background || host.needs_foreground_hold(tool))
@@ -43,7 +40,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         return Reply::Nothing;
     }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let (place, visitor) = match resolve_target(event, cwd) {
+    let (place, visitor) = match resolve_target(event, cwd.clone()) {
         Some(Target::Local(place)) => (place, false),
         Some(Target::Visitor(place)) => (place, true),
         Some(Target::OutsideMainWrite(warn)) => {
@@ -51,6 +48,9 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
         None => return Reply::Nothing,
     };
+    if visitor {
+        release_visitor_origin_hold(host, event, &cwd, &place);
+    }
     let mut call = Call {
         host,
         event,
@@ -58,7 +58,9 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         place,
     };
     let dir = call.place.root.to_string_lossy().into_owned();
-    let mut locked = match state::lock(&call.place.data(), &dir) {
+    // Use `lock_light` by default and lazily load `<key>.seen.json` only on
+    // paths that read or write `seen`/`writers` (M-24).
+    let mut locked = match state::lock_light(&call.place.data(), &dir) {
         Ok(locked) => locked,
         Err(e) => {
             eprintln!("aigit-agent: {e}");
@@ -66,6 +68,10 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
     };
     if visitor {
+        if let Err(e) = locked.ensure_seen_loaded() {
+            eprintln!("aigit-agent: {e}");
+            return Reply::Nothing;
+        }
         call.aigit
             .set_agent(agent_env(host, event, event.session.as_deref()));
         let reply = visitor_after_tool(&call, &mut locked.state);
@@ -75,9 +81,8 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         return reply;
     }
     let at = now();
-    let mut plan = HoldPlan::default();
-    hold::expire_stale_bg(&mut locked.state, at);
-    seen(&mut locked.state, host, event, &mut plan, at);
+    hold::expire_stale(&mut locked.state, at);
+    let late_after_end = seen(&mut locked, &call.place, host, event, at);
     let session_id = locked
         .state
         .session
@@ -86,65 +91,36 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         .or(event.session.as_deref());
     call.aigit.set_agent(agent_env(host, event, session_id));
     let reply = match event.moment {
-        Moment::SessionStart => session_start(&call, &mut locked.state),
+        Moment::SessionStart => {
+            if let Err(e) = locked.ensure_seen_loaded() {
+                eprintln!("aigit-agent: {e}");
+                return Reply::Nothing;
+            }
+            session_start(&call, &mut locked.state)
+        }
         Moment::SessionEnd | Moment::BeforeTool => Reply::Nothing,
-        Moment::TurnStart | Moment::BeforeModel => due(&call, &mut locked.state, &mut plan, at),
-        Moment::AfterTool => after_tool(&call, &mut locked.state, &mut plan, at),
-        Moment::TurnEnd => return turn::turn_end(&call, locked, plan),
+        Moment::TurnStart | Moment::BeforeModel => {
+            match due(&call, &mut locked, late_after_end, at) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    eprintln!("aigit-agent: {e}");
+                    return Reply::Nothing;
+                }
+            }
+        }
+        Moment::AfterTool => match after_tool(&call, &mut locked, late_after_end, at) {
+            Ok(reply) => reply,
+            Err(e) => {
+                eprintln!("aigit-agent: {e}");
+                return Reply::Nothing;
+            }
+        },
+        Moment::TurnEnd => return turn::turn_end(&call, locked, late_after_end, at),
     };
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
-    drop(locked);
-    plan.apply(&call.place);
     reply
-}
-
-/// Pre-acquire kernel `aigit hold` before a declared background tool or
-/// foreground shell/multi-file tool starts executing, preventing background
-/// catch-up merges from disrupting the running command or patch.
-fn before_tool_hold(host: &dyn Host, event: &HookEvent, tool: &Tool) {
-    let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let Some(place) = cwd.and_then(|c| Place::locate(&c)) else {
-        return;
-    };
-    let config = Config::load_for(&place);
-    if !tool.background && config.foreground_hold == 0 {
-        return;
-    }
-    let dir = place.root.to_string_lossy().into_owned();
-    let Ok(mut locked) = state::lock(&place.data(), &dir) else {
-        return;
-    };
-    let at = now();
-    let mut plan = HoldPlan::default();
-    hold::expire_stale_bg(&mut locked.state, at);
-    seen(&mut locked.state, host, event, &mut plan, at);
-    if tool.background {
-        hold::acquire_bg(
-            &mut locked.state,
-            &mut plan,
-            at,
-            config.background_hold,
-            true,
-            tool.id.clone(),
-        );
-    } else {
-        let agent = agent_of(event);
-        hold::acquire_tool(
-            &mut locked.state,
-            &mut plan,
-            &agent,
-            tool.id.as_deref(),
-            at,
-            config.foreground_hold,
-        );
-    }
-    if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
-    }
-    drop(locked);
-    plan.apply(&place);
 }
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions.
@@ -168,37 +144,21 @@ fn agent_env(host: &dyn Host, event: &HookEvent, session: Option<&str>) -> Optio
     Some(format!("{vendor}/{session}"))
 }
 
-/// Cross-directory visitor write (S-01): record the written file(s) as a
-/// version in the target worktree and report active words directly hung on
-/// those files, without modifying target session state, `readlog`, or `hold`.
-fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
-    let Some(tool) = call.event.tool.as_ref() else {
-        return Reply::Nothing;
-    };
-    let step = record::after_tool(state, &call.place, &call.aigit, tool);
-    if let Some(look) = &step.look {
-        refresh(state, &call.place, &call.aigit, look);
-        conflict::peers(state, &call.aigit, look, &step.files);
-        record::observe(state, look, record::head_of(&call.place, look));
-    }
-    let wait_cache = std::cell::OnceCell::new();
-    let mut reply = deliver::say_visitor(state, call.host, call.event, &step.files, || {
-        *wait_cache.get_or_init(|| Config::load_for(&call.place).wait)
-    });
-    if let Some(warn) = main_checkout_warning(call, tool) {
-        reply = deliver::attach_note_only(call.host, call.event, reply, warn);
-    }
-    reply
-}
-
-/// Note which session works here, whether it has ended, and who is above
-/// a subagent. Only the main agent's session counts as the session.
-fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent, plan: &mut HoldPlan, at: u64) {
+/// Note which session works here, whether it has ended, and who is above a
+/// subagent. Returns `true` when this hook is a late same-session event after
+/// `SessionEnd` so callers never acquire new holds or resurrect `ended` (S-02).
+pub(super) fn seen(
+    locked: &mut Locked,
+    place: &Place,
+    host: &dyn Host,
+    event: &HookEvent,
+    at: u64,
+) -> bool {
+    let state = &mut locked.state;
     state.session.hook_seq = state.session.hook_seq.saturating_add(1);
     state.session.last_hook = at;
     state.session.host = Some(event.host.clone());
-    state.session.idle = None;
-    state.session.idle_unsure = false;
+    state.session.idle = IdleState::Busy;
     state.learn(event);
     if let Some(sub) = &event.subagent
         && let Some(id) = &sub.id
@@ -216,37 +176,53 @@ fn seen(state: &mut DirState, host: &dyn Host, event: &HookEvent, plan: &mut Hol
             state.session.ended = None;
             state.clear_alarm("session_ended");
         }
-        return;
+        return state.session.id.is_some() && state.session.ended.is_some();
     }
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session.id {
-            hold::drain_all_holds(state, plan, at);
+            hold::drain_all(state, place, at);
             state.close_session();
         }
-        return;
+        return false;
     }
     if let Some(new_id) = &event.session
         && state.session.id.as_deref() != Some(new_id.as_str())
     {
-        hold::drain_all_holds(state, plan, at);
-        state.switch_session(new_id.clone());
+        // A mid-session main-agent hook arriving before any `SessionStart` (e.g.
+        // a shared-dir subagent hook arrived first) attaches `session.id` without
+        // ending live subagents; an explicit `SessionStart`, post-`SessionEnd`
+        // restart, or genuine session change runs full `switch_session` (S-19).
+        let is_attach = state.session.id.is_none()
+            && state.session.ended.is_none()
+            && event.moment != Moment::SessionStart;
+        if is_attach {
+            let _ = locked.ensure_seen_loaded();
+            locked.state.session.id = Some(new_id.clone());
+            if !locked.state.session.seen.is_empty() || !locked.state.session.writers.is_empty() {
+                locked.state.session.seen_dirty = true;
+            }
+        } else {
+            hold::drain_all(state, place, at);
+            state.switch_session(new_id.clone());
+        }
     }
-    // M-15: a racing late TurnEnd / tool hook for an already-ended same session
-    // must not resurrect `session.ended` or clear the `session_ended` alarm.
-    // Only a fresh SessionStart / TurnStart / BeforeModel reopens the session.
+    let state = &mut locked.state;
+    // M-15 / S-02: a racing late TurnEnd / tool hook for an already-ended same
+    // session must not resurrect `session.ended` or acquire new holds.
     if state.session.ended.is_some()
         && matches!(
             event.moment,
             Moment::BeforeTool | Moment::AfterTool | Moment::TurnEnd
         )
     {
-        return;
+        return true;
     }
     if let Some(to) = host.wake_address(event) {
         state.session.wake_to = Some(to);
     }
     state.session.ended = None;
     state.clear_alarm("session_ended");
+    false
 }
 
 /// How the directory is now, and what is to be said brought up to date.
@@ -280,35 +256,47 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
     reply
 }
 
-/// Start of a turn, or before a model call: nothing new is said; only words
-/// left due at a moment the host could not carry them. The start of a turn
-/// also looks at the directory (a commit made between turns is not the
-/// agent's). Both `TurnStart` and `BeforeModel` advance the agent's
-/// `model_step` so parallel multi-file edits inside one model step never split
-/// prematurely via Signal 4 (S-08).
-fn due(call: &Call, state: &mut DirState, plan: &mut HoldPlan, at: u64) -> Reply {
+/// Start of a turn, or before a model call: promote/drain holds per host policy,
+/// advance `model_step`, and deliver due words without reading `.seen.json` on
+/// ordinary `BeforeModel` calls (M-24, S-08).
+fn due(call: &Call, locked: &mut Locked, late_after_end: bool, at: u64) -> Result<Reply, String> {
     let agent = agent_of(call.event);
-    hold::drain_agent_tool_holds(state, plan, &agent, at);
-    if call.event.subagent.is_none() {
-        hold::release_provisional_bg(state, plan, at);
+    let config = std::cell::OnceCell::new();
+    let get_config = || config.get_or_init(|| Config::load_for(&call.place));
+    if call.event.moment == Moment::TurnStart {
+        hold::on_turn_start(&mut locked.state, &call.place, &agent, at);
+    } else if !late_after_end {
+        hold::on_before_model(
+            &mut locked.state,
+            &call.place,
+            &agent,
+            call.host.async_tool_policy(),
+            at,
+            || get_config().background_hold,
+        );
+    } else {
+        hold::drain_agent_all(&mut locked.state, &call.place, &agent, at);
     }
     if matches!(call.event.moment, Moment::TurnStart | Moment::BeforeModel) {
-        state
+        locked
+            .state
             .landing
             .bump_step(&agent, call.event.moment == Moment::BeforeModel);
     }
-    if call.event.moment == Moment::TurnStart {
-        look_now(call, state);
-    } else if call.event.moment == Moment::BeforeModel && has_due_landing_failure(state) {
-        // Re-check against the center before emitting a deferred landing
-        // failure (e.g. agy `PreInvocation`) so an already-landed newer
-        // version clears the stale rejection first (#112).
-        look_now(call, state);
+    if call.event.moment == Moment::TurnStart
+        || (call.event.moment == Moment::BeforeModel && has_due_landing_failure(&locked.state))
+    {
+        locked.ensure_seen_loaded()?;
+        look_now(call, &mut locked.state);
     }
-    let wait_cache = std::cell::OnceCell::new();
-    deliver::say(state, call.host, call.event, &agent, &[], || {
-        *wait_cache.get_or_init(|| Config::load_for(&call.place).wait)
-    })
+    Ok(deliver::say(
+        &mut locked.state,
+        call.host,
+        call.event,
+        &agent,
+        &[],
+        || get_config().wait,
+    ))
 }
 
 fn has_due_landing_failure(state: &DirState) -> bool {
@@ -328,36 +316,86 @@ pub fn confirm_wait(call: &Call, state: &DirState) -> Wait {
     }
 }
 
-/// After a tool: record the version, look for a landing moment, say the
-/// words hung on the files it changed.
-fn after_tool(call: &Call, state: &mut DirState, plan: &mut HoldPlan, at: u64) -> Reply {
+/// Whether `refresh` on `look` could read `session.seen` or `session.writers`.
+fn needs_seen_for_refresh(state: &DirState, look: &Look) -> bool {
+    let caught_up_pending = match (&look.caught_up_from, &look.base) {
+        (Some(from), Some(base)) => {
+            let start = match &state.repo.caught_told {
+                Some((told_from, told_to)) if told_from == from => told_to.as_str(),
+                _ => from.as_str(),
+            };
+            start != base.as_str()
+        }
+        _ => false,
+    };
+    caught_up_pending
+        || !look.main_conflict.is_empty()
+        || !state.landing.requests.is_empty()
+        || look.queue.is_some()
+        || state.inbox.stirred.is_some()
+}
+
+fn need_seen_for_after_tool<'a>(
+    state: &DirState,
+    reads: &[String],
+    step: &record::Step,
+    config: impl FnOnce() -> &'a Config,
+) -> bool {
+    if !reads.is_empty()
+        || !step.files.is_empty()
+        || state.inbox.stirred.is_some()
+        || step
+            .look
+            .as_ref()
+            .is_some_and(|l| needs_seen_for_refresh(state, l))
+    {
+        return true;
+    }
+    !state.landing.batch.is_empty()
+        && !step.touched
+        && state.landing.idle_steps.saturating_add(1) >= config().idle_steps
+}
+
+/// After a tool: update holds before any landing `enqueue` (M-02), record the
+/// version, lazily load `.seen.json` only when needed (M-24), evaluate signals,
+/// and deliver words.
+fn after_tool(
+    call: &Call,
+    locked: &mut Locked,
+    late_after_end: bool,
+    at: u64,
+) -> Result<Reply, String> {
     let Some(tool) = call.event.tool.as_ref() else {
-        return Reply::Nothing;
+        return Ok(Reply::Nothing);
     };
     let agent = agent_of(call.event);
-    // Read only when a rule needs it: most steps need none, and reading
-    // starts a git.
     let config = std::cell::OnceCell::new();
     let config = || config.get_or_init(|| Config::load_for(&call.place));
-    // Acquire background hold BEFORE releasing any foreground tool hold so
-    // foreground->background auto-promotion never leaves an unheld gap.
-    if tool.background && tool.ok != Some(false) {
-        hold::acquire_bg(state, plan, at, config().background_hold, false, None);
-    } else {
-        hold::release_provisional_bg(state, plan, at);
-    }
-    hold::release_tool(state, plan, tool.id.as_deref(), at);
-    // Only a reading call confirmed to have succeeded counts as having read
-    // the file whole (S-12: e.g. Codex returns `tool.ok == None` on plain-string
-    // read errors).
+    hold::on_after_tool(
+        &mut locked.state,
+        &call.place,
+        call.host,
+        call.event,
+        tool,
+        &agent,
+        late_after_end,
+        at,
+        || config().background_hold,
+    );
+
     let reads: Vec<String> = tool
         .reads
         .iter()
         .filter(|_| tool.ok == Some(true))
         .filter_map(|p| call.place.relative(p))
         .collect();
-    note_looks(call, state, tool);
-    let step = record::after_tool(state, &call.place, &call.aigit, tool);
+    note_looks(call, &mut locked.state, tool);
+    let step = record::after_tool(&locked.state, &call.place, &call.aigit, tool);
+    if need_seen_for_after_tool(&locked.state, &reads, &step, config) {
+        locked.ensure_seen_loaded()?;
+    }
+
+    let state = &mut locked.state;
     state.wrote(&agent, &step.files);
     let head = step
         .look
@@ -384,7 +422,6 @@ fn after_tool(call: &Call, state: &mut DirState, plan: &mut HoldPlan, at: u64) -
     } else if state.repo.head.is_none()
         && let Some(h) = &fast_head
     {
-        // Initialize HEAD with zero subprocesses on the first read-only hook (M-17).
         state.repo.head = Some(h.clone());
     }
     let mut reply = deliver::say_read(
@@ -409,7 +446,7 @@ fn after_tool(call: &Call, state: &mut DirState, plan: &mut HoldPlan, at: u64) -
         &step.files,
     );
     state.set_last_files(&agent, step.files);
-    reply
+    Ok(reply)
 }
 
 /// Fetch `Look` for a read-only tool when events marked the directory or HEAD

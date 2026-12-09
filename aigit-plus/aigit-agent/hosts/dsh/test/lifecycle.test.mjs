@@ -296,3 +296,178 @@ test('tools/pre-execute forwards background, subagent*, and foreground-held tool
     'custom_bg',
   ])
 })
+
+test('M-04(1): same-tick local subagent turn-stopping and parent subagent/end deduplicate', async t => {
+  const { ctx, handlers, close } = createHarness()
+  t.after(close)
+
+  const turnEnds = []
+  wire(ctx, async (hook, payload) => {
+    if (hook === 'turn-end') turnEnds.push(payload.dsh_event)
+    return { action: 'nothing' }
+  })
+
+  const subListeners = new Map()
+  const parentSession = { id: 'parent-m04-tick', header: { cwd: '/tmp' } }
+  const parentAgent = {
+    id: parentSession.id,
+    session: parentSession,
+    ctx: {
+      on(event, fn) {
+        subListeners.set(event, fn)
+        return () => subListeners.delete(event)
+      },
+    },
+  }
+  const childSession = {
+    id: 'child-m04-tick',
+    header: { cwd: '/tmp', origin: 'subagent', parentSession: parentSession.id, delegationDepth: 1 },
+  }
+  const childAgent = { id: childSession.id, session: childSession }
+
+  await handlers.get('agent/created')({ agent: parentAgent, source: 'startup' })
+  subListeners.get('subagent/start')({ runId: 'r-tick', id: childSession.id, local: true })
+
+  // Fire BOTH in the exact same tick (no `await Promise.resolve()` in between).
+  const pStopping = handlers.get('agent/turn-stopping')({ agent: childAgent, turn: 1 })
+  const pSubEnd = subListeners.get('subagent/end')({
+    runId: 'r-tick',
+    id: childSession.id,
+    local: true,
+    stopReason: 'completed',
+  })
+  await Promise.all([pStopping, pSubEnd])
+
+  assert.deepEqual(
+    turnEnds,
+    ['agent/turn-stopping'],
+    `M-04(1): same-tick turn-stopping + subagent/end must emit turn-end only once, got ${JSON.stringify(turnEnds)}`,
+  )
+})
+
+test('M-04(2): tools/post-execute serializes with session/disposed and drops late tool hooks', async t => {
+  const { ctx, handlers, close } = createHarness()
+  t.after(close)
+
+  const order = []
+  const gate = deferred()
+  wire(ctx, async hook => {
+    order.push(`start:${hook}`)
+    if (hook === 'after-tool') await gate.promise
+    order.push(`end:${hook}`)
+    return { action: 'nothing' }
+  })
+
+  const session = { id: 'sess-m04-tools', header: { cwd: '/tmp' } }
+  const agent = { id: session.id, session }
+  const pAfter = handlers.get('tools/post-execute')(
+    { name: 'bash', callId: 'c1', arguments: { command: 'ls' }, agent },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
+    async () => ({ kind: 'accept', additionalContexts: [] }),
+  )
+  await Promise.resolve()
+  const pDisposed = handlers.get('session/disposed')(session)
+  await Promise.resolve()
+  gate.resolve()
+  await Promise.all([pAfter, pDisposed])
+
+  assert.deepEqual(
+    order,
+    ['start:after-tool', 'end:after-tool', 'start:session-end', 'end:session-end'],
+    `M-04(2): after-tool must finish before session-end starts, got ${JSON.stringify(order)}`,
+  )
+
+  // Late tools/pre-execute and tools/post-execute after session/disposed must be ignored.
+  await handlers.get('tools/pre-execute')(
+    { name: 'bash', callId: 'c2', arguments: { command: 'ls' }, agent },
+    async () => ({ kind: 'allow' }),
+  )
+  await handlers.get('tools/post-execute')(
+    { name: 'bash', callId: 'c2', arguments: { command: 'ls' }, agent },
+    { isError: false, value: { kind: 'foreground', exitCode: 0 } },
+    async () => ({ kind: 'accept', additionalContexts: [] }),
+  )
+  assert.equal(order.length, 4, 'M-04(2): late tool hooks after session/disposed must not run')
+})
+
+test('M-04(3): downstream deny in tools/pre-execute skips before-tool hook', async t => {
+  const savedLog = process.env.AIGIT_AGENT_LOG
+  const savedReply = process.env.AIGIT_AGENT_REPLY
+  delete process.env.AIGIT_AGENT_LOG
+  delete process.env.AIGIT_AGENT_REPLY
+  t.after(() => {
+    if (savedLog !== undefined) process.env.AIGIT_AGENT_LOG = savedLog
+    if (savedReply !== undefined) process.env.AIGIT_AGENT_REPLY = savedReply
+  })
+
+  const { ctx, handlers, close } = createHarness()
+  t.after(close)
+  const hooks = []
+  wire(ctx, async (hook, payload) => {
+    hooks.push(`${hook}:${payload.tool_name}`)
+    return { action: 'nothing' }
+  })
+
+  const session = { id: 'sess-m04-deny', header: { cwd: '/tmp' } }
+  const agent = { id: session.id, session }
+  const res = await handlers.get('tools/pre-execute')(
+    { name: 'bash', callId: 'c-deny', arguments: { command: 'rm -rf /' }, agent },
+    async () => ({ kind: 'deny', reason: 'forbidden' }),
+  )
+  assert.equal(res.kind, 'deny')
+  assert.deepEqual(hooks, [], `M-04(3): denied tool must not trigger before-tool: ${JSON.stringify(hooks)}`)
+})
+
+test('M-04(4): subagent/end retains cached standalone child cwd after child agent is removed', async t => {
+  const { ctx, handlers, agents, close } = createHarness()
+  t.after(close)
+
+  const sent = []
+  wire(ctx, async (hook, payload, cwd) => {
+    if (hook === 'turn-end') sent.push({ payload, cwd })
+    return { action: 'nothing' }
+  })
+
+  const subListeners = new Map()
+  const parentSession = { id: 'parent-m04-cwd', header: { cwd: '/work/parent' } }
+  const parentAgent = {
+    id: parentSession.id,
+    session: parentSession,
+    ctx: {
+      on(event, fn) {
+        subListeners.set(event, fn)
+        return () => subListeners.delete(event)
+      },
+    },
+  }
+  const childSession = {
+    id: 'child-m04-cwd',
+    header: { cwd: '/work/child-wt', origin: 'subagent', parentSession: parentSession.id, delegationDepth: 1 },
+  }
+  const childAgent = { id: childSession.id, session: childSession }
+  agents.set(childAgent.id, childAgent)
+
+  await handlers.get('agent/created')({ agent: parentAgent, source: 'startup' })
+  subListeners.get('subagent/start')({ runId: 'r-cwd', id: childSession.id, local: false })
+
+  // Child agent is removed from `agents` registry BEFORE `subagent/end` fires.
+  agents.delete(childAgent.id)
+  await subListeners.get('subagent/end')({
+    runId: 'r-cwd',
+    id: childSession.id,
+    local: false,
+    stopReason: 'completed',
+  })
+
+  assert.equal(sent.length, 1)
+  assert.equal(
+    sent[0].payload.cwd,
+    '/work/child-wt',
+    `M-04(4): subagent/end payload.cwd must keep child worktree, got ${JSON.stringify(sent[0])}`,
+  )
+  assert.equal(
+    sent[0].cwd,
+    '/work/child-wt',
+    `M-04(4): subagent/end spawnCwd must keep child worktree, got ${JSON.stringify(sent[0])}`,
+  )
+})

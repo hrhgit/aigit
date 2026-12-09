@@ -54,7 +54,7 @@ pub fn caught_up(state: &mut DirState, place: &Place, look: &Look) {
     // open change (e.g. finished worktrees on hosts without SessionEnd). Keep
     // `caught_told` untouched so a resumed turn in the same session still sees
     // what changed in files it previously read.
-    if state.session.idle.is_some() && look.change.is_none() {
+    if state.session.idle.is_idle() && look.change.is_none() {
         return;
     }
     let (Some(from), Some(base)) = (look.caught_up_from.clone(), look.base.clone()) else {

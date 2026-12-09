@@ -137,7 +137,7 @@ impl Config {
                     c.wait.check = secs.map_or(c.wait.check, |n| n.min(86400));
                 }
                 "aigit-agent.backgroundhold" => {
-                    c.background_hold = secs.unwrap_or(c.background_hold);
+                    c.background_hold = secs.map_or(c.background_hold, |n| n.min(86400));
                 }
                 "aigit-agent.foregroundhold" => {
                     c.foreground_hold = secs.map_or(c.foreground_hold, |n| n.min(7200));

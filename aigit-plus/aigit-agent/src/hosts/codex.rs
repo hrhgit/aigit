@@ -3,7 +3,9 @@
 mod wake;
 
 use super::{Obj, any_bool, exit_code, listed, object};
-use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, TurnOutcome, WakeCall};
+use crate::contract::{
+    HookEvent, Host, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome, WakeCall,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -41,12 +43,14 @@ impl Host for Codex {
         Some((actor.parent, actor.parent_is_root))
     }
 
-    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
-        BEFORE_TOOL_NEEDLES
+    fn before_tool_spec(&self) -> ToolHoldSpec {
+        HOLD_SPEC
     }
 
-    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
-        listed(SHELL_TOOLS, &tool.name) || matches!(tool.name.as_str(), "apply_patch" | "MultiEdit")
+    /// Codex `hooks.json` omits `PreModelRequest` to avoid per-model subprocesses,
+    /// so denied foreground holds are reclaimed on subsequent tool progress (M-06).
+    fn emits_before_model(&self) -> bool {
+        false
     }
 
     fn context_at(&self) -> &'static [Moment] {
@@ -85,21 +89,22 @@ impl Host for Codex {
     }
 }
 
-/// Byte needles in Codex `PreToolUse` stdin that need parsing: background
-/// flags (`run_in_background`, `background`) and foreground-held shell /
-/// multi-file edit tools. Maintained right beside [`parse_tool`] (M-05).
-const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
-    b"run_in_background",
-    b"\"background\"",
-    b"\"Bash\"",
-    b"\"bash\"",
-    b"\"shell\"",
-    b"\"shell_command\"",
-    b"\"exec_command\"",
-    b"\"local_shell\"",
-    b"\"apply_patch\"",
-    b"\"MultiEdit\"",
-];
+/// Single-source `BeforeTool` hold table maintained right beside [`parse_tool`] (L-12).
+const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
+    foreground_tools: &[
+        "Bash",
+        "bash",
+        "shell",
+        "shell_command",
+        "exec_command",
+        "local_shell",
+        "apply_patch",
+        "MultiEdit",
+    ],
+    background_tools: &[],
+    background_prefixes: &[],
+    background_bool_keys: &["run_in_background", "background"],
+};
 
 fn parse_payload(
     host_name: &str,

@@ -457,8 +457,11 @@ fn pre_tool_use_short_circuits_without_parsing_payload() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        // Short-circuit exits without reading stdin, so `BrokenPipe` is expected.
-        common::write_stdin(&mut child, b"{not valid json", true);
+        // Valid JSON whose fields would fail `host.parse()` (non-string `hook_event_name`
+        // and missing `toolCall` for agy) and whose string literal contains tool needles:
+        // structural fast-scan short-circuits before `serde_json` / `host.parse()` (L-12).
+        let payload = br#"{"hook_event_name":123,"tool_name":"Read","tool_input":{"content":"Bash run_command IsDaemon"}}"#;
+        common::write_stdin(&mut child, payload, true);
         let out = child.wait_with_output().unwrap();
         assert!(out.status.success(), "{host}: {out:?}");
         assert_eq!(String::from_utf8_lossy(&out.stdout), expected_stdout);

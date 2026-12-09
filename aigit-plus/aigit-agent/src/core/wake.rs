@@ -6,7 +6,7 @@ use super::deliver;
 use super::place::Place;
 use super::record;
 use super::run::now;
-use super::state::{self, DirState, Locked, Woken};
+use super::state::{self, DirState, IdleState, Locked, Woken};
 use super::tell::failure;
 use super::word::mains;
 use crate::contract::{Host, WakeCall};
@@ -80,7 +80,7 @@ pub fn may_wake(state: &DirState) -> bool {
 }
 
 fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> {
-    if state.session.idle.is_none() || state.session.ended.is_some() {
+    if !state.session.idle.is_idle() || state.session.ended.is_some() {
         return None;
     }
     let session = state
@@ -90,7 +90,7 @@ fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> 
         .filter(|s| !s.is_empty())?
         .to_owned();
     let host = state.session.host.as_deref().and_then(hosts::by_name)?;
-    if !host.can_wake() || (state.session.idle_unsure && !host.wake_checks_idle()) {
+    if !host.can_wake() || (state.session.idle.is_unconfirmed() && !host.wake_checks_idle()) {
         return None;
     }
     let dir = PathBuf::from(&state.dir);
@@ -241,7 +241,7 @@ fn is_refresh_fresh(state: &DirState, snap: &RefreshSnap) -> bool {
         && state.inbox.stir_seq == snap.stir_seq
         && state.session.hook_seq == snap.hook_seq
         && state.session.id.as_deref() == Some(snap.session.as_str())
-        && state.session.idle.is_some()
+        && state.session.idle.is_idle()
 }
 
 fn apply_refresh(
@@ -282,8 +282,7 @@ fn record_wake_outcome(
         Ok(()) => {
             deliver::finish_picked(state, picked, at);
             if state.session.hook_seq == hook_seq_before {
-                state.session.idle = None;
-                state.session.idle_unsure = false;
+                state.session.idle = IdleState::Busy;
             }
             state.session.woken = Some(Woken {
                 at,
@@ -313,7 +312,10 @@ mod tests {
     fn refresh_freshness_rejects_any_concurrent_state_change() {
         let mut st = DirState::fresh("/tmp");
         st.session.id = Some("s1".into());
-        st.session.idle = Some(100);
+        st.session.idle = IdleState::Idle {
+            since: 100,
+            confirmed: true,
+        };
         st.session.hook_seq = 50;
         st.inbox.stirred = Some(100);
         st.inbox.stir_seq = 5;
@@ -339,7 +341,7 @@ mod tests {
         assert!(!is_refresh_fresh(&s, &snap));
 
         let mut s = st.clone();
-        s.session.idle = None;
+        s.session.idle = IdleState::Busy;
         assert!(!is_refresh_fresh(&s, &snap));
 
         let mut s = st.clone();
@@ -351,14 +353,17 @@ mod tests {
     fn record_wake_outcome_ignores_stale_session_and_same_second_aba() {
         let mut st = DirState::fresh("/tmp");
         st.session.id = Some("s2".into());
-        st.session.idle = Some(200);
+        st.session.idle = IdleState::Idle {
+            since: 200,
+            confirmed: true,
+        };
         st.session.hook_seq = 10;
         st.put(Word::new(TELL, "k", true, vec![], "do it".into()), false);
         let picked = deliver::snapshot_picked(&st, &[0]);
 
         record_wake_outcome(&mut st, "s1", 10, &picked, 205, Ok(()));
         assert!(st.session.woken.is_none());
-        assert_eq!(st.session.idle, Some(200));
+        assert_eq!(st.session.idle.since(), Some(200));
         assert!(!st.word(TELL, "k").unwrap().done());
 
         // Same-second ABA (M-11): another turn started and became idle at the
@@ -369,7 +374,7 @@ mod tests {
         record_wake_outcome(&mut aba, "s2", 10, &picked, 200, Ok(()));
         assert_eq!(aba.session.woken.as_ref().map(|w| w.ok), Some(true));
         assert_eq!(
-            aba.session.idle,
+            aba.session.idle.since(),
             Some(200),
             "same-second ABA must keep idle"
         );
@@ -378,7 +383,7 @@ mod tests {
         // Matching session and unchanged hook_seq clears idle cleanly.
         record_wake_outcome(&mut st, "s2", 10, &picked, 205, Ok(()));
         assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(true));
-        assert_eq!(st.session.idle, None);
+        assert_eq!(st.session.idle, IdleState::Busy);
         assert!(st.word(TELL, "k").unwrap().done());
     }
 }

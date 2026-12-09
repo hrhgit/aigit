@@ -392,7 +392,9 @@ fn on_event_matches_symlinked_workdir_path_against_aigit_dirs() {
         .flatten()
         .map(|e| e.path())
         .find(|p| {
-            p.extension().is_some_and(|x| x == "json")
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            name.ends_with(".json")
+                && !name.ends_with(".seen.json")
                 && fs::read_to_string(p)
                     .ok()
                     .is_some_and(|s| s.contains("sb-link"))

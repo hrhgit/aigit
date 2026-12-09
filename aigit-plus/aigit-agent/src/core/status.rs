@@ -151,7 +151,7 @@ fn held<'a>(s: &DirState, config: &impl Fn() -> &'a Config) -> Vec<Value> {
         && (s.session.ended.is_some()
             || !Path::new(&s.dir).is_dir()
             || (no_active_work
-                && (s.session.idle.is_some()
+                && (s.session.idle.is_idle()
                     || t.saturating_sub(s.session.last_hook) >= config().alarm_after)));
     let wait = if s.inbox.words.iter().any(|w| s.awaits(w)) {
         config().wait
@@ -228,7 +228,7 @@ fn alarms<'a>(s: &DirState, held: &[Value], config: &impl Fn() -> &'a Config) ->
     // and still holds unlanded changes past `alarmAfter` surfaces an observable
     // `unlanded` alarm so humans notice stranded edits in `aigit status`.
     if s.session.ended.is_none()
-        && let Some(idle) = s.session.idle
+        && let Some(idle) = s.session.idle.since()
         && s.has_unlanded_work()
         && s.landing.requests.is_empty()
         && s.repo.main_conflict.is_none()
@@ -282,7 +282,7 @@ fn dir_json<'a>(
         "session": s.session.id,
         "session_ended": s.session.ended,
         "last_hook": s.session.last_hook,
-        "idle": s.session.idle,
+        "idle": s.session.idle.since(),
         "woken": woken,
         "held": held,
         "alarms": alarms,

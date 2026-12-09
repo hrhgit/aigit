@@ -91,23 +91,30 @@ fn s18_stale_sidecar_from_prior_session_does_not_pollute_new_session() {
     }
     scene.session_start("a", "s2");
     fs::write(&sidecar_path, &s2_old_sidecar).unwrap();
-    {
-        let locked = aigit_agent::core::state::lock(&scene.data(), &dir_a).unwrap();
-        assert!(
-            locked.state.session.writers.is_empty(),
-            "S-18: same-id session restart must reject old generation sidecar: {:?}",
-            locked.state.session.writers
-        );
-    }
+    let locked = aigit_agent::core::state::lock(&scene.data(), &dir_a).unwrap();
+    assert!(
+        locked.state.session.writers.is_empty(),
+        "S-18: same-id session restart must reject old generation sidecar: {:?}",
+        locked.state.session.writers
+    );
+}
 
-    // Replace sidecar with a directory so `seen_store::remove` fails; switching
-    // session and saving must return Err WITHOUT updating main `<key>.json`.
+#[test]
+fn s18_failed_sidecar_removal_aborts_main_state_write() {
+    let scene = Scene::new("s18-remove-err", &["a"]);
+    let dir = scene.dir("a");
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "g.txt", "v1\n");
+
+    let state_path = scene.state_file("a");
+    let sidecar_path = state_path.with_extension("seen.json");
+    let dir_a = scene.git(&dir, &["rev-parse", "--show-toplevel"]);
     let before_main = fs::read(&state_path).unwrap();
     let _ = fs::remove_file(&sidecar_path);
     fs::create_dir_all(&sidecar_path).unwrap();
     {
         let mut locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
-        locked.state.switch_session("s3".into());
+        locked.state.switch_session("s2".into());
         assert!(
             locked.save(true).is_err(),
             "S-18: failed sidecar removal must abort save"

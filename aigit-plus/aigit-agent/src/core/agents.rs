@@ -1,10 +1,21 @@
 //! Agent lineage, per-agent `seen`/`last_files`/`writers` tracking, word
 //! ownership resolution, and agent/session lifecycle transitions (S-13, M-19).
 
+use super::hold;
 use super::run::now;
 use super::state::DirState;
 use super::word::{MAIN, drop_note};
 use crate::contract::HookEvent;
+
+/// Role of the actor finishing a turn in this worktree (7.2.3, S-05).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActorRole {
+    /// Owns this worktree's full turn-end lifecycle (main agent or sole standalone subagent).
+    Lead { id: String, is_subagent: bool },
+    /// Subagent sharing this worktree with a live main session, a superior, or
+    /// another active sibling subagent: manages only its own holds and todos.
+    Helper(String),
+}
 
 /// The most files whose writers (or per-agent seen entries) are remembered.
 const MAX_WRITERS: usize = 4096;
@@ -282,16 +293,40 @@ impl DirState {
         }
     }
 
-    /// Whether `agent` is a standalone subagent owning this worktree: no live
-    /// main session and no non-main superior has recorded activity here (S-06).
-    pub fn is_standalone_subagent(&self, agent: &str) -> bool {
+    /// Determine whether the actor of `event` owns this worktree's full turn-end
+    /// lifecycle (`Lead`) or shares it with a live main session, superior, or
+    /// sibling subagent (`Helper`) (S-05, S-06).
+    pub fn actor_role(&self, event: &HookEvent, at: u64) -> ActorRole {
+        if event.subagent.is_none() {
+            return ActorRole::Lead {
+                id: MAIN.to_string(),
+                is_subagent: false,
+            };
+        }
+        let agent = super::word::agent_of(event);
+        if self.is_sole_standalone_subagent(&agent, at) {
+            ActorRole::Lead {
+                id: agent,
+                is_subagent: true,
+            }
+        } else {
+            ActorRole::Helper(agent)
+        }
+    }
+
+    /// Whether `agent` is the sole standalone subagent owning this worktree:
+    /// no live main session, no active non-main superior, and no other active
+    /// sibling subagent (including holds, writers, seen, last_files, words, or
+    /// registered agents) (S-05, S-06).
+    pub fn is_sole_standalone_subagent(&self, agent: &str, at: u64) -> bool {
         if self.session.id.is_some() && self.session.ended.is_none() {
             return false;
         }
-        !self.chain(agent).into_iter().any(|sup| {
+        let has_active_superior = self.chain(agent).into_iter().any(|sup| {
             sup != agent
                 && sup != MAIN
-                && (self.session.seen.contains_key(&sup)
+                && (hold::has_active_hold_for(self, &sup, at)
+                    || self.session.seen.contains_key(&sup)
                     || self.session.last_files.contains_key(&sup)
                     || self.session.writers.values().any(|w| w == &sup)
                     || self
@@ -299,7 +334,37 @@ impl DirState {
                         .words
                         .iter()
                         .any(|w| w.owner.as_deref() == Some(sup.as_str())))
-        })
+        });
+        if has_active_superior {
+            return false;
+        }
+        // Any other active non-descendant subagent (e.g. sibling swarm worker)
+        // means this worktree is shared; do not clear its holds or land its WIP (S-05(3)).
+        let has_active_sibling = self
+            .active_subagents(at)
+            .into_iter()
+            .any(|other| other != agent && !self.hears(agent, Some(&other)));
+        !has_active_sibling
+    }
+
+    fn active_subagents(&self, at: u64) -> Vec<String> {
+        let mut subs: Vec<String> = self
+            .session
+            .holds
+            .iter()
+            .filter(|h| h.active_until > at)
+            .map(|h| h.agent.clone())
+            .chain(self.session.agents.keys().cloned())
+            .chain(self.session.seen.keys().cloned())
+            .chain(self.session.last_files.keys().cloned())
+            .chain(self.session.writers.values().cloned())
+            .chain(self.landing.subagent_steps.keys().cloned())
+            .chain(self.inbox.words.iter().filter_map(|w| w.owner.clone()))
+            .filter(|a| a != MAIN)
+            .collect();
+        subs.sort();
+        subs.dedup();
+        subs
     }
 
     /// End every subagent other than `keep`, handing their todos to `keep`.
@@ -315,6 +380,7 @@ impl DirState {
             .chain(self.session.last_files.keys().cloned())
             .chain(self.session.deferred_notes.iter().map(|n| n.agent.clone()))
             .chain(self.landing.subagent_steps.keys().cloned())
+            .chain(self.session.holds.iter().map(|h| h.agent.clone()))
             .filter(|a| a != MAIN && a != keep)
             .collect();
         subs.sort();

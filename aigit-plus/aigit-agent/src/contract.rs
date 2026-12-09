@@ -221,6 +221,60 @@ impl Output {
     }
 }
 
+/// Single-source declaration of which `BeforeTool` calls need parsing / holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolHoldSpec {
+    /// Foreground shell / multi-file edit tool names held from `BeforeTool` to `AfterTool`.
+    pub foreground_tools: &'static [&'static str],
+    /// Exact tool names that declare background work at `BeforeTool`.
+    pub background_tools: &'static [&'static str],
+    /// Tool name prefixes that declare background work at `BeforeTool`.
+    pub background_prefixes: &'static [&'static str],
+    /// Boolean `tool_input` / `args` keys that declare background work when `true`.
+    pub background_bool_keys: &'static [&'static str],
+}
+
+impl ToolHoldSpec {
+    pub fn matches_tool_name(&self, name: &str) -> bool {
+        self.foreground_tools.contains(&name)
+            || self.background_tools.contains(&name)
+            || self
+                .background_prefixes
+                .iter()
+                .any(|p| name == *p || name.starts_with(p))
+    }
+
+    pub fn needs_foreground_hold(&self, name: &str) -> bool {
+        self.foreground_tools.contains(&name)
+    }
+}
+
+/// How unclosed `BeforeTool` holds behave when `BeforeModel` arrives without `AfterTool`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AsyncToolPolicy {
+    /// `BeforeModel` fires only after the previous tool batch finishes, so unclosed
+    /// holds were denied or aborted and should be drained (Claude, dsh, Codex).
+    #[default]
+    DrainOnBeforeModel,
+    /// Tools may stay running asynchronously across `BeforeModel` and emit `AfterTool`
+    /// only when they finish; eligible foreground holds upgrade to tracked background
+    /// leases and provisional background leases confirm instead of draining (agy).
+    PromoteOnBeforeModel,
+}
+
+/// Background task progress reported by a status/management tool at `AfterTool`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BackgroundTaskUpdate {
+    #[default]
+    None,
+    /// One or more tracked background tasks were confirmed still running (refresh lease).
+    Running,
+    /// Specific host task id(s) reported finished or cancelled.
+    Finished(Vec<String>),
+    /// Host confirmed zero background tasks remain running.
+    NoneRunning,
+}
+
 /// One host's adapter.
 pub trait Host {
     /// "claude", "codex", "agy" or "dsh".
@@ -245,19 +299,47 @@ pub trait Host {
         None
     }
 
-    /// Byte substrings in raw `BeforeTool` stdin that require full parsing
-    /// (background launch fields or foreground-held shell/multi-file tools).
-    /// Payloads matching none of these needles short-circuit with zero JSON
-    /// parsing, locks, or subprocesses (M-05).
-    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
-        &[]
+    /// Single-source `BeforeTool` hold table used by both the stdin fast-path
+    /// scanner and `needs_foreground_hold`.
+    fn before_tool_spec(&self) -> ToolHoldSpec {
+        ToolHoldSpec::default()
     }
 
     /// Whether a foreground `BeforeTool` call should acquire a short-lived
     /// kernel `aigit hold` until `AfterTool` (shell commands and multi-file
     /// edits whose execution would be disrupted by a background catch-up merge).
-    fn needs_foreground_hold(&self, _tool: &Tool) -> bool {
+    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
+        self.before_tool_spec().needs_foreground_hold(&tool.name)
+    }
+
+    /// Whether this host emits `BeforeModel` hooks between tool batches in normal
+    /// operation (Codex does not register `PreModelRequest`, so denied foreground
+    /// holds are reclaimed on subsequent `AfterTool` progress, M-06).
+    fn emits_before_model(&self) -> bool {
+        true
+    }
+
+    /// How unclosed `BeforeTool` holds are handled on `BeforeModel` (S-08).
+    fn async_tool_policy(&self) -> AsyncToolPolicy {
+        AsyncToolPolicy::DrainOnBeforeModel
+    }
+
+    /// Whether an unclosed foreground hold for `tool` may transparently promote
+    /// into an async background task across `BeforeModel` (e.g. agy `run_command`).
+    fn may_promote_foreground_to_async(&self, _tool: &Tool) -> bool {
         false
+    }
+
+    /// Host-level task id associated with a tool invocation when derivable from
+    /// the hook payload (e.g. agy `<conversationId>/task-<stepIdx>`).
+    fn tool_task_id(&self, _event: &HookEvent) -> Option<String> {
+        None
+    }
+
+    /// Background task lifecycle update reported by a management/status tool at
+    /// `AfterTool` (e.g. agy `manage_task` status/kill/list, Claude `TaskOutput`).
+    fn background_task_update(&self, _event: &HookEvent) -> BackgroundTaskUpdate {
+        BackgroundTaskUpdate::None
     }
 
     /// The moments whose hook can carry `Reply::Context`.

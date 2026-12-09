@@ -27,33 +27,22 @@ fn writers_sidecar_migration_and_corrupt_state_alarm() {
         "state JSON must not inline writers: {raw_state}"
     );
 
-    // Legacy migration: inject inline writers into <key>.json and delete sidecar,
-    // then run `lock_light` (as `on-event` does) + save and verify writers survive.
+    // Format 5 legacy state rebuilds cleanly on Format 6 (inline migration removed on FORMAT bump).
     fs::remove_file(&sidecar_path).unwrap();
     let mut legacy = raw_state;
+    legacy["format"] = json!(5);
     legacy["session"]["writers"] = json!({"f.txt": "sub-1"});
     fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
     let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     {
         let mut locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
+        assert!(locked.state.recovered, "legacy format 5 must rebuild");
         locked.save(true).unwrap();
     }
-    let migrated_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert!(migrated_state["session"].get("writers").is_none());
-    assert!(sidecar_path.is_file());
-    let reloaded = aigit_agent::core::state::lock(&scene.data(), &dir_a).unwrap();
-    assert_eq!(
-        reloaded
-            .state
-            .session
-            .writers
-            .get("f.txt")
-            .map(String::as_str),
-        Some("sub-1"),
-        "legacy inline writers must migrate losslessly into <key>.seen.json"
-    );
-    drop(reloaded);
+    let rebuilt_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(rebuilt_state["format"], 6);
+    assert!(rebuilt_state["session"].get("writers").is_none());
 
     // L-11(2): corrupt state JSON surfaces a `corrupt_state` alarm in `aigit agent status`.
     let corrupt_file = scene.data().join("agent/dirs/deadbeef00000000.json");
@@ -137,8 +126,13 @@ fn m05_codex_and_agy_background_pre_tool_and_failed_post_tool() {
     });
     let out = scene.host_hook("codex", "PreToolUse", &pre_codex);
     assert!(out.status.success(), "{out:?}");
+    let has_bg = |st: &Value| {
+        st["session"]["holds"]
+            .as_array()
+            .is_some_and(|hs| hs.iter().any(|h| h["kind"]["kind"] == "background"))
+    };
     assert!(
-        scene.state("a")["session"]["background"]["since"].is_u64(),
+        has_bg(&scene.state("a")),
         "Codex PreToolUse with background:true must record background lease: {}",
         scene.state("a")
     );
@@ -155,7 +149,7 @@ fn m05_codex_and_agy_background_pre_tool_and_failed_post_tool() {
     let out2 = scene2.host_hook("agy", "PreToolUse", &pre_agy);
     assert!(out2.status.success(), "{out2:?}");
     assert!(
-        scene2.state("a")["session"]["background"]["since"].is_u64(),
+        has_bg(&scene2.state("a")),
         "agy PreToolUse run_workflow must record background lease: {}",
         scene2.state("a")
     );

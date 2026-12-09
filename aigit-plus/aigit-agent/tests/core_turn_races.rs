@@ -166,7 +166,7 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
         let out = scene.aigit(&dir, &["hold", "--list"]);
         out["holds"]
             .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent"))
+            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent-bg"))
     };
     assert!(is_held(), "hold must be active in c1");
 
@@ -180,7 +180,8 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     wait_for("M-03: hold released on session switch", || !is_held());
 
     // Start bg in c2 and let backgroundHold=2 expire -> kernel hold releases
-    // and next hook clears expired background on disk.
+    // and next hook clears expired `kernel_until` while keeping local bg state
+    // active until settled TurnEnd (S-07).
     let mut bg2 = post_tool(
         &dir,
         "c2",
@@ -191,12 +192,24 @@ fn m03_background_cleared_on_session_switch_and_hold_timeout() {
     scene.hook(&bg2);
     assert!(is_held());
     wait_for("M-03: hold expires after 2s", || !is_held());
-    scene.read("a", "c2");
-    let st = scene.state("a");
-    let bg_field = st.get("session").and_then(|s| s.get("background"));
+    // Wait past the 1-second release grace window (`L-07`) so `expire_stale`
+    // clears `kernel_until` on disk while retaining the local bg hold (`S-07`).
+    wait_for("M-03/S-07: expired kernel_until cleared on disk", || {
+        scene.read("a", "c2");
+        let st = scene.state("a");
+        let kernel_until = st["session"]["holds"]
+            .as_array()
+            .and_then(|hs| hs.first())
+            .and_then(|h| h.get("kernel_until"));
+        kernel_until.is_none_or(Value::is_null)
+    });
+    assert!(scene.stop("a", "c2", Some(0), false).is_null());
     assert!(
-        bg_field.is_none_or(Value::is_null),
-        "M-03: expired hold must clear background on disk: {st}"
+        scene.state("a")["session"]["holds"]
+            .as_array()
+            .is_none_or(Vec::is_empty),
+        "settled stop clears local background hold: {}",
+        scene.state("a")
     );
 }
 
@@ -234,7 +247,8 @@ fn m04_unknown_host_bg_hands_over_todos_and_denied_pretool_clears_provisional() 
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // Denied PreToolUse(run_in_background: true) followed by Read clears provisional hold.
+    // Denied PreToolUse(run_in_background: true): parallel Read keeps provisional
+    // hold alive (S-03), then PostToolBatch (or UserPromptSubmit) releases it.
     let mut pre_bg = base(&dir, "sc", "PreToolUse");
     pre_bg["tool_name"] = json!("Bash");
     pre_bg["tool_use_id"] = json!("denied-1");
@@ -245,11 +259,17 @@ fn m04_unknown_host_bg_hands_over_todos_and_denied_pretool_clears_provisional() 
         let out = scene.aigit(&dir, &["hold", "--list"]);
         out["holds"]
             .as_array()
-            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent"))
+            .is_some_and(|hs| hs.iter().any(|h| h["key"] == "aigit-agent-bg"))
     };
     assert!(
+        bg_held(),
+        "S-03: parallel Read must not drop in-flight provisional bg hold"
+    );
+    let batch = base(&dir, "sc", "PostToolBatch");
+    scene.hook(&batch);
+    assert!(
         !bg_held(),
-        "M-04: provisional hold must be released after denied PreToolUse"
+        "M-04: provisional hold must be released on PostToolBatch after denied PreToolUse"
     );
 }
 

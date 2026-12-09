@@ -17,6 +17,13 @@ fn background(scene: &Scene, dir: &str, session: &str, command: &str) {
     scene.hook(&payload);
 }
 
+/// Whether `dir` currently has any background hold recorded in `session.holds`.
+fn has_bg_hold(scene: &Scene, dir: &str) -> bool {
+    scene.state(dir)["session"]["holds"]
+        .as_array()
+        .is_some_and(|hs| hs.iter().any(|h| h["kind"]["kind"] == "background"))
+}
+
 /// Whether the kernel currently has any active `aigit hold` on `dir`.
 fn held(scene: &Scene, dir: &str) -> bool {
     scene.aigit(&scene.dir(dir), &["hold", "--list"])["held"] == true
@@ -50,7 +57,7 @@ fn main_stays_out_while_a_background_command_runs() {
     let scene = Scene::new("bg-hold", &["a", "b", "c"]);
     scene.session_start("a", "sa");
     background(&scene, "a", "sa", "cargo bench");
-    assert!(scene.state("a")["session"]["background"]["since"].is_u64());
+    assert!(has_bg_hold(&scene, "a"));
     assert!(held(&scene, "a"), "held as soon as the hook returns");
     assert!(!b_lands_and_a_follows(&scene, "b1\n"));
     // The turn ends with the command still running: still held.
@@ -59,7 +66,7 @@ fn main_stays_out_while_a_background_command_runs() {
     assert!(!b_lands_and_a_follows(&scene, "b2\n"));
     // Nothing runs any more at the next end: let go; main comes in again.
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    assert!(scene.state("a")["session"]["background"].is_null());
+    assert!(!has_bg_hold(&scene, "a"));
     wait_for("let go", || !held(&scene, "a"));
     assert!(b_lands_and_a_follows(&scene, "b3\n"));
 }
@@ -98,7 +105,7 @@ fn a_foreground_command_holds_nothing() {
     let scene = Scene::new("bg-none", &["a"]);
     scene.session_start("a", "sa");
     scene.bash("a", "sa", "cargo test");
-    assert!(scene.state("a")["session"]["background"].is_null());
+    assert!(!has_bg_hold(&scene, "a"));
     assert!(!held(&scene, "a"));
 }
 
@@ -250,7 +257,7 @@ fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
     pre_fg["tool_use_id"] = json!("call-fg-1");
     pre_fg["tool_input"] = json!({"command": "cargo test", "run_in_background": false});
     assert!(scene.hook(&pre_fg).is_null());
-    assert!(scene.state("a")["session"]["background"].is_null());
+    assert!(!has_bg_hold(&scene, "a"));
     assert!(
         hold_keys(&scene, "a")
             .iter()
@@ -273,15 +280,15 @@ fn pre_tool_use_with_run_in_background_acquires_hold_before_command_runs() {
         "PostToolUse must release foreground hold"
     );
 
-    // Declared background PreToolUse acquires background hold (`aigit-agent`), before PostToolUse ever runs.
+    // Declared background PreToolUse acquires background hold (`aigit-agent-bg`), before PostToolUse ever runs.
     let mut pre_bg = common::base(&scene.dir("a"), "sa", "PreToolUse");
     pre_bg["tool_name"] = json!("Bash");
     pre_bg["tool_input"] = json!({"command": "cargo test", "run_in_background": true});
     assert!(scene.hook(&pre_bg).is_null());
-    assert!(scene.state("a")["session"]["background"]["since"].is_u64());
+    assert!(has_bg_hold(&scene, "a"));
     assert!(
-        hold_keys(&scene, "a").iter().any(|k| k == "aigit-agent"),
-        "background PreToolUse must hold aigit-agent: {:?}",
+        hold_keys(&scene, "a").iter().any(|k| k == "aigit-agent-bg"),
+        "background PreToolUse must hold aigit-agent-bg: {:?}",
         hold_keys(&scene, "a")
     );
 
@@ -327,12 +334,12 @@ fn foreground_tool_hold_parallel_promotion_denial_and_disable() {
         hold_keys(&scene, "a")
     );
 
-    // 2. t2 auto-promotes to background in PostToolUse: switches to `aigit-agent` cleanly.
+    // 2. t2 auto-promotes to background in PostToolUse: switches to `aigit-agent-bg` cleanly.
     let mut post2 = post_tool(&scene.dir("a"), "sa", "Bash", json!({"command": "sleep 1"}));
     post2["tool_use_id"] = json!("t2");
     post2["tool_response"] = json!({"backgroundTaskId": "bg-promoted"});
     assert!(scene.hook(&post2).is_null());
-    assert_eq!(hold_keys(&scene, "a"), vec!["aigit-agent"]);
+    assert_eq!(hold_keys(&scene, "a"), vec!["aigit-agent-bg"]);
 
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     assert!(!held(&scene, "a"));

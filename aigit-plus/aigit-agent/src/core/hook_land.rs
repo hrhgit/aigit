@@ -8,7 +8,7 @@ use super::hook::Call;
 use super::look::Look;
 use super::place::{self, is_new_place};
 use super::record::{self, Step};
-use super::run::git;
+use super::run::{git, now};
 use super::state::DirState;
 use super::timing::{self, Landing};
 use crate::contract::Tool;
@@ -27,7 +27,7 @@ pub(super) fn maybe_land_after_tool<'a>(
     look: &mut Option<Look>,
     config: impl Fn() -> &'a Config,
 ) {
-    let bg_active = hold::background_active(state);
+    let bg_active = hold::any_confirmed_background_active(state, now());
     // Signal 4: written into a new place. Paused while background work is
     // active (S-09), while still inside the same model step (S-08), or when a
     // single multi-file tool also edits the current batch (all non-test writes
@@ -97,9 +97,17 @@ fn landing_signal<'a>(
     config: impl Fn() -> &'a Config,
 ) -> (Option<&'static str>, Option<String>) {
     let recorded = step.look.as_ref().filter(|_| !blocked);
-    let commit_subject = recorded.and_then(|l| {
-        record::committed_subject(state, &call.place, l, head, tool.writes.is_none())
-    });
+    // Signal 2 also obeys "no landing while background work runs" (M-09):
+    // both background commands containing `git commit` and foreground commits
+    // while another background task runs defer landing; the unlanded branch
+    // commit subject is preserved by `unlanded_branch_subject` when landing runs.
+    let commit_subject = (!bg_active && !tool.background)
+        .then(|| {
+            recorded.and_then(|l| {
+                record::committed_subject(state, &call.place, l, head, tool.writes.is_none())
+            })
+        })
+        .flatten();
     let signal = if commit_subject.is_some() {
         Some("commit")
     } else if !blocked

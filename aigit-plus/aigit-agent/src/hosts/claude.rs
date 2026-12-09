@@ -7,7 +7,9 @@
 mod wake;
 
 use super::{Obj, exit_code, listed, object, opt_bool, opt_str};
-use crate::contract::{HookEvent, Host, Moment, Reply, Tool, TurnEnd, TurnOutcome, WakeCall};
+use crate::contract::{
+    HookEvent, Host, Moment, Reply, Tool, ToolHoldSpec, TurnEnd, TurnOutcome, WakeCall,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 
@@ -37,15 +39,8 @@ impl Host for Claude {
         Some((actor.parent, actor.parent_is_root))
     }
 
-    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
-        BEFORE_TOOL_NEEDLES
-    }
-
-    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
-        matches!(
-            tool.name.as_str(),
-            "Bash" | "PowerShell" | "MultiEdit" | "REPL"
-        )
+    fn before_tool_spec(&self) -> ToolHoldSpec {
+        HOLD_SPEC
     }
 
     fn context_at(&self) -> &'static [Moment] {
@@ -79,18 +74,13 @@ impl Host for Claude {
     }
 }
 
-/// Byte needles in Claude `PreToolUse` stdin that need parsing: background
-/// launches (`run_in_background`, `Monitor`) and foreground-held shell /
-/// multi-file tools (`Bash`, `PowerShell`, `MultiEdit`, `REPL`). Maintained
-/// right beside [`parse_tool`] (M-05).
-const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
-    b"run_in_background",
-    b"\"Monitor\"",
-    b"\"Bash\"",
-    b"\"PowerShell\"",
-    b"\"MultiEdit\"",
-    b"\"REPL\"",
-];
+/// Single-source `BeforeTool` hold table maintained right beside [`parse_tool`] (L-12).
+const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
+    foreground_tools: &["Bash", "PowerShell", "MultiEdit", "REPL"],
+    background_tools: &["Monitor"],
+    background_prefixes: &[],
+    background_bool_keys: &["run_in_background"],
+};
 
 fn parse_payload(
     host_name: &str,

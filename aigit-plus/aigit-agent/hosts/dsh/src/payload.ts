@@ -208,11 +208,13 @@ export function buildSubagentEndPayload(
   stateOf: (session: DshSession | undefined) => SessionState,
   info: Record<string, unknown>,
   childId: string,
+  cachedChildCwd?: string,
 ): { payload: Record<string, unknown>; spawnCwd: string | undefined } {
   const childAgent = ctx.get?.('agents')?.get?.(childId) as DshAgent | undefined
   const childSession = childAgent?.session
   const childState = childSession ? stateOf(childSession) : undefined
-  const childCwd = childSession && childState ? resolveCwd(ctx, childSession, childState) : undefined
+  const liveChildCwd = childSession && childState ? resolveCwd(ctx, childSession, childState) : undefined
+  const childCwd = liveChildCwd ?? nonEmptyString(info.cwd) ?? cachedChildCwd
   const spawnCwd = childCwd ?? resolveCwd(ctx, parentAgent.session, parentState)
 
   const fromChild = buildSubagent(childSession)

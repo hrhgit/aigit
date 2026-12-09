@@ -5,11 +5,16 @@
 //! values, and renders core [`Reply`] decisions back into Antigravity's
 //! protojson stdout contract.
 
+mod bg;
 mod wake;
 
+use self::bg::{
+    HOLD_SPEC, detect_background, determine_tool_ok, has_non_empty_error, parse_manage_task_update,
+};
 use super::{Obj, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
-    HookEvent, Host, Moment, Output, Reply, Tool, TurnEnd, TurnOutcome, WakeCall,
+    AsyncToolPolicy, BackgroundTaskUpdate, HookEvent, Host, Moment, Output, Reply, Tool,
+    ToolHoldSpec, TurnEnd, TurnOutcome, WakeCall,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -40,15 +45,43 @@ impl Host for Agy {
         Some((actor.parent, actor.parent_is_root))
     }
 
-    fn before_tool_needles(&self) -> &'static [&'static [u8]] {
-        BEFORE_TOOL_NEEDLES
+    fn before_tool_spec(&self) -> ToolHoldSpec {
+        HOLD_SPEC
     }
 
-    fn needs_foreground_hold(&self, tool: &Tool) -> bool {
-        matches!(
-            tool.name.as_str(),
-            "run_command" | "multi_edit_file" | "multi_replace_file_content"
-        )
+    fn async_tool_policy(&self) -> AsyncToolPolicy {
+        AsyncToolPolicy::PromoteOnBeforeModel
+    }
+
+    fn may_promote_foreground_to_async(&self, tool: &Tool) -> bool {
+        tool.name == "run_command"
+    }
+
+    fn tool_task_id(&self, event: &HookEvent) -> Option<String> {
+        let tool = event.tool.as_ref()?;
+        if tool.name != "run_command" {
+            return None;
+        }
+        let conv = event
+            .raw
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())?;
+        let step = event.raw.get("stepIdx").and_then(Value::as_u64)?;
+        Some(format!("{conv}/task-{step}"))
+    }
+
+    fn background_task_update(&self, event: &HookEvent) -> BackgroundTaskUpdate {
+        if event.moment != Moment::AfterTool {
+            return BackgroundTaskUpdate::None;
+        }
+        let Some(tool) = event.tool.as_ref() else {
+            return BackgroundTaskUpdate::None;
+        };
+        if tool.name != "manage_task" {
+            return BackgroundTaskUpdate::None;
+        }
+        parse_manage_task_update(&event.raw)
     }
 
     fn context_at(&self) -> &'static [Moment] {
@@ -90,21 +123,6 @@ impl Host for Agy {
         wake::wake(call.session, call.address, call.token, call.text)
     }
 }
-
-/// Byte needles in agy `PreToolUse` stdin that need parsing: background
-/// launchers (`IsDaemon`, `schedule`, `invoke_subagent`, `swarm`, `run_workflow`)
-/// and foreground-held shell / multi-file edit tools. Maintained right beside
-/// [`parse_tool`] (M-05).
-const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
-    b"IsDaemon",
-    b"\"schedule\"",
-    b"\"invoke_subagent\"",
-    b"\"swarm\"",
-    b"\"run_workflow\"",
-    b"\"run_command\"",
-    b"\"multi_edit_file\"",
-    b"\"multi_replace_file_content\"",
-];
 
 fn parse_payload(
     host_name: &str,
@@ -322,101 +340,6 @@ fn first_path_in_map(map: &Obj) -> Option<&str> {
         .iter()
         .filter_map(|key| map.get(*key).and_then(Value::as_str))
         .find(|s| !s.is_empty())
-}
-
-fn detect_background(name: &str, args: &Obj, obj: &Obj, after: bool) -> bool {
-    if after && (has_non_empty_error(obj) || result_exit_ok(obj) == Some(false)) {
-        // A failed background tool launch did not leave work running (M-05).
-        return false;
-    }
-    let from_call = match name {
-        "run_command" => args.get("IsDaemon").and_then(Value::as_bool) == Some(true),
-        "schedule" | "invoke_subagent" | "run_workflow" => true,
-        "swarm" => args.get("action").and_then(Value::as_str) == Some("add"),
-        _ => false,
-    };
-    if from_call || !after {
-        return from_call;
-    }
-    match obj.get("result") {
-        Some(Value::String(s)) if name == "run_command" => {
-            header_exit_code(s).is_none()
-                && result_header(s).any(|line| {
-                    line.contains("running in the background") || line.contains("background task")
-                })
-        }
-        Some(Value::Object(rmap)) => {
-            rmap.get("background").and_then(Value::as_bool) == Some(true)
-                || rmap
-                    .get("backgroundTaskId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.is_empty())
-        }
-        _ => false,
-    }
-}
-
-fn determine_tool_ok(name: &str, obj: &Obj, background: bool) -> Option<bool> {
-    if has_non_empty_error(obj) {
-        return Some(false);
-    }
-    if name == "run_command" {
-        return (!background).then(|| result_exit_ok(obj)).flatten();
-    }
-    if let Some(Value::Object(rmap)) = obj.get("result")
-        && let Some(code) = rmap
-            .get("exitCode")
-            .or_else(|| rmap.get("exit_code"))
-            .and_then(Value::as_i64)
-    {
-        return Some(code == 0);
-    }
-    Some(true)
-}
-
-fn has_non_empty_error(obj: &Obj) -> bool {
-    obj.get("error").is_some_and(super::has_non_empty_value)
-}
-
-/// Lines in a `run_command` string result before the `Command output:` body.
-fn result_header(s: &str) -> impl Iterator<Item = &str> {
-    s.lines()
-        .map(|line| line.trim_end_matches('\r'))
-        .take_while(|line| !line.trim_start().starts_with("Command output:"))
-}
-
-fn line_exit_code(line: &str) -> Option<i64> {
-    let rest = line.trim().strip_prefix("Command exited with code ")?;
-    let digits = rest.strip_prefix('-').unwrap_or(rest);
-    let n = digits.bytes().take_while(u8::is_ascii_digit).count();
-    if n == 0 {
-        return None;
-    }
-    let len = n + usize::from(rest.starts_with('-'));
-    if !rest
-        .as_bytes()
-        .get(len)
-        .is_none_or(|b| *b == b'.' || b.is_ascii_whitespace())
-    {
-        return None;
-    }
-    rest.get(..len)?.parse().ok()
-}
-
-fn header_exit_code(s: &str) -> Option<i64> {
-    result_header(s).find_map(line_exit_code)
-}
-
-fn result_exit_ok(obj: &Obj) -> Option<bool> {
-    let code: i64 = match obj.get("result")? {
-        Value::String(s) => header_exit_code(s)?,
-        Value::Object(rmap) => rmap
-            .get("exitCode")
-            .or_else(|| rmap.get("exit_code"))
-            .and_then(Value::as_i64)?,
-        _ => return None,
-    };
-    Some(code == 0)
 }
 
 fn parse_turn_end(obj: &Obj) -> Result<TurnEnd, String> {

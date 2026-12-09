@@ -81,6 +81,7 @@ export interface WakeServer {
 export interface TrackedSubagent {
   id: string
   local: boolean
+  cwd?: string
 }
 
 export interface SessionState {

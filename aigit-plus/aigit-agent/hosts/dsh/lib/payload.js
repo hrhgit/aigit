@@ -182,11 +182,12 @@ export function basePayload(hook, dshEvent, session, cwd) {
         ...(subagent !== undefined ? { subagent } : {}),
     };
 }
-export function buildSubagentEndPayload(ctx, parentAgent, parentState, stateOf, info, childId) {
+export function buildSubagentEndPayload(ctx, parentAgent, parentState, stateOf, info, childId, cachedChildCwd) {
     const childAgent = ctx.get?.('agents')?.get?.(childId);
     const childSession = childAgent?.session;
     const childState = childSession ? stateOf(childSession) : undefined;
-    const childCwd = childSession && childState ? resolveCwd(ctx, childSession, childState) : undefined;
+    const liveChildCwd = childSession && childState ? resolveCwd(ctx, childSession, childState) : undefined;
+    const childCwd = liveChildCwd ?? nonEmptyString(info.cwd) ?? cachedChildCwd;
     const spawnCwd = childCwd ?? resolveCwd(ctx, parentAgent.session, parentState);
     const fromChild = buildSubagent(childSession);
     const subagent = { ...(fromChild ?? {}), id: childId };

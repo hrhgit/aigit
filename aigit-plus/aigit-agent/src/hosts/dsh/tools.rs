@@ -1,28 +1,17 @@
 use super::{Obj, opt_bool, opt_str};
-use crate::contract::Tool;
+use crate::contract::{Tool, ToolHoldSpec};
 use serde_json::Value;
 use std::path::PathBuf;
 
-/// Byte needles in dsh `before-tool` stdin that need parsing: background
-/// launches (`run_in_background`, `subagent*`) and foreground-held shell /
-/// multi-file tools (`bash`, `pwsh`, `terminal_send`, `run_code`, `apply_patch`).
-/// Maintained right beside [`parse_tool`] (M-05).
-pub(super) const BEFORE_TOOL_NEEDLES: &[&[u8]] = &[
-    b"run_in_background",
-    b"\"subagent",
-    b"\"bash\"",
-    b"\"pwsh\"",
-    b"\"terminal_send\"",
-    b"\"run_code\"",
-    b"\"apply_patch\"",
-];
-
-pub(super) fn needs_foreground_hold(tool: &Tool) -> bool {
-    matches!(
-        tool.name.as_str(),
-        "bash" | "pwsh" | "terminal_send" | "run_code" | "apply_patch"
-    )
-}
+/// Single-source `BeforeTool` hold table maintained right beside [`parse_tool`] (S-08, L-12).
+/// `subagent*` is only treated as background when explicitly launched in background
+/// (`run_in_background: true` or `AfterTool` `kind == "activation"`).
+pub(super) const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
+    foreground_tools: &["bash", "pwsh", "terminal_send", "run_code", "apply_patch"],
+    background_tools: &[],
+    background_prefixes: &[],
+    background_bool_keys: &["run_in_background"],
+};
 
 pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
     let name = opt_str(obj, "tool_name")?
@@ -44,12 +33,13 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         }
         _ => None,
     };
-    let requested_bg = args.map_or(Ok(None), |a| opt_bool(a, "run_in_background"))? == Some(true)
-        || name == "subagent"
-        || name.starts_with("subagent_");
+    // S-08: `subagent*` is marked background ONLY when explicitly launched in background
+    // (`run_in_background: true` at `BeforeTool`, or `value.kind == "activation" | "background" | "promoted"`
+    // at `AfterTool`); synchronous subagent completions must not stick a 7200s bg hold.
+    let explicit_bg = args.map_or(Ok(None), |a| opt_bool(a, "run_in_background"))? == Some(true);
     let (ok, background) = match after {
-        true => classify_after_tool(&name, requested_bg, obj)?,
-        false => (None, requested_bg),
+        true => classify_after_tool(&name, explicit_bg, obj)?,
+        false => (None, explicit_bg),
     };
     Ok(Tool {
         name,
