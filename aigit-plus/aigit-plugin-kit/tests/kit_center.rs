@@ -64,7 +64,7 @@ fn is_ok_response_and_checked_follow_single_rule_with_compat() {
     )
     .unwrap_err();
     assert_eq!(
-        (e.code, e.message.as_str()),
+        (e.code.as_ref(), e.message.as_str()),
         ("not_found", "没有排队记录 9")
     );
     assert!(e.is_code("not_found"));
@@ -91,7 +91,13 @@ fn is_ok_response_and_checked_follow_single_rule_with_compat() {
         .unwrap_err();
         assert_eq!(e.code, known);
     }
+    // 未知错误码原样透传，不再折成 "aigit"。
     let e = checked(json!({"ok": false, "error": "new_kind"}), "x", b"").unwrap_err();
+    assert_eq!(e.code, "new_kind");
+    // 缺错误码或空串时兜底为 "aigit"。
+    let e = checked(json!({"ok": false, "error": ""}), "x", b"").unwrap_err();
+    assert_eq!(e.code, "aigit");
+    let e = checked(json!({"ok": false}), "x", b"").unwrap_err();
     assert_eq!(e.code, "aigit");
 
     let e = checked(serde_json::Value::Null, "aigit x", b"boom\n").unwrap_err();
@@ -480,6 +486,20 @@ fn discover_and_diff_and_reftable_and_batch_cat_file() {
         assert_eq!(special.hunks.len(), 1);
         assert_eq!(special.hunks[0].new_start, 2);
     }
+
+    // diff_names / diff_names_at / diff_raw_hunks_at 在 from == to 时直接返回空，不起 git 进程。
+    assert_eq!(
+        diff_names(&repo, "not-a-real-commit", "not-a-real-commit").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        diff_names_at(&d_wt, "not-a-real-commit", "not-a-real-commit").unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        diff_raw_hunks_at(&d_wt, "not-a-real-commit", "not-a-real-commit", &[]).unwrap(),
+        Vec::new()
+    );
 
     // cat_file_batch_at 批量读对象并保留 missing 对应位。
     let blobs = cat_file_batch_at(&d_wt, &[&md_entry.new_oid, "deadbeefdeadbeef"]).unwrap();

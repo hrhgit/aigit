@@ -115,10 +115,10 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
                 let code = e.code;
                 let msg = e.message;
                 rec.status = StepStatus::Failed;
-                rec.error = Some(code.into());
+                rec.error = Some(code.as_ref().into());
                 rec.message = Some(msg.clone());
                 rec.hint = hint.clone();
-                report.mark_failed(rec.id.clone(), code, msg, hint);
+                report.mark_failed(rec.id.clone(), &code, msg, hint);
                 stopped = true;
             }
         }

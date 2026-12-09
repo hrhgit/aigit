@@ -283,3 +283,61 @@ fn process_group_child_kill_tree_terminates_grandchild() {
     let _ = fs::remove_dir_all(&root);
     assert!(!alive, "kill_tree must terminate grandchild pid {pid}");
 }
+
+#[test]
+fn on_path_skips_relative_path_entries() {
+    let root = temp_root("rel-path");
+    let cwd = std::env::current_dir().unwrap();
+    let abs_tool = root.join("abs-tool");
+    fs::write(&abs_tool, "#!/bin/sh\necho ok\n").unwrap();
+    platform::set_executable(&abs_tool).unwrap();
+
+    let depth = cwd
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    let mut rel_to_root = PathBuf::new();
+    for _ in 0..depth {
+        rel_to_root.push("..");
+    }
+    for comp in root.components() {
+        if let std::path::Component::Normal(s) = comp {
+            rel_to_root.push(s);
+        }
+    }
+    if rel_to_root.join("abs-tool").is_file() {
+        assert!(!rel_to_root.is_absolute());
+        let only_rel = std::env::join_paths([&rel_to_root]).unwrap();
+        assert_eq!(
+            platform::on_path_in("abs-tool", &only_rel),
+            None,
+            "on_path_in 不应命中 PATH 里的相对目录"
+        );
+        let rel_then_abs = std::env::join_paths([&rel_to_root, &root]).unwrap();
+        assert_eq!(
+            platform::on_path_in("abs-tool", &rel_then_abs).as_deref(),
+            Some(abs_tool.as_path())
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hostname_and_shell_command_work() {
+    let host = platform::hostname().expect("hostname should return non-empty value");
+    assert!(!host.trim().is_empty());
+    assert!(!host.contains(['\n', '\r', '\0']));
+
+    let plain = platform::shell_command("printf '%s' ok", &[])
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    assert_eq!(String::from_utf8_lossy(&plain.stdout), "ok");
+
+    let with_args = platform::shell_command("printf '%s:%s'", &["a b", "c"])
+        .output()
+        .unwrap();
+    assert!(with_args.status.success());
+    assert_eq!(String::from_utf8_lossy(&with_args.stdout), "a b:c");
+}

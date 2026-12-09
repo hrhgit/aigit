@@ -209,10 +209,10 @@ fn execute_setup_plan(
                 let code = e.code;
                 let msg = e.message;
                 rec.status = StepStatus::Failed;
-                rec.error = Some(code.into());
+                rec.error = Some(code.as_ref().into());
                 rec.message = Some(msg.clone());
                 rec.hint = hint.clone();
-                report.mark_failed(rec.id.clone(), code, msg, hint);
+                report.mark_failed(rec.id.clone(), &code, msg, hint);
                 stopped = true;
             }
         }
@@ -229,7 +229,7 @@ fn run_one_action(
     match action {
         Action::Init { main_branch } => {
             repo::run_init(&opts.start, main_branch.as_deref())
-                .map_err(|e| (e.clone(), hint_for_error(e.code, None, cfg.role)))?;
+                .map_err(|e| (e.clone(), hint_for_error(&e.code, None, cfg.role)))?;
             *ctx = RepoContext::inspect(&opts.start).map_err(|e| (e, None))?;
             Ok((true, None))
         }
@@ -243,7 +243,7 @@ fn run_one_action(
         }
         Action::UninstallPlugin(plugin) => {
             let out = plugins::uninstall_plugin(ctx, plugin)
-                .map_err(|e| (e.clone(), hint_for_error(e.code, Some(plugin), cfg.role)))?;
+                .map_err(|e| (e.clone(), hint_for_error(&e.code, Some(plugin), cfg.role)))?;
             Ok((out.changed, out.note))
         }
         Action::UnregisterDirHook => {
@@ -264,7 +264,7 @@ fn run_one_action(
                 let hint = insp
                     .hint
                     .clone()
-                    .or_else(|| hint_for_error(e.code, Some(plugin), cfg.role));
+                    .or_else(|| hint_for_error(&e.code, Some(plugin), cfg.role));
                 (e, hint)
             })?;
             Ok((out.changed, out.note))
@@ -286,7 +286,7 @@ fn run_one_action(
             let dir = target_dir.as_deref().or(ctx.project_dir());
             let cwd = dir.unwrap_or_else(|| ctx.aigit_cwd());
             let res = hosts::install_host(&insp, dir, cwd, opts.global).map_err(|e| {
-                let hint = match e.code {
+                let hint = match e.code.as_ref() {
                     "host_package_not_found" => {
                         Some("请使用包含 hosts/ 目录的完整安装包，或在 aigit 源码仓库中运行".into())
                     }

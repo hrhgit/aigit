@@ -40,6 +40,26 @@ pub fn shell_program() -> PathBuf {
     imp::shell_program()
 }
 
+/// 用 POSIX shell 跑 `script`：`args` 为空时直接 `sh -c <script>`；有参数时按 git 的
+/// `GIT_SSH_COMMAND` 做法拼成 `sh -c '<script> "$@"' <script> <args…>`（第 0 个参数是 `script`）。
+pub fn shell_command(script: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(shell_program());
+    if args.is_empty() {
+        cmd.args(["-c", script]);
+    } else {
+        cmd.args(["-c", &format!("{script} \"$@\""), script]);
+        cmd.args(args);
+    }
+    cmd
+}
+
+/// 本机主机名（去掉首尾空白，排除含换行或 NUL 的异常值）。
+pub fn hostname() -> Option<String> {
+    imp::hostname()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+}
+
 /// 在 `PATH` 上找名为 `name` 的可执行文件（Unix 检查可执行位，Windows 按 `PATHEXT` 查找）。
 pub fn on_path(name: &str) -> Option<PathBuf> {
     if name.is_empty() {

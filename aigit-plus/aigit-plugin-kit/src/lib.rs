@@ -6,6 +6,8 @@
 
 pub mod aigit;
 pub mod center;
+#[cfg(feature = "clap")]
+pub mod cli;
 pub mod fsutil;
 pub mod git;
 pub mod notes;
@@ -17,20 +19,22 @@ pub mod util;
 pub mod version;
 
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::fmt::Display;
 use std::path::PathBuf;
 
 /// 出错时给人和程序看的东西：一个错误码和一句话。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
-    pub code: &'static str,
+    pub code: Cow<'static, str>,
     pub message: String,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+    pub fn new(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Self {
+        let code = code.into();
         let message = message.into();
         Self { code, message }
     }
@@ -52,7 +56,7 @@ impl std::fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-pub fn err<T>(code: &'static str, message: impl Into<String>) -> Result<T> {
+pub fn err<T>(code: impl Into<Cow<'static, str>>, message: impl Into<String>) -> Result<T> {
     Err(Error::new(code, message))
 }
 

@@ -60,7 +60,7 @@ fn answer_lost_after_enqueue_queues_once() {
     let mut link = net::FakeLink::new(&sim.net, &sim.server, m.run.clone());
     link.lose_answer_of = Some("enqueue".into());
     let r = m.pass(&mut link);
-    assert_eq!(r.map_err(|e| e.code).err(), Some("offline"));
+    assert_eq!(r.map_err(|e| e.code).err().as_deref(), Some("offline"));
     assert_eq!(server_entries_for(&sim, &v), 1, "送上去了");
     // 同一个请求晚到一次。
     let st = aigit_upstream::local::State::open(&m.git.data_dir).unwrap();

@@ -317,11 +317,11 @@ fn connected(
             }
             Err(e)
                 if matches!(
-                    e.code,
+                    e.code.as_ref(),
                     "protocol" | "duplicate_machine" | "lands_here_disabled" | "role_conflict"
                 ) =>
             {
-                let _ = machine.state.alarm(e.code, &e.message, clock.unix());
+                let _ = machine.state.alarm(&e.code, &e.message, clock.unix());
                 eprintln!("aigit-upstream：{}", e.message);
                 return LoopEnd::Backoff;
             }

@@ -56,7 +56,7 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
     });
     let path_env = match crate::config::path_env(&source.git) {
         Ok(p) => p,
-        Err(e) => return failed(out, e.code, e.message),
+        Err(e) => return failed(out, &e.code, e.message),
     };
     let ran = match run_aigit(
         cwd,
@@ -210,7 +210,7 @@ fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
     });
     let path_env = match crate::config::path_env(&source.git) {
         Ok(p) => p,
-        Err(e) => return failed(out, e.code, e.message),
+        Err(e) => return failed(out, &e.code, e.message),
     };
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

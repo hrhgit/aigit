@@ -71,7 +71,7 @@ pub enum StopReason {
 
 /// 是不是“挂不上”或“正忙”：退出码 125。
 pub fn is_mount_failure(err: &Error) -> bool {
-    matches!(err.code, "unsupported" | "mount" | "busy")
+    matches!(err.code.as_ref(), "unsupported" | "mount" | "busy")
 }
 
 /// 这台机器能不能挂：不能时说明为什么。不真的挂。

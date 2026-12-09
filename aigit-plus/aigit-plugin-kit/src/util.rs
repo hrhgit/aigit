@@ -3,9 +3,9 @@
 
 use std::io::{self, Write};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// 并发扫描/批量处理的工作线程上限。
 pub const MAX_WORKERS: usize = 8;
@@ -114,6 +114,22 @@ pub fn for_each_parallel_until<T: Sync>(
     }
 }
 
+/// 限时等子进程自己退出；超过 `grace` 还没退就强杀并回收，避免留僵尸进程。
+pub fn reap_child(child: &mut Child, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// 运行一条子进程并等待退出；有 `input` 时另起线程写入 stdin，避免双向管道写满死锁。
 pub(crate) fn spawn_with_input(cmd: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
     let stdin = if input.is_some() {
@@ -200,5 +216,21 @@ mod tests {
             sum.fetch_add(*n, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 7 + 465);
+    }
+
+    #[test]
+    fn reap_child_waits_for_fast_exit_and_kills_stuck_child() {
+        let mut fast = crate::platform::shell_command("exit 0", &[])
+            .spawn()
+            .unwrap();
+        reap_child(&mut fast, Duration::from_millis(500));
+        assert!(fast.try_wait().unwrap().is_some());
+
+        let (prog, args) = crate::platform::sleep_command(30);
+        let mut slow = Command::new(prog).args(args).spawn().unwrap();
+        let t0 = Instant::now();
+        reap_child(&mut slow, Duration::from_millis(60));
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(slow.try_wait().unwrap().is_some());
     }
 }

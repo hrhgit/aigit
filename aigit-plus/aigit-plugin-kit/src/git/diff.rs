@@ -53,12 +53,18 @@ fn run_diff_z(
 /// 两个提交（或树）之间变动过的文件路径（不探测重命名、不受 `diff.relative`/`diff.external` 影响，
 /// NUL 分隔原样不转义）。
 pub fn diff_names(dir: &Path, from: &str, to: &str) -> Result<Vec<String>> {
+    if from == to {
+        return Ok(Vec::new());
+    }
     let out = run_diff_z(command(dir), &["--name-only"], from, to, &[])?;
     Ok(out.records())
 }
 
 /// 同 [`diff_names`]，显式绑定到已发现的 [`RepoDirs`]（支持 `GIT_DIR`/`GIT_WORK_TREE` 布局）。
 pub fn diff_names_at(dirs: &RepoDirs, from: &str, to: &str) -> Result<Vec<String>> {
+    if from == to {
+        return Ok(Vec::new());
+    }
     let out = run_diff_z(command_for(dirs), &["--name-only"], from, to, &[])?;
     Ok(out.records())
 }
@@ -68,6 +74,9 @@ pub fn diff_names_at(dirs: &RepoDirs, from: &str, to: &str) -> Result<Vec<String
 /// - 状态码（`A`/`M`/`D`/`T`）与完整新旧 blob 对象号；
 /// - 逐文件对应的所有 `@@` 改动块（无需解析 `---`/`+++` 中的路径或八进制转义）。
 pub fn diff_raw_hunks(dir: &Path, from: &str, to: &str, paths: &[&str]) -> Result<Vec<DiffEntry>> {
+    if from == to {
+        return Ok(Vec::new());
+    }
     let out = run_diff_z(
         command(dir),
         &[
@@ -92,6 +101,9 @@ pub fn diff_raw_hunks_at(
     to: &str,
     paths: &[&str],
 ) -> Result<Vec<DiffEntry>> {
+    if from == to {
+        return Ok(Vec::new());
+    }
     let out = run_diff_z(
         command_for(dirs),
         &[

@@ -28,9 +28,7 @@ pub fn default_jobs() -> usize {
 
 /// Build a command that executes `script` via `sh -c` (or git's `sh.exe -c` on Windows).
 pub fn shell_command(script: &str) -> Command {
-    let mut cmd = Command::new(shell());
-    cmd.args(["-c", script]);
-    cmd
+    aigit_plugin_kit::platform::shell_command(script, &[])
 }
 
 /// Start `exe args...` detached so it outlives the caller and holds none of

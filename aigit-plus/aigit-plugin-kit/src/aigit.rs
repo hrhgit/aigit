@@ -1,7 +1,8 @@
 //! 跑 aigit：只经它的命令和 JSON 来往。
 
 use serde_json::Value;
-use std::ffi::OsString;
+use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -37,15 +38,35 @@ pub fn exe() -> OsString {
     }
 }
 
-/// 在 `cwd` 里准备一条 aigit 命令，去掉全部指向别处仓库的 git 环境变量和 `AIGIT_DIR`。
-pub fn command(cwd: &Path) -> Command {
-    let mut cmd = Command::new(exe());
+/// 在 `cwd` 里准备一条 aigit 命令，允许指定可执行路径（`None` 时走 `exe()`）；
+/// 去掉全部指向别处仓库的 git 环境变量和 `AIGIT_DIR`，保留 `AIGIT_HOOK` 等调用上下文。
+pub fn command_with(cwd: &Path, exe_override: Option<&OsStr>) -> Command {
+    let program = exe_override.map(OsString::from).unwrap_or_else(exe);
+    let mut cmd = Command::new(program);
     cmd.current_dir(cwd);
     for var in crate::git::LOCATION_VARS {
         cmd.env_remove(var);
     }
     cmd.env_remove("AIGIT_DIR");
     cmd
+}
+
+/// 在 `cwd` 里准备一条 aigit 命令，去掉全部指向别处仓库的 git 环境变量和 `AIGIT_DIR`。
+pub fn command(cwd: &Path) -> Command {
+    command_with(cwd, None)
+}
+
+/// 跑起来等它结束；`input` 另起线程写进标准输入，避免双向管道写满死锁。
+/// 没能启动时返回 `aigit` 错误（含程序名）。
+pub fn output_result(cmd: &mut Command, input: Option<&[u8]>) -> crate::Result<crate::git::Out> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let out = crate::util::spawn_with_input(cmd, input)
+        .map_err(|e| crate::Error::new("aigit", format!("无法启动 {program}：{e}")))?;
+    Ok(crate::git::Out {
+        code: out.status.code().unwrap_or(-1),
+        stdout: out.stdout,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
 }
 
 /// 跑起来等它结束；`input` 另起线程写进标准输入，避免双向管道写满死锁。没能运行是 `None`。
@@ -212,12 +233,11 @@ pub fn set_points(cwd: &Path, name: &str, points: &[&str], on: bool) -> crate::R
         }
         return Ok(res);
     }
-    let code = match value["error"].as_str() {
-        Some("not_a_repo") => "not_a_repo",
-        Some("usage") => "usage",
-        Some("git") => "git",
-        _ => "aigit",
-    };
+    let code: Cow<'static, str> = value["error"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|s| Cow::Owned(s.to_string()))
+        .unwrap_or(Cow::Borrowed("aigit"));
     let msg = value["message"]
         .as_str()
         .filter(|m| !m.is_empty())
@@ -249,8 +269,13 @@ pub fn hold(dir: &Path, key: &str, secs: Option<u64>) -> crate::Result<Value> {
     match json(dir, &args) {
         Some((true, value)) if crate::center::is_ok_response(&value) => Ok(value),
         Some((_, value)) => {
+            let code: Cow<'static, str> = value["error"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| Cow::Owned(s.to_string()))
+                .unwrap_or(Cow::Borrowed("aigit"));
             let message = value["message"].as_str().unwrap_or("aigit hold 没有成功");
-            crate::err("aigit", message.to_string())
+            crate::err(code, message.to_string())
         }
         None => crate::err("aigit", "没能运行 aigit hold"),
     }
@@ -400,6 +425,54 @@ mod tests {
             cmd.env(var, tmp.join(format!("poison-{var}")));
         }
         let out = cmd.output().unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "child failed: {text}");
+        assert!(text.contains("1 passed"), "child did not run test: {text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn set_points_preserves_unknown_error_codes_verbatim() {
+        const CHILD: &str = "AIGIT_KIT_SET_POINTS_ERR_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = std::path::PathBuf::from(std::env::var_os("AIGIT_KIT_TEST_DIR").unwrap());
+            let err = super::set_points(&dir, "demo", &["--status"], true).unwrap_err();
+            assert_eq!(err.code, "plugin_not_found");
+            assert_eq!(err.message, "找不到插件程序");
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aigit-kit-set-points-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake = tmp.join("fake-aigit");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nprintf '{\"ok\":false,\"error\":\"plugin_not_found\",\"message\":\"找不到插件程序\"}\\n'\nexit 1\n",
+        )
+        .unwrap();
+        crate::platform::set_executable(&fake).unwrap();
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "aigit::tests::set_points_preserves_unknown_error_codes_verbatim",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("AIGIT_KIT_TEST_DIR", &tmp)
+            .env("AIGIT_EXE", &fake)
+            .output()
+            .unwrap();
         let _ = std::fs::remove_dir_all(&tmp);
         let text = format!(
             "{}{}",

@@ -8,7 +8,6 @@ use aigit_setup::plan::{self, SetupOpts};
 use aigit_setup::remove::{self, RemoveOpts};
 use aigit_setup::{PROGRAM, render};
 use clap::{Parser, Subcommand};
-use serde_json::json;
 
 #[derive(Parser)]
 #[command(
@@ -76,36 +75,9 @@ enum Cmd {
     OnEvent,
 }
 
-fn wants_json_from_args() -> bool {
-    std::env::args_os()
-        .skip(1)
-        .take_while(|a| a != "--")
-        .any(|a| a == "--json")
-}
-
 fn main() {
     aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    let cli = match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(e) => {
-            if matches!(
-                e.kind(),
-                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
-            ) {
-                e.exit();
-            }
-            if wants_json_from_args() {
-                out::line(json!({
-                    "ok": false,
-                    "error": "usage",
-                    "message": e.to_string().trim(),
-                    "data": null,
-                }));
-                std::process::exit(2);
-            }
-            e.exit();
-        }
-    };
+    let cli: Cli = aigit_plugin_kit::cli::parse(&[]);
 
     match dispatch(&cli) {
         Ok(code) => std::process::exit(code),

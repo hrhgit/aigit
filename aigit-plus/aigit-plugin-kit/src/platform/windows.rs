@@ -69,6 +69,17 @@ unsafe extern "system" {
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
     fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+    fn GetComputerNameW(buf: *mut u16, size: *mut u32) -> i32;
+}
+
+pub fn hostname() -> Option<String> {
+    let mut buf = [0u16; 256];
+    let mut size = buf.len() as u32;
+    // SAFETY: `buf` is valid for `size` UTF-16 code units during the call.
+    if unsafe { GetComputerNameW(buf.as_mut_ptr(), &mut size) } != 0 {
+        return String::from_utf16(&buf[..size as usize]).ok();
+    }
+    std::env::var("COMPUTERNAME").ok()
 }
 
 fn pathext_list() -> Vec<String> {
@@ -89,7 +100,7 @@ fn pathext_list() -> Vec<String> {
 pub fn on_path_in(name: &str, path_var: &OsStr) -> Option<PathBuf> {
     let has_ext = Path::new(name).extension().is_some();
     let exts = pathext_list();
-    for dir in std::env::split_paths(path_var) {
+    for dir in std::env::split_paths(path_var).filter(|d| d.is_absolute()) {
         if has_ext {
             let exact = dir.join(name);
             if exact.is_file() {

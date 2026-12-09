@@ -10,6 +10,7 @@ pub use stream::{Stream, StreamBreak};
 
 use crate::{Error, Result};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
@@ -30,63 +31,16 @@ pub fn is_ok_response(said: &Value) -> bool {
     }
 }
 
-/// aigit 回答里的错误码，换成插件这边的（认不出的算 `aigit`）。
-fn code_str(raw: Option<&str>) -> &'static str {
-    match raw {
-        Some("not_a_repo") => "not_a_repo",
-        Some("not_initialized") => "not_initialized",
-        Some("not_aigit") => "not_aigit",
-        Some("usage") => "usage",
-        Some("not_found") => "not_found",
-        Some("protocol") => "protocol",
-        Some("rejected") => "rejected",
-        Some("canceled") => "canceled",
-        Some("git") => "git",
-        Some("plugin_not_found") => "plugin_not_found",
-        Some("cancel_refused") => "cancel_refused",
-        Some("cancel_pending") => "cancel_pending",
-        Some("cannot_cancel") => "cannot_cancel",
-        Some("stale") => "stale",
-        Some("closed") => "closed",
-        Some("conflict") => "conflict",
-        Some("landing_outside") => "landing_outside",
-        Some("rewound") => "rewound",
-        Some("main_moved") => "main_moved",
-        Some("replaced") => "replaced",
-        Some("not_fast_forward") => "not_fast_forward",
-        Some("unrelated") => "unrelated",
-        Some("timed_out") => "timed_out",
-        Some("no_main") => "no_main",
-        Some("not_on_main") => "not_on_main",
-        Some("reverted") => "reverted",
-        Some("held") => "held",
-        Some("changed") => "changed",
-        Some("path") => "path",
-        Some("no_paths") => "no_paths",
-        Some("submodule") => "submodule",
-        Some("io") => "io",
-        Some("db") => "db",
-        Some("json") => "json",
-        Some("digest") => "digest",
-        Some("bad_ref") => "bad_ref",
-        Some("nested") => "nested",
-        Some("format") => "format",
-        Some("exists") => "exists",
-        Some("no_branch") => "no_branch",
-        Some("name") => "name",
-        Some("invalid") => "invalid",
-        Some("ambiguous") => "ambiguous",
-        Some("state") => "state",
-        Some("busy") => "busy",
-        Some("config") => "config",
-        Some("lock") => "lock",
-        Some("command_failed") => "command_failed",
-        _ => "aigit",
+/// 原样取出中心回答里的错误码；缺失或为空时兜底成 `"aigit"`。
+fn code_from_raw(raw: Option<&str>) -> Cow<'static, str> {
+    match raw.filter(|s| !s.is_empty()) {
+        Some(s) => Cow::Owned(s.to_string()),
+        None => Cow::Borrowed("aigit"),
     }
 }
 
-fn code(said: &Value) -> &'static str {
-    code_str(said["error"].as_str())
+fn code(said: &Value) -> Cow<'static, str> {
+    code_from_raw(said["error"].as_str())
 }
 
 /// 中心不照办时的回答：错误码、给人看的话和 `data`，原样给出，调用方按错误码分开处理
@@ -111,7 +65,12 @@ impl Refused {
     }
 
     fn into_error(self) -> Error {
-        Error::new(code_str(Some(&self.code)), self.message)
+        let code = if self.code.is_empty() {
+            Cow::Borrowed("aigit")
+        } else {
+            Cow::Owned(self.code)
+        };
+        Error::new(code, self.message)
     }
 }
 

@@ -169,7 +169,9 @@ fn apply(sim: &mut Sim, op: Op, step: usize) {
             );
             sim.trace.push(format!(
                 "  at {change} -> {:?}",
-                r.as_ref().map(|v| v["mail"].clone()).map_err(|e| e.code)
+                r.as_ref()
+                    .map(|v| v["mail"].clone())
+                    .map_err(|e| e.code.as_ref())
             ));
             if let Ok(v) = r
                 && let Some(id) = v["mail"].as_i64()
