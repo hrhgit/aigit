@@ -37,9 +37,9 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     // Read-only: event updates (`main`, conflicts, finished landings, queue
     // alarms) are already persisted by `on-event` and hooks, so `status` never
     // spawns per-directory refreshes.
-    let states = state::all(&data);
+    let states = state::all_for_status(&data);
     let config = OnceCell::new();
-    let get_config = || config.get_or_init(|| Config::load(&place.root));
+    let get_config = || config.get_or_init(|| Config::load_for(&place));
     let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
     let dirs: Vec<Value> = if fast_plugin {
         states

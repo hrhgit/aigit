@@ -159,13 +159,22 @@ fn finish_turn(call: &Call, mut locked: Locked, standalone_agent: Option<String>
     };
     let allow_check = !bg_running && !failed && settled.is_none();
 
+    let config = std::cell::OnceCell::new();
+    let get_config = || config.get_or_init(|| Config::load_for(&call.place));
     let (mut asked, publish_ok) =
         publish_and_land_at_turn_end(call, &mut locked.state, bg_running, can_land, allow_check);
     if !turn_unfinished && asked.is_none() {
         asked = locked.state.landing.requests.last().map(|r| r.entry);
     }
     if let Some(entry) = asked {
-        locked = match wait_for_landing(call, locked, entry, &snap_session, snap_seq) {
+        locked = match wait_for_landing(
+            call,
+            locked,
+            entry,
+            &snap_session,
+            snap_seq,
+            get_config().turn_end_wait,
+        ) {
             Some(locked) => locked,
             None => return Reply::Nothing,
         };
@@ -200,7 +209,11 @@ fn finish_turn(call: &Call, mut locked: Locked, standalone_agent: Option<String>
         if !continued {
             conflict::at_turn_end(state, mine);
         }
-        let wait = confirm_wait(call, state);
+        let wait = if state.inbox.words.iter().any(|w| state.awaits(w)) {
+            get_config().wait
+        } else {
+            Wait::default()
+        };
         if wait != Wait::default() {
             locked = match wait_confirmed(call, locked, mine, wait, &snap_session, snap_seq) {
                 Some(locked) => locked,
@@ -237,18 +250,21 @@ fn wait_for_landing(
     entry: i64,
     snap_session: &Option<String>,
     snap_seq: u64,
+    limit: Duration,
 ) -> Option<Locked> {
     let land_env_before = locked.state.alarm_text("land_env").map(str::to_string);
-    let limit = || Config::load(&call.place.root).turn_end_wait;
-    let wait = || timing::wait(&call.aigit, entry, limit());
-    locked = match locked.pause(&call.place.data(), wait) {
+    let mut waited = None;
+    locked = match locked.pause(&call.place.data(), || {
+        waited = timing::wait(&call.aigit, entry, limit);
+    }) {
         Ok(relocked) => relocked,
         Err(e) => {
             eprintln!("aigit-agent: {e}");
             return None;
         }
     };
-    let printed_env_fault = timing::results_with_mode(&mut locked.state, &call.aigit, None, true);
+    let printed_env_fault =
+        timing::results_with_mode(&mut locked.state, &call.aigit, None, true, waited.as_ref());
     main_after_landing(call, &mut locked.state);
     report_raced_land_env(
         &mut locked.state,

@@ -8,6 +8,48 @@ use crate::contract::HookEvent;
 
 /// The most files whose writers (or per-agent seen entries) are remembered.
 const MAX_WRITERS: usize = 4096;
+/// The most subagent lineage entries remembered in one session (M-10).
+const MAX_AGENTS: usize = 512;
+
+/// Pick the oldest eviction victim from `order` (LRU) skipping protected paths,
+/// falling back to the first non-protected key in `map` if `order` was incomplete.
+fn pick_lru_victim(
+    order: &mut Vec<String>,
+    map: &std::collections::BTreeMap<String, String>,
+    batch: &[String],
+    files: &[String],
+) -> Option<String> {
+    if let Some(pos) = order
+        .iter()
+        .position(|k| map.contains_key(k) && !batch.contains(k) && !files.contains(k))
+    {
+        return Some(order.remove(pos));
+    }
+    if let Some(pos) = order.iter().position(|k| map.contains_key(k)) {
+        return Some(order.remove(pos));
+    }
+    map.keys()
+        .find(|k| !batch.contains(k) && !files.contains(k))
+        .or_else(|| map.keys().next())
+        .cloned()
+}
+
+/// Record `file` as recently used in `order`; returns `true` if `order` changed.
+/// To keep repeated hot reads zero-write, files already in the newest half stay put.
+fn touch_lru(order: &mut Vec<String>, file: &str, force_new: bool) -> bool {
+    if force_new {
+        order.push(file.to_string());
+        return true;
+    }
+    if let Some(pos) = order.iter().rposition(|k| k == file) {
+        if pos * 2 >= order.len() {
+            return false;
+        }
+        order.remove(pos);
+    }
+    order.push(file.to_string());
+    true
+}
 
 impl DirState {
     /// A subagent seen: remember its superior when the host tells it.
@@ -23,29 +65,66 @@ impl DirState {
             (Some(parent), false) if parent != id => parent.clone(),
             _ => return,
         };
+        if !self.session.agents.contains_key(id) && self.session.agents.len() >= MAX_AGENTS {
+            let victim = self
+                .session
+                .agents
+                .keys()
+                .find(|k| {
+                    !self
+                        .inbox
+                        .words
+                        .iter()
+                        .any(|w| w.owner.as_deref() == Some(k.as_str()))
+                        && !self.session.writers.values().any(|w| w == *k)
+                })
+                .or_else(|| self.session.agents.keys().next())
+                .cloned();
+            if let Some(v) = victim {
+                self.session.agents.remove(&v);
+            }
+        }
         self.session.agents.insert(id.clone(), parent);
     }
 
     /// Record that `agent` read or wrote `files` while `HEAD` was `head`, so
     /// later catch-ups know which files were already in that agent's context.
+    /// Evicts by LRU order (`seen_order`) rather than alphabetically (M-10).
     pub fn note_seen(&mut self, agent: &str, head: &str, files: &[String]) {
         if head.is_empty() || files.is_empty() {
             return;
         }
         let batch = &self.landing.batch;
         let seen = self.session.seen.entry(agent.to_string()).or_default();
+        let order = self
+            .session
+            .seen_order
+            .entry(agent.to_string())
+            .or_default();
+        let mut dirty = false;
         for file in files {
-            if !seen.contains_key(file) && seen.len() >= MAX_WRITERS {
-                let victim = seen
-                    .keys()
-                    .find(|k| !batch.contains(k) && !files.contains(k))
-                    .or_else(|| seen.keys().next())
-                    .cloned();
-                if let Some(victim) = victim {
-                    seen.remove(&victim);
+            if let Some(prev) = seen.get(file) {
+                let head_changed = prev != head;
+                if head_changed {
+                    seen.insert(file.clone(), head.to_string());
+                    dirty = true;
                 }
+                if touch_lru(order, file, false) {
+                    dirty = true;
+                }
+                continue;
+            }
+            if seen.len() >= MAX_WRITERS
+                && let Some(victim) = pick_lru_victim(order, seen, batch, files)
+            {
+                seen.remove(&victim);
             }
             seen.insert(file.clone(), head.to_string());
+            touch_lru(order, file, true);
+            dirty = true;
+        }
+        if dirty {
+            self.session.seen_dirty = true;
         }
     }
 
@@ -59,23 +138,29 @@ impl DirState {
         }
     }
 
-    /// `agent` changed `files`.
+    /// `agent` changed `files`. Evicts by LRU order (`writers_order`, M-10).
     pub fn wrote(&mut self, agent: &str, files: &[String]) {
+        let mut dirty = false;
         for file in files {
-            if !self.session.writers.contains_key(file) && self.session.writers.len() >= MAX_WRITERS
+            let existed = self.session.writers.contains_key(file);
+            if !existed
+                && self.session.writers.len() >= MAX_WRITERS
+                && let Some(victim) = pick_lru_victim(
+                    &mut self.session.writers_order,
+                    &self.session.writers,
+                    &self.landing.batch,
+                    files,
+                )
             {
-                let victim = self
-                    .session
-                    .writers
-                    .keys()
-                    .find(|k| !self.landing.batch.contains(k) && !files.contains(k))
-                    .or_else(|| self.session.writers.keys().next())
-                    .cloned();
-                if let Some(victim) = victim {
-                    self.session.writers.remove(&victim);
-                }
+                self.session.writers.remove(&victim);
             }
             self.session.writers.insert(file.clone(), agent.to_string());
+            if touch_lru(&mut self.session.writers_order, file, !existed) {
+                dirty = true;
+            }
+        }
+        if dirty {
+            self.session.seen_dirty = true;
         }
     }
 
@@ -126,12 +211,25 @@ impl DirState {
     }
 
     /// `agent` is told words owned by `owner`: its own, those of agents
-    /// below it, and words nobody owns yet.
+    /// below it, and words nobody owns yet. Zero-allocation walk matching `chain` (M-23).
     pub fn hears(&self, agent: &str, owner: Option<&str>) -> bool {
-        match owner {
-            None => true,
-            Some(owner) => owner == agent || self.chain(owner).iter().any(|a| a == agent),
+        let Some(owner) = owner else {
+            return true;
+        };
+        if owner == agent || agent == MAIN {
+            return true;
         }
+        let mut at = owner;
+        for _ in 0..32 {
+            if at == MAIN {
+                return false;
+            }
+            at = self.session.agents.get(at).map_or(MAIN, String::as_str);
+            if at == agent {
+                return true;
+            }
+        }
+        false
     }
 
     /// A subagent is over. Its todos go to `heir` (its superior), its notes
@@ -157,7 +255,11 @@ impl DirState {
             }
         }
         self.session.agents.remove(agent);
-        self.session.seen.remove(agent);
+        if self.session.seen.remove(agent).is_some()
+            | self.session.seen_order.remove(agent).is_some()
+        {
+            self.session.seen_dirty = true;
+        }
         self.session.last_files.remove(agent);
         self.session.deferred_notes.retain(|n| n.agent != agent);
         self.landing.subagent_steps.remove(agent);
@@ -296,5 +398,56 @@ mod tests {
         assert!(s.session.seen.contains_key(MAIN));
         assert!(!s.session.last_files.contains_key("b"));
         assert_eq!(s.session.last_files[MAIN], vec!["m".to_string()]);
+    }
+
+    #[test]
+    fn m10_seen_and_writers_evict_lru_not_alphabetically() {
+        let mut s = DirState::fresh("/w");
+        // Insert Cargo.toml early, fill up to MAX_WRITERS with z-prefixed cold files,
+        // then re-touch Cargo.toml so it becomes newest before overflowing by 1.
+        s.note_seen(MAIN, "h1", &["Cargo.toml".into()]);
+        s.wrote(MAIN, &["Cargo.toml".into()]);
+        for i in 0..(MAX_WRITERS - 1) {
+            let p = format!("z/file_{i:04}.rs");
+            s.note_seen(MAIN, "h1", std::slice::from_ref(&p));
+            s.wrote(MAIN, std::slice::from_ref(&p));
+        }
+        // Re-touch Cargo.toml (currently at index 0, older half) -> moves to newest.
+        s.note_seen(MAIN, "h1", &["Cargo.toml".into()]);
+        s.wrote(MAIN, &["Cargo.toml".into()]);
+        // Overflow by 1: z/file_0000.rs (oldest) must be evicted, NOT Cargo.toml!
+        s.note_seen(MAIN, "h1", &["zz/new.rs".into()]);
+        s.wrote(MAIN, &["zz/new.rs".into()]);
+
+        let seen = &s.session.seen[MAIN];
+        assert_eq!(seen.len(), MAX_WRITERS);
+        assert!(
+            seen.contains_key("Cargo.toml"),
+            "hot Cargo.toml must survive LRU eviction"
+        );
+        assert!(
+            !seen.contains_key("z/file_0000.rs"),
+            "oldest cold entry must be evicted"
+        );
+        assert_eq!(s.session.writers.len(), MAX_WRITERS);
+        assert!(s.session.writers.contains_key("Cargo.toml"));
+        assert!(!s.session.writers.contains_key("z/file_0000.rs"));
+    }
+
+    #[test]
+    fn m23_hears_matches_chain_including_cycles_and_unknown_parent() {
+        let mut s = state();
+        s.session.agents.insert("cyc1".into(), "cyc2".into());
+        s.session.agents.insert("cyc2".into(), "cyc1".into());
+        for owner in [MAIN, "a", "b", "c", "u", "cyc1", "cyc2"] {
+            let chain = s.chain(owner);
+            for caller in [MAIN, "a", "b", "c", "u", "cyc1", "cyc2"] {
+                assert_eq!(
+                    s.hears(caller, Some(owner)),
+                    caller == owner || chain.iter().any(|x| x == caller),
+                    "mismatch for caller={caller:?} owner={owner:?}"
+                );
+            }
+        }
     }
 }

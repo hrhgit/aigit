@@ -12,7 +12,7 @@ use super::place::Place;
 use super::run::{Aigit, MAIN_REF, git, now};
 use super::state::{DirState, Request};
 use super::word::CORE;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
 pub use super::check_cmd::{is_check, is_check_lazy};
@@ -73,7 +73,7 @@ pub fn land(
     if asked || same_rejected {
         return Landing::Nothing;
     }
-    if same_as_main(place, look, version) {
+    if same_as_main(state, place, look, version) {
         state.landing.landed_version = Some(version.to_string());
         state.landing.clear_batch();
         state.landing.checked_version = None;
@@ -108,17 +108,86 @@ pub fn land(
     Landing::Asked(id)
 }
 
-/// The version holds exactly what main holds: nothing to land.
-fn same_as_main(place: &Place, look: &Look, version: &str) -> bool {
-    let main = look.main.as_deref().unwrap_or(MAIN_REF);
-    let (ours, main) = (format!("{version}^{{tree}}"), format!("{main}^{{tree}}"));
-    git(&place.root, &["rev-parse", &ours, &main]).is_ok_and(|out| {
-        let trees: Vec<&str> = out.lines().collect();
-        trees.len() == 2 && trees[0] == trees[1]
-    })
+/// The version holds exactly what main holds: nothing to land. Reuses
+/// `look.version_tree` and cached `state.repo.main_tree` when `main` has not
+/// moved to avoid spawning `git rev-parse` on every landing (M-22).
+fn same_as_main(state: &mut DirState, place: &Place, look: &Look, version: &str) -> bool {
+    let ours_known = look
+        .version
+        .as_deref()
+        .filter(|v| *v == version)
+        .and(look.version_tree.as_deref());
+    let main_commit = look.main.as_deref();
+    let main_cached = main_commit.and_then(|m| {
+        state
+            .repo
+            .main_tree
+            .as_ref()
+            .filter(|(cm, _)| cm == m)
+            .map(|(_, tree)| tree.as_str())
+    });
+    if let (Some(ours), Some(main_tree)) = (ours_known, main_cached) {
+        return ours == main_tree;
+    }
+    let main_ref = main_commit.unwrap_or(MAIN_REF);
+    let main_expr = format!("{main_ref}^{{tree}}");
+    if let Some(ours) = ours_known {
+        let Ok(main_tree) = git(&place.root, &["rev-parse", &main_expr]) else {
+            return false;
+        };
+        if let Some(m) = main_commit {
+            state.repo.main_tree = Some((m.to_string(), main_tree.clone()));
+        }
+        return ours == main_tree;
+    }
+    let ours_expr = format!("{version}^{{tree}}");
+    let Ok(out) = git(&place.root, &["rev-parse", &ours_expr, &main_expr]) else {
+        return false;
+    };
+    let trees: Vec<&str> = out.lines().collect();
+    if trees.len() != 2 {
+        return false;
+    }
+    if let Some(m) = main_commit {
+        state.repo.main_tree = Some((m.to_string(), trees[1].to_string()));
+    }
+    trees[0] == trees[1]
 }
 
-/// Event kinds irrelevant when establishing a wait cursor for a landing entry.
+/// Wait up to `limit` for a landing to finish in a single `aigit queue wait`
+/// subprocess, returning the latest entry JSON so callers avoid a second
+/// `request entry` subprocess (M-22).
+pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
+    let timeout = if limit.is_zero() {
+        0
+    } else {
+        limit.as_secs().max(1)
+    };
+    match aigit.queue_wait(entry, timeout, true) {
+        Ok((_, val)) => {
+            // 兼容过渡：旧版 `aigit` 不含 `queue wait` 子命令时会返回 `usage`，
+            // 回退到旧的 `events --wait` + `entry` 轮询。
+            // 删除条件：确认所有已部署的 `aigit` 都包含 `aigit queue wait` 后删掉 `wait_legacy`。
+            if val["error"].as_str() == Some("usage") {
+                return wait_legacy(aigit, entry, limit);
+            }
+            if val["error"].as_str() == Some("not_found") {
+                return Some(json!({"entry": entry, "state": "canceled"}));
+            }
+            val.get("entry")
+                .filter(|v| v.is_object())
+                .or_else(|| {
+                    val.get("data")
+                        .and_then(|d| d.get("entry"))
+                        .filter(|v| v.is_object())
+                })
+                .cloned()
+        }
+        Err(_) => None,
+    }
+}
+
+/// Event kinds irrelevant when establishing a legacy wait cursor.
 const WAIT_EXCLUDED_EVENTS: &[&str] = &[
     "main_advanced",
     "landings_dropped",
@@ -129,8 +198,6 @@ const WAIT_EXCLUDED_EVENTS: &[&str] = &[
     "conflict_cleared",
 ];
 
-/// Latest event sequence number for `change`, skipping noisy global events and
-/// bounding pagination by `until` so large histories cannot overrun `turnEndWait`.
 fn latest_seq(aigit: &Aigit, change: &str, until: Instant) -> Option<i64> {
     let mut since = 0i64;
     loop {
@@ -155,13 +222,16 @@ fn latest_seq(aigit: &Aigit, change: &str, until: Instant) -> Option<i64> {
     }
 }
 
-/// Wait up to `limit` for a landing to finish. Uses `aigit events --wait` when
-/// waiting >= 1s so turn-end waiting does not spawn 10 processes/sec.
-pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
+fn wait_legacy(aigit: &Aigit, entry: i64, limit: Duration) -> Option<Value> {
     let until = Instant::now() + limit;
     let first = aigit.request(&json!({"op": "entry", "entry": entry}));
-    if first.as_ref().is_ok_and(outcome::entry_done) || limit.is_zero() {
-        return;
+    if let Ok(val) = &first
+        && (outcome::entry_done(val) || limit.is_zero())
+    {
+        return Some(val.clone());
+    }
+    if limit.is_zero() {
+        return None;
     }
     let change = first
         .as_ref()
@@ -173,18 +243,16 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
         Some((c, seq))
     });
     if cursor.is_some()
-        && aigit
-            .request(&json!({"op": "entry", "entry": entry}))
-            .as_ref()
-            .is_ok_and(outcome::entry_done)
+        && let Ok(val) = aigit.request(&json!({"op": "entry", "entry": entry}))
+        && outcome::entry_done(&val)
     {
-        return;
+        return Some(val);
     }
 
     loop {
         let remaining = until.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return;
+            return None;
         }
         if let Some((change, since)) = cursor.as_mut()
             && remaining >= Duration::from_secs(1)
@@ -203,12 +271,10 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
             ]) {
                 Ok(ev) => {
                     *since = ev["next"].as_i64().unwrap_or(*since);
-                    if aigit
-                        .request(&json!({"op": "entry", "entry": entry}))
-                        .as_ref()
-                        .is_ok_and(outcome::entry_done)
+                    if let Ok(val) = aigit.request(&json!({"op": "entry", "entry": entry}))
+                        && outcome::entry_done(&val)
                     {
-                        return;
+                        return Some(val);
                     }
                     continue;
                 }
@@ -218,12 +284,10 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
             }
         }
         std::thread::sleep(remaining.min(Duration::from_millis(200)));
-        if aigit
-            .request(&json!({"op": "entry", "entry": entry}))
-            .as_ref()
-            .is_ok_and(outcome::entry_done)
+        if let Ok(val) = aigit.request(&json!({"op": "entry", "entry": entry}))
+            && outcome::entry_done(&val)
         {
-            return;
+            return Some(val);
         }
     }
 }
@@ -233,17 +297,19 @@ pub fn wait(aigit: &Aigit, entry: i64, limit: Duration) {
 /// vs environment fault via `outcome::apply_entry_outcome`. Any queue alarm
 /// for a finished entry is withdrawn.
 pub fn results(state: &mut DirState, aigit: &Aigit, look: Option<&Look>) {
-    let _ = results_with_mode(state, aigit, look, false);
+    let _ = results_with_mode(state, aigit, look, false, None);
 }
 
 /// Same as [`results`], with `from_turn_end` indicating this check ran at the
-/// end of a turn right after `wait`. Returns `true` if a `land_env` notice was
-/// printed directly on stderr during this check.
+/// end of a turn right after `wait`. Reuses `prefetched` (returned by `wait`)
+/// when it matches an entry id, avoiding a redundant `request entry` (M-22).
+/// Returns `true` if a `land_env` notice was printed directly on stderr.
 pub fn results_with_mode(
     state: &mut DirState,
     aigit: &Aigit,
     look: Option<&Look>,
     from_turn_end: bool,
+    prefetched: Option<&Value>,
 ) -> bool {
     let entries: Vec<(i64, String)> = state
         .landing
@@ -253,16 +319,21 @@ pub fn results_with_mode(
         .collect();
     let mut printed_env_fault = false;
     for (entry_id, version) in &entries {
-        let known = look
-            .and_then(|l| l.queue.as_ref())
-            .filter(|(entry, _, _)| entry == entry_id)
-            .map(|(_, st, _)| st.clone());
-        let (st, reason_code, reason_text, entry_main) = match known {
-            Some(st) if !matches!(st.as_str(), "rejected" | "canceled") => {
-                (st, String::new(), String::new(), None)
-            }
-            _ => fetch_entry_outcome(aigit, *entry_id),
-        };
+        let (st, reason_code, reason_text, entry_main) =
+            if let Some(e) = prefetched.filter(|e| e["entry"].as_i64() == Some(*entry_id)) {
+                extract_entry_outcome(e)
+            } else {
+                let known = look
+                    .and_then(|l| l.queue.as_ref())
+                    .filter(|(entry, _, _)| entry == entry_id)
+                    .map(|(_, st, _)| st.clone());
+                match known {
+                    Some(st) if !matches!(st.as_str(), "rejected" | "canceled") => {
+                        (st, String::new(), String::new(), None)
+                    }
+                    _ => fetch_entry_outcome(aigit, *entry_id),
+                }
+            };
         let main_ref = entry_main
             .as_deref()
             .or_else(|| look.and_then(|l| l.main.as_deref()));
@@ -359,14 +430,18 @@ fn apply_fetched_outcome(
     )
 }
 
+fn extract_entry_outcome(e: &Value) -> (String, String, String, Option<String>) {
+    (
+        e["state"].as_str().unwrap_or("").to_string(),
+        e["reason"].as_str().unwrap_or("").to_string(),
+        outcome::why(e),
+        e["detail"]["main"].as_str().map(str::to_string),
+    )
+}
+
 fn fetch_entry_outcome(aigit: &Aigit, entry: i64) -> (String, String, String, Option<String>) {
     match aigit.request(&json!({"op": "entry", "entry": entry})) {
-        Ok(e) => (
-            e["state"].as_str().unwrap_or("").to_string(),
-            e["reason"].as_str().unwrap_or("").to_string(),
-            outcome::why(&e),
-            e["detail"]["main"].as_str().map(str::to_string),
-        ),
+        Ok(e) => extract_entry_outcome(&e),
         Err(e) if e.starts_with("not_found") => {
             ("canceled".into(), String::new(), String::new(), None)
         }

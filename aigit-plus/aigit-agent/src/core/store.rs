@@ -5,8 +5,13 @@
 //! rename. Non-`NotFound` read errors propagate so transient IO errors never
 //! overwrite live state with a blank file (M-12).
 
-use super::state::{DirState, FORMAT};
+use super::seen_store;
+use super::state::{
+    Background, DirState, FORMAT, Inbox, LandingTrack, MainConflict, RepoTrack, Request, Session,
+    Woken,
+};
 use crate::platform;
+use serde::Deserialize;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -95,7 +100,15 @@ impl Locked {
     /// Write the state back. `durable`: wait for the disk, for what is
     /// about to be told as done to someone outside.
     pub fn save(&self, durable: bool) -> Result<(), String> {
-        write_atomic(&self.path, &self.state, durable)
+        write_atomic(&self.path, &self.state, durable, durable)?;
+        seen_store::save_if_dirty(&self.path, &self.state.session, durable)
+    }
+
+    /// Write the state back with `file.sync_all()` + atomic rename, deferring
+    /// the parent directory `sync_all()` to a single batch [`sync_dirs`] call (M-01).
+    pub fn save_file_durable(&self) -> Result<(), String> {
+        write_atomic(&self.path, &self.state, true, false)?;
+        seen_store::save_if_dirty(&self.path, &self.state.session, true)
     }
 
     /// Let go of the lock while `meanwhile` runs (writing current state back
@@ -109,7 +122,7 @@ impl Locked {
         lock(data, &dir)
     }
 
-    /// Remove a deleted worktree's state file and read log. Lock files
+    /// Remove a deleted worktree's state file, sidecar, and read log. Lock files
     /// (`.lock` / `.wake.lock`) are intentionally left in place so concurrent
     /// `flock` callers never lock different inodes.
     pub fn remove(self, data: &Path) -> Result<(), String> {
@@ -119,10 +132,17 @@ impl Locked {
         {
             return Err(format!("没能删 {}：{e}", self.path.display()));
         }
+        seen_store::remove(&self.path);
         let read_log = home(data).join("reads").join(format!("{key}.log"));
         let _ = fs::remove_file(read_log);
         Ok(())
     }
+}
+
+/// Fsync `<data>/agent/dirs` once after a batch of [`Locked::save_file_durable`] writes (M-01).
+pub fn sync_dirs(data: &Path) {
+    let dirs = home(data).join("dirs");
+    let _ = File::open(&dirs).and_then(|d| d.sync_all());
 }
 
 /// Take a non-blocking per-directory wake lock so concurrent `tell`/`on-event`
@@ -144,8 +164,18 @@ pub fn try_lock_wake(data: &Path, dir: &str) -> Result<Option<File>, String> {
     }
 }
 
-/// Take a directory's lock and read its state.
+/// Take a directory's lock and read its full state (including `<key>.seen.json`).
 pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
+    lock_inner(data, dir, true)
+}
+
+/// Take a directory's lock without loading `<key>.seen.json` (for `on-event`,
+/// `tell`, and `hold`, which do not read `session.seen`, M-10).
+pub fn lock_light(data: &Path, dir: &str) -> Result<Locked, String> {
+    lock_inner(data, dir, false)
+}
+
+fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
     let dirs = home(data).join("dirs");
     fs::create_dir_all(&dirs).map_err(|e| format!("没能建目录 {}：{e}", dirs.display()))?;
     let key = key(dir);
@@ -167,12 +197,49 @@ pub fn lock(data: &Path, dir: &str) -> Result<Locked, String> {
         }
     }
     let path = dirs.join(format!("{key}.json"));
-    let state = read(&path, dir)?;
+    let mut state = read(&path, dir)?;
+    if load_seen {
+        seen_store::load(&path, &mut state.session);
+    } else {
+        seen_store::check_legacy_inline(&path, &mut state.session);
+    }
     Ok(Locked {
         _lock: lock,
         path,
         state,
     })
+}
+
+/// Minimal state projection needed by `hold.rs` (skips `writers`, `words`,
+/// `seen`, etc. on 4 Hz polls, M-10).
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct HoldState {
+    pub background: Option<Background>,
+    pub ended: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct HoldFile {
+    format: u32,
+    dir: String,
+    session: HoldState,
+}
+
+/// Read only `session.background` and `session.ended` without taking the lock
+/// or parsing heavy maps (`hold.rs`, M-10).
+pub fn peek_hold_result(data: &Path, dir: &str) -> io::Result<Option<HoldState>> {
+    let path = state_path(data, dir);
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Ok(file) = serde_json::from_slice::<HoldFile>(&bytes) else {
+        return Ok(None);
+    };
+    Ok((file.format == FORMAT && file.dir == dir).then_some(file.session))
 }
 
 /// A directory's state as last written, without its lock; distinguishes
@@ -229,14 +296,19 @@ pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
     unreachable!()
 }
 
-fn write_atomic(path: &Path, state: &DirState, durable: bool) -> Result<(), String> {
+fn write_atomic(
+    path: &Path,
+    state: &DirState,
+    sync_file: bool,
+    sync_parent: bool,
+) -> Result<(), String> {
     let text = serde_json::to_vec(state).map_err(|e| e.to_string())?;
     let tmp = temp_path(path);
     let mut file = platform::create_private_file(&tmp)
         .map_err(|e| format!("没能写 {}：{e}", tmp.display()))?;
     let write_res = file
         .write_all(&text)
-        .and_then(|()| if durable { file.sync_all() } else { Ok(()) });
+        .and_then(|()| if sync_file { file.sync_all() } else { Ok(()) });
     drop(file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
@@ -246,12 +318,18 @@ fn write_atomic(path: &Path, state: &DirState, durable: bool) -> Result<(), Stri
         let _ = fs::remove_file(&tmp);
         return Err(format!("没能写 {}：{e}", path.display()));
     }
-    if durable && let Some(parent) = path.parent() {
+    if sync_parent && let Some(parent) = path.parent() {
         // Where directories cannot be opened this way the rename is as
         // durable as the system makes it.
         let _ = File::open(parent).and_then(|d| d.sync_all());
     }
     Ok(())
+}
+
+fn is_state_json(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".json") && !n.ends_with(".seen.json"))
 }
 
 /// Every directory's state, as last written (no locks taken).
@@ -262,9 +340,150 @@ pub fn all(data: &Path) -> Vec<DirState> {
     };
     let mut out: Vec<DirState> = entries
         .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+        .filter(|e| is_state_json(&e.path()))
         .filter_map(|e| serde_json::from_slice(&fs::read(e.path()).ok()?).ok())
         .filter(|s: &DirState| s.format == FORMAT)
+        .collect();
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    out
+}
+
+/// Lightweight per-directory metadata for `events.rs` target resolution (M-01/M-10).
+#[derive(Debug)]
+pub struct DirMeta {
+    pub dir: String,
+    pub change: Option<String>,
+    pub request_entries: Vec<i64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MetaFile {
+    format: u32,
+    dir: String,
+    repo: MetaRepo,
+    landing: MetaLanding,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MetaRepo {
+    change: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MetaLanding {
+    requests: Vec<MetaReq>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct MetaReq {
+    entry: i64,
+}
+
+/// Scan every directory's lightweight metadata once (skips `seen`, `writers`, `words`).
+pub fn all_meta(data: &Path) -> Vec<DirMeta> {
+    let dirs = home(data).join("dirs");
+    let Ok(entries) = fs::read_dir(&dirs) else {
+        return Vec::new();
+    };
+    let mut out: Vec<DirMeta> = entries
+        .flatten()
+        .filter(|e| is_state_json(&e.path()))
+        .filter_map(|e| serde_json::from_slice::<MetaFile>(&fs::read(e.path()).ok()?).ok())
+        .filter(|m| m.format == FORMAT)
+        .map(|m| DirMeta {
+            dir: m.dir,
+            change: m.repo.change,
+            request_entries: m.landing.requests.into_iter().map(|r| r.entry).collect(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.dir.cmp(&b.dir));
+    out
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StatusFile {
+    format: u32,
+    dir: String,
+    recovered: bool,
+    session: StatusSession,
+    repo: StatusRepo,
+    landing: StatusLanding,
+    inbox: Inbox,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StatusSession {
+    id: Option<String>,
+    ended: Option<u64>,
+    last_hook: u64,
+    idle: Option<u64>,
+    woken: Option<Woken>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StatusRepo {
+    change: Option<String>,
+    version: Option<String>,
+    version_tree: Option<String>,
+    main: Option<String>,
+    main_conflict: Option<MainConflict>,
+    blocked: u64,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct StatusLanding {
+    requests: Vec<Request>,
+    landed_version: Option<String>,
+}
+
+/// Read every directory's status-relevant fields without allocating `writers`,
+/// `seen`, `agents`, `last_files`, `opened`, or `batch` (M-10).
+pub fn all_for_status(data: &Path) -> Vec<DirState> {
+    let dirs = home(data).join("dirs");
+    let Ok(entries) = fs::read_dir(&dirs) else {
+        return Vec::new();
+    };
+    let mut out: Vec<DirState> = entries
+        .flatten()
+        .filter(|e| is_state_json(&e.path()))
+        .filter_map(|e| serde_json::from_slice::<StatusFile>(&fs::read(e.path()).ok()?).ok())
+        .filter(|s| s.format == FORMAT)
+        .map(|s| DirState {
+            format: s.format,
+            dir: s.dir,
+            recovered: s.recovered,
+            session: Session {
+                id: s.session.id,
+                ended: s.session.ended,
+                last_hook: s.session.last_hook,
+                idle: s.session.idle,
+                woken: s.session.woken,
+                ..Session::default()
+            },
+            repo: RepoTrack {
+                change: s.repo.change,
+                version: s.repo.version,
+                version_tree: s.repo.version_tree,
+                main: s.repo.main,
+                main_conflict: s.repo.main_conflict,
+                blocked: s.repo.blocked,
+                ..RepoTrack::default()
+            },
+            landing: LandingTrack {
+                requests: s.landing.requests,
+                landed_version: s.landing.landed_version,
+                ..LandingTrack::default()
+            },
+            inbox: s.inbox,
+        })
         .collect();
     out.sort_by(|a, b| a.dir.cmp(&b.dir));
     out

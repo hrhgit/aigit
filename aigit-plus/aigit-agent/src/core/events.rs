@@ -9,20 +9,28 @@ use super::conflict;
 use super::look::strings;
 use super::outcome::{self, EntryOutcome};
 use super::run::{Aigit, git, now};
-use super::state::{self, DirState};
+use super::state::{self, DirMeta, DirState};
 use super::word::{CORE, Word};
 use super::{wake, words};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// The key of the note on landings main was put back from.
 const DROPPED: &str = "dropped";
 
 /// The kinds of event that may change what an agent is to be told.
-const WANTED: &str = "conflict_found conflict_cleared landed rejected noop canceled waiting
+const WANTED: &str = "conflict_found conflict_cleared landed rejected noop canceled
     reverted closed main_advanced landings_dropped queue_alarm";
+
+/// Upper bound on concurrent per-directory workers in `on-event` (M-01/M-14).
+const MAX_WORKERS: usize = 8;
+/// Total time budget before `wake_all` stops starting new wake attempts (M-14).
+const WAKE_BUDGET: Duration = Duration::from_secs(10);
 
 /// Read the events on standard input; the exit code says whether they
 /// were taken care of.
@@ -49,40 +57,133 @@ pub fn on_event() -> i32 {
         .map(PathBuf::from)
         .unwrap_or_else(|| cwd.join("aigit"));
 
-    // Clean up deleted worktrees before marking so removed dirs never get stamped
-    // `stirred` or emit permanent phantom `waiting` alarms.
-    prune_missing(&data);
-
-    let (targets, change_dirs, current_open) = resolve_targets(&data, &cwd, &events);
-    let mut wake_dirs = Vec::new();
-    for dir in targets {
-        if !Path::new(&dir).is_dir() {
-            continue;
-        }
-        let Ok(mut locked) = state::lock(&data, &dir) else {
-            return 1;
-        };
-        locked.state.inbox.stirred.get_or_insert(now());
-        locked.state.inbox.stir_seq = locked.state.inbox.stir_seq.wrapping_add(1);
-        apply_events(
-            &mut locked.state,
-            &dir,
-            &events,
-            &change_dirs,
-            &current_open,
-        );
-        if wake::may_wake(&locked.state) {
-            wake_dirs.push(dir);
-        }
-        if locked.save(true).is_err() {
-            return 1;
-        }
+    // Clean up deleted worktrees in one lightweight metadata scan and reuse the
+    // live directory list for target resolution (M-01).
+    let live = prune_missing(&data);
+    let (targets, change_dirs, current_open) = resolve_targets(&cwd, live, &events);
+    let live_targets: Vec<String> = targets
+        .into_iter()
+        .filter(|dir| Path::new(dir).is_dir())
+        .collect();
+    if live_targets.is_empty() {
+        return 0;
     }
-    // Wake idle sessions after all durable state updates are persisted,
-    // outside directory locks and in parallel so slow hosts cannot starve other dirs
-    // or breach `aigit.eventTimeout`.
+
+    let (wake_dirs, saved, failed) =
+        update_targets(&data, &live_targets, &events, &change_dirs, &current_open);
+    if saved > 0 {
+        state::sync_dirs(&data);
+    }
+    // Wake idle sessions with pending todos after durable state updates are
+    // persisted, outside directory locks, with bounded concurrency and budget.
     wake_all(&data, &wake_dirs);
-    0
+    // Only fail the whole batch (triggering repo-wide backoff) when every
+    // target directory failed; isolate single-dir errors (M-14).
+    if failed == live_targets.len() { 1 } else { 0 }
+}
+
+/// Update each target directory (with bounded parallelism when multiple targets
+/// exist), returning `(wake_dirs, saved_count, failed_count)`.
+fn update_targets(
+    data: &Path,
+    targets: &[String],
+    events: &[Value],
+    change_dirs: &HashMap<String, BTreeSet<String>>,
+    current_open: &HashMap<String, Option<String>>,
+) -> (Vec<String>, usize, usize) {
+    if targets.len() == 1 {
+        let mut wake_dirs = Vec::new();
+        return match update_one(data, &targets[0], events, change_dirs, current_open) {
+            Ok((saved, should_wake)) => {
+                if should_wake {
+                    wake_dirs.push(targets[0].clone());
+                }
+                (wake_dirs, usize::from(saved), 0)
+            }
+            Err(()) => (wake_dirs, 0, 1),
+        };
+    }
+    let next = AtomicUsize::new(0);
+    let saved = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let wake_dirs = Mutex::new(Vec::new());
+    let workers = targets.len().min(MAX_WORKERS);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let next = &next;
+            let saved = &saved;
+            let failed = &failed;
+            let wake_dirs = &wake_dirs;
+            scope.spawn(move || {
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(dir) = targets.get(idx) else {
+                        break;
+                    };
+                    match update_one(data, dir, events, change_dirs, current_open) {
+                        Ok((did_save, should_wake)) => {
+                            if did_save {
+                                saved.fetch_add(1, Ordering::Relaxed);
+                            }
+                            if should_wake && let Ok(mut list) = wake_dirs.lock() {
+                                list.push(dir.clone());
+                            }
+                        }
+                        Err(()) => {
+                            failed.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let wake_dirs = wake_dirs.into_inner().unwrap_or_default();
+    (
+        wake_dirs,
+        saved.load(Ordering::Relaxed),
+        failed.load(Ordering::Relaxed),
+    )
+}
+
+/// Apply `events` to one directory and persist with file-level fsync.
+/// Returns `Ok((saved, should_wake))` or `Err(())` after logging the error.
+fn update_one(
+    data: &Path,
+    dir: &str,
+    events: &[Value],
+    change_dirs: &HashMap<String, BTreeSet<String>>,
+    current_open: &HashMap<String, Option<String>>,
+) -> Result<(bool, bool), ()> {
+    let mut locked = match state::lock_light(data, dir) {
+        Ok(locked) => locked,
+        Err(e) => {
+            eprintln!("aigit-agent: {dir}: {e}");
+            return Err(());
+        }
+    };
+    let all_seen = !events.is_empty()
+        && events.iter().all(|ev| {
+            let seq = ev["seq"].as_i64().unwrap_or(0);
+            seq > 0 && seq <= locked.state.inbox.event_seq
+        });
+    if all_seen && locked.state.inbox.stirred.is_some() {
+        let should_wake = wake::may_wake(&locked.state) && locked.state.inbox.wake_dirty;
+        return Ok((false, should_wake));
+    }
+    locked.state.inbox.stirred.get_or_insert(now());
+    locked.state.inbox.stir_seq = locked.state.inbox.stir_seq.wrapping_add(1);
+    apply_events(&mut locked.state, dir, events, change_dirs, current_open);
+    // Only invoke `wake::ring_dir` when this directory is wake-eligible AND
+    // actually holds an unfinished todo (or pending `wake_dirty` handoff),
+    // avoiding subprocess + fsync storms across idle 0-todo dirs (M-01).
+    let has_todo = locked.state.inbox.words.iter().any(|w| w.todo && !w.done())
+        || locked.state.inbox.wake_dirty;
+    let should_wake = has_todo && wake::may_wake(&locked.state);
+    if let Err(e) = locked.save_file_durable() {
+        eprintln!("aigit-agent: {dir}: {e}");
+        return Err(());
+    }
+    Ok((true, should_wake))
 }
 
 /// Apply all events in `events` relevant to `dir` in order, skipping any
@@ -313,11 +414,24 @@ fn wake_all(data: &Path, dirs: &[String]) {
             }
         }
         many => {
+            let next = AtomicUsize::new(0);
+            let deadline = Instant::now() + WAKE_BUDGET;
+            let workers = many.len().min(MAX_WORKERS);
             std::thread::scope(|scope| {
-                for dir in many {
+                for _ in 0..workers {
+                    let next = &next;
                     scope.spawn(move || {
-                        if let Err(e) = wake::ring_dir(data, dir) {
-                            eprintln!("aigit-agent: {e}");
+                        loop {
+                            if Instant::now() >= deadline {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(dir) = many.get(idx) else {
+                                break;
+                            };
+                            if let Err(e) = wake::ring_dir(data, dir) {
+                                eprintln!("aigit-agent: {e}");
+                            }
                         }
                     });
                 }
@@ -329,19 +443,23 @@ fn wake_all(data: &Path, dirs: &[String]) {
 /// Remove stale state files for deleted worktrees that have no pending todos
 /// or active alarms; clear any stale `stirred` flag on deleted dirs that still
 /// hold unresolved work so they never trigger phantom `waiting` alarms.
-fn prune_missing(data: &Path) {
+/// Returns the remaining live directories' metadata to avoid a second scan.
+fn prune_missing(data: &Path) -> Vec<DirMeta> {
     let home = state::home(data);
     state::prune_stale_temps(&home, state::STALE_TMP_AGE);
     state::prune_stale_temps(&home.join("dirs"), state::STALE_TMP_AGE);
     state::prune_stale_temps(&home.join("reads"), state::STALE_TMP_AGE);
-    for s in state::all(data) {
-        if Path::new(&s.dir).is_dir() {
+    let mut live = Vec::new();
+    for m in state::all_meta(data) {
+        if Path::new(&m.dir).is_dir() {
+            live.push(m);
             continue;
         }
-        let Ok(mut locked) = state::lock(data, &s.dir) else {
+        let Ok(mut locked) = state::lock_light(data, &m.dir) else {
             continue;
         };
         if Path::new(&locked.state.dir).is_dir() {
+            live.push(m);
             continue;
         }
         let has_unfinished = locked.state.inbox.words.iter().any(|w| w.todo && !w.done())
@@ -352,6 +470,7 @@ fn prune_missing(data: &Path) {
             let _ = locked.save(true);
         }
     }
+    live
 }
 
 /// Resolve which existing directories the batch concerns, map each referenced
@@ -359,18 +478,14 @@ fn prune_missing(data: &Path) {
 /// currently open change when `aigit dirs` was queried.
 #[allow(clippy::type_complexity)]
 fn resolve_targets(
-    data: &Path,
     cwd: &Path,
+    known: Vec<DirMeta>,
     events: &[Value],
 ) -> (
     Vec<String>,
     HashMap<String, BTreeSet<String>>,
     HashMap<String, Option<String>>,
 ) {
-    let known: Vec<DirState> = state::all(data)
-        .into_iter()
-        .filter(|s| Path::new(&s.dir).is_dir())
-        .collect();
     let known_dirs: BTreeSet<&str> = known.iter().map(|s| s.dir.as_str()).collect();
     let known_real: HashMap<PathBuf, String> = known
         .iter()
@@ -380,17 +495,14 @@ fn resolve_targets(
     let mut entry_dirs: HashMap<i64, BTreeSet<String>> = HashMap::new();
     let mut current_open: HashMap<String, Option<String>> = HashMap::new();
     for s in &known {
-        if let Some(c) = &s.repo.change {
+        if let Some(c) = &s.change {
             change_dirs
                 .entry(c.clone())
                 .or_default()
                 .insert(s.dir.clone());
         }
-        for req in &s.landing.requests {
-            entry_dirs
-                .entry(req.entry)
-                .or_default()
-                .insert(s.dir.clone());
+        for &entry in &s.request_entries {
+            entry_dirs.entry(entry).or_default().insert(s.dir.clone());
         }
     }
 

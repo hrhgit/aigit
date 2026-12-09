@@ -10,10 +10,10 @@
 
 use crate::platform;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -21,8 +21,21 @@ const SOCKET_ENV: &str = "CLAUDE_CODE_MESSAGING_SOCKET";
 const TOKEN_ENV: &str = "CLAUDE_CODE_MESSAGING_TOKEN";
 const CONFIG_DIR_ENV: &str = "CLAUDE_CONFIG_DIR";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum session registration files scanned in `~/.claude/sessions/` (M-14).
+const MAX_SESSION_FILES: usize = 128;
+/// Maximum bytes read from a single session registration file (M-14).
+const MAX_SESSION_FILE_BYTES: u64 = 64 * 1024;
 const NO_ADDRESS_WHY: &str =
     "没有 Claude Code 的收件地址：hook 里没拿到 CLAUDE_CODE_MESSAGING_SOCKET";
+
+#[derive(Deserialize)]
+struct SessionRegistration {
+    #[serde(rename = "messagingSocketPath")]
+    socket: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    status: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct WakeAddress {
@@ -141,42 +154,49 @@ pub(crate) fn verify_session_idle(
         let Ok(meta) = entry.metadata() else {
             continue;
         };
-        if !meta.is_file() {
+        if !meta.is_file() || meta.len() > MAX_SESSION_FILE_BYTES {
             continue;
         }
         let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
         files.push((modified, name, entry.path()));
     }
-    // Newest modification time first; tie-break by filename.
+    // Newest modification time first; tie-break by filename, capped at MAX_SESSION_FILES (M-14).
     files.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    files.truncate(MAX_SESSION_FILES);
 
     for (_, _, path) in files {
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(file) = File::open(&path) else {
             continue;
         };
-        let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(&bytes) else {
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_SESSION_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_SESSION_FILE_BYTES
+        {
+            continue;
+        }
+        let Ok(reg) = serde_json::from_slice::<SessionRegistration>(&bytes) else {
             continue;
         };
-        let Some(sock) = obj.get("messagingSocketPath").and_then(Value::as_str) else {
+        let Some(sock) = reg.socket.as_deref() else {
             continue;
         };
         if sock != socket {
             continue;
         }
-        let found_session = obj
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| {
-                "Claude Code 会话登记里缺少 sessionId，视为与当前会话不符".to_string()
-            })?;
+        let found_session = reg.session_id.as_deref().ok_or_else(|| {
+            "Claude Code 会话登记里缺少 sessionId，视为与当前会话不符".to_string()
+        })?;
         if found_session != session {
             return Err(format!(
                 "Claude Code 会话号不符：登记的是 {found_session}，不是 {session}"
             ));
         }
-        let status = obj
-            .get("status")
-            .and_then(Value::as_str)
+        let status = reg
+            .status
+            .as_deref()
             .ok_or_else(|| "Claude Code 会话登记里缺少 status，无法确认是否闲着".to_string())?;
         if status != "idle" {
             return Err(format!(
@@ -212,6 +232,7 @@ pub(crate) fn format_wire_messages(token: &str, text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn temp_dir(label: &str) -> PathBuf {
@@ -415,5 +436,42 @@ mod tests {
         assert_eq!(fallback, PathBuf::from("/home/u/.claude/sessions"));
 
         assert!(resolve_sessions_dir(None, None).is_err());
+    }
+
+    #[test]
+    fn m14_verify_skips_oversized_and_caps_scanned_session_files() {
+        let dir = temp_dir("bounded-cap");
+        // Write an oversized 100 KiB file matching the socket (must be skipped).
+        let huge = format!(
+            "{{\"sessionId\":\"sess-huge\",\"messagingSocketPath\":\"/tmp/huge.sock\",\"status\":\"idle\",\"pad\":\"{}\"}}",
+            "a".repeat(100 * 1024)
+        );
+        fs::write(dir.join("999999.json"), huge).unwrap();
+        assert!(verify_session_idle(&dir, "/tmp/huge.sock", "sess-huge").is_err());
+
+        // Write MAX_SESSION_FILES + 20 files; the oldest one is outside the cap,
+        // while a newest one is found cleanly.
+        for i in 0..(MAX_SESSION_FILES + 20) {
+            fs::write(
+                dir.join(format!("{i:05}.json")),
+                json!({
+                    "sessionId": format!("sess-{i}"),
+                    "messagingSocketPath": format!("/tmp/s-{i}.sock"),
+                    "status": "idle"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let newest_idx = MAX_SESSION_FILES + 19;
+        assert!(
+            verify_session_idle(
+                &dir,
+                &format!("/tmp/s-{newest_idx}.sock"),
+                &format!("sess-{newest_idx}")
+            )
+            .is_ok()
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

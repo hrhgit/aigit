@@ -1,8 +1,11 @@
 //! The plugin's settings, in git's configuration under `aigit-agent.*`.
 //! Every one has a default; nothing has to be set.
 
+use super::place::Place;
 use super::premise::Wait;
-use std::path::Path;
+use crate::platform;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Clone, Debug)]
@@ -52,7 +55,20 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Read with one `git config --null --get-regexp` run in `dir`.
+    /// Read settings for a resolved [`Place`], avoiding `git config` when no
+    /// config file mentions `aigit-agent` or `include` (M-21).
+    pub fn load_for(place: &Place) -> Config {
+        match Self::try_load_with_dirs(&place.root, Some(&place.gitdir), Some(&place.common)) {
+            Ok(config) => config,
+            Err(e) => {
+                eprintln!("aigit-agent: {e}");
+                Config::default()
+            }
+        }
+    }
+
+    /// Read with one `git config --null --get-regexp` run in `dir` (skipped via
+    /// fast negative scan when unconfigured, M-21).
     /// Logs genuine git config failures to stderr instead of silently swallowing them,
     /// falling back to defaults so hooks stay fail-open.
     pub fn load(dir: &Path) -> Config {
@@ -65,9 +81,21 @@ impl Config {
         }
     }
 
-    /// Read with one `git config --null --get-regexp` run in `dir`.
+    /// Read with one `git config --null --get-regexp` run in `dir` (skipped via
+    /// fast negative scan when unconfigured, M-21).
     /// Missing keys (exit code 1) yield defaults; genuine git/config errors return `Err`.
     pub fn try_load(dir: &Path) -> Result<Config, String> {
+        Self::try_load_with_dirs(dir, None, None)
+    }
+
+    fn try_load_with_dirs(
+        dir: &Path,
+        gitdir: Option<&Path>,
+        common: Option<&Path>,
+    ) -> Result<Config, String> {
+        if let Some(config) = fast_load_config(dir, gitdir, common) {
+            return Ok(config);
+        }
         let pairs = aigit_plugin_kit::git::config_regexp_in(dir, r"^aigit-agent\.")
             .map_err(|e| e.message)?;
         Ok(Self::from_pairs(pairs))
@@ -122,6 +150,199 @@ fn parse_bool(value: &str) -> Option<bool> {
         "false" | "no" | "off" | "0" => Some(false),
         _ => None,
     }
+}
+
+/// Maximum config file size eligible for the zero-subprocess negative scan.
+const MAX_FAST_CONFIG_BYTES: u64 = 128 * 1024;
+
+/// Conservative zero-subprocess config reader: parses plain `[aigit-agent]`
+/// `key = value` pairs across system/global/local/worktree files in exact git
+/// precedence order, returning `None` (falling back to `git config`) on any
+/// `include`/`includeIf`, env override, quotes/escapes/continuations,
+/// subsection, or syntax anomaly (M-21).
+fn fast_load_config(dir: &Path, gitdir: Option<&Path>, common: Option<&Path>) -> Option<Config> {
+    for env_key in ["GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG"] {
+        if std::env::var_os(env_key).is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+    }
+    let resolved;
+    let (gitdir, common) = match (gitdir, common) {
+        (Some(g), Some(c)) => (g, c),
+        _ => {
+            resolved = resolve_git_dirs(dir)?;
+            (resolved.0.as_path(), resolved.1.as_path())
+        }
+    };
+    let mut pairs = Vec::new();
+    collect_system_config(&mut pairs)?;
+    collect_global_configs(&mut pairs)?;
+    collect_file_pairs(&common.join("config"), true, &mut pairs)?;
+    let wt_cfg = gitdir.join("config.worktree");
+    if wt_cfg.exists() {
+        collect_file_pairs(&wt_cfg, true, &mut pairs)?;
+    }
+    Some(Config::from_pairs(pairs))
+}
+
+fn resolve_git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let dot_git = dir.join(".git");
+    if dot_git.is_dir() {
+        return Some((dot_git.clone(), dot_git));
+    }
+    let text = fs::read_to_string(&dot_git).ok()?;
+    let rel = text.lines().next()?.trim().strip_prefix("gitdir:")?.trim();
+    if rel.is_empty() {
+        return None;
+    }
+    let gitdir = if Path::new(rel).is_absolute() {
+        PathBuf::from(rel)
+    } else {
+        dir.join(rel)
+    };
+    let commondir_file = gitdir.join("commondir");
+    let common = if let Ok(raw) = fs::read_to_string(&commondir_file) {
+        let c = raw.trim();
+        if c.is_empty() {
+            return None;
+        }
+        if Path::new(c).is_absolute() {
+            PathBuf::from(c)
+        } else {
+            gitdir.join(c)
+        }
+    } else {
+        gitdir.clone()
+    };
+    Some((gitdir, common))
+}
+
+fn collect_global_configs(pairs: &mut Vec<(String, String)>) -> Option<()> {
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        if global.is_empty() {
+            return Some(());
+        }
+        return collect_file_pairs(Path::new(&global), false, pairs);
+    }
+    let home = platform::home_dir()?;
+    // Per `git-config(1)`, `$XDG_CONFIG_HOME/git/config` is read before `~/.gitconfig`.
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("git")
+        .join("config");
+    if xdg.exists() {
+        collect_file_pairs(&xdg, true, pairs)?;
+    }
+    let dot = home.join(".gitconfig");
+    if dot.exists() {
+        collect_file_pairs(&dot, true, pairs)?;
+    }
+    Some(())
+}
+
+fn collect_system_config(pairs: &mut Vec<(String, String)>) -> Option<()> {
+    if let Some(no_sys) = std::env::var_os("GIT_CONFIG_NOSYSTEM")
+        && parse_bool(&no_sys.to_string_lossy()) == Some(true)
+    {
+        return Some(());
+    }
+    if let Some(sys) = std::env::var_os("GIT_CONFIG_SYSTEM") {
+        if sys.is_empty() {
+            return Some(());
+        }
+        return collect_file_pairs(Path::new(&sys), false, pairs);
+    }
+    #[cfg(unix)]
+    {
+        let etc = Path::new("/etc/gitconfig");
+        if etc.exists() {
+            collect_file_pairs(etc, true, pairs)?;
+        }
+    }
+    Some(())
+}
+
+fn collect_file_pairs(
+    path: &Path,
+    must_exist: bool,
+    pairs: &mut Vec<(String, String)>,
+) -> Option<()> {
+    if path == Path::new("/dev/null") {
+        return Some(());
+    }
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(e) if !must_exist && e.kind() == std::io::ErrorKind::NotFound => return Some(()),
+        Err(_) => return None,
+    };
+    if !meta.is_file() || meta.len() > MAX_FAST_CONFIG_BYTES {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if contains_ascii_ci(&bytes, b"include") {
+        return None;
+    }
+    let text = std::str::from_utf8(&bytes).ok()?;
+    let mut in_section = false;
+    let mut in_agent = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.ends_with('\\') {
+            return None;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let (header, after) = rest.split_once(']')?;
+            let after = after.trim();
+            if !after.is_empty() && !after.starts_with('#') && !after.starts_with(';') {
+                return None;
+            }
+            let header_trimmed = header.trim();
+            if header_trimmed.is_empty() {
+                return None;
+            }
+            in_section = true;
+            if header_trimmed.eq_ignore_ascii_case("aigit-agent") {
+                in_agent = true;
+            } else if contains_ascii_ci(header_trimmed.as_bytes(), b"aigit-agent") {
+                // Subsection like `[aigit-agent "sub"]`: delegate to git.
+                return None;
+            } else {
+                in_agent = false;
+            }
+            continue;
+        }
+        if !in_section {
+            return None;
+        }
+        if !in_agent {
+            continue;
+        }
+        let (k, v) = line.split_once('=')?;
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty()
+            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || val.contains(['"', '\\', '#', ';'])
+        {
+            return None;
+        }
+        pairs.push((format!("aigit-agent.{key}"), val.to_string()));
+    }
+    Some(())
+}
+
+fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
 }
 
 #[cfg(test)]

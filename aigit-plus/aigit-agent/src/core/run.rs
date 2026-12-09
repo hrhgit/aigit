@@ -82,6 +82,17 @@ impl Aigit {
     pub fn status(&self) -> Result<Value, String> {
         self.json(&["status", "--no-plugins"])
     }
+
+    /// Wait in one `aigit queue wait` process for a landing entry to finish (M-22).
+    pub fn queue_wait(
+        &self,
+        entry: i64,
+        timeout: u64,
+        settled: bool,
+    ) -> Result<(i32, Value), String> {
+        aigit_plugin_kit::center::queue_wait(&self.dir, entry, timeout, settled)
+            .map_err(|e| e.message)
+    }
 }
 
 /// `git` in `dir`; the standard output, trimmed at the end.

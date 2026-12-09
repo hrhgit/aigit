@@ -156,7 +156,7 @@ fn visitor_after_tool(call: &Call, state: &mut DirState) -> Reply {
     }
     let wait_cache = std::cell::OnceCell::new();
     let mut reply = deliver::say_visitor(state, call.host, call.event, &step.files, || {
-        *wait_cache.get_or_init(|| Config::load(&call.place.root).wait)
+        *wait_cache.get_or_init(|| Config::load_for(&call.place).wait)
     });
     if let Some(warn) = main_checkout_warning(call, tool) {
         reply = deliver::attach_note_only(call.host, call.event, reply, warn);
@@ -257,7 +257,7 @@ fn due(call: &Call, state: &mut DirState) -> Reply {
     }
     let wait_cache = std::cell::OnceCell::new();
     deliver::say(state, call.host, call.event, &agent, &[], || {
-        *wait_cache.get_or_init(|| Config::load(&call.place.root).wait)
+        *wait_cache.get_or_init(|| Config::load_for(&call.place).wait)
     })
 }
 
@@ -272,7 +272,7 @@ fn has_due_landing_failure(state: &DirState) -> bool {
 /// not said yet may wait (see `premise.rs`): most calls have none.
 pub fn confirm_wait(call: &Call, state: &DirState) -> Wait {
     if state.inbox.words.iter().any(|w| state.awaits(w)) {
-        Config::load(&call.place.root).wait
+        Config::load_for(&call.place).wait
     } else {
         Wait::default()
     }
@@ -293,7 +293,7 @@ fn after_tool(call: &Call, state: &mut DirState) -> Reply {
     // Read only when a rule needs it: most steps need none, and reading
     // starts a git.
     let config = std::cell::OnceCell::new();
-    let config = || config.get_or_init(|| Config::load(&call.place.root));
+    let config = || config.get_or_init(|| Config::load_for(&call.place));
     // Only a reading call confirmed to have succeeded counts as having read
     // the file whole (S-12: e.g. Codex returns `tool.ok == None` on plain-string
     // read errors).

@@ -113,13 +113,26 @@ pub struct Word {
     pub waking_until: Option<u64>,
 }
 
+/// Maximum finished `keep = true` words retained per directory (M-10).
+/// Unfinished words are never evicted.
+const MAX_KEPT_DONE: usize = 256;
+
 impl Word {
     /// A word from `from` under `key`, not said yet.
     pub fn new(from: &str, key: &str, todo: bool, paths: Vec<String>, text: String) -> Word {
         let mut unique = Vec::with_capacity(paths.len());
-        for p in paths {
-            if !unique.contains(&p) {
-                unique.push(p);
+        if paths.len() <= 32 {
+            for p in paths {
+                if !unique.contains(&p) {
+                    unique.push(p);
+                }
+            }
+        } else {
+            let mut seen = HashSet::with_capacity(paths.len());
+            for p in paths {
+                if seen.insert(p.clone()) {
+                    unique.push(p);
+                }
             }
         }
         Word {
@@ -194,6 +207,11 @@ impl Word {
         }
         if self.told.len() < self.paths.len() {
             return false;
+        }
+        // Fast O(P) zero-allocation check: `Word::finish` sets `told = paths.clone()`,
+        // so finished `keep=true` words avoid building a `HashSet` on every hook (M-23).
+        if self.told == self.paths {
+            return true;
         }
         if self.paths.len() <= 32 {
             self.paths.iter().all(|p| self.told.contains(p))
@@ -326,6 +344,9 @@ impl DirState {
         }
         let waits = !word.done();
         self.inbox.words.push(word);
+        if !waits {
+            self.trim_kept_done();
+        }
         waits
     }
 
@@ -345,9 +366,40 @@ impl DirState {
         self.inbox.words.len() != before
     }
 
-    /// Forget what is done, except what is kept.
+    /// Forget what is done, except what is kept (bounded to `MAX_KEPT_DONE`, M-10).
     pub fn tidy(&mut self) {
         self.inbox.words.retain(|w| w.keep || !w.done());
+        self.trim_kept_done();
+    }
+
+    /// Cap finished `keep = true` words at `MAX_KEPT_DONE`, evicting the oldest
+    /// `said.or(since)` entries first while never evicting unfinished words.
+    fn trim_kept_done(&mut self) {
+        let mut done_kept: Vec<(usize, u64)> = self
+            .inbox
+            .words
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| w.keep && w.done())
+            .map(|(i, w)| (i, w.said.unwrap_or(w.since)))
+            .collect();
+        if done_kept.len() <= MAX_KEPT_DONE {
+            return;
+        }
+        let excess = done_kept.len() - MAX_KEPT_DONE;
+        done_kept.sort_by_key(|&(i, ts)| (ts, i));
+        let mut drop_idx: Vec<usize> = done_kept.into_iter().take(excess).map(|(i, _)| i).collect();
+        drop_idx.sort_unstable();
+        let mut drop_it = drop_idx.into_iter().peekable();
+        let mut idx = 0usize;
+        self.inbox.words.retain(|_| {
+            let remove = drop_it.peek() == Some(&idx);
+            if remove {
+                drop_it.next();
+            }
+            idx += 1;
+            !remove
+        });
     }
 }
 
@@ -364,5 +416,58 @@ pub(super) fn drop_note(word: &mut Word, at: u64) -> bool {
 }
 
 fn keep_in(list: &[String], paths: &[String]) -> Vec<String> {
-    list.iter().filter(|p| paths.contains(p)).cloned().collect()
+    if paths.len() <= 32 || list.len() <= 32 {
+        return list.iter().filter(|p| paths.contains(p)).cloned().collect();
+    }
+    let set: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    list.iter()
+        .filter(|p| set.contains(p.as_str()))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m10_trim_kept_done_evicts_oldest_and_preserves_unfinished() {
+        let mut s = DirState::fresh("/w");
+        let mut todo = Word::new(TELL, "active-todo", true, vec!["a.rs".into()], "fix".into());
+        todo.since = 1;
+        s.inbox.words.push(todo);
+        for i in 0..(MAX_KEPT_DONE + 20) {
+            let mut w = Word::new(
+                TELL,
+                &format!("k-{i}"),
+                false,
+                vec!["f.rs".into()],
+                "n".into(),
+            );
+            w.since = (i as u64) + 10;
+            w.finish((i as u64) + 10);
+            s.inbox.words.push(w);
+        }
+        s.tidy();
+        assert_eq!(s.inbox.words.len(), MAX_KEPT_DONE + 1);
+        assert!(s.word(TELL, "active-todo").is_some());
+        assert!(s.word(TELL, "k-0").is_none());
+        assert!(s.word(TELL, "k-19").is_none());
+        assert!(s.word(TELL, "k-20").is_some());
+        assert!(s.word(TELL, &format!("k-{}", MAX_KEPT_DONE + 19)).is_some());
+    }
+
+    #[test]
+    fn m23_word_new_keep_in_and_done_handle_2000_paths_linearly() {
+        let mut paths: Vec<String> = (0..2000).map(|i| format!("src/f{i:04}.rs")).collect();
+        paths.push("src/f0000.rs".into());
+        let mut w = Word::new(TELL, "big", false, paths, "msg".into());
+        assert_eq!(w.paths.len(), 2000);
+        assert!(!w.done());
+        w.finish(42);
+        assert!(w.done());
+        let subset: Vec<String> = w.paths.iter().take(1000).cloned().collect();
+        let kept = keep_in(&w.told, &subset);
+        assert_eq!(kept.len(), 1000);
+    }
 }

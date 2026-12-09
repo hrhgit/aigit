@@ -27,6 +27,7 @@ mod premise;
 mod readlog;
 mod record;
 mod run;
+mod seen_store;
 pub mod state;
 mod status;
 mod store;

@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub use super::store::{
-    Locked, STALE_TMP_AGE, all, home, key, lock, peek_result, prune_stale_temps, rename_with_retry,
-    state_path, temp_path, try_lock_wake,
+    DirMeta, HoldState, Locked, STALE_TMP_AGE, all, all_for_status, all_meta, home, key, lock,
+    lock_light, peek_hold_result, peek_result, prune_stale_temps, rename_with_retry, state_path,
+    sync_dirs, temp_path, try_lock_wake,
 };
 
 /// The format of the files. A file of another format is read as lost.
@@ -119,9 +120,19 @@ pub struct Session {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub writers: BTreeMap<String, String>,
     /// Files each agent read or wrote, mapped to `HEAD` at that moment
-    /// (`agent -> (path -> head)`).
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    /// (`agent -> (path -> head)`). Persisted compactly in `<key>.seen.json`
+    /// (`seen_store.rs`); still deserialized here to migrate legacy files.
+    #[serde(skip_serializing)]
     pub seen: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per-agent LRU access order for `seen` (oldest first), persisted in `<key>.seen.json`.
+    #[serde(skip)]
+    pub seen_order: BTreeMap<String, Vec<String>>,
+    /// Write recency order for `writers` (oldest first), persisted in `<key>.seen.json`.
+    #[serde(skip)]
+    pub writers_order: Vec<String>,
+    /// Whether `seen` / LRU order changed since loading and needs saving to `<key>.seen.json`.
+    #[serde(skip)]
+    pub seen_dirty: bool,
     /// The direct superior of each subagent seen (`""`: the main agent).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub agents: BTreeMap<String, String>,
@@ -149,6 +160,9 @@ impl Session {
         self.read_log = 0;
         self.writers.clear();
         self.seen.clear();
+        self.seen_order.clear();
+        self.writers_order.clear();
+        self.seen_dirty = true;
         self.agents.clear();
         self.last_files.clear();
         self.deferred_notes.clear();
@@ -162,6 +176,9 @@ impl Session {
         self.background = None;
         self.writers.clear();
         self.seen.clear();
+        self.seen_order.clear();
+        self.writers_order.clear();
+        self.seen_dirty = true;
         self.agents.clear();
         self.last_files.clear();
         self.deferred_notes.clear();
@@ -219,6 +236,10 @@ pub struct RepoTrack {
     /// The newest main commit seen.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub main: Option<String>,
+    /// Cached `(main_commit, main_tree_sha)` so `same_as_main` skips `git rev-parse`
+    /// while `main` has not moved (M-22).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_tree: Option<(String, String)>,
     /// HEAD and base (common ancestor with main) after the last step.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub head: Option<String>,

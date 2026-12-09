@@ -180,15 +180,14 @@ fn watch_lease(data: &Path, dir: &str, limit: u64) {
             cached_since.is_none() || stamp != cached_stamp || ticks >= FORCE_READ_TICKS;
         if need_read {
             ticks = 0;
-            match state::peek_result(data, dir) {
+            match state::peek_hold_result(data, dir) {
                 Ok(Some(st)) => {
                     io_errors = 0;
                     cached_stamp = stamp;
                     let active = st
-                        .session
                         .background
                         .as_ref()
-                        .filter(|_| st.session.ended.is_none())
+                        .filter(|_| st.ended.is_none())
                         .map(|bg| bg.since);
                     match active {
                         Some(since) => cached_since = Some(since),
@@ -224,7 +223,7 @@ fn watch_lease(data: &Path, dir: &str, limit: u64) {
 /// background start refreshed `since` under the lock (M-03). Returns `true`
 /// when the holder should release the lock and exit.
 fn expire_background(data: &Path, dir: &str, expected_since: u64, limit: u64) -> bool {
-    let Ok(mut locked) = state::lock(data, dir) else {
+    let Ok(mut locked) = state::lock_light(data, dir) else {
         return true;
     };
     if locked.state.session.ended.is_some() {

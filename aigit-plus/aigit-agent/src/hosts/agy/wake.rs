@@ -8,13 +8,19 @@
 
 use crate::platform;
 use serde_json::{Value, json};
-use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAX_LOGS: usize = 50;
+/// Maximum head bytes scanned for the HTTP port (logged near startup, M-14).
+const MAX_HEAD_BYTES: u64 = 128 * 1024;
+/// Maximum tail bytes scanned for `session` in large logs (M-14).
+const MAX_TAIL_BYTES: u64 = 1024 * 1024;
+/// Total byte budget across all log files scanned in one wake lookup (M-14).
+const MAX_TOTAL_SCAN_BYTES: u64 = 8 * 1024 * 1024;
 const NO_TOKEN_WHY: &str = "没有叫醒口令：启动 agy 时没带 aigit agent wake-token";
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ERROR_BODY: usize = 512;
@@ -139,19 +145,75 @@ fn find_port_in_dir_filtered(log_dir: &Path, session: &str, cli_only: bool) -> R
     logs.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     logs.truncate(MAX_LOGS);
 
+    let mut remaining_budget = MAX_TOTAL_SCAN_BYTES;
     for (_, _, path) in logs {
-        let Ok(bytes) = fs::read(&path) else {
-            continue;
-        };
-        let text = String::from_utf8_lossy(&bytes);
-        if !text.contains(session) {
-            continue;
+        if remaining_budget == 0 {
+            break;
         }
-        if let Some(port) = parse_http_port(&text) {
+        if let Some(port) = scan_log_bounded(&path, session, &mut remaining_budget) {
             return Ok(port);
         }
     }
     Err(format!("在 agy 日志里找不到会话 {session} 的 HTTP 端口"))
+}
+
+/// Bounded scan of one agy log file (M-14): reads at most `MAX_HEAD_BYTES` from
+/// the start (where the HTTP listening port is logged), and if the port is
+/// present but `session` was not yet seen, scans at most `MAX_TAIL_BYTES` from
+/// the end (deducting all bytes read from `budget`).
+fn scan_log_bounded(path: &Path, session: &str, budget: &mut u64) -> Option<u16> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 || *budget == 0 {
+        return None;
+    }
+    let head_cap = len.min(MAX_HEAD_BYTES).min(*budget);
+    let mut head_buf = Vec::with_capacity(head_cap as usize);
+    (&file).take(head_cap).read_to_end(&mut head_buf).ok()?;
+    *budget = budget.saturating_sub(head_buf.len() as u64);
+
+    let head_text = String::from_utf8_lossy(&head_buf);
+    let mut port = parse_http_port(&head_text);
+    let mut found_session = head_text.contains(session);
+    if found_session && let Some(p) = port {
+        return Some(p);
+    }
+    let after_head = head_buf.len() as u64;
+    if after_head >= len || *budget == 0 {
+        return None;
+    }
+    // For large logs (> head + tail), the HTTP port is emitted at server startup;
+    // if absent in the first 128 KiB, skip scanning the tail.
+    let remaining_file = len - after_head;
+    if port.is_none() && remaining_file > MAX_TAIL_BYTES {
+        return None;
+    }
+    let tail_len = remaining_file.min(MAX_TAIL_BYTES).min(*budget);
+    let tail_start = len - tail_len;
+    if tail_start > after_head && file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return None;
+    }
+    let mut tail_buf = Vec::with_capacity(tail_len as usize);
+    (&file).take(tail_len).read_to_end(&mut tail_buf).ok()?;
+    *budget = budget.saturating_sub(tail_buf.len() as u64);
+    let tail_text = String::from_utf8_lossy(&tail_buf);
+    if port.is_none() {
+        port = parse_http_port(&tail_text);
+    }
+    if !found_session {
+        found_session = tail_text.contains(session);
+        // Handle a session id straddling the boundary between contiguous head & tail.
+        if !found_session && tail_start == after_head {
+            let overlap = session.len().saturating_sub(1);
+            let h_start = head_buf.len().saturating_sub(overlap);
+            let t_end = tail_buf.len().min(overlap);
+            let mut seam = Vec::with_capacity((head_buf.len() - h_start) + t_end);
+            seam.extend_from_slice(&head_buf[h_start..]);
+            seam.extend_from_slice(&tail_buf[..t_end]);
+            found_session = String::from_utf8_lossy(&seam).contains(session);
+        }
+    }
+    if found_session { port } else { None }
 }
 
 fn post_message(port: u16, session: &str, token: &str, text: &str) -> Result<(), String> {
@@ -340,5 +402,35 @@ I0401 10:00:00.001000 123 server.go:1427] Language server listening on random po
         );
 
         assert_eq!(wake_address(&json!({"cwd": "/tmp/work"})), None);
+    }
+
+    #[test]
+    fn m14_bounded_scan_finds_session_at_tail_of_large_log_and_respects_budget() {
+        let dir = temp_dir("bounded-large");
+        let log = dir.join("cli-20261207_130000.log");
+        let mut f = File::create(&log).unwrap();
+        writeln!(
+            f,
+            "server.go:1427] Language server listening on random port at 45678 for HTTP"
+        )
+        .unwrap();
+        // Write 3 MiB of padding between header and tail so head + tail skips the middle.
+        let chunk = vec![b'x'; 64 * 1024];
+        for _ in 0..48 {
+            f.write_all(&chunk).unwrap();
+        }
+        writeln!(f, "\ncascadeId: sess-at-tail").unwrap();
+        drop(f);
+
+        assert_eq!(find_port_in_dir(&dir, "sess-at-tail").unwrap(), 45678);
+        // Miss must consume at most MAX_HEAD_BYTES + MAX_TAIL_BYTES, not the entire 3+ MiB.
+        let mut budget = MAX_TOTAL_SCAN_BYTES;
+        assert_eq!(scan_log_bounded(&log, "sess-missing", &mut budget), None);
+        let consumed = MAX_TOTAL_SCAN_BYTES - budget;
+        assert!(
+            consumed <= MAX_HEAD_BYTES + MAX_TAIL_BYTES,
+            "consumed {consumed} bytes"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
