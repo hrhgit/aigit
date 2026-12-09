@@ -14,27 +14,35 @@
 
 ## 前置要求
 
-- `aigit` 和 `aigit-agent` 在 `PATH` 上（也可在 profile 的 `cordis.patch.yml` 中为 `id: aigit-agent` 配置 `executable` 指定路径）。
-- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
+- `aigit` 和 `aigit-agent` 在 `PATH` 上（从桌面端或 IDE 启动时，装完稳定版需重新登录或重启宿主才看得到新的 `PATH`；也可在 profile 的 `cordis.patch.yml` 中为 `id: aigit-agent` 配置 `executable` 指定路径）。
+- 仓库侧按需完成 `aigit setup`（或手动运行 `aigit init` 与 `aigit agent install`，登记 `aigit.onEvent` 与 `aigit.status`）。
 - `dsh`（`>= 0.2.0`，已在 `0.2.2-rc.1` 验证）和 `pnpm` 在 `PATH` 上。
 
-## 安装
+## 推荐：用 `aigit setup` 自动安装
 
-`dsh` 按 profile 管理插件（默认存放在 `$DSH_HOME/profiles/<profile>`，未设置 `DSH_HOME` 时为 `~/.dsh/profiles/<profile>`）。对需要接入的 profile 分别运行：
+在目标仓库根目录运行，`aigit setup --global` 会自动找到安装包里的 `hosts/dsh/` 并装入 `aigit-setup.dshProfiles` 指定的 profile（默认 `headless,web`，详情见 `docs/plus/setup.md`）：
+
+```sh
+aigit setup --global
+```
+
+## 手动安装
+
+`dsh` 按 profile 管理插件（默认存放在 `$DSH_HOME/profiles/<profile>`，未设置 `DSH_HOME` 时为 `~/.dsh/profiles/<profile>`）。使用稳定版安装包里的 `~/.local/aigit/current/hosts/dsh`，对需要接入的 profile 分别运行：
 
 ```sh
 # 装到命令行 headless 模式
-dsh plugin --profile headless add ./aigit-plus/aigit-agent/hosts/dsh
+dsh plugin --profile headless add ~/.local/aigit/current/hosts/dsh
 
 # 装到 Web 界面模式
-dsh plugin --profile web add ./aigit-plus/aigit-agent/hosts/dsh
+dsh plugin --profile web add ~/.local/aigit/current/hosts/dsh
 
 # 如使用 ACP 或 SDK 模式，也可按需装入
-dsh plugin --profile acp add ./aigit-plus/aigit-agent/hosts/dsh
-dsh plugin --profile sdk add ./aigit-plus/aigit-agent/hosts/dsh
+dsh plugin --profile acp add ~/.local/aigit/current/hosts/dsh
+dsh plugin --profile sdk add ~/.local/aigit/current/hosts/dsh
 ```
 
-`dsh plugin ... add` 会把 `aigit-dsh` 装入对应 profile，并自动把 `"aigit-dsh"` 追加进该 profile `package.json` 的 `dsh.profile.bundles`。
+`dsh plugin ... add` 会把 `aigit-dsh` 装入对应 profile，并自动把 `"aigit-dsh"` 追加进该 profile `package.json` 的 `dsh.profile.bundles`。开发者直接从源码仓库安装时，把上述路径换成 `./aigit-plus/aigit-agent/hosts/dsh`。
 
 ## 确认已装上
 

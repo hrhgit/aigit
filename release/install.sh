@@ -1,15 +1,14 @@
 #!/bin/sh
 # aigit 安装、升级与退回脚本（Linux / macOS，POSIX sh）。
 # 装到 ~/.local/aigit/<版本>/，~/.local/aigit/current 原子指向当前版本。
-# 默认下载地址为占位值，发布仓库与公开策略确定后可通过 AIGIT_RELEASE_URL 或修改此处更新。
+# 默认从 ~/aigit-releases/（可用 AIGIT_RELEASE_DIR 改）按 SemVer 查找本机平台最新版；
+# 仅在显式提供 --base-url 或 AIGIT_RELEASE_URL 时才走网络下载。
 
 set -eu
 
-# 占位默认下载地址（待负责人确定最终托管位置）
-DEFAULT_BASE_URL="https://github.com/hrhgit/aigit/releases/download"
-
 INSTALL_ROOT="${AIGIT_INSTALL_ROOT:-$HOME/.local/aigit}"
-BASE_URL="${AIGIT_RELEASE_URL:-$DEFAULT_BASE_URL}"
+RELEASE_DIR="${AIGIT_RELEASE_DIR:-$HOME/aigit-releases}"
+BASE_URL="${AIGIT_RELEASE_URL:-}"
 FROM=""
 REQ_VERSION=""
 TARGET=""
@@ -33,17 +32,19 @@ usage() {
     cat <<'EOF'
 用法：sh release/install.sh [选项] [本地压缩包路径或 URL]
 
+不给来源时默认在 ~/aigit-releases/（可用 AIGIT_RELEASE_DIR 改）里按 SemVer 找本机平台最新版。
+
 选项：
   --from, --archive <路径|URL>  指定本地 .tar.gz 路径或完整下载地址
   --version <X.Y.Z>             安装或切换到指定版本（已装过则直接切换）
   --rollback                    退回上一版（不删除当前版本）
-  --base-url <URL>              下载基地址（默认读 AIGIT_RELEASE_URL 或内置占位地址）
+  --base-url <URL>              从指定下载基地址拉取（也可设 AIGIT_RELEASE_URL；须配合 --version）
   --target <triple>             覆盖自动识别的目标平台 triple
   --sha256 <hex>                显式指定期望的 SHA256（64 位十六进制）
   --sha256-file <路径|URL>      显式指定 .sha256 文件路径或 URL（默认同路径加 .sha256）
   --keep <N>                    最多保留最近 N 个版本（默认 3）
   --install-dir <目录>          安装根目录（默认 $AIGIT_INSTALL_ROOT 或 ~/.local/aigit）
-  --no-modify-path              不修改 shell 启动文件
+  --no-modify-path              不修改 shell 启动文件（交互 shell 配置与 ~/.profile 都不改）
   --force                       即使同一版本已装好也重新安装
   --dry-run                     只打印将要执行的步骤，不改动磁盘
   -h, --help                    显示本说明
@@ -128,6 +129,80 @@ infer_version_from_name() {
         case "$base" in *"$suffix") base="${base%"$suffix"}"; break ;; esac
     done
     printf '%s' "${base#v}"
+}
+
+find_local_version_archive() {
+    rel_dir="$1"; ver="$2"; plat="$3"
+    name="aigit-${ver}-${plat}.tar.gz"
+    for cand in "$rel_dir/$ver/$name" "$rel_dir/v$ver/$name" "$rel_dir/$name"; do
+        if [ -f "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
+    done
+    return 1
+}
+
+find_latest_local_archive() {
+    rel_dir="$1"; plat="$2"
+    [ -d "$rel_dir" ] || return 1
+    {
+        for d in "$rel_dir"/*; do
+            [ -d "$d" ] || continue
+            dname="$(basename "$d")"
+            ver="${dname#v}"
+            cand="$d/aigit-${ver}-${plat}.tar.gz"
+            if [ -f "$cand" ]; then printf '%s\t1\t%s\n' "$ver" "$cand"; fi
+        done
+        for f in "$rel_dir"/aigit-*-"${plat}".tar.gz; do
+            [ -f "$f" ] || continue
+            fname="$(basename "$f")"
+            ver="${fname#aigit-}"
+            ver="${ver%-"${plat}".tar.gz}"
+            ver="${ver#v}"
+            printf '%s\t0\t%s\n' "$ver" "$f"
+        done
+    } | LC_ALL=C awk -F '\t' '
+        function is_semver(v) {
+            return (v ~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/)
+        }
+        function split_ver(v, out,    tmp, dash, c) {
+            sub(/\+.*$/, "", v)
+            dash = index(v, "-")
+            if (dash > 0) { tmp = substr(v, 1, dash - 1); out["pre"] = substr(v, dash + 1) }
+            else { tmp = v; out["pre"] = "" }
+            split(tmp, c, ".")
+            out["maj"] = c[1] + 0; out["min"] = c[2] + 0; out["pat"] = c[3] + 0
+        }
+        function cmp_semver(a, b,    va, vb, pa, pb, na, nb, i, m, numa, numb) {
+            split_ver(a, va); split_ver(b, vb)
+            if (va["maj"] != vb["maj"]) return (va["maj"] > vb["maj"]) ? 1 : -1
+            if (va["min"] != vb["min"]) return (va["min"] > vb["min"]) ? 1 : -1
+            if (va["pat"] != vb["pat"]) return (va["pat"] > vb["pat"]) ? 1 : -1
+            if (va["pre"] == "" && vb["pre"] == "") return 0
+            if (va["pre"] == "") return 1
+            if (vb["pre"] == "") return -1
+            na = split(va["pre"], pa, "."); nb = split(vb["pre"], pb, ".")
+            m = (na < nb) ? na : nb
+            for (i = 1; i <= m; i++) {
+                if (pa[i] == pb[i]) continue
+                numa = (pa[i] ~ /^[0-9]+$/); numb = (pb[i] ~ /^[0-9]+$/)
+                if (numa && numb) return ((pa[i] + 0) > (pb[i] + 0)) ? 1 : -1
+                if (numa) return -1
+                if (numb) return 1
+                return (pa[i] > pb[i]) ? 1 : -1
+            }
+            if (na != nb) return (na > nb) ? 1 : -1
+            return 0
+        }
+        {
+            v = $1; prio = $2 + 0; path = $3
+            if (!is_semver(v)) next
+            if (!have) { best_v = v; best_p = prio; best_path = path; have = 1 }
+            else {
+                c = cmp_semver(v, best_v)
+                if (c > 0 || (c == 0 && prio > best_p)) { best_v = v; best_p = prio; best_path = path }
+            }
+        }
+        END { if (have) printf "%s\t%s\n", best_v, best_path }
+    '
 }
 
 current_version() {
@@ -231,42 +306,44 @@ detect_shell_rc() {
     esac
 }
 
+append_path_line() {
+    target_file="$1"; line="$2"; bin_dir="$3"; display_bin="$4"
+    if [ -f "$target_file" ] && { grep -Fq "$bin_dir" "$target_file" || grep -Fq "$display_bin" "$target_file"; }; then
+        printf 'PATH 已配置在 %s，跳过重复添加。\n' "$target_file"
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then printf '[dry-run] 将更新 shell 启动文件：%s\n[dry-run]   添加行：%s\n' "$target_file" "$line"; return 0; fi
+    printf '正在更新 shell 启动文件：%s\n  添加行：%s\n' "$target_file" "$line"
+    mkdir -p "$(dirname "$target_file")" || die "配置 PATH" "无法创建目录 $(dirname "$target_file")" "检查目录权限，或改用 --no-modify-path"
+    if [ -f "$target_file" ] && [ -s "$target_file" ] && [ -n "$(tail -c 1 "$target_file" 2>/dev/null || true)" ]; then
+        printf '\n' >> "$target_file" || die "配置 PATH" "无法写入 $target_file" "检查文件权限，或改用 --no-modify-path"
+    fi
+    printf '%s\n' "$line" >> "$target_file" || die "配置 PATH" "无法写入 $target_file" "检查文件权限，或改用 --no-modify-path"
+}
+
 ensure_path() {
     bin_dir="$INSTALL_ROOT/current/bin"
-    if [ "$bin_dir" = "$HOME/.local/aigit/current/bin" ]; then
-        display_bin='$HOME/.local/aigit/current/bin'
-    else
-        display_bin="$bin_dir"
-    fi
+    if [ "$bin_dir" = "$HOME/.local/aigit/current/bin" ]; then display_bin='$HOME/.local/aigit/current/bin'; else display_bin="$bin_dir"; fi
     rc_file="$(detect_shell_rc)"
-    if [ "$(basename "${SHELL:-sh}")" = "fish" ]; then
-        path_line="fish_add_path \"$display_bin\" # aigit"
-    else
-        path_line="export PATH=\"$display_bin:\$PATH\" # aigit"
-    fi
+    profile_file="$HOME/.profile"
+    posix_line="export PATH=\"$display_bin:\$PATH\" # aigit"
+    if [ "$(basename "${SHELL:-sh}")" = "fish" ]; then rc_line="fish_add_path \"$display_bin\" # aigit"; else rc_line="$posix_line"; fi
     if [ "$NO_MODIFY_PATH" -eq 1 ]; then
-        printf '已指定 --no-modify-path，未修改 shell 启动文件。\n'
-        printf '如需加入 PATH，请手动添加：%s\n' "$path_line"
+        if [ "$rc_file" = "$profile_file" ]; then printf '已指定 --no-modify-path，未修改 shell 启动文件（%s）。\n' "$profile_file"
+        else printf '已指定 --no-modify-path，未修改 shell 启动文件（%s、%s）。\n' "$rc_file" "$profile_file"; fi
+        printf '如需加入 PATH，请手动添加：%s\n' "$rc_line"
         return 0
     fi
-    if [ -f "$rc_file" ] && { grep -Fq "$bin_dir" "$rc_file" || grep -Fq "$display_bin" "$rc_file"; }; then
-        printf 'PATH 已配置在 %s，跳过重复添加。\n' "$rc_file"
-        return 0
+    append_path_line "$rc_file" "$rc_line" "$bin_dir" "$display_bin"
+    if [ "$rc_file" != "$profile_file" ]; then append_path_line "$profile_file" "$posix_line" "$bin_dir" "$display_bin"; fi
+    if [ "$DRY_RUN" -eq 0 ]; then
+        case ":${PATH:-}:" in
+            *":$bin_dir:"*) ;;
+            *)
+                printf '新开终端后生效；图形界面或 IDE 启动的宿主（Claude Code、agy 等）需重新登录或重启宿主。\n'
+                printf '当前终端可立即执行：%s\n' "$rc_line" ;;
+        esac
     fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] 将更新 shell 启动文件：%s\n[dry-run]   添加行：%s\n' "$rc_file" "$path_line"
-        return 0
-    fi
-    printf '正在更新 shell 启动文件：%s\n  添加行：%s\n' "$rc_file" "$path_line"
-    mkdir -p "$(dirname "$rc_file")" || die "配置 PATH" "无法创建目录 $(dirname "$rc_file")" "检查目录权限，或改用 --no-modify-path"
-    if [ -f "$rc_file" ] && [ -s "$rc_file" ] && [ -n "$(tail -c 1 "$rc_file" 2>/dev/null || true)" ]; then
-        printf '\n' >> "$rc_file" || die "配置 PATH" "无法写入 $rc_file" "检查文件权限，或改用 --no-modify-path"
-    fi
-    printf '%s\n' "$path_line" >> "$rc_file" || die "配置 PATH" "无法写入 $rc_file" "检查文件权限，或改用 --no-modify-path"
-    case ":${PATH:-}:" in
-        *":$bin_dir:"*) ;;
-        *) printf '新开终端后生效；当前终端可立即执行：%s\n' "$path_line" ;;
-    esac
 }
 
 require_arg() {
@@ -342,13 +419,35 @@ if [ -z "$FROM" ] && [ -n "$REQ_VERSION" ] && [ "$FORCE" -eq 0 ] && is_installed
     exit 0
 fi
 
-# 路径三：从本地压缩包或 URL 安装
+# 路径三：从本机发行目录、指定本地压缩包或显式 URL 安装
 if [ -z "$TARGET" ]; then TARGET="$(detect_target)"; fi
+if [ "$RELEASE_DIR" != "/" ]; then RELEASE_DIR="${RELEASE_DIR%/}"; fi
+BASE_URL="${BASE_URL%/}"
 if [ -z "$FROM" ]; then
-    [ -n "$REQ_VERSION" ] || die "确定安装来源" \
-        "未指定压缩包路径（--from）也未指定版本号（--version）" \
-        "请运行：sh release/install.sh --from <压缩包路径> 或 --version <版本号>（默认地址为占位值 $DEFAULT_BASE_URL，可用 --base-url / AIGIT_RELEASE_URL 指定）"
-    FROM="${BASE_URL%/}/v${REQ_VERSION}/aigit-${REQ_VERSION}-${TARGET}.tar.gz"
+    if [ -n "$BASE_URL" ]; then
+        [ -n "$REQ_VERSION" ] || die "确定安装来源" \
+            "已指定下载基地址（$BASE_URL），但未指定版本号（--version）" \
+            "从网络安装请加上 --version <X.Y.Z>，或去掉 --base-url / AIGIT_RELEASE_URL 从本机目录（$RELEASE_DIR）安装"
+        FROM="${BASE_URL}/v${REQ_VERSION}/aigit-${REQ_VERSION}-${TARGET}.tar.gz"
+    elif [ -n "$REQ_VERSION" ]; then
+        FROM="$(find_local_version_archive "$RELEASE_DIR" "$REQ_VERSION" "$TARGET" || true)"
+        [ -n "$FROM" ] || die "查找本机发行包" \
+            "在 $RELEASE_DIR 下未找到版本 $REQ_VERSION（目标平台 $TARGET）的发行包（已查找 $RELEASE_DIR/$REQ_VERSION/aigit-${REQ_VERSION}-${TARGET}.tar.gz）" \
+            "请先在仓库根目录运行 release/package.sh --target $TARGET 打包，或用 --from 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / --base-url 指定来源"
+    else
+        [ -d "$RELEASE_DIR" ] || die "查找本机发行包" \
+            "本机发行目录不存在：$RELEASE_DIR（目标平台：$TARGET）" \
+            "请先在仓库根目录运行 release/package.sh --target $TARGET 打包到 ~/aigit-releases/<版本>/，或用 --from 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / --base-url 指定来源"
+        best_entry="$(find_latest_local_archive "$RELEASE_DIR" "$TARGET" || true)"
+        [ -n "$best_entry" ] || die "查找本机发行包" \
+            "在 $RELEASE_DIR 下未找到目标平台 $TARGET 的发行包（期望 <版本>/aigit-<版本>-${TARGET}.tar.gz）" \
+            "请先在仓库根目录运行 release/package.sh --target $TARGET 打包，或用 --from 指定压缩包路径，或通过 AIGIT_RELEASE_DIR / --base-url 指定来源"
+        REQ_VERSION="$(printf '%s' "$best_entry" | cut -f1)"
+        FROM="$(printf '%s' "$best_entry" | cut -f2-)"
+        if [ "$DRY_RUN" -eq 0 ]; then
+            printf '在本机发行目录 %s 中找到最新版本 %s：%s\n' "$RELEASE_DIR" "$REQ_VERSION" "$FROM"
+        fi
+    fi
 fi
 
 if [ -n "$SHA256_EXPECT" ]; then

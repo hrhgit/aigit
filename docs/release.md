@@ -19,7 +19,7 @@
 
 1. 在根 `Cargo.toml` 的 `[workspace.package].version` 填好目标版本号并提交到主干（若已是该版本则跳过）。
 2. 在那个主干提交上打带说明的 tag：`git tag -a vX.Y.Z -m "<版本说明>"`。
-3. 用 `release/package.sh` 打各平台压缩包和 `.sha256`；推不推到远端、Release 放哪里及公不公开由负责人决定。
+3. 用 `release/package.sh` 打各平台压缩包和 `.sha256`（默认输出到 `~/aigit-releases/<版本>/`）。稳定版当前只放在本机，不发 GitHub Release，不公开下载地址。
 
 ## 版本号与 `--version`
 
@@ -40,11 +40,17 @@
 ## 打包（`release/package.sh`）
 
 ```sh
-release/package.sh --target x86_64-unknown-linux-gnu --out /path/to/out
-release/package.sh --target x86_64-pc-windows-gnu --out /path/to/out
+# 打包本机 Linux 版，默认输出到 ~/aigit-releases/<版本>/
+release/package.sh --target x86_64-unknown-linux-gnu
+
+# 交叉打包 Windows 版，同样落到 ~/aigit-releases/<版本>/
+release/package.sh --target x86_64-pc-windows-gnu
+
+# 预演打包计划，不编译、不写文件
 release/package.sh --dry-run
 ```
 
+- **默认输出位置**：不给 `--out` 时默认输出到 `~/aigit-releases/<版本>/`（可用 `AIGIT_RELEASE_DIR` 改根目录，或用 `--out <目录>` 直接指定目录），压缩包和 `.sha256` 并排放。
 - **动态程序清单**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；后续加入 workspace 的插件（如 `aigit-setup`）自动进入发行包。
 - **产物**：输出 `aigit-<版本>-<目标>.tar.gz`（Windows 为 `.zip`）及同目录的 `<压缩包>.sha256`。
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 下包含：
@@ -66,36 +72,54 @@ release/package.sh --dry-run
 
 - 每个版本装在 `~/.local/aigit/<版本>/`（可通过 `--install-dir` 或 `AIGIT_INSTALL_ROOT` 改位置）。
 - `~/.local/aigit/current` 指向当前生效的版本：Linux/macOS 用临时符号链接原子替换；Windows 用目录联接（Junction），不需要管理员权限。正在跑的旧进程不受影响。
-- 各家宿主插件包在 `~/.local/aigit/current/hosts/`，照各目录里的 `README.md` 装进对应宿主即可。
+- 各家宿主插件包在 `~/.local/aigit/current/hosts/`。在目标仓库里跑 `aigit setup` 会自动找到并装好（见 `docs/plus/setup.md`），也可照各目录里的 `README.md` 手动安装。
+
+**默认从本机找包**：
+
+- 不给来源时，安装脚本在 `~/aigit-releases/`（可用 `AIGIT_RELEASE_DIR` 改）里按 SemVer 比较找出本机平台的最新版本（不看目录修改时间）；给 `--version <X.Y.Z>` 时，已装过则直接切换，没装过就从该目录找对应版本装。
+- 找不到包时立即停下，说清查了哪个目录以及如何运行 `release/package.sh` 打包。
+- 没有内置默认网址；只有显式传入 `--base-url <下载基地址>` 或设置 `AIGIT_RELEASE_URL`（并配合 `--version`）时才走网络。
 
 **常见用法（Linux / macOS）**：
 
 ```sh
 # 预演安装计划，不改动任何文件
-sh release/install.sh --dry-run --from /path/to/aigit-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+sh release/install.sh --dry-run
 
-# 从本地压缩包安装（同目录须有 .sha256，或用 --sha256 / --sha256-file 指定）
-sh release/install.sh --from /path/to/aigit-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+# 从 ~/aigit-releases/ 装本机平台的最新版本（打包出新版后重跑即升级）
+sh release/install.sh
 
-# 从 URL 安装指定版本（--base-url 或 AIGIT_RELEASE_URL；内置默认地址为占位值，待定）
-sh release/install.sh --version 0.1.0 --base-url https://example.com/aigit/releases
-
-# 切换到已装过的某一版（不重下）或安装新版本
+# 切换到已装过的某一版（不重解压），或从 ~/aigit-releases/ 安装指定版本
 sh release/install.sh --version 0.2.0
 
 # 退回上一版（不删当前版本）
 sh release/install.sh --rollback
 
-# 不改 shell 启动文件
-sh release/install.sh --no-modify-path --from /path/to/pkg.tar.gz
+# 从指定路径的压缩包安装（同目录须有 .sha256，或用 --sha256 / --sha256-file 指定）
+sh release/install.sh --from /path/to/aigit-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+
+# 仅在显式指定下载基地址时才从网络拉取
+sh release/install.sh --version 0.1.0 --base-url <下载基地址>
+
+# 不改 shell 启动文件（交互 shell 配置与 ~/.profile 都不改）
+sh release/install.sh --no-modify-path
 ```
 
-Windows PowerShell 对应使用 `release/install.ps1`（参数为 `-From`、`-Version`、`-Rollback`、`-BaseUrl`、`-Keep`、`-NoModifyPath`、`-DryRun`）。
+Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-releases\` 找本机 `.zip` 最新版，支持 `AIGIT_RELEASE_DIR` 及参数 `-From`、`-Version`、`-Rollback`、`-BaseUrl`、`-Keep`、`-NoModifyPath`、`-DryRun`）。
 
 **行为约定**：
 
-- **强制校验**：下载或读取本地压缩包后必须核对 SHA256；校验文件缺失或摘要不对时立即停下，不改动现有安装。
-- **PATH 配置**：首次安装把 `~/.local/aigit/current/bin` 加进 shell 启动文件（`~/.bashrc`、`~/.zshrc`、`~/.profile` 或 fish 配置；Windows 写用户 PATH）。写入前明说改哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 跳过。
+- **强制校验**：读取或下载压缩包后必须核对 SHA256；校验文件缺失或摘要不对时立即停下，不改动现有安装。
+- **PATH 配置**：Linux/macOS 首次安装把 `~/.local/aigit/current/bin` 同时写进交互 shell 启动文件（`~/.bashrc`、`~/.zshrc` 或 fish 配置）和 `~/.profile`（登录 shell 与多数桌面会话读它；默认 shell 本身就是 `sh` 时只写 `~/.profile` 一处）；Windows 写用户 PATH。写入前明说改了哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 两处都不改。
+- **图形界面与 IDE 宿主**：宿主（Claude Code、agy 等）通常从图形界面或 IDE 启动，装完要重新登录或重启宿主才看得到新的 PATH。宿主 hook 的命令照旧写 `aigit-agent`，不写绝对路径，安装包可以随时挪位置或切换版本。
 - **幂等与保留**：重跑同一版本不覆盖已有文件、不重复改 PATH；默认保留最近 3 个版本（`--keep N` 可调），多余的旧版本在新安装时自动清理。
-- **升级与退回方式**：升级与退回都是重跑这个安装脚本，这一轮不做 `aigit self-update` 命令。
+- **升级与退回方式**：升级与退回都是重跑安装脚本（新版本打包进 `~/aigit-releases/<版本>/` 后再跑一次 `install.sh` 即升级，`--rollback` 退回上一版），不做 `aigit self-update` 命令。
 - **失败说清**：任一步失败立即中止，输出卡在哪一步以及处理建议，不悄悄降级。
+
+## 以后要放到网上时改哪几处
+
+将来决定把稳定版放到内网文件服务器或 Release 托管时，只需要改三处：
+
+1. **上传产物**：按 `<下载基地址>/v<版本>/aigit-<版本>-<目标>.<后缀>` 与同名 `.sha256` 放好各平台包；此时用户已经可以用 `--base-url <下载基地址> --version <版本>`（或设 `AIGIT_RELEASE_URL`）安装，脚本不用改。
+2. **如需默认走网络**：在 `release/install.sh` 和 `release/install.ps1` 补上默认下载基地址，并为省略 `--version` 时增加最新版本号查询（例如发布一份记录最新版本号的小文本或读托管接口）。
+3. **更新文档**：在本篇补充推 tag、上传产物以及面向终端用户的在线安装命令。

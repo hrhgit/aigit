@@ -8,7 +8,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 VERSION=""
 TARGET=""
-OUT_DIR="${TMPDIR:-/tmp}/aigit-release"
+OUT_DIR=""
+RELEASE_ROOT="${AIGIT_RELEASE_DIR:-$HOME/aigit-releases}"
 DRY_RUN=0
 ALLOW_VERSION_MISMATCH=0
 
@@ -21,7 +22,7 @@ usage() {
   --target <triple>         目标平台 triple（默认当前 rustc host，如 x86_64-unknown-linux-gnu）
                             支持 Linux（.tar.gz）、Windows（x86_64-pc-windows-gnu，.zip）、
                             macOS（aarch64-apple-darwin / x86_64-apple-darwin，需在 macOS 或配好交叉工具链）
-  --out <目录>              输出目录（默认 $TMPDIR/aigit-release）
+  --out <目录>              输出目录（默认 ~/aigit-releases/<版本>/，可用 AIGIT_RELEASE_DIR 改根目录）
   --dry-run                 只打印打包计划，不编译、不写文件
   --allow-version-mismatch  允许 --version 与 Cargo.toml 版本不同（仅供测试）
   -h, --help                显示本说明
@@ -52,7 +53,7 @@ while [ $# -gt 0 ]; do
             shift 2
             ;;
         --out)
-            [ $# -ge 2 ] || die "参数解析" "--out 缺少输出目录参数" "例如：--out /tmp/aigit-release"
+            [ $# -ge 2 ] || die "参数解析" "--out 缺少输出目录参数" "例如：--out ~/aigit-releases/0.1.0"
             OUT_DIR="$2"
             shift 2
             ;;
@@ -107,6 +108,10 @@ elif [ "$VERSION" != "$WS_VERSION" ] && [ "$ALLOW_VERSION_MISMATCH" -eq 0 ]; the
     die "检查版本号" \
         "指定版本 $VERSION 与 Cargo.toml 的 workspace.package.version（$WS_VERSION）不一致" \
         "发版前请先更新 Cargo.toml 的版本号，或省略 --version 直接使用 $WS_VERSION"
+fi
+
+if [ -z "$OUT_DIR" ]; then
+    OUT_DIR="${RELEASE_ROOT%/}/${VERSION}"
 fi
 
 IS_WINDOWS=0
@@ -307,8 +312,10 @@ fi
     echo ""
     echo "install:"
     if [ "$IS_WINDOWS" -eq 1 ]; then
-        echo "  powershell -ExecutionPolicy Bypass -File release/install.ps1 -From <本压缩包路径>"
+        echo "  powershell -ExecutionPolicy Bypass -File release\\install.ps1"
+        echo "  powershell -ExecutionPolicy Bypass -File release\\install.ps1 -From <本压缩包路径>"
     else
+        echo "  sh release/install.sh"
         echo "  sh release/install.sh --from <本压缩包路径>"
     fi
 } > "$PKG_DIR/RELEASE.txt"

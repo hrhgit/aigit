@@ -7,34 +7,46 @@
 ## 前提
 
 - 已安装 Claude Code CLI（完整支持 hook 配置建议 v2.1.295+；`--marketplace` 一步安装需要 v2.1.292+）。
-- `aigit` 和 `aigit-agent` 可执行文件位于 `PATH` 上（桌面端与 IDE 扩展可能不读取交互式 shell 的启动脚本，建议装到系统默认 `PATH` 目录，或写入 `~/.claude/settings.json` 的 `env.PATH`）。
-- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
+- `aigit` 和 `aigit-agent` 可执行文件位于 `PATH` 上（从桌面端或 IDE 扩展启动时，装完稳定版需重新登录或重启宿主才看得到 `~/.profile` 里的 `PATH`，也可写入 `~/.claude/settings.json` 的 `env.PATH`）。
+- 仓库侧按需完成 `aigit setup`（或手动运行 `aigit init` 与 `aigit agent install`，登记 `aigit.onEvent` 与 `aigit.status`）。
 
-## 安装
+## 推荐：用 `aigit setup` 自动安装
 
-下面假设 `<plugin-dir>` 指向本目录（例如 `./aigit-plus/aigit-agent/hosts/claude`；注意相对路径须以 `./` 或 `../` 开头，否则 Claude Code 会当成 GitHub `owner/repo`）。
+在目标仓库根目录运行，`aigit setup` 会自动找到安装包里的 `hosts/claude/` 并装好（详情见 `docs/plus/setup.md`）：
+
+```bash
+# 默认装在本仓库（--scope project，写入 .claude/settings.json）
+aigit setup
+
+# 或装到用户全局（--scope user，写入 ~/.claude/settings.json）
+aigit setup --global
+```
+
+## 手动安装
+
+下面路径默认指向稳定版安装包里的 `~/.local/aigit/current/hosts/claude`。
 
 ### 方式一：通过本地市场安装（推荐，跨会话生效）
 
 一步添加本地市场并安装（Claude Code v2.1.292+）：
 
 ```bash
-claude plugin install aigit-agent --marketplace ./aigit-plus/aigit-agent/hosts/claude
+claude plugin install aigit-agent --marketplace ~/.local/aigit/current/hosts/claude
 ```
 
 或分两步（兼容更早版本）：
 
 ```bash
-claude plugin marketplace add ./aigit-plus/aigit-agent/hosts/claude
+claude plugin marketplace add ~/.local/aigit/current/hosts/claude
 claude plugin install aigit-agent@aigit-local
 ```
 
 默认安装到 `user` 作用域（写入 `~/.claude/settings.json` 的 `enabledPlugins`，本机所有仓库生效）。可加 `--scope project`（写入 `.claude/settings.json`）或 `--scope local`（写入 `.claude/settings.local.json`）。
 
-在已经打开的交互式会话里，也可以用斜杠命令：
+在已经打开的交互式会话里，也可以用斜杠命令（若会话内不展开 `~`，请写成完整绝对路径）：
 
 ```text
-/plugin marketplace add ./aigit-plus/aigit-agent/hosts/claude
+/plugin marketplace add ~/.local/aigit/current/hosts/claude
 /plugin install aigit-agent@aigit-local
 ```
 
@@ -43,8 +55,10 @@ claude plugin install aigit-agent@aigit-local
 ### 方式二：仅在单次会话试用（不写入配置）
 
 ```bash
-claude --plugin-dir ./aigit-plus/aigit-agent/hosts/claude
+claude --plugin-dir ~/.local/aigit/current/hosts/claude
 ```
+
+开发者直接从源码仓库安装时，把上述路径换成 `./aigit-plus/aigit-agent/hosts/claude`（相对路径须以 `./` 或 `../` 开头，否则 Claude Code 会当成 GitHub `owner/repo`）。
 
 ## 确认已安装
 
@@ -65,7 +79,7 @@ claude plugin details aigit-agent@aigit-local
 离线校验插件包本身（不需要登录或调用模型）：
 
 ```bash
-claude plugin validate --strict ./aigit-plus/aigit-agent/hosts/claude
+claude plugin validate --strict ~/.local/aigit/current/hosts/claude
 ```
 
 ## 卸载与禁用

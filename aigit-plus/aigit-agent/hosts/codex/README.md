@@ -6,21 +6,31 @@
 
 ## 前提
 
-- `aigit` 和 `aigit-agent` 可执行文件在 `PATH` 上（桌面端与 IDE 前端启动的 `app-server` 也需要能找到它）。
-- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
+- `aigit` 和 `aigit-agent` 可执行文件在 `PATH` 上（从桌面端或 IDE 启动时，装完稳定版需重新登录或重启宿主才看得到新的 `PATH`）。
+- 仓库侧按需完成 `aigit setup`（或手动运行 `aigit init` 与 `aigit agent install`，登记 `aigit.onEvent` 与 `aigit.status`）。
 - Codex 的 `hooks` 和 `plugins` 特性已开启（`codex-cli 0.173.0` 默认均为 `stable` / `true`，不要在 `~/.codex/config.toml` 里设置 `[features] hooks = false`）。
 
-## 安装
+## 推荐：用 `aigit setup` 自动安装
 
-本目录本身同时包含插件清单（`.codex-plugin/plugin.json`）和本地市场索引（`.agents/plugins/marketplace.json`），可直接作为本地市场添加后安装：
+在目标仓库根目录运行，`aigit setup --global` 会自动找到安装包里的 `hosts/codex/` 并完成市场登记与插件安装（Codex 插件只支持 `$CODEX_HOME` 全局作用域，因此需要 `--global`，详情见 `docs/plus/setup.md`）：
 
 ```sh
-# 1. 把本目录登记为本地插件市场（在仓库根目录执行；本地路径须以 ./ 或绝对路径开头）
-codex plugin marketplace add ./aigit-plus/aigit-agent/hosts/codex
+aigit setup --global
+```
+
+## 手动安装
+
+安装包里的 `~/.local/aigit/current/hosts/codex` 同时包含插件清单（`.codex-plugin/plugin.json`）和本地市场索引（`.agents/plugins/marketplace.json`），可直接作为本地市场添加后安装：
+
+```sh
+# 1. 把安装包里的目录登记为本地插件市场
+codex plugin marketplace add ~/.local/aigit/current/hosts/codex
 
 # 2. 安装并启用插件
 codex plugin add aigit-agent@aigit
 ```
+
+开发者直接从源码仓库安装时，把上述路径换成 `./aigit-plus/aigit-agent/hosts/codex`（本地相对路径须以 `./` 开头）。
 
 ### 审阅并信任插件 hook（必须步骤）
 

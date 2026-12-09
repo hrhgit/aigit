@@ -4,17 +4,29 @@
 
 ## 前提
 
-- `aigit` 和 `aigit-agent` 已编译并放到 `PATH` 上。
-- 仓库侧按需完成 `aigit init` 与 `aigit agent install`（登记 `aigit.onEvent` 与 `aigit.status`）。
+- 已安装稳定版（或自行编译），`aigit` 和 `aigit-agent` 在 `PATH` 上（从图形界面或 IDE 启动 `agy` 时，装完稳定版需重新登录或重启宿主才看得到新的 `PATH`）。
+- 仓库侧按需完成 `aigit setup`（或手动运行 `aigit init` 与 `aigit agent install`，登记 `aigit.onEvent` 与 `aigit.status`）。
 
-## 校验、安装、确认与卸载
+## 推荐：用 `aigit setup` 自动安装
 
-以下均使用 `agy` 自带的插件管理命令（全局插件会安装到 `~/.gemini/config/plugins/aigit-agent/`）：
+在目标仓库根目录运行一条命令，`aigit setup` 会自动找到安装包里的 `hosts/agy/` 并装好（详情见 `docs/plus/setup.md`）：
+
+```sh
+# 装在本仓库（复制到 .agents/plugins/aigit-agent/，不碰用户全局配置）
+aigit setup
+
+# 或装到用户全局（运行 agy plugin install，写入 ~/.gemini/config/plugins/aigit-agent/）
+aigit setup --global
+```
+
+## 手动校验、安装、确认与卸载
+
+以下均使用 `agy` 自带的插件管理命令，默认路径指向稳定版安装包里的 `~/.local/aigit/current/hosts/agy`（全局插件会安装到 `~/.gemini/config/plugins/aigit-agent/`）：
 
 ### 1. 离线校验插件包
 
 ```sh
-agy plugin validate --strict aigit-plus/aigit-agent/hosts/agy
+agy plugin validate --strict ~/.local/aigit/current/hosts/agy
 ```
 
 ### 2. 安装
@@ -22,16 +34,16 @@ agy plugin validate --strict aigit-plus/aigit-agent/hosts/agy
 在 shell 里运行：
 
 ```sh
-agy plugin install aigit-plus/aigit-agent/hosts/agy
+agy plugin install ~/.local/aigit/current/hosts/agy
 ```
 
-也可以在交互式 TUI 会话里输入：
+也可以在交互式 TUI 会话里输入（若 TUI 不展开 `~`，请写完整绝对路径）：
 
 ```text
-/plugin install /绝对路径/aigit-plus/aigit-agent/hosts/agy
+/plugin install ~/.local/aigit/current/hosts/agy
 ```
 
-（如果只想在单个项目里生效、不装进全局配置，可以把本目录复制为该项目根目录下的 `.agents/plugins/aigit-agent/`。）
+（如果只想在单个项目里生效、不装进全局配置，可以把 `~/.local/aigit/current/hosts/agy` 复制为该项目根目录下的 `.agents/plugins/aigit-agent/`。开发者从源码仓库直接安装时，把上述路径换成 `aigit-plus/aigit-agent/hosts/agy` 即可。）
 
 ### 3. 确认已装上并生效
 
