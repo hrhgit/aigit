@@ -13,13 +13,13 @@ aigit-readfs cow mount   /path/to/w2 &                  # 之后要重挂时只�
 aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且过宽限期的旧下层
 ```
 
-- `connect`：照 `aigit connect` 校验名字（第一段不能是 `main`、`v`、`cand`、`abandoned`，分支 `aigit/<名字>`），从中心取当前主干提交。默认下层库在 `<数据目录>/cow/lowers`（git 配置 `aigit.cowStore` 可改），默认层目录在工作树自己的 git 目录 `<gitdir>/aigit-cow`。建下层并持共享锁直至挂载接手、`git worktree add --no-checkout`、把 `.git` 挪进上层（支持跨文件系统）、配 `aigit.followCommand` / `aigit.cowLayer` / `aigit.cowStore` 并锁工作树、独立会话（`setsid`）起后台 `cow mount` 挂到 `<路径>`、经挂载点 `git reset` 建索引、调 `aigit sync` 认领。中途任一步失败自动回滚挂载、工作树和分支。输出兼容 `aigit connect --json`（`ok`、`path`、`branch`、`base`），另带 `layer`、`lower`、`store`、`pid` 和各步耗时。
-- `unmount`：按 `--layer` 或工作目录路径找到层，经控制套接字发 `stop` 让守护进程干净卸载并等锁释放；若守护进程已被强杀则顺手清理断连挂载点。
-- `init`：底层分步入口，只建工作树和索引、不留后台挂载进程，持目标下层共享锁直至挂载完成，支持 `--mountpoint <目录>`，同样记下 `aigit.cowLayer`、`aigit.cowStore` 和 `<layer>/mountpoint`。
-- `lower`：在下层库里建一个提交的那一份，`<库>/<提交号>`。给了 `--from <提交>` 而库里有那一份时，持 `from` 共享锁把没变的文件硬链接过来，只流式写变了的；若文件系统不支持硬链接（`EXDEV`/`EOPNOTSUPP` 等）则退化为全量复制并在 stderr 告警、JSON 带 `link_warning`。已经有了就直接复用（`reused`）。输出 `{"ok":true,"lower":…,"commit":…,"reused":…,"linked":…,"written":…,"ms":…}`。
-- `swap`：把层的下层换成另一个。`--path` 是两个下层不一样的路径；显式 `--old` 会校验存在并持共享锁。挂着时经 `<layer>/control` 交给挂着的进程换（`"mounted":true`，非 UTF-8 路径附十六进制字节编码无损传递），没挂着时直接改层目录里记的下层（`"mounted":false`）。输出里 `dropped` 是扔掉的多余副本，`unwhited` 是去掉的白名单。
-- `follow`：给 `aigit.followCommand` 用。标准输入是 aigit 给的 JSON。建 `new_main`（及必要的 `old_main`）下层并全程持共享锁直至在线换下层完成（复用 `build` 的 `diff-tree` 不重复算；层未挂着时报 `unmounted`，绝不离线改写 `<layer>/lower`）。换完后若**已过宽限期的下层数**超过 `aigit.cowAutoPrune`（默认 32，0 关闭）且过冷却期，照 `git gc --auto` 脱离到后台跑 `cow prune --auto`（输出带 `"prune_started":true`），不阻塞返回内核 `settle`。成了退出码 0、打一行 JSON（`swap` 的输出加 `built`、`paths`、`follow_ms`）；没成按插件的出错格式打一行、退出码非 0。
-- `prune`：清理下层库里不再被引用、已过宽限期、且没有活进程锁着的旧下层以及孤儿 `.tmp-*`/`.trash-*`。宽限期支持 `never`、`now`、`0`、秒数或 `s`/`m`/`h`/`d`/`w`，默认读 `aigit.cowPruneExpire`（默认 `7d`，与内核 7 天保留期对齐）；`--dry-run` 只看结果不写盘不删；`--layer` 额外保护不经 git 工作树挂的层（不存在报错）；`--auto` 供后台顺带清理用；默认必须在仓库内或传 `--repo`，仓外仅传 `--store` 直接报错拒绝，只有对独立下层库显式传 `--no-repo` 才跳过仓库引用收集。输出 `{"ok":true,"store":…,"dry_run":…,"expire_secs":…,"pruned":[…],"pruned_tmp":[…],"kept":{"main":…,"referenced":…,"mounted":…,"recent":…},"ms":…}`（`never` 时 `expire_secs` 为 `null`）。
+- `connect`：照 `aigit connect` 校验名字（第一段不能是 `main`、`v`、`cand`、`abandoned`，分支 `aigit/<名字>`），先核对中心已初始化并取当前主干提交（`--commit` 仅接受当前主干提交，非主干显式拒收）。默认下层库在 `<数据目录>/cow/lowers`（git 配置 `aigit-readfs.store` 可改，支持 `~` 与 bare 仓内相对路径），默认层目录 `<gitdir>/aigit-cow`。与 `init` 共用同一条建目录路径与回滚机制（见 `lifecycle.md`）：持下层共享锁直至挂载接手、bare 仓写 `core.bare = false`、兼容 `worktree.useRelativePaths`、写 `aigit.followCommand` 与 `aigit-readfs.{layer,layerId,store}`、独立会话起后台 `cow mount`、`git reset` 建索引、`aigit sync` 认领并严格传播追赶 `swap` 错误。输出兼容 `aigit connect --json`（`ok`、`path`、`branch`、`base`），另带 `layer`、`layer_id`、`lower`、`store`、`pid` 和各步耗时。
+- `unmount`：按 `--layer` 或工作目录路径找到层并核对层身份，经控制套接字发 `stop` 默认严格卸载（遇占用报 `busy` 并列出占用进程，保持挂载存活；加 `--lazy` 才懒卸载）；套接字不可达但挂载或层锁仍活时明确报错，不谎报 `ok:true`；守护已被强杀则顺手清理属于本层的断连残留（详见 `lifecycle.md`）。
+- `init`：底层分步入口，与 `connect` 共用同一建目录函数与回滚（支持省略 `--store`、自动硬链接复用前驱下层、裸仓与相对工作树路径），只在进程内挂上建完索引即卸载，输出统一包含 `workdir`/`path`、`commit`/`base`、`layer_id`、`store`。
+- `lower`：在下层库里建一个提交的那一份，`<库>/<提交号>`（可省 `--store` 走默认配置）。给了 `--from <提交>` 而库里有那一份时，持 `from` 共享锁把没变的文件硬链接过来，只流式写变了的；若文件系统不支持硬链接（`EXDEV`/`EOPNOTSUPP` 等）则退化为全量复制并在 stderr 告警、JSON 带 `link_warning`。已经有了就直接复用（`reused`）。输出 `{"ok":true,"lower":…,"commit":…,"reused":…,"linked":…,"written":…,"ms":…}`。
+- `swap`：把层的下层换成另一个。`--path` 是两个下层不一样的路径；显式 `--old` 会校验存在并持共享锁。挂着时经 `<layer>/control` 核对层身份后交给挂着的进程换（`"mounted":true`，非 UTF-8 路径附十六进制字节编码无损传递），没挂着时直接改层目录里记的下层（`"mounted":false`）。输出里 `dropped` 是扔掉的多余副本，`unwhited` 是去掉的白名单。
+- `follow`：给 `aigit.followCommand` 用（可省 `--store`）。标准输入是 aigit 给的 JSON。建 `new_main`（及必要的 `old_main`）下层并全程持共享锁直至在线换下层完成（复用 `build` 的 `diff-tree` 不重复算；层未挂着时报 `unmounted`，绝不离线改写 `<layer>/lower`）。换完后若**已过宽限期的下层数**超过 `aigit-readfs.autoPrune`（默认 32，0 关闭）且过冷却期，照 `git gc --auto` 脱离到后台跑 `cow prune --auto`（输出带 `"prune_started":true`），不阻塞返回内核 `settle`。成了退出码 0、打一行 JSON（`swap` 的输出加 `built`、`paths`、`follow_ms`）；没成按插件的出错格式打一行、退出码非 0。
+- `prune`：清理下层库里不再被引用、已过宽限期、且没有活进程锁着的旧下层以及孤儿 `.tmp-*`/`.trash-*`。宽限期支持 `never`、`now`、`0`、秒数或 `s`/`m`/`h`/`d`/`w`，默认读当前工作树/仓库配置 `aigit-readfs.pruneExpire`（默认 `7d`，与内核 7 天保留期对齐）与 `aigit-readfs.store`（尊重 `config.worktree` 覆盖）；`--dry-run` 只看结果不写盘不删；`--layer` 额外保护不经 git 工作树挂的层（不存在报错）；`--auto` 供后台顺带清理用；默认必须在仓库内或传 `--repo`，仓外仅传 `--store` 直接报错拒绝，只有对独立下层库显式传 `--no-repo` 才跳过仓库引用收集。输出 `{"ok":true,"store":…,"dry_run":…,"expire_secs":…,"pruned":[…],"pruned_tmp":[…],"kept":{"main":…,"referenced":…,"mounted":…,"recent":…},"ms":…}`（`never` 时 `expire_secs` 为 `null`）。
 
 库：`aigit_readfs::swap`、`swap_online`、`stop_mount`、`wait_unmounted`、`read_lower`、`read_mountpoint`、`cow_mountpoint`、`clean_mountpoint`、`lower::build`、`lower::prune`、`lower::auto_prune_if_needed`、`lower::parse_expire`。
 
@@ -38,8 +38,8 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
 
 手动 `cow prune` 与 `cow follow` 后台 `cow prune --auto` 走同一个执行函数、同一把 `.prune.lock`（手动阻塞、自动非阻塞）、同一个 `.last-prune` 冷却与退避文件、同一套配置读取（非法统一报 `config`）。
 
-- **引用根集采不全就报错中止**：主干（`refs/aigit/main`）、主工作树及 `<common_dir>/worktrees/*/`（默认 `aigit-cow`、`aigit.cowLayer` 和旧版 `aigit.followCommand`）、显式 `--layer`，优先零子进程直接读松散引用与 `config.worktree`（遇 `[include]`/`[includeIf]` 或打包引用回退 `git`）。除 `NotFound` 和 `git config` 返回 1 外，任一错都中止清理，绝不降级误删。
-- **触发与删除同一口径**：自动清理先查 `.last-prune` 冷却（不启动 `git`），再按同一宽限期口径（默认 `7d`，支持 `never`）只统计**已过宽限期的下层与孤儿数**，超过 `aigit.cowAutoPrune`（默认 32）才 `spawn_detached` 到后台跑 `cow prune --auto`。高频主干下份数超 32 但未过期、或实际删了 0 份时，冷却从 5 分钟起指数退避至 6 小时，不再反复空扫。
+- **引用根集采不全就报错中止**：主干（`refs/aigit/main`）、主工作树及 `<common_dir>/worktrees/*/`（默认 `aigit-cow`、`aigit-readfs.layer`、兼容旧 `aigit.cowLayer` 和 `aigit.followCommand`）、显式 `--layer`，优先零子进程直接读松散引用与 `config.worktree`（遇 `[include]`/`[includeIf]` 或打包引用回退 `git`）。除 `NotFound` 和 `git config` 返回 1 外，任一错都中止清理，绝不降级误删。
+- **触发与删除同一口径**：自动清理先查 `.last-prune` 冷却（不启动 `git`），再按同一宽限期口径（默认 `7d`，支持 `never`）只统计**已过宽限期的下层与孤儿数**，超过 `aigit-readfs.autoPrune`（默认 32）才 `spawn_detached` 到后台跑 `cow prune --auto`。高频主干下份数超 32 但未过期、或实际删了 0 份时，冷却从 5 分钟起指数退避至 6 小时，不再反复空扫。
 
 ### 3. 换下层（一个事务）
 
@@ -100,5 +100,5 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
 
 - 没挂着的时候挂载点是空的，`.git` 文件在上层里：git 和 aigit 都不认它是工作树，自动跟主干也跳过它，挂上以后再跟。
 - 普通 `aigit connect <路径>` 仍建普通目录；写时复制目录用 `aigit-readfs cow connect <路径>`。
-- **留待内核协作**：① `settle` 对主干中 `git add -f` 被忽略文件的直接入索引支持（目前插件侧换前拦截转交 `aigit sync`）；② 扩展 `followCommand` 契约以彻底消除换完到 `settle` 之间外部并发写 `paths` 的脱节窗口；③ `follow_by` 路径补齐内核级 `ignored_in_the_way` 检查。
-- **多仓共用同一 `aigit.cowStore`**：当前引用根集按单仓扫描，不要让多个仓库共用同一个下层库。
+- **留待内核协作**：① `settle` 对主干中 `git add -f` 被忽略文件的直接入索引支持（目前插件侧换前拦截转交 `aigit sync`）；② 扩展 `followCommand` 契约以彻底消除换完到 `settle` 之间外部并发写 `paths` 的脱节窗口；③ `follow_by` 路径补齐内核级 `ignored_in_the_way` 检查；④ 补齐不自动合并主干的工作目录认领接口（`enlist`），以支持 `cow connect --commit <非主干>`。
+- **多仓共用同一 `aigit-readfs.store`**：当前引用根集按单仓扫描，不要让多个仓库共用同一个下层库。
