@@ -13,6 +13,7 @@ pub mod out;
 pub mod platform;
 pub mod tell;
 pub mod testing;
+pub mod util;
 pub mod version;
 
 use serde_json::{Value, json};
@@ -32,6 +33,10 @@ impl Error {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
         let message = message.into();
         Self { code, message }
+    }
+
+    pub fn is_code(&self, code: &str) -> bool {
+        self.code == code
     }
 
     pub fn to_json(&self) -> Value {

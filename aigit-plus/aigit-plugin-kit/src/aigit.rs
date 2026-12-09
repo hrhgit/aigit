@@ -2,9 +2,8 @@
 
 use serde_json::Value;
 use std::ffi::OsString;
-use std::io::Write;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 pub use crate::tell::{
     MailExpect, MailState, TellAction, TellExec, TellOutcome, TellReport, TellReq, TellTarget,
@@ -51,30 +50,7 @@ pub fn command(cwd: &Path) -> Command {
 
 /// 跑起来等它结束；`input` 另起线程写进标准输入，避免双向管道写满死锁。没能运行是 `None`。
 pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Option<Output> {
-    let stdin = if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
-    let mut child = cmd
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    // 另起一个线程写：输入和输出都大时，一边写一边读才不会互相等住。
-    let writer = input.map(|data| {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let data = data.to_vec();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&data);
-        })
-    });
-    let out = child.wait_with_output().ok();
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
-    out
+    crate::util::spawn_with_input(cmd, input).ok()
 }
 
 /// 在 `cwd` 里跑一条 aigit，`input` 写进它的标准输入。去掉所有 git 仓库位置环境变量，
@@ -147,53 +123,6 @@ pub fn change_place(cwd: &Path, change: &str) -> Result<Place, &'static str> {
     parse_change_place(dir)
 }
 
-/// `aigit -C <dir> agent tell --key <key> <args…>`：经 aigit-agent 把话交给 `dir`
-/// 里的 agent（或撤掉、确认）。没能运行是 `None`。
-pub fn tell(
-    cwd: &Path,
-    dir: &str,
-    key: &str,
-    args: &[&str],
-    input: Option<&[u8]>,
-) -> Option<Output> {
-    let head = ["-C", dir, "agent", "tell", "--key", key];
-    run(cwd, &[&head[..], args].concat(), input)
-}
-
-/// 解析 `tell` 子进程输出：成功返回 `Ok(())`，否则区分 `no_agent`（未安装 `aigit-agent`）
-/// 与 `tell_failed`（调用或送达失败）。
-pub fn classify_tell_output(out: Option<&Output>) -> Result<(), &'static str> {
-    let Some(out) = out else {
-        return Err("tell_failed");
-    };
-    let json: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
-    if out.status.success() && json["ok"] != Value::Bool(false) {
-        return Ok(());
-    }
-    let missing_agent = json["error"].as_str() == Some("plugin_not_found")
-        || json["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("没有找到程序 aigit-agent"))
-        || String::from_utf8_lossy(&out.stderr).contains("没有找到程序 aigit-agent");
-    if missing_agent {
-        Err("no_agent")
-    } else {
-        Err("tell_failed")
-    }
-}
-
-/// 经 `aigit -C <dir> agent tell --key <key> <args…>` 交话或撤话，区分 `no_agent` 与 `tell_failed`。
-pub fn tell_result(
-    cwd: &Path,
-    dir: &str,
-    key: &str,
-    args: &[&str],
-    input: Option<&[u8]>,
-) -> Result<(), &'static str> {
-    let out = tell(cwd, dir, key, args, input);
-    classify_tell_output(out.as_ref())
-}
-
 /// 经 `aigit plugin add|remove <name> --on-event --json` 登记或撤掉事件插件，
 /// 返回 `{"ok": true, "installed": <bool>, "changed": <bool>}`。
 pub fn set_on_event(cwd: &Path, name: &str, on: bool) -> crate::Result<Value> {
@@ -258,8 +187,8 @@ pub fn hold(dir: &Path, key: &str, secs: Option<u64>) -> crate::Result<Value> {
     }
     args.push("--json");
     match json(dir, &args) {
-        Some((true, value)) => Ok(value),
-        Some((false, value)) => {
+        Some((true, value)) if crate::center::is_ok_response(&value) => Ok(value),
+        Some((_, value)) => {
             let message = value["message"].as_str().unwrap_or("aigit hold 没有成功");
             crate::err("aigit", message.to_string())
         }
@@ -283,59 +212,8 @@ pub fn pre_land_answer(decision: &str, reason: &str, paths: &[&str], ask_cancel:
 
 #[cfg(test)]
 mod tests {
-    use super::{Place, classify_tell_output, parse_change_dir, parse_change_place};
+    use super::{Place, parse_change_dir, parse_change_place};
     use serde_json::{Value, json};
-    use std::process::Output;
-
-    #[test]
-    fn classify_tell_output_distinguishes_ok_no_agent_and_failed() {
-        let mk = |ok: bool, stdout: &[u8], stderr: &[u8]| {
-            let status = crate::git::command(std::path::Path::new("."))
-                .args(if ok {
-                    &["--version"][..]
-                } else {
-                    &["rev-parse", "--verify", "nope"][..]
-                })
-                .output()
-                .unwrap()
-                .status;
-            Output {
-                status,
-                stdout: stdout.to_vec(),
-                stderr: stderr.to_vec(),
-            }
-        };
-        assert_eq!(classify_tell_output(None), Err("tell_failed"));
-        assert_eq!(classify_tell_output(Some(&mk(true, b"", b""))), Ok(()));
-        assert_eq!(
-            classify_tell_output(Some(&mk(true, br#"{"ok":true}"#, b""))),
-            Ok(())
-        );
-        assert_eq!(
-            classify_tell_output(Some(&mk(true, br#"{"ok":false}"#, b""))),
-            Err("tell_failed")
-        );
-        assert_eq!(
-            classify_tell_output(Some(&mk(
-                false,
-                b"",
-                "不认识的命令：agent（也没有找到程序 aigit-agent）\n".as_bytes()
-            ))),
-            Err("no_agent")
-        );
-        assert_eq!(
-            classify_tell_output(Some(&mk(
-                false,
-                br#"{"ok":false,"error":"plugin_not_found","message":"missing"}"#,
-                b""
-            ))),
-            Err("no_agent")
-        );
-        assert_eq!(
-            classify_tell_output(Some(&mk(false, b"", b"busy lock"))),
-            Err("tell_failed")
-        );
-    }
 
     #[test]
     fn change_dir_handles_local_gone_remote_and_missing() {

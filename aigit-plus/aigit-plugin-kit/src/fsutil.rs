@@ -34,17 +34,14 @@ pub fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{name}.{}.{seq}.tmp", std::process::id()))
 }
 
-/// 把 `tmp` 改名覆盖 `path`；在 Windows 上遇到无锁读者引起的短暂共享冲突时做短退避重试。
-pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
+/// 在 Windows 上遇到无锁读者引起的短暂共享冲突时做短退避重试；Unix 上不重试，避免
+/// `PermissionDenied` 白等。
+pub fn retry_on_sharing_violation<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let mut delay = Duration::from_millis(5);
     for attempt in 0..6 {
-        match fs::rename(tmp, path) {
-            Ok(()) => return Ok(()),
-            Err(e)
-                if attempt < 5
-                    && (platform::is_sharing_violation(&e)
-                        || e.kind() == io::ErrorKind::PermissionDenied) =>
-            {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(e) if attempt < 5 && platform::is_transient_fs_lock_error(&e) => {
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(Duration::from_millis(40));
             }
@@ -52,6 +49,11 @@ pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
         }
     }
     unreachable!()
+}
+
+/// 把 `tmp` 改名覆盖 `path`；在 Windows 上遇到无锁读者引起的短暂共享冲突时做短退避重试。
+pub fn rename_with_retry(tmp: &Path, path: &Path) -> io::Result<()> {
+    retry_on_sharing_violation(|| fs::rename(tmp, path))
 }
 
 fn write_atomic_with(
@@ -154,27 +156,15 @@ pub fn prune_stale_temps(dir: &Path, max_age: Duration) {
 
 /// 删除 `path`（不存在视为成功）；在 Windows 上遇到无锁读者引起的短暂共享冲突时做短退避重试。
 pub fn remove_file_with_retry(path: &Path) -> io::Result<()> {
-    let mut delay = Duration::from_millis(5);
-    for attempt in 0..6 {
-        match fs::remove_file(path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e)
-                if attempt < 5
-                    && (platform::is_sharing_violation(&e)
-                        || e.kind() == io::ErrorKind::PermissionDenied) =>
-            {
-                std::thread::sleep(delay);
-                delay = (delay * 2).min(Duration::from_millis(40));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    unreachable!()
+    retry_on_sharing_violation(|| match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    })
 }
 
 /// 纯词法去掉 `.` 和 `..`，不碰磁盘。
-fn lexical(path: &Path) -> PathBuf {
+pub fn lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {
@@ -188,11 +178,32 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// 逐段处理 `..`：弹栈前先对当前前缀做 `canonicalize`，避免 `symlink/..` 按词法弹错父目录。
+fn resolve_parent_dirs(abs: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for part in abs.components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = fs::canonicalize(&out) {
+                    out = canon;
+                }
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// 尽力规范化路径：只读（不建目录），先 `canonicalize`；遇到不存在或断连 FUSE（`ENOTCONN`）
-/// 时跟踪非悬空符号链接，再规范化最长现存祖先目录并拼回尾段。
+/// 时先解析沿途符号链接再折叠 `..`，跟踪非悬空符号链接，再规范化最长现存祖先目录并拼回尾段。
 pub fn normalize_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut cur = lexical(&abs);
+    let mut cur = resolve_parent_dirs(&abs);
     // 最多跟踪 40 跳符号链接（防环），保留悬空符号链接本身以便调用方检出。
     for _ in 0..40 {
         if let Ok(canon) = fs::canonicalize(&cur) {
@@ -203,9 +214,9 @@ pub fn normalize_path(path: &Path) -> PathBuf {
             && let Ok(target) = fs::read_link(&cur)
         {
             let next = if target.is_absolute() {
-                lexical(&target)
+                resolve_parent_dirs(&target)
             } else {
-                lexical(&cur.parent().unwrap_or_else(|| Path::new("")).join(target))
+                resolve_parent_dirs(&cur.parent().unwrap_or_else(|| Path::new("")).join(target))
             };
             // 若目标只是 NotFound（悬空符号链接），停在链接本身不展开。
             if let Err(e) = fs::metadata(&next)
@@ -268,13 +279,15 @@ pub fn wait_backoff<T, E>(
     }
 }
 
-/// 两个路径是否指向同一个目录（先做词法比较，不等再 `canonicalize()` 处理软链）。
+/// 两个路径是否指向同一个目录：路径存在时先 `canonicalize()`（避免 `symlink/..` 被纯词法误判）；
+/// 都不存在时用 [`normalize_path`] 解析沿途软链后比较。
 pub fn same_dir(a: &Path, b: &Path) -> bool {
-    if lexical(a) == lexical(b) {
+    if a == b {
         return true;
     }
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(ra), Ok(rb)) => ra == rb,
+        (Err(_), Err(_)) => normalize_path(a) == normalize_path(b),
         _ => false,
     }
 }

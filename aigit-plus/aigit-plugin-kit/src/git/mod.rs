@@ -1,9 +1,20 @@
-//! 跑 git：找仓库、跑命令、读写配置。各插件在这上面加自己要的查询。
+//! 跑 git：找仓库、跑命令、统一 diff、批量读对象、读写配置。各插件在这上面加自己要的查询。
+
+mod diff;
+mod discover;
+
+pub use diff::{
+    ConfigOriginEntry, DiffEntry, DiffHunk, cat_file_batch, cat_file_batch_at,
+    config_list_with_origin_at, diff_names, diff_names_at, diff_raw_hunks, diff_raw_hunks_at,
+};
+pub use discover::{
+    RepoDirs, command_at, command_for, discover_dirs, is_reftable, lookup_packed_ref,
+    normalize_repo_path, resolve_ref_fast,
+};
 
 use crate::{Error, Result, err, platform};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 /// 主干：中心自己的引用。
 pub const MAIN_REF: &str = "refs/aigit/main";
@@ -74,55 +85,15 @@ pub fn command(cwd: &Path) -> Command {
     cmd
 }
 
-/// 跑起来等它结束；`input` 写进它的标准输入。
+/// 跑起来等它结束；`input` 写进它的标准输入（与 `aigit::output` 共用同一份写线程实现）。
 pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Out> {
-    let stdin = if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
-    let mut child = cmd
-        .stdin(stdin)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let out = crate::util::spawn_with_input(cmd, input)
         .map_err(|e| Error::new("git", format!("无法启动 git：{e}")))?;
-    // 另起一个线程写：输入和输出都大时，一边写一边读才不会互相等住。
-    let writer = input.map(|data| {
-        let mut stdin = child.stdin.take().expect("piped stdin");
-        let data = data.to_vec();
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&data);
-        })
-    });
-    let out = child.wait_with_output()?;
-    if let Some(w) = writer {
-        let _ = w.join();
-    }
     Ok(Out {
         code: out.status.code().unwrap_or(-1),
         stdout: out.stdout,
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
-}
-
-fn discover_common_dir(dir: &Path, keep_env: bool) -> Result<PathBuf> {
-    let mut cmd = if keep_env {
-        let mut cmd = Command::new(platform::git_program());
-        cmd.current_dir(dir)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_NO_REPLACE_OBJECTS", "1");
-        cmd
-    } else {
-        command(dir)
-    };
-    cmd.args(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
-    let out = output(&mut cmd, None)?;
-    if out.code != 0 {
-        let text = format!("{} 不在 git 仓库里：{}", dir.display(), out.stderr.trim());
-        return err("not_a_repo", text);
-    }
-    Ok(PathBuf::from(out.text()))
 }
 
 fn config_records_from(
@@ -160,23 +131,15 @@ pub fn config_regexp_in(cwd: &Path, regex: &str) -> Result<Vec<(String, String)>
     Ok(parse_config_pairs(records))
 }
 
-/// 两个提交（或树）之间变动过的文件路径（不探测重命名，NUL 分隔、原样不转义）。
-pub fn diff_names(dir: &Path, from: &str, to: &str) -> Result<Vec<String>> {
-    let mut cmd = command(dir);
-    cmd.args(["diff", "--name-only", "--no-renames", "-z", from, to, "--"]);
-    let out = output(&mut cmd, None)?.checked(|| format!("git diff --name-only {from} {to}"))?;
-    Ok(out.records())
-}
-
 impl Git {
     /// 从 `start` 找仓库。`keep_env`：环境里的 `GIT_DIR` 这类照用（git 叫合并驱动、或内核叫
     /// `pre-land` 时设了它，运行的目录不一定在工作目录里）。数据目录固定为 `<common_dir>/aigit`
     /// （与内核一致，`AIGIT_DIR` 仅是内核传给脚本 hook 的只读提示，不作覆盖开关）。
     pub fn discover(start: &Path, keep_env: bool) -> Result<Self> {
-        let common_dir = discover_common_dir(start, keep_env)?;
-        let data_dir = common_dir.join("aigit");
+        let dirs = discover_dirs(start, keep_env)?;
+        let data_dir = dirs.data_dir();
         Ok(Self {
-            common_dir,
+            common_dir: dirs.common_dir,
             data_dir,
             config_error: Some("config"),
         })

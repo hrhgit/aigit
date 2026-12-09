@@ -40,6 +40,14 @@ fn send_tell_local_uses_paths_from_stdin_and_classifies_errors() {
     });
     assert_eq!(report.outcome, TellOutcome::Delivered { confirmed: false });
     assert_eq!(report.outcome.held_reason(), None);
+    assert!(
+        report
+            .command
+            .as_deref()
+            .is_some_and(|c| c.ends_with(" --json")),
+        "TellReport::command 应如实包含 --json：{:?}",
+        report.command
+    );
     assert_eq!(
         seen_args[0],
         vec![
@@ -90,12 +98,37 @@ fn send_tell_local_uses_paths_from_stdin_and_classifies_errors() {
         err_json(json!({
             "ok": false,
             "error": "plugin_not_found",
-            "message": "不认识的命令：agent（没有找到程序 aigit-agent）",
+            "message": "missing plugin",
             "data": {"name": "agent", "program": "aigit-agent"}
         }))
     });
     assert_eq!(r.outcome, TellOutcome::NoAgent);
     assert_eq!(r.outcome.held_reason(), Some("no_agent"));
+
+    // Plain Chinese stderr without structured plugin_not_found is Failed, NOT NoAgent.
+    let r = send_tell_with(Path::new("."), &req, |_, _, _| {
+        Ok(TellExec {
+            ok: false,
+            stdout: Vec::new(),
+            stderr: "没有找到程序 aigit-agent".into(),
+        })
+    });
+    assert!(
+        matches!(r.outcome, TellOutcome::Failed { .. }),
+        "不得只凭中文报错文字判定 NoAgent：{:?}",
+        r.outcome
+    );
+
+    // plugin_not_found for a different plugin is NOT NoAgent.
+    let r = send_tell_with(Path::new("."), &req, |_, _, _| {
+        err_json(json!({
+            "ok": false,
+            "error": "plugin_not_found",
+            "message": "missing other",
+            "data": {"name": "other", "program": "aigit-other"}
+        }))
+    });
+    assert!(matches!(r.outcome, TellOutcome::Failed { .. }));
 
     // Other error -> Failed -> held_reason "tell_failed".
     let r = send_tell_with(Path::new("."), &req, |_, _, _| {

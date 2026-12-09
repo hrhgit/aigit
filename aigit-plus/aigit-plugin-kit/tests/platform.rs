@@ -1,0 +1,247 @@
+#[cfg(unix)]
+use aigit_plugin_kit::fsutil::{
+    self, lexical, normalize_path, remove_file_with_retry, rename_with_retry, same_dir,
+};
+use aigit_plugin_kit::platform;
+#[cfg(unix)]
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+fn temp_root(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "aigit-kit-platform-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn normalize_windows_verbatim_strips_prefixes_and_normalizes_slashes() {
+    assert_eq!(
+        platform::normalize_windows_verbatim(r"\\?\C:\Users\me\repo"),
+        "C:/Users/me/repo"
+    );
+    assert_eq!(
+        platform::normalize_windows_verbatim(r"\\?\UNC\server\share\repo"),
+        "//server/share/repo"
+    );
+    assert_eq!(
+        platform::normalize_windows_verbatim("/home/me/repo"),
+        "/home/me/repo"
+    );
+}
+
+#[test]
+fn on_path_checks_executable_bit_and_set_executable_preserves_existing_bits() {
+    let root = temp_root("exec");
+    let non_exec = root.join("tool-a");
+    fs::write(&non_exec, "#!/bin/sh\necho ok\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o640)).unwrap();
+        let path_var = OsString::from(root.as_os_str());
+        assert_eq!(
+            platform::on_path_in("tool-a", &path_var),
+            None,
+            "Unix 上非可执行文件不得被 on_path 当作可执行程序"
+        );
+
+        platform::set_executable(&non_exec).unwrap();
+        let mode = fs::metadata(&non_exec).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o751,
+            "set_executable 应在原权限 0640 上加 0111 得 0751，不写死 0755"
+        );
+        assert_eq!(
+            platform::on_path_in("tool-a", &path_var).as_deref(),
+            Some(non_exec.as_path())
+        );
+
+        // 只给 0600 设可执行后保留隐私（不把读权限放给 group/other）。
+        let priv_script = root.join("priv-tool");
+        fs::write(&priv_script, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&priv_script, fs::Permissions::from_mode(0o600)).unwrap();
+        platform::set_executable(&priv_script).unwrap();
+        let priv_mode = fs::metadata(&priv_script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(priv_mode, 0o711);
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn process_lifecycle_uses_syscalls_and_guards_pid_zero() {
+    assert!(!platform::is_process_alive(0));
+    assert!(!platform::terminate_pid(0));
+    assert!(!platform::kill_pid(0));
+    assert!(platform::is_process_alive(std::process::id()));
+
+    let (prog, args) = platform::sleep_command(30);
+    let mut child = Command::new(prog).args(args).spawn().unwrap();
+    let pid = child.id();
+    assert!(platform::is_process_alive(pid));
+    assert!(platform::kill_pid(pid));
+    let _ = child.wait();
+    assert!(!platform::is_process_alive(pid));
+}
+
+#[cfg(unix)]
+#[test]
+fn local_socket_sends_and_times_out_without_detached_thread() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    let root = temp_root("sock");
+    let sock_path = root.join("wake.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    assert!(platform::local_socket_connectable(
+        &sock_path,
+        Duration::from_millis(200)
+    ));
+
+    let reader = std::thread::spawn(move || {
+        // 消费上面 local_socket_connectable 的探测连接。
+        let _ = listener.accept().unwrap();
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).unwrap();
+        buf
+    });
+
+    platform::send_local_socket(&sock_path, b"ring\n", Duration::from_millis(500)).unwrap();
+    assert_eq!(reader.join().unwrap(), "ring\n");
+
+    // 无人监听的残留套接字路径应快速失败而不是阻塞。
+    let dead_sock = root.join("dead.sock");
+    let dead_listener = UnixListener::bind(&dead_sock).unwrap();
+    drop(dead_listener);
+    let t0 = Instant::now();
+    assert!(!platform::local_socket_connectable(
+        &dead_sock,
+        Duration::from_millis(200)
+    ));
+    assert!(t0.elapsed() < Duration::from_millis(200));
+
+    // 超长路径报错而不崩溃。
+    let too_long = root.join("a".repeat(200));
+    let err = platform::send_local_socket(&too_long, b"x", Duration::from_millis(50)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_permission_denied_does_not_sleep_in_sharing_retry() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_root("noperm");
+    let locked_dir = root.join("ro");
+    fs::create_dir_all(&locked_dir).unwrap();
+    let target = locked_dir.join("file.txt");
+    let src = root.join("src.txt");
+    fs::write(&target, b"keep").unwrap();
+    fs::write(&src, b"new").unwrap();
+    fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+    // 若当前以 root 运行（可绕过 0555），跳过权限拒绝耗时检查。
+    let can_fail = fs::remove_file(&target).is_err();
+    if can_fail {
+        let t0 = Instant::now();
+        let err = remove_file_with_retry(&target).unwrap_err();
+        let elapsed = t0.elapsed();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "Unix PermissionDenied 不应退避空睡：{elapsed:?}"
+        );
+
+        let t1 = Instant::now();
+        let err2 = rename_with_retry(&src, &target).unwrap_err();
+        let elapsed2 = t1.elapsed();
+        assert_eq!(err2.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            elapsed2 < Duration::from_millis(50),
+            "Unix rename PermissionDenied 不应退避空睡：{elapsed2:?}"
+        );
+    }
+
+    // 显式通过 retry_on_sharing_violation 验证 Unix 上 PermissionDenied 仅执行 1 次。
+    let mut attempts = 0usize;
+    let res: std::io::Result<()> = fsutil::retry_on_sharing_violation(|| {
+        attempts += 1;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "eacces",
+        ))
+    });
+    assert!(res.is_err());
+    assert_eq!(attempts, 1, "Unix PermissionDenied 只应尝试 1 次");
+
+    let _ = fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o755));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn same_dir_and_normalize_path_handle_symlink_with_parent_dir() {
+    let root = temp_root("symdotdot");
+    let target_parent = root.join("deep").join("nested");
+    let target = target_parent.join("real");
+    fs::create_dir_all(&target).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let via_link_parent = link.join("..");
+    // 纯词法会把 `root/link/..` 折叠成 `root`，但真实路径是 `root/deep/nested`。
+    assert_eq!(lexical(&via_link_parent), root);
+    assert!(
+        !same_dir(&via_link_parent, &root),
+        "symlink/.. 不得与链接所在父目录误判为同一目录"
+    );
+    assert!(
+        same_dir(&via_link_parent, &target_parent),
+        "symlink/.. 应与软链目标的父目录判为同一目录"
+    );
+    assert_eq!(
+        normalize_path(&via_link_parent),
+        target_parent.canonicalize().unwrap()
+    );
+    // 不存在的子路径穿过 symlink/.. 也应沿真实目标父目录展开。
+    assert_eq!(
+        normalize_path(&via_link_parent.join("future.rs")),
+        target_parent.canonicalize().unwrap().join("future.rs")
+    );
+    assert!(same_dir(
+        &via_link_parent.join("future"),
+        &target_parent.join("future")
+    ));
+    assert!(!same_dir(
+        &via_link_parent.join("future"),
+        &root.join("future")
+    ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn resolve_program_locates_git() {
+    let git = platform::git_program();
+    let resolved = platform::resolve_program(git);
+    assert!(
+        resolved.as_deref().is_some_and(Path::is_file),
+        "应能定位 git 可执行文件：{git:?} -> {resolved:?}"
+    );
+}

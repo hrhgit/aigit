@@ -216,7 +216,7 @@ pub(crate) fn parse_mail_state(said: &Value) -> MailState {
 }
 
 pub(crate) fn parse_mail_state_checked(said: &Value, expect: MailExpect<'_>) -> MailState {
-    if said["ok"] != true {
+    if !crate::center::is_ok_response(said) {
         return MailState::NotDone;
     }
     if let Some(want_box) = expect.mail_box
@@ -246,7 +246,7 @@ pub(crate) fn parse_mail_state_checked(said: &Value, expect: MailExpect<'_>) -> 
                     .as_str()
                     .and_then(|s| serde_json::from_str::<Value>(s.trim()).ok())
                     .unwrap_or(Value::Null);
-                if res["ok"] == Value::Bool(false) || res["confirmed"] != Value::Bool(true) {
+                if !crate::center::is_ok_response(&res) || res["confirmed"] != Value::Bool(true) {
                     return MailState::NotDone;
                 }
             }
@@ -355,7 +355,7 @@ where
                 }
             };
             let shown: Value = serde_json::from_slice(&exec.stdout).unwrap_or(Value::Null);
-            if !exec.ok || shown["ok"] == Value::Bool(false) {
+            if !exec.ok || !crate::center::is_ok_response(&shown) {
                 return Err(Box::new(simple_report(TellOutcome::DirUnknown, shown)));
             }
             match parse_change_place(&shown["dir"]) {
@@ -395,8 +395,8 @@ where
     let mut full = Vec::with_capacity(tell_args.len() + 5);
     full.extend(["-C", dir, "agent", "tell"]);
     full.extend_from_slice(tell_args);
-    let command = Some(format!("aigit {}", full.join(" ")));
     full.push("--json");
+    let command = Some(format!("aigit {}", full.join(" ")));
 
     let exec = match run(cwd, &full, input) {
         Ok(exec) => exec,
@@ -458,18 +458,16 @@ where
     }
 }
 
-fn is_missing_plugin(answer: &Value, stderr: &str, name: &str) -> bool {
-    let program = format!("aigit-{name}");
-    let needle = format!("没有找到程序 {program}");
-    let by_code = answer["error"].as_str() == Some("plugin_not_found")
-        && answer["data"]["name"]
-            .as_str()
-            .is_none_or(|found| found == name);
-    by_code
-        || answer["message"]
-            .as_str()
-            .is_some_and(|m| m.contains(&needle))
-        || stderr.contains(&needle)
+/// 按内核结构化错误码 `plugin_not_found` 判断是否缺少插件（含 `aigit upstream at` 在本机
+/// 转发子错误时的 `data.child.data.name`），不再匹配报错里的中文文字。
+fn is_missing_plugin(answer: &Value, name: &str) -> bool {
+    if answer["error"].as_str() != Some("plugin_not_found") {
+        return false;
+    }
+    let found = answer["data"]["name"]
+        .as_str()
+        .or_else(|| answer["data"]["child"]["data"]["name"].as_str());
+    found.is_none_or(|n| n == name)
 }
 
 fn best_message(answer: &Value, stderr: &str) -> String {
@@ -488,12 +486,12 @@ fn best_message(answer: &Value, stderr: &str) -> String {
 }
 
 fn classify_local_response(ok: bool, answer: &Value, stderr: &str) -> TellOutcome {
-    if ok && answer["ok"] != Value::Bool(false) {
+    if ok && crate::center::is_ok_response(answer) {
         return TellOutcome::Delivered {
             confirmed: answer["confirmed"] == Value::Bool(true),
         };
     }
-    if is_missing_plugin(answer, stderr, "agent") {
+    if is_missing_plugin(answer, "agent") {
         return TellOutcome::NoAgent;
     }
     if answer["error"].as_str() == Some("no_paths") {
@@ -512,7 +510,7 @@ fn classify_local_response(ok: bool, answer: &Value, stderr: &str) -> TellOutcom
 
 fn classify_remote_response(ok: bool, answer: &Value, stderr: &str) -> TellOutcome {
     let ran_locally = answer["ran"] == Value::Bool(true);
-    if ok && answer["ok"] == Value::Bool(true) {
+    if ok && crate::center::is_ok_response(answer) {
         if ran_locally {
             let child = answer["output"]
                 .as_str()
@@ -536,7 +534,7 @@ fn classify_remote_response(ok: bool, answer: &Value, stderr: &str) -> TellOutco
         return TellOutcome::DirRemote;
     }
     if ran_locally {
-        if is_missing_plugin(answer, stderr, "agent") {
+        if is_missing_plugin(answer, "agent") {
             return TellOutcome::NoAgent;
         }
         if answer["error"].as_str() == Some("no_paths") {
