@@ -9,12 +9,13 @@
 //! - With another change not landed yet: a note hung on the files both
 //!   change, only for the side that started later.
 
-use super::note::{CORE, MAIN, Note};
+use super::note::{CORE, MAIN, Note, PerFile};
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::{DirState, MainConflict};
 use super::texts;
 use aigit_plugin_kit::center::Client;
+use std::collections::BTreeMap;
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
@@ -165,6 +166,11 @@ pub fn peers(state: &mut DirState, aigit: &Client, snap: &Snapshot, files: &[Str
         }
         let mut note = Note::new(CORE, &key, false, paths.clone(), texts::peer(&paths));
         note.keep = true;
+        note.per_file = Some(PerFile {
+            template: texts::PEER_TEMPLATE.into(),
+            spots: BTreeMap::new(),
+            hunks: BTreeMap::new(),
+        });
         state.put(note, true);
     }
 }

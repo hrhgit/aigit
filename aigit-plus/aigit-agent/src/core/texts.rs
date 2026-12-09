@@ -40,11 +40,10 @@ pub fn main_conflict_again(paths: &[String]) -> String {
     )
 }
 
+pub const PEER_TEMPLATE: &str = "另一个工作目录也在改 {files}，它还没进主干。尽量别动同一段；对方先进主干的话，你这边要合一次。";
+
 pub fn peer(paths: &[String]) -> String {
-    format!(
-        "另一个工作目录也在改 {}，它还没进主干。尽量别动同一段；对方先进主干的话，你这边要合一次。",
-        files(paths)
-    )
+    fill_at(PEER_TEMPLATE, paths, &BTreeMap::new())
 }
 
 /// Placeholder replaced with the formatted list of files when a word is

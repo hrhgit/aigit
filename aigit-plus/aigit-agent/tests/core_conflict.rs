@@ -105,6 +105,56 @@ fn only_the_later_change_hears_of_a_conflict_between_two_unlanded_ones() {
 }
 
 #[test]
+fn peer_overlap_growing_over_three_steps_tells_only_each_new_file_once() {
+    let scene = Scene::new("peers-grow", &["a", "b"]);
+
+    // Step 1: both change f.txt -> b hears only f.txt.
+    scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
+    let said1 = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n"));
+    assert!(said1.contains("另一个工作目录也在改 `f.txt`"), "{said1}");
+
+    // Step 2: a also changes g.txt; when b changes g.txt, b hears ONLY g.txt (not f.txt again).
+    scene.edit("a", "sa", "g.txt", "g-a\n");
+    let said2 = Scene::said(&scene.edit("b", "sb", "g.txt", "g-b\n"));
+    assert!(
+        said2.contains("另一个工作目录也在改 `g.txt`") && !said2.contains("`f.txt`"),
+        "step 2 must mention only the new overlap g.txt: {said2}"
+    );
+
+    // Re-editing already-told f.txt stays silent.
+    let repeat_f = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n"));
+    assert!(
+        !repeat_f.contains("另一个工作目录"),
+        "already-told f.txt must stay silent: {repeat_f}"
+    );
+
+    // Step 3: a also changes h.txt (same area so a stays unlanded); when b changes h.txt,
+    // b hears ONLY h.txt (not f.txt or g.txt again).
+    scene.edit("a", "sa", "h.txt", "h-a\n");
+    let said3 = Scene::said(&scene.edit("b", "sb", "h.txt", "h-b\n"));
+    assert!(
+        said3.contains("另一个工作目录也在改 `h.txt`")
+            && !said3.contains("`f.txt`")
+            && !said3.contains("`g.txt`"),
+        "step 3 must mention only the new overlap h.txt: {said3}"
+    );
+
+    // When a lands, the peer note is withdrawn as before.
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
+    let _ = scene.edit("b", "sb", "other.txt", "other\n");
+    let words = scene.state("b")["inbox"]["words"].clone();
+    assert!(
+        !words
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|w| w["key"].as_str().is_some_and(|k| k.starts_with("peer:"))),
+        "peer note must withdraw once peer lands: {words}"
+    );
+}
+
+#[test]
 fn conflict_with_main_is_handed_over_at_turn_end_counts_and_alarms() {
     let scene = conflicted();
     // Nothing is refused or said before a tool runs.
