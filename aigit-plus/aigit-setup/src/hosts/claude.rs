@@ -228,5 +228,44 @@ pub fn remove(program: &Path, repo_root: Option<&Path>, cwd: &Path, global: bool
             format_host_failure("claude", "plugin uninstall", &out),
         ));
     }
+    if !global {
+        cleanup_empty_project_settings(run_cwd);
+    }
     Ok(true)
+}
+
+/// 真实 `claude plugin uninstall --scope project` 会留下 `{"enabledPlugins": {}}`；
+/// 若该文件未被 git 跟踪且没有其它字段，顺手删掉并清掉空的 `.claude/`，免得撤掉 exclude 后变成未跟踪文件。
+fn cleanup_empty_project_settings(repo_root: &Path) {
+    let settings = repo_root.join(".claude").join("settings.json");
+    let Ok(text) = std::fs::read_to_string(&settings) else {
+        return;
+    };
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let only_empty_plugins = map.is_empty()
+        || (map.len() == 1
+            && map
+                .get("enabledPlugins")
+                .and_then(Value::as_object)
+                .is_some_and(|m| m.is_empty()));
+    if !only_empty_plugins {
+        return;
+    }
+    let mut cmd = aigit_plugin_kit::git::command(repo_root);
+    cmd.args(["ls-files", "--", ".claude/settings.json"]);
+    if aigit_plugin_kit::git::output(&mut cmd, None)
+        .is_ok_and(|o| o.code == 0 && !o.text().is_empty())
+    {
+        return;
+    }
+    if std::fs::remove_file(&settings).is_ok()
+        && let Some(dir) = settings.parent()
+        && std::fs::read_dir(dir)
+            .ok()
+            .is_some_and(|mut it| it.next().is_none())
+    {
+        let _ = std::fs::remove_dir(dir);
+    }
 }

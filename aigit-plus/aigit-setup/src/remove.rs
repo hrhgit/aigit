@@ -26,6 +26,7 @@ enum RemoveAction {
     Host {
         insp: Box<HostInspection>,
         target_dir: Option<PathBuf>,
+        global: bool,
     },
     OrphanAgyProject(PathBuf),
     RemoveExclude,
@@ -104,7 +105,7 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
                 rec.affects.join("、")
             ));
         }
-        match execute_one(&ctx, opts, action) {
+        match execute_one(&ctx, action) {
             Ok(changed) => {
                 rec.status = StepStatus::Done;
                 rec.changed = changed;
@@ -204,24 +205,33 @@ fn build_remove_plan(
     Ok(steps)
 }
 
+fn skip_remove(
+    id: impl Into<String>,
+    kind: &'static str,
+    target: impl Into<String>,
+    command: impl Into<String>,
+    note: impl Into<String>,
+) -> PlannedRemove {
+    PlannedRemove {
+        record: StepRecord::simple(id, kind, target, StepStatus::Skip, command)
+            .with_note(Some(note.into())),
+        action: None,
+        disclose_global: false,
+    }
+}
+
 fn make_exclude_remove_step(ctx: &RepoContext) -> Result<PlannedRemove> {
     let git = ctx.git.as_ref().expect("checked above");
     let insp = exclude::inspect(git, ctx.project_dir())?;
     let cmd = "从 info/exclude 撤掉 .claude/、.agents/";
     if !insp.has_block {
-        let rec = StepRecord::simple(
+        return Ok(skip_remove(
             "exclude",
             "exclude_remove",
             "info/exclude",
-            StepStatus::Skip,
             cmd,
-        )
-        .with_note(Some("未写入，跳过".into()));
-        return Ok(PlannedRemove {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        });
+            "未写入，跳过",
+        ));
     }
     let rec = StepRecord::simple(
         "exclude",
@@ -241,19 +251,13 @@ fn make_exclude_remove_step(ctx: &RepoContext) -> Result<PlannedRemove> {
 fn make_dir_hook_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<PlannedRemove> {
     let cmd = "aigit plugin remove setup --on-event --status";
     if !on_event::is_registered_any(git)? {
-        let rec = StepRecord::simple(
+        return Ok(skip_remove(
             "setup:on-event",
             "setup_hook_uninstall",
             "setup",
-            StepStatus::Skip,
             cmd,
-        )
-        .with_note(Some("未登记，跳过".into()));
-        return Ok(PlannedRemove {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        });
+            "未登记，跳过",
+        ));
     }
     let rec = StepRecord::simple(
         "setup:on-event",
@@ -293,6 +297,9 @@ fn add_host_remove_steps(
                     global,
                 ));
             }
+            if global && host.supports_project() {
+                add_project_host_removes(host, &workdirs, &cfg.dsh_profiles, steps);
+            }
             continue;
         }
         for (idx, dir) in workdirs.iter().enumerate() {
@@ -321,7 +328,7 @@ fn add_host_remove_steps(
             ));
         }
     }
-    if !global && !saw_agy {
+    if !saw_agy {
         for (idx, dir) in workdirs.iter().enumerate() {
             if hosts::has_orphan_agy_project(Some(dir.as_path())) {
                 let label = hosts::dir_label(dir, &workdirs);
@@ -333,6 +340,42 @@ fn add_host_remove_steps(
                 steps.push(make_orphan_agy_remove_step(dir, id, target));
             }
         }
+    }
+}
+
+/// `--remove --global` 时，仓库里顺手留下的项目级 hook 也一并撤掉，免得撤掉 `info/exclude` 后残留未跟踪文件。
+fn add_project_host_removes(
+    host: Host,
+    workdirs: &[PathBuf],
+    dsh_profiles: &[String],
+    steps: &mut Vec<PlannedRemove>,
+) {
+    for dir in workdirs {
+        let Some(insp) = hosts::inspect_one(host, Some(dir.as_path()), dsh_profiles) else {
+            break;
+        };
+        if !insp.project_installed {
+            continue;
+        }
+        let label = hosts::dir_label(dir, workdirs);
+        let (id, target) = if workdirs.len() <= 1 {
+            (
+                format!("host:{}:project", host.as_str()),
+                format!("{} (project)", host.as_str()),
+            )
+        } else {
+            (
+                format!("host:{}:project:{label}", host.as_str()),
+                format!("{} (project, {label})", host.as_str()),
+            )
+        };
+        steps.push(make_host_remove_step(
+            insp,
+            Some(dir.clone()),
+            id,
+            target,
+            false,
+        ));
     }
 }
 
@@ -350,19 +393,13 @@ fn make_host_remove_step(
         } else {
             "未安装，跳过"
         };
-        let rec = StepRecord::simple(
+        return skip_remove(
             step_id,
             "host_uninstall",
             target_label,
-            StepStatus::Skip,
             insp.remove_command_label(true),
-        )
-        .with_note(Some(note.into()));
-        return PlannedRemove {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
+            note,
+        );
     }
     let should_remove = if global {
         insp.global_installed || insp.global_disabled || !insp.dsh_installed_profiles.is_empty()
@@ -375,19 +412,13 @@ fn make_host_remove_step(
         } else {
             "未安装，跳过"
         };
-        let rec = StepRecord::simple(
+        return skip_remove(
             step_id,
             "host_uninstall",
             target_label,
-            StepStatus::Skip,
             insp.remove_command_label(global),
-        )
-        .with_note(Some(note.into()));
-        return PlannedRemove {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
+            note,
+        );
     }
     let rec = StepRecord::simple(
         step_id,
@@ -402,6 +433,7 @@ fn make_host_remove_step(
         action: Some(RemoveAction::Host {
             insp: Box::new(insp),
             target_dir,
+            global,
         }),
         disclose_global: global,
     }
@@ -432,19 +464,13 @@ fn make_plugin_remove_step(plugin: Plugin, installed: bool) -> PlannedRemove {
     let name = plugin.as_str();
     let command = plugins::uninstall_command_label(plugin).to_string();
     if !installed {
-        let rec = StepRecord::simple(
+        return skip_remove(
             format!("uninstall:{name}"),
             "plugin_uninstall",
             name,
-            StepStatus::Skip,
             command,
-        )
-        .with_note(Some("未登记，跳过".into()));
-        return PlannedRemove {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
+            "未登记，跳过",
+        );
     }
     let missing_bin = crate::platform::find_program(plugin.program_name()).is_none();
     let rec = StepRecord::simple(
@@ -481,36 +507,22 @@ fn make_purge_step(ctx: &RepoContext, purge: bool) -> PlannedRemove {
     let center = repo::inspect_center(ctx);
     let data_exists = ctx.git.as_ref().is_some_and(|g| g.data_dir.exists());
     if !purge {
-        let rec = StepRecord::simple(
+        return skip_remove(
             "purge",
             "purge",
             "center",
-            StepStatus::Skip,
             "保留中心（加 --purge 才删除 .git/aigit/）",
-        )
-        .with_note(Some(
-            "中心已保留；如需一并删除中心请运行 aigit setup --remove --purge".into(),
-        ));
-        return PlannedRemove {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
+            "中心已保留；如需一并删除中心请运行 aigit setup --remove --purge",
+        );
     }
     if !center.initialized && !data_exists {
-        let rec = StepRecord::simple(
+        return skip_remove(
             "purge",
             "purge",
             "center",
-            StepStatus::Skip,
             "删除中心（.git/aigit/ 与 refs/aigit/*）",
-        )
-        .with_note(Some("中心不存在，跳过".into()));
-        return PlannedRemove {
-            record: rec,
-            action: None,
-            disclose_global: false,
-        };
+            "中心不存在，跳过",
+        );
     }
     let rec = StepRecord::simple(
         "purge",
@@ -533,7 +545,6 @@ fn make_purge_step(ctx: &RepoContext, purge: bool) -> PlannedRemove {
 
 fn execute_one(
     ctx: &RepoContext,
-    opts: &RemoveOpts,
     action: RemoveAction,
 ) -> std::result::Result<bool, (Error, Option<String>)> {
     let git = ctx
@@ -541,11 +552,15 @@ fn execute_one(
         .as_ref()
         .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
     match action {
-        RemoveAction::Host { insp, target_dir } => {
+        RemoveAction::Host {
+            insp,
+            target_dir,
+            global,
+        } => {
             let name = insp.host.as_str();
             let dir = target_dir.as_deref().or(ctx.project_dir());
             let cwd = dir.unwrap_or_else(|| ctx.aigit_cwd());
-            hosts::remove_host(&insp, dir, cwd, opts.global).map_err(|e| {
+            hosts::remove_host(&insp, dir, cwd, global).map_err(|e| {
                 (
                     e,
                     Some(format!("请检查 {name} CLI 后重跑 aigit setup --remove")),

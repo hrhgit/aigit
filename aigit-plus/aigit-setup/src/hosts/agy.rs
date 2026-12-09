@@ -147,8 +147,11 @@ pub fn remove_project(repo_root: &Path) -> Result<bool> {
         .map_err(|e| Error::new("io", format!("删除 {} 失败：{e}", dst.display())))?;
     if let Some(plugins_dir) = dst.parent()
         && is_dir_empty(plugins_dir)
+        && fs::remove_dir(plugins_dir).is_ok()
+        && let Some(agents_dir) = plugins_dir.parent()
+        && is_dir_empty(agents_dir)
     {
-        let _ = fs::remove_dir(plugins_dir);
+        let _ = fs::remove_dir(agents_dir);
     }
     Ok(true)
 }

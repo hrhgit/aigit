@@ -427,3 +427,115 @@ exit 1
     assert_eq!(chkg.code, 0, "{} {}", chkg.out, chkg.err);
     assert!(chkg.out.contains("/hooks"), "{}", chkg.out);
 }
+
+#[test]
+fn remove_cleans_empty_claude_stub_and_global_remove_cleans_project_hooks() {
+    let env = Env::new("remove-cleanup");
+    env.copy_host_package("claude");
+    env.copy_host_package("agy");
+    // 模拟真实 claude CLI：uninstall --scope project 留下 {"enabledPlugins": {}}。
+    env.write_bin(
+        "claude",
+        r#"#!/bin/sh
+set -eu
+sub1="${1:-}"
+sub2="${2:-}"
+if [ "$sub1" = "plugin" ] && [ "$sub2" = "list" ]; then
+  out=""
+  if [ -f ".claude/settings.json" ] && grep -q 'aigit-agent@aigit-local' ".claude/settings.json"; then
+    out="{\"id\":\"aigit-agent@aigit-local\",\"scope\":\"project\",\"enabled\":true,\"projectPath\":\"$PWD\"}"
+  fi
+  if [ -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" ]; then
+    [ -n "$out" ] && out="$out,"
+    out="$out{\"id\":\"aigit-agent@aigit-local\",\"scope\":\"user\",\"enabled\":true}"
+  fi
+  printf '[%s]\n' "$out"
+  exit 0
+fi
+if [ "$sub1" = "plugin" ] && [ "$sub2" = "install" ]; then
+  scope="user"; prev=""
+  for a in "$@"; do [ "$prev" = "--scope" ] && scope="$a"; prev="$a"; done
+  if [ "$scope" = "project" ]; then
+    mkdir -p ".claude"
+    printf '{"enabledPlugins":{"aigit-agent@aigit-local":true}}\n' > ".claude/settings.json"
+  else
+    mkdir -p "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+    printf '{"enabledPlugins":{"aigit-agent@aigit-local":true}}\n' > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+  fi
+  printf '{"outcome":"ok"}\n'; exit 0
+fi
+if [ "$sub1" = "plugin" ] && [ "$sub2" = "uninstall" ]; then
+  scope="user"; prev=""
+  for a in "$@"; do [ "$prev" = "--scope" ] && scope="$a"; prev="$a"; done
+  if [ "$scope" = "project" ]; then
+    printf '{\n  "enabledPlugins": {}\n}\n' > ".claude/settings.json"
+  else
+    rm -f "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+  fi
+  printf '{"outcome":"ok"}\n'; exit 0
+fi
+exit 1
+"#,
+    );
+    env.write_bin(
+        "agy",
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
+  if [ -f "$HOME/.gemini/config/plugins/aigit-agent/plugin.json" ]; then
+    printf '[{"name":"aigit-agent","enabled":true}]\n'
+  else
+    printf '[]\n'
+  fi
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "install" ]; then
+  mkdir -p "$HOME/.gemini/config/plugins/aigit-agent"
+  touch "$HOME/.gemini/config/plugins/aigit-agent/plugin.json" "$HOME/.gemini/config/plugins/aigit-agent/hooks.json"
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then
+  rm -rf "$HOME/.gemini/config/plugins/aigit-agent"
+  exit 0
+fi
+exit 1
+"#,
+    );
+
+    // 1. 先按默认项目级装好，再补跑 --global，最后 --remove --global：项目级和全局都清干净，git status 空。
+    assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    assert_eq!(env.setup(&["--only", "agent", "--global"]).code, 0);
+    let rm = env.setup(&["--remove", "--global"]);
+    assert_eq!(rm.code, 0, "{} {}", rm.out, rm.err);
+    assert!(!env.repo.repo.join(".claude").exists());
+    assert!(!env.repo.repo.join(".agents").exists());
+    assert_eq!(env.repo.git(&env.repo.repo, &["status", "--short"]), "");
+
+    // 2. 如果用户自己在 .claude/settings.json 写过别的字段，只清 enabledPlugins，不误删文件。
+    assert_eq!(env.setup(&["--only", "agent"]).code, 0);
+    fs::write(
+        env.repo.repo.join(".claude/settings.json"),
+        r#"{"enabledPlugins":{"aigit-agent@aigit-local":true},"permissions":{"allow":["Read"]}}"#,
+    )
+    .unwrap();
+    // 覆写 fake claude 让 uninstall 保留用户字段。
+    env.write_bin(
+        "claude",
+        r#"#!/bin/sh
+set -eu
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "list" ]; then
+  printf '[{"id":"aigit-agent@aigit-local","scope":"project","enabled":true,"projectPath":"%s"}]\n' "$PWD"
+  exit 0
+fi
+if [ "${1:-}" = "plugin" ] && [ "${2:-}" = "uninstall" ]; then
+  printf '{"enabledPlugins":{},"permissions":{"allow":["Read"]}}\n' > ".claude/settings.json"
+  printf '{"outcome":"ok"}\n'; exit 0
+fi
+exit 1
+"#,
+    );
+    let rm2 = env.setup(&["--remove"]);
+    assert_eq!(rm2.code, 0, "{} {}", rm2.out, rm2.err);
+    let kept = fs::read_to_string(env.repo.repo.join(".claude/settings.json")).unwrap();
+    assert!(kept.contains("permissions"), "user settings lost: {kept}");
+}
