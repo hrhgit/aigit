@@ -296,8 +296,9 @@ impl ConfigOriginEntry {
 
 /// 一次 `git config --includes --show-origin --null --list` 读取全部生效配置及来源文件，
 /// 供配置缓存校验与按前缀筛选共用。配置文件语法损坏时返回 `Err("config", …)`。
+/// 不注入 `-c core.quotePath=false`，避免在 `--show-origin` 中混入伪 `command line:` 条目。
 pub fn config_list_with_origin_at(dirs: &RepoDirs) -> Result<Vec<ConfigOriginEntry>> {
-    let mut cmd = command_for(dirs);
+    let mut cmd = super::discover::command_for_config(dirs);
     cmd.args(["config", "--includes", "--show-origin", "--null", "--list"]);
     let out = output(&mut cmd, None)?;
     if out.code != 0 {

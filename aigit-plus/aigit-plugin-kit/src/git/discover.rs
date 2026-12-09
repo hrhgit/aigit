@@ -77,6 +77,28 @@ pub fn command_for(dirs: &RepoDirs) -> Command {
     cmd
 }
 
+/// 构造在 `dirs` 上运行 `git config` 的命令：与 [`command_for`] 相同但不附加 `-c core.quotePath=false`，
+/// 避免在 `git config --show-origin --list` 中混入 `command line:` 条目。
+pub(super) fn command_for_config(dirs: &RepoDirs) -> Command {
+    let cwd = dirs.worktree.as_deref().unwrap_or(&dirs.git_dir);
+    let mut cmd = Command::new(platform::git_program());
+    cmd.current_dir(cwd);
+    for var in super::LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env_remove("AIGIT_DIR")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
+    cmd.arg(flag_path("--git-dir=", &dirs.git_dir));
+    if let Some(wt) = &dirs.worktree {
+        cmd.arg(flag_path("--work-tree=", wt));
+    }
+    if dirs.common_dir != dirs.git_dir && !dirs.git_dir.join("commondir").is_file() {
+        cmd.env("GIT_COMMON_DIR", &dirs.common_dir);
+    }
+    cmd
+}
+
 /// 构造只带 `--git-dir=<路径>`（及可选 `--work-tree=<路径>`）的 `git` 命令。
 pub fn command_at(worktree: Option<&Path>, git_dir: &Path) -> Command {
     let cwd = worktree.unwrap_or(git_dir);
