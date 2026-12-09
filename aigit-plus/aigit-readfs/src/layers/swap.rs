@@ -27,17 +27,12 @@ pub(crate) fn write_record(record: &Path, path: &Path) -> IoResult<()> {
     linefile::write_path_file(record, path)
 }
 
-/// 读一个由 [`write_record`] 写下的路径记录文件；不存在或为空时是 `None`。
-pub(crate) fn read_path_file(path: &Path) -> IoResult<Option<PathBuf>> {
-    linefile::read_path_file(path)
-}
-
 /// 层目录记着的下层；若上次换下层在提交点后崩溃留有 `swap.pending`，优先返回目标新下层（S9）。
 pub fn read_record(layer: &Path) -> IoResult<Option<PathBuf>> {
     if let Some(pending) = read_pending(layer)? {
         return Ok(Some(pending.lower));
     }
-    read_path_file(&layer.join(LOWER))
+    linefile::read_path_file(&layer.join(LOWER))
 }
 
 struct PendingSwap {

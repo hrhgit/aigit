@@ -135,54 +135,6 @@ fn wait_child_interruptible(
     }
 }
 
-/// 校验目标挂载目录：拒绝悬空符号链接、已有活挂载、非目录与非空目录（M15）。
-/// 返回 `true` 表示该空目录原本就存在（回滚时保留）。
-pub(crate) fn check_target_empty(path: &Path) -> Result<bool> {
-    if let Ok(lmeta) = std::fs::symlink_metadata(path)
-        && lmeta.file_type().is_symlink()
-        && std::fs::metadata(path).is_err()
-    {
-        return Err(Error::new(
-            "usage",
-            format!("目标路径 {} 是悬空符号链接", path.display()),
-        ));
-    }
-    let _ = aigit_readfs::clean_mountpoint(path);
-    if aigit_readfs::is_mounted_path(path).unwrap_or(false) {
-        return Err(Error::new(
-            "busy",
-            format!("目标目录 {} 已经挂着文件系统", path.display()),
-        ));
-    }
-    if !path.exists() {
-        return Ok(false);
-    }
-    let canon_p = canon(path)?;
-    if aigit_readfs::is_mounted_path(&canon_p).unwrap_or(false) {
-        return Err(Error::new(
-            "busy",
-            format!("目标目录 {} 已经挂着文件系统", canon_p.display()),
-        ));
-    }
-    if !canon_p.is_dir() {
-        return Err(Error::new(
-            "busy",
-            format!("{} 已经存在且不是目录", path.display()),
-        ));
-    }
-    if std::fs::read_dir(&canon_p)
-        .map_err(|e| Error::new("io", format!("{}：{e}", canon_p.display())))?
-        .next()
-        .is_some()
-    {
-        return Err(Error::new(
-            "busy",
-            format!("目标目录 {} 不是空的", path.display()),
-        ));
-    }
-    Ok(true)
-}
-
 /// 校验自定义 `--layer`：不能已被活挂载锁着，也不能是非空已有层（S19）。
 /// 返回 `true` 表示该层目录原本就存在（空目录）。
 pub(crate) fn check_custom_layer_unused(layer: &Path) -> Result<bool> {
@@ -354,12 +306,7 @@ fn parse_daemon_ready(
     if let Ok(err_json) = serde_json::from_str::<Value>(&line)
         && let Some(msg) = err_json["message"].as_str()
     {
-        let code = match err_json["error"].as_str() {
-            Some("busy") => "busy",
-            Some("unsupported") => "unsupported",
-            Some("usage") => "usage",
-            _ => "mount",
-        };
+        let code = aigit_readfs::known_error_code(err_json["error"].as_str(), "mount");
         return Err(Error::new(code, msg).into());
     }
     let why = read_log_tail(log_path);
@@ -376,15 +323,21 @@ fn parse_daemon_ready(
 
 fn terminate_failed_daemon(child: &mut std::process::Child, mountpoint: &Path) {
     signal::send(child.id(), 15, false);
-    let wait_until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < wait_until {
-        if child.try_wait().ok().flatten().is_some() {
-            let _ = aigit_readfs::clean_mountpoint(mountpoint);
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let exited = aigit_plugin_kit::fsutil::wait_backoff(
+        Duration::from_secs(1),
+        Duration::from_millis(5),
+        Duration::from_millis(50),
+        || Ok::<Option<()>, ()>(child.try_wait().ok().flatten().map(|_| ())),
+    )
+    .ok()
+    .flatten()
+    .is_some();
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = aigit_readfs::clean_mountpoint(mountpoint);
+    let _ = aigit_readfs::teardown::teardown(
+        aigit_readfs::Target::UnregisteredMount { mountpoint },
+        aigit_readfs::How::Lazy,
+    );
 }

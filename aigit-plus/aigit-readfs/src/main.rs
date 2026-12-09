@@ -101,22 +101,17 @@ fn main() {
 }
 
 fn clean(mountpoint: Option<&Path>, layer: Option<&Path>) -> i32 {
-    let target = match (mountpoint, layer) {
-        (Some(mp), _) => Ok(Some(mp.to_path_buf())),
-        (None, Some(layer)) => aigit_readfs::cow_mountpoint(layer).map(Some),
-        (None, None) => Ok(None),
-    };
-    let done = target.and_then(|mp| match mp {
-        Some(mp) => Ok(if aigit_readfs::clean_mountpoint(&mp)? {
-            if let Some(layer) = layer {
-                aigit_readfs::clear_layer_session(layer);
+    let done = match (mountpoint, layer) {
+        (Some(mp), _) => aigit_readfs::clean_mountpoint(mp).map(|removed| {
+            if removed {
+                vec![mp.to_path_buf()]
+            } else {
+                vec![]
             }
-            vec![mp]
-        } else {
-            vec![]
         }),
-        None => aigit_readfs::clean_stale(),
-    });
+        (None, Some(layer)) => aigit_readfs::clean_layer(layer),
+        (None, None) => aigit_readfs::clean_stale(),
+    };
     match done {
         Ok(cleaned) => {
             let cleaned: Vec<_> = cleaned.iter().map(|p| p.display().to_string()).collect();

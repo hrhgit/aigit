@@ -4,9 +4,8 @@
 use crate::cli_setup::{SetupFailure, SetupWorktree, emit_setup_failure, setup_cow_worktree};
 use crate::fail_with_data;
 use aigit_plugin_kit::{center, fsutil::normalize_path};
-use aigit_readfs::config::{
-    self, RepoCtx, find_repo, find_worktree_layer_by_path, layer_of, resolve_gitdir_pointer,
-};
+use aigit_readfs::config::{RepoCtx, find_worktree_layer_by_path, layer_of};
+use aigit_readfs::teardown::{How, Target, teardown};
 use aigit_readfs::{Error, Result, StopError, identity, lower};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -82,138 +81,15 @@ pub(crate) fn resolve_layer_with_id(
     ))
 }
 
-/// 按 `--layer`、工作目录配置或仓库工作树元数据找层目录，并核对层身份号（M14）。
+/// 按 `--layer`、工作目录配置或仓库工作树元数据找层目录，并核对层身份号（M14 / C11）。
 pub(crate) fn resolve_layer(
     repo: &Path,
     path: Option<&Path>,
     layer: Option<&Path>,
 ) -> Result<PathBuf> {
     let (found, expected_id) = resolve_layer_with_id(repo, path, layer)?;
-    verify_expected_layer_id(&found, expected_id.as_deref())?;
+    identity::verify_expected_layer_id(&found, expected_id.as_deref())?;
     Ok(found)
-}
-
-fn verify_expected_layer_id(layer: &Path, expected_id: Option<&str>) -> Result<()> {
-    if !layer.is_dir() {
-        return Err(Error::new(
-            "io",
-            format!(
-                "工作树登记的层目录 {} 不存在（可能已被移动）",
-                layer.display()
-            ),
-        ));
-    }
-    if let Some(want) = expected_id {
-        let actual = identity::read_layer_id(layer)?;
-        if actual.as_deref() != Some(want) {
-            return Err(Error::new(
-                "conflict",
-                format!(
-                    "层目录 {} 的身份与工作树登记的身份（{}）不符或缺失，拒绝操作",
-                    layer.display(),
-                    &want[..8.min(want.len())]
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// `cow mount` 挂上前核对层目录与工作树登记是否一致，拦住被 `mv` 走的层（M14）和异层顶替（M18）。
-pub(crate) fn verify_worktree_mount_identity(
-    repo: &Path,
-    lower: &Path,
-    layer: &Path,
-    explicit_mp: Option<&Path>,
-) -> Result<()> {
-    let layer_norm = normalize_path(layer);
-    let actual_id = if layer_norm.is_dir() {
-        identity::read_layer_id(&layer_norm)?
-    } else {
-        None
-    };
-    let target_mp = match explicit_mp {
-        Some(mp) => Some(normalize_path(mp)),
-        None => aigit_readfs::read_mountpoint(&layer_norm)?.map(|m| normalize_path(&m)),
-    };
-
-    // 1. 若层自身带 `tree/.git`，顺着它找到对应的 `wt_gitdir` 核对工作树层登记。
-    let upper_git = layer_norm.join("tree").join(".git");
-    if upper_git.is_file()
-        && let Ok(text) = std::fs::read_to_string(&upper_git)
-    {
-        let base = target_mp.as_deref().unwrap_or(&layer_norm);
-        let wt_gitdir = resolve_gitdir_pointer(base, &text);
-        if wt_gitdir.is_dir()
-            && let Some(wl) = layer_of(&wt_gitdir)?
-        {
-            check_layer_matches_worktree(&layer_norm, actual_id.as_deref(), &wl, &wt_gitdir)?;
-        }
-    }
-
-    // 2. 若目标挂载点对应仓库里已登记的某个写时复制工作树，核对注册层路径与层身份（M18）。
-    let Some(mp) = target_mp else {
-        return Ok(());
-    };
-    if let Some(common_dir) = find_repo(None, Some(repo), Some(&layer_norm), Some(lower))?
-        && let Some((_, wl)) = find_worktree_layer_by_path(&common_dir, &mp)?
-    {
-        if wl.layer != layer_norm {
-            return Err(Error::new(
-                "conflict",
-                format!(
-                    "挂载点 {} 已登记给写时复制层 {}，拒绝用 {} 顶替挂载",
-                    mp.display(),
-                    wl.layer.display(),
-                    layer_norm.display()
-                ),
-            ));
-        }
-        if let Some(want) = wl.layer_id.as_deref()
-            && actual_id.as_deref() != Some(want)
-        {
-            return Err(Error::new(
-                "conflict",
-                format!(
-                    "挂载点 {} 登记的层身份（{}）与当前层不符或缺失，拒绝挂载",
-                    mp.display(),
-                    &want[..8.min(want.len())]
-                ),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn check_layer_matches_worktree(
-    layer_norm: &Path,
-    actual_id: Option<&str>,
-    wl: &config::WorktreeLayer,
-    wt_gitdir: &Path,
-) -> Result<()> {
-    if wl.layer != layer_norm {
-        return Err(Error::new(
-            "conflict",
-            format!(
-                "层目录 {} 与工作树（{}）登记的层路径 {} 不符（层目录可能被移动或复制），拒绝挂载",
-                layer_norm.display(),
-                wt_gitdir.display(),
-                wl.layer.display()
-            ),
-        ));
-    }
-    if let Some(want) = wl.layer_id.as_deref()
-        && actual_id != Some(want)
-    {
-        return Err(Error::new(
-            "conflict",
-            format!(
-                "层目录 {} 的身份与工作树登记的身份不符或缺失，拒绝挂载",
-                layer_norm.display()
-            ),
-        ));
-    }
-    Ok(())
 }
 
 /// 照 `aigit connect` 校验工作目录名字：第一段不能和 aigit 自己的引用重名。
@@ -331,140 +207,46 @@ fn unmount_inner(
     layer: Option<&Path>,
     lazy: bool,
 ) -> std::result::Result<Value, StopError> {
-    let (layer, expected_id) = match resolve_layer_with_id(repo, path, layer) {
-        Ok(pair) => pair,
-        Err(err) => return unmount_unregistered_path(path, layer, err),
-    };
-    verify_expected_layer_id(&layer, expected_id.as_deref())?;
-    let mp = aigit_readfs::read_mountpoint(&layer)?;
-
-    if let Some(stop) = aigit_readfs::stop_mount_with(&layer, lazy)? {
-        let pid_text = stop
-            .pid
-            .map(|p| p.to_string())
-            .unwrap_or_else(|| "?".to_string());
-        if !aigit_readfs::wait_unmounted(&layer, mp.as_deref(), Duration::from_secs(10))? {
-            return Err(Error::new(
-                "unmount",
-                format!("已通知挂载进程 {pid_text} 停止，但 10 秒内仍未卸完"),
-            )
-            .into());
+    let how = if lazy { How::Lazy } else { How::Polite };
+    match resolve_layer_with_id(repo, path, layer) {
+        Ok((layer_path, expected_id)) => {
+            let mp = aigit_readfs::read_mountpoint(&layer_path)?;
+            let out = teardown(
+                Target::Layer {
+                    layer: &layer_path,
+                    mountpoint: mp.as_deref(),
+                    expected_layer_id: expected_id.as_deref(),
+                    wait_timeout: Duration::from_secs(10),
+                },
+                how,
+            )?;
+            Ok(unmount_json(
+                out.unmounted,
+                out.unmounted,
+                out.cleaned_dead,
+                out.lazy,
+                out.pid,
+                Some(&layer_path),
+                mp.as_deref(),
+            ))
         }
-        return Ok(unmount_json(
-            true,
-            true,
-            false,
-            stop.lazy,
-            stop.pid,
-            Some(&layer),
-            mp.as_deref(),
-        ));
-    }
-
-    unmount_when_socket_unreachable(&layer, mp.as_deref())
-}
-
-/// M16：仓外按路径卸载时，若路径本身已是断连残留 FUSE 挂载仍顺手清掉；若仍活挂则明确报错。
-fn unmount_unregistered_path(
-    path: Option<&Path>,
-    layer: Option<&Path>,
-    err: Error,
-) -> std::result::Result<Value, StopError> {
-    if layer.is_none()
-        && let Some(p) = path
-    {
-        let norm = normalize_path(p);
-        if aigit_readfs::is_dead_readfs_mount(&norm)? && aigit_readfs::clean_mountpoint(&norm)? {
-            return Ok(unmount_json(
-                true,
-                true,
-                true,
-                false,
-                None,
-                None,
-                Some(&norm),
-            ));
-        }
-        if aigit_readfs::is_mounted_path(&norm).unwrap_or(false) {
-            return Err(Error::new(
-                "unmount",
-                format!(
-                    "挂载点 {} 仍在挂载，但找不到对应的层目录（请传 --layer 或 --repo 指定仓库）",
-                    norm.display()
-                ),
-            )
-            .into());
+        Err(err) => {
+            if layer.is_none()
+                && let Some(p) = path
+            {
+                let norm = normalize_path(p);
+                let out = teardown(Target::UnregisteredMount { mountpoint: &norm }, how)?;
+                return Ok(unmount_json(
+                    out.unmounted,
+                    out.unmounted,
+                    out.cleaned_dead,
+                    out.lazy,
+                    out.pid,
+                    None,
+                    Some(&norm),
+                ));
+            }
+            Err(err.into())
         }
     }
-    Err(err.into())
-}
-
-/// 控制套接字不可达时：核对层身份后清断连残留；若挂载或层锁仍活着绝不谎报 `ok: true`（S13/S16）。
-fn unmount_when_socket_unreachable(
-    layer: &Path,
-    mp: Option<&Path>,
-) -> std::result::Result<Value, StopError> {
-    let my_layer_id = identity::read_layer_id(layer)?;
-    let cleaned = if let Some(mp_p) = mp {
-        let mount_owner = aigit_readfs::mount_layer_id_at(mp_p)?;
-        if let (Some(owner), Some(mine)) = (mount_owner.as_deref(), my_layer_id.as_deref())
-            && owner != mine
-        {
-            return Err(Error::new(
-                "conflict",
-                format!(
-                    "挂载点 {} 当前挂着另一个层目录，拒绝由 {} 卸载",
-                    mp_p.display(),
-                    layer.display()
-                ),
-            )
-            .into());
-        }
-        aigit_readfs::clean_mountpoint(mp_p)?
-    } else {
-        false
-    };
-    if cleaned {
-        aigit_readfs::clear_layer_session(layer);
-        return Ok(unmount_json(true, true, true, false, None, Some(layer), mp));
-    }
-
-    let layer_locked = aigit_readfs::is_layer_locked(layer)?;
-    let mp_mounted = mp.is_some_and(|m| aigit_readfs::is_mounted_path(m).unwrap_or(false));
-    if mp_mounted && !layer_locked {
-        return Err(Error::new(
-            "conflict",
-            format!(
-                "挂载点 {} 仍在挂载，但层目录 {} 未持层锁（可能是复制出来的层副本），拒绝卸载",
-                mp.unwrap().display(),
-                layer.display()
-            ),
-        )
-        .into());
-    }
-    if mp_mounted || layer_locked {
-        let pid_hint = identity::read_pid(layer)
-            .map(|p| format!("（守护进程 PID {p}）"))
-            .unwrap_or_default();
-        return Err(Error::new(
-            "unmount",
-            format!(
-                "层目录 {} 的挂载仍活着{}，但控制套接字不可达，未卸载",
-                layer.display(),
-                pid_hint
-            ),
-        )
-        .into());
-    }
-
-    aigit_readfs::clear_layer_session(layer);
-    Ok(unmount_json(
-        false,
-        false,
-        false,
-        false,
-        None,
-        Some(layer),
-        mp,
-    ))
 }

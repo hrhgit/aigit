@@ -1,28 +1,27 @@
 //! 写时复制挂着的时候收命令：换下层（`docs/plus/cow/follow.md`）与停下挂载。
 //!
 //! 关键约束：
-//! - S13：每次请求必须携带与活挂载一致的层/挂载身份（`layer_id`/`mount_id`/层与锁 inode），核不上即拒；
-//! - S14：`stop` 先尝试严格卸载（`fusermount3 -u`），遇占用默认报 `busy` 并列出占用者且保持守护存活；
-//!   仅 `lazy: true` 时回退懒卸载并如实回传 `lazy_unmount`；
-//! - S17：使用 `eventfd` 唤醒 `poll` 循环，`Control::drop` 永不依赖文件系统路径、永不死锁；
-//! - S18：连接前校验控制套接字及其父目录的符号链接、属主与权限；
-//! - M17：绑定遇 `EOPNOTSUPP` 等自动回退到候选临时目录，并提供死 `.ctl` 清理。
+//! - S13：每次请求必须携带与活挂载一致的 6 字段核心身份，核不上即拒；
+//! - C1：`touch_lower` 按距上次刷新的墙钟时间定时触发，不受控制套接字事件饿死；在线换下层同步更新 `<layer>/control`；
+//! - C2：`stop` 走统一 `teardown::unmount_fuse`，完成后经 `stop_event_fd` 唤醒主线程（不再自发 `SIGTERM`）；
+//! - S17：使用 `eventfd` 唤醒控制线程 `poll` 循环，`Control::drop` 永不依赖文件系统路径；
+//! - S18 / C11：绑定前复用统一 `security::verify_socket_bind_dir`。
 
+use super::dev_ino_path;
 use super::fs::{DirMeta, OpenFiles, active_upper_write_paths};
-use super::holders::{format_busy_message, scan_mount_holders};
 use super::security::verify_socket_bind_dir;
-use super::{StrictUnmount, dev_ino_path, force_unmount, strict_unmount};
 use crate::cow::decode_path_hex;
-use crate::identity::{MountIdentity, identity_matches};
+use crate::identity::{LiveRecord, MountIdentity, identity_matches, write_live_record};
 use crate::layers::{Cow, Layers, SwapHooks, Swapped};
 use crate::nodes::{Nodes, ROOT};
+use crate::teardown::{How, StopError, unmount_fuse};
 use crate::{Error, Result, testhook, timeouts};
 use fuser::{INodeNo, Notifier};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, ErrorKind, Write};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,14 +34,11 @@ pub(crate) const UNMOUNT_ACTIVE: u8 = 0;
 pub(crate) const UNMOUNT_CLEAN: u8 = 1;
 pub(crate) const UNMOUNT_LAZY: u8 = 2;
 
-fn touch_interval_ms() -> i32 {
-    testhook::touch_interval().as_millis().min(i32::MAX as u128) as i32
-}
-
 /// 传给控制线程的上下文。
 pub(crate) struct ControlContext {
     pub layer_path: PathBuf,
     pub mountpoint: PathBuf,
+    pub socket_path: PathBuf,
     pub identity: MountIdentity,
     pub layers: Arc<Layers>,
     pub nodes: Arc<Nodes>,
@@ -51,13 +47,15 @@ pub(crate) struct ControlContext {
     pub notifier: Notifier,
     pub allow_stop: bool,
     pub unmount_state: Arc<AtomicU8>,
+    /// 经控制端 `stop` 卸载成功后写入 1 唤醒主线程（不再自发 `SIGTERM`，C2）。
+    pub stop_event_fd: Arc<OwnedFd>,
 }
 
-/// 收命令的线程。丢掉时经 `eventfd` 立刻停下并删掉自己的套接字（S17）。
+/// 收命令的线程。丢掉时经 `eventfd` 立刻停下并按 `(dev, ino)` 删掉自己的套接字（S17）。
 pub struct Control {
     path: PathBuf,
     socket_dev_ino: Option<(u64, u64)>,
-    wake_fd: RawFd,
+    wake_fd: Arc<OwnedFd>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -66,6 +64,31 @@ impl Control {
     /// 实际绑定的控制套接字路径（可能经 M17 回退到私有临时目录）。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+}
+
+pub(super) fn create_eventfd() -> Result<Arc<OwnedFd>> {
+    // SAFETY: eventfd 参数有效，不碰指针。
+    let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+    if fd < 0 {
+        return Err(Error::new(
+            "io",
+            format!("创建 eventfd 失败：{}", std::io::Error::last_os_error()),
+        ));
+    }
+    // SAFETY: `fd` 刚由 libc::eventfd 成功返回。
+    Ok(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+pub(super) fn signal_eventfd(fd: &OwnedFd) {
+    let one: u64 = 1;
+    // SAFETY: 向有效的 eventfd 写入 8 字节，绝不依赖文件系统路径（S17）。
+    unsafe {
+        let _ = libc::write(
+            fd.as_raw_fd(),
+            (&one as *const u64).cast::<libc::c_void>(),
+            std::mem::size_of::<u64>(),
+        );
     }
 }
 
@@ -112,24 +135,24 @@ fn bind_first_supported(candidates: &[PathBuf]) -> Result<(PathBuf, UnixListener
 }
 
 /// 按候选顺序绑定控制套接字（遇 `EOPNOTSUPP` 自动回退，M17）并启动处理线程。
-pub(crate) fn serve_candidates(candidates: &[PathBuf], ctx: ControlContext) -> Result<Control> {
+pub(crate) fn serve_candidates(candidates: &[PathBuf], mut ctx: ControlContext) -> Result<Control> {
     let (path, listener) = bind_first_supported(candidates)?;
+    ctx.socket_path = path.clone();
     let socket_dev_ino = dev_ino_path(&path).ok();
     let _ = listener.set_nonblocking(true);
 
-    // SAFETY: eventfd 参数有效，不碰指针。
-    let wake_fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-    if wake_fd < 0 {
-        let e = std::io::Error::last_os_error();
-        let _ = std::fs::remove_file(&path);
-        return Err(Error::new("io", format!("创建 eventfd 失败：{e}")));
-    }
-
+    let wake_fd = match create_eventfd() {
+        Ok(fd) => fd,
+        Err(e) => {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+    };
     let stop = Arc::new(AtomicBool::new(false));
     let flag = stop.clone();
-    let timeout_ms = touch_interval_ms();
+    let loop_wake = wake_fd.clone();
     let thread = std::thread::spawn(move || {
-        serve_loop(listener, wake_fd, flag, timeout_ms, ctx);
+        serve_loop(listener, loop_wake, flag, ctx);
     });
     Ok(Control {
         path,
@@ -142,13 +165,18 @@ pub(crate) fn serve_candidates(candidates: &[PathBuf], ctx: ControlContext) -> R
 
 fn serve_loop(
     listener: UnixListener,
-    wake_fd: RawFd,
+    wake_fd: Arc<OwnedFd>,
     flag: Arc<AtomicBool>,
-    timeout_ms: i32,
     ctx: ControlContext,
 ) {
     let listener_fd = listener.as_raw_fd();
+    let wake_raw = wake_fd.as_raw_fd();
+    let interval = testhook::touch_interval();
+    let mut last_touch = Instant::now();
+
     while !flag.load(Ordering::SeqCst) {
+        let remaining = interval.saturating_sub(last_touch.elapsed());
+        let wait_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
         let mut pfds = [
             libc::pollfd {
                 fd: listener_fd,
@@ -156,18 +184,22 @@ fn serve_loop(
                 revents: 0,
             },
             libc::pollfd {
-                fd: wake_fd,
+                fd: wake_raw,
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
         // SAFETY: `pfds` 是栈上长度为 2 的有效 `pollfd` 数组。
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, wait_ms) };
         if flag.load(Ordering::SeqCst) || (pfds[1].revents & libc::POLLIN) != 0 {
             break;
         }
-        if rc == 0 {
+        // 按距上次刷新的墙钟时间定时刷新下层锁，不受套接字持续收到事件影响（C1）。
+        if last_touch.elapsed() >= interval {
             ctx.layers.touch_lower();
+            last_touch = Instant::now();
+        }
+        if rc == 0 {
             continue;
         }
         if rc < 0 {
@@ -193,21 +225,9 @@ fn serve_loop(
 impl Drop for Control {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        let one: u64 = 1;
-        // SAFETY: 向有效的 eventfd 写入 8 字节唤醒 `poll`，绝不依赖文件系统路径（S17）。
-        unsafe {
-            let _ = libc::write(
-                self.wake_fd,
-                (&one as *const u64).cast::<libc::c_void>(),
-                std::mem::size_of::<u64>(),
-            );
-        }
+        signal_eventfd(&self.wake_fd);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
-        }
-        // SAFETY: 线程已结束，此处独占关闭 wake_fd。
-        unsafe {
-            libc::close(self.wake_fd);
         }
         if let Some(want) = self.socket_dev_ino {
             if dev_ino_path(&self.path).ok() == Some(want) {
@@ -260,7 +280,8 @@ fn answer(conn: UnixStream, ctx: &ControlContext) -> Result<()> {
         .write_all(format!("{reply}\n").as_bytes())
         .map_err(|e| Error::new("io", e.to_string()));
     if should_stop {
-        super::send_signal(std::process::id(), libc::SIGTERM, false);
+        // 用 eventfd 叫醒主线程，不再给自己发 SIGTERM（C2）。
+        signal_eventfd(&ctx.stop_event_fd);
     }
     res
 }
@@ -273,44 +294,32 @@ fn handle_stop(req: &Value, ctx: &ControlContext, should_stop: &mut bool) -> Val
         )
         .to_json();
     }
-    let lazy = req["lazy"].as_bool().unwrap_or(false);
-    match strict_unmount(&ctx.mountpoint) {
-        Ok(StrictUnmount::Clean) => {
-            ctx.unmount_state.store(UNMOUNT_CLEAN, Ordering::SeqCst);
-            *should_stop = true;
-            return json!({
-                "ok": true,
-                "stopping": true,
-                "lazy_unmount": false,
-                "pid": std::process::id(),
-            });
-        }
-        Ok(StrictUnmount::Busy(why)) => {
-            if !lazy {
-                let scan = scan_mount_holders(&ctx.mountpoint);
-                let msg = format_busy_message(&ctx.mountpoint, &scan, &why);
-                return json!({
-                    "ok": false,
-                    "error": "busy",
-                    "message": msg,
-                    "holders": scan.holders,
-                });
-            }
-        }
-        Err(e) => return e.to_json(),
-    }
-    match force_unmount(&ctx.mountpoint) {
-        Ok(()) => {
-            ctx.unmount_state.store(UNMOUNT_LAZY, Ordering::SeqCst);
+    let how = if req["lazy"].as_bool().unwrap_or(false) {
+        How::Lazy
+    } else {
+        How::Polite
+    };
+    match unmount_fuse(&ctx.mountpoint, how) {
+        Ok(lazy) => {
+            ctx.unmount_state.store(
+                if lazy { UNMOUNT_LAZY } else { UNMOUNT_CLEAN },
+                Ordering::SeqCst,
+            );
             *should_stop = true;
             json!({
                 "ok": true,
                 "stopping": true,
-                "lazy_unmount": true,
+                "lazy_unmount": lazy,
                 "pid": std::process::id(),
             })
         }
-        Err(e) => e.to_json(),
+        Err(StopError { error, holders }) => {
+            let mut v = error.to_json();
+            if let Some(h) = holders {
+                v["holders"] = h;
+            }
+            v
+        }
     }
 }
 
@@ -348,7 +357,6 @@ fn swap(req: &Value, ctx: &ControlContext) -> Result<Value> {
     if req["op"] != "swap" {
         return Err(Error::new("usage", format!("不认得的命令：{}", req["op"])));
     }
-    // 若活挂载期间层目录被移走，拒绝在线换下层，防止操作写错路径（M14）。
     let cur_dev_ino = dev_ino_path(&ctx.layer_path).ok();
     if cur_dev_ino != Some((ctx.identity.layer_dev, ctx.identity.layer_ino)) {
         return Err(Error::new(
@@ -386,6 +394,16 @@ fn swap(req: &Value, ctx: &ControlContext) -> Result<Value> {
             },
         },
     )?;
+    // 同步更新活记录 `<layer>/control` 里的 `lower` 字段，保持活记录与内存一致（C1）。
+    let rec = LiveRecord::new(
+        std::process::id(),
+        ctx.mountpoint.clone(),
+        ctx.socket_path.clone(),
+        ctx.layers.current_lower().unwrap_or_else(|| lower.clone()),
+        &ctx.identity,
+    );
+    let _ = write_live_record(&ctx.layer_path, &rec);
+
     let swap_ms = start.elapsed().as_secs_f64() * 1000.0;
     let invalidated = flush_invalidations(inval, &ctx.notifier);
     Ok(json!({
@@ -469,7 +487,6 @@ fn collect_and_unbind_locked(
         }
     }
 
-    // 解绑目录 inode 前刷新仍在打开中的目录元数据快照（确保 `fstat(dfd)` 读到最新属性，C1）。
     refresh_open_dir_meta(layers, cow, nodes, dir_meta);
 
     for anc in anc_to_unbind {

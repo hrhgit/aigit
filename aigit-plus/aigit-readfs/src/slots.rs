@@ -1,74 +1,58 @@
-//! 挂载点放在哪、谁在用、统一死挂载清理（M1、S15、M18）。和系统无关，真正卸载交给 `imp`。
+//! 挂载点唯一认领路径、唯一死挂载清理函数与锁文件回收（C3 / C5 / M18）。
 //!
 //! 规则：
-//! - 不靠目录名猜测槽位（删除旧的 `is_slot_mountpoint`）：所有 `fuse.aigit-readfs` 挂载统一从
-//!   `/proc/self/mountinfo` 发现；旁边存在真实 `.lock` 的走槽位锁协议，否则走跨 `$TMPDIR`
-//!   共享的清理锁 + 带超时 `statfs` + 内核 `mount_id` 复核；
-//! - 指定挂载点重挂全程持同一把清理锁直到 `imp::mount` 完成，杜绝 `clean` 与重挂竞态（S15）；
-//! - 残留死挂载记录了别的层身份时拒绝直接顶替（M18）。
-
-pub use aigit_plugin_kit::fsutil::FileLock as Lock;
+//! - 不再按 `<mp>.lock` 分双轨：默认槽位只是“自动选在 `base` 下的路径”，与显式挂载点走同一条 5 步认领路：
+//!   1. 规范化路径（`kit::fsutil::normalize_path`，不预先 `create_dir_all`，断连 FUSE 规范化父目录再拼末段）；
+//!   2. 在统一目录 `/tmp/aigit-readfs-<uid>/clean-locks` 取清理锁；
+//!   3. 处理死挂载（唯一 `clean_dead_mount_locked`）；
+//!   4. 校验目标（非目录 `usage`、悬空软链 `usage`、非空 `busy`、挂着别的东西 `busy`、嵌套 `mount`）；
+//!   5. 取挂载点目录锁（不重试 2s，`PATIENCE` 已删除），护到 `imp::mount` 完成后释放；
+//! - 只直接用 `kit::fsutil::FileLock`，删除 `Lock` 别名与薄包装；
+//! - 清理时顺手回收 `clean-locks/` 与历史遗留的 `<base>/*.lock`/`*.clean.lock`。
 
 use crate::identity::parse_cow_fsname;
 use crate::{Error, Result, imp};
-use aigit_plugin_kit::fsutil::{self, normalize_path};
+use aigit_plugin_kit::fsutil::{self, FileLock, normalize_path};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// 同一个目录最多同时挂几次。
+/// 同一个目录最多同时挂几次（默认槽位）。
 const MAX_SLOTS: u32 = 64;
 
-/// 占住的一个挂载点。锁跟着它走，丢掉就放开（指定挂载点不旁建 `.lock`，由层锁和内核挂载表护着）。
+/// 认领好的挂载点与挂载期间必须持有的两把锁（`imp::mount` 成功后释放）。
 #[derive(Debug)]
-pub struct Slot {
+pub struct ClaimedMount {
     pub mountpoint: PathBuf,
-    _lock: Option<Lock>,
+    pub guard: MountGuard,
 }
 
-/// 指定挂载点在挂载瞬间持有的两把锁（清理锁防 S15 并发 `clean` 误卸，目录锁防并发双挂），
-/// 等 `imp::mount` 成功后再一并释放。
 #[derive(Debug)]
-pub struct ExplicitMountGuard {
-    _dir_lock: Lock,
-    _clean_lock: Lock,
+pub struct MountGuard {
+    _dir_lock: FileLock,
+    _clean_lock: FileLock,
 }
 
-/// 给 `source`（已经是绝对路径）找一个挂载点并占住；上次没卸掉的先卸掉。
-pub fn claim(base: &Path, source: &Path) -> Result<Slot> {
-    claim_within(base, source, Duration::ZERO)
+/// 唯一死挂载清理函数的归属策略（C3 / M18）。
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DeadMountPolicy<'a> {
+    /// 写时复制层认领或 `clean --layer`：只清属于该 `layer_id` 的死挂载（或非 CoW 死挂载）；
+    /// 别的层的死挂载报 `busy`，要求显式 `aigit-readfs clean`。
+    OwnLayer(&'a str),
+    /// 照穿 `Mount::new` 默认槽位认领：只清非 CoW 死挂载，不碰任何 CoW 层死挂载。
+    RunSlot,
+    /// 显式 `aigit-readfs clean` / `clean --mountpoint` / `cow unmount <未登记死挂载>`：
+    /// 清理任意已断连的本用户 `fuse.aigit-readfs` 死挂载，活挂载与非 readfs 挂载一律不动。
+    ExplicitClean { expected_kernel_id: Option<u64> },
 }
 
-/// 同 [`claim`]，但第一个挂载点被锁着时先等一会儿（见 [`try_lock_within`]）。
-pub fn claim_within(base: &Path, source: &Path, patience: Duration) -> Result<Slot> {
-    if base.starts_with(source) {
-        return Err(Error::new(
-            "mount",
-            format!(
-                "挂载点所在的目录 {} 在要挂的目录 {} 里面，会自己挂自己",
-                base.display(),
-                source.display()
-            ),
-        ));
-    }
-    let stem = format!("{}-{:016x}", name_of(source), fnv(source));
-    for n in 0..MAX_SLOTS {
-        let mountpoint = base.join(format!("{stem}-{n}"));
-        let wait = if n == 0 { patience } else { Duration::ZERO };
-        let Some(lock) = try_claim_slot(&mountpoint, wait)? else {
-            continue;
-        };
-        return Ok(Slot {
-            mountpoint,
-            _lock: Some(lock),
-        });
-    }
-    Err(Error::new(
-        "busy",
-        format!("{} 已经同时挂了 {MAX_SLOTS} 次", source.display()),
-    ))
+/// 统一清理锁目录里的锁路径：按规范路径 FNV 定位，跨 `$TMPDIR` 共用同一把锁。
+pub(crate) fn clean_lock_path(mp_norm: &Path) -> Result<PathBuf> {
+    let dir = imp::runtime_lock_dir()?;
+    Ok(dir.join(format!("mp-{:016x}.clean.lock", fnv(mp_norm))))
 }
 
-/// `source` 第一次挂时的挂载点（写时复制的层同时只挂一次，挂的就是它）。
+/// `source` 第一次挂时的默认槽位路径。
 pub fn first_mountpoint(base: &Path, source: &Path) -> PathBuf {
     base.join(format!("{}-{:016x}-0", name_of(source), fnv(source)))
 }
@@ -79,91 +63,70 @@ pub fn control_path_for_id(base: &Path, layer_id: &str) -> PathBuf {
     base.join(format!("{short}.ctl"))
 }
 
-/// 兼容旧版按层路径哈希命名的控制套接字路径。
-pub fn control_path(base: &Path, layer: &Path) -> PathBuf {
-    base.join(format!("{:016x}.ctl", fnv(layer)))
-}
-
-fn has_slot_lock_file(mountpoint: &Path) -> bool {
-    std::fs::symlink_metadata(lock_path(mountpoint)).is_ok_and(|m| m.file_type().is_file())
-}
-
-fn explicit_clean_lock_path(mountpoint: &Path) -> Result<PathBuf> {
-    let dir = imp::runtime_lock_dir()?;
-    Ok(dir.join(format!("mp-{:016x}.clean.lock", fnv(mountpoint))))
-}
-
-/// 尝试占住单个槽位：先持 `.clean.lock` 再抢 `.lock`。
-fn try_claim_slot(mountpoint: &Path, patience: Duration) -> Result<Option<Lock>> {
-    let slot_lock = lock_path(mountpoint);
-    let clean_lock = clean_lock_path(mountpoint);
-    let start = Instant::now();
-    loop {
-        let _clean = lock_blocking(&clean_lock)?;
-        if let Some(lock) = try_lock(&slot_lock)? {
-            if imp::is_mounted(mountpoint)? {
-                imp::force_unmount(mountpoint)?;
-            }
-            std::fs::create_dir_all(mountpoint).map_err(|e| io_error(mountpoint, e))?;
-            return Ok(Some(lock));
-        }
-        drop(_clean);
-        if start.elapsed() >= patience {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// 挂到指定路径（或层目录之前记着的挂载点）。
-/// 返回槽位和必须在 `imp::mount` 完成后才释放的守卫（持清理锁防 S15 竞态）。
-pub fn claim_explicit(
-    mountpoint: &Path,
-    lower: &Path,
-    layer: &Path,
-    layer_id: &str,
-    patience: Duration,
-) -> Result<(Slot, Option<ExplicitMountGuard>)> {
-    let mp = prepare_mountpoint_path(mountpoint)?;
-    if has_slot_lock_file(&mp) {
-        let Some(slot_lock) = try_claim_slot(&mp, patience)? else {
+/// 在 `base` 下按统一认领路自动选一个空闲默认槽位（`Mount::new` 与无显式挂载点的 `Mount::cow` 共用）。
+pub(crate) fn claim_default_slot(
+    base: &Path,
+    source_key: &Path,
+    nest_roots: &[&Path],
+    policy: DeadMountPolicy<'_>,
+) -> Result<ClaimedMount> {
+    let base_norm = normalize_path(base);
+    for &root in nest_roots {
+        if base_norm.starts_with(root) {
             return Err(Error::new(
-                "busy",
-                format!("挂载点 {} 已经挂着了", mp.display()),
+                "mount",
+                format!(
+                    "挂载点所在的目录 {} 在 {} 里面，会自己挂自己",
+                    base_norm.display(),
+                    root.display()
+                ),
             ));
-        };
-        let mp = std::fs::canonicalize(&mp).map_err(|e| io_error(&mp, e))?;
-        check_not_nested(&mp, lower, layer)?;
-        return Ok((
-            Slot {
-                mountpoint: mp,
-                _lock: Some(slot_lock),
-            },
-            None,
-        ));
+        }
     }
-
-    // S15：先持跨 `$TMPDIR` 共享的清理锁，再检查/清死挂载并一路护到 `imp::mount` 完成。
-    let clean_lock = lock_blocking(&explicit_clean_lock_path(&mp)?)?;
-    clean_own_dead_mount_locked(&mp, layer_id)?;
-
-    if mp.exists() && !mp.is_dir() {
-        return Err(Error::new("io", format!("{} 不是目录", mp.display())));
+    let stem = format!("{}-{:016x}", name_of(source_key), fnv(source_key));
+    for n in 0..MAX_SLOTS {
+        let candidate = base_norm.join(format!("{stem}-{n}"));
+        match claim_mountpoint(&candidate, nest_roots, policy) {
+            Ok(claimed) => return Ok(claimed),
+            Err(e) if e.code == "busy" => continue,
+            Err(e) => return Err(e),
+        }
     }
-    std::fs::create_dir_all(&mp).map_err(|e| io_error(&mp, e))?;
+    Err(Error::new(
+        "busy",
+        format!("{} 已经同时挂了 {MAX_SLOTS} 次", source_key.display()),
+    ))
+}
+
+/// 唯一挂载点认领路径（默认槽位与显式挂载点全部走这一条 5 步路，C3）：
+/// 1. 规范化路径；2. 取统一清理锁；3. 处理死挂载；4. 校验目标并按需建目录；5. 取目录锁。
+pub(crate) fn claim_mountpoint(
+    mountpoint: &Path,
+    nest_roots: &[&Path],
+    policy: DeadMountPolicy<'_>,
+) -> Result<ClaimedMount> {
+    let mp = normalize_mountpoint(mountpoint)?;
+    let clean_lock = acquire_clean_lock(&mp)?;
+    let table = imp::MountTable::read()?;
+    clean_dead_mount_locked(&mp, &table, policy)?;
+
+    let existed = validate_target_uncreated(&mp)?;
+    if !existed {
+        std::fs::create_dir_all(&mp).map_err(|e| io_error(&mp, e))?;
+    }
     let mp_canon = std::fs::canonicalize(&mp).map_err(|e| io_error(&mp, e))?;
-    // 若 `mp` 本身是符号链接，对其规范化目标再加一道核对。
-    if mp_canon != mp {
-        clean_own_dead_mount_locked(&mp_canon, layer_id)?;
-    }
-    check_not_nested(&mp_canon, lower, layer)?;
-    let dir_lock = try_lock_dir_within(&mp_canon, patience)?.ok_or_else(|| {
-        Error::new(
-            "busy",
-            format!("挂载点 {} 正在被另一个挂载占用", mp_canon.display()),
-        )
-    })?;
-    if imp::is_mounted(&mp_canon)? {
+    check_not_nested(&mp_canon, nest_roots)?;
+
+    let dir_lock = fsutil::try_lock_dir_within(&mp_canon, Duration::ZERO)
+        .map_err(|e| io_error(&mp_canon, e))?
+        .ok_or_else(|| {
+            Error::new(
+                "busy",
+                format!("挂载点 {} 正在被另一个挂载占用", mp_canon.display()),
+            )
+        })?;
+    // 若规范路径因软链变化与 `mp` 不同，补做一次现时挂载复核；否则已由 `clean_dead_mount_locked` 核过。
+    if mp_canon != mp && imp::MountTable::read()?.is_mounted(&mp_canon) {
         return Err(Error::new(
             "busy",
             format!("挂载点 {} 已经挂着了", mp_canon.display()),
@@ -182,209 +145,270 @@ pub fn claim_explicit(
             ),
         ));
     }
-    Ok((
-        Slot {
-            mountpoint: mp_canon,
-            _lock: None,
-        },
-        Some(ExplicitMountGuard {
+    Ok(ClaimedMount {
+        mountpoint: mp_canon,
+        guard: MountGuard {
             _dir_lock: dir_lock,
             _clean_lock: clean_lock,
-        }),
-    ))
+        },
+    })
 }
 
-/// 在持有清理锁期间核对 `mp`：若挂着自己的死挂载则清掉；若挂着别的层或活挂载则拒绝（M18）。
-fn clean_own_dead_mount_locked(mp: &Path, layer_id: &str) -> Result<()> {
-    if let Some(existing) = imp::find_readfs_mount(mp)? {
-        if !imp::is_enotconn_timeout(mp) {
-            return Err(Error::new(
-                "busy",
-                format!("挂载点 {} 已经挂着了", mp.display()),
-            ));
+/// 供 `cow connect`/`cow init` 在 `git worktree add` 前做唯一一次前置目标校验（替代已删除的 `check_target_empty`，C3）：
+/// 复用相同的规范化、清理锁、死挂载保护（M18 绝不绕过）与统一错误码；不新建目录，返回 `(规范路径, 目标原是否存在)`。
+#[doc(hidden)]
+pub fn preflight_mountpoint(
+    mountpoint: &Path,
+    owner_layer_id: Option<&str>,
+) -> Result<(PathBuf, bool)> {
+    imp::check_platform()?;
+    let mp = normalize_mountpoint(mountpoint)?;
+    let _clean_lock = acquire_clean_lock(&mp)?;
+    let table = imp::MountTable::read()?;
+    // 尚无层 ID 的全新工作树也用占位 ID 走 `OwnLayer`，确保绝不悄悄强卸别的层的死挂载（M18）。
+    let policy = DeadMountPolicy::OwnLayer(owner_layer_id.unwrap_or(""));
+    clean_dead_mount_locked(&mp, &table, policy)?;
+    let existed = validate_target_uncreated(&mp)?;
+    Ok((mp, existed))
+}
+
+fn normalize_mountpoint(mountpoint: &Path) -> Result<PathBuf> {
+    let mp = normalize_path(mountpoint);
+    if mp.parent().is_none() || mp.file_name().is_none() {
+        return Err(Error::new("usage", "不能挂到文件系统根目录"));
+    }
+    Ok(mp)
+}
+
+fn acquire_clean_lock(mp_norm: &Path) -> Result<FileLock> {
+    let lock_path = clean_lock_path(mp_norm)?;
+    fsutil::lock_exclusive_checked(&lock_path).map_err(|e| io_error(&lock_path, e))
+}
+
+/// 统一目标校验（错误码唯一口径，C3）：
+/// - 悬空符号链接 → `usage`；
+/// - 存在但不是目录（含指向非目录的符号链接）→ `usage`；
+/// - 非空目录 → `busy`；
+/// - 不存在 → `Ok(false)`；空目录 → `Ok(true)`。
+fn validate_target_uncreated(mp: &Path) -> Result<bool> {
+    match std::fs::symlink_metadata(mp) {
+        Ok(lmeta) => {
+            if lmeta.file_type().is_symlink() {
+                match std::fs::metadata(mp) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => {
+                        return Err(Error::new(
+                            "usage",
+                            format!("挂载点 {} 是指向非目录的符号链接", mp.display()),
+                        ));
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => {
+                        return Err(Error::new(
+                            "usage",
+                            format!(
+                                "挂载点 {} 是悬空符号链接（目标不存在）：请删除该链接或指定有效目录",
+                                mp.display()
+                            ),
+                        ));
+                    }
+                    Err(e) => return Err(io_error(mp, e)),
+                }
+            } else if !lmeta.is_dir() {
+                return Err(Error::new(
+                    "usage",
+                    format!("挂载点 {} 已存在且不是目录", mp.display()),
+                ));
+            }
+            if std::fs::read_dir(mp)
+                .map_err(|e| io_error(mp, e))?
+                .next()
+                .is_some()
+            {
+                return Err(Error::new(
+                    "busy",
+                    format!(
+                        "挂载点 {} 不是空的：请换一个空目录，或先清理再挂",
+                        mp.display()
+                    ),
+                ));
+            }
+            Ok(true)
         }
-        if let Some((owner_layer_id, _)) = parse_cow_fsname(&existing.fsname)
-            && owner_layer_id != layer_id
-        {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            // 若某个祖先已存在且不是目录，按 `usage` 明确拒绝，不交给 `create_dir_all` 报模糊 `io`。
+            for anc in mp.ancestors().skip(1) {
+                match std::fs::metadata(anc) {
+                    Ok(m) if m.is_dir() => break,
+                    Ok(_) => {
+                        return Err(Error::new(
+                            "usage",
+                            format!(
+                                "挂载点 {} 的上级路径 {} 不是目录",
+                                mp.display(),
+                                anc.display()
+                            ),
+                        ));
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(io_error(anc, e)),
+                }
+            }
+            Ok(false)
+        }
+        Err(e) => Err(io_error(mp, e)),
+    }
+}
+
+fn check_not_nested(mp: &Path, roots: &[&Path]) -> Result<()> {
+    for &root in roots {
+        if mp.starts_with(root) || root.starts_with(mp) {
             return Err(Error::new(
-                "busy",
+                "mount",
                 format!(
-                    "挂载点 {} 上残留着另一个层（id={}）的断连挂载，不能由当前层顶替；请先用 aigit-readfs clean 清理",
+                    "挂载点 {} 和目录 {} 套在一起了",
                     mp.display(),
-                    &owner_layer_id[..8.min(owner_layer_id.len())]
+                    root.display()
                 ),
             ));
         }
-        imp::force_unmount(mp)?;
-        return Ok(());
     }
-    if imp::is_mounted(mp)? {
+    Ok(())
+}
+
+/// 唯一死挂载清理函数（调用方已持 `mp_norm` 对应的统一清理锁，C3 / M18）：
+/// - 只强卸 `fsname` 属于本用户 `fuse.aigit-readfs` 且已断连（`ENOTCONN`）的挂载；
+/// - `OwnLayer`/`RunSlot` 遇到别的层的死挂载报 `busy`（要清须显式 `aigit-readfs clean`）；
+/// - 遇到活挂载或非 `fuse.aigit-readfs` 挂载绝不卸载（认领路径报 `busy`，`ExplicitClean` 返回 `Ok(false)`）。
+pub(crate) fn clean_dead_mount_locked(
+    mp_norm: &Path,
+    table: &imp::MountTable,
+    policy: DeadMountPolicy<'_>,
+) -> Result<bool> {
+    let explicit = matches!(policy, DeadMountPolicy::ExplicitClean { .. });
+    let Some(existing) = table.find_readfs(mp_norm) else {
+        if table.is_mounted(mp_norm) {
+            if explicit {
+                return Ok(false);
+            }
+            return Err(Error::new(
+                "busy",
+                format!("挂载点 {} 已经挂着其他文件系统", mp_norm.display()),
+            ));
+        }
+        return Ok(false);
+    };
+
+    if let DeadMountPolicy::ExplicitClean {
+        expected_kernel_id: Some(want),
+    } = policy
+        && existing.kernel_mount_id != want
+    {
+        return Ok(false);
+    }
+
+    if !imp::is_enotconn_timeout(mp_norm) {
+        if explicit {
+            return Ok(false);
+        }
         return Err(Error::new(
             "busy",
-            format!("挂载点 {} 已经挂着了", mp.display()),
+            format!("挂载点 {} 已经挂着了", mp_norm.display()),
         ));
     }
-    Ok(())
-}
 
-/// 规范化可能正挂着断连 FUSE（`ENOTCONN`）的挂载点路径：先规范化上级目录，不直接 `stat` 末段。
-pub fn prepare_mountpoint_path(mountpoint: &Path) -> Result<PathBuf> {
-    let abs = std::path::absolute(mountpoint).map_err(|e| io_error(mountpoint, e))?;
-    let Some(parent) = abs.parent() else {
-        return Err(Error::new("mount", "不能挂到文件系统根目录"));
-    };
-    let Some(name) = abs.file_name() else {
-        return Err(Error::new(
-            "mount",
-            format!("挂载点路径 {} 无效", mountpoint.display()),
-        ));
-    };
-    std::fs::create_dir_all(parent).map_err(|e| io_error(parent, e))?;
-    let parent = std::fs::canonicalize(parent).map_err(|e| io_error(parent, e))?;
-    Ok(parent.join(name))
-}
-
-fn check_not_nested(mp: &Path, lower: &Path, layer: &Path) -> Result<()> {
-    if mp.starts_with(lower) || lower.starts_with(mp) {
-        return Err(Error::new(
-            "mount",
-            format!(
-                "挂载点 {} 和下层 {} 套在一起了",
-                mp.display(),
-                lower.display()
-            ),
-        ));
-    }
-    if mp.starts_with(layer) || layer.starts_with(mp) {
-        return Err(Error::new(
-            "mount",
-            format!(
-                "挂载点 {} 和层目录 {} 套在一起了",
-                mp.display(),
-                layer.display()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// 统一清理单条 `fuse.aigit-readfs` 挂载（M1、S15、M13）：
-/// - 旁边有真实 `.lock` 文件的按槽位 `.clean.lock` + `.lock` 协议清；
-/// - 否则持跨 `$TMPDIR` 清理锁，复核 `kernel_mount_id` 与超时 `ENOTCONN` 后再卸载。
-fn clean_one_mount(m: &imp::ReadfsMount) -> Result<bool> {
-    if has_slot_lock_file(&m.mountpoint) {
-        let clean = lock_blocking(&clean_lock_path(&m.mountpoint))?;
-        let mut removed = false;
-        if let Some(slot_lock) = try_lock_within(&lock_path(&m.mountpoint), Duration::ZERO)? {
-            if imp::find_readfs_mount(&m.mountpoint)?
-                .is_some_and(|cur| cur.kernel_mount_id == m.kernel_mount_id)
+    match policy {
+        DeadMountPolicy::OwnLayer(want_id) => {
+            if let Some((owner_id, _)) = parse_cow_fsname(&existing.fsname)
+                && owner_id != want_id
             {
-                crate::testhook::pause("clean_before_force_unmount");
-                if imp::find_readfs_mount(&m.mountpoint)?
-                    .is_some_and(|cur| cur.kernel_mount_id == m.kernel_mount_id)
-                {
-                    imp::force_unmount(&m.mountpoint)?;
-                    removed = true;
-                }
+                return Err(Error::new(
+                    "busy",
+                    format!(
+                        "挂载点 {} 上残留着另一个层（id={}）的断连挂载，不能由当前层顶替；请先用 aigit-readfs clean 清理",
+                        mp_norm.display(),
+                        &owner_id[..8.min(owner_id.len())]
+                    ),
+                ));
             }
-            // 先释放槽位锁再释放清理锁：唤醒的 `claim` 立刻能拿到同一个槽位。
-            drop(slot_lock);
         }
-        drop(clean);
-        return Ok(removed);
+        DeadMountPolicy::RunSlot => {
+            if let Some((owner_id, _)) = parse_cow_fsname(&existing.fsname) {
+                return Err(Error::new(
+                    "busy",
+                    format!(
+                        "挂载点 {} 上残留着写时复制层（id={}）的断连挂载，请先用 aigit-readfs clean 清理",
+                        mp_norm.display(),
+                        &owner_id[..8.min(owner_id.len())]
+                    ),
+                ));
+            }
+        }
+        DeadMountPolicy::ExplicitClean { .. } => {
+            crate::testhook::pause("clean_before_force_unmount");
+        }
     }
 
-    let clean = lock_blocking(&explicit_clean_lock_path(&m.mountpoint)?)?;
-    let still_same = || -> Result<bool> {
-        Ok(imp::find_readfs_mount(&m.mountpoint)?
-            .is_some_and(|cur| cur.kernel_mount_id == m.kernel_mount_id))
-    };
-    if !still_same()? || !imp::is_enotconn_timeout(&m.mountpoint) {
-        drop(clean);
+    // 卸载前在清理锁内按 `kernel_mount_id` 复核（S15）：避免清理与刚完成重挂的新实例撞车。
+    let still_same = imp::MountTable::read()?
+        .find_readfs(mp_norm)
+        .is_some_and(|cur| cur.kernel_mount_id == existing.kernel_mount_id);
+    if !still_same {
         return Ok(false);
     }
-    crate::testhook::pause("clean_before_force_unmount");
-    let removed = if still_same()? {
-        imp::force_unmount(&m.mountpoint)?;
-        true
-    } else {
-        false
-    };
-    drop(clean);
-    Ok(removed)
+    imp::force_unmount(mp_norm)?;
+    Ok(true)
 }
 
-/// 卸掉指定挂载点上的残留挂载；活着的或没挂着返回 `false`。
-pub fn clean_stale_at(mountpoint: &Path) -> Result<bool> {
-    let mp = normalize_path(mountpoint);
-    let Some(found) = imp::find_readfs_mount(&mp)? else {
+/// 持清理锁清理单个指定挂载点上的死挂载。
+pub(crate) fn clean_dead_mount_at(
+    mountpoint: &Path,
+    table: &imp::MountTable,
+    policy: DeadMountPolicy<'_>,
+) -> Result<bool> {
+    let mp = normalize_mountpoint(mountpoint)?;
+    if !table.is_mounted(&mp) {
         return Ok(false);
-    };
-    clean_one_mount(&found)
+    }
+    let _clean = acquire_clean_lock(&mp)?;
+    let fresh = imp::MountTable::read()?;
+    clean_dead_mount_locked(&mp, &fresh, policy)
 }
 
-/// 统一清理当前用户全部断连 `fuse.aigit-readfs` 挂载（不受 `$TMPDIR` 或是否缺少 `.lock` 限制，M1），
-/// 并顺手回收私有目录里无监听进程的死 `*.ctl` 套接字（M17）。
-pub fn clean_stale_all() -> Result<Vec<PathBuf>> {
-    let mounts = imp::read_readfs_mounts()?;
-    let mut cleaned = Vec::new();
-    for m in mounts {
-        if clean_one_mount(&m)? {
-            cleaned.push(m.mountpoint);
-        }
+/// 回收无人持有的清理锁与历史遗留槽位锁文件（`clean-locks/*.clean.lock` 与 `<base>/*.lock`/`*.clean.lock`，C2）。
+pub(crate) fn sweep_stale_locks() {
+    if let Ok(lock_dir) = imp::runtime_lock_dir() {
+        sweep_lock_dir(&lock_dir, |s| {
+            s.starts_with("mp-") && s.ends_with(".clean.lock")
+        });
     }
     if let Ok(base) = imp::base_dir() {
-        imp::cleanup_dead_sockets(&base);
+        sweep_lock_dir(&base, |s| {
+            s.ends_with(".lock") || s.ends_with(".clean.lock")
+        });
     }
     if let Ok(short) = imp::short_control_dir() {
-        imp::cleanup_dead_sockets(&short);
+        sweep_lock_dir(&short, |s| {
+            s.ends_with(".lock") || s.ends_with(".clean.lock")
+        });
     }
-    cleaned.sort();
-    cleaned.dedup();
-    Ok(cleaned)
 }
 
-/// 只清 `base` 下的残留挂载（供 `Mount::new` / `Mount::cow` 建默认槽位前顺手清理）。
-pub fn clean_stale(base: &Path) -> Result<Vec<PathBuf>> {
-    let mounts = imp::read_readfs_mounts()?;
-    let mut cleaned = Vec::new();
-    for m in mounts {
-        if m.mountpoint.parent() == Some(base) && clean_one_mount(&m)? {
-            cleaned.push(m.mountpoint);
+fn sweep_lock_dir(dir: &Path, matches_name: impl Fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(s) = name.to_str() else { continue };
+        if !matches_name(s) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(Some(ex)) = fsutil::try_lock_exclusive_checked(&path) {
+            let _ = std::fs::remove_file(&path);
+            drop(ex);
         }
     }
-    imp::cleanup_dead_sockets(base);
-    Ok(cleaned)
-}
-
-fn try_lock_dir_within(dir: &Path, patience: Duration) -> Result<Option<Lock>> {
-    fsutil::try_lock_dir_within(dir, patience).map_err(|e| io_error(dir, e))
-}
-
-fn lock_path(mountpoint: &Path) -> PathBuf {
-    let mut name = mountpoint.as_os_str().to_owned();
-    name.push(".lock");
-    PathBuf::from(name)
-}
-
-fn clean_lock_path(mountpoint: &Path) -> PathBuf {
-    let mut name = mountpoint.as_os_str().to_owned();
-    name.push(".clean.lock");
-    PathBuf::from(name)
-}
-
-fn lock_blocking(path: &Path) -> Result<Lock> {
-    fsutil::lock_exclusive(path).map_err(|e| io_error(path, e))
-}
-
-/// 锁上就返回守卫；别人锁着，等到 `patience` 还锁着，返回 `None`。
-pub fn try_lock_within(path: &Path, patience: Duration) -> Result<Option<Lock>> {
-    fsutil::try_lock_exclusive_within(path, patience).map_err(|e| io_error(path, e))
-}
-
-/// 锁上就返回守卫；别人锁着返回 `None`。
-pub fn try_lock(path: &Path) -> Result<Option<Lock>> {
-    fsutil::try_lock_exclusive(path).map_err(|e| io_error(path, e))
 }
 
 /// 目录名里只留字母、数字和 `-_.`，给人认得出是哪个目录。
@@ -428,11 +452,6 @@ mod tests {
         assert_eq!(name_of(Path::new("/a/my dir!")), "my_dir_");
         assert_eq!(fnv(Path::new("/a/b")), fnv(Path::new("/a/b")));
         assert_ne!(fnv(Path::new("/a/b")), fnv(Path::new("/a/c")));
-        assert_eq!(lock_path(Path::new("/t/x-1")), PathBuf::from("/t/x-1.lock"));
-        assert_eq!(
-            clean_lock_path(Path::new("/t/x-1")),
-            PathBuf::from("/t/x-1.clean.lock")
-        );
     }
 
     #[test]
@@ -444,46 +463,62 @@ mod tests {
         let src = dir.join("src");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::create_dir_all(&src).unwrap();
+        let base = std::fs::canonicalize(&base).unwrap();
+        let src = std::fs::canonicalize(&src).unwrap();
 
-        let stem = format!("{}-{:016x}", name_of(&src), fnv(&src));
-        let mp0 = base.join(format!("{stem}-0"));
-        let clean = lock_blocking(&clean_lock_path(&mp0)).unwrap();
-        let slot = try_lock(&lock_path(&mp0)).unwrap().unwrap();
+        let mp0 = first_mountpoint(&base, &src);
+        let clean = acquire_clean_lock(&mp0).unwrap();
 
         let base_t = base.clone();
         let src_t = src.clone();
-        let handle = std::thread::spawn(move || claim(&base_t, &src_t).unwrap());
+        let handle = std::thread::spawn(move || {
+            claim_default_slot(&base_t, &src_t, &[&src_t], DeadMountPolicy::RunSlot).unwrap()
+        });
 
         std::thread::sleep(Duration::from_millis(60));
-        drop(slot);
         drop(clean);
 
         let claimed = handle.join().unwrap();
         assert_eq!(claimed.mountpoint, mp0, "并发清理结束后应复用 -0 槽位");
 
-        let second = claim(&base, &src).unwrap();
-        assert_eq!(second.mountpoint, base.join(format!("{stem}-1")));
+        // 挂载完成后释放清理锁，由目录锁模拟 -0 正被占用，第二个认领立刻去占 -1。
+        drop(claimed.guard);
+        let dir_busy = fsutil::try_lock_dir_within(&mp0, Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let second = claim_default_slot(&base, &src, &[&src], DeadMountPolicy::RunSlot).unwrap();
+        assert_eq!(
+            second.mountpoint,
+            base.join(format!("{}-{:016x}-1", name_of(&src), fnv(&src)))
+        );
         drop(second);
-        drop(claimed);
+        drop(dir_busy);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn lock_drop_releases_even_when_fd_is_cloned() {
-        let dir = std::env::temp_dir().join(format!("aigit-readfs-lock-{}", std::process::id()));
+    fn validate_target_returns_unified_usage_and_busy_codes() {
+        let dir = std::env::temp_dir().join(format!("aigit-readfs-val-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("layer.lock");
 
-        let lock = try_lock_within(&path, Duration::ZERO).unwrap().unwrap();
-        let inherited = lock.file().try_clone().unwrap();
-        assert!(try_lock(&path).unwrap().is_none());
+        let file = dir.join("regular");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(validate_target_uncreated(&file).unwrap_err().code, "usage");
 
-        drop(lock);
-        let again = try_lock(&path).unwrap();
-        assert!(again.is_some());
-        drop(again);
-        drop(inherited);
+        let nonempty = dir.join("nonempty");
+        std::fs::create_dir_all(&nonempty).unwrap();
+        std::fs::write(nonempty.join("a"), "1").unwrap();
+        assert_eq!(
+            validate_target_uncreated(&nonempty).unwrap_err().code,
+            "busy"
+        );
+
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(validate_target_uncreated(&empty).unwrap());
+        assert!(!validate_target_uncreated(&dir.join("fresh")).unwrap());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

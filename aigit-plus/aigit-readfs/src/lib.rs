@@ -7,7 +7,6 @@
 //! 只有 Linux（FUSE）能用。系统相关的代码都在 `linux/` 里；别的系统编译得过，
 //! 用的时候明确报 `unsupported`（不静默）。
 
-#[allow(dead_code)]
 pub(crate) mod compat;
 #[doc(hidden)]
 pub mod config;
@@ -22,7 +21,10 @@ pub mod lower;
 mod nodes;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 mod record;
-mod slots;
+#[doc(hidden)]
+pub mod slots;
+#[doc(hidden)]
+pub mod teardown;
 #[doc(hidden)]
 pub mod testhook;
 #[allow(dead_code)]
@@ -36,17 +38,20 @@ mod imp;
 #[path = "unsupported.rs"]
 mod imp;
 
-pub use cow::{Changes, changes, read_mountpoint, stop_mount, swap, swap_online, wait_unmounted};
+pub use cow::{Changes, changes, read_mountpoint, stop_mount, swap, swap_online};
 #[doc(hidden)]
-pub use cow::{
-    StopError, StopOutcome, is_layer_locked, is_mounted_path, stop_mount_with,
-    swap_online_with_rebase,
-};
+pub use cow::{is_layer_locked, is_mounted_path, swap_online_with_rebase, swap_with_rebase};
 pub use layers::Swapped;
 pub use record::{Kind, Record};
+pub use teardown::wait_unmounted;
+#[doc(hidden)]
+pub use teardown::{How, StopError, Target, TeardownOutcome, clean_layer, known_error_code};
 
+use aigit_plugin_kit::fsutil::{FileLock, normalize_path};
+use identity::{LiveRecord, verify_mount_identity};
 use layers::Layers;
 use record::Recorder;
+use slots::DeadMountPolicy;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -54,6 +59,15 @@ use std::sync::Arc;
 ///
 /// 常见错误码：`unsupported`、`mount`、`busy`、`unmount`、`conflict`、`unmounted`、`io`。
 pub use aigit_plugin_kit::{Error, Result, err};
+
+/// `cow mount` 守护退出的原因：区分控制端 `cow unmount` 与外部信号（C2）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// 经控制套接字收到 `{"op":"stop"}`。
+    Unmount,
+    /// 收到外部终止信号（`SIGINT`/`SIGTERM`/`SIGHUP`）。
+    Signal(i32),
+}
 
 /// 是不是“挂不上”或“正忙”：退出码 125。
 pub fn is_mount_failure(err: &Error) -> bool {
@@ -71,29 +85,6 @@ pub fn path_bytes(path: &Path) -> Vec<u8> {
     imp::path_bytes(path)
 }
 
-/// 清理单个层目录残留的 `control`、`pid` 与断连控制套接字（供 `cow unmount` 清理死挂载用）。
-#[doc(hidden)]
-pub fn clear_layer_session(layer: &Path) {
-    cow::clear_session_records(layer);
-}
-
-/// 读当前挂载点在 `/proc/self/mountinfo` 里的 `fuse.aigit-readfs` 源名（用于身份核对）。
-#[doc(hidden)]
-pub fn mount_layer_id_at(mountpoint: &Path) -> Result<Option<String>> {
-    imp::check_platform()?;
-    let mp = aigit_plugin_kit::fsutil::normalize_path(mountpoint);
-    Ok(imp::find_readfs_mount(&mp)?
-        .and_then(|m| identity::parse_cow_fsname(&m.fsname).map(|(id, _)| id.to_string())))
-}
-
-/// 挂载点是不是已断连的 `fuse.aigit-readfs` 残留挂载。
-#[doc(hidden)]
-pub fn is_dead_readfs_mount(mountpoint: &Path) -> Result<bool> {
-    imp::check_platform()?;
-    let mp = aigit_plugin_kit::fsutil::normalize_path(mountpoint);
-    imp::is_dead_readfs_mount(&mp)
-}
-
 /// 命令的退出码，和被哪个信号杀掉（这个系统有信号时）。被信号杀掉时退出码是 128 加信号号。
 pub fn exit_code(status: &std::process::ExitStatus) -> (i32, Option<i32>) {
     imp::exit_code(status)
@@ -105,28 +96,26 @@ pub fn read_lower(layer: &Path) -> Result<Option<PathBuf>> {
     layers::read_record(layer).map_err(|e| slots::io_error(layer, e))
 }
 
-/// 写时复制层 `layer` 挂上时的挂载点：优先用层目录里记着的（不依赖 `$TMPDIR`），
-/// 没记过时先规范化层路径（L4），再回退到默认的 `$TMPDIR/aigit-readfs-<uid>/` 槽位。
+/// 写时复制层 `layer` 的挂载点：若正在挂着则取活挂载点，否则取登记它的工作树路径，
+/// 独立层未挂着时回退到 `$TMPDIR/aigit-readfs-<uid>/` 的默认槽位（C1）。
 pub fn cow_mountpoint(layer: &Path) -> Result<PathBuf> {
     imp::check_platform()?;
     if let Some(mp) = cow::read_mountpoint(layer)? {
         return Ok(mp);
     }
     imp::check()?;
-    let normalized = aigit_plugin_kit::fsutil::normalize_path(layer);
+    let normalized = normalize_path(layer);
     Ok(slots::first_mountpoint(&imp::base_dir()?, &normalized))
 }
 
 /// 卸掉指定挂载点上的断连残留挂载，返回是否确实卸掉了。
 pub fn clean_mountpoint(mountpoint: &Path) -> Result<bool> {
-    imp::check()?;
-    slots::clean_stale_at(mountpoint)
+    teardown::clean_mountpoint(mountpoint)
 }
 
 /// 卸掉当前用户全部被杀掉的进程留下的挂载点（跨 `$TMPDIR` 与指定路径统一清理，M1），返回卸了哪些。
 pub fn clean_stale() -> Result<Vec<PathBuf>> {
-    imp::check()?;
-    slots::clean_stale_all()
+    teardown::clean_all()
 }
 
 /// 命令行内部用的信号原语，不作为库对外 API 承诺。
@@ -181,14 +170,13 @@ pub struct Unmounted {
 pub struct Mount {
     /// 照穿时是原目录，写时复制时是层目录。
     origin: PathBuf,
+    mountpoint: PathBuf,
     layers: Arc<Layers>,
     layer_id: Option<String>,
     recorder: Arc<Recorder>,
     session: Option<imp::Session>,
-    // 放在 `session` 后面：先卸载，再放开挂载点的锁。
-    slot: slots::Slot,
-    // 写时复制时层目录的锁，最后放开。
-    _layer_lock: Option<slots::Lock>,
+    // 写时复制时层目录的锁，最后放开（先卸载并删活记录，再放层锁）。
+    _layer_lock: Option<FileLock>,
 }
 
 impl Mount {
@@ -201,28 +189,30 @@ impl Mount {
             return Err(Error::new("io", format!("{} 不是目录", source.display())));
         }
         let base = imp::base_dir()?;
-        slots::clean_stale(&base)?;
-        let slot = slots::claim(&base, &source)?;
+        teardown::clean_under_base(&base)?;
+        let claimed =
+            slots::claim_default_slot(&base, &source, &[&source], DeadMountPolicy::RunSlot)?;
         let recorder = Arc::new(Recorder::default());
         let layers = Arc::new(Layers::single(&source));
-        let session = imp::mount(layers.clone(), &slot.mountpoint, recorder.clone(), None)?;
+        let session = imp::mount(layers.clone(), &claimed.mountpoint, recorder.clone(), None)?;
+        drop(claimed.guard);
         Ok(Self {
             origin: source,
+            mountpoint: claimed.mountpoint,
             layers,
             layer_id: None,
             recorder,
             session: Some(session),
-            slot,
             _layer_lock: None,
         })
     }
 
     /// 写时复制：把层目录 `layer`（没有就建）叠在只读的下层 `lower` 上挂出来。
     pub fn cow(lower: impl AsRef<Path>, layer: impl AsRef<Path>) -> Result<Self> {
-        Self::cow_inner(lower.as_ref(), layer.as_ref(), None, false)
+        Self::cow_inner(lower.as_ref(), layer.as_ref(), None, None, false)
     }
 
-    /// 写时复制，挂到指定的空目录 `mountpoint`（没有就建）并记进层目录，不依赖 `$TMPDIR`。
+    /// 写时复制，挂到指定的空目录 `mountpoint`（没有就建），不覆写持久挂载点配置（C1）。
     pub fn cow_at(
         lower: impl AsRef<Path>,
         layer: impl AsRef<Path>,
@@ -232,55 +222,73 @@ impl Mount {
             lower.as_ref(),
             layer.as_ref(),
             Some(mountpoint.as_ref()),
+            None,
             false,
         )
     }
 
-    /// 命令行 `cow mount` 内部用：允许经控制套接字 `{"op":"stop"}` 卸载并写下 `<layer>/pid`。
+    /// 命令行 `cow mount` 内部用：允许经控制套接字 `{"op":"stop"}` 卸载。
     #[doc(hidden)]
     pub fn cow_daemon(
         lower: impl AsRef<Path>,
         layer: impl AsRef<Path>,
         mountpoint: Option<&Path>,
+        repo: Option<&Path>,
     ) -> Result<Self> {
-        Self::cow_inner(lower.as_ref(), layer.as_ref(), mountpoint, true)
+        Self::cow_inner(lower.as_ref(), layer.as_ref(), mountpoint, repo, true)
     }
 
     fn cow_inner(
         lower: &Path,
         layer: &Path,
         explicit_mp: Option<&Path>,
+        repo: Option<&Path>,
         allow_stop: bool,
     ) -> Result<Self> {
         imp::check()?;
-        let (lower, layer, lock, layer_id) = cow::claim(lower, layer)?;
-        // M17：持层锁后立刻清掉上次强杀可能残留的旧 control/pid，消除挂载启动瞬间的竞态窗。
-        cow::clear_session_records(&layer);
-        let recorded = match explicit_mp {
+        let target_mp = match explicit_mp {
             Some(mp) => Some(mp.to_path_buf()),
-            None => cow::read_mountpoint(&layer)?,
+            None => identity::home_mountpoint(layer),
         };
-        let (slot, explicit_guard) = match recorded {
-            Some(mp) => slots::claim_explicit(&mp, &lower, &layer, &layer_id, cow::PATIENCE)?,
+        // 所有挂载入口统一核对身份（`cow mount`、`cow run --mountpoint`、`Mount::cow_at` 等，C11）。
+        let cwd = std::env::current_dir().ok();
+        verify_mount_identity(
+            repo,
+            cwd.as_deref(),
+            Some(lower),
+            layer,
+            target_mp.as_deref(),
+        )?;
+
+        let (lower, layer, lock, layer_id) = cow::claim(lower, layer)?;
+        // 持层锁后清掉上次强杀遗留的旧 `<layer>/control` 和死套接字，消除启动竞态窗（M17）。
+        teardown::clean_layer_session_files(&layer);
+
+        let claimed = match target_mp {
+            Some(mp) => slots::claim_mountpoint(
+                &mp,
+                &[&lower, &layer],
+                DeadMountPolicy::OwnLayer(&layer_id),
+            )?,
             None => {
                 let base = imp::base_dir()?;
-                if base.starts_with(&lower) {
-                    return Err(Error::new(
-                        "mount",
-                        format!("挂载点所在的目录 {} 在下层里面", base.display()),
-                    ));
-                }
-                slots::clean_stale(&base)?;
-                (slots::claim_within(&base, &layer, cow::PATIENCE)?, None)
+                teardown::clean_under_base(&base)?;
+                slots::claim_default_slot(
+                    &base,
+                    &layer,
+                    &[&lower, &layer],
+                    DeadMountPolicy::OwnLayer(&layer_id),
+                )?
             }
         };
+
         let layers = Arc::new(Layers::cow(&lower, &layer)?);
         let recorder = Arc::new(Recorder::default());
         let candidates = cow::control_candidates(&layer, &layer_id)?;
         let mount_id = identity::new_mount_identity(&layer, lock.file(), &layer_id)?;
         let session = imp::mount(
             layers.clone(),
-            &slot.mountpoint,
+            &claimed.mountpoint,
             recorder.clone(),
             Some(imp::ControlConfig {
                 candidates: &candidates,
@@ -289,25 +297,40 @@ impl Mount {
                 allow_stop,
             }),
         )?;
-        // 挂载成功后才放开显式挂载点的清理锁与目录锁（S15）。
-        drop(explicit_guard);
+        // 挂载成功后释放统一清理锁与目录锁（S15）。
+        drop(claimed.guard);
         let actual_control = session
             .control_path()
             .expect("cow mount binds control socket")
             .to_path_buf();
-        // M21：等 `imp::mount` 成功后再写 `<layer>/lower`、挂载点、控制记录与 PID。
+        // M21 / C1：挂上成功后再写持久 `<layer>/lower`（若变）与唯一活记录 `<layer>/control` JSON。
         cow::write_lower(&layer, &lower)?;
-        cow::write_mountpoint(&layer, &slot.mountpoint)?;
-        cow::write_session_records(&layer, &actual_control, &mount_id)?;
+        let live = LiveRecord::new(
+            std::process::id(),
+            claimed.mountpoint.clone(),
+            actual_control,
+            lower,
+            &mount_id,
+        );
+        identity::write_live_record(&layer, &live)?;
         Ok(Self {
             origin: layer,
+            mountpoint: claimed.mountpoint,
             layers,
             layer_id: Some(layer_id),
             recorder,
             session: Some(session),
-            slot,
             _layer_lock: Some(lock),
         })
+    }
+
+    /// 等控制端 `stop`（eventfd）或外部停止信号（signalfd），区分退出原因（C2）。
+    #[doc(hidden)]
+    pub fn wait_stop(&self) -> Result<StopReason> {
+        let Some(session) = &self.session else {
+            return Ok(StopReason::Unmount);
+        };
+        session.wait_stop()
     }
 
     /// 写时复制时的当前下层（实时读取 `Cow.lower`，换下层后立即反映新值，C1）；照穿时是 `None`。
@@ -333,7 +356,7 @@ impl Mount {
 
     /// 挂载点：在这里面读写就是在原目录里读写。
     pub fn mountpoint(&self) -> &Path {
-        &self.slot.mountpoint
+        &self.mountpoint
     }
 
     /// 原目录（写时复制时是当前实时下层）里的一个路径在挂载点里的样子；不在里面时是 `None`。
@@ -360,11 +383,12 @@ impl Mount {
     fn unmount_inner(&mut self) -> Result<bool> {
         match self.session.take() {
             Some(session) => {
+                // C1：先卸载成功，再删活记录 `<layer>/control`，不再提前删。
+                let lazy = session.unmount(&self.mountpoint)?;
                 if self.layers.is_cow() {
-                    identity::remove_control_record(&self.origin);
-                    identity::remove_pid(&self.origin);
+                    identity::remove_live_record(&self.origin);
                 }
-                session.unmount(&self.slot.mountpoint)
+                Ok(lazy)
             }
             None => Ok(false),
         }

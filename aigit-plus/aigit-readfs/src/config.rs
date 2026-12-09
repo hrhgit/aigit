@@ -397,7 +397,7 @@ pub fn find_repo(
         return Ok(Some(ctx.common_dir));
     }
     if let Some(layer_dir) = layer
-        && let Some(wt_gitdir) = read_layer_tree_gitdir(layer_dir)
+        && let Some(wt_gitdir) = read_layer_tree_gitdir(layer_dir, None)
         && let Ok(ctx) = RepoCtx::from_gitdir(&wt_gitdir)
     {
         return Ok(Some(ctx.common_dir));
@@ -413,13 +413,34 @@ pub fn find_repo(
 }
 
 /// 从 `<layer>/tree/.git`（文件）解析层对应的 `<wt_gitdir>`。
-pub fn read_layer_tree_gitdir(layer: &Path) -> Option<PathBuf> {
+/// `base_hint` 在相对路径模式下是工作树/挂载点路径；若未给且 `<layer>` 本身是 `<wt_gitdir>/aigit-cow`，
+/// 优先识别 `<layer>/../gitdir` 对应的父目录。
+pub fn read_layer_tree_gitdir(layer: &Path, base_hint: Option<&Path>) -> Option<PathBuf> {
     let dot_git = layer.join("tree").join(".git");
-    if !dot_git.is_file() {
-        return None;
+    if dot_git.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&dot_git)
+    {
+        let trimmed = raw.trim().trim_start_matches("gitdir:").trim();
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            let resolved = fsutil::normalize_path(p);
+            if resolved.is_dir() {
+                return Some(resolved);
+            }
+        } else if let Some(base) = base_hint {
+            let resolved = resolve_gitdir_pointer(base, &raw);
+            if resolved.is_dir() {
+                return Some(resolved);
+            }
+        }
     }
-    let raw = std::fs::read_to_string(&dot_git).ok()?;
-    Some(resolve_gitdir_pointer(&layer.join("tree"), &raw))
+    // 默认层位置 `<wt_gitdir>/aigit-cow`：直接从父目录找 `<wt_gitdir>/gitdir`。
+    if let Some(parent) = layer.parent()
+        && parent.join("gitdir").is_file()
+    {
+        return Some(fsutil::normalize_path(parent));
+    }
+    None
 }
 
 /// 在仓库 `common_dir` 里按工作树目录路径找对应的 `(WorktreeInfo, WorktreeLayer)`（C4）。

@@ -1,10 +1,9 @@
 //! `aigit-readfs cow`：写时复制的几条命令。
 
 use crate::{cli_connect, cli_follow, cli_run::run, emit, fail};
-use aigit_readfs::{Error, Mount, signal};
+use aigit_readfs::{Error, Mount, StopReason, signal};
 use clap::Subcommand;
 use serde_json::json;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -290,19 +289,18 @@ fn handle_mount(
     mountpoint: Option<PathBuf>,
     repo: Option<PathBuf>,
 ) -> i32 {
-    let repo = repo.unwrap_or_else(|| PathBuf::from("."));
+    let lookup_repo = repo.as_deref().unwrap_or_else(|| Path::new("."));
     let resolved = match (layer, path.as_deref()) {
         (Some(layer), _) => Ok(layer),
-        (None, Some(path)) => cli_connect::resolve_layer(&repo, Some(path), None),
+        (None, Some(path)) => cli_connect::resolve_layer(lookup_repo, Some(path), None),
         (None, None) => Err(Error::new("usage", "需要给 --layer 或工作目录路径")),
     };
     let ready = resolved.and_then(|l| {
         let low = lower_of(lower, &l)?;
-        cli_connect::verify_worktree_mount_identity(&repo, &low, &l, mountpoint.as_deref())?;
         Ok((low, l))
     });
     match ready {
-        Ok((lower, layer)) => mount(&lower, &layer, mountpoint.as_deref()),
+        Ok((lower, layer)) => mount(&lower, &layer, mountpoint.as_deref(), repo.as_deref()),
         Err(e) => fail(&e, None),
     }
 }
@@ -339,13 +337,13 @@ fn handle_status(layer: Option<PathBuf>) -> i32 {
     }
 }
 
-fn mount(lower: &Path, layer: &Path, mountpoint: Option<&Path>) -> i32 {
+fn mount(lower: &Path, layer: &Path, mountpoint: Option<&Path>, repo: Option<&Path>) -> i32 {
     // 先挡住信号再挂：挂载的线程跟着挡，叫停时由这里卸载，不留残留。
     if let Err(e) = signal::block_stop() {
         return fail(&e, None);
     }
     let start = Instant::now();
-    let mount = match Mount::cow_daemon(lower, layer, mountpoint) {
+    let mount = match Mount::cow_daemon(lower, layer, mountpoint, repo) {
         Ok(mount) => mount,
         Err(e) => return fail(&e, None),
     };
@@ -358,30 +356,34 @@ fn mount(lower: &Path, layer: &Path, mountpoint: Option<&Path>) -> i32 {
         "layer_id": mount.layer_id(),
         "mount_ms": start.elapsed().as_secs_f64() * 1000.0,
     });
-    // 已经挂上之后再输出就绪行：不能直接调 `out::line`（BrokenPipe 会直接 exit 跳过卸载）。
-    let wrote = {
-        let line = format!("{ready}\n");
-        let mut out = std::io::stdout().lock();
-        out.write_all(line.as_bytes()).and_then(|()| out.flush())
-    };
-    if let Err(e) = wrote {
-        let _ = mount.unmount();
-        if e.kind() == std::io::ErrorKind::BrokenPipe {
-            return aigit_plugin_kit::out::BROKEN_PIPE;
+    // 统一经 kit 的 `out::line_or` 写就绪行：管道断了先卸载再退出 141（C6）。
+    let mut mount = Some(mount);
+    aigit_plugin_kit::out::line_or(&ready, || {
+        if let Some(m) = mount.take() {
+            let _ = m.unmount();
         }
-        return fail(&Error::new("io", format!("标准输出：{e}")), None);
-    }
-    let signal = match signal::wait_stop() {
-        Ok(sig) => sig,
+    });
+    let mount = mount.expect("mount alive after line_or");
+    let reason = match mount.wait_stop() {
+        Ok(reason) => reason,
         Err(e) => {
             let _ = mount.unmount();
             return fail(&e, None);
         }
     };
+    let (stopped, signal_num) = match reason {
+        StopReason::Unmount => ("unmount", None),
+        StopReason::Signal(sig) => ("signal", Some(sig)),
+    };
     match mount.unmount() {
         Ok(done) => {
-            let mut res = json!({"ok": true, "unmounted": true, "signal": signal,
-                "lazy_unmount": done.lazy});
+            let mut res = json!({
+                "ok": true,
+                "unmounted": true,
+                "stopped": stopped,
+                "signal": signal_num,
+                "lazy_unmount": done.lazy,
+            });
             if let (Some(map), serde_json::Value::Object(rec)) =
                 (res.as_object_mut(), json!(done.record))
             {

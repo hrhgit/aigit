@@ -1,6 +1,8 @@
 //! Linux 信号屏蔽、等待、进程组转发与后台守护脱离（`setsid`）。
 
-use crate::{Error, Result};
+use crate::{Error, Result, StopReason};
+use std::io::ErrorKind;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::process::Command;
 
 /// 强杀信号号（`SIGKILL`）。
@@ -40,6 +42,66 @@ pub fn wait_stop_signal() -> Result<i32> {
         return Err(Error::new("io", format!("等信号失败：{rc}")));
     }
     Ok(sig)
+}
+
+/// 同时等待外部终止信号（`signalfd`）或控制端 `stop` 发来的 `eventfd` 唤醒（不再自发 `SIGTERM`，C2）。
+pub fn wait_stop_or_event(event_fd: RawFd) -> Result<StopReason> {
+    let set = stop_signals();
+    // SAFETY: `set` 已初始化，创建非阻塞 CLOEXEC signalfd。
+    let sfd = unsafe { libc::signalfd(-1, &set, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) };
+    if sfd < 0 {
+        return Err(Error::new(
+            "io",
+            format!("创建 signalfd 失败：{}", std::io::Error::last_os_error()),
+        ));
+    }
+    // SAFETY: `sfd` 刚由 libc::signalfd 成功返回。
+    let sig_fd = unsafe { OwnedFd::from_raw_fd(sfd) };
+
+    loop {
+        let mut pfds = [
+            libc::pollfd {
+                fd: sig_fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: event_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `pfds` 是长度为 2 的有效栈数组。
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+        if rc < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::new("io", format!("等停止事件失败：{e}")));
+        }
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            return Ok(StopReason::Unmount);
+        }
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            let mut info: libc::signalfd_siginfo = unsafe { std::mem::zeroed() };
+            let n = unsafe {
+                libc::read(
+                    sig_fd.as_raw_fd(),
+                    (&mut info as *mut libc::signalfd_siginfo).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::signalfd_siginfo>(),
+                )
+            };
+            if n == std::mem::size_of::<libc::signalfd_siginfo>() as isize {
+                return Ok(StopReason::Signal(info.ssi_signo as i32));
+            }
+            let e = std::io::Error::last_os_error();
+            if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(Error::new("io", format!("读取 signalfd 失败：{e}")));
+        }
+    }
 }
 
 /// 非阻塞取走一个待处理的叫停信号；没有则返回 `None`。

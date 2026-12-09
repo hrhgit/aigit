@@ -92,20 +92,10 @@ impl MountTable {
     }
 
     /// 核对指定 `mountpoint` 上是否挂着 `fsname` 精确匹配的本用户 `aigit-readfs` 挂载（C1）。
-    #[allow(dead_code)]
     pub fn has_live_mount(&self, mountpoint: &Path, fsname: &str) -> bool {
         self.entries.iter().any(|e| {
             e.mountpoint == mountpoint && e.is_owned_readfs(self.uid) && e.fsname == fsname
         })
-    }
-
-    /// 按精确 `fsname` 查找本用户活着的 `fuse.aigit-readfs` 挂载。
-    #[allow(dead_code)]
-    pub fn find_by_fsname(&self, fsname: &str) -> Option<ReadfsMount> {
-        self.entries
-            .iter()
-            .rfind(|e| e.is_owned_readfs(self.uid) && e.fsname == fsname)
-            .map(MountEntry::to_readfs)
     }
 }
 
@@ -163,16 +153,6 @@ fn parse_decimal_dev(field: &[u8]) -> Option<u64> {
     let major: u32 = maj.parse().ok()?;
     let minor: u32 = min.parse().ok()?;
     Some(libc::makedev(major, minor) as u64)
-}
-
-/// 读当前用户在 `/proc/self/mountinfo` 中的全部 `fuse.aigit-readfs` 挂载（单次读完）。
-pub fn read_readfs_mounts() -> Result<Vec<ReadfsMount>> {
-    Ok(MountTable::read()?.readfs_mounts())
-}
-
-/// 查挂载点 `mountpoint` 上当前挂着的最后一条（最上层）本用户 `fuse.aigit-readfs` 记录。
-pub fn find_readfs_mount(mountpoint: &Path) -> Result<Option<ReadfsMount>> {
-    Ok(MountTable::read()?.find_readfs(mountpoint))
 }
 
 /// `/proc/self/mountinfo` 里有没有挂在 `mountpoint` 上的（任何文件系统类型）。
@@ -239,11 +219,6 @@ pub fn is_enotconn_timeout(path: &Path) -> bool {
             false
         }
     }
-}
-
-/// `mountpoint` 是不是一个已断连（进程被强杀、`ENOTCONN`）的 `aigit-readfs` 残留挂载。
-pub fn is_dead_readfs_mount(mountpoint: &Path) -> Result<bool> {
-    Ok(find_readfs_mount(mountpoint)?.is_some() && is_enotconn_timeout(mountpoint))
 }
 
 /// 反解内核 `/proc` 路径里的八进制转义（如 `\040`、`\012`、`\134`）；供 `mountinfo` 与 `maps` 共用。

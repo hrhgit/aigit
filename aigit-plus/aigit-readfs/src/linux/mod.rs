@@ -17,11 +17,7 @@ mod tests;
 pub use control_client::{
     cleanup_dead_socket_file, cleanup_dead_sockets, request as control_request,
 };
-#[allow(unused_imports)]
-pub use mountinfo::{
-    MountTable, ReadfsMount, find_readfs_mount, is_dead_readfs_mount, is_enotconn_timeout,
-    is_mounted, read_readfs_mounts,
-};
+pub use mountinfo::{MountTable, is_enotconn_timeout, is_mounted};
 pub use security::create_private_dir;
 pub use signal::{
     SIGKILL, block_stop_signals, pgrp_alive, prepare_child, prepare_detached, send_signal,
@@ -31,11 +27,13 @@ pub use signal::{
 use crate::identity::{MountIdentity, fsname_for_cow, fsname_for_run, random_hex_id};
 use crate::layers::Layers;
 use crate::record::Recorder;
-use crate::{Error, Result};
+use crate::teardown::{How, unmount_fuse};
+use crate::{Error, Result, StopReason};
 use fs::Fs;
 use fuser::{BackgroundSession, Config, MountOption};
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -239,6 +237,7 @@ pub struct Session {
     control: Option<control::Control>,
     session: BackgroundSession,
     unmount_state: Arc<AtomicU8>,
+    stop_event_fd: Option<Arc<OwnedFd>>,
 }
 
 impl Session {
@@ -247,7 +246,15 @@ impl Session {
         self.control.as_ref().map(control::Control::path)
     }
 
-    /// 卸载；有进程还在用、只能懒卸载时返回 `true`。
+    /// 等待控制端 `stop`（eventfd）或外部停止信号（signalfd），区分退出原因（C2）。
+    pub fn wait_stop(&self) -> Result<StopReason> {
+        match &self.stop_event_fd {
+            Some(fd) => signal::wait_stop_or_event(fd.as_raw_fd()),
+            None => signal::wait_stop_signal().map(StopReason::Signal),
+        }
+    }
+
+    /// 卸载；进程退出或 `Drop` 时用 `How::Lazy`，如实回传是否懒卸载（C2）。
     pub fn unmount(mut self, mountpoint: &Path) -> Result<bool> {
         drop(self.control.take());
         match self.unmount_state.load(Ordering::SeqCst) {
@@ -259,17 +266,11 @@ impl Session {
                 let _ = self.session.umount_and_join();
                 Ok(true)
             }
-            _ => match strict_unmount(mountpoint)? {
-                StrictUnmount::Clean => {
-                    let _ = self.session.umount_and_join();
-                    Ok(false)
-                }
-                StrictUnmount::Busy(_) => {
-                    force_unmount(mountpoint)?;
-                    let _ = self.session.umount_and_join();
-                    Ok(true)
-                }
-            },
+            _ => {
+                let lazy = unmount_fuse(mountpoint, How::Lazy).map_err(|e| e.error)?;
+                let _ = self.session.umount_and_join();
+                Ok(lazy)
+            }
         }
     }
 }
@@ -304,27 +305,34 @@ pub(crate) fn mount(
     let session = fuser::spawn_mount(fs, mountpoint, &config)
         .map_err(|e| Error::new("mount", format!("挂不上 {}：{e}", mountpoint.display())))?;
     let unmount_state = Arc::new(AtomicU8::new(control::UNMOUNT_ACTIVE));
-    let control = match control {
-        Some(cfg) => Some(control::serve_candidates(
-            cfg.candidates,
-            control::ControlContext {
-                layer_path: cfg.layer_path.to_path_buf(),
-                mountpoint: mountpoint.to_path_buf(),
-                identity: cfg.identity,
-                layers,
-                nodes,
-                files,
-                dir_meta,
-                notifier: session.notifier(),
-                allow_stop: cfg.allow_stop,
-                unmount_state: unmount_state.clone(),
-            },
-        )?),
-        None => None,
+    let (control, stop_event_fd) = match control {
+        Some(cfg) => {
+            let ev = control::create_eventfd()?;
+            let ctl = control::serve_candidates(
+                cfg.candidates,
+                control::ControlContext {
+                    layer_path: cfg.layer_path.to_path_buf(),
+                    mountpoint: mountpoint.to_path_buf(),
+                    socket_path: PathBuf::new(),
+                    identity: cfg.identity,
+                    layers,
+                    nodes,
+                    files,
+                    dir_meta,
+                    notifier: session.notifier(),
+                    allow_stop: cfg.allow_stop,
+                    unmount_state: unmount_state.clone(),
+                    stop_event_fd: ev.clone(),
+                },
+            )?;
+            (Some(ctl), Some(ev))
+        }
+        None => (None, None),
     };
     Ok(Session {
         control,
         session,
         unmount_state,
+        stop_event_fd,
     })
 }

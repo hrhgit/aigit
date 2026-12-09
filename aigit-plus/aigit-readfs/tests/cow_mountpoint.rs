@@ -1,5 +1,5 @@
-//! 写时复制的挂载点与控制套接字：支持挂到指定路径、记在层目录里不靠 `$TMPDIR`、
-//! 换了 `$TMPDIR` 也能找到挂载点和换下层、强杀后的残留挂载点可清理和重挂。没有 FUSE 时跳过。
+//! 写时复制的挂载点与控制套接字：支持挂到指定路径、挂载期间活记录存在 `<layer>/control`、
+//! 换了 `$TMPDIR` 也能找到活挂载并在线换下层、强杀后的残留挂载点可清理和重挂。没有 FUSE 时跳过。
 
 #![cfg(target_os = "linux")]
 
@@ -23,8 +23,8 @@ fn lab(tag: &str) -> Scratch {
     lab
 }
 
-/// 挂到指定路径：内容可读可写，记录在层目录里，之后不传挂载点也挂回原处，
-/// 另一进程换了 `$TMPDIR` 仍能找到挂载点并在线换下层。
+/// 挂到指定路径：内容可读可写，活记录存在 `<layer>/control`（不写 `<layer>/mountpoint`），
+/// 另一进程换了 `$TMPDIR` 仍能找到活挂载并在线换下层；卸载后按需重新指定或用默认槽位挂上。
 #[test]
 fn explicit_mountpoint_and_swap_work_across_different_tmpdir() {
     if !fuse_or_skip("explicit_mountpoint_and_swap_work_across_different_tmpdir") {
@@ -57,6 +57,10 @@ fn explicit_mountpoint_and_swap_work_across_different_tmpdir() {
     let mp_canon = mp.canonicalize().unwrap();
     assert_eq!(ready["mountpoint"], mp_canon.to_str().unwrap(), "{ready}");
     assert!(mounted(&mp_canon));
+    assert!(
+        !layer.join("mountpoint").exists(),
+        "不再写 <layer>/mountpoint"
+    );
     assert_eq!(
         aigit_readfs::read_mountpoint(&layer).unwrap(),
         Some(mp_canon.clone())
@@ -107,14 +111,17 @@ fn explicit_mountpoint_and_swap_work_across_different_tmpdir() {
         "mine\n"
     );
 
-    // 卸载后再不给 --mountpoint，仍挂回同一个指定路径。
+    // 卸载后活记录清除，不再残留 <layer>/mountpoint；重新指定同一路径或用默认槽位都能看到层内改动。
     let _ = std::process::Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
         .status();
     assert!(child.wait().unwrap().success());
     assert!(!mounted(&mp_canon));
+    assert!(!layer.join("control").exists());
+    assert!(!layer.join("mountpoint").exists());
+    assert_eq!(aigit_readfs::read_mountpoint(&layer).unwrap(), None);
 
-    let remount = Mount::cow(lab.path("lower2"), &layer).unwrap();
+    let remount = Mount::cow_at(lab.path("lower2"), &layer, &mp_canon).unwrap();
     assert_eq!(remount.mountpoint(), mp_canon);
     assert_eq!(
         std::fs::read_to_string(remount.mountpoint().join("mine.txt")).unwrap(),
@@ -123,7 +130,8 @@ fn explicit_mountpoint_and_swap_work_across_different_tmpdir() {
     remount.unmount().unwrap();
 }
 
-/// 默认挂载点（没给 `--mountpoint`）也记进层目录：换了 `$TMPDIR` 的进程照样能 `swap` 和重挂到同一处。
+/// 默认挂载点（没给 `--mountpoint`）的活记录存在 `<layer>/control`：换了 `$TMPDIR` 的进程照样能在线 `swap`；
+/// 卸载后不再记住旧 `$TMPDIR`，下次 `cow run` 在当前 `$TMPDIR` 下挑槽位。
 #[test]
 fn default_mountpoint_and_long_layer_path_work_across_different_tmpdir() {
     if !fuse_or_skip("default_mountpoint_and_long_layer_path_work_across_different_tmpdir") {
@@ -179,12 +187,19 @@ fn default_mountpoint_and_long_layer_path_work_across_different_tmpdir() {
     assert!(child.wait().unwrap().success());
     assert!(!mounted(&mp));
 
-    // 用 tmp_b 再次 cow run（不传 --mountpoint）：仍挂回 tmp_a 记下的那个路径。
+    // 卸载后用 tmp_b 再次 cow run（不传 --mountpoint）：在当前 tmp_b 下挑默认槽位，且保留换下层结果。
+    assert!(!deep.join("control").exists());
+    assert!(!deep.join("mountpoint").exists());
     let run = readfs()
         .env("TMPDIR", &tmp_b)
         .args(["cow", "run", "--layer"])
         .arg(&deep)
-        .args(["--", "sh", "-c", "printf '%s' \"$AIGIT_READFS_MOUNT\""])
+        .args([
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s' \"$AIGIT_READFS_MOUNT\" \"$(cat a.txt)\"",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -193,10 +208,10 @@ fn default_mountpoint_and_long_layer_path_work_across_different_tmpdir() {
         String::from_utf8_lossy(&run.stderr)
     );
     let stdout = String::from_utf8_lossy(&run.stdout);
+    let tmp_b_canon = tmp_b.canonicalize().unwrap();
     assert!(
-        stdout.starts_with(mp.to_str().unwrap()),
-        "期望重挂回 {}，实际输出：{stdout}",
-        mp.display()
+        stdout.starts_with(tmp_b_canon.to_str().unwrap()) && stdout.contains("|a2"),
+        "期望在 tmp_b 下挂默认槽位并读到 a2，实际输出：{stdout}"
     );
 }
 

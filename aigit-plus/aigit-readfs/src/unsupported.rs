@@ -3,7 +3,7 @@
 use crate::identity::MountIdentity;
 use crate::layers::Layers;
 use crate::record::Recorder;
-use crate::{Error, Result};
+use crate::{Error, Result, StopReason};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -104,24 +104,12 @@ pub fn dev_ino_file(_file: &File) -> Result<(u64, u64)> {
     Err(unsupported())
 }
 
-pub fn read_readfs_mounts() -> Result<Vec<ReadfsMount>> {
-    Err(unsupported())
-}
-
-pub fn find_readfs_mount(_mountpoint: &Path) -> Result<Option<ReadfsMount>> {
-    Err(unsupported())
-}
-
 pub fn is_mounted(_mountpoint: &Path) -> Result<bool> {
     Err(unsupported())
 }
 
 pub fn is_enotconn_timeout(_mountpoint: &Path) -> bool {
     false
-}
-
-pub fn is_dead_readfs_mount(_mountpoint: &Path) -> Result<bool> {
-    Err(unsupported())
 }
 
 pub fn force_unmount(_mountpoint: &Path) -> Result<()> {
@@ -221,6 +209,10 @@ pub(crate) fn mount(
 impl Session {
     pub fn control_path(&self) -> Option<&Path> {
         None
+    }
+
+    pub fn wait_stop(&self) -> Result<StopReason> {
+        Err(unsupported())
     }
 
     pub fn unmount(self, _mountpoint: &Path) -> Result<bool> {

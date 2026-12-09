@@ -9,11 +9,12 @@
 use crate::cli_follow::{move_dot_git, sh_quote};
 pub(crate) use crate::cli_setup_io::{SetupFailure, emit_setup_failure};
 use crate::cli_setup_io::{
-    attach_log_on_err, canon, check_custom_layer_unused, check_interrupted, check_target_empty,
+    attach_log_on_err, canon, check_custom_layer_unused, check_interrupted,
     run_aigit_sync_interruptible, run_git_interruptible, run_git_quiet, spawn_mount_daemon,
 };
 use aigit_readfs::config::{KEY_LAYER, KEY_LAYER_ID, KEY_STORE, RepoCtx, resolve_store};
-use aigit_readfs::{Error, Mount, identity, lower, signal};
+use aigit_readfs::teardown::{How, Target, teardown};
+use aigit_readfs::{Error, Mount, identity, lower, signal, slots};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -87,22 +88,31 @@ impl Rollback {
         self.armed = false;
     }
 
-    /// 停掉已起的后台守护并确认卸载完成；若仍挂着或仍被锁着返回 `false`，调用方必须中止删底层（S19）。
+    /// 停掉已起的后台守护并确认卸载完成（走统一 `teardown`）；若仍挂着或仍被锁着返回 `false`，中止删底层（S19 / C2）。
     fn stop_daemon_safely(&self, layer: &Path) -> bool {
-        let _ = aigit_readfs::stop_mount_with(layer, false);
-        if aigit_readfs::wait_unmounted(layer, self.workdir.as_deref(), Duration::from_secs(5))
-            .unwrap_or(false)
-        {
+        let polite = teardown(
+            Target::Layer {
+                layer,
+                mountpoint: self.workdir.as_deref(),
+                expected_layer_id: None,
+                wait_timeout: Duration::from_secs(5),
+            },
+            How::Polite,
+        );
+        if polite.is_ok() {
             return true;
         }
-        let _ = aigit_readfs::stop_mount_with(layer, true);
-        if aigit_readfs::wait_unmounted(layer, self.workdir.as_deref(), Duration::from_secs(3))
-            .unwrap_or(false)
-        {
+        let lazy = teardown(
+            Target::Layer {
+                layer,
+                mountpoint: self.workdir.as_deref(),
+                expected_layer_id: None,
+                wait_timeout: Duration::from_secs(3),
+            },
+            How::Lazy,
+        );
+        if lazy.is_ok() {
             return true;
-        }
-        if let Some(mp) = &self.workdir {
-            let _ = aigit_readfs::clean_mountpoint(mp);
         }
         let still_mounted = self
             .workdir
@@ -358,7 +368,7 @@ pub(crate) fn setup_cow_worktree(
             aigit_readfs::cow_mountpoint(&cwd.join(l))?
         }
     };
-    let preexisted_target = check_target_empty(&target_abs)?;
+    let (_, preexisted_target) = slots::preflight_mountpoint(&target_abs, None)?;
     let mut rollback = Rollback::new(ask.repo, preexisted_target);
     let prep = prepare_worktree_and_layer(
         ask,

@@ -17,7 +17,7 @@ mod swap;
 mod swap_plan;
 
 pub use swap::read_record;
-pub(crate) use swap::{SwapHooks, read_path_file, write_record};
+pub(crate) use swap::{SwapHooks, write_record};
 pub use swap_plan::Swapped;
 
 use crate::whiteouts::Whiteouts;

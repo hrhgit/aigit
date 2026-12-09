@@ -161,6 +161,10 @@ fn unified_security_rejects_0500_and_world_writable_parent() {
     std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o700)).unwrap();
     let dead_sock = child.join("dead.ctl");
     let listener = UnixListener::bind(&dead_sock).unwrap();
+    // SAFETY: 显式 shutdown 监听套接字，避免并行测试线程 `fork` 继承 fd 的极窄窗口让 `connect` 误连成功。
+    unsafe {
+        libc::shutdown(std::os::fd::AsRawFd::as_raw_fd(&listener), libc::SHUT_RDWR);
+    }
     drop(listener);
     std::fs::set_permissions(&world, std::fs::Permissions::from_mode(0o777)).unwrap();
     assert!(super::security::create_private_dir(&child).is_err());

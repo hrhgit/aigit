@@ -492,7 +492,7 @@ fn l2_l4_l7_cli_conflicts_pid_file_relative_mountpoint_and_env_isolation() {
     );
 
     // L4a：含 `..` / `.` 的非规范路径传给 `cow_mountpoint` 与 `Mount::cow` 得到的挂载点完全一致。
-    // L4b：挂载期间 `<layer>/pid` 存在且内容是当前进程 PID，卸载后删除。
+    // L4b：挂载期间不生成 `<layer>/pid`，PID 记在 `<layer>/control` JSON 中，卸载后删除。
     lab.write("lower/a.txt", "a\n");
     let lower_dir = lab.path("lower");
     let layer_dir = lab.path("rel-layer");
@@ -510,16 +510,21 @@ fn l2_l4_l7_cli_conflicts_pid_file_relative_mountpoint_and_env_isolation() {
         mp_from_api,
         "L4：cow_mountpoint 应规范化路径以与 Mount::cow 一致"
     );
-    let pid_text = std::fs::read_to_string(layer_dir.join("pid")).unwrap();
+    assert!(
+        !layer_dir.join("pid").exists(),
+        "L4：不再写单独的 <layer>/pid 文件"
+    );
+    let control_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(layer_dir.join("control")).unwrap()).unwrap();
     assert_eq!(
-        pid_text.trim(),
-        std::process::id().to_string(),
-        "L4：<layer>/pid 应记录挂载进程 PID"
+        control_json["pid"].as_u64(),
+        Some(u64::from(std::process::id())),
+        "L4：<layer>/control JSON 应记录挂载进程 PID：{control_json}"
     );
     mount.unmount().unwrap();
     assert!(
-        !layer_dir.join("pid").exists(),
-        "L4：卸载后应清理 <layer>/pid"
+        !layer_dir.join("control").exists(),
+        "L4：卸载后应清理 <layer>/control"
     );
 
     // L7：外层已有 `AIGIT_READFS_SOURCE` 时，嵌套 `cow run` 必须清除该环境变量，不泄漏给子命令。
