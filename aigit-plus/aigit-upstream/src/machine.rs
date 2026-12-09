@@ -133,33 +133,7 @@ impl Machine {
         let site = crate::identity::client_site(&self.git);
         let mut client_alarms = apart_alarms(&self.state)?;
         client_alarms.sort();
-        let hello = link.call(json!({
-            "op": "hello",
-            "machine": id,
-            "since": hello_since,
-            "site": site,
-            "local_main": local_info["main"],
-            "client_alarms": client_alarms,
-        }))?;
-        if hello["ok"] != true && hello["error"] == "duplicate_machine" {
-            let msg = hello["message"]
-                .as_str()
-                .unwrap_or("两台机器共用了同一个机器号，拒绝同步");
-            self.state
-                .alarm("duplicate_machine", msg, aigit_plugin_kit::now())?;
-            return crate::err("duplicate_machine", msg);
-        }
-        let hello = checked(hello)?;
-        if hello["protocol"].as_i64() != Some(PROTOCOL) {
-            let text = format!(
-                "服务器的协议版本是 {}，这里是 {PROTOCOL}",
-                hello["protocol"]
-            );
-            self.state
-                .alarm("protocol", &text, aigit_plugin_kit::now())?;
-            return crate::err("protocol", text);
-        }
-        self.state.clear_alarm("protocol")?;
+        let hello = self.handshake(link, &id, hello_since, &site, &local_info, &client_alarms)?;
         let server_reset = crate::identity::verify_server(self, &id, &hello)?;
         let session_epoch = hello["session"].as_i64();
         let mut session_link;
@@ -200,24 +174,74 @@ impl Machine {
         down::scan(self, link)?;
         report.imported += down::import(self, link)?;
         report.mail += down::mail(self, link)?;
-        // 若本轮同步中分叉警报集合相对 hello 时有变化，末尾补报一次消除服务器 apart:<id> 滞后一轮（L3）。
-        let mut after_alarms = apart_alarms(&self.state)?;
-        after_alarms.sort();
-        if !id.is_empty() && after_alarms != client_alarms {
+        self.sync_changed_apart_alarms(link, &id, &site, &client_alarms)?;
+        self.state.clear_alarm("offline")?;
+        self.state.clear_alarm("sync")?;
+        self.state
+            .set_meta("last_ok", &aigit_plugin_kit::now().to_string())?;
+        Ok(report)
+    }
+
+    fn handshake(
+        &self,
+        link: &mut dyn Link,
+        id: &str,
+        hello_since: Value,
+        site: &str,
+        local_info: &Value,
+        client_alarms: &[String],
+    ) -> Result<Value> {
+        let hello = link.call(json!({
+            "op": "hello",
+            "machine": id,
+            "since": hello_since,
+            "site": site,
+            "local_main": local_info["main"],
+            "client_alarms": client_alarms,
+        }))?;
+        if hello["ok"] != true && hello["error"] == "duplicate_machine" {
+            let msg = hello["message"]
+                .as_str()
+                .unwrap_or("两台机器共用了同一个机器号，拒绝同步");
+            self.state
+                .alarm("duplicate_machine", msg, aigit_plugin_kit::now())?;
+            return crate::err("duplicate_machine", msg);
+        }
+        let hello = checked(hello)?;
+        if hello["protocol"].as_i64() != Some(PROTOCOL) {
+            let text = format!(
+                "服务器的协议版本是 {}，这里是 {PROTOCOL}",
+                hello["protocol"]
+            );
+            self.state
+                .alarm("protocol", &text, aigit_plugin_kit::now())?;
+            return crate::err("protocol", text);
+        }
+        self.state.clear_alarm("protocol")?;
+        Ok(hello)
+    }
+
+    /// 若本轮同步中分叉警报集合相对 `hello` 时有变化，末尾补报一次消除服务器 `apart:<id>` 滞后一轮（L3）。
+    fn sync_changed_apart_alarms(
+        &self,
+        link: &mut dyn Link,
+        id: &str,
+        site: &str,
+        before: &[String],
+    ) -> Result<()> {
+        let mut after = apart_alarms(&self.state)?;
+        after.sort();
+        if !id.is_empty() && after != before {
             let local_main = self.run.rev(aigit_plugin_kit::git::MAIN_REF)?;
             let _ = link.call(json!({
                 "op": "client_alarms",
                 "machine": id,
                 "site": site,
                 "local_main": local_main,
-                "client_alarms": after_alarms,
+                "client_alarms": after,
             }));
         }
-        self.state.clear_alarm("offline")?;
-        self.state.clear_alarm("sync")?;
-        self.state
-            .set_meta("last_ok", &aigit_plugin_kit::now().to_string())?;
-        Ok(report)
+        Ok(())
     }
 }
 

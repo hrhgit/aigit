@@ -67,6 +67,8 @@ const CANCEL_WAITING: &str = "正在等待服务器确认取消（aigit-upstream
 const BUSY_CANCEL_PENDING: &str =
     "本机同步正在进行，已记下取消请求；本轮同步会向服务器确认取消，若服务器已落地则以主干为准";
 const OFFLINE_CANCEL_PENDING: &str = "现在连不上服务器，已记下取消请求；联网同步后会自动向服务器确认取消，若服务器已落地则以主干为准";
+const NO_REMOTE_INFLIGHT: &str = "未配置 aigit-upstream.remote，但这条请求已送到服务器或待收尾；请配回远端同步，或确认后再运行 aigit upstream uninstall";
+const NO_REMOTE_CANCEL_PENDING: &str = "未配置 aigit-upstream.remote，无法向服务器确认取消已送出的请求；请配回远端同步，或确认无在途请求后运行 aigit upstream uninstall";
 const REPLACED_CANCEL_DENY: &str = "这条排队请求已被更新版本顶替，本次取消已过时";
 const CANCEL_LINK_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -87,11 +89,54 @@ pub fn pre_land_cancel_with_link(
     pre_land_cancel(git, input, Some(link))
 }
 
+/// `remote` 临时为空时先只读核对 `state.db`（S11）：若该 `entry` 已送到服务器或在收尾，
+/// 仍返回带 `ask_cancel: true` 的 `pending`（或对应终态拒绝），防止被内核折成匿名 `waiting`
+/// 剥离取消确认权，或误在本地重复落地；从未送出（`new`）或无记录时照常放行且不建库。
+fn decision_without_remote(git: &Git, input: &Value) -> Result<Decision> {
+    let Some(st) = State::open_readonly(&git.data_dir)? else {
+        return Ok(Decision::Allow);
+    };
+    let Some(entry) = input["entry"].as_i64() else {
+        return Ok(Decision::Allow);
+    };
+    let Some(r) = st.request(entry)? else {
+        return Ok(Decision::Allow);
+    };
+    let change = input["change"]["id"].as_str().unwrap_or("");
+    let version = input["version"].as_str().unwrap_or("");
+    let reverts = input["reverts"].as_str().unwrap_or("");
+    let rollback_to = input["to"].as_str().unwrap_or("");
+    if r.change != change
+        || r.version != version
+        || r.reverts != reverts
+        || r.rollback_to != rollback_to
+    {
+        return Ok(Decision::Allow);
+    }
+    match r.state.as_str() {
+        "denied" | "told" => Ok(Decision::Deny(r.reason)),
+        "noop" => Ok(Decision::Deny(
+            "服务器判定这次落地没有改动（noop），主干随后又有变化；请同步后按需重新请求".into(),
+        )),
+        "landed" | "settling" if !rollback_to.is_empty() => Ok(Decision::Deny(
+            "服务器已经完成了这次退回主干（主干随后又有新变化），本机不再重复退回".into(),
+        )),
+        "landed" => Ok(Decision::Deny(
+            "服务器已落地但随后被撤回或退回，请同步后按需重新请求".into(),
+        )),
+        "canceled" => Ok(Decision::Deny("这个请求已在服务器上取消，不再落地".into())),
+        "sending" | "sent" | "cancel_pending" | "canceling" | "settling" => {
+            Ok(Decision::pending_hold(NO_REMOTE_INFLIGHT))
+        }
+        _ => Ok(Decision::Allow),
+    }
+}
+
 /// 回答一次落地前的问（普通落地、单次撤回和退回主干走同一套排队转发）。
 fn pre_land_land(git: &Git, input: &Value) -> Result<Decision> {
     let config = Config::load(git)?;
     if config.remote.is_none() {
-        return Ok(Decision::Allow); // 没有上游：和现在一样只在本机
+        return decision_without_remote(git, input);
     }
     let Some(entry) = input["entry"].as_i64() else {
         return crate::err("usage", "落地前的输入里没有 entry");
@@ -266,13 +311,18 @@ fn pre_land_cancel(
     let ci = CancelInput::parse(input)?;
     let config = Config::load(git)?;
     if config.remote.is_none() {
-        // S11：即使删了 remote，若旧 state.db 里该请求已 settling/landed 仍拒绝谎报取消。
+        // S11：即使删了 remote，若旧 state.db 里该请求已 settling/landed 仍拒绝谎报取消；
+        // 若仍在途（sending/sent/cancel_pending）无法问服务器，答 pending 防止本地谎报已取消。
         if let Some(st) = State::open_readonly(&git.data_dir)?
             && let Some(r) = st.request(ci.entry)?
             && ci.matches_row(&r)
-            && matches!(r.state.as_str(), "settling" | "landed")
         {
-            return Ok(Decision::Deny(late_cancel_reason(&r, r.server_entry)));
+            if matches!(r.state.as_str(), "settling" | "landed") {
+                return Ok(Decision::Deny(late_cancel_reason(&r, r.server_entry)));
+            }
+            if matches!(r.state.as_str(), "sending" | "sent" | "cancel_pending") {
+                return Ok(Decision::pending(NO_REMOTE_CANCEL_PENDING));
+            }
         }
         return Ok(Decision::Allow);
     }

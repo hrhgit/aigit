@@ -472,22 +472,32 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
         "M6: 拿不到 machine_id 时必须报错，绝不能假装已取消：{res:?}"
     );
 
-    // 4. S11：删掉 remote 后，对已 settling 行仍拒绝取消。
+    // 4. S11：删掉 remote 后，对已 settling 行拒绝取消；对在途 sent 行，重问（stage=land）
+    //    保留 ask_cancel=true（不折成匿名 waiting），取消（stage=cancel）答 pending 不谎报已取消；
+    //    从未送出的 new 行仍放行。
     let st = State::open(&git_a.data_dir).unwrap();
-    st.ask(Ask {
-        entry: 555,
-        change: &ch,
-        version: "v555",
-        reverts: "",
-        rollback_to: "",
-        who: "",
-    })
-    .unwrap();
-    st.move_request(555, "v555", "new", "settling", Some(88), "")
+    for (entry, ver, target_state, se) in [
+        (555, "v555", "settling", Some(88)),
+        (556, "v556", "sent", Some(89)),
+        (557, "v557", "new", None),
+    ] {
+        st.ask(Ask {
+            entry,
+            change: &ch,
+            version: ver,
+            reverts: "",
+            rollback_to: "",
+            who: "",
+        })
         .unwrap();
+        if target_state != "new" {
+            st.move_request(entry, ver, "new", target_state, se, "")
+                .unwrap();
+        }
+    }
     drop(st);
     w.git(&a.repo, &["config", "--unset", "aigit-upstream.remote"]);
-    let dec = pre_land(
+    let dec_cancel_settling = pre_land(
         &git_a,
         &json!({
             "stage": "cancel",
@@ -498,7 +508,56 @@ fn local_rejected_cancels_server_entry_and_missing_local_or_machine_id_is_safe()
     )
     .unwrap();
     assert!(
-        matches!(dec, Decision::Deny(_)),
-        "S11: 删掉 remote 后对已 settling 行仍应拒绝取消：{dec:?}"
+        matches!(dec_cancel_settling, Decision::Deny(_)),
+        "S11: 删掉 remote 后对已 settling 行仍应拒绝取消：{dec_cancel_settling:?}"
+    );
+    let dec_land_sent = pre_land(
+        &git_a,
+        &json!({
+            "stage": "land",
+            "entry": 556,
+            "change": {"id": ch},
+            "version": "v556",
+        }),
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            dec_land_sent,
+            Decision::Pending {
+                ask_cancel: true,
+                ..
+            }
+        ),
+        "S11: 删掉 remote 后重问已 sent 行必须保留 ask_cancel=true，不得放行变成匿名 waiting：{dec_land_sent:?}"
+    );
+    let dec_cancel_sent = pre_land(
+        &git_a,
+        &json!({
+            "stage": "cancel",
+            "entry": 556,
+            "change": ch,
+            "version": "v556",
+        }),
+    )
+    .unwrap();
+    assert!(
+        matches!(dec_cancel_sent, Decision::Pending { .. }),
+        "S11: 删掉 remote 后取消已 sent 行不得谎报放行：{dec_cancel_sent:?}"
+    );
+    let dec_land_new = pre_land(
+        &git_a,
+        &json!({
+            "stage": "land",
+            "entry": 557,
+            "change": {"id": ch},
+            "version": "v557",
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        dec_land_new,
+        Decision::Allow,
+        "从未送出的 new 行在无 remote 时应照常放行"
     );
 }

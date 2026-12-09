@@ -63,64 +63,7 @@ pub fn at_with_stdin(
     };
     match dir["gone"].as_bool() {
         // 就在这台机器上：直接跑，失败时按插件约定返回 `ok: false` + `error`/`message` + `data`。
-        Some(false) => {
-            let mut full = vec!["-C", path];
-            full.extend(args.iter().map(String::as_str));
-            let out = run
-                .at(Path::new(path))
-                .aigit_out(&full, stdin.map(str::as_bytes))?;
-            let text = out.text();
-            if out.code == 0 {
-                return Ok(json!({
-                    "ok": true, "ran": true, "machine": machine, "dir": path,
-                    "code": 0, "output": text,
-                }));
-            }
-            let child = serde_json::from_str::<Value>(text.trim())
-                .ok()
-                .filter(Value::is_object);
-            let error = child
-                .as_ref()
-                .and_then(|v| v["error"].as_str())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("command_failed");
-            let stderr = out.stderr.trim();
-            let message = child
-                .as_ref()
-                .and_then(|v| v["message"].as_str())
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    if !stderr.is_empty() {
-                        stderr.to_string()
-                    } else if !text.is_empty() {
-                        text.clone()
-                    } else {
-                        format!("在本机目录 {path} 运行 aigit 失败（退出码 {}）", out.code)
-                    }
-                });
-            Ok(json!({
-                "ok": false,
-                "error": error,
-                "message": message,
-                "data": {
-                    "ran": true,
-                    "machine": machine,
-                    "dir": path,
-                    "code": out.code,
-                    "output": text,
-                    "stderr": stderr,
-                    "child": child,
-                },
-                // 过渡兼容（2027-03-01 后可删）：旧调用方直接从顶层读 ran/machine/dir/code/output，
-                // 新调用方统一读 data.*。
-                "ran": true,
-                "machine": machine,
-                "dir": path,
-                "code": out.code,
-                "output": text,
-            }))
-        }
+        Some(false) => run_local_at(run, machine, path, args, stdin),
         Some(true) => crate::err("dir_gone", format!("改动 {change} 的目录 {path} 已经没了")),
         None => {
             let mb = MailBox::open(data_dir)?;
@@ -136,4 +79,69 @@ pub fn at_with_stdin(
             }))
         }
     }
+}
+
+fn run_local_at(
+    run: &Runner,
+    machine: &str,
+    path: &str,
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<Value> {
+    let mut full = vec!["-C", path];
+    full.extend(args.iter().map(String::as_str));
+    let out = run
+        .at(Path::new(path))
+        .aigit_out(&full, stdin.map(str::as_bytes))?;
+    let text = out.text();
+    if out.code == 0 {
+        return Ok(json!({
+            "ok": true, "ran": true, "machine": machine, "dir": path,
+            "code": 0, "output": text,
+        }));
+    }
+    let child = serde_json::from_str::<Value>(text.trim())
+        .ok()
+        .filter(Value::is_object);
+    let error = child
+        .as_ref()
+        .and_then(|v| v["error"].as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("command_failed");
+    let stderr = out.stderr.trim();
+    let message = child
+        .as_ref()
+        .and_then(|v| v["message"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if !stderr.is_empty() {
+                stderr.to_string()
+            } else if !text.is_empty() {
+                text.clone()
+            } else {
+                format!("在本机目录 {path} 运行 aigit 失败（退出码 {}）", out.code)
+            }
+        });
+    Ok(json!({
+        "ok": false,
+        "error": error,
+        "message": message,
+        "data": {
+            "ran": true,
+            "machine": machine,
+            "dir": path,
+            "code": out.code,
+            "output": text,
+            "stderr": stderr,
+            "child": child,
+        },
+        // 过渡兼容（2027-03-01 后可删）：旧调用方直接从顶层读 ran/machine/dir/code/output，
+        // 新调用方统一读 data.*。
+        "ran": true,
+        "machine": machine,
+        "dir": path,
+        "code": out.code,
+        "output": text,
+    }))
 }
