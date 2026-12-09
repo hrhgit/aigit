@@ -25,7 +25,7 @@
 | `who` | 这次候选的三段名字（`name`、`email`、`machine`、`machine_id`、`agent`，见 `docs/core/names.md`）；落地时同 `change.who`，撤回时是发起撤回的一方 |
 | `entry` | 这次落地请求在队列里的号 |
 | `attempt` | 第几次试（主干被别人抢先动了会重做候选再问） |
-| `stage` | 现在总是 `land` |
+| `stage` | 落地前是 `land`，取消前是 `cancel` |
 | `tree` | 候选的树 |
 | `to`、`landings` | 只在把主干退回到某个提交时有：`to` 是要退到的提交，`landings` 是这次撤回的各次落地。这时请求不属于哪个改动：`change.id`、`version` 是空的，`labels` 是 `{}`，`base` 是请求时的主干，`who` 和 `change.who` 是发起退回的一方 |
 | `reverts` | 平常是 `null`。这次是撤回一次落地时，是被撤回的那次落地在主干上的提交；`change`、`version` 是那次落地的改动和版本，`candidate` 是把它拿走之后的主干 |
@@ -61,3 +61,5 @@
 - 还要等：取消已经转出去、还没确认，取消的人得到 `cancel_pending`，请求照旧等着；确认了，你自己再运行一次 `aigit queue cancel <号>`，这次答放行。
 
 这样“已取消”只在拿着请求的那一方确认了之后才说。只问说了 `ask_cancel` 的那一个，所以从不把请求带到别处的插件不用认这个 `stage`。插件已经从 `aigit.preLand` 撤掉了，就不再拿着什么，直接取消。
+
+**幂等要求。** 同一条请求的 `stage: "cancel"` 可能被调用不止一次（例如 `cancel` / `close` 在插件返回后、内核写库前断流，按同一 `request_id` 重试时内核会再次询问；或者上次回答了 `pending` 后再次取消）。实现 `stage: "cancel"` 的插件必须保持幂等：对已经取消或正在收尾（`canceling` / `canceled`）的同一请求再次被问时应稳定放行，对已确认落地或合并在他机排队项的应稳定拒绝，不得因重复调用误操作其他版本或报错。

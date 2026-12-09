@@ -20,7 +20,7 @@
 
 ## 怎么连
 
-照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`）。不写就不同步，和现在一样只在本机。
+照 git 的做法：配置 `aigit-upstream.remote` 写一个 git 远端的名字（`git remote add` 加的那种，地址是 `ssh://…` 或 `主机:路径`），并用 `aigit-upstream.role`（`client` / `server`，默认不写按配置推导，矛盾时显式报冲突）区分客户端与服务器角色。未配 `remote` 且未装客户端钩子时不同步，和现在一样只在本机；停用客户端需运行 `aigit upstream uninstall`（单删 `remote` 会因 `aigit.landHere false` 报角色冲突并提示 `uninstall`）。
 
 - **git 对象**（版本提交、主干）用 git 自己的推送和拉取传，走 git 的 ssh 设置。
 - **一条常连的 ssh**：本机服务用 ssh 叫起服务器上的 `aigit-upstream serve <仓库路径>`（像 git 推送时叫起 `git-receive-pack`），连上就一直开着。往上一行一个请求，`serve` 持有一条 `aigit request --stream` 把转发请求原样交给服务器上的中心（流断了重开），另外加信箱的操作；往下，服务器那边一有事（别的机器记了版本、主干前进、落地有了结果、信箱来信）就推一行下来，不用本机去问。服务器上不用另起监听端口的服务，`serve` 跟着这条连接活着。
@@ -33,10 +33,10 @@
 
 **落地与撤回请求。** `aigit upstream install` 给本机中心设上 `aigit.landHere false`（内核从根本上不自己推进主干，见 `gaps.md` 第 7 条），并把 `aigit-upstream` 登记在本机的 `aigit.preLand`、`aigit.onEvent` 与 `aigit.status`；普通落地、单次撤回（`revert`）和退回主干（`revert --to`，带着本机看到的主干 `upto`）走同一套转发。本机的处理程序问到它时：
 
-1. 记下请求并回答“还要等”且带 `ask_cancel: true`（原因：在服务器上排队），本机不落地。之后本机 `queue cancel` 或关改动时内核以 `stage: "cancel"` 再问：已经送上服务器的先等服务器确认取消，服务器已经在落或落了就拒绝（`cancel_refused`），断网或连不上则答 `cancel_pending` 等重连收尾（`gaps.md` 第 4 条）。
-2. 本机服务把版本送上去，在服务器上 `enqueue` 或 `revert`（单次撤回和退回主干带上本机发起人 `who`；同一改动本机多条待发落地请求时只发最新一版）。请求号用本机这条排队记录的号加上目标（`up/<机器>/<号>/<版本>`、`up/rev/…`、`up/rb/…`），内核排队记录持久保存它，断了重发或丢库恢复后只按精确请求号认，不会排两次也不会误认旧记录（`gaps.md` 第 2、3 条）。
+1. 记下请求并回答“还要等”且带 `ask_cancel: true`（原因：在服务器上排队），本机不落地。之后本机 `queue cancel` 或关改动时内核以 `stage: "cancel"` 再问：已经送上服务器的先等服务器确认取消（总预算 15 秒、不阻塞等 `pass.lock`，抢不到锁立刻答 `cancel_pending`），服务器已经在落/已落或同一版还有别的机器在排就拒绝（`cancel_refused`），断网或连不上则答 `cancel_pending` 等重连收尾（`gaps.md` 第 4 条）。
+2. 本机服务把版本送上去，在服务器上 `enqueue` 或 `revert`（单次撤回和退回主干带上本机发起人 `who`；同一改动本机多条待发落地请求时只发最新一版）。请求号用本机这条排队记录的号加上目标（`up/<机器>/<号>/<版本>`、`up/rev/…`、`up/rb/…`），内核排队记录持久保存它，断了重发或丢库恢复后只按精确请求号认（`new` 行也翻全队列），不会排两次也不会误认旧记录（`gaps.md` 第 2、3 条）。
 3. 服务器有了结果：
-   - 落了：本机拉回主干认出来（见下面“往下拿什么”）；若落地在同步前已被撤回或退回、导致本机条仍停在 `waiting`，本机 `retry` 给出明确拒绝原因收尾，不挡住同版本重提。
+   - 落了：本机拉回主干认出来（见下面“往下拿什么”）；若落地在同步前已被撤回或退回、导致本机条仍停在 `waiting` 且服务器主干上该版已不在，本机 `retry` 给出明确拒绝原因收尾，不挡住同版本重提；若本机主干分叉/带退回提交导致服务器主干上仍落着该版但本机跟不上，留在 `settling` 并在 `aigit upstream status` 说明原因与 `aigit upstream reset` 解法。
    - `noop`：先跟上主干再 `aigit queue retry`，让本机自然结成 `noop`。
    - `canceled`（或被更新版本在服务器原位顶替）：核对本机版本未变后调本机 `aigit queue cancel` 结成 `canceled`。
    - `rejected`（含服务器拒绝收下的 `main_moved`、`replaced` 等）：`aigit queue retry` 让本机重问，这次回答不放行，原因照抄服务器的。
@@ -53,10 +53,10 @@
 
 **给本机目录的话（信箱）。** 服务器上的插件要对别的机器上的目录说话，比如 `aigit-test` 的“请修”，现在会因为目录在别的机器上留在 `held` 里（`dir_remote`）。`aigit-upstream` 给每台机器一个信箱：
 
-- 服务器上的插件用 `aigit upstream at <改动号> [--stdin] -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a --stdin -- agent tell --key aigit-test --todo --paths-from - --text …`：这个改动的目录在哪台机器，就把这条命令（含可选标准输入）放进那台机器的信箱，返回信件号；目标目录就在服务器本机时直接运行，失败时退出码非 0 并按插件规范返回 `ok: false`/`error`/`message`。改动没记着目录，报 `dir_unknown`，不放。
-- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入），跑完回报服务器。信箱带持久随机标识，客户端按 `(信箱标识, 号)` 防重，重复取到的只跑一次；已回报的防重记录和已完成的信保留 30 天自动清理，未完成与异常信永久保留（恢复超过 30 天的旧信箱备份可能重跑旧信）。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误则留待下次重试。未回报的 `running`/`aborted` 也会出现在本机 `aigit upstream status` 的警报里，服务器上停在 `new`/`taken` 超过 `alarmAfter` 会报 `mail:stale:<号>`。放信的插件按 `aigit upstream mail show <号> --json` 查精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看信箱列表。
+- 服务器上的插件用 `aigit upstream at <改动号> [--stdin] -- <aigit 命令的参数…>`，比如 `aigit upstream at 3f9a --stdin -- agent tell --key aigit-test --todo --paths-from - --text …`：这个改动的目录在哪台机器，就把这条命令（含可选标准输入）放进那台机器的信箱，返回信件号与信箱标识 `mail_box`；目标目录就在服务器本机时直接运行，失败时退出码非 0 并按插件规范返回 `ok: false`/`error`/`message`。改动没记着目录，报 `dir_unknown`，不放。
+- 那台机器的本机服务收到后，先查目录在不在并向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），再在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入），跑完回报服务器（若 `mail_done` 回包丢失，下次同步自动补报并清掉本机残留）。信箱带持久随机标识，客户端按 `(信箱标识, 号)` 防重，重复取到的只跑一次；已回报的防重记录和已完成的信保留 30 天自动清理，未完成与异常信永久保留（恢复超过 30 天的旧信箱备份可能重跑旧信）。目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误则留待下次重试。未回报的 `running`/`aborted` 也会出现在本机 `aigit upstream status` 的警报里，服务器上停在 `new`/`taken` 超过 `alarmAfter` 会报 `mail:stale:<号>`。放信的插件按 `aigit upstream mail show <号> --json` 查完整载荷、精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看摘要列表；只读查询均不建库、不建锁、不切 WAL。
 - 只能放 aigit 的命令，不能放任意程序。
-- `aigit-test` 遇到目录在别的机器上时改用 `at --stdin -- agent tell … --paths-from -` 和 `mail show <号> --json` 闭环，之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。
+- `aigit-test` 遇到目录在别的机器上时改用 `at --stdin -- agent tell … --paths-from -` 和 `mail show <号> --json` 闭环（校验 `mail_box`/`change`/`dir` 与确认调用的 `confirmed: true`，发 `--checking` 前也先查上一封回执），之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。
 
 ## 本机服务
 
@@ -82,7 +82,7 @@
 | `aigit-crosscheck`、`aigit-bigfile` | 每台机器 | 别的机器的版本已经拿进本机中心，本机就能算 |
 | `aigit-mergedriver` | 服务器和每台机器 | 两边都在合并，规则要一样 |
 | `aigit-web` | 服务器 | 几个人看同一个页面；只听本机，别的机器用 ssh 转发打开，见 `../web.md` |
-| `aigit-upstream`（服务器端状态） | 服务器 | 运行 `aigit upstream install --server` 只登记到 `aigit.status`，让服务器的 `aigit status` 展示异常/滞留信、掉线机器、`duplicate_machine` 和 `apart` 警报（不设 `aigit.landHere false`，不影响服务器正常落地） |
+| `aigit-upstream`（服务器端状态） | 服务器 | 运行 `aigit upstream install --server` 设 `aigit-upstream.role = server` 并只登记到 `aigit.status`，让服务器的 `aigit status` 展示异常/滞留信、掉线机器、`duplicate_machine`、`apart` 与 `lands_here_disabled` 警报（不设 `aigit.landHere false`，退役机器可用 `aigit upstream machine forget <前缀>` 注销） |
 
 合并规则（`merge.*` 配置和 `info/attributes`）本机和服务器不一样时，本机算出的冲突会和服务器的不同。`aigit upstream status` 比一比两边的合并规则指纹（`../../core/merge.md`），不一样就提醒。
 

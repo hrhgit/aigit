@@ -1,6 +1,6 @@
 # `aigit-upstream`：模型找出的缺口怎么定的
 
-Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条）找出多机同步设计没说清的九处。这一篇一条一条写：定了什么、为什么、还有什么风险。第 1–9 条均已同步进 `formal/AigitFormal/Upstream/`（5 组定理 (a)–(e)），模型又反过来找出第 14、15 条，也已按实现补齐。
+Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条）找出多机同步设计没说清的九处。这一篇一条一条写：定了什么、为什么、还有什么风险。第 1–9 条均已同步进 `formal/AigitFormal/Upstream/`（5 组定理 (a)–(e) 及活性），模型又反过来找出第 14–16、18–20 条，也已按实现补齐（仅第 17 条等内核 `wdfixk` 落地）。
 
 定的时候守几条：往下送的东西都能从服务器现在的状态重新拿到，事件只是提醒；本机少记状态，恢复只走“核对主干”这一条路；规则覆盖不到的显式拒绝、说明原因；能照 git 做就照 git 做。
 
@@ -8,7 +8,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 ## 1. 信箱只跑一次
 
-**定了：** 最多一次。本机核对目录存在后，先在本机 `state.db` 落盘随机 `claim` 口令（`synchronous=FULL`）并调服务器 `mail_take` 原子记为 `taken`（扛住 `state.db` 丢失），再把本机记成 `running` 落盘后执行；跑到一半本机服务被杀（或 `state.db` 丢失），下次不再跑，回报成中断：状态 `aborted`，说明“中断：……没有再跑”。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
+**定了：** 最多一次。本机核对目录存在后，先在本机 `state.db` 落盘随机 `claim` 口令（`synchronous=FULL`）并调服务器 `mail_take` 原子记为 `taken`（扛住 `state.db` 丢失），再把本机记成 `running` 落盘后执行；跑到一半本机服务被杀（或 `state.db` 丢失），下次不再跑，回报成中断：状态 `aborted`，说明“中断：……没有再跑”。若 `mail_done` 回包丢失，下次同步扫描本机未回报的 `reported = 0` 记录补发幂等 `mail_done` 自愈；服务器 `mail_done` 严格校验状态必属终态（`done`/`failed`/`aborted`/`dir_gone`）。`aborted` 是上一版加的状态值，意思就是中断，不再改名（JSON 只加不改）。
 
 **为什么：** aigit 的命令没法和“记下跑过了”做成一步。先跑后记，被杀在中间就跑两遍；信里是 `agent tell` 这类话，说两遍比少说一遍更打扰 agent。服务器 `mail.db` 同时带持久随机 `box_id`，本机按 `(box_id, id)` 防重，服务器重建信箱或换服务器不会吞新信。
 
@@ -16,12 +16,12 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **风险：** 没中断的信跑一次，`aborted` 的信最多跑一次（可能 0 次或 1 次）且留在警报里；若机器彻底离线、换了机器号或一直没有新一轮触发，需人看 `mail:stale`/`mail:aborted` 警报处理。
 
-## 2. 请求号只留 7 天（含 `formal/README.md` 第 15 条）
+## 2. 请求号只留 7 天（含 `formal/README.md` 第 15、16 条）
 
 **定了：** 认服务器上的请求一律只认内核排队记录持久保存的精确 `request_id`（不过期，不依赖 7 天幂等缓存），不再按“版本 + 是否送过”或裸 `reverts`/`to` 猜测：
 
 - 每条请求带唯一请求号：普通落地 `up/<机器号>/<本机队列号>/<版本>`，单次撤回 `up/rev/<机器号>/<本机队列号>/<落地>`，退回主干 `up/rb/<机器号>/<本机队列号>/<目标>`。内核在 `queue` 表原样保存 `request_id`（原位顶替时换成新请求的号）并在 `entry`/`queue`/`show["queue"]` 返回；服务器插件不再在 `upstream/server.db` 重复记一份。
-- 送请求前：普通落地先问服务器 `show`——这一版已落且未撤回就直接记收尾并刷新主干；否则核对 `show["queue"]["request_id"]`（`show["queue"]` 不包含撤回请求），只有 `sending` 且 `show["queue"]` 已被别的请求覆盖时才回退查 `queue(all=true)` 按精确 `request_id` 找。单次撤回和退回主干直接按 `queue(all=true)` 找精确 `request_id`（退回主干不论是否送过都带 `upto`，服务器主干不是它就报 `main_moved` 不转发）。
+- 送请求前：普通落地先问服务器 `show`——这一版已落且未撤回就直接记收尾并刷新主干；否则核对 `show["queue"]["request_id"]`（`show["queue"]` 不包含撤回请求），只要 `show["queue"]` 已被别的请求覆盖（无论本机行是 `new` 还是 `sending`，覆盖 `formal/README.md` 第 16 条），一律回退查 `queue(all=true)` 按精确 `request_id` 找。单次撤回和退回主干直接按 `queue(all=true)` 找精确 `request_id`（退回主干不论是否送过都带 `upto`，服务器主干不是它就报 `main_moved` 不转发）。
 - 只要服务器上那条记录的 `request_id` 对得上，不论它是排着还是已结束、也不论本机 `state.db` 是 `sending` 还是丢写入回到了 `new`（`formal/README.md` 第 15 条），一律认下不再排一次；对不上的（例如同版本上一次被退回的旧记录、或他机请求）绝不误认。
 - 本机同一改动有多条待发落地请求时只发最新一版；发之前先把 `new` 切到 `sending`（没改到行立刻停）并核对本机条目仍是 `waiting` 且目标一致。服务器为每台机器维护单调会话代数（每次 `hello` 递增），旧连接晚到的写一律以 `stale_session` 拒绝。
 
@@ -35,24 +35,28 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **为什么：** 内核同号、内容不同的请求报 `request_reused`。服务器也支持原位换，就要知道它是哪台机器的哪个号，规则更多。
 
-## 4. 本机取消
+## 4. 本机取消（含 `formal/README.md` 第 19、20 条）
 
-**定了：** 取消先问服务器，拿不到答复就停在 `cancel_pending`。
+**定了：** 取消先问服务器，拿不到答复或抢不到锁就停在 `cancel_pending`；全部同步/异步/换版取消共用唯一函数 `find_and_cancel_on_server`，全部本机收尾共用 `canceling -> finish_canceling -> canceled`。
 
-- `pre-land`（`stage: "land"`）答“还要等”时一律带 `ask_cancel: true`（`../../plugins/pre-land.md`）。之后本机 `aigit queue cancel` 或 `aigit close` 取消这条请求时，内核以 `stage: "cancel"` 再问 `aigit-upstream`：
-  - 请求从未送出（`new`）：在 `state.db` 原子改到 `canceled` 后立刻放行（不连网、不记 `superseded`）；已终结（`canceled`/`canceling`/`denied`/`told`/`noop`）也直接放行；已知落了（`settling`/`landed`）立刻拒绝（`cancel_refused`），提示要撤回请在服务器上运行 `aigit revert`。
-  - 已经送出或可能送出（`sending`/`sent`/`cancel_pending`，或 `state.db` 丢过行）：先把 `cancel_pending` 落盘（`synchronous=FULL`），持 `pass.lock` 短连服务器做轻量 `hello` 并按精确 `request_id` 取消。服务器取消成功（或确认没收到过且记 `superseded` 防在途延迟写）才答放行；服务器已经在落（`running`）或已落（`landed`）时答拒绝（内核报 `cancel_refused`），说明要撤回请在服务器上运行 `aigit revert`。
-  - **断网或连不上（含 15 秒超时、协议/会话出错）**：答“还要等”（内核返回 `cancel_pending`，本机排队记录保持 `waiting`，不假装取消成功，也不当场拒死）。联网后下次同步由 `process_cancel_pending` 续做：服务器取消成了就调本机 `queue cancel` 收尾；服务器在断网期间已经落了，则以服务器主干为准转 `settling` 并记 `cancel_late:<改动>@<版本>` 警报。
-- **本机原位换版本**不经 `stage: "cancel"`（内核 `enqueue` 原位换版不问 `ask_holders`），仍走同步时记 `superseded` 按精确 `request_id` 取消服务器上旧版；未在服务器上找到且可能仍在途的在 600 秒宽限期内留待下轮补取消；晚了同样记 `cancel_late`。
-- **`cancel_late` 警报仍保留**：联网直接取消现在当场 `cancel_refused`，不再产生 `cancel_late`；但断网 `cancel_pending` 重连后服务器已落、取消途中进程被杀后服务器已落、以及原位换版本旧版已落这三类异步晚取消仍需要 `cancel_late` 通知作者。主干上 `revert` 掉该落地后同步自动清掉，也可手动 `aigit upstream dismiss`。
+- `pre-land`（`stage: "land"`）答“还要等”时一律带 `ask_cancel: true`（`../../plugins/pre-land.md`）；若 `state.db` 被删后内核重问（`attempt > 1`），缺失行直接按 `sending` 重建（`formal/README.md` 第 20 条），取消时必查服务器。之后本机 `aigit queue cancel` 或 `aigit close` 取消这条请求时，内核以 `stage: "cancel"` 再问 `aigit-upstream`：
+  - 请求从未送出（`new`）：在 `state.db` 原子改到 `canceling` 后立刻放行（不连网、不记 `superseded`，防止进程崩在内核提交前漏收尾）；已终结（`canceled`/`canceling`/`denied`/`told`/`noop`）也直接放行；已知落了（`settling`/`landed`）立刻拒绝（`cancel_refused`）；目标已与本机队列不符（并发原位换版）立刻拒绝不误杀新版。
+  - 已经送出或可能送出（`sending`/`sent`/`cancel_pending`，或 `state.db` 丢过行）：按锁序 `pass.lock -> state.db -> CLI/RPC` 先非阻塞 `try_lock(pass.lock)`。抢不到锁立刻写 `cancel_pending` 答 `Pending` 打破死锁；抢到锁后复核版本、落盘 `cancel_pending`（`synchronous=FULL`），以 15 秒总 `deadline` 短连服务器做轻量 `hello` 并调 `find_and_cancel_on_server`（每次 `op:"cancel"` 生成唯一 `request_id` 避开 7 天缓存毒化）：
+    - 取消成功（或确认没收到过且记 `superseded` 防在途延迟写）：写 `canceling` 放行；
+    - 服务器已经在落（`landing`）或已落（`landed`）：答拒绝（`cancel_refused`），提示要撤回请在服务器上运行 `aigit revert`；
+    - 同一版在服务器上合并进了别的机器的排队项（`SharedInLine`，`formal/README.md` 第 19 条）：答拒绝（`cancel_refused`），提示还有别的机器在排队；
+    - 服务器侧 `pre-land` 拒绝/挂起取消：分别按 `Refused`（答拒绝恢复原态）与 `Pending`（留 `cancel_pending`）独立处置，不误报断网也不打挂同步；
+    - **断网或连不上（含 15 秒总超时、协议/会话出错）**：答“还要等”（内核返回 `cancel_pending`，本机排队记录保持 `waiting`）。联网后下次同步由 `process_cancel_pending` 续做（遇 `landing` 保持 `cancel_pending` 不提前写假 `cancel_late`，本机已 `rejected`/`noop` 仍照常取消服务器条目，遇 `busy` 留待下轮重试）。
+- **本机原位换版本**与同链他插件拒绝：同步时走同一 `find_and_cancel_on_server` 与 `superseded`（未命中且可能仍在途的保留 600 秒宽限期），晚了或合单记 `cancel_late`。
+- **`cancel_late` 警报仍保留**：联网直接取消当场 `cancel_refused`，不再产生 `cancel_late`；但断网 `cancel_pending` 重连后服务器已落/合单、取消途中进程被杀后服务器已落、以及原位换版本旧版已落这三类异步晚取消仍需要 `cancel_late` 通知作者。主干上 `revert` 掉该落地后同步自动清掉，也可手动 `aigit upstream dismiss`。
 
-**为什么：** 不等服务器确认就说“已取消”，作者会误以为没落。断网时选 `cancel_pending` 而不是直接放行或拒绝：放行会骗人说取消了（恢复成旧缺口），直接拒绝则会把本可在重连后立刻取消的请求丢给用户反复重敲；留在 `cancel_pending` 既诚实说明“还没得到服务器确认”，又能在连网后自动完成收尾。
+**为什么：** 不等服务器确认就说“已取消”，作者会误以为没落；非阻塞 `try_lock(pass.lock)` 消除了与 `aigit-work.lock` 的 AB-BA 死锁，统一走 `find_and_cancel_on_server` 与 `canceling` 消除了同步/异步双轨互相踩踏。
 
-**风险：** 联网取消增加一次到服务器的短连往返（上限 15 秒）；断网期间服务器若已经落地，只能在重连同步时认出并报 `cancel_late`。
+**风险：** 联网取消增加一次到服务器的短连往返（全过程总预算上限 15 秒）；在内核 `op:"cancel"` 支持 `expected_request_id` 原子前置校验前，`entry` 查询与 `cancel` 之间仍存在极短的服务器并发换版 TOCTOU 窗口；断网期间服务器若已经落地，只能在重连同步时认出并报 `cancel_late`。
 
-## 5. 结果存在哪
+## 5. 结果存在哪（含 `formal/README.md` 第 18 条）
 
-**定了：** 存在本机数据目录的 `upstream/state.db`，每个本机请求一行：状态、服务器上的号、服务器没落的原因。本机服务查到服务器的结果就写进去：落了先记 `settling`，跟上主干后本机条已落即转 `landed`，若本机主干已追上而本机条仍停在队列里（说明服务器落地后又被撤回或退回），退回主干类 `retry` 自然收尾，其余转 `denied` 给出明确原因并 `retry` 收尾（不卡死也不挡住同版本重提）；`noop` 先跟主干再 `retry` 自然结成 `noop`；`canceled`（或被服务器原位顶替）进 `canceling`，先查本机条目，版本已变不取消、已结束直接收掉，否则调本机 `queue cancel` 结成 `canceled`；`rejected` 写下原因并 `aigit queue retry`。落地前程序被问时不连网，照这一行答：服务器没落，就不放行、照抄原因；还没结果，答还要等。
+**定了：** 存在本机数据目录的 `upstream/state.db`，每个本机请求一行：状态、服务器上的号、服务器没落的原因。本机服务查到服务器的结果就写进去：落了先记 `settling`，跟上主干后本机条已落即转 `landed`，若本机主干已追上而本机条仍停在队列里，先核对拉回的服务器主干 `UPSTREAM_MAIN` 上该版是否仍落着（`formal/README.md` 第 18 条）——仍落着就留在 `settling`（并在 `aigit upstream status` 标明受阻原因与 `aigit upstream reset` 解法），已不在才判撤回/退回（退回主干类 `retry` 自然收尾，其余转 `denied` 给出明确原因并 `retry` 收尾）；`noop` 先跟主干再 `retry` 自然结成 `noop`；`canceled`（或被服务器原位顶替）进 `canceling`，由唯一入口 `finish_canceling` 核对本机版本未变且未结束再调本机 `queue cancel` 结成 `canceled`；`rejected` 写下原因并 `aigit queue retry`。落地前程序被问时不连网，照这一行答。
 
 **为什么：** 内核答还要等的请求过一阵会自己重问（`aigit.reaskAfter`，默认 10 分钟），同时 `state.db` 丢失重建后首次同步也会直接查本机活跃队列把 `waiting` 项按 `sending` 补回来。重问时本机服务可能没在跑，所以结果不能只在它的内存里。这一行丢了（断电或删库）也不要紧：回到 `sent` 再按号问一次服务器；回到 `sending` 或 `new` 按第 2 条凭内核 `queue.request_id` 精确认下，不再排一次。
 
@@ -70,9 +74,9 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 内核硬开关为主，加上服务器拒收兜底：
 
-- 本机内核开关：`aigit upstream install` 先给本仓库设上 `aigit.landHere false`（`../../core/main-branch.md`），再登记 `aigit.preLand`、`aigit.onEvent`、`aigit.status`；`uninstall` 先撤登记并停服务，最后再拿掉 `aigit.landHere`（即使中途被杀也不会提前放开本机落地）。设上之后，即便本机所有 hook 都放行、或 `aigit-upstream` 没排在 `aigit.preLand` 最后，内核也绝不自己推进主干，只靠同步时 `advance` 带 `landings: true` 跟上服务器主干并认出落地。2026-12-08 之前装过的旧客户端下次同步时自动补设 `aigit.landHere false`（过渡兼容集中在 `install.rs::ensure_land_here_compat`，用户显式写了 `true` 不覆盖，2027-03-01 后可删）。
+- 本机内核开关：`aigit upstream install` 校验已配 `aigit-upstream.remote`，先给本仓库设 `aigit.landHere false`（`--replace-all` 并复核生效配置，防 `--worktree` 覆盖假成功）与 `aigit-upstream.role = client`，再登记 `aigit.preLand`、`aigit.onEvent`、`aigit.status`；`uninstall` 先停服务、撤登记、清 `role`，最后再拿掉 `aigit.landHere`。`install --server` 设 `role = server` 并拒绝 `remote`/`landHere false`/客户端钩子；`Server::open`/`hello` 校验服务器 `lands == true`。2026-12-08 之前装过的旧客户端下次同步时仅在生效配置未写 `aigit.landHere` 时自动补设 `false`（过渡兼容集中在 `install.rs::ensure_land_here_compat`，2027-03-01 后可删）。
 - `aigit.preLand` 仍保留登记：内核在 `aigit.landHere false` 下把 `allow` 转成匿名等待（不带 `ask_cancel`），所以仍需 `aigit-upstream` 回答 `pending` + `ask_cancel: true` 来接管取消确认（第 4 条）、记下撤回发起人 `who`、拉起常驻服务，并把服务器拒绝原因原样转给本机队列；不再要求它必须排在 `aigit.preLand` 最后。
-- `not_installed` 警报简化为核对两项：配了上游却没设 `aigit.landHere false`，或没登记在 `aigit.preLand`（每次同步开始断网也查，不拒绝同步）。
+- `not_installed` 警报仅在客户端角色检查，核对全部必需项：`aigit.landHere false`、`aigit.preLand`、`aigit.onEvent`、`aigit.status`（断网也查，不拒绝同步）；配置矛盾时在 `status` 报 `role_conflict`/`lands_here_disabled`。
 - 服务器兜底：若有人手工把 `aigit.landHere` 改回 `true` 让本机自己落了地，该提交随本机主干送上去时，服务器 `main_in` 仍以 `landing_outside` 拒收（第 8 条）。
 
 **为什么：** 过去只能靠把 `aigit-upstream` 放在 `aigit.preLand` 最后来拦落地，换顺序或漏装就会悄悄落到本地主干；接上内核 `aigit.landHere false` 后，本机不推进主干成了内核硬保证。
