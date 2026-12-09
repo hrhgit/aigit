@@ -307,15 +307,11 @@ fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() 
     assert!(scene.stop("a", "sa", None, false).is_null());
 }
 
-#[test]
-fn queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
-    let scene = Scene::new("queue-alarm-note", &["a"]);
-    scene.config("aigit-agent.turnEndWait", "1");
-    scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'"#);
-
-    let wakes = WakeCounter::start();
+fn setup_idle_dsh_with_waiting_entry(
+    scene: &Scene,
+    wake_obj: &Value,
+) -> (String, String, i64, Value, Value) {
     let dir_a = scene.dir("a");
-    let wake_obj = json!({"port": wakes.port, "token": "tok-qa"});
     let dsh_start = json!({
         "hook": "session-start",
         "dsh_event": "agent/created",
@@ -382,6 +378,19 @@ fn queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
             .success()
     );
     assert!(scene.agent_status("a")["idle"].is_u64());
+    (change_a, version_a, entry_id, dsh_edit, dsh_stop)
+}
+
+#[test]
+fn queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
+    let scene = Scene::new("queue-alarm-note", &["a"]);
+    scene.config("aigit-agent.turnEndWait", "1");
+    scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'"#);
+
+    let wakes = WakeCounter::start();
+    let wake_obj = json!({"port": wakes.port, "token": "tok-qa"});
+    let (change_a, version_a, entry_id, dsh_edit, dsh_stop) =
+        setup_idle_dsh_with_waiting_entry(&scene, &wake_obj);
 
     feed_events(
         &scene,

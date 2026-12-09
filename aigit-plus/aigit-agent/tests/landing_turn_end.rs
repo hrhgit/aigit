@@ -1,6 +1,6 @@
 //! Turn-end landing boundaries, BeforeTool->AfterTool check verification,
 //! single `may_land` gate, and unified late-after-end handling
-//! (docs/plus/agent/README.md, "什么时候落地").
+//! (docs/plus/agent/landing.md, "落地边界").
 
 mod common;
 

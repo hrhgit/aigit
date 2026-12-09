@@ -1,6 +1,6 @@
 //! `aigit-agent status` speed: stays well within `aigit.pluginStatusTimeout`
 //! (default 2s) and does not scale linearly with the number of work directories
-//! (`docs/plus/agent/README.md`).
+//! (`docs/plus/agent/state.md`).
 
 mod common;
 

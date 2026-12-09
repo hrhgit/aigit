@@ -1,5 +1,5 @@
-//! Main caught up into a work directory (docs/plus/agent/README.md, "主干会
-//! 并进正在干活的目录"): a note hung on the files whose content in the
+//! Main caught up into a work directory (docs/plus/agent/delivery.md,
+//! `caught-up`): a note hung on the files whose content in the
 //! directory changed, not on its own work coming back from main; said when
 //! the agent changes one of them or reads it again, once.
 

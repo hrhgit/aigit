@@ -1,5 +1,5 @@
 //! Main put back with git while a directory had taken in what was dropped
-//! (docs/plus/agent/README.md, "主干被 git 退回"): the session there is
+//! (docs/plus/agent/landing.md, "主干退回"): the session there is
 //! left a note on the dropped files, not given a todo.
 
 mod common;

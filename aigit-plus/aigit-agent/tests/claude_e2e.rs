@@ -113,7 +113,11 @@ fn end_to_end_cli_logs_event_and_renders_reply() {
     );
     assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
 
-    let logged: Vec<HookEvent> = fs::read_to_string(&log_path)
+    assert_logged_claude_events(&log_path);
+}
+
+fn assert_logged_claude_events(log_path: &Path) {
+    let logged: Vec<HookEvent> = fs::read_to_string(log_path)
         .unwrap()
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())

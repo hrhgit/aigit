@@ -1,5 +1,5 @@
-//! Which work directory a hook call is about (docs/plus/agent/README.md,
-//! "接进宿主"): the one holding the files the call names, else the session's.
+//! Which work directory a hook call is about (docs/plus/agent/subagents.md,
+//! `where_dir::resolve`): the one holding the files the call names, else the session's.
 
 mod common;
 

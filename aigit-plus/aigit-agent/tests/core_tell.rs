@@ -1,5 +1,5 @@
 //! `aigit -C <dir> agent tell` and `aigit agent status`
-//! (docs/plus/agent/README.md, "给别的插件用的命令").
+//! (docs/plus/agent/hooks.md, `aigit agent tell`).
 
 mod common;
 

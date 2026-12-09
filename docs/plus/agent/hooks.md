@@ -1,0 +1,73 @@
+# 接进宿主、hook 时刻、`tell` 与读记录
+
+## 接进宿主
+
+- **用各家自己的插件系统。** 一个核心程序配四家薄插件包（Claude Code、Codex、
+  `agy`、dsh），四家包名与 `displayName` 都是 `aigit-agent`，市场名都是 `aigit`。
+  仓库侧用 `aigit agent install` 登记 `aigit.onEvent` 和 `aigit.status`。
+- **命令行、TUI、桌面端共用同一套引擎。** 不靠外部常驻服务或替换启动方式。
+  四家支持矩阵统一见 [hosts/README.md](hosts/README.md)。
+- **只经命令和 JSON 与 aigit 来往。** 统一走 `aigit-plugin-kit::center`
+  （`publish`、`hold`、`queue wait`、`status`、`dirs`、`request` / `latest`）。
+- **跨目录写与会话所有权分开。** 只有显式写路径走跨目录路由，一次扫描全部写路径，
+  区分 `Local`、`Visitor`、`OutsideMainWrite`，详见 [subagents.md](subagents.md)。
+
+## hook 在几个时刻做什么
+
+| 时刻 | 做什么 |
+|---|---|
+| `SessionStart` | 用普通 git 说法提醒一次（每会话一次）：做完能跑的一步就 `git commit`，提交会自动进主干；顺手清理已删目录状态 |
+| `BeforeTool` | 按宿主唯一的 `ToolHoldSpec` 表对后台与前台 shell/多文件工具占 `hold`；其余普通工具经轻量 serde 窥探直接短路返回，不回话 |
+| `AfterTool` | 知道改了哪些文件就 `publish --path`，命令类整目录 `publish`，只读不记；看是否到提交落地边界；送出该说的话 |
+| `BeforeModel` | 清理未确认的试探占位并同步 HEAD；宿主工具后带不回话时（`agy`）在此送出 `inbox.notes` 里的话；是否能回话由 `can_reply` 决定 |
+| `TurnEnd` | 落地边界之一（见 [landing.md](landing.md)）；先放掉这一轮的占位，再落地并交出未说完的待办或冲突 |
+| 子 agent 结束 | 只看 `session.agents` 判角色：共目录（`Helper`）只放自身占位并移交代办、不落地；独立工作目录（`Lead`）走完整回合结束表 |
+
+`BeforeTool` 的宿主过滤清单（`agy` 的 `hooks.json` 与 `dsh` 的 `FOREGROUND_HOLD_TOOLS`）
+由 `aigit-agent hosts --emit-matchers` 与核心表保持一致。
+
+## 每次工具调用的开销
+
+下表为 WSL2 release 实测中位数（脚本见 `aigit-plus/aigit-agent/bench/hookbench.py`）：
+
+| hook | 仓库 10 个文件 | 2000 个文件 | 另挂着 200 条话 |
+|---|---|---|---|
+| `BeforeTool`（普通工具短路） | 1–2 ms | 1–2 ms | 1–2 ms |
+| `AfterTool`（写文件之后） | 10–23 ms | 18–53 ms | 18–49 ms |
+| `AfterTool`（只读工具之后） | 1–6 ms | 2–6 ms | 2–7 ms |
+
+## 给别的插件用的命令：`aigit agent tell`
+
+别的插件（`aigit-test`、`aigit-bigfile`、`aigit-crosscheck`）统一经 `aigit agent tell`
+向目录交话，不各自接宿主：
+
+```sh
+aigit -C <工作目录> agent tell --key <键> [--todo] [--path <文件>]... \
+  [--paths-from <文件>] [--version <版本提交>] [--main <主干提交>] --text <话>
+aigit -C <工作目录> agent tell --key <键> [--version <版本提交>] [--main <主干提交>]
+aigit -C <工作目录> agent tell --key <键> --checking
+aigit -C <工作目录> agent tell --key <键> --clear
+```
+
+- 默认为附注，`--todo` 为要办的事。`--path` 支持文件或目录前缀（不认通配）；
+  多路径可用 `--paths-from`（`-` 读标准输入）。
+- 附注必须挂文件，否则报 `no_paths`；待办可不挂文件，在回合结束交。
+- 输出 JSON：`ok`、`dir`、`key`、`todo`、`paths`、`waiting`（是否仍未 `finished()`）、
+  `cleared`、`version`、`main`、`confirmed`、`checking`。
+- 同目录同键原地替换；已说完的同一句话重说返回 `waiting: false`；
+  `--clear` 连完成记录一并拿掉。插件名由说话方写进 `--text`。
+- 前提规则（`--version`、`--main`、`--checking`）见 [premise.md](premise.md)。
+
+## 读过什么（`looklog` 与 `wrote`）
+
+留给派活用的只读记录，不拿来送话。
+
+- **局部读与搜索（`Tool::looks`）**：成功后把相对路径追加进 `looklog`
+  （`<data>/agent/reads/<hash>.log`，首行 `#session <gen> <id>`）。
+- **换会话从头记**：会话 id 或会话代数（`session_gen`）变了都重置；
+  没有会话的独立子 agent 按它自己的 agent 身份记，换身份同样从头记。
+- **重写去重**：文件体积翻倍且满 64 KiB 才重写去重，保持每步均摊常量开销。
+- **`status` 输出**：`aigit agent status` 每目录输出 `read`（来自 `looklog`）与 `wrote`
+  （按不可变 `(基线, 版本)` 缓存在 `agent/wrote-cache.json`，上限 256 条 / 1 MiB）。
+- **整文件读（`Tool::reads`）**：另走侧车 `seen` 记录，用于静默清除 `caught-up` 附注，
+  与 `looklog` 分开。

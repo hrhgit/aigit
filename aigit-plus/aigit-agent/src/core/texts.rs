@@ -147,7 +147,7 @@ fn how_long(secs: i64) -> String {
 
 /// A landing request for this directory has waited past `aigit.queueAlarm`:
 /// non-blocking note phrased without kernel jargon or aigit CLI commands
-/// (M-20, `docs/plus/agent/README.md`). External hook text goes in `quoted`.
+/// (`docs/plus/agent/delivery.md`). External hook text goes in `quoted`.
 pub fn queue_alarm(
     entry: i64,
     waited: i64,

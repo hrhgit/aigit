@@ -1,4 +1,4 @@
-//! Where words are said (docs/plus/agent/README.md, "送话"): in the result
+//! Where notes are said (docs/plus/agent/delivery.md): in the result
 //! of the call that changes one of their files; a step late when hung on
 //! files the call just before changed; untouched todos at the end of the
 //! turn, untouched notes never.

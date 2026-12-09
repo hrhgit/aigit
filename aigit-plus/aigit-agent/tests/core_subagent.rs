@@ -1,5 +1,5 @@
-//! Subagents are agents of their own (docs/plus/agent/README.md, "送话"):
-//! a word belongs to the agent that changed its files; that agent or one
+//! Subagents are agents of their own (docs/plus/agent/subagents.md):
+//! a note belongs to the agent that changed its files; that agent or one
 //! above it hears it. A subagent that ends with todos unsaid is kept going
 //! once if the host can, else its todos go to its superior; its notes are
 //! dropped.

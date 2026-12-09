@@ -1,5 +1,5 @@
-//! The end of a turn waits for its landing (docs/plus/agent/README.md,
-//! "回合结束时等结果"); landings in the middle of a turn do not wait, and
+//! The end of a turn waits for its landing (docs/plus/agent/landing.md,
+//! "回合结束等待"); landings in the middle of a turn do not wait, and
 //! a failure is a todo hung on the files of that landing.
 
 mod common;

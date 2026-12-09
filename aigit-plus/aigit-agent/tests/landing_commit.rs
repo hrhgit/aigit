@@ -1,6 +1,6 @@
 //! Clean agent commit landing boundary, `Aigit-Catch-Up` trailer detection,
 //! legacy catch-up title fallback, and external/human commit non-misattribution
-//! (docs/plus/agent/README.md, "什么时候落地").
+//! (docs/plus/agent/landing.md, "落地边界").
 
 mod common;
 

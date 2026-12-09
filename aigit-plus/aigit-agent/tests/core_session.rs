@@ -1,5 +1,5 @@
-//! The end of a session (docs/plus/agent/README.md, "送话" and "一直不解决
-//! 就报警"): notes are dropped, nobody would read them; todos wait for
+//! The end of a session (docs/plus/agent/delivery.md): notes are dropped,
+//! nobody would read them; todos wait for
 //! the next session, with an alarm meanwhile, and are handed over at the end
 //! of a turn there, not at its start.
 

@@ -308,7 +308,7 @@ fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
 }
 
 #[test]
-fn parse_mail_state_checks_confirm_result_and_mailbox_identity() {
+fn parse_mail_state_and_confirm_only_result() {
     assert_eq!(
         parse_mail_state(&json!({"ok": true, "state": "done"})),
         Some(MailState::Done)
@@ -366,7 +366,10 @@ fn parse_mail_state_checks_confirm_result_and_mailbox_identity() {
         })),
         Some(MailState::Done)
     );
+}
 
+#[test]
+fn parse_mail_state_checks_mailbox_identity() {
     // Mismatched mail_box / change / dir rejects rebuilt-mailbox ID collision.
     let expect = MailExpect {
         mail_box: Some("box-old"),

@@ -1,5 +1,5 @@
-//! Main caught up into a work directory (docs/plus/agent/README.md, "主干会
-//! 并进正在干活的目录"): only what is not the agent's own is told, with
+//! Main caught up into a work directory (docs/plus/agent/delivery.md,
+//! `caught-up`): only what is not the agent's own is told, with
 //! where in the file main changed it; not when the agent's own command
 //! changes files; also when the agent reads the file again.
 

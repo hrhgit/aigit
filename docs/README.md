@@ -44,13 +44,16 @@
 | 篇 | 讲什么 |
 |---|---|
 | `README.md` | 一圈怎么转、警报、不做的、先后 |
-| `agent/README.md` | `aigit-agent`：接各家 agent，总览、落地边界、命令与各篇索引 |
-| `agent/state.md` | 状态文件、侧车、单条读路径、损坏与清理、锁、配置和 `status` |
-| `agent/subagents.md` | 子 agent 唯一登记表 `session.agents`、遗忘淘汰和单遍跨目录定位 |
-| `agent/delivery.md` | 统一送话队列、`Word::finished()`、主干并入、动态警报和宿主回话表 |
+| `agent/README.md` | `aigit-agent`：接各家 agent，总览、名词对照与各篇地图 |
+| `agent/hooks.md` | 接进宿主、hook 时刻表、热路径开销、`aigit agent tell` 与读记录 |
+| `agent/landing.md` | 落地边界、验证过的版本、按内核现状算落地结果、冲突与主干并入 |
+| `agent/holds.md` | 目录占位（`hold`）与回合结束统一决策表 |
+| `agent/state.md` | 状态文件、侧车、单条读路径、损坏重建、锁、配置和 `status` |
+| `agent/subagents.md` | 子 agent 唯一登记表 `session.agents`、遗忘淘汰与单遍目录定位 |
+| `agent/delivery.md` | 统一送话队列、`Note::finished()`、主干并入与动态警报 |
 | `agent/premise.md` | 话看的是哪一版：`--version`、`--main` 和 `--checking`，前提变了先等说话的插件确认 |
 | `agent/wake.md` | 叫醒闲着的会话：规则、口令与局限 |
-| `agent/hosts/` | 四家的调研；`README.md` 是四家能力对照表和还剩下的事 |
+| `agent/hosts/` | 四家宿主唯一对照表（`README.md`）与各家适配细节 |
 | `test.md` | `aigit-test`：落地之后测试 |
 | `bigfile.md` | `aigit-bigfile`：大文件和热点文件，给规范、提醒、列热点、出拆分任务 |
 | `crosscheck.md` | `aigit-crosscheck`：提前发现不碰同一个文件的冲突 |

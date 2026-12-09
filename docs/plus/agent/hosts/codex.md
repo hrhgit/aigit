@@ -1,140 +1,88 @@
-# aigit-agent · Codex 适配记录
+# Codex 适配记录
 
-## 子 agent
+本文记录 `aigit-agent` 对 Codex（实测基线 `codex-cli 0.173.0`，插件包名 `aigit-agent`，
+市场名 `aigit`）的协议细节。四家统一对照（回话能力、前端支持、安装与子 agent 汇总）
+见 [README.md](README.md)。
 
-1. **实测 0.173.0**：子线程调 `Bash` 的 `PreToolUse/PostToolUse` 都有同一 `agent_id`；主线程没有。这个 id 在阻止结束后继续使用。
-2. **实测、源码**：嵌套三级的 `session_id` 都是根 id。工具 hook 的 `transcript_path` 指向当前线程；`SubagentStop` 要用 `agent_transcript_path`，不是上级的 `transcript_path`。子 transcript 首行 `session_meta.payload.source.subagent.thread_spawn.parent_thread_id` 是直接上级。`--ephemeral` 可以没有文件。源码：标签 `rust-v0.173.0` 的 `core/src/hook_runtime.rs`、`session/session.rs`。
-3. **实测**：`SubagentStop` 回 `{"decision":"block","reason":"写 continued.txt"}`，同一个子线程再执行 `Bash`、再停止。`SubagentStart` 不需登记。
-4. **实测**：只在子 `PostToolUse` 返回带文件名的 `additionalContext`，该子线程创建了 `context.txt`。
-5. **源码**：标准 `Stop` 不给活动计数，`settled` 未知。`agent/control_tests.rs` 的 `spawn_child_completion_notifies_parent_history` 确认完成通知送往上级。**没查清**：未等待时主 `Stop` 和通知的具体顺序、所有前端是否会另开一轮。
-6. **实测**：普通派发和嵌套派发的工具 `cwd` 都是临时仓库。**没查清**：隔离 worktree 模式是否可用。
+## 子 agent 实测事实
 
-基线版本：本机实测 `codex-cli 0.173.0`（结合 OpenAI Codex 官方文档、`openai/codex` 公开仓库与旧版 `aigit-client` 适配代码）。
+1. **身份识别**：子线程的工具 hook 与 `SubagentStop` 带同一 `agent_id`，主线程无此字段。
+2. **多级血缘**：多级嵌套共用根 `session_id`。直接上级读子线程 transcript 首行
+   `session_meta.payload.source.subagent.thread_spawn.parent_thread_id`（`SubagentStop`
+   需读 `agent_transcript_path`；`--ephemeral` 可能无文件）。
+3. **续行与上下文**：`SubagentStop` 回 `{"decision":"block","reason":...}` 可让子线程
+   继续执行；子 `PostToolUse` 的 `additionalContext` 进入该子线程自身上下文。
 
----
+## 1. 插件包、信任机制与原生 hook
 
-## 这家的 hook
+- **插件布局**：`.codex-plugin/plugin.json`（清单）、`.agents/plugins/marketplace.json`
+  （本地市场 `aigit`）、`hooks/hooks.json`（登记 8 个事件：`SessionStart`、`UserPromptSubmit`、
+  `PreToolUse`、`PostToolUse`、`SubagentStop`、`Stop`、`Interrupt`、`SessionEnd`）。
+- **必须审阅信任**：本地插件 hook 初始为 `trustStatus: "untrusted"`，未信任会被静默跳过。
+  交互模式在 TUI 运行 `/hooks`（或桌面端 Settings -> Hooks）信任，状态写入
+  `$CODEX_HOME/config.toml` 的 `[hooks.state."aigit-agent@aigit:..."]`；非交互 `codex exec`
+  可传 `--dangerously-bypass-hook-trust`。
+- **未登记事件**：`PreModelRequest`（仅观测，不登记以免白起子进程）、`PostModelRequest`、
+  `PermissionRequest`、`PreCompact`/`PostCompact`、`SubagentStart` 及未知事件返回 `Ok(None)`。
+- **渲染格式**：
+  - `SessionStart` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` 回 `Reply::Context`
+    输出 `{"hookSpecificOutput":{"hookEventName":...,"additionalContext":...}}`（核心在
+    `BeforeTool` 恒回 `Nothing`）。
+  - `Stop` / `SubagentStop`（超时 630 秒）回 `Reply::Continue` 输出平铺
+    `{"decision":"block","reason":...}`（`Stop` 拒绝 `hookSpecificOutput`）；
+    `Interrupt` 与 `SessionEnd` 不可续行。
 
-### 全部事件清单
+## 2. 字段解析规则
 
-通过本机 `codex app-server generate-json-schema --experimental` 导出的 `HooksListResponse.json` 确认，`codex-cli 0.173.0` 共定义了 **14 个** hook 生命周期事件：
+- **前台与后台占位工具（`ToolHoldSpec`）**：
+  - 后台启动：`tool_input.run_in_background == true` 或 `tool_input.background == true`；
+  - 前台占位：`Bash`、`bash`、`shell`、`shell_command`、`exec_command`、`local_shell`、
+    `apply_patch`、`MultiEdit`；
+  - 其余普通工具在 `BeforeTool` 经轻量 serde 窥探短路返回。
+- **`writes`**：
+  - `apply_patch`：从 `tool_input.input`/`patch`/`command` 或纯字符串解析 `Add`/`Update`/
+    `Delete`/`Move to`（移动两端都收）；解析不出路径返回 `None`。
+  - `Edit`、`Write`、`MultiEdit`、`NotebookEdit`：取 `file_path`/`notebook_path`/`path`
+    （`MultiEdit` 另扫 `edits`）；缺失返回 `None`。
+  - Shell 类工具与未知/MCP 工具返回 `None`；已知只读工具（`read_file`、`list_dir`、
+    `grep_files`、`find_files`、`view_image`、`web_search`、`update_plan`、
+    `request_user_input` 及 Claude 兼容只读名）返回 `Some(vec![])`。
+- **`reads` 与 `looks`**：`read_file`/`Read` 无范围/缩进切片参数时记入 `reads`
+  （`ok == Some(true)` 才静默清 `caught-up`），其余只记入 `looks`；`list_dir`/`grep_files`/
+  `find_files`/`Grep`/`Glob`/`LS` 带路径时记入 `looks`。
+- **`command`、`background` 与 `ok`**：
+  - Shell 类工具支持字符串/argv 数组 `command` 与 `exec_command` 的 `cmd`。
+  - `PostToolUse` 已标后台（含 `process_id` 且无 `exit_code`、非空 `backgroundTaskId` 等）
+    时 `ok = None`；否则优先看 `interrupted` 与 `exit_code`，其次顶层 `success`/`is_error`
+    和结构化 `status`；纯字符串 `tool_response` 无顶层状态时填 `None`（不猜退出码）。
+- **`TurnEnd` 与 `TurnDisposition`**：
+  - `Interrupt`、错误或打断字段 → `Failed`；
+  - `fully_idle: false` / `fullyIdle: false`、后台标志为真、非空 `background_tasks` 或
+    正数活动计数 → `WaitingBackground`；
+  - 载荷提供明确空闲证据（空 `background_tasks`、`fully_idle: true`、
+    `has_background_tasks: false`）且无相反证据 → `Complete`；
+  - 标准 Codex `Stop` schema 无后台清单，归为 `Unverified`；`SubagentStop` 同样按上述
+    规则解析（无明确空闲清单时归 `Unverified`，不再错误固定为 `Unknown`）。
+  - `continued` 取 `stop_hook_active`（默认 `false`）。
 
-| 事件名（`hooks.json` / stdin `hook_event_name`） | 触发时机 | 输入要点 | 能回什么 | 来源 |
-|---|---|---|---|---|
-| `SessionStart` | 会话启动、恢复或压缩后重新开始（`source`: `startup` / `resume` / `clear` / `compact`） | `session_id`、`transcript_path`、`cwd`、`hook_event_name`、`model`、`source` | `hookSpecificOutput.additionalContext`（exit 0） | 公开文档 + `0.173.0` schema |
-| `UserPromptSubmit` | 用户提交提示词、模型处理前 | 公共字段 + `turn_id`、`prompt` | `hookSpecificOutput.additionalContext`（exit 0）；也可阻止提交 | 公开文档 + 旧版 `spec.rs` |
-| `PreToolUse` | 执行本地工具前（`Bash`、`apply_patch`、MCP 工具 `mcp__<server>__<tool>` 等） | 公共字段 + `turn_id`、`tool_name`、`tool_use_id`、`tool_input` | `hookSpecificOutput.permissionDecision`（`allow` / `deny` / `ask` / `defer`）、`permissionDecisionReason`、`updatedInput`（需配 `allow`）、`additionalContext`（exit 0）；或 exit 2 + stderr | 公开文档 + `0.173.0` `hooks/list` + 旧版 `spec.rs` |
-| `PostToolUse` | 本地工具执行完成后 | 同 `PreToolUse` + `tool_response`（部分 schema/版本还带顶层 `success` / `is_error` / `duration_ms`） | `hookSpecificOutput.additionalContext`（exit 0）；支持 `decision: "block"` / `reason` 附带反馈（不能撤回已执行的副作用，也不能替换原始 `tool_response`） | 公开文档 + 旧版 `spec.rs` |
-| `Stop` | 主回合正常结束时 | 公共字段 + `turn_id`、`permission_mode`、`stop_hook_active`、`last_assistant_message` | 平铺 JSON `{"decision":"block","reason":"..."}`（exit 0）要求接着做一轮；**不能**返回 `hookSpecificOutput`（会被严格 schema 拒绝） | 公开文档 + 旧版 `spec.rs` |
-| `PreModelRequest` | 每次模型请求尝试（含重试）前 | 公共字段 + `turn_id`、`model` | **仅观测**（不能拦，也不能注入 `additionalContext`） | `0.173.0` schema + 公开文档 |
-| `PostModelRequest` | 每次模型请求尝试完成后 | 公共字段 + 状态、错误、token 用量 | 仅观测 | `0.173.0` schema + 公开文档 |
-| `PermissionRequest` | 即将向用户弹窗请求审批时 | 权限请求详情 | 程序化 `allow` / `deny` | `0.173.0` schema + 公开文档 |
-| `PreCompact` / `PostCompact` | 上下文压缩前后 | 公共字段 | 用于快照/恢复上下文状态（是否支持统一 `additionalContext` 未在 `0.173.0` 真机验证） | `0.173.0` schema + 公开文档 |
-| `SubagentStart` / `SubagentStop` | 子 agent 启动/结束 | 子 agent 上下文 | 观测/控制子 agent 生命周期 | `0.173.0` schema + 公开文档 |
-| `Interrupt` | 用户手动打断当前回合（如 Esc）；不触发于子 agent | 公共字段 | 清理/日志（超时上限约 1–3 秒，不能续行） | `0.173.0` schema + 公开文档 |
-| `SessionEnd` | 主会话关闭/归档/超时退出；不触发于子 agent | 公共字段 | 本轮只观测并记事件 | `0.173.0` schema + 公开文档 |
+## 3. 叫醒（`wake`）
 
-### 配置位置、默认开关与信任机制
+已在 `codex-cli 0.173.0` 实测接入（见 [../wake.md](../wake.md)）：
 
-- **默认开关**（本机 `codex features list` 实测确认）：
-  - `hooks`：`stable`，默认 **`true`**（可在 `config.toml` 用 `[features] hooks = false` 关闭）。
-  - `plugins`：`stable`，默认 **`true`**。
-- **配置来源**（本机 `0.173.0` `HooksListResponse.json` `HookSource` 枚举确认）：系统级（`/etc/codex/hooks.json`）、用户级（`$CODEX_HOME/hooks.json`，默认 `~/.codex/hooks.json`）、受信任项目级（`.codex/hooks.json`）、MDM / 托管配置、以及**插件包（`source: "plugin"`，路径在插件内 `hooks/hooks.json`）**。
-- **插件 hook 也要信任**（本机 `codex-cli 0.173.0` 离线实测确认）：
-  - 用 `codex plugin marketplace add` + `codex plugin add` 安装后，经 `codex app-server` 的 `hooks/list` 查询，插件 hook 的元信息为 `source: "plugin"`、`isManaged: false`、**`trustStatus: "untrusted"`**。
-  - Codex 对非托管 hook 采用基于内容哈希的信任机制：未信任的 hook 会被静默跳过。
-  - **怎么信任**：
-    1. 交互式 TUI 运行 `/hooks`（或桌面端 Settings -> Hooks）逐项审阅信任。
-    2. 信任后 Codex 会把状态持久化到 `$CODEX_HOME/config.toml` 的 `[hooks.state."<key>"]`（`enabled = true`、`trusted_hash = "<sha256:...>"`）。本机离线实测证实：`<key>` 形如 `aigit-agent@aigit:hooks/hooks.json:pre_tool_use:0:0`，`hooks/list` 返回的 `currentHash` 由两段 `sha256:.../sha256:...` 组成，其中**第一段**写入 `trusted_hash` 后，`trustStatus` 即变为 `trusted`；插件升级改动 hook 定义后会变成 `modified`，需重新信任。
-    3. 非交互 `codex exec` 还支持 `--dangerously-bypass-hook-trust` 临时跳过持久化信任检查（旧版 `adapters/codex_trust.rs` 也是靠写项目 `trust_level = "trusted"` 加该参数启动）。
-- **插件格式**（本机 `codex-cli 0.173.0` 离线实测确认）：
-  - 清单放在 `.codex-plugin/plugin.json`（含 `name`、`version`、`description`、`hooks`、`interface`），本地市场索引放在 `.agents/plugins/marketplace.json`（`source: {"source": "local", "path": "./"}`）。
-  - 实测发现若只放根目录 `plugin.json` 而不放 `.codex-plugin/plugin.json`，`codex-cli 0.173.0` 虽能自动发现 `hooks/hooks.json`，但版本会退回 `"local"` 而非清单里的 `"0.1.0"`；因此插件包采用 `.codex-plugin/plugin.json`。
-  - `hooks/hooks.json` 顶层用 `{"hooks": { "<EventName>": [ { "hooks": [ { "type": "command", "command": "..." } ] } ] }}`，省略 `matcher` 表示匹配全部工具/来源，本机 `hooks/list` 验证 0 warning / 0 error。
-- **退出码与失败策略**（公开文档）：
-  - 退出码 `0`：正常解析 stdout JSON（无输出即安静放行）。
-  - 退出码 `2`：把 stderr 当成阻止/反馈原因（本适配器统一用退出码 `0` + 结构化 JSON，便于所有时刻一致处理）。
-  - 其他退出码或超时：Codex 默认 fail-open（不阻塞 agent），但会在界面报错；`aigit-agent` 主程序出错时本身就安静退出 0。
+- `wake_address` 从 `transcript_path` 反推 `$CODEX_HOME`；`--ephemeral` 拿不到持久化目录时
+  明确返回叫不醒，不退回全局环境。
+- 排队前用共享锁探测 `$CODEX_HOME/thread-writer-locks/<session_id>.lock`：仅 `WouldBlock`
+  （活着的 TUI 持锁）才发 `codex queue --thread <id> --message <text>`；若有可连的
+  `app-server-control.sock`，额外加 `--remote unix://`。
+- 命令设 10 秒超时，通过 `aigit_plugin_kit::platform::run_with_timeout` 让子进程自成进程组
+  （Unix 进程组 / Windows Job Object），超时时**整棵进程树一起杀掉**。
+- 标准 `Stop` 为 `Unverified`，核心记为**未确认的闲着**（`IdleState::Idle { since, confirmed: false }`）；
+  因 Codex 标明 `wake_checks_idle`（`codex queue` 不打断进行中的回合），此时照常叫醒，
+  仅不以 `Stop` 无条件落地（需要 `checked_version` 通过或显式 `git commit`）。
 
----
+## 4. 已知局限
 
-## 对上约定
-
-### `Moment` 映射与 `Reply` 能力矩阵
-
-| `Moment` | Codex hook | `Nothing` | `Context` | `Continue` | 登记进插件包 |
-|---|---|---|---|---|---|
-| `SessionStart` | `SessionStart` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `SessionEnd` | `SessionEnd` | 支持（静默） | 不支持 | 不支持 | 是 |
-| `TurnStart` | `UserPromptSubmit` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `BeforeModel` | `PreModelRequest` | 支持（静默） | 不支持（Codex 仅观测） | 不支持 | **否**（避免每次模型请求白起子进程） |
-| `BeforeTool` | `PreToolUse` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`；核心恒回 `Nothing`） | 不支持 | 是（后台与前台 `Bash`/`bash`/`shell`/`shell_command`/`exec_command`/`local_shell`/`apply_patch`/`MultiEdit` 占 `hold`，其余经轻量 serde 窥探短路） |
-| `AfterTool` | `PostToolUse` | 支持（静默） | 支持（`hookSpecificOutput.additionalContext`） | 不支持 | 是 |
-| `TurnEnd` | `Stop` / `SubagentStop` / `Interrupt` | 支持（静默） | 不支持（`Stop` 严格拒绝 `hookSpecificOutput`） | `Stop` 与 `SubagentStop` 支持（平铺 `{"decision":"block","reason":...}`，超时统一 630 秒）；`Interrupt` 不支持 | 是 |
-
-- `SubagentStop` 记录为子 agent 结束。未使用的 `SubagentStart`、`PostModelRequest`、`PermissionRequest`、`PreCompact`、`PostCompact` 及未知事件返回 `Ok(None)`。`Interrupt` 作为 `TurnEnd` 记录，但不允许续行。
-- 无法带回的 `(Moment, Reply)` 组合、`Reply::Nothing`，以及空文本/空原因，一律返回 `Output::quiet()`（stdout/stderr 为空，退出码 0）。
-
-### 关键字段判断规则
-
-- **`session` / `cwd`**：分别取 `session_id` 和 `cwd`（允许缺失或 null -> `None`；非字符串则报错；空串视作 `None`）。
-- **`tool.writes`**：
-  - `apply_patch`：依次从 `tool_input.input`、`tool_input.patch`、`tool_input.command`（兼容旧版 `adapters/hosts/codex.rs` 与不同版本 schema）或纯字符串 `tool_input` 里提取补丁文本，扫描 `*** Add File: `、`*** Update File: `、`*** Delete File: `、`*** Move to: ` 四类行（移动的两头都会收进去），去重保序。若解析不出任何路径（例如空 `{}`），返回 `None` 而不是 `Some(vec![])`，防止核心误以为没写文件而跳过整目录 `publish`。
-  - `Edit`、`Write`、`MultiEdit`、`NotebookEdit`（照旧版 `hosts/codex.rs` 兼容）：从 `file_path`、`notebook_path`、`path`（以及 `MultiEdit` 的 `edits[].file_path` / `path`）提取路径；提取不到时同样返回 `None`。
-  - Shell 工具（`Bash`、`bash`、`shell`、`shell_command`、`exec_command`、`local_shell`）：固定 `None`（任意命令都可能写文件）。
-  - 已知只读工具（`read_file`、`list_dir`、`grep_files`、`find_files`、`view_image`、`web_search`、`update_plan`、`request_user_input`，以及 Claude 兼容名 `Read`、`Grep`、`Glob`、`LS`、`WebFetch`、`WebSearch`）：返回 `Some(vec![])`。
-  - 其他未识别工具（包括 `mcp__*`、`write_stdin`）：返回 `None`。
-- **`tool.reads` 与 `tool.looks`（读过的路径）**：`read_file`、`Read` 取 `file_path`（兜底 `path`），仅在不带范围/缩进切片参数（`offset`、`limit`、`pages`、`start_line`、`end_line`、`view_range`、`indentation` / `mode: "indentation"`）时计入 `reads`，其余情况只计入 `looks`；`list_dir` 取 `dir_path`（兜底 `path`），`grep_files`、`find_files`、`Grep`、`Glob`、`LS` 取 `path`（兜底 `dir_path`）记入 `looks`，没给就是搜整个目录，不记。核心仅在 `tool.ok == Some(true)` 时按 `reads` 静默清除主干并入提醒（纯字符串报错使 `ok == None` 时不会误清）。其他工具为空。
-- **`tool.command`**：仅在 shell 类工具上提取，支持 `tool_input.command`（字符串或 `["bash", "-lc", "..."]` 数组）和 `tool_input.cmd`（`exec_command`）。`apply_patch` 即使补丁放在 `tool_input.command` 里，也不填 `tool.command`。
-- **`tool.ok`**（仅 `PostToolUse` 填写，`PreToolUse` 一律 `None`）：
-  - 已标后台（`tool.background == true`）时一律填 `None`；
-  - 否则优先看对象型 `tool_response` 中的 `interrupted == true`（`Some(false)`）和 `exit_code` / `metadata.exit_code`（`== 0`）；
-  - 其次看顶层布尔 `success` / `is_error`；
-  - 再看对象型 `tool_response` 中的 `is_error`/`isError`、`success`/`ok`、`status`（`completed`/`success`/`ok` vs `failed`/`error`/`denied`/`cancelled`/`canceled`）；
-  - 当 `tool_response` 只是纯字符串且没有顶层状态，或没有结构化退出状态时，**填 `None`**（避免从命令输出文本猜退出码导致把失败的测试误判成验证通过）。
-- **`tool.background`**：`PreToolUse` 按 Codex 自声明字节表识别 `tool_input.run_in_background == true` 或 `tool_input.background == true`（与 `parse_tool` 同处维护，不再漏检 `background`）；`PostToolUse` 若 `parse_tool_ok` 明确判失败（`Some(false)`）则置 `background = false`，否则结合上述入参与对象型 `tool_response` 中的 `background == true`、`running == true`、非空 `backgroundTaskId` / `background_task_id`，或有 `process_id` 且无 `exit_code`（`exec_command` 保持存活的后台 PTY）判定。
-- **`turn_end.continued`**：读取 `Stop` 载荷的 `stop_hook_active`（布尔，缺失默认为 `false`，类型不对报错）。
-- **`turn_end.settled`**：`Interrupt`、载荷明确报告错误 / 打断、`fully_idle: false` / `fullyIdle: false`、后台标志为 `true`、非空 `background_tasks` 或正数 `active_jobs` / `active_subagents` 时为 `Some(false)`。`Stop` 与 `SubagentStop` 同规则（没失败即 `Normal`）：若载荷提供空 `background_tasks`、`fully_idle: true` / `fullyIdle: true` 或 `has_background_tasks: false` / `has_background_work: false`，且没有相反证据，则为 `Some(true)`。标准 Codex `Stop` schema 不含这些空闲字段，普通 `Stop` 为 `None`；短回合未触发提交或验证检查而滞留时，若目录闲着超过 `alarmAfter` 且无在途落地请求，`aigit agent status` 会发出 `unlanded` 警报提示。
-
----
-
-## 叫醒
-
-已在 `codex-cli 0.173.0` 上实测接入（完整触发与退路规则见 `../wake.md`）：
-
-- **怎么做的**：
-  - 主 agent 触发 hook 时，通过 `wake_address` 从载荷 `transcript_path`（`$CODEX_HOME/sessions/YYYY/MM/DD/rollout-….jsonl`）反推出 `sessions` 的上一级作为 `$CODEX_HOME`；拿不到（例如 `--ephemeral` 会话没有持久化 `sessions/` 目录）时明确返回“叫不醒”，**不再退回**调用方环境的 `CODEX_HOME` 或 `$HOME/.codex`。
-  - 排队前先用 `File::try_lock_shared` 检查 `$CODEX_HOME/thread-writer-locks/<session_id>.lock`：只有返回 `WouldBlock`（活着的 TUI 独占持锁）才算会话活着；锁文件不存在或未被占用说明会话已退出，直接记失败、不排队（避免消息留在库里，等用户下次 `codex resume` 时过时执行）。
-  - 确认活着后，带上 `CODEX_HOME` 运行 `PATH` 上的 `codex queue --thread <session_id> --message <text>`（不加 `--resume`、`-c`、`-m`）；若 `$CODEX_HOME/app-server-control/app-server-control.sock` 探测可连接（用户自己开着活着的 app-server daemon，而非崩溃残留的坏文件），额外加上 `--remote unix://`。
-  - 命令设 10 秒超时；超时杀掉子进程，非零退出码时截取 stderr 前一两行记入 `aigit agent status` 的 `woken.why`，话原样留着。
-- **用户要做什么**：什么都不用做。照常启动 `codex` 即可，不用单独开 daemon，也不用传口令（`aigit agent wake-token` 对 Codex 无须使用）。
-- **局限**：
-  - 依赖实验性的 `codex queue` 命令，后续版本可能变动；失败时不影响 hook 与 `tell`，话照旧留到下一轮。
-  - 活着的 TUI 按轮询取走队列消息，约有 **5 秒**延迟（闲着就开新一轮，忙就排到本轮结束后，不插话）。
-  - 在 TUI 里切换到别的线程后，旧线程若仍持锁，排给旧线程的消息会在后台跑起来。
-  - 标准 Codex `Stop` 载荷不含后台任务清单（`settled` 为 `None`），核心会将其记为“不确定的闲着”（`IdleState::Unsure`）；因为 Codex 适配器标明 `wake_checks_idle`（`codex queue` 不会打断进行中的回合），此时仍会正常唤醒，仅不以 `Stop` 触发回合结束落地（见下方第 3 项与 `../wake.md`）。
-  - 桌面端与 VS Code 扩展下 `codex queue` 唤醒未做真机实测。
-
----
-
-## 前端
-
-关于命令行、TUI、桌面端、IDE 装插件和 hook 是否生效的调研结论：
-
-- **命令行（`codex exec`）**：确认支持。读取同一 `$CODEX_HOME`（默认 `~/.codex`）下的已装插件和 hook 配置。需先信任 hook（或传入 `--dangerously-bypass-hook-trust`）。
-- **TUI（`codex`）**：确认支持。与 `codex-cli` 同源，直接提供 `/hooks` 交互界面审阅信任插件 hook，以及插件列表与管理。
-- **桌面端（Codex Desktop App）**：公开文档确认支持插件和生命周期 hook（通过 Settings -> Hooks 管理信任），且插件若包含本地 hook 仅限本地/手动安装（不能进云端通用公开目录）。需注意：桌面端打包的 `codex` 版本需支持插件 hook、hook 必须在本地完成信任（社区曾反馈桌面端开关未落盘 `trusted_hash`，可借助 TUI `/hooks` 补录）、`aigit-agent` 必须在桌面端进程的 `PATH` 上。**未在本机 GUI 实测。**
-- **IDE 扩展（VS Code `openai.chatgpt`）**：公开文档与社区议题显示底层经 `codex app-server` 运行，支持读取 `~/.codex` 的插件与 `hooks.json`，但历史上多次出现内嵌 `codex` 版本滞后、未桥接 hook 信任状态、或子进程 `PATH` 缺少外部命令导致 exit 127 的问题。**未在本机 GUI 实测。**
-- **其他 IDE（如 JetBrains 等）**：**没查到**官方插件与 hook 支持说明。
-
----
-
-## 没解决的
-
-1. **插件 hook 安装后默认 `untrusted`（还留着）**：实测 `codex-cli 0.173.0` 给本地插件的 hook 标记 `isManaged: false`、`trustStatus: "untrusted"`。README 明确要求用 `/hooks` 人工审阅信任，或在自动化命令使用 `--dangerously-bypass-hook-trust`；本适配不写真实用户信任配置。
-2. **`PostToolUse` 载荷缺少结构化 `exit_code` 时 `tool.ok` 只能返回 `None`**：公开 issue（`openai/codex` #24907、#63283）显示部分版本的 Codex `PostToolUse` 只把 `tool_response` 当原始输出字符串传入，没有独立 `exit_code` 或 `PostToolUseFailure` 钩子。当前实现只在存在明确结构化字段（`success`、`is_error`、`tool_response.exit_code`、`metadata.exit_code`、`status`、`interrupted` 等）时填 `Some(bool)`，纯字符串一律填 `None`，避免把失败的验证命令误判成成功落地；代价是纯字符串场景下依赖 `git commit` 或明确空闲的回合结束落地。
-3. **`Stop` 看不出后台终端或子 agent 状态（还留着）**：标准 schema 没有后台任务清单，普通 `Stop` 的 `settled` 为 `None`。`Interrupt`、显式错误 / 打断字段和载荷中明确仍运行的任务为 `Some(false)`。当前 Codex schema 无法直接给出确认空闲的 `Some(true)`，需由核心结合此前 `tool.background` 事件、后续任务完成事件和工作区变化判断；仍需真实会话验证。
-4. **`PreToolUse` 返回 `additionalContext` 尚未经真模型会话实测**：`codex-cli 0.173.0` 的文档与 `hooks/list`（带有 `additionalContextLimit`）均表明支持 `PreToolUse` 附带 `additionalContext`，但旧版 Codex 曾有 #19385 拒绝该字段。目前 `can_reply(BeforeTool, Context)` 返回 `true` 并按 `hookSpecificOutput` 渲染；如在真实 `0.173.0` 会话里发现被拒，只要把 `can_reply(BeforeTool, Context)` 改为 `false`，核心就会自动退回在 `PostToolUse` 送达。
-5. **桌面端、VS Code 扩展的插件/hook 与叫醒未做真机实测**：本环境无法启动 GUI 前端，桌面端 `trusted_hash` 写入、VS Code 内嵌版本以及这两个前端下的 `codex queue` 唤醒均来自文档线索，需在真机验证（交互式 TUI 下的 `codex queue` 已在 `0.173.0` 实测并接入）。
-6. **插件安装、列表和状态检查未统一接入（还留着）**：README 和离线测试覆盖了 Codex 的安装、列表、卸载与 `hooks/list` 校验命令，但适配器没有提供统一的 `aigit-agent` 子命令来执行这些检查。需要外部插件安装流程或后续独立管理命令承接。
-7. **共用约定建议（已解决）**：`Host::can_reply` 现接收 `&HookEvent`，Codex `Interrupt` 映射为不可续行的 `TurnEnd`；`HookEvent::session_source()` 提供启动原因读取方法；`HookEvent.subagent` 保存宿主能提供的子 agent 身份。Codex 插件的人工信任仍是第 1 项。当前四家对比见本目录的 [适配对照](README.md)。
+- 插件 hook 装后默认 `untrusted`，需人工 `/hooks` 信任或 `--dangerously-bypass-hook-trust`。
+- 纯字符串 `PostToolUse` 导致 `tool.ok == None` 时，依赖 `git commit` 或明确空闲回合结束落地。
+- `codex queue` 属实验命令且 TUI 轮询约有 5 秒延迟；桌面端与 VS Code 扩展未在本机 GUI 实测。
+  完整前端支持见 [README.md](README.md)。

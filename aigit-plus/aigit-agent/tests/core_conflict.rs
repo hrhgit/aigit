@@ -1,5 +1,5 @@
-//! Who is told about conflicts, and how (docs/plus/agent/README.md,
-//! "冲突告诉谁", "一直不解决就报警").
+//! Who is told about conflicts, and how (docs/plus/agent/landing.md,
+//! "冲突告诉谁", and docs/plus/agent/delivery.md).
 
 mod common;
 
