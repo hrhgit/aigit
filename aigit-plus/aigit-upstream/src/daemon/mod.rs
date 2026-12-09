@@ -280,10 +280,18 @@ pub fn once_with_config(git: &Git, cfg: &Config) -> Result<crate::machine::Repor
         }
     };
     let report = machine.pass_with_config(&mut link as &mut dyn Link, cfg);
-    if report.is_ok() {
-        machine.state.set_meta("offline_since", "")?;
-    } else if report.as_ref().is_err_and(|e| e.code == "offline") {
-        offline(&machine, cfg, &crate::clock::SystemClock::default())?;
+    match &report {
+        Ok(_) => {
+            machine.state.set_meta("offline_since", "")?;
+        }
+        Err(e) => {
+            crate::reaction::record_pass_error(
+                &machine,
+                cfg,
+                &crate::clock::SystemClock::default(),
+                e,
+            )?;
+        }
     }
     report
 }

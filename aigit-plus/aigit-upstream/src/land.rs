@@ -333,7 +333,12 @@ fn pre_land_cancel(
             let _ = state.clear_want_cancel(&input_rid);
             Ok(cancel_hook_decision(ask.kind, &other))
         }
-        Err(e) if e.code == "offline" => {
+        Err(e)
+            if matches!(
+                crate::reaction::classify(&e.code),
+                crate::reaction::Reaction::Offline
+            ) =>
+        {
             if let Err(se) = state.note_want_cancel(&input_rid) {
                 return Ok(Decision::InfraDeny(se.message));
             }

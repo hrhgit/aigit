@@ -6,7 +6,7 @@
 
 use crate::config::{Config, Where};
 use crate::link::Link;
-use crate::local::State;
+use crate::local::{DivergenceKind, State};
 use crate::pipe::PipeLink;
 use crate::role::ROLE_KEY;
 use crate::run::Runner;
@@ -283,7 +283,7 @@ fn has_landing_trailers(run: &Runner, base: &str, tip: &str) -> Result<bool> {
 }
 
 /// 接上时检查本机主干是否已经和服务器分叉（或在本机单机落过地）：
-/// 若分叉，拉回 `refs/aigit/upstream/main`、记 `apart` 警报并返回给用户看的提示。
+/// 若分叉，拉回 `refs/aigit/upstream/main`、记 `main_conflict` 警报并返回给用户看的提示。
 fn check_initial_divergence(
     git: &Git,
     probe_cfg: &Config,
@@ -326,15 +326,17 @@ fn check_initial_divergence(
         return Ok((false, vec![]));
     }
     let short = aigit_plugin_kit::short_id;
+    let kind = DivergenceKind::MainConflict;
     let msg = format!(
         "本机主干 {} 已与服务器主干 {} 分叉（可能曾在本机单机落地或双方各自前进）；\
-         已记入 apart 警报并拉回 {}。如需放弃本机分叉直接跟上服务器，请运行 aigit upstream reset",
+         已记入 {} 警报并拉回 {}。如需放弃本机分叉直接跟上服务器，请运行 aigit upstream reset",
         short(local_main),
         short(server_main),
+        kind.as_str(),
         crate::up::UPSTREAM_MAIN,
     );
     let st = State::open(&git.data_dir)?;
-    st.alarm("apart", &msg, aigit_plugin_kit::now())?;
+    st.set_divergence(kind, &msg, aigit_plugin_kit::now())?;
     Ok((true, vec![msg]))
 }
 

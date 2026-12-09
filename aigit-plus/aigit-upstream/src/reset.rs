@@ -1,6 +1,5 @@
 //! `aigit upstream reset`：一次把本机 `main` 分支和本机主干（`refs/aigit/main`）对齐到
-//! 上次拉回的服务器主干（`refs/aigit/upstream/main`），并清掉分叉警报（`rewound`/`main_conflict`
-//! 及过渡残留的 `apart`）。
+//! 上次拉回的服务器主干（`refs/aigit/upstream/main`），并清掉客户端分叉警报。
 //!
 //! 用于服务器主干被 git 退回（`rewound`）或本机主干分叉/带违规落地提交后，
 //! 代替手工分步运行 `git reset` 与额外 `aigit` 命令。
@@ -67,9 +66,7 @@ pub fn reset_with_config(git: &Git, cfg: &Config) -> Result<Value> {
     crate::compat::delete_legacy_seen_ref(&run);
 
     let state = State::open(&git.data_dir)?;
-    for kind in crate::alarms::divergence_kinds() {
-        state.clear_alarm(kind)?;
-    }
+    state.clear_divergence()?;
 
     Ok(json!({
         "ok": true,

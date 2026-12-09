@@ -7,7 +7,7 @@ pub use render::render;
 
 use crate::config::{Config, alarm_elapsed};
 use crate::db::truncate_utf8;
-use crate::local::State;
+use crate::local::{DivergenceKind, State};
 use crate::mail::{MAX_ALARM_RESULT_BYTES, MailBox, MailState, mail_alarm_kind};
 use crate::role::{self, Need, Role};
 use crate::run::Runner;
@@ -130,7 +130,10 @@ fn collect_client_fields(
         f.upstream_merge_rules = u;
         f.last_ok = st.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok());
     }
-    let stuck_kind = stuck_settling_reason(alarms);
+    let stuck_kind = st
+        .as_ref()
+        .and_then(|s| s.divergence().ok().flatten())
+        .map(DivergenceKind::as_str);
     f.requests = collect_client_requests(st.as_ref(), run, live_machine, stuck_kind)?;
     f.upstream_main = if has_remote {
         run.rev(crate::up::UPSTREAM_MAIN)?
@@ -200,10 +203,6 @@ fn collect_server_queue(run: &Runner, machines: &[Value]) -> Result<Vec<Value>> 
         }
     }
     Ok(out)
-}
-
-fn stuck_settling_reason(alarms: &[Value]) -> Option<&'static str> {
-    crate::alarms::divergence_kinds().find(|&kind| alarms.iter().any(|a| a["kind"] == kind))
 }
 
 fn collect_client_requests(

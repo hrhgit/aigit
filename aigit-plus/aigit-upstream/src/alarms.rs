@@ -2,6 +2,8 @@
 //! 是否属于主干分叉类、给人看的说明）。`dismiss`、`local`、`server_state`、`machine`、
 //! `reset`、`status`、`server` 和 `--help` 全部查这一张表。
 
+use crate::local::DivergenceKind;
+
 /// 警报归哪一端记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Owner {
@@ -92,24 +94,6 @@ pub const CATALOG: &[AlarmSpec] = &[
         help: "下一次同步成功后会自动清除",
     },
     AlarmSpec {
-        pattern: "lands_here_disabled",
-        display: "lands_here_disabled",
-        owner: Owner::Both,
-        clear: ClearPolicy::AutoOnSyncSuccess,
-        store: Store::ClientDb,
-        divergence: false,
-        help: "清除服务器上的 aigit.landHere false（或运行 aigit upstream uninstall）后会自动清除",
-    },
-    AlarmSpec {
-        pattern: "role_conflict",
-        display: "role_conflict",
-        owner: Owner::Both,
-        clear: ClearPolicy::AutoOnSyncSuccess,
-        store: Store::ClientDb,
-        divergence: false,
-        help: "按警报说明补齐配置或运行 aigit upstream uninstall 解决角色冲突后会自动清除",
-    },
-    AlarmSpec {
         pattern: "protocol",
         display: "protocol",
         owner: Owner::Client,
@@ -138,8 +122,26 @@ pub const CATALOG: &[AlarmSpec] = &[
         help: "运行 aigit upstream install 设上 aigit.landHere false 并登记插件后会自动清除",
     },
     AlarmSpec {
-        pattern: "rewound",
-        display: "rewound",
+        pattern: "lands_here_disabled",
+        display: "lands_here_disabled",
+        owner: Owner::Both,
+        clear: ClearPolicy::AutoWhenResolved,
+        store: Store::Computed,
+        divergence: false,
+        help: "清除本仓库上的 aigit.landHere false 后会自动清除",
+    },
+    AlarmSpec {
+        pattern: "role_conflict",
+        display: "role_conflict",
+        owner: Owner::Both,
+        clear: ClearPolicy::AutoWhenResolved,
+        store: Store::Computed,
+        divergence: false,
+        help: "按警报说明补齐配置或运行 aigit upstream uninstall 解决角色冲突后会自动清除",
+    },
+    AlarmSpec {
+        pattern: DivergenceKind::Rewound.as_str(),
+        display: DivergenceKind::Rewound.as_str(),
         owner: Owner::Client,
         clear: ClearPolicy::AutoWhenResolved,
         store: Store::ClientDb,
@@ -147,22 +149,13 @@ pub const CATALOG: &[AlarmSpec] = &[
         help: "运行 aigit upstream reset 把本机主干对齐到服务器主干后会自动清除",
     },
     AlarmSpec {
-        pattern: "main_conflict",
-        display: "main_conflict",
+        pattern: DivergenceKind::MainConflict.as_str(),
+        display: DivergenceKind::MainConflict.as_str(),
         owner: Owner::Client,
         clear: ClearPolicy::AutoWhenResolved,
         store: Store::ClientDb,
         divergence: true,
         help: "解决主干冲突或运行 aigit upstream reset 对齐到服务器主干后会自动清除",
-    },
-    AlarmSpec {
-        pattern: "apart",
-        display: "apart",
-        owner: Owner::Client,
-        clear: ClearPolicy::AutoWhenResolved,
-        store: Store::ClientDb,
-        divergence: true,
-        help: "本机主干和服务器主干对齐并同步后会自动清除",
     },
     AlarmSpec {
         pattern: "config",
@@ -313,7 +306,7 @@ pub fn lookup(kind: &str) -> Option<&'static AlarmSpec> {
         .max_by_key(|s| s.pattern.len())
 }
 
-/// 全部客户端主干分叉类警报名（`rewound`、`main_conflict`、`apart`）。
+/// 全部客户端主干分叉类警报名（`rewound`、`main_conflict`）。
 pub fn divergence_kinds() -> impl Iterator<Item = &'static str> {
     CATALOG.iter().filter(|s| s.divergence).map(|s| s.pattern)
 }
@@ -323,7 +316,7 @@ pub fn is_divergence(kind: &str) -> bool {
     CATALOG.iter().any(|s| s.divergence && s.pattern == kind)
 }
 
-/// 同步成功一轮后自动清除的客户端警报（含服务器临时拒绝记下的 `lands_here_disabled`、`role_conflict`）。
+/// 同步成功一轮后自动清除的客户端落库警报。
 pub fn client_auto_clear_on_sync_success() -> impl Iterator<Item = &'static str> {
     CATALOG
         .iter()
@@ -389,15 +382,28 @@ mod tests {
         assert_eq!(srv_dup.store, Store::ServerDb);
 
         let div: Vec<&str> = divergence_kinds().collect();
-        assert_eq!(div, vec!["rewound", "main_conflict", "apart"]);
-        assert!(is_divergence("apart"));
+        assert_eq!(
+            div,
+            vec![
+                DivergenceKind::Rewound.as_str(),
+                DivergenceKind::MainConflict.as_str(),
+            ]
+        );
+        assert!(is_divergence(DivergenceKind::Rewound.as_str()));
+        assert!(is_divergence(DivergenceKind::MainConflict.as_str()));
+        assert!(!is_divergence("apart"));
         assert!(!is_divergence("apart:m1"));
 
         let auto: Vec<&str> = client_auto_clear_on_sync_success().collect();
         assert!(auto.contains(&"offline"));
         assert!(auto.contains(&"sync"));
-        assert!(auto.contains(&"lands_here_disabled"));
-        assert!(auto.contains(&"role_conflict"));
+        assert!(!auto.contains(&"lands_here_disabled"));
+        assert!(!auto.contains(&"role_conflict"));
+        for computed in ["lands_here_disabled", "role_conflict"] {
+            let spec = lookup(computed).unwrap();
+            assert_eq!(spec.store, Store::Computed, "{computed}");
+            assert_eq!(spec.clear, ClearPolicy::AutoWhenResolved, "{computed}");
+        }
 
         let summary = dismissible_summary();
         for tok in [

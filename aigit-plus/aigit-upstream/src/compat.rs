@@ -270,6 +270,60 @@ pub fn migrate_state_mail_table(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有旧版客户端 `state.db:alarms` 留着
+/// `lands_here_disabled`、`role_conflict` 或 `apart` 行时删除）。
+///
+/// - 删除服务器拒收留下的 `lands_here_disabled`、`role_conflict`（现行已改记 `sync`，本机冲突只由 `status` 现算）；
+/// - 把旧版客户端的 `apart` 改名为 `main_conflict`；若库里已有分叉警报（`main_conflict` 或 `rewound`）则直接删掉 `apart`。
+pub fn migrate_state_alarms(db: &Connection) -> Result<()> {
+    let has_legacy: bool = db
+        .query_row(
+            "SELECT 1 FROM alarms WHERE kind IN ('lands_here_disabled', 'role_conflict', 'apart') LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if !has_legacy {
+        return Ok(());
+    }
+    let tx = write_tx(db)?;
+    tx.execute(
+        "DELETE FROM alarms WHERE kind IN ('lands_here_disabled', 'role_conflict')",
+        [],
+    )?;
+    let has_apart: bool = tx
+        .query_row(
+            "SELECT 1 FROM alarms WHERE kind = 'apart' LIMIT 1",
+            [],
+            |_| Ok(true),
+        )
+        .optional()?
+        .unwrap_or(false);
+    if has_apart {
+        let main_conflict = crate::local::DivergenceKind::MainConflict.as_str();
+        let rewound = crate::local::DivergenceKind::Rewound.as_str();
+        let has_existing: bool = tx
+            .query_row(
+                "SELECT 1 FROM alarms WHERE kind IN (?1, ?2) LIMIT 1",
+                [main_conflict, rewound],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if has_existing {
+            tx.execute("DELETE FROM alarms WHERE kind = 'apart'", [])?;
+        } else {
+            tx.execute(
+                "UPDATE alarms SET kind = ?1 WHERE kind = 'apart'",
+                [main_conflict],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 fn has_index(db: &Connection, name: &str) -> Result<bool> {
     let mut stmt =
         db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1 LIMIT 1")?;

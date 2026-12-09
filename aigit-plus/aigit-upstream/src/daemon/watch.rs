@@ -7,6 +7,7 @@ use crate::config::Config;
 use crate::link::Link;
 use crate::machine::{Machine, SERVER_SEQ};
 use crate::pipe::PipeLink;
+use crate::reaction::{self, Reaction};
 use aigit_plugin_kit::git::Git;
 use std::collections::HashSet;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -333,31 +334,41 @@ fn connected(
                     return LoopEnd::Reconnect;
                 }
             }
-            Err(e) if e.code == "offline" => {
-                eprintln!("aigit-upstream：{}", e.message);
-                return LoopEnd::Offline;
-            }
-            Err(e)
-                if matches!(
-                    e.code.as_ref(),
-                    "protocol" | "duplicate_machine" | "lands_here_disabled" | "role_conflict"
-                ) =>
-            {
-                let _ = machine.state.alarm(&e.code, &e.message, clock.unix());
-                eprintln!("aigit-upstream：{}", e.message);
-                return LoopEnd::Backoff;
-            }
-            Err(e) => {
-                let _ = machine.state.alarm("sync", &e.message, clock.unix());
-                eprintln!("aigit-upstream：同步出错：{}", e.message);
-                clock.sleep(backoff.wait());
-                match reload_config(machine, cfg) {
-                    Reload::Keep => {}
-                    Reload::Reconnect => return LoopEnd::Reconnect,
-                    Reload::Exit => return LoopEnd::Exit,
+            Err(e) => match reaction::classify(&e.code) {
+                Reaction::Offline => {
+                    eprintln!("aigit-upstream：{}", e.message);
+                    return LoopEnd::Offline;
                 }
-                continue;
-            }
+                Reaction::SameNameAlarm => {
+                    let _ = reaction::record_pass_error(machine, cfg, clock, &e);
+                    eprintln!("aigit-upstream：{}", e.message);
+                    return LoopEnd::Backoff;
+                }
+                Reaction::Transient => {
+                    eprintln!(
+                        "aigit-upstream：同步遇到临时错误（{}）：{}",
+                        e.code, e.message
+                    );
+                    clock.sleep(backoff.wait());
+                    match reload_config(machine, cfg) {
+                        Reload::Keep => {}
+                        Reload::Reconnect => return LoopEnd::Reconnect,
+                        Reload::Exit => return LoopEnd::Exit,
+                    }
+                    continue;
+                }
+                Reaction::Divergence(_) | Reaction::SyncAlarm => {
+                    let _ = reaction::record_pass_error(machine, cfg, clock, &e);
+                    eprintln!("aigit-upstream：同步出错（{}）：{}", e.code, e.message);
+                    clock.sleep(backoff.wait());
+                    match reload_config(machine, cfg) {
+                        Reload::Keep => {}
+                        Reload::Reconnect => return LoopEnd::Reconnect,
+                        Reload::Exit => return LoopEnd::Exit,
+                    }
+                    continue;
+                }
+            },
         }
         let wake = match wait_next(machine, link, cfg, local) {
             Ok(w) => w,

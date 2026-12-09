@@ -8,7 +8,7 @@
 //!   是内核的 `advance` 查的（`docs/core/main-branch.md`），服务器的 `main_in` 用它。
 
 use crate::Result;
-use crate::local::State;
+use crate::local::{DivergenceKind, State};
 use crate::run::Runner;
 use crate::up::UPSTREAM_MAIN;
 
@@ -46,7 +46,21 @@ pub fn alarm_rewound(state: &State, seen: &str, server: &str, local: &str) -> Re
         short(server),
         short(local)
     );
-    state.alarm("rewound", &text, aigit_plugin_kit::now())
+    state.set_divergence(DivergenceKind::Rewound, &text, aigit_plugin_kit::now())
+}
+
+/// 唯一清除客户端分叉警报的条件判定：本机主干已是服务器主干的祖先（含相等、跟上或 `main_in` 并入）。
+pub fn clear_divergence_if_ancestor(
+    run: &Runner,
+    state: &State,
+    local: &str,
+    server: &str,
+) -> Result<bool> {
+    if local == server || run.is_ancestor(local, server)? {
+        state.clear_divergence()?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

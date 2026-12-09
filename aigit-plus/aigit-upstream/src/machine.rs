@@ -458,11 +458,9 @@ impl Machine {
 
 fn apart_alarms(state: &State) -> Result<Vec<String>> {
     Ok(state
-        .alarms()?
-        .into_iter()
-        .map(|(k, _, _)| k)
-        .filter(|k| crate::alarms::is_divergence(k))
-        .collect())
+        .divergence()?
+        .map(|k| vec![k.as_str().to_string()])
+        .unwrap_or_default())
 }
 
 /// 合并规则指纹比对结果（同步与只读 `status` 共用这一个判定函数）。

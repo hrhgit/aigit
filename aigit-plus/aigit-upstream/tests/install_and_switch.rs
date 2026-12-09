@@ -395,7 +395,7 @@ fn client_install_detects_already_diverged_local_main_and_guides_reset() {
     w.ok(&diverged, &["queue", "run"]);
     assert_ne!(w.main_of(&diverged), w.main_of(&w.server));
 
-    // 现在接上服务器：`install` 必须认出已分叉、记 `apart` 并说明用 `aigit upstream reset` 接回去。
+    // 现在接上服务器：`install` 必须认出已分叉、记 `main_conflict`（不再写 `apart`）并说明用 `aigit upstream reset` 接回去。
     let inst = w.aigit(&diverged, &["upstream", "install", "--json"]);
     assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);
     assert_eq!(inst.json["diverged"], true, "{}", inst.out);
@@ -416,8 +416,14 @@ fn client_install_detects_already_diverged_local_main_and_guides_reset() {
     assert!(
         st["alarms"]
             .as_array()
-            .is_some_and(|l| l.iter().any(|a| a["kind"] == "apart")),
-        "接上已分叉旧机器后 status 应有 apart 警报：{st}"
+            .is_some_and(|l| l.iter().any(|a| a["kind"] == "main_conflict")),
+        "接上已分叉旧机器后 status 应有 main_conflict 警报：{st}"
+    );
+    assert!(
+        st["alarms"]
+            .as_array()
+            .is_some_and(|l| l.iter().all(|a| a["kind"] != "apart")),
+        "客户端不再写 apart 警报：{st}"
     );
 
     // 照提示运行 `aigit upstream reset` 后对齐到服务器主干且警报清除。
@@ -428,7 +434,7 @@ fn client_install_detects_already_diverged_local_main_and_guides_reset() {
     assert!(
         !st_after["alarms"]
             .as_array()
-            .is_some_and(|l| l.iter().any(|a| a["kind"] == "apart")),
-        "reset 后 apart 应清除：{st_after}"
+            .is_some_and(|l| l.iter().any(|a| a["kind"] == "main_conflict")),
+        "reset 后 main_conflict 应清除：{st_after}"
     );
 }

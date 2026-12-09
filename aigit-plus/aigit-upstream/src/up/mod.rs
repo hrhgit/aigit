@@ -11,8 +11,10 @@ pub use requests::{
 use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
+use crate::local::DivergenceKind;
 use crate::machine::{Machine, Report};
 use crate::mainline;
+use crate::reaction::{self, Reaction};
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -94,22 +96,25 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
                     local = new_local.to_string();
                 }
             }
-            Err((code, msg)) => {
-                let text = format!("本机主干接不住分支上的提交（{code}）：{msg}");
-                return m
-                    .state
-                    .alarm("main_conflict", &text, aigit_plugin_kit::now());
-            }
+            Err((code, msg)) => match reaction::classify(&code) {
+                Reaction::Offline => return report_error(&said),
+                Reaction::Transient => return Ok(()),
+                _ => {
+                    let text = format!("本机主干接不住分支上的提交（{code}）：{msg}");
+                    return m.state.set_divergence(
+                        DivergenceKind::MainConflict,
+                        &text,
+                        aigit_plugin_kit::now(),
+                    );
+                }
+            },
         }
     }
-    if m.run.is_ancestor(&local, &server)? {
-        m.state.clear_alarm("rewound")?;
-        m.state.clear_alarm("main_conflict")?;
-        m.state.clear_alarm("apart")?;
+    if mainline::clear_divergence_if_ancestor(&m.run, &m.state, &local, &server)? {
         return Ok(());
     }
     // 已经记着服务器主干退回（且本机主干还未对齐到服务器主干）：不送回去，等人 reset。
-    if m.state.has_alarm("rewound")? {
+    if m.state.divergence()? == Some(DivergenceKind::Rewound) {
         return Ok(());
     }
     let id = m.machine_id()?.unwrap_or_else(|| "unknown".into());
@@ -119,6 +124,7 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
         link.call(json!({"op": "main_in", "commit": local, "machine": id, "base": server}))?;
     match answer(&said) {
         Ok(v) => {
+            let mut server_after = None;
             if let Some(new_main) = v["main"].as_str().map(String::from) {
                 m.server_main = Some(new_main.clone());
                 // `main_in` 成功后立刻落盘 `UPSTREAM_MAIN`，
@@ -128,40 +134,42 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
                 } else {
                     fetch_main(m, link)?;
                 }
+                server_after = Some(new_main);
             }
-            m.state.clear_alarm("main_conflict")?;
-            m.state.clear_alarm("apart")?;
+            let target = server_after.as_deref().unwrap_or(&local);
+            mainline::clear_divergence_if_ancestor(&m.run, &m.state, &local, target)?;
         }
-        Err((code, msg)) if code == "rewound" => {
-            m.state.alarm("rewound", &msg, aigit_plugin_kit::now())?;
-        }
-        Err((code, msg)) if matches!(code.as_str(), "landing_outside" | "conflict") => {
-            let paths: Vec<&str> = said["data"]["paths"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .collect();
-            let text = if paths.is_empty() {
-                format!("本机主干送不上去（{code}）：{msg}")
-            } else {
-                format!("本机主干送不上去（{code}）：{msg}（{}）", paths.join("、"))
-            };
-            m.state
-                .alarm("main_conflict", &text, aigit_plugin_kit::now())?;
-        }
-        Err((code, _))
-            if matches!(
-                code.as_str(),
-                "busy" | "main_moved" | "stale_session" | "aigit" | "offline"
-            ) =>
-        {
-            // 一时的错误：留待下一轮重试，不记分叉警报。
-        }
-        Err(_) => {
-            crate::machine::checked(said)?;
-        }
+        Err((code, msg)) => match reaction::classify(&code) {
+            Reaction::Transient => {
+                // 一时的错误：留待下一轮重试，不记警报。
+            }
+            Reaction::Divergence(DivergenceKind::Rewound) => {
+                m.state
+                    .set_divergence(DivergenceKind::Rewound, &msg, aigit_plugin_kit::now())?;
+            }
+            Reaction::Divergence(DivergenceKind::MainConflict) => {
+                let paths: Vec<&str> = said["data"]["paths"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let text = if paths.is_empty() {
+                    format!("本机主干送不上去（{code}）：{msg}")
+                } else {
+                    format!("本机主干送不上去（{code}）：{msg}（{}）", paths.join("、"))
+                };
+                m.state.set_divergence(
+                    DivergenceKind::MainConflict,
+                    &text,
+                    aigit_plugin_kit::now(),
+                )?;
+            }
+            Reaction::Offline | Reaction::SameNameAlarm | Reaction::SyncAlarm => {
+                crate::machine::checked(said)?;
+            }
+        },
     }
     Ok(())
 }
@@ -313,7 +321,9 @@ fn publish_plans(
                     }
                     m.state.clear_alarm(&format!("server_closed:{cid}"))?;
                 }
-                Err(e) if e.code == "offline" => return Err(e),
+                Err(e) if matches!(reaction::classify(&e.code), Reaction::Offline) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     ok = false;
                     let text = format!("改动 {cid} 送不上去：{}", e.message);

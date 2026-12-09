@@ -29,6 +29,7 @@ pub mod mail_cmd;
 pub mod mainline;
 pub mod pipe;
 pub mod platform;
+pub mod reaction;
 pub mod reset;
 pub mod role;
 pub mod run;

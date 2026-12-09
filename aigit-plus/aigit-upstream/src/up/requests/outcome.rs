@@ -85,15 +85,22 @@ pub enum EnqueueReply {
 pub(crate) fn classify_enqueue_reply(said: &Value, kind: ReqKind) -> Result<EnqueueReply> {
     match answer(said) {
         Ok(v) => Ok(EnqueueReply::Queued(v.clone())),
-        Err((code, _)) if code == "offline" => report_error(said),
-        Err((code, _)) if is_transient_rpc_error(&code) => Ok(EnqueueReply::Transient),
         Err((code, _)) if code == "reverted" && kind == ReqKind::Revert => {
             Ok(EnqueueReply::AlreadyReverted)
         }
         Err((code, _)) if code == "withdrawn" => Ok(EnqueueReply::Withdrawn),
-        Err((code, msg)) => Ok(EnqueueReply::ContentDenied(enqueue_denial_text(
-            kind, &code, &msg,
-        ))),
+        // `op:"revert"` 带 `upto` 的退回主干在主干越过 `upto` 时由内核以 `main_moved` 永久拒收，
+        // 不能按瞬时错无限重试（见 `crates/aigit-core/src/queue/rollback.rs`）。
+        Err((code, msg)) if code == "main_moved" && kind == ReqKind::Rollback => Ok(
+            EnqueueReply::ContentDenied(enqueue_denial_text(kind, &code, &msg)),
+        ),
+        Err((code, msg)) => match crate::reaction::classify(&code) {
+            crate::reaction::Reaction::Offline => report_error(said),
+            crate::reaction::Reaction::Transient => Ok(EnqueueReply::Transient),
+            _ => Ok(EnqueueReply::ContentDenied(enqueue_denial_text(
+                kind, &code, &msg,
+            ))),
+        },
     }
 }
 
@@ -330,10 +337,6 @@ pub(crate) fn record_cancel_late(
     };
     m.state
         .alarm(&cancel_late_alarm_key(rid), &text, aigit_plugin_kit::now())
-}
-
-pub(crate) fn is_transient_rpc_error(code: &str) -> bool {
-    matches!(code, "busy" | "stale_session" | "aigit" | "timeout")
 }
 
 fn is_infra_rejection(e: &Value) -> bool {

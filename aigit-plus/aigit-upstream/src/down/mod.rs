@@ -7,7 +7,9 @@ pub use mail::mail;
 use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
+use crate::local::DivergenceKind;
 use crate::machine::Machine;
+use crate::mainline;
 use crate::up::{fetch_main, is_mine, item_id};
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
@@ -21,19 +23,23 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
     let Some(local) = m.run.rev(MAIN_REF)? else {
         return Ok(false);
     };
-    if local == server || m.run.is_ancestor(&server, &local)? {
-        m.state.clear_alarm("apart")?;
+    if local == server {
+        mainline::clear_divergence_if_ancestor(&m.run, &m.state, &local, &server)?;
+        return Ok(false);
+    }
+    if m.run.is_ancestor(&server, &local)? {
+        // 本机主干领先服务器（含 rewound 或尚未送上的提交）：不是服务器主干的祖先，不能清分叉警报。
         return Ok(false);
     }
     if !m.run.is_ancestor(&local, &server)? {
-        if !m.state.has_alarm("rewound")? && !m.state.has_alarm("main_conflict")? {
+        if m.state.divergence()?.is_none() {
             let text = format!(
                 "本机主干 {} 和服务器的主干 {} 分开了，本机主干先不动",
                 aigit_plugin_kit::short_id(&local),
                 aigit_plugin_kit::short_id(&server)
             );
             m.state
-                .alarm("main_conflict", &text, aigit_plugin_kit::now())?;
+                .set_divergence(DivergenceKind::MainConflict, &text, aigit_plugin_kit::now())?;
         }
         return Ok(false);
     }
@@ -46,7 +52,8 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
     if said["ok"] != true {
         return Ok(false); // 主干在动、被退回：这次不移，下次再看
     }
-    m.state.clear_alarm("apart")?;
+    let now_local = said["main"].as_str().unwrap_or(&server);
+    mainline::clear_divergence_if_ancestor(&m.run, &m.state, now_local, &server)?;
     Ok(said["advanced"] == true)
 }
 

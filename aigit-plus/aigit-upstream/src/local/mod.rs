@@ -12,11 +12,31 @@ mod mail;
 pub use mail::LocalMail;
 
 use crate::Result;
-use crate::alarms::{Store as AlarmStore, divergence_kinds, is_dismissible_in};
+use crate::alarms::{Store as AlarmStore, is_dismissible_in};
 use crate::db::{has_column, has_table, open_db, open_db_readonly, write_tx};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashSet;
 use std::path::Path;
+
+/// 客户端唯一分叉警报格的两种取值（同一时间最多只存在一条）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DivergenceKind {
+    /// 服务器主干退回了本机见过的提交。
+    Rewound,
+    /// 本机主干送不上去或接不住。
+    MainConflict,
+}
+
+impl DivergenceKind {
+    pub const ALL: [Self; 2] = [Self::Rewound, Self::MainConflict];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rewound => "rewound",
+            Self::MainConflict => "main_conflict",
+        }
+    }
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -43,6 +63,7 @@ impl State {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
         crate::compat::migrate_state_mail_table(&db)?;
         crate::compat::drop_legacy_state_tables(&db)?;
+        crate::compat::migrate_state_alarms(&db)?;
         Ok(Self {
             db,
             has_mail_reported: false,
@@ -218,8 +239,8 @@ impl State {
              DELETE FROM meta WHERE key IN ('server_seq', 'queue_checked', 'upstream_merge_rules');
              DELETE FROM alarms WHERE kind = 'merge_rules_mismatch' OR kind LIKE 'server_closed:%';",
         )?;
-        for kind in divergence_kinds() {
-            tx.execute("DELETE FROM alarms WHERE kind = ?1", [kind])?;
+        for kind in DivergenceKind::ALL {
+            tx.execute("DELETE FROM alarms WHERE kind = ?1", [kind.as_str()])?;
         }
         if clear_local_seq {
             tx.execute("DELETE FROM want_cancel", [])?;
@@ -265,6 +286,42 @@ impl State {
             })
             .optional()?
             .is_some())
+    }
+
+    /// 记客户端分叉警报（唯一一格）：写入 `kind`，同时清掉另一种分叉警报。
+    pub fn set_divergence(&self, kind: DivergenceKind, text: &str, since: i64) -> Result<()> {
+        let tx = self.write_tx()?;
+        for other in DivergenceKind::ALL {
+            if other != kind {
+                tx.execute("DELETE FROM alarms WHERE kind=?1", [other.as_str()])?;
+            }
+        }
+        tx.execute(
+            "INSERT INTO alarms(kind, text, since) VALUES(?1, ?2, ?3) ON CONFLICT(kind) DO UPDATE SET text=excluded.text",
+            params![kind.as_str(), text, since],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 清掉客户端分叉警报（不论当前是哪种）。
+    pub fn clear_divergence(&self) -> Result<()> {
+        let tx = self.write_tx()?;
+        for kind in DivergenceKind::ALL {
+            tx.execute("DELETE FROM alarms WHERE kind=?1", [kind.as_str()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 查客户端现在有没有分叉警报、是哪种。
+    pub fn divergence(&self) -> Result<Option<DivergenceKind>> {
+        for kind in DivergenceKind::ALL {
+            if self.has_alarm(kind.as_str())? {
+                return Ok(Some(kind));
+            }
+        }
+        Ok(None)
     }
 
     /// 按警报清单删掉所有本机一次性警报，返回实际清除的 `kind` 列表。
