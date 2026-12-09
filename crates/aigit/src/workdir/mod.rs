@@ -42,12 +42,13 @@ pub(crate) use worktree::git_busy;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
 use aigit_core::locks::LockGuard;
+use aigit_core::platform::{self, FileStamp};
 use aigit_core::request;
 use aigit_core::store::{Store, usable_dir};
 pub(crate) use aigit_core::store::{lock_at, try_take};
 use scan::has_markers;
 use serde_json::{Value, json};
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -122,6 +123,24 @@ pub enum TryOpen {
     Occupied,
 }
 
+/// File stamps that determine `<gitdir>/HEAD`'s resolved commit and branch.
+/// Cached on `WorkDir` so repeated `head()` / `branch()` / `position()` calls
+/// in one command coalesce into one git read while still observing any external
+/// ref move immediately.
+#[derive(Clone, PartialEq, Eq)]
+struct HeadStamp {
+    head: Option<FileStamp>,
+    branch_ref: Option<FileStamp>,
+    packed: Option<FileStamp>,
+    reftable: Option<FileStamp>,
+}
+
+struct CachedPosition {
+    stamp: HeadStamp,
+    head: String,
+    branch: Option<String>,
+}
+
 pub struct WorkDir {
     pub root: PathBuf,
     pub gitdir: PathBuf,
@@ -130,6 +149,7 @@ pub struct WorkDir {
     pub(super) state_dirty: Cell<bool>,
     lock: Option<LockGuard>,
     waiting: Option<hold::PidHoldGuard>,
+    at: RefCell<Option<CachedPosition>>,
     ident: OnceCell<Ident>,
 }
 
@@ -251,6 +271,7 @@ impl WorkDir {
             state_dirty: Cell::new(false),
             lock: Some(lock),
             waiting: None,
+            at: RefCell::new(None),
             ident: OnceCell::new(),
         };
         wd.load(store, quiet);
@@ -283,8 +304,22 @@ impl WorkDir {
     pub(super) fn resume(&mut self, store: &Store) -> Result<()> {
         self.lock = Some(take_lock(&self.gitdir.join(LOCK))?);
         self.waiting = None;
+        self.clear_position();
         self.load(store, false);
         Ok(())
+    }
+
+    pub(super) fn clear_position(&self) {
+        self.at.borrow_mut().take();
+    }
+
+    fn head_stamp(&self, branch: Option<&str>) -> HeadStamp {
+        HeadStamp {
+            head: platform::file_stamp(&self.gitdir.join("HEAD")),
+            branch_ref: branch.and_then(|r| platform::file_stamp(&self.git.common.join(r))),
+            packed: platform::file_stamp(&self.git.common.join("packed-refs")),
+            reftable: platform::file_stamp(&self.git.common.join("reftable").join("tables.list")),
+        }
     }
 
     /// Verify that the worktree root exists and `<root>/.git` points back to
@@ -309,8 +344,15 @@ impl WorkDir {
         }
     }
 
-    /// The commit HEAD is at and the branch it is on, read directly from `<gitdir>/HEAD`.
+    /// The commit HEAD is at and the branch it is on, cached per `HeadStamp`
+    /// so repeated queries in one command coalesce into one read while any
+    /// external or internal ref move invalidates immediately.
     fn position(&self) -> Result<(String, Option<String>)> {
+        if let Some(cached) = self.at.borrow().as_ref()
+            && cached.stamp == self.head_stamp(cached.branch.as_deref())
+        {
+            return Ok((cached.head.clone(), cached.branch.clone()));
+        }
         let at = self.git.head_position(&self.gitdir)?;
         // Put there by hand (`git symbolic-ref`): what moves HEAD here would
         // move main or a version, and a landing would move HEAD under the files.
@@ -320,6 +362,12 @@ impl WorkDir {
             );
             return err("odd_head", text);
         }
+        let stamp = self.head_stamp(at.1.as_deref());
+        *self.at.borrow_mut() = Some(CachedPosition {
+            stamp,
+            head: at.0.clone(),
+            branch: at.1.clone(),
+        });
         Ok(at)
     }
 

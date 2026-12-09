@@ -381,3 +381,45 @@ impl CommitTreeExt for Lab {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 }
+
+#[test]
+fn publish_and_status_coalesce_head_reads_in_nolib_mode() {
+    let lab = Lab::new("coalesce-head");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "open");
+    lab.quiet(&w, &["publish"]);
+
+    let count_head_reads = |args: &[&str], trace_name: &str| -> usize {
+        let trace = lab.root.join(trace_name);
+        let _ = fs::remove_file(&trace);
+        let r = lab.run(
+            &w,
+            args,
+            &[
+                ("AIGIT_NO_LIB", "1"),
+                ("AIGIT_NO_RUNNER", "1"),
+                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ],
+            None,
+        );
+        assert_eq!(r.code, 0, "args={args:?} out={} err={}", r.out, r.err);
+        fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("\"event\":\"start\"") && l.contains("HEAD^{commit}"))
+            .count()
+    };
+
+    lab.set_line(&w, "f.txt", 2, "edit-path");
+    let path_reads = count_head_reads(&["publish", "--path", "f.txt"], "trace-pub-path.jsonl");
+    assert_eq!(
+        path_reads, 1,
+        "publish --path must coalesce HEAD reads into 1 git rev-parse"
+    );
+
+    let status_reads = count_head_reads(&["status", "--no-plugins"], "trace-status.jsonl");
+    assert_eq!(
+        status_reads, 1,
+        "status must coalesce HEAD reads into 1 git rev-parse"
+    );
+}

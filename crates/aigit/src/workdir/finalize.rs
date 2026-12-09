@@ -60,7 +60,7 @@ impl WorkDir {
             return Ok(AdvanceOutcome::AlreadyThere);
         }
         let target = branch.unwrap_or("HEAD");
-        match self.git.update_ref(target, to, Some(from), Some(message))? {
+        let res = match self.git.update_ref(target, to, Some(from), Some(message))? {
             RefUpdate::Moved => Ok(AdvanceOutcome::Advanced),
             RefUpdate::AlreadyThere => Ok(AdvanceOutcome::AlreadyThere),
             RefUpdate::Raced { now } => {
@@ -71,7 +71,9 @@ impl WorkDir {
                 self.restore_index_if_at(from, &from_tree, changed_index);
                 Ok(AdvanceOutcome::Busy { detail })
             }
-        }
+        };
+        self.clear_position();
+        res
     }
 
     fn restore_index_if_at(&self, commit: &str, tree: &str, changed: bool) {
@@ -113,6 +115,7 @@ impl WorkDir {
         } else {
             self.advance_other_branch(store, branch, from, to, "aigit: abandon", false)?
         };
+        self.clear_position();
         match outcome {
             AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere => Ok(()),
             AdvanceOutcome::Moved { .. } => err(
@@ -260,6 +263,7 @@ impl WorkDir {
         } else {
             self.advance_other_branch(store, branch.as_deref(), &head, &new_head, msg, true)?
         };
+        self.clear_position();
         self.finish_finalize(store, &m, branch.as_deref(), on_main, who, outcome)
     }
 
