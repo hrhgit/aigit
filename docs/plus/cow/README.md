@@ -2,33 +2,36 @@
 
 `../ideas.md` 的“写时复制的工作目录”第二步。第一步是透明的读文件记录层（`readfs.md`），这一步在它上面加两层：下层只读、几个目录共用（比如主干的一份检出），上层是这个目录自己的。开一个目录不用检出，只是挂上；改了什么就是上层里有什么。
 
-做了分层和写时复制，量了开目录、构建要多久（这一篇）；也做了跟主干：按提交建下层、挂着换下层，覆盖层目录建成 git 工作树、配成 `aigit.followCommand` 以后自己跟着主干走（`follow.md`）。
+做了分层和写时复制，量了开目录和构建要多久（这一篇）；也做了跟主干、一条命令建目录与卸载、指定挂载点、旧下层清理，以及量到的数（`follow.md`）。
 
 ## 怎么用
 
 ```
-aigit-readfs cow run    [--lower <下层>] --layer <层目录> [--out <json>] -- <命令…>
-aigit-readfs cow mount  [--lower <下层>] --layer <层目录>
-aigit-readfs cow status --layer <层目录>
-aigit-readfs cow lower  --store <下层库> --commit <提交> [--from <提交>] [--repo <仓库>]
-aigit-readfs cow swap   --layer <层目录> --lower <新下层> [--old <旧下层>] [--path <路径>]…
-aigit-readfs cow follow --layer <层目录> --store <下层库>
-aigit-readfs cow init   --layer <层目录> --store <下层库> --branch <分支> [--commit <提交>] [--repo <仓库>]
+aigit-readfs cow connect <路径> [--name <名字>] [--store <下层库>] [--layer <层目录>] [--commit <提交>] [--repo <仓库>]
+aigit-readfs cow unmount [<路径>] [--layer <层目录>] [--repo <仓库>]
+aigit-readfs cow run     [--lower <下层>] --layer <层目录> [--mountpoint <挂载点>] [--out <json>] -- <命令…>
+aigit-readfs cow mount   [<路径>] [--lower <下层>] [--layer <层目录>] [--mountpoint <挂载点>] [--repo <仓库>]
+aigit-readfs cow status  [--layer <层目录>]
+aigit-readfs cow lower   --store <下层库> --commit <提交> [--from <提交>] [--repo <仓库>]
+aigit-readfs cow swap    --layer <层目录> --lower <新下层> [--old <旧下层>] [--path <路径>]…
+aigit-readfs cow follow  --layer <层目录> --store <下层库>
+aigit-readfs cow prune   [--store <下层库>] [--repo <仓库>] [--expire <时长>] [--layer <层目录>…] [--dry-run]
+aigit-readfs cow init    --layer <层目录> --store <下层库> --branch <分支> [--mountpoint <挂载点>] [--commit <提交>] [--repo <仓库>]
 ```
 
-后四条是跟主干用的，见 `follow.md`。层目录记着现在用哪个下层（`lower` 文件，挂上和换下层时写），`run`、`mount` 不给 `--lower` 就用它。
+`connect`、`unmount`、`lower`、`swap`、`follow`、`prune`、`init` 是工作树和跟主干用的，见 `follow.md`。层目录记着现在用哪个下层（`lower` 文件）、挂在哪里（`mountpoint` 文件）以及控制套接字路径（`control` 文件），挂上和换下层时原子写入；`run`、`mount` 不给 `--lower` 或 `--mountpoint` 时就用记着的，不受调用方 `$TMPDIR` 变化影响。
 
 - `run`：挂上，在挂载点里跑命令，卸载，输出和 `aigit-readfs run` 同结构的 JSON，但用 `lower` 和 `layer` 代替 `source`。命令的环境里给 `AIGIT_READFS_MOUNT`、`AIGIT_READFS_LOWER` 和 `AIGIT_READFS_LAYER`（不设 `AIGIT_READFS_SOURCE`）。退出码照 `run`。
-- `mount`：挂上以后不退出，先打一行 `{"ok":true,"mountpoint":…,"lower":…,"layer":…,"mount_ms":…}`；标准输出管道提前关掉时先干净卸载再以 141 退出；收到 `SIGINT`、`SIGTERM` 或 `SIGHUP` 才卸载，再打一行带记录的 JSON（`unmounted`、`signal`、`lazy_unmount` 和 `read`、`written` 等五组）。给要在里面干一阵活的 agent 用。
-- `status`：层里一共改了什么，挂着的时候也能看：`{"ok":true,"layer":…,"changed":[…],"deleted":[…],"opaque":[…]}`。三组互不相交：`changed` 是上层现存的文件和符号链接（不算目录）；`deleted` 是确实不再存在的路径（白名单里有且上层里不存在，删掉一个目录只记一条）；`opaque` 是上层重建或改名覆写过的目录（目录还在，但下层同名目录的旧内容被盖住）。编辑器原子保存（`mv .tmp file`）或删后重建的文件只出现在 `changed`，不会误报进 `deleted`。
+- `mount`：挂上以后不退出，先打一行 `{"ok":true,"pid":…,"mountpoint":…,"lower":…,"layer":…,"mount_ms":…}`；标准输出管道提前关掉时先干净卸载再以 141 退出；收到 `SIGINT`、`SIGTERM`、`SIGHUP` 或经控制套接字收到 `stop`（`cow unmount`）才卸载，再打一行带记录的 JSON（`unmounted`、`signal`、`lazy_unmount` 和 `read`、`written` 等五组）。给要在里面干一阵活的 agent 用；对 `cow connect` 建的工作目录，卸载后只传 `<路径>` 即可重挂。
+- `status`：层里一共改了什么，挂着的时候也能看（在写时复制工作目录里可省略 `--layer`）：`{"ok":true,"layer":…,"mountpoint":…,"lower":…,"changed":[…],"deleted":[…],"opaque":[…]}`。三组互不相交：`changed` 是上层现存的文件和符号链接（不算目录）；`deleted` 是确实不再存在的路径（白名单里有且上层里不存在，删掉一个目录只记一条）；`opaque` 是上层重建或改名覆写过的目录（目录还在，但下层同名目录的旧内容被盖住）。编辑器原子保存（`mv .tmp file`）或删后重建的文件只出现在 `changed`，不会误报进 `deleted`。
 
-层目录没有就建。同一个层每次挂到同一个地方（挂载点按层目录的路径定，和 `run` 一样放在 `$TMPDIR/aigit-readfs-<uid>/` 下），同时只能挂一次，第二个报 `busy`（退出码 125）。下层和层目录不能互相套着。进程被杀以后的残留挂载点照样由 `aigit-readfs clean` 或下次挂载清掉。构建产物目录（如 `CARGO_TARGET_DIR`）应放在挂载点外面（每层一份，例如 `<层目录>/target`），原因见下面的“量到的”。
+层目录没有就建。可以用 `--mountpoint` 挂到任意空目录（没有就建），不给时默认挂到 `$TMPDIR/aigit-readfs-<uid>/` 下并把实际路径记进层目录，同一个层之后始终挂回同一处，同时只能挂一次，第二个或目标非空时报 `busy`（退出码 125）。下层、层目录和挂载点不能互相套着。进程被强杀以后的残留挂载点照样由 `aigit-readfs clean`（支持 `--mountpoint` / `--layer` 单独清，默认也会清挂在指定路径上的断连残留）或下次挂载清掉。构建产物目录（如 `CARGO_TARGET_DIR`）应放在挂载点外面（每层一份，例如 `<层目录>/target`），原因见下面的“量到的”。
 
-库：`Mount::cow(下层, 层目录)` 挂上，`lower()`、`layer()` 取两层路径，用法和 `Mount::new` 一样；`aigit_readfs::changes(层目录)` 就是 `status`。
+库：`Mount::cow(下层, 层目录)` 或 `Mount::cow_at(下层, 层目录, 挂载点)` 挂上，`lower()`、`layer()` 取两层路径，用法和 `Mount::new` 一样；`aigit_readfs::changes(层目录)` 就是 `status`；`read_mountpoint(层目录)`、`stop_mount(层目录)`、`clean_mountpoint(挂载点)` 管挂载点与守护进程生命周期。
 
 ## 怎么做的
 
-层目录里有 `tree/`（上层的文件）、`whiteouts`（白名单）、`work/`（复制用的临时文件）、`lower`（现在用哪个下层）和 `lock`（挂着的进程一直锁着）。路径落到哪一层只在 `layers.rs` 一处决定，照穿（`run`）是只有一层的特例，编号表、记录、挂载和清残留都没变。规则：
+层目录里有 `tree/`（上层的文件）、`whiteouts`（白名单）、`work/`（复制用的临时文件）、`lower`（现在用哪个下层）、`mountpoint`（挂在哪里）、`control`（当前控制套接字路径）、`run/ctl`（0700 目录里的控制套接字，路径超长时回退到临时目录）和 `lock`（挂着的进程一直锁着）。路径落到哪一层只在 `layers.rs` 一处决定，照穿（`run`）是只有一层的特例，编号表、记录、挂载和清残留都没变。规则：
 
 - **读**：先找上层，再找下层；下层被白名单盖住的看不见（上层祖先已是普通文件时直接报 `ENOTDIR`，绝不穿透下层目录）。目录的内容是上层的加上下层里上层没有、没被盖住的。
 - **写与校验**：打开来写、截断、改权限属主时间、建硬链接之前，先把文件复制到上层（上面的目录一起建好），再在上层改。`create(O_EXCL)`、`rename`/`exchange`、`link` 都在复制前校验存在性、类型和目录非空等前置条件，失败调用不会在 `tree/` 留下未改动副本。写模式打开（或新建）的上层文件被 `unlink` 后，仍经已打开句柄支持 `ftruncate`、`fchmod`、`futimens`、`fchown`。复制先写到 `work/`，写完再改名进去，中途断了不会留下半个文件，并保留权限和修改时间。

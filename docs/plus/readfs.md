@@ -41,11 +41,11 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 
 照 `timeout`、`git bisect run` 的习惯挑了这几个数。命令自己也可能用它们，要分清就看 JSON 的 `ok`。
 
-另外两条：`aigit-readfs check` 看这台机器能不能挂；`aigit-readfs clean` 卸掉被杀掉的进程留下的挂载点（写时复制的挂载点也一样清）。
+另外两条：`aigit-readfs check` 看这台机器能不能挂；`aigit-readfs clean [--mountpoint <目录> | --layer <目录>]` 卸掉被杀掉的进程留下的挂载点（默认同时清槽位目录和指定路径上的断连残留）。
 
-**写时复制。** `aigit-readfs cow run|mount|status` 把一个层目录叠在一个只读的下层上挂出来：输出统一用 `lower` 和 `layer`（`cow run` 环境给 `AIGIT_READFS_LOWER`、`AIGIT_READFS_LAYER`，不混用 `source`），`cow status` 报告互不相交的 `changed`、`deleted`、`opaque`，详见 `cow/README.md`。
+**写时复制。** `aigit-readfs cow connect|unmount|run|mount|status|lower|swap|follow|prune|init` 把一个层目录叠在一个只读的下层上挂出来：输出统一用 `lower` 和 `layer`（`cow run` 环境给 `AIGIT_READFS_LOWER`、`AIGIT_READFS_LAYER`，不混用 `source`），`cow status` 报告互不相交的 `changed`、`deleted`、`opaque`，并支持指定挂载点、一条命令建可用工作目录和带共享锁保护的旧下层清理，详见 `cow/README.md` 与 `cow/follow.md`。
 
-**库。** `Mount::new(目录)` 挂上（写时复制用 `Mount::cow(下层, 层目录)`），`mountpoint()` 是挂载点，`lower()` 和 `layer()` 给出写时复制的下层与层目录，`record()` 随时拿到目前为止的记录（不用卸载），`unmount()` 卸载并交出记录；丢掉 `Mount` 也会卸载。`check()`、`clean_stale()` 和命令的两条一样。
+**库。** `Mount::new(目录)` 挂上（写时复制用 `Mount::cow(下层, 层目录)` 或 `Mount::cow_at(下层, 层目录, 挂载点)`），`mountpoint()` 是挂载点，`lower()` 和 `layer()` 给出写时复制的下层与层目录，`record()` 随时拿到目前为止的记录（不用卸载），`unmount()` 卸载并交出记录；丢掉 `Mount` 也会卸载。`check()`、`clean_stale()`、`clean_mountpoint()` 和命令的两条一样。
 
 ## 怎么做的
 
@@ -79,4 +79,4 @@ JSON 默认打到标准输出的最后一行（命令自己的输出也在标准
 ## 以后
 
 - **接 `aigit-test`（已做）。** 不编进这个库，只经命令：每块测试用 `aigit-readfs run --dir <测试目录> --out <json>` 跑；读集取 `read`、`stat` 和 `missing`，并进这块以前的读集。`check` 不过就只用依赖图加手写的块。同一个目录总挂到同一个地方，构建缓存一直有效；经挂载跑本仓库的 `cargo test` 慢约 2.2 倍，见 `test.md`。
-- **写时复制（`aigit-readfs cow run|mount|status`，已做）。** 见 `cow/README.md`：路径落到哪一层由 `layers.rs` 一处决定（照穿时只有一层），删除记在白名单（`whiteouts.rs`），编号表、记录、挂载和清残留都没变。不卸载换下层（跟主干）也做了：按提交建下层、挂着换、只让内核丢掉改到的路径，配成 `aigit.followCommand` 跟着主干走，见 `cow/follow.md`。
+- **写时复制（`aigit-readfs cow`，已做）。** 见 `cow/README.md` 与 `cow/follow.md`：路径落到哪一层由 `layers.rs` 一处决定（照穿时只有一层），删除记在白名单（`whiteouts.rs`），编号表、记录、挂载和清残留都没变。已补全指定挂载点与不依赖 `$TMPDIR` 的控制套接字、一条命令 `cow connect`/`unmount`、不卸载换下层（`aigit.followCommand`）以及带共享锁保护的旧下层清理（`cow prune` 与顺带清理）。

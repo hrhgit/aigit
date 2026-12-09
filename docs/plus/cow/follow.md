@@ -4,18 +4,24 @@
 
 ## 怎么用
 
+不写任何配置，一条命令建好、挂好并让 aigit 认领一个写时复制工作目录（也可以经 `aigit readfs cow connect` 转发）：
+
 ```sh
-aigit-readfs cow init --repo <仓库> --layer <层目录> --store <下层库> --branch aigit/<名字>
-aigit-readfs cow mount --layer <层目录> &        # 打出的 mountpoint 就是工作目录
-aigit -C <挂载点> sync                            # 让 aigit 认它（和在别的目录里一样）
+aigit-readfs cow connect /path/to/w2 [--name <名字>]    # 建好即挂在 /path/to/w2，status/publish/跟主干立即可用
+aigit-readfs cow unmount /path/to/w2                    # 停下后台挂载并干净卸载
+aigit-readfs cow mount   /path/to/w2 &                  # 之后要重挂时只传工作目录路径即可
+aigit-readfs cow prune   [--expire 24h] [--dry-run]     # 清理不再使用且过宽限期的旧下层
 ```
 
-- `init`：在下层库里建主干（`--commit`，默认 `refs/aigit/main`）的那一份；在层的挂载点（还没挂、是个空目录）上 `git worktree add --no-checkout -b <分支>`，把 git 写的 `.git` 文件挪进上层；打开 `extensions.worktreeConfig`，在这个工作树的配置里写 `aigit.followCommand`（`<这个程序> cow follow --layer … --store …`）；`git worktree lock` 它（没挂着时挂载点是空的，git 会当它没了，`git worktree prune` 会删）；挂上一次、经挂载点 `git reset` 建索引、卸下。挂载点不是空的（层还挂着、有残留）时报 `busy`。
-- `lower`：在下层库里建一个提交的那一份，`<库>/<提交号>`。给了 `--from <提交>` 而库里有那一份时，两个提交之间没变的文件从那一份硬链接，只写变了的。已经有了就直接用（`reused`）。先建在库里的临时目录，建完一次改名进去。输出 `{"ok":true,"lower":…,"commit":…,"reused":…,"linked":…,"written":…,"ms":…}`。
-- `swap`：把层的下层换成另一个。`--path` 是两个下层不一样的路径。挂着时交给挂着的进程换（`"mounted":true`），没挂着时直接改层目录里记的下层，下次挂上用新的（`"mounted":false`）。输出里 `dropped` 是扔掉的多余副本，`unwhited` 是去掉的白名单。
-- `follow`：给 `aigit.followCommand` 用。标准输入是 aigit 给的 JSON。从现在挂的下层建 `new_main` 的那一份，算两份之间不一样的路径，换上去。成了退出码 0、打一行 JSON（`swap` 的输出加 `built`、`paths`、`follow_ms`）；没成按插件的出错格式打一行、退出码非 0。
+- `connect`：照 `aigit connect` 校验名字（第一段不能是 `main`、`v`、`cand`、`abandoned`，分支 `aigit/<名字>`），从中心取当前主干提交。默认下层库在 `<数据目录>/cow/lowers`（git 配置 `aigit.cowStore` 可改），默认层目录在工作树自己的 git 目录 `<gitdir>/aigit-cow`。建下层（自动挑库里已有提交硬链接）、`git worktree add --no-checkout`、把 `.git` 挪进上层（支持跨文件系统）、配 `aigit.followCommand` / `aigit.cowLayer` / `aigit.cowStore` 并锁工作树、独立会话（`setsid`）起后台 `cow mount` 挂到 `<路径>`、经挂载点 `git reset` 建索引、调 `aigit sync` 认领（若期间主干前进则顺手把下层换到新主干保持上层干净）。中途任一步失败自动回滚挂载、工作树和分支。输出兼容 `aigit connect --json`（`ok`、`path`、`branch`、`base`），另带 `layer`、`lower`、`store`、`pid` 和各步耗时。
+- `unmount`：按 `--layer` 或工作目录路径找到层，经控制套接字发 `stop` 让守护进程干净卸载并等锁释放；若守护进程已被强杀则顺手清理断连挂载点。
+- `init`：底层分步入口，只建工作树和索引、不留后台挂载进程，支持 `--mountpoint <目录>` 指定挂载点，同样记下 `aigit.cowLayer`、`aigit.cowStore` 和 `<layer>/mountpoint`。
+- `lower`：在下层库里建一个提交的那一份，`<库>/<提交号>`。给了 `--from <提交>` 而库里有那一份时，两个提交之间没变的文件从那一份硬链接，只写变了的。已经有了就直接用（`reused`）。先建在库里带目录锁的临时目录，建完一次改名进去。输出 `{"ok":true,"lower":…,"commit":…,"reused":…,"linked":…,"written":…,"ms":…}`。
+- `swap`：把层的下层换成另一个。`--path` 是两个下层不一样的路径。挂着时经 `<layer>/control` 交给挂着的进程换（`"mounted":true`），没挂着时直接改层目录里记的下层，下次挂上用新的（`"mounted":false`）。输出里 `dropped` 是扔掉的多余副本，`unwhited` 是去掉的白名单。
+- `follow`：给 `aigit.followCommand` 用。标准输入是 aigit 给的 JSON。从现在挂的下层建 `new_main` 的那一份，算两份之间不一样的路径，**只在线换上去**（层未挂着时报 `unmounted`，绝不离线改写 `<layer>/lower` 以免和工作树 HEAD 脱节）。换完后下层数超过 `aigit.cowAutoPrune`（默认 32，0 关闭）且距上次自动清理满 5 分钟时，非阻塞顺带清理过期的旧下层。成了退出码 0、打一行 JSON（`swap` 的输出加 `built`、`paths`、`follow_ms`，顺带清了旧下层时再加 `pruned`）；没成按插件的出错格式打一行、退出码非 0。
+- `prune`：清理下层库里不再被引用的过期旧下层和强杀留下的孤儿 `.tmp-*` 目录。宽限期支持 `now`、`0`、秒数或 `s`/`m`/`h`/`d`/`w` 后缀，默认读 `aigit.cowPruneExpire`（默认 `24h`）；`--dry-run` 只看结果不删；`--layer` 可额外保护不经 git 工作树挂的层。输出 `{"ok":true,"store":…,"dry_run":…,"expire_secs":…,"pruned":[…],"pruned_tmp":[…],"kept":{"main":…,"referenced":…,"mounted":…,"recent":…},"ms":…}`。
 
-库：`aigit_readfs::swap(层目录, 新下层, 旧下层, 路径)`、`aigit_readfs::lower::build(仓库, 库, 提交, 从哪个提交)`、`aigit_readfs::read_lower(层目录)`、`aigit_readfs::cow_mountpoint(层目录)`。
+库：`aigit_readfs::swap`、`swap_online`、`stop_mount`、`wait_unmounted`、`read_lower`、`read_mountpoint`、`cow_mountpoint`、`clean_mountpoint`、`lower::build`、`lower::prune`、`lower::auto_prune_if_needed`。
 
 ## 怎么做的
 
@@ -27,7 +33,9 @@ aigit -C <挂载点> sync                            # 让 aigit 认它（和在
 
 比对用的“旧下层”是 aigit 说的旧主干那一份（不是现在挂的那份时，`follow` 先建它），所以 `sync` 写进来的副本也认得出。
 
-**不卸载。** `cow mount` 挂上时在每个用户自己的挂载点目录里开一个 Unix 套接字（`<层路径的哈希>.ctl`），一问一答各一行 JSON。换完、放开锁以后，让内核丢掉这些路径的名字和属性、页缓存，和它们上级目录的属性。上级目录还在的不丢它的名字：丢一个目录的名字，内核会把它下面的名字全丢掉，下一次扫整个目录就冷了（量的时候 100 个文件分在 40 个目录里，跟一次从 0.3 秒变成 2.7 秒，就是这个）。打开着的文件、当前目录不受影响：读的还是旧下层的那个文件。
+**不卸载，也不靠 `$TMPDIR`。** `cow mount` 挂上时把挂载点路径原子写进 `<layer>/mountpoint`，把控制套接字（优先放 0700 权限的 `<layer>/run/ctl`，路径超 100 字节再回退到临时目录）路径原子写进 `<layer>/control`。换下层（`swap` / `follow`）和停下（`unmount`）都读 `<layer>/control`（一问一答各一行 JSON），调用方 `$TMPDIR` 不同照样找得到；强杀后探断连用 `statfs`（`ENOTCONN`）而不用 `lstat`（避免命中 60 秒属性缓存误判为活挂载）。换完、放开锁以后，让内核丢掉这些路径的名字和属性、页缓存，和它们上级目录的属性。上级目录还在的不丢它的名字：丢一个目录的名字，内核会把它下面的名字全丢掉，下一次扫整个目录就冷了（量的时候 100 个文件分在 40 个目录里，跟一次从 0.3 秒变成 2.7 秒，就是这个）。打开着的文件、当前目录不受影响：读的还是旧下层的那个文件。
+
+**旧下层清理与活挂载保护。** 参照 `git gc` / `git worktree prune`：先按引用保留当前主干（`refs/aigit/main`）、仓库所有工作树（扫描 `<common_dir>/worktrees/*/` 的 `aigit-cow` 与 `config.worktree`，不管挂着还是卸着）以及 `--layer` 记着的下层；未被引用的再按宽限期判断（取下层目录和锁文件里较新的修改时间，卸载和换下层释放锁时会刷新锁文件时间）。最关键一层由内核锁兜底：每个下层对应 `<库>/.locks/<提交>.lock`，挂载、换下层、硬链接构建期间持共享锁（`flock(LOCK_SH)`，拿锁后核对 `dev`/`ino` 防止删旧锁文件造成的锁分裂）；`cow prune` 删除前先非阻塞抢排他锁（`LOCK_EX | LOCK_NB`），抢不到就跳过（算 `kept.mounted`），抢到后先原位改名成 `.trash-*` 并删锁文件再放锁删目录。只要还有活进程在用，哪怕传 `--expire 0`、未登记任何工作树、并发清理，都不可能删掉正在使用的下层；进程强杀后内核自动放锁，不会卡住清理。构建中的 `.tmp-*` 目录本身也持目录排他锁，不会被并发清理误删。
 
 **中途断了。** 顺序是先记下新下层（层目录里的 `lower` 文件，写完落盘再改名），再扔副本和白名单，最后在内存里换。挂着的进程死了就是卸了；再挂上用的是新下层，`follow` 再来一次（同一份输入）照旧下层比对，能接着做完。
 
@@ -40,11 +48,14 @@ aigit -C <挂载点> sync                            # 让 aigit 认它（和在
 - **超时。** `aigit.followTimeout`，默认 120 秒，连同起的进程一起杀。处理队列的程序一个目录一个目录地走，慢的程序拖着后面的目录；换下层本身是几毫秒，慢的是第一次建下层。
 - **只有自动跟主干叫它。** 在目录里 `sync`、`merge`、`abandon` 还是 aigit 自己写文件（要合并、写冲突标记），写的文件被复制到上层；下次换下层时和主干一样的副本被扔掉，上层又只剩自己的改动。
 - **和 aigit-agent 的时机。** “没人在用”只看 aigit 的命令、在等落地的 `land`、`aigit-wait.lock`（aigit-agent 只在后台命令跑着时拿）和 `aigit hold`。agent 前台的一次工具调用（比如前台跑的 `cargo test`）没人占着，跑到一半主干可能换进来；换下层只是比写文件快得多，不是不会撞上。要护住就在跑之前 `aigit hold --key <名字> --for <秒>`。这次没改 aigit-agent。
+- **建目录在插件侧做成一条命令。** `git worktree add` 只有检出后的 `post-checkout` 钩子，没有替换检出本身的扩展点；在插件里提供 `aigit-readfs cow connect`（即 `aigit readfs cow connect`）已能一条命令零配置建好可用的写时复制目录，不必改内核。如果以后希望普通 `aigit connect` 也按仓库配置透明建写时复制目录，再在内核开外部建目录接口。
 - **缓存放久一点。** 写时复制时名字和属性在内核里留 60 秒（照穿 1 秒）：aigit 跟一次主干要把目录扫两遍（判断前记快照，看完再重读改到的路径），留 1 秒时每次都是冷的。
 
 ## 量到的
 
-2026-12-08 实测，WSL2，32 核，负载 7–20（别的 agent 在编译）。一个合成的仓库，2000 个文件分在 40 个目录里，每个 2 KB。三个仓库各一套：只有落地的 `w1`；再加一个普通目录 `w2`；再加一个写时复制的 `w2`（挂着）。`w1` 落地一个改了 N 个文件的版本，量 `aigit queue run`（落地加跟主干）多久，减去只有 `w1` 的那一套，就是跟一个目录的开销。每格三次。原始数据和脚本在工作目录外面，没进仓库。
+2026-12-08 实测，WSL2，32 核。原始数据和脚本在工作目录外面，没进仓库。
+
+**跟主干**（负载 7–20，2000 个文件分 40 个目录，每文件 2 KB；量 `aigit queue run` 减去只有 `w1` 的一套，每格三次）：
 
 | 主干改的文件数 | 普通目录 | 写时复制的目录 | 其中 `cow follow` 自己 |
 |---|---|---|---|
@@ -53,13 +64,26 @@ aigit -C <挂载点> sync                            # 让 aigit 认它（和在
 | 100 | 0.04–0.05 秒 | 0.21–0.26 秒 | 95–119 毫秒 |
 | 1000 | 0.12–0.20 秒 | 0.63–1.08 秒 | 167–233 毫秒 |
 
-- 换下层本身 6–22 毫秒，和改了多少文件关系不大。
-- 写时复制的目录跟一次反而比普通目录慢零点几秒：aigit 读这个目录都要经挂载点到用户态转一圈（判断前记快照扫一遍，换完重读改到的那些文件），多起了程序和几个 git；建一份下层要把没变的 2000 个文件都硬链接一遍（几十毫秒）。普通目录只是 git 在本地盘上写 N 个文件。
-- 省下的是别的：上层一直只有自己的改动（量完上层里只有 `.git` 和自己加的文件），不随主干变大；下层几个目录共用，一个提交一份，没变的文件是硬链接，不占第二份空间。
-- 改之前量的：上级目录的名字也让内核丢掉时，100 个文件 2.7–2.9 秒；缓存留 1 秒、换完把整个目录再扫一遍时，1000 个文件 1.4–4.2 秒。
+- 换下层本身 6–22 毫秒，和改了多少文件关系不大；慢的零点几秒主要是 FUSE 扫描与硬链接，省下的是上层始终只留自己改动与下层共享空间。
+- 改之前量的：上级目录名字也丢时 100 文件 2.7–2.9 秒；缓存 1 秒且全扫时 1000 文件 1.4–4.2 秒。
+
+**建目录（`cow connect` 对比 `aigit connect`）**（release 构建，负载 12–13，合成仓每文件 2 KB 分 40 目录，各 5 次）：
+
+| 仓库规模 | `aigit connect` | `cow connect` 首次（含建下层） | `cow connect` 复用下层 | 其中建索引 / 挂上 / `sync` |
+|---|---|---|---|---|
+| 450 文件 | 67–100 毫秒 | 377 毫秒（建下层 47 毫秒） | 333–372 毫秒 | 144–179 / 40–72 / 55–76 毫秒 |
+| 2000 文件 | 137–161 毫秒 | 996 毫秒（建下层 164 毫秒） | 683–899 毫秒 | 479–702 / 40–71 / 63–87 毫秒 |
+
+- `cow connect` 的大头是首次经冷 FUSE 跑 `git reset` 建索引（60 秒缓存随后被 `aigit sync` 复用，所以认领只花 55–87 毫秒）。省的仍是磁盘检出空间，建目录耗时在 1 秒内。
+
+**清理 50 份下层（`cow prune`）**（release 构建，负载 11–12，50 份中 1 份为主干、49 份为过期旧下层，每格 3 次）：
+
+| 每份文件数 | `--dry-run`（50 份） | 全部在宽限期内（保留 50 份） | 实删 49 份（`--expire 0`） |
+|---|---|---|---|
+| 450 文件 | 22–33 毫秒（进程内 4–8 毫秒） | 18–27 毫秒（进程内 4–12 毫秒） | 128–156 毫秒（进程内 108–142 毫秒） |
+| 2000 文件 | 25–31 毫秒（进程内 8–9 毫秒） | 24–47 毫秒（进程内 7–14 毫秒） | 432–516 毫秒（进程内 408–498 毫秒） |
 
 ## 没做的
 
-- 下层库不清理：一个主干提交一份，旧的一直留着（没变的文件是硬链接，每份只多占目录项和变了的文件）。
-- 挂载点放在 `$TMPDIR/aigit-readfs-<uid>/` 下，工作树的路径跟着它；挂和用的进程 `$TMPDIR` 不一样就找不到。没加“挂到指定路径”。
 - 没挂着的时候挂载点是空的，`.git` 文件在上层里：git 和 aigit 都不认它是工作树，自动跟主干也跳过它，挂上以后再跟。
+- 普通 `aigit connect <路径>` 仍建普通目录；需要写时复制目录用 `aigit-readfs cow connect <路径>`（或 `aigit readfs cow connect <路径>`）。
