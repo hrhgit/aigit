@@ -805,7 +805,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             if cli.json && !has_json_flag(args.iter().skip(1).map(OsString::as_os_str)) {
                 args.insert(1.min(args.len()), "--json".into());
             }
-            external(&dir, &args)
+            external(&dir, cli.dir.is_some(), &args)
         }
     }
 }
@@ -814,7 +814,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
 /// the program `aigit-<name>`, found the way the plugins named for a point
 /// are (`hook::locate`), so that one plugin is the same program wherever it
 /// is called from.
-fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
+fn external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result<Out> {
     let name = args
         .first()
         .map(|a| a.to_string_lossy().into_owned())
@@ -840,7 +840,7 @@ fn external(dir: &Path, args: &[OsString]) -> Result<Out> {
     };
     let mut cmd = platform::hook_command(&path);
     cmd.args(&args[1.min(args.len())..]).current_dir(dir);
-    hook::as_command(&mut cmd);
+    hook::as_command(&mut cmd, switched_dir);
     match cmd.status() {
         Ok(status) => Ok(Out {
             value: Value::Null,

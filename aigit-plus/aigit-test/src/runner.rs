@@ -3,7 +3,6 @@
 
 use crate::junit::TestCase;
 use crate::{Error, Result, platform};
-use aigit_plugin_kit::git::LOCATION_VARS;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
@@ -71,12 +70,8 @@ pub fn execute_command(
     }
 
     // Clear repository/hook overrides so test commands interact cleanly with `test_dir`.
-    for var in LOCATION_VARS
-        .iter()
-        .chain(&["AIGIT_HOOK", "AIGIT_NESTED", "AIGIT_DIR", "AIGIT_EXE"])
-    {
-        cmd.env_remove(var);
-    }
+    aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
+    cmd.env_remove("AIGIT_EXE");
 
     platform::own_group(&mut cmd);
     let spawned = cmd.spawn();

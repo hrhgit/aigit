@@ -59,25 +59,16 @@ fn parse_batch_check_line(line: &str, expected_kind: &str) -> Option<String> {
 }
 
 impl Repo {
-    /// 从 `start` 找仓库；数据目录优先取环境变量 `AIGIT_DIR`。
+    /// 从 `start` 找仓库；数据目录固定为 `<git 公共目录>/aigit`（与内核一致，不读 `AIGIT_DIR`）。
     pub fn discover(start: &Path) -> Result<Self> {
         let git = Git::discover(start, false)?;
         Ok(Self::from_git(git))
     }
 
-    /// 从 `start` 找仓库，数据目录用明确给出的 `data_dir`，不读环境变量 `AIGIT_DIR`。
-    /// 在进程里建图的测试和别的插件用它，免得被外面的 `AIGIT_DIR` 带到别的仓库的缓存上
-    /// （正式的命令照 git 认 `GIT_DIR` 的做法，仍用 `discover` 认 `AIGIT_DIR`）。
+    /// 从 `start` 找仓库，数据目录用明确给出的 `data_dir`（测试隔离只读目录等用）。
     pub fn open(start: &Path, data_dir: &Path) -> Result<Self> {
         let mut git = Git::discover(start, false)?;
         git.data_dir = data_dir.to_path_buf();
-        Ok(Self::from_git(git))
-    }
-
-    /// 从 `start` 找仓库，数据目录用默认的 `<git 公共目录>/aigit`，不读环境变量 `AIGIT_DIR`。
-    pub fn open_default(start: &Path) -> Result<Self> {
-        let mut git = Git::discover(start, false)?;
-        git.data_dir = git.common_dir.join("aigit");
         Ok(Self::from_git(git))
     }
 

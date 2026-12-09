@@ -52,12 +52,7 @@ impl PipeLink {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        for var in aigit_plugin_kit::git::LOCATION_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env_remove("AIGIT_DIR")
-            .env_remove("AIGIT_HOOK")
-            .env_remove("AIGIT_NESTED");
+        aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
         let mut child = cmd
             .spawn()
             .map_err(|e| crate::Error::new("offline", format!("起不来连服务器的程序：{e}")))?;

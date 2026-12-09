@@ -227,10 +227,7 @@ pub fn start(git: &Git, start: &Path) -> Result<Value> {
     let cwd = workdir(git, start);
     let cwd_text = cwd.to_string_lossy().into_owned();
     let aigit = aigit_plugin_kit::aigit::exe();
-    let envs = [
-        ("AIGIT_EXE", aigit.as_os_str()),
-        ("AIGIT_DIR", git.data_dir.as_os_str()),
-    ];
+    let envs = [("AIGIT_EXE", aigit.as_os_str())];
     let exe = std::env::current_exe()?;
     let args = ["-C", &cwd_text, "_serve", "--nonce", &nonce];
     let pid = platform::spawn_detached(&exe, &args, &cwd, &paths.log, &envs)?;

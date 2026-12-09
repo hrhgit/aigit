@@ -6,6 +6,25 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+/// hook 与隔离上下文环境变量（与内核及 `docs/plugins/environment.md` 同一份 4 项清单）。
+/// 脱离当前调用活在后台的程序（守护进程、worker、远端 `serve` 管道）启动前统一清掉这 4 个。
+pub const HOOK_ENV_VARS: [&str; 4] = [
+    "AIGIT_DIR",
+    "AIGIT_HOOK",
+    "AIGIT_NESTED",
+    "AIGIT_IN_PLUGIN_STATUS",
+];
+
+/// 清掉会带偏子进程仓库定位和 hook 上下文的环境变量（7 项 `LOCATION_VARS` + 4 项 `HOOK_ENV_VARS`）。
+pub fn clear_detached_env(cmd: &mut Command) {
+    for var in crate::git::LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    for var in HOOK_ENV_VARS {
+        cmd.env_remove(var);
+    }
+}
+
 /// 叫起我们的那个 aigit（`AIGIT_EXE`）；没有就用 PATH 上的。
 pub fn exe() -> OsString {
     match std::env::var_os("AIGIT_EXE") {
@@ -14,13 +33,14 @@ pub fn exe() -> OsString {
     }
 }
 
-/// 在 `cwd` 里准备一条 aigit 命令，去掉全部指向别处仓库的 git 环境变量。
+/// 在 `cwd` 里准备一条 aigit 命令，去掉全部指向别处仓库的 git 环境变量和 `AIGIT_DIR`。
 pub fn command(cwd: &Path) -> Command {
     let mut cmd = Command::new(exe());
     cmd.current_dir(cwd);
     for var in crate::git::LOCATION_VARS {
         cmd.env_remove(var);
     }
+    cmd.env_remove("AIGIT_DIR");
     cmd
 }
 
@@ -363,6 +383,10 @@ mod tests {
                 "aigit::command did not strip {var}: {removed:?}"
             );
         }
+        assert!(
+            removed.iter().any(|k| k == "AIGIT_DIR"),
+            "aigit::command did not strip AIGIT_DIR: {removed:?}"
+        );
     }
 
     #[test]

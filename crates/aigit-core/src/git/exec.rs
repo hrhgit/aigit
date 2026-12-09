@@ -6,6 +6,18 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 
+/// Environment variables that redirect git to another repository or object store.
+/// Canonical list is documented in `docs/plugins/environment.md` (shared with `aigit-plugin-kit`).
+pub const LOCATION_VARS: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
 pub struct RawOut {
     pub code: i32,
     pub stdout: Vec<u8>,
@@ -52,13 +64,7 @@ impl Git {
             None => c.arg("--git-dir").arg(&self.common),
         };
         // Do not let a surrounding git process (a hook, an alias) redirect us.
-        for k in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_COMMON_DIR",
-            "GIT_PREFIX",
-        ] {
+        for k in LOCATION_VARS {
             c.env_remove(k);
         }
         c.env("GIT_TERMINAL_PROMPT", "0");

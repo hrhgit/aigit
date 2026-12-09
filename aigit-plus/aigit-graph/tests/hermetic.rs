@@ -1,5 +1,5 @@
-//! 测试在进程里建图时不受外面的 `AIGIT_DIR` 影响：`Repo::open` 用明确给出的数据目录，
-//! 正式命令用的 `Repo::discover` 照旧认 `AIGIT_DIR`。
+//! 测试在进程里建图时不受外面的 `AIGIT_DIR` 影响：`Repo::discover` 与 `Repo::open` 都不读
+//! 环境变量 `AIGIT_DIR`，数据目录固定为 `<git 公共目录>/aigit`（或 `Repo::open` 显式给的目录）。
 //!
 //! 进程里改环境变量会影响同时跑的别的测试，所以把自己再起一遍、只在子进程里设 `AIGIT_DIR`。
 
@@ -48,7 +48,7 @@ fn open_ignores_outer_aigit_dir() {
 
 /// 子进程里：外面设了 `AIGIT_DIR`。
 fn child() {
-    let outer = std::path::PathBuf::from(std::env::var_os("AIGIT_DIR").unwrap());
+    let _outer = std::path::PathBuf::from(std::env::var_os("AIGIT_DIR").unwrap());
     let lab = Lab::new("hermetic");
     let commit = lab.git(&lab.repo(), &["rev-parse", common::MAIN]);
 
@@ -58,13 +58,8 @@ fn child() {
     assert!(g.stats.parsed_blobs > 0, "{:?}", g.stats);
     assert!(!lab.cache_files().is_empty());
 
-    let default = Repo::open_default(&lab.repo()).unwrap();
-    assert_eq!(default.cache_dir(), lab.cache_dir());
-
-    // 正式的命令照 git 认 `GIT_DIR` 的做法，在它自己的仓库里运行时仍认 `AIGIT_DIR`
-    // （`aigit_plugin_kit::git::Git::discover`：目标就是当前目录所在的仓库时才用）。
-    // 子进程里只跑这一个测试，改当前目录不影响别的测试。
+    // 即使在目标仓库目录里设了外部 `AIGIT_DIR`，`Repo::discover` 也始终用 `<git 公共目录>/aigit`。
     std::env::set_current_dir(lab.repo()).unwrap();
     let discovered = Repo::discover(&lab.repo()).unwrap();
-    assert_eq!(discovered.cache_dir(), outer.join("graph"));
+    assert_eq!(discovered.cache_dir(), lab.cache_dir());
 }

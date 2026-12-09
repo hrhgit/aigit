@@ -306,9 +306,7 @@ fn spawn_mount_daemon(lower: &Path, layer: &Path, mountpoint: &Path) -> Result<(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(log));
-    for var in git::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
+    aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
     signal::prepare_detached(&mut cmd);
     let mut child = cmd
         .spawn()

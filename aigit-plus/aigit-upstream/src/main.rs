@@ -126,7 +126,8 @@ fn dispatch(cli: &Cli) -> Result<i32> {
         serve::serve(repo)?;
         return Ok(0);
     }
-    let git = Git::discover(&cli.global.start()?, false)?;
+    let keep_env = matches!(cli.cmd, Some(Cmd::PreLand));
+    let git = Git::discover(&cli.global.start()?, keep_env)?;
     let g = &cli.global;
     match &cli.cmd {
         None => {

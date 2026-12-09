@@ -24,8 +24,9 @@ pub fn on_path(name: &str) -> Option<PathBuf> {
 }
 
 /// 在后台起 `exe args…`：比叫它的程序活得久，不占调用者的标准输入输出（Windows 上会清掉
-/// 自身标准句柄的 `HANDLE_FLAG_INHERIT`，免得管道被子进程拉着不关）。输出接在 `log` 后面。
-/// 返回新进程的 PID。
+/// 自身标准句柄的 `HANDLE_FLAG_INHERIT`，免得管道被子进程拉着不关）。启动前自动清掉指路的
+/// git 环境变量和 hook 上下文变量（`LOCATION_VARS` + `HOOK_ENV_VARS`），再应用调用方显式
+/// 给出的 `envs`。输出接在 `log` 后面。返回新进程的 PID。
 pub fn spawn_detached(
     exe: &Path,
     args: &[&str],
@@ -41,6 +42,7 @@ pub fn spawn_detached(
     }
     let out = File::options().create(true).append(true).open(log)?;
     let mut cmd = Command::new(exe);
+    crate::aigit::clear_detached_env(&mut cmd);
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -398,5 +400,93 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spawn_detached_clears_inherited_hook_and_git_location_env() {
+        const PARENT: &str = "AIGIT_KIT_DETACHED_PARENT";
+        const WORKER: &str = "AIGIT_KIT_DETACHED_WORKER";
+        if std::env::var_os(WORKER).is_some() {
+            for k in [
+                "AIGIT_HOOK",
+                "AIGIT_NESTED",
+                "AIGIT_DIR",
+                "AIGIT_IN_PLUGIN_STATUS",
+                "GIT_DIR",
+                "GIT_PREFIX",
+            ] {
+                println!("{k}={}", std::env::var(k).unwrap_or_default());
+            }
+            return;
+        }
+        if let Some(log) = std::env::var_os(PARENT) {
+            let log = std::path::PathBuf::from(log);
+            let exe = std::env::current_exe().unwrap();
+            spawn_detached(
+                &exe,
+                &[
+                    "platform::tests::spawn_detached_clears_inherited_hook_and_git_location_env",
+                    "--exact",
+                    "--nocapture",
+                ],
+                &std::env::temp_dir(),
+                &log,
+                &[(WORKER, OsStr::new("1"))],
+            )
+            .expect("spawn_detached worker");
+            return;
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "aigit-kit-detached-env-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let log = tmp.join("worker.log");
+
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "platform::tests::spawn_detached_clears_inherited_hook_and_git_location_env",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(PARENT, &log)
+            .env("AIGIT_HOOK", "pre-land")
+            .env("AIGIT_NESTED", "1")
+            .env("AIGIT_DIR", "/poison/aigit")
+            .env("AIGIT_IN_PLUGIN_STATUS", "1")
+            .env("GIT_DIR", "/poison/git")
+            .env("GIT_PREFIX", "sub/")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::fs::read_to_string(&log)
+                .unwrap_or_default()
+                .contains("GIT_PREFIX=")
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let body = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&tmp);
+        for line in [
+            "AIGIT_HOOK=",
+            "AIGIT_NESTED=",
+            "AIGIT_DIR=",
+            "AIGIT_IN_PLUGIN_STATUS=",
+            "GIT_DIR=",
+            "GIT_PREFIX=",
+        ] {
+            assert!(
+                body.lines().any(|l| l == line),
+                "expected clean `{line}` in detached worker log:\n{body}"
+            );
+        }
     }
 }

@@ -35,13 +35,9 @@ impl Ran {
     }
 }
 
-/// 构造一条 `aigit` 子进程命令：清掉 git 仓库定位变量，配了 `path_env` 就覆盖 `PATH`。
+/// 构造一条 `aigit` 子进程命令：清掉 git 仓库定位变量和 `AIGIT_DIR`，配了 `path_env` 就覆盖 `PATH`。
 pub fn aigit_command(cwd: &Path, path_env: Option<&OsStr>) -> Command {
-    let mut cmd = Command::new(aigit_plugin_kit::aigit::exe());
-    cmd.current_dir(cwd);
-    for var in aigit_plugin_kit::git::LOCATION_VARS {
-        cmd.env_remove(var);
-    }
+    let mut cmd = aigit_plugin_kit::aigit::command(cwd);
     if let Some(path) = path_env {
         cmd.env("PATH", path);
     }

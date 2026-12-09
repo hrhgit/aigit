@@ -25,8 +25,8 @@
 ## 怎么用
 
 - **库（`aigit-plus/aigit-graph`）。** 像 `aigit-plugin-kit` 那样编进要用的插件，插件仍然能单独装、单独拿掉。主要接口：
-  - `Repo::discover` / `Repo::from_git`：找仓库和 `<AIGIT_DIR>/graph/`。`discover` 照 git 认 `GIT_DIR` 的做法认环境变量 `AIGIT_DIR`（目标就是当前目录所在的仓库时才用，见 `aigit-plugin-kit` 的 `Git::discover`），正式的命令用它。
-  - `Repo::open(起点, 数据目录)` / `Repo::open_default(起点)`：不读 `AIGIT_DIR`，数据目录明确给出或用默认的 `<git 公共目录>/aigit`。在进程里建图的测试用它：上一波测试进程继承了外面的 `AIGIT_DIR`，用了真仓库的缓存，也把它写脏了。
+  - `Repo::discover` / `Repo::from_git`：找仓库和 `<git 公共目录>/aigit/graph/`。数据目录固定为 `<git 公共目录>/aigit`，不读环境变量 `AIGIT_DIR`（见 `aigit-plugin-kit` 的 `Git::discover`）。
+  - `Repo::open(起点, 数据目录)`：使用显式指定的数据目录（供只读缓存目录等测试用）。
   - `Graph::empty`：什么文件都没有的图，里面的文件都算“不知道”，给测试和不想建图的地方用。
   - `Graph::build` / `Graph::build_with` / `Graph::build_opt`：算一个提交的图（优先命中或增量更新整树快照）；`Graph::update` / `Graph::update_in_place`：基于已有图按 `git diff-tree` 增量更新到新提交（不复制基底倒排表，完整提交号跳过 `rev-parse`）。
   - `Graph::has_def` / `Graph::has_ref` / `Graph::has_symbol`：O(1) 不复制的存在性查询；`Graph::defs_of` / `Graph::refs_of`：查一个名字在哪定义、被谁引用。
@@ -77,4 +77,4 @@ aigit graph [-C <目录>] gc
 3. 解析不了的文件：测试分块整套跑，交叉检查按文本查（交叉检查这一半在 `aigit-crosscheck/tests/graph_names.rs`）。
 4. 一个改动改了签名，另一个在途改动按旧签名新写了调用：两边各收到话，挂在对的文件上；改签名的一方先落地、后落地各一遍（`aigit-crosscheck/tests/signature.rs`）。
 5. 几万个文件的仓库：第一次建图要多久，之后每个改动增量算要多久，量出来写进 `performance/graph.md`。
-6. 测试在进程里建图，外面设了 `AIGIT_DIR` 也不受影响（`aigit-graph/tests/hermetic.rs`）。
+6. `Repo::discover` 与 `Repo::open` 均不受外部 `AIGIT_DIR` 环境变量污染（`aigit-graph/tests/hermetic.rs`）。

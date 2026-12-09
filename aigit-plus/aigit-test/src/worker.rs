@@ -45,10 +45,7 @@ pub fn spawn_worker(repo: &Repo) -> Result<()> {
         &["-C", &common, "_worker"],
         &repo.common_dir,
         &repo.state_dir.join("worker.log"),
-        &[
-            ("AIGIT_EXE", &aigit_exe),
-            ("AIGIT_DIR", repo.data_dir.as_os_str()),
-        ],
+        &[("AIGIT_EXE", &aigit_exe)],
     )?;
     Ok(())
 }

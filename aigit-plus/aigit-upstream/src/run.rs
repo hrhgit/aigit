@@ -48,10 +48,7 @@ impl Runner {
             .unwrap_or_else(aigit_plugin_kit::aigit::exe);
         let mut cmd = Command::new(exe);
         cmd.args(args).current_dir(&self.cwd);
-        for var in git::LOCATION_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env_remove("AIGIT_DIR").env_remove("AIGIT_HOOK");
+        aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
         self.with_envs(cmd)
     }
 

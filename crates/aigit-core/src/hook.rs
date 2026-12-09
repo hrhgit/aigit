@@ -195,18 +195,6 @@ impl Program {
 /// again (which would ask it again).
 pub const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
 
-/// Where git is told to look by the environment. A program of ours runs in
-/// a repository it is given, never in the one its caller happened to be in.
-const GIT_PLACES: [&str; 7] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_PREFIX",
-];
-
 /// Where a repository's things are, for a program run for it: its data
 /// directory and git's common directory. Plain paths, so threads share it.
 #[derive(Clone, Debug)]
@@ -240,15 +228,22 @@ pub enum Called {
     Follow,
 }
 
-/// The environment of a plugin run as `aigit <name> …`: the caller's, with
-/// `AIGIT_EXE` and without a data directory of ours (one left from whoever
+/// The environment of a plugin run as `aigit [-C <dir>] <name> …`: the
+/// caller's, with `AIGIT_EXE` and without `AIGIT_DIR` (one left from whoever
 /// ran this aigit would name another repository than the one the plugin
-/// finds from where it runs).
-pub fn as_command(cmd: &mut Command) {
+/// finds from where it runs). When `-C <dir>` was given (`switched_dir`),
+/// git location variables are cleared too so the plugin targets `<dir>`
+/// instead of a caller's `GIT_DIR`.
+pub fn as_command(cmd: &mut Command, switched_dir: bool) {
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("AIGIT_EXE", exe);
     }
     cmd.env_remove("AIGIT_DIR");
+    if switched_dir {
+        for key in crate::git::LOCATION_VARS {
+            cmd.env_remove(key);
+        }
+    }
 }
 
 impl Called {
@@ -258,7 +253,7 @@ impl Called {
         if let Ok(exe) = std::env::current_exe() {
             cmd.env("AIGIT_EXE", exe);
         }
-        for key in GIT_PLACES {
+        for key in crate::git::LOCATION_VARS {
             cmd.env_remove(key);
         }
         cmd.env("AIGIT_DIR", &at.data_dir)
@@ -461,5 +456,49 @@ mod tests {
         assert_eq!(tail("abcdef", 3), "def");
         assert_eq!(tail("ab", 3), "ab");
         assert_eq!(tail("一二三四", 2), "三四");
+    }
+
+    #[test]
+    fn env_cleanup_lists_match_documented_single_source() {
+        let doc = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/plugins/environment.md");
+        let text = std::fs::read_to_string(&doc)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", doc.display()));
+        let extract = |prefix: &str| -> Vec<String> {
+            let line = text
+                .lines()
+                .find(|l| l.starts_with(prefix))
+                .unwrap_or_else(|| {
+                    panic!("missing line starting with {prefix:?} in {}", doc.display())
+                });
+            let after = line.split_once('：').expect("colon").1;
+            let list_part = after.split('。').next().unwrap_or(after);
+            list_part
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .map(str::to_string)
+                .collect()
+        };
+        let doc_git = extract("- **指路的 git 变量");
+        let code_git: Vec<String> = crate::git::LOCATION_VARS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            code_git, doc_git,
+            "LOCATION_VARS drifted from environment.md"
+        );
+
+        let doc_hook = extract("- **hook 与隔离上下文变量");
+        let code_hook = vec![
+            "AIGIT_DIR".to_string(),
+            crate::queue::IN_HOOK.to_string(),
+            crate::git::NESTED.to_string(),
+            IN_PLUGIN_STATUS.to_string(),
+        ];
+        assert_eq!(
+            code_hook, doc_hook,
+            "hook env vars drifted from environment.md"
+        );
     }
 }

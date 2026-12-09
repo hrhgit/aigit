@@ -8,7 +8,7 @@ mod merge;
 mod read;
 mod write;
 
-pub use exec::{Out, RawOut};
+pub use exec::{LOCATION_VARS, Out, RawOut};
 pub use merge::Merge;
 pub use read::parse_actor;
 

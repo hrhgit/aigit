@@ -350,3 +350,75 @@ fn daemon_reconnects_when_local_machine_id_changes() {
     );
     assert_eq!(status(&w, &a)["machine"], new_id);
 }
+
+// 回归 #2：`pre-land` 尊重内核传入的 `GIT_DIR`，且从 `pre-land` 拉起的守护进程不继承 `AIGIT_HOOK`。
+#[test]
+fn pre_land_honors_git_dir_and_spawned_daemon_clears_aigit_hook() {
+    let w = World::new("preland-env");
+    let a = w.machine("alpha");
+    w.git(&a.repo, &["config", "aigit-upstream.interval", "0.2"]);
+    w.edit(&a, "f0.txt", 1, "from-preland");
+    let change = w.change(&a);
+    let ver = w.ok(&a.repo, &["show", &change])["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let outside = w.root.join("outside-dir");
+    std::fs::create_dir_all(&outside).unwrap();
+    let payload = serde_json::json!({
+        "stage": "land",
+        "entry": 42,
+        "change": {"id": change},
+        "version": ver,
+    });
+    let mut cmd = w.cmd(std::path::Path::new(common::UPSTREAM), &outside);
+    cmd.arg("pre-land")
+        .env("GIT_DIR", a.repo.join(".git"))
+        .env("AIGIT_HOOK", "pre-land")
+        .env("AIGIT_UPSTREAM_NO_DAEMON", "0")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    aigit_plugin_kit::testing::write_stdin(
+        child.stdin.take().unwrap(),
+        payload.to_string().as_bytes(),
+    );
+    let out = child.wait_with_output().unwrap();
+    let _guard = Running(&w, a.clone());
+    assert!(
+        out.status.success(),
+        "pre-land 应经 GIT_DIR 发现仓库并成功：stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let said: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("pre-land json decision");
+    assert_eq!(said["decision"], "pending", "{said}");
+
+    wait_for(
+        "pre-land 拉起的守护进程运行中",
+        Duration::from_secs(10),
+        || status(&w, &a)["running"].is_u64(),
+    );
+    let pid = status(&w, &a)["running"].as_u64().unwrap();
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read(format!("/proc/{pid}/environ")) {
+            let vars: Vec<String> = raw
+                .split(|&b| b == 0)
+                .map(|s| String::from_utf8_lossy(s).into_owned())
+                .collect();
+            assert!(
+                !vars.iter().any(|v| v.starts_with("AIGIT_HOOK=")),
+                "守护进程不应继承 AIGIT_HOOK：{vars:?}"
+            );
+            assert!(
+                !vars.iter().any(|v| v.starts_with("GIT_DIR=")),
+                "守护进程不应继承 GIT_DIR：{vars:?}"
+            );
+        }
+    }
+    let _ = pid;
+}
