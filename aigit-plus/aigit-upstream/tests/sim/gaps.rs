@@ -113,9 +113,11 @@ fn local_cancel_is_forwarded_or_reported_late() {
     assert_eq!(sim.w.main_of(&sim.ms[0].repo), sim.w.main_of(&sim.w.server));
 
     // 断网取消返回 `cancel_pending`，断网期间服务器落地 -> 联网同步后本机认出落地并记 `cancel_late`。
-    let v2 = request(&sim, 0, "c");
+    request(&sim, 0, "c");
     sim.pass(0, Faults::none(), None).unwrap();
-    let entry2 = sim.w.local_entries(&sim.ms[0]).last().unwrap()["entry"].to_string();
+    let last_local = sim.w.local_entries(&sim.ms[0]).last().unwrap().clone();
+    let entry2 = last_local["entry"].to_string();
+    let v2 = last_local["version"].as_str().unwrap().to_string();
     let repo0 = sim.ms[0].repo.clone();
     let good_url = sim.w.git(&repo0, &["config", "remote.origin.url"]);
     sim.w.git(
@@ -129,6 +131,10 @@ fn local_cancel_is_forwarded_or_reported_late() {
         .git(&repo0, &["config", "remote.origin.url", &good_url]);
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(sim.w.server_landings(), vec![v2, v]);
+    assert_eq!(
+        sim.w.local_entries(&sim.ms[0]).last().unwrap()["state"],
+        "landed"
+    );
     assert!(
         alarm_kinds(&sim, 0)
             .iter()
