@@ -186,15 +186,6 @@ pub fn list(store: &Store, all: bool) -> Result<Value> {
     Ok(json!({"entries": entries}))
 }
 
-/// Is there work for a runner?
-pub fn has_work(db: &Connection) -> Result<bool> {
-    let sql = format!(
-        "SELECT EXISTS(SELECT 1 FROM queue WHERE state IN {})",
-        listed(WORKED_ON)
-    );
-    Ok(db.query_row(&sql, [], |r| r.get(0))?)
-}
-
 /// A change's requests to land that a cancel would end now (`UNSTARTED`):
 /// what closing it cancels.
 pub(crate) fn unstarted_of(db: &Connection, change: &str) -> Result<Vec<i64>> {

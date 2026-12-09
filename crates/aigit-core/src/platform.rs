@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 /// The git program to start.
 pub fn git_program() -> &'static Path {
@@ -202,6 +203,35 @@ pub fn write_shell_script(path: &Path, body: &str) -> io::Result<()> {
 /// A shell script as `write_shell_script` writes it.
 pub fn shell_script(body: &str) -> String {
     format!("#!/bin/sh\n{body}")
+}
+
+/// Acquire an exclusive lock on `file`, blocking up to `timeout` without
+/// polling. Returns `Ok(Some(file))` when acquired, or `Ok(None)` if the lock
+/// remained busy until `timeout` elapsed.
+pub fn lock_timeout(file: File, timeout: Duration) -> io::Result<Option<File>> {
+    match file.try_lock() {
+        Ok(()) => return Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => {}
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    if timeout.is_zero() {
+        return Ok(None);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<io::Result<File>>(0);
+    std::thread::Builder::new()
+        .name("aigit-lock-wait".into())
+        .spawn(move || {
+            let res = file.lock().map(|()| file);
+            // If the caller timed out and dropped `rx`, `send` fails and drops
+            // `file`, releasing the OS lock immediately.
+            let _ = tx.send(res);
+        })?;
+    match rx.recv_timeout(timeout) {
+        Ok(Ok(file)) => Ok(Some(file)),
+        Ok(Err(e)) => Err(e),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Ok(None),
+    }
 }
 
 /// Whether a file is found under a name written with other capitals than
@@ -515,6 +545,45 @@ mod tests {
         super::kill_tree(&mut child);
         // `kill_tree` already waited; verify child is gone.
         assert!(child.try_wait().unwrap().is_some());
+    }
+
+    #[test]
+    fn lock_timeout_waits_for_release_and_times_out_when_held() {
+        use std::fs::OpenOptions;
+        use std::time::{Duration, Instant};
+
+        let path = std::env::temp_dir().join(format!(
+            "aigit-platform-lock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)
+                .unwrap()
+        };
+        let holder = open();
+        holder.lock().unwrap();
+
+        // Held past timeout -> returns None cleanly.
+        let got = super::lock_timeout(open(), Duration::from_millis(40)).unwrap();
+        assert!(got.is_none());
+
+        // Released during wait -> wakes promptly and acquires.
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            drop(holder);
+        });
+        let start = Instant::now();
+        let got = super::lock_timeout(open(), Duration::from_secs(2)).unwrap();
+        assert!(got.is_some());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        drop(got);
+        t.join().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     #[cfg(unix)]

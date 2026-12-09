@@ -1,6 +1,7 @@
 //! Human-readable formatting for `aigit` command outputs.
 use crate::workdir::{self, items};
 use aigit_core::names::format_who;
+use aigit_core::queue;
 use serde_json::Value;
 
 /// One line for each item of the array `v`, or `none` when there are none.
@@ -371,7 +372,7 @@ pub(crate) fn work_text(r: &Value) -> String {
     lines.extend(main_note_lines(&r["main_note"]));
     lines.extend(items(&st["conflicts"]).map(conflict_line));
     let q = &st["queue"];
-    if matches!(s(&q["state"]), "queued" | "asking" | "landing" | "waiting") {
+    if queue::IN_LINE.contains(&s(&q["state"])) {
         lines.push(format!("落地请求：{}", entry_line(q)));
     }
     if r["closed"].is_null()

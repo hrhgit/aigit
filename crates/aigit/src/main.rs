@@ -15,7 +15,7 @@ mod wait;
 mod workdir;
 
 use aigit_core::error::{Error, Result, err};
-use aigit_core::{Store, git, queue};
+use aigit_core::{Store, git};
 use clap::{Parser, error::ErrorKind};
 use cli::{Cli, Cmd, PluginCmd, QueueCmd};
 use serde_json::{Value, json};
@@ -52,17 +52,6 @@ fn has_json_flag<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> bool {
     args.into_iter()
         .take_while(|a| *a != "--")
         .any(|a| a == "--json")
-}
-
-fn guard_in_hook(name: &str, no_wait: bool) -> Result<()> {
-    if !no_wait && std::env::var_os(queue::IN_HOOK).is_some() {
-        let text = format!(
-            "这条 aigit {name} 是从 pre-land hook 里运行的。它要等队列处理它的请求，而处理队列的程序正在等这个 hook 跑完，等不到。在 hook 里用 aigit {name} --no-wait：请求排在后面，hook 结束之后处理。放到后台、hook 结束后才运行的程序，去掉环境变量 {}",
-            queue::IN_HOOK
-        );
-        return err("nested", text);
-    }
-    Ok(())
 }
 
 fn parse_cli() -> Cli {
@@ -261,7 +250,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             no_wait,
             describe: d,
         } => {
-            guard_in_hook("land", no_wait)?;
+            wait::guard_in_hook("land", no_wait)?;
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let store = center()?;
             let mut wd = WorkDir::open(store, &dir)?;
@@ -284,7 +273,7 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             message,
             no_wait,
         } => {
-            guard_in_hook("revert", no_wait)?;
+            wait::guard_in_hook("revert", no_wait)?;
             let store = center()?;
             let (value, code) = revert::run(
                 store,
@@ -387,6 +376,9 @@ fn run(cli: Cli, spread: &Cell<bool>, opened: &OnceCell<Store>) -> Result<Out> {
             told(r, show_text)
         }
         Cmd::Queue { cmd } => {
+            if matches!(cmd, QueueCmd::Wait { .. }) {
+                wait::guard_in_hook("queue wait", false)?;
+            }
             // Take the shared runner-alive lock before `center()` runs `mirror::align`
             // so callers checking `runner_alive` (and tests waiting for runners to exit)
             // see this runner for its whole lifetime, not only after `center()` finishes.

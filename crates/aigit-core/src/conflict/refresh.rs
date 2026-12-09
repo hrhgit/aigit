@@ -12,7 +12,7 @@ use crate::store::{Store, column, meta_get, test_pause, try_take};
 use rusqlite::params;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Recompute conflicts for one change (`scope`) or for all open changes.
 ///
@@ -23,11 +23,7 @@ pub fn refresh(store: &Store, scope: Option<&str>) -> Result<()> {
     // One at a time: the next finds the merges of the one before already
     // worked out, where two at once would each work them all out. It is
     // advice, so nobody waits long for it: after a while, go ahead regardless.
-    let lock = store.open_lock("refresh.lock")?;
-    let until = Instant::now() + Duration::from_secs(2);
-    while !try_take(&lock)? && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let _lock = store.take_lock_timeout("refresh.lock", Duration::from_secs(2))?;
     let scopes: Vec<String> = scope.into_iter().map(str::to_string).collect();
     refresh_locked(store, &scopes)
 }

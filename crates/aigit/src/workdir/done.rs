@@ -170,8 +170,8 @@ pub(crate) fn after_main_checkout_ff(
         return Ok(());
     };
     let st = ask(store, json!({"op": "status", "change": change}))?;
-    let waiting = ["queued", "asking", "landing", "waiting"];
-    if waiting.iter().any(|state| st["queue"]["state"] == *state) {
+    let state = st["queue"]["state"].as_str().unwrap_or("");
+    if aigit_core::queue::IN_LINE.contains(&state) {
         return Ok(());
     }
     if store.git.ref_commit(MAIN)?.as_deref() != Some(main)

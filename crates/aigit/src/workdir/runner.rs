@@ -27,7 +27,7 @@ fn runner_alive(data_dir: &Path) -> bool {
 }
 
 /// Start the program that works through the queue, unless one is running.
-pub fn spawn_runner(common: &Path, data_dir: &Path) {
+fn spawn_runner(common: &Path, data_dir: &Path) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return; // tests drive the queue themselves
     }
@@ -91,7 +91,7 @@ pub fn run_queue(
         Some(lock) => lock,
         None => runner_lives(&store.dir)?,
     };
-    if store.has_queue_work()? {
+    if overdue::has_work_now(store)? {
         owe_spread(store)?;
     }
     let aligned = RefCell::new(Vec::new());

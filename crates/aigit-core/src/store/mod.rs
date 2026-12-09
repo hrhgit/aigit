@@ -21,7 +21,6 @@ pub(crate) use schema::{LATE_INDEXES, SCHEMA};
 
 use crate::error::{Error, Result, err};
 use crate::git::Git;
-use crate::queue;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde_json::Value;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -269,9 +268,9 @@ impl Store {
         self.write(|db| event(db, "dir_connected", None, data))
     }
 
-    /// Whether the queue has an active (`queued`/`asking`/`landing`) entry.
+    /// Whether the queue has work (`WORKED_ON` or a `waiting` entry due for re-ask).
     pub fn has_queue_work(&self) -> Result<bool> {
-        queue::has_work(&self.db)
+        crate::overdue::has_work_now(self)
     }
 
     /// Atomically advance a monotonic spread-owed generation token.
@@ -297,11 +296,15 @@ impl Store {
         token: &str,
         seen_check: Option<(&str, &str)>,
     ) -> Result<()> {
+        // Read reask limit outside the SQLite write lock when any entry waits.
+        let limits = crate::overdue::look(self)?
+            .waiting_since
+            .map(|_| crate::overdue::Limits::of(self));
         self.write(|db| {
             if meta_get(db, owed_key)?.as_deref() != Some(token) {
                 return Ok(());
             }
-            if queue::has_work(db)? {
+            if crate::overdue::has_work_in(db, limits)? {
                 return Ok(());
             }
             if let Some((seen_key, main)) = seen_check
@@ -418,6 +421,17 @@ impl Store {
     /// Open a lock file in the data directory without locking it yet (`try_take` / `lock`).
     pub(crate) fn open_lock(&self, name: &str) -> Result<std::fs::File> {
         Ok(lock_at(&self.dir.join(name))?)
+    }
+
+    /// Open and exclusively lock `name` in the data directory, blocking up to
+    /// `timeout` without polling. Returns `Ok(None)` if it stayed busy.
+    pub(crate) fn take_lock_timeout(
+        &self,
+        name: &str,
+        timeout: Duration,
+    ) -> Result<Option<std::fs::File>> {
+        let file = self.open_lock(name)?;
+        Ok(crate::platform::lock_timeout(file, timeout)?)
     }
 
     pub fn new_id(&self) -> Result<String> {

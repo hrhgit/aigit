@@ -170,47 +170,6 @@ fn status_says_when_each_change_was_opened() {
     assert_eq!(shown["change"]["opened_seq"], sa, "{shown}");
 }
 
-// 166. `aigit queue wait <号>` 等一个请求离开队列，和 `land` 等的一样：落了退出码
-// 0，hook 说还要等 2，被退回报 `rejected`；`--settled` 时还要等也接着等，
-// `--timeout` 到了还在排，退出码 3、`timed_out`。号不存在报 `not_found`。
-#[test]
-fn queue_wait_waits_for_one_request() {
-    let lab = Lab::new("queue-wait");
-    let a = lab.connect("a");
-    lab.set_line(&a, "f.txt", 2, "two");
-    let asked = lab.ok(&a, &["land", "--no-wait"]);
-    let entry = asked["entry"]["entry"].as_i64().unwrap().to_string();
-    let r = lab.run(&lab.repo(), &["queue", "wait", &entry], &[], None);
-    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    assert_eq!(r.json["entry"]["state"], "landed", "{}", r.out);
-    assert_eq!(r.json["timed_out"], false, "{}", r.out);
-    lab.settle();
-
-    // A hook that says to wait.
-    lab.hook(r#"cat >/dev/null; echo '{"decision":"pending","reason":"later"}'"#);
-    lab.set_line(&a, "f.txt", 3, "three");
-    let asked = lab.ok(&a, &["land", "--no-wait"]);
-    let entry = asked["entry"]["entry"].as_i64().unwrap().to_string();
-    let r = lab.run(&lab.repo(), &["queue", "wait", &entry], &[], None);
-    assert_eq!(r.code, 2, "{} {}", r.out, r.err);
-    assert_eq!(r.json["entry"]["state"], "waiting", "{}", r.out);
-    let args = ["queue", "wait", &entry, "--settled", "--timeout", "1"];
-    let r = lab.run(&lab.repo(), &args, &[], None);
-    assert_eq!(r.code, 3, "{} {}", r.out, r.err);
-    assert_eq!(r.json["timed_out"], true, "{}", r.out);
-
-    // Turned down.
-    lab.hook("cat >/dev/null; echo no; exit 1");
-    lab.ok(&lab.repo(), &["queue", "retry", &entry]);
-    let r = lab.run(&lab.repo(), &["queue", "wait", &entry], &[], None);
-    assert_eq!(r.code, 1, "{} {}", r.out, r.err);
-    assert_eq!(r.json["error"], "rejected", "{}", r.out);
-    assert_eq!(r.json["data"]["entry"]["state"], "rejected", "{}", r.out);
-
-    let r = lab.run(&lab.repo(), &["queue", "wait", "999"], &[], None);
-    assert_eq!(r.json["error"], "not_found", "{}", r.out);
-}
-
 // 167. `aigit request --stream`：一行一个请求、一行一个回答，按次序；不是请求的
 // 那行回答它的错误，接着读下一行；空行跳过；读到头就退出。排进队列的请求照样
 // 被处理，不用等流结束。

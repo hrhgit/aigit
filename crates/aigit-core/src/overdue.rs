@@ -139,8 +139,31 @@ pub fn tend(store: &Store, limits: Limits) -> Result<()> {
 /// Is there work for a runner: a request queued, asked about or landing,
 /// or one told to wait that is due to be asked again.
 pub fn has_work(store: &Store, limits: Limits) -> Result<bool> {
+    has_work_in(&store.db, Some(limits))
+}
+
+/// Same as `has_work`, reading git configuration only when a `waiting` entry
+/// exists.
+pub fn has_work_now(store: &Store) -> Result<bool> {
     let found = look_db(&store.db)?;
-    Ok(found.work || found.reask_due(limits, now()))
+    if found.work {
+        return Ok(true);
+    }
+    if found.waiting_since.is_none() {
+        return Ok(false);
+    }
+    Ok(found.reask_due(Limits::of(store), now()))
+}
+
+/// Inside a read or write transaction: check whether the queue has work,
+/// using `limits` (pre-read outside any write lock) to evaluate due `waiting`
+/// entries.
+pub(crate) fn has_work_in(db: &Connection, limits: Option<Limits>) -> Result<bool> {
+    let found = look_db(db)?;
+    if found.work {
+        return Ok(true);
+    }
+    Ok(limits.is_some_and(|l| found.reask_due(l, now())))
 }
 
 /// Say once, as an event `queue_alarm`, of every request that has been in

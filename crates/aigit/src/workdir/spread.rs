@@ -284,12 +284,12 @@ pub(crate) fn catch_up_outcome(
     if on_main && !main_branch_ready(store, wd, &main_ref, &head, &main_now)? {
         return Ok(or_brought(CatchUpOutcome::Deferred));
     }
-    // Its landing is waiting in the queue. The command that asked for it
-    // takes main in when that is done, or the next one run here does.
+    // Its landing is actively being worked on in the queue. The command that
+    // asked for it takes main in when that is done, or the next one run here does.
     if let Some(change) = &wd.state.change {
         let st = ask(store, json!({"op": "status", "change": change}))?;
-        let waiting = ["queued", "asking", "landing"];
-        if waiting.iter().any(|state| st["queue"]["state"] == *state) {
+        let state = st["queue"]["state"].as_str().unwrap_or("");
+        if aigit_core::queue::WORKED_ON.contains(&state) {
             return Ok(or_brought(CatchUpOutcome::Deferred));
         }
     }

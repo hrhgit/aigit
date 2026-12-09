@@ -2,7 +2,8 @@
 //! people. Both are the kernel's `revert` request (docs/core/merge.md,
 //! "撤回一次落地" and "退回到某个提交"), waited for the way `land` waits.
 use crate::text::{s, short, waiting_text};
-use crate::workdir::{ask, not_landed, rejection, spawn_runner, wait_for};
+use crate::wait::{self, WaitOpts, WaitOutcome};
+use crate::workdir::{ask, not_landed, rejection};
 use aigit_core::Store;
 use aigit_core::error::{Result, err};
 use serde_json::{Value, json};
@@ -62,9 +63,17 @@ pub fn run(
     if !wait {
         return Ok((json!({"entry": entry}), 0));
     }
-    spawn_runner(&store.git.common, &store.dir);
-    store.git.rest(); // the wait may be long, and asks git nothing
-    let entry = wait_for(store, entry["entry"].as_i64().unwrap_or(0))?;
+    let id = entry["entry"].as_i64().unwrap_or(0);
+    let entry = match wait::entry(
+        store,
+        id,
+        WaitOpts {
+            command: "revert",
+            ..WaitOpts::default()
+        },
+    )? {
+        WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
+    };
     let main = store.git.ref_commit(aigit_core::store::MAIN)?;
     match s(&entry["state"]) {
         "landed" | "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
