@@ -1,13 +1,13 @@
 //! 旧下层清理（`aigit-readfs cow prune`）与换下层时的后台顺带清理（`cow prune --auto`）。
 //!
 //! 手动 `cow prune` 与 `cow follow` 顺带清理走同一条路：同一个执行函数、同一把 `.prune.lock`、
-//! 同一个 `.last-prune` 冷却与退避状态、同一套配置读取与错误码（`"config"`）。
+//! 同一个 `.last-prune` 冷却与退避状态、同一套工作树配置读取与错误码（`"config"`）。
 //!
 //! 规则：
 //! 1. **按引用保留**：主干（`refs/aigit/main`）、主/链接工作树、显式 `--layer` 引用的下层不删；
 //!    根集采不全时报错中止，绝不降级误删；拿排他锁之后再复检一次引用消除 TOCTOU。
 //! 2. **触发和删除同一口径**：默认宽限期 7 天（`aigit-readfs.pruneExpire`，支持 `never`、`now`/`0`
-//!    与 `s/m/h/d/w`）；自动清理仅在**已过宽限期的下层数**超过 `aigit-readfs.autoPrune`（默认 32）时
+//!    与 `s/m/h/d/w`）；自动清理在有孤儿目录或已过宽限期份数超过 `aigit-readfs.autoPrune`（默认 32）时
 //!    脱离到后台执行；删了 0 份时冷却指数退避（5 分钟起至 6 小时）。
 //! 3. **活挂载与构建中绝不删**：下层和 `.tmp-*`/`.trash-*` 统一走 `<库>/.locks/<名>.lock`。
 
@@ -18,15 +18,16 @@ mod tests;
 
 pub use auto::{
     AUTO_PRUNE_THRESHOLD_DEFAULT, DEFAULT_EXPIRE_SECS, EXPIRE_NEVER, PruneConfig, parse_duration,
-    parse_expire, read_prune_config, read_prune_config_in, spawn_auto_prune_if_needed,
+    parse_expire, read_prune_config_from, read_prune_config_in, spawn_auto_prune_if_needed,
 };
 
 use super::{LAST_PRUNE, LOCKS_DIR, PRUNE_LOCK, entry_lock_path, is_commit_hex};
-use crate::Result;
+use crate::config::RepoCtx;
 use crate::slots::io_error;
+use crate::{Result, timeouts};
 use aigit_plugin_kit::fsutil::{self, FileLock};
-use aigit_plugin_kit::git;
-use auto::{count_candidates, expire_secs, in_cooldown, is_never, record_cooldown};
+use auto::{AutoDecision, decide_auto, expire_secs, in_cooldown, is_never, record_cooldown};
+use refs::RefCollector;
 use serde::Serialize;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -76,22 +77,60 @@ enum RunMode {
     Auto { threshold: usize },
 }
 
+enum StoreEntry {
+    Orphan { name: String, path: PathBuf },
+    Commit { name: String, path: PathBuf },
+}
+
+/// RAII 守卫：在 `prune_one` 为旧无锁下层刚建出锁文件后，无论正常保留还是提前 `?` 报错退出，
+/// 都在释放 `ex_lock` 之前先删掉新建的锁文件，绝不意外续命宽限期（C7）。
+struct NewLockCleanup<'a> {
+    path: &'a Path,
+    active: bool,
+}
+
+impl<'a> NewLockCleanup<'a> {
+    fn new(path: &'a Path, created: bool) -> Self {
+        Self {
+            path,
+            active: created,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for NewLockCleanup<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(self.path);
+        }
+    }
+}
+
 /// 清理下层库 `opts.store` 里不再被引用、已过宽限期、且没有活挂载锁着的旧下层和孤儿临时目录。
 pub fn prune(opts: &PruneOptions) -> Result<PruneReport> {
     crate::imp::check_platform()?;
-    let git_repo = match &opts.repo {
-        Some(r) => Some(git::Git::discover(r, false)?),
+    let ctx = match &opts.repo {
+        Some(r) => Some(RepoCtx::discover(r)?),
         None => None,
     };
-    Ok(run_prune(opts, RunMode::Manual, git_repo.as_ref())?.expect("manual prune returns report"))
+    Ok(run_prune(
+        opts,
+        RunMode::Manual,
+        ctx.as_ref().map(|c| c.common_dir.as_path()),
+    )?
+    .expect("manual prune returns report"))
 }
 
 /// 供 `cow prune --auto` 调用：复用同一把 `.prune.lock`、同一冷却与同一清理实现。
 #[doc(hidden)]
 pub fn prune_auto(repo: &Path, store: &Path) -> Result<Option<PruneReport>> {
     crate::imp::check_platform()?;
-    let g = git::Git::discover(repo, false)?;
-    let cfg = auto::read_prune_config_in(repo)?;
+    let ctx = RepoCtx::from_gitdir(repo)?;
+    let cfg = read_prune_config_from(&ctx.config)?;
     if cfg.threshold == 0 || is_never(cfg.expire) {
         return Ok(None);
     }
@@ -107,7 +146,7 @@ pub fn prune_auto(repo: &Path, store: &Path) -> Result<Option<PruneReport>> {
         RunMode::Auto {
             threshold: cfg.threshold,
         },
-        Some(&g),
+        Some(&ctx.common_dir),
     )
 }
 
@@ -134,10 +173,35 @@ fn acquire_prune_lock(store: &Path, mode: RunMode, dry_run: bool) -> Result<Opti
     }
 }
 
+fn list_store_entries(store: &Path) -> Result<Vec<StoreEntry>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(store).map_err(|e| io_error(store, e))? {
+        let entry = entry.map_err(|e| io_error(store, e))?;
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let path = entry.path();
+        if name.starts_with(".tmp-") || name.starts_with(".trash-") {
+            out.push(StoreEntry::Orphan {
+                name: name.to_string(),
+                path,
+            });
+        } else if is_commit_hex(name) {
+            out.push(StoreEntry::Commit {
+                name: name.to_string(),
+                path,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn run_prune(
     opts: &PruneOptions,
     mode: RunMode,
-    git_repo: Option<&git::Git>,
+    common_dir: Option<&Path>,
 ) -> Result<Option<PruneReport>> {
     if !opts.store.exists() {
         return Ok(matches!(mode, RunMode::Manual).then(|| PruneReport {
@@ -156,21 +220,25 @@ fn run_prune(
     };
 
     let now = SystemTime::now();
+    // 单次枚举目录，自动模式阈值判定与后续扫描直接复用，不再重复 `read_dir`（C7）。
+    let entries = list_store_entries(&store)?;
     if let RunMode::Auto { threshold } = mode {
         if in_cooldown(&store) {
             return Ok(None);
         }
-        let (total, expired, orphans) = count_candidates(&store, now, opts.expire)?;
-        if total <= threshold && orphans == 0 {
-            return Ok(None);
-        }
-        if expired + orphans <= threshold {
-            record_cooldown(&store, false);
-            return Ok(None);
+        let (total, expired, orphans) = count_from_entries(&store, &entries, now, opts.expire)?;
+        match decide_auto(total, expired, orphans, threshold) {
+            AutoDecision::Skip => return Ok(None),
+            AutoDecision::Backoff => {
+                record_cooldown(&store, false);
+                return Ok(None);
+            }
+            AutoDecision::Run => {}
         }
     }
 
-    let (main_commit, referenced) = refs::collect_refs(&store, git_repo, &opts.extra_layers)?;
+    let mut collector = RefCollector::new(&store, common_dir, &opts.extra_layers);
+    let (main_commit, referenced) = collector.collect()?;
     crate::testhook::pause("prune_after_collect_refs");
 
     let locks_dir = store.join(LOCKS_DIR);
@@ -186,10 +254,11 @@ fn run_prune(
         pruned_tmp: vec![],
         kept: KeptCounts::default(),
     };
-    scan_store(
+    scan_entries(
         &store,
+        &entries,
         opts,
-        git_repo,
+        &mut collector,
         main_commit.as_deref(),
         &referenced,
         now,
@@ -206,56 +275,73 @@ fn run_prune(
     Ok(Some(report))
 }
 
-fn scan_store(
+fn count_from_entries(
     store: &Path,
+    entries: &[StoreEntry],
+    now: SystemTime,
+    expire: Duration,
+) -> Result<(usize, usize, usize)> {
+    let mut total = 0usize;
+    let mut expired = 0usize;
+    let mut orphans = 0usize;
+    for item in entries {
+        match item {
+            StoreEntry::Orphan { .. } => orphans += 1,
+            StoreEntry::Commit { name, path } => {
+                total += 1;
+                let lock_path = entry_lock_path(store, name);
+                if !is_recent(path, &lock_path, false, now, expire)? {
+                    expired += 1;
+                }
+            }
+        }
+    }
+    Ok((total, expired, orphans))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_entries(
+    store: &Path,
+    entries: &[StoreEntry],
     opts: &PruneOptions,
-    git_repo: Option<&git::Git>,
+    collector: &mut RefCollector<'_>,
     main_commit: Option<&str>,
     referenced: &std::collections::HashSet<String>,
     now: SystemTime,
     report: &mut PruneReport,
 ) -> Result<()> {
-    for entry in std::fs::read_dir(store).map_err(|e| io_error(store, e))? {
-        let entry = entry.map_err(|e| io_error(store, e))?;
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let path = entry.path();
-        if name.starts_with(".tmp-") || name.starts_with(".trash-") {
-            if prune_orphan_entry(store, &path, name, opts.dry_run)? {
-                report.pruned_tmp.push(name.to_string());
+    for item in entries {
+        match item {
+            StoreEntry::Orphan { name, path } => {
+                if prune_orphan_entry(store, path, name, opts.dry_run)? {
+                    report.pruned_tmp.push(name.clone());
+                }
             }
-            continue;
-        }
-        if !is_commit_hex(name) {
-            continue;
-        }
-        if main_commit == Some(name) {
-            report.kept.main += 1;
-            continue;
-        }
-        if referenced.contains(name) {
-            report.kept.referenced += 1;
-            continue;
-        }
-        let lock_path = entry_lock_path(store, name);
-        if opts.dry_run {
-            classify_dry_run(&path, &lock_path, now, opts.expire, name, report)?;
-        } else {
-            prune_one(
-                store,
-                &path,
-                &lock_path,
-                git_repo,
-                &opts.extra_layers,
-                now,
-                opts.expire,
-                name,
-                report,
-            )?;
+            StoreEntry::Commit { name, path } => {
+                if main_commit == Some(name.as_str()) {
+                    report.kept.main += 1;
+                    continue;
+                }
+                if referenced.contains(name.as_str()) {
+                    report.kept.referenced += 1;
+                    continue;
+                }
+                let lock_path = entry_lock_path(store, name);
+                if opts.dry_run {
+                    classify_dry_run(path, &lock_path, now, opts.expire, name, report)?;
+                } else {
+                    prune_one(
+                        store,
+                        path,
+                        &lock_path,
+                        collector,
+                        now,
+                        opts.expire,
+                        name,
+                        report,
+                    )?;
+                }
+            }
         }
     }
     Ok(())
@@ -271,7 +357,6 @@ fn prune_orphan_entry(store: &Path, dir: &Path, name: &str, dry_run: bool) -> Re
     else {
         return Ok(false);
     };
-    // 持锁后复检目录是否还在（构建者可能在抢锁前刚改名发布完并放了锁）。
     match std::fs::symlink_metadata(dir) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -281,7 +366,6 @@ fn prune_orphan_entry(store: &Path, dir: &Path, name: &str, dry_run: bool) -> Re
         }
         Err(e) => return Err(io_error(dir, e)),
     }
-    // 必须一直持锁直到 `remove_dir_all` 完成，绝不先放锁再删（防 S1/M3）。
     match std::fs::remove_dir_all(dir) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -330,7 +414,6 @@ pub(super) fn is_recent(
     let used = last_used(dir, lock_path, lock_just_created, now)?;
     match now.duration_since(used) {
         Ok(age) => Ok(age < expire),
-        // 修改时间在未来（时钟回拨等）：保守当作未过期，不误删。
         Err(_) => Ok(true),
     }
 }
@@ -360,8 +443,7 @@ fn prune_one(
     store: &Path,
     path: &Path,
     lock_path: &Path,
-    git_repo: Option<&git::Git>,
-    extra_layers: &[PathBuf],
+    collector: &mut RefCollector<'_>,
     now: SystemTime,
     expire: Duration,
     name: &str,
@@ -373,30 +455,24 @@ fn prune_one(
         report.kept.mounted += 1;
         return Ok(());
     };
+    // 声明顺序保证 `new_lock_cleanup` 先于 `ex_lock` 释放（持锁期间删新建锁文件，C7）。
     let created = ex_lock.was_created();
-    let cleanup_new_lock = |created: bool| {
-        if created {
-            let _ = std::fs::remove_file(lock_path);
-        }
-    };
+    let mut new_lock_cleanup = NewLockCleanup::new(lock_path, created);
+
     if !path.is_dir() {
-        cleanup_new_lock(created);
         return Ok(());
     }
     if is_recent(path, lock_path, created, now, expire)? {
-        cleanup_new_lock(created);
         report.kept.recent += 1;
         return Ok(());
     }
     // S3 TOCTOU：拿到排他锁之后重新核对引用，绝不信锁外采的陈旧结果。
-    let (cur_main, cur_refs) = refs::collect_refs(store, git_repo, extra_layers)?;
+    let (cur_main, cur_refs) = collector.collect()?;
     if cur_main.as_deref() == Some(name) {
-        cleanup_new_lock(created);
         report.kept.main += 1;
         return Ok(());
     }
     if cur_refs.contains(name) {
-        cleanup_new_lock(created);
         report.kept.referenced += 1;
         return Ok(());
     }
@@ -413,6 +489,7 @@ fn prune_one(
         let _ = std::fs::remove_file(&trash_lock_path);
         io_error(path, e)
     })?;
+    new_lock_cleanup.disarm();
     let _ = std::fs::remove_file(lock_path);
     drop(ex_lock);
 
@@ -446,13 +523,12 @@ fn sweep_dangling_locks(store: &Path, locks_dir: &Path) {
             continue;
         }
         let path = entry.path();
-        // 刚建出不足 2 秒的 `.tmp-`/`.trash-` 锁可能正处于建锁到建目录之间，跳过避免无谓争抢。
         if (stem.starts_with(".tmp-") || stem.starts_with(".trash-"))
             && let Ok(meta) = std::fs::symlink_metadata(&path)
             && let Ok(mtime) = meta.modified()
             && SystemTime::now()
                 .duration_since(mtime)
-                .is_ok_and(|age| age < Duration::from_secs(2))
+                .is_ok_and(|age| age < timeouts::PRUNE_LOCK_FRESH_GRACE)
         {
             continue;
         }

@@ -16,13 +16,8 @@ pub(crate) fn normalize_config_key(lower_key: &str) -> Option<&'static str> {
         "aigit-readfs.store" | "aigit.cowstore" => Some("store"),
         "aigit-readfs.layer" | "aigit.cowlayer" => Some("layer"),
         "aigit-readfs.layerid" | "aigit.cowlayerid" => Some("layerid"),
-        "aigit-readfs.mountpoint" | "aigit.cowmountpoint" => Some("mountpoint"),
-        "aigit-readfs.followrebase" | "aigit.cowfollowrebase" => Some("followrebase"),
-        "aigit-readfs.expire" | "aigit.cowexpire" => Some("expire"),
+        "aigit-readfs.pruneexpire" | "aigit.cowpruneexpire" => Some("pruneexpire"),
         "aigit-readfs.autoprune" | "aigit.cowautoprune" => Some("autoprune"),
-        "aigit-readfs.autopruneinterval" | "aigit.cowautopruneinterval" => {
-            Some("autopruneinterval")
-        }
         _ => None,
     }
 }

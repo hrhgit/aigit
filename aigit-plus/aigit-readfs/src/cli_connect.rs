@@ -3,10 +3,9 @@
 
 use crate::cli_setup::{SetupFailure, SetupWorktree, emit_setup_failure, setup_cow_worktree};
 use crate::fail_with_data;
-use aigit_plugin_kit::{center, git};
+use aigit_plugin_kit::{center, fsutil::normalize_path};
 use aigit_readfs::config::{
-    normalize_path_best_effort, read_mounted_workdir_layer, read_worktree_cow_config,
-    resolve_gitdir_pointer,
+    self, RepoCtx, find_repo, find_worktree_layer_by_path, layer_of, resolve_gitdir_pointer,
 };
 use aigit_readfs::{Error, Result, StopError, identity, lower};
 use serde_json::{Value, json};
@@ -63,11 +62,16 @@ pub(crate) fn resolve_layer_with_id(
         return Ok((c, None));
     }
     let target = path.unwrap_or_else(|| Path::new("."));
-    if let Some(found) = read_mounted_workdir_layer(target) {
-        return Ok(found);
+    if target.is_dir()
+        && let Ok(ctx) = RepoCtx::discover(target)
+        && let Some(wl) = layer_of(&ctx.git_dir)?
+    {
+        return Ok((wl.layer, wl.layer_id));
     }
-    if let Some(found) = layer_from_repo_worktrees(repo, target)? {
-        return Ok(found);
+    if let Ok(ctx) = RepoCtx::discover(repo)
+        && let Some((_, wl)) = find_worktree_layer_by_path(&ctx.common_dir, target)?
+    {
+        return Ok((wl.layer, wl.layer_id));
     }
     Err(Error::new(
         "usage",
@@ -99,57 +103,20 @@ fn verify_expected_layer_id(layer: &Path, expected_id: Option<&str>) -> Result<(
             ),
         ));
     }
-    if let Some(want) = expected_id
-        && let Some(actual) = identity::read_layer_id(layer)?
-        && actual != want
-    {
-        return Err(Error::new(
-            "conflict",
-            format!(
-                "层目录 {} 的身份（{}）与工作树登记的身份（{}）不符，拒绝操作",
-                layer.display(),
-                &actual[..8.min(actual.len())],
-                &want[..8.min(want.len())]
-            ),
-        ));
+    if let Some(want) = expected_id {
+        let actual = identity::read_layer_id(layer)?;
+        if actual.as_deref() != Some(want) {
+            return Err(Error::new(
+                "conflict",
+                format!(
+                    "层目录 {} 的身份与工作树登记的身份（{}）不符或缺失，拒绝操作",
+                    layer.display(),
+                    &want[..8.min(want.len())]
+                ),
+            ));
+        }
     }
     Ok(())
-}
-
-fn layer_from_repo_worktrees(
-    repo: &Path,
-    target: &Path,
-) -> Result<Option<(PathBuf, Option<String>)>> {
-    let target_norm = normalize_path_best_effort(target);
-    let Ok(g) = git::Git::discover(repo, false) else {
-        return Ok(None);
-    };
-    let wt_root = g.common_dir.join("worktrees");
-    let Ok(entries) = std::fs::read_dir(&wt_root) else {
-        return Ok(None);
-    };
-    for entry in entries.flatten() {
-        let wt_gitdir = entry.path();
-        let Ok(gitdir_text) = std::fs::read_to_string(wt_gitdir.join("gitdir")) else {
-            continue;
-        };
-        let dot_git = resolve_gitdir_pointer(&wt_gitdir, &gitdir_text);
-        let Some(wt_dir) = dot_git.parent() else {
-            continue;
-        };
-        if normalize_path_best_effort(wt_dir) != target_norm {
-            continue;
-        }
-        let cfg = read_worktree_cow_config(&wt_gitdir)?;
-        if let Some(layer) = cfg.layer {
-            return Ok(Some((PathBuf::from(layer), cfg.layer_id)));
-        }
-        let default_layer = wt_gitdir.join("aigit-cow");
-        if default_layer.is_dir() {
-            return Ok(Some((default_layer, cfg.layer_id)));
-        }
-    }
-    Ok(None)
 }
 
 /// `cow mount` 挂上前核对层目录与工作树登记是否一致，拦住被 `mv` 走的层（M14）和异层顶替（M18）。
@@ -159,27 +126,28 @@ pub(crate) fn verify_worktree_mount_identity(
     layer: &Path,
     explicit_mp: Option<&Path>,
 ) -> Result<()> {
-    let Ok(layer_canon) = std::fs::canonicalize(layer) else {
-        return Ok(());
+    let layer_norm = normalize_path(layer);
+    let actual_id = if layer_norm.is_dir() {
+        identity::read_layer_id(&layer_norm)?
+    } else {
+        None
     };
-    let actual_id = identity::read_layer_id(&layer_canon)?;
     let target_mp = match explicit_mp {
-        Some(mp) => Some(normalize_path_best_effort(mp)),
-        None => {
-            aigit_readfs::read_mountpoint(&layer_canon)?.map(|m| normalize_path_best_effort(&m))
-        }
+        Some(mp) => Some(normalize_path(mp)),
+        None => aigit_readfs::read_mountpoint(&layer_norm)?.map(|m| normalize_path(&m)),
     };
 
-    // 1. 若层自身带 `tree/.git`，顺着它找到对应的 `wt_gitdir` 核对 `config.worktree`（不依赖 cwd/--repo）。
-    let upper_git = layer_canon.join("tree").join(".git");
+    // 1. 若层自身带 `tree/.git`，顺着它找到对应的 `wt_gitdir` 核对工作树层登记。
+    let upper_git = layer_norm.join("tree").join(".git");
     if upper_git.is_file()
         && let Ok(text) = std::fs::read_to_string(&upper_git)
     {
-        let base = target_mp.as_deref().unwrap_or(&layer_canon);
+        let base = target_mp.as_deref().unwrap_or(&layer_norm);
         let wt_gitdir = resolve_gitdir_pointer(base, &text);
-        if wt_gitdir.is_dir() {
-            let cfg = read_worktree_cow_config(&wt_gitdir)?;
-            check_layer_matches_worktree_cfg(&layer_canon, actual_id.as_deref(), &cfg, &wt_gitdir)?;
+        if wt_gitdir.is_dir()
+            && let Some(wl) = layer_of(&wt_gitdir)?
+        {
+            check_layer_matches_worktree(&layer_norm, actual_id.as_deref(), &wl, &wt_gitdir)?;
         }
     }
 
@@ -187,87 +155,65 @@ pub(crate) fn verify_worktree_mount_identity(
     let Some(mp) = target_mp else {
         return Ok(());
     };
-    let candidate_repos: Vec<PathBuf> = [Some(repo.to_path_buf()), infer_repo_from_lower(lower)]
-        .into_iter()
-        .flatten()
-        .collect();
-    for cand in candidate_repos {
-        if let Some((reg_layer, reg_id)) = layer_from_repo_worktrees(&cand, &mp)? {
-            let reg_norm = normalize_path_best_effort(&reg_layer);
-            if reg_norm != layer_canon {
-                return Err(Error::new(
-                    "conflict",
-                    format!(
-                        "挂载点 {} 已登记给写时复制层 {}，拒绝用 {} 顶替挂载",
-                        mp.display(),
-                        reg_norm.display(),
-                        layer_canon.display()
-                    ),
-                ));
-            }
-            if let (Some(want), Some(actual)) = (reg_id.as_deref(), actual_id.as_deref())
-                && want != actual
-            {
-                return Err(Error::new(
-                    "conflict",
-                    format!(
-                        "挂载点 {} 登记的层身份（{}）与当前层（{}）不符，拒绝挂载",
-                        mp.display(),
-                        &want[..8.min(want.len())],
-                        &actual[..8.min(actual.len())]
-                    ),
-                ));
-            }
-            break;
-        }
-    }
-    Ok(())
-}
-
-fn check_layer_matches_worktree_cfg(
-    layer_canon: &Path,
-    actual_id: Option<&str>,
-    cfg: &aigit_readfs::config::WorktreeCowConfig,
-    wt_gitdir: &Path,
-) -> Result<()> {
-    if let Some(reg_layer) = &cfg.layer {
-        let reg_norm = normalize_path_best_effort(Path::new(reg_layer));
-        if reg_norm != layer_canon {
+    if let Some(common_dir) = find_repo(None, Some(repo), Some(&layer_norm), Some(lower))?
+        && let Some((_, wl)) = find_worktree_layer_by_path(&common_dir, &mp)?
+    {
+        if wl.layer != layer_norm {
             return Err(Error::new(
                 "conflict",
                 format!(
-                    "层目录 {} 与工作树（{}）登记的层路径 {} 不符（层目录可能被移动或复制），拒绝挂载",
-                    layer_canon.display(),
-                    wt_gitdir.display(),
-                    reg_norm.display()
+                    "挂载点 {} 已登记给写时复制层 {}，拒绝用 {} 顶替挂载",
+                    mp.display(),
+                    wl.layer.display(),
+                    layer_norm.display()
+                ),
+            ));
+        }
+        if let Some(want) = wl.layer_id.as_deref()
+            && actual_id.as_deref() != Some(want)
+        {
+            return Err(Error::new(
+                "conflict",
+                format!(
+                    "挂载点 {} 登记的层身份（{}）与当前层不符或缺失，拒绝挂载",
+                    mp.display(),
+                    &want[..8.min(want.len())]
                 ),
             ));
         }
     }
-    if let (Some(want), Some(actual)) = (cfg.layer_id.as_deref(), actual_id)
-        && want != actual
+    Ok(())
+}
+
+fn check_layer_matches_worktree(
+    layer_norm: &Path,
+    actual_id: Option<&str>,
+    wl: &config::WorktreeLayer,
+    wt_gitdir: &Path,
+) -> Result<()> {
+    if wl.layer != layer_norm {
+        return Err(Error::new(
+            "conflict",
+            format!(
+                "层目录 {} 与工作树（{}）登记的层路径 {} 不符（层目录可能被移动或复制），拒绝挂载",
+                layer_norm.display(),
+                wt_gitdir.display(),
+                wl.layer.display()
+            ),
+        ));
+    }
+    if let Some(want) = wl.layer_id.as_deref()
+        && actual_id != Some(want)
     {
         return Err(Error::new(
             "conflict",
             format!(
-                "层目录 {} 的身份与工作树登记的身份不符，拒绝挂载",
-                layer_canon.display()
+                "层目录 {} 的身份与工作树登记的身份不符或缺失，拒绝挂载",
+                layer_norm.display()
             ),
         ));
     }
     Ok(())
-}
-
-/// 当 `--lower` 落在仓库默认的 `<gitdir>/aigit/cow/lowers/<commit>` 下时反推出仓库目录。
-fn infer_repo_from_lower(lower: &Path) -> Option<PathBuf> {
-    let canon = std::fs::canonicalize(lower).ok()?;
-    let store = canon.parent()?;
-    let cow = store.parent()?;
-    let aigit_dir = cow.parent()?;
-    if aigit_dir.file_name().and_then(|n| n.to_str()) == Some("aigit") {
-        return aigit_dir.parent().map(Path::to_path_buf);
-    }
-    None
 }
 
 /// 照 `aigit connect` 校验工作目录名字：第一段不能和 aigit 自己的引用重名。
@@ -427,7 +373,7 @@ fn unmount_unregistered_path(
     if layer.is_none()
         && let Some(p) = path
     {
-        let norm = normalize_path_best_effort(p);
+        let norm = normalize_path(p);
         if aigit_readfs::is_dead_readfs_mount(&norm)? && aigit_readfs::clean_mountpoint(&norm)? {
             return Ok(unmount_json(
                 true,

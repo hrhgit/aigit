@@ -81,7 +81,7 @@ pub fn clear_layer_session(layer: &Path) {
 #[doc(hidden)]
 pub fn mount_layer_id_at(mountpoint: &Path) -> Result<Option<String>> {
     imp::check_platform()?;
-    let mp = config::normalize_path_best_effort(mountpoint);
+    let mp = aigit_plugin_kit::fsutil::normalize_path(mountpoint);
     Ok(imp::find_readfs_mount(&mp)?
         .and_then(|m| identity::parse_cow_fsname(&m.fsname).map(|(id, _)| id.to_string())))
 }
@@ -90,7 +90,7 @@ pub fn mount_layer_id_at(mountpoint: &Path) -> Result<Option<String>> {
 #[doc(hidden)]
 pub fn is_dead_readfs_mount(mountpoint: &Path) -> Result<bool> {
     imp::check_platform()?;
-    let mp = config::normalize_path_best_effort(mountpoint);
+    let mp = aigit_plugin_kit::fsutil::normalize_path(mountpoint);
     imp::is_dead_readfs_mount(&mp)
 }
 
@@ -113,7 +113,7 @@ pub fn cow_mountpoint(layer: &Path) -> Result<PathBuf> {
         return Ok(mp);
     }
     imp::check()?;
-    let normalized = config::normalize_path_best_effort(layer);
+    let normalized = aigit_plugin_kit::fsutil::normalize_path(layer);
     Ok(slots::first_mountpoint(&imp::base_dir()?, &normalized))
 }
 

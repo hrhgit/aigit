@@ -1,10 +1,11 @@
-//! 清理配置解析、宽限期时长、统一 `.last-prune` 冷却/退避以及 `cow follow` 后台顺带清理触发。
+//! 清理配置解析、宽限期时长、统一 `.last-prune` 冷却/退避以及 `cow follow` 后台顺带清理触发（C7）。
 
 use super::{LAST_PRUNE, PRUNE_LOCK, is_recent};
+use crate::config::{CowConfig, RepoCtx};
 use crate::lower::{entry_lock_path, is_commit_hex};
 use crate::slots::io_error;
 use crate::{Error, Result};
-use aigit_plugin_kit::{fsutil, git, platform};
+use aigit_plugin_kit::{fsutil, platform};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::Path;
@@ -85,11 +86,10 @@ pub fn parse_duration(text: &str) -> Result<Duration> {
     Ok(Duration::from_secs(secs))
 }
 
-fn parse_prune_raw_config(
-    auto_val: Option<String>,
-    expire_val: Option<String>,
-) -> Result<PruneConfig> {
-    let threshold = match auto_val {
+/// 从统一读出的 [`CowConfig`] 解析清理配置（非法统一报 `"config"`，C7）。
+#[doc(hidden)]
+pub fn read_prune_config_from(cfg: &CowConfig) -> Result<PruneConfig> {
+    let threshold = match cfg.auto_prune.as_deref() {
         Some(v) => v.parse::<usize>().map_err(|_| {
             Error::new(
                 "config",
@@ -98,8 +98,8 @@ fn parse_prune_raw_config(
         })?,
         None => AUTO_PRUNE_THRESHOLD_DEFAULT,
     };
-    let expire = match expire_val {
-        Some(v) => parse_expire(&v).map_err(|e| {
+    let expire = match cfg.prune_expire.as_deref() {
+        Some(v) => parse_expire(v).map_err(|e| {
             Error::new(
                 "config",
                 format!("aigit-readfs.pruneExpire 无效：{}", e.message),
@@ -110,18 +110,11 @@ fn parse_prune_raw_config(
     Ok(PruneConfig { threshold, expire })
 }
 
-/// 统一读取 `aigit-readfs.autoPrune` 与 `aigit-readfs.pruneExpire`（兼容旧 `aigit.cow*`，非法统一报 `"config"`）。
-#[doc(hidden)]
-pub fn read_prune_config(g: &git::Git) -> Result<PruneConfig> {
-    let (auto_val, expire_val) = crate::config::read_prune_raw_config(g)?;
-    parse_prune_raw_config(auto_val, expire_val)
-}
-
-/// 在工作目录/仓库 `dir` 中读取清理配置（尊重 `config.worktree` 覆盖，M7）。
+/// 在工作目录/仓库 `dir` 中读取清理配置（尊重 `config.worktree` 与 `[include]`，M7 / C7）。
 #[doc(hidden)]
 pub fn read_prune_config_in(dir: &Path) -> Result<PruneConfig> {
-    let (auto_val, expire_val) = crate::config::read_prune_raw_config_in(dir)?;
-    parse_prune_raw_config(auto_val, expire_val)
+    let ctx = RepoCtx::discover(dir)?;
+    read_prune_config_from(&ctx.config)
 }
 
 fn read_cooldown(store: &Path) -> Option<CooldownStamp> {
@@ -158,6 +151,32 @@ pub(super) fn record_cooldown(store: &Path, pruned_anything: bool) {
     }
 }
 
+/// 自动清理触发判定（前台触发与后台实跑共用同一规则，C7）：
+/// - 只要有孤儿 `.tmp-*`/`.trash-*` 就立即触发（不受阈值与宽限期压制）；
+/// - 否则仅当已过宽限期的提交下层超过 `threshold` 时触发；
+/// - 提交下层总数超过 `threshold` 但未过宽限期时返回 `Backoff`（拉长冷却，避免重复空扫）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AutoDecision {
+    Run,
+    Skip,
+    Backoff,
+}
+
+pub(super) fn decide_auto(
+    total: usize,
+    expired: usize,
+    orphans: usize,
+    threshold: usize,
+) -> AutoDecision {
+    if orphans > 0 || expired > threshold {
+        AutoDecision::Run
+    } else if total > threshold {
+        AutoDecision::Backoff
+    } else {
+        AutoDecision::Skip
+    }
+}
+
 /// 返回 `(提交下层总数, 已过宽限期的提交下层数, 孤儿 .tmp/.trash 数)`，全用 `stat` 不起子进程。
 pub(super) fn count_candidates(
     store: &Path,
@@ -172,7 +191,8 @@ pub(super) fn count_candidates(
     let mut total = 0usize;
     let mut expired = 0usize;
     let mut orphans = 0usize;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| io_error(store, e))?;
         if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
@@ -191,37 +211,42 @@ pub(super) fn count_candidates(
     Ok((total, expired, orphans))
 }
 
-/// 供 `cow follow` 使用：先看冷却，再按同一宽限期口径统计已过期份数，达标则脱离到后台跑 `cow prune --auto`。
+/// 供 `cow follow` 使用：直接复用当前工作树的 `RepoCtx` 配置（尊重 `config.worktree`），
+/// 达标则脱离到后台跑 `cow prune --auto --repo <ctx.git_dir>`（C7）。
 #[doc(hidden)]
-pub fn spawn_auto_prune_if_needed(g: &git::Git, store: &Path) -> Result<bool> {
+pub fn spawn_auto_prune_if_needed(ctx: &RepoCtx, store: &Path) -> Result<bool> {
     if !store.exists() || in_cooldown(store) {
         return Ok(false);
     }
-    let cfg = read_prune_config(g)?;
+    let cfg = read_prune_config_from(&ctx.config)?;
     if cfg.threshold == 0 || is_never(cfg.expire) {
         return Ok(false);
     }
     let (total, expired, orphans) = count_candidates(store, SystemTime::now(), cfg.expire)?;
-    if total <= cfg.threshold && orphans == 0 {
-        return Ok(false);
-    }
-    if expired + orphans <= cfg.threshold {
-        // 高频主干下份数多但还没过期：拉长冷却，避免后续每次 follow 重复扫库。
-        record_cooldown(store, false);
-        return Ok(false);
+    match decide_auto(total, expired, orphans, cfg.threshold) {
+        AutoDecision::Skip => return Ok(false),
+        AutoDecision::Backoff => {
+            // 持 `.prune.lock` 再写 `.last-prune`，消除无锁并发竞争（C7）。
+            if let Ok(Some(_guard)) = fsutil::try_lock_exclusive(&store.join(PRUNE_LOCK)) {
+                record_cooldown(store, false);
+            }
+            return Ok(false);
+        }
+        AutoDecision::Run => {}
     }
     if fsutil::probe_lock_busy(&store.join(PRUNE_LOCK)).unwrap_or(false) {
         return Ok(false);
     }
     let exe = std::env::current_exe().map_err(|e| Error::new("io", e.to_string()))?;
     let store_s = store.display().to_string();
-    let repo_s = g.common_dir.display().to_string();
+    // 传 `ctx.git_dir`（工作树 gitdir），确保后台子进程同样读取该工作树的 `config.worktree`（C7）。
+    let repo_s = ctx.git_dir.display().to_string();
     platform::spawn_detached(
         &exe,
         &[
             "cow", "prune", "--auto", "--store", &store_s, "--repo", &repo_s,
         ],
-        &g.common_dir,
+        &ctx.common_dir,
         &store.join(".prune.log"),
         &[],
     )

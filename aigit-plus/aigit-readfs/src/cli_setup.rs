@@ -12,8 +12,7 @@ use crate::cli_setup_io::{
     attach_log_on_err, canon, check_custom_layer_unused, check_interrupted, check_target_empty,
     run_aigit_sync_interruptible, run_git_interruptible, run_git_quiet, spawn_mount_daemon,
 };
-use aigit_plugin_kit::git;
-use aigit_readfs::config::{KEY_LAYER, KEY_LAYER_ID, KEY_STORE, is_bare_repo, resolve_store};
+use aigit_readfs::config::{KEY_LAYER, KEY_LAYER_ID, KEY_STORE, RepoCtx, resolve_store};
 use aigit_readfs::{Error, Mount, identity, lower, signal};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -341,8 +340,8 @@ pub(crate) fn setup_cow_worktree(
     let _ = signal::block_stop();
     check_interrupted()?;
 
-    let g = git::Git::discover(ask.repo, false)?;
-    let bare = is_bare_repo(&g)?;
+    let ctx = RepoCtx::discover(ask.repo)?;
+    let bare = ctx.is_bare;
     let custom_layer_preexisted = match ask.layer {
         Some(l) => Some(check_custom_layer_unused(l)?),
         None => None,

@@ -1,7 +1,10 @@
 //! 按提交建下层：持 `.tmp-*.lock` 排他锁构建、流式读取 `git cat-file --batch`、
 //! 识别硬链接退化、发布前持目标提交共享锁消除构建到挂载之间的无锁空窗。
 
-use super::{LOCKS_DIR, entry_lock_path, git_ok, hold_lower, path_in, resolve};
+use super::{
+    LOCKS_DIR, entry_lock_path, git_ok, hold_lower, is_commit_hex, path_in, resolve,
+    write_store_repo,
+};
 use crate::slots::io_error;
 use crate::{Error, Result};
 use aigit_plugin_kit::fsutil::{self, FileLock};
@@ -104,51 +107,55 @@ pub fn build_held(
 ) -> Result<HeldBuild> {
     crate::imp::check_platform()?;
     let commit = resolve(repo, commit)?;
+    let from_resolved = match from {
+        Some(f) if is_commit_hex(f) => Some(f.to_string()),
+        Some(f) => resolve(repo, f).ok(),
+        None => None,
+    };
+    build_held_inner(repo, store, &commit, from_resolved.as_deref())
+}
+
+/// 调用方已握有完整提交号（来自本条命令的 `git`/`aigit`）时跳过重复 `git rev-parse`（C6）。
+#[doc(hidden)]
+pub fn build_held_resolved(
+    repo: &Path,
+    store: &Path,
+    commit_hex: &str,
+    from_hex: Option<&str>,
+) -> Result<HeldBuild> {
+    crate::imp::check_platform()?;
+    if !is_commit_hex(commit_hex) {
+        return build_held(repo, store, commit_hex, from_hex);
+    }
+    let from_resolved = match from_hex {
+        Some(f) if is_commit_hex(f) => Some(f.to_string()),
+        Some(f) => resolve(repo, f).ok(),
+        None => None,
+    };
+    build_held_inner(repo, store, commit_hex, from_resolved.as_deref())
+}
+
+fn build_held_inner(
+    repo: &Path,
+    store: &Path,
+    commit: &str,
+    from_hex: Option<&str>,
+) -> Result<HeldBuild> {
     std::fs::create_dir_all(store).map_err(|e| io_error(store, e))?;
     let store = std::fs::canonicalize(store).map_err(|e| io_error(store, e))?;
+    write_store_repo(&store, repo);
     let locks_dir = store.join(LOCKS_DIR);
     std::fs::create_dir_all(&locks_dir).map_err(|e| io_error(&locks_dir, e))?;
-    let target = path_in(&store, &commit);
-    let target_lock_path = entry_lock_path(&store, &commit);
+    let target = path_in(&store, commit);
+    let target_lock_path = entry_lock_path(&store, commit);
 
-    let make_built = |reused, linked, written, link_warning| Built {
-        lower: target.clone(),
-        commit: commit.clone(),
-        reused,
-        linked,
-        written,
-        link_warning,
-    };
-
-    if target.is_dir() {
-        let lock = fsutil::lock_shared_checked(&target_lock_path)
-            .map_err(|e| io_error(&target_lock_path, e))?;
-        if target.is_dir() {
-            let _ = lock.touch();
-            return Ok(HeldBuild {
-                built: make_built(true, 0, 0, None),
-                _lock: lock,
-                diff_from: None,
-            });
-        }
+    if let Some(reused) = try_reuse_existing(&target, &target_lock_path, commit)? {
+        return Ok(reused);
     }
 
-    // 读 `from` 硬链接期间持共享锁，避免并发 `cow prune` 删掉正在读的源下层。
-    let (from_commit, from_lock) = match from {
-        Some(from) => match resolve(repo, from) {
-            Ok(f) if f != commit => {
-                let p = path_in(&store, &f);
-                match hold_lower(&p) {
-                    Ok(lock) if p.is_dir() => (Some(f), lock),
-                    _ => (None, None),
-                }
-            }
-            _ => (None, None),
-        },
-        None => (None, None),
-    };
+    let (from_commit, from_lock) = hold_from_lower(&store, commit, from_hex);
     let diff_from = match &from_commit {
-        Some(from) => Some(diff_paths_raw(repo, from, &commit)?),
+        Some(from) => Some(diff_paths_raw(repo, from, commit)?),
         None => None,
     };
     let changed: Option<HashSet<PathBuf>> = diff_from.as_ref().map(|v| v.iter().cloned().collect());
@@ -157,8 +164,6 @@ pub fn build_held(
     let tmp_name = format!(".tmp-{commit}-{}-{seq}", std::process::id());
     let tmp = store.join(&tmp_name);
     let tmp_lock_path = entry_lock_path(&store, &tmp_name);
-    // 先持 `.tmp-*.lock` 排他锁，再建临时目录；直到 `rename` 之后才删锁放锁（防 S1）。
-    // 用阻塞核对版 `lock_exclusive_checked`，防 `sweep_dangling_locks` 在建文件瞬间误抢锁导致假冲突。
     let tmp_lock =
         fsutil::lock_exclusive_checked(&tmp_lock_path).map_err(|e| io_error(&tmp_lock_path, e))?;
     let _ = std::fs::remove_dir_all(&tmp);
@@ -167,7 +172,7 @@ pub fn build_held(
     let fill_res = fill(
         repo,
         &tmp,
-        &commit,
+        commit,
         from_commit.as_deref().map(|f| path_in(&store, f)),
         changed.as_ref(),
     );
@@ -175,50 +180,134 @@ pub fn build_held(
     let (linked, written, link_warning) = match fill_res {
         Ok(ok) => ok,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            let _ = std::fs::remove_file(&tmp_lock_path);
-            drop(tmp_lock);
+            cleanup_tmp(&tmp, &tmp_lock_path, tmp_lock);
             return Err(e);
         }
     };
 
     crate::testhook::pause("lower_build_before_rename");
+    publish_tmp_dir(
+        &tmp,
+        &tmp_lock_path,
+        tmp_lock,
+        &target,
+        &target_lock_path,
+        commit,
+        (linked, written, link_warning),
+        diff_from,
+    )
+}
 
+fn try_reuse_existing(
+    target: &Path,
+    target_lock_path: &Path,
+    commit: &str,
+) -> Result<Option<HeldBuild>> {
+    if !target.is_dir() {
+        return Ok(None);
+    }
+    let lock =
+        fsutil::lock_shared_checked(target_lock_path).map_err(|e| io_error(target_lock_path, e))?;
+    if !target.is_dir() {
+        return Ok(None);
+    }
+    let _ = lock.touch();
+    Ok(Some(HeldBuild {
+        built: Built {
+            lower: target.to_path_buf(),
+            commit: commit.to_string(),
+            reused: true,
+            linked: 0,
+            written: 0,
+            link_warning: None,
+        },
+        _lock: lock,
+        diff_from: None,
+    }))
+}
+
+fn hold_from_lower(
+    store: &Path,
+    commit: &str,
+    from_hex: Option<&str>,
+) -> (Option<String>, Option<FileLock>) {
+    let Some(f) = from_hex.filter(|&f| f != commit) else {
+        return (None, None);
+    };
+    let p = path_in(store, f);
+    match hold_lower(&p) {
+        Ok(lock) if p.is_dir() => {
+            if let Some(l) = &lock {
+                let _ = l.touch();
+            }
+            (Some(f.to_string()), lock)
+        }
+        _ => (None, None),
+    }
+}
+
+fn cleanup_tmp(tmp: &Path, tmp_lock_path: &Path, tmp_lock: FileLock) {
+    let _ = std::fs::remove_dir_all(tmp);
+    let _ = std::fs::remove_file(tmp_lock_path);
+    drop(tmp_lock);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_tmp_dir(
+    tmp: &Path,
+    tmp_lock_path: &Path,
+    tmp_lock: FileLock,
+    target: &Path,
+    target_lock_path: &Path,
+    commit: &str,
+    stats: (usize, usize, Option<String>),
+    diff_from: Option<Vec<PathBuf>>,
+) -> Result<HeldBuild> {
     // 发布前先持目标提交的共享锁，使 `rename` 完成的瞬间即受共享锁保护（零无锁空窗）。
-    let target_lock = match fsutil::lock_shared_checked(&target_lock_path) {
+    let target_lock = match fsutil::lock_shared_checked(target_lock_path) {
         Ok(lock) => lock,
         Err(e) => {
-            let _ = std::fs::remove_dir_all(&tmp);
-            let _ = std::fs::remove_file(&tmp_lock_path);
-            drop(tmp_lock);
-            return Err(io_error(&target_lock_path, e));
+            cleanup_tmp(tmp, tmp_lock_path, tmp_lock);
+            return Err(io_error(target_lock_path, e));
         }
     };
-    match std::fs::rename(&tmp, &target) {
+    let (linked, written, link_warning) = stats;
+    match std::fs::rename(tmp, target) {
         Ok(()) => {
             let _ = target_lock.touch();
-            let _ = std::fs::remove_file(&tmp_lock_path);
+            let _ = std::fs::remove_file(tmp_lock_path);
             drop(tmp_lock);
             Ok(HeldBuild {
-                built: make_built(false, linked, written, link_warning),
+                built: Built {
+                    lower: target.to_path_buf(),
+                    commit: commit.to_string(),
+                    reused: false,
+                    linked,
+                    written,
+                    link_warning,
+                },
                 _lock: target_lock,
                 diff_from,
             })
         }
         Err(e) => {
-            // 仍在 `tmp_lock` 保护下清掉自己的临时目录。
-            let _ = std::fs::remove_dir_all(&tmp);
-            let _ = std::fs::remove_file(&tmp_lock_path);
-            drop(tmp_lock);
+            cleanup_tmp(tmp, tmp_lock_path, tmp_lock);
             if target.is_dir() {
                 let _ = target_lock.touch();
                 return Ok(HeldBuild {
-                    built: make_built(true, 0, 0, None),
+                    built: Built {
+                        lower: target.to_path_buf(),
+                        commit: commit.to_string(),
+                        reused: true,
+                        linked: 0,
+                        written: 0,
+                        link_warning: None,
+                    },
                     _lock: target_lock,
                     diff_from,
                 });
             }
-            Err(io_error(&target, e))
+            Err(io_error(target, e))
         }
     }
 }

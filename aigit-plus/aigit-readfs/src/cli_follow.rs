@@ -4,7 +4,7 @@
 use crate::cli_setup::{SetupFailure, SetupWorktree, emit_setup_failure, setup_cow_worktree};
 use crate::fail;
 use aigit_plugin_kit::git;
-use aigit_readfs::config::resolve_store;
+use aigit_readfs::config::{RepoCtx, resolve_store};
 use aigit_readfs::{Error, Result, lower};
 use serde_json::{Value, json};
 use std::io::Read;
@@ -70,26 +70,31 @@ fn follow_inner(layer: &Path, store: Option<&Path>) -> Result<Value> {
     );
     let repo = PathBuf::from(&dir);
     let layer = canon(layer)?;
-    let store_raw = resolve_store(&repo, store)?;
+    let ctx = match git_dir.as_deref() {
+        Some(gd) => RepoCtx::from_gitdir(gd)?,
+        None => RepoCtx::discover(&repo)?,
+    };
+    let store_raw = ctx.resolve_store(store)?;
     std::fs::create_dir_all(&store_raw)
         .map_err(|e| Error::new("io", format!("{}：{e}", store_raw.display())))?;
     let store = canon(&store_raw)?;
-    let g = git::Git::discover(&repo, false)?;
-    // 现在挂的下层是库里哪个提交的：两个下层之间不一样的路径照它算。
+    // 现在挂的下层是库里哪个提交的：统一用 `commit_in_store` 规范化并校验提交号（C4）。
     let current = aigit_readfs::read_lower(&layer)?;
     let current_commit = current
         .as_ref()
-        .filter(|cur| cur.parent() == Some(store.as_path()))
-        .and_then(|cur| cur.file_name())
-        .map(|name| name.to_string_lossy().into_owned());
+        .and_then(|cur| lower::commit_in_store(cur, &store));
     let from = current_commit.clone().unwrap_or_else(|| old_main.clone());
     // 持住新旧两个下层的共享锁直至 `swap_online_with_rebase` 接手，消除无锁空窗（S2/S3）。
-    let held_new = lower::build_held(&repo, &store, &new_main, Some(&from))?;
-    let resolved_old = lower::resolve(&repo, &old_main)?;
+    let held_new = lower::build_held_resolved(&repo, &store, &new_main, Some(&from))?;
+    let resolved_old = if lower::is_commit_hex(&old_main) {
+        old_main.clone()
+    } else {
+        lower::resolve(&repo, &old_main)?
+    };
     let (old_path, _old_guard) = match &current_commit {
         Some(c) if *c == resolved_old => (current.clone(), None),
         _ => {
-            let held_old = lower::build_held(&repo, &store, &resolved_old, Some(&from))?;
+            let held_old = lower::build_held_resolved(&repo, &store, &resolved_old, Some(&from))?;
             (Some(held_old.built.lower), Some(held_old._lock))
         }
     };
@@ -110,7 +115,7 @@ fn follow_inner(layer: &Path, store: Option<&Path>) -> Result<Value> {
 
     check_ignored_follow_blockers(
         &repo,
-        git_dir.as_deref().unwrap_or(&g.common_dir),
+        git_dir.as_deref().unwrap_or(&ctx.git_dir),
         &layer,
         old_path.as_deref(),
         &held_new.built.lower,
@@ -127,7 +132,7 @@ fn follow_inner(layer: &Path, store: Option<&Path>) -> Result<Value> {
     )?;
     drop(_old_guard);
     drop(held_new._lock);
-    match lower::spawn_auto_prune_if_needed(&g, &store) {
+    match lower::spawn_auto_prune_if_needed(&ctx, &store) {
         Ok(true) => {
             value["prune_started"] = json!(true);
         }

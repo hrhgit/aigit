@@ -9,10 +9,9 @@
 
 pub use aigit_plugin_kit::fsutil::FileLock as Lock;
 
-use crate::config::normalize_path_best_effort;
 use crate::identity::parse_cow_fsname;
 use crate::{Error, Result, imp};
-use aigit_plugin_kit::fsutil;
+use aigit_plugin_kit::fsutil::{self, normalize_path};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -317,7 +316,7 @@ fn clean_one_mount(m: &imp::ReadfsMount) -> Result<bool> {
 
 /// 卸掉指定挂载点上的残留挂载；活着的或没挂着返回 `false`。
 pub fn clean_stale_at(mountpoint: &Path) -> Result<bool> {
-    let mp = normalize_path_best_effort(mountpoint);
+    let mp = normalize_path(mountpoint);
     let Some(found) = imp::find_readfs_mount(&mp)? else {
         return Ok(false);
     };

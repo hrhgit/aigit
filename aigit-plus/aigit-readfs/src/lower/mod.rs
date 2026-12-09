@@ -1,10 +1,10 @@
-//! 按提交建下层与统一锁/清理协议（`docs/plus/cow/follow.md`）。和系统无关（可执行位、符号链接交给 `imp`）。
+//! 按提交建下层与统一锁/清理协议（`docs/plus/cow/follow.md`）。和系统无关（可执行位、符号链接、错误分类交给 `imp`）。
 //!
 //! 统一锁协议（全部经 `aigit-plugin-kit::fsutil::FileLock` 实现，锁文件集中在 `<库>/.locks/`）：
 //! - 建下层：`.locks/.tmp-<提交>-<pid>-<序号>.lock` 从建临时目录前持排他锁到 `rename` 之后；
 //!   发布前同时持目标 `.locks/<提交>.lock` 共享锁，消除发布到挂载之间的无锁空窗。
 //! - 用下层：挂载、换下层的新旧两个下层、硬链接读 `from`，均持 `.locks/<提交>.lock` 共享锁
-//!   （`lock_shared_checked` 防删锁分裂），拿不到锁或无权限直接报错不放行；挂载与换入时刷新修改时间。
+//!   （`lock_shared_checked` 防删锁分裂），拿不到锁或无权限直接报错不放行；挂载、换入与硬链接源均刷新修改时间。
 //! - 清理：统一经 `.prune.lock` 串行化；对单个下层抢 `.locks/<提交>.lock` 排他锁后重新核对引用和宽限期，
 //!   再先锁 `.locks/.trash-*.lock` 后改名、删提交锁、放提交锁、持垃圾锁删目录。
 
@@ -13,21 +13,24 @@ mod prune;
 
 pub use build::{Built, build};
 #[doc(hidden)]
-pub use build::{HeldBuild, build_held, diff_paths_raw};
+pub use build::{HeldBuild, build_held, build_held_resolved, diff_paths_raw};
 pub use prune::{
     AUTO_PRUNE_THRESHOLD_DEFAULT, DEFAULT_EXPIRE_SECS, EXPIRE_NEVER, KeptCounts, PruneOptions,
     PruneReport, auto_prune_if_needed, parse_duration, parse_expire, prune,
 };
 #[doc(hidden)]
 pub use prune::{
-    PruneConfig, prune_auto, read_prune_config, read_prune_config_in, spawn_auto_prune_if_needed,
+    PruneConfig, prune_auto, read_prune_config_from, read_prune_config_in,
+    spawn_auto_prune_if_needed,
 };
 
+use crate::linefile;
 use crate::slots::io_error;
 use crate::{Error, Result};
 use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 /// 下层库里放各条目锁文件的隐藏目录：`<commit>.lock`、`.tmp-*.lock`、`.trash-*.lock`。
 pub(crate) const LOCKS_DIR: &str = ".locks";
@@ -35,6 +38,8 @@ pub(crate) const LOCKS_DIR: &str = ".locks";
 pub(crate) const PRUNE_LOCK: &str = ".prune.lock";
 /// 下层库清理冷却与退避记录文件：手动和自动清理共用。
 pub(crate) const LAST_PRUNE: &str = ".last-prune";
+/// 下层库里记下的所属仓库 `common_dir`，供仓外身份核对查找仓库（C11）。
+pub(crate) const STORE_REPO: &str = ".repo";
 
 pub(crate) fn git_ok(repo: &Path, args: &[&str]) -> Result<git::Out> {
     let out = git::output(git::command(repo).args(args), None)?;
@@ -55,6 +60,63 @@ pub fn is_commit_hex(name: &str) -> bool {
 /// 库 `store` 里提交 `commit` 的那一份在哪（不管建没建）。
 pub fn path_in(store: &Path, commit: &str) -> PathBuf {
     store.join(commit)
+}
+
+/// 判断 `lower` 是否属于下层库 `store`：先规范化路径，再校验末段是合法提交号（C4）。
+pub fn commit_in_store(lower: &Path, store: &Path) -> Option<String> {
+    let store_norm = fsutil::normalize_path(store);
+    let lower_norm = fsutil::normalize_path(lower);
+    if lower_norm.parent() != Some(store_norm.as_path()) {
+        return None;
+    }
+    let name = lower_norm.file_name()?.to_str()?;
+    is_commit_hex(name).then(|| name.to_string())
+}
+
+/// 记录下层库所属的仓库 `common_dir`（若未变则跳过写盘；零子进程把工作树路径折回永久 `.git` 目录）。
+pub(crate) fn write_store_repo(store: &Path, repo_dir: &Path) {
+    let common = resolve_common_dir_best_effort(repo_dir);
+    let record = store.join(STORE_REPO);
+    if linefile::read_path_file(&record).ok().flatten().as_deref() == Some(common.as_path()) {
+        return;
+    }
+    let _ = linefile::write_path_file(&record, &common);
+}
+
+fn resolve_common_dir_best_effort(dir: &Path) -> PathBuf {
+    let norm = fsutil::normalize_path(dir);
+    let gitdir = if norm.join("HEAD").is_file() {
+        norm
+    } else if norm.join(".git").is_dir() {
+        norm.join(".git")
+    } else if norm.join(".git").is_file() {
+        match std::fs::read_to_string(norm.join(".git")) {
+            Ok(raw) => crate::config::resolve_gitdir_pointer(&norm, &raw),
+            Err(_) => return norm,
+        }
+    } else {
+        return norm;
+    };
+    if let Ok(raw) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let rel = raw.trim();
+        if !rel.is_empty() {
+            let p = Path::new(rel);
+            let joined = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                gitdir.join(p)
+            };
+            return fsutil::normalize_path(&joined);
+        }
+    }
+    gitdir
+}
+
+/// 读下层库记下的仓库目录。
+pub(crate) fn read_store_repo(store: &Path) -> Option<PathBuf> {
+    linefile::read_path_file(&store.join(STORE_REPO))
+        .ok()
+        .flatten()
 }
 
 /// 下层库 `store` 中条目 `name`（提交号、`.tmp-*` 或 `.trash-*`）对应的锁文件路径。
@@ -92,21 +154,15 @@ pub(crate) fn hold_lower(lower: &Path) -> Result<Option<FileLock>> {
     Ok(Some(guard))
 }
 
-/// 在下层库 `store` 里挑一份现成的提交给 `--from` 硬链接用：优先 `commit` 的父提交，
-/// 否则挑库里最近修改过、且在这个仓库里找得到的一份。
+/// 在下层库 `store` 里挑一份现成的提交给 `--from` 硬链接用：
+/// 库为空直接返回 `None`（省掉 `git rev-parse`）；否则优先 `commit` 的父提交，
+/// 其次挑库里最近使用过（按目录与锁文件的较大 mtime，C7）、且在仓库里找得到的一份。
 pub fn pick_from(repo: &Path, store: &Path, commit: &str) -> Option<String> {
-    let parent = format!("{commit}^");
-    if let Ok(p) = resolve(repo, &parent)
-        && p != commit
-        && path_in(store, &p).is_dir()
-    {
-        return Some(p);
-    }
     let entries = std::fs::read_dir(store).ok()?;
-    let mut best: Option<(std::time::SystemTime, String)> = None;
+    let mut best: Option<(SystemTime, String)> = None;
+    let mut has_any = false;
     for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_dir() {
+        if !entry.file_type().is_ok_and(|ft| ft.is_dir()) {
             continue;
         }
         let name = entry.file_name();
@@ -114,13 +170,28 @@ pub fn pick_from(repo: &Path, store: &Path, commit: &str) -> Option<String> {
         if !is_commit_hex(name) || name == commit {
             continue;
         }
-        let mtime = entry
+        has_any = true;
+        let dir_t = entry
             .metadata()
             .and_then(|m| m.modified())
-            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
-            best = Some((mtime, name.to_string()));
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let lock_t = std::fs::metadata(entry_lock_path(store, name))
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let used = dir_t.max(lock_t);
+        if best.as_ref().is_none_or(|(t, _)| used > *t) {
+            best = Some((used, name.to_string()));
         }
+    }
+    if !has_any {
+        return None;
+    }
+    let parent = format!("{commit}^");
+    if let Ok(p) = resolve(repo, &parent)
+        && p != commit
+        && path_in(store, &p).is_dir()
+    {
+        return Some(p);
     }
     let (_, candidate) = best?;
     resolve(repo, &candidate).ok()

@@ -1,6 +1,6 @@
-use super::refs::parse_layer_from_follow_cmd;
+use super::auto::{AutoDecision, decide_auto};
+use super::refs::parse_packed_ref;
 use super::*;
-use crate::config::parse_worktree_config_text;
 
 #[test]
 fn parses_durations_and_never_and_rejects_bad_ones() {
@@ -23,51 +23,32 @@ fn parses_durations_and_never_and_rejects_bad_ones() {
 }
 
 #[test]
-fn extracts_layer_from_legacy_follow_command() {
-    let cmd = "'/usr/bin/aigit-readfs' cow follow --layer '/srv/my layer/w1' --store '/srv/s'";
-    assert_eq!(
-        parse_layer_from_follow_cmd(cmd).as_deref(),
-        Some("/srv/my layer/w1")
+fn parses_packed_refs_and_peeled_tags() {
+    let sha1 = "0123456789abcdef0123456789abcdef01234567";
+    let sha2 = "fedcba9876543210fedcba9876543210fedcba98";
+    let sample = format!(
+        "# pack-refs with: peeled fully-peeled sorted\n\
+         {sha1} refs/heads/main\n\
+         {sha1} refs/aigit/main\n\
+         ^{sha2}\n"
     );
-    let quoted = r"'/bin/r' cow follow --layer '/srv/a'\''b/w2' --store '/srv/s'";
     assert_eq!(
-        parse_layer_from_follow_cmd(quoted).as_deref(),
-        Some("/srv/a'b/w2")
+        parse_packed_ref(&sample, "refs/aigit/main").as_deref(),
+        Some(sha2)
     );
-    let eq_double = r#"aigit-readfs cow follow --layer="/srv/my layer/w3" --store /srv/s"#;
+    let plain = format!("{sha1} refs/aigit/main\n");
     assert_eq!(
-        parse_layer_from_follow_cmd(eq_double).as_deref(),
-        Some("/srv/my layer/w3")
+        parse_packed_ref(&plain, "refs/aigit/main").as_deref(),
+        Some(sha1)
     );
-    let eq_plain = "aigit-readfs cow follow --layer=/srv/w4 --store /srv/s";
-    assert_eq!(
-        parse_layer_from_follow_cmd(eq_plain).as_deref(),
-        Some("/srv/w4")
-    );
+    assert_eq!(parse_packed_ref(&plain, "refs/aigit/other"), None);
 }
 
 #[test]
-fn parses_worktree_config_without_git_and_falls_back_on_include() {
-    let plain = "\
-[core]
-\tbare = false
-[aigit]
-\tfollowCommand = '/bin/r' cow follow --layer '/srv/old' --store '/srv/s'
-\tcowLayer = \"/srv/with space/layer\"
-\tcowStore = /srv/s # trailing comment
-";
-    let cfg = parse_worktree_config_text(plain).unwrap();
-    assert_eq!(cfg.layer.as_deref(), Some("/srv/with space/layer"));
-    assert!(
-        cfg.follow_cmd
-            .as_deref()
-            .unwrap()
-            .contains("--layer '/srv/old'")
-    );
-
-    let with_include = "[include]\n\tpath = extra.cfg\n[aigit]\n\tcowLayer = /x\n";
-    assert!(parse_worktree_config_text(with_include).is_none());
-
-    let with_cont = "[aigit]\n\tcowLayer = /a \\\n/b\n";
-    assert!(parse_worktree_config_text(with_cont).is_none());
+fn auto_decision_always_runs_for_orphans_and_backoffs_unexpired_overflow() {
+    assert_eq!(decide_auto(0, 0, 1, 32), AutoDecision::Run);
+    assert_eq!(decide_auto(10, 0, 1, 32), AutoDecision::Run);
+    assert_eq!(decide_auto(40, 0, 0, 32), AutoDecision::Backoff);
+    assert_eq!(decide_auto(40, 33, 0, 32), AutoDecision::Run);
+    assert_eq!(decide_auto(10, 10, 0, 32), AutoDecision::Skip);
 }
