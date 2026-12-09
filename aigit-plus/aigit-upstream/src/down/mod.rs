@@ -7,10 +7,11 @@ pub use mail::mail;
 use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
-use crate::machine::{Machine, SERVER_SEQ};
-use crate::up::fetch_main;
+use crate::machine::Machine;
+use crate::up::{fetch_main, is_mine, item_id};
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 
 /// 本机主干跟上服务器的：只往前移（服务器主干包含本机主干时）。移了是 `true`。
 pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
@@ -46,264 +47,150 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
     Ok(said["advanced"] == true)
 }
 
-/// 新机器首次同步（或 `state.db` 丢失重建、换服务器后）：
-/// 1. 按服务器此刻仍开着的改动（`{"op":"changes","all":false}`）记进 `down_dirty`，跳过历史已关闭改动；
-/// 2. 同时核对本机中心里仍开着的远端改动（`dir.gone == null`）：服务器上已经不开放的补关，
-///    防止 `state.db` 丢失或换服务器后残留永久假冲突（M7/S8）；
-/// 3. 最后把 `SERVER_SEQ` 置到 `last_event`，之后的 `down::scan` 补齐新事件。
-pub fn bootstrap_open(m: &mut Machine, link: &mut dyn Link, last_event: i64) -> Result<()> {
-    let me = m.machine_id()?;
-    let mut server_open = std::collections::HashSet::new();
-    let mut dirty = vec![];
-    if last_event > 0 {
-        let said = link.call(json!({"op": "changes", "all": false}))?;
-        let got = crate::machine::checked(said)?;
-        for c in got["changes"].as_array().into_iter().flatten() {
-            let Some(id) = c["id"].as_str() else {
-                continue;
-            };
-            let by = c["who"]["machine_id"].as_str();
-            if me.is_some() && by == me.as_deref() {
-                continue;
-            }
-            server_open.insert(id.to_string());
-            dirty.push(id.to_string());
-        }
-    }
-    close_stale_local_remote_changes(m, link, &server_open, &mut dirty)?;
-    m.state
-        .note_dirty("down_dirty", &dirty, SERVER_SEQ, last_event.max(0))
-}
-
-/// 找出本机中心里仍开着、但不在服务器开放列表里的远端改动（`dir.gone == null`）：
-/// 向服务器批量核对——已关闭或服务器上不存在的就补关，若恰好并发重开则补进 `dirty`。
-fn close_stale_local_remote_changes(
-    m: &Machine,
-    link: &mut dyn Link,
-    server_open: &std::collections::HashSet<String>,
-    dirty: &mut Vec<String>,
-) -> Result<()> {
-    let local_open = m.local(json!({"op": "changes", "all": false}))?;
-    let candidates: Vec<String> = local_open["changes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["id"].as_str().map(String::from))
-        .filter(|id| !server_open.contains(id))
-        .collect();
-    if candidates.is_empty() {
-        return Ok(());
-    }
-    let mut stale_remote = vec![];
-    for chunk in candidates.chunks(batch::MAX) {
-        let shown = batch::local(m, chunk)?;
-        for (id, item) in chunk.iter().zip(&shown) {
-            if item["ok"] == true && item["dir"]["gone"].is_null() {
-                stale_remote.push(id.clone());
-            }
-        }
-    }
-    for chunk in stale_remote.chunks(batch::MAX) {
-        for (id, shown) in chunk.iter().zip(batch::server(link, chunk)?) {
-            match answer(&shown) {
-                Ok(_) => {
-                    let state = shown["change"]["state"].as_str().unwrap_or("open");
-                    if state == "open" {
-                        dirty.push(id.clone());
-                    } else {
-                        let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
-                        m.local(json!({"op": "close", "change": id, "reason": reason}))?;
-                    }
-                }
-                Err((code, _)) if code == "not_found" => {
-                    m.local(json!({"op": "close", "change": id, "reason": "closed"}))?;
-                }
-                Err(_) => return crate::machine::checked(shown).map(|_| ()),
-            }
-        }
-    }
-    Ok(())
-}
-
-/// `down::scan` 只用 `version`、`closed`、`reverted`（`opened` 与首版 `version` 同事务发出），
-/// 其余高频事件由内核在 SQL 里排除，减少同步下行载荷。
-const DOWN_EXCLUDE: [&str; 13] = [
-    "opened",
-    "conflict_found",
-    "conflict_cleared",
-    "main_advanced",
-    "landed",
-    "landings_dropped",
-    "enqueued",
-    "candidate",
-    "waiting",
-    "rejected",
-    "canceled",
-    "noop",
-    "queue_alarm",
-];
-
-/// 读服务器的事件：别的机器的改动有了新版本、关了或被撤回重开，记下来等着拿。
-pub fn scan(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
-    let me = m.machine_id()?;
-    for _ in 0..100 {
-        let since = m.state.seq(SERVER_SEQ)?;
-        let said = link.call(json!({
-            "op": "events",
-            "since": since,
-            "limit": 1000,
-            "exclude": DOWN_EXCLUDE,
-        }))?;
-        let got = crate::machine::checked(said)?;
-        let events = got["events"].as_array().cloned().unwrap_or_default();
-        let next = got["next"].as_i64().unwrap_or(since);
-        let mut dirty = vec![];
-        let mut reopened = vec![];
-        for e in &events {
-            let Some(change) = e["change"].as_str() else {
-                continue;
-            };
-            let kind = e["kind"].as_str().unwrap_or("");
-            if !matches!(kind, "version" | "closed" | "opened" | "reverted") {
-                continue;
-            }
-            let by = e["data"]["who"]["machine_id"].as_str();
-            if me.is_some() && by == me.as_deref() {
-                // 服务器上直接关掉了本机自己的改动：本机还没记成已关时放进 down_dirty，
-                // 让 `import` 按本机是否有未送新版本与在途请求决定跟着关还是报警。
-                if kind == "closed" && !m.state.sent(change)?.is_some_and(|(_, closed)| closed) {
-                    dirty.push(change.to_string());
-                }
-                continue;
-            }
-            if kind == "reverted" {
-                let seq = e["seq"].as_i64().unwrap_or(next);
-                reopened.push((change.to_string(), seq));
-            } else {
-                dirty.push(change.to_string());
-            }
-        }
-        m.state
-            .note_dirty_reopened("down_dirty", &dirty, &reopened, SERVER_SEQ, next)?;
-        if events.len() < 1000 {
-            break;
-        }
-    }
-    Ok(())
-}
-
-/// 拿进别的机器的改动：最新的一版在本机中心 `publish`，关了的也关掉。一批
-/// 改动的最新一版只问服务器一次（`latest`），要拿的版本一次拉下来。
-pub fn import(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
-    let mut count = 0;
-    let me = m.machine_id()?;
-    let dirty = m.state.dirty("down_dirty")?;
-    for chunk in dirty.chunks(batch::MAX) {
-        let mut todo = vec![];
-        for (change, shown) in chunk.iter().zip(batch::server(link, chunk)?) {
-            match answer(&shown) {
-                Ok(_) => {}
-                Err((code, _)) if code == "not_found" => {
-                    m.state.clean("down_dirty", change)?;
-                    continue;
-                }
-                Err(_) => return crate::machine::checked(shown).map(|_| count),
-            }
-            let theirs = shown["dir"]["machine"]
-                .as_str()
-                .or(shown["version"]["who"]["machine_id"].as_str());
-            if me.is_some() && theirs == me.as_deref() {
-                sync_own_closed(m, change, &shown)?;
-                continue;
-            }
-            todo.push((change, shown));
-        }
-        let mut refspecs = vec![];
-        for (change, shown) in &todo {
-            if let Some(v) = to_take(m, change, shown)? {
-                refspecs.push(format!("+refs/aigit/v/{change}/{v}:{}", taken_ref(change)));
-            }
-        }
-        if !refspecs.is_empty() {
-            link.fetch(&refspecs)?;
-        }
-        for (change, shown) in &todo {
-            if import_one(m, change, shown)? {
-                count += 1;
-            }
-        }
-    }
-    Ok(count)
-}
-
 /// 拉下来的版本先放在这里，本机中心 `publish` 之后删掉。
 fn taken_ref(change: &str) -> String {
     format!("refs/aigit/upstream/v/{change}")
 }
 
-/// 要拿的那一版：比上次拿到的新时；从未拿进过且服务器上已经关闭的历史改动直接跳过。
-fn to_take(m: &Machine, change: &str, shown: &Value) -> Result<Option<String>> {
-    let had = m.state.imported(change)?;
-    let state = shown["change"]["state"].as_str().unwrap_or("open");
-    if had.is_none() && state != "open" {
-        return Ok(None);
+/// 核对本机仍开着、但不在服务器开放列表里的远端改动：已关闭的补关，并发重开的留待导入。
+fn close_stale_remote(
+    m: &Machine,
+    link: &mut dyn Link,
+    me: Option<&str>,
+    local_open: &[Value],
+    server_open: &[Value],
+) -> Result<Vec<(String, Value)>> {
+    let srv_open_all: HashMap<&str, &Value> = server_open
+        .iter()
+        .filter(|item| item["ok"] == true)
+        .filter_map(|item| item_id(item).map(|id| (id, item)))
+        .collect();
+    let stale_remote: Vec<String> = local_open
+        .iter()
+        .filter(|item| item["ok"] == true && item["dir"]["gone"].is_null())
+        .filter_map(item_id)
+        .filter(|id| !srv_open_all.contains_key(*id))
+        .map(str::to_string)
+        .collect();
+    let mut reopened_extra = vec![];
+    for chunk in stale_remote.chunks(batch::MAX) {
+        for (cid, shown) in chunk.iter().zip(batch::server(link, chunk)?) {
+            match answer(&shown) {
+                Ok(_) if shown["change"]["state"].as_str().unwrap_or("open") == "open" => {
+                    if !is_mine(&shown, me) {
+                        reopened_extra.push((cid.clone(), shown));
+                    }
+                }
+                Ok(_) => {
+                    let reason = shown["change"]["close_reason"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("closed");
+                    m.local(json!({
+                        "op": "close",
+                        "change": cid,
+                        "reason": reason,
+                        "unless_queued": true,
+                    }))?;
+                }
+                Err((code, _)) if code == "not_found" => {
+                    m.local(json!({
+                        "op": "close",
+                        "change": cid,
+                        "reason": "closed",
+                        "unless_queued": true,
+                    }))?;
+                }
+                Err(_) => return crate::machine::checked(shown).map(|_| vec![]),
+            }
+        }
     }
-    let (had_version, had_seq, _) = had.unwrap_or_default();
-    let seq = shown["version"]["seq"].as_i64().unwrap_or(0);
-    Ok(shown["version"]["commit"]
-        .as_str()
-        .filter(|v| *v != had_version && seq > had_seq)
-        .map(str::to_string))
+    Ok(reopened_extra)
 }
 
-/// 拿进一个改动（要拿的那一版已经拉下来了）。拿进来了新版本是 `true`；本机
-/// 主干还没到它的基线时留着下次再拿。
-fn import_one(m: &mut Machine, change: &str, shown: &Value) -> Result<bool> {
-    let had = m.state.imported(change)?;
-    let had_closed = had.as_ref().is_some_and(|h| h.2);
-    let mut added = false;
-    let seq = shown["version"]["seq"].as_i64().unwrap_or(0);
-    let state = shown["change"]["state"].as_str().unwrap_or("open");
-    let mut done = true;
-    if let Some(v) = to_take(m, change, shown)? {
-        let (v, tmp) = (v.as_str(), taken_ref(change));
-        let mut req = json!({"op": "publish", "change": change, "commit": v,
-            "request_id": format!("down/{v}")});
+/// 比对服务器开着的远端改动与本机中心：
+/// 1. 服务器已关、本机仍开着的远端改动，在本机带 `unless_queued: true` 补关；
+/// 2. 服务器上别的机器开着的改动，按提交号（不按事件序号）比对，本机缺的批量拉取导入。
+pub fn sync_remote(
+    m: &mut Machine,
+    link: &mut dyn Link,
+    local_open: &[Value],
+    server_open: &[Value],
+) -> Result<usize> {
+    let me = m.machine_id()?;
+    let local_map: HashMap<&str, &Value> = local_open
+        .iter()
+        .filter(|item| item["ok"] == true)
+        .filter_map(|item| item_id(item).map(|id| (id, item)))
+        .collect();
+    let reopened_extra = close_stale_remote(m, link, me.as_deref(), local_open, server_open)?;
+
+    let candidates: Vec<(String, Value)> = server_open
+        .iter()
+        .filter(|item| item["ok"] == true && !is_mine(item, me.as_deref()))
+        .filter_map(|item| item_id(item).map(|id| (id.to_string(), item.clone())))
+        .chain(reopened_extra)
+        .collect();
+    import_missing_versions(m, link, &local_map, &candidates)
+}
+
+fn import_missing_versions(
+    m: &Machine,
+    link: &mut dyn Link,
+    local_map: &HashMap<&str, &Value>,
+    candidates: &[(String, Value)],
+) -> Result<usize> {
+    let mut to_import = vec![];
+    let mut refspecs = vec![];
+    let mut fetched_changes = vec![];
+    for (cid, shown) in candidates {
+        let Some(srv_ver) = shown["version"]["commit"].as_str() else {
+            continue;
+        };
+        let local_ver = local_map
+            .get(cid.as_str())
+            .and_then(|item| item["version"]["commit"].as_str());
+        if local_ver == Some(srv_ver) {
+            continue;
+        }
+        if m.run.rev(srv_ver)?.is_none() {
+            refspecs.push(format!("+refs/aigit/v/{cid}/{srv_ver}:{}", taken_ref(cid)));
+            fetched_changes.push(cid.as_str());
+        }
+        to_import.push((cid.as_str(), srv_ver, shown));
+    }
+    if !refspecs.is_empty() {
+        link.fetch(&refspecs)?;
+    }
+
+    let mut count = 0;
+    for (cid, srv_ver, shown) in to_import {
+        let mut req = json!({
+            "op": "publish",
+            "change": cid,
+            "commit": srv_ver,
+            "request_id": format!("down/{srv_ver}"),
+        });
         if !shown["dir"].is_null() {
             req["dir"] = shown["dir"].clone();
         }
         let said = m.local_raw(&req);
         match said["error"].as_str() {
             _ if said["ok"] == true => {
-                m.state.set_imported(change, v, seq, false)?;
-                added = true;
+                if said["added"] != false {
+                    count += 1;
+                }
             }
-            // 本机处在 apart/rewound 尚未跟上主干撤回时，本机中心仍认为改动已关但服务器已重开：
-            // 不记已导入，留在 down_dirty 里等本机跟上主干后补导。
-            Some("closed") if state == "open" => done = false,
-            Some("closed") => m.state.set_imported(change, v, seq, true)?,
-            // 基线还不在本机主干上（本机主干还没跟上）：下次再拿。
-            Some("invalid") => done = false,
+            // 本机处在 apart/rewound 尚未跟上主干撤回（closed）或基线尚不在本机主干上（invalid）：留待下轮补导。
+            Some("closed" | "invalid") => {}
             _ => crate::machine::checked(said).map(|_| ())?,
         }
-        let _ = m.run.git(&["update-ref", "-d", &tmp]);
     }
-    if done && state == "open" && had_closed {
-        let (v, s, _) = m.state.imported(change)?.unwrap_or_default();
-        m.state.set_imported(change, &v, s, false)?;
-    } else if state != "open" && (added || had.is_some()) {
-        // 幂等关闭：即使缓存里曾记过 closed=1（之后经主干撤回重开），也确保本机中心关闭它。
-        let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
-        m.local(json!({"op": "close", "change": change, "reason": reason}))?;
-        let (v, s, _) = m.state.imported(change)?.unwrap_or_default();
-        m.state.set_imported(change, &v, s, true)?;
+    for cid in fetched_changes {
+        let _ = m.run.git(&["update-ref", "-d", &taken_ref(cid)]);
     }
-    if done {
-        m.state.clean("down_dirty", change)?;
-    }
-    Ok(added)
+    Ok(count)
 }
-
 /// 本机有未送出的新版本、但服务器已关掉该改动时记的警报（不静默关改动，不打断干活）。
 pub(crate) fn note_server_closed_alarm(
     m: &Machine,
@@ -323,94 +210,4 @@ pub(crate) fn note_server_closed_alarm(
         &text,
         aigit_plugin_kit::now(),
     )
-}
-
-/// 服务器上关掉了本机发的改动：本机最新版等于已送出版本且没有在途请求时跟着关；
-/// 本机已有未送新版本时不关，记 `server_closed:<改动>` 警报；有在途请求时留待请求结束后再看。
-fn sync_own_closed(m: &mut Machine, change: &str, server_shown: &Value) -> Result<()> {
-    let alarm_kind = format!("server_closed:{change}");
-    let server_state = server_shown["change"]["state"].as_str().unwrap_or("open");
-    if server_state == "open" {
-        m.state.clear_alarm(&alarm_kind)?;
-        m.state.clean("down_dirty", change)?;
-        return Ok(());
-    }
-    let local = m.local_raw(&json!({"op": "show", "id": change}));
-    if local["ok"] != true {
-        if local["error"] == "not_found" {
-            m.state.clear_alarm(&alarm_kind)?;
-            m.state.clean("down_dirty", change)?;
-            return Ok(());
-        }
-        return crate::machine::checked(local).map(|_| ());
-    }
-    let local_state = local["change"]["state"].as_str().unwrap_or("open");
-    let server_ver = server_shown["version"]["commit"].as_str().unwrap_or("");
-    let sent_ver = m
-        .state
-        .sent(change)?
-        .map(|(v, _)| v)
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| server_ver.to_string());
-    if local_state != "open" {
-        if !sent_ver.is_empty() {
-            m.state.set_sent(change, &sent_ver, true)?;
-        }
-        m.state.clear_alarm(&alarm_kind)?;
-        m.state.clean("down_dirty", change)?;
-        return Ok(());
-    }
-    let local_ver = local["version"]["commit"].as_str().unwrap_or("");
-    let reason = server_shown["change"]["close_reason"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("closed");
-    if local_ver != sent_ver {
-        note_server_closed_alarm(m, change, Some(reason))?;
-        m.state.clean("down_dirty", change)?;
-        return Ok(());
-    }
-    if has_in_flight_request(m, change, &local)? {
-        return Ok(());
-    }
-    let closed = m.local(json!({
-        "op": "close",
-        "change": change,
-        "reason": reason,
-        "unless_queued": true,
-    }))?;
-    if closed["change"]["state"].as_str() == Some("open") {
-        return Ok(());
-    }
-    if !sent_ver.is_empty() {
-        m.state.set_sent(change, &sent_ver, true)?;
-    }
-    m.state.clear_alarm(&alarm_kind)?;
-    m.state.clean("down_dirty", change)?;
-    Ok(())
-}
-
-/// 改动在本机队列或本插件请求表里是否还有在途落地请求。
-fn has_in_flight_request(m: &Machine, change: &str, local_shown: &Value) -> Result<bool> {
-    let q = &local_shown["queue"];
-    if q["reverts"].is_null()
-        && q["to"].is_null()
-        && matches!(
-            q["state"].as_str(),
-            Some("queued" | "asking" | "landing" | "waiting")
-        )
-    {
-        return Ok(true);
-    }
-    let pending = m.state.requests(&[
-        "new",
-        "sending",
-        "sent",
-        "cancel_pending",
-        "settling",
-        "noop",
-        "canceling",
-        "denied",
-    ])?;
-    Ok(pending.iter().any(|r| r.change == change && r.is_land()))
 }

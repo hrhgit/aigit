@@ -44,7 +44,8 @@ impl World {
         let scratch = TestRepo::scratch("aigit-up", name);
         let root = scratch.root.clone();
         let bin = scratch.bin_dir.clone();
-        link_bin(&bin, aigit_bin(), "aigit");
+        let aigit = aigit_bin();
+        link_bin(&bin, aigit, "aigit");
         link_bin(&bin, Path::new(UPSTREAM), "aigit-upstream");
         let count = root.join("count.log");
         write_exec(
@@ -64,6 +65,7 @@ impl World {
                 "PATH".into(),
                 test_path([bin]).to_string_lossy().into_owned(),
             ),
+            ("AIGIT_EXE".into(), aigit.to_string_lossy().into_owned()),
             ("AIGIT_NO_RUNNER".into(), "1".into()),
             ("AIGIT_UPSTREAM_NO_DAEMON".into(), "1".into()),
         ];

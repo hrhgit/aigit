@@ -26,8 +26,8 @@ pub fn ensure_land_here_compat(git: &Git) -> Result<bool> {
     crate::install::set_land_here_false(git)
 }
 
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不认识 `op: "latest"` 的旧服务器时删除）。
-/// 服务器对 `latest` 返回 `usage` 时，退回逐个 `show` 拼装成同样的数组结构。
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容不认识 `op: "latest"` 或 `latest(open=true)` 的旧服务器时删除）。
+/// 服务器对 `latest` 返回 `usage` 时，退回 `changes(all=false)` 加逐个 `show` 拼装成同样的数组结构。
 pub fn batch_server_fallback_show(link: &mut dyn Link, changes: &[String]) -> Result<Vec<Value>> {
     let mut items = Vec::with_capacity(changes.len());
     for change in changes {
@@ -36,6 +36,30 @@ pub fn batch_server_fallback_show(link: &mut dyn Link, changes: &[String]) -> Re
         items.push(said);
     }
     Ok(items)
+}
+
+pub fn batch_server_open_fallback(link: &mut dyn Link) -> Result<Vec<Value>> {
+    let got = crate::machine::checked(link.call(json!({"op": "changes", "all": false}))?)?;
+    let ids: Vec<String> = got["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str().map(String::from))
+        .collect();
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut out = Vec::with_capacity(ids.len());
+    for chunk in ids.chunks(crate::batch::MAX) {
+        for item in batch_server_fallback_show(link, chunk)? {
+            if item["ok"] != true && item["error"] != "not_found" {
+                crate::machine::checked(item)?;
+            } else if item["ok"] == true {
+                out.push(item);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容 `{"op":"main"}` 不返回 `machine` 的旧内核时删除）。
@@ -94,6 +118,28 @@ pub fn cleanup_legacy_daemon_pid(upstream_dir: &Path) {
 pub fn has_legacy_server_dbs(data_dir: &Path) -> bool {
     let dir = data_dir.join("upstream");
     dir.join("server.db").is_file() || dir.join("mail.db").is_file()
+}
+
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有含旧影子表 `sent`/`imported`/`up_dirty`/`down_dirty` 的
+/// `state.db` 时删除）。打开旧库时一次清理这四张已废弃的版本/关闭影子状态表。
+pub fn drop_legacy_state_tables(db: &Connection) -> Result<()> {
+    const DROPPED: [&str; 4] = ["sent", "imported", "up_dirty", "down_dirty"];
+    let mut has_any = false;
+    for table in DROPPED {
+        if has_table(db, table)? {
+            has_any = true;
+            break;
+        }
+    }
+    if !has_any {
+        return Ok(());
+    }
+    let tx = write_tx(db)?;
+    for table in DROPPED {
+        tx.execute(&format!("DROP TABLE IF EXISTS {table}"), [])?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 /// 过渡兼容（删除条件：2027-03-01 之后确认不再有含 `reported`/`claiming`/`running` 旧格式 `mail` 表的
@@ -214,6 +260,12 @@ mod tests {
         assert!(st.mail_entry("b1", 1).unwrap().is_none());
         assert_eq!(st.mail_entry("b1", 2).unwrap().unwrap().state, "taken");
         assert_eq!(st.mail_entry("b1", 3).unwrap().unwrap().state, "new");
+        for dropped in ["sent", "imported", "up_dirty", "down_dirty"] {
+            assert!(
+                !crate::db::has_table(&st.db, dropped).unwrap(),
+                "{dropped} should be dropped on open"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

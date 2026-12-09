@@ -10,13 +10,30 @@ pub use requests::{
 use crate::Result;
 use crate::batch;
 use crate::link::{Link, answer};
-use crate::machine::{LOCAL_SEQ, Machine, Report};
+use crate::machine::{Machine, Report};
 use crate::mainline;
 use aigit_plugin_kit::git::MAIN_REF;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 
 /// 拉回来的服务器主干放在这里。
 pub const UPSTREAM_MAIN: &str = "refs/aigit/upstream/main";
+
+/// `latest` 单项里的改动号。
+pub(crate) fn item_id(item: &Value) -> Option<&str> {
+    item["change"]["id"]
+        .as_str()
+        .or_else(|| item["id"].as_str())
+}
+
+/// 服务器 `latest` 单项是否属于本机。
+pub(crate) fn is_mine(item: &Value, me: Option<&str>) -> bool {
+    let Some(me) = me else { return false };
+    let owner = item["dir"]["machine"]
+        .as_str()
+        .or(item["version"]["who"]["machine_id"].as_str());
+    owner == Some(me)
+}
 
 /// 服务器的主干拉到 `UPSTREAM_MAIN`（和上次拉到的不一样时才拉）。
 pub fn fetch_main(m: &Machine, link: &mut dyn Link) -> Result<Option<String>> {
@@ -118,98 +135,6 @@ pub fn main(m: &mut Machine, link: &mut dyn Link) -> Result<()> {
     Ok(())
 }
 
-/// `up::scan` 只用 `version`、`closed`、`reverted` 和 `waiting`（补记断电漏写的请求），
-/// 其余高频事件由内核在 SQL 里排除。
-const UP_EXCLUDE: [&str; 12] = [
-    "opened",
-    "conflict_found",
-    "conflict_cleared",
-    "main_advanced",
-    "landed",
-    "landings_dropped",
-    "enqueued",
-    "candidate",
-    "rejected",
-    "canceled",
-    "noop",
-    "queue_alarm",
-];
-
-/// 读本机中心的新事件：有新版本、关掉了、被撤回重开的改动记下来等着送；
-/// 顺带补回 `state.db` 漏记的本机 `waiting` 请求。
-pub fn scan(m: &mut Machine) -> Result<()> {
-    let me = m.machine_id()?;
-    loop {
-        let since = m.state.seq(LOCAL_SEQ)?;
-        let got = m.local(json!({
-            "op": "events",
-            "since": since,
-            "limit": 1000,
-            "exclude": UP_EXCLUDE,
-        }))?;
-        let events = got["events"].as_array().cloned().unwrap_or_default();
-        let next = got["next"].as_i64().unwrap_or(since);
-        let mut dirty = vec![];
-        let mut reopened = vec![];
-        let mut waiting = vec![];
-        for e in &events {
-            let kind = e["kind"].as_str().unwrap_or("");
-            if kind == "waiting" && e["data"]["by"] == crate::NAME {
-                if let Some(entry) = e["data"]["entry"].as_i64() {
-                    waiting.push(entry);
-                }
-                continue;
-            }
-            let Some(change) = e["change"].as_str() else {
-                continue;
-            };
-            if kind == "reverted" {
-                let seq = e["seq"].as_i64().unwrap_or(next);
-                reopened.push((change.to_string(), seq));
-                continue;
-            }
-            if !matches!(kind, "version" | "closed") {
-                continue;
-            }
-            // 别的机器的（拿进来的）不往上送。
-            let by = e["data"]["who"]["machine_id"].as_str();
-            if let (Some(me), Some(by)) = (&me, by)
-                && me != by
-            {
-                continue;
-            }
-            dirty.push(change.to_string());
-        }
-        m.state
-            .note_dirty_reopened("up_dirty", &dirty, &reopened, LOCAL_SEQ, next)?;
-        for entry in waiting {
-            if m.state.request(entry)?.is_none() {
-                requests::recover_one_waiting(m, entry)?;
-            }
-        }
-        if events.len() < 1000 {
-            return Ok(());
-        }
-    }
-}
-
-/// 改动 `change` 要按先后顺序送到服务器的版本：先送尚未送上且早于 `latest` 的待落地中间版，
-/// 再送 `latest` 本身，保证服务器上的 `seq` 顺序不倒挂。
-fn versions_to_send(m: &Machine, change: &str, shown: &Value) -> Result<Vec<String>> {
-    if !shown["dir"]["gone"].is_boolean() {
-        return Ok(vec![]);
-    }
-    let Some(latest) = shown["version"]["commit"].as_str() else {
-        return Ok(vec![]);
-    };
-    let (was, _) = m.state.sent(change)?.unwrap_or_default();
-    let mut out = pending_intermediate_versions(m, change, latest, &was)?;
-    if latest != was {
-        out.push(latest.to_string());
-    }
-    Ok(out)
-}
-
 /// 找出本机还在等送上去的落地请求里，早于 `latest` 且晚于 `was` 的中间版本（按本机 `seq` 升序）。
 fn pending_intermediate_versions(
     m: &Machine,
@@ -255,191 +180,307 @@ fn version_ref(change: &str, version: &str) -> String {
     format!("{version}:refs/aigit/v/{change}/{version}")
 }
 
-/// 往服务器发一个版本；遇到 `stale` 且对方最新一版也在本机历史里时接上重试一次。
-/// 返回 `Ok(PublishOutcome)` 区分成功发送、服务器已关（中止后续版本）与跳过。
-#[allow(clippy::too_many_arguments)]
+/// 往服务器发一个版本；不另存 `sent` 表，`previous` 直接取自服务器当前最新一版。
+/// 返回 `Ok((sent_one, server_closed))`。
 fn publish_one(
-    m: &Machine,
     link: &mut dyn Link,
     change: &str,
     version: &str,
     dir: &Value,
-    local_open: bool,
-    was: &mut String,
-    has_sent: &mut bool,
+    prev: &mut Option<String>,
     pushed: bool,
 ) -> Result<(bool, bool)> {
     if !pushed {
         link.push(&[version_ref(change, version)])?;
     }
-    for _ in 0..2 {
-        let mut req = json!({
-            "op": "publish", "change": change, "commit": version, "dir": dir,
-            "request_id": format!("up/pub/{version}/{was}"),
-        });
-        if *has_sent {
-            req["previous"] = json!(was.as_str());
-        }
-        let said = link.call(req)?;
-        match answer(&said) {
-            Ok(v) => {
-                let server_open = v["change"]["state"].as_str().unwrap_or("open") == "open";
-                m.state.set_sent(change, version, false)?;
-                *was = version.to_string();
-                *has_sent = true;
-                if server_open {
-                    m.state.clear_alarm(&format!("server_closed:{change}"))?;
-                } else {
-                    // 该版本已在服务器上且服务器已关改动：交给本次同步的 `down::import` 决定跟着关或报警。
-                    m.state.mark_dirty("down_dirty", change)?;
-                }
-                return Ok((true, false));
-            }
-            // 上次送上去的那一版这里没记上（送到一半被杀了）：接着它送。
-            Err((code, _)) if code == "stale" => {
-                let theirs = said["data"]["latest"].as_str().unwrap_or("").to_string();
-                let all = m.local(json!({"op": "show", "id": change}))?;
-                let ours = all["all_versions"]
-                    .as_array()
-                    .is_some_and(|all| all.iter().any(|v| v["commit"] == json!(theirs)));
-                if !ours || theirs == *was {
-                    return report_error(&said);
-                }
-                *was = theirs;
-                *has_sent = true;
-            }
-            Err((code, _)) if code == "closed" => {
-                if local_open {
-                    // 服务器已关改动，但本机仍有未送出的新版本：不覆盖 `sent`，记警报而不静默关改动。
-                    crate::down::note_server_closed_alarm(m, change, None)?;
-                } else {
-                    let recorded = if was.is_empty() {
-                        version
-                    } else {
-                        was.as_str()
-                    };
-                    m.state.set_sent(change, recorded, true)?;
-                    m.state.clear_alarm(&format!("server_closed:{change}"))?;
-                }
-                return Ok((false, true));
-            }
-            Err(_) => return report_error(&said),
-        }
+    let prev_tag = prev.as_deref().unwrap_or("");
+    let mut req = json!({
+        "op": "publish",
+        "change": change,
+        "commit": version,
+        "dir": dir,
+        "request_id": format!("up/pub/{version}/{prev_tag}"),
+    });
+    if let Some(was) = prev.as_deref() {
+        req["previous"] = json!(was);
     }
-    Ok((false, false))
+    let said = link.call(req)?;
+    match answer(&said) {
+        Ok(v) => {
+            *prev = Some(version.to_string());
+            let server_open = v["change"]["state"].as_str().unwrap_or("open") == "open";
+            Ok((v["added"] != false, !server_open))
+        }
+        Err((code, _)) if code == "closed" => Ok((false, true)),
+        Err(_) => report_error(&said),
+    }
 }
 
-/// 送一个本机改动：按需先送待落地的中间版、再送最新一版，关了就也关掉。返回送了几个版本。
-/// `shown` 是本机中心 `latest` 给它的那一项；`pushed`：要送的版本已经推上去了。
-pub fn send_change(
+/// 批量查询不在服务器开放列表里的本机自有改动，区分新改动与服务器已关闭改动。
+fn fetch_missing_on_server(
+    link: &mut dyn Link,
+    local_own: &[(&str, &Value)],
+    srv_open_map: &HashMap<&str, &Value>,
+) -> Result<HashMap<String, Value>> {
+    let missing_ids: Vec<String> = local_own
+        .iter()
+        .filter(|(id, _)| !srv_open_map.contains_key(*id))
+        .map(|(id, _)| (*id).to_string())
+        .collect();
+    let mut missing_map = HashMap::new();
+    for chunk in missing_ids.chunks(batch::MAX) {
+        for (id, item) in chunk.iter().zip(batch::server(link, chunk)?) {
+            if item["ok"] != true && item["error"] != "not_found" {
+                crate::machine::checked(item)?;
+            } else {
+                missing_map.insert(id.clone(), item);
+            }
+        }
+    }
+    Ok(missing_map)
+}
+
+/// 清理已不在本机开放自有改动里的遗留 `send:*` 和 `server_closed:*` 警报。
+fn clear_stale_send_alarms(m: &Machine, local_own: &[(&str, &Value)]) -> Result<()> {
+    let open_set: HashSet<&str> = local_own.iter().map(|(id, _)| *id).collect();
+    for (kind, _, _) in m.state.alarms()? {
+        if let Some(cid) = kind
+            .strip_prefix("send:")
+            .or_else(|| kind.strip_prefix("server_closed:"))
+            && !open_set.contains(cid)
+        {
+            m.state.clear_alarm(&kind)?;
+        }
+    }
+    Ok(())
+}
+
+/// 批量推送并逐个 `publish` 待发版本；单改动出错记 `send:<改动>` 不挡其它改动。
+fn publish_plans(
+    m: &Machine,
+    link: &mut dyn Link,
+    refspecs: &[String],
+    plans: Vec<(&str, &Value, Vec<String>, Option<String>)>,
+    report: &mut Report,
+) -> Result<()> {
+    if !refspecs.is_empty() {
+        link.push(refspecs)?;
+    }
+    for (cid, local_item, versions, mut prev) in plans {
+        let dir = &local_item["dir"];
+        let mut ok = true;
+        for v in versions {
+            match publish_one(link, cid, &v, dir, &mut prev, true) {
+                Ok((added, server_closed)) => {
+                    if added {
+                        report.sent_versions += 1;
+                    }
+                    if server_closed {
+                        crate::down::note_server_closed_alarm(m, cid, None)?;
+                        break;
+                    }
+                    m.state.clear_alarm(&format!("server_closed:{cid}"))?;
+                }
+                Err(e) if e.code == "offline" => return Err(e),
+                Err(e) => {
+                    ok = false;
+                    let text = format!("改动 {cid} 送不上去：{}", e.message);
+                    m.state
+                        .alarm(&format!("send:{cid}"), &text, aigit_plugin_kit::now())?;
+                    break;
+                }
+            }
+        }
+        if ok {
+            m.state.clear_alarm(&format!("send:{cid}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// 比对本机开着的自有改动与服务器现状：服务器缺的版本一次推上去并 `publish`。
+/// 返回服务器上已关且本机无未送新版的改动 `(change, close_reason)`，待请求收尾后跟关。
+pub fn sync_versions(
     m: &mut Machine,
     link: &mut dyn Link,
-    change: &str,
-    shown: &Value,
-    pushed: bool,
+    local_open: &[Value],
+    server_open: &[Value],
     report: &mut Report,
-) -> Result<usize> {
-    if shown["ok"] != true {
-        if shown["error"] == "not_found" {
-            m.state.clean("up_dirty", change)?;
-            m.state.clear_alarm(&format!("send:{change}"))?;
-            return Ok(0);
+) -> Result<Vec<(String, String)>> {
+    let srv_open_map: HashMap<&str, &Value> = server_open
+        .iter()
+        .filter_map(|item| item_id(item).map(|id| (id, item)))
+        .collect();
+    let local_own: Vec<(&str, &Value)> = local_open
+        .iter()
+        .filter(|item| item["ok"] == true && item["dir"]["gone"].is_boolean())
+        .filter_map(|item| item_id(item).map(|id| (id, item)))
+        .collect();
+    let missing_map = fetch_missing_on_server(link, &local_own, &srv_open_map)?;
+
+    let mut follow_closes = vec![];
+    let mut plans = vec![];
+    let mut refspecs = vec![];
+    for &(cid, local_item) in &local_own {
+        let Some(local_ver) = local_item["version"]["commit"].as_str() else {
+            continue;
+        };
+        let srv_item = srv_open_map
+            .get(cid)
+            .copied()
+            .or_else(|| missing_map.get(cid));
+        if let Some(srv) = srv_item
+            && srv["ok"] == true
+            && srv["change"]["state"].as_str().unwrap_or("open") != "open"
+        {
+            let srv_ver = srv["version"]["commit"].as_str().unwrap_or("");
+            let reason = srv["change"]["close_reason"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("closed");
+            m.state.clear_alarm(&format!("send:{cid}"))?;
+            if local_ver == srv_ver {
+                follow_closes.push((cid.to_string(), reason.to_string()));
+            } else {
+                crate::down::note_server_closed_alarm(m, cid, Some(reason))?;
+            }
+            continue;
         }
-        crate::machine::checked(shown.clone())?;
-    }
-    let dir = &shown["dir"];
-    // 目录在别的机器上（拿进来的改动）：不是本机的。
-    if dir["gone"].is_null() {
-        m.state.clean("up_dirty", change)?;
-        m.state.clear_alarm(&format!("send:{change}"))?;
-        return Ok(0);
-    }
-    crate::compat::learn_machine_id_from_dir(m, dir)?;
-    let state = shown["change"]["state"].as_str().unwrap_or("open");
-    let local_open = state == "open";
-    let sent = m.state.sent(change)?;
-    let mut has_sent = sent.is_some();
-    let (mut was, _) = sent.unwrap_or_default();
-    let mut count = 0;
-    for version in versions_to_send(m, change, shown)? {
-        let (sent_one, server_closed) = publish_one(
-            m,
-            link,
-            change,
-            &version,
-            dir,
-            local_open,
-            &mut was,
-            &mut has_sent,
-            pushed,
-        )?;
-        if sent_one {
-            count += 1;
+        crate::compat::learn_machine_id_from_dir(m, &local_item["dir"])?;
+        let srv_ver = srv_item
+            .filter(|s| s["ok"] == true)
+            .and_then(|s| s["version"]["commit"].as_str());
+        if srv_ver == Some(local_ver) {
+            m.state.clear_alarm(&format!("send:{cid}"))?;
+            m.state.clear_alarm(&format!("server_closed:{cid}"))?;
+            continue;
         }
-        if server_closed {
+        let mut to_send = pending_intermediate_versions(m, cid, local_ver, srv_ver.unwrap_or(""))?;
+        to_send.push(local_ver.to_string());
+        for v in &to_send {
+            refspecs.push(version_ref(cid, v));
+        }
+        plans.push((cid, local_item, to_send, srv_ver.map(str::to_string)));
+    }
+
+    publish_plans(m, link, &refspecs, plans, report)?;
+    clear_stale_send_alarms(m, &local_own)?;
+    Ok(follow_closes)
+}
+
+/// 供 `send_landing` 在本机落地请求的某一版尚不在服务器上时临时补发一次。
+pub(super) fn push_change_for_request(
+    m: &Machine,
+    link: &mut dyn Link,
+    change: &str,
+    server_shown: Option<&Value>,
+) -> Result<()> {
+    let shown = batch::local(m, &[change.to_string()])?;
+    let local_item = &shown[0];
+    if local_item["ok"] != true || !local_item["dir"]["gone"].is_boolean() {
+        return Ok(());
+    }
+    let Some(local_ver) = local_item["version"]["commit"].as_str() else {
+        return Ok(());
+    };
+    let srv_ver = server_shown.and_then(|s| s["version"]["commit"].as_str());
+    let was = srv_ver.unwrap_or("");
+    let mut versions = pending_intermediate_versions(m, change, local_ver, was)?;
+    if local_ver != was {
+        versions.push(local_ver.to_string());
+    }
+    if versions.is_empty() {
+        return Ok(());
+    }
+    let refspecs: Vec<String> = versions.iter().map(|v| version_ref(change, v)).collect();
+    link.push(&refspecs)?;
+    let mut prev = srv_ver.map(str::to_string);
+    for v in versions {
+        let (_, closed) = publish_one(link, change, &v, &local_item["dir"], &mut prev, true)?;
+        if closed {
             break;
         }
     }
-    if !local_open {
-        m.state.clear_alarm(&format!("server_closed:{change}"))?;
-    }
-    if let Some((version, now_closed, reopen_seq)) = m.state.sent_info(change)? {
-        if state == "open" && now_closed {
-            m.state.set_sent(change, &version, false)?;
-        } else if state != "open" && !now_closed {
-            let reason = shown["change"]["close_reason"].as_str().unwrap_or("closed");
-            // 带上最近一次重开事件号，避免撤回重开后再次关闭撞上 7 天内的旧请求号缓存。
-            let req = json!({
-                "op": "close", "change": change, "reason": reason,
-                "request_id": format!("up/close/{change}/{reopen_seq}/{reason}"),
-            });
-            let said = link.call(req)?;
-            if answer(&said).is_err() && said["error"] != "not_found" {
-                return report_error(&said);
-            }
-            m.state.set_sent(change, &version, true)?;
-            report.closed += 1;
+    Ok(())
+}
+
+/// 双向同步关闭（放在排队请求对账之后）：
+/// 1. 服务器已关且本机无未送新版的自有改动，在本机带 `unless_queued: true` 跟着关；
+/// 2. 本机已关但服务器还开着的自有改动，在服务器带 `unless_queued: true` 关掉。
+pub fn sync_closes(
+    m: &Machine,
+    link: &mut dyn Link,
+    local_open: &[Value],
+    server_open: &[Value],
+    follow_closes: &[(String, String)],
+    report: &mut Report,
+) -> Result<()> {
+    for (cid, reason) in follow_closes {
+        let closed = m.local(json!({
+            "op": "close",
+            "change": cid,
+            "reason": reason,
+            "unless_queued": true,
+        }))?;
+        if closed["change"]["state"].as_str() != Some("open") {
+            m.state.clear_alarm(&format!("server_closed:{cid}"))?;
         }
     }
-    m.state.clean("up_dirty", change)?;
-    m.state.clear_alarm(&format!("send:{change}"))?;
-    Ok(count)
+
+    let me = m.machine_id()?;
+    let local_open_ids: HashSet<&str> = local_open.iter().filter_map(item_id).collect();
+    let srv_own_extra: Vec<(&str, &Value)> = server_open
+        .iter()
+        .filter(|item| is_mine(item, me.as_deref()))
+        .filter_map(|item| item_id(item).map(|id| (id, item)))
+        .filter(|(id, _)| !local_open_ids.contains(id))
+        .collect();
+    if srv_own_extra.is_empty() {
+        return Ok(());
+    }
+    let extra_ids: Vec<String> = srv_own_extra.iter().map(|(id, _)| (*id).into()).collect();
+    let mut srv_by_id: HashMap<&str, &Value> = srv_own_extra.into_iter().collect();
+    for chunk in extra_ids.chunks(batch::MAX) {
+        let local_items = batch::local(m, chunk)?;
+        for (cid, local_item) in chunk.iter().zip(&local_items) {
+            if local_item["ok"] != true
+                || !local_item["dir"]["gone"].is_boolean()
+                || local_item["change"]["state"].as_str() == Some("open")
+            {
+                continue;
+            }
+            if let Some(srv_item) = srv_by_id.remove(cid.as_str()) {
+                let srv_ver = srv_item["version"]["commit"].as_str();
+                if let Some(local_ver) = local_item["version"]["commit"].as_str()
+                    && Some(local_ver) != srv_ver
+                {
+                    let mut prev = srv_ver.map(str::to_string);
+                    let _ = publish_one(link, cid, local_ver, &local_item["dir"], &mut prev, false);
+                }
+            }
+            let reason = local_item["change"]["close_reason"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("closed");
+            let said = link.call(json!({
+                "op": "close",
+                "change": cid,
+                "reason": reason,
+                "unless_queued": true,
+            }))?;
+            match answer(&said) {
+                Ok(v) if v["change"]["state"].as_str() != Some("open") => {
+                    report.closed += 1;
+                }
+                Ok(_) => {}
+                Err((code, _)) if code == "not_found" => {}
+                Err(_) => return report_error(&said),
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn report_error<T>(said: &Value) -> Result<T> {
     crate::machine::checked(said.clone()).map(|_| unreachable!("checked an error"))
-}
-
-/// 送所有记下的本机改动。一批改动的最新一版只问本机中心一次，要送的版本
-/// 一次推上去。一个改动送不上（服务器不收）不挡别的，记一条警报。
-pub fn send_changes(m: &mut Machine, link: &mut dyn Link, report: &mut Report) -> Result<usize> {
-    let mut count = 0;
-    let dirty = m.state.dirty("up_dirty")?;
-    for chunk in dirty.chunks(batch::MAX) {
-        let shown = batch::local(m, chunk)?;
-        let mut refspecs = vec![];
-        for (change, item) in chunk.iter().zip(&shown) {
-            for version in versions_to_send(m, change, item)? {
-                refspecs.push(version_ref(change, &version));
-            }
-        }
-        if !refspecs.is_empty() {
-            link.push(&refspecs)?;
-        }
-        for (change, item) in chunk.iter().zip(&shown) {
-            match send_change(m, link, change, item, true, report) {
-                Ok(n) => {
-                    m.state.clear_alarm(&format!("send:{change}"))?;
-                    count += n;
-                }
-                Err(e) if e.code == "offline" => return Err(e),
-                Err(e) => {
-                    let text = format!("改动 {change} 送不上去：{}", e.message);
-                    m.state
-                        .alarm(&format!("send:{change}"), &text, aigit_plugin_kit::now())?;
-                }
-            }
-        }
-    }
-    Ok(count)
 }

@@ -322,6 +322,11 @@ impl aigit_upstream::link::Link for FaultLink<'_> {
             }
             Some("latest") if self.busy_latest_once => {
                 self.busy_latest_once = false;
+                if req["open"] == true {
+                    return Ok(
+                        json!({"ok": false, "error": "busy", "message": "注入的 latest(open) 忙"}),
+                    );
+                }
                 let ids = req["ids"].as_array().cloned().unwrap_or_default();
                 let items: Vec<Value> = ids
                     .into_iter()
@@ -418,7 +423,7 @@ fn send_alarm_clears_after_successful_retry() {
     );
 }
 
-// 恢复回归：down::import 遇服务器 latest/show 暂时 busy 不清 down_dirty，下次同步能拿进来。
+// 恢复回归：同步遇服务器 latest/show 暂时 busy 不吞错、不丢改动，恢复后下次同步能拿进来。
 #[test]
 fn down_dirty_survives_busy_latest_and_show() {
     let mut sim = Sim::new("alarm-down-busy", 2, 90);
@@ -429,58 +434,49 @@ fn down_dirty_survives_busy_latest_and_show() {
     let mut link = FaultLink::new(net::FakeLink::new(&sim.net, &sim.server, m.run.clone()));
     link.busy_latest_once = true;
     link.busy_old_show_once = true;
-    // 第一次：latest 单项返回 busy -> 不清 down_dirty。
+    // 第一次：latest 返回 busy -> 同步报错，尚未导入 cb。
     let err = m.pass(&mut link).unwrap_err();
     assert_eq!(err.code, "busy");
-    assert!(
-        m.state.dirty("down_dirty").unwrap().contains(&cb),
-        "latest 返回 busy 时不能清掉 down_dirty"
+    assert_ne!(
+        sim.w.aigit(&sim.ms[0].repo, &["show", &cb, "--json"]).code,
+        0,
+        "latest 返回 busy 时不应部分导入"
     );
-    // 第二次：退回旧服务器 show 返回 busy -> 同样不清 down_dirty。
+    // 第二次：退回旧服务器 show 返回 busy -> 同样报错、不漏掉 cb。
     let err = m.pass(&mut link).unwrap_err();
     assert_eq!(err.code, "busy");
-    assert!(
-        m.state.dirty("down_dirty").unwrap().contains(&cb),
-        "show 返回 busy 时不能清掉 down_dirty"
+    assert_ne!(
+        sim.w.aigit(&sim.ms[0].repo, &["show", &cb, "--json"]).code,
+        0,
+        "show 返回 busy 时不应部分导入"
     );
     // 第三次：正常拿进来。
     m.pass(&mut link).unwrap();
-    assert!(!m.state.dirty("down_dirty").unwrap().contains(&cb));
     let shown = sim.w.aigit(&sim.ms[0].repo, &["show", &cb, "--json"]);
     assert_eq!(shown.code, 0, "重试后应成功拿进远端改动：{}", shown.out);
 }
 
-// 回归 #47 阶段 1：down::scan 传 exclude 排除 conflict_found/opened 等高频无关事件，
-// 服务器返回里不含被排除的事件，但游标仍推进到尾部且远端改动正常导入。
+// 回归 #47 + F-09：下行同步直接以单次 `latest(open=true)` 比对，不发 `op:"events"` 扫描高频事件，
+// 远端改动仍正常导入且 `SERVER_SEQ` 书签推进到服务器尾部。
 #[test]
 fn down_scan_excludes_unused_high_frequency_events() {
     struct SpyLink<'a> {
         inner: net::FakeLink<'a>,
-        excluded_in_req: bool,
-        returned_kinds: Vec<String>,
+        events_calls: usize,
+        latest_open_calls: usize,
     }
     impl aigit_upstream::link::Link for SpyLink<'_> {
         fn call(
             &mut self,
             req: serde_json::Value,
         ) -> aigit_upstream::link::LinkResult<serde_json::Value> {
-            let is_events = req["op"] == "events";
-            if is_events
-                && let Some(ex) = req["exclude"].as_array()
-                && ex.iter().any(|v| v == "conflict_found")
-                && ex.iter().any(|v| v == "opened")
-            {
-                self.excluded_in_req = true;
+            if req["op"] == "events" {
+                self.events_calls += 1;
             }
-            let ans = self.inner.call(req)?;
-            if is_events {
-                for e in ans["events"].as_array().into_iter().flatten() {
-                    if let Some(k) = e["kind"].as_str() {
-                        self.returned_kinds.push(k.to_string());
-                    }
-                }
+            if req["op"] == "latest" && req["open"] == true {
+                self.latest_open_calls += 1;
             }
-            Ok(ans)
+            self.inner.call(req)
         }
         fn pushes(&mut self) -> Vec<serde_json::Value> {
             self.inner.pushes()
@@ -506,23 +502,12 @@ fn down_scan_excludes_unused_high_frequency_events() {
     let mut m0 = sim.machine(0);
     let mut spy = SpyLink {
         inner: net::FakeLink::new(&sim.net, &sim.server, m0.run.clone()),
-        excluded_in_req: false,
-        returned_kinds: vec![],
+        events_calls: 0,
+        latest_open_calls: 0,
     };
     m0.pass(&mut spy).unwrap();
-    assert!(spy.excluded_in_req, "down::scan 必须携带 exclude 参数");
-    assert!(
-        !spy.returned_kinds
-            .iter()
-            .any(|k| k == "conflict_found" || k == "opened"),
-        "返回事件里不应出现被排除的 conflict_found/opened：{:?}",
-        spy.returned_kinds
-    );
-    assert!(
-        spy.returned_kinds.iter().any(|k| k == "version"),
-        "应保留 version 事件：{:?}",
-        spy.returned_kinds
-    );
+    assert_eq!(spy.events_calls, 0, "F-09 后同步不再扫描 op:events");
+    assert_eq!(spy.latest_open_calls, 1, "应只调一次 latest(open=true)");
     assert_eq!(
         sim.w.aigit(&sim.ms[0].repo, &["show", &cb, "--json"]).code,
         0

@@ -19,10 +19,6 @@ use std::path::Path;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
--- 本机改动有了新的版本或关了，要往上送。
-CREATE TABLE IF NOT EXISTS up_dirty(change TEXT PRIMARY KEY);
--- 每个本机改动上次送到服务器的那一版，关了没有，最近一次因撤回重新打开的本地事件号。
-CREATE TABLE IF NOT EXISTS sent(change TEXT PRIMARY KEY, version TEXT NOT NULL, closed INTEGER NOT NULL DEFAULT 0, reopen_seq INTEGER NOT NULL DEFAULT 0);
 -- 本机的落地/撤回/退回请求：本机队列的号、改动、版本、撤回目标、发起人，在服务器上的号和结果。
 CREATE TABLE IF NOT EXISTS requests(entry INTEGER PRIMARY KEY, change TEXT NOT NULL, version TEXT NOT NULL,
     state TEXT NOT NULL, server_entry INTEGER, reason TEXT NOT NULL DEFAULT '', updated INTEGER NOT NULL,
@@ -32,10 +28,6 @@ CREATE TABLE IF NOT EXISTS superseded(id INTEGER PRIMARY KEY AUTOINCREMENT, chan
     version TEXT NOT NULL, server_entry INTEGER,
     reverts TEXT NOT NULL DEFAULT '', rollback_to TEXT NOT NULL DEFAULT '',
     local_entry INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL DEFAULT 0);
--- 别的机器的改动有了新的版本或关了，要拿进本机中心。
-CREATE TABLE IF NOT EXISTS down_dirty(change TEXT PRIMARY KEY);
--- 每个别的机器的改动已经拿进本机的那一版（服务器上的第几版）。
-CREATE TABLE IF NOT EXISTS imported(change TEXT PRIMARY KEY, version TEXT NOT NULL, seq INTEGER NOT NULL, closed INTEGER NOT NULL DEFAULT 0);
 -- 待报给服务器的信箱状态：正在跑的口令（taken）或尚未确认收到的结果，服务器确认收到即删。
 CREATE TABLE IF NOT EXISTS mail(box_id TEXT NOT NULL DEFAULT '', id INTEGER NOT NULL,
     state TEXT NOT NULL, claim TEXT NOT NULL DEFAULT '', result TEXT NOT NULL DEFAULT '',
@@ -54,6 +46,7 @@ impl State {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
         crate::compat::migrate_state_mail_table(&db)?;
+        crate::compat::drop_legacy_state_tables(&db)?;
         Ok(Self {
             db,
             has_mail_reported: false,
@@ -99,107 +92,6 @@ impl State {
         Ok(self.meta(key)?.and_then(|v| v.parse().ok()).unwrap_or(0))
     }
 
-    /// 记下一批要做的事（`table` 是 `up_dirty` 或 `down_dirty`），再把读事件的位置
-    /// 移到 `next`：同一个 `IMMEDIATE` 事务里。
-    pub fn note_dirty(&self, table: &str, changes: &[String], key: &str, next: i64) -> Result<()> {
-        self.note_dirty_reopened(table, changes, &[], key, next)
-    }
-
-    /// 同 `note_dirty`，顺带在同一事务里清掉因 `reverted` 重新打开的改动的 `closed` 缓存：
-    /// `up_dirty` 更新 `sent(closed=0, reopen_seq=MAX(reopen_seq, seq))`，`down_dirty` 更新 `imported(closed=0)`。
-    pub fn note_dirty_reopened(
-        &self,
-        table: &str,
-        changes: &[String],
-        reopened: &[(String, i64)],
-        key: &str,
-        next: i64,
-    ) -> Result<()> {
-        let tx = self.write_tx()?;
-        let sql = format!("INSERT OR IGNORE INTO {table}(change) VALUES(?1)");
-        for c in changes {
-            tx.execute(&sql, [c])?;
-        }
-        for (c, seq) in reopened {
-            if table == "up_dirty" {
-                let n = tx.execute(
-                    "UPDATE sent SET closed=0, reopen_seq=MAX(reopen_seq, ?2) WHERE change=?1",
-                    params![c, seq],
-                )?;
-                if n > 0 {
-                    tx.execute(&sql, [c])?;
-                }
-            } else {
-                tx.execute("UPDATE imported SET closed=0 WHERE change=?1", [c])?;
-                tx.execute(&sql, [c])?;
-            }
-        }
-        tx.execute(
-            "INSERT INTO meta(key, value) VALUES(?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            params![key, next.to_string()],
-        )?;
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn dirty(&self, table: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .db
-            .prepare(&format!("SELECT change FROM {table} ORDER BY change"))?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn mark_dirty(&self, table: &str, change: &str) -> Result<()> {
-        let sql = format!("INSERT OR IGNORE INTO {table}(change) VALUES(?1)");
-        self.db.execute(&sql, [change])?;
-        Ok(())
-    }
-
-    pub fn clean(&self, table: &str, change: &str) -> Result<()> {
-        let sql = format!("DELETE FROM {table} WHERE change=?1");
-        self.db.execute(&sql, [change])?;
-        Ok(())
-    }
-
-    /// 上次送到服务器的那一版，关了没有。
-    pub fn sent(&self, change: &str) -> Result<Option<(String, bool)>> {
-        Ok(self.sent_info(change)?.map(|(v, c, _)| (v, c)))
-    }
-
-    /// 上次送到服务器的那一版、是否已关闭、以及最近一次因撤回重新打开的本地事件号。
-    pub fn sent_info(&self, change: &str) -> Result<Option<(String, bool, i64)>> {
-        let sql = "SELECT version, closed, reopen_seq FROM sent WHERE change=?1";
-        Ok(self
-            .db
-            .query_row(sql, [change], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-            .optional()?)
-    }
-
-    pub fn set_sent(&self, change: &str, version: &str, closed: bool) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO sent(change, version, closed) VALUES(?1, ?2, ?3)
-             ON CONFLICT(change) DO UPDATE SET version=excluded.version, closed=excluded.closed",
-            params![change, version, closed],
-        )?;
-        Ok(())
-    }
-
-    pub fn imported(&self, change: &str) -> Result<Option<(String, i64, bool)>> {
-        let sql = "SELECT version, seq, closed FROM imported WHERE change=?1";
-        let row = |r: &rusqlite::Row| Ok((r.get(0)?, r.get(1)?, r.get(2)?));
-        Ok(self.db.query_row(sql, [change], row).optional()?)
-    }
-
-    pub fn set_imported(&self, change: &str, version: &str, seq: i64, closed: bool) -> Result<()> {
-        self.db.execute(
-            "INSERT INTO imported(change, version, seq, closed) VALUES(?1, ?2, ?3, ?4)
-             ON CONFLICT(change) DO UPDATE SET version=excluded.version, seq=excluded.seq, closed=excluded.closed",
-            params![change, version, seq, closed],
-        )?;
-        Ok(())
-    }
-
     /// 统一作废按服务器（或本机旧中心）记下的缓存，避免身份变化后混用旧状态。
     pub fn invalidate_caches(
         &self,
@@ -208,10 +100,7 @@ impl State {
     ) -> Result<()> {
         let tx = self.write_tx()?;
         tx.execute_batch(
-            "DELETE FROM sent;
-             DELETE FROM imported;
-             DELETE FROM down_dirty;
-             DELETE FROM superseded;
+            "DELETE FROM superseded;
              UPDATE requests SET server_entry = NULL;
              UPDATE requests SET state = 'canceling', reason = '上游服务器已更换'
                WHERE state = 'cancel_pending';
@@ -225,7 +114,6 @@ impl State {
             tx.execute("DELETE FROM alarms WHERE kind = ?1", [kind])?;
         }
         if clear_local_seq {
-            tx.execute("DELETE FROM up_dirty", [])?;
             tx.execute("DELETE FROM meta WHERE key = 'local_seq'", [])?;
         }
         match keep_mail_box {

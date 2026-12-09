@@ -1,12 +1,11 @@
 //! 统一的身份核对与按对方记的缓存作废（覆盖 S8 服务器/信箱身份变化与 M14 本机机器号变化/同号检测）。
 
 use crate::Result;
-use crate::batch;
 use crate::machine::{MACHINE_KEY, Machine};
 use crate::mainline::SEEN_MAIN;
 use crate::up::UPSTREAM_MAIN;
 use aigit_plugin_kit::git::Git;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub const SERVER_MACHINE_KEY: &str = "server_machine";
 pub const MAIL_BOX_KEY: &str = "mail_box";
@@ -121,7 +120,7 @@ pub fn verify_server(m: &mut Machine, my_id: &str, hello: &Value) -> Result<bool
     Ok(false)
 }
 
-/// 作废按旧身份记下的库缓存和主干引用，并把本机仍开着的自有改动标回 `up_dirty` 以便重送。
+/// 作废按旧身份记下的库缓存和主干引用；改动版本与关闭态每轮直接比对两边内核，无需再标脏表。
 fn invalidate_for_identity_change(
     m: &Machine,
     clear_local_seq: bool,
@@ -130,23 +129,6 @@ fn invalidate_for_identity_change(
     m.state.invalidate_caches(clear_local_seq, keep_mail_box)?;
     let _ = m.run.git(&["update-ref", "-d", SEEN_MAIN]);
     let _ = m.run.git(&["update-ref", "-d", UPSTREAM_MAIN]);
-    let open = m.local_raw(&json!({"op": "changes", "all": false}));
-    if open["ok"] != true {
-        return Ok(());
-    }
-    let ids: Vec<String> = open["changes"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["id"].as_str().map(String::from))
-        .collect();
-    for chunk in ids.chunks(batch::MAX) {
-        let shown = batch::local(m, chunk)?;
-        for (id, item) in chunk.iter().zip(&shown) {
-            if item["ok"] == true && item["dir"]["gone"].is_boolean() {
-                m.state.mark_dirty("up_dirty", id)?;
-            }
-        }
-    }
+
     Ok(())
 }

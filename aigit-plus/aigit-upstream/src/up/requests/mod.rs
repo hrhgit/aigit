@@ -13,12 +13,11 @@ pub use cancel_rpc::{
 };
 pub use settle::check_requests;
 
-use super::{report_error, send_change};
+use super::{push_change_for_request, report_error};
 use crate::Result;
-use crate::batch;
 use crate::link::{Link, answer};
 use crate::local::{Ask, Request};
-use crate::machine::{LOCAL_SEQ, Machine, Report};
+use crate::machine::Machine;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -35,15 +34,6 @@ pub fn recover_waiting(m: &Machine) -> Result<()> {
         recover_entry(m, e)?;
     }
     m.state.set_meta(QUEUE_CHECKED, "1")
-}
-
-/// 补记单条 `waiting`（应对断电丢掉 `pre-land` 最后一次写入）。
-pub(super) fn recover_one_waiting(m: &Machine, entry: i64) -> Result<()> {
-    let e = m.local_raw(&json!({"op": "entry", "entry": entry}));
-    if e["ok"] == true {
-        recover_entry(m, &e)?;
-    }
-    Ok(())
 }
 
 fn recover_entry(m: &Machine, e: &Value) -> Result<()> {
@@ -229,15 +219,7 @@ fn send_landing(m: &mut Machine, link: &mut dyn Link, r: &Request) -> Result<boo
                 .move_request(r.entry, &r.version, &r.state, "denied", None, why)?;
             return Ok(false);
         }
-        let mut report = Report::default();
-        m.state.note_dirty(
-            "up_dirty",
-            std::slice::from_ref(&r.change),
-            LOCAL_SEQ,
-            m.state.seq(LOCAL_SEQ)?,
-        )?;
-        let shown = batch::local(m, std::slice::from_ref(&r.change))?;
-        send_change(m, link, &r.change, &shown[0], false, &mut report)?;
+        push_change_for_request(m, link, &r.change, server_shown.as_ref())?;
         server_shown = show_on_server(link, &r.change)?;
     }
     if !version_on_server(server_shown.as_ref(), &r.version) {

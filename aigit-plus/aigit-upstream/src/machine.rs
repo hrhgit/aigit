@@ -201,32 +201,35 @@ impl Machine {
                 .filter_map(|v| v.as_str().map(String::from))
                 .collect(),
         );
-        let server_reset = crate::identity::verify_server(self, &id, &hello)?;
+        let _server_reset = crate::identity::verify_server(self, &id, &hello)?;
         self.server_main = hello["main"].as_str().map(String::from);
         self.check_merge_rules(&hello, &local_info)?;
-        // 新机首次同步或切换服务器后只按 `changes(all=false)` 拿仍开着的改动（并补关已不开放的旧远端改动）；
-        // 之后若服务器事件从头来过（位置比它最后一个还大），从 0 重读。
-        if first_sync || server_reset {
-            let last = hello["last_event"].as_i64().unwrap_or(0);
-            down::bootstrap_open(self, link, last)?;
-        } else if hello["last_event"]
-            .as_i64()
-            .is_some_and(|last| last < since)
-        {
-            self.state.set_meta(SERVER_SEQ, "0")?;
-        }
-        // 推下来的只当成“该去看看了”，下面照样按序号去读。
+        // 推下来的只当成“该去看看了”；版本与关闭直接比对两边内核，事件序号只留作等待书签。
         link.pushes();
         up::recover_waiting(self)?;
         up::main(self, link)?;
-        up::scan(self)?;
-        report.sent_versions += up::send_changes(self, link, &mut report)?;
+        let mut local_open = crate::batch::local_open(self)?;
+        let server_open = crate::batch::server_open(link)?;
+        let follow_closes = up::sync_versions(self, link, &local_open, &server_open, &mut report)?;
         report.enqueued += up::send_requests(self, link)?;
         report.main_moved |= down::follow_main(self, link)?;
         report.results += up::check_requests(self, link)?;
         crate::dismiss::clear_reverted_cancel_late(self)?;
-        down::scan(self, link)?;
-        report.imported += down::import(self, link)?;
+        if report.main_moved {
+            local_open = crate::batch::local_open(self)?;
+        }
+        up::sync_closes(
+            self,
+            link,
+            &local_open,
+            &server_open,
+            &follow_closes,
+            &mut report,
+        )?;
+        report.imported += down::sync_remote(self, link, &local_open, &server_open)?;
+        if let Some(last) = hello["last_event"].as_i64() {
+            self.state.set_meta(SERVER_SEQ, &last.max(0).to_string())?;
+        }
         report.mail += down::mail(self, link)?;
         self.sync_changed_apart_alarms(link, &id, &site, &client_alarms)?;
         for kind in crate::alarms::client_auto_clear_on_sync_success() {
