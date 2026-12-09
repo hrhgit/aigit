@@ -115,12 +115,9 @@ pub fn install(git: &Git) -> Result<Value> {
     }
     let mut changed = set_land_here_false(git)?;
     changed |= set_role(git, "client")?;
-    let v = aigit_plugin_kit::aigit::set_points(
-        &git.common_dir,
-        NAME,
-        &["--pre-land", "--on-event", "--status"],
-        true,
-    )?;
+    let mut flags: Vec<&str> = vec!["--pre-land", "--on-event", "--status"];
+    crate::events::push_subscribe_args(&mut flags, crate::events::LOCAL_WATCH_KINDS);
+    let v = aigit_plugin_kit::aigit::set_points(&git.common_dir, NAME, &flags, true)?;
     changed |= v["changed"] == true;
     Ok(json!({"ok": true, "installed": true, "changed": changed, "role": "client"}))
 }

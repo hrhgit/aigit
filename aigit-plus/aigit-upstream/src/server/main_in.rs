@@ -8,25 +8,6 @@ use serde_json::{Value, json};
 const REWOUND_SEQ: &str = "rewound_seq";
 const LAST_MAIN: &str = "last_main";
 
-/// `sync_rewound` 只关心 `main_advanced` 事件，排除其余全部已知高频事件（Section 4 会统一改用正向 `kinds`）。
-const EXCLUDE_NON_MAIN: [&str; 15] = [
-    "opened",
-    "version",
-    "closed",
-    "conflict_found",
-    "conflict_cleared",
-    "enqueued",
-    "candidate",
-    "waiting",
-    "landed",
-    "rejected",
-    "canceled",
-    "noop",
-    "reverted",
-    "landings_dropped",
-    "queue_alarm",
-];
-
 impl Server {
     /// 扫描中心主干改写事件并核对上次记录的 `last_main`，把被 git 退回掉的旧主干 tip 记入 `server.db`。
     fn sync_rewound(&self, main: &str) -> Result<ServerState> {
@@ -45,7 +26,7 @@ impl Server {
                 "op": "events",
                 "since": since,
                 "limit": 1000,
-                "exclude": EXCLUDE_NON_MAIN,
+                "kinds": crate::events::SERVER_REWOUND_KINDS,
             }));
             if got["ok"] != true {
                 break;

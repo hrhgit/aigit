@@ -16,6 +16,7 @@ pub mod daemon;
 pub mod db;
 pub mod dismiss;
 pub mod down;
+pub mod events;
 pub mod identity;
 pub mod install;
 pub mod land;

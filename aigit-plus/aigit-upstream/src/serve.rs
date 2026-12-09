@@ -9,12 +9,16 @@ use crate::mail::MailBox;
 use crate::server::{ConnSession, Server};
 use serde_json::{Value, json};
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime};
+
+type StopGate = (Mutex<bool>, Condvar);
 
 /// 这条连接是谁的、从哪个事件读起、已推过哪些信。`hello` 时定。
 #[derive(Default)]
@@ -40,22 +44,34 @@ pub fn serve(path: &Path) -> Result<()> {
     let out = Arc::new(Mutex::new(std::io::stdout()));
     let session = Arc::new(Mutex::new(Session::default()));
     let stop = Arc::new(AtomicBool::new(false));
+    let stop_gate = Arc::new((Mutex::new(false), Condvar::new()));
     let running: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
-    {
-        let (server, out, session, stop, running) = (
+    let (hello_tx, hello_rx) = mpsc::channel::<()>();
+    let events_handle = {
+        let (server, out, session, stop, stop_gate, running) = (
             server.clone(),
             out.clone(),
             session.clone(),
             stop.clone(),
+            stop_gate.clone(),
             running.clone(),
         );
-        std::thread::spawn(move || watch_events(&server, &out, &session, &stop, &running));
-    }
-    {
-        let (server, out, session, stop) =
-            (server.clone(), out.clone(), session.clone(), stop.clone());
-        std::thread::spawn(move || watch_mail(&server, &out, &session, &stop));
-    }
+        std::thread::spawn(move || {
+            watch_events(
+                &server, &out, &session, &stop, &stop_gate, &running, hello_rx,
+            )
+        })
+    };
+    let mail_handle = {
+        let (server, out, session, stop_gate) = (
+            server.clone(),
+            out.clone(),
+            session.clone(),
+            stop_gate.clone(),
+        );
+        std::thread::spawn(move || watch_mail(&server, &out, &session, &stop_gate))
+    };
+    let mut hello_tx = Some(hello_tx);
     let stdin = std::io::stdin();
     let mut conn = ConnSession::default();
     let res: Result<()> = (|| {
@@ -74,11 +90,18 @@ pub fn serve(path: &Path) -> Result<()> {
             };
             let mut answer = server.handle_in_session(&mut conn, &req);
             update_session(&session, &req, &answer);
+            if req["op"] == "hello" && answer["ok"] == true {
+                if let Some(tx) = hello_tx.take() {
+                    let _ = tx.send(());
+                }
+                stop_gate.1.notify_all();
+            }
             answer["re"] = req["call"].clone();
             write_line(&out, &answer);
         }
         Ok(())
     })();
+    drop(hello_tx);
     {
         let mut guard = running.lock().unwrap_or_else(|e| e.into_inner());
         stop.store(true, Ordering::SeqCst);
@@ -86,6 +109,13 @@ pub fn serve(path: &Path) -> Result<()> {
             crate::platform::kill_pid(pid);
         }
     }
+    {
+        let mut stopped = stop_gate.0.lock().unwrap_or_else(|e| e.into_inner());
+        *stopped = true;
+        stop_gate.1.notify_all();
+    }
+    let _ = events_handle.join();
+    let _ = mail_handle.join();
     server.close_stream();
     res
 }
@@ -161,21 +191,16 @@ fn update_session(session: &Mutex<Session>, req: &Value, answer: &Value) {
     }
 }
 
-/// 服务器上的一条事件是否需要叫醒机器 `machine` 跑一次同步。
-/// 过滤掉 `machine` 自己刚写入的版本/关闭事件以及与远端无关的冲突/中间态事件，避免自回声。
-pub(crate) fn event_wakes_machine(e: &Value, machine: &str) -> bool {
-    let kind = e["kind"].as_str().unwrap_or("");
-    let by = e["data"]["who"]["machine_id"].as_str();
-    match kind {
-        "opened" | "version" | "closed" => machine.is_empty() || by != Some(machine),
-        "rejected" | "noop" | "canceled" => {
-            machine.is_empty() || by.is_none() || by == Some(machine)
-        }
-        "main_advanced" | "landed" | "reverted" | "landings_dropped" => true,
-        "enqueued" | "candidate" | "waiting" | "conflict_found" | "conflict_cleared"
-        | "queue_alarm" => false,
-        _ => true,
+fn sleep_unless_stopped(gate: &StopGate, wait: Duration) -> bool {
+    let guard = gate.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return true;
     }
+    let (guard, _) = gate
+        .1
+        .wait_timeout(guard, wait)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
 }
 
 fn spawn_while_active<T>(
@@ -199,10 +224,9 @@ fn wait_events_once(
     running: &Mutex<Option<u32>>,
 ) -> Option<Value> {
     let since_text = since.to_string();
-    let mut cmd =
-        server
-            .run
-            .aigit_command(&["events", "--since", &since_text, "--wait", "30", "--json"]);
+    let mut args = vec!["events", "--since", &since_text, "--wait", "30", "--json"];
+    crate::events::push_kind_args(&mut args, crate::events::SERVER_WATCH_KINDS);
+    let mut cmd = server.run.aigit_command(&args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -222,28 +246,36 @@ fn wait_events_once(
     serde_json::from_slice(&buf).ok()
 }
 
-/// 看着中心的事件，有新的就推下去（长等 30 秒，减少空转起进程）。
+/// 看着中心的事件，有新的就推下去（长等 30 秒，带 `--kind` 正向过滤；收到首次 `hello` 前经通道阻塞）。
 fn watch_events(
     server: &Server,
     out: &Mutex<std::io::Stdout>,
     session: &Mutex<Session>,
     stop: &AtomicBool,
+    stop_gate: &StopGate,
     running: &Mutex<Option<u32>>,
+    hello_rx: Receiver<()>,
 ) {
+    if hello_rx.recv().is_err() {
+        return;
+    }
     while !stop.load(Ordering::SeqCst) {
         let (since, machine) = {
             let s = session.lock().unwrap_or_else(|e| e.into_inner());
             (s.since, s.machine.clone())
         };
         let Some(since) = since else {
-            std::thread::sleep(Duration::from_millis(50));
+            if sleep_unless_stopped(stop_gate, Duration::from_millis(50)) {
+                return;
+            }
             continue;
         };
         let Some(got) = wait_events_once(server, since, stop, running) else {
-            if stop.load(Ordering::SeqCst) {
+            if stop.load(Ordering::SeqCst)
+                || sleep_unless_stopped(stop_gate, Duration::from_secs(1))
+            {
                 return;
             }
-            std::thread::sleep(Duration::from_secs(1));
             continue;
         };
         let events = got["events"].as_array().cloned().unwrap_or_default();
@@ -256,39 +288,71 @@ fn watch_events(
                 if ahead {
                     s.since = Some(next);
                 }
-                ahead && events.iter().any(|e| event_wakes_machine(e, &machine))
+                ahead
+                    && events
+                        .iter()
+                        .any(|e| crate::events::server_event_wakes(e, &machine))
             };
             if should_push {
                 write_line(out, &json!({"push": "events", "next": next}));
             }
-        } else if got["ok"] != true {
-            std::thread::sleep(Duration::from_secs(1));
+        } else if got["ok"] != true && sleep_unless_stopped(stop_gate, Duration::from_secs(1)) {
+            return;
         }
     }
 }
 
-/// 进程内直接看信箱数据库，不起子进程，有新信立刻推下去。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MailDbStamp {
+    db: FileStamp,
+    wal: Option<FileStamp>,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    meta.is_file().then(|| FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
+}
+
+fn mail_db_stamp(db_path: &Path) -> Option<MailDbStamp> {
+    let db = file_stamp(db_path)?;
+    let mut wal_path = OsString::from(db_path.as_os_str());
+    wal_path.push("-wal");
+    let wal = file_stamp(Path::new(&wal_path));
+    Some(MailDbStamp { db, wal })
+}
+
+/// 先看 `mail.db`（及 `-wal`）的大小与修改时间，变了才只读打开查新信，不动 SQLite 句柄也不空转读库。
 fn watch_mail(
     server: &Server,
     out: &Mutex<std::io::Stdout>,
     session: &Mutex<Session>,
-    stop: &AtomicBool,
+    stop_gate: &StopGate,
 ) {
     let db_path = server.git.data_dir.join("upstream").join("mail.db");
-    let mut mailbox: Option<MailBox> = None;
-    while !stop.load(Ordering::SeqCst) {
-        let machine = session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .machine
-            .clone();
-        if !machine.is_empty() && db_path.is_file() {
-            if mailbox.is_none() {
-                mailbox = MailBox::open_readonly(&server.git.data_dir).ok().flatten();
-            }
-            if let Some(mb) = mailbox.as_ref() {
-                match mb.pending(&machine) {
-                    Ok(pending) => {
+    let mut last_checked: Option<(String, Option<String>, MailDbStamp)> = None;
+    loop {
+        let (machine, mail_box) = {
+            let s = session.lock().unwrap_or_else(|e| e.into_inner());
+            (s.machine.clone(), s.mail_box.clone())
+        };
+        if !machine.is_empty() {
+            match mail_db_stamp(&db_path) {
+                None => last_checked = None,
+                Some(stamp) => {
+                    let key = (machine.clone(), mail_box, stamp);
+                    if last_checked.as_ref() != Some(&key)
+                        && let Ok(Some(mb)) = MailBox::open_readonly(&server.git.data_dir)
+                        && let Ok(pending) = mb.pending(&machine)
+                    {
                         let mut s = session.lock().unwrap_or_else(|e| e.into_inner());
                         let mut new_count = 0usize;
                         let mut max_id = 0i64;
@@ -305,14 +369,14 @@ fn watch_mail(
                                 &json!({"push": "mail", "count": new_count, "max_id": max_id}),
                             );
                         }
-                    }
-                    Err(_) => {
-                        mailbox = None;
+                        last_checked = Some(key);
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(250));
+        if sleep_unless_stopped(stop_gate, Duration::from_millis(250)) {
+            return;
+        }
     }
 }
 
@@ -377,25 +441,30 @@ mod tests {
         assert_eq!(worker.join().unwrap(), Some(()));
     }
 
-    /// 回归 #41：服务端推送过滤本机自身事件，不丢对端事件与自身队列终态。
+    /// 回归 F-08：`mail_db_stamp` 在无变更时保持一致，投信写 `-wal` 时立即感知变化。
     #[test]
-    fn event_wakes_machine_filters_self_echo_and_keeps_actionable_events() {
-        let me = "m-alpha";
-        let own_ver = json!({"kind": "version", "data": {"who": {"machine_id": me}}});
-        let other_ver = json!({"kind": "version", "data": {"who": {"machine_id": "m-beta"}}});
-        let own_close = json!({"kind": "closed", "data": {"who": {"machine_id": me}}});
-        let own_reject = json!({"kind": "rejected", "data": {"who": {"machine_id": me}}});
-        let other_reject = json!({"kind": "rejected", "data": {"who": {"machine_id": "m-beta"}}});
-        let conflict = json!({"kind": "conflict_found", "data": {}});
-        let main_adv = json!({"kind": "main_advanced", "data": {}});
+    fn mail_db_stamp_tracks_wal_writes() {
+        let root = std::env::temp_dir().join(format!(
+            "aigit-up-mail-stamp-{}-{}",
+            std::process::id(),
+            aigit_plugin_kit::now()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("aigit");
+        let db_path = data_dir.join("upstream").join("mail.db");
+        assert_eq!(mail_db_stamp(&db_path), None);
 
-        assert!(!event_wakes_machine(&own_ver, me));
-        assert!(event_wakes_machine(&other_ver, me));
-        assert!(!event_wakes_machine(&own_close, me));
-        assert!(event_wakes_machine(&own_reject, me));
-        assert!(!event_wakes_machine(&other_reject, me));
-        assert!(!event_wakes_machine(&conflict, me));
-        assert!(event_wakes_machine(&main_adv, me));
+        let mb = MailBox::open(&data_dir).unwrap();
+        let s1 = mail_db_stamp(&db_path).expect("建库后应拿到 stamp");
+        let s2 = mail_db_stamp(&db_path).expect("无变更时应保持一致");
+        assert_eq!(s1, s2);
+
+        mb.put_with_stdin("m1", "/work/a", "agent", &["tell".into()], None)
+            .unwrap();
+        let s3 = mail_db_stamp(&db_path).expect("写信后应拿到新 stamp");
+        assert_ne!(s2, s3, "投信写入 WAL 后 stamp 必须变化");
+        drop(mb);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 回归 #41 & F-04：`since` 单调前进不被旧 `hello` 回拨，`told_mail` 同会话 `hello` 不清空、

@@ -8,116 +8,144 @@ use crate::link::Link;
 use crate::machine::{Machine, SERVER_SEQ};
 use crate::pipe::PipeLink;
 use aigit_plugin_kit::git::Git;
-use serde_json::Value;
-use std::sync::mpsc::{Receiver, channel};
+use std::collections::HashSet;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
-
-/// 本机中心的一条事件是否需要叫醒本机服务同步：过滤掉 `down::import` 写入的远端改动、
-/// `down::follow_main` 同步来的主干前进、以及本插件自己触发的 `queue retry` 等自回声事件。
-pub(crate) fn local_event_wakes(e: &Value, me: Option<&str>, upstream_main: Option<&str>) -> bool {
-    let kind = e["kind"].as_str().unwrap_or("");
-    let by = e["data"]["who"]["machine_id"].as_str();
-    match kind {
-        "version" | "closed" | "reverted" => match (me, by) {
-            (Some(me), Some(by)) => me == by,
-            _ => true,
-        },
-        "main_advanced" => match (upstream_main, e["data"]["to"].as_str()) {
-            (Some(up), Some(to)) => up != to,
-            _ => true,
-        },
-        "waiting" => e["data"]["by"].as_str() == Some(crate::NAME),
-        "enqueued" => {
-            let retry = e["data"]["retry"].as_bool().unwrap_or(false);
-            let reask = e["data"]["reask"].as_bool().unwrap_or(false);
-            !retry || reask
-        }
-        "canceled" => true,
-        "opened" | "candidate" | "landed" | "rejected" | "noop" | "conflict_found"
-        | "conflict_cleared" | "queue_alarm" | "landings_dropped" => false,
-        _ => true,
-    }
-}
 
 enum LocalWake {
     Event,
     MachineChanged,
 }
 
-/// 看着本机中心的事件，有需要往上送的新事才叫醒主循环；每轮先核对本机中心当前的机器号，
-/// 变了就更新并立刻通知主循环重连长连接（M14）。
-fn watch_local(git: &Git) -> Receiver<LocalWake> {
-    let (tx, rx) = channel();
-    let run = crate::run::Runner::new(&git.common_dir);
-    let data_dir = git.data_dir.clone();
-    std::thread::spawn(move || {
+struct LocalWatcher {
+    run: crate::run::Runner,
+    me: Option<String>,
+    at: i64,
+    known_remote: HashSet<String>,
+}
+
+impl LocalWatcher {
+    fn init(git: &Git) -> Self {
+        let run = crate::run::Runner::new(&git.common_dir);
+        let data_dir = &git.data_dir;
         let last = run.request(&serde_json::json!({"op": "main"}));
-        let mut me = last["machine"]
+        let me = last["machine"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(String::from)
             .or_else(|| {
-                crate::local::State::open(&data_dir)
+                crate::local::State::open(data_dir)
                     .ok()
                     .and_then(|s| crate::machine::resolve_machine_id(&s, &run).ok().flatten())
             });
         // 从现在的最后一个事件之后开始看（O(1) 拿尾序号，不拉 10 万条历史事件）。
-        let mut at = last["last_event"].as_i64().unwrap_or_else(|| {
-            crate::local::State::open(&data_dir)
+        let at = last["last_event"].as_i64().unwrap_or_else(|| {
+            crate::local::State::open(data_dir)
                 .ok()
                 .and_then(|s| s.seq(crate::machine::LOCAL_SEQ).ok())
                 .unwrap_or(0)
         });
-        loop {
-            let s = at.to_string();
-            let got = run.aigit(&["events", "--since", &s, "--wait", "30", "--json"]);
-            // 每轮核对本机中心最新机器号与事件尾号：本机中心重建/换号后立刻重连，不僵死在旧号上。
-            let info = run.request(&serde_json::json!({"op": "main"}));
-            if let Some(live) = info["machine"].as_str().filter(|v| !v.is_empty())
-                && me.as_deref() != Some(live)
-            {
-                let had_old = me.is_some();
-                me = Some(live.to_string());
-                if let Some(tail) = info["last_event"].as_i64()
-                    && tail < at
-                {
-                    at = tail;
-                }
+        Self {
+            run,
+            me,
+            at,
+            known_remote: HashSet::new(),
+        }
+    }
+
+    /// 核对本机中心最新机器号与事件尾号：换号立刻通知重连，中心重建时重置游标。
+    fn refresh_main(&mut self, unknown_by: &[String], next: i64) -> Option<LocalWake> {
+        let info = self.run.request(&serde_json::json!({"op": "main"}));
+        let tail = info["last_event"].as_i64();
+        if let Some(live) = info["machine"].as_str().filter(|v| !v.is_empty()) {
+            if self.me.as_deref() != Some(live) {
+                let had_old = self.me.is_some();
+                self.me = Some(live.to_string());
+                self.known_remote.clear();
+                self.at = match tail {
+                    Some(t) if t < self.at => t,
+                    _ => self.at.max(next),
+                };
                 if had_old {
-                    if tx.send(LocalWake::MachineChanged).is_err() {
-                        return;
-                    }
-                    continue;
+                    return Some(LocalWake::MachineChanged);
                 }
-            }
-            match got["next"].as_i64() {
-                Some(n) if n > at => {
-                    at = n;
-                    let events = got["events"].as_array().cloned().unwrap_or_default();
-                    let has_main = events.iter().any(|e| e["kind"] == "main_advanced");
-                    let upstream_main = if has_main {
-                        run.rev(crate::up::UPSTREAM_MAIN).ok().flatten()
-                    } else {
-                        None
-                    };
-                    if events
-                        .iter()
-                        .any(|e| local_event_wakes(e, me.as_deref(), upstream_main.as_deref()))
-                        && tx.send(LocalWake::Event).is_err()
-                    {
-                        return;
-                    }
+            } else {
+                for b in unknown_by {
+                    self.known_remote.insert(b.clone());
                 }
-                Some(_) => {
-                    if let Some(tail) = info["last_event"].as_i64()
-                        && tail < at
-                    {
-                        at = 0;
-                    }
-                }
-                None => std::thread::sleep(Duration::from_secs(5)),
             }
         }
+        if let Some(t) = tail
+            && t < self.at
+        {
+            self.at = 0;
+        }
+        None
+    }
+
+    /// 拉一轮事件（带 `--kind` 正向清单）；仅在超时、收到动主干事件或陌生机器号时才读 `op:"main"`。
+    fn step(&mut self, tx: &Sender<LocalWake>) -> bool {
+        let since = self.at.to_string();
+        let mut args = vec!["events", "--since", &since, "--wait", "30", "--json"];
+        crate::events::push_kind_args(&mut args, crate::events::LOCAL_WATCH_KINDS);
+        let got = self.run.aigit(&args);
+        let Some(next) = got["next"].as_i64() else {
+            std::thread::sleep(Duration::from_secs(5));
+            return true;
+        };
+        let events = got["events"].as_array().cloned().unwrap_or_default();
+        let timed_out = got["ok"] == true && events.is_empty();
+        let moved_main = events
+            .iter()
+            .any(|e| crate::events::is_main_moving(e["kind"].as_str().unwrap_or("")));
+        let mut unknown_by = Vec::new();
+        for e in &events {
+            if let Some(by) = e["data"]["who"]["machine_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                && self.me.as_deref() != Some(by)
+                && !self.known_remote.contains(by)
+                && !unknown_by.iter().any(|seen: &String| seen == by)
+            {
+                unknown_by.push(by.to_string());
+            }
+        }
+        if (timed_out || moved_main || !unknown_by.is_empty())
+            && let Some(wake) = self.refresh_main(&unknown_by, next)
+        {
+            return tx.send(wake).is_ok();
+        }
+        if next > self.at {
+            self.at = next;
+            if !events.is_empty() {
+                let has_main = events.iter().any(|e| e["kind"] == "main_advanced");
+                let upstream_main = if has_main {
+                    self.run.rev(crate::up::UPSTREAM_MAIN).ok().flatten()
+                } else {
+                    None
+                };
+                if events.iter().any(|e| {
+                    crate::events::local_event_wakes(
+                        e,
+                        self.me.as_deref(),
+                        upstream_main.as_deref(),
+                    )
+                }) {
+                    return tx.send(LocalWake::Event).is_ok();
+                }
+            }
+        }
+        true
+    }
+}
+
+/// 看着本机中心的事件，有需要往上送的新事才叫醒主循环。
+fn watch_local(git: &Git) -> Receiver<LocalWake> {
+    let (tx, rx) = channel();
+    let git = git.clone();
+    std::thread::spawn(move || {
+        let mut watcher = LocalWatcher::init(&git);
+        while watcher.step(&tx) {}
     });
     rx
 }
@@ -367,66 +395,4 @@ pub fn offline(machine: &Machine, config: &Config, clock: &dyn Clock) -> Result<
         machine.state.alarm("offline", &text, since)?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn local_event_wakes_filters_down_import_follow_main_and_retry() {
-        let me = Some("m-alpha");
-        let up = Some("aaaa1111");
-        assert!(local_event_wakes(
-            &json!({"kind": "version", "data": {"who": {"machine_id": "m-alpha"}}}),
-            me,
-            up
-        ));
-        assert!(local_event_wakes(
-            &json!({"kind": "main_advanced", "data": {"to": "bbbb2222"}}),
-            me,
-            up
-        ));
-        assert!(local_event_wakes(
-            &json!({"kind": "waiting", "data": {"by": "upstream"}}),
-            me,
-            up
-        ));
-        assert!(local_event_wakes(
-            &json!({"kind": "canceled", "data": {}}),
-            me,
-            up
-        ));
-        assert!(local_event_wakes(
-            &json!({"kind": "enqueued", "data": {"retry": true, "reask": true}}),
-            me,
-            up
-        ));
-        assert!(!local_event_wakes(
-            &json!({"kind": "version", "data": {"who": {"machine_id": "m-beta"}}}),
-            me,
-            up
-        ));
-        assert!(!local_event_wakes(
-            &json!({"kind": "closed", "data": {"who": {"machine_id": "m-beta"}}}),
-            me,
-            up
-        ));
-        assert!(!local_event_wakes(
-            &json!({"kind": "main_advanced", "data": {"to": "aaaa1111"}}),
-            me,
-            up
-        ));
-        assert!(!local_event_wakes(
-            &json!({"kind": "enqueued", "data": {"retry": true}}),
-            me,
-            up
-        ));
-        assert!(!local_event_wakes(
-            &json!({"kind": "conflict_found", "data": {}}),
-            me,
-            up
-        ));
-    }
 }
