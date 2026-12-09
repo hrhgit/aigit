@@ -121,7 +121,7 @@ pub enum Place {
     Remote { machine: String, path: String },
 }
 
-fn parse_change_place(dir: &Value) -> Result<Place, &'static str> {
+pub fn parse_change_place(dir: &Value) -> Result<Place, &'static str> {
     match (
         parse_change_dir(dir),
         dir["machine"].as_str(),
