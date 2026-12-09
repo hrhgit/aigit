@@ -26,6 +26,10 @@ export type HookReply = {
     action: 'continue';
     reason: string;
 };
+export interface HookOutcome {
+    reply: HookReply;
+    ok: boolean;
+}
 export type HookCaller = (hook: string, payload: Record<string, unknown>, cwd: string | undefined, signal?: AbortSignal) => HookReply | Promise<HookReply>;
 export interface DshSessionHeader {
     id?: string;
@@ -80,6 +84,9 @@ export interface SessionState {
     continuedTurn?: number;
     continuedFallback: boolean;
     lastStoppingTurn?: number;
+    lastStoppingReason?: string;
+    disposed: boolean;
+    lifecycleTail: Promise<void>;
     subagents: Map<string, TrackedSubagent>;
     subagentListenersAttached: boolean;
 }

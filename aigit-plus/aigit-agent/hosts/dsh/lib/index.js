@@ -1,44 +1,84 @@
-import { isRecord, nonEmptyString } from './types.js';
+import { NOTHING, isRecord, nonEmptyString } from './types.js';
 import { basePayload, buildSubagentEndPayload, countActiveJobs, countActiveSubagents, createAigitMessage, inferOpenTurnStopReason, resolveCwd, subagentIdOf, summarizeToolResult, } from './payload.js';
-import { spawnHook } from './spawn.js';
+import { spawnHook, spawnHookDetailed } from './spawn.js';
 import { handleWakeRequest, startWakeServer } from './wake.js';
-export { createAigitMessage, handleWakeRequest, spawnHook, startWakeServer, summarizeToolResult };
+export { createAigitMessage, handleWakeRequest, spawnHook, spawnHookDetailed, startWakeServer, summarizeToolResult, };
 export const name = 'aigit-agent';
 export const inject = ['tools', 'sessions', 'agents'];
-export function wire(ctx, callHook) {
+const MAX_REPORTED_LOCAL_SUBAGENTS = 512;
+/** Foreground tools that acquire `aigit hold` before running (matches `src/hosts/dsh/tools.rs`). */
+const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_code', 'apply_patch']);
+function shouldForwardBeforeTool(toolName, toolInput) {
+    if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY)
+        return true;
+    if (toolInput.run_in_background === true)
+        return true;
+    if (toolName === 'subagent' || toolName.startsWith('subagent_'))
+        return true;
+    return FOREGROUND_HOLD_TOOLS.has(toolName);
+}
+function isAbnormalTurnEndReason(reason) {
+    if (reason === undefined || reason === null)
+        return false;
+    if (typeof reason === 'string')
+        return reason !== 'completed';
+    if (isRecord(reason) && typeof reason.kind === 'string')
+        return reason.kind !== 'completed';
+    return false;
+}
+function enqueueLifecycle(state, task) {
+    const next = state.lifecycleTail.then(task, task);
+    state.lifecycleTail = next.catch(() => { });
+    return next;
+}
+function createRuntime(ctx, callOutcome) {
     const wake = startWakeServer(ctx);
     const states = new WeakMap();
     const reportedLocalSubagentEnd = new Set();
     async function sendHook(hook, payload, cwd, signal) {
         const addr = await wake.getAddress();
         const enriched = addr ? { ...payload, aigit_wake: addr } : payload;
-        return callHook(hook, enriched, cwd, signal);
+        return callOutcome(hook, enriched, cwd, signal);
+    }
+    function newState() {
+        return {
+            continuedFallback: false,
+            disposed: false,
+            lifecycleTail: Promise.resolve(),
+            subagents: new Map(),
+            subagentListenersAttached: false,
+        };
     }
     function stateOf(session) {
-        if (!session) {
-            return {
-                continuedFallback: false,
-                subagents: new Map(),
-                subagentListenersAttached: false,
-            };
-        }
+        if (!session)
+            return newState();
         let state = states.get(session);
         if (!state) {
-            state = {
-                continuedFallback: false,
-                subagents: new Map(),
-                subagentListenersAttached: false,
-            };
+            state = newState();
             states.set(session, state);
         }
         return state;
     }
     function markLocalSubagentEnded(session) {
         if (session?.header?.origin !== 'subagent')
+            return false;
+        const id = subagentIdOf(session);
+        if (id === undefined)
+            return false;
+        if (reportedLocalSubagentEnd.size >= MAX_REPORTED_LOCAL_SUBAGENTS) {
+            const oldest = reportedLocalSubagentEnd.values().next().value;
+            if (oldest !== undefined)
+                reportedLocalSubagentEnd.delete(oldest);
+        }
+        reportedLocalSubagentEnd.add(id);
+        return true;
+    }
+    function unmarkLocalSubagentEnded(session) {
+        if (session?.header?.origin !== 'subagent')
             return;
         const id = subagentIdOf(session);
         if (id !== undefined)
-            reportedLocalSubagentEnd.add(id);
+            reportedLocalSubagentEnd.delete(id);
     }
     function attachSubagentTracking(agent, state) {
         if (state.subagentListenersAttached || typeof agent.ctx?.on !== 'function')
@@ -54,9 +94,8 @@ export function wire(ctx, callHook) {
             if (!isRecord(info))
                 return;
             const tracked = typeof info.runId === 'string' ? state.subagents.get(info.runId) : undefined;
-            if (typeof info.runId === 'string') {
+            if (typeof info.runId === 'string')
                 state.subagents.delete(info.runId);
-            }
             const childId = nonEmptyString(info.id) ?? tracked?.id;
             if (childId === undefined)
                 return;
@@ -67,6 +106,17 @@ export function wire(ctx, callHook) {
             await sendHook('turn-end', payload, spawnCwd);
         });
     }
+    return {
+        ctx,
+        sendHook,
+        stateOf,
+        attachSubagentTracking,
+        markLocalSubagentEnded,
+        unmarkLocalSubagentEnded,
+    };
+}
+function attachSessionLifecycle(rt) {
+    const { ctx, sendHook, stateOf, attachSubagentTracking, markLocalSubagentEnded, unmarkLocalSubagentEnded } = rt;
     ctx.on('agent/created', async (payload) => {
         if (!isRecord(payload) || !isRecord(payload.agent))
             return;
@@ -77,10 +127,7 @@ export function wire(ctx, callHook) {
         const cwd = resolveCwd(ctx, session, state);
         const source = typeof payload.source === 'string' ? payload.source : 'startup';
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
-        const reply = await sendHook('session-start', {
-            ...basePayload('session-start', 'agent/created', session, cwd),
-            source,
-        }, cwd, signal);
+        const { reply } = await sendHook('session-start', { ...basePayload('session-start', 'agent/created', session, cwd), source }, cwd, signal);
         if (reply.action === 'context' && reply.text) {
             agent.inject?.(createAigitMessage(reply.text));
         }
@@ -97,13 +144,10 @@ export function wire(ctx, callHook) {
             return;
         }
         if (type === 'compaction/end') {
-            if (isRecord(data) && data.error !== undefined)
+            if (state.disposed || (isRecord(data) && data.error !== undefined))
                 return;
             const cwd = resolveCwd(ctx, session, state);
-            const reply = await sendHook('session-start', {
-                ...basePayload('session-start', 'compaction/end', session, cwd),
-                source: 'compact',
-            }, cwd);
+            const { reply } = await sendHook('session-start', { ...basePayload('session-start', 'compaction/end', session, cwd), source: 'compact' }, cwd);
             if (reply.action === 'context' && reply.text && typeof session.id === 'string') {
                 const agent = ctx.get?.('agents')?.get?.(session.id);
                 agent?.inject?.(createAigitMessage(reply.text));
@@ -111,48 +155,57 @@ export function wire(ctx, callHook) {
             return;
         }
         if (type === 'turn/end') {
-            const turn = isRecord(data) && typeof data.turn === 'number' ? data.turn : undefined;
-            const reason = isRecord(data) ? data.reason : undefined;
-            const continued = turn === undefined ? state.continuedFallback : state.continuedTurn === turn;
-            if (turn === undefined || state.continuedTurn === turn) {
-                state.continuedTurn = undefined;
-            }
-            state.continuedFallback = false;
-            if (turn !== undefined && state.lastStoppingTurn === turn) {
+            await enqueueLifecycle(state, async () => {
+                if (state.disposed)
+                    return;
+                const turn = isRecord(data) && typeof data.turn === 'number' ? data.turn : undefined;
+                const reason = isRecord(data) ? data.reason : undefined;
+                const continued = turn === undefined ? state.continuedFallback : state.continuedTurn === turn;
+                if (turn === undefined || state.continuedTurn === turn)
+                    state.continuedTurn = undefined;
+                state.continuedFallback = false;
+                const alreadyReported = turn !== undefined &&
+                    state.lastStoppingTurn === turn &&
+                    !(state.lastStoppingReason === 'completed' && isAbnormalTurnEndReason(reason));
                 state.lastStoppingTurn = undefined;
-                return;
-            }
-            state.lastStoppingTurn = undefined;
-            const cwd = resolveCwd(ctx, session, state);
-            const agent = typeof session.id === 'string'
-                ? ctx.get?.('agents')?.get?.(session.id)
-                : undefined;
-            const activeJobs = countActiveJobs(ctx, session.id);
-            const activeSubagents = countActiveSubagents(ctx, agent, state);
-            await sendHook('turn-end', {
-                ...basePayload('turn-end', 'turn/end', session, cwd),
-                ...(turn !== undefined ? { turn } : {}),
-                ...(reason !== undefined ? { stop_reason: reason } : {}),
-                active_jobs: activeJobs,
-                active_subagents: activeSubagents,
-                continued,
-            }, cwd);
-            if (!(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)) {
-                markLocalSubagentEnded(session);
-            }
+                state.lastStoppingReason = undefined;
+                if (alreadyReported)
+                    return;
+                const cwd = resolveCwd(ctx, session, state);
+                const agent = typeof session.id === 'string'
+                    ? ctx.get?.('agents')?.get?.(session.id)
+                    : undefined;
+                const activeJobs = countActiveJobs(ctx, session.id);
+                const activeSubagents = countActiveSubagents(ctx, agent, state);
+                const settlingLocal = !(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0);
+                const marked = settlingLocal && markLocalSubagentEnded(session);
+                const { ok } = await sendHook('turn-end', {
+                    ...basePayload('turn-end', 'turn/end', session, cwd),
+                    ...(turn !== undefined ? { turn } : {}),
+                    ...(reason !== undefined ? { stop_reason: reason } : {}),
+                    active_jobs: activeJobs,
+                    active_subagents: activeSubagents,
+                    continued,
+                }, cwd);
+                if (marked && !ok)
+                    unmarkLocalSubagentEnded(session);
+            });
         }
     });
     ctx.on('session/disposed', async (rawSession) => {
         if (!isRecord(rawSession))
             return;
         const session = rawSession;
-        const id = subagentIdOf(session);
-        if (id !== undefined)
-            reportedLocalSubagentEnd.delete(id);
         const state = stateOf(session);
-        const cwd = resolveCwd(ctx, session, state);
-        await sendHook('session-end', basePayload('session-end', 'session/disposed', session, cwd), cwd);
+        await enqueueLifecycle(state, async () => {
+            state.disposed = true;
+            const cwd = resolveCwd(ctx, session, state);
+            await sendHook('session-end', basePayload('session-end', 'session/disposed', session, cwd), cwd);
+        });
     });
+}
+function attachStepHooks(rt) {
+    const { ctx, sendHook, stateOf, attachSubagentTracking } = rt;
     ctx.on('agent/pre-step', async (payload, next) => {
         const decision = await next();
         if (!isRecord(payload) || !isRecord(payload.agent) || !isRecord(decision) || decision.kind !== 'enter') {
@@ -172,30 +225,20 @@ export function wire(ctx, callHook) {
         const hook = step === 1 ? 'turn-start' : 'before-model';
         const cwd = resolveCwd(ctx, session, state);
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
-        const reply = await sendHook(hook, {
-            ...basePayload(hook, 'agent/pre-step', session, cwd),
-            ...(turn !== undefined ? { turn } : {}),
-            step,
-        }, cwd, signal);
+        const { reply } = await sendHook(hook, { ...basePayload(hook, 'agent/pre-step', session, cwd), ...(turn !== undefined ? { turn } : {}), step }, cwd, signal);
         if (reply.action === 'context' && reply.text) {
-            return {
-                ...decision,
-                messages: [...decisionMessages, createAigitMessage(reply.text)],
-            };
+            return { ...decision, messages: [...decisionMessages, createAigitMessage(reply.text)] };
         }
         return decision;
     });
+}
+function attachToolHooks(rt) {
+    const { ctx, sendHook, stateOf, attachSubagentTracking } = rt;
     ctx.on('tools/pre-execute', async (exec, next) => {
         if (!isRecord(exec) || typeof exec.name !== 'string')
             return next();
         const toolInput = isRecord(exec.arguments) ? exec.arguments : {};
-        const testOverride = Boolean(process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY);
-        const startsBackground = toolInput.run_in_background === true ||
-            exec.name === 'subagent' ||
-            exec.name === 'subagent_fork' ||
-            exec.name === 'subagent_claude_code' ||
-            exec.name === 'subagent_codex';
-        if (!testOverride && !startsBackground)
+        if (!shouldForwardBeforeTool(exec.name, toolInput))
             return next();
         const agent = isRecord(exec.agent) ? exec.agent : undefined;
         const session = agent?.session;
@@ -204,7 +247,7 @@ export function wire(ctx, callHook) {
             attachSubagentTracking(agent, state);
         const cwd = resolveCwd(ctx, session, state);
         const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined;
-        const reply = await sendHook('before-tool', {
+        const { reply } = await sendHook('before-tool', {
             ...basePayload('before-tool', 'tools/pre-execute', session, cwd),
             tool_name: exec.name,
             ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
@@ -225,23 +268,24 @@ export function wire(ctx, callHook) {
         if (agent)
             attachSubagentTracking(agent, state);
         const cwd = resolveCwd(ctx, session, state);
-        const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined;
-        const reply = await sendHook('after-tool', {
+        // Do not bind `exec.signal`: aborted tools may have partially edited disk
+        // and still need `after-tool` to publish and release foreground holds (S-14).
+        const { reply } = await sendHook('after-tool', {
             ...basePayload('after-tool', 'tools/post-execute', session, cwd),
             tool_name: exec.name,
             ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
             tool_input: isRecord(exec.arguments) ? exec.arguments : {},
             tool_result: summarizeToolResult(exec.name, result, downstream),
-        }, cwd, signal);
+        }, cwd);
         if (reply.action === 'context' && reply.text && isRecord(downstream)) {
             const existing = Array.isArray(downstream.additionalContexts) ? downstream.additionalContexts : [];
-            return {
-                ...downstream,
-                additionalContexts: [...existing, createAigitMessage(reply.text)],
-            };
+            return { ...downstream, additionalContexts: [...existing, createAigitMessage(reply.text)] };
         }
         return downstream;
     });
+}
+function attachTurnStopping(rt) {
+    const { ctx, sendHook, stateOf, attachSubagentTracking, markLocalSubagentEnded, unmarkLocalSubagentEnded } = rt;
     ctx.on('agent/turn-stopping', async (payload) => {
         if (!isRecord(payload) || !isRecord(payload.agent))
             return;
@@ -250,43 +294,77 @@ export function wire(ctx, callHook) {
         const state = stateOf(session);
         attachSubagentTracking(agent, state);
         const turn = typeof payload.turn === 'number' ? payload.turn : undefined;
-        if (turn !== undefined)
-            state.lastStoppingTurn = turn;
-        const continued = turn !== undefined ? state.continuedTurn === turn : state.continuedFallback;
         const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined;
-        const stopReason = signal?.aborted ? 'aborted' : inferOpenTurnStopReason(session, turn);
-        const cwd = resolveCwd(ctx, session, state);
-        const activeJobs = countActiveJobs(ctx, session?.id);
-        const activeSubagents = countActiveSubagents(ctx, agent, state);
-        const reply = await sendHook('turn-end', {
-            ...basePayload('turn-end', 'agent/turn-stopping', session, cwd),
-            ...(turn !== undefined ? { turn } : {}),
-            stop_reason: stopReason,
-            active_jobs: activeJobs,
-            active_subagents: activeSubagents,
-            continued,
-        }, cwd, signal);
-        if (reply.action === 'continue' && reply.reason) {
-            if (turn !== undefined) {
-                state.continuedTurn = turn;
-                state.lastStoppingTurn = undefined;
+        const abortedAtStop = signal?.aborted === true;
+        await enqueueLifecycle(state, async () => {
+            if (state.disposed)
+                return;
+            const continued = turn !== undefined ? state.continuedTurn === turn : state.continuedFallback;
+            const stopReason = abortedAtStop || signal?.aborted ? 'aborted' : inferOpenTurnStopReason(session, turn);
+            const cwd = resolveCwd(ctx, session, state);
+            const activeJobs = countActiveJobs(ctx, session?.id);
+            const activeSubagents = countActiveSubagents(ctx, agent, state);
+            const settlingLocal = !(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0);
+            const marked = settlingLocal && markLocalSubagentEnded(session);
+            // Do not pass the turn's `AbortSignal` to `turn-end`: an aborted turn must
+            // still reach `aigit-agent` to publish and release holds (S-14).
+            const { reply, ok } = await sendHook('turn-end', {
+                ...basePayload('turn-end', 'agent/turn-stopping', session, cwd),
+                ...(turn !== undefined ? { turn } : {}),
+                stop_reason: stopReason,
+                active_jobs: activeJobs,
+                active_subagents: activeSubagents,
+                continued,
+            }, cwd);
+            if (!ok) {
+                if (marked)
+                    unmarkLocalSubagentEnded(session);
+                return;
+            }
+            if (reply.action === 'continue' && reply.reason) {
+                if (marked)
+                    unmarkLocalSubagentEnded(session);
+                if (turn !== undefined) {
+                    state.continuedTurn = turn;
+                    state.lastStoppingTurn = undefined;
+                    state.lastStoppingReason = undefined;
+                }
+                else {
+                    state.continuedFallback = true;
+                }
+                agent.steer?.(createAigitMessage(reply.reason));
             }
             else {
-                state.continuedFallback = true;
+                if (turn !== undefined) {
+                    state.lastStoppingTurn = turn;
+                    state.lastStoppingReason = stopReason;
+                }
+                else {
+                    state.continuedFallback = false;
+                }
             }
-            agent.steer?.(createAigitMessage(reply.reason));
+        });
+    });
+}
+function wireWithOutcome(ctx, callOutcome) {
+    const rt = createRuntime(ctx, callOutcome);
+    attachSessionLifecycle(rt);
+    attachStepHooks(rt);
+    attachToolHooks(rt);
+    attachTurnStopping(rt);
+}
+export function wire(ctx, callHook) {
+    wireWithOutcome(ctx, async (hook, payload, cwd, signal) => {
+        try {
+            const reply = await callHook(hook, payload, cwd, signal);
+            return { reply, ok: true };
         }
-        else {
-            if (turn === undefined) {
-                state.continuedFallback = false;
-            }
-            if (!(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)) {
-                markLocalSubagentEnded(session);
-            }
+        catch {
+            return { reply: NOTHING, ok: false };
         }
     });
 }
 export function apply(ctx, config = {}) {
-    wire(ctx, (hook, payload, cwd, signal) => spawnHook(config, hook, payload, cwd, signal));
+    wireWithOutcome(ctx, (hook, payload, cwd, signal) => spawnHookDetailed(config, hook, payload, cwd, signal));
 }
 export default { name, inject, apply };

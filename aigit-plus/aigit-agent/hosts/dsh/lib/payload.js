@@ -48,7 +48,10 @@ export function countActiveJobs(ctx, sessionId) {
     if (!sessionId)
         return null;
     try {
-        const list = ctx.get?.('jobs')?.list(sessionId);
+        const jobs = ctx.get?.('jobs');
+        if (jobs == null)
+            return 0;
+        const list = jobs.list?.(sessionId);
         if (!Array.isArray(list))
             return null;
         return list.filter((job) => isRecord(job) && job.owner === sessionId && (job.status === 'running' || job.status === 'stopping')).length;

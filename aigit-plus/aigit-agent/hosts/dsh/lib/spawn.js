@@ -27,9 +27,49 @@ function parseReply(raw) {
         return NOTHING;
     }
 }
-export function spawnHook(config, hook, payload, cwd, signal) {
+function killProcessTree(pid, detached, fallbackKill) {
+    if (detached && pid) {
+        try {
+            process.kill(-pid, 'SIGKILL');
+            return;
+        }
+        catch {
+            // Fall back to direct child kill.
+        }
+    }
+    else if (process.platform === 'win32' && pid) {
+        try {
+            // Kill the entire child tree on Windows so timed-out hooks do not leave
+            // orphan `aigit`/`git` subprocesses holding repository locks (M-15).
+            const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
+                windowsHide: true,
+                stdio: 'ignore',
+            });
+            killer.on('error', () => {
+                try {
+                    fallbackKill();
+                }
+                catch {
+                    // Process already exited.
+                }
+            });
+            killer.unref();
+            return;
+        }
+        catch {
+            // Fall back to direct child kill.
+        }
+    }
+    try {
+        fallbackKill();
+    }
+    catch {
+        // Process already exited.
+    }
+}
+export function spawnHookDetailed(config, hook, payload, cwd, signal) {
     if (signal?.aborted)
-        return Promise.resolve(NOTHING);
+        return Promise.resolve({ reply: NOTHING, ok: false });
     const executable = config.executable ?? 'aigit-agent';
     const limitMs = hook === 'turn-end'
         ? (config.turnEndTimeoutMs ?? DEFAULT_TURN_END_TIMEOUT_MS)
@@ -42,46 +82,31 @@ export function spawnHook(config, hook, payload, cwd, signal) {
             child = spawn(executable, ['hook', 'dsh', hook], {
                 ...(spawnCwd ? { cwd: spawnCwd } : {}),
                 detached,
+                windowsHide: true,
                 stdio: ['pipe', 'pipe', 'pipe'],
             });
         }
         catch {
-            done(NOTHING);
+            done({ reply: NOTHING, ok: false });
             return;
         }
         let settled = false;
-        const killChild = () => {
-            if (detached && child.pid) {
-                try {
-                    process.kill(-child.pid, 'SIGKILL');
-                    return;
-                }
-                catch {
-                    // Fall back to direct child kill.
-                }
-            }
-            try {
-                child.kill('SIGKILL');
-            }
-            catch {
-                // Process already exited.
-            }
-        };
-        const onAbort = () => {
-            killChild();
-            finish(NOTHING);
-        };
-        const finish = (reply) => {
+        const killChild = () => killProcessTree(child.pid, detached, () => child.kill('SIGKILL'));
+        const finish = (outcome) => {
             if (settled)
                 return;
             settled = true;
             clearTimeout(timer);
             signal?.removeEventListener('abort', onAbort);
-            done(reply);
+            done(outcome);
+        };
+        const onAbort = () => {
+            killChild();
+            finish({ reply: NOTHING, ok: false });
         };
         const timer = setTimeout(() => {
             killChild();
-            finish(NOTHING);
+            finish({ reply: NOTHING, ok: false });
         }, limitMs);
         signal?.addEventListener('abort', onAbort, { once: true });
         let stdout = '';
@@ -96,9 +121,9 @@ export function spawnHook(config, hook, payload, cwd, signal) {
                 stderr += chunk.slice(0, MAX_STDERR_BYTES - stderr.length);
             }
         });
-        child.on('error', (err) => {
+        child.on('error', err => {
             console.error(`[aigit-dsh] ${hook}: spawn failed: ${err.message}`);
-            finish(NOTHING);
+            finish({ reply: NOTHING, ok: false });
         });
         child.stdin.on('error', () => {
             // Broken pipe settles via close or timeout.
@@ -109,11 +134,14 @@ export function spawnHook(config, hook, payload, cwd, signal) {
                 console.error(`[aigit-dsh] ${hook}: ${diag}`);
             }
             if (code !== 0) {
-                finish(NOTHING);
+                finish({ reply: NOTHING, ok: false });
                 return;
             }
-            finish(parseReply(stdout));
+            finish({ reply: parseReply(stdout), ok: true });
         });
         child.stdin.end(JSON.stringify(payload));
     });
+}
+export function spawnHook(config, hook, payload, cwd, signal) {
+    return spawnHookDetailed(config, hook, payload, cwd, signal).then(outcome => outcome.reply);
 }

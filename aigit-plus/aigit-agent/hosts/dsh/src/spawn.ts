@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import type { AigitDshConfig, HookReply } from './types.js'
+import type { AigitDshConfig, HookOutcome, HookReply } from './types.js'
 import { NOTHING, isRecord } from './types.js'
 
 const DEFAULT_TIMEOUT_MS = 10_000
@@ -28,14 +28,50 @@ function parseReply(raw: string): HookReply {
   }
 }
 
-export function spawnHook(
+function killProcessTree(pid: number | undefined, detached: boolean, fallbackKill: () => void): void {
+  if (detached && pid) {
+    try {
+      process.kill(-pid, 'SIGKILL')
+      return
+    } catch {
+      // Fall back to direct child kill.
+    }
+  } else if (process.platform === 'win32' && pid) {
+    try {
+      // Kill the entire child tree on Windows so timed-out hooks do not leave
+      // orphan `aigit`/`git` subprocesses holding repository locks (M-15).
+      const killer = spawn('taskkill', ['/T', '/F', '/PID', String(pid)], {
+        windowsHide: true,
+        stdio: 'ignore',
+      })
+      killer.on('error', () => {
+        try {
+          fallbackKill()
+        } catch {
+          // Process already exited.
+        }
+      })
+      killer.unref()
+      return
+    } catch {
+      // Fall back to direct child kill.
+    }
+  }
+  try {
+    fallbackKill()
+  } catch {
+    // Process already exited.
+  }
+}
+
+export function spawnHookDetailed(
   config: AigitDshConfig,
   hook: string,
   payload: Record<string, unknown>,
   cwd: string | undefined,
   signal?: AbortSignal,
-): Promise<HookReply> {
-  if (signal?.aborted) return Promise.resolve(NOTHING)
+): Promise<HookOutcome> {
+  if (signal?.aborted) return Promise.resolve({ reply: NOTHING, ok: false })
   const executable = config.executable ?? 'aigit-agent'
   const limitMs =
     hook === 'turn-end'
@@ -44,52 +80,39 @@ export function spawnHook(
   const spawnCwd = typeof cwd === 'string' && cwd.length > 0 && existsSync(cwd) ? cwd : undefined
   const detached = process.platform !== 'win32'
 
-  return new Promise<HookReply>(done => {
+  return new Promise<HookOutcome>(done => {
     let child
     try {
       child = spawn(executable, ['hook', 'dsh', hook], {
         ...(spawnCwd ? { cwd: spawnCwd } : {}),
         detached,
+        windowsHide: true,
         stdio: ['pipe', 'pipe', 'pipe'],
       })
     } catch {
-      done(NOTHING)
+      done({ reply: NOTHING, ok: false })
       return
     }
 
     let settled = false
-    const killChild = () => {
-      if (detached && child.pid) {
-        try {
-          process.kill(-child.pid, 'SIGKILL')
-          return
-        } catch {
-          // Fall back to direct child kill.
-        }
-      }
-      try {
-        child.kill('SIGKILL')
-      } catch {
-        // Process already exited.
-      }
-    }
+    const killChild = () => killProcessTree(child.pid, detached, () => child.kill('SIGKILL'))
 
-    const onAbort = () => {
-      killChild()
-      finish(NOTHING)
-    }
-
-    const finish = (reply: HookReply) => {
+    const finish = (outcome: HookOutcome) => {
       if (settled) return
       settled = true
       clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
-      done(reply)
+      done(outcome)
+    }
+
+    const onAbort = () => {
+      killChild()
+      finish({ reply: NOTHING, ok: false })
     }
 
     const timer = setTimeout(() => {
       killChild()
-      finish(NOTHING)
+      finish({ reply: NOTHING, ok: false })
     }, limitMs)
 
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -108,7 +131,7 @@ export function spawnHook(
     })
     child.on('error', err => {
       console.error(`[aigit-dsh] ${hook}: spawn failed: ${err.message}`)
-      finish(NOTHING)
+      finish({ reply: NOTHING, ok: false })
     })
     child.stdin.on('error', () => {
       // Broken pipe settles via close or timeout.
@@ -119,11 +142,21 @@ export function spawnHook(
         console.error(`[aigit-dsh] ${hook}: ${diag}`)
       }
       if (code !== 0) {
-        finish(NOTHING)
+        finish({ reply: NOTHING, ok: false })
         return
       }
-      finish(parseReply(stdout))
+      finish({ reply: parseReply(stdout), ok: true })
     })
     child.stdin.end(JSON.stringify(payload))
   })
+}
+
+export function spawnHook(
+  config: AigitDshConfig,
+  hook: string,
+  payload: Record<string, unknown>,
+  cwd: string | undefined,
+  signal?: AbortSignal,
+): Promise<HookReply> {
+  return spawnHookDetailed(config, hook, payload, cwd, signal).then(outcome => outcome.reply)
 }

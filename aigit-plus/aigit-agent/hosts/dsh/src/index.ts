@@ -9,12 +9,13 @@ import type {
   DshSessionHeader,
   DshUserMessage,
   HookCaller,
+  HookOutcome,
   HookReply,
   SessionState,
   WakeAddress,
   WakeServer,
 } from './types.js'
-import { isRecord, nonEmptyString } from './types.js'
+import { NOTHING, isRecord, nonEmptyString } from './types.js'
 import {
   basePayload,
   buildSubagentEndPayload,
@@ -26,7 +27,7 @@ import {
   subagentIdOf,
   summarizeToolResult,
 } from './payload.js'
-import { spawnHook } from './spawn.js'
+import { spawnHook, spawnHookDetailed } from './spawn.js'
 import { handleWakeRequest, startWakeServer } from './wake.js'
 
 export type {
@@ -37,16 +38,65 @@ export type {
   DshSessionHeader,
   DshUserMessage,
   HookCaller,
+  HookOutcome,
   HookReply,
   WakeAddress,
   WakeServer,
 }
-export { createAigitMessage, handleWakeRequest, spawnHook, startWakeServer, summarizeToolResult }
+export {
+  createAigitMessage,
+  handleWakeRequest,
+  spawnHook,
+  spawnHookDetailed,
+  startWakeServer,
+  summarizeToolResult,
+}
 
 export const name = 'aigit-agent'
 export const inject = ['tools', 'sessions', 'agents']
 
-export function wire(ctx: DshContext, callHook: HookCaller): void {
+const MAX_REPORTED_LOCAL_SUBAGENTS = 512
+
+/** Foreground tools that acquire `aigit hold` before running (matches `src/hosts/dsh/tools.rs`). */
+const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_code', 'apply_patch'])
+
+type OutcomeCaller = (
+  hook: string,
+  payload: Record<string, unknown>,
+  cwd: string | undefined,
+  signal?: AbortSignal,
+) => Promise<HookOutcome>
+
+interface BridgeRuntime {
+  ctx: DshContext
+  sendHook: OutcomeCaller
+  stateOf: (session: DshSession | undefined) => SessionState
+  attachSubagentTracking: (agent: DshAgent, state: SessionState) => void
+  markLocalSubagentEnded: (session: DshSession | undefined) => boolean
+  unmarkLocalSubagentEnded: (session: DshSession | undefined) => void
+}
+
+function shouldForwardBeforeTool(toolName: string, toolInput: Record<string, unknown>): boolean {
+  if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY) return true
+  if (toolInput.run_in_background === true) return true
+  if (toolName === 'subagent' || toolName.startsWith('subagent_')) return true
+  return FOREGROUND_HOLD_TOOLS.has(toolName)
+}
+
+function isAbnormalTurnEndReason(reason: unknown): boolean {
+  if (reason === undefined || reason === null) return false
+  if (typeof reason === 'string') return reason !== 'completed'
+  if (isRecord(reason) && typeof reason.kind === 'string') return reason.kind !== 'completed'
+  return false
+}
+
+function enqueueLifecycle(state: SessionState, task: () => Promise<void>): Promise<void> {
+  const next = state.lifecycleTail.then(task, task)
+  state.lifecycleTail = next.catch(() => {})
+  return next
+}
+
+function createRuntime(ctx: DshContext, callOutcome: OutcomeCaller): BridgeRuntime {
   const wake = startWakeServer(ctx)
   const states = new WeakMap<object, SessionState>()
   const reportedLocalSubagentEnd = new Set<string>()
@@ -56,36 +106,48 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
     payload: Record<string, unknown>,
     cwd: string | undefined,
     signal?: AbortSignal,
-  ): Promise<HookReply> {
+  ): Promise<HookOutcome> {
     const addr = await wake.getAddress()
     const enriched = addr ? { ...payload, aigit_wake: addr } : payload
-    return callHook(hook, enriched, cwd, signal)
+    return callOutcome(hook, enriched, cwd, signal)
+  }
+
+  function newState(): SessionState {
+    return {
+      continuedFallback: false,
+      disposed: false,
+      lifecycleTail: Promise.resolve(),
+      subagents: new Map(),
+      subagentListenersAttached: false,
+    }
   }
 
   function stateOf(session: DshSession | undefined): SessionState {
-    if (!session) {
-      return {
-        continuedFallback: false,
-        subagents: new Map(),
-        subagentListenersAttached: false,
-      }
-    }
+    if (!session) return newState()
     let state = states.get(session)
     if (!state) {
-      state = {
-        continuedFallback: false,
-        subagents: new Map(),
-        subagentListenersAttached: false,
-      }
+      state = newState()
       states.set(session, state)
     }
     return state
   }
 
-  function markLocalSubagentEnded(session: DshSession | undefined): void {
+  function markLocalSubagentEnded(session: DshSession | undefined): boolean {
+    if (session?.header?.origin !== 'subagent') return false
+    const id = subagentIdOf(session)
+    if (id === undefined) return false
+    if (reportedLocalSubagentEnd.size >= MAX_REPORTED_LOCAL_SUBAGENTS) {
+      const oldest = reportedLocalSubagentEnd.values().next().value
+      if (oldest !== undefined) reportedLocalSubagentEnd.delete(oldest)
+    }
+    reportedLocalSubagentEnd.add(id)
+    return true
+  }
+
+  function unmarkLocalSubagentEnded(session: DshSession | undefined): void {
     if (session?.header?.origin !== 'subagent') return
     const id = subagentIdOf(session)
-    if (id !== undefined) reportedLocalSubagentEnd.add(id)
+    if (id !== undefined) reportedLocalSubagentEnd.delete(id)
   }
 
   function attachSubagentTracking(agent: DshAgent, state: SessionState): void {
@@ -99,9 +161,7 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
     agent.ctx.on('subagent/end', async (info: unknown) => {
       if (!isRecord(info)) return
       const tracked = typeof info.runId === 'string' ? state.subagents.get(info.runId) : undefined
-      if (typeof info.runId === 'string') {
-        state.subagents.delete(info.runId)
-      }
+      if (typeof info.runId === 'string') state.subagents.delete(info.runId)
       const childId = nonEmptyString(info.id) ?? tracked?.id
       if (childId === undefined) return
       const isLocal = info.local === true || (info.local === undefined && tracked?.local === true)
@@ -110,6 +170,19 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
       await sendHook('turn-end', payload, spawnCwd)
     })
   }
+
+  return {
+    ctx,
+    sendHook,
+    stateOf,
+    attachSubagentTracking,
+    markLocalSubagentEnded,
+    unmarkLocalSubagentEnded,
+  }
+}
+
+function attachSessionLifecycle(rt: BridgeRuntime): void {
+  const { ctx, sendHook, stateOf, attachSubagentTracking, markLocalSubagentEnded, unmarkLocalSubagentEnded } = rt
 
   ctx.on('agent/created', async (payload: unknown) => {
     if (!isRecord(payload) || !isRecord(payload.agent)) return
@@ -120,12 +193,9 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
     const cwd = resolveCwd(ctx, session, state)
     const source = typeof payload.source === 'string' ? payload.source : 'startup'
     const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined
-    const reply = await sendHook(
+    const { reply } = await sendHook(
       'session-start',
-      {
-        ...basePayload('session-start', 'agent/created', session, cwd),
-        source,
-      },
+      { ...basePayload('session-start', 'agent/created', session, cwd), source },
       cwd,
       signal,
     )
@@ -145,16 +215,12 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
       state.cwd = data.cwd
       return
     }
-
     if (type === 'compaction/end') {
-      if (isRecord(data) && data.error !== undefined) return
+      if (state.disposed || (isRecord(data) && data.error !== undefined)) return
       const cwd = resolveCwd(ctx, session, state)
-      const reply = await sendHook(
+      const { reply } = await sendHook(
         'session-start',
-        {
-          ...basePayload('session-start', 'compaction/end', session, cwd),
-          source: 'compact',
-        },
+        { ...basePayload('session-start', 'compaction/end', session, cwd), source: 'compact' },
         cwd,
       )
       if (reply.action === 'context' && reply.text && typeof session.id === 'string') {
@@ -163,59 +229,62 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
       }
       return
     }
-
     if (type === 'turn/end') {
-      const turn = isRecord(data) && typeof data.turn === 'number' ? data.turn : undefined
-      const reason = isRecord(data) ? data.reason : undefined
-      const continued = turn === undefined ? state.continuedFallback : state.continuedTurn === turn
-      if (turn === undefined || state.continuedTurn === turn) {
-        state.continuedTurn = undefined
-      }
-      state.continuedFallback = false
+      await enqueueLifecycle(state, async () => {
+        if (state.disposed) return
+        const turn = isRecord(data) && typeof data.turn === 'number' ? data.turn : undefined
+        const reason = isRecord(data) ? data.reason : undefined
+        const continued = turn === undefined ? state.continuedFallback : state.continuedTurn === turn
+        if (turn === undefined || state.continuedTurn === turn) state.continuedTurn = undefined
+        state.continuedFallback = false
 
-      if (turn !== undefined && state.lastStoppingTurn === turn) {
+        const alreadyReported =
+          turn !== undefined &&
+          state.lastStoppingTurn === turn &&
+          !(state.lastStoppingReason === 'completed' && isAbnormalTurnEndReason(reason))
         state.lastStoppingTurn = undefined
-        return
-      }
-      state.lastStoppingTurn = undefined
+        state.lastStoppingReason = undefined
+        if (alreadyReported) return
 
-      const cwd = resolveCwd(ctx, session, state)
-      const agent = typeof session.id === 'string'
-        ? (ctx.get?.('agents')?.get?.(session.id) as DshAgent | undefined)
-        : undefined
-      const activeJobs = countActiveJobs(ctx, session.id)
-      const activeSubagents = countActiveSubagents(ctx, agent, state)
-      await sendHook(
-        'turn-end',
-        {
-          ...basePayload('turn-end', 'turn/end', session, cwd),
-          ...(turn !== undefined ? { turn } : {}),
-          ...(reason !== undefined ? { stop_reason: reason } : {}),
-          active_jobs: activeJobs,
-          active_subagents: activeSubagents,
-          continued,
-        },
-        cwd,
-      )
-      if (!(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)) {
-        markLocalSubagentEnded(session)
-      }
+        const cwd = resolveCwd(ctx, session, state)
+        const agent = typeof session.id === 'string'
+          ? (ctx.get?.('agents')?.get?.(session.id) as DshAgent | undefined)
+          : undefined
+        const activeJobs = countActiveJobs(ctx, session.id)
+        const activeSubagents = countActiveSubagents(ctx, agent, state)
+        const settlingLocal = !(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)
+        const marked = settlingLocal && markLocalSubagentEnded(session)
+        const { ok } = await sendHook(
+          'turn-end',
+          {
+            ...basePayload('turn-end', 'turn/end', session, cwd),
+            ...(turn !== undefined ? { turn } : {}),
+            ...(reason !== undefined ? { stop_reason: reason } : {}),
+            active_jobs: activeJobs,
+            active_subagents: activeSubagents,
+            continued,
+          },
+          cwd,
+        )
+        if (marked && !ok) unmarkLocalSubagentEnded(session)
+      })
     }
   })
 
   ctx.on('session/disposed', async (rawSession: unknown) => {
     if (!isRecord(rawSession)) return
     const session = rawSession as unknown as DshSession
-    const id = subagentIdOf(session)
-    if (id !== undefined) reportedLocalSubagentEnd.delete(id)
     const state = stateOf(session)
-    const cwd = resolveCwd(ctx, session, state)
-    await sendHook(
-      'session-end',
-      basePayload('session-end', 'session/disposed', session, cwd),
-      cwd,
-    )
+    await enqueueLifecycle(state, async () => {
+      state.disposed = true
+      const cwd = resolveCwd(ctx, session, state)
+      await sendHook('session-end', basePayload('session-end', 'session/disposed', session, cwd), cwd)
+    })
   })
+}
+
+function attachStepHooks(rt: BridgeRuntime): void {
+  const { ctx, sendHook, stateOf, attachSubagentTracking } = rt
 
   ctx.on('agent/pre-step', async (payload: unknown, next: () => Promise<any>) => {
     const decision = await next()
@@ -238,43 +307,33 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
     const hook = step === 1 ? 'turn-start' : 'before-model'
     const cwd = resolveCwd(ctx, session, state)
     const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined
-    const reply = await sendHook(
+    const { reply } = await sendHook(
       hook,
-      {
-        ...basePayload(hook, 'agent/pre-step', session, cwd),
-        ...(turn !== undefined ? { turn } : {}),
-        step,
-      },
+      { ...basePayload(hook, 'agent/pre-step', session, cwd), ...(turn !== undefined ? { turn } : {}), step },
       cwd,
       signal,
     )
     if (reply.action === 'context' && reply.text) {
-      return {
-        ...decision,
-        messages: [...decisionMessages, createAigitMessage(reply.text)],
-      }
+      return { ...decision, messages: [...decisionMessages, createAigitMessage(reply.text)] }
     }
     return decision
   })
+}
+
+function attachToolHooks(rt: BridgeRuntime): void {
+  const { ctx, sendHook, stateOf, attachSubagentTracking } = rt
 
   ctx.on('tools/pre-execute', async (exec: unknown, next: () => Promise<any>) => {
     if (!isRecord(exec) || typeof exec.name !== 'string') return next()
     const toolInput = isRecord(exec.arguments) ? exec.arguments : {}
-    const testOverride = Boolean(process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY)
-    const startsBackground =
-      toolInput.run_in_background === true ||
-      exec.name === 'subagent' ||
-      exec.name === 'subagent_fork' ||
-      exec.name === 'subagent_claude_code' ||
-      exec.name === 'subagent_codex'
-    if (!testOverride && !startsBackground) return next()
+    if (!shouldForwardBeforeTool(exec.name, toolInput)) return next()
     const agent = isRecord(exec.agent) ? (exec.agent as unknown as DshAgent) : undefined
     const session = agent?.session
     const state = stateOf(session)
     if (agent) attachSubagentTracking(agent, state)
     const cwd = resolveCwd(ctx, session, state)
     const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined
-    const reply = await sendHook(
+    const { reply } = await sendHook(
       'before-tool',
       {
         ...basePayload('before-tool', 'tools/pre-execute', session, cwd),
@@ -299,8 +358,9 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
     const state = stateOf(session)
     if (agent) attachSubagentTracking(agent, state)
     const cwd = resolveCwd(ctx, session, state)
-    const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined
-    const reply = await sendHook(
+    // Do not bind `exec.signal`: aborted tools may have partially edited disk
+    // and still need `after-tool` to publish and release foreground holds (S-14).
+    const { reply } = await sendHook(
       'after-tool',
       {
         ...basePayload('after-tool', 'tools/post-execute', session, cwd),
@@ -310,17 +370,17 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
         tool_result: summarizeToolResult(exec.name, result, downstream),
       },
       cwd,
-      signal,
     )
     if (reply.action === 'context' && reply.text && isRecord(downstream)) {
       const existing = Array.isArray(downstream.additionalContexts) ? downstream.additionalContexts : []
-      return {
-        ...downstream,
-        additionalContexts: [...existing, createAigitMessage(reply.text)],
-      }
+      return { ...downstream, additionalContexts: [...existing, createAigitMessage(reply.text)] }
     }
     return downstream
   })
+}
+
+function attachTurnStopping(rt: BridgeRuntime): void {
+  const { ctx, sendHook, stateOf, attachSubagentTracking, markLocalSubagentEnded, unmarkLocalSubagentEnded } = rt
 
   ctx.on('agent/turn-stopping', async (payload: unknown) => {
     if (!isRecord(payload) || !isRecord(payload.agent)) return
@@ -330,49 +390,81 @@ export function wire(ctx: DshContext, callHook: HookCaller): void {
     attachSubagentTracking(agent, state)
 
     const turn = typeof payload.turn === 'number' ? payload.turn : undefined
-    if (turn !== undefined) state.lastStoppingTurn = turn
-    const continued = turn !== undefined ? state.continuedTurn === turn : state.continuedFallback
     const signal = payload.signal instanceof AbortSignal ? payload.signal : undefined
-    const stopReason = signal?.aborted ? 'aborted' : inferOpenTurnStopReason(session, turn)
-    const cwd = resolveCwd(ctx, session, state)
+    const abortedAtStop = signal?.aborted === true
 
-    const activeJobs = countActiveJobs(ctx, session?.id)
-    const activeSubagents = countActiveSubagents(ctx, agent, state)
-    const reply = await sendHook(
-      'turn-end',
-      {
-        ...basePayload('turn-end', 'agent/turn-stopping', session, cwd),
-        ...(turn !== undefined ? { turn } : {}),
-        stop_reason: stopReason,
-        active_jobs: activeJobs,
-        active_subagents: activeSubagents,
-        continued,
-      },
-      cwd,
-      signal,
-    )
+    await enqueueLifecycle(state, async () => {
+      if (state.disposed) return
+      const continued = turn !== undefined ? state.continuedTurn === turn : state.continuedFallback
+      const stopReason = abortedAtStop || signal?.aborted ? 'aborted' : inferOpenTurnStopReason(session, turn)
+      const cwd = resolveCwd(ctx, session, state)
+      const activeJobs = countActiveJobs(ctx, session?.id)
+      const activeSubagents = countActiveSubagents(ctx, agent, state)
+      const settlingLocal = !(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)
+      const marked = settlingLocal && markLocalSubagentEnded(session)
 
-    if (reply.action === 'continue' && reply.reason) {
-      if (turn !== undefined) {
-        state.continuedTurn = turn
-        state.lastStoppingTurn = undefined
+      // Do not pass the turn's `AbortSignal` to `turn-end`: an aborted turn must
+      // still reach `aigit-agent` to publish and release holds (S-14).
+      const { reply, ok } = await sendHook(
+        'turn-end',
+        {
+          ...basePayload('turn-end', 'agent/turn-stopping', session, cwd),
+          ...(turn !== undefined ? { turn } : {}),
+          stop_reason: stopReason,
+          active_jobs: activeJobs,
+          active_subagents: activeSubagents,
+          continued,
+        },
+        cwd,
+      )
+
+      if (!ok) {
+        if (marked) unmarkLocalSubagentEnded(session)
+        return
+      }
+      if (reply.action === 'continue' && reply.reason) {
+        if (marked) unmarkLocalSubagentEnded(session)
+        if (turn !== undefined) {
+          state.continuedTurn = turn
+          state.lastStoppingTurn = undefined
+          state.lastStoppingReason = undefined
+        } else {
+          state.continuedFallback = true
+        }
+        agent.steer?.(createAigitMessage(reply.reason))
       } else {
-        state.continuedFallback = true
+        if (turn !== undefined) {
+          state.lastStoppingTurn = turn
+          state.lastStoppingReason = stopReason
+        } else {
+          state.continuedFallback = false
+        }
       }
-      agent.steer?.(createAigitMessage(reply.reason))
-    } else {
-      if (turn === undefined) {
-        state.continuedFallback = false
-      }
-      if (!(activeJobs && activeJobs > 0) && !(activeSubagents && activeSubagents > 0)) {
-        markLocalSubagentEnded(session)
-      }
+    })
+  })
+}
+
+function wireWithOutcome(ctx: DshContext, callOutcome: OutcomeCaller): void {
+  const rt = createRuntime(ctx, callOutcome)
+  attachSessionLifecycle(rt)
+  attachStepHooks(rt)
+  attachToolHooks(rt)
+  attachTurnStopping(rt)
+}
+
+export function wire(ctx: DshContext, callHook: HookCaller): void {
+  wireWithOutcome(ctx, async (hook, payload, cwd, signal) => {
+    try {
+      const reply = await callHook(hook, payload, cwd, signal)
+      return { reply, ok: true }
+    } catch {
+      return { reply: NOTHING, ok: false }
     }
   })
 }
 
 export function apply(ctx: DshContext, config: AigitDshConfig = {}): void {
-  wire(ctx, (hook, payload, cwd, signal) => spawnHook(config, hook, payload, cwd, signal))
+  wireWithOutcome(ctx, (hook, payload, cwd, signal) => spawnHookDetailed(config, hook, payload, cwd, signal))
 }
 
 export default { name, inject, apply }
