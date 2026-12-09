@@ -10,80 +10,95 @@
 aigit-readfs cow connect /path/to/w2 [--name <名字>]    # 建好即挂在 /path/to/w2，status/publish/跟主干立即可用
 aigit-readfs cow unmount /path/to/w2                    # 停下后台挂载并干净卸载
 aigit-readfs cow mount   /path/to/w2 &                  # 之后要重挂时只传工作目录路径即可
-aigit-readfs cow prune   [--expire 24h] [--dry-run]     # 清理不再使用且过宽限期的旧下层
+aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且过宽限期的旧下层
 ```
 
-- `connect`：照 `aigit connect` 校验名字（第一段不能是 `main`、`v`、`cand`、`abandoned`，分支 `aigit/<名字>`），从中心取当前主干提交。默认下层库在 `<数据目录>/cow/lowers`（git 配置 `aigit.cowStore` 可改），默认层目录在工作树自己的 git 目录 `<gitdir>/aigit-cow`。建下层（自动挑库里已有提交硬链接）、`git worktree add --no-checkout`、把 `.git` 挪进上层（支持跨文件系统）、配 `aigit.followCommand` / `aigit.cowLayer` / `aigit.cowStore` 并锁工作树、独立会话（`setsid`）起后台 `cow mount` 挂到 `<路径>`、经挂载点 `git reset` 建索引、调 `aigit sync` 认领（若期间主干前进则顺手把下层换到新主干保持上层干净）。中途任一步失败自动回滚挂载、工作树和分支。输出兼容 `aigit connect --json`（`ok`、`path`、`branch`、`base`），另带 `layer`、`lower`、`store`、`pid` 和各步耗时。
+- `connect`：照 `aigit connect` 校验名字（第一段不能是 `main`、`v`、`cand`、`abandoned`，分支 `aigit/<名字>`），从中心取当前主干提交。默认下层库在 `<数据目录>/cow/lowers`（git 配置 `aigit.cowStore` 可改），默认层目录在工作树自己的 git 目录 `<gitdir>/aigit-cow`。建下层并持共享锁直至挂载接手、`git worktree add --no-checkout`、把 `.git` 挪进上层（支持跨文件系统）、配 `aigit.followCommand` / `aigit.cowLayer` / `aigit.cowStore` 并锁工作树、独立会话（`setsid`）起后台 `cow mount` 挂到 `<路径>`、经挂载点 `git reset` 建索引、调 `aigit sync` 认领。中途任一步失败自动回滚挂载、工作树和分支。输出兼容 `aigit connect --json`（`ok`、`path`、`branch`、`base`），另带 `layer`、`lower`、`store`、`pid` 和各步耗时。
 - `unmount`：按 `--layer` 或工作目录路径找到层，经控制套接字发 `stop` 让守护进程干净卸载并等锁释放；若守护进程已被强杀则顺手清理断连挂载点。
-- `init`：底层分步入口，只建工作树和索引、不留后台挂载进程，支持 `--mountpoint <目录>` 指定挂载点，同样记下 `aigit.cowLayer`、`aigit.cowStore` 和 `<layer>/mountpoint`。
-- `lower`：在下层库里建一个提交的那一份，`<库>/<提交号>`。给了 `--from <提交>` 而库里有那一份时，两个提交之间没变的文件从那一份硬链接，只写变了的。已经有了就直接用（`reused`）。先建在库里带目录锁的临时目录，建完一次改名进去。输出 `{"ok":true,"lower":…,"commit":…,"reused":…,"linked":…,"written":…,"ms":…}`。
-- `swap`：把层的下层换成另一个。`--path` 是两个下层不一样的路径。挂着时经 `<layer>/control` 交给挂着的进程换（`"mounted":true`），没挂着时直接改层目录里记的下层，下次挂上用新的（`"mounted":false`）。输出里 `dropped` 是扔掉的多余副本，`unwhited` 是去掉的白名单。
-- `follow`：给 `aigit.followCommand` 用。标准输入是 aigit 给的 JSON。从现在挂的下层建 `new_main` 的那一份，算两份之间不一样的路径，**只在线换上去**（层未挂着时报 `unmounted`，绝不离线改写 `<layer>/lower` 以免和工作树 HEAD 脱节）。换完后下层数超过 `aigit.cowAutoPrune`（默认 32，0 关闭）且距上次自动清理满 5 分钟时，非阻塞顺带清理过期的旧下层。成了退出码 0、打一行 JSON（`swap` 的输出加 `built`、`paths`、`follow_ms`，顺带清了旧下层时再加 `pruned`）；没成按插件的出错格式打一行、退出码非 0。
-- `prune`：清理下层库里不再被引用的过期旧下层和强杀留下的孤儿 `.tmp-*` 目录。宽限期支持 `now`、`0`、秒数或 `s`/`m`/`h`/`d`/`w` 后缀，默认读 `aigit.cowPruneExpire`（默认 `24h`）；`--dry-run` 只看结果不删；`--layer` 可额外保护不经 git 工作树挂的层。输出 `{"ok":true,"store":…,"dry_run":…,"expire_secs":…,"pruned":[…],"pruned_tmp":[…],"kept":{"main":…,"referenced":…,"mounted":…,"recent":…},"ms":…}`。
+- `init`：底层分步入口，只建工作树和索引、不留后台挂载进程，持目标下层共享锁直至挂载完成，支持 `--mountpoint <目录>`，同样记下 `aigit.cowLayer`、`aigit.cowStore` 和 `<layer>/mountpoint`。
+- `lower`：在下层库里建一个提交的那一份，`<库>/<提交号>`。给了 `--from <提交>` 而库里有那一份时，持 `from` 共享锁把没变的文件硬链接过来，只流式写变了的；若文件系统不支持硬链接（`EXDEV`/`EOPNOTSUPP` 等）则退化为全量复制并在 stderr 告警、JSON 带 `link_warning`。已经有了就直接复用（`reused`）。输出 `{"ok":true,"lower":…,"commit":…,"reused":…,"linked":…,"written":…,"ms":…}`。
+- `swap`：把层的下层换成另一个。`--path` 是两个下层不一样的路径；显式 `--old` 会校验存在并持共享锁。挂着时经 `<layer>/control` 交给挂着的进程换（`"mounted":true`，非 UTF-8 路径附十六进制字节编码无损传递），没挂着时直接改层目录里记的下层（`"mounted":false`）。输出里 `dropped` 是扔掉的多余副本，`unwhited` 是去掉的白名单。
+- `follow`：给 `aigit.followCommand` 用。标准输入是 aigit 给的 JSON。建 `new_main`（及必要的 `old_main`）下层并全程持共享锁直至在线换下层完成（复用 `build` 的 `diff-tree` 不重复算；层未挂着时报 `unmounted`，绝不离线改写 `<layer>/lower`）。换完后若**已过宽限期的下层数**超过 `aigit.cowAutoPrune`（默认 32，0 关闭）且过冷却期，照 `git gc --auto` 脱离到后台跑 `cow prune --auto`（输出带 `"prune_started":true`），不阻塞返回内核 `settle`。成了退出码 0、打一行 JSON（`swap` 的输出加 `built`、`paths`、`follow_ms`）；没成按插件的出错格式打一行、退出码非 0。
+- `prune`：清理下层库里不再被引用、已过宽限期、且没有活进程锁着的旧下层以及孤儿 `.tmp-*`/`.trash-*`。宽限期支持 `never`、`now`、`0`、秒数或 `s`/`m`/`h`/`d`/`w`，默认读 `aigit.cowPruneExpire`（默认 `7d`，与内核 7 天保留期对齐）；`--dry-run` 只看结果不写盘不删；`--layer` 额外保护不经 git 工作树挂的层（不存在报错）；`--auto` 供后台顺带清理用；默认必须在仓库内或传 `--repo`，仓外仅传 `--store` 直接报错拒绝，只有对独立下层库显式传 `--no-repo` 才跳过仓库引用收集。输出 `{"ok":true,"store":…,"dry_run":…,"expire_secs":…,"pruned":[…],"pruned_tmp":[…],"kept":{"main":…,"referenced":…,"mounted":…,"recent":…},"ms":…}`（`never` 时 `expire_secs` 为 `null`）。
 
-库：`aigit_readfs::swap`、`swap_online`、`stop_mount`、`wait_unmounted`、`read_lower`、`read_mountpoint`、`cow_mountpoint`、`clean_mountpoint`、`lower::build`、`lower::prune`、`lower::auto_prune_if_needed`。
+库：`aigit_readfs::swap`、`swap_online`、`stop_mount`、`wait_unmounted`、`read_lower`、`read_mountpoint`、`cow_mountpoint`、`clean_mountpoint`、`lower::build`、`lower::prune`、`lower::auto_prune_if_needed`、`lower::parse_expire`。
 
 ## 怎么做的
 
-**换下层。** 层上有一个下层的路径，挂着的进程拿着层的写锁把它换掉，开销随两个下层不一样的路径数增长，不随仓库大小。换之前先把这些路径查一遍，有一条不行就整个不换（错误码 `conflict`，列出全部）：
+### 1. 下层的锁协议（一套）
 
-- 上层有这个路径的副本：和旧下层或新下层的一样（打开来写却没改的，`aigit sync` 照主干写进来的），扔掉；不一样，就是这个目录自己改了主干也改的文件，不换。
-- 白名单正好记着它：新下层没有它，留着；旧下层没有、新下层有了，去掉这条白名单；两边都有，就是这个目录自己删了它，不换。
-- 它上面的某个目录被删过、重建过（白名单），或者在上层成了文件：新下层的这个路径会被盖住，不换。
+所有下层锁经 `aigit-plugin-kit::fsutil::FileLock` 实现（拒绝符号链接、`Drop` 时显式 `unlock()`），锁文件集中在 `<库>/.locks/`；建锁或拿锁无权限时一律报错，绝不静默无锁放行。非提交号普通目录不在 `.locks/` 建锁，不留孤儿锁。
 
-比对用的“旧下层”是 aigit 说的旧主干那一份（不是现在挂的那份时，`follow` 先建它），所以 `sync` 写进来的副本也认得出。
+- **建下层**：先持 `.locks/.tmp-<提交>-<pid>-<序号>.lock` 排他锁（`lock_exclusive_checked`）再建临时目录，一直持到 `rename(&tmp, &target)` 之后才删锁放锁；硬链接读 `from` 期间持 `.locks/<from>.lock` 共享锁；发布前先持目标 `.locks/<提交>.lock` 共享锁（`build_held`）并交由 `connect`/`init`/`follow` 一路护到挂载或 `swap` 接手，消除构建到挂载的无锁空窗。
+- **用下层**：挂载、换下层的新旧两个下层、硬链接读 `from`，均持 `.locks/<提交>.lock` 共享锁（`lock_shared_checked`，拿锁后核对 `dev`/`ino` 防删锁分裂）。
+- **挂载期间保活**：挂载、换入、换走和卸载都刷新锁文件修改时间，挂载期间控制线程每 30 分钟刷新一次 `last_used`，避免长跑挂载被强杀后宽限期失效。
+- **清理**：先拿 `.prune.lock` 串行化；对单个下层非阻塞抢 `.locks/<提交>.lock` 排他锁（记录是否本次新建锁，历史无锁旧下层不因建锁被续命），**拿到排他锁之后重新核对引用和宽限期**；确认可删后先持 `.locks/.trash-<提交>-<pid>-<序号>.lock` 排他锁再改名、删提交锁、放提交锁，全程持垃圾锁 `remove_dir_all` 后再删垃圾锁。孤儿 `.tmp-*`/`.trash-*` 同样持排他锁并复检存在后再删，绝不先放锁再删。
 
-**不卸载，也不靠 `$TMPDIR`。** `cow mount` 挂上时把挂载点路径原子写进 `<layer>/mountpoint`，把控制套接字（优先放 0700 权限的 `<layer>/run/ctl`，路径超 100 字节再回退到临时目录）路径原子写进 `<layer>/control`。换下层（`swap` / `follow`）和停下（`unmount`）都读 `<layer>/control`（一问一答各一行 JSON），调用方 `$TMPDIR` 不同照样找得到；强杀后探断连用 `statfs`（`ENOTCONN`）而不用 `lstat`（避免命中 60 秒属性缓存误判为活挂载）。换完、放开锁以后，让内核丢掉这些路径的名字和属性、页缓存，和它们上级目录的属性。上级目录还在的不丢它的名字：丢一个目录的名字，内核会把它下面的名字全丢掉，下一次扫整个目录就冷了（量的时候 100 个文件分在 40 个目录里，跟一次从 0.3 秒变成 2.7 秒，就是这个）。打开着的文件、当前目录不受影响：读的还是旧下层的那个文件。
+### 2. 清理（一条路）
 
-**旧下层清理与活挂载保护。** 参照 `git gc` / `git worktree prune`：先按引用保留当前主干（`refs/aigit/main`）、仓库所有工作树（扫描 `<common_dir>/worktrees/*/` 的 `aigit-cow` 与 `config.worktree`，不管挂着还是卸着）以及 `--layer` 记着的下层；未被引用的再按宽限期判断（取下层目录和锁文件里较新的修改时间，卸载和换下层释放锁时会刷新锁文件时间）。最关键一层由内核锁兜底：每个下层对应 `<库>/.locks/<提交>.lock`，挂载、换下层、硬链接构建期间持共享锁（`flock(LOCK_SH)`，拿锁后核对 `dev`/`ino` 防止删旧锁文件造成的锁分裂）；`cow prune` 删除前先非阻塞抢排他锁（`LOCK_EX | LOCK_NB`），抢不到就跳过（算 `kept.mounted`），抢到后先原位改名成 `.trash-*` 并删锁文件再放锁删目录。只要还有活进程在用，哪怕传 `--expire 0`、未登记任何工作树、并发清理，都不可能删掉正在使用的下层；进程强杀后内核自动放锁，不会卡住清理。构建中的 `.tmp-*` 目录本身也持目录排他锁，不会被并发清理误删。
+手动 `cow prune` 与 `cow follow` 后台 `cow prune --auto` 走同一个执行函数、同一把 `.prune.lock`（手动阻塞、自动非阻塞）、同一个 `.last-prune` 冷却与退避文件、同一套配置读取（非法统一报 `config`）。
 
-**中途断了。** 顺序是先记下新下层（层目录里的 `lower` 文件，写完落盘再改名），再扔副本和白名单，最后在内存里换。挂着的进程死了就是卸了；再挂上用的是新下层，`follow` 再来一次（同一份输入）照旧下层比对，能接着做完。
+- **引用根集采不全就报错中止**：主干（`refs/aigit/main`）、主工作树及 `<common_dir>/worktrees/*/`（默认 `aigit-cow`、`aigit.cowLayer` 和旧版 `aigit.followCommand`）、显式 `--layer`，优先零子进程直接读松散引用与 `config.worktree`（遇 `[include]`/`[includeIf]` 或打包引用回退 `git`）。除 `NotFound` 和 `git config` 返回 1 外，任一错都中止清理，绝不降级误删。
+- **触发与删除同一口径**：自动清理先查 `.last-prune` 冷却（不启动 `git`），再按同一宽限期口径（默认 `7d`，支持 `never`）只统计**已过宽限期的下层与孤儿数**，超过 `aigit.cowAutoPrune`（默认 32）才 `spawn_detached` 到后台跑 `cow prune --auto`。高频主干下份数超 32 但未过期、或实际删了 0 份时，冷却从 5 分钟起指数退避至 6 小时，不再反复空扫。
 
-**建下层。** `git ls-tree` 列出提交里的文件，没变的硬链接（没变的文件修改时间不变，构建工具不会白白重编），变了的用一个 `git cat-file --batch` 取出来写。可执行位照 git 的 `100755`，符号链接照 `120000`，子模块是空目录。
+### 3. 换下层（一个事务）
+
+- **统一规划规则（拿不准就留着报冲突）**：区分 `must_update`（本次 `old_main..new_main` 真正要更新的路径）与 `rebase_only`（`current..old_main` 历史已由 `aigit sync` 并入上层的路径）：
+  - `must_update` 上层存在非目录副本：有活跃上层写句柄时拒换（不 `unlink` 正写打开的文件）；否则比对类型、权限位（保住用户的 `chmod`）与 64 KiB 流式内容（写锁外预比对、写锁内按 stat 指纹复用）——与旧或新下层一致则扔掉并一并清理同路径残留白名单（解决 `aigit sync` 底层 `unlink+create` 卡死），不一致则报冲突。
+  - `must_update` 上层不存在且命中精准白名单：新下层已无（僵尸白名单）或旧无新有则清白名单；两边都有报冲突。
+  - 祖先阻塞检查：祖先在上层是非目录文件（且不在本次 `dropped`）或有效目录白名单时拒换；旧下层已无对应项的僵尸目录白名单顺手清理。
+  - `rebase_only`：只扔掉与新下层一致且无活跃写的冗余副本和僵尸白名单，不因用户续改报冲突；若上层未盖住且现下层与新下层不同，报冲突不静默替换。
+  - 扔掉上层副本后自底向上清理变空、非 opaque 且目录权限未改的上层父目录（允许主干后续将目录换成同名文件）。
+  - 换前 `check-ignore` 拦截：新主干新增了命中 `.gitignore` 的 `git add -f` 文件（当前内核 `settle` 会拒收致 HEAD/下层脱节）或上层已有被忽略文件挡在主干新增位置上时，换前直接拒换，交由 `aigit sync` 处理。
+- **两阶段落盘与崩溃自愈**：无副本/白名单删减时直接原子写 `lower`（落盘文件与父目录）；有删减时先准备 `lower`/`whiteouts` 临时文件并将待删副本暂存到 `work/stage-*`（记 `work/restore`，任一步遇 `EACCES` 等错立即原位回滚，活进程内存与磁盘 `lower` 绝不分叉），再原子写 `<layer>/swap.pending` 作为唯一提交点；提交点后幂等生效、清变空父目录并删 `swap.pending`。重挂时 `recover_on_load` 见 `swap.pending` 自动前滚完剩余清理，否则按 `work/restore` 回滚；重跑 `cow follow` 亦并入 `old_main..new_main` 兜底。
+- **FUSE 解绑与失效**：在 `cow.op` 写锁内切内存下层并同步解绑变动路径（及消失/变类型目录子树）的 `Nodes` 旧 inode，旧打开文件/目录句柄留在旧 inode 上并读自身句柄元数据，新 `lookup` 获得全新 inode（隔离正反向页缓存、`fstat` 与文件↔目录切换 `EIO`）。放开锁后对去重祖先（含根 `ROOT` 属性）发 `inval_entry` / `inval_inode`，未变祖先目录不丢名字缓存。
+- **换完到内核 `settle` 之间的窗口**：后台脱离清理将同步阻塞从 ~826 毫秒压至 ~31 毫秒；若极窄窗口内仍有外部进程改写 `paths` 内文件，内核 `settle` 会判未并上并记 `catch_up_error`（根治需扩展内核 `followCommand` 契约，见“没做的”）。
+
+**建下层。** `git ls-tree` 列出提交里的文件，没变的持 `from` 共享锁硬链接（未变文件修改时间不变，构建工具不白重编），变了的用流式 `git cat-file --batch` 按头部长度分块写出（避免大仓冷建峰值内存翻倍）。可执行位照 `100755`，符号链接照 `120000`，子模块是空目录。
 
 ## 设计上的取舍
 
-- **判断在内核，写在外面。** 什么时候并、能不能并只在内核一处（`../../core/workdir.md` 的“工作目录跟着主干”）：没人在用（包括 `aigit hold`）、主干改到的文件这个目录没改过、没冲突。程序只管写；`swap` 的那几条检查是内核看不见的东西（多余的副本、上级目录的白名单）的保险，不是第二套判断。也想过反过来，外面先换、再告诉内核“文件已经是新主干的样子了”：判断就要每个程序各做一遍，容易做错。
-- **做没做完看文件，不看程序说的。** 程序结束（成功、说没成、出错、超时被杀）以后，aigit 只重读主干改到的那些路径，看它们是不是新主干的样子。中途被杀靠叫之前记下的 `following`：下一条命令对着主干把整个目录看一遍，接着做完或扔掉记录。写了一半的，在 aigit 看来是这个目录自己改得和主干一样的修改，不挡路，下次只叫它写剩下的。恢复只有这一条路。
-- **超时。** `aigit.followTimeout`，默认 120 秒，连同起的进程一起杀。处理队列的程序一个目录一个目录地走，慢的程序拖着后面的目录；换下层本身是几毫秒，慢的是第一次建下层。
-- **只有自动跟主干叫它。** 在目录里 `sync`、`merge`、`abandon` 还是 aigit 自己写文件（要合并、写冲突标记），写的文件被复制到上层；下次换下层时和主干一样的副本被扔掉，上层又只剩自己的改动。
-- **和 aigit-agent 的时机。** “没人在用”只看 aigit 的命令、在等落地的 `land`、`aigit-wait.lock`（aigit-agent 只在后台命令跑着时拿）和 `aigit hold`。agent 前台的一次工具调用（比如前台跑的 `cargo test`）没人占着，跑到一半主干可能换进来；换下层只是比写文件快得多，不是不会撞上。要护住就在跑之前 `aigit hold --key <名字> --for <秒>`。这次没改 aigit-agent。
-- **建目录在插件侧做成一条命令。** `git worktree add` 只有检出后的 `post-checkout` 钩子，没有替换检出本身的扩展点；在插件里提供 `aigit-readfs cow connect`（即 `aigit readfs cow connect`）已能一条命令零配置建好可用的写时复制目录，不必改内核。如果以后希望普通 `aigit connect` 也按仓库配置透明建写时复制目录，再在内核开外部建目录接口。
-- **缓存放久一点。** 写时复制时名字和属性在内核里留 60 秒（照穿 1 秒）：aigit 跟一次主干要把目录扫两遍（判断前记快照，看完再重读改到的路径），留 1 秒时每次都是冷的。
+- **判断在内核，写在外面。** 什么时候并、能不能并只在内核一处（`../../core/workdir.md`）；`swap` 的检查是内核看不见的东西（多余副本、活跃写句柄、权限、白名单）的保险，不是第二套判断。
+- **做没做完看文件，不看程序说的。** 程序结束后 aigit 只重读主干改到的路径；中途被杀靠 `following` 核对恢复，只有这一条路。
+- **只有自动跟主干叫它。** `sync`、`merge`、`abandon` 仍由 aigit 写文件，副本落在上层；下次跟主干时自动扔掉与新下层一致的冗余副本和残留白名单，上层恢复只留自己的改动。
+- **超时与持锁时机。** `aigit.followTimeout` 默认 120 秒；前台工具调用（如 `cargo test`）如需防并发跟主干，用 `aigit hold --key <名字> --for <秒>`。
+- **缓存放久一点。** 写时复制名字和属性缓存 60 秒（照穿 1 秒），换下层时精准解绑与失效。
 
 ## 量到的
 
-2026-12-08 实测，WSL2，32 核。原始数据和脚本在工作目录外面，没进仓库。
+2026-12-08 晚 release 构建实测（WSL2 32 核 / ext4，2 KB 文件分 40 目录，系统负载 8.9–9.7；单次 `fsync` 中位 13.2 ms，文件+目录双 `fsync` 18.6 ms，5 次 `fsync` 50.3 ms；原始数据和脚本在工作目录外）。
 
-**跟主干**（负载 7–20，2000 个文件分 40 个目录，每文件 2 KB；量 `aigit queue run` 减去只有 `w1` 的一套，每格三次）：
+**清理与工作树扫描（`cow prune` & `cow follow` 顺带清理）：**
 
-| 主干改的文件数 | 普通目录 | 写时复制的目录 | 其中 `cow follow` 自己 |
-|---|---|---|---|
-| 1 | 0.03–0.13 秒 | 0.21–0.28 秒 | 50–64 毫秒 |
-| 10 | 0.03–0.06 秒 | 0.27–0.34 秒 | 58–72 毫秒 |
-| 100 | 0.04–0.05 秒 | 0.21–0.26 秒 | 95–119 毫秒 |
-| 1000 | 0.12–0.20 秒 | 0.63–1.08 秒 | 167–233 毫秒 |
+| 场景 | 改前 | 改后 | 变化 |
+|---|---:|---:|---|
+| 10×200 dry-run，W=0 / 1 / 10 / 30 工作树 | 10.4 / 10.7 / 35.9 / 92.7 ms | **3.4 / 3.7 / 4.4 / 5.6 ms** | W=30 快 **16.4×**（零子进程扫描） |
+| 50×3000 dry-run / 宽限期保留 | 11.9 / 6.0 ms | **4.8 / 5.0 ms** | 不进子目录，稳在 4–8 ms |
+| 50×3000 `--expire 0` 实删 49 份 | 528–699 ms | **694–706 ms** | ext4 删 14.7 万项占主导，锁内复检开销可忽略 |
+| 51×3000 触发 `cow follow` 自动清理 | 826.5 ms（同步阻塞） | **30.8 ms**（wall 32.0 ms，后台 ~905 ms 删完） | 前台快 **26.9×**，`settle` 不被阻塞 |
 
-- 换下层本身 6–22 毫秒，和改了多少文件关系不大；慢的零点几秒主要是 FUSE 扫描与硬链接，省下的是上层始终只留自己改动与下层共享空间。
-- 改之前量的：上级目录名字也丢时 100 文件 2.7–2.9 秒；缓存 1 秒且全扫时 1000 文件 1.4–4.2 秒。
+**纯 `cow swap` 与 `cow follow`（每格 3 次中位数）：**
 
-**建目录（`cow connect` 对比 `aigit connect`）**（release 构建，负载 12–13，合成仓每文件 2 KB 分 40 目录，各 5 次）：
+| M | 变更 C | 上层 | 纯 swap 锁内 | 纯 swap+inval (inval 数) | 纯 swap wall | `follow` 命中 (内/wall) | `follow` 冷增量 (内/wall) |
+|---:|---:|---|---:|---:|---:|---:|---:|
+| 500 | 1 | clean / dirty | 25.1 / 44.8 ms | 25.1 / 44.9 ms (3) | 26.8 / 47.8 ms | 35.0/36.5 / 66.0/67.4 ms | 48.4/50.1 / 99.7/101.2 ms |
+| 500 | 500 | clean / dirty | 20.3 / 58.2 ms | 24.6 / 64.7 ms (740) | 27.3 / 67.1 ms | 36.2/37.5 / 67.5/68.8 ms | 70.8/72.4 / 112.1/114.1 ms |
+| 3000 | 1 | clean / dirty | 23.0 / 52.1 ms | 23.0 / 52.1 ms (3) | 24.6 / 53.7 ms | 30.9/32.2 / 56.4/57.7 ms | 68.7/70.0 / 100.1/101.3 ms |
+| 3000 | 1000 | clean / dirty | 32.6 / 53.4 ms | **37.6 / 58.0 ms (1240)** | 45.3 / 61.3 ms | 47.4/48.9 / 86.3/87.9 ms | **136.3/137.9** / 152.2/154.1 ms |
+
+- 祖先去重后，`C=1000` 的内核失效通知从 2040 次降到 1240 次，失效耗时从 **39.1 ms 降至 5.0 ms**（约 **8×**）；冷增量 `follow` 复用 `diff-tree` 后从 176.2 ms 降至 **137.9 ms**。
+- 干净 `swap_ms`（15–33 ms，改前 6.7–15.4 ms）与脏 `swap_ms`（45–70 ms）增加的部分来自补齐父目录 `sync_all`（M20）与两阶段崩溃事务 `swap.pending`（S9）在 WSL2 虚拟盘上的 `fsync` 成本（单次 ~13 ms）。
+
+**建目录（`cow connect` 对比 `aigit connect`，早前 release 实测，负载 12–13，各 5 次）：**
 
 | 仓库规模 | `aigit connect` | `cow connect` 首次（含建下层） | `cow connect` 复用下层 | 其中建索引 / 挂上 / `sync` |
 |---|---|---|---|---|
-| 450 文件 | 67–100 毫秒 | 377 毫秒（建下层 47 毫秒） | 333–372 毫秒 | 144–179 / 40–72 / 55–76 毫秒 |
-| 2000 文件 | 137–161 毫秒 | 996 毫秒（建下层 164 毫秒） | 683–899 毫秒 | 479–702 / 40–71 / 63–87 毫秒 |
-
-- `cow connect` 的大头是首次经冷 FUSE 跑 `git reset` 建索引（60 秒缓存随后被 `aigit sync` 复用，所以认领只花 55–87 毫秒）。省的仍是磁盘检出空间，建目录耗时在 1 秒内。
-
-**清理 50 份下层（`cow prune`）**（release 构建，负载 11–12，50 份中 1 份为主干、49 份为过期旧下层，每格 3 次）：
-
-| 每份文件数 | `--dry-run`（50 份） | 全部在宽限期内（保留 50 份） | 实删 49 份（`--expire 0`） |
-|---|---|---|---|
-| 450 文件 | 22–33 毫秒（进程内 4–8 毫秒） | 18–27 毫秒（进程内 4–12 毫秒） | 128–156 毫秒（进程内 108–142 毫秒） |
-| 2000 文件 | 25–31 毫秒（进程内 8–9 毫秒） | 24–47 毫秒（进程内 7–14 毫秒） | 432–516 毫秒（进程内 408–498 毫秒） |
+| 450 文件 | 67–100 ms | 377 ms（建下层 47 ms） | 333–372 ms | 144–179 / 40–72 / 55–76 ms |
+| 2000 文件 | 137–161 ms | 996 ms（建下层 164 ms） | 683–899 ms | 479–702 / 40–71 / 63–87 ms |
 
 ## 没做的
 
 - 没挂着的时候挂载点是空的，`.git` 文件在上层里：git 和 aigit 都不认它是工作树，自动跟主干也跳过它，挂上以后再跟。
-- 普通 `aigit connect <路径>` 仍建普通目录；需要写时复制目录用 `aigit-readfs cow connect <路径>`（或 `aigit readfs cow connect <路径>`）。
+- 普通 `aigit connect <路径>` 仍建普通目录；写时复制目录用 `aigit-readfs cow connect <路径>`。
+- **留待内核协作**：① `settle` 对主干中 `git add -f` 被忽略文件的直接入索引支持（目前插件侧换前拦截转交 `aigit sync`）；② 扩展 `followCommand` 契约以彻底消除换完到 `settle` 之间外部并发写 `paths` 的脱节窗口；③ `follow_by` 路径补齐内核级 `ignored_in_the_way` 检查。
+- **多仓共用同一 `aigit.cowStore`**：当前引用根集按单仓扫描，不要让多个仓库共用同一个下层库。

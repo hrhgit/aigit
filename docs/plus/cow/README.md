@@ -15,11 +15,11 @@ aigit-readfs cow status  [--layer <层目录>]
 aigit-readfs cow lower   --store <下层库> --commit <提交> [--from <提交>] [--repo <仓库>]
 aigit-readfs cow swap    --layer <层目录> --lower <新下层> [--old <旧下层>] [--path <路径>]…
 aigit-readfs cow follow  --layer <层目录> --store <下层库>
-aigit-readfs cow prune   [--store <下层库>] [--repo <仓库>] [--expire <时长>] [--layer <层目录>…] [--dry-run]
+aigit-readfs cow prune   [--store <下层库>] [--repo <仓库>] [--expire <时长>] [--layer <层目录>…] [--dry-run] [--auto] [--no-repo]
 aigit-readfs cow init    --layer <层目录> --store <下层库> --branch <分支> [--mountpoint <挂载点>] [--commit <提交>] [--repo <仓库>]
 ```
 
-`connect`、`unmount`、`lower`、`swap`、`follow`、`prune`、`init` 是工作树和跟主干用的，见 `follow.md`。层目录记着现在用哪个下层（`lower` 文件）、挂在哪里（`mountpoint` 文件）以及控制套接字路径（`control` 文件），挂上和换下层时原子写入；`run`、`mount` 不给 `--lower` 或 `--mountpoint` 时就用记着的，不受调用方 `$TMPDIR` 变化影响。
+`connect`、`unmount`、`lower`、`swap`、`follow`、`prune`、`init` 是工作树和跟主干用的，见 `follow.md`。层目录记着现在用哪个下层（`lower` 文件，挂载成功后才写入，失败不覆盖旧记录）、挂在哪里（`mountpoint` 文件）以及控制套接字路径（`control` 文件），均经 `aigit-plugin-kit::fsutil::write_private_atomic` 原子写入并落盘文件与父目录；`run`、`mount` 不给 `--lower` 或 `--mountpoint` 时就用记着的，不受调用方 `$TMPDIR` 变化影响。
 
 - `run`：挂上，在挂载点里跑命令，卸载，输出和 `aigit-readfs run` 同结构的 JSON，但用 `lower` 和 `layer` 代替 `source`。命令的环境里给 `AIGIT_READFS_MOUNT`、`AIGIT_READFS_LOWER` 和 `AIGIT_READFS_LAYER`（不设 `AIGIT_READFS_SOURCE`）。退出码照 `run`。
 - `mount`：挂上以后不退出，先打一行 `{"ok":true,"pid":…,"mountpoint":…,"lower":…,"layer":…,"mount_ms":…}`；标准输出管道提前关掉时先干净卸载再以 141 退出；收到 `SIGINT`、`SIGTERM`、`SIGHUP` 或经控制套接字收到 `stop`（`cow unmount`）才卸载，再打一行带记录的 JSON（`unmounted`、`signal`、`lazy_unmount` 和 `read`、`written` 等五组）。给要在里面干一阵活的 agent 用；对 `cow connect` 建的工作目录，卸载后只传 `<路径>` 即可重挂。
@@ -31,14 +31,14 @@ aigit-readfs cow init    --layer <层目录> --store <下层库> --branch <分�
 
 ## 怎么做的
 
-层目录里有 `tree/`（上层的文件）、`whiteouts`（白名单）、`work/`（复制用的临时文件）、`lower`（现在用哪个下层）、`mountpoint`（挂在哪里）、`control`（当前控制套接字路径）、`run/ctl`（0700 目录里的控制套接字，路径超长时回退到临时目录）和 `lock`（挂着的进程一直锁着）。路径落到哪一层只在 `layers.rs` 一处决定，照穿（`run`）是只有一层的特例，编号表、记录、挂载和清残留都没变。规则：
+层目录里有 `tree/`（上层的文件）、`whiteouts`（白名单）、`work/`（复制与换下层暂存）、`lower`（现在用哪个下层）、`swap.pending`（换下层提交点，完成后删除）、`mountpoint`（挂在哪里）、`control`（当前控制套接字路径）、`run/ctl`（0700 目录里的控制套接字，路径超长时回退到临时目录）和 `lock`（挂着的进程一直锁着）。路径落到哪一层在 `layers/` 决定，照穿（`run`）是只有一层的特例，编号表、记录、挂载和清残留都没变。规则：
 
-- **读**：先找上层，再找下层；下层被白名单盖住的看不见（上层祖先已是普通文件时直接报 `ENOTDIR`，绝不穿透下层目录）。目录的内容是上层的加上下层里上层没有、没被盖住的。
-- **写与校验**：打开来写、截断、改权限属主时间、建硬链接之前，先把文件复制到上层（上面的目录一起建好），再在上层改。`create(O_EXCL)`、`rename`/`exchange`、`link` 都在复制前校验存在性、类型和目录非空等前置条件，失败调用不会在 `tree/` 留下未改动副本。写模式打开（或新建）的上层文件被 `unlink` 后，仍经已打开句柄支持 `ftruncate`、`fchmod`、`futimens`、`fchown`。复制先写到 `work/`，写完再改名进去，中途断了不会留下半个文件，并保留权限和修改时间。
+- **读**：先找上层，再找下层；下层被白名单盖住的看不见（上层祖先已是普通文件时直接报 `ENOTDIR`，绝不穿透下层目录）。目录的内容是上层的加上下层里上层没有、没被盖住的（上层超过 16 项时用哈希表判重）。
+- **写与校验**：打开来写、截断、改权限属主时间、建硬链接之前，先把文件复制到上层（上面的目录一起建好），再在上层改；`O_TRUNC` 或 `truncate(0)` 打开仅在下层的普通文件直接建 0 字节上层文件并继承权限与时间，不整文件拷贝。复制只读下层目录（如 `0555`）后往里放子项时临时放开 `u+wx` 并在完成后恢复，失败由守卫清理 `work/copy-*`。`create(O_EXCL)`、`rename`/`exchange`、`link` 都在复制前校验存在性、类型和目录非空等前置条件，失败调用不会在 `tree/` 留下未改动副本。写模式打开（或新建）的上层文件被 `unlink` 后，仍经已打开句柄支持 `ftruncate`、`fchmod`、`futimens`、`fchown`。首次对新建或刚上浮的上层文件调 `fsync` 时同步上层父目录链，并支持 `fsyncdir` 透传。复制先写到 `work/`，写完再改名进去，中途断了不会留下半个文件，并保留权限和修改时间。
 - **删**：校验类型与空目录后，若下层存在则先将路径写入白名单并 `sync_data` 落盘，再删上层。一个路径记进白名单，下层在它和它下面的就都看不见了；上层在同一个路径上新建的照样看得见。
 - **改名**：先校验全部前置条件再把要搬的整个复制到上层（删掉的不复制），目标仅在下层是目录时才记 opaque 白名单（普通文件覆写由上层直接盖住，省去多余白名单与落盘）。所需白名单先落盘再在上层改名，中途断电或失败既不会让源从下层复活，也不会把旧下层目录内容混进目标。对调（`RENAME_EXCHANGE`）先验两边存在再两头都复制上来。
-- **白名单与并发**：白名单一行一个路径，只往后追加，每次新增先写盘并 `sync_data` 再更新内存集合（写失败不改内存），读取时丢弃没有换行的残缺尾行，挂上时整理重写并落盘。层操作由 `RwLock` 隔离读（`locate`/`list`）与结构变更（复制/新建/删/改名/建链），多线程 FUSE 并发读不会穿透复活下层文件，同一文件的并发复制也自动串行。
-- 层目录的锁、挂载点的锁在丢掉时先显式 `unlock()`（直接解开打开文件描述上的 `flock`，不被同进程正在 `fork` 尚未 `execve` 的子进程拖住），并保留最多 2 秒的重试以兜底强杀或并发卸载间隙。
+- **白名单与并发**：白名单一行一个路径，只往后追加，每次新增先写盘并 `sync_data` 再更新内存集合（写失败不改内存），读取时丢弃没有换行的残缺尾行，挂上时整理重写并落盘。层操作由 `RwLock`（`cow.op`）隔离读（`locate`/`list`/`open`/`readlink`）与结构变更（`copy_up`/`create`/`mkdir`/`mknod`/`symlink`/`remove`/`rename`/`link`/`swap`）：普通文件在锁内完成打开与句柄登记（管道等特殊文件放锁后再打开防阻塞），避免与在线换下层和 `--expire 0` 清理竞态或绕过 `O_EXCL`。
+- 层目录的锁、挂载点的锁与下层锁统一经 `aigit-plugin-kit::fsutil::FileLock` 实现：拒绝符号链接，丢掉时显式 `unlock()`（不被同进程正在 `fork` 尚未 `execve` 的子进程拖住），层锁和槽位锁保留最多 2 秒的重试以兜底强杀或并发卸载间隙。
 - 打开文件时让内核留着页缓存（照穿时不留），理由见“量到的”。名字和属性也让内核缓存 60 秒（照穿是 1 秒）：下层只读，上层只经挂载点改，换下层时逐个路径通知内核丢掉，缓存不会对不上；`git status`、aigit 记快照这样把整个目录扫一遍的，第二次起几十毫秒（冷的时候 2000 个文件要一秒多）。代价是 `stat` 只在内核真问到这一层时才记进 `read`。
 - `written` 是这次挂着时改过的（和 `run` 一样）；层里一共改了什么用 `status`。
 
