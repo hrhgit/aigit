@@ -9,12 +9,11 @@ mod common;
 use aigit_readfs::{Mount, lower};
 use common::{
     MountCleanup, Scratch, aigit, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
-    init_cow_repo, mounted, mounts_under, parse_json as json, readfs, repo_with_commits,
+    init_cow_repo, mounted, mounts_under, parse_json as json, readfs, repo_with_commits, wait_head,
 };
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
 
 /// C4 #1 & #2：`[include]`、空值清空、`[aigit-readfs] layer = /x` 单行语法、工作树旧键覆盖仓库新键
 /// 全部严格服从 git 语义（删除手写 INI 解析后不再分叉）。
@@ -220,9 +219,7 @@ fn changing_repo_store_takes_effect_immediately_with_clean_follow_command() {
     lab.write("w1/other.txt", "after-store-migration\n");
     aigit(&lab, &w1, &["land"]);
     let main_new = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    common::wait_until("w2 follows into new store", Duration::from_secs(30), || {
-        git(&lab, &w2.path, &["rev-parse", "HEAD"]) == main_new
-    });
+    wait_head(&lab, &w2.path, &main_new, "w2 follows into new store");
     assert!(
         new_store.join(&main_new).is_dir(),
         "C1 #1：修改仓库 aigit-readfs.store 后 cow follow 必须往新库建下层"

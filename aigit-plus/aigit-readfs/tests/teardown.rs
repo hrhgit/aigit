@@ -7,9 +7,10 @@ mod common;
 
 use aigit_readfs::Mount;
 use common::{
-    MountCleanup, Scratch, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
-    global_clean_lock, init_cow_repo, mounted, mounts_under, parse_json as json, readfs, send_sig,
-    spawn_cow_mount, wait_for_file, wait_until,
+    MountCleanup, Scratch, WAIT_LIMIT, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
+    global_clean_lock, init_cow_repo, mounted, mounts_under, parse_json as json, readfs,
+    run_timeout, send_sig, spawn_cow_mount, wait_child_output, wait_dead_mount, wait_for_file,
+    wait_for_ok,
 };
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -253,11 +254,15 @@ fn missing_control_errors_and_sigterm_never_deadlocks_after_socket_or_layer_move
         .current_dir(&repo)
         .args(["cow", "unmount"])
         .arg(&w2.path);
-    let out = env(&lab, &mut um_cmd).output().unwrap();
+    let out = run_timeout("s16 cow unmount", env(&lab, &mut um_cmd));
     let said = json(&out);
     send_sig(w2.pid, "-TERM");
-    wait_until("s16 daemon exits", Duration::from_secs(5), || {
-        !mounted(&w2.path)
+    wait_for_ok("s16 daemon exits", || {
+        if !mounted(&w2.path) {
+            Ok(())
+        } else {
+            Err(format!("mp={} 仍挂着", w2.path.display()))
+        }
     });
     assert!(!out.status.success(), "S16 绝不能返回 ok=true：{said}");
     assert_eq!(said["error"], "unmount", "{said}");
@@ -314,22 +319,20 @@ fn clean_layer_clears_stale_session_files_sweeps_locks_and_wait_is_readonly() {
     let mut child = guard.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    wait_until("dead fuse", Duration::from_secs(5), || {
-        std::fs::read_dir(&mp_canon).is_err()
-    });
+    wait_dead_mount("dead fuse", &mp_canon);
     assert!(layer.join("control").exists());
     assert!(layer.join("run/ctl").exists());
 
     // 先跑全局 clean 卸掉死挂载，再跑 `clean --layer <L>`：即使无需再卸，仍必须清掉残留会话文件（C2 #2）。
-    let global = readfs().arg("clean").output().unwrap();
+    let mut global_cmd = readfs();
+    global_cmd.arg("clean");
+    let global = run_timeout("c2 global clean", &mut global_cmd);
     assert!(global.status.success());
     assert!(!mounted(&mp_canon));
 
-    let by_layer = readfs()
-        .args(["clean", "--layer"])
-        .arg(&layer)
-        .output()
-        .unwrap();
+    let mut by_layer_cmd = readfs();
+    by_layer_cmd.args(["clean", "--layer"]).arg(&layer);
+    let by_layer = run_timeout("c2 clean --layer", &mut by_layer_cmd);
     assert!(by_layer.status.success(), "{by_layer:?}");
     assert!(
         !layer.join("control").exists(),
@@ -436,7 +439,7 @@ fn connect_protects_live_layer_and_rolls_back_on_failure_or_sigterm() {
     let pid = child.id();
     wait_for_file(&arrived, "reached connect stage");
     send_sig(pid, "-TERM");
-    let out_sig = child.wait_with_output().unwrap();
+    let out_sig = wait_child_output("m10 cow connect after SIGTERM", child, WAIT_LIMIT);
     assert_eq!(out_sig.status.code(), Some(143));
     assert!(!mounted(&w2) && !w2.exists());
 

@@ -7,18 +7,25 @@ mod common;
 
 use aigit_readfs::{Mount, lower};
 use common::{
-    MountCleanup, PauseGuard, Scratch, aigit, cow_connect, cow_unmount, fuse_or_skip, git,
-    git_env as env, init_cow_repo, mounted, parse_json as json, readfs, repo_with_commits,
-    spawn_cow_mount_opts, wait_until,
+    MountCleanup, PauseGuard, Scratch, WAIT_LIMIT, aigit, cow_connect, cow_unmount, fuse_or_skip,
+    git, git_env as env, init_cow_repo, mounted, parse_json as json, readfs, repo_with_commits,
+    run_timeout, spawn_cow_mount_opts, wait_for_ok, wait_head,
 };
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::mpsc;
+
+/// 通过 `FUSE_SETATTR(fh=None)` 同步触发不改内容和权限的 `copy_up`，
+/// 避免 `OpenOptions::append().open()` 立刻关闭后内核异步 `FUSE_RELEASE` 尚未到达导致 `active_writes` 竞态误拒换。
+fn copy_up_unchanged(path: &Path) {
+    let perms = std::fs::metadata(path).unwrap().permissions();
+    std::fs::set_permissions(path, perms).unwrap();
+}
 
 /// S2 & S7 & S8：显式 `--old` 缺失拒换不复活已删文件；保护活跃写句柄与 `chmod` 权限修改。
 #[test]
@@ -182,10 +189,8 @@ fn swap_transaction_rollback_nonblocking_pause_and_crash_self_heal() {
     // 1. EACCES 完整回滚不分叉。
     let (layer1, mp1) = (lab.path("layer-err"), lab.path("mp-err"));
     let mount1 = Mount::cow_at(&b0.lower, &layer1, &mp1).unwrap();
-    OpenOptions::new()
-        .append(true)
-        .open(mp1.join("d/a.txt"))
-        .unwrap();
+    copy_up_unchanged(&mp1.join("d/a.txt"));
+    assert!(layer1.join("tree/d/a.txt").is_file());
     std::fs::set_permissions(mp1.join("d"), std::fs::Permissions::from_mode(0o555)).unwrap();
     let err = aigit_readfs::swap(
         &layer1,
@@ -219,20 +224,38 @@ fn swap_transaction_rollback_nonblocking_pause_and_crash_self_heal() {
         )],
     );
     let mp2_canon = guard.mp.clone();
-    OpenOptions::new()
-        .append(true)
-        .open(mp2_canon.join("d/a.txt"))
-        .unwrap();
+    copy_up_unchanged(&mp2_canon.join("d/a.txt"));
+    assert!(layer2.join("tree/d/a.txt").is_file());
     let (l2_c, b1_c) = (layer2.clone(), b1.lower.clone());
+    let (swap_tx, swap_rx) = mpsc::channel();
     let swapper = std::thread::spawn(move || {
-        let _ = aigit_readfs::swap(
+        let res = aigit_readfs::swap(
             &l2_c,
             &b1_c,
             None,
             &[PathBuf::from("d/a.txt"), PathBuf::from("other.txt")],
         );
+        let _ = swap_tx.send(res);
     });
-    pause.wait_reached("swap_after_commit");
+    let reached = pause.reached_path();
+    wait_for_ok("swap_after_commit", || {
+        if reached.exists() {
+            return Ok(());
+        }
+        if let Ok(res) = swap_rx.try_recv() {
+            panic!("swap 提前结束而未到达 swap_after_commit：{res:?}");
+        }
+        let daemon_status = guard
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok().flatten());
+        Err(format!(
+            "reached={} pending={} lower={:?} daemon={daemon_status:?}",
+            reached.exists(),
+            layer2.join("swap.pending").exists(),
+            aigit_readfs::read_lower(&layer2).ok().flatten()
+        ))
+    });
     // C12：暂停点在 `cow.op` 写锁外，此时经挂载点读无关文件绝不阻塞！
     assert_eq!(
         std::fs::read_to_string(mp2_canon.join("x")).unwrap(),
@@ -242,6 +265,9 @@ fn swap_transaction_rollback_nonblocking_pause_and_crash_self_heal() {
     let mut daemon = guard.child.take().unwrap();
     daemon.kill().unwrap();
     daemon.wait().unwrap();
+    let _ = swap_rx
+        .recv_timeout(WAIT_LIMIT)
+        .expect("daemon 强杀后 swap 线程超时未退出");
     let _ = swapper.join();
     let _ = aigit_readfs::clean_mountpoint(&mp2_canon);
 
@@ -300,10 +326,8 @@ fn swap_misc_fuse_semantics_and_non_utf8_regressions() {
 
     // M6 & M19 & M21
     assert!(!mp.join("newtop").exists());
-    OpenOptions::new()
-        .append(true)
-        .open(mp.join("d/a.txt"))
-        .unwrap();
+    copy_up_unchanged(&mp.join("d/a.txt"));
+    assert!(layer.join("tree/d/a.txt").is_file());
     aigit_readfs::swap(
         &layer,
         &lab.path("l2"),
@@ -373,9 +397,7 @@ fn sync_updates_and_dir_or_zombie_whiteouts_all_follow_cleanly() {
     lab.write("w1/other.txt", "o1\n");
     aigit(&lab, &w1, &["land"]);
     let m1 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    wait_until("s5 follow", Duration::from_secs(30), || {
-        git(&lab, &w2.path, &["rev-parse", "HEAD"]) == m1
-    });
+    wait_head(&lab, &w2.path, &m1, "s5 follow");
     assert_eq!(
         aigit_readfs::changes(&w2.layer).unwrap().changed,
         vec![".git"]
@@ -389,17 +411,13 @@ fn sync_updates_and_dir_or_zombie_whiteouts_all_follow_cleanly() {
     std::fs::remove_file(w1.join("x")).unwrap();
     aigit(&lab, &w1, &["land"]);
     let m2 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    wait_until("s12 delete x", Duration::from_secs(30), || {
-        git(&lab, &w2.path, &["rev-parse", "HEAD"]) == m2
-    });
+    wait_head(&lab, &w2.path, &m2, "s12 delete x");
     assert!(aigit_readfs::changes(&w2.layer).unwrap().deleted.is_empty());
 
     lab.write("w1/x/b.txt", "xb\n");
     aigit(&lab, &w1, &["land"]);
     let m3 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    wait_until("s12 dir x/b.txt", Duration::from_secs(30), || {
-        git(&lab, &w2.path, &["rev-parse", "HEAD"]) == m3
-    });
+    wait_head(&lab, &w2.path, &m3, "s12 dir x/b.txt");
     assert_eq!(
         std::fs::read_to_string(w2.path.join("x/b.txt")).unwrap(),
         "xb\n"
@@ -431,9 +449,14 @@ fn ignored_files_blocked_symmetrically_across_follow_swap_and_connect_catchup() 
     git(&lab, &w1, &["add", "-f", "a.gen"]);
     aigit(&lab, &w1, &["land"]);
     let main_gen = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    wait_until("s11 spread", Duration::from_secs(15), || {
-        aigit(&lab, &w2.path, &["status"])["catch_up_error"].is_string()
-            || git(&lab, &w2.path, &["rev-parse", "HEAD"]) == main_gen
+    wait_for_ok("s11 spread", || {
+        let st = aigit(&lab, &w2.path, &["status"]);
+        let head = git(&lab, &w2.path, &["rev-parse", "HEAD"]);
+        if st["catch_up_error"].is_string() || head == main_gen {
+            Ok(())
+        } else {
+            Err(format!("head={head} want={main_gen} status={st}"))
+        }
     });
     assert_eq!(
         aigit_readfs::read_lower(&w2.layer).unwrap().unwrap(),
@@ -452,7 +475,7 @@ fn ignored_files_blocked_symmetrically_across_follow_swap_and_connect_catchup() 
         .arg("--lower")
         .arg(&gen_lower)
         .args(["--path", "a.gen"]);
-    let swap_out = env(&lab, &mut swap_cmd).output().unwrap();
+    let swap_out = run_timeout("cow swap a.gen", env(&lab, &mut swap_cmd));
     assert_eq!(
         json(&swap_out)["error"],
         "conflict",
@@ -486,7 +509,7 @@ fn ignored_files_blocked_symmetrically_across_follow_swap_and_connect_catchup() 
     conn.current_dir(&repo).args(["cow", "connect"]).arg(&w3);
     env(&lab, &mut conn);
     conn.env("AIGIT_EXE", &wrapper);
-    let out3 = conn.output().unwrap();
+    let out3 = run_timeout("s20 cow connect", &mut conn);
     let j3 = json(&out3);
     assert!(out3.status.success(), "M11：{out3:?}");
     assert_eq!(

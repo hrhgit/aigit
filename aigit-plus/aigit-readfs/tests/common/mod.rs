@@ -1,7 +1,13 @@
 //! aigit-readfs 测试共用：临时目录、仓库构造、后台守护、信号、暂停守卫与跨进程清理锁（C14）。
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{TestRepo, expensive, wait_until};
+mod proc;
+
+pub use aigit_plugin_kit::testing::{
+    TestRepo, WAIT_LIMIT, expensive, run_output_timeout, wait_child_output, wait_for, wait_for_ok,
+    wait_until,
+};
+pub use proc::{read_line_timeout, run_timeout, try_output_timeout, wait_dead_mount, wait_head};
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::ops::Deref;
@@ -60,16 +66,15 @@ pub fn readfs() -> Command {
 /// `aigit-readfs run --dir <dir> --out <out> -- <args>`，返回退出码和 JSON。
 pub fn run_in(dir: &Path, args: &[&str]) -> (i32, Value, Output) {
     let out = dir.with_extension("json");
-    let output = readfs()
-        .arg("run")
+    let mut cmd = readfs();
+    cmd.arg("run")
         .arg("--dir")
         .arg(dir)
         .arg("--out")
         .arg(&out)
         .arg("--")
-        .args(args)
-        .output()
-        .unwrap();
+        .args(args);
+    let output = run_timeout("aigit-readfs run", &mut cmd);
     let text = std::fs::read_to_string(&out).unwrap_or_default();
     let _ = std::fs::remove_file(&out);
     let json = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -122,6 +127,8 @@ pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
             "[user]\n\tname = t\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n",
         );
     }
+    let home = lab.path("home");
+    let _ = std::fs::create_dir_all(&home);
     let readfs_bin = Path::new(env!("CARGO_BIN_EXE_aigit-readfs"));
     let aigit = aigit_plugin_kit::testing::aigit_bin(readfs_bin);
     let mut own_dirs = vec![readfs_bin.parent().unwrap().to_path_buf()];
@@ -131,7 +138,15 @@ pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
         own_dirs.push(aigit_dir.to_path_buf());
     }
     let path = aigit_plugin_kit::testing::test_path(own_dirs);
+    let has_home = cmd.get_envs().any(|(k, _)| k == "HOME");
+    let has_xdg = cmd.get_envs().any(|(k, _)| k == "XDG_CONFIG_HOME");
     aigit_plugin_kit::aigit::clear_detached_env(cmd);
+    if !has_home {
+        cmd.env("HOME", &home);
+    }
+    if !has_xdg {
+        cmd.env("XDG_CONFIG_HOME", home.join(".config"));
+    }
     cmd.env("PATH", path)
         .env("GIT_CONFIG_GLOBAL", config)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -139,14 +154,9 @@ pub fn git_env<'a>(lab: &Scratch, cmd: &'a mut Command) -> &'a mut Command {
 }
 
 pub fn git(lab: &Scratch, dir: &Path, args: &[&str]) -> String {
-    let out = git_env(
-        lab,
-        Command::new(aigit_plugin_kit::platform::git_program())
-            .current_dir(dir)
-            .args(args),
-    )
-    .output()
-    .unwrap();
+    let mut cmd = Command::new(aigit_plugin_kit::platform::git_program());
+    cmd.current_dir(dir).args(args);
+    let out = run_timeout("git", git_env(lab, &mut cmd));
     assert!(out.status.success(), "git {args:?}: {out:?}");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
@@ -165,9 +175,8 @@ pub fn parse_json(out: &Output) -> Value {
 pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
     let bin = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let mut cmd = Command::new(bin);
-    let out = git_env(lab, cmd.current_dir(dir).arg("--json").args(args))
-        .output()
-        .unwrap();
+    cmd.current_dir(dir).arg("--json").args(args);
+    let out = run_timeout("aigit", git_env(lab, &mut cmd));
     assert!(
         out.status.success(),
         "aigit {args:?}: stdout={} stderr={}",
@@ -177,9 +186,26 @@ pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
     parse_json(&out)
 }
 
-/// 等文件出现（用于测试暂停点 `reached` 或子进程就绪文件）。
+/// 等文件出现（用于测试暂停点 `reached` 或子进程就绪文件，统一 120s 截止时间并报最后状态）。
 pub fn wait_for_file(path: &Path, what: &str) {
-    wait_until(what, Duration::from_secs(15), || path.exists());
+    wait_for_ok(what, || {
+        if path.exists() {
+            Ok(())
+        } else {
+            let siblings = path
+                .parent()
+                .and_then(|p| std::fs::read_dir(p).ok())
+                .map(|rd| {
+                    rd.flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                });
+            Err(format!(
+                "path={} 不存在，父目录内容={siblings:?}",
+                path.display()
+            ))
+        }
+    });
 }
 
 /// `AIGIT_READFS_TEST_PAUSE` 守卫：`Drop` 时自动写 `go`，防止测试 panic 后子进程卡在暂停点（C14）。
@@ -196,8 +222,12 @@ impl PauseGuard {
         format!("{name}:{}", self.dir.display())
     }
 
+    pub fn reached_path(&self) -> PathBuf {
+        self.dir.join("reached")
+    }
+
     pub fn wait_reached(&self, what: &str) {
-        wait_for_file(&self.dir.join("reached"), what);
+        wait_for_file(&self.reached_path(), what);
     }
 
     pub fn release(&self) {
@@ -254,7 +284,7 @@ pub fn repo_with_commits(lab: &Scratch, count: usize) -> (PathBuf, Vec<String>) 
 pub fn run_prune(lab: &Scratch, cwd: &Path, args: &[&str]) -> Value {
     let mut cmd = readfs();
     cmd.current_dir(cwd).args(["cow", "prune"]).args(args);
-    let out = git_env(lab, &mut cmd).output().unwrap();
+    let out = run_timeout("cow prune", git_env(lab, &mut cmd));
     assert!(
         out.status.success(),
         "cow prune {args:?} failed: stdout={} stderr={}",
@@ -328,15 +358,15 @@ impl Drop for MountCleanup {
             }
         }
         for layer in &self.layers {
-            let polite = readfs()
-                .args(["cow", "unmount", "--layer"])
-                .arg(layer)
-                .output();
-            if !polite.is_ok_and(|o| o.status.success()) {
-                let _ = readfs()
+            let mut polite_cmd = readfs();
+            polite_cmd.args(["cow", "unmount", "--layer"]).arg(layer);
+            let polite = try_output_timeout(&mut polite_cmd, Duration::from_secs(10));
+            if !polite.is_some_and(|o| o.status.success()) {
+                let mut lazy_cmd = readfs();
+                lazy_cmd
                     .args(["cow", "unmount", "--lazy", "--layer"])
-                    .arg(layer)
-                    .output();
+                    .arg(layer);
+                let _ = try_output_timeout(&mut lazy_cmd, Duration::from_secs(10));
             }
         }
         for pid in pids {
@@ -351,10 +381,9 @@ impl Drop for MountCleanup {
         for mp in mounts_under(&self.root) {
             let _ = aigit_readfs::clean_mountpoint(&mp);
             if mounted(&mp) {
-                let _ = Command::new("fusermount3")
-                    .args(["-u", "-z", "--"])
-                    .arg(&mp)
-                    .status();
+                let mut fm = Command::new("fusermount3");
+                fm.args(["-u", "-z", "--"]).arg(&mp);
+                let _ = try_output_timeout(&mut fm, Duration::from_secs(10));
             }
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
@@ -368,7 +397,7 @@ impl Drop for MountCleanup {
 pub fn cow_connect(lab: &Scratch, repo: &Path, path: &Path, cleanup: &mut MountCleanup) -> CowDir {
     let mut cmd = readfs();
     cmd.current_dir(repo).args(["cow", "connect"]).arg(path);
-    let out = git_env(lab, &mut cmd).output().unwrap();
+    let out = run_timeout("cow connect", git_env(lab, &mut cmd));
     assert!(
         out.status.success(),
         "cow connect {} failed: stdout={} stderr={}",
@@ -393,7 +422,7 @@ pub fn cow_connect(lab: &Scratch, repo: &Path, path: &Path, cleanup: &mut MountC
 pub fn cow_unmount(lab: &Scratch, layer: &Path) {
     let mut cmd = readfs();
     cmd.args(["cow", "unmount", "--layer"]).arg(layer);
-    let out = git_env(lab, &mut cmd).output().unwrap();
+    let out = run_timeout("cow unmount", git_env(lab, &mut cmd));
     assert!(
         out.status.success(),
         "cow unmount failed: {}",
@@ -433,15 +462,10 @@ impl DaemonGuard {
         self.mp.clear();
     }
 
-    /// 读取守护退出前的第二行 JSON（如 `cow unmount` 或 `SIGTERM` 后的退出汇报）。
+    /// 读取守护退出前的第二行 JSON（如 `cow unmount` 或 `SIGTERM` 后的退出汇报，带截止时间）。
     pub fn read_exit_json(&mut self) -> Value {
-        use std::io::BufRead;
-        let mut line = String::new();
-        self.stdout
-            .as_mut()
-            .expect("daemon stdout alive")
-            .read_line(&mut line)
-            .unwrap();
+        let child = self.child.as_mut().expect("daemon child alive");
+        let line = read_line_timeout("cow mount 退出汇报", child, &mut self.stdout, WAIT_LIMIT);
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("exit line not json ({e}): {line:?}"))
     }
 }
@@ -471,10 +495,9 @@ impl Drop for DaemonGuard {
         if !self.mp.as_os_str().is_empty() && mounted(&self.mp) {
             let _ = aigit_readfs::clean_mountpoint(&self.mp);
             if !self.mp.as_os_str().is_empty() && mounted(&self.mp) {
-                let _ = Command::new("fusermount3")
-                    .args(["-u", "-z", "--"])
-                    .arg(&self.mp)
-                    .status();
+                let mut fm = Command::new("fusermount3");
+                fm.args(["-u", "-z", "--"]).arg(&self.mp);
+                let _ = try_output_timeout(&mut fm, Duration::from_secs(10));
             }
         }
     }
@@ -488,7 +511,6 @@ pub fn spawn_cow_mount_opts<K: AsRef<OsStr>, V: AsRef<OsStr>>(
     mp: Option<&Path>,
     extra_env: &[(K, V)],
 ) -> (DaemonGuard, Value) {
-    use std::io::BufRead;
     let mut cmd = readfs();
     cmd.args(["cow", "mount"]);
     if let Some(low) = lower {
@@ -506,17 +528,16 @@ pub fn spawn_cow_mount_opts<K: AsRef<OsStr>, V: AsRef<OsStr>>(
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let mut reader = std::io::BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).unwrap();
-    assert!(n > 0, "cow mount 提前退出");
-    let ready: Value = serde_json::from_str(&line).unwrap();
+    let mut stdout = Some(std::io::BufReader::new(child.stdout.take().unwrap()));
+    let line = read_line_timeout("cow mount 就绪 JSON", &mut child, &mut stdout, WAIT_LIMIT);
+    let ready: Value = serde_json::from_str(&line)
+        .unwrap_or_else(|e| panic!("cow mount 首行非 JSON（{e}）：{line:?}"));
     assert_eq!(ready["ok"], true, "{ready}");
     let mp_canon = PathBuf::from(ready["mountpoint"].as_str().unwrap());
     (
         DaemonGuard {
             child: Some(child),
-            stdout: Some(reader),
+            stdout,
             mp: mp_canon,
         },
         ready,

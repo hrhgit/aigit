@@ -7,12 +7,14 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, aigit, fuse_or_skip, git, git_env as env, parse_json as json, readfs};
+use common::{
+    Scratch, WAIT_LIMIT, aigit, fuse_or_skip, git, git_env as env, parse_json as json, readfs,
+    wait_child_output, wait_head,
+};
 use serde_json::Value;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 fn paths(list: &[&str]) -> Vec<PathBuf> {
     list.iter().map(PathBuf::from).collect()
@@ -259,9 +261,7 @@ fn a_cow_work_directory_follows_main() {
     std::fs::remove_file(w1.join("f1.txt")).unwrap();
     aigit(&lab, &w1, &["land"]);
     let main = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    aigit_plugin_kit::testing::wait_until("w2 to follow", Duration::from_secs(30), || {
-        git(&lab, &w2, &["rev-parse", "HEAD"]) == main
-    });
+    wait_head(&lab, &w2, &main, "w2 to follow");
     assert_eq!(
         std::fs::read_to_string(w2.join("f2.txt")).unwrap(),
         "two from w1\n"
@@ -333,7 +333,7 @@ fn cow_follow_refuses_offline_swap_when_unmounted() {
         child.stdin.take().unwrap(),
         format!("{payload}\n").as_bytes(),
     );
-    let out = child.wait_with_output().unwrap();
+    let out = wait_child_output("cow follow offline", child, WAIT_LIMIT);
     assert!(!out.status.success(), "未挂着时 cow follow 必须拒绝换下层");
     assert_eq!(json(&out)["error"], "unmounted");
     assert_eq!(

@@ -7,9 +7,10 @@ mod common;
 
 use aigit_readfs::{Mount, lower};
 use common::{
-    MountCleanup, PauseGuard, Scratch, aigit, cow_connect, fuse_or_skip, git, git_env as env,
-    init_cow_repo, mounts_under, parse_json as json, readfs, repo_with_commits, run_prune,
-    send_sig, set_mtime_ago, spawn_cow_mount_opts, wait_until,
+    MountCleanup, PauseGuard, Scratch, WAIT_LIMIT, aigit, cow_connect, fuse_or_skip, git,
+    git_env as env, init_cow_repo, mounts_under, parse_json as json, readfs, repo_with_commits,
+    run_prune, send_sig, set_mtime_ago, spawn_cow_mount_opts, wait_child_output, wait_for_ok,
+    wait_head,
 };
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
@@ -59,7 +60,7 @@ fn tmp_build_locked_until_after_rename_cannot_be_wiped_by_prune() {
     assert_eq!(prune_json["pruned_tmp"], serde_json::json!([]));
 
     pause.release();
-    let build_out = child.wait_with_output().unwrap();
+    let build_out = wait_child_output("s1 cow lower build", child, WAIT_LIMIT);
     assert!(build_out.status.success(), "{build_out:?}");
     assert_eq!(json(&build_out)["written"], 80);
     for i in 0..80 {
@@ -120,7 +121,7 @@ fn prune_rechecks_refs_under_exclusive_lock_preventing_toctou() {
     .unwrap();
 
     pause.release();
-    let out = child.wait_with_output().unwrap();
+    let out = wait_child_output("s3 cow prune", child, WAIT_LIMIT);
     assert!(out.status.success(), "{out:?}");
     assert!(b1.lower.is_dir(), "锁内复检后必须保留 commits[1]");
 }
@@ -166,17 +167,17 @@ fn mount_timer_touches_last_used_under_traffic_and_refuses_unwritable_locks() {
             std::thread::sleep(Duration::from_millis(15));
         }
     });
-    wait_until(
-        "wall-clock touch_lower fires under socket traffic",
-        Duration::from_secs(5),
-        || {
-            std::fs::metadata(&lock0)
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| SystemTime::now().duration_since(t).ok())
-                .is_some_and(|age| age < Duration::from_secs(60))
-        },
-    );
+    wait_for_ok("wall-clock touch_lower fires under socket traffic", || {
+        let age = std::fs::metadata(&lock0)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| SystemTime::now().duration_since(t).ok());
+        if age.is_some_and(|a| a < Duration::from_secs(60)) {
+            Ok(())
+        } else {
+            Err(format!("lock0 age={age:?}"))
+        }
+    });
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     pinger.join().unwrap();
 
@@ -335,8 +336,16 @@ fn concurrent_prunes_serialize_without_trash_race() {
     let p2 = env(&lab, &mut p2_cmd).spawn().unwrap();
     std::thread::sleep(Duration::from_millis(50));
     pause.release();
-    assert!(p1.wait_with_output().unwrap().status.success());
-    assert!(p2.wait_with_output().unwrap().status.success());
+    assert!(
+        wait_child_output("prune p1", p1, WAIT_LIMIT)
+            .status
+            .success()
+    );
+    assert!(
+        wait_child_output("prune p2", p2, WAIT_LIMIT)
+            .status
+            .success()
+    );
     for entry in std::fs::read_dir(&store).unwrap() {
         let name = entry.unwrap().file_name().to_string_lossy().into_owned();
         assert!(!name.starts_with(".trash-"), "不应残留 {name}");
@@ -415,14 +424,14 @@ fn auto_prune_respects_worktree_config_cleans_orphans_and_handles_packed_refs() 
     lab.write("w1/other.txt", "c7-1\n");
     aigit(&lab, &w1, &["land"]);
     let m1 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    wait_until("w2 follows m1", Duration::from_secs(30), || {
-        git(&lab, &w2.path, &["rev-parse", "HEAD"]) == m1
+    wait_head(&lab, &w2.path, &m1, "w2 follows m1");
+    wait_for_ok("worktree auto-prune removes initial", || {
+        if !w2.store.join(&initial).exists() {
+            Ok(())
+        } else {
+            Err(format!("store 仍含 {initial}"))
+        }
     });
-    wait_until(
-        "worktree auto-prune removes initial",
-        Duration::from_secs(15),
-        || !w2.store.join(&initial).exists(),
-    );
 
     // C7 #4 + S10：打包进 `packed-refs`（无松散 `refs/aigit/main`）后清理必须保留主干下层。
     git(&lab, &repo, &["pack-refs", "--all", "--prune"]);
@@ -454,14 +463,14 @@ fn auto_prune_respects_worktree_config_cleans_orphans_and_handles_packed_refs() 
     lab.write("w1/other.txt", "trigger-orphan\n");
     aigit(&lab, &w1, &["land"]);
     let m2 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-    wait_until("w2 follows m2", Duration::from_secs(30), || {
-        git(&lab, &w2.path, &["rev-parse", "HEAD"]) == m2
+    wait_head(&lab, &w2.path, &m2, "w2 follows m2");
+    wait_for_ok("orphan-only auto-prune cleans orphan", || {
+        if !orphan.exists() {
+            Ok(())
+        } else {
+            Err(format!("orphan={} 仍存在", orphan.display()))
+        }
     });
-    wait_until(
-        "orphan-only auto-prune cleans orphan",
-        Duration::from_secs(15),
-        || !orphan.exists(),
-    );
 }
 
 /// L3 & L5：非提交目录不建孤儿锁；大文件流式 `cat-file --batch` 完整构建。

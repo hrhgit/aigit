@@ -10,7 +10,7 @@ mod common;
 use aigit_readfs::{Mount, lower};
 use common::{
     MountCleanup, Scratch, aigit, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
-    readfs, repo_with_commits, run_prune, set_mtime_ago, spawn_cow_mount, wait_until,
+    readfs, repo_with_commits, run_prune, set_mtime_ago, spawn_cow_mount, wait_for_ok, wait_head,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -180,18 +180,18 @@ fn cow_follow_auto_prunes_when_store_exceeds_threshold() {
         lab.write("w1/foo.txt", &format!("land-{i}\n"));
         aigit(&lab, &w1, &["land"]);
         let main = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
-        wait_until("w2 follows", Duration::from_secs(30), || {
-            git(&lab, &w2.path, &["rev-parse", "HEAD"]) == main
-        });
+        wait_head(&lab, &w2.path, &main, "w2 follows");
         mains.push(main);
     }
 
     assert!(w2.store.join(mains.last().unwrap()).is_dir());
-    wait_until(
-        "background auto prune removes oldest",
-        Duration::from_secs(10),
-        || !w2.store.join(&mains[0]).exists(),
-    );
+    wait_for_ok("background auto prune removes oldest", || {
+        if !w2.store.join(&mains[0]).exists() {
+            Ok(())
+        } else {
+            Err(format!("store 仍含 {}", mains[0]))
+        }
+    });
     assert_eq!(
         std::fs::read_to_string(w2.path.join("foo.txt")).unwrap(),
         "land-3\n"

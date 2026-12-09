@@ -6,14 +6,22 @@
 mod common;
 
 use common::{
-    PauseGuard, Scratch, cow_unmount, fuse_or_skip, git_env as env, global_clean_lock,
-    init_cow_repo, mounted, parse_json as json, readfs, send_sig, spawn_cow_mount,
-    spawn_cow_mount_opts, wait_for_file, wait_until,
+    PauseGuard, Scratch, WAIT_LIMIT, cow_unmount, fuse_or_skip, git_env as env, global_clean_lock,
+    init_cow_repo, mounted, parse_json as json, readfs, run_timeout, send_sig, spawn_cow_mount,
+    spawn_cow_mount_opts, wait_child_output, wait_dead_mount, wait_for_file, wait_for_ok,
 };
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+struct ResumeOnDrop(u32);
+impl Drop for ResumeOnDrop {
+    fn drop(&mut self) {
+        let _ = send_sig(self.0, "-CONT");
+    }
+}
 
 /// M1 / C3 #1：全局 `clean` 跨 `$TMPDIR`、无 `.lock` 仍统一走 `clean-locks/` 清理死挂载。
 #[test]
@@ -40,8 +48,9 @@ fn clean_removes_dead_mounts_across_tmpdir_without_lock_file() {
         .args(["--", "sh", "-c", &script])
         .spawn()
         .unwrap();
-    wait_until("mp written", Duration::from_secs(10), || {
-        std::fs::read_to_string(&note).is_ok_and(|s| s.ends_with('\n'))
+    wait_for_ok("mp written", || match std::fs::read_to_string(&note) {
+        Ok(s) if s.ends_with('\n') => Ok(()),
+        other => Err(format!("note={} content={other:?}", note.display())),
     });
     let mp = PathBuf::from(std::fs::read_to_string(&note).unwrap().trim());
     assert!(mounted(&mp));
@@ -49,15 +58,11 @@ fn clean_removes_dead_mounts_across_tmpdir_without_lock_file() {
     let _ = std::fs::remove_file(mp.with_extension("lock"));
     child.kill().unwrap();
     child.wait().unwrap();
-    wait_until("dead mount", Duration::from_secs(5), || {
-        std::fs::read_dir(&mp).is_err()
-    });
+    wait_dead_mount("dead mount", &mp);
 
-    let out = readfs()
-        .env("TMPDIR", &tmp_b)
-        .arg("clean")
-        .output()
-        .unwrap();
+    let mut clean_cmd = readfs();
+    clean_cmd.env("TMPDIR", &tmp_b).arg("clean");
+    let out = run_timeout("m1 clean", &mut clean_cmd);
     let said = json(&out);
     assert!(out.status.success(), "{said}");
     assert!(!mounted(&mp), "跨 TMPDIR 死挂载必须被清：{said}");
@@ -86,9 +91,7 @@ fn concurrent_clean_cannot_unmount_freshly_remounted_mount() {
     let mut child = first.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    wait_until("dead mount", Duration::from_secs(5), || {
-        std::fs::read_dir(&mp_canon).is_err()
-    });
+    wait_dead_mount("dead mount", &mp_canon);
 
     let pause = PauseGuard::new(lab.path("pause-s15"));
     let clean_child = readfs()
@@ -105,13 +108,30 @@ fn concurrent_clean_cannot_unmount_freshly_remounted_mount() {
     pause.wait_reached("clean reached pause point");
 
     let (l_c, lay_c, mp_c) = (lower.clone(), layer.clone(), mp_canon.clone());
-    let remount_handle = std::thread::spawn(move || spawn_cow_mount(&l_c, &lay_c, &mp_c));
-    std::thread::sleep(Duration::from_millis(200));
+    let (remount_tx, remount_rx) = mpsc::channel();
+    let remount_handle = std::thread::spawn(move || {
+        let res = spawn_cow_mount(&l_c, &lay_c, &mp_c);
+        let _ = remount_tx.send(res);
+    });
+    // 等重挂进程拿到层锁并排队等同一把清理锁（规则 2：不用固定 sleep）。
+    wait_for_ok("remount acquired layer lock", || {
+        if aigit_readfs::is_layer_locked(&layer).unwrap_or(false) {
+            Ok(())
+        } else {
+            Err(format!(
+                "layer_locked=false remount_finished={}",
+                remount_handle.is_finished()
+            ))
+        }
+    });
     pause.release();
 
-    let clean_out = clean_child.wait_with_output().unwrap();
-    assert!(clean_out.status.success());
-    let (guard2, _) = remount_handle.join().unwrap();
+    let clean_out = wait_child_output("s15 clean --mountpoint", clean_child, WAIT_LIMIT);
+    assert!(clean_out.status.success(), "{clean_out:?}");
+    let (guard2, _) = remount_rx
+        .recv_timeout(WAIT_LIMIT)
+        .expect("s15 重挂线程超时未返回");
+    remount_handle.join().unwrap();
     assert!(mounted(&mp_canon), "新活挂载绝不能被并发 clean 误卸");
     assert_eq!(
         std::fs::read_to_string(mp_canon.join("a.txt")).unwrap(),
@@ -135,14 +155,13 @@ fn frozen_sigstop_mount_does_not_hang_clean() {
     let mp_canon = guard.mp.clone();
 
     send_sig(pid, "-STOP");
+    let resume = ResumeOnDrop(pid);
     let start = Instant::now();
-    let out = readfs()
-        .args(["clean", "--mountpoint"])
-        .arg(&mp_canon)
-        .output()
-        .unwrap();
+    let mut clean_cmd = readfs();
+    clean_cmd.args(["clean", "--mountpoint"]).arg(&mp_canon);
+    let out = run_timeout("m13 clean --mountpoint", &mut clean_cmd);
     let elapsed = start.elapsed();
-    send_sig(pid, "-CONT");
+    drop(resume);
 
     let still = mounted(&mp_canon);
     drop(guard);
@@ -173,16 +192,12 @@ fn symlink_to_enotconn_mountpoint_cleaned_and_matched() {
     let mut child = guard.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    wait_until("enotconn", Duration::from_secs(5), || {
-        std::fs::read_dir(&mp_canon).is_err()
-    });
+    wait_dead_mount("enotconn", &mp_canon);
 
     // 通过符号链接父目录路径调 `clean --mountpoint`：必须精确规范化并与 mountinfo 对上。
-    let out = readfs()
-        .args(["clean", "--mountpoint"])
-        .arg(&sym_mp)
-        .output()
-        .unwrap();
+    let mut clean_cmd = readfs();
+    clean_cmd.args(["clean", "--mountpoint"]).arg(&sym_mp);
+    let out = run_timeout("symlink clean --mountpoint", &mut clean_cmd);
     assert!(out.status.success(), "{out:?}");
     assert!(
         !mounted(&mp_canon),
@@ -211,16 +226,14 @@ fn foreign_dead_mount_refused_by_connect_init_and_clean_layer() {
     let mut child = guard_a.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    wait_until("dead mount A", Duration::from_secs(5), || {
-        std::fs::read_dir(&mp_canon).is_err()
-    });
+    wait_dead_mount("dead mount A", &mp_canon);
 
     // 1. `cow connect` 不能借预清理静默强卸层 A 的死挂载。
     let mut conn = readfs();
     conn.current_dir(&repo)
         .args(["cow", "connect"])
         .arg(&mp_canon);
-    let out_conn = env(&lab, &mut conn).output().unwrap();
+    let out_conn = run_timeout("foreign cow connect", env(&lab, &mut conn));
     assert_eq!(json(&out_conn)["error"], "busy", "{out_conn:?}");
     assert!(mounted(&mp_canon), "cow connect 绝不能静默强卸层 A 死挂载");
 
@@ -231,16 +244,14 @@ fn foreign_dead_mount_refused_by_connect_init_and_clean_layer() {
         .arg(&layer_b)
         .args(["--branch", "aigit/b", "--mountpoint"])
         .arg(&mp_canon);
-    let out_init = env(&lab, &mut init).output().unwrap();
+    let out_init = run_timeout("foreign cow init", env(&lab, &mut init));
     assert_eq!(json(&out_init)["error"], "busy", "{out_init:?}");
     assert!(mounted(&mp_canon), "cow init 绝不能静默强卸层 A 死挂载");
 
     // 3. 显式 `clean --mountpoint` 才清理。
-    let clean = readfs()
-        .args(["clean", "--mountpoint"])
-        .arg(&mp_canon)
-        .output()
-        .unwrap();
+    let mut clean_cmd = readfs();
+    clean_cmd.args(["clean", "--mountpoint"]).arg(&mp_canon);
+    let clean = run_timeout("foreign clean --mountpoint", &mut clean_cmd);
     assert!(clean.status.success());
     assert!(!mounted(&mp_canon));
 }
@@ -351,19 +362,11 @@ fn socket_fallback_cleanup_and_s18_private_dir_security() {
     let mut child = guard.child.take().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
-    wait_until("dead mount", Duration::from_secs(5), || {
-        std::fs::read_dir(&mp_canon).is_err()
-    });
+    wait_dead_mount("dead mount", &mp_canon);
     assert!(sock_path.exists());
-    assert!(
-        readfs()
-            .env("TMPDIR", &custom_tmp)
-            .arg("clean")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    );
+    let mut clean_sock = readfs();
+    clean_sock.env("TMPDIR", &custom_tmp).arg("clean");
+    assert!(run_timeout("m17 clean", &mut clean_sock).status.success());
     assert!(!mounted(&mp_canon) && !sock_path.exists());
 
     // S18 / C11 #1：符号链接、0777、0755、0500 私有目录全部拒绝。

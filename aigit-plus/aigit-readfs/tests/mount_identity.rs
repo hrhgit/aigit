@@ -7,11 +7,11 @@ mod common;
 
 use aigit_readfs::Mount;
 use common::{
-    MountCleanup, Scratch, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
-    global_clean_lock, init_cow_repo, mounted, parse_json as json, readfs, wait_until,
+    MountCleanup, Scratch, WAIT_LIMIT, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
+    global_clean_lock, init_cow_repo, mounted, parse_json as json, read_line_timeout, readfs,
+    run_timeout, wait_dead_mount,
 };
 use std::path::PathBuf;
-use std::time::Duration;
 
 /// M14 / C11 #2：层目录不存在或被 `mv` 走时报错，且尚不存在的新层目录绝不能绕过 M18 顶替已登记工作树。
 #[test]
@@ -286,17 +286,12 @@ fn relative_worktree_paths_and_out_of_repo_dead_unmount() {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut proc = env(&lab, &mut remount).spawn().unwrap();
-    use std::io::BufRead;
-    let mut line = String::new();
-    std::io::BufReader::new(proc.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    let mut stdout = Some(std::io::BufReader::new(proc.stdout.take().unwrap()));
+    let _ = read_line_timeout("m16 remount ready", &mut proc, &mut stdout, WAIT_LIMIT);
     assert!(mounted(&w2.path));
     proc.kill().unwrap();
     proc.wait().unwrap();
-    wait_until("dead mount", Duration::from_secs(5), || {
-        std::fs::read_dir(&w2.path).is_err()
-    });
+    wait_dead_mount("dead mount", &w2.path);
 
     let outside = lab.path("outside-dir");
     std::fs::create_dir_all(&outside).unwrap();
@@ -305,7 +300,7 @@ fn relative_worktree_paths_and_out_of_repo_dead_unmount() {
         .current_dir(&outside)
         .args(["cow", "unmount"])
         .arg(&w2.path);
-    let dead_out = env(&lab, &mut um_dead).output().unwrap();
+    let dead_out = run_timeout("m16 cow unmount dead", env(&lab, &mut um_dead));
     let dead_json = json(&dead_out);
     assert!(dead_out.status.success(), "{dead_json}");
     assert_eq!(dead_json["cleaned"], true, "{dead_json}");
