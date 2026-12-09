@@ -98,41 +98,12 @@ impl WorkDir {
         let mut status = match ask(store, req) {
             Ok(st) => st,
             Err(e) => {
-                // The newest version says exactly what we were about to record:
-                // a later publish of ours that was recorded and never noted here.
-                if e.code == "stale"
-                    && let Some(latest) = e.data["latest"].as_str().filter(|l| !l.is_empty())
-                    && let Ok(info) = store.git.commit_info(latest)
-                    && info.tree == tree
-                    && info.parents.first().map(String::as_str) == Some(base)
+                if let Some(recovered) =
+                    self.recover_publish_error(store, e, &change, tree, base, describe, index_head)?
                 {
-                    self.note_last_with_index(latest, tree, base, index_head)?;
-                    if force {
-                        return self.publish(store, tree, base, describe, index_head, None);
-                    }
-                    return Ok(Published {
-                        version: None,
-                        status: None,
-                    });
+                    return Ok(recovered);
                 }
-                if e.code == "stale"
-                    && let Some(all) = self.center_lost(store, &change)?
-                {
-                    let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
-                    let kept = self.newest_kept(store, &all);
-                    if kept.as_ref().and_then(|v| v["commit"].as_str()) == latest {
-                        self.go_on_from(latest)?;
-                        return self.publish(store, tree, base, describe, index_head, None);
-                    }
-                }
-                if e.code == "closed" {
-                    self.forget(); // closed from elsewhere: what is here now is a new change
-                    self.save()?;
-                }
-                if e.code == "submodule" || e.code == "path" {
-                    let _ = fs::remove_file(self.gitdir.join(INDEX));
-                }
-                return Err(e);
+                return self.publish(store, tree, base, describe, index_head, None);
             }
         };
         if let Some(obj) = status.as_object_mut() {
@@ -150,6 +121,57 @@ impl WorkDir {
                 seq_after,
             }),
         })
+    }
+
+    /// Handle recoverable `op:"publish"` errors: `Ok(Some(p))` finishes the
+    /// publish without retrying, `Ok(None)` asks the caller to retry once
+    /// after state recovery, and `Err(e)` propagates the error after cleanup.
+    #[allow(clippy::too_many_arguments)]
+    fn recover_publish_error(
+        &mut self,
+        store: &Store,
+        e: Error,
+        change: &str,
+        tree: &str,
+        base: &str,
+        describe: &Describe,
+        index_head: Option<&str>,
+    ) -> Result<Option<Published>> {
+        // The newest version says exactly what we were about to record:
+        // a later publish of ours that was recorded and never noted here.
+        if e.code == "stale"
+            && let Some(latest) = e.data["latest"].as_str().filter(|l| !l.is_empty())
+            && let Ok(info) = store.git.commit_info(latest)
+            && info.tree == tree
+            && info.parents.first().map(String::as_str) == Some(base)
+        {
+            self.note_last_with_index(latest, tree, base, index_head)?;
+            if !describe.is_empty() {
+                return Ok(None);
+            }
+            return Ok(Some(Published {
+                version: None,
+                status: None,
+            }));
+        }
+        if e.code == "stale"
+            && let Some(all) = self.center_lost(store, change)?
+        {
+            let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
+            let kept = self.newest_kept(store, &all);
+            if kept.as_ref().and_then(|v| v["commit"].as_str()) == latest {
+                self.go_on_from(latest)?;
+                return Ok(None);
+            }
+        }
+        if e.code == "closed" {
+            self.forget(); // closed from elsewhere: what is here now is a new change
+            self.save()?;
+        }
+        if e.code == "submodule" || e.code == "path" {
+            let _ = fs::remove_file(self.gitdir.join(INDEX));
+        }
+        Err(e)
     }
 
     #[allow(clippy::too_many_arguments)]

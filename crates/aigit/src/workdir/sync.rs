@@ -103,27 +103,38 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
         // Next round: move HEAD, and publish the version on its new base.
     };
     // Everything this directory had is in main: the change is done.
+    finish_sync_outcome(store, wd, &mut out, &tree, &base, &main, round_status)?;
+    Ok(report_with(store, wd, out, true, false)?.0)
+}
+
+fn finish_sync_outcome(
+    store: &Store,
+    wd: &mut WorkDir,
+    out: &mut Outcome,
+    tree: &str,
+    base: &str,
+    main: &str,
+    round_status: Option<StatusSnap>,
+) -> Result<()> {
     let settled = base == main
         && out.pending.is_empty()
         && wd.state.unresolved.is_empty()
         && wd.state.merging.is_none();
-    if settled {
-        if let Some(ended) = end_if_done(
+    if settled
+        && let Some(ended) = end_if_done(
             store,
             wd,
-            &tree,
-            &main,
+            tree,
+            main,
             round_status.as_ref().map(|s| &s.value),
-        )? {
-            out.closed = Some((ended.change, ended.reason));
-            out.status = Some(ended.status);
-        } else {
-            out.status = round_status;
-        }
+        )?
+    {
+        out.closed = Some((ended.change, ended.reason));
+        out.status = Some(ended.status);
     } else {
         out.status = round_status;
     }
-    Ok(report_with(store, wd, out, true, false)?.0)
+    Ok(())
 }
 
 /// Whether `st` records a reverted landing whose revert commit is not yet an
