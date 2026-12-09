@@ -307,77 +307,13 @@ fn counterexample_23_write_lock_serializes_same_machine_write_and_hello() {
     );
 }
 
-/// 第 23 条（`alarm_clear_wipes_new_alarm`）：
-/// 清警报的 `client_alarms: []` 也受每机写锁保护：持锁期间同机换了会话并新报了 `apart:<m>`，
-/// 晚到的 `client_alarms: []` 拿到写锁后在检查会话时被 `stale_session` 拒掉，不得抹掉 `apart:<m>`；
-/// 克隆旧 `ConnSession` 重放同样被拒且保留 `apart:<m>`。
-#[test]
-fn counterexample_23_alarm_clear_waits_on_write_lock_and_cannot_wipe_new_apart() {
-    let w = World::new("upformal4-23-alarm");
-    let a = w.machine("alpha");
-    w.sync(&a);
-    let alpha_id = w.aigit(&a.repo, &["upstream", "status", "--json"]).json["machine"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let alpha_site = aigit_upstream::identity::client_site(&Git::discover(&a.repo, false).unwrap());
-
-    let mut serve1 = ServeProc::spawn(&w, &[]);
-    let h1 = serve1.rpc(json!({
-        "op": "hello",
-        "machine": alpha_id,
-        "since": null,
-        "site": alpha_site,
-    }));
-    assert_eq!(h1["ok"], true, "{h1}");
-
-    // 抢先持住 alpha 的每机写锁（模拟并发 hello 正在换会话）。
-    let write_lock_path = w
-        .server
-        .join("aigit")
-        .join("upstream")
-        .join("sessions")
-        .join(format!("{alpha_id}.write.lock"));
-    let lock = lock_exclusive(&write_lock_path).unwrap();
-
-    let clear_done = Arc::new(AtomicBool::new(false));
-    let clear_done_bg = Arc::clone(&clear_done);
-    let mid_bg = alpha_id.clone();
-    let site_bg = alpha_site.clone();
-    let t_clear = std::thread::spawn(move || {
-        let ans = serve1.rpc(json!({
-            "op": "client_alarms",
-            "machine": mid_bg,
-            "site": site_bg,
-            "client_alarms": [],
-        }));
-        clear_done_bg.store(true, Ordering::SeqCst);
-        (serve1, ans)
-    });
-
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        !clear_done.load(Ordering::SeqCst),
-        "第 23 条：client_alarms 写操作必须先拿每机写锁再检查会话与写库"
-    );
-
-    // 换会话并新报 apart:<alpha_id>，再释放写锁。
-    let st = ServerState::open(&w.server.join("aigit")).unwrap();
-    st.next_session(&alpha_id, "").unwrap();
-    let apart_key = format!("apart:{alpha_id}");
-    st.alarm(&apart_key, "pushed commit rewound", aigit_plugin_kit::now())
-        .unwrap();
-    drop(lock);
-
-    let (_serve1, clear_ans) = t_clear.join().unwrap();
-    assert_eq!(clear_ans["ok"], false, "{clear_ans}");
-    assert_eq!(clear_ans["error"], "stale_session", "{clear_ans}");
-    assert!(
-        st.alarms().unwrap().iter().any(|(k, _, _)| k == &apart_key),
-        "晚到的 client_alarms: [] 不得抹掉新报的 {apart_key}"
-    );
-
-    // 同步用克隆旧 ConnSession 重放 client_alarms: []，同样必须被 stale_session 拒掉且保留 apart。
+fn assert_cloned_session_alarm_clear_rejected(
+    w: &World,
+    st: &ServerState,
+    alpha_id: &str,
+    alpha_site: &str,
+    apart_key: &str,
+) {
     let mut run = Runner::new(&w.server);
     run.envs = w.env.clone();
     run.exe = Some(aigit_bin().into());
@@ -397,7 +333,7 @@ fn counterexample_23_alarm_clear_waits_on_write_lock_and_cannot_wipe_new_apart()
         &json!({"op": "hello", "machine": alpha_id, "since": null, "site": alpha_site}),
     );
     assert_eq!(h_new["ok"], true, "{h_new}");
-    st.alarm(&apart_key, "new apart after hello", aigit_plugin_kit::now())
+    st.alarm(apart_key, "new apart after hello", aigit_plugin_kit::now())
         .unwrap();
 
     let replay = srv.handle_in_session(
@@ -407,7 +343,65 @@ fn counterexample_23_alarm_clear_waits_on_write_lock_and_cannot_wipe_new_apart()
     assert_eq!(replay["ok"], false, "{replay}");
     assert_eq!(replay["error"], "stale_session", "{replay}");
     assert!(
-        st.alarms().unwrap().iter().any(|(k, _, _)| k == &apart_key),
+        st.alarms().unwrap().iter().any(|(k, _, _)| k == apart_key),
         "克隆旧会话重放 client_alarms: [] 不得抹掉 {apart_key}"
     );
+}
+
+/// 第 23 条（`alarm_clear_wipes_new_alarm`）：
+/// 清警报的 `client_alarms: []` 也受每机写锁保护：持锁期间同机换了会话并新报了 `apart:<m>`，
+/// 晚到的 `client_alarms: []` 拿到写锁后在检查会话时被 `stale_session` 拒掉，不得抹掉 `apart:<m>`；
+/// 克隆旧 `ConnSession` 重放同样被拒且保留 `apart:<m>`。
+#[test]
+fn counterexample_23_alarm_clear_waits_on_write_lock_and_cannot_wipe_new_apart() {
+    let w = World::new("upformal4-23-alarm");
+    let a = w.machine("alpha");
+    w.sync(&a);
+    let (alpha_id, alpha_site) = machine_id_and_site(&w, &a);
+
+    let mut serve1 = ServeProc::spawn(&w, &[]);
+    let h1 = serve1.rpc(json!({
+        "op": "hello", "machine": alpha_id, "since": null, "site": alpha_site,
+    }));
+    assert_eq!(h1["ok"], true, "{h1}");
+
+    let write_lock_path = w
+        .server
+        .join("aigit/upstream/sessions")
+        .join(format!("{alpha_id}.write.lock"));
+    let lock = lock_exclusive(&write_lock_path).unwrap();
+
+    let clear_done = Arc::new(AtomicBool::new(false));
+    let clear_done_bg = Arc::clone(&clear_done);
+    let mid_bg = alpha_id.clone();
+    let site_bg = alpha_site.clone();
+    let t_clear = std::thread::spawn(move || {
+        let ans = serve1.rpc(json!({
+            "op": "client_alarms", "machine": mid_bg, "site": site_bg, "client_alarms": [],
+        }));
+        clear_done_bg.store(true, Ordering::SeqCst);
+        (serve1, ans)
+    });
+
+    std::thread::sleep(Duration::from_millis(200));
+    let blocked = !clear_done.load(Ordering::SeqCst);
+    let st = ServerState::open(&w.server.join("aigit")).unwrap();
+    st.next_session(&alpha_id, "").unwrap();
+    let apart_key = format!("apart:{alpha_id}");
+    st.alarm(&apart_key, "pushed commit rewound", aigit_plugin_kit::now())
+        .unwrap();
+    drop(lock);
+
+    let (_serve1, clear_ans) = t_clear.join().unwrap();
+    assert!(
+        blocked,
+        "第 23 条：client_alarms 写操作必须先拿每机写锁再检查会话与写库"
+    );
+    assert_eq!(clear_ans["ok"], false, "{clear_ans}");
+    assert_eq!(clear_ans["error"], "stale_session", "{clear_ans}");
+    assert!(
+        st.alarms().unwrap().iter().any(|(k, _, _)| k == &apart_key),
+        "晚到的 client_alarms: [] 不得抹掉新报的 {apart_key}"
+    );
+    assert_cloned_session_alarm_clear_rejected(&w, &st, &alpha_id, &alpha_site, &apart_key);
 }

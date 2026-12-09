@@ -119,7 +119,7 @@ fn cancel_by_if_request_before_enqueue_permanently_blocks_request_id() {
 }
 
 #[test]
-fn cancel_by_if_request_for_queued_shared_replaced_and_held_entries() {
+fn cancel_by_if_request_for_queued_shared_and_replaced_entries() {
     let lab = Lab::new("cancel-withdraw-queued");
 
     // 1. Single queued entry canceled without `entry`; after 7-day cache removal,
@@ -128,8 +128,7 @@ fn cancel_by_if_request_for_queued_shared_replaced_and_held_entries() {
     let ask1 = json!({
         "op": "enqueue", "change": c1, "version": v1, "request_id": "up/mA/1/land/v1"
     });
-    let e1 = lab.request(ask1.clone());
-    let id1 = e1.json["entry"].as_i64().unwrap();
+    let id1 = lab.request(ask1.clone()).json["entry"].as_i64().unwrap();
 
     let c1_res = lab.request(json!({"op": "cancel", "if_request": "up/mA/1/land/v1"}));
     assert_eq!(c1_res.code, 0, "{}", c1_res.out);
@@ -206,8 +205,11 @@ fn cancel_by_if_request_for_queued_shared_replaced_and_held_entries() {
     assert_eq!(landed.json["state"], "landed", "{}", landed.out);
     assert_eq!(landed.json["withdrawn"], false, "{}", landed.out);
     assert_eq!(landed.json["queued"], true, "{}", landed.out);
+}
 
-    // 5. Holder hook (`ask_cancel: true`) is still consulted on cancel by if_request.
+#[test]
+fn cancel_by_if_request_consults_holder_hook() {
+    let lab = Lab::new("cancel-withdraw-holder");
     let flag = lab.root.join("deny-cancel");
     std::fs::write(&flag, "1").unwrap();
     lab.plugin(
@@ -226,8 +228,7 @@ fn cancel_by_if_request_for_queued_shared_replaced_and_held_entries() {
         ),
     );
     lab.name_plugin("aigit.preLand", "hold");
-    let (_w4, c4, e4) = queued(&lab, "w4", 8, "held");
-    let _ = (c4, e4);
+    let (_w4, _c4, _e4) = queued(&lab, "w4", 8, "held");
     let (c5, v5) = publish_line(&lab, "w5", 9, "held-rid");
     let id5 = lab
         .request(
