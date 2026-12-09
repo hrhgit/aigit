@@ -195,6 +195,7 @@ fn server_busy_stale_session_and_infra_stay_waiting_for_retry() {
     }
     // 下一轮恢复正常后成功排上并落地。
     m.pass(&mut link).unwrap();
+    link.conn.disconnect();
     w.server_queue_run();
     w.sync(&a);
     assert_eq!(w.server_landings(), vec![v1]);
@@ -218,6 +219,7 @@ fn server_busy_stale_session_and_infra_stay_waiting_for_retry() {
         );
     }
     m.pass(&mut link).unwrap();
+    link.conn.disconnect();
     w.server_queue_run();
     w.sync(&a);
     assert_eq!(w.local_entries(&a).last().unwrap()["state"], "landed");

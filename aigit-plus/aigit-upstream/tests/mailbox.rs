@@ -182,11 +182,11 @@ fn crashed_and_failed_mail_never_ack_done_and_surface_in_alarms() {
     );
 }
 
-// 回归 #54 与 M1：裸仓 `status` 不建库；`install --server`（或 `hello`）把 `server_machine` 缓存在
-// `server.db`，后续 `aigit upstream status` 不再起 `aigit request main` 也不建 `state.db`；
+// 回归 #54、M1 与 F-07 #1：裸仓 `status` 不建库、`install --server` 不建 `state.db`/`server.db`；
+// 服务器 `status` 每次从中心现取 `machine`（不再三级回退缓存）；
 // 信箱只经部分索引查未完成信，耗时不随历史已完成信件数增长。
 #[test]
-fn server_status_caches_machine_id_and_ignores_done_mail_volume() {
+fn server_status_reads_live_machine_id_and_ignores_done_mail_volume() {
     let w = World::new("status-perf");
     let bare = w.aigit(&w.server, &["upstream", "status", "--json"]).json;
     let machine = bare["machine"]
@@ -201,19 +201,10 @@ fn server_status_caches_machine_id_and_ignores_done_mail_volume() {
 
     w.aigit(&w.server, &["upstream", "install", "--server"]);
     assert!(
-        !w.server.join("aigit/upstream/state.db").exists(),
-        "服务器仓 install --server 不应建客户端 state.db"
+        !w.server.join("aigit/upstream/state.db").exists()
+            && !w.server.join("aigit/upstream/server.db").exists(),
+        "服务器仓 install --server 不应凭空建 state.db 或 server.db"
     );
-    let srv = aigit_upstream::server_state::ServerState::open_existing(&w.server.join("aigit"))
-        .unwrap()
-        .expect("install --server 应建 server.db");
-    assert_eq!(
-        srv.meta(aigit_upstream::server_state::SERVER_MACHINE_META)
-            .unwrap(),
-        Some(machine.clone()),
-        "install --server 应在 server.db 缓存 server_machine，后续 status 不再起 aigit request main"
-    );
-    drop(srv);
 
     // 灌入大量已完成信件 + 3 封未完成信件（默认 5000 封，全量 20000 封）。
     let done_count = if common::expensive() { 20_000 } else { 5_000 };
@@ -258,27 +249,14 @@ fn server_status_caches_machine_id_and_ignores_done_mail_volume() {
     tx.commit().unwrap();
     drop(conn);
 
-    // 把 AIGIT_EXE 换成不存在的路径：若 status 再次起 `aigit request main` 会直接丢掉 machine 或失败。
     let mut times = vec![];
     let mut last = serde_json::Value::Null;
     for _ in 0..5 {
         let t0 = std::time::Instant::now();
-        let out = w
-            .cmd(
-                std::path::Path::new(env!("CARGO_BIN_EXE_aigit-upstream")),
-                &w.server,
-            )
-            .args(["status", "--json"])
-            .env("AIGIT_EXE", w.root.join("no-such-aigit"))
-            .output()
-            .unwrap();
+        let out = w.aigit(&w.server, &["upstream", "status", "--json"]);
         times.push(t0.elapsed());
-        assert!(
-            out.status.success(),
-            "后续 status 不应再依赖 aigit 进程：{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        last = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+        last = out.json;
     }
     times.sort();
     let median = times[times.len() / 2];

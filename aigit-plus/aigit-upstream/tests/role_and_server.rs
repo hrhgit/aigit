@@ -295,12 +295,12 @@ fn machine_forget_clears_retired_alarms_and_apart_syncs_same_pass_and_unsynced_s
         "unsynced_stuck 文本输出应说清原因和怎么办：\n{stuck_text}"
     );
 
-    // M8：再让 alpha 看起来已掉线（last_seen 很久以前），验证 `machine ls` 与 `machine forget` 清理掉两类警报。
+    // M8：再让 alpha（常驻模式）看起来已掉线（last_seen 很久以前），验证 `machine ls` 与 `machine forget` 清理掉两类警报。
     let old = aigit_plugin_kit::now() - 600;
     {
         let conn = rusqlite::Connection::open(w.server.join("aigit/upstream/server.db")).unwrap();
         conn.execute(
-            "UPDATE machines SET last_seen=?1 WHERE machine_id=?2",
+            "UPDATE machines SET last_seen=?1, has_daemon=1 WHERE machine_id=?2",
             rusqlite::params![old, &alpha_id],
         )
         .unwrap();

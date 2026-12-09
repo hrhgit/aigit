@@ -28,6 +28,10 @@ pub struct Machine {
     pub server_ops: Option<Vec<String>>,
     /// 本机同步见过或处理过的最大信件编号（供常驻服务过滤本轮已收到的信箱推送）。
     pub seen_mail_id: i64,
+    /// 常驻服务自身持有的会话实例标识（仅在 `_daemon` 内设置；前台按需同步时为 `None`）。
+    pub daemon_instance: Option<String>,
+    /// 单轮 `pass` 内已现取的本机机器号（`pass` 结束即清，绝不跨轮复用旧缓存）。
+    pass_machine_id: Mutex<Option<String>>,
     /// 一轮同步内复用的本机 `aigit request --stream` 长流；每轮 `pass` 结束自动关闭。
     local_stream: Mutex<Option<Stream>>,
 }
@@ -95,6 +99,8 @@ impl Machine {
             mail_box: None,
             server_ops: None,
             seen_mail_id: 0,
+            daemon_instance: None,
+            pass_machine_id: Mutex::new(None),
             local_stream: Mutex::new(None),
         })
     }
@@ -108,20 +114,22 @@ impl Machine {
         }
     }
 
-    /// 本机中心的机器号：优先读缓存，没有就经本机流向中心 `{"op":"main"}` 查询并缓存，
-    /// 即使本机还没发过改动也能拿到（避免 `refs/aigit/upstream/in/unknown` 与首次连上禁信箱）。
+    /// 本机中心的机器号：每次从本机中心 `{"op":"main"}` 现取（单轮 `pass` 内复用本轮刚取的值，
+    /// 不读 `state.db` 旧缓存；`state.db` 里的 `machine` 仅用于 `refresh_local` 发现换号）。
     pub fn machine_id(&self) -> Result<Option<String>> {
-        if let Some(id) = self.state.meta(MACHINE_KEY)?
-            && !id.is_empty()
+        if let Some(id) = self
+            .pass_machine_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
         {
             return Ok(Some(id));
         }
         let info = self.local_raw(&json!({"op": "main"}));
-        if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty()) {
-            self.state.set_meta(MACHINE_KEY, id)?;
-            return Ok(Some(id.to_string()));
-        }
-        Ok(None)
+        Ok(info["machine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from))
     }
 
     /// 经复用的本机 `aigit request --stream` 发一句请求（断流时自动重开，与服务器侧规则一致）。
@@ -176,7 +184,15 @@ impl Machine {
         link: &mut dyn Link,
         cfg: &crate::config::Config,
     ) -> Result<Report> {
+        *self
+            .pass_machine_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         let res = self.pass_inner(link, cfg);
+        *self
+            .pass_machine_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.close_local_stream();
         res
     }
@@ -187,9 +203,13 @@ impl Machine {
         // 只看本机的配置，断网时也看。
         self.check_installed_with(cfg)?;
         let mut report = Report::default();
-        // 发 `hello` 前先核对本机中心当前的机器号（M14）：变了就更新缓存并提示重连长连接。
+        // 发 `hello` 前先核对本机中心当前的机器号（M14）：变了就更新上次所见、作废旧缓存并提示重连。
         let local_info = self.local_raw(&json!({"op": "main"}));
         let (id, local_changed) = crate::identity::refresh_local(self, &local_info)?;
+        *self
+            .pass_machine_id
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = (!id.is_empty()).then(|| id.clone());
         report.reconnect = local_changed;
         let first_sync = self.state.meta(SERVER_SEQ)?.is_none();
         let since = self.state.seq(SERVER_SEQ)?;
@@ -308,7 +328,18 @@ impl Machine {
         )
     }
 
-    fn send_hello(&self, link: &mut dyn Link, req: Value, record_alarms: bool) -> Result<Value> {
+    fn send_hello(
+        &self,
+        link: &mut dyn Link,
+        mut req: Value,
+        record_alarms: bool,
+    ) -> Result<Value> {
+        let (has_daemon, instance) =
+            crate::daemon::client_hello_identity(&self.git, self.daemon_instance.as_deref())?;
+        if let Some(obj) = req.as_object_mut() {
+            obj.insert("daemon".into(), json!(has_daemon));
+            obj.insert("instance".into(), json!(instance));
+        }
         let hello = link.call(req)?;
         if hello["ok"] != true && hello["error"] == "duplicate_machine" {
             let msg = hello["message"]
@@ -365,20 +396,21 @@ impl Machine {
 impl Machine {
     /// 比对本机和服务器的合并规则指纹（`merge.*` 配置和 `info/attributes`）：不一致记警报。
     fn check_merge_rules(&self, hello: &Value, local_info: &Value) -> Result<()> {
-        let Some(server) = hello["merge_rules"].as_str().filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
-        self.state.set_meta(UPSTREAM_MERGE_RULES_KEY, server)?;
-        let Some(local) = local_info["merge_rules"].as_str().filter(|s| !s.is_empty()) else {
-            return Ok(());
-        };
-        self.state.set_meta(MERGE_RULES_KEY, local)?;
-        if local == server {
-            self.state.clear_alarm("merge_rules_mismatch")
-        } else {
-            let text = merge_rules_mismatch_text(local, server);
-            self.state
-                .alarm("merge_rules_mismatch", &text, aigit_plugin_kit::now())
+        let server = hello["merge_rules"].as_str().filter(|s| !s.is_empty());
+        let local = local_info["merge_rules"].as_str().filter(|s| !s.is_empty());
+        if let Some(s) = server {
+            self.state.set_meta(UPSTREAM_MERGE_RULES_KEY, s)?;
+        }
+        if let Some(l) = local {
+            self.state.set_meta(MERGE_RULES_KEY, l)?;
+        }
+        match compare_merge_rules(local, server) {
+            MergeRulesCheck::Unknown => Ok(()),
+            MergeRulesCheck::Matched => self.state.clear_alarm("merge_rules_mismatch"),
+            MergeRulesCheck::Mismatch(text) => {
+                self.state
+                    .alarm("merge_rules_mismatch", &text, aigit_plugin_kit::now())
+            }
         }
     }
 
@@ -433,19 +465,26 @@ fn apart_alarms(state: &State) -> Result<Vec<String>> {
         .collect())
 }
 
-/// 本机中心的机器号：优先读 `state.db` 缓存，没有就向中心 `{"op":"main"}` 查询并写回缓存。
-pub fn resolve_machine_id(state: &State, run: &Runner) -> Result<Option<String>> {
-    if let Some(id) = state.meta(MACHINE_KEY)?
-        && !id.is_empty()
-    {
-        return Ok(Some(id));
+/// 合并规则指纹比对结果（同步与只读 `status` 共用这一个判定函数）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeRulesCheck {
+    /// 缺少本机或服务器任一方指纹，暂无法比对。
+    Unknown,
+    /// 两边指纹一致。
+    Matched,
+    /// 两边指纹不一致，附统一报警说明。
+    Mismatch(String),
+}
+
+/// 统一的合并规则指纹比对（纯函数，不写库）：`Machine::check_merge_rules` 与 `status` 共用。
+pub fn compare_merge_rules(local: Option<&str>, server: Option<&str>) -> MergeRulesCheck {
+    let local = local.filter(|s| !s.is_empty());
+    let server = server.filter(|s| !s.is_empty());
+    match (local, server) {
+        (Some(l), Some(s)) if l == s => MergeRulesCheck::Matched,
+        (Some(l), Some(s)) => MergeRulesCheck::Mismatch(merge_rules_mismatch_text(l, s)),
+        _ => MergeRulesCheck::Unknown,
     }
-    let info = run.request(&json!({"op": "main"}));
-    if let Some(id) = info["machine"].as_str().filter(|s| !s.is_empty()) {
-        state.set_meta(MACHINE_KEY, id)?;
-        return Ok(Some(id.to_string()));
-    }
-    Ok(None)
 }
 
 /// 回答是 `ok` 就给它，不然变成错误（错误码原样透传，缺码时兜底成 `"server"`）。

@@ -406,6 +406,7 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
 
     // 再正常同步一次：S21 扫 `unreported_mail` 补报，服务器回 `ok:true, changed:false`，幽灵警报立刻消失！
     aigit_upstream::down::mail(&mut m, &mut link).unwrap();
+    drop(link);
     let after = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
     assert!(
         !after["alarms"]

@@ -379,7 +379,6 @@ pub fn sync_versions(
             }
             continue;
         }
-        crate::compat::learn_machine_id_from_dir(m, &local_item["dir"])?;
         let srv_ver = srv_item
             .filter(|s| s["ok"] == true)
             .and_then(|s| s["version"]["commit"].as_str());

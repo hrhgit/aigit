@@ -4,7 +4,7 @@ use crate::Result;
 use crate::config::Config;
 use crate::db::{has_column, has_table, write_tx};
 use crate::link::Link;
-use crate::machine::{MACHINE_KEY, Machine};
+use crate::machine::Machine;
 use crate::role::Role;
 use aigit_plugin_kit::git::Git;
 use rusqlite::{Connection, OptionalExtension};
@@ -62,14 +62,28 @@ pub fn batch_server_open_fallback(link: &mut dyn Link) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容 `{"op":"main"}` 不返回 `machine` 的旧内核时删除）。
-/// 旧内核 `main` 未返回 `machine` 时，从本机改动的 `dir.machine` 学并缓存。
-pub fn learn_machine_id_from_dir(m: &Machine, dir: &Value) -> Result<()> {
-    if let Some(id) = dir["machine"].as_str()
-        && m.machine_id()?.as_deref() != Some(id)
-    {
-        m.state.set_meta(MACHINE_KEY, id)?;
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再有缺少 `machines.has_daemon` 或 `sessions.instance_id`
+/// 列的旧 `server.db` 时删除）。
+pub fn migrate_server_db(db: &Connection) -> Result<()> {
+    let need_daemon = !has_column(db, "machines", "has_daemon")?;
+    let need_inst = !has_column(db, "sessions", "instance_id")?;
+    if !need_daemon && !need_inst {
+        return Ok(());
     }
+    let tx = write_tx(db)?;
+    if need_daemon && !has_column(&tx, "machines", "has_daemon")? {
+        tx.execute(
+            "ALTER TABLE machines ADD COLUMN has_daemon INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    if need_inst && !has_column(&tx, "sessions", "instance_id")? {
+        tx.execute(
+            "ALTER TABLE sessions ADD COLUMN instance_id TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    tx.commit()?;
     Ok(())
 }
 

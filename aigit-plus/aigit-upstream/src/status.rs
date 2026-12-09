@@ -18,7 +18,6 @@ struct StatusFields {
     requests: Vec<Value>,
     mail: Vec<Value>,
     machines: Vec<Value>,
-    machine: Option<String>,
     local_merge_rules: Option<String>,
     upstream_merge_rules: Option<String>,
     last_ok: Option<i64>,
@@ -37,6 +36,16 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
     let run = Runner::new(&git.common_dir);
     let now = aigit_plugin_kit::now();
     let alarm_after = cfg.alarm_after()?;
+    // 机器号与本机合并规则指纹统一从中心现取一次（不读 state.db/server.db 缓存、不再三级回退）。
+    let main_info = run.request(&json!({"op": "main"}));
+    let live_machine = main_info["machine"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let live_merge_rules = main_info["merge_rules"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(String::from);
 
     let mut alarms: Vec<Value> = role_info
         .conflicts
@@ -45,12 +54,16 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         .collect();
 
     let f = match role_info.role {
-        Role::Client => collect_client_fields(git, &run, role_info.remote.is_some(), &mut alarms)?,
-        Role::Server => collect_server_fields(git, &run, alarm_after, &mut alarms)?,
-        Role::Standalone => StatusFields {
-            machine: read_live_machine_id(&run),
-            ..Default::default()
-        },
+        Role::Client => collect_client_fields(
+            git,
+            &run,
+            role_info.remote.is_some(),
+            live_machine.as_deref(),
+            live_merge_rules.as_deref(),
+            &mut alarms,
+        )?,
+        Role::Server => collect_server_fields(git, alarm_after, &mut alarms)?,
+        Role::Standalone => StatusFields::default(),
     };
 
     let running = if role_info.role == Role::Client {
@@ -67,7 +80,7 @@ pub fn collect_with_config(git: &Git, cfg: &Config) -> Result<Value> {
         "running": running,
         "main": run.rev(MAIN_REF)?,
         "upstream_main": f.upstream_main,
-        "machine": f.machine,
+        "machine": live_machine,
         "merge_rules": f.local_merge_rules,
         "upstream_merge_rules": f.upstream_merge_rules,
         "last_ok": f.last_ok,
@@ -84,27 +97,24 @@ fn collect_client_fields(
     git: &Git,
     run: &Runner,
     has_remote: bool,
+    live_machine: Option<&str>,
+    live_merge_rules: Option<&str>,
     alarms: &mut Vec<Value>,
 ) -> Result<StatusFields> {
     let mut f = StatusFields::default();
     let st = State::open_readonly(&git.data_dir)?;
-    let mut cached_machine = None;
     if let Some(st) = st.as_ref() {
         for (kind, text, since) in st.alarms()? {
             alarms.push(json!({"kind": kind, "text": text, "since": since}));
         }
         collect_local_mail_alarms(st, alarms)?;
-        cached_machine = st
-            .meta(crate::machine::MACHINE_KEY)?
-            .filter(|s| !s.is_empty());
-        let (l, u) = collect_merge_rules(st, run, has_remote, alarms)?;
+        let (l, u) = collect_merge_rules(st, live_merge_rules, alarms)?;
         f.local_merge_rules = l;
         f.upstream_merge_rules = u;
         f.last_ok = st.meta("last_ok")?.and_then(|s| s.parse::<i64>().ok());
     }
-    f.machine = cached_machine.or_else(|| read_live_machine_id(run));
     let stuck_kind = stuck_settling_reason(alarms);
-    f.requests = collect_client_requests(st.as_ref(), run, f.machine.as_deref(), stuck_kind)?;
+    f.requests = collect_client_requests(st.as_ref(), run, live_machine, stuck_kind)?;
     f.upstream_main = if has_remote {
         run.rev(crate::up::UPSTREAM_MAIN)?
     } else {
@@ -115,33 +125,16 @@ fn collect_client_fields(
 
 fn collect_server_fields(
     git: &Git,
-    run: &Runner,
     alarm_after: Duration,
     alarms: &mut Vec<Value>,
 ) -> Result<StatusFields> {
     let mail = collect_mail_status(git, alarm_after, alarms)?;
-    let (machines, cached_srv_machine) = collect_server_status(git, alarm_after, alarms)?;
-    let machine = match cached_srv_machine {
-        Some(id) => Some(id),
-        None => State::open_readonly(&git.data_dir)?
-            .and_then(|st| st.meta(crate::machine::MACHINE_KEY).ok().flatten())
-            .filter(|s| !s.is_empty())
-            .or_else(|| read_live_machine_id(run)),
-    };
+    let machines = collect_server_status(git, alarm_after, alarms)?;
     Ok(StatusFields {
         mail,
         machines,
-        machine,
         ..Default::default()
     })
-}
-
-fn read_live_machine_id(run: &Runner) -> Option<String> {
-    let info = run.request(&json!({"op": "main"}));
-    info["machine"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-        .map(String::from)
 }
 
 fn stuck_settling_reason(alarms: &[Value]) -> Option<&'static str> {
@@ -322,19 +315,16 @@ fn collect_mail_status(
     Ok(list.iter().map(|m| m.to_summary_json()).collect())
 }
 
-/// 服务器本地只读状态：从已有 `server.db` 读取多机警报（`duplicate_machine:*`、`apart:*`）与已接入机器，
-/// 对超过 `alarmAfter` 未同步的机器生成 `machine_offline:<id>` 警报，顺带返回缓存的服务器机器号。
+/// 服务器本地只读状态：从已有 `server.db` 读取多机警报（`duplicate_machine:*`、`apart:*`、`client_apart:*`）
+/// 并与 `machine_cmd::collect_machines` 共用同一份机器列表生成与掉线判断。
 fn collect_server_status(
     git: &Git,
     alarm_after: Duration,
     alarms: &mut Vec<Value>,
-) -> Result<(Vec<Value>, Option<String>)> {
+) -> Result<Vec<Value>> {
     let Some(srv) = ServerState::open_readonly(&git.data_dir)? else {
-        return Ok((vec![], None));
+        return Ok(vec![]);
     };
-    let cached_machine = srv
-        .meta(crate::server_state::SERVER_MACHINE_META)?
-        .filter(|s| !s.is_empty());
     for (kind, text, since) in srv.alarms()? {
         let mut obj = json!({"kind": kind, "text": text, "since": since});
         if let Some(mid) = kind
@@ -346,74 +336,40 @@ fn collect_server_status(
         }
         alarms.push(obj);
     }
-    let list = srv.machines()?;
-    if list.is_empty() {
-        return Ok((vec![], cached_machine));
-    }
-    let now = aigit_plugin_kit::now();
-    let mut out = Vec::with_capacity(list.len());
-    for m in list {
-        let waited = now.saturating_sub(m.last_seen);
-        let offline = m.last_seen > 0 && alarm_elapsed(waited, alarm_after);
-        if offline {
-            alarms.push(json!({
-                "kind": format!("machine_offline:{}", m.machine_id),
-                "text": format!(
-                    "机器 {}（{}）已 {} 秒未同步：对方可能掉线或停服（若已退役请运行 aigit upstream machine forget {}）",
-                    aigit_plugin_kit::short_id(&m.machine_id),
-                    m.site,
-                    waited,
-                    aigit_plugin_kit::short_id(&m.machine_id)
-                ),
-                "since": m.last_seen,
-                "machine": m.machine_id,
-                "site": m.site,
-                "waited": waited,
-            }));
-        }
-        out.push(json!({
-            "machine": m.machine_id,
-            "site": m.site,
-            "first_seen": m.first_seen,
-            "last_seen": m.last_seen,
-            "offline": offline,
-        }));
-    }
-    Ok((out, cached_machine))
+    let (machines, offline_alarms) =
+        crate::machine_cmd::collect_machines(&srv, alarm_after, aigit_plugin_kit::now())?;
+    alarms.extend(offline_alarms);
+    Ok(machines)
 }
 
+/// 严格只读的合并规则比对：与同步共用 `crate::machine::compare_merge_rules`，绝不写库。
 fn collect_merge_rules(
     state: &State,
-    run: &Runner,
-    has_remote: bool,
+    live_local: Option<&str>,
     alarms: &mut Vec<Value>,
 ) -> Result<(Option<String>, Option<String>)> {
     let upstream_merge_rules = state
         .meta(crate::machine::UPSTREAM_MERGE_RULES_KEY)?
         .filter(|s| !s.is_empty());
-    let local_merge_rules = if has_remote && upstream_merge_rules.is_some() {
-        let info = run.request(&json!({"op": "main"}));
-        info["merge_rules"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or(state
-                .meta(crate::machine::MERGE_RULES_KEY)?
-                .filter(|s| !s.is_empty()))
-    } else {
-        state
-            .meta(crate::machine::MERGE_RULES_KEY)?
-            .filter(|s| !s.is_empty())
-    };
-    if let (Some(local), Some(server)) = (&local_merge_rules, &upstream_merge_rules) {
-        if local == server {
+    let local_merge_rules = live_local.map(String::from).or(state
+        .meta(crate::machine::MERGE_RULES_KEY)?
+        .filter(|s| !s.is_empty()));
+    match crate::machine::compare_merge_rules(
+        local_merge_rules.as_deref(),
+        upstream_merge_rules.as_deref(),
+    ) {
+        crate::machine::MergeRulesCheck::Unknown => {}
+        crate::machine::MergeRulesCheck::Matched => {
             alarms.retain(|a| a["kind"] != "merge_rules_mismatch");
-        } else if !alarms.iter().any(|a| a["kind"] == "merge_rules_mismatch") {
-            alarms.push(json!({
-                "kind": "merge_rules_mismatch",
-                "text": crate::machine::merge_rules_mismatch_text(local, server),
-                "since": aigit_plugin_kit::now(),
-            }));
+        }
+        crate::machine::MergeRulesCheck::Mismatch(text) => {
+            if !alarms.iter().any(|a| a["kind"] == "merge_rules_mismatch") {
+                alarms.push(json!({
+                    "kind": "merge_rules_mismatch",
+                    "text": text,
+                    "since": aigit_plugin_kit::now(),
+                }));
+            }
         }
     }
     Ok((local_merge_rules, upstream_merge_rules))

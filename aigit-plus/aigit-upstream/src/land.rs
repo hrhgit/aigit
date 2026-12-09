@@ -14,7 +14,7 @@ use crate::Result;
 use crate::config::Config;
 use crate::link::Link;
 use crate::local::State;
-use crate::machine::{MACHINE_KEY, Machine, try_acquire_pass_lock};
+use crate::machine::{Machine, try_acquire_pass_lock};
 use crate::pipe::PipeLink;
 use crate::run::Runner;
 use crate::up::ALLOW_CANCEL_ENV;
@@ -135,16 +135,17 @@ fn read_local_in_hook(git: &Git, req: Value) -> Value {
     run.request(&req)
 }
 
-/// 只读检查交接表里的拒绝原因或 `want_cancel`（支持新旧两种请求号）。
+/// 只读检查交接表里的拒绝原因或 `want_cancel`（本机号现取，支持新旧两种请求号）。
 fn lookup_readonly_notes(git: &Git, ask: &LocalAsk) -> Result<(Option<String>, bool)> {
     let Some(st) = State::open_readonly(&git.data_dir)? else {
         return Ok((None, false));
     };
-    let Some(mid) = st.meta(MACHINE_KEY)?.filter(|s| !s.is_empty()) else {
+    let local_main = read_local_in_hook(git, json!({"op": "main"}));
+    let Some(mid) = local_main["machine"].as_str().filter(|s| !s.is_empty()) else {
         return Ok((None, false));
     };
-    let rid = ask.request_id(&mid);
-    let legacy = ask.legacy_request_id(&mid);
+    let rid = ask.request_id(mid);
+    let legacy = ask.legacy_request_id(mid);
     let denial = match st.denial(&rid)? {
         Some(why) => Some(why),
         None if legacy != rid => st.denial(&legacy)?,
@@ -307,10 +308,14 @@ fn pre_land_cancel(
         Err(e) => return Ok(Decision::InfraDeny(e.message)),
     };
 
-    let machine = match Machine::from_git(git.clone()) {
+    let mut machine = match Machine::from_git(git.clone()) {
         Ok(m) => m,
         Err(e) => return Ok(Decision::InfraDeny(e.message)),
     };
+    machine
+        .run
+        .envs
+        .push(("AIGIT_NO_RUNNER".into(), "1".into()));
     let res = match custom_link {
         Some(link) => confirm_cancel_on_link(&machine, link, &machine_id, &ask),
         None => connect_and_confirm_cancel(git, config, &machine, &machine_id, &ask),

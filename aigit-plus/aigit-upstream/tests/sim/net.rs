@@ -129,11 +129,13 @@ impl<'a> FakeLink<'a> {
         self.steps += 1;
         if let Some(b) = self.budget.as_mut() {
             if *b == 0 {
+                self.session.disconnect();
                 return Err(LinkError::Down("本机服务被杀了".into()));
             }
             *b -= 1;
         }
         if self.down {
+            self.session.disconnect();
             return Err(LinkError::Down("断网".into()));
         }
         Ok(())
@@ -172,6 +174,7 @@ impl Link for FakeLink<'_> {
         let op = req["op"].as_str().unwrap_or("").to_string();
         if self.drop_req_of.as_deref() == Some(op.as_str()) {
             self.drop_req_of = None;
+            self.session.disconnect();
             return Err(LinkError::Down(format!("{op} 到达服务器前断了")));
         }
         let mut net = self.net.borrow_mut();
@@ -207,11 +210,13 @@ impl Link for FakeLink<'_> {
         let op = req["op"].as_str().unwrap_or("").to_string();
         if self.lose_answer_of.as_deref() == Some(op.as_str()) {
             self.lose_answer_of = None;
+            self.session.disconnect();
             return Err(LinkError::Down(format!("{op} 送上去之后断了")));
         }
         let op = req["op"].as_str().unwrap_or("").to_string();
         if self.drop_req_of.as_deref() == Some(op.as_str()) {
             self.drop_req_of = None;
+            self.session.disconnect();
             return Err(LinkError::Down(format!("{op} 到达服务器前断了")));
         }
         let mut net = self.net.borrow_mut();
@@ -238,6 +243,7 @@ impl Link for FakeLink<'_> {
     fn fault(&mut self, at: &str) -> LinkResult<()> {
         if self.crash_at.as_deref() == Some(at) {
             self.crash_at = None;
+            self.session.disconnect();
             return Err(LinkError::Down(format!("本机服务在 {at} 被杀了")));
         }
         self.step()

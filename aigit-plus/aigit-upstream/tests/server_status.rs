@@ -202,11 +202,11 @@ fn server_aigit_status_surfaces_mail_offline_duplicate_and_apart_alarms() {
     );
     assert_eq!(d_fail.code, 0, "{} {}", d_fail.out, d_fail.err);
 
-    // 2. 机器掉线：超过 alarmAfter 未同步 -> machine_offline:<alpha_id>，不可 dismiss；重连后自动清除。
+    // 2. 机器掉线（常驻模式）：超过 alarmAfter 未同步 -> machine_offline:<alpha_id>，不可 dismiss；重连后自动清除。
     {
         let conn = rusqlite::Connection::open(w.server.join("aigit/upstream/server.db")).unwrap();
         conn.execute(
-            "UPDATE machines SET last_seen=?1 WHERE machine_id=?2",
+            "UPDATE machines SET last_seen=?1, has_daemon=1 WHERE machine_id=?2",
             rusqlite::params![old, &alpha_id],
         )
         .unwrap();
@@ -230,7 +230,7 @@ fn server_aigit_status_surfaces_mail_offline_duplicate_and_apart_alarms() {
         "机器重新同步后 machine_offline 应自动清除：{kinds_back:?}"
     );
 
-    // 3. duplicate_machine：另一台机器复用了 alpha 的机器号来连服务器 -> 服务器报警且可 dismiss。
+    // 3. duplicate_machine：另一台机器复用了 alpha 的机器号，两边来回交替（A->B->A） -> 服务器报警且可 dismiss。
     let b = w.machine("beta");
     {
         let conn = rusqlite::Connection::open(b.repo.join(".git/aigit/state.db")).unwrap();
@@ -240,8 +240,10 @@ fn server_aigit_status_surfaces_mail_offline_duplicate_and_apart_alarms() {
         )
         .unwrap();
     }
-    let dup_run = w.aigit(&b.repo, &["upstream", "--json"]);
-    assert_ne!(dup_run.code, 0, "重复机器号应被拒绝：{}", dup_run.out);
+    // 第一次从 beta 同步视为单次搬家（A->B），随后 alpha 再次同步（B->A）立刻判拷贝报 duplicate_machine。
+    w.sync(&b);
+    let dup_run = w.aigit(&a.repo, &["upstream", "--json"]);
+    assert_ne!(dup_run.code, 0, "两地交替同号应被拒绝：{}", dup_run.out);
     let dup_kind = format!("duplicate_machine:{alpha_id}");
     let st_dup = w.ok(&srv_wt, &["status"]);
     let kinds_dup = alarm_kinds(upstream_plugin(&st_dup));
@@ -256,6 +258,12 @@ fn server_aigit_status_surfaces_mail_offline_duplicate_and_apart_alarms() {
         !alarm_kinds(upstream_plugin(&st_dup_after)).contains(&dup_kind),
         "dismiss 后 duplicate_machine 应消失"
     );
+    // 清理 beta 的克隆历史以便步骤 4 中 alpha 恢复正常同步。
+    let _ = w.aigit(
+        &w.server,
+        &["upstream", "machine", "forget", &alpha_id[..8], "--json"],
+    );
+    w.sync(&a);
 
     // 4. apart：alpha 的 main 分支和服务器主干冲突 -> 服务器报警 apart:<alpha_id>，不可 dismiss；reset + 同步后自动清除。
     std::fs::write(srv_wt.join("f1.txt"), "server-conflict\n").unwrap();

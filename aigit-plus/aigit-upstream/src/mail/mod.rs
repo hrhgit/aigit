@@ -322,6 +322,28 @@ impl MailBox {
         }
     }
 
+    /// 把发往已注销机器的所有未完成（`new`/`taken`）信标成 `aborted`，不再报 `mail:stale`。
+    pub fn abort_for_machine(&self, machine: &str, reason: &str) -> Result<Vec<i64>> {
+        let tx = write_tx(&self.db)?;
+        let ids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM mail WHERE machine=?1 AND state IN ('new', 'taken') ORDER BY id",
+            )?;
+            let rows = stmt.query_map([machine], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !ids.is_empty() {
+            let now = aigit_plugin_kit::now();
+            tx.execute(
+                "UPDATE mail SET state='aborted', result=?2, updated=?3 \
+                 WHERE machine=?1 AND state IN ('new', 'taken')",
+                params![machine, reason, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
     /// 把一封异常信（`failed`/`aborted`/`dir_gone` 或不认识的状态）记为已清，保留行作审计记录。
     /// 仍是 `new`/`taken` 或已 `done` 时显式拒绝。
     pub fn dismiss(&self, id: i64, expected_state: &str) -> Result<String> {

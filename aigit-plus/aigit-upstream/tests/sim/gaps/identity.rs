@@ -245,7 +245,7 @@ fn m14_local_machine_id_change_updates_before_hello_and_flags_reconnect() {
     );
 }
 
-// M14-B：两台机器同号（拷贝了 `.git/aigit/state.db`）或与服务器同号：
+// M14-B：两台机器同号（拷贝了 `.git/aigit/state.db`）交替同步（A->B->A）或与服务器同号：
 // 必须报警并拒绝同步，且说明修法（重建中心），不偷跑对方信件。
 #[test]
 fn m14_duplicate_machine_id_alarms_and_refuses_sync() {
@@ -255,43 +255,49 @@ fn m14_duplicate_machine_id_alarms_and_refuses_sync() {
     let id0 = state(&sim, 0).meta(MACHINE_KEY).unwrap().unwrap();
     let ca = sim.w.change(&sim.ms[0]);
     let data = sim.server.git.data_dir.clone();
-    // 给 M0 放一封信。
+
+    // 模拟把 M0 的 `.git/aigit/state.db` 拷贝到 M1（使两机同号）。
+    // 先让 M1 在自己的目录里发一个改动并同步一次（单次换位 A->B 视作搬家），
+    // 再给 M1 放一封信，随后 M0 同步回来（B->A 立刻判拷贝报 duplicate_machine），绝不偷跑 M1 的信。
+    set_center_machine_id(&sim.ms[1].repo.join(".git/aigit"), &id0);
+    sim.w.edit(&sim.ms[1], "f1.txt", 1, "b");
+    let cb = sim.w.change(&sim.ms[1]);
+    sim.pass(1, Faults::none(), None).unwrap();
+
     let put = aigit_upstream::at::at_with(
         &sim.server.run,
         &data,
-        &ca,
-        &["count".into(), "for-m0".into()],
+        &cb,
+        &["count".into(), "for-m1".into()],
     )
     .unwrap();
     let mail_id = put["mail"].as_i64().unwrap();
 
-    // 模拟把 M0 的 `.git/aigit/state.db` 拷贝到 M1（使两机同号）。
-    set_center_machine_id(&sim.ms[1].repo.join(".git/aigit"), &id0);
-
-    let err = sim.pass(1, Faults::none(), None).unwrap_err();
+    let err = sim.pass(0, Faults::none(), None).unwrap_err();
     assert!(
         err.contains("duplicate_machine") && err.contains("重建中心"),
-        "两机同号必须拒绝同步并说明重建中心：{err}"
+        "两机交替同号必须拒绝同步并说明重建中心：{err}"
     );
     assert!(
-        alarm_kinds(&sim, 1).contains(&"duplicate_machine".to_string()),
-        "M1 应记 duplicate_machine 警报：{:?}",
-        alarm_kinds(&sim, 1)
+        alarm_kinds(&sim, 0).contains(&"duplicate_machine".to_string()),
+        "M0 应记 duplicate_machine 警报：{:?}",
+        alarm_kinds(&sim, 0)
     );
     let mb = aigit_upstream::mail::MailBox::open(&data).unwrap();
     assert_eq!(
         mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
         Some("new"),
-        "被拒绝的同号机器不能偷跑 M0 的信"
+        "被拒绝的同号机器不能偷跑信件"
     );
 
-    // M0 自身仍可正常收信执行。
-    sim.pass(0, Faults::none(), None).unwrap();
+    // M1 处于当前登记位置仍可正常收信执行。
+    sim.pass(1, Faults::none(), None).unwrap();
     assert_eq!(sim.w.count_log().len(), 1);
     assert_eq!(
         mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
         Some("done")
     );
+    let _ = ca;
 
     // 场景 2：客户端与服务器同号也必须拒绝同步。
     let srv_id = sim

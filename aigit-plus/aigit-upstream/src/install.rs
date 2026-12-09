@@ -157,14 +157,6 @@ pub fn install_server(git: &Git) -> Result<Value> {
     let mut changed = set_role(git, "server")?;
     let v = aigit_plugin_kit::aigit::set_points(&git.common_dir, NAME, &["--status"], true)?;
     changed |= v["changed"] == true;
-    // 在写命令里顺手缓存 server_machine 到 server.db，后续只读 status 不必重复起 aigit request main。
-    let run = crate::run::Runner::new(&git.common_dir);
-    let main_info = run.request(&json!({"op": "main"}));
-    if let Some(mid) = main_info["machine"].as_str().filter(|s| !s.is_empty())
-        && let Ok(srv) = crate::server_state::ServerState::open(&git.data_dir)
-    {
-        let _ = srv.set_meta(crate::server_state::SERVER_MACHINE_META, mid);
-    }
     Ok(json!({"ok": true, "installed": true, "changed": changed, "role": "server"}))
 }
 

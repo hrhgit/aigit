@@ -32,12 +32,7 @@ impl LocalWatcher {
         let me = last["machine"]
             .as_str()
             .filter(|s| !s.is_empty())
-            .map(String::from)
-            .or_else(|| {
-                crate::local::State::open(data_dir)
-                    .ok()
-                    .and_then(|s| crate::machine::resolve_machine_id(&s, &run).ok().flatten())
-            });
+            .map(String::from);
         // 从现在的最后一个事件之后开始看（O(1) 拿尾序号，不拉 10 万条历史事件）。
         let at = last["last_event"].as_i64().unwrap_or_else(|| {
             crate::local::State::open(data_dir)
@@ -175,6 +170,7 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
     let pid = std::process::id();
     crate::compat::cleanup_legacy_daemon_pid(&dir(git));
     let mut machine = Machine::from_git(git.clone())?;
+    machine.daemon_instance = Some(guard.instance().to_string());
     // 等 state.db 完成建表后再向 daemon.lock 写 PID，让 `start` 返回后紧跟的只读 `status` 立即可读。
     guard.publish_pid(&machine.state, pid)?;
     let local = watch_local(git);

@@ -209,6 +209,8 @@ fn in_place_replace_cancel_never_kills_newer_version_and_cancels_superseded_old(
         Decision::Allow,
         "S5: 新版 v2 在送出前取消应放行"
     );
+    // 结束进程内模拟连接，释放服务器端活跃会话锁后再起真实 `w.sync`。
+    drop(link);
     let cancel_v2 = w.aigit(
         &a.repo,
         &["queue", "cancel", &entry_id.to_string(), "--json"],

@@ -23,8 +23,20 @@ use std::time::Duration;
 /// 测试用：设了就不自动拉起本机服务（`start` 照样能起）。
 pub const NO_DAEMON_ENV: &str = "AIGIT_UPSTREAM_NO_DAEMON";
 
-/// 供 Windows（强制文件锁阻塞跨进程读锁文件）回退读取的进程号元信息键。
+/// 供 Windows（强制文件锁阻塞跨进程读锁文件）回退读取的进程号与实例标识元信息键。
 pub(super) const DAEMON_PID_META: &str = "daemon_pid";
+pub(super) const DAEMON_INSTANCE_META: &str = "daemon_instance";
+
+/// 生成一次性的客户端会话实例标识（区分同主机同路径拷贝的并发连接，每次进程启动或按需同步唯一）。
+pub fn fresh_instance_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("i-{}-{nanos:x}-{seq}", std::process::id())
+}
 
 pub(super) fn dir(git: &Git) -> PathBuf {
     git.data_dir.join("upstream")
@@ -42,8 +54,8 @@ fn write_lock_pid(mut file: &File, pid: u32) -> Result<()> {
     Ok(())
 }
 
-/// 在已确认 `daemon.lock` 被占着时读取锁持有者的 PID；仅在读锁文件报系统错误（如 Windows 强制锁）
-/// 时只读回退 `state.db`。只信活着的进程号，否则返回 0 表示“正在启动”。
+/// 在已确认 `daemon.lock` 被占着时读取锁持有者的 PID；仅在读锁文件报系统错误
+/// （如 Windows 强制锁）时只读回退 `state.db`。只信活着的进程号，否则返回 0 表示“正在启动”。
 fn read_live_pid(path: &std::path::Path, git: &Git) -> u32 {
     let raw = match File::open(path).and_then(|mut f| {
         let mut text = String::new();
@@ -65,10 +77,11 @@ fn read_live_pid(path: &std::path::Path, git: &Git) -> u32 {
     }
 }
 
-/// 持有 `daemon.lock` 的守卫（走 kit `FileLock`）：只有持锁进程写 PID，放锁前先清文件与 `state.db` 里的 PID。
+/// 持有 `daemon.lock` 的守卫（走 kit `FileLock`）：只有持锁进程写 PID/实例号，放锁前先清文件与 `state.db` 元信息。
 pub(super) struct DaemonLock {
     lock: FileLock,
     data_dir: PathBuf,
+    instance: String,
 }
 
 impl DaemonLock {
@@ -81,22 +94,29 @@ impl DaemonLock {
         Ok(Some(Self {
             lock,
             data_dir: git.data_dir.clone(),
+            instance: fresh_instance_id(),
         }))
     }
 
-    /// 持锁期间把当前进程 PID 写入 `state.db` 与 `daemon.lock`。
+    pub(super) fn instance(&self) -> &str {
+        &self.instance
+    }
+
+    /// 持锁期间把当前进程 PID 与实例号写入 `state.db`，并把纯 PID 写入 `daemon.lock`。
     pub(super) fn publish_pid(&self, state: &crate::local::State, pid: u32) -> Result<()> {
         let _ = state.set_meta(DAEMON_PID_META, &pid.to_string());
+        let _ = state.set_meta(DAEMON_INSTANCE_META, &self.instance);
         write_lock_pid(self.lock.file(), pid)
     }
 }
 
 impl Drop for DaemonLock {
     fn drop(&mut self) {
-        // 先清空 PID 再由 `self.lock` 的 Drop 显式 `unlock()`，避免后任或读者看到上一任的 PID。
+        // 先清空 PID 与实例号再由 `self.lock` 的 Drop 显式 `unlock()`，避免后任或读者看到上一任残留。
         let _ = self.lock.file().set_len(0);
         if let Ok(st) = crate::local::State::open(&self.data_dir) {
             let _ = st.delete_meta(DAEMON_PID_META);
+            let _ = st.delete_meta(DAEMON_INSTANCE_META);
         }
     }
 }
@@ -109,6 +129,31 @@ pub fn running(git: &Git) -> Result<Option<u32>> {
         return Ok(None);
     }
     Ok(Some(read_live_pid(&path, git)))
+}
+
+/// 若本机常驻服务正在运行且 PID 存活，只读返回其 `instance`（供同机前台/取消复用，避免误判双会话）。
+pub fn running_instance(git: &Git) -> Result<Option<String>> {
+    let path = lock_path(git);
+    if !probe_lock_busy(&path)? || read_live_pid(&path, git) == 0 {
+        return Ok(None);
+    }
+    Ok(crate::local::State::open_readonly(&git.data_dir)?
+        .and_then(|s| s.meta(DAEMON_INSTANCE_META).ok().flatten())
+        .filter(|s| !s.trim().is_empty()))
+}
+
+/// 统一计算本次 `hello` 应携带的 `(是否有常驻服务, 会话实例号)`。
+pub(crate) fn client_hello_identity(
+    git: &Git,
+    own_daemon_instance: Option<&str>,
+) -> Result<(bool, String)> {
+    if let Some(inst) = own_daemon_instance.filter(|s| !s.is_empty()) {
+        return Ok((true, inst.to_string()));
+    }
+    if let Some(inst) = running_instance(git)? {
+        return Ok((true, inst));
+    }
+    Ok((false, fresh_instance_id()))
 }
 
 /// 起本机服务（已经在跑就什么也不做）。返回它的进程号。
@@ -277,12 +322,18 @@ mod tests {
         let guard = DaemonLock::acquire(&git).unwrap().expect("acquire");
         write_lock_pid(guard.lock.file(), 99_999_999).unwrap();
         assert_eq!(running(&git).unwrap(), Some(0));
+        assert_eq!(running_instance(&git).unwrap(), None);
 
         // 3. 持锁且写了活着进程的 PID：running 返回该 PID；放锁后锁文件与 state.db 元信息一并清空。
         let state = crate::local::State::open(&data_dir).unwrap();
         let me = std::process::id();
+        let inst = guard.instance().to_string();
         guard.publish_pid(&state, me).unwrap();
         assert_eq!(running(&git).unwrap(), Some(me));
+        assert_eq!(
+            running_instance(&git).unwrap().as_deref(),
+            Some(inst.as_str())
+        );
         assert_eq!(
             state.meta(DAEMON_PID_META).unwrap().as_deref(),
             Some(me.to_string().as_str())
@@ -290,8 +341,10 @@ mod tests {
 
         drop(guard);
         assert_eq!(running(&git).unwrap(), None);
+        assert_eq!(running_instance(&git).unwrap(), None);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
         assert_eq!(state.meta(DAEMON_PID_META).unwrap(), None);
+        assert_eq!(state.meta(DAEMON_INSTANCE_META).unwrap(), None);
 
         let _ = std::fs::remove_dir_all(&root);
     }
