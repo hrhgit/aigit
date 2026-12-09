@@ -48,8 +48,9 @@ fn make_aigit_logger(dir: &Path, log_file: &Path) -> std::path::PathBuf {
     wrapper
 }
 
-// 写文件之后，插件自己不起 git：仓库在哪里它自己找，HEAD 在哪个提交读 aigit 的回答，
-// 配置只在要用的时候读。剩下的一个是 aigit 读文件、写索引的（索引的树在进程里写）。
+// 写文件之后，插件自己和有库模式下的 `aigit publish --path` 都不起 git：
+// 仓库在哪里插件自己找，HEAD 读 aigit 的回答，配置只在要用时读，
+// `publish --path` 直接在进程里沿路径写 blob 与树（不再调 `git add`）。
 #[test]
 fn a_hook_starts_no_git_of_its_own() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {
@@ -59,9 +60,10 @@ fn a_hook_starts_no_git_of_its_own() {
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
     let path = scene.write("a", "src/lib.rs", "pub fn x() { 2; }\n");
     let edit = post_tool(&scene.dir("a"), "s1", "Edit", json!({"file_path": path}));
-    assert_eq!(
-        gits_of_hook(&scene, "trace-edit", "PostToolUse", &edit),
-        ["add"]
+    let edit_gits = gits_of_hook(&scene, "trace-edit", "PostToolUse", &edit);
+    assert!(
+        edit_gits.is_empty(),
+        "PostToolUse Edit with in-process publish --path must start zero git: {edit_gits:?}"
     );
     // A tool that only reads: at most the settings, for the idle-steps rule.
     let path = scene.dir("a").join("f.txt");
