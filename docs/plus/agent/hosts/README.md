@@ -28,7 +28,7 @@
 
 ## 时刻与回话能力
 
-`N` 表示 `Reply::Nothing`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。没有拦下工具调用的回复：改文件前不拦，话放在改完的那次结果里（见 `../README.md` 的“送话”）。核心在 `BeforeTool` 一律回 `N`，普通只读和单文件编辑在解析 JSON 前按宿主自声明字节表就短路返回（不拿锁、不查 aigit），仅后台启动工具占后台 `aigit hold`（`aigit-agent`）、前台 shell 与多文件改写工具占前台 `aigit hold`（`aigit-agent-tool-...`，可配 `aigit-agent.foregroundHold`）；因此各家插件包仍保留 `BeforeTool` 登记（dsh 桥接在进程内过滤普通工具，仅后台/`subagent*`/前台占位工具或测试覆盖时起子进程）。
+`N` 表示 `Reply::Nothing`，`C` 表示 `Reply::Context`，`K` 表示 `Reply::Continue`。能力由适配器的 `can_reply` 决定。表中的 `K` 还受到具体结束 hook 限制。没有拦下工具调用的回复：改文件前不拦，话放在改完的那次结果里（见 `../README.md` 的“送话”）。核心在 `BeforeTool` 一律回 `N`，普通只读和单文件编辑在解析 JSON 前按各宿主 `ToolHoldSpec` 经零分配结构化扫描（跳过字符串正文）短路返回（不拿锁、不查 aigit），仅后台启动工具占按 agent 分键的后台 `aigit hold`（`aigit-agent-bg` / `aigit-agent-bg-<散列>`）、前台 shell 与多文件改写工具占前台 `aigit hold`（`aigit-agent-tool-...`，可配 `aigit-agent.foregroundHold`）；agy `hooks.json` 在宿主侧把 `PreToolUse` `matcher` 收窄到这 7 个工具，dsh 桥接在进程内过滤普通工具并在下游 `deny`/`block` 时跳过 `before-tool`。
 
 | 时刻 | Claude Code | Codex | agy | dsh |
 |---|---|---|---|---|

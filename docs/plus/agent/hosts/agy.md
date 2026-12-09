@@ -54,7 +54,7 @@
 | `Moment::SessionEnd` | _（无）_ | agy 当前插件包没有会话结束 hook |
 | `Moment::TurnStart` | _（无）_ | 原生 `agy` `hooks.json` 没有独立的 `UserPromptSubmit` 事件 |
 | `Moment::BeforeModel` | `PreInvocation` | 每次调用模型前触发（含 `invocationNum == 0` 和工具调用后的后续模型调用） |
-| `Moment::BeforeTool` | `PreToolUse` | 工具执行前触发（插件包 `matcher` 设为 `"*"`；后台工具占后台 `hold`，前台 `run_command` 占前台 `hold`，其余短路） |
+| `Moment::BeforeTool` | `PreToolUse` | 工具执行前触发（插件包 `matcher` 收窄为 `run_command\|schedule\|invoke_subagent\|run_workflow\|swarm\|multi_edit_file\|multi_replace_file_content`；后台工具占后台 `hold`，前台 `run_command`/多文件编辑占前台 `hold`，其余由结构化快扫短路） |
 | `Moment::AfterTool` | `PostToolUse` | 工具执行后触发（插件包 `matcher` 设为 `"*"`） |
 | `Moment::TurnEnd` | `Stop` | 执行循环退出时触发 |
 
@@ -91,7 +91,7 @@
 - **`reads` 与 `looks`（读过的路径）**：`read_file`、`view_file` 不带非零范围参数（`StartLine`、`EndLine`、`ByteOffset` 等）时记入 `reads`（完整读过文件）；带范围参数或 `view_file_outline`、`view_code_item`、`list_dir`、`find_by_name`、`grep_search`、`code_search` 只记入 `looks`（依次取 `AbsolutePath`/`File`/`DirectoryPath`/`SearchDirectory`/`SearchPath`，兜底取 `Path`/`TargetFile`/`file_path`/`path`）。参数名按 Windsurf 一系的工具定义，没在 1.5.25 上逐个实测。其他工具为空。
 - **`command`、`background` 与 `ok`**：
   - `run_command` 从 `toolCall.args.CommandLine`（回退 `command`）提取 `tool.command`。
-  - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`run_workflow`、`swarm`（`action == "add"`）在 `PreToolUse` 标 `true`；`PostToolUse` 若 `error` 非空或退出码非 `0` 则一律标 `false`（失败的工具没在后台继续跑），否则结合上述条件与 `1.5.23+` `result`（`Command output:` 之前的头部无退出码且表明已转后台运行，不扫命令正文）判定。
+  - `background`：`run_command` 带 `IsDaemon: true`、`schedule`、`invoke_subagent`、`run_workflow`、`swarm`（`action == "add"`）在 `PreToolUse` 标 `true`；异步 `run_command` 到下一次 `PreInvocation` 仍未收 `PostToolUse` 时升级为按 `tool_id`/`<conversationId>/task-<stepIdx>` 跟踪的后台占位，并在 `PostToolUse` 或 `manage_task`（`status: DONE` / `kill` 取消 / `list` 无任务）收回后释放。`PostToolUse` 若 `error` 非空或退出码非 `0` 则一律标 `false`（失败的工具没在后台继续跑），`schedule`/`run_workflow`/`invoke_subagent` 按 `result` 判断是否已结束（如 `Duration:`/`completed` 标 `false`），`run_command` 仅在头部无退出码且明确运行在后台时标 `true`。
   - `ok`：`PreToolUse` 恒为 `None`。`PostToolUse` 先看 `error`：非空字符串（例如官方文档样例 `"error": "exit status 1"`、旧版测试 `"exit status 101"`）或非空对象/布尔真为 `Some(false)`；`error` 为空时，对 `run_command`：若已标后台则填 `None`，否则按 `1.5.23+` `result`（对象型看 `exitCode`/`exit_code`，字符串型在 `Command output:` 之前的头部各行扫描 `"Command exited with code <N>"`，容忍 `Created At:`、`Completed At:`、`Duration:` 与截断提示行）中的退出码是否为 `0` 判定，解析不出退出码（含缺省 `result`）时返回 `None`（不默认成 `Some(true)`）；其余为空 `error` 的完成调用若无非 0 对象退出码则填 `Some(true)`。
 - **`settled`（回合真的结束）**：
   - `terminationReason == "NO_TOOL_CALL"`、`error` 为空且 `fullyIdle == true` 时为 `Some(true)`。
