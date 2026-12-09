@@ -189,6 +189,9 @@ fn m12_reopened_remote_change_while_apart_is_not_swallowed() {
     sim.pass(0, Faults::none(), None).unwrap();
     sim.w.server_queue_run();
     let landing = sim.w.main_of(&sim.w.server);
+    // 先让 M1 同步认出落地（队列条已结为 landed），再按 landed 关掉 CB；
+    // 否则 `ask_cancel` 会因服务器已落而正确拒绝 `close`。
+    sim.pass(1, Faults::none(), None).unwrap();
     let close_landed = json!({"op": "close", "change": cb, "reason": "landed"}).to_string();
     assert_eq!(
         sim.w
