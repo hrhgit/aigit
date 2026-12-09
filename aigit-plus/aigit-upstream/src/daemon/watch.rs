@@ -189,8 +189,12 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
                 continue;
             }
         };
-        if live.config.remote.is_none() {
-            return Ok(()); // 上游拿掉了
+        if live.config.remote.is_none()
+            || crate::role::inspect(git)
+                .ok()
+                .is_some_and(|r| r.role == crate::role::Role::Server)
+        {
+            return Ok(()); // 上游拿掉了或切成了服务器角色
         }
         match PipeLink::connect(git, &live.config) {
             Ok(mut link) => match connected(
@@ -311,7 +315,12 @@ fn connected(
                 eprintln!("aigit-upstream：{}", e.message);
                 return LoopEnd::Offline;
             }
-            Err(e) if e.code == "protocol" || e.code == "duplicate_machine" => {
+            Err(e)
+                if matches!(
+                    e.code,
+                    "protocol" | "duplicate_machine" | "lands_here_disabled" | "role_conflict"
+                ) =>
+            {
                 let _ = machine.state.alarm(e.code, &e.message, clock.unix());
                 eprintln!("aigit-upstream：{}", e.message);
                 return LoopEnd::Backoff;

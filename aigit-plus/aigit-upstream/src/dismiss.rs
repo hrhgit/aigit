@@ -20,6 +20,12 @@ fn state_alarm_reason(kind: &str) -> Option<&'static str> {
         "not_installed" => {
             Some("运行 aigit upstream install 设上 aigit.landHere false 并登记插件后会自动清除")
         }
+        "lands_here_disabled" => Some(
+            "清除服务器上的 aigit.landHere false（或运行 aigit upstream uninstall）后会自动清除",
+        ),
+        "role_conflict" => {
+            Some("按警报说明补齐配置或运行 aigit upstream uninstall 解决角色冲突后会自动清除")
+        }
         "rewound" => Some("运行 aigit upstream reset 把本机主干对齐到服务器主干后会自动清除"),
         "main_conflict" => {
             Some("解决主干冲突或运行 aigit upstream reset 对齐到服务器主干后会自动清除")
@@ -32,8 +38,12 @@ fn state_alarm_reason(kind: &str) -> Option<&'static str> {
         "duplicate_machine" => Some(
             "各自删掉重复仓库的 .git/aigit/ 并重新 git clone / aigit init 重建中心后会自动清除",
         ),
-        k if k.starts_with("apart:") => Some("该机器对齐主干并同步后会自动清除"),
-        k if k.starts_with("machine_offline:") => Some("该机器重新连上服务器并同步后会自动清除"),
+        k if k.starts_with("apart:") => Some(
+            "该机器对齐主干并同步后会自动清除；若机器已退役或重建，请在服务器运行 aigit upstream machine forget <机器号>",
+        ),
+        k if k.starts_with("machine_offline:") => Some(
+            "该机器重新连上服务器并同步后会自动清除；若机器已退役或重建，请在服务器运行 aigit upstream machine forget <机器号>",
+        ),
         k if k.starts_with("send:") => Some("该改动成功送到服务器或关闭后会自动清除"),
         k if k.starts_with("server_closed:") => {
             Some("本机关掉该改动（或服务器重开并成功发送）后会自动清除")

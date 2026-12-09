@@ -2,7 +2,9 @@
 
 use aigit_plugin_kit::git::Git;
 use aigit_plugin_kit::{Global, Result};
-use aigit_upstream::{at, daemon, dismiss, install, land, mail, mail_cmd, reset, serve, status};
+use aigit_upstream::{
+    at, daemon, dismiss, install, land, machine_cmd, mail, mail_cmd, reset, serve, status,
+};
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::io::Read;
@@ -65,6 +67,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: MailCmd,
     },
+    /// 在服务器上：管理已接入的客户端机器（列机器、注销退役/重建机器）
+    Machine {
+        #[command(subcommand)]
+        cmd: MachineCmd,
+    },
     /// 服务器那一端：经 ssh 叫起，按行收发 JSON
     Serve {
         /// 服务器上的仓库
@@ -105,6 +112,17 @@ enum MailCmd {
         /// 最多列出多少条
         #[arg(long)]
         limit: Option<usize>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MachineCmd {
+    /// 列出已接入的客户端机器
+    Ls,
+    /// 注销一台退役或已重建的机器（清掉其掉线与分叉警报）
+    Forget {
+        /// 机器号或唯一前缀
+        prefix: String,
     },
 }
 
@@ -290,6 +308,16 @@ fn dispatch(cli: &Cli) -> Result<i32> {
                 };
                 let v = mail_cmd::ls(&git, &filter)?;
                 g.say(&v, mail_cmd::render_ls(&v));
+            }
+        },
+        Some(Cmd::Machine { cmd }) => match cmd {
+            MachineCmd::Ls => {
+                let v = machine_cmd::ls(&git)?;
+                g.say(&v, machine_cmd::render_ls(&v));
+            }
+            MachineCmd::Forget { prefix } => {
+                let v = machine_cmd::forget(&git, prefix)?;
+                g.say(&v, machine_cmd::render_forget(&v));
             }
         },
         Some(Cmd::PreLand) => {

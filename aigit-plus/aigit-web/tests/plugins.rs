@@ -213,3 +213,64 @@ fn real_aigit_crosscheck_null_other_and_closed_other_are_rendered_cleanly() {
         "已关闭改动应从主干落地补全三段名字：{h200}"
     );
 }
+
+/// 回归 S14：服务器仓未跑 `aigit upstream install --server`（`status --json` 返回 `installed: false`，
+/// 但已有 `mail.db` 异常信）时，`aigit-web` 不得因 `installed: false` 判为 `missing` 吞掉警报。
+#[test]
+fn real_aigit_upstream_uninstalled_server_with_mail_alarm_surfaces_in_web() {
+    let lab = Lab::new("real-upstream-s14");
+    lab.real_plugin("aigit-upstream", "aigit-upstream");
+    let repo = lab.repo();
+
+    // 通过 `aigit request` 记一个远端机器的改动，再用真实 `aigit upstream at` 投一封信，
+    // 并经 `aigit upstream serve` 把它回报为 `aborted`，全程不跑 `install --server`。
+    let w1 = lab.connect("w1");
+    let main = lab.git(&repo, &["rev-parse", "refs/aigit/main"]);
+    lab.write(&w1, "far.txt", "hello\n");
+    lab.git(&w1, &["add", "-A"]);
+    let tree = lab.git(&w1, &["write-tree"]);
+    let far_change = "0123456789abcdef0123456789abcdef";
+    let msg = format!("from afar\n\nAigit-Change: {far_change}\n");
+    let commit = lab.git(&w1, &["commit-tree", &tree, "-p", &main, "-m", &msg]);
+    let pub_req = json!({
+        "op": "publish",
+        "change": far_change,
+        "commit": commit,
+        "dir": {"machine": "m-remote-1", "path": "/remote/wt", "git_dir": "worktrees/w1", "id": "r1"},
+    });
+    let (ok, pub_out) = lab.try_aigit(&repo, &["request"], Some(&pub_req.to_string()));
+    assert!(ok, "publish 失败：{pub_out}");
+
+    let (ok, put_out) = lab.try_aigit(&repo, &["upstream", "at", far_change, "--", "status"], None);
+    assert!(ok, "upstream at 失败：{put_out}");
+    let id = put_out["mail"].as_i64().expect("mail id");
+
+    // 经 `aigit upstream serve` 回报为 aborted（全程纯 CLI/协议，无私有库依赖）。
+    let done_line = json!({
+        "call": 1, "op": "mail_done", "mail": id, "state": "aborted", "result": "interrupted"
+    })
+    .to_string();
+    let (ok, _) = lab.try_aigit(
+        &repo,
+        &["upstream", "serve", repo.to_str().unwrap()],
+        Some(&format!("{done_line}\n")),
+    );
+    assert!(ok, "serve mail_done 失败");
+
+    let raw = lab.aigit(&repo, &["upstream", "status"]);
+    assert_eq!(raw["installed"], false, "未 install --server：{raw}");
+    assert_eq!(raw["role"], "server", "已有 mail.db 应认成 server：{raw}");
+
+    let addr = lab.start();
+    let state = get_json(addr, "/api/state");
+    assert_eq!(
+        state["plugins"]["upstream"]["state"], "ok",
+        "S14：有异常信/服务器角色的 upstream 不得被 web 判为 missing：{state}"
+    );
+    assert!(
+        state["alarms"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|x| x["kind"] == format!("mail:aborted:{id}"))),
+        "S14：aigit-web 必须展示未 install --server 裸服务器的 mail:aborted 警报：{state}"
+    );
+}

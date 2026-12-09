@@ -339,11 +339,24 @@ impl Source {
             return PluginState::Missing;
         }
         match self.json(&[name, "status"], path_env) {
-            Ok(v) if v["installed"] == false => PluginState::Missing,
+            Ok(v) if v["installed"] == false && !plugin_has_live_state(&v) => PluginState::Missing,
             Ok(v) => PluginState::Ok(v),
             Err(e) => PluginState::Failed(e),
         }
     }
+}
+
+/// 插件虽然回报 `installed: false`（例如未跑 `install --server` 的裸服务器，或触发
+/// `not_installed` / `role_conflict` 警报的客户端），只要它有活跃警报、留存话、信箱、
+/// 机器、请求或明确启用的多机角色，就不按 Missing 丢弃（S14）。
+fn plugin_has_live_state(v: &Value) -> bool {
+    let non_empty = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
+    non_empty("alarms")
+        || non_empty("held")
+        || non_empty("mail")
+        || non_empty("machines")
+        || non_empty("requests")
+        || matches!(v["role"].as_str(), Some("server" | "client"))
 }
 
 const LANDING_FORMAT: &str = "--format=%H%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Version,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Machine,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Agent,valueonly,separator=%x1d)%x1f%N%x1e";
@@ -465,5 +478,25 @@ mod tests {
         prune_culprits(&mut cache, &active);
         assert_eq!(cache.len(), 1);
         assert!(cache.contains_key("00000001"));
+    }
+
+    #[test]
+    fn installed_false_with_live_alarms_or_server_role_is_not_treated_as_missing() {
+        assert!(!plugin_has_live_state(&json!({
+            "ok": true, "installed": false, "role": "none", "alarms": [], "held": []
+        })));
+        assert!(plugin_has_live_state(&json!({
+            "ok": true, "installed": false, "role": "server",
+            "alarms": [{"kind": "mail:aborted:1", "text": "x", "since": 1}],
+            "mail": [], "machines": []
+        })));
+        assert!(plugin_has_live_state(&json!({
+            "ok": true, "installed": false, "role": "client",
+            "alarms": [{"kind": "not_installed", "text": "x", "since": 1}]
+        })));
+        assert!(plugin_has_live_state(&json!({
+            "ok": true, "installed": false, "role": "server",
+            "alarms": [], "mail": [], "machines": []
+        })));
     }
 }

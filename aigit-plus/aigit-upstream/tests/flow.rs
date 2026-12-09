@@ -142,7 +142,7 @@ fn a_local_cancel_is_forwarded() {
 }
 
 // 配了上游，但没设 `aigit.landHere false` 或撤掉了 `aigit.preLand`：记 `not_installed` 警报；
-// 运行 `aigit upstream install` 补齐 `aigit.landHere false` 并把 `upstream` 放到 `aigit.preLand` 最后。
+// 运行 `aigit upstream install` 补齐 `aigit.landHere false` 并保留 `upstream` 在 `aigit.preLand` 中（无先删后加空窗）。
 #[test]
 fn missing_land_here_or_pre_land_is_an_alarm() {
     let w = World::new("not-installed");
@@ -157,10 +157,9 @@ fn missing_land_here_or_pre_land_is_an_alarm() {
     w.git(&a.repo, &["config", "--add", "aigit.preLand", "other"]);
     w.aigit(&a.repo, &["upstream", "install"]);
     let pre = w.git(&a.repo, &["config", "--get-all", "aigit.preLand"]);
-    assert_eq!(
-        pre.lines().last(),
-        Some("upstream"),
-        "install 挪到最后：{pre}"
+    assert!(
+        pre.lines().any(|l| l.trim() == "upstream"),
+        "install 应保留 upstream 在 preLand 中：{pre}"
     );
     assert_eq!(
         w.git(&a.repo, &["config", "--local", "--get", "aigit.landHere"]),

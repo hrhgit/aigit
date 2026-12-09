@@ -115,13 +115,8 @@ impl Machine {
             json!(since)
         };
         let site = crate::identity::client_site(&self.git);
-        let client_alarms: Vec<String> = self
-            .state
-            .alarms()?
-            .into_iter()
-            .map(|(k, _, _)| k)
-            .filter(|k| matches!(k.as_str(), "apart" | "rewound" | "main_conflict"))
-            .collect();
+        let mut client_alarms = apart_alarms(&self.state)?;
+        client_alarms.sort();
         let hello = link.call(json!({
             "op": "hello",
             "machine": id,
@@ -189,6 +184,19 @@ impl Machine {
         down::scan(self, link)?;
         report.imported += down::import(self, link)?;
         report.mail += down::mail(self, link)?;
+        // 若本轮同步中分叉警报集合相对 hello 时有变化，末尾补报一次消除服务器 apart:<id> 滞后一轮（L3）。
+        let mut after_alarms = apart_alarms(&self.state)?;
+        after_alarms.sort();
+        if !id.is_empty() && after_alarms != client_alarms {
+            let local_main = self.run.rev(aigit_plugin_kit::git::MAIN_REF)?;
+            let _ = link.call(json!({
+                "op": "client_alarms",
+                "machine": id,
+                "site": site,
+                "local_main": local_main,
+                "client_alarms": after_alarms,
+            }));
+        }
         self.state.clear_alarm("offline")?;
         self.state.clear_alarm("sync")?;
         self.state
@@ -217,24 +225,48 @@ impl Machine {
         }
     }
 
-    /// 配了上游，本机不落地由内核 `aigit.landHere false` 兜底，转发与取消确认靠
-    /// `aigit.preLand` 登记：缺任一项就记 `not_installed` 警报（断网也查）。
+    /// 配了上游，本机不落地由内核 `aigit.landHere false` 兜底，转发、事件与状态靠
+    /// `aigit.preLand`/`aigit.onEvent`/`aigit.status` 登记：缺任一项就记 `not_installed`（断网也查）。
+    /// 非客户端角色或未配 `remote` 时绝不执行（防止污染服务器仓，S13）。
     pub fn check_installed(&self) -> Result<()> {
+        let info = crate::role::inspect(&self.git)?;
+        if info.role != crate::role::Role::Client || info.remote.is_none() {
+            return Ok(());
+        }
         crate::install::ensure_land_here_compat(&self.git)?;
-        let land_off = crate::install::lands_here_disabled(&self.git)?;
-        let pre = self.git.config_all("aigit.preLand")?;
-        let has_pre = pre.iter().any(|s| s.trim() == crate::NAME);
-        if land_off && has_pre {
+        let info = crate::role::inspect(&self.git)?;
+        if info.lands_here_disabled && info.has_pre_land && info.has_on_event && info.has_status {
             return self.state.clear_alarm("not_installed");
         }
-        let text = if !land_off {
-            "配了 aigit-upstream.remote，但没有设 aigit.landHere false：本机中心可能自己落地。运行 aigit upstream install"
-        } else {
-            "配了 aigit-upstream.remote，但 aigit-upstream 没有登记在 aigit.preLand：本机落地请求不会送上服务器。运行 aigit upstream install"
-        };
+        let mut missing = vec![];
+        if !info.lands_here_disabled {
+            missing.push("aigit.landHere false");
+        }
+        if !info.has_pre_land {
+            missing.push("aigit.preLand");
+        }
+        if !info.has_on_event {
+            missing.push("aigit.onEvent");
+        }
+        if !info.has_status {
+            missing.push("aigit.status");
+        }
+        let text = format!(
+            "配了 aigit-upstream.remote，但客户端未装全（缺少 {}）：运行 aigit upstream install",
+            missing.join("、")
+        );
         self.state
-            .alarm("not_installed", text, aigit_plugin_kit::now())
+            .alarm("not_installed", &text, aigit_plugin_kit::now())
     }
+}
+
+fn apart_alarms(state: &State) -> Result<Vec<String>> {
+    Ok(state
+        .alarms()?
+        .into_iter()
+        .map(|(k, _, _)| k)
+        .filter(|k| matches!(k.as_str(), "apart" | "rewound" | "main_conflict"))
+        .collect())
 }
 
 /// 本机中心的机器号：优先读 `state.db` 缓存，没有就向中心 `{"op":"main"}` 查询并写回缓存。
@@ -306,7 +338,7 @@ impl Link for SessionLink<'_> {
 
 /// 错误码是 `&'static str`：常见的直接用，别的统一成 `server`。
 fn leak(code: String) -> &'static str {
-    const KNOWN: [&str; 26] = [
+    const KNOWN: [&str; 30] = [
         "not_found",
         "not_initialized",
         "not_a_center",
@@ -333,6 +365,10 @@ fn leak(code: String) -> &'static str {
         "main_moved",
         "replaced",
         "stale_session",
+        "cancel_refused",
+        "cancel_pending",
+        "lands_here_disabled",
+        "role_conflict",
     ];
     KNOWN.into_iter().find(|k| *k == code).unwrap_or("server")
 }

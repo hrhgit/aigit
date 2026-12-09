@@ -12,6 +12,8 @@ use crate::mail::open_db;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use std::path::{Path, PathBuf};
 
+pub const SERVER_MACHINE_META: &str = "server_machine";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rewound_tips(commit_sha TEXT PRIMARY KEY, dropped_at INTEGER NOT NULL);
@@ -233,6 +235,23 @@ impl ServerState {
             .prepare("SELECT kind, text, since FROM server_alarms ORDER BY since, kind")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// 注销退役或重建的客户端机器：在同一写事务里删除 `machines`、`sessions` 及对应的
+    /// `apart:<id>` / `duplicate_machine:<id>` 服务器警报（M8）。
+    pub fn forget_machine(&self, machine_id: &str) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let n = tx.execute("DELETE FROM machines WHERE machine_id=?1", [machine_id])?;
+        tx.execute("DELETE FROM sessions WHERE machine_id=?1", [machine_id])?;
+        tx.execute(
+            "DELETE FROM server_alarms WHERE kind IN (?1, ?2)",
+            params![
+                format!("apart:{machine_id}"),
+                format!("duplicate_machine:{machine_id}"),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(n > 0)
     }
 
     /// 清除所有一次性服务器警报（`duplicate_machine:*`），返回清掉的 `kind` 列表。
