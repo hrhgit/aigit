@@ -1,15 +1,18 @@
 //! A throw-away repository and helpers to drive the real `aigit` program on it.
-#![allow(dead_code)]
+#![allow(dead_code, unused_imports)]
 mod path;
+mod wait;
 pub use path::test_path;
+pub use wait::{WAIT_LIMIT, next_second};
 
 use serde_json::Value;
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const AIGIT: &str = env!("CARGO_BIN_EXE_aigit");
 pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
@@ -68,10 +71,11 @@ impl Lab {
         self.repo().join(".git").join("aigit")
     }
 
-    fn command(&self, program: &str, dir: &Path) -> Command {
+    pub fn command(&self, program: &str, dir: &Path) -> Command {
         let mut c = Command::new(program);
         c.current_dir(dir)
             .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join(".config"))
             .env("GIT_CONFIG_GLOBAL", self.root.join("gitconfig"))
             .env("GIT_CONFIG_NOSYSTEM", "1");
         // The plugins of this lab (`plugin`) are found, and nobody else's.
@@ -329,28 +333,16 @@ impl Lab {
             .unwrap_or(Value::Null)
     }
 
-    pub fn wait_until(&self, what: &str, done: impl Fn() -> bool) {
-        let until = Instant::now() + Duration::from_secs(60);
-        while !done() {
-            assert!(Instant::now() < until, "timed out waiting for: {what}");
-            std::thread::sleep(Duration::from_millis(30));
-        }
+    pub fn wait_until(&self, what: &str, done: impl FnMut() -> bool) {
+        wait::wait_until(what, done);
     }
 
-    /// Wait until every named lock file in the data directory is free twice running.
-    fn wait_locks_free(&self, locks: &[&str], limit: Duration) -> bool {
-        let free = |name: &str| {
-            let lock = fs::File::open(self.data().join(name));
-            lock.map_or(true, |lock| lock.try_lock().is_ok())
-        };
-        let until = Instant::now() + limit;
-        let mut quiet = 0;
-        while quiet < 2 && Instant::now() < until {
-            let all = locks.iter().all(|name| free(name));
-            quiet = if all { quiet + 1 } else { 0 };
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        quiet >= 2
+    pub fn wait_until_ok<T, E: fmt::Display>(
+        &self,
+        what: &str,
+        check: impl FnMut() -> Result<T, E>,
+    ) -> T {
+        wait::wait_until_ok(what, check)
     }
 
     /// Wait until no queue runner is working and nothing is left to do.
@@ -359,16 +351,23 @@ impl Lab {
     /// `runner.lock`, so it cannot loop back on `has_work` and pick up work
     /// enqueued later with `AIGIT_NO_RUNNER=1`.
     pub fn settle(&self) {
-        self.wait_until("the queue to drain", || {
-            self.quiet(&self.repo(), &["queue", "run"])["running"] == false
+        self.wait_until_ok("the queue to drain", || {
+            let r = self.quiet(&self.repo(), &["queue", "run"]);
+            if r["running"] == false {
+                Ok(())
+            } else {
+                Err(r)
+            }
         });
-        assert!(
-            self.wait_locks_free(
-                &["runner.lock", "queue.lock", "branch.lock", "spread.lock"],
-                Duration::from_secs(60),
-            ),
-            "timed out waiting for background runner locks to clear"
-        );
+        if let Err(held) = wait::wait_locks_free(
+            &self.data(),
+            &["runner.lock", "queue.lock", "branch.lock", "spread.lock"],
+            WAIT_LIMIT,
+        ) {
+            panic!(
+                "timed out after {WAIT_LIMIT:?} waiting for background runner locks to clear; still held: {held:?}"
+            );
+        }
     }
 
     /// `git status --short` of a directory.
@@ -395,7 +394,8 @@ impl Drop for Lab {
         // directories; removed under it, the directory would come back half
         // made. Free twice running: a command holds none for a moment in
         // between.
-        let _ = self.wait_locks_free(
+        let _ = wait::wait_locks_free(
+            &self.data(),
             &[
                 "runner.lock",
                 "queue.lock",
@@ -403,7 +403,7 @@ impl Drop for Lab {
                 "spread.lock",
                 "event.lock",
             ],
-            Duration::from_secs(10),
+            Duration::from_secs(30),
         );
         let _ = fs::remove_dir_all(&self.root);
     }
@@ -480,20 +480,6 @@ pub fn proptest_config(default_cases: u32, long_cases: u32) -> proptest::test_ru
     c
 }
 
-/// Wait until the wall-clock Unix second advances past `since` (or now if None).
-pub fn next_second() {
-    let now_sec = || {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    };
-    let start = now_sec();
-    while now_sec() == start {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
 /// Write an executable script file (sets mode 0o755 on Unix).
 pub fn write_exec(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
@@ -519,11 +505,8 @@ pub fn helper_version(
     let repo = lab.repo();
     let index = lab.root.join("helper-index");
     let git = |args: &[&str], stdin: Option<&str>| -> String {
-        let mut c = Command::new("git");
-        c.current_dir(&repo)
-            .args(args)
-            .env("GIT_INDEX_FILE", &index)
-            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"));
+        let mut c = lab.command("git", &repo);
+        c.args(args).env("GIT_INDEX_FILE", &index);
         c.stdin(Stdio::piped()).stdout(Stdio::piped());
         let mut child = c.spawn().unwrap();
         if let Err(e) = child

@@ -1,0 +1,270 @@
+//! 集成测试共用的等待、锁释放与带截止时间子进程辅助（规则 2、规则 4）。
+//!
+//! - [`WAIT_LIMIT`]：全测试树统一的等待截止时间（120 秒），只防卡死，不赌高负载下的耗时；
+//! - [`wait_for_ok`] / [`wait_until_ok`]：超时时同时报出在等的条件与最后看到的状态；
+//! - [`wait_child_output`] / [`run_output_timeout`]：会卡在外部资源（FUSE、子进程）上的调用自带截止时间，到点杀掉并报出卡在哪。
+
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// 整个测试树共用的条件等待截止时间（防卡死，按高负载机器定）。
+pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
+
+/// 内核后台辅助进程可能持有的中心锁文件名。
+///
+/// 集中保留在此一处的原因（`#42`）：
+/// 1. 现有内核命令（`aigit queue ls`、`aigit plugin ls` 等）只报告状态，不提供阻塞等待
+///    已脱离后台进程（`runner` 持 `runner.lock`、`spread` 持 `spread.lock`/`branch.lock`、
+///    `plugin run` 持 `event.lock`、`refresh` 持 `refresh.lock`）释放句柄的命令；
+/// 2. `Drop` 清理临时仓库时，测试可能已故意损坏或删掉 `.git/aigit`，此时再起 `aigit` 子进程会失败。
+///
+/// 若日后内核新增 `wait-idle` 等排空命令，只需改这里一处即可让所有插件测试一起切换。
+const KERNEL_LOCKS: [&str; 6] = [
+    "runner.lock",
+    "queue.lock",
+    "branch.lock",
+    "spread.lock",
+    "event.lock",
+    "refresh.lock",
+];
+
+fn lock_is_free(path: &Path) -> bool {
+    File::options()
+        .write(true)
+        .open(path)
+        .or_else(|_| File::open(path))
+        .map_or(true, |f| f.try_lock().is_ok())
+}
+
+/// 等待指定锁文件列表全部连续两次可无阻塞加锁（已释放），最多等 `limit`。
+pub fn wait_locks_free(locks: &[PathBuf], limit: Duration) {
+    let until = Instant::now() + limit;
+    let mut quiet = 0;
+    while quiet < 2 && Instant::now() < until {
+        let all = locks.iter().all(|p| lock_is_free(p));
+        quiet = if all { quiet + 1 } else { 0 };
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// 等待中心数据目录 `data_dir` 下的内核后台锁（以及调用方追加的插件锁如 `worker.lock`）全部释放，
+/// 防止后台辅助进程在临时目录删除时继续写入或留下竞态。
+pub fn wait_center_idle(data_dir: &Path, extra_locks: &[PathBuf], limit: Duration) {
+    if !data_dir.is_dir() && extra_locks.is_empty() {
+        return;
+    }
+    let mut locks: Vec<PathBuf> = KERNEL_LOCKS
+        .iter()
+        .map(|name| data_dir.join(name))
+        .collect();
+    locks.extend(extra_locks.iter().cloned());
+    wait_locks_free(&locks, limit);
+}
+
+/// 轮询等待 `done()` 成立，超过 `limit` 则 panic；返回实际耗时。
+pub fn wait_until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) -> Duration {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < limit, "等了 {limit:?} 还没有：{what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    start.elapsed()
+}
+
+/// 使用统一截止时间 [`WAIT_LIMIT`] 轮询等待 `done()` 成立；返回实际耗时。
+pub fn wait_for(what: &str, done: impl FnMut() -> bool) -> Duration {
+    wait_until(what, WAIT_LIMIT, done)
+}
+
+/// 轮询等待 `check()` 返回 `Ok(v)`；超过 `limit` 则 panic，同时写出在等的条件与最后看到的状态。
+pub fn wait_until_ok<T, E: fmt::Display>(
+    what: &str,
+    limit: Duration,
+    mut check: impl FnMut() -> Result<T, E>,
+) -> T {
+    let start = Instant::now();
+    loop {
+        match check() {
+            Ok(val) => return val,
+            Err(state) => {
+                assert!(
+                    start.elapsed() < limit,
+                    "等了 {limit:?} 还没有：{what}；最后看到：{state}"
+                );
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+/// 使用统一截止时间 [`WAIT_LIMIT`] 轮询等待 `check()` 返回 `Ok(v)`，超时报出条件与最后状态。
+pub fn wait_for_ok<T, E: fmt::Display>(what: &str, check: impl FnMut() -> Result<T, E>) -> T {
+    wait_until_ok(what, WAIT_LIMIT, check)
+}
+
+/// 等待已启动的子进程在 `limit` 内结束并收集输出；超时则杀掉子进程并 panic 报出卡在哪。
+pub fn wait_child_output(what: &str, mut child: Child, limit: Duration) -> Output {
+    let stdout = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Ok(None) => {
+                let pid = child.id();
+                let _ = child.kill();
+                let _ = child.wait();
+                let out = stdout
+                    .and_then(|h| h.join().ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                let err = stderr
+                    .and_then(|h| h.join().ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                panic!(
+                    "等了 {limit:?} 子进程（pid={pid}）仍未结束，已杀掉：{what}\nstdout:\n{out}\nstderr:\n{err}"
+                );
+            }
+            Err(e) => panic!("等待子进程失败（{what}）：{e}"),
+        }
+    };
+    let out = stdout.and_then(|h| h.join().ok()).unwrap_or_default();
+    let err = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    Output {
+        status,
+        stdout: out,
+        stderr: err,
+    }
+}
+
+/// 启动 `cmd` 并在 `limit` 内收集标准输出与标准错误；超时则杀掉子进程并报出卡在哪。
+pub fn run_output_timeout(what: &str, cmd: &mut Command, limit: Duration) -> Output {
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("启动子进程失败（{what}）：{e}"));
+    wait_child_output(what, child, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WAIT_LIMIT, run_output_timeout, wait_center_idle, wait_until, wait_until_ok};
+    use std::fs::File;
+    use std::process::Command;
+    use std::time::Duration;
+
+    #[test]
+    fn wait_until_returns_once_condition_holds() {
+        assert_eq!(WAIT_LIMIT, Duration::from_secs(120));
+        let mut tries = 0;
+        let elapsed = wait_until("counter", Duration::from_secs(5), || {
+            tries += 1;
+            tries >= 3
+        });
+        assert_eq!(tries, 3);
+        assert!(elapsed < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn wait_until_ok_returns_value_and_reports_last_state_on_timeout() {
+        let mut tries = 0usize;
+        let got = wait_until_ok("counter reaches 3", Duration::from_secs(5), || {
+            tries += 1;
+            if tries >= 3 {
+                Ok(tries)
+            } else {
+                Err(format!("tries={tries}"))
+            }
+        });
+        assert_eq!(got, 3);
+
+        let err = std::panic::catch_unwind(|| {
+            wait_until_ok::<(), _>("never ready", Duration::from_millis(60), || {
+                Err("state=still_waiting")
+            });
+        })
+        .unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("never ready") && msg.contains("state=still_waiting"),
+            "timeout message must include condition and last observed state: {msg}"
+        );
+    }
+
+    #[test]
+    fn wait_center_idle_waits_for_held_lock_to_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "aigit-kit-idle-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = dir.join("runner.lock");
+        let file = File::create(&lock_path).unwrap();
+        file.lock().unwrap();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            drop(file);
+        });
+        let started = std::time::Instant::now();
+        wait_center_idle(&dir, &[], Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(elapsed >= Duration::from_millis(40), "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn run_output_timeout_kills_hanging_child_and_names_what_hung() {
+        const SLEEP_CHILD: &str = "AIGIT_KIT_WAIT_SLEEP_CHILD";
+        if std::env::var_os(SLEEP_CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "testing::wait::tests::run_output_timeout_kills_hanging_child_and_names_what_hung",
+            "--exact",
+        ])
+        .env(SLEEP_CHILD, "1");
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_output_timeout("hang-probe", &mut cmd, Duration::from_millis(120));
+        }))
+        .unwrap_err();
+        let msg = err
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| err.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("hang-probe") && msg.contains("已杀掉"),
+            "timeout must report what hung and kill child: {msg}"
+        );
+    }
+}

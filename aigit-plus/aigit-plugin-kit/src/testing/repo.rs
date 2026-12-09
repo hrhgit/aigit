@@ -137,6 +137,7 @@ impl TestRepo {
         let mut cmd = Command::new(program.as_ref());
         cmd.current_dir(dir)
             .env("HOME", &self.root)
+            .env("XDG_CONFIG_HOME", self.root.join(".config"))
             .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("PATH", test_path([self.bin_dir.clone()]))
@@ -284,7 +285,7 @@ impl Drop for TestRepo {
             return;
         }
         if self.wait_idle {
-            wait_center_idle(&self.data_dir(), &self.extra_locks, Duration::from_secs(10));
+            wait_center_idle(&self.data_dir(), &self.extra_locks, Duration::from_secs(30));
         }
         let _ = fs::remove_dir_all(&self.root);
     }

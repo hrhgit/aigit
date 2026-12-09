@@ -147,7 +147,15 @@ impl Lab {
     }
 
     pub fn wait_until(&self, what: &str, done: impl FnMut() -> bool) {
-        aigit_plugin_kit::testing::wait_until(what, Duration::from_secs(30), done);
+        aigit_plugin_kit::testing::wait_for(what, done);
+    }
+
+    pub fn wait_until_ok<T, E: std::fmt::Display>(
+        &self,
+        what: &str,
+        check: impl FnMut() -> Result<T, E>,
+    ) -> T {
+        aigit_plugin_kit::testing::wait_for_ok(what, check)
     }
 
     /// 假的 `aigit-agent`：把每次的工作目录、参数和标准输入记一行到 `<root>/agent.log`。

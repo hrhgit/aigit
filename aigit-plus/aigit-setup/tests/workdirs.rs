@@ -3,11 +3,11 @@
 
 mod common;
 
+use aigit_plugin_kit::testing::wait_for_ok;
 use common::Env;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
     json["steps"]
@@ -17,25 +17,14 @@ fn step_status<'a>(json: &'a Value, id: &str) -> Option<&'a str> {
         .and_then(|s| s["status"].as_str())
 }
 
-fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if cond() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    panic!("timed out waiting for: {what}");
-}
-
 /// 等后台 `plugin run` 把 `setup` 的事件都送完（或显式补跑一次）。
 fn wait_setup_events(env: &Env) {
-    wait_until("setup on-event settled", || {
+    wait_for_ok("setup on-event settled", || {
         let r = env
             .repo
             .aigit_raw(&env.repo.repo, &["plugin", "run"], &[], None);
         if r.code == 0 && r.json["running"] == true {
-            return false;
+            return Err(format!("plugin run still running: {}", r.json));
         }
         let ls = env.repo.aigit(&env.repo.repo, &["plugin", "ls"]);
         let entry = ls["plugins"]
@@ -44,8 +33,9 @@ fn wait_setup_events(env: &Env) {
             .flatten()
             .find(|p| p["name"] == "setup" && p["point"] == "on-event");
         match entry {
-            Some(e) => e["behind"].as_i64() == Some(0) || !e["failed"].is_null(),
-            None => true,
+            Some(e) if e["behind"].as_i64() == Some(0) || !e["failed"].is_null() => Ok(()),
+            Some(e) => Err(format!("setup plugin behind: {e}")),
+            None => Ok(()),
         }
     });
 }

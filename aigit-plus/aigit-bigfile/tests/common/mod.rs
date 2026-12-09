@@ -80,27 +80,27 @@ impl Lab {
     /// 避免和后台 `queue run` 抢锁返回 `running: true` 而条目尚未落地。
     pub fn run_queue_until_landed(&self, entry_id: i64) {
         let env = [("AIGIT_NO_RUNNER", "1")];
-        aigit_plugin_kit::testing::wait_until(
-            &format!("queue entry {entry_id} landed"),
-            Duration::from_secs(30),
-            || {
-                let _ = self.aigit_env(&self.repo(), &["--json", "queue", "run"], &env);
-                let ls = self.aigit_env(&self.repo(), &["--json", "queue", "ls", "--all"], &env);
-                ls["entries"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .find(|e| e["entry"].as_i64() == Some(entry_id))
-                    .is_some_and(|e| {
-                        let state = e["state"].as_str().unwrap_or("");
-                        assert!(
-                            matches!(state, "queued" | "asking" | "landing" | "landed"),
-                            "entry {entry_id} unexpected state: {e}"
-                        );
-                        state == "landed"
-                    })
-            },
-        );
+        aigit_plugin_kit::testing::wait_for_ok(&format!("queue entry {entry_id} landed"), || {
+            let _ = self.aigit_env(&self.repo(), &["--json", "queue", "run"], &env);
+            let ls = self.aigit_env(&self.repo(), &["--json", "queue", "ls", "--all"], &env);
+            let found = ls["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|e| e["entry"].as_i64() == Some(entry_id))
+                .cloned();
+            match found {
+                Some(e) => {
+                    let state = e["state"].as_str().unwrap_or("");
+                    assert!(
+                        matches!(state, "queued" | "asking" | "landing" | "landed"),
+                        "entry {entry_id} unexpected state: {e}"
+                    );
+                    if state == "landed" { Ok(()) } else { Err(e) }
+                }
+                None => Err(ls),
+            }
+        });
     }
 
     /// `aigit bigfile <args>`，在仓库顶层。
@@ -137,7 +137,7 @@ impl Lab {
 
     /// 把欠着 `aigit-bigfile` 的事件都送完。
     pub fn deliver(&self) {
-        aigit_plugin_kit::testing::wait_until("事件送完", Duration::from_secs(30), || {
+        aigit_plugin_kit::testing::wait_for_ok("事件送完", || {
             self.aigit(&self.repo(), &["--json", "plugin", "run"]);
             let ls = self.aigit(&self.repo(), &["--json", "plugin", "ls"]);
             let row = ls["plugins"]
@@ -148,7 +148,7 @@ impl Lab {
                 .cloned()
                 .unwrap();
             assert!(row["failed"].is_null(), "bigfile 没接住：{row}");
-            row["behind"] == 0
+            if row["behind"] == 0 { Ok(()) } else { Err(row) }
         });
     }
 

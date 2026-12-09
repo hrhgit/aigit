@@ -333,14 +333,26 @@ impl Lab {
     }
 
     pub fn wait_until(&self, what: &str, done: impl FnMut() -> bool) {
-        aigit_plugin_kit::testing::wait_until(what, Duration::from_secs(30), done);
+        aigit_plugin_kit::testing::wait_for(what, done);
+    }
+
+    pub fn wait_until_ok<T, E: std::fmt::Display>(
+        &self,
+        what: &str,
+        check: impl FnMut() -> Result<T, E>,
+    ) -> T {
+        aigit_plugin_kit::testing::wait_for_ok(what, check)
     }
 
     /// Wait until background worker has tested `target` commit and finished running.
     pub fn wait_tested(&self, target: &str) {
-        self.wait_until(&format!("worker to finish testing {target}"), || {
+        self.wait_until_ok(&format!("worker to finish testing {target}"), || {
             let st = self.test_status();
-            st["last_tested"].as_str() == Some(target) && st["running"].is_null()
+            if st["last_tested"].as_str() == Some(target) && st["running"].is_null() {
+                Ok(())
+            } else {
+                Err(st)
+            }
         });
     }
 }
