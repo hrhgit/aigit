@@ -331,7 +331,7 @@ mod tests {
         match reply {
             Reply::Context { text } => text,
             Reply::Nothing => String::new(),
-            Reply::Continue { reason } => reason,
+            Reply::Deny { reason } | Reply::Continue { reason } => reason,
         }
     }
 

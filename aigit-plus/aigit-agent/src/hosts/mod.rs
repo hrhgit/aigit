@@ -49,11 +49,12 @@ fn opt_str(obj: &Obj, key: &str) -> Result<Option<String>, String> {
     Ok(s.and_then(trim_non_empty))
 }
 
-/// Single empty-reply rule for all four hosts: whitespace-only `Context` or
-/// `Continue` becomes `Reply::Nothing` so no host emits empty JSON text.
+/// Single empty-reply rule for all four hosts: whitespace-only `Context`,
+/// `Deny`, or `Continue` becomes `Reply::Nothing` so no host emits empty JSON text.
 pub fn non_empty_reply(reply: &Reply) -> &Reply {
     match reply {
         Reply::Context { text } if text.trim().is_empty() => &Reply::Nothing,
+        Reply::Deny { reason } if reason.trim().is_empty() => &Reply::Nothing,
         Reply::Continue { reason } if reason.trim().is_empty() => &Reply::Nothing,
         other => other,
     }
@@ -218,6 +219,15 @@ fn agent_field(obj: &Obj, require_id: bool, end: bool) -> Result<Option<Subagent
 fn hook_output(moment: &Moment, reply: &Reply, failure: bool) -> Option<Value> {
     let text = match non_empty_reply(reply) {
         Reply::Nothing => return None,
+        Reply::Deny { reason } => {
+            return Some(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }));
+        }
         Reply::Continue { reason } => return Some(json!({"decision": "block", "reason": reason})),
         Reply::Context { text } => text,
     };
@@ -268,6 +278,25 @@ fn parse_apply_patch_paths(patch: &str) -> Option<Vec<PathBuf>> {
         && lines.next() == Some("*** End Patch")
         && lines.next().is_none();
     (!paths.is_empty() || empty).then_some(paths)
+}
+
+/// Extract only `*** Add File:` target paths from an `apply_patch` payload:
+/// both Codex and dsh silently overwrite existing files on `Add File`, whereas
+/// `Update File` is hunk-based and fails on context mismatch.
+fn parse_apply_patch_add_paths(patch: &str) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for raw_line in patch.lines() {
+        let line = raw_line.trim_end_matches('\r').trim_end();
+        if let Some(path) = line.strip_prefix("*** Add File: ")
+            && !path.is_empty()
+        {
+            let path = PathBuf::from(path);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
 }
 
 /// Whether `value` carries a non-empty error or failure indicator.
@@ -334,11 +363,20 @@ pub struct EmittedMatchers {
     pub dsh_foreground_ts: String,
     pub dsh_background_ts: String,
     pub dsh_background_bool_keys_ts: String,
+    pub dsh_whole_file_write_ts: String,
 }
 
 fn ts_string_array(items: &[&str]) -> String {
     let inner: Vec<String> = items.iter().map(|s| format!("'{s}'")).collect();
     format!("[{}]", inner.join(", "))
+}
+
+fn ts_string_set(const_name: &str, items: &[&str]) -> String {
+    if items.is_empty() {
+        format!("const {const_name} = new Set<string>([])")
+    } else {
+        format!("const {const_name} = new Set({})", ts_string_array(items))
+    }
 }
 
 pub fn emit_matchers() -> EmittedMatchers {
@@ -348,30 +386,24 @@ pub fn emit_matchers() -> EmittedMatchers {
         .foreground_tools
         .iter()
         .chain(agy_spec.background_tools.iter())
+        .chain(agy_spec.whole_file_write_tools.iter())
     {
         if !agy_tools.contains(&t) {
             agy_tools.push(t);
         }
     }
     let dsh_spec = dsh::Dsh.before_tool_spec();
-    let dsh_bg_ts = if dsh_spec.background_tools.is_empty() {
-        "const BACKGROUND_HOLD_TOOLS = new Set<string>([])".to_string()
-    } else {
-        format!(
-            "const BACKGROUND_HOLD_TOOLS = new Set({})",
-            ts_string_array(dsh_spec.background_tools)
-        )
-    };
     EmittedMatchers {
         agy_hooks_matcher: agy_tools.join("|"),
-        dsh_foreground_ts: format!(
-            "const FOREGROUND_HOLD_TOOLS = new Set({})",
-            ts_string_array(dsh_spec.foreground_tools)
-        ),
-        dsh_background_ts: dsh_bg_ts,
+        dsh_foreground_ts: ts_string_set("FOREGROUND_HOLD_TOOLS", dsh_spec.foreground_tools),
+        dsh_background_ts: ts_string_set("BACKGROUND_HOLD_TOOLS", dsh_spec.background_tools),
         dsh_background_bool_keys_ts: format!(
             "const BACKGROUND_BOOL_KEYS = {} as const",
             ts_string_array(dsh_spec.background_bool_keys)
+        ),
+        dsh_whole_file_write_ts: ts_string_set(
+            "WHOLE_FILE_WRITE_TOOLS",
+            dsh_spec.whole_file_write_tools,
         ),
     }
 }
@@ -388,14 +420,17 @@ pub fn emit_matchers_json() -> Value {
                 "foreground_tools": agy_spec.foreground_tools,
                 "background_tools": agy_spec.background_tools,
                 "background_bool_keys": agy_spec.background_bool_keys,
+                "whole_file_write_tools": agy_spec.whole_file_write_tools,
             },
             "dsh": {
                 "foreground_hold_tools_ts": emitted.dsh_foreground_ts,
                 "background_hold_tools_ts": emitted.dsh_background_ts,
                 "background_bool_keys_ts": emitted.dsh_background_bool_keys_ts,
+                "whole_file_write_tools_ts": emitted.dsh_whole_file_write_ts,
                 "foreground_tools": dsh_spec.foreground_tools,
                 "background_tools": dsh_spec.background_tools,
                 "background_bool_keys": dsh_spec.background_bool_keys,
+                "whole_file_write_tools": dsh_spec.whole_file_write_tools,
             },
         }
     })
@@ -404,10 +439,11 @@ pub fn emit_matchers_json() -> Value {
 pub fn emit_matchers_text() -> String {
     let emitted = emit_matchers();
     format!(
-        "# hosts/agy/hooks.json (PreToolUse matcher)\n{}\n\n# hosts/dsh/src/index.ts\n{}\n{}\n{}",
+        "# hosts/agy/hooks.json (PreToolUse matcher)\n{}\n\n# hosts/dsh/src/index.ts\n{}\n{}\n{}\n{}",
         emitted.agy_hooks_matcher,
         emitted.dsh_foreground_ts,
         emitted.dsh_background_ts,
         emitted.dsh_background_bool_keys_ts,
+        emitted.dsh_whole_file_write_ts,
     )
 }

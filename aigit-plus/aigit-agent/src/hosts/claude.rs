@@ -78,6 +78,7 @@ const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     foreground_tools: &["Bash", "PowerShell", "MultiEdit", "REPL"],
     background_tools: &["Monitor"],
     background_bool_keys: &["run_in_background"],
+    whole_file_write_tools: &["Write"],
 };
 
 fn parse_payload(
@@ -169,10 +170,16 @@ fn parse_tool(obj: &Obj, after: Option<bool>) -> Result<Tool, String> {
         Some(true) => Some(false),
         Some(false) => post_tool_ok(&name, background, response),
     };
+    let whole_file_writes = if name == "Write" {
+        writes.clone().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(Tool {
         name,
         id: opt_str(obj, "tool_use_id")?,
         writes,
+        whole_file_writes,
         reads,
         read_ranges,
         looks,

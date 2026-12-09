@@ -23,6 +23,9 @@ export type HookReply = {
     action: 'context';
     text: string;
 } | {
+    action: 'deny';
+    reason: string;
+} | {
     action: 'continue';
     reason: string;
 };

@@ -26,6 +26,9 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
         Reply::Context {
             text: "主干刚并进你的目录".into(),
         },
+        Reply::Deny {
+            reason: "请先读一遍再写".into(),
+        },
         Reply::Continue {
             reason: "落地被退回，请继续处理".into(),
         },
@@ -70,6 +73,13 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
                     assert_eq!(out.stderr, "");
                     let body: Value = serde_json::from_str(&out.stdout).unwrap();
                     assert_eq!(body, json!({"action": "context", "text": text}));
+                }
+                (Moment::BeforeTool, Reply::Deny { reason }) => {
+                    assert!(Dsh.can_reply(&event, reply));
+                    assert_eq!(out.code, 0);
+                    assert_eq!(out.stderr, "");
+                    let body: Value = serde_json::from_str(&out.stdout).unwrap();
+                    assert_eq!(body, json!({"action": "deny", "reason": reason}));
                 }
                 (Moment::TurnEnd, Reply::Continue { reason }) => {
                     assert!(Dsh.can_reply(&event, reply));

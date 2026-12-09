@@ -65,6 +65,7 @@ impl Host for Dsh {
         match super::non_empty_reply(reply) {
             Reply::Nothing => None,
             Reply::Context { text } => Some(json!({"action": "context", "text": text})),
+            Reply::Deny { reason } => Some(json!({"action": "deny", "reason": reason})),
             Reply::Continue { reason } => Some(json!({"action": "continue", "reason": reason})),
         }
     }

@@ -249,7 +249,7 @@ test('missing jobs service reports active_jobs=0 while throwing jobs.list report
   assert.equal(brokenPayloads[0].active_jobs, null, 'throwing jobs.list must report null')
 })
 
-test('tools/pre-execute forwards background and foreground-held tools only', async t => {
+test('tools/pre-execute forwards held, background, and whole-file write tools only', async t => {
   const savedLog = process.env.AIGIT_AGENT_LOG
   const savedReply = process.env.AIGIT_AGENT_REPLY
   delete process.env.AIGIT_AGENT_LOG
@@ -287,6 +287,7 @@ test('tools/pre-execute forwards background and foreground-held tools only', asy
   }
 
   assert.deepEqual(seenTools, [
+    'write',
     'bash',
     'pwsh',
     'terminal_send',
@@ -294,6 +295,34 @@ test('tools/pre-execute forwards background and foreground-held tools only', asy
     'apply_patch',
     'custom_bg',
   ])
+})
+
+test('tools/pre-execute returns deny decision when before-tool replies deny', async t => {
+  const savedLog = process.env.AIGIT_AGENT_LOG
+  const savedReply = process.env.AIGIT_AGENT_REPLY
+  delete process.env.AIGIT_AGENT_LOG
+  delete process.env.AIGIT_AGENT_REPLY
+  t.after(() => {
+    if (savedLog !== undefined) process.env.AIGIT_AGENT_LOG = savedLog
+    if (savedReply !== undefined) process.env.AIGIT_AGENT_REPLY = savedReply
+  })
+
+  const { ctx, handlers, close } = createHarness()
+  t.after(close)
+  wire(ctx, async (hook, payload) => {
+    if (hook === 'before-tool' && payload.tool_name === 'write') {
+      return { action: 'deny', reason: '请先读一遍再写' }
+    }
+    return { action: 'nothing' }
+  })
+
+  const session = { id: 'sess-pre-deny', header: { cwd: '/tmp' } }
+  const agent = { id: session.id, session }
+  const res = await handlers.get('tools/pre-execute')(
+    { name: 'write', callId: 'c-write', arguments: { file_path: 'f.txt' }, agent },
+    async () => ({ kind: 'allow' }),
+  )
+  assert.deepEqual(res, { kind: 'deny', reason: '请先读一遍再写' })
 })
 
 test('same-tick local subagent turn-stopping and parent subagent/end deduplicate', async t => {

@@ -357,7 +357,7 @@ mod tests {
     fn serde_peek_skips_non_hold_and_catches_conflicts_and_escapes() {
         let claude = hosts::by_name("claude").unwrap();
         let big = format!(
-            r#"{{"tool_input":{{"file_path":"a.rs","content":"{} \"Bash\" \"run_in_background\": true"}},"tool_name":"Write"}}"#,
+            r#"{{"tool_input":{{"file_path":"a.rs","content":"{} \"Bash\" \"run_in_background\": true"}},"tool_name":"Edit"}}"#,
             "x".repeat(64 * 1024)
         );
         assert_eq!(
@@ -368,9 +368,17 @@ mod tests {
             before_tool_peek::check(
                 &*claude,
                 Some("PreToolUse"),
-                br#"{"tool_name":"Write","tool_input":{"name":"Bash","run_in_background":false}}"#
+                br#"{"tool_name":"Edit","tool_input":{"name":"Bash","run_in_background":false}}"#
             ),
             Peek::Skip("PreToolUse".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*claude,
+                Some("PreToolUse"),
+                br#"{"tool_name":"Write","tool_input":{"file_path":"a.rs","content":"hi"}}"#
+            ),
+            Peek::FullParse
         );
         assert_eq!(
             before_tool_peek::check(
@@ -393,7 +401,7 @@ mod tests {
             before_tool_peek::check(
                 &*claude,
                 Some("PreToolUse"),
-                br#"{"tool_\u006eame":"Write","tool_input":{}}"#
+                br#"{"tool_\u006eame":"Edit","tool_input":{}}"#
             ),
             Peek::Skip("PreToolUse".into())
         );
@@ -424,9 +432,25 @@ mod tests {
             before_tool_peek::check(
                 &*agy,
                 Some("PreToolUse"),
-                br#"{"toolCall":{"name":"write_to_file","args":{"CodeContent":"run_command IsDaemon: true"}}}"#
+                br#"{"toolCall":{"name":"edit_file","args":{"Replacement":"run_command IsDaemon: true"}}}"#
             ),
             Peek::Skip("PreToolUse".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*agy,
+                Some("PreToolUse"),
+                br#"{"toolCall":{"name":"write_to_file","args":{"TargetFile":"a.rs"}}}"#
+            ),
+            Peek::FullParse
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*agy,
+                Some("PreToolUse"),
+                br#"{"toolCall":{"name":"write_file","args":{"Path":"a.rs"}}}"#
+            ),
+            Peek::FullParse
         );
         assert_eq!(
             before_tool_peek::check(
@@ -461,6 +485,14 @@ mod tests {
                 br#"{"tool_name":"subagent","tool_input":{"prompt":"hi"}}"#
             ),
             Peek::Skip("before-tool".into())
+        );
+        assert_eq!(
+            before_tool_peek::check(
+                &*dsh,
+                Some("before-tool"),
+                br#"{"tool_name":"write","tool_input":{"file_path":"a.rs"}}"#
+            ),
+            Peek::FullParse
         );
         assert_eq!(
             before_tool_peek::check(

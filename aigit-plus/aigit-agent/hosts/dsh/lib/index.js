@@ -6,16 +6,19 @@ import { handleWakeRequest, startWakeServer } from './wake.js';
 export { createAigitMessage, handleWakeRequest, spawnHook, spawnHookDetailed, startWakeServer, summarizeToolResult, };
 export const name = 'aigit-agent';
 export const inject = ['tools', 'sessions', 'agents'];
-/** Foreground/background tools matching `aigit-agent hosts --emit-matchers` (`src/hosts/dsh/tools.rs`). */
+/** Foreground/background/whole-file tools matching `aigit-agent hosts --emit-matchers` (`src/hosts/dsh/tools.rs`). */
 const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_code', 'apply_patch']);
 const BACKGROUND_HOLD_TOOLS = new Set([]);
 const BACKGROUND_BOOL_KEYS = ['run_in_background'];
+const WHOLE_FILE_WRITE_TOOLS = new Set(['write']);
 function shouldForwardBeforeTool(toolName, toolInput) {
     if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY)
         return true;
     if (BACKGROUND_BOOL_KEYS.some(key => toolInput[key] === true))
         return true;
-    return FOREGROUND_HOLD_TOOLS.has(toolName) || BACKGROUND_HOLD_TOOLS.has(toolName);
+    return (FOREGROUND_HOLD_TOOLS.has(toolName) ||
+        BACKGROUND_HOLD_TOOLS.has(toolName) ||
+        WHOLE_FILE_WRITE_TOOLS.has(toolName));
 }
 function createRuntime(ctx, callOutcome) {
     const wake = startWakeServer(ctx);
@@ -211,6 +214,7 @@ function attachToolHooks(rt) {
         if (agent)
             attachSubagentTracking(agent, state);
         const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined;
+        let out = decision;
         await enqueueLifecycle(state, async () => {
             if (state.disposed)
                 return;
@@ -222,11 +226,14 @@ function attachToolHooks(rt) {
                 ...(typeof exec.callId === 'string' && exec.callId.length > 0 ? { call_id: exec.callId } : {}),
                 tool_input: toolInput,
             }, cwd, signal);
-            if (reply.action === 'context' && reply.text) {
+            if (reply.action === 'deny' && reply.reason) {
+                out = { kind: 'deny', reason: reply.reason };
+            }
+            else if (reply.action === 'context' && reply.text) {
                 agent?.inject?.(createAigitMessage(reply.text));
             }
         });
-        return decision;
+        return out;
     });
     ctx.on('tools/post-execute', async (exec, result, next) => {
         const downstream = await next();

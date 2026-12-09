@@ -130,6 +130,11 @@ pub struct Tool {
     /// `None` when the adapter cannot tell (shell commands, tools it does
     /// not know). `Some(vec![])` for a tool known not to write files.
     pub writes: Option<Vec<PathBuf>>,
+    /// Files this call overwrites as a whole (e.g. Claude `Write`, agy
+    /// `write_file`/`write_to_file`, dsh `write`, `apply_patch` `Add File`),
+    /// checked at `BeforeTool` against unread `caught-up` notes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub whole_file_writes: Vec<PathBuf>,
     /// Files this call reads whole, as the host gave them, for tools whose
     /// purpose is reading one file (Claude's `Read` and the like). Empty
     /// when the call reads no file or the adapter cannot tell which: such a
@@ -237,6 +242,8 @@ pub enum Reply {
     /// Text the agent reads now: next to a tool's result, or at the start
     /// of a session, a turn or a model call.
     Context { text: String },
+    /// Before a tool runs: refuse the call and show `reason` as an error.
+    Deny { reason: String },
     /// At the end of a turn: do not end it; go on with `reason`.
     Continue { reason: String },
 }
@@ -273,11 +280,16 @@ pub struct ToolHoldSpec {
     pub background_tools: &'static [&'static str],
     /// Boolean `tool_input` / `args` keys that declare background work when `true`.
     pub background_bool_keys: &'static [&'static str],
+    /// Tool names that overwrite whole files and must be checked against unread
+    /// `caught-up` notes at `BeforeTool` (without acquiring a foreground hold).
+    pub whole_file_write_tools: &'static [&'static str],
 }
 
 impl ToolHoldSpec {
     pub fn matches_tool_name(&self, name: &str) -> bool {
-        self.foreground_tools.contains(&name) || self.background_tools.contains(&name)
+        self.foreground_tools.contains(&name)
+            || self.background_tools.contains(&name)
+            || self.whole_file_write_tools.contains(&name)
     }
 
     pub fn needs_foreground_hold(&self, name: &str) -> bool {
@@ -394,6 +406,7 @@ pub trait Host {
         match reply {
             Reply::Nothing => true,
             Reply::Context { .. } => self.capabilities().can_context(&event.moment),
+            Reply::Deny { .. } => event.moment == Moment::BeforeTool,
             Reply::Continue { .. } => {
                 event.moment == Moment::TurnEnd
                     && event.turn_end.as_ref().is_some_and(|t| t.can_continue)

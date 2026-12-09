@@ -5,7 +5,7 @@ use super::config::Config;
 use super::deliver::{self, refresh};
 use super::hold;
 use super::hook_after::after_tool;
-use super::hook_before::{before_tool_hold, visitor_after_tool};
+use super::hook_before::{before_tool, visitor_after_tool};
 use super::looklog;
 use super::note::{CORE, agent_of};
 use super::outcome;
@@ -33,12 +33,10 @@ pub struct Call<'a> {
 
 pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     if event.moment == Moment::BeforeTool {
-        if let Some(tool) = event.tool.as_ref()
-            && (tool.background != Some(false) || host.needs_foreground_hold(tool))
-        {
-            before_tool_hold(host, event, tool);
-        }
-        return Reply::Nothing;
+        return match event.tool.as_ref() {
+            Some(tool) => before_tool(host, event, tool),
+            None => Reply::Nothing,
+        };
     }
     let cwd = event.cwd.clone().or_else(|| std::env::current_dir().ok());
     let Some(resolved) = where_dir::resolve(event, cwd) else {
@@ -357,9 +355,17 @@ pub(super) fn seen(
 /// How the directory is now, and what is to be said caught up.
 /// This is also the HEAD and version the next step is compared with.
 pub fn snapshot_now(call: &Call, state: &mut DirState) -> Option<Snapshot> {
-    let snap = Snapshot::from(&call.aigit.status().ok()?);
-    refresh(state, &call.place, &call.aigit, &snap);
-    let head = record::head_of(&call.place, &snap);
+    snapshot_now_at(&call.place, &call.aigit, state)
+}
+
+pub(super) fn snapshot_now_at(
+    place: &Place,
+    aigit: &Client,
+    state: &mut DirState,
+) -> Option<Snapshot> {
+    let snap = Snapshot::from(&aigit.status().ok()?);
+    refresh(state, place, aigit, &snap);
+    let head = record::head_of(place, &snap);
     record::observe(state, &snap, head);
     Some(snap)
 }

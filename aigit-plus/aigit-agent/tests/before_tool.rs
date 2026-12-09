@@ -54,6 +54,7 @@ fn host_bundle_matchers_match_rust_table() {
         "foreground_hold_tools_ts",
         "background_hold_tools_ts",
         "background_bool_keys_ts",
+        "whole_file_write_tools_ts",
     ] {
         let expected_line = emitted["matchers"]["dsh"][key]
             .as_str()
@@ -307,6 +308,8 @@ fn agy_pre_tool_matcher_narrows_and_big_write_short_circuits() {
         "swarm",
         "multi_edit_file",
         "multi_replace_file_content",
+        "write_file",
+        "write_to_file",
     ] {
         assert!(
             matcher.split('|').any(|m| m == tool),

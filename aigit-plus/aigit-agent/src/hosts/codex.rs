@@ -93,6 +93,7 @@ const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     ],
     background_tools: &[],
     background_bool_keys: &["run_in_background", "background"],
+    whole_file_write_tools: &["Write"],
 };
 
 fn parse_payload(
@@ -170,10 +171,18 @@ fn parse_tool(moment: &Moment, obj: &Obj) -> Result<Tool, String> {
             is_background_tool(moment, input, obj.get("tool_response")),
         )
     };
+    let whole_file_writes = if name == "Write" {
+        writes.clone().unwrap_or_default()
+    } else if name == "apply_patch" {
+        apply_patch_add_paths(input)
+    } else {
+        Vec::new()
+    };
     Ok(Tool {
         name,
         id: opt_str(obj, "tool_use_id")?,
         writes,
+        whole_file_writes,
         reads,
         read_ranges,
         looks,
@@ -272,15 +281,24 @@ fn shell_command(input: Option<&Value>) -> Option<String> {
     })
 }
 
-fn apply_patch_paths(input: Option<&Value>) -> Option<Vec<PathBuf>> {
+fn apply_patch_text(input: Option<&Value>) -> Option<&str> {
     let input = input?;
-    let patch_text = input.as_str().or_else(|| {
+    input.as_str().or_else(|| {
         let obj = input.as_object()?;
         ["input", "patch", "command"]
             .iter()
             .find_map(|key| obj.get(*key).and_then(Value::as_str))
-    });
-    super::parse_apply_patch_paths(patch_text?)
+    })
+}
+
+fn apply_patch_paths(input: Option<&Value>) -> Option<Vec<PathBuf>> {
+    super::parse_apply_patch_paths(apply_patch_text(input)?)
+}
+
+fn apply_patch_add_paths(input: Option<&Value>) -> Vec<PathBuf> {
+    apply_patch_text(input)
+        .map(super::parse_apply_patch_add_paths)
+        .unwrap_or_default()
 }
 
 fn edit_tool_paths(name: &str, input: Option<&Value>) -> Vec<PathBuf> {

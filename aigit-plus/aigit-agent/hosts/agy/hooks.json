@@ -14,7 +14,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|multi_edit_file|multi_replace_file_content|schedule|invoke_subagent|run_workflow|swarm",
+        "matcher": "run_command|multi_edit_file|multi_replace_file_content|schedule|invoke_subagent|run_workflow|swarm|write_file|write_to_file",
         "hooks": [
           {
             "type": "command",

@@ -17,6 +17,7 @@ export interface DshUserMessage {
 export type HookReply =
   | { action: 'nothing' }
   | { action: 'context'; text: string }
+  | { action: 'deny'; reason: string }
   | { action: 'continue'; reason: string }
 
 export interface HookOutcome {

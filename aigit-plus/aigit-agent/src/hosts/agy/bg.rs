@@ -14,6 +14,7 @@ pub(super) const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     ],
     background_tools: &["schedule", "invoke_subagent", "run_workflow", "swarm"],
     background_bool_keys: &["IsDaemon"],
+    whole_file_write_tools: &["write_file", "write_to_file"],
 };
 
 /// Parse `manage_task` `PostToolUse` into a generic `(task_id, TaskState)` fact.

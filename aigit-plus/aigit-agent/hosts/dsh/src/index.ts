@@ -54,10 +54,11 @@ export {
 export const name = 'aigit-agent'
 export const inject = ['tools', 'sessions', 'agents']
 
-/** Foreground/background tools matching `aigit-agent hosts --emit-matchers` (`src/hosts/dsh/tools.rs`). */
+/** Foreground/background/whole-file tools matching `aigit-agent hosts --emit-matchers` (`src/hosts/dsh/tools.rs`). */
 const FOREGROUND_HOLD_TOOLS = new Set(['bash', 'pwsh', 'terminal_send', 'run_code', 'apply_patch'])
 const BACKGROUND_HOLD_TOOLS = new Set<string>([])
 const BACKGROUND_BOOL_KEYS = ['run_in_background'] as const
+const WHOLE_FILE_WRITE_TOOLS = new Set(['write'])
 
 interface BridgeRuntime extends SubagentTracker {
   ctx: DshContext
@@ -68,7 +69,11 @@ interface BridgeRuntime extends SubagentTracker {
 function shouldForwardBeforeTool(toolName: string, toolInput: Record<string, unknown>): boolean {
   if (process.env.AIGIT_AGENT_LOG || process.env.AIGIT_AGENT_REPLY) return true
   if (BACKGROUND_BOOL_KEYS.some(key => toolInput[key] === true)) return true
-  return FOREGROUND_HOLD_TOOLS.has(toolName) || BACKGROUND_HOLD_TOOLS.has(toolName)
+  return (
+    FOREGROUND_HOLD_TOOLS.has(toolName) ||
+    BACKGROUND_HOLD_TOOLS.has(toolName) ||
+    WHOLE_FILE_WRITE_TOOLS.has(toolName)
+  )
 }
 
 function createRuntime(ctx: DshContext, callOutcome: OutcomeCaller): BridgeRuntime {
@@ -292,6 +297,7 @@ function attachToolHooks(rt: BridgeRuntime): void {
     if (state.disposed) return decision
     if (agent) attachSubagentTracking(agent, state)
     const signal = exec.signal instanceof AbortSignal ? exec.signal : undefined
+    let out = decision
     await enqueueLifecycle(state, async () => {
       if (state.disposed) return
       const cwd = resolveCwd(ctx, session, state)
@@ -307,11 +313,13 @@ function attachToolHooks(rt: BridgeRuntime): void {
         cwd,
         signal,
       )
-      if (reply.action === 'context' && reply.text) {
+      if (reply.action === 'deny' && reply.reason) {
+        out = { kind: 'deny', reason: reply.reason }
+      } else if (reply.action === 'context' && reply.text) {
         agent?.inject?.(createAigitMessage(reply.text))
       }
     })
-    return decision
+    return out
   })
 
   ctx.on('tools/post-execute', async (exec: unknown, result: unknown, next: () => Promise<any>) => {

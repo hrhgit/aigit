@@ -10,6 +10,7 @@ pub(super) const HOLD_SPEC: ToolHoldSpec = ToolHoldSpec {
     foreground_tools: &["bash", "pwsh", "terminal_send", "run_code", "apply_patch"],
     background_tools: &[],
     background_bool_keys: &["run_in_background"],
+    whole_file_write_tools: &["write"],
 };
 
 pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
@@ -40,10 +41,24 @@ pub(super) fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         true => classify_after_tool(&name, explicit_bg, obj)?,
         false => (None, explicit_bg),
     };
+    let whole_file_writes = if name == "write" {
+        writes.clone().unwrap_or_default()
+    } else if name == "apply_patch" {
+        match args {
+            Some(args) => path(args, ["input", "patch"])?
+                .as_deref()
+                .map(super::super::parse_apply_patch_add_paths)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
     Ok(Tool {
         name,
         id,
         writes,
+        whole_file_writes,
         reads,
         read_ranges,
         looks,

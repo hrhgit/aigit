@@ -321,6 +321,7 @@ mod tests {
             name: "Bash".into(),
             id: Some("t1".into()),
             writes: None,
+            whole_file_writes: vec![],
             reads: vec![],
             read_ranges: vec![],
             looks: vec![],

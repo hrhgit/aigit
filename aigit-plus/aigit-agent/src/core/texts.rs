@@ -77,6 +77,12 @@ pub fn caught_up(paths: &[String], spots: &BTreeMap<String, String>) -> String {
     fill_at(CAUGHT_UP_TEMPLATE, paths, spots)
 }
 
+pub const WHOLE_FILE_WRITE_BLOCKED_TEMPLATE: &str = "已拦下这次整文件写入：{files} 刚被主干的新内容改过，你上次读是在那之前。请先重新读一遍，确认主干的新内容后再写，以免把主干的修改覆盖掉。";
+
+pub fn whole_file_write_blocked(paths: &[String], spots: &BTreeMap<String, String>) -> String {
+    fill_at(WHOLE_FILE_WRITE_BLOCKED_TEMPLATE, paths, spots)
+}
+
 /// Warning when a tool writes outside the session's `cwd` into the main checkout.
 /// Lists at most 8 paths and summarizes overflow with `等 N 个`.
 pub fn wrote_main_checkout(main_dir: &str, branch: &str, paths: &[String]) -> String {

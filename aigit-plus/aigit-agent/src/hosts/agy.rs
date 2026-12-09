@@ -63,6 +63,7 @@ impl Host for Agy {
             Reply::Context { text } => Some(json!({
                 "injectSteps": [{"systemMessage": {"systemMessage": text}}]
             })),
+            Reply::Deny { reason } => Some(json!({"decision": "deny", "reason": reason})),
             Reply::Continue { reason } => Some(json!({"decision": "continue", "reason": reason})),
         }
     }
@@ -217,9 +218,18 @@ fn parse_tool(obj: &Obj, after: bool) -> Result<Tool, String> {
         _ => None,
     };
     let (reads, read_ranges) = read_paths(&name, args, obj, after);
+    let writes = classify_tool_writes(&name, args);
+    let is_whole_file_write = name == "write_to_file"
+        || (name == "write_file" && args.get("Append").and_then(Value::as_bool) != Some(true));
+    let whole_file_writes = if is_whole_file_write {
+        writes.clone().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     Ok(Tool {
         id: opt_str(call, "id")?,
-        writes: classify_tool_writes(&name, args),
+        writes,
+        whole_file_writes,
         reads,
         read_ranges,
         looks: look_paths(&name, args),

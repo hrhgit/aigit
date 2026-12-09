@@ -18,6 +18,8 @@ function parseReply(raw: string): HookReply {
         return NOTHING
       case 'context':
         return typeof parsed.text === 'string' ? { action: 'context', text: parsed.text } : NOTHING
+      case 'deny':
+        return typeof parsed.reason === 'string' ? { action: 'deny', reason: parsed.reason } : NOTHING
       case 'continue':
         return typeof parsed.reason === 'string' ? { action: 'continue', reason: parsed.reason } : NOTHING
       default:
