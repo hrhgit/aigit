@@ -574,6 +574,7 @@ fn connect_emits_dir_connected_event_with_fields() {
 fn cli_status_and_init_refuse_format_1_without_touching_db() {
     let lab = Lab::empty("cli-format-1");
     let repo = lab.repo();
+    std::fs::create_dir_all(&repo).unwrap();
     lab.git(&repo, &["init", "-q", "-b", "main"]);
     lab.write(&repo, "f.txt", "a\n");
     lab.git(&repo, &["add", "."]);
