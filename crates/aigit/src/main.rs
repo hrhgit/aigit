@@ -16,6 +16,7 @@ mod text;
 mod upgrade;
 mod version;
 mod wait;
+mod work_text;
 mod workdir;
 
 use aigit_core::error::{Error, Result, err};

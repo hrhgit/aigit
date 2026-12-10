@@ -38,7 +38,7 @@
 
 “上一个改动 … 已落地”只在那次落地还算数时显示。
 
-> **实际实现**：`report.rs::format_last_landed` 仅在存在 `last_landed` 时查一次该改动的 `landings`，在 `--json` 中追加 `reverted`（以及重落时的 `relanded`）；`text.rs` 在已撤回且尚未越过时改说“上一个改动 … 的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。”。
+> **实际实现**：`report.rs::format_last_landed` 仅在存在 `last_landed` 时查一次该改动的 `landings`，在 `--json` 中追加 `reverted`（以及重落时的 `relanded`）；`work_text.rs` 在已撤回且尚未越过时改说“上一个改动 … 的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。”。
 
 ### 4. aigit-agent 说一次，走“被拒”那条路
 

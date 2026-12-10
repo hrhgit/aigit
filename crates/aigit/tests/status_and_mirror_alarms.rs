@@ -382,3 +382,108 @@ fn main_checkout_conflict_hint_avoids_contradictory_sync_instruction() {
     assert_eq!(main_json["mirror"]["state"], "blocked", "{main_json}");
     assert_eq!(main_json["mirror"]["dirty"], true, "{main_json}");
 }
+
+#[test]
+fn status_behind_with_main_conflict_advises_merge_not_sync() {
+    let lab = Lab::new("status-behind-conflict-hint");
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    let w3 = lab.connect("w3");
+
+    // 1. Behind without main conflict: still advises `aigit sync`.
+    lab.no_follow();
+    lab.set_line(&w1, "f.txt", 2, "w1 line two");
+    lab.ok(&w1, &["publish"]);
+    lab.set_line(&w2, "f.txt", 9, "w2 line nine");
+    assert!(landed(&lab.ok(&w2, &["land", "-m", "land line nine"])));
+    lab.settle();
+
+    let clean_json = lab.ok(&w1, &["status"]);
+    assert_eq!(clean_json["behind"], true, "{clean_json}");
+    let clean_text = lab.text(&w1, &["status"]);
+    assert!(
+        clean_text.contains("主干有新内容还没并入，运行 aigit sync。"),
+        "behind without conflict must keep sync hint:\n{clean_text}"
+    );
+    assert!(
+        !clean_text.contains("运行 aigit merge"),
+        "behind without conflict must not advise merge:\n{clean_text}"
+    );
+
+    // 2. Behind AND conflicting with main: advises `aigit merge` once, never `运行 aigit sync`.
+    lab.set_line(&w2, "f.txt", 2, "w2 line two");
+    assert!(landed(&lab.ok(&w2, &["land", "-m", "land line two"])));
+    lab.settle();
+
+    let conflict_json = lab.ok(&w1, &["status"]);
+    assert_eq!(conflict_json["behind"], true, "{conflict_json}");
+    assert!(
+        conflict_json["status"]["conflicts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["with"].is_null()),
+        "expected main conflict in JSON: {conflict_json}"
+    );
+    let conflict_text = lab.text(&w1, &["status"]);
+    assert!(
+        !conflict_text.contains("运行 aigit sync"),
+        "behind + main conflict must not advise running aigit sync:\n{conflict_text}"
+    );
+    assert!(
+        conflict_text.contains(
+            "主干有新内容和这里的修改冲突，没有并入。运行 aigit merge 把冲突写进文件来解。"
+        ),
+        "behind + main conflict must advise merge:\n{conflict_text}"
+    );
+    assert_eq!(
+        conflict_text.matches("运行 aigit merge").count(),
+        1,
+        "'运行 aigit merge' must appear once:\n{conflict_text}"
+    );
+    assert!(
+        conflict_text.contains("和主干冲突：f.txt"),
+        "must still list conflicting file:\n{conflict_text}"
+    );
+
+    // 3. Same when `caught_up_from` is also present: auto-caught-up once on an
+    //    unrelated file, then main advances again with a conflict.
+    lab.ok(&w3, &["sync"]);
+    lab.git(&lab.repo(), &["config", "--unset", "aigit.follow"]);
+    lab.set_line(&w3, "f.txt", 5, "w3 line five");
+    lab.ok(&w3, &["publish"]);
+    // First non-conflicting landing on an unrelated file auto-catches up `w3`, setting `caught_up_from`.
+    lab.write(&w2, "other.txt", "from w2\n");
+    assert!(landed(&lab.ok(&w2, &["land", "-m", "land unrelated file"])));
+    lab.settle();
+    let after_first = lab.ok(&w3, &["status"]);
+    assert!(
+        after_first["caught_up_from"].is_string(),
+        "expected w3 to auto-catch-up first: {after_first}"
+    );
+
+    // Second conflicting landing leaves `w3` behind with `caught_up_from` still set.
+    lab.set_line(&w2, "f.txt", 5, "w2 line five");
+    assert!(landed(&lab.ok(&w2, &["land", "-m", "land line five"])));
+    lab.settle();
+
+    let cu_json = lab.ok(&w3, &["status"]);
+    assert!(cu_json["caught_up_from"].is_string(), "{cu_json}");
+    assert_eq!(cu_json["behind"], true, "{cu_json}");
+    let cu_text = lab.text(&w3, &["status"]);
+    assert!(
+        !cu_text.contains("运行 aigit sync"),
+        "caught_up_from + behind + main conflict must not advise sync:\n{cu_text}"
+    );
+    assert!(
+        cu_text.contains(
+            "主干有新内容和这里的修改冲突，没有并入。运行 aigit merge 把冲突写进文件来解。"
+        ),
+        "caught_up_from + behind + main conflict must advise merge:\n{cu_text}"
+    );
+    assert_eq!(
+        cu_text.matches("运行 aigit merge").count(),
+        1,
+        "'运行 aigit merge' must appear once:\n{cu_text}"
+    );
+}
