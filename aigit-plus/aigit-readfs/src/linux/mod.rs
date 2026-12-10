@@ -331,6 +331,19 @@ pub(crate) fn mount(
     config.clone_fd = true;
     let session = fuser::spawn_mount(fs, mountpoint, &config)
         .map_err(|e| Error::new("mount", format!("挂不上 {}：{e}", mountpoint.display())))?;
+    // 挂上时 fusermount3 只给内核传了文件类型位（rootmode=040000，权限位 0000、uid/gid 0），
+    // 内核根 inode 处于尚未刷过属性的占位态。必须在开放控制套接字接受并发 swap（其失效通知会推进
+    // 根 inode 的 attr_version）之前同步触发一次无并发干扰的 FUSE_GETATTR(ROOT)，把真实目录属性
+    // 写入内核缓存；否则 DefaultPermissions 下首次访问与 swap 失效交错时，内核 fuse_change_attributes
+    // 按 attr_version 丢弃回复，fuse_permission 拿 040000 占位属性直接报 EACCES。
+    if let Err(e) = std::fs::symlink_metadata(mountpoint) {
+        let _ = unmount_fuse(mountpoint, How::Lazy);
+        let _ = session.umount_and_join();
+        return Err(Error::new(
+            "mount",
+            format!("刷新挂载点 {} 根属性失败：{e}", mountpoint.display()),
+        ));
+    }
     let unmount_state = Arc::new(AtomicU8::new(control::UNMOUNT_ACTIVE));
     let (control, stop_event_fd) = match control {
         Some(cfg) => {
