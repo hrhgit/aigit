@@ -1,0 +1,122 @@
+# `aigit-disk`：状态文件与固定 JSON 字段
+
+所有给程序用的命令加 `--json` 输出固定 JSON（字段只加不改）。出错时统一经 `aigit-plugin-kit::Global::fail` 输出 `{"ok": false, "error": "<码>", "message": "…", "data": null}`。
+
+## `<缓存>` 对象（`du`、`clean`、`clean -n` 共用）
+
+```json
+{
+  "path": "/abs/target",
+  "bytes": 0,
+  "files": 0,
+  "why": "tag",
+  "pattern": "node_modules",
+  "owner": "test",
+  "written": 1796915000,
+  "verdict": "clean",
+  "reason": null,
+  "pids": [1, 2]
+}
+```
+
+- `why`：`"tag"`（顶上有 `CACHEDIR.TAG`）或 `"config"`（匹配 `aigit-disk.cache`）。
+- `pattern`：只在 `why == "config"` 时出现，给命中的配置写法。
+- `owner`：只在中心数据目录里的缓存上出现，给数据目录下的第一层目录名。
+- `written`：块内所有文件与目录（含根）修改时间的最大值（Unix 秒）。
+- `verdict`：`"clean"` 或 `"keep"`。
+- `reason` 固定词表：
+  - `null`：可清（`verdict == "clean"`）；
+  - `"recent"`：在 `idle` 之内被写过；
+  - `"held"`：所在工作目录被 `aigit hold` 占着；
+  - `"open"`：有进程打开着里面的文件或程序文件就在里面（`pids` 列出进程号）；
+  - `"cwd"`：有启动时间在 `idle` 之内的进程当前目录在作用域目录里（`pids` 列出进程号）；
+  - `"link"`：缓存根是软链接，不动；
+  - `"mount"`：块内挂着别的文件系统，不动；
+  - `"no_procs"`：当前系统读不出进程表。
+
+## `aigit disk du --json`
+
+```json
+{
+  "ok": true,
+  "dirs": [
+    {
+      "dir": "/abs",
+      "branch": "aigit/x",
+      "change": null,
+      "held": false,
+      "clean": true,
+      "in_trunk": true,
+      "tracked": {"bytes": 0, "files": 0},
+      "caches": [],
+      "ignored": {"bytes": 0, "files": 0, "top": [{"path": "/abs/.env", "bytes": 0}]},
+      "untracked": {"bytes": 0, "files": 0}
+    }
+  ],
+  "center": {"dir": "/abs/.git/aigit", "bytes": 0, "caches": []},
+  "filesystems": [{"path": "/abs", "total": 0, "free": 0, "tight": false}],
+  "totals": {"tracked": 0, "caches": 0, "ignored": 0, "untracked": 0, "cleanable": 0},
+  "notes": []
+}
+```
+
+- `dirs[].change` 来自 `aigit dirs --json`（没接进 aigit 是 `null`）；`clean` 是 `git status --porcelain` 为空；`in_trunk` 是 `HEAD` 在主干历史（`refs/aigit/main`）里。
+- `dirs[].ignored.top` 给最大的 5 项其它被忽略条目（不含已认成缓存的部分）。
+- `notes`：给人看的提示，例如 WSL 且未设 `aigit-disk.maxSize` 时提醒设置，或读取进程表跳过了多少个无权限进程。
+
+## `aigit disk clean [-n] [--now] [<工作目录>…] --json`
+
+正常跑完：
+
+```json
+{
+  "ok": true,
+  "dry_run": false,
+  "cleaned": [{"path": "/abs/target", "bytes": 0}],
+  "kept": [],
+  "failed": [{"path": "/abs/bad", "error": "…"}],
+  "freed": 0,
+  "tight": false,
+  "exhausted": false
+}
+```
+
+锁被另一圈拿着时（退出码 0）：
+
+```json
+{"ok": true, "busy": true}
+```
+
+常见错误码：`config`（配置非法）、`no_dir`（指定的工作目录不在本仓库里）、`unsupported`（问不出进程的系统运行 `clean --now`）。
+
+## `aigit disk status --json`
+
+```json
+{
+  "ok": true,
+  "installed": true,
+  "auto": {"on": true, "why": null},
+  "last": {"time": 1796915000, "cleaned": 1, "freed": 16384},
+  "caches": {"count": 2, "bytes": 32768},
+  "free": [{"path": "/abs", "total": 0, "free": 0, "tight": false}],
+  "alarms": [
+    {"kind": "low_space", "text": "…", "since": 1796915000},
+    {"kind": "clean_failed", "dir": "/abs/wt", "text": "…", "since": 1796914000}
+  ],
+  "held": []
+}
+```
+
+- 还没跑过一圈时 `last` 与 `caches` 为 `null`；`free` 退回查询仓库公共目录所在文件系统。
+- `alarms[].text` 不带插件名（`aigit status` 转述时自动冠上 `aigit-disk：`）。`clean_failed` 对应缓存位于工作目录时带 `dir`，位于中心数据目录时不带 `dir`。
+- `held` 固定为空数组 `[]`。
+
+## 状态文件 `<数据目录>/disk/state.json`
+
+用 `write_atomic` 原子写入，只存算不出来的事实（警报不落盘，由 `status` 现算）：
+
+- `version`：格式号（当前 `1`）；
+- `last`：上一圈开始时间 `time`、清掉块数 `cleaned`、释放字节 `freed`、结束时是否无可清仍紧 `exhausted`、剩余最大最多 5 块 `top_kept`（`path`、`bytes`、`reason`，给 `low_space` 警报正文用）；
+- `caches`：剩余缓存合计（`count`、`bytes`）；
+- `filesystems`：缓存及仓库涉及的各文件系统代表路径列表（`[{"path": "…"}]`），供 `on-event` 与 `status` 现问剩余空间；
+- `failures`：按路径记录的连续删除失败计数（`count`、`error`、`since`、可选 `dir`），连着 3 圈失败出 `clean_failed`，删成或不再算缓存时清除。

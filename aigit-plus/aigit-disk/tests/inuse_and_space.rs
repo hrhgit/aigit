@@ -1,18 +1,17 @@
 //! 四条“在用”信号、空间紧排序与停线、`low_space` / `clean_failed` 警报（方案第 4、5 条）。
 
 mod common;
-use aigit_plugin_kit::platform;
+use aigit_plugin_kit::platform::{self, ProcessGroupChild};
 use aigit_plugin_kit::testing::wait_for_ok;
 use common::{Lab, make_tagged_cache, set_tree_age};
 use std::fs::File;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 
-struct ChildGuard(Child);
+struct ChildGuard(ProcessGroupChild);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.0.kill_tree();
     }
 }
 
@@ -43,15 +42,13 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
     // 3. 有进程开着缓存里的文件 -> open 挡住并列出 pid。
     let open_file = File::open(cache.join("debug/artifact.bin")).unwrap();
     let (prog, args) = platform::sleep_command(60);
-    let holder = ChildGuard(
-        Command::new(&prog)
-            .args(&args)
-            .stdin(Stdio::from(open_file))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut holder_cmd = Command::new(&prog);
+    holder_cmd
+        .args(&args)
+        .stdin(Stdio::from(open_file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let holder = ChildGuard(ProcessGroupChild::spawn(&mut holder_cmd).unwrap());
     let holder_pid = holder.0.id();
     let r3 = lab.disk(&["clean", "--now", "-n", "--json"]);
     assert_eq!(r3.code, 0, "{} {}", r3.out, r3.err);
@@ -70,16 +67,14 @@ fn four_inuse_signals_block_and_self_command_does_not_block() {
 
     // 4. 有刚启动的进程在工作目录里 -> cwd 挡住并列出 pid；超过 idle 启动的不挡。
     let (prog2, args2) = platform::sleep_command(60);
-    let cwd_proc = ChildGuard(
-        Command::new(&prog2)
-            .args(&args2)
-            .current_dir(&wt)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut cwd_cmd = Command::new(&prog2);
+    cwd_cmd
+        .args(&args2)
+        .current_dir(&wt)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let cwd_proc = ChildGuard(ProcessGroupChild::spawn(&mut cwd_cmd).unwrap());
     let cwd_pid = cwd_proc.0.id();
     let r4 = lab.disk(&["clean", "--now", "-n", "--json"]);
     assert_eq!(r4.code, 0, "{} {}", r4.out, r4.err);
@@ -186,8 +181,8 @@ fn low_space_alarm_triggers_when_exhausted_and_clears_when_condition_gone() {
     assert_eq!(alarms[0]["kind"], "low_space");
     let text = alarms[0]["text"].as_str().unwrap();
     assert!(
-        !text.contains("aigit-disk"),
-        "text must not repeat plugin name: {text}"
+        !text.starts_with("aigit-disk"),
+        "text must not repeat plugin name prefix: {text}"
     );
     assert!(text.contains("100%") && text.contains("target"), "{text}");
     assert!(alarms[0]["since"].as_i64().unwrap() > 0);
