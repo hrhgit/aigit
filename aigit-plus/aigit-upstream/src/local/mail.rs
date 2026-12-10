@@ -8,7 +8,7 @@
 
 use super::State;
 use crate::Result;
-use crate::compat::{LEGACY_LOCAL_MAIL_RUNNING, normalize_legacy_local_mail_state};
+use crate::compat::normalize_legacy_local_mail_state;
 use crate::mail::{MailState, sql_in_states};
 use rusqlite::{OptionalExtension, params};
 
@@ -121,32 +121,29 @@ impl State {
             .execute("DELETE FROM mail WHERE box_id != ?1", [box_id])?)
     }
 
-    /// 本机还没回报给服务器的 `taken`（正在跑/曾中断）/ `aborted` 信件（供本机 `status` 报警）。
-    pub fn unreported_trouble_mail(&self) -> Result<Vec<LocalMail>> {
-        let reported_filter = self.mail_compat.reported_where_prefix();
-        let states = sql_in_states(&[
-            MailState::Taken.as_str(),
-            LEGACY_LOCAL_MAIL_RUNNING,
-            MailState::Aborted.as_str(),
-        ]);
+    /// 本机尚未确认回报的信箱记录；`box_id` 为 `Some` 时按信箱过滤（供 `down::mail` 补报，S21），
+    /// 为 `None` 时返回全部信箱的未回报记录（供本机 `status` 报警）。
+    pub fn unreported_mail(&self, box_id: Option<&str>) -> Result<Vec<LocalMail>> {
+        let mut conds = Vec::new();
+        if box_id.is_some() {
+            conds.push("box_id = ?1");
+        }
+        if self.mail_compat.has_reported {
+            conds.push("reported = 0");
+        }
+        let where_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conds.join(" AND "))
+        };
         let sql = format!(
-            "SELECT box_id, id, state, claim, result, updated FROM mail
-             WHERE {reported_filter}state IN ({states}) ORDER BY id"
+            "SELECT box_id, id, state, claim, result, updated FROM mail{where_sql} ORDER BY id"
         );
         let mut stmt = self.db.prepare(&sql)?;
-        let rows = stmt.query_map([], read_local_mail)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// 给定信箱里本机所有尚未确认回报的记录（供 `down::mail` 补报服务器已经不在 pending 里的滞留行，S21）。
-    pub fn unreported_mail(&self, box_id: &str) -> Result<Vec<LocalMail>> {
-        let reported_filter = self.mail_compat.reported_and_clause();
-        let sql = format!(
-            "SELECT box_id, id, state, claim, result, updated FROM mail
-             WHERE box_id = ?1{reported_filter} ORDER BY id"
-        );
-        let mut stmt = self.db.prepare(&sql)?;
-        let rows = stmt.query_map([box_id], read_local_mail)?;
+        let rows = match box_id {
+            Some(b) => stmt.query_map([b], read_local_mail)?,
+            None => stmt.query_map([], read_local_mail)?,
+        };
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }

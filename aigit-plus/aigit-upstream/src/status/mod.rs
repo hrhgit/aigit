@@ -285,22 +285,36 @@ fn collect_client_requests(
 }
 
 fn collect_local_mail_alarms(state: &State, alarms: &mut Vec<Value>) -> Result<()> {
-    for m in state.unreported_trouble_mail()? {
-        let text = if m.state == MailState::Taken.as_str() {
-            format!(
-                "本机信件 {} 停在执行中（taken，尚未回报服务器）：本机服务可能曾被中断，下次同步将回报 aborted 而不重跑",
-                m.id
-            )
+    for m in state.unreported_mail(None)? {
+        let parsed = MailState::parse(&m.state);
+        let state_tag = parsed.map_or("unknown", MailState::as_str);
+        let label = MailState::label_of(&m.state);
+        let (preview, truncated) = truncate_utf8(&m.result, MAX_ALARM_RESULT_BYTES);
+        let detail = if preview.is_empty() {
+            String::new()
+        } else if truncated {
+            format!("：{preview}…")
         } else {
-            let (preview, truncated) = truncate_utf8(&m.result, MAX_ALARM_RESULT_BYTES);
-            let suffix = if truncated { "…" } else { "" };
-            format!(
-                "本机信件 {} 已中断（aborted，尚未回报服务器）：{preview}{suffix}",
-                m.id
-            )
+            format!("：{preview}")
+        };
+        let text = match parsed {
+            Some(s) if s.is_trouble() => format!(
+                "本机信件 {} 出了问题（{label}，{}，尚未回报服务器）{detail}",
+                m.id,
+                s.as_str()
+            ),
+            None => format!(
+                "本机信件 {} 出了问题（未知状态 {:?}，尚未回报服务器）{detail}",
+                m.id, m.state
+            ),
+            Some(s) => format!(
+                "本机信件 {} 等着回报服务器（{label}，{}）{detail}",
+                m.id,
+                s.as_str()
+            ),
         };
         let mut alarm = json!({
-            "kind": format!("local_mail:{}:{}", m.state, m.id),
+            "kind": format!("local_mail:{state_tag}:{}", m.id),
             "text": text,
             "since": m.updated,
             "id": m.id,
