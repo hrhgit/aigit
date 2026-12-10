@@ -340,13 +340,6 @@ fn build_host_check(
     let (ok, note, problem, hint) = if global {
         if insp.is_ready(true) {
             (true, insp.note.clone(), None, None)
-        } else if insp.global_outdated {
-            (
-                false,
-                None,
-                Some("用户全局宿主插件包仍为旧名称或旧版本".into()),
-                Some("运行 aigit setup --global 更新".into()),
-            )
         } else if insp.global_disabled {
             (
                 false,
@@ -372,13 +365,6 @@ fn build_host_check(
                 Some("仓库内宿主插件包与当前版本不一致".into()),
                 Some("运行 aigit setup 更新".into()),
             )
-        } else if !insp.project_installed && insp.global_outdated {
-            (
-                false,
-                None,
-                Some("用户全局宿主插件包仍为旧名称".into()),
-                Some("运行 aigit setup --global 更新，或运行 aigit setup 安装项目级 hook".into()),
-            )
         } else {
             (
                 false,
@@ -389,13 +375,6 @@ fn build_host_check(
         }
     } else if insp.is_ready(true) {
         (true, insp.note.clone(), None, None)
-    } else if insp.global_outdated {
-        (
-            false,
-            None,
-            Some("用户全局宿主插件包仍为旧名称".into()),
-            Some("运行 aigit setup --global 迁移到新名称".into()),
-        )
     } else {
         (
             true,

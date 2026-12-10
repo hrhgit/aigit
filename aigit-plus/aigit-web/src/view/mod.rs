@@ -10,7 +10,7 @@ mod main_line;
 use crate::fetch::{Fetched, PluginState, Raw};
 use serde_json::{Value, json};
 
-/// 整理一遍。`now` 是现在的 Unix 秒，判断会话忙闲用。
+/// 整理一遍。`now` 是现在的 Unix 秒。
 pub fn build(raw: &Raw, now: i64) -> Value {
     let mut errors = vec![];
     let mut take = |what: &str, f: &Option<Fetched>| -> Option<Value> {
@@ -47,7 +47,6 @@ pub fn build(raw: &Raw, now: i64) -> Value {
 
     let ctx = Ctx {
         raw,
-        now,
         changes: changes.as_ref(),
         landings: landings.as_ref(),
     };
@@ -72,7 +71,6 @@ pub fn build(raw: &Raw, now: i64) -> Value {
 /// 整理时大家都要看的东西。
 pub(crate) struct Ctx<'a> {
     pub raw: &'a Raw,
-    pub now: i64,
     pub changes: Option<&'a Value>,
     pub landings: Option<&'a Value>,
 }

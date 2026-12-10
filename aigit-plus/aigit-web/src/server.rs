@@ -194,18 +194,8 @@ pub fn workdir(git: &Git, _start: &Path) -> PathBuf {
     git.common_dir.clone()
 }
 
-/// 过渡兼容：旧版 `aigit-web` 会在 `start` 时登记 `aigit.onEvent` 并经 `on-event`/`/api/poke` 通知；
-/// 改用 `aigit events --wait` 后在 `start`/`stop` 时自动撤掉旧登记，避免停服后继续空跑。
-/// 确认不再有旧版仓库残留 `aigit.onEvent = web` 配置后可删除。
-fn cleanup_legacy_on_event(git: &Git) {
-    if git.on_event(crate::NAME).unwrap_or(false) {
-        let _ = git.set_on_event(crate::NAME, false);
-    }
-}
-
-/// `aigit web install`：按 `REGISTER_POINTS` 登记（不自动起服务），同时清理旧版 `aigit.onEvent` 残留。
+/// `aigit web install`：按 `REGISTER_POINTS` 登记（不自动起服务）。
 pub fn install(git: &Git) -> Result<Value> {
-    cleanup_legacy_on_event(git);
     git.set_registered_points(crate::NAME, crate::REGISTER_POINTS, true)
 }
 
@@ -215,8 +205,6 @@ pub fn uninstall(git: &Git) -> Result<Value> {
     if Paths::new(git).running()? {
         let s = stop(git)?;
         stopped = s["stopped"] == true;
-    } else {
-        cleanup_legacy_on_event(git);
     }
     let mut out = git.set_registered_points(crate::NAME, crate::REGISTER_POINTS, false)?;
     let changed = stopped || out["changed"] == true;
@@ -227,7 +215,6 @@ pub fn uninstall(git: &Git) -> Result<Value> {
 
 /// `aigit web start`：没在跑就在后台起一个，等它能回答了再返回。
 pub fn start(git: &Git, start: &Path) -> Result<Value> {
-    cleanup_legacy_on_event(git);
     let paths = Paths::new(git);
     if paths.running()?
         && let Some(info) = wait_ready(&paths, WAIT)?
@@ -304,7 +291,6 @@ fn code(v: &Value) -> &'static str {
 
 /// `aigit web stop`：请服务自己退出，不理（或仍在启动窗口）就杀掉。
 pub fn stop(git: &Git) -> Result<Value> {
-    cleanup_legacy_on_event(git);
     let paths = Paths::new(git);
     if !paths.running()? {
         let _ = paths.clean_stale_info();

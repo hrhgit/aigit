@@ -17,7 +17,10 @@ fn show(id: &str, machine: &str, path: &str, gone: Value, commit: &str, conflict
 
 /// 两台机器：本机两个目录（a、b 撞在 f.txt 上）和一个闲着的目录，别的机器上一个改动 r。
 fn raw() -> Raw {
-    let mut raw = Raw::default();
+    let mut raw = Raw {
+        machine: Some("m-local".into()),
+        ..Default::default()
+    };
     let ch = |id: &str, n: i64| json!({"id": id, "name": "aigit", "title": format!("t-{}", &id[..1]), "state": "open", "versions": n, "conflicts": 1, "landed": 0});
     raw.changes = Some(Ok(json!({"changes": [ch(A, 2), ch(B, 3), ch(R, 1)]})));
     raw.dirs = Some(Ok(json!({"dirs": [
@@ -126,14 +129,12 @@ fn agent_status_gives_busy_idle_stuck_and_alarms_are_collected() {
 }
 
 #[test]
-fn legacy_agent_missing_idle_uses_last_hook_and_unknown_machine_is_not_local() {
+fn agent_idle_field_and_unknown_machine_is_not_local() {
     let mut raw = Raw {
         changes: Some(Ok(json!({"changes": [
             {"id": R, "name": "ghost", "title": "no-dir", "state": "open", "versions": 1, "conflicts": 0, "landed": 0},
         ]}))),
         dirs: Some(Ok(json!({"dirs": [
-            {"dir": "/w/idle-legacy", "branch": "aigit/a", "change": null},
-            {"dir": "/w/busy-legacy", "branch": "aigit/b", "change": null},
             {"dir": "/w/explicit-busy", "branch": "aigit/c", "change": null},
             {"dir": "/w/explicit-idle", "branch": "aigit/d", "change": null},
         ]}))),
@@ -156,13 +157,9 @@ fn legacy_agent_missing_idle_uses_last_hook_and_unknown_machine_is_not_local() {
         PluginState::Ok(json!({
             "alarms": [], "held": [],
             "dirs": [
-                // 旧版 agent 无 idle 字段：last_hook 很久以前 -> idle
-                {"dir": "/w/idle-legacy", "session": "s1", "session_ended": null, "last_hook": 100, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
-                // 旧版 agent 无 idle 字段：last_hook 刚触发 -> busy
-                {"dir": "/w/busy-legacy", "session": "s2", "session_ended": null, "last_hook": 950, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
-                // 新版 agent 显式 idle: null -> busy（即使 last_hook 很久以前）
+                // 显式 idle: null -> busy（即使 last_hook 很久以前）
                 {"dir": "/w/explicit-busy", "session": "s3", "session_ended": null, "last_hook": 100, "idle": null, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
-                // 新版 agent 显式 idle: <ts> -> idle
+                // 显式 idle: <ts> -> idle
                 {"dir": "/w/explicit-idle", "session": "s4", "session_ended": null, "last_hook": 990, "idle": 980, "blocked": 0, "main_conflict": null, "alarms": [], "held": []},
             ]
         })),
@@ -189,12 +186,7 @@ fn legacy_agent_missing_idle_uses_last_hook_and_unknown_machine_is_not_local() {
         .collect();
     assert_eq!(
         states,
-        vec![
-            ("/w/idle-legacy", "idle"),
-            ("/w/busy-legacy", "busy"),
-            ("/w/explicit-busy", "busy"),
-            ("/w/explicit-idle", "idle"),
-        ]
+        vec![("/w/explicit-busy", "busy"), ("/w/explicit-idle", "idle")]
     );
 
     // 内核直接给出 machine_id 时，即使 0 个本机改动也有本机 machine id。

@@ -29,7 +29,6 @@ pub fn inspect(
     let mut installed = Vec::new();
     let mut missing = Vec::new();
     let mut affects_global = Vec::new();
-    let mut has_any_legacy = false;
 
     for profile in profiles {
         let pkg_json = home
@@ -39,20 +38,13 @@ pub fn inspect(
             Some(p) => affects_global.push(p.display().to_string()),
             None => affects_global.push(format!("~/.dsh/profiles/{profile}/package.json")),
         }
-        let has_cur = pkg_json
+        if pkg_json
             .as_deref()
-            .is_some_and(|p| profile_has_pkg(p, PKG_NAME));
-        let has_legacy = pkg_json
-            .as_deref()
-            .is_some_and(|p| profile_has_pkg(p, legacy::LEGACY_PKG_NAME));
-        if has_cur || has_legacy {
+            .is_some_and(|p| profile_has_pkg(p, PKG_NAME))
+        {
             installed.push(profile.clone());
-        }
-        if !has_cur || has_legacy {
+        } else {
             missing.push(profile.clone());
-        }
-        if has_legacy {
-            has_any_legacy = true;
         }
     }
 
@@ -68,7 +60,6 @@ pub fn inspect(
         local_installed: false,
         global_installed,
         global_disabled: false,
-        global_outdated: has_any_legacy,
         dsh_installed_profiles: installed,
         dsh_missing_profiles: missing,
         affects_project: Vec::new(),
@@ -102,24 +93,14 @@ pub fn install(
     if missing_profiles.is_empty() {
         return Ok((false, None));
     }
-    let home = dsh_home();
     let pkg = pkg_dir.to_string_lossy().into_owned();
     for profile in missing_profiles {
-        let pkg_json = home
-            .as_ref()
-            .map(|h| h.join("profiles").join(profile).join("package.json"));
-        legacy::remove_if_present(program, cwd, profile, pkg_json.as_deref())?;
-        let has_cur = pkg_json
-            .as_deref()
-            .is_some_and(|p| profile_has_pkg(p, PKG_NAME));
-        if !has_cur {
-            let out = run_host_cmd(program, cwd, &["plugin", "--profile", profile, "add", &pkg])?;
-            if !out.success {
-                return Err(Error::new(
-                    "host_install",
-                    format_host_failure("dsh", &format!("plugin --profile {profile} add"), &out),
-                ));
-            }
+        let out = run_host_cmd(program, cwd, &["plugin", "--profile", profile, "add", &pkg])?;
+        if !out.success {
+            return Err(Error::new(
+                "host_install",
+                format_host_failure("dsh", &format!("plugin --profile {profile} add"), &out),
+            ));
         }
     }
     Ok((true, None))
@@ -129,23 +110,8 @@ pub fn remove(program: &Path, cwd: &Path, installed_profiles: &[String]) -> Resu
     if installed_profiles.is_empty() {
         return Ok(false);
     }
-    let home = dsh_home();
     for profile in installed_profiles {
-        let pkg_json = home
-            .as_ref()
-            .map(|h| h.join("profiles").join(profile).join("package.json"));
-        let has_cur = pkg_json
-            .as_deref()
-            .is_some_and(|p| profile_has_pkg(p, PKG_NAME));
-        let has_legacy = pkg_json
-            .as_deref()
-            .is_some_and(|p| profile_has_pkg(p, legacy::LEGACY_PKG_NAME));
-        if has_cur || !has_legacy {
-            remove_pkg(program, cwd, profile, PKG_NAME)?;
-        }
-        if has_legacy {
-            remove_pkg(program, cwd, profile, legacy::LEGACY_PKG_NAME)?;
-        }
+        remove_pkg(program, cwd, profile, PKG_NAME)?;
     }
     Ok(true)
 }
@@ -163,24 +129,4 @@ fn remove_pkg(program: &Path, cwd: &Path, profile: &str, name: &str) -> Result<(
         ));
     }
     Ok(())
-}
-
-/// 过渡兼容：旧版本 dsh 插件包名为 `aigit-dsh`。
-/// 删除条件：所有已按旧包名装过 dsh 插件的机器完成升级（不再存在 `aigit-dsh`）后整块删除。
-mod legacy {
-    use super::*;
-
-    pub(super) const LEGACY_PKG_NAME: &str = "aigit-dsh";
-
-    pub(super) fn remove_if_present(
-        program: &Path,
-        cwd: &Path,
-        profile: &str,
-        pkg_json: Option<&Path>,
-    ) -> Result<()> {
-        if pkg_json.is_some_and(|p| profile_has_pkg(p, LEGACY_PKG_NAME)) {
-            remove_pkg(program, cwd, profile, LEGACY_PKG_NAME)?;
-        }
-        Ok(())
-    }
 }

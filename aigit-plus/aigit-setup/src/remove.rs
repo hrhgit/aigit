@@ -388,10 +388,7 @@ fn make_host_remove_step(
 ) -> PlannedRemove {
     let affects = insp.affects(global);
     if !global && !insp.host.supports_project() {
-        let note = if insp.global_installed
-            || insp.global_outdated
-            || !insp.dsh_installed_profiles.is_empty()
-        {
+        let note = if insp.global_installed || !insp.dsh_installed_profiles.is_empty() {
             "装在用户全局，默认不改动；如需一并撤掉请加 --global"
         } else {
             "未安装，跳过"
@@ -405,15 +402,12 @@ fn make_host_remove_step(
         );
     }
     let should_remove = if global {
-        insp.global_installed
-            || insp.global_disabled
-            || insp.global_outdated
-            || !insp.dsh_installed_profiles.is_empty()
+        insp.global_installed || insp.global_disabled || !insp.dsh_installed_profiles.is_empty()
     } else {
         insp.project_installed
     };
     if !should_remove {
-        let note = if !global && (insp.global_installed || insp.global_outdated) {
+        let note = if !global && insp.global_installed {
             "本仓库未装项目级 hook（用户全局仍装着；如需撤掉全局请加 --global）"
         } else {
             "未安装，跳过"

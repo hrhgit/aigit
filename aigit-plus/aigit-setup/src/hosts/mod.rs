@@ -61,7 +61,6 @@ pub struct HostInspection {
     pub local_installed: bool,
     pub global_installed: bool,
     pub global_disabled: bool,
-    pub global_outdated: bool,
     pub dsh_installed_profiles: Vec<String>,
     pub dsh_missing_profiles: Vec<String>,
     pub affects_project: Vec<String>,
@@ -74,15 +73,12 @@ impl HostInspection {
     /// 非 `--global` 时，支持项目级的宿主若已经装在用户全局（且仓库内无过期副本），也算就绪。
     pub fn is_ready(&self, global: bool) -> bool {
         if global {
-            self.global_installed && !self.global_disabled && !self.global_outdated
+            self.global_installed && !self.global_disabled
         } else if self.host.supports_project() {
             (self.project_installed && !self.project_outdated)
-                || (!self.project_installed
-                    && self.global_installed
-                    && !self.global_disabled
-                    && !self.global_outdated)
+                || (!self.project_installed && self.global_installed && !self.global_disabled)
         } else {
-            self.global_installed && !self.global_disabled && !self.global_outdated
+            self.global_installed && !self.global_disabled
         }
     }
 
