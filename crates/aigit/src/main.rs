@@ -193,7 +193,16 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let mut r = workdir::sync(store, &mut wd, markers, &desc)?;
             let main = r["main"].as_str().map(str::to_string);
             r["mirror"] = mirror::state_at(store, main.as_deref())?;
-            told(r, work_text)
+            let blocked = !markers
+                && r["pending"]
+                    .as_array()
+                    .is_some_and(|paths| !paths.is_empty());
+            let text = work_text(&r);
+            Ok(Out {
+                value: r,
+                text,
+                code: if blocked { 1 } else { 0 },
+            })
         }
         Cmd::Land {
             message,

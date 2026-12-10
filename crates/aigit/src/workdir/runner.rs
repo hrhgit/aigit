@@ -3,7 +3,7 @@ use super::spread::{needs_spread, spread};
 use super::{lock_at, try_take};
 use crate::mirror::AlignResult;
 use aigit_core::error::Result;
-use aigit_core::store::{Store, now};
+use aigit_core::store::{MAIN, Store, now};
 use aigit_core::{overdue, platform, queue};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -118,16 +118,24 @@ pub fn run_queue(
     // `needs_spread` stays true and we loop for another round (M2).
     if r["running"] == false {
         for _ in 0..8 {
-            match spread(store, &skip) {
-                Ok(dirs) => {
-                    for dir in dirs {
-                        push_unique(&mut all, dir);
-                    }
-                }
+            let outcome = match spread(store, &skip) {
+                Ok(outcome) => outcome,
                 Err(e) => {
                     eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
                     break;
                 }
+            };
+            for dir in outcome.brought {
+                push_unique(&mut all, dir);
+            }
+            // When `spread_seen` was held back only because a directory lock was
+            // busy (and main itself did not advance during the pass), exit now
+            // instead of spinning 8 passes on the same lock; the next command
+            // exit (`kick_runner`) will try again.
+            if outcome.skipped_busy
+                && store.git.ref_commit(MAIN).ok().flatten() == outcome.start_main
+            {
+                break;
             }
             if !needs_spread(store).unwrap_or(false) {
                 break;

@@ -135,6 +135,7 @@ pub struct VersionMeta {
     pub tree: String,
     pub base: String,
     pub head: Option<String>,
+    pub agent: Option<String>,
 }
 
 /// One change's state (`"open"` / `"closed"`) and recorded versions in sequence
@@ -153,17 +154,19 @@ pub(crate) fn change_versions(store: &Store, change: &str) -> Result<Option<Chan
         else {
             return Ok(None);
         };
-        let list = rows::<(String, String, String, Option<String>)>(
+        type Row = (String, String, String, Option<String>, Option<String>);
+        let list = rows::<Row>(
             db,
-            "SELECT commit_sha, tree, base, head FROM versions WHERE change_id=?1 ORDER BY seq",
+            "SELECT commit_sha, tree, base, head, agent FROM versions WHERE change_id=?1 ORDER BY seq",
             [change],
         )?
         .into_iter()
-        .map(|(commit, tree, base, head)| VersionMeta {
+        .map(|(commit, tree, base, head, agent)| VersionMeta {
             commit,
             tree,
             base,
             head,
+            agent,
         })
         .collect();
         Ok(Some(ChangeVersions {

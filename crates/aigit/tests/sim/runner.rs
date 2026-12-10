@@ -395,7 +395,10 @@ impl SimState {
             let sr = self
                 .lab
                 .run(&path, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
-            if sr.code != 0 {
+            let sync_conflict = sr.code == 1
+                && sr.json["ok"] == true
+                && sr.json["pending"].as_array().is_some_and(|p| !p.is_empty());
+            if sr.code != 0 && !sync_conflict {
                 return Err(format!(
                     "recovery pass {pass} sync w{i} failed: {} {}",
                     sr.out, sr.err

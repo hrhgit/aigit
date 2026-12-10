@@ -11,7 +11,9 @@
 | 命令 | 常用参数 | 退出码 |
 |---|---|---|
 | `init` / `connect` | `init [--main <分支>]`；`connect <路径> [--name <名字>]`（路径已是本仓库工作树含主检出时直接登记、不快进不开改动、重跑提示已接上；非本仓库工作树已有路径报 `not_a_workdir`） | 0 成功，1 失败 |
-| `sync` / `merge` / `publish` | `[--title <标题>] [--label <键=值>…]`；`publish` 另有 `[--path <路径>…] [--release-hold <键>…]` | 0 成功，1 失败 |
+| `sync` | `[--title <标题>] [--label <键=值>…]` | 0 成功（无阻断并入的冲突），1 遇冲突并不进来（输出与 JSON 字段照旧，`pending` 非空）或失败（如已有未解冲突标记 `unresolved`） |
+| `merge` | `[--title <标题>] [--label <键=值>…]` | 0 成功（含将冲突标记写进文件供解决，与 `git merge` 遇冲突返回 1 不同，因本命令专为写出冲突标记），1 失败（如已有未解冲突标记 `unresolved`） |
+| `publish` | `[--title <标题>] [--label <键=值>…] [--path <路径>…] [--release-hold <键>…]` | 0 成功（只记版本不并主干，已有冲突在 `status.conflicts` 中报告），1 失败（如已有未解冲突标记 `unresolved`） |
 | `land` / `revert` | `[-m <说明>] [--no-wait]`；`land` 可带标题和标签；`revert` 接 `<落地\|改动>` 或 `--to <提交>` | 0 落地、排上队或已交给带 `auto: true` 的插件，1 被退回/失败，2 需人工处理的还要等或上一版被插件拿着（`held`） |
 | `status` | `[--no-plugins]` | 0 成功，1 失败 |
 | `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒] [--kind 种类…] [--exclude 种类…]`；`ls`/`queue ls` 可加 `--all` | 0 成功，1 失败 |

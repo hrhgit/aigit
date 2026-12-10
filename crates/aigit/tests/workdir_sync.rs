@@ -459,3 +459,84 @@ fn an_ignored_file_in_the_way_is_not_written_over() {
     assert_eq!(lab.read(&w2, "local.txt"), "landed\n");
     assert_eq!(lab.read(&w2, "cache"), "a file on main\n");
 }
+
+// `aigit sync` 遇到冲突并不进来时退出码 1，文字与 JSON 字段照旧；
+// `aigit publish`（只记版本）和 `aigit merge`（写入冲突标记供解决）遇冲突退出码仍为 0；
+// 存在未解冲突标记时三者均报 unresolved（退出码 1）；解完后 `sync` 退出码 0。
+#[test]
+fn sync_conflict_exits_one_preserving_output_and_json_while_merge_and_publish_exit_zero() {
+    let lab = Lab::new("sync-conflict-exit");
+    lab.no_follow();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+
+    lab.set_line(&w1, "f.txt", 4, "landed four");
+    lab.set_line(&w2, "f.txt", 4, "local four");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+
+    // 1. `publish` records the conflicting version and exits 0.
+    let pub_r = lab.run(&w2, &["publish"], &[], None);
+    assert_eq!(pub_r.code, 0, "{} {}", pub_r.out, pub_r.err);
+    assert!(
+        pub_r.json["status"]["conflicts"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "{}",
+        pub_r.out
+    );
+
+    // 2. `sync --json` cannot bring main in: exits 1 while keeping JSON fields intact.
+    let sync_json = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(
+        sync_json.code, 1,
+        "aigit sync with conflict must exit 1: out={} err={}",
+        sync_json.out, sync_json.err
+    );
+    assert_eq!(sync_json.json["ok"], true, "{}", sync_json.out);
+    assert_eq!(
+        strings(&sync_json.json["pending"]),
+        ["f.txt"],
+        "{}",
+        sync_json.out
+    );
+    assert_eq!(sync_json.json["behind"], true, "{}", sync_json.out);
+    assert_eq!(sync_json.json["merged"], false, "{}", sync_json.out);
+    assert!(sync_json.json["mirror"].is_object(), "{}", sync_json.out);
+    assert!(sync_json.json["status"].is_object(), "{}", sync_json.out);
+    assert_eq!(lab.line(&w2, "f.txt", 4), "local four");
+
+    // 3. Human-readable `sync` also exits 1 with the usual stdout text (not error stderr).
+    let text_out = lab
+        .command(common::AIGIT, &w2)
+        .arg("sync")
+        .output()
+        .unwrap();
+    assert_eq!(text_out.status.code(), Some(1), "{text_out:?}");
+    let stdout = String::from_utf8_lossy(&text_out.stdout);
+    let stderr = String::from_utf8_lossy(&text_out.stderr);
+    assert!(stdout.contains("f.txt"), "stdout={stdout} stderr={stderr}");
+    assert!(stderr.trim().is_empty(), "stderr={stderr}");
+
+    // 4. `merge` writes conflict markers and exits 0.
+    let merge_r = lab.run(&w2, &["merge"], &[], None);
+    assert_eq!(merge_r.code, 0, "{} {}", merge_r.out, merge_r.err);
+    assert_eq!(
+        strings(&merge_r.json["unresolved"]),
+        ["f.txt"],
+        "{}",
+        merge_r.out
+    );
+
+    // 5. While markers remain unresolved, sync/merge/publish all refuse with exit code 1.
+    for cmd in [&["sync"][..], &["merge"], &["publish"]] {
+        let r = lab.run(&w2, cmd, &[], None);
+        assert_eq!(r.code, 1, "{cmd:?}: {}", r.out);
+        assert_eq!(r.json["error"], "unresolved", "{cmd:?}: {}", r.out);
+    }
+
+    // 6. After resolving markers, `sync` finishes cleanly with exit code 0.
+    lab.write(&w2, "f.txt", &common::LINES.replace("4\n", "merged four\n"));
+    let fixed = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(fixed.code, 0, "{} {}", fixed.out, fixed.err);
+    assert!(strings(&fixed.json["pending"]).is_empty(), "{}", fixed.out);
+    assert_eq!(fixed.json["behind"], false, "{}", fixed.out);
+}

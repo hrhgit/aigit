@@ -187,6 +187,9 @@ fn catch_up_step(
         }
         return Ok(CatchUpOutcome::Deferred);
     }
+    if wd.state.catch_up_error.matches_main(&main_now) {
+        return Ok(CatchUpOutcome::Deferred);
+    }
     let (head, cur_branch) = wd.position()?;
     if on_main
         && (cur_branch.as_deref() != Some(main_ref)
@@ -265,7 +268,8 @@ fn apply_catch_up(
                 dirty: false,
                 failed: true,
             }),
-            FollowOutcome::Deferred | FollowOutcome::Aborted => Ok(CatchUpOutcome::Busy),
+            FollowOutcome::Deferred => Ok(CatchUpOutcome::Busy),
+            FollowOutcome::Aborted => Ok(CatchUpOutcome::Deferred),
         };
     }
     match wd.apply(&tree, &merged) {

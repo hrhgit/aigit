@@ -15,6 +15,16 @@ use std::path::{Path, PathBuf};
 
 const MAX_PUBLISH_ROUNDS: usize = 8;
 
+/// Whether `current` `AIGIT_AGENT` is already covered by the existing version's
+/// `recorded` agent: omitting `AIGIT_AGENT` reuses the existing version (never
+/// clearing an agent stamp), whereas providing an agent requires an exact match.
+fn agent_matches(recorded: Option<&str>, current: Option<&str>) -> bool {
+    match current {
+        None => true,
+        Some(cur) => recorded == Some(cur),
+    }
+}
+
 impl WorkDir {
     /// Record the files as the next version of this directory's change; returns
     /// the version commit SHA if a new version was recorded.
@@ -38,7 +48,7 @@ impl WorkDir {
             if self.state.last_tree.as_deref() == Some(tree)
                 && self.state.last_base.as_deref() == Some(base)
                 && !force
-                && self.center_has_version(store)?
+                && self.center_matches_version(store, agent.as_deref())?
             {
                 if self.sync_head_only(store, &head)? {
                     return Ok(None);
@@ -87,7 +97,14 @@ impl WorkDir {
                 }
                 Err(e) => {
                     if let Some(done) = self.recover_publish_error(
-                        store, e, &change, tree, base, describe, index_head,
+                        store,
+                        e,
+                        &change,
+                        tree,
+                        base,
+                        describe,
+                        agent.as_deref(),
+                        index_head,
                     )? {
                         return Ok(done);
                     }
@@ -132,16 +149,22 @@ impl WorkDir {
     }
 
     /// Whether the center still holds this directory's last recorded version on
-    /// an open change. Returns `false` if lost or closed so the caller falls
-    /// through to `op:"publish"` (where `closed` is handled in one place).
-    fn center_has_version(&self, store: &Store) -> Result<bool> {
+    /// an open change and its recorded agent covers `agent`. Returns `false` if
+    /// lost, closed, or missing/different agent so the caller records a new version
+    /// (and handles `closed` in one place).
+    fn center_matches_version(&self, store: &Store, agent: Option<&str>) -> Result<bool> {
         let (Some(change), Some(mine)) = (&self.state.change, &self.state.last_version) else {
-            return Ok(true);
+            return Ok(false);
         };
         let Some(cv) = store.change_versions(change)? else {
             return Ok(false);
         };
-        Ok(cv.state == "open" && cv.versions.iter().any(|v| v.commit == *mine))
+        Ok(cv.state == "open"
+            && cv
+                .versions
+                .iter()
+                .find(|v| v.commit == *mine)
+                .is_some_and(|v| agent_matches(v.agent.as_deref(), agent)))
     }
 
     /// Read the active change's current `(title, labels)` from the center
@@ -191,6 +214,7 @@ impl WorkDir {
         tree: &str,
         base: &str,
         describe: &Describe,
+        agent: Option<&str>,
         index_head: Option<&str>,
     ) -> Result<Option<Option<String>>> {
         if e.code == "stale"
@@ -199,9 +223,10 @@ impl WorkDir {
             && info.tree == tree
             && info.parents.first().map(String::as_str) == Some(base)
         {
+            let latest_agent = info.trailers(aigit_core::trailers::AGENT).pop();
             let head = self.head().ok();
             self.note_last_with_index(latest, tree, base, head.as_deref(), index_head)?;
-            if !describe.is_empty() {
+            if !describe.is_empty() || !agent_matches(latest_agent.as_deref(), agent) {
                 return Ok(None);
             }
             return Ok(Some(None));

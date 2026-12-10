@@ -67,7 +67,9 @@ fn conflicts_are_announced_once() {
     };
     assert_eq!(with_main(&c3), 1);
 
-    let blocked = lab.ok(&w3, &["sync"]);
+    let blocked_r = lab.run(&w3, &["sync"], &[], None);
+    assert_eq!(blocked_r.code, 1, "{} {}", blocked_r.out, blocked_r.err);
+    let blocked = blocked_r.json;
     assert_eq!(strings(&blocked["pending"]), ["f.txt"]);
     assert_eq!(blocked["behind"], true);
     assert_eq!(
@@ -455,7 +457,9 @@ fn merge_works_across_git_versions() {
         assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
         assert_eq!(lab.main_line("f.txt", 2), "side-1");
         assert_eq!(lab.main_line("f.txt", 9), "side-3");
-        assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["f.txt"]);
+        let blocked = lab.run(&w2, &["sync"], &[], None);
+        assert_eq!(blocked.code, 1, "{} {}", blocked.out, blocked.err);
+        assert_eq!(strings(&blocked.json["pending"]), ["f.txt"]);
     }
 }
 

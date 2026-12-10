@@ -66,10 +66,12 @@ fn what_conflicts_with_main_is_left_to_whoever_works_there() {
     assert_eq!(head(&lab, &w2), start);
     assert!(!w2.join("new.txt").exists());
     assert_eq!(lab.read(&w2, "g.txt"), "changed here\n");
-    assert_eq!(strings(&lab.ok(&w2, &["sync"])["pending"]), ["g.txt"]);
+    let blocked = lab.run(&w2, &["sync"], &[], None);
+    assert_eq!(blocked.code, 1, "{} {}", blocked.out, blocked.err);
+    assert_eq!(strings(&blocked.json["pending"]), ["g.txt"]);
 }
 
-// 55. 那里正有命令在跑：不持全局锁空等，立刻跳过留给下一轮。主干下次再动时跟上，中间不反复去试。
+// 55. 那里正有命令在跑：不持全局锁空等，立刻跳过且不推进 spread_seen；命令放开锁后下一次铺主干即跟上，铺完后不再反复试。
 #[test]
 fn a_directory_is_not_moved_under_a_command_running_in_it() {
     let lab = Lab::new("s-busy");
@@ -84,7 +86,10 @@ fn a_directory_is_not_moved_under_a_command_running_in_it() {
             lab.run(
                 &w2,
                 &["status"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
                 None,
             )
         });
@@ -114,11 +119,17 @@ fn a_directory_is_not_moved_under_a_command_running_in_it() {
     let again = lab.ok(&repo, &["queue", "run"]);
     assert_eq!(
         brought(&again),
+        ["w2"],
+        "spread_seen stayed behind after lock skip so next run catches w2 up: {again}"
+    );
+    let settled = lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(
+        brought(&settled),
         [""; 0],
-        "not tried again for the same main"
+        "not tried again once spread_seen caught up"
     );
     let st = lab.ok(&w2, &["status"]);
-    assert_eq!(st["behind"], true);
+    assert_eq!(st["behind"], false);
     assert!(
         st["catch_up_error"].is_null(),
         "Busy never writes catch_up_error: {st}"

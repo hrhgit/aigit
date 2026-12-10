@@ -83,7 +83,9 @@ fn an_edit_in_the_way_keeps_the_branch_back() {
     assert!(!said.contains("警报："), "{said}");
 
     // Settled there the way any directory takes main in.
-    let st = lab.ok(&repo, &["sync"]);
+    let st_r = lab.run(&repo, &["sync"], &[], None);
+    assert_eq!(st_r.code, 1, "{} {}", st_r.out, st_r.err);
+    let st = st_r.json;
     assert_eq!(strings(&st["pending"]), ["f.txt"]);
     assert_eq!(lab.branch_main(), start);
     let st = lab.ok(&repo, &["merge"]);

@@ -161,7 +161,8 @@ impl WorkDir {
         });
         match self.taken_in(store, &now, &run.main, &run.base)? {
             FinalizeOutcome::Done => Ok(FollowOutcome::CaughtUp),
-            FinalizeOutcome::Busy | FinalizeOutcome::Moved => Ok(FollowOutcome::Deferred),
+            FinalizeOutcome::Busy => Ok(FollowOutcome::Deferred),
+            FinalizeOutcome::Moved => Ok(FollowOutcome::Aborted),
         }
     }
 }
