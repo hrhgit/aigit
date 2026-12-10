@@ -189,7 +189,8 @@ pub fn committed_subject(
     {
         exclude.push(h);
     }
-    if let Some(subject) = own_commit_subject(place, new, &exclude, snap.base.as_deref()) {
+    let main = snap.main.as_deref().or(state.repo.main.as_deref());
+    if let Some(subject) = own_commit_subject(place, new, &exclude, snap.base.as_deref(), main) {
         return Some(subject);
     }
     merge_finalize_subject(state, place, snap, new)
@@ -240,8 +241,9 @@ fn unlanded_branch_subject_at(
     head: &str,
 ) -> Option<String> {
     let base = snap.base.as_deref().or(state.repo.base.as_deref())?;
+    let main = snap.main.as_deref().or(state.repo.main.as_deref());
     let landed_head = snap.last_landed.as_ref().and_then(|ll| ll.head.as_deref());
-    if head == base || landed_head == Some(head) {
+    if head == base || main == Some(head) || landed_head == Some(head) {
         return None;
     }
     // If a previous change landed and closed via a catch-up merge commit
@@ -251,13 +253,19 @@ fn unlanded_branch_subject_at(
         return None;
     }
     let mut stop = vec![base];
+    if let Some(m) = main
+        && !m.is_empty()
+        && m != base
+    {
+        stop.push(m);
+    }
     if let Some(lh) = landed_head
         && !lh.is_empty()
-        && lh != base
+        && !stop.contains(&lh)
     {
         stop.push(lh);
     }
-    own_commit_subject(place, head, &stop, Some(base)).filter(|s| !s.trim().is_empty())
+    own_commit_subject(place, head, &stop, Some(base), main).filter(|s| !s.trim().is_empty())
 }
 
 fn same_tree(place: &Place, a: &str, b: &str) -> bool {
@@ -270,20 +278,91 @@ fn same_tree(place: &Place, a: &str, b: &str) -> bool {
     matches!((lines.next(), lines.next(), lines.next()), (Some(x), Some(y), None) if x == y)
 }
 
+fn tree_equals(place: &Place, commit: &str, tree: &str) -> bool {
+    let expr = format!("{commit}^{{tree}}");
+    place
+        .git(&["rev-parse", &expr])
+        .ok()
+        .is_some_and(|out| out.trim() == tree)
+}
+
+fn is_ancestor(place: &Place, anc: &str, desc: &str) -> bool {
+    anc == desc
+        || place
+            .git_code(&["merge-base", "--is-ancestor", anc, desc])
+            .is_ok_and(|(code, _)| code == 0)
+}
+
 /// Find the subject of the newest non-merge commit reachable from `new` that
-/// is not reachable from `exclude` or `base`.
+/// is not reachable from `exclude`, `base`, or a clean `Aigit-Catch-Up` merge
+/// boundary along `new`'s first-parent chain.
+///
+/// Clean `Aigit-Catch-Up` truncation follows the same criterion as
+/// `crates/aigit/src/workdir/land.rs::clean_catch_up_stop` and
+/// `crates/aigit/src/workdir/report.rs::commits_under_catch_up`.
 pub fn own_commit_subject(
     place: &Place,
     new: &str,
     exclude: &[&str],
     base: Option<&str>,
+    main: Option<&str>,
 ) -> Option<String> {
-    let mut args = vec!["log", "--format=%P%x1f%s%x00", new, "--not"];
-    args.extend_from_slice(exclude);
-    if let Some(base) = base
-        && !exclude.contains(&base)
+    let mut stops: Vec<&str> = exclude.iter().copied().filter(|s| !s.is_empty()).collect();
+    if let Some(b) = base.filter(|s| !s.is_empty())
+        && !stops.contains(&b)
     {
-        args.push(base);
+        stops.push(b);
+    }
+    let (sha, subject) = newest_non_merge(place, new, &stops)?;
+    if sha == new {
+        return Some(subject);
+    }
+    let Some(catch_up_stop) = clean_catch_up_stop(place, new, &stops, base, main) else {
+        return Some(subject);
+    };
+    stops.push(&catch_up_stop);
+    newest_non_merge(place, new, &stops).map(|(_, s)| s)
+}
+
+fn newest_non_merge(place: &Place, new: &str, stops: &[&str]) -> Option<(String, String)> {
+    let mut args = vec!["log", "--no-merges", "-n", "1", "--format=%H%x1f%s", new];
+    if !stops.is_empty() {
+        args.push("--not");
+        args.extend_from_slice(stops);
+    }
+    let out = place.git(&args).ok()?;
+    let line = out.trim_end_matches(['\n', '\r']);
+    if line.is_empty() {
+        return None;
+    }
+    let (sha, subject) = line.split_once('\x1f')?;
+    Some((sha.to_string(), subject.to_string()))
+}
+
+/// First clean `Aigit-Catch-Up` merge along `head`'s first-parent chain whose
+/// tree already matched its `main` parent (`p2`), stopping before `stops` /
+/// `main`. Mirrors `crates/aigit/src/workdir/land.rs::clean_catch_up_stop` and
+/// `crates/aigit/src/workdir/report.rs::commits_under_catch_up`.
+fn clean_catch_up_stop(
+    place: &Place,
+    head: &str,
+    stops: &[&str],
+    base: Option<&str>,
+    main: Option<&str>,
+) -> Option<String> {
+    let mut args = vec![
+        "log",
+        "--first-parent",
+        "--format=%H%x1f%T%x1f%P%x1f%(trailers:key=Aigit-Catch-Up,valueonly,separator=%x2c)%x00",
+        head,
+    ];
+    let extra_main = main.filter(|m| !m.is_empty() && !stops.contains(m));
+    if !stops.is_empty() || extra_main.is_some() {
+        args.push("--not");
+        args.extend_from_slice(stops);
+        if let Some(m) = extra_main {
+            args.push(m);
+        }
     }
     let out = place.git(&args).ok()?;
     for entry in out.split('\0') {
@@ -291,25 +370,43 @@ pub fn own_commit_subject(
         if entry.is_empty() {
             continue;
         }
-        let Some((parents, subject)) = entry.split_once('\x1f') else {
+        let mut parts = entry.splitn(4, '\x1f');
+        let (Some(sha), Some(tree), Some(parents), Some(trailer)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
             continue;
         };
-        if parents.split_whitespace().count() < 2 {
-            return Some(subject.to_string());
+        let Some(p2) = catch_up_main_parent(parents, trailer) else {
+            continue;
+        };
+        if !tree_equals(place, p2, tree) {
+            continue;
+        }
+        let on_trunk = base.is_some_and(|b| is_ancestor(place, p2, b))
+            || main.is_some_and(|m| Some(m) != base && is_ancestor(place, p2, m));
+        if on_trunk || (base.is_none() && main.is_none()) {
+            return Some(sha.to_string());
         }
     }
     None
 }
 
+/// If a commit is a catch-up merge created by aigit (`apply.rs`)—two parents
+/// `[head, main]` and an `Aigit-Catch-Up: <main>` trailer matching `p2`—return
+/// its second (`main`) parent SHA.
+fn catch_up_main_parent<'a>(parents: &'a str, catch_up_trailer: &str) -> Option<&'a str> {
+    let mut ps = parents.split_whitespace();
+    let (Some(_p1), Some(p2), None) = (ps.next(), ps.next(), ps.next()) else {
+        return None;
+    };
+    let trailer = catch_up_trailer.trim();
+    (!trailer.is_empty() && trailer.split(',').map(str::trim).any(|v| v == p2)).then_some(p2)
+}
+
 /// Whether a commit is a catch-up merge created by aigit (`apply.rs`):
 /// two parents `[head, main]` and an `Aigit-Catch-Up: <main>` trailer.
 fn is_catch_up_merge(parents: &str, catch_up_trailer: &str) -> bool {
-    let mut ps = parents.split_whitespace();
-    let (Some(_p1), Some(p2), None) = (ps.next(), ps.next(), ps.next()) else {
-        return false;
-    };
-    let trailer = catch_up_trailer.trim();
-    !trailer.is_empty() && trailer.split(',').map(str::trim).any(|v| v == p2)
+    catch_up_main_parent(parents, catch_up_trailer).is_some()
 }
 
 /// The directory works on another change now (the old one landed or was

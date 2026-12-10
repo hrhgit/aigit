@@ -397,3 +397,148 @@ fn merge_finalize_without_unlanded_own_commits_does_not_trigger_commit_landing()
         Some("one\nfrom b\nthree\n")
     );
 }
+
+/// After an earlier change lands and closes via a clean `Aigit-Catch-Up` merge
+/// commit (whose tree already equals its main parent), a new change that only
+/// creates a merge commit (no new regular commit of its own) must NOT walk
+/// across that clean catch-up boundary and reuse the already-landed old
+/// commit's subject; it must fall back to the default `dir：files` title.
+#[test]
+fn clean_catch_up_boundary_blocks_old_commit_title_on_new_merge_only_change() {
+    let scene = Scene::new("clean-catchup-stop", &["a", "b"]);
+    let a = scene.dir("a");
+    let conv = "conv-catchup-stop";
+
+    agy_hook(
+        &scene,
+        "SessionStart",
+        &json!({"hookEventName": "SessionStart", "conversationId": conv, "rootConversationId": conv, "cwd": a}),
+    );
+
+    // 1. Round 1: `a` commits a regular commit and lands it, then catches up
+    //    cleanly so `HEAD` sits on a clean `Aigit-Catch-Up` merge commit closing
+    //    the change (`tree(M0) == tree(main)`).
+    let pg = scene.write("a", "g.txt", "round 1 landed\n");
+    agy_hook(
+        &scene,
+        "PostToolUse",
+        &json!({
+            "hookEventName": "PostToolUse",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+            "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": pg}},
+            "result": "ok",
+            "error": "",
+        }),
+    );
+    run_shell_tool(
+        &scene,
+        "a",
+        conv,
+        "c-round1",
+        "git add g.txt && git commit -m 'feat: 上一轮已经落完的旧提交'",
+        || {
+            scene.git(&a, &["add", "g.txt"]);
+            scene.git(&a, &["commit", "-qm", "feat: 上一轮已经落完的旧提交"]);
+        },
+    );
+    scene.settle();
+    assert_eq!(scene.on_main("g.txt").as_deref(), Some("round 1 landed\n"));
+    assert_eq!(main_subject(&scene), "feat: 上一轮已经落完的旧提交");
+
+    // Ensure `a` caught up onto a clean `Aigit-Catch-Up` merge commit (`M0`)
+    // and closed round 1's change.
+    let sync1 = scene.aigit(&a, &["sync"]);
+    assert_eq!(sync1["ok"], true, "{sync1}");
+    assert!(
+        sync1["change"].is_null(),
+        "round 1 change must be closed after clean catch-up: {sync1}"
+    );
+    let m0_sha = scene.git(&a, &["rev-parse", "HEAD"]);
+    let m0_body = scene.git(&a, &["log", "-1", "--format=%B", "HEAD"]);
+    assert!(
+        m0_body.contains("Aigit-Catch-Up: "),
+        "HEAD must be a clean Aigit-Catch-Up merge commit: {m0_body}"
+    );
+    assert_eq!(
+        scene.git(&a, &["rev-parse", "HEAD^{tree}"]),
+        scene.git(&scene.repo, &["rev-parse", "refs/aigit/main^{tree}"]),
+        "clean catch-up merge tree must match main"
+    );
+
+    // 2. Round 2: disable auto-follow so `a` stays on M0 while `b` advances
+    //    main, then `a` creates a pure 2-parent merge commit (`M1`, with
+    //    `p1 = M0`, `p2 = main`, `tree(M1) != tree(base)`) and NO new regular
+    //    commit of its own.
+    scene.config("aigit.follow", "false");
+    scene.edit("b", "sb", "f.txt", "one\nround 2 from b\nthree\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
+
+    let queue_before = scene.queue().len();
+    run_shell_tool(
+        &scene,
+        "a",
+        conv,
+        "c-round2-merge",
+        "git merge --no-ff --no-commit refs/aigit/main && git commit -m 'Merge main'",
+        || {
+            let status = std::process::Command::new("git")
+                .current_dir(&a)
+                .args(["merge", "--no-ff", "--no-commit", "refs/aigit/main"])
+                .status()
+                .unwrap();
+            assert!(status.success(), "expected clean --no-ff merge");
+            scene.write("a", "merge-only.txt", "only in round 2 merge commit\n");
+            scene.git(&a, &["add", "merge-only.txt"]);
+            scene.git(&a, &["commit", "-qm", "Merge main into aigit/a"]);
+        },
+    );
+    assert_eq!(
+        scene
+            .git(&a, &["log", "-1", "--format=%P", "HEAD"])
+            .split_whitespace()
+            .count(),
+        2,
+        "round 2 HEAD must be a 2-parent merge commit"
+    );
+    assert_eq!(
+        scene.git(&a, &["rev-parse", "HEAD^1"]),
+        m0_sha,
+        "round 2 merge commit's first parent must be the clean catch-up M0"
+    );
+    // Must NOT walk past M0 to reuse round 1's subject or trigger commit landing.
+    assert_eq!(
+        scene.queue().len(),
+        queue_before,
+        "merge-only round 2 must not reuse round 1's commit or trigger commit landing"
+    );
+
+    // 3. Turn end auto-lands round 2: must use fallback title `a：merge-only.txt`,
+    //    NOT round 1's old commit subject or the merge commit's title.
+    agy_hook(
+        &scene,
+        "Stop",
+        &json!({
+            "hookEventName": "Stop",
+            "conversationId": conv,
+            "rootConversationId": conv,
+            "cwd": a,
+        }),
+    );
+    scene.settle();
+    assert_eq!(
+        scene.on_main("merge-only.txt").as_deref(),
+        Some("only in round 2 merge commit\n")
+    );
+    let subject = main_subject(&scene);
+    assert_ne!(
+        subject, "feat: 上一轮已经落完的旧提交",
+        "must not cross clean Aigit-Catch-Up merge to reuse round 1 subject"
+    );
+    assert_eq!(
+        subject, "a：merge-only.txt",
+        "merge-only round 2 must fall back to dir：files title, got: {subject}"
+    );
+}
