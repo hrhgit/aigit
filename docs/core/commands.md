@@ -33,7 +33,7 @@
 
 **请求的格式有版本号。** 发请求的和中心不一定是同一个版本的 aigit。协议号现为 `2`：请求必须写 `"protocol": 2`，不写（视作旧版 `1`）或写别的整数一律拒绝，错误码 `protocol`，`data` 里写着请求的版本和中心认的范围（`oldest: 2`、`newest: 2`），什么也不做，不猜。`protocol` 不是整数报 `usage`；大到存不下的整数按“比中心新”拒绝。`aigit request` 的每个回答都带上 `protocol: 2`，发请求的从任何一个回答就知道对面认哪一版。
 
-**原样转发与拒绝前什么都不做。** 请求不是合法的 JSON，或未通过 `request::check`（`protocol` 不是 `2`、不认识的 `op`、不认识的顶层参数[含写请求传 `on_disk`、读请求传 `expect` 及已去掉的旧参数]、`on_disk` 类型不对、不认识的 `expect`/`with`/`changes.events` 键，均报 `usage` 或 `protocol`）：这些都在打开中心之前就查，被拒绝的请求什么都没做，错误回答里同样带着中心认到的 `protocol`。合法请求经 `aigit request` 发给内核之前，命令行不做自己的顺手动作（不对齐 `main` 分支、不关已消失目录的改动、不登记事件游标）。
+**原样转发与拒绝前什么都不做。** 请求不是合法的 JSON，或未通过 `request::check`（`protocol` 不是 `2`、不认识的 `op`、不认识的顶层参数[含写请求传 `on_disk`、读请求传 `expect` 及已去掉的旧参数]、任一顶层或嵌套参数类型不对、不认识的 `expect`/`with`/`changes.events`/`publish.dir`/`who` 键，均报 `usage` 或 `protocol`）：这些都在打开中心之前就查，被拒绝的请求什么都没做，错误回答里同样带着中心认到的 `protocol`。合法请求经 `aigit request` 发给内核之前，命令行不做自己的顺手动作（不对齐 `main` 分支、不关已消失目录的改动、不登记事件游标）。
 
 **幂等与条件写（`expect`）。** 写请求不再使用 `request_id`，各自靠内容幂等：同一提交 `publish` 两次、同一版 `enqueue` 两次、重复 `cancel`、`close` 或 `verdict` 都直接返回现状。带条件的写统一放在请求里的 `expect` 对象里（键不在该请求认的集合里或类型不对报 `usage`），与现状不符（含不存在的提交）时统一报 `changed`，`data` 用和 `expect` 相同的键给出当前值：`publish` 支持 `expect.latest`；`close` 支持 `expect.queued: false`；`enqueue` 退回到某个提交（`to`）必须带 `expect.main`；`advance` 支持 `expect.main`；`cancel` 支持 `expect.version`。全部 12 个请求都拒绝不认识的参数（含旧操作 `status`/`show`/`latest`/`entry`/`revert`/`retry` 和旧参数 `request_id`/`previous`/`unless_queued`/`if_request`/`request_prefix`/`base`/`upto`），报 `usage`。`publish` 和 `close` 的回答和 `op:"changes"` 的单项一致（含 `conflicts`、`landings`、`queue`）另加顶层 `main`（`publish` 另加 `added`，并在冲突重算完之后现算回答）。
 
@@ -47,7 +47,7 @@
 
 - 选哪些与筛选：`ids`（改动号或前缀列表，最多 1000 个，回答按问的次序一项一个，找不到或写法不对的项为 `{"id","ok":false,"error","message","data"?}` 不连累别的）、`open: true`（所有开着的改动，按 `created, id` 升序）、`all: true`（全部改动）最多写一个；另可配筛选 `attached: true`（本机仍附着且开着）、`dir_id`（指定工作目录）、`heads`（至少有一版的 `head` 在其中），可以组合（逻辑与），作用域和筛选至少写一个，否则报 `usage`。`ids` 与筛选联用时，已有但不满足筛选条件的改动直接略过。
 - 要哪些明细（可选 `with` 字符串列表，不认识的名字报 `usage`）：`versions`、`conflicts`、`landings`、`queue`、`dir`。完整字段表见 `../plugins/kernel-interface/reads.md`。
-- 同快照附带事件（可选 `events` 对象：`since`、`limit`、`kinds`、`exclude`、`on_disk`）：回答多出 `events` 和 `next`（单个 `ids` 含该改动事件与 `change_id IS NULL` 中心级事件，其余为中心全部事件）。顶层 `last_event` 始终为快照内最新事件序号；带 `on_disk: true`（仅 5 个读请求接受，写请求一律拒收；`changes` 顶层或 `events.on_disk` 写 `true` 均生效）时，只读已落盘事件并把交出的序号（`next`、`last_event`、未落盘的 `opened_seq`）截到 `events_durable` 不刷盘，否则在回答离开前只要有新事件就统一落盘（见 `merge.md`）。
+- 同快照附带事件（可选 `events` 对象：`since`、`limit`、`kinds`、`exclude`、`on_disk`）：回答多出 `events` 和 `next`（带 `ids` 时只含所命中且通过筛选的改动的事件、不含 `change_id IS NULL` 中心级事件；`open`/`all` 或仅带筛选条件的非 `ids` 查询含中心全部事件）。顶层 `last_event` 始终为快照内最新事件序号；带 `on_disk: true`（仅 5 个读请求接受，写请求一律拒收；`changes` 顶层或 `events.on_disk` 写 `true` 均生效）时，只读已落盘事件并把交出的序号（`next`、`last_event`、未落盘的 `opened_seq`）截到 `events_durable` 不刷盘，否则在回答离开前只要有新事件就统一落盘（见 `merge.md`）。
 
 命令行 `status`、`show`、`ls`、`dirs --status`、`publish`、`sync`、`land`、`close` 都发 `op:"changes"`，在命令行层把回答对回各自的 `--json` 旧字段名（如 `version`/`all_versions`/`landed`/`last_landed`），命令行 `--json` 输出保持不变。
 

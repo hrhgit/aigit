@@ -16,7 +16,7 @@
 - **SQLite 关闭时不整理 WAL。** 原来每条命令退出时把 WAL 写回主库再删掉，下一条命令又重建。现在关闭时留着 WAL，攒到 64 页由 SQLite 自己整理（见 `../storage.md`）。
 - **自己的内部引用不经 `git update-ref`。** 记版本移动的是 `refs/aigit/*`，直接由编进来的 git 库写（见 `../platforms.md`），不再每次起 git 进程。移动时不写提交人：算提交人要读时区数据库。
 - **建表语句不每次都跑。** 表结构的指纹记在 `user_version` 里，对得上就跳过。
-- **`publish` 不等事件落盘。** 它只把已经落盘的事件交出去（`"on_disk": true`），剩下的由 `sync`、`land` 交（见 `../merge.md`）。原来每次 `publish` 为交事件做一次完整落盘。
+- **`publish` 不等事件落盘。** 它只把已经落盘的事件交出去（`"on_disk": true`），剩下的由 `sync`、`land` 交（见 `../merge.md`）。原来每次 `publish` 为交事件做一次完整落盘。（现行规则已改为回答前统一按事件水位落盘：这次请求写出的事件在回答离开前先落盘，写请求不再接受 `on_disk`，见 `../../plugins/kernel-interface/README.md` 的“核对主干、排队与落盘”；命令行 `aigit publish` 事后读事件仍带 `on_disk: true`。）
 - **少打开一次仓库、少读一次 HEAD。** 找数据目录时打开的仓库留着接着用；HEAD 是普通文件时直接读。语句用缓存。
 - **插件不起 git。** 原来每步 `git rev-parse` 两次、`git config` 一次。现在找仓库自己读 `.git`（遇到 `GIT_DIR` 一类环境变量、`core.worktree`、在 `.git` 里面等情形照旧问 git）；HEAD 用 `publish` 和 `status` 新加的 `head` 字段；配置用到才读。
 

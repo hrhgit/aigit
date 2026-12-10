@@ -47,7 +47,7 @@ Aigit-Agent: codex/…
 Aigit-Label: task=login
 ```
 
-撤回一次落地也是主干上新加的一个提交（没给 `message` 时用改动的标题 `changes.title`），末尾写 `Aigit-Revert: <那次落地的提交>` 及发起方的 `Aigit-Machine`、`Aigit-Agent`；退回到某个提交的撤回提交末尾写 `Aigit-Rollback: <目标提交>`、`Aigit-Rollback-Upto: <upto>`、这段里每次生效落地的 `Aigit-Revert: <落地提交>`，以及发起方的 `Aigit-Machine`、`Aigit-Agent`（见 `merge.md`）。
+撤回一次落地也是主干上新加的一个提交（没给 `message` 时用被撤回的那次落地提交自己的标题行；为空时回退前 8 位改动号或落地提交前 12 位），末尾写 `Aigit-Revert: <那次落地的提交>` 及发起方的 `Aigit-Machine`、`Aigit-Agent`；退回到某个提交的撤回提交末尾写 `Aigit-Rollback: <目标提交>`、`Aigit-Rollback-Upto: <upto>`、这段里每次生效落地的 `Aigit-Revert: <落地提交>`，以及发起方的 `Aigit-Machine`、`Aigit-Agent`（见 `merge.md`）。
 
 **落地记录只认主干的第一父提交这条线。** 从主干现在的提交起，沿每个提交的第一个父提交往回走，路上的 aigit 落地提交才算落地，先后就是它们在这条线上的先后。别人用 git 合并进主干的分支里就算有 aigit 落地提交（在第二个父提交那一侧），也不算。**只有中心里有的版本才算落地。** 这条线上的提交写着某个改动某个版本，而这个中心里确实有这个改动的这一版，它才是落地；手写的、从别处抄来的说明行说的版本不在中心里，这个提交算外来提交（`main_advanced` 的 `external`），不说 `landed`，不碰队列，增量核对忽略、不会因后来再补发那一版追认；若之后主干被改写或 `meta.last_main` 丢失触发全量重读，此时版本已在 `versions` 表里的提交会被认出。
 
@@ -90,7 +90,7 @@ Aigit-Label: task=login
 | `merges` | 三方合并缓存，主键含合并规则指纹 | `merges_time(time)` |
 | `diffs` | 树差异缓存 | `diffs_time(time)` |
 
-排除 `main_advanced` 的按改动读事件用 `UNION ALL` 走部分索引 `events_change_non_main`，全局排除走 `events_non_main`；不排除时走 `events_change_kind`。`merges` 与 `diffs` 缓存丢了可重算，超过 2 天或 5 万条时在冲突重算写完后用短事务裁剪：每表先删最多 2000 条过期行，再按裁剪前超量数删最多 2000 条最旧行（单表一次最多删 4000 行；`merges` 命中距上次记时间超一小时刷新 `time`，`diffs` 按写入时间）。
+排除 `main_advanced` 时，`op: "events"` 按改动读用 `UNION ALL` 走部分索引 `events_change_non_main`（`op: "changes"` 按 `ids` 读直接走该索引或分块 `IN`），全局排除走 `events_non_main`；不排除时走 `events_change_kind`。`merges` 与 `diffs` 缓存丢了可重算，超过 2 天或 5 万条时在冲突重算写完后用短事务裁剪：每表先删最多 2000 条过期行，再按删完过期行后的超量数删最多 2000 条最旧行（单表一次最多删 4000 行；`merges` 命中距上次记时间超一小时刷新 `time`，`diffs` 按写入时间）。
 
 ## 命令行 SQLite（`.git/aigit/cli/state.db`）
 
@@ -109,7 +109,7 @@ Aigit-Label: task=login
 
 ## 格式号、WAL 与配置
 
-**格式号与兼容。** 数据目录的格式号记在 `meta["format"]` 里，现在是 `"2"`（2026-12-09 定的；以后再有旧程序不能读的改动才提）。打开中心和 `aigit init`（不带 `--upgrade`）遇到已有的 `state.db` 时，先在不改日志方式的前提下核对格式号，不是 `"2"` 就拒绝（错误码 `format`；注：遇有它表无 `meta` 表的库时 `init` 报 `format`、空库放行重建，而 `Store::open_with` 直接查 `meta` 表，缺 `meta` 表时当前报 `db`）：是 `"1"` 时提示用 `aigit init --upgrade` 升级（预演加 `--dry-run`）。格式 1→2 过渡代码放在 `crates/aigit-core/src/store/upgrade.rs` 与 `crates/aigit/src/upgrade.rs`（拿全锁确认队列无排着的条目、在线留底到 `state.db.format1`、抄命令行记号进 `cli/state.db`、单事务改内核库并核对主干、撤旧 `reference-transaction` 钩子并清废弃配置；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同测试和样本一起删）。以后确需加兼容旧格式的过渡代码时，集中放在对应包的 `compat.rs` 里并在注释里写明删除条件。
+**格式号与兼容。** 数据目录的格式号记在 `meta["format"]` 里，现在是 `"2"`（2026-12-09 定的；以后再有旧程序不能读的改动才提）。打开中心和 `aigit init`（不带 `--upgrade`）遇到已有的 `state.db` 时，先在不改日志方式的前提下核对格式号，不是 `"2"` 或缺少 `meta` 表就拒绝（错误码 `format`，`Store::open_with` 与 `Store::init` 统一报 `format`，`init` 仍对无任何表的空库放行重建；真正损坏的非 SQLite 文件仍报 `db`）：是 `"1"` 时提示用 `aigit init --upgrade` 升级（预演加 `--dry-run`）。格式 1→2 过渡代码放在 `crates/aigit-core/src/store/upgrade.rs` 与 `crates/aigit/src/upgrade.rs`（拿全锁确认队列无排着的条目、在线留底到 `state.db.format1`、抄命令行记号进 `cli/state.db`、单事务改内核库并核对主干、撤旧 `reference-transaction` 钩子并清废弃配置；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同测试和样本一起删）。以后确需加兼容旧格式的过渡代码时，集中放在对应包的 `compat.rs` 里并在注释里写明删除条件。
 
 **WAL 与表结构号。** 库用 WAL 模式打开，最后一个关库的进程不并日志、不删日志；日志攒到 64 页时由写的进程并进去。表结构记 `PRAGMA user_version`（由 `SCHEMA` 算出），号对得上就不重跑建表；换了程序版本、建表语句变了时按 `IF NOT EXISTS` 补上缺的表和索引。
 

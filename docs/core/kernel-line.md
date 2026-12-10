@@ -13,8 +13,9 @@
 
 - 扫 `crates/aigit/src` 下全部 `.rs`，先去掉注释、字符串和 `#[cfg(test)]` 条目。
 - 核对唯一把手：内核 `Store`、`aigit_core::store` 以及全部 `store.<名字>` 只许出现在 `crates/aigit/src/center/handle.rs` 里，命令行其它文件一律拿 `&Center`，不得引入或提及 `Store`。
-- 数 `store.<名字>`：`<名字>` 从内核 `Store` 的 `pub` 字段与所有 `impl Store` 的 `pub fn` 自动提取（不含 `store.git`）；允许前缀与 `.` 两侧空白换行；把手文件里的 `Store` 参数与 `let` 绑定只许叫 `store`。
+- 数 `store.<名字>`：`<名字>` 从内核 `Store` 的 `pub` 字段与所有 `impl Store` 的 `pub fn` 自动提取（不含 `store.git`）；允许前缀与 `.` 两侧空白换行；把手文件里的 `Store` 参数与 `let` 绑定（含 `Store::open`/`open_with`/`discover`/`init`）只许叫 `store`。
 - 数按路径用内核模块里的东西：写全的 `aigit_core::<模块>::<名字>`、经 `use`（含花括号、嵌套、`as`、`self`、根重导出及命令行模块 `pub use` 转导出）引入的模块和条目，统一记成 `<模块>::<名字>`（只到类型、函数、常量层）。`use` 行本身和被局部变量遮住的名字不数，签名里的类型算一处，上面五样不数。
+- 扫直接拼内核数据文件路径：扫生产代码里指向内核 `state.db`、`queue.lock`、`refresh.lock` 的路径字面量（排除命令行自己的 `cli/state.db` 及注释、文案与 `#[cfg(test)]`），按下方“内核数据文件路径”表的已知上限单调把关（只许少不许多，不得出现在新文件）。
 - 测试逐行核对清单和代码处数完全相等，且只允许下面这几条固定边界（以及带删除条件的过渡项 `upgrade::run`）。
 
 ## 清单
@@ -26,7 +27,21 @@
 | `store.done` | 1 | 步骤 | 长开着的把手（仅 `aigit request --stream`）在两条请求之间通知内核上一条已结束，一并清掉核对缓存 `reconciled_main`、已检合并规则 `rules_checked` 并调 `git.rest()`；一次性的命令不调 |
 | `upgrade::run` | 1 | 步骤 | 过渡：将格式 1 中心升级到格式 2（请求接口须先打开格式 2 中心，无法做成请求）；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同升级代码、测试和样本一起删 |
 | `request::PROTOCOL` | 2 | 借 | `aigit request` 在正常应答和拒绝报错里声明中心支持的协议号 |
-| `request::check` | 1 | 借 | `aigit request` 在打开中心之前先统一校验 `protocol`（只认 `2`）、`op`、顶层允许参数、`on_disk` 类型、`expect` 键、`with` 键与 `changes.events` 键 |
+| `request::check` | 1 | 借 | `aigit request` 在打开中心之前先统一校验 `protocol`（只认 `2`）、`op`、全部顶层与嵌套对象（`expect`/`with`/`changes.events`/`publish.dir`/`who`）的允许键与参数类型 |
+
+## 内核数据文件路径
+
+除直接调用内核库外，测试还按单调上限守住 `crates/aigit/src` 生产代码里直接拼内核数据文件路径（`state.db`、`queue.lock`、`refresh.lock`）的 5 项 9 处（只许少不许多，不得出现在新文件）：
+
+| 哪一类 | 文件 | 路径 | 几处 | 为什么还在 |
+|---|---|---|---|---|
+| 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 4 | `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话（供 `aigit request --stream` 等复用会话） |
+| 借 | `crates/aigit/src/main.rs` | `state.db` | 1 | `aigit queue run` 先检查中心 `state.db` 是否存在，以便在 `session.prepare()` 之前尽早拿 `runner.lock` |
+| 步骤 | `crates/aigit/src/upgrade.rs` | `state.db` | 2 | 过渡：格式 1→2 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade.rs` | `queue.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade.rs` | `refresh.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
+
+命令行自己的 `cli/state.db` 不在限制之列（已由扫描器排除）；`crates/aigit/src/upgrade.rs` 另含格式 1→2 升级过渡用的 `state.db-wal`、`state.db.format1` 引用，随 `upgrade.rs` 一并删除。
 
 ## 四类的定义
 
