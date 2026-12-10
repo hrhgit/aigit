@@ -33,7 +33,6 @@ pub(crate) use ops::{
 };
 pub(crate) use pre_land::IN_HOOK;
 pub use pre_land::{KEY, POINT};
-pub(crate) use runner::lands_here;
 pub use runner::run;
 pub use state::{IN_LINE, WORKED_ON, is_in_line, is_worked_on};
 pub(crate) use state::{NOT_LANDED, To, UNSTARTED, listed, shift, shift_all};

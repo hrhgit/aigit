@@ -2,8 +2,6 @@
 //! docs/core/acceptance.md #94-#100, #119-#121).
 #[path = "../common/mod.rs"]
 mod common;
-mod dropped;
-mod dropped_w11;
 mod to;
 
 use common::{Lab, MAIN};
@@ -364,7 +362,7 @@ fn a_landing_undone_by_hand_is_taken_back_all_the_same() {
 
 // 撤回在等 hook 批的时候：
 // 1) 在 main 分支手写 Aigit-Revert trailer 的普通 git 提交会被统一的 advance 规则拒收（landing_outside）；
-// 2) 经 op:"advance"（landings:true）从推进主干的中心收到带正确撤回标记的提交后，等待中的撤回算落了。
+// 2) 主干直接出现带该撤回标记的提交后，核对主干时等待中的撤回算落了。
 #[test]
 fn a_waiting_revert_done_by_hand_is_settled() {
     let lab = Lab::new("revert-waiting-by-hand");
@@ -389,10 +387,9 @@ fn a_waiting_revert_done_by_hand_is_settled() {
     let st = lab.quiet(&repo, &["status"]);
     assert_eq!(st["mirror"]["state"], "apart", "{st}");
 
-    // Advancing `refs/aigit/main` via authoritative `op:"advance"` (`landings: true`) settles it.
-    let adv = lab.request(json!({"op": "advance", "commit": hand_commit, "landings": true}));
-    assert_eq!(adv.code, 0, "{}", adv.out);
-    assert_eq!(adv.json["advanced"], true, "{}", adv.out);
+    // Directly moving `refs/aigit/main` to `hand_commit` and reconciling settles the waiting revert.
+    lab.git(&repo, &["update-ref", MAIN, &hand_commit]);
+    lab.quiet(&repo, &["ls"]);
     assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.count("reverted", Some(&c1)), 1);
 }

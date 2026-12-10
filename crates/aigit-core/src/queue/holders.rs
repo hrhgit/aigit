@@ -5,11 +5,10 @@
 //! the request until either the request reaches a terminal state (`landed`,
 //! `rejected`, `canceled`, `noop`) or that plugin's own later answer releases
 //! it (`allow`, `pending` without `ask_cancel`, or `allow` to `stage: "cancel"`).
-//! Re-asking (`overdue::reask`, `queue retry`), replacing the version, or
-//! `aigit.landHere = false` never wipes a holder out.
+//! Re-asking (`overdue::reask`, `queue retry`) or replacing the version
+//! never wipes a holder out.
 use super::health;
 use super::pre_land::{self, Decision, Said};
-use super::runner::is_land_here_wait;
 use super::{KEY, POINT, UNSTARTED, entry_json};
 use crate::error::{Error, Result};
 use crate::hook;
@@ -20,7 +19,7 @@ use serde_json::json;
 /// Inside a write: note that plugin `by` holds `entry` (keeps its original
 /// `since` if it already held it).
 pub(crate) fn set_hold(db: &Connection, entry: i64, by: &str) -> Result<()> {
-    if by.is_empty() || is_land_here_wait(by) {
+    if by.is_empty() {
         return Ok(());
     }
     db.prepare_cached("INSERT OR IGNORE INTO queue_holders(entry, by, since) VALUES(?1, ?2, ?3)")?
@@ -68,8 +67,6 @@ pub(crate) fn first_holder(db: &Connection, entry: i64) -> Result<Option<String>
 fn shown_by(by: &str) -> String {
     if by.is_empty() {
         "hook".to_string()
-    } else if by.starts_with("aigit.") {
-        by.to_string()
     } else {
         format!("aigit-{by}")
     }

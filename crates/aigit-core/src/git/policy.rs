@@ -45,11 +45,6 @@ pub struct MergePolicy {
     /// A merge driver of one's own is set up (`merge.<name>.driver`): it
     /// may give another answer with the two sides swapped.
     pub(crate) custom_driver: bool,
-    /// `merge.renormalize`.
-    pub(crate) renormalize: bool,
-    /// `merge.directoryRenames=true`: added files follow renamed directories
-    /// without a conflict.
-    pub(crate) dir_renames: bool,
 }
 
 impl Git {
@@ -128,23 +123,21 @@ fn read_policy(
     for (k, v) in &effective {
         rules.piece(k, v.as_deref());
     }
-    let mut understood = |v: Option<bool>| {
+    let mut check_understood = |v: Option<bool>| {
         if v.is_none() {
             rules.clear = false;
         }
-        v.unwrap_or(false)
     };
-    let renormalize = match effective.get("merge.renormalize") {
-        None => false,
-        Some(v) => understood(parse_bool(v.as_deref())),
-    };
-    let dir_renames = match effective.get("merge.directoryrenames") {
-        None => false,
+    if let Some(v) = effective.get("merge.renormalize") {
+        check_understood(parse_bool(v.as_deref()));
+    }
+    match effective.get("merge.directoryrenames") {
+        None => {}
         // Git refuses a key with no value here.
-        Some(None) => understood(None),
-        Some(Some(v)) if v.trim().eq_ignore_ascii_case("conflict") => false,
-        Some(Some(v)) => understood(parse_bool(Some(v))),
-    };
+        Some(None) => check_understood(None),
+        Some(Some(v)) if v.trim().eq_ignore_ascii_case("conflict") => {}
+        Some(Some(v)) => check_understood(parse_bool(Some(v))),
+    }
     let custom_driver = effective.keys().any(|k| {
         k.strip_prefix("merge.")
             .and_then(|k| k.strip_suffix(".driver"))
@@ -185,8 +178,6 @@ fn read_policy(
         key,
         clear,
         custom_driver,
-        renormalize,
-        dir_renames,
     }))
 }
 

@@ -123,8 +123,8 @@ pub(crate) fn meta_new(db: &Connection, key: &str, value: &str) -> Result<bool> 
 }
 
 /// Single SQL predicate for an unreverted ("live") landing row aliased as `l`.
-/// Used via `concat!` across `dropped`, `merges`, `publish`, `queue`, and
-/// `store::db` so every query stays static for `prepare_cached` and shares one definition.
+/// Used via `concat!` across `merges`, `publish`, `queue`, and `store::db` so
+/// every query stays static for `prepare_cached` and shares one definition.
 macro_rules! live_landing {
     () => {
         "NOT EXISTS(SELECT 1 FROM reverted r WHERE r.landing=l.main_commit)"

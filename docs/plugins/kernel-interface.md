@@ -6,7 +6,7 @@
 
 | `op` | 做什么 | 谁在用 |
 |---|---|---|
-| `main` | 读主干、最新事件序号 `last_event`、机器号、合并规则指纹、`lands` 与 `mirror` 状态 | `aigit-upstream`、`aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
+| `main` | 读主干、最新事件序号 `last_event`、机器号、合并规则指纹与 `mirror` 状态 | `aigit-upstream`、`aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
 | `status` | 读单个改动的版本、冲突与排队现状，可同快照附带事件（`events`） | 命令行（`status`/`publish`/`sync`/`land`） |
 | `changes` | 列出开着或全部改动及最新一版摘要 | `aigit-upstream`（旧服兼容）、命令行（`ls`） |
 | `show` | 读单个改动的全部版本、已落地记录、冲突、排队与来源目录 `dir` | `aigit-upstream`、命令行（`show`）；`aigit-web`/`aigit-test` 经命令行 |
@@ -21,7 +21,7 @@
 | `revert` | 排队撤回单次落地（`landing`/`change`）或把主干退回到指定提交（`to`/`upto`） | `aigit-upstream`、命令行（`revert`） |
 | `cancel` | 取消排队中的请求，或按 `if_request` 条件撤回并记入 `withdrawn_requests` 围栏 | `aigit-upstream`、命令行（`queue cancel`） |
 | `retry` | 让停在一边等（`waiting`）的排队请求重新入队问 hook | `aigit-upstream`、命令行（`queue retry`） |
-| `advance` | 把队列外用 git 做的提交并进主干，或带 `rewind: true` 在锁下非快进挪动主干 | `aigit-upstream`、`aigit-plugin-kit`、命令行（`mirror::intake`） |
+| `advance` | 把队列外用 git 做的提交并进主干（主干只往前加） | `aigit-upstream`、`aigit-plugin-kit`、命令行（`mirror::intake`） |
 
 ## 配置（`aigit.*`）
 
@@ -31,8 +31,6 @@
 | `aigit.name` | 版本的作者名 | git `user.name` 或登录名 |
 | `aigit.email` | 版本的作者邮箱 | git `user.email` 或 `<name>@aigit.local` |
 | `aigit.machineName` | 这台机器给人看的名字（三段名字的机器段） | 本机主机名 |
-| `aigit.landHere` | 本机中心是否亲自推进主干（见 `../core/main-branch.md` 的“这个中心跟着别的中心”） | `true` |
-| `aigit.landingsFrom` | 担保真落地来源的引用名（见 `../core/main-branch.md` 的“这个中心跟着别的中心”） | 不设 |
 | `aigit.preLand` | 落地前被问的插件名列表（多值） | 空 |
 | `aigit.hookTimeout` | `pre-land` 程序单次超时秒数 | `3600` |
 | `aigit.reaskAfter` | `waiting` 超过多少秒由内核兜底重问（`0` 不重问） | `600` |
@@ -48,8 +46,8 @@
 | `aigit.follow` | 自动跟上主干总开关（带动 `main` 分支与对空闲工作目录铺主干） | `true` |
 | `aigit.followCommand` | 替 aigit 把主干新内容写入工作目录的外部命令（见 `follow.md`） | 不设 |
 | `aigit.followTimeout` | `aigit.followCommand` 单次执行超时秒数 | `120` |
-| `aigit.mainHook` | 主检出 git 钩子（`post-commit`/`reference-transaction`）开关 | `true` |
-| `aigit.mainHookChained` | `aigit init` 记下哪些主检出钩子串联了原仓库钩子 | 不设 |
+| `aigit.mainHook` | 主检出 git 钩子（`post-commit`）开关 | `true` |
+| `aigit.mainHookChained` | `aigit init` 记下 `post-commit` 钩子是否串联了原仓库钩子 | 不设 |
 
 ## 错码区分：`upto_stale` 与 `main_moved`
 
@@ -61,4 +59,4 @@
 - `Aigit-Change`、`Aigit-Version`：落地提交对应的改动号与版本提交号，核对主干时按 `(change, version)` 把未结束的本机落地条目记成 `landed`。
 - `Aigit-Revert`：撤回提交或退回主干提交撤回的落地提交号，核对主干时按 `landing` 把未结束的本机撤回条目记成 `landed`。
 - `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回主干提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把未结束的本机退回条目都记成 `landed`（只带 `Aigit-Rollback` 的旧提交由 `store/compat.rs` 过渡按候选提交号认）。
-- `op: "advance"`（`landings: false` 且未由 `aigit.landingsFrom` 担保）拒绝携带以上五种说明行的外来提交（`landing_outside`）。
+- `op: "advance"` 一律拒绝携带以上五种说明行的外来提交（`landing_outside`）。

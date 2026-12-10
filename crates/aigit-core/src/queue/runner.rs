@@ -3,7 +3,7 @@
 //! recovers from one that died (`docs/core/merge.md`).
 use super::candidate::{self, Made, Version};
 use super::order::back_in_line;
-use super::pre_land::{self, AskOutcome, Decision, Said};
+use super::pre_land::{self, AskOutcome, Decision};
 use super::{Kind, To, WORKED_ON, delete_cand_ref, shift};
 use super::{health, holders};
 use crate::error::{Error, Result};
@@ -89,11 +89,10 @@ pub fn run(store: &Store, after: &dyn Fn(&Store)) -> Result<Value> {
         // keeps them owed meanwhile).
         let now = store.meta("last_main")?;
         owed |= now != before;
-        if let Some(main) = now {
-            if owed {
-                store.recorded(main.clone())?;
-            }
-            store.prune_deferred_dropped(&main)?;
+        if let Some(main) = now
+            && owed
+        {
+            store.recorded(main)?;
         }
         after(store);
         // Someone may have enqueued meanwhile and found the lock taken, or
@@ -295,14 +294,8 @@ fn answered(
     candidate: &str,
     candidate_ref: &str,
 ) -> Result<bool> {
-    // A center that does not land (`aigit.landHere` false) never moves main
-    // to a candidate, whoever allows it: it waits, for the landing that the
-    // center that lands makes; following that center's main marks it landed.
-    let (decision, by) = match outcome.decision {
-        Decision::Allow if !lands_here(store)? => land_here_wait(),
-        other => (other, outcome.by),
-    };
-    match decision {
+    let by = outcome.by;
+    match outcome.decision {
         Decision::Canceled => {}
         Decision::Deny(said) => {
             let mut detail = said.detail(&by);
@@ -316,20 +309,16 @@ fn answered(
         // It waits, unless a newer version of its change is in line by now.
         Decision::Pending(said) => store.write(|db| {
             health::record_allowed(db, e.id, &outcome.allowed)?;
-            if !is_land_here_wait(&by) {
-                health::record_answer(db, e.id, &by, None, "")?;
-            }
+            health::record_answer(db, e.id, &by, None, "")?;
             let detail = said.detail(&by);
             if back_in_line(db, e.id, &["asking"], To::Waiting(&detail))? {
                 for p in &outcome.allowed {
                     holders::release_hold(db, e.id, p)?;
                 }
-                if !is_land_here_wait(&by) {
-                    if said.ask_cancel {
-                        holders::set_hold(db, e.id, &by)?;
-                    } else {
-                        holders::release_hold(db, e.id, &by)?;
-                    }
+                if said.ask_cancel {
+                    holders::set_hold(db, e.id, &by)?;
+                } else {
+                    holders::release_hold(db, e.id, &by)?;
                 }
                 let mut data = detail.clone();
                 data["entry"] = json!(e.id);
@@ -384,47 +373,4 @@ fn answered(
         Decision::Allow => {}
     }
     Ok(false)
-}
-
-/// The `by` value recorded when a center does not land on its own.
-const LAND_HERE_BY: &str = "aigit.landHere";
-
-/// What a request waits with in a center that does not land.
-const NOT_HERE: &str = "本机设了不落地，要别处来落";
-
-/// Build the pending decision used when `aigit.landHere` is false.
-fn land_here_wait() -> (Decision, String) {
-    (
-        Decision::Pending(Said::new(format!("{LAND_HERE_BY}：{NOT_HERE}"))),
-        LAND_HERE_BY.to_string(),
-    )
-}
-
-/// Whether a pending wait's `by` marker came from `aigit.landHere = false`
-/// rather than a plugin.
-pub(super) fn is_land_here_wait(by: &str) -> bool {
-    by == LAND_HERE_BY
-}
-
-/// Whether this center lands what is allowed (`aigit.landHere`, default
-/// true). A center that follows another one which lands says false, so it
-/// never lands on its own, whatever plugins are or are not installed.
-/// Unreadable or invalid values fail with error code `"config"` instead of
-/// falling back to `true`.
-pub(crate) fn lands_here(store: &Store) -> Result<bool> {
-    store.git.config_bool_strict("aigit.landHere", true)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn land_here_wait_matches_predicate() {
-        let (decision, by) = land_here_wait();
-        assert!(matches!(decision, Decision::Pending(_)));
-        assert!(is_land_here_wait(&by));
-        assert!(!is_land_here_wait("upstream"));
-        assert!(!is_land_here_wait(""));
-    }
 }

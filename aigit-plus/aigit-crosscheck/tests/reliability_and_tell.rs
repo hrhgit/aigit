@@ -417,7 +417,11 @@ fn held_reports_no_agent_tell_failed_dir_gone_and_by_within_excludes_signature()
     lab.publish(&c_del);
     lab.land(&c_del);
 
-    lab.git(&lab.repo(), &["config", "aigit.landHere", "false"]);
+    let hook = lab.repo().join(".git/aigit/hooks/pre-land");
+    lab.write_exec(
+        &hook,
+        "#!/bin/sh\ncat > /dev/null\nprintf '{\"decision\":\"pending\",\"reason\":\"hold\"}\\n'\n",
+    );
     lab.aigit(&c_use, &["land", "--no-wait"]);
     lab.aigit(&lab.repo(), &["queue", "run"]);
     fs::remove_dir_all(&c_use).unwrap();

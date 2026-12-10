@@ -174,13 +174,16 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
     });
     assert_eq!(seen(), one, "what the first saw");
     lab.ok(&repo, &["ls"]);
-    assert_eq!(seen(), lab.branch_main(), "the newer note stands");
-    assert_eq!(lab.main(), lab.branch_main());
-    // So a rewind to the older place is seen as one.
+    let two = lab.branch_main();
+    assert_eq!(seen(), two, "the newer note stands");
+    assert_eq!(lab.main(), two);
+    // Resetting the branch back to `one` warns once and brings the branch back to `two`.
     lab.git(&repo, &["reset", "-q", "--hard", &one]);
-    lab.ok(&repo, &["ls"]);
-    assert_eq!(lab.main(), one, "the rewind is taken");
-    assert_eq!(lab.branch_main(), one);
+    let r = lab.run(&repo, &["ls"], &[], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert!(r.err.contains("分支被退回或改写过"), "{}", r.err);
+    assert_eq!(lab.main(), two, "main stays forward");
+    assert_eq!(lab.branch_main(), two);
 }
 
 // 带动分支用的是 git read-tree 与 update-ref，本身不启动 git 的自动维护（gc --auto）：在放不到后台的
@@ -412,7 +415,7 @@ fn a_command_leaves_the_branch_alone_while_the_runner_brings_it_along() {
 // 刚查完检出 main 的目录、正要 merge --ff-only 的窗口里切走分支：
 // 不应把新分支当成 main 记进 branch_seen，也不得让 refs/aigit/main 后退丢掉已落地提交。
 #[test]
-fn switching_branch_during_follow_does_not_rewind_main() {
+fn switching_branch_during_follow_does_not_move_main_back() {
     for pause_point in ["follow_checked_out", "follow_merge"] {
         let lab = Lab::new(&format!("m-switch-{pause_point}"));
         let (repo, w1) = (lab.repo(), lab.connect("w1"));
@@ -458,7 +461,7 @@ fn switching_branch_during_follow_does_not_rewind_main() {
         assert_eq!(
             lab.main(),
             landed,
-            "{pause_point}: refs/aigit/main must not rewind"
+            "{pause_point}: refs/aigit/main must not move back"
         );
         assert_eq!(lab.main_line("f.txt", 2), "two", "{pause_point}");
         assert_eq!(

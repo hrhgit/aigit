@@ -6,27 +6,20 @@
 //! elsewhere, name a version the center does not have: such a commit is a
 //! commit from outside, like any other (`main_advanced.external`). Only the
 //! center that lands produces landings (`docs/core/README.md`).
-//!
-//! A version may come to the center after its landing was read: a center
-//! that follows another one (multi-machine sync) reads main first and
-//! fetches the versions after. So a commit that names a version not known
-//! yet is kept as a claim (`claims`); when that version is recorded
-//! (`settle`), the claim becomes the landing it is. Claims are worked out
-//! from main like landings: read anew with them when main is.
 use crate::error::Result;
 use crate::names::Who;
 use crate::queue;
-use crate::store::{column, event, now, one, row};
+use crate::store::{column, event, now, one};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use std::collections::HashSet;
 
 /// Inside the write that records main: the commit `commit` names `change`
 /// and `version`, written by `who`. A landing when the center has that
-/// version; else a claim, kept for when it comes. Returns whether it is a
-/// landing. `announce`: say `landed` (not when main is read anew and it was
-/// said before); `taken`: the landings taken back by a commit read in the
-/// same go, whose requests are not landed by it.
+/// version; else an outside commit. Returns whether it is a landing.
+/// `announce`: say `landed` (not when main is read anew and it was said
+/// before); `taken`: the landings taken back by a commit read in the same
+/// go, whose requests are not landed by it.
 pub(crate) fn record(
     db: &Connection,
     commit: &str,
@@ -38,11 +31,6 @@ pub(crate) fn record(
 ) -> Result<bool> {
     let sql = "SELECT 1 FROM versions WHERE commit_sha=?1 AND change_id=?2";
     if one::<i64>(db, sql, [version, change])?.is_none() {
-        db.execute(
-            "INSERT OR IGNORE INTO claims(main_commit, change_id, version, name, email, machine, machine_id, agent)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![commit, change, version, who.name, who.email, who.machine, who.machine_id, who.agent],
-        )?;
         return Ok(false);
     }
     add(
@@ -75,8 +63,6 @@ fn add(
     if added == 0 {
         return Ok(());
     }
-    // Back in main: no longer one it was put back from.
-    db.execute("DELETE FROM dropped WHERE landing=?1", [commit])?;
     let mut entry = None;
     // A landing taken back in the same batch does not advance any request:
     // neither the one that made this candidate nor one asking for the same version.
@@ -99,38 +85,4 @@ fn add(
         event(db, "landed", Some(change), data)?;
     }
     Ok(())
-}
-
-/// Inside the write that records `version` of `change`: a commit on main
-/// that named it before it was known is its landing now.
-pub(crate) fn settle(db: &Connection, change: &str, version: &str) -> Result<()> {
-    type Claim = (
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let sql = "SELECT main_commit, name, email, machine, machine_id, agent FROM claims
-               WHERE change_id=?1 AND version=?2";
-    let Some((commit, name, email, machine, machine_id, agent)) =
-        row::<Claim>(db, sql, [change, version])?
-    else {
-        return Ok(());
-    };
-    db.execute("DELETE FROM claims WHERE main_commit=?1", [&commit])?;
-    // A claim already taken back while waiting for its version must never
-    // become a landing or emit `landed`.
-    if one::<i64>(db, "SELECT 1 FROM reverted WHERE landing=?1", [&commit])?.is_some() {
-        return Ok(());
-    }
-    let who = Who {
-        name,
-        email,
-        machine,
-        machine_id,
-        agent,
-    };
-    add(db, &commit, change, version, &who, true, &HashSet::new())
 }

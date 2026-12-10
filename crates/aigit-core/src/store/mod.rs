@@ -39,9 +39,6 @@ pub struct Store {
     pub dir: PathBuf,
     pub(crate) db: Connection,
     refresh_errors: RefCell<Vec<Error>>,
-    /// What this process found main was put back from (`dropped.rs`), for
-    /// the command to tell whoever runs it.
-    dropped: RefCell<Vec<Value>>,
     /// The events up to this sequence number are to be made durable once
     /// the write under way has committed: its answer leaves the center
     /// (`hand_out`).
@@ -56,8 +53,8 @@ pub struct Store {
     /// Immutable center machine UUID (`meta.machine`), cached for this process.
     machine_id: OnceCell<String>,
     /// The `refs/aigit/main` commit this process has already reconciled (with
-    /// clean conflict refresh and no deferred dropped check). Cleared when main
-    /// moves or `clear_reconcile_cache()` is called.
+    /// clean conflict refresh). Cleared when main moves or
+    /// `clear_reconcile_cache()` is called.
     reconciled_main: RefCell<Option<String>>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
@@ -149,7 +146,6 @@ impl Store {
             dir,
             db,
             refresh_errors: RefCell::default(),
-            dropped: RefCell::default(),
             hand_out_pending: Cell::default(),
             hand_out_flush: Cell::default(),
             rules_checked: RefCell::default(),
@@ -456,12 +452,6 @@ impl Store {
         result
     }
 
-    /// Exclusively lock `name` in the data directory (blocking), failing fast
-    /// with `nested` if held by a live ancestor in `AIGIT_LOCKS`.
-    pub(crate) fn take_lock(&self, name: &str) -> Result<crate::locks::LockGuard> {
-        crate::locks::LockGuard::take(&self.dir.join(name))
-    }
-
     /// Try to exclusively lock `name` in the data directory without blocking.
     pub(crate) fn try_take_lock(&self, name: &str) -> Result<Option<crate::locks::LockGuard>> {
         crate::locks::LockGuard::try_take(&self.dir.join(name))
@@ -510,11 +500,5 @@ impl Store {
     /// Advisory failures after main was recorded, for the caller to report.
     pub fn take_refresh_errors(&self) -> Vec<Error> {
         self.refresh_errors.take()
-    }
-
-    /// The `landings_dropped` events this process recorded: main was found
-    /// put back with git from landings that others may bring back.
-    pub fn take_dropped(&self) -> Vec<Value> {
-        self.dropped.take()
     }
 }

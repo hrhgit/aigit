@@ -302,7 +302,7 @@ fn take_back(
         let base = landed.parents.first().cloned().unwrap_or_default();
         Version::bare(e, base, landed_who)
     });
-    let before = crate::dropped::before(store, &landed.parents)?;
+    let before = before(store, &landed.parents)?;
     // What the landing did, the other way round, onto main as it is now.
     let made = Made {
         merged: store.merge3(&landed.tree, &before, on.tree)?,
@@ -315,6 +315,15 @@ fn take_back(
         always: true,
     };
     try_land(store, e, &v, on.main, on.tree, made)
+}
+
+/// The tree a commit was made on: its first parent's, or (the first commit
+/// of main) nothing at all.
+fn before(store: &Store, parents: &[String]) -> Result<String> {
+    match parents.first() {
+        Some(parent) => store.git.tree_of(parent),
+        None => store.git.empty_tree(),
+    }
 }
 
 /// What a request comes to on main as it is now: the content and message

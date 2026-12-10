@@ -61,7 +61,8 @@ fn ahead_lab(name: &str) -> (Lab, String, String) {
     (lab, start, landing)
 }
 
-// 131. 主干没动过时，在 main 上提交不动这个提交；amend 也不被接回旧提交上面。
+// 131. 主干没动过时，在 main 上提交不动这个提交；amend 也不被钩子改动，
+//      下一条 aigit 命令把 amend 并进主干并提示一次。
 #[test]
 fn no_divergence_leaves_commit_untouched() {
     let lab = Lab::new("mh-level");
@@ -81,10 +82,12 @@ fn no_divergence_leaves_commit_untouched() {
     assert_eq!(code, 0, "{out} {err}");
     let amended = lab.branch_main();
     assert!(out.contains(&amended[..7]), "{out} vs {amended}");
-    lab.ok(&repo, &["status"]);
-    assert_eq!(lab.main(), amended);
-    let log = lab.git(&repo, &["log", "--format=%s", MAIN]);
-    assert_eq!(log.lines().collect::<Vec<_>>(), ["amended", "init"]);
+    let st = lab.run(&repo, &["status", "--no-plugins"], &[], None);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert!(st.err.contains("分支被退回或改写过"), "{}", st.err);
+    let merged = lab.main();
+    assert_eq!(parents(&lab, &merged), vec![head, amended]);
+    assert_eq!(lab.branch_main(), merged);
 }
 
 // 132. 主干已在父提交之后前进且合得上：接到主干后面，保留作者/提交者/时间/说明，
@@ -457,21 +460,10 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     assert_eq!(r4["main_hook"]["state"], "upgraded", "{r4}");
     assert_eq!(fs::read_to_string(&hook_path).unwrap(), current);
 
-    // Legacy chained hook (before `aigit.mainHookChained` existed) is left alone
-    // and backfills `aigit.mainHookChained`; once configured, config drives the decision.
+    // Configured `aigit.mainHookChained=post-commit` leaves a chained hook untouched.
     lab.git(
         &repo,
-        &["config", "--local", "--unset", "aigit.mainHookChained"],
-    );
-    let chained =
-        "#!/bin/sh\n# aigit-main-hook\norig=\"$hook_dir/\"post-commit.aigit-orig\nexit 0\n";
-    fs::write(&hook_path, chained).unwrap();
-    let r5 = lab.ok(&repo, &["init"]);
-    assert_eq!(r5["main_hook"]["state"], "existing", "{r5}");
-    assert_eq!(fs::read_to_string(&hook_path).unwrap(), chained);
-    assert_eq!(
-        lab.git(&repo, &["config", "--local", "aigit.mainHookChained"]),
-        "post-commit"
+        &["config", "--local", "aigit.mainHookChained", "post-commit"],
     );
     let chained_no_body = "#!/bin/sh\n# aigit-main-hook\n# custom chained wrapper\nexit 0\n";
     fs::write(&hook_path, chained_no_body).unwrap();

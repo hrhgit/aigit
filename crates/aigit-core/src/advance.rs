@@ -1,30 +1,22 @@
-//! `advance`: move main to commits made outside the queue.
+//! `advance`: move main forward to commits made outside the queue.
 //!
 //! Main moves in two ways: the queue lands a candidate, or commits made
-//! with git come in (the `main` branch, another center's main). The second
-//! way used to be done by whoever needed it, with `git update-ref` and a
-//! merge of its own (multi-machine sync did both). This is that way, once,
-//! for everyone, by the rules main follows anyway:
+//! with git come in (the `main` branch or an explicit `advance` request).
+//! The rules main follows:
 //!
-//! - The caller says which main it saw (`base`). Main that no longer has it
-//!   was put back since: the commits would bring back what was taken out,
-//!   so it is refused (`rewound`), and nothing moves.
+//! - The caller may say which main it saw (`base`). Main that no longer has
+//!   it is refused (`rewound`), and nothing moves.
 //! - Main moves forward along its first-parent line: to the commit itself
-//!   when main is its first-parent ancestor (following a center that lands,
-//!   `landings: true`: any ancestor, its main is taken as it is); else,
-//!   asked to (`merge`), to a
+//!   when main is its first-parent ancestor; else, when asked (`merge`), to a
 //!   merge commit whose first parent is main, made by the one merge rule
-//!   (`merges/`). So the landings on the first-parent line stay as they
-//!   are. A conflict is refused with the files (`conflict`).
-//! - Commits from outside are not landings: one that carries a landing's
-//!   trailers is refused (`landing_outside`), unless the caller follows a
-//!   center that lands (`landings: true`) or `aigit.landingsFrom` points to a
-//!   ref whose reachable commits are vouched for; even then only versions this
-//!   center has count (`landing.rs`).
+//!   (`merges/`). So the landings on the first-parent line stay as they are.
+//!   A conflict is refused with the files (`conflict`).
+//! - Commits from outside are not landings: any commit in `main..commit` that
+//!   carries a landing's trailers is refused (`landing_outside`).
 //! - Main moves only from the main it was read at; moved meanwhile, it is
 //!   all read again, a few times at most (`main_moved`).
 use crate::error::{Error, Result, err};
-use crate::git::{RefUpdate, trailers};
+use crate::git::trailers;
 use crate::message::trailers as key;
 use crate::names::{Who, local_who};
 use crate::store::{MAIN, Store, now};
@@ -33,39 +25,16 @@ use serde_json::{Value, json};
 /// How often it starts over when main moves under it.
 const TRIES: usize = 5;
 
-/// Optional git config naming a ref whose reachable landing commits are vouched
-/// for whenever `advance` is called without `landings: true`. Unset by default;
-/// a missing ref is treated as unset.
-pub const LANDINGS_FROM_KEY: &str = "aigit.landingsFrom";
-
-/// Resolve `aigit.landingsFrom` to a commit id when configured and present.
-/// Missing or unresolvable refs return `Ok(None)`.
-pub fn configured_landings_from(store: &Store) -> Result<Option<String>> {
-    let Some(spec) = store.git.config(LANDINGS_FROM_KEY)? else {
-        return Ok(None);
-    };
-    if spec.starts_with('-') || spec.contains(['\n', '\r', '\0']) {
-        return Ok(None);
-    }
-    store.git.rev(&spec)
-}
-
 /// What an `advance` request asks for.
 pub struct Ask<'a> {
     pub commit: &'a str,
     pub base: Option<&'a str>,
     pub merge: bool,
-    pub landings: bool,
-    pub rewind: bool,
     pub message: Option<&'a str>,
-    pub why: Option<&'a str>,
     pub who: Option<Who>,
 }
 
 pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
-    if ask.rewind && ask.merge {
-        return err("usage", "rewind 和 merge 不能同时写");
-    }
     let found = |spec: &str| -> Result<String> {
         if spec.is_empty() || spec.starts_with('-') || spec.contains(['\n', '\r', '\0']) {
             return err("not_found", format!("找不到提交 {spec}"));
@@ -76,18 +45,7 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
             .ok_or_else(|| Error::new("not_found", format!("找不到提交 {spec}")))
     };
     let commit = found(ask.commit)?;
-    if ask.rewind {
-        let Some(base) = ask.base else {
-            return err("usage", "rewind 为 true 时必须给出 base");
-        };
-        return advance_rewind(store, &commit, base, ask.why);
-    }
     let base = ask.base.map(found).transpose()?;
-    let landings_from = if !ask.landings {
-        configured_landings_from(store)?
-    } else {
-        None
-    };
     for _ in 0..TRIES {
         let main = store.reconcile_for_write()?;
         if let Some(base) = &base
@@ -103,19 +61,8 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
         if store.git.is_ancestor(&commit, &main)? {
             return answer(store, &main, &main, false);
         }
-        if !ask.landings {
-            outside_only(store, &main, &commit, landings_from.as_deref())?;
-        }
-        // Following a center that lands (`landings: true`), its main is taken
-        // as it is: its first-parent line is the one that counts. With
-        // `aigit.landingsFrom`, `commit` is still an outside commit (e.g. a local
-        // conflict-resolution merge), so main must stay on its own first-parent
-        // line (`is_first_parent_ancestor`).
-        let continues = if ask.landings {
-            store.git.is_ancestor(&main, &commit)?
-        } else {
-            store.git.is_first_parent_ancestor(&main, &commit)?
-        };
+        outside_only(store, &main, &commit)?;
+        let continues = store.git.is_first_parent_ancestor(&main, &commit)?;
         let new = if continues {
             commit.clone()
         } else if ask.merge {
@@ -147,26 +94,11 @@ fn answer(store: &Store, main: &str, from: &str, merged: bool) -> Result<Value> 
     Ok(json!({"main": main, "from": from, "advanced": main != from, "merged": merged}))
 }
 
-/// Refuse commits in `commit` and not in `main` (nor reachable from
-/// `aigit.landingsFrom`, when configured) that carry a landing's
-/// trailers: only the queue lands.
-fn outside_only(
-    store: &Store,
-    main: &str,
-    commit: &str,
-    landings_from: Option<&str>,
-) -> Result<()> {
-    let out = match landings_from {
-        Some(from) => {
-            store
-                .git
-                .run(&["log", "-z", "--format=%H%n%B", commit, "--not", main, from])?
-        }
-        None => {
-            let range = format!("{main}..{commit}");
-            store.git.run(&["log", "-z", "--format=%H%n%B", &range])?
-        }
-    };
+/// Refuse commits in `main..commit` that carry a landing's trailers:
+/// only the queue lands.
+fn outside_only(store: &Store, main: &str, commit: &str) -> Result<()> {
+    let range = format!("{main}..{commit}");
+    let out = store.git.run(&["log", "-z", "--format=%H%n%B", &range])?;
     let keys = [
         key::CHANGE,
         key::VERSION,
@@ -223,67 +155,4 @@ fn merged(store: &Store, ask: &Ask, main: &str, commit: &str) -> Result<String> 
 
 fn short(id: &str) -> &str {
     &id[..id.len().min(12)]
-}
-
-/// Move `refs/aigit/main` directly to `commit` (allowing non-fast-forward moves),
-/// guarded by `queue.lock` and `branch.lock` and checking `base == main` first.
-///
-/// Holding `queue.lock` prevents a running queue step from suffering a torn read
-/// between reading `main_tree` and querying `landings` in `effective_base` (a
-/// rewind wipes `landings`, which would reject a clean candidate with a phantom
-/// conflict). Reuses `reconcile`'s `record_main_with_why` path so `main_advanced`,
-/// `landings_dropped` (both carrying `why`), and conflict refresh match an
-/// external move of `refs/aigit/main`.
-fn advance_rewind(store: &Store, commit: &str, base: &str, why: Option<&str>) -> Result<Value> {
-    let why = why.map(str::trim).filter(|s| !s.is_empty());
-
-    // Global lock order: `queue.lock` -> `branch.lock` -> SQLite write;
-    // release both before `recorded()` (`refresh.lock`) and `prune_deferred_dropped` (`dropped.lock`).
-    let (main_now, from, dropped, owe_refresh) = {
-        let _queue_lock = store.take_lock("queue.lock")?;
-        let _branch_lock = store.take_lock("branch.lock")?;
-        let (main, pre_news) = store.record_main()?;
-        let base_matches = base == main
-            || (!base.is_empty()
-                && !base.starts_with('-')
-                && !base.contains(['\n', '\r', '\0'])
-                && store.git.rev(base)?.as_deref() == Some(main.as_str()));
-        if !base_matches {
-            let text = format!("主干已经不在 {}，在 {}", short(base), short(&main));
-            return Err(Error::new("stale", text).with(json!({"main": main, "base": base})));
-        }
-        if commit == main {
-            (main.clone(), main, vec![], pre_news)
-        } else {
-            match store.git.update_ref(MAIN, commit, Some(&main), None)? {
-                RefUpdate::Moved | RefUpdate::AlreadyThere => {
-                    let (now_main, post_news, dropped) = store.record_main_with_why(why)?;
-                    (now_main, main, dropped, pre_news || post_news)
-                }
-                RefUpdate::Raced { now } => {
-                    let cur = now.or_else(|| store.git.ref_commit(MAIN).ok().flatten());
-                    let shown = cur.as_deref().map(short).unwrap_or("?");
-                    let text = format!("主干已经不在 {}，在 {shown}", short(base));
-                    return Err(Error::new("stale", text).with(json!({"main": cur, "base": base})));
-                }
-                RefUpdate::LockBusy { detail } => {
-                    let text = format!("更新引用 {MAIN} 失败：{detail}");
-                    return Err(Error::new("git", text).with(json!({"detail": detail})));
-                }
-            }
-        }
-    };
-
-    if owe_refresh {
-        store.recorded(main_now.clone())?;
-    }
-    store.prune_deferred_dropped(&main_now)?;
-    store.durable_to(crate::events::last_event(store)?)?;
-    Ok(json!({
-        "main": main_now,
-        "from": from,
-        "advanced": main_now != from,
-        "merged": false,
-        "dropped": dropped,
-    }))
 }

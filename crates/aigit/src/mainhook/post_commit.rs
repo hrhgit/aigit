@@ -141,8 +141,8 @@ fn rebase_fork(
     if main == parent || main == head {
         return Ok(None);
     }
-    // Main has not moved since the last alignment: the user amended or reset
-    // the branch themselves, so leave it for mirror::align's rewrite path.
+    // Main has not moved since the last alignment: leave the commit as is
+    // for mirror::align.
     if seen == Some(main) {
         return Ok(None);
     }

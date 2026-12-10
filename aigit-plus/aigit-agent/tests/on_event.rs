@@ -311,7 +311,6 @@ fn install_subscribes_only_handled_events_and_skips_unmatched() {
         "reverted",
         "closed",
         "main_advanced",
-        "landings_dropped",
         "queue_alarm",
     ];
 

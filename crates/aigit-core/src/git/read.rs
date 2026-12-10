@@ -136,20 +136,6 @@ impl Git {
         Ok(found)
     }
 
-    /// Look up `(mode_bits, oid_hex)` for each path in `tree` using the in-process
-    /// git library. Returns `None` if the library is unavailable or any path hits
-    /// a directory or blocker, signaling the caller to fall back to `merge3`.
-    pub(crate) fn tree_entries_inside(
-        &self,
-        tree: &str,
-        paths: &[&str],
-    ) -> Option<Vec<Option<(u16, String)>>> {
-        if !shared(tree) {
-            return None;
-        }
-        self.inside(|lib| lib.tree_entries(tree, paths))
-    }
-
     /// Which of `dirs` are directories in `tree`: asked of the library, or
     /// else of one `git ls-tree`. `None`: not known (a name read with
     /// replacement characters, too many to ask at once, git failed), and the

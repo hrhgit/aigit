@@ -33,12 +33,9 @@ use std::sync::{Arc, Mutex};
 /// move. It refuses instead (`main.rs`).
 pub const NESTED: &str = "AIGIT_NESTED";
 
-/// Local git config key written by `mainhook::install` recording which
-/// installed main-checkout hooks chain a pre-existing user hook (`"none"`,
-/// `"post-commit"`, `"reference-transaction"`, or
-/// `"post-commit,reference-transaction"`). The kernel reads this config to
-/// decide whether `refs/aigit/*` writes can skip `reference-transaction`
-/// without scanning hook script bodies.
+/// Local git config key written by `mainhook::install` recording whether the
+/// installed main-checkout `post-commit` hook chains a pre-existing user hook
+/// (`"none"` or `"post-commit"`).
 pub const MAIN_HOOK_CHAINED: &str = "aigit.mainHookChained";
 
 /// Whether `value` (from `aigit.mainHookChained`) records `hook_name` as
@@ -457,15 +454,6 @@ impl Git {
             return err("no_head", "这个目录还没有任何提交");
         };
         Ok((head.to_string(), (name != "HEAD").then(|| name.to_string())))
-    }
-
-    /// Last reflog message (`%gs`) for `name`, or `None` when the ref has no reflog.
-    pub fn last_reflog_message(&self, name: &str) -> Result<Option<String>> {
-        let out = self.exec(&["log", "-g", "-1", "--format=%gs", name], &[], None)?;
-        if out.code != 0 || out.stdout.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(out.stdout.trim_end_matches(['\r', '\n']).to_string()))
     }
 
     /// The handle for the repository whose shared git directory `common`

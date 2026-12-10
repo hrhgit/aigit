@@ -4,7 +4,6 @@
 //! queue and atomically land candidates, and ask a hook before landing.
 pub mod advance;
 mod conflict;
-pub mod dropped;
 pub mod error;
 pub mod events;
 pub mod git;

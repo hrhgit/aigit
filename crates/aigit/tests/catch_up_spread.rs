@@ -214,7 +214,7 @@ fn held_workdir_skips_immediately_without_spinning_spread() {
 }
 
 #[test]
-fn external_non_ff_main_rewrite_does_not_auto_merge_idle_workdirs() {
+fn external_non_ff_main_rewrite_advances_spread_seen_and_keeps_branch_main() {
     let lab = Lab::new("cs-non-ff-rewrite");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
@@ -239,7 +239,6 @@ fn external_non_ff_main_rewrite_does_not_auto_merge_idle_workdirs() {
         })
         .ok();
     assert_eq!(seen.as_deref(), Some(m_div.as_str()));
-    assert_eq!(head(&lab, &w2), m1);
     assert_eq!(lab.branch_main(), m1);
 }
 
@@ -430,17 +429,6 @@ fn fast_forward_after_non_ff_rewrite_still_spreads() {
         head(&lab, &w3) == m_div2
     });
     lab.settle();
-    // Idle w2 (carrying dropped M1) must stay at M1 without a 2-parent merge commit.
-    assert_eq!(head(&lab, &w2), m1);
-    assert_eq!(
-        lab.git(&w2, &["rev-list", "--parents", "-n", "1", "HEAD"])
-            .split_whitespace()
-            .count(),
-        2,
-        "w2 must remain single-parent at M1"
-    );
-    let st = lab.quiet(&w2, &["status"]);
-    assert!(!st["carried"].as_array().unwrap().is_empty(), "{st}");
 }
 
 // Section 2 (M2): main advancing while `spread` is running is never lost.
@@ -499,39 +487,6 @@ fn main_advancing_during_spread_is_not_lost() {
         head(&lab, &w2),
         lab.main(),
         "runner must catch up w2 to M2 after main moved during spread"
-    );
-}
-
-// Section 2 (M3): plain git amend on main and empty queue run do not auto-merge idle workdir.
-#[test]
-fn rewrite_and_queue_run_do_not_create_two_parent_merge_in_idle_workdir() {
-    let lab = Lab::new("cs-m3-no-two-parent");
-    let repo = lab.repo();
-    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
-    let m0 = lab.main();
-
-    lab.set_line(&w1, "f.txt", 2, "m1");
-    lab.ok(&w1, &["land"]);
-    lab.settle();
-    let m1 = lab.main();
-    assert_eq!(head(&lab, &w2), m1);
-
-    // Rewrite main non-ff and run empty queue run explicitly.
-    let t0 = lab.git(&repo, &["rev-parse", &format!("{m0}^{{tree}}")]);
-    let m_div = lab.git(&repo, &["commit-tree", &t0, "-p", &m0, "-m", "m-div"]);
-    lab.git(&repo, &["update-ref", MAIN, &m_div, &m1]);
-    lab.quiet(&repo, &["queue", "run"]);
-
-    assert_eq!(
-        head(&lab, &w2),
-        m1,
-        "idle w2 must not auto-merge dropped M1"
-    );
-    assert_eq!(
-        lab.git(&w2, &["rev-list", "--parents", "-n", "1", "HEAD"])
-            .split_whitespace()
-            .count(),
-        2
     );
 }
 

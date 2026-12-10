@@ -168,11 +168,7 @@ pub(crate) enum Cmd {
     },
     /// git post-commit 钩子内部入口
     #[command(hide = true)]
-    MainHook {
-        /// git reference-transaction 钩子：分支移动之后
-        #[arg(long)]
-        moved: bool,
-    },
+    MainHook,
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }

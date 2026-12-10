@@ -2,7 +2,6 @@
 //! kernel's request interface and the work-directory side.
 mod center;
 mod cli;
-mod compat;
 mod mainhook;
 mod mirror;
 mod notes;
@@ -136,7 +135,7 @@ fn main() {
                 cmd: PluginCmd::Run
             }
         ),
-        is_hook: matches!(cli.cmd, Cmd::MainHook { .. }),
+        is_hook: matches!(cli.cmd, Cmd::MainHook),
     };
     let mut session: Option<CenterSession> = None;
     let result = run(cli, &mut session);
@@ -157,8 +156,8 @@ fn say(text: &str) {
 }
 
 fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
-    if let Cmd::MainHook { moved } = cli.cmd {
-        return out(mainhook::dispatch(cli.dir.as_deref(), moved), "");
+    if matches!(cli.cmd, Cmd::MainHook) {
+        return out(mainhook::dispatch(cli.dir.as_deref()), "");
     }
     // Run by a hook of a git that a command of ours started: that command
     // holds its locks (a work directory, the queue) until git is done, and
@@ -440,10 +439,10 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
-            let store = request_cmd::prepare_for(session, &req)?;
+            let store = session.prepare()?;
             out(request_cmd::answer(store, &req)?, "")
         }
-        Cmd::MainHook { .. } => unreachable!("handled before nested check"),
+        Cmd::MainHook => unreachable!("handled before nested check"),
         Cmd::External(mut args) => {
             // `aigit --json <name> …` is `aigit <name> --json …`: the plugin
             // is told, not this command (it says nothing of its own).

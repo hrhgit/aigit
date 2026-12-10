@@ -1,14 +1,14 @@
 //! Taking git commits from `refs/heads/<main>` into `refs/aigit/main`
-//! via the single kernel primitive `aigit_core::advance` (W25), plus
-//! power-cut reflog recovery and human rewrite (`reset`/`amend`) intake.
+//! via the single kernel primitive `aigit_core::advance` (W25).
+//! Main only moves forward: a reset or rewrite on `refs/heads/<main>` never
+//! moves `refs/aigit/main` back, and prints a one-time notice to stderr.
 use super::branch::branch_lock;
 use super::state::{
-    Note, branch_at, branch_ref, forget_note, note_for, remember, seen_key, set_note,
+    Note, branch_at, forget_note, note_for, note_matches_branch, remember, seen_key, set_note,
 };
 use crate::mainhook::journal;
 use aigit_core::advance as core_advance;
 use aigit_core::error::Result;
-use aigit_core::events::last_event;
 use aigit_core::store::{MAIN, Store, test_pause};
 
 /// Outcome of intake: `Some((main, branch))` when `aigit.main` is behind `refs/aigit/main`.
@@ -18,7 +18,6 @@ pub(super) struct Looked {
 
 enum IntakeStep {
     Done(Looked),
-    Rewrote,
     Advance {
         main: String,
         branch: String,
@@ -26,87 +25,78 @@ enum IntakeStep {
     },
 }
 
+/// Returns `Some(old)` when `seen` exists and `branch` is no longer a descendant
+/// of `old` (the branch was reset or rewritten since last alignment).
+fn moved_back(store: &Store, seen: Option<&str>, branch: &str) -> Option<String> {
+    let old = seen?;
+    if old == branch {
+        return None;
+    }
+    (!store.git.is_ancestor(old, branch).unwrap_or(false)).then(|| old.to_string())
+}
+
+fn warn_branch_rewritten(store: &Store, old: &str, new: &str) {
+    let old_s = &old[..old.len().min(12)];
+    let new_s = &new[..new.len().min(12)];
+    eprintln!(
+        "aigit: {} 分支被退回或改写过（{old_s} → {new_s}）。主干只往前加，不跟着退；要撤回落地用 aigit revert <落地提交>，要回到某个提交用 aigit revert --to <提交>。",
+        store.main_branch
+    );
+}
+
 /// Inspect `refs/aigit/main` vs `refs/heads/<main>` inside `branch.lock`.
 /// Forward/merge intake is returned as `IntakeStep::Advance` so `aigit_core::advance`
 /// and `reconcile` run OUTSIDE `branch.lock` (W25).
 fn inspect_intake_locked(store: &Store) -> Result<IntakeStep> {
     let git = &store.git;
-    for _ in 0..4 {
-        let seen = store.meta(&seen_key(store))?;
-        test_pause("look");
-        let Some(main) = git.ref_commit(MAIN)? else {
-            return Ok(IntakeStep::Done(Looked { behind: None }));
-        };
-        let Some(branch) = branch_at(store)? else {
-            return Ok(IntakeStep::Done(Looked { behind: None }));
-        };
-        if main == branch {
-            remember(store, seen.as_deref(), &branch)?;
-            forget_note(store)?;
-            return Ok(IntakeStep::Done(Looked { behind: None }));
-        }
-        if seen.as_deref() == Some(branch.as_str()) {
-            return Ok(IntakeStep::Done(Looked {
-                behind: Some((main, branch)),
-            }));
-        }
-        if seen.as_deref() == Some(main.as_str()) && !git.is_ancestor(&main, &branch)? {
-            // Check reflog before treating as human reset: if the last branch reflog entry
-            // was written by aigit (`-m "aigit: …"`), the branch ref write was lost on a
-            // power cut -> re-advance instead of rewinding `refs/aigit/main`.
-            if git.is_ancestor(&branch, &main)? {
-                let last_msg = git.last_reflog_message(&branch_ref(store))?;
-                if last_msg
-                    .as_deref()
-                    .is_some_and(|m| m.starts_with("aigit: "))
-                {
-                    remember(store, seen.as_deref(), &branch)?;
-                    return Ok(IntakeStep::Done(Looked {
-                        behind: Some((main, branch)),
-                    }));
-                }
-            }
-            if git
-                .update_ref(MAIN, &branch, Some(&main), None)?
-                .require_moved(MAIN)?
-            {
-                remember(store, seen.as_deref(), &branch)?;
-                forget_note(store)?;
-                return Ok(IntakeStep::Rewrote);
-            }
-            continue;
-        }
-        if git.is_ancestor(&branch, &main)? {
-            remember(store, seen.as_deref(), &branch)?;
-            return Ok(IntakeStep::Done(Looked {
-                behind: Some((main, branch)),
-            }));
-        }
-        if let Some(note) = note_for(store, &main, &branch) {
-            let stale_vouch = note["reason"] == "landing_outside"
-                && note
-                    .get("landings_from")
-                    .and_then(serde_json::Value::as_str)
-                    != core_advance::configured_landings_from(store)?.as_deref();
-            if !stale_vouch {
-                return Ok(IntakeStep::Done(Looked { behind: None }));
-            }
-        }
-        return Ok(IntakeStep::Advance { main, branch, seen });
+    let seen = store.meta(&seen_key(store))?;
+    test_pause("look");
+    let Some(main) = git.ref_commit(MAIN)? else {
+        return Ok(IntakeStep::Done(Looked { behind: None }));
+    };
+    let Some(branch) = branch_at(store)? else {
+        return Ok(IntakeStep::Done(Looked { behind: None }));
+    };
+    if main == branch {
+        remember(store, seen.as_deref(), &branch)?;
+        forget_note(store)?;
+        return Ok(IntakeStep::Done(Looked { behind: None }));
     }
-    Ok(IntakeStep::Done(Looked { behind: None }))
+    if seen.as_deref() == Some(branch.as_str()) {
+        return Ok(IntakeStep::Done(Looked {
+            behind: Some((main, branch)),
+        }));
+    }
+    if git.is_ancestor(&branch, &main)? {
+        let back = moved_back(store, seen.as_deref(), &branch);
+        if remember(store, seen.as_deref(), &branch)?
+            && let Some(old) = back
+        {
+            warn_branch_rewritten(store, &old, &branch);
+        }
+        return Ok(IntakeStep::Done(Looked {
+            behind: Some((main, branch)),
+        }));
+    }
+    if note_for(store, &main, &branch).is_some() {
+        return Ok(IntakeStep::Done(Looked { behind: None }));
+    }
+    Ok(IntakeStep::Advance { main, branch, seen })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn note_advance_failure(
     store: &Store,
     main: &str,
     branch: &str,
+    seen: Option<&str>,
     kind: &str,
     reason: Option<&str>,
     paths: &[String],
     why: &str,
 ) -> Result<Looked> {
     if let Some(_turn) = branch_lock(store, false)? {
+        let already_told = note_matches_branch(store, branch);
         set_note(
             store,
             (main, branch),
@@ -120,6 +110,9 @@ fn note_advance_failure(
                 failed: true,
             },
         )?;
+        if !already_told && let Some(old) = moved_back(store, seen, branch) {
+            warn_branch_rewritten(store, &old, branch);
+        }
     }
     Ok(Looked { behind: None })
 }
@@ -131,17 +124,22 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
         commit: branch,
         base: None,
         merge: true,
-        landings: false,
-        rewind: false,
         message: Some(&msg),
-        why: None,
         who: None,
     };
     match core_advance::advance(store, &ask) {
         Ok(ans) => {
             let new_main = ans["main"].as_str().unwrap_or(main).to_string();
             if let Some(_turn) = branch_lock(store, false)? {
-                let _ = remember(store, seen, branch);
+                let already_told = note_matches_branch(store, branch);
+                let back = (!already_told)
+                    .then(|| moved_back(store, seen, branch))
+                    .flatten();
+                if remember(store, seen, branch).unwrap_or(false)
+                    && let Some(old) = back
+                {
+                    warn_branch_rewritten(store, &old, branch);
+                }
                 let _ = forget_note(store);
             }
             let behind = (new_main != branch).then(|| (new_main, branch.to_string()));
@@ -149,15 +147,16 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
         }
         Err(e) if e.code == "conflict" => {
             let paths = crate::workdir::strings(&e.data["paths"]);
-            note_advance_failure(store, main, branch, "conflict", None, &paths, "")
+            note_advance_failure(store, main, branch, seen, "conflict", None, &paths, "")
         }
         Err(e) if e.code == "unrelated" => {
-            note_advance_failure(store, main, branch, "unrelated", None, &[], "")
+            note_advance_failure(store, main, branch, seen, "unrelated", None, &[], "")
         }
         Err(e) if e.code == "landing_outside" => note_advance_failure(
             store,
             main,
             branch,
+            seen,
             "apart",
             Some("landing_outside"),
             &[],
@@ -178,11 +177,6 @@ pub(super) fn take_in(store: &Store, wait: bool) -> Result<Option<Looked>> {
     };
     let looked = match step {
         IntakeStep::Done(looked) => looked,
-        IntakeStep::Rewrote => {
-            store.reconcile_for_write()?;
-            store.durable_to(last_event(store)?)?;
-            Looked { behind: None }
-        }
         IntakeStep::Advance { main, branch, seen } => {
             run_core_advance(store, &main, &branch, seen.as_deref())?
         }
@@ -192,8 +186,8 @@ pub(super) fn take_in(store: &Store, wait: bool) -> Result<Option<Looked>> {
 
 /// When a user-initiated command (`sync`/`abandon`) runs directly on the
 /// `aigit.main` checkout, ensure any external move on `refs/heads/<main>`
-/// (such as `git reset --hard`) was ingested even if `branch.lock` was busy
-/// during `center()`'s non-blocking `align` (W01 #6).
+/// was ingested even if `branch.lock` was busy during `center()`'s
+/// non-blocking `align` (W01 #6).
 ///
 /// Global lock order preserved: caller holds `aigit-work.lock`; we acquire
 /// `branch.lock(B)` only when `branch != main && seen != branch`.

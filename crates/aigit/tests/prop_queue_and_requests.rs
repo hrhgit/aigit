@@ -240,14 +240,13 @@ proptest! {
         prop_assert_eq!(lab.entries().len(), 1);
     }
 
-    // B10：撤回和退回（merge.md“撤回一次落地”“退回到某个提交”、main-branch.md“带着这些内容的目录”）：
-    // revert --to 后主干的树和那个提交一样；内容已被人改回时照样撤、改动重新打开；用 git 退回
-    // 主干后，并过那些落地的目录在 status 的 carried 里说出来（来源：2a42643 M2/M3a/M4/M5、aee587d）。
+    // B10：撤回和退回（merge.md“撤回一次落地”“退回到某个提交”）：
+    // revert --to 后主干的树和那个提交一样；内容已被人改回时照样撤、改动重新打开。
     #[test]
-    fn b10_revert_and_revert_to_restore_exact_tree_and_track_dropped(
+    fn b10_revert_and_revert_to_restore_exact_tree(
         n_landings in 2usize..=3,
         pick_idx in 0usize..3,
-        mode in 0u8..3,
+        mode in 0u8..2,
     ) {
         let lab = Lab::new("prop-b10");
         lab.no_follow();
@@ -282,7 +281,7 @@ proptest! {
                     prop_assert_eq!(&show["change"]["state"], "open", "{}", show);
                 }
             }
-            1 => {
+            _ => {
                 let landing_commit = &mains[target_i + 1];
                 let ch = &changes[target_i];
                 let w_manual = lab.connect("wmanual");
@@ -296,31 +295,6 @@ proptest! {
                 prop_assert_eq!(lab.on_main("f.txt"), before, "content already gone stays the same");
                 let show = lab.ok(&repo, &["show", ch]);
                 prop_assert_eq!(&show["change"]["state"], "open", "{}", show);
-            }
-            _ => {
-                let w_carry = lab.connect("wcarry");
-                lab.ok(&w_carry, &["sync"]);
-
-                let back_to = &mains[target_i];
-                lab.git(&repo, &["update-ref", MAIN, back_to]);
-                lab.git(&repo, &["reset", "--hard", "-q", back_to]);
-
-                let st = lab.ok(&w_carry, &["status"]);
-                let carried = st["carried"].as_array().cloned().unwrap_or_default();
-                let dropped: Vec<&String> = changes[target_i..].iter().collect();
-                prop_assert_eq!(
-                    carried.len(),
-                    dropped.len(),
-                    "workdir holding dropped landings must report each in carried: {}",
-                    st
-                );
-                for c in &carried {
-                    prop_assert!(
-                        dropped.iter().any(|ch| c["change"] == ch.as_str()),
-                        "carried names a dropped landing's change: {}",
-                        st
-                    );
-                }
             }
         }
     }

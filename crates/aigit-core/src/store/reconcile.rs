@@ -1,7 +1,6 @@
 //! Reconciling SQLite state with `refs/aigit/main`: the single recovery path.
 use super::db::{
-    column, event, failpoint, mark_stale, max_event_seq, meta_get, meta_set, now, one, row, rows,
-    test_pause,
+    column, event, failpoint, mark_stale, meta_get, meta_set, now, row, rows, test_pause,
 };
 use super::{MAIN, Store};
 use crate::error::{Error, Result, err};
@@ -9,7 +8,7 @@ use crate::git::{Git, Logged, trailers};
 use crate::message::trailers as key;
 use crate::queue;
 use rusqlite::{Connection, params};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::collections::HashSet;
 
 /// Main as it is, next to what was recorded of it.
@@ -18,18 +17,10 @@ struct Seen {
     main: String,
     /// The main that was recorded last.
     last: Option<String>,
-    /// Main does not continue from `last`: it was reset or rewritten.
+    /// Main does not continue from `last`: the ref was moved directly outside aigit.
     rewritten: bool,
     /// The commits to read: the new ones, or after a rewrite all of them.
     commits: Vec<Logged>,
-    /// After a rewrite: the landings main no longer has, and the open
-    /// changes that have taken them in.
-    lost: Vec<crate::dropped::Lost>,
-    carriers: Vec<Value>,
-    /// Previously dropped landings now resolved (back in main or GC'd).
-    resolved_dropped: Vec<String>,
-    /// Whether `dropped::resolved` was evaluated during `look`.
-    checked_resolved: bool,
 }
 
 /// The entries whose candidate `commit` is have landed, whatever their state
@@ -58,23 +49,15 @@ fn settle_rollback(db: &Connection, commit: &str, target: &str, upto: &str) -> R
     Ok(made.last().or_else(|| shifted.last()).copied())
 }
 
-/// Record `commit` as reverting `landing` in `reverted`, optionally dropping a
-/// pending `claims` row, and settle matching candidate/revert queue entries.
-/// Returns `Ok(None)` if `landing` was already recorded in `reverted`.
-fn record_reverted(
-    db: &Connection,
-    commit: &str,
-    landing: &str,
-    drop_claim: bool,
-) -> Result<Option<Option<i64>>> {
+/// Record `commit` as reverting `landing` in `reverted` and settle matching
+/// candidate/revert queue entries. Returns `Ok(None)` if `landing` was already
+/// recorded in `reverted`.
+fn record_reverted(db: &Connection, commit: &str, landing: &str) -> Result<Option<Option<i64>>> {
     let made = landed_candidate(db, commit)?;
     let added = db.execute(
         "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
         params![landing, commit, now()],
     )?;
-    if drop_claim {
-        db.execute("DELETE FROM claims WHERE main_commit=?1", [landing])?;
-    }
     if added == 0 {
         return Ok(None);
     }
@@ -103,12 +86,9 @@ fn taken_back(
 ) -> Result<bool> {
     let sql = "SELECT change_id, version FROM landings WHERE main_commit=?1";
     let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
-        if one::<i64>(db, "SELECT 1 FROM claims WHERE main_commit=?1", [landing])?.is_none() {
-            return Ok(false);
-        }
-        return Ok(record_reverted(db, commit, landing, true)?.is_some());
+        return Ok(false);
     };
-    let Some(entry) = record_reverted(db, commit, landing, false)? else {
+    let Some(entry) = record_reverted(db, commit, landing)? else {
         return Ok(false);
     };
     if undone.contains(landing) {
@@ -245,41 +225,9 @@ impl Store {
         Ok(main)
     }
 
-    /// Reconcile main for a write path, also completing any deferred `dropped`
-    /// pruning outside SQLite's write lock. Read-only paths call `reconcile()`
-    /// so they never trigger deferred writes.
+    /// Reconcile main for a write path (alias of `reconcile`).
     pub fn reconcile_for_write(&self) -> Result<String> {
-        let main = self.reconcile()?;
-        self.prune_deferred_dropped(&main)?;
-        Ok(main)
-    }
-
-    /// Finish `dropped::resolved` pruning deferred by the contended write-lock
-    /// fallback in `record_main` (#18), running git merges outside any write lock.
-    pub(crate) fn prune_deferred_dropped(&self, main: &str) -> Result<()> {
-        if self.meta("dropped_check")?.is_none() {
-            return Ok(());
-        }
-        // One at a time, and the next one waits for it: whoever had the lock
-        // may have done it already. Going on without waiting would let this
-        // command read `dropped` before it is pruned.
-        let _lock = self.take_lock("dropped.lock")?;
-        let Some(pending) = self.meta("dropped_check")? else {
-            return Ok(());
-        };
-        let done = crate::dropped::resolved(self, main)?;
-        self.write(|db| {
-            if meta_get(db, "last_main")?.as_deref() != Some(main)
-                || meta_get(db, "dropped_check")?.as_deref() != Some(pending.as_str())
-            {
-                return Ok(());
-            }
-            for landing in &done {
-                db.execute("DELETE FROM dropped WHERE landing=?1", [landing])?;
-            }
-            db.execute("DELETE FROM meta WHERE key='dropped_check'", [])?;
-            Ok(())
-        })
+        self.reconcile()
     }
 
     /// `reconcile` without working out the conflicts: main is recorded, and
@@ -289,16 +237,6 @@ impl Store {
     /// once the batch is done (`queue::run`). Returns main, and whether it
     /// was newer than what was recorded.
     pub(crate) fn record_main(&self) -> Result<(String, bool)> {
-        let (main, news, _) = self.record_main_with_why(None)?;
-        Ok((main, news))
-    }
-
-    /// Same as `record_main`, optionally attaching `why` to the `main_advanced`
-    /// and `landings_dropped` events and returning any dropped landings recorded.
-    pub(crate) fn record_main_with_why(
-        &self,
-        why: Option<&str>,
-    ) -> Result<(String, bool, Vec<Value>)> {
         // Main is read before the database is taken, so that nobody waits
         // for git. If someone else records a newer main in between, look
         // again. If that keeps happening, read with the database held:
@@ -309,37 +247,32 @@ impl Store {
             4
         };
         for _ in 0..tries {
-            let seen = self.look(true)?;
+            let seen = self.look()?;
             if seen.last.as_deref() == Some(seen.main.as_str()) {
-                return Ok((seen.main, false, vec![]));
+                return Ok((seen.main, false));
             }
-            if let Some(dropped) = self.write(|db| self.record(db, &seen, why))? {
+            if self.write(|db| self.record(db, &seen))? {
                 self.reconciled_main.borrow_mut().take();
                 failpoint("after_main");
-                return Ok((seen.main, true, dropped));
+                return Ok((seen.main, true));
             }
         }
-        let (main, news, dropped) = self.write(|db| {
-            // Skip external `dropped::resolved` merges while holding the global
-            // SQLite write lock; `dropped::carried` still checks `main_tree` and
-            // the next non-contended `reconcile` prunes resolved rows.
-            let seen = self.look(false)?;
+        let (main, news) = self.write(|db| {
+            let seen = self.look()?;
             let news = seen.last.as_deref() != Some(seen.main.as_str());
-            let dropped = if news {
-                self.record(db, &seen, why)?.unwrap_or_default()
-            } else {
-                vec![]
-            };
-            Ok((seen.main, news, dropped))
+            if news {
+                self.record(db, &seen)?;
+            }
+            Ok((seen.main, news))
         })?;
         if news {
             self.reconciled_main.borrow_mut().take();
             failpoint("after_main");
         }
-        Ok((main, news, dropped))
+        Ok((main, news))
     }
 
-    fn look(&self, check_resolved: bool) -> Result<Seen> {
+    fn look(&self) -> Result<Seen> {
         // What was recorded is read first and main last. The other way
         // round, a main recorded by someone else in between would be newer
         // than the main read: main would seem to have been put back, and what
@@ -368,26 +301,15 @@ impl Store {
         seen.commits = commits;
         if !continues {
             seen.rewritten = true;
-            seen.lost = crate::dropped::find(self, &seen.commits, &seen.main)?;
-            seen.carriers = crate::dropped::carriers(self, &seen.lost, &seen.main)?;
-        }
-        if check_resolved {
-            seen.resolved_dropped = crate::dropped::resolved(self, &seen.main)?;
-            seen.checked_resolved = true;
         }
         Ok(seen)
     }
 
-    /// Inside a write transaction: record what `look` saw. `None`: someone
+    /// Inside a write transaction: record what `look` saw. `false`: someone
     /// else has recorded something since, and nothing is written.
-    fn record(
-        &self,
-        db: &Connection,
-        seen: &Seen,
-        why: Option<&str>,
-    ) -> Result<Option<Vec<Value>>> {
+    fn record(&self, db: &Connection, seen: &Seen) -> Result<bool> {
         if meta_get(db, "last_main")? != seen.last {
-            return Ok(None);
+            return Ok(false);
         }
         let mut known: HashSet<(String, String)> = HashSet::new();
         let mut undone = HashSet::new();
@@ -400,7 +322,6 @@ impl Store {
                 .collect();
             db.execute("DELETE FROM landings", [])?;
             db.execute("DELETE FROM reverted", [])?;
-            db.execute("DELETE FROM claims", [])?;
         }
         // Landings taken back by a commit read here. One of them read again
         // (main read anew after a rewrite) is not what was asked for since by
@@ -419,61 +340,17 @@ impl Store {
         if seen.last.is_some() {
             // Not counted when main was read anew.
             let external = (!seen.rewritten).then_some(external);
-            let mut data = json!({
+            let data = json!({
                 "from": seen.last,
                 "to": seen.main,
                 "external": external,
                 "rewritten": seen.rewritten,
             });
-            if let Some(why) = why {
-                data["why"] = json!(why);
-            }
             event(db, "main_advanced", None, data)?;
         }
-        let dropped = self.cleanup_after_record(db, seen, why)?;
         meta_set(db, "last_main", &seen.main)?;
         mark_stale(db, "")?;
-        Ok(Some(dropped))
-    }
-
-    fn cleanup_after_record(
-        &self,
-        db: &Connection,
-        seen: &Seen,
-        why: Option<&str>,
-    ) -> Result<Vec<Value>> {
-        for landing in &seen.resolved_dropped {
-            db.execute("DELETE FROM dropped WHERE landing=?1", [landing])?;
-        }
-        db.execute(
-            "DELETE FROM dropped WHERE created < ?1",
-            [now() - 30 * 86400],
-        )?;
-        if seen.checked_resolved {
-            if meta_get(db, "dropped_check")?.is_some() {
-                db.execute("DELETE FROM meta WHERE key='dropped_check'", [])?;
-            }
-        } else if one::<i64>(db, "SELECT 1 FROM dropped LIMIT 1", [])?.is_some() {
-            // Main and the event that recorded it: main back at a commit it
-            // was at before is still another check (#18).
-            let seq = max_event_seq(db)?;
-            meta_set(db, "dropped_check", &format!("{} {seq}", seen.main))?;
-        }
-        let mut dropped = vec![];
-        if let Some(said) = crate::dropped::record(
-            db,
-            &seen.lost,
-            &seen.carriers,
-            seen.last.as_deref(),
-            &seen.main,
-            why,
-        )? {
-            if let Some(items) = said["landings"].as_array() {
-                dropped = items.clone();
-            }
-            self.dropped.borrow_mut().push(said);
-        }
-        Ok(dropped)
+        Ok(true)
     }
 
     /// Record an advisory conflict-refresh failure so the caller can report it

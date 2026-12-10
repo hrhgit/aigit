@@ -135,10 +135,11 @@ fn finalize_switch_window_rolls_back_index_and_leaves_main_unmoved() {
     assert_eq!(lab.git(&repo, &["diff", "--cached", "--name-only"]), "");
 }
 
-// W01 #4: reflog-based power-cut detection vs genuine human reset vs disabled reflog.
+// Forward-only main: both power-cut branch ref loss (with or without reflog)
+// and human `git reset --hard` keep `refs/aigit/main` forward and bring `refs/heads/main` back.
 #[test]
-fn reflog_distinguishes_power_cut_ref_loss_from_human_reset() {
-    // (a) Last branch reflog entry starts with `"aigit: "` -> re-advance, never rewind main.
+fn power_cut_ref_loss_and_human_reset_both_bring_branch_back_to_main() {
+    // (a) Power-cut branch ref loss -> main stays at m1, branch is brought back to m1.
     let lab = Lab::new("ba-reflog-powercut");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -163,20 +164,18 @@ fn reflog_distinguishes_power_cut_ref_loss_from_human_reset() {
     );
     lab.git(&repo, &["read-tree", "--reset", "-u", &m0]);
     lab.ok(&w1, &["status"]);
-    assert_eq!(
-        lab.main(),
-        m1,
-        "must not rewind refs/aigit/main on aigit reflog"
-    );
+    assert_eq!(lab.main(), m1, "refs/aigit/main stays at m1");
     assert_eq!(lab.branch_main(), m1, "must re-advance main branch");
 
-    // (b) Human `git reset --hard m0` -> reflog is `"reset: ..."`, rewinds main to m0.
+    // (b) Human `git reset --hard m0` -> main stays at m1, branch is brought back to m1.
     lab.git(&repo, &["reset", "-q", "--hard", &m0]);
-    lab.ok(&w1, &["status"]);
-    assert_eq!(lab.main(), m0);
-    assert_eq!(lab.branch_main(), m0);
+    let st = lab.run(&w1, &["status"], &[], None);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert!(st.err.contains("分支被退回或改写过"), "{}", st.err);
+    assert_eq!(lab.main(), m1);
+    assert_eq!(lab.branch_main(), m1);
 
-    // (c) `core.logAllRefUpdates = false` (no reflog) -> falls back to treating as human reset.
+    // (c) `core.logAllRefUpdates = false` (no reflog) -> also keeps main at head1 and brings branch back.
     let lab2 = Lab::new("ba-no-reflog");
     let repo2 = lab2.repo();
     let w2 = lab2.connect("w2");
@@ -195,9 +194,10 @@ fn reflog_distinguishes_power_cut_ref_loss_from_human_reset() {
     lab2.ok(&w2, &["status"]);
     assert_eq!(
         lab2.main(),
-        base,
-        "without reflog, falls back to human reset"
+        head1,
+        "without reflog, main still stays forward"
     );
+    assert_eq!(lab2.branch_main(), head1);
     assert_ne!(head1, base);
 }
 
@@ -256,10 +256,10 @@ fn leftover_following_on_switched_branch_aborts_without_fast_forwarding() {
     );
 }
 
-// W01 #6 Part A: `branch.lock` held transiently at `center()` after `git reset --hard m0`
-// must NOT cause `sync` in the main checkout to overwrite the user's reset back to m1.
+// W01 #6 Part A: `branch.lock` held transiently at `center()` after `git reset --hard m0`:
+// under forward-only main, `sync` brings `refs/heads/main` back to `m1` while keeping untracked files.
 #[test]
-fn sync_on_main_respects_git_reset_even_when_branch_lock_was_busy_at_startup() {
+fn sync_on_main_after_git_reset_brings_branch_back_preserving_untracked() {
     let lab = Lab::new("ba-reset-busy-lock");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -289,17 +289,18 @@ fn sync_on_main_respects_git_reset_even_when_branch_lock_was_busy_at_startup() {
         handle.join().unwrap()
     });
     assert_eq!(sync_r.code, 0, "{} {}", sync_r.out, sync_r.err);
-    assert_eq!(lab.branch_main(), m0, "sync must not overwrite human reset");
-    assert_eq!(lab.main(), m0, "refs/aigit/main must honor human reset");
-    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
+    assert!(sync_r.err.contains("分支被退回或改写过"), "{}", sync_r.err);
+    assert_eq!(lab.main(), m1, "refs/aigit/main stays forward");
+    assert_eq!(lab.branch_main(), m1, "sync brings main branch back to m1");
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
     assert_eq!(lab.read(&repo, "local.txt"), "keep\n");
 }
 
-// W01 #6 Part B: external rewind of `refs/aigit/main` during auto-follow finalize
+// W01 #6 Part B: external rewrite of `refs/aigit/main` during auto-follow finalize
 // returns cleanly in one attempt (no 4×20ms busy loop, no leftover `merging`).
 #[test]
-fn external_main_rewind_during_auto_finalize_clears_merging_without_spin() {
-    let lab = Lab::new("ba-rewind-finalize");
+fn external_main_rewrite_during_auto_finalize_clears_merging_without_spin() {
+    let lab = Lab::new("ba-rewrite-finalize");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     let m0 = lab.main();
@@ -319,7 +320,7 @@ fn external_main_rewind_during_auto_finalize_clears_merging_without_spin() {
     lab.settle();
     lab.quiet(&repo, &["hold", "--key", "h", "--release"]);
 
-    let gate = lab.root.join("gate-rewind-fin");
+    let gate = lab.root.join("gate-rewrite-fin");
     fs::create_dir_all(&gate).unwrap();
     let pause = format!("catch_up_before_finalize={}", gate.display());
     std::thread::scope(|s| {

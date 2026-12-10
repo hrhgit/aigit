@@ -27,19 +27,12 @@ CREATE TABLE IF NOT EXISTS landings(
   main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
   created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
 CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
-CREATE TABLE IF NOT EXISTS claims(
-  main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
-  name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
-CREATE INDEX IF NOT EXISTS claims_version ON claims(version);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL, who TEXT);
 CREATE INDEX IF NOT EXISTS reverts_landing ON reverts(landing);
 CREATE TABLE IF NOT EXISTS rollbacks(entry INTEGER PRIMARY KEY, target TEXT NOT NULL, upto TEXT NOT NULL, who TEXT);
 CREATE INDEX IF NOT EXISTS rollbacks_target_upto ON rollbacks(target, upto);
-CREATE TABLE IF NOT EXISTS dropped(
-  landing TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
-  paths TEXT NOT NULL, main TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);

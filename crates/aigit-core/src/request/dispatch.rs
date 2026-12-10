@@ -46,7 +46,6 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
                 "machine": store.machine_id()?,
                 "merge_rules": store.policy()?.fingerprint,
                 "last_event": last_event,
-                "lands": queue::lands_here(store)?,
             }))
         }
         "status" => {
@@ -232,25 +231,29 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
         }
         "retry" => Ok(PreparedWrite::Retry { id: a.entry()? }),
         "advance" => {
+            const ALLOWED: &[&str] = &[
+                "op",
+                "protocol",
+                "request_id",
+                "commit",
+                "base",
+                "merge",
+                "message",
+                "who",
+            ];
+            if let Some(obj) = req.as_object() {
+                for key in obj.keys() {
+                    if !ALLOWED.contains(&key.as_str()) {
+                        return err("usage", format!("advance 请求没有这个参数：{key}"));
+                    }
+                }
+            }
             let who = opt_who(req)?;
-            let rewind = match req.get("rewind") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => return err("usage", "请求的 rewind 要是布尔值"),
-            };
-            let why = match req.get("why") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return err("usage", "请求的 why 要是字符串"),
-            };
             let ask = crate::advance::Ask {
                 commit: a.need("commit")?,
                 base: a.text("base"),
                 merge: a.flag("merge"),
-                landings: a.flag("landings"),
-                rewind,
                 message: a.text("message"),
-                why,
                 who,
             };
             Ok(PreparedWrite::Ready(crate::advance::advance(store, &ask)?))

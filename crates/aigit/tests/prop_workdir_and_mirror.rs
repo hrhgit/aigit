@@ -356,7 +356,7 @@ fn run_b13(
     prop_assert_eq!(
         lab.main(),
         advanced_main,
-        "switching aigit.main to an older branch must not rewind refs/aigit/main"
+        "switching aigit.main to an older branch must not move refs/aigit/main back"
     );
 
     // 串不串联由 aigit.mainHookChained 说了算，不看钩子正文。

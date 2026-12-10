@@ -412,10 +412,8 @@ fn stale_rejection_hidden_after_new_version_or_external_landing() {
         &lab.repo(),
         &["commit-tree", &v2_tree, "-p", &main, "-m", &msg],
     );
-    let adv = lab.request(json!({
-        "op": "advance", "commit": landed_commit, "landings": true
-    }));
-    assert_eq!(adv.code, 0, "advance: {}", adv.out);
+    lab.git(&lab.repo(), &["update-ref", MAIN, &landed_commit]);
+    lab.quiet(&lab.repo(), &["ls"]);
 
     let st_landed = lab.quiet(&w, &["status", "--no-plugins"]);
     assert!(

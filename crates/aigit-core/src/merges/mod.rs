@@ -97,19 +97,9 @@ impl Store {
     /// The kernel's single merge, remembered: the same three trees give the
     /// same answer under the same rules.
     pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        self.merge3_with(base, ours, theirs, true)
-    }
-
-    /// Read-only three-way merge: uses remembered merges, and asks git on a
-    /// miss without writing to SQLite. For read-only paths like `status`.
-    pub(crate) fn merge3_readonly(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        self.merge3_with(base, ours, theirs, false)
-    }
-
-    fn merge3_with(&self, base: &str, ours: &str, theirs: &str, persist: bool) -> Result<Merge> {
         let ask = MergeAsk::new(base, ours, theirs);
         let mut batch = MergeBatch::default();
-        self.merge_cached(std::slice::from_ref(&ask), &mut batch, persist, persist)
+        self.merge_cached(std::slice::from_ref(&ask), &mut batch, true, true)
             .into_iter()
             .next()
             .unwrap_or_else(|| crate::error::err("git", "合并没有结果"))

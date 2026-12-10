@@ -449,7 +449,7 @@ fn entry_returns_who_for_revert_and_rollback_and_live_status() {
     let landed1_after = lab.request(json!({"op": "entry", "entry": id1}));
     assert_eq!(landed1_after.json["live"], false, "{}", landed1_after.out);
 
-    // Rollback with explicit `who` -> returns `who` and `live`; raw rewind makes `live: false`.
+    // Rollback with explicit `who` -> returns `who` and `live`; raw ref rewrite makes `live: false`.
     let (_w2, _c2, _e2) = queued(&lab, "w2", 4, "four");
     lab.ok(&lab.repo(), &["queue", "run"]);
     let main_before_rb = lab.main();
@@ -466,7 +466,7 @@ fn entry_returns_who_for_revert_and_rollback_and_live_status() {
     let rb_done = lab.request(json!({"op": "entry", "entry": rb_id}));
     assert_eq!(rb_done.json["state"], "landed", "{}", rb_done.out);
     assert_eq!(rb_done.json["live"], true, "{}", rb_done.out);
-    // Raw git rewind past rollback commit -> op:"entry" reconciles and reports live: false!
+    // Direct `git update-ref` past rollback commit -> op:"entry" reconciles and reports live: false!
     lab.git(
         &lab.repo(),
         &["update-ref", "refs/aigit/main", &main_before_rb],
@@ -478,7 +478,7 @@ fn entry_returns_who_for_revert_and_rollback_and_live_status() {
 }
 
 /// `enqueue`, `revert`, and late `cancel` return the same entry shape as `op:"entry"`
-/// including `live` (null while not landed, true while live on main, false after revert/rewind).
+/// including `live` (null while not landed, true while live on main, false after revert or ref rewrite).
 #[test]
 fn enqueue_revert_and_late_cancel_answers_include_live() {
     let assert_live = |r: &common::Run, state: Option<&str>, live: serde_json::Value| {

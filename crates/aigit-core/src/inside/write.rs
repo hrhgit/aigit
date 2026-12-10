@@ -20,9 +20,6 @@ impl Inside {
 
     /// Whether git would run nothing of the repository's own when a ref
     /// moves. It runs the `reference-transaction` hook; the library does not.
-    /// Reads `aigit.mainHookChained` directly without scanning hook script
-    /// bodies; older installs without that key fall back to
-    /// `store::compat::legacy_ref_hook_skippable`.
     fn no_hook(&self) -> bool {
         // Hooks kept somewhere else are not looked for: git moves the refs.
         if !self
@@ -31,16 +28,15 @@ impl Inside {
         {
             return false;
         }
-        let Some(chained) = self.config(crate::git::MAIN_HOOK_CHAINED) else {
-            return false;
-        };
-        if let Some(last) = chained.last() {
-            return !crate::git::hook_is_chained(last, "reference-transaction");
-        }
         let hooks = self.repo.common_dir().join("hooks");
         crate::platform::git_hook_names("reference-transaction")
             .iter()
-            .all(|name| crate::store::compat::legacy_ref_hook_skippable(&hooks.join(name)))
+            .all(|name| {
+                matches!(
+                    std::fs::symlink_metadata(hooks.join(name)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                )
+            })
     }
 
     /// A commit object, written as `git commit-tree` writes it.

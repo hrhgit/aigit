@@ -46,7 +46,7 @@
 - `paths`：这个回答说的是哪几个文件（文件名的列表）。不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里，接 agent 的插件可以把话只挂在这几个文件上。不是文件名的列表时按不放行。
 - `infra: true`（只对不放行 `deny` 有用）：表示插件自己遇到了环境或协议故障（不是内容审查拒绝），内核照环境故障记入 `detail.infra: true`、`detail.kind: "infra"` 与 `hook_infra` 中心级警报（`stage: "cancel"` 时带在 `cancel_refused` 的 `data` 里）。
 - `ask_cancel: true`（只对还要等有用）：这个请求拿到别处去了，取消或原位换版本之前要先问你，见下面。
-- `auto: true`（只对还要等有用）：我会自己接着办，结果出来会收尾。记进请求的 `detail.auto` 和 `waiting` 事件。带 `auto: true` 时，`aigit land` / `aigit revert` 说“已交给 `<程序>`，会自动收尾”并返回退出码 0（不再提示 `aigit queue retry`）；`aigit queue wait` 遇到带 `auto: true` 的等待会接着等到终结或到时限。`aigit.landHere = false` 的等待形态见 `../core/main-branch.md` 的“这个中心跟着别的中心”。
+- `auto: true`（只对还要等有用）：我会自己接着办，结果出来会收尾。记进请求的 `detail.auto` 和 `waiting` 事件。带 `auto: true` 时，`aigit land` / `aigit revert` 说“已交给 `<程序>`，会自动收尾”并返回退出码 0（不再提示 `aigit queue retry`）；`aigit queue wait` 遇到带 `auto: true` 的等待会接着等到终结或到时限。
 
 标准输出是带 `decision` 的 JSON 对象时，按 `decision` 算：只认 `allow`、`deny`、`pending` 三个值，别的值（拼错的、以后才有的、不是字符串的）一律按不放行，原因里写着它答了什么。答 `allow` 或 `pending` 却退出非 0，也按不放行，原因照“不放行”那样取输出的文字。
 
@@ -61,7 +61,7 @@
 
 ## 拿着请求的规则与取消/换版询问
 
-**一条规则、一张表。** 哪个插件对一条请求答过“还要等”并带 `ask_cancel: true`，内核在独立表 `queue_holders` 里记下它拿着这条请求；从那时起直到这条请求终结（`landed`、`rejected`、`canceled`、`noop`），或者这个插件自己后来的回答不再拿着（答放行、答还要等但不带 `ask_cancel`、或对取消询问答放行），它都算拿着这条请求。重问（`queue retry` / `aigit.reaskAfter`）、换版本、另一个插件的回答或 `aigit.landHere = false` 都不会抹掉它的持有记录；每个插件的新回答只更新它自己那一行。请求终结时在同一个写事务里清掉它的持有行。
+**一条规则、一张表。** 哪个插件对一条请求答过“还要等”并带 `ask_cancel: true`，内核在独立表 `queue_holders` 里记下它拿着这条请求；从那时起直到这条请求终结（`landed`、`rejected`、`canceled`、`noop`），或者这个插件自己后来的回答不再拿着（答放行、答还要等但不带 `ask_cancel`、或对取消询问答放行），它都算拿着这条请求。重问（`queue retry` / `aigit.reaskAfter`）、换版本或另一个插件的回答都不会抹掉它的持有记录；每个插件的新回答只更新它自己那一行。请求终结时在同一个写事务里清掉它的持有行。
 
 **取消与关闭。** 谁要取消这条尚未开始落地的请求（`aigit queue cancel`，或关闭改动；无论此时处在 `waiting`、`queued` 还是 `asking`），aigit 先按表问拿着它的每个插件，别的插件不问：照样是 `aigit-<名字> pre-land`，标准输入是 `aigit queue --json` 里这条请求的样子，另加 `"stage":"cancel"` 和 `"machine"`（中心的机器号）。回答和落地前一样：
 

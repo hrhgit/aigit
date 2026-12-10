@@ -1,5 +1,5 @@
-//! Queue holder table (`queue_holders`), in-place replacement checks (`held`),
-//! and `aigit.landHere = false` waiting shape (`docs/plugins/pre-land.md`).
+//! Queue holder table (`queue_holders`) and in-place replacement checks (`held`)
+//! (`docs/plugins/pre-land.md`).
 mod common;
 use common::*;
 use rusqlite::Connection;
@@ -233,66 +233,6 @@ fn per_plugin_answers_only_change_their_own_hold_row() {
     let cancel = lab.ok(&lab.repo(), &["queue", "cancel", &id.to_string()]);
     assert_eq!(cancel["state"], "canceled", "{cancel}");
     assert_eq!(cancel_asks(&lab, "second"), 1, "not asked after releasing");
-}
-
-#[test]
-fn land_here_false_uses_named_by_and_does_not_wipe_holders() {
-    let lab = quiet_lab("holder-land-here");
-    lab.git(&lab.repo(), &["config", "aigit.landHere", "false"]);
-    let (_, _, entry) = queued(&lab, "a", 2, "a");
-    let id = entry["entry"].as_i64().unwrap();
-    lab.quiet(&lab.repo(), &["queue", "run"]);
-
-    let now = lab.entry(id);
-    assert_eq!(now["state"], "waiting", "{now}");
-    assert_eq!(now["detail"]["by"], "aigit.landHere", "{now}");
-    assert!(
-        now["detail"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("本机设了不落地，要别处来落"),
-        "{now}"
-    );
-    assert!(now["detail"]["ask_cancel"].is_null(), "{now}");
-    assert!(now["detail"]["auto"].is_null(), "{now}");
-    assert!(holders_in_db(&lab, id).is_empty());
-
-    // A plugin that held an entry is not wiped when `landHere=false` runs after another
-    // plugin was removed without that plugin answering.
-    let lab2 = quiet_lab("holder-land-here-keeps");
-    lab2.git(&lab2.repo(), &["config", "aigit.landHere", "false"]);
-    script_plugin(&lab2, "holder");
-    set_reply(
-        &lab2,
-        "holder",
-        "land",
-        json!({"decision": "pending", "reason": "远端排队", "ask_cancel": true}),
-    );
-    let (_, _, entry2) = queued(&lab2, "b", 3, "b");
-    let id2 = entry2["entry"].as_i64().unwrap();
-    lab2.quiet(&lab2.repo(), &["queue", "run"]);
-    assert_eq!(holders_in_db(&lab2, id2), vec!["holder"]);
-
-    // Temporarily unset `aigit.preLand`, retry & run -> hits `aigit.landHere`, which must
-    // NOT wipe `queue_holders`; re-enabling `holder` still sees it as holding the entry.
-    lab2.git(&lab2.repo(), &["config", "--unset-all", ASK]);
-    lab2.quiet(&lab2.repo(), &["queue", "retry", &id2.to_string()]);
-    lab2.quiet(&lab2.repo(), &["queue", "run"]);
-    assert_eq!(lab2.entry(id2)["detail"]["by"], "aigit.landHere");
-    assert_eq!(holders_in_db(&lab2, id2), vec!["holder"]);
-
-    // Terminal state (`rejected`) clears `queue_holders` atomically.
-    lab2.name_plugin(ASK, "holder");
-    set_reply(
-        &lab2,
-        "holder",
-        "land",
-        json!({"decision": "deny", "reason": "远端拒绝"}),
-    );
-    lab2.quiet(&lab2.repo(), &["queue", "retry", &id2.to_string()]);
-    lab2.quiet(&lab2.repo(), &["queue", "run"]);
-    assert_eq!(lab2.entry(id2)["state"], "rejected");
-    assert!(holders_in_db(&lab2, id2).is_empty());
 }
 
 #[test]

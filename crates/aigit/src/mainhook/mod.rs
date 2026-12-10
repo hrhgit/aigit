@@ -1,13 +1,10 @@
-//! Main-checkout hooks (`主检出钩子`) installed by `aigit init`
-//! (`post-commit` and `reference-transaction`), plus their shared shell/config
-//! helpers and crash-recovery journal.
+//! Main-checkout hook (`主检出钩子`) installed by `aigit init`
+//! (`post-commit`), plus its shared shell/config helpers and crash-recovery journal.
 mod install;
 pub(crate) mod journal;
 mod post_commit;
-mod ref_moved;
 
 pub use install::install;
-pub use ref_moved::dropped_text;
 
 use aigit_core::error::Result;
 use aigit_core::{Git, Store, git};
@@ -75,9 +72,9 @@ pub fn status(store: &Store, dir: &Path) -> Result<Option<Value>> {
     Ok(found.map(|(path, why)| json!({"state": "skipped", "hooks_path": path, "why": why})))
 }
 
-/// Dispatch `aigit main-hook [--moved]`: exits quietly when nested inside a git
+/// Dispatch `aigit main-hook`: exits quietly when nested inside a git
 /// that aigit itself started, and never fails an already-finished git action.
-pub fn dispatch(dir: Option<&Path>, moved: bool) -> Value {
+pub fn dispatch(dir: Option<&Path>) -> Value {
     if std::env::var_os(git::NESTED).is_some() {
         return skip("nested");
     }
@@ -85,15 +82,9 @@ pub fn dispatch(dir: Option<&Path>, moved: bool) -> Value {
         .map(std::path::absolute)
         .unwrap_or_else(std::env::current_dir)
     {
-        Ok(dir) if moved => ref_moved::run(&dir),
         Ok(dir) => post_commit::run(&dir),
         Err(e) => {
-            let which = if moved {
-                "主检出钩子（reference-transaction）"
-            } else {
-                "主检出钩子（post-commit）"
-            };
-            eprintln!("aigit: {which}没能确定当前目录：{e}");
+            eprintln!("aigit: 主检出钩子（post-commit）没能确定当前目录：{e}");
             json!({"action": "error", "error": e.to_string()})
         }
     }

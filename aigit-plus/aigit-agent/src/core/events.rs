@@ -1,6 +1,6 @@
 //! `on-event`: aigit hands over new events. They update each concerned
 //! directory's durable state (`main`, main conflicts, finished landings,
-//! dropped-landing notes, queue alarms) and mark it `stirred` so the next
+//! queue alarms) and mark it `stirred` so the next
 //! hook refreshes catch-up state. For landing outcome events (`landed`,
 //! `rejected`, `canceled`, `noop`), one batched `aigit dirs --status --json`
 //! call fetches live kernel [`LandingView`]s for all directories and runs the
@@ -28,9 +28,6 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// The key of the note on landings main was put back from.
-const DROPPED: &str = "dropped";
-
 /// Single-source enum of every kernel event kind that `on-event` acts on.
 /// Both `aigit.agent.events` registration (`SUBSCRIBED_EVENTS`) and all
 /// `on-event` dispatch `match` arms come from this enum so adding a kind
@@ -46,7 +43,6 @@ pub(super) enum SubscribedEvent {
     Reverted,
     Closed,
     MainAdvanced,
-    LandingsDropped,
     QueueAlarm,
 }
 
@@ -61,7 +57,6 @@ impl SubscribedEvent {
         Self::Reverted,
         Self::Closed,
         Self::MainAdvanced,
-        Self::LandingsDropped,
         Self::QueueAlarm,
     ];
 
@@ -76,7 +71,6 @@ impl SubscribedEvent {
             Self::Reverted => "reverted",
             Self::Closed => "closed",
             Self::MainAdvanced => "main_advanced",
-            Self::LandingsDropped => "landings_dropped",
             Self::QueueAlarm => "queue_alarm",
         }
     }
@@ -92,7 +86,6 @@ impl SubscribedEvent {
             "reverted" => Some(Self::Reverted),
             "closed" => Some(Self::Closed),
             "main_advanced" => Some(Self::MainAdvanced),
-            "landings_dropped" => Some(Self::LandingsDropped),
             "queue_alarm" => Some(Self::QueueAlarm),
             _ => None,
         }
@@ -280,11 +273,6 @@ fn needs_writers_for_dir(
                     && data["entry"].as_i64().is_some()
                     && owns(state, dir, change, change_dirs)
             }
-            SubscribedEvent::LandingsDropped => data["carriers"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|c| owns(state, dir, c["change"].as_str(), change_dirs)),
             SubscribedEvent::ConflictCleared
             | SubscribedEvent::Reverted
             | SubscribedEvent::Closed
@@ -455,14 +443,6 @@ fn apply_one(
                 state.close_change();
             }
         }
-        SubscribedEvent::LandingsDropped => {
-            for carrier in data["carriers"].as_array().into_iter().flatten() {
-                let c = carrier["change"].as_str();
-                if owns(state, dir, c, change_dirs) {
-                    apply_dropped(state, carrier);
-                }
-            }
-        }
         SubscribedEvent::QueueAlarm => {
             if let (Some(c), Some(id)) = (change, data["entry"].as_i64())
                 && owns(state, dir, Some(c), change_dirs)
@@ -472,16 +452,6 @@ fn apply_one(
         }
     }
     false
-}
-
-fn apply_dropped(state: &mut DirState, carrier: &Value) {
-    let (paths, commits) = (strings(&carrier["paths"]), strings(&carrier["landings"]));
-    if paths.is_empty() {
-        // A note needs files to hang on: none named, nothing to say.
-        return;
-    }
-    let text = texts::dropped(&paths, &commits);
-    state.put(Note::new(CORE, DROPPED, false, paths, text), false);
 }
 
 fn apply_queue_alarm(state: &mut DirState, dir: &str, entry: i64, data: &Value) {

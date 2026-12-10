@@ -1,5 +1,6 @@
 //! Keeping the branch `main` and main level: following landings, taking git
-//! commits and rewrites into main, joining or settling divergence, toggling
+//! commits into main (main only moves forward; resets/rewrites on the branch
+//! never move main back), joining or settling divergence, toggling
 //! `aigit.follow`, and centers without remembered state
 //! (docs/core/main-branch.md; docs/core/acceptance.md #29, #30, #40, #41, #48, #49, #113).
 mod common;
@@ -174,32 +175,164 @@ fn a_commit_made_with_git_is_on_main_at_the_next_command() {
     assert_eq!(lab.status(&repo), "");
 }
 
-// 只有 git 动了，而且不是往前（amend、reset）：主干就是分支现在的位置。
+fn expect_rewrite_notice(err: &str, old: &str, new: &str) {
+    let want = format!(
+        "aigit: main 分支被退回或改写过（{} → {}）。主干只往前加，不跟着退；要撤回落地用 aigit revert <落地提交>，要回到某个提交用 aigit revert --to <提交>。",
+        &old[..12],
+        &new[..12]
+    );
+    assert_eq!(
+        err.matches(&want).count(),
+        1,
+        "want `{want}` once in:\n{err}"
+    );
+}
+
+// main 分支被 git reset / 兼容 amend / 兼容 rebase 时，主干只往前加：
+// reset 带回分支；不冲突的 amend、rebase 并成合并提交，每次挪动 stderr 恰好说一次。
 #[test]
-fn rewriting_the_branch_with_git_rewrites_main() {
-    let lab = Lab::new("m-rewrite");
+fn reset_and_compatible_rewrites_keep_main_moving_forward() {
+    // 1. `git reset --hard <old>`: main stays forward, branch is brought back, notice printed once.
+    let lab = Lab::new("m-fwd-reset");
     let repo = lab.repo();
     let start = lab.main();
     lab.set_line(&repo, "f.txt", 9, "nine");
     lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
     lab.ok(&repo, &["ls"]);
-    assert_eq!(lab.main(), lab.branch_main());
-
-    lab.git(&repo, &["commit", "-q", "--amend", "-m", "said again"]);
-    let amended = lab.branch_main();
-    lab.ok(&repo, &["ls"]);
-    assert_eq!(lab.main(), amended);
-    let log = lab.git(&repo, &["log", "--format=%s", MAIN]);
-    assert_eq!(log.lines().collect::<Vec<_>>(), ["said again", "init"]);
-    let last = moves_of_main(&lab).pop().unwrap();
-    assert_eq!(last["data"]["rewritten"], true, "{last}");
-    assert_eq!(last["data"].get("external"), Some(&Value::Null), "{last}");
+    let kept = lab.main();
+    assert_eq!(lab.branch_main(), kept);
 
     lab.git(&repo, &["reset", "-q", "--hard", &start]);
-    lab.ok(&repo, &["ls"]);
-    assert_eq!(lab.main(), start);
-    assert_eq!(lab.main_line("f.txt", 9), "9");
+    let r1 = lab.run(&repo, &["ls"], &[], None);
+    assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    expect_rewrite_notice(&r1.err, &kept, &start);
+    assert_eq!(lab.main(), kept, "main must stay at kept");
+    assert_eq!(
+        lab.branch_main(),
+        kept,
+        "branch must be brought back to main"
+    );
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+    assert_eq!(lab.line(&repo, "f.txt", 9), "nine");
     assert_eq!(mirror(&lab, &repo)["state"], "level");
+    let r2 = lab.run(&repo, &["ls"], &[], None);
+    assert!(
+        !r2.err.contains("分支被退回或改写过"),
+        "notice must not repeat: {}",
+        r2.err
+    );
+
+    // 2. Compatible `git commit --amend`: joined into a merge commit on main, notice printed once.
+    lab.git(&repo, &["commit", "-q", "--amend", "-m", "said again"]);
+    let amended = lab.branch_main();
+    assert_ne!(amended, kept);
+    let r1 = lab.run(&repo, &["ls"], &[], None);
+    assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    expect_rewrite_notice(&r1.err, &kept, &amended);
+    let merged = lab.main();
+    assert_eq!(parents(&lab, &merged), vec![kept.clone(), amended.clone()]);
+    assert_eq!(lab.branch_main(), merged);
+    assert_eq!(lab.main_line("f.txt", 9), "nine");
+    let last = moves_of_main(&lab).pop().unwrap();
+    assert_eq!(last["data"]["rewritten"], false, "{last}");
+    let r2 = lab.run(&repo, &["ls"], &[], None);
+    assert!(!r2.err.contains("分支被退回或改写过"), "{}", r2.err);
+
+    // 3. `git rebase` creating diverged non-conflicting history: merged on main, notice once.
+    let lab_r = Lab::new("m-fwd-rebase");
+    let repo_r = lab_r.repo();
+    let start_r = lab_r.main();
+    lab_r.set_line(&repo_r, "f.txt", 3, "three");
+    lab_r.git(&repo_r, &["commit", "-q", "-am", "commit-3"]);
+    lab_r.set_line(&repo_r, "f.txt", 8, "eight");
+    lab_r.git(&repo_r, &["commit", "-q", "-am", "commit-8"]);
+    lab_r.ok(&repo_r, &["ls"]);
+    let before_r = lab_r.main();
+
+    lab_r.git(&repo_r, &["rebase", "-q", "--onto", &start_r, "HEAD~1"]);
+    let rebased = lab_r.branch_main();
+    assert_ne!(rebased, before_r);
+    let r1 = lab_r.run(&repo_r, &["ls"], &[], None);
+    assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    expect_rewrite_notice(&r1.err, &before_r, &rebased);
+    let joined_r = lab_r.main();
+    assert_eq!(
+        parents(&lab_r, &joined_r),
+        vec![before_r.clone(), rebased.clone()]
+    );
+    assert_eq!(lab_r.branch_main(), joined_r);
+    assert_eq!(lab_r.main_line("f.txt", 3), "three");
+    assert_eq!(lab_r.main_line("f.txt", 8), "eight");
+}
+
+// 改写分支造成冲突或携带落地说明行时：不动主干，分别记成 conflict / landing_outside，
+// 且 stderr 提示只说一次（主干继续前进也不重复说）。
+#[test]
+fn conflicting_and_landing_amend_are_reported_once() {
+    // 1. Conflicting `git commit --amend`: recorded as `conflict` + `branch_apart`, notice once.
+    let lab_c = Lab::new("m-fwd-conflict");
+    let repo_c = lab_c.repo();
+    lab_c.set_line(&repo_c, "f.txt", 9, "nine");
+    lab_c.git(&repo_c, &["commit", "-q", "-am", "first nine"]);
+    lab_c.ok(&repo_c, &["ls"]);
+    let before_c = lab_c.main();
+
+    lab_c.set_line(&repo_c, "f.txt", 9, "amended nine");
+    lab_c.git(
+        &repo_c,
+        &["commit", "-q", "--amend", "-am", "conflict amend"],
+    );
+    let bad = lab_c.branch_main();
+    let r1 = lab_c.run(&repo_c, &["status", "--no-plugins"], &[], None);
+    assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    expect_rewrite_notice(&r1.err, &before_c, &bad);
+    assert_eq!(lab_c.main(), before_c);
+    assert_eq!(lab_c.branch_main(), bad);
+    assert_eq!(r1.json["mirror"]["state"], "conflict", "{}", r1.out);
+    assert_eq!(strings(&r1.json["mirror"]["paths"]), ["f.txt"]);
+    let conflicts: Vec<_> = lab_c
+        .events()
+        .into_iter()
+        .filter(|e| e["kind"] == "branch_apart" && e["data"]["kind"] == "conflict")
+        .collect();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    let r2 = lab_c.run(&repo_c, &["status", "--no-plugins"], &[], None);
+    assert!(!r2.err.contains("分支被退回或改写过"), "{}", r2.err);
+    // Even after main advances via another landing, the same branch tip does not re-warn.
+    let w_c = lab_c.connect("wc");
+    lab_c.set_line(&w_c, "f.txt", 2, "two");
+    assert!(landed(&lab_c.ok(&w_c, &["land"])));
+    lab_c.settle();
+    let r3 = lab_c.run(&repo_c, &["status", "--no-plugins"], &[], None);
+    assert!(!r3.err.contains("分支被退回或改写过"), "{}", r3.err);
+    assert_eq!(r3.json["mirror"]["state"], "conflict", "{}", r3.out);
+
+    // 2. `git commit --amend` on a landing commit (keeping Aigit-* trailers): `landing_outside`.
+    let lab_l = Lab::new("m-fwd-landing-amend");
+    let repo_l = lab_l.repo();
+    let w_l = lab_l.connect("wl");
+    lab_l.set_line(&w_l, "f.txt", 2, "two");
+    assert!(landed(&lab_l.ok(&w_l, &["land"])));
+    lab_l.settle();
+    let landed_commit = lab_l.main();
+    assert_eq!(lab_l.branch_main(), landed_commit);
+    lab_l.git(
+        &repo_l,
+        &[
+            "commit",
+            "-q",
+            "--amend",
+            "--no-edit",
+            "--date=2001-01-01T00:00:00",
+        ],
+    );
+    let amended_land = lab_l.branch_main();
+    let r1 = lab_l.run(&repo_l, &["status", "--no-plugins"], &[], None);
+    assert_eq!(r1.code, 0, "{} {}", r1.out, r1.err);
+    expect_rewrite_notice(&r1.err, &landed_commit, &amended_land);
+    assert_eq!(lab_l.main(), landed_commit);
+    assert_eq!(r1.json["mirror"]["state"], "apart", "{}", r1.out);
+    assert_eq!(r1.json["mirror"]["reason"], "landing_outside", "{}", r1.out);
 }
 
 // 两边都有新提交、合得上：主干上多一个合并提交（主干在前），落地记录不动，分支跟到这个提交上。

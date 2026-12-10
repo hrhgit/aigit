@@ -155,13 +155,6 @@ pub(crate) fn event_line(e: &Value) -> String {
         }
         "canceled" => format!("第 {n} 号已取消"),
         "closed" => format!("改动已关闭（{}）", s(&d["reason"])),
-        "landings_dropped" => {
-            let n = d["landings"].as_array().map_or(0, Vec::len);
-            let k = d["carriers"].as_array().map_or(0, Vec::len);
-            format!(
-                "主干被 git 退回，丢下了 {n} 次落地；{k} 个进行中的改动并过这些内容，下次落地会带回主干"
-            )
-        }
         "main_advanced" if d["rewritten"] == true => format!("主干被改写，现在在 {}", sh("to")),
         "main_advanced" => format!("主干前进到 {}", sh("to")),
         "branch_apart" => {
@@ -219,22 +212,6 @@ pub(crate) fn mirror_line(m: &Value) -> Option<String> {
         "blocked" => format!("分支 {name} 还没跟上主干"),
         _ => return None,
     })
-}
-
-/// Landings main was put back from that this directory still has.
-fn carried_line(carried: &Value) -> Option<String> {
-    let list = carried.as_array().filter(|l| !l.is_empty())?;
-    let files = list
-        .iter()
-        .flat_map(|c| items(&c["paths"]).filter_map(Value::as_str));
-    let mut files: Vec<&str> = files.collect();
-    files.sort_unstable();
-    files.dedup();
-    let commits: Vec<String> = list.iter().map(|c| short(&c["landing"])).collect();
-    let (n, files, commits) = (list.len(), files.join("、"), commits.join(" "));
-    Some(format!(
-        "这个目录带着主干上已经被退掉的 {n} 次落地的内容（{files}），下次落地会把它们带回主干。不要的话，在这里 git revert --no-edit {commits} 把它们去掉再落地；要留着就不用管。"
-    ))
 }
 
 fn main_note_lines(note: &Value) -> Vec<String> {
@@ -447,11 +424,8 @@ pub(crate) fn work_text(r: &Value) -> String {
     }
     let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
     lines.extend(inline_mirror);
-    lines.extend(carried_line(&r["carried"]));
     if let Some(why) = r["main_hook"]["why"].as_str() {
-        lines.push(format!(
-            "未安装主检出钩子（post-commit 与 reference-transaction）：{why}。"
-        ));
+        lines.push(format!("未安装主检出钩子（post-commit）：{why}。"));
     }
     lines.extend(main_note_lines(&r["main_note"]));
     lines.extend(items(&st["conflicts"]).map(conflict_line));
@@ -515,8 +489,6 @@ pub(crate) fn land_text(v: &Value) -> String {
 fn waiting_who(by: &str) -> String {
     if by.is_empty() {
         "hook".to_string()
-    } else if by.starts_with("aigit.") {
-        by.to_string()
     } else {
         format!("aigit-{by}")
     }

@@ -56,7 +56,6 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
                 "queue": queue["entries"],
                 "status": Value::Null,
                 "events": [],
-                "carried": [],
             });
             (r, store.git.common.clone())
         }
@@ -348,9 +347,6 @@ pub(super) fn report_with(
         wd.save_if_dirty()?;
     }
     let (head, branch) = wd.position()?;
-    let mut heads = vec![head.clone()];
-    heads.extend(wd.state.merging.as_ref().map(|m| m.main.clone()));
-    let carried = aigit_core::dropped::carried(store, &heads, &main)?;
     let under_catch_up = if mode == ReportMode::Publish {
         Value::Null
     } else {
@@ -379,6 +375,5 @@ pub(super) fn report_with(
         "commits_under_catch_up": under_catch_up,
         "status": status,
         "events": events,
-        "carried": carried,
     }))
 }

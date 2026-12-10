@@ -185,29 +185,26 @@ fn rewritten_main_is_read_again() {
     assert_eq!(lab.on_main("a.txt"), "a");
     assert_eq!(lab.count("landed", Some(&change)), 1);
 
-    // The landing commit is replaced, on the branch main, by another one
-    // that says the same. Main goes there with the branch.
+    // Direct `git update-ref refs/aigit/main` outside aigit replaces the landing commit
+    // with another one carrying the same trailers: reconcile re-reads the first-parent line.
     let old = lab.main();
     assert_eq!(lab.branch_main(), old);
-    lab.git(
+    let tree = lab.git(&lab.repo(), &["rev-parse", &format!("{old}^{{tree}}")]);
+    let msg = lab.git(&lab.repo(), &["log", "-1", "--format=%B", &old]);
+    let replaced = lab.git(
         &lab.repo(),
-        &[
-            "commit",
-            "-q",
-            "--amend",
-            "--no-edit",
-            "--date=2001-01-01T00:00:00",
-        ],
+        &["commit-tree", &tree, "-p", &start, "-m", &msg],
     );
+    assert_ne!(replaced, old);
+    lab.git(&lab.repo(), &["update-ref", MAIN, &replaced]);
     let shown = lab.ok(&lab.repo(), &["show", &change]);
-    assert_ne!(lab.main(), old);
-    assert_eq!(lab.main(), lab.branch_main());
+    assert_eq!(lab.main(), replaced);
     assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
-    assert_eq!(shown["landed"][0]["main"], lab.main());
+    assert_eq!(shown["landed"][0]["main"], replaced.as_str());
     assert_eq!(lab.count("landed", Some(&change)), 1, "not announced twice");
 
-    // Then it is taken out of main altogether.
-    lab.git(&lab.repo(), &["reset", "-q", "--hard", &start]);
+    // Then `refs/aigit/main` is directly moved back to `start` outside aigit.
+    lab.git(&lab.repo(), &["update-ref", MAIN, &start]);
     let shown = lab.ok(&lab.repo(), &["show", &change]);
     assert_eq!(lab.main(), start);
     assert!(shown["landed"].as_array().unwrap().is_empty(), "{shown}");
@@ -439,23 +436,28 @@ fn main_read_with_the_database_held_is_read_the_same() {
     assert_eq!(lab.commits_on_main(), 3);
     lab.settle();
 
-    // A commit made with plain git on the branch main, then one that rewrites it.
+    // A commit made with plain git on the branch main, then direct `update-ref` rewrites main.
+    let before_plain = lab.main();
     lab.write(&repo, "plain.txt", "plain\n");
     lab.git(&repo, &["add", "plain.txt"]);
     lab.git(&repo, &["commit", "-q", "-m", "plain"]);
     lab.ok(&repo, &["status"]);
-    assert_eq!(lab.main(), lab.branch_main());
-    lab.git(
+    let plain = lab.main();
+    assert_eq!(plain, lab.branch_main());
+    let plain_tree = lab.git(&repo, &["rev-parse", &format!("{plain}^{{tree}}")]);
+    let rewritten = lab.git(
         &repo,
         &[
-            "commit",
-            "-q",
-            "--amend",
+            "commit-tree",
+            &plain_tree,
+            "-p",
+            &before_plain,
             "-m",
             "plain, said again",
-            "--date=2001-01-01T00:00:00",
         ],
     );
+    assert_ne!(rewritten, plain);
+    lab.git(&repo, &["update-ref", MAIN, &rewritten]);
     let st = lab.ok(&w1, &["sync"]);
     assert_eq!(st["behind"], false, "{st}");
     assert_eq!(st["main"], lab.main());

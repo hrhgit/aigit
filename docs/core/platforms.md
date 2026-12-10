@@ -15,7 +15,7 @@
   - git 库只读对象和引用、写提交对象、不校验旧值地写 aigit 自己的引用（新建或覆盖 `refs/aigit/` 下无需比对旧位置的引用），还有记版本时从 aigit 自己的索引写树（`git write-tree` 的活）。写树有三处不照 git 做：(1) 不核对索引文件末尾的校验和；(2) 算出的树不写回索引的 `TREE` 扩展；(3) 索引里记着的树或算出的树若已在对象库里就直接复用，不逐个确认里面的 blob 都在（新写的树仍逐个确认）。三处都接受：进程内写树只用在发版本的热路径上，索引刚由 git 写完，真正落主干仍由 git 组装提交和校验（见 `performance/write-tree.md`）。工作目录里的文件、写索引、合并，按旧值移动和删除引用，始终由 git 做。索引不寻常时（空的、有冲突、有 `git add -N` 登记的条目、分成两个文件、稀疏的、读不出来的）写树也交给 git。还有两处也留给 git：问 git 的版本；第一次建主干引用（要“没有才建”，只发生一次）。
   - git 库写的和 git 写的一样：同样的内容得到同一个提交号；它新建的引用，git 读到的就是那个提交。有测试逐条比对，Linux 上自动跑，Windows 上手工跑过。
   - git 库不碰会留记录（reflog）的引用：分支和工作目录的 HEAD 都由 git 移动，记录里的时间、时区、说明都是 git 自己写的。仓库设了 `core.logAllRefUpdates=always`（aigit 自己的引用也留记录）时，新建引用也交给 git。
-  - 仓库里装了 git 的 `reference-transaction` hook（引用一动 git 就叫它），或者设了 `core.hooksPath`：新建引用也交给 git 做，hook 照样被叫到。aigit 自己装的这个 hook 例外：它里面有一行 `# aigit: only refs/heads/ moves are looked at`，说明它只看分支的移动，对 aigit 自己的引用什么也不做，新建引用照样由 git 库做（省掉一个 git 和 hook 里的三个 sh）。这一行在这次改动之前装的 hook 里没有，那些仓库照旧交给 git。别的 hook 写上这一行，也算它不看 aigit 自己的引用。
+  - 仓库里装了 git 的 `reference-transaction` hook（引用一动 git 就叫它），或者设了 `core.hooksPath`：新建引用也交给 git 做，hook 照样被叫到。aigit 不再安装 `reference-transaction` hook。
   - 配置在 git 库打开仓库时读一次（每条命令一次，放掉文件之后再问时重读）。命令进行中有人改了配置，这条命令看不到。
   - git 库不记引用的位置。对 `refs/` 下的常驻松散引用（如 `refs/aigit/main`、`refs/heads/main`）直接读松散文件，不重读 `packed-refs`（git 的 `files` 后端规定松散引用优先于 `packed-refs`）；松散文件不存在或是符号引用时再重读 `packed-refs`（它自己只在这个文件的修改时间变了才重读，同一秒里改两次就会读到旧的），见 `performance/loose-refs.md`。
   - 环境变量 `AIGIT_NO_LIB=1` 关掉 git 库，所有询问都起 git。测试套件开着、关着各跑一遍。

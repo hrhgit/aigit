@@ -1,8 +1,6 @@
-//! Contract tests for encapsulated `Store` metadata/lock APIs and
-//! `dropped::lost_between` (unreconciled landings, reverted landings, root commits).
+//! Contract tests for encapsulated `Store` metadata/lock APIs.
 mod common;
 
-use aigit_core::dropped;
 use aigit_core::request;
 use aigit_core::store::{MAIN, Store, lock_at, try_take};
 use common::Repo;
@@ -22,96 +20,6 @@ fn publish_version(store: &Store, change: &str, tree: &str, base: &str, title: &
     .unwrap();
     assert_eq!(res["added"], json!(true), "publish failed: {res}");
     commit
-}
-
-#[test]
-fn lost_between_reconciles_unseen_landings_and_handles_reverts_and_roots() {
-    let repo = Repo::new("lost-between");
-    let base = repo.commit("base");
-    let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
-
-    let c1 = "1111111111111111";
-    let c2 = "2222222222222222";
-    let c3 = "3333333333333333";
-
-    let tree1 = {
-        fs::write(repo.dir().join("a.txt"), "from-a\n").unwrap();
-        repo.git(&["add", "a.txt"]);
-        repo.git(&["write-tree"])
-    };
-    let v1 = publish_version(&store, c1, &tree1, &base, "add a");
-
-    let tree2 = {
-        fs::write(repo.dir().join("b.txt"), "from-b\n").unwrap();
-        repo.git(&["add", "b.txt"]);
-        repo.git(&["write-tree"])
-    };
-    let v2 = publish_version(&store, c2, &tree2, &base, "add b");
-    let v3 = publish_version(&store, c3, &tree1, &base, "root a");
-
-    // Advance `refs/aigit/main` directly with two landings without calling
-    // `reconcile` beforehand so `lost_between` must reconcile first.
-    let msg1 = format!("land a\n\nAigit-Change: {c1}\nAigit-Version: {v1}\n");
-    let land1 = store
-        .git
-        .commit_tree(&tree1, &[&base], &msg1, &store.git.ident(), 1_700_000_001)
-        .unwrap();
-    let msg2 = format!("land b\n\nAigit-Change: {c2}\nAigit-Version: {v2}\n");
-    let land2 = store
-        .git
-        .commit_tree(&tree2, &[&land1], &msg2, &store.git.ident(), 1_700_000_002)
-        .unwrap();
-    assert!(
-        store
-            .git
-            .update_ref(MAIN, &land2, Some(&base), None)
-            .unwrap()
-            .is_at_target()
-    );
-
-    let (lost, files) = dropped::lost_between(&store, &base, &land2).unwrap();
-    assert_eq!(lost, vec![land1.clone(), land2.clone()]);
-    assert_eq!(files, vec!["a.txt", "b.txt"]);
-
-    // Add a revert commit taking back `land1`: only `land2` remains active.
-    let revert_msg = format!("revert a\n\nAigit-Revert: {land1}\n");
-    let reverted = store
-        .git
-        .commit_tree(
-            &tree2,
-            &[&land2],
-            &revert_msg,
-            &store.git.ident(),
-            1_700_000_003,
-        )
-        .unwrap();
-    assert!(
-        store
-            .git
-            .update_ref(MAIN, &reverted, Some(&land2), None)
-            .unwrap()
-            .is_at_target()
-    );
-    let (lost_after, files_after) = dropped::lost_between(&store, &base, &reverted).unwrap();
-    assert_eq!(lost_after, vec![land2]);
-    assert_eq!(files_after, vec!["b.txt"]);
-
-    // Root-commit landing (no parents) must still report its files via empty_tree.
-    let root_msg = format!("root land\n\nAigit-Change: {c3}\nAigit-Version: {v3}\n");
-    let root_land = store
-        .git
-        .commit_tree(&tree1, &[], &root_msg, &store.git.ident(), 1_700_000_004)
-        .unwrap();
-    assert!(
-        store
-            .git
-            .update_ref(MAIN, &root_land, Some(&reverted), None)
-            .unwrap()
-            .is_at_target()
-    );
-    let (root_lost, root_files) = dropped::lost_between(&store, &base, &root_land).unwrap();
-    assert_eq!(root_lost, vec![root_land]);
-    assert!(root_files.contains(&"a.txt".to_string()));
 }
 
 #[test]
@@ -159,8 +67,18 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
     let repo = Repo::new("reverted-candidate-same-batch");
     let base = repo.commit("base");
     let base_tree = repo.git(&["rev-parse", &format!("{base}^{{tree}}")]);
-    repo.git(&["config", "aigit.landHere", "false"]);
     let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
+    let hook = store.dir.join("hooks").join("pre-land");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ncat > /dev/null\nprintf '{\"decision\":\"pending\",\"reason\":\"hold\"}\\n'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let change = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     let tree1 = {
@@ -176,7 +94,7 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
     .unwrap();
     let entry_id = enq["entry"].as_i64().unwrap();
 
-    // `aigit.landHere = false` builds `candidate`, records it on the queue row,
+    // A pending `pre-land` hook builds `candidate`, records it on the queue row,
     // and leaves the entry in `waiting` without advancing `refs/aigit/main`.
     aigit_core::queue::run(&store, &|_| {}).unwrap();
     let waiting = request::handle(&store, &json!({"op": "entry", "entry": entry_id})).unwrap();
@@ -300,81 +218,4 @@ fn attached_origins_and_closed_idempotent_publish() {
     .unwrap_err();
     assert_eq!(err.code, "closed");
     assert!(store_a.attached_to(&machine_a, "da").unwrap().is_empty());
-}
-
-// W11.2: 落地还只在 claims 里时就被撤回（advance(L1) -> advance(R1) -> publish(V1)），
-// settle 不能再把 L1 写成落地，也不能发 landed 事件。
-#[test]
-fn reverted_claim_is_not_settled_as_landing_when_version_arrives() {
-    let repo = Repo::new("w11-claim-revert");
-    let _ = repo.commit("base");
-    let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
-    let m0 = store.reconcile().unwrap();
-    let base_tree = store.git.tree_of(&m0).unwrap();
-
-    let change = "cc11dd22ee33ff440011223344556677";
-    let v1 = store
-        .git
-        .commit_tree(
-            &base_tree,
-            &[&m0],
-            &format!("v1\n\nAigit-Change: {change}\n"),
-            &store.git.ident(),
-            1_700_000_100,
-        )
-        .unwrap();
-    let l1 = store
-        .git
-        .commit_tree(
-            &base_tree,
-            &[&m0],
-            &format!("land v1\n\nAigit-Change: {change}\nAigit-Version: {v1}\n"),
-            &store.git.ident(),
-            1_700_000_101,
-        )
-        .unwrap();
-    let r1 = store
-        .git
-        .commit_tree(
-            &base_tree,
-            &[&l1],
-            &format!("revert l1\n\nAigit-Revert: {l1}\n"),
-            &store.git.ident(),
-            1_700_000_102,
-        )
-        .unwrap();
-
-    request::handle(
-        &store,
-        &json!({"op": "advance", "commit": l1, "landings": true}),
-    )
-    .unwrap();
-    request::handle(
-        &store,
-        &json!({"op": "advance", "commit": r1, "landings": true}),
-    )
-    .unwrap();
-    request::handle(
-        &store,
-        &json!({"op": "publish", "change": change, "commit": v1}),
-    )
-    .unwrap();
-
-    let shown = request::handle(&store, &json!({"op": "show", "id": change})).unwrap();
-    assert_eq!(
-        shown["landed"],
-        json!([]),
-        "reverted claim must not be recorded in landings: {shown}"
-    );
-    let evs = request::handle(&store, &json!({"op": "events", "change": change})).unwrap();
-    let landed_evs: Vec<_> = evs["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "landed")
-        .collect();
-    assert!(
-        landed_evs.is_empty(),
-        "reverted claim must not emit landed event: {evs}"
-    );
 }

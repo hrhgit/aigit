@@ -34,10 +34,10 @@ fn branch_apart_count(lab: &Lab) -> i64 {
     .unwrap()
 }
 
-// Main checkout `land` / `sync` updates `branch_seen:main` and clears `branch_note`,
-// so a subsequent `git reset --hard` is honored instead of silently undone.
+// Main checkout `land` / `sync` updates `branch_seen:main` and clears `branch_note`;
+// under forward-only main, a subsequent `git reset --hard` brings the branch back and warns once.
 #[test]
-fn main_checkout_finalize_updates_branch_seen_so_git_reset_is_not_undone() {
+fn main_checkout_finalize_updates_branch_seen_and_git_reset_brings_branch_back() {
     let lab = Lab::new("bar-co-reset");
     let repo = lab.repo();
     let m0 = lab.main();
@@ -52,10 +52,12 @@ fn main_checkout_finalize_updates_branch_seen_so_git_reset_is_not_undone() {
     assert_eq!(branch_note(&lab), None);
 
     lab.git(&repo, &["reset", "-q", "--hard", &m0]);
-    let st = lab.ok(&repo, &["status", "--no-plugins"]);
-    assert_eq!(lab.branch_main(), m0, "{st}");
-    assert_eq!(lab.main(), m0, "{st}");
-    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
+    let st = lab.run(&repo, &["status", "--no-plugins"], &[], None);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert!(st.err.contains("分支被退回或改写过"), "{}", st.err);
+    assert_eq!(lab.main(), m1, "{}", st.out);
+    assert_eq!(lab.branch_main(), m1, "{}", st.out);
+    assert_eq!(lab.line(&repo, "f.txt", 2), "v1");
 }
 
 // Main checkout `abandon` updates `branch_seen:main` and clears `branch_note`.
@@ -80,9 +82,11 @@ fn main_checkout_abandon_updates_branch_seen_and_clears_branch_note() {
     assert_eq!(branch_note(&lab), None);
 
     lab.git(&repo, &["reset", "-q", "--hard", &m0]);
-    lab.ok(&repo, &["status", "--no-plugins"]);
-    assert_eq!(lab.branch_main(), m0);
-    assert_eq!(lab.main(), m0);
+    let st = lab.run(&repo, &["status", "--no-plugins"], &[], None);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert!(st.err.contains("分支被退回或改写过"), "{}", st.err);
+    assert_eq!(lab.main(), m1);
+    assert_eq!(lab.branch_main(), m1);
 }
 
 // Main checkout `land --no-wait` then `queue run` reports `brought`, emits 0 `branch_apart`,
@@ -310,9 +314,11 @@ fn spread_catch_up_respects_concurrent_git_reset_in_main_checkout() {
     assert_eq!(lab.line(&repo, "f.txt", 2), "2");
     assert_eq!(branch_seen(&lab).as_deref(), Some(m1.as_str()));
 
-    let st = lab.ok(&repo, &["status", "--no-plugins"]);
-    assert_eq!(lab.main(), m0, "{st}");
-    assert_eq!(lab.branch_main(), m0, "{st}");
+    let st = lab.run(&repo, &["status", "--no-plugins"], &[], None);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert!(st.err.contains("分支被退回或改写过"), "{}", st.err);
+    assert_eq!(lab.main(), m1, "{}", st.out);
+    assert_eq!(lab.branch_main(), m1, "{}", st.out);
 }
 
 // Releasing `hold` on main checkout catches up cleanly without `branch_apart`.
@@ -434,10 +440,10 @@ fn queued_change_in_main_checkout_defers_without_branch_apart() {
 }
 
 // `finalize` updates `branch_seen` inside `branch.lock` before `merge_head` failpoint,
-// so both external main rewind and human `git reset --hard` remain consistent.
+// keeping both direct `refs/aigit/main` recovery and subsequent `git reset --hard` consistent.
 #[test]
 fn merge_head_failpoint_keeps_branch_seen_consistent() {
-    let lab = Lab::new("bar-m7-rewind");
+    let lab = Lab::new("bar-m7-rewrite");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     let m0 = lab.main();
@@ -478,9 +484,16 @@ fn merge_head_failpoint_keeps_branch_seen_consistent() {
     assert_eq!(branch_seen(&lab2).as_deref(), Some(m1_2.as_str()));
     lab2.git(&repo2, &["config", "aigit.follow", "true"]);
     lab2.git(&repo2, &["reset", "-q", "--hard", &base]);
-    let st = lab2.quiet(&repo2, &["status", "--no-plugins"]);
-    assert_eq!(lab2.main(), base, "{st}");
-    assert_eq!(lab2.branch_main(), base, "{st}");
-    assert_eq!(st["mirror"]["state"], "level", "{st}");
+    let st = lab2.run(
+        &repo2,
+        &["status", "--no-plugins"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert!(st.err.contains("分支被退回或改写过"), "{}", st.err);
+    assert_eq!(lab2.main(), m1_2, "{}", st.out);
+    assert_eq!(lab2.branch_main(), m1_2, "{}", st.out);
+    assert_eq!(st.json["mirror"]["state"], "level", "{}", st.out);
     assert_eq!(lab2.count("branch_apart", None), 0);
 }

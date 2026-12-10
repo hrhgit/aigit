@@ -19,34 +19,11 @@ pub fn parse(input: &str) -> Result<Value> {
     Ok(req)
 }
 
-/// Whether `req` is a non-fast-forward `advance` (`rewind: true`), which skips
-/// pre-command `mirror::align` and calls `sync_seen_if_level` afterward.
-fn is_rewind_advance(req: &Value) -> bool {
-    req["op"] == "advance" && req["rewind"] == true
-}
-
-/// Prepare `session` for `req`, skipping `mirror::align` on `advance` with `rewind: true`.
-pub fn prepare_for<'a>(session: &'a mut CenterSession, req: &Value) -> Result<&'a Store> {
-    if is_rewind_advance(req) {
-        session.prepare_without_align()
-    } else {
-        session.prepare()
-    }
-}
-
 /// The answer to `req`, as `aigit request` gives it.
-/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch
-/// (or syncs `branch_seen` when `rewind: true` and the branch is already level).
+/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch.
 pub fn answer(store: &Store, req: &Value) -> Result<Value> {
     let mut r = request::handle(store, req)?;
-    if is_rewind_advance(req) {
-        if let Some(new_main) = r["main"].as_str()
-            && let Err(e) = crate::mirror::sync_seen_if_level(store, new_main)
-        {
-            let name = &store.main_branch;
-            eprintln!("aigit: 没能更新分支 {name} 的对齐记录：{}", e.message);
-        }
-    } else if req["op"] == "advance"
+    if req["op"] == "advance"
         && r["advanced"] == true
         && let Err(e) = crate::mirror::align(store, false)
     {
@@ -100,7 +77,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
             continue;
         }
         let said = parse(&line).and_then(|req| {
-            let store = prepare_for(session, &req)?;
+            let store = session.prepare()?;
             let r = answer(store, &req);
             store.clear_reconcile_cache();
             r

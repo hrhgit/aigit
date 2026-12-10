@@ -292,8 +292,8 @@ fn commit_on(lab: &Lab, parent: &str, tree_from: &str, msg: &str) -> String {
 }
 
 fn advance_landings(lab: &Lab, commit: &str) {
-    let r = lab.request(json!({"op": "advance", "commit": commit, "landings": true}));
-    assert_eq!(r.code, 0, "{}", r.out);
+    lab.git(&lab.repo(), &["update-ref", crate::common::MAIN, commit]);
+    lab.quiet(&lab.repo(), &["ls"]);
     assert_eq!(lab.main(), commit);
 }
 
@@ -494,4 +494,30 @@ fn legacy_rollback_commit_without_upto_only_settles_matching_candidate() {
         "legacy rollback with matching candidate must still settle: {}",
         lab2.entry(e2)
     );
+}
+
+#[test]
+fn put_back_with_aigit_revert_to_it_does_not_come_back() {
+    let lab = Lab::new("to-does-not-come-back");
+    let before = lab.main();
+    let w1 = lab.connect("w1");
+    let w2 = lab.connect("w2");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    let r = lab.ok(&w1, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    lab.settle();
+    lab.set_line(&w2, "f.txt", 8, "eight");
+    lab.quiet(&w2, &["sync"]);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two", "w2 took the landing in");
+
+    let repo = lab.repo();
+    let r = lab.ok(&repo, &["revert", "--to", &before]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert_eq!(lab.main_line("f.txt", 2), "2");
+
+    let r = lab.ok(&w2, &["land"]);
+    assert_eq!(r["entry"]["state"], "landed", "{r}");
+    assert_eq!(lab.main_line("f.txt", 8), "eight");
+    assert_eq!(lab.main_line("f.txt", 2), "2", "taken out of w2 as well");
+    assert_eq!(lab.line(&w2, "f.txt", 2), "2");
 }

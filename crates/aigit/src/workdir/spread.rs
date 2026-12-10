@@ -62,8 +62,6 @@ pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<SpreadOutcome> {
         return Ok(SpreadOutcome::default());
     }
     let _lock = LockGuard::take(&store.dir.join(SPREAD_LOCK))?;
-    // Ensure `dropped` is up to date before checking rewritten baselines (M3).
-    store.reconcile()?;
     let Some((start_seen, start_main)) = due(store)? else {
         return Ok(SpreadOutcome::default());
     };
@@ -82,7 +80,7 @@ pub fn spread(store: &Store, skip: &[PathBuf]) -> Result<SpreadOutcome> {
             }
             TryOpen::Occupied => continue,
         };
-        match catch_up_outcome(store, &mut wd, None, start_seen.as_deref()) {
+        match catch_up_outcome(store, &mut wd, None) {
             Ok(CatchUpOutcome::CaughtUp) => {
                 brought.push(wt.root.to_string_lossy().into_owned());
             }

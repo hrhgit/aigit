@@ -254,10 +254,10 @@ fn recover_refuses_to_move_branch_when_worktree_reset_after_crash() {
     );
 }
 
-// W11.6 & W11.7: 安装主检出钩子写 aigit.mainHookChained，不再依赖脚本注释；旧安装重跑 init 补齐；
-// core.hooksPath 提示在 init 和 status 中都列全 post-commit 与 reference-transaction。
+// 安装主检出钩子只装 post-commit、写 aigit.mainHookChained；重跑 init 清掉旧版留下的
+// reference-transaction（有串联原钩子则还原），不动用户自己的钩子；core.hooksPath 只提 post-commit。
 #[test]
-fn main_hook_chained_config_backfills_old_install_and_hooks_path_lists_both() {
+fn init_installs_post_commit_only_and_strips_legacy_ref_transaction_hook() {
     let lab = Lab::empty("w11-mh-cfg");
     let repo = lab.repo();
     lab.git(
@@ -273,28 +273,57 @@ fn main_hook_chained_config_backfills_old_install_and_hooks_path_lists_both() {
         lab.git(&repo, &["config", "--local", "aigit.mainHookChained"]),
         "none"
     );
-    let ref_hook = fs::read_to_string(repo.join(".git/hooks/reference-transaction")).unwrap();
+    assert!(repo.join(".git/hooks/post-commit").is_file());
+    let ref_hook = repo.join(".git/hooks/reference-transaction");
     assert!(
-        !ref_hook.contains("only refs/heads/"),
-        "new reference-transaction script must not emit BRANCHES_ONLY comment:\n{ref_hook}"
+        !ref_hook.exists(),
+        "new init must not install reference-transaction hook"
     );
 
-    // Simulate legacy install (no config, old unchained hook with BRANCHES_ONLY comment).
+    // 1. Legacy standalone aigit reference-transaction hook is removed on re-init.
+    let legacy = "#!/bin/sh\n# aigit-moved-hook\nexit 0\n";
+    fs::write(&ref_hook, legacy).unwrap();
     lab.git(
         &repo,
-        &["config", "--local", "--unset", "aigit.mainHookChained"],
+        &[
+            "config",
+            "--local",
+            "aigit.mainHookChained",
+            "reference-transaction",
+        ],
     );
-    let legacy =
-        "#!/bin/sh\n# aigit-moved-hook\n# aigit: only refs/heads/ moves are looked at\nexit 0\n";
-    fs::write(repo.join(".git/hooks/reference-transaction"), legacy).unwrap();
-    let r = lab.ok(&repo, &["init"]);
-    assert_eq!(r["main_hook"]["moved"], "upgraded", "{r}");
+    lab.ok(&repo, &["init"]);
+    assert!(
+        !ref_hook.exists(),
+        "re-init must delete legacy standalone aigit reference-transaction hook"
+    );
     assert_eq!(
         lab.git(&repo, &["config", "--local", "aigit.mainHookChained"]),
         "none"
     );
 
-    // Setting core.hooksPath: both init JSON and status text list both hooks & "主检出钩子".
+    // 2. Legacy chained aigit reference-transaction hook restores the user's original hook.
+    let orig_body = "#!/bin/sh\n# user own ref hook\nexit 0\n";
+    let orig_backup = repo.join(".git/hooks/reference-transaction.aigit-orig");
+    fs::write(&orig_backup, orig_body).unwrap();
+    fs::write(
+        &ref_hook,
+        "#!/bin/sh\n# aigit-moved-hook\norig=\"$hook_dir/\"'reference-transaction.aigit-orig'\nexit 0\n",
+    )
+    .unwrap();
+    lab.ok(&repo, &["init"]);
+    assert_eq!(
+        fs::read_to_string(&ref_hook).unwrap(),
+        orig_body,
+        "re-init must restore chained original reference-transaction hook"
+    );
+    assert!(!orig_backup.exists(), "backup file must be moved back");
+
+    // 3. Re-init again leaves the restored non-aigit user hook untouched.
+    lab.ok(&repo, &["init"]);
+    assert_eq!(fs::read_to_string(&ref_hook).unwrap(), orig_body);
+
+    // 4. Setting core.hooksPath: init JSON and status text name post-commit only.
     let custom = lab.root.join("custom-hooks");
     fs::create_dir_all(&custom).unwrap();
     lab.git(
@@ -306,15 +335,15 @@ fn main_hook_chained_config_backfills_old_install_and_hooks_path_lists_both() {
     assert!(
         why.contains("主检出钩子")
             && why.contains("post-commit")
-            && why.contains("reference-transaction"),
-        "init why must list both hooks: {why}"
+            && !why.contains("reference-transaction"),
+        "init why must list post-commit only: {why}"
     );
     let st_text = lab.text(&repo, &["status", "--no-plugins"]);
     assert!(
         st_text.contains("主检出钩子")
             && st_text.contains("post-commit")
-            && st_text.contains("reference-transaction"),
-        "status text must list both hooks: {st_text}"
+            && !st_text.contains("reference-transaction"),
+        "status text must list post-commit only: {st_text}"
     );
 }
 

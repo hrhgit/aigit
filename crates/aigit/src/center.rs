@@ -10,7 +10,7 @@
 //!   `on-event` plugins, merge policy);
 //! - `refs/aigit/main` + mirrored branch refs and worktree list -> re-run
 //!   `mirror::align` / `workdir::close_gone` only when changed.
-use crate::{mainhook, mirror, plugin, workdir};
+use crate::{mirror, plugin, workdir};
 use aigit_core::error::Result;
 use aigit_core::platform::{self, FileIdentity, FileStamp};
 use aigit_core::store::{MAIN, Store};
@@ -99,17 +99,6 @@ impl CenterSession {
     /// On the first call (single command or first stream line), all checks run.
     /// On subsequent calls in a stream, only parts whose stamps changed are redone.
     pub fn prepare(&mut self) -> Result<&Store> {
-        self.prepare_inner(true)
-    }
-
-    /// Same as `prepare`, but skips `mirror::align` (used by `op: "advance"`
-    /// with `rewind: true` so pre-command intake does not move `refs/aigit/main`
-    /// before `base` is checked).
-    pub fn prepare_without_align(&mut self) -> Result<&Store> {
-        self.prepare_inner(false)
-    }
-
-    fn prepare_inner(&mut self, run_align: bool) -> Result<&Store> {
         if let Some(store) = self.store.as_ref()
             && platform::file_identity(&store.dir.join("state.db")) != self.db_id
         {
@@ -149,19 +138,15 @@ impl CenterSession {
         let main_changed = first || config_changed || self.main_stamp != cur_main;
         let wt_changed = first || config_changed || self.worktree_stamp.as_ref() != Some(&cur_wt);
 
-        if run_align {
-            if main_changed || wt_changed {
-                match mirror::align(store, false) {
-                    Ok(res) => self.align_result = res,
-                    Err(e) => {
-                        let name = &store.main_branch;
-                        eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
-                    }
+        if main_changed || wt_changed {
+            match mirror::align(store, false) {
+                Ok(res) => self.align_result = res,
+                Err(e) => {
+                    let name = &store.main_branch;
+                    eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
                 }
-                self.main_stamp = Some(read_main_stamp(store));
             }
-        } else {
-            self.main_stamp = None;
+            self.main_stamp = Some(read_main_stamp(store));
         }
         if wt_changed {
             if let Err(e) = workdir::close_gone(store) {
@@ -176,7 +161,7 @@ impl CenterSession {
     /// Single unified post-command / post-stream-line finish step:
     /// 1. Kick the queue/spread runner if queue work is due or `spread_seen != main`.
     /// 2. Kick event delivery if on-event plugins have undelivered events.
-    /// 3. Flush accumulated `refresh_errors` and `dropped` notices to stderr.
+    /// 3. Flush accumulated `refresh_errors` to stderr.
     pub fn finish(&mut self, opts: FinishOpts) {
         let Some(store) = self.store.as_ref() else {
             return;
@@ -190,11 +175,6 @@ impl CenterSession {
         }
         for error in store.take_refresh_errors() {
             eprintln!("aigit: 没能重算冲突：{}", error.message);
-        }
-        for said in store.take_dropped() {
-            if let Some(text) = mainhook::dropped_text(store, &said) {
-                eprintln!("{text}");
-            }
         }
     }
 

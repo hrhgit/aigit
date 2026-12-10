@@ -45,9 +45,19 @@ fn note(store: &Store) -> Option<Value> {
     serde_json::from_str(&text).ok()
 }
 
-pub(crate) fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value> {
+fn note_for_branch(store: &Store, branch: &str) -> Option<Value> {
     let name = store.main_branch.as_str();
-    note(store).filter(|n| n["name"] == name && n["main"] == main && n["branch"] == branch)
+    note(store).filter(|n| n["name"] == name && n["branch"] == branch)
+}
+
+pub(crate) fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value> {
+    note_for_branch(store, branch).filter(|n| n["main"] == main)
+}
+
+/// Whether `branch_note` already records the current `main_branch` at `branch`
+/// (used to avoid repeating the one-shot rewrite stderr notice across main moves).
+pub(crate) fn note_matches_branch(store: &Store, branch: &str) -> bool {
+    note_for_branch(store, branch).is_some()
 }
 
 /// Note applicable to read-only status display: exact `(name, main, branch)`
@@ -56,10 +66,7 @@ pub(crate) fn note_for(store: &Store, main: &str, branch: &str) -> Option<Value>
 /// and `land` do not flicker to silent `behind` before the runner's async
 /// `after_batch` `mirror::align` refreshes `branch_note.main`).
 fn note_for_display(store: &Store, main: &str, branch: &str, behind: bool) -> Option<Value> {
-    let n = note(store)?;
-    if n["name"] != store.main_branch.as_str() || n["branch"] != branch {
-        return None;
-    }
+    let n = note_for_branch(store, branch)?;
     if n["main"] == main {
         return Some(n);
     }
@@ -93,11 +100,6 @@ pub(crate) fn set_note(store: &Store, (main, branch): (&str, &str), n: Note<'_>)
     });
     if let Some(reason) = n.reason {
         value["reason"] = json!(reason);
-        if reason == "landing_outside"
-            && let Ok(Some(vouched)) = aigit_core::advance::configured_landings_from(store)
-        {
-            value["landings_from"] = json!(vouched);
-        }
     }
     if let Some(d) = &dir_str {
         value["dir"] = json!(d);
@@ -130,23 +132,22 @@ pub(crate) fn forget_note(store: &Store) -> Result<()> {
     Ok(())
 }
 
-/// Record `branch_seen:<main>` with an ordinary SQLite CAS write (never stronger
-/// than the git ref itself; power-cut loss is detected via reflog in `take_in`).
-pub(crate) fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<()> {
+/// Record `branch_seen:<main>` with an ordinary SQLite CAS write.
+/// Returns `true` when this call updated `branch_seen` from `was` to `at`.
+pub(crate) fn remember(store: &Store, was: Option<&str>, at: &str) -> Result<bool> {
     if was == Some(at) {
-        return Ok(());
+        return Ok(false);
     }
     test_pause("seen");
     let key = seen_key(store);
-    store.cas_meta(&key, was, at)?;
-    Ok(())
+    store.cas_meta(&key, was, at)
 }
 
 pub(crate) fn finish_seen(store: &Store, seen: Option<&str>, to: &str, sync_seen: bool) {
     if !sync_seen {
         return;
     }
-    if let Err(e) = remember(store, seen, to).and_then(|()| forget_note(store)) {
+    if let Err(e) = remember(store, seen, to).and_then(|_| forget_note(store)) {
         eprintln!(
             "aigit: 分支 {} 已前进，但没能更新对齐记录：{}",
             store.main_branch, e.message

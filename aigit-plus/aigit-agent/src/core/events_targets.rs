@@ -54,13 +54,6 @@ pub(super) fn resolve_targets(
         if let Some(c) = ev["change"].as_str() {
             changes.insert(c.to_string());
         }
-        if kind == Some(SubscribedEvent::LandingsDropped) {
-            for carrier in ev["data"]["carriers"].as_array().into_iter().flatten() {
-                if let Some(c) = carrier["change"].as_str() {
-                    changes.insert(c.to_string());
-                }
-            }
-        }
     }
 
     // Any change no state file has seen yet: ask aigit once for open dirs, then
