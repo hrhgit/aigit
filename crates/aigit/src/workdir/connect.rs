@@ -38,7 +38,7 @@ pub fn init_command(
     };
     let store = session.set_initialized(Store::init(&found, dir, main)?);
     ensure_maintenance_auto_off(&store.git)?;
-    mirror::align(store, false)?;
+    mirror::align(store, mirror::AlignMode::Foreground)?;
     let hook = mainhook::install(store, dir)?;
     let data = store.dir.to_string_lossy().into_owned();
     let branch = &store.main_branch;

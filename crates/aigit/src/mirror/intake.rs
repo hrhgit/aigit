@@ -47,7 +47,10 @@ fn warn_branch_rewritten(store: &Store, old: &str, new: &str) {
 /// Inspect `refs/aigit/main` vs `refs/heads/<main>` inside `branch.lock`.
 /// Forward/merge intake is returned as `IntakeStep::Advance` so `aigit_core::advance`
 /// and `reconcile` run OUTSIDE `branch.lock` (W25).
-fn inspect_intake_locked(store: &Store) -> Result<IntakeStep> {
+/// When `defer_rewrite` is true (background `queue run` / `plugin run`), a branch
+/// moved back or rewritten relative to `branch_seen` is left untouched for the next
+/// foreground command so the one-time stderr notice reaches a user instead of a log.
+fn inspect_intake_locked(store: &Store, defer_rewrite: bool) -> Result<IntakeStep> {
     let git = &store.git;
     let seen = store.meta(&seen_key(store))?;
     test_pause("look");
@@ -66,6 +69,9 @@ fn inspect_intake_locked(store: &Store) -> Result<IntakeStep> {
         return Ok(IntakeStep::Done(Looked {
             behind: Some((main, branch)),
         }));
+    }
+    if defer_rewrite && moved_back(store, seen.as_deref(), &branch).is_some() {
+        return Ok(IntakeStep::Done(Looked { behind: None }));
     }
     if git.is_ancestor(&branch, &main)? {
         let back = moved_back(store, seen.as_deref(), &branch);
@@ -167,13 +173,13 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
 }
 
 /// Run intake once (non-blocking when `!wait`). Returns `None` if `branch.lock` was busy.
-pub(super) fn take_in(store: &Store, wait: bool) -> Result<Option<Looked>> {
+pub(super) fn take_in(store: &Store, wait: bool, defer_rewrite: bool) -> Result<Option<Looked>> {
     let step = {
         let Some(_turn) = branch_lock(store, wait)? else {
             return Ok(None);
         };
         journal::recover(store)?;
-        inspect_intake_locked(store)?
+        inspect_intake_locked(store, defer_rewrite)?
     };
     let looked = match step {
         IntakeStep::Done(looked) => looked,
@@ -205,6 +211,6 @@ pub(crate) fn ensure_intake_synced(store: &Store) -> Result<()> {
     if seen.as_deref() == Some(branch.as_str()) {
         return Ok(());
     }
-    let _ = take_in(store, true)?;
+    let _ = take_in(store, true, false)?;
     Ok(())
 }

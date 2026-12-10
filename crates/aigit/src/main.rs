@@ -173,7 +173,14 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         Some(d) => std::path::absolute(d)?,
         None => std::env::current_dir()?,
     };
-    let session = session_slot.insert(CenterSession::new(dir.clone()));
+    let background = matches!(
+        cli.cmd,
+        Cmd::Queue { cmd: QueueCmd::Run }
+            | Cmd::Plugin {
+                cmd: PluginCmd::Run
+            }
+    );
+    let session = session_slot.insert(CenterSession::new(dir.clone(), background));
     let markers = matches!(cli.cmd, Cmd::Merge(_));
     match cli.cmd {
         Cmd::Init { main } => {
@@ -373,7 +380,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
                     let after = |store: &Store| -> mirror::AlignResult {
-                        match mirror::align(store, true) {
+                        match mirror::align(store, mirror::AlignMode::AfterBatch) {
                             Ok(res) => res,
                             Err(e) => {
                                 let name = &store.main_branch;

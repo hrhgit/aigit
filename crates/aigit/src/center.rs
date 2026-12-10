@@ -54,6 +54,7 @@ struct WorktreeStamp {
 /// Long- or short-lived center handle shared across single commands and stream lines.
 pub struct CenterSession {
     dir: PathBuf,
+    background: bool,
     store: Option<Store>,
     db_id: Option<FileIdentity>,
     config_stamp: Option<Vec<Option<FileStamp>>>,
@@ -65,9 +66,10 @@ pub struct CenterSession {
 }
 
 impl CenterSession {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, background: bool) -> Self {
         Self {
             dir,
+            background,
             store: None,
             db_id: None,
             config_stamp: None,
@@ -139,7 +141,12 @@ impl CenterSession {
         let wt_changed = first || config_changed || self.worktree_stamp.as_ref() != Some(&cur_wt);
 
         if main_changed || wt_changed {
-            match mirror::align(store, false) {
+            let mode = if self.background {
+                mirror::AlignMode::Background
+            } else {
+                mirror::AlignMode::Foreground
+            };
+            match mirror::align(store, mode) {
                 Ok(res) => self.align_result = res,
                 Err(e) => {
                     let name = &store.main_branch;

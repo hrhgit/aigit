@@ -25,7 +25,7 @@ pub fn answer(store: &Store, req: &Value) -> Result<Value> {
     let mut r = request::handle(store, req)?;
     if req["op"] == "advance"
         && r["advanced"] == true
-        && let Err(e) = crate::mirror::align(store, false)
+        && let Err(e) = crate::mirror::align(store, crate::mirror::AlignMode::Foreground)
     {
         let name = &store.main_branch;
         eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);

@@ -16,6 +16,19 @@ use std::path::PathBuf;
 
 pub(crate) use super::intake::ensure_intake_synced;
 
+/// Caller context for `align`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignMode {
+    /// Foreground command startup: handle branch resets/rewrites and report once to stderr.
+    Foreground,
+    /// Background worker startup (`queue run` / `plugin run`): leave resets/rewrites
+    /// untouched for the next foreground command so the stderr notice is not lost in logs.
+    Background,
+    /// Post-batch runner pass (`queue run` after a batch): leave resets/rewrites untouched,
+    /// bypass cached blocked notes, and retry if new landings arrive during advancing.
+    AfterBatch,
+}
+
 /// Result of `align`: reports any enlisted main checkout caught up to main, and any
 /// enlisted main checkout where catch-up already failed in this pass (so `run_queue`'s
 /// `spread` does not run `followCommand` a second time).
@@ -169,8 +182,10 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
 }
 
 /// One pass of `align`. Returns `(moved_to_main, pass_result)`.
-fn align_pass(store: &Store, after_batch: bool) -> Result<(Option<String>, AlignResult)> {
-    let Some(looked) = take_in(store, false)? else {
+fn align_pass(store: &Store, mode: AlignMode) -> Result<(Option<String>, AlignResult)> {
+    let defer_rewrite = mode != AlignMode::Foreground;
+    let after_batch = mode == AlignMode::AfterBatch;
+    let Some(looked) = take_in(store, false, defer_rewrite)? else {
         return Ok((None, AlignResult::default()));
     };
     if !follows(store) {
@@ -239,14 +254,15 @@ fn align_pass(store: &Store, after_batch: bool) -> Result<(Option<String>, Align
 }
 
 /// Align `refs/aigit/main` and `refs/heads/<main>`. Never waits on `branch.lock`
-/// (`Who::Follow` returns immediately when busy). When `after_batch` is `true` and
-/// a newer landing arrived while we were advancing (e.g. during a slow hook), loops
+/// (`Who::Follow` returns immediately when busy). In [`AlignMode::AfterBatch`],
+/// loops when a newer landing arrived while advancing (e.g. during a slow hook)
 /// so the branch finishes at the newest main without holding up landings.
-pub fn align(store: &Store, after_batch: bool) -> Result<AlignResult> {
+pub fn align(store: &Store, mode: AlignMode) -> Result<AlignResult> {
+    let after_batch = mode == AlignMode::AfterBatch;
     let mut result = AlignResult::default();
     let max_passes = if after_batch { 4 } else { 1 };
     for _ in 0..max_passes {
-        let (moved_main, pass) = align_pass(store, after_batch)?;
+        let (moved_main, pass) = align_pass(store, mode)?;
         if pass.caught_up.is_some() {
             result.caught_up = pass.caught_up;
         }
