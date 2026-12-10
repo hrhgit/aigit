@@ -131,7 +131,7 @@ fn install_script_upgrade_drops_removed_readfs_and_reports_it() {
     assert!(!root.join("0.2.0/bin/aigit-readfs").exists());
     assert!(root.join("0.1.0/bin/aigit-readfs").is_file());
     assert!(
-        out.contains("aigit-readfs") && out.contains("0.1.0") && out.contains("0.2.0"),
+        out.contains("版本 0.2.0 不包含上一版 0.1.0") && out.contains("aigit-readfs"),
         "upgrade output must report removed aigit-readfs: {out}"
     );
 
@@ -237,7 +237,7 @@ fn install_script_keep_one_and_force_reinstall_report_removed_readfs() {
             .exists()
     );
     assert!(
-        out.contains("aigit-readfs"),
+        out.contains("重装后的版本 0.1.0") && out.contains("aigit-readfs"),
         "--force reinstall must report removed aigit-readfs: {out}"
     );
 }
