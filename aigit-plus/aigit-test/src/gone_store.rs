@@ -22,7 +22,6 @@ pub struct GoneHeld {
 pub struct GoneTarget {
     pub display_name: String,
     pub told_dir: String,
-    pub told_change: Option<String>,
 }
 
 /// Parameters for inserting a new row into `gone_alarms`.
@@ -36,7 +35,6 @@ pub struct NewGoneAlarm<'a> {
     pub added_tests: &'a [String],
     pub held: Option<&'a GoneHeld>,
     pub told_dir: Option<&'a str>,
-    pub told_change: Option<&'a str>,
 }
 
 /// One persisted `tests_gone` alarm in `gone_alarms`.
@@ -57,7 +55,6 @@ pub struct GoneAlarm {
     pub held_dir: Option<String>,
     pub held_change: Option<String>,
     pub told_dir: Option<String>,
-    pub told_change: Option<String>,
 }
 
 impl StateDb {
@@ -89,7 +86,6 @@ impl StateDb {
                 added_tests,
                 held,
                 told_dir: None,
-                told_change: None,
             },
         )?;
         let _ = prune_expired_gone_alarms_tx(&tx, cutoff)?;
@@ -103,7 +99,7 @@ impl StateDb {
             "SELECT id, block_key, display_name, commit_sha, text,
                     gone_tests, skipped_tests, added_tests, created_at,
                     held_text, held_reason, held_paths, held_dir, held_change,
-                    told_dir, told_change
+                    told_dir
              FROM gone_alarms
              WHERE created_at >= ?1
              ORDER BY created_at ASC, id ASC",
@@ -129,7 +125,6 @@ impl StateDb {
                 held_dir: r.get(12)?,
                 held_change: r.get(13)?,
                 told_dir: r.get(14)?,
-                told_change: r.get(15)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -156,8 +151,8 @@ pub(crate) fn add_gone_alarm_tx(tx: &Transaction<'_>, a: &NewGoneAlarm<'_>) -> R
             block_key, display_name, commit_sha, text,
             gone_tests, skipped_tests, added_tests, created_at,
             held_text, held_reason, held_paths, held_dir, held_change,
-            told_dir, told_change
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            told_dir
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         params![
             a.block_key,
             a.display_name,
@@ -173,7 +168,6 @@ pub(crate) fn add_gone_alarm_tx(tx: &Transaction<'_>, a: &NewGoneAlarm<'_>) -> R
             a.held.and_then(|h| h.dir.as_deref()),
             a.held.and_then(|h| h.change.as_deref()),
             a.told_dir,
-            a.told_change,
         ],
     )?;
     Ok(tx.last_insert_rowid())
@@ -186,7 +180,7 @@ pub(crate) fn mark_gone_alarm_held_tx(
 ) -> Result<()> {
     tx.execute(
         "UPDATE gone_alarms
-            SET told_dir=NULL, told_change=NULL,
+            SET told_dir=NULL,
                 held_text=?1, held_reason=?2, held_paths=?3, held_dir=?4, held_change=?5
           WHERE id=?6",
         params![
@@ -201,21 +195,20 @@ pub(crate) fn mark_gone_alarm_held_tx(
     Ok(())
 }
 
-/// Return every distinct `(display_name, told_dir, told_change)` that had a
+/// Return every distinct `(display_name, told_dir)` that had a
 /// `tests_gone` note delivered for `block_key` (used before deleting a block).
 pub(crate) fn list_block_gone_targets_tx(
     tx: &Transaction<'_>,
     block_key: &str,
 ) -> Result<Vec<GoneTarget>> {
     let mut stmt = tx.prepare(
-        "SELECT DISTINCT display_name, told_dir, told_change
+        "SELECT DISTINCT display_name, told_dir
          FROM gone_alarms WHERE block_key=?1 AND told_dir IS NOT NULL",
     )?;
     let rows = stmt.query_map([block_key], |r| {
         Ok(GoneTarget {
             display_name: r.get(0)?,
             told_dir: r.get(1)?,
-            told_change: r.get(2)?,
         })
     })?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -234,7 +227,7 @@ pub(crate) fn resolve_restored_gone_alarms_tx(
         .map(|c| c.name.as_str())
         .collect();
     let mut stmt = tx.prepare(
-        "SELECT id, display_name, gone_tests, skipped_tests, told_dir, told_change
+        "SELECT id, display_name, gone_tests, skipped_tests, told_dir
          FROM gone_alarms WHERE block_key=?1",
     )?;
     let mut to_remove = Vec::new();
@@ -247,7 +240,6 @@ pub(crate) fn resolve_restored_gone_alarms_tx(
         let skipped: Vec<String> =
             serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default();
         let told_dir: Option<String> = r.get(4)?;
-        let told_change: Option<String> = r.get(5)?;
         if (!gone.is_empty() || !skipped.is_empty())
             && gone
                 .iter()
@@ -259,7 +251,6 @@ pub(crate) fn resolve_restored_gone_alarms_tx(
                 candidates.insert(GoneTarget {
                     display_name,
                     told_dir: dir,
-                    told_change,
                 });
             }
         }
@@ -285,7 +276,7 @@ pub(crate) fn prune_expired_gone_alarms_tx(
     cutoff: i64,
 ) -> Result<Vec<GoneTarget>> {
     let mut stmt = tx.prepare(
-        "SELECT DISTINCT block_key, display_name, told_dir, told_change
+        "SELECT DISTINCT block_key, display_name, told_dir
          FROM gone_alarms WHERE created_at < ?1 AND told_dir IS NOT NULL",
     )?;
     let candidates = stmt
@@ -295,7 +286,6 @@ pub(crate) fn prune_expired_gone_alarms_tx(
                 GoneTarget {
                     display_name: r.get(1)?,
                     told_dir: r.get(2)?,
-                    told_change: r.get(3)?,
                 },
             ))
         })?

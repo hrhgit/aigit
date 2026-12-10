@@ -21,8 +21,7 @@ const BLOCK_COLUMNS: &str = "block_key, display_name, last_passed_commit, last_t
     state, first_failed_commit, last_good_commit, culprit_commit, culprit_change, culprit_dir, \
     culprit_external, told_dir, subsequent_failures, timed_out, output_tail, alarm_text, \
     alarm_since, held_text, held_reason, held_paths, held_since, updated_at, \
-    failed_tests, report_error, report_error_since, told_change, failed_files, cases_commit, \
-    told_mail_id, told_mail_box, read_set_at";
+    failed_tests, report_error, report_error_since, failed_files, cases_commit, read_set_at";
 
 /// Exclusive OS file lock held by the single running worker or foreground `run`.
 /// Automatically released by the OS if the holding process crashes or is killed.
@@ -96,8 +95,7 @@ pub struct BlockRecord {
     pub culprit_change: Option<String>,
     pub culprit_dir: Option<String>,
     pub culprit_external: bool,
-    /// Where the words went: the directory, or `<machine>:<path>` for one
-    /// on another machine, told through `aigit upstream at` (`told_change`).
+    /// Where the words went: the local working directory.
     pub told_dir: Option<String>,
     pub subsequent_failures: u32,
     pub timed_out: bool,
@@ -112,18 +110,10 @@ pub struct BlockRecord {
     pub failed_tests: Vec<String>,
     pub report_error: Option<String>,
     pub report_error_since: Option<i64>,
-    /// The change whose directory, on another machine, was told through
-    /// the multi-machine mailbox (`None`: told here).
-    pub told_change: Option<String>,
     /// JUnit `file` paths from the failing test cases, preserved for resends.
     pub failed_files: Vec<String>,
     /// Main commit whose JUnit report last synced `test_cases` for this block.
     pub cases_commit: Option<String>,
-    /// Last `aigit-upstream` mailbox letter ID sent for this block's remote `--todo`
-    /// or `--main` confirmation (`None` for local targets or before first mailbox send).
-    pub told_mail_id: Option<i64>,
-    /// Persistent `mail_box` UUID paired with `told_mail_id` so rebuilt mailboxes never collide (S19).
-    pub told_mail_box: Option<String>,
     /// Unix timestamp when a passing run last recorded this block's read set (`None` = cold start).
     pub read_set_at: Option<i64>,
 }
@@ -388,7 +378,7 @@ pub(crate) fn set_meta_tx(tx: &Transaction<'_>, key: &str, value: &str) -> Resul
 }
 
 pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<()> {
-    let marks = (1..=31)
+    let marks = (1..=28)
         .map(|i| format!("?{i}"))
         .collect::<Vec<_>>()
         .join(",");
@@ -421,11 +411,8 @@ pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<(
             serde_json::to_string(&b.failed_tests)?,
             b.report_error,
             b.report_error_since,
-            b.told_change,
             serde_json::to_string(&b.failed_files)?,
             b.cases_commit,
-            b.told_mail_id,
-            b.told_mail_box,
             b.read_set_at,
         ],
     )?;
@@ -435,7 +422,7 @@ pub(crate) fn upsert_block_tx(tx: &Transaction<'_>, b: &BlockRecord) -> Result<(
 fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
     let raw_paths: String = r.get(19)?;
     let raw_failed: String = r.get(22)?;
-    let raw_files: String = r.get(26)?;
+    let raw_files: String = r.get(25)?;
     Ok(BlockRecord {
         block_key: r.get(0)?,
         display_name: r.get(1)?,
@@ -462,12 +449,9 @@ fn row_to_block(r: &rusqlite::Row<'_>) -> rusqlite::Result<BlockRecord> {
         failed_tests: serde_json::from_str(&raw_failed).unwrap_or_default(),
         report_error: r.get(23)?,
         report_error_since: r.get(24)?,
-        told_change: r.get(25)?,
         failed_files: serde_json::from_str(&raw_files).unwrap_or_default(),
-        cases_commit: r.get(27)?,
-        told_mail_id: r.get(28)?,
-        told_mail_box: r.get(29)?,
-        read_set_at: r.get(30)?,
+        cases_commit: r.get(26)?,
+        read_set_at: r.get(27)?,
     })
 }
 

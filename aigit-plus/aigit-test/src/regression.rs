@@ -11,7 +11,7 @@ use crate::case_store::{GoneHeld, StoredTestCase};
 use crate::config::TestUnit;
 use crate::git::trailers;
 use crate::junit::{CaseStatus, TestCase};
-use crate::notify::{self, Target};
+use crate::notify;
 use crate::state::StateDb;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -136,8 +136,7 @@ pub fn failed_tests_for_run(
 /// How a newly detected `tests_gone` note should be delivered after round commit.
 pub enum GoneDelivery {
     Send {
-        target: Target,
-        display_dir: String,
+        dir: String,
         change: String,
         text: String,
         paths: Vec<String>,
@@ -245,22 +244,21 @@ fn plan_gone_delivery(
             reason: "external_commit".to_string(),
         });
     };
-    let target = match notify::target_of(ctx.repo, &change) {
-        Ok(t) => t,
-        Err(reason) => {
+    let dir = match notify::dir_of(ctx.repo, &change) {
+        Ok(dir) => dir,
+        Err(miss) => {
             return GoneDelivery::Hold(GoneHeld {
-                dir: None,
+                dir: miss.path,
                 change: Some(change),
                 paths,
                 text,
-                reason: reason.to_string(),
+                reason: miss.reason.to_string(),
             });
         }
     };
-    let display_dir = crate::deliver::display_dir(&target);
     if paths.is_empty() {
         return GoneDelivery::Hold(GoneHeld {
-            dir: Some(display_dir),
+            dir: Some(dir),
             change: Some(change),
             paths,
             text,
@@ -268,8 +266,7 @@ fn plan_gone_delivery(
         });
     }
     GoneDelivery::Send {
-        target,
-        display_dir,
+        dir,
         change,
         text,
         paths,

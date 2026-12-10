@@ -12,7 +12,7 @@ use crate::deliver::{self, PendingBlock, PendingGoneSend, PendingTell};
 use crate::engine::UnitSummary;
 use crate::git::{Repo, short_id};
 use crate::gone_store::{self, NewGoneAlarm};
-use crate::notify::{self, TELL_KEY, Target};
+use crate::notify::{self, TELL_KEY};
 use crate::readset::{self, Touched};
 use crate::regression::{self, GoneDelivery, PassingReportPlan};
 use crate::state::{self, BlockRecord, StateDb};
@@ -34,8 +34,8 @@ pub(crate) struct RoundPlan {
     pub upserts: BTreeMap<String, BlockRecord>,
     pub read_updates: Vec<ReadUpdate>,
     pub passing_reports: Vec<PassingReportPlan>,
-    pub changed_dirs: BTreeSet<Target>,
-    pub new_blocks: BTreeMap<Target, Vec<PendingBlock>>,
+    pub changed_dirs: BTreeSet<String>,
+    pub new_blocks: BTreeMap<String, Vec<PendingBlock>>,
     pub pending_tells: Vec<PendingTell>,
     pub full_cmd_passed: bool,
     pub passed: bool,
@@ -47,7 +47,7 @@ pub(crate) fn mark_passed_record(
     rec: BlockRecord,
     commit: &str,
     report_error_update: Option<Option<String>>,
-) -> (BlockRecord, Option<Target>) {
+) -> (BlockRecord, Option<String>) {
     let was_told = deliver::told_to(&rec);
     let mut fresh = rec.restart("ok");
     fresh.last_passed_commit = Some(commit.to_string());
@@ -83,7 +83,7 @@ pub(crate) fn finalize_round(
     existing: &BTreeMap<String, BlockRecord>,
     pruned_keys: &BTreeSet<String>,
     units: &[TestUnit],
-    told: &BTreeSet<Target>,
+    told: &BTreeSet<String>,
     main_commit: &str,
     is_new_commit: bool,
     round: &mut RoundPlan,
@@ -135,13 +135,12 @@ pub(crate) fn finalize_round(
     }
     round.passed = !active_failing;
 
-    for target in told.union(&round.changed_dirs) {
-        let sync = round.changed_dirs.contains(target) || round.new_blocks.contains_key(target);
-        let new_blocks = round.new_blocks.remove(target).unwrap_or_default();
+    for dir in told.union(&round.changed_dirs) {
+        let sync = round.changed_dirs.contains(dir) || round.new_blocks.contains_key(dir);
+        let new_blocks = round.new_blocks.remove(dir).unwrap_or_default();
         round.pending_tells.push(PendingTell {
-            target_dir: target.dir.clone(),
+            target_dir: dir.clone(),
             tell_key: TELL_KEY.to_string(),
-            target_change: target.via.clone(),
             action: if sync { "sync" } else { "confirm" }.to_string(),
             main_commit: main_commit.to_string(),
             new_blocks,
@@ -205,7 +204,6 @@ pub(crate) fn commit_round(
                 &PendingTell {
                     target_dir: t.told_dir,
                     tell_key: notify::gone_key(&t.display_name),
-                    target_change: t.told_change,
                     action: "gone_clear".to_string(),
                     main_commit: String::new(),
                     new_blocks: Vec::new(),
@@ -282,13 +280,11 @@ fn commit_gone_plan(
                     added_tests: &g.added,
                     held: Some(held),
                     told_dir: None,
-                    told_change: None,
                 },
             )?;
         }
         GoneDelivery::Send {
-            target,
-            display_dir,
+            dir,
             change,
             text,
             paths,
@@ -304,23 +300,21 @@ fn commit_gone_plan(
                     skipped_tests: &g.skipped,
                     added_tests: &g.added,
                     held: None,
-                    told_dir: Some(&target.dir),
-                    told_change: target.via.as_deref(),
+                    told_dir: Some(dir),
                 },
             )?;
             let payload = serde_json::to_string(&PendingGoneSend {
                 alarm_id,
                 text: text.clone(),
                 paths: paths.clone(),
-                display_dir: display_dir.clone(),
+                dir: dir.clone(),
                 change: change.clone(),
             })?;
             deliver::upsert_pending_tell_tx(
                 tx,
                 &PendingTell {
-                    target_dir: target.dir.clone(),
+                    target_dir: dir.clone(),
                     tell_key: notify::gone_key(&g.display_name),
-                    target_change: target.via.clone(),
                     action: "gone_send".to_string(),
                     main_commit: main_commit.to_string(),
                     new_blocks: Vec::new(),

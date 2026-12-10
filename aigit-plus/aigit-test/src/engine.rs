@@ -10,8 +10,8 @@ use crate::config::{Config, TestUnit};
 use crate::coverage;
 use crate::deliver::{self, PendingBlock};
 use crate::git::Repo;
+use crate::notify;
 pub use crate::notify::describe_problem;
-use crate::notify::{self, Target};
 use crate::regression;
 use crate::round_commit::{
     ReadUpdate, RoundPlan, commit_round, finalize_round, mark_passed_record, maybe_set_alarm,
@@ -93,7 +93,7 @@ pub fn test_commit(
         ctx.fresh = true;
         ctx.clean = true;
     }
-    let (told, marked_checking) = mark_checking_if_new(repo, db, &existing, is_new_commit);
+    let told = mark_checking_if_new(repo, &existing, is_new_commit);
     let mut round = match run_units(
         &mut ctx,
         &units,
@@ -104,13 +104,7 @@ pub fn test_commit(
     ) {
         Ok(res) => res,
         Err(e) => {
-            deliver::release_checking_on_error(
-                repo,
-                db,
-                config,
-                &marked_checking,
-                last_tested.as_deref(),
-            );
+            deliver::release_checking_on_error(repo, db, config, &told, last_tested.as_deref());
             return Err(e);
         }
     };
@@ -213,18 +207,13 @@ fn plan_refresh(
     )
 }
 
-/// Returns `(all_told_targets, targets_marked_checking)`.
-/// For remote mailbox targets (`target.via.is_some()`), only sends `--checking`
-/// after confirming via `mail show` that the previous letter finished `done`
-/// (avoiding phantom `--checking` on `aborted`/`new`/`dir_gone` targets, M10).
+/// Mark every local directory currently told about a failing block as `--checking`.
 fn mark_checking_if_new(
     repo: &Repo,
-    db: &StateDb,
     existing: &BTreeMap<String, BlockRecord>,
     is_new_commit: bool,
-) -> (BTreeSet<Target>, BTreeSet<Target>) {
+) -> BTreeSet<String> {
     let mut told = BTreeSet::new();
-    let mut checked = BTreeSet::new();
     if is_new_commit {
         told.extend(
             existing
@@ -232,24 +221,11 @@ fn mark_checking_if_new(
                 .filter(|b| b.state == "failing")
                 .filter_map(deliver::told_to),
         );
-        for target in &told {
-            let should_check = if target.via.is_some() {
-                deliver::target_mail_ref(db, &target.dir)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|m| {
-                        notify::check_mail(repo, target, &m) == Some(notify::MailState::Done)
-                    })
-            } else {
-                true
-            };
-            if should_check {
-                notify::mark_checking(repo, target);
-                checked.insert(target.clone());
-            }
+        for dir in &told {
+            notify::mark_checking(repo, dir);
         }
     }
-    (told, checked)
+    told
 }
 
 fn write_note_if_changed(
@@ -272,7 +248,7 @@ fn write_note_if_changed(
 struct FailedEval {
     rec: BlockRecord,
     summary: UnitSummary,
-    delivery: Option<(Target, PendingBlock)>,
+    delivery: Option<(String, PendingBlock)>,
 }
 
 /// Evaluate `units` on `main_commit` without mutating `block_state`,
@@ -471,7 +447,7 @@ fn apply_bisect_result<F>(
     main_outcome: RunOutcome,
     bisected: BisectResult,
     failed_from: F,
-) -> Result<(UnitSummary, Option<(Target, PendingBlock)>)>
+) -> Result<(UnitSummary, Option<(String, PendingBlock)>)>
 where
     F: Fn(&RunOutcome) -> Result<(Vec<String>, Vec<String>)>,
 {
@@ -545,7 +521,7 @@ fn continue_failing<F>(
     is_new_commit: bool,
     outcome: RunOutcome,
     failed_from: F,
-) -> Result<Option<(Target, PendingBlock)>>
+) -> Result<Option<(String, PendingBlock)>>
 where
     F: Fn(&RunOutcome) -> Result<(Vec<String>, Vec<String>)>,
 {

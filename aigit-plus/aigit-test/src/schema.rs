@@ -55,11 +55,8 @@ CREATE TABLE IF NOT EXISTS block_state (
     failed_tests TEXT NOT NULL DEFAULT '[]',
     report_error TEXT,
     report_error_since INTEGER,
-    told_change TEXT,
     failed_files TEXT NOT NULL DEFAULT '[]',
     cases_commit TEXT,
-    told_mail_id INTEGER,
-    told_mail_box TEXT,
     read_set_at INTEGER
 );
 CREATE TABLE IF NOT EXISTS cache (
@@ -97,8 +94,7 @@ CREATE TABLE IF NOT EXISTS gone_alarms (
     held_paths TEXT NOT NULL DEFAULT '[]',
     held_dir TEXT,
     held_change TEXT,
-    told_dir TEXT,
-    told_change TEXT
+    told_dir TEXT
 );
 CREATE INDEX IF NOT EXISTS gone_alarms_time ON gone_alarms(created_at);
 CREATE TABLE IF NOT EXISTS read_sets (
@@ -118,7 +114,6 @@ CREATE TABLE IF NOT EXISTS uncovered (
 CREATE TABLE IF NOT EXISTS pending_tells (
     target_dir TEXT NOT NULL,
     tell_key TEXT NOT NULL,
-    target_change TEXT,
     action TEXT NOT NULL,
     main_commit TEXT NOT NULL,
     new_blocks TEXT NOT NULL DEFAULT '[]',
@@ -203,11 +198,8 @@ fn migrate_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         ("block_state", "failed_tests", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "report_error", "TEXT"),
         ("block_state", "report_error_since", "INTEGER"),
-        ("block_state", "told_change", "TEXT"),
         ("block_state", "failed_files", "TEXT NOT NULL DEFAULT '[]'"),
         ("block_state", "cases_commit", "TEXT"),
-        ("block_state", "told_mail_id", "INTEGER"),
-        ("block_state", "told_mail_box", "TEXT"),
         ("block_state", "read_set_at", "INTEGER"),
         ("cache", "report_error", "TEXT"),
         ("cache", "report_cases", "TEXT"),
@@ -217,7 +209,6 @@ fn migrate_columns(tx: &Transaction<'_>) -> rusqlite::Result<()> {
         ("gone_alarms", "held_dir", "TEXT"),
         ("gone_alarms", "held_change", "TEXT"),
         ("gone_alarms", "told_dir", "TEXT"),
-        ("gone_alarms", "told_change", "TEXT"),
     ];
     for &(table, col, def) in migrations {
         if !has_column(tx, table, col)? {
@@ -344,12 +335,10 @@ mod tests {
         let db = StateDb::open_if_exists(&dir).unwrap().unwrap();
         assert!(db.list_gone_alarms(0).unwrap().is_empty());
 
-        // `block:a` had `test_cases` and `read_sets` -> both backfilled; `told_mail_id` defaults to `None`.
+        // `block:a` had `test_cases` and `read_sets` -> both backfilled.
         let a = db.get_block("block:a").unwrap().unwrap();
         assert_eq!(a.cases_commit.as_deref(), Some("c0"));
         assert_eq!(a.read_set_at, Some(100));
-        assert_eq!(a.told_mail_id, None);
-        assert_eq!(a.told_mail_box, None);
         // `block:b` had neither -> both stay `None`.
         let b = db.get_block("block:b").unwrap().unwrap();
         assert_eq!(b.cases_commit, None);
@@ -449,6 +438,6 @@ mod tests {
             schema_mark_for(2, "CREATE TABLE t(id INTEGER);"),
             0x5e8f_0ba2
         );
-        assert_eq!(schema_mark(), 0x0e8e_202a);
+        assert_eq!(schema_mark(), 0x5632_4e0e);
     }
 }

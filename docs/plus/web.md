@@ -1,12 +1,12 @@
 # 网页总览（`aigit-web`）
 
-第一版（只看不动手）和第二版（能动手）都已做，在 `aigit-plus/aigit-web`。负责人 2026-12-07 定的：多机同步配一个网页前端，原来排在最后的“给人看的总览”一起做进去。
+第一版（只看不动手）和第二版（能动手）都已做，在 `aigit-plus/aigit-web`。
 
-几台机器、几个人、几十个 agent 同时干活时，在某一台机器上敲命令看不全，也不好盯。网页把整个仓库的情况摆在一页上，有变化马上刷新。
+多个工作目录、几十个 agent 同时干活时，在某一个目录里敲命令看不全，也不好盯。网页把整个仓库的情况摆在一页上，有变化马上刷新。
 
 ## 形状
 
-- 一个插件，常驻服务（插件可以常驻，见 `AGENTS.md`），不进内核，也不属于 `aigit-upstream`：单机也能用；接了上游，本机中心里已经有别的机器的版本，同一个页面就看得到所有机器。
+- 一个插件，常驻服务（插件可以常驻，见 `AGENTS.md`），不进内核：单机多目录就能直接用；仓库里若已有别处记进来的改动，也会按机器分组列出来。
 - 哪台机器都能跑。几个人共用一个服务器时，跑在服务器上，大家看同一个页面。
 - 只经命令和 JSON 拿数据：`aigit ls`、`aigit show`、`aigit dirs`、`aigit queue ls`、`aigit agent status --json`、各插件的 `status --json`（统一的 `alarms`、`held` 字段，见 `../ideas.md` 的“统一的报警出口”），主干和它上面的说明直接读 git。服务后台跑 `aigit events --wait` 监听新事件并推给页面（不登记 `aigit.onEvent`），页面不轮询。
 - 页面和脚本编进程序里，`cargo build` 就能出，不引入另一套前端构建工具。
@@ -43,7 +43,7 @@
 
 第 5 条和动手的别的测试在 `aigit-plus/aigit-web/tests/act.rs`（默认级）：在两个一样的仓库里各落地一次，一个用 `aigit land`、一个从网页，主干的树、落地提交的标题、落地次数、内核记下的事件都一样。
 
-第一版的测试在 `aigit-plus/aigit-web/tests/web.rs`（默认级）：1 用一台机器上三个目录、经请求接口记进来的一个别的机器上的改动；2、4 用假的插件（改它的 `status` 输出）；3 停掉服务时记几个版本，重连后补上的序号正好是中间那些。第 1 条“两台机器”的真场景等 `aigit-upstream` 做了再补。
+第一版的测试在 `aigit-plus/aigit-web/tests/web.rs`（默认级）：1 用一台机器上三个目录、经请求接口记进来的一个别的机器上的改动；2、4 用假的插件（改它的 `status` 输出）；3 停掉服务时记几个版本，重连后补上的序号正好是中间那些。
 
 ## 第一版怎么做的
 
@@ -57,7 +57,7 @@
 | `aigit web stop` | 带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉；同时撤掉旧版遗留的 `aigit.onEvent = web` |
 | `aigit web status` | 是否已登记（`installed`）、在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |
 
-每个仓库一个服务，照 `upstream/README.md` 的本机服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。占锁后先写 `"state": "starting"` 和当前进程号到 `web/server.json`（用带进程号的临时文件 `sync_all` 后改名），整理完第一份总览再写成 `"state": "ready"` 和地址、口令；`start`、`stop`、`status` 在启动窗口里按真实进程号处理，不读崩溃留下的旧 `server.json`。日志在 `web/server.log`。服务不登记 `aigit.onEvent`，停服后没有事件钩子空跑。
+每个仓库一个服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。占锁后先写 `"state": "starting"` 和当前进程号到 `web/server.json`（用带进程号的临时文件 `sync_all` 后改名），整理完第一份总览再写成 `"state": "ready"` 和地址、口令；`start`、`stop`、`status` 在启动窗口里按真实进程号处理，不读崩溃留下的旧 `server.json`。日志在 `web/server.log`。服务不登记 `aigit.onEvent`，停服后没有事件钩子空跑。
 
 服务锚定在稳定的主仓库顶层（普通仓库）或 git 公共目录（裸仓库）里跑命令，不绑在可删除的附属工作目录上。只跑看中心的命令，不跑 `aigit status`：它看的是一个目录，用不着。
 
@@ -76,7 +76,7 @@
 - 后台监听线程直接跑内核的 `aigit events --since N --wait 30 --json`，有新事件就叫醒拿数据的线程；停服时立刻终止正在等待的子进程，不留孤儿进程。有页面连着时，被事件叫醒或到了 `refresh` 秒，就从记着的序号起读新事件（`aigit events --since`），一个个推出去，再整理一遍总览，变了才推；一阵连着来的事件等 150 毫秒合成一次。没有页面连着时暂停周期重看，有事件只记脏，等有页面连上来或查 `/api/state` 时按需补刷一次（同时核对一次最新事件序号，不等监听轮询间隔）。
 - 为什么还要隔一阵重看：插件的状态（测试测完了、会话忙闲、话送出去了）变了不发事件。只是服务在有页面打开时重看，页面不轮询。要省掉它，得给插件补一个“状态变了”的事件出口，这一版没做。
 - 每个进行中的改动跑一次 `aigit show`、对它最新的一版跑一次 `git diff-tree` 列文件（最多 200 个）；`ls` 里字段未变、本地目录列表未变化、未超过 60 秒且无新事件提到它（且读事件未出错）时用上次的，不重跑。补查旧落地的缓存也有上限（256 条）。
-- 要问的插件：登记在 `aigit.preLand`、`aigit.onEvent` 里的，加上 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver`、`upstream` 里经 `aigit-plugin-kit` 按 `aigit.<名字>.program`、`aigit.pluginPath`、`PATH` 找到程序的，几个一起问。找不到、或者它说 `installed: false`，算没装；装了但没成，算坏了，报在 `errors` 里。一条命令最多等 10 秒。
+- 要问的插件：登记在 `aigit.preLand`、`aigit.onEvent` 里的，加上 `agent`、`test`、`crosscheck`、`bigfile`、`mergedriver` 里经 `aigit-plugin-kit` 按 `aigit.<名字>.program`、`aigit.pluginPath`、`PATH` 找到程序的，几个一起问。找不到、或者它说 `installed: false`，算没装；装了但没成，算坏了，报在 `errors` 里。一条命令最多等 10 秒。
 - 页面用 SSE 连着 `GET /api/stream`（同时最多 128 个连接，满时回 503）。事件带 `id`（aigit 的事件序号），总览不带。浏览器断线重连时带上最后一个 `Last-Event-ID`（自己重连时用 `?since=`），服务从中心补上中间的事件，再给现在的总览。事件存在中心里、不在服务里，所以服务重启过也补得上，不丢不重。补到一半读不出来时推一条 `gap`，页面上说明。
 
 ### 接口

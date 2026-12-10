@@ -32,4 +32,4 @@
 - **叫醒（`wake`）与口令（`token`）**：会话闲着时从外面开一轮把话交过去。
 - **主 agent／子 agent／子 agent 的子 agent**：统一不再使用“子会话”“孙会话”。
 - **快照（`Snapshot`）、局部读记录（`looklog`）、话（`Note`）、模板（`texts`）**：
-  `Place` 仅指本地工作目录；kit 中表示本机/远端改动的类型为 `Side`。
+  `Place` 仅指本地工作目录。

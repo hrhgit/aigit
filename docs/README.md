@@ -64,7 +64,7 @@
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
 | `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步） |
 | `cow/` | `aigit-readfs cow`：写时复制的工作目录。`README.md` 讲分层、开目录与构建实测；`follow.md` 讲 `cow connect`/`unmount`/`prune`、下层锁协议与在线跟主干；`lifecycle.md` 讲统一收场、挂载点认领、层身份核对、配置读法与安全校验 |
-| `upstream/README.md` | `aigit-upstream`：几台机器、几个人共用一个主干（第一版已做） |
-| `upstream/impl.md` | `aigit-upstream` 这一版怎么做的：线上说什么、一次同步做什么、命令和配置、量到的数 |
-| `upstream/gaps.md` | Lean 模型找出的多机同步缺口怎么定的：信箱只跑一次、请求号过期、取消、结果和事件位置存在哪、本机不落地、主干被退回 |
-| `web.md` | `aigit-web`：网页总览，多机同步的前端（第一版只看、第二版能动手，都已做） |
+| `upstream/README.md` | `aigit-upstream`：多机同步（已停用，搁置重做，见 `plan.md`） |
+| `upstream/impl.md` | `aigit-upstream` 停用前的实现记录（不编、不测、不打包） |
+| `upstream/gaps.md` | Lean 模型找出的多机同步缺口记录（供重做参考） |
+| `web.md` | `aigit-web`：网页总览（第一版只看、第二版能动手，都已做） |

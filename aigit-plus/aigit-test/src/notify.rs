@@ -3,19 +3,8 @@
 use crate::engine::UnitSummary;
 use crate::git::{Repo, short_id};
 use crate::state::BlockRecord;
-use aigit_plugin_kit::aigit::{
-    self, MailExpect, TellAction, TellOutcome, TellReport, TellReq, TellTarget,
-};
+use aigit_plugin_kit::aigit::{self, TellAction, TellReport, TellReq, TellTarget};
 use aigit_plugin_kit::notes;
-
-pub use aigit::MailState;
-
-/// Identity of a remote `aigit-upstream` mailbox letter (`id` + persistent `mail_box` UUID).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MailRef {
-    pub id: i64,
-    pub box_id: Option<String>,
-}
 
 pub const TELL_KEY: &str = "aigit-test";
 pub const GONE_TELL_PREFIX: &str = "aigit-test-gone";
@@ -137,75 +126,54 @@ fn preview_names(tests: &[String]) -> String {
     }
 }
 
-/// Who is told: a directory on this machine, or one on another machine,
-/// reached through the multi-machine mailbox (`aigit upstream at <change>`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Target {
-    /// What the words are kept under (`told_dir`): the directory, or
-    /// `<machine>:<path>` for one on another machine.
-    pub dir: String,
-    /// The change to send through (`told_change`); `None`: told here.
-    pub via: Option<String>,
+/// Lookup failure for a change's local working directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirMiss {
+    pub reason: &'static str,
+    /// Known path from `aigit show --json` (e.g. for `dir_remote` or `dir_gone`), if any.
+    pub path: Option<String>,
 }
 
-impl Target {
-    pub fn here(dir: &str) -> Self {
-        let (dir, via) = (dir.to_string(), None);
-        Self { dir, via }
-    }
-
-    pub fn far(machine: &str, path: &str, change: &str) -> Self {
-        let dir = format!("{machine}:{path}");
-        Self {
-            dir,
-            via: Some(change.to_string()),
-        }
-    }
-
-    fn as_tell_target(&self) -> TellTarget<'_> {
-        match &self.via {
-            Some(change) => TellTarget::RemoteChange(change),
-            None => TellTarget::LocalDir(&self.dir),
-        }
+/// Local working directory of `change` from `aigit show --json`.
+/// Returns `Err(DirMiss)` for `dir_gone`, `dir_remote`, or `dir_unknown`.
+pub fn dir_of(repo: &Repo, change: &str) -> Result<String, DirMiss> {
+    let shown = aigit::json(&repo.common_dir, &["show", change, "--json"]).filter(|(ok, _)| *ok);
+    let dir = shown
+        .as_ref()
+        .map_or(&serde_json::Value::Null, |(_, shown)| &shown["dir"]);
+    match aigit::parse_change_dir(dir) {
+        Ok(path) => Ok(path),
+        Err(reason) => Err(DirMiss {
+            reason,
+            path: dir["path"].as_str().map(str::to_string),
+        }),
     }
 }
 
-/// Who to tell about what `change` did: its directory here, or on
-/// another machine through the mailbox. `Err`: `dir_gone` or `dir_unknown`.
-pub fn target_of(repo: &Repo, change: &str) -> Result<Target, &'static str> {
-    match aigit::change_side(&repo.common_dir, change)? {
-        aigit::Side::Here(dir) => Ok(Target::here(&dir)),
-        aigit::Side::Remote { machine, path } => Ok(Target::far(&machine, &path, change)),
-    }
-}
-
-fn dispatch(repo: &Repo, target: &Target, key: &str, action: TellAction<'_>) -> TellReport {
+fn dispatch(repo: &Repo, dir: &str, key: &str, action: TellAction<'_>) -> TellReport {
     aigit::send_tell(
         &repo.common_dir,
         &TellReq {
-            target: target.as_tell_target(),
+            target: TellTarget::LocalDir(dir),
             key,
             action,
-            allow_remote: true,
         },
     )
 }
 
-/// Attempt to tell the agent in `target` about the failure via `aigit agent
-/// tell`. `main`: the main commit the failure was seen on; the words hold
-/// only while main is there (`--main`, see `docs/plus/agent/`).
-/// Returns `Ok(Some(mail_ref))` when queued into `aigit-upstream`'s mailbox,
-/// `Ok(None)` when delivered locally, or `Err(reason)` to hold in `status`.
+/// Attempt to tell the agent in `dir` about the failure via `aigit agent tell`.
+/// `main`: the main commit the failure was seen on; the words hold only while
+/// main is there (`--main`, see `docs/plus/agent/`).
 pub fn send_tell(
     repo: &Repo,
-    target: &Target,
+    dir: &str,
     text: &str,
     paths: &[String],
     main: &str,
-) -> Result<Option<MailRef>, &'static str> {
+) -> Result<(), &'static str> {
     let report = dispatch(
         repo,
-        target,
+        dir,
         TELL_KEY,
         TellAction::Say {
             text,
@@ -216,10 +184,7 @@ pub fn send_tell(
         },
     );
     match report.outcome.held_reason() {
-        None => Ok(report.outcome.mail_ref().map(|(id, box_id)| MailRef {
-            id,
-            box_id: box_id.map(str::to_string),
-        })),
+        None => Ok(()),
         Some(why) => Err(why),
     }
 }
@@ -229,32 +194,32 @@ pub fn gone_key(block_name: &str) -> String {
     format!("{GONE_TELL_PREFIX}:{block_name}")
 }
 
-/// Send a non-todo note (`aigit agent tell` without `--todo`) to `target` when
+/// Send a non-todo note (`aigit agent tell` without `--todo`) to `dir` when
 /// previously passing tests disappeared or were skipped.
 ///
 /// `aigit-agent tell` rejects non-todo notes without at least one path
 /// (`no_paths`); refuse upfront rather than sending an invalid empty-path call.
 pub fn send_gone_note(
     repo: &Repo,
-    target: &Target,
+    dir: &str,
     block_name: &str,
     text: &str,
     paths: &[String],
 ) -> Result<(), &'static str> {
-    send_gone_note_key(repo, target, &gone_key(block_name), text, paths)
+    send_gone_note_key(repo, dir, &gone_key(block_name), text, paths)
 }
 
 /// Send a non-todo `tests_gone` note under an explicit `key`.
 pub fn send_gone_note_key(
     repo: &Repo,
-    target: &Target,
+    dir: &str,
     key: &str,
     text: &str,
     paths: &[String],
 ) -> Result<(), &'static str> {
     let report = dispatch(
         repo,
-        target,
+        dir,
         key,
         TellAction::Say {
             text,
@@ -270,84 +235,50 @@ pub fn send_gone_note_key(
     }
 }
 
-/// Clear any previously delivered `aigit-agent` message under `key` on `target`.
-pub fn clear_key(repo: &Repo, target: &Target, key: &str) {
-    let _ = dispatch(repo, target, key, TellAction::Clear);
+/// Clear any previously delivered `aigit-agent` message under `key` on `dir`.
+pub fn clear_key(repo: &Repo, dir: &str, key: &str) {
+    let _ = dispatch(repo, dir, key, TellAction::Clear);
 }
 
-/// Clear a previously delivered `aigit-test` message on `target`.
-pub fn clear_tell(repo: &Repo, target: &Target) {
-    clear_key(repo, target, TELL_KEY);
+/// Clear a previously delivered `aigit-test` message on `dir`.
+pub fn clear_tell(repo: &Repo, dir: &str) {
+    clear_key(repo, dir, TELL_KEY);
 }
 
-/// Clear a previously delivered `aigit-test` message on `target`, or replace it with
+/// Clear a previously delivered `aigit-test` message on `dir`, or replace it with
 /// remaining failures (seen on `main`) if other blocks blamed on it are still failing.
 pub fn clear_or_update_tell(
     repo: &Repo,
-    target: &Target,
+    dir: &str,
     remaining_texts: &[String],
     remaining_paths: &[String],
     main: &str,
 ) {
     if remaining_texts.is_empty() {
-        clear_tell(repo, target);
+        clear_tell(repo, dir);
     } else {
         let joined = remaining_texts.join("\n\n---\n\n");
-        let _ = send_tell(repo, target, &joined, remaining_paths, main);
+        let _ = send_tell(repo, dir, &joined, remaining_paths, main);
     }
 }
 
-/// Main moved on and is being tested: what was told to `target` may no longer
+/// Main moved on and is being tested: what was told to `dir` may no longer
 /// hold, so the agent waits for the result (`tell --checking`).
-pub fn mark_checking(repo: &Repo, target: &Target) {
-    let _ = dispatch(repo, target, TELL_KEY, TellAction::Checking);
-}
-
-/// Outcome of confirming previously delivered failure words for `main`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmOutcome {
-    /// Confirmed (`Some(mail_ref)` when a new remote mailbox letter was queued).
-    Confirmed(Option<MailRef>),
-    /// Could not confirm (lost locally, or previous remote letter did not finish `done`).
-    NeedsResend,
-    /// Remote machine reported the target directory no longer exists (`dir_gone`).
-    DirGone,
-}
-
-/// Query `aigit upstream mail show <mail_id> --json` to verify the terminal state
-/// and identity (`mail_box`/`change`/`dir`) of mailbox letter `mail` without
-/// confusing dismissed failures, unconfirmed `--main` replies, or rebuilt-mailbox
-/// ID collisions with `done`/`dir_gone` (S18/S19).
-pub fn check_mail(repo: &Repo, target: &Target, mail: &MailRef) -> Option<MailState> {
-    let dir = crate::deliver::display_dir(target);
-    aigit::upstream_mail_state_checked(
-        &repo.common_dir,
-        mail.id,
-        MailExpect {
-            mail_box: mail.box_id.as_deref(),
-            change: target.via.as_deref(),
-            dir: (!dir.is_empty()).then_some(dir.as_str()),
-        },
-    )
+pub fn mark_checking(repo: &Repo, dir: &str) {
+    let _ = dispatch(repo, dir, TELL_KEY, TellAction::Checking);
 }
 
 /// Clear a pending `--checking` state without asserting that an untested main
 /// commit still fails (fallback when `confirm_tell` on the prior main fails,
-/// e.g. after history rewrite). Returns the queued mailbox reference if remote.
-pub fn release_checking(
-    repo: &Repo,
-    target: &Target,
-    texts: &[String],
-    paths: &[String],
-) -> Option<MailRef> {
+/// e.g. after history rewrite).
+pub fn release_checking(repo: &Repo, dir: &str, texts: &[String], paths: &[String]) {
     if texts.is_empty() {
-        let _ = dispatch(repo, target, TELL_KEY, TellAction::Clear);
-        None
+        let _ = dispatch(repo, dir, TELL_KEY, TellAction::Clear);
     } else {
         let joined = texts.join("\n\n---\n\n");
-        let report = dispatch(
+        let _ = dispatch(
             repo,
-            target,
+            dir,
             TELL_KEY,
             TellAction::Say {
                 text: &joined,
@@ -357,56 +288,22 @@ pub fn release_checking(
                 main: None,
             },
         );
-        report.outcome.mail_ref().map(|(id, box_id)| MailRef {
-            id,
-            box_id: box_id.map(str::to_string),
-        })
     }
 }
 
-/// The failures told to `target` still hold on `main` (`tell --main` with no
-/// text: the words stay as they were).
-///
-/// For remote mailbox targets (`target.via.is_some()`), first verifies via
-/// `aigit upstream mail show <id> --json` that `prev_mail` belongs to the same
-/// `mail_box`/`change`/`dir` and actually finished (`done`, and if it was itself
-/// a confirm-only call, returned `confirmed: true`); otherwise returns `NeedsResend`
-/// so the caller resends the full `--todo`.
-pub fn confirm_tell(
-    repo: &Repo,
-    target: &Target,
-    main: &str,
-    prev_mail: Option<&MailRef>,
-) -> ConfirmOutcome {
-    if target.via.is_some() {
-        let Some(mail) = prev_mail else {
-            return ConfirmOutcome::NeedsResend;
-        };
-        match check_mail(repo, target, mail) {
-            Some(MailState::Done) => {}
-            Some(MailState::DirGone) => return ConfirmOutcome::DirGone,
-            _ => return ConfirmOutcome::NeedsResend,
-        }
-    }
+/// The failures told to `dir` still hold on `main` (`tell --main` with no
+/// text: the words stay as they were). Returns `true` when confirmed.
+pub fn confirm_tell(repo: &Repo, dir: &str, main: &str) -> bool {
     let report = dispatch(
         repo,
-        target,
+        dir,
         TELL_KEY,
         TellAction::Confirm {
             version: None,
             main: Some(main),
         },
     );
-    match report.outcome {
-        TellOutcome::Queued {
-            mail_id, mail_box, ..
-        } => ConfirmOutcome::Confirmed(Some(MailRef {
-            id: mail_id,
-            box_id: mail_box,
-        })),
-        TellOutcome::Delivered { confirmed: true } => ConfirmOutcome::Confirmed(None),
-        _ => ConfirmOutcome::NeedsResend,
-    }
+    report.outcome.confirmed()
 }
 
 /// How a failing or flaky block reads in a note or `status`:

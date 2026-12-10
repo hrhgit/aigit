@@ -234,13 +234,13 @@ fn pending_clear_survives_crash_and_flushes_on_same_commit() {
     let w1_top = lab.git(&w1, &["rev-parse", "--show-toplevel"]);
     let conn = rusqlite::Connection::open(lab.test_state_dir().join("state.db")).unwrap();
     conn.execute(
-        "UPDATE block_state SET state='ok', told_dir=NULL, told_change=NULL WHERE block_key='block:a'",
+        "UPDATE block_state SET state='ok', told_dir=NULL WHERE block_key='block:a'",
         [],
     )
     .unwrap();
     conn.execute(
-        "INSERT OR REPLACE INTO pending_tells(target_dir, tell_key, target_change, action, main_commit, new_blocks, payload)
-         VALUES(?1, 'aigit-test', NULL, 'sync', ?2, '[]', NULL)",
+        "INSERT OR REPLACE INTO pending_tells(target_dir, tell_key, action, main_commit, new_blocks, payload)
+         VALUES(?1, 'aigit-test', 'sync', ?2, '[]', NULL)",
         rusqlite::params![w1_top, m1],
     )
     .unwrap();

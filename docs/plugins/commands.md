@@ -47,4 +47,4 @@
 
 运行 aigit 时用环境变量 `AIGIT_EXE` 里的那个程序：它就是叫起你的那个 aigit，不依赖 PATH 上有没有、是不是同一个版本。
 
-用 Rust 写的插件可以直接用 `aigit-plugin-kit` 的 `center`：`request`、`answer`（失败时把错误码、`message`、`data` 原样交回，`Refused`）、`advance`、`latest_open`、`last_event`、`events`、`queue_wait`，和开着的 `Stream`；登记用 `aigit::set_points`，占目录用 `aigit::hold`，`pre-land` 的回答用 `aigit::pre_land_answer` 拼。
+用 Rust 写的插件可以直接用 `aigit-plugin-kit` 的 `center`：`request`、`answer`（失败时把错误码、`message`、`data` 原样交回，`Refused`）、`latest_open`、`last_event`、`events`、`queue_wait`，和开着的 `Stream`；登记用 `aigit::set_points`，占目录用 `aigit::hold`。

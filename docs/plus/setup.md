@@ -1,8 +1,8 @@
 # `aigit-setup`：一条命令把一个仓库配好
 
 在一个新仓库里手动配齐 aigit 要依次跑 `aigit init`、每个插件的 `install`、再照各家
-agent 宿主的 README 装 hook。中间某一步失败（例如 `aigit upstream install` 因为没配远端
-失败），其余插件照样装上，这台机器就悄悄成了“只在本机落地”。
+agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程序或宿主插件包），手工配容易
+漏掉几步、留下半成品。
 
 `aigit-setup`（作为 `aigit setup` 运行）把这些步骤收成一条幂等、遇错即停、可预览、
 可检查、可卸载的命令。它只经命令和 JSON 与 `aigit`、各插件来往，不依赖内核或别的插件代码。
@@ -12,17 +12,15 @@ agent 宿主的 README 装 hook。中间某一步失败（例如 `aigit upstream
 | 角色 | 默认安装的插件 | 说明 |
 |---|---|---|
 | `local`（默认） | `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test` | 一台机器上多个工作目录 |
-| `client` | `upstream`、`agent`、`crosscheck`、`bigfile`、`mergedriver` | 接上游服务器的机器；`plugin:upstream` 排在 `init` 前由 `aigit upstream install` 自动选 `origin`/唯一远端并验证连通，不满足直接停下，绝不降级 |
-| `server` | `upstream --server`、`test`、`mergedriver`、`web` | 集中排队、测试与展示的服务器仓库（支持裸仓库）；支持从自动选远端的客户端直接切换，手工配了 `aigit-upstream.remote` 时拒绝 |
 
-插件接口统一：所有插件均经 `aigit <插件> install`（服务器侧 `upstream` 带 `--server`）、
-`uninstall` 和 `status --json` 顶层的 `installed`/`role` 字段管理，角色切换与远端校验全交给
-`aigit-upstream` 自己完成。`upstream` 排在 `init` 之前确保远端或角色冲突先被拦下；
-`local` 角色下显式 `--only upstream` 报错拒绝。
+多机同步现在停用（等在内核外面重做，见 `../plan.md`）：`--role client`、`--role server`
+以及 `--only`/`--skip upstream` 均明确拒绝（退出码非 0，错误码 `disabled`，提示“多机同步现在停用，等重做（docs/plan.md）”），
+不悄悄跳过，也不降级成 `local`。
 
-用 `--only <插件…>` 或 `--skip <插件…>`（逗号分隔或重复传入，两者互斥）调整清单。
-选定的角色和筛选写入本仓库 `aigit-setup.*` git 配置；切换 `--role` 时默认清旧筛选，
-不再包含的旧托管插件自动卸载。
+插件接口统一：所有插件均经 `aigit <插件> install`、`uninstall` 和 `status --json`
+顶层的 `installed` 字段管理。可用 `--only <插件…>` 或 `--skip <插件…>`（逗号分隔或重复传入，
+两者互斥；可选 `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test`、`web`）调整清单。
+选定的配置写入本仓库 `aigit-setup.*` git 配置；不再包含的旧托管插件自动卸载。
 
 ## Agent 宿主 hook 与新工作目录自动接入
 
@@ -67,7 +65,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如 `aigit upstream
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit setup [--role local\|client\|server]` | 无中心先 `aigit init`，按角色装插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；重跑幂等 |
+| `aigit setup [--role local]` | 无中心先 `aigit init`，装本机插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；重跑幂等（`--role client`/`server` 现已停用并明确拒绝） |
 | `aigit setup --dry-run` | 只读预览计划与影响文件，前置条件不满足时标 `blocked` 并退出 1 |
 | `aigit setup --check` | 只读检查中心、插件、事件登记、各工作目录宿主 hook 与版本一致性 |
 | `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心 |
