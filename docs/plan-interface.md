@@ -48,12 +48,12 @@
 三种写法，带哪组参数就是哪种：
 
 - `change` 加 `version`：落这一版。
-- `revert`（一次落地的提交），或者 `change` 加 `revert: true`（这个改动最近一次还算数的落地）：撤回它。
-- `to`（主干上的一个提交）：把主干退回到它。
+- `revert`（一次落地的提交）：撤回它。要撤回“这个改动最近那次落地”的，调用的人先用 `changes` 查出是哪一次。
+- `to`（主干上的一个提交）：把主干退回到它。要带 `expect.main`，它就是要退的范围到哪。
 
 ### `verdict`
 
-`{"op":"verdict","by":"<检查的名字>","commit":"<候选或版本的提交>","decision":"pass|fail|pending"}`，可以带 `message`、`paths`、`auto`、`infra`。同一个 `by` 对同一个提交后说的盖掉先说的。提交不是哪条没结束的想落的候选或版本：收下不报错，回答里 `used` 是 `false`。
+`{"op":"verdict","by":"<检查的名字>","commit":"<候选或版本的提交>","decision":"pass|fail|pending"}`，可以带 `message`、`paths`、`auto`、`infra`。同一个 `by` 对同一个提交后说的盖掉先说的；`decision` 写 `null` 是撤掉自己说过的话。内核只记对版本、主干上的提交、没结束的想落的候选说的；别的提交收下不报错、不记。回答里 `used` 说这个提交现在是不是哪条没结束的想落的候选或版本。
 
 ### `expect`
 
@@ -63,7 +63,7 @@
 |---|---|---|---|
 | `publish` | `latest` | 这个改动的最新版是它（还没有版本写 `null`） | `previous`，错误码 `stale` |
 | `close` | `queued` | 写 `false`：这个改动没有还没结束的想落 | `unless_queued`，对不上时不报错也不关 |
-| `enqueue`（`to`） | `main` | 主干是它 | `upto`，错误码 `upto_stale` |
+| `enqueue`（`to`） | `main` | 主干是它（退回时必带） | `upto`，错误码 `upto_stale` |
 | `advance` | `main` | 主干是它，或者是它的后代（照原来 `base` 的意思：我看过的主干没被换掉） | `base`，错误码 `rewound` |
 | `cancel` | `version` | 这条想落排的还是这一版 | 没有 |
 
