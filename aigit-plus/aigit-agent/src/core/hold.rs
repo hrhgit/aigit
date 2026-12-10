@@ -119,17 +119,19 @@ pub fn expire_stale(state: &mut DirState, at: u64) {
     state.session.holds.retain(|h| h.is_live(at));
 }
 
-/// Whether this directory has an open background task: a live confirmed
-/// background source of any local agent, from the host's report that the task
-/// went to the background until its report that it ended (or the turn-end hold
-/// rules let it go). Visitor holds belong to sessions working elsewhere. While
-/// a task is open, nothing lands from this directory.
+/// Whether this directory has any live local open task (an unclosed foreground
+/// shell/multi-file tool or a background task hold). Visitor holds belong to
+/// sessions working elsewhere. Because `AfterTool`, `TaskUpdate`, and `TurnEnd`
+/// release the finishing tool's or turn's own holds before landing, any live
+/// local hold still present belongs to another task still running here (such as
+/// a sibling parallel command before `BeforeModel` promotes it). While any task
+/// is open, nothing lands from this directory.
 pub fn has_open_task(state: &DirState, at: u64) -> bool {
     state
         .session
         .holds
         .iter()
-        .any(|h| h.is_live(at) && h.has_confirmed_background() && !is_visitor_agent(&h.agent))
+        .any(|h| !is_visitor_agent(&h.agent) && h.is_open_task(at))
 }
 
 /// Whether `actor` or any of its local descendants currently has a live

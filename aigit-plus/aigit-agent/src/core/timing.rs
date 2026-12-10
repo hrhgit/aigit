@@ -28,6 +28,9 @@ pub enum Landing {
     /// A background task is still open in the directory: not asked; the
     /// task's end report (or the turn end) is the next chance.
     Held,
+    /// The directory's latest check command failed: timing signals do not
+    /// auto-land until the agent commits or a check passes.
+    CheckFailed,
     /// Asked; the entry's number.
     Asked(i64),
 }
@@ -49,21 +52,24 @@ pub fn land(
     version: &str,
     message: &str,
     use_files_summary: bool,
+    allow_after_failed_check: bool,
 ) -> Landing {
     let Some(change) = snap.change.as_deref() else {
         return Landing::Nothing;
     };
+    if !allow_after_failed_check && state.landing.check_failed {
+        if already_handled(snap, version) {
+            return Landing::Nothing;
+        }
+        if same_as_main(state, place, snap, version) {
+            clear_same_as_main(state);
+            return Landing::SameAsMain;
+        }
+        return Landing::CheckFailed;
+    }
     if conflict::blocked(state) {
         return Landing::Blocked;
     }
-    let already_handled = snap.last_entry.as_ref().is_some_and(|e| {
-        e.kind == "land"
-            && e.version == version
-            && (e.is_active() || matches!(e.state.as_str(), "landed" | "noop"))
-    }) || snap
-        .last_landed
-        .as_ref()
-        .is_some_and(|ll| ll.version == version);
     let cur_main = snap.main.as_deref().unwrap_or("");
     let same_rejected = snap.last_entry.as_ref().is_some_and(|e| {
         e.kind == "land"
@@ -72,14 +78,11 @@ pub fn land(
             && !cur_main.is_empty()
             && e.rejected_main() == Some(cur_main)
     });
-    if already_handled || same_rejected {
+    if already_handled(snap, version) || same_rejected {
         return Landing::Nothing;
     }
     if same_as_main(state, place, snap, version) {
-        state.landing.clear_batch();
-        state.landing.idle_steps = 0;
-        state.landing.checked_version = None;
-        outcome::clear_landing_failures(state);
+        clear_same_as_main(state);
         return Landing::SameAsMain;
     }
     let mut req =
@@ -94,6 +97,25 @@ pub fn land(
         return Landing::Nothing;
     };
     Landing::Asked(id)
+}
+
+fn already_handled(snap: &Snapshot, version: &str) -> bool {
+    snap.last_entry.as_ref().is_some_and(|e| {
+        e.kind == "land"
+            && e.version == version
+            && (e.is_active() || matches!(e.state.as_str(), "landed" | "noop"))
+    }) || snap
+        .last_landed
+        .as_ref()
+        .is_some_and(|ll| ll.version == version)
+}
+
+fn clear_same_as_main(state: &mut DirState) {
+    state.landing.clear_batch();
+    state.landing.idle_steps = 0;
+    state.landing.checked_version = None;
+    state.clear_check_failed();
+    outcome::clear_landing_failures(state);
 }
 
 /// The version holds exactly what main holds: nothing to land. Reuses

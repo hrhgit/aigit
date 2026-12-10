@@ -47,6 +47,16 @@ pub struct LandingTrack {
     /// unchanged from `BeforeTool` to `AfterTool`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_version: Option<String>,
+    /// Whether the directory's most recently completed check command failed
+    /// with no passing check since. Persists across sessions (`reset_session`
+    /// keeps it) until a check passes, a newer landing succeeds, or the change closes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub check_failed: bool,
+    /// `last_landed.version` observed when `check_failed` was marked (`None` if
+    /// nothing had landed yet in this change), so a later successful landing
+    /// clears `check_failed` even if the change stays open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_failed_landed: Option<String>,
     /// Snapshot of `repo.version` captured when a foreground shell tool entered
     /// `BeforeTool`, keyed by `hold::tool_key(agent, tool_id)`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -67,6 +77,19 @@ pub struct LandingTrack {
 }
 
 impl LandingTrack {
+    /// Mark that the directory's latest check command failed while `last_landed`
+    /// was the newest landed version of the current change.
+    pub fn mark_check_failed(&mut self, last_landed: Option<&str>) {
+        self.check_failed = true;
+        self.check_failed_landed = last_landed.map(str::to_string);
+    }
+
+    /// Clear the failed-check flag and its baseline landed version.
+    pub fn clear_check_failed(&mut self) {
+        self.check_failed = false;
+        self.check_failed_landed = None;
+    }
+
     /// Current model step counter for `agent` (`""` = main agent).
     pub fn step_of(&self, agent: &str) -> u64 {
         if agent.is_empty() {

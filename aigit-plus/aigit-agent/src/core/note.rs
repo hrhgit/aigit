@@ -113,14 +113,15 @@ pub struct Note {
     /// When it was first delivered.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub said: Option<u64>,
-    /// Kept once done, until withdrawn: so the same note is not delivered
-    /// again (`tell`), or not worked out again (another change's conflict).
+    /// Kept once done, until withdrawn.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep: bool,
-    /// Reading one of its files silently clears that file from this note
-    /// without saying anything (e.g. `caught-up`).
+    /// Reading a file silently clears it (e.g. `caught-up`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub read_clears: bool,
+    /// Delivered at most once across all attached `paths`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub once: bool,
     /// Optional per-file template & spots rendering.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub per_file: Option<PerFile>,
@@ -220,12 +221,10 @@ impl Note {
         }
     }
 
-    /// Single completion rule:
-    /// - Todo (`todo == true`): finished once delivered in full (`said.is_some()`).
-    /// - Unattached note (`!todo && paths.is_empty()`): finished once delivered (`said.is_some()`).
-    /// - Per-file note (`!todo && !paths.is_empty()`): finished once every file in `paths` is in `told`.
+    /// Single completion rule: todos, `once` notes, and unattached notes finish
+    /// once delivered (`said.is_some()`); per-file notes finish once every path is told.
     pub fn finished(&self) -> bool {
-        if self.todo || self.paths.is_empty() {
+        if self.todo || self.once || self.paths.is_empty() {
             return self.said.is_some();
         }
         if self.told.len() < self.paths.len() {
@@ -343,6 +342,7 @@ impl DirState {
                 && o.paths == note.paths
                 && same_template
                 && o.read_clears == note.read_clears
+                && o.once == note.once
             {
                 // The same note for another version or main: it still holds.
                 let new_ver = note.version().map(str::to_string);

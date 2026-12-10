@@ -17,7 +17,9 @@
 **新会话与会话结束统一清零**：`Session::reset_session_generation` 同时推进 `session_gen`、
 清空 `seen`/`writers`/`agents`/`last_files`/`holds`/`agent_heads` 并标记侧车与 `looklog`
 重置；`Session::clear_on_end` 同步清零 `wake_to`；写主状态前先同步更新或删掉侧车与
-`looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。
+`looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。`landing.check_failed`
+与 `check_failed_landed` 属于目录当前未落地改动的检查状态，换会话不清零，直到检查通过、
+后续落地、改动关闭或回到与主干一致时才清。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
 限 256 条（未说完与支撑警报的话永不淘汰）；`agents` 限 512；`opened` 限 64。

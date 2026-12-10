@@ -221,7 +221,7 @@ pub fn say_read(
         if mentioned.is_empty() {
             continue;
         }
-        if w.todo {
+        if w.todo || w.once {
             w.finish(at);
         } else {
             w.said.get_or_insert(at);
@@ -523,5 +523,60 @@ mod tests {
         // Only files moved on: must say files moved.
         s.repo.main = Some("m1".into());
         assert_eq!(stale_suffix(&s, &s.inbox.notes[0]), texts::MAYBE_STALE);
+    }
+
+    #[test]
+    fn once_plain_note_finishes_all_paths_on_first_delivery() {
+        let mut s = DirState::fresh("/w");
+        let loud = StubHost { can_carry: true };
+        let mut w = Note::new(
+            CORE,
+            "check-failed",
+            false,
+            vec!["a.rs".into(), "b.rs".into()],
+            texts::CHECK_FAILED_NO_AUTO_LAND.into(),
+        );
+        w.keep = true;
+        w.once = true;
+        s.inbox.notes.push(w);
+
+        // Unrelated edit stays silent and leaves the note unfinished.
+        assert_eq!(
+            say(
+                &mut s,
+                &loud,
+                &event(),
+                MAIN,
+                &["c.rs".into()],
+                Wait::default
+            ),
+            Reply::Nothing
+        );
+        assert!(!s.note(CORE, "check-failed").unwrap().finished());
+
+        // First matching edit delivers once and finishes the entire note.
+        let got = text(say(
+            &mut s,
+            &loud,
+            &event(),
+            MAIN,
+            &["a.rs".into()],
+            Wait::default,
+        ));
+        assert!(got.contains(texts::CHECK_FAILED_NO_AUTO_LAND), "{got}");
+        assert!(s.note(CORE, "check-failed").unwrap().finished());
+
+        // Editing the other file does not repeat it.
+        assert_eq!(
+            say(
+                &mut s,
+                &loud,
+                &event(),
+                MAIN,
+                &["b.rs".into()],
+                Wait::default
+            ),
+            Reply::Nothing
+        );
     }
 }

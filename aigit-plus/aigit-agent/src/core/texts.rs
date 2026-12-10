@@ -31,6 +31,9 @@ const MERGE: &str = MERGE_MAIN;
 
 pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次，提交会自动进主干（`aigit/main`）。";
 
+pub const CHECK_FAILED_NO_AUTO_LAND: &str =
+    "最近一次检查失败，这一版先不自动落，提交或检查通过后落";
+
 pub fn main_conflict(paths: &[String]) -> String {
     format!("主干有新内容，和你改的 {} 冲突。{MERGE}", files(paths))
 }

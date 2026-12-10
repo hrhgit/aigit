@@ -215,6 +215,12 @@ fn settle_with_resolver(
         clear_landing_failures(state);
         return Settled::default();
     }
+    if state.landing.check_failed
+        && let Some(ll) = view.last_landed.as_ref()
+        && state.landing.check_failed_landed.as_deref() != Some(ll.version.as_str())
+    {
+        state.clear_check_failed();
+    }
     let current_already_landed = view
         .version
         .as_deref()

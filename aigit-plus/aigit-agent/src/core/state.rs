@@ -163,6 +163,19 @@ impl Hold {
                 if sources.values().any(|s| *s == BgState::Confirmed)
         )
     }
+
+    /// Whether this hold represents a live task currently running in the
+    /// directory: an unclosed foreground tool hold (e.g. a parallel command
+    /// before `BeforeModel` promotes it) or a background hold with active sources.
+    pub fn is_open_task(&self, at: u64) -> bool {
+        if !self.is_live(at) {
+            return false;
+        }
+        match &self.kind {
+            HoldKind::ForegroundTool { .. } => true,
+            HoldKind::Background { sources, .. } => !sources.is_empty(),
+        }
+    }
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -501,6 +514,12 @@ impl DirState {
         lim > 0 && self.session.last_hook > 0 && at.saturating_sub(self.session.last_hook) >= lim
     }
 
+    /// Clear the failed-check gate and withdraw its once-only notice.
+    pub fn clear_check_failed(&mut self) {
+        self.landing.clear_check_failed();
+        self.withdraw(CORE, super::hook_land::CHECK_FAILED_NOTE);
+    }
+
     /// Clear every field scoped to an open change. Shared by `events.rs`
     /// (`closed`), `record::switch`, `outcome::settle`, and `deliver::refresh`.
     pub fn close_change(&mut self) {
@@ -517,6 +536,7 @@ impl DirState {
         self.landing.reported_env_entry = None;
         self.withdraw(CORE, conflict::FIRST);
         self.withdraw(CORE, conflict::AGAIN);
+        self.clear_check_failed();
         outcome::withdraw_landing_notes(self);
         outcome::withdraw_queue_alarms(self);
     }

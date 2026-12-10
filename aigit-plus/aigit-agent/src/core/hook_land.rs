@@ -14,15 +14,19 @@ use super::config::Config;
 use super::deliver::refresh;
 use super::hold;
 use super::hook::Call;
-use super::note::CORE;
+use super::note::{CORE, Note};
 use super::outcome;
 use super::record::{self, Step};
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
+use super::texts;
 use super::timing::{self, Landing};
 use super::turn_wait::settle_boundary;
 use crate::contract::{HookEvent, Moment, Tool};
+
+/// Key of the once-only plain note hung when a failed check blocks auto-landing.
+pub const CHECK_FAILED_NOTE: &str = "check-failed";
 
 /// Single landing gate shared by every landing entry point (`AfterTool`,
 /// `TaskUpdate`, and `TurnEnd`): a shared-directory subagent (`Helper`) can
@@ -71,19 +75,27 @@ pub(super) fn maybe_land_after_tool<'a>(
         )
     };
     let allowed = may_land(actor, call.event);
+    let failed_check = update_check_outcome(
+        state,
+        tool,
+        step,
+        snap.as_ref(),
+        start_ver.as_deref(),
+        || &config().checks,
+    );
 
     let mut blocked = false;
     if allowed
         && should_land_new_area(state, agent, step)
         && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_ref())
     {
-        blocked = land_version(call, state, cur_snap, before, None) == Landing::Blocked;
+        blocked = land_version(call, state, cur_snap, before, None, false) == Landing::Blocked;
     }
 
     count_step(state, agent, step);
 
     let mut check_due = false;
-    if let Some(cur_snap) = step.snapshot.as_ref().filter(|_| !blocked) {
+    if !failed_check && let Some(cur_snap) = step.snapshot.as_ref().filter(|_| !blocked) {
         if allowed
             && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), || {
                 &config().checks
@@ -94,11 +106,6 @@ pub(super) fn maybe_land_after_tool<'a>(
         } else if step.touched || !step.files.is_empty() {
             state.landing.checked_version = None;
         }
-    }
-    let failed_check = is_failed_check(tool, || &config().checks);
-    if failed_check {
-        state.landing.checked_version = None;
-        state.landing.idle_steps = 0;
     }
     check_due |= freed && state.landing.checked_version.is_some();
 
@@ -116,7 +123,7 @@ pub(super) fn maybe_land_after_tool<'a>(
         head,
     ) && let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref())
     {
-        let landing = land_with_subject(call, state, land_snap, Some(&subject));
+        let landing = land_with_subject(call, state, land_snap, Some(&subject), true);
         if landing != Landing::Held
             && let Some(h) = head
         {
@@ -134,6 +141,35 @@ pub(super) fn maybe_land_after_tool<'a>(
         maybe_land_idle(call, state, snap, config);
     }
     Vec::new()
+}
+
+/// Update `check_failed` / `checked_version` / `idle_steps` from a completed
+/// check command (`AfterTool`). Returns whether `tool` was a failed check.
+fn update_check_outcome<'a>(
+    state: &mut DirState,
+    tool: &Tool,
+    step: &Step,
+    snap: Option<&Snapshot>,
+    start_ver: Option<&str>,
+    checks: impl Fn() -> &'a [String],
+) -> bool {
+    if is_failed_check(tool, &checks) {
+        state.landing.checked_version = None;
+        state.landing.idle_steps = 0;
+        let cur_snap = step.snapshot.as_ref().or(snap);
+        let has_change = cur_snap.map_or(state.repo.change.is_some(), |s| s.change.is_some());
+        if has_change {
+            let last_landed = cur_snap
+                .and_then(|s| s.last_landed.as_ref())
+                .map(|ll| ll.version.as_str());
+            state.landing.mark_check_failed(last_landed);
+        }
+        return true;
+    }
+    if is_passed_check(tool, step, start_ver, &checks) {
+        state.clear_check_failed();
+    }
+    false
 }
 
 /// Land a pending `checked_version` when a `TaskUpdate` (`manage_task`) closes
@@ -159,8 +195,9 @@ fn land_checked_version(call: &Call, state: &mut DirState, snap: &mut Option<Sna
     if let Some(land_snap) = snap.as_ref()
         && land_snap.version.is_some()
         && land_snap.version == state.landing.checked_version
+        && land_with_subject(call, state, land_snap, None, false) != Landing::Held
     {
-        land_with_subject(call, state, land_snap, None);
+        state.landing.checked_version = None;
     }
 }
 
@@ -244,7 +281,7 @@ fn maybe_land_idle<'a>(
     ensure_snapshot(call, state, snap);
     if let Some(cur_snap) = snap.as_ref() {
         if cur_snap.version.is_some() {
-            land_with_subject(call, state, cur_snap, None);
+            land_with_subject(call, state, cur_snap, None, false);
         } else {
             state.landing.clear_batch();
         }
@@ -287,7 +324,7 @@ fn count_step(state: &mut DirState, agent: &str, step: &Step) {
 
 /// Ask to land the version of this moment (turn end).
 pub fn land_now(call: &Call, state: &mut DirState, snap: &Snapshot) -> Landing {
-    land_with_subject(call, state, snap, None)
+    land_with_subject(call, state, snap, None, false)
 }
 
 fn land_with_subject(
@@ -295,11 +332,19 @@ fn land_with_subject(
     state: &mut DirState,
     snap: &Snapshot,
     subject: Option<&str>,
+    allow_after_failed_check: bool,
 ) -> Landing {
     let Some(version) = snap.version.as_deref() else {
         return Landing::Nothing;
     };
-    land_version(call, state, snap, version, subject)
+    land_version(
+        call,
+        state,
+        snap,
+        version,
+        subject,
+        allow_after_failed_check,
+    )
 }
 
 fn land_version(
@@ -308,6 +353,7 @@ fn land_version(
     snap: &Snapshot,
     version: &str,
     subject: Option<&str>,
+    allow_after_failed_check: bool,
 ) -> Landing {
     if hold::has_open_task(state, now()) {
         return Landing::Held;
@@ -329,7 +375,11 @@ fn land_version(
         version,
         &message,
         use_files_summary,
+        allow_after_failed_check,
     );
+    if landing == Landing::CheckFailed {
+        hang_check_failed_note(call, state, version);
+    }
     if matches!(landing, Landing::Asked(_)) {
         state.landing.clear_batch();
         state.landing.idle_steps = 0;
@@ -340,10 +390,73 @@ fn land_version(
     landing
 }
 
+/// Hang a once-only plain note on the files of `version` when auto-landing is
+/// skipped due to a prior failed check. Never repeats once already spoken.
+fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
+    if let Some(existing) = state.note(CORE, CHECK_FAILED_NOTE)
+        && existing.finished()
+    {
+        return;
+    }
+    let files = outcome::version_files_at(&call.place, version);
+    if files.is_empty() {
+        return;
+    }
+    if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
+        let note = &mut state.inbox.notes[i];
+        for f in files {
+            if !note.paths.contains(&f) {
+                note.paths.push(f);
+            }
+        }
+        return;
+    }
+    let mut note = Note::new(
+        CORE,
+        CHECK_FAILED_NOTE,
+        false,
+        files,
+        texts::CHECK_FAILED_NO_AUTO_LAND.to_string(),
+    );
+    note.keep = true;
+    note.once = true;
+    state.put(note, false);
+    if let Some(i) = state.find(CORE, CHECK_FAILED_NOTE) {
+        state.inbox.notes[i].due.clear();
+        state.inbox.notes[i].set_due_tree(None);
+    }
+}
+
 /// Whether `tool` is a check command that ran to the end and failed.
 fn is_failed_check<'a>(tool: &Tool, checks: impl FnOnce() -> &'a [String]) -> bool {
     tool.ok == Some(false)
         && tool.background != Some(true)
+        && tool
+            .command
+            .as_deref()
+            .is_some_and(|c| timing::is_check_lazy(c, checks))
+}
+
+/// Whether `tool` is a check command that ran to the end and passed on the
+/// current version (excluding stale background checks superseded by another
+/// step's edits while running).
+fn is_passed_check<'a>(
+    tool: &Tool,
+    step: &Step,
+    start_ver: Option<&str>,
+    checks: impl FnOnce() -> &'a [String],
+) -> bool {
+    if tool.ok != Some(true) || tool.background == Some(true) || step.snapshot.is_none() {
+        return false;
+    }
+    let cur_ver = step.snapshot.as_ref().and_then(|s| s.version.as_deref());
+    let stale_bg = match (start_ver, cur_ver) {
+        (Some(sv), Some(cv)) if sv != cv => {
+            !step.touched && !(step.catch_up_only && step.before.as_deref() == Some(sv))
+        }
+        _ => false,
+    };
+    !stale_bg
         && tool
             .command
             .as_deref()

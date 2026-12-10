@@ -167,8 +167,18 @@ fn end_report_with_code_1_is_a_failed_check_and_does_not_land() {
     assert!(scene.queue().is_empty(), "a failed check does not land");
     assert!(scene.state("a")["landing"]["checked_version"].is_null());
 
-    // The turn end afterwards lands as usual: no task is open any more.
+    // No task is open any more, yet the latest check failed: turn end must not
+    // auto-land until a subsequent check passes or the agent commits.
     stop(&scene, true);
+    assert!(
+        scene.queue().is_empty(),
+        "turn end after failed check must not land"
+    );
+    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+
+    // Re-running the check and passing lands the version as usual.
+    start_background(&scene, 5, "cargo test -p aigit-core");
+    end_background(&scene, 5, "cargo test -p aigit-core", 0);
     assert!(asked_from(&scene, "src/lib.rs", "pub fn x() { 2; }\n"));
 }
 
@@ -251,4 +261,114 @@ fn manage_task_closing_last_open_task_lands_passed_check() {
 
     assert!(!held(&scene, "a"));
     assert!(asked_from(&scene, "src/lib.rs", "pub fn x() { 5; }\n"));
+}
+
+/// Regression for upfinish L273–L277 (`aca76bc26`): two `run_command` calls
+/// start in parallel in one model batch; the first finishes (`PostToolUse`
+/// with exit 0) BEFORE `PreInvocation` arrives while the sibling `run_command`
+/// is still running (and not yet promoted from `ForegroundTool` to
+/// `Background`). Nothing may land until the sibling also finishes and passes.
+#[test]
+fn parallel_command_still_running_before_pre_invocation_holds_landing() {
+    let scene = Scene::new("open-task-parallel-pre-inv", &["a"]);
+    let dir = scene.dir("a");
+    write(&scene, 223, "src/lib.rs", "pub fn x() { 6; }\n");
+
+    let cmd_a = "cargo test -p aigit-upstream --test flow";
+    let cmd_b = "cargo test -p aigit-upstream --test mailbox";
+    agy(
+        &scene,
+        "PreToolUse",
+        &call(
+            &dir,
+            "PreToolUse",
+            225,
+            "run_command",
+            json!({"CommandLine": cmd_a, "WaitMsBeforeAsync": 10000}),
+        ),
+    );
+    agy(
+        &scene,
+        "PreToolUse",
+        &call(
+            &dir,
+            "PreToolUse",
+            226,
+            "run_command",
+            json!({"CommandLine": cmd_b, "WaitMsBeforeAsync": 10000}),
+        ),
+    );
+    assert!(held(&scene, "a"));
+
+    // First command finishes BEFORE `PreInvocation`: sibling 226 is still open.
+    end_background(&scene, 225, cmd_a, 0);
+    assert!(
+        held(&scene, "a"),
+        "sibling command 226 still holds the directory"
+    );
+    assert!(
+        scene.queue().is_empty(),
+        "must not land while sibling command 226 is still running before PreInvocation: {:?}",
+        scene.queue()
+    );
+    assert!(scene.state("a")["landing"]["checked_version"].is_string());
+
+    // `PreInvocation` promotes 226 to background, and `Stop(fullyIdle: false)` waits.
+    let mut inv = base(&dir, "PreInvocation");
+    inv["invocationNum"] = json!(35);
+    inv["initialNumSteps"] = json!(227);
+    agy(&scene, "PreInvocation", &inv);
+    stop(&scene, false);
+    assert!(
+        scene.queue().is_empty(),
+        "Stop while 226 runs in background must not land"
+    );
+    assert!(held(&scene, "a"));
+
+    // Sibling 226 finishes with exit 0: now the verified version lands.
+    end_background(&scene, 226, cmd_b, 0);
+    assert!(!held(&scene, "a"));
+    assert!(asked_from(&scene, "src/lib.rs", "pub fn x() { 6; }\n"));
+}
+
+#[test]
+fn parallel_sibling_passing_then_other_failing_blocks_both_and_turn_end() {
+    let scene = Scene::new("open-task-parallel-pass-then-fail", &["a"]);
+    let dir = scene.dir("a");
+    write(&scene, 1, "src/lib.rs", "pub fn x() { 7; }\n");
+
+    let cmd_a = "cargo clippy -p aigit-agent";
+    let cmd_b = "cargo test -p aigit-agent";
+    for (step, cmd) in [(10, cmd_a), (11, cmd_b)] {
+        agy(
+            &scene,
+            "PreToolUse",
+            &call(
+                &dir,
+                "PreToolUse",
+                step,
+                "run_command",
+                json!({"CommandLine": cmd, "WaitMsBeforeAsync": 10000}),
+            ),
+        );
+    }
+
+    // First command passes while sibling 11 is still open: must hold, not land.
+    end_background(&scene, 10, cmd_a, 0);
+    assert!(held(&scene, "a"));
+    assert!(scene.queue().is_empty());
+
+    // Sibling 11 fails: clears `checked_version`, marks `check_failed`, does not land.
+    end_background(&scene, 11, cmd_b, 1);
+    assert!(!held(&scene, "a"));
+    assert!(scene.queue().is_empty());
+    assert!(scene.state("a")["landing"]["checked_version"].is_null());
+    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+
+    // TurnEnd afterwards must also not land because the latest check failed.
+    stop(&scene, true);
+    assert!(
+        scene.queue().is_empty(),
+        "TurnEnd must not land when the later sibling check failed"
+    );
 }
