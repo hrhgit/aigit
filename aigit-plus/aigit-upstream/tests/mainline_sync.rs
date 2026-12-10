@@ -281,6 +281,29 @@ fn take_resolved_merge_preserves_reaction_alarm_kinds() {
     assert!(alarm_kinds(&m).is_empty(), "瞬时错不得记警报");
 }
 
+fn assert_config_alarm_not_offline(w: &World, repo: &Path, label: &str) {
+    let st = w.aigit(repo, &["upstream", "status", "--json"]).json;
+    let kinds: Vec<&str> = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"config"), "{label} 应记 config：{st}");
+    assert!(!kinds.contains(&"offline"), "{label} 不得记 offline：{st}");
+    let db = aigit_upstream::local::State::open_readonly(&repo.join(".git/aigit"))
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.meta("offline_since")
+            .unwrap()
+            .as_deref()
+            .unwrap_or("")
+            .is_empty(),
+        "{label} 不得写 offline_since"
+    );
+}
+
 #[test]
 fn foreground_and_daemon_record_config_alarm_not_offline_on_no_remote_and_bad_url() {
     let w = World::new("u3-connect-config");
@@ -303,25 +326,11 @@ fn foreground_and_daemon_record_config_alarm_not_offline_on_no_remote_and_bad_ur
     let fg = w.aigit(&a.repo, &["upstream", "--json"]);
     assert_ne!(fg.code, 0, "{}", fg.out);
     assert_eq!(fg.json["error"], "no_remote", "{}", fg.out);
-    let st_fg = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
-    let kinds_fg: Vec<&str> = st_fg["alarms"]
-        .as_array()
+    assert_config_alarm_not_offline(&w, &a.repo, "前台 no_remote");
+    aigit_upstream::local::State::open(&a.repo.join(".git/aigit"))
         .unwrap()
-        .iter()
-        .filter_map(|x| x["kind"].as_str())
-        .collect();
-    assert!(kinds_fg.contains(&"config"), "{st_fg}");
-    assert!(!kinds_fg.contains(&"offline"), "{st_fg}");
-    let db = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    assert!(
-        db.meta("offline_since")
-            .unwrap()
-            .as_deref()
-            .unwrap_or("")
-            .is_empty()
-    );
-    db.clear_alarm("config").unwrap();
-    drop(db);
+        .clear_alarm("config")
+        .unwrap();
 
     // 2. 常驻守护遇同一个 no_remote -> 同样记 config、不记 offline / offline_since。
     assert_eq!(w.aigit(&a.repo, &["upstream", "start"]).code, 0);
@@ -342,27 +351,7 @@ fn foreground_and_daemon_record_config_alarm_not_offline_on_no_remote_and_bad_ur
                 .is_some_and(|l| l.iter().any(|x| x["kind"] == "config"))
         },
     );
-    let st_d = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
-    let kinds_d: Vec<&str> = st_d["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|x| x["kind"].as_str())
-        .collect();
-    assert!(kinds_d.contains(&"config"), "{st_d}");
-    assert!(!kinds_d.contains(&"offline"), "{st_d}");
-    let db_ro = aigit_upstream::local::State::open_readonly(&a.repo.join(".git/aigit"))
-        .unwrap()
-        .unwrap();
-    assert!(
-        db_ro
-            .meta("offline_since")
-            .unwrap()
-            .as_deref()
-            .unwrap_or("")
-            .is_empty()
-    );
-    drop(db_ro);
+    assert_config_alarm_not_offline(&w, &a.repo, "常驻 no_remote");
     drop(_guard);
 
     // 3. 设不支持的 https:// 地址（error = config）-> 前台同样记 config、不算掉线。
@@ -375,26 +364,14 @@ fn foreground_and_daemon_record_config_alarm_not_offline_on_no_remote_and_bad_ur
             "https://example.invalid/repo.git",
         ],
     );
-    let db = aigit_upstream::local::State::open(&a.repo.join(".git/aigit")).unwrap();
-    db.clear_alarm("config").unwrap();
-    drop(db);
+    aigit_upstream::local::State::open(&a.repo.join(".git/aigit"))
+        .unwrap()
+        .clear_alarm("config")
+        .unwrap();
     let fg_cfg = w.aigit(&a.repo, &["upstream", "--json"]);
     assert_ne!(fg_cfg.code, 0, "{}", fg_cfg.out);
     assert_eq!(fg_cfg.json["error"], "config", "{}", fg_cfg.out);
-    let st_cfg = w.aigit(&a.repo, &["upstream", "status", "--json"]).json;
-    assert!(
-        st_cfg["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "config")
-            && st_cfg["alarms"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|x| x["kind"] != "offline"),
-        "{st_cfg}"
-    );
+    assert_config_alarm_not_offline(&w, &a.repo, "前台 config");
 
     // 4. 恢复合法远端地址后，前台同步成功并清掉 config 警报。
     w.git(
