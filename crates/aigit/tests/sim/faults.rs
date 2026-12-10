@@ -347,6 +347,14 @@ fn inject_lost_unflushed_events(sim: &mut SimState) -> Result<(), String> {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
+    // Every non-`on_disk` request now flushes `events_durable` before returning.
+    // Simulate a mid-request crash (after SQLite write, before `ensure_events_durable`)
+    // by inserting an unflushed row above `durable` and dropping everything above `durable`.
+    db.execute(
+        "INSERT INTO events(kind, change_id, time, data) VALUES('version', NULL, 0, '{}')",
+        [],
+    )
+    .unwrap();
     let dropped = db
         .execute("DELETE FROM events WHERE seq > ?1", [durable])
         .unwrap();

@@ -12,24 +12,22 @@
 //!   (`merges/`). A conflict is refused with the files (`conflict`).
 //! - Commits from outside are not landings: any commit in `main..commit` that
 //!   carries a landing's trailers is refused (`landing_outside`).
-//! - After advancing (or confirming already present), `advance` runs one queue
-//!   pass under `queue.lock` (`docs/plan-queue.md`). It does NOT run a pass
-//!   before writing so the caller's observed main is not moved away first.
+//! - Runs under `queue.lock` held by `request::run_locked`, which performs
+//!   the opening reconcile/pass (if main moved), post-op pass, conflict
+//!   refresh/catch-up, and durability flush.
 use crate::error::{Error, Result, err};
-use crate::git::trailers;
-use crate::message::trailers as key;
+use crate::message::CommitTrailers;
 use crate::names::{Who, store_local_who};
-use crate::platform::LockGuard;
-use crate::queue::{self, PassPhase};
-use crate::request::expect;
+use crate::queue;
+use crate::request::{LockedOutcome, PostPassReply, expect};
 use crate::store::{MAIN, Store, failpoint, now};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// How often it starts over when an external ref move races `update_ref`.
 const TRIES: usize = 5;
 
 /// What an `advance` request asks for.
-pub struct Ask<'a> {
+pub(crate) struct Ask<'a> {
     pub commit: &'a str,
     pub expect_main: Option<&'a str>,
     pub merge: bool,
@@ -37,7 +35,12 @@ pub struct Ask<'a> {
     pub who: Option<Who>,
 }
 
-pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
+pub(crate) fn advance(
+    store: &Store,
+    ask: &Ask,
+    cur_main: &mut String,
+    main_moved: &mut bool,
+) -> Result<LockedOutcome> {
     let commit = queue::safe_rev(store, ask.commit)?
         .ok_or_else(|| Error::new("not_found", format!("找不到提交 {}", ask.commit)))?;
     // Nonexistent `expect.main` is a mismatch (`changed`), not `not_found`.
@@ -46,116 +49,83 @@ pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
         None => None,
     };
 
-    let rules_changed = store.sync_merge_rules()?;
-    let lock = LockGuard::take(&store.dir.join("queue.lock"))?;
-    let mut main_moved = false;
-    let mut last_main = String::new();
+    for attempt in 0..TRIES {
+        if attempt > 0 {
+            let (m, moved) = store.opening_reconcile_locked()?;
+            *cur_main = m;
+            *main_moved |= moved;
+        }
 
-    let result: Result<Value> = (|| {
-        for _ in 0..TRIES {
-            let (mut main, news) = store.record_main()?;
-            main_moved |= news;
-            if news && queue::has_active(&store.db)? {
-                let (m, p_moved) = queue::pass_locked(store, &main, PassPhase::Before)?;
-                main = m;
-                main_moved |= p_moved;
-            }
-            last_main = main.clone();
-
-            if let Some((raw, sha)) = &expect_main_sha {
-                let ok = match sha {
-                    Some(base) => store.git.is_ancestor(base, &main)?,
-                    None => false,
-                };
-                if !ok {
-                    let text = format!(
-                        "主干已经不在 {} 后面了（中间被退回过），不并：先跟上现在的主干 {}",
-                        short(raw),
-                        short(&main)
-                    );
-                    return Err(expect::changed("main", json!(main), text));
-                }
-            }
-
-            if store.git.is_ancestor(&commit, &main)? {
-                let (final_main, p_moved) = queue::pass_locked(store, &main, PassPhase::After)?;
-                main_moved |= p_moved;
-                last_main = final_main.clone();
-                return Ok(json!({
-                    "main": final_main,
-                    "from": main,
-                    "advanced": false,
-                    "merged": false,
-                }));
-            }
-
-            outside_only(store, &main, &commit)?;
-            let continues = store.git.is_first_parent_ancestor(&main, &commit)?;
-            let new = if continues {
-                commit.clone()
-            } else if ask.merge {
-                merged(store, ask, &main, &commit)?
-            } else {
-                let text = format!(
-                    "主干 {} 不在 {} 的第一父提交线上：要并进来请求时写 \"merge\": true",
-                    short(&main),
-                    short(&commit)
-                );
-                return Err(Error::new("not_fast_forward", text).with(json!({"main": main})));
+        if let Some((raw, sha)) = &expect_main_sha {
+            let ok = match sha {
+                Some(base) => store.git.is_ancestor(base, cur_main)?,
+                None => false,
             };
-
-            if store
-                .git
-                .update_ref(MAIN, &new, Some(&main), None)?
-                .require_moved(MAIN)?
-            {
-                failpoint("advance_ref");
-                let (after, news2) = store.record_main()?;
-                main_moved |= news2;
-                let (final_main, p_moved) = queue::pass_locked(store, &after, PassPhase::After)?;
-                main_moved |= p_moved;
-                last_main = final_main.clone();
-                return Ok(json!({
-                    "main": final_main,
-                    "from": main,
-                    "advanced": true,
-                    "merged": new != commit,
-                }));
+            if !ok {
+                let text = format!(
+                    "主干已经不在 {} 后面了（中间被退回过），不并：先跟上现在的主干 {}",
+                    short(raw),
+                    short(cur_main)
+                );
+                return Err(expect::changed("main", json!(cur_main.as_str()), text));
             }
         }
-        err("main_moved", "主干一直在动，没并进去，再请求一次")
-    })();
 
-    drop(lock);
-    if main_moved && !last_main.is_empty() {
-        store.recorded(last_main)?;
-    } else if rules_changed {
-        crate::conflict::catch_up(store);
+        if store.git.is_ancestor(&commit, cur_main)? {
+            return Ok(LockedOutcome::PostPass(PostPassReply::Advance {
+                from: cur_main.clone(),
+                advanced: false,
+                merged: false,
+            }));
+        }
+
+        outside_only(store, cur_main, &commit)?;
+        let continues = store.git.is_first_parent_ancestor(cur_main, &commit)?;
+        let new = if continues {
+            commit.clone()
+        } else if ask.merge {
+            merged(store, ask, cur_main, &commit)?
+        } else {
+            let text = format!(
+                "主干 {} 不在 {} 的第一父提交线上：要并进来请求时写 \"merge\": true",
+                short(cur_main),
+                short(&commit)
+            );
+            return Err(
+                Error::new("not_fast_forward", text).with(json!({"main": cur_main.as_str()}))
+            );
+        };
+
+        if store
+            .git
+            .update_ref(MAIN, &new, Some(cur_main), None)?
+            .require_moved(MAIN)?
+        {
+            failpoint("advance_ref");
+            let (after, news2) = store.record_main()?;
+            let from = std::mem::replace(cur_main, after);
+            *main_moved |= news2;
+            return Ok(LockedOutcome::PostPass(PostPassReply::Advance {
+                from,
+                advanced: true,
+                merged: new != commit,
+            }));
+        }
     }
-    let out = result?;
-    store.durable_to(crate::events::last_event(store)?)?;
-    Ok(out)
+    err("main_moved", "主干一直在动，没并进去，再请求一次")
 }
 
-/// Refuse commits in `main..commit` that carry a landing's trailers:
-/// only the queue lands.
+/// Refuse commits in `main..commit` that carry any landing/revert/rollback trailer:
+/// only the queue lands (`CommitTrailers::parse`).
 fn outside_only(store: &Store, main: &str, commit: &str) -> Result<()> {
     let range = format!("{main}..{commit}");
     let out = store.git.run(&["log", "-z", "--format=%H%n%B", &range])?;
-    let keys = [
-        key::CHANGE,
-        key::VERSION,
-        key::REVERT,
-        key::ROLLBACK,
-        key::ROLLBACK_UPTO,
-    ];
     let marked: Vec<&str> = out
         .split('\0')
         .filter_map(|rec| {
             let rec = rec.trim_start_matches(['\n', '\r']);
             let (id, message) = rec.split_once('\n')?;
-            let marks = keys.iter().any(|k| !trailers(message, k).is_empty());
-            marks.then_some(id)
+            CommitTrailers::parse(message).has_any.then_some(id)
         })
         .collect();
     if marked.is_empty() {

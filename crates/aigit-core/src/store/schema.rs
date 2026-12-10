@@ -101,6 +101,8 @@ pub(super) fn check_format(format: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let text = match format {
+        // Transitional format 1 -> 2 upgrade hint: remove once `/srv/aigit` has
+        // switched to format 2 and one stable release has been cut afterward.
         Some("1") => {
             "这个中心是旧格式（1），这一版 aigit 只认格式 2。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
                 .to_string()

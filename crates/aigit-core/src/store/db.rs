@@ -56,11 +56,6 @@ pub(crate) fn column<T: rusqlite::types::FromSql>(
         .collect())
 }
 
-/// The sequence number of the newest event in `events`, or `0` when empty.
-pub(crate) fn max_event_seq(db: &Connection) -> Result<i64> {
-    Ok(db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
-}
-
 /// Append one event inside a write transaction. Returns its sequence number.
 /// Every event about a change carries `who` in `data` (using the version named
 /// in `data.version`, or the change's latest version).

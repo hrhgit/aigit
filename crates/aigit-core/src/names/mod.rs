@@ -90,7 +90,7 @@ impl Who {
         })
     }
 
-    /// Validate an optional `who` object passed in a JSON request (e.g. `revert`).
+    /// Validate an optional `who` object passed in a JSON request (e.g. `enqueue` revert/rollback, `advance`).
     pub(crate) fn from_request(v: &Value) -> Result<Option<Who>> {
         if v.is_null() {
             return Ok(None);

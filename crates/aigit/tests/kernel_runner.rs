@@ -27,12 +27,14 @@ fn interrupted_landing_recovers() {
             crashed.code, 86,
             "{point}: the landing should die at the fail point"
         );
-        let change = lab.change(&w);
+        // Check `main` before any `status`/`queue` call (`op: "queue"` now runs `pass`).
         if point == "after_land" {
             assert_ne!(lab.main(), before, "main moved before crashing");
         } else {
             assert_eq!(lab.main(), before);
         }
+        let open = lab.request(json!({"op": "changes", "open": true})).json;
+        let change = open["changes"][0]["id"].as_str().unwrap().to_string();
 
         let again = lab.ok(&lab.repo(), &["queue", "run"]);
         assert_eq!(again["running"], false);
@@ -105,8 +107,11 @@ fn status_restarts_runner_after_interrupted_enqueue() {
         );
         assert_eq!(died.code, 86, "{point}: {} {}", died.out, died.err);
         let id = 1i64;
-        let state = lab.quiet(&lab.repo(), &["queue", "ls"]);
-        assert_eq!(state["entries"][0]["state"], "queued");
+        // Inspect via `op: "changes"` (`op: "queue"` now runs `pass` and would land it before `status`).
+        let open = lab
+            .request(json!({"op": "changes", "open": true, "with": ["queue"]}))
+            .json;
+        assert_eq!(open["changes"][0]["queue"]["state"], "queued", "{open}");
 
         let status = lab.run(&lab.repo(), &["status"], &[], None);
         assert_eq!(status.code, 0, "{} {}", status.out, status.err);
@@ -228,8 +233,12 @@ fn recovery_reconciles_before_cancel_and_rebuilds_stale_candidate() {
         None,
     );
     assert_eq!(died.code, 86);
-    let stuck = lab2.entry(1);
-    assert_eq!(stuck["state"], "queued");
+    // Inspect via `op: "changes"` (`op: "queue"` now runs `pass` and would land before main moves).
+    let open = lab2
+        .request(json!({"op": "changes", "open": true, "with": ["queue"]}))
+        .json;
+    let stuck = &open["changes"][0]["queue"];
+    assert_eq!(stuck["state"], "queued", "{open}");
     let old_cand = stuck["candidate"].as_str().unwrap().to_string();
     let old_main = lab2.main();
 

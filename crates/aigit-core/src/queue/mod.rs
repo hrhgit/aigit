@@ -1,5 +1,5 @@
 //! Duties 3 and 4: queue wanted landings, maintain candidates on main, check
-//! verdicts, and atomically land (`docs/plan-queue.md`).
+//! verdicts, and atomically land (`docs/core/merge.md`).
 //!
 //! The kernel never starts hook/plugin programs or timers; callers write
 //! verdicts via `op: "verdict"` and the kernel advances the queue during
@@ -20,10 +20,10 @@ pub(crate) mod verdicts;
 
 pub(crate) use candidate::Made;
 pub(crate) use ops::{
-    Asked, cancel, enqueue_land, enqueue_revert, enqueue_rollback, safe_rev, verdict,
+    Asked, cancel, enqueue_land, enqueue_revert, enqueue_rollback, read_entry, safe_rev, verdict,
 };
-pub(crate) use pass::{PassPhase, pass_after_reconcile, pass_locked};
-pub(crate) use state::{End, end_entry_in, settle_landed_in};
+pub(crate) use pass::pass_locked;
+pub(crate) use state::{End, LandMatch, end_entry_in, is_known_outcome_reason, settle_landed};
 
 /// Check name for `<data-dir>/hooks/pre-land`.
 pub(crate) const PRE_LAND_HOOK: &str = "pre-land";
@@ -111,6 +111,64 @@ type RawEntryRow = (
     Option<String>,
 );
 
+/// Single structured representation used to format both `queue` rows and
+/// external landings without a `queue` row into the canonical entry JSON.
+pub(super) struct EntryFields {
+    pub entry: Option<i64>,
+    pub kind: String,
+    pub change_id: String,
+    pub version: String,
+    pub message: String,
+    pub outcome: Option<String>,
+    pub reason: String,
+    pub detail: Value,
+    pub candidate: Option<String>,
+    pub main: Option<String>,
+    pub attempts: i64,
+    pub enqueued: i64,
+    pub ended: Option<i64>,
+    pub reverts: Option<String>,
+    pub to: Option<String>,
+    pub upto: Option<String>,
+    pub files: i64,
+    pub head: Option<String>,
+    pub who: Value,
+}
+
+pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String]) -> Result<Value> {
+    let ver_for_checks = (f.kind == "land" && !f.version.is_empty()).then_some(f.version.as_str());
+    let (checks, state) = verdicts::checks_and_state(
+        db,
+        required,
+        f.outcome.as_deref(),
+        f.candidate.as_deref(),
+        ver_for_checks,
+    )?;
+    let change = (!f.change_id.is_empty()).then_some(f.change_id);
+    Ok(json!({
+        "entry": f.entry,
+        "kind": f.kind,
+        "change": change,
+        "version": f.version,
+        "message": f.message,
+        "state": state,
+        "reason": f.reason,
+        "detail": f.detail,
+        "candidate": f.candidate,
+        "main": f.main,
+        "attempts": f.attempts,
+        "enqueued": f.enqueued,
+        "ended": f.ended,
+        "reverts": f.reverts,
+        "to": f.to,
+        "upto": f.upto,
+        "files": f.files,
+        "head": f.head,
+        "who": f.who,
+        "checks": checks,
+    }))
+}
+
 fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Result<Value> {
     let (
         id,
@@ -133,38 +191,31 @@ fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Resul
         ended,
         head,
     ) = raw;
-    let ver_for_checks = (kind == "land" && !version.is_empty()).then_some(version.as_str());
-    let (checks, state) = verdicts::checks_and_state(
+    format_entry(
         db,
+        EntryFields {
+            entry: Some(id),
+            kind,
+            change_id,
+            version,
+            message,
+            outcome,
+            reason,
+            detail: parsed(detail),
+            candidate,
+            main: main_at,
+            attempts,
+            enqueued,
+            ended,
+            reverts,
+            to: target,
+            upto,
+            files,
+            head,
+            who: who.map(parsed).unwrap_or(Value::Null),
+        },
         required,
-        outcome.as_deref(),
-        candidate.as_deref(),
-        ver_for_checks,
-    )?;
-    let change = (!change_id.is_empty()).then_some(change_id);
-    let who = who.map(parsed).unwrap_or(Value::Null);
-    Ok(json!({
-        "entry": id,
-        "kind": kind,
-        "change": change,
-        "version": version,
-        "message": message,
-        "state": state,
-        "reason": reason,
-        "detail": parsed(detail),
-        "candidate": candidate,
-        "main": main_at,
-        "attempts": attempts,
-        "enqueued": enqueued,
-        "ended": ended,
-        "reverts": reverts,
-        "to": target,
-        "upto": upto,
-        "files": files,
-        "head": head,
-        "who": who,
-        "checks": checks,
-    }))
+    )
 }
 
 fn read_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntryRow> {

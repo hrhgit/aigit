@@ -2,9 +2,9 @@
 use super::db::{column, event, mark_stale, meta_get, meta_set, row, rows};
 use super::{MAIN, Store, failpoint, now, test_pause};
 use crate::error::{Error, Result, err};
-use crate::git::{Git, Logged, trailers};
-use crate::message::trailers as key;
-use crate::queue;
+use crate::git::{Git, Logged};
+use crate::message::{CommitKind, CommitTrailers};
+use crate::queue::{self, LandMatch};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -15,96 +15,10 @@ struct Seen {
     main: String,
     /// The main that was recorded last.
     last: Option<String>,
-    /// Main does not continue from `last`: the ref was moved directly outside aigit.
+    /// Main does not continue from `last` (rewritten ref or missing `last_main`).
     rewritten: bool,
     /// The commits to read: the new ones, or after a rewrite all of them.
     commits: Vec<Logged>,
-}
-
-/// The entries whose candidate `commit` is have landed, whatever their outcome
-/// says. Returns their entry ids.
-pub(crate) fn landed_candidate(
-    db: &Connection,
-    commit: &str,
-    prev_main: Option<&str>,
-) -> Result<Vec<i64>> {
-    let made = column::<i64>(
-        db,
-        "SELECT id FROM queue WHERE candidate=?1 ORDER BY id",
-        [commit],
-    )?;
-    for &id in &made {
-        queue::settle_landed_in(db, id, commit, prev_main, false)?;
-    }
-    Ok(made)
-}
-
-/// Settle local rollback entries matching `(target, upto)` (plus any entry
-/// whose candidate is `commit`). Every still-active rollback asking for the
-/// same `(target, upto)` means the same rollback and becomes `landed`.
-fn settle_rollback(
-    db: &Connection,
-    commit: &str,
-    prev_main: Option<&str>,
-    target: &str,
-    upto: &str,
-) -> Result<Option<i64>> {
-    let made = landed_candidate(db, commit, prev_main)?;
-    let asked = column::<i64>(
-        db,
-        "SELECT id FROM queue
-         WHERE kind='rollback' AND target=?1 AND upto=?2 AND outcome IS NULL
-         ORDER BY id",
-        [target, upto],
-    )?;
-    let mut shifted = Vec::new();
-    for &id in &asked {
-        if queue::settle_landed_in(db, id, commit, prev_main, true)? {
-            shifted.push(id);
-        }
-    }
-    Ok(made.last().or_else(|| shifted.last()).copied())
-}
-
-/// Record `commit` as reverting `landing` in `reverted` and, for single-revert
-/// commits (not rollbacks), settle matching active revert queue entries.
-/// Returns `Ok(None)` if `landing` was already recorded in `reverted`.
-fn record_reverted(
-    db: &Connection,
-    commit: &str,
-    prev_main: Option<&str>,
-    landing: &str,
-    is_rollback: bool,
-) -> Result<Option<Option<i64>>> {
-    let made = if is_rollback {
-        vec![]
-    } else {
-        landed_candidate(db, commit, prev_main)?
-    };
-    let added = db.execute(
-        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
-        params![landing, commit, now()],
-    )?;
-    if added == 0 {
-        return Ok(None);
-    }
-    if is_rollback {
-        // A rollback marks reverted landings in `reverted`; separate active
-        // `revert` entries end as `noop` on the next `pass` (`QueueV3/Model.lean`).
-        return Ok(Some(None));
-    }
-    let asked = column::<i64>(
-        db,
-        "SELECT id FROM queue WHERE kind='revert' AND reverts=?1 AND outcome IS NULL ORDER BY id",
-        [landing],
-    )?;
-    let mut shifted = Vec::new();
-    for &id in &asked {
-        if queue::settle_landed_in(db, id, commit, prev_main, true)? {
-            shifted.push(id);
-        }
-    }
-    Ok(Some(made.last().or_else(|| shifted.last()).copied()))
 }
 
 /// Inside `record`: `commit` on main takes `landing` back out. `false`: what
@@ -113,6 +27,10 @@ fn record_reverted(
 ///
 /// The change was done because that landing was in main; it is not any more,
 /// so the change is open again. One closed for another reason stays closed.
+/// For a single revert commit (`rollback_entry` is `None` and `!is_rollback`),
+/// active `revert` queue entries for `landing` are settled; for a rollback,
+/// separate `revert` entries end as `noop` on the next `pass`.
+#[allow(clippy::too_many_arguments)]
 fn taken_back(
     db: &Connection,
     commit: &str,
@@ -126,8 +44,17 @@ fn taken_back(
     let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
         return Ok(false);
     };
-    let Some(entry) = record_reverted(db, commit, prev_main, landing, is_rollback)? else {
+    let added = db.execute(
+        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
+        params![landing, commit, now()],
+    )?;
+    if added == 0 {
         return Ok(false);
+    }
+    let entry = if is_rollback {
+        rollback_entry
+    } else {
+        queue::settle_landed(db, commit, prev_main, LandMatch::Revert { landing })?
     };
     if undone.contains(landing) {
         return Ok(true);
@@ -142,7 +69,7 @@ fn taken_back(
         None => crate::names::change_who(db, &change)?,
     };
     let data = json!({
-        "entry": entry.or(rollback_entry), "landing": landing, "version": version, "main": commit,
+        "entry": entry, "landing": landing, "version": version, "main": commit,
         "reopened": reopened, "who": who.map(|w| w.to_json()),
     });
     event(db, "reverted", Some(&change), data)?;
@@ -188,103 +115,149 @@ fn record_commit(
     undone: &HashSet<String>,
     taken: &HashSet<String>,
 ) -> Result<bool> {
-    // Main put back to an earlier commit (`queue/rollback.rs`): one commit
-    // takes back every landing it names.
-    let rollback_targets = trailers(&c.message, key::ROLLBACK);
-    let rollback = !rollback_targets.is_empty();
     let prev_main = c.parent.as_deref();
-    let rollback_entry = if rollback {
-        let target = rollback_targets
-            .last()
-            .map(String::as_str)
-            .filter(|s| !s.is_empty());
-        let upto = trailers(&c.message, key::ROLLBACK_UPTO)
-            .pop()
-            .filter(|s| !s.is_empty());
-        match (target, upto.as_deref()) {
-            (Some(target), Some(upto)) => settle_rollback(db, &c.id, prev_main, target, upto)?,
-            _ => None,
+    match CommitTrailers::parse(&c.message).into_kind() {
+        CommitKind::Rollback {
+            target,
+            upto,
+            reverts,
+        } => {
+            let rollback_entry = match (target.as_deref(), upto.as_deref()) {
+                (Some(target), Some(upto)) => queue::settle_landed(
+                    db,
+                    &c.id,
+                    prev_main,
+                    LandMatch::Rollback { target, upto },
+                )?,
+                _ => None,
+            };
+            for landing in &reverts {
+                let _ = taken_back(db, &c.id, prev_main, landing, undone, rollback_entry, true)?;
+            }
+            Ok(false)
         }
-    } else {
-        None
-    };
-    let reverts = trailers(&c.message, key::REVERT);
-    if rollback || !reverts.is_empty() {
-        let mut any = false;
-        for landing in &reverts {
-            any |= taken_back(
-                db,
-                &c.id,
-                prev_main,
-                landing,
-                undone,
-                rollback_entry,
-                rollback,
-            )?;
+        CommitKind::Revert { reverts } => {
+            let mut any = false;
+            for landing in &reverts {
+                any |= taken_back(db, &c.id, prev_main, landing, undone, None, false)?;
+            }
+            Ok(!any)
         }
-        return Ok(!any && !rollback);
+        CommitKind::Landing { change, version } => {
+            let who = crate::names::from_commit(&c.author, &c.message);
+            let announce = |change: &str, version: &str| {
+                !known.contains(&(change.to_string(), version.to_string()))
+            };
+            Ok(!crate::landing::record(
+                db, &c.id, prev_main, &change, &version, &who, &announce, taken,
+            )?)
+        }
+        CommitKind::Outside => Ok(true),
     }
-    let change = trailers(&c.message, key::CHANGE).pop();
-    let version = trailers(&c.message, key::VERSION).pop();
-    let (Some(change), Some(version)) = (change, version) else {
-        return Ok(true);
-    };
-    let who = crate::names::from_commit(&c.author, &c.message);
-    let announce =
-        |change: &str, version: &str| !known.contains(&(change.to_string(), version.to_string()));
-    Ok(!crate::landing::record(
-        db, &c.id, prev_main, &change, &version, &who, &announce, taken,
-    )?)
+}
+
+/// Single opening-pass entry point (called under `queue.lock` with `"pass_before_at"`).
+fn opening_pass_locked(store: &Store, main: &str) -> Result<(String, bool)> {
+    queue::pass_locked(store, main, "pass_before_at")
 }
 
 impl Store {
-    /// Bring the database in line with main. This is the only recovery path:
-    /// a landing commit names the version it came from, so whatever was
-    /// interrupted, reading main tells us what has landed. Returns main.
-    ///
-    /// Main normally only grows, and only the new commits are read. If it does
-    /// not continue from what was seen last (someone reset or rewrote it), all
-    /// of its history is read again: a landing that is no longer in main is no
-    /// longer a landing.
+    /// Reconcile main (used by `Store::init` and unit tests).
     pub(crate) fn reconcile(&self) -> Result<String> {
-        if self.sync_merge_rules()? {
+        let (main, _) = self.opening_reconcile_unlocked(false)?;
+        Ok(main)
+    }
+
+    /// Opening reconcile for requests that do not hold `queue.lock` across their
+    /// body (`main`, `changes`, `events`, `queue`, `merge`, `publish`, `connect`).
+    ///
+    /// Reconciles `refs/aigit/main` at most once per request. Runs the opening
+    /// queue `pass` when main moved, or always when `force_pass` (`op: "queue"`)
+    /// while skipping cleanly if `queue.lock` is busy or the queue is empty.
+    /// Returns `(main, queue_known_empty)`.
+    pub(crate) fn opening_reconcile_unlocked(&self, force_pass: bool) -> Result<(String, bool)> {
+        let rules_changed = self.sync_merge_rules()?;
+        if rules_changed {
             self.reconciled_main.take();
         } else {
             let cached = self.reconciled_main.borrow().clone();
             if let Some(cached) = cached {
                 if self.git.ref_commit(MAIN)?.as_deref() == Some(cached.as_str()) {
-                    return Ok(cached);
+                    if !force_pass {
+                        return Ok((cached, false));
+                    }
+                    if !queue::has_active(&self.db)? {
+                        return Ok((cached, true));
+                    }
+                    if let Some(_lock) = self.try_take_lock("queue.lock")? {
+                        let cur = self.meta("last_main")?.unwrap_or(cached);
+                        let (fm, moved) = opening_pass_locked(self, &cur)?;
+                        drop(_lock);
+                        if moved {
+                            return Ok((self.recorded(fm)?, false));
+                        }
+                        return Ok((fm, false));
+                    }
+                    return Ok((cached, false));
                 }
                 self.reconciled_main.take();
             }
         }
-        let (main, news) = self.record_main()?;
-        if news {
-            let final_main = if queue::has_active(&self.db)? {
-                queue::pass_after_reconcile(self)?
+        let (mut main, mut main_moved) = self.record_main()?;
+        let mut queue_empty = false;
+        if main_moved || force_pass {
+            if !queue::has_active(&self.db)? {
+                queue_empty = true;
+            } else if force_pass {
+                if let Some(_lock) = self.try_take_lock("queue.lock")? {
+                    let cur = self.meta("last_main")?.unwrap_or(main);
+                    let (fm, moved) = opening_pass_locked(self, &cur)?;
+                    main = fm;
+                    main_moved |= moved;
+                }
             } else {
-                main
-            };
-            return self.recorded(final_main);
+                let _lock = crate::platform::LockGuard::take(&self.dir.join("queue.lock"))?;
+                let cur = self.meta("last_main")?.unwrap_or(main);
+                let (fm, moved) = opening_pass_locked(self, &cur)?;
+                main = fm;
+                main_moved |= moved;
+            }
         }
-        crate::conflict::catch_up(self); // a refresh that was cut short
-        if self.refresh_errors.borrow().is_empty() {
+        let main = self.finish_conflicts(main, main_moved)?;
+        Ok((main, queue_empty))
+    }
+
+    /// Opening reconcile + opening `pass` while the caller already holds `queue.lock`
+    /// (`enqueue`, `cancel`, `verdict`, `close`, `advance`).
+    pub(crate) fn opening_reconcile_locked(&self) -> Result<(String, bool)> {
+        if self.sync_merge_rules()? {
+            self.reconciled_main.take();
+        }
+        let (mut main, mut main_moved) = self.record_main()?;
+        if main_moved && queue::has_active(&self.db)? {
+            let (fm, p_moved) = opening_pass_locked(self, &main)?;
+            main = fm;
+            main_moved |= p_moved;
+        }
+        Ok((main, main_moved))
+    }
+
+    /// Single place to refresh or catch up conflicts once `queue.lock` is not held.
+    pub(crate) fn finish_conflicts(&self, main: String, main_moved: bool) -> Result<String> {
+        if main_moved && !main.is_empty() {
+            return self.recorded(main);
+        }
+        crate::conflict::catch_up(self);
+        if !main.is_empty() && self.refresh_errors.borrow().is_empty() {
             *self.reconciled_main.borrow_mut() = Some(main.clone());
         }
         Ok(main)
     }
 
-    /// Reconcile main for a write path (alias of `reconcile`).
-    pub(crate) fn reconcile_for_write(&self) -> Result<String> {
-        self.reconcile()
-    }
-
-    /// `reconcile` without working out the conflicts: main is recorded, and
-    /// when it is newer the conflicts are left owed (the `stale` note the
-    /// same write leaves), for whoever comes next. For the queue's runner,
-    /// which lands one after another holding its lock and works them out
-    /// once the batch is done (`queue::run`). Returns main, and whether it
-    /// was newer than what was recorded.
+    /// Reconcile `refs/aigit/main` into SQLite without computing conflicts:
+    /// when main is newer, conflicts are left owed (`stale` mark written in the
+    /// same transaction) for `finish_conflicts` to compute after releasing
+    /// `queue.lock`. Returns `(main, main_moved)`.
     pub(crate) fn record_main(&self) -> Result<(String, bool)> {
         // Main is read before the database is taken, so that nobody waits
         // for git. If someone else records a newer main in between, look
@@ -339,9 +312,25 @@ impl Store {
             last,
             ..Seen::default()
         };
-        let Some(last) = seen.last.clone().filter(|l| *l != seen.main) else {
+        let Some(last) = seen.last.clone() else {
+            // Missing `meta["last_main"]` (fresh center OR lost key): take the
+            // conservative full re-read path. When both `versions` and `queue`
+            // are empty (e.g. fresh `aigit init` on a large repo), nothing on
+            // main can be recognized, so skip walking commit history.
+            seen.rewritten = true;
+            let has_state: bool = self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM versions) OR EXISTS(SELECT 1 FROM queue)",
+                [],
+                |r| r.get(0),
+            )?;
+            if has_state {
+                seen.commits = self.git.log_first_parent(None, &seen.main)?;
+            }
             return Ok(seen);
         };
+        if last == seen.main {
+            return Ok(seen);
+        }
         // Main continues from what was seen last when that commit is on main's
         // first-parent line (not reachable only as a merge's second parent):
         // landings are the commits on the first-parent line, in that order.
@@ -363,6 +352,11 @@ impl Store {
         let mut known: HashSet<(String, String)> = HashSet::new();
         let mut undone = HashSet::new();
         if seen.rewritten {
+            // Note: full re-read (rewritten main or missing `last_main`) checks
+            // against the current `versions` table. If a hand-written landing
+            // trailer reached main before its version was published (#179),
+            // incremental reconcile ignored it, whereas a full re-read will
+            // recognize it once that version exists in `versions`.
             known = rows(db, "SELECT change_id, version FROM landings", [])?
                 .into_iter()
                 .collect();
@@ -378,7 +372,7 @@ impl Store {
         let taken: HashSet<String> = seen
             .commits
             .iter()
-            .flat_map(|c| trailers(&c.message, key::REVERT))
+            .flat_map(|c| CommitTrailers::parse(&c.message).reverts)
             .collect();
         let mut external = 0;
         for c in &seen.commits {
@@ -433,8 +427,12 @@ pub(super) struct MainCheck {
 
 /// Verify inside a transaction (or read-only inspection) that `meta.last_main`,
 /// `landings`, and `reverted` match `refs/aigit/main`'s first-parent history
-/// under the exact same trailer rules as `record_commit`, without writing
+/// under the exact same trailer parser as `record_commit`, without writing
 /// anything or emitting events.
+///
+/// Note: like full re-read on `seen.rewritten`, this checks commits against the
+/// current `versions` table (if a hand-written trailer landed before its version
+/// was published, incremental reconcile ignored it while full re-read sees it).
 pub(super) fn verify_main_history(git: &Git, db: &Connection) -> Result<MainCheck> {
     let Some(main) = git.ref_commit(MAIN)? else {
         return err("reconcile", format!("主干引用 {MAIN} 不存在，无法核对主干"));
@@ -457,24 +455,22 @@ pub(super) fn verify_main_history(git: &Git, db: &Connection) -> Result<MainChec
     let mut exp_landings: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut exp_reverted: BTreeMap<String, String> = BTreeMap::new();
     for c in &commits {
-        let rollback = !trailers(&c.message, key::ROLLBACK).is_empty();
-        let reverts = trailers(&c.message, key::REVERT);
-        if rollback || !reverts.is_empty() {
-            for landing in reverts {
-                if exp_landings.contains_key(&landing) {
-                    exp_reverted.entry(landing).or_insert_with(|| c.id.clone());
+        match CommitTrailers::parse(&c.message).into_kind() {
+            CommitKind::Rollback { reverts, .. } | CommitKind::Revert { reverts } => {
+                for landing in reverts {
+                    if exp_landings.contains_key(&landing) {
+                        exp_reverted.entry(landing).or_insert_with(|| c.id.clone());
+                    }
                 }
             }
-            continue;
-        }
-        let change = trailers(&c.message, key::CHANGE).pop();
-        let version = trailers(&c.message, key::VERSION).pop();
-        if let (Some(change), Some(version)) = (change, version)
-            && versions.contains(&(version.clone(), change.clone()))
-        {
-            exp_landings
-                .entry(c.id.clone())
-                .or_insert((change, version));
+            CommitKind::Landing { change, version } => {
+                if versions.contains(&(version.clone(), change.clone())) {
+                    exp_landings
+                        .entry(c.id.clone())
+                        .or_insert((change, version));
+                }
+            }
+            CommitKind::Outside => {}
         }
     }
     let db_landings: BTreeMap<String, (String, String)> = rows::<(String, String, String)>(
@@ -524,21 +520,21 @@ fn diff_main_tables(
         .collect();
     if !missing_l.is_empty() {
         parts.push(format!(
-            "主干上有 {} 条落地不在 landings 表里（如 {}）",
+            "landings 缺少 {} 条（如 {}）",
             missing_l.len(),
             missing_l[0]
         ));
     }
     if !extra_l.is_empty() {
         parts.push(format!(
-            "landings 表里有 {} 条不在主干第一父提交线上（如 {}）",
+            "landings 多出 {} 条（如 {}）",
             extra_l.len(),
             extra_l[0]
         ));
     }
     if !bad_l.is_empty() {
         parts.push(format!(
-            "landings 表里有 {} 条的改动/版本与主干提交不一致（如 {}）",
+            "landings 记录与主干提交不符 {} 条（如 {}）",
             bad_l.len(),
             bad_l[0]
         ));
@@ -560,24 +556,28 @@ fn diff_main_tables(
         .collect();
     if !missing_r.is_empty() {
         parts.push(format!(
-            "主干上有 {} 条撤回不在 reverted 表里（如 {}）",
+            "reverted 缺少 {} 条（如 {}）",
             missing_r.len(),
             missing_r[0]
         ));
     }
     if !extra_r.is_empty() {
         parts.push(format!(
-            "reverted 表里有 {} 条不在主干上（如 {}）",
+            "reverted 多出 {} 条（如 {}）",
             extra_r.len(),
             extra_r[0]
         ));
     }
     if !bad_r.is_empty() {
         parts.push(format!(
-            "reverted 表里有 {} 条撤回提交号与主干不一致（如 {}）",
+            "reverted 记录与主干提交不符 {} 条（如 {}）",
             bad_r.len(),
             bad_r[0]
         ));
     }
-    (!parts.is_empty()).then(|| format!("核对主干未通过：{}", parts.join("；")))
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("核对主干未通过：{}", parts.join("；")))
+    }
 }

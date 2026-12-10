@@ -63,13 +63,7 @@ fn is_cli_meta_key(key: &str) -> bool {
 }
 
 fn is_known_f2_pair(outcome: &str, reason: &str) -> bool {
-    matches!(
-        (outcome, reason),
-        ("landed", "")
-            | ("rejected", "hook" | "conflict" | "missing" | "error")
-            | ("canceled", "canceled" | "replaced")
-            | ("noop", "empty")
-    )
+    crate::queue::is_known_outcome_reason(outcome, reason)
 }
 
 fn sqlite_uri(path: &Path, query: &str) -> String {

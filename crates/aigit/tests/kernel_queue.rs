@@ -203,11 +203,12 @@ fn a_landing_that_has_begun_cannot_be_canceled() {
         None,
     );
     assert_eq!(died.code, 86);
-    let change = lab.change(&w);
-    assert_eq!(
-        lab.quiet(&lab.repo(), &["queue", "ls"])["entries"][0]["state"],
-        "queued"
-    );
+    // Inspect via `op: "changes"` (`op: "queue"` / `status` now runs `pass` and would land it).
+    let open = lab
+        .request(json!({"op": "changes", "open": true, "with": ["queue"]}))
+        .json;
+    let change = open["changes"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(open["changes"][0]["queue"]["state"], "queued", "{open}");
     assert_eq!(
         lab.ok(&lab.repo(), &["queue", "cancel", "1"])["state"],
         "canceled"

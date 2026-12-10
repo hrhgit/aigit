@@ -10,11 +10,6 @@ pub(crate) const CHANGES_MAX: usize = 1000;
 /// Maximum bind variables inlined into one `IN (...)` clause before chunking.
 pub(crate) const HEADS_CHUNK: usize = 500;
 
-const ALLOWED_KEYS: &[&str] = &[
-    "op", "protocol", "ids", "open", "all", "attached", "dir_id", "heads", "with", "events",
-    "on_disk",
-];
-
 /// Optional sections requested via `with`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct With {
@@ -26,7 +21,7 @@ pub(crate) struct With {
 }
 
 impl With {
-    /// Sections returned by `publish` and `close` (matching the former `status` scope).
+    /// Sections returned by `publish` and `close`.
     pub(crate) fn status_like() -> Self {
         Self {
             versions: false,
@@ -145,15 +140,9 @@ impl ChangesAsk {
     /// Parse `req`: at most one of `ids`, `open: true`, `all: true`; optional
     /// filters `attached: true`, `dir_id`, `heads` (combinable with each other
     /// and with scope selectors, meaning AND); at least one selector or filter
-    /// is required; unknown keys are rejected with `usage`.
+    /// is required. Top-level, `with`, and `events` key allowlists are already
+    /// validated in `request::spec`.
     pub(crate) fn of(req: &Value) -> Result<Self> {
-        if let Some(obj) = req.as_object() {
-            for key in obj.keys() {
-                if !ALLOWED_KEYS.contains(&key.as_str()) {
-                    return err("usage", format!("changes 请求没有这个参数：{key}"));
-                }
-            }
-        }
         let open = true_only_flag(req, "open")?;
         let all = true_only_flag(req, "all")?;
         let attached = true_only_flag(req, "attached")?;

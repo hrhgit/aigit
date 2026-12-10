@@ -240,7 +240,21 @@ impl Replay {
 
         let exp_cand = exp.candidate.as_deref().map(|s| self.resolve_sym(s));
         let exp_main = exp.main.as_deref().map(|s| self.resolve_sym(s));
-        check_eq(&row.candidate, &exp_cand, "ended candidate", &ectx);
+        if exp.state == "landed" {
+            check_eq(&row.candidate, &exp_cand, "ended candidate", &ectx);
+        } else {
+            // Non-landing endings clear `queue.candidate` to NULL; for `rejected/hook`,
+            // the candidate SHA is preserved in `detail["candidate"]` (`formal/` untouched).
+            check_eq(&row.candidate, &None, "ended candidate cleared", &ectx);
+            if exp.state == "rejected" && exp.reason.as_deref() == Some("hook") {
+                check_eq(
+                    &row.detail["candidate"].as_str().map(str::to_string),
+                    &exp_cand,
+                    "rejected hook detail.candidate",
+                    &ectx,
+                );
+            }
+        }
         check_eq(&row.main_at, &exp_main, "ended main_at", &ectx);
         if let Some(landed) = exp.landed_commit.as_deref() {
             check_eq(
@@ -385,6 +399,13 @@ impl Replay {
 
     /// `op: "queue"` computes the exact `state` and `checks` of every active entry.
     fn verify_queue_request(&self, expected: &Obs, ctx: &str) {
+        if expected.main != expected.ref_main {
+            // `op: "queue"` reconciles `refs/aigit/main` and runs `pass` before reading,
+            // so calling it right after a crash step (`pass_at:0` / `advance_ref`) where
+            // `refs/aigit/main` is ahead of SQLite would reconcile before the next trace
+            // step tests recovery. DB state was already verified above.
+            return;
+        }
         let res = self.lab.request(json!({"op": "queue"}));
         assert_eq!(res.code, 0, "{ctx}: op queue failed: {}", res.out);
         let entries = res.json["entries"].as_array().unwrap();

@@ -101,7 +101,7 @@ fn the_file_in_hooks_refuses_in_its_own_words() {
         refused.out, refused.err
     );
     assert_eq!(said(entry), "no");
-    assert!(entry["detail"]["by"].is_null(), "{entry}");
+    assert_eq!(entry["detail"]["by"], "pre-land", "{entry}");
     assert_eq!(log(&lab, "asked"), "");
 }
 

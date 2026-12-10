@@ -92,8 +92,12 @@ fn sync_does_not_close_change_with_in_flight_landing_or_waiting_entry() {
         None,
     );
     assert_eq!(stopped.code, 86, "{} {}", stopped.out, stopped.err);
-    let c1 = lab.change(&w1);
-    assert_eq!(lab.quiet(&repo, &["show", &c1])["queue"]["state"], "queued");
+    // Inspect via `op: "changes"` (`lab.change` runs `status` -> `queue_alarms` -> `op: "queue"` which runs `pass`).
+    let open = lab
+        .request(json!({"op": "changes", "open": true, "with": ["queue"]}))
+        .json;
+    let c1 = open["changes"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(open["changes"][0]["queue"]["state"], "queued", "{open}");
 
     // Revert local file to match main and run `sync`: must stay open while landing is in line.
     lab.git(&w1, &["checkout", "-q", "--", "f.txt"]);

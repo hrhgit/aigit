@@ -1,4 +1,4 @@
-//! Deterministic queue pass (`docs/plan-queue.md` steps 1–4, `QueueV3/Model.lean`).
+//! Deterministic queue pass (`QueueV3/Model.lean`):
 //!
 //! Runs under `queue.lock` with no external programs and no timers:
 //! 1. Ensure each active entry has a candidate built on current `main` (or end it).
@@ -7,22 +7,13 @@
 //!    advance `refs/aigit/main`, reconcile, and restart from the head of the queue.
 //! 4. Otherwise leave the entry in line.
 use super::candidate::{self, ActiveEntry, BuildOutcome};
-use super::state::{End, end_entry_in};
-use super::{Kind, delete_cand_ref, required_checks, verdicts};
+use super::state::{End, end_entry};
+use super::{Kind, required_checks, verdicts};
 use crate::error::{Error, Result};
 use crate::names::Who;
-use crate::platform::LockGuard;
 use crate::store::{MAIN, Store, event, failpoint, parsed, rows, test_pause};
 use rusqlite::params;
 use serde_json::json;
-
-/// Whether `pass_locked` is running before or after the triggering write (used
-/// to fire distinct crash failpoints `pass_before_at:<idx>` vs `pass_at:<idx>`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PassPhase {
-    Before,
-    After,
-}
 
 type RawActiveRow = (
     i64,
@@ -67,8 +58,18 @@ fn load_active(store: &Store) -> Result<Vec<ActiveEntry>> {
 }
 
 /// Run the pass loop while the caller holds `queue.lock`.
+/// `failpoint_prefix` is chosen by the two call sites in `request` (`"pass_before_at"`
+/// for the opening pass, `"pass_at"` for the post-write pass).
 /// Returns `(final_main, main_moved_during_pass)`.
-pub(crate) fn pass_locked(store: &Store, main: &str, phase: PassPhase) -> Result<(String, bool)> {
+pub(crate) fn pass_locked(
+    store: &Store,
+    main: &str,
+    failpoint_prefix: &str,
+) -> Result<(String, bool)> {
+    // Drop any cached git config snapshot before reading `aigit.preLand`: a
+    // long-lived `Store` (e.g. `aigit events --wait` exiting into `finish()` or
+    // `aigit queue wait`) must never bypass a newly added `pre-land` check.
+    store.git.rest();
     let required = required_checks(store)?;
     let mut cur_main = main.to_string();
     let mut main_moved = false;
@@ -92,7 +93,14 @@ pub(crate) fn pass_locked(store: &Store, main: &str, phase: PassPhase) -> Result
             if !verdicts::all_pass(&store.db, &required, &cand, entry.version_for_verdict())? {
                 continue;
             }
-            match land_candidate(store, &entry, &cand, &cur_main, phase, &mut land_idx)? {
+            match land_candidate(
+                store,
+                &entry,
+                &cand,
+                &cur_main,
+                failpoint_prefix,
+                &mut land_idx,
+            )? {
                 LandStep::Landed | LandStep::Raced => {
                     let (next_main, news) = store.record_main()?;
                     cur_main = next_main;
@@ -139,7 +147,7 @@ fn ensure_candidate(
     let outcome = match candidate::build(store, entry, cur_main, tree) {
         Ok(outcome) => outcome,
         Err(error) => {
-            end_with_error(store, entry, old_cand.as_deref(), cur_main, &error)?;
+            end_with_error(store, entry, cur_main, &error)?;
             return Ok(None);
         }
     };
@@ -178,16 +186,14 @@ fn ensure_candidate(
             reason,
             detail,
         } => {
-            end_and_clean(
+            end_entry(
                 store,
-                entry,
-                old_cand.as_deref(),
+                entry.id,
                 End {
                     outcome,
                     reason,
                     detail: &detail,
                     main_at: Some(cur_main),
-                    clear_candidate: true,
                 },
             )?;
             Ok(None)
@@ -209,16 +215,14 @@ fn reject_if_failed(
         return Ok(false);
     };
     let detail = verdicts::detail_from_verdict(&fail_row, Some(cand));
-    end_and_clean(
+    end_entry(
         store,
-        entry,
-        Some(cand),
+        entry.id,
         End {
             outcome: "rejected",
             reason: "hook",
             detail: &detail,
             main_at: Some(cur_main),
-            clear_candidate: false,
         },
     )?;
     Ok(true)
@@ -230,7 +234,7 @@ fn land_candidate(
     entry: &ActiveEntry,
     cand: &str,
     cur_main: &str,
-    phase: PassPhase,
+    failpoint_prefix: &str,
     land_idx: &mut usize,
 ) -> Result<LandStep> {
     failpoint("before_land");
@@ -246,7 +250,7 @@ fn land_candidate(
         Ok(true) => {}
         Ok(false) => return Ok(LandStep::Raced),
         Err(error) => {
-            end_with_error(store, entry, Some(cand), cur_main, &error)?;
+            end_with_error(store, entry, cur_main, &error)?;
             return Ok(LandStep::Errored);
         }
     }
@@ -254,74 +258,24 @@ fn land_candidate(
     failpoint("after_land");
     let idx = *land_idx;
     *land_idx += 1;
-    let point = match phase {
-        PassPhase::Before => format!("pass_before_at:{idx}"),
-        PassPhase::After => format!("pass_at:{idx}"),
-    };
-    failpoint(&point);
+    failpoint(&format!("{failpoint_prefix}:{idx}"));
     Ok(LandStep::Landed)
 }
 
-fn end_and_clean(
-    store: &Store,
-    entry: &ActiveEntry,
-    drop_verdicts_commit: Option<&str>,
-    end: End<'_>,
-) -> Result<()> {
-    let outcome = end.outcome;
-    let reason = end.reason;
-    let detail = end.detail.clone();
-    store.write(|db| {
-        if let Some(c) = drop_verdicts_commit {
-            verdicts::delete_for_commit(db, c)?;
-        }
-        if end_entry_in(db, entry.id, end)? {
-            let data = json!({
-                "entry": entry.id,
-                "kind": entry.kind.as_str(),
-                "version": entry.version,
-                "reason": reason,
-                "detail": detail,
-            });
-            event(db, outcome, entry.said_of(), data)?;
-        }
-        Ok(())
-    })?;
-    delete_cand_ref(store, entry.id);
-    Ok(())
-}
-
-fn end_with_error(
-    store: &Store,
-    entry: &ActiveEntry,
-    old_cand: Option<&str>,
-    cur_main: &str,
-    error: &Error,
-) -> Result<()> {
+fn end_with_error(store: &Store, entry: &ActiveEntry, cur_main: &str, error: &Error) -> Result<()> {
     let mut detail = json!({"message": error.message, "code": error.code, "infra": true});
     if !error.data.is_null() {
         detail["data"] = error.data.clone();
     }
-    end_and_clean(
+    end_entry(
         store,
-        entry,
-        old_cand,
+        entry.id,
         End {
             outcome: "rejected",
             reason: "error",
             detail: &detail,
             main_at: Some(cur_main),
-            clear_candidate: true,
         },
-    )
-}
-
-/// Run a queue pass after `Store::reconcile` observed new commits on main.
-/// Acquires `queue.lock`, reconciles again under lock, runs `pass_locked`, and
-/// returns the final main commit.
-pub(crate) fn pass_after_reconcile(store: &Store) -> Result<String> {
-    let _lock = LockGuard::take(&store.dir.join("queue.lock"))?;
-    let (main, _) = store.record_main()?;
-    let (final_main, _) = pass_locked(store, &main, PassPhase::After)?;
-    Ok(final_main)
+    )?;
+    Ok(())
 }

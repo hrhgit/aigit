@@ -1,4 +1,4 @@
-//! Order of a change's versions in the queue (`docs/plan-queue.md`):
+//! Order of a change's versions in the queue (`docs/core/merge.md`):
 //! a change has at most one active `land` entry; versions older than an active
 //! entry or a live (unreverted) landing are rejected (`replaced`); a version
 //! that already has a live landing is not re-enqueued.

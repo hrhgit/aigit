@@ -85,17 +85,13 @@ fn spawn_runner(common: &Path, data_dir: &Path) {
     }
 }
 
-/// Next action needed for active queue entries:
-/// - `Ask(entry, by, is_reask)`: invoke `pre-land` check `by` for `entry`;
-/// - `Nudge`: at least one active entry has no candidate or already has all
-///   required checks passed (e.g. after config change or crash) and needs `pass`.
-enum QueueWork {
-    Ask {
-        entry: Value,
-        by: String,
-        is_reask: bool,
-    },
-    Nudge,
+/// Next check to invoke for an active queue entry (`pre-land` check `by`).
+/// Kernel `op: "queue"` runs `pass` before returning, so candidate building,
+/// fail rejections, and all-passed landings happen automatically on read.
+struct AskWork {
+    entry: Value,
+    by: String,
+    is_reask: bool,
 }
 
 fn find_next_work(
@@ -103,16 +99,13 @@ fn find_next_work(
     reask_after: i64,
     ts: i64,
     reasked: &HashSet<(i64, String, String)>,
-) -> Option<QueueWork> {
-    let mut needs_nudge = false;
+) -> Option<AskWork> {
     for entry in entries {
         let Some(cand) = entry["candidate"].as_str().filter(|c| !c.is_empty()) else {
-            needs_nudge = true;
             continue;
         };
         let entry_id = entry["entry"].as_i64().unwrap_or(0);
         let checks = entry["checks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let mut all_pass = true;
         for c in checks {
             let Some(by) = c["by"].as_str() else {
                 continue;
@@ -120,20 +113,19 @@ fn find_next_work(
             match c["decision"].as_str() {
                 Some("pass") => continue,
                 None => {
-                    return Some(QueueWork::Ask {
+                    return Some(AskWork {
                         entry: entry.clone(),
                         by: by.to_string(),
                         is_reask: false,
                     });
                 }
                 Some("pending") => {
-                    all_pass = false;
                     let key = (entry_id, cand.to_string(), by.to_string());
                     let due = reask_after > 0
                         && !reasked.contains(&key)
                         && c["time"].as_i64().is_some_and(|t| ts - t >= reask_after);
                     if due {
-                        return Some(QueueWork::Ask {
+                        return Some(AskWork {
                             entry: entry.clone(),
                             by: by.to_string(),
                             is_reask: true,
@@ -142,36 +134,11 @@ fn find_next_work(
                     // Stop asking later checks on this entry while this one is pending.
                     break;
                 }
-                Some("fail") => {
-                    all_pass = false;
-                    needs_nudge = true;
-                    break;
-                }
-                _ => {
-                    all_pass = false;
-                    break;
-                }
+                _ => break,
             }
         }
-        if all_pass {
-            needs_nudge = true;
-        }
     }
-    needs_nudge.then_some(QueueWork::Nudge)
-}
-
-/// Trigger one kernel `pass` without writing any verdict (nonexistent commit).
-fn nudge_pass(center: &Center) -> Result<()> {
-    ask(
-        center,
-        json!({
-            "op": "verdict",
-            "by": pre_land::POINT,
-            "commit": "0000000000000000000000000000000000000000",
-            "decision": Value::Null,
-        }),
-    )?;
-    Ok(())
+    None
 }
 
 /// Whether the queue currently has askable or due-reask work (used by
@@ -268,7 +235,6 @@ fn drain_queue_loop(
     let mut aligned_main;
     loop {
         lock.reexport(lock_path);
-        let mut nudged = false;
         loop {
             center.git.rest();
             let q = ask(center, json!({"op": "queue", "all": false}))?;
@@ -277,28 +243,21 @@ fn drain_queue_loop(
                 .git
                 .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
                 .as_secs() as i64;
-            match find_next_work(entries, reask_after, now(), reasked) {
-                Some(QueueWork::Ask {
-                    entry,
-                    by,
-                    is_reask,
-                }) => {
-                    if is_reask {
-                        let id = entry["entry"].as_i64().unwrap_or(0);
-                        let cand = entry["candidate"].as_str().unwrap_or("").to_string();
-                        reasked.insert((id, cand, by.clone()));
-                    }
-                    if pre_land::ask_and_submit(center, &entry, &by)? {
-                        batch_processed += 1;
-                    }
-                    nudged = false;
-                }
-                Some(QueueWork::Nudge) if !nudged => {
-                    nudge_pass(center)?;
-                    batch_processed += 1;
-                    nudged = true;
-                }
-                _ => break,
+            let Some(AskWork {
+                entry,
+                by,
+                is_reask,
+            }) = find_next_work(entries, reask_after, now(), reasked)
+            else {
+                break;
+            };
+            if is_reask {
+                let id = entry["entry"].as_i64().unwrap_or(0);
+                let cand = entry["candidate"].as_str().unwrap_or("").to_string();
+                reasked.insert((id, cand, by.clone()));
+            }
+            if pre_land::ask_and_submit(center, &entry, &by)? {
+                batch_processed += 1;
             }
         }
         // Unexport `runner.lock` from `AIGIT_LOCKS` before `after_batch` / `spread`

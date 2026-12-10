@@ -198,12 +198,12 @@ fn reconcile_cache_short_circuits_until_main_moves_or_cleared() {
 }
 
 #[test]
-fn attached_origins_and_closed_idempotent_publish() {
+fn attached_changes_and_closed_idempotent_publish() {
     let repo_a = Repo::new("center-a-attached");
     let _ = repo_a.commit("base");
     let store_a = Store::init(&repo_a.dir().join(".git"), &repo_a.dir(), Some("main")).unwrap();
 
-    // Publish one change with `dir` in center A, then verify `attached_on`, `attached_to`, `changes`.
+    // Publish one change with `dir` in center A, then verify `op: "changes"` (`attached` / `dir_id`).
     let main_info = request::handle(
         &store_a,
         &json!({"protocol": 2, "op": "main", "on_disk": true}),
@@ -323,4 +323,127 @@ fn connect_flushes_seq_and_request_clears_warnings_per_call() {
         )
         .unwrap();
     assert!(durable >= seq, "events_durable {durable} < seq {seq}");
+}
+
+#[test]
+fn store_done_clears_reconcile_rules_and_git_config_cache() {
+    let repo = Repo::new("store-done-refresh");
+    let _ = repo.commit("base");
+    let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
+
+    let first = request::handle(&store, &json!({"protocol": 2, "op": "main"})).unwrap();
+    let rules_before = first["merge_rules"].as_str().unwrap().to_string();
+
+    // Change merge rules externally via git config & attributes, then call ONLY `store.done()`.
+    repo.git(&["config", "merge.custom.driver", "true"]);
+    std::fs::write(
+        repo.dir().join(".git/info/attributes"),
+        "*.txt merge=custom\n",
+    )
+    .unwrap();
+    store.done();
+
+    let second = request::handle(&store, &json!({"protocol": 2, "op": "main"})).unwrap();
+    let rules_after = second["merge_rules"].as_str().unwrap().to_string();
+    assert_ne!(
+        rules_before, rules_after,
+        "Store::done() alone must clear git/rules cache so external merge rule changes take effect"
+    );
+}
+
+#[test]
+fn upgrade_accepts_canceled_closed_pair() {
+    let repo = Repo::new("upgrade-canceled-closed");
+    let main = repo.commit("base");
+    let common = repo.dir().join(".git");
+    let store = Store::init(&common, &repo.dir(), Some("main")).unwrap();
+    drop(store);
+
+    // Construct a minimal format-1 DB containing a `("canceled", "closed")` queue row.
+    let db_path = common.join("aigit/state.db");
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(common.join("aigit/state.db-wal"));
+    let _ = std::fs::remove_file(common.join("aigit/state.db-shm"));
+    let db = Connection::open(&db_path).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO meta(key, value) VALUES('format', '1'), ('last_main', '{main}');
+         CREATE TABLE changes(id TEXT PRIMARY KEY, title TEXT NOT NULL, name TEXT NOT NULL, state TEXT NOT NULL, created INTEGER NOT NULL, closed INTEGER, close_reason TEXT);
+         CREATE TABLE versions(commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL, base TEXT NOT NULL, tree TEXT NOT NULL, title TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL, labels TEXT NOT NULL, created INTEGER NOT NULL, machine TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '', head TEXT);
+         CREATE TABLE landings(main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL, created INTEGER NOT NULL, name TEXT NOT NULL DEFAULT '', email TEXT NOT NULL DEFAULT '', machine TEXT NOT NULL DEFAULT '', machine_id TEXT NOT NULL DEFAULT '', agent TEXT NOT NULL DEFAULT '');
+         CREATE TABLE reverted(landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
+         CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL, change_id TEXT, data TEXT NOT NULL);
+         CREATE TABLE conflicts(a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(a, b));
+         CREATE TABLE queue(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL, message TEXT NOT NULL, files INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT, attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL, request_id TEXT);
+         CREATE TABLE merges(rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL, tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(rules, base, ours, theirs));
+         CREATE TABLE diffs(a TEXT NOT NULL, b TEXT NOT NULL, kinds TEXT NOT NULL, paths TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(a, b));
+         CREATE TABLE stale(change_id TEXT PRIMARY KEY);
+         INSERT INTO queue(id, change_id, version, message, state, reason, detail, enqueued, updated)
+         VALUES(1, '0123456789abcdef0123456789abcdef', '{main}', '', 'canceled', 'closed', 'null', 100, 101);"
+    ))
+    .unwrap();
+    drop(db);
+
+    let report = aigit_core::upgrade::run(&common, true).unwrap();
+    assert_eq!(
+        report["unmapped"],
+        json!([]),
+        "format-1 ('canceled','closed') must be recognized as valid format-2 pair: {report}"
+    );
+}
+
+#[test]
+fn pass_reads_fresh_pre_land_config_even_on_long_lived_store() {
+    let repo = Repo::new("pass-fresh-preland");
+    let main = repo.commit("base");
+    let common = repo.dir().join(".git");
+    let long_lived = Store::init(&common, &repo.dir(), Some("main")).unwrap();
+
+    // Warm the long-lived store's `gix` config snapshot BEFORE `aigit.preLand` is added
+    // (mirrors `aigit events --wait` warming `Store` before `aigit plugin add --pre-land`).
+    request::handle(&long_lived, &json!({"protocol": 2, "op": "events"})).unwrap();
+
+    // Register `aigit.preLand = gate` externally via git CLI, then publish + enqueue via a fresh store.
+    repo.git(&["config", "--add", "aigit.preLand", "gate"]);
+    let fresh = Store::open(&common).unwrap();
+    let cid = "11223344556677889900aabbccddeeff";
+    std::fs::write(repo.dir().join("new.txt"), "new content\n").unwrap();
+    repo.git(&["add", "new.txt"]);
+    let tree = repo.git(&["write-tree"]);
+    let v1 = fresh
+        .git
+        .commit_tree(
+            &tree,
+            &[&main],
+            &format!("v1\n\nAigit-Change: {cid}\n"),
+            &fresh.git.ident(),
+            1_700_000_099,
+        )
+        .unwrap();
+    request::handle(
+        &fresh,
+        &json!({"protocol": 2, "op": "publish", "change": cid, "commit": v1}),
+    )
+    .unwrap();
+    let enq = request::handle(
+        &fresh,
+        &json!({"protocol": 2, "op": "enqueue", "change": cid, "version": v1}),
+    )
+    .unwrap();
+    assert_eq!(enq["state"], "queued", "{enq}");
+
+    // Now the long-lived store runs `op: "queue"` WITHOUT calling `done()`.
+    // `pass_locked` MUST read `aigit.preLand` fresh and MUST NOT bypass `gate` to land it.
+    let q = request::handle(&long_lived, &json!({"protocol": 2, "op": "queue"})).unwrap();
+    assert_eq!(q["entries"][0]["state"], "queued", "{q}");
+    assert_eq!(q["entries"][0]["checks"][0]["by"], "gate", "{q}");
+    assert_eq!(
+        fresh
+            .git
+            .ref_commit(aigit_core::git::MAIN)
+            .unwrap()
+            .as_deref(),
+        Some(main.as_str()),
+        "long-lived store must not land while aigit.preLand=gate has no verdict"
+    );
 }

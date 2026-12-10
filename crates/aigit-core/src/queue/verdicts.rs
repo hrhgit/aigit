@@ -5,7 +5,7 @@
 //! it. Precedence across candidate and version verdicts matches
 //! `QueueV3/Types.lean` (`effVerdictAbout`):
 //! `cand fail > ver fail > cand pass > ver pass > cand pending > ver pending > none`.
-use super::{Kind, PRE_LAND_HOOK};
+use super::Kind;
 use crate::error::{Result, err};
 use crate::store::{Store, now, one, parsed, rows};
 use rusqlite::{Connection, params};
@@ -309,12 +309,9 @@ pub(crate) fn checks_and_state(
 }
 
 /// Format a verdict into the `detail` JSON used by `rejected/hook` entries and
-/// `waiting` events (`by` is omitted for `hooks/pre-land`, matching legacy UX).
+/// `waiting` events (always carries `by`, including `"pre-land"` for `hooks/pre-land`).
 pub(crate) fn detail_from_verdict(row: &VerdictRow, candidate: Option<&str>) -> Value {
-    let mut said = json!({"message": row.message});
-    if row.by != PRE_LAND_HOOK {
-        said["by"] = json!(row.by);
-    }
+    let mut said = json!({"message": row.message, "by": row.by});
     if let Some(paths) = &row.paths {
         said["paths"] = json!(paths);
     }
@@ -355,7 +352,7 @@ pub(crate) fn is_active_verdict_target(db: &Connection, commit_sha: &str) -> Res
 
 /// Whether `commit_sha` (already verified to exist in git) is a recognized
 /// verdict target: a recorded version, a commit on main's first-parent line,
-/// or an active entry's candidate (`docs/plan-queue.md`).
+/// or an active entry's candidate.
 pub(crate) fn is_verdict_target(store: &Store, commit_sha: &str, main: &str) -> Result<bool> {
     if commit_sha == main {
         return Ok(true);
@@ -392,13 +389,12 @@ pub(crate) fn is_verdict_target(store: &Store, commit_sha: &str, main: &str) -> 
 
 /// Inside a write transaction: persist or withdraw one verdict and emit
 /// `waiting` events for any active entries whose candidate or land-version is
-/// `write.commit` when `decision` is `Pending`. Returns whether the DB changed.
-pub(crate) fn commit_verdict_in(db: &Connection, w: &VerdictWrite<'_>) -> Result<bool> {
+/// `write.commit` when `decision` is `Pending`.
+pub(crate) fn commit_verdict_in(db: &Connection, w: &VerdictWrite<'_>) -> Result<()> {
     let Some(dec) = w.decision else {
-        let n = db
-            .prepare_cached("DELETE FROM verdicts WHERE by=?1 AND commit_sha=?2")?
+        db.prepare_cached("DELETE FROM verdicts WHERE by=?1 AND commit_sha=?2")?
             .execute(params![w.by, w.commit])?;
-        return Ok(n > 0);
+        return Ok(());
     };
     let ts = now();
     let paths_json = w.paths.as_ref().map(|p| json!(p).to_string());
@@ -449,5 +445,5 @@ pub(crate) fn commit_verdict_in(db: &Connection, w: &VerdictWrite<'_>) -> Result
             crate::store::event(db, "waiting", said_of, data)?;
         }
     }
-    Ok(true)
+    Ok(())
 }

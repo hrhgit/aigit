@@ -152,9 +152,12 @@ fn event_numbers_are_on_the_disk_before_they_are_handed_out() {
     db(&lab)
         .execute("DELETE FROM meta WHERE key='events_durable'", [])
         .unwrap();
-    // Asking from past the end hands out nothing and promises nothing.
-    lab.request(json!({"op": "events", "since": newest + 100}));
+    // Asking with `on_disk: true` does not flush and only returns already-durable events (none).
+    let on_disk = lab.request(json!({"op": "events", "since": 0, "on_disk": true}));
+    assert_eq!(on_disk.json["events"], json!([]), "{}", on_disk.out);
+    assert_eq!(on_disk.json["next"], 0, "{}", on_disk.out);
     assert_eq!(durable(&lab), None);
+    // Asking without `on_disk` flushes all events to disk before replying.
     let r = lab.request(json!({"op": "events", "since": 0}));
     assert_eq!(r.json["next"], newest, "{}", r.out);
     assert_eq!(durable(&lab), Some(newest.to_string()));
@@ -256,4 +259,75 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
     let second = r.json["entry"].as_i64().unwrap();
     assert!(second > first, "{}", r.out);
     assert!(durable(&lab) >= said(&lab, second), "{}", r.out);
+}
+
+// 第二版 publish 与写入事件的 verdict 返回前，新事件序号必须已经落盘（events_durable >= MAX(seq)）。
+#[test]
+fn verdict_and_second_publish_are_durable_before_returning() {
+    let lab = Lab::new("verdict-pub2-durable");
+    let durable = |lab: &Lab| -> i64 {
+        db(lab)
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0)
+    };
+    let max_event = |lab: &Lab| -> i64 {
+        db(lab)
+            .query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))
+            .unwrap()
+    };
+
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "v1");
+    lab.quiet(&w, &["publish"]);
+    assert_eq!(durable(&lab), max_event(&lab), "after 1st publish");
+
+    // Second publish: opened_seq is from v1, yet v2's `version` event must still be durable.
+    lab.set_line(&w, "f.txt", 2, "v2");
+    lab.quiet(&w, &["publish"]);
+    assert_eq!(
+        durable(&lab),
+        max_event(&lab),
+        "2nd publish must flush its new version event before returning"
+    );
+
+    // Enqueue under a required check, then submit `verdict` (`pending` -> `waiting` event,
+    // and `fail` -> `rejected` event): both must flush before `verdict` returns.
+    lab.git(&lab.repo(), &["config", "--add", "aigit.preLand", "gate"]);
+    let change = lab.change(&w);
+    let vers = versions(&lab, &change);
+    let enq = lab.request(json!({"op": "enqueue", "change": change, "version": vers[1]}));
+    assert_eq!(enq.code, 0, "{}", enq.out);
+    let cand = enq.json["candidate"].as_str().unwrap().to_string();
+
+    let v_wait = lab.request(json!({
+        "op": "verdict",
+        "by": "gate",
+        "commit": cand,
+        "decision": "pending",
+        "message": "still running",
+    }));
+    assert_eq!(v_wait.code, 0, "{}", v_wait.out);
+    assert_eq!(
+        durable(&lab),
+        max_event(&lab),
+        "verdict producing waiting event must flush before returning"
+    );
+
+    let v_fail = lab.request(json!({
+        "op": "verdict",
+        "by": "gate",
+        "commit": cand,
+        "decision": "fail",
+        "message": "broken",
+    }));
+    assert_eq!(v_fail.code, 0, "{}", v_fail.out);
+    assert_eq!(
+        durable(&lab),
+        max_event(&lab),
+        "verdict producing rejected event must flush before returning"
+    );
 }

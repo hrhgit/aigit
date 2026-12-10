@@ -1,6 +1,10 @@
-//! Read and write operation parsing and dispatch for JSON kernel requests.
+//! Operation argument parsing and dispatch for the 12 JSON kernel requests.
+//!
+//! Top-level parameter allowlists, `expect` keys, and `with` keys are already
+//! validated in `spec::check_req`; opening reconcile/pass, post-op pass,
+//! conflict catch-up, and durability are orchestrated in `request/mod.rs`.
+use super::LockedOutcome;
 use super::expect::Expect;
-use super::{Durable, PreparedWrite};
 use crate::error::{Error, Result, err};
 use crate::names::Who;
 use crate::queue::verdicts::{Decision, VerdictWrite};
@@ -28,20 +32,26 @@ impl<'a> Args<'a> {
     }
 }
 
-pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<(Value, Durable)> {
+/// Dispatch the 7 operations that run without holding `queue.lock` across their body.
+/// Returns `(answer, already_durable)` where `already_durable` is true when the
+/// op already verified `MAX(events.seq) <= events_durable` (or `on_disk: true`)
+/// inside its snapshot.
+pub(super) fn execute_unlocked(
+    store: &Store,
+    op: &str,
+    req: &Value,
+    main: &str,
+    queue_empty: bool,
+    on_disk: bool,
+) -> Result<(Value, bool)> {
     let a = Args(req);
-    let op = a.need("op")?;
-
     match op {
         "main" => {
-            let main = store.reconcile()?;
             let (raw_last, wanted, durable, machine) = store.main_summary()?;
-            let (last_event, dur) = if on_disk {
-                (raw_last.min(durable), Durable::Done)
-            } else if raw_last <= durable {
-                (raw_last, Durable::Done)
+            let last_event = if on_disk {
+                raw_last.min(durable)
             } else {
-                (raw_last, Durable::Flush(raw_last))
+                raw_last
             };
             let out = json!({
                 "main": main,
@@ -52,13 +62,11 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
                 "last_event": last_event,
                 "wanted": wanted,
             });
-            Ok((out, dur))
+            Ok((out, on_disk || raw_last <= durable))
         }
         "changes" => {
             let ask = publish::ChangesAsk::of(req)?;
-            store.reconcile()?;
-            let (out, done) = publish::changes(store, &ask, on_disk)?;
-            Ok((out, if done { Durable::Done } else { Durable::Check }))
+            publish::changes(store, &ask, on_disk)
         }
         "events" => {
             let change = a
@@ -69,20 +77,9 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
             let skip = kinds(req, "exclude")?;
             let only: Vec<&str> = only.iter().map(String::as_str).collect();
             let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-            let (out, durable) =
-                events::events(store, &events_ask(req, change.as_deref(), &only, &skip))?;
-            let next = out["next"].as_i64().unwrap_or(0);
-            let dur = if on_disk || next <= durable {
-                Durable::Done
-            } else {
-                Durable::Flush(next)
-            };
-            Ok((out, dur))
+            events::events(store, &events_ask(req, change.as_deref(), &only, &skip))
         }
         "queue" => {
-            if req.get("request_prefix").is_some() {
-                return err("usage", "queue 不再支持 request_prefix");
-            }
             let all = match req.get("all") {
                 None | Some(Value::Null) => false,
                 Some(Value::Bool(b)) => *b,
@@ -98,60 +95,56 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
             if all && entry_id.is_some() {
                 return err("usage", "queue 请求里 all 和 entry 不能同时写");
             }
-            if entry_id.is_some() {
-                store.reconcile()?;
+            if queue_empty && !all && entry_id.is_none() {
+                return Ok((json!({"entries": []}), false));
             }
-            Ok((queue::list(store, all, entry_id)?, Durable::Done))
+            Ok((queue::list(store, all, entry_id)?, false))
         }
-        "merge" => Ok((dispatch_merge(store, req, &a)?, Durable::Done)),
+        "merge" => Ok((dispatch_merge(store, req, &a, main)?, false)),
+        "publish" => {
+            let expect = Expect::from_request(req, &["latest"])?;
+            let ask = publish::PublishAsk {
+                change: a.need("change")?,
+                commit: a.need("commit")?,
+                expect_latest: expect.opt_str("latest")?,
+                title: a.text("title"),
+                dir: origin(req)?,
+                head: publish_head(req)?,
+            };
+            Ok((publish::publish(store, main, ask)?, false))
+        }
+        "connect" => Ok((dispatch_connect(store, req)?, false)),
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }
 
-pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite> {
+/// Dispatch the 5 write operations that execute under `queue.lock`.
+pub(super) fn execute_locked(
+    store: &Store,
+    op: &str,
+    req: &Value,
+    cur_main: &mut String,
+    main_moved: &mut bool,
+) -> Result<LockedOutcome> {
     let a = Args(req);
-    let op = a.need("op")?;
-
     match op {
-        "publish" => {
-            if req.get("previous").is_some() {
-                return err("usage", "publish 不再支持 previous，改用 expect.latest");
-            }
-            let expect = Expect::from_request(req, &["latest"])?;
-            let expect_latest = expect.opt_str("latest")?;
-            Ok(PreparedWrite::Publish(Box::new(publish::prepare_publish(
-                store,
-                a.need("change")?,
-                a.need("commit")?,
-                expect_latest,
-                a.text("title"),
-                origin(req)?,
-                publish_head(req)?,
-            )?)))
-        }
         "close" => {
-            if req.get("unless_queued").is_some() {
-                return err("usage", "close 不再支持 unless_queued，改用 expect.queued");
-            }
             let expect = Expect::from_request(req, &["queued"])?;
             let expect_not_queued = match expect.opt_bool("queued")? {
                 None => false,
                 Some(false) => true,
                 Some(true) => return err("usage", "close 的 expect.queued 只认 false"),
             };
-            let out = publish::close_change(
+            publish::close_change(
                 store,
                 a.need("change")?,
                 a.text("reason").unwrap_or("closed"),
                 expect_not_queued,
-            )?;
-            Ok(PreparedWrite::Ready(out))
+                cur_main,
+            )
         }
-        "enqueue" => Ok(PreparedWrite::Ready(dispatch_enqueue(store, req, &a)?)),
+        "enqueue" => dispatch_enqueue(store, req, &a, cur_main),
         "cancel" => {
-            if req.get("if_request").is_some() {
-                return err("usage", "cancel 不再支持 if_request");
-            }
             let expect = Expect::from_request(req, &["version"])?;
             let expect_version = expect.opt_str("version")?;
             let id = match req.get("entry") {
@@ -160,52 +153,35 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                     .as_i64()
                     .ok_or_else(|| Error::new("usage", "请求的 entry 要是整数"))?,
             };
-            Ok(PreparedWrite::Ready(queue::cancel(
-                store,
-                id,
-                expect_version,
-            )?))
+            queue::cancel(store, id, expect_version, cur_main)
         }
-        "verdict" => Ok(PreparedWrite::Ready(dispatch_verdict(store, req)?)),
+        "verdict" => dispatch_verdict(store, req, cur_main),
         "advance" => {
-            if req.get("base").is_some() {
-                return err("usage", "advance 不再支持 base，改用 expect.main");
-            }
-            const ALLOWED: &[&str] = &[
-                "op", "protocol", "commit", "expect", "merge", "message", "who",
-            ];
-            if let Some(obj) = req.as_object() {
-                for key in obj.keys() {
-                    if !ALLOWED.contains(&key.as_str()) {
-                        return err("usage", format!("advance 请求没有这个参数：{key}"));
-                    }
-                }
-            }
             let expect = Expect::from_request(req, &["main"])?;
             let expect_main = match expect.opt_str("main")? {
                 None => None,
                 Some(Some(s)) => Some(s),
                 Some(None) => return err("usage", "advance 的 expect.main 要是字符串"),
             };
-            let who = opt_who(req)?;
             let ask = crate::advance::Ask {
                 commit: a.need("commit")?,
                 expect_main,
                 merge: a.flag("merge"),
                 message: a.text("message"),
-                who,
+                who: opt_who(req)?,
             };
-            Ok(PreparedWrite::Ready(crate::advance::advance(store, &ask)?))
+            crate::advance::advance(store, &ask, cur_main, main_moved)
         }
-        "connect" => Ok(PreparedWrite::Ready(dispatch_connect(store, req)?)),
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }
 
-fn dispatch_enqueue(store: &Store, req: &Value, a: &Args<'_>) -> Result<Value> {
-    if req.get("upto").is_some() {
-        return err("usage", "enqueue 不再支持 upto，改用 expect.main");
-    }
+fn dispatch_enqueue(
+    store: &Store,
+    req: &Value,
+    a: &Args<'_>,
+    cur_main: &str,
+) -> Result<LockedOutcome> {
     let present = |k: &str| req.get(k).is_some_and(|v| !v.is_null());
     let has_land = present("change") || present("version");
     let has_revert = present("revert");
@@ -232,14 +208,14 @@ fn dispatch_enqueue(store: &Store, req: &Value, a: &Args<'_>) -> Result<Value> {
         let to = a
             .text("to")
             .ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?;
-        return queue::enqueue_rollback(store, to, exp_main, message, opt_who(req)?);
+        return queue::enqueue_rollback(store, to, exp_main, message, opt_who(req)?, cur_main);
     }
     Expect::from_request(req, &[])?;
     if has_revert {
         let landing = a
             .text("revert")
             .ok_or_else(|| Error::new("usage", "字段 revert 要写一次落地的提交"))?;
-        return queue::enqueue_revert(store, landing, message, opt_who(req)?);
+        return queue::enqueue_revert(store, landing, message, opt_who(req)?, cur_main);
     }
     let change = a.need("change")?;
     let version = a.need("version")?;
@@ -247,11 +223,10 @@ fn dispatch_enqueue(store: &Store, req: &Value, a: &Args<'_>) -> Result<Value> {
         message,
         files: files(req)?,
     };
-    queue::enqueue_land(store, change, version, asked)
+    queue::enqueue_land(store, change, version, asked, cur_main)
 }
 
-fn dispatch_verdict(store: &Store, req: &Value) -> Result<Value> {
-    Expect::from_request(req, &[])?;
+fn dispatch_verdict(store: &Store, req: &Value, cur_main: &str) -> Result<LockedOutcome> {
     let by = match req.get("by") {
         None | Some(Value::Null) => return Err(Args::missing("by")),
         Some(Value::String(s)) if !s.trim().is_empty() && !s.contains(['\n', '\r', '\0']) => {
@@ -313,6 +288,7 @@ fn dispatch_verdict(store: &Store, req: &Value) -> Result<Value> {
             auto,
             infra,
         },
+        cur_main,
     )
 }
 
@@ -404,15 +380,6 @@ fn opt_non_empty_str<'a>(req: &'a Value, key: &str) -> Result<Option<&'a str>> {
 }
 
 fn dispatch_connect(store: &Store, req: &Value) -> Result<Value> {
-    const ALLOWED: &[&str] = &["op", "protocol", "dir", "dir_id", "branch", "expect"];
-    if let Some(obj) = req.as_object() {
-        for key in obj.keys() {
-            if !ALLOWED.contains(&key.as_str()) {
-                return err("usage", format!("connect 请求没有这个参数：{key}"));
-            }
-        }
-    }
-    Expect::from_request(req, &[])?;
     let dir = match req.get("dir") {
         None | Some(Value::Null) => return Err(Args::missing("dir")),
         Some(Value::String(s)) if !s.is_empty() => s.as_str(),
@@ -424,15 +391,7 @@ fn dispatch_connect(store: &Store, req: &Value) -> Result<Value> {
     Ok(json!({"seq": seq}))
 }
 
-fn dispatch_merge(store: &Store, req: &Value, a: &Args<'_>) -> Result<Value> {
-    const ALLOWED: &[&str] = &["op", "protocol", "change", "tree", "base", "theirs"];
-    if let Some(obj) = req.as_object() {
-        for key in obj.keys() {
-            if !ALLOWED.contains(&key.as_str()) {
-                return err("usage", format!("merge 请求没有这个参数：{key}"));
-            }
-        }
-    }
+fn dispatch_merge(store: &Store, req: &Value, a: &Args<'_>, main: &str) -> Result<Value> {
     let change = match req.get("change") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.as_str()),
@@ -441,48 +400,23 @@ fn dispatch_merge(store: &Store, req: &Value, a: &Args<'_>) -> Result<Value> {
     let tree = a.need("tree")?;
     let base = a.need("base")?;
     let theirs = opt_non_empty_str(req, "theirs")?;
-    merge(store, change, tree, base, theirs)
-}
-
-/// Merge a work directory's current tree with `theirs` (or current main when
-/// `theirs` is omitted), by the same rule and cache the queue uses.
-fn merge(
-    store: &Store,
-    change: Option<&str>,
-    tree: &str,
-    base: &str,
-    theirs: Option<&str>,
-) -> Result<Value> {
-    if let Some(theirs) = theirs {
-        if change.is_some() {
-            store.reconcile()?;
-        } else {
-            store.sync_merge_rules()?;
-        }
-        let change = change.map(|c| publish::resolve(&store.db, c)).transpose()?;
-        let theirs_tree = store.git.tree_of(theirs)?;
-        let base_tree = match change.as_deref() {
-            Some(change) => merges::effective_base(store, change, None, base)?,
-            None => store.git.tree_of(base)?,
-        };
-        let merged = store.merge3(&base_tree, tree, &theirs_tree)?;
-        return Ok(json!({
-            "theirs_tree": theirs_tree,
-            "base_tree": base_tree,
-            "tree": merged.tree,
-            "conflicts": merged.conflicts,
-        }));
-    }
-    let main = store.reconcile()?;
     let change = change.map(|c| publish::resolve(&store.db, c)).transpose()?;
-    let main_tree = store.git.tree_of(&main)?;
+    let main_tree = store.git.tree_of(main)?;
+    let theirs_tree = match theirs {
+        Some(t) => store.git.tree_of(t)?,
+        None => main_tree.clone(),
+    };
     let base_tree = match change.as_deref() {
         Some(change) => merges::effective_base(store, change, None, base)?,
         None => store.git.tree_of(base)?,
     };
-    let merged = store.merge3(&base_tree, tree, &main_tree)?;
+    let merged = store.merge3(&base_tree, tree, &theirs_tree)?;
     Ok(json!({
-        "main": main, "main_tree": main_tree, "theirs_tree": main_tree,
-        "base_tree": base_tree, "tree": merged.tree, "conflicts": merged.conflicts,
+        "main": main,
+        "main_tree": main_tree,
+        "theirs_tree": theirs_tree,
+        "base_tree": base_tree,
+        "tree": merged.tree,
+        "conflicts": merged.conflicts,
     }))
 }

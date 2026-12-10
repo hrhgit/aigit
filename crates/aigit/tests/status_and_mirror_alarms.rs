@@ -33,6 +33,37 @@ fn status_shows_landed_immediately_without_sync() {
     assert_eq!(run["processed"], 1, "{run}");
     let main = lab.main();
 
+    // `queue run` (`op: "verdict"`) already flushed `landed` to disk, so `events_durable`
+    // covers it immediately. To also prove high-frequency `publish` keeps `on_disk: true`
+    // without flushing, rewind `events_durable` below `landed`'s seq before testing `publish` vs `status`.
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let landed_seq: i64 = db
+        .query_row(
+            "SELECT seq FROM events WHERE kind='landed' ORDER BY seq DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let dur_after_run: i64 = db
+        .query_row(
+            "SELECT value FROM meta WHERE key='events_durable'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        dur_after_run >= landed_seq,
+        "verdict landing must flush landed event (seq={landed_seq}) before returning, durable={dur_after_run}"
+    );
+    db.execute(
+        "UPDATE meta SET value=?1 WHERE key='events_durable'",
+        [(landed_seq - 1).to_string()],
+    )
+    .unwrap();
+    drop(db);
+
     // High-frequency `publish` keeps `on_disk: true` and does not force a flush.
     let pub_after = lab.quiet(&w, &["publish"]);
     assert!(

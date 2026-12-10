@@ -168,7 +168,10 @@ pub(super) fn build(
             Kind::Land => "和主干冲突。运行 aigit merge 解决后再落地",
             Kind::Revert | Kind::Rollback => "后来的落地改过同一处，反过来并不上。主干没动",
         };
-        let detail = json!({"paths": made.merged.conflicts, "main": main, "message": message});
+        let mut detail = json!({"paths": made.merged.conflicts, "main": main, "message": message});
+        if let Some(to) = entry.target.as_deref() {
+            detail["to"] = json!(to);
+        }
         return Ok(BuildOutcome::Ended {
             outcome: "rejected",
             reason: "conflict",
@@ -176,10 +179,14 @@ pub(super) fn build(
         });
     }
     if made.merged.tree == main_tree && !made.always {
+        let mut detail = json!({"main": main});
+        if let Some(to) = entry.target.as_deref() {
+            detail["to"] = json!(to);
+        }
         return Ok(BuildOutcome::Ended {
             outcome: "noop",
             reason: "empty",
-            detail: json!({"main": main}),
+            detail,
         });
     }
     let commit = commit_unique_candidate(store, entry.id, main, &made)?;

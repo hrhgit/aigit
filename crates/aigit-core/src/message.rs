@@ -1,5 +1,6 @@
 //! What the commits the queue puts on main say, and the shared `Aigit-*`
-//! trailer key constants read and written across the kernel and CLI.
+//! trailer key constants and parser read and written across the kernel and CLI.
+use crate::git::trailers as read_trailers;
 use crate::names::Who;
 use serde_json::Value;
 
@@ -15,6 +16,87 @@ pub mod trailers {
     pub const MACHINE: &str = "Aigit-Machine";
     pub const AGENT: &str = "Aigit-Agent";
     pub const CATCH_UP: &str = "Aigit-Catch-Up";
+}
+
+/// Classification of one commit's `Aigit-*` landing/revert/rollback trailers.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CommitKind {
+    Rollback {
+        target: Option<String>,
+        upto: Option<String>,
+        reverts: Vec<String>,
+    },
+    Revert {
+        reverts: Vec<String>,
+    },
+    Landing {
+        change: String,
+        version: String,
+    },
+    Outside,
+}
+
+/// Parsed landing/revert/rollback trailers from one commit message's trailing
+/// paragraph. Single parser shared by reconcile, upgrade verification,
+/// `advance::outside_only`, and `rollback::make`.
+#[derive(Debug, Default)]
+pub(crate) struct CommitTrailers {
+    pub change: Option<String>,
+    pub version: Option<String>,
+    pub reverts: Vec<String>,
+    pub rollback_marked: bool,
+    pub rollback_target: Option<String>,
+    pub rollback_upto: Option<String>,
+    /// True if any landing/revert/rollback trailer (`Aigit-Change`,
+    /// `Aigit-Version`, `Aigit-Revert`, `Aigit-Rollback`, `Aigit-Rollback-Upto`)
+    /// appeared (even empty or partial).
+    pub has_any: bool,
+}
+
+impl CommitTrailers {
+    pub(crate) fn parse(message: &str) -> Self {
+        let changes = read_trailers(message, trailers::CHANGE);
+        let versions = read_trailers(message, trailers::VERSION);
+        let reverts = read_trailers(message, trailers::REVERT);
+        let rollbacks = read_trailers(message, trailers::ROLLBACK);
+        let rollback_uptos = read_trailers(message, trailers::ROLLBACK_UPTO);
+        let has_any = !changes.is_empty()
+            || !versions.is_empty()
+            || !reverts.is_empty()
+            || !rollbacks.is_empty()
+            || !rollback_uptos.is_empty();
+        let rollback_marked = !rollbacks.is_empty();
+        let rollback_target = rollbacks.into_iter().last().filter(|s| !s.is_empty());
+        let rollback_upto = rollback_uptos.into_iter().last().filter(|s| !s.is_empty());
+        Self {
+            change: changes.into_iter().last(),
+            version: versions.into_iter().last(),
+            reverts,
+            rollback_marked,
+            rollback_target,
+            rollback_upto,
+            has_any,
+        }
+    }
+
+    pub(crate) fn into_kind(self) -> CommitKind {
+        if self.rollback_marked {
+            return CommitKind::Rollback {
+                target: self.rollback_target,
+                upto: self.rollback_upto,
+                reverts: self.reverts,
+            };
+        }
+        if !self.reverts.is_empty() {
+            return CommitKind::Revert {
+                reverts: self.reverts,
+            };
+        }
+        if let (Some(change), Some(version)) = (self.change, self.version) {
+            return CommitKind::Landing { change, version };
+        }
+        CommitKind::Outside
+    }
 }
 
 /// A request that lands a version: what it says, and about whom.
@@ -210,5 +292,56 @@ mod tests {
             text,
             "退回到 111111111111：init\n\nAigit-Rollback: 1111111111111111\nAigit-Rollback-Upto: 2222222222222222\nAigit-Revert: aaaa\nAigit-Revert: bbbb\n"
         );
+    }
+
+    #[test]
+    fn commit_trailers_parse_classifies_all_kinds() {
+        let plain = CommitTrailers::parse("normal commit\n\nbody text\n");
+        assert!(!plain.has_any);
+        assert_eq!(plain.into_kind(), CommitKind::Outside);
+
+        // Partial landing trailer (Change without Version): `has_any` is true for
+        // `advance::outside_only`, while `into_kind` treats it as Outside.
+        let partial = CommitTrailers::parse("partial\n\nAigit-Change: c1\n");
+        assert!(partial.has_any);
+        assert_eq!(partial.into_kind(), CommitKind::Outside);
+
+        let land = CommitTrailers::parse("land\n\nAigit-Change: c1\nAigit-Version: v1\n");
+        assert!(land.has_any);
+        assert_eq!(
+            land.into_kind(),
+            CommitKind::Landing {
+                change: "c1".into(),
+                version: "v1".into()
+            }
+        );
+
+        let rev = CommitTrailers::parse("rev\n\nAigit-Revert: m1\nAigit-Revert: m2\n");
+        assert!(rev.has_any);
+        assert_eq!(
+            rev.into_kind(),
+            CommitKind::Revert {
+                reverts: vec!["m1".into(), "m2".into()]
+            }
+        );
+
+        let rb = CommitTrailers::parse(
+            "rb\n\nAigit-Rollback: t1\nAigit-Rollback-Upto: u1\nAigit-Revert: m1\n",
+        );
+        assert!(rb.has_any);
+        assert_eq!(
+            rb.into_kind(),
+            CommitKind::Rollback {
+                target: Some("t1".into()),
+                upto: Some("u1".into()),
+                reverts: vec!["m1".into()],
+            }
+        );
+
+        // Trailers outside the final paragraph are ignored.
+        let non_trailing =
+            CommitTrailers::parse("first\n\nAigit-Change: c1\nAigit-Version: v1\n\nregular text\n");
+        assert!(!non_trailing.has_any);
+        assert_eq!(non_trailing.into_kind(), CommitKind::Outside);
     }
 }

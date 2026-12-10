@@ -1,16 +1,10 @@
-//! Kernel event stream reads (`last_event`, `events`).
+//! Kernel event stream reads (`events`).
 use crate::error::Result;
 use crate::store::{Store, parsed, rows, test_pause};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
 type EventRow = (i64, i64, String, Option<String>, String);
-
-/// The sequence number of the newest event; 0 when there is none. Before it
-/// is told to anyone outside, see that it is on the disk (`Store::durable_to`).
-pub(crate) fn last_event(store: &Store) -> Result<i64> {
-    crate::store::max_event_seq(&store.db)
-}
 
 /// Which kinds of events a read wants: `only` these (all when empty), and
 /// not the ones in `skip`. Both are applied in SQL before `limit`.
@@ -200,14 +194,12 @@ pub(crate) fn read_in(db: &Connection, durable: i64, ask: &Ask<'_>) -> Result<Va
 }
 
 /// Events after `since`, in order (`read_in`), read in one snapshot along with
-/// the `events_durable` watermark observed in the same snapshot.
-pub(crate) fn events(store: &Store, ask: &Ask<'_>) -> Result<(Value, i64)> {
+/// whether all events up to `MAX(seq)` were already durable in that snapshot.
+pub(crate) fn events(store: &Store, ask: &Ask<'_>) -> Result<(Value, bool)> {
     store.read_snapshot(|db| {
-        let durable = crate::store::meta_get(db, "events_durable")?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let (last_event, durable) = Store::event_watermarks_in(db)?;
         let out = read_in(db, durable, ask)?;
-        Ok((out, durable))
+        Ok((out, ask.on_disk || last_event <= durable))
     })
 }
 

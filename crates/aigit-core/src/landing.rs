@@ -8,8 +8,8 @@
 //! center that lands produces landings (`docs/core/README.md`).
 use crate::error::Result;
 use crate::names::Who;
-use crate::queue;
-use crate::store::{column, event, now, one};
+use crate::queue::{self, LandMatch};
+use crate::store::{event, now, one};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use std::collections::HashSet;
@@ -48,7 +48,7 @@ pub(crate) fn record(
     Ok(true)
 }
 
-/// Record a landing and what follows from it.
+/// Record a landing and settle any still-active matching queue entries.
 #[allow(clippy::too_many_arguments)]
 fn add(
     db: &Connection,
@@ -68,29 +68,13 @@ fn add(
     if added == 0 {
         return Ok(());
     }
-    let mut entry = None;
-    // A landing taken back in the same batch does not advance any request:
+    // A landing taken back in the same batch does not settle any queue entry:
     // neither the one that made this candidate nor one asking for the same version.
-    if !taken.contains(commit) {
-        let made = crate::store::landed_candidate(db, commit, prev_main)?;
-        entry = made.last().copied();
-        let asked = column::<i64>(
-            db,
-            "SELECT id FROM queue
-             WHERE change_id=?1 AND version=?2 AND kind='land' AND outcome IS NULL
-             ORDER BY id",
-            [change, version],
-        )?;
-        let mut shifted = Vec::new();
-        for &id in &asked {
-            if queue::settle_landed_in(db, id, commit, prev_main, true)? {
-                shifted.push(id);
-            }
-        }
-        if entry.is_none() {
-            entry = shifted.last().copied();
-        }
-    }
+    let entry = if !taken.contains(commit) {
+        queue::settle_landed(db, commit, prev_main, LandMatch::Land { change, version })?
+    } else {
+        None
+    };
     if announce {
         let data =
             json!({"entry": entry, "version": version, "main": commit, "who": who.to_json()});

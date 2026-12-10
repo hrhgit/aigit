@@ -12,6 +12,8 @@ fn schema_mark_is_nonzero_and_matches_schema_hash() {
 fn check_format_messages_cover_format_one_and_unknown_values() {
     assert!(check_format(Some(FORMAT)).is_ok());
 
+    // Transitional format 1 -> 2 message check: remove once `/srv/aigit` has
+    // switched to format 2 and one stable release has been cut afterward.
     let e1 = check_format(Some("1")).unwrap_err();
     assert_eq!(e1.code, "format");
     assert_eq!(

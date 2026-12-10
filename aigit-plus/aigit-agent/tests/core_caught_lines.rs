@@ -299,7 +299,6 @@ fn own_landing_after_unrelated_catch_up_excludes_own_lines_and_names_only_peer()
     let req = serde_json::json!({
         "protocol": 2,
         "op": "enqueue",
-        "kind": "land",
         "change": ch_a,
         "version": v1_a,
         "message": "a line 1",

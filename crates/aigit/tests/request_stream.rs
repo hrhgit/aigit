@@ -256,9 +256,10 @@ fn stream_first_line_error_does_not_lose_owed_spread() {
     lab.git(&repo, &["config", "aigit.follow", "true"]);
     let mut stream = StreamProc::spawn(&lab, &[]);
 
-    // Line 1 fails inside `answer()` after center is opened; owed spread must still be kicked.
-    let err = stream.send(json!({"op": "entry", "entry": 999999}));
+    // Line 1 fails inside `answer()` (`not_found`) after center is opened; owed spread must still be kicked.
+    let err = stream.send(json!({"op": "queue", "entry": 999999}));
     assert_eq!(err["ok"], false, "{err}");
+    assert_eq!(err["error"], "not_found", "{err}");
 
     lab.wait_until("w2 catches up even though line 1 errored", || {
         lab.git(&w2, &["rev-parse", "HEAD"]) == m1

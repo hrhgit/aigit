@@ -402,18 +402,20 @@ fn events_request_handed_out_seqs_survive_power_cut() {
     let handed_events = r.json["events"].as_array().unwrap().clone();
     assert!(!handed_events.is_empty());
 
-    // Emit another event AFTER `op: "events"` that has NOT been handed out yet.
-    lab.set_line(&w1, "f.txt", 3, "v2-unflushed");
+    // Publish v2 after `op: "events"`: every non-`on_disk` request flushes
+    // `events_durable` before returning, so v2 is already durable on disk.
+    lab.set_line(&w1, "f.txt", 3, "v2-durable");
     lab.quiet(&w1, &["publish"]);
     let raw_max: i64 = kernel_db(&lab)
         .query_row("SELECT MAX(seq) FROM events", [], |row| row.get(0))
         .unwrap();
     assert!(
         raw_max > handed_out,
-        "expected an unhanded event after {handed_out}"
+        "expected a new event after {handed_out}"
     );
 
-    // Simulate power cut (same method as `sim/faults.rs`): drop events above `events_durable`.
+    // Simulate power cut mid-request (before `ensure_events_durable`): insert one
+    // unflushed event row above `events_durable`, then drop everything above `durable`.
     let db = kernel_db(&lab);
     let durable: i64 = db
         .query_row(
@@ -425,14 +427,19 @@ fn events_request_handed_out_seqs_survive_power_cut() {
         .parse()
         .unwrap();
     assert!(
-        durable >= handed_out,
-        "op:events must persist events_durable >= {handed_out}, got {durable}"
+        durable >= raw_max && durable >= handed_out,
+        "publish must persist events_durable >= {raw_max} (handed_out={handed_out}), got {durable}"
     );
+    db.execute(
+        "INSERT INTO events(kind, change_id, time, data) VALUES('version', NULL, 0, '{}')",
+        [],
+    )
+    .unwrap();
     let dropped = db
         .execute("DELETE FROM events WHERE seq > ?1", [durable])
         .unwrap();
-    assert!(
-        dropped >= 1,
+    assert_eq!(
+        dropped, 1,
         "unflushed tail above durable={durable} must be dropped"
     );
     drop(db);

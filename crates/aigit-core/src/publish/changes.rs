@@ -1,4 +1,4 @@
-//! Unified `op: "changes"` read query replacing `status`, `show`, `changes`, and `latest`.
+//! Unified `op: "changes"` read query.
 use super::filter::{ChangesAsk, ChangesFilter, HEADS_CHUNK, Select, With, build_where};
 use super::query::{VERSION_COLS, conflicts_of, fallback_who, resolve, version_from_row};
 use crate::error::{Error, Result};
@@ -454,15 +454,6 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
             let mut ev_ask = events_ask(&ev.raw, single_scope.as_deref(), &only, &skip);
             ev_ask.on_disk |= ev.top_on_disk;
             let read = events::read_in(db, durable, &ev_ask)?;
-            // Do not force a WAL flush for other changes' or filtered-out
-            // unflushed events: keep `last_event` within what is already on
-            // disk plus whatever events this call actually returned.
-            let returned_max = read["events"]
-                .as_array()
-                .and_then(|a| a.last())
-                .and_then(|e| e["seq"].as_i64())
-                .unwrap_or(0);
-            resp["last_event"] = json!(durable.max(returned_max).min(last_event));
             resp["events"] = read["events"].clone();
             resp["next"] = read["next"].clone();
         }
@@ -470,9 +461,7 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
             crate::request::cap_on_disk(&mut resp, durable);
             return Ok((resp, true));
         }
-        let next = resp.get("next").and_then(Value::as_i64).unwrap_or(0);
-        let durable_done = last_event <= durable && next <= durable;
-        Ok((resp, durable_done))
+        Ok((resp, last_event <= durable))
     })
 }
 

@@ -5,7 +5,7 @@
 mod source_scan;
 
 use source_scan::{Tok, collect_rs_files, repo_root, tokenize_prod};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -195,6 +195,107 @@ fn diff_sets(label: &str, code: &BTreeSet<String>, doc: &BTreeSet<String>) -> Op
     ))
 }
 
+/// Parameter sets extracted for one request `op` from `REQUEST_SPECS` in `request/spec.rs`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SpecParams {
+    params: BTreeSet<String>,
+    expect: BTreeSet<String>,
+    with: BTreeSet<String>,
+}
+
+/// Extract per-op parameter allowlists (`params`, `expect`, `with`) from
+/// `REQUEST_SPECS` in `crates/aigit-core/src/request/spec.rs`.
+fn extract_request_specs(src: &str) -> BTreeMap<String, SpecParams> {
+    let t = tokenize_prod(src);
+    let mut out = BTreeMap::new();
+    let mut i = 0;
+    while i + 1 < t.len() {
+        if t[i] == Tok::Ident("RequestSpec".into()) && t[i + 1] == Tok::Punct('{') {
+            let (end, op, spec) = parse_spec_struct(&t, i + 2);
+            if let Some(op) = op {
+                assert!(
+                    out.insert(op.clone(), spec).is_none(),
+                    "REQUEST_SPECS 重复定义了 op `{op}`"
+                );
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_spec_struct(t: &[Tok], mut i: usize) -> (usize, Option<String>, SpecParams) {
+    let mut op = None;
+    let mut spec = SpecParams::default();
+    let mut depth = 1usize;
+    while i < t.len() && depth > 0 {
+        if depth == 1
+            && let Tok::Ident(field) = &t[i]
+            && i + 1 < t.len()
+            && t[i + 1] == Tok::Punct(':')
+        {
+            match field.as_str() {
+                "op" if i + 2 < t.len() => {
+                    if let Tok::Str(s) = &t[i + 2] {
+                        op = Some(s.clone());
+                        i += 3;
+                        continue;
+                    }
+                }
+                "params" => {
+                    let (next, vals) = parse_str_slice(t, i + 2);
+                    spec.params = vals;
+                    i = next;
+                    continue;
+                }
+                "expect" => {
+                    let (next, vals) = parse_str_slice(t, i + 2);
+                    spec.expect = vals;
+                    i = next;
+                    continue;
+                }
+                "with" => {
+                    let (next, vals) = parse_str_slice(t, i + 2);
+                    spec.with = vals;
+                    i = next;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        match &t[i] {
+            Tok::Punct('{') | Tok::Punct('(') | Tok::Punct('[') => depth += 1,
+            Tok::Punct('}') | Tok::Punct(')') | Tok::Punct(']') => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (i, op, spec)
+}
+
+fn parse_str_slice(t: &[Tok], mut i: usize) -> (usize, BTreeSet<String>) {
+    let mut set = BTreeSet::new();
+    while i < t.len() && t[i] != Tok::Punct('[') {
+        i += 1;
+    }
+    if i >= t.len() {
+        return (i, set);
+    }
+    i += 1;
+    while i < t.len() && t[i] != Tok::Punct(']') {
+        if let Tok::Str(s) = &t[i] {
+            set.insert(s.clone());
+        }
+        i += 1;
+    }
+    if i < t.len() {
+        i += 1;
+    }
+    (i, set)
+}
+
 #[test]
 fn kernel_interface_doc_matches_dispatch_ops_and_aigit_configs() {
     let root = repo_root();
@@ -222,6 +323,21 @@ fn kernel_interface_doc_matches_dispatch_ops_and_aigit_configs() {
         fs::read_to_string(root.join("crates/aigit-core/src/request/dispatch.rs")).unwrap();
     let code_ops = extract_dispatch_ops(&dispatch_src);
     assert!(!code_ops.is_empty(), "未能从 dispatch.rs 提取出任何 op");
+
+    let spec_src = fs::read_to_string(root.join("crates/aigit-core/src/request/spec.rs")).unwrap();
+    let specs = extract_request_specs(&spec_src);
+    let spec_ops: BTreeSet<String> = specs.keys().cloned().collect();
+    assert_eq!(
+        spec_ops, code_ops,
+        "request/spec.rs 的 REQUEST_SPECS 与 dispatch.rs 的 op 不一致"
+    );
+    for (op, spec) in &specs {
+        assert!(
+            spec.params.contains("op") && spec.params.contains("protocol"),
+            "REQUEST_SPECS[{op}] 缺少基础参数 op/protocol: {:?}",
+            spec.params
+        );
+    }
 
     let code_configs = extract_aigit_configs(&[
         root.join("crates/aigit-core/src"),
@@ -280,5 +396,43 @@ fn extractor_detects_added_ops_and_configs_and_ignores_tests_and_comments() {
             "aigit.<name>.program".to_string(),
             "aigit.realKey".to_string(),
         ])
+    );
+
+    let sample_specs = r#"
+        const REQUEST_SPECS: &[RequestSpec] = &[
+            RequestSpec {
+                op: "alpha",
+                is_write: false,
+                queue_lock: false,
+                params: &["op", "protocol", "with"],
+                expect: &[],
+                with: &["dir", "queue"],
+            },
+            RequestSpec {
+                op: "beta",
+                is_write: true,
+                queue_lock: true,
+                params: &["op", "protocol", "expect"],
+                expect: &["main"],
+                with: &[],
+            },
+        ];
+    "#;
+    let parsed = extract_request_specs(sample_specs);
+    assert_eq!(
+        parsed["alpha"],
+        SpecParams {
+            params: BTreeSet::from(["op".into(), "protocol".into(), "with".into()]),
+            expect: BTreeSet::new(),
+            with: BTreeSet::from(["dir".into(), "queue".into()]),
+        }
+    );
+    assert_eq!(
+        parsed["beta"],
+        SpecParams {
+            params: BTreeSet::from(["op".into(), "protocol".into(), "expect".into()]),
+            expect: BTreeSet::from(["main".into()]),
+            with: BTreeSet::new(),
+        }
     );
 }

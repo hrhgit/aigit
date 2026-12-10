@@ -190,12 +190,12 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
     lab.set_line(&w2, "g.txt", 1, "w2-g2");
     lab.quiet(&w2, &["publish"]);
     let dur1 = durable_events(&conn);
-    assert_eq!(dur1, dur0);
-    assert!(max_event(&conn) > dur1);
+    assert_eq!(dur1, max_event(&conn));
+    assert!(dur1 > dur0);
     let dv1 = data_version(&conn);
     let wf_bytes = fs::read(&wf1).unwrap();
 
-    // Case A: 0 visible events -> neither state.db nor aigit-work.json changes.
+    // Case A: 0 visible events and all events already durable -> neither state.db nor aigit-work.json changes.
     let st1 = lab.quiet(&w1, &["status", "--no-plugins"]);
     assert_eq!(st1["events"].as_array().unwrap().len(), 0, "{st1}");
     assert_eq!(st1["main"], st1["status"]["main"]);
@@ -215,7 +215,7 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
     assert_eq!(data_version(&conn), dv2);
     assert_eq!(fs::read(&wf1).unwrap(), wf_bytes_b);
 
-    // Case C: unflushed `landed` event flushes only up to w1's returned seq, not w2's later seq.
+    // Case C: unflushed events in DB -> `status` (non-`on_disk`) flushes `events_durable` to `MAX(seq)`.
     let c1 = lab.change(&w1);
     let v1 = st2["status"]["version"]["commit"]
         .as_str()
@@ -230,7 +230,14 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
     lab.set_line(&w2, "g.txt", 1, "w2-g-later");
     lab.quiet(&w2, &["publish"]);
     let max_after_w2 = max_event(&conn);
+    assert_eq!(durable_events(&conn), max_after_w2);
 
+    // Rewind `events_durable` to simulate unflushed events prior to `status`.
+    conn.execute(
+        "UPDATE meta SET value=?1 WHERE key='events_durable'",
+        [dur1.to_string()],
+    )
+    .unwrap();
     let st3 = lab.quiet(&w1, &["status", "--no-plugins"]);
     let landed_seq = st3["events"]
         .as_array()
@@ -240,7 +247,7 @@ fn status_does_not_write_db_or_work_json_when_no_unflushed_visible_events() {
         .and_then(|e| e["seq"].as_i64())
         .unwrap_or_else(|| panic!("expected landed event: {st3}"));
     let dur3 = durable_events(&conn);
-    assert!(dur3 >= landed_seq && dur3 < max_after_w2);
+    assert!(dur3 >= landed_seq && dur3 == max_after_w2);
 }
 
 #[cfg(unix)]

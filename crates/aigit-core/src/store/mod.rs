@@ -6,16 +6,17 @@ mod db;
 mod origins;
 mod reconcile;
 mod schema;
+// Transitional format 1 -> 2 upgrade module: remove once /srv/aigit has
+// switched to format 2 and one stable release has been cut afterward.
 pub(crate) mod upgrade;
 
 pub(crate) use crate::git::MAIN;
 pub(crate) use crate::platform::{failpoint, now, test_pause, usable_dir};
 pub(crate) use db::{
-    column, event, fnv, live_landing, mark_stale, max_event_seq, meta_get, meta_new, meta_set, one,
-    parsed, row, rows,
+    column, event, fnv, live_landing, mark_stale, meta_get, meta_new, meta_set, one, parsed, row,
+    rows,
 };
 pub(crate) use origins::origin_json;
-pub(crate) use reconcile::landed_candidate;
 #[cfg(test)]
 pub(crate) use schema::SCHEMA;
 pub(crate) use schema::schema_mark;
@@ -26,7 +27,7 @@ use schema::{
 use crate::error::{Error, Result, err};
 use crate::git::Git;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,16 +38,8 @@ pub struct Store {
     pub dir: PathBuf,
     pub(crate) db: Connection,
     refresh_errors: RefCell<Vec<Error>>,
-    /// The events up to this sequence number are to be made durable once
-    /// the write under way has committed: its answer leaves the center
-    /// (`hand_out`).
-    hand_out_pending: Cell<i64>,
-    /// Whether the write under way handed out state (e.g. a request-id
-    /// withdrawal) that must be fsynced even when no new event row was added.
-    hand_out_flush: Cell<bool>,
     /// The merge-rules fingerprint last verified against `meta.merge_rules`
-    /// (`merges/`). Compared against the active fingerprint so `git.rest()`
-    /// automatically re-checks if rules changed during a long wait.
+    /// (`merges/`). Cleared by `done()` together with `git.rest()`.
     pub(crate) rules_checked: RefCell<Option<String>>,
     /// Immutable center machine UUID (`meta.machine`), cached for this process.
     machine_id: OnceCell<String>,
@@ -129,7 +122,7 @@ impl Store {
         ensure_schema(&db, true)?;
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
-        store.reconcile_for_write()?; // main starts here, where the branch is
+        store.reconcile()?; // main starts here, where the branch is
         Ok(store)
     }
 
@@ -139,8 +132,6 @@ impl Store {
             dir,
             db,
             refresh_errors: RefCell::default(),
-            hand_out_pending: Cell::default(),
-            hand_out_flush: Cell::default(),
             rules_checked: RefCell::default(),
             machine_id: OnceCell::new(),
             reconciled_main: RefCell::default(),
@@ -148,11 +139,14 @@ impl Store {
         }
     }
 
-    /// Mark the end of one request on a long-lived `Store` handle (only
-    /// `aigit request --stream` between lines), clearing per-request reconcile
-    /// state. One-shot commands do not need to call this.
+    /// Mark the end of one request on a long-lived `Store` handle (e.g.
+    /// `aigit request --stream` between lines), clearing all per-request
+    /// caches: reconcile cache, checked merge-rules mark, and `Git`'s
+    /// config/merge-policy cache.
     pub fn done(&self) {
         self.reconciled_main.borrow_mut().take();
+        self.rules_checked.borrow_mut().take();
+        self.git.rest();
     }
 
     pub fn open(common: &Path) -> Result<Store> {
@@ -196,8 +190,8 @@ impl Store {
         meta_get(&self.db, key)
     }
 
-    /// Record a `dir_connected` event (`change` is `null`) and flush it to disk
-    /// before returning its sequence number (`op: "connect"`).
+    /// Record a `dir_connected` event (`change` is `null`) and return its
+    /// sequence number (`op: "connect"`). Durability is handled by `request::handle`.
     pub(crate) fn record_dir_connected(
         &self,
         dir: &str,
@@ -213,11 +207,7 @@ impl Store {
         if let Some(id) = dir_id {
             data["dir_id"] = serde_json::json!(id);
         }
-        self.write(|db| {
-            let seq = event(db, "dir_connected", None, data)?;
-            self.hand_out(db)?;
-            Ok(seq)
-        })
+        self.write(|db| event(db, "dir_connected", None, data))
     }
 
     /// Single-query summary for `op: "main"`: `(last_event, wanted, events_durable, machine_id)`.
@@ -240,56 +230,42 @@ impl Store {
         Ok((last_event, wanted, durable, machine))
     }
 
+    /// Single-query `(MAX(events.seq), meta['events_durable'])` watermark lookup.
+    pub(crate) fn event_watermarks_in(db: &Connection) -> Result<(i64, i64)> {
+        let sql = "SELECT COALESCE((SELECT MAX(seq) FROM events), 0),
+                          COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0)";
+        Ok(db
+            .prepare_cached(sql)?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
+    }
+
     /// Whether `commit` is an active (unreverted) landing on main.
     pub(crate) fn is_live_landing(&self, commit: &str) -> Result<bool> {
         db::is_live_landing(&self.db, commit)
     }
 
-    /// Make sure the events up to `seq` survive a power cut. Commits are not
-    /// each waited onto the disk (`synchronous=NORMAL`: as with git, the last
-    /// moments before a power cut may be lost). Sequence numbers that leave
-    /// the center must not be, or they would be given again to other events
-    /// and whoever kept count would pass those by. One wait covers many.
-    /// Only ever raised: looked at again inside the write, so two that race
-    /// cannot put it back below what the other made durable (wdreview M11).
-    pub(crate) fn durable_to(&self, seq: i64) -> Result<()> {
-        if seq <= 0 || self.durable_events()? >= seq {
-            return Ok(());
-        }
-        self.flush_durable_to(seq)
-    }
-
-    /// Raise `events_durable` to `seq` when caller already observed `durable < seq`.
-    pub(crate) fn flush_durable_to(&self, seq: i64) -> Result<()> {
-        if seq <= 0 {
+    /// Single durability gate before a reply leaves `request::handle`: if any
+    /// event row in `events` is newer than `meta['events_durable']`, flush the
+    /// WAL with `PRAGMA synchronous=FULL` and advance `events_durable` to
+    /// `MAX(seq)`. No-op when `MAX(seq) <= events_durable`.
+    pub(crate) fn ensure_events_durable(&self) -> Result<()> {
+        let (newest, durable) = Self::event_watermarks_in(&self.db)?;
+        if newest <= 0 || newest <= durable {
             return Ok(());
         }
         test_pause("durable_checked");
-        // Written only this way, so what it says is on the disk, and so is
-        // everything written before it. Checked again inside the write lock,
-        // and only ever raised (M11). A number past the newest event is ignored.
+        // Only ever raised, checked again inside the write lock (M11).
         self.write_full(|db| {
             db.prepare_cached(
                 "INSERT INTO meta(key, value)
-                 SELECT ?1, CAST(?2 AS TEXT)
-                 WHERE COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1), 0) < ?2
-                   AND ?2 <= COALESCE((SELECT MAX(seq) FROM events), 0)
+                 SELECT ?1, CAST(top AS TEXT)
+                 FROM (SELECT COALESCE(MAX(seq), 0) AS top FROM events)
+                 WHERE top > COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1), 0)
                  ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             )?
-            .execute(rusqlite::params![EVENTS_DURABLE, seq])?;
+            .execute([EVENTS_DURABLE])?;
             Ok(())
         })
-    }
-
-    /// The events up to this sequence number are on the disk.
-    pub(crate) fn durable_events(&self) -> Result<i64> {
-        Self::durable_in(&self.db)
-    }
-
-    fn durable_in(db: &Connection) -> Result<i64> {
-        Ok(meta_get(db, EVENTS_DURABLE)?
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0))
     }
 
     /// Run one write transaction with `PRAGMA synchronous=FULL`, restoring
@@ -302,48 +278,6 @@ impl Store {
         let written = self.write(f);
         self.db.execute_batch("PRAGMA synchronous=NORMAL")?;
         written
-    }
-
-    /// The answer of the write under way leaves the center, and must not be
-    /// lost to a power cut: a queue number handed out would be given again
-    /// to the next request, a request said to be canceled could land, a
-    /// version said to be put in place of another could come back as the
-    /// old one. Every such write says it with an event, so this is the same
-    /// line as for events (`events_durable`): everything up to the newest
-    /// event, made durable once the outermost write has committed. One wait
-    /// covers many, and the events read next need no wait of their own.
-    pub(crate) fn hand_out(&self, db: &Connection) -> Result<()> {
-        let newest = max_event_seq(db)?;
-        if self.db.is_autocommit() {
-            if newest > 0 && self.durable_events()? < newest {
-                return self.durable_to(newest);
-            }
-            return self.flush_wal();
-        }
-        self.hand_out_pending
-            .set(self.hand_out_pending.get().max(newest));
-        self.hand_out_flush.set(true);
-        Ok(())
-    }
-
-    /// Ensure every event written so far is durable on disk; no-op when
-    /// `events_durable` already covers `MAX(seq)`.
-    pub(crate) fn ensure_events_durable(&self) -> Result<()> {
-        let newest = max_event_seq(&self.db)?;
-        if newest > 0 && self.durable_events()? < newest {
-            self.durable_to(newest)?;
-        }
-        Ok(())
-    }
-
-    /// Force a `PRAGMA synchronous=FULL` WAL flush when a handed-out state
-    /// change did not add a new event row above `events_durable`.
-    fn flush_wal(&self) -> Result<()> {
-        self.write_full(|db| {
-            let top = max_event_seq(db)?;
-            let cur = Self::durable_in(db)?;
-            meta_set(db, EVENTS_DURABLE, &cur.max(top).to_string())
-        })
     }
 
     /// One read: all of `f` sees the database as it was at one moment (one WAL
@@ -367,19 +301,8 @@ impl Store {
     pub(crate) fn write<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         if self.db.is_autocommit() {
             let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-            let value = f(&tx).and_then(|value| {
-                tx.commit()?;
-                Ok(value)
-            });
-            // Numbers of a write that did not commit were never handed out.
-            let pending = self.hand_out_pending.replace(0);
-            let flush = self.hand_out_flush.replace(false);
-            let value = value?;
-            if pending > 0 && self.durable_events()? < pending {
-                self.durable_to(pending)?;
-            } else if flush {
-                self.flush_wal()?;
-            }
+            let value = f(&tx)?;
+            tx.commit()?;
             return Ok(value);
         }
         // SQLite resolves a repeated savepoint name to the innermost one.

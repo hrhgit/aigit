@@ -17,7 +17,7 @@ fn expect_conditional_writes_and_removed_params_contract() {
     let v1 = helper_version(&lab, change, &main, &main, "f.txt", "1\nv1\n3\n");
     let v2 = helper_version(&lab, change, &main, &main, "f.txt", "1\nv2\n3\n");
 
-    // 1. Old `previous` on publish -> `usage` naming `expect.latest`.
+    // 1. Old `previous` on publish -> unified unknown-param `usage` naming `previous`.
     let old_prev = lab.request(json!({
         "op": "publish", "change": change, "commit": v1, "previous": ""
     }));
@@ -27,7 +27,7 @@ fn expect_conditional_writes_and_removed_params_contract() {
         old_prev.json["message"]
             .as_str()
             .unwrap()
-            .contains("expect.latest"),
+            .contains("previous"),
         "{}",
         old_prev.out
     );
@@ -104,7 +104,7 @@ fn expect_conditional_writes_and_removed_params_contract() {
     assert_eq!(enq.code, 0, "{}", enq.out);
     let entry_id = enq.json["entry"].as_i64().unwrap();
 
-    // Old `unless_queued` -> `usage` naming `expect.queued`.
+    // Old `unless_queued` -> unified unknown-param `usage` naming `unless_queued`.
     let old_uq = lab.request(json!({
         "op": "close", "change": change, "unless_queued": true
     }));
@@ -113,7 +113,7 @@ fn expect_conditional_writes_and_removed_params_contract() {
         old_uq.json["message"]
             .as_str()
             .unwrap()
-            .contains("expect.queued"),
+            .contains("unless_queued"),
         "{}",
         old_uq.out
     );
