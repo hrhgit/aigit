@@ -1,6 +1,6 @@
-//! `<数据目录>/multi/state.json`：仅保存给 `status` 看的上一轮记录与可随时丢弃的快路径提示。
+//! `<数据目录>/multi/state.json`：仅保存 8 个可随时丢弃重算的运行记录。
 //!
-//! 丢掉这份文件不影响下一轮怎么做（下一轮照常做完并重写它）。
+//! 丢掉这份文件不影响下一轮正确性：下一轮会跳过空转快路径，重做一轮并重写它。
 
 use crate::Result;
 use aigit_plugin_kit::fsutil;
@@ -10,57 +10,92 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// 上一轮的摘要记录（对外展示在 `status.last_round`）。
+/// 一轮开头全部输入的指纹（完整结束一轮才写入；下一轮相同且无定时任务/欠推/错误即空转跳过）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundFingerprint {
+    pub last_event: i64,
+    pub main: String,
+    pub merge_rules: String,
+    pub machine_name: String,
+    pub remote: String,
+    pub versions: bool,
+    pub keep_days: u64,
+    pub remote_main: Option<String>,
+    pub remote_machines: BTreeMap<String, String>,
+}
+
+/// 一台对端机器在收/关或解析现状单时出的错（不挡其它机器，供 `status` 报警）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerError {
+    pub machine: String,
+    pub text: String,
+    pub since: i64,
+}
+
+/// 上一轮的摘要记录（供 `status.last_round` 与按远端过滤的 `auth`/`refs_refused`/`remote_error`/`peer_error`/`config` 警报使用）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LastRound {
+    pub remote: String,
     pub at: i64,
     pub ms: u64,
     pub ok: bool,
-    pub error: Option<String>,
-}
-
-/// 持久化的上一轮记录与可重建提示。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct State {
-    #[serde(default)]
-    pub remote: Option<String>,
-    #[serde(default)]
-    pub versions: Option<bool>,
-    #[serde(default)]
-    pub last_round: Option<LastRound>,
-    #[serde(default)]
-    pub offline_since: Option<i64>,
     #[serde(default)]
     pub error_code: Option<String>,
     #[serde(default)]
-    pub error_message: Option<String>,
+    pub error: Option<String>,
     #[serde(default)]
     pub error_since: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_errors: Vec<PeerError>,
+}
+
+/// 对端机器“上次把哪份现状单用到中心里”的记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedPeer {
+    /// 已应用的现状单提交号。
+    pub oid: String,
+    /// 应用当时本机主干提交号。
+    pub main: String,
+    /// 是否完整用完（有基线未到或落地未到本机主干时为 `false`，本机主干前进后会重用）。
+    pub complete: bool,
+}
+
+/// `<数据目录>/multi/state.json` 的全部 8 个字段（不含能从本机抄本现算的冗余缓存）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    /// 上一次完整一轮开头读到的输入指纹。
     #[serde(default)]
-    pub last_push_at: Option<i64>,
+    pub fingerprint: Option<RoundFingerprint>,
+    /// 上一轮结果（含所属远端、耗时、错误码/消息和按机器记录的出错）。
+    #[serde(default)]
+    pub last_round: Option<LastRound>,
+    /// 连续离线的起点（Unix 秒；成功连上远端后清空）。
+    #[serde(default)]
+    pub offline_since: Option<i64>,
+    /// 每台对端机器上次用到中心里的是哪一份现状单、当时本机主干在哪、用完整了没有。
+    #[serde(default)]
+    pub applied: BTreeMap<String, AppliedPeer>,
+    /// 上次尝试推送的时间（Unix 秒；用于 `pushInterval` 节流，不论条目是否被拒）。
+    #[serde(default)]
+    pub last_push_attempt_at: Option<i64>,
+    /// 是否有因 `pushInterval` 节流而欠着的推送。
     #[serde(default)]
     pub push_deferred: bool,
-    /// 上一次完整同步成功时看到的本机中心状态，仅用于 Step 1 无变化快路径。
+    /// 上次检查 `keepDays` 过期的时间（Unix 秒；每小时检查一次，空转的轮不动它）。
     #[serde(default)]
-    pub last_event: Option<i64>,
+    pub last_expire_check_at: Option<i64>,
+    /// 上次清扫远端孤儿引用的时间（Unix 秒；每天一次，空转的轮不动它）。
     #[serde(default)]
-    pub last_main: Option<String>,
-    #[serde(default)]
-    pub last_merge_rules: Option<String>,
-    #[serde(default)]
-    pub last_machine_name: Option<String>,
-    /// 已在 `theirs` 步完整处理完毕的别的机器的现状单对象号（`machine -> oid`）。
-    /// 进程在 fetch 与 publish/close 之间被杀时，这里还是旧值，重启后会重新处理。
-    #[serde(default)]
-    pub applied_manifests: BTreeMap<String, String>,
+    pub last_sweep_at: Option<i64>,
 }
 
 impl State {
-    /// 只读读取；文件不存在或损坏时返回 `None`（不写盘、不建目录）。
+    /// 只读读取；文件不存在返回 `Ok(None)`；内容损坏按“可随时丢弃的状态文件”返回 `Ok(None)` 以便下一轮重建。
     pub fn read(path: &Path) -> Result<Option<Self>> {
         match fs::read_to_string(path) {
             Ok(text) => match serde_json::from_str::<Self>(&text) {
                 Ok(st) => Ok(Some(st)),
+                // state.json 约定随时可丢弃重算，损坏时视为缺失由下一轮整份重写。
                 Err(_) => Ok(None),
             },
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -75,52 +110,62 @@ impl State {
         Ok(())
     }
 
-    /// 记录一次成功的一轮：清掉离线和错误状态。
-    pub fn record_ok(&mut self, at: i64, ms: u64) {
+    /// 记录一次成功的一轮：清掉离线与远端错误（保留对端机器单独出错列表）。
+    pub fn record_ok(&mut self, remote: &str, at: i64, ms: u64, peer_errors: Vec<PeerError>) {
         self.last_round = Some(LastRound {
+            remote: remote.to_string(),
             at,
             ms,
             ok: true,
+            error_code: None,
             error: None,
+            error_since: None,
+            peer_errors,
         });
         self.offline_since = None;
-        self.error_code = None;
-        self.error_message = None;
-        self.error_since = None;
     }
 
-    /// 记录一次离线失败：记下离线起始时间，不清之前的非离线状态以外的缓存。
-    pub fn record_offline(&mut self, at: i64, ms: u64, message: String) {
-        self.last_round = Some(LastRound {
-            at,
-            ms,
-            ok: false,
-            error: Some(message),
-        });
-        if self.offline_since.is_none() {
+    /// 记录一次离线失败：只在同一远端保留原有 `offline_since`，切换远端则重新计时。
+    pub fn record_offline(&mut self, remote: &str, at: i64, ms: u64, message: String) {
+        let same_remote = self.last_round.as_ref().is_some_and(|r| r.remote == remote);
+        if !same_remote || self.offline_since.is_none() {
             self.offline_since = Some(at);
         }
-        // 离线不产生 auth / refs_refused 警报。
-        if matches!(self.error_code.as_deref(), Some("auth" | "refs_refused")) {
-            self.error_code = None;
-            self.error_message = None;
-            self.error_since = None;
-        }
-    }
-
-    /// 记录一次非离线的失败（如 `auth`、`refs_refused`、`duplicate_machine`、`forgotten`）。
-    pub fn record_error(&mut self, at: i64, ms: u64, code: &str, message: String) {
+        let prev_since = self.same_error_since(remote, "offline").unwrap_or(at);
         self.last_round = Some(LastRound {
+            remote: remote.to_string(),
             at,
             ms,
             ok: false,
-            error: Some(message.clone()),
+            error_code: Some("offline".to_string()),
+            error: Some(message),
+            error_since: Some(prev_since),
+            peer_errors: Vec::new(),
         });
+    }
+
+    /// 记录一次非离线的失败（如 `auth`、`refs_refused`、`remote_error`、`config`、`changed`）。
+    pub fn record_error(&mut self, remote: &str, at: i64, ms: u64, code: &str, message: String) {
+        let prev_since = self.same_error_since(remote, code).unwrap_or(at);
         self.offline_since = None;
-        if self.error_code.as_deref() != Some(code) {
-            self.error_since = Some(at);
+        self.last_round = Some(LastRound {
+            remote: remote.to_string(),
+            at,
+            ms,
+            ok: false,
+            error_code: Some(code.to_string()),
+            error: Some(message),
+            error_since: Some(prev_since),
+            peer_errors: Vec::new(),
+        });
+    }
+
+    fn same_error_since(&self, remote: &str, code: &str) -> Option<i64> {
+        let prev = self.last_round.as_ref()?;
+        if prev.remote == remote && prev.error_code.as_deref() == Some(code) {
+            prev.error_since.or(Some(prev.at))
+        } else {
+            None
         }
-        self.error_code = Some(code.to_string());
-        self.error_message = Some(message);
     }
 }

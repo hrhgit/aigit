@@ -1,7 +1,8 @@
 //! 配置：全部存在 git 配置里（`aigit-multi.*`），每项都有默认值；写错的值显式报 `config` 错。
 
-use crate::{Error, NAME, REGISTER_POINTS, Repo, Result};
+use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err, short_id};
 use aigit_plugin_kit::git::parse_bool;
+use aigit_plugin_kit::platform;
 
 /// 默认没有通知时隔几秒问一次远端。
 pub const DEFAULT_POLL_INTERVAL: u64 = 5;
@@ -11,22 +12,24 @@ pub const DEFAULT_PUSH_INTERVAL: u64 = 2;
 pub const GITHUB_PUSH_INTERVAL: u64 = 30;
 /// 默认本机多久没有事件同步程序自己退出（秒；0 是不退）。
 pub const DEFAULT_IDLE_EXIT: u64 = 600;
-/// 默认落过地的版本在远端上再留几天（0 是一直留）。
+/// 默认落过地的版本进了共有主干后再留几天（0 是进了共有主干就不留）。
 pub const DEFAULT_KEEP_DAYS: u64 = 14;
-/// 默认一台机器多少天没来在状态里标为过期。
+/// 默认一台机器多少天没来在状态里标为过期（0 是不标过期）。
 pub const DEFAULT_STALE_DAYS: u64 = 30;
 
-/// 第一轮读取的 `aigit-multi.*` 配置（不留未做功能的空壳）。
+/// 读取的 `aigit-multi.*` 配置（附带 `aigit.machineName`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub remote: Option<String>,
     pub versions: bool,
     pub poll_interval: u64,
     pub push_interval: u64,
+    /// 用户（或早先安装）是否在 git 配置里显式写过 `aigit-multi.pushInterval`。
+    pub has_explicit_push_interval: bool,
     pub idle_exit: u64,
     pub keep_days: u64,
     pub stale_days: u64,
-    /// `aigit.machineName`（随同一条 `git config --get-regexp` 顺带读出，供快路径感知改名）。
+    /// `aigit.machineName`（随同一条 `git config --get-regexp` 顺带读出）。
     pub machine_name: Option<String>,
 }
 
@@ -37,6 +40,7 @@ impl Default for Config {
             versions: true,
             poll_interval: DEFAULT_POLL_INTERVAL,
             push_interval: DEFAULT_PUSH_INTERVAL,
+            has_explicit_push_interval: false,
             idle_exit: DEFAULT_IDLE_EXIT,
             keep_days: DEFAULT_KEEP_DAYS,
             stale_days: DEFAULT_STALE_DAYS,
@@ -46,13 +50,13 @@ impl Default for Config {
 }
 
 impl Config {
-    /// 一次 `git config --get-regexp` 读完 `aigit-multi.*`（顺带读 `aigit.machineName`）。
+    /// 一次 `git config --get-regexp` 读完 `aigit-multi.*` 与 `aigit.machineName`。
     pub fn load(repo: &Repo) -> Result<Self> {
         let pairs = repo.config_regexp_opt(r"^(aigit-multi\.|aigit\.machinename$)")?;
         Self::from_pairs(&pairs)
     }
 
-    /// 一次 `git config --get-regexp` 同时读出 `aigit-multi.*` 与是否已登记到全部钩子点（给 `status` 用）。
+    /// 一次 `git config --get-regexp` 同时读出配置与是否已登记到全部钩子点（给 `status` / `daemon` 用）。
     pub fn load_with_installed(repo: &Repo) -> Result<(Self, bool)> {
         let pairs =
             repo.config_regexp_opt(r"^(aigit\.(onevent|status|machinename)$|aigit-multi\.)")?;
@@ -125,6 +129,7 @@ impl Config {
             Some(v) => parse_u64("aigit-multi.pollInterval", v, "需要非负整数秒")?,
             None => DEFAULT_POLL_INTERVAL,
         };
+        let has_explicit_push_interval = push_val.is_some();
         let push_interval = match push_val {
             Some(v) => parse_u64("aigit-multi.pushInterval", v, "需要非负整数秒")?,
             None => DEFAULT_PUSH_INTERVAL,
@@ -134,11 +139,19 @@ impl Config {
             None => DEFAULT_IDLE_EXIT,
         };
         let keep_days = match keep_val {
-            Some(v) => parse_u64("aigit-multi.keepDays", v, "需要非负整数天（0 表示一直留）")?,
+            Some(v) => parse_u64(
+                "aigit-multi.keepDays",
+                v,
+                "需要非负整数天（0 表示进了共有主干就不留）",
+            )?,
             None => DEFAULT_KEEP_DAYS,
         };
         let stale_days = match stale_val {
-            Some(v) => parse_u64("aigit-multi.staleDays", v, "需要非负整数天")?,
+            Some(v) => parse_u64(
+                "aigit-multi.staleDays",
+                v,
+                "需要非负整数天（0 表示不标过期）",
+            )?,
             None => DEFAULT_STALE_DAYS,
         };
 
@@ -147,6 +160,7 @@ impl Config {
             versions,
             poll_interval,
             push_interval,
+            has_explicit_push_interval,
             idle_exit,
             keep_days,
             stale_days,
@@ -162,6 +176,53 @@ impl Config {
                 "还没有配置远端（aigit-multi.remote）：先运行 aigit multi install <远端>",
             )
         })
+    }
+
+    /// 本机给人看的名字：先取配置里的 `aigit.machineName`，再退回主机名，再退回机器号前 8 位。
+    pub fn effective_machine_name(&self, machine_id: &str) -> String {
+        self.machine_name
+            .clone()
+            .or_else(platform::hostname)
+            .unwrap_or_else(|| short_id(machine_id).to_string())
+    }
+}
+
+/// 计算去掉本仓库 `--local` 覆写之后，`aigit-multi.versions` 的生效值（给 `install --dry-run` 用）。
+pub fn effective_versions_without_local(repo: &Repo) -> Result<bool> {
+    let out = repo.run(&[
+        "config",
+        "--null",
+        "--show-scope",
+        "--get-all",
+        "aigit-multi.versions",
+    ])?;
+    match out.code {
+        1 => Ok(true),
+        0 => {
+            let mut last_non_local: Option<Option<String>> = None;
+            let mut it = out.stdout.split(|&b| b == 0);
+            while let Some(scope_bytes) = it.next() {
+                if scope_bytes.is_empty() {
+                    break;
+                }
+                let Some(val_bytes) = it.next() else {
+                    break;
+                };
+                let scope = String::from_utf8_lossy(scope_bytes);
+                if scope != "local" && scope != "worktree" {
+                    let val = String::from_utf8_lossy(val_bytes).into_owned();
+                    last_non_local = Some(Some(val));
+                }
+            }
+            match last_non_local {
+                Some(v) => parse_bool("aigit-multi.versions", v.as_deref()),
+                None => Ok(true),
+            }
+        }
+        _ => err(
+            "config",
+            format!("读配置 aigit-multi.versions 失败：{}", out.stderr.trim()),
+        ),
     }
 }
 
@@ -235,6 +296,7 @@ mod tests {
         assert!(!cfg.versions);
         assert_eq!(cfg.poll_interval, 1);
         assert_eq!(cfg.push_interval, 30);
+        assert!(cfg.has_explicit_push_interval);
         assert_eq!(cfg.idle_exit, 0);
         assert_eq!(cfg.keep_days, 7);
         assert_eq!(cfg.stale_days, 60);

@@ -1,7 +1,8 @@
 //! `install` / `uninstall`（场景 18、22 的一半）、只读 `status`、非法配置报错与 `--help` 一致性。
 
 mod common;
-use common::{Cluster, MULTI, TestRepo};
+use common::{Cluster, MULTI, TestRepo, collect_git_trace};
+use std::collections::BTreeSet;
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -10,18 +11,23 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
     let cluster = Cluster::new_with_remote_main("inst-dry", &["a"], false);
     let a = &cluster.machines[0];
 
-    // --dry-run 不推不拉不写配置、不建 multi/ 目录。
+    let cfg_before = aigit_plugin_kit::testing::local_config_keys(&a.inner);
     let dry = a.multi(&["install", "origin", "--dry-run", "--json"]);
     assert_eq!(dry.code, 0, "{} {}", dry.out, dry.err);
     assert_eq!(dry.json["ok"], true);
     assert_eq!(dry.json["dry_run"], true);
     assert_eq!(dry.json["installed"], false);
+    assert_eq!(dry.json["changed"], false);
     assert_eq!(dry.json["notices"].as_array().unwrap().len(), 2);
     assert!(cluster.remote_refs().is_empty(), "dry-run must not push");
     assert!(!a.data_dir().join("multi").exists());
+    assert_eq!(
+        aigit_plugin_kit::testing::local_config_keys(&a.inner),
+        cfg_before
+    );
     assert_eq!(a.status_json()["installed"], false);
 
-    // 首次真正安装：远端没有 main，把本机主干推上去，写配置、登记钩子并走第一轮。
+    // 首次真正安装。
     let inst = a.multi(&["install", "origin", "--json"]);
     assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);
     assert_eq!(inst.json["ok"], true);
@@ -37,32 +43,61 @@ fn install_dry_run_writes_nothing_and_rerun_is_idempotent() {
     );
     assert!(refs.contains_key(&format!("refs/aigit/machines/{}", a.machine_id())));
 
-    // 重跑 install 幂等。
+    // 重跑 install 幂等（changed == false）；换 --main-only 时 changed == true（F-33）。
     let again = a.multi(&["install", "origin", "--json"]);
     assert_eq!(again.code, 0, "{} {}", again.out, again.err);
     assert_eq!(again.json["installed"], true);
     assert_eq!(again.json["changed"], false);
 
-    // 卸载后撤干净，本机中心和主干不动。
+    let switch_mode = a.multi(&["install", "origin", "--main-only", "--json"]);
+    assert_eq!(
+        switch_mode.code, 0,
+        "{} {}",
+        switch_mode.out, switch_mode.err
+    );
+    assert_eq!(switch_mode.json["changed"], true);
+    assert_eq!(switch_mode.json["versions"], false);
+    let back_full = a.multi(&["install", "origin", "--json"]);
+    assert_eq!(back_full.code, 0, "{} {}", back_full.out, back_full.err);
+    assert_eq!(back_full.json["changed"], true);
+
+    // 卸载后撤干净，multi/ 整个目录删除，本机中心和主干不动。
     let main_before = a.main_commit();
     let off = a.multi(&["uninstall", "--json"]);
     assert_eq!(off.code, 0, "{} {}", off.out, off.err);
     assert_eq!(off.json["ok"], true);
     assert_eq!(off.json["installed"], false);
+    assert_eq!(off.json["still"], serde_json::json!([]));
     assert_eq!(off.json["remote_cleaned"], true);
     assert_eq!(a.main_commit(), main_before);
+    assert!(!a.data_dir().join("multi").exists());
     assert_eq!(a.status_json()["installed"], false);
 }
 
 #[test]
-fn install_stops_at_each_error_step_with_exact_codes() {
+fn install_stops_at_each_error_step_with_exact_codes_and_step_numbers() {
     let cluster = Cluster::new("inst-err", &["a"]);
     let a = &cluster.machines[0];
 
-    // 给的是地址而不是远端名：报错提醒先 git remote add，不替人加远端。
+    // 步骤 1：配置写坏时最先停下，什么都没写（F-28）。
+    a.config("aigit-multi.pollInterval", "bad");
+    let bad_cfg = a.multi(&["install", "origin", "--json"]);
+    assert_ne!(bad_cfg.code, 0);
+    assert_eq!(bad_cfg.json["error"], "config");
+    assert!(bad_cfg.json["message"].as_str().unwrap().contains("步骤 1"));
+    assert_eq!(
+        a.inner
+            .git_try(a.repo(), &["config", "--get", "aigit-multi.remote"])
+            .code,
+        1
+    );
+    a.config_unset("aigit-multi.pollInterval");
+
+    // 步骤 2：给地址报 usage，未知远端名报 remote_not_found，连不上报 offline。
     let bad_url = a.multi(&["install", cluster.remote.to_str().unwrap(), "--json"]);
     assert_ne!(bad_url.code, 0);
     assert_eq!(bad_url.json["error"], "usage");
+    assert!(bad_url.json["message"].as_str().unwrap().contains("步骤 2"));
     assert!(
         bad_url.json["message"]
             .as_str()
@@ -70,7 +105,11 @@ fn install_stops_at_each_error_step_with_exact_codes() {
             .contains("git remote add")
     );
 
-    // 远端连不上：停在步骤 2，报 offline。
+    let unknown = a.multi(&["install", "no_such_remote", "--json"]);
+    assert_ne!(unknown.code, 0);
+    assert_eq!(unknown.json["error"], "remote_not_found");
+    assert!(unknown.json["message"].as_str().unwrap().contains("步骤 2"));
+
     a.inner.git(
         a.repo(),
         &["remote", "add", "broken", "/no/such/aigit/remote"],
@@ -78,26 +117,11 @@ fn install_stops_at_each_error_step_with_exact_codes() {
     let off = a.multi(&["install", "broken", "--json"]);
     assert_ne!(off.code, 0);
     assert_eq!(off.json["error"], "offline");
+    assert!(off.json["message"].as_str().unwrap().contains("步骤 2"));
     assert_eq!(a.status_json()["installed"], false);
 
-    // 历史不相干：停在步骤 3，报 unrelated。
-    let other_bare = cluster.root.join("unrelated.git");
-    let other_src = cluster.root.join("unrelated-src");
-    fs::create_dir_all(&other_bare).unwrap();
-    fs::create_dir_all(&other_src).unwrap();
-    a.inner
-        .git(&other_bare, &["init", "-q", "--bare", "-b", "main"]);
-    a.inner.git(&other_src, &["init", "-q", "-b", "main"]);
-    a.inner
-        .write(&other_src, "other.txt", "different history\n");
-    a.inner.git(&other_src, &["add", "-A"]);
-    a.inner
-        .git(&other_src, &["commit", "-q", "-m", "unrelated"]);
-    a.inner.git(
-        &other_src,
-        &["remote", "add", "r", other_bare.to_str().unwrap()],
-    );
-    a.inner.git(&other_src, &["push", "-q", "r", "main"]);
+    // 步骤 3：历史不相干报 unrelated。
+    let other_bare = make_unrelated_bare(&cluster, a);
     a.inner.git(
         a.repo(),
         &["remote", "add", "unrel", other_bare.to_str().unwrap()],
@@ -105,56 +129,63 @@ fn install_stops_at_each_error_step_with_exact_codes() {
     let unrel = a.multi(&["install", "unrel", "--json"]);
     assert_ne!(unrel.code, 0);
     assert_eq!(unrel.json["error"], "unrelated");
+    assert!(unrel.json["message"].as_str().unwrap().contains("步骤 3"));
     assert_eq!(a.status_json()["installed"], false);
 
-    // 远端不收 refs/aigit/*：停在步骤 4，报 refs_refused。
+    // 步骤 5：远端不收 refs/aigit/*，由第一轮照常报 refs_refused，install 标出步骤 5。
     cluster.install_reject_aigit_refs_hook();
     let refused = a.multi(&["install", "origin", "--json"]);
     assert_ne!(refused.code, 0);
     assert_eq!(refused.json["error"], "refs_refused");
-    assert_eq!(a.status_json()["installed"], false);
+    assert!(refused.json["message"].as_str().unwrap().contains("步骤 5"));
+    assert!(
+        a.status_json()["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == "refs_refused")
+    );
 }
 
 #[test]
-fn install_main_only_and_then_enable_versions_and_github_interval() {
-    let cluster = Cluster::new("main-only", &["a"]);
+fn install_handles_stale_program_multivalue_global_versions_and_github_interval() {
+    let cluster = Cluster::new("inst-edge", &["a"]);
     let a = &cluster.machines[0];
-    let wt = a.connect("w1");
-    a.write(&wt, "README.md", "# edited\n");
-    let pub_out = a.publish(&wt);
-    let cid = pub_out["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
 
-    // --main-only：远端只有 main，没有现状单也没有版本引用。
-    let inst = a.multi(&["install", "origin", "--main-only", "--json"]);
-    assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);
-    assert_eq!(inst.json["versions"], false);
-    assert!(inst.json["notices"].as_array().unwrap().is_empty());
-    let refs = cluster.remote_refs();
-    assert_eq!(refs.len(), 1, "only main should exist: {refs:?}");
-    assert!(refs.contains_key("refs/heads/main"));
-
-    let st = a.status_json();
-    assert_eq!(st["versions"], false);
-    assert!(!st["summary"].as_str().unwrap().contains("台机器"));
-
-    // 打开 aigit-multi.versions：现状单和版本补上去（场景 22 一半）。
-    a.config("aigit-multi.versions", "true");
-    let r = a.run_once_ok();
-    assert_eq!(r["pushed_manifest"], true);
-    assert_eq!(r["pushed_versions"], 1);
-    let refs2 = cluster.remote_refs();
-    assert!(refs2.contains_key(&format!("refs/aigit/machines/{}", a.machine_id())));
+    // 1. 登记的程序路径失效 + 配置键多值：直接跑当前 aigit-multi install 应重新登记并成功（F-28）。
+    a.config("aigit.multi.program", "/no/such/deleted/aigit-multi");
+    a.inner.git(
+        a.repo(),
+        &["config", "--add", "aigit-multi.remote", "origin"],
+    );
+    a.inner.git(
+        a.repo(),
+        &["config", "--add", "aigit-multi.remote", "origin"],
+    );
+    let aigit_exe = a.inner.aigit.to_string_lossy().into_owned();
+    let fixed = a.inner.exec(
+        MULTI,
+        a.repo(),
+        &["install", "origin", "--json"],
+        &[("AIGIT_EXE", aigit_exe.as_str()), ("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(fixed.code, 0, "{} {}", fixed.out, fixed.err);
+    let recorded = a.inner.git(a.repo(), &["config", "aigit.multi.program"]);
     assert!(
-        refs2
-            .keys()
-            .any(|k| k.starts_with(&format!("refs/aigit/v/{cid}/")))
+        std::path::Path::new(&recorded).is_file(),
+        "recorded={recorded}"
     );
 
-    // 远端地址是 github.com（通过 git url.insteadOf 指向本地裸仓，不联网）：
-    // install 把 pushInterval 设成 30 并说明。
+    // 2. 全局 aigit-multi.versions=false 时，不带 --main-only 安装照实报 versions: false（F-28）。
+    a.inner
+        .append_gitconfig("[aigit-multi]\n\tversions = false\n");
+    let g_off = a.multi(&["install", "origin", "--json"]);
+    assert_eq!(g_off.code, 0, "{} {}", g_off.out, g_off.err);
+    assert_eq!(g_off.json["versions"], false);
+    assert_eq!(a.status_json()["versions"], false);
+
+    // 3. github.com 首次自动写 pushInterval=30，用户改 60 后重跑不覆盖（F-33）。
     let gh_url = "https://github.com/example/aigit-multi-test.git";
     a.inner.git(a.repo(), &["remote", "add", "gh", gh_url]);
     a.inner.git(
@@ -173,6 +204,52 @@ fn install_main_only_and_then_enable_versions_and_github_interval() {
             .git(a.repo(), &["config", "aigit-multi.pushInterval"]),
         "30"
     );
+
+    a.config("aigit-multi.pushInterval", "60");
+    let gh_again = a.multi(&["install", "gh", "--json"]);
+    assert_eq!(gh_again.code, 0, "{} {}", gh_again.out, gh_again.err);
+    assert!(gh_again.json["github_push_interval"].is_null());
+    assert_eq!(
+        a.inner
+            .git(a.repo(), &["config", "aigit-multi.pushInterval"]),
+        "60"
+    );
+}
+
+#[test]
+fn install_main_only_and_then_enable_versions() {
+    let cluster = Cluster::new("main-only", &["a"]);
+    let a = &cluster.machines[0];
+    let wt = a.connect("w1");
+    a.write(&wt, "README.md", "# edited\n");
+    let cid = a.publish(&wt)["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let inst = a.multi(&["install", "origin", "--main-only", "--json"]);
+    assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);
+    assert_eq!(inst.json["versions"], false);
+    assert!(inst.json["notices"].as_array().unwrap().is_empty());
+    let refs = cluster.remote_refs();
+    assert_eq!(refs.len(), 1, "only main should exist: {refs:?}");
+    assert!(refs.contains_key("refs/heads/main"));
+
+    let st = a.status_json();
+    assert_eq!(st["versions"], false);
+    assert!(!aigit_multi::status::render(&st).contains("台机器"));
+
+    a.config("aigit-multi.versions", "true");
+    let r = a.run_once_ok();
+    assert_eq!(r["pushed_manifest"], true);
+    assert_eq!(r["pushed_versions"], 1);
+    let refs2 = cluster.remote_refs();
+    assert!(refs2.contains_key(&format!("refs/aigit/machines/{}", a.machine_id())));
+    assert!(
+        refs2
+            .keys()
+            .any(|k| k.starts_with(&format!("refs/aigit/v/{cid}/")))
+    );
 }
 
 #[test]
@@ -183,14 +260,22 @@ fn status_is_readonly_fast_and_never_touches_remote() {
     repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
     assert!(!repo.data_dir().exists());
 
-    // 未初始化中心、未安装：installed: false，不建任何文件。
-    let pre = repo.exec(MULTI, &repo.repo, &["status", "--json"], &[], None);
+    // 未初始化中心、未安装：经 main 请求识别 not_initialized，不建 .git/aigit。
+    let aigit_exe = repo.aigit.to_string_lossy().into_owned();
+    let pre = repo.exec(
+        MULTI,
+        &repo.repo,
+        &["status", "--json"],
+        &[("AIGIT_EXE", aigit_exe.as_str())],
+        None,
+    );
     assert_eq!(pre.code, 0, "{} {}", pre.out, pre.err);
     assert_eq!(pre.json["ok"], true);
     assert_eq!(pre.json["installed"], false);
+    assert!(pre.json["trunk"].is_null());
     assert!(!repo.data_dir().exists());
 
-    // 已安装但远端指到不存在的地方：status 不碰远端、2 秒内答完、数据目录不新增文件。
+    // 已安装但远端不可达：0 次远端 git 调用、不新增文件。
     let cluster = Cluster::new("ro-offline", &["a"]);
     let a = &cluster.machines[0];
     a.install_origin();
@@ -199,18 +284,26 @@ fn status_is_readonly_fast_and_never_touches_remote() {
         &["remote", "set-url", "origin", "/no/such/path/nowhere"],
     );
 
-    let before: Vec<String> = list_files(&a.data_dir().join("multi"));
+    let before = list_files(&a.data_dir().join("multi"));
+    let trace_dir = cluster.root.join("trace-status");
+    fs::create_dir_all(&trace_dir).unwrap();
     let start = Instant::now();
-    let st = a.status_json();
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_secs(2),
-        "status took {elapsed:?}, must not touch remote"
+    let st_out = a.multi_env(
+        &["status", "--json"],
+        &[("GIT_TRACE2_EVENT", trace_dir.to_str().unwrap())],
     );
-    assert_eq!(st["ok"], true);
-    assert_eq!(st["installed"], true);
-    let after: Vec<String> = list_files(&a.data_dir().join("multi"));
-    assert_eq!(before, after, "status must not add files to data dir");
+    assert_eq!(st_out.code, 0, "{} {}", st_out.out, st_out.err);
+    assert!(start.elapsed() < Duration::from_secs(15));
+    assert_eq!(st_out.json["ok"], true);
+    assert_eq!(st_out.json["installed"], true);
+    assert_eq!(before, list_files(&a.data_dir().join("multi")));
+    let gits = collect_git_trace(&trace_dir);
+    assert!(
+        !gits
+            .iter()
+            .any(|g| matches!(g.as_str(), "ls-remote" | "fetch" | "push")),
+        "status must never run remote git commands: {gits:?}"
+    );
 }
 
 #[test]
@@ -246,6 +339,63 @@ fn help_registration_points_and_doc_match_install_uninstall() {
     let cluster = Cluster::new("help-reg", &["a"]);
     let a = &cluster.machines[0];
 
+    let (all_added, hook_added) = assert_install_config_and_events(a);
+    assert_help_texts_match(a, &hook_added);
+    assert_usage_doc_matches(&hook_added);
+
+    let off = a.multi(&["uninstall", "--json"]);
+    assert_eq!(off.code, 0, "{} {}", off.out, off.err);
+    let after_uninst = aigit_plugin_kit::testing::local_config_keys(&a.inner);
+    let leftover: Vec<&String> = all_added
+        .iter()
+        .filter(|k| *k != "aigit.multi.program" && after_uninst.contains(*k))
+        .collect();
+    assert!(leftover.is_empty(), "uninstall left keys: {leftover:?}");
+}
+
+fn assert_install_config_and_events(a: &common::Machine) -> (BTreeSet<String>, BTreeSet<String>) {
+    let before = aigit_plugin_kit::testing::local_config_keys(&a.inner);
+    let inst = a.multi(&["install", "origin", "--json"]);
+    assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);
+    let after = aigit_plugin_kit::testing::local_config_keys(&a.inner);
+
+    let all_added: BTreeSet<String> = after.difference(&before).cloned().collect();
+    let hook_added: BTreeSet<String> = all_added
+        .iter()
+        .filter(|k| {
+            k.starts_with("aigit.") && *k != "aigit.multi.program" && *k != "aigit.multi.events"
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        hook_added,
+        ["aigit.onevent", "aigit.status"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    );
+    let mut events: Vec<String> = a
+        .inner
+        .git(a.repo(), &["config", "--get-all", "aigit.multi.events"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    events.sort();
+    assert_eq!(
+        events,
+        [
+            "closed",
+            "landed",
+            "main_advanced",
+            "opened",
+            "reverted",
+            "version"
+        ]
+    );
+    (all_added, hook_added)
+}
+
+fn assert_help_texts_match(a: &common::Machine, hook_added: &BTreeSet<String>) {
     let top_help = a.inner.exec(MULTI, a.repo(), &["--help"], &[], None);
     assert_eq!(top_help.code, 0);
     assert!(!top_help.out.contains("--service"));
@@ -270,47 +420,6 @@ fn help_registration_points_and_doc_match_install_uninstall() {
     assert_eq!(install_help.code, 0);
     assert_eq!(uninstall_help.code, 0);
 
-    let before = aigit_plugin_kit::testing::local_config_keys(&a.inner);
-    let inst = a.multi(&["install", "origin", "--json"]);
-    assert_eq!(inst.code, 0, "{} {}", inst.out, inst.err);
-    let after = aigit_plugin_kit::testing::local_config_keys(&a.inner);
-
-    let all_added: std::collections::BTreeSet<String> =
-        after.difference(&before).cloned().collect();
-    let hook_added: std::collections::BTreeSet<String> = all_added
-        .iter()
-        .filter(|k| {
-            k.starts_with("aigit.") && *k != "aigit.multi.program" && *k != "aigit.multi.events"
-        })
-        .cloned()
-        .collect();
-    assert_eq!(
-        hook_added,
-        ["aigit.onevent", "aigit.status"]
-            .into_iter()
-            .map(str::to_string)
-            .collect()
-    );
-
-    let mut events: Vec<String> = a
-        .inner
-        .git(a.repo(), &["config", "--get-all", "aigit.multi.events"])
-        .lines()
-        .map(str::to_string)
-        .collect();
-    events.sort();
-    assert_eq!(
-        events,
-        [
-            "closed",
-            "landed",
-            "main_advanced",
-            "opened",
-            "reverted",
-            "version"
-        ]
-    );
-
     for text in [
         install_line,
         uninstall_line,
@@ -318,43 +427,67 @@ fn help_registration_points_and_doc_match_install_uninstall() {
         &uninstall_help.out,
     ] {
         let got = aigit_plugin_kit::testing::extract_config_keys(text, &["aigit."]);
-        assert_eq!(got, hook_added, "mismatch in help:\n{text}");
+        assert_eq!(&got, hook_added, "mismatch in help:\n{text}");
         let got_multi = aigit_plugin_kit::testing::extract_config_keys(text, &["aigit-multi."]);
-        assert!(
-            got_multi.contains("aigit-multi.remote"),
-            "missing aigit-multi.remote in help:\n{text}"
-        );
+        assert!(got_multi.contains("aigit-multi.remote"), "help:\n{text}");
     }
+}
 
+fn assert_usage_doc_matches(hook_added: &BTreeSet<String>) {
+    let cmds = [
+        "aigit multi install <远端> [--dry-run] [--moved] [--main-only]",
+        "aigit multi uninstall [--json]",
+    ];
     aigit_plugin_kit::testing::assert_doc_matches_install_config(
         "docs/multi/usage.md",
-        &[
-            "aigit multi install <远端> [--dry-run] [--moved] [--main-only]",
-            "aigit multi uninstall [--json]",
-        ],
-        &hook_added,
+        &cmds,
+        hook_added,
         &["aigit."],
     );
-    let remote_only: std::collections::BTreeSet<String> =
-        ["aigit-multi.remote".to_string()].into_iter().collect();
+    let remote_only: BTreeSet<String> = ["aigit-multi.remote".to_string()].into_iter().collect();
     aigit_plugin_kit::testing::assert_doc_matches_install_config(
         "docs/multi/usage.md",
-        &[
-            "aigit multi install <远端> [--dry-run] [--moved] [--main-only]",
-            "aigit multi uninstall [--json]",
-        ],
+        &cmds,
         &remote_only,
         &["aigit-multi."],
     );
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .unwrap();
+    let usage = fs::read_to_string(root.join("docs/multi/usage.md")).unwrap();
+    for key in [
+        "aigit-multi.remote",
+        "aigit-multi.versions",
+        "aigit-multi.pollInterval",
+        "aigit-multi.pushInterval",
+        "aigit-multi.idleExit",
+        "aigit-multi.keepDays",
+        "aigit-multi.staleDays",
+    ] {
+        assert!(usage.contains(key), "docs/multi/usage.md missing {key}");
+    }
+}
 
-    let off = a.multi(&["uninstall", "--json"]);
-    assert_eq!(off.code, 0, "{} {}", off.out, off.err);
-    let after_uninst = aigit_plugin_kit::testing::local_config_keys(&a.inner);
-    let leftover: Vec<&String> = all_added
-        .iter()
-        .filter(|k| *k != "aigit.multi.program" && after_uninst.contains(*k))
-        .collect();
-    assert!(leftover.is_empty(), "uninstall left keys: {leftover:?}");
+fn make_unrelated_bare(cluster: &Cluster, a: &common::Machine) -> std::path::PathBuf {
+    let other_bare = cluster.root.join("unrelated.git");
+    let other_src = cluster.root.join("unrelated-src");
+    fs::create_dir_all(&other_bare).unwrap();
+    fs::create_dir_all(&other_src).unwrap();
+    a.inner
+        .git(&other_bare, &["init", "-q", "--bare", "-b", "main"]);
+    a.inner.git(&other_src, &["init", "-q", "-b", "main"]);
+    a.inner
+        .write(&other_src, "other.txt", "different history\n");
+    a.inner.git(&other_src, &["add", "-A"]);
+    a.inner
+        .git(&other_src, &["commit", "-q", "-m", "unrelated"]);
+    a.inner.git(
+        &other_src,
+        &["remote", "add", "r", other_bare.to_str().unwrap()],
+    );
+    a.inner.git(&other_src, &["push", "-q", "r", "main"]);
+    other_bare
 }
 
 fn list_files(dir: &std::path::Path) -> Vec<String> {

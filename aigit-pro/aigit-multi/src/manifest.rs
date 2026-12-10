@@ -1,6 +1,6 @@
 //! 现状单：格式、读、写成无父提交、比新旧。
 
-use crate::remote;
+use crate::refs;
 use crate::{Error, MANIFEST_FORMAT, Repo, Result, err};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,7 +39,7 @@ impl ManifestDir {
         (!d.is_empty()).then_some(d)
     }
 
-    /// 拼回发给 `op: "publish"` 的 `dir` 对象（总是带上对面的 `machine`）。
+    /// 拼回发给 `op: "publish"` 的 `dir` 对象（总是带上对面的 `machine`，即使 `dir` 为 `None`）。
     pub fn to_publish_dir(dir: Option<&Self>, machine: &str) -> Value {
         let mut map = serde_json::Map::new();
         map.insert("machine".into(), Value::String(machine.to_string()));
@@ -58,7 +58,7 @@ impl ManifestDir {
     }
 }
 
-/// 现状单 `changes` 中的一项。
+/// 现状单 `changes` 中的一项（只列开着的改动，不含 `landing`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChangeEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,15 +67,13 @@ pub struct ChangeEntry {
     pub head: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dir: Option<ManifestDir>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landing: Option<String>,
 }
 
-/// 现状单 `kept` 中的一项：落过地、已进共有主干、在保留期内还留在远端上的版本。
+/// 现状单 `landed` 中的一项：按落地提交号索引，记录改动号与落的那一版提交。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct KeptEntry {
+pub struct LandedEntry {
+    pub change: String,
     pub commit: String,
-    pub landing: String,
 }
 
 /// 正常（未注销）的现状单。
@@ -92,7 +90,7 @@ pub struct Manifest {
     #[serde(default)]
     pub changes: BTreeMap<String, ChangeEntry>,
     #[serde(default)]
-    pub kept: BTreeMap<String, KeptEntry>,
+    pub landed: BTreeMap<String, LandedEntry>,
 }
 
 impl Manifest {
@@ -105,39 +103,42 @@ impl Manifest {
             && self.main == other.main
             && self.merge_rules == other.merge_rules
             && self.changes == other.changes
-            && self.kept == other.kept
+            && self.landed == other.landed
     }
 
-    /// 这份现状单声明“本机名下应该在远端上的版本引用”集合：`changes.*.latest` 加上 `kept`。
+    /// 这份现状单声明“本机名下应该在远端上的版本引用”集合：`changes.*.latest` 加上 `landed.*.commit`。
     pub fn desired_version_refs(&self) -> BTreeSet<String> {
-        let mut refs = BTreeSet::new();
+        let mut out = BTreeSet::new();
         for (cid, entry) in &self.changes {
             if let Some(commit) = &entry.latest {
-                refs.insert(remote::version_ref(cid, commit));
+                out.insert(refs::version_ref(cid, commit));
             }
         }
-        for (cid, kept) in &self.kept {
-            refs.insert(remote::version_ref(cid, &kept.commit));
+        for entry in self.landed.values() {
+            out.insert(refs::version_ref(&entry.change, &entry.commit));
         }
-        refs
+        out
     }
 }
 
-/// 已注销的现状单。
+/// 已注销的现状单（可选带注销前的机器名，便于中断后按原名重跑 `forget` 与统一 JSON 输出）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForgottenManifest {
     pub format: u32,
     pub machine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub forgotten: bool,
     pub written: i64,
     pub seq: i64,
 }
 
 impl ForgottenManifest {
-    pub fn new(machine: String, written: i64, seq: i64) -> Self {
+    pub fn new(machine: String, name: Option<String>, written: i64, seq: i64) -> Self {
         Self {
             format: MANIFEST_FORMAT,
             machine,
+            name,
             forgotten: true,
             written,
             seq,
@@ -154,15 +155,15 @@ pub enum ParsedManifest {
         format: u32,
         machine: Option<String>,
         written: i64,
-        seq: i64,
+        seq: Option<i64>,
     },
 }
 
 impl ParsedManifest {
-    pub fn seq(&self) -> i64 {
+    pub fn seq(&self) -> Option<i64> {
         match self {
-            Self::Active(m) => m.seq,
-            Self::Forgotten(f) => f.seq,
+            Self::Active(m) => Some(m.seq),
+            Self::Forgotten(f) => Some(f.seq),
             Self::UnsupportedFormat { seq, .. } => *seq,
         }
     }
@@ -207,7 +208,7 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedManifest> {
                 .and_then(Value::as_str)
                 .map(str::to_string),
             written: obj.get("written").and_then(Value::as_i64).unwrap_or(0),
-            seq: obj.get("seq").and_then(Value::as_i64).unwrap_or(0),
+            seq: obj.get("seq").and_then(Value::as_i64),
         });
     }
     if obj.get("forgotten").and_then(Value::as_bool) == Some(true) {
@@ -218,19 +219,24 @@ pub fn parse(bytes: &[u8]) -> Result<ParsedManifest> {
     Ok(ParsedManifest::Active(m))
 }
 
-/// 比新旧：别的机器的现状单只认 `seq` 严格大于手里那份的（旧的后到不盖新的）。
+/// 比新旧：别的机器的现状单只认 `seq` 严格大于手里收下那份的（旧的后到不盖新的）。
+/// 未来格式单子若未带 `seq`，允许收下以暴露 `format` 警报，不静默回退掩盖。
 pub fn is_newer(incoming: &ParsedManifest, current: Option<&ParsedManifest>) -> bool {
-    match current {
-        None => true,
-        Some(cur) => incoming.seq() > cur.seq(),
+    let Some(cur) = current else {
+        return true;
+    };
+    match (incoming.seq(), cur.seq()) {
+        (Some(inc), Some(c)) => inc > c,
+        (None, _) | (Some(_), None) => true,
     }
 }
 
-/// 计算本机下一份现状单的 `seq`：取 `local_last_event` 与 `prev_seq + 1` 中较大者（至少 1）。
-pub fn next_seq(local_last_event: i64, prev_seq: Option<i64>) -> i64 {
+/// 计算本机（或注销目标机）下一份现状单的 `seq`：
+/// 取现在的时间（Unix 秒）与手里见过上一份的 `seq + 1` 中较大者（至少 1）。
+pub fn next_seq(now_secs: i64, prev_seq: Option<i64>) -> i64 {
     match prev_seq {
-        Some(p) => local_last_event.max(p.saturating_add(1)),
-        None => local_last_event.max(1),
+        Some(p) => now_secs.max(p.saturating_add(1)),
+        None => now_secs.max(1),
     }
 }
 
@@ -257,16 +263,11 @@ fn write_raw_commit(repo: &Repo, payload: &[u8]) -> Result<String> {
         .checked(|| "git mktree 写现状单".into())?
         .text();
     let mut cmd = repo.command();
-    cmd.args(["commit-tree", &tree]);
-    // 兜底作者/提交者信息，确保未配置 user.name/email 的仓库也能生成现状单提交。
-    if repo.config("user.name").ok().flatten().is_none() {
-        cmd.env("GIT_AUTHOR_NAME", "aigit-multi")
-            .env("GIT_COMMITTER_NAME", "aigit-multi");
-    }
-    if repo.config("user.email").ok().flatten().is_none() {
-        cmd.env("GIT_AUTHOR_EMAIL", "aigit-multi@aigit.local")
-            .env("GIT_COMMITTER_EMAIL", "aigit-multi@aigit.local");
-    }
+    cmd.args(["commit-tree", &tree])
+        .env("GIT_AUTHOR_NAME", "aigit-multi")
+        .env("GIT_COMMITTER_NAME", "aigit-multi")
+        .env("GIT_AUTHOR_EMAIL", "aigit-multi@aigit.local")
+        .env("GIT_COMMITTER_EMAIL", "aigit-multi@aigit.local");
     let commit = aigit_plugin_kit::git::output(&mut cmd, Some(b"aigit-multi manifest\n"))?
         .checked(|| "git commit-tree 写现状单".into())?
         .text();
@@ -311,15 +312,14 @@ mod tests {
                     git_dir: Some("worktrees/a".into()),
                     id: Some("d1".into()),
                 }),
-                landing: None,
             },
         );
-        let mut kept = BTreeMap::new();
-        kept.insert(
-            "bbbbbbbb".into(),
-            KeptEntry {
+        let mut landed = BTreeMap::new();
+        landed.insert(
+            "dddd".into(),
+            LandedEntry {
+                change: "bbbbbbbb".into(),
                 commit: "cccc".into(),
-                landing: "dddd".into(),
             },
         );
         Manifest {
@@ -332,7 +332,7 @@ mod tests {
             main: "0000".into(),
             merge_rules: "0123456789abcdef".into(),
             changes,
-            kept,
+            landed,
         }
     }
 
@@ -347,7 +347,7 @@ mod tests {
         assert!(refs.contains("refs/aigit/v/bbbbbbbb/cccc"));
         assert_eq!(refs.len(), 2);
 
-        let f = ForgottenManifest::new("m1".into(), 1_700_000_100, 11);
+        let f = ForgottenManifest::new("m1".into(), Some("laptop".into()), 1_700_000_100, 11);
         let fbytes = serde_json::to_vec(&f).unwrap();
         assert_eq!(parse(&fbytes).unwrap(), ParsedManifest::Forgotten(f));
 
@@ -358,9 +358,13 @@ mod tests {
                 format: 99,
                 machine: Some("m2".into()),
                 written: 123,
-                seq: 5,
+                seq: Some(5),
             }
         );
+
+        let future_no_seq = br#"{"format": 99, "machine": "m2", "written": 123}"#;
+        let parsed_no_seq = parse(future_no_seq).unwrap();
+        assert!(is_newer(&parsed_no_seq, Some(&ParsedManifest::Active(m))));
     }
 
     #[test]
@@ -377,10 +381,10 @@ mod tests {
     }
 
     #[test]
-    fn next_seq_is_strictly_monotonic() {
+    fn next_seq_uses_max_of_now_and_prev_plus_one() {
         assert_eq!(next_seq(0, None), 1);
-        assert_eq!(next_seq(42, None), 42);
-        assert_eq!(next_seq(10, Some(20)), 21);
-        assert_eq!(next_seq(50, Some(20)), 50);
+        assert_eq!(next_seq(1_700_000_000, None), 1_700_000_000);
+        assert_eq!(next_seq(1_700_000_000, Some(1_700_000_005)), 1_700_000_006);
+        assert_eq!(next_seq(1_700_000_050, Some(1_700_000_005)), 1_700_000_050);
     }
 }

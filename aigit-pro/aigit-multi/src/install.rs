@@ -1,20 +1,21 @@
-//! `aigit multi install`：六步上手（核对本机、核对远端、核对历史、试写现状单、
-//! 记配置、登记并走第一轮），每步不成就停在该步；`--dry-run` 不写任何引用或配置。
+//! `aigit multi install`：五步上手（核对本机与配置、核对远端、核对历史、写配置与登记、
+//! 走第一轮），每步不成就停在该步并标出步骤号；不再单独推空现状单试写。
 
-use crate::config::{Config, GITHUB_PUSH_INTERVAL, is_github_url};
+use crate::config::{self, Config, GITHUB_PUSH_INTERVAL, is_github_url};
 use crate::install_report::{dry_run_report, render_install_text};
-use crate::manifest::{self, Manifest, ParsedManifest};
-use crate::remote::{self, FetchSpec, PushItemStatus, PushOp, RejectKind, RemoteRefs};
+use crate::refs;
+use crate::remote::{self, FetchSpec, RemoteRefs};
 use crate::round::{self, RoundOpts};
-use crate::trunk::{self, Relation};
+use crate::trunk::Relation;
 use crate::{
-    CenterConn, Error, MANIFEST_FORMAT, MainInfo, NAME, REGISTER_POINTS, Repo, Result,
-    SUBSCRIBED_EVENTS, err, now, short_id,
+    CenterConn, Error, MainInfo, NAME, REGISTER_POINTS, Repo, Result, SUBSCRIBED_EVENTS,
+    acquire_round_lock, err, short_id,
 };
-use aigit_plugin_kit::aigit::{find_plugin, set_registered_points_with_events};
-use aigit_plugin_kit::fsutil;
+use aigit_plugin_kit::aigit::{
+    find_plugin_in_dirs, plugin_paths, set_registered_points_with_events,
+};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::path::Path;
 
 /// 最低要求的 git 版本（与 `docs/core/platforms.md` 一致）。
 const MIN_GIT_VERSION: (u32, u32) = (2, 43);
@@ -28,22 +29,39 @@ pub struct InstallOpts {
     pub main_only: bool,
 }
 
+fn step_err(step: u8, title: &str, e: Error) -> Error {
+    let prefix = format!("步骤 {step}（{title}）失败：");
+    if e.message.starts_with(&prefix) {
+        e
+    } else {
+        Error::new(e.code, format!("{prefix}{}", e.message))
+    }
+}
+
 /// 执行 `aigit multi install <remote> [--dry-run] [--moved] [--main-only]`。
 pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
-    // 第 1 步：核对本机；第 2 步：核对远端。
+    // 第 1 步：最先读配置（读不出来立即停，什么都没写），再核对 git、中心与程序路径。
+    let (existing_cfg, already_installed) =
+        Config::load_with_installed(repo).map_err(|e| step_err(1, "核对本机", e))?;
     let mut center = CenterConn::new(&repo.common_dir);
-    let main_info = step1_check_local(repo, &mut center)?;
-    let (remote_url, remote_refs) = step2_check_remote(repo, &opts.remote, &main_info.branch)?;
+    let (main_info, program_stale) = step1_check_local(repo, &mut center, opts.dry_run)?;
 
-    let self_site = repo.site();
-    let notices = build_notices(opts.main_only, &opts.remote, &remote_url, &self_site);
+    // 第 2 步：核对远端存在且可连。
+    let (remote_url, remote_refs) = step2_check_remote(repo, &opts.remote, &main_info.branch)?;
     let raw_url = repo
         .config(&format!("remote.{}.url", opts.remote))
-        .ok()
-        .flatten();
+        .map_err(|e| step_err(2, "核对远端", e))?;
     let github = is_github_url(&remote_url) || raw_url.as_deref().is_some_and(is_github_url);
+    let will_set_github_interval = github && !existing_cfg.has_explicit_push_interval;
 
     if opts.dry_run {
+        let effective_versions = if opts.main_only {
+            false
+        } else {
+            config::effective_versions_without_local(repo)
+                .map_err(|e| step_err(1, "核对本机", e))?
+        };
+        let notices = build_notices(effective_versions, &opts.remote, &remote_url, &repo.site());
         return dry_run_report(
             repo,
             opts,
@@ -51,58 +69,129 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
             &remote_url,
             &remote_refs,
             &notices,
-            github,
+            already_installed,
+            effective_versions,
+            will_set_github_interval,
         );
     }
 
-    // 第 3 步：核对历史；第 4 步：试写现状单（--main-only 跳过）。
-    let (trunk_rel, pushed_main_initial) =
-        step3_check_history(repo, &opts.remote, &main_info, &remote_refs)?;
-    if !opts.main_only {
-        step4_probe_manifest(
-            repo,
-            &opts.remote,
-            &main_info,
-            &self_site,
-            &remote_refs,
-            opts.moved,
-        )?;
-    }
+    // 第 3 步：核对历史（有远端主干时拉下来核对共同提交，无共同提交停下报 unrelated）。
+    step3_check_history(repo, &opts.remote, &main_info, &remote_refs)?;
 
-    // 第 5 步：记配置；第 6 步：登记插件并走第一轮。
-    let set_github_interval = step5_write_config(repo, opts, github)?;
-    step6_register_and_report(
+    // 写配置、登记和第一轮同步都在 round.lock 下串行执行。
+    let _round_lock = acquire_round_lock(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
+
+    // 第 4 步：写配置与登记插件，重读生效配置（全局 versions=false 时照实反映）。
+    let (cfg, changed, set_github_interval) =
+        step4_configure_and_register(repo, opts, will_set_github_interval, program_stale)?;
+
+    // 第 5 步：跑第一轮，第一份主干与现状单都由这一轮按三步顺序写出。
+    step5_finish_install(
         repo,
         opts,
         &mut center,
+        &cfg,
         &remote_url,
-        &remote_refs,
-        &notices,
+        changed,
         set_github_interval,
-        trunk_rel,
-        pushed_main_initial,
     )
 }
 
-fn step1_check_local(repo: &Repo, center: &mut CenterConn) -> Result<MainInfo> {
+fn step5_finish_install(
+    repo: &Repo,
+    opts: &InstallOpts,
+    center: &mut CenterConn,
+    cfg: &Config,
+    remote_url: &str,
+    changed: bool,
+    set_github_interval: bool,
+) -> Result<(Value, String)> {
+    let outcome = round::run_one(
+        repo,
+        cfg,
+        center,
+        RoundOpts {
+            respect_push_interval: false,
+            force_full: true,
+            allow_rejoin: true,
+            allow_moved: opts.moved,
+        },
+    )
+    .map_err(|e| step_err(5, "第一轮同步", e))?;
+
+    let notices = build_notices(cfg.versions, &opts.remote, remote_url, &repo.site());
+    let final_rel = outcome.trunk_relation.unwrap_or(Relation::Same);
+    let global_versions_off = !opts.main_only && !cfg.versions;
+
+    let out = json!({
+        "ok": true,
+        "installed": true,
+        "changed": changed,
+        "dry_run": false,
+        "remote": opts.remote,
+        "url": remote_url,
+        "versions": cfg.versions,
+        "github_push_interval": set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
+        "notices": notices,
+        "actions": [],
+        "trunk_relation": final_rel.as_str(),
+        "remote_machines": outcome.remote_machines,
+        "received": outcome.received,
+        "pushed_main": outcome.pushed_main,
+        "pushed_versions": outcome.pushed_versions,
+    });
+    let text = render_install_text(
+        opts,
+        remote_url,
+        cfg.versions,
+        global_versions_off,
+        &notices,
+        set_github_interval,
+        final_rel,
+        outcome.remote_machines,
+        outcome.received,
+        outcome.pushed_main,
+        outcome.pushed_versions,
+    );
+    Ok((out, text))
+}
+
+fn step1_check_local(
+    repo: &Repo,
+    center: &mut CenterConn,
+    on_disk: bool,
+) -> Result<(MainInfo, bool)> {
     check_git_version(repo)?;
-    let main_info = center.main_info(false).map_err(|e| {
+    let main_info = center.main_info(on_disk).map_err(|e| {
         if e.code == "not_initialized" {
             Error::new(
                 "not_initialized",
                 "步骤 1（核对本机）失败：这里还不是 aigit 中心，先运行 aigit init",
             )
         } else {
-            Error::new(e.code, format!("步骤 1（核对本机）失败：{}", e.message))
+            step_err(1, "核对本机", e)
         }
     })?;
-    if find_plugin(repo, NAME).is_none() {
+    let recorded = repo
+        .config("aigit.multi.program")
+        .map_err(|e| step_err(1, "核对本机", e))?;
+    let program_stale = recorded
+        .as_deref()
+        .is_some_and(|p| !Path::new(p.trim()).is_file());
+    if !program_stale
+        && recorded.is_none()
+        && find_plugin_in_dirs(&plugin_paths(repo), NAME).is_none()
+        && std::env::current_exe()
+            .ok()
+            .filter(|p| p.is_file())
+            .is_none()
+    {
         return err(
             "plugin_not_found",
             "步骤 1（核对本机）失败：找不到插件程序 aigit-multi；把它放进 PATH 或配进 aigit.pluginPath",
         );
     }
-    Ok(main_info)
+    Ok((main_info, program_stale))
 }
 
 fn step2_check_remote(
@@ -123,105 +212,157 @@ fn step2_check_remote(
     Ok((remote_url, remote_refs))
 }
 
-fn step5_write_config(repo: &Repo, opts: &InstallOpts, github: bool) -> Result<bool> {
-    repo.checked(&["config", "aigit-multi.remote", &opts.remote])?;
-    if opts.main_only {
-        repo.checked(&["config", "aigit-multi.versions", "false"])?;
-    } else {
-        let _ = repo.run(&["config", "--unset-all", "aigit-multi.versions"]);
+fn step3_check_history(
+    repo: &Repo,
+    remote_name: &str,
+    main_info: &MainInfo,
+    remote_refs: &RemoteRefs,
+) -> Result<()> {
+    let Some(remote_main) = &remote_refs.main else {
+        return Ok(());
+    };
+    let main_ref = refs::remote_main_ref(&main_info.branch);
+    let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
+    remote::fetch(
+        repo,
+        remote_name,
+        &[FetchSpec {
+            remote_ref: main_ref,
+            local_ref: shared_ref,
+        }],
+    )
+    .map_err(|e| {
+        Error::new(
+            e.code(),
+            format!("步骤 3（核对历史）失败：拉取远端主干失败：{}", e.message()),
+        )
+    })?;
+    let related = repo
+        .merge_base_exists(&main_info.main, remote_main)
+        .map_err(|e| step_err(3, "核对历史", e))?;
+    if !related {
+        return err(
+            "unrelated",
+            format!(
+                "步骤 3（核对历史）失败：本机主干（{}）与远端 {}（{}）没有共同的提交，请先人工决定留哪一边",
+                short_id(&main_info.main),
+                main_info.branch,
+                short_id(remote_main)
+            ),
+        );
     }
-    if github {
-        let val = GITHUB_PUSH_INTERVAL.to_string();
-        repo.checked(&["config", "aigit-multi.pushInterval", &val])?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn step6_register_and_report(
+fn step4_configure_and_register(
     repo: &Repo,
     opts: &InstallOpts,
-    center: &mut CenterConn,
-    remote_url: &str,
-    remote_refs: &RemoteRefs,
-    notices: &[String],
     set_github_interval: bool,
-    trunk_rel: Relation,
-    pushed_main_initial: bool,
-) -> Result<(Value, String)> {
+    program_stale: bool,
+) -> Result<(Config, bool, bool)> {
+    let mut changed = false;
+
+    let prev_remote = repo
+        .config_local_all("aigit-multi.remote")
+        .map_err(|e| step_err(4, "写配置与登记", e))?;
+    if prev_remote != [opts.remote.as_str()] {
+        repo.checked(&[
+            "config",
+            "--local",
+            "--replace-all",
+            "aigit-multi.remote",
+            &opts.remote,
+        ])
+        .map_err(|e| step_err(4, "写配置与登记", e))?;
+        changed = true;
+    }
+
+    let prev_versions = repo
+        .config_local_all("aigit-multi.versions")
+        .map_err(|e| step_err(4, "写配置与登记", e))?;
+    if opts.main_only {
+        if prev_versions != ["false"] {
+            repo.checked(&[
+                "config",
+                "--local",
+                "--replace-all",
+                "aigit-multi.versions",
+                "false",
+            ])
+            .map_err(|e| step_err(4, "写配置与登记", e))?;
+            changed = true;
+        }
+    } else if !prev_versions.is_empty() {
+        unset_local_key(repo, "aigit-multi.versions")
+            .map_err(|e| step_err(4, "写配置与登记", e))?;
+        changed = true;
+    }
+
+    if set_github_interval {
+        let val = GITHUB_PUSH_INTERVAL.to_string();
+        repo.checked(&[
+            "config",
+            "--local",
+            "--replace-all",
+            "aigit-multi.pushInterval",
+            &val,
+        ])
+        .map_err(|e| step_err(4, "写配置与登记", e))?;
+        changed = true;
+    }
+
     let reg = set_registered_points_with_events(
         &repo.common_dir,
         NAME,
         REGISTER_POINTS,
         SUBSCRIBED_EVENTS,
         true,
-    )?;
-    let changed = reg["changed"].as_bool().unwrap_or(false);
+    )
+    .map_err(|e| step_err(4, "写配置与登记", e))?;
+    changed |= reg["changed"].as_bool().unwrap_or(false);
 
-    let cfg = Config::load(repo)?;
-    let first_round = if let Some(_lock) = fsutil::try_lock_exclusive(&repo.lock_path())? {
-        Some(round::run_one(
-            repo,
-            &cfg,
-            center,
-            RoundOpts {
-                respect_push_interval: false,
-                force_full: true,
-            },
-        )?)
-    } else {
-        None
-    };
+    // 若登记的程序路径已失效或未能记下，重写为当前正在运行的程序。
+    let after_program = repo
+        .config("aigit.multi.program")
+        .map_err(|e| step_err(4, "写配置与登记", e))?;
+    let still_invalid = after_program
+        .as_deref()
+        .is_none_or(|p| !Path::new(p.trim()).is_file());
+    if program_stale || still_invalid {
+        let exe = std::env::current_exe().map_err(|e| step_err(4, "写配置与登记", e.into()))?;
+        let exe_str = exe.to_string_lossy();
+        if after_program.as_deref() != Some(exe_str.as_ref()) {
+            repo.checked(&[
+                "config",
+                "--local",
+                "--replace-all",
+                "aigit.multi.program",
+                exe_str.as_ref(),
+            ])
+            .map_err(|e| step_err(4, "写配置与登记", e))?;
+            changed = true;
+        }
+    }
 
-    let remote_machines = first_round
-        .as_ref()
-        .map(|r| r.remote_machines)
-        .unwrap_or_else(|| remote_refs.machines.len());
-    let received = first_round
-        .as_ref()
-        .map(|r| r.published_theirs.len())
-        .unwrap_or(0);
-    let pushed_main = pushed_main_initial || first_round.as_ref().is_some_and(|r| r.pushed_main);
-    let pushed_versions = first_round.as_ref().map(|r| r.pushed_versions).unwrap_or(0);
-    let final_rel = first_round
-        .as_ref()
-        .and_then(|r| r.trunk_relation)
-        .unwrap_or(trunk_rel);
+    let cfg = Config::load(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
+    Ok((cfg, changed, set_github_interval))
+}
 
-    let out = json!({
-        "ok": true,
-        "installed": true,
-        "changed": changed,
-        "dry_run": false,
-        "remote": opts.remote,
-        "url": remote_url,
-        "versions": !opts.main_only,
-        "github_push_interval": set_github_interval.then_some(GITHUB_PUSH_INTERVAL),
-        "notices": notices,
-        "trunk_relation": final_rel.as_str(),
-        "remote_machines": remote_machines,
-        "received": received,
-        "pushed_main": pushed_main,
-        "pushed_versions": pushed_versions,
-    });
-    let text = render_install_text(
-        opts,
-        remote_url,
-        notices,
-        set_github_interval,
-        final_rel,
-        remote_machines,
-        received,
-        pushed_main,
-        pushed_versions,
-    );
-    Ok((out, text))
+fn unset_local_key(repo: &Repo, key: &str) -> Result<()> {
+    let out = repo.run(&["config", "--local", "--unset-all", key])?;
+    match out.code {
+        0 | 5 => Ok(()),
+        _ => err(
+            "config",
+            format!("清除配置 {key} 失败：{}", out.stderr.trim()),
+        ),
+    }
 }
 
 fn check_git_version(repo: &Repo) -> Result<()> {
-    let text = repo.ok(&["--version"])?;
+    let text = repo
+        .ok(&["--version"])
+        .map_err(|e| step_err(1, "核对本机", e))?;
     let Some((maj, min)) = parse_git_version(&text) else {
         return err(
             "git",
@@ -254,11 +395,25 @@ pub fn parse_git_version(raw: &str) -> Option<(u32, u32)> {
 }
 
 fn resolve_remote_url(repo: &Repo, remote_name: &str) -> Result<String> {
-    let out = repo.run(&["remote", "get-url", remote_name])?;
-    if out.code == 0 {
-        let url = out.text();
-        if !url.is_empty() {
-            return Ok(url);
+    let out = repo
+        .run(&["remote", "get-url", remote_name])
+        .map_err(|e| step_err(2, "核对远端", e))?;
+    match out.code {
+        0 => {
+            let url = out.text();
+            if !url.is_empty() {
+                return Ok(url);
+            }
+        }
+        2 => {}
+        _ => {
+            return err(
+                "git",
+                format!(
+                    "步骤 2（核对远端）失败：读取远端 `{remote_name}` 失败：{}",
+                    out.stderr.trim()
+                ),
+            );
         }
     }
     if looks_like_url_or_path(remote_name) {
@@ -284,11 +439,11 @@ fn looks_like_url_or_path(s: &str) -> bool {
         || s.contains(':')
         || s.contains('@')
         || s.ends_with(".git")
-        || std::path::Path::new(s).exists()
+        || Path::new(s).exists()
 }
 
-fn build_notices(main_only: bool, remote_name: &str, url: &str, site: &str) -> Vec<String> {
-    if main_only {
+fn build_notices(versions: bool, remote_name: &str, url: &str, site: &str) -> Vec<String> {
+    if !versions {
         return Vec::new();
     }
     vec![
@@ -297,253 +452,4 @@ fn build_notices(main_only: bool, remote_name: &str, url: &str, site: &str) -> V
         ),
         format!("说明：现状单里会写入本机主机名与仓库路径（{site}）。"),
     ]
-}
-
-fn step3_check_history(
-    repo: &Repo,
-    remote_name: &str,
-    main_info: &MainInfo,
-    remote_refs: &RemoteRefs,
-) -> Result<(Relation, bool)> {
-    let main_ref = remote::remote_main_ref(&main_info.branch);
-    let shared_ref = remote::local_shared_main_ref(remote_name, &main_info.branch);
-
-    let Some(remote_main) = &remote_refs.main else {
-        let report = remote::push(
-            repo,
-            remote_name,
-            &[PushOp::FastForward {
-                commit: main_info.main.clone(),
-                remote_ref: main_ref.clone(),
-            }],
-        )
-        .map_err(|e| {
-            Error::new(
-                e.code(),
-                format!(
-                    "步骤 3（核对历史）失败：推送本机主干到远端失败：{}",
-                    e.message()
-                ),
-            )
-        })?;
-        if let Some(PushItemStatus::Rejected { kind, summary }) = report.status_of(&main_ref) {
-            let code = match kind {
-                RejectKind::RemoteRejected => "refs_refused",
-                _ => "remote",
-            };
-            return err(
-                code,
-                format!("步骤 3（核对历史）失败：推送本机主干被拒（{summary}）"),
-            );
-        }
-        repo.update_ref(&shared_ref, &main_info.main)?;
-        return Ok((Relation::Same, true));
-    };
-
-    remote::fetch(
-        repo,
-        remote_name,
-        &[FetchSpec {
-            remote_ref: main_ref,
-            local_ref: shared_ref,
-        }],
-    )
-    .map_err(|e| {
-        Error::new(
-            e.code(),
-            format!("步骤 3（核对历史）失败：拉取远端主干失败：{}", e.message()),
-        )
-    })?;
-
-    let mb = repo.run(&["merge-base", &main_info.main, remote_main])?;
-    if mb.code != 0 {
-        return err(
-            "unrelated",
-            format!(
-                "步骤 3（核对历史）失败：本机主干（{}）与远端 {}（{}）没有共同的提交，请先人工决定留哪一边",
-                short_id(&main_info.main),
-                main_info.branch,
-                short_id(remote_main)
-            ),
-        );
-    }
-    let rel = trunk::relation(repo, &main_info.main, Some(remote_main))?;
-    Ok((rel, false))
-}
-
-struct ProbeSeed {
-    lease: Option<String>,
-    prev_seq: Option<i64>,
-    changes: BTreeMap<String, manifest::ChangeEntry>,
-    kept: BTreeMap<String, manifest::KeptEntry>,
-}
-
-fn load_probe_seed(
-    repo: &Repo,
-    remote_name: &str,
-    self_machine: &str,
-    self_site: &str,
-    remote_refs: &RemoteRefs,
-    prev_local_seq: Option<i64>,
-    moved: bool,
-) -> Result<ProbeSeed> {
-    let Some(r_oid) = remote_refs.machines.get(self_machine) else {
-        return Ok(ProbeSeed {
-            lease: None,
-            prev_seq: prev_local_seq,
-            changes: BTreeMap::new(),
-            kept: BTreeMap::new(),
-        });
-    };
-    let own_ref = remote::machine_ref(self_machine);
-    let local_copy = remote::local_remote_machine_ref(remote_name, self_machine);
-    if repo.read_ref(&local_copy)?.as_deref() != Some(r_oid.as_str()) {
-        remote::fetch(
-            repo,
-            remote_name,
-            &[FetchSpec {
-                remote_ref: own_ref,
-                local_ref: local_copy,
-            }],
-        )
-        .map_err(|e| {
-            Error::new(
-                e.code(),
-                format!(
-                    "步骤 4（试写现状单）失败：拉取远端现状单失败：{}",
-                    e.message()
-                ),
-            )
-        })?;
-    }
-    match manifest::read_commit(repo, r_oid)? {
-        ParsedManifest::UnsupportedFormat { format, .. } => err(
-            "format",
-            format!(
-                "步骤 4（试写现状单）失败：远端已有更新格式（第 {format} 版）的现状单，请升级 aigit-multi"
-            ),
-        ),
-        ParsedManifest::Active(m) => {
-            if m.site != self_site && !moved {
-                return err(
-                    "duplicate_machine",
-                    format!(
-                        "步骤 4（试写现状单）失败：另一个地方（{}）在用同一个机器号；如果是拷出来的，删掉 .git/aigit/ 重新 aigit init；如果是本机仓库搬了位置，加 --moved 重跑",
-                        m.site
-                    ),
-                );
-            }
-            let seq = prev_local_seq.map_or(m.seq, |ls| ls.max(m.seq));
-            Ok(ProbeSeed {
-                lease: Some(r_oid.clone()),
-                prev_seq: Some(seq),
-                changes: m.changes,
-                kept: m.kept,
-            })
-        }
-        ParsedManifest::Forgotten(f) => {
-            let seq = prev_local_seq.map_or(f.seq, |ls| ls.max(f.seq));
-            Ok(ProbeSeed {
-                lease: Some(r_oid.clone()),
-                prev_seq: Some(seq),
-                changes: BTreeMap::new(),
-                kept: BTreeMap::new(),
-            })
-        }
-    }
-}
-
-fn step4_probe_manifest(
-    repo: &Repo,
-    remote_name: &str,
-    main_info: &MainInfo,
-    self_site: &str,
-    remote_refs: &RemoteRefs,
-    moved: bool,
-) -> Result<()> {
-    let own_ref = remote::machine_ref(&main_info.machine);
-    let local_copy = remote::local_remote_machine_ref(remote_name, &main_info.machine);
-    let prev_local_oid = repo.read_ref(&own_ref)?;
-    let prev_local_seq = prev_local_oid
-        .as_deref()
-        .and_then(|oid| manifest::read_commit(repo, oid).ok())
-        .map(|p| p.seq());
-
-    let seed = load_probe_seed(
-        repo,
-        remote_name,
-        &main_info.machine,
-        self_site,
-        remote_refs,
-        prev_local_seq,
-        moved,
-    )?;
-
-    let probe = Manifest {
-        format: MANIFEST_FORMAT,
-        machine: main_info.machine.clone(),
-        name: repo.machine_name(&main_info.machine),
-        site: self_site.to_string(),
-        written: now(),
-        seq: manifest::next_seq(main_info.last_event, seed.prev_seq),
-        main: main_info.main.clone(),
-        merge_rules: main_info.merge_rules.clone(),
-        changes: seed.changes,
-        kept: seed.kept,
-    };
-    let oid = manifest::write_active_commit(repo, &probe)?;
-    repo.update_ref(&own_ref, &oid)?;
-
-    let report = remote::push(
-        repo,
-        remote_name,
-        &[PushOp::ReplaceWithLease {
-            commit: oid.clone(),
-            remote_ref: own_ref.clone(),
-            expect_oid: seed.lease,
-        }],
-    )
-    .map_err(|e| {
-        restore_ref(repo, &own_ref, prev_local_oid.as_deref());
-        Error::new(
-            e.code(),
-            format!("步骤 4（试写现状单）失败：推送现状单失败：{}", e.message()),
-        )
-    })?;
-
-    if let Some(PushItemStatus::Rejected { kind, summary }) = report.status_of(&own_ref) {
-        restore_ref(repo, &own_ref, prev_local_oid.as_deref());
-        return match kind {
-            RejectKind::RemoteRejected => err(
-                "refs_refused",
-                format!(
-                    "步骤 4（试写现状单）失败：远端不收 refs/aigit/… 引用（{summary}）；换一个支持自定义引用的远端，或者加 --main-only 只共用主干"
-                ),
-            ),
-            RejectKind::StaleLease => err(
-                "duplicate_machine",
-                format!(
-                    "步骤 4（试写现状单）失败：远端现状单刚被别处改写（{summary}）；确认不是重复机器号后重试"
-                ),
-            ),
-            _ => err(
-                "remote",
-                format!("步骤 4（试写现状单）失败：推送现状单被拒（{summary}）"),
-            ),
-        };
-    }
-
-    let _ = repo.update_ref(&local_copy, &oid);
-    Ok(())
-}
-
-fn restore_ref(repo: &Repo, refname: &str, prev: Option<&str>) {
-    match prev {
-        Some(old) => {
-            let _ = repo.update_ref(refname, old);
-        }
-        None => {
-            let _ = repo.delete_ref(refname);
-        }
-    }
 }

@@ -1,7 +1,7 @@
 //! `aigit-multi`：多机同步插件命令行入口（命令分发）。
 
 use aigit_multi::{
-    REGISTER_POINTS, Repo, Result, daemon, events, forget,
+    REGISTER_POINTS, Repo, Result, daemon, err, events, forget,
     install::{self, InstallOpts},
     status, uninstall,
 };
@@ -113,6 +113,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 let outcome = daemon::run_once(&repo)?;
                 cli.global.say(outcome.to_json(), outcome.render_text());
             } else {
+                if cli.global.json {
+                    return err(
+                        "usage",
+                        "常驻模式的 aigit multi run 不支持 --json；单轮输出请加 --once",
+                    );
+                }
                 daemon::run_daemon(&repo)?;
             }
         }
@@ -127,6 +133,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
         }
         Cmd::OnEvent => {
             let mut sink = Vec::new();
+            // 排空标准输入防止调用方写管道 EPIPE；on-event 不解析输入内容，事件由常驻程序查中心读取。
             let _ = std::io::stdin().read_to_end(&mut sink);
             events::handle(&repo)?;
         }

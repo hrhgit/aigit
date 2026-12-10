@@ -1,332 +1,513 @@
-//! 跑着的同步程序：一把锁保证一个仓库只跑一个；`--once` 走一轮就退；
-//! 常驻模式经 kit 流式封装等本机事件、到 `pollInterval` 问远端、`idleExit` 到了自己退。
+//! 跑着的同步程序：
+//! - `daemon.lock` 保证一个仓库同时只有一个常驻程序；
+//! - `round.lock` 串行化每一轮、`forget`、`uninstall` 和 `install` 写操作（最多等 30 秒）；
+//! - `run --once` 拿 `round.lock` 自己做一轮，不因常驻在跑而跳过；
+//! - 只有一处算“下次什么时候醒”，最短不低于 `pollInterval`，任何情况不空转；
+//! - 配置写坏时保留旧配置、记一次日志和 `config` 警报，配置文件再变才重读；
+//! - `daemon.log` 超过 1 MiB 截掉前半。
 
 use crate::config::Config;
 use crate::round::{self, RoundOpts, RoundOutcome};
 use crate::state::State;
-use crate::{CenterConn, Repo, Result, SUBSCRIBED_EVENTS, now};
-use aigit_plugin_kit::fsutil;
+use crate::{CenterConn, Error, Repo, Result, acquire_round_lock, now};
+use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::ConfigWatch;
-use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-/// `aigit multi run --once` 的结果。
-#[derive(Debug)]
-pub enum OnceOutcome {
-    /// 另一个同步程序正拿着锁，跳过并退出 0。
-    Busy,
-    /// 成功跑完一轮。
-    Ran(RoundOutcome),
-}
+/// `daemon.log` 截断上限（1 MiB），超过后保留后半（512 KiB）。
+pub const DAEMON_LOG_MAX: u64 = 1 << 20;
+const DAEMON_LOG_KEEP: usize = 512 * 1024;
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+const MIN_WAKE_STEP: Duration = Duration::from_millis(100);
 
-impl OnceOutcome {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Self::Busy => json!({
-                "ok": true,
-                "skipped": true,
-                "reason": "running",
-                "message": "同步程序已经在运行，跳过这一轮",
-            }),
-            Self::Ran(r) => r.to_json(),
-        }
-    }
-
-    pub fn render_text(&self) -> String {
-        match self {
-            Self::Busy => "aigit-multi：同步程序已经在运行，跳过这一轮".to_string(),
-            Self::Ran(r) => {
-                if r.noop {
-                    format!("aigit-multi：没有变化（{} ms）", r.ms)
-                } else {
-                    format!(
-                        "aigit-multi：完成一轮（{} ms；推主干={}、推现状单={}、推版本={}、删引用={}、收={}、关={}、等主干={}）",
-                        r.ms,
-                        if r.pushed_main { "是" } else { "否" },
-                        if r.pushed_manifest { "是" } else { "否" },
-                        r.pushed_versions,
-                        r.deleted_refs,
-                        r.published_theirs.len(),
-                        r.closed_theirs.len(),
-                        r.waiting,
-                    )
-                }
-            }
-        }
-    }
-}
-
-/// 执行 `aigit multi run --once`：拿锁，走一轮，退出；拿不到锁返回 `Ok(OnceOutcome::Busy)`。
-pub fn run_once(repo: &Repo) -> Result<OnceOutcome> {
+/// 执行 `aigit multi run --once`：拿 `round.lock` 自己走一轮并退出，不因为常驻在跑就跳过。
+pub fn run_once(repo: &Repo) -> Result<RoundOutcome> {
     let cfg = Config::load(repo)?;
     let _ = cfg.require_remote()?;
-    let Some(_lock) = fsutil::try_lock_exclusive(&repo.lock_path())? else {
-        return Ok(OnceOutcome::Busy);
-    };
+    let _round_lock = acquire_round_lock(repo)?;
     let mut center = CenterConn::new(&repo.common_dir);
-    let outcome = round::run_one(
+    round::run_one(
         repo,
         &cfg,
         &mut center,
         RoundOpts {
             respect_push_interval: false,
             force_full: false,
+            allow_rejoin: false,
+            allow_moved: false,
         },
-    )?;
-    Ok(OnceOutcome::Ran(outcome))
+    )
 }
 
-/// 自己写入本机中心的事件签名（避免被当成本机新活动，防止空转或误重置 `idleExit`）。
-#[derive(Default)]
-struct SelfEmitted {
-    published: HashSet<(String, String)>,
-    closed: HashSet<String>,
+/// 决定常驻循环下一次唤醒时刻的输入快照（纯函数可单测）。
+#[derive(Debug, Clone)]
+pub(crate) struct DaemonSchedule {
+    pub poll_interval: Duration,
+    pub idle_exit: Duration,
+    pub last_round_at: Instant,
+    pub last_round_ok: bool,
+    pub consecutive_errors: u32,
+    pub push_deferred: bool,
+    pub last_local_activity: Instant,
 }
 
-impl SelfEmitted {
-    fn from_outcome(outcome: &RoundOutcome) -> Self {
-        let mut s = Self::default();
-        for (c, v) in &outcome.published_theirs {
-            s.published.insert((c.clone(), v.clone()));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextAction {
+    RunAt(Instant),
+    ExitAt(Instant),
+}
+
+/// 全常驻循环唯一一处算“下次什么时候醒”：最短不低于轮询间隔，任何情况不空转；
+/// 上一轮出错或有欠推时不退出，出错按指数退避最长 60 秒重试。
+pub(crate) fn compute_next_action(s: &DaemonSchedule) -> NextAction {
+    let min_wait = s.poll_interval.max(MIN_WAKE_STEP);
+    let run_due = if !s.last_round_ok {
+        let shift = s.consecutive_errors.saturating_sub(1).min(6);
+        let factor = 1u32 << shift;
+        let backoff = min_wait
+            .saturating_mul(factor)
+            .min(MAX_BACKOFF)
+            .max(min_wait);
+        s.last_round_at + backoff
+    } else {
+        s.last_round_at + min_wait
+    };
+
+    let can_idle_exit = !s.idle_exit.is_zero() && s.last_round_ok && !s.push_deferred;
+    if can_idle_exit {
+        let idle_due = s.last_local_activity + s.idle_exit;
+        if idle_due <= run_due {
+            return NextAction::ExitAt(idle_due);
         }
-        for c in &outcome.closed_theirs {
-            s.closed.insert(c.clone());
-        }
-        s
     }
-
-    /// 判断一条中心事件是不是别的本机操作引起的（不是我们自己 `theirs` 写出来的）。
-    fn is_external_local_event(&self, ev: &Value) -> bool {
-        let kind = ev["kind"].as_str().unwrap_or("");
-        let change = ev["change"].as_str().unwrap_or("");
-        match kind {
-            "opened" => !self.published.iter().any(|(c, _)| c == change),
-            "version" => {
-                let ver = ev["data"]["version"].as_str().unwrap_or("");
-                !self
-                    .published
-                    .contains(&(change.to_string(), ver.to_string()))
-            }
-            "closed" => !self.closed.contains(change),
-            _ => true,
-        }
-    }
+    NextAction::RunAt(run_due)
 }
 
-/// 执行常驻 `aigit multi run`：拿不到锁直接退出 0；拿到锁先走一轮，再循环等本机事件或轮询到期。
+struct DaemonCtx {
+    cfg_watch: ConfigWatch<std::result::Result<(Config, bool), Error>>,
+    cfg: Config,
+    config_error: Option<String>,
+    center: CenterConn,
+    cursor: i64,
+    stream_backoff: Duration,
+    next_center_check: Instant,
+    last_round_at: Instant,
+    last_round_ok: bool,
+    consecutive_errors: u32,
+    push_deferred: bool,
+    last_local_activity: Instant,
+}
+
+/// 执行常驻 `aigit multi run`：未安装不建锁直接退；`on-event` 拉起遇 `daemon.lock` 忙等 1 秒再看一次。
 pub fn run_daemon(repo: &Repo) -> Result<()> {
-    let Some(_lock) = fsutil::try_lock_exclusive(&repo.lock_path())? else {
+    let from_event = std::env::var_os("AIGIT_MULTI_FROM_EVENT").is_some();
+
+    // 先检查是否已安装，避免未安装仓库空建 multi/ 和 daemon.lock。
+    let (initial_cfg, installed) = Config::load_with_installed(repo)?;
+    if !installed || initial_cfg.remote.is_none() {
+        return Ok(());
+    }
+
+    let Some(mut daemon_lock) = acquire_daemon_lock(repo, from_event)? else {
         return Ok(());
     };
-    let mut cfg_watch: ConfigWatch<Config> = ConfigWatch::new(&repo.common_dir);
-    let mut cfg = cfg_watch.get_or_load(|| Config::load(repo))?.clone();
-    if cfg.remote.is_none() {
-        return Ok(());
-    }
 
+    let mut cfg_watch = ConfigWatch::new(&repo.common_dir);
+    let _ = cfg_watch
+        .get_or_load(|| Ok::<_, std::convert::Infallible>(Ok((initial_cfg.clone(), true))));
     let mut center = CenterConn::new(&repo.common_dir);
-    let mut cursor = center.main_info(true).map(|m| m.last_event).unwrap_or(0);
-    let mut last_local_activity = Instant::now();
-    let mut last_push_instant = initial_last_push_instant(repo);
+    let cursor = match center.main_info(true) {
+        Ok(m) => m.last_event,
+        // 启动时中心暂不可用由后续循环退避重试，此处取 0 作为初始游标。
+        Err(_) => 0,
+    };
 
-    // 启动后先走第一轮。
-    let first = run_daemon_round(repo, &cfg, &mut center);
-    let mut last_poll = Instant::now();
-    let mut push_deferred = first.push_deferred;
-    if first.did_push {
-        last_push_instant = Some(Instant::now());
-    }
-    let mut self_emitted = first.self_emitted;
-    // 把第一轮自己写出的事件越过，同时不漏掉第一轮期间本机并发产生的事件。
-    if advance_cursor_has_local(&mut center, &mut cursor, &self_emitted) {
-        last_local_activity = Instant::now();
-    }
-    self_emitted = SelfEmitted::default();
+    let now_inst = Instant::now();
+    let mut ctx = DaemonCtx {
+        cfg_watch,
+        cfg: initial_cfg,
+        config_error: None,
+        center,
+        cursor,
+        stream_backoff: Duration::ZERO,
+        next_center_check: now_inst,
+        last_round_at: now_inst,
+        last_round_ok: true,
+        consecutive_errors: 0,
+        push_deferred: false,
+        last_local_activity: now_inst,
+    };
+
+    run_daemon_round(repo, &mut ctx);
 
     loop {
-        if reload_config_stopped(repo, &mut cfg_watch, &mut cfg) {
-            return Ok(());
-        }
-        match wait_for_next_trigger(
-            repo,
-            &mut cfg_watch,
-            &mut cfg,
-            &mut center,
-            &mut cursor,
-            &self_emitted,
-            last_poll,
-            last_push_instant,
-            last_local_activity,
-            push_deferred,
-        ) {
-            WaitTrigger::Exit => return Ok(()),
-            WaitTrigger::Run { woke_by_local } => {
-                let res = run_daemon_round(repo, &cfg, &mut center);
-                last_poll = Instant::now();
-                push_deferred = res.push_deferred;
-                if res.did_push {
-                    last_push_instant = Some(Instant::now());
+        match wait_for_next(repo, &mut ctx) {
+            WaitEvent::ConfigStop => return Ok(()),
+            WaitEvent::Run { woke_by_local } => {
+                if woke_by_local {
+                    ctx.last_local_activity = Instant::now();
                 }
-                self_emitted = res.self_emitted;
-                let saw_local = advance_cursor_has_local(&mut center, &mut cursor, &self_emitted);
-                if saw_local || woke_by_local {
-                    last_local_activity = Instant::now();
+                run_daemon_round(repo, &mut ctx);
+            }
+            WaitEvent::IdleExit => {
+                // 放 daemon.lock 后复查一次中心事件，堵住退锁与 on-event 间的极短窗口（F-16）。
+                drop(daemon_lock);
+                if has_unseen_event(&mut ctx)
+                    && let Ok(Some(reacquired)) =
+                        fsutil::try_lock_exclusive_checked(&repo.daemon_lock_path())
+                {
+                    daemon_lock = reacquired;
+                    ctx.last_local_activity = Instant::now();
+                    run_daemon_round(repo, &mut ctx);
+                    continue;
                 }
-                self_emitted = SelfEmitted::default();
+                return Ok(());
             }
         }
     }
 }
 
-enum WaitTrigger {
-    Exit,
+fn acquire_daemon_lock(repo: &Repo, from_event: bool) -> Result<Option<FileLock>> {
+    let path = repo.daemon_lock_path();
+    if let Some(lock) = fsutil::try_lock_exclusive_checked(&path)? {
+        return Ok(Some(lock));
+    }
+    if from_event {
+        std::thread::sleep(Duration::from_secs(1));
+        return Ok(fsutil::try_lock_exclusive_checked(&path)?);
+    }
+    Ok(None)
+}
+
+enum WaitEvent {
+    ConfigStop,
+    IdleExit,
     Run { woke_by_local: bool },
 }
 
-fn reload_config_stopped(
-    repo: &Repo,
-    cfg_watch: &mut ConfigWatch<Config>,
-    cfg: &mut Config,
-) -> bool {
-    if let Ok((new_cfg, changed)) = cfg_watch.get_or_load_changed(|| Config::load(repo))
-        && changed
-    {
-        *cfg = new_cfg.clone();
-        return cfg.remote.is_none();
-    }
-    false
-}
-
-#[allow(clippy::too_many_arguments)]
-fn wait_for_next_trigger(
-    repo: &Repo,
-    cfg_watch: &mut ConfigWatch<Config>,
-    cfg: &mut Config,
-    center: &mut CenterConn,
-    cursor: &mut i64,
-    self_emitted: &SelfEmitted,
-    last_poll: Instant,
-    last_push_instant: Option<Instant>,
-    last_local_activity: Instant,
-    push_deferred: bool,
-) -> WaitTrigger {
-    let poll_step = Duration::from_secs(cfg.poll_interval).max(Duration::from_millis(100));
-    let poll_due = last_poll + poll_step;
-    let push_due = push_deferred
-        .then(|| last_push_instant.unwrap_or(last_poll) + Duration::from_secs(cfg.push_interval));
-    let idle_due =
-        (cfg.idle_exit > 0).then(|| last_local_activity + Duration::from_secs(cfg.idle_exit));
+fn wait_for_next(repo: &Repo, ctx: &mut DaemonCtx) -> WaitEvent {
+    let schedule = DaemonSchedule {
+        poll_interval: Duration::from_secs(ctx.cfg.poll_interval),
+        idle_exit: Duration::from_secs(ctx.cfg.idle_exit),
+        last_round_at: ctx.last_round_at,
+        last_round_ok: ctx.last_round_ok,
+        consecutive_errors: ctx.consecutive_errors,
+        push_deferred: ctx.push_deferred,
+        last_local_activity: ctx.last_local_activity,
+    };
+    let next = compute_next_action(&schedule);
 
     loop {
-        if let Ok((new_cfg, changed)) = cfg_watch.get_or_load_changed(|| Config::load(repo))
-            && changed
-        {
-            *cfg = new_cfg.clone();
-            if cfg.remote.is_none() {
-                return WaitTrigger::Exit;
+        match check_config_reload(repo, ctx) {
+            ConfigCheck::Stop => return WaitEvent::ConfigStop,
+            ConfigCheck::Reloaded => {
+                return WaitEvent::Run {
+                    woke_by_local: false,
+                };
             }
-            return WaitTrigger::Run {
-                woke_by_local: false,
-            };
+            ConfigCheck::Unchanged => {}
         }
-        if advance_cursor_has_local(center, cursor, self_emitted) {
-            return WaitTrigger::Run {
+
+        if poll_center_for_events(repo, ctx) {
+            return WaitEvent::Run {
                 woke_by_local: true,
             };
         }
+
         let now_inst = Instant::now();
-        if push_due.is_some_and(|d| now_inst >= d) || now_inst >= poll_due {
-            return WaitTrigger::Run {
-                woke_by_local: false,
-            };
-        }
-        if !push_deferred && idle_due.is_some_and(|d| now_inst >= d) {
-            return WaitTrigger::Exit;
-        }
-        let mut next_wake = poll_due;
-        if let Some(d) = push_due {
-            next_wake = next_wake.min(d);
-        }
-        if !push_deferred && let Some(d) = idle_due {
-            next_wake = next_wake.min(d);
-        }
-        let wait = next_wake
+        let due = match next {
+            NextAction::RunAt(d) => {
+                if now_inst >= d {
+                    return WaitEvent::Run {
+                        woke_by_local: false,
+                    };
+                }
+                d
+            }
+            NextAction::ExitAt(d) => {
+                if now_inst >= d {
+                    return WaitEvent::IdleExit;
+                }
+                d
+            }
+        };
+
+        let sleep_for = due
             .saturating_duration_since(now_inst)
-            .min(Duration::from_millis(100));
-        std::thread::sleep(wait.max(Duration::from_millis(10)));
+            .min(MIN_WAKE_STEP)
+            .max(Duration::from_millis(10));
+        std::thread::sleep(sleep_for);
     }
 }
 
-struct DaemonRoundInfo {
-    push_deferred: bool,
-    did_push: bool,
-    self_emitted: SelfEmitted,
+enum ConfigCheck {
+    Unchanged,
+    Reloaded,
+    Stop,
 }
 
-fn run_daemon_round(repo: &Repo, cfg: &Config, center: &mut CenterConn) -> DaemonRoundInfo {
-    match round::run_one(
-        repo,
-        cfg,
-        center,
-        RoundOpts {
-            respect_push_interval: true,
-            force_full: false,
-        },
-    ) {
-        Ok(outcome) => {
-            let did_push = outcome.pushed_main
-                || outcome.pushed_manifest
-                || outcome.pushed_versions > 0
-                || outcome.deleted_refs > 0;
-            DaemonRoundInfo {
-                push_deferred: outcome.push_deferred,
-                did_push,
-                self_emitted: SelfEmitted::from_outcome(&outcome),
+fn check_config_reload(repo: &Repo, ctx: &mut DaemonCtx) -> ConfigCheck {
+    let Ok((res, changed)) = ctx.cfg_watch.get_or_load_changed(|| {
+        Ok::<_, std::convert::Infallible>(Config::load_with_installed(repo))
+    });
+    if !changed {
+        return ConfigCheck::Unchanged;
+    }
+    match res.clone() {
+        Ok((new_cfg, installed)) => {
+            ctx.config_error = None;
+            ctx.cfg = new_cfg;
+            if !installed || ctx.cfg.remote.is_none() {
+                ConfigCheck::Stop
+            } else {
+                ConfigCheck::Reloaded
             }
         }
         Err(e) => {
-            eprintln!("aigit-multi [{}]: {} ({})", now(), e.message, e.code);
-            DaemonRoundInfo {
-                push_deferred: false,
-                did_push: false,
-                self_emitted: SelfEmitted::default(),
+            // 配置读不出来：留用上一份好配置，只记一次日志与 config 警报，直到配置文件再变。
+            log_daemon(repo, &format!("配置读取失败（留用旧配置）：{}", e.message));
+            ctx.config_error = Some(e.message.clone());
+            record_config_alarm(repo, &ctx.cfg, &e.message);
+            ConfigCheck::Unchanged
+        }
+    }
+}
+
+fn poll_center_for_events(repo: &Repo, ctx: &mut DaemonCtx) -> bool {
+    let now_inst = Instant::now();
+    if now_inst < ctx.next_center_check {
+        return false;
+    }
+    match ctx.center.main_info(true) {
+        Ok(info) => {
+            ctx.stream_backoff = Duration::ZERO;
+            if info.last_event > ctx.cursor {
+                ctx.cursor = info.last_event;
+                true
+            } else {
+                false
+            }
+        }
+        Err(e) => {
+            // 中心流断了退避着重开（200ms -> 400ms -> ... -> 30s），不每 100ms 狂刷。
+            let next_wait = if ctx.stream_backoff.is_zero() {
+                log_daemon(repo, &format!("中心连接中断，退避重试：{}", e.message));
+                Duration::from_millis(200)
+            } else {
+                (ctx.stream_backoff * 2).min(Duration::from_secs(30))
+            };
+            ctx.stream_backoff = next_wait;
+            ctx.next_center_check = now_inst + next_wait;
+            false
+        }
+    }
+}
+
+fn has_unseen_event(ctx: &mut DaemonCtx) -> bool {
+    ctx.center
+        .main_info(true)
+        .is_ok_and(|info| info.last_event > ctx.cursor)
+}
+
+fn run_daemon_round(repo: &Repo, ctx: &mut DaemonCtx) {
+    let _round_lock = match acquire_round_lock(repo) {
+        Ok(l) => l,
+        Err(e) => {
+            log_daemon(repo, &format!("{} ({})", e.message, e.code));
+            ctx.last_round_at = Instant::now();
+            ctx.last_round_ok = false;
+            ctx.consecutive_errors = ctx.consecutive_errors.saturating_add(1);
+            return;
+        }
+    };
+
+    let res = round::run_one(
+        repo,
+        &ctx.cfg,
+        &mut ctx.center,
+        RoundOpts {
+            respect_push_interval: true,
+            force_full: false,
+            allow_rejoin: false,
+            allow_moved: false,
+        },
+    );
+    ctx.last_round_at = Instant::now();
+
+    match res {
+        Ok(outcome) => {
+            ctx.cursor = ctx.cursor.max(outcome.start_event);
+            ctx.last_round_ok = true;
+            ctx.consecutive_errors = 0;
+            ctx.push_deferred = outcome.push_deferred;
+            // 若运行中配置仍处于损坏态，保持 state.json 中的 config 警报不被成功轮覆盖。
+            if let Some(msg) = &ctx.config_error {
+                record_config_alarm_unlocked(repo, &ctx.cfg, msg);
+            }
+        }
+        Err(e) => {
+            log_daemon(repo, &format!("{} ({})", e.message, e.code));
+            ctx.last_round_ok = false;
+            ctx.consecutive_errors = ctx.consecutive_errors.saturating_add(1);
+            // 出错时不清除内存中的 push_deferred，避免过 idleExit 提前退出（F-15）。
+            if let Ok(Some(st)) = State::read(&repo.state_path()) {
+                ctx.push_deferred |= st.push_deferred;
             }
         }
     }
 }
 
-/// 经持久流检查本机中心是否有新事件；返回是否存在非 `self_emitted` 导致的本机订阅事件。
-fn advance_cursor_has_local(
-    center: &mut CenterConn,
-    cursor: &mut i64,
-    self_emitted: &SelfEmitted,
-) -> bool {
-    let Ok(info) = center.main_info(true) else {
-        return false;
-    };
-    if info.last_event <= *cursor {
-        return false;
+fn record_config_alarm(repo: &Repo, cfg: &Config, msg: &str) {
+    if let Ok(_lock) =
+        fsutil::try_lock_exclusive_checked_within(&repo.round_lock_path(), Duration::from_secs(2))
+    {
+        record_config_alarm_unlocked(repo, cfg, msg);
     }
-    let req = json!({
-        "op": "events",
-        "since": *cursor,
-        "kinds": SUBSCRIBED_EVENTS,
-        "on_disk": true,
-    });
-    let Ok(resp) = center.ask(&req) else {
-        return false;
-    };
-    let next = resp["next"].as_i64().unwrap_or(info.last_event);
-    *cursor = (*cursor).max(next);
-    resp["events"]
-        .as_array()
-        .is_some_and(|list| list.iter().any(|e| self_emitted.is_external_local_event(e)))
 }
 
-fn initial_last_push_instant(repo: &Repo) -> Option<Instant> {
-    let st = State::read(&repo.state_path()).ok().flatten()?;
-    let last_push = st.last_push_at?;
-    let elapsed = now().saturating_sub(last_push).max(0) as u64;
-    Instant::now().checked_sub(Duration::from_secs(elapsed))
+fn record_config_alarm_unlocked(repo: &Repo, cfg: &Config, msg: &str) {
+    let remote = cfg.remote.as_deref().unwrap_or("");
+    let mut st = match State::read(&repo.state_path()) {
+        Ok(Some(s)) => s,
+        _ => State::default(),
+    };
+    st.record_error(remote, now(), 0, "config", msg.to_string());
+    // 尽力写入 config 警报，写盘失败不影响常驻主循环继续运行。
+    let _ = st.write(&repo.state_path());
+}
+
+fn log_daemon(repo: &Repo, msg: &str) {
+    trim_log_if_large(&repo.daemon_log_path());
+    eprintln!("aigit-multi [{}]: {msg}", now());
+}
+
+/// `daemon.log` 超过 1 MiB 时原地截掉前半（保持同 inode，让 `O_APPEND` 的 stderr 继续写入）。
+pub fn trim_log_if_large(path: &Path) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= DAEMON_LOG_MAX {
+        return;
+    }
+    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return;
+    };
+    let keep = (meta.len() as usize).min(DAEMON_LOG_KEEP);
+    let start = meta.len().saturating_sub(keep as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(keep);
+    if file.read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let trim_idx = buf
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(0, |pos| pos + 1);
+    let tail = &buf[trim_idx..];
+    if file.set_len(0).is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file.write_all(tail);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schedule_never_busy_spins_and_suppresses_idle_exit_on_error_or_deferred() {
+        let t0 = Instant::now();
+
+        // 1. 正常健康：按 pollInterval 唤醒，或到 idleExit 退出。
+        let normal = DaemonSchedule {
+            poll_interval: Duration::from_secs(5),
+            idle_exit: Duration::from_secs(10),
+            last_round_at: t0,
+            last_round_ok: true,
+            consecutive_errors: 0,
+            push_deferred: false,
+            last_local_activity: t0,
+        };
+        assert_eq!(
+            compute_next_action(&normal),
+            NextAction::RunAt(t0 + Duration::from_secs(5))
+        );
+
+        let idle_ready = DaemonSchedule {
+            last_round_at: t0 + Duration::from_secs(8),
+            ..normal.clone()
+        };
+        assert_eq!(
+            compute_next_action(&idle_ready),
+            NextAction::ExitAt(t0 + Duration::from_secs(10))
+        );
+
+        // 2. 有欠推时即使过了 idleExit 也不退出，且最短不低于 pollInterval（F-14 / F-15）。
+        let deferred = DaemonSchedule {
+            push_deferred: true,
+            last_round_at: t0 + Duration::from_secs(20),
+            ..normal.clone()
+        };
+        assert_eq!(
+            compute_next_action(&deferred),
+            NextAction::RunAt(t0 + Duration::from_secs(25))
+        );
+
+        // 3. 出错时不退出且按指数退避，上限 60 秒（F-15）。
+        let err1 = DaemonSchedule {
+            last_round_ok: false,
+            consecutive_errors: 1,
+            last_round_at: t0 + Duration::from_secs(20),
+            ..normal.clone()
+        };
+        assert_eq!(
+            compute_next_action(&err1),
+            NextAction::RunAt(t0 + Duration::from_secs(25))
+        );
+        let err10 = DaemonSchedule {
+            consecutive_errors: 10,
+            ..err1
+        };
+        assert_eq!(
+            compute_next_action(&err10),
+            NextAction::RunAt(t0 + Duration::from_secs(80))
+        );
+
+        // 4. pollInterval=0 也不空转，至少等 100ms。
+        let zero_poll = DaemonSchedule {
+            poll_interval: Duration::ZERO,
+            idle_exit: Duration::ZERO,
+            ..normal
+        };
+        assert_eq!(
+            compute_next_action(&zero_poll),
+            NextAction::RunAt(t0 + MIN_WAKE_STEP)
+        );
+    }
+
+    #[test]
+    fn trim_log_truncates_first_half_over_1_mib() {
+        let path =
+            std::env::temp_dir().join(format!("aigit-multi-log-trim-{}.log", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let line = "aigit-multi: test log entry line 0123456789abcdef\n";
+        let repeats = (DAEMON_LOG_MAX as usize / line.len()) + 100;
+        let mut content = String::with_capacity(repeats * line.len());
+        for i in 0..repeats {
+            content.push_str(&format!("{i:06} {line}"));
+        }
+        fs::write(&path, &content).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > DAEMON_LOG_MAX);
+
+        trim_log_if_large(&path);
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.len() as u64 <= DAEMON_LOG_KEEP as u64);
+        assert!(after.len() > DAEMON_LOG_KEEP / 2);
+        assert!(after.ends_with(&format!("{:06} {line}", repeats - 1)));
+        let _ = fs::remove_file(&path);
+    }
 }

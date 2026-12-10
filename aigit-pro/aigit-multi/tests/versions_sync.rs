@@ -1,5 +1,5 @@
 //! 在做的版本同步：冲突发现（1）、换新版删旧引用、基线未到（9）、关闭规则（11 前半）、
-//! 本机手动关掉远端改动、远端换空恢复（12）、主干 behind/diverged 照实报告。
+//! `landed` 保留期与 `keepDays=0`、本机手动关掉远端改动、远端换空恢复（12）。
 
 mod common;
 use common::Cluster;
@@ -11,6 +11,7 @@ fn two_machines_edit_same_file_and_both_detect_conflict() {
     let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
     a.install_origin();
     b.install_origin();
+    assert_ne!(a.machine_id(), b.machine_id());
 
     let wa = a.connect("wa");
     let wb = b.connect("wb");
@@ -22,36 +23,40 @@ fn two_machines_edit_same_file_and_both_detect_conflict() {
     let ca = pa["status"]["change"]["id"].as_str().unwrap().to_string();
     let cb = pb["status"]["change"]["id"].as_str().unwrap().to_string();
 
-    // 互相跑一轮：两边都看到对方的改动，且两边中心都记了 conflict_found（场景 1）。
     a.run_once_ok();
     b.run_once_ok();
     a.run_once_ok();
 
-    let a_ids: Vec<String> = a
-        .open_changes()
+    let a_open = a.open_changes();
+    let b_open = b.open_changes();
+    let a_cb = a_open
         .iter()
-        .map(|c| c["id"].as_str().unwrap().to_string())
-        .collect();
-    let b_ids: Vec<String> = b
-        .open_changes()
-        .iter()
-        .map(|c| c["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(
-        a_ids.contains(&ca) && a_ids.contains(&cb),
-        "a_ids={a_ids:?}"
-    );
-    assert!(
-        b_ids.contains(&ca) && b_ids.contains(&cb),
-        "b_ids={b_ids:?}"
-    );
+        .find(|c| c["id"] == cb)
+        .expect("alpha sees cb");
+    let b_ca = b_open.iter().find(|c| c["id"] == ca).expect("beta sees ca");
+    assert_eq!(a_cb["dir"]["machine"], b.machine_id());
+    assert_eq!(b_ca["dir"]["machine"], a.machine_id());
 
     let a_conf = a.events("conflict_found");
     let b_conf = b.events("conflict_found");
-    assert!(!a_conf.is_empty(), "alpha should record conflict_found");
-    assert!(!b_conf.is_empty(), "beta should record conflict_found");
+    assert!(
+        a_conf.iter().any(|e| {
+            e["data"]["paths"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x == "shared.txt"))
+        }),
+        "alpha conflict_found={a_conf:?}"
+    );
+    assert!(
+        b_conf.iter().any(|e| {
+            e["data"]["paths"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|x| x == "shared.txt"))
+        }),
+        "beta conflict_found={b_conf:?}"
+    );
 
-    // 换新版：只留最新一版，远端旧版本引用被删掉。
+    // 换新版：只留最新一版，远端旧版本引用被删掉，对端暂存引用也清干净。
     let v1 = pa["status"]["version"]["commit"]
         .as_str()
         .unwrap()
@@ -79,6 +84,11 @@ fn two_machines_edit_same_file_and_both_detect_conflict() {
         .find(|c| c["id"] == ca)
         .expect("beta sees alpha change");
     assert_eq!(b_ch["latest"]["commit"], v2);
+    assert!(
+        b.local_refs(&format!("refs/aigit/remote/origin/v/{ca}/"))
+            .is_empty(),
+        "staging refs should be cleaned after publish"
+    );
 }
 
 #[test]
@@ -88,7 +98,6 @@ fn waiting_for_base_when_remote_landed_and_continued() {
     a.install_origin();
     b.install_origin();
 
-    // 甲在本机落了地，在上面接着改并记版本（基线是甲的新主干）。
     let wa = a.connect("wa");
     a.write(&wa, "a_file.txt", "first landing\n");
     a.land(&wa);
@@ -102,22 +111,25 @@ fn waiting_for_base_when_remote_landed_and_continued() {
         .unwrap()
         .to_string();
 
-    // 甲把主干（ahead）和 c2 推上去；乙在第一轮不会合 behind 主干，所以收不了 c2。
     let ra = a.run_once_ok();
     assert_eq!(ra["pushed_main"], true);
     let rb = b.run_once_ok();
     assert_eq!(rb["waiting"], 1);
 
-    // 乙的 status：trunk.relation == "behind"，summary 写明主干落后，waiting 里有 c2，无警报（场景 9）。
+    // 暂存引用留在乙本地；status 现算 waiting，无警报，JSON 无 summary 字段。
+    let staging = b.local_refs(&format!("refs/aigit/remote/origin/v/{c2}/"));
+    assert!(staging.contains_key(&format!("refs/aigit/remote/origin/v/{c2}/{v2}")));
+
     let st = b.status_json();
+    assert!(st.get("summary").is_none(), "summary removed: {st}");
     assert_eq!(st["trunk"]["relation"], "behind");
-    assert!(
-        st["summary"]
-            .as_str()
-            .unwrap()
-            .contains("主干落后，这一版的同步程序还不会合")
-    );
     assert_eq!(st["alarms"], json!([]));
+    let text = aigit_multi::status::render(&st);
+    assert!(
+        text.contains("主干落后，这一版的同步程序还不会合"),
+        "{text}"
+    );
+
     let waiting = st["waiting"].as_array().unwrap();
     assert_eq!(waiting.len(), 1, "waiting={waiting:?}");
     assert_eq!(waiting[0]["change"], c2);
@@ -137,7 +149,6 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
     a.install_origin();
     b.install_origin();
 
-    // 1. 两个改动同步到乙：c_close（稍后关闭）、c_queued（稍后在乙排队落地）。
     let wa1 = a.connect("wa1");
     let wa2 = a.connect("wa2");
     a.write(&wa1, "f1.txt", "one\n");
@@ -157,20 +168,25 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
     b.run_once_ok();
     assert_eq!(b.open_changes().len(), 2);
 
-    // 2. 整张现状单不在远端时：乙一个都不关。
+    // 整张现状单不在远端时：乙一个都不关，status 标出 missing_on_remote。
     let a_mref = format!("refs/aigit/machines/{}", a.machine_id());
     cluster.delete_remote_ref(&a_mref);
     b.run_once_ok();
-    assert_eq!(
-        b.open_changes().len(),
-        2,
-        "absent manifest must not close any change"
-    );
+    assert_eq!(b.open_changes().len(), 2);
+    let st_missing = b.status_json();
+    let a_row = st_missing["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["machine"] == a.machine_id())
+        .expect("alpha row in beta status");
+    assert_eq!(a_row["missing_on_remote"], true, "{a_row}");
+    assert!(aigit_multi::status::render(&st_missing).contains("远端上不见了"));
 
     // 恢复甲的现状单。
     a.run_once_ok();
 
-    // 3. 在乙安装一个返回 pending 的 pre-land hook，给 c2 排一个落地条目。
+    // 在乙给 c2 排一个 pending 落地条目。
     let hook = b.data_dir().join("hooks").join("pre-land");
     aigit_plugin_kit::testing::write_exec(
         &hook,
@@ -179,12 +195,10 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
     let enq = b.request(&json!({"op": "enqueue", "change": c2, "version": v2}));
     assert_eq!(enq["ok"], true, "{enq}");
 
-    // 甲关掉 c1 和 c2。
     a.request(&json!({"op": "close", "change": c1, "reason": "closed"}));
     a.request(&json!({"op": "close", "change": c2, "reason": "closed"}));
     a.run_once_ok();
 
-    // 乙跑一轮：c1 跟着关；c2 因为乙正排着落地，先不关（场景 11 前半）。
     b.run_once_ok();
     let b_open: Vec<String> = b
         .open_changes()
@@ -194,7 +208,6 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
     assert!(!b_open.contains(&c1), "c1 should be closed on beta");
     assert!(b_open.contains(&c2), "queued c2 must stay open on beta");
 
-    // 取消乙的排队并移除 pending hook 后，下一轮 c2 跟着关掉。
     let entry_id = enq["entry"].as_i64().unwrap();
     b.request(&json!({"op": "cancel", "entry": entry_id}));
     std::fs::remove_file(&hook).unwrap();
@@ -206,8 +219,8 @@ fn close_rules_absent_manifest_landing_and_queued_guard() {
 }
 
 #[test]
-fn landed_version_moves_to_kept_after_shared_main() {
-    let cluster = Cluster::new("kept-shared", &["alpha"]);
+fn landed_version_stays_in_landed_and_keep_days_zero_drops_shared() {
+    let cluster = Cluster::new("landed-shared", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
 
@@ -220,33 +233,37 @@ fn landed_version_moves_to_kept_after_shared_main() {
         .unwrap()
         .to_string();
     a.land(&wa0);
-    a.run_once_ok(); // 推主干并写现状单
-    a.run_once_ok(); // 进了 shared_main，挪进 kept
+    let landing_sha = a.main_commit();
+    a.run_once_ok();
+
     let kept_ref = format!("refs/aigit/v/{c0}/{v0}");
     assert!(
         cluster.remote_refs().contains_key(&kept_ref),
-        "landed version should be retained in kept when keepDays=14"
+        "landed version should be retained in landed when keepDays=14"
     );
-    let m_json: serde_json::Value = serde_json::from_str(&a.inner.git(
-        a.repo(),
-        &[
-            "show",
-            &format!("refs/aigit/machines/{}:manifest.json", a.machine_id()),
-        ],
-    ))
-    .unwrap();
-    assert!(m_json["kept"][&c0].is_object(), "manifest kept={m_json}");
-
-    // keepDays = 0 表示“一直留”：再跑一轮仍保留在 kept 与远端。
-    a.config("aigit-multi.keepDays", "0");
-    let wa_nudge = a.connect("wa_nudge");
-    a.write(&wa_nudge, "nudge.txt", "nudge\n");
-    a.publish(&wa_nudge);
-    a.run_once_ok();
+    let m_json = cluster.remote_manifest_json(&a.machine_id());
     assert!(
-        cluster.remote_refs().contains_key(&kept_ref),
-        "keepDays=0 must keep landed version ref forever"
+        m_json.get("kept").is_none(),
+        "no legacy kept field: {m_json}"
     );
+    assert_eq!(m_json["landed"][&landing_sha]["change"], c0);
+    assert_eq!(m_json["landed"][&landing_sha]["commit"], v0);
+    assert!(
+        a.local_refs(&format!("refs/aigit/machines/{}", a.machine_id()))
+            .is_empty(),
+        "local refs/aigit/machines/<self> must not exist"
+    );
+
+    // keepDays = 0：进了共有主干就不留，下一轮自动删掉远端版本引用。
+    a.config("aigit-multi.keepDays", "0");
+    let r = a.run_once_ok();
+    assert_eq!(r["deleted_refs"], 1);
+    assert!(
+        !cluster.remote_refs().contains_key(&kept_ref),
+        "keepDays=0 must drop shared landed version ref"
+    );
+    let m2 = cluster.remote_manifest_json(&a.machine_id());
+    assert!(m2["landed"].as_object().unwrap().is_empty(), "m2={m2}");
 }
 
 #[test]
@@ -256,10 +273,11 @@ fn change_with_unshared_landing_is_not_closed_on_other_machine() {
     a.install_origin();
     b.install_origin();
 
-    // 先在相同主干上把 c3 同步到乙，再让乙推新提交到 shared_main，使甲分叉。
     let wa3 = a.connect("wa3");
     a.write(&wa3, "f3.txt", "alpha landing\n");
-    let c3 = a.publish(&wa3)["status"]["change"]["id"]
+    let p3 = a.publish(&wa3);
+    let c3 = p3["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v3 = p3["status"]["version"]["commit"]
         .as_str()
         .unwrap()
         .to_string();
@@ -273,22 +291,27 @@ fn change_with_unshared_landing_is_not_closed_on_other_machine() {
     b.run_once_ok();
 
     a.land(&wa3);
+    let landing_sha = a.main_commit();
     a.run_once_ok();
+
+    // 核验甲的远端现状单确实把 c3 记在 landed（而不是 changes），且乙不会关掉 c3。
+    let am = cluster.remote_manifest_json(&a.machine_id());
+    assert!(am["changes"].get(&c3).is_none(), "am={am}");
+    assert_eq!(am["landed"][&landing_sha]["change"], c3);
+    assert_eq!(am["landed"][&landing_sha]["commit"], v3);
+
     let st_a = a.status_json();
     assert_eq!(st_a["trunk"]["relation"], "diverged");
-    assert!(st_a["trunk"]["unshared_landings"].as_u64().unwrap() >= 1);
-    assert!(
-        st_a["summary"]
-            .as_str()
-            .unwrap()
-            .contains("主干分叉，这一版的同步程序还不会合")
-    );
+    assert_eq!(st_a["trunk"]["unshared_landings"], 1);
     assert_eq!(st_a["alarms"], json!([]));
+    assert!(aigit_multi::status::render(&st_a).contains("主干分叉，这一版的同步程序还不会合"));
 
-    b.run_once_ok();
+    let rb = b.run_once_ok();
+    assert_eq!(rb["noop"], false);
+    assert_eq!(rb["closed"], 0);
     assert!(
         b.open_changes().iter().any(|c| c["id"] == c3),
-        "change with landing in manifest must not be closed on beta"
+        "change with unseen landing in landed must not be closed on beta"
     );
 }
 
@@ -308,16 +331,13 @@ fn closed_here_stops_receiving_and_appears_in_status() {
     a.run_once_ok();
     b.run_once_ok();
 
-    // 乙手动关掉甲的改动。
     b.request(&json!({"op": "close", "change": c1, "reason": "closed"}));
     assert!(!b.open_changes().iter().any(|c| c["id"] == c1));
 
-    // 甲继续发新版。
     a.write(&wa, "file.txt", "v2\n");
     a.publish(&wa);
     a.run_once_ok();
 
-    // 乙不再收它的新版本，status.closed_here 里列出它。
     b.run_once_ok();
     assert!(!b.open_changes().iter().any(|c| c["id"] == c1));
     let st = b.status_json();
@@ -353,27 +373,31 @@ fn remote_replaced_with_empty_repo_recovers_all_refs_without_closing() {
     assert_eq!(a.open_changes().len(), 2);
     assert_eq!(b.open_changes().len(), 2);
 
-    // 远端换成一个全新的空裸仓库（场景 12）。
+    let expected_main = a.main_commit();
     cluster.replace_remote_with_empty();
     assert!(cluster.remote_refs().is_empty());
 
-    // 两台各跑一轮：各自把自己名下的主干、现状单、版本引用全推回去，且没有任何改动被关。
     a.run_once_ok();
     b.run_once_ok();
 
-    assert_eq!(
-        a.open_changes().len(),
-        2,
-        "alpha must not close beta's change"
-    );
-    assert_eq!(
-        b.open_changes().len(),
-        2,
-        "beta must not close alpha's change"
-    );
+    let a_ids: Vec<String> = a
+        .open_changes()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    let b_ids: Vec<String> = b
+        .open_changes()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(a_ids.contains(&ca) && a_ids.contains(&cb));
+    assert!(b_ids.contains(&ca) && b_ids.contains(&cb));
 
     let refs = cluster.remote_refs();
-    assert!(refs.contains_key("refs/heads/main"));
+    assert_eq!(
+        refs.get("refs/heads/main").map(String::as_str),
+        Some(expected_main.as_str())
+    );
     assert!(refs.contains_key(&format!("refs/aigit/machines/{}", a.machine_id())));
     assert!(refs.contains_key(&format!("refs/aigit/machines/{}", b.machine_id())));
     assert!(

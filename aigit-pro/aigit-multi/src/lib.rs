@@ -7,34 +7,47 @@ pub mod config;
 pub mod daemon;
 pub mod events;
 pub mod forget;
+pub mod identity;
 pub mod install;
 mod install_report;
+pub mod landed;
 pub mod manifest;
 pub mod own;
+pub mod peer_sync;
 pub mod refs;
 pub mod remote;
+mod remote_fault;
+pub mod remote_parse;
 pub mod round;
 pub mod round_push;
 pub mod state;
 pub mod status;
+mod status_render;
+pub mod sweep;
 pub mod theirs;
+pub mod theirs_receive;
 pub mod trunk;
 pub mod uninstall;
 
 pub use aigit_plugin_kit::aigit::Point;
 use aigit_plugin_kit::center::{self, CHANGES_BATCH_SIZE, Refused, Stream, StreamBreak};
+use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::git::{Git, normalize_repo_path};
 use aigit_plugin_kit::platform;
 pub use aigit_plugin_kit::{Error, Result, err, now, short_id};
 use serde_json::{Value, json};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// 本插件在 aigit 里的名字。
 pub const NAME: &str = "multi";
 
 /// 现状单格式号。
 pub const MANIFEST_FORMAT: u32 = 1;
+
+/// `round.lock` 的最长等待时间（秒）。
+pub const ROUND_LOCK_WAIT_SECS: u64 = 30;
 
 /// `install` / `uninstall` 登记的钩子点清单。
 pub const REGISTER_POINTS: &[Point] = &[Point::OnEvent, Point::Status];
@@ -48,6 +61,33 @@ pub const SUBSCRIBED_EVENTS: &[&str] = &[
     "reverted",
     "main_advanced",
 ];
+
+/// 一个改动归哪台机器：全包唯一一处归属判定，只看中心返回的 `dir.machine`
+/// （`dir` 为 `null`、缺少 `machine`、空串或等于本机机器号都归本机；别的号归那台机器）。
+/// 从不查看提交上的 `Aigit-Machine`。
+pub fn change_owner<'a>(ch: &'a Value, self_machine: &'a str) -> &'a str {
+    match ch["dir"]["machine"].as_str() {
+        None | Some("") => self_machine,
+        Some(m) => m,
+    }
+}
+
+/// 判断中心返回的改动是否归本机。
+pub fn is_own_change(ch: &Value, self_machine: &str) -> bool {
+    change_owner(ch, self_machine) == self_machine
+}
+
+/// 拿 `round.lock`（最多等 30 秒，拿不到显式报 `busy`）。
+pub fn acquire_round_lock(repo: &Repo) -> Result<FileLock> {
+    let wait = Duration::from_secs(ROUND_LOCK_WAIT_SECS);
+    match fsutil::try_lock_exclusive_checked_within(&repo.round_lock_path(), wait)? {
+        Some(lock) => Ok(lock),
+        None => err(
+            "busy",
+            format!("等待正在进行的多机操作释放锁超过 {ROUND_LOCK_WAIT_SECS} 秒，请稍后重试"),
+        ),
+    }
+}
 
 /// 仓库以及插件自己的目录 `<git 公共目录>/aigit/multi`。
 #[derive(Debug, Clone)]
@@ -72,8 +112,12 @@ impl Repo {
         Ok(Self { git, state_dir })
     }
 
-    pub fn lock_path(&self) -> PathBuf {
-        self.state_dir.join("lock")
+    pub fn daemon_lock_path(&self) -> PathBuf {
+        self.state_dir.join("daemon.lock")
+    }
+
+    pub fn round_lock_path(&self) -> PathBuf {
+        self.state_dir.join("round.lock")
     }
 
     pub fn state_path(&self) -> PathBuf {
@@ -99,17 +143,6 @@ impl Repo {
         format!("{host}:{}", norm.to_string_lossy())
     }
 
-    /// 本机给人看的名字：先读 `aigit.machineName`，再退回主机名，再退回机器号前 8 位。
-    pub fn machine_name(&self, machine_id: &str) -> String {
-        if let Ok(Some(raw)) = self.config("aigit.machineName") {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !trimmed.contains(['\n', '\r', '\0']) {
-                return trimmed.to_string();
-            }
-        }
-        platform::hostname().unwrap_or_else(|| short_id(machine_id).to_string())
-    }
-
     /// 列出以 `prefix` 开头的所有本地引用 `(完整引用名, 对象号)`。
     pub fn list_refs(&self, prefix: &str) -> Result<std::collections::BTreeMap<String, String>> {
         let out = self.run(&["for-each-ref", "--format=%(refname)\t%(objectname)", prefix])?;
@@ -131,11 +164,24 @@ impl Repo {
         Ok(map)
     }
 
-    /// 读一个本地引用指向的对象号（精确引用名，不解标签）。
+    /// 读一个本地引用指向的对象号：退出码 1 是不存在（`Ok(None)`），其它非 0 是错。
     pub fn read_ref(&self, refname: &str) -> Result<Option<String>> {
         let out = self.run(&["rev-parse", "--verify", "--quiet", refname])?;
-        let text = out.text();
-        Ok((out.code == 0 && !text.is_empty()).then_some(text))
+        match out.code {
+            0 => {
+                let text = out.text();
+                if text.is_empty() {
+                    err("git", format!("读引用 {refname} 返回空输出"))
+                } else {
+                    Ok(Some(text))
+                }
+            }
+            1 => Ok(None),
+            _ => err(
+                "git",
+                format!("读引用 {refname} 失败：{}", out.stderr.trim()),
+            ),
+        }
     }
 
     /// 写本地引用到指定对象号。
@@ -144,22 +190,19 @@ impl Repo {
         Ok(())
     }
 
-    /// 删除本地引用（不存在视为成功）。
+    /// 删除本地引用：`git update-ref -d` 对不存在引用返回 0；任何非 0（含锁冲突）都是错。
     pub fn delete_ref(&self, refname: &str) -> Result<()> {
         let out = self.run(&["update-ref", "-d", refname])?;
-        if out.code != 0 && !out.stderr.contains("cannot lock ref") {
-            // 引用本就不存在时 update-ref -d 通常返回 0；兜底忽略不存在报错。
-            if self.read_ref(refname)?.is_some() {
-                return err(
-                    "git",
-                    format!("删引用 {refname} 失败：{}", out.stderr.trim()),
-                );
-            }
+        if out.code != 0 {
+            return err(
+                "git",
+                format!("删引用 {refname} 失败：{}", out.stderr.trim()),
+            );
         }
         Ok(())
     }
 
-    /// 判断 `ancestor` 是否是 `descendant` 的祖先（相等也算 true）；对象缺失时返回 false。
+    /// 判断 `ancestor` 是否是 `descendant` 的祖先：退出码 0 是，1 否，其它（含 128）是错。
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
         if ancestor == descendant {
             return Ok(true);
@@ -167,7 +210,7 @@ impl Repo {
         let out = self.run(&["merge-base", "--is-ancestor", ancestor, descendant])?;
         match out.code {
             0 => Ok(true),
-            1 | 128 => Ok(false),
+            1 => Ok(false),
             _ => err(
                 "git",
                 format!("git merge-base --is-ancestor 失败：{}", out.stderr.trim()),
@@ -175,11 +218,19 @@ impl Repo {
         }
     }
 
-    /// 检查本地对象库里有没有这个提交对象。
+    /// 判断两个提交是否有共同祖先：退出码 0 有，1 无共同历史，其它是错。
+    pub fn merge_base_exists(&self, a: &str, b: &str) -> Result<bool> {
+        let out = self.run(&["merge-base", a, b])?;
+        match out.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => err("git", format!("git merge-base 失败：{}", out.stderr.trim())),
+        }
+    }
+
+    /// 检查本地对象库里有没有这个提交对象（经 `cat-file --batch-check`，不把仓库错误折成 false）。
     pub fn has_commit(&self, oid: &str) -> Result<bool> {
-        let spec = format!("{oid}^{{commit}}");
-        let out = self.run(&["cat-file", "-e", &spec])?;
-        Ok(out.code == 0)
+        Ok(self.missing_commits(&[oid.to_string()])?.is_empty())
     }
 
     /// 批量检查本地有没有这些提交对象，返回缺失的那一部分。
@@ -250,10 +301,9 @@ pub struct MainInfo {
     pub machine: String,
     pub merge_rules: String,
     pub last_event: i64,
-    pub wanted: i64,
 }
 
-/// 复用同一条 `aigit request --stream` 和本机中心来往；断流时按幂等性自动重开一次。
+/// 复用同一条 `aigit request --stream` 和本机中心来往；断流时按 kit 幂等规则自动重开一次。
 pub struct CenterConn {
     cwd: PathBuf,
     stream: Option<Stream>,
@@ -265,15 +315,6 @@ impl CenterConn {
             cwd: cwd.to_path_buf(),
             stream: None,
         }
-    }
-
-    /// 主动关闭底层流（如空等较久前释放资源）。
-    pub fn close(&mut self) {
-        self.stream = None;
-    }
-
-    fn can_retry_after(req: &Value) -> bool {
-        center::can_retry_after_send(req) || req["op"].as_str() == Some("publish")
     }
 
     /// 发一个请求，保留中心业务拒绝（`Refused`）。
@@ -302,7 +343,7 @@ impl CenterConn {
                 }
                 Err(StreamBreak::AfterSend(why)) => {
                     self.stream = None;
-                    if attempt == 0 && Self::can_retry_after(req) {
+                    if attempt == 0 && center::can_retry_after_send(req) {
                         continue;
                     }
                     return err("aigit", why);
@@ -348,14 +389,12 @@ impl CenterConn {
             .to_string();
         let merge_rules = ans["merge_rules"].as_str().unwrap_or("").to_string();
         let last_event = ans["last_event"].as_i64().unwrap_or(0);
-        let wanted = ans["wanted"].as_i64().unwrap_or(0);
         Ok(MainInfo {
             main,
             branch,
             machine,
             merge_rules,
             last_event,
-            wanted,
         })
     }
 

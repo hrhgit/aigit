@@ -1,15 +1,25 @@
-//! 一轮里的第 5 步（推）：把主干与本机改动合成一次推送、遵守 `pushInterval`、
-//! 逐条处理主干/现状单/版本引用的结果，并在现状单租约冲突时即时拉回核对。
+//! 一轮里的推送（全包唯一写本机现状单的函数）：严格按“先加 -> 再换单 -> 最后删”三步执行。
+//!
+//! 1. 加：主干（只往后接）和新的版本引用。任何版本引用没进去就不换单、照实报错；
+//!    主干因非快进被拒不算错，转为落后或分叉。
+//! 2. 换单：带条件地换本机现状单（不先写本地 `refs/aigit/machines/<本机>`）。没换成不删任何引用；
+//!    遇 `StaleLease` 拉回交给统一判定函数。
+//! 3. 删：上一份在远端、新一份不需要的本机版本引用。删不掉不算本轮失败，由每日清扫补齐。
 
 use crate::config::Config;
-use crate::manifest::{self, ParsedManifest};
-use crate::own::{self, OwnPlan};
-use crate::remote::{self, FetchSpec, PushItemStatus, PushOp, PushReport, RejectKind, RemoteError};
+use crate::identity;
+use crate::manifest;
+use crate::own::{OwnPlan, PendingManifest};
+use crate::refs;
+use crate::remote::{
+    self, FetchSpec, PushItemStatus, PushOp, RejectKind, RemoteError, map_push_rejection,
+};
 use crate::state::State;
+use crate::trunk::{self, Relation};
 use crate::{Error, MainInfo, Repo, Result, now};
 use std::time::Instant;
 
-/// 第 5 步推送的结果摘要。
+/// 推送步骤的结果摘要。
 #[derive(Debug, Default)]
 pub struct Step5Outcome {
     pub pushed_main: bool,
@@ -17,9 +27,11 @@ pub struct Step5Outcome {
     pub pushed_versions: usize,
     pub deleted_refs: usize,
     pub deferred: bool,
+    /// 若主干推送遇到非快进，拉回最新共有主干后重新算出的关系。
+    pub updated_relation: Option<Relation>,
 }
 
-/// 执行第 5 步推送。
+/// 执行三步推送（遵守 `pushInterval`，按上次“试推”时间算）。
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     repo: &Repo,
@@ -45,35 +57,44 @@ pub fn execute(
         });
     }
 
-    let (ops, had_main_push, new_manifest_oid) = build_push_batch(repo, trunk_push, own_plan)?;
-    let report = match remote::push(repo, remote_name, &ops) {
-        Ok(r) => r,
-        Err(e) => return fail_remote(repo, st, started_at, started, e),
-    };
-    st.last_push_at = Some(now());
+    // 只要真正准备发推送，就记下“上次试推时间”（哪怕被拒或失败，也防止常驻空转）。
+    st.last_push_attempt_at = Some(now());
     st.push_deferred = false;
 
     let mut out = Step5Outcome::default();
-    handle_main_result(
+
+    // 1. 加：主干 + 本机新版本引用。
+    step1_add(
         repo,
         remote_name,
         main_info,
-        had_main_push,
-        &report,
-        &mut out,
-    );
-    handle_manifest_result(
-        repo,
-        remote_name,
-        main_info,
-        new_manifest_oid.as_deref(),
-        &report,
+        trunk_push,
+        &own_plan.add_version_ops,
         st,
         started_at,
         started,
         &mut out,
     )?;
-    handle_version_results(repo, own_plan, &report, st, started_at, started, &mut out)?;
+
+    // 2. 换单：带条件替换本机现状单。
+    if let Some(pending) = &own_plan.pending_manifest {
+        step2_replace_manifest(
+            repo,
+            remote_name,
+            main_info,
+            pending,
+            st,
+            started_at,
+            started,
+            &mut out,
+        )?;
+    }
+
+    // 3. 删：仅在换单成功后删除旧版本引用；删不掉不算本轮失败（每日清扫会补）。
+    if !own_plan.delete_version_ops.is_empty() {
+        step3_delete_old(repo, remote_name, &own_plan.delete_version_ops, &mut out);
+    }
+
     Ok(out)
 }
 
@@ -81,218 +102,231 @@ fn should_defer(cfg: &Config, st: &State, respect: bool, started_at: i64) -> boo
     if !respect || cfg.push_interval == 0 {
         return false;
     }
-    st.last_push_at.is_some_and(|last| {
+    st.last_push_attempt_at.is_some_and(|last| {
         started_at.saturating_sub(last) < i64::try_from(cfg.push_interval).unwrap_or(i64::MAX)
     })
 }
 
-fn build_push_batch(
+#[allow(clippy::too_many_arguments)]
+fn step1_add(
     repo: &Repo,
+    remote_name: &str,
+    main_info: &MainInfo,
     trunk_push: Option<PushOp>,
-    own_plan: &OwnPlan,
-) -> Result<(Vec<PushOp>, bool, Option<String>)> {
-    let mut ops = Vec::new();
+    add_version_ops: &[PushOp],
+    st: &mut State,
+    started_at: i64,
+    started: Instant,
+    out: &mut Step5Outcome,
+) -> Result<()> {
+    let mut ops = Vec::with_capacity(usize::from(trunk_push.is_some()) + add_version_ops.len());
     let had_main = trunk_push.is_some();
     if let Some(op) = trunk_push {
         ops.push(op);
     }
-    ops.extend(own_plan.version_ops.iter().cloned());
-    let mut new_manifest_oid = None;
-    if let Some(pending) = &own_plan.pending_manifest {
-        let (oid, op) = own::commit_local_manifest(repo, pending)?;
-        new_manifest_oid = Some(oid);
-        ops.push(op);
+    ops.extend(add_version_ops.iter().cloned());
+    if ops.is_empty() {
+        return Ok(());
     }
-    Ok((ops, had_main, new_manifest_oid))
+
+    let report = match remote::push(repo, remote_name, &ops, true) {
+        Ok(r) => r,
+        Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
+    };
+
+    if had_main {
+        check_main_push(
+            repo,
+            remote_name,
+            main_info,
+            &report,
+            st,
+            started_at,
+            started,
+            out,
+        )?;
+    }
+
+    for op in add_version_ops {
+        let PushOp::FastForward { remote_ref, .. } = op else {
+            continue;
+        };
+        match report.status_of(remote_ref) {
+            Some(PushItemStatus::Ok) => out.pushed_versions += 1,
+            Some(PushItemStatus::Rejected { kind, summary }) => {
+                let err = map_push_rejection(remote_ref, *kind, summary, &report.stderr);
+                return fail_remote(repo, remote_name, st, started_at, started, err);
+            }
+            None => {
+                return record_and_err(
+                    repo,
+                    remote_name,
+                    st,
+                    started_at,
+                    started,
+                    "remote_error",
+                    format!("远端未返回版本引用 {remote_ref} 的推送结果"),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
-fn handle_main_result(
+#[allow(clippy::too_many_arguments)]
+fn check_main_push(
     repo: &Repo,
     remote_name: &str,
     main_info: &MainInfo,
-    had_main_push: bool,
-    report: &PushReport,
+    report: &remote::PushReport,
+    st: &mut State,
+    started_at: i64,
+    started: Instant,
     out: &mut Step5Outcome,
-) {
-    if !had_main_push {
-        return;
-    }
-    let main_ref = remote::remote_main_ref(&main_info.branch);
-    if let Some(status) = report.status_of(&main_ref)
-        && status.is_ok()
-    {
-        out.pushed_main = true;
-        let _ = repo.update_ref(
-            &remote::local_shared_main_ref(remote_name, &main_info.branch),
-            &main_info.main,
-        );
+) -> Result<()> {
+    let main_ref = refs::remote_main_ref(&main_info.branch);
+    let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
+    match report.status_of(&main_ref) {
+        Some(PushItemStatus::Ok) => {
+            out.pushed_main = true;
+            repo.update_ref(&shared_ref, &main_info.main)?;
+            out.updated_relation = Some(Relation::Same);
+            Ok(())
+        }
+        Some(PushItemStatus::Rejected {
+            kind: RejectKind::NonFastForward,
+            ..
+        }) => {
+            // 别人先推了主干：不是错，拉下最新共有主干并照实报成落后或分叉。
+            if let Err(e) = remote::fetch(
+                repo,
+                remote_name,
+                &[FetchSpec {
+                    remote_ref: main_ref,
+                    local_ref: shared_ref.clone(),
+                }],
+            ) {
+                return fail_remote(repo, remote_name, st, started_at, started, e);
+            }
+            let shared = repo.read_ref(&shared_ref)?;
+            out.updated_relation = Some(trunk::relation(repo, &main_info.main, shared.as_deref())?);
+            Ok(())
+        }
+        Some(PushItemStatus::Rejected { kind, summary }) => {
+            let err = map_push_rejection(&main_ref, *kind, summary, &report.stderr);
+            fail_remote(repo, remote_name, st, started_at, started, err)
+        }
+        None => record_and_err(
+            repo,
+            remote_name,
+            st,
+            started_at,
+            started,
+            "remote_error",
+            format!("远端未返回主干 {main_ref} 的推送结果"),
+        ),
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn handle_manifest_result(
+fn step2_replace_manifest(
     repo: &Repo,
     remote_name: &str,
     main_info: &MainInfo,
-    new_manifest_oid: Option<&str>,
-    report: &PushReport,
+    pending: &PendingManifest,
     st: &mut State,
     started_at: i64,
     started: Instant,
     out: &mut Step5Outcome,
 ) -> Result<()> {
-    let Some(oid) = new_manifest_oid else {
-        return Ok(());
+    let oid = manifest::write_active_commit(repo, &pending.manifest)?;
+    let own_ref = refs::machine_ref(&main_info.machine);
+    let op = PushOp::ReplaceWithLease {
+        commit: oid.clone(),
+        remote_ref: own_ref.clone(),
+        expect_oid: pending.lease.clone(),
     };
-    let own_ref = remote::machine_ref(&main_info.machine);
-    let Some(status) = report.status_of(&own_ref) else {
-        return Ok(());
+
+    let report = match remote::push(repo, remote_name, &[op], true) {
+        Ok(r) => r,
+        Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
     };
-    match status {
-        PushItemStatus::Ok => {
+
+    match report.status_of(&own_ref) {
+        Some(PushItemStatus::Ok) => {
             out.pushed_manifest = true;
-            let _ = repo.update_ref(
-                &remote::local_remote_machine_ref(remote_name, &main_info.machine),
-                oid,
-            );
+            repo.update_ref(
+                &refs::local_remote_machine_ref(remote_name, &main_info.machine),
+                &oid,
+            )?;
+            repo.update_ref(
+                &refs::local_seen_machine_ref(remote_name, &main_info.machine),
+                &oid,
+            )?;
             Ok(())
         }
-        PushItemStatus::Rejected {
+        Some(PushItemStatus::Rejected {
             kind: RejectKind::StaleLease,
             ..
-        } => handle_manifest_lease_conflict(
-            repo,
-            remote_name,
-            &main_info.machine,
-            st,
-            started_at,
-            started,
-        ),
-        PushItemStatus::Rejected {
-            kind: RejectKind::RemoteRejected,
-            summary,
-        } => record_and_err(
-            repo,
-            st,
-            started_at,
-            started,
-            "refs_refused",
-            format!(
-                "远端不收 refs/aigit/… 引用（{summary}）：换一个支持自定义引用的远端{}",
-                stderr_hint(&report.stderr)
-            ),
-        ),
-        PushItemStatus::Rejected { summary, .. } => record_and_err(
-            repo,
-            st,
-            started_at,
-            started,
-            "remote",
-            format!("推送现状单被拒：{summary}{}", stderr_hint(&report.stderr)),
-        ),
-    }
-}
-
-fn handle_version_results(
-    repo: &Repo,
-    own_plan: &OwnPlan,
-    report: &PushReport,
-    st: &mut State,
-    started_at: i64,
-    started: Instant,
-    out: &mut Step5Outcome,
-) -> Result<()> {
-    for item in &report.items {
-        if !item.remote_ref.starts_with("refs/aigit/v/") {
-            continue;
-        }
-        if item.status.is_ok() {
-            let is_delete = own_plan.version_ops.iter().any(
-                |o| matches!(o, PushOp::Delete { remote_ref } if remote_ref == &item.remote_ref),
-            );
-            if is_delete {
-                out.deleted_refs += 1;
-            } else {
-                out.pushed_versions += 1;
-            }
-        } else if let PushItemStatus::Rejected {
-            kind: RejectKind::RemoteRejected,
-            summary,
-        } = &item.status
-        {
-            return record_and_err(
+        }) => {
+            let self_site = repo.site();
+            let state = match identity::refresh_self_after_stale_lease(
                 repo,
+                remote_name,
+                &main_info.machine,
+                &self_site,
+            ) {
+                Ok(s) => s,
+                Err(e) => return fail_remote(repo, remote_name, st, started_at, started, e),
+            };
+            if let Some((kind, text, _)) = state.alarm(remote_name) {
+                return record_and_err(repo, remote_name, st, started_at, started, kind, text);
+            }
+            record_and_err(
+                repo,
+                remote_name,
                 st,
                 started_at,
                 started,
-                "refs_refused",
-                format!(
-                    "远端不收 {}（{summary}）：换一个支持自定义引用的远端{}",
-                    item.remote_ref,
-                    stderr_hint(&report.stderr)
-                ),
-            );
+                "changed",
+                "远端本机现状单刚才被改写，本轮未更新现状单，下一轮将重试".to_string(),
+            )
         }
+        Some(PushItemStatus::Rejected { kind, summary }) => {
+            let err = map_push_rejection(&own_ref, *kind, summary, &report.stderr);
+            fail_remote(repo, remote_name, st, started_at, started, err)
+        }
+        None => record_and_err(
+            repo,
+            remote_name,
+            st,
+            started_at,
+            started,
+            "remote_error",
+            format!("远端未返回现状单 {own_ref} 的推送结果"),
+        ),
     }
-    Ok(())
 }
 
-fn handle_manifest_lease_conflict(
-    repo: &Repo,
-    remote_name: &str,
-    self_machine: &str,
-    st: &mut State,
-    started_at: i64,
-    started: Instant,
-) -> Result<()> {
-    let remote_ref = remote::machine_ref(self_machine);
-    let local_copy = remote::local_remote_machine_ref(remote_name, self_machine);
-    let _ = remote::fetch(
-        repo,
-        remote_name,
-        &[FetchSpec {
-            remote_ref,
-            local_ref: local_copy.clone(),
-        }],
-    );
-    let self_site = repo.site();
-    if let Ok(Some((_, parsed))) = manifest::read_ref(repo, &local_copy) {
-        match parsed {
-            ParsedManifest::Forgotten(_) => {
-                return record_and_err(
-                    repo,
-                    st,
-                    started_at,
-                    started,
-                    "forgotten",
-                    format!(
-                        "本机已被注销，同步已停止：要接回来请重新运行 aigit multi install {remote_name}"
-                    ),
-                );
+fn step3_delete_old(repo: &Repo, remote_name: &str, delete_ops: &[PushOp], out: &mut Step5Outcome) {
+    // 第 3 步删除旧引用失败不算本轮失败：新现状单已就位，删不掉的引用会由每日清扫补删。
+    if let Ok(report) = remote::push(repo, remote_name, delete_ops, false) {
+        for op in delete_ops {
+            if let PushOp::Delete { remote_ref } = op
+                && report
+                    .status_of(remote_ref)
+                    .is_some_and(PushItemStatus::is_ok)
+            {
+                out.deleted_refs += 1;
             }
-            ParsedManifest::Active(m) if m.site != self_site => {
-                return record_and_err(
-                    repo,
-                    st,
-                    started_at,
-                    started,
-                    "duplicate_machine",
-                    format!(
-                        "另一个地方（{}）在用同一个机器号，同步已停止：如果是拷出来的，删掉 .git/aigit/ 重新 aigit init；如果是本机仓库搬了位置，运行 aigit multi install {remote_name} --moved",
-                        m.site
-                    ),
-                );
-            }
-            _ => {}
         }
     }
-    st.last_event = None;
-    Ok(())
 }
 
 /// 记录远端通信错误并按分类返回。
 pub fn fail_remote<T>(
     repo: &Repo,
+    remote_name: &str,
     st: &mut State,
     started_at: i64,
     started: Instant,
@@ -300,19 +334,24 @@ pub fn fail_remote<T>(
 ) -> Result<T> {
     let ms = started.elapsed().as_millis() as u64;
     match &err {
-        RemoteError::Offline(msg) => st.record_offline(started_at, ms, msg.clone()),
-        RemoteError::Auth(msg) => st.record_error(started_at, ms, "auth", msg.clone()),
-        RemoteError::RefRejected { detail, .. } => {
-            st.record_error(started_at, ms, err.code(), detail.clone())
+        RemoteError::Offline(msg) => st.record_offline(remote_name, started_at, ms, msg.clone()),
+        RemoteError::Auth(msg) => st.record_error(remote_name, started_at, ms, "auth", msg.clone()),
+        RemoteError::RefsRefused(msg) => {
+            st.record_error(remote_name, started_at, ms, "refs_refused", msg.clone())
         }
-        RemoteError::Other(msg) => st.record_error(started_at, ms, "remote", msg.clone()),
+        RemoteError::RemoteError(msg) | RemoteError::MissingRef(msg) => {
+            st.record_error(remote_name, started_at, ms, "remote_error", msg.clone())
+        }
     }
+    // 优先把原远端错误返给调用方，state.json 写盘失败不掩盖真实远端错。
     let _ = st.write(&repo.state_path());
     Err(err.into_error())
 }
 
-fn record_and_err<T>(
+/// 记录非远端通信类的阻断错误并写入 `state.json` 后返回。
+pub fn record_and_err<T>(
     repo: &Repo,
+    remote_name: &str,
     st: &mut State,
     started_at: i64,
     started: Instant,
@@ -320,22 +359,8 @@ fn record_and_err<T>(
     msg: String,
 ) -> Result<T> {
     let ms = started.elapsed().as_millis() as u64;
-    st.record_error(started_at, ms, code, msg.clone());
+    st.record_error(remote_name, started_at, ms, code, msg.clone());
+    // 优先保留本次要上报的错误码与原因，写 state.json 失败不覆盖原错误。
     let _ = st.write(&repo.state_path());
     Err(Error::new(code, msg))
-}
-
-fn stderr_hint(stderr: &str) -> String {
-    let lines: Vec<&str> = stderr
-        .lines()
-        .filter(|l| l.starts_with("remote:"))
-        .map(|l| l.trim_start_matches("remote:").trim())
-        .filter(|l| !l.is_empty())
-        .take(2)
-        .collect();
-    if lines.is_empty() {
-        String::new()
-    } else {
-        format!("（远端说：{}）", lines.join("；"))
-    }
 }

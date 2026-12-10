@@ -1,0 +1,172 @@
+//! 渲染给人看的 `aigit multi status` 文字输出。
+
+use crate::{format_age, format_duration, now, short_id};
+use serde_json::Value;
+
+/// 把 `status::collect` 返回的 JSON 渲染成人可读文本。
+pub fn render(report: &Value) -> String {
+    if report["installed"] != true {
+        return "aigit-multi：未接上远端（运行 aigit multi install <远端> 启用）".to_string();
+    }
+    let now_secs = now();
+    let mut lines = vec![render_headline(report, now_secs)];
+
+    let running = if report["running"] == true {
+        "运行中"
+    } else {
+        "未运行"
+    };
+    let round_desc = if let Some(lr) = report["last_round"].as_object() {
+        let ms = lr["ms"].as_u64().unwrap_or(0);
+        let at = lr["at"].as_i64().unwrap_or(0);
+        if lr["ok"] == true {
+            format!("上一轮：{}，耗时 {ms} ms", format_age(now_secs, at))
+        } else {
+            let err = lr["error"].as_str().unwrap_or("未知错误");
+            format!("上一轮失败（{}，{ms} ms）：{err}", format_age(now_secs, at))
+        }
+    } else {
+        "上一轮：还没跑过".to_string()
+    };
+    lines.push(format!("同步程序：{running}；{round_desc}"));
+
+    if let Some(since) = report["offline_since"].as_i64() {
+        lines.push(format!(
+            "离线：已离线 {}",
+            format_duration(now_secs - since)
+        ));
+    }
+
+    if let Some(trunk) = report["trunk"].as_object() {
+        let local = short_id(trunk["local"].as_str().unwrap_or(""));
+        let shared = trunk["shared"].as_str().map(short_id).unwrap_or("<无>");
+        let rel = trunk["relation"].as_str().unwrap_or("");
+        lines.push(format!("主干：本机 {local}，共有 {shared}（{rel}）"));
+    }
+
+    render_machines_section(report, now_secs, &mut lines);
+    render_lists_and_alarms(report, &mut lines);
+    lines.join("\n")
+}
+
+fn render_headline(report: &Value, now_secs: i64) -> String {
+    let remote = report["remote"].as_str().unwrap_or("");
+    let versions = report["versions"] == true;
+    let mut head = vec![format!("多机：{remote}")];
+    if versions {
+        let active = report["machines"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter(|m| m["forgotten"] != true && m["missing_on_remote"] != true)
+                    .count()
+            })
+            .unwrap_or(0);
+        head.push(format!("{active} 台机器"));
+    }
+    if let Some(since) = report["offline_since"].as_i64() {
+        head.push(format!("离线 {}", format_duration(now_secs - since)));
+    } else if let Some(lr) = report["last_round"].as_object() {
+        if lr["ok"] == true {
+            let at = lr["at"].as_i64().unwrap_or(0);
+            head.push(format!("{}同步过", format_age(now_secs, at)));
+        } else {
+            head.push("上一轮同步失败".to_string());
+        }
+    } else {
+        head.push("还没同步过".to_string());
+    }
+
+    let mut parts = vec![head.join("，")];
+    let unshared = report["trunk"]["unshared_landings"].as_u64().unwrap_or(0);
+    if unshared > 0 {
+        parts.push(format!("本机有 {unshared} 次落地还没进共有主干"));
+    }
+    match report["trunk"]["relation"].as_str() {
+        Some("behind") => parts.push("主干落后，这一版的同步程序还不会合".to_string()),
+        Some("diverged") => parts.push("主干分叉，这一版的同步程序还不会合".to_string()),
+        _ => {}
+    }
+    let waiting_n = report["waiting"].as_array().map_or(0, Vec::len);
+    if waiting_n > 0 {
+        parts.push(format!("{waiting_n} 个别的机器的改动在等主干"));
+    }
+    parts.join("；")
+}
+
+fn render_machines_section(report: &Value, now_secs: i64, lines: &mut Vec<String>) {
+    let Some(machines) = report["machines"].as_array() else {
+        return;
+    };
+    if machines.is_empty() {
+        return;
+    }
+    lines.push("机器：".to_string());
+    for m in machines {
+        let id = short_id(m["machine"].as_str().unwrap_or(""));
+        let name = m["name"].as_str().unwrap_or("");
+        let written = m["written"].as_i64().unwrap_or(0);
+        let changes = m["changes"].as_u64().unwrap_or(0);
+        let mut tags = Vec::new();
+        if m["self"] == true {
+            tags.push("本机");
+        }
+        if m["forgotten"] == true {
+            tags.push("已注销");
+        }
+        if m["missing_on_remote"] == true {
+            tags.push("远端上不见了");
+        }
+        if m["stale"] == true {
+            tags.push("很久没来");
+        }
+        let tag_s = if tags.is_empty() {
+            String::new()
+        } else {
+            format!(" [{}]", tags.join("，"))
+        };
+        lines.push(format!(
+            "  - {name}（{id}）{tag_s}：{}，{changes} 个改动",
+            format_age(now_secs, written)
+        ));
+    }
+}
+
+fn render_lists_and_alarms(report: &Value, lines: &mut Vec<String>) {
+    if let Some(waiting) = report["waiting"].as_array()
+        && !waiting.is_empty()
+    {
+        lines.push(format!("{} 个别的机器的改动在等主干：", waiting.len()));
+        for w in waiting {
+            lines.push(format!(
+                "  - 改动 {}（机器 {}，版本 {}，等基线 {}）",
+                short_id(w["change"].as_str().unwrap_or("")),
+                short_id(w["machine"].as_str().unwrap_or("")),
+                short_id(w["commit"].as_str().unwrap_or("")),
+                short_id(w["base"].as_str().unwrap_or("")),
+            ));
+        }
+    }
+    if let Some(closed_here) = report["closed_here"].as_array()
+        && !closed_here.is_empty()
+    {
+        lines.push("本机已手动关闭、不再收新版本的别的机器的改动：".to_string());
+        for c in closed_here {
+            lines.push(format!(
+                "  - 改动 {}（机器 {}）",
+                short_id(c["change"].as_str().unwrap_or("")),
+                short_id(c["machine"].as_str().unwrap_or("")),
+            ));
+        }
+    }
+    if let Some(alarms) = report["alarms"].as_array()
+        && !alarms.is_empty()
+    {
+        lines.push("警报：".to_string());
+        for a in alarms {
+            let kind = a["kind"].as_str().unwrap_or("");
+            let text = a["text"].as_str().unwrap_or("");
+            lines.push(format!("  - [{kind}] {text}"));
+        }
+    }
+}

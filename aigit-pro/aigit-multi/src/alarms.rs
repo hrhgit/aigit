@@ -1,35 +1,35 @@
-//! 警报现算：只报要人动手的六种（`auth`、`refs_refused`、`duplicate_machine`、`forgotten`、
-//! `format`、`merge_rules`），每种只给一种办法；断网、落后/分叉、等主干、机器很久没来都不报警。
+//! 警报现算：只报要人动手的项，每条警报字段统一为 `kind`、`text`、`since`（不含 `code`/`message`），
+//! `text` 里不写插件名 `aigit-multi`。
+//!
+//! `duplicate_machine`/`forgotten`/本机 `format` 全部经 `identity::classify_self_manifest`
+//! 从本机抄本现算，绝不从 `state.json` 读。
 
+use crate::identity;
 use crate::manifest::ParsedManifest;
 use crate::short_id;
 use crate::state::State;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 一条多机警报。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Alarm {
-    pub code: &'static str,
-    pub message: String,
+    pub kind: &'static str,
+    pub text: String,
     pub since: i64,
 }
 
 impl Alarm {
-    /// 同时带 `code`/`message`（`aigit multi status --json` 约定）和 `kind`/`text`
-    /// （供 `aigit status` 插件汇总直接显示，见 `docs/plugins/conventions.md`）。
     pub fn to_json(&self) -> Value {
         json!({
-            "code": self.code,
-            "message": self.message,
-            "kind": self.code,
-            "text": self.message,
+            "kind": self.kind,
+            "text": self.text,
             "since": self.since,
         })
     }
 }
 
-/// 按本机现状单抄本、本机中心信息和上一轮记录现算全部警报（严格只读、不碰远端）。
+/// 按本机抄本、本机中心信息和同远端的上一轮记录现算全部警报（严格只读、不碰远端）。
 #[allow(clippy::too_many_arguments)]
 pub fn compute(
     remote: &str,
@@ -37,183 +37,151 @@ pub fn compute(
     self_machine: &str,
     self_site: &str,
     local_merge_rules: &str,
-    self_local_manifest: Option<&ParsedManifest>,
-    remote_manifests: &BTreeMap<String, ParsedManifest>,
+    accepted_manifests: &BTreeMap<String, ParsedManifest>,
+    corrupt_accepted: &[(String, String)],
+    seen_machines: &BTreeSet<String>,
     state: Option<&State>,
     now_secs: i64,
 ) -> Vec<Alarm> {
     let mut alarms = Vec::new();
-    push_state_remote_alarms(remote, versions, state, now_secs, &mut alarms);
+    push_state_alarms(remote, versions, state, now_secs, &mut alarms);
     if !versions {
         return alarms;
     }
-    push_self_manifest_alarms(
-        remote,
+
+    // 1. 本机名下那份现状单：走全包唯一的判定函数，不从 state.json 读。
+    let self_state = identity::classify_self_manifest(
+        accepted_manifests.get(self_machine),
         self_machine,
         self_site,
-        self_local_manifest,
-        remote_manifests,
-        state,
-        now_secs,
-        &mut alarms,
     );
+    if let Some((kind, text, since)) = self_state.alarm(remote) {
+        alarms.push(Alarm { kind, text, since });
+    }
+
+    // 2. 对端仍在远端上（seen 中存在）的现状单：报 format 与 merge_rules。
     push_other_manifest_alarms(
         self_machine,
         local_merge_rules,
-        remote_manifests,
+        accepted_manifests,
+        seen_machines,
         &mut alarms,
     );
+
+    // 3. 本机已收下抄本里损坏的单子：照实报出来，不静默隐藏。
+    for (mid, err_msg) in corrupt_accepted {
+        alarms.push(Alarm {
+            kind: "peer_error",
+            text: format!("机器 {} 的本地现状单抄本损坏：{err_msg}", short_id(mid)),
+            since: now_secs,
+        });
+    }
+
     alarms
 }
 
-fn push_state_remote_alarms(
+fn push_state_alarms(
     remote: &str,
     versions: bool,
     state: Option<&State>,
     now_secs: i64,
     alarms: &mut Vec<Alarm>,
 ) {
-    let Some(st) = state else {
+    let Some(last) = state.and_then(|s| s.last_round.as_ref()) else {
         return;
     };
-    let Some(code) = st.error_code.as_deref() else {
+    // 切换远端后，旧远端的错误绝不归到新远端（F-32）。
+    if last.remote != remote {
         return;
-    };
-    let since = st
-        .error_since
-        .or_else(|| st.last_round.as_ref().map(|r| r.at))
-        .unwrap_or(now_secs);
-    let detail = st.error_message.as_deref().unwrap_or("");
-    match code {
-        "auth" => {
-            let msg = if detail.is_empty() {
-                format!("远端 {remote} 拒绝访问（没权限或认证失败）：修好远端权限后重试")
-            } else {
-                format!("远端 {remote} 拒绝访问（修好权限后重试）：{detail}")
-            };
-            alarms.push(Alarm {
-                code: "auth",
-                message: msg,
-                since,
-            });
-        }
-        "refs_refused" if versions => {
-            let msg = if detail.is_empty() {
-                format!("远端 {remote} 不收 refs/aigit/… 引用：换一个支持自定义引用的远端")
-            } else {
-                detail.to_string()
-            };
-            alarms.push(Alarm {
-                code: "refs_refused",
-                message: msg,
-                since,
-            });
-        }
-        _ => {}
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_self_manifest_alarms(
-    remote: &str,
-    self_machine: &str,
-    self_site: &str,
-    self_local_manifest: Option<&ParsedManifest>,
-    remote_manifests: &BTreeMap<String, ParsedManifest>,
-    state: Option<&State>,
-    now_secs: i64,
-    alarms: &mut Vec<Alarm>,
-) {
-    let mut has_dup = false;
-    let mut has_forgotten = false;
-    if let Some(remote_self) = remote_manifests.get(self_machine) {
-        let local_seq = self_local_manifest.map(ParsedManifest::seq).unwrap_or(-1);
-        let superseded =
-            local_seq > remote_self.seq() && self_local_manifest.is_some_and(|m| !m.is_forgotten());
-        if !superseded {
-            match remote_self {
-                ParsedManifest::Forgotten(f) => {
-                    has_forgotten = true;
-                    alarms.push(Alarm {
-                        code: "forgotten",
-                        message: format!(
-                            "本机已被注销，同步已停止：要接回来请重新运行 aigit multi install {remote}"
-                        ),
-                        since: state_since_for(state, "forgotten").unwrap_or(f.written),
-                    });
-                }
-                ParsedManifest::Active(m) if m.site != self_site => {
-                    has_dup = true;
-                    alarms.push(Alarm {
-                        code: "duplicate_machine",
-                        message: format!(
-                            "另一个地方（{}）在用同一个机器号：如果是拷出来的，删掉 .git/aigit/ 重新 aigit init；如果是本机仓库搬了位置，运行 aigit multi install {remote} --moved",
-                            m.site
-                        ),
-                        since: state_since_for(state, "duplicate_machine").unwrap_or(m.written),
-                    });
-                }
-                ParsedManifest::UnsupportedFormat {
-                    format, written, ..
-                } => {
-                    alarms.push(Alarm {
-                        code: "format",
-                        message: format!(
-                            "远端本机现状单格式（第 {format} 版）比本机认得的新：请升级本机的 aigit-multi"
-                        ),
-                        since: *written,
-                    });
-                }
-                ParsedManifest::Active(_) => {}
+    if let Some(code) = last.error_code.as_deref() {
+        let since = last.error_since.unwrap_or(last.at);
+        let detail = last.error.as_deref().unwrap_or("");
+        match code {
+            "auth" => {
+                let text = if detail.is_empty() {
+                    format!("远端 {remote} 拒绝访问（没权限或认证失败）：修好远端权限后重试")
+                } else {
+                    format!("远端 {remote} 拒绝访问（修好权限后重试）：{detail}")
+                };
+                alarms.push(Alarm {
+                    kind: "auth",
+                    text,
+                    since,
+                });
             }
+            "refs_refused" if versions => {
+                let text = if detail.is_empty() {
+                    format!("远端 {remote} 不收 refs/aigit/… 引用：换一个支持自定义引用的远端")
+                } else {
+                    detail.to_string()
+                };
+                alarms.push(Alarm {
+                    kind: "refs_refused",
+                    text,
+                    since,
+                });
+            }
+            "remote_error" => {
+                let text = if detail.is_empty() {
+                    format!("访问远端 {remote} 出错")
+                } else {
+                    format!("访问远端 {remote} 出错：{detail}")
+                };
+                alarms.push(Alarm {
+                    kind: "remote_error",
+                    text,
+                    since,
+                });
+            }
+            "config" => {
+                let text = if detail.is_empty() {
+                    "多机配置无法读取，同步程序正留用上一份配置".to_string()
+                } else {
+                    format!("多机配置无法读取（正留用上一份配置）：{detail}")
+                };
+                alarms.push(Alarm {
+                    kind: "config",
+                    text,
+                    since,
+                });
+            }
+            // duplicate_machine / forgotten / format 由抄本现算；offline / changed 不报警。
+            _ => {}
         }
     }
 
-    if let Some(st) = state {
-        let since = st
-            .error_since
-            .or_else(|| st.last_round.as_ref().map(|r| r.at))
-            .unwrap_or(now_secs);
-        if !has_dup && st.error_code.as_deref() == Some("duplicate_machine") {
-            alarms.push(Alarm {
-                code: "duplicate_machine",
-                message: st.error_message.clone().unwrap_or_else(|| {
-                    format!(
-                        "另一个地方在用同一个机器号：拷出来的删掉 .git/aigit/ 重新 aigit init；搬了位置运行 aigit multi install {remote} --moved"
-                    )
-                }),
-                since,
-            });
-        }
-        if !has_forgotten && st.error_code.as_deref() == Some("forgotten") {
-            alarms.push(Alarm {
-                code: "forgotten",
-                message: st.error_message.clone().unwrap_or_else(|| {
-                    format!("本机已被注销：要接回来请重新运行 aigit multi install {remote}")
-                }),
-                since,
-            });
-        }
+    for pe in &last.peer_errors {
+        alarms.push(Alarm {
+            kind: "peer_error",
+            text: pe.text.clone(),
+            since: if pe.since > 0 { pe.since } else { now_secs },
+        });
     }
 }
 
 fn push_other_manifest_alarms(
     self_machine: &str,
     local_merge_rules: &str,
-    remote_manifests: &BTreeMap<String, ParsedManifest>,
+    accepted_manifests: &BTreeMap<String, ParsedManifest>,
+    seen_machines: &BTreeSet<String>,
     alarms: &mut Vec<Alarm>,
 ) {
-    for (machine_id, parsed) in remote_manifests {
+    for (machine_id, parsed) in accepted_manifests {
         if machine_id == self_machine {
+            continue;
+        }
+        // 远端上已经不见的机器不出幽灵警报（状态里标 missing_on_remote）。
+        if !seen_machines.contains(machine_id) {
             continue;
         }
         match parsed {
             ParsedManifest::UnsupportedFormat {
                 format, written, ..
             } => alarms.push(Alarm {
-                code: "format",
-                message: format!(
-                    "机器 {} 的现状单格式（第 {format} 版）比本机认得的新：请升级本机的 aigit-multi",
+                kind: "format",
+                text: format!(
+                    "机器 {} 的现状单格式（第 {format} 版）比本机认得的新：请升级同步程序",
                     short_id(machine_id)
                 ),
                 since: *written,
@@ -224,8 +192,8 @@ fn push_other_manifest_alarms(
                     && m.merge_rules != local_merge_rules =>
             {
                 alarms.push(Alarm {
-                    code: "merge_rules",
-                    message: format!(
+                    kind: "merge_rules",
+                    text: format!(
                         "机器 {}（{}）的合并规则指纹（{}）与本机（{}）不一致：把合并驱动和有关配置装成一样",
                         m.name,
                         short_id(machine_id),
@@ -237,15 +205,5 @@ fn push_other_manifest_alarms(
             }
             _ => {}
         }
-    }
-}
-
-fn state_since_for(state: Option<&State>, code: &str) -> Option<i64> {
-    let st = state?;
-    if st.error_code.as_deref() == Some(code) {
-        st.error_since
-            .or_else(|| st.last_round.as_ref().map(|r| r.at))
-    } else {
-        None
     }
 }

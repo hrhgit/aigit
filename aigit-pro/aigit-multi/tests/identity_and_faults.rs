@@ -3,7 +3,7 @@
 
 mod common;
 use aigit_multi::manifest::{self, Manifest, ParsedManifest};
-use common::{Cluster, collect_git_trace};
+use common::{Cluster, collect_git_trace, write_manifest_commit};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
@@ -19,10 +19,8 @@ fn duplicate_machine_stops_without_touching_remote_and_moved_recovers() {
     a.write(&wa, "a.txt", "hello\n");
     a.publish(&wa);
     a.run_once_ok();
-
     let remote_before = cluster.remote_refs();
 
-    // 把甲的 .git/aigit/ 拷到另一处（乙），制造相同机器号（场景 13）。
     copy_dir_all(&a.data_dir(), &b.data_dir());
     let _ = fs::remove_dir_all(b.data_dir().join("multi"));
     b.config("aigit-multi.remote", "origin");
@@ -32,32 +30,60 @@ fn duplicate_machine_stops_without_touching_remote_and_moved_recovers() {
         &["plugin", "add", "multi", "--on-event", "--status"],
     );
 
-    // 乙跑一轮：停下，报 duplicate_machine，远端上的现状单没被动。
+    // 乙跑一轮：停下报 duplicate_machine，远端不动。
     let r = b.run_once();
     assert_ne!(r.code, 0);
     assert_eq!(r.json["error"], "duplicate_machine");
-    assert_eq!(
-        cluster.remote_refs(),
-        remote_before,
-        "remote manifest must be untouched"
-    );
+    assert_eq!(cluster.remote_refs(), remote_before);
 
     let st = b.status_json();
     let alarms = st["alarms"].as_array().unwrap();
+    let dup = alarms
+        .iter()
+        .find(|x| x["kind"] == "duplicate_machine")
+        .expect("duplicate_machine alarm");
+    assert!(dup.get("code").is_none() && dup.get("message").is_none());
+    let dup_text = dup["text"]
+        .as_str()
+        .unwrap()
+        .replace(&a.repo().display().to_string(), "<repo>");
     assert!(
-        alarms.iter().any(|a| a["code"] == "duplicate_machine"),
-        "expected duplicate_machine alarm: {alarms:?}"
+        !dup_text.contains("aigit-multi"),
+        "unexpected text: {dup_text}"
     );
 
-    // install --moved 之后接着写，警报清除。
+    // 不带 --moved 重跑 install 仍被挡住。
+    let blocked = b.multi(&["install", "origin", "--json"]);
+    assert_ne!(blocked.code, 0);
+    assert_eq!(blocked.json["error"], "duplicate_machine");
+
+    // install --moved 接管后，远端现状单更新为乙的 site 且推出乙的新版本。
     let moved = b.multi(&["install", "origin", "--moved", "--json"]);
     assert_eq!(moved.code, 0, "{} {}", moved.out, moved.err);
     b.config("aigit-multi.pushInterval", "0");
     let wb = b.connect("wb");
     b.write(&wb, "b.txt", "after move\n");
-    b.publish(&wb);
+    let pb = b.publish(&wb);
+    let cb = pb["status"]["change"]["id"].as_str().unwrap().to_string();
+    let vb = pb["status"]["version"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
     b.run_once_ok();
     assert_eq!(b.status_json()["alarms"], json!([]));
+    assert!(
+        cluster
+            .remote_refs()
+            .contains_key(&format!("refs/aigit/v/{cb}/{vb}"))
+    );
+    let m_after = cluster.remote_manifest_json(&b.machine_id());
+    assert!(
+        m_after["site"]
+            .as_str()
+            .unwrap()
+            .contains(&b.repo().file_name().unwrap().to_string_lossy().to_string())
+            || m_after["changes"].get(&cb).is_some()
+    );
 }
 
 #[test]
@@ -84,28 +110,32 @@ fn forget_closes_changes_blocks_forgotten_machine_and_reinstall_rejoins() {
     assert!(a.open_changes().iter().any(|c| c["id"] == cb));
     assert!(g.open_changes().iter().any(|c| c["id"] == cb));
 
-    // 同名歧义报错列出候选（两台机器名字相同时 forget 报错并把两台都列出来）。
+    // 同名歧义列出两台对端机器（不含本机）；把本机也改成同名不引起假歧义。
     g.config("aigit.machineName", "beta");
     g.run_once_ok();
     let amb = a.multi(&["forget", "beta", "--json"]);
-    assert_ne!(amb.code, 0, "ambiguous forget must fail");
+    assert_ne!(amb.code, 0);
     assert_eq!(amb.json["error"], "ambiguous");
     let amb_msg = amb.json["message"].as_str().unwrap();
-    assert!(
-        amb_msg.contains(&b.machine_id()) && amb_msg.contains(&g.machine_id()),
-        "ambiguous message should list both machines: {amb_msg}"
-    );
-    // 改回 gamma 名字后再按名字注销 beta（场景 14）。
+    assert!(amb_msg.contains(&b.machine_id()) && amb_msg.contains(&g.machine_id()));
+
     g.config("aigit.machineName", "gamma");
     g.run_once_ok();
+    a.config("aigit.machineName", "beta");
+    a.run_once_ok();
 
+    // 注销 beta（本机与 beta 同名，但排除本机后唯一命中 beta）。
     let fg = a.multi(&["forget", "beta", "--json"]);
     assert_eq!(fg.code, 0, "{} {}", fg.out, fg.err);
     assert_eq!(fg.json["machine"], b.machine_id());
+    assert_eq!(fg.json["name"], "beta");
+    assert_eq!(fg.json["already_forgotten"], false);
     assert_eq!(fg.json["closed_changes"], 1);
     assert!(!a.open_changes().iter().any(|c| c["id"] == cb));
 
-    // 远端上 beta 的版本引用被删掉。
+    let f_json = cluster.remote_manifest_json(&b.machine_id());
+    assert_eq!(f_json["forgotten"], true);
+    assert_eq!(f_json["name"], "beta");
     assert!(
         !cluster
             .remote_refs()
@@ -113,25 +143,31 @@ fn forget_closes_changes_blocks_forgotten_machine_and_reinstall_rejoins() {
             .any(|k| k.starts_with(&format!("refs/aigit/v/{cb}/")))
     );
 
-    // gamma 同步后也把 beta 的改动关掉。
+    // 重复按原名 forget beta 返回 already_forgotten: true 且仍带 name 字段。
+    let fg2 = a.multi(&["forget", "beta", "--json"]);
+    assert_eq!(fg2.code, 0, "{} {}", fg2.out, fg2.err);
+    assert_eq!(fg2.json["already_forgotten"], true);
+    assert_eq!(fg2.json["name"], "beta");
+    // 不允许匹配字面量 "<已注销>"。
+    let bad_lit = a.multi(&["forget", "<已注销>", "--json"]);
+    assert_ne!(bad_lit.code, 0);
+    assert_eq!(bad_lit.json["error"], "not_found");
+
     g.run_once_ok();
     assert!(!g.open_changes().iter().any(|c| c["id"] == cb));
 
-    // beta 自己再跑：停下，出 forgotten 警报。
+    // beta 自己再跑停下报 forgotten，重跑 install 接回来后 alpha 与 gamma 都认新单。
     let rb = b.run_once();
     assert_ne!(rb.code, 0);
     assert_eq!(rb.json["error"], "forgotten");
-    let st_b = b.status_json();
     assert!(
-        st_b["alarms"]
+        b.status_json()["alarms"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|x| x["code"] == "forgotten"),
-        "expected forgotten alarm: {st_b}"
+            .any(|x| x["kind"] == "forgotten")
     );
 
-    // beta 重跑 install 接回来，发一个新改动，alpha 认它新的现状单。
     let rejoin = b.multi(&["install", "origin", "--json"]);
     assert_eq!(rejoin.code, 0, "{} {}", rejoin.out, rejoin.err);
     b.config("aigit-multi.pushInterval", "0");
@@ -145,15 +181,13 @@ fn forget_closes_changes_blocks_forgotten_machine_and_reinstall_rejoins() {
         .to_string();
     b.run_once_ok();
     a.run_once_ok();
-    assert!(
-        a.open_changes().iter().any(|c| c["id"] == cb2),
-        "alpha should accept rejoined beta manifest"
-    );
+    g.run_once_ok();
+    assert!(a.open_changes().iter().any(|c| c["id"] == cb2));
+    assert!(g.open_changes().iter().any(|c| c["id"] == cb2));
 }
 
 #[test]
 fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
-    // 1. 直接给“比新旧”喂两份现状单（场景 20）。
     let mk = |seq: i64| {
         ParsedManifest::Active(Manifest {
             format: 1,
@@ -165,16 +199,12 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
             main: "0000".into(),
             merge_rules: "1111".into(),
             changes: BTreeMap::new(),
-            kept: BTreeMap::new(),
+            landed: BTreeMap::new(),
         })
     };
-    let newer = mk(20);
-    let older = mk(15);
-    assert!(manifest::is_newer(&newer, Some(&older)));
-    assert!(!manifest::is_newer(&older, Some(&newer)));
+    assert!(manifest::is_newer(&mk(20), Some(&mk(15))));
+    assert!(!manifest::is_newer(&mk(15), Some(&mk(20))));
 
-    // 2. 端到端：甲先后推了 v1（旧单子）和 v2（新单子），乙先看到 v2，
-    //    再把远端甲的引用拨回旧单子，乙不接受旧单子，仍保留 v2。
     let cluster = Cluster::new("stale-e2e", &["alpha", "beta"]);
     let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
     a.install_origin();
@@ -196,21 +226,17 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
         .unwrap()
         .to_string();
     a.run_once_ok();
+    let new_manifest_oid = cluster.remote_refs()[&mref].clone();
     b.run_once_ok();
-    let b_ver = b
-        .open_changes()
-        .into_iter()
-        .find(|c| c["id"] == c1)
-        .unwrap()["latest"]["commit"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_eq!(b_ver, v2);
 
-    // 模拟旧现状单后到。
+    let acc_ref = format!("refs/aigit/remote/origin/machines/{}", a.machine_id());
+    assert_eq!(b.local_refs(&acc_ref)[&acc_ref], new_manifest_oid);
+
+    // 远端回拨成旧现状单：乙不覆写已收下抄本，不退回 v1，且下一轮能走空转快路径（F-32）。
     a.inner
         .git(&cluster.remote, &["update-ref", &mref, &old_manifest_oid]);
     b.run_once_ok();
+    assert_eq!(b.local_refs(&acc_ref)[&acc_ref], new_manifest_oid);
     let b_ver_after = b
         .open_changes()
         .into_iter()
@@ -219,79 +245,53 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(b_ver_after, v2, "stale manifest must not regress version");
-}
-
-fn write_fake_manifest_ref(m: &common::Machine, refname: &str, json_bytes: &[u8]) {
-    let git = aigit_plugin_kit::platform::git_program();
-    let blob = m
-        .inner
-        .exec(
-            git,
-            m.repo(),
-            &["hash-object", "-w", "--stdin"],
-            &[],
-            Some(json_bytes),
-        )
-        .out
-        .trim()
-        .to_string();
-    let tree = m
-        .inner
-        .exec(
-            git,
-            m.repo(),
-            &["mktree"],
-            &[],
-            Some(format!("100644 blob {blob}\tmanifest.json\n").as_bytes()),
-        )
-        .out
-        .trim()
-        .to_string();
-    let commit = m
-        .inner
-        .exec(
-            git,
-            m.repo(),
-            &["commit-tree", &tree],
-            &[],
-            Some(b"manifest\n"),
-        )
-        .out
-        .trim()
-        .to_string();
-    m.inner.git(m.repo(), &["update-ref", refname, &commit]);
+    assert_eq!(b_ver_after, v2);
+    // 稳态后再跑一轮应命中空转快路径（seen 已记下回拨的 old_manifest_oid，不再反复重拉）。
+    b.run_once_ok();
+    let idle = b.run_once_ok();
+    assert_eq!(idle["noop"], true, "idle={idle}");
 }
 
 #[test]
 fn format_and_merge_rules_alarms_appear_in_status() {
-    let cluster = Cluster::new("alarms", &["alpha", "beta"]);
-    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    let cluster = Cluster::new("alarms", &["alpha"]);
+    let a = &cluster.machines[0];
     a.install_origin();
-    b.install_origin();
 
-    write_fake_manifest_ref(
+    // 经真实远端写入两份对端现状单，再跑一轮由 peer_sync 收下并让 status 现算警报。
+    let future_oid = write_manifest_commit(
         a,
-        "refs/aigit/remote/origin/machines/future01",
         br#"{"format":99,"machine":"future01","written":1700000000,"seq":5}"#,
     );
-    write_fake_manifest_ref(
+    let diff_rules_oid = write_manifest_commit(
         a,
-        "refs/aigit/remote/origin/machines/other001",
-        br#"{"format":1,"machine":"other001","name":"other","site":"h:/o","written":1700000000,"seq":2,"main":"0000","merge_rules":"deadbeef00000000","changes":{},"kept":{}}"#,
+        br#"{"format":1,"machine":"other001","name":"other","site":"h:/o","written":1700000000,"seq":2,"main":"0000","merge_rules":"deadbeef00000000","changes":{},"landed":{}}"#,
     );
+    a.inner.git(
+        a.repo(),
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{future_oid}:refs/aigit/machines/future01"),
+            &format!("{diff_rules_oid}:refs/aigit/machines/other001"),
+        ],
+    );
+    a.run_once_ok();
 
     let st = a.status_json();
-    let codes: Vec<&str> = st["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|x| x["code"].as_str())
-        .collect();
-    assert!(codes.contains(&"format"), "codes={codes:?}");
-    assert!(codes.contains(&"merge_rules"), "codes={codes:?}");
+    let alarms = st["alarms"].as_array().unwrap();
+    let kinds: Vec<&str> = alarms.iter().filter_map(|x| x["kind"].as_str()).collect();
+    assert!(kinds.contains(&"format"), "alarms={alarms:?}");
+    assert!(kinds.contains(&"merge_rules"), "alarms={alarms:?}");
+    for al in alarms {
+        assert!(al.get("code").is_none() && al.get("message").is_none());
+        assert!(
+            !al["text"].as_str().unwrap().contains("aigit-multi"),
+            "alarm text must not include plugin name: {al}"
+        );
+    }
 
-    // 确认 `aigit status --json` 能汇总多机插件的警报（kind/text 与 code/message 均在）。
     let core_st = a.inner.aigit(a.repo(), &["status", "--json"]);
     let multi_entry = core_st["plugins"]
         .as_array()
@@ -305,7 +305,7 @@ fn format_and_merge_rules_alarms_appear_in_status() {
 
 #[test]
 fn crash_between_every_step_recovers_identically() {
-    // 逐步在 ask / fetch / push 前后用故障注入杀进程，重跑后与正常跑一模一样（场景 7）。
+    // 覆盖 ask / fetch(step2) / push:1(加版本) / push:2(换现状单) / push:3(删旧版) / fetch(theirs)。
     for point in [
         "ask:1=kill_before",
         "ask:1=kill_after",
@@ -313,6 +313,10 @@ fn crash_between_every_step_recovers_identically() {
         "fetch:1=kill_after",
         "push:1=kill_before",
         "push:1=kill_after",
+        "push:2=kill_before",
+        "push:2=kill_after",
+        "push:3=kill_before",
+        "push:3=kill_after",
         "fetch:2=kill_before",
         "fetch:2=kill_after",
     ] {
@@ -324,52 +328,75 @@ fn crash_between_every_step_recovers_identically() {
         let wa = a.connect("wa");
         let wb = b.connect("wb");
         a.write(&wa, "a.txt", "alpha v1\n");
-        let ca = a.publish(&wa)["status"]["change"]["id"]
+        let pa = a.publish(&wa);
+        let ca = pa["status"]["change"]["id"].as_str().unwrap().to_string();
+        let va = pa["status"]["version"]["commit"]
             .as_str()
             .unwrap()
             .to_string();
-        let va = a.publish(&wa)["status"]["version"]["commit"]
+        a.run_once_ok();
+
+        // 乙先推一版 v_old，再改 v_new，确保本轮同时有加版本(push:1)、换单(push:2)、删旧版(push:3)。
+        b.write(&wb, "b.txt", "beta v0\n");
+        let pb0 = b.publish(&wb);
+        let cb = pb0["status"]["change"]["id"].as_str().unwrap().to_string();
+        let vb0 = pb0["status"]["version"]["commit"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        b.run_once_ok();
+
+        // 甲推一个新改动让乙的 fetch:1 与 fetch:2 也都有活干。
+        let wa2 = a.connect("wa2");
+        a.write(&wa2, "a2.txt", "alpha2\n");
+        let pa2 = a.publish(&wa2);
+        let ca2 = pa2["status"]["change"]["id"].as_str().unwrap().to_string();
+        let va2 = pa2["status"]["version"]["commit"]
             .as_str()
             .unwrap()
             .to_string();
         a.run_once_ok();
 
         b.write(&wb, "b.txt", "beta v1\n");
-        let cb = b.publish(&wb)["status"]["change"]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        let vb = b.publish(&wb)["status"]["version"]["commit"]
+        let vb1 = b.publish(&wb)["status"]["version"]["commit"]
             .as_str()
             .unwrap()
             .to_string();
 
-        // 在乙的这一轮里同时需要拉甲的现状单（fetch:1）、推乙的新版本与现状单（push:1）、拉甲的版本（fetch:2）。
         let killed = b.multi_env(
             &["run", "--once", "--json"],
             &[("AIGIT_TEST_ERRORPOINT", point)],
         );
         assert_eq!(
             killed.code, 86,
-            "point {point} should exit 86: {} {}",
+            "point={point}: {} {}",
             killed.out, killed.err
         );
 
-        // 重跑恢复。
+        // 重跑恢复；删 state.json 顺带触发每日清扫，保证 push:2->3 被杀遗留的 vb0 也被清掉。
+        let _ = fs::remove_file(b.data_dir().join("multi").join("state.json"));
         b.run_once_ok();
         a.run_once_ok();
 
         let refs = cluster.remote_refs();
         assert!(
             refs.contains_key(&format!("refs/aigit/v/{ca}/{va}")),
-            "point={point}: missing alpha ref"
+            "{point}"
         );
         assert!(
-            refs.contains_key(&format!("refs/aigit/v/{cb}/{vb}")),
-            "point={point}: missing beta ref"
+            refs.contains_key(&format!("refs/aigit/v/{ca2}/{va2}")),
+            "{point}"
         );
-        assert_eq!(a.open_changes().len(), 2, "point={point}: alpha open");
-        assert_eq!(b.open_changes().len(), 2, "point={point}: beta open");
+        assert!(
+            refs.contains_key(&format!("refs/aigit/v/{cb}/{vb1}")),
+            "{point}"
+        );
+        assert!(
+            !refs.contains_key(&format!("refs/aigit/v/{cb}/{vb0}")),
+            "point={point}: vb0 leaked"
+        );
+        assert_eq!(a.open_changes().len(), 3, "{point}");
+        assert_eq!(b.open_changes().len(), 3, "{point}");
     }
 }
 
@@ -389,7 +416,7 @@ fn push_succeeded_but_reply_lost_does_not_repush_or_redelete() {
         .to_string();
     a.run_once_ok();
 
-    // 换 v2，并在推送时注入 lost_reply（远端已收到，本机当失败，场景 8）。
+    // 换 v2，在 Step 2（换现状单，push:2）注入 lost_reply：远端已收到 v2 与新现状单。
     a.write(&wa, "f.txt", "v2\n");
     let v2 = a.publish(&wa)["status"]["version"]["commit"]
         .as_str()
@@ -397,17 +424,15 @@ fn push_succeeded_but_reply_lost_does_not_repush_or_redelete() {
         .to_string();
     let lost = a.multi_env(
         &["run", "--once", "--json"],
-        &[("AIGIT_TEST_ERRORPOINT", "push:1=lost_reply")],
+        &[("AIGIT_TEST_ERRORPOINT", "push:2=lost_reply")],
     );
     assert_ne!(lost.code, 0);
     assert_eq!(lost.json["error"], "offline");
 
-    // 验证远端已经收到了 v2 并删掉了 v1。
     let refs = cluster.remote_refs();
     assert!(refs.contains_key(&format!("refs/aigit/v/{cid}/{v2}")));
-    assert!(!refs.contains_key(&format!("refs/aigit/v/{cid}/{v1}")));
 
-    // 下一轮用 GIT_TRACE2_EVENT 确认不重推、不多删（0 次 git push）。
+    // 下一轮确认不重推（0 次 git push）。
     let trace_dir = cluster.root.join("trace-lost");
     fs::create_dir_all(&trace_dir).unwrap();
     let next = a.multi_env(
@@ -424,16 +449,15 @@ fn push_succeeded_but_reply_lost_does_not_repush_or_redelete() {
         !gits.iter().any(|g| g == "push"),
         "next round after lost_reply must not run git push: {gits:?}"
     );
+    let _ = v1;
 }
 
 #[test]
 fn offline_works_normally_without_alarms_and_catches_up_on_reconnect() {
-    let cluster = Cluster::new("offline", &["alpha", "beta"]);
-    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    let cluster = Cluster::new("offline", &["alpha"]);
+    let a = &cluster.machines[0];
     a.install_origin();
-    b.install_origin();
 
-    // 断网：把远端地址指到不存在的目录（场景 6）。
     a.inner.git(
         a.repo(),
         &["remote", "set-url", "origin", "/no/such/offline/dir"],
@@ -455,14 +479,12 @@ fn offline_works_normally_without_alarms_and_catches_up_on_reconnect() {
     assert_ne!(off.code, 0);
     assert_eq!(off.json["error"], "offline");
 
-    // status 写离线、无警报。
     let st = a.status_json();
     assert!(st["offline_since"].is_i64(), "expected offline_since: {st}");
     assert_eq!(st["alarms"], json!([]));
-    assert!(st["summary"].as_str().unwrap().contains("离线"));
+    assert!(aigit_multi::status::render(&st).contains("离线"));
     assert_eq!(st["trunk"]["unshared_landings"], 1);
 
-    // 恢复网络：本机在前的主干和开着的改动一起推上去，离线标记清除。
     a.inner.git(
         a.repo(),
         &[
@@ -477,11 +499,10 @@ fn offline_works_normally_without_alarms_and_catches_up_on_reconnect() {
     assert!(back["pushed_versions"].as_u64().unwrap() >= 1);
 
     let st2 = a.status_json();
-    assert!(
-        st2["offline_since"].is_null(),
-        "offline_since should clear: {st2}"
-    );
+    assert!(st2["offline_since"].is_null());
     assert_eq!(st2["alarms"], json!([]));
+    assert_eq!(st2["trunk"]["relation"], "same");
+    assert_eq!(st2["trunk"]["unshared_landings"], 0);
     assert_eq!(
         cluster
             .remote_refs()

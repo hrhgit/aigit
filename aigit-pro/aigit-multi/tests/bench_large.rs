@@ -36,6 +36,9 @@ fn bench_three_machines_200_changes_each() {
             m.name
         );
     }
+    // 本轮设计不再过滤自产事件，收完对端改动后再跑一轮稳态把指纹落定。
+    cluster.machines[0].run_once_ok();
+    cluster.machines[0].run_once_ok();
 
     let (idle_ms, idle_median, idle_gits) = measure_idle_rounds(&cluster);
     let (send_ms, send_gits, pushed_bytes, recv_ms, recv_gits) =

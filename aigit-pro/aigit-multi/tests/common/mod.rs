@@ -2,7 +2,8 @@
 #![allow(dead_code, unused_imports)]
 
 pub use aigit_plugin_kit::testing::{
-    RunOut as Out, TestRepo, expensive, wait_for, wait_for_ok, wait_until, wait_until_ok,
+    RunOut as Out, TestRepo, WAIT_LIMIT, expensive, wait_for, wait_for_ok, wait_until,
+    wait_until_ok,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -50,7 +51,7 @@ impl Cluster {
         fs::create_dir_all(&remote).unwrap();
         fs::create_dir_all(&seed).unwrap();
 
-        let aigit = aigit_bin();
+        let _aigit = aigit_bin();
         let gitconfig = root.join("seed.gitconfig");
         fs::write(
             &gitconfig,
@@ -73,10 +74,9 @@ impl Cluster {
             run_git(&seed, &gitconfig, &["push", "-q", "origin", "main"]);
         }
 
-        let _ = aigit;
         let mut machines = Vec::new();
         for name in names {
-            machines.push(Self::make_machine(&root, &seed, &remote, tag, name));
+            machines.push(Self::make_machine(&seed, &remote, tag, name));
         }
 
         Self {
@@ -87,11 +87,11 @@ impl Cluster {
         }
     }
 
-    fn make_machine(root: &Path, seed: &Path, remote: &Path, tag: &str, name: &str) -> Machine {
+    fn make_machine(seed: &Path, remote: &Path, tag: &str, name: &str) -> Machine {
         let mut inner = TestRepo::new("aigit-multi-m", &format!("{tag}-{name}"), MULTI);
         inner.link_bin(MULTI, "aigit-multi");
-        inner.add_extra_lock(inner.data_dir().join("multi").join("lock"));
-        // 用种子仓库替换空 repo，使各台机器从同一份历史起步但各自独立 aigit init。
+        inner.add_extra_lock(inner.data_dir().join("multi").join("daemon.lock"));
+        inner.add_extra_lock(inner.data_dir().join("multi").join("round.lock"));
         fs::remove_dir_all(&inner.repo).unwrap();
         let out = inner.git_try(
             &inner.root,
@@ -109,7 +109,6 @@ impl Cluster {
         );
         inner.config("aigit.machineName", name);
         inner.init_aigit();
-        let _ = root;
         Machine {
             name: name.to_string(),
             inner,
@@ -130,6 +129,13 @@ impl Cluster {
             }
         }
         map
+    }
+
+    /// 读裸远端上某台机器的 `manifest.json`。
+    pub fn remote_manifest_json(&self, machine_id: &str) -> Value {
+        let spec = format!("refs/aigit/machines/{machine_id}:manifest.json");
+        let raw = self.machines[0].inner.git(&self.remote, &["show", &spec]);
+        serde_json::from_str(&raw).expect("valid remote manifest json")
     }
 
     /// 把裸远端清空换成一个新的空裸仓库（场景 12）。
@@ -161,19 +167,17 @@ impl Cluster {
 
 impl Drop for Cluster {
     fn drop(&mut self) {
-        // 先让所有机器的同步程序尽快退出（若有在跑的）。
         for m in &self.machines {
             let _ = m.inner.git_try(
                 &m.inner.repo,
                 &["config", "--unset-all", "aigit-multi.remote"],
             );
         }
-        // 等待各机器释放 multi/lock 和中心锁。
-        let locks: Vec<PathBuf> = self
-            .machines
-            .iter()
-            .map(|m| m.inner.data_dir().join("multi").join("lock"))
-            .collect();
+        let mut locks = Vec::new();
+        for m in &self.machines {
+            locks.push(m.inner.data_dir().join("multi").join("daemon.lock"));
+            locks.push(m.inner.data_dir().join("multi").join("round.lock"));
+        }
         aigit_plugin_kit::testing::wait_locks_free(&locks, Duration::from_secs(10));
         self.machines.clear();
         if std::env::var_os("AIGIT_TEST_KEEP").is_none() && !std::thread::panicking() {
@@ -257,11 +261,7 @@ impl Machine {
             "{} run --once failed: {} {}",
             self.name, r.out, r.err
         );
-        assert_ne!(
-            r.json["skipped"], true,
-            "{} run --once was unexpectedly skipped: {}",
-            self.name, r.out
-        );
+        assert_eq!(r.json["ok"], true, "{} run --once: {}", self.name, r.out);
         r.json
     }
 
@@ -358,6 +358,55 @@ impl Machine {
         }));
         ans["events"].as_array().cloned().unwrap_or_default()
     }
+
+    pub fn local_refs(&self, prefix: &str) -> BTreeMap<String, String> {
+        let out = self.inner.git_try(
+            &self.inner.repo,
+            &["for-each-ref", "--format=%(refname)\t%(objectname)", prefix],
+        );
+        assert_eq!(
+            out.code, 0,
+            "for-each-ref {prefix}: {} {}",
+            out.out, out.err
+        );
+        let mut map = BTreeMap::new();
+        for line in out.out.lines() {
+            if let Some((r, o)) = line.split_once('\t') {
+                map.insert(r.to_string(), o.to_string());
+            }
+        }
+        map
+    }
+}
+
+/// 在 `m` 仓库里手写一个无父现状单提交并指到 `refname`（检查每一步退出码）。
+pub fn write_manifest_commit(m: &Machine, json_bytes: &[u8]) -> String {
+    let git = aigit_plugin_kit::platform::git_program();
+    let blob = m.inner.exec(
+        git,
+        m.repo(),
+        &["hash-object", "-w", "--stdin"],
+        &[],
+        Some(json_bytes),
+    );
+    assert_eq!(blob.code, 0, "hash-object: {}", blob.err);
+    let tree = m.inner.exec(
+        git,
+        m.repo(),
+        &["mktree"],
+        &[],
+        Some(format!("100644 blob {}\tmanifest.json\n", blob.out.trim()).as_bytes()),
+    );
+    assert_eq!(tree.code, 0, "mktree: {}", tree.err);
+    let commit = m.inner.exec(
+        git,
+        m.repo(),
+        &["commit-tree", tree.out.trim()],
+        &[],
+        Some(b"manifest\n"),
+    );
+    assert_eq!(commit.code, 0, "commit-tree: {}", commit.err);
+    commit.out.trim().to_string()
 }
 
 fn run_git(dir: &Path, gitconfig: &Path, args: &[&str]) {

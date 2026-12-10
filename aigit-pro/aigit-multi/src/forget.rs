@@ -1,14 +1,142 @@
-//! `aigit multi forget <机器>`：注销一台不再来的机器，换掉它的现状单、删掉它的版本引用并关闭本机它的改动。
+//! 注销机器：`forget` 别人和 `uninstall` 自己共用同一个 `forget_machine` 函数。
+//!
+//! 顺序固定：先带条件地把现状单换成已注销的，换成了才删它名下的版本引用；没换成什么都不删。
+//! `forget` 还走统一的对端拉单校验（不覆写旧单），每次（含已注销时）都做一次孤儿引用清扫。
 
 use crate::config::Config;
-use crate::manifest::{self, ForgottenManifest, ParsedManifest};
-use crate::remote::{self, FetchSpec, PushItemStatus, PushOp, RejectKind};
+use crate::manifest::{self, ForgottenManifest, Manifest, ParsedManifest};
+use crate::peer_sync;
+use crate::refs;
+use crate::remote::{self, PushItemStatus, PushOp, RejectKind, map_push_rejection};
+use crate::sweep;
 use crate::theirs;
-use crate::{CenterConn, Error, Repo, Result, err, now, short_id};
+use crate::{
+    CenterConn, Error, Repo, Result, acquire_round_lock, change_owner, err, now, short_id,
+};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// 注销一台远端机器（`<query>` 可以是机器号、机器号前缀或机器名；匹配不止一台时报错列出）。
+/// 换已注销现状单并删版本引用的结果。
+#[derive(Debug, Clone)]
+pub struct ForgetPushOutcome {
+    pub forgotten_oid: String,
+    pub deleted_refs: usize,
+    pub failed_deletes: usize,
+}
+
+/// 注销一台机器的唯一实现（`forget` 别人与 `uninstall` 自己共用）：
+/// 1. 带条件地把现状单换成已注销的；
+/// 2. 换成了再删它现状单里列出的版本引用；没换成什么都不删。
+#[allow(clippy::too_many_arguments)]
+pub fn forget_machine(
+    repo: &Repo,
+    remote_name: &str,
+    target_id: &str,
+    target_oid: &str,
+    target_manifest: &Manifest,
+    prev_seq: i64,
+    now_secs: i64,
+) -> Result<ForgetPushOutcome> {
+    let seq = manifest::next_seq(now_secs, Some(prev_seq));
+    let forgotten = ForgottenManifest::new(
+        target_id.to_string(),
+        Some(target_manifest.name.clone()),
+        now_secs,
+        seq,
+    );
+    let forgotten_oid = manifest::write_forgotten_commit(repo, &forgotten)?;
+    let target_ref = refs::machine_ref(target_id);
+
+    // 第 1 步：只推现状单（CAS），没换成绝不删任何版本引用。
+    let cas_report = remote::push(
+        repo,
+        remote_name,
+        &[PushOp::ReplaceWithLease {
+            commit: forgotten_oid.clone(),
+            remote_ref: target_ref.clone(),
+            expect_oid: Some(target_oid.to_string()),
+        }],
+        true,
+    )
+    .map_err(|e| e.into_error())?;
+
+    match cas_report.status_of(&target_ref) {
+        Some(PushItemStatus::Ok) => {}
+        Some(PushItemStatus::Rejected {
+            kind: RejectKind::StaleLease,
+            ..
+        }) => {
+            return err(
+                "changed",
+                "目标机器的现状单刚才变了，请重跑一次（未删任何版本引用）",
+            );
+        }
+        Some(PushItemStatus::Rejected { kind, summary }) => {
+            return Err(
+                map_push_rejection(&target_ref, *kind, summary, &cas_report.stderr).into_error(),
+            );
+        }
+        None => {
+            return err(
+                "remote_error",
+                format!("远端未返回现状单 {target_ref} 的注销结果"),
+            );
+        }
+    }
+
+    repo.update_ref(
+        &refs::local_remote_machine_ref(remote_name, target_id),
+        &forgotten_oid,
+    )?;
+    repo.update_ref(
+        &refs::local_seen_machine_ref(remote_name, target_id),
+        &forgotten_oid,
+    )?;
+
+    // 第 2 步：换单已成功，删除其现状单里列出的版本引用；只统计实际删成的条数。
+    let ver_refs = target_manifest.desired_version_refs();
+    let (deleted_refs, failed_deletes) = delete_version_refs_counted(repo, remote_name, &ver_refs);
+
+    Ok(ForgetPushOutcome {
+        forgotten_oid,
+        deleted_refs,
+        failed_deletes,
+    })
+}
+
+fn delete_version_refs_counted(
+    repo: &Repo,
+    remote_name: &str,
+    ver_refs: &BTreeSet<String>,
+) -> (usize, usize) {
+    if ver_refs.is_empty() {
+        return (0, 0);
+    }
+    let ops: Vec<PushOp> = ver_refs
+        .iter()
+        .map(|r| PushOp::Delete {
+            remote_ref: r.clone(),
+        })
+        .collect();
+    match remote::push(repo, remote_name, &ops, false) {
+        Ok(report) => {
+            let mut deleted = 0usize;
+            let mut failed = 0usize;
+            for r in ver_refs {
+                if report.status_of(r).is_some_and(PushItemStatus::is_ok) {
+                    deleted += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            (deleted, failed)
+        }
+        // 已注销现状单已写入远端；删除阶段遇远端错误不回滚，由后续 sweep / 重跑 forget 补清。
+        Err(_) => (0, ver_refs.len()),
+    }
+}
+
+/// 执行 `aigit multi forget <机器>`。
 pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
     let query = query.trim();
     if query.is_empty() {
@@ -23,190 +151,249 @@ pub fn run(repo: &Repo, query: &str) -> Result<(Value, String)> {
         );
     }
 
+    let _round_lock = acquire_round_lock(repo)?;
     let mut center = CenterConn::new(&repo.common_dir);
     let main_info = center.main_info(false)?;
-
     let remote_refs =
         remote::ask(repo, remote_name, &main_info.branch).map_err(|e| e.into_error())?;
 
-    // 把远端所有还缺或已更新的现状单拉下来，以便按名字和机器号前缀匹配。
-    let mut specs = Vec::new();
+    // 统一经 peer_sync 拉入 seen 并校验 seq 后才收下，绝不覆写旧单。
+    let synced = peer_sync::sync_peers(repo, remote_name, &main_info.machine, &remote_refs)
+        .map_err(|e| e.into_error())?;
+
+    let mut peers: BTreeMap<String, (String, ParsedManifest)> = BTreeMap::new();
     for (m, r_oid) in &remote_refs.machines {
-        let local_copy = remote::local_remote_machine_ref(remote_name, m);
-        if repo.read_ref(&local_copy)?.as_deref() != Some(r_oid.as_str()) {
-            specs.push(FetchSpec {
-                remote_ref: remote::machine_ref(m),
-                local_ref: local_copy,
+        if m == &main_info.machine {
+            continue;
+        }
+        // 只用经 peer_sync 校验并收下的现状单；单个无关对端现状单损坏不阻断注销其它机器。
+        let Some(use_oid) = synced.accepted.get(m) else {
+            continue;
+        };
+        if let Ok(parsed) = manifest::read_commit(repo, use_oid) {
+            peers.insert(m.clone(), (r_oid.clone(), parsed));
+        }
+    }
+
+    let self_name = cfg.effective_machine_name(&main_info.machine);
+    let target_id = resolve_peer(query, &peers, &main_info.machine, &self_name)?;
+    let (remote_oid, accepted_parsed) = peers.get(&target_id).expect("resolved");
+    let (_, _, open_changes) = center.open_changes(&["dir"], false)?;
+
+    forget_peer(
+        repo,
+        remote_name,
+        &mut center,
+        &main_info.machine,
+        &target_id,
+        remote_oid,
+        accepted_parsed,
+        &open_changes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forget_peer(
+    repo: &Repo,
+    remote_name: &str,
+    center: &mut CenterConn,
+    self_machine: &str,
+    target_id: &str,
+    remote_oid: &str,
+    accepted_parsed: &ParsedManifest,
+    open_changes: &[Value],
+) -> Result<(Value, String)> {
+    match accepted_parsed {
+        ParsedManifest::UnsupportedFormat { format, .. } => err(
+            "format",
+            format!(
+                "机器 {} 的现状单格式（第 {format} 版）比本机认得的新，无法安全注销：请先升级同步程序",
+                short_id(target_id)
+            ),
+        ),
+        ParsedManifest::Forgotten(f) => {
+            let swept = sweep::sweep_machine(
+                repo,
+                remote_name,
+                center,
+                self_machine,
+                target_id,
+                &BTreeSet::new(),
+            )
+            .map_err(|e| e.into_error())?;
+            let closed = close_peer_open(
+                repo,
+                remote_name,
+                center,
+                self_machine,
+                target_id,
+                open_changes,
+            )?;
+            let warning = (swept.failed > 0).then(|| {
+                format!(
+                    "仍有 {} 个远端版本引用未能删除，可重跑 aigit multi forget 补清",
+                    swept.failed
+                )
             });
+            format_forget_result(
+                target_id,
+                f.name.as_deref(),
+                true,
+                swept.deleted,
+                closed,
+                warning,
+            )
+        }
+        ParsedManifest::Active(m) => {
+            let remote_seq = manifest::read_commit(repo, remote_oid)
+                .ok()
+                .and_then(|p| p.seq());
+            let prev_seq = remote_seq.map_or(m.seq, |rs| rs.max(m.seq));
+            let push_out =
+                forget_machine(repo, remote_name, target_id, remote_oid, m, prev_seq, now())?;
+            let swept = sweep::sweep_machine(
+                repo,
+                remote_name,
+                center,
+                self_machine,
+                target_id,
+                &BTreeSet::new(),
+            )
+            .map_err(|e| e.into_error())?;
+            let closed = close_peer_open(
+                repo,
+                remote_name,
+                center,
+                self_machine,
+                target_id,
+                open_changes,
+            )?;
+            let total_deleted = push_out.deleted_refs + swept.deleted;
+            let remaining_failed = swept
+                .failed
+                .max(push_out.failed_deletes.saturating_sub(swept.deleted));
+            let warning = (remaining_failed > 0).then(|| {
+                format!(
+                    "仍有 {remaining_failed} 个远端版本引用未能删除，可重跑 aigit multi forget 补清"
+                )
+            });
+            format_forget_result(
+                target_id,
+                Some(m.name.as_str()),
+                false,
+                total_deleted,
+                closed,
+                warning,
+            )
         }
     }
-    remote::fetch(repo, remote_name, &specs).map_err(|e| e.into_error())?;
+}
 
-    let mut manifests: BTreeMap<String, (String, ParsedManifest)> = BTreeMap::new();
-    for (m, r_oid) in &remote_refs.machines {
-        let local_copy = remote::local_remote_machine_ref(remote_name, m);
-        if let Some((_, parsed)) = manifest::read_ref(repo, &local_copy)? {
-            manifests.insert(m.clone(), (r_oid.clone(), parsed));
-        }
+fn close_peer_open(
+    repo: &Repo,
+    remote_name: &str,
+    center: &mut CenterConn,
+    self_machine: &str,
+    target_id: &str,
+    open_changes: &[Value],
+) -> Result<usize> {
+    let staging = repo.list_refs(&refs::local_remote_versions_prefix(remote_name))?;
+    let targets: Vec<(String, &'static str)> = open_changes
+        .iter()
+        .filter(|ch| change_owner(ch, self_machine) == target_id)
+        .filter_map(|ch| ch["id"].as_str().map(|id| (id.to_string(), "closed")))
+        .collect();
+    let res = theirs::close_changes(repo, remote_name, center, &targets, &staging)?;
+    if let Some(first_err) = res.errors.into_iter().next() {
+        return err("aigit", first_err);
     }
+    Ok(res.closed.len())
+}
 
-    let target_id = resolve_machine(query, &manifests)?;
-    if target_id == main_info.machine {
+fn format_forget_result(
+    target_id: &str,
+    name: Option<&str>,
+    already_forgotten: bool,
+    deleted_refs: usize,
+    closed_changes: usize,
+    warning: Option<String>,
+) -> Result<(Value, String)> {
+    let out = json!({
+        "ok": true,
+        "machine": target_id,
+        "name": name,
+        "already_forgotten": already_forgotten,
+        "deleted_refs": deleted_refs,
+        "closed_changes": closed_changes,
+        "warning": warning,
+    });
+    let label = match name {
+        Some(n) if !n.is_empty() => format!("{n}（{}）", short_id(target_id)),
+        _ => short_id(target_id).to_string(),
+    };
+    let mut text = if already_forgotten {
+        format!(
+            "aigit-multi：机器 {label} 已经是已注销状态（补清 {deleted_refs} 个远端版本引用，本机关掉 {closed_changes} 个改动）"
+        )
+    } else {
+        format!(
+            "aigit-multi：已注销机器 {label}，删掉 {deleted_refs} 个远端版本引用，本机关掉 {closed_changes} 个改动"
+        )
+    };
+    if let Some(w) = &warning {
+        text.push_str(&format!("\n提示：{w}"));
+    }
+    Ok((out, text))
+}
+
+fn resolve_peer(
+    query: &str,
+    peers: &BTreeMap<String, (String, ParsedManifest)>,
+    self_machine: &str,
+    self_name: &str,
+) -> Result<String> {
+    if query == self_machine {
         return err(
             "usage",
             "不能用 forget 注销本机；要退出多机同步请运行 aigit multi uninstall",
         );
     }
-
-    let (target_oid, target_parsed) = manifests.get(&target_id).expect("resolved");
-    let (_, _, open_changes) = center.open_changes(&["dir"], false)?;
-    forget_target(
-        repo,
-        remote_name,
-        &mut center,
-        &target_id,
-        target_oid,
-        target_parsed,
-        &open_changes,
-    )
-}
-
-fn forget_target(
-    repo: &Repo,
-    remote_name: &str,
-    center: &mut CenterConn,
-    target_id: &str,
-    target_oid: &str,
-    target_parsed: &ParsedManifest,
-    open_changes: &[Value],
-) -> Result<(Value, String)> {
-    match target_parsed {
-        ParsedManifest::Forgotten(_) => {
-            let closed =
-                theirs::close_machine_changes(repo, remote_name, center, target_id, open_changes)?;
-            let out = json!({
-                "ok": true,
-                "machine": target_id,
-                "already_forgotten": true,
-                "deleted_refs": 0,
-                "closed_changes": closed.len(),
-            });
-            let text = format!(
-                "aigit-multi：机器 {} 已经是已注销状态（本机关掉 {} 个改动）",
-                short_id(target_id),
-                closed.len()
-            );
-            Ok((out, text))
-        }
-        ParsedManifest::UnsupportedFormat { format, .. } => err(
-            "format",
-            format!(
-                "机器 {} 的现状单格式（第 {format} 版）比本机认得的新，无法安全注销：请先升级 aigit-multi",
-                short_id(target_id)
-            ),
-        ),
-        ParsedManifest::Active(m) => {
-            let forgotten =
-                ForgottenManifest::new(target_id.to_string(), now(), m.seq.saturating_add(1));
-            let forgotten_oid = manifest::write_forgotten_commit(repo, &forgotten)?;
-            let target_ref = remote::machine_ref(target_id);
-            let mut ops = vec![PushOp::ReplaceWithLease {
-                commit: forgotten_oid.clone(),
-                remote_ref: target_ref.clone(),
-                expect_oid: Some(target_oid.to_string()),
-            }];
-            let ver_refs = m.desired_version_refs();
-            for vref in &ver_refs {
-                ops.push(PushOp::Delete {
-                    remote_ref: vref.clone(),
-                });
-            }
-
-            let report = remote::push(repo, remote_name, &ops).map_err(|e| e.into_error())?;
-            if let Some(st) = report.status_of(&target_ref)
-                && !st.is_ok()
-            {
-                return match st {
-                    PushItemStatus::Rejected {
-                        kind: RejectKind::StaleLease,
-                        ..
-                    } => err(
-                        "changed",
-                        "目标机器的现状单刚才变了，请重跑一次 aigit multi forget",
-                    ),
-                    PushItemStatus::Rejected {
-                        kind: RejectKind::RemoteRejected,
-                        summary,
-                    } => err(
-                        "refs_refused",
-                        format!("远端拒绝写入已注销现状单：{summary}"),
-                    ),
-                    PushItemStatus::Rejected { summary, .. } => {
-                        err("remote", format!("写入已注销现状单失败：{summary}"))
-                    }
-                    PushItemStatus::Ok => unreachable!(),
-                };
-            }
-
-            let local_copy = remote::local_remote_machine_ref(remote_name, target_id);
-            let _ = repo.update_ref(&local_copy, &forgotten_oid);
-
-            let closed =
-                theirs::close_machine_changes(repo, remote_name, center, target_id, open_changes)?;
-
-            let out = json!({
-                "ok": true,
-                "machine": target_id,
-                "name": m.name,
-                "already_forgotten": false,
-                "deleted_refs": ver_refs.len(),
-                "closed_changes": closed.len(),
-            });
-            let text = format!(
-                "aigit-multi：已注销机器 {}（{}），删掉 {} 个远端版本引用，本机关掉 {} 个改动",
-                m.name,
-                short_id(target_id),
-                ver_refs.len(),
-                closed.len()
-            );
-            Ok((out, text))
-        }
-    }
-}
-
-fn resolve_machine(
-    query: &str,
-    manifests: &BTreeMap<String, (String, ParsedManifest)>,
-) -> Result<String> {
-    if manifests.contains_key(query) {
+    if peers.contains_key(query) {
         return Ok(query.to_string());
     }
-    let mut matches: Vec<(String, String, String)> = Vec::new();
-    for (id, (_, parsed)) in manifests {
+    let mut matches: Vec<(String, Option<&str>, &str)> = Vec::new();
+    for (id, (_, parsed)) in peers {
         let (name, site) = match parsed {
-            ParsedManifest::Active(m) => (m.name.as_str(), m.site.as_str()),
-            ParsedManifest::Forgotten(_) => ("<已注销>", ""),
-            ParsedManifest::UnsupportedFormat { .. } => ("<未知格式>", ""),
+            ParsedManifest::Active(m) => (Some(m.name.as_str()), m.site.as_str()),
+            ParsedManifest::Forgotten(f) => (f.name.as_deref(), ""),
+            ParsedManifest::UnsupportedFormat { .. } => (None, ""),
         };
-        if id.starts_with(query) || (!name.is_empty() && name == query) {
-            matches.push((id.clone(), name.to_string(), site.to_string()));
+        let name_hit = name.is_some_and(|n| !n.is_empty() && n == query);
+        if id.starts_with(query) || name_hit {
+            matches.push((id.clone(), name, site));
         }
     }
     match matches.len() {
-        0 => Err(Error::new(
-            "not_found",
-            format!("远端找不到机器 `{query}`（可运行 aigit multi status 查看机器列表）"),
-        )),
+        0 => {
+            if self_machine.starts_with(query) || self_name == query {
+                return err(
+                    "usage",
+                    "不能用 forget 注销本机；要退出多机同步请运行 aigit multi uninstall",
+                );
+            }
+            Err(Error::new(
+                "not_found",
+                format!("远端找不到机器 `{query}`（可运行 aigit multi status 查看机器列表）"),
+            ))
+        }
         1 => Ok(matches.remove(0).0),
         _ => {
             let list: Vec<String> = matches
                 .iter()
-                .map(|(id, name, site)| {
-                    if site.is_empty() {
-                        format!("{id}（{name}）")
-                    } else {
-                        format!("{id}（{name}，{site}）")
-                    }
+                .map(|(id, name, site)| match (name, *site) {
+                    (Some(n), s) if !s.is_empty() => format!("{id}（{n}，{s}）"),
+                    (Some(n), _) => format!("{id}（{n}）"),
+                    (None, _) => id.clone(),
                 })
                 .collect();
             Err(Error::new(
