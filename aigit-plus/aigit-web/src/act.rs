@@ -5,17 +5,13 @@
 //! `aigit land` 那样等到有结果，最多等 `WAIT`，还没结果就说还在队里，结果随事件推到页面。
 //! 放不放行在 `guard` 里查过了；这里只认请求本身对不对，不对就报 `usage`，什么也不做。
 
-use crate::fetch::{Ran, Source, aigit_command, run_aigit, run_aigit_raw};
+use crate::fetch::{Ran, Source, run_aigit, run_aigit_raw};
 use aigit_plugin_kit::aigit::{TellAction, TellOutcome, TellReq, TellTarget, send_tell_with};
 use serde_json::{Value, json};
-use std::path::Path;
-use std::process::Stdio;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// 排进队的请求最多等多久出结果。
 const WAIT: Duration = Duration::from_secs(120);
-/// 排进队这么久还没动，自己拉一个处理队列的程序（`aigit land` 等的时候也这样）。
-const KICK_AFTER: Duration = Duration::from_secs(2);
 /// 一句话最长多少字。
 const MAX_TEXT: usize = 4000;
 
@@ -79,7 +75,10 @@ pub fn run(source: &Source, body: &[u8]) -> (u16, Value) {
         return (200, out);
     }
     let entry = entry_of(&ran.value);
-    let entry = wait(source, entry);
+    let entry = match wait(source, entry) {
+        Ok(entry) => entry,
+        Err((code, message)) => return failed(out, &code, with_path_hint(message)),
+    };
     settle(out, entry)
 }
 
@@ -308,54 +307,32 @@ fn entry_of(answer: &Value) -> Value {
     }
 }
 
-fn unsettled(entry: &Value) -> bool {
-    entry["state"].as_str() == Some("queued")
-}
-
-/// 等排进队的请求出结果，像 `aigit land` 那样：隔一会儿问一次 `queue`，久了没动就拉一个处理
-/// 队列的程序。最多等 `WAIT`，到时候给出那时的样子。
-fn wait(source: &Source, mut entry: Value) -> Value {
+/// 经 `aigit queue wait --json` 等排进队的请求出结果（已经结束的也会立刻读出命令行形状），
+/// 最多等 `WAIT`；让等与不等两条路径回给页面的 `entry` 始终是同一种命令行形状。
+fn wait(source: &Source, entry: Value) -> Result<Value, (String, String)> {
     let Some(id) = entry["entry"].as_i64() else {
-        return entry;
+        return Ok(entry);
     };
-    let start = Instant::now();
-    let mut kicked = Instant::now();
-    let ask = json!({"protocol": 2, "op": "queue", "entry": id}).to_string();
-    while unsettled(&entry) && start.elapsed() < WAIT {
-        if kicked.elapsed() > KICK_AFTER {
-            kick(&source.cwd);
-            kicked = Instant::now();
-        }
-        let pause = if start.elapsed() < KICK_AFTER {
-            20
-        } else {
-            200
-        };
-        std::thread::sleep(Duration::from_millis(pause));
-        if let Ok(ran) = run_aigit(
-            &source.cwd,
-            &["request"],
-            Some(ask.as_bytes()),
-            source.timeout,
-        ) && succeeded(&ran)
-            && let Some(item) = ran.value["entries"].as_array().and_then(|a| a.first())
-        {
-            entry = item.clone();
-        }
+    let (_, said) = aigit_plugin_kit::center::queue_wait(&source.cwd, id, WAIT.as_secs(), false)
+        .map_err(|e| (e.code.into_owned(), e.message))?;
+    if let Some(found) = waited_entry(&said) {
+        return Ok(found);
     }
-    entry
+    let code = said["error"].as_str().unwrap_or("aigit").to_string();
+    let msg = said["message"]
+        .as_str()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("aigit queue wait 没有给出队列条目")
+        .to_string();
+    Err((code, msg))
 }
 
-/// 在后台拉一个 `aigit queue run`，不等它；它自己处理完队列就退出（已经有一个在跑就马上退）。
-fn kick(cwd: &Path) {
-    let mut cmd = aigit_command(cwd);
-    cmd.args(["queue", "run"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    if let Ok(mut child) = cmd.spawn() {
-        std::thread::spawn(move || child.wait());
-    }
+/// `aigit queue wait --json` 回答里条目所在位置：0/2/3 在 `entry`，1（退回、取消）在 `data.entry`。
+fn waited_entry(said: &Value) -> Option<Value> {
+    [&said["entry"], &said["data"]["entry"]]
+        .into_iter()
+        .find(|v| v.is_object())
+        .cloned()
 }
 
 /// 报错提到“没有找到程序”且原话尚未给出 `aigit.pluginPath` 提示时，补一句可立即生效的配置提示（无需重启）。
@@ -375,24 +352,10 @@ fn settle(mut out: Value, entry: Value) -> (u16, Value) {
     let state = entry["state"].as_str().unwrap_or("").to_string();
     out["entry"] = entry.clone();
     let detail = |key: &str| entry["detail"][key].as_str().unwrap_or("").to_string();
-    let waiting_msg = || {
-        let direct = detail("message");
-        if !direct.is_empty() {
-            return direct;
-        }
-        entry["checks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .find(|c| c["decision"] == "pending")
-            .and_then(|c| c["message"].as_str())
-            .unwrap_or("")
-            .to_string()
-    };
     let message = match state.as_str() {
         "landed" => "落地了".to_string(),
         "noop" => "主干上已经是这个内容，不用再落".to_string(),
-        "waiting" => format!("hook 说还要等：{}", waiting_msg()),
+        "waiting" => format!("hook 说还要等：{}", detail("message")),
         "queued" => {
             out["pending"] = json!(true);
             format!(
@@ -470,6 +433,10 @@ mod tests {
             1,
             "{msg2}"
         );
+        let waiting = json!({"entry": 3, "state": "waiting", "detail": {"message": "等人工确认"}});
+        let (_, out) = settle(base.clone(), waiting);
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["message"], "hook 说还要等：等人工确认");
         let (_, out) = settle(base, json!({"entry": 3, "state": "queued"}));
         assert_eq!(
             (out["ok"].clone(), out["pending"].clone()),

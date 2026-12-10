@@ -124,8 +124,7 @@ pub fn agent_held_keys(repo: &Repo, prefix: &str) -> Vec<(String, String)> {
     };
     collect(v["held"].as_array(), None, &mut found);
     for d in v["dirs"].as_array().into_iter().flatten() {
-        let dir = d["dir"].as_str().or_else(|| d["path"].as_str());
-        collect(d["held"].as_array(), dir, &mut found);
+        collect(d["held"].as_array(), d["dir"].as_str(), &mut found);
     }
     found
 }

@@ -68,9 +68,7 @@ impl Drop for ClientGuard<'_> {
 impl Hub {
     /// 从中心现在的最后一个事件起看，先整理一遍总览。
     pub fn new(source: Source, refresh: u64) -> crate::Result<(Arc<Self>, Cache)> {
-        let listed = aigit_json(&source.cwd, &["plugin", "ls"], source.timeout)
-            .map_err(|e| crate::Error::new("aigit", e))?;
-        let seq = listed["last_event"].as_i64().unwrap_or(0);
+        let seq = aigit_plugin_kit::center::last_event(&source.cwd)?;
         let mut cache = Cache::default();
         let state = Self::snapshot(&source, &mut cache, seq, vec![]);
         cache.comparable = Some(strip_time(&state));
