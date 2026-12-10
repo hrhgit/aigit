@@ -73,7 +73,7 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 | `kind` | 触发依据 |
 |---|---|
 | `conflict` | `main-conflict` 上记的受阻落地次数 `blocked >= 3` |
-| `land_env` | 内核现状显示当前改动最新条目是 `detail.infra == true` 的退回且之后无新条目 |
+| `land_env` | 内核现状显示当前改动最新条目是 `detail.infra == true` 的被拒且之后无新条目 |
 | `wake_failed` | 叫醒连续 4 轮仍未收敛时挂的 `wake-failed` 话（下次 hook 或叫醒成功自动撤掉） |
 | `session_ended` | `session.ended` 非空，且仍有未完成待办、未落地改动、在途落地或主干冲突 |
 | `waiting` | 最早的未完成待办距今和距 `last_hook` 均达到 `alarmAfter` |

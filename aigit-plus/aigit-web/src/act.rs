@@ -327,7 +327,7 @@ fn wait(source: &Source, entry: Value) -> Result<Value, (String, String)> {
     Err((code, msg))
 }
 
-/// `aigit queue wait --json` 回答里条目所在位置：0/2/3 在 `entry`，1（退回、取消）在 `data.entry`。
+/// `aigit queue wait --json` 回答里条目所在位置：0/2/3 在 `entry`，1（被拒、取消）在 `data.entry`。
 fn waited_entry(said: &Value) -> Option<Value> {
     [&said["entry"], &said["data"]["entry"]]
         .into_iter()
@@ -347,7 +347,7 @@ fn with_path_hint(message: String) -> String {
 }
 
 /// 排进队的请求的结果：落了（或者主干已经有了）算成；hook 说还要等也算命令成了，只是还没
-/// 落；退回、取消算没成，原因照内核给的说。
+/// 落；被拒、取消算没成，原因照内核给的说。
 fn settle(mut out: Value, entry: Value) -> (u16, Value) {
     let state = entry["state"].as_str().unwrap_or("").to_string();
     out["entry"] = entry.clone();
@@ -365,11 +365,11 @@ fn settle(mut out: Value, entry: Value) -> (u16, Value) {
         }
         "canceled" => "被取消了".to_string(),
         _ => match entry["reason"].as_str().unwrap_or("") {
-            "conflict" => "被退回：和主干冲突".to_string(),
-            "hook" => format!("被退回：hook 不放行。{}", detail("message")),
-            "missing" => "被退回：主干上已经没有要撤回的那个提交了".to_string(),
-            "error" => format!("被退回：处理时出错（{}）", detail("message")),
-            other => format!("被退回：{other}"),
+            "conflict" => "被拒：和主干冲突".to_string(),
+            "hook" => format!("被拒：hook 不放行。{}", detail("message")),
+            "missing" => "被拒：主干上已经没有要撤回的那个提交了".to_string(),
+            "error" => format!("被拒：处理时出错（{}）", detail("message")),
+            other => format!("被拒：{other}"),
         },
     };
     let ok = matches!(state.as_str(), "landed" | "noop" | "waiting" | "queued");
@@ -401,6 +401,7 @@ mod tests {
         let (_, out) = settle(base.clone(), rejected);
         assert_eq!(out["ok"], false);
         assert_eq!(out["error"], "rejected");
+        assert!(out["message"].as_str().unwrap().starts_with("被拒："));
         assert!(out["message"].as_str().unwrap().contains("测试没过"));
         assert!(
             !out["message"]

@@ -56,7 +56,7 @@ fn entry_state(state: &str) -> &str {
         "queued" => "排队中",
         "waiting" => "hook 说还要等",
         "landed" => "已落地",
-        "rejected" => "被退回",
+        "rejected" => "被拒",
         "canceled" => "已取消",
         "noop" => "内容已在主干里",
         other => other,

@@ -89,7 +89,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     `hold` 区分；字段名保持 `"held"` 不改）；列 `held` 前按对应工作目录核对核心附注路径，
     工作目录里已不存在的路径去掉，路径全没了的核心附注整条省略。
   - 每目录新增 **`"rejected"`** 字段（`{entry, version, reason, infra}` 或 `null`），
-    直接展示最新版本的当前退回（含尚未到边界挂入 `held` 的中途退回）；文字模式同样输出。
+    直接展示最新版本的当前被拒（含尚未到边界挂入 `held` 的中途被拒）；文字模式同样输出。
   - 目录警报带 `dir`，插件**不再**给 `text` 拼 `目录 <名>：` 前缀（由内核 `aigit status`
     统一按目录分组显示）；仓库级 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。

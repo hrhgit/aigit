@@ -198,7 +198,7 @@ pub(crate) enum QueueCmd {
         /// 最多等这么多秒；到时还在排，退出码 3
         #[arg(long, value_name = "秒")]
         timeout: Option<u64>,
-        /// hook 说还要等时也接着等，直到落了、被退回或取消
+        /// hook 说还要等时也接着等，直到落了、被拒或取消
         #[arg(long)]
         settled: bool,
     },

@@ -243,7 +243,7 @@ fn a_cancel_that_does_not_happen_says_why() {
     let r = lab.run(&lab.repo(), &["queue", "cancel", &id], &quiet, None);
     assert_eq!(r.json["data"]["state"], "rejected", "{}", r.out);
     let said = lab.text(&lab.repo(), &["queue", "cancel", &id]);
-    assert!(said.contains("已经被退回了"), "{said}");
+    assert!(said.contains("已经被拒了"), "{said}");
 
     // Asking again one that no longer waits does nothing, and says so.
     let r = lab.run(&lab.repo(), &["queue", "retry", &id], &quiet, None);

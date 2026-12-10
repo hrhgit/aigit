@@ -23,7 +23,7 @@ fn not_canceled(e: &Value) -> Option<String> {
     Some(match state {
         "canceled" => return None,
         "landed" => format!("第 {n} 号已经落地了，取消不了（landed）"),
-        "rejected" => format!("第 {n} 号已经被退回了，不用取消（rejected）{why}"),
+        "rejected" => format!("第 {n} 号已经被拒了，不用取消（rejected）{why}"),
         "noop" => format!("第 {n} 号没有要落的内容，已经结束了（noop）"),
         other => format!("第 {n} 号现在是 {other}，没有取消"),
     })
@@ -352,6 +352,7 @@ mod tests {
         assert_eq!(said["ok"], false);
         assert_eq!(said["error"], "cannot_cancel");
         assert_eq!(said["message"], why.as_str());
+        assert!(why.contains("已经被拒了"), "{why}");
         assert!(why.contains("rejected"), "{why}");
         // The request as before, at the top and in `data`.
         assert_eq!(said["state"], "rejected");

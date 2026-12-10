@@ -14,7 +14,7 @@ const PLANS = {
       的第 ${esc(ds.seq)} 版 <span class="mono">${esc(short(ds.version))}</span> 落到主干。</p>
       <p class="muted">目录 <span class="mono">${esc(ds.dir)}</span>。和在那个目录里运行 <code>aigit land</code> 发的是同一个请求，
       只是落的是页面上看到的这一版，不先记下目录里还没记的修改，也不动那个目录里的文件。</p>
-      ${ds.conflicts > 0 ? `<p class="warn">它和别的改动或主干有 ${esc(ds.conflicts)} 处冲突，和主干冲突的会被退回。</p>` : ""}`,
+      ${ds.conflicts > 0 ? `<p class="warn">它和别的改动或主干有 ${esc(ds.conflicts)} 处冲突，和主干冲突的会被拒。</p>` : ""}`,
     ok: "落地",
     req: () => ({ op: "land", change: ds.change, version: ds.version }),
   }),

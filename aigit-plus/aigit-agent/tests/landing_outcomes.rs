@@ -270,7 +270,7 @@ fn stale_stop_wait_preserves_land_env_for_new_session() {
     });
     assert!(out.status.success(), "{out:?}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!stderr.contains("落地因环境故障被退回"), "{stderr}");
+    assert!(!stderr.contains("落地因环境故障被拒"), "{stderr}");
     assert!(has_key_prefix(&scene.agent_status("a"), "land-env:"));
 }
 

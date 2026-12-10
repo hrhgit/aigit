@@ -343,7 +343,7 @@ pub fn events(cwd: &Path, since: i64, kinds: &[&str], wait: u64) -> Result<Value
 
 /// 等一个排队的请求离开队列（`aigit queue wait <号> --json`），最多 `timeout` 秒；
 /// `settled` 时 hook 说还要等也接着等。给出退出码和回答：0 落了或内容已在主干里，
-/// 1 被退回或取消（回答是错误的样子，请求在 `data.entry`），2 hook 说还要等，3 到时
+/// 1 被拒或取消（回答是错误的样子，请求在 `data.entry`），2 hook 说还要等，3 到时
 /// 还在排（`timed_out`）。没能运行 aigit、回答读不出时是错误。
 pub fn queue_wait(cwd: &Path, entry: i64, timeout: u64, settled: bool) -> Result<(i32, Value)> {
     let (entry, timeout) = (entry.to_string(), timeout.to_string());

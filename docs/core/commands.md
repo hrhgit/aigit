@@ -2,7 +2,7 @@
 
 给人和 agent 用的：`init`、`connect`、`sync`、`merge`、`land`、`status`、`new`、`close`、`abandon`、`revert`、`hold`。
 
-`aigit revert <落地提交 | 改动号>` 撤回一次落地；`aigit revert --to <提交>` 把主干退回到那个提交的内容（见 `merge.md` 的“撤回一次落地与退回到某个提交”）。两种都和 `land` 一样等结果（被拒或失败时退出码 1，需人工处理的还要等时 2），加 `--no-wait` 排上队就返回；`-m` 给撤回提交写说明。它包的是请求 `{"op":"enqueue",...}`：撤回一次落地发 `revert`（命令行给改动号时先用 `changes` 查出最近未撤回落地再发），退回到某个提交发 `to` 与必填的 `expect.main`（先读当前主干再发，对不上报 `changed`）。请求还可以带可选字段 `who`（三段名字对象 `{"name","email","machine","machine_id","agent"}`，见 `names.md`），写发起撤回的那一方；不写或写 `null` 时用中心所在仓库的本机身份。撤回一次落地因后来的落地改过同一处被退回时，命令行从主干历史算出那次落地之后、改过冲突文件的未撤回落地，按从新到旧附在报错后面（“压在上面的落地（先撤最上面的那个）：”列短提交号和标题，`--json` 的 `data` 增加 `blocking: [{"commit","change","title"}]`）。
+`aigit revert <落地提交 | 改动号>` 撤回一次落地；`aigit revert --to <提交>` 把主干退回到那个提交的内容（见 `merge.md` 的“撤回一次落地与退回到某个提交”）。两种都和 `land` 一样等结果（被拒或失败时退出码 1，需人工处理的还要等时 2），加 `--no-wait` 排上队就返回；`-m` 给撤回提交写说明。它包的是请求 `{"op":"enqueue",...}`：撤回一次落地发 `revert`（命令行给改动号时先用 `changes` 查出最近未撤回落地再发），退回到某个提交发 `to` 与必填的 `expect.main`（先读当前主干再发，对不上报 `changed`）。请求还可以带可选字段 `who`（三段名字对象 `{"name","email","machine","machine_id","agent"}`，见 `names.md`），写发起撤回的那一方；不写或写 `null` 时用中心所在仓库的本机身份。撤回一次落地因后来的落地改过同一处被拒时，命令行从主干历史算出那次落地之后、改过冲突文件的未撤回落地，按从新到旧附在报错后面（“压在上面的落地（先撤最上面的那个）：”列短提交号和标题，`--json` 的 `data` 增加 `blocking: [{"commit","change","title"}]`）。
 
 偏向给程序用的命令：`publish`、`events`、`ls`、`show`、`dirs`、`hold`、`queue ls|run|retry|cancel|wait`、`plugin ls|run|add|remove`、`request`。除 `request` 默认输出 JSON 外，其余所有命令默认都输出给人看的中文文字，加 `--json` 才输出固定字段的 JSON（字段只加不改）。所有命令都接受全局选项 `-C <目录>`（在指定目录运行）和 `--json`。插件当命令用时（`aigit <插件> …`），`--json` 写在插件名前面也交给插件，`aigit --json <插件> …` 和 `aigit <插件> --json …` 一样；两处都写了只交一个。
 

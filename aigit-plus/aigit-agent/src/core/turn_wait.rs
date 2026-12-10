@@ -79,7 +79,7 @@ pub(super) fn settle_boundary(
         && state.landing.reported_env_entry != Some(env_fault.entry)
     {
         eprintln!(
-            "aigit-agent: 落地因环境故障被退回（{}），已记入警报，先放行回合结束",
+            "aigit-agent: 落地因环境故障被拒（{}），已记入警报，先放行回合结束",
             env_fault.shown
         );
         state.landing.reported_env_entry = Some(env_fault.entry);

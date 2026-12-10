@@ -243,11 +243,11 @@ fn revert_hook_guard_head_error_and_unified_text() {
         "rollback line must include detail.message: {qls_out}"
     );
 
-    // `events` text for rejected revert/rollback says `撤回请求被退回`, not `落地请求被退回`.
+    // `events` text for rejected revert/rollback says `撤回请求被拒`, not `落地请求被拒`.
     let (code, ev_out, ev_err) = raw_aigit(&lab, &repo, &["events", "--kind", "rejected"], &[]);
     assert_eq!(code, 0, "{ev_err}");
-    assert!(ev_out.contains("撤回请求被退回"), "{ev_out}");
-    assert!(!ev_out.contains("落地请求被退回"), "{ev_out}");
+    assert!(ev_out.contains("撤回请求被拒"), "{ev_out}");
+    assert!(!ev_out.contains("落地请求被拒"), "{ev_out}");
 }
 
 #[test]

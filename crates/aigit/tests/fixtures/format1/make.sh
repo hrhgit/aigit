@@ -123,7 +123,7 @@ aigit_old -C "$REPO" queue run >/dev/null
 rm -f "$REPO/.git/aigit/hooks/pre-land"
 aigit_old -C "$WT1" abandon >/dev/null
 
-# 5. 一次并不上被退回的落地（c_conflict）
+# 5. 一次并不上被拒的落地（c_conflict）
 aigit_old -C "$REPO" connect "$WT2" --name wt2 >/dev/null
 printf 'conflict from wt1\n' >"$WT1/conflict.txt"
 PUB_CF="$(aigit_old -C "$WT1" publish --title "conflict change" --json)"

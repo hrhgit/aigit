@@ -364,7 +364,7 @@ pub fn text(value: &Value) -> String {
         if let Some(rej) = dir["rejected"].as_object() {
             let entry = rej.get("entry").and_then(Value::as_i64).unwrap_or(0);
             let reason = rej.get("reason").and_then(Value::as_str).unwrap_or("");
-            lines.push(format!("  最近落地被退回（#{entry}）：{reason}"));
+            lines.push(format!("  最近落地被拒（#{entry}）：{reason}"));
         }
         if dir["woken"]["ok"] == false {
             let why = dir["woken"]["why"].as_str().unwrap_or("");

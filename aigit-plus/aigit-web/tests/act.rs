@@ -194,7 +194,7 @@ fn wrong_token_or_origin_is_refused_and_nothing_happens() {
     assert_ne!(main_tree(&lab), tree);
 }
 
-/// 命令失败时，页面拿到原因：落地被退回（和主干冲突）、命令自己报错、请求不对。撤回也走
+/// 命令失败时，页面拿到原因：落地被拒（和主干冲突）、命令自己报错、请求不对。撤回也走
 /// 同一个接口，成了主干退回原来的内容。
 #[test]
 fn when_a_command_fails_the_page_gets_the_reason() {
@@ -216,6 +216,10 @@ fn when_a_command_fails_the_page_gets_the_reason() {
     assert_eq!(out["ok"], false, "{out}");
     assert_eq!(out["error"], "rejected");
     assert_eq!(out["entry"]["reason"], "conflict", "{out}");
+    assert!(
+        out["message"].as_str().unwrap().starts_with("被拒："),
+        "{out}"
+    );
     assert!(out["message"].as_str().unwrap().contains("冲突"), "{out}");
     let rejected = out["entry"]["entry"].clone();
 
@@ -232,7 +236,7 @@ fn when_a_command_fails_the_page_gets_the_reason() {
     assert_eq!(out["command"], "aigit queue retry 999");
     let (_, out) = act(addr, &token, &json!({"op": "cancel", "entry": 999}));
     assert_eq!(out["ok"], false, "{out}");
-    // 已经退回的请求取消不了：命令退出码 1、不带话，页面照样拿到原因。
+    // 已经被拒的请求取消不了：命令退出码 1、不带话，页面照样拿到原因。
     let (_, out) = act(addr, &token, &json!({"op": "cancel", "entry": rejected}));
     assert_eq!(out["ok"], false, "{out}");
     assert!(

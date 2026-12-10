@@ -314,7 +314,7 @@ fn superseded_rejection_uses_last_entry_state_beyond_200_event_window() {
         "superseded rejection must not reappear outside 200-event window: {cli_land}"
     );
     let text = lab.text(&w, &["status", "--no-plugins"]);
-    assert!(!text.contains("被退回"), "{text}");
+    assert!(!text.contains("被拒"), "{text}");
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn stale_rejection_hidden_after_new_version_or_external_landing() {
             .any(|e| e["kind"] == "rejected")
     };
     assert!(has_rej(&lab.quiet(&w, &["status", "--no-plugins"])));
-    assert!(lab.text(&w, &["status", "--no-plugins"]).contains("被退回"));
+    assert!(lab.text(&w, &["status", "--no-plugins"]).contains("被拒"));
 
     // 2. Publish V2 without landing -> V1's rejection is stale and MUST NOT appear in `status`.
     lab.set_line(&w, "f.txt", 2, "v2");
@@ -379,7 +379,7 @@ fn stale_rejection_hidden_after_new_version_or_external_landing() {
     );
     let txt_v2 = lab.text(&w, &["status", "--no-plugins"]);
     assert!(
-        !txt_v2.contains("被退回"),
+        !txt_v2.contains("被拒"),
         "text status must hide V1 rejection after V2: {txt_v2}"
     );
 
@@ -407,7 +407,7 @@ fn stale_rejection_hidden_after_new_version_or_external_landing() {
     );
     let txt_landed = lab.text(&w, &["status", "--no-plugins"]);
     assert!(
-        !txt_landed.contains("被退回"),
+        !txt_landed.contains("被拒"),
         "text status must hide V2 rejection once landed: {txt_landed}"
     );
 }

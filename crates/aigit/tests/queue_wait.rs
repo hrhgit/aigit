@@ -9,7 +9,7 @@ use std::fs;
 use std::time::{Duration, Instant};
 
 // 166. `aigit queue wait <号>` 等一个请求离开队列，和 `land` 等的一样：落了退出码
-// 0，hook 说还要等 2，被退回报 `rejected`；`--settled` 时还要等也接着等，
+// 0，hook 说还要等 2，被拒报 `rejected`；`--settled` 时还要等也接着等，
 // `--timeout` 到了还在排，退出码 3、`timed_out`。号不存在报 `not_found`。
 #[test]
 fn queue_wait_waits_for_one_request() {

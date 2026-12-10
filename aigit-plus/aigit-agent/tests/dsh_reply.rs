@@ -30,7 +30,7 @@ fn can_reply_and_render_cover_every_moment_and_reply() {
             reason: "请先读一遍再写".into(),
         },
         Reply::Continue {
-            reason: "落地被退回，请继续处理".into(),
+            reason: "落地被拒，请继续处理".into(),
         },
     ];
 

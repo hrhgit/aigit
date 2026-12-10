@@ -20,10 +20,10 @@ pub fn rejection(entry: &Value) -> String {
     };
     let msg = text(&entry["detail"]["message"]);
     match entry["reason"].as_str().unwrap_or("") {
-        "hook" => format!("{what}被退回：hook 不放行。{msg}"),
-        "error" => format!("{what}被退回：处理时出错（{msg}）。可以再试一次"),
-        _ if !msg.is_empty() => format!("{what}被退回：{msg}"),
-        other => format!("{what}被退回：{other}"),
+        "hook" => format!("{what}被拒：hook 不放行。{msg}"),
+        "error" => format!("{what}被拒：处理时出错（{msg}）。可以再试一次"),
+        _ if !msg.is_empty() => format!("{what}被拒：{msg}"),
+        other => format!("{what}被拒：{other}"),
     }
 }
 
