@@ -26,7 +26,7 @@
 | `candidate` | `land`/`revert` 为改动号；`rollback` 为 `null` | 做好新候选（含主干动后重做） | `entry`、`version`、`candidate`、`main` |
 | `waiting` | 同上 | 有检查程序对排着的条目的候选或版本写了 `pending` 结论 | `entry`、`kind`、`version`、`message`、`by`（检查程序名，`hooks/pre-land` 为 `"pre-land"`）；可选 `paths`、`auto: true`、`infra: true`、`candidate`（已有候选时） |
 | `landed` | 改动号 | 版本从不生效变为生效（含 `advance` `shared: true` 批量带入按主干先后发，及 `publish` 追认当前仍生效的先到落地；若先到落地已被撤回则不发） | `entry`（对应条目号，无本机队列记录时为 `null`）、`version`、`main`（新主干提交）、`who` |
-| `reverted` | 改动号 | 版本从生效变为不生效（含别处撤回/退回经共有主干到达；同批内的自撤只抵消本批落地，不发）；改动在失去最后一条生效落地时重开（不限原 `close_reason`），仍有其他生效落地则不重开 | `entry`（对应撤回或退回条目号，外部撤回时为 `null`）、`landing`（与表记录一致的被撤回落地提交）、`version`、`main`（撤回提交）、`reopened`（bool，是否因此重开）、`who` |
+| `reverted` | 改动号 | 版本从生效变为不生效（含别处撤回/退回经共有主干到达；同批内的自撤只抵消本批落地，不发）；因 `landed` 关闭的改动在失去最后一条生效落地时重开，仍有其他生效落地则不重开 | `entry`（对应撤回或退回条目号，外部撤回时为 `null`）、`landing`（与表记录一致的被撤回落地提交）、`version`、`main`（撤回提交）、`reopened`（bool，是否因此重开）、`who` |
 | `rejected` | `land`/`revert` 为改动号；`rollback` 为 `null` | 条目被拒 | `entry`、`kind`、`version`、`reason`、`detail`（见下节） |
 | `noop` | 同上 | 内容已在主干里或已被撤回 | `entry`、`kind`、`version`、`reason`（`"empty"`）、`detail`（`main`；撤回另带 `reverts`，退回另带 `to`） |
 | `canceled` | 同上 | 条目被取消（`cancel`、`close` 取消排着的 `land` 条目，或 `pass` 发现更新版本顶替） | `entry`、`kind`、`version`、`reason`（`"canceled"`\|`"closed"`\|`"replaced"`）；有附加信息时（如 `reason: "replaced"`）附带 `detail`（`{"by","version"}` 或 `{"landed","version"}`） |

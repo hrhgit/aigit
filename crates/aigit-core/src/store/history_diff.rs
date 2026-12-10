@@ -44,9 +44,11 @@ pub(super) fn emit_state_diff(
     let mut reopened_changes = HashSet::new();
     for ch in &lost_changes {
         if before_change_live.contains(ch) && !landings::change_has_live_landing(db, ch)? {
+            // Keep `close_reason='landed'` to preserve `formal/queue-v3-golden.jsonl`
+            // Scenario #18 (`closed_change_refused`) and `Kernel.lean:75-84`.
             let reopened = db.execute(
                 "UPDATE changes SET state='open', closed=NULL, close_reason=NULL
-                 WHERE id=?1 AND state='closed'",
+                 WHERE id=?1 AND state='closed' AND close_reason='landed'",
                 [ch],
             )? > 0;
             if reopened {

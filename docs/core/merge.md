@@ -77,7 +77,7 @@
 
 **撤回一次落地与退回到某个提交。** 都经 `enqueue` 入队，各排各的且幂等，与落地走同一条 `pass`；它们没有“版本”，对版本说的结论不管它们：
 
-- 撤回一次落地：`{"op":"enqueue","revert":<落地提交>}`（`aigit revert <改动>` 由命令行先查 `changes` 找出最近未撤回落地再发）。撤回请求按落地提交本身检查（查 `trunk_landings`，含侧边分支的落地提交）：该提交自己没被直接撤回过就能入队，不看该版本此刻整体是否生效；同一次落地已有一条在排时回答那一条；已撤回报 `reverted`，排着时被先撤回的在 `pass` 记 `noop`。反过来三方合并冲突记 `rejected/conflict`；核对主干读到 `Aigit-Revert` 按批规则更新 `trunk_landings` 生效状态并由前后状态差记 `reverted` 事件，当改动从“有生效落地”变为“一个都没有”时一律重新打开（不限原 `close_reason`），仍有其他生效落地则不重开；关掉改动不取消它的撤回条目。
+- 撤回一次落地：`{"op":"enqueue","revert":<落地提交>}`（`aigit revert <改动>` 由命令行先查 `changes` 找出最近未撤回落地再发）。撤回请求按落地提交本身检查（查 `trunk_landings`，含侧边分支的落地提交）：该提交自己没被直接撤回过就能入队，不看该版本此刻整体是否生效；同一次落地已有一条在排时回答那一条；已撤回报 `reverted`，排着时被先撤回的在 `pass` 记 `noop`。反过来三方合并冲突记 `rejected/conflict`；核对主干读到 `Aigit-Revert` 按批规则更新 `trunk_landings` 生效状态并由前后状态差记 `reverted` 事件，因 `landed` 关闭的改动在失去最后一条生效落地时重新打开（仍有其他生效落地则不重开）；关掉改动不取消它的撤回条目。
 - 退回到某个提交：`{"op":"enqueue","to":<提交>,"expect":{"main":<当前主干>}}`（`aigit revert --to <提交>` 先读主干再发）。`expect.main` 必填，对不上（含不存在的提交）报 `changed`；`<提交>` 不在第一父提交线报 `not_on_main`（第一父提交线仍定退回边界的先后），就是主干报 `empty`；同目标与范围（`to`、`upto`）已有一条在排时回答那一条。把 `to..upto` 反过来并到当前主干做成单个撤回提交（带 `Aigit-Rollback`、`Aigit-Rollback-Upto` 和 `to..upto` 够得着范围内 `trunk_landings` 里每条尚未撤回落地提交的 `Aigit-Revert`，含侧边合并分支、同版双落及尚未 `publish` 的待认落地）；期间新来的落地保留，冲突整体被拒，目标或 `upto` 已不在主干历史记 `rejected/missing`，无内容变化且无生效落地记 `noop`。
 
 ### 4. 落地前看结论与排队的后台程序

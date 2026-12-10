@@ -559,7 +559,7 @@ fn assert_linear_revert_reland_stays_closed(
 }
 
 #[test]
-fn k04_non_landed_close_reason_still_reopens() {
+fn k04_non_landed_close_reason_stays_closed_per_queue_v3() {
     let (repo, store, base) = init_one("k04-reopen-reason");
     let ch2 = "42222222222222222222222222222222";
     let w1 = make_ver(&store, &repo, ch2, &base, "c.txt", "c\n", "w1", true);
@@ -580,9 +580,9 @@ fn k04_non_landed_close_reason_still_reopens() {
         "landed"
     );
     let c2 = &req(&store, json!({"op": "changes", "ids": [ch2]}))["changes"][0];
-    assert_eq!(c2["state"], "open", "{c2}");
+    assert_eq!(c2["state"], "closed", "{c2}");
     assert_eq!(
         events_of(&store, "reverted", ch2)[0]["data"]["reopened"],
-        true
+        false
     );
 }
