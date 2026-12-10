@@ -185,14 +185,6 @@ pub(crate) fn derive_root(store: &Store, git_dir: &str) -> Result<Option<PathBuf
     Ok(clean_path(&dot_git).parent().map(Path::to_path_buf))
 }
 
-/// Best-effort root path string for migrating legacy `dir:<change>` metadata.
-pub(crate) fn derive_root_string(store: &Store, git_dir: &str) -> Option<String> {
-    derive_root(store, git_dir)
-        .ok()
-        .flatten()
-        .map(|p| p.to_string_lossy().into_owned())
-}
-
 /// Locate a worktree by its `git_dir` (relative to `store.git.common`) and
 /// optional `aigit-dir-id`.
 pub(crate) fn locate_gitdir(store: &Store, git_dir: &str, id: Option<&str>) -> Location {

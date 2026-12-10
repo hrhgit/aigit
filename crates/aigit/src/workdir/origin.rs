@@ -20,14 +20,12 @@ pub(super) fn dir_id(gitdir: &Path) -> Option<String> {
 /// The changes this machine's work directories are at work on, excluding those
 /// with a landing in line.
 pub(super) fn attached_here(store: &Store) -> Result<Vec<LocalOrigin>> {
-    crate::compat::migrate_legacy_dir_meta(store)?;
     let machine = store.machine_id()?;
     store.attached_on(&machine)
 }
 
 /// The open changes the work directory with `dir_id` on this machine is at work on.
 pub(super) fn attached_to(store: &Store, dir_id: &str) -> Result<Vec<String>> {
-    crate::compat::migrate_legacy_dir_meta(store)?;
     let machine = store.machine_id()?;
     store.attached_to(&machine, dir_id)
 }

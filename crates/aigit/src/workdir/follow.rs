@@ -4,7 +4,7 @@
 use super::WorkDir;
 use super::finalize::FinalizeOutcome;
 use super::snapshot::{INDEX, SnapshotScope};
-use super::state::{Following, Merging, recorded_branch_matches};
+use super::state::{Following, Merging};
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
 use aigit_core::error::Result;
@@ -121,10 +121,7 @@ impl WorkDir {
         let on_main = cur_branch.as_deref() == Some(main_ref.as_str());
         let seen_ok =
             !on_main || store.meta(&seen_key(store))?.as_deref() == Some(cur_head.as_str());
-        if cur_head != run.head
-            || !recorded_branch_matches(run.branch.as_deref(), cur_branch.as_deref(), &main_ref)
-            || !seen_ok
-        {
+        if cur_head != run.head || run.branch.as_deref() != cur_branch.as_deref() || !seen_ok {
             self.state.following = None;
             self.save()?;
             if who == Who::User {

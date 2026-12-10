@@ -86,10 +86,9 @@ fn status_asks_only_the_plugins_registered_for_it() {
     let removed = lab.ok(&repo, &["plugin", "remove", "seen", "--status"]);
     assert_eq!(removed["changed"], true, "{removed}");
     std::fs::remove_file(lab.data().join("hooks").join("status")).unwrap();
-    // Nobody at the point any more: before it, every plugin at the other
-    // two was asked, and still is (transitional, `plugin_status.rs`).
+    // Nobody at the `status` point any more: `aigit status` asks no one.
     let st = lab.ok(&dir, &["status"]);
-    assert_eq!(names(&st), ["told"], "{st}");
+    assert!(names(&st).is_empty(), "{st}");
 }
 
 fn path_with(lab: &Lab, dir: &Path) -> String {

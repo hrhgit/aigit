@@ -28,7 +28,7 @@ fn assert_no_local_meta(st: &Value) {
     );
 }
 
-/// W03 #3: `aigit-work.json` omits `title`/`labels` (legacy keys ignored on read);
+/// W03 #3: `aigit-work.json` omits `title`/`labels`;
 /// `dirs`, `show`, and `status` always agree with the center after external updates.
 #[test]
 fn dirs_and_show_share_center_title_and_labels_without_local_drift() {
@@ -51,13 +51,6 @@ fn dirs_and_show_share_center_title_and_labels_without_local_drift() {
     }));
     assert_eq!(r.code, 0, "{}", r.out);
 
-    // Inject legacy title/labels into aigit-work.json: ignored on read.
-    let wf = work_json_path(&lab, &w1);
-    let mut raw = read_work_json(&lab, &w1);
-    raw["title"] = json!("STALE-LOCAL");
-    raw["labels"] = json!({"env": "stale"});
-    fs::write(&wf, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
-
     let shown = lab.ok(&repo, &["show", &c1]);
     let dirs = lab.ok(&repo, &["dirs"]);
     let w1_dir = dirs["dirs"]
@@ -71,7 +64,7 @@ fn dirs_and_show_share_center_title_and_labels_without_local_drift() {
     assert_eq!(w1_dir["title"], shown["change"]["title"]);
     assert_eq!(w1_dir["labels"], shown["version"]["labels"]);
 
-    // Plain sync keeps center's T2 / env=new and drops legacy keys on save.
+    // Plain sync keeps center's T2 / env=new without writing local title/labels.
     lab.set_line(&w1, "f.txt", 3, "v3");
     let synced = lab.ok(&w1, &["sync"]);
     assert_eq!(synced["status"]["change"]["title"], "T2", "{synced}");

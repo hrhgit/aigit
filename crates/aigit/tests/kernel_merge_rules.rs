@@ -174,10 +174,9 @@ fn status_syncs_rules_under_no_lib_and_include_if() {
     }
 }
 
-// #6: 并发切换合并规则时，旧规则下刚算完的 merge-tree 不会投毒新规则的 merges 缓存，
-// 且旧格式中心（缺 merges.rules 列）打开时能自动迁移重建缓存表。
+// #6: 并发切换合并规则时，旧规则下刚算完的 merge-tree 不会投毒新规则的 merges 缓存。
 #[test]
-fn concurrent_rule_switch_cannot_poison_merges_cache_and_old_table_migrates() {
+fn concurrent_rule_switch_cannot_poison_merges_cache() {
     let mut lab = Lab::new("rules-poison");
     lab.env.push(("AIGIT_NO_RUNNER".into(), "1".into()));
     let repo = lab.repo();
@@ -313,34 +312,6 @@ fn concurrent_rule_switch_cannot_poison_merges_cache_and_old_table_migrates() {
     lab.settle();
     let shown = lab.quiet(&repo, &["show", w2_change]);
     assert_eq!(shown["queue"]["state"], "landed", "{shown}");
-
-    // Old center migration: downgrade `merges` to pre-#6 layout without `rules` column and reset user_version.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute_batch(
-        "DROP TABLE merges;
-         CREATE TABLE merges(
-           base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
-           tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
-           PRIMARY KEY(base, ours, theirs));
-         INSERT INTO merges VALUES('b','o','t','x','[\"f.txt\"]',1);
-         PRAGMA user_version=1;",
-    )
-    .unwrap();
-    drop(db);
-    lab.ok(&repo, &["ls"]);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    let has_rules: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('merges') WHERE name='rules')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(has_rules, "merges.rules must be migrated on open");
-    let rows_left: i64 = db
-        .query_row("SELECT COUNT(*) FROM merges", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(rows_left, 0, "untagged old merges rows must be discarded");
 }
 
 fn enable_fallback_mode(lab: &mut Lab, mode: &str) {

@@ -206,7 +206,7 @@ impl WorkDir {
     /// Open a work directory whose `(root, gitdir)` are already resolved, unless
     /// someone is at work in that directory: a command is running there
     /// (`CommandBusy`), or one holds it (`aigit hold`, including waiting `land`
-    /// PID holds or legacy `aigit-wait.lock` during rolling upgrade) (`Occupied`).
+    /// PID holds) (`Occupied`).
     pub(crate) fn open_if_free_at(
         store: &Store,
         root: PathBuf,
@@ -215,7 +215,7 @@ impl WorkDir {
         let Some(lock) = LockGuard::try_take(&gitdir.join(LOCK))? else {
             return Ok(TryOpen::CommandBusy);
         };
-        if crate::compat::legacy_wait_lock_held(&gitdir)? || hold::held(&gitdir) {
+        if hold::held(&gitdir) {
             return Ok(TryOpen::Occupied);
         }
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(

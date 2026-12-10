@@ -1,14 +1,14 @@
-//! SQLite schema DDL, version mark, migration entry, and connection setup.
-use super::db::{fnv, fnv_more, meta_new};
-use crate::error::Result;
+//! SQLite schema DDL, format check, version mark, and connection setup.
+use super::db::{fnv, meta_get, meta_new};
+use crate::error::{Result, err};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use std::path::Path;
 use std::time::Duration;
 
-/// Raised only for a change an older program must not read; then the
-/// transitional steps in `store/compat.rs` go.
-pub(super) const FORMAT: &str = "1";
+/// Data directory format version.
+/// 格式 2 是 2026-12-09 定的；以后再有旧程序不能读的改动才提。
+pub(super) const FORMAT: &str = "2";
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS merges(
 CREATE TABLE IF NOT EXISTS origins(
   change_id TEXT PRIMARY KEY, dir TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL,
   machine TEXT, path TEXT, dir_id TEXT, git_dir TEXT, attached INTEGER NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS origins_attached ON origins(machine, dir_id) WHERE attached=1;
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS diffs(
   a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,
@@ -90,35 +91,68 @@ CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
 CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 ";
 
-/// Indexes over columns an older center gains only in `store/compat.rs`: made
-/// after the migration steps, so that an older center has those columns.
-pub(crate) const LATE_INDEXES: &str = "
-CREATE INDEX IF NOT EXISTS origins_attached ON origins(machine, dir_id) WHERE attached=1;
-";
-
-/// What `SCHEMA` and the migration steps (`store/compat.rs`) together are, in
-/// the 31 bits SQLite keeps for it (`user_version`).
+/// What `SCHEMA` is, in the 31 bits SQLite keeps for it (`user_version`).
 pub(crate) fn schema_mark() -> i64 {
-    let h = fnv_more(fnv(SCHEMA.as_bytes()), b"\0");
-    let h = super::compat::hash_steps(h);
-    let h = fnv_more(fnv_more(h, LATE_INDEXES.as_bytes()), b"\0");
-    (h & 0x7fff_ffff) as i64
+    (fnv(SCHEMA.as_bytes()) & 0x7fff_ffff) as i64
 }
 
-/// Create/upgrade schema tables, run column migrations and backfills, and
-/// update `PRAGMA user_version` in one atomic transaction. If a power cut
-/// loses this transaction before it reaches disk, `user_version` stays at the
-/// old mark and the next open runs the migration again cleanly.
+/// Refuse a data directory whose `meta["format"]` is not `FORMAT`.
+pub(super) fn check_format(format: Option<&str>) -> Result<()> {
+    if format == Some(FORMAT) {
+        return Ok(());
+    }
+    let text = match format {
+        Some("1") => {
+            "这个中心是旧格式（1），这一版 aigit 只认格式 2。升级旧中心的代码还没放进这一版；在那之前请用旧版的 aigit 打开它。"
+                .to_string()
+        }
+        Some(v) if !v.is_empty() => format!("数据目录的格式是 {v}，这个程序只认 {FORMAT}。"),
+        Some(_) => format!("数据目录的格式是 空，这个程序只认 {FORMAT}。"),
+        None => format!("数据目录的格式是 无，这个程序只认 {FORMAT}。"),
+    };
+    err("format", text)
+}
+
+/// Before `Store::init` touches an existing `state.db`, verify its `meta.format`
+/// without switching journal mode or writing anything. An empty SQLite file
+/// with no tables (e.g. from an interrupted `init`) is allowed to proceed.
+pub(super) fn check_existing_db_format(dir: &Path) -> Result<()> {
+    let db = open_raw(dir)?;
+    let has_meta: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_meta {
+        let format = meta_get(&db, "format")?;
+        return check_format(format.as_deref());
+    }
+    let any_table: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+        [],
+        |r| r.get(0),
+    )?;
+    if any_table {
+        return check_format(None);
+    }
+    Ok(())
+}
+
+/// Create any missing tables and indexes (`IF NOT EXISTS`) and update
+/// `PRAGMA user_version` in one atomic transaction. If a power cut loses this
+/// transaction before it reaches disk, `user_version` stays at the old mark
+/// and the next open runs it again cleanly.
 pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
     tx.execute_batch(SCHEMA)?;
-    super::compat::apply(&tx)?;
-    super::compat::mark_dir_meta_migrated_if_clean(&tx)?;
-    tx.execute_batch(LATE_INDEXES)?;
-    tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     if write_format {
-        meta_new(&tx, "format", FORMAT)?;
+        if let Some(existing) = meta_get(&tx, "format")? {
+            check_format(Some(&existing))?;
+        } else {
+            meta_new(&tx, "format", FORMAT)?;
+        }
     }
+    tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     tx.commit()?;
     Ok(())
 }
@@ -127,11 +161,17 @@ pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
 /// A command writes a few pages; a fold waits on the disk twice.
 const LOG_PAGES: u32 = 64;
 
-pub(super) fn connect(dir: &Path) -> Result<Connection> {
+/// Open `state.db` without changing its journal mode or writing anything.
+pub(super) fn open_raw(dir: &Path) -> Result<Connection> {
     let db = Connection::open(dir.join("state.db"))?;
     db.busy_timeout(Duration::from_secs(60))?;
     // A command asks the same few questions many times over.
     db.set_prepared_statement_cache_capacity(64);
+    Ok(db)
+}
+
+/// Configure WAL mode and checkpoint policy on an already-opened connection.
+pub(super) fn configure_wal(db: &Connection) -> Result<()> {
     let _: String = db.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
     db.execute_batch("PRAGMA synchronous=NORMAL;")?;
     // Every command is a process of its own. The last one out would fold
@@ -141,5 +181,15 @@ pub(super) fn connect(dir: &Path) -> Result<Connection> {
     // first one in reads all of it to know what is in it.
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     db.execute_batch(&format!("PRAGMA wal_autocheckpoint={LOG_PAGES};"))?;
+    Ok(())
+}
+
+pub(super) fn connect(dir: &Path) -> Result<Connection> {
+    let db = open_raw(dir)?;
+    configure_wal(&db)?;
     Ok(db)
 }
+
+#[cfg(test)]
+#[path = "schema_tests.rs"]
+mod tests;

@@ -3,7 +3,7 @@
 use super::done::reached_main;
 use super::finalize::FinalizeOutcome;
 use super::follow::FollowOutcome;
-use super::state::{Following, encode_branch};
+use super::state::Following;
 use super::{WorkDir, ask, git_busy, strings, text};
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
@@ -257,7 +257,7 @@ fn apply_catch_up(
             main,
             base: base.to_string(),
             head: head.to_string(),
-            branch: encode_branch(wd.branch()?),
+            branch: wd.branch()?,
             from: tree,
             to: merged,
         };

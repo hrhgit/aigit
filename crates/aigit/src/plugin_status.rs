@@ -6,11 +6,9 @@
 //! --json`, at most `aigit.pluginStatusTimeout` each (default 2s). A
 //! program not found, that cannot start, runs too long, fails, or says no
 //! JSON object, is said with `ok: false` and why, never skipped.
-use crate::plugin;
 use aigit_core::error::Result;
-use aigit_core::{Store, hook, queue};
+use aigit_core::{Store, hook};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -55,30 +53,7 @@ pub fn path_warnings(store: &Store) -> Value {
 
 /// The programs to ask: those at the point `status`.
 fn programs(store: &Store) -> Result<Vec<hook::Program>> {
-    let found = hook::programs(store, POINT, KEY)?;
-    if !found.is_empty() {
-        return Ok(found);
-    }
-    legacy(store)
-}
-
-/// Transitional: before the point `status`, every plugin registered at
-/// `aigit.preLand` or `aigit.onEvent` was asked. Where nothing at all is
-/// registered at `status` (no plugin has been installed again since), they
-/// still are. Remove once every aigit-plus plugin's `install` registers at
-/// `status` (it does from 2026-12-08) and the repositories in use have run
-/// `install` again: after 2027-03-01.
-fn legacy(store: &Store) -> Result<Vec<hook::Program>> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for (point, key) in [(queue::POINT, queue::KEY), (plugin::POINT, plugin::KEY)] {
-        for program in hook::programs(store, point, key)? {
-            if !program.name.is_empty() && seen.insert(program.name.clone()) {
-                out.push(program);
-            }
-        }
-    }
-    Ok(out)
+    hook::programs(store, POINT, KEY)
 }
 
 fn has_status_file(data_dir: &Path, program: &hook::Program) -> bool {

@@ -1,6 +1,6 @@
-//! Plugin event subscriptions (`aigit.<name>.events`), unified `legacy` status
-//! discovery, bare-repo `aigit status`, and `status.json` fast path
-//! (`docs/plugins/on-event.md`, `docs/plugins/status.md`, W18, followups #83).
+//! Plugin event subscriptions (`aigit.<name>.events`), bare-repo
+//! `aigit status`, and `status.json` fast path (`docs/plugins/on-event.md`,
+//! `docs/plugins/status.md`, W18, followups #83).
 mod common;
 
 use common::Lab;
@@ -141,35 +141,6 @@ fn on_event_subscription_skips_unmatched_events_and_advances_cursor() {
         "plugin should be spawned once for the landing"
     );
     lab.settle();
-}
-
-#[test]
-fn legacy_plugin_status_reports_config_key_and_unified_bad_name() {
-    let lab = Lab::new("legacy-status");
-    let repo = lab.repo();
-    // Register directly in `aigit.onEvent` with no `aigit.status` so `legacy()` is used.
-    lab.git(&repo, &["config", "--add", "aigit.onEvent", "../bad"]);
-    lab.git(&repo, &["config", "--add", "aigit.onEvent", "ghost"]);
-
-    let st = lab.quiet(&repo, &["status"]);
-    let plugins = st["plugins"].as_array().unwrap();
-    assert_eq!(plugins.len(), 2, "{st}");
-
-    let bad = plugins.iter().find(|p| p["name"] == "../bad").unwrap();
-    assert_eq!(bad["ok"], false, "{bad}");
-    let bad_err = bad["error"].as_str().unwrap();
-    assert!(
-        bad_err.contains("aigit.onEvent") && bad_err.contains("只能是字母、数字和 - _ ."),
-        "legacy bad name must go through hook::programs with config key: {bad_err}"
-    );
-
-    let ghost = plugins.iter().find(|p| p["name"] == "ghost").unwrap();
-    assert_eq!(ghost["ok"], false, "{ghost}");
-    let ghost_err = ghost["error"].as_str().unwrap();
-    assert!(
-        ghost_err.contains("aigit.onEvent"),
-        "legacy missing plugin must include config key: {ghost_err}"
-    );
 }
 
 #[test]

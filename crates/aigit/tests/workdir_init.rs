@@ -110,7 +110,6 @@ fn one_directory_on_main_is_enough() {
         assert_eq!(lab.status(&repo), "");
         assert_eq!(r["work"]["closed"], "landed");
         assert_eq!(r["work"]["behind"], false);
-        assert_eq!(r["work"]["parked"], false, "still said, for who reads it");
     }
     assert_eq!(lab.commits_on_main(), 3);
     assert_eq!(
@@ -569,4 +568,32 @@ fn connect_emits_dir_connected_event_with_fields() {
     let ev_text = lab.text(&repo, &["events", "--kind", "dir_connected"]);
     assert!(ev_text.contains("接入工作目录"), "{ev_text}");
     assert!(ev_text.contains("aigit/custom"), "{ev_text}");
+}
+
+#[test]
+fn cli_status_and_init_refuse_format_1_without_touching_db() {
+    let lab = Lab::empty("cli-format-1");
+    let repo = lab.repo();
+    lab.git(&repo, &["init", "-q", "-b", "main"]);
+    lab.write(&repo, "f.txt", "a\n");
+    lab.git(&repo, &["add", "."]);
+    lab.git(&repo, &["commit", "-q", "-m", "init"]);
+    let data = repo.join(".git/aigit");
+    std::fs::create_dir_all(&data).unwrap();
+    let db_path = data.join("state.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO meta(key, value) VALUES('format', '1');",
+    )
+    .unwrap();
+    drop(conn);
+    let before = std::fs::read(&db_path).unwrap();
+    for args in [&["status", "--no-plugins"][..], &["init"][..]] {
+        let r = lab.run(&repo, args, &[], None);
+        assert_eq!(r.code, 1, "{args:?}: {}", r.out);
+        assert_eq!(r.json["error"], "format", "{args:?}: {}", r.out);
+        assert!(r.json["message"].as_str().unwrap().contains("旧格式（1）"));
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+    }
 }

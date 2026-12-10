@@ -2,8 +2,7 @@
 //! the center does not know (plus `change`, a local cache aligned against
 //! center `origins.attached` on `WorkDir::load`).
 //!
-//! Title and labels live only in the center (`changes`/`versions`); legacy
-//! `title`/`labels` fields in older `aigit-work.json` files are ignored on read.
+//! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
 use super::origin::{attached_to, dir_id};
 use super::scan::has_markers;
@@ -223,33 +222,11 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Check whether `cur_branch` matches a branch recorded in `Following`/`Merging`.
-pub(super) fn recorded_branch_matches(
-    recorded: Option<&str>,
-    cur_branch: Option<&str>,
-    main_ref: &str,
-) -> bool {
-    match recorded {
-        Some("") => cur_branch.is_none(),
-        Some(b) => cur_branch == Some(b),
-        None => match cur_branch {
-            None => true,
-            Some(b) => b == main_ref || b.starts_with("refs/heads/aigit/"),
-        },
-    }
-}
-
-/// Encode `cur_branch` for persistence in `Following`/`Merging`:
-/// `Some(name)` for a branch, `Some("")` for detached HEAD.
-pub(super) fn encode_branch(cur_branch: Option<String>) -> Option<String> {
-    Some(cur_branch.unwrap_or_default())
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Merging {
     pub main: String,
     pub head: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Full branch ref name (`refs/heads/...`), or `None` when HEAD was detached.
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
@@ -260,7 +237,7 @@ pub struct Following {
     pub main: String,
     pub base: String,
     pub head: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Full branch ref name (`refs/heads/...`), or `None` when HEAD was detached.
     pub branch: Option<String>,
     pub from: String,
     pub to: String,
@@ -467,13 +444,14 @@ mod tests {
     }
 
     #[test]
-    fn legacy_title_and_labels_are_ignored_and_catch_up_error_matches_main() {
-        let legacy: State = serde_json::from_str(
-            r#"{"change":"c1","title":"old","labels":{"a":"1"},"catch_up_error":"boom"}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy.change.as_deref(), Some("c1"));
-        assert_eq!(legacy.catch_up_error.visible("m1", false, false), None);
+    fn catch_up_error_matches_main_while_behind() {
+        let missing_main: State =
+            serde_json::from_str(r#"{"change":"c1","catch_up_error":"boom"}"#).unwrap();
+        assert_eq!(missing_main.change.as_deref(), Some("c1"));
+        assert_eq!(
+            missing_main.catch_up_error.visible("m1", false, false),
+            None
+        );
 
         let mut st = State::default();
         st.catch_up_error.set("err", "m1");

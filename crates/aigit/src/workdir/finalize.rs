@@ -2,7 +2,7 @@
 //! main (delegating `aigit.main` moves to `mirror::branch::advance`).
 use super::WorkDir;
 use super::apply::IndexReset;
-use super::state::{Merging, encode_branch, recorded_branch_matches};
+use super::state::Merging;
 use crate::mirror::{self, Advance, AdvanceOutcome, Checkout, Who};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Error, Result, err};
@@ -133,7 +133,7 @@ impl WorkDir {
     /// The files contain `main` now; HEAD is yet to say so (`finalize`).
     pub(super) fn merging_in(&mut self, main: String, auto: bool) -> Result<()> {
         let head = self.head()?;
-        let branch = encode_branch(self.branch()?);
+        let branch = self.branch()?;
         self.state.merging = Some(Merging {
             main,
             head,
@@ -197,8 +197,7 @@ impl WorkDir {
         }
         let (head, branch) = self.position()?;
         let main_ref = mirror::branch::branch_ref(store);
-        let stale_branch =
-            !recorded_branch_matches(m.branch.as_deref(), branch.as_deref(), &main_ref);
+        let stale_branch = m.branch.as_deref() != branch.as_deref();
         let stale_head = !store.git.is_ancestor(&m.head, &head)?
             || ((who == Who::Follow || m.auto) && head != m.head);
         if stale_branch || stale_head {

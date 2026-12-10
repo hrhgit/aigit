@@ -159,13 +159,23 @@ exit 0
     );
     // 4. Missing plugin (`ghost`) is registered without any executable on PATH.
 
-    lab.ok(&repo, &["plugin", "add", "slow", "--pre-land"]);
+    lab.ok(&repo, &["plugin", "add", "slow", "--pre-land", "--status"]);
     lab.ok(
         &repo,
-        &["plugin", "add", "alarmed", "--pre-land", "--on-event"],
+        &[
+            "plugin",
+            "add",
+            "alarmed",
+            "--pre-land",
+            "--on-event",
+            "--status",
+        ],
     );
-    lab.ok(&repo, &["plugin", "add", "ghost", "--on-event"]);
-    lab.ok(&repo, &["plugin", "add", "garbled", "--on-event"]);
+    lab.ok(&repo, &["plugin", "add", "ghost", "--on-event", "--status"]);
+    lab.ok(
+        &repo,
+        &["plugin", "add", "garbled", "--on-event", "--status"],
+    );
 
     let st = lab.ok(&dir, &["status"]);
     let plugins = st["plugins"].as_array().expect("plugins array");
@@ -240,7 +250,7 @@ fi
 exit 0
 "#,
     );
-    lab.ok(&repo, &["plugin", "add", "quiet", "--on-event"]);
+    lab.ok(&repo, &["plugin", "add", "quiet", "--on-event", "--status"]);
     let quiet_json = lab.ok(&dir, &["status"]);
     let q = plugin_row(&quiet_json, "quiet");
     assert_eq!(q["ok"], true, "{q}");
@@ -276,7 +286,7 @@ fi
 exit 0
 "#,
         );
-        lab.ok(&repo, &["plugin", "add", name, "--on-event"]);
+        lab.ok(&repo, &["plugin", "add", name, "--on-event", "--status"]);
     }
     let t1 = Instant::now();
     let fast_st = lab.ok(&dir, &["status"]);
@@ -299,7 +309,7 @@ fi
 exit 0
 "#,
         );
-        lab.ok(&repo, &["plugin", "add", name, "--on-event"]);
+        lab.ok(&repo, &["plugin", "add", name, "--on-event", "--status"]);
     }
     let t2 = Instant::now();
     let mixed = lab.ok(&dir, &["status"]);
@@ -340,7 +350,10 @@ fi
 exit 0
 "#,
     );
-    lab.ok(&repo, &["plugin", "add", "selfie", "--on-event"]);
+    lab.ok(
+        &repo,
+        &["plugin", "add", "selfie", "--on-event", "--status"],
+    );
 
     let started = Instant::now();
     let st = lab.ok(&dir, &["status"]);

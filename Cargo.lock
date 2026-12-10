@@ -139,16 +139,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aigit-upstream"
-version = "0.1.0"
-dependencies = [
- "aigit-plugin-kit",
- "clap",
- "rusqlite",
- "serde_json",
-]
-
-[[package]]
 name = "aigit-web"
 version = "0.1.0"
 dependencies = [

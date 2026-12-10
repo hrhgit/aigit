@@ -94,14 +94,11 @@ fn unix_now() -> i64 {
 fn a_request_without_a_saved_digest_is_refused_after_upgrade() {
     let lab = Lab::new("old-request");
     let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute_batch(
-        "DROP TABLE requests;
-        CREATE TABLE requests(id TEXT PRIMARY KEY, response TEXT NOT NULL, time INTEGER NOT NULL);
-        PRAGMA user_version=1100204805;",
+    db.execute(
+        "INSERT INTO requests(id, digest, response, time) VALUES('old', '', '{}', ?1)",
+        [unix_now()],
     )
     .unwrap();
-    db.execute("INSERT INTO requests VALUES('old', '{}', ?1)", [unix_now()])
-        .unwrap();
     drop(db);
     let refused = lab.request(json!({"op": "cancel", "entry": 1, "request_id": "old"}));
     assert_eq!(refused.json["error"], "request_unknown", "{}", refused.out);

@@ -1,6 +1,6 @@
 //! Work-directory binding alignment (`origins.attached`), revert-rebind rules,
-//! `close_gone`, orphan ref cleanup, split origin columns, and legacy compat
-//! migration (W03 #1/#4/#5, W20 #1; migrated from `workdir_attached.rs` and
+//! `close_gone`, orphan ref cleanup, and split origin columns
+//! (W03 #1/#4/#5; migrated from `workdir_attached.rs` and
 //! `workdir_revert_rebind.rs`).
 mod common;
 
@@ -149,90 +149,6 @@ fn origins_reads_split_columns_and_leaves_dir_column_empty() {
         shown["dir"]["machine"]
     );
     assert_eq!(latest["changes"][0]["dir"]["path"], shown["dir"]["path"]);
-}
-
-/// W20 #1: schema backfill and legacy `meta["dir:*"]` migration both unify
-/// `origins.attached = 1` for a reverted-and-reopened open change.
-#[test]
-fn reverted_open_change_compat_migration_unifies_attached_to_one() {
-    let lab = Lab::new("bind-w20-1-reverted");
-    let repo = lab.repo();
-    let w1 = lab.connect("w1");
-    lab.set_line(&w1, "f.txt", 2, "v1");
-    lab.ok(&w1, &["publish"]);
-    let c1 = lab.change(&w1);
-    let gd1 = lab.git(&w1, &["rev-parse", "--absolute-git-dir"]);
-    let id1: String = db(&lab)
-        .query_row(
-            "SELECT dir_id FROM origins WHERE change_id=?1",
-            [&c1],
-            |r| r.get(0),
-        )
-        .unwrap();
-
-    // Path A: legacy `origins` table without `attached` or `path` columns.
-    {
-        let conn = db(&lab);
-        let legacy_json =
-            json!({"machine": "m", "path": w1.to_string_lossy(), "git_dir": gd1, "id": id1})
-                .to_string();
-        conn.execute("DROP TABLE origins", []).unwrap();
-        conn.execute("CREATE TABLE origins(change_id TEXT PRIMARY KEY, dir TEXT NOT NULL, time INTEGER NOT NULL)", []).unwrap();
-        conn.execute(
-            "INSERT INTO origins VALUES(?1, ?2, 10)",
-            rusqlite::params![c1, legacy_json],
-        )
-        .unwrap();
-        conn.execute("INSERT INTO landings(main_commit, change_id, version, created) VALUES('L1', ?1, 'V1', 15)", [&c1]).unwrap();
-        conn.execute(
-            "INSERT INTO reverted(landing, main_commit, created) VALUES('L1', 'R1', 20)",
-            [],
-        )
-        .unwrap();
-        conn.execute("PRAGMA user_version = 0", []).unwrap();
-    }
-    lab.ok(&repo, &["ls"]);
-    let att_schema: i64 = db(&lab)
-        .query_row(
-            "SELECT attached FROM origins WHERE change_id=?1",
-            [&c1],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        att_schema, 1,
-        "schema migration must backfill attached=1 for reverted open change"
-    );
-
-    // Path B: legacy `meta["dir:<c>"]` migration.
-    {
-        let conn = db(&lab);
-        conn.execute("DELETE FROM origins WHERE change_id=?1", [&c1])
-            .unwrap();
-        conn.execute("DELETE FROM meta WHERE key='dir_meta_migrated'", [])
-            .unwrap();
-        conn.execute(
-            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-            rusqlite::params![
-                format!("dir:{c1}"),
-                json!({"dir": gd1, "id": id1}).to_string()
-            ],
-        )
-        .unwrap();
-    }
-    lab.ok(&repo, &["dirs"]);
-    let att_meta: i64 = db(&lab)
-        .query_row(
-            "SELECT attached FROM origins WHERE change_id=?1",
-            [&c1],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        att_meta, 1,
-        "legacy dir:* migration must set attached=1 for reverted open change"
-    );
-    assert_eq!(meta(&lab, "dir_meta_migrated").as_deref(), Some("1"));
 }
 
 #[test]

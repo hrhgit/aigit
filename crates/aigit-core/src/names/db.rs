@@ -72,8 +72,7 @@ pub(crate) fn who_or_name(row: OptWhoRow, fallback_name: &str) -> Who {
     })
 }
 
-/// The `Who` of a recorded landing (backfilled for pre-2026-12-08 rows in
-/// `store/compat.rs`).
+/// The `Who` of a recorded landing.
 pub(crate) fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
     let sql = "SELECT name, email, machine, machine_id, agent
                FROM landings WHERE main_commit=?1";

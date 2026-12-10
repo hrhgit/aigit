@@ -3,7 +3,7 @@
 //! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
 use super::{Outcome, WorkDir, ask, items};
-use crate::{compat, mainhook, mirror, notes, plugin_status};
+use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
 use aigit_core::overdue;
 use aigit_core::store::{Store, test_pause};
@@ -356,7 +356,7 @@ pub(super) fn report_with(
     } else {
         commits_under_catch_up(store, &head, &main)?
     };
-    let mut value = json!({
+    Ok(json!({
         "workdir": wd.root.to_string_lossy(),
         "branch": branch,
         "main": main,
@@ -380,9 +380,5 @@ pub(super) fn report_with(
         "status": status,
         "events": events,
         "carried": carried,
-    });
-    if let Some(map) = value.as_object_mut() {
-        compat::add_legacy_report_fields(map);
-    }
-    Ok(value)
+    }))
 }

@@ -177,7 +177,7 @@ fn pid_hold_expires_when_process_exits_and_land_uses_pid_hold_not_wait_lock() {
         assert!(gate.join("reached").exists());
         assert!(
             !gitdir.join("aigit-wait.lock").exists(),
-            "land must not create legacy aigit-wait.lock"
+            "land must not create aigit-wait.lock"
         );
         let while_waiting = lab.ok(&w2, &["hold"]);
         assert_eq!(while_waiting["held"], true, "{while_waiting}");
@@ -200,35 +200,6 @@ fn pid_hold_expires_when_process_exits_and_land_uses_pid_hold_not_wait_lock() {
         false,
         "land must release its PID hold on completion"
     );
-}
-
-#[test]
-fn legacy_wait_lock_still_blocks_spread_during_upgrade() {
-    let lab = Lab::new("hold-legacy-wait");
-    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
-    let start = lab.main();
-    let gitdir = lab.data().parent().unwrap().join("worktrees").join("w2");
-
-    let wait_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(gitdir.join("aigit-wait.lock"))
-        .unwrap();
-    wait_file.lock_shared().unwrap();
-
-    lab.set_line(&w1, "f.txt", 2, "two");
-    land(&lab, &w1);
-    assert_eq!(
-        head(&lab, &w2),
-        start,
-        "legacy aigit-wait.lock must still block spread during upgrade"
-    );
-
-    drop(wait_file);
-    lab.set_line(&w1, "f.txt", 3, "three");
-    land(&lab, &w1);
-    assert_eq!(head(&lab, &w2), lab.main());
 }
 
 #[test]

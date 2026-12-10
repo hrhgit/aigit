@@ -302,67 +302,6 @@ fn attached_origins_and_closed_idempotent_publish() {
     assert!(store_a.attached_to(&machine_a, "da").unwrap().is_empty());
 }
 
-#[test]
-fn per_center_dir_meta_migration_runs_for_each_center() {
-    let repo_a = Repo::new("center-a-dirmeta");
-    let _ = repo_a.commit("base");
-    let repo_b = Repo::new("center-b-dirmeta");
-    let _ = repo_b.commit("base");
-    let store_a = Store::init(&repo_a.dir().join(".git"), &repo_a.dir(), Some("main")).unwrap();
-    let store_b = Store::init(&repo_b.dir().join(".git"), &repo_b.dir(), Some("main")).unwrap();
-
-    // W20 #2: per-center `dir_meta_migrated` migrates BOTH centers sequentially on one thread.
-    let c1 = "aaaa1111bbbb2222cccc3333dddd4444";
-    let c2 = "bbbb1111cccc2222dddd3333eeee4444";
-    for (st, cid, ts) in [(&store_a, c1, 1_700_000_030), (&store_b, c2, 1_700_000_040)] {
-        let base = st.reconcile().unwrap();
-        let tree = st.git.tree_of(&base).unwrap();
-        let ver = st
-            .git
-            .commit_tree(
-                &tree,
-                &[&base],
-                &format!("t\n\nAigit-Change: {cid}\n"),
-                &st.git.ident(),
-                ts,
-            )
-            .unwrap();
-        request::handle(st, &json!({"op": "publish", "change": cid, "commit": ver})).unwrap();
-        assert!(st.dir_meta_migrated().unwrap());
-        st.delete_metas(&[aigit_core::store::DIR_META_MIGRATED])
-            .unwrap();
-    }
-    store_a
-        .set_meta(&format!("dir:{c1}"), r#"{"dir":"worktrees/a","id":"da"}"#)
-        .unwrap();
-    store_b
-        .set_meta(&format!("dir:{c2}"), r#"{"dir":"worktrees/b","id":"db"}"#)
-        .unwrap();
-    let machine_a = store_a.machine_id().unwrap();
-    let machine_b = store_b.machine_id().unwrap();
-    for (st, cid, mach, gd, id) in [
-        (&store_a, c1, &machine_a, "worktrees/a", "da"),
-        (&store_b, c2, &machine_b, "worktrees/b", "db"),
-    ] {
-        assert!(!st.dir_meta_migrated().unwrap());
-        let rows = st.legacy_dir_metas().unwrap();
-        assert_eq!(rows.len(), 1);
-        st.apply_legacy_dir_origins(&[aigit_core::store::LegacyOrigin {
-            key: rows[0].0.clone(),
-            change: cid.to_string(),
-            machine: mach.clone(),
-            path: Some(format!("/wt/{id}")),
-            git_dir: gd.to_string(),
-            id: Some(id.to_string()),
-        }])
-        .unwrap();
-        assert!(st.dir_meta_migrated().unwrap());
-        assert!(st.legacy_dir_metas().unwrap().is_empty());
-    }
-    assert_eq!(store_a.attached_to(&machine_a, "da").unwrap(), vec![c1]);
-    assert_eq!(store_b.attached_to(&machine_b, "db").unwrap(), vec![c2]);
-}
-
 // W11.2: 落地还只在 claims 里时就被撤回（advance(L1) -> advance(R1) -> publish(V1)），
 // settle 不能再把 L1 写成落地，也不能发 landed 事件。
 #[test]

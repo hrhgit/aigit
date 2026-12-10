@@ -8,7 +8,6 @@ mod origins;
 mod reconcile;
 mod schema;
 
-pub use compat::{DIR_META_MIGRATED, LegacyOrigin};
 pub use db::{failpoint, lock_at, now, test_pause, try_take, usable_dir};
 pub use origins::LocalOrigin;
 
@@ -18,10 +17,12 @@ pub(crate) use db::{
 };
 pub(crate) use origins::origin_json;
 pub(crate) use reconcile::landed_candidate;
-pub(crate) use schema::schema_mark;
-use schema::{FORMAT, connect, ensure_schema};
 #[cfg(test)]
-pub(crate) use schema::{LATE_INDEXES, SCHEMA};
+pub(crate) use schema::SCHEMA;
+pub(crate) use schema::schema_mark;
+use schema::{
+    check_existing_db_format, check_format, configure_wal, connect, ensure_schema, open_raw,
+};
 
 use crate::error::{Error, Result, err};
 use crate::git::Git;
@@ -88,6 +89,9 @@ impl Store {
     pub fn init(common: &Path, from: &Path, main: Option<&str>) -> Result<Store> {
         let git = Git::new(common);
         let dir = common.join("aigit");
+        if dir.join("state.db").is_file() {
+            check_existing_db_format(&dir)?;
+        }
         let set = git.config("aigit.main")?;
         let branch = if git.ref_commit(MAIN)?.is_some() {
             let branch = set.unwrap_or_else(|| "main".to_string());
@@ -184,12 +188,10 @@ impl Store {
                 "这个仓库还没有 aigit 中心，先运行 aigit init",
             );
         }
-        let db = connect(&dir)?;
+        let db = open_raw(&dir)?;
         let format = meta_get(&db, "format")?;
-        if format.as_deref() != Some(FORMAT) {
-            let text = format!("数据目录的格式是 {format:?}，这个程序只认 {FORMAT}");
-            return err("format", text);
-        }
+        check_format(format.as_deref())?;
+        configure_wal(&db)?;
         // A table that only remembers answers may be newer than this center.
         // Looked at only when the center was last brought up to another
         // `SCHEMA` than this one: reading all of it is most of an open.

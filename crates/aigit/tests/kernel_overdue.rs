@@ -286,33 +286,18 @@ fn a_command_exit_with_nothing_due_writes_nothing() {
     assert_eq!(data_version(&look), before, "said twice");
 }
 
-// 旧中心升级（含仅按 SCHEMA 文本算出的 user_version）：缺 queue.alarmed 时外置插件退出不私自开库，
-// 正常打开中心的命令补列并拉起处理程序推进队列。
+// 外置插件退出不私自开库（#12）；正常打开中心的命令在 user_version 对不上时补建缺的表并拉起处理程序推进队列。
 #[test]
-fn old_center_without_alarmed_upgrades_on_open() {
-    let lab = Lab::new("migrate-alarmed");
+fn external_plugin_does_not_open_center_while_ls_updates_schema_and_kicks_runner() {
+    let lab = Lab::new("ext-plugin-no-open");
     let (_w, _, entry) = queued(&lab, "w1", 2, "two");
     let id = entry["entry"].as_i64().unwrap();
 
-    // Recreate `queue` without `alarmed` (pre-27a3b50 layout) while keeping the queued row,
-    // and stamp `user_version` with the SCHEMA-only mark (1180315261) to prove migration
-    // does not rely on SCHEMA text changing alone.
+    // Drop the recomputable `diffs` table and reset `user_version` so opening the center
+    // leaves an observable mark (`diffs` recreated).
     let conn = db(&lab);
-    conn.execute_batch(
-        "CREATE TABLE queue_old(
-           id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
-           message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
-           detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
-           attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
-           files INTEGER);
-         INSERT INTO queue_old SELECT id, change_id, version, message, state, reason, detail,
-           candidate, main_at, attempts, enqueued, updated, files FROM queue;
-         DROP TABLE queue;
-         ALTER TABLE queue_old RENAME TO queue;
-         CREATE INDEX queue_state ON queue(state, id);
-         PRAGMA user_version=1180315261;",
-    )
-    .unwrap();
+    conn.execute_batch("DROP TABLE diffs; PRAGMA user_version=0;")
+        .unwrap();
     drop(conn);
 
     // An external plugin command does not open the center or touch SQLite on exit (#12).
@@ -320,34 +305,34 @@ fn old_center_without_alarmed_upgrades_on_open() {
     let out = lab.run(&lab.repo(), &["noop"], &[], None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     let conn = db(&lab);
-    let has_alarmed_after_ext: bool = conn
+    let has_diffs_after_ext: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='alarmed')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='diffs')",
             [],
             |r| r.get(0),
         )
         .unwrap();
     drop(conn);
     assert!(
-        !has_alarmed_after_ext,
-        "external plugin exit must not open or migrate state.db"
+        !has_diffs_after_ext,
+        "external plugin exit must not open or update state.db"
     );
 
-    // A command that opens the center migrates `queue.alarmed` and kicks the runner.
+    // A command that opens the center recreates missing tables and kicks the runner.
     let out = lab.run(&lab.repo(), &["ls"], &[], None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     let conn = db(&lab);
-    let has_alarmed: bool = conn
+    let has_diffs: bool = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='alarmed')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='diffs')",
             [],
             |r| r.get(0),
         )
         .unwrap();
     drop(conn);
-    assert!(has_alarmed, "queue.alarmed must be migrated on open");
+    assert!(has_diffs, "missing table must be recreated on open");
 
-    lab.wait_until("migrated runner to land queued entry", || {
+    lab.wait_until("runner to land queued entry", || {
         lab.entry(id)["state"] == "landed"
     });
     lab.settle();
