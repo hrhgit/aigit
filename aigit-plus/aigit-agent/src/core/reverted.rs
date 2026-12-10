@@ -1,30 +1,18 @@
-//! Reverted-landing tracking and boundary todo reconciliation (docs/plan-revert.md §4-§5).
+//! Pure in-memory reverted-landing gate and todo reconciliation (`docs/plan-revert.md` §4–§5).
 //!
-//! When a landing from this directory is reverted on main:
-//! - `on-event` records a [`RevertedLanding`] in `state.landing.reverted` and raises
-//!   `state.landing.revert_hold`.
-//! - At boundaries (`TurnEnd`, clean commit tool call, idle wake, or after `SessionEnd`),
-//!   once this directory's baseline has crossed the revert commit (or never contained
-//!   the reverted landing), [`reconcile`] hangs a `keep = true` todo keyed by
-//!   `reverted:<landing>` on the files that landing modified.
-//! - The record and todo withdraw when this directory lands again (newer active landing)
-//!   or when every file touched by the reverted landing matches current `main` again.
+//! `aigit-agent` never runs git or mirrors reverted records: it reads CLI's
+//! structured `reverted` list (`LandingView.reverted` / `Snapshot.reverted`, Req 2 & 6),
+//! enforces the single auto-land gate (`has_unchanged`), and reconciles
+//! `reverted:<landing>` todos owned by `MAIN` with non-contradictory priority (Req 7).
 
-use super::landing_state::RevertedLanding;
-use super::note::{CORE, Note};
-use super::outcome::{self, SettleAt};
-use super::place::Place;
-use super::run::MAIN_REF;
-use super::snapshot::LandingView;
+use super::note::{CORE, MAIN, Note, path_matches};
+use super::outcome::SettleAt;
+use super::snapshot::{LandingView, RevertedContent, RevertedItem};
 use super::state::DirState;
 use super::texts;
-use aigit_plugin_kit::git as kit_git;
-use aigit_plugin_kit::util::normalize_rel_path;
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
 
-/// Key prefix for reverted-landing todos (`reverted:<landing_commit>`).
-pub const REVERTED_PREFIX: &str = "reverted:";
+const REVERTED_PREFIX: &str = "reverted:";
 
 pub fn reverted_key(landing: &str) -> String {
     format!("{REVERTED_PREFIX}{landing}")
@@ -34,354 +22,221 @@ pub fn is_reverted_key(key: &str) -> bool {
     key.starts_with(REVERTED_PREFIX)
 }
 
-/// Precomputed git facts for one [`RevertedLanding`] so [`reconcile_precomputed`]
-/// performs zero `git` calls while holding a directory lock.
-#[derive(Clone, Debug, Default)]
-pub struct RevertedItemPlan {
-    pub landing: String,
-    pub files_match_main: bool,
-    pub crossed: bool,
-    pub files: Vec<String>,
-    pub title: String,
-    pub reason: String,
+pub fn landing_from_key(key: &str) -> Option<&str> {
+    key.strip_prefix(REVERTED_PREFIX)
 }
 
-/// Whether every currently tracked reverted landing has already had its todo
-/// delivered to the agent (used to gate lowering `revert_hold` on file writes so
-/// mid-turn edits before the agent hears about the revert cannot silently re-land).
-pub fn all_told(state: &DirState) -> bool {
-    state.landing.reverted.iter().all(|rev| {
-        state
-            .note(CORE, &reverted_key(&rev.landing))
-            .is_some_and(Note::finished)
-    })
+/// Single auto-land gate predicate (Req 6): true iff at least one reverted
+/// landing has been crossed by this directory and its reverted content is still
+/// unchanged on disk.
+pub fn has_unchanged(items: &[RevertedItem]) -> bool {
+    items
+        .iter()
+        .any(|r| r.crossed && r.content == RevertedContent::Unchanged)
 }
 
-/// Remove every `reverted:*` note held for this directory and clear `revert_hold`.
+/// Files currently carrying active crossed reverted content (used by
+/// `caught_up` so own reverted content never triggers a false `caught-up` note
+/// or `BeforeTool` `Deny`, Req 7 / F24).
+pub fn active_files(items: &[RevertedItem]) -> BTreeSet<String> {
+    items
+        .iter()
+        .filter(|r| r.crossed && r.content != RevertedContent::Removed)
+        .flat_map(|r| r.files.iter().cloned())
+        .collect()
+}
+
+/// Clear all `reverted:*` notes (when the directory matches main).
 pub fn clear_all(state: &mut DirState) {
-    state.landing.reverted.clear();
-    state.landing.clear_revert_hold();
     state
         .inbox
         .notes
         .retain(|w| !(w.from == CORE && is_reverted_key(&w.key)));
 }
 
-/// Withdraw tracked reverted landings when `on-event` observes a newer `landed`
-/// event belonging to this directory.
-pub fn withdraw_on_landed(state: &mut DirState, landed_main: Option<&str>) {
-    if state.landing.reverted.is_empty() {
-        return;
-    }
-    let Some(new_main) = landed_main.filter(|s| !s.is_empty()) else {
-        return;
-    };
-    let mut dropped = Vec::new();
-    state.landing.reverted.retain(|rev| {
-        if rev.landing != new_main && rev.baseline_landed.as_deref() != Some(new_main) {
-            dropped.push(reverted_key(&rev.landing));
-            false
-        } else {
-            true
-        }
-    });
-    for key in dropped {
-        state.withdraw(CORE, &key);
-    }
-    if state.landing.reverted.is_empty() {
-        state.landing.clear_revert_hold();
-    }
-}
-
-/// Whether `view` shows a newer active landing for this directory than `rev`.
-pub fn has_newer_active_landing(view: &LandingView, rev: &RevertedLanding) -> bool {
-    let is_newer = |main: &str| {
-        !main.is_empty() && main != rev.landing && rev.baseline_landed.as_deref() != Some(main)
-    };
-    if view
-        .last_landed
-        .as_ref()
-        .is_some_and(|ll| is_newer(&ll.main))
-    {
-        return true;
-    }
-    if view.top_active_landed_main.as_deref().is_some_and(is_newer) {
-        return true;
-    }
-    view.last_entry.as_ref().is_some_and(|e| {
-        e.kind == "land" && e.state == "landed" && e.candidate.as_deref().is_some_and(is_newer)
-    })
-}
-
-/// Whether a `reverted:*` note is stale against live kernel `view` (used by
-/// read-only `status` / `alarms`).
-pub fn is_stale_reverted_note(state: &DirState, note: &Note, view: Option<&LandingView>) -> bool {
+/// Whether a `reverted:*` note is stale against live CLI `view` (used by
+/// `status` and `alarms` so withdrawn/abandoned/removed reverts vanish cleanly).
+pub fn is_stale_reverted_note(note: &Note, view: Option<&LandingView>) -> bool {
     if note.from != CORE || !is_reverted_key(&note.key) {
         return false;
     }
-    let landing = &note.key[REVERTED_PREFIX.len()..];
-    let Some(rev) = state.landing.reverted.iter().find(|r| r.landing == landing) else {
-        return true;
+    let Some(v) = view else {
+        return false;
     };
-    view.is_some_and(|v| has_newer_active_landing(v, rev))
+    let Some(landing) = landing_from_key(&note.key) else {
+        return false;
+    };
+    !v.reverted
+        .iter()
+        .any(|r| r.landing == landing && r.crossed && r.content != RevertedContent::Removed)
 }
 
-/// Precompute git checks for all tracked reverted landings outside directory locks.
-pub fn prefetch(place: &Place, state: &DirState, view: &LandingView) -> Vec<RevertedItemPlan> {
-    if state.landing.reverted.is_empty() {
-        return Vec::new();
-    }
-    let main_ref = view
-        .main
-        .as_deref()
-        .or(state.repo.main.as_deref())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(MAIN_REF);
-    let head = view.base.clone().or_else(|| place.head_fast());
-    state
-        .landing
+/// Reconcile `reverted:<landing>` todos purely from CLI `view.reverted` (zero
+/// git or aigit calls).
+///
+/// Priority (Req 7):
+/// - Active `main-conflict` suppresses unfinished `reverted:*` todos until the
+///   main conflict clears (F27).
+/// - Every `reverted:*` note is owned by `MAIN` (`""`) so shared-dir `Helper`
+///   subagents never steal or block main's delivery (F04, F22).
+/// - At `SettleAt::Boundary`, any crossed unchanged revert without a note gets
+///   a kept `todo` hung on its reverted files.
+pub fn reconcile(state: &mut DirState, view: &LandingView, at: SettleAt) {
+    let active: BTreeSet<String> = view
         .reverted
         .iter()
-        .map(|rev| {
-            let need_todo = state.note(CORE, &reverted_key(&rev.landing)).is_none();
-            compute_plan(place, rev, main_ref, head.as_deref(), need_todo)
-        })
-        .collect()
-}
-
-/// Reconcile reverted-landing records and `reverted:<landing>` todos directly,
-/// computing git facts on demand (called by hooks and `on-event`).
-pub fn reconcile(state: &mut DirState, place: &Place, view: &LandingView, at: SettleAt) {
-    if state.landing.reverted.is_empty() {
-        withdraw_stray_notes(state);
-        state.landing.clear_revert_hold();
-        return;
-    }
-    let plans = prefetch(place, state, view);
-    reconcile_precomputed(state, view, &plans, at);
-}
-
-/// Pure in-memory reconciliation using [`RevertedItemPlan`]s precomputed outside
-/// the directory lock.
-pub fn reconcile_precomputed(
-    state: &mut DirState,
-    view: &LandingView,
-    plans: &[RevertedItemPlan],
-    at: SettleAt,
-) {
-    if state.landing.reverted.is_empty() {
-        withdraw_stray_notes(state);
-        state.landing.clear_revert_hold();
-        return;
-    }
-    let hang_now = at == SettleAt::Boundary || state.session.ended.is_some();
-    let mut kept = Vec::with_capacity(state.landing.reverted.len());
-    let mut to_withdraw = Vec::new();
-    let mut to_put = Vec::new();
-
-    for rev in &state.landing.reverted {
-        let plan = plans.iter().find(|p| p.landing == rev.landing);
-        let withdrawn =
-            has_newer_active_landing(view, rev) || plan.is_some_and(|p| p.files_match_main);
-        let key = reverted_key(&rev.landing);
-        if withdrawn {
-            to_withdraw.push(key);
-            continue;
-        }
-        kept.push(rev.clone());
-        if hang_now
-            && state.note(CORE, &key).is_none()
-            && let Some(p) = plan
-            && p.crossed
-        {
-            let text = texts::reverted_landing(&p.title, &p.reason, &p.files);
-            let mut note = Note::new(CORE, &key, true, p.files.clone(), text);
-            note.keep = true;
-            to_put.push(note);
-        }
-    }
-
-    state.landing.reverted = kept;
-    for key in to_withdraw {
-        state.withdraw(CORE, &key);
-    }
-    withdraw_stray_notes(state);
-    for note in to_put {
-        state.put(note, false);
-    }
-    if state.landing.reverted.is_empty() {
-        state.landing.clear_revert_hold();
-    }
-}
-
-fn withdraw_stray_notes(state: &mut DirState) {
-    let active: BTreeSet<String> = state
-        .landing
-        .reverted
-        .iter()
+        .filter(|r| r.crossed && r.content != RevertedContent::Removed)
         .map(|r| reverted_key(&r.landing))
         .collect();
     state
         .inbox
         .notes
         .retain(|w| !(w.from == CORE && is_reverted_key(&w.key) && !active.contains(&w.key)));
-}
 
-fn compute_plan(
-    place: &Place,
-    rev: &RevertedLanding,
-    main_ref: &str,
-    head: Option<&str>,
-    need_todo: bool,
-) -> RevertedItemPlan {
-    let files = landing_files(place, rev);
-    let files_match_main = files_match_main(place, main_ref, &files);
-    if files_match_main || !need_todo {
-        return RevertedItemPlan {
-            landing: rev.landing.clone(),
-            files_match_main,
-            crossed: false,
-            files,
-            title: String::new(),
-            reason: String::new(),
-        };
+    if state.repo.main_conflict.is_some() {
+        // Solve main conflict first; re-hang once main conflict clears (F27).
+        state
+            .inbox
+            .notes
+            .retain(|w| !(w.from == CORE && is_reverted_key(&w.key) && !w.finished()));
+        return;
     }
-    let crossed = has_crossed(place, head, rev);
-    let (title, reason) = if crossed {
-        (
-            commit_subject(place, &rev.landing),
-            commit_revert_reason(place, &rev.revert_commit),
-        )
-    } else {
-        (String::new(), String::new())
-    };
-    RevertedItemPlan {
-        landing: rev.landing.clone(),
-        files_match_main,
-        crossed,
-        files,
-        title,
-        reason,
+
+    if at != SettleAt::Boundary {
+        return;
+    }
+    for rev in &view.reverted {
+        if rev.crossed && rev.content == RevertedContent::Unchanged {
+            hang_note_if_missing(state, rev);
+        }
     }
 }
 
-/// Whether this directory has crossed `rev.revert_commit`, or never contained
-/// `rev.landing` in its baseline (so the reverted content is already unlanded).
-fn has_crossed(place: &Place, head: Option<&str>, rev: &RevertedLanding) -> bool {
-    let Some(cur) = head.filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    if is_ancestor(place, &rev.revert_commit, cur) {
-        return true;
+/// Mid-turn touch delivery (F19 / AGENTS.md): if the agent explicitly touched
+/// files belonging to a crossed reverted landing (and no main conflict is
+/// active), hang `reverted:<landing>` so it is delivered right on that tool
+/// call without interrupting unrelated mid-turn work.
+pub fn hang_for_touched(state: &mut DirState, items: &[RevertedItem], touched: &[String]) {
+    if touched.is_empty() || state.repo.main_conflict.is_some() {
+        return;
     }
-    !is_ancestor(place, &rev.landing, cur)
-}
-
-fn is_ancestor(place: &Place, anc: &str, desc: &str) -> bool {
-    if anc.is_empty() || desc.is_empty() {
-        return false;
-    }
-    if anc == desc {
-        return true;
-    }
-    place
-        .git_code(&["merge-base", "--is-ancestor", anc, desc])
-        .is_ok_and(|(code, _)| code == 0)
-}
-
-/// Files modified by `rev.landing` (falling back to `rev.version` if unavailable).
-fn landing_files(place: &Place, rev: &RevertedLanding) -> Vec<String> {
-    if !rev.landing.is_empty() {
-        let mut cmd = kit_git::command_for(&place.repo_dirs());
-        cmd.args([
-            "diff-tree",
-            "--no-commit-id",
-            "--name-only",
-            "-r",
-            "-z",
-            "-m",
-            "--first-parent",
-            "--root",
-            &rev.landing,
-        ]);
-        if let Ok(out) = kit_git::output(&mut cmd, None)
-            && out.code == 0
+    for rev in items {
+        if !rev.crossed || rev.content == RevertedContent::Removed {
+            continue;
+        }
+        if rev
+            .files
+            .iter()
+            .any(|rf| touched.iter().any(|tf| path_matches(tf, rf)))
         {
-            let mut files: Vec<String> = out
-                .records()
-                .into_iter()
-                .filter_map(|p| normalize_rel_path(&p))
-                .collect();
-            files.sort();
-            files.dedup();
-            if !files.is_empty() {
-                return files;
-            }
+            hang_note_if_missing(state, rev);
         }
     }
-    outcome::version_files_at(place, &rev.version)
 }
 
-/// Whether every file in `files` in this worktree currently matches `main_ref`
-/// byte-for-byte (correctly detecting untracked newly-added files absent in `main`).
-fn files_match_main(place: &Place, main_ref: &str, files: &[String]) -> bool {
-    if files.is_empty() || main_ref.is_empty() {
-        return false;
+fn hang_note_if_missing(state: &mut DirState, rev: &RevertedItem) {
+    let key = reverted_key(&rev.landing);
+    if state.note(CORE, &key).is_some() {
+        return;
     }
-    let mut ls = kit_git::command_for(&place.repo_dirs());
-    ls.env("GIT_LITERAL_PATHSPECS", "1")
-        .args(["ls-tree", "-z", "-r", "--name-only", main_ref, "--"])
-        .args(files);
-    let Ok(ls_out) = kit_git::output(&mut ls, None) else {
-        return false;
-    };
-    if ls_out.code != 0 {
-        return false;
-    }
-    let in_main: BTreeSet<String> = ls_out
-        .records()
-        .into_iter()
-        .filter_map(|p| normalize_rel_path(&p))
-        .collect();
+    let text = texts::reverted_landing(&rev.title, &rev.reason, &rev.files);
+    let mut note = Note::new(CORE, &key, true, rev.files.clone(), text);
+    note.keep = true;
+    note.owner = Some(MAIN.to_string());
+    state.put(note, false);
+}
 
-    let mut tracked_in_main: Vec<&str> = Vec::new();
-    for f in files {
-        if in_main.contains(f) {
-            tracked_in_main.push(f.as_str());
-        } else {
-            // File does not exist in `main`: only matches if absent on disk too.
-            match std::fs::symlink_metadata(place.root.join(f)) {
-                Err(e) if e.kind() == ErrorKind::NotFound => {}
-                _ => return false,
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::state::MainConflict;
+
+    fn item(
+        landing: &str,
+        crossed: bool,
+        content: RevertedContent,
+        files: &[&str],
+    ) -> RevertedItem {
+        RevertedItem {
+            landing: landing.into(),
+            revert_commit: "r1".into(),
+            change: "c1".into(),
+            version: "v1".into(),
+            title: "t1".into(),
+            reason: "check fail".into(),
+            files: files.iter().map(|s| s.to_string()).collect(),
+            crossed,
+            content,
         }
     }
-    if tracked_in_main.is_empty() {
-        return true;
-    }
-    let mut diff = kit_git::command_for(&place.repo_dirs());
-    diff.env("GIT_LITERAL_PATHSPECS", "1")
-        .args(["diff", "--quiet", main_ref, "--"])
-        .args(&tracked_in_main);
-    kit_git::output(&mut diff, None).is_ok_and(|out| out.code == 0)
-}
 
-fn commit_subject(place: &Place, commit: &str) -> String {
-    if commit.is_empty() {
-        return String::new();
+    #[test]
+    fn has_unchanged_requires_both_crossed_and_unchanged() {
+        assert!(!has_unchanged(&[item(
+            "l1",
+            false,
+            RevertedContent::Unchanged,
+            &["f.txt"]
+        )]));
+        assert!(!has_unchanged(&[item(
+            "l1",
+            true,
+            RevertedContent::Modified,
+            &["f.txt"]
+        )]));
+        assert!(!has_unchanged(&[item(
+            "l1",
+            true,
+            RevertedContent::Removed,
+            &["f.txt"]
+        )]));
+        assert!(has_unchanged(&[item(
+            "l1",
+            true,
+            RevertedContent::Unchanged,
+            &["f.txt"]
+        )]));
     }
-    place
-        .git(&["log", "-1", "--format=%s", commit])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default()
-}
 
-fn commit_revert_reason(place: &Place, commit: &str) -> String {
-    if commit.is_empty() {
-        return String::new();
+    #[test]
+    fn reconcile_suppresses_during_main_conflict_and_owns_by_main() {
+        let mut st = DirState::fresh("/w");
+        let view = LandingView {
+            reverted: vec![item("l1", true, RevertedContent::Unchanged, &["f.txt"])],
+            ..LandingView::default()
+        };
+        st.repo.main_conflict = Some(MainConflict {
+            paths: vec!["f.txt".into()],
+            count: 1,
+            since: 1,
+        });
+        reconcile(&mut st, &view, SettleAt::Boundary);
+        assert!(st.note(CORE, "reverted:l1").is_none());
+
+        st.repo.main_conflict = None;
+        reconcile(&mut st, &view, SettleAt::Boundary);
+        let note = st
+            .note(CORE, "reverted:l1")
+            .expect("hung once conflict cleared");
+        assert_eq!(note.owner.as_deref(), Some(MAIN));
+        assert!(note.todo && note.keep);
     }
-    let raw = place
-        .git(&["log", "-1", "--format=%B", commit])
-        .unwrap_or_default();
-    texts::revert_reason(&raw)
+
+    #[test]
+    fn reconcile_withdraws_when_removed_or_gone_from_view() {
+        let mut st = DirState::fresh("/w");
+        let v_on = LandingView {
+            reverted: vec![item("l1", true, RevertedContent::Unchanged, &["f.txt"])],
+            ..LandingView::default()
+        };
+        reconcile(&mut st, &v_on, SettleAt::Boundary);
+        assert!(st.note(CORE, "reverted:l1").is_some());
+
+        let v_rem = LandingView {
+            reverted: vec![item("l1", true, RevertedContent::Removed, &["f.txt"])],
+            ..LandingView::default()
+        };
+        reconcile(&mut st, &v_rem, SettleAt::MidTurn);
+        assert!(st.note(CORE, "reverted:l1").is_none());
+    }
 }

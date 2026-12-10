@@ -148,7 +148,10 @@ pub fn queue_wait(
         "landed" | "noop" => Ok((json!({"entry": found, "timed_out": false}), 0)),
         _ => {
             let why = rejection(&found);
-            let (mut value, code) = not_landed(found, "请求", why)?;
+            let res = not_landed(found.clone(), "请求", why);
+            let main = center.git.ref_commit(aigit_core::git::MAIN).ok().flatten();
+            let (mut value, code) =
+                crate::revert::enrich_revert_conflict(center, &found, main.as_deref(), res)?;
             value["timed_out"] = json!(false);
             Ok((value, code))
         }

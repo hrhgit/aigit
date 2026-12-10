@@ -4,7 +4,8 @@
 //!
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
-use super::origin::{dir_id, open_for_dir};
+use super::origin::{dir_id, open_for_dir, open_for_dir_fresh};
+use super::reverted;
 use super::scan::has_markers;
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
@@ -64,6 +65,12 @@ pub struct State {
     /// by `status`.
     #[serde(flatten, default)]
     pub catch_up_error: CatchUpErrorSlot,
+    /// Reverted old changes whose content was absorbed into `self.change` after
+    /// crossing their revert commits; cleared by `forget()` so `status` and
+    /// `dirs --status` continue reporting those reverted landings until the
+    /// absorbing change lands, closes, or is abandoned.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed_reverts: Vec<String>,
 }
 
 /// Atomic triple recording when `aigit-index` can be trusted for `publish --path`.
@@ -147,9 +154,6 @@ impl IndexTrustSlot {
 pub struct CatchUpError {
     pub message: String,
     pub main: Option<String>,
-    /// Keep visible even after reaching `main` (used for revert-base fallback
-    /// diagnostics so they are not silently dropped once the merge completes).
-    pub sticky: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -159,12 +163,10 @@ struct RawCatchUpError {
     catch_up_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     catch_up_error_main: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    catch_up_error_keep: bool,
 }
 
 /// Optional `CatchUpError` serialized as flat keys `catch_up_error` and
-/// `catch_up_error_main` (plus optional `catch_up_error_keep`).
+/// `catch_up_error_main`.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 #[serde(from = "RawCatchUpError", into = "RawCatchUpError")]
 pub struct CatchUpErrorSlot(Option<CatchUpError>);
@@ -175,7 +177,6 @@ impl From<RawCatchUpError> for CatchUpErrorSlot {
             Some(message) if !message.is_empty() => Self(Some(CatchUpError {
                 message,
                 main: raw.catch_up_error_main.filter(|m| !m.is_empty()),
-                sticky: raw.catch_up_error_keep,
             })),
             _ => Self(None),
         }
@@ -185,14 +186,9 @@ impl From<RawCatchUpError> for CatchUpErrorSlot {
 impl From<CatchUpErrorSlot> for RawCatchUpError {
     fn from(slot: CatchUpErrorSlot) -> Self {
         match slot.0 {
-            Some(CatchUpError {
-                message,
-                main,
-                sticky,
-            }) => Self {
+            Some(CatchUpError { message, main }) => Self {
                 catch_up_error: Some(message),
                 catch_up_error_main: main,
-                catch_up_error_keep: sticky,
             },
             None => Self::default(),
         }
@@ -204,31 +200,10 @@ impl CatchUpErrorSlot {
         self.0 = Some(CatchUpError {
             message: message.into(),
             main: Some(main.into()),
-            sticky: false,
-        });
-    }
-
-    pub fn set_sticky(&mut self, message: impl Into<String>, main: impl Into<String>) {
-        self.0 = Some(CatchUpError {
-            message: message.into(),
-            main: Some(main.into()),
-            sticky: true,
         });
     }
 
     pub fn clear(&mut self) -> bool {
-        self.0.take().is_some()
-    }
-
-    /// Clear unless this is a sticky diagnostic for `main`.
-    pub fn clear_non_sticky(&mut self, main: &str) -> bool {
-        if self
-            .0
-            .as_ref()
-            .is_some_and(|e| e.sticky && e.main.as_deref() == Some(main))
-        {
-            return false;
-        }
         self.0.take().is_some()
     }
 
@@ -239,18 +214,17 @@ impl CatchUpErrorSlot {
     pub fn matches_main(&self, main: &str) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|e| !e.sticky && e.main.as_deref() == Some(main))
+            .is_some_and(|e| e.main.as_deref() == Some(main))
     }
 
     /// Computed display value: visible when `main` is still the commit where
-    /// catch-up failed and the directory has not yet reached `main` (or when
-    /// `sticky` is set for a revert-base fallback note on `main`).
+    /// catch-up failed and the directory has not yet reached `main`.
     pub fn visible(&self, main: &str, at_main: bool, merging: bool) -> Option<&str> {
         let err = self.0.as_ref()?;
         if err.main.as_deref() != Some(main) {
             return None;
         }
-        if at_main && !merging && !err.sticky {
+        if at_main && !merging {
             return None;
         }
         Some(err.message.as_str())
@@ -340,26 +314,36 @@ impl WorkDir {
         }
     }
 
-    /// Single binding alignment point: queries all open changes for this
-    /// directory (`dir_id`, both attached and detached reopened changes), aligns
-    /// attached state, and reconciles detached reverted changes in memory only
-    /// (writing commands persist and send queued closes via
-    /// `flush_pending_closes` + `save_if_dirty`).
+    /// Single read-only binding alignment point: aligns `state.change` against
+    /// center open changes in memory ONLY (never closes any change; closing old
+    /// reverted changes happens exclusively in `reverted::settle_crossed_reverts`
+    /// after content is published into the surviving change — Req 5).
     fn align_binding(&mut self, center: &Center, quiet: bool) {
-        self.pending_closes.borrow_mut().clear();
-        let fetched = dir_id(&self.gitdir).and_then(|me| match open_for_dir(center, &me) {
-            Ok(open) => Some(open),
+        let Some(me) = dir_id(&self.gitdir) else {
+            self.verify_local_change(center);
+            return;
+        };
+        let (mut main, mut open) = match open_for_dir(center, &me) {
+            Ok(pair) => pair,
             Err(e) => {
                 if !quiet {
                     eprintln!("aigit: 没能查中心记着这个目录在做哪个改动：{}", e.message);
                 }
-                None
+                self.verify_local_change(center);
+                return;
             }
-        });
-        let Some((main, open)) = fetched else {
-            self.verify_local_change(center);
-            return;
         };
+        // F31: if the same-command cache disagrees with local `state.change`,
+        // bypass cache once under `aigit-work.lock` to avoid stale binding flips.
+        let attached_matches_local = self
+            .state
+            .change
+            .as_deref()
+            .is_none_or(|local| open.iter().any(|item| item["id"].as_str() == Some(local)));
+        if !attached_matches_local && let Ok(fresh) = open_for_dir_fresh(center, &me) {
+            main = fresh.0;
+            open = fresh.1;
+        }
         let mut attached = Vec::new();
         let mut detached = Vec::new();
         for item in open {
@@ -391,9 +375,20 @@ impl WorkDir {
             if !local_in_detached {
                 self.verify_local_change(center);
             }
-        }
-        if !detached.is_empty() {
-            self.reconcile_detached_items(center, &main, &detached, None);
+            // F52: if local state is unbound (e.g. lost `aigit-work.json`), recover
+            // the newest crossed detached reverted change in memory (read-only).
+            if self.state.change.is_none()
+                && !detached.is_empty()
+                && self.state.merging.is_none()
+                && self.state.unresolved.is_empty()
+                && !main.is_empty()
+                && let Ok(base) = self.base_against(center, &main)
+                && let Some(item) =
+                    reverted::pick_crossed_reverted_for_load(center, &detached, &base)
+                && let Some(cid) = item["id"].as_str()
+            {
+                reverted::rebind_reverted(self, cid, &item);
+            }
         }
     }
 
@@ -457,6 +452,7 @@ impl WorkDir {
         self.state.last_base = None;
         self.state.last_head = None;
         self.state.index.clear();
+        self.state.absorbed_reverts.clear();
     }
 
     /// Clear stale `merging` and resolved `unresolved` entries in memory when

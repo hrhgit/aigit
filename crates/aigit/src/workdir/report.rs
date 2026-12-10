@@ -2,8 +2,9 @@
 //!
 //! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
+use super::origin::{dir_id, open_for_dir_at};
 use super::queue_ops::queue_alarms;
-use super::{Outcome, WorkDir, ask, items, view};
+use super::{Outcome, WorkDir, ask, items, reverted, reverted_status, view};
 use crate::center::Center;
 use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
@@ -54,6 +55,7 @@ pub fn status_command(center: &Center, dir: &Path, no_plugins: bool) -> Result<V
                 "mirror": mirror,
                 "queue": queue["entries"],
                 "status": Value::Null,
+                "reverted": [],
                 "events": [],
             });
             (r, center.git.common.clone())
@@ -87,31 +89,38 @@ struct ReportNotes {
 }
 
 /// Enrich a locally remembered `last_landed` entry with live landing status
-/// from the center (`reverted` and optional newer `relanded` commit), querying
-/// `op: "changes"` only when `last_landed` is present.
+/// from the center (`reverted` and optional newer `relanded` commit).
+///
+/// Fast path (F51): if the same-command open-changes cache is populated, a
+/// reverted `last_landed` change was reopened to `open` and is already in cache;
+/// an absent entry is still closed (not reverted), avoiding an extra `op: "changes"`.
 fn format_last_landed(center: &Center, last: Option<&super::state::LastLanded>) -> Value {
     let Some(ll) = last else {
         return Value::Null;
     };
     let mut out = json!(ll);
-    let resp = ask(
-        center,
-        json!({
-            "op": "changes",
-            "ids": [&ll.change],
-            "with": ["landings"],
-            "on_disk": true,
-        }),
-    );
-    let Ok(resp) = resp else {
+    let item = if let Some(cached) = center.cached_open_item(&ll.change) {
+        Some(cached)
+    } else if center.cached_open_for_dir("", None).is_some() {
+        // Cache is populated for this command and `ll.change` is not open -> still landed.
+        None
+    } else {
+        ask(
+            center,
+            json!({
+                "op": "changes",
+                "ids": [&ll.change],
+                "with": ["landings"],
+                "on_disk": true,
+            }),
+        )
+        .ok()
+        .and_then(|resp| resp["changes"].as_array().and_then(|a| a.first()).cloned())
+        .filter(|i| i["ok"] == true)
+    };
+    let Some(item) = item else {
         return out;
     };
-    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
-        return out;
-    };
-    if item["ok"] != true {
-        return out;
-    }
     let reverted = items(&item["landings"])
         .find(|l| l["main_commit"].as_str() == Some(ll.main.as_str()))
         .and_then(|l| l["reverted"].as_str())
@@ -134,14 +143,13 @@ fn compute_notes(
     main: &str,
     at_main: bool,
     mode: ReportMode,
-    keep_catch_up_error: bool,
 ) -> ReportNotes {
     let merging = wd.state.merging.is_some();
     if mode == ReportMode::Sync {
         let caught_up_from = wd.state.caught_up_from.take();
         let caught_up_to = wd.state.caught_up_to.take();
         let taken_landed = wd.state.last_landed.take();
-        let cleared_err = !keep_catch_up_error && wd.state.catch_up_error.clear();
+        let cleared_err = wd.state.catch_up_error.clear();
         if caught_up_from.is_some()
             || caught_up_to.is_some()
             || cleared_err
@@ -149,18 +157,10 @@ fn compute_notes(
         {
             wd.state_dirty.set(true);
         }
-        let catch_up_error = if keep_catch_up_error {
-            wd.state
-                .catch_up_error
-                .visible(main, at_main, merging)
-                .map(str::to_string)
-        } else {
-            None
-        };
         return ReportNotes {
             caught_up_from,
             caught_up_to,
-            catch_up_error,
+            catch_up_error: None,
             last_landed: if has_change {
                 Value::Null
             } else {
@@ -170,7 +170,7 @@ fn compute_notes(
     }
     let (caught_up_from, caught_up_to) = if mode == ReportMode::Publish {
         if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
-            && wd.state.catch_up_error.clear_non_sticky(main)
+            && wd.state.catch_up_error.clear()
         {
             wd.state_dirty.set(true);
         }
@@ -420,7 +420,40 @@ fn change_report_from_publish(
     Ok((status, news))
 }
 
+/// Suppress peer conflicts whose peer change belongs to this very same work
+/// directory (e.g. a queued old reopened change, F47 / Req 7).
+/// Uses `cached_reverted_for_dir` first (0 extra kernel requests when 0 reverts).
+fn strip_self_dir_conflicts(center: &Center, wd: &WorkDir, main: &str, status: &mut Value) {
+    let Some(list) = status["conflicts"].as_array() else {
+        return;
+    };
+    if !list.iter().any(|c| c["with"].is_string()) {
+        return;
+    }
+    let Some(me) = dir_id(&wd.gitdir) else {
+        return;
+    };
+    let open = match center.cached_reverted_for_dir(&me, main) {
+        Some(cached) => cached,
+        None => match open_for_dir_at(center, &me, Some(main)) {
+            Ok((_, items)) => items,
+            Err(_) => return,
+        },
+    };
+    let self_ids: HashSet<String> = open
+        .iter()
+        .filter_map(|i| i["id"].as_str().map(str::to_string))
+        .collect();
+    if self_ids.is_empty() {
+        return;
+    }
+    if let Some(arr) = status["conflicts"].as_array_mut() {
+        arr.retain(|c| c["with"].as_str().is_none_or(|cid| !self_ids.contains(cid)));
+    }
+}
+
 /// Build the unified work report for `status`, `publish`, `sync`, and `land`.
+/// Holds `aigit-work.lock` throughout so `status` never observes a torn snapshot (F43).
 pub(super) fn report_with(
     center: &Center,
     wd: &mut WorkDir,
@@ -433,11 +466,8 @@ pub(super) fn report_with(
         .change
         .clone()
         .or(out.closed.as_ref().map(|c| c.0.clone()));
-    if mode == ReportMode::Status {
-        wd.let_go();
-    }
     let published_item = out.published_item.take();
-    let (status, events, main, machine, merge_rules) = match &change {
+    let (mut status, events, main, machine, merge_rules) = match &change {
         Some(change) => {
             let (st, ev) = match (mode, published_item.as_ref()) {
                 (ReportMode::Publish, Some(item))
@@ -477,16 +507,18 @@ pub(super) fn report_with(
             )
         }
     };
+    strip_self_dir_conflicts(center, wd, &main, &mut status);
     let base = wd.base_against(center, &main)?;
-    let notes = compute_notes(
-        center,
-        wd,
-        change.is_some(),
-        &main,
-        base == main,
-        mode,
-        out.keep_catch_up_error,
-    );
+    if mode != ReportMode::Sync
+        && out.conflicts.is_empty()
+        && base != main
+        && wd.state.unresolved.is_empty()
+        && wd.state.merging.is_none()
+    {
+        out.conflicts = reverted::base_adjust_conflict_paths(center, wd, &base, &main)?;
+    }
+    let reverted_list = reverted_status::collect_for_workdir(center, wd, &base, &main)?;
+    let notes = compute_notes(center, wd, change.is_some(), &main, base == main, mode);
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
     }
@@ -518,6 +550,7 @@ pub(super) fn report_with(
         "last_landed": notes.last_landed,
         "commits_under_catch_up": under_catch_up,
         "status": status,
+        "reverted": reverted_list,
         "events": events,
     }))
 }

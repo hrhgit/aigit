@@ -1,8 +1,11 @@
 //! Content returns to the origin workdir when a landing is reverted
 //! (docs/plan-revert.md; cases 1-6 from docs/multi/revert-findings.md).
+mod binding;
+mod blocking;
 #[path = "../common/mod.rs"]
 mod common;
 mod multi;
+mod paths;
 
 use common::{Lab, landed};
 use serde_json::{Value, json};
@@ -289,7 +292,7 @@ fn case5_revert_blocked_reports_blocking_landings() {
     // Text mode prints blocking landings right after the conflict message.
     let combined = lab.text(&repo, &["revert", &c1]);
     assert!(
-        combined.contains("压在上面的落地（先撤最上面的那个）："),
+        combined.contains("后来改过同一个文件的落地（先撤最上面的那个）："),
         "{combined}"
     );
     let pos3 = combined.find(&l3[..8]).expect(&combined);

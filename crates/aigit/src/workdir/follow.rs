@@ -60,6 +60,22 @@ impl WorkDir {
             return Ok(FollowOutcome::Blocked);
         }
         let paths = center.git.changed_paths(&run.from, &run.to)?;
+        // F11 / Req 3: when crossing only own reverts (`run.from == run.to`,
+        // `paths` empty), no worktree files need to change — settle directly
+        // without invoking external `followCommand`.
+        if paths.is_empty() {
+            self.state.merging = Some(Merging {
+                main: run.main.clone(),
+                head: run.head,
+                branch: run.branch,
+                auto: true,
+            });
+            return match self.taken_in(center, &run.to, &run.main, &run.base)? {
+                FinalizeOutcome::Done => Ok(FollowOutcome::CaughtUp),
+                FinalizeOutcome::Busy => Ok(FollowOutcome::Deferred),
+                FinalizeOutcome::Moved => Ok(FollowOutcome::Aborted),
+            };
+        }
         let input = json!({
             "dir": self.root.to_string_lossy(),
             "git_dir": self.gitdir.to_string_lossy(),
@@ -83,15 +99,19 @@ impl WorkDir {
         let scratch = exec::scratch(&center.dir, &format!("follow-{}", std::process::id()))?;
         let ran = exec::run(cmd, &scratch, &format!("{input}\n"), limit, &|| Ok(false))?;
         failpoint("follow_ran");
-        let said = ran.failure(limit, 400);
+        if let Some(why) = ran.failure(limit, 400) {
+            self.state.following = None;
+            self.state
+                .catch_up_error
+                .set(format!("{KEY} 没有把主干并进这个目录：{why}"), run_main);
+            self.save()?;
+            return Ok(FollowOutcome::Blocked);
+        }
         // Only `paths` were for it to write. If the worktree vanished meanwhile,
         // `settle` returns `Err("worktree_missing")` without clearing `following`.
         let outcome = self.settle(center, Some(&paths), Who::Follow)?;
         if outcome == FollowOutcome::Blocked {
-            let msg = match said {
-                Some(why) => format!("{KEY} 没有把主干并进这个目录：{why}"),
-                None => format!("{KEY} 说做完了，但目录里的文件不是主干的样子，这次不算并上"),
-            };
+            let msg = format!("{KEY} 说做完了，但目录里的文件不是主干的样子，这次不算并上");
             self.state.catch_up_error.set(msg, run_main);
             self.save()?;
         }

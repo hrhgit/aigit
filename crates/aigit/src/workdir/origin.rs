@@ -13,15 +13,35 @@ use std::path::Path;
 pub(super) const DIR_ID: &str = "aigit-dir-id";
 
 /// The id of the work directory whose git directory is `gitdir`, if it has one.
-pub(super) fn dir_id(gitdir: &Path) -> Option<String> {
+pub(crate) fn dir_id(gitdir: &Path) -> Option<String> {
     let text = fs::read_to_string(gitdir.join(DIR_ID)).ok()?;
     Some(text.trim().to_string()).filter(|id| !id.is_empty())
 }
 
+/// Whether `item`'s recorded `dir.machine` belongs to this machine (missing or
+/// empty machine counts as local for legacy/minimal center records).
+pub(super) fn is_local_machine(item: &Value, machine: &str) -> bool {
+    item["dir"]["machine"]
+        .as_str()
+        .is_none_or(|m| m.is_empty() || m == machine)
+}
+
+/// Whether `item`'s recorded `dir.machine` strictly equals `machine` (required
+/// before closing a change as `gone`).
+pub(super) fn is_strict_local_machine(item: &Value, machine: &str) -> bool {
+    item["dir"]["machine"].as_str() == Some(machine)
+}
+
+/// Whether `item` is an `ok` change belonging to `dir_id` on this machine.
+pub(super) fn is_local_dir(item: &Value, dir_id: &str, machine: &str) -> bool {
+    item["ok"] == true
+        && item["dir"]["id"].as_str() == Some(dir_id)
+        && is_local_machine(item, machine)
+}
+
 /// All open changes on this machine whose recorded `dir.id` matches `dir_id`
 /// (both `dir.attached == true` and detached reopened changes), together with
-/// the snapshot `main` commit. Reuses the fresh same-command cache from
-/// `close_gone` when available.
+/// the snapshot `main` commit. Reuses the fresh same-command cache when available.
 pub(super) fn open_for_dir(center: &Center, dir_id: &str) -> Result<(String, Vec<Value>)> {
     open_for_dir_at(center, dir_id, None)
 }
@@ -36,6 +56,12 @@ pub(super) fn open_for_dir_at(
     if let Some(hit) = center.cached_open_for_dir(dir_id, expected_main) {
         return Ok(hit);
     }
+    open_for_dir_fresh(center, dir_id)
+}
+
+/// Fresh kernel query for all open changes belonging to `dir_id` on this
+/// machine, bypassing any same-command cache.
+pub(super) fn open_for_dir_fresh(center: &Center, dir_id: &str) -> Result<(String, Vec<Value>)> {
     let resp = center.ask(json!({
         "op": "changes",
         "open": true,
@@ -51,28 +77,25 @@ pub(super) fn open_for_dir_at(
     let ours = center.machine_id()?;
     let items = raw
         .into_iter()
-        .filter(|c| {
-            c["ok"] == true
-                && c["dir"]["machine"]
-                    .as_str()
-                    .is_none_or(|m| m.is_empty() || m == ours.as_str())
-        })
+        .filter(|c| is_local_dir(c, dir_id, &ours))
         .collect();
     Ok((main, items))
 }
 
 /// Whether the work directory a change was published from (`dir` of `show`) is
-/// gone, using `worktree::locate_gitdir`. `None`: another machine or no `git_dir`.
+/// gone, using `worktree::locate_gitdir`. `None`: another machine, no `git_dir`,
+/// or `Location::Unreachable` (cannot determine whether gone).
 fn origin_gone(center: &Center, dir: &Value) -> Option<bool> {
     let ours = center.machine_id().ok()?;
     if dir["machine"].as_str() != Some(ours.as_str()) {
         return None;
     }
     let git_dir = dir["git_dir"].as_str()?;
-    Some(matches!(
-        super::worktree::locate_gitdir(center, git_dir, dir["id"].as_str()),
-        super::worktree::Location::Gone
-    ))
+    match super::worktree::locate_gitdir(center, git_dir, dir["id"].as_str()) {
+        super::worktree::Location::Live { .. } => Some(false),
+        super::worktree::Location::Gone => Some(true),
+        super::worktree::Location::Unreachable { .. } => None,
+    }
 }
 
 /// `show`/`latest`'s answer, enriched with whether the directory of the change

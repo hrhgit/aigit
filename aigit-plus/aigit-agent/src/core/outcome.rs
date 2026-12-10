@@ -9,8 +9,8 @@
 
 use super::note::{CORE, Note};
 use super::place::Place;
-use super::reverted::{self, RevertedItemPlan};
-use super::snapshot::{LandingView, QueueAlarm, QueueEntry, Snapshot};
+use super::reverted;
+use super::snapshot::{LandingView, QueueAlarm, QueueEntry, RevertedContent, Snapshot};
 use super::state::DirState;
 use super::texts;
 use aigit_plugin_kit::git as kit_git;
@@ -152,9 +152,8 @@ pub fn is_stale_landing_note(note: &Note, view: Option<&LandingView>) -> bool {
 /// Idempotent: calling `settle` repeatedly with the same `view` produces the
 /// exact same state without re-delivering already-delivered entry-keyed words.
 pub fn settle(state: &mut DirState, place: &Place, view: &LandingView, at: SettleAt) -> Settled {
-    let settled = settle_rejection(state, view, at, |entry| failure_files(place, entry));
-    reverted::reconcile(state, place, view, at);
-    settled
+    reverted::reconcile(state, view, at);
+    settle_rejection(state, view, at, |entry| failure_files(place, entry))
 }
 
 /// Precompute rejection failure files outside a directory lock so
@@ -169,26 +168,22 @@ pub fn prefetch_failure_files(place: &Place, view: &LandingView) -> Option<Vec<S
 }
 
 /// Pure in-memory variant of [`settle`] using files precomputed outside the
-/// directory lock via [`prefetch_failure_files`] and [`reverted::prefetch`].
+/// directory lock via [`prefetch_failure_files`].
 pub fn settle_precomputed(
     state: &mut DirState,
     view: &LandingView,
     prefetched: Option<&[String]>,
-    reverted_plans: Option<&[RevertedItemPlan]>,
     at: SettleAt,
 ) -> Settled {
-    let settled = settle_rejection(state, view, at, |entry| {
+    reverted::reconcile(state, view, at);
+    settle_rejection(state, view, at, |entry| {
         let paths = entry.detail_paths();
         if !paths.is_empty() {
             paths
         } else {
             prefetched.unwrap_or(&[]).to_vec()
         }
-    });
-    if let Some(plans) = reverted_plans {
-        reverted::reconcile_precomputed(state, view, plans, at);
-    }
-    settled
+    })
 }
 
 fn settle_rejection(
@@ -265,7 +260,15 @@ fn settle_rejection(
     if entry.is_infra() {
         apply_env_fault(state, entry, shown, resolve_files)
     } else {
-        apply_land_failed(state, entry, &shown, resolve_files);
+        let same_ver_reverted = !entry.version.is_empty()
+            && view.reverted.iter().any(|r| {
+                r.crossed && r.content != RevertedContent::Removed && r.version == entry.version
+            });
+        if same_ver_reverted {
+            clear_landing_failures(state);
+            return Settled::default();
+        }
+        apply_land_failed(state, view, entry, &shown, resolve_files);
         Settled::default()
     }
 }
@@ -298,6 +301,7 @@ fn apply_env_fault(
 
 fn apply_land_failed(
     state: &mut DirState,
+    view: &LandingView,
     entry: &QueueEntry,
     shown: &str,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
@@ -306,6 +310,16 @@ fn apply_land_failed(
     retain_only_landing_key(state, &key);
     if state.note(CORE, &key).is_none() {
         let files = resolve_files(entry);
+        let overlaps_active_reverted = reverted::has_unchanged(&view.reverted)
+            && state.inbox.notes.iter().any(|w| {
+                w.from == CORE
+                    && reverted::is_reverted_key(&w.key)
+                    && !w.finished()
+                    && w.paths.iter().any(|p| files.contains(p))
+            });
+        if overlaps_active_reverted {
+            return;
+        }
         let text = format!("{}\n{}", texts::not_landed(""), texts::quoted(shown));
         let mut note = Note::new(CORE, &key, true, files, text);
         note.keep = true;

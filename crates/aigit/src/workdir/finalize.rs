@@ -2,12 +2,13 @@
 //! main (delegating `aigit.main` moves to `mirror::branch::advance`).
 use super::WorkDir;
 use super::apply::IndexReset;
+use super::reverted::{adjust_base_for_reverts, own_reverts};
 use super::state::Merging;
 use crate::center::Center;
 use crate::mirror::{self, Advance, AdvanceOutcome, Checkout, Who};
-use aigit_core::RefUpdate;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::platform::{failpoint, now, test_pause};
+use aigit_core::{ExistingEntry, RefUpdate, TreeEdit, TreeEditor};
 
 /// Outcome of `WorkDir::finalize`: decided cleanly without lock-outside guessing or spin-retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +45,7 @@ impl WorkDir {
         let from_tree = center.git.tree_of(from)?;
         let to_tree = center.git.tree_of(to)?;
         let changed_index = from_tree != to_tree;
-        if changed_index && self.reset_index(&to_tree)? == IndexReset::LockBusy {
+        if changed_index && self.merge_index(&from_tree, &to_tree)? == IndexReset::LockBusy {
             return Ok(AdvanceOutcome::Busy {
                 detail: "index.lock 被占用".to_string(),
             });
@@ -155,6 +156,11 @@ impl WorkDir {
     /// Compute the target commit for `finalize`: fast-forward straight to `main`
     /// when `head` is an ancestor of `main`, or build a merge commit carrying
     /// `Aigit-Catch-Up: <main>` joining local commits with `main`.
+    ///
+    /// Adjusts `fork` for own reverts via the shared helper (Req 3) and, when a
+    /// genuine conflict was resolved in the worktree, copies ONLY the conflicting
+    /// paths from `tree` onto `committed.tree` so uncommitted edits on other
+    /// files and untracked files are never silently committed (F08).
     fn compute_finalize_head(
         &self,
         center: &Center,
@@ -169,11 +175,29 @@ impl WorkDir {
         let fork =
             fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
         let ours = center.git.tree_of(head)?;
-        let committed = center.merge_trees(&fork, &ours, main)?;
+        let main_tree = center.git.tree_of(main)?;
+        let reverts = own_reverts(center, self, &fork, main)?;
+        let merge_base = if reverts.is_empty() {
+            fork
+        } else {
+            let fork_tree = center.git.tree_of(&fork)?;
+            adjust_base_for_reverts(center, &fork_tree, &ours, &main_tree, &reverts)?.0
+        };
+        let committed = center.merge_trees(&merge_base, &ours, &main_tree)?;
         let joined = if committed.clean() {
             committed.tree
         } else {
-            tree.to_string()
+            let mut editor = TreeEditor::new(&center.git);
+            let mut edits = Vec::with_capacity(committed.conflicts.len());
+            for path in &committed.conflicts {
+                let pb = path.as_bytes();
+                let edit = match editor.lookup(tree, pb)? {
+                    Some(ExistingEntry::File { mode, oid }) => TreeEdit::Set { mode, oid },
+                    _ => TreeEdit::Remove,
+                };
+                edits.push((pb.to_vec(), edit));
+            }
+            editor.apply(&committed.tree, &edits)?
         };
         let message = format!(
             "aigit: 并入主干 {}\n\n{}: {main}\n",

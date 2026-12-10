@@ -9,23 +9,24 @@
 
 use super::caught_up::{
     CaughtUpPlan, apply_caught_up, caught_up, clear_read_paths, clear_read_ranges, plan_caught_up,
+    strip_paths as strip_caught_up_paths,
 };
 use super::conflict;
 pub use super::deliver_notes::{deliver_notes, say_visitor};
 pub use super::handover::{
     PickedNote, clear_waking, finish_picked, hand_over, mark_waking, pick_todos, snapshot_picked,
 };
-use super::note::{CORE, Note, TELL, path_matches};
+use super::note::{CORE, MAIN, Note, TELL, path_matches};
 use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
-use super::reverted::{self, RevertedItemPlan};
+use super::reverted;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
 use super::texts::{self, Message};
-use crate::contract::{HookEvent, Host, Reply};
+use crate::contract::{HookEvent, Host, Moment, Reply};
 use aigit_plugin_kit::center::Client;
 use std::path::Path;
 
@@ -35,6 +36,9 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
         state.repo.main = snap.main.clone();
     }
     record::switch(state, snap);
+    // Track main conflicts BEFORE `outcome::settle` so `reverted::reconcile`
+    // suppresses reverted todos while a main conflict is active (Req 7 / F27).
+    conflict::track_main(state, snap);
     let view = snap.landing_view();
     outcome::settle(state, place, &view, SettleAt::MidTurn);
     if snap.has_queue_alarms {
@@ -51,8 +55,11 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
         let status_snap = Snapshot::from(&raw);
         outcome::sync_queue_alarms(state, place, &status_snap);
     }
-    conflict::track_main(state, snap);
     caught_up(state, place, snap);
+    let rev_files = reverted::active_files(&snap.reverted);
+    if !rev_files.is_empty() {
+        strip_caught_up_paths(state, &rev_files);
+    }
     state.inbox.stirred = None;
 }
 
@@ -62,14 +69,12 @@ pub struct PreparedRefresh {
     pub snapshot: Snapshot,
     pub head: Option<String>,
     pub rejection_files: Option<Vec<String>>,
-    pub reverted: Vec<RevertedItemPlan>,
     pub queue_alarm_files: Vec<(i64, Vec<String>)>,
     pub caught_up: CaughtUpPlan,
 }
 
 /// Fetch `aigit status` and compute all `git` data (`head`, rejection files,
-/// reverted landing state, caught-up diffs/hunks/headings) for a stirred
-/// directory OUTSIDE any directory lock.
+/// caught-up diffs/hunks/headings) for a stirred directory OUTSIDE any directory lock.
 pub fn prepare_stirred(
     dir: &Path,
     snap_state: &DirState,
@@ -85,14 +90,12 @@ pub fn prepare_stirred(
     let head = snapshot.head.clone();
     let view = snapshot.landing_view();
     let rejection_files = outcome::prefetch_failure_files(&dir_place, &view);
-    let reverted = reverted::prefetch(&dir_place, snap_state, &view);
     let queue_alarm_files = outcome::prefetch_queue_alarm_files(&dir_place, &snapshot);
     let caught_up = plan_caught_up(snap_state, &dir_place, &snapshot, || alarm_after);
     Some(PreparedRefresh {
         snapshot,
         head,
         rejection_files,
-        reverted,
         queue_alarm_files,
         caught_up,
     })
@@ -104,17 +107,20 @@ pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
         state.repo.main = prepared.snapshot.main.clone();
     }
     record::switch(state, &prepared.snapshot);
+    conflict::track_main(state, &prepared.snapshot);
     let view = prepared.snapshot.landing_view();
     outcome::settle_precomputed(
         state,
         &view,
         prepared.rejection_files.as_deref(),
-        Some(&prepared.reverted),
         SettleAt::Boundary,
     );
     outcome::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
-    conflict::track_main(state, &prepared.snapshot);
     apply_caught_up(state, prepared.caught_up);
+    let rev_files = reverted::active_files(&prepared.snapshot.reverted);
+    if !rev_files.is_empty() {
+        strip_caught_up_paths(state, &rev_files);
+    }
     state.inbox.stirred = None;
     record::observe(state, &prepared.snapshot, prepared.head);
 }
@@ -159,6 +165,21 @@ pub fn say(
     say_read(state, host, event, agent, changed, &[], &[], wait)
 }
 
+/// Whether `agent` (at `event`) is allowed to hear note `w`.
+/// `read_clears` (`caught-up`) and unattached one-shot core notes belong
+/// strictly to their owning agent; standalone `Lead` subagents (no main
+/// session) also hear `owner == Some(MAIN)` (matching `turn.rs`, F46).
+fn is_audible(state: &DirState, event: &HookEvent, agent: &str, w: &Note) -> bool {
+    let unattached_note = w.from == CORE && !w.todo && w.paths.is_empty();
+    let is_standalone_lead = state.session.id.is_none() && event.subagent.is_some();
+    if (w.read_clears || unattached_note) && w.owner.is_some() {
+        w.owner.as_deref() == Some(agent)
+    } else {
+        state.hears(agent, w.owner.as_deref())
+            || (is_standalone_lead && w.owner.as_deref() == Some(MAIN))
+    }
+}
+
 /// The same, after a call that also read `read` whole or `read_ranges` partially:
 /// words with `read_clears` (`caught-up`) silently clear files the owning agent
 /// just read whole, and exclude hunks covered by partial reads (clearing the file
@@ -185,72 +206,40 @@ pub fn say_read(
     let mut said: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
-        let unattached_note = w.from == CORE && !w.todo && w.paths.is_empty();
-        // `read_clears` (`caught-up`) and unattached one-shot core notes belong
-        // strictly to their owning agent so neither superiors nor subagents
-        // clear or steal each other's notes.
-        let audible = if (w.read_clears || unattached_note) && w.owner.is_some() {
-            w.owner.as_deref() == Some(agent)
-        } else {
-            state.hears(agent, w.owner.as_deref())
-        };
-        if w.finished() || w.is_waking(at) || !audible {
+        if w.finished() || w.is_waking(at) || !is_audible(state, event, agent, w) {
             continue;
         }
-        if unattached_note {
+        if w.from == CORE && !w.todo && w.paths.is_empty() {
             if carry {
                 state.inbox.notes[i].finish(at);
                 said.push((i, Vec::new(), ""));
             }
             continue;
         }
-        // Reading a file (whole or partial range) with `read_clears` silently clears it.
-        let read_clears = w.read_clears;
-        if read_clears && !read.is_empty() {
-            clear_read_paths(&mut state.inbox.notes[i], read, changed);
-        }
-        if read_clears && !read_ranges.is_empty() {
-            clear_read_ranges(&mut state.inbox.notes[i], read_ranges, changed);
-        }
-        let w = &state.inbox.notes[i];
-        let hit_changed: Vec<String> = w
-            .paths
-            .iter()
-            .filter(|target| {
-                changed.iter().any(|f| path_matches(f, target)) && !w.told.contains(target)
-            })
-            .cloned()
-            .collect();
-        if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
-            continue;
-        }
-        if !hit_changed.is_empty() {
-            // Triggered by this step: what it recorded is what must be confirmed.
-            let tree = state.repo.version_tree.clone();
-            if state.inbox.notes[i].premise.is_some() || tree.is_some() {
-                state.inbox.notes[i].set_due_tree(tree);
+        if w.todo
+            && w.due_next_turn
+            && matches!(event.moment, Moment::TurnStart | Moment::BeforeModel)
+        {
+            if carry {
+                let suffix = stale_suffix(state, &state.inbox.notes[i]);
+                state.inbox.notes[i].finish(at);
+                said.push((i, Vec::new(), suffix));
             }
-        }
-        // Pure premise check after updating `due_tree`.
-        let waiting_confirm = state.awaits(&state.inbox.notes[i])
-            && state.is_unconfirmed(&state.inbox.notes[i], wait(), at);
-        let suffix = stale_suffix(state, &state.inbox.notes[i]);
-        let w = &mut state.inbox.notes[i];
-        w.owner.get_or_insert_with(|| agent.to_string());
-        if !carry || waiting_confirm {
-            queue_due(w, hit_changed);
             continue;
         }
-        let mentioned = take_due(w, hit_changed);
-        if mentioned.is_empty() {
-            continue;
+        if let Some((mentioned, suffix)) = deliver_path_note(
+            state,
+            i,
+            agent,
+            changed,
+            read,
+            read_ranges,
+            carry,
+            at,
+            &mut wait,
+        ) {
+            said.push((i, mentioned, suffix));
         }
-        if w.todo || w.once {
-            w.finish(at);
-        } else {
-            w.said.get_or_insert(at);
-        }
-        said.push((i, mentioned, suffix));
     }
     let message = compose(
         said.iter()
@@ -263,6 +252,64 @@ pub fn say_read(
     Reply::Context {
         text: message.text(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn deliver_path_note(
+    state: &mut DirState,
+    i: usize,
+    agent: &str,
+    changed: &[String],
+    read: &[String],
+    read_ranges: &[(String, usize, usize)],
+    carry: bool,
+    at: u64,
+    wait: &mut impl FnMut() -> Wait,
+) -> Option<(Vec<String>, &'static str)> {
+    let read_clears = state.inbox.notes[i].read_clears;
+    if read_clears && !read.is_empty() {
+        clear_read_paths(&mut state.inbox.notes[i], read, changed);
+    }
+    if read_clears && !read_ranges.is_empty() {
+        clear_read_ranges(&mut state.inbox.notes[i], read_ranges, changed);
+    }
+    let hit_changed: Vec<String> = state.inbox.notes[i]
+        .paths
+        .iter()
+        .filter(|target| {
+            changed.iter().any(|f| path_matches(f, target))
+                && !state.inbox.notes[i].told.contains(target)
+        })
+        .cloned()
+        .collect();
+    if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
+        return None;
+    }
+    if !hit_changed.is_empty() {
+        let tree = state.repo.version_tree.clone();
+        if state.inbox.notes[i].premise.is_some() || tree.is_some() {
+            state.inbox.notes[i].set_due_tree(tree);
+        }
+    }
+    let waiting_confirm = state.awaits(&state.inbox.notes[i])
+        && state.is_unconfirmed(&state.inbox.notes[i], wait(), at);
+    let suffix = stale_suffix(state, &state.inbox.notes[i]);
+    let w = &mut state.inbox.notes[i];
+    w.owner.get_or_insert_with(|| agent.to_string());
+    if !carry || waiting_confirm {
+        queue_due(w, hit_changed);
+        return None;
+    }
+    let mentioned = take_due(w, hit_changed);
+    if mentioned.is_empty() {
+        return None;
+    }
+    if w.todo || w.once {
+        w.finish(at);
+    } else {
+        w.said.get_or_insert(at);
+    }
+    Some((mentioned, suffix))
 }
 
 fn queue_due(w: &mut Note, hit_changed: Vec<String>) {

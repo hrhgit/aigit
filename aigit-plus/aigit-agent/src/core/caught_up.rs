@@ -43,6 +43,28 @@ pub fn withdraw_all(state: &mut DirState) {
         .retain(|w| !(w.from == CORE && is_key(&w.key)));
 }
 
+/// Remove `excluded` paths (e.g. files holding own active reverted content,
+/// Req 7 / F24) from any existing `caught-up` notes so `BeforeTool` never
+/// denies writes on a directory's own reverted files.
+pub fn strip_paths(state: &mut DirState, excluded: &BTreeSet<String>) {
+    if excluded.is_empty() {
+        return;
+    }
+    state.inbox.notes.retain_mut(|w| {
+        if w.from != CORE || !is_key(&w.key) {
+            return true;
+        }
+        w.paths.retain(|p| !excluded.contains(p));
+        w.told.retain(|p| !excluded.contains(p));
+        w.due.retain(|p| !excluded.contains(p));
+        if let Some(pf) = w.per_file.as_mut() {
+            pf.spots.retain(|p, _| !excluded.contains(p));
+            pf.hunks.retain(|p, _| !excluded.contains(p));
+        }
+        !w.paths.is_empty()
+    });
+}
+
 /// Pure in-memory plan computed by [`plan_caught_up`] (using git I/O) and
 /// applied by [`apply_caught_up`] (under lock, zero external commands).
 #[derive(Debug, Default)]
@@ -90,7 +112,11 @@ pub fn plan_caught_up(
             errors: Vec::new(),
         };
     }
-    let changed = diff(place, &start, &base);
+    let rev_files = super::reverted::active_files(&snap.reverted);
+    let changed: Vec<String> = diff(place, &start, &base)
+        .into_iter()
+        .filter(|p| !rev_files.contains(p))
+        .collect();
     if changed.is_empty() {
         return CaughtUpPlan::Advance {
             told: Some((from, base)),

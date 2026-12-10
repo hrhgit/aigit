@@ -140,3 +140,14 @@ pub fn hand_over(
     finish_todos(state, &picked, at);
     reply
 }
+
+/// When `TurnEnd` could not deliver an unfinished todo (e.g. `dsh turn/end`,
+/// Claude `StopFailure`, Codex `Interrupt`, Agy failed `Stop`, or `continued`),
+/// mark it `due_next_turn` so the next turn start / before-model delivers it (Req 6, F21).
+pub fn mark_due_next_turn(state: &mut DirState, mine: impl Fn(Option<&str>) -> bool) {
+    for w in &mut state.inbox.notes {
+        if w.todo && !w.finished() && mine(w.owner.as_deref()) {
+            w.due_next_turn = true;
+        }
+    }
+}

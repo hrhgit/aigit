@@ -85,7 +85,7 @@ impl IgnoredInWay {
 impl WorkDir {
     /// Change the files from tree `from` (what `snapshot` just saw) to tree `to`.
     /// If any file to be changed was touched in between, nothing is changed.
-    pub(super) fn apply(&self, from: &str, to: &str) -> Result<()> {
+    pub(crate) fn apply(&self, from: &str, to: &str) -> Result<()> {
         self.ensure_worktree()?;
         if from == to {
             return Ok(());
@@ -194,6 +194,21 @@ impl WorkDir {
             return Ok(ReadTreeOutcome::Failed {
                 stderr: out.stderr.trim().to_string(),
             });
+        }
+    }
+
+    /// Advance the real worktree index from `from_tree` to `to_tree` while
+    /// preserving non-conflicting staged index edits (`git read-tree -m -i`, F39),
+    /// falling back to `read-tree --reset` only when a staged path conflicts.
+    pub(crate) fn merge_index(&self, from_tree: &str, to_tree: &str) -> Result<IndexReset> {
+        self.ensure_worktree()?;
+        match self
+            .read_tree_with_retry(&["read-tree", "-m", "-i", from_tree, to_tree], || Ok(false))?
+        {
+            ReadTreeOutcome::Done => Ok(IndexReset::Done),
+            ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
+            ReadTreeOutcome::Failed { .. } => self.reset_index(to_tree),
+            ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
         }
     }
 

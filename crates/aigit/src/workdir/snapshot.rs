@@ -232,7 +232,7 @@ impl WorkDir {
     }
 
     /// Convenience wrapper for full worktree snapshot.
-    pub(super) fn snapshot(&mut self, center: &Center) -> Result<String> {
+    pub(crate) fn snapshot(&mut self, center: &Center) -> Result<String> {
         Ok(self.snapshot_scope(center, SnapshotScope::Full)?.tree)
     }
 

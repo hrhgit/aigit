@@ -196,7 +196,7 @@ fn linear_chain(git: &Git, fork: &str, head: &str) -> Result<Option<Vec<(String,
 
 fn replay(
     center: &Center,
-    wd: &WorkDir,
+    wd: &mut WorkDir,
     wanted_branch: &str,
     head: &str,
     fork: &str,
@@ -218,17 +218,44 @@ fn replay(
         onto = create_commit(&wd.git, &merged.tree, &onto, raw)?;
         onto_tree = merged.tree;
     }
+    // F09 / Req 3: when crossing own reverts on `fork..main`, keep the replayed
+    // commit `onto` containing ONLY the user's committed diff (so `mirror::intake`
+    // does not silently re-land reverted content), and update the worktree files
+    // via the shared revert-adjusted merge + `Checkout::IndexOnly` so reverted
+    // content stays intact as an uncommitted local edit!
+    let reverts = workdir::reverted::own_reverts(center, wd, fork, main)?;
+    let checkout = if reverts.is_empty() {
+        Checkout::Worktree {
+            wd,
+            journal: true,
+            record_dirty_note: false,
+        }
+    } else {
+        let wd_tree = wd.snapshot(center)?;
+        let fork_tree = center.git.tree_of(fork)?;
+        let (adjusted_base, _) = workdir::reverted::adjust_base_for_reverts(
+            center, &fork_tree, &wd_tree, &onto_tree, &reverts,
+        )?;
+        let wt_merge = center.merge_trees(&adjusted_base, &wd_tree, &onto_tree)?;
+        if !wt_merge.clean() {
+            let list = wt_merge.conflicts.join("、");
+            eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
+            eprintln!("请运行 git merge aigit/main 解决冲突后提交。");
+            return Ok(json!({"action": "conflict", "paths": wt_merge.conflicts}));
+        }
+        wd.apply(&wd_tree, &wt_merge.tree)?;
+        Checkout::IndexOnly {
+            wd,
+            with_test_hooks: false,
+        }
+    };
     match branch::advance(
         center,
         Advance {
             branch: wanted_branch,
             from: head,
             to: &onto,
-            checkout: Some(Checkout::Worktree {
-                wd,
-                journal: true,
-                record_dirty_note: false,
-            }),
+            checkout: Some(checkout),
             who: Who::User,
             message: "aigit: main-hook",
             sync_seen: false,
@@ -281,7 +308,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     }
     // Global lock order: `aigit-work.lock` FIRST, then `branch.lock`.
     // Foreground `aigit hold` only blocks automatic main catch-up, not post-commit (M-05).
-    let TryOpen::Free(wd) = WorkDir::try_open_at(&center, root, gitdir)? else {
+    let TryOpen::Free(mut wd) = WorkDir::try_open_at(&center, root, gitdir)? else {
         return Ok(skip("workdir_busy"));
     };
     let Some(_branch_turn) = branch::branch_lock(&center, false)? else {
@@ -316,7 +343,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     let Some(fork) = rebase_fork(&center, parent, &head, &main, seen.as_deref())? else {
         return Ok(skip("up_to_date"));
     };
-    replay(&center, &wd, &wanted_branch, &head, &fork, &main)
+    replay(&center, &mut wd, &wanted_branch, &head, &fork, &main)
 }
 
 /// Entry point for `aigit main-hook`. Never fails loudly: the git commit is

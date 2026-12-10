@@ -79,7 +79,8 @@ impl WorkDir {
             }
             let (mut next_title, mut next_labels) = self.current_meta(center, reused.as_ref())?;
             describe.apply_to(&mut next_title, &mut next_labels);
-            if self.state.change.is_none() {
+            let is_new_change = self.state.change.is_none();
+            if is_new_change {
                 self.state.change = Some(names::new_id()?);
                 self.state.last_landed = None;
                 self.save()?; // before publishing, so a retry uses the same id
@@ -103,7 +104,9 @@ impl WorkDir {
             });
             match ask(center, req) {
                 Ok(fresh) => {
-                    self.state.next_title = None;
+                    if is_new_change {
+                        self.state.next_title = None;
+                    }
                     self.note_last_with_index(&commit, tree, base, Some(&head), index_head)?;
                     return Ok(Some((commit, fresh)));
                 }
@@ -323,7 +326,6 @@ pub fn publish_only(
         return err("stale_follow", STALE_FOLLOW);
     }
     wd.check_resolved()?;
-    wd.flush_pending_closes(center)?;
     wd.save_if_dirty()?;
     let main = center.main_info(true)?.main;
     let base = wd.base_against(center, &main)?;
@@ -350,9 +352,13 @@ pub fn publish_only(
         }
         let new_base = wd.base_against(center, &main)?;
         if outcome == super::finalize::FinalizeOutcome::Done && new_base != main {
-            wd.reconcile_detached(center, &new_base)?;
-            wd.flush_pending_closes(center)?;
-            wd.save_if_dirty()?;
+            let _ = super::reverted::settle_crossed_reverts(
+                center,
+                wd,
+                &tree,
+                &new_base,
+                &Describe::default(),
+            )?;
         }
         (new_base, wd.head()?)
     } else {

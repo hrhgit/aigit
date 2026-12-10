@@ -49,35 +49,52 @@ fn main_note_lines(note: &Value) -> Vec<String> {
         .collect()
 }
 
+fn idle_last_landed_line(r: &Value) -> Option<String> {
+    let last = &r["last_landed"];
+    if last.is_object() {
+        let (id, title, main) = (
+            short(&last["change"]),
+            s(&last["title"]),
+            short(&last["main"]),
+        );
+        let named = match title.is_empty() {
+            true => format!("改动 {id}"),
+            false => format!("改动 {id} “{title}”"),
+        };
+        if last["reverted"].is_string() {
+            if last["relanded"].is_string() {
+                return Some(format!(
+                    "上一个{named}已落地（主干 {}）。",
+                    short(&last["relanded"])
+                ));
+            }
+            return Some(format!(
+                "上一个{named}的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。"
+            ));
+        }
+        return Some(format!("上一个{named}已落地（主干 {main}）。"));
+    }
+    // F48: even after `last_landed` was consumed by an earlier `sync`/`land`,
+    // still surface an uncrossed reverted landing from `r["reverted"]`.
+    let rev = items(&r["reverted"]).find(|v| v["crossed"] == false)?;
+    let (id, title) = (short(&rev["change"]), s(&rev["title"]));
+    let named = match title.is_empty() {
+        true => format!("改动 {id}"),
+        false => format!("改动 {id} “{title}”"),
+    };
+    Some(format!(
+        "之前的{named}的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。"
+    ))
+}
+
 fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
     let mut lines = vec![];
     if st.is_null() {
-        lines.push("这个目录没有进行中的改动。".to_string());
-        let last = &r["last_landed"];
-        if last.is_object() {
-            let (id, title, main) = (
-                short(&last["change"]),
-                s(&last["title"]),
-                short(&last["main"]),
-            );
-            let named = match title.is_empty() {
-                true => format!("改动 {id}"),
-                false => format!("改动 {id} “{title}”"),
-            };
-            if last["reverted"].is_string() {
-                if last["relanded"].is_string() {
-                    lines.push(format!(
-                        "上一个{named}已落地（主干 {}）。",
-                        short(&last["relanded"])
-                    ));
-                } else {
-                    lines.push(format!(
-                        "上一个{named}的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。"
-                    ));
-                }
-            } else {
-                lines.push(format!("上一个{named}已落地（主干 {main}）。"));
-            }
+        if paths(&r["unresolved"]).is_empty() {
+            lines.push("这个目录没有进行中的改动。".to_string());
+        }
+        if let Some(line) = idle_last_landed_line(r) {
+            lines.push(line);
         }
     } else {
         let (id, title) = (short(&st["change"]["id"]), s(&st["change"]["title"]));

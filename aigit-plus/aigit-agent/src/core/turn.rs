@@ -216,7 +216,7 @@ fn settle_helper_owned_rejection(call: &Call, state: &mut DirState, agent: &str)
         return;
     };
     if state.owner_of(&files).as_deref() == Some(agent) {
-        outcome::settle_precomputed(state, &view, Some(&files), None, SettleAt::Boundary);
+        outcome::settle_precomputed(state, &view, Some(&files), SettleAt::Boundary);
     }
 }
 
@@ -312,13 +312,22 @@ fn hand_over_turn<'a>(
     snap_seq: u64,
     get_config: &impl Fn() -> &'a Config,
 ) -> Option<(Locked, Reply)> {
-    if !plan.can_continue {
-        return Some((locked, Reply::Nothing));
-    }
     let mine = |owner: Option<&str>| match standalone_agent {
         None => mains(owner),
         Some(agent) => owner.is_none() || owner == Some(agent) || owner == Some(MAIN),
     };
+    let bg_waiting = call.event.turn_end.as_ref().is_some_and(|t| {
+        matches!(
+            t.disposition(),
+            crate::contract::TurnDisposition::WaitingBackground
+        )
+    });
+    if !plan.can_continue {
+        if !bg_waiting {
+            super::handover::mark_due_next_turn(&mut locked.state, mine);
+        }
+        return Some((locked, Reply::Nothing));
+    }
     // On `continued == true`, `hand_over` will not block again: do not put
     // a fresh `main-conflict-again` todo that would trigger a wake loop (M-02).
     if !continued {
@@ -339,6 +348,9 @@ fn hand_over_turn<'a>(
         locked = wait_confirmed(call, locked, &mine, wait, snap_session, snap_seq)?;
     }
     let reply = hand_over(&mut locked.state, call.host, call.event, mine, wait);
+    if reply == Reply::Nothing && !bg_waiting {
+        super::handover::mark_due_next_turn(&mut locked.state, mine);
+    }
     Some((locked, reply))
 }
 

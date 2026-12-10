@@ -1,23 +1,31 @@
-//! Detecting and removing a directory's own reverted landings from its merge
-//! base (`docs/plan-revert.md` §1).
-//!
-//! When a work directory catches up past a commit on main's first-parent line
-//! that reverted one of this directory's own landings (and that landing was
-//! already in the directory's baseline), the merge base is adjusted by removing
-//! the reverted landing's changes so the reverted content stays in the work
-//! directory as unlanded edits while other changes on main merge in normally.
-use super::is_in_line;
+//! Single source of truth for a directory's own reverted landings, merge-base
+//! adjustment across all catch-up paths, and post-crossing change settlement
+//! (`docs/plan-revert.md` §1–§2).
 use super::origin::{dir_id, open_for_dir_at};
 use super::{WorkDir, ask, items, text};
 use crate::center::Center;
 use aigit_core::error::Result;
-use aigit_core::git::trailers;
-use aigit_core::trailers::{CHANGE, REVERT};
+use aigit_core::{ExistingEntry, TreeEdit, TreeEditor};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
-/// One reverted landing belonging to the current work directory that was
-/// already contained in its baseline `base` and was reverted in `base..main`.
+pub(super) use super::reverted_settle::{
+    close_reverted_on_abandon, has_any_open_reverted, pick_crossed_reverted_for_load,
+    rebind_reverted, settle_crossed_reverts,
+};
+
+/// One active reverted landing belonging to the current work directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveRevert {
+    pub change: String,
+    pub title: String,
+    pub version: String,
+    pub landing: String,
+    pub revert_commit: String,
+}
+
+/// One reverted landing belonging to `wd` whose landing commit is already in
+/// `base` and whose revert commit is in `base..main`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OwnRevert {
     pub revert_commit: String,
@@ -26,32 +34,139 @@ pub(crate) struct OwnRevert {
     pub landing_parent: Option<String>,
 }
 
-/// Outcome of removing [`OwnRevert`] entries from a baseline tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum BaseAdjust {
-    Adjusted(String),
-    Conflict {
-        revert_commit: String,
-        landing: String,
-        paths: Vec<String>,
-    },
+/// Single definition of "directory baseline `base` has crossed `commit`" (Req 1).
+pub(crate) fn has_crossed(center: &Center, commit: &str, base: &str) -> Result<bool> {
+    if commit.is_empty() || base.is_empty() {
+        return Ok(false);
+    }
+    if commit == base {
+        return Ok(true);
+    }
+    center.git.is_ancestor(commit, base)
 }
 
-struct CandidateRevert {
-    revert_commit: String,
-    landing: String,
-    change: String,
-    landing_tree: String,
-    landing_parent: Option<String>,
+/// Collect live (non-reverted) landing commits across `open_items` so a later
+/// reland after `revert_commit` (same change or absorbing change) suppresses
+/// stale reverted landings (F13).
+pub(super) fn live_landings_of(item: &Value) -> Vec<(String, String)> {
+    items(&item["landings"])
+        .filter(|l| l["reverted"].is_null())
+        .filter_map(|l| {
+            let mc = l["main_commit"].as_str().filter(|s| !s.is_empty())?;
+            let ver = l["version"].as_str().unwrap_or("");
+            Some((mc.to_string(), ver.to_string()))
+        })
+        .collect()
 }
 
-/// Find every reverted landing on `base..main`'s first-parent line that belongs
-/// to `wd` (by `changes.dir.id` on this machine) and is already an ancestor of
-/// `base`.
+/// Active reverted landings of `item`: `reverted` is non-empty, that version
+/// has no live landing, and no live landing of `item` (or in `extra_live`)
+/// has crossed `revert_commit` (Req 1, F13).
+pub(super) fn active_reverts_of(
+    center: &Center,
+    item: &Value,
+    extra_live: &[String],
+) -> Result<Vec<ActiveRevert>> {
+    let Some(cid) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let title = item["title"].as_str().unwrap_or("").to_string();
+    let live = live_landings_of(item);
+    let live_versions: HashSet<&str> = live
+        .iter()
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+        .collect();
+    let mut live_commits: Vec<&str> = live.iter().map(|(mc, _)| mc.as_str()).collect();
+    live_commits.extend(extra_live.iter().map(String::as_str));
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for l in items(&item["landings"]) {
+        let Some(rev_commit) = l["reverted"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(landing) = l["main_commit"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let version = l["version"].as_str().unwrap_or("");
+        if !version.is_empty() && live_versions.contains(version) {
+            continue;
+        }
+        let superseded = live_commits
+            .iter()
+            .any(|lc| has_crossed(center, rev_commit, lc).unwrap_or(false));
+        if superseded || !seen.insert(landing.to_string()) {
+            continue;
+        }
+        out.push(ActiveRevert {
+            change: cid.to_string(),
+            title: title.clone(),
+            version: version.to_string(),
+            landing: landing.to_string(),
+            revert_commit: rev_commit.to_string(),
+        });
+    }
+    Ok(out)
+}
+
+/// Order commits newest-first by git ancestry (topological sort, diamond-DAG
+/// safe; ties preserve deterministic reverse order).
+pub(super) fn sort_newest_by_ancestry<T>(
+    center: &Center,
+    items_in: Vec<T>,
+    commit_of: impl Fn(&T) -> &str,
+) -> Vec<T> {
+    let n = items_in.len();
+    if n <= 1 {
+        return items_in;
+    }
+    let commits: Vec<String> = items_in.iter().map(|x| commit_of(x).to_string()).collect();
+    // Edge `j -> i` means `commits[i]` is a strict ancestor of `commits[j]`,
+    // so `j` (newer) must come before `i` (older).
+    let mut indeg = vec![0usize; n];
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in 0..n {
+            if i != j
+                && commits[i] != commits[j]
+                && center
+                    .git
+                    .is_ancestor(&commits[i], &commits[j])
+                    .unwrap_or(false)
+            {
+                edges[j].push(i);
+                indeg[i] += 1;
+            }
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut used = vec![false; n];
+    for _ in 0..n {
+        // Pick the highest-index node with indeg == 0 (preserves recency on incomparable commits).
+        let next = (0..n)
+            .rev()
+            .find(|&k| !used[k] && indeg[k] == 0)
+            .or_else(|| (0..n).rev().find(|&k| !used[k]));
+        let Some(k) = next else { break };
+        used[k] = true;
+        order.push(k);
+        for &older in &edges[k] {
+            indeg[older] = indeg[older].saturating_sub(1);
+        }
+    }
+    let mut slots: Vec<Option<T>> = items_in.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|idx| slots[idx].take())
+        .collect()
+}
+
+/// Query kernel open changes for `wd` that have active reverted landings
+/// whose landing is already in `base` and whose revert is in `base..main` (Req 1).
 ///
-/// Fast path: when `base == main`, the directory has never published (no
-/// `aigit-dir-id`), or no commit in `base..main` carries an `Aigit-Revert`
-/// trailer, zero kernel requests are issued and an empty vector is returned.
+/// Zero-revert fast path: returns empty with 0 git calls and 0 extra kernel
+/// requests whenever the same-command cache shows no reverted open changes.
 pub(crate) fn own_reverts(
     center: &Center,
     wd: &WorkDir,
@@ -59,136 +174,142 @@ pub(crate) fn own_reverts(
     main: &str,
 ) -> Result<Vec<OwnRevert>> {
     if base == main {
-        return Ok(vec![]);
+        return Ok(Vec::new());
     }
     let Some(my_dir_id) = dir_id(&wd.gitdir) else {
-        return Ok(vec![]);
+        return Ok(Vec::new());
     };
-    let commits = center.git.log_first_parent(Some(base), main)?;
-    let mut raw: Vec<(String, String)> = Vec::new();
-    let mut seen_landings: HashSet<String> = HashSet::new();
-    for commit in &commits {
-        let mut reverted = trailers(&commit.message, REVERT);
-        if reverted.is_empty() {
+    let open = match center.cached_reverted_for_dir(&my_dir_id, main) {
+        Some(list) => list,
+        None => open_for_dir_at(center, &my_dir_id, Some(main))?.1,
+    };
+    if open.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut active = Vec::new();
+    for item in &open {
+        active.extend(active_reverts_of(center, item, &[])?);
+    }
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut seen_landings = HashSet::new();
+    for rev in active {
+        if !seen_landings.insert(rev.landing.clone()) {
             continue;
         }
-        // Within a rollback commit (`aigit revert --to`), `Aigit-Revert`
-        // trailers are listed oldest-first; peeling newest-first avoids
-        // self-conflicts when stacked landings from the same directory are
-        // reverted together.
-        reverted.reverse();
-        for landing in reverted {
-            if seen_landings.insert(landing.clone()) {
-                raw.push((commit.id.clone(), landing));
-            }
+        if !has_crossed(center, &rev.landing, base)?
+            || has_crossed(center, &rev.revert_commit, base)?
+            || !has_crossed(center, &rev.revert_commit, main)?
+        {
+            continue;
         }
-    }
-    if raw.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let mut candidates = Vec::new();
-    let mut change_ids = Vec::new();
-    let mut seen_changes: HashSet<String> = HashSet::new();
-    for (revert_commit, landing) in raw {
-        let Ok(info) = center.git.commit_info(&landing) else {
+        let Ok(info) = center.git.commit_info(&rev.landing) else {
             continue;
         };
-        let Some(change) = info.trailers(CHANGE).pop() else {
-            continue;
-        };
-        if seen_changes.insert(change.clone()) {
-            change_ids.push(change.clone());
-        }
-        candidates.push(CandidateRevert {
-            revert_commit,
-            landing,
-            change,
+        out.push(OwnRevert {
+            revert_commit: rev.revert_commit,
+            landing: rev.landing,
             landing_tree: info.tree,
             landing_parent: info.parents.first().cloned(),
         });
     }
-    if candidates.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let resp = ask(
-        center,
-        json!({
-            "op": "changes",
-            "ids": change_ids,
-            "with": ["dir", "landings"],
-            "on_disk": true,
-        }),
-    )?;
-    let machine = center.machine_id()?;
-    let mut owned: HashSet<String> = HashSet::new();
-    for item in items(&resp["changes"]) {
-        if item["ok"] != true {
-            continue;
-        }
-        let dir = &item["dir"];
-        let same_dir = dir["id"].as_str() == Some(my_dir_id.as_str());
-        let same_machine = dir["machine"]
-            .as_str()
-            .is_none_or(|m| m.is_empty() || m == machine.as_str());
-        if same_dir
-            && same_machine
-            && let Some(id) = item["id"].as_str()
-        {
-            owned.insert(id.to_string());
-        }
-    }
-    if owned.is_empty() {
-        return Ok(vec![]);
-    }
-
-    let mut out = Vec::new();
-    for cand in candidates {
-        if !owned.contains(&cand.change) {
-            continue;
-        }
-        if !center.git.is_ancestor(&cand.landing, base)? {
-            continue;
-        }
-        out.push(OwnRevert {
-            revert_commit: cand.revert_commit,
-            landing: cand.landing,
-            landing_tree: cand.landing_tree,
-            landing_parent: cand.landing_parent,
-        });
-    }
-    Ok(out)
+    Ok(sort_newest_by_ancestry(center, out, |r| &r.landing))
 }
 
-/// Remove each [`OwnRevert`] landing's changes from `base_tree` in order via
-/// the kernel's `op: "merge"` (`base` = landing tree, `tree` = current base
-/// tree, `theirs` = landing's first-parent tree or empty tree).
-///
-/// Stops at the first conflicting step so the caller falls back to the
-/// original merge base and records a diagnostic note in directory state.
-pub(crate) fn base_without(
+/// Compute the starting base tree for `base` before subtracting reverted
+/// landings, matching kernel `merges::effective_base` directly without issuing
+/// a fake `op: "merge"` request (F56).
+fn start_base_tree(center: &Center, change: Option<&str>, base: &str) -> Result<String> {
+    let raw = center.git.tree_of(base)?;
+    let Some(cid) = change else {
+        return Ok(raw);
+    };
+    let item = match center.cached_open_item(cid) {
+        Some(found) => Some(found),
+        None => ask(
+            center,
+            json!({"op": "changes", "ids": [cid], "with": ["landings"], "on_disk": true}),
+        )
+        .ok()
+        .and_then(|r| r["changes"].as_array().and_then(|a| a.first()).cloned())
+        .filter(|i| i["ok"] == true),
+    };
+    let Some(last) = item.as_ref().and_then(|i| i["last_landing"].as_object()) else {
+        return Ok(raw);
+    };
+    let Some(landed_main) = last.get("main_commit").and_then(Value::as_str) else {
+        return Ok(raw);
+    };
+    let Some(landed_ver) = last.get("version").and_then(Value::as_str) else {
+        return Ok(raw);
+    };
+    if landed_main.is_empty() || landed_ver.is_empty() || has_crossed(center, landed_main, base)? {
+        return Ok(raw);
+    }
+    let Ok(ver_info) = center.git.commit_info(landed_ver) else {
+        return Ok(raw);
+    };
+    let Some(landed_from) = ver_info.parents.first() else {
+        return Ok(raw);
+    };
+    let merged = center.merge_trees(landed_from, &ver_info.tree, &raw)?;
+    Ok(if merged.clean() { merged.tree } else { raw })
+}
+
+/// Peel `reverts` off `start_base_tree`. When peeling a reverted landing hits a
+/// conflict on path(s) `P` (e.g. `--to` over stacked edits by another dir),
+/// NEVER fall back to unadjusted base: keep all cleanly peeled paths and pin
+/// each conflicting path `p in P` in the adjusted base to a clean pre-merge
+/// blob differing from `ours` and `main` so the final 3-way merge yields clean
+/// conflict markers on `P` while preserving every non-conflicting file (Req 4, F15).
+pub(crate) fn adjust_base_for_reverts(
     center: &Center,
-    base_tree: &str,
+    start_base_tree: &str,
+    ours_tree: &str,
+    main_tree: &str,
     reverts: &[OwnRevert],
-) -> Result<BaseAdjust> {
-    let mut cur = base_tree.to_string();
+) -> Result<(String, Vec<String>)> {
+    let mut cur = start_base_tree.to_string();
+    let mut conflict_paths: BTreeSet<String> = BTreeSet::new();
+    let mut editor = TreeEditor::new(&center.git);
+
     for rev in reverts {
         let before_tree = match rev.landing_parent.as_deref() {
             Some(parent) => center.git.tree_of(parent)?,
             None => center.git.empty_tree()?,
         };
         let merged = center.merge_trees(&rev.landing_tree, &cur, &before_tree)?;
-        if !merged.clean() {
-            return Ok(BaseAdjust::Conflict {
-                revert_commit: rev.revert_commit.clone(),
-                landing: rev.landing.clone(),
-                paths: merged.conflicts,
-            });
+        if merged.clean() {
+            cur = merged.tree;
+            continue;
         }
-        cur = merged.tree;
+        let mut edits = Vec::with_capacity(merged.conflicts.len());
+        for path in &merged.conflicts {
+            conflict_paths.insert(path.clone());
+            let pb = path.as_bytes();
+            let ours_e = editor.lookup(ours_tree, pb)?;
+            let main_e = editor.lookup(main_tree, pb)?;
+            let land_e = editor.lookup(&rev.landing_tree, pb)?;
+            let cur_e = editor.lookup(&cur, pb)?;
+            // Pick a clean non-marker blob for the adjusted base that differs from
+            // both `ours` and `main` whenever possible so the final 3-way merge
+            // produces standard `ours` vs `main` conflict markers.
+            let chosen = if land_e != ours_e && land_e != main_e {
+                land_e
+            } else {
+                cur_e
+            };
+            let edit = match chosen {
+                Some(ExistingEntry::File { mode, oid }) => TreeEdit::Set { mode, oid },
+                _ => TreeEdit::Remove,
+            };
+            edits.push((pb.to_vec(), edit));
+        }
+        cur = editor.apply(&merged.tree, &edits)?;
     }
-    Ok(BaseAdjust::Adjusted(cur))
+    Ok((cur, conflict_paths.into_iter().collect()))
 }
 
 fn plain_merge(
@@ -212,253 +333,109 @@ fn plain_merge(
     }
 }
 
-/// Compute the starting base tree for `base` before subtracting reverted
-/// landings, honoring kernel `effective_base` when `change` is bound.
-///
-/// Note: kernel `merges::effective_base` runs `is_ancestor(landing, base)`
-/// when `change` still has a live landing, which fails on a raw tree SHA.
-/// Evaluating `effective_base` against the commit `base` first and then
-/// passing the adjusted tree SHA with `change: null` keeps both rules working
-/// without touching `crates/aigit-core`.
-fn start_base_tree(center: &Center, change: Option<&str>, base: &str) -> Result<String> {
-    let raw = center.git.tree_of(base)?;
-    let Some(change) = change else {
-        return Ok(raw);
-    };
-    let req = json!({
-        "op": "merge",
-        "change": change,
-        "base": base,
-        "tree": raw,
-        "theirs": raw,
-    });
-    match ask(center, req) {
-        Ok(ans) => Ok(ans["base_tree"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or(raw)),
-        Err(e) if e.code == "not_found" => Ok(raw),
-        Err(e) => Err(e),
-    }
-}
-
-/// Shared 3-way merge entry point for `sync` and `catch_up`: checks
-/// [`own_reverts`] on `base..main`, adjusts the merge base when any exist, and
-/// falls back to the unadjusted merge (returning an advisory note string to
-/// persist on `wd.state.catch_up_error`) if adjusting the base conflicts.
+/// Shared 3-way merge across ALL paths that advance a workdir onto `main`
+/// (`sync`, `catch_up`, `spread`, `follow`, `finalize`, `post-commit`, `align`)
+/// (Req 3 & Req 4). Never falls back to unadjusted base; base-adjust conflicts
+/// surface as normal main conflicts.
 pub(crate) fn merge_with_reverts(
     center: &Center,
     wd: &WorkDir,
     tree: &str,
     base: &str,
     main_hint: &str,
-) -> Result<(Value, Option<String>)> {
+) -> Result<Value> {
     let mut target_main = main_hint.to_string();
     let mut reverts = own_reverts(center, wd, base, &target_main)?;
     if reverts.is_empty() {
         let m = plain_merge(center, wd.state.change.as_deref(), tree, base, None)?;
         let actual_main = text(&m["main"]);
         if actual_main.is_empty() || actual_main == target_main || actual_main == base {
-            return Ok((m, None));
+            return Ok(m);
         }
-        // Main advanced concurrently before `op: "merge"`; check if any revert
-        // commit landed in the window.
         reverts = own_reverts(center, wd, base, &actual_main)?;
         if reverts.is_empty() {
-            return Ok((m, None));
+            return Ok(m);
         }
         target_main = actual_main;
     }
 
     let start = start_base_tree(center, wd.state.change.as_deref(), base)?;
-    match base_without(center, &start, &reverts)? {
-        BaseAdjust::Adjusted(adjusted_tree) => {
-            let mut m = plain_merge(center, None, tree, &adjusted_tree, Some(&target_main))?;
-            // Pin reported `main` to `target_main` so `merging_in` and `tree`
-            // stay strictly consistent if main moved concurrently.
-            m["main"] = json!(target_main);
-            Ok((m, None))
-        }
-        BaseAdjust::Conflict {
-            revert_commit,
-            landing,
-            paths,
-        } => {
-            let rev_short: String = revert_commit.chars().take(8).collect();
-            let land_short: String = landing.chars().take(8).collect();
-            let why = format!(
-                "越过撤回提交 {rev_short} 时无法从基线去掉被撤落地 {land_short}（冲突：{}），已按原基线合并",
-                paths.join("、")
-            );
-            let mut m = plain_merge(
-                center,
-                wd.state.change.as_deref(),
-                tree,
-                base,
-                Some(&target_main),
-            )?;
-            m["main"] = json!(target_main);
-            Ok((m, Some(why)))
-        }
-    }
+    let main_tree = center.git.tree_of(&target_main)?;
+    let (adjusted_tree, _) = adjust_base_for_reverts(center, &start, tree, &main_tree, &reverts)?;
+    let mut m = plain_merge(center, None, tree, &adjusted_tree, Some(&target_main))?;
+    m["main"] = json!(target_main);
+    Ok(m)
 }
 
-/// Whether `base` has crossed every reverted landing of a change (for each
-/// landing, either `landing` was never in `base` or its `reverted` commit is
-/// an ancestor of `base`).
-fn crossed_reverts(center: &Center, landings: &[Value], base: &str) -> bool {
-    landings.iter().all(|l| {
-        let Some(main_commit) = l["main_commit"].as_str() else {
-            return false;
+/// Read-only conflict preview for `aigit status` when `base != main` and `wd`
+/// has uncrossed `own_reverts` whose base adjustment conflicts (Req 4, F15).
+pub(super) fn base_adjust_conflict_paths(
+    center: &Center,
+    wd: &WorkDir,
+    base: &str,
+    main: &str,
+) -> Result<Vec<String>> {
+    let reverts = own_reverts(center, wd, base, main)?;
+    if reverts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let start = start_base_tree(center, wd.state.change.as_deref(), base)?;
+    let main_tree = center.git.tree_of(main)?;
+    let (_, paths) = adjust_base_for_reverts(center, &start, &start, &main_tree, &reverts)?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut editor = TreeEditor::new(&center.git);
+    let mut active = Vec::new();
+    for path in paths {
+        let main_bytes = match editor.lookup(&main_tree, path.as_bytes())? {
+            Some(ExistingEntry::File { oid, .. }) => {
+                let out = center
+                    .git
+                    .exec_bytes(&["cat-file", "blob", &oid], &[], None)?;
+                (out.code == 0).then_some(out.stdout)
+            }
+            _ => None,
         };
-        let Some(reverted) = l["reverted"].as_str() else {
-            return false;
-        };
-        match center.git.is_ancestor(main_commit, base) {
-            Ok(false) => true,
-            Ok(true) => center.git.is_ancestor(reverted, base).unwrap_or(false),
-            Err(_) => false,
+        let disk_bytes = std::fs::read(wd.root.join(&path)).ok();
+        if disk_bytes != main_bytes {
+            active.push(path);
         }
-    })
+    }
+    Ok(active)
 }
 
-impl WorkDir {
-    /// Re-run detached reopened-change reconciliation after this directory's
-    /// baseline advances (e.g. after `catch_up` or `sync` crosses a revert).
-    pub(super) fn reconcile_detached(&mut self, center: &Center, known_base: &str) -> Result<()> {
-        let Some(me) = dir_id(&self.gitdir) else {
-            return Ok(());
-        };
-        let (main, open) = open_for_dir_at(center, &me, Some(known_base))?;
-        let detached: Vec<Value> = open
-            .into_iter()
-            .filter(|item| item["dir"]["attached"] != true)
-            .collect();
-        if !detached.is_empty() {
-            self.reconcile_detached_items(center, &main, &detached, Some(known_base));
-        }
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_reverts_filters_out_empty_and_same_version_live_landings() {
+        // Pure-JSON check (no git calls needed when live_commits is empty).
+        let item = json!({
+            "id": "c1",
+            "title": "work",
+            "landings": [
+                {"main_commit": "l1", "version": "v1", "reverted": "r1"},
+                {"main_commit": "l2", "version": "v1", "reverted": null}
+            ]
+        });
+        let live = live_landings_of(&item);
+        assert_eq!(live, vec![("l2".to_string(), "v1".to_string())]);
     }
 
-    /// Reconcile detached reopened changes (`dir.attached == false`) belonging
-    /// to this directory (`docs/plan-revert.md` §2):
-    /// - has a live landing -> schedule close (`landed`);
-    /// - all landings reverted and baseline crossed every revert (or never
-    ///   contained the landing): bind if directory has no change, else schedule
-    ///   close (`closed`);
-    /// - not crossed yet -> leave untouched.
-    pub(super) fn reconcile_detached_items(
-        &mut self,
-        center: &Center,
-        main: &str,
-        detached: &[Value],
-        known_base: Option<&str>,
-    ) {
-        let mut base_cache: Option<Option<String>> = known_base.map(|b| Some(b.to_string()));
-        // Iterate newest-first so if multiple reverted changes return together
-        // (e.g. `aigit revert --to`), the directory rebinds to the newest one
-        // and merges/closes the older ones into it.
-        for item in detached.iter().rev() {
-            let Some(cid) = item["id"].as_str() else {
-                continue;
-            };
-            let landings = item["landings"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let has_live = item["last_landing"].is_object()
-                || landings.iter().any(|l| l["reverted"].is_null());
-            let qstate = item["last_entry_state"].as_str().unwrap_or("");
-            if has_live {
-                if self.state.change.as_deref() == Some(cid) {
-                    self.forget();
-                    self.state_dirty.set(true);
-                }
-                if !is_in_line(qstate) {
-                    self.queue_close(cid, "landed");
-                }
-                continue;
-            }
-            let all_reverted =
-                !landings.is_empty() && landings.iter().all(|l| l["reverted"].is_string());
-            if !all_reverted {
-                continue;
-            }
-            let base = match &base_cache {
-                Some(b) => b.as_deref(),
-                None => {
-                    let computed = (!main.is_empty())
-                        .then(|| self.base_against(center, main).ok())
-                        .flatten();
-                    base_cache = Some(computed);
-                    base_cache.as_ref().and_then(Option::as_deref)
-                }
-            };
-            let Some(base) = base else {
-                continue;
-            };
-            if !crossed_reverts(center, landings, base) {
-                continue;
-            }
-            if self.state.change.as_deref() == Some(cid) {
-                if self.state.last_landed.take().is_some() {
-                    self.state_dirty.set(true);
-                }
-            } else if self.state.change.is_none() {
-                self.rebind_reverted(cid, item, landings);
-            } else if !is_in_line(qstate) {
-                self.queue_close(cid, "closed");
-            }
-        }
-    }
-
-    fn rebind_reverted(&mut self, cid: &str, item: &Value, landings: &[Value]) {
-        self.forget();
-        self.state.change = Some(cid.to_string());
-        self.state.last_landed = None;
-        // Seed `last_version` from the reverted landing's version (the content
-        // now remaining in this directory) so multi-version changes continue
-        // cleanly without false `changed` or collaborator-adopt conflicts.
-        if let Some(landed_ver) = landings
-            .iter()
-            .rev()
-            .find_map(|l| l["version"].as_str().filter(|v| !v.is_empty()))
-        {
-            self.state.last_version = Some(landed_ver.to_string());
-            if item["latest"]["commit"].as_str() == Some(landed_ver) {
-                self.state.last_tree = item["latest"]["tree"].as_str().map(str::to_string);
-                self.state.last_base = item["latest"]["base"].as_str().map(str::to_string);
-                self.state.last_head = item["latest"]["head"].as_str().map(str::to_string);
-            }
-        }
-        self.state_dirty.set(true);
-    }
-
-    fn queue_close(&self, change: &str, reason: &str) {
-        let mut list = self.pending_closes.borrow_mut();
-        if !list.iter().any(|(c, _)| c == change) {
-            list.push((change.to_string(), reason.to_string()));
-        }
-    }
-
-    /// Execute any detached-change closes queued by `align_binding` or
-    /// `reconcile_detached`. Never called by read-only `aigit status`.
-    pub(super) fn flush_pending_closes(&self, center: &Center) -> Result<()> {
-        let pending = std::mem::take(&mut *self.pending_closes.borrow_mut());
-        for (change, reason) in pending {
-            let req = json!({
-                "op": "close",
-                "change": change,
-                "reason": reason,
-                "expect": {"queued": false},
-            });
-            match center.ask(req) {
-                Ok(_) => {}
-                Err(e) if e.code == "changed" || e.code == "not_found" => {}
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(())
+    #[test]
+    fn live_landings_extracts_only_unreverted_entries() {
+        let item = json!({
+            "landings": [
+                {"main_commit": "l1", "version": "v1", "reverted": "r1"},
+                {"main_commit": "l2", "version": "v2", "reverted": null},
+                {"main_commit": "", "version": "v3", "reverted": null}
+            ]
+        });
+        assert_eq!(
+            live_landings_of(&item),
+            vec![("l2".to_string(), "v2".to_string())]
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
-use super::view;
+use super::origin::{dir_id, is_local_machine, is_strict_local_machine};
 use super::worktree::{self, Location};
-use super::{WorkDir, ask, is_in_line, items};
+use super::{WorkDir, ask, is_in_line, items, reverted_status, view};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
@@ -14,18 +14,32 @@ struct OpenCenterInfo {
     status: Value,
 }
 
-/// The work directories of ours, each with the open change being worked on in
-/// it. Both `title` and `labels` come directly from the center (`op:"changes"`),
-/// never from `aigit-work.json`, so `dirs` and `show`/`status` never drift.
-pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
-    let req = if with_status {
-        json!({"op": "changes", "open": true, "with": ["conflicts", "queue"]})
-    } else {
-        json!({"op": "changes", "open": true})
+fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &str) -> String {
+    if let Some(m) = &state.merging {
+        return m.main.clone();
+    }
+    if main.is_empty() {
+        return String::new();
+    }
+    let Ok((head, _)) = center.git.head_position(gitdir) else {
+        return String::new();
     };
-    let latest = ask(center, req)?;
-    let main = latest["main"].clone();
+    center
+        .git
+        .merge_base(&head, main)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+fn collect_open_maps(
+    latest: &Value,
+    main: &Value,
+    ours: &str,
+    with_status: bool,
+) -> (HashMap<String, OpenCenterInfo>, HashMap<String, Vec<Value>>) {
     let mut open_info: HashMap<String, OpenCenterInfo> = HashMap::new();
+    let mut open_by_dir: HashMap<String, Vec<Value>> = HashMap::new();
     for item in items(&latest["changes"]) {
         if item["ok"] != true {
             continue;
@@ -39,7 +53,7 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
             .map(|m| Value::Object(m.clone()))
             .unwrap_or_else(|| json!({}));
         let status = if with_status {
-            view::cli_dir_status(item, &main)
+            view::cli_dir_status(item, main)
         } else {
             Value::Null
         };
@@ -51,7 +65,54 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
                 status,
             },
         );
+        if with_status
+            && is_local_machine(item, ours)
+            && let Some(did) = item["dir"]["id"].as_str().filter(|s| !s.is_empty())
+        {
+            open_by_dir
+                .entry(did.to_string())
+                .or_default()
+                .push(item.clone());
+        }
     }
+    (open_info, open_by_dir)
+}
+
+fn strip_dir_self_conflicts(status: &mut Value, dir_open: &[Value]) {
+    if dir_open.len() <= 1 {
+        return;
+    }
+    let Some(arr) = status["conflicts"].as_array_mut() else {
+        return;
+    };
+    arr.retain(|c| {
+        c["with"]
+            .as_str()
+            .is_none_or(|cid| !dir_open.iter().any(|item| item["id"].as_str() == Some(cid)))
+    });
+}
+
+/// The work directories of ours, each with the open change being worked on in
+/// it. Both `title` and `labels` come directly from the center (`op:"changes"`),
+/// never from `aigit-work.json`, so `dirs` and `show`/`status` never drift.
+///
+/// With `with_status == true`, also attaches `"status"`, `"base"`, and
+/// `"reverted"` (Req 2) using a single batched `op: "changes"` read.
+pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
+    let req = if with_status {
+        json!({"op": "changes", "open": true, "with": ["dir", "conflicts", "landings", "queue"]})
+    } else {
+        json!({"op": "changes", "open": true})
+    };
+    let latest = ask(center, req)?;
+    let main = latest["main"].clone();
+    let main_str = main.as_str().unwrap_or("");
+    let ours = if with_status {
+        center.machine_id()?
+    } else {
+        String::new()
+    };
+    let (open_info, open_by_dir) = collect_open_maps(&latest, &main, &ours, with_status);
 
     let mut found = vec![];
     for wt in worktree::list(center)? {
@@ -64,7 +125,7 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
                 .unwrap_or(&name)
                 .to_string()
         });
-        let (change, title, labels, status) = match state.change {
+        let (change, title, labels, mut status) = match state.change.clone() {
             Some(id) => match open_info.get(&id) {
                 Some(info) => {
                     let title = (!info.title.is_empty()).then(|| info.title.clone());
@@ -72,14 +133,31 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
                 }
                 None => (None, None, json!({}), Value::Null),
             },
-            None => (None, state.next_title, json!({}), Value::Null),
+            None => (None, state.next_title.clone(), json!({}), Value::Null),
         };
         let mut entry = json!({
             "dir": dir, "branch": branch, "change": change,
             "title": title, "labels": labels,
         });
         if with_status {
+            let base = worktree_base(center, &wt.gitdir, &state, main_str);
+            let dir_open = dir_id(&wt.gitdir)
+                .and_then(|did| open_by_dir.get(&did))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            strip_dir_self_conflicts(&mut status, dir_open);
+            let reverted = reverted_status::collect_for_dir_entry(
+                center,
+                &wt.root,
+                dir_open,
+                &state.absorbed_reverts,
+                change.as_deref(),
+                &base,
+                main_str,
+            )?;
             entry["status"] = status;
+            entry["base"] = json!(base);
+            entry["reverted"] = json!(reverted);
         }
         found.push(entry);
     }
@@ -121,7 +199,7 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
             continue;
         };
         let dir = &item["dir"];
-        if dir["machine"].as_str() != Some(ours.as_str()) {
+        if !is_strict_local_machine(item, &ours) {
             continue;
         }
         let Some(git_dir) = dir["git_dir"].as_str() else {
@@ -162,12 +240,7 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
     if !attempted_close {
         let live: Vec<Value> = open
             .into_iter()
-            .filter(|c| {
-                c["ok"] == true
-                    && c["dir"]["machine"]
-                        .as_str()
-                        .is_none_or(|m| m.is_empty() || m == ours.as_str())
-            })
+            .filter(|c| c["ok"] == true && is_local_machine(c, &ours))
             .collect();
         center.cache_attached_after_close_gone(main, live);
     }

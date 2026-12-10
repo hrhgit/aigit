@@ -40,7 +40,13 @@ fn view_after_wait(
     fresh: bool,
     waited: Option<&Value>,
 ) -> Option<LandingView> {
+    let has_reverted_notes = state
+        .inbox
+        .notes
+        .iter()
+        .any(|w| w.from == super::note::CORE && super::reverted::is_reverted_key(&w.key));
     if fresh
+        && !has_reverted_notes
         && let Some(raw) = waited
         && let Some(qe) = QueueEntry::from_value(raw)
     {
@@ -53,7 +59,7 @@ fn view_after_wait(
                 base: state.repo.head.clone(),
                 last_entry: Some(qe),
                 last_landed: None,
-                top_active_landed_main: None,
+                reverted: Vec::new(),
             });
         }
     }

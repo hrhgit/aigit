@@ -73,7 +73,7 @@ pub fn compute(
         w.todo
             && !w.finished()
             && !outcome::is_stale_landing_note(w, view)
-            && !reverted::is_stale_reverted_note(state, w, view)
+            && !reverted::is_stale_reverted_note(w, view)
     });
     let unfinished =
         has_unfinished_todo || has_unlanded || has_active || state.repo.main_conflict.is_some();
@@ -96,7 +96,7 @@ pub fn compute(
             w.todo
                 && !w.finished()
                 && !outcome::is_stale_landing_note(w, view)
-                && !reverted::is_stale_reverted_note(state, w, view)
+                && !reverted::is_stale_reverted_note(w, view)
         })
         .map(|w| w.since)
         .min();

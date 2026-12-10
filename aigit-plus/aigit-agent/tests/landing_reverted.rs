@@ -95,9 +95,7 @@ fn idle_session_woken_once_when_own_landing_reverted() {
     assert_eq!(agy.count(), 0);
     let stop_again = agy_stop(&scene, "a", "s-a", true, false);
     assert!(Scene::said(&stop_again).is_empty(), "{stop_again}");
-    // Unrelated dir `b` has no reverted state or hold.
-    assert!(scene.state("b")["landing"]["reverted"].is_null());
-    assert!(scene.state("b")["landing"]["revert_hold"].is_null());
+    // Unrelated dir `b` has no reverted todos.
     assert!(undelivered(&scene, "b").is_empty());
 }
 
@@ -215,11 +213,12 @@ fn session_ended_before_revert_delivers_in_next_session() {
     );
 }
 
-// 5. Auto-land suppression: unchanged Stop does not land; editing a file unblocks TurnEnd;
-// explicit `git commit` bypasses the hold and lands immediately.
+// 5. Auto-land suppression (Req 6): unchanged Stop and `git commit` do not
+// auto-land; editing the reverted file unblocks TurnEnd; explicit `aigit land`
+// bypasses the auto-land gate.
 #[test]
-fn revert_hold_blocks_unchanged_turn_end_and_unblocks_on_edit_or_commit() {
-    // 5a: unchanged Stop blocked -> edit unblocks -> next Stop lands.
+fn unchanged_gate_blocks_turn_end_and_commit_until_edited_or_explicit_land() {
+    // 5a: unchanged Stop blocked -> edit reverted file unblocks -> next Stop lands.
     {
         let scene = Scene::new("rev-hold-edit", &["a"]);
         scene.agent(&scene.repo, &["install", "--json"]);
@@ -235,7 +234,10 @@ fn revert_hold_blocks_unchanged_turn_end_and_unblocks_on_edit_or_commit() {
         wait_dir_caught_up(&scene, "a");
         let stop1 = scene.stop("a", "s1", Some(0), false);
         assert_eq!(stop1["decision"], "block", "{stop1}");
-        assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
+        assert!(
+            Scene::said(&stop1).contains("被撤回了：先撤回。"),
+            "{stop1}"
+        );
 
         // Next turn: read only, no file writes -> Stop must NOT auto-land.
         scene.prompt("a", "s1");
@@ -243,12 +245,10 @@ fn revert_hold_blocks_unchanged_turn_end_and_unblocks_on_edit_or_commit() {
         assert!(scene.stop("a", "s1", Some(0), false).is_null());
         scene.settle();
         assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
-        assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
 
-        // Next turn: edit a file -> lowers revert_hold -> Stop lands!
+        // Next turn: edit the reverted file -> gate opens -> Stop lands!
         scene.prompt("a", "s1");
         scene.edit("a", "s1", "f.txt", "one\nv1-fixed\nthree\n");
-        assert!(scene.state("a")["landing"]["revert_hold"].is_null());
         assert!(scene.stop("a", "s1", Some(0), false).is_null());
         scene.settle();
         run_plugins(&scene);
@@ -256,10 +256,11 @@ fn revert_hold_blocks_unchanged_turn_end_and_unblocks_on_edit_or_commit() {
             scene.on_main("f.txt").as_deref(),
             Some("one\nv1-fixed\nthree\n")
         );
-        assert!(scene.state("a")["landing"]["reverted"].is_null());
+        assert!(undelivered(&scene, "a").is_empty());
     }
 
-    // 5b: explicit `git commit` bypasses revert_hold and lands immediately.
+    // 5b: `git commit` of unchanged reverted content does NOT bypass the gate;
+    // explicit `aigit land` DOES bypass it.
     {
         let scene = Scene::new("rev-hold-commit", &["a"]);
         scene.agent(&scene.repo, &["install", "--json"]);
@@ -273,25 +274,30 @@ fn revert_hold_blocks_unchanged_turn_end_and_unblocks_on_edit_or_commit() {
         revert_and_deliver(&scene, &l1, "再核对");
         wait_dir_caught_up(&scene, "a");
         assert_eq!(scene.stop("a", "s1", Some(0), false)["decision"], "block");
-        assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
 
-        // Agent explicitly commits the unchanged reverted content via Bash.
+        // Committing unchanged reverted content via git must NOT auto-land.
         scene.prompt("a", "s1");
         scene.git(&scene.dir("a"), &["add", "f.txt"]);
         scene.git(&scene.dir("a"), &["commit", "-qm", "reland confirmed"]);
         scene.bash("a", "s1", "git commit -m 'reland confirmed'");
         scene.settle();
+        assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
+
+        // Explicit `aigit land` bypasses the agent auto-land gate and lands cleanly.
+        let land = scene.aigit(&scene.dir("a"), &["land"]);
+        assert_eq!(land["ok"], true, "{land}");
+        scene.settle();
         run_plugins(&scene);
         assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\nv1\nthree\n"));
-        assert!(scene.state("a")["landing"]["revert_hold"].is_null());
-        assert!(scene.state("a")["landing"]["reverted"].is_null());
+        assert!(undelivered(&scene, "a").is_empty());
     }
 }
 
-// 6. Reverting the files back to match main withdraws the reverted todo and lowers revert_hold
-// (including newly added files deleted back out of the worktree).
+// 6. Removing every reverted file back to main withdraws an active `reverted:*` todo
+// (F54: asserts the todo IS hung first, stays active while `added.txt` remains, and
+// withdraws only once both `f.txt` and `added.txt` match main).
 #[test]
-fn matching_files_to_main_withdraws_reverted_todo_and_hold() {
+fn matching_files_to_main_withdraws_reverted_todo() {
     let scene = Scene::new("rev-match-main", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.session_start("a", "s1");
@@ -300,30 +306,46 @@ fn matching_files_to_main_withdraws_reverted_todo_and_hold() {
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     wait_dir_caught_up(&scene, "a");
     let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+    scene.session_end("a", "s1");
 
-    scene.prompt("a", "s1");
     revert_and_deliver(&scene, &l1, "不需要了");
     wait_dir_caught_up(&scene, "a");
-    assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
-
-    // Restore `f.txt` to main, keeping `added.txt` still present: NOT withdrawn yet!
-    scene.edit("a", "s1", "f.txt", "one\ntwo\nthree\n");
-    assert_eq!(
-        scene.state("a")["landing"]["revert_hold"],
-        true,
-        "untracked added.txt still differs from main"
+    assert!(
+        undelivered(&scene, "a").iter().any(|h| h["key"]
+            .as_str()
+            .is_some_and(|k| k.starts_with("reverted:"))),
+        "precondition: reverted todo must be hung before removal: {:?}",
+        undelivered(&scene, "a")
     );
 
-    // Delete `added.txt` too: now every file of L1 matches main -> withdraws & lowers hold.
+    // New session restores `f.txt` to main, keeping `added.txt` still present:
+    // `added.txt` still holds reverted content, so CLI reports `modified` (not `removed`),
+    // and touching `f.txt` delivers the todo right on that edit.
+    scene.session_start("a", "s2");
+    scene.prompt("a", "s2");
+    let edit_f = scene.edit("a", "s2", "f.txt", "one\ntwo\nthree\n");
+    assert!(
+        Scene::said(&edit_f).contains("被撤回了：不需要了。"),
+        "{edit_f}"
+    );
+    let st_mid = scene.aigit(&scene.dir("a"), &["status"]);
+    assert_eq!(st_mid["reverted"][0]["content"], "modified", "{st_mid}");
+
+    // Delete `added.txt` too: now every file of L1 matches main -> `removed` & Stop is clean.
     fs::remove_file(scene.dir("a").join("added.txt")).unwrap();
-    scene.bash("a", "s1", "rm added.txt");
-    let stop = scene.stop("a", "s1", Some(0), false);
+    scene.bash("a", "s2", "rm added.txt");
+    let stop = scene.stop("a", "s2", Some(0), false);
     assert!(
         stop.is_null(),
         "withdrawn reverted todo must not block Stop: {stop}"
     );
-    assert!(scene.state("a")["landing"]["reverted"].is_null());
-    assert!(scene.state("a")["landing"]["revert_hold"].is_null());
+    let st_after = scene.aigit(&scene.dir("a"), &["status"]);
+    assert!(
+        st_after["reverted"]
+            .as_array()
+            .is_some_and(|a| a.is_empty() || a[0]["content"] == "removed"),
+        "reverted must be cleared/removed once files match main: {st_after}"
+    );
     assert!(undelivered(&scene, "a").is_empty());
 }
 

@@ -133,6 +133,65 @@ impl LastLanded {
     }
 }
 
+/// Content status of a reverted landing reported by CLI (`"reverted"[].content`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RevertedContent {
+    #[default]
+    Unchanged,
+    Modified,
+    Removed,
+}
+
+impl RevertedContent {
+    fn from_str(s: Option<&str>) -> Self {
+        match s {
+            Some("modified") => Self::Modified,
+            Some("removed") => Self::Removed,
+            _ => Self::Unchanged,
+        }
+    }
+}
+
+/// One reverted landing belonging to this directory, computed by CLI `aigit`
+/// (`status --json` and `dirs --status --json`, Req 2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RevertedItem {
+    pub landing: String,
+    pub revert_commit: String,
+    pub change: String,
+    pub version: String,
+    pub title: String,
+    pub reason: String,
+    pub files: Vec<String>,
+    pub crossed: bool,
+    pub content: RevertedContent,
+}
+
+impl RevertedItem {
+    pub fn from_value(v: &Value) -> Option<RevertedItem> {
+        let landing = text(&v["landing"]).filter(|s| !s.is_empty())?;
+        Some(RevertedItem {
+            landing,
+            revert_commit: v["revert_commit"].as_str().unwrap_or("").to_string(),
+            change: v["change"].as_str().unwrap_or("").to_string(),
+            version: v["version"].as_str().unwrap_or("").to_string(),
+            title: v["title"].as_str().unwrap_or("").to_string(),
+            reason: v["reason"].as_str().unwrap_or("").to_string(),
+            files: strings(&v["files"]),
+            crossed: v["crossed"].as_bool().unwrap_or(false),
+            content: RevertedContent::from_str(v["content"].as_str()),
+        })
+    }
+
+    pub fn from_array(v: &Value) -> Vec<RevertedItem> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Self::from_value)
+            .collect()
+    }
+}
+
 /// Kernel's current landing view for one workdir's change.
 /// Shared by hook refresh (`Snapshot`), turn-end wait, `on-event` (`aigit dirs --status`),
 /// and `aigit agent status`.
@@ -144,9 +203,8 @@ pub struct LandingView {
     pub base: Option<String>,
     pub last_entry: Option<QueueEntry>,
     pub last_landed: Option<LastLanded>,
-    /// Active (unreverted or relanded) main commit from top-level `last_landed`
-    /// when a directory's previous change already closed as landed.
-    pub top_active_landed_main: Option<String>,
+    /// Reverted landings for this directory computed by CLI (`reverted`).
+    pub reverted: Vec<RevertedItem>,
 }
 
 impl LandingView {
@@ -167,6 +225,7 @@ impl LandingView {
         let status = &dir_obj["status"];
         let main = text(&status["main"]).or_else(|| top_main.map(str::to_string));
         let base = text(&dir_obj["base"]);
+        let reverted = RevertedItem::from_array(&dir_obj["reverted"]);
         if change.is_none() || !status.is_object() {
             return LandingView {
                 change: None,
@@ -175,7 +234,7 @@ impl LandingView {
                 base,
                 last_entry: None,
                 last_landed: None,
-                top_active_landed_main: None,
+                reverted,
             };
         }
         LandingView {
@@ -185,7 +244,7 @@ impl LandingView {
             base,
             last_entry: QueueEntry::from_value(&status["queue"]),
             last_landed: LastLanded::from_value(&status["last_landed"]),
-            top_active_landed_main: None,
+            reverted,
         }
     }
 
@@ -233,8 +292,8 @@ pub struct Snapshot {
     pub last_entry: Option<QueueEntry>,
     /// The change's newest unreverted landing from the kernel (`status.last_landed`).
     pub last_landed: Option<LastLanded>,
-    /// Active main commit from top-level `last_landed` when still live (or relanded).
-    pub top_active_landed_main: Option<String>,
+    /// Reverted landings for this directory computed by CLI (`reverted`).
+    pub reverted: Vec<RevertedItem>,
     /// Whether this snapshot came from `aigit status --json` (carrying `queue_alarms`).
     pub has_queue_alarms: bool,
     /// Overdue queue entry alarms from `aigit status --json` (`queue_alarms`).
@@ -289,21 +348,14 @@ impl Snapshot {
                 }),
             }
         }
+        snap.main_conflict.extend(strings(&value["pending"]));
         snap.main_conflict.sort();
         snap.main_conflict.dedup();
         if snap.change.is_some() {
             snap.last_entry = QueueEntry::from_value(&status["queue"]);
             snap.last_landed = LastLanded::from_value(&status["last_landed"]);
         }
-        if let Some(last) = value.get("last_landed").filter(|v| v.is_object()) {
-            snap.top_active_landed_main = if let Some(relanded) = text(&last["relanded"]) {
-                Some(relanded)
-            } else if last["reverted"].is_null() {
-                text(&last["main"])
-            } else {
-                None
-            };
-        }
+        snap.reverted = RevertedItem::from_array(&value["reverted"]);
         if let Some(arr) = value.get("queue_alarms").and_then(Value::as_array) {
             snap.has_queue_alarms = true;
             snap.queue_alarms = arr.iter().filter_map(QueueAlarm::from_value).collect();
@@ -319,7 +371,7 @@ impl Snapshot {
             base: self.base.clone(),
             last_entry: self.last_entry.clone(),
             last_landed: self.last_landed.clone(),
-            top_active_landed_main: self.top_active_landed_main.clone(),
+            reverted: self.reverted.clone(),
         }
     }
 }

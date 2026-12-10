@@ -156,9 +156,10 @@ fn spread_main_checkout(
     };
     let has_in_progress = wd.state.following.is_some() || wd.state.merging.is_some();
     if head == main_now && !has_in_progress {
-        if wd.state.catch_up_error.clear_non_sticky(&main_now) {
-            let _ = wd.save();
+        if wd.state.catch_up_error.clear() {
+            wd.state_dirty.set(true);
         }
+        let _ = wd.save_if_dirty();
         return Ok(true);
     }
     if !center.git.is_ancestor(&head, &main_now)? {
@@ -206,7 +207,13 @@ pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
     let mut skipped_busy = false;
     let mut busy_locks = vec![];
     let mut enlisted = vec![];
-    for wt in worktree::list(center)? {
+    // Pre-fetch all open changes once for this spread pass so every idle
+    // worktree reuses one cached snapshot (0 extra `op: "changes"` per dir, F49).
+    let worktrees = worktree::list(center)?;
+    if worktrees.iter().any(|wt| wt.gitdir.join(STATE).is_file()) {
+        let _ = center.fetch_attached();
+    }
+    for wt in worktrees {
         if !wt.gitdir.join(STATE).is_file() {
             continue;
         }

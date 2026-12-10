@@ -112,7 +112,6 @@ pub(crate) fn catch_up_outcome(
     }
     let progressed = settle_in_progress(center, wd)?;
     wd.refresh_merging(center)?;
-    wd.flush_pending_closes(center)?;
     wd.save_if_dirty()?;
     let outcome = catch_up_step(center, wd, &main_ref, on_main)?;
     Ok(if progressed {
@@ -142,7 +141,7 @@ fn catch_up_step(
         return Ok(CatchUpOutcome::Deferred);
     };
     if main_now == base {
-        if wd.state.catch_up_error.clear_non_sticky(&main_now) {
+        if wd.state.catch_up_error.clear() {
             wd.save()?;
         }
         return Ok(CatchUpOutcome::Deferred);
@@ -174,12 +173,8 @@ fn apply_catch_up(
 ) -> Result<CatchUpOutcome> {
     let had_trust = wd.state.index.is_some();
     let tree = wd.snapshot(center)?;
-    let (m, fallback_why) = merge_with_reverts(center, wd, &tree, base, main_now)?;
+    let m = merge_with_reverts(center, wd, &tree, base, main_now)?;
     let (main, merged) = (text(&m["main"]), text(&m["tree"]));
-    if let Some(why) = fallback_why {
-        wd.state.catch_up_error.set_sticky(why, main.clone());
-        wd.state_dirty.set(true);
-    }
     if main == base {
         restore_trust(wd, had_trust, &tree, head, base)?;
         return Ok(CatchUpOutcome::Deferred);

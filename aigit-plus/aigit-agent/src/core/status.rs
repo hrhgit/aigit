@@ -177,13 +177,11 @@ fn fetch_kernel_views(
         let t = now();
         let mut alarm_after: Option<u64> = None;
         let needs_check = states.iter().any(|s| {
-            if !s.landing.reverted.is_empty()
-                || s.inbox.notes.iter().any(|w| {
-                    w.from == CORE
-                        && (outcome::is_landing_failure_key(&w.key)
-                            || reverted::is_reverted_key(&w.key))
-                })
-            {
+            if s.inbox.notes.iter().any(|w| {
+                w.from == CORE
+                    && (outcome::is_landing_failure_key(&w.key)
+                        || reverted::is_reverted_key(&w.key))
+            }) {
                 return true;
             }
             if s.repo.change.is_none() {
@@ -260,7 +258,7 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
     for w in &s.inbox.notes {
         if w.finished()
             || outcome::is_stale_landing_note(w, view)
-            || reverted::is_stale_reverted_note(s, w, view)
+            || reverted::is_stale_reverted_note(w, view)
         {
             continue;
         }

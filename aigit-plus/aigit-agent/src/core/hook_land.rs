@@ -386,9 +386,6 @@ fn land_version(
     if landing == Landing::CheckFailed {
         hang_check_failed_note(call, state, version);
     }
-    if allow_after_failed_check && matches!(landing, Landing::Asked(_) | Landing::SameAsMain) {
-        state.landing.clear_revert_hold();
-    }
     if matches!(landing, Landing::Asked(_)) {
         state.landing.clear_batch();
         state.landing.idle_steps = 0;

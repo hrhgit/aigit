@@ -3,7 +3,7 @@ use super::adopt::Adopt;
 use super::done::reached_main;
 use super::finalize::FinalizeOutcome;
 use super::report::{ReportMode, report_with};
-use super::reverted::merge_with_reverts;
+use super::reverted::{close_reverted_on_abandon, merge_with_reverts, settle_crossed_reverts};
 use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
 use crate::center::Center;
 use crate::mirror::{Who, align::ensure_intake_synced, branch::branch_ref};
@@ -27,7 +27,6 @@ pub fn sync(
     wd.settle_follow(center, Who::User)?;
     wd.check_resolved()?;
     wd.enlist()?;
-    wd.flush_pending_closes(center)?;
     wd.save_if_dirty()?;
     let mut out = Outcome::default();
     let empty = Describe::default();
@@ -44,10 +43,11 @@ pub fn sync(
         }
         let finalized = wd.finalize(center, &tree, Who::User)?;
         let base = wd.base_against(center, &main)?;
-        if finalized == FinalizeOutcome::Done {
-            wd.reconcile_detached(center, &base)?;
-            wd.flush_pending_closes(center)?;
-            wd.save_if_dirty()?;
+        if finalized == FinalizeOutcome::Done
+            && let Some((version, _)) = settle_crossed_reverts(center, wd, &tree, &base, describe)?
+        {
+            out.published = Some(version);
+            describe = &empty;
         }
         let (adopted, prefetched) = wd.adopt(center, &tree, &base, markers)?;
         match adopted {
@@ -79,13 +79,8 @@ pub fn sync(
             break base;
         }
         test_pause("merge");
-        let (m, fallback_why) = merge_with_reverts(center, wd, &tree, &base, &main)?;
+        let m = merge_with_reverts(center, wd, &tree, &base, &main)?;
         main = text(&m["main"]);
-        if let Some(why) = fallback_why {
-            wd.state.catch_up_error.set_sticky(why, main.clone());
-            wd.save()?;
-            out.keep_catch_up_error = true;
-        }
         if base == main {
             break base;
         }
@@ -125,7 +120,6 @@ fn close_change(center: &Center, change: &str, reason: &str) -> Result<Value> {
 
 /// `aigit new`: what is done here from now on is another change.
 pub fn new_change(center: &Center, wd: &mut WorkDir, title: Option<&str>) -> Result<Value> {
-    wd.flush_pending_closes(center)?;
     let old = wd.state.change.clone();
     if let Some(change) = &old
         && let Err(e) = close_change(center, change, "replaced")
@@ -143,7 +137,6 @@ pub fn new_change(center: &Center, wd: &mut WorkDir, title: Option<&str>) -> Res
 /// `aigit close`: close this directory's change, or any change by id. Files stay as they are.
 pub fn close(center: &Center, mut wd: Option<&mut WorkDir>, id: Option<&str>) -> Result<Value> {
     if let Some(w) = wd.as_deref_mut() {
-        w.flush_pending_closes(center)?;
         w.save_if_dirty()?;
     }
     let target = match id {
@@ -212,7 +205,6 @@ fn prepare_abandon(center: &Center, wd: &mut WorkDir) -> Result<AbandonPlan> {
 /// HEAD to main.
 pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
     let plan = prepare_abandon(center, wd)?;
-    wd.flush_pending_closes(center)?;
     let change = wd.state.change.clone();
     if let Some(id) = &change
         && let Err(e) = close_change(center, id, "abandoned")
@@ -220,6 +212,7 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
     {
         return Err(e);
     }
+    close_reverted_on_abandon(center, wd, change.as_deref())?;
     let note = "aigit: 放弃前的备份\n";
     let backup = center
         .git

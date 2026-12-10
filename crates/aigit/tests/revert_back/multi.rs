@@ -251,10 +251,12 @@ fn main_checkout_own_landing_reverted_keeps_content() {
     );
 }
 
-// Base-adjustment conflict fallback: w1 at L2 jumps straight over R2+R1 where peeling L1
-// against L2 conflicts -> falls back cleanly without corrupting files and records status note.
+// Base-adjustment conflict (Req 4, F15/F25/F26/F53): w1 at L2 jumps straight over
+// R2+R1 where peeling L1 against L2 conflicts -> treats as a normal main conflict
+// (does NOT wipe content, does NOT record sticky `catch_up_error`), and `aigit merge`
+// writes clean conflict markers using the adjusted base.
 #[test]
-fn base_adjust_conflict_falls_back_and_records_status() {
+fn base_adjust_conflict_surfaces_as_normal_main_conflict() {
     let lab = Lab::new("rb-base-conflict");
     lab.no_follow();
     let repo = lab.repo();
@@ -262,7 +264,10 @@ fn base_adjust_conflict_falls_back_and_records_status() {
     let w2 = lab.connect("w2");
 
     lab.set_line(&w1, "f.txt", 2, "v1");
-    lab.quiet(&w1, &["land", "--no-wait"]);
+    let c1 = lab.quiet(&w1, &["land", "--no-wait"])["entry"]["change"]
+        .as_str()
+        .unwrap()
+        .to_string();
     lab.quiet(&repo, &["queue", "run"]);
     let l1 = lab.main();
 
@@ -285,21 +290,43 @@ fn base_adjust_conflict_falls_back_and_records_status() {
     let r1 = lab.main();
     assert_eq!(lab.line(&repo, "f.txt", 2), "2");
 
-    // w1 jumps directly from L2 to R1: base_without(L2, [L1]) conflicts, falls back cleanly.
-    let synced = lab.quiet(&w1, &["sync"]);
-    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), r1);
-    let content = lab.read(&w1, "f.txt");
-    assert!(!has_conflict_markers(&content), "{content}");
-    assert_eq!(lab.line(&w1, "f.txt", 2), "2");
-
-    let err_note = synced["catch_up_error"]
-        .as_str()
-        .unwrap_or_else(|| panic!("expected sticky catch_up_error: {synced}"));
-    assert!(err_note.contains("撤回"), "{err_note}");
-
-    // The note persists in `aigit status` right after sync.
+    // `status` shows normal main conflict on f.txt with NO sticky `catch_up_error`.
     let st = lab.quiet(&w1, &["status"]);
-    assert_eq!(st["catch_up_error"].as_str(), Some(err_note), "{st}");
+    assert!(st["catch_up_error"].is_null(), "{st}");
+    assert_eq!(st["pending"], serde_json::json!(["f.txt"]), "{st}");
     let st_text = lab.text(&w1, &["status"]);
-    assert!(st_text.contains("撤回"), "{st_text}");
+    assert!(
+        st_text.contains("主干有新内容和这里的修改冲突，没有并入：f.txt")
+            && st_text.contains("运行 aigit merge 把冲突写进文件来解"),
+        "{st_text}"
+    );
+
+    // `sync` stays at L2 without corrupting files and reports pending conflict on f.txt.
+    let synced = lab.run(&w1, &["sync"], &[], None);
+    assert_eq!(synced.code, 1, "{}", synced.out);
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), l2);
+    assert_eq!(
+        synced.json["pending"],
+        serde_json::json!(["f.txt"]),
+        "{}",
+        synced.out
+    );
+    assert!(synced.json["catch_up_error"].is_null(), "{}", synced.out);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "v2");
+
+    // `aigit merge` writes conflict markers on f.txt; resolving and syncing reaches R1 & rebinds c1.
+    let merged = lab.quiet(&w1, &["merge"]);
+    assert_eq!(
+        merged["unresolved"],
+        serde_json::json!(["f.txt"]),
+        "{merged}"
+    );
+    let content = lab.read(&w1, "f.txt");
+    assert!(has_conflict_markers(&content), "{content}");
+    lab.set_line(&w1, "f.txt", 2, "v1-resolved");
+    let done = lab.quiet(&w1, &["sync"]);
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), r1);
+    assert_eq!(done["status"]["change"]["id"], c1.as_str(), "{done}");
+    assert!(done["catch_up_error"].is_null(), "{done}");
+    assert_eq!(show(&lab, &c1)["dir"]["attached"], true);
 }

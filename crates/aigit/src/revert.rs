@@ -8,7 +8,7 @@ use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{self, Git, MAIN};
 use aigit_core::{names, platform, trailers};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Resolve a `what` argument (either a landing commit SHA or a change ID/prefix)
@@ -130,7 +130,13 @@ pub fn run(
     };
     let main = center.git.ref_commit(MAIN)?;
     match s(&entry["state"]) {
-        "landed" | "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
+        "landed" => {
+            // F44: immediately close reopened changes whose workdir was deleted
+            // before this revert ran.
+            let _ = crate::workdir::close_gone(center);
+            Ok((json!({"entry": entry, "main": main}), 0))
+        }
+        "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
         _ => {
             let why = rejection(&entry);
             let res = not_landed(entry.clone(), "请求", why);
@@ -139,11 +145,10 @@ pub fn run(
     }
 }
 
-/// When a revert/rollback is rejected due to a conflict with later landings,
-/// list the still-active landings after the target that touched `detail.paths`
-/// (newest to oldest) in `data.blocking` and append a human-readable hint in
-/// `data.detail`.
-fn enrich_revert_conflict(
+/// When a revert/rollback is rejected due to a conflict with later commits,
+/// list still-active landings in `data.blocking` and plain non-landing commits
+/// in `data.blocking_commits`, plus an honest hint in `data.detail` (Req 8).
+pub(crate) fn enrich_revert_conflict(
     center: &Center,
     entry: &Value,
     cur_main: Option<&str>,
@@ -152,7 +157,10 @@ fn enrich_revert_conflict(
     let Err(mut err) = res else {
         return res;
     };
-    if entry["state"].as_str() != Some("rejected") || entry["reason"].as_str() != Some("conflict") {
+    if !matches!(entry["kind"].as_str(), Some("revert" | "rollback"))
+        || entry["state"].as_str() != Some("rejected")
+        || entry["reason"].as_str() != Some("conflict")
+    {
         return Err(err);
     }
     let paths = strings(&entry["detail"]["paths"]);
@@ -170,36 +178,52 @@ fn enrich_revert_conflict(
     let (Some(after), Some(at_main)) = (after, at_main) else {
         return Err(err);
     };
-    let blocking = find_blocking_landings(center, after, at_main, &paths);
+    let (blocking, plain_commits) = find_blocking_commits(center, after, at_main, &paths);
+    let mut sections = Vec::new();
     if !blocking.is_empty() {
-        let mut detail = String::from("压在上面的落地（先撤最上面的那个）：");
+        let mut sec = String::from("后来改过同一个文件的落地（先撤最上面的那个）：");
         for item in &blocking {
             let sha: String = s(&item["commit"]).chars().take(8).collect();
-            detail.push_str(&format!("\n  {sha} {}", s(&item["title"])));
+            sec.push_str(&format!("\n  {sha} {}", s(&item["title"])));
         }
-        err.data["detail"] = json!(detail);
+        sections.push(sec);
+    }
+    if !plain_commits.is_empty() {
+        let mut sec = String::from("后来改过同一个文件的普通提交（不是落地）：");
+        for item in &plain_commits {
+            let sha: String = s(&item["commit"]).chars().take(8).collect();
+            sec.push_str(&format!("\n  {sha} {}", s(&item["title"])));
+        }
+        sections.push(sec);
+    }
+    if !sections.is_empty() {
+        err.data["detail"] = json!(sections.join("\n"));
     }
     err.data["blocking"] = json!(blocking);
+    if !plain_commits.is_empty() {
+        err.data["blocking_commits"] = json!(plain_commits);
+    }
     Err(err)
 }
 
-/// Find active landings (commits with `Aigit-Change`, excluding those already
-/// reverted by a later commit in the same range) on `after..at_main`'s
-/// first-parent line that touched any path in `paths`, newest to oldest.
-fn find_blocking_landings(
+/// Find still-active landings and plain non-landing commits reachable in
+/// `after..at_main` (full DAG, not just `--first-parent`, F14) that touched
+/// `paths`, asking the kernel which landings are still live (F34) and using
+/// kernel change titles (F45).
+fn find_blocking_commits(
     center: &Center,
     after: &str,
     at_main: &str,
     paths: &[String],
-) -> Vec<Value> {
+) -> (Vec<Value>, Vec<Value>) {
     if after.is_empty() || at_main.is_empty() || after == at_main || paths.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let range = format!("{after}..{at_main}");
     let mut args = vec![
         "log",
         "-z",
-        "--first-parent",
+        "--topo-order",
         "--format=%H%x1f%s%x1f%B",
         &range,
         "--",
@@ -211,35 +235,77 @@ fn find_blocking_landings(
         .git
         .run_env(&args, &[("GIT_LITERAL_PATHSPECS", "1")], None)
     else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut reverted: HashSet<String> = HashSet::new();
-    let mut blocking = Vec::new();
+    let mut candidates: Vec<(String, String, String)> = Vec::new();
+    let mut plain: Vec<Value> = Vec::new();
+    let mut change_ids: Vec<String> = Vec::new();
+    let mut seen_changes: HashSet<String> = HashSet::new();
     for rec in out.split('\0') {
         let rec = rec.trim_start_matches(['\n', '\r']);
         if rec.is_empty() {
             continue;
         }
         let mut parts = rec.splitn(3, '\x1f');
-        let (Some(sha), Some(title), Some(body)) = (parts.next(), parts.next(), parts.next())
+        let (Some(sha), Some(subject), Some(body)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
-        for rev_target in git::trailers(body, trailers::REVERT) {
-            reverted.insert(rev_target);
-        }
-        if reverted.contains(sha) {
+        if !git::trailers(body, trailers::REVERT).is_empty() {
             continue;
         }
         if let Some(change) = git::trailers(body, trailers::CHANGE).pop() {
-            blocking.push(json!({
+            if seen_changes.insert(change.clone()) {
+                change_ids.push(change.clone());
+            }
+            candidates.push((sha.to_string(), change, subject.trim().to_string()));
+        } else {
+            plain.push(json!({
                 "commit": sha,
-                "change": change,
-                "title": title.trim(),
+                "title": subject.trim(),
             }));
         }
     }
-    blocking
+    if candidates.is_empty() {
+        return (Vec::new(), plain);
+    }
+    let mut live_landings: HashSet<String> = HashSet::new();
+    let mut titles: HashMap<String, String> = HashMap::new();
+    if let Ok(resp) = ask(
+        center,
+        json!({"op": "changes", "ids": change_ids, "with": ["landings"], "on_disk": true}),
+    ) {
+        for item in crate::workdir::items(&resp["changes"]) {
+            if item["ok"] != true {
+                continue;
+            }
+            if let Some(cid) = item["id"].as_str()
+                && let Some(t) = item["title"].as_str().filter(|t| !t.is_empty())
+            {
+                titles.insert(cid.to_string(), t.to_string());
+            }
+            for l in crate::workdir::items(&item["landings"]) {
+                if l["reverted"].is_null()
+                    && let Some(mc) = l["main_commit"].as_str().filter(|s| !s.is_empty())
+                {
+                    live_landings.insert(mc.to_string());
+                }
+            }
+        }
+    }
+    let blocking = candidates
+        .into_iter()
+        .filter(|(sha, _, _)| live_landings.contains(sha))
+        .map(|(sha, change, subject)| {
+            let title = titles.get(&change).cloned().unwrap_or(subject);
+            json!({
+                "commit": sha,
+                "change": change,
+                "title": title,
+            })
+        })
+        .collect();
+    (blocking, plain)
 }
 
 pub fn text(v: &Value) -> String {

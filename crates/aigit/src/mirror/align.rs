@@ -199,7 +199,9 @@ pub(crate) fn follow_main_checkout(
     if enlisted && change_worked_on(center, wd)? {
         return Ok(AlignResult::default());
     }
-    if enlisted
+    // F10: gate `own_reverts` on `aigit-dir-id` (not `aigit-work.json`) so a main
+    // checkout whose state file is missing or corrupt still preserves own reverted content.
+    if crate::workdir::origin::dir_id(&wd.gitdir).is_some()
         && !crate::workdir::reverted::own_reverts(center, wd, target.branch, target.main)?
             .is_empty()
     {
