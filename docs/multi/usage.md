@@ -10,7 +10,8 @@
 | 一台新机器加入 | `aigit setup --remote <地址>`：空目录里先克隆，再做 `aigit setup` 平常做的事，最后做上面那一条 |
 | 放远端的地方 | 没有命令：GitHub 上建一个私有仓库，或者服务器上 `git init --bare`。上面不装 aigit |
 | 一台常开的机器 | 和“一台新机器加入”一样，加 `--service` |
-| 给自己的服务器加通知 | 在服务器上装 `aigit-multi` 这一个程序，别的不用配 |
+| 给自己的服务器加通知 | 在服务器上装通知程序这一个（“服务器上的小件”，`plugins.md`），别的不用配 |
+| 只共用主干，在做的内容不上远端 | `aigit multi install <远端> --main-only`（`plugins.md`） |
 | 退出 | `aigit multi uninstall` |
 
 `aigit setup` 原来的 `--role client`、`--role server` 不回来：没有角色了，每台机器都一样（`../plus/setup.md`）。
@@ -20,22 +21,22 @@
 1. 核对本机：这里是一个 aigit 中心，git 够新，插件程序找得到。
 2. 核对远端：连得上，有权限推。连不上就停，不变成“只在本机用”。
 3. 核对历史。远端上没有 `main`：这是第一台，把本机主干推上去。远端上有，和本机是同一条历史：照平常的一轮合上。远端上有，和本机没有共同的提交：停，报 `unrelated`，要人决定留哪一边。
-4. 试着写自己的现状单。远端不收这种名字的引用：停，报 `refs_refused`。
+4. 试着写自己的现状单。远端不收这种名字的引用：停，报 `refs_refused`。带 `--main-only` 时没有这一步。
 5. 记配置。远端是 github.com 时把 `aigit-multi.pushInterval` 记成 30，并说明原因（`remote.md`）。
 6. 登记插件（听事件、给 `status` 回话），走第一轮，报告：远端上有几台机器，拿到几个改动，本机推了什么。
 
-`install` 开始前明说两件事，`--dry-run` 里也写：这个仓库里每个工作目录正在做的内容（包括没提交的）会推到这个远端；现状单里有主机名和目录的路径。
+`install` 开始前明说两件事，`--dry-run` 里也写：这个仓库里每个工作目录正在做的内容（包括没提交的）会推到这个远端；现状单里有主机名和目录的路径。带 `--main-only` 时这两样都不上远端，不用说。
 
 ## 命令
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit multi install <远端> [--dry-run] [--service] [--moved]` | 接上，见上。`--service` 把同步程序装成系统服务；`--moved` 用在仓库搬了位置以后（`remote.md` 的“机器号重了”） |
+| `aigit multi install <远端> [--dry-run] [--service] [--moved] [--main-only]` | 接上，见上。`--service` 把同步程序装成系统服务；`--main-only` 只共用主干，把 `aigit-multi.versions` 写成 `false`（`plugins.md`）；`--moved` 用在仓库搬了位置以后（`remote.md` 的“机器号重了”） |
 | `aigit multi uninstall` | 把远端上自己的现状单换成“已注销”，删掉远端上自己的版本引用，撤掉登记和配置。别的机器把本机的改动关掉。本机的中心、主干、改动都不动 |
 | `aigit multi run [--once]` | 同步程序。`--once` 走一轮就退出 |
 | `aigit multi status [--json]` | 全的状态，见下 |
 | `aigit multi forget <机器>` | 注销一台不再来的机器（`remote.md`） |
-| `aigit-multi wait <仓库>` | 服务器上被 ssh 叫起的通知程序（`server.md`） |
+| `aigit-multi wait <仓库>` | 服务器上被 ssh 叫起的通知程序（`server.md`）。分包以后归“服务器上的小件”（`plugins.md`） |
 
 ## 同步程序什么时候在跑
 
@@ -55,6 +56,7 @@
 |---|---|---|
 | `aigit-multi.remote` | 定先后的远端（git 远端的名字） | `install` 时写 |
 | `aigit-multi.also` | 只拉的来源，可以写几个 | 没有 |
+| `aigit-multi.versions` | 要不要让在做的版本互相看见：写现状单、推版本、收别的机器的（`versions.md`）。`false` 时远端上只有 `main` | `true`；`install --main-only` 写成 `false` |
 | `aigit-multi.pollInterval` | 没有通知时隔几秒问一次远端 | 5 |
 | `aigit-multi.pushInterval` | 两次推送之间至少隔几秒 | 2；远端是 github.com 时 `install` 写成 30 |
 | `aigit-multi.idleExit` | 本机多少秒没有事件，同步程序自己退出；0 是不退 | 600 |
@@ -69,6 +71,8 @@
 ```text
 多机：origin，3 台机器，2 秒前同步过；本机有 1 次落地还没进共有主干
 ```
+
+只共用主干时（`aigit-multi.versions` 是 `false`）没有现状单，这一行不写几台机器。
 
 `aigit multi status` 给全的：每台机器的名字、多久没来、开着几个改动；在等主干的改动；有没有通知；上一轮花了多久；离线了多久。`--json` 的字段固定，只加不改。
 
@@ -87,6 +91,8 @@
 | `forgotten` | 本机被别人注销了 | 要接回来就重跑 `install` |
 | `format` | 别的机器的现状单比本机认得的新 | 升级本机的 aigit-multi |
 | `merge_rules` | 合并规则的指纹和别的机器不一样 | 把合并驱动和有关的配置装成一样 |
+
+`refs_refused`、`duplicate_machine`、`forgotten`、`format`、`merge_rules` 都靠现状单，只共用主干时没有。
 
 不报警的：
 
