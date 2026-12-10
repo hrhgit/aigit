@@ -227,6 +227,7 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
 #[test]
 fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() {
     let scene = Scene::new("queue-alarm-turn", &["a", "b"]);
+    scene.config("aigit-agent.turnEndWait", "1");
     scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'"#);
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");

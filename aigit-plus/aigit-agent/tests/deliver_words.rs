@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Scene, post_tool, wait_for};
+use common::{Scene, WAIT_LIMIT, post_tool, wait_center_idle, wait_for, wait_for_ok};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -154,6 +154,8 @@ fn say_visitor_appends_maybe_stale_under_pure_premise_without_stale_since() {
 #[test]
 fn alarms_are_computed_dynamically_with_no_inbox_alarms_persisted() {
     let scene = Scene::new("computed-alarms", &["a", "b"]);
+    // Keep background spread from fast-forwarding `b` before `b` edits `f.txt`.
+    scene.config("aigit.follow", "false");
     scene.session_start("a", "sa");
     scene.session_start("b", "sb");
 
@@ -161,12 +163,25 @@ fn alarms_are_computed_dynamically_with_no_inbox_alarms_persisted() {
     scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     scene.settle();
+    wait_center_idle(&scene.data(), &[], WAIT_LIMIT);
     scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n");
+    wait_for_ok("b conflict with main computed", || {
+        let st = scene.status("b");
+        if st["status"]["conflicts"]
+            .as_array()
+            .is_some_and(|cs| cs.iter().any(|c| c["with"].is_null()))
+        {
+            Ok(())
+        } else {
+            Err(format!("status={st}"))
+        }
+    });
 
     // Three blocked landing moments trigger computed `conflict` alarm from `main-conflict.blocked`.
-    scene.stop("b", "sb", Some(0), false);
-    scene.stop("b", "sb", Some(0), true);
-    scene.stop("b", "sb", Some(0), true);
+    let b1 = scene.stop("b", "sb", Some(0), false);
+    assert_eq!(b1["decision"], "block", "{b1}");
+    assert!(scene.stop("b", "sb", Some(0), true).is_null());
+    assert!(scene.stop("b", "sb", Some(0), true).is_null());
 
     let raw = scene.state("b");
     assert!(
