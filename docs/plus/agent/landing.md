@@ -61,14 +61,12 @@
   后续成功落地、改动关闭或回到与主干一致时清零。挡住自动落地时，在该版本改动的文件上挂一次性
   核心附注（`check-failed`，`once: true, keep: true`），在 agent 下一次改到这些文件时送出一句
   “最近一次检查失败，这一版先不自动落，提交或检查通过后落”，同一件事只说一次。
-- **落地被撤回后原样内容不自动再落**：和上一条“检查失败先不自动落”是同一类例外。`on-event`
-  收到本机目录的 `reverted` 事件时，在 `landing.reverted` 记下这次被撤的落地并立起
-  `landing.revert_hold`（随目录状态持久保存，换会话不清零）。标记立着时，自动落地时机
-  在 `timing::land` 返回 `Landing::Reverted`、不排队，也不另挂附注（由 `reverted:<落地提交>`
-  待办说明）。标记在三种情况下放下：agent 得知撤回后在这个目录里写过文件（任意带写入的工具
-  调用）；agent 自己提交（信号 1 照旧绕过拦截）；或者 `landing.reverted` 里记录全部撤掉
-  （有了更新的还算数落地，或那些文件已和主干一样）。只拦 `aigit-agent` 自己的自动落地，
-  不拦外部直接经内核请求重新排上的落地。
+- **落地被撤回后原样内容不自动再落（单一门禁，每次现算）**：不持久化 `revert_hold` 或 `landing.reverted`。
+  每次进入 `timing::land`（回合结束、检查通过、信号 4/5，以及 `git commit` 和合并收尾信号 1）
+  都现场看命令行刚给的 `reverted` 数组：只要存在 `crossed == true && content == "unchanged"`
+  的被撤落地，就直接返回 `Landing::Reverted` 不自动落，并保证 `reverted:<落地提交>` 待办挂在
+  对应文件上；agent 改过这些内容（`modified`）或拿掉（`removed`）后门自动打开。未越过撤回提交
+  的目录不拦；显式运行 `aigit land` 或外部经内核请求重新排上的落地不过这道门。
 
 ## 落地后说什么（`outcome::settle`）
 
@@ -88,12 +86,16 @@
     信号 5）、忙碌期间的 `on-event` 刷新及其他非边界 hook；这些时候被拒只在
     `aigit agent status`（`rejected` 字段与文字行）和 `aigit status` 里看得到，
     下一个时机版本变了就照常再交。状态里不另存触发来源，只看此刻是不是边界和内核现状。
-- **落地被撤回走同一条边界路径（`reverted::reconcile`）**：`on-event` 收到 `reverted`
-  事件后用 `changes{ids, with:["dir"]}` 认出本机所属目录并记入 `landing.reverted`，所有
-  目录照旧标成要刷新；到达边界（回合结束、提交工具调用、空闲叫醒；会话已结束时立即可挂）且
-  目录已越过撤回提交后，挂 `reverted:<落地提交>` 待办（挂在被撤落地改到的文件上，送时现算
-  标题、撤回说明与文件清单），只说一次。若目录又有了还算数的落地、或那些文件已与主干一致，
-  自动撤掉待办并放下 `revert_hold`。
+- **落地被撤回走同一条边界路径（`reverted::reconcile`）**：`aigit-agent` 不再自己走 git
+  算越过或文件差异，也不在 `on-event` 里轮询 `queue run`。所有入口（hook 刷新、`on-event`
+  含 `closed` 事件经单次 `aigit dirs --status --json`）直接读命令行算好的 `reverted` 列表：
+  在边界（回合结束、提交工具调用、空闲叫醒、会话已结束）对 `crossed && content == "unchanged"`
+  挂 `reverted:<落地提交>` 待办（统一归主 agent `MAIN`，独立 `Lead` 子 agent 同样听得到，防同目录
+  `Helper` 偷听），中途改到被撤文件时当场挂出并送达。同文件优先级：`reverted` 压过 `caught-up`
+  （不误拒整文件写入）；有主干冲突时先只说冲突、解完再说撤回；与同改动或重叠文件的 `land-failed`
+  只留一句。内容改回与主干一致、重落或 `aigit abandon` 关改动后自动撤掉待办与警报。
+  回合结束无法回话的宿主或时刻（如 `dsh` `turn/end`、`StopFailure`、`Interrupt`、失败 `Stop`）
+  记 `due_next_turn`，于下一轮开头（`TurnStart` / `BeforeModel`）送出。
 - **环境故障（`detail.infra == true`）照旧**：不挂阻塞待办；`land_env` 警报由内核现状
   现算，边界上按 `reported_env_entry` 每条只在 stderr 提示一次后放行。
 - **回合结束等待**：经 `aigit queue wait --settled --json` 最多等 `turnEndWait`
@@ -117,4 +119,5 @@
   每个落地时机仍冲突就记一次数，满 3 次经 `alarms::compute` 现算 `conflict` 警报。
 - **和另一个未落地改动冲突**：挂知道就行的附注，只告诉后开始的那一方；经 `PerFile`
   按文件记录 `told`，同一个文件只说一次，新冒出来的重叠文件只说新的；先落地的另一方
-  随后转为和主干冲突。对方改动记着的目录就是本目录时（如被撤回重开的旧改动）不挂不说。
+  随后转为和主干冲突。本目录旧改动的自碰撞已由命令行在 `status`/`publish`/`dirs --status`
+  中直接剥离，插件不再额外起 `aigit request` 查对端目录。
