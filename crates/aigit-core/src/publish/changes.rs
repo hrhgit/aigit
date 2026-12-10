@@ -398,6 +398,16 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
             let mut ev_ask = events_ask(&ev.raw, single_scope.as_deref(), &only, &skip);
             ev_ask.on_disk |= ev.top_on_disk;
             let read = events::read_in(store, db, &ev_ask)?;
+            // Do not force a WAL flush for other changes' or filtered-out
+            // unflushed events: keep `last_event` within what is already on
+            // disk plus whatever events this call actually returned.
+            let durable = store.durable_events()?;
+            let returned_max = read["events"]
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|e| e["seq"].as_i64())
+                .unwrap_or(0);
+            resp["last_event"] = json!(durable.max(returned_max).min(last_event));
             resp["events"] = read["events"].clone();
             resp["next"] = read["next"].clone();
         }
