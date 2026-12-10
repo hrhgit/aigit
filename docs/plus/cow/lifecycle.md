@@ -46,6 +46,7 @@
 |---|---|
 | `AIGIT_READFS_TEST_PAUSE` | **仅测试用**。`<点名>:<目录>[,…]` 注入确定性暂停，每点强制带 30 秒超时上限，绝不在持 `cow.op` 写锁期间暂停 |
 | `AIGIT_READFS_TEST_SOCKET_UNSUPPORTED_PREFIX` | **仅测试用**。命中路径前缀时模拟套接字 `EOPNOTSUPP`，测试回退到私有临时目录 |
+| `AIGIT_READFS_TEST_CLEAN_PREFIX` | **仅测试用**。限定无参 `clean` 只处理该目录前缀下的挂载与套接字，用于并发测试隔离 |
 | `AIGIT_READFS_TOUCH_INTERVAL_MS` | **仅测试/调优用**。覆盖挂载期墙钟定时刷新下层 `last_used` 的间隔毫秒（默认 30 分钟） |
 | `AIGIT_READFS_MOUNT_TIMEOUT_MS` | 覆盖后台 `cow mount` 握手超时毫秒（默认 30 秒，须长于 2 秒 `CONTROL_HANDOFF`） |
 | `FUSERMOUNT_PATH` | 覆盖 `fusermount3` 可执行文件路径（测试与特殊环境适配） |

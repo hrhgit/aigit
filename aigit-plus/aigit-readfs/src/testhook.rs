@@ -18,6 +18,9 @@ pub(crate) const ENV_PAUSE: &str = "AIGIT_READFS_TEST_PAUSE";
 pub(crate) const ENV_SOCKET_UNSUPPORTED_PREFIX: &str =
     "AIGIT_READFS_TEST_SOCKET_UNSUPPORTED_PREFIX";
 
+/// 限定无参 `aigit-readfs clean` 只扫描该目录前缀下的挂载与套接字（仅测试隔离用）。
+pub(crate) const ENV_CLEAN_PREFIX: &str = "AIGIT_READFS_TEST_CLEAN_PREFIX";
+
 /// 覆盖后台 `cow mount` 握手超时（毫秒，正整数）。
 pub(crate) const ENV_MOUNT_TIMEOUT_MS: &str = "AIGIT_READFS_MOUNT_TIMEOUT_MS";
 
@@ -70,6 +73,15 @@ pub(crate) fn forces_socket_unsupported(path: &Path) -> bool {
         return false;
     };
     !prefix.is_empty() && path.starts_with(Path::new(&prefix))
+}
+
+/// 仅测试用：若设置了 `AIGIT_READFS_TEST_CLEAN_PREFIX`，无参 `clean` 只处理该规范前缀下的挂载与套接字。
+pub(crate) fn clean_prefix() -> Option<PathBuf> {
+    let raw = std::env::var_os(ENV_CLEAN_PREFIX)?;
+    if raw.is_empty() {
+        return None;
+    }
+    Some(fsutil::normalize_path(std::path::Path::new(&raw)))
 }
 
 /// 后台启动 `cow mount` 的握手超时。

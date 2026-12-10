@@ -3,7 +3,7 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, fuse_or_skip, global_clean_lock, mounted, readfs, send_sig};
+use common::{CLEAN_PREFIX_ENV, Scratch, fuse_or_skip, mounted, readfs, run_timeout, send_sig};
 use std::time::{Duration, Instant};
 
 #[test]
@@ -80,21 +80,21 @@ fn killed_mount_is_cleaned_next_time() {
         std::thread::sleep(Duration::from_millis(20));
     };
     assert!(mounted(&mp));
-    let _clean_guard = global_clean_lock();
     child.kill().unwrap();
     child.wait().unwrap();
     // 挂着的进程死了，挂载点还在，只是断了。
     assert!(mounted(&mp), "进程被杀后挂载点应该还在");
     assert!(std::fs::read_dir(&mp).is_err());
 
-    let out = readfs().arg("clean").output().unwrap();
+    let mut clean_cmd = readfs();
+    clean_cmd.env(CLEAN_PREFIX_ENV, &mp).arg("clean");
+    let out = run_timeout("mount kill clean", &mut clean_cmd);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(!mounted(&mp));
-    drop(_clean_guard);
     let again = Mount::new(&src).unwrap();
     assert_eq!(again.mountpoint(), mp);
     assert_eq!(std::fs::read_to_string(mp.join("a.txt")).unwrap(), "a\n");
@@ -192,17 +192,16 @@ fn symlinked_tmpdir_cleans_stale_mounts() {
         mp.display()
     );
     assert!(mounted(&mp));
-    let _clean_guard = global_clean_lock();
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(mounted(&mp));
 
-    let out = readfs()
+    let mut clean_cmd = readfs();
+    clean_cmd
         .env("TMPDIR", &link_tmp)
-        .arg("clean")
-        .output()
-        .unwrap();
-    drop(_clean_guard);
+        .env(CLEAN_PREFIX_ENV, &lab.root)
+        .arg("clean");
+    let out = run_timeout("symtmp clean", &mut clean_cmd);
     assert!(
         out.status.success(),
         "{}",

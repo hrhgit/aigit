@@ -3,14 +3,18 @@
 mod common;
 
 use aigit_readfs::Mount;
-use common::{Scratch, fuse_or_skip, global_clean_lock, mounted, readfs};
+use common::{CLEAN_PREFIX_ENV, Scratch, fuse_or_skip, mounted, readfs};
+use std::path::Path;
 use std::process::Stdio;
 
-fn run_closed_pipe(args: &[&str]) -> std::process::Output {
+fn run_closed_pipe(args: &[&str], clean_prefix: Option<&Path>) -> std::process::Output {
     let (reader, writer) = std::io::pipe().unwrap();
     drop(reader);
-    readfs()
-        .args(args)
+    let mut cmd = readfs();
+    if let Some(prefix) = clean_prefix {
+        cmd.env(CLEAN_PREFIX_ENV, prefix);
+    }
+    cmd.args(args)
         .stdin(Stdio::null())
         .stdout(writer)
         .stderr(Stdio::piped())
@@ -30,7 +34,7 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
         &["cow", "status", "--layer", layer_s][..],
         &["--json", "cow", "status", "--layer", layer_s][..],
     ] {
-        let out = run_closed_pipe(args);
+        let out = run_closed_pipe(args, None);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("panicked"), "{args:?}: {err}");
         assert!(err.is_empty(), "{args:?}: {err}");
@@ -40,7 +44,6 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     if !fuse_or_skip("output_into_closed_pipe_exits_quietly_with_141") {
         return;
     }
-    let _clean_lock = global_clean_lock();
     let dir_s = lab.root.to_str().unwrap();
     for args in [
         &["check"][..],
@@ -49,7 +52,7 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
         &["clean"][..],
         &["run", "--dir", dir_s, "--", "true"][..],
     ] {
-        let out = run_closed_pipe(args);
+        let out = run_closed_pipe(args, Some(&lab.root));
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("panicked"), "{args:?}: {err}");
         assert!(err.is_empty(), "{args:?}: {err}");

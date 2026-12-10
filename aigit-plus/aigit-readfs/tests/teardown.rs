@@ -7,8 +7,8 @@ mod common;
 
 use aigit_readfs::Mount;
 use common::{
-    MountCleanup, Scratch, WAIT_LIMIT, cow_connect, cow_unmount, fuse_or_skip, git, git_env as env,
-    global_clean_lock, init_cow_repo, mounted, mounts_under, parse_json as json, readfs,
+    CLEAN_PREFIX_ENV, MountCleanup, Scratch, WAIT_LIMIT, cow_connect, cow_unmount, fuse_or_skip,
+    git, git_env as env, init_cow_repo, mounted, mounts_under, parse_json as json, readfs,
     run_timeout, send_sig, spawn_cow_mount, wait_child_output, wait_dead_mount, wait_for_file,
     wait_for_ok,
 };
@@ -307,7 +307,6 @@ fn clean_layer_clears_stale_session_files_sweeps_locks_and_wait_is_readonly() {
     if !fuse_or_skip("clean_layer_clears_stale_session_files_sweeps_locks_and_wait_is_readonly") {
         return;
     }
-    let _lock = global_clean_lock();
     let lab = Scratch::new("teardown-clean-session");
     lab.write("lower/a.txt", "a\n");
     let lower = lab.path("lower");
@@ -323,9 +322,9 @@ fn clean_layer_clears_stale_session_files_sweeps_locks_and_wait_is_readonly() {
     assert!(layer.join("control").exists());
     assert!(layer.join("run/ctl").exists());
 
-    // 先跑全局 clean 卸掉死挂载，再跑 `clean --layer <L>`：即使无需再卸，仍必须清掉残留会话文件（C2 #2）。
+    // 先跑隔离无参 clean 卸掉死挂载，再跑 `clean --layer <L>`：即使无需再卸，仍必须清掉残留会话文件（C2 #2）。
     let mut global_cmd = readfs();
-    global_cmd.arg("clean");
+    global_cmd.env(CLEAN_PREFIX_ENV, &lab.root).arg("clean");
     let global = run_timeout("c2 global clean", &mut global_cmd);
     assert!(global.status.success());
     assert!(!mounted(&mp_canon));

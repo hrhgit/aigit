@@ -7,8 +7,8 @@ mod common;
 
 use aigit_readfs::Mount;
 use common::{
-    Scratch, fuse_or_skip, global_clean_lock, mounted, readfs, send_sig, spawn_cow_mount,
-    spawn_cow_mount_opts,
+    CLEAN_PREFIX_ENV, Scratch, fuse_or_skip, mounted, readfs, run_timeout, send_sig,
+    spawn_cow_mount, spawn_cow_mount_opts,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -244,7 +244,6 @@ fn killed_explicit_mount_is_cleaned_by_clean_and_remount() {
     if !fuse_or_skip("killed_explicit_mount_is_cleaned_by_clean_and_remount") {
         return;
     }
-    let _clean_lock = global_clean_lock();
     let lab = lab("mp-kill");
     let mp = lab.path("wt");
     let layer = lab.path("layer");
@@ -267,7 +266,9 @@ fn killed_explicit_mount_is_cleaned_by_clean_and_remount() {
 
     // 第一次：由 `aigit-readfs clean` 清理（保持 `guard` 存活到清理验证之后，避免 `Drop` 抢先清掉）。
     let (guard1, mp_canon) = spawn_and_kill();
-    let out = readfs().arg("clean").output().unwrap();
+    let mut clean_cmd = readfs();
+    clean_cmd.env(CLEAN_PREFIX_ENV, &lab.root).arg("clean");
+    let out = run_timeout("mp-kill clean", &mut clean_cmd);
     assert!(
         out.status.success(),
         "{}",

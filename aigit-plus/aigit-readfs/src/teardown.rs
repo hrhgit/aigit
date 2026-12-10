@@ -512,8 +512,14 @@ pub fn clean_mountpoint(mountpoint: &Path) -> Result<bool> {
 pub fn clean_all() -> Result<Vec<PathBuf>> {
     imp::check()?;
     let table = imp::MountTable::read()?;
+    let prefix = crate::testhook::clean_prefix();
     let mut cleaned = Vec::new();
     for m in table.readfs_mounts() {
+        if let Some(ref p) = prefix
+            && !m.mountpoint.starts_with(p)
+        {
+            continue;
+        }
         let lock_path = slots::clean_lock_path(&m.mountpoint)?;
         let _clean =
             fsutil::lock_exclusive_checked(&lock_path).map_err(|e| io_error(&lock_path, e))?;
@@ -528,10 +534,14 @@ pub fn clean_all() -> Result<Vec<PathBuf>> {
             cleaned.push(m.mountpoint);
         }
     }
-    if let Ok(base) = imp::base_dir() {
+    if let Ok(base) = imp::base_dir()
+        && prefix.as_deref().is_none_or(|p| base.starts_with(p))
+    {
         imp::cleanup_dead_sockets(&base);
     }
-    if let Ok(short) = imp::short_control_dir() {
+    if let Ok(short) = imp::short_control_dir()
+        && prefix.as_deref().is_none_or(|p| short.starts_with(p))
+    {
         imp::cleanup_dead_sockets(&short);
     }
     sweep_stale_locks();

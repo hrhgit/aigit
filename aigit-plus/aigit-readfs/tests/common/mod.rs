@@ -2,12 +2,19 @@
 #![allow(dead_code, unused_imports)]
 
 mod proc;
+#[cfg(target_os = "linux")]
+mod watchdog;
 
 pub use aigit_plugin_kit::testing::{
     TestRepo, WAIT_LIMIT, expensive, run_output_timeout, wait_center_idle, wait_child_output,
     wait_for, wait_for_ok, wait_until,
 };
 pub use proc::{read_line_timeout, run_timeout, try_output_timeout, wait_dead_mount, wait_head};
+#[cfg(target_os = "linux")]
+pub use watchdog::{TEST_DEADLINE, TestScope, clean_mountpoint_bounded, run_bounded_test};
+
+/// 测试隔离无参 `aigit-readfs clean` 所用的环境变量名（对应 `testhook::ENV_CLEAN_PREFIX`）。
+pub const CLEAN_PREFIX_ENV: &str = "AIGIT_READFS_TEST_CLEAN_PREFIX";
 use serde_json::Value;
 use std::ffi::OsStr;
 use std::ops::Deref;
@@ -129,11 +136,12 @@ pub fn mounted(mountpoint: &Path) -> bool {
         .any(|l| l.split(' ').nth(4) == Some(want.as_str()))
 }
 
-/// 跨进程（跨多个集成测试二进制）互斥全局 `aigit-readfs clean` 的文件锁（C14）。
-/// 故意制造死挂载并依赖它保持已挂载的测试也必须持这把锁，否则并发的全局 `clean` 会抢先卸掉死挂载。
+/// 跨进程（跨多个集成测试二进制）互斥全局 `aigit-readfs clean` 的文件锁（带超时上限，防无限等待）。
 pub fn global_clean_lock() -> aigit_plugin_kit::fsutil::FileLock {
     let path = std::env::temp_dir().join("aigit-readfs-test-global-clean.lock");
-    aigit_plugin_kit::fsutil::lock_exclusive(&path).expect("acquire global clean test lock")
+    aigit_plugin_kit::fsutil::try_lock_exclusive_within(&path, WAIT_LIMIT)
+        .expect("acquire global clean test lock")
+        .unwrap_or_else(|| panic!("等待全局清理测试锁 {} 超过 {WAIT_LIMIT:?}", path.display()))
 }
 
 /// 隔离 git 全局/系统配置，把 `AIGIT_EXE` 与 `PATH` 指到本工作区编出的 `aigit` 与 `aigit-readfs`，
@@ -425,12 +433,7 @@ impl Drop for MountCleanup {
             }
         }
         for mp in mounts_under(&self.root) {
-            let _ = aigit_readfs::clean_mountpoint(&mp);
-            if mounted(&mp) {
-                let mut fm = Command::new("fusermount3");
-                fm.args(["-u", "-z", "--"]).arg(&mp);
-                let _ = try_output_timeout(&mut fm, Duration::from_secs(10));
-            }
+            clean_mountpoint_bounded(&mp);
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         while !mounts_under(&self.root).is_empty() && std::time::Instant::now() < deadline {
@@ -536,16 +539,15 @@ impl Drop for DaemonGuard {
             };
             if !exited {
                 let _ = c.kill();
-                let _ = c.wait();
+                let kill_end = std::time::Instant::now() + Duration::from_secs(2);
+                while c.try_wait().ok().flatten().is_none() && std::time::Instant::now() < kill_end
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
             }
         }
         if !self.mp.as_os_str().is_empty() && mounted(&self.mp) {
-            let _ = aigit_readfs::clean_mountpoint(&self.mp);
-            if !self.mp.as_os_str().is_empty() && mounted(&self.mp) {
-                let mut fm = Command::new("fusermount3");
-                fm.args(["-u", "-z", "--"]).arg(&self.mp);
-                let _ = try_output_timeout(&mut fm, Duration::from_secs(10));
-            }
+            clean_mountpoint_bounded(&self.mp);
         }
     }
 }
