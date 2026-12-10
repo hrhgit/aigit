@@ -379,7 +379,9 @@ fn connect_commit_validation_and_large_sync_output_no_deadlock() {
     let main_now = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
     assert_eq!(main_now, c1);
     let mut cleanup = MountCleanup::new(lab.root.clone());
-    // 新版 `aigit connect <已有目录>` 支持非主干基线：不快进、不开改动，后续 `aigit sync` 正常追平。
+    // 关掉自动跟主干，测 `cow connect --commit <非主干>` 本身不快进、不开改动，由手动 `sync` 追平
+    // （开启 `aigit.follow` 时 `aigit connect` 清 `spread_seen` 后后台会立即帮空闲目录跟上主干）。
+    git(&lab, &repo, &["config", "aigit.follow", "false"]);
     let wt_old = lab.path("wt-old");
     let mut cmd_old = readfs();
     cmd_old
@@ -408,6 +410,7 @@ fn connect_commit_validation_and_large_sync_output_no_deadlock() {
     assert_eq!(synced_old["base"], c1, "{synced_old}");
     assert_eq!(synced_old["behind"], false, "{synced_old}");
     assert_eq!(git(&lab, &wt_old, &["rev-parse", "HEAD"]), c1);
+    git(&lab, &repo, &["config", "--unset", "aigit.follow"]);
 
     // C9 #3 端到端：`aigit connect --json` 输出 >128 KiB JSON 时不死锁并顺利建目录。
     let real_aigit = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));

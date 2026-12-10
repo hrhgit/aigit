@@ -118,11 +118,11 @@ fn validate_name(path: &Path, explicit: Option<&str>) -> Result<String> {
     Ok(name)
 }
 
-/// 核对中心已初始化并解析建目录所用的提交：未传 `--commit` 时取当前主干；
-/// 传入 `--commit` 时直接解析该提交（`aigit connect <目录>` 会按其当前 HEAD 登记，
-/// 不快进、不开改动，后续 `aigit sync` 再按需追平）。
+/// 核对中心已初始化并解析建目录所用的提交：未传 `--commit` 时先经普通命令对齐 `main`
+/// 分支再取当前主干（与 `aigit connect` 一致）；传入 `--commit` 时直接解析该提交
+/// （`aigit connect <目录>` 会按其当前 HEAD 登记，不快进、不开改动，后续按需追平）。
 fn resolve_connect_commit(ctx: &RepoCtx, repo: &Path, commit: Option<&str>) -> Result<String> {
-    let said = center::request(repo, &json!({"op": "main"}))?;
+    let said = center::command_json(repo, &["status", "--no-plugins"])?;
     let main = said["main"]
         .as_str()
         .filter(|s| !s.is_empty())
