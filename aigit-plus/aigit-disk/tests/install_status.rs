@@ -1,0 +1,150 @@
+//! `install` / `uninstall`、事件订阅、`--help` 一致性、只读 `status`（第 10 条）与非法配置报错。
+
+mod common;
+use common::{DISK, Lab, TestRepo};
+use serde_json::json;
+
+#[test]
+fn install_uninstall_idempotent_and_subscribes_events() {
+    let lab = Lab::new("install");
+
+    // 没装时 status 给 installed: false，且不写任何文件。
+    let pre = lab.disk(&["status", "--json"]);
+    assert_eq!(pre.code, 0, "{} {}", pre.out, pre.err);
+    assert_eq!(pre.json["ok"], true);
+    assert_eq!(pre.json["installed"], false);
+    assert_eq!(pre.json["auto"]["on"], false);
+    assert!(pre.json["auto"]["why"].is_string());
+    assert_eq!(pre.json["alarms"], json!([]));
+    assert_eq!(pre.json["held"], json!([]));
+    assert!(!lab.data_dir().join("disk").exists());
+
+    // 首次安装。
+    let inst = lab.install();
+    assert_eq!(inst["installed"], true);
+    assert_eq!(inst["changed"], true);
+
+    // 幂等重装。
+    let again = lab.install();
+    assert_eq!(again["installed"], true);
+    assert_eq!(again["changed"], false);
+
+    assert_eq!(
+        lab.git(&lab.repo(), &["config", "--get-all", "aigit.onEvent"]),
+        "disk"
+    );
+    assert_eq!(
+        lab.git(&lab.repo(), &["config", "--get-all", "aigit.status"]),
+        "disk"
+    );
+    let mut events: Vec<String> = lab
+        .git(&lab.repo(), &["config", "--get-all", "aigit.disk.events"])
+        .lines()
+        .map(str::to_string)
+        .collect();
+    events.sort();
+    assert_eq!(events, ["closed", "dir_connected", "landed", "version"]);
+
+    let st = lab.disk(&["status", "--json"]).json;
+    assert_eq!(st["installed"], true);
+    assert_eq!(st["auto"]["on"], true);
+    assert!(st["auto"]["why"].is_null());
+
+    // 卸载后全部撤干净。
+    let off = lab.disk(&["uninstall", "--json"]);
+    assert_eq!(off.code, 0, "{} {}", off.out, off.err);
+    assert_eq!(off.json["installed"], false);
+    assert_eq!(off.json["changed"], true);
+    let off2 = lab.disk(&["uninstall", "--json"]);
+    assert_eq!(off2.json["changed"], false);
+    assert_ne!(
+        lab.git_try(&lab.repo(), &["config", "--get-all", "aigit.disk.events"])
+            .code,
+        0
+    );
+    assert_eq!(lab.disk(&["status", "--json"]).json["installed"], false);
+
+    // `--json` 写在插件名前面也能交给插件。
+    let r = lab.run(&lab.repo(), &["--json", "disk", "install"], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["changed"], true);
+}
+
+#[test]
+fn status_is_strictly_readonly_without_data_dir_or_lock() {
+    let repo = TestRepo::new("aigit-disk-it", "status-ro", DISK);
+    repo.write(&repo.repo, "README.md", "# demo\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    assert!(!repo.data_dir().exists());
+
+    let r = repo.exec(DISK, &repo.repo, &["status", "--json"], &[], None);
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    assert_eq!(r.json["ok"], true);
+    assert_eq!(r.json["installed"], false);
+    assert!(r.json["free"].as_array().is_some_and(|a| !a.is_empty()));
+    assert!(
+        !repo.data_dir().exists(),
+        "readonly status must not create .git/aigit"
+    );
+
+    // 即使 .git/aigit 已存在，也不得建 disk/ 目录或锁文件。
+    std::fs::create_dir_all(repo.data_dir()).unwrap();
+    let r2 = repo.exec(DISK, &repo.repo, &["status", "--json"], &[], None);
+    assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
+    assert_eq!(std::fs::read_dir(repo.data_dir()).unwrap().count(), 0);
+}
+
+#[test]
+fn help_hides_sweep_and_matches_install_config() {
+    let repo = TestRepo::new("aigit-disk-it", "help-reg", DISK);
+    repo.link_bin(DISK, "aigit-disk");
+    repo.write(&repo.repo, "README.md", "# demo\n");
+    repo.git(&repo.repo, &["add", "-A"]);
+    repo.git(&repo.repo, &["commit", "-q", "-m", "init"]);
+    repo.init_aigit();
+
+    let help = repo.exec(DISK, &repo.repo, &["--help"], &[], None);
+    assert_eq!(help.code, 0);
+    assert!(
+        !help.out.contains("sweep"),
+        "内部命令 sweep 不应出现在 --help 中:\n{}",
+        help.out
+    );
+    assert!(
+        !help.out.contains("dedup") && !help.out.contains("prune"),
+        "第一版不留第二版空壳命令:\n{}",
+        help.out
+    );
+
+    let _added = aigit_plugin_kit::testing::assert_help_matches_install_config(
+        &repo,
+        DISK,
+        Some("disk"),
+        &["aigit."],
+    );
+}
+
+#[test]
+fn invalid_config_fails_with_config_error_code() {
+    let lab = Lab::new("bad-cfg");
+    for (key, val) in [
+        ("aigit-disk.idle", "not-a-number"),
+        ("aigit-disk.interval", "-5"),
+        ("aigit-disk.minFree", "150%"),
+        ("aigit-disk.maxSize", "10tb"),
+        ("aigit-disk.auto", "sometimes"),
+    ] {
+        lab.config_set(key, val);
+        let r = lab.disk(&["status", "--json"]);
+        assert_ne!(r.code, 0, "{key}={val} should fail");
+        assert_eq!(r.json["ok"], false, "{key}={val}: {}", r.out);
+        assert_eq!(r.json["error"], "config", "{key}={val}: {}", r.out);
+        let msg = r.json["message"].as_str().unwrap_or("");
+        assert!(
+            msg.to_ascii_lowercase().contains(&key.to_ascii_lowercase()) && msg.contains(val),
+            "error must name key and value: {msg}"
+        );
+        lab.config_unset(key);
+    }
+}

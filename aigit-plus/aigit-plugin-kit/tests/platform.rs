@@ -446,6 +446,7 @@ fn fs_space_and_file_disk_info_report_usage_and_hardlinks() {
     let info1 = platform::file_disk_info(&m1);
     let info2 = platform::file_disk_info(&m2);
     assert!(info1.disk_bytes >= 8192, "info1={info1:?}");
+    assert!(info2.disk_bytes >= 8192, "info2={info2:?}");
 
     #[cfg(unix)]
     {

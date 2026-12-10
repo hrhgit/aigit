@@ -43,6 +43,7 @@ pub fn is_wsl() -> bool {
 }
 
 /// 纯函数：判断 `/proc/version` 文本是否表明运行在 WSL。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn is_wsl_version(text: &str) -> bool {
     text.to_ascii_lowercase().contains("microsoft")
 }

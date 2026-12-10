@@ -99,24 +99,14 @@ impl SweepOutcome {
         match self {
             Self::Busy => json!({"ok": true, "busy": true}),
             Self::SkippedNoProcs => json!({
-                "ok": true,
-                "dry_run": false,
-                "cleaned": [],
-                "kept": [],
-                "failed": [],
-                "freed": 0,
-                "tight": false,
-                "exhausted": false,
+                "ok": true, "dry_run": false,
+                "cleaned": [], "kept": [], "failed": [],
+                "freed": 0, "tight": false, "exhausted": false,
             }),
             Self::Done(r) => json!({
-                "ok": true,
-                "dry_run": r.dry_run,
-                "cleaned": r.cleaned,
-                "kept": r.kept,
-                "failed": r.failed,
-                "freed": r.freed,
-                "tight": r.tight,
-                "exhausted": r.exhausted,
+                "ok": true, "dry_run": r.dry_run,
+                "cleaned": r.cleaned, "kept": r.kept, "failed": r.failed,
+                "freed": r.freed, "tight": r.tight, "exhausted": r.exhausted,
             }),
         }
     }
