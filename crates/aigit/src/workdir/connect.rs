@@ -9,7 +9,7 @@ use aigit_core::error::{Result, err};
 use aigit_core::git::MAIN;
 use serde_json::{Value, json};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Disable git's foreground `maintenance.auto` (matching `git maintenance start`)
 /// so `git commit` does not spawn detached `pack-refs` that prints ref-lock races
@@ -126,7 +126,7 @@ pub fn connect_command(
             "not_a_workdir",
             format!(
                 "路径 {} 已存在，但不是这个仓库的工作目录；不会自动转换它",
-                path.display()
+                clean_path(&path).display()
             ),
         );
     }
@@ -140,6 +140,7 @@ pub fn connect_command(
     let add = ["worktree", "add", "-q", "-b", &branch, &target, &main];
     center.git.at(dir).run(&add)?;
     let (root, gitdir) = worktree::locate_from_root(center, &path)?;
+    let root = simplified_root(&gitdir, &root);
     let target = root.to_string_lossy().into_owned();
     let wd = WorkDir::open_at(center, root, gitdir)?;
     wd.enlist()?;
@@ -186,4 +187,38 @@ fn check_workdir_name(center: &Center, name: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn clean_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Simplified absolute worktree root as recorded by git in `<gitdir>/gitdir`,
+/// falling back to lexical cleanup of `fallback`.
+fn simplified_root(gitdir: &Path, fallback: &Path) -> PathBuf {
+    let Ok(pointer) = fs::read_to_string(gitdir.join("gitdir")) else {
+        return clean_path(fallback);
+    };
+    let target = Path::new(pointer.trim());
+    let dot_git = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        gitdir.join(target)
+    };
+    clean_path(&dot_git)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| clean_path(fallback))
 }

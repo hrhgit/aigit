@@ -376,3 +376,28 @@ fn init_and_connect_disable_maintenance_auto_and_keep_user_value() {
         "true"
     );
 }
+
+#[test]
+fn connect_relative_parent_path_prints_simplified_absolute_path() {
+    let lab = Lab::new("conn-simplified-path");
+    let repo = lab.repo();
+
+    let text = lab.text(&repo, &["connect", "../w1"]);
+    let expected = lab.root.join("w1");
+    let expected_str = expected.to_string_lossy();
+    assert!(
+        text.contains(&format!("已建好工作目录 {expected_str}（分支 aigit/w1）")),
+        "connect output must simplify '../w1' to '{expected_str}':\n{text}"
+    );
+    assert!(
+        !text.contains(".."),
+        "connect output must not contain '..':\n{text}"
+    );
+
+    // JSON `path` also simplifies `..` (including with `worktree.useRelativePaths = true`).
+    lab.git(&repo, &["config", "worktree.useRelativePaths", "true"]);
+    let r2 = lab.ok(&repo, &["connect", "../w2"]);
+    let expected2 = lab.root.join("w2");
+    assert_eq!(r2["path"], expected2.to_string_lossy().as_ref(), "{r2}");
+    assert!(!r2["path"].as_str().unwrap().contains(".."), "{r2}");
+}
