@@ -59,6 +59,32 @@ cd formal && ./check.sh
 - `verdict` 的展示字段（`message`/`paths`/`auto`/`infra`）、事件序号与 `request` 之外的 `changes` 视图：不影响内核排队转移，由协议与事件测试单独核对。
 - 非规则触发的 `git reset` 强行改写主干历史（`main_advanced.rewritten`）：模型前提主干只往前加；异常绕过 aigit 改引用属于告警/人工恢复路径，不进队列重放。
 
+## 多机（`AigitFormal/Multi/`，对的是 `docs/multi/` 与 `docs/plugins/multi-machine.md`）
+
+照 2026-12-10 的新多机方案（`aigit-pro` 系列，哑 git 远端 + 各机照常本机落地 + 同步程序轮转）建模与证明（零 `sorry`、零自定义公理；所有文件按模块拆分，不生成对照轨迹）：
+
+- **模型**（`Types.lean`、`Dag.lean`、`Ancestry.lean`、`History.lean`、`Kernel.lean`、`Model.lean`）：
+  - 只增不减的提交有向无环图（0/1/2 父提交，种类含落地、撤回、双父合并提交、普通 git 提交、版本提交）；内容抽象为文件到版本值的确定三方合并函数 `merge3Tree`（能分清并得上/冲突、撤回后能否并上、同版双落内容合一）。
+  - 每台机器含机器号、本机主干、改动表（归属/开关/关闭原因/最新版）、本机已知版本、落地请求日志与可随时清空的临时同步状态 `SyncTmp`（不存别处没有的持久状态）；落地记录从主干历史纯函数重算（`computeLandings`），并照“要补的三样”建了带 `shared` 的 `advance`、按主干可达历史认落地与撤回、后到版本补认。
+  - 远端含共有主干（仅快进收下）、每台机器带 `seq` 与 `syncedShared` 的现状单（可缺席或 `forgotten`）、版本引用集。
+  - 动作按 `docs/multi/` 命名且均为确定纯函数：本机动作（`localPublish`/`localClose`/`localLand`/`localRevert`/`localGitCommit`）、一轮各小步（`syncAsk`/`syncPull`/`syncComputeMerge`/`syncPush`/`syncAdvanceLocal`/`syncReceiveVersions`/`syncCloseChanges`/`syncReenqueueReverted`）与故障（`killSync`/`setOnline`/`resetRemote`/`forcePushRemote`/`forgetMachine`/`staleSheetArrive`/`remoteDirectCommit`），任意两步之间可交错他机动作。
+- **不变式与八条性质（全部直接证明）**：
+  - `Invariants.lean`、`InvStep.lean`、`InvSync.lean`、`TrunkInv.lean`、`TrunkAdd.lean`、`TrunkMerge.lean`、`TrunkPush.lean`、`TrunkStep.lean`：状态不变式 `BasicInv`/`FullBasicInv`/`TrunkInv`。
+  - **1. 共有主干只往后接**（`Safety.lean`）：`step_shared_append_only`、`run_shared_append_only`、`reach_shared_some`——无强推/换空远端时，共有主干每次变化新提交皆为旧提交的后代。
+  - **2. 靠拢**（`ConvergeAux.lean`、`Converge.lean`）：`one_round_converges_or_decreases`（不被打断走完一轮主干同步，要么 `m.main = remote.shared`、要么只在本机的未撤回落地数严格减小、要么因本机冲突的普通 git 提交报 `mainConflict`）、`converge_one_machine`、`converge_all_machines`（任意有限台在线未注销机器，有限轮后主干提交号与树内容完全一致，除非某台遇 `mainConflict`）。
+  - **3. 落地不丢**（`NoLoss.lean`、`ReenqueueAux.lean`）：`local_landing_stays_in_history`、`landing_live_or_reverted`、`sync_revert_reenqueued_on_converged`——每次本机落地始终留在历史里，要么仍在生效、要么被撤回，且同步程序做的撤回在进入共有主干并靠拢后必为其版本补发一次落地请求。
+  - **4. 定局不动**（`Committed.lean`、`CommittedLive.lean`）：`committed_not_in_localOnly`、`committed_not_reverted_by_sync`、`shared_firstParentChain_extends`、`committed_version_stays_live_step`、`committed_version_stays_live_run`——进了共有主干的落地同步程序永不撤回；只要无人手动撤回该版，其版本在共有主干上始终生效（采用修复后的首父步进判活规则，避免同版双落抢输误撤定局）。
+  - **5. 重做一轮不多做事**（`Restart.lean`）：`killSync_preserves_persistent`、`sync_revert_not_reenqueued_before_shared`、`sync_revert_not_reenqueued_by_other`、`sync_revert_reenqueued_at_most_once`、`killSync_trunk_steps_idempotent_when_synced`——`killSync` 不丢任何持久状态；同步撤回进共有主干前不补请求、仅创建机补请求、且每次同步撤回对同一版至多补请求一次；已靠拢时被杀重跑幂等。
+  - **6. 各台认的一样**（`Safety.lean`）：`cached_landings_eq_computed`、`agreed_landing_records`、`late_version_recovers_landing`——落地记录恒等于主干历史算出的结果；靠拢后两台都有的版本落地记录一致；落地先到、版本后到收下后即补认。
+  - **7. 改动的开关跟着它自己的机器**（`Owner.lean`）：`missing_sheet_keeps_open`、`resetRemote_keeps_open`、`stale_sheet_ignored`、`forgotten_closes_all`、`landing_entry_closes_when_live`、`landing_entry_reverted_stays_open`、`change_open_follows_owner`——整张现状单不在或换空远端时不关任何改动；旧 `seq` 现状单被拒；注销即全关；`landing` 在落地生效后关为 `landed`、被撤回时保持打开；已跟上 `syncedShared` 且无未消化撤回时跟随归属机关闭。
+  - **8. 一直往前走**（`Live.lean`）：`push_race_progress`——任意列表的机器按任意顺序与任意 `lostAnswer` 标志抢推，只要至少一台就绪，共有主干必严格往前走。
+- **小规模穷举补充**（`Exhaustive.lean`）：2 台机器、每台至多 2 次落地，通过内核 `decide`（`micro_interleavings_count`、`exhaustive_alternating_conflict1_decide`、`exhaustive_push_race_conflict1`）加编译期 `#guard` 跑遍 501 条轨迹：5 类场景（2×2 无冲突、1×1 冲突、1×2 连带撤回、同版双落、2×2 混合）× 全部 `C(8,4)=70` 种微步交错（350 条）；连带双撤回全流程每一步 `0..24` 注入 `killSync 0`/`1`/双杀（75 条）；5 场景 × 2 推序 × 4 种 `lostAnswer`（40 条）；`(n0,n1)∈{0,1,2}² × {无冲突,冲突} × 2 轮序`（36 条）。
+- **反例**（`Counter.lean`、`CounterQuestions.lean`，全部 `decide`）：
+  - 五条必留反例（`Counter.lean`）：`advance_before_push_*`（先动本机主干再推留下孤立合并提交并污染共有主干）；`keep_first_parent_diverges`（各保各的第一父提交线导致双机永不靠拢）；`close_by_version_ref_wipes_on_reset`（按版本引用存在与否关改动在远端换空时误关全部他机改动）；`sheet_without_seq_regresses`（现状单不带 `seq` 时旧单晚到覆盖新版）；`no_reenqueue_loses_collateral`（撤回后不补请求导致连带撤回的落地丢失）。各配正常配置对照。
+  - 四个方案待定问题的反例与修复验证（`CounterQuestions.lean`）：Q1 同版双落按旧规则误撤共有定局（`q1_double_land_naive_reverts_shared`）与首父步进修复；Q2 强推后重并回不错认（`q2_force_push_dropped_pushed_back_ok`）与伪造落地/撤回说明行被误认（`q2_forged_*`）；Q3 进共有主干前补请求成环、他机误补请求、同主干去重在主干移动后重请两次（`q3_*`）；Q4 `landing` 永不关、未确认先省去误关、旧现状单碰上他机撤回误关（`q4_*`）。
+- **模型证不了的**：真实 git 三方合并的文本/合并驱动结果（模型里 `merge3Tree` 是给定纯函数）、远端限额与推送频率限制、墙钟时间/通知延迟/超时报警、远端认人与把关（伪造说明行需由远端门口挡住）。
+- **下一轮带记录时的真程序造法**：每台机器对应一个带独立 `.git/aigit/` 的临时仓库，远端是一个本地裸仓库；`Act` 逐一对应命令——`localPublish`/`localClose`/`localLand`/`localRevert` 调本机 `aigit request`（`publish`/`close`/`enqueue`），`localGitCommit` 在主检出上 `git commit`；`sync*` 对应 `aigit-multi` 注入的细粒度阶段钩子（或带单步选项的测试入口），`killSync` 对应直接丢弃进程内存状态重启，`lostAnswer` 对应推送钩子放行裸仓写入后人为返回传输错误，`resetRemote`/`forcePushRemote`/`staleSheetArrive` 通过替换裸仓目录、强制更新裸仓引用、双远端镜像回放旧现状单造出；状态观测对照各机 `main`、计算出的 `landings`、`changes` 开关与 `reqLog`（从 `queue` 结局核对）。
+
 ## 设计要补的（旧版留下的，不再对着现在的内核）
 
 以下第 1–26 条均为停用前的多机同步（`docs/plus/upstream/`）与已替换的旧版队列（`QueueV2`）的历史记录，留作参考，不再对着现在的格式 2 内核与 `QueueV3`：其中提到的 `queue.request_id`、`asked`（`request/asked.rs`）、`withdrawn_requests`、`if_request`、`rewound_tips`、旧格式请求号、内核兜底重问与 `eventually_leaves` 等均已删掉或移出内核。
