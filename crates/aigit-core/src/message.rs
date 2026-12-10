@@ -11,6 +11,7 @@ pub mod trailers {
     pub const LABEL: &str = "Aigit-Label";
     pub const REVERT: &str = "Aigit-Revert";
     pub const ROLLBACK: &str = "Aigit-Rollback";
+    pub const ROLLBACK_UPTO: &str = "Aigit-Rollback-Upto";
     pub const MACHINE: &str = "Aigit-Machine";
     pub const AGENT: &str = "Aigit-Agent";
     pub const CATCH_UP: &str = "Aigit-Catch-Up";
@@ -112,12 +113,13 @@ pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, wh
     text
 }
 
-/// A commit that puts main back to `target` names it, and every landing it
-/// takes back. Without a message of its own it says where it goes back to:
-/// the commit's short id and `subject`.
+/// A commit that puts main back to `target` names it, main as it was when
+/// asked (`upto`), and every landing it takes back. Without a message of its
+/// own it says where it goes back to: the commit's short id and `subject`.
 pub(crate) fn rollback(
     message: &str,
     target: &str,
+    upto: &str,
     subject: &str,
     landings: &[String],
     who: &Who,
@@ -127,8 +129,11 @@ pub(crate) fn rollback(
         let at = &target[..12.min(target.len())];
         text = format!("退回到 {at}：{subject}");
     }
-    let trailer = trailers::ROLLBACK;
-    text.push_str(&format!("\n\n{trailer}: {target}\n"));
+    text.push_str(&format!(
+        "\n\n{}: {target}\n{}: {upto}\n",
+        trailers::ROLLBACK,
+        trailers::ROLLBACK_UPTO,
+    ));
     for landing in landings {
         text.push_str(&format!("{}: {landing}\n", trailers::REVERT));
     }
@@ -184,6 +189,26 @@ mod tests {
         l.commits = &two;
         assert!(
             landing(&l, &[]).starts_with("dir\n\nmore\n\n- first\n- second\n\nAigit-Change: c1\n")
+        );
+    }
+
+    #[test]
+    fn rollback_writes_target_and_upto_trailers() {
+        let who = Who::from_ident(crate::Ident {
+            name: "n".into(),
+            email: "e".into(),
+        });
+        let text = rollback(
+            "",
+            "1111111111111111",
+            "2222222222222222",
+            "init",
+            &paths(&["aaaa", "bbbb"]),
+            &who,
+        );
+        assert_eq!(
+            text,
+            "退回到 111111111111：init\n\nAigit-Rollback: 1111111111111111\nAigit-Rollback-Upto: 2222222222222222\nAigit-Revert: aaaa\nAigit-Revert: bbbb\n"
         );
     }
 }

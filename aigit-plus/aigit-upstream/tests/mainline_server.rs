@@ -64,6 +64,12 @@ fn has_landing_trailers_matches_kernel_and_propagates_git_errors() {
         "多提交范围里较早提交末段的真落地说明行也必须按 -z 逐条认出"
     );
 
+    let tip_rb_upto = commit("7.txt", "forged rb upto\n\nAigit-Rollback-Upto: deadbeef\n");
+    assert!(
+        has_landing_trailers(&run, &tip_after, &tip_rb_upto).unwrap(),
+        "Aigit-Rollback-Upto 也必须被视作落地说明行"
+    );
+
     let err = has_landing_trailers(&run, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", &tip_after)
         .expect_err("git log 失败必须向上报错，不得悄悄返回 Ok(false)");
     assert_eq!(err.code, "git", "{err:?}");

@@ -56,10 +56,20 @@ fn main_is_put_back_by_one_commit_and_every_landing_is_taken_back() {
     let c2 = land(&lab, "w2", 8, "eight");
     lab.settle();
     let commits = lab.commits_on_main();
+    let upto = lab.main();
     let r = lab.ok(&repo, &["revert", "--to", &start]);
     assert_eq!(r["entry"]["state"], "landed", "{r}");
     assert_eq!(r["entry"]["to"], start.as_str());
     assert_eq!(r["main"], lab.main().as_str());
+    let body = lab.git(&repo, &["log", "-1", "--format=%B", &lab.main()]);
+    assert!(
+        body.contains(&format!("Aigit-Rollback: {start}\n")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("Aigit-Rollback-Upto: {upto}\n")),
+        "{body}"
+    );
     assert_eq!(
         lab.commits_on_main(),
         commits + 1,
@@ -274,4 +284,214 @@ fn a_rollback_whose_upto_is_gone_from_main_is_rejected() {
     assert_eq!(e["state"], "rejected", "{e}");
     assert_eq!(e["reason"], "missing", "{e}");
     assert_eq!(lab.main(), middle, "main stays where it was put");
+}
+
+fn commit_on(lab: &Lab, parent: &str, tree_from: &str, msg: &str) -> String {
+    let t = tree(lab, tree_from);
+    lab.git(&lab.repo(), &["commit-tree", &t, "-p", parent, "-m", msg])
+}
+
+fn advance_landings(lab: &Lab, commit: &str) {
+    let r = lab.request(json!({"op": "advance", "commit": commit, "landings": true}));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(lab.main(), commit);
+}
+
+#[test]
+fn rollback_from_another_center_settles_matching_in_line_entries_by_target_and_upto() {
+    let lab = Lab::new("to-other-center");
+    let start = lab.main();
+    let c1 = land(&lab, "w1", 2, "two");
+    let l1 = lab.main();
+    let c2 = land(&lab, "w2", 8, "eight");
+    let l2 = lab.main();
+    let _go = hold_rollbacks(&lab);
+
+    let e1 = ask_to(&lab, &start);
+    run(&lab);
+    assert_eq!(lab.entry(e1)["state"], "waiting");
+    let e2 = ask_to(&lab, &start);
+    assert_eq!(lab.entry(e2)["state"], "queued");
+    let e3 = ask_to(&lab, &start);
+    let canceled = lab.quiet(&lab.repo(), &["queue", "cancel", &e3.to_string()]);
+    assert_eq!(canceled["state"], "canceled", "{canceled}");
+
+    // Another center lands a rollback commit with a different SHA and matching (target, upto).
+    let msg = format!(
+        "from another center\n\nAigit-Rollback: {start}\nAigit-Rollback-Upto: {l2}\nAigit-Revert: {l1}\nAigit-Revert: {l2}\n"
+    );
+    let other = commit_on(&lab, &l2, &start, &msg);
+    assert_ne!(
+        lab.entry(e1)["candidate"].as_str(),
+        Some(other.as_str()),
+        "commit SHA must differ from local candidate"
+    );
+    advance_landings(&lab, &other);
+
+    assert_eq!(lab.entry(e1)["state"], "landed", "{}", lab.entry(e1));
+    assert_eq!(lab.entry(e2)["state"], "landed", "{}", lab.entry(e2));
+    assert_eq!(
+        lab.entry(e3)["state"],
+        "canceled",
+        "already-ended entry must stay canceled: {}",
+        lab.entry(e3)
+    );
+    for c in [&c1, &c2] {
+        assert_eq!(lab.count("reverted", Some(c)), 1, "{c}");
+        assert_eq!(state(&lab, c), "open", "{c}");
+    }
+}
+
+// kmain2 反例 A（区间含普通 git 提交）：同目标不同 upto 且 Aigit-Revert 集合完全一致时，
+// R1(start, L1) 落地绝不能把本机等待的 R2(start, G2) 错认成 landed。
+#[test]
+fn rollback_counterexample_a_plain_git_commits_different_upto_not_missettled() {
+    // 情形 1: start -> L1 -> G2（Aigit-Revert 同为 [L1]）
+    let lab = Lab::new("to-ce-a1");
+    let start = lab.main();
+    land(&lab, "w1", 2, "two");
+    let l1 = lab.main();
+    let repo = lab.repo();
+    lab.set_line(&repo, "f.txt", 5, "five");
+    lab.git(&repo, &["commit", "-q", "-am", "plain git g2"]);
+    lab.quiet(&repo, &["ls"]);
+    let g2 = lab.main();
+    assert_ne!(g2, l1);
+
+    let _go = hold_rollbacks(&lab);
+    let r2 = ask_to(&lab, &start);
+    run(&lab);
+    assert_eq!(lab.entry(r2)["state"], "waiting");
+    assert_eq!(lab.entry(r2)["to"], start.as_str());
+    assert_eq!(lab.entry(r2)["upto"], g2.as_str());
+
+    let msg = format!(
+        "rollback r1\n\nAigit-Rollback: {start}\nAigit-Rollback-Upto: {l1}\nAigit-Revert: {l1}\n"
+    );
+    let rb_r1 = commit_on(&lab, &g2, &g2, &msg);
+    advance_landings(&lab, &rb_r1);
+    assert_eq!(
+        lab.entry(r2)["state"],
+        "waiting",
+        "R1(start, L1) must not settle R2(start, G2): {}",
+        lab.entry(r2)
+    );
+
+    // 情形 2: start -> G1 -> G2（纯 git 提交，Aigit-Revert 同为空）
+    let lab2 = Lab::new("to-ce-a2");
+    let start2 = lab2.main();
+    let repo2 = lab2.repo();
+    lab2.set_line(&repo2, "f.txt", 2, "g1");
+    lab2.git(&repo2, &["commit", "-q", "-am", "plain git g1"]);
+    lab2.quiet(&repo2, &["ls"]);
+    let g1 = lab2.main();
+    lab2.set_line(&repo2, "f.txt", 5, "g2");
+    lab2.git(&repo2, &["commit", "-q", "-am", "plain git g2"]);
+    lab2.quiet(&repo2, &["ls"]);
+    let g2_2 = lab2.main();
+
+    let _go2 = hold_rollbacks(&lab2);
+    let r2_2 = ask_to(&lab2, &start2);
+    run(&lab2);
+    assert_eq!(lab2.entry(r2_2)["state"], "waiting");
+    let msg2 = format!("rollback r1\n\nAigit-Rollback: {start2}\nAigit-Rollback-Upto: {g1}\n");
+    let rb_r1_2 = commit_on(&lab2, &g2_2, &g2_2, &msg2);
+    advance_landings(&lab2, &rb_r1_2);
+    assert_eq!(
+        lab2.entry(r2_2)["state"],
+        "waiting",
+        "R1(start, G1) must not settle R2(start, G2): {}",
+        lab2.entry(r2_2)
+    );
+}
+
+// kmain2 反例 B（区间内部分落地已提前撤回）：start -> L1 -> G1 -> L2 -> Rev(L2)，
+// R1(start, L1) 与 R2(start, Rev(L2)) 生效落地同为 [L1]，按 (target, upto) 绝不会认错。
+#[test]
+fn rollback_counterexample_b_pre_reverted_landing_different_upto_not_missettled() {
+    let lab = Lab::new("to-ce-b");
+    let start = lab.main();
+    land(&lab, "w1", 2, "two");
+    let l1 = lab.main();
+    let repo = lab.repo();
+    lab.set_line(&repo, "f.txt", 5, "five");
+    lab.git(&repo, &["commit", "-q", "-am", "plain git g1"]);
+    lab.quiet(&repo, &["ls"]);
+    land(&lab, "w2", 8, "eight");
+    let l2 = lab.main();
+    let rev = lab.ok(&repo, &["revert", &l2]);
+    assert_eq!(rev["entry"]["state"], "landed", "{rev}");
+    lab.settle();
+    let rev_l2 = lab.main();
+
+    let _go = hold_rollbacks(&lab);
+    let r2 = ask_to(&lab, &start);
+    run(&lab);
+    assert_eq!(lab.entry(r2)["state"], "waiting");
+    assert_eq!(lab.entry(r2)["upto"], rev_l2.as_str());
+
+    let msg = format!(
+        "rollback r1\n\nAigit-Rollback: {start}\nAigit-Rollback-Upto: {l1}\nAigit-Revert: {l1}\n"
+    );
+    let rb_r1 = commit_on(&lab, &rev_l2, &rev_l2, &msg);
+    advance_landings(&lab, &rb_r1);
+    assert_eq!(
+        lab.entry(r2)["state"],
+        "waiting",
+        "R1(start, L1) must not settle R2(start, Rev(L2)): {}",
+        lab.entry(r2)
+    );
+}
+
+// 旧格式提交（只有 Aigit-Rollback、没有 Aigit-Rollback-Upto）：
+// 外部提交（提交号不同）不按目标乱认；本机候选提交号一致的照旧认成 landed。
+#[test]
+fn legacy_rollback_commit_without_upto_only_settles_matching_candidate() {
+    // 1. 外部旧格式提交（提交号不同）：不认。
+    let lab = Lab::new("to-legacy-foreign");
+    let start = lab.main();
+    land(&lab, "w1", 2, "two");
+    let l1 = lab.main();
+    let _go = hold_rollbacks(&lab);
+    let e1 = ask_to(&lab, &start);
+    run(&lab);
+    assert_eq!(lab.entry(e1)["state"], "waiting");
+
+    let legacy_msg = format!("legacy rollback\n\nAigit-Rollback: {start}\nAigit-Revert: {l1}\n");
+    let foreign = commit_on(&lab, &l1, &start, &legacy_msg);
+    advance_landings(&lab, &foreign);
+    assert_eq!(
+        lab.entry(e1)["state"],
+        "waiting",
+        "legacy rollback without Aigit-Rollback-Upto must not match foreign commit: {}",
+        lab.entry(e1)
+    );
+
+    // 2. 本机旧格式提交（候选提交号一致）：经 compat::settle_legacy_rollback 照旧认成 landed。
+    let lab2 = Lab::new("to-legacy-own");
+    let start2 = lab2.main();
+    land(&lab2, "w1", 2, "two");
+    let l1_2 = lab2.main();
+    let _go2 = hold_rollbacks(&lab2);
+    let e2 = ask_to(&lab2, &start2);
+    run(&lab2);
+    assert_eq!(lab2.entry(e2)["state"], "waiting");
+
+    let own_msg = format!("legacy own\n\nAigit-Rollback: {start2}\nAigit-Revert: {l1_2}\n");
+    let own = commit_on(&lab2, &l1_2, &start2, &own_msg);
+    rusqlite::Connection::open(lab2.data().join("state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE queue SET candidate=?1, state='landing' WHERE id=?2",
+            rusqlite::params![own, e2],
+        )
+        .unwrap();
+    lab2.git(&lab2.repo(), &["update-ref", crate::common::MAIN, &own]);
+    lab2.quiet(&lab2.repo(), &["ls"]);
+    assert_eq!(
+        lab2.entry(e2)["state"],
+        "landed",
+        "legacy rollback with matching candidate must still settle: {}",
+        lab2.entry(e2)
+    );
 }

@@ -167,7 +167,13 @@ fn outside_only(
             store.git.run(&["log", "-z", "--format=%H%n%B", &range])?
         }
     };
-    let keys = [key::CHANGE, key::VERSION, key::REVERT, key::ROLLBACK];
+    let keys = [
+        key::CHANGE,
+        key::VERSION,
+        key::REVERT,
+        key::ROLLBACK,
+        key::ROLLBACK_UPTO,
+    ];
     let marked: Vec<&str> = out
         .split('\0')
         .filter_map(|rec| {
@@ -182,7 +188,7 @@ fn outside_only(
     }
     let shown: Vec<&str> = marked.iter().map(|c| short(c)).collect();
     let text = format!(
-        "提交 {} 带着落地的说明行（Aigit-Change、Aigit-Version、Aigit-Revert、Aigit-Rollback），落地只能经队列，不并：改掉提交说明再来",
+        "提交 {} 带着落地的说明行（Aigit-Change、Aigit-Version、Aigit-Revert、Aigit-Rollback、Aigit-Rollback-Upto），落地只能经队列，不并：改掉提交说明再来",
         shown.join("、")
     );
     Err(Error::new("landing_outside", text).with(json!({"commits": marked, "main": main})))

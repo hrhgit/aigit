@@ -62,6 +62,7 @@ fn schema_indexes_are_used_by_hot_query_plans() {
         "queue_change",
         "queue_candidate",
         "reverts_landing",
+        "rollbacks_target_upto",
         "conflicts_b",
     ];
     for idx in expected {
@@ -93,6 +94,10 @@ fn schema_indexes_are_used_by_hot_query_plans() {
             .contains("queue_candidate")
     );
     assert!(plan("SELECT entry FROM reverts WHERE landing='abc'").contains("reverts_landing"));
+    assert!(
+        plan("SELECT entry FROM rollbacks WHERE target='a' AND upto='b' ORDER BY entry")
+            .contains("rollbacks_target_upto")
+    );
     let conf_plan = plan("SELECT a, b FROM conflicts WHERE a='c1' OR b='c1'");
     assert!(conf_plan.contains("conflicts_b") && !conf_plan.contains("SCAN conflicts"));
     let res_plan = plan("SELECT id FROM changes WHERE id>='0000' AND id<'0001' LIMIT 2");

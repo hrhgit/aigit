@@ -18,8 +18,6 @@ pub(crate) const LATE_LANDED_NOTE: &str =
     "已经在落地或已经落了：以服务器的主干为准，要撤回请在服务器上 aigit revert";
 pub(crate) const NOOP_AFTER_MAIN_MOVED_DENY: &str =
     "服务器判定这次落地没有改动（noop），主干随后又有变化；请同步后按需重新请求";
-pub(crate) const ROLLBACK_DONE_DENY: &str =
-    "服务器已经完成了这次退回主干（主干随后又有新变化），本机不再重复退回";
 pub(crate) const LANDED_THEN_REVERTED_DENY: &str =
     "服务器已落地但随后被撤回或退回，请同步后按需重新请求";
 
@@ -228,11 +226,7 @@ pub enum SettleAction {
     DenyAndRetry(String),
 }
 
-pub(crate) fn settle_action(
-    kind: ReqKind,
-    outcome: &ServerEntryOutcome,
-    caught_up: bool,
-) -> SettleAction {
+pub(crate) fn settle_action(outcome: &ServerEntryOutcome, caught_up: bool) -> SettleAction {
     match outcome {
         ServerEntryOutcome::InLine { .. } | ServerEntryOutcome::Transient { .. } => {
             SettleAction::Wait
@@ -245,29 +239,31 @@ pub(crate) fn settle_action(
             SettleAction::DenyAndRetry(NOOP_AFTER_MAIN_MOVED_DENY.into())
         }
         ServerEntryOutcome::Landed {
-            live: Some(true), ..
-        } => {
-            if caught_up && kind == ReqKind::Rollback {
-                SettleAction::DenyAndRetry(ROLLBACK_DONE_DENY.into())
-            } else {
-                SettleAction::Wait
-            }
-        }
-        ServerEntryOutcome::Landed {
             live: Some(false), ..
-        } => {
-            if caught_up {
-                let why = if kind == ReqKind::Rollback {
-                    ROLLBACK_DONE_DENY
-                } else {
-                    LANDED_THEN_REVERTED_DENY
-                };
-                SettleAction::DenyAndRetry(why.into())
+        } if caught_up => SettleAction::DenyAndRetry(LANDED_THEN_REVERTED_DENY.into()),
+        ServerEntryOutcome::Landed { .. } => SettleAction::Wait,
+    }
+}
+
+/// 结合旧服退回兼容（`compat::settle_legacy_rollback_without_upto`）决定本机收尾动作。
+pub(crate) fn resolve_settle_action(
+    run: &crate::run::Runner,
+    kind: ReqKind,
+    srv_e: &Value,
+    outcome: &ServerEntryOutcome,
+    caught_up: bool,
+) -> Result<SettleAction> {
+    match settle_action(outcome, caught_up) {
+        SettleAction::Wait => {
+            if let Some(reason) = crate::compat::settle_legacy_rollback_without_upto(
+                run, kind, srv_e, outcome, caught_up,
+            )? {
+                Ok(SettleAction::DenyAndRetry(reason))
             } else {
-                SettleAction::Wait
+                Ok(SettleAction::Wait)
             }
         }
-        ServerEntryOutcome::Landed { live: None, .. } => SettleAction::Wait,
+        other => Ok(other),
     }
 }
 
@@ -365,10 +361,27 @@ mod tests {
                 live: None,
             }
         );
+        assert_eq!(settle_action(&out, true), SettleAction::Wait);
+    }
+
+    #[test]
+    fn settle_action_uses_same_rules_for_all_request_kinds() {
+        let live_true = ServerEntryOutcome::Landed {
+            server_entry: 3,
+            live: Some(true),
+        };
+        assert_eq!(settle_action(&live_true, true), SettleAction::Wait);
+        assert_eq!(settle_action(&live_true, false), SettleAction::Wait);
+
+        let live_false = ServerEntryOutcome::Landed {
+            server_entry: 4,
+            live: Some(false),
+        };
         assert_eq!(
-            settle_action(ReqKind::Rollback, &out, true),
-            SettleAction::Wait
+            settle_action(&live_false, true),
+            SettleAction::DenyAndRetry(LANDED_THEN_REVERTED_DENY.into())
         );
+        assert_eq!(settle_action(&live_false, false), SettleAction::Wait);
     }
 
     #[test]
@@ -433,8 +446,6 @@ mod tests {
         });
         let out = ServerEntryOutcome::from_entry(&entry);
         assert_eq!(out, ServerEntryOutcome::Transient { server_entry: 9 });
-        for kind in [ReqKind::Land, ReqKind::Revert, ReqKind::Rollback] {
-            assert_eq!(settle_action(kind, &out, true), SettleAction::Wait);
-        }
+        assert_eq!(settle_action(&out, true), SettleAction::Wait);
     }
 }

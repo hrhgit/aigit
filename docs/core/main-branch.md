@@ -27,7 +27,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 打开中心的每条命令开始时做，处理程序每处理完一批也做。
 
-- **`main` 上多了提交**（提交、`pull`、`merge`）或**两边都有新提交**：走和内核 `op:"advance"`（`landings: false`）同一份逻辑，且在 `branch.lock` 外执行与核对。手写 `Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback` 说明行的提交拒收（`apart`，`landing_outside`）：落地只经队列。
+- **`main` 上多了提交**（提交、`pull`、`merge`）或**两边都有新提交**：走和内核 `op:"advance"`（`landings: false`）同一份逻辑，且在 `branch.lock` 外执行与核对。手写 `Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto` 说明行的提交拒收（`apart`，`landing_outside`）：落地只经队列。
 - **`main` 被退回或改写**（`reset`、`commit --amend`、`rebase`），主干这期间没有落地：主干也到那里。内核按“主干被改写”处理（见 `merge.md` 的“排队和落地”），不在新主干上的落地不再算落地。要退回主干不要这样做，用 `aigit revert --to`，见下面的“退回主干”。
 - **两边都有新提交**且无冲突：在主干上加一个合并提交（第一父提交是原来的主干，第二个是分支，说明是“aigit: 并入分支 main 上的提交”）；**有人把主干并进了分支**（如解冲突时 `git merge aigit/main`）时同样加合并提交保留第一父提交线。
 
@@ -145,7 +145,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `commit` | 要并进来的提交，要已经在这个仓库里 |
 | `base` | 可选（`rewind: true` 时必填）。调用方以为的主干。普通前进时若主干已经不在它后面（中间被 git 退回过）报 `rewound`（`data` 里有 `base`、`main`），什么也不动；`rewind: true` 时要求当前主干正好等于它，不等报 `stale`（`data` 里有 `base`、`main`） |
 | `merge` | 可选，默认 `false`（不能与 `rewind: true` 同时写）。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated` |
-| `landings` | 可选，默认 `false`。`false` 时新来的提交里有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）的就报 `landing_outside`（`data.commits`）：落地只经队列（配置 `aigit.landingsFrom` 担保的引用见下节）。跟着一个会落地的中心走时写 `true`：它的主干原样接过来，主干只要是 `commit` 的祖先就前进（那边的第一父提交线才算数）；就算这样，也只有中心里有的版本才算落地（`storage.md`） |
+| `landings` | 可选，默认 `false`。`false` 时新来的提交里有带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto`）的就报 `landing_outside`（`data.commits`）：落地只经队列（配置 `aigit.landingsFrom` 担保的引用见下节）。跟着一个会落地的中心走时写 `true`：它的主干原样接过来，主干只要是 `commit` 的祖先就前进（那边的第一父提交线才算数）；就算这样，也只有中心里有的版本才算落地（`storage.md`） |
 | `rewind` | 可选，默认 `false`。为 `true` 时允许非快进地把主干直接设到 `commit`（如 `aigit upstream reset`），在 `queue.lock` → `branch.lock` 下核对 `base == main` 后移动主干，复用 `reconcile` 路径发 `main_advanced` 与 `landings_dropped`（带 `why`）并重算冲突；跳过 `landing_outside` 检查，不能与 `merge: true` 同时写。`aigit request` 在该请求前跳过自动对齐，若 `main` 分支已在目标提交上则在请求后补齐 `branch_seen` 并清掉 `branch_note` |
 | `why` | 可选，`rewind: true` 时附记在 `main_advanced` 和 `landings_dropped` 事件里的原因 |
 | `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |

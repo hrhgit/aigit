@@ -44,6 +44,20 @@ pub(crate) fn landed_candidate(db: &Connection, commit: &str) -> Result<Vec<i64>
     Ok(made)
 }
 
+/// Settle local rollback entries matching `(target, upto)` (plus any entry
+/// whose candidate is `commit`). Every still-in-line rollback asking for the
+/// same `(target, upto)` means the same rollback and becomes `landed`.
+fn settle_rollback(db: &Connection, commit: &str, target: &str, upto: &str) -> Result<Option<i64>> {
+    let made = landed_candidate(db, commit)?;
+    let asked = column(
+        db,
+        "SELECT entry FROM rollbacks WHERE target=?1 AND upto=?2 ORDER BY entry",
+        [target, upto],
+    )?;
+    let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+    Ok(made.last().or_else(|| shifted.last()).copied())
+}
+
 /// Record `commit` as reverting `landing` in `reverted`, optionally dropping a
 /// pending `claims` row, and settle matching candidate/revert queue entries.
 /// Returns `Ok(None)` if `landing` was already recorded in `reverted`.
@@ -85,6 +99,7 @@ fn taken_back(
     commit: &str,
     landing: &str,
     undone: &HashSet<String>,
+    rollback_entry: Option<i64>,
 ) -> Result<bool> {
     let sql = "SELECT change_id, version FROM landings WHERE main_commit=?1";
     let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
@@ -109,7 +124,7 @@ fn taken_back(
         None => crate::names::change_who(db, &change)?,
     };
     let data = json!({
-        "entry": entry, "landing": landing, "version": version, "main": commit,
+        "entry": entry.or(rollback_entry), "landing": landing, "version": version, "main": commit,
         "reopened": reopened, "who": who.map(|w| w.to_json()),
     });
     event(db, "reverted", Some(&change), data)?;
@@ -157,15 +172,31 @@ fn record_commit(
 ) -> Result<bool> {
     // Main put back to an earlier commit (`queue/rollback.rs`): one commit
     // takes back every landing it names.
-    let rollback = !trailers(&c.message, key::ROLLBACK).is_empty();
-    if rollback {
-        landed_candidate(db, &c.id)?;
-    }
+    let rollback_targets = trailers(&c.message, key::ROLLBACK);
+    let rollback = !rollback_targets.is_empty();
+    let rollback_entry = if rollback {
+        let target = rollback_targets
+            .last()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let upto = trailers(&c.message, key::ROLLBACK_UPTO)
+            .pop()
+            .filter(|s| !s.is_empty());
+        if let (Some(target), Some(upto)) = (target, upto.as_deref()) {
+            settle_rollback(db, &c.id, target, upto)?
+        } else {
+            super::compat::settle_legacy_rollback(db, &c.id)?
+                .last()
+                .copied()
+        }
+    } else {
+        None
+    };
     let reverts = trailers(&c.message, key::REVERT);
     if rollback || !reverts.is_empty() {
         let mut any = false;
         for landing in &reverts {
-            any |= taken_back(db, &c.id, landing, undone)?;
+            any |= taken_back(db, &c.id, landing, undone, rollback_entry)?;
         }
         return Ok(!any && !rollback);
     }

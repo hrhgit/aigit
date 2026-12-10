@@ -384,6 +384,17 @@ pub(crate) fn legacy_ref_hook_skippable(path: &std::path::Path) -> bool {
     }
 }
 
+/// Transitional fallback for rollback commits made before `Aigit-Rollback-Upto`
+/// existed: settle local rollback entries only by exact candidate commit id
+/// (cannot match across centers by `(target, upto)`).
+///
+/// Deletion condition: remove with the rest of `store::compat` when `FORMAT`
+/// (`store/schema.rs`) is next raised (or once no pre-`Aigit-Rollback-Upto`
+/// centers can produce rollback commits).
+pub(crate) fn settle_legacy_rollback(db: &Connection, commit: &str) -> Result<Vec<i64>> {
+    super::reconcile::landed_candidate(db, commit)
+}
+
 #[cfg(test)]
 #[path = "compat_tests.rs"]
 mod tests;

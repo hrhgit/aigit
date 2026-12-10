@@ -217,6 +217,50 @@ pub(crate) fn normalize_legacy_rollback_upto_stale<'a>(
     }
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容 rollback 提交里不写 `Aigit-Rollback-Upto`
+/// 的旧内核服务器时删除）。
+///
+/// 旧内核服务器落下的退回主干提交只有 `Aigit-Rollback: <目标>`、缺少 `Aigit-Rollback-Upto`，
+/// 客户端跟上主干后无法按 `(target, upto)` 把本机条目记成 `landed`。若服务器条目已落地且
+/// `live == true`、本机已追平主干，且该提交确实缺 `Aigit-Rollback-Upto`，则沿用旧兜底文案
+/// 拒绝收尾本机条目，避免永久卡在 `waiting`。
+pub(crate) const LEGACY_ROLLBACK_DONE_DENY: &str =
+    "服务器已经完成了这次退回主干（主干随后又有新变化），本机不再重复退回";
+
+pub(crate) fn settle_legacy_rollback_without_upto(
+    run: &crate::run::Runner,
+    kind: crate::up::ReqKind,
+    srv_e: &Value,
+    outcome: &crate::up::outcome::ServerEntryOutcome,
+    caught_up: bool,
+) -> Result<Option<String>> {
+    if !caught_up
+        || kind != crate::up::ReqKind::Rollback
+        || !matches!(
+            outcome,
+            crate::up::outcome::ServerEntryOutcome::Landed {
+                live: Some(true),
+                ..
+            }
+        )
+    {
+        return Ok(None);
+    }
+    let Some(cand) = srv_e["candidate"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.starts_with('-') && !s.contains(['\n', '\r', '\0']))
+    else {
+        return Ok(None);
+    };
+    let Some(cand_sha) = run.rev(cand)? else {
+        return Ok(None);
+    };
+    let body = run.git_ok(&["log", "-1", "--format=%B", &cand_sha])?;
+    let has_rollback = !aigit_plugin_kit::git::trailers(&body, "Aigit-Rollback").is_empty();
+    let has_upto = !aigit_plugin_kit::git::trailers(&body, "Aigit-Rollback-Upto").is_empty();
+    Ok((has_rollback && !has_upto).then(|| LEGACY_ROLLBACK_DONE_DENY.to_string()))
+}
+
 /// 过渡兼容（删除条件：2027-03-01 之后确认旧 `state.db` 中不再留有旧格式
 /// `cancel_late:<改动前8位>@<版本前8位>` 警报时删除）。
 pub fn parse_legacy_cancel_late_alarm(rest: &str) -> Option<(&str, &str)> {

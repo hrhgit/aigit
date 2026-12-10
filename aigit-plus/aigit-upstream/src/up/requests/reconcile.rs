@@ -7,7 +7,7 @@
 
 use super::id::{LocalAsk, kind_from_request_id, list_server_active};
 use super::outcome::{
-    LATE_LANDED_NOTE, ServerEntryOutcome, SettleAction, record_cancel_late, settle_action,
+    LATE_LANDED_NOTE, ServerEntryOutcome, SettleAction, record_cancel_late, resolve_settle_action,
 };
 use super::send::send_missing_requests;
 use super::{RetireMode, RetireOutcome, RetireTarget, retire_request};
@@ -309,7 +309,7 @@ fn settle_finished(
             continue;
         }
         let outcome = ServerEntryOutcome::from_entry(srv_e);
-        match settle_action(ask.kind, &outcome, caught_up) {
+        match resolve_settle_action(&m.run, ask.kind, srv_e, &outcome, caught_up)? {
             SettleAction::Wait => {}
             SettleAction::CancelLocal => {
                 let res = retire_request(

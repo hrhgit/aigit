@@ -9,7 +9,7 @@ pub use requests::{
 };
 pub(crate) use requests::{
     cancel_legacy_request, ensure_live_for_landed, normalize_legacy_rollback_upto_stale,
-    read_machine_id_in_hook, reset_denials_in_tx,
+    read_machine_id_in_hook, reset_denials_in_tx, settle_legacy_rollback_without_upto,
 };
 pub use wire::{
     allow_legacy_empty_session_instance, attach_legacy_local_main_on_client_alarms,

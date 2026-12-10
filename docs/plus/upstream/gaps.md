@@ -46,7 +46,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 **定了：** 一条统一规则管住所有本地作废（取消、拒绝、清掉 `want_cancel`）：**本机作废一个请求号之前，一律经 `up/requests/mod.rs::retire_request` 先向服务器发 `op:"cancel" {if_request: <请求号>}`（不分送出过没有，未排过也会被服务器内核永久记进 `withdrawn_requests`；现行号未排过时 `compat` 对旧格式请求号同样发 `cancel {if_request}`）**：
 - 服务器答已撤回或已结束（未落地）：在一笔 SQLite 事务（`State::record_settled`）里删 `want_cancel` 并写 `denials`，随后同步路径经本机长连接发 `cancel` 或 `retry` 收尾；
 - 服务器连不上、出错或答 `cancel_pending`：什么都不作废，这一轮仍留在等待，下轮再来；
-- 服务器答已在落地或已落地（`TooLate`）：不在本机作废，按已落地路径跟主干（阶段 C 已追平主干且服务器已撤回 `live == false` 或退回主干已完成时，允许照结果收尾本机条目）。
+- 服务器答已在落地或已落地（`TooLate`）：不在本机作废，按已落地路径跟主干（阶段 C 已追平主干且服务器已撤回 `live == false`，或旧服退回提交缺 `Aigit-Rollback-Upto` 经 `compat` 兜底时，允许照结果收尾本机条目）。
 
 由此 **`denials` 的意思固定为“服务器已经了结，本机照这个收尾”**（所有消费方按此成立）：
 - `pre-land` 两个阶段都直接从内核输入读 `machine`（旧内核缺省时在 `compat` 回退读 `op:"main"`，读失败均答 `deny` 带 `infra: true`）。`stage: "land"` 全程只读、不写库、不连网：查 `denials` 为 `Rejected(reason)` 答拒绝，为 `Canceled` 答等待（理由写“服务器已取消，等本机收尾”，`status` 报 `canceling` / “正在取消”），有 `want_cancel` 答等待确认取消，否则答“还要等”带 `auto: true` 与 `ask_cancel: true`（仅删掉 `remote` 且仍设 `aigit.landHere false` 时不带 `auto`）。
@@ -65,7 +65,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 
 **定了：** 不再在 `state.db` 保存每条请求的状态行；服务器内核的 `queue`/`asked`/`withdrawn_requests` 就是事实依据，`state.db` 只留两张极小的交接表：`want_cancel(request_id)`（断网/并发取消交接）与 `denials(request_id, kind, reason)`（服务器已经了结后交接给本机收尾，语义与写入规则见第 4 条）。阶段 B 处理 `enqueue`/`revert` 返回的 `Queued` 回答与 `outcome.rs::ServerEntryOutcome::from_entry` 用同一判断（含 `withdrawn`/`replaced` 当轮收尾、不记 `enqueued`）；阶段 C 经 `outcome.rs::settle_action` 与 `retire_request` 统一收尾：
 
-- 服务器已落：内核 `enqueue`/`revert`/迟到 `cancel` 与 `op:"entry"` 统一返回含 `live` 的完整条目（旧内核缺 `live` 在 `compat` 补查一次 `op:"entry"`，不再默认 `live = true`）。先跟上主干；若本机条仍停在 `waiting`，直接按回答里的 `live` 收尾——`live == false`（已撤回或退回）或退回主干已完成时经 `retire_request` 写 `denials` 并 `op:"retry"`；`live == true` 但本机主干分叉跟不上，留在 `waiting` 并在 `aigit upstream status` 说明 `aigit upstream reset` 解法。
+- 服务器已落：内核 `enqueue`/`revert`/迟到 `cancel` 与 `op:"entry"` 统一返回含 `live` 的完整条目（旧内核缺 `live` 在 `compat` 补查一次 `op:"entry"`，不再默认 `live = true`）。先跟上主干：落地、撤回和带 `Aigit-Rollback-Upto` 的退回主干均由本机内核在核对主干时直接记成 `landed`；若本机条仍停在 `waiting`，三种请求统一按回答里的 `live` 收尾——`live == false`（已撤回或退回）经 `retire_request` 写 `denials` 并 `op:"retry"`（旧服退回提交缺 `Aigit-Rollback-Upto` 时的兼容兜底留在 `compat/requests.rs`）；`live == true` 但本机主干分叉跟不上，留在 `waiting` 并在 `aigit upstream status` 说明 `aigit upstream reset` 解法。
 - 服务器 `noop` / `canceled` / `withdrawn` / `replaced` / 内容拒绝：均经 `retire_request` 确认服务器已了结后单笔事务写 `denials` 并经本机长连接发 `cancel` 或 `retry` 收尾；服务器环境故障（`detail.infra`）、`busy`、`stale_session`、断流不写 `denials`，留待下轮重试。
 
 **为什么：** 删掉影子状态后，`state.db` 丢了也不需要专门的重建恢复状态机——下一轮同步直接对照两边内核即可恢复全部认知。
@@ -98,7 +98,7 @@ Lean 模型（`../../../formal/README.md` 的“设计要补的”第 1–9 条�
 **定了：** 报警并停下，不自动处理。
 
 - 和服务器主干冲突：`main_in` 回答 `conflict`（含冲突文件）、`landing_outside` 或 `unrelated`，服务器与客户端共用 `reaction::classify` 分叉错码清单，服务器端统一记 `apart:<机器>`，本机记唯一一格分叉警报 `main_conflict`（客户端分叉警报只有 `rewound`/`main_conflict` 两个名字、同一时间最多一条，接上已分叉仓库的 `install` 也记 `main_conflict`，不再写 `apart`，读写只经 `State` 三函数，仅在本机主干成为服务器主干祖先或 `reset` 时清除；服务器仍汇总到 `apart:<机器>` / `client_apart:<机器>`），说明里有文件和解法（解决后提交，下次同步会接过去）。本机主干照旧，不再跟服务器。人在本机检出 `main` 的目录里 `git merge refs/aigit/upstream/main`，解决后提交；这个合并提交带着服务器主干上的真落地说明行，靠客户端的 `aigit.landingsFrom = refs/aigit/upstream/main` 配置担保（见 `../../core/main-branch.md` 的“这个中心跟着别的中心”），同步前本机 `take_in` 即可收进本机主干；若因本轮刚拉回更新或混有手写假说明行仍停在分支上，下一次同步时 `up::main` 的 `take_resolved_merge` 先核对 `aigit.landingsFrom` 已指向 `refs/aigit/upstream/main`（未配好报 `config`），再调本机 `advance` 让本机主干前进，随后送上服务器由服务器做合并提交（第一父提交是服务器主干）并进主干；若本机 `advance` 拒绝（比如分支上还混着手写假说明行），与 `follow_main` 共用 `mainline::handle_local_advance_error` 按 `reaction::classify` 记对应警报（分叉记 `main_conflict`/`rewound`，其余记同名或 `sync` 警报，瞬时错下轮重试）。
-- 带着落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`）：落地只该由服务器的队列产生。本机 `main` 分支上手写的说明行会先被本机 `take_in`（内核 `advance`，`landings: false`）当场拒收，本机主干不动、`mirror` 记 `state: "apart"` / `reason: "landing_outside"`，`aigit-upstream` 不会把它送上服务器；若分支上既有服务器主干真落地又有手写假说明行，`aigit.landingsFrom` 也只担保服务器主干能到的提交，照样拒收假的那条并记 `main_conflict`。服务器的 `main_in` 同样经内核 `advance`（不带 `landings`）兜底拦截（如有人关掉 `aigit.landHere` 在本机自己落了地）。人要改掉提交说明（`git commit --amend`、`git rebase`）再提交；是本机中心自己落的地，先 `aigit upstream install`，再运行 `aigit upstream reset` 对齐服务器主干，重新请求落地。
+- 带着落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto`）：落地只该由服务器的队列产生。本机 `main` 分支上手写的说明行会先被本机 `take_in`（内核 `advance`，`landings: false`）当场拒收，本机主干不动、`mirror` 记 `state: "apart"` / `reason: "landing_outside"`，`aigit-upstream` 不会把它送上服务器；若分支上既有服务器主干真落地又有手写假说明行，`aigit.landingsFrom` 也只担保服务器主干能到的提交，照样拒收假的那条并记 `main_conflict`。服务器的 `main_in` 同样经内核 `advance`（不带 `landings`）兜底拦截（如有人关掉 `aigit.landHere` 在本机自己落了地）。人要改掉提交说明（`git commit --amend`、`git rebase`）再提交；是本机中心自己落的地，先 `aigit upstream install`，再运行 `aigit upstream reset` 对齐服务器主干，重新请求落地。
 
 **风险：** 内核已改为只把中心里确实存在的 `(change, version)` 认作落地，且客户端 `install` 已启用 `aigit.landHere false` 从根源杜绝本机中心自己落地。仅当用户手工改回 `aigit.landHere true` 或在本机 `main` 分支手写本机已有版本的落地说明行时，本机才会误认落地并被服务器 `main_in` 以 `landing_outside` 拒收，直到人按上面步骤处理。
 

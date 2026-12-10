@@ -301,11 +301,12 @@ fn read_local_main_if_initialized(git: &Git) -> Option<Value> {
     (info["ok"] == true).then_some(info)
 }
 
-const LANDING_TRAILER_KEYS: [&str; 4] = [
+const LANDING_TRAILER_KEYS: [&str; 5] = [
     "Aigit-Change",
     "Aigit-Version",
     "Aigit-Revert",
     "Aigit-Rollback",
+    "Aigit-Rollback-Upto",
 ];
 
 /// 检查 `base..tip` 之间是否有任何提交在末段带着内核认的落地说明行（与内核 `advance::outside_only` 一致）。

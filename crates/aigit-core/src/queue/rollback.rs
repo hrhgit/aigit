@@ -178,7 +178,8 @@ pub(crate) fn make(
         false => String::new(),
     };
     let who = super::candidate::initiator(store, back.who.clone());
-    let text = crate::message::rollback(message, &back.target, &subject, &landings, &who);
+    let text =
+        crate::message::rollback(message, &back.target, &back.upto, &subject, &landings, &who);
     let extra = json!({"reverts": null, "to": back.target, "landings": landings});
     Ok(Ok(Made {
         merged,

@@ -55,3 +55,10 @@
 
 - `upto_stale`：`op: "revert"` 带 `to` 与 `upto` 退回主干时，中心主干已经不是 `upto`（`data` 带 `upto`、`main`）。这个请求的 `upto` 固定，重发不会成功，调用方应同步后重新发起。原先这里也报 `main_moved`，外部程序分不清“该重来”还是“永远不会成”（要么按请求种类开特例，要么把并发冲突误判成内容被拒），因此单独拆出 `upto_stale`。
 - `main_moved`：只表示“主干在并发写入或落地时动了，再试一次”——`op: "advance"` 比较交换试满返回此错码；队列落地试满 `MAX_ATTEMPTS` 结束为 `rejected` / `main_moved` 时，在 `detail` 里带 `infra: true`，表示基础设施没赶上而非内容不行。
+
+## 落地提交说明行
+
+- `Aigit-Change`、`Aigit-Version`：落地提交对应的改动号与版本提交号，核对主干时按 `(change, version)` 把未结束的本机落地条目记成 `landed`。
+- `Aigit-Revert`：撤回提交或退回主干提交撤回的落地提交号，核对主干时按 `landing` 把未结束的本机撤回条目记成 `landed`。
+- `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回主干提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把未结束的本机退回条目都记成 `landed`（只带 `Aigit-Rollback` 的旧提交由 `store/compat.rs` 过渡按候选提交号认）。
+- `op: "advance"`（`landings: false` 且未由 `aigit.landingsFrom` 担保）拒绝携带以上五种说明行的外来提交（`landing_outside`）。

@@ -245,6 +245,12 @@ fn rollback_to_from_client_forwards_who_and_guards_stale_upto() {
     w.sync(&b);
     w.server_queue_run();
     w.sync(&b);
+    assert_eq!(
+        w.local_entries(&b).last().unwrap()["state"],
+        "landed",
+        "服务器落了退回主干、本机跟上主干后条目应直接记成 landed：{:?}",
+        w.local_entries(&b)
+    );
     w.local_queue_run(&b);
 
     let srv_main = w.main_of(&w.server);
@@ -258,12 +264,17 @@ fn rollback_to_from_client_forwards_who_and_guards_stale_upto() {
         matches!(last_state.as_str(), "landed" | "noop"),
         "退回请求应在本地干净收尾：{last_state}"
     );
+    assert_eq!(last_state, "landed", "退回请求应为 landed：{last_state}");
     let body = w.git(&w.server, &["log", "-1", "--format=%B", &srv_main]);
     let beta_id = w.aigit(&b.repo, &["upstream", "status", "--json"]).json["machine"]
         .as_str()
         .unwrap()
         .to_string();
     assert!(body.contains(&format!("Aigit-Rollback: {start}")), "{body}");
+    assert!(
+        body.contains(&format!("Aigit-Rollback-Upto: {l2}")),
+        "{body}"
+    );
     assert!(body.contains(&format!("Aigit-Revert: {l1}")), "{body}");
     assert!(body.contains(&format!("Aigit-Revert: {l2}")), "{body}");
     assert!(
@@ -454,5 +465,103 @@ exit 0
         m.state.alarms().unwrap().is_empty(),
         "瞬时基础设施退回不应记同步警报：{:?}",
         m.state.alarms().unwrap()
+    );
+}
+
+#[test]
+fn rollback_landed_on_server_marks_local_entry_landed_even_after_later_landing() {
+    let w = World::new("rollback-landed-then-more");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let start = w.main_of(&w.server);
+    let l1 = land_to_server(&w, &a, "f0.txt", 1, "first");
+    w.sync(&b);
+    assert_eq!(w.main_of(&b.repo), l1);
+
+    w.ok(&b.repo, &["revert", "--to", &start, "--no-wait"]);
+    w.local_queue_run(&b);
+    w.sync(&b);
+    w.server_queue_run();
+    let rb = w.main_of(&w.server);
+    assert_ne!(rb, l1);
+
+    // 退回之后主干又落了同一行的新改动：本机同步仍应直接把退回条目记成 landed（不拒、不冲突）。
+    let l2 = land_to_server(&w, &a, "f0.txt", 1, "after-rollback");
+    assert_ne!(l2, rb);
+    w.sync(&b);
+    assert_eq!(w.main_of(&b.repo), l2);
+    let entries = w.local_entries(&b);
+    let last = entries.last().unwrap();
+    assert_eq!(last["kind"], "rollback", "{entries:?}");
+    assert_eq!(
+        last["state"], "landed",
+        "服务器落了 rollback 且之后又有新落地，本机跟上后条目仍应为 landed：{entries:?}"
+    );
+    let m = w.open_machine(&b);
+    assert!(
+        m.state.alarms().unwrap().is_empty(),
+        "{:?}",
+        m.state.alarms()
+    );
+}
+
+#[test]
+fn legacy_server_rollback_without_upto_settles_via_compat() {
+    let w = World::new("rollback-legacy-server-compat");
+    let a = w.machine("alpha");
+    let b = w.machine("beta");
+    let start = w.main_of(&w.server);
+    let l1 = land_to_server(&w, &a, "f0.txt", 1, "first");
+    w.sync(&b);
+    assert_eq!(w.main_of(&b.repo), l1);
+
+    w.ok(&b.repo, &["revert", "--to", &start, "--no-wait"]);
+    w.local_queue_run(&b);
+    w.sync(&b);
+    let srv_entries = w.ok(&w.server, &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let srv_rb = srv_entries
+        .iter()
+        .find(|e| e["kind"] == "rollback")
+        .expect("server rollback entry");
+    let srv_rb_id = srv_rb["entry"].as_i64().unwrap();
+
+    // 模拟旧内核服务器：退回提交只有 Aigit-Rollback、缺少 Aigit-Rollback-Upto。
+    let start_tree = w.git(&w.server, &["rev-parse", &format!("{start}^{{tree}}")]);
+    let legacy_msg = format!("legacy rollback\n\nAigit-Rollback: {start}\nAigit-Revert: {l1}\n");
+    let legacy_commit = w.git(
+        &w.server,
+        &["commit-tree", &start_tree, "-p", &l1, "-m", &legacy_msg],
+    );
+    rusqlite::Connection::open(w.server.join("aigit/state.db"))
+        .unwrap()
+        .execute(
+            "UPDATE queue SET candidate=?1, state='landing' WHERE id=?2",
+            rusqlite::params![legacy_commit, srv_rb_id],
+        )
+        .unwrap();
+    w.git(&w.server, &["update-ref", common::MAIN, &legacy_commit]);
+    w.ok(&w.server, &["ls"]);
+
+    // 之后主干另落一个文件，避免本机重跑时走 noop；本机条目必须由 compat 干净拒掉，不卡在 waiting。
+    let l2 = land_to_server(&w, &a, "f1.txt", 1, "later");
+    w.sync(&b);
+    w.local_queue_run(&b);
+    assert_eq!(w.main_of(&b.repo), l2);
+    let entries = w.local_entries(&b);
+    let last = entries.last().unwrap();
+    assert_eq!(last["kind"], "rollback", "{entries:?}");
+    assert_eq!(
+        last["state"], "rejected",
+        "旧服缺 Aigit-Rollback-Upto 时应经 compat 收尾，不卡在 waiting：{entries:?}"
+    );
+    assert!(
+        last["detail"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("服务器已经完成了这次退回主干"),
+        "{last}"
     );
 }

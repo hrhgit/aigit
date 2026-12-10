@@ -110,6 +110,26 @@ fn advance_moves_main_by_the_rules_main_follows() {
     assert_eq!(r.json["error"], "landing_outside", "{}", r.out);
     assert_eq!(r.json["data"]["commits"], json!([hand]), "{}", r.out);
     assert_eq!(lab.main(), main);
+
+    let rb_upto = commit(
+        &lab,
+        &main,
+        4,
+        "hand-upto",
+        "hand\n\nAigit-Rollback-Upto: 0123",
+    );
+    let r = advance(&lab, json!({"commit": rb_upto}));
+    assert_eq!(r.json["error"], "landing_outside", "{}", r.out);
+    assert_eq!(r.json["data"]["commits"], json!([rb_upto]), "{}", r.out);
+    assert!(
+        r.json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Aigit-Rollback-Upto"),
+        "{}",
+        r.out
+    );
+    assert_eq!(lab.main(), main);
 }
 
 // 178. `advance` 带 `base`（调用方看到的主干）：中心的主干已经不在它后面（中间被 git 退回过）就报

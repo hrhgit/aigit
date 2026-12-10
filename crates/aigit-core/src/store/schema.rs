@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS reverted(
 CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL, who TEXT);
 CREATE INDEX IF NOT EXISTS reverts_landing ON reverts(landing);
 CREATE TABLE IF NOT EXISTS rollbacks(entry INTEGER PRIMARY KEY, target TEXT NOT NULL, upto TEXT NOT NULL, who TEXT);
+CREATE INDEX IF NOT EXISTS rollbacks_target_upto ON rollbacks(target, upto);
 CREATE TABLE IF NOT EXISTS dropped(
   landing TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
   paths TEXT NOT NULL, main TEXT NOT NULL, created INTEGER NOT NULL);

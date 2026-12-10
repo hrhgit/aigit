@@ -30,8 +30,9 @@ pub(crate) enum RetireMode {
     Reject {
         reason: String,
         /// 阶段 C 已在 `follow_main` 后确认本机主干追平服务器（`caught_up == true`）：
-        /// 服务器回答 `state == "landed"` 且按 `settle_action` 仍需拒收（已撤回 `live == false`
-        /// 或退回主干已完成）时，视同已了结并写 `denials` 收尾本机条目。
+        /// 服务器回答 `state == "landed"` 且按 `resolve_settle_action` 仍需拒收（已撤回
+        /// `live == false`，或旧服退回提交缺 `Aigit-Rollback-Upto` 经 `compat` 兜底）时，
+        /// 视同已了结并写 `denials` 收尾本机条目。
         allow_settled_landed: bool,
     },
 }
@@ -115,7 +116,7 @@ pub(crate) fn retire_request(
                 let settled = crate::compat::ensure_live_for_landed(link, &entry, Some(rid))?;
                 let out = ServerEntryOutcome::from_entry(&settled);
                 if let SettleAction::DenyAndRetry(why) =
-                    outcome::settle_action(ask.kind, &out, true)
+                    outcome::resolve_settle_action(&m.run, ask.kind, &settled, &out, true)?
                 {
                     return commit_local_retire(
                         m,
