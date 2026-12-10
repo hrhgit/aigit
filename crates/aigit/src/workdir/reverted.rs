@@ -367,8 +367,26 @@ pub(crate) fn merge_with_reverts(
     Ok(m)
 }
 
+fn read_tree_blob(
+    center: &Center,
+    editor: &mut TreeEditor<'_>,
+    tree: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>> {
+    match editor.lookup(tree, path.as_bytes())? {
+        Some(ExistingEntry::File { oid, .. }) => {
+            let out = center
+                .git
+                .exec_bytes(&["cat-file", "blob", &oid], &[], None)?;
+            Ok((out.code == 0).then_some(out.stdout))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Read-only conflict preview for `aigit status` when `base != main` and `wd`
-/// has uncrossed `own_reverts` whose base adjustment conflicts (Req 4, F15).
+/// has uncrossed `own_reverts` whose base adjustment or post-adjustment 3-way
+/// merge conflicts with `main` (Req 4, F15).
 pub(super) fn base_adjust_conflict_paths(
     center: &Center,
     wd: &WorkDir,
@@ -381,26 +399,31 @@ pub(super) fn base_adjust_conflict_paths(
     }
     let start = start_base_tree(center, wd.state.change.as_deref(), base)?;
     let main_tree = center.git.tree_of(main)?;
-    let (_, paths) = adjust_base_for_reverts(center, &start, &start, &main_tree, &reverts)?;
-    if paths.is_empty() {
+    let (adjusted, peel_paths) =
+        adjust_base_for_reverts(center, &start, &start, &main_tree, &reverts)?;
+    let peel_set: BTreeSet<String> = peel_paths.into_iter().collect();
+    let mut all = peel_set.clone();
+    if let Ok(m) = center.merge_trees(&adjusted, &start, &main_tree) {
+        all.extend(m.conflicts);
+    }
+    if all.is_empty() {
         return Ok(Vec::new());
     }
     let mut editor = TreeEditor::new(&center.git);
     let mut active = Vec::new();
-    for path in paths {
-        let main_bytes = match editor.lookup(&main_tree, path.as_bytes())? {
-            Some(ExistingEntry::File { oid, .. }) => {
-                let out = center
-                    .git
-                    .exec_bytes(&["cat-file", "blob", &oid], &[], None)?;
-                (out.code == 0).then_some(out.stdout)
-            }
-            _ => None,
-        };
+    for path in all {
+        let main_bytes = read_tree_blob(center, &mut editor, &main_tree, &path)?;
         let disk_bytes = std::fs::read(wd.root.join(&path)).ok();
-        if disk_bytes != main_bytes {
-            active.push(path);
+        if disk_bytes == main_bytes {
+            continue;
         }
+        if !peel_set.contains(&path) {
+            let adj_bytes = read_tree_blob(center, &mut editor, &adjusted, &path)?;
+            if disk_bytes == adj_bytes {
+                continue;
+            }
+        }
+        active.push(path);
     }
     Ok(active)
 }

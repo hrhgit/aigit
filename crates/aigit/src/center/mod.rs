@@ -181,10 +181,12 @@ impl CenterSession {
             None
         };
         // Before plugins are kicked: an overdue alarm raised here is theirs too.
-        if need_runner {
-            workdir::kick_runner(center, main.as_ref());
-        }
-        if need_events {
+        // When main just advanced with an empty queue and idle workdirs need
+        // `spread`, let the spread runner's own `finish()` kick `on-event`
+        // plugins right after `spread` completes so plugins see post-spread
+        // workdir states without polling loops.
+        let defer_events = need_runner && workdir::kick_runner(center, main.as_ref());
+        if need_events && !defer_events {
             plugin::kick(center, &self.on_event_names, main.as_ref(), exact_events);
         }
         center.clear_warnings();

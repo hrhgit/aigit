@@ -45,21 +45,23 @@ pub fn try_runner_lock(data_dir: &Path) -> Result<Option<LockGuard>> {
 /// worktrees/freed busy locks, and `main` branch alignment) AFTER dropping
 /// `runner.lock` (the exact same lock-drop + real-state recheck used by
 /// `aigit plugin run`).
-fn spawn_runner(common: &Path, data_dir: &Path) {
+/// Returns `true` if a runner is now active (either already holding `runner.lock`
+/// or freshly spawned), `false` otherwise.
+fn spawn_runner(common: &Path, data_dir: &Path) -> bool {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
-        return;
+        return false;
     }
     let ready = || try_take(&lock_at(&data_dir.join(RUNNER_LOCK))?);
     match ready() {
         Ok(true) => {}
-        Ok(false) => return,
+        Ok(false) => return true,
         Err(error) => {
             eprintln!("aigit: 没能检查队列处理程序的锁：{error}");
-            return;
+            return false;
         }
     }
     let Ok(exe) = std::env::current_exe() else {
-        return;
+        return false;
     };
     let common_text = common.to_string_lossy().into_owned();
     let log = data_dir.join("queue.log");
@@ -67,7 +69,9 @@ fn spawn_runner(common: &Path, data_dir: &Path) {
         platform::spawn_detached(&exe, &["-C", &common_text, "queue", "run"], common, &log)
     {
         eprintln!("aigit: 没能启动队列处理程序：{e}");
+        return false;
     }
+    true
 }
 
 /// Next check to invoke for an active queue entry (`pre-land` check `by`).
@@ -161,16 +165,21 @@ fn has_queue_work_when_wanted(
 /// `op: "main"` with `on_disk: true` if absent); if `wanted > 0` and checks need
 /// asking or re-asking, idle work directories need `spread`, or `aigit.main`
 /// needs aligning, start `aigit queue run` in the background.
-pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) {
+///
+/// Returns `true` when the queue is completely empty (`wanted == 0`) and an
+/// active/freshly-started runner is only catching up idle work directories
+/// (`spread`), so `CenterSession::finish` can defer `plugin::kick` to that
+/// runner's exit instead of racing `on-event` plugins against `spread`.
+pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) -> bool {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
-        return;
+        return false;
     }
     let owned;
     let info = match known_main {
         Some(info) => info,
         None => {
             let Ok(fetched) = center.main_info(true) else {
-                return;
+                return false;
             };
             owned = fetched;
             &owned
@@ -187,9 +196,10 @@ pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) {
         && !need_spread
         && mirror::needs_align(center, Some(&info.main)).unwrap_or(false);
     if !queue_work && !need_spread && !need_align {
-        return;
+        return false;
     }
-    spawn_runner(&center.git.common, &center.dir);
+    let active = spawn_runner(&center.git.common, &center.dir);
+    active && info.wanted == 0 && need_spread
 }
 
 fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
