@@ -498,6 +498,10 @@ mod unix_install_tests {
             dry_out.contains(&format!("{}/{ver}/aigit-{ver}-", dry_rel.display())),
             "dry_out={dry_out}"
         );
+        assert!(
+            !dry_out.contains("aigit-upstream"),
+            "已停用的 aigit-upstream 不得出现在打包计划里：dry_out={dry_out}"
+        );
     }
 
     #[test]
@@ -569,6 +573,10 @@ mod unix_install_tests {
                 "archive missing `{needle}`; entries:\n{entries}"
             );
         }
+        assert!(
+            !entries.contains("aigit-upstream"),
+            "已停用的 aigit-upstream 不得被打进发行包；entries:\n{entries}"
+        );
 
         // 用 install.sh 装到临时 HOME 并核对 --version --json
         let home = lab.root.join("fresh-home");

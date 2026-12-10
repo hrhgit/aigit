@@ -11,8 +11,11 @@ members = [
     "aigit-plus/aigit-readfs",
     "aigit-plus/aigit-setup",
     "aigit-plus/aigit-test",
-    "aigit-plus/aigit-upstream",
     "aigit-plus/aigit-web",
+]
+# 多机搁置，重做之前停用，见 docs/plan.md
+exclude = [
+    "aigit-plus/aigit-upstream",
 ]
 resolver = "3"
 
