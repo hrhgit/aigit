@@ -34,6 +34,8 @@ pub fn classify(code: &str) -> Reaction {
             Reaction::Divergence(DivergenceKind::MainConflict)
         }
         "duplicate_machine" | "protocol" => Reaction::SameNameAlarm,
+        // 退回主干所带 `upto` 已不是服务器主干：永久拒收，不重试，要人同步后重提。
+        "upto_stale" => Reaction::SyncAlarm,
         _ => Reaction::SyncAlarm,
     }
 }
@@ -104,7 +106,13 @@ mod tests {
         assert_eq!(classify("duplicate_machine"), Reaction::SameNameAlarm);
         assert_eq!(classify("protocol"), Reaction::SameNameAlarm);
 
-        for code in ["lands_here_disabled", "role_conflict", "server", "unknown"] {
+        for code in [
+            "upto_stale",
+            "lands_here_disabled",
+            "role_conflict",
+            "server",
+            "unknown",
+        ] {
             assert_eq!(classify(code), Reaction::SyncAlarm, "{code}");
         }
     }

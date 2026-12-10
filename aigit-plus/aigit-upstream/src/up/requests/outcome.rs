@@ -92,18 +92,16 @@ pub(crate) fn classify_enqueue_reply(said: &Value, kind: ReqKind) -> Result<Enqu
             Ok(EnqueueReply::AlreadyReverted)
         }
         Err((code, _)) if code == "withdrawn" => Ok(EnqueueReply::Withdrawn),
-        // `op:"revert"` 带 `upto` 的退回主干在主干越过 `upto` 时由内核以 `main_moved` 永久拒收，
-        // 不能按瞬时错无限重试（见 `crates/aigit-core/src/queue/rollback.rs`）。
-        Err((code, msg)) if code == "main_moved" && kind == ReqKind::Rollback => Ok(
-            EnqueueReply::ContentDenied(enqueue_denial_text(kind, &code, &msg)),
-        ),
-        Err((code, msg)) => match crate::reaction::classify(&code) {
-            crate::reaction::Reaction::Offline => report_error(said),
-            crate::reaction::Reaction::Transient => Ok(EnqueueReply::Transient),
-            _ => Ok(EnqueueReply::ContentDenied(enqueue_denial_text(
-                kind, &code, &msg,
-            ))),
-        },
+        Err((code, msg)) => {
+            let code = crate::compat::normalize_legacy_rollback_upto_stale(kind, &code, said);
+            match crate::reaction::classify(code) {
+                crate::reaction::Reaction::Offline => report_error(said),
+                crate::reaction::Reaction::Transient => Ok(EnqueueReply::Transient),
+                _ => Ok(EnqueueReply::ContentDenied(enqueue_denial_text(
+                    kind, code, &msg,
+                ))),
+            }
+        }
     }
 }
 
@@ -332,7 +330,7 @@ fn enqueue_denial_text(kind: ReqKind, code: &str, msg: &str) -> String {
         ReqKind::Revert => "撤回",
         ReqKind::Rollback => "退回",
     };
-    if code == "main_moved" {
+    if code == "upto_stale" {
         format!(
             "服务器主干已前进（{code}），不转发{label}：{msg}；请先同步再重新运行 aigit revert --to"
         )

@@ -195,6 +195,28 @@ pub(crate) fn cancel_legacy_request(
     Ok(Some(res))
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容 `revert --to --upto` 仍回 `main_moved`
+/// 的旧内核服务器时删除）。
+///
+/// 旧内核在 `rollback::prepare_enqueue` 发现主干已不是 `upto` 时返回 `error: "main_moved"`
+/// 并附带 `data: {"upto": ..., "main": ...}`；现行内核已改回 `upto_stale`，`main_moved`
+/// 只表示瞬时并发冲突（不带 `data.upto`）。仅在 `Rollback` 收到 `main_moved` 且带
+/// `data.upto` 时归一化为 `upto_stale`。
+pub(crate) fn normalize_legacy_rollback_upto_stale<'a>(
+    kind: crate::up::ReqKind,
+    code: &'a str,
+    said: &Value,
+) -> &'a str {
+    if kind == crate::up::ReqKind::Rollback
+        && code == "main_moved"
+        && said["data"]["upto"].is_string()
+    {
+        "upto_stale"
+    } else {
+        code
+    }
+}
+
 /// 过渡兼容（删除条件：2027-03-01 之后确认旧 `state.db` 中不再留有旧格式
 /// `cancel_late:<改动前8位>@<版本前8位>` 警报时删除）。
 pub fn parse_legacy_cancel_late_alarm(rest: &str) -> Option<(&str, &str)> {
