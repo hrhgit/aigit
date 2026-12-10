@@ -106,14 +106,15 @@ pub(crate) enum LandMatch<'a> {
 /// Inside the reconcile write transaction: settle active (`outcome IS NULL`)
 /// queue entries whose candidate is `commit`, plus any other active entries
 /// matching `peer`. Already-ended entries (`canceled`, `rejected`, etc.) are
-/// never overwritten to `landed`. Returns the settled entry id for the event
-/// (preferring candidate match over peer match).
+/// never overwritten to `landed`. Returns `(preferred_entry_id_for_event,
+/// all_settled_entry_ids)` so the caller can drop `refs/aigit/cand/<id>` after
+/// the transaction commits.
 pub(crate) fn settle_landed(
     db: &Connection,
     commit: &str,
     prev_main: Option<&str>,
     peer: LandMatch<'_>,
-) -> Result<Option<i64>> {
+) -> Result<(Option<i64>, Vec<i64>)> {
     let made = column::<i64>(
         db,
         "SELECT id FROM queue WHERE candidate=?1 AND outcome IS NULL ORDER BY id",
@@ -152,7 +153,10 @@ pub(crate) fn settle_landed(
             settled_peer.push(id);
         }
     }
-    Ok(settled_made.last().or_else(|| settled_peer.last()).copied())
+    let preferred = settled_made.last().or_else(|| settled_peer.last()).copied();
+    let mut all = settled_made;
+    all.extend(settled_peer);
+    Ok((preferred, all))
 }
 
 fn settle_one_landed_in(

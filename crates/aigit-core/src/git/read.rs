@@ -458,27 +458,15 @@ impl Git {
             "--format=%H %P%n%an%n%ae%n%B",
             &range,
         ])?;
-        let mut commits = vec![];
-        for rec in out.split('\0') {
-            let rec = rec.trim_start_matches(['\n', '\r']);
-            let (ids, rest) = rec.split_once('\n').unwrap_or((rec, ""));
-            let mut ids = ids.split(' ');
-            let Some(id) = ids.next().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            let (name, rest) = rest.split_once('\n').unwrap_or((rest, ""));
-            let (email, message) = rest.split_once('\n').unwrap_or((rest, ""));
-            commits.push(Logged {
-                id: id.to_string(),
-                parent: ids.next().filter(|p| !p.is_empty()).map(str::to_string),
-                author: super::Ident {
-                    name: name.to_string(),
-                    email: email.to_string(),
-                },
-                message: message.to_string(),
-            });
-        }
-        Ok(commits)
+        Ok(super::history::parse_step_log(&out)
+            .into_iter()
+            .map(|c| Logged {
+                id: c.id,
+                parent: c.parents.into_iter().next(),
+                author: c.author,
+                message: c.message,
+            })
+            .collect())
     }
 
     /// Walk `to`'s first-parent chain once. If `from` lies on it, returns
@@ -578,12 +566,13 @@ fn parse_raw_diff(stdout: &str) -> Vec<DiffEntry> {
 }
 
 /// Parse a git `author` / `committer` header value (`Name <email> timestamp tz`)
-/// into `(name, email, date_tail)`.
+/// into `(name, email, date_tail)` matching git's `split_ident_line` (`%an`/`%ae`):
+/// first `<`, first `>` after `<`, name trimmed of trailing ASCII whitespace
+/// (preserving leading whitespace), email between `<` and `>`.
 pub fn parse_actor(value: &str) -> Option<(&str, &str, &str)> {
-    let lt = value.find(" <")?;
-    let gt = value.rfind('>')?;
-    if gt < lt + 2 {
-        return None;
-    }
-    Some((&value[..lt], &value[lt + 2..gt], value[gt + 1..].trim()))
+    let lt = value.find('<')?;
+    let rel_gt = value[lt + 1..].find('>')?;
+    let gt = lt + 1 + rel_gt;
+    let name = value[..lt].trim_end_matches(|c: char| c.is_ascii_whitespace());
+    Some((name, &value[lt + 1..gt], value[gt + 1..].trim()))
 }

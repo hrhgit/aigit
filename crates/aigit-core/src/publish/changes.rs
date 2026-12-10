@@ -6,7 +6,7 @@ use crate::events;
 use crate::names::opt_who;
 use crate::queue;
 use crate::request::events_ask;
-use crate::store::{Store, meta_get, origin_json, rows};
+use crate::store::{Store, landings, meta_get, origin_json};
 use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -24,16 +24,15 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
                     (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
                     (SELECT COUNT(*) FROM conflicts WHERE a=c.id)
                       + (SELECT COUNT(*) FROM conflicts WHERE b=c.id),
-                    (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id AND ",
-            crate::store::live_landing!(),
-            "),
+                    ",
+            crate::store::landings::change_landing_count_sql!(),
+            ",
                     lq.id, lq.outcome, lq.candidate, lq.version,
                     v.commit_sha, v.change_id, v.seq, v.tree, v.base, v.name, v.email,
                     v.title, v.labels, v.created, v.machine, v.machine_id, v.agent, v.head,
-                    EXISTS(SELECT 1 FROM landings l
-                           WHERE l.change_id=c.id AND l.version=v.commit_sha AND ",
-            crate::store::live_landing!(),
-            "),
+                    ",
+            crate::store::landings::latest_version_landed_sql!(),
+            ",
                     (SELECT base FROM versions WHERE change_id=c.id ORDER BY seq LIMIT 1),
                     ll.version, llv.head, ll.main_commit{dir_cols}
              FROM changes c
@@ -43,12 +42,9 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
              )
              LEFT JOIN versions v ON v.change_id=c.id
                AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
-             LEFT JOIN landings ll ON ll.rowid=(
-               SELECT l.rowid FROM landings l
-               WHERE l.change_id=c.id AND ",
-            crate::store::live_landing!(),
-            " ORDER BY l.rowid DESC LIMIT 1
-             )
+             ",
+            crate::store::landings::last_landing_join_sql!(),
+            "
              LEFT JOIN versions llv ON llv.commit_sha=ll.version
              {filter}"
         ),
@@ -132,26 +128,9 @@ fn versions_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
 }
 
 fn landings_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
-    let sql = "SELECT l.version, l.main_commit, r.main_commit,
-                      l.name, l.email, l.machine, l.machine_id, l.agent, v.head
-               FROM landings l
-               LEFT JOIN reverted r ON r.landing=l.main_commit
-               LEFT JOIN versions v ON v.commit_sha=l.version
-               WHERE l.change_id=?1 ORDER BY l.rowid";
-    type LandedRow = (
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
     let mut out = vec![];
     for (version, main_commit, reverted, name, email, mach, mid, agent, head) in
-        rows::<LandedRow>(db, sql, [change])?
+        landings::change_landings_list(db, change)?
     {
         let who = opt_who((name, email, mach, mid, agent)).map(|w| w.to_json());
         out.push(json!({

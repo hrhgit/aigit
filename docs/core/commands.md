@@ -65,7 +65,7 @@
 
 **一个进程问很多句：`aigit request --stream`。** 从标准输入一行读一个请求，一行写一个回答，按次序，答完一句才读下一句；空行跳过；读到头就退出（退出码 0），所以内核仍然不常驻。与单次 `aigit request` 一样原样转发，发请求之前不做对齐 `main` 分支、关闭已消失目录或登记事件游标等顺手动作：JSON 解析或协议预检未通过的行只写错码回答（带 `protocol`），不打开中心，也不执行收尾和缓存清理，接着读下一行；合法请求打开或复用中心（`state.db`、`cli/state.db` 或 git 配置与钩子变更时重开）并转发，若内核回答带 `warnings`，原样留在 JSON 里并打印到标准错误，接着先把该行回答写出并刷出（`flush`），再按实际状态执行收尾（拉起排队的后台程序和投递事件的后台程序，不等流结束），最后调 `center.done()` 通知内核清除每请求缓存（`store.done`）。要连着问很多句的插件用它，整批只起一个 aigit。
 
-**把别处的提交并进主干：`advance` 与写结论：`verdict`。** `{"op":"advance","commit":…}` 带可选的 `expect.main`、`merge`、`message`、`who`，按主干只往前加的规则把用 git 做的提交并进主干并看一遍队列（对不上 `expect.main` 报 `changed`，带落地说明行报 `landing_outside`，详见 `main-branch.md`）。`{"op":"verdict","by":…,"commit":…,"decision":…}` 写下（`pass`/`fail`/`pending`）或撤掉（`null`）结论，回答 `used` 并看一遍队列。经 `aigit request` 发 `{"op":"main"}` 时，命令行包装层另在回答里补上 `mirror`（`main` 分支对齐状态、`at`、`reason` 等）。
+**把别处的提交并进主干：`advance` 与写结论：`verdict`。** `{"op":"advance","commit":…}` 带可选的 `expect.main`、`merge`、`shared`、`message`、`who`，按主干只往前加的规则推进主干并看一遍队列（对不上 `expect.main` 报 `changed`；未带 `shared: true` 时带落地说明行报 `landing_outside`，见 `main-branch.md`；带 `shared: true` 时与 `merge` 互斥，动主干前校验 `main..commit` 对象齐全，只要 `commit` 是当前主干的后代就直接前进且认其中的落地，返回前因同锁跑 `pass`，回答里的 `main` 可能已越过 `commit`）。`{"op":"verdict","by":…,"commit":…,"decision":…}` 写下（`pass`/`fail`/`pending`）或撤掉（`null`）结论，回答 `used` 并看一遍队列。经 `aigit request` 发 `{"op":"main"}` 时，命令行包装层另在回答里补上 `mirror`（`main` 分支对齐状态、`at`、`reason` 等）。
 
 **被拒条目的 `detail.infra`。** 条目与 `rejected` 事件里的 `detail.infra: true` 表示“这个版本没有被判定为不行，是环境没办成”：包括检查程序环境/协议故障（找不到程序、配置不合法、启动失败、超时、输出超限、回答不合法或插件显式报 `infra: true`）、内核内部出错（`reason: "error"`），以及处理时需要的对象或记录缺了（`reason: "missing"`）。内容上的拒绝（检查程序正常判定不放行、冲突 `conflict` 等）不标 `infra`。
 

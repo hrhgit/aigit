@@ -366,13 +366,7 @@ pub(crate) fn is_verdict_target(store: &Store, commit_sha: &str, main: &str) -> 
     {
         return Ok(true);
     }
-    if one::<i64>(
-        &store.db,
-        "SELECT 1 FROM landings WHERE main_commit=?1",
-        [commit_sha],
-    )?
-    .is_some()
-    {
+    if crate::store::landings::commit_exists(&store.db, commit_sha)? {
         return Ok(true);
     }
     if one::<i64>(

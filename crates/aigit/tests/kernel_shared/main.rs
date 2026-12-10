@@ -12,6 +12,7 @@ mod common;
 
 mod basics;
 mod reverts_and_recovery;
+mod review_bugs;
 
 use common::{Lab, MAIN, Run};
 use rusqlite::Connection;
@@ -159,7 +160,7 @@ pub struct LandingSnapshot {
 pub fn capture_landing_snapshot(lab: &Lab) -> LandingSnapshot {
     let db = Connection::open(lab.data().join("state.db")).unwrap();
     let landings = db
-        .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY rowid")
+        .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY change_id, rowid")
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
@@ -174,8 +175,8 @@ pub fn capture_landing_snapshot(lab: &Lab) -> LandingSnapshot {
         .collect();
     let trunk_landings = db
         .prepare(
-            "SELECT main_commit, change_id, version, reverted_by, pending, pending_reverted_by
-             FROM trunk_landings ORDER BY main_commit",
+            "SELECT main_commit, change_id, version, reverted_by, spell_live, spell_reverted_by
+             FROM trunk_landings ORDER BY step_no, batch_ord, main_commit",
         )
         .unwrap()
         .query_map([], |r| {

@@ -9,7 +9,7 @@ use crate::merges;
 use crate::message;
 use crate::names::{self, Who};
 use crate::publish::VersionSnap;
-use crate::store::{Store, column, now, one, parsed, row};
+use crate::store::{Store, now, one, parsed, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -279,7 +279,7 @@ fn make_revert(
     };
     let db = &store.db;
     let detail = json!({"main": main, "reverts": landing});
-    match crate::store::lookup_commit_landing(db, landing)? {
+    match crate::store::landings::commit_landing(db, landing)? {
         None => {
             let mut missing = detail;
             missing["message"] = json!("主干上已经没有它说的那个提交了");
@@ -333,15 +333,11 @@ fn own_commits_for_landing(store: &Store, v: &Version, main: &str) -> Result<Vec
     let Some(mut cur) = store.git.rev(head)? else {
         return Ok(vec![]);
     };
-    let prev_sql = concat!(
-        "SELECT DISTINCT lv.head FROM landings l
-         JOIN versions lv ON lv.commit_sha=l.version
-         WHERE l.change_id=?1 AND lv.seq<?2 AND lv.head IS NOT NULL AND lv.head<>''
-           AND ",
-        crate::store::live_landing!()
-    );
-    let raw_prev: Vec<String> =
-        column(&store.db, prev_sql, params![&v.latest.change, v.latest.seq])?;
+    let raw_prev = crate::store::landings::live_landed_heads_before(
+        &store.db,
+        &v.latest.change,
+        v.latest.seq,
+    )?;
     let mut prev_heads = Vec::new();
     for h in raw_prev {
         if let Some(sha) = store.git.rev(&h)? {

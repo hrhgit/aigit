@@ -97,4 +97,4 @@ JSON 里加一个对象 `who`（只加不改，原来的 `name` 照旧）：
 
 ## 要测的情况
 
-验收 148–151（`acceptance.md`）。
+验收 148–151（`acceptance/requests-and-plugins.md`）。

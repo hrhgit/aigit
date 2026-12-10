@@ -144,17 +144,18 @@ fn scenario2_side_branch_merge_keeps_second_parent_landings_and_rollback_finds_t
             .count();
     assert_eq!(after_adv_count, before_adv_count);
 
-    // Scenario 8: clearing tables + `last_main` rebuilds row-for-row identical state.
     assert_rebuild_matches(&p.a, "scenario2-after-merge");
+    verify_s2_rollback_and_rewrite(&p, &ch_a1, &ch_a2, &ch_b);
+}
 
-    // Rollback to `p.base` across merge `m` must also include side-branch landings `la1`, `la2`.
-    let rb = p.a.request(json!({
-        "op": "enqueue",
-        "to": p.base,
-        "expect": {"main": m},
-    }));
-    assert_eq!(rb.code, 0, "{}", rb.out);
-    assert_eq!(rb.json["state"], "landed", "{}", rb.out);
+fn verify_s2_rollback_and_rewrite(p: &Pair, ch_a1: &str, ch_a2: &str, ch_b: &str) {
+    // Rollback to `p.base` via CLI `aigit revert --to` across merge `m` must revert
+    // side-branch landings `la1`, `la2` and restore `f.txt` to `p.base`.
+    let rb = p.a.ok(&p.a.repo(), &["revert", "--to", &p.base]);
+    assert_eq!(rb["entry"]["state"], "landed", "{rb}");
+    assert_eq!(p.a.main_line("f.txt", 2), "2");
+    assert_eq!(p.a.main_line("f.txt", 4), "4");
+    assert_eq!(p.a.main_line("f.txt", 9), "9");
     let view_after =
         p.a.request(json!({"op": "changes", "ids": [ch_a1, ch_a2, ch_b]}));
     for idx in 0..3 {
@@ -165,102 +166,206 @@ fn scenario2_side_branch_merge_keeps_second_parent_landings_and_rollback_finds_t
         );
     }
     assert_rebuild_matches(&p.a, "scenario2-after-rollback");
+
+    // Non-descendant move of `refs/aigit/main` is still recorded as `rewritten: true` (#198).
+    p.a.git(&p.a.repo(), &["update-ref", crate::common::MAIN, &p.base]);
+    let ping2 = p.a.request(json!({"op": "main"}));
+    assert_eq!(ping2.code, 0, "{}", ping2.out);
+    let last_adv =
+        p.a.events()
+            .into_iter()
+            .rfind(|e| e["kind"] == "main_advanced")
+            .unwrap();
+    assert_eq!(last_adv["data"]["rewritten"], true, "{last_adv}");
+}
+
+fn clone_same_base_center(name: &str, src: &crate::common::Lab, base: &str) -> crate::common::Lab {
+    let c = crate::common::Lab::empty(name);
+    std::fs::create_dir_all(c.repo()).unwrap();
+    c.git(&c.repo(), &["init", "-q", "-b", "main"]);
+    c.git(
+        &c.repo(),
+        &[
+            "fetch",
+            "-q",
+            src.repo().to_str().unwrap(),
+            "refs/heads/main:refs/remotes/a/main",
+        ],
+    );
+    c.git(
+        &c.repo(),
+        &["checkout", "-q", "-B", "main", "refs/remotes/a/main"],
+    );
+    c.quiet(&c.repo(), &["init"]);
+    assert_eq!(c.main(), base);
+    c
+}
+
+fn landing_event_set(
+    lab: &crate::common::Lab,
+) -> std::collections::BTreeSet<(String, String, String)> {
+    lab.events()
+        .into_iter()
+        .filter(|e| e["kind"] == "landed" || e["kind"] == "reverted")
+        .map(|e| {
+            (
+                e["kind"].as_str().unwrap().to_string(),
+                e["change"].as_str().unwrap().to_string(),
+                e["data"]["main"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+struct S3Fixture {
+    ch1: String,
+    v1a: String,
+    v1b: String,
+    l1a: String,
+    l1b: String,
+    ch2: String,
+    v2: String,
+    r2: String,
+}
+
+fn setup_s3_on_b(b: &crate::common::Lab) -> S3Fixture {
+    let w1 = b.connect("wb1");
+    let w2 = b.connect("wb2");
+    b.set_line(&w1, "f.txt", 2, "v1a");
+    let v1a = b.ok(&w1, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ch1 = b.change(&w1);
+    b.set_line(&w1, "f.txt", 3, "v1b");
+    let v1b = b.ok(&w1, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    b.set_line(&w2, "f.txt", 8, "v2");
+    let v2 = b.ok(&w2, &["publish"])["published"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ch2 = b.change(&w2);
+
+    assert_eq!(
+        b.request(json!({"op": "enqueue", "change": ch1, "version": v1a}))
+            .json["state"],
+        "landed"
+    );
+    let l1a = b.main();
+    assert_eq!(
+        b.request(json!({"op": "enqueue", "change": ch1, "version": v1b}))
+            .json["state"],
+        "landed"
+    );
+    let l1b = b.main();
+    assert_eq!(
+        b.request(json!({"op": "enqueue", "change": ch2, "version": v2}))
+            .json["state"],
+        "landed"
+    );
+    let l2 = b.main();
+    assert_eq!(
+        b.request(json!({"op": "enqueue", "revert": l2})).json["state"],
+        "landed"
+    );
+    let r2 = b.main();
+    S3Fixture {
+        ch1,
+        v1a,
+        v1b,
+        l1a,
+        l1b,
+        ch2,
+        v2,
+        r2,
+    }
 }
 
 // 199. Scenario 3: Landing arrives BEFORE version -> `publish` records it & emits `landed` once.
-// Same outcome as version-first, including when a revert also arrived before the version.
+// Uses the SAME baseline & same B commits for landing-first (A) vs version-first (C),
+// asserting identical snapshots + event streams, plus out-of-order multi-version publish.
 #[test]
 fn scenario3_landing_before_version_matches_version_first() {
-    let p_land_first = Pair::new("s3-land-first");
-    let (ch1, v1, l1) = land_line(&p_land_first.b, "wb1", 2, "v1");
-    let (ch2, v2, l2) = land_line(&p_land_first.b, "wb2", 8, "v2");
-    let rev2 = p_land_first
-        .b
-        .request(json!({"op": "enqueue", "revert": l2}));
-    assert_eq!(rev2.json["state"], "landed", "{}", rev2.out);
-    let r2 = p_land_first.b.main();
+    let p = Pair::new("s3-same-base");
+    let c = clone_same_base_center("s3-ver-first-c", &p.a, &p.base);
+    let f = setup_s3_on_b(&p.b);
 
-    // A fetches B's main and advances BEFORE receiving v1 or v2.
-    let b_main = fetch_main(&p_land_first.a, &p_land_first.b);
-    assert_eq!(b_main, r2);
-    let adv = p_land_first
-        .a
-        .request(json!({"op": "advance", "commit": b_main, "shared": true}));
-    assert_eq!(adv.code, 0, "{}", adv.out);
-    assert_eq!(p_land_first.a.count("landed", None), 0);
-
-    // Now fetch & publish v1 and v2 on A.
-    fetch_version(&p_land_first.a, &p_land_first.b, &ch1, &v1);
-    fetch_version(&p_land_first.a, &p_land_first.b, &ch2, &v2);
-    let pub1 = p_land_first
-        .a
-        .request(json!({"op": "publish", "change": ch1, "commit": v1}));
-    assert_eq!(pub1.code, 0, "{}", pub1.out);
-    assert_eq!(pub1.json["latest_landed"], true, "{}", pub1.out);
-    assert_eq!(pub1.json["landing_count"], 1, "{}", pub1.out);
-    assert_eq!(p_land_first.a.count("landed", Some(&ch1)), 1);
-
-    // Re-publishing v1 is idempotent and does NOT emit a second `landed`.
-    let pub1_again = p_land_first
-        .a
-        .request(json!({"op": "publish", "change": ch1, "commit": v1}));
-    assert_eq!(pub1_again.code, 0, "{}", pub1_again.out);
-    assert_eq!(p_land_first.a.count("landed", Some(&ch1)), 1);
-
-    // Publishing v2 promotes both the landing (`l2`) and its prior revert (`r2`).
-    let pub2 = p_land_first
-        .a
-        .request(json!({"op": "publish", "change": ch2, "commit": v2}));
-    assert_eq!(pub2.code, 0, "{}", pub2.out);
-    assert_eq!(pub2.json["latest_landed"], false, "{}", pub2.out);
-    assert_eq!(pub2.json["landing_count"], 0, "{}", pub2.out);
-    assert_eq!(p_land_first.a.count("landed", Some(&ch2)), 1);
-    assert_eq!(p_land_first.a.count("reverted", Some(&ch2)), 1);
-    assert_rebuild_matches(&p_land_first.a, "scenario3-land-first");
-
-    // Version-first comparison on a second center C fetching from the same B.
-    let c = Pair::new("s3-ver-first");
-    let landed_b = land_lines_from_current_base(&c.b, &[("wb1", 2, "v1"), ("wb2", 8, "v2")]);
-    let (ch1_b, v1_b, l1_b) = landed_b[0].clone();
-    let (ch2_b, v2_b, l2_b) = landed_b[1].clone();
+    // A (landing-first): advance to r2 BEFORE receiving any versions, then publish v1b BEFORE v1a.
+    assert_eq!(fetch_main(&p.a, &p.b), f.r2);
     assert_eq!(
-        c.b.request(json!({"op": "enqueue", "revert": l2_b})).json["state"],
-        "landed"
+        p.a.request(json!({"op": "advance", "commit": f.r2, "shared": true}))
+            .code,
+        0
     );
-    let b_main2 = fetch_main(&c.a, &c.b);
-    fetch_version(&c.a, &c.b, &ch1_b, &v1_b);
-    fetch_version(&c.a, &c.b, &ch2_b, &v2_b);
+    assert_eq!(p.a.count("landed", None), 0);
+    for (ch, v) in [(&f.ch1, &f.v1b), (&f.ch1, &f.v1a), (&f.ch2, &f.v2)] {
+        fetch_version(&p.a, &p.b, ch, v);
+        assert_eq!(
+            p.a.request(json!({"op": "publish", "change": ch, "commit": v}))
+                .code,
+            0
+        );
+    }
     assert_eq!(
-        c.a.request(json!({"op": "publish", "change": ch1_b, "commit": v1_b}))
+        p.a.request(json!({"op": "publish", "change": f.ch1, "commit": f.v1a}))
             .code,
         0
     );
     assert_eq!(
-        c.a.request(json!({"op": "publish", "change": ch2_b, "commit": v2_b}))
+        (
+            p.a.count("landed", Some(&f.ch1)),
+            p.a.count("landed", Some(&f.ch2)),
+            p.a.count("reverted", Some(&f.ch2)),
+        ),
+        (2, 0, 0)
+    );
+    assert_rebuild_matches(&p.a, "scenario3-land-first");
+
+    // C (version-first): publish all versions first, then advance to the exact same `r2`.
+    assert_eq!(fetch_main(&c, &p.b), f.r2);
+    for (ch, v) in [(&f.ch1, &f.v1a), (&f.ch1, &f.v1b), (&f.ch2, &f.v2)] {
+        fetch_version(&c, &p.b, ch, v);
+        assert_eq!(
+            c.request(json!({"op": "publish", "change": ch, "commit": v}))
+                .code,
+            0
+        );
+    }
+    assert_eq!(
+        c.request(json!({"op": "advance", "commit": f.r2, "shared": true}))
             .code,
         0
     );
-    let adv2 =
-        c.a.request(json!({"op": "advance", "commit": b_main2, "shared": true}));
-    assert_eq!(adv2.code, 0, "{}", adv2.out);
 
-    let view1 = p_land_first
-        .a
-        .request(json!({"op": "changes", "ids": [ch1, ch2], "with": ["landings"]}));
-    let view2 =
-        c.a.request(json!({"op": "changes", "ids": [ch1_b, ch2_b], "with": ["landings"]}));
     assert_eq!(
-        view1.json["changes"][0]["landing_count"],
-        view2.json["changes"][0]["landing_count"]
+        crate::capture_landing_snapshot(&p.a),
+        crate::capture_landing_snapshot(&c),
+        "landing-first (out-of-order publish) must match version-first identically"
+    );
+    let view_a =
+        p.a.request(json!({"op": "changes", "ids": [f.ch1, f.ch2], "with": ["landings"]}));
+    assert_eq!(
+        view_a.json["changes"][0]["last_landing"]["main_commit"],
+        f.l1b
     );
     assert_eq!(
-        view1.json["changes"][1]["landing_count"],
-        view2.json["changes"][1]["landing_count"]
+        view_a.json["changes"][0]["landings"][0]["main_commit"],
+        f.l1a
     );
-    assert_eq!(view1.json["changes"][0]["landings"][0]["main_commit"], l1);
-    assert_eq!(view2.json["changes"][0]["landings"][0]["main_commit"], l1_b);
-    assert!(view1.json["changes"][1]["landings"][0]["reverted"].is_string());
-    assert!(view2.json["changes"][1]["landings"][0]["reverted"].is_string());
+    assert_eq!(
+        view_a.json["changes"][0]["landings"][1]["main_commit"],
+        f.l1b
+    );
+    assert_eq!(view_a.json["changes"][1]["landing_count"], 0);
+    assert!(view_a.json["changes"][1]["landings"][0]["reverted"].is_string());
+    assert_eq!(
+        landing_event_set(&p.a),
+        landing_event_set(&c),
+        "event streams must match"
+    );
 }
 
 // 197. Scenario 6: `advance(shared: true)` edge cases:
@@ -329,4 +434,26 @@ fn scenario6_shared_advance_errors_and_idempotency() {
         ev_count,
         "idempotent repeat emits no events"
     );
+
+    // Strict 1st-parent ancestor (`lb`) and 2nd-parent ancestor (`la`) are also idempotent (#197).
+    for anc in [&lb, &la] {
+        let noop = advance_env(&p.a, json!({"commit": anc, "shared": true}), &[]);
+        assert_eq!(noop.code, 0, "{}", noop.out);
+        assert_eq!(noop.json["advanced"], false, "{}", noop.out);
+        assert_eq!(noop.json["main"], m);
+    }
+
+    // Unrelated orphan root commit is rejected with `not_fast_forward` (#197).
+    let tree =
+        p.a.git(&p.a.repo(), &["rev-parse", &format!("{m}^{{tree}}")]);
+    let orphan =
+        p.a.git(&p.a.repo(), &["commit-tree", &tree, "-m", "orphan"]);
+    let orph_err = advance_env(&p.a, json!({"commit": orphan, "shared": true}), &[]);
+    assert_eq!(orph_err.code, 1, "{}", orph_err.out);
+    assert_eq!(
+        orph_err.json["error"], "not_fast_forward",
+        "{}",
+        orph_err.out
+    );
+    assert_eq!(p.a.main(), m);
 }

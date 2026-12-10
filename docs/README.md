@@ -22,7 +22,7 @@
 | `commands.md` | 命令 |
 | `platforms.md` | 能在各种系统上用 |
 | `performance/` | 速度；`README.md` 是初测和索引，各次实测按主题各一篇 |
-| `acceptance.md` | 必须处理的情况（验收测试，测试里按编号引用） |
+| `acceptance/` | 必须处理的情况（验收测试，按主题拆成四篇，测试里按编号引用） |
 | `testing.md` | 测试分级、运行方式和编写约定 |
 | `not-doing.md` | 现在不做的 |
 

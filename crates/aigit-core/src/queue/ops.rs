@@ -240,10 +240,10 @@ pub(crate) fn enqueue_revert(
     who: Option<Who>,
     cur_main: &str,
 ) -> Result<LockedOutcome> {
-    let found = match crate::store::lookup_commit_landing(&store.db, raw_landing)? {
+    let found = match crate::store::landings::commit_landing(&store.db, raw_landing)? {
         Some(r) => Some(r),
         None => match safe_rev(store, raw_landing)? {
-            Some(sha) => crate::store::lookup_commit_landing(&store.db, &sha)?,
+            Some(sha) => crate::store::landings::commit_landing(&store.db, &sha)?,
             None => None,
         },
     };

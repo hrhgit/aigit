@@ -34,10 +34,24 @@ CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS trunk_landings(
-  main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
-  reverted_by TEXT, pending INTEGER NOT NULL DEFAULT 0, pending_reverted_by TEXT,
-  created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
-CREATE INDEX IF NOT EXISTS trunk_landings_pending ON trunk_landings(version, change_id) WHERE pending=1;
+  main_commit TEXT PRIMARY KEY,
+  change_id TEXT NOT NULL,
+  version TEXT NOT NULL,
+  step_no INTEGER NOT NULL,
+  batch_ord INTEGER NOT NULL,
+  on_first_parent INTEGER NOT NULL DEFAULT 1,
+  reverted_by TEXT,
+  reverted_step INTEGER,
+  spell_live INTEGER NOT NULL DEFAULT 0,
+  spell_reverted_by TEXT,
+  spell_reverted_step INTEGER,
+  created INTEGER NOT NULL,
+  name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
+CREATE INDEX IF NOT EXISTS trunk_landings_change ON trunk_landings(change_id, step_no, batch_ord);
+CREATE INDEX IF NOT EXISTS trunk_landings_ver ON trunk_landings(version, change_id, step_no, batch_ord);
+CREATE INDEX IF NOT EXISTS trunk_landings_step ON trunk_landings(step_no);
+CREATE INDEX IF NOT EXISTS trunk_landings_rev_step ON trunk_landings(reverted_step) WHERE reverted_step IS NOT NULL;
+CREATE INDEX IF NOT EXISTS trunk_landings_spell_rev_step ON trunk_landings(spell_reverted_step) WHERE spell_reverted_step IS NOT NULL;
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
@@ -167,17 +181,13 @@ pub(super) fn check_existing_db_format(dir: &Path) -> Result<()> {
 /// `PRAGMA user_version` in one atomic transaction. If a power cut loses this
 /// transaction before it reaches disk, `user_version` stays at the old mark
 /// and the next open runs it again cleanly.
+///
+/// Cache tables like `trunk_landings` are populated solely by the single main
+/// reconciliation path (`store/reconcile.rs`), never seeded from legacy tables.
 pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    let had_trunk_landings: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trunk_landings')",
-        [],
-        |r| r.get(0),
-    )?;
+    upgrade_old_trunk_landings(&tx)?;
     tx.execute_batch(SCHEMA)?;
-    if !had_trunk_landings {
-        seed_trunk_landings(&tx)?;
-    }
     if write_format {
         if let Some(existing) = meta_get(&tx, "format")? {
             check_format(Some(&existing))?;
@@ -190,18 +200,31 @@ pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     Ok(())
 }
 
-/// Seed the `trunk_landings` cache table from existing `landings` + `reverted`
-/// rows when an existing format-2 center opens under a newer schema mark.
-pub(super) fn seed_trunk_landings(db: &Connection) -> Result<()> {
-    db.execute(
-        "INSERT OR IGNORE INTO trunk_landings(
-           main_commit, change_id, version, reverted_by, pending, pending_reverted_by,
-           created, name, email, machine, machine_id, agent)
-         SELECT l.main_commit, l.change_id, l.version, r.main_commit, 0, NULL,
-                l.created, l.name, l.email, l.machine, l.machine_id, l.agent
-         FROM landings l LEFT JOIN reverted r ON r.landing=l.main_commit",
+/// Transitional migration from the earlier format-2 `trunk_landings` layout
+/// (which lacked `step_no`): drop the old cache table and clear its watermark so
+/// `reconcile` rebuilds it from git history.
+/// Deletion condition: remove once format bumps to 3 (or no earlier format-2
+/// preview databases remain).
+fn upgrade_old_trunk_landings(tx: &Connection) -> Result<()> {
+    let has_table: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trunk_landings')",
         [],
+        |r| r.get(0),
     )?;
+    if !has_table {
+        return Ok(());
+    }
+    let has_step_no: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trunk_landings') WHERE name='step_no')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_step_no {
+        tx.execute_batch(
+            "DROP TABLE trunk_landings;
+             DELETE FROM meta WHERE key IN ('trunk_main', 'trunk_step');",
+        )?;
+    }
     Ok(())
 }
 

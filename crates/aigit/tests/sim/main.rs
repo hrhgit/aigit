@@ -8,6 +8,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod faults;
+mod history;
 mod invariants;
 mod ops;
 mod races;

@@ -2,7 +2,8 @@
 //!
 //! Each check is written as a standalone function so future multi-machine sync
 //! simulations can reuse the same checks against both local and upstream centers.
-use crate::common::{Lab, MAIN};
+use crate::common::Lab;
+use crate::history::{LandingMap, RevertedMap, parse_main_history};
 pub use crate::snapshot::{capture_recovery_snapshot, check_recovery_idempotent};
 use rusqlite::Connection;
 use serde_json::Value;
@@ -27,111 +28,6 @@ pub struct ObservedEvent {
 
 fn open_db(lab: &Lab) -> Connection {
     Connection::open(lab.data().join("state.db")).expect("open state.db")
-}
-
-fn trailers(message: &str, key: &str) -> Vec<String> {
-    let trimmed = message.trim_end();
-    if trimmed.is_empty() {
-        return vec![];
-    }
-    let last_para = trimmed.rsplit("\n\n").next().unwrap_or(trimmed);
-    let prefix = format!("{key}:");
-    last_para
-        .lines()
-        .filter_map(|line| line.strip_prefix(&prefix).map(|v| v.trim().to_string()))
-        .collect()
-}
-
-type LandingMap = BTreeMap<String, (String, String)>;
-type RevertedMap = BTreeMap<String, String>;
-
-/// Parse main's reachable history along first-parent steps using the same rules as `Store::record`.
-fn parse_main_history(lab: &Lab) -> (LandingMap, RevertedMap, BTreeSet<String>) {
-    let fp_raw = lab.git(
-        &lab.repo(),
-        &["rev-list", "--first-parent", "--reverse", MAIN],
-    );
-    let fp_ids: Vec<&str> = fp_raw.lines().filter(|l| !l.is_empty()).collect();
-    let mut landings: LandingMap = BTreeMap::new();
-    let mut reverted: RevertedMap = BTreeMap::new();
-    let mut all_commits: BTreeSet<String> = BTreeSet::new();
-    let mut trunk_map: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut live_by_ver: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut prev: Option<&str> = None;
-
-    for tip in fp_ids {
-        let range = match prev {
-            Some(p) => format!("{p}..{tip}"),
-            None => tip.to_string(),
-        };
-        let raw = lab.git(
-            &lab.repo(),
-            &[
-                "log",
-                "--topo-order",
-                "--reverse",
-                "--format=%H%x1f%B%x1e",
-                &range,
-            ],
-        );
-        let mut batch_ids: BTreeSet<String> = BTreeSet::new();
-        let mut parsed: Vec<(String, String)> = Vec::new();
-        for rec in raw.split('\u{1e}') {
-            let rec = rec.trim_start_matches('\n');
-            let Some((sha, msg)) = rec.split_once('\u{1f}') else {
-                continue;
-            };
-            let sha = sha.trim().to_string();
-            if sha.is_empty() {
-                continue;
-            }
-            all_commits.insert(sha.clone());
-            batch_ids.insert(sha.clone());
-            parsed.push((sha, msg.to_string()));
-        }
-        for (sha, msg) in &parsed {
-            let rollback = !trailers(msg, "Aigit-Rollback").is_empty();
-            let reverts = trailers(msg, "Aigit-Revert");
-            if rollback || !reverts.is_empty() {
-                continue;
-            }
-            let change = trailers(msg, "Aigit-Change").pop();
-            let version = trailers(msg, "Aigit-Version").pop();
-            if let (Some(change), Some(version)) = (change, version) {
-                trunk_map.insert(sha.clone(), (change.clone(), version.clone()));
-                let key = (change, version);
-                live_by_ver.entry(key.clone()).or_insert_with(|| {
-                    landings.insert(sha.clone(), key);
-                    sha.clone()
-                });
-            }
-        }
-        for (sha, msg) in &parsed {
-            let rollback = !trailers(msg, "Aigit-Rollback").is_empty();
-            let reverts = trailers(msg, "Aigit-Revert");
-            if !rollback && reverts.is_empty() {
-                continue;
-            }
-            for target in reverts {
-                if batch_ids.contains(&target) {
-                    if let Some(key) = trunk_map.get(&target)
-                        && live_by_ver.get(key).is_some_and(|l| l == &target)
-                    {
-                        landings.remove(&target);
-                        live_by_ver.remove(key);
-                    }
-                    continue;
-                }
-                if let Some(key) = trunk_map.get(&target).cloned()
-                    && let Some(live_l) = live_by_ver.remove(&key)
-                {
-                    reverted.entry(live_l).or_insert_with(|| sha.clone());
-                }
-            }
-        }
-        prev = Some(tip);
-    }
-    (landings, reverted, all_commits)
 }
 
 /// Invariant 1: 主干只往前走到后代（不要求留在旧的第一父提交线上）。

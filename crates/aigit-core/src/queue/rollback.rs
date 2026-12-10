@@ -15,6 +15,14 @@ pub(crate) fn short(id: &str) -> &str {
 /// Whether `commit` lies on `main`'s first-parent line (main's history).
 /// Shared by `enqueue_rollback` and `rollback::make`.
 pub(crate) fn on_main_line(store: &Store, commit: &str, main: &str) -> Result<bool> {
+    if commit == main {
+        return Ok(true);
+    }
+    if store.meta(crate::store::TRUNK_MAIN)?.as_deref() == Some(main)
+        && let Some(cl) = crate::store::landings::commit_landing(&store.db, commit)?
+    {
+        return Ok(cl.on_first_parent);
+    }
     store.git.is_first_parent_ancestor(commit, main)
 }
 

@@ -4,10 +4,14 @@
 //! queue, events) and can always be checked against the history of main.
 mod db;
 mod history;
-mod history_batch;
+mod history_diff;
+pub(crate) mod landings;
 mod origins;
 mod reconcile;
+mod reconcile_verify;
 mod schema;
+mod trunk_state;
+mod trunk_step;
 // Transitional format 1 -> 2 upgrade module: remove once /srv/aigit has
 // switched to format 2 and one stable release has been cut afterward.
 pub(crate) mod upgrade;
@@ -15,11 +19,10 @@ pub(crate) mod upgrade;
 pub(crate) use crate::git::MAIN;
 pub(crate) use crate::platform::{failpoint, now, test_pause, usable_dir};
 pub(crate) use db::{
-    column, event, fnv, live_landing, mark_stale, meta_get, meta_new, meta_set, one, parsed, row,
-    rows,
+    column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
 };
-pub(crate) use history::{lookup_commit_landing, promote_pending_on_publish};
 pub(crate) use origins::origin_json;
+pub(crate) use reconcile::TRUNK_MAIN;
 #[cfg(test)]
 pub(crate) use schema::SCHEMA;
 pub(crate) use schema::schema_mark;
@@ -78,8 +81,9 @@ impl Store {
         if dir.join("state.db").is_file() {
             check_existing_db_format(&dir)?;
         }
+        let had_main_ref = git.ref_commit(MAIN)?.is_some();
         let set = git.config("aigit.main")?;
-        let branch = if git.ref_commit(MAIN)?.is_some() {
+        let branch = if had_main_ref {
             let branch = set.unwrap_or_else(|| "main".to_string());
             if main.is_some_and(|asked| asked != branch) {
                 let text = format!(
@@ -125,7 +129,11 @@ impl Store {
         ensure_schema(&db, true)?;
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
-        store.reconcile()?; // main starts here, where the branch is
+        if had_main_ref {
+            store.reconcile()?;
+        } else {
+            store.init_empty_main()?;
+        }
         Ok(store)
     }
 
@@ -241,9 +249,9 @@ impl Store {
             .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
     }
 
-    /// Whether `commit` is an active (unreverted) landing on main.
+    /// Whether `commit` is an active (unreverted) landing commit on trunk.
     pub(crate) fn is_live_landing(&self, commit: &str) -> Result<bool> {
-        db::is_live_landing(&self.db, commit)
+        landings::is_commit_live(&self.db, commit)
     }
 
     /// Single durability gate before a reply leaves `request::handle`: if any

@@ -3,7 +3,7 @@
 //! entry or a live (unreverted) landing are rejected (`replaced`); a version
 //! that already has a live landing is not re-enqueued.
 use crate::error::{Error, Result};
-use crate::store::{one, row};
+use crate::store::{landings, one, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
@@ -23,13 +23,7 @@ pub(crate) fn newer_than(
     if let Some((by, version)) = row::<(i64, String)>(db, sql, params![change, but, seq])? {
         return Ok(Some(json!({"by": by, "version": version})));
     }
-    let sql = concat!(
-        "SELECT l.main_commit, l.version FROM landings l JOIN versions v ON v.commit_sha=l.version
-         WHERE l.change_id=?1 AND v.seq>?2 AND ",
-        crate::store::live_landing!(),
-        " ORDER BY v.seq DESC LIMIT 1"
-    );
-    let landed = row::<(String, String)>(db, sql, params![change, seq])?;
+    let landed = landings::newer_live_landing(db, change, seq)?;
     Ok(landed.map(|(main, version)| json!({"landed": main, "version": version})))
 }
 
@@ -40,13 +34,10 @@ pub(crate) fn live_landing_of(
     change: &str,
     version: &str,
 ) -> Result<Option<(String, i64)>> {
-    let sql = concat!(
-        "SELECT l.main_commit, l.created FROM landings l
-         WHERE l.change_id=?1 AND l.version=?2 AND ",
-        crate::store::live_landing!(),
-        " ORDER BY l.rowid DESC LIMIT 1"
-    );
-    row(db, sql, [change, version])
+    Ok(
+        landings::known_live_version_spell(db, change, version)?
+            .map(|s| (s.main_commit, s.created)),
+    )
 }
 
 /// Latest `queue` entry id that landed `(change, version)`, if any.

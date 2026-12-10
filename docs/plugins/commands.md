@@ -37,7 +37,7 @@
 | `aigit request`，`{"protocol":2,"op":"queue","all":false}` 或 `{"entry":N}` | 列出排着的或全部（`all: true`）条目，或按 `entry` 查单条；每条带 `checks` 与现算的 `state` |
 | `aigit request`，`{"protocol":2,"op":"cancel","entry":…,"expect":{"version":…}}` | 取消排着的条目；可选 `expect.version` 对不上报 `changed` |
 | `aigit request`，`{"protocol":2,"op":"verdict","by":…,"commit":…,"decision":…}` | 写下（`pass`/`fail`/`pending`）或撤掉（`null`）一个检查程序对某个提交的结论；可带 `message`/`paths`/`auto`/`infra`，回答 `used` 并推动队列 |
-| `aigit request`，`{"protocol":2,"op":"advance","commit":…,"expect":{"main":…},"merge":…,"message":…,"who":…}` | 把队列外用 git 做的提交并进主干（主干只往前加）：带 `expect.main` 防退回（报 `changed`），分叉要合并写 `merge: true`，带落地说明行的提交报 `landing_outside`。详见 `../core/main-branch.md` |
+| `aigit request`，`{"protocol":2,"op":"advance","commit":…,"expect":{"main":…},"merge":…,"shared":…,"message":…,"who":…}` | 推进主干（主干只往前加）：带 `expect.main` 防退回（报 `changed`）；不带 `shared` 时分叉合并写 `merge: true`，带落地说明行报 `landing_outside`；带 `shared: true`（与 `merge` 互斥）动主干前校验 `main..commit` 对象齐全、接受带落地说明行的任意后代提交，返回前同锁跑 `pass`，回答 `main` 可能已越过 `commit`。详见 `kernel-interface/writes.md` 与 `../core/main-branch.md` |
 | `aigit -C <目录> hold <名字> --for <秒> --json` | 占着这个工作目录一阵（`--for` 默认 `600` 秒）：这期间主干的新内容不自动并进来，到时自动放开；`--release <名字>` 提前放开，`--list`（或不带参数）看谁在占。回答有 `dir`、`held`、`holds`（定时占位含 `key`/`until`/`left`；进程占位含 `key`/`pid`，`until` 和 `left` 为 `null`） |
 | `aigit request` | 从标准输入读一个 JSON 请求，原样转发给内核（发请求前不做对齐分支、关闭消失目录或登记游标）。协议号现为 `2`（只认 `"protocol":2`，不写或旧版本报 `protocol`）。回答里的 `protocol` 是中心认到的版本 |
 | `aigit request --stream` | 一行一个请求、一行一个回答，按次序，读到标准输入结束才退出。要连着问很多句时只起一个 aigit |

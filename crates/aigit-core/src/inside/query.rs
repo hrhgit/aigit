@@ -1,10 +1,9 @@
 //! In-process first-parent history, tree-entry, and notes lookups (`gix`) for
 //! hot paths that avoid spawning `git merge-tree` or `git log`.
 use super::Inside;
-use crate::git::{Ident, Logged, is_id};
-use gix::bstr::ByteSlice;
+use crate::git::{Logged, is_id};
 use gix::objs::Kind;
-use gix::prelude::{Find, FindExt};
+use gix::prelude::FindExt;
 
 impl Inside {
     /// Whether `ancestor` lies on `of`'s first-parent chain (including `ancestor == of`).
@@ -38,44 +37,21 @@ impl Inside {
         let mut commits = vec![];
         let mut buf = Vec::new();
         while Some(at) != stop {
-            let obj = self.repo.objects.try_find(&at, &mut buf).ok()??;
-            if obj.kind != Kind::Commit {
-                return None;
-            }
-            let text = obj.data.as_bstr();
-            let (head, message) = match text.find("\n\n") {
-                Some(end) => (&text[..end], &text[end + 2..]),
-                None => (text, &text[text.len()..]),
-            };
-            if message.contains(&0) {
-                return None; // git cuts the message there
-            }
-            let mut parent = None;
-            let mut author = Ident::default();
-            for line in head.lines() {
-                if line.starts_with(b"encoding ") {
-                    return None; // git turns the message into UTF-8
-                }
-                if parent.is_none()
-                    && let Some(id) = line.strip_prefix(b"parent ")
-                {
-                    parent = Some(gix::ObjectId::from_hex(id).ok()?);
-                } else if let Some(v) = line.strip_prefix(b"author ") {
-                    let v = String::from_utf8_lossy(v);
-                    if let Some((name, email, _)) = crate::git::parse_actor(&v) {
-                        author.name = name.to_string();
-                        author.email = email.to_string();
-                    }
-                }
-            }
+            let sc = self.read_step_commit(at, &mut buf)?;
+            let parent = sc
+                .parents
+                .first()
+                .map(|p| gix::ObjectId::from_hex(p.as_bytes()))
+                .transpose()
+                .ok()?;
             commits.push(Logged {
-                id: at.to_string(),
-                parent: parent.map(|id| id.to_string()),
-                author,
-                message: String::from_utf8_lossy(message).into_owned(),
+                id: sc.id,
+                parent: sc.parents.into_iter().next(),
+                author: sc.author,
+                message: sc.message,
             });
             match parent {
-                Some(parent) => at = parent,
+                Some(p) => at = p,
                 None => break,
             }
         }

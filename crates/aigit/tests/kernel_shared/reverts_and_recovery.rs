@@ -173,16 +173,12 @@ fn scenario4_double_land_clean_merge_and_commit_level_revert_request() {
     // still accepted (does NOT reject as `reverted`), and emits no duplicate `reverted` event.
     let rev_la = p.a.request(json!({"op": "enqueue", "revert": la}));
     assert_eq!(rev_la.code, 0, "{}", rev_la.out);
+    assert_eq!(rev_la.json["state"], "landed", "{}", rev_la.out);
     assert_eq!(p.a.count("reverted", Some(&ch1)), 1);
     assert_rebuild_matches(&p.a, "s4-double-clean-after-reverts");
 }
 
-// 201, 202. Scenario 5: Remote single revert and remote multi-line rollback arrive via `advance(shared: true)`.
-// Landings become reverted, `landed`-closed changes reopen, and `reverted` event keys match local revert.
-#[test]
-fn scenario5_remote_revert_and_rollback_reopen_and_match_local_event_shape() {
-    let p = Pair::new("s5-remote-rev");
-    // Baseline: capture exact key set of a local `reverted` event on a fresh change on B.
+fn local_reverted_event_keys(p: &Pair) -> Vec<String> {
     let (ch_ref, _vr, lr) = land_line(&p.b, "wref", 1, "ref-line");
     assert_eq!(
         p.b.request(json!({"op": "close", "change": ch_ref, "reason": "landed"}))
@@ -193,19 +189,21 @@ fn scenario5_remote_revert_and_rollback_reopen_and_match_local_event_shape() {
         p.b.request(json!({"op": "enqueue", "revert": lr})).json["state"],
         "landed"
     );
-    let local_rev_ev =
+    let ev =
         p.b.events()
             .into_iter()
             .find(|e| e["kind"] == "reverted" && e["change"] == ch_ref)
             .unwrap();
-    let local_keys: Vec<String> = local_rev_ev["data"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .cloned()
-        .collect();
+    ev["data"].as_object().unwrap().keys().cloned().collect()
+}
 
-    // Sync baseline onto A, then land ch1, ch2, ch3 on B and bring them into A.
+// 201, 202. Scenario 5: Remote single revert and remote multi-line rollback arrive via `advance(shared: true)`.
+// Landings become reverted, closed changes reopen, and `reverted` event keys & values match local revert.
+#[test]
+fn scenario5_remote_revert_and_rollback_reopen_and_match_local_event_shape() {
+    let p = Pair::new("s5-remote-rev");
+    let local_keys = local_reverted_event_keys(&p);
+
     let b0 = fetch_main(&p.a, &p.b);
     assert_eq!(
         p.a.request(json!({"op": "advance", "commit": b0, "shared": true}))
@@ -217,8 +215,7 @@ fn scenario5_remote_revert_and_rollback_reopen_and_match_local_event_shape() {
         &[("wb1", 2, "one"), ("wb2", 5, "two"), ("wb3", 8, "three")],
     );
     let (ch1, v1, l1) = landed[0].clone();
-    let before_rb = l1.clone();
-    let (ch2, v2, _l2) = landed[1].clone();
+    let (ch2, v2, l2) = landed[1].clone();
     let (ch3, v3, l3) = landed[2].clone();
 
     let b1 = fetch_main(&p.a, &p.b);
@@ -235,6 +232,11 @@ fn scenario5_remote_revert_and_rollback_reopen_and_match_local_event_shape() {
             .code,
         0
     );
+    let orig_view =
+        p.a.request(json!({"op": "changes", "ids": [ch1, ch2, ch3], "with": ["landings"]}));
+    let orig_who: Vec<Value> = (0..3)
+        .map(|i| orig_view.json["changes"][i]["landings"][0]["who"].clone())
+        .collect();
     for ch in [&ch1, &ch2, &ch3] {
         assert_eq!(
             p.a.request(json!({"op": "close", "change": ch, "reason": "landed"}))
@@ -243,27 +245,20 @@ fn scenario5_remote_revert_and_rollback_reopen_and_match_local_event_shape() {
         );
     }
 
-    // B performs a multi-line rollback to `before_rb` (reverts ch2 and ch3) and a single revert of l1.
-    let rb = p.b.request(json!({
-        "op": "enqueue",
-        "to": before_rb,
-        "expect": {"main": l3},
-    }));
+    let rb =
+        p.b.request(json!({"op": "enqueue", "to": l1, "expect": {"main": l3}}));
     assert_eq!(rb.json["state"], "landed", "{}", rb.out);
     let rb_commit = p.b.main();
     let rev1 = p.b.request(json!({"op": "enqueue", "revert": l1}));
     assert_eq!(rev1.json["state"], "landed", "{}", rev1.out);
     let rev1_commit = p.b.main();
 
-    // A fetches and advances(shared: true) across both remote rollback and remote revert.
     let b2 = fetch_main(&p.a, &p.b);
-    assert_eq!(b2, rev1_commit);
     assert_eq!(
         p.a.request(json!({"op": "advance", "commit": b2, "shared": true}))
             .code,
         0
     );
-
     let view =
         p.a.request(json!({"op": "changes", "ids": [ch1, ch2, ch3], "with": ["landings"]}));
     for idx in 0..3 {
@@ -275,34 +270,28 @@ fn scenario5_remote_revert_and_rollback_reopen_and_match_local_event_shape() {
         );
     }
 
-    // Check `reverted` event fields match local revert shape and carry expected fields.
     let a_revs: Vec<Value> =
         p.a.events()
             .into_iter()
             .filter(|e| e["kind"] == "reverted")
             .collect();
     assert_eq!(a_revs.len(), 3, "{a_revs:?}");
-    for ev in &a_revs {
+    let expected = [
+        (&ch1, &l1, &v1, &rev1_commit, &orig_who[0]),
+        (&ch2, &l2, &v2, &rb_commit, &orig_who[1]),
+        (&ch3, &l3, &v3, &rb_commit, &orig_who[2]),
+    ];
+    for (ch, l, v, rev_mc, who) in expected {
+        let ev = a_revs.iter().find(|e| e["change"] == ch.as_str()).unwrap();
         let keys: Vec<String> = ev["data"].as_object().unwrap().keys().cloned().collect();
-        assert_eq!(
-            keys, local_keys,
-            "reverted event keys must match local: {ev}"
-        );
+        assert_eq!(keys, local_keys, "{ev}");
+        assert_eq!(ev["data"]["entry"], Value::Null, "{ev}");
+        assert_eq!(ev["data"]["landing"], l.as_str(), "{ev}");
+        assert_eq!(ev["data"]["version"], v.as_str(), "{ev}");
+        assert_eq!(ev["data"]["main"], rev_mc.as_str(), "{ev}");
         assert_eq!(ev["data"]["reopened"], true, "{ev}");
-        assert!(ev["data"]["who"].is_object(), "{ev}");
+        assert_eq!(ev["data"]["who"], *who, "{ev}");
     }
-    assert!(
-        a_revs
-            .iter()
-            .filter(|e| e["data"]["main"] == rb_commit.as_str())
-            .count()
-            == 2
-    );
-    assert!(
-        a_revs
-            .iter()
-            .any(|e| e["change"] == ch1 && e["data"]["main"] == rev1_commit.as_str())
-    );
     assert_rebuild_matches(&p.a, "scenario5-remote-revert-and-rollback");
 }
 
@@ -375,4 +364,52 @@ fn scenario7_crash_recovery_during_shared_advance_and_mid_batch() {
         );
         assert_rebuild_matches(&p.a, &format!("s7-{fp}"));
     }
+    verify_mid_batch_merge_revert_recovery();
+}
+
+fn verify_mid_batch_merge_revert_recovery() {
+    let p = Pair::new("s7-mid-merge-revert");
+    let (ch_a, _va, la) = land_line(&p.a, "wa", 2, "a2");
+    assert_eq!(
+        p.a.request(json!({"op": "close", "change": ch_a, "reason": "landed"}))
+            .code,
+        0
+    );
+    let (ch_b, vb, lb) = land_line(&p.b, "wb", 8, "b8");
+    let b_main = fetch_main(&p.a, &p.b);
+    assert_eq!(b_main, lb);
+    fetch_version(&p.a, &p.b, &ch_b, &vb);
+    assert_eq!(
+        p.a.request(json!({"op": "publish", "change": ch_b, "commit": vb}))
+            .code,
+        0
+    );
+    let m = make_merge_commit(&p.a, &lb, &la, "merge");
+    let rev_tree =
+        p.a.git(&p.a.repo(), &["rev-parse", &format!("{lb}^{{tree}}")]);
+    let rev_la = p.a.git(
+        &p.a.repo(),
+        &[
+            "commit-tree",
+            &rev_tree,
+            "-p",
+            &m,
+            "-m",
+            &format!("rev la\n\nAigit-Revert: {la}\n"),
+        ],
+    );
+    let killed = advance_env(
+        &p.a,
+        json!({"commit": rev_la, "shared": true}),
+        &[("AIGIT_FAILPOINT", "reconcile_mid_batch")],
+    );
+    assert_eq!(killed.code, 86, "{} {}", killed.out, killed.err);
+    let view =
+        p.a.request(json!({"op": "changes", "ids": [ch_a, ch_b], "with": ["landings"]}));
+    assert_eq!(view.json["changes"][0]["landing_count"], 0, "{}", view.out);
+    assert_eq!(view.json["changes"][0]["state"], "open", "{}", view.out);
+    assert_eq!(view.json["changes"][1]["landing_count"], 1, "{}", view.out);
+    assert_eq!(p.a.count("reverted", Some(&ch_a)), 1);
+    assert_eq!(p.a.count("landed", Some(&ch_b)), 1);
+    assert_rebuild_matches(&p.a, "s7-mid-merge-revert");
 }

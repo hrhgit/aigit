@@ -34,8 +34,18 @@ fn check_format_messages_cover_format_one_and_unknown_values() {
     assert_eq!(e_none.message, "数据目录的格式是 无，这个程序只认 2。");
 }
 
+fn query_plan(db: &Connection, sql: &str) -> String {
+    let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+    let details: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(3))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    details.join(" | ")
+}
+
 #[test]
-fn schema_indexes_are_used_by_hot_query_plans() {
+fn schema_has_expected_tables_and_indexes() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(SCHEMA).unwrap();
     let expected = [
@@ -49,7 +59,11 @@ fn schema_indexes_are_used_by_hot_query_plans() {
         "conflicts_b",
         "origins_attached",
         "versions_head",
-        "trunk_landings_pending",
+        "trunk_landings_change",
+        "trunk_landings_ver",
+        "trunk_landings_step",
+        "trunk_landings_rev_step",
+        "trunk_landings_spell_rev_step",
     ];
     for idx in expected {
         let has: bool = db
@@ -61,68 +75,6 @@ fn schema_indexes_are_used_by_hot_query_plans() {
             .unwrap();
         assert!(has, "missing index {idx}");
     }
-    let plan = |sql: &str| -> String {
-        let mut stmt = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let details: Vec<String> = stmt
-            .query_map([], |r| r.get::<_, String>(3))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        details.join(" | ")
-    };
-    assert!(plan("SELECT id FROM changes WHERE state='open'").contains("changes_state"));
-    assert!(plan("SELECT COUNT(*) FROM queue WHERE outcome IS NULL").contains("queue_active"));
-    assert!(
-        plan("SELECT id FROM queue WHERE change_id='c1' AND kind='land' ORDER BY id DESC LIMIT 1")
-            .contains("queue_change")
-    );
-    assert!(
-        plan("UPDATE queue SET outcome='landed' WHERE candidate='abc' AND outcome IS NULL")
-            .contains("queue_candidate")
-    );
-    assert!(
-        plan("SELECT id FROM queue WHERE reverts='abc' AND outcome IS NULL")
-            .contains("queue_reverts")
-    );
-    assert!(
-        plan("SELECT id FROM queue WHERE target='a' AND upto='b' ORDER BY id")
-            .contains("queue_rollback")
-    );
-    assert!(
-        plan("SELECT by, decision FROM verdicts WHERE commit_sha='abc'")
-            .contains("verdicts_commit")
-    );
-    let conf_plan = plan("SELECT a, b FROM conflicts WHERE a='c1' OR b='c1'");
-    assert!(conf_plan.contains("conflicts_b") && !conf_plan.contains("SCAN conflicts"));
-    let res_plan = plan("SELECT id FROM changes WHERE id>='0000' AND id<'0001' LIMIT 2");
-    assert!(res_plan.contains("SEARCH changes") && !res_plan.contains("SCAN changes"));
-    let latest_open_plan = plan(
-        "SELECT v.change_id, v.commit_sha, v.seq, v.tree, v.base FROM versions v
-         JOIN changes c ON c.id=v.change_id WHERE c.state='open'
-         AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id) ORDER BY v.change_id",
-    );
-    assert!(latest_open_plan.contains("change_id=? AND seq=?"));
-    let attached = plan(
-        "SELECT id FROM changes WHERE attached=1 AND machine='m' AND dir_id='d' AND state='open' LIMIT 2",
-    );
-    assert!(attached.contains("origins_attached"), "{attached}");
-    let here = plan(
-        "SELECT id FROM changes WHERE attached=1 AND machine='m' AND state='open' AND git_dir IS NOT NULL",
-    );
-    assert!(here.contains("origins_attached"), "{here}");
-    let by_head =
-        plan("SELECT change_id FROM versions WHERE head IS NOT NULL AND head IN ('a', 'b')");
-    assert!(
-        by_head.contains("versions_head") && !by_head.contains("SCAN "),
-        "{by_head}"
-    );
-    let pending_plan = plan(
-        "SELECT main_commit FROM trunk_landings WHERE pending=1 AND version='v1' AND change_id='c1'",
-    );
-    assert!(
-        pending_plan.contains("trunk_landings_pending") && !pending_plan.contains("SCAN "),
-        "{pending_plan}"
-    );
     let tables: Vec<String> = {
         let mut stmt = db
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
@@ -134,12 +86,163 @@ fn schema_indexes_are_used_by_hot_query_plans() {
     };
     assert_eq!(tables.len(), 13, "expected 13 kernel tables: {tables:?}");
     assert!(!tables.iter().any(|t| t == "origins"), "{tables:?}");
-    let events_plan = plan(
+}
+
+#[test]
+fn schema_indexes_are_used_by_hot_query_plans() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    assert!(query_plan(&db, "SELECT id FROM changes WHERE state='open'").contains("changes_state"));
+    assert!(
+        query_plan(&db, "SELECT COUNT(*) FROM queue WHERE outcome IS NULL")
+            .contains("queue_active")
+    );
+    assert!(
+        query_plan(
+            &db,
+            "SELECT id FROM queue WHERE change_id='c1' AND kind='land' ORDER BY id DESC LIMIT 1"
+        )
+        .contains("queue_change")
+    );
+    assert!(
+        query_plan(
+            &db,
+            "UPDATE queue SET outcome='landed' WHERE candidate='abc' AND outcome IS NULL"
+        )
+        .contains("queue_candidate")
+    );
+    assert!(
+        query_plan(
+            &db,
+            "SELECT id FROM queue WHERE reverts='abc' AND outcome IS NULL"
+        )
+        .contains("queue_reverts")
+    );
+    assert!(
+        query_plan(
+            &db,
+            "SELECT id FROM queue WHERE target='a' AND upto='b' ORDER BY id"
+        )
+        .contains("queue_rollback")
+    );
+    assert!(
+        query_plan(
+            &db,
+            "SELECT by, decision FROM verdicts WHERE commit_sha='abc'"
+        )
+        .contains("verdicts_commit")
+    );
+    let conf_plan = query_plan(&db, "SELECT a, b FROM conflicts WHERE a='c1' OR b='c1'");
+    assert!(conf_plan.contains("conflicts_b") && !conf_plan.contains("SCAN conflicts"));
+    let res_plan = query_plan(
+        &db,
+        "SELECT id FROM changes WHERE id>='0000' AND id<'0001' LIMIT 2",
+    );
+    assert!(res_plan.contains("SEARCH changes") && !res_plan.contains("SCAN changes"));
+    let latest_open_plan = query_plan(
+        &db,
+        "SELECT v.change_id, v.commit_sha, v.seq, v.tree, v.base FROM versions v
+         JOIN changes c ON c.id=v.change_id WHERE c.state='open'
+         AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id) ORDER BY v.change_id",
+    );
+    assert!(latest_open_plan.contains("change_id=? AND seq=?"));
+    let attached = query_plan(
+        &db,
+        "SELECT id FROM changes WHERE attached=1 AND machine='m' AND dir_id='d' AND state='open' LIMIT 2",
+    );
+    assert!(attached.contains("origins_attached"), "{attached}");
+    let here = query_plan(
+        &db,
+        "SELECT id FROM changes WHERE attached=1 AND machine='m' AND state='open' AND git_dir IS NOT NULL",
+    );
+    assert!(here.contains("origins_attached"), "{here}");
+    let by_head = query_plan(
+        &db,
+        "SELECT change_id FROM versions WHERE head IS NOT NULL AND head IN ('a', 'b')",
+    );
+    assert!(
+        by_head.contains("versions_head") && !by_head.contains("SCAN "),
+        "{by_head}"
+    );
+    let events_plan = query_plan(
+        &db,
         "SELECT seq, time, kind, change_id, data FROM events
          WHERE seq>0 AND seq<=100 AND (change_id='c1' OR change_id IS NULL)
          ORDER BY seq LIMIT 100",
     );
     assert!(events_plan.contains("events_change_kind"));
+}
+
+#[test]
+fn trunk_landings_query_plans_avoid_table_scans() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    let cases = [
+        (
+            "live_version_spell",
+            "SELECT main_commit FROM trunk_landings
+             WHERE version='v1' AND change_id='c1' AND spell_live=1 AND spell_reverted_by IS NULL
+             ORDER BY step_no DESC, batch_ord DESC LIMIT 1",
+            "trunk_landings_ver",
+        ),
+        (
+            "version_live_commits",
+            "SELECT main_commit, step_no, on_first_parent FROM trunk_landings
+             WHERE version='v1' AND change_id='c1' AND reverted_by IS NULL
+             ORDER BY step_no, batch_ord",
+            "trunk_landings_ver",
+        ),
+        (
+            "change_landings_list",
+            "SELECT tl.version, tl.main_commit FROM trunk_landings tl
+             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             WHERE tl.change_id='c1' AND tl.spell_live=1
+             ORDER BY tl.step_no, tl.batch_ord",
+            "trunk_landings_change",
+        ),
+        (
+            "last_landing",
+            "SELECT tl.main_commit FROM trunk_landings tl
+             WHERE tl.change_id='c1' AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
+             ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1",
+            "trunk_landings_change",
+        ),
+        (
+            "undo_step",
+            "DELETE FROM trunk_landings WHERE step_no>10",
+            "trunk_landings_step",
+        ),
+        (
+            "undo_reverted_step",
+            "UPDATE trunk_landings SET reverted_by=NULL, reverted_step=NULL WHERE reverted_step>10",
+            "trunk_landings_rev_step",
+        ),
+        (
+            "undo_spell_reverted_step",
+            "UPDATE trunk_landings SET spell_reverted_by=NULL, spell_reverted_step=NULL
+             WHERE spell_reverted_step>10",
+            "trunk_landings_spell_rev_step",
+        ),
+        (
+            "undo_legacy_reverted_by_step",
+            "DELETE FROM reverted
+             WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE step_no>10)",
+            "trunk_landings_step",
+        ),
+        (
+            "undo_legacy_reverted_by_spell_step",
+            "DELETE FROM reverted
+             WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE spell_reverted_step>10)",
+            "trunk_landings_spell_rev_step",
+        ),
+    ];
+    for (name, sql, expected_idx) in cases {
+        let p = query_plan(&db, sql);
+        assert!(
+            p.contains(expected_idx) && !p.contains("SCAN "),
+            "{name}: expected {expected_idx} without SCAN, got: {p}"
+        );
+    }
 }
 
 // machine_id 与 Store::changed 优先命中进程内缓存；git.rest() 后规则变化会重新触发 same_rules 清理。

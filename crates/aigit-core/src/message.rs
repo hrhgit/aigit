@@ -68,9 +68,12 @@ impl CommitTrailers {
         let rollback_marked = !rollbacks.is_empty();
         let rollback_target = rollbacks.into_iter().last().filter(|s| !s.is_empty());
         let rollback_upto = rollback_uptos.into_iter().last().filter(|s| !s.is_empty());
+        let change = changes.into_iter().last().filter(|s| !s.is_empty());
+        let version = versions.into_iter().last().filter(|s| !s.is_empty());
+        let reverts = reverts.into_iter().filter(|s| !s.is_empty()).collect();
         Self {
-            change: changes.into_iter().last(),
-            version: versions.into_iter().last(),
+            change,
+            version,
             reverts,
             rollback_marked,
             rollback_target,

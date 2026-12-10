@@ -1,8 +1,9 @@
-//! Reachable trunk history queries (`step_batches`, `main_diff`, `first_parent_lca`)
-//! answered in-process via `gix` (`inside/history.rs`) with full `git` CLI parity.
-use super::{Git, Ident};
+//! Reachable trunk history queries (`step_batches`, `main_diff`, `first_parent_lca`,
+//! `verify_range_complete`) answered in-process via `gix` (`inside/history.rs`)
+//! with full `git` CLI parity.
+use super::{Git, Ident, is_id};
 use crate::error::Result;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// One commit read from reachable trunk history, carrying all of its parents.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,9 +29,14 @@ pub struct StepBatch {
 pub struct MainDiff {
     /// True when `from` is NOT an ancestor of `to` (main was rewritten/reset).
     pub rewritten: bool,
-    /// Commits in `fork..from` to undo before replaying `batches` (non-empty only
-    /// when `!rewritten && !full_replay` and `from` is off `to`'s first-parent line).
-    pub undone_commits: Vec<String>,
+    /// First-parent steps back from `from` to `fork` when `!rewritten && !full_replay`
+    /// (`0` for first-parent fast-forward).
+    pub fork_steps_back: u64,
+    /// Sorted list of commits strictly in `from..to` when `!rewritten` and
+    /// `batches` re-scans commits already reachable from `from` (side-branch
+    /// merge or `fork == None`). `None` when every commit in `batches` is
+    /// already in `from..to` (or when `rewritten`).
+    pub new_commit_ids: Option<Vec<String>>,
     /// True when a full replay from root of `to` is required (`rewritten`, or
     /// `from` and `to` share no first-parent commit).
     pub full_replay: bool,
@@ -52,7 +58,7 @@ pub(crate) fn topo_sort_batch(commits: Vec<StepCommit>, tip_id: &str) -> Vec<Ste
     let Some(&tip_idx) = by_id.get(tip_id) else {
         return commits;
     };
-    let mut state = vec![0u8; commits.len()]; // 0=unvisited, 1=visiting, 2=done
+    let mut state = vec![0u8; commits.len()];
     let mut order = Vec::with_capacity(commits.len());
     let mut stack: Vec<(usize, usize)> = vec![(tip_idx, 0)];
     state[tip_idx] = 1;
@@ -82,7 +88,76 @@ pub(crate) fn topo_sort_batch(commits: Vec<StepCommit>, tip_id: &str) -> Vec<Ste
     order.into_iter().filter_map(|i| slots[i].take()).collect()
 }
 
-fn parse_step_log(out: &str) -> Vec<StepCommit> {
+/// Partition the complete commit set `stop..tip_id` (or `root..tip_id`) into
+/// oldest-first first-parent `StepBatch`es in a single O(V + E) pass. Shared by
+/// both `gix` (`inside/history.rs`) and `git` CLI (`git/history.rs`).
+pub(crate) fn build_step_batches(
+    commits: Vec<StepCommit>,
+    stop: Option<&str>,
+    tip_id: &str,
+) -> Vec<StepBatch> {
+    if commits.is_empty() {
+        return Vec::new();
+    }
+    let mut by_id: HashMap<String, StepCommit> = HashMap::with_capacity(commits.len());
+    for c in commits {
+        by_id.insert(c.id.clone(), c);
+    }
+    let mut fp_chain = Vec::new();
+    let mut cur = Some(tip_id.to_string());
+    while let Some(id) = cur {
+        if stop == Some(id.as_str()) {
+            break;
+        }
+        let Some(c) = by_id.get(&id) else {
+            break;
+        };
+        let next = c.parents.first().cloned();
+        fp_chain.push(id);
+        cur = next;
+    }
+    fp_chain.reverse();
+
+    let mut batches = Vec::with_capacity(fp_chain.len());
+    for fp_id in fp_chain {
+        let Some(fp) = by_id.remove(&fp_id) else {
+            continue;
+        };
+        let first_parent = fp.parents.first().cloned();
+        if fp.parents.len() <= 1 {
+            batches.push(StepBatch {
+                tip_id: fp.id.clone(),
+                first_parent,
+                commits: vec![fp],
+            });
+            continue;
+        }
+        // Merge step: collect every commit still in `by_id` reachable from `fp`.
+        // Commits reachable from earlier steps or `stop` are already absent from `by_id`.
+        let mut stack: Vec<String> = fp.parents.clone();
+        let mut raw = vec![fp];
+        while let Some(pid) = stack.pop() {
+            if let Some(c) = by_id.remove(&pid) {
+                for gp in &c.parents {
+                    if by_id.contains_key(gp) {
+                        stack.push(gp.clone());
+                    }
+                }
+                raw.push(c);
+            }
+        }
+        let sorted = topo_sort_batch(raw, &fp_id);
+        batches.push(StepBatch {
+            tip_id: fp_id,
+            first_parent,
+            commits: sorted,
+        });
+    }
+    batches
+}
+
+/// Parse `git log -z --format=%H %P%n%an%n%ae%n%B` output into `StepCommit`s.
+pub(super) fn parse_step_log(out: &str) -> Vec<StepCommit> {
     let mut commits = Vec::new();
     for rec in out.split('\0') {
         let rec = rec.trim_start_matches(['\n', '\r']);
@@ -107,6 +182,17 @@ fn parse_step_log(out: &str) -> Vec<StepCommit> {
     commits
 }
 
+fn parse_cached_lca(raw: &str) -> Option<(String, u64, u64)> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut parts = raw.split(':');
+    let sha = parts.next()?.to_string();
+    let da = parts.next()?.parse::<u64>().ok()?;
+    let db = parts.next()?.parse::<u64>().ok()?;
+    Some((sha, da, db))
+}
+
 impl Git {
     /// Read one commit with all parents, author, and message.
     pub(crate) fn step_commit(&self, sha: &str) -> Result<StepCommit> {
@@ -129,28 +215,73 @@ impl Git {
     /// Highest common commit on the first-parent chains of `a` and `b`, or
     /// `None` if their first-parent chains have no commit in common.
     pub fn first_parent_lca(&self, a: &str, b: &str) -> Result<Option<String>> {
+        Ok(self.first_parent_lca_with_dist(a, b)?.map(|(id, _, _)| id))
+    }
+
+    /// Cached `(lca, dist_from_a, dist_from_b)` along first-parent chains.
+    pub(crate) fn first_parent_lca_with_dist(
+        &self,
+        a: &str,
+        b: &str,
+    ) -> Result<Option<(String, u64, u64)>> {
         if a == b {
-            return self.rev(a);
+            return Ok(self.rev(a)?.map(|id| (id, 0, 0)));
         }
-        if let Some(found) = self.inside(|lib| lib.first_parent_lca(a, b)) {
+        let cacheable = is_id(a) && is_id(b);
+        if cacheable {
+            let key = format!("fplca:{a}:{b}");
+            if let Some(raw) = self.facts.lock().unwrap().get(&key).cloned() {
+                return Ok(parse_cached_lca(&raw));
+            }
+        }
+        let res = self.compute_first_parent_lca(a, b)?;
+        if cacheable {
+            let mut map = self.facts.lock().unwrap();
+            match &res {
+                Some((lca, da, db)) => {
+                    map.insert(format!("fplca:{a}:{b}"), format!("{lca}:{da}:{db}"));
+                    map.insert(format!("fplca:{b}:{a}"), format!("{lca}:{db}:{da}"));
+                }
+                None => {
+                    map.insert(format!("fplca:{a}:{b}"), String::new());
+                    map.insert(format!("fplca:{b}:{a}"), String::new());
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    fn compute_first_parent_lca(&self, a: &str, b: &str) -> Result<Option<(String, u64, u64)>> {
+        if let Some(found) = self.inside(|lib| lib.first_parent_lca_with_dist(a, b)) {
             return Ok(found);
         }
         let (Some(aid), Some(bid)) = (self.rev(a)?, self.rev(b)?) else {
             return Ok(None);
         };
-        if aid == bid || self.is_first_parent_ancestor(&bid, &aid)? {
-            return Ok(Some(bid));
-        }
-        if self.is_first_parent_ancestor(&aid, &bid)? {
-            return Ok(Some(aid));
+        if aid == bid {
+            return Ok(Some((aid, 0, 0)));
         }
         let a_list = self.run(&["rev-list", "--first-parent", &aid])?;
+        let mut a_lines: Vec<&str> = Vec::new();
+        for (da, line) in a_list.lines().filter(|l| !l.is_empty()).enumerate() {
+            if line == bid {
+                return Ok(Some((bid, da as u64, 0)));
+            }
+            a_lines.push(line);
+        }
         let b_list = self.run(&["rev-list", "--first-parent", &bid])?;
-        let b_set: HashSet<&str> = b_list.lines().filter(|l| !l.is_empty()).collect();
-        Ok(a_list
+        let b_pos: HashMap<&str, u64> = b_list
             .lines()
-            .find(|l| !l.is_empty() && b_set.contains(l))
-            .map(str::to_string))
+            .filter(|l| !l.is_empty())
+            .enumerate()
+            .map(|(i, l)| (l, i as u64))
+            .collect();
+        for (da, line) in a_lines.into_iter().enumerate() {
+            if let Some(&db) = b_pos.get(line) {
+                return Ok(Some((line.to_string(), da as u64, db)));
+            }
+        }
+        Ok(None)
     }
 
     /// All commits reachable from `tip` and not reachable from `hidden` (if any),
@@ -196,7 +327,7 @@ impl Git {
     }
 
     /// First-parent steps after `stop` (or from root when `None`) up to `to`,
-    /// oldest first. When `stop` is `Some`, it must lie on `to`'s first-parent line.
+    /// oldest first, built in one single pass over `stop..to`.
     pub fn step_batches(&self, stop: Option<&str>, to: &str) -> Result<Vec<StepBatch>> {
         if let Some(s) = stop
             && s == to
@@ -206,60 +337,59 @@ impl Git {
         if let Some(batches) = self.inside(|lib| lib.step_batches(stop, to)) {
             return Ok(batches);
         }
-        let range = match stop {
-            Some(s) => format!("{s}..{to}"),
-            None => to.to_string(),
+        let Some(tip_id) = self.rev(to)? else {
+            return Ok(Vec::new());
         };
-        let out = self.run(&[
-            "log",
-            "-z",
-            "--first-parent",
-            "--reverse",
-            "--format=%H %P%n%an%n%ae%n%B",
-            &range,
-        ])?;
-        let fp_commits = parse_step_log(&out);
-        let mut batches = Vec::with_capacity(fp_commits.len());
-        for fp in fp_commits {
-            let first_parent = fp.parents.first().cloned();
-            if fp.parents.len() <= 1 {
-                batches.push(StepBatch {
-                    tip_id: fp.id.clone(),
-                    first_parent,
-                    commits: vec![fp],
-                });
-            } else {
-                let prev = fp.parents[0].as_str();
-                let commits = self.range_commits(Some(prev), &fp.id)?;
-                batches.push(StepBatch {
-                    tip_id: fp.id,
-                    first_parent,
-                    commits,
-                });
-            }
+        let stop_id = match stop {
+            Some(s) => self.rev(s)?,
+            None => None,
+        };
+        if stop_id.as_deref() == Some(tip_id.as_str()) {
+            return Ok(Vec::new());
         }
-        Ok(batches)
+        let range = match &stop_id {
+            Some(s) => format!("{s}..{tip_id}"),
+            None => tip_id.clone(),
+        };
+        let out = self.run(&["log", "-z", "--format=%H %P%n%an%n%ae%n%B", &range])?;
+        Ok(build_step_batches(
+            parse_step_log(&out),
+            stop_id.as_deref(),
+            &tip_id,
+        ))
     }
 
-    /// Inspect how `to` relates to `from` (`meta.last_main`) for reconciliation:
-    /// - Fast path: single non-merge step (`to.parents == [from]`) reads only `to`.
-    /// - Descendant on first-parent line: incremental `step_batches(Some(from), to)`.
-    /// - Descendant off first-parent line: undo `fork..from` and replay `fork..to`.
-    /// - Non-descendant (or missing `from`): `rewritten = true`, full replay `root..to`.
+    /// Verify every commit, tree, and blob newly introduced in `from..to` is
+    /// present in the object database before moving `refs/aigit/main`.
+    pub(crate) fn verify_range_complete(&self, from: &str, to: &str) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        if self.inside(|lib| lib.verify_range_complete(from, to)) == Some(true) {
+            return Ok(());
+        }
+        let range = format!("{from}..{to}");
+        let _ = self.run(&[
+            "rev-list",
+            "--objects",
+            "--missing=error",
+            "--count",
+            &range,
+        ])?;
+        Ok(())
+    }
+
+    /// Inspect how `to` relates to `from` (`meta.last_main`) for reconciliation.
     pub fn main_diff(&self, from: &str, to: &str) -> Result<MainDiff> {
         if from == to {
-            return Ok(MainDiff {
-                rewritten: false,
-                undone_commits: Vec::new(),
-                full_replay: false,
-                batches: Vec::new(),
-            });
+            return Ok(empty_diff());
         }
         let to_commit = self.step_commit(to)?;
         if to_commit.parents.len() == 1 && to_commit.parents[0] == from {
             return Ok(MainDiff {
                 rewritten: false,
-                undone_commits: Vec::new(),
+                fork_steps_back: 0,
+                new_commit_ids: None,
                 full_replay: false,
                 batches: vec![StepBatch {
                     tip_id: to_commit.id.clone(),
@@ -271,27 +401,23 @@ impl Git {
         let Some(from_id) = self.rev(from)? else {
             return Ok(MainDiff {
                 rewritten: true,
-                undone_commits: Vec::new(),
+                fork_steps_back: 0,
+                new_commit_ids: None,
                 full_replay: true,
                 batches: self.step_batches(None, &to_commit.id)?,
             });
         };
         if from_id == to_commit.id {
-            return Ok(MainDiff {
-                rewritten: false,
-                undone_commits: Vec::new(),
-                full_replay: false,
-                batches: Vec::new(),
-            });
+            return Ok(empty_diff());
         }
-        // Check first-parent LCA before general `is_ancestor`: when `from` lies
-        // on `to`'s first-parent line (the common fast-forward case), lockstep
-        // LCA finds `fork == from_id` in O(distance) without scanning older history.
-        let fork = self.first_parent_lca(&to_commit.id, &from_id)?;
-        if fork.as_deref() == Some(from_id.as_str()) {
+        let lca = self.first_parent_lca_with_dist(&to_commit.id, &from_id)?;
+        if let Some((ref fork, _, 0)) = lca
+            && fork == &from_id
+        {
             return Ok(MainDiff {
                 rewritten: false,
-                undone_commits: Vec::new(),
+                fork_steps_back: 0,
+                new_commit_ids: None,
                 full_replay: false,
                 batches: self.step_batches(Some(&from_id), &to_commit.id)?,
             });
@@ -299,29 +425,39 @@ impl Git {
         if !self.is_ancestor(&from_id, &to_commit.id)? {
             return Ok(MainDiff {
                 rewritten: true,
-                undone_commits: Vec::new(),
+                fork_steps_back: 0,
+                new_commit_ids: None,
                 full_replay: true,
                 batches: self.step_batches(None, &to_commit.id)?,
             });
         }
-        match fork {
-            Some(fork) => {
-                let mut undone_commits = self.range_commit_ids(&fork, &from_id)?;
-                undone_commits.sort();
-                let batches = self.step_batches(Some(&fork), &to_commit.id)?;
-                Ok(MainDiff {
-                    rewritten: false,
-                    undone_commits,
-                    full_replay: false,
-                    batches,
-                })
-            }
+        let mut new_ids = self.range_commit_ids(&from_id, &to_commit.id)?;
+        new_ids.sort();
+        match lca {
+            Some((fork, _, dist_from)) => Ok(MainDiff {
+                rewritten: false,
+                fork_steps_back: dist_from,
+                new_commit_ids: Some(new_ids),
+                full_replay: false,
+                batches: self.step_batches(Some(&fork), &to_commit.id)?,
+            }),
             None => Ok(MainDiff {
                 rewritten: false,
-                undone_commits: Vec::new(),
+                fork_steps_back: 0,
+                new_commit_ids: Some(new_ids),
                 full_replay: true,
                 batches: self.step_batches(None, &to_commit.id)?,
             }),
         }
+    }
+}
+
+fn empty_diff() -> MainDiff {
+    MainDiff {
+        rewritten: false,
+        fork_steps_back: 0,
+        new_commit_ids: None,
+        full_replay: false,
+        batches: Vec::new(),
     }
 }

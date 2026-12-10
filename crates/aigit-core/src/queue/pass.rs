@@ -101,7 +101,15 @@ pub(crate) fn pass_locked(
                 failpoint_prefix,
                 &mut land_idx,
             )? {
-                LandStep::Landed | LandStep::Raced => {
+                LandStep::Landed => {
+                    let (next_main, news) = store.record_main()?;
+                    cur_main = next_main;
+                    main_moved |= news;
+                    guard_landed_progress(store, &entry, &cand, &cur_main)?;
+                    restart = true;
+                    break;
+                }
+                LandStep::Raced => {
                     let (next_main, news) = store.record_main()?;
                     cur_main = next_main;
                     main_moved |= news;
@@ -116,6 +124,65 @@ pub(crate) fn pass_locked(
         }
     }
     Ok((cur_main, main_moved))
+}
+
+/// Hard anti-spin guard (K-11): if a landed revert left its target commit
+/// still live, or a landed candidate failed to settle its own queue entry,
+/// end the entry with error and stop immediately instead of spinning.
+fn guard_landed_progress(
+    store: &Store,
+    entry: &ActiveEntry,
+    cand: &str,
+    cur_main: &str,
+) -> Result<()> {
+    if entry.kind == Kind::Revert
+        && let Some(target) = entry.reverts.as_deref()
+        && store.is_live_landing(target)?
+    {
+        let msg = format!(
+            "撤回提交 {} 已落到主干，但目标落地 {} 仍被记为生效，停止排队",
+            super::rollback::short(cand),
+            super::rollback::short(target),
+        );
+        let detail = json!({"message": msg, "code": "reconcile", "infra": true});
+        let _ = super::state::end_entry(
+            store,
+            entry.id,
+            End {
+                outcome: "rejected",
+                reason: "error",
+                detail: &detail,
+                main_at: Some(cur_main),
+            },
+        );
+        return crate::error::err("reconcile", msg);
+    }
+    let still_active = crate::store::one::<i64>(
+        &store.db,
+        "SELECT 1 FROM queue WHERE id=?1 AND outcome IS NULL",
+        [entry.id],
+    )?
+    .is_some();
+    if still_active && cur_main == cand {
+        let msg = format!(
+            "候选提交 {} 已落到主干，但排队条目 {} 未结算，停止排队",
+            super::rollback::short(cand),
+            entry.id,
+        );
+        let detail = json!({"message": msg, "code": "reconcile", "infra": true});
+        let _ = super::state::end_entry(
+            store,
+            entry.id,
+            End {
+                outcome: "rejected",
+                reason: "error",
+                detail: &detail,
+                main_at: Some(cur_main),
+            },
+        );
+        return crate::error::err("reconcile", msg);
+    }
+    Ok(())
 }
 
 enum LandStep {

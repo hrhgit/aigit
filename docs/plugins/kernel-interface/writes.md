@@ -15,7 +15,7 @@
 | `dir` | object \| null | 否 | `null` | 工作目录对象，允许键 `machine`/`path`/`git_dir`/`id`（各为 string \| null） |
 | `head` | string \| null | 否 | `null` | 工作目录当时的 `HEAD` 提交号（空串视作 `null`） |
 
-回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。若主干历史里已有落这一版的待认落地缓存（`trunk_landings`），在同一次写入里补记成落地（及已有的撤回）并发 `landed`（只查索引，不扫 git 历史）。
+回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。若主干历史里已有落这一版的记录（`trunk_landings`），在同一次写入里按索引 `trunk_landings_ver` 补记投影（不扫 git 历史）：仅当该版此刻在主干上生效时发一次 `landed`；若该版在主干上早已被撤回，则补记已撤回记录而不发 `landed`/`reverted`（与版本先到、落地后到的结果及事件流一致）。
 
 会报的错码：`protocol`、`usage`、`invalid`（基线不在主干带 `data: {"base","main"}`）、`submodule`（`data: {"paths"}`）、`bad_name`、`path`、`closed`、`changed`（`data: {"latest"}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
@@ -93,11 +93,11 @@
 | `commit` | string | 是 | 无 | 要并进主干的提交（须已在仓库里） |
 | `expect` | object | 否 | 无 | 仅认 `main`（string，不能为 `null`）：当前主干须包含该提交（祖先检查） |
 | `merge` | bool | 否 | `false` | 主干不在 `commit` 第一父提交线上时，为 `true` 才做合并提交（否则报 `not_fast_forward`）；与 `shared: true` 互斥（报 `usage`） |
-| `shared` | bool | 否 | `false` | 共有主干推进：不拒收带落地说明行的提交；只要 `commit` 是当前主干的后代就直接前进到它，不要求主干在第一父提交线上、不做合并提交（非后代报 `not_fast_forward`）；与 `merge: true` 互斥 |
+| `shared` | bool | 否 | `false` | 共有主干推进：动主干引用前先校验 `main..commit` 的提交、树与文件对象齐全（缺失报 `git` 且主干不动，内置 git 库与纯 git 结果一致）；不拒收带落地说明行的提交；只要 `commit` 是当前主干的后代就直接前进到它，不要求主干在第一父提交线上、不做合并提交（非后代报 `not_fast_forward`）；与 `merge: true` 互斥 |
 | `message` | string | 否 | `"并入 <前12位>"` | 合并提交说明 |
 | `who` | Who \| null | 否 | 本机身份 | 合并提交作者（三段名字对象） |
 
-回答：`{"main": string, "from": string, "advanced": bool, "merged": bool}`。主干已包含 `commit` 时不动（`advanced: false`、`merged: false`），仍跑一遍 `pass`。
+回答：`{"main": string, "from": string, "advanced": bool, "merged": bool}`。主干已包含 `commit` 时不动（`advanced: false`、`merged: false`），仍跑一遍 `pass`。注意：返回前会在同一把 `queue.lock` 内继续跑 `pass`，若队列里有可落条目，回答里的 `main` 可能已经越过 `commit`（甚至 `advanced: false` 时 `main != from`）。
 
 会报的错码：`protocol`、`usage`、`not_found`、`changed`（`data: {"main"}`）、`landing_outside`（`data: {"commits","main"}`）、`not_fast_forward`（`data: {"main"}`）、`unrelated`（`data: {"main"}`）、`conflict`（`data: {"paths","main"}`）、`main_moved`、`bad_name`、`path`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 

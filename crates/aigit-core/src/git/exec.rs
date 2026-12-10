@@ -151,6 +151,16 @@ impl Git {
     ) -> Result<std::process::Child> {
         self.started.fetch_add(1, Ordering::SeqCst);
         let mut c = self.command();
+        // Disable GPG signature verification output globally so `git log` /
+        // `show` never inject `gpg:` lines into machine-parsed output when the
+        // user enables `log.showSignature=true`. Skip for `git config` so config
+        // queries still read the repository's real value.
+        let is_config = args
+            .first()
+            .is_some_and(|a| a.as_ref() == std::ffi::OsStr::new("config"));
+        if !is_config {
+            c.arg("-c").arg("log.showSignature=false");
+        }
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, v) in envs {
             c.env(k, v);
