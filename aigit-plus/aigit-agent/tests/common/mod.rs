@@ -324,12 +324,26 @@ impl Scene {
         entries
     }
 
-    /// Snapshot `queue ls --all --json` for polling/diagnostics.
+    /// Snapshot `queue ls --all --json` for polling/diagnostics without kicking runners.
     fn queue_snapshot(&self) -> Value {
         let mut cmd = Command::new(bin_dir().join("aigit"));
         cmd.arg("-C")
             .arg(&self.repo)
             .args(["queue", "ls", "--all", "--json"]);
+        self.env(&mut cmd);
+        cmd.env("AIGIT_NO_RUNNER", "1");
+        let Ok(out) = cmd.output() else {
+            return Value::Null;
+        };
+        serde_json::from_slice(&out.stdout).unwrap_or_default()
+    }
+
+    /// Run `aigit -C repo queue run --json` and return its parsed answer.
+    fn queue_run_snapshot(&self) -> Value {
+        let mut cmd = Command::new(bin_dir().join("aigit"));
+        cmd.arg("-C")
+            .arg(&self.repo)
+            .args(["queue", "run", "--json"]);
         self.env(&mut cmd);
         let Ok(out) = cmd.output() else {
             return Value::Null;
@@ -337,9 +351,15 @@ impl Scene {
         serde_json::from_slice(&out.stdout).unwrap_or_default()
     }
 
-    /// Wait (up to [`WAIT_LIMIT`]) until no landing request is still open.
+    /// Wait (up to [`WAIT_LIMIT`]) until no landing request is still open,
+    /// `spread` has caught up idle work directories, and background center
+    /// runners have released their locks.
     pub fn settle(&self) {
         wait_for_ok("queue to settle", || {
+            let run = self.queue_run_snapshot();
+            if run["running"] != false {
+                return Err(format!("queue run={run}"));
+            }
             let value = self.queue_snapshot();
             let busy = value["entries"]
                 .as_array()
@@ -352,6 +372,20 @@ impl Scene {
                 Err(format!("queue={value}"))
             }
         });
+        wait_center_idle(&self.data(), &[], WAIT_LIMIT);
+    }
+
+    /// Wait until all due `on-event` plugin deliveries finish and center locks clear.
+    pub fn drain_plugins(&self) {
+        wait_for_ok("plugin run to finish", || {
+            let out = self.aigit(&self.repo, &["plugin", "run"]);
+            if out["running"] == false {
+                Ok(())
+            } else {
+                Err(format!("plugin run={out}"))
+            }
+        });
+        wait_center_idle(&self.data(), &[], WAIT_LIMIT);
     }
 
     /// The newest version of the directory's change.

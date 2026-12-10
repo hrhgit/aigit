@@ -82,8 +82,8 @@ impl Drop for FakeAgy {
 }
 
 fn handle_conn(mut stream: TcpStream, expected: &str, out: &Arc<Mutex<Vec<RecordedReq>>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let mut reader = BufReader::new(stream.try_clone().unwrap());
 
     let mut req_line = String::new();

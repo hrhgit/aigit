@@ -314,7 +314,7 @@ fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
     assert!(scene.agent_status("a")["idle"].is_u64());
 
     scene.settle();
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     common::wait_for("rejected landing wake", || {
         fake.count() > 0 && scene.agent_status("a")["woken"].is_object()
     });
@@ -341,7 +341,8 @@ fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
     assert!(scene2.agent_status("b")["idle"].is_u64());
     scene2.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
     assert!(scene2.stop("a", "sa", Some(0), false).is_null());
-    scene2.aigit(&scene2.repo, &["plugin", "run"]);
+    scene2.settle();
+    scene2.drain_plugins();
     common::wait_for("main conflict wake", || {
         fake2.count() > 0 && scene2.agent_status("b")["woken"].is_object()
     });
