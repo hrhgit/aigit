@@ -10,15 +10,8 @@ use std::time::{Duration, Instant};
 pub use crate::cmd::{Fetched, Ran, aigit_command, aigit_json, run_aigit, run_aigit_raw};
 
 /// 不登记在 `aigit.preLand`、`aigit.onEvent` 里也要问一问的插件（比如合并驱动只登记在
-/// git 的配置里，服务器上 `upstream` 也不登记在钩子里）。PATH 上没有这个程序就算没装。
-pub const KNOWN_PLUGINS: [&str; 6] = [
-    "agent",
-    "test",
-    "crosscheck",
-    "bigfile",
-    "mergedriver",
-    "upstream",
-];
+/// git 的配置里）。PATH 上没有这个程序就算没装。
+pub const KNOWN_PLUGINS: [&str; 5] = ["agent", "test", "crosscheck", "bigfile", "mergedriver"];
 
 /// 一个改动最多列多少个文件。
 const MAX_FILES: usize = 200;
@@ -335,17 +328,10 @@ impl Source {
     }
 }
 
-/// 插件虽然回报 `installed: false`（例如未跑 `install --server` 的裸服务器，或触发
-/// `not_installed` / `role_conflict` 警报的客户端），只要它有活跃警报、留存话、信箱、
-/// 机器、请求或明确启用的多机角色，就不按 Missing 丢弃（S14）。
+/// 插件虽然回报 `installed: false`，只要它有活跃警报或留存话，就不按 Missing 丢弃。
 fn plugin_has_live_state(v: &Value) -> bool {
     let non_empty = |k: &str| v[k].as_array().is_some_and(|a| !a.is_empty());
-    non_empty("alarms")
-        || non_empty("held")
-        || non_empty("mail")
-        || non_empty("machines")
-        || non_empty("requests")
-        || matches!(v["role"].as_str(), Some("server" | "client"))
+    non_empty("alarms") || non_empty("held")
 }
 
 const LANDING_FORMAT: &str = "--format=%H%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Version,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Machine,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Agent,valueonly,separator=%x1d)%x1f%N%x1e";
@@ -470,22 +456,19 @@ mod tests {
     }
 
     #[test]
-    fn installed_false_with_live_alarms_or_server_role_is_not_treated_as_missing() {
+    fn installed_false_with_live_alarms_or_held_is_not_treated_as_missing() {
         assert!(!plugin_has_live_state(&json!({
-            "ok": true, "installed": false, "role": "none", "alarms": [], "held": []
+            "ok": true, "installed": false, "alarms": [], "held": []
         })));
         assert!(plugin_has_live_state(&json!({
-            "ok": true, "installed": false, "role": "server",
-            "alarms": [{"kind": "mail:aborted:1", "text": "x", "since": 1}],
-            "mail": [], "machines": []
+            "ok": true, "installed": false,
+            "alarms": [{"kind": "failing", "text": "x", "since": 1}],
+            "held": []
         })));
         assert!(plugin_has_live_state(&json!({
-            "ok": true, "installed": false, "role": "client",
-            "alarms": [{"kind": "not_installed", "text": "x", "since": 1}]
-        })));
-        assert!(plugin_has_live_state(&json!({
-            "ok": true, "installed": false, "role": "server",
-            "alarms": [], "mail": [], "machines": []
+            "ok": true, "installed": false,
+            "alarms": [],
+            "held": [{"key": "k", "dir": "/w", "reason": "no_agent", "since": 1}]
         })));
     }
 }

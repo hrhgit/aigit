@@ -440,21 +440,12 @@ fn started_from_removable_worktree_survives_worktree_removal() {
     assert_eq!(dir_of(&dirs(&state), &b)["files"], json!(["f.txt"]));
 }
 
-/// 已关闭落地的三段名字、超出 landings 窗口的 culprit 归因、以及 `KNOWN_PLUGINS` 里的 `upstream`。
+/// 已关闭落地的三段名字与超出 landings 窗口的 culprit 归因。
 #[test]
-fn closed_landing_who_old_culprit_and_upstream_plugin_are_shown() {
-    let lab = Lab::new("who-culprit-up");
+fn closed_landing_who_and_old_culprit_are_shown() {
+    let lab = Lab::new("who-culprit");
     lab.git(&lab.repo(), &["config", "aigit.machineName", "workbox"]);
     lab.git(&lab.repo(), &["config", "aigit-web.landings", "1"]);
-    lab.fake_plugin(
-        "upstream",
-        &json!({
-            "ok": true, "installed": true,
-            "alarms": [{"kind": "mail:aborted:1", "text": "信 1 中断", "since": 10}],
-            "held": []
-        })
-        .to_string(),
-    );
 
     // 第一次落地（带 AIGIT_AGENT），落地后改动保持打开（或再发第二版）；另一次落地并关闭。
     let a = lab.connect("a");
@@ -514,23 +505,6 @@ fn closed_landing_who_old_culprit_and_upstream_plugin_are_shown() {
     let cl = &state["main"]["tests"]["failures"][0]["culprit_landing"];
     assert_eq!(cl["commit"], old_landing, "{cl}");
     assert_eq!(cl["change"]["change"], a_change, "{cl}");
-
-    // 3. KNOWN_PLUGINS 包含 upstream，未挂钩子也能汇总其报警。
-    let up = state["plugins"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["name"] == "upstream")
-        .expect("upstream 应在 plugins 列表里");
-    assert_eq!(up["state"], "ok", "{up}");
-    assert!(
-        state["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["plugin"] == "upstream" && x["kind"] == "mail:aborted:1"),
-        "upstream 报警应进入总览 alarms：{state}"
-    );
 }
 
 /// 0 个本机开放改动时，本机机器仍从内核拿到真实 `machine_id`，且未知机器改动不会被 `None == None` 误标 `local: true`。

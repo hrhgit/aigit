@@ -169,8 +169,8 @@ fn revert(req: &Value) -> Result<Plan, String> {
     Ok(Plan::new(args, true))
 }
 
-/// 经 `aigit_plugin_kit::aigit::send_tell_with` 给目录或改动挂一句话：
-/// - 传 `change` 时按改动自动路由（本机走 `agent tell --paths-from -`，远端走 `aigit upstream at --stdin`）；
+/// 经 `aigit_plugin_kit::aigit::send_tell_with` 给本机目录或改动挂一句话：
+/// - 传 `change` 时按改动定位本机目录走 `agent tell --paths-from -`；
 /// - 传 `dir` 时核对目录在 `aigit dirs` 里再走本机 `agent tell --paths-from -`。
 ///
 /// 每句话一个新键，不顶掉之前挂的。
@@ -220,7 +220,6 @@ fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
             version: None,
             main: None,
         },
-        allow_remote: true,
     };
     let report = send_tell_with(&source.cwd, &tell_req, |cwd, args, input| {
         run_aigit_raw(cwd, args, input, source.timeout)
@@ -230,13 +229,6 @@ fn run_tell(source: &Source, req: &Value) -> (u16, Value) {
     match report.outcome {
         TellOutcome::Delivered { .. } => {
             out["ok"] = json!(true);
-            (200, out)
-        }
-        TellOutcome::Queued { mail_id, .. } => {
-            out["ok"] = json!(true);
-            out["message"] = json!(format!(
-                "已放进远端机器信箱（第 {mail_id} 号信），对方同步后交给那里的 agent"
-            ));
             (200, out)
         }
         other => tell_failure(out, other),
@@ -264,9 +256,9 @@ fn tell_failure(out: Value, other: TellOutcome) -> (u16, Value) {
                 "知道就行的附注要挂在文件上（paths）；不挂文件的只能是要它办的事".to_string()
             }
             TellOutcome::DirGone => "改动对应的工作目录已经没了".to_string(),
-            TellOutcome::DirRemote => "目录在别的机器上，没能经 aigit-upstream 投递".to_string(),
+            TellOutcome::DirRemote => "改动对应的工作目录在别的机器上，本机无法送达".to_string(),
             TellOutcome::DirUnknown => "没找到这个改动的工作目录".to_string(),
-            TellOutcome::Delivered { .. } | TellOutcome::Queued { .. } => unreachable!(),
+            TellOutcome::Delivered { .. } => unreachable!(),
         });
     failed(out, &code, with_path_hint(message))
 }
@@ -288,7 +280,7 @@ fn parse_tell_target(source: &Source, req: &Value) -> Result<TellChoice, String>
     let dirs = listed.value["dirs"].as_array().cloned().unwrap_or_default();
     if dir.is_empty() || !dirs.iter().any(|d| d["dir"] == dir) {
         return Err(format!(
-            "{dir} 不是这台机器上用着 aigit 的工作目录（aigit dirs 里没有）；别的机器上的目录请传 change 经 aigit-upstream 投递"
+            "{dir} 不是这台机器上用着 aigit 的工作目录（aigit dirs 里没有）"
         ));
     }
     Ok(TellChoice::LocalDir(dir.to_string()))
