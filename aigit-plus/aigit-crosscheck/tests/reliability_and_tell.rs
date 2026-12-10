@@ -178,6 +178,99 @@ fn uninstall_clears_told_todos_before_removing_on_event() {
 }
 
 #[test]
+fn uninstall_holds_lock_across_unregister_so_in_flight_on_event_does_not_retell() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let lab = Lab::new("uninstall-lock-race");
+    lab.install_mock_agent();
+    lab.crosscheck(&["install"]);
+    let (a, b) = (lab.connect("a"), lab.connect("b"));
+    lab.write(&a, "src/lib.rs", "pub fn keep_me() {}\n");
+    lab.publish(&a);
+    lab.write(&b, "src/extra.rs", "fn extra() {\n    old_helper();\n}\n");
+    lab.publish(&b);
+    lab.land(&a);
+    lab.check();
+
+    // 持住 `check.lock`，并发拉起 `uninstall` 与 `on-event`；放开后无论谁先拿到锁，
+    // 卸载完最终都不得残留未撤清的 `--todo` 或 `held`。
+    let lock_path = lab.data_dir().join("crosscheck").join("check.lock");
+    let held_lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    held_lock.lock().unwrap();
+
+    let aigit_exe = common::aigit_bin();
+    let mut un_cmd = lab.command(common::CROSSCHECK, &lab.repo());
+    let un_child = un_cmd
+        .env("AIGIT_EXE", aigit_exe)
+        .args(["uninstall", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ev_cmd = lab.command(common::CROSSCHECK, &lab.repo());
+    let mut ev_child = ev_cmd
+        .env("AIGIT_EXE", aigit_exe)
+        .arg("on-event")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ev_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"kind\":\"version\"}\n")
+        .unwrap();
+
+    drop(held_lock);
+    let limit = aigit_plugin_kit::testing::WAIT_LIMIT;
+    let un_out = aigit_plugin_kit::testing::wait_child_output("uninstall", un_child, limit);
+    let ev_out = aigit_plugin_kit::testing::wait_child_output("on-event", ev_child, limit);
+    assert!(
+        un_out.status.success(),
+        "uninstall: {} {}",
+        String::from_utf8_lossy(&un_out.stdout),
+        String::from_utf8_lossy(&un_out.stderr)
+    );
+    assert!(
+        ev_out.status.success(),
+        "on-event: {} {}",
+        String::from_utf8_lossy(&ev_out.stdout),
+        String::from_utf8_lossy(&ev_out.stderr)
+    );
+
+    let log = lab.agent_log();
+    let last_clear = log
+        .rfind("args=tell --key aigit-crosscheck:todo:src/extra.rs --clear")
+        .unwrap_or_else(|| panic!("expected --clear in log:\n{log}"));
+    assert!(
+        !log[last_clear..].contains("--todo"),
+        "uninstall 之后并发 on-event 不得再补发 --todo：\n{log}"
+    );
+    assert_eq!(lab.status()["installed"], false);
+    assert_eq!(lab.status()["held"], serde_json::json!([]));
+
+    // 确定性验证：已卸载后滞后的 `on-event` 绝不重发 `--todo`。
+    let before = lab.agent_log();
+    let aigit_str = aigit_exe.to_str().unwrap();
+    let late = lab.exec(
+        common::CROSSCHECK,
+        &lab.repo(),
+        &["on-event"],
+        &[("AIGIT_EXE", aigit_str)],
+        Some(b"{\"kind\":\"version\"}\n"),
+    );
+    assert_eq!(late.code, 0, "late on-event failed: {}", late.err);
+    assert_eq!(&lab.agent_log()[before.len()..], "");
+}
+
+#[test]
 fn corrupt_state_recovers_persists_flag_and_clears_orphan_todos() {
     let lab = Lab::new("corrupt-recover");
     let b = lab.connect("b");

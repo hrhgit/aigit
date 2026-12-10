@@ -64,8 +64,12 @@ fn dispatch(cli: &Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Install | Cmd::Uninstall => {
             let on = matches!(cli.cmd, Cmd::Install);
+            let _lock = if !on && (state::exists(&repo) || repo.on_event(NAME)?) {
+                Some(state::lock(&repo)?)
+            } else {
+                None
+            };
             if !on && state::exists(&repo) {
-                let _lock = state::lock(&repo)?;
                 let (mut st, quarantined) = state::load(&repo, true)?;
                 st.held.clear();
                 tell::clear_all_told(&repo, &mut st, quarantined);
@@ -79,7 +83,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
             } else {
                 format!("aigit-crosscheck：已从 {keys} 撤掉登记")
             };
-            g.say(repo.set_registered_points(NAME, REGISTER_POINTS, on)?, text);
+            let out = repo.set_registered_points(NAME, REGISTER_POINTS, on)?;
+            drop(_lock);
+            g.say(out, text);
         }
         Cmd::Status => {
             let s = report::collect(&repo)?;
@@ -105,7 +111,7 @@ fn dispatch(cli: &Cli) -> Result<()> {
                 })
             });
             if wanted {
-                check::run(&repo)?;
+                check::run_if_installed(&repo)?;
             }
         }
     }

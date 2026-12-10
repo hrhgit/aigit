@@ -31,7 +31,19 @@ pub struct CheckReport {
 
 /// 检查一遍并记下。
 pub fn run(repo: &Repo) -> Result<CheckReport> {
+    Ok(run_inner(repo, false)?.expect("unconditional check returns report"))
+}
+
+/// 仅在插件仍登记于 `aigit.onEvent` 时持锁检查并记下，避免与并发 `uninstall` 竞态重发提醒。
+pub fn run_if_installed(repo: &Repo) -> Result<Option<CheckReport>> {
+    run_inner(repo, true)
+}
+
+fn run_inner(repo: &Repo, require_installed: bool) -> Result<Option<CheckReport>> {
     let _lock = state::lock(repo)?;
+    if require_installed && !repo.on_event(crate::NAME)? {
+        return Ok(None);
+    }
     let (mut st, quarantined) = state::load(repo, true)?;
     let initial_main = repo.main_commit()?;
     let changes = if initial_main.is_some() {
@@ -63,14 +75,14 @@ pub fn run(repo: &Repo) -> Result<CheckReport> {
     let tell_enabled = repo.config_bool("aigit-crosscheck.tell", true)?;
     tell::sync(repo, &mut st, &changes, quarantined, tell_enabled)?;
     state::save(repo, &st)?;
-    Ok(CheckReport {
+    Ok(Some(CheckReport {
         ok: true,
         main,
         changes: changes.len(),
         active: st.hits.iter().filter(|h| h.active).count(),
         new: new.len(),
         problems,
-    })
+    }))
 }
 
 /// 三种检查（名字、签名、唯一编号），给出这一次找到的全部命中。
