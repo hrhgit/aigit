@@ -30,7 +30,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | `aigit-web` | 网页总览与操作入口 | 是 | `web.md` |
 | `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 默认不装 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
-| `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存（2026-12-10 的方案，第一版在做，还没有代码） | 没定 | `disk.md` |
+| `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存（第一版已做，第二版未做） | 没定 | `disk/README.md` |
 
 ## 一圈怎么转
 

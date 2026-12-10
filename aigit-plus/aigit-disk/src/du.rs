@@ -87,14 +87,9 @@ fn build_dir_row(
     Ok((row, tracked.bytes, ignored.bytes, untracked.bytes))
 }
 
-/// 收集 `aigit disk du --json` 的完整报告。
-pub fn collect(repo: &Repo) -> Result<Value> {
-    let cfg = Config::load(repo)?;
-    let discover = find::discover_all(repo, &cfg)?;
-    let procs = platform::list_processes();
-    let changes_by_dir = query_aigit_changes(repo);
-    let main_commit = repo.main_commit()?;
-
+fn measure_all_caches(
+    discover: &find::DiscoverResult,
+) -> Result<(DirMap<bool>, Vec<MeasuredCache>)> {
     let mut held_map: DirMap<bool> = DirMap::new();
     let mut all_measured: Vec<MeasuredCache> = Vec::new();
     for wt in &discover.worktrees {
@@ -110,6 +105,17 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             all_measured.push(m);
         }
     }
+    Ok((held_map, all_measured))
+}
+
+/// 收集 `aigit disk du --json` 的完整报告。
+pub fn collect(repo: &Repo) -> Result<Value> {
+    let cfg = Config::load(repo)?;
+    let discover = find::discover_all(repo, &cfg)?;
+    let procs = platform::list_processes();
+    let changes_by_dir = query_aigit_changes(repo);
+    let main_commit = repo.main_commit()?;
+    let (held_map, all_measured) = measure_all_caches(&discover)?;
 
     let mut tracker = SpaceTracker::new(true);
     for wt in &discover.worktrees {
