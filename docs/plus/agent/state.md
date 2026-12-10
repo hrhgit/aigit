@@ -4,10 +4,10 @@
 
 状态存在仓库数据目录 `<data>/agent/` 下，文件名按规范工作目录路径散列（`<hash>`）：
 
-1. **`dirs/<hash>.json`**（格式号 `8`）：唯一的 `DirState` 类型，分 `session`、`repo`、
+1. **`dirs/<hash>.json`**（格式号 `9`）：唯一的 `DirState` 类型，分 `session`、`repo`、
    `landing`、`inbox` 四组。`session.holds` 统一保存本目录与访客占位（每条唯一到期时间
-   `until`，后台来源记 `tool_id -> Pending | Confirmed`）；`inbox.notes`（JSON 键名
-   保持 `"words"`）存全部待说的话。不持久化警报列表或 `stale_since`。
+   `until`，后台来源记 `tool_id -> Pending | Confirmed`）；`inbox.notes` 存全部待说的话。
+   不持久化警报列表或 `stale_since`。
 2. **`dirs/<hash>.seen.json`**：只给 hook 用的侧车（按 agent 记的 `seen`、`writers`
    与 LRU 顺序），带 `session` 与单调代际 `session_gen`。`lock_light` 懒加载它，
    不碰 `seen`/`writers` 的 hook 零侧车 I/O；`status` 不读它，`on-event` 按需读。
@@ -18,7 +18,7 @@
 清空 `seen`/`writers`/`agents`/`last_files`/`holds`/`agent_heads` 并标记侧车与 `looklog`
 重置；`Session::clear_on_end` 同步清零 `wake_to`；写主状态前先同步更新或删掉侧车与
 `looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。`landing.check_failed`
-（按检查种类记失败集合，过渡兼容旧版布尔 `true`）与 `check_failed_landed` 属于目录当前未落地
+（按检查种类记失败集合）与 `check_failed_landed` 属于目录当前未落地
 改动的检查状态，换会话不清零，直到全部失败种类通过、后续落地、改动关闭或回到与主干一致时才清。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
@@ -27,20 +27,18 @@
 ## 一条读路径与损坏重建
 
 hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `scan_all`，
-返回四种结果：
+返回三种结果：
 
 - **`Ok(Box<DirState>)`**：当前格式有效状态；
-- **`OldFormat { format, dir }`**：读得出、字段符合旧版结构且格式号低于当前 `FORMAT`（`1..FORMAT`）
-  的状态文件；`status` 不报损坏，下次该目录 hook 运行时悄悄重建为新格式（已删目录的旧格式仍照常清理）；
 - **`Missing`**：文件不存在或并发被删，不算损坏；
-- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON、不支持的格式号（`0` 或高于 `FORMAT`）、
-  字段对不上新旧任何一版或目录不匹配，才算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
+- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON、非当前格式号（不等于 `FORMAT`）、
+  字段不匹配或目录不匹配，均算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
 
 **`corrupt_state` 警报与自动重建**：
 - 存在损坏文件时，`aigit agent status` 在 `--json` 与文字输出里都报仓库级
   `corrupt_state` 警报（必填 `since`，取最早损坏文件修改时间）。
-- 下一次任意 hook（含 `SessionStart`）或 `on-event` 运行时，损坏文件会被自动重建或清理
-  （活工作目录的损坏状态直接移走重建、已删目录的损坏状态连同侧车一并清理），
+- 下一次任意 hook（含 `SessionStart`）或 `on-event` 运行时，损坏文件会在调试日志（stderr）记一句后
+  被自动重建或清理（活工作目录的损坏状态直接移走重建、已删目录的损坏状态连同侧车一并清理），
   确保警报在下次触发后真正消失，不会长期滞留。
 
 ## 清理
@@ -49,7 +47,6 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 - 对工作目录已不存在的条目，无条件删除其主状态、侧车 `.seen.json`、`looklog`、
   锁文件 `.lock` 与残留 `*.tmp`；
-- 过渡兼容：顺手清理旧版占位机制遗留的 `*.hold`（集中在一处，待各仓库无 `*.hold` 后删除）；
 - 活工作目录通过 `<common>/worktrees/*/gitdir` 核对保护，超过 1 小时的残留 `*.tmp` 一并清理；
 - 已删目录的未落地改动归内核 `aigit status` 管，本插件省略该目录也不报 `session_ended`。
 
@@ -59,7 +56,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 - **原子写**：经 `fsutil::write_private_atomic` 写唯一临时文件再改名换上。
   hook 不等落盘；`tell`、`on-event` 返回前落盘。
 - **读写错误不吞**：主文件与侧车的非 `NotFound` 磁盘错误一律向上报错，不拿空白状态覆盖活文件；
-  仅 JSON 损坏或旧格式时重建并置 `recovered = true`。
+  仅 JSON 损坏或格式号不匹配时重建并置 `recovered = true`。
 
 ## 配置
 

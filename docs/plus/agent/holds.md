@@ -10,8 +10,7 @@
 - **单一到期时间**：每条占位只有一个到期时间 `until`（Unix 秒），本地与内核共用；
   配置 `backgroundHold = 0` 或 `foregroundHold = 0` 时立即放掉对应占位。
 - **后台来源跟踪（`BgState`）**：后台占位按 `tool_id -> Pending | Confirmed`
-  记录来源（状态文件对旧格式 `"provisional"` 留有一处过渡兼容 alias，
-  待格式号升级后删除）。无 id 的 `BeforeTool` 按 `call:<seq>` 记，防止无关
+  记录来源。无 id 的 `BeforeTool` 按 `call:<seq>` 记，防止无关
   `AfterTool` 误放。
 - **批量升格**：多个未闭合的前台占位跨过 `BeforeModel` 升格为后台占位时，
   只调一次 `aigit hold`。

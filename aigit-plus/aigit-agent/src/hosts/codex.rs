@@ -14,6 +14,7 @@ pub struct Codex;
 
 const SHELL_TOOLS: &str = "Bash bash shell shell_command exec_command local_shell";
 
+/// 非过渡代码：兼容 Codex 宿主发出的 Claude 风格编辑工具名（属外部宿主接口差异，非旧版 aigit 格式）。
 const CLAUDE_COMPAT_EDIT_TOOLS: &str = "Edit Write MultiEdit NotebookEdit";
 
 const READ_ONLY_TOOLS: &str = "read_file list_dir grep_files find_files view_image web_search

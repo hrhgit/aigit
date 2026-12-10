@@ -156,7 +156,7 @@ pub fn uninstall(repo: &Repo) -> Result<bool> {
         let section = format!("merge.{NAME}");
         let pattern = format!("^merge\\.{NAME}\\.");
         if repo.config_local_regexp(&pattern)?.is_empty() {
-            // 新版 git 在最后一个键 unset 后会自动删掉空节；旧版可能留空节头，这里尽力清掉。
+            // 非过渡代码：不同版本 git 的行为差异（新版在最后一个键 unset 后自动删空节，旧版 git 可能留空节头）。
             let _ = repo.run(&["config", "--local", "--remove-section", &section]);
         }
     }

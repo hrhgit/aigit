@@ -10,7 +10,7 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 两种时候说：改到话挂着的文件时，和这一轮做完时。
 
 - **唯一队列 `inbox.notes`**：核心的话、别的插件经 `tell` 交的话、主检出写入警告等
-  一次性附注全部存成 `Note` 放在 `inbox.notes` 里（状态文件 JSON 键名仍为 `"words"`）。
+  一次性附注全部存成 `Note` 放在 `inbox.notes` 里。
 - **统一按宿主能力投递**：本次 hook 宿主能带回 `Context` 就当场送出；带不回
   （如 `agy` 的 `PostToolUse`）就留在 `inbox.notes` 里，留到该 agent 下一个能带话的
   hook（如 `agy` 下一次 `PreInvocation`）说。
@@ -72,7 +72,7 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 | `session_ended` | `session.ended` 非空，且仍有未完成待办、未落地改动、在途落地或主干冲突 |
 | `waiting` | 最早的未完成待办距今和距 `last_hook` 均达到 `alarmAfter` |
 | `unlanded` | 会话未结束、已空闲且有未落地改动（无在途落地与冲突），静默达到 `alarmAfter` |
-| `corrupt_state` | 仓库级警报：存在坏 JSON、不支持格式号或字段无效的状态文件（可读的旧格式不算损坏，必填 `since`，见 [state.md](state.md)） |
+| `corrupt_state` | 仓库级警报：存在坏 JSON、非当前格式号或字段无效的状态文件（必填 `since`，见 [state.md](state.md)） |
 
 ## 措辞与宿主回话能力
 

@@ -51,10 +51,10 @@
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit web install` | 经 `aigit plugin add web --status` 把 `web` 登记到 `aigit.status`（不自动起服务；幂等，加 `--json` 输出 `ok`、`installed`、`changed`；若留有旧版 `onEvent` 登记会顺手撤掉） |
+| `aigit web install` | 经 `aigit plugin add web --status` 把 `web` 登记到 `aigit.status`（不自动起服务；幂等，加 `--json` 输出 `ok`、`installed`、`changed`） |
 | `aigit web uninstall` | 服务在跑时先停掉，再从 `aigit.status` 撤掉登记（加 `--json` 输出 `ok`、`installed`、`changed`、`stopped`） |
-| `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`）。若仓库留有旧版登记的 `aigit.onEvent = web`，顺手撤掉 |
-| `aigit web stop` | 带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉；同时撤掉旧版遗留的 `aigit.onEvent = web` |
+| `aigit web start` | 没在跑就在后台起一个服务，等它整理出第一份总览、写好 `server.json` 再返回，给出 `url`。已经在跑（或正在启动）就等其就绪后给出地址（`started: false`） |
+| `aigit web stop` | 带着口令请服务自己退出（立即终止监听线程的 `aigit events --wait`），5 秒不退（或仍在启动窗口）就杀掉 |
 | `aigit web status` | 是否已登记（`installed`）、在不在跑、是否正在启动（`starting`）、地址、进程号、推到第几个事件、连着几个页面。照插件的约定带 `alarms`（服务已就绪却问不通时有一条 `unreachable`）和 `held`（总是空的） |
 
 每个仓库一个服务：靠数据目录下 `web/server.lock` 的文件锁保证只有一个，锁跟着进程走。占锁后先写 `"state": "starting"` 和当前进程号到 `web/server.json`（用带进程号的临时文件 `sync_all` 后改名），整理完第一份总览再写成 `"state": "ready"` 和地址、口令；`start`、`stop`、`status` 在启动窗口里按真实进程号处理，不读崩溃留下的旧 `server.json`。日志在 `web/server.log`。服务不登记 `aigit.onEvent`，停服后没有事件钩子空跑。
@@ -95,7 +95,7 @@
 - `seq`：总览看到第几个事件；`time`；`repo`。
 - `machines`：每台机器 `machine`（机器号，本机直接从中心 `{"op":"main"}` 的 `machine` 拿，不知道在哪的是 `null`）、`name`（三段名字里的机器名，没有是 `null`）、`local`、`dirs`。每个目录 `dir`、`branch`、`change`、`title`、`who`、`who_text`（照 `../core/names.md` 的写法，没有 `who` 退回 `name`）、`files`、`files_total`、`conflicts`、`versions`、`landed`、`updated`、`gone`、`agent`、`state`。本机的目录来自 `aigit dirs`，闲着的也列；别的机器上的、目录已经没了的进行中的改动按 `show` 的 `dir.machine` 分，未知机器改动始终 `local: false`。
 - 每个目录还有 `version`、`version_seq`：改动最新的一版和它的序号（第二版加的，落地按钮用）。
-- `state`：`busy`、`idle`、`stuck`（有报警、和主干冲突或落地被挡过）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲看 `aigit agent status` 的 `idle`，旧版没有时看最近一次 hook 是不是在 2 分钟内。
+- `state`：`busy`、`idle`、`stuck`（有报警、和主干冲突或落地被挡过）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲直接看 `aigit agent status` 的 `idle`（有时间戳为 `idle`，否则为 `busy`）。
 - `conflicts`：每对改动一项，`a`、`b`（和主干撞是 `null`）、`paths`、`since`。`crosscheck`：交叉检查还在的命中（`other` 为 `null` 时 `b` 是 `null`，已关闭改动优先从主干落地补全标题与三段名字），没装是 `null`。
 - `main`：`commit`、`queue`（排队的请求）、`landings`（主干第一父提交线上最近的提交，带 `change`、从 `Aigit-Machine`/`Aigit-Agent` trailer 读出的三段 `who`、`note` 和从说明里认出的 `tests`，已关闭改动也保留三段名字）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`flaky`、`unknown`，`failures` 读 `culprit` 对象生成 `culprit_landing`（含 `external`）对上落地的改动，超出最近 `landings` 窗口时按提交号补查，改动还开着就是 `fixer`；仅 `flaky` 不触发 `tests_failing` 决策），没装退回主干提交上 `tests: pass|fail` 的说明，都没有是 `null`。
 - `alarms`、`held`：各插件的 `alarms`、`held` 合在一起，每项加 `plugin`；`aigit-agent` 的在每个目录下面，加上 `dir`。

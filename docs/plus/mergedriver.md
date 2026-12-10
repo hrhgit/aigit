@@ -62,8 +62,6 @@ git 对两边都改了的文件都叫驱动，不管合不合得上。驱动先�
 git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l %L -s %S -x %X -y %Y'
 ```
 
-为兼容旧仓库，未配 `merge.aigit-mergedriver.tool` 时仍回退读取旧键 `aigit-mergedriver.tool`（不在 `merge.*` 下，不进内核合并规则指纹；既有仓库迁移完毕后移除）。
-
 一行命令，按空白分成参数（带空格的路径或参数可用单引号、双引号或 `\ ` 括起/转义），不经过 shell（各个系统一样）；`%O %A %B %L %P %S %X %Y` 照 git 的合并驱动换掉，`%%` 是一个 `%`。工具照 git 合并驱动的约定做：结果写进 `%A`，退出码 0 是合好了。它的标准输出和标准错误驱动收下不往外传：内核的合并把 `git merge-tree` 的标准输出当结果读，驱动多说一行就读错了（工具失败时说的话记进记录）。工具没有时间限制，和 git 叫驱动一样；Mergiraf 自己有超时（`-t`，到时间退回按行合并）。
 
 只有按行合有冲突的文件才交给工具，按行合得上的文件不交，结果和没装一样。
@@ -111,7 +109,7 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 
 | 配置 | 默认 | 管什么 |
 |---|---|---|
-| `merge.aigit-mergedriver.tool` | 没有 | 外部工具的命令，见上（兼容旧键 `aigit-mergedriver.tool`） |
+| `merge.aigit-mergedriver.tool` | 没有 | 外部工具的命令，见上 |
 | `merge.conflictStyle` | git 的默认 | 交回作者的冲突块风格：`diff3` 写基础段，`zdiff3` 还将两边共同的前缀/后缀行移出冲突标记 |
 | `merge.default`、`merge.aigit-mergedriver.*` | `install` 写 | 见“怎么接上” |
 | `aigit.status` | `install` 登记 | `aigit status` 问情况，汇总 `tool_missing` 等警报 |

@@ -107,7 +107,7 @@
 
 ## 状态与后台进程
 
-- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`），以及按内容哈希（整套、`mode=all`、历史改写和自动分块退回全跑用整树 OID，手动分块用 `paths` 与全局文件的模式+对象号+路径，自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动与 `pending_tells` 在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v3/<版本>`）：跑法或键结构改了，新程序不用旧结果；`status` 以只读方式打开并校验 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才执行迁移或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
+- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`），以及按内容哈希（整套、`mode=all`、历史改写和自动分块退回全跑用整树 OID，手动分块用 `paths` 与全局文件的模式+对象号+路径，自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动与 `pending_tells` 在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v3/<版本>`）：跑法或键结构改了，新程序不用旧结果；`state.db` 在 `meta['format']` 里记格式号（现为 `"2"`），打开时先核对格式号，对不上直接报 `format` 错误并提示删掉 `state.db`（及 `-wal`/`-shm`）重建，绝不悄悄覆盖或隔离；`status` 以只读方式打开并校验格式号与 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才初始化或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
 - 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程抢锁后会先终止 `running` 里记着的遗留测试子进程组（避免与旧进程并发踩踏共享测试目录），再继续接手。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 

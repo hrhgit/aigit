@@ -16,7 +16,7 @@
   - `strict_unmount` 遇忙在短收尾时间（`RELEASE_SETTLE = 2s`，从 20ms 起翻倍退避）内重试，给内核异步释放留出窗口；到时仍忙才判 `Busy`。`How::Polite` 报 `busy`（退出码 125）并列出 `data.holders`，保持挂载与守护存活、绝不降成懒卸载。`holders.rs` 按挂载 `st_dev` 认占用者并反解 `/proc/<pid>/maps` 八进制转义；若 `EBUSY` 而读不到任何占用者，明确提示“可能有读不到的进程（别的用户或权限限制）”。
   - `How::Lazy` 才执行懒卸载。`cow unmount` 默认 `Polite`、传 `--lazy` 用 `Lazy`（不提供 `--force` 别名）。
   - 进程即将退出时（外部 `SIGINT`/`SIGTERM`/`SIGHUP` 或 `Drop`）走 `Lazy`，并在退出 JSON 如实写 `"lazy_unmount": true`。`stop` 通过 `eventfd` 唤醒主线程（不给自己发 `SIGTERM`），退出 JSON 写 `"stopped": "unmount", "signal": null`，与外部信号 `"stopped": "signal"` 明确区分。
-  - `clean` 清残留不看卸没卸成：对应层不活时即删其 `control`、套接字与 `run/ctl`，并回收 `clean-locks/` 及遗留槽位 `.lock`/`.clean.lock`。
+  - `clean` 清残留不看卸没卸成：对应层不活时即删其 `control`、套接字与 `run/ctl`，并回收 `clean-locks/` 中无人持有的清理锁。
 
 ## 3. 挂载点一条认领路与全入口身份核对
 
@@ -24,21 +24,19 @@
 - **死挂载一个函数**：`clean_dead_mount_locked` 持清理锁复核内核 `kernel_mount_id`、`fsname` 层身份与 500ms 超时的复用探活线程 `statfs(ENOTCONN)`；只强卸 `fsname` 属于 readfs 且层身份匹配、或对应层确已失活的断连挂载；别层的挂载报 `busy`（交显式 `clean` 处理），非 readfs 挂载绝不卸载报 `busy`。`cow connect`/`cow init` 预清理、`clean --layer` 与 `clean_one_mount` 均共用它。
 - **全入口身份核对**：`MountIdentity` 为 6 字段（`layer_id`、`mount_id`、层与锁的 `dev`/`ino`，不含 `pid`），`identity_matches` 核对全部 6 个字段，防止 `cp -a` 副本篡改或卸掉原活挂载。`cow mount`、`cow run --mountpoint`、`Mount::cow_at`、`cow unmount`、`clean` 全部调用统一的 `verify_mount_identity` 与 `verify_expected_layer_id`：工作树登记了 `layerId` 时，层目录缺失、`<layer>/id` 缺失或不等均报 `conflict`。找仓库统一按 `--repo`、当前目录、层 `tree/.git`、下层库 `<store>/.repo` 顺序（核对已知工作树时合并去重候选仓库）；都找不到时只许挂到不是任何已知工作树的空目录。
 
-## 4. 共享 `/tmp` 安全校验、配置读法与过渡兼容
+## 4. 共享 `/tmp` 安全校验与配置读法
 
 - **私有目录与套接字安全校验一个函数**：集中在 `src/linux/security.rs`（`O_NOFOLLOW | O_DIRECTORY`、`st_uid == geteuid()`、`mode & 0o077 == 0` 且父目录不可被他写或带 sticky 位），`verify_private_dir_fd`、`create_private_dir`、`verify_socket_safe`、`remove_if_dead_socket` 共用。
 - **配置与工作树发现一套读法**：读配置统一走一次 `git --git-dir=<wt_gitdir> config --includes --null --get-regexp ...`（认 `config.worktree`、`[include]`、空值清空，工作树未挂也能读，无手写 INI 解析）；工作树枚举（含主工作树）与 `layer_of(wt_gitdir)` 全线共用；“下层属于该库”统一经 `lower::commit_in_store` 先规范化再验 `is_commit_hex`。
 - **配置键**：插件自有配置在 `aigit-readfs.*` 命名空间（内核键 `aigit.followCommand` 固定写 `"aigit readfs cow follow"`）：
 
-| 新键 | 旧键（过渡兼容） | 作用 |
-|---|---|---|
-| `aigit-readfs.store` | `aigit.cowStore` | 下层库路径（支持 `~`；普通仓相对仓根、bare 仓落在仓内） |
-| `aigit-readfs.layer` | `aigit.cowLayer` | 工作树绑定的层目录路径 |
-| `aigit-readfs.layerId` | `aigit.cowLayerId` | 工作树绑定的 32 位层身份号 |
-| `aigit-readfs.pruneExpire` | `aigit.cowPruneExpire` | 旧下层宽限期（默认 `7d`，支持 `never`/`now`/`0`/时长） |
-| `aigit-readfs.autoPrune` | `aigit.cowAutoPrune` | `cow follow` 自动清理阈值（默认 32，0 关闭） |
-
-- **过渡兼容集中一处**：四处旧格式兼容全部集中在 `aigit-plus/aigit-readfs/src/compat.rs` 并各注明删除条件：① 旧 `aigit.cow*` 配置键（工作树全部迁完后连续两个稳定版删除）；② 旧 `aigit.followCommand` 中的 `--layer`（旧工作树失效后删除）；③ 旧单行 `<layer>/control`（旧守护升级重启后删除）；④ 旧 `$TMPDIR/aigit-readfs-<uid>/<fnv>.ctl` 回退路径（旧守护退出后删除）。
+| 配置键 | 作用 |
+|---|---|
+| `aigit-readfs.store` | 下层库路径（支持 `~`；普通仓相对仓根、bare 仓落在仓内） |
+| `aigit-readfs.layer` | 工作树绑定的层目录路径 |
+| `aigit-readfs.layerId` | 工作树绑定的 32 位层身份号 |
+| `aigit-readfs.pruneExpire` | 旧下层宽限期（默认 `7d`，支持 `never`/`now`/`0`/时长） |
+| `aigit-readfs.autoPrune` | `cow follow` 自动清理阈值（默认 32，0 关闭） |
 
 ## 5. 测试专用与调优环境变量
 

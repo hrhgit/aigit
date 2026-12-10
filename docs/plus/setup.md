@@ -41,10 +41,6 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 | `codex` | 跳过并提示（Codex 插件只支持 `$CODEX_HOME` 全局） | `codex plugin marketplace add <包>` + `codex plugin add aigit-agent@aigit`（装后需在 `/hooks` 信任） |
 | `dsh` | 跳过并提示（dsh 插件按 `$DSH_HOME/profiles/<profile>` 全局管理） | 对 `aigit-setup.dshProfiles`（默认 `headless,web`）逐个运行 `dsh plugin --profile <name> add <包>` |
 
-**旧包名自动迁移**：曾按旧名装过 Claude 本地市场 `aigit-local` 或 dsh 包 `aigit-dsh` 的
-机器，重跑 `aigit setup`（或 `aigit setup --global`）会自动卸载旧名条目并换到新名
-（过渡兼容集中在 `aigit-setup/src/hosts/{claude,dsh}.rs`）。
-
 围绕多工作目录的三件事：
 
 - **新工作目录自动接入**：非裸仓库含 `agent` 时，`aigit setup` 登记自己到 `aigit.onEvent`
