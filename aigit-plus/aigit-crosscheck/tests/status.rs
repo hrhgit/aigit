@@ -28,7 +28,10 @@ fn blamed_test_failure_shows_on_hit() {
     assert!(h["lead_secs"].as_i64().unwrap() >= 0);
 
     // aigit-test 测了主干，失败怪到 b 的那次落地。
-    let note = format!("tests: fail\n- all：失败，源自 {}", &landing[..8]);
+    let note = format!(
+        "tests: fail\n- all：失败，源自 {}\nculprit: {landing}",
+        &landing[..8]
+    );
     lab.git(
         &lab.repo(),
         &["notes", "--ref=aigit", "append", "-m", &note, MAIN],
@@ -64,7 +67,10 @@ fn passing_tests_and_missed_breaks() {
     lab.write(&c, "notes.txt", "unrelated\n");
     lab.publish(&c);
     let c_landing = lab.land(&c);
-    let note = format!("tests: fail\n- all：失败，源自 {}", &c_landing[..8]);
+    let note = format!(
+        "tests: fail\n- all：失败，源自 {}\nculprit: {c_landing}",
+        &c_landing[..8]
+    );
     lab.git(
         &lab.repo(),
         &["notes", "--ref=aigit", "append", "-m", &note, &c_landing],
@@ -102,7 +108,10 @@ fn blamed_when_user_lands_first_and_deleter_breaks_main() {
     );
     // 删名字的一方 a 后落地，主干测试坏在 a 这次落地。
     let a_landing = lab.land(&a);
-    let note = format!("tests: fail\n- all：失败，源自 {}", &a_landing[..8]);
+    let note = format!(
+        "tests: fail\n- all：失败，源自 {}\nculprit: {a_landing}",
+        &a_landing[..8]
+    );
     lab.git(
         &lab.repo(),
         &["notes", "--ref=aigit", "append", "-m", &note, &a_landing],

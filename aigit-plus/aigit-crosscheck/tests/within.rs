@@ -143,7 +143,10 @@ fn summary_by_within_tracks_tested_and_blamed_and_renders_text() {
     let code_landing = lab.land(&c_code);
     let comment_landing = lab.land(&c_comment);
 
-    let fail_note = format!("tests: fail\n- all：失败，源自 {}", &code_landing[..8]);
+    let fail_note = format!(
+        "tests: fail\n- all：失败，源自 {}\nculprit: {code_landing}",
+        &code_landing[..8]
+    );
     lab.git(
         &r,
         &[

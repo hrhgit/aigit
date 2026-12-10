@@ -150,7 +150,10 @@ fn status_blames_the_deleters_landing() {
 
     // 删的一方照样落地，主干测试坏在这次落地上。
     let a_landing = lab.land(&a);
-    let note = format!("tests: fail\n- all：失败，源自 {}", &a_landing[..8]);
+    let note = format!(
+        "tests: fail\n- all：失败，源自 {}\nculprit: {a_landing}",
+        &a_landing[..8]
+    );
     lab.git(
         &lab.repo(),
         &["notes", "--ref=aigit", "append", "-m", &note, MAIN],

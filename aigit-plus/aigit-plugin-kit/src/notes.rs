@@ -33,7 +33,7 @@ impl TestsOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TestsNote {
     pub outcome: TestsOutcome,
-    /// 失败归因的提交号（完整提交号或旧格式前缀，去重保序）；通过时为空。
+    /// 失败归因的提交号（结构化 `culprit:` 行，去重保序）；通过时为空。
     pub culprits: Vec<String>,
 }
 
@@ -195,15 +195,9 @@ pub fn parse_tests_note(note: &str) -> Option<TestsNote> {
     if !rest.starts_with("fail") {
         return None;
     }
-    let body: Vec<&str> = lines.collect();
     let mut culprits = Vec::new();
-    for &line in &body {
+    for line in lines {
         if let Some(id) = parse_structured_culprit(line) {
-            push_unique(&mut culprits, id);
-        }
-    }
-    if culprits.is_empty() {
-        for id in legacy_culprits_from_body(&body) {
             push_unique(&mut culprits, id);
         }
     }
@@ -237,37 +231,6 @@ fn parse_structured_culprit(line: &str) -> Option<String> {
     (7..=40)
         .contains(&hex_len)
         .then(|| val[..hex_len].to_ascii_lowercase())
-}
-
-// 过渡兼容：读取旧格式 `tests: fail` 段落中未写结构化 `culprit:` 行时的散文提交短号
-// （例如 `- all：失败，源自 12345678`）。
-// 删除条件：确认所有已部署的 `aigit-test` 均已升级为写入结构化 `culprit: <完整提交号>`
-// 且不再需要对照历史旧格式笔记时，删去此函数及 `parse_tests_note` 中的回退分支。
-fn legacy_culprits_from_body(body: &[&str]) -> Vec<String> {
-    let mut out = Vec::new();
-    for &line in body {
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_alphanumeric() {
-                let start = i;
-                while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
-                    i += 1;
-                }
-                let tok = &line[start..i];
-                if (7..=40).contains(&tok.len())
-                    && tok
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-                {
-                    out.push(tok.to_string());
-                }
-            } else {
-                i += 1;
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -338,11 +301,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_prose_short_hash_still_parsed_when_no_structured_line() {
+    fn prose_short_hash_without_structured_line_is_ignored() {
         let note = "tests: fail\n- all：失败，源自 1234abcd\n\nlint: ok";
         let parsed = parse_tests_note(note).unwrap();
         assert_eq!(parsed.outcome, TestsOutcome::Fail);
-        assert_eq!(parsed.culprits, vec!["1234abcd".to_string()]);
+        assert!(parsed.culprits.is_empty());
     }
 
     #[test]
