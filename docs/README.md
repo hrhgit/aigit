@@ -2,7 +2,7 @@
 
 先读 `core/README.md`：目标、内核只做四件事、名词、本机和多机。再按要做的事读下面对应的篇。
 
-设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`。怎么装、怎么卸的说明跟着插件包放，不在这里。
+设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`；`multi/` 是多机的方案，还没有对应的代码。怎么装、怎么卸的说明跟着插件包放，不在这里。
 
 排进计划、正在做的事，记在 `plan.md`；它要去的样子写在 `plan-interface.md`（接口）和 `plan-queue.md`（排队）。想过、值得做、但还没排进计划的事，记在 `ideas.md`。稳定版的版本号、打包、安装与退回流程见 `release.md`。
 
@@ -37,6 +37,7 @@
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
 | `kernel-interface.md` | 内核接口清单：全部请求 `op` 与 `aigit.*` 配置项 |
+| `multi-machine.md` | 多机要本机的接口提供什么：现在有的、要补的三样、还没想清的 |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |
 | `example-tell.md` | 一个完整的例子：`aigit-tell` |
@@ -64,7 +65,22 @@
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
 | `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步） |
 | `cow/` | `aigit-readfs cow`：写时复制的工作目录。`README.md` 讲分层、开目录与构建实测；`follow.md` 讲 `cow connect`/`unmount`/`prune`、下层锁协议与在线跟主干；`lifecycle.md` 讲统一收场、挂载点认领、层身份核对、配置读法与安全校验 |
-| `upstream/README.md` | `aigit-upstream`：多机同步（已停用，搁置重做，见 `plan.md`） |
+| `upstream/README.md` | `aigit-upstream`：多机同步（已停用，搁置重做，见 `plan.md`；重做的方案在 `multi/`） |
 | `upstream/impl.md` | `aigit-upstream` 停用前的实现记录（不编、不测、不打包） |
 | `upstream/gaps.md` | Lean 模型找出的多机同步缺口记录（供重做参考） |
 | `web.md` | `aigit-web`：网页总览（第一版只看、第二版能动手，都已做） |
+
+## 多机（方案，还没有代码）：`multi/`
+
+多机搁置着（`plan.md`）。这里是 2026-12-10 写下的重做方案：各台机器照常在本机落地，机器之间只搬 git 的提交和引用，靠一个普通的 git 远端就能跑通。要本机的接口补什么，在 `plugins/multi-machine.md`。
+
+| 篇 | 讲什么 |
+|---|---|
+| `README.md` | 要做到的、六条规矩、形状、一轮、和以前定的不一样的地方、先后、要负责人定的 |
+| `remote.md` | 远端上放什么：三种引用、现状单、留多久、机器号重了、远端是 GitHub 时 |
+| `versions.md` | 在做的版本怎么互相看见：推什么、怎么收、基线没到、对面关了 |
+| `trunk.md` | 主干怎么合到一起：一轮里主干这一步、抢输、两级落地、人自己用 git |
+| `facts.md` | 机器之间只搬事实，不带话；两台机器怎么算出同一个答案；结论怎么共用 |
+| `server.md` | 可选的四样：通知、把关和认人、一台常开的普通机器、不止一个远端 |
+| `usage.md` | 上手、命令、配置、状态和警报 |
+| `testing.md` | 怎么证，怎么测：模型、模拟、要测的情况、要量的 |
