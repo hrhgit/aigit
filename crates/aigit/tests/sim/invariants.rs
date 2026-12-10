@@ -45,54 +45,97 @@ fn trailers(message: &str, key: &str) -> Vec<String> {
 type LandingMap = BTreeMap<String, (String, String)>;
 type RevertedMap = BTreeMap<String, String>;
 
-/// Parse main's first-parent history using the same trailer rules as `Store::record`.
+/// Parse main's reachable history along first-parent steps using the same rules as `Store::record`.
 fn parse_main_history(lab: &Lab) -> (LandingMap, RevertedMap, BTreeSet<String>) {
-    let raw = lab.git(
+    let fp_raw = lab.git(
         &lab.repo(),
-        &[
-            "log",
-            "--first-parent",
-            "--reverse",
-            "--format=%H%x1f%B%x1e",
-            MAIN,
-        ],
+        &["rev-list", "--first-parent", "--reverse", MAIN],
     );
+    let fp_ids: Vec<&str> = fp_raw.lines().filter(|l| !l.is_empty()).collect();
     let mut landings: LandingMap = BTreeMap::new();
     let mut reverted: RevertedMap = BTreeMap::new();
     let mut all_commits: BTreeSet<String> = BTreeSet::new();
+    let mut trunk_map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut live_by_ver: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut prev: Option<&str> = None;
 
-    for rec in raw.split('\u{1e}') {
-        let rec = rec.trim_start_matches('\n');
-        let Some((sha, msg)) = rec.split_once('\u{1f}') else {
-            continue;
+    for tip in fp_ids {
+        let range = match prev {
+            Some(p) => format!("{p}..{tip}"),
+            None => tip.to_string(),
         };
-        let sha = sha.trim().to_string();
-        if sha.is_empty() {
-            continue;
+        let raw = lab.git(
+            &lab.repo(),
+            &[
+                "log",
+                "--topo-order",
+                "--reverse",
+                "--format=%H%x1f%B%x1e",
+                &range,
+            ],
+        );
+        let mut batch_ids: BTreeSet<String> = BTreeSet::new();
+        let mut parsed: Vec<(String, String)> = Vec::new();
+        for rec in raw.split('\u{1e}') {
+            let rec = rec.trim_start_matches('\n');
+            let Some((sha, msg)) = rec.split_once('\u{1f}') else {
+                continue;
+            };
+            let sha = sha.trim().to_string();
+            if sha.is_empty() {
+                continue;
+            }
+            all_commits.insert(sha.clone());
+            batch_ids.insert(sha.clone());
+            parsed.push((sha, msg.to_string()));
         }
-        all_commits.insert(sha.clone());
-
-        let rollback = !trailers(msg, "Aigit-Rollback").is_empty();
-        let reverts = trailers(msg, "Aigit-Revert");
-        if rollback || !reverts.is_empty() {
+        for (sha, msg) in &parsed {
+            let rollback = !trailers(msg, "Aigit-Rollback").is_empty();
+            let reverts = trailers(msg, "Aigit-Revert");
+            if rollback || !reverts.is_empty() {
+                continue;
+            }
+            let change = trailers(msg, "Aigit-Change").pop();
+            let version = trailers(msg, "Aigit-Version").pop();
+            if let (Some(change), Some(version)) = (change, version) {
+                trunk_map.insert(sha.clone(), (change.clone(), version.clone()));
+                let key = (change, version);
+                live_by_ver.entry(key.clone()).or_insert_with(|| {
+                    landings.insert(sha.clone(), key);
+                    sha.clone()
+                });
+            }
+        }
+        for (sha, msg) in &parsed {
+            let rollback = !trailers(msg, "Aigit-Rollback").is_empty();
+            let reverts = trailers(msg, "Aigit-Revert");
+            if !rollback && reverts.is_empty() {
+                continue;
+            }
             for target in reverts {
-                if landings.contains_key(&target) && !reverted.contains_key(&target) {
-                    reverted.insert(target, sha.clone());
+                if batch_ids.contains(&target) {
+                    if let Some(key) = trunk_map.get(&target)
+                        && live_by_ver.get(key).is_some_and(|l| l == &target)
+                    {
+                        landings.remove(&target);
+                        live_by_ver.remove(key);
+                    }
+                    continue;
+                }
+                if let Some(key) = trunk_map.get(&target).cloned()
+                    && let Some(live_l) = live_by_ver.remove(&key)
+                {
+                    reverted.entry(live_l).or_insert_with(|| sha.clone());
                 }
             }
-            continue;
         }
-        let change = trailers(msg, "Aigit-Change").pop();
-        let version = trailers(msg, "Aigit-Version").pop();
-        if let (Some(change), Some(version)) = (change, version) {
-            landings.insert(sha, (change, version));
-        }
+        prev = Some(tip);
     }
     (landings, reverted, all_commits)
 }
 
-/// Invariant 1: 主干只沿第一父提交线往前走。
-pub fn check_main_first_parent_monotonic(lab: &Lab, main_history: &[String]) -> Result<(), String> {
+/// Invariant 1: 主干只往前走到后代（不要求留在旧的第一父提交线上）。
+pub fn check_main_descendant_monotonic(lab: &Lab, main_history: &[String]) -> Result<(), String> {
     if main_history.is_empty() {
         return Err("main_history is empty".to_string());
     }
@@ -108,19 +151,10 @@ pub fn check_main_first_parent_monotonic(lab: &Lab, main_history: &[String]) -> 
         if prev == next {
             continue;
         }
-        let range = format!("{prev}..{next}");
-        let (code, list) = lab.git_code(&lab.repo(), &["rev-list", "--first-parent", &range]);
-        if code != 0 || list.trim().is_empty() {
+        let (code, out) = lab.git_code(&lab.repo(), &["merge-base", "--is-ancestor", prev, next]);
+        if code != 0 {
             return Err(format!(
-                "main did not advance along first-parent line from {prev} to {next}: code={code} out={list:?}"
-            ));
-        }
-        let oldest = list.lines().last().unwrap_or("");
-        let parents = lab.git(&lab.repo(), &["log", "-1", "--format=%P", oldest]);
-        let first_parent = parents.split_whitespace().next().unwrap_or("");
-        if first_parent != prev {
-            return Err(format!(
-                "main transition {prev} -> {next} is not first-parent monotonic (oldest={oldest}, first_parent={first_parent})"
+                "main transition {prev} -> {next} is not descendant monotonic: code={code} out={out:?}"
             ));
         }
     }

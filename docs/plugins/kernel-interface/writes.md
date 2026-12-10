@@ -15,7 +15,7 @@
 | `dir` | object \| null | 否 | `null` | 工作目录对象，允许键 `machine`/`path`/`git_dir`/`id`（各为 string \| null） |
 | `head` | string \| null | 否 | `null` | 工作目录当时的 `HEAD` 提交号（空串视作 `null`） |
 
-回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。
+回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。若主干历史里已有落这一版的待认落地缓存（`trunk_landings`），在同一次写入里补记成落地（及已有的撤回）并发 `landed`（只查索引，不扫 git 历史）。
 
 会报的错码：`protocol`、`usage`、`invalid`（基线不在主干带 `data: {"base","main"}`）、`submodule`（`data: {"paths"}`）、`bad_name`、`path`、`closed`、`changed`（`data: {"latest"}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
@@ -40,7 +40,7 @@
 | 模式 | 必填参数 | 可选参数 |
 |---|---|---|
 | 落一版（`land`） | `change`（支持前缀）、`version`（版本提交号） | `message`（string，默认 `""`）、`files`（>=0 整数，默认 `0`） |
-| 撤回一次落地（`revert`） | `revert`（主干上的落地提交；按改动撤回由调用方先查 `changes`） | `message`（默认 `""`）、`who`（三段名字对象，省略用本机身份） |
+| 撤回一次落地（`revert`） | `revert`（主干够得着历史上的落地提交，按该提交本身是否已被直接撤回判定；按改动撤回由调用方先查 `changes`） | `message`（默认 `""`）、`who`（三段名字对象，省略用本机身份） |
 | 退回到某个提交（`rollback`） | `to`（第一父提交线上的提交）、`expect.main`（当前主干，**必填**） | `message`（默认 `""`）、`who`（三段名字对象） |
 
 `land` 与 `revert` 不支持任何 `expect` 键（可省略或写 `null`/`{}`）。
@@ -78,7 +78,7 @@
 | `auto` | bool \| null | 否 | `false` | `pending` 时是否由检查程序自动收尾 |
 | `infra` | string \| bool \| null | 否 | `null` | 环境故障种类（`true` 折算 `"infra"`，`false`/`""`/`null` 为无） |
 
-同一 `(by, commit)` 后写覆盖先写。内核仅对认得的提交落库：已记版本、主干第一父提交线上的提交、`landings` 记录、或排着的条目的当前候选；其余（旧候选、不存在提交）收下不记、不报错。写 `pending` 时对匹配的排着的条目发 `waiting` 事件。
+同一 `(by, commit)` 后写覆盖先写。内核仅对认得的提交落库：已记版本、主干够得着的历史上的提交、`landings` 记录、或排着的条目的当前候选；其余（旧候选、不存在提交）收下不记、不报错。写 `pending` 时对匹配的排着的条目发 `waiting` 事件。
 
 回答：`{"used": bool, "by": string, "commit": string, "decision": string | null}`。`used` 在写入前的核对态计算：该提交是不是任一排着的条目的候选或 `land` 版本（对主干提交落库时 `used` 为 `false`）；`commit` 为解析后的完整 SHA，找不到提交时原样返回入参。
 
@@ -92,7 +92,8 @@
 |---|---|---|---|---|
 | `commit` | string | 是 | 无 | 要并进主干的提交（须已在仓库里） |
 | `expect` | object | 否 | 无 | 仅认 `main`（string，不能为 `null`）：当前主干须包含该提交（祖先检查） |
-| `merge` | bool | 否 | `false` | 主干不在 `commit` 第一父提交线上时，为 `true` 才做合并提交（否则报 `not_fast_forward`） |
+| `merge` | bool | 否 | `false` | 主干不在 `commit` 第一父提交线上时，为 `true` 才做合并提交（否则报 `not_fast_forward`）；与 `shared: true` 互斥（报 `usage`） |
+| `shared` | bool | 否 | `false` | 共有主干推进：不拒收带落地说明行的提交；只要 `commit` 是当前主干的后代就直接前进到它，不要求主干在第一父提交线上、不做合并提交（非后代报 `not_fast_forward`）；与 `merge: true` 互斥 |
 | `message` | string | 否 | `"并入 <前12位>"` | 合并提交说明 |
 | `who` | Who \| null | 否 | 本机身份 | 合并提交作者（三段名字对象） |
 

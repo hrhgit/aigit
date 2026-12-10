@@ -49,7 +49,11 @@ Aigit-Label: task=login
 
 撤回一次落地也是主干上新加的一个提交（没给 `message` 时标题是“撤回：”加被撤回的那次落地提交自己的标题行；那一行为空时改用前 8 位改动号或落地提交前 12 位），末尾写 `Aigit-Revert: <那次落地的提交>` 及发起方的 `Aigit-Machine`、`Aigit-Agent`；退回到某个提交的撤回提交末尾写 `Aigit-Rollback: <目标提交>`、`Aigit-Rollback-Upto: <upto>`、这段里每次生效落地的 `Aigit-Revert: <落地提交>`，以及发起方的 `Aigit-Machine`、`Aigit-Agent`（见 `merge.md`）。
 
-**落地记录只认主干的第一父提交这条线。** 从主干现在的提交起，沿每个提交的第一个父提交往回走，路上的 aigit 落地提交才算落地，先后就是它们在这条线上的先后。别人用 git 合并进主干的分支里就算有 aigit 落地提交（在第二个父提交那一侧），也不算。**只有中心里有的版本才算落地。** 这条线上的提交写着某个改动某个版本，而这个中心里确实有这个改动的这一版，它才是落地；手写的、从别处抄来的说明行说的版本不在中心里，这个提交算外来提交（`main_advanced` 的 `external`），不说 `landed`，不碰队列，增量核对忽略、不会因后来再补发那一版追认；若之后主干被改写或 `meta.last_main` 丢失触发全量重读，此时版本已在 `versions` 表里的提交会被认出。
+**落地记录按主干够得着的历史认，第一父提交线定按批先后。** 沿主干第一父提交线一步步看，每一步新带进来的提交（`上一步..这一步`，所有父提交都走）算一批；主干历史里够得着的落地提交（含合并提交第二父一侧）都算，前提是它说的 `(改动, 版本)` 在本机中心里（`versions` 表）。同一版在历史里有多个落地提交（两台机器各落了一次）按版本生效段记一条；撤回提交（含多行 `Aigit-Revert` 的退回提交）若撤的落地提交和它在同一批里，只抵消本批那次落地，不碰先前批里已生效的同一版；若撤的是先前批里的落地，则该版记成已撤回并按规矩重开改动、发 `reverted`（规格见 `formal/AigitFormal/Multi/History.lean`）。**落地提交先到、版本后到也认**：核对主干把“落的那一版本机还没有”的落地提交缓存在 `trunk_landings` 表（`pending=1`），随后 `publish` 记进那一版时只查部分索引 `trunk_landings_pending` 补记成落地（及已有的撤回）并发 `landed`，不扫 git 历史。撤回请求（`enqueue` 的 `revert`）按提交级查 `trunk_landings`：该提交自己没被直接撤回就能入队。
+
+**主干往前走指到任意后代。** 核对主干看到 `refs/aigit/main` 移到旧 `last_main` 的任意后代（即使旧主干落在新合并提交的第二父一侧）都算往前走（`rewritten: false`），不把侧边落地丢掉；只有新主干不是旧主干的后代时才算被改写（`rewritten: true`），从 git 历史全量重算。`trunk_landings`、`landings`、`reverted` 均可随时从 git 主干历史重算，结果与逐条记录一致。
+
+**实测开销（`crates/aigit-core/tests/shared_perf.rs`，release，`AIGIT_TEST_LONG=1`）**：`advance(shared: true)` 一次带进 1,000 个新提交（含 500 个落地），在 100 提交基线上快进耗时 54.3ms（`queue.lock` 持锁 46.4ms）、侧边合并 36.4ms，在 10,000 提交基线上快进耗时 37.9ms（持锁 31.7ms）、侧边合并 39.5ms，开销只跟新提交数走；在 10,000 提交主干上（15 次中位数），`publish` 为 8.0ms（含 500 条待认缓存时 10.4ms，100 提交基线为 8.0ms），平常本机落地为 24.7–30.5ms（持锁 8.0–8.9ms，100 提交基线为 30.3ms / 持锁 11.9ms），均无明显额外开销。
 
 算落地的提交，不管是谁放上去的，这个版本在队列里排着的 `land` 条目都记成 `landed`，不再落一次。同一次读到的提交里又有撤回这次落地的，不这样记：内容已经不在主干里，排着的条目照常落。
 
@@ -59,7 +63,7 @@ Aigit-Label: task=login
 
 | 路径 | 归谁 | 存什么 |
 |---|---|---|
-| `state.db`（及 `-wal`/`-shm`） | 内核 | 内核 SQLite 库（12 张表，见下节） |
+| `state.db`（及 `-wal`/`-shm`） | 内核 | 内核 SQLite 库（13 张表，见下节） |
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
 | `runner.lock`、`spread.lock`、`event.lock`、`branch.lock` | 命令行 | 排队后台程序、铺主干、投递事件后台程序、`main` 分支对齐的排他锁 |
@@ -72,15 +76,16 @@ Aigit-Label: task=login
 
 ## 内核 SQLite（`.git/aigit/state.db`）
 
-共 12 张表、16 个显式索引（另 `versions` 含 `UNIQUE(change_id, seq)`）：
+共 13 张表、17 个显式索引（另 `versions` 含 `UNIQUE(change_id, seq)`）：
 
 | 表 | 存什么 | 显式索引 |
 |---|---|---|
 | `meta` | 内核自己的 5 个键：`format`、`machine`、`last_main`、`merge_rules`、`events_durable` | 无 |
 | `changes` | 改动索引，并入工作目录列（`time`、`machine`、`path`、`dir_id`、`git_dir`、`attached`，改动关了仍保留） | `changes_state(state)`、`origins_attached(machine, dir_id) WHERE attached=1` |
 | `versions` | 版本索引（`UNIQUE(change_id, seq)`） | `versions_head(head, change_id) WHERE head IS NOT NULL` |
-| `landings` | 主干第一父提交线上的落地记录 | `landings_change(change_id)` |
-| `reverted` | 已被撤回的落地记录 | 无 |
+| `landings` | 主干够得着历史上的版本级落地记录（同版生效段记一条） | `landings_change(change_id)` |
+| `reverted` | 已被撤回的版本级落地记录 | 无 |
+| `trunk_landings` | 主干够得着历史上所有带落地说明提交的缓存表（含待认 `pending=1` 与提交级 `reverted_by`，可从 git 历史重算；格式号仍为 `"2"`，旧库打开时由 `user_version` 自动建表并从 `landings`/`reverted` 补种） | `trunk_landings_pending(version, change_id) WHERE pending=1` |
 | `events` | 全局递增序号事件流 | `events_change_kind(change_id, seq, kind)`、`events_non_main(seq, kind) WHERE kind<>'main_advanced'`、`events_change_non_main(change_id, seq, kind) WHERE kind<>'main_advanced'` |
 | `conflicts` | 当前冲突 | `conflicts_b(b)` |
 | `stale` | “冲突要重算”记号 | 无 |

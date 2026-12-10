@@ -10,6 +10,7 @@
 //! (`tree.rs`).
 mod config;
 mod edit_tree;
+mod history;
 mod query;
 mod read;
 mod tree;

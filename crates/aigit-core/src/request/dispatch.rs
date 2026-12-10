@@ -183,6 +183,7 @@ pub(super) fn execute_locked(
                 commit: a.need("commit")?,
                 expect_main: Expect::of(req).str("main"),
                 merge: a.flag("merge"),
+                shared: a.flag("shared"),
                 message: a.text("message"),
                 who: opt_who(req)?,
             };

@@ -176,7 +176,8 @@ fn advance_refuses_what_was_seen_before_main_was_put_back() {
 }
 
 // 179. 主干上带落地说明行的提交，只有它说的那一版在这个中心里时才算落地：手写的、别处抄来的算外来
-//      提交（`main_advanced.external`），没有 `landed`，排着的请求不动；后来再补发那一版也不会追认。
+//      提交（`main_advanced.external`），没有 `landed`，排着的请求不动；若那一版后来经 `publish`
+//      补进中心，会补记成落地并发一次 `landed`。
 #[test]
 fn only_versions_the_center_has_are_landings() {
     let lab = quiet_lab("known-versions");
@@ -195,7 +196,8 @@ fn only_versions_the_center_has_are_landings() {
         "queued"
     );
 
-    // Even if the version arrives later, no `claims` table retroactively settles it.
+    // When a landing arrives before its version, `trunk_landings` caches it and
+    // `publish` promotes it to `landings`, emitting `landed` once.
     let lab = quiet_lab("known-later");
     let change = "c".repeat(32);
     let made = format!("version from elsewhere\n\nAigit-Change: {change}");
@@ -207,9 +209,16 @@ fn only_versions_the_center_has_are_landings() {
     assert_eq!(lab.count("landed", Some(&change)), 0);
     let r = lab.request(json!({"op": "publish", "change": change, "commit": other}));
     assert_eq!(r.code, 0, "{}", r.out);
-    assert_eq!(lab.count("landed", Some(&change)), 0);
+    assert_eq!(lab.count("landed", Some(&change)), 1);
     let shown = lab.ok(&lab.repo(), &["show", &change]);
-    assert_eq!(shown["landed"], json!([]), "{shown}");
+    let landed = shown["landed"].as_array().unwrap();
+    assert_eq!(landed.len(), 1, "{shown}");
+    assert_eq!(landed[0]["main"], landing.as_str());
+    assert_eq!(landed[0]["version"], other.as_str());
+    // Re-publishing the same version is idempotent and does not emit a second `landed`.
+    let again = lab.request(json!({"op": "publish", "change": change, "commit": other}));
+    assert_eq!(again.code, 0, "{}", again.out);
+    assert_eq!(lab.count("landed", Some(&change)), 1);
 }
 
 #[test]

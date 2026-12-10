@@ -3,6 +3,8 @@
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
 mod db;
+mod history;
+mod history_batch;
 mod origins;
 mod reconcile;
 mod schema;
@@ -16,6 +18,7 @@ pub(crate) use db::{
     column, event, fnv, live_landing, mark_stale, meta_get, meta_new, meta_set, one, parsed, row,
     rows,
 };
+pub(crate) use history::{lookup_commit_landing, promote_pending_on_publish};
 pub(crate) use origins::origin_json;
 #[cfg(test)]
 pub(crate) use schema::SCHEMA;

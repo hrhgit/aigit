@@ -73,16 +73,16 @@
 - 工作目录记着的版本中心没有了：顺着 `Aigit-Previous` 往回找中心还有的最新一版再记；帮手发的新版照常并入；一版也接不上报 `stale`。
 - 工作目录 `aigit-work.json` 读不了、没了或变旧：按中心 `changes.attached` 找回仍开着的改动接着做，损坏文件改名为 `aigit-work.json.bad` 并提示。
 - 回答交出去之前统一按事件水位落盘：除带 `on_disk: true` 的读请求外，只要 `MAX(events.seq) > events_durable` 就以 `PRAGMA synchronous=FULL` 刷盘并抬高 `events_durable`（含各版 `publish` 与产生 `waiting`/队列事件的 `verdict`）；未产生新事件的 `verdict` 写入（例如仍需等别的检查程序放行的 `pass` 或撤回结论）不单独刷盘（断电丢了由 `aigit queue run` 重问）。仅 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）接受 `on_disk: true`（写请求一律拒收）：跳过返回前刷盘，并对 `main`/`changes`/`events` 将返回的事件与序号截到 `events_durable`（命令行 `aigit publish` 事后另发带 `on_disk: true` 的 `events`）。
-- 核对主干先读后写、连续竞态 4 次后改先占库写锁再读；主干被绕过 aigit 改写时沿第一父提交线全量重读 `landings`/`reverted` 并发 `main_advanced`（`rewritten: true`）；缺 `meta.last_main` 时同样按全量重读处理（`versions` 与 `queue` 均为空时跳过扫历史，且不发 `main_advanced`）。
+- 核对主干先读后写、连续竞态 4 次后改先占库写锁再读；只要新主干仍是旧主干的后代（即使旧主干落在新主干合并提交的第二父一侧）就按往前走处理（`rewritten: false`，撤回旧分叉后的侧边记录再沿新第一父提交线按批重放、不重发已有事件）；仅当新主干不是旧主干的后代时才算被改写，按主干够得着的历史全量重算 `landings`/`reverted`/`trunk_landings` 并发 `main_advanced`（`rewritten: true`）；缺 `meta.last_main` 时同样全量重算（以便克隆已有共有主干建中心后缓存待认落地，且不发 `main_advanced`）。
 
 **撤回一次落地与退回到某个提交。** 都经 `enqueue` 入队，各排各的且幂等，与落地走同一条 `pass`；它们没有“版本”，对版本说的结论不管它们：
 
-- 撤回一次落地：`{"op":"enqueue","revert":<落地提交>}`（`aigit revert <改动>` 由命令行先查 `changes` 找出最近未撤回落地再发）。同一次落地已有一条在排时回答那一条；已撤回报 `reverted`，排着时被先撤回的在 `pass` 记 `noop`。反过来三方合并冲突记 `rejected/conflict`；核对主干读到 `Aigit-Revert` 后记 `reverted`、发事件，因 `landed` 关掉的改动重新打开；关掉改动不取消它的撤回条目。
-- 退回到某个提交：`{"op":"enqueue","to":<提交>,"expect":{"main":<当前主干>}}`（`aigit revert --to <提交>` 先读主干再发）。`expect.main` 必填，对不上（含不存在的提交）报 `changed`；`<提交>` 不在第一父提交线报 `not_on_main`，就是主干报 `empty`；同目标与范围（`to`、`upto`）已有一条在排时回答那一条。把 `to..upto` 反过来并到当前主干做成单个撤回提交（带 `Aigit-Rollback`、`Aigit-Rollback-Upto` 和每条生效落地的 `Aigit-Revert`）；期间新来的落地保留，冲突整体被拒，目标或 `upto` 已不在主干历史记 `rejected/missing`，无内容变化且无生效落地记 `noop`。
+- 撤回一次落地：`{"op":"enqueue","revert":<落地提交>}`（`aigit revert <改动>` 由命令行先查 `changes` 找出最近未撤回落地再发）。撤回请求按落地提交本身检查（查 `trunk_landings`，含侧边分支的落地提交）：该提交自己没被直接撤回过就能入队，不看该版本此刻整体是否生效；同一次落地已有一条在排时回答那一条；已撤回报 `reverted`，排着时被先撤回的在 `pass` 记 `noop`。反过来三方合并冲突记 `rejected/conflict`；核对主干读到 `Aigit-Revert` 按批规则更新生效状态并记 `reverted`、发事件，因 `landed` 关掉的改动重新打开；关掉改动不取消它的撤回条目。
+- 退回到某个提交：`{"op":"enqueue","to":<提交>,"expect":{"main":<当前主干>}}`（`aigit revert --to <提交>` 先读主干再发）。`expect.main` 必填，对不上（含不存在的提交）报 `changed`；`<提交>` 不在第一父提交线报 `not_on_main`（第一父提交线仍定退回边界的先后），就是主干报 `empty`；同目标与范围（`to`、`upto`）已有一条在排时回答那一条。把 `to..upto` 反过来并到当前主干做成单个撤回提交（带 `Aigit-Rollback`、`Aigit-Rollback-Upto` 和 `to..upto` 够得着范围内每条生效落地的 `Aigit-Revert`，含侧边合并分支上的落地）；期间新来的落地保留，冲突整体被拒，目标或 `upto` 已不在主干历史记 `rejected/missing`，无内容变化且无生效落地记 `noop`。
 
 ### 4. 落地前看结论与排队的后台程序
 
-**结论只认提交。** 落地前的检查和落地后的测试是同一种东西，都是对一个提交的结论。任何程序都能发 `{"op":"verdict","by":<名>,"commit":<提交>,"decision":"pass"|"fail"|"pending"|null,…}` 写下或撤掉自己的结论。内核只把结论记在版本、主干第一父提交线上的提交（含 `landings` 记录）或排着的条目的候选上（别的收下不记，`used` 回答该提交是不是排着的条目的候选或 `land` 版本；主干提交上的结论落库记着且 `used: false`，内核只拿候选和版本上的结论定落不落）。对版本说的结论在主干前进、候选重做后继续算数（`fail` 一直算数，直到改口或出新版）；对候选说的结论只在那个候选上算数，候选重做、被拒、取消、`noop` 或原位换版时删除，落地后留在已落提交上。写 `pending` 时给匹配的排着的条目记 `waiting` 事件。
+**结论只认提交。** 落地前的检查和落地后的测试是同一种东西，都是对一个提交的结论。任何程序都能发 `{"op":"verdict","by":<名>,"commit":<提交>,"decision":"pass"|"fail"|"pending"|null,…}` 写下或撤掉自己的结论。内核只把结论记在版本、主干够得着的历史上的提交（含 `landings` 记录）或排着的条目的候选上（别的收下不记，`used` 回答该提交是不是排着的条目的候选或 `land` 版本；主干提交上的结论落库记着且 `used: false`，内核只拿候选和版本上的结论定落不落）。对版本说的结论在主干前进、候选重做后继续算数（`fail` 一直算数，直到改口或出新版）；对候选说的结论只在那个候选上算数，候选重做、被拒、取消、`noop` 或原位换版时删除，落地后留在已落提交上。写 `pending` 时给匹配的排着的条目记 `waiting` 事件。
 
 **排队的后台程序（`aigit queue run`）。** 一次只跑一个（命令行自己的 `runner.lock`，不拿内核任何锁）：
 

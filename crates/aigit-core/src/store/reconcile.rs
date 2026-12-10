@@ -1,79 +1,37 @@
 //! Reconciling SQLite state with `refs/aigit/main`: the single recovery path.
-use super::db::{column, event, mark_stale, meta_get, meta_set, row, rows};
-use super::{MAIN, Store, failpoint, now, test_pause};
+use super::db::{event, mark_stale, meta_get, meta_set, rows};
+use super::history::{ReplayContext, apply_batches, undo_commits};
+use super::history_batch::expected_main_tables;
+use super::{MAIN, Store, failpoint, test_pause};
 use crate::error::{Error, Result, err};
-use crate::git::{Git, Logged};
-use crate::message::{CommitKind, CommitTrailers};
-use crate::queue::{self, LandMatch};
-use rusqlite::{Connection, params};
+use crate::git::{Git, MainDiff};
+use crate::queue;
+use rusqlite::Connection;
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
 
 /// Main as it is, next to what was recorded of it.
-#[derive(Default)]
 struct Seen {
     main: String,
     /// The main that was recorded last.
     last: Option<String>,
-    /// Main does not continue from `last` (rewritten ref or missing `last_main`).
-    rewritten: bool,
-    /// The commits to read: the new ones, or after a rewrite all of them.
-    commits: Vec<Logged>,
+    /// Reachable step-batch diff from `last` to `main`.
+    diff: MainDiff,
 }
 
-/// Inside `record`: `commit` on main takes `landing` back out. `false`: what
-/// it names is not a landing here, or one taken back already, and it counts
-/// as a commit from outside.
-///
-/// The change was done because that landing was in main; it is not any more,
-/// so the change is open again. One closed for another reason stays closed.
-/// For a single revert commit (`rollback_entry` is `None` and `!is_rollback`),
-/// active `revert` queue entries for `landing` are settled; for a rollback,
-/// separate `revert` entries end as `noop` on the next `pass`.
-#[allow(clippy::too_many_arguments)]
-fn taken_back(
-    db: &Connection,
-    commit: &str,
-    prev_main: Option<&str>,
-    landing: &str,
-    undone: &HashSet<String>,
-    rollback_entry: Option<i64>,
-    is_rollback: bool,
-) -> Result<bool> {
-    let sql = "SELECT change_id, version FROM landings WHERE main_commit=?1";
-    let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
-        return Ok(false);
-    };
-    let added = db.execute(
-        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
-        params![landing, commit, now()],
-    )?;
-    if added == 0 {
-        return Ok(false);
+impl Default for Seen {
+    fn default() -> Self {
+        Self {
+            main: String::new(),
+            last: None,
+            diff: MainDiff {
+                rewritten: false,
+                undone_commits: Vec::new(),
+                full_replay: false,
+                batches: Vec::new(),
+            },
+        }
     }
-    let entry = if is_rollback {
-        rollback_entry
-    } else {
-        queue::settle_landed(db, commit, prev_main, LandMatch::Revert { landing })?
-    };
-    if undone.contains(landing) {
-        return Ok(true);
-    }
-    let reopened = db.execute(
-        "UPDATE changes SET state='open', closed=NULL, close_reason=NULL
-         WHERE id=?1 AND state='closed' AND close_reason='landed'",
-        [&change],
-    )? > 0;
-    let who = match crate::names::landing_who(db, landing)? {
-        Some(w) => Some(w),
-        None => crate::names::change_who(db, &change)?,
-    };
-    let data = json!({
-        "entry": entry, "landing": landing, "version": version, "main": commit,
-        "reopened": reopened, "who": who.map(|w| w.to_json()),
-    });
-    event(db, "reverted", Some(&change), data)?;
-    Ok(true)
 }
 
 /// Main was found missing: it starts where `branch` is. Git is asked to make
@@ -103,56 +61,6 @@ fn start_main(git: &Git, branch: &str) -> Result<String> {
                 Err(e.with(json!({"detail": detail})))
             }
         },
-    }
-}
-
-/// Record one first-parent commit on main. Returns `true` if it counted as an
-/// external (non-aigit) commit.
-fn record_commit(
-    db: &Connection,
-    c: &Logged,
-    known: &HashSet<(String, String)>,
-    undone: &HashSet<String>,
-    taken: &HashSet<String>,
-) -> Result<bool> {
-    let prev_main = c.parent.as_deref();
-    match CommitTrailers::parse(&c.message).into_kind() {
-        CommitKind::Rollback {
-            target,
-            upto,
-            reverts,
-        } => {
-            let rollback_entry = match (target.as_deref(), upto.as_deref()) {
-                (Some(target), Some(upto)) => queue::settle_landed(
-                    db,
-                    &c.id,
-                    prev_main,
-                    LandMatch::Rollback { target, upto },
-                )?,
-                _ => None,
-            };
-            for landing in &reverts {
-                let _ = taken_back(db, &c.id, prev_main, landing, undone, rollback_entry, true)?;
-            }
-            Ok(false)
-        }
-        CommitKind::Revert { reverts } => {
-            let mut any = false;
-            for landing in &reverts {
-                any |= taken_back(db, &c.id, prev_main, landing, undone, None, false)?;
-            }
-            Ok(!any)
-        }
-        CommitKind::Landing { change, version } => {
-            let who = crate::names::from_commit(&c.author, &c.message);
-            let announce = |change: &str, version: &str| {
-                !known.contains(&(change.to_string(), version.to_string()))
-            };
-            Ok(!crate::landing::record(
-                db, &c.id, prev_main, &change, &version, &who, &announce, taken,
-            )?)
-        }
-        CommitKind::Outside => Ok(true),
     }
 }
 
@@ -313,33 +221,26 @@ impl Store {
             ..Seen::default()
         };
         let Some(last) = seen.last.clone() else {
-            // Missing `meta["last_main"]` (fresh center OR lost key): take the
-            // conservative full re-read path. When both `versions` and `queue`
-            // are empty (e.g. fresh `aigit init` on a large repo), nothing on
-            // main can be recognized, so skip walking commit history.
-            seen.rewritten = true;
-            let has_state: bool = self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM versions) OR EXISTS(SELECT 1 FROM queue)",
-                [],
-                |r| r.get(0),
-            )?;
-            if has_state {
-                seen.commits = self.git.log_first_parent(None, &seen.main)?;
-            }
+            // Missing `meta["last_main"]` (fresh center OR lost key): read full
+            // reachable history so pre-existing landings on main are cached in
+            // `trunk_landings` and promoted when their versions arrive.
+            let batches = self.git.step_batches(None, &seen.main)?;
+            seen.diff = MainDiff {
+                rewritten: true,
+                undone_commits: Vec::new(),
+                full_replay: true,
+                batches,
+            };
             return Ok(seen);
         };
         if last == seen.main {
             return Ok(seen);
         }
-        // Main continues from what was seen last when that commit is on main's
-        // first-parent line (not reachable only as a merge's second parent):
-        // landings are the commits on the first-parent line, in that order.
-        // One pass walks until `last` (incremental) or root (full rewrite).
-        let (continues, commits) = self.git.log_first_parent_or_all(&last, &seen.main)?;
-        seen.commits = commits;
-        if !continues {
-            seen.rewritten = true;
-        }
+        // Main advances whenever `last` is any ancestor of `seen.main` (not
+        // only on its first-parent line). `main_diff` returns either incremental
+        // first-parent steps, an undo+replay across a side-branch merge, or a
+        // full rewrite replay when `last` is not an ancestor of `seen.main`.
+        seen.diff = self.git.main_diff(&last, &seen.main)?;
         Ok(seen)
     }
 
@@ -349,45 +250,23 @@ impl Store {
         if meta_get(db, "last_main")? != seen.last {
             return Ok(false);
         }
-        let mut known: HashSet<(String, String)> = HashSet::new();
-        let mut undone = HashSet::new();
-        if seen.rewritten {
-            // Note: full re-read (rewritten main or missing `last_main`) checks
-            // against the current `versions` table. If a hand-written landing
-            // trailer reached main before its version was published (#179),
-            // incremental reconcile ignored it, whereas a full re-read will
-            // recognize it once that version exists in `versions`.
-            known = rows(db, "SELECT change_id, version FROM landings", [])?
-                .into_iter()
-                .collect();
-            undone = column(db, "SELECT landing FROM reverted", [])?
-                .into_iter()
-                .collect();
+        let ctx = ReplayContext::capture(db, seen.diff.full_replay, &seen.diff.undone_commits)?;
+        if seen.diff.full_replay {
             db.execute("DELETE FROM landings", [])?;
             db.execute("DELETE FROM reverted", [])?;
+            db.execute("DELETE FROM trunk_landings", [])?;
+        } else if !seen.diff.undone_commits.is_empty() {
+            undo_commits(db, &seen.diff.undone_commits)?;
         }
-        // Landings taken back by a commit read here. One of them read again
-        // (main read anew after a rewrite) is not what was asked for since by
-        // a request for the same version: that is not in main.
-        let taken: HashSet<String> = seen
-            .commits
-            .iter()
-            .flat_map(|c| CommitTrailers::parse(&c.message).reverts)
-            .collect();
-        let mut external = 0;
-        for c in &seen.commits {
-            if record_commit(db, c, &known, &undone, &taken)? {
-                external += 1;
-            }
-        }
+        let external = apply_batches(db, &seen.diff.batches, &ctx)?;
         if seen.last.is_some() {
-            // Not counted when main was read anew.
-            let external = (!seen.rewritten).then_some(external);
+            // Not counted when main was read anew after a rewrite.
+            let external = (!seen.diff.rewritten).then_some(external);
             let data = json!({
                 "from": seen.last,
                 "to": seen.main,
                 "external": external,
-                "rewritten": seen.rewritten,
+                "rewritten": seen.diff.rewritten,
             });
             event(db, "main_advanced", None, data)?;
         }
@@ -426,13 +305,9 @@ pub(super) struct MainCheck {
 }
 
 /// Verify inside a transaction (or read-only inspection) that `meta.last_main`,
-/// `landings`, and `reverted` match `refs/aigit/main`'s first-parent history
-/// under the exact same trailer parser as `record_commit`, without writing
-/// anything or emitting events.
-///
-/// Note: like full re-read on `seen.rewritten`, this checks commits against the
-/// current `versions` table (if a hand-written trailer landed before its version
-/// was published, incremental reconcile ignored it while full re-read sees it).
+/// `landings`, and `reverted` match `refs/aigit/main`'s reachable trunk history
+/// under the exact same first-parent step-batch rules as `record`, without
+/// writing anything or emitting events.
 pub(super) fn verify_main_history(git: &Git, db: &Connection) -> Result<MainCheck> {
     let Some(main) = git.ref_commit(MAIN)? else {
         return err("reconcile", format!("主干引用 {MAIN} 不存在，无法核对主干"));
@@ -451,28 +326,8 @@ pub(super) fn verify_main_history(git: &Git, db: &Connection) -> Result<MainChec
         rows(db, "SELECT commit_sha, change_id FROM versions", [])?
             .into_iter()
             .collect();
-    let commits = git.log_first_parent(None, &main)?;
-    let mut exp_landings: BTreeMap<String, (String, String)> = BTreeMap::new();
-    let mut exp_reverted: BTreeMap<String, String> = BTreeMap::new();
-    for c in &commits {
-        match CommitTrailers::parse(&c.message).into_kind() {
-            CommitKind::Rollback { reverts, .. } | CommitKind::Revert { reverts } => {
-                for landing in reverts {
-                    if exp_landings.contains_key(&landing) {
-                        exp_reverted.entry(landing).or_insert_with(|| c.id.clone());
-                    }
-                }
-            }
-            CommitKind::Landing { change, version } => {
-                if versions.contains(&(version.clone(), change.clone())) {
-                    exp_landings
-                        .entry(c.id.clone())
-                        .or_insert((change, version));
-                }
-            }
-            CommitKind::Outside => {}
-        }
-    }
+    let batches = git.step_batches(None, &main)?;
+    let (exp_landings, exp_reverted) = expected_main_tables(&batches, &versions);
     let db_landings: BTreeMap<String, (String, String)> = rows::<(String, String, String)>(
         db,
         "SELECT main_commit, change_id, version FROM landings",
@@ -490,7 +345,7 @@ pub(super) fn verify_main_history(git: &Git, db: &Connection) -> Result<MainChec
     }
     Ok(MainCheck {
         main,
-        commits: commits.len(),
+        commits: batches.len(),
         landings: db_landings.len(),
         reverted: db_reverted.len(),
     })

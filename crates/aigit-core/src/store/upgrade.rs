@@ -6,7 +6,9 @@
 //! stable release has been cut afterward.
 use super::db::{column, mark_stale, meta_get, meta_set, one, rows};
 use super::reconcile::{MainCheck, verify_main_history};
-use super::schema::{FORMAT, SCHEMA, check_format, connect, open_raw, schema_mark};
+use super::schema::{
+    FORMAT, SCHEMA, check_format, connect, open_raw, schema_mark, seed_trunk_landings,
+};
 use crate::error::{Error, Result, err};
 use crate::git::Git;
 use rusqlite::config::DbConfig;
@@ -19,8 +21,7 @@ use std::time::Duration;
 const F1_TABLES: &str = "asked changes claims conflicts diffs dropped events landings merges meta \
     origins queue queue_holders queue_hook_answers requests reverted reverts rollbacks stale \
     versions withdrawn_requests";
-const F2_TABLES: &str =
-    "changes conflicts diffs events landings merges meta queue reverted stale verdicts versions";
+const F2_TABLES: &str = "changes conflicts diffs events landings merges meta queue reverted stale trunk_landings verdicts versions";
 const DROPPED_F1_TABLES: &str = "requests asked withdrawn_requests claims dropped queue_holders queue_hook_answers reverts rollbacks";
 const KERNEL_META_KEYS: &str = "format machine last_main merge_rules events_durable";
 const RETIRED_META_KEYS: &str = "dir_meta_migrated queue_durable spread_gen spread_owed told_dropped told_dropped_hook dropped_check";
@@ -603,6 +604,7 @@ fn apply_in_tx(tx: &Connection, git: &Git, plan: &UpgradePlan) -> Result<(MainCh
         tx.execute("DELETE FROM meta WHERE key=?1", [key])?;
     }
     tx.execute_batch(SCHEMA)?;
+    seed_trunk_landings(tx)?;
     if conflicts_rebuilt {
         mark_stale(tx, "")?;
     }

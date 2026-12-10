@@ -280,7 +280,7 @@ fn upgrade_migrates_schema_cli_marks_hooks_configs_and_reruns() {
     assert_eq!(bfmt, "1");
 
     let snap = db_snapshot(&data.join("state.db"));
-    assert_eq!(snap.len(), 12);
+    assert_eq!(snap.len(), 13);
     let kdb = Connection::open(data.join("state.db")).unwrap();
     let has_versions_head: bool = kdb
         .query_row(

@@ -50,7 +50,7 @@ pub(crate) fn make(
         }
     }
     let mut landings = vec![];
-    for c in store.git.log_first_parent(Some(&back.target), &back.upto)? {
+    for c in store.git.range_commits(Some(&back.target), &back.upto)? {
         if !matches!(
             CommitTrailers::parse(&c.message).into_kind(),
             CommitKind::Landing { .. }

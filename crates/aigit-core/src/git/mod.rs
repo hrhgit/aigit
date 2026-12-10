@@ -4,6 +4,7 @@
 //! git program.
 mod config;
 mod exec;
+pub(crate) mod history;
 mod merge;
 mod policy;
 mod read;
@@ -13,6 +14,7 @@ mod write;
 pub(crate) use config::{normalize_config_key, parse_bool};
 pub use exec::LOCATION_VARS;
 pub use exec::{Out, RawOut};
+pub use history::{MainDiff, StepBatch, StepCommit};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;
 pub(crate) use policy::{POLICY_CORE_KEYS, POLICY_SECTIONS};
@@ -163,7 +165,7 @@ fn shared(name: &str) -> bool {
     plain && (is_id(name) || refs.iter().any(|r| name.starts_with(r)))
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ident {
     pub name: String,
     pub email: String,

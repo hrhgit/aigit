@@ -49,6 +49,7 @@ fn schema_indexes_are_used_by_hot_query_plans() {
         "conflicts_b",
         "origins_attached",
         "versions_head",
+        "trunk_landings_pending",
     ];
     for idx in expected {
         let has: bool = db
@@ -115,6 +116,13 @@ fn schema_indexes_are_used_by_hot_query_plans() {
         by_head.contains("versions_head") && !by_head.contains("SCAN "),
         "{by_head}"
     );
+    let pending_plan = plan(
+        "SELECT main_commit FROM trunk_landings WHERE pending=1 AND version='v1' AND change_id='c1'",
+    );
+    assert!(
+        pending_plan.contains("trunk_landings_pending") && !pending_plan.contains("SCAN "),
+        "{pending_plan}"
+    );
     let tables: Vec<String> = {
         let mut stmt = db
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
@@ -124,7 +132,7 @@ fn schema_indexes_are_used_by_hot_query_plans() {
             .map(|r| r.unwrap())
             .collect()
     };
-    assert_eq!(tables.len(), 12, "expected 12 kernel tables: {tables:?}");
+    assert_eq!(tables.len(), 13, "expected 13 kernel tables: {tables:?}");
     assert!(!tables.iter().any(|t| t == "origins"), "{tables:?}");
     let events_plan = plan(
         "SELECT seq, time, kind, change_id, data FROM events

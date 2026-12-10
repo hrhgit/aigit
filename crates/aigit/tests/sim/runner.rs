@@ -3,7 +3,7 @@ use crate::common::Lab;
 use crate::faults::{inject_fault, install_hook, unblock_hook};
 use crate::invariants::{
     ObservedEvent, RecordedVersion, capture_recovery_snapshot, check_event_seqs_monotonic_unique,
-    check_landings_match_main, check_main_first_parent_monotonic,
+    check_landings_match_main, check_main_descendant_monotonic,
     check_queue_drains_when_hook_resolves, check_recorded_versions_not_lost,
     check_recovery_idempotent,
 };
@@ -502,7 +502,7 @@ pub fn run_scenario(seed: u64) -> Result<(), String> {
         sim.run_recovery_pass(2)?;
         let snap2 = capture_recovery_snapshot(&sim.lab, &active_wds, sim.follow);
 
-        check_main_first_parent_monotonic(&sim.lab, &sim.main_history)?;
+        check_main_descendant_monotonic(&sim.lab, &sim.main_history)?;
         check_landings_match_main(&sim.lab)?;
         check_recorded_versions_not_lost(
             &sim.lab,

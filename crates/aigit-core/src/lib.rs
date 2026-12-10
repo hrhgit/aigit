@@ -8,7 +8,6 @@ pub mod error;
 mod events;
 pub mod git;
 mod inside;
-mod landing;
 mod merges;
 mod message;
 pub mod names;

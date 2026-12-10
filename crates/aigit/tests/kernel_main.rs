@@ -375,8 +375,8 @@ fn a_later_publish_that_died_is_noted_by_the_next() {
     assert_eq!(next["status"]["versions"], 3, "{next}");
 }
 
-// 有人用 git 把主干的第一父线换成了另一条（原来的主干还在历史里，成了一次合并的第二父）：
-// 按改写处理，落地记录只留第一父线上的那些。
+// 有人用 git 把原主干并到另一条线的第二父提交下（原主干仍是新主干的后代）：
+// 算往前走（rewritten=false），两边够得着的落地都算生效。
 #[test]
 fn a_main_whose_first_parent_line_was_swapped_is_read_again() {
     let lab = Lab::new("swapped");
@@ -411,16 +411,16 @@ fn a_main_whose_first_parent_line_was_swapped_is_read_again() {
     let of_b = landed_of(&change_b);
     assert_eq!(of_b.len(), 1, "{of_b:?}");
     assert_eq!(of_b[0]["main"], b.as_str());
-    assert!(
-        landed_of(&change_a).is_empty(),
-        "not on the first-parent line any more"
-    );
+    let of_a = landed_of(&change_a);
+    assert_eq!(of_a.len(), 1, "side-branch landing remains live: {of_a:?}");
+    assert_eq!(of_a[0]["main"], a.as_str());
+    assert_eq!(lab.count("landed", Some(&change_a)), 1);
     let moves: Vec<Value> = lab
         .events()
         .into_iter()
         .filter(|e| e["kind"] == "main_advanced")
         .collect();
-    assert_eq!(moves.last().unwrap()["data"]["rewritten"], true);
+    assert_eq!(moves.last().unwrap()["data"]["rewritten"], false);
 
     // And work goes on from there.
     let w = lab.connect("w3");

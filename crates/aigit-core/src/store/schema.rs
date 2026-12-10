@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS landings(
 CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS trunk_landings(
+  main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
+  reverted_by TEXT, pending INTEGER NOT NULL DEFAULT 0, pending_reverted_by TEXT,
+  created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
+CREATE INDEX IF NOT EXISTS trunk_landings_pending ON trunk_landings(version, change_id) WHERE pending=1;
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
@@ -164,7 +169,15 @@ pub(super) fn check_existing_db_format(dir: &Path) -> Result<()> {
 /// and the next open runs it again cleanly.
 pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    let had_trunk_landings: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trunk_landings')",
+        [],
+        |r| r.get(0),
+    )?;
     tx.execute_batch(SCHEMA)?;
+    if !had_trunk_landings {
+        seed_trunk_landings(&tx)?;
+    }
     if write_format {
         if let Some(existing) = meta_get(&tx, "format")? {
             check_format(Some(&existing))?;
@@ -174,6 +187,21 @@ pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     }
     tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Seed the `trunk_landings` cache table from existing `landings` + `reverted`
+/// rows when an existing format-2 center opens under a newer schema mark.
+pub(super) fn seed_trunk_landings(db: &Connection) -> Result<()> {
+    db.execute(
+        "INSERT OR IGNORE INTO trunk_landings(
+           main_commit, change_id, version, reverted_by, pending, pending_reverted_by,
+           created, name, email, machine, machine_id, agent)
+         SELECT l.main_commit, l.change_id, l.version, r.main_commit, 0, NULL,
+                l.created, l.name, l.email, l.machine, l.machine_id, l.agent
+         FROM landings l LEFT JOIN reverted r ON r.landing=l.main_commit",
+        [],
+    )?;
     Ok(())
 }
 

@@ -25,13 +25,13 @@
 | `enqueued` | `land`/`revert` 为改动号；`rollback` 为 `null` | 条目新入队或原位换版 | `entry`、`kind`（`land`\|`revert`\|`rollback`）、`version`（退回为 `""`）；原位换版另带 `replaces`（旧版提交）；撤回另带 `reverts`（落地提交）；退回另带 `to`、`upto` |
 | `candidate` | `land`/`revert` 为改动号；`rollback` 为 `null` | 做好新候选（含主干动后重做） | `entry`、`version`、`candidate`、`main` |
 | `waiting` | 同上 | 有检查程序对排着的条目的候选或版本写了 `pending` 结论 | `entry`、`kind`、`version`、`message`、`by`（检查程序名，`hooks/pre-land` 为 `"pre-land"`）；可选 `paths`、`auto: true`、`infra: true`、`candidate`（已有候选时） |
-| `landed` | 改动号 | 版本落到主干 | `entry`（对应条目号，无本机队列记录时为 `null`）、`version`、`main`（新主干提交）、`who` |
-| `reverted` | 改动号 | 一次落地被撤回 | `entry`（对应撤回或退回条目号，外部撤回时为 `null`）、`landing`（被撤回的落地提交）、`version`、`main`（撤回提交）、`reopened`（bool，是否因此重开）、`who` |
+| `landed` | 改动号 | 版本落到主干（含 `advance` `shared: true` 批量带入按历史先后发，及 `publish` 追认先到的落地提交） | `entry`（对应条目号，无本机队列记录时为 `null`）、`version`、`main`（新主干提交）、`who` |
+| `reverted` | 改动号 | 一次生效落地被撤回（含别处撤回/退回经共有主干到达；同批内的自撤只抵消本批落地，不发） | `entry`（对应撤回或退回条目号，外部撤回时为 `null`）、`landing`（被撤回的落地提交）、`version`、`main`（撤回提交）、`reopened`（bool，是否因此重开）、`who` |
 | `rejected` | `land`/`revert` 为改动号；`rollback` 为 `null` | 条目被拒 | `entry`、`kind`、`version`、`reason`、`detail`（见下节） |
 | `noop` | 同上 | 内容已在主干里或已被撤回 | `entry`、`kind`、`version`、`reason`（`"empty"`）、`detail`（`main`；撤回另带 `reverts`，退回另带 `to`） |
 | `canceled` | 同上 | 条目被取消（`cancel`、`close` 取消排着的 `land` 条目，或 `pass` 发现更新版本顶替） | `entry`、`kind`、`version`、`reason`（`"canceled"`\|`"closed"`\|`"replaced"`）；有附加信息时（如 `reason: "replaced"`）附带 `detail`（`{"by","version"}` 或 `{"landed","version"}`） |
 | `closed` | 改动号 | 改动关闭 | `reason`（关闭原因） |
-| `main_advanced` | `null` | 主干变化 | `from`、`to`、`rewritten`（仅绕过 aigit 改主干引用时为 `true`）、`external`（第一父提交线上新增的非落地提交数；头一次撤回与退回提交不算；`rewritten` 为 `true` 时为 `null`） |
+| `main_advanced` | `null` | 主干变化 | `from`、`to`、`rewritten`（仅当新主干不是旧主干的后代时为 `true`；移到不在旧第一父提交线上的后代为 `false`）、`external`（本次推进新增的非落地提交数；头一次撤回与退回提交不算；`rewritten` 为 `true` 时为 `null`） |
 | `dir_connected` | `null` | `op: "connect"` 记下工作目录接上中心 | `dir`（工作目录绝对路径）、`branch`（分支短名，分离 HEAD 为 `null`）、`machine`（中心机器号）；传入 `dir_id` 时另带 `dir_id` |
 
 ## `rejected` 的 `reason` 与 `detail`

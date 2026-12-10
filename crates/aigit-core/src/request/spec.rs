@@ -250,6 +250,7 @@ pub(super) const REQUEST_SPECS: &[RequestSpec] = &[
             ("commit", Ty::Str),
             ("expect", Ty::Expect),
             ("merge", Ty::Bool),
+            ("shared", Ty::Bool),
             ("message", Ty::Str),
             ("who", Ty::Object(WHO_PARAMS)),
         ],

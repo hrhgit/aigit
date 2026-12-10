@@ -384,7 +384,7 @@ pub(crate) fn is_verdict_target(store: &Store, commit_sha: &str, main: &str) -> 
     {
         return Ok(true);
     }
-    store.git.is_first_parent_ancestor(commit_sha, main)
+    store.git.is_ancestor(commit_sha, main)
 }
 
 /// Inside a write transaction: persist or withdraw one verdict and emit

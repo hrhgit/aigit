@@ -3,7 +3,7 @@
 use crate::error::Result;
 use crate::git::Merge;
 use crate::publish::VersionSnap;
-use crate::store::{Store, row};
+use crate::store::{Store, column, row};
 use rusqlite::params;
 
 /// The base tree to merge a version (or worktree) of `change` from.
@@ -19,30 +19,36 @@ pub(crate) fn effective_base(
     max_seq: Option<i64>,
     base: &str,
 ) -> Result<String> {
-    // Landings are the commits on main's first-parent line, recorded in the
-    // order they have there. A base that is a landing itself is placed by
-    // that order, without asking git. Both rows come from one statement, so
-    // they are of one reading of main.
     let ceiling = max_seq.unwrap_or(i64::MAX);
-    let landed: Option<(String, String, String, i64, Option<i64>)> = row(
+    let landed: Option<(String, String, String, String)> = row(
         &store.db,
         concat!(
-            "SELECT l.main_commit, lv.tree, lv.base, l.rowid,
-                    (SELECT rowid FROM landings WHERE main_commit=?3)
+            "SELECT l.main_commit, l.version, lv.tree, lv.base
              FROM landings l JOIN versions lv ON lv.commit_sha=l.version
              WHERE l.change_id=?1 AND lv.seq<=?2 AND ",
             crate::store::live_landing!(),
-            " ORDER BY l.rowid DESC LIMIT 1"
+            " ORDER BY lv.seq DESC, l.rowid DESC LIMIT 1"
         ),
-        params![change, ceiling, base],
+        params![change, ceiling],
     )?;
-    let Some((main_commit, landed_tree, landed_base, row, base_row)) = landed else {
+    let Some((main_commit, version, landed_tree, landed_base)) = landed else {
         return store.git.tree_of(base);
     };
-    let contained = match base_row {
-        Some(base_row) => row <= base_row,
-        None => store.git.is_ancestor(&main_commit, base)?,
-    };
+    let mut contained = main_commit == base || store.git.is_ancestor(&main_commit, base)?;
+    if !contained {
+        let extras: Vec<String> = column(
+            &store.db,
+            "SELECT main_commit FROM trunk_landings
+             WHERE change_id=?1 AND version=?2 AND main_commit<>?3",
+            params![change, version, main_commit],
+        )?;
+        for extra in extras {
+            if extra == base || store.git.is_ancestor(&extra, base)? {
+                contained = true;
+                break;
+            }
+        }
+    }
     if contained {
         return store.git.tree_of(base);
     }

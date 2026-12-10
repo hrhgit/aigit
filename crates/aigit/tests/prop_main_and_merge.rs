@@ -25,11 +25,8 @@ fn arb_history_op() -> impl Strategy<Value = HistoryOp> {
     ]
 }
 
-fn first_parent_landed_versions(lab: &Lab) -> BTreeSet<String> {
-    let raw = lab.git(
-        &lab.repo(),
-        &["log", "--first-parent", "--format=%B%x1e", MAIN],
-    );
+fn reachable_landed_versions(lab: &Lab) -> BTreeSet<String> {
+    let raw = lab.git(&lab.repo(), &["log", "--format=%B%x1e", MAIN]);
     let mut out = BTreeSet::new();
     for msg in raw.split('\u{1e}') {
         let trimmed = msg.trim_end();
@@ -50,10 +47,10 @@ fn first_parent_landed_versions(lab: &Lab) -> BTreeSet<String> {
 proptest! {
     #![proptest_config(common::proptest_config(4, 16))]
 
-    // B01：主干被改写、退回或原主干放到合并提交第二父提交时，核对必须按第一父提交线完整重读
-    // （来源：215fc81、904bcdc、2a42643 H1/H4）。
+    // B01：主干被改写、退回或原主干放到合并提交第二父提交时，核对必须按主干够得着的历史重算
+    // （来源：215fc81、904bcdc、2a42643 H1/H4；新规矩下第二父合并仍算往前走、保留侧边落地）。
     // 不变量：无论主干经历落地、普通提交、reset 退回还是二父合并，核对后各改动的 landed 集合
-    // 严格等于当前主干第一父提交线上出现的 Aigit-Version 集合。
+    // 严格等于当前主干够得着的历史上出现的 Aigit-Version 集合。
     #[test]
     fn b01_first_parent_reconcile_tracks_rewrites_and_merges(
         first_line in 1usize..=8,
@@ -127,8 +124,8 @@ proptest! {
             }
         }
 
-        // 核对每个记录过的改动：show 报告的 landed 版本集合必须严格等于主干第一父提交线上的集合。
-        let on_line = first_parent_landed_versions(&lab);
+        // 核对每个记录过的改动：show 报告的 landed 版本集合必须严格等于主干够得着历史上的集合。
+        let on_line = reachable_landed_versions(&lab);
         let mut reported = BTreeSet::new();
         for ch in tracked_changes {
             let show = lab.ok(&repo, &["show", &ch]);

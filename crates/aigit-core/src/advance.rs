@@ -31,6 +31,7 @@ pub(crate) struct Ask<'a> {
     pub commit: &'a str,
     pub expect_main: Option<&'a str>,
     pub merge: bool,
+    pub shared: bool,
     pub message: Option<&'a str>,
     pub who: Option<Who>,
 }
@@ -41,6 +42,9 @@ pub(crate) fn advance(
     cur_main: &mut String,
     main_moved: &mut bool,
 ) -> Result<LockedOutcome> {
+    if ask.shared && ask.merge {
+        return err("usage", "advance 请求里 shared 和 merge 不能同时写");
+    }
     let commit = queue::safe_rev(store, ask.commit)?
         .ok_or_else(|| Error::new("not_found", format!("找不到提交 {}", ask.commit)))?;
     // Nonexistent `expect.main` is a mismatch (`changed`), not `not_found`.
@@ -71,7 +75,7 @@ pub(crate) fn advance(
             }
         }
 
-        if store.git.is_ancestor(&commit, cur_main)? {
+        if commit == *cur_main {
             return Ok(LockedOutcome::PostPass(PostPassReply::Advance {
                 from: cur_main.clone(),
                 advanced: false,
@@ -79,22 +83,62 @@ pub(crate) fn advance(
             }));
         }
 
-        outside_only(store, cur_main, &commit)?;
-        let continues = store.git.is_first_parent_ancestor(cur_main, &commit)?;
-        let new = if continues {
-            commit.clone()
-        } else if ask.merge {
-            merged(store, ask, cur_main, &commit)?
-        } else {
-            let text = format!(
-                "主干 {} 不在 {} 的第一父提交线上：要并进来请求时写 \"merge\": true",
-                short(cur_main),
-                short(&commit)
-            );
-            return Err(
-                Error::new("not_fast_forward", text).with(json!({"main": cur_main.as_str()}))
-            );
-        };
+        let new =
+            if ask.shared {
+                // Check lockstep first-parent LCA before general `is_ancestor`:
+                // fast-forward along the first-parent line stays O(new commits)
+                // even on deep histories with colliding commit timestamps.
+                let lca = store.git.first_parent_lca(&commit, cur_main)?;
+                if lca.as_deref() == Some(commit.as_str()) {
+                    return Ok(LockedOutcome::PostPass(PostPassReply::Advance {
+                        from: cur_main.clone(),
+                        advanced: false,
+                        merged: false,
+                    }));
+                }
+                if lca.as_deref() == Some(cur_main.as_str()) {
+                    commit.clone()
+                } else if store.git.is_ancestor(&commit, cur_main)? {
+                    return Ok(LockedOutcome::PostPass(PostPassReply::Advance {
+                        from: cur_main.clone(),
+                        advanced: false,
+                        merged: false,
+                    }));
+                } else if store.git.is_ancestor(cur_main, &commit)? {
+                    commit.clone()
+                } else {
+                    let text = format!(
+                        "提交 {} 不是当前主干 {} 的后代，不推进",
+                        short(&commit),
+                        short(cur_main)
+                    );
+                    return Err(Error::new("not_fast_forward", text)
+                        .with(json!({"main": cur_main.as_str()})));
+                }
+            } else {
+                if store.git.is_ancestor(&commit, cur_main)? {
+                    return Ok(LockedOutcome::PostPass(PostPassReply::Advance {
+                        from: cur_main.clone(),
+                        advanced: false,
+                        merged: false,
+                    }));
+                }
+                outside_only(store, cur_main, &commit)?;
+                let continues = store.git.is_first_parent_ancestor(cur_main, &commit)?;
+                if continues {
+                    commit.clone()
+                } else if ask.merge {
+                    merged(store, ask, cur_main, &commit)?
+                } else {
+                    let text = format!(
+                        "主干 {} 不在 {} 的第一父提交线上：要并进来请求时写 \"merge\": true",
+                        short(cur_main),
+                        short(&commit)
+                    );
+                    return Err(Error::new("not_fast_forward", text)
+                        .with(json!({"main": cur_main.as_str()})));
+                }
+            };
 
         if store
             .git

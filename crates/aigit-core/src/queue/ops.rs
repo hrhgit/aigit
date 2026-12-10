@@ -240,29 +240,18 @@ pub(crate) fn enqueue_revert(
     who: Option<Who>,
     cur_main: &str,
 ) -> Result<LockedOutcome> {
-    let found: Option<(String, String, String)> = match row(
-        &store.db,
-        "SELECT main_commit, change_id, version FROM landings WHERE main_commit=?1",
-        [raw_landing],
-    )? {
+    let found = match crate::store::lookup_commit_landing(&store.db, raw_landing)? {
         Some(r) => Some(r),
         None => match safe_rev(store, raw_landing)? {
-            Some(sha) => row(
-                &store.db,
-                "SELECT main_commit, change_id, version FROM landings WHERE main_commit=?1",
-                [sha],
-            )?,
+            Some(sha) => crate::store::lookup_commit_landing(&store.db, &sha)?,
             None => None,
         },
     };
-    let Some((landing, change, version)) = found else {
+    let Some(cl) = found else {
         return err("not_found", "主干上没有这次落地");
     };
-    if let Some(by) = one::<String>(
-        &store.db,
-        "SELECT main_commit FROM reverted WHERE landing=?1",
-        [&landing],
-    )? {
+    let (landing, change, version) = (cl.main_commit, cl.change_id, cl.version);
+    if let Some(by) = cl.reverted_by {
         let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
         return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
     }

@@ -26,8 +26,8 @@
 | `reverted` | `enqueue` 撤回一次已被撤回的落地 | `{"landing","by":<撤回提交>}` |
 | `empty` | `enqueue` 退回到当前主干本身 | `null` |
 | `not_on_main` | `enqueue` 退回目标不在主干第一父提交线上 | `{"to","main"}` |
-| `not_fast_forward` | `advance` 主干不在 `commit` 第一父提交线上且未传 `merge: true` | `{"main"}` |
-| `landing_outside` | `advance` 区间内提交带落地说明行（`Aigit-Change`/`Version`/`Revert`/`Rollback`/`Rollback-Upto`） | `{"commits":[<提交>…],"main"}` |
+| `not_fast_forward` | `advance` 未带 `shared: true` 时主干不在 `commit` 第一父提交线上且未传 `merge: true`；带 `shared: true` 时 `commit` 不是当前主干的后代 | `{"main"}` |
+| `landing_outside` | `advance`（未带 `shared: true`）区间内提交带落地说明行（`Aigit-Change`/`Version`/`Revert`/`Rollback`/`Rollback-Upto`） | `{"commits":[<提交>…],"main"}` |
 | `unrelated` | `advance`（`merge: true`）提交与主干无共同祖先 | `{"main"}` |
 | `conflict` | `advance`（`merge: true`）提交与主干合并冲突 | `{"paths":[<路径>…],"main"}` |
 | `main_moved` | `advance` CAS 试满 5 轮仍遇并发移动主干 | `null` |

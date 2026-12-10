@@ -334,6 +334,7 @@ fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<bool> {
         Some(change),
         json!({"version": p.commit, "seq": seq, "base": p.base, "tree": p.tree, "who": who_json}),
     )?;
+    crate::store::promote_pending_on_publish(db, change, &p.commit)?;
     mark_stale(db, change)?;
     Ok(true)
 }

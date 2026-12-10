@@ -118,7 +118,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 ## 用的人要知道的
 
 - **在 `main` 上用 git 提交的内容直接进主干，不问检查程序。** 检查程序只管 aigit 的落地。要让进主干的内容都过检查程序，就不在 `main` 上直接提交（在工作目录里改、走 `land`），或者在 git 那边拦（git 的 `pre-commit`、托管平台的分支保护）。本机在 `main` 上的提交会先被接到主干后面，见“在 `main` 分支上提交”。
-- **主干不再是一次落地一个提交的一条直线。** `main` 上用 git 做的提交、把两边接起来的合并提交也在主干上。落地记录仍然只认第一父提交这条线上的 aigit 落地提交。
+- **主干不再是一次落地一个提交的一条直线。** `main` 上用 git 做的提交、把两边接起来的合并提交以及多机共有主干并进来的侧边分支都在主干历史里。主干往前走指“到了任意后代”（不要求留在旧的第一父提交线上）；落地记录认主干历史里所有够得着的落地提交（第一父提交线仍用来定按批先后）。
 - **检出 `main` 的目录和没有命令在用的工作目录，文件会在别处落地之后自己更新**（那里自己的修改不动；主干改到了那里也改了的文件时，整个目录不动）。agent 两条命令之间读到的文件可能已经是并入之后的。不想这样就关掉 `aigit.follow`。
 - **被 git 忽略的文件不会被盖掉。** 落地的内容在某个位置新增了文件，而某个目录里那个位置上有个被忽略的文件（比如本机的配置）：那个目录不更新，`sync` 和 `status` 里说明是哪个文件。git 自己遇到这种情况是直接盖掉。
 - **那个目录里的 git hook 照常被叫到。** 带动分支调用 `git read-tree -m -u` 与 `git update-ref`，因此 git 会叫 `reference-transaction`（不会叫 `post-merge`，也不启动 `gc --auto`）。叫起它的是排队的后台程序：放开了队列的锁才去带分支，所以慢钩子不耽误后面的落地；钩子跑完后排队的后台程序再看一次主干并补带到最新提交。git 钩子里不能直接运行 aigit，见 `workdir.md`。aigit 检查程序里运行 `aigit land` 的规则见 `merge.md` 的“落地前看结论与排队的后台程序”。
@@ -153,9 +153,10 @@ aigit: main 分支被退回或改写过（<旧 12 位> → <新 12 位>）。主
 |---|---|
 | `commit` | 要并进来的提交，要已经在这个仓库里 |
 | `expect.main` | 可选（放在 `expect` 对象里）。调用方看到的主干；若中心的主干已经不在它后面或提交不存在，报 `changed`（`data.main` 为当前主干），什么也不动 |
-| `merge` | 可选，默认 `false`。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated` |
+| `merge` | 可选，默认 `false`。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated`；与 `shared: true` 互斥（报 `usage`） |
+| `shared` | 可选，默认 `false`。共有主干推进：不拒收带落地说明行的提交；`commit` 只要是当前主干的后代就直接前进到它，不要求主干在第一父提交线上、不做合并提交（非后代报 `not_fast_forward`）；与 `merge: true` 互斥 |
 | `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |
 
-新来的提交里只要带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto`）一律报 `landing_outside`（`data.commits`）：落地只经队列。写了上述表外或已去掉的参数报 `usage`。
+未带 `shared: true` 时，新来的提交里只要带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto`）一律报 `landing_outside`（`data.commits`）：单机外来提交仍须经队列落地（`main` 分支对齐那一步不带 `shared`）。写了上述表外或已去掉的参数报 `usage`。
 
 回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 什么也不做，`advanced` 是 `false`（仍会看一遍队列）。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`；前进后看一遍队列。事件照常是 `main_advanced`，回答交出去之前事件已落盘。不要直接 `git update-ref refs/aigit/main`。

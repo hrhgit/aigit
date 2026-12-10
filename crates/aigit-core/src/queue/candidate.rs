@@ -278,10 +278,8 @@ fn make_revert(
         return err("db", format!("排队记录 {} 缺少撤回信息", entry.id));
     };
     let db = &store.db;
-    let sql =
-        "SELECT EXISTS(SELECT 1 FROM reverted WHERE landing=?1) FROM landings WHERE main_commit=?1";
     let detail = json!({"main": main, "reverts": landing});
-    match one::<bool>(db, sql, [landing])? {
+    match crate::store::lookup_commit_landing(db, landing)? {
         None => {
             let mut missing = detail;
             missing["message"] = json!("主干上已经没有它说的那个提交了");
@@ -292,14 +290,14 @@ fn make_revert(
                 detail: missing,
             }));
         }
-        Some(true) => {
+        Some(cl) if cl.reverted_by.is_some() => {
             return Ok(Err(BuildOutcome::Ended {
                 outcome: "noop",
                 reason: "empty",
                 detail,
             }));
         }
-        Some(false) => {}
+        Some(_) => {}
     }
     let landed = store.git.commit_info(landing)?;
     let before = match landed.parents.first() {

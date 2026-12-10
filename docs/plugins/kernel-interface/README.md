@@ -33,7 +33,7 @@
 | `enqueue` | 排入条目：落一版（`change`+`version`，可带 `files`）、撤回一次落地（`revert`）、或退回到某个提交（`to`+必填 `expect.main`） | `aigit-agent`、`aigit-web`、命令行（`land`/`revert`） |
 | `cancel` | 取消尚未结束的条目（按 `entry`，支持 `expect.version`）；带 `expect.version` 时无论条目是否已结束均先核对，不符报 `changed`，相符或未带时已结束条目直接返回现状 | 命令行（`queue cancel`；`aigit-web` 经命令行） |
 | `verdict` | 写下或撤掉（`decision: null`）一个检查程序对某个提交的结论（`pass`/`fail`/`pending`）；回答 `used` 并看一遍队列 | 命令行（`queue run`/`queue retry`）、外部检查程序 |
-| `advance` | 把队列外用 git 做的提交并进主干（主干只往前加），支持 `expect.main` | 命令行（`mirror::intake`） |
+| `advance` | 把队列外用 git 做的提交并进主干（主干只往前加），支持 `expect.main` 与共有主干 `shared: true` | 命令行（`mirror::intake`）、多机同步 |
 | `connect` | 记一个 `dir_connected` 事件（`dir`、可选 `dir_id` 与 `branch`），落盘后回答事件序号 `seq`；不存别的状态，重复发重复记 | 命令行（`aigit connect`） |
 
 `connect` 放进内核的理由：事件只有内核这一条流，“一个工作目录接上了中心”是中心的事实，订它的程序不止一个。
@@ -79,4 +79,4 @@
 - `Aigit-Change`、`Aigit-Version`：落地提交对应的改动号与版本提交号，核对主干时按 `(change, version)` 把排着的本机落地条目记成 `landed`。
 - `Aigit-Revert`：撤回提交或退回提交撤回的落地提交号，单个撤回提交核对主干时按 `landing` 把排着的本机撤回条目记成 `landed`。
 - `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把排着的本机退回条目记成 `landed`。
-- `op: "advance"` 一律拒绝携带以上五种说明行的外来提交（错码 `landing_outside`，`data: {"commits","main"}`）。
+- `op: "advance"` 未带 `shared: true` 时一律拒绝携带以上五种说明行的外来提交（错码 `landing_outside`，`data: {"commits","main"}`）；带 `shared: true` 时不拒收，由核对主干按够得着的历史认落地。

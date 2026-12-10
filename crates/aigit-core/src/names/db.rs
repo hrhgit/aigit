@@ -72,9 +72,15 @@ pub(crate) fn who_or_name(row: OptWhoRow, fallback_name: &str) -> Who {
     })
 }
 
-/// The `Who` of a recorded landing.
+/// The `Who` of a recorded landing (checking `landings`, then `trunk_landings`
+/// for duplicate side-branch landing commits).
 pub(crate) fn landing_who(db: &Connection, landing: &str) -> Result<Option<Who>> {
     let sql = "SELECT name, email, machine, machine_id, agent
                FROM landings WHERE main_commit=?1";
-    Ok(row::<OptWhoRow>(db, sql, [landing])?.and_then(opt_who))
+    if let Some(who) = row::<OptWhoRow>(db, sql, [landing])?.and_then(opt_who) {
+        return Ok(Some(who));
+    }
+    let tl_sql = "SELECT name, email, machine, machine_id, agent
+                  FROM trunk_landings WHERE main_commit=?1";
+    Ok(row::<OptWhoRow>(db, tl_sql, [landing])?.and_then(opt_who))
 }
