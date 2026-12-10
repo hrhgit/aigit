@@ -143,44 +143,86 @@ import AigitFormal
 #print axioms QueueV3.contentMergeFn_ext_rollback_ok
 #print axioms QueueV3.contentMergeFn_revert_superseded_conflicts
 #print axioms QueueV3.contentMergeFn_runL_inv
--- Multi-machine sync protocol (AigitFormal/Multi/)
+-- Multi-machine sync protocol (AigitFormal/Multi/, Round 2)
+-- Property 1: shared trunk append-only
 #print axioms Multi.step_shared_append_only
 #print axioms Multi.run_shared_append_only
+#print axioms Multi.shared_append_only_after_reset
 #print axioms Multi.reach_shared_some
+-- Property 2: convergence (exact exits, arbitrary fair interleaving, full rounds w/ re-enqueue)
 #print axioms Multi.one_round_converges_or_decreases
 #print axioms Multi.converge_one_machine
+#print axioms Multi.converge_one_machine_clean
 #print axioms Multi.converge_all_machines
+#print axioms Multi.converge_all_machines_clean
+#print axioms Multi.converge_fair_trunk
+#print axioms Multi.converge_all_full_rounds
+-- Property 3: no lost landings (F-17 strengthened post-step guarantee)
 #print axioms Multi.local_landing_stays_in_history
 #print axioms Multi.landing_live_or_reverted
 #print axioms Multi.sync_revert_reenqueued_on_converged
+-- Property 4: committed stays live (F-19 per-version human revert, F-27 re-landed versions)
 #print axioms Multi.committed_not_in_localOnly
 #print axioms Multi.committed_not_reverted_by_sync
 #print axioms Multi.shared_firstParentChain_extends
 #print axioms Multi.committed_version_stays_live_step
 #print axioms Multi.committed_version_stays_live_run
+-- Property 5: restart idempotence & no extra work (F-02, F-21, F-27)
 #print axioms Multi.killSync_preserves_persistent
 #print axioms Multi.sync_revert_not_reenqueued_before_shared
+#print axioms Multi.sync_revert_not_reenqueued_before_main_caught_up
 #print axioms Multi.sync_revert_not_reenqueued_by_other
 #print axioms Multi.sync_revert_reenqueued_at_most_once
 #print axioms Multi.killSync_trunk_steps_idempotent_when_synced
+#print axioms Multi.killSync_closeRemote_no_extra_close
+#print axioms Multi.killSync_preserves_stale_sheet_protection
+-- Property 6: agreed landing records & late version recovery
 #print axioms Multi.cached_landings_eq_computed
 #print axioms Multi.agreed_landing_records
 #print axioms Multi.late_version_recovers_landing
+-- Property 7: change open/close follows owner (F-03, F-04, F-16, F-27)
 #print axioms Multi.missing_sheet_keeps_open
 #print axioms Multi.resetRemote_keeps_open
 #print axioms Multi.stale_sheet_ignored
+#print axioms Multi.reinstall_overrides_forgotten
 #print axioms Multi.forgotten_closes_all
 #print axioms Multi.landing_entry_closes_when_live
-#print axioms Multi.landing_entry_reverted_stays_open
+#print axioms Multi.landing_entry_unseen_or_unsettled_stays_open
+#print axioms Multi.unseen_revert_blocks_close
+#print axioms Multi.f03_live_landing_never_misclosed_plain
 #print axioms Multi.change_open_follows_owner
+#print axioms Multi.change_eventually_closes
+-- Property 8: push-race progress (single wave, losing racers, multi-round, F-26)
 #print axioms Multi.push_race_progress
+#print axioms Multi.race_round_progress_with_losers
+#print axioms Multi.multi_round_race_progress
+-- Machine identity, duplicate site detection, and CAS recovery (F-06)
+#print axioms Multi.dup_machine_stops_all_sync
+#print axioms Multi.dup_machine_detected_no_overwrite
+#print axioms Multi.dupSitePush_rejected_by_cas
+#print axioms Multi.loseSelfSeq_cas_protects_and_pull_recovers
+-- Non-vacuous reachable witnesses & F-17 no-op refutation
+#print axioms Multi.witness_change_open_follows_owner
+#print axioms Multi.witness_change_eventually_closes
+#print axioms Multi.witness_sync_revert_reenqueued_on_converged
+#print axioms Multi.sync_revert_reenqueued_fails_on_noop
+#print axioms Multi.witness_committed_version_stays_live_with_other_human_revert
+#print axioms Multi.witness_committed_version_stays_live_after_reland
+#print axioms Multi.witness_fairClean_and_race_progress
+#print axioms Multi.witness_late_version_recovers_landing
+#print axioms Multi.witness_dup_machine_and_loseSelfSeq
+-- Small-scale exhaustive `decide` theorems
 #print axioms Multi.micro_interleavings_count
 #print axioms Multi.exhaustive_alternating_conflict1_decide
 #print axioms Multi.exhaustive_push_race_conflict1
+#print axioms Multi.exhaustive_interleaved_local_land_f02_window
+#print axioms Multi.exhaustive_reset_remote_keeps_open_decide
+-- Five required counterexamples (incl. `∀ n` induction for CE2, F-27)
 #print axioms Multi.advance_before_push_pollutes_local
 #print axioms Multi.advance_before_push_embeds_orphaned_merges
 #print axioms Multi.push_before_advance_converges
 #print axioms Multi.keep_first_parent_diverges
+#print axioms Multi.keep_first_parent_never_converges
 #print axioms Multi.shared_first_parent_converges
 #print axioms Multi.close_by_version_ref_wipes_on_reset
 #print axioms Multi.missing_sheet_keeps_open_on_reset
@@ -188,6 +230,7 @@ import AigitFormal
 #print axioms Multi.sheet_with_seq_keeps_newer
 #print axioms Multi.no_reenqueue_loses_collateral
 #print axioms Multi.reenqueue_recovers_collateral
+-- Four design-question counterexamples & fixes (Q1–Q4)
 #print axioms Multi.q1_double_land_naive_reverts_shared
 #print axioms Multi.q1_double_land_fixed_keeps_shared
 #print axioms Multi.q1_post_merge_human_revert_still_reverts
@@ -206,3 +249,30 @@ import AigitFormal
 #print axioms Multi.q4_keep_landing_until_confirmed_keeps_open
 #print axioms Multi.q4_stale_sheet_after_revert_closes_wrongly
 #print axioms Multi.q4_synced_shared_check_keeps_open_until_owner_sees_revert
+-- Round 2 counterexamples (F-01, F-02, R6-1/2/3, F-03, F-04, F-06, F-07)
+#print axioms Multi.f01_path3a_oneByOne_deadlocks
+#print axioms Multi.f01_path3a_rollback_converges
+#print axioms Multi.f01_path3b_oneByOne_deadlocks
+#print axioms Multi.f01_path3b_rollback_converges
+#print axioms Multi.f02_without_main_catchup_double_rollbacks
+#print axioms Multi.f02_with_main_catchup_waits_cleanly
+#print axioms Multi.r6_1_literal_only_known_miscloses
+#print axioms Multi.r6_1_trunk_live_reopens_and_receives
+#print axioms Multi.r6_2_literal_stay_on_reverted_landed_stuck_open
+#print axioms Multi.r6_2_fallthrough_closes_as_closed
+#print axioms Multi.r6_3_literal_any_landed_closes_prematurely
+#print axioms Multi.r6_3_wait_until_all_landed_on_main
+#print axioms Multi.f03_late_version_closes_as_landed_not_closed
+#print axioms Multi.f04_without_seq_stale_forgotten_kills_reinstalled
+#print axioms Multi.f04_with_seq_stale_forgotten_ignored
+#print axioms Multi.f06_without_site_cas_dup_overwrites_and_miscloses
+#print axioms Multi.f06_with_site_cas_dup_rejected_keeps_open
+#print axioms Multi.f06_dup_machine_detected_and_halted
+#print axioms Multi.f06_lose_seq_cas_protects_and_pull_recovers
+#print axioms Multi.f07_preland_block_halts_and_unblock_converges
+-- F-05 remote reset / force-push counterexamples & recovery
+#print axioms Multi.forcePushRemote_breaks_committed_live
+#print axioms Multi.resetRemote_mainOnly_silent_wipe
+#print axioms Multi.resetRemote_other_owner_rollback_no_reenqueue
+#print axioms Multi.forcePushRemote_sideBranch_breaks_converge
+#print axioms Multi.resetRemote_clean_recovers

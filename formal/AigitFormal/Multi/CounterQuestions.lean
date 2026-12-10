@@ -1,11 +1,12 @@
 import AigitFormal.Multi.Counter
 
 /-!
-# Multi-machine protocol: executable answers to the four open design questions
+# Multi-machine protocol: executable answers to the four open design questions (Round 2)
 
 Each section constructs a concrete minimal trace (verified by `decide`) first under the draft
 rule from `docs/multi/` (reproducing the protocol bug via a `Cfg` toggle) and then under the
-minimal fixed rule (`Cfg` default `{}`):
+fixed protocol (`Cfg` default `{}`), updated for Round 2 (rollback `抢输`, explicit
+`localClose .landed`, new `StatusSheet` with `changes` + `landed`, persistent `acceptedSheets`):
 
 1. **Question 1 — Same version landed twice (`naiveDoubleLandRevert`)**:
    `q1_double_land_naive_reverts_shared` vs `q1_double_land_fixed_keeps_shared`, plus
@@ -20,7 +21,7 @@ minimal fixed rule (`Cfg` default `{}`):
      `q3_only_creator_reenqueues`.
    * Hole 3-3 (`dedupOnlySameMain`): `q3_same_main_dedup_reasks_after_move` vs
      `q3_reqlog_after_entry_asks_once`.
-4. **Question 4 — `landing` entry in status sheets vs `抢输` / reverts**:
+4. **Question 4 — `landed` entries in status sheets vs `抢输` / reverts**:
    * Hole 4-1 (`neverCloseOnLanding`): `q4_landing_stays_open_forever` vs
      `q4_landing_closes_when_live`.
    * Hole 4-2 (`optimisticOmitLanding`): `q4_optimistic_omit_closes_wrongly` vs
@@ -66,7 +67,8 @@ def q1PostMergeRevertActs : List Act :=
   [ .localPublish 0 10 0 [(1, 1)], .syncPush 0 false
   , .syncPull 1, .syncReceiveVersions 1
   , .localLand 1 1, .syncPush 1 false
-  , .localLand 0 1, .syncPull 0, .syncComputeMerge 0, .syncPush 0 false, .syncAdvanceLocal 0
+  , .localLand 0 1, .localClose 0 10 .landed
+  , .syncPull 0, .syncComputeMerge 0, .syncPush 0 false, .syncAdvanceLocal 0
   , .localRevert 0 3, .syncPush 0 false
   , .syncPull 1, .syncAdvanceLocal 1 ]
 
@@ -108,11 +110,11 @@ theorem q2_forged_landing_on_remote_counts :
     s.remote.shared.any (fun sh =>
       liveVersion false s.dag sh 10 1 &&
       treeGet (treeOf s.dag sh) 1 == 0) = true ∧
-    changeIsOpen s 0 10 = false := by
+    (s.machines 0).cachedLandings.any (fun r => r.change == 10 && r.ver == 1 && r.live) = true := by
   decide
 
 def q2ForgedRevertActs : List Act :=
-  [ .localPublish 0 10 0 [(1, 1)], .localLand 0 1, .syncPush 0 false
+  [ .localPublish 0 10 0 [(1, 1)], .localLand 0 1, .localClose 0 10 .landed, .syncPush 0 false
   , .remoteDirectCommit 2 1 [] (some (.revert 2))
   , .syncPull 0, .syncAdvanceLocal 0 ]
 
@@ -127,7 +129,7 @@ theorem q2_forged_revert_on_remote_reverts :
 /-! ## Question 3: Lost-race (`抢输`) order and kill-restart holes -/
 
 def countSyncReverts (d : Dag) (tip : CommitId) : Nat :=
-  (reachSet d tip).countP fun c => (commitSyncRevertInfo d c).isSome
+  (reachSet d tip).countP fun c => (commitSyncRevertTargets d c).isSome
 
 def q3Hole1Acts : List Act :=
   [ .localPublish 1 100 0 [(1, 9)], .localLand 1 1, .syncPush 1 false
@@ -178,12 +180,12 @@ theorem q3_reqlog_after_entry_asks_once :
     (s.machines 0).reqLog.countP (fun r => r.ver == 3 && r.outcome == .rejectedConflict) = 1 := by
   decide
 
-/-! ## Question 4: Status sheet `landing` entry vs `抢输` and reverts -/
+/-! ## Question 4: Status sheet `landed` entries vs `抢输` and reverts -/
 
 def q4Hole1Acts : List Act :=
   [ .localPublish 0 10 0 [(1, 1)], .syncPush 0 false
   , .syncPull 1, .syncReceiveVersions 1
-  , .localLand 0 1, .syncPush 0 false
+  , .localLand 0 1, .localClose 0 10 .landed, .syncPush 0 false
   , .syncPull 1, .syncAdvanceLocal 1, .syncCloseRemote 1
   , .syncPull 1, .syncCloseRemote 1 ]
 
@@ -206,7 +208,7 @@ def q4Hole2Acts : List Act :=
   [ .localPublish 0 10 0 [(1, 1)], .syncPush 0 false
   , .syncPull 1, .syncReceiveVersions 1
   , .localPublish 1 100 0 [(1, 9)], .localLand 1 2, .syncPush 1 false
-  , .localLand 0 1, .syncPush 0 false
+  , .localLand 0 1, .localClose 0 10 .landed, .syncPush 0 false
   , .syncPull 1, .syncCloseRemote 1
   , .syncPull 0, .syncComputeMerge 0, .syncComputeMerge 0, .syncPush 0 false, .syncAdvanceLocal 0
   , .syncPull 1, .syncAdvanceLocal 1, .syncCloseRemote 1 ]
@@ -228,7 +230,7 @@ def q4Hole3Acts : List Act :=
   [ .localPublish 0 10 0 [(1, 1)], .syncPush 0 false
   , .syncPull 1, .syncReceiveVersions 1
   , .syncPull 2, .syncReceiveVersions 2
-  , .localLand 0 1, .syncPush 0 false, .syncAdvanceLocal 0, .syncPush 0 false
+  , .localLand 0 1, .localClose 0 10 .landed, .syncPush 0 false, .syncAdvanceLocal 0, .syncPush 0 false
   , .syncPull 2, .syncAdvanceLocal 2, .localRevert 2 2, .syncPush 2 false
   , .syncPull 1, .syncAdvanceLocal 1, .syncCloseRemote 1
   , .syncPull 0, .syncAdvanceLocal 0, .localPublish 0 10 3 [(1, 2)], .syncPush 0 false

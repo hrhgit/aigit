@@ -388,6 +388,7 @@ def ItemSettledAt (s : State) (m : MachineId) (sh targetL ver entryC : CommitId)
       match findChange (s.machines m).changes ch with
       | none => True
       | some e =>
+        liveVersion false s.dag sh ch ver = true ∨
         e.closed.isSome = true ∨
         (computeLandings false s.dag sh (s.machines m).knownVersions).any (fun rRec =>
           rRec.change == ch && rRec.live &&
@@ -431,9 +432,10 @@ theorem itemSettledAt_transport {s s' : State} (ht : TrunkInv s) (ht' : TrunkInv
         rw [hfc] at hguard; dsimp only at hguard ⊢
         rcases hchClosed ch e hfc with ⟨e', hfc', hclImp⟩
         rw [hfc']; dsimp only
-        rcases hguard with hcl | hnew
-        · exact Or.inl (hclImp hcl)
-        · right; rw [List.any_eq_true] at hnew ⊢
+        rcases hguard with hlv | hcl | hnew
+        · exact Or.inl (landOnlyExt_keeps_liveVersion ht.dagWf ht'.dagWf ht.revertTargets hshLt hext hlv)
+        · exact Or.inr (Or.inl (hclImp hcl))
+        · right; right; rw [List.any_eq_true] at hnew ⊢
           rcases hnew with ⟨rRec, hrMem, hrCond⟩
           rw [Bool.and_eq_true, Bool.and_eq_true] at hrCond
           unfold computeLandings at hrMem ⊢; rw [List.mem_filterMap] at hrMem

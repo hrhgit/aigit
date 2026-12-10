@@ -14,6 +14,61 @@ Supports `ConvergeFull.lean` (F-18 full-round convergence including `syncReenque
 
 namespace Multi
 
+/-- Extract witness facts from membership in `pendingSyncReverts false true true`. -/
+theorem mem_pendingSyncReverts_props {d : Dag} {sh tip : CommitId} {m : MachineId}
+    {r targetL ver entryC : CommitId}
+    (hmem : (r, targetL, ver, entryC) ∈ pendingSyncReverts false true true d (some sh) tip m) :
+    r ∈ reachSet d tip ∧
+    (∃ ch, commitLanding d targetL = some (ch, ver)) ∧
+    isAncestor d r sh = true ∧
+    entryCommitOnFirstParent d tip r = some entryC := by
+  have hiff := (mem_pendingSyncReverts_iff.mp hmem).2
+  rw [List.mem_flatMap] at hiff
+  rcases hiff with ⟨r0, hr0, hbody⟩
+  cases hsr : commitSyncRevertTargets d r0 with
+  | none => rw [hsr] at hbody; cases hbody
+  | some p =>
+    rcases p with ⟨targets, creator⟩
+    rw [hsr] at hbody; dsimp only at hbody
+    split at hbody
+    · cases hbody
+    · rw [List.mem_filterMap] at hbody
+      rcases hbody with ⟨t0, _, hres⟩
+      cases hcl : commitLanding d t0 with
+      | none => rw [hcl] at hres; cases hres
+      | some lv =>
+        rcases lv with ⟨ch, v0⟩
+        rw [hcl] at hres; dsimp only at hres
+        cases hanc : isAncestor d r0 sh with
+        | false => rw [hanc] at hres; cases hres
+        | true =>
+          simp only [hanc, ↓reduceIte] at hres
+          cases hec : entryCommitOnFirstParent d tip r0 with
+          | none => rw [hec] at hres; cases hres
+          | some ec0 =>
+            rw [hec] at hres; injection hres with heq
+            injection heq with h1 h2; injection h2 with h3 h4; injection h4 with h5 h6
+            subst h1; subst h3; subst h5; subst h6
+            exact ⟨hr0, ⟨ch, hcl⟩, hanc, hec⟩
+
+theorem trunkInv_commitLanding_verLt {s : State} (ht : TrunkInv s) {c : CommitId}
+    {ch : ChangeId} {ver : CommitId} (hcl : commitLanding s.dag c = some (ch, ver)) :
+    ver < s.dag.length := by
+  unfold commitLanding at hcl
+  cases h0 : s.dag[c]? with
+  | none => rw [h0] at hcl; cases hcl
+  | some n =>
+    rw [h0] at hcl; dsimp only at hcl
+    cases hk : n.kind with
+    | land ch' v' cr =>
+      rw [hk] at hcl; injection hcl with h1; injection h1 with _ hv; rcases hv.symm with rfl
+      exact ht.knownVerLt cr ver (ht.landCreatorKnown c ch' ver cr ⟨n, h0, hk⟩)
+    | git m tag f =>
+      cases f with
+      | none => rw [hk] at hcl; cases hcl
+      | some f0 => exact absurd hk (ht.noForged c n h0 m tag f0)
+    | _ => rw [hk] at hcl; cases hcl
+
 /-- Machine `m` has no remaining eligible re-enqueue work at `sh`. -/
 def ReenqueueSettledAt (s : State) (m : MachineId) (sh : CommitId) : Prop :=
   ∀ r targetL ver entryC,
@@ -45,31 +100,44 @@ theorem doSyncReenqueueReverted_noop_of_settled {s : State} {m : MachineId} {sh 
               | some (ch, _) => liveVersion false s.dag (s.machines m).main ch ver
               | none => false) || (s.machines m).reqLog.any (fun r0 => r0.ver == ver && isAncestor s.dag entryC r0.mainAt)) = true
             then s else kernelLandVersion {} s m ver) = s := by
-          rw [hmain]
-          rcases hset r targetL ver entryC (hrs _ (List.Mem.head _)) with hlv | hask | hnotKv | hguard
-          · simp [hlv]
-          · simp [hask]
-          · split
-            · rfl
-            · unfold kernelLandVersion; simp [hnotKv]
-          · split
-            · rfl
-            · unfold kernelLandVersion; dsimp only; split
-              · rfl
-              · cases hvi : commitVersionInfo s.dag ver with
+          by_cases hcond : ((match commitLanding s.dag targetL with
+              | some (ch, _) => liveVersion false s.dag (s.machines m).main ch ver
+              | none => false) || (s.machines m).reqLog.any (fun r0 => r0.ver == ver && isAncestor s.dag entryC r0.mainAt)) = true
+          · simp only [hcond, ↓reduceIte]
+          · simp only [Bool.eq_false_iff.mpr hcond, Bool.false_eq_true, ↓reduceIte]
+            rcases hset r targetL ver entryC (hrs _ (List.Mem.head _)) with hlv | hask | hnotKv | hguard
+            · exfalso; apply hcond; rw [Bool.or_eq_true]; left; rw [hmain]; exact hlv
+            · exfalso; apply hcond; rw [Bool.or_eq_true]; right; exact hask
+            · unfold kernelLandVersion; dsimp only; rw [hnotKv]; rfl
+            · unfold kernelLandVersion; dsimp only
+              by_cases hkv : (s.machines m).knownVersions.contains ver = true
+              · simp only [hkv, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                cases hvi : commitVersionInfo s.dag ver with
                 | none => rfl
                 | some info =>
-                  rcases info with ⟨ch, vs, _, _⟩; rw [hvi] at hguard
+                  rcases info with ⟨ch, vs, _, _⟩
+                  rw [hvi] at hguard; dsimp only at hguard ⊢
                   cases hfc : findChange (s.machines m).changes ch with
                   | none => rfl
                   | some e =>
-                    rw [hfc] at hguard; dsimp only; split
-                    · rfl
-                    · rcases hguard with hcl | hnew
-                      · simp [hcl]
-                      · split
-                        · rfl
-                        · rw [hmain]; simp [hnew]
+                    rw [hfc] at hguard; dsimp only at hguard ⊢
+                    by_cases hlv0 : liveVersion false s.dag (s.machines m).main ch ver = true
+                    · simp only [hlv0, ↓reduceIte]
+                    · simp only [Bool.eq_false_iff.mpr hlv0, Bool.false_eq_true, ↓reduceIte]
+                      rcases hguard with hlvG | hcl | hnew
+                      · rw [hmain] at hlv0; exact absurd hlvG hlv0
+                      · simp only [hcl, ↓reduceIte]
+                      · by_cases hecl : e.closed.isSome = true
+                        · simp only [hecl, ↓reduceIte]
+                        · simp only [Bool.eq_false_iff.mpr hecl, Bool.false_eq_true, ↓reduceIte]
+                          rw [hmain]; simp; intro hcontra; exfalso
+                          rw [List.any_eq_true] at hnew; rcases hnew with ⟨x, hx, hxc⟩
+                          rw [Bool.and_eq_true, Bool.and_eq_true, beq_iff_eq] at hxc
+                          have h0 := hcontra x hx hxc.1.1 hxc.1.2
+                          cases hxv : commitVersionInfo s.dag x.ver with
+                          | none => rw [hxv] at hxc; cases hxc.2
+                          | some p => rw [hxv] at hxc h0; exact Bool.noConfusion (hxc.2.symm.trans h0)
+              · simp only [Bool.eq_false_iff.mpr hkv, Bool.not_false, ↓reduceIte]
         rw [hstepId]; exact ih (fun x hx => hrs x (List.Mem.tail _ hx))
     exact hfold _ (fun _ h => h)
 
@@ -84,13 +152,13 @@ theorem landOnlyExt_preserves_settled {s s' : State}
     (hset : ReenqueueSettledAt s m sh) :
     ReenqueueSettledAt s' m sh' := by
   intro r targetL ver entryC hmem'
-  have hmem := (landOnlyExt_pendingSyncReverts_mem ht.dagWf ht'.dagWf ht.revertTargetsLt hshLt hext m).mp hmem'
-  have ⟨_, hcl, _, _⟩ := mem_pendingSyncReverts_props ht.dagWf hmem
+  have hmem := (landOnlyExt_pendingSyncReverts_mem ht.dagWf ht'.dagWf ht.revertTargets hshLt hext m).mp hmem'
+  have ⟨_, ⟨ch, hcl⟩, _, _⟩ := mem_pendingSyncReverts_props hmem
   have htlLt : targetL < s.dag.length := by
     unfold commitLanding at hcl; cases h0 : s.dag[targetL]? with
     | none => rw [h0] at hcl; cases hcl
     | some _ => exact (List.getElem?_eq_some_iff.mp h0).1
-  exact itemSettledAt_transport ht ht' hshLt htlLt (ht.landVerLt targetL _ ver hcl) hext
+  exact itemSettledAt_transport ht ht' hshLt htlLt (trunkInv_commitLanding_verLt ht hcl) hext
     hkv hreq hchClosed hchNone (hset r targetL ver entryC hmem)
 
 theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : MachineId} {sh : CommitId}
@@ -112,7 +180,9 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
     let alreadyAsked := mcur.reqLog.any (fun r => r.ver == ver && isAncestor acc.dag entryC r.mainAt)
     if alreadyLive || alreadyAsked then acc else kernelLandVersion {} acc m ver
   have hs1Eq : doSyncReenqueueReverted {} s m = revs.foldl stepFn s := by
-    unfold doSyncReenqueueReverted; simp only [hnf, hnd, hls, hmain, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+    unfold doSyncReenqueueReverted
+    simp only [hnf, hnd, hls, hmain, Bool.or_false, Bool.false_eq_true, ↓reduceIte]
+    rfl
   have hstepOne : ∀ (acc : State) (it : CommitId × CommitId × CommitId × CommitId),
       TrunkInv acc → LandedReconciled acc m →
       let acc' := stepFn acc it
@@ -177,9 +247,12 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
                               · exact ⟨by rw [hpar]; rfl, by unfold commitRevertTargets; rw [internCommit_node acc.dag node],
                                   by unfold commitSyncRevertTargets; rw [internCommit_node acc.dag node]⟩
                               · rw [hpar, List.mem_singleton] at hq; subst hq; rw [hcq] at hcNotM; cases hcNotM⟩
-                          have hrc := reconcileChangesOnMain_preserves_closed_of_reconciled hacc.dagWf hwf' hacc.revertTargetsLt
+                          have hrc := reconcileChangesOnMain_preserves_closed_of_reconciled hacc.dagWf hwf' hacc.revertTargets
                             (hacc.mainLt m) hext hrecA
-                          exact ⟨fun e he hcl => by simp only [updMachine_same] at he ⊢; exact reconcileChangesOnMain_landedReconciled _ _ e he hcl,
+                          exact ⟨fun e he hcl => by
+                              simp only [updMachine_same] at he ⊢
+                              exact reconcileChangesOnMain_landedReconciled d'
+                                { acc.machines m with main := lid, reqLog := (acc.machines m).reqLog ++ [{ ver := ver, mainAt := (acc.machines m).main, outcome := .landed lid }] } e he hcl,
                             fun ch0 e0 h0 => by simp only [updMachine_same]; exact hrc.1 ch0 e0 h0,
                             fun ch0 h0 => by simp only [updMachine_same]; exact hrc.2 ch0 h0⟩
       exact ⟨ht', hkl.1, hkl.2.1, hkl.2.2.1, hkl.2.2.2.1, hkl.2.2.2.2.1, hkl.2.2.2.2.2.1, hkl.2.2.2.2.2.2.1,
@@ -188,7 +261,7 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
       TrunkInv acc → (r, targetL, ver, entryC) ∈ revs → LandOnlyExt s.dag acc.dag sh (acc.machines m).main →
       ItemSettledAt (stepFn acc (r, targetL, ver, entryC)) m ((stepFn acc (r, targetL, ver, entryC)).machines m).main targetL ver entryC := by
     intro acc r targetL ver entryC hacc hmem hext
-    have ⟨_, hcl, _, hentry⟩ := mem_pendingSyncReverts_props ht.dagWf hmem
+    have ⟨_, ⟨chCl, hcl⟩, _, hentry⟩ := mem_pendingSyncReverts_props hmem
     have hentryAcc : isAncestor acc.dag entryC (acc.machines m).main = true :=
       isAncestor_trans hacc.dagWf (isAncestor_mono_prefix ht.dagWf hext.1
         (firstParentChain_mem_isAncestor ht.dagWf (List.mem_of_find?_eq_some hentry))) hext.2.1
@@ -204,14 +277,14 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
       | true =>
         cases hvi : commitVersionInfo acc.dag ver with
         | none =>
-          have hnoop : kernelLandVersion {} acc m ver = acc := by unfold kernelLandVersion; simp [hkv, hvi]
+          have hnoop : kernelLandVersion {} acc m ver = acc := by unfold kernelLandVersion; simp [hvi]
           right; right; right; rw [hnoop, hvi]; trivial
         | some info =>
-          rcases info with ⟨ch, vs, _, _⟩
+          rcases info with ⟨ch, vs, ow, base⟩
           cases hfc : findChange (acc.machines m).changes ch with
           | none =>
-            have hnoop : kernelLandVersion {} acc m ver = acc := by unfold kernelLandVersion; simp [hkv, hvi, hfc]
-            right; right; right; rw [hnoop, hvi, hfc]; trivial
+            have hnoop : kernelLandVersion {} acc m ver = acc := by unfold kernelLandVersion; simp [hvi, hfc]
+            right; right; right; rw [hnoop, hvi]; dsimp only; rw [hfc]; trivial
           | some e =>
             cases hecl : e.closed with
             | some _ =>
@@ -219,7 +292,8 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
                 unfold kernelLandVersion; dsimp only
                 simp only [hkv, hvi, hfc, hecl, Option.isSome_some, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
                 split <;> rfl
-              right; right; right; rw [hnoop, hvi, hfc]; exact Or.inl (by simp [hecl])
+              right; right; right; rw [hnoop, hvi]; dsimp only; rw [hfc]; dsimp only
+              exact Or.inr (Or.inl (by simp [hecl]))
             | none =>
               cases hnew : ((computeLandings false acc.dag (acc.machines m).main (acc.machines m).knownVersions).any fun rRec =>
                   rRec.change == ch && rRec.live &&
@@ -227,24 +301,27 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
               | true =>
                 have hnoop : kernelLandVersion {} acc m ver = acc := by
                   unfold kernelLandVersion; dsimp only
-                  simp only [hkv, hvi, hfc, hecl, hnew, Option.isSome_none, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-                  split <;> rfl
-                right; right; right; rw [hnoop, hvi, hfc]; exact Or.inr hnew
+                  simp only [hkv, hvi, hfc, hecl, Option.isSome_none, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                  by_cases hlv0 : liveVersion false acc.dag (acc.machines m).main ch ver = true
+                  · simp only [hlv0, ↓reduceIte]
+                  · simp only [Bool.eq_false_iff.mpr hlv0, Bool.false_eq_true, ↓reduceIte]
+                    simp; intro hcontra; exfalso
+                    rw [List.any_eq_true] at hnew; rcases hnew with ⟨x, hx, hxc⟩
+                    rw [Bool.and_eq_true, Bool.and_eq_true, beq_iff_eq] at hxc
+                    have h0 := hcontra x hx hxc.1.1 hxc.1.2
+                    cases hxv : commitVersionInfo acc.dag x.ver with
+                    | none => rw [hxv] at hxc; cases hxc.2
+                    | some p => rw [hxv] at hxc h0; exact Bool.noConfusion (hxc.2.symm.trans h0)
+                right; right; right; rw [hnoop, hvi]; dsimp only; rw [hfc]; dsimp only
+                exact Or.inr (Or.inr hnew)
               | false =>
                 rcases kernelLandVersion_records_req hkv hvi hfc hecl hnew with hlv | ⟨req, hreq, hrv, hrm⟩
-                · left
-                  have htLt : targetL < s.dag.length := by
-                    unfold commitLanding at hcl; cases h0 : s.dag[targetL]? with
-                    | none => rw [h0] at hcl; cases hcl | some _ => exact (List.getElem?_eq_some_iff.mp h0).1
-                  have hclAcc : commitLanding acc.dag targetL = some (ch, ver) := by
-                    rcases h0 : commitLanding s.dag targetL with _ | ⟨ch0, v0⟩
-                    · rw [h0] at hcl; cases hcl
-                    · rw [h0] at hcl; injection hcl with hp0; injection hp0 with _ hv0; subst hv0
-                      have hclA0 : commitLanding acc.dag targetL = some (ch0, ver) := by rw [commitLanding_prefix hext.1 htLt]; exact h0
-                      rcases hacc.landVerCh targetL ch0 ver hclA0 with ⟨_, _, _, hvi0⟩
-                      rw [hvi] at hvi0; injection hvi0 with h1; injection h1 with h2 _; subst h2; exact hclA0
-                  rw [commitLanding_prefix (kernelLandVersion_dagPrefix {} acc m ver) (Nat.lt_of_lt_of_le htLt hext.1.1), hclAcc]
-                  exact kernelLandVersion_keeps_live hacc.toFullBasicInv m ver hlv
+                · have hvi' : commitVersionInfo (kernelLandVersion {} acc m ver).dag ver = some (ch, vs, ow, base) := by
+                    rw [commitVersionInfo_prefix (kernelLandVersion_dagPrefix {} acc m ver)
+                      (hacc.knownVerLt m ver (List.contains_iff_mem.mp hkv))]; exact hvi
+                  have hfc' := kernelLandVersion_preserves_open {} acc m ver hfc hecl
+                  right; right; right; rw [hvi']; dsimp only; rw [hfc']; dsimp only
+                  exact Or.inl (kernelLandVersion_keeps_live hacc.toFullBasicInv m ver hlv)
                 · right; left; rw [List.any_eq_true]
                   exact ⟨req, hreq, by
                     rw [Bool.and_eq_true, beq_iff_eq.mpr hrv, hrm]
@@ -282,16 +359,16 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
           ItemSettledAt (stepFn acc (r, tL, v, eC)) m ((stepFn acc (r, tL, v, eC)).machines m).main tL0 v0 eC0 := by
         intro r0 tL0 v0 eC0 hmem0; rw [List.mem_append, List.mem_singleton] at hmem0
         rcases hmem0 with hD | hEq
-        · have hmemAcc := (landOnlyExt_pendingSyncReverts_mem ht.dagWf hacc.dagWf ht.revertTargetsLt (ht.sharedLt sh hrem) hext m).mpr (hdoneIn _ hD)
-          have ⟨_, hcl0, _, _⟩ := mem_pendingSyncReverts_props hacc.dagWf hmemAcc
+        · have hmemAcc := (landOnlyExt_pendingSyncReverts_mem ht.dagWf hacc.dagWf ht.revertTargets (ht.sharedLt sh hrem) hext m).mpr (hdoneIn _ hD)
+          have ⟨_, ⟨ch0, hcl0⟩, _, _⟩ := mem_pendingSyncReverts_props hmemAcc
           have ht0 : tL0 < acc.dag.length := by
             unfold commitLanding at hcl0; cases h0 : acc.dag[tL0]? with
             | none => rw [h0] at hcl0; cases hcl0 | some _ => exact (List.getElem?_eq_some_iff.mp h0).1
-          exact itemSettledAt_transport hacc ht1 (hacc.mainLt m) ht0 (hacc.landVerLt tL0 _ v0 hcl0)
+          exact itemSettledAt_transport hacc ht1 (hacc.mainLt m) ht0 (trunkInv_commitLanding_verLt hacc hcl0)
             hext1 hkv1 hreq1 hchCl1 hchNo1 (hdone r0 tL0 v0 eC0 hD)
         · injection hEq with h1' h2'; injection h2' with h3' h4'; injection h4' with h5' h6'
           subst h1'; subst h3'; subst h5'; subst h6'
-          exact hsettledItem acc r tL v eC hacc (htodoIn _ (List.Mem.head _)) hext
+          exact hsettledItem acc r0 tL0 v0 eC0 hacc (htodoIn _ (List.Mem.head _)) hext
       have hrecCall := ih (done ++ [(r, tL, v, eC)]) (stepFn acc (r, tL, v, eC))
         (fun x hx => by rw [List.mem_append, List.mem_singleton] at hx; rcases hx with hD | rfl; exact hdoneIn x hD; exact htodoIn _ (List.Mem.head _))
         (fun x hx => htodoIn x (List.Mem.tail _ hx))
@@ -303,7 +380,7 @@ theorem doSyncReenqueueReverted_settles {s : State} (ht : TrunkInv s) {m : Machi
   rw [hs1Eq]
   refine ⟨hres.1, hres.2.1, hres.2.2.1, hres.2.2.2.1, hres.2.2.2.2.1, hres.2.2.2.2.2.1, fun r tL v eC hmem => ?_⟩
   exact hres.2.2.2.2.2.2 r tL v eC
-    ((landOnlyExt_pendingSyncReverts_mem ht.dagWf hres.1.dagWf ht.revertTargetsLt (ht.sharedLt sh hrem) hres.2.1 m).mp hmem)
+    ((landOnlyExt_pendingSyncReverts_mem ht.dagWf hres.1.dagWf ht.revertTargets (ht.sharedLt sh hrem) hres.2.1 m).mp hmem)
 
 theorem inspectSelfSheet_reqLog_eq {s : State} {m : MachineId} (hself : selfSheetOk s m) :
     (inspectSelfSheet {} s m (s.machines m)).1.reqLog = (s.machines m).reqLog := by
@@ -381,14 +458,21 @@ theorem trunkSyncRound_fast_forward_ext {s : State} (ht : TrunkInv s) {m : Machi
   by_cases heq : sh = sh'
   · simp only [heq, beq_self_eq_true, ↓reduceIte, h3d, h3r, h3m, h3kv, h3req]
     refine ⟨trivial, trivial, trivial, trivial, trivial, ?_, fun _ e h => ⟨e, by rw [h3ch]; exact h, id⟩, fun _ h => by rw [h3ch]; exact h⟩
-    intro e he hcl; rw [h3d, h3m, h3ch, heq] at he ⊢; rw [← hmain] at hrec; exact hrec e he hcl
-  · simp only [beq_false_of_ne heq, Bool.false_eq_true, ↓reduceIte, h3d, h3r, updMachine_same, reconcileChangesOnMain, h3kv, h3req]
+    intro e he hcl
+    have hrec0 : ∀ e ∈ (s.machines m).changes, e.closed = some .landed → changeHasAnyTrunkLiveLanding false s.dag sh e.id = true := by
+      rw [← hmain]; exact hrec
+    rw [h3ch] at he; rw [h3d, h3m]; exact hrec0 e he hcl
+  · simp only [beq_false_of_ne heq, Bool.false_eq_true, ↓reduceIte, h3r, updMachine_same, h3kv, h3req]
     have hrec3 : ∀ e ∈ (s3.machines m).changes, e.closed = some .landed → changeHasAnyTrunkLiveLanding false s.dag sh e.id = true := by
-      rw [h3ch]; rw [← hmain] at hrec; exact hrec
-    have hrc := reconcileChangesOnMain_preserves_closed_of_reconciled ht.dagWf ht.dagWf ht.revertTargetsLt
+      rw [h3ch]; rw [← hmain]; exact hrec
+    have hrc := reconcileChangesOnMain_preserves_closed_of_reconciled ht.dagWf ht.dagWf ht.revertTargets
       (by rw [← hmain]; exact ht.mainLt m) hext hrec3
-    refine ⟨trivial, trivial, trivial, trivial, trivial,
-      fun e he hcl => reconcileChangesOnMain_landedReconciled s.dag { s3.machines m with main := sh' } e he hcl,
+    refine ⟨trivial, trivial, rfl, rfl, rfl,
+      fun e he hcl => by
+        simp only [updMachine_same] at he ⊢
+        have hlr := reconcileChangesOnMain_landedReconciled s.dag
+          { s3.machines m with main := sh', knownVersions := (s.machines m).knownVersions, reqLog := (s.machines m).reqLog, forgotten := false, dupMachine := false } e
+        exact hlr he hcl,
       fun ch e h => by rw [← h3ch] at h; exact hrc.1 ch e h, fun ch h => by rw [← h3ch] at h; exact hrc.2 ch h⟩
 
 theorem trunkSyncRound_push_ahead {s : State} {m : MachineId} {sh sh' : CommitId}
@@ -470,7 +554,7 @@ theorem trunkSyncRound_push_ahead {s : State} {m : MachineId} {sh sh' : CommitId
       simp only [h2on, h2fg, h2dup, Bool.not_true, Bool.false_or, Bool.false_eq_true, ↓reduceIte,
         hin2Ok, hpt2, h2r, hrem, h2d, hanc]
       split <;> (simp only [updMachine_same, hin2Main, hin2Ch, hin2Kv, hin2Req, hin2Fg, hin2Dup,
-        h2d, h2m, h2ch, h2kv, h2req, h2fg, h2dup]; exact ⟨trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial⟩)
+        h2m, h2ch, h2kv, h2req, h2fg, h2dup]; exact ⟨trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial, trivial⟩)
     rcases hs3 with ⟨h3d, h3r, h3m, h3ch, h3kv, h3req, h3fg, h3dup, h3ls⟩
     change (doSyncAdvanceLocal {} s3 m).dag = s.dag ∧ (doSyncAdvanceLocal {} s3 m).remote.shared = some sh' ∧
       ((doSyncAdvanceLocal {} s3 m).machines m).main = sh' ∧ ((doSyncAdvanceLocal {} s3 m).machines m).changes = (s.machines m).changes ∧

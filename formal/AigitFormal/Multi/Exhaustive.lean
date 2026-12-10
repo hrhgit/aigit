@@ -1,31 +1,27 @@
 import AigitFormal.Multi.Converge
 
 /-!
-# Multi-machine protocol: Small-scale exhaustive verification (`decide` + `#guard`)
+# Multi-machine protocol: Small-scale exhaustive verification (`decide` + `#guard`, Checks 1–4)
 
-Supplements the general theorems in `Safety.lean`, `Committed*.lean`, `NoLoss.lean`,
-`Restart.lean`, `Owner.lean`, `Live.lean`, and `Converge.lean` with exhaustive finite-state
-exploration for 2 machines and ≤2 landings each (501 traces total, zero `native_decide`,
-zero custom axioms):
+Supplements the general theorems with exhaustive finite-state exploration for 2 machines and ≤2
+landings each (zero `native_decide`, zero custom axioms). Fault/adversary interleaving sweeps
+(interleaved local landings, human reverts, `resetRemote`, `forget`/`reinstall` + stale sheets,
+`pre-land` rollback blocks, and duplicate site / lost `seq`) live in `ExhaustiveFaults.lean`.
 
 1. **Micro-step interleavings (`350` traces = `5 scenarios × C(8,4)=70` interleavings)**:
-   disjoint 2×2 merge, direct 1×1 conflict, 1×2 stacked collateral revert, double-landing
+   disjoint 2×2 merge, direct 1×1 conflict, 1×2 stacked collateral rollback, double-landing
    of the same version, and mixed 2×2 conflict + disjoint. Checks step-by-step append-only
    `remote.shared`, convergence (`m0.main = m1.main = sh`), identical trunk trees, no
    `mainConflict`, agreed landing records on every version, and no lost landings.
 2. **Kill at every step (`75` crash traces = `25 positions × {kill 0, kill 1, kill both}`)**:
-   injecting `killSync` at every single point `0..24` of a stacked 2-revert `抢输` trace,
-   then draining to quiescence: verifies identical final trunk tree, convergence, and no
-   lost landings for every crash point.
+   injecting `killSync` at every single point `0..24` of a 24-step stacked collateral `抢输` trace,
+   then draining to quiescence: verifies convergence, identical final trunk tree to the no-crash
+   baseline, and no lost landings for every crash point.
 3. **Push races (`40` traces = `5 scenarios × 2 orders × 4 lostAnswer pairs`)**:
    verifies `remote.shared` strictly advances in every race and both machines converge.
 4. **All landing-count combinations (`36` traces = `(n0, n1) ∈ {0,1,2}² × {disjoint, conflict}
    × {M0-first, M1-first}`)**: verifies convergence, identical trees, agreed landing records,
    and no lost landings.
-
-Representative checks are kernel-proved via `by decide` (zero extra axioms), while the full
-501-trace sweep is enforced on every `lake build` via `#guard` (fails the build if any trace
-returns `false`).
 -/
 
 namespace Multi
@@ -102,8 +98,8 @@ def twoMachinesConverged (s : State) : Bool :=
     m0.knownVersions.all (fun v => l0.find? (·.ver == v) == l1.find? (·.ver == v))
 
 /-- Check that every version ever landed on `m` (in `reqLog` with `.landed`) is either currently
-live on `sh`, or has a sync-revert on `sh` with a follow-up request in `m.reqLog` after the
-revert's entry commit. -/
+live on `sh`, or has a sync-marked rollback/revert on `sh` with a follow-up request in `m.reqLog`
+at or after the revert's entry commit. -/
 def noLostLandingsFor (s : State) (m : MachineId) : Bool :=
   let ms := s.machines m
   let landedVers := ms.reqLog.filterMap fun r =>
@@ -117,8 +113,8 @@ def noLostLandingsFor (s : State) (m : MachineId) : Bool :=
       if liveVersion false s.dag ms.main ch ver then true
       else
         let syncRevs := (reachSet s.dag ms.main).filter fun r =>
-          match commitSyncRevertInfo s.dag r with
-          | some (t, who) => t == lc && who == m
+          match commitSyncRevertTargets s.dag r with
+          | some (ts, who) => ts.contains lc && who == m
           | none => false
         syncRevs.any fun r =>
           match entryCommitOnFirstParent s.dag ms.main r with
@@ -148,7 +144,7 @@ def scenConflict1 : State :=
   ]
 
 /-- Scenario 3: 1×2 stacked collateral conflict (M0 modifies file 0; M1 lands c2 on file 0
-then c3 on files 0 and 1, so reverting c2 is blocked by c3 and must revert c3 first). -/
+then c3 on files 0 and 1, so rollback of c2 rolls back c3 as well). -/
 def scenStackedConflict : State :=
   run {} initState [
     .syncPush 0 false, .syncPull 1,
@@ -217,7 +213,7 @@ theorem exhaustive_alternating_conflict1_decide :
 -- Full 350-trace compiled check (`5 scenarios × 70 micro-step interleavings`).
 #guard allFiveScenarios.all checkMicroInterleavingsOn
 
-/-! ## Check 2: Kill at EVERY single point `0..24` of a multi-revert `抢输` trace (75 traces) -/
+/-! ## Check 2: Kill at EVERY single point `0..24` of a multi-step `抢输` trace (75 traces) -/
 
 def stackedSyncTrace : List Act :=
   compactRound 0 ++ compactRound 1 ++ compactRound 1 ++ compactRound 1
@@ -237,7 +233,7 @@ def checkKillEveryPointOn (s0 : State) (trace0 : List Act) : Bool :=
     checkOne [.killSync 0] && checkOne [.killSync 1] && checkOne [.killSync 0, .killSync 1]
 
 -- Full 75-trace compiled check: `killSync 0`, `killSync 1`, and both at every index `0..24`
--- of the 2-revert stacked collateral `抢输` trace (`25 × 3 = 75` crash traces).
+-- of the 24-step stacked collateral `抢输` trace (`25 × 3 = 75` crash traces).
 #guard checkKillEveryPointOn scenStackedConflict stackedSyncTrace
 
 /-! ## Check 3: Exhaustive push-race orders × `lostAnswer` pairs (40 traces) -/

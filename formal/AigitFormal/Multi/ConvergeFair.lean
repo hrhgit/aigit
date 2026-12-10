@@ -534,7 +534,7 @@ theorem fairStep_decreases_phi {s : State} {ms : List MachineId} {sh : CommitId}
 
 /-! ## Scheduler-universal finite convergence (`converge_fair_trunk`, F-18) -/
 
-private theorem lex3_ind (P : Nat × Nat × Nat → Prop)
+theorem lex3_ind (P : Nat × Nat × Nat → Prop)
     (hstep : ∀ p, (∀ q, lexLt q p → P q) → P p) : ∀ p, P p := by
   intro ⟨u, w, b⟩
   induction u using Nat.strongRecOn generalizing w b with
