@@ -329,13 +329,13 @@ fn main_checkout_catches_up_after_hold_release_without_branch_apart() {
     lab.set_line(&repo, "f.txt", 2, "mine-hold");
     let queued = lab.quiet(&repo, &["land", "--no-wait"]);
     let c1 = queued["entry"]["change"].as_str().unwrap().to_string();
-    lab.quiet(&repo, &["hold", "--key", "h", "--for", "600"]);
+    lab.quiet(&repo, &["hold", "h", "--for", "600"]);
     lab.quiet(&repo, &["queue", "run"]);
     let m1 = lab.main();
     assert_ne!(lab.branch_main(), m1);
     assert_eq!(lab.count("branch_apart", None), 0);
 
-    lab.quiet(&repo, &["hold", "--key", "h", "--release"]);
+    lab.quiet(&repo, &["hold", "--release", "h"]);
     lab.quiet(&repo, &["ls"]);
     assert_eq!(lab.branch_main(), m1);
     assert_eq!(lab.count("branch_apart", None), 0);

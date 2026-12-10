@@ -262,12 +262,10 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         }
         Cmd::Hold {
             key,
-            key_flag,
             secs,
             release,
             list,
         } => {
-            let key = key.or(key_flag);
             let ask = workdir::hold::Ask {
                 key: key.as_deref(),
                 secs,

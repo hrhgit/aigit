@@ -19,7 +19,7 @@
 | `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒] [--kind 种类…] [--exclude 种类…]`；`ls`/`queue ls` 可加 `--all` | 0 成功，1 失败 |
 | `queue cancel` / `retry` | `cancel <号>`；`retry <号>` | `cancel` 未取消成返回 1；`retry` 不在等仍返回 0 |
 | `queue wait` | `<号> [--timeout 秒] [--settled]` | 0 落了或已在主干里，1 被退回、取消或出错，2 需人工处理的还要等（带 `auto: true` 会接着等），3 到时限还在排 |
-| `hold` | `[<键> \| --key <键>] [--for <秒>] [--release] [--list]`（不带参数或 `--list` 只看不写；不连中心） | 0 成功，1 失败 |
+| `hold` | `[<键>] [--for <秒>] [--release] [--list]`（不带参数或 `--list` 只看不写；不连中心） | 0 成功，1 失败 |
 | `plugin add` / `remove` | `<名字> [--on-event [--events <种类>…]] [--pre-land] [--status]` | 0 成功，1 失败 |
 | `request` | `[--stream]` | 0（`--stream` 时每行各自说成没成） |
 

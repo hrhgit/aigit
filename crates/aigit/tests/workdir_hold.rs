@@ -13,23 +13,23 @@ fn land(lab: &Lab, dir: &Path) {
     lab.settle();
 }
 
-// 181. `aigit hold --key <k> --for <秒>` 占着一个目录：占着时主干的新内容不自动并进来，几个 key 可以
-//      同时占、各放各的；`--release` 放开、到时自动放开之后照常并进来。`--list` 只看不占。
+// 181. `aigit hold <k> [--for <秒>]` 占着一个目录：占着时主干的新内容不自动并进来，几个 key 可以
+//      同时占、各放各的；`--release <k>` 放开、到时自动放开之后照常并进来。`--list`（或不带参数）只看不占。
 #[test]
 fn a_held_directory_is_left_alone_until_let_go() {
     let lab = Lab::new("hold");
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let start = lab.main();
-    let held = lab.ok(&w2, &["hold", "--key", "bg", "--for", "600"]);
+    let held = lab.ok(&w2, &["hold", "bg", "--for", "600"]);
     assert_eq!(held["held"], true, "{held}");
     assert_eq!(held["holds"][0]["key"], "bg", "{held}");
-    lab.ok(&w2, &["hold", "--key", "build", "--for", "600"]);
+    lab.ok(&w2, &["hold", "build", "--for", "600"]);
 
     lab.set_line(&w1, "f.txt", 2, "two");
     land(&lab, &w1);
     assert_eq!(head(&lab, &w2), start, "held: not brought in");
 
-    lab.ok(&w2, &["hold", "--key", "bg", "--release"]);
+    lab.ok(&w2, &["hold", "--release", "bg"]);
     let listed = lab.ok(&w2, &["hold", "--list"]);
     assert_eq!(listed["holds"].as_array().unwrap().len(), 1, "{listed}");
     lab.set_line(&w1, "f.txt", 3, "three");
@@ -37,7 +37,7 @@ fn a_held_directory_is_left_alone_until_let_go() {
     assert_eq!(head(&lab, &w2), start, "the other key still holds");
 
     // Run out: as good as let go.
-    lab.ok(&w2, &["hold", "--key", "build", "--for", "0"]);
+    lab.ok(&w2, &["hold", "build", "--for", "0"]);
     let listed = lab.ok(&w2, &["hold", "--list"]);
     assert_eq!(listed["held"], false, "{listed}");
     lab.set_line(&w1, "f.txt", 4, "four");
@@ -45,8 +45,15 @@ fn a_held_directory_is_left_alone_until_let_go() {
     assert_eq!(head(&lab, &w2), lab.main(), "brought in once let go");
     assert_eq!(lab.line(&w2, "f.txt", 3), "three");
 
-    let bad = lab.run(&w2, &["hold", "--key", "a/b"], &[], None);
+    let bad = lab.run(&w2, &["hold", "a/b"], &[], None);
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
+
+    let old_flag = lab.run(&w2, &["hold", "--key", "bg"], &[], None);
+    assert_ne!(
+        old_flag.code, 0,
+        "removed --key flag must be rejected: {}",
+        old_flag.out
+    );
 }
 
 #[test]

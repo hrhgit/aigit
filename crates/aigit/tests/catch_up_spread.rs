@@ -30,13 +30,13 @@ fn main_checkout_reverted_edit_closes_when_spread_seen_already_matches_main() {
     lab.quiet(&repo, &["publish"]);
     let c1 = lab.change(&repo);
     lab.git(&repo, &["checkout", "-q", "--", "f.txt"]);
-    lab.quiet(&repo, &["hold", "--key", "h", "--for", "600"]);
+    lab.quiet(&repo, &["hold", "h", "--for", "600"]);
 
     lab.write(&w2, "other.txt", "other\n");
     lab.quiet(&w2, &["land", "--no-wait"]);
     lab.quiet(&repo, &["queue", "run"]);
 
-    lab.quiet(&repo, &["hold", "--key", "h", "--release"]);
+    lab.quiet(&repo, &["hold", "--release", "h"]);
     lab.quiet(&repo, &["ls"]);
     assert_eq!(lab.branch_main(), lab.main());
     let shown = lab.ok(&repo, &["show", &c1]);
@@ -183,7 +183,7 @@ fn held_workdir_skips_immediately_without_spinning_spread() {
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let start = lab.main();
     // Hold for 600s (well beyond WAIT_LIMIT=120s) so blocking on the hold trips the deadline.
-    lab.quiet(&w2, &["hold", "--key", "build", "--for", "600"]);
+    lab.quiet(&w2, &["hold", "build", "--for", "600"]);
 
     lab.set_line(&w1, "f.txt", 2, "fast");
     lab.quiet(&w1, &["land", "--no-wait"]);

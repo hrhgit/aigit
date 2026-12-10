@@ -151,8 +151,8 @@ pub(crate) fn held(gitdir: &Path) -> bool {
 /// `aigit hold`: operate purely on the local work directory's `aigit-hold/`
 /// without opening the center (`Store`).
 /// - No key (or `--list`): list current holds without writing anything.
-/// - `<key>` (or `--key <key>`): acquire for `--for <secs>` (default 600s).
-/// - `--release <key>` (or `--key <key> --release`): release `<key>`.
+/// - `<key>`: acquire for `--for <secs>` (default 600s).
+/// - `--release <key>`: release `<key>`.
 pub fn hold(start: &Path, ask: &Ask) -> Result<Value> {
     let listing = ask.list || (ask.key.is_none() && !ask.release && ask.secs.is_none());
     let key = if listing {

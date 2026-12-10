@@ -462,11 +462,7 @@ fn repeated_mount_unmount_and_concurrent_prune() {
         } else {
             (&w3, &mut w3_pid, &mut w3_guard)
         };
-        aigit(
-            &lab,
-            &target.path,
-            &["hold", "--key", "remount", "--for", "30"],
-        );
+        aigit(&lab, &target.path, &["hold", "remount", "--for", "30"]);
         aigit_plugin_kit::testing::wait_center_idle(
             &repo.join(".git/aigit"),
             &[],
@@ -477,11 +473,7 @@ fn repeated_mount_unmount_and_concurrent_prune() {
         let (guard, new_pid) = spawn_remount_by_path(&lab, &repo, &target.path);
         *guard_slot = Some(guard);
         *pid = new_pid;
-        aigit(
-            &lab,
-            &target.path,
-            &["hold", "--key", "remount", "--release"],
-        );
+        aigit(&lab, &target.path, &["hold", "--release", "remount"]);
         let _ = read(target.path.join("dir0/shared_0.txt"));
         if round % 2 == 0 {
             assert_eq!(read(w2.path.join("w2_own.txt")), "persist-w2\n");

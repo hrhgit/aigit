@@ -410,11 +410,11 @@ fn sync_updates_and_dir_or_zombie_whiteouts_all_follow_cleanly() {
     let w2 = cow_connect(&lab, &repo, &lab.path("w2"), &mut cleanup);
 
     // S5：sync 吸进更新后再跟无关提交，上层恢复干净。
-    aigit(&lab, &w2.path, &["hold", "--key", "s5", "--for", "60"]);
+    aigit(&lab, &w2.path, &["hold", "s5", "--for", "60"]);
     lab.write("w1/run.sh", "#!/bin/sh\necho v1\n");
     aigit(&lab, &w1, &["land"]);
     aigit(&lab, &w2.path, &["sync"]);
-    aigit(&lab, &w2.path, &["hold", "--key", "s5", "--release"]);
+    aigit(&lab, &w2.path, &["hold", "--release", "s5"]);
     lab.write("w1/other.txt", "o1\n");
     aigit(&lab, &w1, &["land"]);
     let m1 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);

@@ -180,7 +180,7 @@
 178. `advance` 带 `base`：中心的主干已经不在它后面（中间被 git 退回过）报 `rewound`，不动；主干在它后面又走了几步，照常并。
 179. 主干上带落地说明行的提交，只有说的那一版在中心里时才算落地：手写的算外来提交（`main_advanced.external`），没有 `landed`，排着的请求不动；后来再发那一版也不会追认。
 180. 已去掉（主干只往前加，2026-12-09）。
-181. `aigit hold --key <k> --for <秒>` 占着一个目录：占着时主干的新内容不自动并进来，几个 key 可以同时占、各放各的；`--release` 放开、到时自动放开之后照常并进来。`--list` 只看不占。
+181. `aigit hold <k> [--for <秒>]` 占着一个目录：占着时主干的新内容不自动并进来，几个 key 可以同时占、各放各的；`--release <k>` 放开、到时自动放开之后照常并进来。`--list`（或不带参数）只看不占。
 182. 拿着请求的插件存进独立表 `queue_holders`：重问、换版本都不抹掉持有记录，每个插件只改自己那一行，请求终结同事务清除；原位换版本先按 `stage: "cancel"` 问拿着的插件，不放行或还要等报 `held`（`land` 退出码 2）。
 183. `pre-land` 答还要等支持 `auto: true`：`land`/`revert` 退出码 0 并提示会自动收尾，`queue wait` 接着等到终结或超时；不带 `auto` 照旧退出码 2 并提示 `queue retry`；`queue wait` 在 `pre-land` hook 内立即报 `nested`。
 184. 队列事件字段对齐：`waiting`/`canceled`/`queue_alarm` 一律带 `entry` 和 `kind`，`reverted` 带 `entry`，`conflict`/`main_moved`/`missing` 退回带中文 `detail.message`；`pre-land` 环境故障（`detail.infra: true`）进 `overdue::alarms` 与 `aigit status` 中心级警报，同一程序下次正常回答即撤掉。

@@ -210,7 +210,7 @@ fn leftover_following_on_switched_branch_aborts_without_fast_forwarding() {
     let w1 = lab.connect("w1");
     let m0 = lab.main();
     lab.quiet(&repo, &["sync"]); // enlist
-    lab.quiet(&repo, &["hold", "--key", "h", "--for", "600"]);
+    lab.quiet(&repo, &["hold", "h", "--for", "600"]);
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
@@ -228,7 +228,7 @@ fn leftover_following_on_switched_branch_aborts_without_fast_forwarding() {
         "from": m0_tree, "to": m1_tree,
     });
     fs::write(&wj_path, serde_json::to_vec_pretty(&wj).unwrap()).unwrap();
-    lab.quiet(&repo, &["hold", "--key", "h", "--release"]);
+    lab.quiet(&repo, &["hold", "--release", "h"]);
 
     // Switch to `topic` at m0 and run `publish`: refuses with `stale_follow`, clears `following`,
     // and leaves `topic` at m0 with 0 open changes.
@@ -314,11 +314,11 @@ fn external_main_rewrite_during_auto_finalize_clears_merging_without_spin() {
         &["config", "aigit.followCommand", cmd.to_str().unwrap()],
     );
 
-    lab.quiet(&repo, &["hold", "--key", "h", "--for", "600"]);
+    lab.quiet(&repo, &["hold", "h", "--for", "600"]);
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
-    lab.quiet(&repo, &["hold", "--key", "h", "--release"]);
+    lab.quiet(&repo, &["hold", "--release", "h"]);
 
     let gate = lab.root.join("gate-rewrite-fin");
     fs::create_dir_all(&gate).unwrap();

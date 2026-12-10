@@ -38,7 +38,7 @@
 | `aigit request`，`{"protocol":2,"op":"entry","entry":…}` | 按队列号 `entry` 查一条排队记录（不存在报 `not_found`） |
 | `aigit request`，`{"protocol":2,"op":"cancel","entry":…}` | 取消队列里尚未开始落地的请求 |
 | `aigit request`，`{"protocol":2,"op":"advance","commit":…,"base":…,"merge":…,"message":…,"who":…}` | 把队列外用 git 做的提交并进主干（主干只往前加）：带 `base` 防退回（报 `rewound`），分叉要合并写 `merge: true`，带落地说明行的提交一律报 `landing_outside`，多余或已去掉的参数报 `usage`。详见 `docs/core/main-branch.md`。不要自己 `git update-ref refs/aigit/main` |
-| `aigit -C <目录> hold --key <名字> --for <秒> --json` | 占着这个目录一阵：这期间主干的新内容不自动并进来，到时自动放开；`--release` 提前放开，`--list` 看谁在占。回答有 `dir`、`held`、`holds`（每项 `key`、`until`、`left`）。后台在用目录时用它，不用自己起进程拿锁（见 `docs/core/workdir.md`） |
+| `aigit -C <目录> hold <名字> --for <秒> --json` | 占着这个目录一阵：这期间主干的新内容不自动并进来，到时自动放开；`--release <名字>` 提前放开，`--list`（或不带参数）看谁在占。回答有 `dir`、`held`、`holds`（每项 `key`、`until`、`left`）。后台在用目录时用它，不用自己起进程拿锁（见 `docs/core/workdir.md`） |
 | `aigit request`，`{"protocol":2,"op":"revert","to":…,"upto":…}` | 把主干退回到 `to`。带了 `upto`（你看到的主干）而中心的主干已经不是它，报 `upto_stale`（`data` 里有 `upto`、`main`），什么也不排 |
 | `aigit request` | 从标准输入读一个 JSON 请求，做内核的一个操作。协议号现为 `2`（只认 `"protocol":2`，不写或旧版本报 `protocol`，不再支持 `request_id`）。回答里的 `protocol` 是中心认到的版本 |
 | `aigit request --stream` | 一行一个请求、一行一个回答，读到标准输入结束才退出。要连着问很多句时只起一个 aigit |

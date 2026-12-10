@@ -140,11 +140,8 @@ pub(crate) enum Cmd {
     /// 查看或占着这个目录一阵：不带键时列出占位，带键时占着（这期间主干的新内容不自动并进来）
     Hold {
         /// 谁占着（不写时只看；几个可以同时占，各放各的）
-        #[arg(value_name = "键", conflicts_with = "key_flag")]
+        #[arg(value_name = "键")]
         key: Option<String>,
-        /// 同位置参数 `<键>`（保留兼容旧调用）
-        #[arg(long = "key", value_name = "键")]
-        key_flag: Option<String>,
         /// 占这么多秒，到时自动放开（默认 600）
         #[arg(long = "for", value_name = "秒")]
         secs: Option<u64>,

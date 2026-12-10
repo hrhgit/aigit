@@ -259,16 +259,16 @@ pub fn set_points(cwd: &Path, name: &str, points: &[&str], on: bool) -> crate::R
     crate::err(code, msg)
 }
 
-/// 占着工作目录 `dir` 一阵（`aigit -C <dir> hold --key <key> --for <秒>`）：这期间主干的
+/// 占着工作目录 `dir` 一阵（`aigit -C <dir> hold <key> --for <秒>`）：这期间主干的
 /// 新内容不自动并进来，到时自动放开；`secs` 是 `None` 时放开这个 key 的占用
-/// （`--release`）。后台命令、构建、测试在用目录时用它，不用自己起进程占锁。回答有
+/// （`aigit -C <dir> hold --release <key>`）。后台命令、构建、测试在用目录时用它，不用自己起进程占锁。回答有
 /// `held`、`holds`（每项 `key`、`until`、`left`）。
 pub fn hold(dir: &Path, key: &str, secs: Option<u64>) -> crate::Result<Value> {
     let secs = secs.map(|secs| secs.to_string());
-    let mut args = vec!["hold", "--key", key];
+    let mut args = vec!["hold"];
     match &secs {
-        Some(secs) => args.extend(["--for", secs.as_str()]),
-        None => args.push("--release"),
+        Some(secs) => args.extend([key, "--for", secs.as_str()]),
+        None => args.extend(["--release", key]),
     }
     args.push("--json");
     match json(dir, &args) {

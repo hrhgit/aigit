@@ -288,12 +288,12 @@ fn stress_repeated_sync_updates_followed_by_auto_follow() {
     let w2 = cow_connect(&lab, &repo, &lab.path("w2"), &mut cleanup);
 
     for round in 1..=6 {
-        aigit(&lab, &w2.path, &["hold", "--key", "s", "--for", "60"]);
+        aigit(&lab, &w2.path, &["hold", "s", "--for", "60"]);
         let synced_file = format!("d{}/f{round}.txt", round % 4);
         lab.write(&format!("w1/{synced_file}"), &format!("synced-{round}\n"));
         aigit(&lab, &w1, &["land"]);
         aigit(&lab, &w2.path, &["sync"]);
-        aigit(&lab, &w2.path, &["hold", "--key", "s", "--release"]);
+        aigit(&lab, &w2.path, &["hold", "--release", "s"]);
 
         lab.write("w1/shared.txt", &format!("follow-{round}\n"));
         aigit(&lab, &w1, &["land"]);

@@ -109,11 +109,11 @@ fn the_program_writes_and_aigit_moves_head() {
     assert!(state(&w2, &lab).get("following").is_none());
 
     // Held (`aigit hold`): nobody is asked.
-    lab.ok(&w2, &["hold", "--key", "bg", "--for", "600"]);
+    lab.ok(&w2, &["hold", "bg", "--for", "600"]);
     lab.set_line(&w1, "f.txt", 9, "nine");
     land(&lab, &w1);
     assert_eq!(calls(&lab).len(), 1, "held: not asked");
-    lab.ok(&w2, &["hold", "--key", "bg", "--release"]);
+    lab.ok(&w2, &["hold", "--release", "bg"]);
     lab.set_line(&w1, "f.txt", 8, "eight");
     land(&lab, &w1);
     assert_eq!(calls(&lab).len(), 2, "let go: asked");
