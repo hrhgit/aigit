@@ -199,7 +199,7 @@ fn env_cleanup_lists_match_documented_single_source() {
         "LOCATION_VARS drifted from environment.md"
     );
 
-    let doc_hook = extract("- **hook 与隔离上下文变量");
+    let doc_hook = extract("- **外部程序与隔离上下文变量");
     let code_hook: Vec<String> = crate::aigit::HOOK_ENV_VARS
         .iter()
         .map(|s| (*s).to_string())

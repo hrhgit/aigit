@@ -441,7 +441,7 @@ mod tests {
             "LOCATION_VARS drifted from environment.md"
         );
 
-        let doc_hook = extract("- **hook 与隔离上下文变量");
+        let doc_hook = extract("- **外部程序与隔离上下文变量");
         let code_hook = vec![
             "AIGIT_DIR".to_string(),
             IN_HOOK.to_string(),
