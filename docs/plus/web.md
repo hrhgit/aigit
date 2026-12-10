@@ -22,7 +22,7 @@
 
 - **谁在改什么。** 按机器、目录列出：谁（名字三段，见 `../core/names.md`）、在改哪些文件、闲着、忙着还是卡住了。
 - **会撞的地方。** 改动之间、改动和主干之间的冲突，交叉检查挑出来的会坏的调用。
-- **主干。** 排队的请求、最近的落地和结果；主干的测试好没好，坏了是哪次落地、谁在修。
+- **主干。** 排着的条目、最近的落地和结果；主干的测试好没好，坏了是哪次落地、谁在修。
 - **报警和没送出的话。** 各插件的报警，还挂在目录上、没交给 agent 的话。
 - **要人决定的事。** 摆出几个选项和各自的后果（原来“给人看的总览”那一条）。
 
@@ -31,7 +31,7 @@
 1. 第一版只看不动手（已做）。
 2. 第二版能动手：落地、重试、取消、撤回、给某个目录挂一句话（已做）。都调现有的命令，网页不另开后门。
 
-原来排在多机同步之后。第一版先做了：统一的 `alarms`、`held` 和名字三段有就用，没有就退回旧字段，那一块写“没有数据”。
+统一的 `alarms`、`held` 和名字三段现已就位；个别插件未装或拿不到数据时，那一块写“没有数据”。
 
 ## 要测的
 
@@ -69,7 +69,7 @@
 | `aigit-web.refresh` | `10` | 没有事件时隔多少秒重看一次；`0` 只靠事件 |
 | `aigit-web.landings` | `15` | 最近的落地列几次 |
 
-插件查找统一走内核的 `aigit.pluginPath`（多值，绝对路径，先于 `PATH`）与 `aigit.<名字>.program`：服务启动后再把插件装进不在 `PATH` 里的目录，运行 `git config --add aigit.pluginPath <目录>` 立即生效、不用重启服务；不论队列处理程序是由 `aigit-web` 还是别的 `aigit` 命令踢起，都能找到同一个插件。
+插件查找统一走命令行同一套 `aigit.pluginPath`（多值，绝对路径，先于 `PATH`）与 `aigit.<名字>.program`：服务启动后再把插件装进不在 `PATH` 里的目录，运行 `git config --add aigit.pluginPath <目录>` 立即生效、不用重启服务；不论排队的后台程序是由 `aigit-web` 还是别的 `aigit` 命令踢起，都能找到同一个插件。
 
 ### 拿数据和推送
 
@@ -97,9 +97,9 @@
 - 每个目录还有 `version`、`version_seq`：改动最新的一版和它的序号（第二版加的，落地按钮用）。
 - `state`：`busy`、`idle`、`stuck`（有报警、和主干冲突或落地被挡过）、`none`（没有会话或会话结束了）；没装 `aigit-agent` 或别的机器上的目录是 `null`。忙闲直接看 `aigit agent status` 的 `idle`（有时间戳为 `idle`，否则为 `busy`）。
 - `conflicts`：每对改动一项，`a`、`b`（和主干撞是 `null`）、`paths`、`since`。`crosscheck`：交叉检查还在的命中（`other` 为 `null` 时 `b` 是 `null`，已关闭改动优先从主干落地补全标题与三段名字），没装是 `null`。
-- `main`：`commit`、`queue`（排队的请求）、`landings`（主干第一父提交线上最近的提交，带 `change`、从 `Aigit-Machine`/`Aigit-Agent` trailer 读出的三段 `who`、`note` 和从说明里认出的 `tests`，已关闭改动也保留三段名字）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`flaky`、`unknown`，`failures` 读 `culprit` 对象生成 `culprit_landing`（含 `external`）对上落地的改动，超出最近 `landings` 窗口时按提交号补查，改动还开着就是 `fixer`；仅 `flaky` 不触发 `tests_failing` 决策），没装退回主干提交上 `tests: pass|fail` 的说明，都没有是 `null`。
+- `main`：`commit`、`queue`（排着的条目）、`landings`（主干第一父提交线上最近的提交，带 `change`、从 `Aigit-Machine`/`Aigit-Agent` trailer 读出的三段 `who`、`note` 和从说明里认出的 `tests`，已关闭改动也保留三段名字）、`tests`。`tests` 装了 `aigit-test` 用它的 `status`（`state` 是 `pass`、`fail`、`flaky`、`unknown`，`failures` 读 `culprit` 对象生成 `culprit_landing`（含 `external`）对上落地的改动，超出最近 `landings` 窗口时按提交号补查，改动还开着就是 `fixer`；仅 `flaky` 不触发 `tests_failing` 决策），没装退回主干提交上 `tests: pass|fail` 的说明，都没有是 `null`。
 - `alarms`、`held`：各插件的 `alarms`、`held` 合在一起，每项加 `plugin`；`aigit-agent` 的在每个目录下面，加上 `dir`。
-- `decisions`：要人决定的事，每项 `kind`、`title`、`detail`、`since`、`options`（`label`、`effect`）。一条规则：挑出光靠 agent 办不了的。现在有四种：会话结束了还有没办完的事（`session_ended` 报警）、落地请求在等插件回答（`waiting`）、主干测坏了却没人在修（`tests_failing`）、改动还开着目录却没了（`dir_gone`）。第一版只列出来。
+- `decisions`：要人决定的事，每项 `kind`、`title`、`detail`、`since`、`options`（`label`、`effect`）。一条规则：挑出光靠 agent 办不了的。现在有四种：会话结束了还有没办完的事（`session_ended` 报警）、排着的条目在等检查程序回答（`waiting`）、主干测坏了却没人在修（`tests_failing`）、改动还开着目录却没了（`dir_gone`）。第一版只列出来。
 - `plugins`：问过的插件，`state` 是 `ok`、`missing`、`failed`。`errors`：没成的命令，`what` 和 `message`。
 
 拿不到的那一块是 `null`，页面上写“没有数据”；没装的插件那一块（交叉检查、忙闲那一列、测试）不显示。
@@ -117,15 +117,15 @@
 
 | `op` | 要的字段 | 跑的命令 |
 |---|---|---|
-| `land` | `change`，`version`（不给是最新一版） | `aigit request`，请求 `{"op":"enqueue","change","version","message":""}` |
+| `land` | `change`，`version`（不给是最新一版） | `aigit request`，请求 `{"protocol":2,"op":"enqueue","change","version","message":""}` |
 | `retry`、`cancel` | `entry` | `aigit queue retry <号>`、`aigit queue cancel <号>` |
 | `revert` | `landing`（主干上的落地提交） | `aigit revert <提交> --no-wait` |
 | `tell` | `dir`、`text`，`todo`（默认 true）、`paths` | `aigit -C <目录> agent tell --key web-<毫秒> [--todo] [--path=…] --text=aigit-web：<话>` |
 
 - 落地不跑 `aigit land`：它先在那个目录里 `sync`，会动 agent 正在用的文件，也够不着别的机器上的目录。发的是 `aigit land` 发的同一个 `enqueue`，说明留空（用改动的标题），所以主干上的结果一样；落的是页面上看到的那一版，目录里还没记下的修改不算。那个目录之后照常跟主干。
-- 排进队的（落地、重试、撤回）照 `aigit land` 那样等结果：隔一会儿问一次 `entry`，2 秒没动就在后台拉一个 `aigit queue run`，最多等 120 秒。到时还在队里就说 `pending`，结果随事件推到页面。
+- 排进队的（落地、重试、撤回）照 `aigit land` 那样等结果：隔一会儿发一次 `{"protocol":2,"op":"queue","entry":<号>}`，2 秒没动就在后台拉一个 `aigit queue run`，最多等 120 秒。到时还在队里就说 `pending`，结果随事件推到页面。
 - 挂话只挂本机 `aigit dirs` 列出的目录，别的机器上的目录显式拒绝。每句话一个新键，不顶掉之前挂的。没装 `aigit-agent` 时命令失败，原因照样给页面。
-- 回答的字段固定：`ok`、`op`、`command`、`answer`、`entry`（排进队的请求最后的样子）、`pending`、`error`、`message`。落了、主干已有、hook 说要等算成；退回是 `rejected`，取消是 `canceled`，`message` 照内核的 `reason` 和 `detail` 说。命令自己报错时 `error`、`message` 用它的；若报错提到“没有找到程序”且尚未说明，附带一句提示配 `git config --add aigit.pluginPath <目录>`（立即生效、不用重启服务）。请求本身不对（字段缺、号不是十六进制、`op` 不认）是 400 `usage`，什么也不跑。改动号、提交号只认十六进制，不会被当成命令的选项。
+- 回答的字段固定：`ok`、`op`、`command`、`answer`、`entry`（排进队的条目最后的样子）、`pending`、`error`、`message`。落了、主干已有、检查程序说要等算成；被拒是 `rejected`，取消是 `canceled`，`message` 照内核的 `reason` 和 `detail` 说。命令自己报错时 `error`、`message` 用它的；若报错提到“没有找到程序”且尚未说明，附带一句提示配 `git config --add aigit.pluginPath <目录>`（立即生效、不用重启服务）。请求本身不对（字段缺、号不是十六进制、`op` 不认）是 400 `usage`，什么也不跑。改动号、提交号只认十六进制，不会被当成命令的选项。
 - 做完马上叫拿数据的线程重看一遍，不等事件。
 
 ### 怎么防别的网页
@@ -142,6 +142,6 @@
 
 ### 页面上
 
-- 按钮在相关的那一行：目录那行“落地”“挂一句话”（本机、装了 `aigit-agent`），排队的请求“重试”“取消”，最近的落地“撤回”。
+- 按钮在相关的那一行：目录那行“落地”“挂一句话”（本机、装了 `aigit-agent`），排着的条目“重试”“取消”，最近的落地“撤回”。
 - 点了先弹确认框，说清会做什么：落地哪个改动的第几版、哪个目录、有没有冲突；撤回哪次落地。撤回回不去，要先勾上“我知道这一步回不去”才能点。
 - 结果列在“网页上动手的记录”里：成没成、跑的命令、`message`，命令的回答可以展开看原样。之后的变化随事件推来，不轮询。

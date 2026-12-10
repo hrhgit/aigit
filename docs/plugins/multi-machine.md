@@ -10,7 +10,7 @@
 
 ## 要做的事和本机的接口
 
-本机的接口指 `kernel-interface.md` 列的请求（做完 `../plan.md` 以后的样子在 `../plan-interface.md`）。
+本机的接口指 `kernel-interface/README.md` 列的请求。
 
 | 多机要做的事 | 用本机的什么 | 现在有没有 |
 |---|---|---|
@@ -22,7 +22,7 @@
 | 把别的机器的落地带进本机的主干 | `advance` | 缺，见“要补的三样” |
 | 算一次合并，不动主干 | `merge` | 有 |
 | 让本机落过的一版退下来，再请求落一次（抢输，`../multi/trunk.md`） | `enqueue` 的 `revert`，再 `enqueue` 那一版 | 有 |
-| 取消一条想落 | `cancel`；已经落了会照实回答 | 有 |
+| 取消一条排着的条目 | `cancel`；已经落了会照实回答 | 有 |
 | 重复发、断线重来不出错 | 每种写都是“摆成某个样子”，同样的话再说一遍结果一样；要防别人先动了就带 `expect` | 有 |
 | 记住自己上次看到哪 | 事件序号：交出去之前先落盘，不会被收回再给别的事件 | 有 |
 
@@ -57,12 +57,12 @@
 
 | 删掉的 | 以后会不会回来 |
 |---|---|
-| 请求号：`request_id`、同号重放（表 `requests`）、排队请求记着的号（`asked`、`queue.request_id`）、撤回过的号不再收（`withdrawn_requests`）、`cancel` 的 `if_request`、`queue` 的 `request_prefix`、`entry` 按请求号查 | 不用回来：重复的写靠内容认 |
-| 拿着请求的插件：表 `queue_holders`、`pre-land` 的 `ask_cancel` 和 `stage: "cancel"`、错误码 `held`、`cancel_refused`、`cancel_pending` | 不用回来：请求不再被带到别处，本机自己落 |
+| 请求号：`request_id`、同号重放（表 `requests`）、排队记录记着的号（`asked`、`queue.request_id`）、撤回过的号不再收（`withdrawn_requests`、错码 `withdrawn`）、`enqueued.request_id`、`cancel` 的 `if_request`、`queue` 的 `request_prefix`、`entry` 请求（并入 `queue`） | 不用回来：重复的写靠内容认 |
+| 拿着请求的插件：表 `queue_holders`、`pre-land` 的 `ask_cancel` 和 `stage: "cancel"`、错误码 `held`、`cancel_refused`、`cancel_pending` | 不用回来：条目不再被带到别处，本机自己落 |
 | `aigit.landHere`（本机不落地、等别的中心落） | 不会：和“照常在本机落地”相反 |
-| `advance` 的 `rewind`、事件 `landings_dropped` | 不会：主干只往前加 |
+| `advance` 的 `rewind`/`why`（`base` 换成了 `expect.main`、错码 `rewound` 换成了 `changed`）、表 `dropped`、事件 `landings_dropped`、主检出 `reference-transaction` 钩子 | 不会：主干只往前加 |
 | `advance` 的 `landings`、`aigit.landingsFrom`、表 `claims`、`main` 回答里的 `lands` | 回来的只是“带落地说明行的不拒收”，并在上面第 1 样的参数里。配置、表、`lands` 不用回来：认不认只看主干的历史和本机有没有那一版 |
-| `revert` 的 `upto` | 换成了 `expect` 里的 `main` |
+| `revert` 请求（并入 `enqueue`）的 `upto` 与错码 `upto_stale` | 换成了 `expect` 里的 `main` 与错码 `changed` |
 
 停用前的多机插件留在仓库里当材料：代码 `aigit-plus/aigit-upstream/`，设计 `../plus/upstream/`，Lean 模型 `formal/AigitFormal/Upstream/`。模型证过的性质和找出的 26 条问题（`formal/README.md`）重做时先看。
 

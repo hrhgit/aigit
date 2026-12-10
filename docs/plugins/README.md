@@ -39,24 +39,26 @@ aigit log hello        # 输出：aigit-log 被当成命令运行，参数：hel
 
 ## 怎么找到插件程序
 
-内核找任何插件程序（`pre-land`、`on-event`、`status`、外部命令 `aigit <名字>`）走同一套规则，按下面顺序：
+命令行找任何插件程序（`pre-land`、`on-event`、`status`、外部命令 `aigit <名字>`）走同一套规则，按下面顺序：
 
 1. 登记时记下的完整路径 `aigit.<名字>.program`（记下后只认这一条，不在就明说，不去别处另找）。
 2. 多值配置 `aigit.pluginPath` 里列出的绝对目录，按配置顺序查找（`git config --add aigit.pluginPath <目录>`）。相对路径或找不到的目录会忽略这一条，并在 `aigit status` 的插件部分提示一次，不报错停下。
 3. 调用者环境里的 `PATH`（只认写全了的绝对目录）。
 
-插件放在不在调用者 `PATH` 的目录里时，把它加进 `aigit.pluginPath` 即可：不论是谁踢起的队列处理程序、后台服务还是普通命令，都能找到同一个程序。找不到程序时报错也会提示加上 `aigit.pluginPath`。用 Rust 写的插件需要自己探测插件程序时，直接调 `aigit-plugin-kit` 里的 `aigit::find_plugin` / `aigit::PluginLocator`。
+插件放在不在调用者 `PATH` 的目录里时，把它加进 `aigit.pluginPath` 即可：不论是谁踢起的排队的后台程序、后台服务还是普通命令，都能找到同一个程序。找不到程序时报错也会提示加上 `aigit.pluginPath`。用 Rust 写的插件需要自己探测插件程序时，直接调 `aigit-plugin-kit` 里的 `aigit::find_plugin` / `aigit::PluginLocator`。
 
 ## 各篇
 
 | 篇 | 讲什么 |
 |---|---|
 | `pre-land.md` | 落地前被问：`pre-land` |
-| `on-event.md` | 有事件时被告诉：`on-event`，事件表和规则 |
+| `on-event.md` | 有事件时被告诉：`on-event`，订阅与投递规则 |
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
-| `kernel-interface.md` | 内核接口清单：全部请求 `op` 与 `aigit.*` 配置项 |
+| `kernel-interface/README.md` | 内核接口清单：总览与配置（读请求、写请求、事件、错码在同目录下各一篇） |
+| `multi-machine.md` | 多机要本机提供什么（给以后重做多机的人看） |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |
 | `example-tell.md` | 一个完整的例子：`aigit-tell` |
+| `examples/aigit-tell` | 一个能用的小插件源码 |

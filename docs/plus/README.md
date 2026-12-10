@@ -38,8 +38,8 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 顶层统一给出 `alarms`（每项至少有 `kind`、`text`、`since`）和 `held`（还没交给 agent
 的话，没有这个概念的插件给空数组）。
 
-`aigit status` 并行调用登记在 `aigit.preLand`、`aigit.onEvent` 里的每个插件的
-`status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒）：`--json` 汇总在
+`aigit status` 并行调用 `hooks/status` 和登记在 `aigit.status` 里的每个插件的
+`status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒；没配 `aigit.status` 且无 `hooks/status` 时不问谁）：`--json` 汇总在
 `plugins` 里，文字输出在末尾“警报：”下按目录分组列出每个插件最多 3 条警报首行，多的报
 剩余条数；插件找不到、超时或输出非 JSON 时显式报错。落地后测试结果写成主干上的 git notes，
 在 `aigit status` 的 `main_note` 里看得到。
@@ -53,7 +53,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 | 自动撤回 | 不做。主干坏了往前修，修不好报警 |
 | 另派 AI 去解冲突（旁路适配） | 不在这一层，这一层不另起 AI |
 | 自动拆文件 | 不做。`aigit-bigfile` 只挑时机、出拆分任务，见 `bigfile.md` |
-| 先行档（大改动先落） | 先不做。先看 `aigit agent status` 里的次数，真有改动被拖住再由落地前 hook 做 |
+| 先行档（大改动先落） | 先不做。先看 `aigit agent status` 里的次数，真有改动被拖住再由检查程序做 |
 
 ## 先后
 
@@ -63,7 +63,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 4. 按跑出来的情况加厚：`aigit-crosscheck`、`aigit-mergedriver`（见 `mergedriver.md`）、
    热点文件榜（见 `bigfile.md`）、共用依赖图（见 `graph.md`）。
 5. 多机同步：`aigit-upstream`，见 `upstream/README.md`（已停用，多机搁置、重做前不编不测不打包，见 `../plan.md`；重做的方案见 `../multi/README.md`）。
-6. 网页总览：`aigit-web`，见 `web.md`（第一版只看不动手，已完成）。
+6. 网页总览：`aigit-web`，见 `web.md`（第一版只看不动手、第二版能动手都已完成）。
 7. 给以后派活留的接口：`aigit agent status` 输出读过、改过的路径（已完成，见 `agent/hooks.md`）。
 
 以后的构想（先测后落、闲时叫醒优化等）和跑出来的数，见 `../ideas.md`。

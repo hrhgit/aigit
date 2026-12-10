@@ -16,9 +16,9 @@ cd formal && ./check.sh
 - `AigitFormal/Order.lean`：冲突时“谁迁就谁”的次序不成环（`Order.no_cycle`、`Order.someone_free`）。新内核没有这条次序，留着备用。
 - `AigitFormal/Parallel.lean`：并行预先验证时，落地的一定是验过的那棵树（`Parallel.safe` 等）。等“一次验证多个候选”要做时再用。
 
-## 多机同步（`AigitFormal/Upstream/`，对的是 `docs/plus/upstream/`）
+## 多机同步（`AigitFormal/Upstream/`，旧版留下的，不再对着现在的内核）
 
-模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、当前信箱里的不无声地丢、不被杀时会走完（`Mail.lean`、`MailLive.lean`）；本机请求不丢（`Request.lean`）；阶段 B 送出的请求服务器按请求号找得到，退回确实是服务器退的（`Reaches.lean`、`ReachesStep.lean`）；单引用下退回丢掉的提交回不到服务器主干（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次、`state.db` 丢了也不重排（`Once.lean`）；撤回只撤自己（`Withdraw.lean`）；同步过的机器上，服务器的队列不停时每个请求都会结束（`Live.lean`、`LiveRound.lean`）；`pre-land` 放行了取消或不放行的请求不被落地，进了 `withdrawn_requests` 的请求永远进不了队（`no_unwanted_landing`、`withdrawn_never_requester`，`Unwanted*.lean`，见 [`upstream-cancel.md`](upstream-cancel.md)），前提是 `serve` 不在查过之后被杀、`server.db` 不丢（第 24、25 条）。`Counter.lean`、`CounterCancel.lean` 跑出取舍两边和还在的问题。
+对应已停用的 `aigit-upstream`（`docs/plus/upstream/`），现留作重做多机参考；模型里的 `request_id`、`asked`、`withdrawn_requests`、`if_request`、`rewound_tips` 等已在格式 2 内核中删掉。模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、当前信箱里的不无声地丢、不被杀时会走完（`Mail.lean`、`MailLive.lean`）；本机请求不丢（`Request.lean`）；阶段 B 送出的请求服务器按请求号找得到，退回确实是服务器退的（`Reaches.lean`、`ReachesStep.lean`）；单引用下退回丢掉的提交回不到服务器主干（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次、`state.db` 丢了也不重排（`Once.lean`）；撤回只撤自己（`Withdraw.lean`）；同步过的机器上，服务器的队列不停时每个请求都会结束（`Live.lean`、`LiveRound.lean`）；`pre-land` 放行了取消或不放行的请求不被落地，进了 `withdrawn_requests` 的请求永远进不了队（`no_unwanted_landing`、`withdrawn_never_requester`，`Unwanted*.lean`，见 [`upstream-cancel.md`](upstream-cancel.md)），前提是 `serve` 不在查过之后被杀、`server.db` 不丢（第 24、25 条）。`Counter.lean`、`CounterCancel.lean` 跑出取舍两边和还在的问题。
 
 ## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `crates/aigit-core/src/queue/` 与 `docs/core/merge.md`）
 
@@ -40,7 +40,7 @@ cd formal && ./check.sh
 
 `queue-v3-golden.jsonl` 每行一条轨迹，顶层字段：`seed`（编号/种子）、`name`（场景名）、`required`（初始 `aigit.preLand` 检查表）、`merge_rules`（专门造 `conflict`/`noop` 的声明，每项含 `main`/`kind`/种类字段/`outcome`）、`steps`（动作序列）、`obs`（与 `steps` 等长的步后观测）。
 
-- `steps[i]`：按 `docs/plan-interface.md` 请求名编码：`op` 为 `enqueue`（带 `change`+`version`、`revert` 或 `to`+`expect.main`，另带 `at`）、`cancel`（`entry` 与可选 `expect.version`）、`close`（`change`）、`verdict`（`by`/`commit`/`decision`，其中 `decision` 可为 `"pass"`/`"fail"`/`"pending"`/`null`）、`advance`（`ext_id` 与可选 `expect.main`）、`set_checks`（`required`）、`reconcile`；可选 `crash`（`pass_at:<idx>`、`pass_before_at:<idx>`、`advance_ref`）。
+- `steps[i]`：按 `docs/plugins/kernel-interface/README.md` 的请求名编码：`op` 为 `enqueue`（带 `change`+`version`、`revert` 或 `to`+`expect.main`，另带 `at`）、`cancel`（`entry` 与可选 `expect.version`）、`close`（`change`）、`verdict`（`by`/`commit`/`decision`，其中 `decision` 可为 `"pass"`/`"fail"`/`"pending"`/`null`）、`advance`（`ext_id` 与可选 `expect.main`）、`set_checks`（`required`）、`reconcile`；可选 `crash`（`pass_at:<idx>`、`pass_before_at:<idx>`、`advance_ref`）。
 - `obs[i]`：`main`（库主干符号提交）、`ref_main`（引用主干，死机未核对前与 `main` 不同）、`required`（当前配置）、`closed`（已关掉的改动号列表）、`queue`（按先后排的活跃想落，每项含 `entry`/`kind`/种类字段/`enqueued`/`state`（算出的 `queued` 或 `waiting`）/`candidate`/`main`/`rebuilt`（本步候选是否重做）/`checks`（每项 `by`/`decision`/`about`））、`ended`（已结束想落，含 `state`/`candidate`/`main`/`landed_commit`/`reason`/`detail`）、`landings`（主干落地次序，每项 `commit`/`change`/`version`/`reverted`）、`reverted`（已撤回提交列表）、`step_note`（请求处置记号，含 `closed`/`already_closed`/`changed_expect` 等）、`used`（`verdict` 回答里的 `used`）。
 
 重放时模型与真程序的对应造法：
@@ -58,9 +58,11 @@ cd formal && ./check.sh
 - `verdict` 的展示字段（`message`/`paths`/`auto`/`infra`）、事件序号与 `request` 之外的 `changes` 视图：不影响内核排队转移，由协议与事件测试单独核对。
 - 非规则触发的 `git reset` 强行改写主干历史（`main_advanced.rewritten`）：模型前提主干只往前加；异常绕过 aigit 改引用属于告警/人工恢复路径，不进队列重放。
 
-## 设计要补的
+## 设计要补的（旧版留下的，不再对着现在的内核）
 
-多机同步（`docs/plus/upstream/`）。第 1–9 条都定了，怎么定的见 `docs/plus/upstream/gaps.md` 同号的一条，这里只留和模型的对应：
+以下第 1–26 条均为停用前的多机同步（`docs/plus/upstream/`）与已替换的旧版队列（`QueueV2`）的历史记录，留作参考，不再对着现在的格式 2 内核与 `QueueV3`：其中提到的 `queue.request_id`、`asked`（`request/asked.rs`）、`withdrawn_requests`、`if_request`、`rewound_tips`、旧格式请求号、内核兜底重问与 `eventually_leaves` 等均已删掉或移出内核。
+
+旧版多机同步（`docs/plus/upstream/`，已停用）。第 1–9 条都定了，怎么定的见 `docs/plus/upstream/gaps.md` 同号的一条，这里只留和模型的对应：
 
 1. ~~信箱的“只跑一次”记在哪里。~~ 定了：先记后跑、最多一次，中断的报 `aborted`（`gaps.md` 第 1 条）。模型已改，见 `Mail.lean`。
 2. ~~请求号只保存 7 天。~~ 定了：内核把请求号永久记在队列条目上，插件按请求号认，先记 `sending` 再送（第 2 条）。模型已改，见 `Reaches.lean`；第 16 条已修，内核侧还有第 17 条。
@@ -72,7 +74,7 @@ cd formal && ./check.sh
 8. ~~本机 `main` 分支上的提交服务器并不进去时。~~ 定了：报警并停下，带落地说明行的不收（第 8 条）。见 `server_main_landings`、`local_landing_refused`。
 9. ~~服务器主干被 git 退回。~~ 定了：记着见过的服务器主干，本机带着退掉的提交时不送不跟（第 9 条）。见 `no_push_dropped`、`dropped_stays_out`；插件原来的做法和这条有出入，见第 14 条。
 
-新队列（`docs/core/merge.md` 的“落地前问 hook”）：
+旧版队列（已由上面的 `QueueV3` 替换，原 `docs/core/merge.md` 第 4 节已改名为“落地前看结论与排队的后台程序”）：
 
 10. ~~还要等的请求不会自己重问。~~ 定了，已落地：答还要等的程序在等的事办完时自己调 `aigit queue retry`；内核兜底：上次答话已经过了配置时长（默认 10 分钟，0 不兜底）的 `waiting` 请求，命令结束时拉起处理程序，处理程序在每个请求之前把它放回排队、从第一个 hook 重新问。没有命令在跑就不重问。
 11. ~~内核的队列没有报警规则。~~ 定了，已落地：按排队时间报警，从排上队到现在超过配置时长（默认 30 分钟，0 不报）还没离开队列，就给它报警，只报一次；不再按“第几次答还要等”报。
@@ -97,4 +99,4 @@ cd formal && ./check.sh
 
 ## 下一步
 
-- 多机同步已经实现，同样给 `Upstream` 生成对照文件，由 `aigit-plus/aigit-upstream/tests/sim/` 的假网络重放。
+- 已停用的 `aigit-upstream` 不再生成对照文件或重放测试；等以后按外置服务重做多机同步时再另建模型与对照轨迹（见 `docs/plugins/multi-machine.md`）。

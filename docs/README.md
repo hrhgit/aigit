@@ -4,7 +4,7 @@
 
 设计文档都放在这里，分层和代码对应：`crates/` 对 `core/`，`aigit-plus/<插件>` 对 `plus/<插件>`；`multi/` 是多机的方案，还没有对应的代码。怎么装、怎么卸的说明跟着插件包放，不在这里。
 
-排进计划、正在做的事，记在 `plan.md`；它要去的样子写在 `plan-interface.md`（接口）和 `plan-queue.md`（排队）。想过、值得做、但还没排进计划的事，记在 `ideas.md`。稳定版的版本号、打包、安装与退回流程见 `release.md`。
+排进计划、正在做的事，记在 `plan.md`。想过、值得做、但还没排进计划的事，记在 `ideas.md`。稳定版的版本号、打包、安装与退回流程见 `release.md`。
 
 ## 内核：`core/`
 
@@ -32,11 +32,11 @@
 |---|---|
 | `README.md` | 插件是什么、来往总表、最小例子和各篇索引 |
 | `pre-land.md` | 落地前被问：`pre-land` |
-| `on-event.md` | 有事件时被告诉：`on-event`，事件表和规则 |
+| `on-event.md` | 有事件时被告诉：`on-event`，订阅与投递规则 |
 | `status.md` | 写给 `status` 看的话、看插件的情况 |
 | `follow.md` | 替 aigit 往工作目录里写主干的新内容：`aigit.followCommand` |
 | `commands.md` | 当命令用、自己去查和做 |
-| `kernel-interface.md` | 内核接口清单：全部请求 `op` 与 `aigit.*` 配置项 |
+| `kernel-interface/` | 内核接口清单：总表与配置在 `README.md`，读请求、写请求、事件、错码各一篇 |
 | `multi-machine.md` | 多机要本机的接口提供什么：现在有的、要补的三样、还没想清的 |
 | `conventions.md` | 插件的约定 |
 | `environment.md` | 环境和 Windows |
@@ -65,6 +65,8 @@
 | `mergedriver.md` | `aigit-mergedriver`：合并驱动，解掉两边在同一处各插几行的假冲突 |
 | `readfs.md` | `aigit-readfs`：透明的读文件记录层，把目录照穿着挂出来、记下碰过哪些文件（写时复制工作目录的第一步） |
 | `cow/` | `aigit-readfs cow`：写时复制的工作目录。`README.md` 讲分层、开目录与构建实测；`follow.md` 讲 `cow connect`/`unmount`/`prune`、下层锁协议与在线跟主干；`lifecycle.md` 讲统一收场、挂载点认领、层身份核对、配置读法与安全校验 |
+| `setup.md` | `aigit-setup`：一键初始化中心、安装插件并接入各家宿主 hook |
+| `performance/` | aigit-plus 插件实测（`aigit-graph`、`aigit-readfs`） |
 | `upstream/README.md` | `aigit-upstream`：多机同步（已停用，搁置重做，见 `plan.md`；重做的方案在 `multi/`） |
 | `upstream/impl.md` | `aigit-upstream` 停用前的实现记录（不编、不测、不打包） |
 | `upstream/gaps.md` | Lean 模型找出的多机同步缺口记录（供重做参考） |

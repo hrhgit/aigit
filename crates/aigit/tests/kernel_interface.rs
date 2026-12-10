@@ -1,4 +1,4 @@
-//! Verify `docs/plugins/kernel-interface.md` stays in exact sync with:
+//! Verify `docs/plugins/kernel-interface/README.md` stays in exact sync with:
 //! 1. Every request `op` dispatched in `crates/aigit-core/src/request/dispatch.rs`;
 //! 2. Every `aigit.*` git config key read in `crates/aigit-core/src` and `crates/aigit/src`.
 
@@ -9,8 +9,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
-const FAIL_HINT: &str =
-    "改了内核接口：先过 AGENTS.md 里往内核加接口的三问，再更新 docs/plugins/kernel-interface.md";
+const FAIL_HINT: &str = "改了内核接口：先过 AGENTS.md 里往内核加接口的三问，再更新 docs/plugins/kernel-interface/README.md";
 
 /// Extract every literal string pattern from `match op { ... }` blocks in `dispatch.rs`.
 fn extract_dispatch_ops(src: &str) -> BTreeSet<String> {
@@ -142,7 +141,7 @@ fn extract_aigit_configs(dirs: &[PathBuf]) -> BTreeSet<String> {
     keys
 }
 
-/// Parse the `op` and `aigit.*` markdown tables from `docs/plugins/kernel-interface.md`.
+/// Parse the `op` and `aigit.*` markdown tables from `docs/plugins/kernel-interface/README.md`.
 fn parse_interface_doc(doc: &str) -> (BTreeSet<String>, BTreeSet<String>) {
     let mut section = "";
     let mut ops = BTreeSet::new();
@@ -179,7 +178,7 @@ fn parse_interface_doc(doc: &str) -> (BTreeSet<String>, BTreeSet<String>) {
         };
         assert!(
             target.insert(name.to_string()),
-            "docs/plugins/kernel-interface.md 重复列出了 `{name}`"
+            "docs/plugins/kernel-interface/README.md 重复列出了 `{name}`"
         );
     }
     (ops, configs)
@@ -199,14 +198,25 @@ fn diff_sets(label: &str, code: &BTreeSet<String>, doc: &BTreeSet<String>) -> Op
 #[test]
 fn kernel_interface_doc_matches_dispatch_ops_and_aigit_configs() {
     let root = repo_root();
-    let doc_path = root.join("docs/plugins/kernel-interface.md");
+    let doc_dir = root.join("docs/plugins/kernel-interface");
+    let doc_path = doc_dir.join("README.md");
     let doc = fs::read_to_string(&doc_path)
         .unwrap_or_else(|e| panic!("read {}: {e}", doc_path.display()));
-    assert!(
-        doc.lines().count() <= 200,
-        "docs/plugins/kernel-interface.md 超过 200 行（当前 {} 行）",
-        doc.lines().count()
-    );
+    for entry in
+        fs::read_dir(&doc_dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", doc_dir.display()))
+    {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("md") {
+            let text = fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert!(
+                text.lines().count() <= 200,
+                "{} 超过 200 行（当前 {} 行）",
+                path.display(),
+                text.lines().count()
+            );
+        }
+    }
 
     let dispatch_src =
         fs::read_to_string(root.join("crates/aigit-core/src/request/dispatch.rs")).unwrap();

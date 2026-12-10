@@ -1,6 +1,6 @@
 # 命令行和内核之间的线
 
-线画在内核库 `aigit-core` 的边上。外面是命令行这一层（`crates/aigit/src`）和各插件，来往的接口是请求（见 `../plugins/kernel-interface.md`）。命令行层通过唯一把手 `Center`（`crates/aigit/src/center/handle.rs`）打开中心并经 `request::handle` 发请求；其余直接调用内核库的地方全部记在下面这张清单里，由测试 `crates/aigit/tests/kernel_line/` 守住：只许保留这几条固定边界（加一条格式升级过渡项），再多一条测试就红。
+线画在内核库 `aigit-core` 的边上。外面是命令行这一层（`crates/aigit/src`）和各插件，来往的接口是请求（见 `../plugins/kernel-interface/README.md`）。命令行层通过唯一把手 `Center`（`crates/aigit/src/center/handle.rs`）打开中心并发请求；全部直接调用内核库的地方（包括打开中心和 `request::handle` 本身）都记在下面这张清单里，由测试 `crates/aigit/tests/kernel_line/` 守住：只许保留这几条固定边界（加一条格式升级过渡项），再多一条测试就红。
 
 不数五样：`git`（含 `store.git` 和 `Git` 等类型）、`platform`、`error`（`Error`、`Result`、`err`）、`trailers`、`names`。它们是命令行借来用的库，不碰内核的状态。
 
@@ -21,7 +21,7 @@
 | `store.done` | 1 | 步骤 | 长开着的把手（仅 `aigit request --stream`）在两条请求之间通知内核上一条已结束、清掉核对缓存；一次性的命令不调 |
 | `upgrade::run` | 1 | 步骤 | 过渡：将格式 1 中心升级到格式 2（请求接口须先打开格式 2 中心，无法做成请求）；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同升级代码、测试和样本一起删 |
 | `request::PROTOCOL` | 2 | 借 | `aigit request` 在正常应答和拒绝报错里声明中心支持的协议号 |
-| `request::check` | 1 | 借 | `aigit request` 在打开中心之前先校验请求协议号与合法性 |
+| `request::check` | 1 | 借 | `aigit request` 在打开中心之前先校验协议号（只认 `2`）并拒绝已去掉的 `request_id` |
 
 ## 四类的定义
 

@@ -26,7 +26,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## git 这一边怎么进主干
 
-打开中心的每条命令开始时做，处理程序每处理完一批也做。
+打开中心的每条普通命令开始时做，排队的后台程序每处理完一批也做。
 
 - **`main` 上多了提交**（提交、`pull`、`merge`）或**两边都有新提交**：走和内核 `op:"advance"` 同一份逻辑，且在 `branch.lock` 外执行与核对。手写 `Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto` 说明行的提交一律拒收（`apart`，`landing_outside`）：落地只经队列。
 - **`main` 被退回或改写**（`reset`、`commit --amend`、`rebase`）：不管主干这期间动没动，都按主干只往前加处理。分支落到主干的旧提交上，照常被带回主干；分支和主干分叉，照“两边都动了”调 `advance`（`merge: true`），合得上就在主干上加合并提交，合不上记成 `conflict`（记入 `cli/state.db` 的 `branch_note`），带落地说明行的照旧拒收（`landing_outside`）。发现分支相对上次对齐位置被挪到了非后代位置时，先在标准错误里提示一次再写 `branch_note`/`branch_seen`（中间死掉只会多说一遍，不会再也不说），见“退回主干”。
@@ -36,7 +36,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## 主干这一边怎么到 `main` 分支
 
-处理程序把队列处理完一批之后做一次，所以一口气落地很多个，分支只移动一次。别的命令开始时也看：队列里没有请求在等、分支又落后，就由这条命令带（处理程序死了、上次没带成，靠这个补上）；队列里有请求在等时留给处理程序。
+排队的后台程序把队列处理完一批之后做一次，所以一口气落地很多个，分支只移动一次。别的普通命令开始时也看：队列里没有排着的条目、分支又落后，就由这条命令带（排队的后台程序死了、上次没带成，靠这个补上）；队列里有排着的条目时留给排队的后台程序。
 
 所有移动 `refs/heads/<main>` 的路径（`align`、工作目录 `finalize`/`abandon`、`post-commit` 与崩溃恢复）都走统一入口 `mirror::branch::advance`，在 `branch.lock` 内按期望旧值一次完成，返回值（`Advanced`/`AlreadyThere`/`Moved`/`Blocked`/`Busy`）在锁内定好，调用方不在锁外重读猜测：
 
@@ -45,7 +45,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 - **工作树存活统一判定（`worktree::locate`）**：根是目录且根下 `.git` 指回这个 gitdir 才算在。未锁定的 worktree 被直接删掉（`NotFound`）立即算 `Gone`（当作未检出）；`git worktree lock` 锁住或读不了（`EACCES`/`ENOTCONN`）算 `Unreachable`，跳过并提示一句，不动分支也不关改动。
 - **只往前带**：主干被人直接挪到了分支没有的位置（`git update-ref refs/aigit/main <提交>`），分支不跟着退，在 `status` 说明；要让分支过去，在检出它的目录里 `git reset --keep aigit/main`。
 - **`branch_seen` 与断电恢复**：`branch_seen:<main>` 在移动引用后用普通 SQLite 写入（不比 git 引用更“牢”）。若断电丢了分支引用导致分支落在主干后面，主干不动，下一条命令按分支落后把它带回主干。
-- **忙就留到下次**：自动路径（`Who::Follow`）遇 `branch.lock`、目录锁、ref 锁或 `index.lock` 忙时一律立刻返回 `Busy`，不空等也不写 `catch_up_error`，留给下一条命令或下一轮处理程序。
+- **忙就留到下次**：自动路径（`Who::Follow`）遇 `branch.lock`、目录锁、ref 锁或 `index.lock` 忙时一律立刻返回 `Busy`，不空等也不写 `catch_up_error`，留给下一条命令或下一轮排队的后台程序。
 
 ## 锁顺序
 
@@ -73,7 +73,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `main-hook`（`post-commit`） | `aigit-work.lock(E,T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(E,T)` → 读状态并落盘 `mainhook.json` |
 | `plugin run` 送事件 | `event.lock(E,T)`（跨越整个 `on-event` 调用）→ `cli/state.db` 写 |
 
-**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。后台程序调 `pre-land` 时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `runner.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）、带 `--no-wait` 的 `land`/`revert`、写 `verdict` 或只读命令照常运行。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
+**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。排队的后台程序调检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `runner.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）、带 `--no-wait` 的 `land`/`revert`、写 `verdict` 或只读命令照常运行。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
 
 主检出有未提交的修改挡住 `main` 跟上时属于正常状态，不是警报：状态记在 `cli/state.db` 的 `branch_note` 里，每个目录的 `aigit status` 正文给一行说明（`主检出 <目录> 有没提交的修改，main 落后主干 N 次落地；在那里运行 aigit sync 跟上`）。只有真的卡住（`conflict`/`unrelated`/`bad_ref`/`apart`、一次 `sync` 或自动追平失败、`catch_up_error`、或落后满一天）才进 `警报：` 段（`alarm: true`）。mirror 状态只在一处格式化（`mirror_line`），每条命令（含 `status`/`sync`/`publish`/`land`）只输出一次，`sync`/`publish` 不出空的 `警报：` 块。
 
@@ -93,16 +93,16 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 - **被没提交的修改挡住：不算冲突。** 主干改到的文件，正是这个目录里没提交、正在改的文件，或有未跟踪文件、被 git 忽略的文件挡在主干新增文件的位置上：文件没法更新（也不盖掉被忽略的文件），钩子不动这个提交。它照“两边都动了”进主干（合得起来就加一个合并提交）；这个目录的文件等那些修改提交了再跟上，`status` 里说明，和现在一样。
 - **不做的时候。** 提交要签名的仓库（`commit.gpgsign`）或这个提交本身带签名头（如 `git commit -S`）：重做一遍就没有签名了，不动。合并提交或根提交（不是恰好一个父提交）、正在 `rebase`、`cherry-pick`、`merge`、`revert`、`sequencer`、`bisect`（或并入主干做到一半）的时候不动（注：单提交 `cherry-pick` 冲突后解决再提交时，git 会在调用 `post-commit` 前清掉 `CHERRY_PICK_HEAD`，此时已与普通提交无异）。aigit 自己启动的 git 叫起它时（带着 `AIGIT_NESTED`）不动（见 `workdir.md` 里“在 git 的 hook 里运行 aigit”）。`branch.lock` 或目录锁被别处占着时照现有规则跳过，留给下一条命令。钩子出错只在标准错误里说一句，不让 `git commit` 失败。
 - **管不到的。** 不是在本机提交的、`git pull` 拉进来的提交不经过这个钩子，照“谁动了，怎么办”处理。
-- **不走队列。** 这样进主干的提交和以前一样，不问落地前的 hook，不记成落地。要让它们也过 hook，见 `not-doing.md`。
+- **不走队列。** 这样进主干的提交和以前一样，不问落地前的检查程序，不记成落地。要让它们也过检查程序，见 `not-doing.md`。
 - **为什么不在提交前做。** 提交前的钩子（`pre-commit`）里不能把主干并进来：git 开始提交时就定了父提交，钩子里 HEAD 一变，这次提交就失败（`cannot lock ref 'HEAD': is at … but expected …`，实测）。提交之后再改接，三种情况（主干改的是别的文件、同一处冲突、挡着没提交的修改）都实测过。
 
 ## 开关和报告
 
 - `git config aigit.follow false`：落地不再带动 `main` 分支，检出它的目录不会自己变，别的工作目录也不会（见 `workdir.md` 的“工作目录跟上主干”）；要跟上时在那里跑 `aigit sync`。git 这一边进主干不受这个开关影响。
 - `git config aigit.mainHook false`：`main` 分支上的主检出钩子（`post-commit`）不再做事（钩子还在），提交照“谁动了，怎么办”处理。
-- 对齐是每条命令开始时做的，只看不改的命令（`status`、`ls`、`show`）也做。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件。
+- 对齐是每条普通命令开始时做的，只看不改的普通命令（`status`、`ls`、`show`）也做（`aigit request` 原样转发，发请求前不顺手对齐）。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件。
 - 对齐这一步出了错（比如引用被别的程序锁着）：命令在标准错误里说一句，然后按主干现在的样子接着做，不因此失败。
-- `status`、`sync`、`merge`、`publish`、`land` 以及 `{"op":"main"}` 的 JSON 输出里有一项 `mirror`：`branch`（分支名）、`at`（分支在哪个提交）、`follow`（开关）、`state`、`reason`（结构化原因码，如被拒收时的 `landing_outside`）、`alarm`（是否真正卡住报警）、`behind_count`（落后主干几次落地）、`dir`（检出目录，受阻时给出）、`dirty`/`failed`、`paths`（冲突或被忽略的文件）、`why`（原因）、`since`（起始时间戳）。
+- `status`、`sync`、`merge`、`publish`、`land` 以及经 `aigit request` 发的 `{"protocol":2,"op":"main"}`（命令行层补上）的 JSON 输出里有一项 `mirror`：`branch`（分支名）、`at`（分支在哪个提交）、`follow`（开关）、`state`、`reason`（结构化原因码，如被拒收时的 `landing_outside`）、`alarm`（是否真正卡住报警）、`behind_count`（落后主干几次落地）、`dir`（检出目录，受阻时给出）、`dirty`/`failed`、`paths`（冲突或被忽略的文件）、`why`（原因）、`since`（起始时间戳）。
 
 | `state` | 意思 |
 |---|---|
@@ -117,21 +117,21 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## 用的人要知道的
 
-- **在 `main` 上用 git 提交的内容直接进主干，不问 hook。** hook 只管 aigit 的落地。要让进主干的内容都过 hook，就不在 `main` 上直接提交（在工作目录里改、走 `land`），或者在 git 那边拦（git 的 `pre-commit`、托管平台的分支保护）。本机在 `main` 上的提交会先被接到主干后面，见“在 `main` 分支上提交”。
+- **在 `main` 上用 git 提交的内容直接进主干，不问检查程序。** 检查程序只管 aigit 的落地。要让进主干的内容都过检查程序，就不在 `main` 上直接提交（在工作目录里改、走 `land`），或者在 git 那边拦（git 的 `pre-commit`、托管平台的分支保护）。本机在 `main` 上的提交会先被接到主干后面，见“在 `main` 分支上提交”。
 - **主干不再是一次落地一个提交的一条直线。** `main` 上用 git 做的提交、把两边接起来的合并提交也在主干上。落地记录仍然只认第一父提交这条线上的 aigit 落地提交。
 - **检出 `main` 的目录和没有命令在用的工作目录，文件会在别处落地之后自己更新**（那里自己的修改不动；主干改到了那里也改了的文件时，整个目录不动）。agent 两条命令之间读到的文件可能已经是并入之后的。不想这样就关掉 `aigit.follow`。
 - **被 git 忽略的文件不会被盖掉。** 落地的内容在某个位置新增了文件，而某个目录里那个位置上有个被忽略的文件（比如本机的配置）：那个目录不更新，`sync` 和 `status` 里说明是哪个文件。git 自己遇到这种情况是直接盖掉。
-- **那个目录里的 git hook 照常被叫到。** 带动分支调用 `git read-tree -m -u` 与 `git update-ref`，因此 git 会叫 `reference-transaction`（不会叫 `post-merge`，也不启动 `gc --auto`）。叫起它的是处理队列的那个程序：放开了队列的锁才去带分支，所以慢钩子不耽误后面的落地；钩子跑完后处理程序再看一次主干并补带到最新提交。hook 里不能直接运行 aigit，见 `workdir.md`。aigit 自己的 `pre-land` hook 里运行 `aigit land` 的规则见 `merge.md` 的“落地前问 hook”。
-- **在 `main` 上 `reset`、`commit --amend`、`rebase` 不会带着主干退回。** 退回的分支会被带回主干，改写分叉的照“两边都动了”合并或报冲突；要撤回或退回主干见“退回主干”。
+- **那个目录里的 git hook 照常被叫到。** 带动分支调用 `git read-tree -m -u` 与 `git update-ref`，因此 git 会叫 `reference-transaction`（不会叫 `post-merge`，也不启动 `gc --auto`）。叫起它的是排队的后台程序：放开了队列的锁才去带分支，所以慢钩子不耽误后面的落地；钩子跑完后排队的后台程序再看一次主干并补带到最新提交。git 钩子里不能直接运行 aigit，见 `workdir.md`。aigit 检查程序里运行 `aigit land` 的规则见 `merge.md` 的“落地前看结论与排队的后台程序”。
+- **在 `main` 上 `reset`、`commit --amend`、`rebase` 不会带着主干退回。** 退回的分支会被带回主干，改写分叉的照“两边都动了”合并或报冲突；要撤回或退回到某个提交见“退回主干”。
 - **推到托管平台**就是把 `aigit.main` 指定的那个分支推上去（默认是 `git push origin main`）；`git pull` 拉下来的提交和本地提交一样进主干。两边没对齐时（`aigit status` 会说），先解决再推。
-- **命令的回答没人读**（比如管道那头早早关了）：命令照样做完，该叫起的处理程序照样叫起。
+- **命令的回答没人读**（比如管道那头早早关了）：命令照样做完，该叫起的排队的后台程序照样叫起。
 - **把 `aigit.main` 改成另一个分支**：主干不动。新指定的分支落后于主干就被带上来；它有主干没有的提交，这些提交按“git 这一边动了”进主干。原来那个分支从此是个普通分支，aigit 不再管它。
 
 ## 退回主干
 
 主干只往前加，内核不改写主干的历史。要撤回一次落地用 `aigit revert <落地提交>`，要让主干回到某个提交的内容用 `aigit revert --to <提交>`（见 `merge.md` 的“撤回一次落地”“退回到某个提交”）。它们都在主干上加一个撤回提交，历史不改；被撤回的落地记成已撤回，各目录下次并主干时，被退掉的内容跟着从它们的文件里去掉。
 
-在 `main` 分支上用 git 做 `reset`、`commit --amend`、`rebase` 时，主干不跟着退回或改写：落到主干旧提交上的分支会被带回主干，和主干分叉的照“两边都动了”并成合并提交或记成 `conflict`（带落地说明行的拒收为 `landing_outside`）。下一条 aigit 命令对齐发现分支相对上次对齐位置被挪到了非后代位置时，在标准错误里说一次，每次挪动只说一次；后台程序不处理这种情形，留给下一条命令说：
+在 `main` 分支上用 git 做 `reset`、`commit --amend`、`rebase` 时，主干不跟着退回或改写：落到主干旧提交上的分支会被带回主干，和主干分叉的照“两边都动了”并成合并提交或记成 `conflict`（带落地说明行的拒收为 `landing_outside`）。下一条普通 aigit 命令对齐发现分支相对上次对齐位置被挪到了非后代位置时，在标准错误里说一次，每次挪动只说一次；排队的后台程序不处理这种情形，留给下一条命令说：
 
 ```text
 aigit: main 分支被退回或改写过（<旧 12 位> → <新 12 位>）。主干只往前加，不跟着退；要撤回落地用 aigit revert <落地提交>，要回到某个提交用 aigit revert --to <提交>。
@@ -139,11 +139,11 @@ aigit: main 分支被退回或改写过（<旧 12 位> → <新 12 位>）。主
 
 ## 为什么是两份
 
-为什么不直接把 `main` 分支当主干：最早就是那样做的。git 不会更新被检出的分支对应的文件：分支在检出它的目录底下被移动之后，那里的 `git status` 把落地的内容显示成反方向的已暂存修改，提交一次就把落地的内容撤掉了（实测）。为了不出这种事，处理程序每次推进主干前要先把那个目录从分支上取下来，推进后再把新内容并进它的文件、挂回分支。这一套有约 390 行代码、2 条已知的空当，每次落地多起 7 个 git，处理程序还要在落地的半路上改别人目录里的文件和 HEAD。
+为什么不直接把 `main` 分支当主干：最早就是那样做的。git 不会更新被检出的分支对应的文件：分支在检出它的目录底下被移动之后，那里的 `git status` 把落地的内容显示成反方向的已暂存修改，提交一次就把落地的内容撤掉了（实测）。为了不出这种事，排队的后台程序每次推进主干前要先把那个目录从分支上取下来，推进后再把新内容并进它的文件、挂回分支。这一套有约 390 行代码、2 条已知的空当，每次落地多起 7 个 git，排队的后台程序还要在落地的半路上改别人目录里的文件和 HEAD。
 
 为什么不让 `main` 分支归检出它的目录自己管（上一版的做法：在那里跑 `aigit sync` 才跟上）：用 git 的人和工具看到的 `main` 落后于主干，`git push`、`git clone` 拿到的不是落地后的内容；在 `main` 上的提交还要另走一次 `land`。
 
-现在的做法：主干是自己的引用，处理程序落地时只动它，不等任何目录。带动 `main` 分支放在落地之后，在 `branch.lock` 内经 `read-tree -m -u`、双核 `<gitdir>/HEAD` 与带期望旧值的 `update-ref` 推进（竞态时回滚），带不成也不影响落地。
+现在的做法：主干是自己的引用，推进主干时只动它，不等任何目录。带动 `main` 分支放在落地之后，在 `branch.lock` 内经 `read-tree -m -u`、双核 `<gitdir>/HEAD` 与带期望旧值的 `update-ref` 推进（竞态时退回），带不成也不影响落地。
 
 ## 把用 git 做的提交并进主干：`advance`
 

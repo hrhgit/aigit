@@ -1,6 +1,6 @@
 # 速度
 
-2026-12-05 实测。Linux：正式版程序、2 万个文件的仓库、放在内存盘、没装 hook，每个目录每次改一个文件然后 `land`，仓库自己的检出在主干分支上。“优化前”是提交 641a673；“现在”是修完外部审核发现的问题之后（提交 d29ba08）重测的。
+2026-12-05 实测。Linux：正式版程序、2 万个文件的仓库、放在内存盘、没装 hook，每个目录每次改一个文件然后 `land`，仓库自己的检出在 `main` 分支上。“优化前”是提交 641a673；“现在”是修完外部审核发现的问题之后（提交 d29ba08）重测的。
 
 | | 优化前 | 现在 |
 |---|---|---|
@@ -30,4 +30,4 @@
 | `first-parent.md` | 第一父提交线单遍遍历与队列 `kind` 列 |
 | `loose-refs.md` | 常驻松散引用直读（跳过重复刷新 `packed-refs`） |
 
-aigit-plus 插件的实测在 `../../plus/performance/`（`graph.md`、`readfs.md`）。
+aigit-plus 插件的实测在 `../../plus/performance/graph.md`、`../../plus/performance/readfs.md`。
