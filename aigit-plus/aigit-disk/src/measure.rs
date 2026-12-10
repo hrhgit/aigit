@@ -1,0 +1,234 @@
+//! 量一块缓存及目录树大小：不跟软链接，实际磁盘占用，硬链接按身份只算一次，
+//! 记下所有文件和目录（含根）修改时间的最大值，检测内部是否挂载了别的文件系统。
+
+use crate::find::CacheCandidate;
+use aigit_plugin_kit::platform;
+use std::collections::HashSet;
+use std::fs::{self, Metadata};
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+/// 量完的一块缓存。
+#[derive(Debug, Clone)]
+pub struct MeasuredCache {
+    pub candidate: CacheCandidate,
+    pub bytes: u64,
+    pub files: u64,
+    /// 块内所有文件与目录（含根）修改时间的最大值（Unix 秒）。
+    pub written: i64,
+    /// 遍历时是否碰到与根不在同一文件系统的子目录。
+    pub has_mount: bool,
+}
+
+/// 一棵目录树或文件清单的占用统计（供 `du` 统计 tracked / ignored / untracked / center）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeStats {
+    pub bytes: u64,
+    pub files: u64,
+}
+
+/// 纯函数：判断子目录是否落在与缓存根目录不同的文件系统上。
+pub fn is_different_fs(root_fs: Option<u64>, entry_fs: Option<u64>) -> bool {
+    matches!((root_fs, entry_fs), (Some(a), Some(b)) if a != b)
+}
+
+/// 从 `Metadata` 取修改时间（Unix 秒）。
+pub fn mtime_secs(meta: &Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+}
+
+fn add_file_usage(meta: &Metadata, seen: &mut HashSet<(u64, u64)>, stats: &mut TreeStats) {
+    stats.files += 1;
+    let info = platform::file_disk_info(meta);
+    if let Some((dev, ino, nlink)) = info.hardlink
+        && nlink > 1
+        && !seen.insert((dev, ino))
+    {
+        return;
+    }
+    stats.bytes = stats.bytes.saturating_add(info.disk_bytes);
+}
+
+/// 量一块缓存；若在发现后已被删掉（`NotFound`）则返回 `None`。
+pub fn measure_cache(candidate: CacheCandidate) -> Option<MeasuredCache> {
+    let root_meta = fs::symlink_metadata(&candidate.path).ok()?;
+    let mut written = mtime_secs(&root_meta);
+
+    // 根是软链接：不跟着往里量，也不动。
+    if candidate.is_symlink || root_meta.file_type().is_symlink() {
+        let mut cand = candidate;
+        cand.is_symlink = true;
+        return Some(MeasuredCache {
+            candidate: cand,
+            bytes: 0,
+            files: 0,
+            written,
+            has_mount: false,
+        });
+    }
+
+    let root_fs = platform::file_disk_info(&root_meta).fs_id;
+    let mut stats = TreeStats::default();
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut has_mount = false;
+
+    let mut stack = vec![candidate.path.clone()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            written = written.max(mtime_secs(&meta));
+            let ft = meta.file_type();
+            if ft.is_dir() {
+                let entry_fs = platform::file_disk_info(&meta).fs_id;
+                if is_different_fs(root_fs, entry_fs) {
+                    has_mount = true;
+                    continue;
+                }
+                stack.push(path);
+            } else {
+                add_file_usage(&meta, &mut seen, &mut stats);
+            }
+        }
+    }
+
+    Some(MeasuredCache {
+        candidate,
+        bytes: stats.bytes,
+        files: stats.files,
+        written,
+        has_mount,
+    })
+}
+
+/// 量单个路径（文件、软链接或目录），跳过 `exclude_dirs` 中已另算的目录子树。
+pub fn measure_path_excluding(path: &Path, exclude_dirs: &[PathBuf]) -> TreeStats {
+    let Ok(root_meta) = fs::symlink_metadata(path) else {
+        return TreeStats::default();
+    };
+    let mut stats = TreeStats::default();
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    if !root_meta.file_type().is_dir() {
+        add_file_usage(&root_meta, &mut seen, &mut stats);
+        return stats;
+    }
+    let root_fs = platform::file_disk_info(&root_meta).fs_id;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if exclude_dirs.iter().any(|ex| ex == &dir) {
+            continue;
+        }
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if exclude_dirs.iter().any(|ex| ex == &p) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_dir() {
+                let entry_fs = platform::file_disk_info(&meta).fs_id;
+                if is_different_fs(root_fs, entry_fs) {
+                    continue;
+                }
+                stack.push(p);
+            } else {
+                add_file_usage(&meta, &mut seen, &mut stats);
+            }
+        }
+    }
+    stats
+}
+
+/// 量一组相对路径文件（用于 `du` 的 tracked / untracked）。
+pub fn measure_rel_files(root: &Path, rels: &[String]) -> TreeStats {
+    let mut stats = TreeStats::default();
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    for rel in rels {
+        let p = root.join(rel);
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            add_file_usage(&meta, &mut seen, &mut stats);
+        }
+    }
+    stats
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::find::{CacheScope, CacheWhy};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let p = std::env::temp_dir().join(format!(
+            "aigit-disk-measure-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn different_fs_detection_works() {
+        assert!(is_different_fs(Some(1), Some(2)));
+        assert!(!is_different_fs(Some(1), Some(1)));
+        assert!(!is_different_fs(None, Some(2)));
+        assert!(!is_different_fs(Some(1), None));
+    }
+
+    #[test]
+    fn measure_cache_dedups_hardlinks_and_does_not_follow_symlinks() {
+        let root = tmp_dir("hl");
+        let cache = root.join("cache");
+        let outside = root.join("outside");
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let big = outside.join("big.bin");
+        fs::write(&big, vec![b'a'; 65_536]).unwrap();
+
+        let f1 = cache.join("a.bin");
+        let f2 = cache.join("b.bin");
+        fs::write(&f1, vec![b'x'; 8192]).unwrap();
+        fs::hard_link(&f1, &f2).unwrap();
+
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, cache.join("link-out")).unwrap();
+
+        let cand = CacheCandidate {
+            path: cache.clone(),
+            why: CacheWhy::Tag,
+            scope: CacheScope::Worktree(root.clone()),
+            is_symlink: false,
+        };
+        let m = measure_cache(cand).unwrap();
+        assert!(!m.has_mount);
+        #[cfg(unix)]
+        {
+            // a.bin 和 b.bin 是同一个硬链接，只算一次（不大于 ~16KB，远小于 outside 的 64KB）。
+            let one = platform::file_disk_info(&fs::symlink_metadata(&f1).unwrap()).disk_bytes;
+            assert!(m.bytes < 65_536, "should not follow symlink: {}", m.bytes);
+            assert!(m.bytes <= one + 4096, "hardlink counted twice: {}", m.bytes);
+            assert_eq!(m.files, 3); // a.bin, b.bin, link-out
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

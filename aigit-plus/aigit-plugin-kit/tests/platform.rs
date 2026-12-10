@@ -428,3 +428,65 @@ fn hostname_and_shell_command_work() {
     assert!(with_args.status.success());
     assert_eq!(String::from_utf8_lossy(&with_args.stdout), "a b:c");
 }
+
+#[test]
+fn fs_space_and_file_disk_info_report_usage_and_hardlinks() {
+    let root = temp_root("space");
+    let sp = platform::fs_space(&root).expect("fs_space on temp dir");
+    assert!(sp.total > 0, "total should be > 0: {sp:?}");
+    assert!(sp.free <= sp.total, "free <= total: {sp:?}");
+
+    let f1 = root.join("data.bin");
+    let f2 = root.join("data-link.bin");
+    fs::write(&f1, vec![b'x'; 8192]).unwrap();
+    fs::hard_link(&f1, &f2).unwrap();
+
+    let m1 = fs::symlink_metadata(&f1).unwrap();
+    let m2 = fs::symlink_metadata(&f2).unwrap();
+    let info1 = platform::file_disk_info(&m1);
+    let info2 = platform::file_disk_info(&m2);
+    assert!(info1.disk_bytes >= 8192, "info1={info1:?}");
+
+    #[cfg(unix)]
+    {
+        let (dev1, ino1, nlink1) = info1.hardlink.expect("unix hardlink");
+        let (dev2, ino2, nlink2) = info2.hardlink.expect("unix hardlink");
+        assert_eq!((dev1, ino1), (dev2, ino2));
+        assert_eq!(nlink1, 2);
+        assert_eq!(nlink2, 2);
+        assert_eq!(info1.fs_id, Some(sp.fs_id));
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn process_table_includes_self_and_open_file_on_linux() {
+    let root = temp_root("procs");
+    let marker = root.join("held-open.txt");
+    let _file = fs::File::create(&marker).unwrap();
+    let marker_canon = fs::canonicalize(&marker).unwrap();
+    let self_pid = std::process::id();
+
+    if platform::supports_process_table() {
+        let table = platform::list_processes().expect("linux process table");
+        let me = table
+            .procs
+            .iter()
+            .find(|p| p.pid == self_pid)
+            .expect("current process must appear in process table");
+        assert!(me.start_time > 0, "start_time={}", me.start_time);
+        assert!(me.cwd.is_some(), "cwd should be readable");
+        assert!(me.exe.is_some(), "exe should be readable");
+        assert!(
+            me.open_files.iter().any(|p| p == &marker_canon),
+            "open marker file {} not in {:?}",
+            marker_canon.display(),
+            me.open_files
+        );
+    } else {
+        assert!(platform::list_processes().is_none());
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

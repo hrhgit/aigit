@@ -9,6 +9,12 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
+mod procs;
+mod space;
+
+pub use procs::{ProcessInfo, ProcessTable, is_wsl, list_processes, supports_process_table};
+pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io;

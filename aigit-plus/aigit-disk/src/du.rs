@@ -1,0 +1,458 @@
+//! `aigit disk du`：统计每个工作目录和中心数据目录的占用，复用 `sweep` 的同一套找、量、判断逻辑。
+
+use crate::config::Config;
+use crate::find::{self, WorktreeScan};
+use crate::inuse::{self, Verdict};
+use crate::measure::{self, MeasuredCache, TreeStats};
+use crate::space::SpaceTracker;
+use crate::sweep::{self, CacheReport};
+use crate::{Repo, Result, format_age, format_bytes, now};
+use aigit_plugin_kit::fsutil::{DirMap, normalize_path};
+use aigit_plugin_kit::{aigit, git, platform};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+struct GroupedCaches {
+    cleanable_bytes: u64,
+    total_caches: u64,
+    wt_caches: HashMap<PathBuf, Vec<CacheReport>>,
+    wt_cache_paths: HashMap<PathBuf, Vec<PathBuf>>,
+    center_caches: Vec<CacheReport>,
+}
+
+fn group_evaluated(evaluated: Vec<(MeasuredCache, Verdict)>) -> GroupedCaches {
+    let mut g = GroupedCaches {
+        cleanable_bytes: 0,
+        total_caches: 0,
+        wt_caches: HashMap::new(),
+        wt_cache_paths: HashMap::new(),
+        center_caches: Vec::new(),
+    };
+    for (m, v) in evaluated {
+        g.total_caches = g.total_caches.saturating_add(m.bytes);
+        if v.is_clean() {
+            g.cleanable_bytes = g.cleanable_bytes.saturating_add(m.bytes);
+        }
+        let report = CacheReport::from_measured(&m, &v);
+        match &m.candidate.scope {
+            find::CacheScope::Worktree(wt) => {
+                let key = normalize_path(wt);
+                g.wt_cache_paths
+                    .entry(key.clone())
+                    .or_default()
+                    .push(m.candidate.path.clone());
+                g.wt_caches.entry(key).or_default().push(report);
+            }
+            find::CacheScope::Center { .. } => g.center_caches.push(report),
+        }
+    }
+    g.center_caches.sort_by(|a, b| a.path.cmp(&b.path));
+    g
+}
+
+fn build_dir_row(
+    repo: &Repo,
+    wt: &WorktreeScan,
+    main_commit: Option<&str>,
+    changes_by_dir: &DirMap<Option<String>>,
+    held_map: &DirMap<bool>,
+    caches: Vec<CacheReport>,
+    exclude_dirs: &[PathBuf],
+) -> Result<(Value, u64, u64, u64)> {
+    let change = changes_by_dir.get(&wt.path).cloned().flatten();
+    let held = held_map.get(&wt.path).copied().unwrap_or(false);
+    let clean = is_worktree_clean(&wt.path)?;
+    let in_trunk = is_head_in_trunk(repo, &wt.path, main_commit)?;
+    let tracked = measure_tracked(&wt.path)?;
+    let (ignored, ignored_top) = measure_ignored(wt, exclude_dirs);
+    let untracked = measure_untracked(&wt.path)?;
+
+    let row = json!({
+        "dir": wt.path.to_string_lossy(),
+        "branch": wt.branch,
+        "change": change,
+        "held": held,
+        "clean": clean,
+        "in_trunk": in_trunk,
+        "tracked": {"bytes": tracked.bytes, "files": tracked.files},
+        "caches": caches,
+        "ignored": {
+            "bytes": ignored.bytes,
+            "files": ignored.files,
+            "top": ignored_top,
+        },
+        "untracked": {"bytes": untracked.bytes, "files": untracked.files},
+    });
+    Ok((row, tracked.bytes, ignored.bytes, untracked.bytes))
+}
+
+/// 收集 `aigit disk du --json` 的完整报告。
+pub fn collect(repo: &Repo) -> Result<Value> {
+    let cfg = Config::load(repo)?;
+    let discover = find::discover_all(repo, &cfg)?;
+    let procs = platform::list_processes();
+    let changes_by_dir = query_aigit_changes(repo);
+    let main_commit = repo.main_commit()?;
+
+    let mut held_map: DirMap<bool> = DirMap::new();
+    let mut all_measured: Vec<MeasuredCache> = Vec::new();
+    for wt in &discover.worktrees {
+        held_map.insert(wt.path.clone(), inuse::is_worktree_held(&wt.path)?);
+        for c in &wt.caches {
+            if let Some(m) = measure::measure_cache(c.clone()) {
+                all_measured.push(m);
+            }
+        }
+    }
+    for c in &discover.center_caches {
+        if let Some(m) = measure::measure_cache(c.clone()) {
+            all_measured.push(m);
+        }
+    }
+
+    let mut tracker = SpaceTracker::new(true);
+    for wt in &discover.worktrees {
+        tracker.register_path(&wt.path);
+    }
+    if repo.data_dir.is_dir() {
+        tracker.register_path(&repo.data_dir);
+    }
+    for m in &all_measured {
+        tracker.register_path(&m.candidate.path);
+    }
+    tracker.register_path(&repo.common_dir);
+    let fs_before = tracker.snapshots(&cfg);
+
+    let evaluated = sweep::evaluate_plan(
+        all_measured,
+        &cfg,
+        procs.as_ref(),
+        &held_map,
+        &mut tracker,
+        false,
+        now(),
+    );
+    let mut grouped = group_evaluated(evaluated);
+
+    let (mut total_tracked, mut total_ignored, mut total_untracked) = (0u64, 0u64, 0u64);
+    let mut dir_rows: Vec<Value> = Vec::with_capacity(discover.worktrees.len());
+    for wt in &discover.worktrees {
+        let key = normalize_path(&wt.path);
+        let mut caches = grouped.wt_caches.remove(&key).unwrap_or_default();
+        caches.sort_by(|a, b| a.path.cmp(&b.path));
+        let exclude_dirs = grouped.wt_cache_paths.remove(&key).unwrap_or_default();
+        let (row, tr, ig, un) = build_dir_row(
+            repo,
+            wt,
+            main_commit.as_deref(),
+            &changes_by_dir,
+            &held_map,
+            caches,
+            &exclude_dirs,
+        )?;
+        total_tracked = total_tracked.saturating_add(tr);
+        total_ignored = total_ignored.saturating_add(ig);
+        total_untracked = total_untracked.saturating_add(un);
+        dir_rows.push(row);
+    }
+
+    let center_bytes = if repo.data_dir.is_dir() {
+        measure::measure_path_excluding(&repo.data_dir, &[]).bytes
+    } else {
+        0
+    };
+    let filesystems: Vec<Value> = fs_before
+        .iter()
+        .map(|f| {
+            json!({
+                "path": f.path.to_string_lossy(),
+                "total": f.total,
+                "free": f.free,
+                "tight": f.tight,
+            })
+        })
+        .collect();
+    let notes = build_notes(
+        platform::is_wsl(),
+        cfg.max_size.is_some(),
+        procs.as_ref().map(|p| p.skipped),
+    );
+
+    Ok(json!({
+        "ok": true,
+        "dirs": dir_rows,
+        "center": {
+            "dir": repo.data_dir.to_string_lossy(),
+            "bytes": center_bytes,
+            "caches": grouped.center_caches,
+        },
+        "filesystems": filesystems,
+        "totals": {
+            "tracked": total_tracked,
+            "caches": grouped.total_caches,
+            "ignored": total_ignored,
+            "untracked": total_untracked,
+            "cleanable": grouped.cleanable_bytes,
+        },
+        "notes": notes,
+    }))
+}
+
+pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize>) -> Vec<String> {
+    let mut notes = Vec::new();
+    if is_wsl && !has_max_size {
+        notes.push(
+            "当前运行在 WSL 中且未设 aigit-disk.maxSize：虚拟盘看到的剩余空间可能大于宿主机实际剩余，建议设置 aigit-disk.maxSize".into(),
+        );
+    }
+    match procs_skipped {
+        Some(n) if n > 0 => {
+            notes.push(format!(
+                "读取进程表时跳过了 {n} 个无权限访问的进程（通常是其他用户或内核进程）"
+            ));
+        }
+        Some(_) => {}
+        None => {
+            notes.push("当前系统不支持读取进程表，仅能按写入时间与占位判断".into());
+        }
+    }
+    notes
+}
+
+fn query_aigit_changes(repo: &Repo) -> DirMap<Option<String>> {
+    let mut map = DirMap::new();
+    if !repo.data_dir.is_dir() {
+        return map;
+    }
+    let Some((true, val)) = aigit::json(&repo.common_dir, &["dirs", "--json"]) else {
+        return map;
+    };
+    let Some(dirs) = val["dirs"].as_array() else {
+        return map;
+    };
+    for item in dirs {
+        let Some(dir) = item["dir"].as_str() else {
+            continue;
+        };
+        let change = item["change"].as_str().map(str::to_string);
+        map.insert(PathBuf::from(dir), change);
+    }
+    map
+}
+
+fn is_worktree_clean(wt: &Path) -> Result<bool> {
+    let mut cmd = git::command(wt);
+    cmd.args(["status", "--porcelain"]);
+    let out = git::output(&mut cmd, None)?
+        .checked(|| format!("git -C {} status --porcelain", wt.display()))?;
+    Ok(out.stdout.is_empty())
+}
+
+fn is_head_in_trunk(repo: &Repo, wt: &Path, main_commit: Option<&str>) -> Result<bool> {
+    let Some(main) = main_commit else {
+        return Ok(false);
+    };
+    let mut head_cmd = git::command(wt);
+    head_cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    let head_out = git::output(&mut head_cmd, None)?;
+    if head_out.code != 0 {
+        return Ok(false);
+    }
+    let head = head_out.text();
+    if head.is_empty() {
+        return Ok(false);
+    }
+    let out = repo.run(&["merge-base", "--is-ancestor", &head, main])?;
+    Ok(out.code == 0)
+}
+
+fn measure_tracked(wt: &Path) -> Result<TreeStats> {
+    let mut cmd = git::command(wt);
+    cmd.args(["ls-files", "-z"]);
+    let out =
+        git::output(&mut cmd, None)?.checked(|| format!("git -C {} ls-files -z", wt.display()))?;
+    Ok(measure::measure_rel_files(wt, &out.records()))
+}
+
+fn measure_untracked(wt: &Path) -> Result<TreeStats> {
+    let mut cmd = git::command(wt);
+    cmd.args(["ls-files", "--others", "--exclude-standard", "-z"]);
+    let out = git::output(&mut cmd, None)?.checked(|| {
+        format!(
+            "git -C {} ls-files --others --exclude-standard -z",
+            wt.display()
+        )
+    })?;
+    Ok(measure::measure_rel_files(wt, &out.records()))
+}
+
+fn measure_ignored(wt: &WorktreeScan, cache_paths: &[PathBuf]) -> (TreeStats, Vec<Value>) {
+    let mut total = TreeStats::default();
+    let mut per_entry: Vec<(String, u64)> = Vec::new();
+    for entry in &wt.ignored_entries {
+        if cache_paths.iter().any(|c| c == &entry.abs) {
+            continue;
+        }
+        let st = measure::measure_path_excluding(&entry.abs, cache_paths);
+        if st.files == 0 && st.bytes == 0 && entry.is_dir {
+            // 若该被忽略目录里的所有文件都在子缓存里，则不再算入“其它被忽略的”。
+            let has_nested_cache = cache_paths.iter().any(|c| c.starts_with(&entry.abs));
+            if has_nested_cache {
+                continue;
+            }
+        }
+        total.bytes = total.bytes.saturating_add(st.bytes);
+        total.files = total.files.saturating_add(st.files);
+        per_entry.push((entry.abs.to_string_lossy().into_owned(), st.bytes));
+    }
+    per_entry.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    per_entry.truncate(5);
+    let top = per_entry
+        .into_iter()
+        .map(|(path, bytes)| json!({"path": path, "bytes": bytes}))
+        .collect();
+    (total, top)
+}
+
+/// 渲染给人看的 `du` 文字版。
+pub fn render(report: &Value) -> String {
+    let now_secs = now();
+    let mut lines = Vec::new();
+
+    if let Some(dirs) = report["dirs"].as_array() {
+        for d in dirs {
+            let dir = d["dir"].as_str().unwrap_or("");
+            let branch = d["branch"].as_str().unwrap_or("(游离)");
+            let tracked = d["tracked"]["bytes"].as_u64().unwrap_or(0);
+            let ignored = d["ignored"]["bytes"].as_u64().unwrap_or(0);
+            let untracked = d["untracked"]["bytes"].as_u64().unwrap_or(0);
+            let caches = d["caches"].as_array().map_or(&[][..], Vec::as_slice);
+            let cache_sum: u64 = caches
+                .iter()
+                .map(|c| c["bytes"].as_u64().unwrap_or(0))
+                .sum();
+
+            let mut flags = Vec::new();
+            if d["held"] == true {
+                flags.push("占位中");
+            }
+            if d["change"].is_string() {
+                flags.push("有改动");
+            }
+            if d["clean"] == false {
+                flags.push("未提交");
+            }
+            if d["in_trunk"] == true {
+                flags.push("已在主干");
+            }
+            let flag_str = if flags.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", flags.join("、"))
+            };
+            lines.push(format!(
+                "{dir} ({branch}){flag_str}：检出 {}，缓存 {}，其它忽略 {}，未跟踪 {}",
+                format_bytes(tracked),
+                format_bytes(cache_sum),
+                format_bytes(ignored),
+                format_bytes(untracked),
+            ));
+            for c in caches {
+                lines.push(render_cache_line(c, now_secs));
+            }
+        }
+    }
+
+    let center_dir = report["center"]["dir"].as_str().unwrap_or("");
+    let center_bytes = report["center"]["bytes"].as_u64().unwrap_or(0);
+    let center_caches = report["center"]["caches"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    lines.push(format!(
+        "中心数据目录 {center_dir}：共 {}（{} 块缓存）",
+        format_bytes(center_bytes),
+        center_caches.len()
+    ));
+    for c in center_caches {
+        lines.push(render_cache_line(c, now_secs));
+    }
+
+    let t = &report["totals"];
+    lines.push(format!(
+        "合计：检出 {}，缓存 {}（可清 {}），其它忽略 {}，未跟踪 {}",
+        format_bytes(t["tracked"].as_u64().unwrap_or(0)),
+        format_bytes(t["caches"].as_u64().unwrap_or(0)),
+        format_bytes(t["cleanable"].as_u64().unwrap_or(0)),
+        format_bytes(t["ignored"].as_u64().unwrap_or(0)),
+        format_bytes(t["untracked"].as_u64().unwrap_or(0)),
+    ));
+
+    if let Some(fss) = report["filesystems"].as_array() {
+        for f in fss {
+            let path = f["path"].as_str().unwrap_or("");
+            let free = f["free"].as_u64().unwrap_or(0);
+            let total = f["total"].as_u64().unwrap_or(0);
+            let tight = if f["tight"] == true { " [紧]" } else { "" };
+            lines.push(format!(
+                "文件系统 {path}：剩 {} / 共 {}{tight}",
+                format_bytes(free),
+                format_bytes(total)
+            ));
+        }
+    }
+
+    if let Some(notes) = report["notes"].as_array() {
+        for n in notes {
+            if let Some(s) = n.as_str() {
+                lines.push(format!("提示：{s}"));
+            }
+        }
+    }
+
+    lines.join("\n")
+}
+
+fn render_cache_line(c: &Value, now_secs: i64) -> String {
+    let path = c["path"].as_str().unwrap_or("");
+    let bytes = c["bytes"].as_u64().unwrap_or(0);
+    let written = c["written"].as_i64().unwrap_or(0);
+    let verdict = c["verdict"].as_str().unwrap_or("keep");
+    let reason = c["reason"].as_str();
+    let pids: Vec<u32> = c["pids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+        .collect();
+    let action = if verdict == Verdict::Clean.verdict_str() {
+        "可清".to_string()
+    } else {
+        format!("留（{}）", inuse::describe_reason(reason, &pids))
+    };
+    format!(
+        "  缓存 {path}：{}，{}，{action}",
+        format_bytes(bytes),
+        format_age(now_secs, written),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_notes;
+
+    #[test]
+    fn notes_report_wsl_without_max_size_and_skipped_procs() {
+        let n1 = build_notes(true, false, Some(12));
+        assert_eq!(n1.len(), 2);
+        assert!(n1[0].contains("WSL") && n1[0].contains("maxSize"));
+        assert!(n1[1].contains("12"));
+
+        let n2 = build_notes(true, true, Some(0));
+        assert!(n2.is_empty());
+
+        let n3 = build_notes(false, false, None);
+        assert_eq!(n3.len(), 1);
+        assert!(n3[0].contains("进程表"));
+    }
+}

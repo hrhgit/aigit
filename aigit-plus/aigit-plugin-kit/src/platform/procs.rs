@@ -1,0 +1,314 @@
+//! 进程表快照与 WSL 检测（由 `platform/mod.rs` 导出）。
+//!
+//! Linux 从 `/proc` 读取进程表；macOS 与 Windows 暂返回 `None`（不加额外依赖、不起外部程序）。
+
+use std::path::PathBuf;
+
+/// 进程表中的单条进程信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    /// 启动时间（Unix 秒）。
+    pub start_time: i64,
+    /// 程序文件路径（`/proc/<pid>/exe`）。
+    pub exe: Option<PathBuf>,
+    /// 当前工作目录（`/proc/<pid>/cwd`）。
+    pub cwd: Option<PathBuf>,
+    /// 打开的文件及映射进来的文件路径（已去重）。
+    pub open_files: Vec<PathBuf>,
+}
+
+/// 一次进程表快照。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTable {
+    pub procs: Vec<ProcessInfo>,
+    /// 因权限不足未能完整读取的进程数（通常是其它用户的进程）。
+    pub skipped: usize,
+}
+
+/// 当前平台是否能读取进程表（不扫 `/proc`，供只读状态快速查询）。
+pub fn supports_process_table() -> bool {
+    imp::supports_process_table()
+}
+
+/// 读取当前进程表快照；当前系统不支持时返回 `None`。
+pub fn list_processes() -> Option<ProcessTable> {
+    imp::list_processes()
+}
+
+/// 当前是否运行在 WSL 环境里（Linux 上检查 `/proc/version` 是否含 `microsoft`）。
+pub fn is_wsl() -> bool {
+    imp::is_wsl()
+}
+
+/// 纯函数：判断 `/proc/version` 文本是否表明运行在 WSL。
+pub(crate) fn is_wsl_version(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("microsoft")
+}
+
+/// 从 `/proc/stat` 提取 `btime`（系统启动的 Unix 秒数）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_btime(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("btime ") {
+            return rest.trim().parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+/// 从 `/proc/<pid>/stat` 提取 `(state, ppid, starttime_ticks)`。
+/// 进程名 `comm` 允许含空格和 `)`，因此以最后一个 `)` 分隔。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_stat(content: &str) -> Option<(char, u32, u64)> {
+    let (_, after_comm) = content.rsplit_once(')')?;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    // 字段 3 为 state（索引 0）、字段 4 为 ppid（索引 1），字段 22 为 starttime（索引 19）。
+    // 已经消耗了索引 0 与 1，再跳过 17 项拿到索引 19。
+    let starttime = fields.nth(17)?.parse::<u64>().ok()?;
+    Some((state, ppid, starttime))
+}
+
+/// 从 `/proc/<pid>/maps` 提取所有映射的文件路径（仅以 `/` 开头的真实路径）。
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_proc_maps(content: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let Some(path) = maps_line_path(line) else {
+            continue;
+        };
+        if path.starts_with('/') {
+            out.push(strip_deleted_suffix(PathBuf::from(path)));
+        }
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn maps_line_path(line: &str) -> Option<&str> {
+    let mut rest = line;
+    for _ in 0..5 {
+        rest = rest.trim_start_matches([' ', '\t']);
+        let end = rest.find([' ', '\t'])?;
+        rest = &rest[end..];
+    }
+    let path = rest.trim_start_matches([' ', '\t']);
+    (!path.is_empty()).then_some(path)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn strip_deleted_suffix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    match s.strip_suffix(" (deleted)") {
+        Some(clean) if !clean.is_empty() => PathBuf::from(clean),
+        _ => path,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{
+        ProcessInfo, ProcessTable, is_wsl_version, parse_proc_btime, parse_proc_maps,
+        parse_proc_stat, strip_deleted_suffix,
+    };
+    use std::collections::HashSet;
+    use std::fs;
+    use std::io::{self, ErrorKind};
+    use std::path::{Path, PathBuf};
+    use std::sync::OnceLock;
+
+    pub fn supports_process_table() -> bool {
+        Path::new("/proc").is_dir()
+    }
+
+    pub fn is_wsl() -> bool {
+        fs::read_to_string("/proc/version")
+            .ok()
+            .is_some_and(|s| is_wsl_version(&s))
+    }
+
+    fn boot_time_and_ticks() -> Option<(u64, u64)> {
+        static INFO: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+        *INFO.get_or_init(|| {
+            let stat = fs::read_to_string("/proc/stat").ok()?;
+            let btime = parse_proc_btime(&stat)?;
+            // SAFETY: `sysconf(_SC_CLK_TCK)` is thread-safe and reads a kernel constant.
+            let raw_hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            let hz = u64::try_from(raw_hz).ok().filter(|&v| v > 0)?;
+            Some((btime, hz))
+        })
+    }
+
+    fn is_gone(err: &io::Error) -> bool {
+        err.kind() == ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH)
+    }
+
+    fn is_denied(err: &io::Error) -> bool {
+        err.kind() == ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+    }
+
+    enum ReadOutcome<T> {
+        Ok(T),
+        Denied,
+        Gone,
+    }
+
+    fn read_link_path(path: &Path) -> ReadOutcome<Option<PathBuf>> {
+        match fs::read_link(path) {
+            Ok(target) => ReadOutcome::Ok(Some(strip_deleted_suffix(target))),
+            Err(e) if is_denied(&e) => ReadOutcome::Denied,
+            Err(e) if is_gone(&e) => ReadOutcome::Ok(None),
+            Err(_) => ReadOutcome::Ok(None),
+        }
+    }
+
+    fn read_process(pid: u32, btime: u64, hz: u64) -> ReadOutcome<Option<ProcessInfo>> {
+        let base = PathBuf::from(format!("/proc/{pid}"));
+        let stat_text = match fs::read_to_string(base.join("stat")) {
+            Ok(s) => s,
+            Err(e) if is_denied(&e) => return ReadOutcome::Denied,
+            Err(e) if is_gone(&e) => return ReadOutcome::Gone,
+            Err(_) => return ReadOutcome::Gone,
+        };
+        let Some((state, ppid, start_ticks)) = parse_proc_stat(&stat_text) else {
+            return ReadOutcome::Ok(None);
+        };
+        if matches!(state, 'Z' | 'X') {
+            return ReadOutcome::Ok(None);
+        }
+        let start_time = i64::try_from(btime.saturating_add(start_ticks / hz)).unwrap_or(i64::MAX);
+
+        let exe = match read_link_path(&base.join("exe")) {
+            ReadOutcome::Ok(p) => p,
+            ReadOutcome::Denied => return ReadOutcome::Denied,
+            ReadOutcome::Gone => return ReadOutcome::Gone,
+        };
+        let cwd = match read_link_path(&base.join("cwd")) {
+            ReadOutcome::Ok(p) => p,
+            ReadOutcome::Denied => return ReadOutcome::Denied,
+            ReadOutcome::Gone => return ReadOutcome::Gone,
+        };
+
+        let mut open_set: HashSet<PathBuf> = HashSet::new();
+        let fd_entries = match fs::read_dir(base.join("fd")) {
+            Ok(rd) => rd,
+            Err(e) if is_denied(&e) => return ReadOutcome::Denied,
+            Err(e) if is_gone(&e) => return ReadOutcome::Gone,
+            Err(_) => return ReadOutcome::Denied,
+        };
+        for entry in fd_entries.flatten() {
+            if let Ok(target) = fs::read_link(entry.path())
+                && target.is_absolute()
+            {
+                open_set.insert(strip_deleted_suffix(target));
+            }
+        }
+
+        match fs::read_to_string(base.join("maps")) {
+            Ok(maps) => {
+                for p in parse_proc_maps(&maps) {
+                    open_set.insert(p);
+                }
+            }
+            Err(e) if is_denied(&e) => return ReadOutcome::Denied,
+            Err(e) if is_gone(&e) => return ReadOutcome::Gone,
+            Err(_) => {}
+        }
+
+        let mut open_files: Vec<PathBuf> = open_set.into_iter().collect();
+        open_files.sort();
+        ReadOutcome::Ok(Some(ProcessInfo {
+            pid,
+            ppid,
+            start_time,
+            exe,
+            cwd,
+            open_files,
+        }))
+    }
+
+    pub fn list_processes() -> Option<ProcessTable> {
+        let (btime, hz) = boot_time_and_ticks()?;
+        let entries = fs::read_dir("/proc").ok()?;
+        let mut procs = Vec::new();
+        let mut skipped = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            match read_process(pid, btime, hz) {
+                ReadOutcome::Ok(Some(info)) => procs.push(info),
+                ReadOutcome::Ok(None) | ReadOutcome::Gone => {}
+                ReadOutcome::Denied => skipped += 1,
+            }
+        }
+        Some(ProcessTable { procs, skipped })
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod imp {
+    use super::ProcessTable;
+
+    pub fn supports_process_table() -> bool {
+        false
+    }
+
+    pub fn list_processes() -> Option<ProcessTable> {
+        None
+    }
+
+    pub fn is_wsl() -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_stat_handles_spaces_and_parens_in_comm() {
+        let sample =
+            "1234 (my (weird) proc) R 567 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 987654 999";
+        assert_eq!(parse_proc_stat(sample), Some(('R', 567, 987654)));
+    }
+
+    #[test]
+    fn parse_proc_btime_and_wsl_version_work() {
+        assert_eq!(
+            parse_proc_btime("cpu 1 2\nbtime 1700000000\n"),
+            Some(1700000000)
+        );
+        assert_eq!(parse_proc_btime("cpu 1 2\n"), None);
+        assert!(is_wsl_version(
+            "Linux version 6.18.58.1-microsoft-standard-WSL2"
+        ));
+        assert!(is_wsl_version("Linux version 5.15.0-Microsoft"));
+        assert!(!is_wsl_version("Linux version 6.8.0-generic"));
+    }
+
+    #[test]
+    fn parse_proc_maps_extracts_file_paths_with_spaces_and_deleted() {
+        let maps = "\
+55aa-55bb r-xp 00000000 08:30 100 /usr/bin/my app
+55bb-55cc rw-p 00000000 00:00 0   [heap]
+7f00-7f01 r--p 00000000 08:30 200 /tmp/cache/libfoo.so (deleted)
+7f01-7f02 rw-p 00000000 00:00 0
+";
+        assert_eq!(
+            parse_proc_maps(maps),
+            vec![
+                PathBuf::from("/usr/bin/my app"),
+                PathBuf::from("/tmp/cache/libfoo.so"),
+            ]
+        );
+    }
+}

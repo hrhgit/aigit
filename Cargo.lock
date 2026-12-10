@@ -71,6 +71,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aigit-disk"
+version = "0.1.0"
+dependencies = [
+ "aigit-plugin-kit",
+ "clap",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "aigit-graph"
 version = "0.1.0"
 dependencies = [
