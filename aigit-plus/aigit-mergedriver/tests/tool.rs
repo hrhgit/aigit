@@ -283,42 +283,16 @@ fn tool_config_change_invalidates_kernel_merge_cache_and_updates_merge_rules() {
 }
 
 #[test]
-fn legacy_tool_key_fallback_and_new_key_precedence() {
-    let lab = Lab::new("tool-legacy", "f.txt", BASE);
+fn empty_tool_config_disables_tool() {
+    let lab = Lab::new("tool-empty", "f.txt", BASE);
     lab.install();
-    script(&lab, "tool-legacy", "printf 'from legacy\\n' > \"$2\"");
     script(&lab, "tool-new", "printf 'from new\\n' > \"$2\"");
 
-    // 1. 只配旧键 aigit-mergedriver.tool：过渡回退照常生效。
-    lab.config("aigit-mergedriver.tool", "tool-legacy %O %A %B");
-    assert_eq!(lab.status()["tool"], "tool-legacy %O %A %B");
-    let a = lab.connect("a");
-    let b = lab.connect("b");
-    lab.publish(&a, "f.txt", "a\nfrom a\nb\n");
-    lab.publish(&b, "f.txt", "a\nfrom b\nb\n");
-    lab.land(&a);
-    lab.land(&b);
-    assert_eq!(lab.on_main("f.txt"), "from legacy");
-
-    // 2. 同时存在新旧两键：merge.aigit-mergedriver.tool 优先。
     lab.config("merge.aigit-mergedriver.tool", "tool-new %O %A %B");
     assert_eq!(lab.status()["tool"], "tool-new %O %A %B");
-    let c = lab.connect("c");
-    let d = lab.connect("d");
-    lab.publish(&c, "f.txt", "from legacy\nfrom c\n");
-    lab.publish(&d, "f.txt", "from legacy\nfrom d\n");
-    lab.land(&c);
-    lab.land(&d);
-    assert_eq!(lab.on_main("f.txt"), "from new");
 
-    // 3. 新键显式设为空串时视为禁用工具，不再回退旧键。
+    // 显式设为空串时视为禁用工具，退回内置规则。
     lab.config("merge.aigit-mergedriver.tool", "");
     assert_eq!(lab.status()["tool"], serde_json::Value::Null);
-    let e = lab.connect("e");
-    let f = lab.connect("f");
-    lab.publish(&e, "f.txt", "from new\nfrom e\n");
-    lab.publish(&f, "f.txt", "from new\nfrom f\n");
-    lab.land(&e);
-    lab.land(&f);
-    assert_eq!(lab.on_main("f.txt"), "from new\nfrom e\nfrom f");
+    assert_eq!(race(&lab), "a\nfrom a\nfrom b\nb");
 }

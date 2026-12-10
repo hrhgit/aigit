@@ -10,10 +10,6 @@ use crate::{NAME, Result};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// 过渡兼容：旧配置键 `aigit-mergedriver.tool`（不在 `merge.*` 下，不进内核 `merge_rules` 指纹）。
-/// 删除条件：既有仓库全部迁至 `merge.aigit-mergedriver.tool` 后（最早下个大版本或 2027-06）整段移除。
-const LEGACY_CONFIG_KEY: &str = "aigit-mergedriver.tool";
-
 /// 解析出的外部工具配置（命令模板与生效的配置键名）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredTool {
@@ -27,45 +23,27 @@ pub fn config_key() -> String {
     format!("merge.{NAME}.tool")
 }
 
-/// 用于 `git config --get-regexp` 的键正则片段（含新键与过渡兼容旧键，集中于此一处）。
+/// 用于 `git config --get-regexp` 的键正则片段。
 pub(crate) fn config_key_pattern() -> String {
-    format!(
-        "merge\\.{NAME}\\.tool|{}",
-        LEGACY_CONFIG_KEY.replace('.', "\\.")
-    )
+    format!("merge\\.{NAME}\\.tool")
 }
 
-/// 从按配置生效顺序排列的 `(key, value)` 中解析外部工具：新键优先（显式设为空串视为禁用，
-/// 不回退旧键），未配置新键时过渡回退到旧键 `aigit-mergedriver.tool`。
+/// 从按配置生效顺序排列的 `(key, value)` 中解析外部工具（显式设为空串视为禁用）。
 pub fn resolve_from_pairs(pairs: &[(String, String)]) -> Option<ConfiguredTool> {
-    let new_key = config_key();
-    let mut new_val: Option<&str> = None;
-    let mut legacy_val: Option<&str> = None;
-    for (k, v) in pairs {
-        if k == &new_key {
-            new_val = Some(v.as_str());
-        } else if k == LEGACY_CONFIG_KEY {
-            legacy_val = Some(v.as_str());
-        }
-    }
-    if let Some(raw) = new_val {
-        let trimmed = raw.trim();
-        return (!trimmed.is_empty()).then(|| ConfiguredTool {
-            command: trimmed.to_string(),
-            key: new_key,
-        });
-    }
-    if let Some(raw) = legacy_val {
-        let trimmed = raw.trim();
-        return (!trimmed.is_empty()).then(|| ConfiguredTool {
-            command: trimmed.to_string(),
-            key: LEGACY_CONFIG_KEY.to_string(),
-        });
-    }
-    None
+    let key = config_key();
+    let raw = pairs
+        .iter()
+        .rev()
+        .find(|(k, _)| k == &key)
+        .map(|(_, v)| v.as_str())?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| ConfiguredTool {
+        command: trimmed.to_string(),
+        key,
+    })
 }
 
-/// 从仓库 git 配置读取生效的外部工具（新键优先，兼容旧键）。
+/// 从仓库 git 配置读取生效的外部工具。
 pub fn read_config(repo: &Repo) -> Result<Option<ConfiguredTool>> {
     let pattern = format!("^({})$", config_key_pattern());
     let pairs = repo.config_regexp(&pattern)?;

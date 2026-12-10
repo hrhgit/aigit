@@ -62,7 +62,7 @@ fn cache_roundtrip_and_invalidation() {
 }
 
 #[test]
-fn gc_removes_stale_versions_legacy_layout_empty_and_overflow_while_keeping_shards() {
+fn gc_removes_stale_versions_empty_and_overflow_while_keeping_shards() {
     let dir = std::env::temp_dir().join(format!("aigit-graph-cache-gc-ut-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     let sample = sample_analysis();
@@ -74,10 +74,6 @@ fn gc_removes_stale_versions_legacy_layout_empty_and_overflow_while_keeping_shar
     let b5 = "5555555555555555555555555555555555555555";
     write(&dir, b1, Lang::Rust, 1, &sample).unwrap(); // stale version dir v1 (< 2)
     write(&dir, b5, Lang::Rust, 5, &sample).unwrap(); // newer version dir v5 (> 2) must be kept!
-    // 模拟旧版平铺缓存（v2 及以前），同样应被清理。
-    let legacy = dir.join("aa").join("bb.rust.json");
-    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
-    fs::write(&legacy, b"{}").unwrap();
 
     write(&dir, b2, Lang::Rust, 2, &sample).unwrap();
     std::thread::sleep(Duration::from_millis(15));
@@ -88,7 +84,7 @@ fn gc_removes_stale_versions_legacy_layout_empty_and_overflow_while_keeping_shar
     fs::write(&empty_corrupt, b"").unwrap();
 
     let stats = gc(&dir, 2, Duration::from_secs(3600), 1);
-    assert_eq!(stats.removed_stale_version, 2, "{stats:?}");
+    assert_eq!(stats.removed_stale_version, 1, "{stats:?}");
     assert_eq!(stats.removed_corrupt, 1, "{stats:?}");
     assert_eq!(stats.removed_overflow, 1, "{stats:?}");
     assert_eq!(stats.kept, 1, "{stats:?}");
@@ -100,7 +96,6 @@ fn gc_removes_stale_versions_legacy_layout_empty_and_overflow_while_keeping_shar
     );
     assert!(!version_dir(&dir, 1).exists());
     assert!(version_dir(&dir, 5).is_dir());
-    assert!(!dir.join("aa").exists());
     // 当前版本已清空的分片目录必须保留，不与并发 write 竞争 ENOENT。
     assert!(
         version_dir(&dir, 2).join("22").is_dir(),

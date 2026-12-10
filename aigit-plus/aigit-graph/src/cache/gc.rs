@@ -66,12 +66,6 @@ fn parse_version_dir(name: &str) -> Option<u32> {
     rest.parse().ok()
 }
 
-// 过渡兼容：识别 v2 及之前平铺在 `<cache_dir>/<ab>/` 下的两位十六进制旧分片目录。
-// 删除条件：确认所有已部署仓库均已迁至 `v<N>/` 目录布局且不再存在平铺缓存时删除。
-fn is_legacy_shard_dir(name: &str) -> bool {
-    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// 清理低于 `parser_version` 的旧版本目录、过期、空/截断损坏以及超过上限的缓存文件；
 /// 保留更高版本目录（`v<M>` 且 `M > parser_version`）避免跨二进制版本漂移互清，
 /// 不读盘解析 JSON，也不删除当前版本的分片目录（避免与并发写竞争）。
@@ -122,14 +116,8 @@ pub fn gc_with_policy(cache_dir: &Path, parser_version: u32, policy: CachePolicy
                 Some(_) => {
                     // 更高版本的缓存目录（其他刚升级的插件写入）：绝不删除。
                 }
-                None if is_legacy_shard_dir(&name_str) => {
-                    gc_stale_dir(&path, now, &mut stats);
-                }
                 None => {}
             }
-        } else if path.is_file() {
-            // 过渡期旧版平铺短 blob 缓存文件或残留临时文件。
-            gc_stale_file(&path, now, &mut stats);
         }
     }
 
@@ -400,13 +388,8 @@ fn has_stale_version_dir(cache_dir: &Path, parser_version: u32) -> bool {
         if p.is_dir() {
             match parse_version_dir(&name) {
                 Some(v) if v < parser_version => return true,
-                Some(_) => continue, // 当前或更高版本目录
-                None if is_legacy_shard_dir(&name) => return true,
-                None => continue,
+                Some(_) | None => continue,
             }
-        }
-        if name.ends_with(".json") {
-            return true;
         }
     }
     false
