@@ -100,25 +100,35 @@ theorem landing_live_or_reverted {d : Dag} (hwf : DagWf d) {tip L : CommitId}
                 commitLanding d l == some (ch, ver) &&
                 !(stepNewCommits d st.1 cur).any (fun r =>
                   (commitRevertTargets d r).any fun t =>
-                    t == l || (validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t && isAncestor d l r))) = false := by
+                    validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t &&
+                      (t == l || isAncestor d l r))) = false := by
               cases h0 : (stepNewCommits d st.1 cur).any fun l =>
                   commitLanding d l == some (ch, ver) &&
                   !(stepNewCommits d st.1 cur).any (fun r =>
                     (commitRevertTargets d r).any fun t =>
-                      t == l || (validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t && isAncestor d l r))
+                      validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t &&
+                        (t == l || isAncestor d l r))
               · rfl
               · rw [h0] at hstepLive; simp at hstepLive
             have hLcond : (commitLanding d L == some (ch, ver) &&
                 !(stepNewCommits d st.1 cur).any (fun r =>
                   (commitRevertTargets d r).any fun t =>
-                    t == L || (validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t && isAncestor d L r))) = false := by
+                    validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t &&
+                      (t == L || isAncestor d L r))) = false := by
               cases h0 : (commitLanding d L == some (ch, ver) &&
                   !(stepNewCommits d st.1 cur).any (fun r =>
                     (commitRevertTargets d r).any fun t =>
-                      t == L || (validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t && isAncestor d L r)))
+                      validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t &&
+                        (t == L || isAncestor d L r)))
               · rfl
               · exfalso
-                have htrue := List.any_eq_true.mpr ⟨L, hLinNew, h0⟩
+                have htrue : ((stepNewCommits d st.1 cur).any fun l =>
+                    commitLanding d l == some (ch, ver) &&
+                    !(stepNewCommits d st.1 cur).any (fun r =>
+                      (commitRevertTargets d r).any fun t =>
+                        validBatchRevertTarget d st.1 (stepNewCommits d st.1 cur) ch ver t &&
+                          (t == l || isAncestor d l r))) = true :=
+                  List.any_eq_true.mpr ⟨L, hLinNew, h0⟩
                 rw [htrue] at hnetFalse; cases hnetFalse
             rw [hland, beq_self_eq_true, Bool.true_and, Bool.not_eq_false'] at hLcond
             rw [List.any_eq_true] at hLcond
@@ -126,12 +136,9 @@ theorem landing_live_or_reverted {d : Dag} (hwf : DagWf d) {tip L : CommitId}
             rw [List.any_eq_true] at hrCond
             rcases hrCond with ⟨t, htMem, htCond⟩
             refine ⟨r, stepNewCommits_subset_reachSet hwf hcurTip hrNew, t, htMem, ?_⟩
-            rw [Bool.or_eq_true] at htCond
-            rcases htCond with htl | hvb
-            · rw [beq_iff_eq.mp htl]; exact hland
-            · rw [Bool.and_eq_true] at hvb
-              unfold validBatchRevertTarget at hvb
-              rw [Bool.and_eq_true] at hvb; exact beq_iff_eq.mp hvb.1.1
+            rw [Bool.and_eq_true] at htCond
+            unfold validBatchRevertTarget at htCond
+            rw [Bool.and_eq_true] at htCond; exact beq_iff_eq.mp htCond.1.1
           | true =>
             have hflip : ∀ (ys : List CommitId) (st0 : Option CommitId × Bool),
                 (∀ c ∈ ys, isAncestor d c tip = true) →
@@ -224,19 +231,21 @@ theorem sync_revert_reenqueued_on_converged {s : State} (hi : FullBasicInv {} s)
         | revert t0 sb =>
           rw [hk] at hsr; cases sb with
           | none => cases hsr
-          | some _ => injection hsr with h1; injection h1 with hts _; rw [← hts]; exact htMem
+          | some _ => injection hsr with h1; injection h1 with hts _; dsimp only; rw [hts]; exact htMem
         | rollback _ rs sb =>
           rw [hk] at hsr; cases sb with
           | none => cases hsr
-          | some _ => injection hsr with h1; injection h1 with hts _; rw [← hts]; exact htMem
+          | some _ => injection hsr with h1; injection h1 with hts _; dsimp only; rw [hts]; exact htMem
         | _ => rw [hk] at hsr; cases hsr
     exact hi.revertTargets r targetL hrLt hrt
   have hitemMem : (r, targetL, ver, entryC) ∈
       pendingSyncReverts false true true s.dag (some sh) (s.machines m).main m := by
-    rw [mem_pendingSyncReverts_iff]; simp only [hcaught, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    rw [mem_pendingSyncReverts_iff]
+    refine ⟨hcaught, ?_⟩
     rw [List.mem_flatMap]
     refine ⟨r, (mem_reachSet hi.dagWf).mpr hrMain, ?_⟩
-    simp only [hsr, Bool.not_false, bne_self_eq_false, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
+    rw [hsr]; dsimp only
+    simp only [Bool.not_false, bne_self_eq_false, Bool.and_false, Bool.false_eq_true, ↓reduceIte]
     rw [List.mem_filterMap]
     refine ⟨targetL, htMem, ?_⟩
     simp only [hland, hrAnc, hentryEq, ↓reduceIte]
@@ -271,14 +280,14 @@ theorem sync_revert_reenqueued_on_converged {s : State} (hi : FullBasicInv {} s)
         | none => false) ||
         (acc.machines m).reqLog.any (fun r0 => r0.ver == it.2.2.1 && isAncestor acc.dag it.2.2.2 r0.mainAt)) = true
     · simp only [hc, ↓reduceIte]
-      exact ⟨hacc, DagPrefix.refl _, isAncestor_refl acc.dag _, rfl, fun h => h, fun _ h => h⟩
+      exact ⟨hacc, DagPrefix.refl _, isAncestor_refl acc.dag _, trivial, (fun h => h), (fun _ h => h)⟩
     · simp only [hc, Bool.false_eq_true, ↓reduceIte]
       exact ⟨kernelLandVersion_fullBasicInv hacc m it.2.2.1,
              kernelLandVersion_dagPrefix {} acc m it.2.2.1,
              kernelLandVersion_main_mono hacc m it.2.2.1,
              kernelLandVersion_knownVersions_eq {} acc m it.2.2.1,
-             fun h => kernelLandVersion_preserves_open {} acc m it.2.2.1 h hopen,
-             fun _ h => kernelLandVersion_reqLog_mono {} acc m it.2.2.1 h⟩
+             (fun h => kernelLandVersion_preserves_open {} acc m it.2.2.1 h hopen),
+             (fun _ h => kernelLandVersion_reqLog_mono {} acc m it.2.2.1 h)⟩
   have hgoodMono : ∀ (acc : State) (it : CommitId × CommitId × CommitId × CommitId),
       FullBasicInv {} acc → Good acc → Good (stepFn acc it) := by
     intro acc it hacc hg

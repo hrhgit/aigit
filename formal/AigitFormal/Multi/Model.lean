@@ -144,7 +144,8 @@ def closeOneChange (cfg : Cfg) (s : State) (m : MachineId) (ms : MachineState)
                 ms.knownVersions.contains le.ver &&
                 liveVersion cfg.naiveDoubleLandRevert s.dag ms.main e.id le.ver) then
               { e with closed := some .landed }
-            else if landedForCh.any (fun le => isCommitLive s.dag ms.main le.landCommit) then
+            else if landedForCh.any (fun le =>
+                isCommitLive s.dag ms.main le.landCommit && !ms.knownVersions.contains le.ver) then
               e
             else if cfg.literalCloseStayOnRevertedLanded then
               e
