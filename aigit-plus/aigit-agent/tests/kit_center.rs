@@ -1,5 +1,5 @@
 //! Unified `aigit` client via `aigit_plugin_kit::center`:
-//! - `latest` batching, `usage`-only compat fallback to `show`, and non-`usage` error propagation;
+//! - `latest` batching and error propagation;
 //! - two-machine same-path regression (`parse_change_dir` ignores remote `gone: null` changes);
 //! - `conflict::peers` reporting `latest` errors instead of swallowing them.
 

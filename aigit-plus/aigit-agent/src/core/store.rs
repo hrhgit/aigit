@@ -31,81 +31,15 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 pub enum ReadResult {
     /// Current-format valid state.
     Ok(Box<DirState>),
-    /// Readable state file written by an older format version (`1..FORMAT`).
-    /// Rebuilt quietly on the next hook; never reported as corrupt in `status`.
-    OldFormat { format: u32, dir: String },
     /// File does not exist (including concurrent deletion).
     Missing,
-    /// Unparseable JSON, unsupported format version, invalid fields, or mismatched directory.
+    /// Unparseable JSON, wrong format version, invalid fields, or mismatched directory.
     Corrupt {
         reason: String,
         dir: Option<String>,
         mtime: Option<u64>,
     },
 }
-
-/// Top-level keys present in nested `DirState` formats (`4..FORMAT`).
-const OLD_V4_KEYS: &[&str] = &[
-    "format",
-    "dir",
-    "recovered",
-    "session",
-    "repo",
-    "landing",
-    "inbox",
-];
-
-/// Top-level keys present in flat `DirState` formats (`1..=3`).
-const OLD_V1_TO_V3_KEYS: &[&str] = &[
-    "format",
-    "dir",
-    "recovered",
-    "change",
-    "version",
-    "version_seq",
-    "version_tree",
-    "version_base",
-    "background",
-    "main",
-    "head",
-    "base",
-    "batch",
-    "model_step",
-    "batch_step",
-    "idle_steps",
-    "requests",
-    "last_rejected",
-    "main_conflict",
-    "blocked",
-    "peers_told",
-    "opened",
-    "caught_told",
-    "caught_start",
-    "recorded",
-    "notes",
-    "said",
-    "words",
-    "writers",
-    "seen",
-    "agents",
-    "last_files",
-    "session",
-    "session_ended",
-    "host",
-    "idle",
-    "idle_unsure",
-    "woken",
-    "wake_to",
-    "last_hook",
-    "stirred",
-    "stir_seq",
-    "wake_dirty",
-    "handled_entry",
-    "reminded",
-    "alarms",
-    "read_log",
-    "event_seq",
-];
 
 /// One entry discovered while scanning `<data>/agent/dirs/*.json`.
 #[derive(Debug)]
@@ -248,7 +182,8 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
             }
             (s, true)
         }
-        ReadResult::OldFormat { .. } | ReadResult::Corrupt { .. } => {
+        ReadResult::Corrupt { reason, .. } => {
+            eprintln!("aigit-agent: 重建状态文件 {}：{reason}", path.display());
             let mut s = DirState {
                 recovered: true,
                 ..DirState::fresh(dir)
@@ -290,17 +225,16 @@ fn file_mtime(path: &Path) -> Option<u64> {
 /// Single read path for a `<hash>.json` file at `path`.
 ///
 /// Only non-`NotFound` IO errors return `Err`. Missing files (including
-/// concurrent removal) return [`ReadResult::Missing`]; readable files written
-/// by an older format version (`1..FORMAT`) return [`ReadResult::OldFormat`];
-/// anything unparseable, unsupported/future `format`, invalid fields, missing
-/// `dir`, or mismatched `expected_dir` returns [`ReadResult::Corrupt`].
+/// concurrent removal) return [`ReadResult::Missing`]; anything unparseable,
+/// non-current `format`, invalid fields, missing `dir`, or mismatched
+/// `expected_dir` returns [`ReadResult::Corrupt`].
 pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, String> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadResult::Missing),
         Err(e) => return Err(format!("没能读 {}：{e}", path.display())),
     };
-    let reason = match serde_json::from_slice::<DirState>(&bytes) {
+    let (reason, parsed_dir) = match serde_json::from_slice::<DirState>(&bytes) {
         Ok(state) if state.format == FORMAT && !state.dir.is_empty() => {
             if let Some(dir) = expected_dir
                 && state.dir != dir
@@ -313,104 +247,26 @@ pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, 
             }
             return Ok(ReadResult::Ok(Box::new(state)));
         }
-        Ok(state) if state.format != FORMAT => {
-            format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", state.format)
+        Ok(state) if state.format != FORMAT => (
+            format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", state.format),
+            (!state.dir.is_empty()).then_some(state.dir),
+        ),
+        Ok(_) => ("缺少有效的 dir 字段".into(), None),
+        Err(err) => {
+            let dir = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+                v.get("dir")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            });
+            (err.to_string(), dir)
         }
-        Ok(_) => "缺少有效的 dir 字段".into(),
-        Err(err) => err.to_string(),
     };
-    Ok(classify_non_current(&bytes, path, expected_dir, reason))
-}
-
-/// Distinguish readable older-format state files (`1..FORMAT`) from genuinely
-/// corrupt or unsupported files on the cold path.
-fn classify_non_current(
-    bytes: &[u8],
-    path: &Path,
-    expected_dir: Option<&str>,
-    fallback_reason: String,
-) -> ReadResult {
-    let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(bytes) else {
-        return ReadResult::Corrupt {
-            reason: fallback_reason,
-            dir: None,
-            mtime: file_mtime(path),
-        };
-    };
-    let dir = map
-        .get("dir")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    if let (Some(exp), Some(actual)) = (expected_dir, dir.as_deref())
-        && actual != exp
-    {
-        return ReadResult::Corrupt {
-            reason: format!("目录路径不匹配（期望 {exp}，文件里是 {actual}）"),
-            dir,
-            mtime: file_mtime(path),
-        };
-    }
-    if let Some((format, valid_dir)) = parse_old_format(&map) {
-        return ReadResult::OldFormat {
-            format,
-            dir: valid_dir,
-        };
-    }
-    ReadResult::Corrupt {
-        reason: fallback_reason,
-        dir,
+    Ok(ReadResult::Corrupt {
+        reason,
+        dir: parsed_dir,
         mtime: file_mtime(path),
-    }
-}
-
-fn parse_old_format(map: &serde_json::Map<String, Value>) -> Option<(u32, String)> {
-    let format = map
-        .get("format")?
-        .as_u64()
-        .and_then(|v| u32::try_from(v).ok())?;
-    if format == 0 || format >= FORMAT {
-        return None;
-    }
-    let dir = map
-        .get("dir")?
-        .as_str()
-        .filter(|s| !s.is_empty())?
-        .to_string();
-    if map.get("recovered").is_some_and(|v| !v.is_boolean()) {
-        return None;
-    }
-    if format >= 4 {
-        if !map.keys().all(|k| OLD_V4_KEYS.contains(&k.as_str())) {
-            return None;
-        }
-        for section in ["session", "repo", "landing", "inbox"] {
-            if map.get(section).is_some_and(|v| !v.is_object()) {
-                return None;
-            }
-        }
-    } else {
-        if !map.keys().all(|k| OLD_V1_TO_V3_KEYS.contains(&k.as_str())) {
-            return None;
-        }
-        if map
-            .get("session")
-            .is_some_and(|v| !v.is_null() && !v.is_string())
-        {
-            return None;
-        }
-        for list in ["batch", "words", "alarms", "requests", "last_files"] {
-            if map.get(list).is_some_and(|v| !v.is_array()) {
-                return None;
-            }
-        }
-        for num in ["last_hook", "blocked", "idle_steps"] {
-            if map.get(num).is_some_and(|v| !v.is_u64()) {
-                return None;
-            }
-        }
-    }
-    Some((format, dir))
+    })
 }
 
 /// Scan every `<hash>.json` state file under `<data>/agent/dirs/` using the
@@ -499,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn read_path_distinguishes_old_format_from_corrupt() {
+    fn read_path_rejects_non_current_format_and_corrupt_files() {
         let root =
             std::env::temp_dir().join(format!("aigit-agent-read-path-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -510,49 +366,27 @@ mod tests {
             ReadResult::Missing
         ));
 
-        let fmt3 = root.join("fmt3.json");
-        fs::write(&fmt3, r#"{"format":3,"dir":"/gone","session":"s1"}"#).unwrap();
+        let current = root.join("current.json");
+        fs::write(&current, format!(r#"{{"format":{FORMAT},"dir":"/wt"}}"#)).unwrap();
         assert!(matches!(
-            read_path(&fmt3, None).unwrap(),
-            ReadResult::OldFormat { format: 3, ref dir } if dir == "/gone"
+            read_path(&current, Some("/wt")).unwrap(),
+            ReadResult::Ok(st) if st.dir == "/wt"
         ));
         assert!(matches!(
-            read_path(&fmt3, Some("/other")).unwrap(),
+            read_path(&current, Some("/other")).unwrap(),
             ReadResult::Corrupt { .. }
         ));
 
-        let fmt_prev = root.join("fmt_prev.json");
+        let prev_fmt = root.join("prev.json");
         let prev = FORMAT - 1;
         fs::write(
-            &fmt_prev,
+            &prev_fmt,
             format!(r#"{{"format":{prev},"dir":"/wt","session":{{}}}}"#),
         )
         .unwrap();
         assert!(matches!(
-            read_path(&fmt_prev, Some("/wt")).unwrap(),
-            ReadResult::OldFormat { format, ref dir } if format == prev && dir == "/wt"
-        ));
-
-        let bad_fields = root.join("bad_fields.json");
-        fs::write(
-            &bad_fields,
-            format!(r#"{{"format":{prev},"dir":"/wt","session":"wrong"}}"#),
-        )
-        .unwrap();
-        assert!(matches!(
-            read_path(&bad_fields, None).unwrap(),
-            ReadResult::Corrupt { .. }
-        ));
-
-        let unknown_key = root.join("unknown_key.json");
-        fs::write(
-            &unknown_key,
-            format!(r#"{{"format":{prev},"dir":"/wt","bogus":1}}"#),
-        )
-        .unwrap();
-        assert!(matches!(
-            read_path(&unknown_key, None).unwrap(),
-            ReadResult::Corrupt { .. }
+            read_path(&prev_fmt, Some("/wt")).unwrap(),
+            ReadResult::Corrupt { dir: Some(ref d), .. } if d == "/wt"
         ));
 
         let future_fmt = root.join("future.json");

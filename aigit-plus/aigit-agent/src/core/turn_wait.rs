@@ -179,16 +179,16 @@ struct NoteProbe {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct InboxProbe {
-    #[serde(rename = "words")]
     notes: Vec<NoteProbe>,
 }
 
 /// Minimal partial deserialization used while polling in `wait_confirmed`:
-/// reads only freshness headers and the watched word entries' premise fields,
+/// reads only freshness headers and the watched note entries' premise fields,
 /// skipping full `DirState` fields and never locking or loading `<key>.seen.json`.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WaitProbe {
+    format: u32,
     session: SessionProbe,
     repo: RepoProbe,
     inbox: InboxProbe,
@@ -211,6 +211,9 @@ fn probe_watched_items(
 ) -> Option<ProbeStatus> {
     let bytes = std::fs::read(path).ok()?;
     let probe: WaitProbe = serde_json::from_slice(&bytes).ok()?;
+    if probe.format != state::FORMAT {
+        return None;
+    }
     if probe.session.id != *snap_session
         || probe.session.hook_seq != snap_seq
         || probe.session.ended.is_some()

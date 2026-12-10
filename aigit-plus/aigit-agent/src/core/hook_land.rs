@@ -185,8 +185,7 @@ pub(super) fn maybe_land_checked_on_task_update(
     let mut snap = None;
     land_checked_version(call, state, &mut snap);
     if let Some(snap) = &snap {
-        let head = record::head_of(&call.place, snap);
-        record::observe(state, snap, head);
+        record::observe(state, snap, snap.head.clone());
     }
 }
 

@@ -154,18 +154,6 @@ pub fn head(place: &Place) -> Option<String> {
         .or_else(|| place.git(&["rev-parse", "--verify", "-q", "HEAD"]).ok())
 }
 
-/// HEAD of the workdir as aigit saw it when it returned `snap`, just now.
-pub fn head_of(place: &Place, snap: &Snapshot) -> Option<String> {
-    snap.head.clone().or_else(|| compat_head_from_git(place))
-}
-
-/// 兼容过渡：第十轮之前的旧版 `aigit` 在 `status`/`publish` 回答里未带 `head`（或为 `null`），
-/// 此时退回读当前工作目录的 `HEAD`。
-/// 删除条件：确认所有已部署的 `aigit` 均返回 `head` 字段后，删掉此回退并直接用 `snap.head`。
-fn compat_head_from_git(place: &Place) -> Option<String> {
-    head(place)
-}
-
 /// The subject of the newest commit made by this directory since `prev_head`
 /// (the HEAD recorded when this tool started or at the agent's previous
 /// admitted hook), ignoring commits from main, merge commits, and any commit
@@ -220,19 +208,15 @@ fn merge_finalize_subject(
         .git(&[
             "log",
             "-1",
-            "--format=%P%x1f%s%x1f%(trailers:key=Aigit-Catch-Up,valueonly,separator=%x2c)",
+            "--format=%P%x1f%(trailers:key=Aigit-Catch-Up,valueonly,separator=%x2c)",
             new,
         ])
         .ok()?;
-    let mut parts = out.trim_end_matches(['\n', '\r']).splitn(3, '\x1f');
-    let (Some(parents), Some(subject), Some(trailer)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
+    let (parents, trailer) = out.trim_end_matches(['\n', '\r']).split_once('\x1f')?;
     if parents.split_whitespace().count() < 2 {
         return None;
     }
-    if is_catch_up_merge(parents, subject, trailer) && snap.caught_up_from.is_some() {
+    if is_catch_up_merge(parents, trailer) && snap.caught_up_from.is_some() {
         return None;
     }
     unlanded_branch_subject_at(state, place, snap, new)
@@ -318,29 +302,14 @@ pub fn own_commit_subject(
 }
 
 /// Whether a commit is a catch-up merge created by aigit (`apply.rs`):
-/// two parents `[head, main]` and an `Aigit-Catch-Up: <main>` trailer
-/// (with centralized legacy-title fallback for pre-trailer commits).
-fn is_catch_up_merge(parents: &str, subject: &str, catch_up_trailer: &str) -> bool {
+/// two parents `[head, main]` and an `Aigit-Catch-Up: <main>` trailer.
+fn is_catch_up_merge(parents: &str, catch_up_trailer: &str) -> bool {
     let mut ps = parents.split_whitespace();
     let (Some(_p1), Some(p2), None) = (ps.next(), ps.next(), ps.next()) else {
         return false;
     };
     let trailer = catch_up_trailer.trim();
-    if !trailer.is_empty() {
-        return trailer.split(',').map(str::trim).any(|v| v == p2);
-    }
-    is_legacy_catch_up_merge_subject(p2, subject)
-}
-
-/// 兼容过渡：旧版 `aigit` 建并入主干合并提交时未带 `Aigit-Catch-Up` trailer，
-/// 只写中文标题 `aigit: 并入主干 <main 前缀>`。
-/// 删除条件：所有工作目录的未落地提交里不再有旧式并入提交后删掉此函数。
-fn is_legacy_catch_up_merge_subject(second_parent: &str, subject: &str) -> bool {
-    let Some(rest) = subject.strip_prefix("aigit: 并入主干 ") else {
-        return false;
-    };
-    let rest = rest.trim();
-    !rest.is_empty() && second_parent.starts_with(rest)
+    !trailer.is_empty() && trailer.split(',').map(str::trim).any(|v| v == p2)
 }
 
 /// The directory works on another change now (the old one landed or was
@@ -375,38 +344,16 @@ mod tests {
     use super::is_catch_up_merge;
 
     #[test]
-    fn catch_up_merge_matches_trailer_and_legacy_subject() {
-        // Structured `Aigit-Catch-Up` trailer matches regardless of subject wording.
+    fn catch_up_merge_matches_trailer() {
         assert!(is_catch_up_merge(
             "1111111111111111 222222222222abcd",
-            "any custom subject",
             "222222222222abcd\n"
         ));
         assert!(!is_catch_up_merge(
             "1111111111111111 333333333333abcd",
-            "aigit: 并入主干 333333333333",
             "222222222222abcd"
         ));
-        // Centralized legacy title fallback when trailer is absent.
-        assert!(is_catch_up_merge(
-            "1111111111111111 222222222222abcd",
-            "aigit: 并入主干 222222222222",
-            ""
-        ));
-        assert!(!is_catch_up_merge(
-            "1111111111111111 222222222222abcd",
-            "Merge branch 'aigit/main' into aigit/a",
-            ""
-        ));
-        assert!(!is_catch_up_merge(
-            "222222222222abcd",
-            "aigit: 并入主干 222222222222",
-            "222222222222abcd"
-        ));
-        assert!(!is_catch_up_merge(
-            "1111111111111111 333333333333abcd",
-            "aigit: 并入主干 222222222222",
-            ""
-        ));
+        assert!(!is_catch_up_merge("1111111111111111 222222222222abcd", ""));
+        assert!(!is_catch_up_merge("222222222222abcd", "222222222222abcd"));
     }
 }

@@ -295,7 +295,7 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
     if let Some(snap) = &step.snapshot {
         refresh(state, &call.place, &call.aigit, snap);
         conflict::peers(state, &call.aigit, snap, &step.files);
-        record::observe(state, snap, record::head_of(&call.place, snap));
+        record::observe(state, snap, snap.head.clone());
     }
     deliver::say_visitor(state, call.host, call.event, &step.files, || {
         Config::load_for(&call.place).wait

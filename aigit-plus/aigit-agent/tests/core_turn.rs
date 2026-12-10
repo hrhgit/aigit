@@ -99,7 +99,7 @@ fn landing_mid_turn_does_not_wait_and_its_failure_hangs_on_its_files() {
     assert!(said.starts_with("aigit："), "a todo: {said}");
     assert!(said.contains("前面的修改没能进主干"), "{said}");
     assert!(said.contains("lint: trailing space"), "{said}");
-    let words = scene.state("a")["inbox"]["words"]
+    let words = scene.state("a")["inbox"]["notes"]
         .as_array()
         .cloned()
         .unwrap_or_default();

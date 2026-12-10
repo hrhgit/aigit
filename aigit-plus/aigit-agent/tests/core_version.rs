@@ -259,7 +259,7 @@ fn a_state_file_written_before_versions_is_read_as_it_was() {
     // The same format, without optional version-premise fields.
     let path = scene.state_file("a");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for w in state["inbox"]["words"].as_array_mut().unwrap() {
+    for w in state["inbox"]["notes"].as_array_mut().unwrap() {
         let w = w.as_object_mut().unwrap();
         w.remove("premise");
     }

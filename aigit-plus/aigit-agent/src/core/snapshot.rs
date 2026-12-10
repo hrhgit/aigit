@@ -181,8 +181,7 @@ pub struct Snapshot {
     pub published: Option<String>,
     pub base: Option<String>,
     pub main: Option<String>,
-    /// The commit HEAD is at (`head`). Older pre-round-10 `aigit` versions omit
-    /// it (`None`); the centralized compat fallback lives in `record::head_of`.
+    /// The commit HEAD is at (`head`).
     pub head: Option<String>,
     /// Main was caught up into the directory; the main commit it was on before.
     pub caught_up_from: Option<String>,

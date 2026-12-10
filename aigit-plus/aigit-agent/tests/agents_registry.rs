@@ -196,7 +196,7 @@ fn agy_visitor_main_checkout_warning_defers_to_origin_worktree() {
             .success()
     );
 
-    // Warning must be queued in `a`'s `inbox.words` (not dropped!) and delivered on PreInvocation.
+    // Warning must be queued in `a`'s `inbox.notes` (not dropped!) and delivered on PreInvocation.
     let pre = json!({
         "hookEventName": "PreInvocation",
         "conversationId": "c-main",

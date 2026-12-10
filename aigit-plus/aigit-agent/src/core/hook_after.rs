@@ -113,10 +113,7 @@ pub(super) fn after_tool(
     let state = &mut locked.state;
     let actor = state.actor_role(call.event, at);
     state.wrote(&agent, &step.files);
-    let head = step
-        .snapshot
-        .as_ref()
-        .and_then(|snap| record::head_of(&call.place, snap));
+    let head = step.snapshot.as_ref().and_then(|snap| snap.head.clone());
     let (mut snap, fast_head) = resolve_after_tool_snapshot(
         call,
         state,
@@ -146,9 +143,7 @@ pub(super) fn after_tool(
         record::observe(
             state,
             snap,
-            observed_head
-                .clone()
-                .or_else(|| record::head_of(&call.place, snap)),
+            observed_head.clone().or_else(|| snap.head.clone()),
         );
     } else if let Some(h) = &observed_head {
         state.repo.head = Some(h.clone());

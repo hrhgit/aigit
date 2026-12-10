@@ -140,7 +140,7 @@ pub fn on_event() -> i32 {
         .map(|p| p.data())
         .unwrap_or_else(|| cwd.join("aigit"));
 
-    // Clean up deleted worktrees (and stale temps / legacy holds) in one pass
+    // Clean up deleted worktrees (and stale temps) in one pass
     // and reuse the live directory list for target resolution.
     let live = state::prune_missing(&data, None);
     let (targets, change_dirs, current_open) = match resolve_targets(&cwd, live, &events) {

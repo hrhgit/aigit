@@ -1,5 +1,5 @@
 //! Hold concurrency, session boundaries, per-agent isolation, visitor holds,
-//! release ordering, and legacy recovery tests (`#02` #6–9).
+//! release ordering, and wrong-format recovery tests (`#02` #6–9).
 
 mod common;
 
@@ -492,26 +492,25 @@ fn unknown_host_bg_keeps_confirmed_bg_and_denied_pretool_clears_pending() {
     assert!(!held(&scene, "a"));
 }
 
-/// Format 5 legacy state rebuilds cleanly; `backgroundHold` clamps to 86400s.
+/// Wrong-format state rebuilds cleanly; `backgroundHold` clamps to 86400s.
 #[test]
-fn legacy_format5_rebuilt_and_background_hold_clamped() {
+fn wrong_format_rebuilt_and_background_hold_clamped() {
     let scene = Scene::new("m22-l07", &["a"]);
     scene.session_start("a", "s1");
     let state_path = scene.state_file("a");
     let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
-    let legacy_f5 = json!({
-        "format": 5,
+    let wrong_fmt = json!({
+        "format": aigit_agent::core::state::FORMAT - 1,
         "dir": dir_a,
         "recovered": false,
         "session": {
             "id": "s1",
             "host": "claude",
             "hook_seq": 2,
-            "last_hook": 1,
-            "background": {"since": 1}
+            "last_hook": 1
         }
     });
-    fs::write(&state_path, serde_json::to_vec(&legacy_f5).unwrap()).unwrap();
+    fs::write(&state_path, serde_json::to_vec(&wrong_fmt).unwrap()).unwrap();
 
     scene.edit("a", "s1", "src/lib.rs", "pub fn ok() {}\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());

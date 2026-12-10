@@ -1,4 +1,4 @@
-//! Pruning deleted work directories, stale temp files, legacy `*.hold` files,
+//! Pruning deleted work directories, stale temp files,
 //! and corrupt/wrong-format state files belonging to inactive worktrees.
 
 use super::state::DirState;
@@ -8,10 +8,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
-/// Prune stale temps, legacy `*.hold` files, files belonging to deleted work
-/// directories, and corrupt/wrong-format state files of other worktrees
-/// (skipping `skip_key` so the current directory's own hook rebuilds it with
-/// `recovered = true`). Returns live [`DirState`] entries sorted by directory path.
+/// Prune stale temps, files belonging to deleted work directories, and
+/// corrupt/wrong-format state files of other worktrees (skipping `skip_key` so
+/// the current directory's own hook rebuilds it with `recovered = true`).
+/// Returns live [`DirState`] entries sorted by directory path.
 pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
     let agent_home = home(data);
     let dirs_dir = agent_home.join("dirs");
@@ -19,7 +19,6 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
     prune_stale_temps(&agent_home, STALE_TMP_AGE);
     prune_stale_temps(&dirs_dir, STALE_TMP_AGE);
     prune_stale_temps(&reads_dir, STALE_TMP_AGE);
-    prune_legacy_holds(&dirs_dir);
 
     let mut live_keys = live_worktree_keys(data);
     let mut live_states = Vec::new();
@@ -34,13 +33,6 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
                     live_states.push(*st);
                 } else {
                     dead_keys.push((entry.key, Some(st.dir)));
-                }
-            }
-            Ok(ReadResult::OldFormat { dir, .. }) => {
-                if Path::new(&dir).is_dir() {
-                    live_keys.insert(entry.key);
-                } else {
-                    dead_keys.push((entry.key, Some(dir)));
                 }
             }
             Ok(ReadResult::Corrupt { dir, .. }) => {
@@ -69,20 +61,6 @@ pub fn prune_missing(data: &Path, skip_key: Option<&str>) -> Vec<DirState> {
 
     live_states.sort_by(|a, b| a.dir.cmp(&b.dir));
     live_states
-}
-
-/// 兼容清理：删除旧版占位机制留下的 `dirs/*.hold` 文件。
-/// 删除条件：各使用仓库的 `<common>/aigit/agent/dirs/` 下不再存在 `*.hold` 后可删除此函数。
-fn prune_legacy_holds(dirs_dir: &Path) {
-    let Ok(entries) = fs::read_dir(dirs_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "hold") {
-            let _ = fsutil::remove_file_with_retry(&path);
-        }
-    }
 }
 
 /// Keys of existing git worktrees belonging to the repository owning `data`.
@@ -234,11 +212,10 @@ fn remove_dead_key(data: &Path, dead_key: &str, expected_dir: Option<&str>) {
         return;
     }
     if expected_dir.is_none() {
-        let still_live = match read_path(&state_file, None) {
-            Ok(ReadResult::Ok(st)) => Path::new(&st.dir).is_dir(),
-            Ok(ReadResult::OldFormat { dir, .. }) => Path::new(&dir).is_dir(),
-            _ => false,
-        };
+        let still_live = matches!(
+            read_path(&state_file, None),
+            Ok(ReadResult::Ok(st)) if Path::new(&st.dir).is_dir()
+        );
         if still_live {
             return;
         }

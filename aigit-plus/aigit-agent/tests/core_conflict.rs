@@ -144,7 +144,7 @@ fn peer_overlap_growing_over_three_steps_tells_only_each_new_file_once() {
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     scene.settle();
     let _ = scene.edit("b", "sb", "other.txt", "other\n");
-    let words = scene.state("b")["inbox"]["words"].clone();
+    let words = scene.state("b")["inbox"]["notes"].clone();
     assert!(
         !words
             .as_array()

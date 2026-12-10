@@ -427,8 +427,7 @@ fn publish_and_land_at_turn_end(
         None
     };
 
-    let head = record::head_of(&call.place, &snap);
-    record::observe(state, &snap, head);
+    record::observe(state, &snap, snap.head.clone());
     let final_head = state.repo.head.clone().or_else(|| call.place.head_fast());
     record_agent_head(state, actor_id, final_head.as_deref());
     (asked, settle_view, true)

@@ -34,50 +34,7 @@ fn run_on_event(scene: &Scene, jsonl: &str) {
 }
 
 #[test]
-fn previous_format_is_not_corrupt_and_rebuilds_on_next_hook() {
-    let scene = Scene::new("old-fmt-not-corrupt", &["a"]);
-    scene.session_start("a", "sa");
-    scene.edit("a", "sa", "f.txt", "before upgrade\n");
-
-    let state_path = scene.state_file("a");
-    let mut prev: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    let prev_fmt = aigit_agent::core::state::FORMAT - 1;
-    prev["format"] = json!(prev_fmt);
-    fs::write(&state_path, serde_json::to_vec(&prev).unwrap()).unwrap();
-
-    // Previous format version is old-format, not corrupt: status must not alarm.
-    let st = scene.agent(&scene.repo, &["status", "--json"]);
-    assert!(
-        !st["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state"),
-        "previous format {prev_fmt} must not trigger corrupt_state alarm: {st}"
-    );
-    assert!(!status_text(&scene).contains("状态文件损坏"));
-
-    // Next hook quietly rebuilds the state file to current FORMAT.
-    scene.read_file("a", "sa", "f.txt");
-    let rebuilt: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(rebuilt["format"], aigit_agent::core::state::FORMAT);
-
-    // Unparseable/corrupt garbage file still reports corrupt_state as before.
-    let garbage = scene.data().join("agent/dirs/deadbeef12345678.json");
-    fs::write(&garbage, b"not-json-at-all{{{{").unwrap();
-    let st_bad = scene.agent(&scene.repo, &["status", "--json"]);
-    let alarm = st_bad["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|a| a["kind"] == "corrupt_state")
-        .expect("garbage state file must still raise corrupt_state alarm");
-    assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
-    assert!(status_text(&scene).contains("警报：1 个状态文件损坏"));
-}
-
-#[test]
-fn old_formats_stay_silent_while_bad_json_and_invalid_fields_report_corrupt() {
+fn wrong_format_bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
     let scene = Scene::new("wrong-fmt-corrupt", &["a"]);
     scene.session_start("a", "sa");
     scene.edit("a", "sa", "f.txt", "edited by main\n");
@@ -89,33 +46,28 @@ fn old_formats_stay_silent_while_bad_json_and_invalid_fields_report_corrupt() {
     assert!(raw_state["session"].get("writers").is_none());
 
     let dirs_home = scene.data().join("agent/dirs");
-    for fmt in [3u32, 4, 5, 6, 7] {
-        let p = dirs_home.join(format!("legacy000000000{fmt}.json"));
-        fs::write(
-            &p,
-            format!(r#"{{"format":{fmt},"dir":"/nonexistent/{fmt}"}}"#),
-        )
-        .unwrap();
-    }
-    let st = scene.agent(&scene.repo, &["status", "--json"]);
-    assert!(
-        !st["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|a| a["kind"] == "corrupt_state"),
-        "older formats must not trigger corrupt_state alarm: {st}"
-    );
-    assert!(!status_text(&scene).contains("状态文件损坏"));
+    let prev_fmt = aigit_agent::core::state::FORMAT - 1;
+    let mut wrong_fmt = raw_state;
+    wrong_fmt["format"] = json!(prev_fmt);
+    fs::write(&state_path, serde_json::to_vec(&wrong_fmt).unwrap()).unwrap();
 
+    // Any non-current format counts as corrupt (no legacy format compatibility).
+    let st = scene.agent(&scene.repo, &["status", "--json"]);
+    let alarm = st["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["kind"] == "corrupt_state")
+        .expect("wrong format must raise corrupt_state alarm");
+    assert!(alarm["since"].as_u64().is_some_and(|t| t > 0), "{alarm}");
+    assert!(status_text(&scene).contains("警报：1 个状态文件损坏"));
+
+    // Next lock/hook rebuilds the state file to current FORMAT with recovered=true.
     fs::remove_file(&sidecar_path).unwrap();
-    let mut legacy = raw_state;
-    legacy["format"] = json!(5);
-    fs::write(&state_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
     let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     {
         let mut locked = aigit_agent::core::state::lock_light(&scene.data(), &dir_a).unwrap();
-        assert!(locked.state.recovered, "legacy format 5 must rebuild");
+        assert!(locked.state.recovered, "wrong format state must rebuild");
         locked.save(true).unwrap();
     }
     let rebuilt: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -124,7 +76,10 @@ fn old_formats_stay_silent_while_bad_json_and_invalid_fields_report_corrupt() {
     fs::write(dirs_home.join("deadbeef00000000.json"), b"{corrupt json").unwrap();
     fs::write(
         dirs_home.join("deadbeef00000001.json"),
-        r#"{"format":7,"dir":"/nonexistent/bad","session":"not-an-object"}"#,
+        format!(
+            r#"{{"format":{},"dir":"/nonexistent/bad","session":"not-an-object"}}"#,
+            aigit_agent::core::state::FORMAT
+        ),
     )
     .unwrap();
     let st = scene.agent(&scene.repo, &["status", "--json"]);
@@ -227,7 +182,6 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
         state_b.clone(),
         dirs_home.join(format!("{key_b}.seen.json")),
         dirs_home.join(format!("{key_b}.lock")),
-        dirs_home.join(format!("{key_b}.hold")),
         dirs_home.join(format!("{key_b}.stale.tmp")),
         reads_home.join(format!("{key_b}.log")),
     ];
@@ -235,12 +189,10 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
         fs::create_dir_all(extra.parent().unwrap()).unwrap();
         fs::write(extra, b"residue").unwrap();
     }
-    let old_orphan = dirs_home.join("0000000000000003.json");
+    let wrong_fmt_orphan = dirs_home.join("0000000000000003.json");
     let corrupt_orphan = dirs_home.join("0000000000000bad.json");
-    let legacy_hold = dirs_home.join("0000000000000old.hold");
-    fs::write(&old_orphan, r#"{"format":3,"dir":"/deleted/old"}"#).unwrap();
+    fs::write(&wrong_fmt_orphan, r#"{"format":3,"dir":"/deleted/old"}"#).unwrap();
     fs::write(&corrupt_orphan, b"{bad").unwrap();
-    fs::write(&legacy_hold, b"legacy").unwrap();
 
     fs::remove_dir_all(scene.dir("b")).unwrap();
 
@@ -265,10 +217,9 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
     for p in &files_b {
         assert!(!p.exists(), "SessionStart prune must remove {p:?}");
     }
-    assert!(!old_orphan.exists() && !corrupt_orphan.exists() && !legacy_hold.exists());
+    assert!(!wrong_fmt_orphan.exists() && !corrupt_orphan.exists());
     assert!(scene.state_file("a").is_file(), "live dir a must remain");
 
-    fs::write(&legacy_hold, b"legacy2").unwrap();
     fs::write(&corrupt_orphan, b"{bad2").unwrap();
     run_on_event(
         &scene,
@@ -277,7 +228,7 @@ fn deleted_dir_is_omitted_from_status_and_pruned_on_session_start_and_on_event()
             json!({"seq": 1, "kind": "main_advanced", "to": "abc"})
         ),
     );
-    assert!(!legacy_hold.exists() && !corrupt_orphan.exists());
+    assert!(!corrupt_orphan.exists());
 }
 
 #[test]

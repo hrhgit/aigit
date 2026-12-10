@@ -146,7 +146,7 @@ fn rejected_detail_paths_are_normalized_on_ingest() {
         Scene::said(&stop).contains("lint failed"),
         "rejection on latest version must hand over at turn end: {stop}"
     );
-    let words = scene.state("a")["inbox"]["words"]
+    let words = scene.state("a")["inbox"]["notes"]
         .as_array()
         .cloned()
         .unwrap_or_default();

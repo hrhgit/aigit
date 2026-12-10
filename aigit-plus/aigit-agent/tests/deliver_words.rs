@@ -144,7 +144,7 @@ fn say_visitor_appends_maybe_stale_under_pure_premise_without_stale_since() {
     );
     let raw_b = scene.state("b");
     assert!(
-        raw_b["inbox"]["words"][0]["premise"]
+        raw_b["inbox"]["notes"][0]["premise"]
             .get("stale_since")
             .is_none(),
         "stale_since must never be persisted: {raw_b}"
@@ -228,7 +228,7 @@ fn caught_up_skip_and_status_hide_agree_via_is_idle_without_work() {
         &scene.dir("a"),
         &["tell", "--todo", "--key", "ping", "--text", "ping"],
     );
-    let words = scene.state("a")["inbox"]["words"]
+    let words = scene.state("a")["inbox"]["notes"]
         .as_array()
         .cloned()
         .unwrap_or_default();

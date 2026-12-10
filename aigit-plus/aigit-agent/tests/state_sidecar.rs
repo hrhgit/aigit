@@ -304,7 +304,7 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
 
     let st_path = scene.state_file("a");
     let mut raw_st: Value = serde_json::from_slice(&fs::read(&st_path).unwrap()).unwrap();
-    let notes_arr = raw_st["inbox"]["words"].as_array_mut().unwrap();
+    let notes_arr = raw_st["inbox"]["notes"].as_array_mut().unwrap();
     for i in 0..265 {
         notes_arr.push(json!({
             "key": format!("seed-{i}"),
@@ -329,7 +329,7 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
         );
     }
     let st = scene.state("a");
-    let notes = st["inbox"]["words"].as_array().unwrap();
+    let notes = st["inbox"]["notes"].as_array().unwrap();
     assert!(notes.len() <= 257, "got {}", notes.len());
     assert!(notes.iter().any(|w| w["key"] == "keep-todo"));
 

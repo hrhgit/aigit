@@ -43,8 +43,8 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     // Read-only: event updates (`main`, conflicts, finished landings, queue
     // alarms) are already persisted by `on-event` and hooks, so `status` never
     // spawns per-directory refreshes. Uses the single `scan_all` read path:
-    // old formats are ignored, concurrent removals are skipped, only unparseable
-    // or unreadable files count as corrupt, and deleted directories are omitted
+    // concurrent removals are skipped, non-current formats and unparseable or
+    // unreadable files count as corrupt, and deleted directories are omitted
     // (their unlanded work belongs to kernel `aigit status`).
     let mut states = Vec::new();
     let mut corrupt = 0usize;
@@ -56,7 +56,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
                     states.push(*st);
                 }
             }
-            Ok(ReadResult::Missing | ReadResult::OldFormat { .. }) => {}
+            Ok(ReadResult::Missing) => {}
             Ok(ReadResult::Corrupt { mtime, .. }) => {
                 corrupt += 1;
                 if let Some(t) = mtime {

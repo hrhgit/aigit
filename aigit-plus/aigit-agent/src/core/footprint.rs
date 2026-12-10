@@ -241,8 +241,7 @@ fn save_cache(data: &Path, added: &[(String, Vec<String>)], keep: &[(String, Str
 }
 
 /// Fetch `(base, commit)` of the newest version for each change in `ids` via
-/// kit's unified `center::latest` (auto-batched by 200, with centralized compat
-/// fallback to `show` on older `aigit`).
+/// kit's unified `center::latest` (auto-batched by 200).
 fn fetch_versions(
     cwd: &Path,
     ids: &[String],

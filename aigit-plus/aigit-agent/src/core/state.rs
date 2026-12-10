@@ -31,8 +31,8 @@ pub use super::store::{
     temp_path, try_lock_wake,
 };
 
-/// The format of the files. A file of another format is rebuilt on the next hook.
-pub const FORMAT: u32 = 8;
+/// The format of the files. A file of another format is treated as unrecognized and rebuilt on the next hook.
+pub const FORMAT: u32 = 9;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -95,8 +95,6 @@ impl IdleState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BgState {
-    /// 过渡兼容：旧格式状态文件写的是 `"provisional"`；等 `FORMAT` 升级后删掉 alias。
-    #[serde(alias = "provisional")]
     Pending,
     Confirmed,
 }
@@ -293,8 +291,6 @@ pub struct Session {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reminded: Option<String>,
     /// Size of the look log (`looklog.rs`) after last rewrite.
-    /// 过渡兼容：旧格式状态文件键名为 `"read_log"`；等 `FORMAT` 升级后删掉 alias。
-    #[serde(alias = "read_log")]
     pub look_log: u64,
     /// Active standalone subagent identity for `looklog` when `session.id` is `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,8 +431,7 @@ pub struct RepoTrack {
 #[serde(default)]
 pub struct Inbox {
     /// Everything to be said: core notes and `tell` notes.
-    /// 保持状态文件 `FORMAT = 8` JSON 键名 `"words"` 不变，避免破坏现有状态文件。
-    #[serde(rename = "words", skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
     /// Highest kernel event sequence number already applied by `on-event`.
     pub event_seq: i64,
@@ -514,8 +509,8 @@ impl DirState {
         lim > 0 && self.session.last_hook > 0 && at.saturating_sub(self.session.last_hook) >= lim
     }
 
-    /// Clear one failed check kind (and any legacy unknown failure), withdrawing
-    /// the once-only notice once no failed checks remain.
+    /// Clear one failed check kind, withdrawing the once-only notice once no
+    /// failed checks remain.
     pub fn clear_check_kind(&mut self, kind: &str) {
         if self.landing.clear_check_kind(kind) {
             self.withdraw(CORE, super::hook_land::CHECK_FAILED_NOTE);

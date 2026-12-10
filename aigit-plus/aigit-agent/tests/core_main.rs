@@ -310,7 +310,7 @@ fn a_state_file_written_before_main_words_is_read_as_it_was() {
     let (scene, _) = scene_with_todo("main-old-state");
     let path = scene.state_file("a");
     let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    for w in state["inbox"]["words"].as_array_mut().unwrap() {
+    for w in state["inbox"]["notes"].as_array_mut().unwrap() {
         let w = w.as_object_mut().unwrap();
         assert!(w.remove("premise").is_some(), "premise is written");
     }

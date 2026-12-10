@@ -379,8 +379,7 @@ pub(super) fn snapshot_now_at(
 ) -> Option<Snapshot> {
     let snap = Snapshot::from(&aigit.status().ok()?);
     refresh(state, place, aigit, &snap);
-    let head = record::head_of(place, &snap);
-    record::observe(state, &snap, head);
+    record::observe(state, &snap, snap.head.clone());
     Some(snap)
 }
 

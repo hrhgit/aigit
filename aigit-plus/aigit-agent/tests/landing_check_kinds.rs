@@ -1,15 +1,12 @@
-//! Per-check-kind failure tracking and legacy `check_failed: true` compatibility:
+//! Per-check-kind failure tracking:
 //! - Passing a different check kind (`cargo clippy`) does not clear `cargo test` failure;
 //! - Multiple failed kinds (`cargo test`, `pytest`) must each pass before auto-landing;
-//! - Custom `aigit-agent.check` prefixes participate by their own prefix;
-//! - Legacy state files with `landing.check_failed: true` load without corruption and
-//!   clear when any check passes.
+//! - Custom `aigit-agent.check` prefixes participate by their own prefix.
 
 mod common;
 
 use common::{Scene, base};
 use serde_json::{Value, json};
-use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const EXPECTED_NOTICE: &str = "最近一次检查失败，这一版先不自动落，提交或检查通过后落";
@@ -167,59 +164,4 @@ fn chained_check_commands_use_the_last_matching_check_segment() {
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn chained() {}\n")
     );
-}
-
-#[test]
-fn legacy_bool_check_failed_true_is_readable_and_cleared_by_any_check() {
-    let scene = Scene::new("check-kind-legacy-bool", &["a"]);
-    scene.session_start("a", "s1");
-    scene.edit("a", "s1", "src/lib.rs", "pub fn legacy_v1() {}\n");
-
-    // Rewrite state file on disk to legacy boolean `check_failed: true`.
-    let state_path = scene.state_file("a");
-    let mut raw: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    raw["landing"]["check_failed"] = json!(true);
-    fs::write(&state_path, serde_json::to_vec(&raw).unwrap()).unwrap();
-
-    // `aigit agent status --json` reads it cleanly without reporting corrupt_state.
-    let status = scene.agent(&scene.repo, &["status", "--json"]);
-    let corrupt = status["alarms"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|a| a["kind"] == "corrupt_state");
-    assert!(
-        !corrupt,
-        "legacy check_failed: true must not be corrupt: {status}"
-    );
-
-    // TurnEnd is blocked by the legacy unknown failure.
-    assert!(scene.stop("a", "s1", Some(0), false).is_null());
-    assert!(
-        scene.queue().is_empty(),
-        "legacy check_failed: true must block TurnEnd"
-    );
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!([""]));
-
-    // Any passing check clears the legacy unknown failure and lands.
-    scene.checked_bash("a", "s1", "cargo clippy");
-    assert!(
-        !scene.queue().is_empty(),
-        "any passing check must clear legacy check_failed: true and land"
-    );
-    scene.settle();
-    assert_eq!(
-        scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn legacy_v1() {}\n")
-    );
-    assert!(scene.state("a")["landing"]["check_failed"].is_null());
-
-    // Legacy `check_failed: false` also parses cleanly and does not block TurnEnd.
-    scene.edit("a", "s1", "g.txt", "legacy false\n");
-    let mut raw2: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    raw2["landing"]["check_failed"] = json!(false);
-    fs::write(&state_path, serde_json::to_vec(&raw2).unwrap()).unwrap();
-    assert!(scene.stop("a", "s1", Some(0), false).is_null());
-    scene.settle();
-    assert_eq!(scene.on_main("g.txt").as_deref(), Some("legacy false\n"));
 }

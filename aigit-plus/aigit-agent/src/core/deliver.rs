@@ -64,7 +64,7 @@ pub fn prepare_stirred(
     let aigit = Client::new(&dir_place.root);
     let out = aigit.status().ok()?;
     let snapshot = Snapshot::from(&out);
-    let head = record::head_of(&dir_place, &snapshot);
+    let head = snapshot.head.clone();
     let view = snapshot.landing_view();
     let rejection_files = outcome::prefetch_failure_files(&dir_place, &view);
     let caught_up = plan_caught_up(snap_state, &dir_place, &snapshot, || alarm_after);

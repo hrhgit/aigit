@@ -27,7 +27,7 @@ fn has_key_prefix(st: &Value, prefix: &str) -> bool {
 }
 
 fn kept_land_failed(scene: &Scene, dir: &str) -> Value {
-    scene.state(dir)["inbox"]["words"]
+    scene.state(dir)["inbox"]["notes"]
         .as_array()
         .unwrap()
         .iter()

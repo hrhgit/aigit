@@ -192,7 +192,7 @@ fn session_end_during_wake_io_does_not_finish_todo_or_write_woken() {
         st["session"]["woken"].is_null(),
         "ended session must not record woken after SessionEnd: {st}"
     );
-    let todo = st["inbox"]["words"]
+    let todo = st["inbox"]["notes"]
         .as_array()
         .unwrap()
         .iter()

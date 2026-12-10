@@ -20,9 +20,6 @@ use std::path::Path;
 pub const LAND_FAILED_PREFIX: &str = "land-failed:";
 /// Key prefix for non-blocking environment/hook-infra fault notes (`land-env:<entry>`).
 pub const LAND_ENV_PREFIX: &str = "land-env:";
-/// Legacy exact keys (kept for clean withdrawal of pre-entry-keyed state files).
-const LAND_FAILED_LEGACY: &str = "land-failed";
-const LAND_ENV_LEGACY: &str = "land-env";
 /// Prefix of keys for queue-alarm notes (`queue-alarm:<entry>`).
 pub const QUEUE_ALARM_PREFIX: &str = "queue-alarm:";
 
@@ -39,11 +36,11 @@ pub fn queue_alarm_key(entry: i64) -> String {
 }
 
 pub fn is_land_failed_key(key: &str) -> bool {
-    key == LAND_FAILED_LEGACY || key.starts_with(LAND_FAILED_PREFIX)
+    key.starts_with(LAND_FAILED_PREFIX)
 }
 
 pub fn is_land_env_key(key: &str) -> bool {
-    key == LAND_ENV_LEGACY || key.starts_with(LAND_ENV_PREFIX)
+    key.starts_with(LAND_ENV_PREFIX)
 }
 
 pub fn is_landing_failure_key(key: &str) -> bool {
