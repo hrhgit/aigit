@@ -60,7 +60,7 @@ pub(crate) enum Cmd {
     Merge(Describe),
     /// 请求把当前版本落地到主干
     Land {
-        /// 落地提交的说明，默认用改动的标题
+        /// 落地提交的说明；不写且未同时给 --title 时，若当前版本正好是本目录基线后自己做的提交则用该提交的说明，否则用改动标题
         #[arg(short, long)]
         message: Option<String>,
         /// 排上队就返回，不等结果

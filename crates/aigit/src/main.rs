@@ -260,13 +260,8 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let center = session.prepare()?;
             let mut wd = WorkDir::open(center, &dir)?;
-            let (mut value, code) = workdir::land(
-                center,
-                &mut wd,
-                message.as_deref().unwrap_or(""),
-                !no_wait,
-                &desc,
-            )?;
+            let (mut value, code) =
+                workdir::land(center, &mut wd, message.as_deref(), !no_wait, &desc)?;
             if value["ok"] != false {
                 let main = value["work"]["main"].as_str().map(str::to_string);
                 value["mirror"] = mirror::state_at(center, main.as_deref())?;

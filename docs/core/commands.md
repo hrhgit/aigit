@@ -14,7 +14,7 @@
 | `sync` | `[--title <标题>] [--label <键=值>…]` | 0 成功（无阻断并入的冲突），1 遇冲突并不进来（输出与 JSON 字段照旧，`pending` 非空）或失败（如已有未解冲突标记 `unresolved`） |
 | `merge` | `[--title <标题>] [--label <键=值>…]` | 0 成功（含将冲突标记写进文件供解决，与 `git merge` 遇冲突返回 1 不同，因本命令专为写出冲突标记），1 失败（如已有未解冲突标记 `unresolved`） |
 | `publish` | `[--title <标题>] [--label <键=值>…] [--path <路径>…] [--release-hold <键>…]` | 0 成功（只记版本不并主干，已有冲突在 `status.conflicts` 中报告），1 失败（如已有未解冲突标记 `unresolved`） |
-| `land` / `revert` | `[-m <说明>] [--no-wait]`；`land` 可带标题和标签；`revert` 接 `<落地\|改动>` 或 `--to <提交>` | 0 落地、排上队或已交给带 `auto: true` 的插件，1 被拒或失败，2 需人工处理的还要等 |
+| `land` / `revert` | `[-m <说明>] [--no-wait]`；`land` 可带标题和标签（未给 `-m` 且未同时给 `--title` 时，若待落地版本正好是本目录基线后自己做的提交，说明默认取 HEAD 提交的完整说明并去掉 git 注释行，否则用改动标题）；`revert` 接 `<落地\|改动>` 或 `--to <提交>` | 0 落地、排上队或已交给带 `auto: true` 的插件，1 被拒或失败，2 需人工处理的还要等 |
 | `status` | `[--no-plugins]` | 0 成功，1 失败 |
 | `events` / `ls` / `queue ls` | `events [--since N] [--change ID] [--limit N] [--wait 秒] [--kind 种类…] [--exclude 种类…]`；`ls`/`queue ls` 可加 `--all` | 0 成功，1 失败 |
 | `queue cancel` / `retry` | `cancel <号>`；`retry <号>` | `cancel` 未取消成返回 1；`retry` 不在等仍返回 0 |
