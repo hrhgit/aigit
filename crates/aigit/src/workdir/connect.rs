@@ -81,7 +81,13 @@ fn connect_existing(center: &Center, wt: Worktree) -> Result<(Value, String)> {
         format!("工作目录 {target} 已接上")
     } else {
         wd.enlist()?;
-        center.record_dir_connected(&target, branch.as_deref())?;
+        let did = super::origin::dir_id(&wd.gitdir);
+        center.ask(json!({
+            "op": "connect",
+            "dir": target,
+            "dir_id": did,
+            "branch": branch,
+        }))?;
         match &branch {
             Some(b) => format!("已接上已有工作目录 {target}（分支 {b}）"),
             None => format!("已接上已有工作目录 {target}"),
@@ -132,9 +138,16 @@ pub fn connect_command(
     center.git.at(dir).run(&add)?;
     let (root, gitdir) = worktree::locate_from_root(center, &path)?;
     let target = root.to_string_lossy().into_owned();
-    WorkDir::open_at(center, root, gitdir)?.enlist()?;
+    let wd = WorkDir::open_at(center, root, gitdir)?;
+    wd.enlist()?;
+    let did = super::origin::dir_id(&wd.gitdir);
     ensure_maintenance_auto_off(&center.git)?;
-    center.record_dir_connected(&target, Some(&branch))?;
+    center.ask(json!({
+        "op": "connect",
+        "dir": target,
+        "dir_id": did,
+        "branch": branch,
+    }))?;
     let value = json!({"path": target, "branch": branch, "base": main});
     let text = format!("已建好工作目录 {target}（分支 {branch}）");
     Ok((value, text))

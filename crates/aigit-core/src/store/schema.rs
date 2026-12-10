@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS versions(
   title TEXT NOT NULL, labels TEXT NOT NULL, created INTEGER NOT NULL,
   machine TEXT, machine_id TEXT, agent TEXT, head TEXT,
   UNIQUE(change_id, seq));
+CREATE INDEX IF NOT EXISTS versions_head ON versions(head, change_id) WHERE head IS NOT NULL;
 CREATE TABLE IF NOT EXISTS landings(
   main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
   created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);

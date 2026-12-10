@@ -18,6 +18,15 @@ use std::fs;
 const VALID_CATEGORIES: &[&str] = &["记号", "读", "步骤", "借"];
 const ALLOWED_STORE_FILE: &str = "crates/aigit/src/center/handle.rs";
 const KNOWN_STORE_BINDING_EXCEPTIONS: &[(&str, &str)] = &[];
+const FIXED_BOUNDARY: &[(&str, usize)] = &[
+    ("request::PROTOCOL", 2),
+    ("request::check", 1),
+    ("request::handle", 1),
+    ("store.done", 1),
+    ("store::Store", 4),
+    // Transitional format 1 -> 2 upgrade (removed once /srv/aigit is on format 2 + one stable release).
+    ("upgrade::run", 1),
+];
 
 fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String, String)> {
     let mut rows = BTreeMap::new();
@@ -116,6 +125,17 @@ fn kernel_line_doc_matches_cli_direct_kernel_uses() {
 
     let diffs = diff_counts(&report.counts, &doc_rows);
     assert!(diffs.is_empty(), "\n{}", diffs.join("\n"));
+
+    let expected_boundary: BTreeMap<String, usize> = FIXED_BOUNDARY
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), *v))
+        .collect();
+    assert_eq!(
+        report.counts,
+        expected_boundary,
+        "命令行和内核的线已经收完，清单只许保留固定边界这 {} 项，不许再加直接调用",
+        FIXED_BOUNDARY.len()
+    );
 
     assert_eq!(
         report.store_files,

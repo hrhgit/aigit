@@ -200,7 +200,14 @@ impl WorkDir {
 
     /// Open a work directory whose `(root, gitdir)` are already known.
     pub(crate) fn open_at(center: &Center, root: PathBuf, gitdir: PathBuf) -> Result<WorkDir> {
-        let lock = LockGuard::take(&gitdir.join(LOCK))?;
+        let lock = match LockGuard::try_take(&gitdir.join(LOCK))? {
+            Some(lock) => lock,
+            None => {
+                let lock = LockGuard::take(&gitdir.join(LOCK))?;
+                center.clear_attached_cache();
+                lock
+            }
+        };
         Ok(WorkDir::with_lock(center, root, gitdir, lock, false))
     }
 
@@ -306,6 +313,7 @@ impl WorkDir {
     pub(super) fn resume(&mut self, center: &Center) -> Result<()> {
         self.lock = Some(LockGuard::take(&self.gitdir.join(LOCK))?);
         self.waiting = None;
+        center.clear_attached_cache();
         self.clear_position();
         self.load(center, false);
         Ok(())

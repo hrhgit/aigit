@@ -161,12 +161,8 @@ impl WorkDir {
         }
         let fork =
             fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
-        let (fork, ours, theirs) = (
-            center.git.tree_of(&fork)?,
-            center.git.tree_of(head)?,
-            center.git.tree_of(main)?,
-        );
-        let committed = center.merge3(&fork, &ours, &theirs)?;
+        let ours = center.git.tree_of(head)?;
+        let committed = center.merge_trees(&fork, &ours, main)?;
         let joined = if committed.clean() {
             committed.tree
         } else {

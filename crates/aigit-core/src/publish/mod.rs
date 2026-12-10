@@ -1,7 +1,9 @@
 //! Duty 1: record the versions of a change and what each is based on.
 mod changes;
+mod filter;
 mod query;
-pub(crate) use changes::{ChangesAsk, With, changes, one_change_in};
+pub(crate) use changes::{changes, one_change_in};
+pub(crate) use filter::{ChangesAsk, With};
 pub(crate) use query::resolve;
 
 use crate::conflict;

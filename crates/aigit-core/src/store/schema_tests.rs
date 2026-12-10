@@ -46,6 +46,7 @@ fn schema_indexes_are_used_by_hot_query_plans() {
         "verdicts_commit",
         "conflicts_b",
         "origins_attached",
+        "versions_head",
     ];
     for idx in expected {
         let has: bool = db
@@ -106,6 +107,12 @@ fn schema_indexes_are_used_by_hot_query_plans() {
         "SELECT id FROM changes WHERE attached=1 AND machine='m' AND state='open' AND git_dir IS NOT NULL",
     );
     assert!(here.contains("origins_attached"), "{here}");
+    let by_head =
+        plan("SELECT change_id FROM versions WHERE head IS NOT NULL AND head IN ('a', 'b')");
+    assert!(
+        by_head.contains("versions_head") && !by_head.contains("SCAN "),
+        "{by_head}"
+    );
     let tables: Vec<String> = {
         let mut stmt = db
             .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")

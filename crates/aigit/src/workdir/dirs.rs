@@ -1,8 +1,7 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
-use super::origin::attached_here;
 use super::view;
 use super::worktree::{self, Location};
-use super::{WorkDir, ask, items};
+use super::{WorkDir, ask, is_in_line, items};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
@@ -92,26 +91,43 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
 }
 
 /// Close the changes this machine's work directories are at work on
-/// (`origins.attached`) whose directory is gone.
+/// (`attached: true`) whose directory is gone.
 pub fn close_gone(center: &Center) -> Result<Vec<String>> {
+    let changes = match center.take_pending_attached() {
+        Some(items) => items,
+        None => center.fetch_attached()?.1,
+    };
     let mut closed = vec![];
+    let mut attempted_close = false;
     let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
-    for origin in attached_here(center)? {
-        let key = (origin.git_dir, origin.id);
+    for item in &changes {
+        if item["last_entry_state"].as_str().is_some_and(is_in_line) {
+            continue;
+        }
+        let Some(change) = item["id"].as_str() else {
+            continue;
+        };
+        let dir = &item["dir"];
+        let Some(git_dir) = dir["git_dir"].as_str() else {
+            continue;
+        };
+        let dir_id = dir["id"].as_str().map(str::to_string);
+        let key = (git_dir.to_string(), dir_id);
         let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
             worktree::locate_gitdir(center, git_dir, id.as_deref())
         });
         match loc {
             Location::Live { .. } => continue,
             Location::Unreachable { why } => {
-                worktree::warn_unreachable_once(Path::new(&origin.change), why);
+                worktree::warn_unreachable_once(Path::new(change), why);
                 continue;
             }
             Location::Gone => {}
         }
+        attempted_close = true;
         let close = json!({
             "op": "close",
-            "change": origin.change,
+            "change": change,
             "reason": "gone",
             "expect": {"queued": false},
         });
@@ -124,8 +140,11 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
             continue;
         }
         if ended["close_reason"] == "gone" {
-            closed.push(origin.change);
+            closed.push(change.to_string());
         }
+    }
+    if !attempted_close {
+        center.cache_attached_after_close_gone(changes);
     }
     Ok(closed)
 }

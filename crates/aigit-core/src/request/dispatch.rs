@@ -103,10 +103,7 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
             }
             Ok((queue::list(store, all, entry_id)?, Durable::Done))
         }
-        "merge" => Ok((
-            merge(store, a.text("change"), a.need("tree")?, a.need("base")?)?,
-            Durable::Done,
-        )),
+        "merge" => Ok((dispatch_merge(store, req, &a)?, Durable::Done)),
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }
@@ -200,6 +197,7 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
             };
             Ok(PreparedWrite::Ready(crate::advance::advance(store, &ask)?))
         }
+        "connect" => Ok(PreparedWrite::Ready(dispatch_connect(store, req)?)),
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }
@@ -397,8 +395,84 @@ fn publish_head(req: &Value) -> Result<Option<&str>> {
     }
 }
 
-/// Merge a work directory's current tree with main, by the same rule the queue uses.
-fn merge(store: &Store, change: Option<&str>, tree: &str, base: &str) -> Result<Value> {
+fn opt_non_empty_str<'a>(req: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    match req.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+        Some(_) => err("usage", format!("请求的 {key} 要是非空字符串")),
+    }
+}
+
+fn dispatch_connect(store: &Store, req: &Value) -> Result<Value> {
+    const ALLOWED: &[&str] = &["op", "protocol", "dir", "dir_id", "branch", "expect"];
+    if let Some(obj) = req.as_object() {
+        for key in obj.keys() {
+            if !ALLOWED.contains(&key.as_str()) {
+                return err("usage", format!("connect 请求没有这个参数：{key}"));
+            }
+        }
+    }
+    Expect::from_request(req, &[])?;
+    let dir = match req.get("dir") {
+        None | Some(Value::Null) => return Err(Args::missing("dir")),
+        Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+        Some(_) => return err("usage", "请求的 dir 要是非空字符串"),
+    };
+    let dir_id = opt_non_empty_str(req, "dir_id")?;
+    let branch = opt_non_empty_str(req, "branch")?;
+    let seq = store.record_dir_connected(dir, dir_id, branch)?;
+    Ok(json!({"seq": seq}))
+}
+
+fn dispatch_merge(store: &Store, req: &Value, a: &Args<'_>) -> Result<Value> {
+    const ALLOWED: &[&str] = &["op", "protocol", "change", "tree", "base", "theirs"];
+    if let Some(obj) = req.as_object() {
+        for key in obj.keys() {
+            if !ALLOWED.contains(&key.as_str()) {
+                return err("usage", format!("merge 请求没有这个参数：{key}"));
+            }
+        }
+    }
+    let change = match req.get("change") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return err("usage", "请求的 change 要是字符串"),
+    };
+    let tree = a.need("tree")?;
+    let base = a.need("base")?;
+    let theirs = opt_non_empty_str(req, "theirs")?;
+    merge(store, change, tree, base, theirs)
+}
+
+/// Merge a work directory's current tree with `theirs` (or current main when
+/// `theirs` is omitted), by the same rule and cache the queue uses.
+fn merge(
+    store: &Store,
+    change: Option<&str>,
+    tree: &str,
+    base: &str,
+    theirs: Option<&str>,
+) -> Result<Value> {
+    if let Some(theirs) = theirs {
+        if change.is_some() {
+            store.reconcile()?;
+        } else {
+            store.sync_merge_rules()?;
+        }
+        let change = change.map(|c| publish::resolve(&store.db, c)).transpose()?;
+        let theirs_tree = store.git.tree_of(theirs)?;
+        let base_tree = match change.as_deref() {
+            Some(change) => merges::effective_base(store, change, None, base)?,
+            None => store.git.tree_of(base)?,
+        };
+        let merged = store.merge3(&base_tree, tree, &theirs_tree)?;
+        return Ok(json!({
+            "theirs_tree": theirs_tree,
+            "base_tree": base_tree,
+            "tree": merged.tree,
+            "conflicts": merged.conflicts,
+        }));
+    }
     let main = store.reconcile()?;
     let change = change.map(|c| publish::resolve(&store.db, c)).transpose()?;
     let main_tree = store.git.tree_of(&main)?;
@@ -408,7 +482,7 @@ fn merge(store: &Store, change: Option<&str>, tree: &str, base: &str) -> Result<
     };
     let merged = store.merge3(&base_tree, tree, &main_tree)?;
     Ok(json!({
-        "main": main, "main_tree": main_tree, "base_tree": base_tree,
-        "tree": merged.tree, "conflicts": merged.conflicts,
+        "main": main, "main_tree": main_tree, "theirs_tree": main_tree,
+        "base_tree": base_tree, "tree": merged.tree, "conflicts": merged.conflicts,
     }))
 }

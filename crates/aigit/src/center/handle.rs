@@ -2,28 +2,20 @@
 //!
 //! This is the ONLY file in `crates/aigit/src` allowed to touch the kernel's
 //! `Store` directly: every other CLI module receives `&Center` and talks to
-//! the kernel via `Center::ask` / `Center::request` (`request::handle`), plus
-//! the few wrapped calls documented in `docs/core/kernel-line.md`.
+//! the kernel via `Center::ask` / `Center::request` (`request::handle`).
 use super::cli_db::CliDb;
-use aigit_core::error::{Error, Result, err};
+use aigit_core::error::{Result, err};
 use aigit_core::git::{Git, Merge};
 use aigit_core::platform;
 use aigit_core::request;
 use aigit_core::store::Store;
 use serde_json::{Value, json};
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Kernel request protocol spoken by CLI wrappers.
 const CLIENT_PROTOCOL: u64 = 2;
-
-/// A change a work directory on this machine is at work on.
-pub struct LocalOrigin {
-    pub change: String,
-    pub git_dir: String,
-    pub id: Option<String>,
-}
 
 /// Parsed answer from `op: "main"`.
 #[derive(Clone, Debug)]
@@ -35,6 +27,11 @@ pub struct MainInfo {
     pub wanted: i64,
 }
 
+struct AttachedSnap {
+    changes: Vec<Value>,
+    close_gone_done: bool,
+}
+
 /// CLI handle to one repository's center: git handle, data directory, mirrored
 /// branch name, CLI-owned state DB (`cli/state.db`), and private kernel `Store`.
 pub struct Center {
@@ -43,7 +40,10 @@ pub struct Center {
     pub main_branch: String,
     pub cli: CliDb,
     machine_id: OnceCell<String>,
-    merge_rules: std::cell::RefCell<Option<String>>,
+    merge_rules: RefCell<Option<String>>,
+    last_wanted: Cell<Option<i64>>,
+    attached_snap: RefCell<Option<AttachedSnap>>,
+    seen_warnings: RefCell<HashSet<String>>,
     store: Store,
 }
 
@@ -89,7 +89,10 @@ impl Center {
             main_branch,
             cli,
             machine_id: OnceCell::new(),
-            merge_rules: std::cell::RefCell::new(None),
+            merge_rules: RefCell::new(None),
+            last_wanted: Cell::new(None),
+            attached_snap: RefCell::new(None),
+            seen_warnings: RefCell::new(HashSet::new()),
             store,
         })
     }
@@ -101,8 +104,27 @@ impl Center {
     }
 
     /// Send a raw JSON request to the kernel (`request::handle`).
+    /// Any advisory `warnings` returned by the kernel are printed to stderr
+    /// once per command/stream line while staying intact in the JSON answer.
     pub fn request(&self, req: &Value) -> Result<Value> {
-        request::handle(&self.store, req)
+        let is_read = matches!(
+            req.get("op").and_then(Value::as_str),
+            Some("main" | "changes" | "events" | "queue" | "merge")
+        );
+        if !is_read {
+            self.attached_snap.borrow_mut().take();
+            self.last_wanted.set(None);
+        }
+        let ans = request::handle(&self.store, req)?;
+        if let Some(list) = ans.get("warnings").and_then(Value::as_array) {
+            let mut seen = self.seen_warnings.borrow_mut();
+            for msg in list.iter().filter_map(Value::as_str) {
+                if seen.insert(msg.to_string()) {
+                    eprintln!("aigit: {msg}");
+                }
+            }
+        }
+        Ok(ans)
     }
 
     /// Send a protocol-v2 JSON request to the kernel.
@@ -114,24 +136,26 @@ impl Center {
         self.request(&req)
     }
 
-    /// Fetch `op: "main"` and cache `machine_id` and `merge_rules`. Pass
-    /// `on_disk: true` for internal reads that must not trigger a WAL fsync.
+    /// Fetch `op: "main"` and cache `machine_id`, `merge_rules`, and `wanted`.
+    /// Pass `on_disk: true` for internal reads that must not trigger a WAL fsync.
     pub fn main_info(&self, on_disk: bool) -> Result<MainInfo> {
         let ans = self.ask(json!({"op": "main", "on_disk": on_disk}))?;
         let machine = ans["machine"].as_str().unwrap_or("").to_string();
         let merge_rules = ans["merge_rules"].as_str().unwrap_or("").to_string();
+        let wanted = ans["wanted"].as_i64().unwrap_or(0);
         if !machine.is_empty() {
             let _ = self.machine_id.set(machine.clone());
         }
         if !merge_rules.is_empty() {
             *self.merge_rules.borrow_mut() = Some(merge_rules.clone());
         }
+        self.last_wanted.set(Some(wanted));
         Ok(MainInfo {
             main: ans["main"].as_str().unwrap_or("").to_string(),
             machine,
             merge_rules,
             last_event: ans["last_event"].as_i64().unwrap_or(0),
-            wanted: ans["wanted"].as_i64().unwrap_or(0),
+            wanted,
         })
     }
 
@@ -156,49 +180,112 @@ impl Center {
         Ok(self.main_info(true)?.machine)
     }
 
-    /// Kernel wrapper (kept under stop condition): open attached changes on this machine.
-    pub fn attached_on(&self) -> Result<Vec<LocalOrigin>> {
-        Ok(self
-            .store
-            .attached_on()?
+    /// Active queue count observed by the most recent `op: "main"` before any write.
+    pub fn last_wanted(&self) -> Option<i64> {
+        self.last_wanted.get()
+    }
+
+    /// Query all open attached changes on this machine via `op: "changes"` and
+    /// remember them for `close_gone` and `WorkDir::open` in the same command.
+    pub fn fetch_attached(&self) -> Result<(String, Vec<Value>)> {
+        let ans = self.ask(json!({
+            "op": "changes",
+            "attached": true,
+            "with": ["dir"],
+            "on_disk": true,
+        }))?;
+        let main = ans["main"].as_str().unwrap_or("").to_string();
+        let changes = ans["changes"].as_array().cloned().unwrap_or_default();
+        *self.attached_snap.borrow_mut() = Some(AttachedSnap {
+            changes: changes.clone(),
+            close_gone_done: false,
+        });
+        Ok((main, changes))
+    }
+
+    /// Take attached changes already fetched during `mirror::align` for `close_gone`.
+    pub fn take_pending_attached(&self) -> Option<Vec<Value>> {
+        let mut slot = self.attached_snap.borrow_mut();
+        let snap = slot.as_ref()?;
+        if snap.close_gone_done {
+            return None;
+        }
+        slot.take().map(|s| s.changes)
+    }
+
+    /// Cache attached changes verified live by `close_gone` for `WorkDir::open`
+    /// and same-command read reuse (cleared on any write or lock contention).
+    pub fn cache_attached_after_close_gone(&self, changes: Vec<Value>) {
+        *self.attached_snap.borrow_mut() = Some(AttachedSnap {
+            changes,
+            close_gone_done: true,
+        });
+    }
+
+    /// Drop any cached attached changes snapshot.
+    pub fn clear_attached_cache(&self) {
+        self.attached_snap.borrow_mut().take();
+    }
+
+    /// Look up open attached change ids for `dir_id` from the fresh same-command
+    /// snapshot (`None` when no valid snapshot is cached).
+    pub fn cached_attached_to(&self, dir_id: &str) -> Option<Vec<String>> {
+        let slot = self.attached_snap.borrow();
+        let snap = slot.as_ref()?;
+        let ids = snap
+            .changes
+            .iter()
+            .filter(|c| c["dir"]["id"].as_str() == Some(dir_id))
+            .filter_map(|c| c["id"].as_str().map(str::to_string))
+            .take(2)
+            .collect();
+        Some(ids)
+    }
+
+    /// Look up one attached change item from the fresh same-command snapshot.
+    pub fn cached_attached_item(&self, change: &str) -> Option<Value> {
+        let slot = self.attached_snap.borrow();
+        let snap = slot.as_ref()?;
+        snap.changes
+            .iter()
+            .find(|c| c["id"].as_str() == Some(change))
+            .cloned()
+    }
+
+    /// Three-way merge of arbitrary commits/trees via `op: "merge"` (`theirs`).
+    pub fn merge_trees(&self, base: &str, tree: &str, theirs: &str) -> Result<Merge> {
+        let ans = self.ask(json!({
+            "op": "merge",
+            "base": base,
+            "tree": tree,
+            "theirs": theirs,
+        }))?;
+        let conflicts = ans["conflicts"]
+            .as_array()
             .into_iter()
-            .map(|o| LocalOrigin {
-                change: o.change,
-                git_dir: o.git_dir,
-                id: o.id,
-            })
-            .collect())
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        Ok(Merge {
+            tree: ans["tree"].as_str().unwrap_or("").to_string(),
+            conflicts,
+        })
     }
 
-    /// Kernel wrapper (kept under stop condition): open attached changes for one dir.
-    pub fn attached_to(&self, dir_id: &str) -> Result<Vec<String>> {
-        self.store.attached_to(dir_id)
+    /// Clear per-turn warning dedup state after `finish()` runs.
+    pub fn clear_warnings(&self) {
+        self.seen_warnings.borrow_mut().clear();
     }
 
-    /// Kernel wrapper (kept under stop condition): record `dir_connected` event.
-    pub fn record_dir_connected(&self, dir: &str, branch: Option<&str>) -> Result<i64> {
-        self.store.record_dir_connected(dir, branch)
-    }
-
-    /// Kernel wrapper (kept under stop condition): subset of heads matching live landings.
-    pub fn live_landed_heads(&self, heads: &[&str]) -> Result<HashSet<String>> {
-        self.store.live_landed_heads(heads)
-    }
-
-    /// Kernel wrapper (kept under stop condition): 3-way merge for arbitrary trees.
-    pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
-        self.store.merge3(base, ours, theirs)
-    }
-
-    /// Kernel wrapper (kept under stop condition): drain advisory conflict refresh errors.
-    pub fn take_refresh_errors(&self) -> Vec<Error> {
-        self.store.take_refresh_errors()
-    }
-
-    /// Kernel wrapper (kept under stop condition): clear reconcile cache between stream lines.
-    pub fn clear_reconcile_cache(&self) {
+    /// Fixed kernel boundary for long-lived handles (`aigit request --stream`
+    /// between lines): clear per-request CLI and kernel caches. One-shot
+    /// commands do not call this.
+    pub fn done(&self) {
         self.merge_rules.borrow_mut().take();
-        self.store.clear_reconcile_cache();
+        self.last_wanted.set(None);
+        self.attached_snap.borrow_mut().take();
+        self.seen_warnings.borrow_mut().clear();
+        self.store.done();
     }
 }
 

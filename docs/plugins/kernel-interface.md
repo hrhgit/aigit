@@ -1,26 +1,31 @@
 # 内核接口清单
 
-列出内核接受的全部 JSON 请求（`crates/aigit-core/src/request/dispatch.rs`）和内核与命令行读取的全部 `aigit.*` 配置项（`crates/aigit-core/src`、`crates/aigit/src`）。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对这份清单和代码一致；新增或增删任何一项前，先过 `AGENTS.md` 里往内核加接口的三问。协议号现为 `2`（只认 `2`），不再支持 `request_id`。命令行这一层尚未改走请求、直接用到内核库的地方，另记在 `../core/kernel-line.md`。
+列出内核接受的全部 JSON 请求（`crates/aigit-core/src/request/dispatch.rs`）和内核与命令行读取的全部 `aigit.*` 配置项（`crates/aigit-core/src`、`crates/aigit/src`）。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对这份清单和代码一致；新增或增删任何一项前，先过 `AGENTS.md` 里往内核加接口的三问。协议号现为 `2`（只认 `2`），不再支持 `request_id`。命令行和内核的固定边界记在 `../core/kernel-line.md`。
 
 ## 请求（`op`）
 
 | `op` | 做什么 | 谁在用 |
 |---|---|---|
 | `main` | 读主干、最新事件序号 `last_event`、在排想落数 `wanted`、机器号 `machine`、合并规则指纹 `merge_rules` 与 `mirror` 状态 | `aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
-| `changes` | 统一读改动：按 `ids`、`open: true` 或 `all: true` 三选一，按 `with`（`versions`/`conflicts`/`landings`/`queue`/`dir`）附明细，可同快照带 `events` | `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`、`aigit-web`、`aigit-plugin-kit`、命令行 |
+| `changes` | 统一读改动：按 `ids`、`open: true`、`all: true`（最多一个）及筛选 `attached: true`（本机仍附着）、`dir_id`、`heads`（至少有一版的 `head` 在其中）组合查询（意思是都满足），按 `with`（`versions`/`conflicts`/`landings`/`queue`/`dir`）附明细，可同快照带 `events` | `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`、`aigit-web`、`aigit-plugin-kit`、命令行 |
 | `events` | 按序号、`change`、`kinds`/`exclude` 读取事件；返回前保证交出的最后一条序号已落盘（记水位 `events_durable`，已落过的不重复落盘；`on_disk: true` 只读已落盘部分、不刷盘） | `aigit-plugin-kit`、命令行（`events`/`plugin run`） |
 | `queue` | 列出队列里未结束或全部（`all: true`）想落，或按 `entry` 查单条；每条带 `checks` 与现算的 `state` | `aigit-web`、命令行（`queue ls`/`queue wait`/`queue run`） |
-| `merge` | 按内核唯一合并规则把工作目录树与主干三方合并 | 命令行（`sync`/`merge`） |
+| `merge` | 按内核唯一合并规则和缓存三方合并；可带可选 `theirs`（提交或树），不给就是当前主干 | 命令行（`sync`/`merge`/重放与接上版本） |
 | `publish` | 记下改动的新版本、基线、标题、标签、来源目录 `dir` 与 `head`；支持 `expect.latest` 条件写 | 命令行（`publish`）；`aigit-agent` 等经命令行 |
 | `close` | 关闭改动并在锁内取消该改动未结束的落地想落；支持 `expect.queued: false` 条件写 | `aigit-web`、命令行（`close`/`abandon`） |
 | `enqueue` | 排入想落：落一版（`change`+`version`，可带 `files`）、撤回一次落地（`revert`）、或退回主干（`to`+必填 `expect.main`）；写后看一遍队列 | `aigit-agent`、`aigit-web`、命令行（`land`/`revert`） |
 | `cancel` | 取消尚未结束的想落（按 `entry`，支持 `expect.version` 条件写） | `aigit-web`、命令行（`queue cancel`） |
 | `verdict` | 写下或撤掉（`decision: null`）一个检查对某个提交的结论（`pass`/`fail`/`pending`）；回答 `used` 并看一遍队列 | 命令行（`queue run`/`queue retry`）、外部检查程序 |
 | `advance` | 把队列外用 git 做的提交并进主干（主干只往前加），支持 `expect.main` 条件写，写后看一遍队列 | `aigit-plugin-kit`、命令行（`mirror::intake`） |
+| `connect` | 记一个 `dir_connected` 事件（`dir`、可选 `dir_id` 与 `branch`），落盘后回答事件序号 `seq`；不存别的状态，重复发就重复记 | 命令行（`aigit connect`） |
+
+`connect` 放进内核的理由：事件只有内核这一条流，“一个工作目录接上了中心”是中心的事实，订它的程序不止一个。
+
+所有请求的回答在本次请求里顺手做的事（重算冲突等）出了不挡路的错时，会带一个可选的 `warnings`（字符串数组）；没有时不带这个键。命令行把它们打到标准错误，`aigit request` 原样透出去。
 
 ## `changes` 的回答
 
-顶层返回 `changes`（数组：`ids` 按问的顺序，`open`/`all` 按 `created, id` 升序）、`main`（当前主干提交或 `null`）、`last_event`（最新事件序号）；带 `events` 对象时同快照另加 `events` 与 `next`（单个 `ids` 仅含该改动事件，其余为中心级）。`ids` 里找不到或写法不对的项为 `{"id":<原值>,"ok":false,"error","message","data"?}`，不连累其余项。`publish` 与 `close` 返回同一个单项结构（含 `conflicts`/`landings`/`queue`）加顶层 `main`（`publish` 另带 `added`）。
+顶层返回 `changes`（数组：`ids` 按问的顺序，其余按 `created, id` 升序）、`main`（当前主干提交或 `null`）、`last_event`（最新事件序号）；带 `events` 对象时同快照另加 `events` 与 `next`（单个 `ids` 仅含该改动事件，其余为中心级）。`ids` 里找不到或写法不对的项为 `{"id":<原值>,"ok":false,"error","message","data"?}`，不连累其余项；`ids` 与 `attached`/`dir_id`/`heads` 联用时，不满足筛选的已有改动直接略过。`publish` 与 `close` 返回同一个单项结构（含 `conflicts`/`landings`/`queue`）加顶层 `main`（`publish` 另带 `added`）。
 
 | 字段 | 何时给 | 含义 |
 |---|---|---|
@@ -40,7 +45,7 @@
 | `conflicts` | `with` 含 `conflicts` | 当前冲突列表（`with`/`with_title`/`with_name`/`who`/`with_who`/`opened_seq`/`paths`） |
 | `landings` | `with` 含 `landings` | 全部落地记录（含已撤回，按落地顺序：`version`/`main_commit`/`reverted`/`who`/`head`） |
 | `queue` | `with` 含 `queue` | 最近一条 `land` 排队记录对象（含 `checks`）或 `null` |
-| `dir` | `with` 含 `dir` | 来源目录 `{"machine","path","git_dir","id","gone"}` 或 `null`（`gone` 由命令行层补上） |
+| `dir` | `with` 含 `dir` | 来源目录 `{"machine","path","git_dir","id","attached","gone"}` 或 `null`（`gone` 由命令行层补上；`attached` 为布尔值，撤回后重开仍为 `false`） |
 
 ## 配置（`aigit.*`）
 
@@ -74,7 +79,7 @@
 
 - `changed`：带 `expect` 的条件写与现状不符（`publish` 的 `expect.latest`、`close` 的 `expect.queued`、`enqueue` 退回的 `expect.main`、`advance` 的 `expect.main`、`cancel` 的 `expect.version`），`data` 用和 `expect` 相同的键给出当前值；`expect` 里写不存在的提交也报 `changed`。
 - `protocol`：协议号不是 `2`（`data` 带 `protocol`、`oldest: 2`、`newest: 2`）。
-- `usage`：缺字段、类型不对、写了不认识的 `with`/`expect` 键，或传了已去掉的操作或参数（`entry`/`revert`/`retry`、`request_id`/`previous`/`unless_queued`/`if_request`/`request_prefix`/`base`/`upto`）。
+- `usage`：缺字段、类型不对、写了不认识的参数或 `with`/`expect` 键，或传了已去掉的操作或参数（`entry`/`revert`/`retry`、`request_id`/`previous`/`unless_queued`/`if_request`/`request_prefix`/`base`/`upto`）。
 - `main_moved`：`op: "advance"` 比较交换试满仍遇并发移动主干时返回，提示重发。
 
 ## 落地提交说明行

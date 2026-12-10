@@ -27,6 +27,10 @@ pub(super) struct Looked {
 
 enum IntakeStep {
     Done(Looked),
+    CheckMainViaAttached {
+        branch: String,
+        raw_note: Option<String>,
+    },
     Advance {
         main: String,
         branch: String,
@@ -59,14 +63,21 @@ fn warn_branch_rewritten(center: &Center, old: &str, new: &str) {
 /// When `defer_rewrite` is true (background `queue run` / `plugin run`), a branch
 /// moved back or rewritten relative to `branch_seen` is left untouched for the next
 /// foreground command so the stderr notice reaches a user instead of a log.
-fn inspect_intake_locked(center: &Center, defer_rewrite: bool) -> Result<IntakeStep> {
+fn inspect_intake_locked(
+    center: &Center,
+    defer_rewrite: bool,
+    fetch_attached: bool,
+) -> Result<IntakeStep> {
     let git = &center.git;
     let (seen, raw_note) = seen_and_note(center)?;
     test_pause("look");
-    let Some(main) = git.ref_commit(MAIN)? else {
+    let Some(branch) = branch_at(center)? else {
         return Ok(IntakeStep::Done(Looked { behind: None }));
     };
-    let Some(branch) = branch_at(center)? else {
+    if fetch_attached && seen.as_deref() == Some(branch.as_str()) {
+        return Ok(IntakeStep::CheckMainViaAttached { branch, raw_note });
+    }
+    let Some(main) = git.ref_commit(MAIN)? else {
         return Ok(IntakeStep::Done(Looked { behind: None }));
     };
     if main == branch {
@@ -211,17 +222,41 @@ fn run_core_advance(
     }
 }
 
-/// Run intake once (non-blocking when `!wait`). Returns `None` if `branch.lock` was busy.
-pub(super) fn take_in(center: &Center, wait: bool, defer_rewrite: bool) -> Result<Option<Looked>> {
+/// Run intake once (non-blocking when `!wait`). When `fetch_attached` is true
+/// and `branch_seen == branch` (the hot path), coalesces reading `refs/aigit/main`
+/// with `close_gone`'s `op: "changes"` (`attached: true`) outside `branch.lock`.
+/// Returns `None` if `branch.lock` was busy.
+pub(super) fn take_in(
+    center: &Center,
+    wait: bool,
+    defer_rewrite: bool,
+    fetch_attached: bool,
+) -> Result<Option<Looked>> {
     let step = {
         let Some(_turn) = branch_lock(center, wait)? else {
             return Ok(None);
         };
         journal::recover(center)?;
-        inspect_intake_locked(center, defer_rewrite)?
+        inspect_intake_locked(center, defer_rewrite, fetch_attached)?
     };
     let looked = match step {
         IntakeStep::Done(looked) => looked,
+        IntakeStep::CheckMainViaAttached { branch, raw_note } => {
+            let (main, _) = center.fetch_attached()?;
+            if main == branch {
+                if raw_note.is_some_and(|n| !n.is_empty())
+                    && let Some(_turn) = branch_lock(center, false)?
+                    && branch_at(center)?.as_deref() == Some(main.as_str())
+                {
+                    center.cli.set(NOTE, "")?;
+                }
+                Looked { behind: None }
+            } else {
+                Looked {
+                    behind: Some((main, branch)),
+                }
+            }
+        }
         IntakeStep::Advance { main, branch, seen } => {
             run_core_advance(center, &main, &branch, seen.as_deref())?
         }
@@ -250,6 +285,6 @@ pub(crate) fn ensure_intake_synced(center: &Center) -> Result<()> {
     if seen.as_deref() == Some(branch.as_str()) {
         return Ok(());
     }
-    let _ = take_in(center, true, false)?;
+    let _ = take_in(center, true, false, false)?;
     Ok(())
 }

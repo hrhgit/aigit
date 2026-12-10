@@ -208,8 +208,7 @@ fn replay(
     let mut onto = main.to_string();
     let mut onto_tree = center.git.tree_of(main)?;
     for (parent, raw) in &chain {
-        let parent_tree = center.git.tree_of(parent)?;
-        let merged = center.merge3(&parent_tree, &raw.tree, &onto_tree)?;
+        let merged = center.merge_trees(parent, &raw.tree, &onto_tree)?;
         if !merged.clean() {
             let list = merged.conflicts.join("、");
             eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");

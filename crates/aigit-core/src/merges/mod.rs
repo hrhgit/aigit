@@ -87,7 +87,7 @@ impl MergeBatch {
 
 impl Store {
     /// The merge policy in effect (asking git when the library cannot say).
-    pub fn policy(&self) -> Result<Arc<MergePolicy>> {
+    pub(crate) fn policy(&self) -> Result<Arc<MergePolicy>> {
         match self.git.merge_policy(true)? {
             Some(p) => Ok(p),
             None => crate::error::err("git", "读不出合并规则"),
@@ -96,7 +96,7 @@ impl Store {
 
     /// The kernel's single merge, remembered: the same three trees give the
     /// same answer under the same rules.
-    pub fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
+    pub(crate) fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
         let ask = MergeAsk::new(base, ours, theirs);
         let mut batch = MergeBatch::default();
         self.merge_cached(std::slice::from_ref(&ask), &mut batch, true, true)

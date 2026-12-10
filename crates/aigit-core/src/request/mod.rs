@@ -88,11 +88,15 @@ pub(super) enum Durable {
 }
 
 /// One request, answered. Every event number in the answer (`next`,
-/// `last_event`, any `opened_seq`) is on the disk before it leaves unless
-/// `on_disk: true` asks to cap sequence numbers to `events_durable` instead.
+/// `last_event`, `seq`, any `opened_seq`) is on the disk before it leaves
+/// unless `on_disk: true` asks to cap sequence numbers to `events_durable`
+/// instead. Advisory non-blocking failures (such as conflict refresh errors)
+/// are drained per request and attached under `warnings` when non-empty.
 pub fn handle(store: &Store, req: &Value) -> Result<Value> {
     let on_disk = wants_on_disk(req);
-    let (mut answer, durable) = answer(store, req, on_disk)?;
+    let res = answer(store, req, on_disk);
+    let warnings = store.take_refresh_errors();
+    let (mut answer, durable) = res?;
     match durable {
         Durable::Done => {}
         Durable::Check => {
@@ -105,6 +109,15 @@ pub fn handle(store: &Store, req: &Value) -> Result<Value> {
         Durable::Flush(seq) => {
             store.flush_durable_to(seq)?;
         }
+    }
+    if !warnings.is_empty()
+        && let Some(map) = answer.as_object_mut()
+    {
+        let list: Vec<Value> = warnings
+            .into_iter()
+            .map(|e| json!(format!("没能重算冲突：{}", e.message)))
+            .collect();
+        map.insert("warnings".into(), Value::Array(list));
     }
     Ok(answer)
 }
@@ -172,7 +185,10 @@ fn handed(answer: &Value) -> i64 {
         }
     }
     let top = |k: &str| answer.get(k).and_then(Value::as_i64).unwrap_or(0);
-    opened(answer).max(top("next")).max(top("last_event"))
+    opened(answer)
+        .max(top("next"))
+        .max(top("last_event"))
+        .max(top("seq"))
 }
 
 fn answer(store: &Store, req: &Value, on_disk: bool) -> Result<(Value, Durable)> {
@@ -226,6 +242,6 @@ fn finish_post(store: &Store, response: Value, post: Post) -> Result<Value> {
 fn is_write_op(op: &str) -> bool {
     matches!(
         op,
-        "publish" | "close" | "enqueue" | "cancel" | "verdict" | "advance"
+        "publish" | "close" | "enqueue" | "cancel" | "verdict" | "advance" | "connect"
     )
 }

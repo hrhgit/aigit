@@ -13,7 +13,7 @@ mod cli_db;
 mod handle;
 
 pub use cli_db::CliDb;
-pub use handle::{Center, LocalOrigin, MainInfo};
+pub use handle::{Center, MainInfo};
 
 use crate::{mirror, plugin, workdir};
 use aigit_core::error::Result;
@@ -161,7 +161,7 @@ impl CenterSession {
             } else {
                 mirror::AlignMode::Foreground
             };
-            match mirror::align(center, mode) {
+            match mirror::align_prepare(center, mode, wt_changed) {
                 Ok(res) => self.align_result = res,
                 Err(e) => {
                     let name = &center.main_branch;
@@ -183,7 +183,6 @@ impl CenterSession {
     /// Single unified post-command / post-stream-line finish step:
     /// 1. Kick the queue/spread runner if queue work is due or `spread_seen != main`.
     /// 2. Kick event delivery if on-event plugins have undelivered events.
-    /// 3. Flush accumulated `refresh_errors` to stderr.
     pub fn finish(&mut self, opts: FinishOpts) {
         let Some(center) = self.center.as_ref() else {
             return;
@@ -207,9 +206,7 @@ impl CenterSession {
         if need_events {
             plugin::kick(center, &self.on_event_names, main.as_ref(), exact_events);
         }
-        for error in center.take_refresh_errors() {
-            eprintln!("aigit: 没能重算冲突：{}", error.message);
-        }
+        center.clear_warnings();
     }
 
     fn reset(&mut self) {

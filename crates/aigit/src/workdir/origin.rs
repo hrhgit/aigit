@@ -1,7 +1,7 @@
 //! Work-directory identity (`aigit-dir-id`), center attachment queries, and
 //! `dir.gone` enrichment for `show`/`latest`.
 use super::WorkDir;
-use crate::center::{Center, LocalOrigin};
+use crate::center::Center;
 use aigit_core::error::Result;
 use aigit_core::names;
 use serde_json::{Value, json};
@@ -18,15 +18,25 @@ pub(super) fn dir_id(gitdir: &Path) -> Option<String> {
     Some(text.trim().to_string()).filter(|id| !id.is_empty())
 }
 
-/// The changes this machine's work directories are at work on, excluding those
-/// with a landing in line.
-pub(super) fn attached_here(center: &Center) -> Result<Vec<LocalOrigin>> {
-    center.attached_on()
-}
-
 /// The open changes the work directory with `dir_id` on this machine is at work on.
 pub(super) fn attached_to(center: &Center, dir_id: &str) -> Result<Vec<String>> {
-    center.attached_to(dir_id)
+    if let Some(ids) = center.cached_attached_to(dir_id) {
+        return Ok(ids);
+    }
+    let resp = center.ask(json!({
+        "op": "changes",
+        "open": true,
+        "attached": true,
+        "dir_id": dir_id,
+        "on_disk": true,
+    }))?;
+    Ok(resp["changes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str().map(str::to_string))
+        .take(2)
+        .collect())
 }
 
 /// Whether the work directory a change was published from (`dir` of `show`) is

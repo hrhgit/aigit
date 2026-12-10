@@ -193,7 +193,7 @@ fn reconcile_cache_short_circuits_until_main_moves_or_cleared() {
     assert_eq!(last_main, m1);
 
     // Explicit invalidation (e.g. `request --stream` between lines) forces fresh check.
-    store.clear_reconcile_cache();
+    store.done();
     assert_eq!(main_of(), m1);
 }
 
@@ -241,8 +241,34 @@ fn attached_origins_and_closed_idempotent_publish() {
             .to_string()
     };
     assert_eq!(state_of(), "open");
-    assert_eq!(store_a.attached_to("da").unwrap(), vec![c1]);
-    assert_eq!(store_a.attached_on().unwrap().len(), 1);
+    let attached_da = || {
+        request::handle(
+            &store_a,
+            &json!({
+                "protocol": 2, "op": "changes",
+                "attached": true, "dir_id": "da", "with": ["dir"], "on_disk": true,
+            }),
+        )
+        .unwrap()["changes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let attached_all = || {
+        request::handle(
+            &store_a,
+            &json!({"protocol": 2, "op": "changes", "attached": true, "with": ["dir"], "on_disk": true}),
+        )
+        .unwrap()["changes"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let da_open = attached_da();
+    assert_eq!(da_open.len(), 1);
+    assert_eq!(da_open[0]["id"], c1);
+    assert_eq!(da_open[0]["dir"]["attached"], true);
+    assert_eq!(attached_all().len(), 1);
 
     // Closing detaches; idempotent republish on closed rejects with `closed` and never re-attaches.
     request::handle(
@@ -251,12 +277,50 @@ fn attached_origins_and_closed_idempotent_publish() {
     )
     .unwrap();
     assert_eq!(state_of(), "closed");
-    assert!(store_a.attached_to("da").unwrap().is_empty());
+    assert!(attached_da().is_empty());
+    let closed_dir = request::handle(
+        &store_a,
+        &json!({"protocol": 2, "op": "changes", "ids": [c1], "with": ["dir"], "on_disk": true}),
+    )
+    .unwrap();
+    assert_eq!(closed_dir["changes"][0]["dir"]["attached"], false);
     let err = request::handle(
         &store_a,
         &json!({"protocol": 2, "op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
     )
     .unwrap_err();
     assert_eq!(err.code, "closed");
-    assert!(store_a.attached_to("da").unwrap().is_empty());
+    assert!(attached_da().is_empty());
+}
+
+#[test]
+fn connect_flushes_seq_and_request_clears_warnings_per_call() {
+    let repo = Repo::new("connect-and-warnings");
+    let _ = repo.commit("base");
+    let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
+
+    let conn = request::handle(
+        &store,
+        &json!({
+            "protocol": 2,
+            "op": "connect",
+            "dir": "/wt/one",
+            "dir_id": "d1",
+            "branch": "aigit/one",
+        }),
+    )
+    .unwrap();
+    let seq = conn["seq"].as_i64().unwrap();
+    assert!(seq > 0, "{conn}");
+    assert!(conn.get("warnings").is_none(), "{conn}");
+
+    let db = Connection::open(store.dir.join("state.db")).unwrap();
+    let durable: i64 = db
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(durable >= seq, "events_durable {durable} < seq {seq}");
 }

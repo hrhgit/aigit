@@ -8,8 +8,6 @@ mod reconcile;
 mod schema;
 pub(crate) mod upgrade;
 
-pub use origins::LocalOrigin;
-
 pub(crate) use crate::git::MAIN;
 pub(crate) use crate::platform::{failpoint, now, test_pause, usable_dir};
 pub(crate) use db::{
@@ -53,13 +51,12 @@ pub struct Store {
     /// Immutable center machine UUID (`meta.machine`), cached for this process.
     machine_id: OnceCell<String>,
     /// The `refs/aigit/main` commit this process has already reconciled (with
-    /// clean conflict refresh). Cleared when main moves or
-    /// `clear_reconcile_cache()` is called.
+    /// clean conflict refresh). Cleared when main moves or `done()` is called.
     reconciled_main: RefCell<Option<String>>,
     /// The branch main was started from (`aigit.main`). The kernel reads it
     /// when main is started and never moves it. The command keeps the two
     /// level (`mirror/` there).
-    pub main_branch: String,
+    pub(crate) main_branch: String,
 }
 
 impl Store {
@@ -151,9 +148,10 @@ impl Store {
         }
     }
 
-    /// Forget which main commit this process already reconciled (for long-lived
-    /// callers such as `aigit request --stream` between requests).
-    pub fn clear_reconcile_cache(&self) {
+    /// Mark the end of one request on a long-lived `Store` handle (only
+    /// `aigit request --stream` between lines), clearing per-request reconcile
+    /// state. One-shot commands do not need to call this.
+    pub fn done(&self) {
         self.reconciled_main.borrow_mut().take();
     }
 
@@ -198,16 +196,28 @@ impl Store {
         meta_get(&self.db, key)
     }
 
-    /// Record a `dir_connected` event (`change` is `null`) after a work directory
-    /// is connected to this center.
-    pub fn record_dir_connected(&self, dir: &str, branch: Option<&str>) -> Result<i64> {
+    /// Record a `dir_connected` event (`change` is `null`) and flush it to disk
+    /// before returning its sequence number (`op: "connect"`).
+    pub(crate) fn record_dir_connected(
+        &self,
+        dir: &str,
+        dir_id: Option<&str>,
+        branch: Option<&str>,
+    ) -> Result<i64> {
         let machine = self.machine_id()?;
-        let data = serde_json::json!({
+        let mut data = serde_json::json!({
             "dir": dir,
             "branch": branch,
             "machine": machine,
         });
-        self.write(|db| event(db, "dir_connected", None, data))
+        if let Some(id) = dir_id {
+            data["dir_id"] = serde_json::json!(id);
+        }
+        self.write(|db| {
+            let seq = event(db, "dir_connected", None, data)?;
+            self.hand_out(db)?;
+            Ok(seq)
+        })
     }
 
     /// Single-query summary for `op: "main"`: `(last_event, wanted, events_durable, machine_id)`.
@@ -233,12 +243,6 @@ impl Store {
     /// Whether `commit` is an active (unreverted) landing on main.
     pub(crate) fn is_live_landing(&self, commit: &str) -> Result<bool> {
         db::is_live_landing(&self.db, commit)
-    }
-
-    /// Subset of `heads` that match `versions.head` of at least one live
-    /// (unreverted) landing on main.
-    pub fn live_landed_heads(&self, heads: &[&str]) -> Result<std::collections::HashSet<String>> {
-        db::live_landed_heads(&self.db, heads)
     }
 
     /// Make sure the events up to `seq` survive a power cut. Commits are not
@@ -427,8 +431,9 @@ impl Store {
         Ok(id)
     }
 
-    /// Advisory failures after main was recorded, for the caller to report.
-    pub fn take_refresh_errors(&self) -> Vec<Error> {
+    /// Advisory failures after main was recorded, drained at the end of each
+    /// kernel request and attached as `warnings`.
+    pub(crate) fn take_refresh_errors(&self) -> Vec<Error> {
         self.refresh_errors.take()
     }
 }

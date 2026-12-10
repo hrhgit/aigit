@@ -184,10 +184,14 @@ fn follow_checked_out(center: &Center, wt: Worktree, target: &Target<'_>) -> Res
 }
 
 /// One pass of `align`. Returns `(moved_to_main, pass_result)`.
-fn align_pass(center: &Center, mode: AlignMode) -> Result<(Option<String>, AlignResult)> {
+fn align_pass(
+    center: &Center,
+    mode: AlignMode,
+    fetch_attached: bool,
+) -> Result<(Option<String>, AlignResult)> {
     let defer_rewrite = mode != AlignMode::Foreground;
     let after_batch = mode == AlignMode::AfterBatch;
-    let Some(looked) = take_in(center, false, defer_rewrite)? else {
+    let Some(looked) = take_in(center, false, defer_rewrite, fetch_attached)? else {
         return Ok((None, AlignResult::default()));
     };
     if !follows(center) {
@@ -262,11 +266,21 @@ fn align_pass(center: &Center, mode: AlignMode) -> Result<(Option<String>, Align
 /// loops when a newer landing arrived while advancing (e.g. during a slow hook)
 /// so the branch finishes at the newest main without holding up landings.
 pub fn align(center: &Center, mode: AlignMode) -> Result<AlignResult> {
+    align_prepare(center, mode, false)
+}
+
+/// Align as part of `CenterSession::prepare`: when `fetch_attached` is true,
+/// coalesces `refs/aigit/main` lookup with `close_gone`'s `op: "changes"` read.
+pub fn align_prepare(
+    center: &Center,
+    mode: AlignMode,
+    fetch_attached: bool,
+) -> Result<AlignResult> {
     let after_batch = mode == AlignMode::AfterBatch;
     let mut result = AlignResult::default();
     let max_passes = if after_batch { 4 } else { 1 };
-    for _ in 0..max_passes {
-        let (moved_main, pass) = align_pass(center, mode)?;
+    for pass_idx in 0..max_passes {
+        let (moved_main, pass) = align_pass(center, mode, fetch_attached && pass_idx == 0)?;
         if pass.caught_up.is_some() {
             result.caught_up = pass.caught_up;
         }

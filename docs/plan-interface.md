@@ -10,15 +10,15 @@
 
 ## 请求
 
-十六个并成十一个。
+十六个并成十二个。
 
 | 现在 | 以后 | 变了什么 |
 |---|---|---|
 | `main` | `main` | 去掉 `lands`；加 `wanted`（还没结束的想落有几条） |
-| `status`、`show`、`changes`、`latest` | `changes` | 一个请求，选哪些改动和要哪些部分都是参数 |
+| `status`、`show`、`changes`、`latest` | `changes` | 一个请求，选哪些改动、筛选（`attached`、`dir_id`、`heads`）和要哪些部分都是参数 |
 | `queue`、`entry` | `queue` | 一个请求；每条想落带着候选和各个检查的结论 |
 | `events` | `events` | 不变 |
-| `merge` | `merge` | 不变 |
+| `merge` | `merge` | 加可选 `theirs`（提交或树；不给就是当前主干） |
 | `publish` | `publish` | `previous` 换成 `expect` |
 | `close` | `close` | `unless_queued` 换成 `expect` |
 | `enqueue`、`revert` | `enqueue` | 落地、撤回、退回是同一种请求的三种写法 |
@@ -26,12 +26,13 @@
 | `retry` | 没有了 | 重问是命令行自己再问一次检查的程序 |
 | 没有 | `verdict` | 检查的程序写结论 |
 | `advance` | `advance` | 去掉 `rewind`、`landings`、`why`；`base` 换成 `expect` |
+| 没有 | `connect` | 记一个 `dir_connected` 事件（`dir`、`dir_id`、`branch`），落盘后回答事件序号 |
 
 顶层的 `request_id` 没有了（原因见 `plan-queue.md` 的“重复请求和断电”）。协议号 `protocol` 提到 2：旧名字不留别名，仓库里调用的地方同一轮改完。
 
 ### `changes`
 
-选哪些：`ids`（一组改动号）、`open: true`（开着的）、`all: true`（全部）三选一。要哪些部分：`with` 里列名字，没列的不算、不给。
+选哪些：`ids`（一组改动号）、`open: true`（开着的）、`all: true`（全部）最多写一个，另可配筛选 `attached: true`（本机仍接着工作目录）、`dir_id`（指定工作目录）、`heads`（至少有一版的 `head` 在这组提交里），可以组合，意思是都满足。要哪些部分：`with` 里列名字，没列的不算、不给（`dir` 另带 `attached`）。
 
 - 不管怎么选，每个改动的样子都一样。
 - 一个名字只有一个意思：带 `with` 才给的清单用复数名（`versions`、`conflicts`、`landings`），个数另叫 `version_count`、`conflict_count`、`landing_count`；最新一版叫 `latest`，最近一次还算数的落地叫 `last_landing`，这个改动的那条想落叫 `queue`，来源目录叫 `dir`。

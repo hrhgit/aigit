@@ -35,6 +35,33 @@ fn changes_query_plans_use_indexes_without_table_scans() {
             .collect();
         assert_eq!(scans.len(), 1, "expected only outer scan in all: {all}");
         assert!(scans[0].contains("SCAN c"), "unexpected scan in all: {all}");
+
+        let attached = plan(&base_select_sql(
+            with_dir,
+            "WHERE c.attached=1 AND c.machine='m1' AND c.state='open' ORDER BY c.created, c.id",
+        ));
+        assert!(
+            attached.contains("origins_attached") && !attached.contains("SCAN "),
+            "unexpected plan in attached: {attached}"
+        );
+
+        let attached_dir = plan(&base_select_sql(
+            with_dir,
+            "WHERE c.attached=1 AND c.machine='m1' AND c.state='open' AND c.dir_id='d1' ORDER BY c.created, c.id",
+        ));
+        assert!(
+            attached_dir.contains("origins_attached") && !attached_dir.contains("SCAN "),
+            "unexpected plan in attached+dir_id: {attached_dir}"
+        );
+
+        let heads = plan(&base_select_sql(
+            with_dir,
+            "WHERE c.id IN (SELECT change_id FROM versions WHERE head IS NOT NULL AND head IN ('h1','h2')) ORDER BY c.created, c.id",
+        ));
+        assert!(
+            heads.contains("versions_head") && !heads.contains("SCAN "),
+            "unexpected plan in heads: {heads}"
+        );
     }
 }
 

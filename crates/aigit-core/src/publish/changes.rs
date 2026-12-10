@@ -1,150 +1,19 @@
 //! Unified `op: "changes"` read query replacing `status`, `show`, `changes`, and `latest`.
+use super::filter::{ChangesAsk, ChangesFilter, HEADS_CHUNK, Select, With, build_where};
 use super::query::{VERSION_COLS, conflicts_of, fallback_who, resolve, version_from_row};
-use crate::error::{Error, Result, err};
+use crate::error::{Error, Result};
 use crate::events;
 use crate::names::opt_who;
 use crate::queue;
-use crate::request::{events_ask, kinds};
+use crate::request::events_ask;
 use crate::store::{Store, meta_get, origin_json, rows};
-use rusqlite::{Connection, OptionalExtension, Row};
+use rusqlite::{Connection, OptionalExtension, Row, params_from_iter};
 use serde_json::{Value, json};
-
-/// Maximum number of change ids accepted in one `ids` request.
-pub const CHANGES_MAX: usize = 1000;
-
-/// Optional sections requested via `with`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct With {
-    pub versions: bool,
-    pub conflicts: bool,
-    pub landings: bool,
-    pub queue: bool,
-    pub dir: bool,
-}
-
-impl With {
-    /// Sections returned by `publish` and `close` (matching the former `status` scope).
-    pub(crate) fn status_like() -> Self {
-        Self {
-            versions: false,
-            conflicts: true,
-            landings: true,
-            queue: true,
-            dir: false,
-        }
-    }
-
-    fn parse(req: &Value) -> Result<Self> {
-        let arr = match req.get("with") {
-            None | Some(Value::Null) => return Ok(Self::default()),
-            Some(Value::Array(arr)) => arr,
-            Some(_) => return err("usage", "请求的 with 要是字符串列表"),
-        };
-        let mut out = Self::default();
-        for item in arr {
-            let Some(name) = item.as_str() else {
-                return err("usage", "with 里要写字符串");
-            };
-            match name {
-                "versions" => out.versions = true,
-                "conflicts" => out.conflicts = true,
-                "landings" => out.landings = true,
-                "queue" => out.queue = true,
-                "dir" => out.dir = true,
-                other => {
-                    return err(
-                        "usage",
-                        format!(
-                            "with 不认识 {other}（只认 versions、conflicts、landings、queue、dir）"
-                        ),
-                    );
-                }
-            }
-        }
-        Ok(out)
-    }
-}
-
-enum Select {
-    Ids(Vec<Value>),
-    Open,
-    All,
-}
-
-struct EventsOpt {
-    raw: Value,
-    only: Vec<String>,
-    skip: Vec<String>,
-    top_on_disk: bool,
-}
-
-/// Validated parameters for `op: "changes"`.
-pub(crate) struct ChangesAsk {
-    select: Select,
-    with: With,
-    events: Option<EventsOpt>,
-}
-
-impl ChangesAsk {
-    /// Parse `req`: strictly one of `ids`, `open: true`, `all: true`; optional `with`;
-    /// optional `events` object for same-snapshot event reading.
-    pub(crate) fn of(req: &Value) -> Result<Self> {
-        let opt_flag = |k: &str| -> Result<bool> {
-            match req.get(k) {
-                None | Some(Value::Null) => Ok(false),
-                Some(Value::Bool(b)) => Ok(*b),
-                Some(_) => err("usage", format!("请求的 {k} 要是布尔值")),
-            }
-        };
-        let open = opt_flag("open")?;
-        let all = opt_flag("all")?;
-        let ids = match req.get("ids") {
-            None | Some(Value::Null) => None,
-            Some(Value::Array(ids)) => Some(ids.clone()),
-            Some(_) => return err("usage", "请求的 ids 要是改动号的列表"),
-        };
-        let chosen = usize::from(ids.is_some()) + usize::from(open) + usize::from(all);
-        if chosen == 0 {
-            return err("usage", "请求要写 ids、open: true 或 all: true 中的一个");
-        }
-        if chosen > 1 {
-            return err("usage", "ids、open: true、all: true 只能写一个");
-        }
-        let select = match (ids, open, all) {
-            (Some(ids), false, false) => {
-                if ids.len() > CHANGES_MAX {
-                    let text = format!("一次最多问 {CHANGES_MAX} 个改动，这次是 {} 个", ids.len());
-                    return err("usage", text);
-                }
-                Select::Ids(ids)
-            }
-            (None, true, false) => Select::Open,
-            (None, false, true) => Select::All,
-            _ => unreachable!(),
-        };
-        let with = With::parse(req)?;
-        let top_on_disk = opt_flag("on_disk")?;
-        let events = match req.get("events") {
-            None | Some(Value::Null) => None,
-            Some(ask) if ask.is_object() => Some(EventsOpt {
-                only: kinds(ask, "kinds")?,
-                skip: kinds(ask, "exclude")?,
-                raw: ask.clone(),
-                top_on_disk,
-            }),
-            Some(_) => return err("usage", "请求的 events 要是一个 JSON 对象"),
-        };
-        Ok(Self {
-            select,
-            with,
-            events,
-        })
-    }
-}
+use std::collections::BTreeSet;
 
 fn base_select_sql(with_dir: bool, filter: &str) -> String {
     let dir_cols = if with_dir {
-        ", c.machine, c.path, c.git_dir, c.dir_id"
+        ", c.machine, c.path, c.git_dir, c.dir_id, c.attached"
     } else {
         ""
     };
@@ -212,6 +81,7 @@ fn row_to_change(
         None
     };
     let stored_name: String = r.get(2)?;
+    let state: String = r.get(3)?;
     let who = fallback_who(ver.as_ref().map(|v| &v.who), stored_name.clone());
     let name = who["name"].as_str().unwrap_or(&stored_name).to_string();
     let behind = ver.as_ref().is_some_and(|v| Some(v.base.as_str()) != main);
@@ -230,7 +100,7 @@ fn row_to_change(
         "title": r.get::<_, String>(1)?,
         "name": name,
         "who": who,
-        "state": r.get::<_, String>(3)?,
+        "state": state,
         "created": r.get::<_, i64>(4)?,
         "closed": r.get::<_, Option<i64>>(5)?,
         "close_reason": r.get::<_, Option<String>>(6)?,
@@ -246,7 +116,8 @@ fn row_to_change(
         "landing_count": r.get::<_, i64>(10)?,
     });
     if with_dir {
-        item["dir"] = origin_json(r.get(34)?, r.get(35)?, r.get(36)?, r.get(37)?);
+        let attached = r.get::<_, i64>(38)? != 0 && state == "open";
+        item["dir"] = origin_json(r.get(34)?, r.get(35)?, r.get(36)?, r.get(37)?, attached);
     }
     Ok((item, active_queue))
 }
@@ -327,16 +198,41 @@ fn finalize_item(
     Ok(())
 }
 
+/// Resolve every `change_id` having at least one version whose `head` is in
+/// `heads`, chunked to stay well under SQLite's bind variable limit while
+/// using the covering index `versions_head`.
+fn head_matching_change_ids(db: &Connection, heads: &[String]) -> Result<BTreeSet<String>> {
+    let mut matched = BTreeSet::new();
+    for chunk in heads.chunks(HEADS_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT DISTINCT change_id FROM versions WHERE head IS NOT NULL AND head IN ({marks})"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let iter = stmt.query_map(params_from_iter(chunk.iter().map(String::as_str)), |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in iter {
+            matched.insert(row?);
+        }
+    }
+    Ok(matched)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fetch_one_by_id(
     db: &Connection,
     asked: &Value,
+    filter: &ChangesFilter,
+    machine: Option<&str>,
+    prematched_heads: Option<&BTreeSet<String>>,
     main: Option<&str>,
     with: &With,
     required: &[String],
-) -> Result<(Value, Option<String>)> {
+) -> Result<(Option<Value>, Option<String>)> {
     let resolved = match asked.as_str() {
         Some(text) => resolve(db, text),
-        None => err("usage", "ids 里要写字符串"),
+        None => crate::error::err("usage", "ids 里要写字符串"),
     };
     let change = match resolved {
         Ok(change) => change,
@@ -345,41 +241,67 @@ fn fetch_one_by_id(
             if !e.data.is_null() {
                 out["data"] = e.data;
             }
-            return Ok((out, None));
+            return Ok((Some(out), None));
         }
     };
-    let sql = base_select_sql(with.dir, "WHERE c.id=?1");
-    let found = db
-        .prepare_cached(&sql)?
-        .query_row([&change], |r| row_to_change(r, main, with.dir))
-        .optional()?;
+    if let Some(matched) = prematched_heads
+        && !matched.contains(&change)
+    {
+        return Ok((None, Some(change)));
+    }
+    let inline_heads = match (prematched_heads, filter.heads.as_deref()) {
+        (Some(_), _) | (None, None) => None,
+        (None, Some([])) => return Ok((None, Some(change))),
+        (None, Some(heads)) => Some(heads),
+    };
+    let found = if filter.is_empty() {
+        let sql = base_select_sql(with.dir, "WHERE c.id=?1");
+        db.prepare_cached(&sql)?
+            .query_row([&change], |r| row_to_change(r, main, with.dir))
+            .optional()?
+    } else {
+        let (clause, params) = build_where(
+            Some(&change),
+            false,
+            filter,
+            machine,
+            inline_heads,
+            None,
+            false,
+        );
+        let sql = base_select_sql(with.dir, &clause);
+        if inline_heads.is_some() {
+            db.prepare(&sql)?
+                .query_row(params_from_iter(params.iter()), |r| {
+                    row_to_change(r, main, with.dir)
+                })
+                .optional()?
+        } else {
+            db.prepare_cached(&sql)?
+                .query_row(params_from_iter(params.iter()), |r| {
+                    row_to_change(r, main, with.dir)
+                })
+                .optional()?
+        }
+    };
     let Some((mut item, active_queue)) = found else {
+        if !filter.is_empty() {
+            return Ok((None, Some(change)));
+        }
         let out = json!({"id": asked, "ok": false, "error": "not_found", "message": format!("没有改动 {change}")});
-        return Ok((out, None));
+        return Ok((Some(out), None));
     };
     finalize_item(db, &mut item, &change, active_queue, with, required)?;
     item["ok"] = json!(true);
-    Ok((item, Some(change)))
+    Ok((Some(item), Some(change)))
 }
 
-fn fetch_many(
+fn finalize_rows(
     db: &Connection,
-    only_open: bool,
-    main: Option<&str>,
+    rows_list: Vec<(Value, ActiveQueueRef)>,
     with: &With,
     required: &[String],
 ) -> Result<Vec<Value>> {
-    let filter = if only_open {
-        "WHERE c.state='open' ORDER BY c.created, c.id"
-    } else {
-        "ORDER BY c.created, c.id"
-    };
-    let sql = base_select_sql(with.dir, filter);
-    let mut stmt = db.prepare_cached(&sql)?;
-    let rows_list: Vec<(Value, ActiveQueueRef)> = stmt
-        .query_map([], |r| row_to_change(r, main, with.dir))?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
     let needs_extra = with.versions || with.conflicts || with.landings || with.queue;
     let mut items = Vec::with_capacity(rows_list.len());
     for (mut item, active_queue) in rows_list {
@@ -394,6 +316,71 @@ fn fetch_many(
     Ok(items)
 }
 
+fn fetch_many(
+    db: &Connection,
+    only_open: bool,
+    filter: &ChangesFilter,
+    machine: Option<&str>,
+    main: Option<&str>,
+    with: &With,
+    required: &[String],
+) -> Result<Vec<Value>> {
+    let rows_list: Vec<(Value, ActiveQueueRef)> = match filter.heads.as_deref() {
+        Some([]) => return Ok(vec![]),
+        Some(heads) if heads.len() > HEADS_CHUNK => {
+            let matched: Vec<String> = head_matching_change_ids(db, heads)?.into_iter().collect();
+            if matched.is_empty() {
+                return Ok(vec![]);
+            }
+            let mut combined = Vec::with_capacity(matched.len());
+            for chunk in matched.chunks(HEADS_CHUNK) {
+                let (clause, params) =
+                    build_where(None, only_open, filter, machine, None, Some(chunk), true);
+                let sql = base_select_sql(with.dir, &clause);
+                let mut stmt = db.prepare(&sql)?;
+                let part: Vec<(Value, ActiveQueueRef)> = stmt
+                    .query_map(params_from_iter(params.iter()), |r| {
+                        row_to_change(r, main, with.dir)
+                    })?
+                    .collect::<rusqlite::Result<_>>()?;
+                combined.extend(part);
+            }
+            combined.sort_by(|(a, _), (b, _)| {
+                let ka = (
+                    a["created"].as_i64().unwrap_or(0),
+                    a["id"].as_str().unwrap_or(""),
+                );
+                let kb = (
+                    b["created"].as_i64().unwrap_or(0),
+                    b["id"].as_str().unwrap_or(""),
+                );
+                ka.cmp(&kb)
+            });
+            combined
+        }
+        Some(heads) => {
+            let (clause, params) =
+                build_where(None, only_open, filter, machine, Some(heads), None, true);
+            let sql = base_select_sql(with.dir, &clause);
+            let mut stmt = db.prepare(&sql)?;
+            stmt.query_map(params_from_iter(params.iter()), |r| {
+                row_to_change(r, main, with.dir)
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        }
+        None => {
+            let (clause, params) = build_where(None, only_open, filter, machine, None, None, true);
+            let sql = base_select_sql(with.dir, &clause);
+            let mut stmt = db.prepare_cached(&sql)?;
+            stmt.query_map(params_from_iter(params.iter()), |r| {
+                row_to_change(r, main, with.dir)
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        }
+    };
+    finalize_rows(db, rows_list, with, required)
+}
+
 fn main_and_event_watermarks(db: &Connection) -> Result<(Option<String>, i64, i64)> {
     let sql = "SELECT (SELECT value FROM meta WHERE key='last_main'),
                       COALESCE((SELECT MAX(seq) FROM events), 0),
@@ -406,28 +393,53 @@ fn main_and_event_watermarks(db: &Connection) -> Result<(Option<String>, i64, i6
 /// Unified `op: "changes"` read in a single WAL snapshot. Returns `(answer, durable_done)`.
 pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<(Value, bool)> {
     let required = queue::required_checks(store)?;
+    let machine = if ask.filter.attached {
+        Some(store.machine_id()?)
+    } else {
+        None
+    };
     store.read_snapshot(|db| {
         let (main, last_event, durable) = main_and_event_watermarks(db)?;
         let (items, single_scope) = match &ask.select {
             Select::Ids(ids) => {
+                let prematched = match ask.filter.heads.as_deref() {
+                    Some(heads) if heads.len() > HEADS_CHUNK => {
+                        Some(head_matching_change_ids(db, heads)?)
+                    }
+                    _ => None,
+                };
                 let mut out = Vec::with_capacity(ids.len());
                 let mut only_one = None;
                 for (i, id) in ids.iter().enumerate() {
-                    let (item, resolved) =
-                        fetch_one_by_id(db, id, main.as_deref(), &ask.with, &required)?;
+                    let (item, resolved) = fetch_one_by_id(
+                        db,
+                        id,
+                        &ask.filter,
+                        machine.as_deref(),
+                        prematched.as_ref(),
+                        main.as_deref(),
+                        &ask.with,
+                        &required,
+                    )?;
                     if i == 0 && ids.len() == 1 {
                         only_one = Some(resolved.unwrap_or_default());
                     }
-                    out.push(item);
+                    if let Some(item) = item {
+                        out.push(item);
+                    }
                 }
                 (out, only_one)
             }
-            Select::Open => (
-                fetch_many(db, true, main.as_deref(), &ask.with, &required)?,
-                None,
-            ),
-            Select::All => (
-                fetch_many(db, false, main.as_deref(), &ask.with, &required)?,
+            Select::Query { only_open } => (
+                fetch_many(
+                    db,
+                    *only_open,
+                    &ask.filter,
+                    machine.as_deref(),
+                    main.as_deref(),
+                    &ask.with,
+                    &required,
+                )?,
                 None,
             ),
         };

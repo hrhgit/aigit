@@ -63,7 +63,7 @@ pub fn status_command(center: &Center, dir: &Path, no_plugins: bool) -> Result<V
     let main = r["main"].as_str().map(str::to_string);
     r["main_note"] =
         notes::on_main(center, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
-    r["queue_alarms"] = json!(queue_alarms(center)?);
+    r["queue_alarms"] = json!(queue_alarms(center, center.last_wanted())?);
     // Release the workdir lock before invoking plugins so any plugin
     // inspecting this workdir cannot deadlock on it.
     let (plugins, plugin_path_warnings) = if no_plugins || plugin_status::in_plugin_status() {
@@ -278,7 +278,7 @@ fn commits_under_catch_up(center: &Center, head: &str, main: &str) -> Result<Val
     }
     if !chain.is_empty() {
         let shas: Vec<&str> = chain.iter().map(|(s, _)| s.as_str()).collect();
-        let landed = center.live_landed_heads(&shas)?;
+        let landed = live_landed_heads(center, &shas)?;
         if let Some(pos) = chain.iter().position(|(s, _)| landed.contains(s)) {
             chain.truncate(pos);
         }
@@ -298,6 +298,33 @@ fn commits_under_catch_up(center: &Center, head: &str, main: &str) -> Result<Val
         "first": own[0],
         "count": own.len(),
     }))
+}
+
+/// Subset of `heads` matching `versions.head` of at least one live (unreverted)
+/// landing on main, computed via one `op: "changes"` (`heads`, `with: ["landings"]`).
+fn live_landed_heads(center: &Center, heads: &[&str]) -> Result<HashSet<String>> {
+    let resp = ask(
+        center,
+        json!({
+            "op": "changes",
+            "heads": heads,
+            "with": ["landings"],
+            "on_disk": true,
+        }),
+    )?;
+    let wanted: HashSet<&str> = heads.iter().copied().collect();
+    let mut landed = HashSet::new();
+    for item in items(&resp["changes"]) {
+        for l in items(&item["landings"]) {
+            if l["reverted"].is_null()
+                && let Some(h) = l["head"].as_str()
+                && wanted.contains(h)
+            {
+                landed.insert(h.to_string());
+            }
+        }
+    }
+    Ok(landed)
 }
 
 /// Build the change status and unread events from an already-fetched

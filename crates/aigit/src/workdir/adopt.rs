@@ -26,28 +26,7 @@ pub(super) struct ChangeVersions {
     pub versions: Vec<VersionMeta>,
 }
 
-/// Fetch one change's state, title, latest labels, and optionally all versions
-/// via `op: "changes"` (`on_disk: true`). Returns `Ok(None)` when absent.
-pub(super) fn fetch_change_versions(
-    center: &Center,
-    change: &str,
-    with_versions: bool,
-) -> Result<Option<ChangeVersions>> {
-    let req = if with_versions {
-        json!({"op": "changes", "ids": [change], "with": ["versions"], "on_disk": true})
-    } else {
-        json!({"op": "changes", "ids": [change], "on_disk": true})
-    };
-    let resp = center.ask(req)?;
-    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
-        return Ok(None);
-    };
-    if item["ok"] != true {
-        if item["error"] == "not_found" {
-            return Ok(None);
-        }
-        return Err(super::view::item_err(item));
-    }
+fn parse_change_versions(item: &Value, with_versions: bool) -> ChangeVersions {
     let parse_ver = |v: &Value| -> VersionMeta {
         VersionMeta {
             commit: v["commit"].as_str().unwrap_or("").to_string(),
@@ -69,12 +48,40 @@ pub(super) fn fetch_change_versions(
     } else {
         vec![]
     };
-    Ok(Some(ChangeVersions {
+    ChangeVersions {
         state: item["state"].as_str().unwrap_or("").to_string(),
         title: item["title"].as_str().unwrap_or("").to_string(),
         latest_labels: item["latest"]["labels"].clone(),
         versions,
-    }))
+    }
+}
+
+/// Fetch one change's state, title, latest labels, and optionally all versions
+/// via `op: "changes"` (`on_disk: true`). Returns `Ok(None)` when absent.
+pub(super) fn fetch_change_versions(
+    center: &Center,
+    change: &str,
+    with_versions: bool,
+) -> Result<Option<ChangeVersions>> {
+    if !with_versions && let Some(item) = center.cached_attached_item(change) {
+        return Ok(Some(parse_change_versions(&item, false)));
+    }
+    let req = if with_versions {
+        json!({"op": "changes", "ids": [change], "with": ["versions"], "on_disk": true})
+    } else {
+        json!({"op": "changes", "ids": [change], "on_disk": true})
+    };
+    let resp = center.ask(req)?;
+    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
+        return Ok(None);
+    };
+    if item["ok"] != true {
+        if item["error"] == "not_found" {
+            return Ok(None);
+        }
+        return Err(super::view::item_err(item));
+    }
+    Ok(Some(parse_change_versions(item, with_versions)))
 }
 
 pub(super) enum Adopt {
@@ -192,6 +199,13 @@ impl WorkDir {
         let Some(change) = self.state.change.clone() else {
             return Ok((Adopt::No, None));
         };
+        if let Some(mine) = self.state.last_version.as_deref()
+            && let Some(item) = center.cached_attached_item(&change)
+            && item["state"] == "open"
+            && item["latest"]["commit"].as_str() == Some(mine)
+        {
+            return Ok((Adopt::No, Some(parse_change_versions(&item, false))));
+        }
         let Some(cv) = fetch_change_versions(center, &change, true)? else {
             if self.state.last_version.is_some() {
                 self.go_on_from(None)?;
@@ -252,7 +266,7 @@ impl WorkDir {
             );
             return Err(e.with(json!({"latest": commit})));
         }
-        let merged = center.merge3(&center.git.tree_of(&mine)?, tree, &latest.tree)?;
+        let merged = center.merge_trees(&mine, tree, &latest.tree)?;
         if !merged.clean() && !markers {
             return Ok((Adopt::Conflict(merged.conflicts), None));
         }

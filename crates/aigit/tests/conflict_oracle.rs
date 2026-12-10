@@ -333,17 +333,27 @@ fn indexed_refresh_matches_full_pairwise_oracle() {
         commits.insert(cid.to_string(), (base.to_string(), v));
     }
 
-    // Ground-truth full pairwise bidirectional oracle using real `aigit_core::Store::merge3`.
+    // Ground-truth full pairwise bidirectional oracle using kernel `op: "merge"` (`theirs`).
     let store = aigit_core::Store::open(&repo.join(".git")).unwrap();
+    let merge3 = |base: &str, ours: &str, theirs: &str| -> (String, bool) {
+        let ans = aigit_core::request::handle(
+            &store,
+            &serde_json::json!({"protocol": 2, "op": "merge", "base": base, "tree": ours, "theirs": theirs}),
+        )
+        .unwrap();
+        let tree = ans["tree"].as_str().unwrap().to_string();
+        let clean = ans["conflicts"].as_array().unwrap().is_empty();
+        (tree, clean)
+    };
     let main_tree = store.git.tree_of(&m1).unwrap();
     let mut onto: BTreeMap<String, (String, String, String)> = BTreeMap::new();
     let mut oracle_pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for (cid, (base, v)) in &commits {
         let b_tree = store.git.tree_of(base).unwrap();
         let v_tree = store.git.tree_of(v).unwrap();
-        let m = store.merge3(&b_tree, &v_tree, &main_tree).unwrap();
-        assert!(m.clean(), "{cid} should be clean on m1");
-        onto.insert(cid.clone(), (b_tree, v_tree, m.tree));
+        let (tree, clean) = merge3(&b_tree, &v_tree, &main_tree);
+        assert!(clean, "{cid} should be clean on m1");
+        onto.insert(cid.clone(), (b_tree, v_tree, tree));
     }
     let ids: Vec<String> = commits.keys().cloned().collect();
     for i in 0..ids.len() {
@@ -351,9 +361,9 @@ fn indexed_refresh_matches_full_pairwise_oracle() {
             let (a, b) = (&ids[i], &ids[j]);
             let (ab, at, ao) = &onto[a];
             let (bb, bt, bo) = &onto[b];
-            let m_ba = store.merge3(bb, bt, ao).unwrap();
-            let m_ab = store.merge3(ab, at, bo).unwrap();
-            if !m_ba.clean() || !m_ab.clean() {
+            let (_, clean_ba) = merge3(bb, bt, ao);
+            let (_, clean_ab) = merge3(ab, at, bo);
+            if !clean_ba || !clean_ab {
                 oracle_pairs.insert((a.clone(), b.clone()));
             }
         }

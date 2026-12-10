@@ -491,13 +491,15 @@ pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
 
 /// Compute on-read `queue_alarms` for `aigit status`: active entries waiting
 /// longer than `aigit.queueAlarm` seconds (0 disables) plus `hook_infra` alarms.
-pub fn queue_alarms(center: &Center) -> Result<Vec<Value>> {
+/// Skips querying `op: "queue"` when `known_wanted == Some(0)` (just observed in
+/// the same read-only `status` call).
+pub fn queue_alarms(center: &Center, known_wanted: Option<i64>) -> Result<Vec<Value>> {
     let alarm_after = center
         .git
         .config_secs("aigit.queueAlarm", DEFAULT_ALARM_SECS)
         .as_secs() as i64;
     let mut out = Vec::new();
-    if alarm_after > 0 {
+    if alarm_after > 0 && known_wanted != Some(0) {
         let q = ask(center, json!({"op": "queue", "all": false}))?;
         let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let ts = now();

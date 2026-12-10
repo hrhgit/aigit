@@ -76,7 +76,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
         let said = parse(&line).and_then(|req| {
             let center = session.prepare()?;
             let r = answer(center, &req);
-            center.clear_reconcile_cache();
+            center.done();
             r
         });
         session.finish(FinishOpts::default());
