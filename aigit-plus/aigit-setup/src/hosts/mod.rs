@@ -170,9 +170,9 @@ pub fn find_package(
         }
     };
     let name = host.as_str();
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe().map(platform::strip_verbatim) {
         add_release_host_candidate(&exe, name, &mut push_unique);
-        if let Ok(canon) = std::fs::canonicalize(&exe)
+        if let Ok(canon) = std::fs::canonicalize(&exe).map(platform::strip_verbatim)
             && canon != exe
         {
             add_release_host_candidate(&canon, name, &mut push_unique);
@@ -186,9 +186,9 @@ pub fn find_package(
                 .join(name),
         );
     }
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = std::env::current_exe().map(platform::strip_verbatim) {
         add_source_ancestors(&exe, name, &mut push_unique);
-        if let Ok(canon) = std::fs::canonicalize(&exe)
+        if let Ok(canon) = std::fs::canonicalize(&exe).map(platform::strip_verbatim)
             && canon != exe
         {
             add_source_ancestors(&canon, name, &mut push_unique);
@@ -197,7 +197,9 @@ pub fn find_package(
     let manifest = host.manifest_rel();
     for dir in &candidates {
         if dir.join(manifest).is_file() {
-            let resolved = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
+            let resolved = std::fs::canonicalize(dir)
+                .map(platform::strip_verbatim)
+                .unwrap_or_else(|_| platform::strip_verbatim(dir.clone()));
             return Ok(resolved);
         }
     }

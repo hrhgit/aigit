@@ -1,4 +1,5 @@
-//! `aigit-setup` 唯一允许使用操作系统专有接口的文件：在 PATH 上找可执行程序、查用户家目录。
+//! `aigit-setup` 唯一允许使用操作系统专有接口的文件：在 PATH 上找可执行程序、查用户家目录、
+//! 清理 Windows `canonicalize` 带出的 `\\?\` 逐字路径前缀。
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +32,41 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => a == b,
     }
+}
+
+/// 去掉 Windows `std::fs::canonicalize` 带出的 `\\?\` / `\\?\UNC\` 逐字路径前缀，
+/// 避免打印给人看、写进配置或传给外部宿主 / `cmd` 的路径带着逐字前缀：
+/// - `\\?\C:\…` -> `C:\…`
+/// - `\\?\UNC\server\share\…` -> `\\server\share\…`
+/// - 其余路径（包括 POSIX 路径和非盘符设备路径）原样返回。
+pub fn strip_verbatim(path: PathBuf) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let stripped = strip_verbatim_str(text);
+    if stripped.len() == text.len() {
+        path
+    } else {
+        PathBuf::from(stripped)
+    }
+}
+
+/// 纯字符串版本的逐字路径前缀剥离（保留原有分隔符，Linux 上同样可单测）。
+pub fn strip_verbatim_str(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return rest.to_string();
+        }
+    }
+    text.to_string()
 }
 
 #[cfg(unix)]
@@ -94,12 +130,41 @@ mod imp {
 
 #[cfg(test)]
 mod tests {
-    use super::find_program;
+    use super::{find_program, strip_verbatim, strip_verbatim_str};
+    use std::path::PathBuf;
 
     #[test]
     fn finds_git_on_path_and_rejects_missing() {
         assert!(find_program("git").is_some());
         assert!(find_program("aigit-definitely-nonexistent-binary-xyz").is_none());
         assert!(find_program("").is_none());
+    }
+
+    #[test]
+    fn strip_verbatim_handles_drive_unc_and_other_paths() {
+        assert_eq!(
+            strip_verbatim_str(r"\\?\C:\Users\alice\root\0.2.0\hosts\agy"),
+            r"C:\Users\alice\root\0.2.0\hosts\agy"
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\D:\")),
+            PathBuf::from(r"D:\")
+        );
+        assert_eq!(
+            strip_verbatim(PathBuf::from(r"\\?\UNC\server\share\aigit\hosts\agy")),
+            PathBuf::from(r"\\server\share\aigit\hosts\agy")
+        );
+        for unchanged in [
+            "/home/alice/root/0.2.0/hosts/agy",
+            r"C:\Users\alice\root\0.2.0\hosts\agy",
+            r"\\server\share\aigit\hosts\agy",
+            r"\\?\Volume{12345678-1234-1234-1234-123456789abc}\hosts\agy",
+        ] {
+            assert_eq!(strip_verbatim_str(unchanged), unchanged);
+            assert_eq!(
+                strip_verbatim(PathBuf::from(unchanged)),
+                PathBuf::from(unchanged)
+            );
+        }
     }
 }

@@ -68,7 +68,7 @@ pub fn own_setup_version() -> ProgramVersion {
     let on_path = platform::find_program(PROGRAM);
     let path = on_path
         .clone()
-        .or_else(|| std::env::current_exe().ok())
+        .or_else(|| std::env::current_exe().ok().map(platform::strip_verbatim))
         .map(|p| p.display().to_string());
     let info = aigit_plugin_kit::version::Info::current(PROGRAM, VERSION);
     ProgramVersion {
