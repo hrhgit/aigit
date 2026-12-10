@@ -42,7 +42,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 - **没有目录检出 `main`**：只移动分支引用（`git update-ref --no-deref -m "aigit: …" <分支> <新> <旧>`）。有目录正在这个分支上做 `merge`、`rebase`、`cherry-pick`、`revert`、`sequencer`、`bisect` 时不动。`update-ref` 失败后重读引用分辨 `AlreadyThere`（静默收敛）、`Raced` 和 `LockBusy`（不解析英文报错文字，非英文 locale 下同样准确）。
 - **有目录检出了 `main`**：先占那个目录的 `aigit-work.lock`，再拿 `branch.lock`，核对 `<gitdir>/HEAD` 仍指向这个分支且在旧提交，再检查被忽略文件并用 `git read-tree -m -u <旧> <新>` 更新索引与文件，随后**再核一次 `<gitdir>/HEAD`**，最后 `update-ref <分支> <新> <旧>`；第二次核对失败或 `update-ref` 竞态失败就用 `read-tree -m -u <新> <旧>` 退回文件（不再使用不带期望值的 `git merge --ff-only`）。两次核对之间若有人执行 `git switch`，剩余的竞态窗口与 git 自己的 `reset`/`merge` 相同。本地修改挡着时若是已接入主检出，放开 `branch.lock` 后走工作目录自动跟上主干（`catch_up`），不留虚假阻塞记号。
-- **工作树存活统一判定（`worktree::locate`）**：根是目录且根下 `.git` 指回这个 gitdir 才算在。未锁定的 worktree 被直接删掉（`NotFound`）立即算 `Gone`（当作未检出）；`git worktree lock` 锁住或读不了（`EACCES`/`ENOTCONN`）算 `Unreachable`，跳过并提示一句，不动分支也不关改动。
+- **工作树存活统一判定（`worktree::locate`）**：根是目录且根下 `.git` 指回这个 gitdir 才算在。未锁定的 worktree 被直接删掉（`NotFound`）立即算 `Gone`（当作未检出）；`git worktree lock` 锁住、读不了（`EACCES`/`ENOTCONN`）或路径非 UTF-8 算 `Unreachable`，跳过并提示一句，不动分支也不关改动。
 - **只往前带**：主干被人直接挪到了分支没有的位置（`git update-ref refs/aigit/main <提交>`），分支不跟着退，在 `status` 说明；要让分支过去，在检出它的目录里 `git reset --keep aigit/main`。
 - **`branch_seen` 与断电恢复**：`branch_seen:<main>` 在移动引用后用普通 SQLite 写入（不比 git 引用更“牢”）。若断电丢了分支引用导致分支落在主干后面，主干不动，下一条命令按分支落后把它带回主干。
 - **忙就留到下次**：自动路径（`Who::Follow`）遇 `branch.lock`、目录锁、ref 锁或 `index.lock` 忙时一律立刻返回 `Busy`，不空等也不写 `catch_up_error`，留给下一条命令或下一轮排队的后台程序。
@@ -63,7 +63,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 | 路径 | 锁获取序列与占位 |
 |---|---|
-| `queue run` 问检查并收尾 | `runner.lock(E,T)`（问 `pre-land` 时经 `AIGIT_LOCKS` 导出；收尾前取消导出但仍持系统锁，再依次跑分支对齐与 `spread`）→ 经请求调内核 |
+| `queue run` 问检查并收尾 | `runner.lock(E,T)`（在 `session.prepare()` 之前先试拿，拿不到立即返回；问 `pre-land` 时经 `AIGIT_LOCKS` 导出；收尾前取消导出但仍持系统锁，再依次跑分支对齐与 `spread`）→ 经请求调内核 |
 | `mirror::align`（未检出分支） | `branch.lock(E,T)` → `cli/state.db` 写（`take_in` 在 `branch.lock` 外发 `advance` 请求） |
 | `mirror::align`（已检出分支） | `branch.lock(E,T)`（看）→ 放锁 → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch::advance` 短持 `branch.lock(E,T)` → 放锁后 `catch_up` / `reached_main` |
 | `spread` 与 `followCommand` | `runner.lock(E,T)`（已在 `queue run` 中持有）→ `spread.lock(E,B)` → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch.lock(E,T)`（仅主检出移动分支时）→ `cli/state.db` 写；调 `aigit.followCommand` 时叠持 `spread.lock` + 该目录 `aigit-work.lock`（从 `align` 调入时不持 `spread.lock`） |
@@ -71,7 +71,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `aigit hold` | 写/放占位时短持 `aigit-work.lock(E,B)`，不连中心；不带参数查看不拿锁 |
 | `status` | `aigit-work.lock(E,B)`（读状态，不写本地文件）→ 放锁 → 问 `status` 插件 |
 | `main-hook`（`post-commit`） | `aigit-work.lock(E,T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(E,T)` → 读状态并落盘 `mainhook.json` |
-| `plugin run` 送事件 | `event.lock(E,T)`（跨越整个 `on-event` 调用）→ `cli/state.db` 写 |
+| `plugin run` 送事件 | `event.lock(E,T)`（与 `queue run` 一样在 `session.prepare()` 之前先试拿，拿不到立即返回；跨越整个 `on-event` 调用）→ `cli/state.db` 写 |
 
 **嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。排队的后台程序调检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `runner.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）、带 `--no-wait` 的 `land`/`revert`、写 `verdict` 或只读命令照常运行。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
 

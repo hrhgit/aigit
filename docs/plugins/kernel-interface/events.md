@@ -43,4 +43,4 @@
 | `missing` | 所需版本、落地或退回边界不在中心或主干历史 | `message`、`infra: true`；撤回另带 `main`、`reverts`；退回另带 `main`、`to`、`upto` |
 | `error` | 生成候选或移动主干引用时出错 | `message`、`code`（内核错误码）、`infra: true`；原错带附加数据时另含 `data` |
 
-排队超时报警由 `aigit status` 现算（`queue_alarms`），不发 `queue_alarm` 事件；`main` 分支偏离由命令行记在 `cli/state.db`，不发 `branch_apart` 事件。
+排队超时报警由 `aigit status` 现算（`queue_alarms`），`main` 分支偏离由命令行记在 `cli/state.db`，均不写入内核事件流。

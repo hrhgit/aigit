@@ -63,7 +63,6 @@ Aigit-Label: task=login
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
 | `runner.lock`、`spread.lock`、`event.lock`、`branch.lock` | 命令行 | 排队后台程序、铺主干、投递事件后台程序、`main` 分支对齐的排他锁 |
-| `runner.kick` | 命令行 | 防丢唤醒排队的后台程序的记号文件 |
 | `queue.log`、`plugin.log` | 命令行 | 排队的后台程序（含 `git maintenance`）与投递事件的后台程序日志（超 1 MB 从头写） |
 | `mainhook.json`（及 `.tmp`） | 命令行 | 主检出 `post-commit` 钩子崩溃恢复日志 |
 | `tmp/` | 命令行 | 外调程序标准输入/输出/错误暂存（`hook-*`/`event-*`/`status-*`/`follow-*` 各带 `.in`/`.out`/`.err`） |
@@ -103,9 +102,9 @@ Aigit-Label: task=login
 | `event_seen:<插件>` | 已经交给 `<插件>` 的最后一条事件序号 | 当成刚登记的插件，从当前最新事件序号算起（不补历史） |
 | `event_failed:<插件>` | `<插件>` 上次投递失败与退避重试状态 JSON | 当成没有失败，立刻照常尝试投递 |
 | `spread_seen` | 最近一次已铺到空闲工作目录的主干提交 | 当成没铺过，按当前主干重铺一遍 |
-| `hook_health:<程序>` | `pre-land` 检查程序的环境故障中心警报 JSON | 当成没有故障，下次问该检查程序时若仍坏会重新发现 |
+| `hook_health:<程序>` | `pre-land` 检查程序的环境故障中心警报 JSON（`hooks/pre-land` 用 `hook_health:pre-land`；旧空名 `hook_health:` 视作没有） | 当成没有故障，下次问该检查程序时若仍坏会重新发现 |
 
-清除 `branch_note`、`event_failed:<插件>`、`hook_health:<程序>` 时代码写入空字符串 `""`（不删行）；仅 `aigit plugin remove` 卸掉 `on-event` 插件时删除 `event_seen`/`event_failed` 行。
+清除 `branch_note`、`event_failed:<插件>`、`hook_health:<程序>` 时一律删行，不再写空字符串 `""`；`aigit plugin remove` 卸掉对应点（且仓库外不再配置）时同步删除 `event_seen:<插件>`、`event_failed:<插件>` 与 `hook_health:<程序>` 行。
 
 ## 格式号、WAL 与配置
 

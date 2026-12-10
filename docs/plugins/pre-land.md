@@ -60,7 +60,7 @@
 ## 规则与故障
 
 - **检查程序标识（`by`）**：在所有 JSON（队列的 `checks`、`detail`、`waiting`/`rejected` 事件、`queue_alarms`、`hook_infra`）里，`hooks/pre-land` 的 `by` 都是 `"pre-land"`，登记的插件的 `by` 是插件名（如 `"bigfile"`）。
-- 登记了几个检查程序时按配置顺序一个一个问（`hooks/pre-land` 最先），前一个放行才问下一个。重问（`aigit.reaskAfter`）和 `aigit queue retry` 只重问说了 `pending` 的检查程序；别的检查程序对同一个候选或版本说过的放行还算数、不重问。
+- 登记了几个检查程序时按配置顺序一个一个问（`hooks/pre-land` 最先），前一个放行才问下一个。重问（`aigit.reaskAfter`）和 `aigit queue retry` 只撤/重问说了 `pending` 的检查程序（`queue retry` 只撤每条 `pending` 结论各自所指对象上的 `pending`，不动同一检查程序在另一对象上或别的检查程序已有的 `pass`/`fail`）。
 - 运行超过 `aigit.hookTimeout` 秒（默认 3600）算不放行。输出最多收 4 MB。
 - 排队的后台程序调检查程序时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：在回调里跑会等结果的 `land`/`revert`/`queue wait` 立刻报 `nested`，带 `--no-wait` 的、只读命令与 `verdict` 照常运行（详见 `../core/main-branch.md` 的“锁顺序”）。
 - 运行的目录是数据目录；环境变量里有 `GIT_DIR`，所以 `git` 命令直接能用。

@@ -6,7 +6,7 @@
 - **带条件地写**：每种写按内容幂等，不再使用 `request_id`；防并发覆盖统一用 `expect` 对象。
 - **等变化**：事件按序号读（`events`），或登记 `on-event` 被推送。
 
-协议号现为 `2`（顶层必填 `"protocol": 2`，不留旧别名）。命令行经 `aigit request` 原样转发请求给内核：发请求前不做命令行自己的顺手动作（不对齐 `main` 分支、不关已消失目录的改动、不登记事件游标）；回答外层由 `aigit request` 补上 `protocol: 2` 和 `ok: true`（出错时 `ok: false`），并仅为 `main` 补 `mirror`、为 `changes` 补 `dir.gone`（`advance` 推进主干后命令行同步对齐一次 `main` 分支）。
+协议号现为 `2`（顶层必填 `"protocol": 2`，不留旧别名）。命令行经 `aigit request` 原样转发请求给内核：发请求前不做命令行自己的顺手动作（不对齐 `main` 分支、不关已消失目录的改动、不登记事件游标）；回答外层由 `aigit request` 补上 `protocol: 2` 和 `ok: true`（出错时 `ok: false`），并仅为 `main` 补 `mirror`、为 `changes` 补 `dir.gone`（`advance` 推进主干后与 `enqueue`/`verdict` 一致，由命令收尾按需在后台拉起 `aigit queue run` 对齐 `main` 分支，不做同步对齐）。
 
 所有请求在顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选的 `warnings`（字符串数组）；没有时不带此键。不认识的顶层参数（含写请求传 `on_disk`、读请求传 `expect`）、不认识的 `with`/`expect`/`changes.events`/`publish.dir`/`who` 键，以及全部顶层与嵌套对象参数的类型不对，均在打开中心前由 `request::check` 统一报 `usage`（`message` 点出键名与要求的类型）。新增或删改任何接口前先过 `AGENTS.md` 的三问；命令行和内核的固定边界记在 `../../core/kernel-line.md`。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对下表的请求 `op` 与 `aigit.*` 配置键和代码一致。
 
@@ -23,7 +23,7 @@
 
 | `op` | 做什么 | 谁在用 |
 |---|---|---|
-| `main` | 读主干、最新事件序号 `last_event`、排着的条目数 `wanted`、机器号 `machine`、合并规则指纹 `merge_rules`（`mirror` 由命令行层补） | `aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
+| `main` | 读主干、最新事件序号 `last_event`、排着的条目数 `wanted`、机器号 `machine`、合并规则指纹 `merge_rules`（`mirror` 由命令行层补） | `aigit-web`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
 | `changes` | 统一读改动：按 `ids`、`open: true`、`all: true`（最多一个）及筛选 `attached: true`、`dir_id`、`heads` 组合查询（AND），按 `with` 附明细，可同快照带 `events` | `aigit-plugin-kit`（供 `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`）、命令行（`aigit-web` 经 `ls`/`show`） |
 | `events` | 按序号、`change`、`kinds`/`exclude` 读事件，交出前保证序号已落盘（`on_disk: true` 只读已落盘不刷盘） | 命令行（`events`/`plugin run`；`aigit-plugin-kit`、`aigit-web` 等经 `aigit events`） |
 | `queue` | 列出排着的条目或全部条目（`all: true`），或按 `entry` 查单条；每条带 `checks` 与现算的 `state` | `aigit-web`、命令行（`queue ls`/`queue wait`/`queue run`/`queue retry`） |

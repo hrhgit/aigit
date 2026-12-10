@@ -24,19 +24,18 @@
 |---|---|---|---|
 | `store::Store` | 4 | 步骤 | 打开中心并在把手 `center/handle.rs` 中持有私有内核句柄（结构体字段、`build` 参数、`Store::init`、`Store::open_with`） |
 | `request::handle` | 1 | 步骤 | 命令行向内核发 JSON 请求的唯一入口（仅在把手 `center/handle.rs` 里调用） |
-| `store.done` | 1 | 步骤 | 长开着的把手（仅 `aigit request --stream`）在两条请求之间通知内核上一条已结束，一并清掉核对缓存 `reconciled_main`、已检合并规则 `rules_checked` 并调 `git.rest()`；一次性的命令不调 |
+| `store.done` | 1 | 步骤 | 长开着的把手及启动外部子进程前的路径（`aigit request --stream`、`wait` 等待循环、`queue run`、`pre_land`、`plugin run` 与 `status` 调外部插件前）经 `Center::done` 通知内核上一阶段已结束，一并清掉核对缓存 `reconciled_main`、已检合并规则 `rules_checked` 并调 `git.rest()` |
 | `upgrade::run` | 1 | 步骤 | 过渡：将格式 1 中心升级到格式 2（请求接口须先打开格式 2 中心，无法做成请求）；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同升级代码、测试和样本一起删 |
 | `request::PROTOCOL` | 2 | 借 | `aigit request` 在正常应答和拒绝报错里声明中心支持的协议号 |
 | `request::check` | 1 | 借 | `aigit request` 在打开中心之前先统一校验 `protocol`（只认 `2`）、`op`、全部顶层与嵌套对象（`expect`/`with`/`changes.events`/`publish.dir`/`who`）的允许键与参数类型 |
 
 ## 内核数据文件路径
 
-除直接调用内核库外，测试还按单调上限守住 `crates/aigit/src` 生产代码里直接拼内核数据文件路径（`state.db`、`queue.lock`、`refresh.lock`）的 5 项 9 处（只许少不许多，不得出现在新文件）：
+除直接调用内核库外，测试还按单调上限守住 `crates/aigit/src` 生产代码里直接拼内核数据文件路径（`state.db`、`queue.lock`、`refresh.lock`）的 4 项 5 处（只许少不许多，不得出现在新文件）：
 
 | 哪一类 | 文件 | 路径 | 几处 | 为什么还在 |
 |---|---|---|---|---|
-| 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 4 | `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话（供 `aigit request --stream` 等复用会话） |
-| 借 | `crates/aigit/src/main.rs` | `state.db` | 1 | `aigit queue run` 先检查中心 `state.db` 是否存在，以便在 `session.prepare()` 之前尽早拿 `runner.lock` |
+| 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 1 | 常量 `KERNEL_DB`，供 `center::is_initialized`（`queue run`/`plugin run` 拿锁前与 `plugin add` 探测中心是否已建）及 `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话共用 |
 | 步骤 | `crates/aigit/src/upgrade.rs` | `state.db` | 2 | 过渡：格式 1→2 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
 | 步骤 | `crates/aigit/src/upgrade.rs` | `queue.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
 | 步骤 | `crates/aigit/src/upgrade.rs` | `refresh.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
@@ -47,7 +46,7 @@
 
 - **记号**：命令行把自己的进度存在内核的库里。已全部搬进 `<数据目录>/cli/state.db`，当前为 0 处。
 - **读**：直接读内核的数据。已全部改走请求，当前为 0 处。
-- **步骤**：直接推内核里面的步骤。仅剩打开中心、`request::handle`、长把手每条结束时的 `store.done` 共 6 处固定边界，外加 1 处带删除条件的格式升级过渡项 `upgrade::run`。
+- **步骤**：直接推内核里面的步骤。仅剩打开中心、`request::handle`、长开把手与外调前的 `store.done` 共 6 处固定边界，外加 1 处带删除条件的格式升级过渡项 `upgrade::run`。
 - **借**：借内核里跟着 `request` 走的协议号常量与请求预检函数（3 处固定边界）。
 
 ## 固定边界

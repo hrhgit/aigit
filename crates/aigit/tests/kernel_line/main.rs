@@ -30,8 +30,7 @@ const FIXED_BOUNDARY: &[(&str, usize)] = &[
 /// Existing CLI references to kernel-owned data files (`state.db`, `queue.lock`,
 /// `refresh.lock`). Monotonic cap: counts may shrink, never grow or appear in new files.
 const KNOWN_KERNEL_PATHS: &[(&str, &str, usize)] = &[
-    ("crates/aigit/src/center/mod.rs", "state.db", 4),
-    ("crates/aigit/src/main.rs", "state.db", 1),
+    ("crates/aigit/src/center/mod.rs", "state.db", 1),
     // Transitional format 1 -> 2 upgrade (removed together with `crates/aigit/src/upgrade.rs`).
     ("crates/aigit/src/upgrade.rs", "queue.lock", 1),
     ("crates/aigit/src/upgrade.rs", "refresh.lock", 1),
