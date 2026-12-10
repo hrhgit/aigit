@@ -80,8 +80,9 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
         inc.contains("aigit-readfs"),
         "--with-readfs must include readfs: {inc}"
     );
+    // 排除清单里可以有别的程序（比如默认不进包的 aigit-multi），但不能有 readfs。
     assert!(
-        !out.contains("排除程序："),
+        !out.contains("aigit-readfs (默认不包含"),
         "--with-readfs on Linux should not exclude readfs:\n{out}"
     );
 
