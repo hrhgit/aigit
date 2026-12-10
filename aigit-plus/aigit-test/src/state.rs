@@ -4,6 +4,7 @@
 use crate::Result;
 use crate::junit::TestCase;
 use crate::runner::RunOutcome;
+use crate::schema::SchemaError;
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
 };
@@ -173,16 +174,20 @@ pub struct StateDb {
 }
 
 impl StateDb {
-    /// Open or create `<state_dir>/state.db`. If corrupted, move aside and recreate.
+    /// Open or create `<state_dir>/state.db`. Format mismatches return an explicit
+    /// `format` error without modifying the file; corrupted databases are moved aside
+    /// and recreated.
     pub fn open(state_dir: &Path) -> Result<Self> {
         fs::create_dir_all(state_dir)?;
         let db_path = state_dir.join(DB_FILE);
         let conn = match open_and_init(&db_path) {
-            Err(e) if is_corruption(&e) => {
+            Ok(conn) => conn,
+            Err(SchemaError::Format(e)) => return Err(e),
+            Err(SchemaError::Sql(e)) if is_corruption(&e) => {
                 quarantine_corrupt_db(&db_path, &e.to_string());
                 open_and_init(&db_path)?
             }
-            opened => opened?,
+            Err(SchemaError::Sql(e)) => return Err(e.into()),
         };
         Ok(Self { conn })
     }
@@ -196,11 +201,12 @@ impl StateDb {
     }
 
     /// Open `state.db` read-only if it exists, without running WAL/DDL
-    /// migrations or competing for SQLite write locks during `status`.
+    /// initialization or competing for SQLite write locks during `status`.
     ///
-    /// Never migrates or quarantines `state.db` without exclusively holding
-    /// `worker.lock` and re-verifying inside the lock, so a read-only `status`
-    /// call can never destroy an active worker's freshly rebuilt WAL database.
+    /// Format mismatches return an explicit `format` error without touching the
+    /// file. Never initializes or quarantines `state.db` without exclusively
+    /// holding `worker.lock` and re-verifying inside the lock, so a read-only
+    /// `status` call can never destroy an active worker's freshly rebuilt WAL database.
     pub fn open_if_exists(state_dir: &Path) -> Result<Option<Self>> {
         let db_path = state_dir.join(DB_FILE);
         if !db_path.is_file() {
@@ -209,14 +215,15 @@ impl StateDb {
         match open_readonly(&db_path) {
             Ok(Some(conn)) => Ok(Some(Self { conn })),
             Ok(None) => recover_if_unlocked(state_dir, &db_path, None),
-            Err(e) if is_corruption(&e) => {
+            Err(SchemaError::Format(e)) => Err(e),
+            Err(SchemaError::Sql(e)) if is_corruption(&e) => {
                 recover_if_unlocked(state_dir, &db_path, Some(&e.to_string()))
             }
-            Err(e) if !db_path.is_file() => {
+            Err(SchemaError::Sql(e)) if !db_path.is_file() => {
                 let _ = e;
                 Ok(None)
             }
-            Err(e) => Err(e.into()),
+            Err(SchemaError::Sql(e)) => Err(e.into()),
         }
     }
 
@@ -470,34 +477,44 @@ fn recover_if_unlocked(
         return Ok(None);
     }
     // Re-verify inside `worker.lock`: a concurrent worker may have just
-    // migrated or rebuilt a healthy `state.db` before releasing the lock.
+    // initialized or rebuilt a healthy `state.db` before releasing the lock.
     match open_readonly(db_path) {
         Ok(Some(conn)) => Ok(Some(StateDb { conn })),
         Ok(None) => Ok(Some(StateDb::open(state_dir)?)),
-        Err(e) if is_corruption(&e) => {
+        Err(SchemaError::Format(e)) => Err(e),
+        Err(SchemaError::Sql(e)) if is_corruption(&e) => {
             quarantine_corrupt_db(db_path, &e.to_string());
             Ok(None)
         }
-        Err(e) => Err(e.into()),
+        Err(SchemaError::Sql(e)) => Err(e.into()),
     }
 }
 
-fn open_readonly(path: &Path) -> rusqlite::Result<Option<Connection>> {
+fn open_readonly(path: &Path) -> std::result::Result<Option<Connection>, SchemaError> {
     let ro = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let rw = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let probe = |flags| -> rusqlite::Result<Option<Connection>> {
-        let conn = Connection::open_with_flags(path, flags)?;
-        conn.execute_batch("PRAGMA busy_timeout = 15000; PRAGMA query_only = ON;")?;
-        let mark: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let probe = |flags| -> std::result::Result<Option<Connection>, SchemaError> {
+        let conn = Connection::open_with_flags(path, flags).map_err(SchemaError::Sql)?;
+        conn.execute_batch("PRAGMA busy_timeout = 15000; PRAGMA query_only = ON;")
+            .map_err(SchemaError::Sql)?;
+        if !crate::schema::inspect_existing_format(&conn, path)? {
+            return Ok(None);
+        }
+        let mark: i64 = conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(SchemaError::Sql)?;
         if mark != crate::schema::schema_mark() {
             return Ok(None);
         }
         let sql = "SELECT value FROM meta WHERE key='last_tested'";
-        let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
+        let _: Option<String> = conn
+            .query_row(sql, [], |r| r.get(0))
+            .optional()
+            .map_err(SchemaError::Sql)?;
         Ok(Some(conn))
     };
     match probe(ro) {
-        Err(e)
+        Err(SchemaError::Sql(e))
             if matches!(
                 e.sqlite_error_code(),
                 Some(ErrorCode::CannotOpen | ErrorCode::ReadOnly)
@@ -510,13 +527,17 @@ fn open_readonly(path: &Path) -> rusqlite::Result<Option<Connection>> {
     }
 }
 
-fn open_and_init(path: &Path) -> rusqlite::Result<Connection> {
-    let mut conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA synchronous = NORMAL;")?;
-    crate::schema::ensure_current(&mut conn)?;
+fn open_and_init(path: &Path) -> std::result::Result<Connection, SchemaError> {
+    let mut conn = Connection::open(path).map_err(SchemaError::Sql)?;
+    conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA synchronous = NORMAL;")
+        .map_err(SchemaError::Sql)?;
+    crate::schema::ensure_current(&mut conn, path)?;
     // Touch a table so corruption in the header/schema is caught on open.
     let sql = "SELECT value FROM meta WHERE key='last_tested'";
-    let _: Option<String> = conn.query_row(sql, [], |r| r.get(0)).optional()?;
+    let _: Option<String> = conn
+        .query_row(sql, [], |r| r.get(0))
+        .optional()
+        .map_err(SchemaError::Sql)?;
     Ok(conn)
 }
 

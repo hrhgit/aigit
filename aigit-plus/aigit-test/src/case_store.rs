@@ -287,59 +287,6 @@ mod tests {
     }
 
     #[test]
-    fn migrates_legacy_state_db_without_losing_rows() {
-        let n = SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("aigit-test-migrate-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let db_path = dir.join("state.db");
-
-        // Pre-JUnit schema without `failed_tests`, `failed_files`, `cases_commit`, etc.
-        let legacy = rusqlite::Connection::open(&db_path).unwrap();
-        legacy
-            .execute_batch(
-                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                 CREATE TABLE block_state (
-                     block_key TEXT PRIMARY KEY, display_name TEXT NOT NULL,
-                     last_passed_commit TEXT, last_tested_commit TEXT, state TEXT NOT NULL,
-                     first_failed_commit TEXT, last_good_commit TEXT, culprit_commit TEXT,
-                     culprit_change TEXT, culprit_dir TEXT, culprit_external INTEGER NOT NULL DEFAULT 0,
-                     told_dir TEXT, subsequent_failures INTEGER NOT NULL DEFAULT 0,
-                     timed_out INTEGER NOT NULL DEFAULT 0, output_tail TEXT NOT NULL DEFAULT '',
-                     alarm_text TEXT, alarm_since INTEGER, held_text TEXT, held_reason TEXT,
-                     held_paths TEXT NOT NULL DEFAULT '[]', held_since INTEGER, updated_at INTEGER NOT NULL
-                 );
-                 CREATE TABLE cache (
-                     cache_key TEXT PRIMARY KEY, block_key TEXT NOT NULL, passed INTEGER NOT NULL,
-                     timed_out INTEGER NOT NULL, timeout_secs INTEGER NOT NULL,
-                     output_tail TEXT NOT NULL, tested_at INTEGER NOT NULL
-                 );
-                 INSERT INTO meta(key, value) VALUES('last_tested', 'abc123');
-                 INSERT INTO block_state(block_key, display_name, state, updated_at)
-                     VALUES('block:a', 'a', 'ok', 100);",
-            )
-            .unwrap();
-        drop(legacy);
-
-        let db = StateDb::open(&dir).unwrap();
-        assert_eq!(
-            db.get_meta("last_tested").unwrap().as_deref(),
-            Some("abc123")
-        );
-        let blk = db.get_block("block:a").unwrap().unwrap();
-        assert_eq!(blk.display_name, "a");
-        assert!(blk.failed_tests.is_empty());
-        assert!(blk.failed_files.is_empty());
-        assert!(blk.cases_commit.is_none());
-        assert!(blk.report_error.is_none());
-        assert!(db.list_test_cases("block:a").unwrap().is_empty());
-        assert!(db.list_gone_alarms(0).unwrap().is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn readonly_open_succeeds_while_writer_holds_write_lock() {
         let (dir, writer) = temp_db("ro-lock");
         writer.set_meta("last_tested", "deadbeef").unwrap();

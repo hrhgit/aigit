@@ -212,6 +212,44 @@ fn corrupted_state_db_recovers_and_recomputes() {
 }
 
 #[test]
+fn mismatched_state_db_format_errors_without_overwriting() {
+    let lab = Lab::new("format-db");
+    lab.git(&lab.repo(), &["config", "aigit-test.cmd", "exit 0"]);
+    let state_dir = lab.test_state_dir();
+    fs::create_dir_all(&state_dir).unwrap();
+    let db_path = state_dir.join("state.db");
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO meta(key, value) VALUES('last_tested', 'old-sha');",
+    )
+    .unwrap();
+    drop(conn);
+    let before = fs::read(&db_path).unwrap();
+
+    for cmd in [
+        &["test", "status", "--json"][..],
+        &["test", "run", "--json"][..],
+    ] {
+        let r = lab.aigit_raw(&lab.repo(), cmd, &[], None);
+        assert_ne!(r.code, 0, "{cmd:?}: {} {}", r.out, r.err);
+        assert_eq!(r.json["ok"], false, "{cmd:?}: {}", r.out);
+        assert_eq!(r.json["error"], "format", "{cmd:?}: {}", r.out);
+        let msg = r.json["message"].as_str().unwrap_or("");
+        assert!(msg.contains(&db_path.display().to_string()), "{msg}");
+        assert!(msg.contains("删掉"), "{msg}");
+    }
+    assert!(!state_dir.join("state.db.bad").exists());
+    assert_eq!(fs::read(&db_path).unwrap(), before);
+
+    // Deleting state.db lets aigit-test rebuild cleanly at format 2.
+    fs::remove_file(&db_path).unwrap();
+    let r = lab.test_run(false);
+    assert_eq!(r["passed"], true, "{r}");
+    assert_eq!(lab.test_status()["last_passed"], lab.main());
+}
+
+#[test]
 fn test_command_does_not_inherit_aigit_dir_or_aigit_exe() {
     let lab = Lab::new("strip-aigit-env");
     let script = "if [ -n \"${AIGIT_DIR+x}\" ] || [ -n \"${AIGIT_EXE+x}\" ]; then \
