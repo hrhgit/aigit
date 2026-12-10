@@ -300,15 +300,11 @@ fn f24_forget_partial_delete_and_rerun_sweeps_remaining_refs() {
     );
 }
 
-struct WritableGuard(Vec<PathBuf>);
+struct WritableGuard(Vec<(PathBuf, fs::Permissions)>);
 impl Drop for WritableGuard {
     fn drop(&mut self) {
-        for p in self.0.iter().rev() {
-            if let Ok(m) = fs::metadata(p) {
-                let mut perms = m.permissions();
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(p, perms);
-            }
+        for (p, orig) in self.0.iter().rev() {
+            let _ = fs::set_permissions(p, orig.clone());
         }
     }
 }
@@ -328,10 +324,11 @@ fn set_tree_readonly(root: &Path, guard: &mut WritableGuard) {
     }
     for d in dirs.into_iter().rev() {
         if let Ok(m) = fs::metadata(&d) {
-            let mut perms = m.permissions();
+            let orig = m.permissions();
+            let mut perms = orig.clone();
             perms.set_readonly(true);
             let _ = fs::set_permissions(&d, perms);
-            guard.0.push(d);
+            guard.0.push((d, orig));
         }
     }
 }
