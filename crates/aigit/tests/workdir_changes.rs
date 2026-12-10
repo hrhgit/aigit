@@ -206,6 +206,7 @@ fn new_and_close() {
 #[test]
 fn a_queued_request_can_be_canceled() {
     let lab = Lab::new("cancel");
+    lab.hook("cat > /dev/null; exit 0");
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     let entry = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();

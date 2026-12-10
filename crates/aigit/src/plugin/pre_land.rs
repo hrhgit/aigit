@@ -1,0 +1,496 @@
+//! Asking `pre-land` checks (`hooks/pre-land` and `aigit.preLand` plugins)
+//! from `aigit queue run`, submitting their answers via `op: "verdict"`, and
+//! tracking per-program infrastructure health (`hook_infra` alarms).
+use super::exec::{self, Called, InfraKind, Places, Program, Ran};
+use crate::workdir::ask;
+use aigit_core::error::Result;
+use aigit_core::names::{self, Who};
+use aigit_core::store::{Store, now};
+use aigit_core::{git, queue};
+use serde_json::{Value, json};
+
+pub const POINT: &str = queue::PRE_LAND_HOOK;
+pub const KEY: &str = queue::PRE_LAND_KEY;
+const HEALTH_PREFIX: &str = "hook_health:";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TargetAbout {
+    Candidate,
+    Version,
+}
+
+#[derive(Debug, Default)]
+struct Said {
+    why: String,
+    paths: Option<Vec<String>>,
+    auto: bool,
+    infra: Option<InfraKind>,
+    about: Option<TargetAbout>,
+}
+
+impl Said {
+    fn new(why: impl Into<String>) -> Said {
+        Said {
+            why: why.into(),
+            ..Said::default()
+        }
+    }
+
+    fn infra(kind: InfraKind, why: impl Into<String>) -> Said {
+        Said {
+            why: why.into(),
+            infra: Some(kind),
+            ..Said::default()
+        }
+    }
+}
+
+enum Decision {
+    Allow(Option<TargetAbout>),
+    Deny(Said),
+    Pending(Said),
+    Stopped,
+}
+
+enum JsonReply {
+    Decided(Decision),
+    FailedAllowOrPending,
+}
+
+/// Ask one check (`check_by`: `"pre-land"` for `hooks/pre-land`, or plugin name)
+/// about `entry`, record its health, and write back its `op: "verdict"`.
+/// Returns `Ok(true)` if a verdict was submitted, `Ok(false)` if stopped early.
+pub(crate) fn ask_and_submit(store: &Store, entry: &Value, check_by: &str) -> Result<bool> {
+    let entry_id = entry["entry"].as_i64().unwrap_or(0);
+    let candidate = entry["candidate"].as_str().unwrap_or("");
+    if candidate.is_empty() {
+        return Ok(false);
+    }
+    let program_name = if check_by == POINT { "" } else { check_by };
+    let program = exec::resolve_one(store, POINT, KEY, program_name);
+    let input = build_input(store, entry)?;
+    let scratch = format!("hook-{entry_id}");
+    let stop = || -> Result<bool> {
+        let resp = ask(store, json!({"op": "queue", "entry": entry_id}))?;
+        let cur = &resp["entries"][0];
+        let state = cur["state"].as_str().unwrap_or("");
+        let same_cand = cur["candidate"].as_str() == Some(candidate);
+        Ok(!queue::is_in_line(state) || !same_cand)
+    };
+
+    store.git.rest();
+    let decision = ask_one(store, &program, &input, &scratch, &stop)?;
+    let version = entry["version"].as_str().unwrap_or("");
+    let is_land = entry["kind"].as_str() == Some("land");
+
+    let target_commit = |about: Option<TargetAbout>| -> &str {
+        if about == Some(TargetAbout::Version) && is_land && !version.is_empty() {
+            version
+        } else {
+            candidate
+        }
+    };
+
+    match decision {
+        Decision::Stopped => Ok(false),
+        Decision::Allow(about) => {
+            record_health(store, program_name, entry_id, None, "")?;
+            let commit = target_commit(about);
+            ask(
+                store,
+                json!({
+                    "op": "verdict",
+                    "by": check_by,
+                    "commit": commit,
+                    "decision": "pass",
+                }),
+            )?;
+            Ok(true)
+        }
+        Decision::Pending(said) => {
+            record_health(store, program_name, entry_id, None, "")?;
+            let commit = target_commit(said.about);
+            ask(
+                store,
+                json!({
+                    "op": "verdict",
+                    "by": check_by,
+                    "commit": commit,
+                    "decision": "pending",
+                    "message": said.why,
+                    "paths": said.paths,
+                    "auto": said.auto,
+                }),
+            )?;
+            Ok(true)
+        }
+        Decision::Deny(said) => {
+            record_health(store, program_name, entry_id, said.infra, &said.why)?;
+            let commit = target_commit(said.about);
+            let infra = said.infra.map(InfraKind::as_str);
+            ask(
+                store,
+                json!({
+                    "op": "verdict",
+                    "by": check_by,
+                    "commit": commit,
+                    "decision": "fail",
+                    "message": said.why,
+                    "paths": said.paths,
+                    "infra": infra,
+                }),
+            )?;
+            Ok(true)
+        }
+    }
+}
+
+struct InputMeta {
+    title: String,
+    v_who: Value,
+    labels: Value,
+    base: String,
+    made_who: Value,
+}
+
+fn extract_change_meta(
+    entry: &Value,
+    item: Option<&Value>,
+    kind: &str,
+    version: &str,
+    fallback_who: &Value,
+    revert_base: impl FnOnce() -> String,
+) -> InputMeta {
+    let title = item
+        .and_then(|c| c["title"].as_str())
+        .unwrap_or("")
+        .to_string();
+    let ver_obj = item.and_then(|c| {
+        c["versions"]
+            .as_array()
+            .and_then(|vs| vs.iter().find(|v| v["commit"].as_str() == Some(version)))
+            .or_else(|| c["latest"].is_object().then_some(&c["latest"]))
+    });
+    let v_who = ver_obj
+        .map(|v| v["who"].clone())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| fallback_who.clone());
+    let labels = ver_obj
+        .map(|v| v["labels"].clone())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    let base = ver_obj
+        .and_then(|v| v["base"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(revert_base);
+    let made_who = if kind == "land" {
+        v_who.clone()
+    } else if entry["who"].is_object() {
+        entry["who"].clone()
+    } else {
+        fallback_who.clone()
+    };
+    InputMeta {
+        title,
+        v_who,
+        labels,
+        base,
+        made_who,
+    }
+}
+
+/// Build the `pre-land` protocol stdin JSON (`docs/plugins/pre-land.md`).
+fn build_input(store: &Store, entry: &Value) -> Result<String> {
+    let entry_id = entry["entry"].as_i64().unwrap_or(0);
+    let kind = entry["kind"].as_str().unwrap_or("land");
+    let main = entry["main"].as_str().unwrap_or("");
+    let candidate = entry["candidate"].as_str().unwrap_or("");
+    let version = entry["version"].as_str().unwrap_or("");
+    let change_id = entry["change"].as_str().unwrap_or("");
+    let attempt = entry["attempts"].as_i64().unwrap_or(1);
+
+    let main_tree = store.git.tree_of(main)?;
+    let cand_info = store.git.commit_info(candidate)?;
+    let paths = store.changed_paths(&main_tree, &cand_info.tree)?;
+    let machine = store.machine_id()?;
+    let fallback = names::local_who(store, &store.git)
+        .unwrap_or_else(|_| {
+            let ident = store.git.ident();
+            Who {
+                name: ident.name,
+                email: ident.email,
+                ..Who::default()
+            }
+        })
+        .to_json();
+
+    let meta = if !change_id.is_empty() {
+        let resp = ask(
+            store,
+            json!({"op": "changes", "ids": [change_id], "with": ["versions"]}),
+        )?;
+        let item = resp["changes"]
+            .as_array()
+            .and_then(|a| a.first())
+            .filter(|c| c["ok"] == true);
+        extract_change_meta(entry, item, kind, version, &fallback, || {
+            entry["reverts"]
+                .as_str()
+                .and_then(|l| store.git.commit_info(l).ok())
+                .and_then(|i| i.parents.into_iter().next())
+                .unwrap_or_default()
+        })
+    } else {
+        let made_who = if entry["who"].is_object() {
+            entry["who"].clone()
+        } else {
+            fallback
+        };
+        InputMeta {
+            title: String::new(),
+            v_who: made_who.clone(),
+            labels: json!({}),
+            base: entry["upto"].as_str().unwrap_or("").to_string(),
+            made_who,
+        }
+    };
+
+    let mut input = json!({
+        "stage": "land",
+        "entry": entry_id,
+        "kind": kind,
+        "attempt": attempt,
+        "machine": machine,
+        "who": meta.made_who,
+        "change": {
+            "id": change_id,
+            "title": meta.title,
+            "name": meta.v_who["name"].as_str().unwrap_or(""),
+            "who": meta.v_who,
+            "labels": meta.labels,
+        },
+        "version": version,
+        "base": meta.base,
+        "main": main,
+        "candidate": candidate,
+        "tree": cand_info.tree,
+        "paths": paths,
+        "reverts": entry["reverts"],
+    });
+    if kind == "rollback" {
+        let landings = git::trailers(&cand_info.message, aigit_core::trailers::REVERT);
+        input["to"] = entry["to"].clone();
+        input["landings"] = json!(landings);
+    }
+    Ok(input.to_string())
+}
+
+fn ask_one(
+    store: &Store,
+    program: &Program,
+    input: &str,
+    scratch: &str,
+    stop: &dyn Fn() -> Result<bool>,
+) -> Result<Decision> {
+    let named = |mut said: Said| {
+        said.why = match (program.name.is_empty(), said.why.is_empty()) {
+            (true, _) => said.why,
+            (false, true) => program.shown(POINT),
+            (false, false) => format!("{}：{}", program.shown(POINT), said.why),
+        };
+        said
+    };
+    Ok(match answer(store, program, input, scratch, stop)? {
+        Decision::Deny(said) => Decision::Deny(named(said)),
+        Decision::Pending(said) => Decision::Pending(named(said)),
+        other => other,
+    })
+}
+
+fn answer(
+    store: &Store,
+    program: &Program,
+    input: &str,
+    scratch: &str,
+    stop: &dyn Fn() -> Result<bool>,
+) -> Result<Decision> {
+    let deny = |why: String| Ok(Decision::Deny(Said::new(why)));
+    let infra_deny = |kind: InfraKind, why: String| Ok(Decision::Deny(Said::infra(kind, why)));
+    let mut cmd = match program.command(POINT, Called::PreLand, &Places::of(store)) {
+        Ok(cmd) => cmd,
+        Err(why) => return infra_deny(why.kind, why.message),
+    };
+    cmd.current_dir(&store.dir);
+    let limit = store.config_secs("aigit.hookTimeout", 3600);
+    let scratch = exec::scratch(&store.dir, scratch)?;
+    let (status, stdout, stderr) = match exec::run(cmd, &scratch, input, limit, stop)? {
+        Ran::Exited {
+            status,
+            stdout,
+            stderr,
+        } => (status, stdout, stderr),
+        Ran::NoStart(err) => {
+            return infra_deny(InfraKind::Spawn, format!("hook 无法启动：{err}"));
+        }
+        Ran::Timeout => return infra_deny(InfraKind::Timeout, "hook 超时".to_string()),
+        Ran::Flood => {
+            let max = exec::OUTPUT_MAX >> 20;
+            return infra_deny(
+                InfraKind::Flood,
+                format!("hook 的输出超过 {max} MB，已终止"),
+            );
+        }
+        Ran::Stopped => return Ok(Decision::Stopped),
+    };
+    let mut bad_answer = false;
+    if let Some(parsed) = parse_json_reply(&stdout, status.success()) {
+        match parsed {
+            JsonReply::Decided(decision) => return Ok(decision),
+            JsonReply::FailedAllowOrPending => bad_answer = true,
+        }
+    }
+    if status.success() {
+        return Ok(Decision::Allow(None));
+    }
+    let mut why = format!("{}\n{}", stderr.trim(), stdout.trim())
+        .trim()
+        .to_string();
+    if why.is_empty() {
+        why = format!("hook 不放行（{status}）");
+    }
+    let why = exec::tail(&why, 4000);
+    if bad_answer {
+        infra_deny(InfraKind::BadAnswer, why)
+    } else {
+        deny(why)
+    }
+}
+
+fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
+    let reply @ Value::Object(_) = serde_json::from_str::<Value>(stdout.trim()).ok()? else {
+        return None;
+    };
+    let decision = reply.get("decision")?;
+    let about = match reply.get("about") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "candidate" => Some(TargetAbout::Candidate),
+        Some(Value::String(s)) if s == "version" => Some(TargetAbout::Version),
+        Some(other) => {
+            let text =
+                format!("hook 的回答里 about 是 {other}，只认 candidate 或 version，按不放行");
+            return Some(JsonReply::Decided(Decision::Deny(Said::infra(
+                InfraKind::BadAnswer,
+                text,
+            ))));
+        }
+    };
+    let paths = match reply.get("paths") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(list)) if list.iter().all(Value::is_string) => Some(
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect(),
+        ),
+        Some(other) => {
+            let text = format!("hook 的回答里 paths 是 {other}，要是文件名的列表，按不放行");
+            return Some(JsonReply::Decided(Decision::Deny(Said::infra(
+                InfraKind::BadAnswer,
+                text,
+            ))));
+        }
+    };
+    let infra = (reply["infra"] == true).then_some(InfraKind::Infra);
+    let said = Said {
+        why: reply["reason"].as_str().unwrap_or("").to_string(),
+        paths,
+        auto: reply["auto"] == true,
+        infra: None,
+        about,
+    };
+    Some(match decision.as_str() {
+        Some("allow") if ok_exit => JsonReply::Decided(Decision::Allow(about)),
+        Some("pending") if ok_exit => JsonReply::Decided(Decision::Pending(said)),
+        Some("deny") => JsonReply::Decided(Decision::Deny(Said {
+            auto: false,
+            infra,
+            ..said
+        })),
+        Some("allow" | "pending") => JsonReply::FailedAllowOrPending,
+        _ => {
+            let text = format!(
+                "hook 的回答里 decision 是 {decision}，只认 allow、deny、pending，按不放行"
+            );
+            JsonReply::Decided(Decision::Deny(Said::infra(InfraKind::BadAnswer, text)))
+        }
+    })
+}
+
+/// Record or clear one `pre-land` program's latest infrastructure failure in `meta`.
+fn record_health(
+    store: &Store,
+    program_name: &str,
+    entry: i64,
+    infra: Option<InfraKind>,
+    message: &str,
+) -> Result<()> {
+    let key = format!("{HEALTH_PREFIX}{program_name}");
+    let prev = store.meta(&key)?;
+    match infra {
+        Some(kind) => {
+            let ts = now();
+            let first_seen = prev
+                .as_deref()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .and_then(|v| v["first_seen"].as_i64())
+                .unwrap_or(ts);
+            let rec = json!({
+                "kind": kind.as_str(),
+                "entry": entry,
+                "first_seen": first_seen,
+                "last_seen": ts,
+                "message": message,
+            });
+            store.set_meta(&key, &rec.to_string())?;
+        }
+        None => {
+            if prev.as_deref().is_some_and(|s| !s.is_empty()) {
+                store.set_meta(&key, "")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Center-level `hook_infra` alarms for currently configured `pre-land` programs
+/// whose latest answer was an infrastructure failure.
+pub(crate) fn infra_alarms(store: &Store) -> Result<Vec<Value>> {
+    let mut alarms = Vec::new();
+    for name in exec::names(store, POINT, KEY)? {
+        let key = format!("{HEALTH_PREFIX}{name}");
+        let Some(raw) = store.meta(&key)? else {
+            continue;
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+            continue;
+        };
+        if !v.is_object() {
+            continue;
+        }
+        alarms.push(json!({
+            "alarm": "hook_infra",
+            "program": exec::shown_name(&name, POINT),
+            "by": name,
+            "infra": true,
+            "kind": v["kind"],
+            "entry": v["entry"],
+            "first_seen": v["first_seen"],
+            "last_seen": v["last_seen"],
+            "message": v["message"],
+        }));
+    }
+    Ok(alarms)
+}

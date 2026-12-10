@@ -15,7 +15,7 @@ use std::time::Duration;
 
 /// Environment variable listing exclusive lock files held by calling aigit
 /// processes as a JSON array of `{"pid": <u32>, "path": "<path>"}`.
-pub(crate) const ENV: &str = "AIGIT_LOCKS";
+pub const ENV: &str = "AIGIT_LOCKS";
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static HELD: LazyLock<Mutex<Vec<(u64, PathBuf)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
@@ -70,6 +70,25 @@ impl LockGuard {
             return Ok(None);
         }
         Ok(Some(Self::register(file, path)))
+    }
+
+    /// Remove this lock from the in-process `AIGIT_LOCKS` export table while
+    /// keeping the OS file lock held (used by `aigit queue run` after leaving
+    /// its `pre-land` check loop so `followCommand` during `spread` can wait).
+    pub fn unexport(&mut self) {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = held.iter().position(|(t, _)| *t == self.token) {
+            held.swap_remove(pos);
+        }
+    }
+
+    /// Re-register this still-held lock in `AIGIT_LOCKS` (no-op if already present).
+    pub fn reexport(&mut self, path: &Path) {
+        let norm = normalize(path);
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.iter().any(|(t, _)| *t == self.token) {
+            held.push((self.token, norm));
+        }
     }
 
     fn register(file: File, path: &Path) -> Self {
@@ -163,7 +182,7 @@ pub fn check_not_held(path: &Path) -> Result<()> {
 /// Serialize all live locks (inherited from `AIGIT_LOCKS` plus currently held
 /// by this process) for `AIGIT_LOCKS` in a child external command. Returns
 /// `None` when no locks are held.
-pub(crate) fn export_env() -> Option<String> {
+pub fn export_env() -> Option<String> {
     let mut entries: Vec<(u32, PathBuf)> = inherited_live();
     let me = std::process::id();
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner());

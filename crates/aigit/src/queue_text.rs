@@ -22,7 +22,6 @@ fn not_canceled(e: &Value) -> Option<String> {
     };
     Some(match state {
         "canceled" => return None,
-        "landing" => format!("第 {n} 号已经开始落地，取消不了（landing）"),
         "landed" => format!("第 {n} 号已经落地了，取消不了（landed）"),
         "rejected" => format!("第 {n} 号已经被退回了，不用取消（rejected）{why}"),
         "noop" => format!("第 {n} 号没有要落的内容，已经结束了（noop）"),
@@ -149,8 +148,6 @@ fn queue_alarm_line(a: &Value) -> String {
                 (_, why) => format!("在等 {why}"),
             }
         }
-        "asking" => "正在问 hook".to_string(),
-        "landing" => "正在落地".to_string(),
         _ => match a["ahead"].as_i64().unwrap_or(0) {
             0 => "排在最前面".to_string(),
             ahead => format!("前面还有 {ahead} 个请求"),

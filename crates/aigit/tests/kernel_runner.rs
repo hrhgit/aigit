@@ -3,7 +3,7 @@
 mod common;
 
 use common::{Lab, queued};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -13,21 +13,23 @@ use std::time::{Duration, Instant};
 fn interrupted_landing_recovers() {
     for point in ["after_candidate", "before_land", "after_land"] {
         let lab = Lab::new(point);
-        let (_w, change, entry) = queued(&lab, "w1", 2, "two");
+        let w = lab.connect("w1");
+        lab.set_line(&w, "f.txt", 2, "two");
         let before = lab.main();
 
         let crashed = lab.run(
-            &lab.repo(),
-            &["queue", "run"],
-            &[("AIGIT_FAILPOINT", point)],
+            &w,
+            &["land", "--no-wait"],
+            &[("AIGIT_FAILPOINT", point), ("AIGIT_NO_RUNNER", "1")],
             None,
         );
         assert_eq!(
             crashed.code, 86,
-            "{point}: the runner should die at the fail point"
+            "{point}: the landing should die at the fail point"
         );
+        let change = lab.change(&w);
         if point == "after_land" {
-            assert_ne!(lab.main(), before, "main moved before the runner died");
+            assert_ne!(lab.main(), before, "main moved before crashing");
         } else {
             assert_eq!(lab.main(), before);
         }
@@ -36,10 +38,7 @@ fn interrupted_landing_recovers() {
         assert_eq!(again["running"], false);
         assert_eq!(lab.commits_on_main(), 2, "{point}: landed exactly once");
         assert_eq!(lab.main_line("f.txt", 2), "two");
-        assert_eq!(
-            lab.entry(entry["entry"].as_i64().unwrap())["state"],
-            "landed"
-        );
+        assert_eq!(lab.entry(1)["state"], "landed");
         let shown = lab.ok(&lab.repo(), &["show", &change]);
         assert_eq!(shown["landed"].as_array().unwrap().len(), 1);
         assert_eq!(shown["landed"][0]["main"], lab.main());
@@ -61,9 +60,11 @@ fn interrupted_landing_recovers() {
 #[test]
 fn only_one_runner_works() {
     let lab = Lab::new("runner");
+    let started = lab.root.join("started");
     let go = lab.root.join("go");
     lab.hook(&format!(
-        "cat > /dev/null; while [ ! -e '{}' ]; do sleep 0.02; done; exit 0",
+        "cat > /dev/null; : > '{}'; while [ ! -e '{}' ]; do sleep 0.02; done; exit 0",
+        started.display(),
         go.display()
     ));
     let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
@@ -77,16 +78,7 @@ fn only_one_runner_works() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    // Looked at without starting a runner of its own: that one could take
-    // the queue before the first.
-    let state = || {
-        let all = lab.quiet(&lab.repo(), &["queue", "ls", "--all"]);
-        let found = all["entries"]
-            .as_array()
-            .and_then(|all| all.iter().find(|e| e["entry"] == id).cloned());
-        found.unwrap_or(Value::Null)["state"].clone()
-    };
-    lab.wait_until("the first runner to ask the hook", || state() == "asking");
+    lab.wait_until("the first runner to ask the hook", || started.exists());
     let second = lab.ok(&lab.repo(), &["queue", "run"]);
     assert_eq!(second["running"], true);
     assert_eq!(second["processed"], 0);
@@ -100,25 +92,21 @@ fn only_one_runner_works() {
 }
 
 #[test]
-fn status_restarts_runners_left_asking_or_landing() {
+fn status_restarts_runner_after_interrupted_enqueue() {
     for point in ["after_candidate", "before_land"] {
         let lab = Lab::new(&format!("status-restart-{point}"));
-        let (_w, _change, entry) = queued(&lab, "w1", 2, "two");
-        let id = entry["entry"].as_i64().unwrap();
+        let w = lab.connect("w1");
+        lab.set_line(&w, "f.txt", 2, "two");
         let died = lab.run(
-            &lab.repo(),
-            &["queue", "run"],
-            &[("AIGIT_FAILPOINT", point)],
+            &w,
+            &["land", "--no-wait"],
+            &[("AIGIT_FAILPOINT", point), ("AIGIT_NO_RUNNER", "1")],
             None,
         );
         assert_eq!(died.code, 86, "{point}: {} {}", died.out, died.err);
+        let id = 1i64;
         let state = lab.quiet(&lab.repo(), &["queue", "ls"]);
-        let expected = if point == "after_candidate" {
-            "asking"
-        } else {
-            "landing"
-        };
-        assert_eq!(state["entries"][0]["state"], expected);
+        assert_eq!(state["entries"][0]["state"], "queued");
 
         let status = lab.run(&lab.repo(), &["status"], &[], None);
         assert_eq!(status.code, 0, "{} {}", status.out, status.err);
@@ -140,6 +128,7 @@ fn status_leaves_an_empty_queue_or_a_held_runner_alone() {
     let log = lab.data().join("queue.log");
     lab.ok(&lab.repo(), &["status"]);
     assert!(!log.exists(), "an empty queue started a runner");
+    lab.hook("cat > /dev/null; exit 0");
     queued(&lab, "w1", 2, "two");
     lab.quiet(&lab.repo(), &["status"]);
     assert!(!log.exists(), "AIGIT_NO_RUNNER was ignored");
@@ -147,13 +136,13 @@ fn status_leaves_an_empty_queue_or_a_held_runner_alone() {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(lab.data().join("queue.lock"))
+        .open(lab.data().join("runner.lock"))
         .unwrap();
     lock.lock().unwrap();
     lab.ok(&lab.repo(), &["status"]);
     assert!(
         !log.exists(),
-        "a runner was started while the queue lock was held"
+        "a runner was started while runner.lock was held"
     );
 }
 
@@ -161,6 +150,7 @@ fn status_leaves_an_empty_queue_or_a_held_runner_alone() {
 fn queue_run_does_not_restart_itself_at_command_exit() {
     let lab = Lab::new("queue-no-self-kick");
     let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
     let (w, _, _) = queued(&lab, "w1", 2, "two");
     let gate = lab.root.join("gate");
     std::fs::create_dir_all(&gate).unwrap();
@@ -194,125 +184,78 @@ fn queue_run_does_not_restart_itself_at_command_exit() {
     );
 }
 
-// 恢复必须先核对主干再重置残留的 asking/landing：已推进主干后崩溃的条目在核对完成前
-// 保持 landing 不可取消；未推进主干而重置回 queued 时应清空 candidate 与 main_at。
+// 恢复必须先核对主干：已推进主干后崩溃的条目在取消前先核对主干并记成已落地，不可取消；
+// 未推进主干而主干在外部前进时，下一次看一遍会基于新主干重做候选并落地。
 #[test]
-fn recovery_reconciles_before_resetting_landing_and_clears_stale_candidate() {
-    // 1) Crash after_land: reconcile runs before reset, so cancel cannot cancel an already-landed entry.
+fn recovery_reconciles_before_cancel_and_rebuilds_stale_candidate() {
+    // 1) Crash after_land: cancel reconciles main first, so it cannot cancel an already-landed entry.
     let lab = Lab::new("h1-recover-order");
-    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
-    let id = entry["entry"].as_i64().unwrap();
-    let id_str = id.to_string();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
     let died = lab.run(
-        &lab.repo(),
-        &["queue", "run"],
-        &[("AIGIT_FAILPOINT", "after_land")],
+        &w,
+        &["land", "--no-wait"],
+        &[("AIGIT_FAILPOINT", "after_land"), ("AIGIT_NO_RUNNER", "1")],
         None,
     );
     assert_eq!(died.code, 86);
-
-    let gate = lab.root.join("gate-main");
-    std::fs::create_dir_all(&gate).unwrap();
-    let pause = format!("main_read={}", gate.display());
-    let (reached, cancel) = std::thread::scope(|s| {
-        let runner = s.spawn(|| {
-            lab.run(
-                &lab.repo(),
-                &["queue", "run"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
-                None,
-            )
-        });
-        lab.wait_until("recovery reconcile to pause at main_read", || {
-            gate.join("reached").exists() || runner.is_finished()
-        });
-        let reached = gate.join("reached").exists();
-        let cancel = lab.run(
-            &lab.repo(),
-            &["queue", "cancel", &id_str],
-            &[("AIGIT_NO_RUNNER", "1")],
-            None,
-        );
-        while !runner.is_finished() {
-            let _ = std::fs::write(gate.join("go"), "");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let r = runner.join().unwrap();
-        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-        (reached, cancel)
-    });
-    assert!(reached, "pause point main_read was never reached");
+    let change = lab.change(&w);
+    let id = 1i64;
+    let cancel = lab.run(
+        &lab.repo(),
+        &["queue", "cancel", "1"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
     assert_eq!(
         cancel.code, 1,
-        "must not cancel during recovery reconcile: {}",
+        "must not cancel an already-landed entry: {}",
         cancel.out
     );
-    assert_eq!(cancel.json["data"]["state"], "landing", "{}", cancel.out);
+    assert_eq!(cancel.json["data"]["state"], "landed", "{}", cancel.out);
     assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.count("canceled", Some(&change)), 0);
     assert_eq!(lab.commits_on_main(), 2);
 
-    // 2) Crash before_land: leftover landing reset back to queued clears candidate and main_at.
-    let lab2 = Lab::new("h1-recover-clear");
-    let (_w, _change, entry2) = queued(&lab2, "w1", 2, "two");
-    let id2 = entry2["entry"].as_i64().unwrap();
+    // 2) Crash before_land: main advances externally -> next pass rebuilds candidate on new main.
+    let lab2 = Lab::new("h1-recover-rebuild");
+    let w2 = lab2.connect("w1");
+    lab2.set_line(&w2, "f.txt", 2, "two");
     let died = lab2.run(
-        &lab2.repo(),
-        &["queue", "run"],
-        &[("AIGIT_FAILPOINT", "before_land")],
+        &w2,
+        &["land", "--no-wait"],
+        &[("AIGIT_FAILPOINT", "before_land"), ("AIGIT_NO_RUNNER", "1")],
         None,
     );
     assert_eq!(died.code, 86);
-    let stuck = lab2.quiet(&lab2.repo(), &["queue", "ls", "--all"])["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|e| e["entry"] == id2)
-        .unwrap()
-        .clone();
-    assert!(stuck["candidate"].is_string());
-    assert!(stuck["main_at"].is_string());
+    let stuck = lab2.entry(1);
+    assert_eq!(stuck["state"], "queued");
+    let old_cand = stuck["candidate"].as_str().unwrap().to_string();
+    let old_main = lab2.main();
 
-    let gate2 = lab2.root.join("gate-claim");
-    std::fs::create_dir_all(&gate2).unwrap();
-    let pause2 = format!("claim={}", gate2.display());
-    let (reached2, row) = std::thread::scope(|s| {
-        let runner = s.spawn(|| {
-            lab2.run(
-                &lab2.repo(),
-                &["queue", "run"],
-                &[("AIGIT_TEST_PAUSE", pause2.as_str())],
-                None,
-            )
-        });
-        lab2.wait_until("recovery step to pause at claim", || {
-            gate2.join("reached").exists() || runner.is_finished()
-        });
-        let reached2 = gate2.join("reached").exists();
-        let mid = lab2.quiet(&lab2.repo(), &["queue", "ls", "--all"]);
-        let row = mid["entries"]
-            .as_array()
-            .and_then(|entries| entries.iter().find(|e| e["entry"] == id2).cloned())
-            .unwrap_or(Value::Null);
-        std::fs::write(gate2.join("go"), "").unwrap();
-        let r = runner.join().unwrap();
-        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-        (reached2, row)
-    });
-    assert!(reached2, "pause point claim was never reached");
-    assert_eq!(row["state"], "queued");
-    assert!(
-        row["candidate"].is_null(),
-        "stale candidate remained: {row}"
+    // Advance main externally with an unrelated git commit so `pass` must rebuild
+    // entry #1's candidate on the new main instead of landing the stale candidate.
+    let repo2 = lab2.repo();
+    let tree = lab2.git(&repo2, &["rev-parse", &format!("{old_main}^{{tree}}")]);
+    let ext = lab2.git(
+        &repo2,
+        &["commit-tree", &tree, "-p", &old_main, "-m", "ext"],
     );
-    assert!(row["main_at"].is_null(), "stale main_at remained: {row}");
-    assert_eq!(lab2.entry(id2)["state"], "landed");
+    lab2.git(&repo2, &["update-ref", common::MAIN, &ext, &old_main]);
+    lab2.ok(&repo2, &["queue", "run"]);
+
+    let done = lab2.entry(1);
+    assert_eq!(done["state"], "landed", "{done}");
+    assert_ne!(done["candidate"].as_str(), Some(old_cand.as_str()));
+    assert_eq!(done["main_at"].as_str(), Some(ext.as_str()));
+    assert_eq!(done["attempts"], 2, "{done}");
+    assert_eq!(lab2.main_line("f.txt", 2), "two");
 }
 
-// waiting 条目被新版本原地替换时，清空旧候选相关的 candidate、main_at 与 detail；
-// attempts 不清零（同一个请求，见 kernel_overdue.rs 的 159）。
+// waiting 条目被新版本原地替换时，立刻重做新候选、清掉旧候选的结论与 waiting 说明，
+// attempts 随新候选加一、enqueued 保持不变（见 kernel_overdue.rs 的 159）。
 #[test]
-fn enqueue_in_place_replacement_clears_previous_attempt_fields() {
+fn enqueue_in_place_replacement_clears_previous_verdicts_and_rebuilds_candidate() {
     let lab = Lab::new("h1-enqueue-clear");
     lab.hook(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'; exit 0"#);
     let (w, _change, first) = queued(&lab, "w1", 2, "v1");
@@ -321,7 +264,7 @@ fn enqueue_in_place_replacement_clears_previous_attempt_fields() {
 
     let waiting = lab.entry(id);
     assert_eq!(waiting["state"], "waiting");
-    assert!(waiting["candidate"].is_string());
+    let old_cand = waiting["candidate"].as_str().unwrap().to_string();
     assert!(waiting["main_at"].is_string());
     assert_eq!(waiting["detail"]["message"], "wait");
     assert_eq!(waiting["attempts"], 1);
@@ -333,16 +276,18 @@ fn enqueue_in_place_replacement_clears_previous_attempt_fields() {
     assert_eq!(replaced["entry"], id);
     assert_eq!(replaced["version"], v2);
     assert_eq!(replaced["state"], "queued");
-    assert!(replaced["candidate"].is_null(), "{replaced}");
-    assert!(replaced["main_at"].is_null(), "{replaced}");
+    assert!(replaced["candidate"].is_string(), "{replaced}");
+    assert_ne!(replaced["candidate"].as_str(), Some(old_cand.as_str()));
+    assert!(replaced["main_at"].is_string(), "{replaced}");
     assert!(replaced["detail"].is_null(), "{replaced}");
-    assert_eq!(replaced["attempts"], 1, "{replaced}");
+    assert_eq!(replaced["attempts"], 2, "{replaced}");
 }
 
-// 外部或另一条撤回提交已把某次落地撤出主干时，处于 landing 状态的撤回排队条目也会被标成 landed。
+// 外部撤回提交把某次落地撤出主干时，活跃的同一撤回条目记成 landed；
+// 若是被另一次退回（rollback）先撤回了，独立排着的撤回条目在下一次看一遍时记成 noop。
 #[test]
-fn taken_back_marks_landing_revert_entry_as_landed() {
-    let lab = Lab::new("h1-taken-back-landing");
+fn taken_back_settles_revert_entry_as_landed_and_rollback_settles_separate_revert_as_noop() {
+    let lab = Lab::new("h1-taken-back-revert");
     let repo = lab.repo();
     let before = lab.main();
     let w = lab.connect("w1");
@@ -353,30 +298,13 @@ fn taken_back_marks_landing_revert_entry_as_landed() {
     let landing = lab.main();
     assert_ne!(landing, before);
 
-    let rev = lab.request(serde_json::json!({"op": "revert", "landing": landing}));
+    lab.hook("cat > /dev/null; exit 0");
+    let rev = lab.request(json!({"op": "enqueue", "revert": landing}));
     assert_eq!(rev.code, 0, "{} {}", rev.out, rev.err);
     let rev_id = rev.json["entry"].as_i64().unwrap();
+    assert_eq!(lab.entry(rev_id)["state"], "queued");
 
-    // Crash the revert runner in 'landing' before main moves.
-    let died = lab.run(
-        &repo,
-        &["queue", "run"],
-        &[("AIGIT_FAILPOINT", "before_land")],
-        None,
-    );
-    assert_eq!(died.code, 86);
-    let state_of = |id: i64| {
-        lab.quiet(&repo, &["queue", "ls", "--all"])["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["entry"] == id)
-            .unwrap()["state"]
-            .clone()
-    };
-    assert_eq!(state_of(rev_id), "landing");
-
-    // Another revert commit lands on refs/aigit/main with a different SHA.
+    // Another single-revert commit with a different SHA settles the active revert entry as landed.
     let before_tree = lab.git(&repo, &["rev-parse", &format!("{before}^{{tree}}")]);
     let msg = format!("external revert\n\nAigit-Revert: {landing}\n");
     let ext_revert = lab.git(
@@ -384,21 +312,47 @@ fn taken_back_marks_landing_revert_entry_as_landed() {
         &["commit-tree", &before_tree, "-p", &landing, "-m", &msg],
     );
     lab.git(&repo, &["update-ref", common::MAIN, &ext_revert, &landing]);
-
-    // Reconcile without running the queue: taken_back must mark the 'landing' revert entry landed.
     lab.quiet(&repo, &["ls"]);
-    assert_eq!(
-        state_of(rev_id),
-        "landed",
-        "taken_back must mark landing revert entries as landed"
-    );
+    assert_eq!(lab.entry(rev_id)["state"], "landed");
+
+    // Separate case: a rollback takes back `landing2` while a standalone `revert` entry waits -> noop.
+    let lab2 = Lab::new("h1-rollback-reverts-noop");
+    let start2 = lab2.main();
+    let w2 = lab2.connect("w1");
+    lab2.set_line(&w2, "f.txt", 2, "two");
+    assert_eq!(lab2.ok(&w2, &["land"])["entry"]["state"], "landed");
+    lab2.settle();
+    let landing2 = lab2.main();
+    lab2.hook("cat > /dev/null; exit 0");
+    let rev2 = lab2.request(json!({"op": "enqueue", "revert": landing2}));
+    let rev2_id = rev2.json["entry"].as_i64().unwrap();
+    let rb = lab2.request(json!({
+        "op": "enqueue",
+        "to": start2,
+        "expect": {"main": landing2},
+    }));
+    let rb_id = rb.json["entry"].as_i64().unwrap();
+    let rb_cand = lab2.entry(rb_id)["candidate"].as_str().unwrap().to_string();
+    // Approve the rollback entry first so it lands ahead of rev2.
+    let v = lab2.request(json!({
+        "op": "verdict",
+        "by": "pre-land",
+        "commit": rb_cand,
+        "decision": "pass",
+    }));
+    assert_eq!(v.code, 0, "{}", v.out);
+    assert_eq!(lab2.entry(rb_id)["state"], "landed");
+    let e2 = lab2.entry(rev2_id);
+    assert_eq!(e2["state"], "noop", "{e2}");
+    assert_eq!(e2["reason"], "empty", "{e2}");
 }
 
 // 恢复只走核对主干一条路：主干已经推进、核对却出了错时，处理程序不把这个请求标成
-// 退回，留着“正在落地”给下一次核对；核对得了以后记成已落地，没有 rejected 事件。
+// 退回，留着给下一次核对；核对得了以后记成已落地，没有 rejected 事件。
 #[test]
 fn a_landing_whose_main_cannot_be_read_is_left_for_the_next_check() {
     let lab = Lab::new("landed-unread");
+    lab.hook("cat > /dev/null; exit 0");
     let (_w, change, entry) = queued(&lab, "w1", 2, "two");
     let id = entry["entry"].as_i64().unwrap();
     let gate = lab.root.join("gate-landed");
@@ -432,8 +386,6 @@ fn a_landing_whose_main_cannot_be_read_is_left_for_the_next_check() {
         std::fs::rename(&moved, &loose).unwrap();
         r
     });
-    let now = lab.entry(id);
-    assert_eq!(now["state"], "landing", "{now} {} {}", r.out, r.err);
     assert_ne!(
         r.code, 0,
         "the runner says it could not read main: {}",
@@ -441,6 +393,7 @@ fn a_landing_whose_main_cannot_be_read_is_left_for_the_next_check() {
     );
     assert_eq!(lab.count("rejected", Some(&change)), 0);
 
+    // Once the object is back, reconciling main settles the entry as landed.
     lab.ok(&lab.repo(), &["queue", "run"]);
     assert_eq!(lab.entry(id)["state"], "landed");
     assert_eq!(lab.count("rejected", Some(&change)), 0);
@@ -452,6 +405,7 @@ fn a_landing_whose_main_cannot_be_read_is_left_for_the_next_check() {
 fn queue_run_runs_git_maintenance_auto_once_per_batch() {
     let lab = Lab::new("queue-maintenance-batch");
     let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
     queued(&lab, "w1", 2, "two");
     queued(&lab, "w2", 9, "nine");
 
@@ -494,6 +448,7 @@ fn queue_run_runs_git_maintenance_auto_once_per_batch() {
 fn queue_run_logs_maintenance_race_to_queue_log_without_failing() {
     let lab = Lab::new("queue-maintenance-log");
     let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
     queued(&lab, "w1", 2, "two");
 
     let fakebin = lab.root.join("fakebin");

@@ -17,7 +17,7 @@
 15. 处理一个请求出错，只退回这一个，队列继续，别的改动不受影响。
 16. 并入主干在半路被打断，再运行一次接上，不多出提交。
 17. 目录里 git 自己的操作做到一半时，不记版本，不动 HEAD 和索引。
-18. 落地一旦开始就取消不了；在那之前取消，什么都不落。
+18. 已经落到主干的想落取消不了；在那之前取消（在 `queue.lock` 内互斥），什么都不落。
 19. 冲突重算之前进程死了，下一条命令补上，通知不丢也不重复。
 20. hook 的输出没完没了，到上限就结束它，按不放行，不留文件。
 21. 做不了的情况明确拒绝，不做一半：改了子模块指向的版本、路径里带换行的仓库、写法不对的标签、改到了名字不是 UTF-8 的文件的版本。
@@ -35,7 +35,7 @@
 33. 主干上多了一个把原来的主干放在第二个父提交位置的合并提交：按改写处理，落地记录以第一父提交这条线为准。
 34. 核对主干时一上来就占住库再读，记下的和平时一样。
 35. 仓库里设了 `git replace`：aigit 看到的还是原来的对象。
-36. 候选做好之后、记成“正在问 hook”之前，排着的请求被换成了另一个版本：这个候选不落，落的是新的版本。
+36. 已去掉（排队换做法，2026-12-09）。
 37. `init` 说清主干从哪个分支开始：默认是运行它的目录所在的分支；说不清就明说，不猜，不留下半个中心；已有中心不换起点。
 38. 主干就是叫那个名字的引用：同名的标签不算；放在它位置上的符号引用拒绝，它指着的分支不会被挪动；HEAD 挂在 aigit 自己的引用上的目录拒绝。工作目录名字的第一段不能是 `main`、`v`、`cand`、`abandoned`。
 39. git 不肯移动主干（引用被锁）：请求带着 git 的原话退回，队列不卡住，不留候选。
@@ -64,7 +64,7 @@
 62. `pre-land` hook 里运行等结果的 `aigit land`：直接拒绝，不等到 hook 超时；加 `--no-wait` 的照常排队。
 63. 落地前要问的程序可以有好几个：`hooks/pre-land`，再加配置 `aigit.preLand` 里的每个名字，按顺序问，都放行才落地；同一个名字写两遍只问一次。
 64. 第一个不放行的程序结束这次询问：后面的不问，原因里写明是哪个插件；`hooks/pre-land` 说的原样转达。
-65. 一个程序说“还要等”：请求停在一边，写明是谁；重问时从头把每个程序再问一遍。
+65. 一个程序说“还要等”：请求留着并写明是谁；重问和 `aigit queue retry` 只重问说了 `pending` 的那个程序，别的程序对同一个候选或版本说过的放行还算数、不重问；不重做候选时 `attempts` 不加（2026-12-09 排队换做法改了口径）。
 66. 登记了名字却找不到程序、名字不是一个普通的词：不放行，说明原因，不当成没人要问。
 67. 登记了要告诉事件的程序：从 aigit 第一次看到这个登记起，之后的事件按顺序交给它，之前的不补；没有新事件不叫它。
 68. 程序没接住：位置不动，同一批事件下次再给它；别的程序不受影响，也不重复收到。
@@ -109,7 +109,7 @@
 107. 事件的序号交出去之前已经落盘；从最后一个之后去读，什么也不交，也不等落盘。
 108. 已去掉（请求号，2026-12-09）。
 109. 已去掉（请求号，2026-12-09）。
-110. 处理程序死在 `asking` 或 `landing` 时，下一条 `status` 单独就能让请求落地。空队列、锁被占着或设了 `AIGIT_NO_RUNNER` 时不启动；`queue run` 退出时不拉起自己。
+110. 落地更新引用后未记库就死，或检查未问完就死，下一条命令或 `status` 核对主干并补完。空队列、锁被占着或设了 `AIGIT_NO_RUNNER` 时不启动；`queue run` 退出时不拉起自己。
 111. 主干已经记进库、随后重算冲突报错：命令成功并说明原因，记号留着，下一条命令补算冲突后清掉记号。
 112. 系统相关的代码集中在 `platform.rs`，源码里的 `cfg!` 判断也遵守这条规则。
 113. `branch_apart` 的分支、两边提交和原因与实际情况一致。`main_advanced` 报出新增的非落地提交数，主干被改写时该字段是 `null`。
@@ -156,12 +156,12 @@
 154. 只用 `publish` 和落地请求的目录：落地、目录被带着跟上主干时直接关掉改动（`landed`），后续 `publish` 不记和主干一样的版本；改回去了也关（`empty`）；落地请求还在路上（包括 hook 说还要等）时不关。
 155. `status` 的冲突里对方的名字既叫 `who`，也叫 `with_who`，两个一样；给人看的 `status` 只说现在的冲突，“新消息”里不列冲突出现和消失的事件。
 156. 主干提交上的说明是往后追加的，每段整行以 `来源: ` 开头（正文冒号不算新来源，段内空行后的无前缀续段归前一个来源）：`status` 的 `main_note.latest` 在最近 50 个提交里按来源各取最后一段（带 `source`、`text`、`commit`、`behind`），给人看的只说这些；最新有说明提交的全文仍在 `text`。
-157. hook 答还要等、没人 `retry` 的请求：上次答话过了 `aigit.reaskAfter`（默认 10 分钟）之后，一条命令结束时拉起处理程序，从第一个 hook 重新问；事件 `enqueued` 带 `retry: true`、`reask: true`。没到时长不拉起；设成 0 不重问。
-158. 排上队超过 `aigit.queueAlarm`（默认 30 分钟）还没离开队列的请求：`status` 的文字和 `--json` 的 `queue_alarms` 列出号、改动、排了多久、卡在哪（等哪个插件、它的话）；报的是排久了的那个请求自己，后面的到了时长也各自报。事件 `queue_alarm` 每个请求只记一次；离开队列后不再列出。设成 0 不报。
-159. 请求还排着时同一个改动再请求落地：原位换成新版本，`attempts` 和 `enqueued` 都不变。
-160. `queue cancel` 没取消成（已经被退回、号不存在、已经在落）：退出码非 0，`ok` 为 false，有 `error` 和说清原因的 `message`。`queue retry` 遇到不在等的请求：退出码 0，`retried` 为 false，`message` 说为什么。
-161. 空队列，或者只有没到时长的请求时，命令结束不写库、不拉起处理程序；有请求到了报警时长时写一次，再来的命令不再写。
-162. Lean `QueueV2` 模型生成的对照轨迹（`formal/queue-v2-golden.jsonl`）拿真 `aigit` 程序逐步重放，每步的活动队列、请求状态、`attempts`、报警（`queue_alarm` 事件与 `status` 的 `queue_alarms`）、兜底重问（`reask`）、换版本不清零、主干变动重做与 20 次上限退回都和模型一致。
+157. 检查答还要等（`pending`）、没人 `retry` 的想落：该结论时间过了 `aigit.reaskAfter`（默认 10 分钟）之后，一条命令结束时拉起后台程序，只重问那个 `pending` 的检查（别的检查对同一候选说过的放行还算数，不重做候选时 `attempts` 不加）；没到时长不拉起；设成 0 不重问（2026-12-09 排队换做法改了口径）。
+158. 排上队超过 `aigit.queueAlarm`（默认 30 分钟）还没离开队列的想落：`status` 读的时候现算，文字和 `--json` 的 `queue_alarms` 列出号、改动、排了多久、卡在哪（等哪个插件、它的话）；报的是排久了的那个请求自己，后面的到了时长也各自报；离开队列后不再列出；设成 0 不报（不再写 `queue_alarm` 事件）。
+159. 请求还排着时同一个改动再请求落地：原位换成新版本，`attempts` 和 `enqueued` 都不变，旧候选上的结论清掉。
+160. `queue cancel` 没取消成（已经被退回、号不存在、已经落了）：退出码非 0，`ok` 为 false，有 `error` 和说清原因的 `message`。`queue retry` 遇到不在等的请求：退出码 0，`retried` 为 false，`message` 说为什么。
+161. 空队列（`main.wanted == 0`）命令出口只查一次库；只有没到时长的请求时，命令结束不写库、不拉起后台程序；有请求到了报警时长时只读不写库。
+162. Lean `QueueV3` 模型生成的对照轨迹（`formal/queue-v3-golden.jsonl`，31 条轨迹 / 273 步）拿真 `aigit` 程序逐步重放，每步的活动队列、候选是否重做、各检查结论、`queue` 请求算出的 `state`、结局与原因、死机恢复及最终主干次序都和模型一致。
 163. `changes` 带 `open: true` 或 `all: true` 一次给出开着或全部改动最新的一版；每项另有 `latest_landed`、`first_base`、`opened_seq`、`last_landing` 与三组计数，按 `with`（`versions`/`conflicts`/`landings`/`queue`/`dir`）附明细；顶层 `main` 和 `last_event` 来自同一快照。`ids`、`open`、`all` 只能写一个，都不写报 `usage`。
 164. `events` 带 `kinds` 只给这几种、带 `exclude` 不给这几种，两个能一起写；没有合适的事件时 `next` 也越过看过的。`aigit events` 的 `--kind`、`--exclude` 是同一回事。`main` 的回答带 `last_event`，就是最新事件的序号。
 165. `changes` 的每项和每个冲突（以及命令行 `status`、`show`）都带 `opened_seq`：那个改动 `opened` 事件的序号。
@@ -174,15 +174,21 @@
 172. 被告诉事件、落地前被问、被问情况的程序拿到 `AIGIT_DIR`，拿不到调用者的 `GIT_COMMON_DIR`、`GIT_PREFIX` 等指路的变量；只有被问情况的带 `AIGIT_IN_PLUGIN_STATUS`；`aigit <名字>` 不带 `AIGIT_DIR`。被杀的程序在数据目录 `tmp/` 里留下的临时文件，由下一个拿同一把锁的清掉。
 173. `aigit <名字>` 找不到 `aigit-<名字>`：报 `plugin_not_found`，`data` 里有 `program`。
 174. `pre-land` 的回答带 `paths`：不放行、还要等时记在请求的 `detail.paths` 和 `rejected`、`waiting` 事件里；`paths` 不是文件名列表时按不放行。
-175. 插件答还要等时带 `ask_cancel: true`：取消这个请求之前先问它（`stage: "cancel"`）。它不放行报 `cancel_refused`、它还要等报 `cancel_pending`，请求都照旧等着；放行才取消。没带 `ask_cancel`、插件已从 `aigit.preLand` 撤掉时不问。
-176. 关掉改动取消它排着的请求，走同一条路：先问拿着请求的插件，不放行时不关、改动还开着；关掉的回答等落盘之后才交出去。
+175. 已去掉（排队换做法，2026-12-09）。
+176. 已去掉（排队换做法，2026-12-09）。
 177. `advance` 把主干移到用 git 做的提交：主干是它的第一父提交时直接前进；已经在主干里不动（`advanced: false`）；分开了要 `merge: true` 才做第一父提交是主干的合并提交，不然报 `not_fast_forward`；冲突报 `conflict` 和文件；带落地说明行的报 `landing_outside`。报错时主干都不动。
-178. `advance` 带 `base`：中心的主干已经不在它后面（中间被 git 退回过）报 `rewound`，不动；主干在它后面又走了几步，照常并。
+178. `advance` 带 `expect.main`：中心的主干已经不在它后面（中间被 git 退回过）或提交不存在报 `changed`，不动；主干在它后面又走了几步，照常并。
 179. 主干上带落地说明行的提交，只有说的那一版在中心里时才算落地：手写的算外来提交（`main_advanced.external`），没有 `landed`，排着的请求不动；后来再发那一版也不会追认。
 180. 已去掉（主干只往前加，2026-12-09）。
 181. `aigit hold <k> [--for <秒>]` 占着一个目录：占着时主干的新内容不自动并进来，几个 key 可以同时占、各放各的；`--release <k>` 放开、到时自动放开之后照常并进来。`--list`（或不带参数）只看不占。
-182. 拿着请求的插件存进独立表 `queue_holders`：重问、换版本都不抹掉持有记录，每个插件只改自己那一行，请求终结同事务清除；原位换版本先按 `stage: "cancel"` 问拿着的插件，不放行或还要等报 `held`（`land` 退出码 2）。
-183. `pre-land` 答还要等支持 `auto: true`：`land`/`revert` 退出码 0 并提示会自动收尾，`queue wait` 接着等到终结或超时；不带 `auto` 照旧退出码 2 并提示 `queue retry`；`queue wait` 在 `pre-land` hook 内立即报 `nested`。
-184. 队列事件字段对齐：`waiting`/`canceled`/`queue_alarm` 一律带 `entry` 和 `kind`，`reverted` 带 `entry`，`conflict`/`main_moved`/`missing` 退回带中文 `detail.message`；`pre-land` 环境故障（`detail.infra: true`）进 `overdue::alarms` 与 `aigit status` 中心级警报，同一程序下次正常回答即撤掉。
+182. 已去掉（排队换做法，2026-12-09）。
+183. `pre-land` 答还要等支持 `auto: true`：`land`/`revert` 退出码 0 并提示会自动收尾，`queue wait` 接着等到终结或超时；不带 `auto` 照旧退出码 2 并提示 `queue retry`；`queue wait` 在 `pre-land` hook 内立即报 `nested`（锁名为 `runner.lock`）。
+184. 队列事件字段对齐：`waiting`/`canceled` 一律带 `entry` 和 `kind`，`reverted` 带 `entry`，`conflict`/`missing` 退回带中文 `detail.message`；`pre-land` 环境故障（`detail.infra: true`）进命令行现算的 `aigit status` 中心级警报（`hook_infra`），同一程序下次正常回答即撤掉。
 185. 请求带 `on_disk: true` 时回答里交出的序号（`next`、`last_event`、`opened_seq`）一律截到 `events_durable` 不刷盘；`status` 里的退回只在被退回的版本仍是当前最新版本且未落地、且 `last_entry_state == "rejected"` 时显示，不靠 200 条事件窗口。
 186. `events` 排除 `main_advanced` 的查询走部分索引（同号 `publish` 重放部分已去掉，请求号，2026-12-09）。
+187. 对版本说的放行（`"about":"version"`）在主干前进、候选重做后继续算数，不重问该检查；对版本说的不放行在主干没动、没改口时再次 `enqueue` 返回原退回条目，撤掉后再排新开条目；对候选说的不放行再次 `enqueue` 总是新开条目。
+188. 晚到的旧候选结论和不存在提交的结论不起作用（`used: false`、不落库）；已落地候选上的结论留在库里；主干提交上的结论可记且 `used: false`。
+189. 后排的想落先收齐结论时先于前面的落地，前面的留着并在新主干上重做候选。
+190. 不要检查时，`land`、`revert`、`rollback` 的 `enqueue` 回答里就已经是 `landed`，主干已更新。
+191. `verdict` 带 `decision: null` 撤掉自己说过的话，不影响别的检查的结论，若原为 `pending` 则条目 `state` 回到 `queued`。
+192. `expect` 三处条件写：`enqueue to`（`expect.main` 必填）、`advance`（`expect.main` 祖先检查）、`cancel`（`expect.version`）；写不存在的提交都算对不上报 `changed`，不报 `not_found`。

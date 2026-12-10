@@ -9,12 +9,11 @@
 
 use super::note::{CORE, Note};
 use super::place::Place;
-use super::snapshot::{LandingView, QueueEntry};
+use super::snapshot::{LandingView, QueueAlarm, QueueEntry, Snapshot};
 use super::state::DirState;
 use super::texts;
 use aigit_plugin_kit::git as kit_git;
 use serde_json::Value;
-use std::path::Path;
 
 /// Key prefix for actionable landing failure todos (`land-failed:<entry>`).
 pub const LAND_FAILED_PREFIX: &str = "land-failed:";
@@ -322,6 +321,90 @@ fn withdraw_stale_queue_alarms(state: &mut DirState, active_entry: Option<i64>) 
     });
 }
 
+/// Precompute version files for matching `queue_alarms` outside the directory lock.
+pub fn prefetch_queue_alarm_files(place: &Place, snap: &Snapshot) -> Vec<(i64, Vec<String>)> {
+    if !snap.has_queue_alarms {
+        return Vec::new();
+    }
+    let Some(change) = snap.change.as_deref() else {
+        return Vec::new();
+    };
+    snap.queue_alarms
+        .iter()
+        .filter(|a| a.change.as_deref() == Some(change))
+        .map(|a| (a.entry, version_files_at(place, &a.version)))
+        .collect()
+}
+
+/// Reconcile non-blocking `queue-alarm:<entry>` notes from `aigit status --json`'s
+/// `queue_alarms` on hook refresh. Skips re-putting an entry whose note already
+/// exists so ticking `waited` durations do not spam repeated deliveries.
+pub fn sync_queue_alarms(state: &mut DirState, place: &Place, snap: &Snapshot) {
+    sync_queue_alarms_with(state, snap, |a| version_files_at(place, &a.version));
+}
+
+/// Pure in-memory variant of [`sync_queue_alarms`] using precomputed file lists.
+pub fn sync_queue_alarms_precomputed(
+    state: &mut DirState,
+    snap: &Snapshot,
+    prefetched: &[(i64, Vec<String>)],
+) {
+    sync_queue_alarms_with(state, snap, |a| {
+        prefetched
+            .iter()
+            .find(|(id, _)| *id == a.entry)
+            .map(|(_, files)| files.clone())
+            .unwrap_or_default()
+    });
+}
+
+fn sync_queue_alarms_with(
+    state: &mut DirState,
+    snap: &Snapshot,
+    mut resolve_files: impl FnMut(&QueueAlarm) -> Vec<String>,
+) {
+    if !snap.has_queue_alarms {
+        return;
+    }
+    let Some(change) = snap.change.as_deref() else {
+        withdraw_queue_alarms(state);
+        return;
+    };
+    let matching: Vec<&QueueAlarm> = snap
+        .queue_alarms
+        .iter()
+        .filter(|a| a.change.as_deref() == Some(change))
+        .collect();
+    let keep_keys: Vec<String> = matching.iter().map(|a| queue_alarm_key(a.entry)).collect();
+    state.inbox.notes.retain(|w| {
+        !(w.from == CORE
+            && w.key.starts_with(QUEUE_ALARM_PREFIX)
+            && !keep_keys.iter().any(|k| k == &w.key))
+    });
+    for alarm in matching {
+        let key = queue_alarm_key(alarm.entry);
+        // Do not overwrite an existing (delivered or pending) note when `waited` ticks.
+        if state.find(CORE, &key).is_some() {
+            continue;
+        }
+        let paths = resolve_files(alarm);
+        if paths.is_empty() {
+            continue;
+        }
+        let text = texts::queue_alarm(
+            alarm.entry,
+            alarm.waited,
+            &alarm.state,
+            alarm.ahead,
+            alarm.by.as_deref(),
+            alarm.message.as_deref(),
+        );
+        let mut note = Note::new(CORE, &key, false, paths, text);
+        note.keep = true;
+        state.put(note, false);
+    }
+}
+
 fn failure_files(place: &Place, entry: &QueueEntry) -> Vec<String> {
     let paths = entry.detail_paths();
     if !paths.is_empty() {
@@ -338,18 +421,6 @@ pub fn version_files_at(place: &Place, version: &str) -> Vec<String> {
     let parent = format!("{version}^");
     let mut files =
         kit_git::diff_names_at(&place.repo_dirs(), &parent, version).unwrap_or_default();
-    files.sort();
-    files.dedup();
-    files
-}
-
-/// Files changed by a version commit (relative to its sole parent, its base).
-pub fn version_files(dir: &Path, version: &str) -> Vec<String> {
-    if version.is_empty() {
-        return Vec::new();
-    }
-    let parent = format!("{version}^");
-    let mut files = kit_git::diff_names(dir, &parent, version).unwrap_or_default();
     files.sort();
     files.dedup();
     files

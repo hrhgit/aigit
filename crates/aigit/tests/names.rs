@@ -535,11 +535,11 @@ fn revert_and_rollback_requests_honor_optional_who() {
     });
 
     // Invalid who is rejected cleanly.
-    let bad_type = lab.request(json!({"op": "revert", "landing": landing1, "who": "nope"}));
+    let bad_type = lab.request(json!({"op": "enqueue", "revert": landing1, "who": "nope"}));
     assert_eq!(bad_type.code, 1);
     assert_eq!(bad_type.json["error"], "usage", "{}", bad_type.out);
     let bad_agent = lab.request(json!({
-        "op": "revert", "landing": landing1,
+        "op": "enqueue", "revert": landing1,
         "who": {"name": "a", "agent": "missing-slash"}
     }));
     assert_eq!(bad_agent.code, 1);
@@ -548,14 +548,14 @@ fn revert_and_rollback_requests_honor_optional_who() {
         json!({"name": "a", "email": "a@b", "machine": "laptop"}),
         json!({"name": "a", "email": "a@b", "machine_id": "1111222233334444"}),
     ] {
-        let bad = lab.request(json!({"op": "revert", "landing": landing1, "who": half}));
+        let bad = lab.request(json!({"op": "enqueue", "revert": landing1, "who": half}));
         assert_eq!(bad.code, 1, "{}", bad.out);
         assert_eq!(bad.json["error"], "bad_name", "{}", bad.out);
     }
 
     // Single revert with remote `who`.
     let r1 = lab.request(json!({
-        "op": "revert", "landing": landing1, "who": remote_who
+        "op": "enqueue", "revert": landing1, "who": remote_who
     }));
     assert_eq!(r1.code, 0, "{}", r1.out);
     assert_eq!(lab.ok(&repo, &["queue", "run"])["running"], false);
@@ -578,7 +578,7 @@ fn revert_and_rollback_requests_honor_optional_who() {
 
     // Rollback (`--to`) with remote `who`.
     let r2 = lab.request(json!({
-        "op": "revert", "to": start, "who": remote_who
+        "op": "enqueue", "to": start, "expect": {"main": rev1}, "who": remote_who
     }));
     assert_eq!(r2.code, 0, "{}", r2.out);
     assert_eq!(lab.ok(&repo, &["queue", "run"])["running"], false);

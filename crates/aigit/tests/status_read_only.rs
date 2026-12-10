@@ -310,6 +310,7 @@ fn sync_and_publish_do_not_reuse_stale_status_on_concurrent_close_or_enqueue() {
         r = lab2.repo().display(),
     );
     let (w1b, w2b) = setup_driver_repo(&lab2, &script2);
+    lab2.hook("cat > /dev/null; exit 0");
     lab2.set_line(&w2b, "f.txt", 2, "w2-two");
     lab2.quiet(&w2b, &["publish"]);
     lab2.set_line(&w1b, "f.txt", 2, "w1-two-v1");

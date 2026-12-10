@@ -16,8 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 const VALID_CATEGORIES: &[&str] = &["记号", "读", "步骤", "借"];
-const KNOWN_STORE_BINDING_EXCEPTIONS: &[(&str, &str)] =
-    &[("crates/aigit/src/workdir/runner.rs", "s")];
+const KNOWN_STORE_BINDING_EXCEPTIONS: &[(&str, &str)] = &[];
 
 fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String)> {
     let mut rows = BTreeMap::new();

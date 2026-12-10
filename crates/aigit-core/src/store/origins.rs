@@ -9,7 +9,6 @@
 use super::Store;
 use super::db::{column, one, rows};
 use crate::error::Result;
-use crate::queue;
 use serde_json::{Map, Value};
 
 /// A change a work directory on this machine is at work on.
@@ -50,17 +49,14 @@ impl Store {
     /// The changes the work directories on `machine` are at work on, but for
     /// those with a landing on its way (that landing says how they end).
     pub fn attached_on(&self, machine: &str) -> Result<Vec<LocalOrigin>> {
-        let sql = format!(
-            "SELECT o.change_id, o.git_dir, o.dir_id FROM origins o
+        let sql = "SELECT o.change_id, o.git_dir, o.dir_id FROM origins o
              JOIN changes c ON c.id=o.change_id AND c.state='open'
              WHERE o.attached=1 AND o.machine=?1 AND o.git_dir IS NOT NULL
                AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.change_id=o.change_id
-                               AND q.kind='land' AND q.state IN {})
-             ORDER BY o.change_id",
-            queue::listed(queue::IN_LINE)
-        );
+                               AND q.kind='land' AND q.outcome IS NULL)
+             ORDER BY o.change_id";
         Ok(
-            rows::<(String, String, Option<String>)>(&self.db, &sql, [machine])?
+            rows::<(String, String, Option<String>)>(&self.db, sql, [machine])?
                 .into_iter()
                 .map(|(change, git_dir, id)| LocalOrigin {
                     change,

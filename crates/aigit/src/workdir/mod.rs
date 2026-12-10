@@ -36,10 +36,12 @@ pub use origin::tell_gone;
 pub use publish::publish_only;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
-pub use runner::{kick_runner, run_queue, runner_lives};
+pub use runner::{
+    RUNNER_LOCK, has_queue_work, kick_runner, retry_entry, run_queue, try_runner_lock,
+};
 pub use state::State;
 pub use sync::{abandon, close, new_change, sync};
-pub use view::{cli_ls, cli_show};
+pub use view::{cli_entry, cli_ls, cli_queue, cli_show};
 pub(crate) use worktree::git_busy;
 
 use aigit_core::error::{Error, Result, err};

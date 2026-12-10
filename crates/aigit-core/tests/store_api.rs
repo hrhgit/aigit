@@ -93,20 +93,31 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
     )
     .unwrap();
     let entry_id = enq["entry"].as_i64().unwrap();
+    let cand = enq["candidate"]
+        .as_str()
+        .expect("enqueue with required check should build candidate")
+        .to_string();
 
-    // A pending `pre-land` hook builds `candidate`, records it on the queue row,
-    // and leaves the entry in `waiting` without advancing `refs/aigit/main`.
-    aigit_core::queue::run(&store, &|_| {}).unwrap();
-    let waiting = request::handle(
+    // A pending verdict leaves the entry in `waiting` without advancing `refs/aigit/main`.
+    request::handle(
         &store,
-        &json!({"protocol": 2, "op": "entry", "entry": entry_id}),
+        &json!({
+            "protocol": 2,
+            "op": "verdict",
+            "by": "pre-land",
+            "commit": cand,
+            "decision": "pending",
+            "message": "hold",
+        }),
     )
     .unwrap();
+    let waiting = request::handle(
+        &store,
+        &json!({"protocol": 2, "op": "queue", "entry": entry_id}),
+    )
+    .unwrap()["entries"][0]
+        .clone();
     assert_eq!(waiting["state"], "waiting", "{waiting}");
-    let cand = waiting["candidate"]
-        .as_str()
-        .expect("waiting entry should record candidate")
-        .to_string();
     assert_eq!(
         store.git.ref_commit(MAIN).unwrap().as_deref(),
         Some(base.as_str())
@@ -135,13 +146,16 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
 
     let after = request::handle(
         &store,
-        &json!({"protocol": 2, "op": "entry", "entry": entry_id}),
+        &json!({"protocol": 2, "op": "queue", "entry": entry_id}),
     )
-    .unwrap();
+    .unwrap()["entries"][0]
+        .clone();
     assert_eq!(
-        after["state"], "waiting",
-        "same-batch reverted landing must not mark its candidate entry landed: {after}"
+        after["state"], "queued",
+        "same-batch reverted landing must not mark its candidate entry landed (rebuilt on r1): {after}"
     );
+    assert_eq!(after["main"], r1.as_str(), "{after}");
+    assert_ne!(after["candidate"], cand.as_str(), "{after}");
     let shown = request::handle(
         &store,
         &json!({"protocol": 2, "op": "changes", "ids": [change], "with": ["landings"]}),

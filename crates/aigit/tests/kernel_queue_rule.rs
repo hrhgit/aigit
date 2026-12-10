@@ -10,7 +10,8 @@ use std::path::Path;
 
 /// Entry `id`, read without starting a runner.
 fn entry(lab: &Lab, id: i64) -> Value {
-    lab.request(json!({"op": "entry", "entry": id})).json
+    let r = lab.request(json!({"op": "queue", "entry": id})).json;
+    r["entries"][0].clone()
 }
 
 /// The version `dir` has now, published without asking to land it.
@@ -37,39 +38,32 @@ fn in_line(lab: &Lab, change: &str) -> Vec<Value> {
     all.into_iter().filter(|e| e["change"] == change).collect()
 }
 
-// 一个改动最多一条还没开始落地的请求。第 1 号在问 hook 时又请求落第二版：排成第 2 号；
-// 第 1 号被答还要等时，后面已经有新的一版在排，它不再回到队列里，记成被第 2 号顶替。
-// 再请求第三版时原位换进第 2 号。之后取消第 2 号，什么也不落：旧的第二版不会冒出来。
+// 一个改动最多一条没结束的想落。第 1 版正在被 hook 问时又请求落第 2 版：原位换进同一号，
+// 旧候选作废，正在问第 1 版的 hook 停掉或回答不起作用；再请求第 3 版仍原位换进同一号。
+// 之后取消这条想落，什么也不落：旧版本不会冒出来。
 #[test]
 fn a_change_has_one_request_in_line() {
     let lab = Lab::new("one-in-line");
     let repo = lab.repo();
-    let (w, change, first) = queued(&lab, "w1", 2, "one");
-    let v1 = first["version"].as_str().unwrap().to_string();
-    let id = first["entry"].as_i64().unwrap();
     let gate = lab.root.join("gate-v1");
     std::fs::create_dir_all(&gate).unwrap();
     lab.hook(&format!(
         r#"input=$(cat)
-case "$input" in
-  *{v1}*) while [ ! -f "{gate}/go" ]; do sleep 0.05; done
-          echo '{{"decision":"pending","reason":"等"}}'; exit 0 ;;
-esac
+: > "{gate}/started"
+while [ ! -f "{gate}/go" ]; do sleep 0.02; done
+echo '{{"decision":"pending","reason":"等"}}'
 exit 0"#,
         gate = gate.display()
     ));
+    let (w, change, first) = queued(&lab, "w1", 2, "one");
+    let v1 = first["version"].as_str().unwrap().to_string();
+    let id = first["entry"].as_i64().unwrap();
     let main_before = lab.main();
     let second = std::thread::scope(|s| {
-        let running = s.spawn(|| {
-            lab.run(
-                &repo,
-                &["queue", "run"],
-                &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_TEST_ONE_STEP", "1")],
-                None,
-            )
-        });
+        let running =
+            s.spawn(|| lab.run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None));
         lab.wait_until("the first version to be asked about", || {
-            entry(&lab, id)["state"] == "asking" || running.is_finished()
+            gate.join("started").exists() || running.is_finished()
         });
         lab.set_line(&w, "f.txt", 2, "two");
         let second = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
@@ -78,28 +72,24 @@ exit 0"#,
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
         second
     });
-    let second_id = second["entry"].as_i64().unwrap();
-    assert_ne!(second_id, id, "behind the one being asked");
-    let older = entry(&lab, id);
-    assert_eq!(older["state"], "canceled", "{older}");
-    assert_eq!(older["reason"], "replaced", "{older}");
-    assert_eq!(older["detail"]["by"], second_id, "{older}");
+    assert_eq!(second["entry"].as_i64(), Some(id), "replaced in place");
+    assert_ne!(second["version"].as_str(), Some(v1.as_str()));
     assert_eq!(in_line(&lab, &change).len(), 1);
-    assert_eq!(count(&lab, "waiting", &change), 0, "no wait said");
 
     lab.set_line(&w, "f.txt", 2, "three");
     let third = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
-    assert_eq!(third["entry"], second_id, "put in place of the queued one");
+    assert_eq!(third["entry"], id, "put in place of the active one");
     assert_eq!(in_line(&lab, &change).len(), 1);
     let shown = lab
         .request(json!({"op": "changes", "ids": [change], "with": ["queue"]}))
         .json;
-    assert_eq!(shown["changes"][0]["queue"]["entry"], second_id, "{shown}");
+    assert_eq!(shown["changes"][0]["queue"]["entry"], id, "{shown}");
+    assert_eq!(shown["changes"][0]["queue"]["version"], third["version"]);
 
-    lab.quiet(&repo, &["queue", "cancel", &second_id.to_string()]);
+    lab.quiet(&repo, &["queue", "cancel", &id.to_string()]);
     lab.ok(&repo, &["queue", "run"]);
     assert_eq!(lab.main(), main_before, "nothing older came up to land");
-    assert_eq!(lab.count("landed", Some(&change)), 0);
+    assert_eq!(count(&lab, "landed", &change), 0);
 }
 
 // 旧版本不顶替在排的新版本，也不在新版本落了之后再排：回答 replaced，说清是哪条更新的。
@@ -107,6 +97,7 @@ exit 0"#,
 fn an_older_version_does_not_take_the_place_of_a_newer_one() {
     let lab = Lab::new("older-refused");
     lab.no_follow();
+    lab.hook("cat > /dev/null; exit 0");
     let (w, change, _) = queued(&lab, "w1", 2, "zero");
     let v1 = publish(&lab, &w, 2, "one");
     lab.set_line(&w, "f.txt", 2, "two");
@@ -132,8 +123,8 @@ fn an_older_version_does_not_take_the_place_of_a_newer_one() {
 fn show_gives_the_landing_request_not_a_revert() {
     let lab = Lab::new("show-queue");
     let (_w, change, first) = queued(&lab, "w1", 2, "one");
-    lab.ok(&lab.repo(), &["queue", "run"]);
-    let r = lab.request(json!({"op": "revert", "change": change}));
+    let landing = lab.main();
+    let r = lab.request(json!({"op": "enqueue", "revert": landing}));
     assert_eq!(r.code, 0, "{}", r.out);
     assert_ne!(r.json["entry"], first["entry"]);
     let shown = lab
@@ -146,39 +137,35 @@ fn show_gives_the_landing_request_not_a_revert() {
     assert_eq!(shown["changes"][0]["queue"]["state"], "landed", "{shown}");
 }
 
-// revert --to 可以带上请求的人看到的主干（upto）：主干已经不是它，就拒绝，
-// 不退掉请求的人没看过的落地。
+// 退回主干必须带 expect.main（请求的人看到的主干）：主干已经不是它就报 changed，
+// 不退掉请求的人没看过的落地；旧的 upto 参数和缺 expect.main 报 usage。
 #[test]
 fn putting_main_back_refuses_when_main_is_not_what_was_seen() {
     let lab = Lab::new("upto");
     let start = lab.main();
     let (_w, _change, _) = queued(&lab, "w1", 2, "one");
-    lab.ok(&lab.repo(), &["queue", "run"]);
     let seen = lab.main();
     let (_w2, _c2, _) = queued(&lab, "w2", 8, "eight");
-    lab.ok(&lab.repo(), &["queue", "run"]);
     let now = lab.main();
     assert_ne!(seen, now);
 
-    let r = lab.request(json!({"op": "revert", "to": start, "upto": seen}));
+    // Missing expect.main or old `upto` parameter -> usage.
+    let no_exp = lab.request(json!({"op": "enqueue", "to": start}));
+    assert_eq!(no_exp.json["error"], "usage", "{}", no_exp.out);
+    let old_param = lab.request(json!({"op": "enqueue", "to": start, "upto": seen}));
+    assert_eq!(old_param.json["error"], "usage", "{}", old_param.out);
+
+    let r = lab.request(json!({"op": "enqueue", "to": start, "expect": {"main": seen}}));
     assert_ne!(r.code, 0, "{}", r.out);
-    assert_eq!(r.json["error"], "upto_stale", "{}", r.out);
-    assert_eq!(r.json["data"]["upto"], seen, "{}", r.out);
+    assert_eq!(r.json["error"], "changed", "{}", r.out);
     assert_eq!(r.json["data"]["main"], now, "{}", r.out);
-    assert!(
-        r.json["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("退回会把请求时没看到的落地也退掉"),
-        "{}",
-        r.out
-    );
     assert!(
         lab.entries().iter().all(|e| e["to"].is_null()),
         "nothing queued"
     );
 
-    let r = lab.request(json!({"op": "revert", "to": start, "upto": now}));
+    let r = lab.request(json!({"op": "enqueue", "to": start, "expect": {"main": now}}));
     assert_eq!(r.code, 0, "{}", r.out);
     assert_eq!(r.json["upto"], now, "{}", r.out);
+    assert_eq!(r.json["state"], "landed", "{}", r.out);
 }

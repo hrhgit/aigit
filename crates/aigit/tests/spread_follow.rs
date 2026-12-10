@@ -62,6 +62,7 @@ fn a_landing_reaches_the_work_directories_nobody_is_at_work_in() {
 #[test]
 fn a_directory_that_landed_without_waiting_follows_too() {
     let lab = Lab::new("s-nowait");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "two");
@@ -159,7 +160,7 @@ fn a_directory_whose_landing_was_put_aside_is_brought_along() {
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let asked = lab.root.join("asked");
     lab.hook(&format!(
-        "cat > /dev/null\nif [ ! -e '{0}' ]; then : > '{0}'; echo '{{\"decision\":\"pending\",\"reason\":\"later\"}}'; fi",
+        "cat > /dev/null\nif [ ! -e '{0}' ]; then : > '{0}'; echo '{{\"decision\":\"pending\",\"about\":\"version\",\"reason\":\"later\"}}'; fi",
         asked.display()
     ));
     lab.write(&w2, "g.txt", "aside\n");
@@ -228,6 +229,7 @@ fn a_directory_with_commits_of_its_own_gets_a_merge_commit() {
 #[test]
 fn a_landing_whose_runner_died_still_reaches_the_directories() {
     let lab = Lab::new("s-died");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.quiet(&w2, &["sync"]);

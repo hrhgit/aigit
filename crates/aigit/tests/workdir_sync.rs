@@ -50,6 +50,7 @@ fn an_interrupted_merge_is_finished_by_the_next_run() {
 #[test]
 fn a_landing_is_reported_even_if_the_directory_cannot_catch_up() {
     let lab = Lab::new("catchup");
+    lab.hook("cat > /dev/null; exit 0");
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w2, "f.txt", 9, "theirs");
     lab.quiet(&w2, &["land", "--no-wait"]);

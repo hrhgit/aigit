@@ -15,7 +15,7 @@ use super::{LOCK, WorkDir};
 use aigit_core::error::{Result, err};
 use aigit_core::locks::LockGuard;
 use aigit_core::store::now;
-use aigit_core::{Git, hook, platform};
+use aigit_core::{Git, names, platform};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -83,7 +83,7 @@ pub(crate) fn acquire_pid_hold(gitdir: &Path, prefix: &str) -> Result<PidHoldGua
 /// Remove hold `key` when the caller already holds `aigit-work.lock`
 /// (used by `aigit publish --release-hold <key>`).
 pub(crate) fn release_locked(gitdir: &Path, key: &str) -> Result<()> {
-    hook::check_plain("占位键", key)?;
+    names::check_plain("占位键", key)?;
     let file = gitdir.join(DIR).join(key);
     match fs::remove_file(&file) {
         Ok(()) => Ok(()),
@@ -166,7 +166,7 @@ pub fn hold(start: &Path, ask: &Ask) -> Result<Value> {
             };
             return err("usage", msg);
         };
-        hook::check_plain("占位键", k)?;
+        names::check_plain("占位键", k)?;
         Some(k)
     };
 

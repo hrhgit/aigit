@@ -11,6 +11,9 @@ use std::time::Instant;
 /// asked to land, each in a file of its own. Returns the queued changes.
 fn changes(lab: &Lab, open: usize, queued: usize) -> Vec<String> {
     let main = lab.main();
+    // Hold entries in line with a named check during setup so all K land
+    // together in one `pass` batch once the check is removed.
+    lab.git(&lab.repo(), &["config", "aigit.preLand", "hold"]);
     let mut asked = vec![];
     for i in 0..open + queued {
         let change = format!("{:032x}", i + 1);
@@ -29,6 +32,7 @@ fn changes(lab: &Lab, open: usize, queued: usize) -> Vec<String> {
 
 /// How long one `queue run` takes for the batch, in milliseconds.
 fn run_ms(lab: &Lab) -> u128 {
+    lab.git(&lab.repo(), &["config", "--unset-all", "aigit.preLand"]);
     let began = Instant::now();
     let r = lab.run(
         &lab.repo(),

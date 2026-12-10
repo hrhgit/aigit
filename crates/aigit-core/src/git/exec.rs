@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 /// Environment variables that redirect git to another repository or object store.
 /// Canonical list is documented in `docs/plugins/environment.md` (shared with `aigit-plugin-kit`).
-pub(crate) const LOCATION_VARS: [&str; 7] = [
+pub const LOCATION_VARS: [&str; 7] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",

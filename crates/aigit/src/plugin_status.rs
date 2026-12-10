@@ -6,8 +6,9 @@
 //! --json`, at most `aigit.pluginStatusTimeout` each (default 2s). A
 //! program not found, that cannot start, runs too long, fails, or says no
 //! JSON object, is said with `ok: false` and why, never skipped.
+use crate::plugin::exec;
+use aigit_core::Store;
 use aigit_core::error::Result;
-use aigit_core::{Store, hook};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -18,7 +19,7 @@ pub const POINT: &str = "status";
 pub const KEY: &str = "aigit.status";
 /// Set in child plugin environments so a plugin calling `aigit status` from
 /// inside its own `status --json` never recurses.
-pub use hook::IN_PLUGIN_STATUS;
+pub use exec::IN_PLUGIN_STATUS;
 pub const TIMEOUT_KEY: &str = "aigit.pluginStatusTimeout";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 2;
 
@@ -37,7 +38,7 @@ pub fn in_plugin_status() -> bool {
 /// Ignored entries in `aigit.pluginPath` (relative paths or missing directories),
 /// reported once by `aigit status` without failing the command.
 pub fn path_warnings(store: &Store) -> Value {
-    let warnings: Vec<Value> = hook::plugin_paths(&store.git)
+    let warnings: Vec<Value> = exec::plugin_paths(&store.git)
         .warnings
         .into_iter()
         .map(|w| {
@@ -52,13 +53,13 @@ pub fn path_warnings(store: &Store) -> Value {
 }
 
 /// The programs to ask: those at the point `status`.
-fn programs(store: &Store) -> Result<Vec<hook::Program>> {
-    hook::programs(store, POINT, KEY)
+fn programs(store: &Store) -> Result<Vec<exec::Program>> {
+    exec::programs(store, POINT, KEY)
 }
 
-fn has_status_file(data_dir: &Path, program: &hook::Program) -> bool {
+fn has_status_file(data_dir: &Path, program: &exec::Program) -> bool {
     !program.name.is_empty()
-        && hook::plain(&program.name)
+        && exec::plain(&program.name)
         && status_file(data_dir, &program.name).exists()
 }
 
@@ -75,14 +76,14 @@ pub fn collect(store: &Store, cwd: &Path) -> Result<Value> {
         store.git.rest();
         // What an `aigit status` killed while it asked left behind: none runs
         // anywhere near this long.
-        hook::sweep(
+        exec::sweep(
             &store.dir,
             "status-",
             Duration::from_secs(3600).max(limit * 2),
         );
     }
 
-    let at = &hook::Places::of(store);
+    let at = &exec::Places::of(store);
     if programs.len() == 1 {
         let one = query_one(&programs[0], 0, cwd, at, limit, pid);
         return Ok(Value::Array(vec![one]));
@@ -108,15 +109,15 @@ pub fn collect(store: &Store, cwd: &Path) -> Result<Value> {
 }
 
 fn query_one(
-    program: &hook::Program,
+    program: &exec::Program,
     idx: usize,
     cwd: &Path,
-    at: &hook::Places,
+    at: &exec::Places,
     limit: Duration,
     pid: u32,
 ) -> Value {
     let name = program.name.as_str();
-    if !name.is_empty() && hook::plain(name) {
+    if !name.is_empty() && exec::plain(name) {
         let path = status_file(&at.data_dir, name);
         match fs::read_to_string(&path) {
             Ok(text) => return parse_json(name, &text),
@@ -124,7 +125,7 @@ fn query_one(
             Err(e) => return fail_entry(name, format!("读不出 {}：{e}", path.display())),
         }
     }
-    let mut cmd = match program.command(POINT, hook::Called::Status, at) {
+    let mut cmd = match program.command(POINT, exec::Called::Status, at) {
         Ok(cmd) => cmd,
         Err(why) => return fail_entry(name, why.message),
     };
@@ -133,13 +134,13 @@ fn query_one(
     }
     cmd.current_dir(cwd);
     let part = if name.is_empty() { "hook" } else { name };
-    let scratch = match hook::scratch(&at.data_dir, &format!("status-{pid}-{idx}-{part}")) {
+    let scratch = match exec::scratch(&at.data_dir, &format!("status-{pid}-{idx}-{part}")) {
         Ok(scratch) => scratch,
         Err(e) => return fail_entry(name, e.message),
     };
-    match hook::run(cmd, &scratch, "", limit, &|| Ok(false)) {
+    match exec::run(cmd, &scratch, "", limit, &|| Ok(false)) {
         Err(e) => fail_entry(name, e.message),
-        Ok(hook::Ran::Exited {
+        Ok(exec::Ran::Exited {
             status,
             stdout,
             stderr,
@@ -161,7 +162,7 @@ fn parse_output(name: &str, status: std::process::ExitStatus, stdout: &str, stde
             })
             .unwrap_or_else(|| {
                 let said = format!("{}\n{}", stderr.trim(), trimmed);
-                let said = hook::tail(said.trim(), 200);
+                let said = exec::tail(said.trim(), 200);
                 if said.is_empty() {
                     format!("没有成功（{status}）")
                 } else {

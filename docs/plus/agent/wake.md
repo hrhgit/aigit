@@ -70,6 +70,7 @@ ANTIGRAVITY_SERVER_CSRF_TOKEN=$(aigit agent wake-token) agy
 ## 局限
 
 - **无常驻程序**：前提等待到期后若无新 `tell` 或事件，不定时叫醒，话留到下次触发。
+- **排队超时不叫醒闲着会话**：`queue_alarms` 改为在读时现算（无 `queue_alarm` 事件），`aigit-agent` 在 hook 刷新时读 `aigit status --json` 挂附注，不再单独叫醒空闲会话（会话下次动时看到，`aigit status` 与网页照常显示）。
 - **普通 `BeforeTool` 热路径短路**：为保 1–2 ms 零锁开销，普通非占位 `BeforeTool`
   （及 `foregroundHold = 0`）不进 `seen()`、不翻 `Busy`，直到 `AfterTool` 才翻回；
   `claude`/`dsh` 借 `wake_checks_idle` 核对空闲，`agy` 借 `PreInvocation` 先翻 `Busy`。

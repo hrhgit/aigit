@@ -1,38 +1,51 @@
-//! Starting and tracking the queue runner (`runner.lock`, `spawn_runner`, `kick_runner`).
+//! CLI-side queue runner (`aigit queue run`), `aigit queue retry`, on-read
+//! queue alarms (`aigit status`), and background runner kickoff (`kick_runner`).
+//!
+//! Only one runner runs at a time, serialized by an exclusive lock on
+//! `runner.lock`. During the `pre-land` check-asking loop, `runner.lock` is
+//! exported in `AIGIT_LOCKS` so nested `land`/`revert`/`queue wait` fail fast
+//! with `nested`. Before `after_batch` / `spread`, `runner.lock` is unexported
+//! from `AIGIT_LOCKS` while staying OS-locked so `followCommand` can still run
+//! `queue wait` and `runner_alive` remains true for the runner's full lifetime.
 use super::spread::{needs_spread, spread};
-use super::{lock_at, try_take};
+use super::{ask, lock_at, try_take, view};
 use crate::mirror::AlignResult;
+use crate::plugin::{exec, pre_land};
 use aigit_core::error::Result;
+use aigit_core::locks::LockGuard;
+use aigit_core::platform;
+use aigit_core::queue::PRE_LAND_HOOK;
 use aigit_core::store::{MAIN, Store, now};
-use aigit_core::{overdue, platform, queue};
 use serde_json::{Value, json};
-use std::cell::RefCell;
-use std::fs::File;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-/// Held, shared, by every runner while it lives: one that dies lets go of
-/// it with everything else it held.
-const RUNNER_LOCK: &str = "runner.lock";
+/// Exclusive runner lock file inside `<data-dir>`.
+pub const RUNNER_LOCK: &str = "runner.lock";
 
-/// Said by a runner when it starts, for as long as it keeps the file.
-pub fn runner_lives(data_dir: &Path) -> Result<File> {
-    let lock = lock_at(&data_dir.join(RUNNER_LOCK))?;
-    lock.lock_shared()?;
-    Ok(lock)
+/// Default `aigit.reaskAfter` seconds (10 minutes; 0 disables re-asking).
+const DEFAULT_REASK_SECS: u64 = 600;
+/// Default `aigit.queueAlarm` seconds (30 minutes; 0 disables alarms).
+const DEFAULT_ALARM_SECS: u64 = 1800;
+
+/// Try to take the exclusive runner lock (`runner.lock`) without blocking.
+pub fn try_runner_lock(data_dir: &Path) -> Result<Option<LockGuard>> {
+    LockGuard::try_take(&data_dir.join(RUNNER_LOCK))
 }
 
-/// Whether some runner lives. Cannot tell: taken for yes, and nothing is
-/// started on that account.
+/// Whether some runner lives (holds `runner.lock`).
 fn runner_alive(data_dir: &Path) -> bool {
     lock_at(&data_dir.join(RUNNER_LOCK)).map_or(true, |lock| lock.try_lock().is_err())
 }
 
-/// Start the program that works through the queue, unless one is running.
+/// Start `aigit queue run` in the background unless `AIGIT_NO_RUNNER` is set or
+/// a runner already holds `runner.lock`.
 fn spawn_runner(common: &Path, data_dir: &Path) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
-        return; // tests drive the queue themselves
+        return;
     }
-    let ready = || try_take(&lock_at(&data_dir.join("queue.lock"))?);
+    let ready = || try_take(&lock_at(&data_dir.join(RUNNER_LOCK))?);
     match ready() {
         Ok(true) => {}
         Ok(false) => return,
@@ -53,119 +66,372 @@ fn spawn_runner(common: &Path, data_dir: &Path) {
     }
 }
 
-/// At command exit, resume work left queued or interrupted by a dead runner,
-/// or main not yet taken to the work directories; ask again the requests
-/// told to wait that nobody came back for, and say those in line too long
-/// (`overdue.rs`). Reuses the command's open center connection.
-///
-/// An empty queue costs one query and nothing else: the configuration is
-/// read only when something waits or is in line, the database written only
-/// when an alarm is due.
+/// Next action needed for active queue entries:
+/// - `Ask(entry, by, is_reask)`: invoke `pre-land` check `by` for `entry`;
+/// - `Nudge`: at least one active entry has no candidate or already has all
+///   required checks passed (e.g. after config change or crash) and needs `pass`.
+enum QueueWork {
+    Ask {
+        entry: Value,
+        by: String,
+        is_reask: bool,
+    },
+    Nudge,
+}
+
+fn find_next_work(
+    entries: &[Value],
+    reask_after: i64,
+    ts: i64,
+    reasked: &HashSet<(i64, String, String)>,
+) -> Option<QueueWork> {
+    let mut needs_nudge = false;
+    for entry in entries {
+        let Some(cand) = entry["candidate"].as_str().filter(|c| !c.is_empty()) else {
+            needs_nudge = true;
+            continue;
+        };
+        let entry_id = entry["entry"].as_i64().unwrap_or(0);
+        let checks = entry["checks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let mut all_pass = true;
+        for c in checks {
+            let Some(by) = c["by"].as_str() else {
+                continue;
+            };
+            match c["decision"].as_str() {
+                Some("pass") => continue,
+                None => {
+                    return Some(QueueWork::Ask {
+                        entry: entry.clone(),
+                        by: by.to_string(),
+                        is_reask: false,
+                    });
+                }
+                Some("pending") => {
+                    all_pass = false;
+                    let key = (entry_id, cand.to_string(), by.to_string());
+                    let due = reask_after > 0
+                        && !reasked.contains(&key)
+                        && c["time"].as_i64().is_some_and(|t| ts - t >= reask_after);
+                    if due {
+                        return Some(QueueWork::Ask {
+                            entry: entry.clone(),
+                            by: by.to_string(),
+                            is_reask: true,
+                        });
+                    }
+                    // Stop asking later checks on this entry while this one is pending.
+                    break;
+                }
+                Some("fail") => {
+                    all_pass = false;
+                    needs_nudge = true;
+                    break;
+                }
+                _ => {
+                    all_pass = false;
+                    break;
+                }
+            }
+        }
+        if all_pass {
+            needs_nudge = true;
+        }
+    }
+    needs_nudge.then_some(QueueWork::Nudge)
+}
+
+/// Trigger one kernel `pass` without writing any verdict (nonexistent commit).
+fn nudge_pass(store: &Store) -> Result<()> {
+    ask(
+        store,
+        json!({
+            "op": "verdict",
+            "by": PRE_LAND_HOOK,
+            "commit": "0000000000000000000000000000000000000000",
+            "decision": Value::Null,
+        }),
+    )?;
+    Ok(())
+}
+
+/// Whether the queue currently has askable or due-reask work (used by
+/// `kick_runner` and `mirror::align`).
+pub fn has_queue_work(store: &Store) -> Result<bool> {
+    let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+    if meta["wanted"].as_i64().unwrap_or(0) == 0 {
+        return Ok(false);
+    }
+    has_queue_work_when_wanted(store)
+}
+
+fn has_queue_work_when_wanted(store: &Store) -> Result<bool> {
+    let q = ask(store, json!({"op": "queue", "all": false}))?;
+    let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    if entries.is_empty() {
+        return Ok(false);
+    }
+    let reask_after = store
+        .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
+        .as_secs() as i64;
+    let empty = HashSet::new();
+    Ok(find_next_work(entries, reask_after, now(), &empty).is_some())
+}
+
+/// At command exit: check `op: "main"` (`on_disk: true`, one SQL query when the
+/// queue is empty); if `wanted > 0` and checks need asking or re-asking, or
+/// idle work directories need `spread`, start `aigit queue run` in the background.
 pub fn kick_runner(store: &Store) {
-    let look = overdue::look(store).unwrap_or_default();
-    let reask = look.maybe_due() && overdue_now(store, look);
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
-    let need_spread = || needs_spread(store).unwrap_or(false) && !runner_alive(&store.dir);
-    if !look.work && !reask && !need_spread() {
+    let Ok(meta) = ask(store, json!({"op": "main", "on_disk": true})) else {
+        return;
+    };
+    let wanted = meta["wanted"].as_i64().unwrap_or(0);
+    let queue_work = if wanted > 0 {
+        has_queue_work_when_wanted(store).unwrap_or(false)
+    } else {
+        false
+    };
+    let need_spread =
+        !queue_work && needs_spread(store).unwrap_or(false) && !runner_alive(&store.dir);
+    if !queue_work && !need_spread {
         return;
     }
     spawn_runner(&store.git.common, &store.dir);
 }
 
-/// `aigit queue run`: process the queue, run `after_batch` once a batch ends
-/// (to align the main branch), then spread new main to idle work directories.
-/// Preserves any enlisted main checkout brought forward by `center()` or `after_batch`
-/// (even when another runner held `queue.lock`), and passes directories whose `align`
-/// already failed to `spread` so `followCommand` runs at most once per round.
+fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
+    if !list.contains(&item) {
+        list.push(item);
+    }
+}
+
+fn record_align(res: AlignResult, all: &mut Vec<String>, skip: &mut Vec<PathBuf>) {
+    if let Some(dir) = res.caught_up {
+        push_unique(all, dir.to_string_lossy().into_owned());
+    }
+    if let Some(dir) = res.failed {
+        push_unique(skip, dir);
+    }
+}
+
+fn finish_run_reply(processed: u64, all: Vec<String>) -> (Value, String) {
+    let more = match all.len() {
+        0 => String::new(),
+        n => format!("，把主干并进了 {n} 个工作目录"),
+    };
+    let r = json!({"running": false, "processed": processed, "brought": all});
+    (r, format!("处理了 {processed} 个请求{more}"))
+}
+
+/// `aigit queue run`: hold exclusive `runner.lock`, ask `pre-land` checks and
+/// submit verdicts until no checks remain to ask, align `aigit.main`, spread
+/// new main to idle work directories, and run auto git maintenance.
 pub fn run_queue(
     store: &Store,
-    alive: Option<File>,
+    lock: Option<LockGuard>,
     initial: AlignResult,
     after_batch: &dyn Fn(&Store) -> AlignResult,
 ) -> Result<(Value, String)> {
-    let _alive = match alive {
-        Some(lock) => lock,
-        None => runner_lives(&store.dir)?,
+    let lock_path = store.dir.join(RUNNER_LOCK);
+    let mut lock = match lock {
+        Some(g) => g,
+        None => match try_runner_lock(&store.dir)? {
+            Some(g) => g,
+            None => {
+                let r = json!({"running": true, "processed": 0, "brought": []});
+                return Ok((r, "已经有一个处理程序在跑".to_string()));
+            }
+        },
     };
-    fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
-        if !list.contains(&item) {
-            list.push(item);
-        }
-    }
-    let aligned = RefCell::new(Vec::<String>::new());
-    let failed = RefCell::new(Vec::<PathBuf>::new());
-    let record = |res: AlignResult| {
-        if let Some(dir) = res.caught_up {
-            push_unique(
-                &mut aligned.borrow_mut(),
-                dir.to_string_lossy().into_owned(),
-            );
-        }
-        if let Some(dir) = res.failed {
-            push_unique(&mut failed.borrow_mut(), dir);
-        }
-    };
-    record(initial);
-    let after = |s: &Store| record(after_batch(s));
-    let mut r = queue::run(store, &after)?;
-    let mut all = aligned.into_inner();
-    let skip = failed.into_inner();
-    // With the queue worked through and let go of, main goes
-    // to the work directories nobody is at work in. If main advances while
-    // `spread` runs, `spread_seen` only records the starting main, so
-    // `needs_spread` stays true and we loop for another round (M2).
-    if r["running"] == false {
-        for _ in 0..8 {
-            let outcome = match spread(store, &skip) {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
-                    break;
+    let (mut all, mut skip) = (Vec::<String>::new(), Vec::<PathBuf>::new());
+    record_align(initial, &mut all, &mut skip);
+
+    let mut processed = 0u64;
+    let mut reasked: HashSet<(i64, String, String)> = HashSet::new();
+    exec::sweep(&store.dir, "hook-", Duration::ZERO);
+
+    loop {
+        lock.reexport(&lock_path);
+        let mut nudged = false;
+        loop {
+            store.git.rest();
+            let q = ask(store, json!({"op": "queue", "all": false}))?;
+            let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            let reask_after = store
+                .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
+                .as_secs() as i64;
+            match find_next_work(entries, reask_after, now(), &reasked) {
+                Some(QueueWork::Ask {
+                    entry,
+                    by,
+                    is_reask,
+                }) => {
+                    if is_reask {
+                        let id = entry["entry"].as_i64().unwrap_or(0);
+                        let cand = entry["candidate"].as_str().unwrap_or("").to_string();
+                        reasked.insert((id, cand, by.clone()));
+                    }
+                    if pre_land::ask_and_submit(store, &entry, &by)? {
+                        processed += 1;
+                    }
+                    nudged = false;
                 }
-            };
-            for dir in outcome.brought {
-                push_unique(&mut all, dir);
-            }
-            // When `spread_seen` was held back only because a directory lock was
-            // busy (and main itself did not advance during the pass), exit now
-            // instead of spinning 8 passes on the same lock; the next command
-            // exit (`kick_runner`) will try again.
-            if outcome.skipped_busy
-                && store.git.ref_commit(MAIN).ok().flatten() == outcome.start_main
-            {
-                break;
-            }
-            if !needs_spread(store).unwrap_or(false) {
-                break;
-            }
-            if let Some(dir) = after_batch(store).caught_up {
-                push_unique(&mut all, dir.to_string_lossy().into_owned());
+                Some(QueueWork::Nudge) if !nudged => {
+                    nudge_pass(store)?;
+                    processed += 1;
+                    nudged = true;
+                }
+                _ => break,
             }
         }
-        if r["processed"].as_u64().unwrap_or(0) > 0 {
-            run_maintenance(store);
+        // Unexport `runner.lock` from `AIGIT_LOCKS` before `after_batch` / `spread`
+        // so `followCommand` can safely run `queue wait` while the OS lock keeps
+        // other runners out and `runner_alive` true.
+        lock.unexport();
+        record_align(after_batch(store), &mut all, &mut skip);
+
+        store.git.rest();
+        let q = ask(store, json!({"op": "queue", "all": false}))?;
+        let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let reask_after = store
+            .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
+            .as_secs() as i64;
+        if find_next_work(entries, reask_after, now(), &reasked).is_none() {
+            break;
         }
     }
-    r["brought"] = json!(all);
-    let text = if r["running"] == true {
-        "已经有一个处理程序在跑".to_string()
-    } else {
-        let dirs = r["brought"].as_array().map_or(0, Vec::len);
-        let more = match dirs {
-            0 => String::new(),
-            n => format!("，把主干并进了 {n} 个工作目录"),
+
+    for _ in 0..8 {
+        let outcome = match spread(store, &skip) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
+                break;
+            }
         };
-        format!("处理了 {} 个请求{more}", r["processed"])
-    };
-    Ok((r, text))
+        for dir in outcome.brought {
+            push_unique(&mut all, dir);
+        }
+        if outcome.skipped_busy && store.git.ref_commit(MAIN).ok().flatten() == outcome.start_main {
+            break;
+        }
+        if !needs_spread(store).unwrap_or(false) {
+            break;
+        }
+        if let Some(dir) = after_batch(store).caught_up {
+            push_unique(&mut all, dir.to_string_lossy().into_owned());
+        }
+    }
+    if processed > 0 {
+        run_maintenance(store);
+    }
+    drop(lock);
+    Ok(finish_run_reply(processed, all))
 }
 
-/// Run `git maintenance run --auto` once after a batch of landings has finished
-/// and all write/branch/spread locks have been released. Any output or ref-lock
-/// race is appended to `queue.log` instead of printing to a terminal or failing
-/// the runner.
+/// `aigit queue retry <id>`: withdraw every `pending` verdict on entry `id`'s
+/// current candidate and (for `land`) version, preserving all `pass` verdicts.
+/// If the entry is not `waiting`, does nothing and sets `retried: false`.
+pub fn retry_entry(store: &Store, id: i64) -> Result<Value> {
+    let raw = ask(store, json!({"op": "queue", "entry": id}))?;
+    let entry = raw["entries"][0].clone();
+    if entry["state"].as_str() != Some("waiting") {
+        let mut out = view::cli_entry(&entry);
+        out["retried"] = json!(false);
+        return Ok(out);
+    }
+    let cand = entry["candidate"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let ver = (entry["kind"].as_str() == Some("land"))
+        .then(|| {
+            entry["version"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+        .flatten();
+    let pending_checks: Vec<String> = entry["checks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["decision"] == "pending")
+        .filter_map(|c| c["by"].as_str().map(str::to_string))
+        .collect();
+    for by in pending_checks {
+        if let Some(c) = &cand {
+            ask(
+                store,
+                json!({"op": "verdict", "by": by, "commit": c, "decision": Value::Null}),
+            )?;
+        }
+        if let Some(v) = &ver {
+            ask(
+                store,
+                json!({"op": "verdict", "by": by, "commit": v, "decision": Value::Null}),
+            )?;
+        }
+    }
+    let after = ask(store, json!({"op": "queue", "entry": id}))?;
+    let mut out = view::cli_entry(&after["entries"][0]);
+    out["retried"] = json!(true);
+    Ok(out)
+}
+
+/// Compute on-read `queue_alarms` for `aigit status`: active entries waiting
+/// longer than `aigit.queueAlarm` seconds (0 disables) plus `hook_infra` alarms.
+pub fn queue_alarms(store: &Store) -> Result<Vec<Value>> {
+    let alarm_after = store
+        .config_secs("aigit.queueAlarm", DEFAULT_ALARM_SECS)
+        .as_secs() as i64;
+    let mut out = Vec::new();
+    if alarm_after > 0 {
+        let q = ask(store, json!({"op": "queue", "all": false}))?;
+        let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let ts = now();
+        for (idx, entry) in entries.iter().enumerate() {
+            let enqueued = entry["enqueued"].as_i64().unwrap_or(ts);
+            let waited = ts - enqueued;
+            if waited < alarm_after {
+                continue;
+            }
+            let pending = entry["checks"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|c| c["decision"] == "pending"));
+            let (by, message) = match pending {
+                Some(p) => {
+                    let by = p["by"]
+                        .as_str()
+                        .filter(|b| !b.is_empty() && *b != PRE_LAND_HOOK)
+                        .map(|b| json!(b))
+                        .unwrap_or(Value::Null);
+                    let msg = p["message"].as_str().unwrap_or("").to_string();
+                    (by, msg)
+                }
+                None => (Value::Null, String::new()),
+            };
+            out.push(json!({
+                "entry": entry["entry"],
+                "kind": entry["kind"],
+                "change": entry["change"],
+                "version": entry["version"],
+                "state": entry["state"],
+                "waited": waited.max(0),
+                "ahead": idx as i64,
+                "by": by,
+                "message": message,
+            }));
+        }
+    }
+    out.extend(pre_land::infra_alarms(store)?);
+    Ok(out)
+}
+
+/// Run `git maintenance run --auto` once after a batch of work has finished.
 fn run_maintenance(store: &Store) {
     store.git.rest();
     let mut lines = Vec::new();
@@ -204,18 +470,4 @@ fn run_maintenance(store: &Store) {
             let _ = writeln!(f, "{line}");
         }
     }
-}
-
-/// Say the requests in line too long, now, without waiting for a runner
-/// (one may be held up by a hook for long). Returns whether a request told
-/// to wait is due to be asked again: that is for a runner.
-fn overdue_now(store: &Store, look: overdue::Look) -> bool {
-    let limits = overdue::Limits::of(store);
-    let at = now();
-    if look.alarm_due(limits, at)
-        && let Err(e) = overdue::raise(store, limits)
-    {
-        eprintln!("aigit: 没能记下排得太久的落地请求：{}", e.message);
-    }
-    look.reask_due(limits, at)
 }

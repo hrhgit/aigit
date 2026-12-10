@@ -21,9 +21,12 @@ fn conflicts(lab: &Lab, change: &str) -> usize {
 }
 
 fn entry_state(lab: &Lab, id: i64) -> String {
-    let r = lab.request(json!({"op": "entry", "entry": id}));
+    let r = lab.request(json!({"op": "queue", "entry": id}));
     assert_eq!(r.code, 0, "{}", r.out);
-    r.json["state"].as_str().unwrap_or("").to_string()
+    r.json["entries"][0]["state"]
+        .as_str()
+        .unwrap_or("")
+        .to_string()
 }
 
 #[test]
@@ -86,6 +89,7 @@ fn a_directory_deleted_without_git_is_gone_unless_locked() {
 #[test]
 fn a_change_whose_landing_is_under_way_is_left_to_land() {
     let lab = Lab::new("gone-land");
+    lab.hook("cat > /dev/null; exit 0");
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "one");
     let r = lab.run(
@@ -278,13 +282,15 @@ fn a_bare_repository_can_be_the_center() {
     let r =
         ask(json!({"op": "enqueue", "change": change, "version": version, "message": "from b"}));
     assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(r.json["state"], "landed", "{}", r.out);
     let r = lab.run(
         &center,
         &["queue", "run"],
         &[("AIGIT_NO_RUNNER", "1")],
         None,
     );
-    assert_eq!(r.json["processed"], 1, "{}", r.out);
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(r.json["running"], false, "{}", r.out);
     let main = lab.git(&center, &["rev-parse", "refs/aigit/main"]);
     assert_eq!(
         lab.git(&center, &["rev-parse", "main"]),
@@ -387,9 +393,11 @@ fn a_landing_asked_for_earlier_is_left_to_land_when_the_directory_goes() {
         .unwrap()
         .to_string();
     assert_eq!(state(&lab, &c).0, "open");
+    let first_landing = lab.main();
+    lab.hook("cat > /dev/null; exit 0");
     let queued = lab.quiet(&w, &["land", "--no-wait"]);
     let entry = queued["entry"]["entry"].as_i64().unwrap();
-    let r = lab.request(json!({"op": "revert", "change": c}));
+    let r = lab.request(json!({"op": "enqueue", "revert": first_landing}));
     let revert = r.json["entry"].as_i64().unwrap();
     assert!(revert > entry, "{}", r.out);
     let r = lab.request(json!({"op": "cancel", "entry": revert}));

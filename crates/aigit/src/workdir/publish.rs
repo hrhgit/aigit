@@ -288,7 +288,7 @@ pub fn publish_only(
 ) -> Result<Value> {
     const STALE_FOLLOW: &str = "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布";
     for key in release_holds {
-        aigit_core::hook::check_plain("占位键", key)?;
+        aigit_core::names::check_plain("占位键", key)?;
     }
     wd.check_idle()?;
     if wd.settle_follow(store, Who::User)? == FollowOutcome::Aborted {

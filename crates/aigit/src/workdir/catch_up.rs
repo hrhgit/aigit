@@ -8,7 +8,6 @@ use super::{WorkDir, ask, git_busy, strings, text};
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
 use aigit_core::error::Result;
-use aigit_core::queue;
 use aigit_core::store::{MAIN, Store};
 use serde_json::json;
 use std::collections::HashSet;
@@ -69,8 +68,8 @@ fn settle_in_progress(store: &Store, wd: &mut WorkDir) -> Result<bool> {
     Ok(progressed)
 }
 
-/// Whether this directory's bound change has an actively worked-on queue entry
-/// (`WORKED_ON`, excluding `waiting` per acceptance #84).
+/// Whether this directory's bound change has an actively queued entry
+/// (`queued`, excluding `waiting` per acceptance #84).
 pub(crate) fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
     let Some(change) = wd.state.change.as_deref() else {
         return Ok(false);
@@ -85,9 +84,7 @@ pub(crate) fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
         }
         return Err(super::view::item_err(item));
     }
-    Ok(queue::is_worked_on(
-        item["last_entry_state"].as_str().unwrap_or(""),
-    ))
+    Ok(item["last_entry_state"].as_str() == Some("queued"))
 }
 
 /// Unified catch-up used by both `spread` and `mirror::align` (always runs

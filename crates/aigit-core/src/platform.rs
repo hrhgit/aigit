@@ -3,10 +3,10 @@
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
 pub use crate::platform_util::{
-    FileIdentity, FileStamp, file_identity, file_stamp, hostname, kill_tree, lock_timeout,
-    shell_command, shell_path, spawn_detached,
+    FileIdentity, FileStamp, file_identity, file_stamp, find_hook, find_program_with, hostname,
+    kill_tree, lock_timeout, shell_command, shell_path, spawn_detached,
 };
-pub(crate) use crate::platform_util::{find_hook, find_program_with, program_identity, username};
+pub(crate) use crate::platform_util::{program_identity, username};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -101,7 +101,7 @@ pub(crate) fn git_hook_names(name: &str) -> Vec<String> {
     imp::git_hook_names(name)
 }
 
-/// The command that runs a program found by `find_hook` or `hook::locate`.
+/// The command that runs a program found by `find_hook` or plugin lookup.
 pub fn hook_command(path: &Path) -> Command {
     imp::hook_command(path)
 }

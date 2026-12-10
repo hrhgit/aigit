@@ -146,8 +146,8 @@ fn advance_moves_main_by_the_rules_main_follows() {
     }
 }
 
-// 178. `advance` 带 `base`（调用方看到的主干）：中心的主干已经不在它后面（中间被 git 退回过）就报
-//      `rewound`，什么也不动，免得把退掉的提交送回去；主干在它后面又走了几步，照常并。
+// 178. `advance` 带 `expect.main`（调用方看到的主干）：中心的主干已经不在它后面（中间被 git 退回过）就报
+//      `changed`，什么也不动，免得把退掉的提交送回去；主干在它后面又走了几步，照常并。
 #[test]
 fn advance_refuses_what_was_seen_before_main_was_put_back() {
     let lab = quiet_lab("advance-base");
@@ -157,15 +157,21 @@ fn advance_refuses_what_was_seen_before_main_was_put_back() {
     // Someone builds on c1, then main is put back to before it.
     let c2 = commit(&lab, &c1, 3, "c2", "c2");
     lab.git(&lab.repo(), &["update-ref", MAIN, &start]);
-    let r = advance(&lab, json!({"commit": c2, "base": c1}));
-    assert_eq!(r.json["error"], "rewound", "{}", r.out);
-    assert_eq!(r.json["data"]["base"], c1.as_str(), "{}", r.out);
+    // Removed `base` parameter returns `usage`.
+    let old = advance(&lab, json!({"commit": c2, "base": c1}));
+    assert_eq!(old.json["error"], "usage", "{}", old.out);
+    let r = advance(&lab, json!({"commit": c2, "expect": {"main": c1}}));
+    assert_eq!(r.json["error"], "changed", "{}", r.out);
+    assert_eq!(r.json["data"]["main"], start.as_str(), "{}", r.out);
     assert_eq!(lab.main(), start, "c1 is not brought back");
 
     let c3 = commit(&lab, &start, 5, "c3", "c3");
     assert_eq!(advance(&lab, json!({"commit": c3})).code, 0);
     let c4 = commit(&lab, &start, 7, "c4", "c4");
-    let r = advance(&lab, json!({"commit": c4, "base": start, "merge": true}));
+    let r = advance(
+        &lab,
+        json!({"commit": c4, "expect": {"main": start}, "merge": true}),
+    );
     assert_eq!(r.json["merged"], true, "{}", r.out);
 }
 
@@ -174,6 +180,7 @@ fn advance_refuses_what_was_seen_before_main_was_put_back() {
 #[test]
 fn only_versions_the_center_has_are_landings() {
     let lab = quiet_lab("known-versions");
+    lab.hook("cat > /dev/null; exit 0");
     let (_, change, entry) = queued(&lab, "a", 2, "a");
     // Written by hand: a version that is not there.
     let fake = "0".repeat(40);

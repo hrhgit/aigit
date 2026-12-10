@@ -6,7 +6,7 @@
 cd formal && ./check.sh
 ```
 
-`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v2-golden.jsonl`、`queue-v3-golden.jsonl` 与模型生成的一样，并运行 `verify_queue_v3_golden.py` 按内容模型独立复算每条 `QueueV3` 轨迹。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
+`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v3-golden.jsonl` 与模型生成的一样，并运行 `verify_queue_v3_golden.py` 按内容模型独立复算每条 `QueueV3` 轨迹。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
 
 ## 旧版的（对的是旧版服务器）
 
@@ -20,37 +20,9 @@ cd formal && ./check.sh
 
 模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、当前信箱里的不无声地丢、不被杀时会走完（`Mail.lean`、`MailLive.lean`）；本机请求不丢（`Request.lean`）；阶段 B 送出的请求服务器按请求号找得到，退回确实是服务器退的（`Reaches.lean`、`ReachesStep.lean`）；单引用下退回丢掉的提交回不到服务器主干（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次、`state.db` 丢了也不重排（`Once.lean`）；撤回只撤自己（`Withdraw.lean`）；同步过的机器上，服务器的队列不停时每个请求都会结束（`Live.lean`、`LiveRound.lean`）；`pre-land` 放行了取消或不放行的请求不被落地，进了 `withdrawn_requests` 的请求永远进不了队（`no_unwanted_landing`、`withdrawn_never_requester`，`Unwanted*.lean`，见 [`upstream-cancel.md`](upstream-cancel.md)），前提是 `serve` 不在查过之后被杀、`server.db` 不丢（第 24、25 条）。`Counter.lean`、`CounterCancel.lean` 跑出取舍两边和还在的问题。
 
-## 新内核的队列（`AigitFormal/QueueV2/`，对的是 `crates/aigit-core/src/queue/` 与 `overdue.rs`）
+## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `crates/aigit-core/src/queue/` 与 `docs/core/merge.md`）
 
-照负责人定的新规则建模（内核已按此落地，验收 157–162）：
-
-- `Model.lean`：一次问一个，按请求的先后取第一个排着的问。问的结果：还没问 hook 就离开队列、不算问了一次（冲突、没东西可落、被同一个改动更新的一版顶替、版本不见了，`Ans.drop`）；问过之后离开队列（落了、不放行、超时、出错）；主干动了就再问，到第 `MAX` 次（内核 `MAX_ATTEMPTS = 20`，每问一次算一次）退回；还要等的停下。内核兜底：停了 `R + 1` 格的放回排队重问（`Cfg.reask`，时长是参数）。报警按排队时间：每个请求记排上队以来过了几格（`age`），过了 `T` 格还在队列里就给它自己报警，只报一次（`T = 0` 不报）。每一步对手可以排进新请求、取消别的请求、从外面 `queue retry`、原位换版本，按请求的号（`E.id`）挑；换版本让请求回到排着，问的次数、排队时间和报警都不变。
-- `Alarm.lean`：
-  - `QueueV2.eventually_leaves`：报警开着（`0 < T`）时，不管 hook 怎么答、主干怎么动、来多少新请求、取消、重试、换版本多少次，有没有兜底，排着的请求在 `T` 步之内离开队列，或者它自己报了警。
-  - `QueueV2.no_early_alarm`、`no_early_alarm_target`：报警的请求都排了至少 `T` 步；在 `T` 之前离开队列的请求从不报警。
-  - `QueueV2.alarm_once`：每个请求最多报一次警。
-- `Live.lean`：`QueueV2.leaves_unless_pending`。兜底开着时，对任意的 `P`，排着的请求在 `M P c q` 步之内离开队列，或者它自己或排在它前面的某个请求已经答了 `P` 次还要等。也就是队列只会被“还要等”拖住，每次最多拖 `R + 1` 格；换版本不让任何东西重来。`M` 是一个每步都降的量。
-- `Counter.lean`：`QueueV2.stuck_without_reask`。没有兜底、也没人 retry 时，答一次还要等的请求永远留在队列里，之后 hook 都放行也没用；报警也关着时没人知道。`leaves_with_fallback`：同样的回答，开着兜底就重问、落地。
-- `Trace.lean`、`Golden.lean`、`queue-v2-golden.jsonl`：给 `QueueV2` 带上结果记录，证明带记录的一步就是 `QueueV2.world` 的一步（`stepL_world`，不带别的前提：对手按号挑请求，和内核一样），生成 21 条轨迹（9 条定向 + 12 条固定种子随机，覆盖重问到期、报警到点只报一次、换版本不清零、还要等被 retry、主干变了重做、上限 20 次退回、没问就离开不算一次）。默认级测试 `crates/aigit/tests/queue_golden/` 拿真 `aigit` 程序逐步重放：外面的动作走程序用的命令（`aigit request`、`queue cancel`、`queue retry`，`retry` 核对 `retried`），`drop` 由一个和它冲突的主干提交造出来；每步直接读库（不跑会在退出时报警、拉起处理程序的命令），核对队列顺序、状态、`attempts`、各状态带的字段（排着的清掉了原因、说明、候选和主干）、结束的原因、`queue_alarm` 事件的全部字段、`reask` / `waiting` 事件，再看 `status` 的 `queue_alarms`、并确认它退出时没有要补报的警；最后核对主干上落地的版本、次序和次数。
-
-对照重放时故意不重放的部分及原因：
-
-- `E.target`：只用于证明里选定观察目标；内核对所有请求一视同仁。
-- `Cfg.MAX ≠ 20`：内核 `MAX_ATTEMPTS` 固定为 20，对照轨迹统一取 `MAX = 20`。
-- 一个改动一条在排的请求、被更新的一版顶替（`canceled`，原因 `replaced`）：模型里一个请求不带改动和版本。原位换版本就是模型的“换版本”；没问 hook 就离开（顶替、冲突、没东西可落）是 `Ans.drop`，不算一次问；正在问、正在落时来了新版，新版排在后面，前一个回到队列时被顶替，在模型里是这一步的 `Ans.drop` 或 `Ans.deny`。“同一个改动的几版按先后落”这条顺序模型不管，由 `kernel_queue_rule.rs` 测。对照轨迹每个请求各是一个改动，`drop` 用冲突造出来。
-- 空改动（`noop`）、hook 超时 / 崩溃 / 输出超限、处理程序崩溃恢复：模型把这些离开队列的情况归为 `Ans.drop`、`Ans.deny` 或放进前提，对照轨迹用冲突覆盖 `Ans.drop`、用假 hook 不放行覆盖 `Ans.deny`，其余由 `kernel_hooks.rs`、`kernel_queue.rs`、`kernel_runner.rs` 和 `sim` 分别测。
-- 真实墙钟等待与单次 `queue run` 连续批处理：重放把 SQLite 的 `enqueued`/`updated` 往回拨 1000 秒算走一格（阈值配为 `N * 1000 - 500` 秒避开秒级抖动），并用测试开关 `AIGIT_TEST_ONE_STEP` 让一次 `queue run` 只问队首一项，以对齐模型每步只问一次的粒度；处理程序连着处理时每个请求之前都看一次到期的重问和报警，由 `kernel_overdue.rs` 的 `one_runner_asks_again_what_came_due_while_it_worked` 不带这个开关测。命令结束（`kick_runner`）触发报警和拉起处理程序的路径由同目录的 `command_exit_matches_queue_v2_reask_and_alarm` 另行核对，没到期时核对确实没有拉起处理程序。
-- 同格同时触发重问和报警时 `queue_alarm` 事件里的 `state` 字段：`queue run` 先重问再报警（记 `queued`），命令出口 `kick_runner` 先报警再拉起处理程序（记 `waiting`）；模型只关心该请求是否报过警（`al`），不区分事件里的这个字段。
-
-“前面的请求”在 `leaves_unless_pending` 里去不掉：前面的请求答还要等、又马上被重问（外面一直 retry，或者兜底时长比别的请求排的短），它每一步都是第一个排着的，后面的请求一直轮不到问。这时靠的是按排队时间的报警，`eventually_leaves` 报在后面这个请求自己身上。
-
-原位换版本只让请求回到排着，问的次数不清零，`MAX` 照样有限；排队时间不重算，报警照样按时到。只有一处要加前提：换版本恰好落在处理程序读出请求和做好候选之间，这一次不问、也不算次数，处理程序马上重来；这样无限次打断，`leaves_unless_pending` 就不成立（`eventually_leaves` 照样成立，靠的是排队时间）。
-
-前提（也写在 `Model.lean` 开头）：时间只在有命令结束时往前走，有活的时候总有命令在结束（命令结束时报警、到期的拉起处理程序；处理程序每处理一个请求之前看一次到期的重问和报警，一批处理完还有到期的就接着做），模型的一步是一格时间、有一条命令结束；有活的时候总有处理程序在跑（有命令结束时拉起它，或者它还活着）；问一次算一步（处理程序死在“正在落地”时，下一个先核对主干，这一问照样结束），所以主干最终读得出来：读不出时有请求正在落地，处理程序就停下不动，这期间队列不走；换版本不会无限次打断处理程序认领候选（上一段）；取消目标请求本来就是离开队列，不用证。
-
-## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `docs/plan-queue.md` 与 `docs/plan-interface.md`）
-
-照 2026-12-09 定下的新排队做法建模（内核换实现前的参考模型与对照轨迹）：
+照 2026-12-09 定下的新排队做法建模（内核已按此落地，默认级测试 `crates/aigit/tests/queue_golden/` 拿真 `aigit` 程序逐步重放全部 31 条轨迹 / 273 步，验收 #162）：
 
 - `Types.lean`、`Model.lean`：主干拆成引用（`refChain`）和库记录（`dbChain`），建出“引用动了、库还没记就死机”的窗口；队列（`wanted`）按排上先后存三种想落（`land`/`revert`/`rollback`），各带编号、排上时刻和候选（候选提交 + 做它时的主干）；结论表（`verdicts`）按（检查名，提交）记 `pass`/`fail`/`pending`，后写盖先写，`verdict` 带 `none`（JSON `null`）撤掉自己说过的话；要的检查（`required`）是配置，可随时改；`closed` 记已关掉的改动，对关了的改动 `enqueue` 落一版不排、状态不变（说明 `closed`），`revert`/`rollback` 不看 `closed`；结束的想落记入 `outcomes`，主干上的落地与撤回记入 `landings`/`reverted`。合并是确定的纯函数 `MergeFn`（返回 `ok`/`conflict`/`noop`，不同（主干，想落）产不同候选、父提交是给定主干）。对手每步任选 `enqueue`、`cancel`、`cancelChange`（关改动）、`verdict`（写或撤掉结论）、`advance`、`setChecks`、`reconcile`，或在引用已动、库未记的节点死机（`CrashPoint`）；会引出落地的写后紧跟确定函数 `pass`（核对 1–4 步，落一条立即回到队首重扫直到不动）。没有时钟（重问和报警在内核外面）。
 - `Invariants.lean`、`MutHelpers.lean`、`Inv*.lean`、`Mono.lean`、`Recorded.lean`：状态不变式 `Inv`（含 `closed_no_active_land`，`reachable_inv`）、主干/结局/落地/已关改动单调性（`Steps_mono`）和已落候选补记不变式（`reachable_dbCandsRecorded`）。
@@ -78,7 +50,7 @@ cd formal && ./check.sh
 - 关了的改动（`close`）：发 `{"op":"close","change":<c>}`（默认关闭原因非 `landed`，之后撤回它的落地也不会重开）；之后再遇到该改动的 `enqueue` 落一版，若该版本在关前已发布则直接发 `enqueue` 并核对报错 `closed`（若未发布则 `publish` 已报 `closed`），状态不变；撤回它之前的落地照常发 `enqueue`（`revert`）并正常落地。
 - 撤掉结论（`verdict` 带 `decision: null`）：直接发 `{"op":"verdict","by":<名>,"commit":<真 SHA>,"decision":null}`，清掉该检查对该提交的记录；核对返回 `used`，若原为 `pending` 则对应条目的 `state` 回到 `queued`、`checks` 里该项的 `decision`/`about` 回到 `null`。
 - `set_checks`：重放前改仓库 `git config aigit.preLand`；`at` 仅作排上序号/时间戳对齐。
-- `crash`：用测试开关（如 `AIGIT_TEST_CRASH_AFTER_REF_UPDATE`）在 `update-ref` 移动主干引用之后、提交 SQLite 事务之前中止进程，再由下一步 `reconcile` 或重发同一请求触发核对。
+- `crash`：用 `AIGIT_FAILPOINT`（`pass_at:0`、`advance_ref` 等）在 `update-ref` 移动主干引用之后、提交 SQLite 事务之前中止进程，再由下一步 `reconcile` 或重发同一请求触发核对。
 
 重放时故意不重放的部分及原因：
 

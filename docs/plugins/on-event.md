@@ -18,20 +18,19 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `conflict_found` | 改动和主干或另一个改动撞上了，或撞上的文件变了 | `with` 另一个改动（`null` 表示和主干），`paths` 撞上的文件 |
 | `conflict_cleared` | 撞上的地方没有了 | `with` 同上，`paths` 是空数组 |
 | `branch_apart` | 对齐时发现分支和主干有冲突、没有共同祖先，或 git 拒绝把分支往前带。同一分支在同一提交上遇到同一种问题时只通知一次 | `name` 分支名，`at` 分支的提交，`main` 主干的提交，`kind` 是 `conflict`、`unrelated` 或 `blocked`，`paths` 是冲突文件（非冲突时为空数组），`blocked` 时另有 `why` 说明原因 |
-| `enqueued` | 请求新入队、替换旧版本，或重试停在一边的请求 | `entry` 队列里的号。新入队和替换时有 `version`，替换时另有 `replaces`（旧版本的提交）。重试时有 `retry: true`；内核自己兜底重问时（`aigit.reaskAfter`）另有 `reask: true`。请求撤回时另有 `reverts`，被撤回的落地提交。请求把主干退回到某个提交时 `change` 是 `null`，`version` 是空的，另有 `to`（退回到哪个提交）和 `upto`（请求时的主干） |
+| `enqueued` | 请求新入队或原位替换旧版本 | `entry` 队列里的号，`kind`（`land`/`revert`/`rollback`）。新入队和原位替换时有 `version`，原位替换另有 `replaces`（旧版本的提交）。请求撤回时另有 `reverts`（被撤回的落地提交）。退回主干时 `change` 是 `null`，`version` 是空的，另有 `to` 和 `upto` |
 | `candidate` | 候选做好了 | `entry`，`version`，`candidate`，`main` |
-| `waiting` | 有程序说还要等 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`message`。由插件回答时有 `by`；它说了哪些文件时有 `paths`，要先问它才能取消时有 `ask_cancel: true`，会自动收尾时有 `auto: true` |
-| `queue_alarm` | 一个请求排上队超过 `aigit.queueAlarm` 还没离开队列，每个请求只记一次 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`state`（现在卡在哪），`enqueued`，`waited`（排了几秒），`ahead`（前面几个），停在一边等时有 `by`、`message`；把主干退回的请求 `change` 是 `null` |
+| `waiting` | 有检查对未结束想落的候选或版本写了 `pending` 结论 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`message`。由插件回答时有 `by`；说了哪些文件时有 `paths`；会自动收尾时有 `auto: true` |
 | `landed` | 落地了 | `entry` 对应的队列号（无本机排队记录时为 `null`），`version`，`main` 新的主干 |
 | `reverted` | 一次落地被撤回了 | `entry` 对应的队列号（外部撤回时为 `null`），`landing` 被撤回的落地提交，`version` 它落的那一版，`main` 撤回它的提交，`reopened` 改动是不是因此重新打开 |
-| `rejected` | 被退回 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`reason`，`detail` 处理结果的详细信息（`conflict`、`main_moved`、`missing`、`hook`、`error` 均带给人看的一句话 `detail.message`；`main_moved`、`missing`、`error` 与环境故障类 `hook` 另带 `detail.infra: true`） |
+| `rejected` | 被退回 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`reason`，`detail` 处理结果的详细信息（`conflict`、`missing`、`hook`、`error` 均带给人看的一句话 `detail.message`；`missing`、`error` 与环境故障类 `hook` 另带 `detail.infra: true`） |
 | `noop` | 内容已经在主干里 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`reason`，`detail` |
-| `canceled` | 请求被取消，或被这个改动更新的一版顶替 | `entry`，`kind`（`land`/`revert`/`rollback`）。被顶替时另有 `version`、`reason`（`replaced`）和 `detail`：排着的更新的请求 `by` 或已经落了的 `landed`，和那一版 `version`（见 `docs/core/merge.md` 的“一个改动一条在排的请求”） |
+| `canceled` | 请求被取消（含关掉改动时取消它的未结束落地想落） | `entry`，`kind`（`land`/`revert`/`rollback`） |
 | `closed` | 改动结束 | `reason` |
 | `main_advanced` | 主干动了 | `from`，`to`，`rewritten` 只有人绕过 aigit 直接改主干引用时才是 `true`。`external` 是第一父提交线上新增的非落地提交数（缺少 `Aigit-Change` 或 `Aigit-Version`；头一回撤回某次落地的撤回提交、把主干退回到某个提交的撤回提交不算），改写时为 `null` |
 | `dir_connected` | `aigit connect` 建好新工作目录或首次接上已有工作目录之后。和改动无关，`change` 是 `null` | `dir` 工作目录绝对路径，`branch` 分支名（分离 HEAD 时为 `null`），`machine` 中心机器号 |
 
-以后会有新的种类。不认识的种类跳过，不要当成出错。
+排队超时报警由 `aigit status` 现算（`queue_alarms`），不再记录 `queue_alarm` 事件。以后会有新的种类；不认识的种类跳过，不要当成出错。
 
 规则：
 

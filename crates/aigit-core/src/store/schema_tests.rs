@@ -38,10 +38,12 @@ fn schema_indexes_are_used_by_hot_query_plans() {
     db.execute_batch(SCHEMA).unwrap();
     let expected = [
         "changes_state",
+        "queue_active",
         "queue_change",
         "queue_candidate",
-        "reverts_landing",
-        "rollbacks_target_upto",
+        "queue_reverts",
+        "queue_rollback",
+        "verdicts_commit",
         "conflicts_b",
         "origins_attached",
     ];
@@ -65,18 +67,26 @@ fn schema_indexes_are_used_by_hot_query_plans() {
         details.join(" | ")
     };
     assert!(plan("SELECT id FROM changes WHERE state='open'").contains("changes_state"));
+    assert!(plan("SELECT COUNT(*) FROM queue WHERE outcome IS NULL").contains("queue_active"));
     assert!(
         plan("SELECT id FROM queue WHERE change_id='c1' AND kind='land' ORDER BY id DESC LIMIT 1")
             .contains("queue_change")
     );
     assert!(
-        plan("UPDATE queue SET state='landed' WHERE candidate='abc' AND state<>'landed'")
+        plan("UPDATE queue SET outcome='landed' WHERE candidate='abc' AND outcome IS NULL")
             .contains("queue_candidate")
     );
-    assert!(plan("SELECT entry FROM reverts WHERE landing='abc'").contains("reverts_landing"));
     assert!(
-        plan("SELECT entry FROM rollbacks WHERE target='a' AND upto='b' ORDER BY entry")
-            .contains("rollbacks_target_upto")
+        plan("SELECT id FROM queue WHERE reverts='abc' AND outcome IS NULL")
+            .contains("queue_reverts")
+    );
+    assert!(
+        plan("SELECT id FROM queue WHERE target='a' AND upto='b' ORDER BY id")
+            .contains("queue_rollback")
+    );
+    assert!(
+        plan("SELECT by, decision FROM verdicts WHERE commit_sha='abc'")
+            .contains("verdicts_commit")
     );
     let conf_plan = plan("SELECT a, b FROM conflicts WHERE a='c1' OR b='c1'");
     assert!(conf_plan.contains("conflicts_b") && !conf_plan.contains("SCAN conflicts"));

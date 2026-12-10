@@ -98,7 +98,8 @@ fn expect_conditional_writes_and_removed_params_contract() {
     assert_eq!(repeat_second.code, 0, "{}", repeat_second.out);
     assert_eq!(repeat_second.json["added"], false);
 
-    // 7. Enqueue v2, then test `close` with `expect.queued`.
+    // 7. Enqueue v2 (with a hook so it stays queued), then test `close` with `expect.queued`.
+    lab.hook("cat > /dev/null; exit 0");
     let enq = lab.request(json!({"op": "enqueue", "change": change, "version": v2}));
     assert_eq!(enq.code, 0, "{}", enq.out);
     let entry_id = enq.json["entry"].as_i64().unwrap();
@@ -148,7 +149,7 @@ fn expect_conditional_writes_and_removed_params_contract() {
     assert_eq!(closed.code, 0, "{}", closed.out);
     assert_eq!(closed.json["state"], "closed", "{}", closed.out);
 
-    // 8. Removed request-id params & removed read ops all return `usage`.
+    // 8. Removed request-id params & removed ops all return `usage`.
     for removed in [
         json!({"op": "queue", "request_prefix": "up/"}),
         json!({"op": "cancel", "entry": entry_id, "if_request": "r1"}),
@@ -156,6 +157,9 @@ fn expect_conditional_writes_and_removed_params_contract() {
         json!({"op": "status", "change": change}),
         json!({"op": "show", "id": change}),
         json!({"op": "latest", "open": true}),
+        json!({"op": "entry", "entry": entry_id}),
+        json!({"op": "revert", "landing": main}),
+        json!({"op": "retry", "entry": entry_id}),
     ] {
         let r = lab.request(removed);
         assert_eq!(r.code, 1, "{}", r.out);
@@ -169,6 +173,7 @@ fn expect_conditional_writes_and_removed_params_contract() {
 #[test]
 fn a_publish_answer_is_the_change_as_it_is_once_done() {
     let lab = Lab::new("answers-publish");
+    lab.hook("cat > /dev/null; exit 0");
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");
     lab.set_line(&w1, "f.txt", 2, "one");
@@ -234,17 +239,21 @@ fn entry_returns_who_for_revert_and_rollback_without_removed_fields() {
     let base_main = lab.main();
     let (_w, _c, e1) = queued(&lab, "w1", 2, "two");
     let id1 = e1["entry"].as_i64().unwrap();
-    let q1 = lab.request(json!({"op": "entry", "entry": id1}));
+    let q1 = lab.request(json!({"op": "queue", "entry": id1}));
+    let q1_entry = &q1.json["entries"][0];
     for gone in ["live", "withdrawn", "replaced", "queued"] {
-        assert!(q1.json.get(gone).is_none(), "unexpected {gone}: {}", q1.out);
+        assert!(
+            q1_entry.get(gone).is_none(),
+            "unexpected {gone}: {}",
+            q1.out
+        );
     }
 
-    lab.ok(&lab.repo(), &["queue", "run"]);
     let landing_sha = lab.main();
 
     // Revert with explicit `who` -> entry returns `who`.
     let rev = lab.request(json!({
-        "op": "revert", "landing": landing_sha,
+        "op": "enqueue", "revert": landing_sha,
         "who": {"name": "rev-bot", "email": "rev@example.com"},
     }));
     assert_eq!(rev.code, 0, "{}", rev.out);
@@ -253,25 +262,24 @@ fn entry_returns_who_for_revert_and_rollback_without_removed_fields() {
     assert_eq!(rev.json["who"]["name"], "rev-bot", "{}", rev.out);
     assert_eq!(rev.json["who"]["email"], "rev@example.com", "{}", rev.out);
 
-    lab.ok(&lab.repo(), &["queue", "run"]);
-    let rev_done = lab.request(json!({"op": "entry", "entry": rev_id}));
-    assert_eq!(rev_done.json["state"], "landed", "{}", rev_done.out);
-    assert_eq!(rev_done.json["who"]["name"], "rev-bot", "{}", rev_done.out);
+    let rev_done = lab.request(json!({"op": "queue", "entry": rev_id}));
+    let rev_entry = &rev_done.json["entries"][0];
+    assert_eq!(rev_entry["state"], "landed", "{}", rev_done.out);
+    assert_eq!(rev_entry["who"]["name"], "rev-bot", "{}", rev_done.out);
 
     // Rollback with explicit `who` -> returns `who`.
     let (_w2, _c2, _e2) = queued(&lab, "w2", 4, "four");
-    lab.ok(&lab.repo(), &["queue", "run"]);
     let main_before_rb = lab.main();
     let rb = lab.request(json!({
-        "op": "revert", "to": base_main, "upto": main_before_rb,
+        "op": "enqueue", "to": base_main, "expect": {"main": main_before_rb},
         "who": {"name": "rb-bot", "email": "rb@example.com"},
     }));
     assert_eq!(rb.code, 0, "{}", rb.out);
     let rb_id = rb.json["entry"].as_i64().unwrap();
     assert_eq!(rb.json["kind"], "rollback", "{}", rb.out);
     assert_eq!(rb.json["who"]["name"], "rb-bot", "{}", rb.out);
-    lab.ok(&lab.repo(), &["queue", "run"]);
-    let rb_done = lab.request(json!({"op": "entry", "entry": rb_id}));
-    assert_eq!(rb_done.json["state"], "landed", "{}", rb_done.out);
-    assert_eq!(rb_done.json["who"]["name"], "rb-bot", "{}", rb_done.out);
+    let rb_done = lab.request(json!({"op": "queue", "entry": rb_id}));
+    let rb_entry = &rb_done.json["entries"][0];
+    assert_eq!(rb_entry["state"], "landed", "{}", rb_done.out);
+    assert_eq!(rb_entry["who"]["name"], "rb-bot", "{}", rb_done.out);
 }

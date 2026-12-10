@@ -178,14 +178,14 @@ fn an_interrupted_rollback_is_done_once() {
         let c2 = land(&lab, "w2", 8, "eight");
         lab.settle();
         let commits = lab.commits_on_main();
-        let id = ask_to(&lab, &start);
         let crashed = lab.run(
             &lab.repo(),
-            &["queue", "run"],
+            &["revert", "--no-wait", "--to", &start],
             &[("AIGIT_FAILPOINT", point), ("AIGIT_NO_RUNNER", "1")],
             None,
         );
         assert_eq!(crashed.code, 86, "{point}");
+        let id = lab.entries().last().unwrap()["entry"].as_i64().unwrap();
         run(&lab);
         assert_eq!(lab.entry(id)["state"], "landed", "{point}");
         assert_eq!(lab.commits_on_main(), commits + 1, "{point}: once");
@@ -213,7 +213,7 @@ fn one_landing_is_taken_back_by_its_commit_or_its_change() {
     assert_eq!(lab.main_line("f.txt", 8), "8");
 }
 
-// revert --to 退回主干不属于某个改动：排队记录与 cancel/retry 事件的 change 都是 null，不漏出 ""。
+// revert --to 退回主干不属于某个改动：排队记录与 enqueued/waiting/canceled 事件的 change 都是 null，不漏出 ""。
 #[test]
 fn cancel_and_retry_on_rollback_emit_null_change_never_empty_string() {
     let lab = Lab::new("to-null-change");
@@ -223,14 +223,14 @@ fn cancel_and_retry_on_rollback_emit_null_change_never_empty_string() {
     let go = hold_rollbacks(&lab);
 
     let id = ask_to(&lab, &start);
-    let queued_entry = lab.request(json!({"op": "entry", "entry": id})).json;
+    let queued_entry = lab.request(json!({"op": "queue", "entry": id})).json["entries"][0].clone();
     assert!(
         queued_entry["change"].is_null(),
         "rollback entry.change must be null: {queued_entry}"
     );
 
     run(&lab);
-    let waiting = lab.request(json!({"op": "entry", "entry": id})).json;
+    let waiting = lab.request(json!({"op": "queue", "entry": id})).json["entries"][0].clone();
     assert_eq!(waiting["state"], "waiting", "{waiting}");
 
     let retried = lab.quiet(&lab.repo(), &["queue", "retry", &id.to_string()]);
@@ -240,15 +240,18 @@ fn cancel_and_retry_on_rollback_emit_null_change_never_empty_string() {
     assert!(canceled["change"].is_null(), "{canceled}");
 
     let evs = lab.events();
-    let retry_ev = evs
+    let enq_ev = evs
         .iter()
-        .find(|e| e["kind"] == "enqueued" && e["data"]["entry"] == id && e["data"]["retry"] == true)
-        .expect("retry enqueued event");
-    assert!(retry_ev["change"].is_null(), "{retry_ev}");
-    assert!(
-        retry_ev["data"].get("who").is_none(),
-        "must not inject bogus null who for empty change: {retry_ev}"
-    );
+        .find(|e| e["kind"] == "enqueued" && e["data"]["entry"] == id)
+        .expect("enqueued event");
+    assert!(enq_ev["change"].is_null(), "{enq_ev}");
+    assert!(enq_ev["data"].get("who").is_none(), "{enq_ev}");
+
+    let wait_ev = evs
+        .iter()
+        .find(|e| e["kind"] == "waiting" && e["data"]["entry"] == id)
+        .expect("waiting event");
+    assert!(wait_ev["change"].is_null(), "{wait_ev}");
 
     let cancel_ev = evs
         .iter()
@@ -271,6 +274,7 @@ fn a_rollback_whose_upto_is_gone_from_main_is_rejected() {
     let middle = lab.main();
     land(&lab, "w2", 8, "eight");
     lab.settle();
+    lab.hook("cat > /dev/null; exit 0");
     let id = ask_to(&lab, &start);
     lab.git(&lab.repo(), &["update-ref", crate::common::MAIN, &middle]);
     run(&lab);
@@ -307,14 +311,17 @@ fn rollback_from_another_center_settles_matching_in_line_entries_by_target_and_u
     let l2 = lab.main();
     let _go = hold_rollbacks(&lab);
 
+    let e_canceled = ask_to(&lab, &start);
+    let canceled = lab.quiet(&lab.repo(), &["queue", "cancel", &e_canceled.to_string()]);
+    assert_eq!(canceled["state"], "canceled", "{canceled}");
+
     let e1 = ask_to(&lab, &start);
+    assert_ne!(e1, e_canceled);
     run(&lab);
     assert_eq!(lab.entry(e1)["state"], "waiting");
+    // Asking the same `(target, upto)` again deduplicates to the active entry.
     let e2 = ask_to(&lab, &start);
-    assert_eq!(lab.entry(e2)["state"], "queued");
-    let e3 = ask_to(&lab, &start);
-    let canceled = lab.quiet(&lab.repo(), &["queue", "cancel", &e3.to_string()]);
-    assert_eq!(canceled["state"], "canceled", "{canceled}");
+    assert_eq!(e2, e1);
 
     // Another center lands a rollback commit with a different SHA and matching (target, upto).
     let msg = format!(
@@ -329,12 +336,11 @@ fn rollback_from_another_center_settles_matching_in_line_entries_by_target_and_u
     advance_landings(&lab, &other);
 
     assert_eq!(lab.entry(e1)["state"], "landed", "{}", lab.entry(e1));
-    assert_eq!(lab.entry(e2)["state"], "landed", "{}", lab.entry(e2));
     assert_eq!(
-        lab.entry(e3)["state"],
+        lab.entry(e_canceled)["state"],
         "canceled",
         "already-ended entry must stay canceled: {}",
-        lab.entry(e3)
+        lab.entry(e_canceled)
     );
     for c in [&c1, &c2] {
         assert_eq!(lab.count("reverted", Some(c)), 1, "{c}");
@@ -372,8 +378,8 @@ fn rollback_counterexample_a_plain_git_commits_different_upto_not_missettled() {
     advance_landings(&lab, &rb_r1);
     assert_eq!(
         lab.entry(r2)["state"],
-        "waiting",
-        "R1(start, L1) must not settle R2(start, G2): {}",
+        "queued",
+        "R1(start, L1) must not settle R2(start, G2) (candidate rebuilt on new main): {}",
         lab.entry(r2)
     );
 
@@ -399,8 +405,8 @@ fn rollback_counterexample_a_plain_git_commits_different_upto_not_missettled() {
     advance_landings(&lab2, &rb_r1_2);
     assert_eq!(
         lab2.entry(r2_2)["state"],
-        "waiting",
-        "R1(start, G1) must not settle R2(start, G2): {}",
+        "queued",
+        "R1(start, G1) must not settle R2(start, G2) (candidate rebuilt on new main): {}",
         lab2.entry(r2_2)
     );
 }
@@ -437,8 +443,8 @@ fn rollback_counterexample_b_pre_reverted_landing_different_upto_not_missettled(
     advance_landings(&lab, &rb_r1);
     assert_eq!(
         lab.entry(r2)["state"],
-        "waiting",
-        "R1(start, L1) must not settle R2(start, Rev(L2)): {}",
+        "queued",
+        "R1(start, L1) must not settle R2(start, Rev(L2)) (candidate rebuilt on new main): {}",
         lab.entry(r2)
     );
 }

@@ -1,48 +1,38 @@
-//! Programs from outside that are asked or told something at a point: the
-//! file in `hooks/` for that point, and the plugins named for it in the
-//! configuration. One way to find them and one way to run them, whatever
-//! the point is.
-use crate::error::Result;
-use crate::platform;
-use crate::store::Store;
+//! Running external hook and plugin programs for `pre-land`, `on-event`,
+//! `status`, and `followCommand`. Lives in the CLI layer; the kernel never
+//! spawns external programs other than `git`.
+use super::locate;
+use aigit_core::error::Result;
+use aigit_core::{Store, git, locks, names as core_names, platform, queue};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
-pub use crate::hook_locate::{
-    PLUGIN_PATH_KEY, PluginPathProblem, PluginPathWarning, PluginPaths, events_key, find_plugin,
-    locate, plugin_paths, program_key,
-};
+pub use core_names::{bad_name_message, check_plain, plain};
+pub use locate::{events_key, find_plugin, locate, plugin_paths, program_key};
 
 /// More output than this from a program, and it is stopped.
 pub(crate) const OUTPUT_MAX: u64 = 4 << 20;
-/// While a program runs it is looked at this often, once it has run for a
-/// while. The first looks come sooner (`FIRST_LOOK`, then twice as long each
-/// time): the queue asks one program after another for every landing, and
-/// one that answers in a millisecond must not cost a whole step.
 const STEP: Duration = Duration::from_millis(20);
 const FIRST_LOOK: Duration = Duration::from_millis(1);
-/// How often it is asked whether the answer is still wanted.
 const STOP_EVERY: Duration = Duration::from_millis(200);
 
-/// Structured category of an infrastructure or protocol failure running a
-/// hook/plugin (as opposed to a normal hook decision such as test failure).
+/// Set for `pre-land` hook/plugin processes so callers know they run inside a pre-land check.
+pub const IN_HOOK: &str = "AIGIT_HOOK";
+
+/// Set for `status` plugin processes so calling `aigit status` inside does not recurse.
+pub const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
+
+/// Structured category of an infrastructure or protocol failure running a hook/plugin.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum InfraKind {
-    /// Hook file or plugin binary could not be found.
     NotFound,
-    /// Invalid plugin name or unreadable plugin configuration.
     BadConfig,
-    /// OS failed to start the hook process.
     Spawn,
-    /// Hook exceeded its time limit and was terminated.
     Timeout,
-    /// Hook exceeded `OUTPUT_MAX` and was terminated.
     Flood,
-    /// Hook returned an invalid JSON `decision`/`paths` or non-zero exit with `allow`/`pending`.
     BadAnswer,
-    /// Hook explicitly reported an infrastructure failure (`{"decision":"deny","infra":true}`).
     Infra,
 }
 
@@ -75,30 +65,8 @@ pub struct Program {
     pub path: std::result::Result<PathBuf, Missing>,
 }
 
-/// A plugin's name is one plain word: it becomes part of the name of a
-/// program, of a file and of a key in the database.
-pub fn plain(name: &str) -> bool {
-    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
-    name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(part)
-}
-
-/// Single invalid-name message shared by hooks, plugins, and holds.
-pub(crate) fn bad_name_message(label: &str, name: &str) -> String {
-    let shown = name.escape_debug();
-    format!("{label} {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头")
-}
-
-/// Validate a plain identifier (`plain(name)`), returning a `usage` error on failure.
-pub fn check_plain(label: &str, name: &str) -> Result<()> {
-    if plain(name) {
-        return Ok(());
-    }
-    crate::error::err("usage", bad_name_message(label, name))
-}
-
-/// Who there is for `point`, by name: "" for the file `hooks/<point>` if
-/// there is one, then every name under `key` in the configuration, in the
-/// order written there. A name written twice counts once.
+/// Who there is for `point`, by name: "" for `hooks/<point>` if present, then
+/// every unique name under `key` in config order.
 pub fn names(store: &Store, point: &str, key: &str) -> Result<Vec<String>> {
     let mut found = vec![];
     if platform::find_hook(&store.dir.join("hooks"), point).is_some() {
@@ -120,7 +88,7 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
     } else {
         vec![]
     };
-    let locate = |name: String| {
+    let locate_one = |name: String| {
         let path = if name.is_empty() {
             platform::find_hook(&store.dir.join("hooks"), point).ok_or_else(|| Missing {
                 kind: InfraKind::NotFound,
@@ -132,16 +100,40 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
                 message: bad_name_message(&format!("配置 {key} 里的名字"), &name),
             })
         } else {
-            crate::hook_locate::locate_with_dirs(Some(&store.git), &name, &dirs).map_err(
-                |mut why| {
-                    why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
-                    why
-                },
-            )
+            locate::locate_with_dirs(Some(&store.git), &name, &dirs).map_err(|mut why| {
+                why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
+                why
+            })
         };
         Program { name, path }
     };
-    Ok(list.into_iter().map(locate).collect())
+    Ok(list.into_iter().map(locate_one).collect())
+}
+
+/// Resolve one specific check program at `point` (`name == ""` for `hooks/<point>`,
+/// else plugin `name` configured under `key`).
+pub fn resolve_one(store: &Store, point: &str, key: &str, name: &str) -> Program {
+    let path = if name.is_empty() {
+        platform::find_hook(&store.dir.join("hooks"), point).ok_or_else(|| Missing {
+            kind: InfraKind::NotFound,
+            message: format!("hooks/{point} 不见了"),
+        })
+    } else if !plain(name) {
+        Err(Missing {
+            kind: InfraKind::BadConfig,
+            message: bad_name_message(&format!("配置 {key} 里的名字"), name),
+        })
+    } else {
+        let dirs = plugin_paths(&store.git).dirs;
+        locate::locate_with_dirs(Some(&store.git), name, &dirs).map_err(|mut why| {
+            why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
+            why
+        })
+    };
+    Program {
+        name: name.to_string(),
+        path,
+    }
 }
 
 /// How a program `name` (`""` for the hook file, else plugin name) is shown at `point`.
@@ -154,15 +146,10 @@ pub(crate) fn shown_name(name: &str, point: &str) -> String {
 }
 
 impl Program {
-    /// What to call it in messages.
     pub fn shown(&self, point: &str) -> String {
         shown_name(&self.name, point)
     }
 
-    /// The command that runs it at `point`, called as `called` says (its
-    /// environment, `Called::prepare`) for the repository `at`. The file in
-    /// `hooks/` is run as it is; a plugin is told the point as its first
-    /// argument.
     pub fn command(
         &self,
         point: &str,
@@ -179,13 +166,7 @@ impl Program {
     }
 }
 
-/// Set for a program asked how it stands for `aigit status`, and so for
-/// whatever it starts: an `aigit status` it runs does not ask the plugins
-/// again (which would ask it again).
-pub const IN_PLUGIN_STATUS: &str = "AIGIT_IN_PLUGIN_STATUS";
-
-/// Where a repository's things are, for a program run for it: its data
-/// directory and git's common directory. Plain paths, so threads share it.
+/// Where a repository's things are, for a program run for it.
 #[derive(Clone, Debug)]
 pub struct Places {
     pub data_dir: PathBuf,
@@ -201,62 +182,52 @@ impl Places {
     }
 }
 
-/// How a program from outside is called: one environment per way, set in
-/// one place (`docs/plugins/environment.md`).
+/// How an external program is called (`docs/plugins/environment.md`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Called {
-    /// Asked before a landing (holds `queue.lock`) or cancel (`stage: "cancel"`,
-    /// releases `aigit-work.lock`); `GIT_DIR` is the repository, `AIGIT_HOOK` says so.
+    /// Asked before a landing (runner holds `runner.lock`, no kernel lock held).
     PreLand,
     /// Told of events (holds `event.lock`).
     OnEvent,
     /// Asked how it stands, for `aigit status` (holds no locks).
     Status,
-    /// Asked to bring main into a work directory's files
-    /// (`aigit.followCommand`): holds `aigit-work.lock` (plus `spread.lock` via `spread`).
+    /// Asked to bring main into a work directory's files (`aigit.followCommand`).
     Follow,
 }
 
-/// The environment of a plugin run as `aigit [-C <dir>] <name> …`: the
-/// caller's, with `AIGIT_EXE` and without `AIGIT_DIR` (one left from whoever
-/// ran this aigit would name another repository than the one the plugin
-/// finds from where it runs). When `-C <dir>` was given (`switched_dir`),
-/// git location variables are cleared too so the plugin targets `<dir>`
-/// instead of a caller's `GIT_DIR`.
+/// Environment for an external subcommand `aigit [-C <dir>] <name> …`.
 pub fn as_command(cmd: &mut Command, switched_dir: bool) {
     if let Ok(exe) = std::env::current_exe() {
         cmd.env("AIGIT_EXE", exe);
     }
     cmd.env_remove("AIGIT_DIR");
     if switched_dir {
-        for key in crate::git::LOCATION_VARS {
+        for key in git::LOCATION_VARS {
             cmd.env_remove(key);
         }
     }
 }
 
 impl Called {
-    /// Set `cmd`'s environment for this way of calling. Every way gets
-    /// `AIGIT_EXE`, the aigit that started it.
     pub fn prepare(self, cmd: &mut Command, at: &Places) {
         if let Ok(exe) = std::env::current_exe() {
             cmd.env("AIGIT_EXE", exe);
         }
-        for key in crate::git::LOCATION_VARS {
+        for key in git::LOCATION_VARS {
             cmd.env_remove(key);
         }
         cmd.env("AIGIT_DIR", &at.data_dir)
-            .env_remove(crate::queue::IN_HOOK)
-            .env_remove(crate::git::NESTED)
+            .env_remove(IN_HOOK)
+            .env_remove(git::NESTED)
             .env_remove(IN_PLUGIN_STATUS)
-            .env_remove(crate::locks::ENV);
-        if let Some(locks) = crate::locks::export_env() {
-            cmd.env(crate::locks::ENV, locks);
+            .env_remove(locks::ENV);
+        if let Some(held) = locks::export_env() {
+            cmd.env(locks::ENV, held);
         }
         match self {
             Called::PreLand => {
                 cmd.env("GIT_DIR", &at.common)
-                    .env(crate::queue::IN_HOOK, crate::queue::POINT);
+                    .env(IN_HOOK, queue::PRE_LAND_HOOK);
             }
             Called::Status => {
                 cmd.env(IN_PLUGIN_STATUS, "1");
@@ -266,18 +237,14 @@ impl Called {
     }
 }
 
-/// Where a run keeps what goes in and comes out: a file named `name` (and
-/// endings) in the data directory's `tmp/`.
+/// Where a run keeps what goes in and comes out in `<data_dir>/tmp/`.
 pub fn scratch(data_dir: &Path, name: &str) -> Result<PathBuf> {
     let dir = data_dir.join("tmp");
     fs::create_dir_all(&dir)?;
     Ok(dir.join(name))
 }
 
-/// Remove what a run that was killed left in `tmp/`: the files whose name
-/// starts with `prefix`, those not touched for `older` at least. Called by
-/// whoever holds the lock that only such runs take, so none of them is
-/// still at work.
+/// Remove orphaned scratch files matching `prefix` older than `older` from `<data_dir>/tmp/`.
 pub fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
     let Ok(list) = fs::read_dir(data_dir.join("tmp")) else {
         return;
@@ -295,26 +262,21 @@ pub fn sweep(data_dir: &Path, prefix: &str, older: Duration) {
     }
 }
 
-/// How a run ended.
+/// How an external program run ended.
 pub enum Ran {
     Exited {
         status: ExitStatus,
         stdout: String,
         stderr: String,
     },
-    /// It could not be started.
     NoStart(String),
     Timeout,
-    /// It wrote more than `OUTPUT_MAX`.
     Flood,
-    /// `stop` said the answer is no longer wanted.
     Stopped,
 }
 
-/// Run `cmd` with `input` on its standard input and wait for it, `limit` at
-/// most. What it writes goes to files named after `scratch` (removed again)
-/// and is bounded. `stop` is asked now and then whether the answer is still
-/// wanted. Whatever ends the wait early ends the program and what it started.
+/// Run `cmd` with `input` on stdin, bounded output (`OUTPUT_MAX`), timeout `limit`,
+/// and periodic cancellation poll `stop`.
 pub fn run(
     mut cmd: Command,
     scratch: &Path,
@@ -339,7 +301,7 @@ pub fn run(
         .stderr(File::create(&errf)?);
     platform::own_group(&mut cmd);
     let spawned = cmd.spawn();
-    drop(cmd); // it holds the three files open
+    drop(cmd);
     let mut child = match spawned {
         Ok(c) => c,
         Err(err) => {
@@ -397,9 +359,6 @@ pub fn run(
 }
 
 impl Ran {
-    /// Why a run that ended otherwise than with success did not do: `None`
-    /// for success. `limit` is the time it had; `max` how much of what it
-    /// said to keep.
     pub fn failure(&self, limit: Duration, max: usize) -> Option<String> {
         match self {
             Ran::Exited { status, .. } if status.success() => None,
@@ -473,7 +432,7 @@ mod tests {
                 .collect()
         };
         let doc_git = extract("- **指路的 git 变量");
-        let code_git: Vec<String> = crate::git::LOCATION_VARS
+        let code_git: Vec<String> = git::LOCATION_VARS
             .iter()
             .map(|s| (*s).to_string())
             .collect();
@@ -485,10 +444,10 @@ mod tests {
         let doc_hook = extract("- **hook 与隔离上下文变量");
         let code_hook = vec![
             "AIGIT_DIR".to_string(),
-            crate::queue::IN_HOOK.to_string(),
-            crate::git::NESTED.to_string(),
+            IN_HOOK.to_string(),
+            git::NESTED.to_string(),
             IN_PLUGIN_STATUS.to_string(),
-            crate::locks::ENV.to_string(),
+            locks::ENV.to_string(),
         ];
         assert_eq!(
             code_hook, doc_hook,

@@ -1,8 +1,7 @@
-//! Lock-layer nested-invocation guard (`AIGIT_LOCKS`) and releasing
-//! `aigit-work.lock` around `stage: "cancel"` (`docs/core/main-branch.md`, W10).
+//! Lock-layer nested-invocation guard (`AIGIT_LOCKS`)
+//! (`docs/core/main-branch.md`, W10).
 //!
-//! Covers the 3×3 matrix:
-//! `{pre-land, stage: cancel, followCommand}` × `{status, publish, queue wait}`:
+//! Covers `{pre-land, followCommand, on-event}` × `{status, publish, queue wait, plugin run}`:
 //! every combination must either succeed immediately or fail immediately with
 //! `nested` naming the held lock and holder PID — never wait until timeout.
 mod common;
@@ -68,7 +67,7 @@ fn pre_land_hook_matrix_status_publish_succeed_and_queue_wait_returns_nested() {
     assert_eq!(wt["error"], "nested", "{wt}");
     let msg = wt["message"].as_str().unwrap_or("");
     assert!(
-        msg.contains("queue.lock") && msg.contains("PID"),
+        msg.contains("runner.lock") && msg.contains("PID"),
         "nested error must name lock and holder PID: {wt}"
     );
     lab.settle();
@@ -168,89 +167,6 @@ fn follow_command_matrix_self_dir_returns_nested_and_queue_wait_succeeds() {
         wt["ok"], true,
         "queue wait on settled entry in followCommand must succeed: {wt}"
     );
-}
-
-#[test]
-fn stage_cancel_hook_releases_workdir_lock_across_close_new_and_abandon() {
-    let lab = Lab::new("nested-cancel");
-    let repo = lab.repo();
-    lab.git(&repo, &["config", "aigit.hookTimeout", "10"]);
-
-    let st_out = lab.root.join("cancel-status.json");
-    let pub_out = lab.root.join("cancel-publish.json");
-    let wait_out = lab.root.join("cancel-wait.json");
-    let target_file = lab.root.join("cancel-target");
-    let aigit = common::AIGIT;
-
-    // Plugin answers `pending` with `ask_cancel: true` on land, and on `stage: "cancel"`
-    // runs status, publish (on the same workdir!), and queue wait (on the waiting entry),
-    // then allows the cancel.
-    let plugin_body = format!(
-        "in=$(cat)\n\
-         case \"$in\" in\n\
-           *'\"stage\":\"cancel\"'*)\n\
-             dir=$(cat '{target}')\n\
-             eid=$(printf '%s' \"$in\" | sed -n 's/.*\"entry\":\\([0-9]*\\).*/\\1/p')\n\
-             '{aigit}' -C \"$dir\" --json status --no-plugins > '{st}' 2>&1 || true\n\
-             '{aigit}' -C \"$dir\" --json publish > '{pub}' 2>&1 || true\n\
-             '{aigit}' -C '{repo}' --json queue wait \"$eid\" --timeout 5 > '{wait}' 2>&1 || true\n\
-             echo '{{\"decision\":\"allow\"}}'\n\
-             exit 0\n\
-             ;;\n\
-           *)\n\
-             echo '{{\"decision\":\"pending\",\"reason\":\"remote\",\"ask_cancel\":true}}'\n\
-             exit 0\n\
-             ;;\n\
-         esac\n",
-        target = target_file.display(),
-        repo = repo.display(),
-        st = st_out.display(),
-        pub = pub_out.display(),
-        wait = wait_out.display(),
-    );
-    lab.plugin("gate", &plugin_body);
-    lab.quiet(&repo, &["plugin", "add", "gate", "--pre-land"]);
-
-    for (name, cmd) in [
-        ("w-close", &["close"][..]),
-        ("w-new", &["new", "next"][..]),
-        ("w-abandon", &["abandon"][..]),
-    ] {
-        let w = lab.connect(name);
-        fs::write(&target_file, w.to_str().unwrap()).unwrap();
-        lab.set_line(&w, "f.txt", 2, name);
-        lab.quiet(&w, &["land", "--no-wait"]);
-        lab.quiet(&repo, &["queue", "run"]);
-
-        let _ = fs::remove_file(&st_out);
-        let _ = fs::remove_file(&pub_out);
-        let _ = fs::remove_file(&wait_out);
-
-        let start = Instant::now();
-        let r = lab.quiet(&w, cmd);
-        assert!(
-            start.elapsed() < Duration::from_secs(6),
-            "{name} ({cmd:?}) deadlocked in stage:cancel (took {:?}): {r}",
-            start.elapsed()
-        );
-
-        let st = read_json(&st_out);
-        assert_eq!(
-            st["ok"], true,
-            "{name}: status in cancel hook must succeed: {st}"
-        );
-        let pb = read_json(&pub_out);
-        assert_eq!(
-            pb["ok"], true,
-            "{name}: publish in cancel hook must succeed: {pb}"
-        );
-        let wt = read_json(&wait_out);
-        // Entry is manual `waiting` (auto: false), so queue wait returns immediately with entry state waiting.
-        assert_eq!(
-            wt["entry"]["state"], "waiting",
-            "{name}: queue wait in cancel hook must return immediately without nested/timeout: {wt}"
-        );
-    }
 }
 
 #[test]

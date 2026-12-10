@@ -291,6 +291,7 @@ fn finished_changes_stay_unbound_without_events_and_odd_origins_refused() {
 #[test]
 fn gone_directory_with_queued_landing_and_stream_once() {
     let lab = Lab::new("bind-gone-queued-stream");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");

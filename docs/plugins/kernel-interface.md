@@ -6,19 +6,17 @@
 
 | `op` | 做什么 | 谁在用 |
 |---|---|---|
-| `main` | 读主干、最新事件序号 `last_event`、机器号 `machine`、合并规则指纹 `merge_rules` 与 `mirror` 状态 | `aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
+| `main` | 读主干、最新事件序号 `last_event`、在排想落数 `wanted`、机器号 `machine`、合并规则指纹 `merge_rules` 与 `mirror` 状态 | `aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
 | `changes` | 统一读改动：按 `ids`、`open: true` 或 `all: true` 三选一，按 `with`（`versions`/`conflicts`/`landings`/`queue`/`dir`）附明细，可同快照带 `events` | `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`、`aigit-web`、`aigit-plugin-kit`、命令行 |
 | `events` | 按序号、`change`、`kinds`/`exclude` 读取事件 | `aigit-plugin-kit`、命令行（`events`/`plugin run`） |
-| `queue` | 列出队列里在排或全部请求 | `aigit-web`、命令行（`queue ls`） |
-| `entry` | 按队列号 `entry` 查一条排队记录 | `aigit-web`、命令行（`queue wait`） |
+| `queue` | 列出队列里未结束或全部（`all: true`）想落，或按 `entry` 查单条；每条带 `checks` 与现算的 `state` | `aigit-web`、命令行（`queue ls`/`queue wait`/`queue run`） |
 | `merge` | 按内核唯一合并规则把工作目录树与主干三方合并 | 命令行（`sync`/`merge`） |
 | `publish` | 记下改动的新版本、基线、标题、标签、来源目录 `dir` 与 `head`；支持 `expect.latest` 条件写 | 命令行（`publish`）；`aigit-agent` 等经命令行 |
-| `close` | 关闭改动；支持 `expect.queued: false` 条件写（有在排落地时报 `changed`） | `aigit-web`、命令行（`close`/`abandon`） |
-| `enqueue` | 把改动的某版排进落地队列（可带 `files`） | `aigit-agent`、`aigit-web`、命令行（`land`） |
-| `revert` | 排队撤回单次落地（`landing`/`change`）或把主干退回到指定提交（`to`/`upto`） | 命令行（`revert`） |
-| `cancel` | 取消队列里尚未开始落地的请求（按 `entry`） | `aigit-web`、命令行（`queue cancel`） |
-| `retry` | 让停在一边等（`waiting`）的排队请求重新入队问 hook | `aigit-web`、命令行（`queue retry`） |
-| `advance` | 把队列外用 git 做的提交并进主干（主干只往前加） | `aigit-plugin-kit`、命令行（`mirror::intake`） |
+| `close` | 关闭改动并在锁内取消该改动未结束的落地想落；支持 `expect.queued: false` 条件写 | `aigit-web`、命令行（`close`/`abandon`） |
+| `enqueue` | 排入想落：落一版（`change`+`version`，可带 `files`）、撤回一次落地（`revert`）、或退回主干（`to`+必填 `expect.main`）；写后看一遍队列 | `aigit-agent`、`aigit-web`、命令行（`land`/`revert`） |
+| `cancel` | 取消尚未结束的想落（按 `entry`，支持 `expect.version` 条件写） | `aigit-web`、命令行（`queue cancel`） |
+| `verdict` | 写下或撤掉（`decision: null`）一个检查对某个提交的结论（`pass`/`fail`/`pending`）；回答 `used` 并看一遍队列 | 命令行（`queue run`/`queue retry`）、外部检查程序 |
+| `advance` | 把队列外用 git 做的提交并进主干（主干只往前加），支持 `expect.main` 条件写，写后看一遍队列 | `aigit-plugin-kit`、命令行（`mirror::intake`） |
 
 ## `changes` 的回答
 
@@ -41,10 +39,12 @@
 | `versions` | `with` 含 `versions` | 全部版本对象列表（按 `seq` 升序，字段同 `latest`） |
 | `conflicts` | `with` 含 `conflicts` | 当前冲突列表（`with`/`with_title`/`with_name`/`who`/`with_who`/`opened_seq`/`paths`） |
 | `landings` | `with` 含 `landings` | 全部落地记录（含已撤回，按落地顺序：`version`/`main_commit`/`reverted`/`who`/`head`） |
-| `queue` | `with` 含 `queue` | 最近一条 `land` 排队记录对象（不含 `request_id`）或 `null` |
+| `queue` | `with` 含 `queue` | 最近一条 `land` 排队记录对象（含 `checks`）或 `null` |
 | `dir` | `with` 含 `dir` | 来源目录 `{"machine","path","git_dir","id","gone"}` 或 `null`（`gone` 由命令行层补上） |
 
 ## 配置（`aigit.*`）
+
+（`aigit.hookTimeout`、`aigit.reaskAfter`、`aigit.queueAlarm` 只由命令行读，内核不读。）
 
 | 配置项 | 做什么 | 默认值 |
 |---|---|---|
@@ -52,10 +52,10 @@
 | `aigit.name` | 版本的作者名 | git `user.name` 或登录名 |
 | `aigit.email` | 版本的作者邮箱 | git `user.email` 或 `<name>@aigit.local` |
 | `aigit.machineName` | 这台机器给人看的名字（三段名字的机器段） | 本机主机名 |
-| `aigit.preLand` | 落地前被问的插件名列表（多值） | 空 |
-| `aigit.hookTimeout` | `pre-land` 程序单次超时秒数 | `3600` |
-| `aigit.reaskAfter` | `waiting` 超过多少秒由内核兜底重问（`0` 不重问） | `600` |
-| `aigit.queueAlarm` | 请求排上队超过多少秒记 `queue_alarm`（`0` 不报） | `1800` |
+| `aigit.preLand` | 落地前要看结论的检查名列表（多值） | 空 |
+| `aigit.hookTimeout` | 命令行运行 `pre-land` 程序单次超时秒数 | `3600` |
+| `aigit.reaskAfter` | 命令行后台程序对 `pending` 结论过多少秒重问（`0` 不重问） | `600` |
+| `aigit.queueAlarm` | `aigit status` 现算报警：排上队超过多少秒列出（`0` 不报） | `1800` |
 | `aigit.onEvent` | 接收事件投递的插件名列表（多值） | 空 |
 | `aigit.eventTimeout` | `on-event` 单次投递超时秒数 | `60` |
 | `aigit.eventRetry` | `on-event` 失败后首次退避重试秒数（指数加倍至一小时） | `60` |
@@ -72,15 +72,14 @@
 
 ## 错码
 
-- `changed`：带 `expect` 的条件写与现状不符（`publish` 的 `expect.latest`、`close` 的 `expect.queued`），`data` 用和 `expect` 相同的键给出当前值（原 `stale` 及 `previous`/`unless_queued` 已去掉）。
+- `changed`：带 `expect` 的条件写与现状不符（`publish` 的 `expect.latest`、`close` 的 `expect.queued`、`enqueue` 退回的 `expect.main`、`advance` 的 `expect.main`、`cancel` 的 `expect.version`），`data` 用和 `expect` 相同的键给出当前值；`expect` 里写不存在的提交也报 `changed`。
 - `protocol`：协议号不是 `2`（`data` 带 `protocol`、`oldest: 2`、`newest: 2`）。
-- `usage`：缺字段、类型不对、写了不认识的 `with`/`expect` 键，或传了已去掉的参数（`request_id`、`previous`、`unless_queued`、`if_request`、`request_prefix`；原错码 `request_reused`、`request_unknown`、`withdrawn` 已去掉）。
-- `upto_stale`：`op: "revert"` 带 `to` 与 `upto` 退回主干时，中心主干已经不是 `upto`（`data` 带 `upto`、`main`）。这个请求的 `upto` 固定，重发不会成功，调用方应同步后重新发起。
-- `main_moved`：只表示“主干在并发写入或落地时动了，再试一次”——`op: "advance"` 比较交换试满返回此错码；队列落地试满 `MAX_ATTEMPTS` 结束为 `rejected` / `main_moved` 时，在 `detail` 里带 `infra: true`，表示基础设施没赶上而非内容不行。
+- `usage`：缺字段、类型不对、写了不认识的 `with`/`expect` 键，或传了已去掉的操作或参数（`entry`/`revert`/`retry`、`request_id`/`previous`/`unless_queued`/`if_request`/`request_prefix`/`base`/`upto`）。
+- `main_moved`：`op: "advance"` 比较交换试满仍遇并发移动主干时返回，提示重发。
 
 ## 落地提交说明行
 
 - `Aigit-Change`、`Aigit-Version`：落地提交对应的改动号与版本提交号，核对主干时按 `(change, version)` 把未结束的本机落地条目记成 `landed`。
-- `Aigit-Revert`：撤回提交或退回主干提交撤回的落地提交号，核对主干时按 `landing` 把未结束的本机撤回条目记成 `landed`。
-- `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回主干提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把未结束的本机退回条目都记成 `landed`。
+- `Aigit-Revert`：撤回提交或退回主干提交撤回的落地提交号，单个撤回提交在核对主干时按 `landing` 把未结束的本机撤回条目记成 `landed`。
+- `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回主干提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把未结束的本机退回条目记成 `landed`。
 - `op: "advance"` 一律拒绝携带以上五种说明行的外来提交（`landing_outside`）。

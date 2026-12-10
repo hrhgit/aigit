@@ -223,6 +223,7 @@ fn a_directory_half_way_through_something_is_left_alone() {
 #[test]
 fn a_directory_whose_landing_is_waiting_is_left_alone() {
     let lab = Lab::new("s-queued");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "two");
@@ -288,6 +289,7 @@ fn a_directory_whose_landing_is_waiting_is_left_alone() {
 #[test]
 fn a_directory_whose_command_waits_for_its_landing_is_left_to_it() {
     let lab = Lab::new("s-waiting");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let start = lab.main();

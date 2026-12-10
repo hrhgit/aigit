@@ -55,8 +55,6 @@ fn conflict_line(c: &Value) -> String {
 fn entry_state(state: &str) -> &str {
     match state {
         "queued" => "排队中",
-        "asking" => "在问 hook",
-        "landing" => "正在落地",
         "waiting" => "hook 说还要等",
         "landed" => "已落地",
         "rejected" => "被退回",
@@ -461,9 +459,6 @@ pub(crate) fn work_text(r: &Value) -> String {
 }
 
 pub(crate) fn land_text(v: &Value) -> String {
-    if v["error"] == "held" {
-        return s(&v["message"]).to_string();
-    }
     let e = &v["entry"];
     match s(&e["state"]) {
         "landed" => {

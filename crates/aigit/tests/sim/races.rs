@@ -51,8 +51,9 @@ pub fn inject_pause_race(
 }
 
 fn race_claim(sim: &mut SimState, gate: &Path, race: PauseRace) -> Result<(), String> {
-    // Drain pre-existing `queued` entries so our prep entry is paused at `claim`
-    // (any `waiting` entries remain in place).
+    // Drain pre-existing `queued` entries, then temporarily install a gated
+    // `pre-land` hook so our prep entry pauses mid-check while we race in-place
+    // replacement or cancel against `queue run`.
     let _ = sim.lab.run(
         &sim.lab.repo(),
         &["queue", "run"],
@@ -60,18 +61,25 @@ fn race_claim(sim: &mut SimState, gate: &Path, race: PauseRace) -> Result<(), St
         None,
     );
     sim.record_main();
+    let hook_path = sim.lab.data().join("hooks").join("pre-land");
+    let prev_hook = fs::read_to_string(&hook_path).ok();
+    sim.lab.hook(&format!(
+        "cat > /dev/null\n\
+         if [ ! -f '{g}/seen' ]; then\n\
+           : > '{g}/seen'\n\
+           : > '{g}/reached'\n\
+           while [ ! -f '{g}/go' ]; do sleep 0.02; done\n\
+         fi\n\
+         exit 0\n",
+        g = gate.display()
+    ));
     let entry_id = sim.enqueue_clean_prep("race-claim-1")?;
-    let pause = format!("claim={}", gate.display());
     let repo = sim.lab.repo();
     let prep_path = sim.prep_wd();
     let (reached, res) = std::thread::scope(|s| {
         let runner = s.spawn(|| {
-            sim.lab.run(
-                &repo,
-                &["queue", "run"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
-                None,
-            )
+            sim.lab
+                .run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None)
         });
         let reached = wait_gate_reached(gate, || runner.is_finished());
         if reached {
@@ -96,10 +104,19 @@ fn race_claim(sim: &mut SimState, gate: &Path, race: PauseRace) -> Result<(), St
         release_gate_until(gate, || runner.is_finished());
         (reached, runner.join().unwrap())
     });
+    match prev_hook {
+        Some(prev) => {
+            let body = prev.strip_prefix("#!/bin/sh\n").unwrap_or(&prev);
+            sim.lab.hook(body);
+        }
+        None => {
+            let _ = fs::remove_file(&hook_path);
+        }
+    }
     sim.sync_recorded_from_db();
     sim.record_main();
     if !reached {
-        return Err(format!("pause point `claim` never reached for {race:?}"));
+        return Err(format!("hook gate never reached for {race:?}"));
     }
     if res.code != 0 {
         return Err(format!(
@@ -112,9 +129,15 @@ fn race_claim(sim: &mut SimState, gate: &Path, race: PauseRace) -> Result<(), St
 }
 
 fn race_main_read(sim: &mut SimState, gate: &Path, crash_lander: bool) -> Result<(), String> {
-    sim.enqueue_clean_prep("race-main-read")?;
+    let has_hook = sim.lab.data().join("hooks").join("pre-land").exists();
+    if has_hook {
+        sim.enqueue_clean_prep("race-main-read")?;
+    }
     let pause = format!("main_read={}", gate.display());
     let repo = sim.lab.repo();
+    let prep_path = sim.prep_wd();
+    sim.req_seq += 1;
+    let seq = sim.req_seq;
     let (reached, lander_code, res) = std::thread::scope(|s| {
         let reader = s.spawn(|| {
             sim.lab.run(
@@ -130,18 +153,28 @@ fn race_main_read(sim: &mut SimState, gate: &Path, crash_lander: bool) -> Result
         let reached = wait_gate_reached(gate, || reader.is_finished());
         let mut lander_code = 0;
         if reached {
-            with_forced_allow(&sim.lab, || {
-                let envs: &[(&str, &str)] = if crash_lander {
-                    &[("AIGIT_FAILPOINT", "after_land"), ("AIGIT_NO_RUNNER", "1")]
-                } else {
-                    &[("AIGIT_NO_RUNNER", "1")]
-                };
-                lander_code = sim.lab.run(&repo, &["queue", "run"], envs, None).code;
-            });
+            let envs: &[(&str, &str)] = if crash_lander {
+                &[("AIGIT_FAILPOINT", "after_land"), ("AIGIT_NO_RUNNER", "1")]
+            } else {
+                &[("AIGIT_NO_RUNNER", "1")]
+            };
+            if has_hook {
+                with_forced_allow(&sim.lab, || {
+                    lander_code = sim.lab.run(&repo, &["queue", "run"], envs, None).code;
+                });
+            } else {
+                sim.lab
+                    .write(&prep_path, "prep.txt", &format!("race-main-read-{seq}\n"));
+                lander_code = sim
+                    .lab
+                    .run(&prep_path, &["land", "--no-wait"], envs, None)
+                    .code;
+            }
         }
         release_gate_until(gate, || reader.is_finished());
         (reached, lander_code, reader.join().unwrap())
     });
+    sim.sync_recorded_from_db();
     sim.record_main();
     if !reached {
         return Err("pause point `main_read` never reached".to_string());

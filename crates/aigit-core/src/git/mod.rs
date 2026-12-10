@@ -11,7 +11,7 @@ pub(crate) mod tree_edit;
 mod write;
 
 pub(crate) use config::{normalize_config_key, parse_bool};
-pub(crate) use exec::LOCATION_VARS;
+pub use exec::LOCATION_VARS;
 pub use exec::{Out, RawOut};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;

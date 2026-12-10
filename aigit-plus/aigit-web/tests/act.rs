@@ -461,7 +461,7 @@ fn runner_kicked_by_ordinary_aigit_command_finds_plugin_via_plugin_path() {
     let kicked = lab.aigit(&repo, &["ls"]);
     assert!(kicked["changes"].is_array(), "{kicked}");
 
-    let ask = json!({"protocol": 2, "op": "entry", "entry": entry_id}).to_string();
+    let ask = json!({"protocol": 2, "op": "queue", "entry": entry_id}).to_string();
     let final_entry = aigit_plugin_kit::testing::wait_for_ok(
         "普通 aigit 命令踢起的处理程序通过 aigit.pluginPath 完成落地",
         || {
@@ -472,11 +472,12 @@ fn runner_kicked_by_ordinary_aigit_command_finds_plugin_via_plugin_path() {
                 &no_runner,
                 Some(ask.as_bytes()),
             );
-            let st = res.json["state"].as_str().unwrap_or("");
-            if matches!(st, "queued" | "asking" | "landing") {
+            let entry = res.json["entries"][0].clone();
+            let st = entry["state"].as_str().unwrap_or("");
+            if st == "queued" {
                 Err(format!("state={st} {}", res.json))
             } else {
-                Ok(res.json)
+                Ok(entry)
             }
         },
     );

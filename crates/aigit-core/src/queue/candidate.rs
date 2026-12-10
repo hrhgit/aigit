@@ -1,8 +1,7 @@
-//! What a request comes to on main as it is now: a version landed, a
-//! landing taken back, main put back to a commit (`rollback.rs`).
+//! Building a candidate commit on `main` for one active queue entry
+//! (`land`, `revert`, or `rollback`).
 use super::order::newer_than;
-use super::rollback;
-use super::runner::{Entry, finish, try_land};
+use super::rollback::{self, Back};
 use super::{Kind, title};
 use crate::error::{Result, err};
 use crate::git::Merge;
@@ -10,26 +9,73 @@ use crate::merges;
 use crate::message;
 use crate::names::{self, Who};
 use crate::publish::VersionSnap;
-use crate::store::{Store, column, one, parsed, row};
+use crate::store::{Store, column, now, one, parsed, row};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub(super) struct Version {
-    pub(super) latest: VersionSnap,
-    pub(super) head: Option<String>,
-    pub(super) who: Who,
-    pub(super) title: String,
-    pub(super) labels: Value,
+/// One active (`outcome IS NULL`) row from `queue`.
+#[derive(Clone, Debug)]
+pub(super) struct ActiveEntry {
+    pub id: i64,
+    pub kind: Kind,
+    pub change: String,
+    pub version: String,
+    pub reverts: Option<String>,
+    pub target: Option<String>,
+    pub upto: Option<String>,
+    pub who: Option<Who>,
+    pub message: String,
+    pub files: i64,
+    pub candidate: Option<String>,
+    pub main_at: Option<String>,
+}
+
+impl ActiveEntry {
+    pub(super) fn said_of(&self) -> Option<&str> {
+        match self.kind {
+            Kind::Rollback => None,
+            Kind::Land | Kind::Revert => Some(self.change.as_str()).filter(|c| !c.is_empty()),
+        }
+    }
+
+    /// Version commit consulted for version-level verdicts (`None` for revert/rollback).
+    pub(super) fn version_for_verdict(&self) -> Option<&str> {
+        (self.kind == Kind::Land && !self.version.is_empty()).then_some(self.version.as_str())
+    }
+}
+
+/// Content and commit metadata for a freshly merged candidate.
+pub(crate) struct Made {
+    pub merged: Merge,
+    pub message: String,
+    pub who: Who,
+    pub always: bool,
+}
+
+/// Outcome of Step 1 (`ensureCand`) when building a new candidate on `main`.
+pub(super) enum BuildOutcome {
+    Ready(String),
+    Ended {
+        outcome: &'static str,
+        reason: &'static str,
+        detail: Value,
+    },
+}
+
+struct Version {
+    latest: VersionSnap,
+    head: Option<String>,
+    who: Who,
+    title: String,
+    labels: Value,
 }
 
 impl Version {
-    /// The version entry `e` asks for, as it was published; none when this
-    /// center does not know it.
-    fn read(db: &Connection, e: &Entry) -> Result<Option<Version>> {
+    fn read(db: &Connection, change: &str, version: &str) -> Result<Option<Version>> {
         let sql =
             "SELECT seq, tree, base, name, email, machine, machine_id, agent, title, labels, head
-                   FROM versions WHERE commit_sha=?1";
+             FROM versions WHERE commit_sha=?1";
         type VersionRow = (
             i64,
             String,
@@ -43,13 +89,13 @@ impl Version {
             String,
             Option<String>,
         );
-        let found = row::<VersionRow>(db, sql, [&e.version])?;
+        let found = row::<VersionRow>(db, sql, [version])?;
         Ok(found.map(
             |(seq, tree, base, name, email, machine, machine_id, agent, title, labels, head)| {
                 Version {
                     latest: VersionSnap {
-                        change: e.change.clone(),
-                        version: e.version.clone(),
+                        change: change.to_string(),
+                        version: version.to_string(),
                         seq,
                         tree,
                         base,
@@ -68,136 +114,210 @@ impl Version {
             },
         ))
     }
-
-    /// For a request that lands no version that was published (one that
-    /// takes something back): only its base is known, and it is aigit's.
-    fn bare(e: &Entry, base: String, who: Who) -> Version {
-        let (change, version) = (e.change.clone(), e.version.clone());
-        Version {
-            latest: VersionSnap {
-                change,
-                version,
-                seq: 0,
-                tree: String::new(),
-                base,
-            },
-            head: None,
-            who,
-            title: String::new(),
-            labels: json!({}),
-        }
-    }
 }
 
-/// Take up queued entry `id`: make what it asks for on main as it is now,
-/// and go on to ask about it and land it (`runner::try_land`), or end it.
-pub(super) fn step(store: &Store, id: i64) -> Result<()> {
-    let (main, _) = store.record_main()?;
-    let db = &store.db;
-    let sql = "SELECT change_id, version, message, attempts, COALESCE(files, 0), kind FROM queue
-               WHERE id=?1 AND state='queued'";
-    let Some(e) = Entry::read(db, sql, id)? else {
-        return Ok(()); // landed or canceled meanwhile
-    };
-    let main_tree = store.git.tree_of(&main)?;
-    let on = On {
-        main: &main,
-        tree: &main_tree,
-    };
-    match e.kind {
-        Kind::Land => {
-            let version = Version::read(db, &e)?;
-            land_version(store, &e, version, on)
-        }
-        Kind::Revert => {
-            let Some((landing, who)): Option<(String, Option<String>)> =
-                row(db, "SELECT landing, who FROM reverts WHERE entry=?1", [id])?
-            else {
-                return err("db", format!("排队记录 {id} 缺少撤回信息"));
-            };
-            let version = Version::read(db, &e)?;
-            let who = who.and_then(|s| Who::from_json(&parsed(s)));
-            take_back(store, &e, &landing, initiator(store, who), version, on)
-        }
-        Kind::Rollback => {
-            let Some(back) = rollback::of(db, id)? else {
-                return err("db", format!("排队记录 {id} 缺少退回信息"));
-            };
-            // Put main back to a commit (`rollback.rs`): its candidate is made
-            // there; the rest goes as for any other.
-            let made = match rollback::make(store, &e.message, &back, &main, &main_tree)? {
-                Ok(made) => made,
-                Err((state, reason, detail)) => return finish(store, &e, state, reason, detail),
-            };
-            // About no one change and no version: the hook is told what it puts back.
-            let v = Version::bare(&e, back.upto, made.who.clone());
-            try_land(store, &e, &v, &main, &main_tree, made)
-        }
-    }
-}
-
-/// Main as it is now, and its tree.
-#[derive(Clone, Copy)]
-struct On<'a> {
-    main: &'a str,
-    tree: &'a str,
-}
-
-/// Who asked for a request that is about no one version: as the request
-/// said, or this center's own name.
+/// Who asked for a request that is about no one version: as the request said,
+/// or this center's own name.
 pub(super) fn initiator(store: &Store, said: Option<Who>) -> Who {
     said.unwrap_or_else(|| {
         names::local_who(store, &store.git).unwrap_or_else(|_| Who::from_ident(store.git.ident()))
     })
 }
 
-/// A request to land a version: merged onto main by the one rule.
-fn land_version(store: &Store, e: &Entry, version: Option<Version>, on: On) -> Result<()> {
-    let Some(v) = version else {
-        let detail = json!({"message": "中心里已经没有这个版本了", "infra": true});
-        return finish(store, e, "rejected", "missing", detail);
+/// Build a candidate commit for `entry` on `(main, main_tree)`, or decide that
+/// the entry ends immediately (`conflict`, `noop`, `missing`, `replaced`).
+pub(super) fn build(
+    store: &Store,
+    entry: &ActiveEntry,
+    main: &str,
+    main_tree: &str,
+) -> Result<BuildOutcome> {
+    let made = match entry.kind {
+        Kind::Land => match make_land(store, entry, main, main_tree)? {
+            Ok(m) => m,
+            Err(end) => return Ok(end),
+        },
+        Kind::Revert => match make_revert(store, entry, main, main_tree)? {
+            Ok(m) => m,
+            Err(end) => return Ok(end),
+        },
+        Kind::Rollback => {
+            let (Some(target), Some(upto)) = (entry.target.as_deref(), entry.upto.as_deref())
+            else {
+                return err("db", format!("排队记录 {} 缺少退回信息", entry.id));
+            };
+            let back = Back {
+                target: target.to_string(),
+                upto: upto.to_string(),
+                who: entry.who.clone(),
+            };
+            match rollback::make(store, &entry.message, &back, main, main_tree)? {
+                Ok(m) => m,
+                Err((outcome, reason, detail)) => {
+                    return Ok(BuildOutcome::Ended {
+                        outcome,
+                        reason,
+                        detail,
+                    });
+                }
+            }
+        }
     };
-    // A newer version landed meanwhile, from main's history (`order.rs`).
-    if let Some(newer) = newer_than(&store.db, &e.change, Some(e.id), v.latest.seq)? {
-        return finish(store, e, "canceled", "replaced", newer);
+    if !made.merged.clean() {
+        let message = match entry.kind {
+            Kind::Land => "和主干冲突。运行 aigit merge 解决后再落地",
+            Kind::Revert | Kind::Rollback => "后来的落地改过同一处，反过来并不上。主干没动",
+        };
+        let detail = json!({"paths": made.merged.conflicts, "main": main, "message": message});
+        return Ok(BuildOutcome::Ended {
+            outcome: "rejected",
+            reason: "conflict",
+            detail,
+        });
+    }
+    if made.merged.tree == main_tree && !made.always {
+        return Ok(BuildOutcome::Ended {
+            outcome: "noop",
+            reason: "empty",
+            detail: json!({"main": main}),
+        });
+    }
+    let commit = commit_unique_candidate(store, entry.id, main, &made)?;
+    Ok(BuildOutcome::Ready(commit))
+}
+
+/// Create the candidate commit on `main`, nudging timestamp by +1s if another
+/// queue entry already recorded the exact same commit SHA (same-second retry).
+fn commit_unique_candidate(store: &Store, id: i64, main: &str, made: &Made) -> Result<String> {
+    let ident = made.who.ident();
+    let mut ts = now();
+    let mut candidate =
+        store
+            .git
+            .commit_tree(&made.merged.tree, &[main], &made.message, &ident, ts)?;
+    while one::<i64>(
+        &store.db,
+        "SELECT 1 FROM queue WHERE candidate=?1 AND id<>?2 LIMIT 1",
+        params![candidate, id],
+    )?
+    .is_some()
+    {
+        ts += 1;
+        candidate = store
+            .git
+            .commit_tree(&made.merged.tree, &[main], &made.message, &ident, ts)?;
+    }
+    Ok(candidate)
+}
+
+fn make_land(
+    store: &Store,
+    entry: &ActiveEntry,
+    main: &str,
+    main_tree: &str,
+) -> Result<std::result::Result<Made, BuildOutcome>> {
+    let Some(v) = Version::read(&store.db, &entry.change, &entry.version)? else {
+        let detail = json!({"message": "中心里已经没有这个版本了", "infra": true});
+        return Ok(Err(BuildOutcome::Ended {
+            outcome: "rejected",
+            reason: "missing",
+            detail,
+        }));
+    };
+    if let Some(newer) = newer_than(&store.db, &entry.change, Some(entry.id), v.latest.seq)? {
+        return Ok(Err(BuildOutcome::Ended {
+            outcome: "canceled",
+            reason: "replaced",
+            detail: newer,
+        }));
     }
     crate::store::test_pause("before_merge_onto");
-    let merged = merges::merge_onto(store, &v.latest, on.tree)?;
-    // Named as the candidate is made: what this landing changes on main
-    // as it is now, not what the version holds since its first base.
-    let changed = match e.files > 0 && merged.clean() {
-        true => store.changed_paths(on.tree, &merged.tree)?,
-        false => vec![],
+    let merged = merges::merge_onto(store, &v.latest, main_tree)?;
+    let changed = if entry.files > 0 && merged.clean() {
+        store.changed_paths(main_tree, &merged.tree)?
+    } else {
+        vec![]
     };
     let commits = if merged.clean() {
-        own_commits_for_landing(store, &v, on.main)?
+        own_commits_for_landing(store, &v, main)?
     } else {
         vec![]
     };
     let said = message::Landing {
-        message: &e.message,
-        change: &e.change,
-        version: &e.version,
+        message: &entry.message,
+        change: &entry.change,
+        version: &entry.version,
         title: &v.title,
         who: &v.who,
         labels: &v.labels,
-        files: e.files,
+        files: entry.files,
         commits: &commits,
     };
-    let made = Made {
+    Ok(Ok(Made {
         message: message::landing(&said, &changed),
         merged,
-        who: v.who.clone(),
-        extra: json!({"reverts": null}),
+        who: v.who,
         always: false,
+    }))
+}
+
+fn make_revert(
+    store: &Store,
+    entry: &ActiveEntry,
+    main: &str,
+    main_tree: &str,
+) -> Result<std::result::Result<Made, BuildOutcome>> {
+    let Some(landing) = entry.reverts.as_deref() else {
+        return err("db", format!("排队记录 {} 缺少撤回信息", entry.id));
     };
-    try_land(store, e, &v, on.main, on.tree, made)
+    let db = &store.db;
+    let sql =
+        "SELECT EXISTS(SELECT 1 FROM reverted WHERE landing=?1) FROM landings WHERE main_commit=?1";
+    let detail = json!({"main": main, "reverts": landing});
+    match one::<bool>(db, sql, [landing])? {
+        None => {
+            let mut missing = detail;
+            missing["message"] = json!("主干上已经没有它说的那个提交了");
+            missing["infra"] = json!(true);
+            return Ok(Err(BuildOutcome::Ended {
+                outcome: "rejected",
+                reason: "missing",
+                detail: missing,
+            }));
+        }
+        Some(true) => {
+            return Ok(Err(BuildOutcome::Ended {
+                outcome: "noop",
+                reason: "empty",
+                detail,
+            }));
+        }
+        Some(false) => {}
+    }
+    let landed = store.git.commit_info(landing)?;
+    let before = match landed.parents.first() {
+        Some(parent) => store.git.tree_of(parent)?,
+        None => store.git.empty_tree()?,
+    };
+    let who = initiator(store, entry.who.clone());
+    let merged = store.merge3(&landed.tree, &before, main_tree)?;
+    let text = message::revert(
+        &entry.message,
+        &entry.change,
+        &title(db, &entry.change)?,
+        landing,
+        &who,
+    );
+    Ok(Ok(Made {
+        merged,
+        message: text,
+        who,
+        always: true,
+    }))
 }
 
 /// Subject lines of this directory's own commits brought in by landing `v`
-/// onto `main`: along `v.head`'s first-parent line, absent from `main`,
-/// `v.base`, and earlier live landings of this change, stopping at any
-/// clean `Aigit-Catch-Up` merge whose tree already matched main. Oldest first.
+/// onto `main`, oldest first.
 fn own_commits_for_landing(store: &Store, v: &Version, main: &str) -> Result<Vec<String>> {
     let Some(head) = v.head.as_deref().filter(|h| !h.is_empty()) else {
         return Ok(vec![]);
@@ -267,72 +387,4 @@ fn own_commits_for_landing(store: &Store, v: &Version, main: &str) -> Result<Vec
     }
     subjects.reverse();
     Ok(subjects)
-}
-
-/// A request to take `landing` back out of main, asked for by `who`.
-fn take_back(
-    store: &Store,
-    e: &Entry,
-    landing: &str,
-    who: Who,
-    version: Option<Version>,
-    on: On,
-) -> Result<()> {
-    let db = &store.db;
-    // Main's history says what is in effect. A landing that is no longer on
-    // it, or that was taken back already, leaves nothing to undo.
-    let sql =
-        "SELECT EXISTS(SELECT 1 FROM reverted WHERE landing=?1) FROM landings WHERE main_commit=?1";
-    let detail = json!({"main": on.main, "reverts": landing});
-    match one(db, sql, [landing])? {
-        None => {
-            let mut missing = detail;
-            missing["message"] = json!("主干上已经没有它说的那个提交了");
-            missing["infra"] = json!(true);
-            return finish(store, e, "rejected", "missing", missing);
-        }
-        Some(true) => return finish(store, e, "noop", "empty", detail),
-        Some(false) => {}
-    }
-    let landed = store.git.commit_info(landing)?;
-    // Taking a landing back needs main's history only: the version it came
-    // from may not be known here (a center put back from a copy).
-    let v = version.unwrap_or_else(|| {
-        let landed_who = names::from_commit(&landed.author, &landed.message);
-        let base = landed.parents.first().cloned().unwrap_or_default();
-        Version::bare(e, base, landed_who)
-    });
-    let before = before(store, &landed.parents)?;
-    // What the landing did, the other way round, onto main as it is now.
-    let made = Made {
-        merged: store.merge3(&landed.tree, &before, on.tree)?,
-        message: message::revert(&e.message, &e.change, &title(db, &e.change)?, landing, &who),
-        who,
-        extra: json!({"reverts": landing}),
-        // A landing whose changes are out of main already (undone by hand)
-        // is still taken back by a commit that says so, if one with no
-        // changes: main's history is what says that the change is open again.
-        always: true,
-    };
-    try_land(store, e, &v, on.main, on.tree, made)
-}
-
-/// The tree a commit was made on: its first parent's, or (the first commit
-/// of main) nothing at all.
-fn before(store: &Store, parents: &[String]) -> Result<String> {
-    match parents.first() {
-        Some(parent) => store.git.tree_of(parent),
-        None => store.git.empty_tree(),
-    }
-}
-
-/// What a request comes to on main as it is now: the content and message
-/// of its candidate, by whom, what the hook is told besides, and whether
-/// it is made even when it changes nothing.
-pub(crate) struct Made {
-    pub merged: Merge,
-    pub message: String,
-    pub who: Who,
-    pub extra: Value,
-    pub always: bool,
 }

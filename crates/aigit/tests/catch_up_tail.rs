@@ -27,7 +27,8 @@ fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     let c1 = enq["entry"]["change"].as_str().unwrap().to_string();
     lab.quiet(&repo, &["queue", "run"]);
     // `w1` hasn't caught up yet (`origins.attached == 1`, change still open).
-    let rev = lab.request(json!({"op": "revert", "change": c1}));
+    let landing = lab.main();
+    let rev = lab.request(json!({"op": "enqueue", "revert": landing}));
     assert_eq!(rev.code, 0, "{}", rev.out);
     lab.quiet(&repo, &["queue", "run"]);
 
@@ -226,52 +227,6 @@ fn follow_by_guards_ignored_files_and_runs_once_per_queue_round() {
         calls, 1,
         "run_queue must invoke failing followCommand ONCE, not twice"
     );
-}
-
-// W05 #5: `abandon` asks `pre-land(stage:"cancel")` BEFORE modifying worktree files,
-// index, or HEAD: when denied, worktree edits, staged index, HEAD, and open change stay intact.
-#[test]
-fn abandon_asks_pre_land_cancel_before_modifying_worktree_or_head() {
-    let lab = Lab::new("ct-w05-5-abandon");
-    let repo = lab.repo();
-    let w1 = lab.connect("w1");
-    let w2 = lab.connect("w2");
-
-    let script = "input=$(cat)\n\
-        case \"$input\" in *'\"stage\":\"cancel\"'*) echo '{\"decision\":\"deny\",\"reason\":\"locked\"}'; exit 0;; esac\n\
-        echo '{\"decision\":\"pending\",\"reason\":\"remote\",\"ask_cancel\":true}'";
-    lab.plugin("guard", script);
-    lab.name_plugin("aigit.preLand", "guard");
-
-    lab.set_line(&w1, "f.txt", 2, "keep-my-work");
-    lab.quiet(&w1, &["land", "--no-wait"]);
-    let c1 = lab.change(&w1);
-    lab.quiet(&repo, &["queue", "run"]);
-
-    // Advance main from w2 (bypassing hook via direct ref) so HEAD != main too.
-    let m0 = lab.main();
-    lab.set_line(&w2, "f.txt", 8, "eight");
-    let t = {
-        lab.git(&w2, &["add", "-A"]);
-        lab.git(&w2, &["write-tree"])
-    };
-    let m1 = lab.git(&repo, &["commit-tree", &t, "-p", &m0, "-m", "ext"]);
-    lab.git(&repo, &["update-ref", common::MAIN, &m1, &m0]);
-
-    let w1_head_before = head(&lab, &w1);
-    let ab = lab.run(&w1, &["abandon"], &[("AIGIT_NO_RUNNER", "1")], None);
-    assert_ne!(
-        ab.code, 0,
-        "abandon must fail when cancel hook denies: {}",
-        ab.out
-    );
-    assert_eq!(
-        lab.line(&w1, "f.txt", 2),
-        "keep-my-work",
-        "files must stay untouched"
-    );
-    assert_eq!(head(&lab, &w1), w1_head_before, "HEAD must stay untouched");
-    assert_eq!(lab.ok(&repo, &["show", &c1])["change"]["state"], "open");
 }
 
 // W05 #6: `publish_only` skips creating an empty version (`tree == base`) when a

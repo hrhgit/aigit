@@ -179,6 +179,7 @@ fn stream_advance_triggers_spread_before_eof() {
 #[test]
 fn held_workdir_skips_immediately_without_spinning_spread() {
     let lab = Lab::new("cs-hold-no-spin");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     let start = lab.main();

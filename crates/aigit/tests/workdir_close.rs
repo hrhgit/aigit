@@ -74,42 +74,37 @@ fn publish_keeps_a_change_with_a_landing_on_its_way() {
     assert_eq!(open_changes(&lab), 1);
 }
 
-// S5: `aigit sync` 遵循与 `publish`/`catch_up` 一致的 `unless_queued = true`：
-// 1) 落地请求已进入 `landing` 时在本地撤回文件跑 `sync`，不能把改动错关成 `empty`
+// S5: `aigit sync` 遵循与 `publish`/`catch_up` 一致的 `expect.queued: false`：
+// 1) 落地请求还在队列中时在本地撤回文件跑 `sync`，不能把改动错关成 `empty`
 //    （否则落地成功后 `aigit revert` 永远无法重开）；
-// 2) 落地请求在 `waiting(ask_cancel:true)` 且插件拒绝取消时，`sync` 保持改动打开而不报 `cancel_refused`。
+// 2) 落地请求在 `waiting` 时，`sync` 同样保持改动打开。
 #[test]
 fn sync_does_not_close_change_with_in_flight_landing_or_waiting_entry() {
-    // Case A: entry stopped in `landing` (before_land failpoint), local edit reverted, sync runs.
+    // Case A: entry paused at `before_land` failpoint, local edit reverted, sync runs.
     let lab = Lab::new("s5-sync-landing");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "landing-v");
-    let enq = lab.quiet(&w1, &["land", "--no-wait"]);
-    let c1 = enq["entry"]["change"].as_str().unwrap().to_string();
-
     let stopped = lab.run(
-        &repo,
-        &["queue", "run"],
+        &w1,
+        &["land", "--no-wait"],
         &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_FAILPOINT", "before_land")],
         None,
     );
     assert_eq!(stopped.code, 86, "{} {}", stopped.out, stopped.err);
-    assert_eq!(
-        lab.quiet(&repo, &["show", &c1])["queue"]["state"],
-        "landing"
-    );
+    let c1 = lab.change(&w1);
+    assert_eq!(lab.quiet(&repo, &["show", &c1])["queue"]["state"], "queued");
 
-    // Revert local file to match main and run `sync`: must stay open while landing is in flight.
+    // Revert local file to match main and run `sync`: must stay open while landing is in line.
     lab.git(&w1, &["checkout", "-q", "--", "f.txt"]);
     let synced = lab.quiet(&w1, &["sync"]);
     assert!(
         synced["closed"].is_null(),
-        "sync must not close change as empty while landing is in flight: {synced}"
+        "sync must not close change as empty while landing is in line: {synced}"
     );
     assert_eq!(lab.quiet(&repo, &["show", &c1])["change"]["state"], "open");
 
-    // Finish landing: `c1` was NOT misclosed as `empty` while landing was in flight.
+    // Finish landing: `c1` was NOT misclosed as `empty` while landing was in line.
     // Once `w1` has the landed content and syncs, `c1` closes as `landed` and `revert` reopens it.
     lab.quiet(&repo, &["queue", "run"]);
     let after_land = lab.quiet(&repo, &["show", &c1]);
@@ -124,24 +119,24 @@ fn sync_does_not_close_change_with_in_flight_landing_or_waiting_entry() {
     assert_eq!(shown["change"]["state"], "closed", "{shown}");
     assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
 
-    let rev = lab.request(json!({"op": "revert", "change": c1}));
+    let landing = lab.main();
+    let rev = lab.request(json!({"op": "enqueue", "revert": landing}));
     assert_eq!(rev.code, 0, "{}", rev.out);
-    lab.quiet(&repo, &["queue", "run"]);
     let after_rev = lab.ok(&repo, &["show", &c1]);
     assert_eq!(
         after_rev["change"]["state"], "open",
         "revert must reopen landed change instead of being blocked by false empty close: {after_rev}"
     );
 
-    // Case B: `waiting` entry with `ask_cancel: true` where plugin denies cancellation.
-    let lab = Lab::new("s5-sync-waiting-ask-cancel");
+    // Case B: `waiting` entry keeps change open when local edit is reverted and `sync` runs.
+    let lab = Lab::new("s5-sync-waiting");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
-    let script = "input=$(cat)\n\
-        case \"$input\" in *'\"stage\":\"cancel\"'*) echo '{\"decision\":\"deny\",\"reason\":\"busy\"}'; exit 0;; esac\n\
-        echo '{\"decision\":\"pending\",\"reason\":\"remote\",\"ask_cancel\":true}'";
-    lab.plugin("holder", script);
-    lab.name_plugin("aigit.preLand", "holder");
+    lab.plugin(
+        "waiter",
+        "cat >/dev/null\necho '{\"decision\":\"pending\",\"reason\":\"remote\"}'",
+    );
+    lab.name_plugin("aigit.preLand", "waiter");
 
     lab.set_line(&w1, "f.txt", 2, "remote-v");
     lab.quiet(&w1, &["land", "--no-wait"]);
@@ -151,7 +146,7 @@ fn sync_does_not_close_change_with_in_flight_landing_or_waiting_entry() {
     let synced = lab.quiet(&w1, &["sync"]);
     assert!(
         synced["closed"].is_null(),
-        "sync must keep waiting change open instead of failing with cancel_refused: {synced}"
+        "sync must keep waiting change open: {synced}"
     );
     assert_eq!(open_changes(&lab), 1);
 }
@@ -199,7 +194,8 @@ fn reverted_change_keeps_binding_and_prompts_continue_or_abandon() {
         }
 
         // Revert c1 on main so it reopens, then run queue/sync in w1.
-        let rev = lab.request(json!({"op": "revert", "change": c1}));
+        let landing = lab.main();
+        let rev = lab.request(json!({"op": "enqueue", "revert": landing}));
         assert_eq!(rev.code, 0, "{}", rev.out);
         lab.quiet(&repo, &["queue", "run"]);
         if !follow_mode {

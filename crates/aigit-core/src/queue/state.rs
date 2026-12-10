@@ -1,123 +1,97 @@
-//! How a request moves from one state to another. Every change of state of
-//! a queue entry goes through `shift`, and each target state says which of
-//! the other fields it sets and which it clears, so that none is left over
-//! from where the entry was before.
+//! Single place for queue entry terminal transitions.
 //!
-//! In line: `queued` (waits for its turn), `asking` (the hook is asked about
-//! its candidate), `landing` (main is being moved to it), `waiting` (a
-//! hook said to wait). Done: `landed`, `rejected`, `canceled`, `noop`.
+//! Active entries have `outcome IS NULL`; their read-time `state` (`queued` or
+//! `waiting`) is derived from `verdicts`. Every transition to an ended outcome
+//! (`landed`, `rejected`, `noop`, `canceled`) goes through this module so
+//! `outcome`, `reason`, `detail`, `ended`, `candidate`, and `main_at` stay
+//! consistent.
 use crate::error::Result;
-use crate::store::now;
-use rusqlite::{Connection, params_from_iter, types::Value as Sql};
+use crate::store::{now, one};
+use rusqlite::{Connection, params};
 use serde_json::Value;
 
-/// Every state of a request that has not left the line.
-pub const IN_LINE: &[&str] = &["queued", "asking", "landing", "waiting"];
-/// The states it can be taken back from: its landing has not begun.
-pub(crate) const UNSTARTED: &[&str] = &["queued", "asking", "waiting"];
-/// The states the runner can end it from (a waiting request is left alone).
-pub const WORKED_ON: &[&str] = &["queued", "asking", "landing"];
+/// Every read-time state of an entry that has not ended.
+pub const IN_LINE: &[&str] = &["queued", "waiting"];
 
-/// Whether `state` is still in the queue (`queued`, `asking`, `landing`, or `waiting`).
+/// Whether read-time `state` is still active (`queued` or `waiting`).
 pub fn is_in_line(state: &str) -> bool {
     IN_LINE.contains(&state)
 }
 
-/// Whether the runner is actively processing `state` (`queued`, `asking`, or `landing`).
-pub fn is_worked_on(state: &str) -> bool {
-    WORKED_ON.contains(&state)
-}
-/// Any state but landed: a candidate found in main has landed, whatever the
-/// request's state says (it may have been canceled a moment too late).
-pub(crate) const NOT_LANDED: &[&str] = &[
-    "queued", "asking", "landing", "waiting", "rejected", "canceled", "noop",
-];
-
-/// Where a request goes, and what it carries there.
-#[derive(Clone, Copy)]
-pub(crate) enum To<'a> {
-    /// In line to be asked (again): nothing of an earlier ask is kept.
-    Queued,
-    /// Its candidate on this main is being asked about: one more ask.
-    Asking { candidate: &'a str, main: &'a str },
-    /// A hook said to wait, and why.
-    Waiting(&'a Value),
-    /// The hook allowed it: main is moved to the candidate.
-    Landing,
-    /// Its candidate is in main. The candidate and main it was made on stay.
-    Landed,
-    /// Left the line otherwise: `rejected`, `canceled` or `noop`, why.
-    Ended {
-        state: &'static str,
-        reason: &'a str,
-        detail: &'a Value,
-    },
+/// Terminal transition payload for ending an active queue entry (`rejected`,
+/// `noop`, or `canceled`).
+pub(crate) struct End<'a> {
+    pub outcome: &'static str,
+    pub reason: &'a str,
+    pub detail: &'a Value,
+    pub main_at: Option<&'a str>,
+    pub clear_candidate: bool,
 }
 
-impl To<'_> {
-    /// The assignments, and their values in order.
-    fn set(&self) -> (String, Vec<Sql>) {
-        let text = |s: &str| Sql::Text(s.to_string());
-        let (sql, args) = match self {
-            To::Queued => (
-                "state='queued', reason='', detail='null', candidate=NULL, main_at=NULL",
-                vec![],
-            ),
-            To::Asking { candidate, main } => (
-                "state='asking', reason='', detail='null', candidate=?, main_at=?, attempts=attempts+1",
-                vec![text(candidate), text(main)],
-            ),
-            To::Waiting(detail) => (
-                "state='waiting', reason='hook', detail=?",
-                vec![text(&detail.to_string())],
-            ),
-            To::Landing => ("state='landing'", vec![]),
-            To::Landed => ("state='landed', reason='', detail='null'", vec![]),
-            To::Ended {
-                state,
-                reason,
-                detail,
-            } => (
-                "state=?, reason=?, detail=?",
-                vec![text(state), text(reason), text(&detail.to_string())],
-            ),
-        };
-        (format!("{sql}, updated=?"), args)
-    }
+/// Inside a write transaction: move active entry `id` to a non-landing outcome
+/// (`rejected`, `noop`, or `canceled`). Returns `true` if the entry was active
+/// and moved.
+pub(crate) fn end_entry_in(db: &Connection, id: i64, end: End<'_>) -> Result<bool> {
+    let detail = end.detail.to_string();
+    let ts = now();
+    let moved = if end.clear_candidate {
+        db.execute(
+            "UPDATE queue
+             SET outcome=?2, reason=?3, detail=?4, candidate=NULL, main_at=?5, ended=?6
+             WHERE id=?1 AND outcome IS NULL",
+            params![id, end.outcome, end.reason, detail, end.main_at, ts],
+        )?
+    } else if let Some(main_at) = end.main_at {
+        db.execute(
+            "UPDATE queue
+             SET outcome=?2, reason=?3, detail=?4, main_at=?5, ended=?6
+             WHERE id=?1 AND outcome IS NULL",
+            params![id, end.outcome, end.reason, detail, main_at, ts],
+        )?
+    } else {
+        db.execute(
+            "UPDATE queue
+             SET outcome=?2, reason=?3, detail=?4, ended=?5
+             WHERE id=?1 AND outcome IS NULL",
+            params![id, end.outcome, end.reason, detail, ts],
+        )?
+    };
+    Ok(moved > 0)
 }
 
-/// The SQL list of `states`, for `state IN (...)`.
-pub(crate) fn listed(states: &[&str]) -> String {
-    let quoted: Vec<String> = states.iter().map(|s| format!("'{s}'")).collect();
-    format!("({})", quoted.join(", "))
-}
-
-/// Inside a write: move entry `id` to `to` if it is in one of `from`.
-/// Terminal transitions clear any `queue_holders` rows in the same write.
-/// Returns whether it moved.
-pub(crate) fn shift(db: &Connection, id: i64, from: &[&str], to: To) -> Result<bool> {
-    let (set, mut args) = to.set();
-    args.push(Sql::Integer(now()));
-    args.push(Sql::Integer(id));
-    let sql = format!(
-        "UPDATE queue SET {set} WHERE id=? AND state IN {}",
-        listed(from)
-    );
-    let moved = db.execute(&sql, params_from_iter(args))? > 0;
-    if moved && matches!(to, To::Landed | To::Ended { .. }) {
-        super::holders::clear_entry(db, id)?;
-    }
-    Ok(moved)
-}
-
-/// Inside a write: move every entry `ids` names to `to`, those in one of
-/// `from`. Returns the ones that moved.
-pub(crate) fn shift_all(db: &Connection, ids: &[i64], from: &[&str], to: To) -> Result<Vec<i64>> {
-    let mut moved = vec![];
-    for &id in ids {
-        if shift(db, id, from, to)? {
-            moved.push(id);
-        }
+/// Inside a write transaction: settle entry `id` as `landed` at `landed_commit`
+/// (whose parent on main is `prev_main`).
+///
+/// If `only_active` is `true`, only active (`outcome IS NULL`) entries move;
+/// if `false` (matched by `candidate = landed_commit`), any non-landed row is
+/// reconciled to `landed`. Any stale candidate commit different from
+/// `landed_commit` has its verdicts deleted; verdicts on `landed_commit` itself
+/// are preserved because it is now a commit on main.
+pub(crate) fn settle_landed_in(
+    db: &Connection,
+    id: i64,
+    landed_commit: &str,
+    prev_main: Option<&str>,
+    only_active: bool,
+) -> Result<bool> {
+    let old_cand: Option<String> = one(db, "SELECT candidate FROM queue WHERE id=?1", [id])?;
+    let sql = if only_active {
+        "UPDATE queue
+         SET outcome='landed', reason='', detail='null',
+             candidate=?2, main_at=COALESCE(?3, main_at), ended=?4
+         WHERE id=?1 AND outcome IS NULL"
+    } else {
+        "UPDATE queue
+         SET outcome='landed', reason='', detail='null',
+             candidate=?2, main_at=COALESCE(?3, main_at), ended=?4
+         WHERE id=?1 AND (outcome IS NULL OR outcome<>'landed')"
+    };
+    let moved = db.execute(sql, params![id, landed_commit, prev_main, now()])? > 0;
+    if moved
+        && let Some(old) = old_cand.as_deref()
+        && old != landed_commit
+    {
+        super::verdicts::delete_for_commit(db, old)?;
     }
     Ok(moved)
 }

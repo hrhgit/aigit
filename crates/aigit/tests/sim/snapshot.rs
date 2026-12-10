@@ -87,7 +87,7 @@ pub fn capture_recovery_snapshot(
         .unwrap();
     let queue = db
         .prepare(
-            "SELECT id, change_id, version, state, reason, candidate, main_at, attempts
+            "SELECT id, change_id, version, COALESCE(outcome, 'active'), reason, candidate, main_at, attempts
              FROM queue ORDER BY id",
         )
         .unwrap()

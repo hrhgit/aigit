@@ -311,7 +311,6 @@ fn install_subscribes_only_handled_events_and_skips_unmatched() {
         "reverted",
         "closed",
         "main_advanced",
-        "queue_alarm",
     ];
 
     // Simulate an older install that registered onEvent/status without `aigit.agent.events`.

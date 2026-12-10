@@ -20,6 +20,7 @@ fn note(lab: &Lab, commit: &str, text: &str) {
 fn status_shows_landed_immediately_without_sync() {
     let lab = Lab::new("status-landed-now");
     lab.no_follow();
+    lab.hook("cat > /dev/null; exit 0");
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     let pub_r = lab.quiet(&w, &["publish"]);

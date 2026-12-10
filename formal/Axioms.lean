@@ -98,16 +98,6 @@ import AigitFormal
 #print axioms Upstream.env_cancel_run
 #print axioms Upstream.deny_cancel_lost_unseen
 #print axioms Upstream.unseen_keep
-#print axioms QueueV2.eventually_leaves
-#print axioms QueueV2.no_early_alarm
-#print axioms QueueV2.no_early_alarm_target
-#print axioms QueueV2.alarm_once
-#print axioms QueueV2.leaves_unless_pending
-#print axioms QueueV2.stuck_without_reask
-#print axioms QueueV2.leaves_with_fallback
-#print axioms QueueV2.askQ_q
-#print axioms QueueV2.stepL_world
-#print axioms QueueV2.freshEntries_ok
 #print axioms QueueV3.reachable_inv
 #print axioms QueueV3.live_version_unique
 #print axioms QueueV3.version_lands_at_most_once_without_revert

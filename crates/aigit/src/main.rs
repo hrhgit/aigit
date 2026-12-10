@@ -358,21 +358,31 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             told(r, show_text)
         }
         Cmd::Queue { cmd } => {
-            // Take the shared runner-alive lock before `session.prepare()` runs `mirror::align`
+            // Take the exclusive runner lock before `session.prepare()` runs `mirror::align`
             // so callers checking `runner_alive` (and tests waiting for runners to exit)
-            // see this runner for its whole lifetime, not only after `prepare()` finishes.
-            let alive = if matches!(cmd, QueueCmd::Run)
+            // see this runner for its whole lifetime, and a second runner returns at once.
+            let runner_lock = if matches!(cmd, QueueCmd::Run)
                 && let Ok(found) = Store::common_dir(&dir)
                 && found.join("aigit").join("state.db").is_file()
             {
-                Some(workdir::runner_lives(&found.join("aigit"))?)
+                match workdir::try_runner_lock(&found.join("aigit"))? {
+                    Some(mut lock) => {
+                        lock.unexport();
+                        Some(lock)
+                    }
+                    None => {
+                        let r = json!({"running": true, "processed": 0, "brought": []});
+                        return out(r, "已经有一个处理程序在跑");
+                    }
+                }
             } else {
                 None
             };
             let (store, initial) = session.prepare_with_align()?;
             match cmd {
                 QueueCmd::Ls { all } => {
-                    let r = ask(store, json!({"op": "queue", "all": all}))?;
+                    let raw = ask(store, json!({"op": "queue", "all": all}))?;
+                    let r = workdir::cli_queue(&raw);
                     let text = lines_or(&r["entries"], entry_line, "队列是空的");
                     out(r, text)
                 }
@@ -389,16 +399,17 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                             }
                         }
                     };
-                    let (r, text) = workdir::run_queue(store, alive, initial, &after)?;
+                    let (r, text) = workdir::run_queue(store, runner_lock, initial, &after)?;
                     out(r, text)
                 }
                 QueueCmd::Retry { entry } => {
-                    let r = ask(store, json!({"op": "retry", "entry": entry}))?;
+                    let r = workdir::retry_entry(store, entry)?;
                     let (r, text) = queue_text::retried(r);
                     out(r, text)
                 }
                 QueueCmd::Cancel { entry } => {
-                    let r = ask(store, json!({"op": "cancel", "entry": entry}))?;
+                    let raw = ask(store, json!({"op": "cancel", "entry": entry}))?;
+                    let r = workdir::cli_entry(&raw);
                     let (value, text, code) = queue_text::canceled(r);
                     Ok(Out { value, text, code })
                 }

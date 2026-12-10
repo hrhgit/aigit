@@ -13,8 +13,8 @@ pub(crate) use db::{change_who, landing_who, opt_who, version_who, who_or_name};
 use crate::error::{Result, err};
 use crate::git::{Git, Ident, trailers};
 use crate::message::trailers as key;
+use crate::platform;
 use crate::store::Store;
-use crate::{hook, platform};
 use serde_json::{Value, json};
 
 pub(crate) const MACHINE_TRAILER: &str = key::MACHINE;
@@ -186,8 +186,29 @@ impl Stamp {
     }
 }
 
+/// A plain identifier word used for plugin names, hold keys, and agent vendors:
+/// ASCII letters, digits, `-`, `_`, `.`, starting with an ASCII letter or digit.
+pub fn plain(name: &str) -> bool {
+    let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    name.starts_with(|c: char| c.is_ascii_alphanumeric()) && name.chars().all(part)
+}
+
+/// Single invalid-name message shared by plugins, hooks, and holds.
+pub fn bad_name_message(label: &str, name: &str) -> String {
+    let shown = name.escape_debug();
+    format!("{label} {shown} 不能用：只能是字母、数字和 - _ .，以字母或数字开头")
+}
+
+/// Validate a plain identifier (`plain(name)`), returning a `usage` error on failure.
+pub fn check_plain(label: &str, name: &str) -> Result<()> {
+    if plain(name) {
+        return Ok(());
+    }
+    err("usage", bad_name_message(label, name))
+}
+
 /// Validate `AIGIT_AGENT` / `Aigit-Agent`: `<vendor>/<session>`, no line
-/// breaks, `<vendor>` is a plain word (`hook::plain`), `<session>` non-empty.
+/// breaks, `<vendor>` is a plain word (`plain`), `<session>` non-empty.
 pub(crate) fn check_agent(agent: &str) -> Result<()> {
     if agent.contains(['\n', '\r', '\0']) {
         return err(
@@ -201,7 +222,7 @@ pub(crate) fn check_agent(agent: &str) -> Result<()> {
             format!("AIGIT_AGENT 要写成 <家>/<会话号>：{}", agent.escape_debug()),
         );
     };
-    if !hook::plain(vendor) {
+    if !plain(vendor) {
         return err(
             "bad_name",
             format!(

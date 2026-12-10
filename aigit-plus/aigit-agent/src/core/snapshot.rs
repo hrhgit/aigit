@@ -14,6 +14,38 @@ pub struct PeerConflict {
     pub opened_seq: Option<i64>,
 }
 
+/// One overdue queue entry reported by `aigit status --json` (`queue_alarms`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueueAlarm {
+    pub entry: i64,
+    pub change: Option<String>,
+    pub version: String,
+    pub state: String,
+    pub waited: i64,
+    pub ahead: i64,
+    pub by: Option<String>,
+    pub message: Option<String>,
+}
+
+impl QueueAlarm {
+    fn from_value(v: &Value) -> Option<QueueAlarm> {
+        if v["alarm"].as_str() == Some("hook_infra") {
+            return None;
+        }
+        let entry = v["entry"].as_i64()?;
+        Some(QueueAlarm {
+            entry,
+            change: text(&v["change"]).filter(|s| !s.is_empty()),
+            version: v["version"].as_str().unwrap_or("").to_string(),
+            state: v["state"].as_str().unwrap_or("queued").to_string(),
+            waited: v["waited"].as_i64().unwrap_or(0),
+            ahead: v["ahead"].as_i64().unwrap_or(0),
+            by: text(&v["by"]).filter(|s| !s.is_empty()),
+            message: text(&v["message"]).filter(|s| !s.is_empty()),
+        })
+    }
+}
+
 /// Kernel queue entry for a change (`status.queue` / `entry_json`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct QueueEntry {
@@ -51,10 +83,7 @@ impl QueueEntry {
     }
 
     pub fn is_active(&self) -> bool {
-        matches!(
-            self.state.as_str(),
-            "queued" | "asking" | "landing" | "waiting"
-        )
+        matches!(self.state.as_str(), "queued" | "waiting")
     }
 
     pub fn is_infra(&self) -> bool {
@@ -193,6 +222,10 @@ pub struct Snapshot {
     pub last_entry: Option<QueueEntry>,
     /// The change's newest unreverted landing from the kernel (`status.last_landed`).
     pub last_landed: Option<LastLanded>,
+    /// Whether this snapshot came from `aigit status --json` (carrying `queue_alarms`).
+    pub has_queue_alarms: bool,
+    /// Overdue queue entry alarms from `aigit status --json` (`queue_alarms`).
+    pub queue_alarms: Vec<QueueAlarm>,
 }
 
 /// A string field of a JSON value, when it is one.
@@ -248,6 +281,10 @@ impl Snapshot {
         if snap.change.is_some() {
             snap.last_entry = QueueEntry::from_value(&status["queue"]);
             snap.last_landed = LastLanded::from_value(&status["last_landed"]);
+        }
+        if let Some(arr) = value.get("queue_alarms").and_then(Value::as_array) {
+            snap.has_queue_alarms = true;
+            snap.queue_alarms = arr.iter().filter_map(QueueAlarm::from_value).collect();
         }
         snap
     }

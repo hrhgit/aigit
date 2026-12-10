@@ -10,13 +10,12 @@
 use super::config::Config;
 use super::conflict;
 use super::events_targets::resolve_targets;
-use super::note::{CORE, Note};
 use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::run::now;
 use super::snapshot::{LandingView, strings};
 use super::state::{self, DirState};
-use super::{texts, wake};
+use super::wake;
 use aigit_plugin_kit::center;
 use aigit_plugin_kit::fsutil::DirMap;
 use aigit_plugin_kit::util::{for_each_parallel, for_each_parallel_until};
@@ -43,7 +42,6 @@ pub(super) enum SubscribedEvent {
     Reverted,
     Closed,
     MainAdvanced,
-    QueueAlarm,
 }
 
 impl SubscribedEvent {
@@ -57,7 +55,6 @@ impl SubscribedEvent {
         Self::Reverted,
         Self::Closed,
         Self::MainAdvanced,
-        Self::QueueAlarm,
     ];
 
     pub(super) const fn as_str(self) -> &'static str {
@@ -71,7 +68,6 @@ impl SubscribedEvent {
             Self::Reverted => "reverted",
             Self::Closed => "closed",
             Self::MainAdvanced => "main_advanced",
-            Self::QueueAlarm => "queue_alarm",
         }
     }
 
@@ -86,7 +82,6 @@ impl SubscribedEvent {
             "reverted" => Some(Self::Reverted),
             "closed" => Some(Self::Closed),
             "main_advanced" => Some(Self::MainAdvanced),
-            "queue_alarm" => Some(Self::QueueAlarm),
             _ => None,
         }
     }
@@ -268,11 +263,6 @@ fn needs_writers_for_dir(
             | SubscribedEvent::Canceled
             | SubscribedEvent::Landed
             | SubscribedEvent::Noop => idle_rejection && owns(state, dir, change, change_dirs),
-            SubscribedEvent::QueueAlarm => {
-                change.is_some()
-                    && data["entry"].as_i64().is_some()
-                    && owns(state, dir, change, change_dirs)
-            }
             SubscribedEvent::ConflictCleared
             | SubscribedEvent::Reverted
             | SubscribedEvent::Closed
@@ -443,33 +433,8 @@ fn apply_one(
                 state.close_change();
             }
         }
-        SubscribedEvent::QueueAlarm => {
-            if let (Some(c), Some(id)) = (change, data["entry"].as_i64())
-                && owns(state, dir, Some(c), change_dirs)
-            {
-                apply_queue_alarm(state, dir, id, data);
-            }
-        }
     }
     false
-}
-
-fn apply_queue_alarm(state: &mut DirState, dir: &str, entry: i64, data: &Value) {
-    let version = data["version"].as_str().unwrap_or("");
-    let qstate = data["state"].as_str().unwrap_or("queued");
-    let waited = data["waited"].as_i64().unwrap_or(0);
-    let ahead = data["ahead"].as_i64().unwrap_or(0);
-    let by = data["by"].as_str();
-    let message = data["message"].as_str();
-    let paths = outcome::version_files(Path::new(dir), version);
-    // Non-blocking note: never hung without files so it never interrupts
-    // unrelated work, blocks Stop, or wakes an idle session.
-    if paths.is_empty() {
-        return;
-    }
-    let text = texts::queue_alarm(entry, waited, qstate, ahead, by, message);
-    let note = Note::new(CORE, &outcome::queue_alarm_key(entry), false, paths, text);
-    state.put(note, false);
 }
 
 fn owns(

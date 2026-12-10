@@ -53,17 +53,18 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 | 路径 | 锁获取序列与占位 |
 |---|---|
-| `queue run` 批落地 | `runner.lock(S,B)` → `queue.lock(T)`（调 `pre-land` 时仍持）→ `SQLite write` → 放 `queue.lock` → `refresh.lock(T)` → `SQLite write` |
+| `queue run` 问检查并收尾 | `runner.lock(E,T)`（命令行自己的锁，调 `pre-land` 时不持任何内核锁）→ 经 `verdict` 请求触发内核短持 `queue.lock(B)` 与 `SQLite write` → 放 `runner.lock` 前降为或顺序跑分支对齐与铺主干 |
+| 内核 `pass` / 队列写 | `queue.lock(B)` → `SQLite write`（不启动任何外部程序）→ 放 `queue.lock` → `refresh.lock(T)` → `SQLite write` |
 | `mirror::align`（未检出分支） | `branch.lock(T)` → `SQLite write`（`take_in` 在 `branch.lock` 外调 `advance` / `reconcile`） |
 | `mirror::align`（已检出分支） | `branch.lock(T)`（看）→ 放锁 → `aigit-work.lock(T)` → 查 `aigit-hold/*` 占位 → `branch::advance` 短持 `branch.lock(T)` → 放锁后 `catch_up` / `reached_main` |
 | `spread` 与 `followCommand` | `runner.lock(S,B)` → `spread.lock(B)` → `aigit-work.lock(T)` → 查 `aigit-hold/*` 占位 → `branch.lock(T)`（仅主检出移动分支时）→ `SQLite write`；调 `aigit.followCommand` 时叠持 `runner.lock(S)` + `spread.lock(E)` + 该目录 `aigit-work.lock(E)`（从 `align` 调入时不持 `spread.lock`） |
-| `sync` / `merge` / `publish` / `land` / `new` / `close` / `abandon` | `aigit-work.lock(B)` → `branch.lock(B)`（仅主检出移动分支或补齐 intake 时）→ `SQLite write`；`land`（换版与等落地）和 `new`/`close`/`abandon`（问 `stage: "cancel"` 前）先写进程号占位 `aigit-hold/<前缀>-<pid>-<序号>` 再放开 `aigit-work.lock`，问完重新拿锁并核对 |
+| `sync` / `merge` / `publish` / `land` / `new` / `close` / `abandon` | `aigit-work.lock(B)` → `branch.lock(B)`（仅主检出移动分支或补齐 intake 时）→ `SQLite write`；`land` 等落地前先写进程号占位 `aigit-hold/<前缀>-<pid>-<序号>` 再放开 `aigit-work.lock`，等完重新拿锁并核对 |
 | `aigit hold` | 写/放占位时短持 `aigit-work.lock(B)`，不连中心；不带参数查看不拿锁 |
 | `status` | `aigit-work.lock(B)`（读状态、核对主干，不写本地文件）→ 放锁 → 问 `status` 插件 |
 | `main-hook`（`post-commit`） | `aigit-work.lock(T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(T)` → 读库并落盘 `mainhook.json` |
 | `plugin run` 送事件 | `event.lock(T)`（跨越整个 `on-event` 调用）→ `SQLite write` |
 
-**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land` 含 `stage: "cancel"`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `queue.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）或不拿锁的命令照常运行。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
+**嵌套调用防自锁（`AIGIT_LOCKS`）。** 调任何外部程序（`pre-land`、`followCommand`、`on-event`、`status`）前，aigit 把调用方（及上游）正拿着的排他锁路径和进程号写进环境变量 `AIGIT_LOCKS`（JSON 数组 `[{"pid":…,"path":"…"}]`）。后台程序调 `pre-land` 时不拿内核锁，但经 `AIGIT_LOCKS` 导出自己的 `runner.lock`：外部程序里再运行 `aigit` 时，只要碰到 `AIGIT_LOCKS` 中仍存活进程持有的同一把锁（包括等队列的 `queue wait`、等结果的 `land`/`revert` 撞上 `runner.lock`），立刻失败并报错误码 `nested`（写明锁名、路径与持有者 PID），不再等到超时；拿别的锁（如另一个工作目录）、带 `--no-wait` 的 `land`/`revert`、写 `verdict` 或只读命令照常运行。脱离回调活在后台的程序应清掉 `AIGIT_LOCKS`。
 
 主检出有未提交的修改挡住 `main` 跟上时属于正常状态，不是警报：每个目录的 `aigit status` 正文给一行说明（`主检出 <目录> 有没提交的修改，main 落后主干 N 次落地；在那里运行 aigit sync 跟上`），同一提交上仍按去重记一次 `branch_apart` 事件。只有真的卡住（`conflict`/`unrelated`/`bad_ref`/`apart`、一次 `sync` 或自动追平失败、`catch_up_error`、或落后满一天）才进 `警报：` 段（`alarm: true`）。mirror 状态只在一处格式化（`mirror_line`），每条命令（含 `status`/`sync`/`publish`/`land`）只输出一次，`sync`/`publish` 不出空的 `警报：` 块。
 
@@ -142,10 +143,10 @@ aigit: main 分支被退回或改写过（<旧 12 位> → <新 12 位>）。主
 | 字段 | 意思 |
 |---|---|
 | `commit` | 要并进来的提交，要已经在这个仓库里 |
-| `base` | 可选。调用方以为的主干；若中心的主干已经不在它后面报 `rewound`（`data` 里有 `base`、`main`），什么也不动 |
+| `expect.main` | 可选（放在 `expect` 对象里）。调用方看到的主干；若中心的主干已经不在它后面或提交不存在，报 `changed`（`data.main` 为当前主干），什么也不动 |
 | `merge` | 可选，默认 `false`。主干不是 `commit` 的第一父提交时，`true` 做一个合并提交（第一个父提交是主干，按合并只有一条规则合），`false` 报 `not_fast_forward`。冲突报 `conflict`（`data.paths`），没有共同历史报 `unrelated` |
 | `message`、`who` | 可选。合并提交的说明和作者（三段名字对象），不写用“并入 <提交>”和本机身份 |
 
 新来的提交里只要带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto`）一律报 `landing_outside`（`data.commits`）：落地只经队列。写了上述表外或已去掉的参数报 `usage`。
 
-回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。不要直接 `git update-ref refs/aigit/main`。
+回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 什么也不做，`advanced` 是 `false`（仍会看一遍队列）。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`；前进后看一遍队列。事件照常是 `main_advanced`，回答交出去之前事件已落盘。不要直接 `git update-ref refs/aigit/main`。

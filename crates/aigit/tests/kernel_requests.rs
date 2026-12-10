@@ -28,6 +28,7 @@ fn resending_changes_nothing() {
     assert_eq!(lab.count("version", Some(&change)), 1);
 
     // Same version enqueued twice: returns the same entry, one event.
+    lab.hook("cat > /dev/null; exit 0");
     let enqueue = json!({"op": "enqueue", "change": change, "version": version});
     let first = lab.request(enqueue.clone()).json;
     let second = lab.request(enqueue).json;

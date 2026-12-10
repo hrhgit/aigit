@@ -94,6 +94,7 @@ fn main_checkout_abandon_updates_branch_seen_and_clears_branch_note() {
 #[test]
 fn main_checkout_land_no_wait_then_queue_run_emits_no_spurious_branch_apart() {
     let lab = Lab::new("bar-co-nowait");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let m0 = lab.main();
 
@@ -135,6 +136,7 @@ fn main_checkout_land_no_wait_then_queue_run_emits_no_spurious_branch_apart() {
 #[test]
 fn follow_failure_does_not_fast_forward_switched_branch() {
     let lab = Lab::new("bar-switch");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     lab.quiet(&repo, &["sync"]);
@@ -177,6 +179,7 @@ fn follow_failure_does_not_fast_forward_switched_branch() {
 #[test]
 fn follow_failure_does_not_create_merge_commit_over_user_commit() {
     let lab = Lab::new("bar-commit");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     lab.git(&repo, &["config", "aigit.mainHook", "false"]);
@@ -367,6 +370,7 @@ fn external_advance_and_after_main_crash_emit_no_spurious_branch_apart() {
     assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
 
     let lab2 = Lab::new("bar-after-main-crash");
+    lab2.hook("cat > /dev/null; exit 0");
     let repo2 = lab2.repo();
     lab2.set_line(&repo2, "f.txt", 2, "mine-crash");
     lab2.quiet(&repo2, &["land", "--no-wait"]);
@@ -393,7 +397,7 @@ fn queued_change_in_main_checkout_defers_without_branch_apart() {
     let w1 = lab.connect("w1");
     lab.set_line(&repo, "f.txt", 2, "repo-v1");
     lab.quiet(&repo, &["publish"]);
-    lab.set_line(&w1, "f.txt", 2, "repo-v1");
+    lab.set_line(&w1, "f.txt", 8, "w1-eight");
     lab.git(&repo, &["config", "aigit.follow", "false"]);
     lab.quiet(&w1, &["land", "--no-wait"]);
     lab.quiet(&repo, &["queue", "run"]);
@@ -403,6 +407,7 @@ fn queued_change_in_main_checkout_defers_without_branch_apart() {
         .unwrap()
         .to_string();
     lab.git(&repo, &["config", "aigit.follow", "true"]);
+    lab.hook("cat > /dev/null; exit 0");
 
     let gate = lab.root.join("gate-q");
     std::fs::create_dir_all(&gate).unwrap();

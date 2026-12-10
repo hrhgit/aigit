@@ -239,6 +239,9 @@ fn read_config_stamp(store: &Store, global_paths: &[PathBuf]) -> Vec<Option<File
     stamps.push(platform::file_stamp(
         &store.dir.join("hooks").join(plugin::POINT),
     ));
+    stamps.push(platform::file_stamp(
+        &store.dir.join("hooks").join(plugin::pre_land::POINT),
+    ));
     for path in global_paths {
         stamps.push(platform::file_stamp(path));
     }

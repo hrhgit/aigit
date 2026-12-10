@@ -1,7 +1,7 @@
 //! Unified plugin program lookup (`aigit.<name>.program`, `aigit.pluginPath`, `PATH`).
-use crate::git::Git;
-use crate::hook::{InfraKind, Missing};
-use crate::platform;
+use super::exec::{InfraKind, Missing};
+use aigit_core::git::Git;
+use aigit_core::platform;
 use std::path::PathBuf;
 
 /// Multi-valued git config key listing extra absolute directories searched for
@@ -44,8 +44,8 @@ pub struct PluginPaths {
     pub warnings: Vec<PluginPathWarning>,
 }
 
-/// The configuration key under which plugin `name`'s program is written
-/// down when it is registered (`aigit plugin add`): `aigit.<name>.program`.
+/// The configuration key under which plugin `name`'s program is written down
+/// when registered (`aigit plugin add`): `aigit.<name>.program`.
 pub fn program_key(name: &str) -> String {
     format!("aigit.{name}.program")
 }
@@ -112,7 +112,7 @@ pub(crate) fn parse_plugin_paths(raw: &[String]) -> PluginPaths {
 }
 
 /// Read `aigit.pluginPath` (multi-valued, default empty) without failing on
-/// relative or missing directories; invalid entries are ignored and returned in `warnings`.
+/// relative or missing directories; invalid entries are returned in `warnings`.
 pub fn plugin_paths(git: &Git) -> PluginPaths {
     match git.config_all(PLUGIN_PATH_KEY) {
         Ok(raw) => parse_plugin_paths(&raw),
@@ -134,7 +134,7 @@ pub fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
     platform::find_program_with(&dirs, &format!("aigit-{name}"))
 }
 
-/// Single lookup implementation shared by `locate` and `hook::programs`:
+/// Single lookup implementation shared by `locate` and `exec::programs`:
 /// 1. `aigit.<name>.program` if recorded (missing file is reported, never falls back);
 /// 2. `aigit.pluginPath` valid absolute directories in order;
 /// 3. `PATH` (absolute directories only).
@@ -175,9 +175,8 @@ pub(crate) fn locate_with_dirs(
     })
 }
 
-/// Where plugin `name`'s program `aigit-<name>` is: the one written down for it
-/// when it was registered (`aigit.<name>.program`), else the first match in
-/// `aigit.pluginPath` (in order), else the first match on `PATH`.
+/// Where plugin `name`'s program `aigit-<name>` is: `aigit.<name>.program`,
+/// else first match in `aigit.pluginPath`, else first match on `PATH`.
 pub fn locate(git: Option<&Git>, name: &str) -> std::result::Result<PathBuf, Missing> {
     let dirs = git.map(|g| plugin_paths(g).dirs).unwrap_or_default();
     locate_with_dirs(git, name, &dirs)

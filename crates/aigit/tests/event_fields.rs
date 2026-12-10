@@ -51,13 +51,9 @@ fn waiting_canceled_and_queue_alarm_always_carry_entry_and_kind() {
     let qa = &st["queue_alarms"][0];
     assert_eq!(qa["entry"], id1, "{qa}");
     assert_eq!(qa["kind"], "land", "{qa}");
-    // Raise via runner so `queue_alarm` event is emitted too.
-    lab.quiet(&lab.repo(), &["queue", "run"]);
-    let qa_ev = last_event(&lab, "queue_alarm");
-    assert_eq!(qa_ev["data"]["entry"], id1, "{qa_ev}");
-    assert_eq!(qa_ev["data"]["kind"], "land", "{qa_ev}");
+    assert_eq!(lab.count("queue_alarm", None), 0);
 
-    // 3. `commit_cancel` emits `canceled` with `entry` and `kind`.
+    // 3. `cancel` emits `canceled` with `entry` and `kind`.
     lab.ok(&lab.repo(), &["queue", "cancel", &id1.to_string()]);
     let c_ev = last_event(&lab, "canceled");
     assert_eq!(c_ev["data"]["entry"], id1, "{c_ev}");
@@ -91,6 +87,7 @@ fn reverted_carries_entry_and_revert_cancel_carries_kind() {
     assert_eq!(lab.entry(id2)["state"], "landed");
     let landing2 = lab.main();
 
+    lab.hook("cat >/dev/null; exit 0");
     let rev2 = lab.quiet(&lab.repo(), &["revert", "--no-wait", &landing2])["entry"].clone();
     let rev2_id = rev2["entry"].as_i64().unwrap();
     lab.ok(&lab.repo(), &["queue", "cancel", &rev2_id.to_string()]);
@@ -109,8 +106,9 @@ fn reverted_carries_entry_and_revert_cancel_carries_kind() {
 }
 
 #[test]
-fn conflict_and_back_in_line_rejected_events_have_complete_fields() {
+fn conflict_and_in_place_replace_events_have_complete_fields() {
     let lab = quiet_lab("event-fields-reject");
+    lab.hook("cat >/dev/null; exit 0");
     let (_, _, e1) = queued(&lab, "w1", 2, "from-w1");
     let (_, _, e2) = queued(&lab, "w2", 2, "from-w2");
     let id1 = e1["entry"].as_i64().unwrap();
@@ -139,19 +137,17 @@ fn conflict_and_back_in_line_rejected_events_have_complete_fields() {
 
     let rev = lab.quiet(&lab.repo(), &["revert", "--no-wait", &landing1])["entry"].clone();
     let rev_id = rev["entry"].as_i64().unwrap();
-    lab.quiet(&lab.repo(), &["queue", "run"]);
     let rev_now = lab.entry(rev_id);
     assert_eq!(rev_now["state"], "rejected", "{rev_now}");
     assert_eq!(rev_now["reason"], "conflict", "{rev_now}");
     let rev_msg = rev_now["detail"]["message"].as_str().unwrap_or("");
     assert!(rev_msg.contains("反过来并不上"), "{rev_now}");
 
-    // `back_in_line` emits `canceled` with `kind: "land"` when a newer version replaces
-    // an entry whose hook returned pending.
-    let lab2 = quiet_lab("event-fields-back-in-line");
-    let (w, _, first) = queued(&lab2, "a", 2, "first");
-    let first_id = first["entry"].as_i64().unwrap();
-    // Hook publishes & enqueues v2 while v1 is being asked, then answers pending for v1.
+    // In-place replacement while hook runs emits `enqueued` with `replaces` and `kind: "land"`;
+    // the superseded candidate's late `pending` verdict does not make the new version wait.
+    let lab2 = quiet_lab("event-fields-in-place-replace");
+    let flag = lab2.root.join("once");
+    let w = lab2.connect("a");
     let script = format!(
         "cat >/dev/null\n\
          if [ ! -f '{flag}' ]; then\n\
@@ -162,18 +158,21 @@ fn conflict_and_back_in_line_rejected_events_have_complete_fields() {
          else\n\
            echo '{{\"decision\":\"allow\"}}'\n\
          fi",
-        flag = lab2.root.join("once").display(),
+        flag = flag.display(),
         w = w.display(),
     );
     lab2.plugin("replacer", &script);
     lab2.name_plugin(ASK, "replacer");
+    lab2.set_line(&w, "f.txt", 2, "first");
+    let first = lab2.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+    let first_id = first["entry"].as_i64().unwrap();
+    let v1 = first["version"].as_str().unwrap().to_string();
     lab2.quiet(&lab2.repo(), &["queue", "run"]);
-    assert_eq!(lab2.entry(first_id)["state"], "canceled");
-    assert_eq!(lab2.entry(first_id)["reason"], "replaced");
-    let c_ev = last_event(&lab2, "canceled");
-    assert_eq!(c_ev["data"]["entry"], first_id, "{c_ev}");
-    assert_eq!(c_ev["data"]["kind"], "land", "{c_ev}");
-    assert_eq!(c_ev["data"]["reason"], "replaced", "{c_ev}");
+    assert_eq!(lab2.entry(first_id)["state"], "landed");
+    let enq_ev = last_event(&lab2, "enqueued");
+    assert_eq!(enq_ev["data"]["entry"], first_id, "{enq_ev}");
+    assert_eq!(enq_ev["data"]["kind"], "land", "{enq_ev}");
+    assert_eq!(enq_ev["data"]["replaces"], v1, "{enq_ev}");
 }
 
 fn durable_events(conn: &Connection) -> i64 {
@@ -319,7 +318,7 @@ fn superseded_rejection_uses_last_entry_state_beyond_200_event_window() {
 }
 
 #[test]
-fn enqueued_events_carry_kind_for_land_revert_rollback_and_retry() {
+fn enqueued_events_carry_kind_for_land_revert_and_rollback() {
     let lab = quiet_lab("event-fields-enqueued-kind");
     let before = lab.main();
     let (_, _, e1) = queued(&lab, "w1", 2, "one");
@@ -328,8 +327,8 @@ fn enqueued_events_carry_kind_for_land_revert_rollback_and_retry() {
     assert_eq!(land_ev["data"]["entry"], id1, "{land_ev}");
     assert_eq!(land_ev["data"]["kind"], "land", "{land_ev}");
 
-    lab.quiet(&lab.repo(), &["queue", "run"]);
     let landing1 = lab.main();
+    lab.hook("cat >/dev/null; exit 0");
 
     let rev = lab.quiet(&lab.repo(), &["revert", "--no-wait", &landing1])["entry"].clone();
     let rev_id = rev["entry"].as_i64().unwrap();
@@ -344,21 +343,6 @@ fn enqueued_events_carry_kind_for_land_revert_rollback_and_retry() {
     assert_eq!(rb_ev["data"]["entry"], rb_id, "{rb_ev}");
     assert_eq!(rb_ev["data"]["kind"], "rollback", "{rb_ev}");
     lab.ok(&lab.repo(), &["queue", "cancel", &rb_id.to_string()]);
-
-    // Waiting entry retried -> retry `enqueued` carries original entry kind.
-    lab.plugin(
-        "waiter",
-        "cat >/dev/null\necho '{\"decision\":\"pending\",\"reason\":\"wait\"}'",
-    );
-    lab.name_plugin(ASK, "waiter");
-    let (_, _, e2) = queued(&lab, "w2", 4, "two");
-    let id2 = e2["entry"].as_i64().unwrap();
-    lab.quiet(&lab.repo(), &["queue", "run"]);
-    lab.ok(&lab.repo(), &["queue", "retry", &id2.to_string()]);
-    let retry_ev = last_event(&lab, "enqueued");
-    assert_eq!(retry_ev["data"]["entry"], id2, "{retry_ev}");
-    assert_eq!(retry_ev["data"]["kind"], "land", "{retry_ev}");
-    assert_eq!(retry_ev["data"]["retry"], true, "{retry_ev}");
 }
 
 #[test]

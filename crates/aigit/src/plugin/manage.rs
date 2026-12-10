@@ -1,10 +1,12 @@
 //! Plugin registration (`aigit plugin ls|add|remove`) and external subcommand
 //! dispatch (`aigit <name> …`).
+use super::exec;
+use super::pre_land;
 use super::{FAILED, KEY, POINT, SEEN, failure, seen, subscribed_events};
 use crate::plugin_status;
 use crate::text::{lines_or, s};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::{Git, Store, events, hook, platform, queue};
+use aigit_core::{Git, Store, events, platform};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
@@ -17,7 +19,7 @@ pub fn list(store: &Store) -> Result<Value> {
     store.durable_to(last)?; // told: one may start counting from it
     let mut rows = vec![];
     for (point, key) in all_points() {
-        for program in hook::programs(store, point, key)? {
+        for program in exec::programs(store, point, key)? {
             let mut row = json!({
                 "point": point, "name": program.name, "program": program.shown(point),
                 "path": program.path.as_ref().ok().map(|path| path.to_string_lossy().into_owned()),
@@ -50,7 +52,7 @@ pub fn list_text(listed: &Value) -> String {
             line.push_str(&format!("，还有 {behind} 个事件没送"));
         }
         if let Some(why) = row["failed"]["why"].as_str() {
-            let why = hook::tail(why.lines().last().unwrap_or(""), 200);
+            let why = exec::tail(why.lines().last().unwrap_or(""), 200);
             line.push_str(&format!("，上次没送成：{why}"));
         }
         line
@@ -62,7 +64,7 @@ pub fn list_text(listed: &Value) -> String {
 /// landing, told of events, asked how it stands for `aigit status`.
 fn all_points() -> [(&'static str, &'static str); 3] {
     [
-        (queue::POINT, queue::KEY),
+        (pre_land::POINT, pre_land::KEY),
         (POINT, KEY),
         (plugin_status::POINT, plugin_status::KEY),
     ]
@@ -108,14 +110,14 @@ impl Points {
 /// `aigit.<name>.events` (requires `--on-event`), and write down where its
 /// program is now (`hook::program_key`).
 pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Result<Value> {
-    hook::check_plain("插件名", name)?;
+    exec::check_plain("插件名", name)?;
     let list = points.chosen(false)?;
     if !events.is_empty() && !points.on_event {
         return err("usage", "--events 只能和 --on-event 一起用");
     }
     let mut want_events = Vec::new();
     for kind in events {
-        hook::check_plain("事件种类", kind)?;
+        exec::check_plain("事件种类", kind)?;
         if !want_events.contains(kind) {
             want_events.push(kind.clone());
         }
@@ -128,7 +130,7 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
             changed = true;
         }
     }
-    let ev_key = hook::events_key(name);
+    let ev_key = exec::events_key(name);
     if !want_events.is_empty() {
         let before_events = git.config_local_all(&ev_key)?;
         if before_events != want_events {
@@ -141,9 +143,9 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
             changed = true;
         }
     }
-    let key = hook::program_key(name);
+    let key = exec::program_key(name);
     let before = git.config_local_all(&key)?.pop();
-    let found = hook::find_plugin(&git, name);
+    let found = exec::find_plugin(&git, name);
     let found = found.map(|path| path.to_string_lossy().into_owned());
     if let Some(path) = &found
         && before.as_ref() != Some(path)
@@ -170,7 +172,7 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
 /// removes `.git/aigit/<name>/status.json` when removing `status`, and forgets
 /// `aigit.<name>.program` once off every point.
 pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
-    hook::check_plain("插件名", name)?;
+    exec::check_plain("插件名", name)?;
     let list = points.chosen(true)?;
     let git = Git::new(common);
     let pattern = format!("^[ \t]*{}[ \t]*$", name.replace('.', r"\."));
@@ -183,7 +185,7 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     }
     let removing_on_event = list.iter().any(|(p, _)| *p == POINT);
     if removing_on_event {
-        let ev_key = hook::events_key(name);
+        let ev_key = exec::events_key(name);
         if !git.config_local_all(&ev_key)?.is_empty() {
             git.config_local_unset_all(&ev_key, None)?;
             changed = true;
@@ -193,7 +195,7 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
     for (_, key) in all_points() {
         left |= git.config_local_all(key)?.iter().any(|v| v == name);
     }
-    let key = hook::program_key(name);
+    let key = exec::program_key(name);
     if !left && !git.config_local_all(&key)?.is_empty() {
         git.config_local_unset_all(&key, None)?;
     }
@@ -284,7 +286,7 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_default();
     let program = format!("aigit-{name}");
-    if !hook::plain(&name) {
+    if !exec::plain(&name) {
         return err("usage", format!("不认识的命令：{name}"));
     }
     let git = match Store::common_dir(dir) {
@@ -292,7 +294,7 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
         Err(_) if dir.is_dir() => Some(Git::around(dir)),
         Err(_) => None,
     };
-    let found = hook::locate(git.as_ref(), &name).map_err(|m| m.message);
+    let found = exec::locate(git.as_ref(), &name).map_err(|m| m.message);
     let path = match found {
         Ok(path) => path,
         Err(why) => {
@@ -303,7 +305,7 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
     };
     let mut cmd = platform::hook_command(&path);
     cmd.args(&args[1.min(args.len())..]).current_dir(dir);
-    hook::as_command(&mut cmd, switched_dir);
+    exec::as_command(&mut cmd, switched_dir);
     match cmd.status() {
         Ok(status) => Ok(status.code().unwrap_or(1)),
         Err(e) => err("usage", format!("没能运行 {}：{e}", path.display())),

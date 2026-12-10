@@ -1,11 +1,9 @@
-//! Commands that wait in one process for the center to change, so a plugin
-//! that waits starts one program instead of polling with many: `aigit
-//! events --wait` (new events) and the single queue-entry wait loop (`entry`,
-//! shared by `land`, `revert`, and `queue wait`). Both only read; they ask
-//! SQLite, not git, while they wait.
-use crate::workdir::{self, ask, not_landed, rejection};
+//! Commands that wait in one process for the center to change: `aigit events --wait`
+//! and the single queue-entry wait loop (`entry`, shared by `land`, `revert`,
+//! and `queue wait`).
+use crate::workdir::{self, RUNNER_LOCK, ask, cli_entry, not_landed, rejection};
 use aigit_core::error::Result;
-use aigit_core::{Store, locks, queue};
+use aigit_core::{Store, locks};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -27,7 +25,6 @@ pub struct EventsAsk {
 pub fn events(store: &Store, ask_for: &EventsAsk) -> Result<Value> {
     let wait = ask_for.wait.unwrap_or(0);
     if wait > 0 {
-        // Waiting asks SQLite only; release open git pack handles while sleeping.
         store.git.rest();
     }
     let until = Instant::now() + Duration::from_secs(wait);
@@ -42,8 +39,6 @@ pub fn events(store: &Store, ask_for: &EventsAsk) -> Result<Value> {
         if found || Instant::now() >= until {
             return Ok(r);
         }
-        // Events of other kinds went by: read on from after them, and say
-        // so in `next` if nothing comes.
         since = r["next"].as_i64().unwrap_or(since).max(since);
         std::thread::sleep(Duration::from_millis(100));
     }
@@ -68,23 +63,24 @@ pub enum WaitOutcome {
 }
 
 /// Single waiting loop for `land`, `revert`, and `queue wait`: fails fast via
-/// `locks::check_not_held` if the caller already holds `queue.lock`, kicks the
-/// runner (with `overdue` checks) before entering the loop and every 2 seconds
-/// while waiting, and stops once the entry leaves `queue::WORKED_ON` (and, when
-/// `settled` or `wait_auto`, leaves the relevant `waiting` state).
+/// `locks::check_not_held` if the caller already holds `runner.lock`, kicks the
+/// runner before entering the loop and every 2 seconds while waiting, and stops
+/// once the entry leaves `queued` (and, when `settled` or `wait_auto`, leaves
+/// the relevant `waiting` state).
 pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
-    locks::check_not_held(&store.dir.join("queue.lock"))?;
+    locks::check_not_held(&store.dir.join(RUNNER_LOCK))?;
     workdir::kick_runner(store);
-    store.git.rest(); // the wait may be long, and asks git nothing
+    store.git.rest();
     let until = opts
         .timeout
         .map(|secs| Instant::now() + Duration::from_secs(secs));
     let start = Instant::now();
     let mut kicked = Instant::now();
     loop {
-        let found = ask(store, json!({"op": "entry", "entry": id}))?;
+        let resp = ask(store, json!({"op": "queue", "entry": id}))?;
+        let found = cli_entry(&resp["entries"][0]);
         let state = found["state"].as_str().unwrap_or("");
-        let keep_waiting = queue::WORKED_ON.contains(&state)
+        let keep_waiting = state == "queued"
             || (state == "waiting"
                 && (opts.settled || (opts.wait_auto && found["detail"]["auto"] == true)));
         if !keep_waiting {
@@ -107,9 +103,6 @@ pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
 }
 
 /// `aigit queue wait <entry>`: wait until request `entry` leaves the line.
-/// Keeps waiting on `waiting` when `detail.auto == true` (or `--settled`),
-/// returning exit code 0 on `landed`/`noop`, 2 on manual `waiting`, 3 on
-/// `--timeout`, and an error (`rejected`/`canceled`) with exit code 1.
 pub fn queue_wait(
     store: &Store,
     id: i64,

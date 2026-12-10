@@ -162,6 +162,11 @@ fn changes_sql_statement_counts_stay_within_baseline() {
         show1 <= 12,
         "show-like(1) used {show1} SQL statements (baseline 12)"
     );
+    let main_empty = measure(json!({"protocol": 2, "op": "main", "on_disk": true}));
+    assert_eq!(
+        main_empty, 1,
+        "op:main with on_disk:true on empty queue must execute exactly 1 SQL query (got {main_empty})"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

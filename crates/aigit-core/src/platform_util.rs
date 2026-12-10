@@ -58,9 +58,9 @@ pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::
         .stdout(out)
         .stderr(err)
         .env_remove("AIGIT_DIR")
-        .env_remove(crate::queue::IN_HOOK)
+        .env_remove("AIGIT_HOOK")
         .env_remove(crate::git::NESTED)
-        .env_remove(crate::hook::IN_PLUGIN_STATUS)
+        .env_remove("AIGIT_IN_PLUGIN_STATUS")
         .env_remove(crate::locks::ENV);
     platform::detach_command(&mut cmd);
     cmd.spawn().map(|_| ())
@@ -74,7 +74,7 @@ pub fn kill_tree(child: &mut Child) {
 }
 
 /// Find the hook program `name` in `dir`, if one is installed.
-pub(crate) fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
+pub fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
     platform::hook_candidates(name)
         .into_iter()
         .map(|n| dir.join(n))
@@ -85,7 +85,7 @@ pub(crate) fn find_hook(dir: &Path, name: &str) -> Option<PathBuf> {
 /// existing directories only), then on PATH (absolute directories only), under
 /// any of the names a program of that name can have on this system. An empty or
 /// relative entry means wherever the caller happens to be and is ignored.
-pub(crate) fn find_program_with(extra: &[PathBuf], name: &str) -> Option<PathBuf> {
+pub fn find_program_with(extra: &[PathBuf], name: &str) -> Option<PathBuf> {
     let names = platform::hook_candidates(name);
     let in_dir = |dir: &Path| names.iter().map(|n| dir.join(n)).find(|p| p.is_file());
     if let Some(found) = extra

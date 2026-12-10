@@ -92,8 +92,10 @@
   提示若要撤掉用 `git revert --no-edit <提交>`。
 - **主干自动并入（`caught_up`）**：按 `(agent, 路径)` 合并挂 `caught-up` 附注，
   与 `status` 共用 `DirState::is_idle_without_work` 判断，详见 [delivery.md](delivery.md)。
-- **队列告警（`queue_alarm`）**：只给所属工作目录挂不阻断的 `queue-alarm:<entry>` 附注，
-  用普通 git/代码措辞说明等待时长与瓶颈，请求结束后自动撤回。
+- **队列告警（`queue_alarms`）**：不再订阅 `queue_alarm` 事件，改为在 hook 刷新时读取
+  `aigit status --json` 的 `queue_alarms`，给所属工作目录挂不阻断的 `queue-alarm:<entry>`
+  附注，用普通 git/代码措辞说明等待时长与瓶颈，请求结束后自动撤回。排队超时不再单独
+  叫醒闲着的会话（会话下一次动时看到，`aigit status` 和网页照常显示）。
 
 ## 冲突告诉谁
 

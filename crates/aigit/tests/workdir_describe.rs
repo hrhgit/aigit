@@ -201,6 +201,7 @@ fn explicit_title_and_labels_survive_externally_closed_change() {
 #[test]
 fn describe_flags_never_resurrect_after_paused_land_or_merge() {
     let lab = Lab::new("desc-pause-no-leak");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
 

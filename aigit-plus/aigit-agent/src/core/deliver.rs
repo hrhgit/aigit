@@ -29,13 +29,27 @@ use aigit_plugin_kit::center::Client;
 use std::path::Path;
 
 /// Bring what is to be delivered up to date with the directory as it is now.
-pub fn refresh(state: &mut DirState, place: &Place, _aigit: &Client, snap: &Snapshot) {
+pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snapshot) {
     if snap.main.is_some() {
         state.repo.main = snap.main.clone();
     }
     record::switch(state, snap);
     let view = snap.landing_view();
     outcome::settle(state, place, &view, SettleAt::MidTurn);
+    if snap.has_queue_alarms {
+        outcome::sync_queue_alarms(state, place, snap);
+    } else if let Some(entry) = snap
+        .last_entry
+        .as_ref()
+        .filter(|e| e.kind == "land" && e.is_active())
+        && state
+            .find(CORE, &outcome::queue_alarm_key(entry.entry))
+            .is_none()
+        && let Ok(raw) = aigit.status()
+    {
+        let status_snap = Snapshot::from(&raw);
+        outcome::sync_queue_alarms(state, place, &status_snap);
+    }
     conflict::track_main(state, snap);
     caught_up(state, place, snap);
     state.inbox.stirred = None;
@@ -47,6 +61,7 @@ pub struct PreparedRefresh {
     pub snapshot: Snapshot,
     pub head: Option<String>,
     pub rejection_files: Option<Vec<String>>,
+    pub queue_alarm_files: Vec<(i64, Vec<String>)>,
     pub caught_up: CaughtUpPlan,
 }
 
@@ -67,11 +82,13 @@ pub fn prepare_stirred(
     let head = snapshot.head.clone();
     let view = snapshot.landing_view();
     let rejection_files = outcome::prefetch_failure_files(&dir_place, &view);
+    let queue_alarm_files = outcome::prefetch_queue_alarm_files(&dir_place, &snapshot);
     let caught_up = plan_caught_up(snap_state, &dir_place, &snapshot, || alarm_after);
     Some(PreparedRefresh {
         snapshot,
         head,
         rejection_files,
+        queue_alarm_files,
         caught_up,
     })
 }
@@ -89,6 +106,7 @@ pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
         prepared.rejection_files.as_deref(),
         SettleAt::Boundary,
     );
+    outcome::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
     conflict::track_main(state, &prepared.snapshot);
     apply_caught_up(state, prepared.caught_up);
     state.inbox.stirred = None;

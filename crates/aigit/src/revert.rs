@@ -1,9 +1,8 @@
-//! `aigit revert`: take a landing back, or put main back to a commit, for
-//! people. Both are the kernel's `revert` request (docs/core/merge.md,
-//! "撤回一次落地" and "退回到某个提交"), waited for the way `land` waits.
+//! `aigit revert`: take a landing back, or put main back to a commit.
+//! Sends `op: "enqueue"` (`revert` or `to` with `expect.main`) and waits like `land`.
 use crate::text::{s, short, waiting_text};
 use crate::wait::{self, WaitOpts, WaitOutcome};
-use crate::workdir::{ask, not_landed, rejection};
+use crate::workdir::{RUNNER_LOCK, ask, cli_entry, not_landed, rejection};
 use aigit_core::Store;
 use aigit_core::error::{Error, Result, err};
 use serde_json::{Value, json};
@@ -19,9 +18,8 @@ pub fn run(
     wait: bool,
 ) -> Result<(Value, i32)> {
     if wait {
-        aigit_core::locks::check_not_held(&store.dir.join("queue.lock"))?;
+        aigit_core::locks::check_not_held(&store.dir.join(RUNNER_LOCK))?;
     }
-    // Names are read where the command is run: `HEAD~2` there is what one means.
     let git = store.git.at(dir);
     let said = |mut req: Value| {
         if !message.is_empty() {
@@ -36,11 +34,10 @@ pub fn run(
             let Some(target) = git.rev(to)? else {
                 return err("not_found", format!("没有提交 {to}"));
             };
-            said(json!({"op": "revert", "to": target}))?
+            let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+            let cur_main = meta["main"].as_str().unwrap_or_default().to_string();
+            said(json!({"op": "enqueue", "to": target, "expect": {"main": cur_main}}))?
         }
-        // A landing commit, or else a change (its id or a unique prefix).
-        // Resolved once: if `what` matches both a landing commit and a change
-        // prefix, refuse as ambiguous (`usage`) and ask for the full id.
         (Some(what), None) => {
             store.reconcile_for_write()?;
             let rev = git.rev(what)?;
@@ -63,8 +60,15 @@ pub fn run(
                     return Err(Error::new("usage", text)
                         .with(json!({"landing": l, "candidates": e.data["candidates"]})));
                 }
-                (Some(l), Err(_)) => said(json!({"op": "revert", "landing": l}))?,
-                (None, Ok(c)) => said(json!({"op": "revert", "change": c}))?,
+                (Some(l), Err(_)) => said(json!({"op": "enqueue", "revert": l}))?,
+                (None, Ok(c)) => {
+                    let resp = ask(store, json!({"op": "changes", "ids": [c]}))?;
+                    let landing = resp["changes"][0]["last_landing"]["main_commit"]
+                        .as_str()
+                        .ok_or_else(|| Error::new("not_found", "主干上没有这次落地"))?
+                        .to_string();
+                    said(json!({"op": "enqueue", "revert": landing}))?
+                }
                 (None, Err(e)) if e.code == "usage" => return Err(e),
                 (None, Err(_)) if rev.is_some() => return err("not_found", "主干上没有这次落地"),
                 (None, Err(e)) => return Err(e),
@@ -75,12 +79,17 @@ pub fn run(
             return err("usage", text);
         }
     };
+    let entry = cli_entry(&entry);
     if !wait {
         return Ok((json!({"entry": entry}), 0));
     }
-    let id = entry["entry"].as_i64().unwrap_or(0);
-    let entry = match wait::entry(store, id, WaitOpts::default())? {
-        WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
+    let entry = if entry["state"].as_str() == Some("queued") {
+        let id = entry["entry"].as_i64().unwrap_or(0);
+        match wait::entry(store, id, WaitOpts::default())? {
+            WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
+        }
+    } else {
+        entry
     };
     let main = store.git.ref_commit(aigit_core::store::MAIN)?;
     match s(&entry["state"]) {

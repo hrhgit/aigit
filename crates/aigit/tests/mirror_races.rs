@@ -53,6 +53,7 @@ fn what_git_did_at_that_moment_is_not_overwritten() {
         } else {
             "m-race-ref"
         });
+        lab.hook("cat > /dev/null; exit 0");
         let (repo, w1) = (lab.repo(), lab.connect("w1"));
         if !checked_out {
             lab.git(&repo, &["switch", "-q", "-c", "elsewhere"]);
@@ -117,6 +118,7 @@ fn a_command_leaves_it_to_the_runner_while_requests_wait() {
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
+    lab.hook("cat > /dev/null; exit 0");
     lab.set_line(&w2, "f.txt", 9, "nine");
     lab.quiet(&w2, &["land", "--no-wait"]);
     lab.git(&repo, &["config", "--unset", "aigit.follow"]);

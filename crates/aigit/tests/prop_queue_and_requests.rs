@@ -41,6 +41,7 @@ proptest! {
     ) {
         let lab = Lab::new("prop-b08");
         lab.no_follow();
+        lab.hook("cat > /dev/null; exit 0");
         let mut jobs = Vec::with_capacity(1 + rest.len());
         // 至少保证第一个任务不被取消，使故障点必定触发。
         jobs.push(Job {
@@ -49,6 +50,7 @@ proptest! {
         });
         jobs.extend(rest);
         let mut tracked: Vec<(i64, String, usize, bool)> = Vec::new();
+        let fp = ["after_candidate", "before_land", "after_land"][fp_idx];
 
         for (i, job) in jobs.iter().enumerate() {
             let w = lab.root.join(format!("w{i}"));
@@ -60,6 +62,24 @@ proptest! {
             );
             prop_assert_eq!(conn.code, 0, "{} {}", conn.out, conn.err);
             lab.set_line(&w, "f.txt", job.line, &format!("job-{i}"));
+            if i == 0 && fp == "after_candidate" {
+                let pub0 = lab.quiet(&w, &["publish"]);
+                let ver = pub0["published"].as_str().unwrap().to_string();
+                let crashed = lab.run(
+                    &w,
+                    &["land", "--no-wait"],
+                    &[("AIGIT_FAILPOINT", fp), ("AIGIT_NO_RUNNER", "1")],
+                    None,
+                );
+                prop_assert_eq!(crashed.code, 86, "{}: {} {}", fp, crashed.out, crashed.err);
+                let entries = lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let eid = entries[0]["entry"].as_i64().unwrap();
+                tracked.push((eid, ver, job.line, false));
+                continue;
+            }
             let enq = lab.quiet(&w, &["land", "--no-wait"]);
             let eid = enq["entry"]["entry"].as_i64().unwrap();
             let ver = enq["entry"]["version"].as_str().unwrap().to_string();
@@ -70,22 +90,23 @@ proptest! {
             tracked.push((eid, ver, job.line, job.cancel_before_run));
         }
 
-        // 在随机故障点中断一次 queue run，并断言确实触发了故障点。
-        let fp = ["after_candidate", "before_land", "after_land"][fp_idx];
-        let crashed = lab.run(
-            &lab.repo(),
-            &["queue", "run"],
-            &[("AIGIT_FAILPOINT", fp), ("AIGIT_NO_RUNNER", "1")],
-            None,
-        );
-        prop_assert_eq!(
-            crashed.code,
-            86,
-            "{}: {} {}",
-            fp,
-            crashed.out,
-            crashed.err
-        );
+        // 在随机故障点中断一次 queue run（before_land / after_land），并断言确实触发了故障点。
+        if fp != "after_candidate" {
+            let crashed = lab.run(
+                &lab.repo(),
+                &["queue", "run"],
+                &[("AIGIT_FAILPOINT", fp), ("AIGIT_NO_RUNNER", "1")],
+                None,
+            );
+            prop_assert_eq!(
+                crashed.code,
+                86,
+                "{}: {} {}",
+                fp,
+                crashed.out,
+                crashed.err
+            );
+        }
 
         // 只运行一次普通 status（不带 NO_RUNNER），不调 settle/queue run，验证 status 自己拉起 runner 把队列收敛完。
         lab.ok(&lab.repo(), &["status"]);

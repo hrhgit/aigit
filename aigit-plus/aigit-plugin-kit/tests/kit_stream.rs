@@ -20,7 +20,7 @@ fn read_only_ops_include_merge_and_idempotent_keys_retry_after_send() {
         READ_ONLY_KERNEL_OPS.contains(&"merge"),
         "内核只读操作清单应含 merge：{READ_ONLY_KERNEL_OPS:?}"
     );
-    for op in ["main", "changes", "events", "queue", "entry", "merge"] {
+    for op in ["main", "changes", "events", "queue", "merge"] {
         assert!(
             can_retry_after_send(&json!({"op": op})),
             "只读操作 {op} 发出后断流应可重发"

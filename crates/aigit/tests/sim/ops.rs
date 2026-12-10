@@ -200,12 +200,17 @@ impl SimState {
             return;
         }
         let (landing, change) = &live_landings[pick % live_landings.len()];
-        let req = if by_change {
-            json!({"op": "revert", "change": change})
+        let r = if by_change {
+            self.lab.run(
+                &self.lab.repo(),
+                &["revert", "--no-wait", change],
+                &[("AIGIT_NO_RUNNER", "1")],
+                None,
+            )
         } else {
-            json!({"op": "revert", "landing": landing})
+            self.lab
+                .request(json!({"op": "enqueue", "revert": landing}))
         };
-        let r = self.lab.request(req);
         self.record_main();
         self.log(format!(
             "step {step:02}: revert ({}) -> code={}",

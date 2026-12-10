@@ -7,14 +7,17 @@
 //! stays up: it hands the events not handed over yet to `hooks/on-event`
 //! and to every plugin named in `aigit.onEvent` (filtered by optional
 //! `aigit.<name>.events` subscriptions).
+pub(crate) mod exec;
+pub(crate) mod locate;
 mod manage;
+pub(crate) mod pre_land;
 
 pub use manage::{Points, add, add_text, list, list_text, remove, remove_text, run_external};
 
 use crate::workdir::{lock_at, try_take};
 use aigit_core::error::{Result, err};
 use aigit_core::store::{now, test_pause};
-use aigit_core::{Store, events, hook, platform};
+use aigit_core::{Store, events, platform};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -44,11 +47,11 @@ fn failure(store: &Store, name: &str) -> Option<Value> {
 /// Event kinds subscribed by plugin `name` (`aigit.<name>.events`).
 /// Empty means all event kinds (including for `hooks/on-event`).
 fn subscribed_events(store: &Store, name: &str) -> Result<Vec<String>> {
-    if name.is_empty() || !hook::plain(name) {
+    if name.is_empty() || !exec::plain(name) {
         return Ok(Vec::new());
     }
     let mut kinds = Vec::new();
-    for kind in store.git.config_all(&hook::events_key(name))? {
+    for kind in store.git.config_all(&exec::events_key(name))? {
         if !kinds.contains(&kind) {
             kinds.push(kind);
         }
@@ -75,7 +78,7 @@ fn retry_at(store: &Store, failed: &Value) -> i64 {
 /// has not been seen before is told of what happens from here on, this
 /// command's own events included. Returns the current `on-event` program names.
 pub fn notice(store: &Store) -> Result<Vec<String>> {
-    let names = hook::names(store, POINT, KEY)?;
+    let names = exec::names(store, POINT, KEY)?;
     for name in &names {
         if seen(store, name)?.is_none() {
             // The newest event as it is in the write that notes it: one
@@ -169,7 +172,7 @@ fn next_batch(
 /// Hand one program what it is owed, a batch at a time. The place it has
 /// got to moves only when it says it took a batch (it ends with success):
 /// after a failure or a crash of ours it is handed the same events again.
-fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
+fn tell(store: &Store, program: &exec::Program) -> Result<Told> {
     let name = &program.name;
     let Some(mut at) = seen(store, name)? else {
         return Ok(Told::All(0)); // named while this command ran: the next one notices it
@@ -179,10 +182,10 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
         return Ok(Told::Later);
     }
     let kinds = subscribed_events(store, name)?;
-    let places = hook::Places::of(store);
+    let places = exec::Places::of(store);
     let limit = store.config_secs("aigit.eventTimeout", 60);
     let part = Some(name.as_str()).filter(|n| !n.is_empty());
-    let scratch = hook::scratch(&store.dir, &format!("event-{}", part.unwrap_or("hook")))?;
+    let scratch = exec::scratch(&store.dir, &format!("event-{}", part.unwrap_or("hook")))?;
     let mut told = 0;
     loop {
         let Some((events, next_seen)) = next_batch(store, name, at, &kinds)? else {
@@ -194,13 +197,13 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
         let input: String = events.iter().map(|event| format!("{event}\n")).collect();
         test_pause("tell");
         // It holds nothing of ours and may run any command of ours
-        // (`hook::Called::OnEvent`).
-        let why = match program.command(POINT, hook::Called::OnEvent, &places) {
+        // (`exec::Called::OnEvent`).
+        let why = match program.command(POINT, exec::Called::OnEvent, &places) {
             Err(why) => Some(why.message),
             Ok(mut cmd) => {
                 cmd.current_dir(&store.git.common);
                 store.git.rest(); // it may run for a while
-                hook::run(cmd, &scratch, &input, limit, &|| Ok(false))?.failure(limit, 2000)
+                exec::run(cmd, &scratch, &input, limit, &|| Ok(false))?.failure(limit, 2000)
             }
         };
         let note = format!("{FAILED}:{name}");
@@ -228,7 +231,7 @@ fn tell(store: &Store, program: &hook::Program) -> Result<Told> {
 /// takes long (up to `aigit.eventTimeout`) holds up none of the others.
 /// Each is told with a store of its own (a store is not shared between
 /// threads); what each has been told is kept under its own name.
-fn tell_all(store: &Store, programs: &[hook::Program]) -> Vec<(String, Result<Told>)> {
+fn tell_all(store: &Store, programs: &[exec::Program]) -> Vec<(String, Result<Told>)> {
     if let [program] = programs {
         return vec![(program.shown(POINT), tell(store, program))];
     }
@@ -265,8 +268,8 @@ pub fn run(store: &Store) -> Result<Value> {
         };
         // Only the one holding the lock tells: what is in `tmp/` is left
         // by one that was killed.
-        hook::sweep(&store.dir, "event-", std::time::Duration::ZERO);
-        let programs: Vec<hook::Program> = hook::programs(store, POINT, KEY)?
+        exec::sweep(&store.dir, "event-", std::time::Duration::ZERO);
+        let programs: Vec<exec::Program> = exec::programs(store, POINT, KEY)?
             .into_iter()
             .filter(|program| !skip.contains(&program.name))
             .collect();
@@ -296,7 +299,7 @@ pub fn run(store: &Store) -> Result<Value> {
             return Err(e);
         }
         // Events may have come while we were letting go, to someone who found the lock taken.
-        let names = hook::names(store, POINT, KEY)?;
+        let names = exec::names(store, POINT, KEY)?;
         if !events_due_for(store, &names, &skip)? {
             return Ok(json!({"running": false, "told": told}));
         }

@@ -2,10 +2,10 @@
 //!
 //! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
+use super::runner::queue_alarms;
 use super::{Outcome, WorkDir, ask, items, view};
 use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
-use aigit_core::overdue;
 use aigit_core::store::{Store, test_pause};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -41,7 +41,7 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
             let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
             let main = meta["main"].as_str().unwrap_or_default().to_string();
             let mirror = mirror::state_at(store, Some(&main))?;
-            let queue = ask(store, json!({"op": "queue", "all": false}))?;
+            let queue = view::cli_queue(&ask(store, json!({"op": "queue", "all": false}))?);
             let r = json!({
                 "workdir": Value::Null,
                 "branch": Value::Null,
@@ -63,8 +63,7 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
     let main = r["main"].as_str().map(str::to_string);
     r["main_note"] =
         notes::on_main(store, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
-    let limits = overdue::Limits::of(store);
-    r["queue_alarms"] = json!(overdue::alarms(store, limits)?);
+    r["queue_alarms"] = json!(queue_alarms(store)?);
     // Release the workdir lock before invoking plugins so any plugin
     // inspecting this workdir cannot deadlock on it.
     let (plugins, plugin_path_warnings) = if no_plugins || plugin_status::in_plugin_status() {

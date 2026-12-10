@@ -15,20 +15,20 @@
 
 | 用到的 | 几处 | 哪一类 |
 |---|---|---|
-| `store.meta` | 14 | 记号 |
-| `store.set_meta` | 2 | 记号 |
+| `store.meta` | 16 | 记号 |
+| `store.set_meta` | 4 | 记号 |
 | `store.cas_meta` | 3 | 记号 |
 | `store.delete_metas` | 1 | 记号 |
 | `store.init_meta_to_last_event` | 1 | 记号 |
 | `store.set_metas` | 1 | 记号 |
-| `store.dir` | 28 | 读 |
+| `store.dir` | 37 | 读 |
 | `store.main_branch` | 20 | 读 |
-| `store.machine_id` | 3 | 读 |
-| `store.changed_paths` | 6 | 读 |
+| `store.changed_paths` | 7 | 读 |
+| `store.machine_id` | 4 | 读 |
 | `publish::VersionMeta` | 4 | 读 |
 | `store.change_versions` | 4 | 读 |
-| `events::last_event` | 2 | 读 |
 | `store.resolve_change` | 3 | 读 |
+| `events::last_event` | 2 | 读 |
 | `events::scan_kinds` | 2 | 读 |
 | `events::Ask` | 1 | 读 |
 | `events::events` | 1 | 读 |
@@ -37,72 +37,46 @@
 | `store.change_meta` | 1 | 读 |
 | `store.change_state` | 1 | 读 |
 | `store.has_landing` | 1 | 读 |
-| `store.has_queue_work` | 1 | 读 |
 | `store.live_landed_heads` | 1 | 读 |
 | `store.take_refresh_errors` | 1 | 读 |
 | `store::LocalOrigin` | 1 | 读 |
-| `store::Store` | 176 | 步骤 |
-| `locks::LockGuard` | 12 | 步骤 |
+| `store::Store` | 189 | 步骤 |
+| `locks::LockGuard` | 15 | 步骤 |
 | `store.reconcile_for_write` | 5 | 步骤 |
-| `store::lock_at` | 4 | 步骤 |
 | `locks::check_not_held` | 3 | 步骤 |
-| `store.durable_to` | 2 | 步骤 |
 | `store.merge3` | 3 | 步骤 |
-| `store::try_take` | 2 | 步骤 |
-| `overdue::Limits` | 2 | 步骤 |
+| `store::lock_at` | 3 | 步骤 |
+| `locks::ENV` | 2 | 步骤 |
 | `request::handle` | 2 | 步骤 |
+| `store.durable_to` | 2 | 步骤 |
 | `store.record_dir_connected` | 2 | 步骤 |
+| `store::try_take` | 2 | 步骤 |
 | `advance::Ask` | 1 | 步骤 |
 | `advance::advance` | 1 | 步骤 |
-| `overdue::Look` | 1 | 步骤 |
-| `overdue::alarms` | 1 | 步骤 |
-| `overdue::look` | 1 | 步骤 |
-| `overdue::raise` | 1 | 步骤 |
-| `queue::run` | 1 | 步骤 |
+| `locks::export_env` | 1 | 步骤 |
 | `store.clear_reconcile_cache` | 1 | 步骤 |
 | `store.record_branch_apart` | 1 | 步骤 |
+| `store::test_pause` | 18 | 借 |
+| `store::now` | 16 | 借 |
 | `store::MAIN` | 14 | 借 |
-| `store::test_pause` | 17 | 借 |
-| `store::now` | 12 | 借 |
+| `store.config_secs` | 9 | 借 |
 | `store::failpoint` | 9 | 借 |
-| `hook::Program` | 6 | 借 |
-| `hook::check_plain` | 6 | 借 |
-| `hook::Places` | 4 | 借 |
-| `hook::plain` | 4 | 借 |
-| `hook::programs` | 3 | 借 |
-| `store.config_secs` | 4 | 借 |
-| `hook::Called` | 3 | 借 |
-| `hook::events_key` | 3 | 借 |
-| `hook::run` | 3 | 借 |
-| `hook::scratch` | 3 | 借 |
-| `hook::sweep` | 3 | 借 |
+| `queue::PRE_LAND_HOOK` | 5 | 借 |
 | `store::usable_dir` | 3 | 借 |
-| `hook::names` | 2 | 借 |
-| `hook::program_key` | 2 | 借 |
-| `hook::tail` | 2 | 借 |
 | `publish::parse_label` | 2 | 借 |
-| `queue::KEY` | 1 | 借 |
-| `queue::POINT` | 1 | 借 |
+| `queue::is_in_line` | 2 | 借 |
 | `request::PROTOCOL` | 2 | 借 |
 | `store.new_id` | 2 | 借 |
-| `hook::IN_PLUGIN_STATUS` | 1 | 借 |
-| `hook::Ran` | 1 | 借 |
-| `hook::as_command` | 1 | 借 |
-| `hook::find_plugin` | 1 | 借 |
-| `hook::locate` | 1 | 借 |
-| `hook::plugin_paths` | 1 | 借 |
 | `queue::IN_LINE` | 1 | 借 |
-| `queue::WORKED_ON` | 1 | 借 |
-| `queue::is_in_line` | 1 | 借 |
-| `queue::is_worked_on` | 1 | 借 |
+| `queue::PRE_LAND_KEY` | 1 | 借 |
 | `request::check` | 1 | 借 |
 
 ## 四类的定义
 
-- **记号**：命令行把自己的进度存在内核的库里。`store.meta`、`set_meta`、`set_metas`、`cas_meta`、`delete_metas` 这一组读写杂项记录的都算（`main` 分支对到哪、每个插件的事件送到第几个、主干铺到哪）。
-- **读**：直接读内核的数据。机器号、合并规则、改动的版本和标题、数据目录在哪、`main` 分支叫什么、有没有在排的请求。
-- **步骤**：直接推内核里面的步骤。核对主干（`reconcile`、`reconcile_for_write`）、拿内核的锁（`locks::`）、叫队列跑（`queue::run`）、到点的事（`overdue::`）、把提交并进主干（`advance::`）、等落盘（`durable_to`）。
-- **借**：借内核里的小工具，不读也不改内核的状态。找插件和跑插件的 `hook::`、取号、取时间、解析标签。
+- **记号**：命令行把自己的进度存在内核的库里。`store.meta`、`set_meta`、`set_metas`、`cas_meta`、`delete_metas` 这一组读写杂项记录的都算（`main` 分支对到哪、每个插件的事件送到第几个、主干铺到哪、`pre-land` 环境故障记录）。
+- **读**：直接读内核的数据。机器号、合并规则、改动的版本和标题、数据目录在哪、`main` 分支叫什么。
+- **步骤**：直接推内核里面的步骤。核对主干（`reconcile_for_write`）、拿锁与导锁（`locks::`）、把提交并进主干（`advance::`）、等落盘（`durable_to`）。
+- **借**：借内核里的小工具与常量，不读也不改内核的状态。取号、取时间、读秒数配置、解析标签、队列常量。
 
 ## 怎么让它变少
 

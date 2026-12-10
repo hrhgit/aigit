@@ -20,9 +20,11 @@ use std::collections::HashSet;
 /// `announce`: say `landed` (not when main is read anew and it was said
 /// before); `taken`: the landings taken back by a commit read in the same
 /// go, whose requests are not landed by it.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record(
     db: &Connection,
     commit: &str,
+    prev_main: Option<&str>,
     change: &str,
     version: &str,
     who: &Who,
@@ -36,6 +38,7 @@ pub(crate) fn record(
     add(
         db,
         commit,
+        prev_main,
         change,
         version,
         who,
@@ -46,9 +49,11 @@ pub(crate) fn record(
 }
 
 /// Record a landing and what follows from it.
+#[allow(clippy::too_many_arguments)]
 fn add(
     db: &Connection,
     commit: &str,
+    prev_main: Option<&str>,
     change: &str,
     version: &str,
     who: &Who,
@@ -67,14 +72,21 @@ fn add(
     // A landing taken back in the same batch does not advance any request:
     // neither the one that made this candidate nor one asking for the same version.
     if !taken.contains(commit) {
-        let made = crate::store::landed_candidate(db, commit)?;
+        let made = crate::store::landed_candidate(db, commit, prev_main)?;
         entry = made.last().copied();
-        let asked = column(
+        let asked = column::<i64>(
             db,
-            "SELECT id FROM queue WHERE change_id=?1 AND version=?2 AND kind='land' ORDER BY id",
+            "SELECT id FROM queue
+             WHERE change_id=?1 AND version=?2 AND kind='land' AND outcome IS NULL
+             ORDER BY id",
             [change, version],
         )?;
-        let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+        let mut shifted = Vec::new();
+        for &id in &asked {
+            if queue::settle_landed_in(db, id, commit, prev_main, true)? {
+                shifted.push(id);
+            }
+        }
         if entry.is_none() {
             entry = shifted.last().copied();
         }

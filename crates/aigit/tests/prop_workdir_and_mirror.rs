@@ -81,6 +81,7 @@ proptest! {
         prop_assert_eq!(lab.read(&w1, "f.txt"), want_f2);
 
         // 4. 排上队之后删掉目录：下一条命令不取消这个请求，也不关改动。
+        lab.hook("cat > /dev/null; exit 0");
         let enq = lab.quiet(&w1, &["land", "--no-wait"]);
         let eid = enq["entry"]["entry"].as_i64().unwrap();
         fs::remove_dir_all(&w1).unwrap();

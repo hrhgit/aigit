@@ -105,9 +105,11 @@ fn the_file_in_hooks_refuses_in_its_own_words() {
     assert_eq!(log(&lab, "asked"), "");
 }
 
-// 65. 一个程序说“还要等”：请求停在一边，写明是谁；重问时从头把每个程序再问一遍。
+// 65（2026-12-09 排队换做法改了口径）：一个程序说“还要等”，请求停在一边并写明是谁；
+//    重问和 `aigit queue retry` 只再问说还在看的那个程序，前面已放行的程序留着不重问，
+//    候选没重做则 attempts 不加。
 #[test]
-fn a_program_that_says_wait_is_asked_again_and_so_are_the_others() {
+fn a_program_that_says_wait_is_asked_again_without_reasking_passed_programs() {
     let lab = quiet_lab("wait");
     lab.plugin("one", &note(&lab, "asked", "one"));
     let waited = lab.root.join("waited");
@@ -127,6 +129,7 @@ fn a_program_that_says_wait_is_asked_again_and_so_are_the_others() {
     let entry = lab.entry(id);
     assert_eq!(entry["state"], "waiting", "{entry}");
     assert_eq!(entry["detail"]["by"], "two");
+    assert_eq!(entry["attempts"], 1, "{entry}");
     assert!(
         said(&entry).contains("aigit-two") && said(&entry).contains("not yet"),
         "{entry}"
@@ -136,8 +139,10 @@ fn a_program_that_says_wait_is_asked_again_and_so_are_the_others() {
 
     lab.ok(&lab.repo(), &["queue", "retry", &id.to_string()]);
     lab.ok(&lab.repo(), &["queue", "run"]);
-    assert_eq!(lab.entry(id)["state"], "landed");
-    assert_eq!(log(&lab, "asked"), "one\ntwo\none\ntwo\n");
+    let landed = lab.entry(id);
+    assert_eq!(landed["state"], "landed", "{landed}");
+    assert_eq!(landed["attempts"], 1, "candidate not rebuilt: {landed}");
+    assert_eq!(log(&lab, "asked"), "one\ntwo\ntwo\n");
 }
 
 // 103. 等着的请求，它的版本被别人用别的办法放进了主干（提交说明里写着是哪个改动的哪个版本）：
@@ -328,24 +333,6 @@ fn pre_land_receives_kind_and_respects_plugin_reported_infra_deny() {
     assert_eq!(entry["reason"], "hook", "{entry}");
     assert_eq!(entry["detail"]["infra"], true, "{entry}");
     assert_eq!(entry["detail"]["kind"], "infra", "{entry}");
-
-    // Also on stage: "cancel": plugin returning deny with infra:true produces cancel_refused + infra:true.
-    let _ = std::fs::remove_file(lab.data().join("hooks").join("pre-land"));
-    lab.plugin(
-        "holdinfra",
-        "#!/bin/sh\nin=$(cat)\ncase \"$in\" in\n  *'\"stage\":\"cancel\"'*)\n    echo '{\"decision\":\"deny\",\"reason\":\"cannot run aigit\",\"infra\":true}'\n    ;;\n  *)\n    echo '{\"decision\":\"pending\",\"reason\":\"remote\",\"ask_cancel\":true}'\n    ;;\nesac\n",
-    );
-    lab.name_plugin(ASK, "holdinfra");
-    lab.set_line(&dir, "f.txt", 3, "hold-me");
-    let id2 = lab.ok(&dir, &["land", "--no-wait"])["entry"]["entry"]
-        .as_i64()
-        .unwrap();
-    lab.ok(&repo, &["queue", "run"]);
-    let cancel = lab.run(&repo, &["queue", "cancel", &id2.to_string()], &[], None);
-    assert_ne!(cancel.code, 0);
-    assert_eq!(cancel.json["error"], "cancel_refused", "{}", cancel.out);
-    assert_eq!(cancel.json["data"]["infra"], true, "{}", cancel.out);
-    assert_eq!(cancel.json["data"]["kind"], "infra", "{}", cancel.out);
 }
 
 #[test]
@@ -353,13 +340,12 @@ fn error_rejection_marks_detail_infra_while_conflict_does_not() {
     let lab = Lab::new("reject-infra-error");
     let repo = lab.repo();
 
-    // `error`: missing git objects for a queued version -> detail.infra == true.
+    // `error`: missing git objects for a published version -> detail.infra == true.
     let w_err = lab.connect("w-err");
     lab.set_line(&w_err, "f.txt", 2, "err-v1");
-    let enq_err = lab.quiet(&w_err, &["land", "--no-wait"]);
-    let err_id = enq_err["entry"]["entry"].as_i64().unwrap();
+    let pub_err = lab.quiet(&w_err, &["publish"]);
     let err_change = lab.change(&w_err);
-    let err_ver = enq_err["entry"]["version"].as_str().unwrap();
+    let err_ver = pub_err["published"].as_str().unwrap().to_string();
     lab.git(
         &repo,
         &[
@@ -369,7 +355,12 @@ fn error_rejection_marks_detail_infra_while_conflict_does_not() {
         ],
     );
     lab.git(&repo, &["prune", "--expire=now"]);
-    lab.quiet(&repo, &["queue", "run"]);
+    let enq_err = lab.request(serde_json::json!({
+        "op": "enqueue",
+        "change": err_change,
+        "version": err_ver,
+    }));
+    let err_id = enq_err.json["entry"].as_i64().unwrap();
     let e_err = lab.entry(err_id);
     assert_eq!(e_err["state"], "rejected", "{e_err}");
     assert_eq!(e_err["reason"], "error", "{e_err}");
@@ -382,6 +373,7 @@ fn error_rejection_marks_detail_infra_while_conflict_does_not() {
     assert_eq!(ev_err["data"]["detail"]["infra"], true, "{ev_err}");
 
     // `conflict` (content rejection) must NOT set detail.infra.
+    lab.hook("cat > /dev/null; exit 0");
     let (wa, wb) = (lab.connect("wa"), lab.connect("wb"));
     lab.set_line(&wa, "f.txt", 6, "side-a");
     lab.set_line(&wb, "f.txt", 6, "side-b");
@@ -417,6 +409,8 @@ fn missing_rejections_mark_detail_infra() {
     lab.settle();
     let landed2 = lab.main();
 
+    // Install a pre-land check so rollback/revert stay active while we rewind main.
+    lab.hook("cat > /dev/null; exit 0");
     let rb_id = lab.quiet(&repo, &["revert", "--no-wait", "--to", &start])["entry"]["entry"]
         .as_i64()
         .unwrap();
@@ -424,6 +418,7 @@ fn missing_rejections_mark_detail_infra() {
         .as_i64()
         .unwrap();
     lab.git(&repo, &["update-ref", common::MAIN, &middle]);
+    // Trigger pass via queue run (or any verdict nudge): main moved -> candidate rebuilt -> missing.
     lab.quiet(&repo, &["queue", "run"]);
 
     for (label, id) in [("rollback", rb_id), ("revert", rev_id)] {
@@ -433,7 +428,7 @@ fn missing_rejections_mark_detail_infra() {
         assert_eq!(e["detail"]["infra"], true, "{label}: {e}");
     }
 
-    // `missing` on land (version row removed from DB).
+    // `missing` on land (version row removed from DB before candidate rebuild after main advances).
     let w_miss = lab.connect("w-miss");
     lab.set_line(&w_miss, "f.txt", 5, "miss-v1");
     let miss_id = lab.quiet(&w_miss, &["land", "--no-wait"])["entry"]["entry"]
@@ -444,6 +439,10 @@ fn missing_rejections_mark_detail_infra() {
     db.execute("DELETE FROM versions WHERE change_id=?1", [&miss_change])
         .unwrap();
     drop(db);
+    // Advance main externally so pass must rebuild miss_id's candidate and hit `missing`.
+    let tree = lab.git(&repo, &["rev-parse", &format!("{middle}^{{tree}}")]);
+    let bumped = lab.git(&repo, &["commit-tree", &tree, "-p", &middle, "-m", "bump"]);
+    lab.git(&repo, &["update-ref", common::MAIN, &bumped, &middle]);
     lab.quiet(&repo, &["queue", "run"]);
     let e_miss = lab.entry(miss_id);
     assert_eq!(e_miss["state"], "rejected", "{e_miss}");
@@ -452,51 +451,7 @@ fn missing_rejections_mark_detail_infra() {
 }
 
 #[test]
-fn main_moved_max_attempts_rejection_marks_detail_infra() {
-    let lab = quiet_lab("reject-infra-main-moved");
-    let repo = lab.repo();
-    // Advance refs/aigit/main on every hook call so the entry exhausts MAX_ATTEMPTS (20).
-    lab.hook(
-        r#"cat > /dev/null
-main=$(git rev-parse refs/aigit/main)
-tree=$(git rev-parse "$main^{tree}")
-n=0
-if [ -f "$AIGIT_DIR/moved-count" ]; then
-  n=$(cat "$AIGIT_DIR/moved-count")
-fi
-n=$((n + 1))
-echo "$n" > "$AIGIT_DIR/moved-count"
-commit=$(echo "move $n" | git commit-tree "$tree" -p "$main")
-git update-ref refs/aigit/main "$commit" "$main"
-exit 0"#,
-    );
-    let w = work(&lab, "w-moved", 2);
-    let enq = lab.quiet(&w, &["land", "--no-wait"]);
-    let id = enq["entry"]["entry"].as_i64().unwrap();
-    lab.quiet(&repo, &["queue", "run"]);
-
-    let e = lab.entry(id);
-    assert_eq!(e["state"], "rejected", "{e}");
-    assert_eq!(e["reason"], "main_moved", "{e}");
-    assert_eq!(e["attempts"], 20, "{e}");
-    assert_eq!(e["detail"]["attempts"], 20, "{e}");
-    assert_eq!(e["detail"]["infra"], true, "{e}");
-    assert!(
-        said(&e).contains("主干一直在变"),
-        "expected Chinese detail.message: {e}"
-    );
-    let ev = lab
-        .events()
-        .into_iter()
-        .find(|ev| ev["kind"] == "rejected" && ev["data"]["entry"] == id)
-        .expect("main_moved rejected event");
-    assert_eq!(ev["data"]["reason"], "main_moved", "{ev}");
-    assert_eq!(ev["data"]["detail"]["infra"], true, "{ev}");
-    assert_eq!(ev["data"]["detail"]["attempts"], 20, "{ev}");
-}
-
-#[test]
-fn pre_land_receives_center_machine_id_in_land_and_cancel_stages() {
+fn pre_land_receives_center_machine_id_in_land_stage() {
     let lab = quiet_lab("pre-land-machine");
     let repo = lab.repo();
     let dir = work(&lab, "a", 2);
@@ -507,23 +462,11 @@ fn pre_land_receives_center_machine_id_in_land_and_cancel_stages() {
     assert!(!expected.is_empty());
 
     let land_seen = lab.root.join("land-machine.json");
-    let cancel_seen = lab.root.join("cancel-machine.json");
     lab.plugin(
         "capmach",
         &format!(
-            "in=$(cat)\n\
-             case \"$in\" in\n\
-               *'\"stage\":\"cancel\"'*)\n\
-                 printf '%s' \"$in\" > '{cancel}'\n\
-                 exit 0\n\
-                 ;;\n\
-               *)\n\
-                 printf '%s' \"$in\" > '{land}'\n\
-                 echo '{{\"decision\":\"pending\",\"reason\":\"hold\",\"ask_cancel\":true}}'\n\
-                 ;;\n\
-             esac\n",
+            "cat > '{land}'\necho '{{\"decision\":\"allow\"}}'\n",
             land = land_seen.display(),
-            cancel = cancel_seen.display(),
         ),
     );
     lab.name_plugin(ASK, "capmach");
@@ -532,6 +475,7 @@ fn pre_land_receives_center_machine_id_in_land_and_cancel_stages() {
         .as_i64()
         .unwrap();
     lab.ok(&repo, &["queue", "run"]);
+    assert_eq!(lab.entry(id)["state"], "landed");
     let land_in: Value =
         serde_json::from_str(&std::fs::read_to_string(&land_seen).unwrap()).unwrap();
     assert_eq!(
@@ -539,14 +483,83 @@ fn pre_land_receives_center_machine_id_in_land_and_cancel_stages() {
         Some(expected.as_str()),
         "stage=land stdin must carry center machine id: {land_in}"
     );
+}
 
-    let canceled = lab.ok(&repo, &["queue", "cancel", &id.to_string()]);
-    assert_eq!(canceled["state"], "canceled", "{canceled}");
-    let cancel_in: Value =
-        serde_json::from_str(&std::fs::read_to_string(&cancel_seen).unwrap()).unwrap();
+// 174. `pre-land` 的回答可以带 `paths`（文件名列表）：还要等、不放行时记在请求的 `detail.paths`
+//      和 `waiting`、`rejected` 事件里；`paths` 不是文件名列表时按不放行，原因里说清。
+#[test]
+fn a_plugin_names_the_files_its_answer_is_about() {
+    let lab = quiet_lab("said-paths-pending");
+    lab.plugin(
+        "pender",
+        "cat >/dev/null\necho '{\"decision\":\"pending\",\"reason\":\"等检查\",\"paths\":[\"f.txt\"]}'",
+    );
+    lab.name_plugin(ASK, "pender");
+    let (_, change, entry) = queued(&lab, "a", 2, "a");
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let id = entry["entry"].as_i64().unwrap();
+    let now = lab.entry(id);
+    assert_eq!(now["state"], "waiting", "{now}");
     assert_eq!(
-        cancel_in["machine"].as_str(),
-        Some(expected.as_str()),
-        "stage=cancel stdin must carry center machine id: {cancel_in}"
+        now["detail"]["paths"],
+        serde_json::json!(["f.txt"]),
+        "{now}"
+    );
+    let waiting = lab
+        .events()
+        .into_iter()
+        .rfind(|e| e["kind"] == "waiting")
+        .unwrap();
+    assert_eq!(waiting["change"], change.as_str());
+    assert_eq!(
+        waiting["data"]["paths"],
+        serde_json::json!(["f.txt"]),
+        "{waiting}"
+    );
+
+    let lab = quiet_lab("said-paths-deny");
+    lab.plugin(
+        "denier",
+        "cat >/dev/null\necho '{\"decision\":\"deny\",\"reason\":\"不行\",\"paths\":[\"f.txt\"]}'",
+    );
+    lab.name_plugin(ASK, "denier");
+    let (_, change, entry) = queued(&lab, "a", 2, "a");
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let id = entry["entry"].as_i64().unwrap();
+    let now = lab.entry(id);
+    assert_eq!(now["state"], "rejected", "{now}");
+    assert_eq!(
+        now["detail"]["paths"],
+        serde_json::json!(["f.txt"]),
+        "{now}"
+    );
+    let rej = lab
+        .events()
+        .into_iter()
+        .rfind(|e| e["kind"] == "rejected")
+        .unwrap();
+    assert_eq!(rej["change"], change.as_str());
+    assert_eq!(
+        rej["data"]["detail"]["paths"],
+        serde_json::json!(["f.txt"]),
+        "{rej}"
+    );
+
+    let lab = quiet_lab("said-bad-paths");
+    lab.plugin(
+        "odd",
+        "cat >/dev/null\necho '{\"decision\":\"deny\",\"reason\":\"x\",\"paths\":\"f.txt\"}'",
+    );
+    lab.name_plugin(ASK, "odd");
+    let (_, _, entry) = queued(&lab, "a", 2, "a");
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let now = lab.entry(entry["entry"].as_i64().unwrap());
+    assert_eq!(now["state"], "rejected", "{now}");
+    assert!(
+        now["detail"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("paths"),
+        "{now}"
     );
 }

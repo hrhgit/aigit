@@ -7,8 +7,8 @@ use super::snapshot::{INDEX, SnapshotScope};
 use super::state::{Following, Merging};
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
+use crate::plugin::exec::{self, Called, Places};
 use aigit_core::error::Result;
-use aigit_core::hook::{self, Called, Places};
 use aigit_core::platform;
 use aigit_core::store::{Store, failpoint};
 use serde_json::json;
@@ -75,7 +75,7 @@ impl WorkDir {
         self.state.following = Some(run);
         self.save()?;
         let limit = store.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
-        hook::sweep(
+        exec::sweep(
             &store.dir,
             "follow-",
             Duration::from_secs(3600).max(limit * 2),
@@ -83,8 +83,8 @@ impl WorkDir {
         let mut cmd = platform::shell_command(line);
         cmd.current_dir(&self.root);
         Called::Follow.prepare(&mut cmd, &Places::of(store));
-        let scratch = hook::scratch(&store.dir, &format!("follow-{}", std::process::id()))?;
-        let ran = hook::run(cmd, &scratch, &format!("{input}\n"), limit, &|| Ok(false))?;
+        let scratch = exec::scratch(&store.dir, &format!("follow-{}", std::process::id()))?;
+        let ran = exec::run(cmd, &scratch, &format!("{input}\n"), limit, &|| Ok(false))?;
         failpoint("follow_ran");
         let said = ran.failure(limit, 400);
         // Only `paths` were for it to write. If the worktree vanished meanwhile,

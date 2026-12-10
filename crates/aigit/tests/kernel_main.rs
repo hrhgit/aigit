@@ -258,7 +258,7 @@ fn an_older_center_gains_the_new_indexes_on_open() {
         "changes_state",
         "queue_change",
         "queue_candidate",
-        "reverts_landing",
+        "queue_reverts",
         "conflicts_b",
     ];
     let present = || -> usize {
@@ -282,7 +282,7 @@ fn an_older_center_gains_the_new_indexes_on_open() {
             "DROP INDEX changes_state;
              DROP INDEX queue_change;
              DROP INDEX queue_candidate;
-             DROP INDEX reverts_landing;
+             DROP INDEX queue_reverts;
              DROP INDEX conflicts_b;
              PRAGMA user_version=1100204805;",
         )

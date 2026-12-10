@@ -4,94 +4,137 @@
 //! with git come in (the `main` branch or an explicit `advance` request).
 //! The rules main follows:
 //!
-//! - The caller may say which main it saw (`base`). Main that no longer has
-//!   it is refused (`rewound`), and nothing moves.
+//! - The caller may say which main it saw (`expect.main`). Main that no longer
+//!   has it in its history is refused (`changed`), and nothing moves.
 //! - Main moves forward along its first-parent line: to the commit itself
 //!   when main is its first-parent ancestor; else, when asked (`merge`), to a
 //!   merge commit whose first parent is main, made by the one merge rule
-//!   (`merges/`). So the landings on the first-parent line stay as they are.
-//!   A conflict is refused with the files (`conflict`).
+//!   (`merges/`). A conflict is refused with the files (`conflict`).
 //! - Commits from outside are not landings: any commit in `main..commit` that
 //!   carries a landing's trailers is refused (`landing_outside`).
-//! - Main moves only from the main it was read at; moved meanwhile, it is
-//!   all read again, a few times at most (`main_moved`).
+//! - After advancing (or confirming already present), `advance` runs one queue
+//!   pass under `queue.lock` (`docs/plan-queue.md`). It does NOT run a pass
+//!   before writing so the caller's observed main is not moved away first.
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
+use crate::locks::LockGuard;
 use crate::message::trailers as key;
 use crate::names::{Who, local_who};
-use crate::store::{MAIN, Store, now};
+use crate::queue::{self, PassPhase};
+use crate::request::expect;
+use crate::store::{MAIN, Store, failpoint, now};
 use serde_json::{Value, json};
 
-/// How often it starts over when main moves under it.
+/// How often it starts over when an external ref move races `update_ref`.
 const TRIES: usize = 5;
 
 /// What an `advance` request asks for.
 pub struct Ask<'a> {
     pub commit: &'a str,
-    pub base: Option<&'a str>,
+    pub expect_main: Option<&'a str>,
     pub merge: bool,
     pub message: Option<&'a str>,
     pub who: Option<Who>,
 }
 
 pub fn advance(store: &Store, ask: &Ask) -> Result<Value> {
-    let found = |spec: &str| -> Result<String> {
-        if spec.is_empty() || spec.starts_with('-') || spec.contains(['\n', '\r', '\0']) {
-            return err("not_found", format!("找不到提交 {spec}"));
-        }
-        store
-            .git
-            .rev(spec)?
-            .ok_or_else(|| Error::new("not_found", format!("找不到提交 {spec}")))
+    let commit = queue::safe_rev(store, ask.commit)?
+        .ok_or_else(|| Error::new("not_found", format!("找不到提交 {}", ask.commit)))?;
+    // Nonexistent `expect.main` is a mismatch (`changed`), not `not_found`.
+    let expect_main_sha = match ask.expect_main {
+        Some(raw) => Some((raw, queue::safe_rev(store, raw)?)),
+        None => None,
     };
-    let commit = found(ask.commit)?;
-    let base = ask.base.map(found).transpose()?;
-    for _ in 0..TRIES {
-        let main = store.reconcile_for_write()?;
-        if let Some(base) = &base
-            && !store.git.is_ancestor(base, &main)?
-        {
-            let text = format!(
-                "主干已经不在 {} 后面了（中间被退回过），不并：先跟上现在的主干 {}",
-                short(base),
-                short(&main)
-            );
-            return Err(Error::new("rewound", text).with(json!({"base": base, "main": main})));
-        }
-        if store.git.is_ancestor(&commit, &main)? {
-            return answer(store, &main, &main, false);
-        }
-        outside_only(store, &main, &commit)?;
-        let continues = store.git.is_first_parent_ancestor(&main, &commit)?;
-        let new = if continues {
-            commit.clone()
-        } else if ask.merge {
-            merged(store, ask, &main, &commit)?
-        } else {
-            let text = format!(
-                "主干 {} 不在 {} 的第一父提交线上：要并进来请求时写 \"merge\": true",
-                short(&main),
-                short(&commit)
-            );
-            return Err(Error::new("not_fast_forward", text).with(json!({"main": main})));
-        };
-        if store
-            .git
-            .update_ref(MAIN, &new, Some(&main), None)?
-            .require_moved(MAIN)?
-        {
-            let now = store.reconcile_for_write()?;
-            return answer(store, &now, &main, new != commit);
-        }
-    }
-    err("main_moved", "主干一直在动，没并进去，再请求一次")
-}
 
-/// What `advance` answers: main now and before, and whether a merge commit
-/// was made. Its events are on the disk before it is told.
-fn answer(store: &Store, main: &str, from: &str, merged: bool) -> Result<Value> {
+    let rules_changed = store.sync_merge_rules()?;
+    let lock = LockGuard::take(&store.dir.join("queue.lock"))?;
+    let mut main_moved = false;
+    let mut last_main = String::new();
+
+    let result: Result<Value> = (|| {
+        for _ in 0..TRIES {
+            let (mut main, news) = store.record_main()?;
+            main_moved |= news;
+            if news && queue::has_active(&store.db)? {
+                let (m, p_moved) = queue::pass_locked(store, &main, PassPhase::Before)?;
+                main = m;
+                main_moved |= p_moved;
+            }
+            last_main = main.clone();
+
+            if let Some((raw, sha)) = &expect_main_sha {
+                let ok = match sha {
+                    Some(base) => store.git.is_ancestor(base, &main)?,
+                    None => false,
+                };
+                if !ok {
+                    let text = format!(
+                        "主干已经不在 {} 后面了（中间被退回过），不并：先跟上现在的主干 {}",
+                        short(raw),
+                        short(&main)
+                    );
+                    return Err(expect::changed("main", json!(main), text));
+                }
+            }
+
+            if store.git.is_ancestor(&commit, &main)? {
+                let (final_main, p_moved) = queue::pass_locked(store, &main, PassPhase::After)?;
+                main_moved |= p_moved;
+                last_main = final_main.clone();
+                return Ok(json!({
+                    "main": final_main,
+                    "from": main,
+                    "advanced": false,
+                    "merged": false,
+                }));
+            }
+
+            outside_only(store, &main, &commit)?;
+            let continues = store.git.is_first_parent_ancestor(&main, &commit)?;
+            let new = if continues {
+                commit.clone()
+            } else if ask.merge {
+                merged(store, ask, &main, &commit)?
+            } else {
+                let text = format!(
+                    "主干 {} 不在 {} 的第一父提交线上：要并进来请求时写 \"merge\": true",
+                    short(&main),
+                    short(&commit)
+                );
+                return Err(Error::new("not_fast_forward", text).with(json!({"main": main})));
+            };
+
+            if store
+                .git
+                .update_ref(MAIN, &new, Some(&main), None)?
+                .require_moved(MAIN)?
+            {
+                failpoint("advance_ref");
+                let (after, news2) = store.record_main()?;
+                main_moved |= news2;
+                let (final_main, p_moved) = queue::pass_locked(store, &after, PassPhase::After)?;
+                main_moved |= p_moved;
+                last_main = final_main.clone();
+                return Ok(json!({
+                    "main": final_main,
+                    "from": main,
+                    "advanced": true,
+                    "merged": new != commit,
+                }));
+            }
+        }
+        err("main_moved", "主干一直在动，没并进去，再请求一次")
+    })();
+
+    drop(lock);
+    if main_moved && !last_main.is_empty() {
+        store.recorded(last_main)?;
+    } else if rules_changed {
+        crate::conflict::catch_up(store);
+    }
+    let out = result?;
     store.durable_to(crate::events::last_event(store)?)?;
-    Ok(json!({"main": main, "from": from, "advanced": main != from, "merged": merged}))
+    Ok(out)
 }
 
 /// Refuse commits in `main..commit` that carry a landing's trailers:

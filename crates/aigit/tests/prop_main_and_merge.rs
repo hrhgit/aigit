@@ -251,7 +251,8 @@ proptest! {
         lab.quiet(&w1, &["publish"]);
         let fp = if after_main { "after_main" } else { "after_version" };
         let died = if after_main {
-            // 主干推进发生在处理队列的程序里：自己驱动队列，让它死在推进主干之后。
+            // 主干推进发生在处理队列的程序里：挂上 pre-land hook 让队列由 queue run 推进，死在推进主干之后。
+            lab.hook("cat > /dev/null; exit 0");
             lab.quiet(&w2, &["publish"]);
             lab.quiet(&w1, &["land", "--no-wait"]);
             lab.run(

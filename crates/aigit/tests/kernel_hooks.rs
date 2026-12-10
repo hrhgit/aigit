@@ -144,6 +144,7 @@ exit 0"#,
     );
     assert_eq!(lab.on_main("g.txt"), "g2");
     assert_eq!(lab.main_line("f.txt", 2), "2");
+    lab.settle();
 
     std::fs::write(lab.data().join("approved"), "").unwrap();
     lab.ok(&lab.repo(), &["queue", "retry", &id.to_string()]);
@@ -171,14 +172,14 @@ exit 0"#,
 #[test]
 fn a_hook_whose_answer_is_no_longer_wanted_is_stopped() {
     let lab = Lab::new("cancel-asking");
-    lab.hook("cat > /dev/null; sleep 30");
+    lab.hook("cat > /dev/null; : > \"$AIGIT_DIR/started\"; sleep 30");
     let (_w, change, entry) = queued(&lab, "w1", 2, "two");
     let id = entry["entry"].as_i64().unwrap();
     let began = Instant::now();
     std::thread::scope(|s| {
         let running = s.spawn(|| lab.run(&lab.repo(), &["queue", "run"], &[], None));
         lab.wait_until("the hook to be asked", || {
-            lab.entry(id)["state"] == "asking" || running.is_finished()
+            lab.data().join("started").exists() || running.is_finished()
         });
         let canceled = lab.ok(&lab.repo(), &["queue", "cancel", &id.to_string()]);
         assert_eq!(canceled["state"], "canceled", "{canceled}");
@@ -304,17 +305,16 @@ fn non_utf8_pre_land_output_never_fails_open() {
     assert_eq!(lab.main(), start);
 }
 
-// 崩溃恢复或取消 asking 状态条目时，残留的 refs/aigit/cand/<id> 被清理干净。
+// 崩溃恢复或取消活跃条目时，残留的 refs/aigit/cand/<id> 被清理干净。
 #[test]
 fn orphaned_candidate_refs_are_cleaned_on_crash_recovery_and_cancel() {
-    // Case 1: runner crashes after creating candidate ref, then entry is canceled before next run.
+    // Case 1: enqueue crashes right after creating candidate ref, then entry is canceled.
     let lab = Lab::new("cand-cancel");
-    let (_w, _c, entry) = queued(&lab, "w1", 2, "two");
-    let id = entry["entry"].as_i64().unwrap();
-    let cand_ref = format!("refs/aigit/cand/{id}");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
     let died = lab.run(
-        &lab.repo(),
-        &["queue", "run"],
+        &w,
+        &["land", "--no-wait"],
         &[
             ("AIGIT_FAILPOINT", "after_candidate"),
             ("AIGIT_NO_RUNNER", "1"),
@@ -322,6 +322,8 @@ fn orphaned_candidate_refs_are_cleaned_on_crash_recovery_and_cancel() {
         None,
     );
     assert_eq!(died.code, 86);
+    let id = 1i64;
+    let cand_ref = format!("refs/aigit/cand/{id}");
     assert!(
         !lab.git(&lab.repo(), &["for-each-ref", &cand_ref])
             .is_empty()
@@ -335,14 +337,13 @@ fn orphaned_candidate_refs_are_cleaned_on_crash_recovery_and_cancel() {
         "cancel cleaned orphaned candidate ref"
     );
 
-    // Case 2: runner crashes after creating candidate ref, then next queue run recovers and clears it.
+    // Case 2: enqueue crashes after creating candidate ref, then deny hook runs and clears it.
     let lab2 = Lab::new("cand-recover");
-    let (_w2, _c2, entry2) = queued(&lab2, "w1", 2, "two");
-    let id2 = entry2["entry"].as_i64().unwrap();
-    let cand_ref2 = format!("refs/aigit/cand/{id2}");
+    let w2 = lab2.connect("w1");
+    lab2.set_line(&w2, "f.txt", 2, "two");
     let died2 = lab2.run(
-        &lab2.repo(),
-        &["queue", "run"],
+        &w2,
+        &["land", "--no-wait"],
         &[
             ("AIGIT_FAILPOINT", "after_candidate"),
             ("AIGIT_NO_RUNNER", "1"),
@@ -350,13 +351,14 @@ fn orphaned_candidate_refs_are_cleaned_on_crash_recovery_and_cancel() {
         None,
     );
     assert_eq!(died2.code, 86);
+    let cand_ref2 = "refs/aigit/cand/1";
     assert!(
         !lab2
-            .git(&lab2.repo(), &["for-each-ref", &cand_ref2])
+            .git(&lab2.repo(), &["for-each-ref", cand_ref2])
             .is_empty()
     );
 
-    // Deny on recovery so step() itself does not land, verifying recovery cleaned the old ref.
+    // Deny on recovery so the entry ends rejected and cleans its candidate ref.
     lab2.hook("cat > /dev/null; exit 1");
     lab2.ok(&lab2.repo(), &["queue", "run"]);
     assert_eq!(
@@ -398,4 +400,23 @@ fn a_decision_that_is_not_one_of_the_three_is_refused() {
         assert!(said.contains(word), "{tag}: {e}");
         assert_eq!(lab.main_line("f.txt", 2), "2", "{tag}: nothing landed");
     }
+}
+
+// 86. 马上就答的程序不用等满一步（20 毫秒）：连续问多次，不会每次干等满一步。
+#[test]
+fn a_program_that_answers_at_once_is_not_waited_for_a_whole_step() {
+    let lab = Lab::new("fast-hook");
+    lab.hook("cat > /dev/null; exit 0");
+    let w = lab.connect("w1");
+    let began = Instant::now();
+    for i in 1..=5 {
+        lab.set_line(&w, "f.txt", 2, &format!("v{i}"));
+        let r = lab.ok(&w, &["land"]);
+        assert_eq!(r["entry"]["state"], "landed", "{r}");
+    }
+    assert!(
+        began.elapsed() < Duration::from_secs(15),
+        "fast hooks took {:?}",
+        began.elapsed()
+    );
 }

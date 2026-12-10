@@ -52,6 +52,7 @@ fn queue_wait_waits_for_one_request() {
 #[test]
 fn queue_wait_kicks_runner_immediately_without_two_second_delay() {
     let lab = Lab::new("queue-wait-fast-kick");
+    lab.hook("cat >/dev/null; exit 0");
     // Enqueue without starting a runner so the entry stays `queued`.
     let (_, _, entry) = queued(&lab, "a", 2, "fast");
     let id = entry["entry"].as_i64().unwrap();
@@ -72,14 +73,14 @@ fn queue_wait_kicks_runner_immediately_without_two_second_delay() {
 fn queue_wait_inside_pre_land_hook_returns_nested_immediately() {
     let lab = Lab::new("queue-wait-nested");
     let repo = lab.repo();
-    let queue_lock = lab.data().join("queue.lock");
+    let runner_lock = lab.data().join("runner.lock");
     let held_env = json!([{
         "pid": std::process::id(),
-        "path": queue_lock.to_string_lossy(),
+        "path": runner_lock.to_string_lossy(),
     }])
     .to_string();
 
-    // Direct invocation with AIGIT_LOCKS naming this center's queue.lock fails immediately.
+    // Direct invocation with AIGIT_LOCKS naming this center's runner.lock fails immediately.
     let start = Instant::now();
     let r = lab.run(
         &repo,
@@ -91,7 +92,7 @@ fn queue_wait_inside_pre_land_hook_returns_nested_immediately() {
     assert_eq!(r.json["error"], "nested", "{}", r.out);
     let msg = r.json["message"].as_str().unwrap();
     assert!(
-        msg.contains("queue.lock") && msg.contains("AIGIT_LOCKS"),
+        msg.contains("runner.lock") && msg.contains("AIGIT_LOCKS"),
         "{}",
         r.out
     );
@@ -152,7 +153,7 @@ fn queue_wait_keeps_waiting_for_auto_pending_until_settled_or_timeout() {
     fs::write(&reply, json!({"decision": "allow"}).to_string()).unwrap();
     lab.git(&lab.repo(), &["config", "aigit.reaskAfter", "1"]);
     let db = Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("UPDATE queue SET updated = updated - 5 WHERE id=?1", [id])
+    db.execute("UPDATE verdicts SET time = time - 5", [])
         .unwrap();
     drop(db);
 
@@ -190,7 +191,7 @@ fn overdue_waiting_entry_crash_after_land_still_triggers_spread() {
 
     // Age `waiting` past `reaskAfter` and switch hook to `allow`.
     let db = Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("UPDATE queue SET updated = updated - 10 WHERE id=?1", [id])
+    db.execute("UPDATE verdicts SET time = time - 10", [])
         .unwrap();
     drop(db);
     fs::write(&reply, json!({"decision": "allow"}).to_string()).unwrap();

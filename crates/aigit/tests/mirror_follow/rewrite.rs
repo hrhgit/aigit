@@ -188,6 +188,7 @@ fn run_paused_runner_with_rewrite(
     let c1 = lab.main();
     assert_eq!(lab.branch_main(), c1);
 
+    lab.hook("cat > /dev/null; exit 0");
     lab.set_line(&w1, "f.txt", 2, "two");
     lab.quiet(&w1, &["land", "--no-wait"]);
 

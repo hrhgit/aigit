@@ -460,6 +460,7 @@ fn main_is_the_ref_of_exactly_that_name() {
     // A symbolic ref put in its place. Nothing is read through it, and the
     // runner does not move the branch it points at. Keep background runners
     // off (`AIGIT_NO_RUNNER=1`) while staging the symbolic ref (Rule 1).
+    lab.hook("cat > /dev/null; exit 0");
     let w = lab.root.join("w1");
     lab.quiet(&repo, &["connect", w.to_str().unwrap()]);
     lab.set_line(&w, "f.txt", 2, "two");
@@ -469,15 +470,16 @@ fn main_is_the_ref_of_exactly_that_name() {
     let r = lab.run(&repo, &["ls"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(r.code, 1, "{} {}", r.out, r.err);
     assert_eq!(r.json["error"], "bad_ref", "{} {}", r.out, r.err);
-    assert_eq!(lab.quiet(&repo, &["queue", "run"])["processed"], 1);
+    let qr = lab.run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_ne!(qr.code, 0, "{} {}", qr.out, qr.err);
+    assert_eq!(qr.json["error"], "bad_ref", "{} {}", qr.out, qr.err);
     assert_eq!(lab.branch_main(), later, "the branch was not moved");
     assert_eq!(lab.status(&repo), "");
     assert_eq!(lab.line(&repo, "f.txt", 2), "2");
     lab.git(&repo, &["symbolic-ref", "--delete", MAIN]);
     lab.git(&repo, &["update-ref", MAIN, &later]);
     let e = lab.entry(entry["entry"].as_i64().unwrap());
-    assert_eq!(e["state"], "rejected", "{e}");
-    assert_eq!(e["detail"]["code"], "bad_ref", "{e}");
+    assert_eq!(e["state"], "queued", "{e}");
     assert_eq!(lab.main(), later);
 }
 

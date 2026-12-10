@@ -163,8 +163,7 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
                     (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id AND ",
             crate::store::live_landing!(),
             "),
-                    (SELECT q.state FROM queue q WHERE q.change_id=c.id AND q.kind='land'
-                       ORDER BY q.id DESC LIMIT 1),
+                    lq.id, lq.outcome, lq.candidate, lq.version,
                     v.commit_sha, v.change_id, v.seq, v.tree, v.base, v.name, v.email,
                     v.title, v.labels, v.created, v.machine, v.machine_id, v.agent, v.head,
                     EXISTS(SELECT 1 FROM landings l
@@ -174,6 +173,10 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
                     (SELECT base FROM versions WHERE change_id=c.id ORDER BY seq LIMIT 1),
                     ll.version, llv.head, ll.main_commit{dir_cols}
              FROM changes c
+             LEFT JOIN queue lq ON lq.id=(
+               SELECT q.id FROM queue q WHERE q.change_id=c.id AND q.kind='land'
+               ORDER BY q.id DESC LIMIT 1
+             )
              LEFT JOIN versions v ON v.change_id=c.id
                AND v.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
              LEFT JOIN landings ll ON ll.rowid=(
@@ -192,10 +195,26 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
     )
 }
 
-fn row_to_change(r: &Row<'_>, main: Option<&str>, with_dir: bool) -> rusqlite::Result<Value> {
-    let has_version = r.get::<_, Option<String>>(12)?.is_some();
+type ActiveQueueRef = Option<(Option<String>, Option<String>)>;
+
+fn row_to_change(
+    r: &Row<'_>,
+    main: Option<&str>,
+    with_dir: bool,
+) -> rusqlite::Result<(Value, ActiveQueueRef)> {
+    let lq_id: Option<i64> = r.get(11)?;
+    let lq_outcome: Option<String> = r.get(12)?;
+    let lq_cand: Option<String> = r.get(13)?;
+    let lq_ver: Option<String> = r.get(14)?;
+    let (last_entry_state, active_queue) = match (lq_id, lq_outcome) {
+        (None, _) => (None, None),
+        (Some(_), Some(done)) => (Some(done), None),
+        (Some(_), None) => (Some("queued".to_string()), Some((lq_cand, lq_ver))),
+    };
+
+    let has_version = r.get::<_, Option<String>>(15)?.is_some();
     let ver = if has_version {
-        Some(version_from_row(r, 12)?)
+        Some(version_from_row(r, 15)?)
     } else {
         None
     };
@@ -204,9 +223,9 @@ fn row_to_change(r: &Row<'_>, main: Option<&str>, with_dir: bool) -> rusqlite::R
     let name = who["name"].as_str().unwrap_or(&stored_name).to_string();
     let behind = ver.as_ref().is_some_and(|v| Some(v.base.as_str()) != main);
     let last_landing = match (
-        r.get::<_, Option<String>>(28)?,
-        r.get::<_, Option<String>>(29)?,
-        r.get::<_, Option<String>>(30)?,
+        r.get::<_, Option<String>>(31)?,
+        r.get::<_, Option<String>>(32)?,
+        r.get::<_, Option<String>>(33)?,
     ) {
         (Some(version), head, Some(main_commit)) => {
             json!({"version": version, "head": head, "main_commit": main_commit})
@@ -225,18 +244,18 @@ fn row_to_change(r: &Row<'_>, main: Option<&str>, with_dir: bool) -> rusqlite::R
         "opened_seq": r.get::<_, Option<i64>>(7)?,
         "behind": behind,
         "latest": ver.map(|v| v.json),
-        "first_base": r.get::<_, Option<String>>(27)?,
-        "latest_landed": r.get::<_, bool>(26)?,
+        "first_base": r.get::<_, Option<String>>(30)?,
+        "latest_landed": r.get::<_, bool>(29)?,
         "last_landing": last_landing,
-        "last_entry_state": r.get::<_, Option<String>>(11)?,
+        "last_entry_state": last_entry_state,
         "version_count": r.get::<_, i64>(8)?,
         "conflict_count": r.get::<_, i64>(9)?,
         "landing_count": r.get::<_, i64>(10)?,
     });
     if with_dir {
-        item["dir"] = origin_json(r.get(31)?, r.get(32)?, r.get(33)?, r.get(34)?);
+        item["dir"] = origin_json(r.get(34)?, r.get(35)?, r.get(36)?, r.get(37)?);
     }
-    Ok(item)
+    Ok((item, active_queue))
 }
 
 fn versions_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
@@ -282,7 +301,14 @@ fn landings_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
     Ok(out)
 }
 
-fn attach_with(db: &Connection, item: &mut Value, change: &str, with: &With) -> Result<()> {
+fn finalize_item(
+    db: &Connection,
+    item: &mut Value,
+    change: &str,
+    active_queue: ActiveQueueRef,
+    with: &With,
+    required: &[String],
+) -> Result<()> {
     if with.versions {
         item["versions"] = json!(versions_of(db, change)?);
     }
@@ -293,7 +319,17 @@ fn attach_with(db: &Connection, item: &mut Value, change: &str, with: &With) -> 
         item["landings"] = json!(landings_of(db, change)?);
     }
     if with.queue {
-        item["queue"] = json!(queue::last_entry(db, change)?);
+        let entry = queue::last_entry(db, change, required)?;
+        if let Some(state) = entry.as_ref().and_then(|e| e["state"].as_str()) {
+            item["last_entry_state"] = json!(state);
+        }
+        item["queue"] = json!(entry);
+    } else if let Some((cand, ver)) = active_queue
+        && !required.is_empty()
+    {
+        let state =
+            queue::compute_active_land_state(db, required, cand.as_deref(), ver.as_deref())?;
+        item["last_entry_state"] = json!(state);
     }
     Ok(())
 }
@@ -303,6 +339,7 @@ fn fetch_one_by_id(
     asked: &Value,
     main: Option<&str>,
     with: &With,
+    required: &[String],
 ) -> Result<(Value, Option<String>)> {
     let resolved = match asked.as_str() {
         Some(text) => resolve(db, text),
@@ -323,11 +360,11 @@ fn fetch_one_by_id(
         .prepare_cached(&sql)?
         .query_row([&change], |r| row_to_change(r, main, with.dir))
         .optional()?;
-    let Some(mut item) = found else {
+    let Some((mut item, active_queue)) = found else {
         let out = json!({"id": asked, "ok": false, "error": "not_found", "message": format!("没有改动 {change}")});
         return Ok((out, None));
     };
-    attach_with(db, &mut item, &change, with)?;
+    finalize_item(db, &mut item, &change, active_queue, with, required)?;
     item["ok"] = json!(true);
     Ok((item, Some(change)))
 }
@@ -337,6 +374,7 @@ fn fetch_many(
     only_open: bool,
     main: Option<&str>,
     with: &With,
+    required: &[String],
 ) -> Result<Vec<Value>> {
     let filter = if only_open {
         "WHERE c.state='open' ORDER BY c.created, c.id"
@@ -345,16 +383,20 @@ fn fetch_many(
     };
     let sql = base_select_sql(with.dir, filter);
     let mut stmt = db.prepare_cached(&sql)?;
-    let mut items: Vec<Value> = stmt
+    let rows_list: Vec<(Value, ActiveQueueRef)> = stmt
         .query_map([], |r| row_to_change(r, main, with.dir))?
         .collect::<rusqlite::Result<_>>()?;
     drop(stmt);
     let needs_extra = with.versions || with.conflicts || with.landings || with.queue;
-    for item in &mut items {
-        if needs_extra && let Some(id) = item["id"].as_str().map(str::to_string) {
-            attach_with(db, item, &id, with)?;
+    let mut items = Vec::with_capacity(rows_list.len());
+    for (mut item, active_queue) in rows_list {
+        if (needs_extra || (active_queue.is_some() && !required.is_empty()))
+            && let Some(id) = item["id"].as_str().map(str::to_string)
+        {
+            finalize_item(db, &mut item, &id, active_queue, with, required)?;
         }
         item["ok"] = json!(true);
+        items.push(item);
     }
     Ok(items)
 }
@@ -369,6 +411,7 @@ fn main_and_last_event(db: &Connection) -> Result<(Option<String>, i64)> {
 
 /// Unified `op: "changes"` read in a single WAL snapshot.
 pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
+    let required = queue::required_checks(store)?;
     store.read_snapshot(|db| {
         let (main, last_event) = main_and_last_event(db)?;
         let (items, single_scope) = match &ask.select {
@@ -376,7 +419,8 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
                 let mut out = Vec::with_capacity(ids.len());
                 let mut only_one = None;
                 for (i, id) in ids.iter().enumerate() {
-                    let (item, resolved) = fetch_one_by_id(db, id, main.as_deref(), &ask.with)?;
+                    let (item, resolved) =
+                        fetch_one_by_id(db, id, main.as_deref(), &ask.with, &required)?;
                     if i == 0 && ids.len() == 1 {
                         only_one = Some(resolved.unwrap_or_default());
                     }
@@ -384,8 +428,14 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
                 }
                 (out, only_one)
             }
-            Select::Open => (fetch_many(db, true, main.as_deref(), &ask.with)?, None),
-            Select::All => (fetch_many(db, false, main.as_deref(), &ask.with)?, None),
+            Select::Open => (
+                fetch_many(db, true, main.as_deref(), &ask.with, &required)?,
+                None,
+            ),
+            Select::All => (
+                fetch_many(db, false, main.as_deref(), &ask.with, &required)?,
+                None,
+            ),
         };
         let mut resp = json!({
             "changes": items,
@@ -417,15 +467,20 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
 
 /// Pure-SQLite single-change view for write responses (`publish`, `close`),
 /// safe to call inside a write transaction (no git calls, no nested writes).
-pub(crate) fn one_change_in(db: &Connection, change: &str, with: &With) -> Result<Value> {
+pub(crate) fn one_change_in(
+    db: &Connection,
+    change: &str,
+    with: &With,
+    required: &[String],
+) -> Result<Value> {
     let main = meta_get(db, "last_main")?;
     let sql = base_select_sql(with.dir, "WHERE c.id=?1");
-    let mut item = db
+    let (mut item, active_queue) = db
         .prepare_cached(&sql)?
         .query_row([change], |r| row_to_change(r, main.as_deref(), with.dir))
         .optional()?
         .ok_or_else(|| Error::new("not_found", format!("没有改动 {change}")))?;
-    attach_with(db, &mut item, change, with)?;
+    finalize_item(db, &mut item, change, active_queue, with, required)?;
     item["main"] = json!(main);
     Ok(item)
 }

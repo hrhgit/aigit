@@ -39,6 +39,7 @@ fn work_json_path(lab: &Lab, dir: &Path) -> std::path::PathBuf {
 #[test]
 fn clean_follow_switch_window_rolls_back_and_leaves_topic_untouched() {
     let lab = Lab::new("ba-clean-switch");
+    lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     let m0 = lab.main();

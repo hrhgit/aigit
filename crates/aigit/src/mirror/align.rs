@@ -194,7 +194,9 @@ fn align_pass(store: &Store, mode: AlignMode) -> Result<(Option<String>, AlignRe
     let Some((main, branch)) = looked.behind else {
         return Ok((None, AlignResult::default()));
     };
-    if !after_batch && (store.has_queue_work()? || note_for(store, &main, &branch).is_some()) {
+    if !after_batch
+        && (crate::workdir::has_queue_work(store)? || note_for(store, &main, &branch).is_some())
+    {
         return Ok((None, AlignResult::default()));
     }
     if !store.git.is_ancestor(&branch, &main)? {

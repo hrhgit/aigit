@@ -182,11 +182,11 @@ fn revert_hook_guard_head_error_and_unified_text() {
     let lab = Lab::new("revert-cli-cleanup");
     let repo = lab.repo();
 
-    // `revert` without `--no-wait` under `AIGIT_LOCKS` holding this center's `queue.lock`
+    // `revert` without `--no-wait` under `AIGIT_LOCKS` holding this center's `runner.lock`
     // must be rejected immediately with `nested` (lock-layer guard).
     let held_env = serde_json::json!([{
         "pid": std::process::id(),
-        "path": lab.data().join("queue.lock").to_string_lossy(),
+        "path": lab.data().join("runner.lock").to_string_lossy(),
     }])
     .to_string();
     let r = lab.run(
@@ -199,7 +199,7 @@ fn revert_hook_guard_head_error_and_unified_text() {
     assert_eq!(r.json["error"], "nested", "{}", r.json);
     let msg = r.json["message"].as_str().unwrap();
     assert!(
-        msg.contains("queue.lock") && msg.contains("AIGIT_LOCKS"),
+        msg.contains("runner.lock") && msg.contains("AIGIT_LOCKS"),
         "{}",
         r.json
     );
@@ -253,12 +253,12 @@ fn revert_hook_guard_head_error_and_unified_text() {
 fn queue_run_always_includes_brought_even_when_running() {
     let lab = Lab::new("queue-run-brought");
     let repo = lab.repo();
-    // Hold `queue.lock` to force `queue run` to return `running: true`.
+    // Hold `runner.lock` to force `queue run` to return `running: true`.
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(lab.data().join("queue.lock"))
+        .open(lab.data().join("runner.lock"))
         .unwrap();
     lock.lock().unwrap();
     let r = lab.quiet(&repo, &["queue", "run"]);

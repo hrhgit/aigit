@@ -63,6 +63,65 @@ fn cli_landed(item: &Value) -> Value {
     json!(list)
 }
 
+/// Adapt one kernel `op: "queue"` entry into the stable CLI `--json` shape,
+/// keeping backward-compatible `main_at`, `updated`, and `waiting` `detail`
+/// fields derived from the kernel's `main` and `checks`.
+pub fn cli_entry(raw: &Value) -> Value {
+    let Some(obj) = raw.as_object() else {
+        return raw.clone();
+    };
+    let mut out = obj.clone();
+    out.insert(
+        "main_at".into(),
+        obj.get("main").cloned().unwrap_or(Value::Null),
+    );
+    let updated = obj
+        .get("ended")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            obj.get("checks")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.iter().filter_map(|c| c["time"].as_i64()).max())
+        })
+        .or_else(|| obj.get("enqueued").and_then(Value::as_i64))
+        .unwrap_or(0);
+    out.insert("updated".into(), json!(updated));
+    if obj.get("state").and_then(Value::as_str) == Some("waiting")
+        && let Some(pending) = obj
+            .get("checks")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find(|c| c["decision"] == "pending"))
+    {
+        out.insert("reason".into(), json!("hook"));
+        let mut detail = json!({"message": pending["message"].as_str().unwrap_or("")});
+        if let Some(by) = pending["by"]
+            .as_str()
+            .filter(|b| !b.is_empty() && *b != aigit_core::queue::PRE_LAND_HOOK)
+        {
+            detail["by"] = json!(by);
+        }
+        if pending["paths"].is_array() {
+            detail["paths"] = pending["paths"].clone();
+        }
+        if pending["auto"] == true {
+            detail["auto"] = json!(true);
+        }
+        out.insert("detail".into(), detail);
+    }
+    Value::Object(out)
+}
+
+/// Adapt an `op: "queue"` response (`{"entries": [...]}`) into the CLI shape.
+pub fn cli_queue(raw: &Value) -> Value {
+    let entries: Vec<Value> = raw["entries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(cli_entry)
+        .collect();
+    json!({"entries": entries})
+}
+
 /// Adapt one unified kernel change object (with `conflicts`, `landings`, `queue`)
 /// into the CLI `status` / `close` JSON object, taking `machine` and
 /// `merge_rules` from an `op: "main"` response `meta`.
@@ -76,7 +135,7 @@ pub(super) fn cli_status(item: &Value, main: &Value, meta: &Value) -> Value {
         "merge_rules": meta["merge_rules"],
         "behind": item["behind"],
         "conflicts": item["conflicts"],
-        "queue": item["queue"],
+        "queue": cli_entry(&item["queue"]),
         "last_entry_state": item["last_entry_state"],
         "landed": cli_landed(item),
         "last_landed": cli_last_landed(item),
@@ -134,7 +193,7 @@ pub(super) fn cli_dir_status(item: &Value, main: &Value) -> Value {
         "main": main,
         "behind": item["behind"],
         "conflicts": item["conflicts"],
-        "queue": item["queue"],
+        "queue": cli_entry(&item["queue"]),
         "last_landed": cli_last_landed(item),
     })
 }

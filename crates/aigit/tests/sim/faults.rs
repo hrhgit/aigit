@@ -103,20 +103,32 @@ fn inject_kernel_fp(sim: &mut SimState, fp: KernelFailpoint) -> Result<(), Strin
         | KernelFailpoint::BeforeLand
         | KernelFailpoint::AfterLand
         | KernelFailpoint::AfterMain => {
-            sim.enqueue_clean_prep(&format!("fp-{name}"))?;
-            let needs_allow = !matches!(fp, KernelFailpoint::AfterCandidate);
-            let run_it = || {
-                sim.lab.run(
-                    &sim.lab.repo(),
-                    &["queue", "run"],
+            let has_hook = sim.lab.data().join("hooks").join("pre-land").exists();
+            let hit_on_enqueue = !has_hook || matches!(fp, KernelFailpoint::AfterCandidate);
+            let r = if hit_on_enqueue {
+                let path = sim.prep_wd();
+                sim.req_seq += 1;
+                let seq = sim.req_seq;
+                sim.lab
+                    .write(&path, "prep.txt", &format!("fp-{name}-{seq}\n"));
+                let r = sim.lab.run(
+                    &path,
+                    &["land", "--no-wait"],
                     &[("AIGIT_FAILPOINT", name), ("AIGIT_NO_RUNNER", "1")],
                     None,
-                )
-            };
-            let r = if needs_allow {
-                with_forced_allow(&sim.lab, run_it)
+                );
+                sim.sync_recorded_from_db();
+                r
             } else {
-                run_it()
+                sim.enqueue_clean_prep(&format!("fp-{name}"))?;
+                with_forced_allow(&sim.lab, || {
+                    sim.lab.run(
+                        &sim.lab.repo(),
+                        &["queue", "run"],
+                        &[("AIGIT_FAILPOINT", name), ("AIGIT_NO_RUNNER", "1")],
+                        None,
+                    )
+                })
             };
             sim.record_main();
             if r.code != 86 {
@@ -125,7 +137,7 @@ fn inject_kernel_fp(sim: &mut SimState, fp: KernelFailpoint) -> Result<(), Strin
                     r.code, r.out, r.err
                 ));
             }
-            sim.log(format!("hit {name} (code 86) during queue run"));
+            sim.log(format!("hit {name} (code 86)"));
             Ok(())
         }
     }
@@ -308,7 +320,7 @@ fn inject_stale_sqlite_main(sim: &mut SimState) -> Result<(), String> {
     db.execute("DELETE FROM reverted WHERE main_commit=?1", [&tip])
         .unwrap();
     db.execute(
-        "UPDATE queue SET state='landing' WHERE candidate=?1 AND state='landed'",
+        "UPDATE queue SET outcome=NULL, ended=NULL WHERE candidate=?1 AND outcome='landed'",
         [&tip],
     )
     .unwrap();

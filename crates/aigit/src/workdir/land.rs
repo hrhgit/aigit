@@ -1,7 +1,8 @@
 //! Work-directory `aigit land`, plus shared formatting of rejected/unlanded
 //! queue entries (`not_landed`, `rejection`).
+use super::runner::RUNNER_LOCK;
 use super::sync::sync;
-use super::{Describe, WorkDir, ask, strings, text};
+use super::{Describe, WorkDir, ask, strings, text, view};
 use crate::wait::{self, WaitOpts, WaitOutcome};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::store::{Store, test_pause};
@@ -25,7 +26,7 @@ pub fn rejection(entry: &Value) -> String {
 
 /// `aigit land`: sync, then ask for the current version to be landed.
 /// Returns the report and the exit code (0: landed/queued/auto-waiting;
-/// 2: manual waiting or `held` by a plugin).
+/// 2: manual waiting).
 pub fn land(
     store: &Store,
     wd: &mut WorkDir,
@@ -34,7 +35,7 @@ pub fn land(
     describe: &Describe,
 ) -> Result<(Value, i32)> {
     if wait_done {
-        aigit_core::locks::check_not_held(&store.dir.join("queue.lock"))?;
+        aigit_core::locks::check_not_held(&store.dir.join(RUNNER_LOCK))?;
     }
     let before = sync(store, wd, false, describe)?;
     let pending = strings(&before["pending"]);
@@ -49,18 +50,12 @@ pub fn land(
     else {
         return err("nothing", "没有要落地的内容：这个目录和主干一样");
     };
-    // Release `aigit-work.lock` before `enqueue` too so an in-place replacement's
-    // `stage: "cancel"` ask cannot self-deadlock on this workdir.
     wd.pause("land")?;
     let entry = match ask(
         store,
         json!({"op": "enqueue", "change": change, "version": version, "message": message}),
     ) {
-        Ok(entry) => entry,
-        Err(e) if e.code == "held" => {
-            wd.clear_pause();
-            return Ok((e.to_json(), 2));
-        }
+        Ok(entry) => view::cli_entry(&entry),
         Err(e) => {
             wd.clear_pause();
             return Err(e);
@@ -70,12 +65,19 @@ pub fn land(
         wd.clear_pause();
         return Ok((json!({"entry": entry}), 0));
     }
-    let id = entry["entry"].as_i64().unwrap_or(0);
-    let waited = wait::entry(store, id, WaitOpts::default());
-    test_pause("work_landed");
-    wd.resume(store)?;
-    let entry = match waited? {
-        WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
+    let state = entry["state"].as_str().unwrap_or("");
+    let entry = if state == "queued" {
+        let id = entry["entry"].as_i64().unwrap_or(0);
+        let waited = wait::entry(store, id, WaitOpts::default());
+        test_pause("work_landed");
+        wd.resume(store)?;
+        match waited? {
+            WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
+        }
+    } else {
+        test_pause("work_landed");
+        wd.resume(store)?;
+        entry
     };
     match entry["state"].as_str().unwrap_or("") {
         "landed" | "noop" => match sync(store, wd, false, &Describe::default()) {

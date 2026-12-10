@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 /// 内核只读请求名清单（与 `aigit-core::request::dispatch::execute_read` 一致）。
-pub const READ_ONLY_KERNEL_OPS: &[&str] = &["main", "changes", "events", "queue", "entry", "merge"];
+pub const READ_ONLY_KERNEL_OPS: &[&str] = &["main", "changes", "events", "queue", "merge"];
 
 /// 请求发出后若流中断，能否在重开流后安全重发：
 /// 只读内核操作（[`READ_ONLY_KERNEL_OPS`]），或带 `expect.queued: false` 的 `close`。

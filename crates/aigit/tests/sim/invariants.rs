@@ -421,7 +421,7 @@ pub fn check_queue_drains_when_hook_resolves(lab: &Lab) -> Result<(), String> {
     let db = open_db(lab);
     let stuck: i64 = db
         .query_row(
-            "SELECT COUNT(*) FROM queue WHERE state IN ('queued', 'asking', 'landing', 'waiting')",
+            "SELECT COUNT(*) FROM queue WHERE outcome IS NULL",
             [],
             |r| r.get(0),
         )

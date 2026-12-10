@@ -1,7 +1,8 @@
-//! Relaying kernel `queue_alarm` events (`docs/core/merge.md` section 4):
-//! delivered as a non-blocking note only to the owning workdir when it touches
-//! related files (never blocking Stop or waking an idle session), and withdrawn
-//! if the entry finishes first.
+//! Relaying on-read `queue_alarms` from `aigit status --json` during hook
+//! refresh (`docs/core/merge.md` / `docs/plus/agent/`): delivered as a
+//! non-blocking note only to the owning workdir when it touches related files
+//! (never blocking Stop or waking an idle session), and withdrawn once the
+//! entry finishes.
 
 mod common;
 
@@ -17,29 +18,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
-
-fn feed_events(scene: &Scene, events: &[Value]) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
-    cmd.arg("on-event")
-        .current_dir(scene.repo.join(".git"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    scene.env(&mut cmd);
-    let mut child = cmd.spawn().expect("spawn aigit-agent on-event");
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        for ev in events {
-            writeln!(stdin, "{ev}").unwrap();
-        }
-    }
-    let out = child.wait_with_output().expect("wait on-event");
-    assert!(
-        out.status.success(),
-        "on-event failed: stderr={}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 #[cfg(unix)]
 fn install_pending_plugin(scene: &Scene, name: &str, reason: &str) -> std::path::PathBuf {
@@ -59,32 +37,14 @@ fn install_pending_plugin(scene: &Scene, name: &str, reason: &str) -> std::path:
     bin_dir
 }
 
-fn queue_alarm_event(
-    seq: u64,
-    entry: i64,
-    change: Option<&str>,
-    version: &str,
-    state: &str,
-    waited: u64,
-    blocker: Option<(&str, &str)>,
-) -> Value {
-    let (by, message) = blocker.map_or((None, None), |(b, m)| (Some(b), Some(m)));
-    json!({
-        "seq": seq,
-        "kind": "queue_alarm",
-        "change": change,
-        "data": {
-            "entry": entry,
-            "change": change,
-            "version": version,
-            "state": state,
-            "enqueued": 1000,
-            "waited": waited,
-            "ahead": 0,
-            "by": by,
-            "message": message,
-        }
-    })
+fn wait_alarm_ready(scene: &Scene, dir: &str, entry_id: i64) {
+    wait_for("status --json reports overdue queue_alarm", || {
+        scene.status(dir)["queue_alarms"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|a| a["entry"] == entry_id)
+    });
 }
 
 struct WakeCounter {
@@ -195,23 +155,25 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
     });
 
     scene.config("aigit.queueAlarm", "1");
-    wait_for("a holds queue-alarm", || {
-        let mut ls_cmd = Command::new(common::bin_dir().join("aigit"));
-        ls_cmd.arg("-C").arg(&scene.repo).args(["ls", "--json"]);
-        scene.env(&mut ls_cmd);
-        ls_cmd.env("PATH", &path_with_plugin);
-        assert!(ls_cmd.output().unwrap().status.success());
-        scene.aigit(&scene.repo, &["plugin", "run"]);
+    wait_alarm_ready(&scene, "a", entry_id);
+
+    // Other workdir `b` never sees `a`'s queue alarm, even after editing and stopping.
+    assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "g-b2\n")).is_empty());
+    assert!(undelivered(&scene, "b").is_empty());
+    assert!(scene.stop("b", "sb", None, false).is_null());
+
+    // Editing an unrelated file in `a` refreshes `queue_alarms` and hangs the note
+    // on `f.txt` without interrupting the unrelated edit.
+    assert!(Scene::said(&scene.edit("a", "sa", "h.txt", "unrelated\n")).is_empty());
+    assert!(
         undelivered(&scene, "a")
             .iter()
-            .any(|w| w["key"] == format!("queue-alarm:{entry_id}"))
-    });
+            .any(|w| w["key"] == format!("queue-alarm:{entry_id}")),
+        "expected queue-alarm note hung after hook refresh: {:?}",
+        undelivered(&scene, "a")
+    );
 
-    assert!(undelivered(&scene, "b").is_empty());
-    assert!(Scene::said(&scene.edit("b", "sb", "g.txt", "g-b2\n")).is_empty());
-    assert!(scene.stop("b", "sb", None, false).is_null());
-    assert!(Scene::said(&scene.edit("a", "sa", "h.txt", "unrelated\n")).is_empty());
-
+    // Touching `f.txt` delivers the non-blocking note once.
     let said = Scene::said(&scene.edit("a", "sa", "f.txt", "one\ntwo-a2\nthree\n"));
     assert!(said.starts_with("（aigit 附注）"), "{said}");
     assert!(said.contains(&format!("#{entry_id}")) && said.contains("aigit-wait"));
@@ -220,6 +182,7 @@ fn queue_alarm_is_relayed_to_owner_dir_without_interrupting_unrelated_work() {
     for forbidden in ["改动", "版本", "队列", "aigit queue"] {
         assert!(!said.contains(forbidden), "{forbidden} in {said}");
     }
+    // Subsequent edits to `f.txt` do NOT repeat the alarm even as `waited` grows.
     assert!(Scene::said(&scene.edit("a", "sa", "f.txt", "one\ntwo-a3\nthree\n")).is_empty());
     assert!(scene.stop("a", "sa", None, false).is_null());
 }
@@ -234,19 +197,6 @@ fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() 
     scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
     scene.edit("b", "sb", "g.txt", "g-b\n");
 
-    let change_a = scene.status("a")["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let version_a = scene.version("a");
-
-    // Global `change: null` queue_alarm is ignored by all dirs.
-    feed_events(
-        &scene,
-        &[queue_alarm_event(100, 90, None, "", "queued", 1900, None)],
-    );
-    assert!(undelivered(&scene, "a").is_empty() && undelivered(&scene, "b").is_empty());
-
     let entry_id = scene.aigit(&scene.dir("a"), &["land", "--no-wait"])["entry"]["entry"]
         .as_i64()
         .unwrap();
@@ -257,61 +207,34 @@ fn untouched_queue_alarm_does_not_block_turn_end_and_is_cleared_when_finished() 
             .any(|e| e["entry"] == entry_id && e["state"] == "waiting")
     });
 
-    feed_events(
-        &scene,
-        &[queue_alarm_event(
-            101,
-            entry_id,
-            Some(&change_a),
-            &version_a,
-            "queued",
-            1900,
-            None,
-        )],
-    );
+    scene.config("aigit.queueAlarm", "1");
+    wait_alarm_ready(&scene, "a", entry_id);
+
+    // TurnEnd refreshes `queue_alarms` from `aigit status --json`, hangs the
+    // non-blocking `queue-alarm:<entry>` note on `f.txt`, and does NOT block Stop.
+    assert!(scene.stop("a", "sa", None, false).is_null());
     assert!(undelivered(&scene, "b").is_empty());
     let held_a = undelivered(&scene, "a");
-    assert_eq!(held_a.len(), 1);
+    assert_eq!(held_a.len(), 1, "{held_a:?}");
     assert_eq!(held_a[0]["todo"], false);
     assert_eq!(held_a[0]["paths"], json!(["f.txt"]));
     let text = held_a[0]["text"].as_str().unwrap();
-    assert!(text.contains(&format!("#{entry_id}")) && text.contains("31 分钟"));
-    assert!(text.contains("没有程序接手"));
+    assert!(text.contains(&format!("#{entry_id}")), "{text}");
+    assert!(text.contains("wait"), "{text}");
     for forbidden in ["改动", "版本", "队列", "aigit queue"] {
         assert!(!text.contains(forbidden), "{forbidden} in {text}");
     }
-    assert!(scene.stop("a", "sa", None, false).is_null());
 
-    // Another alarm canceled before delivery is withdrawn cleanly.
-    feed_events(
-        &scene,
-        &[queue_alarm_event(
-            102,
-            entry_id,
-            Some(&change_a),
-            &version_a,
-            "waiting",
-            2400,
-            None,
-        )],
-    );
-    assert_eq!(undelivered(&scene, "a").len(), 1);
+    // Once the entry is canceled, the next refresh withdraws the note cleanly.
     assert_eq!(
         scene.aigit(&scene.repo, &["queue", "cancel", &entry_id.to_string()])["ok"],
         true
     );
-    feed_events(
-        &scene,
-        &[json!({"seq": 103, "kind": "canceled", "change": change_a, "data": {"entry": entry_id}})],
-    );
-    assert!(undelivered(&scene, "a").is_empty());
     assert!(scene.stop("a", "sa", None, false).is_null());
+    assert!(undelivered(&scene, "a").is_empty());
 }
 
-fn setup_idle_dsh_with_waiting_entry(
-    scene: &Scene,
-    wake_obj: &Value,
-) -> (String, String, i64, Value, Value) {
+fn setup_idle_dsh_with_waiting_entry(scene: &Scene, wake_obj: &Value) -> (i64, Value, Value) {
     let dir_a = scene.dir("a");
     let dsh_start = json!({
         "hook": "session-start",
@@ -346,11 +269,6 @@ fn setup_idle_dsh_with_waiting_entry(
             .success()
     );
 
-    let change_a = scene.status("a")["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let version_a = scene.version("a");
     let entry_id = scene.aigit(&dir_a, &["land", "--no-wait"])["entry"]["entry"]
         .as_i64()
         .unwrap();
@@ -379,62 +297,40 @@ fn setup_idle_dsh_with_waiting_entry(
             .success()
     );
     assert!(scene.agent_status("a")["idle"].is_u64());
-    (change_a, version_a, entry_id, dsh_edit, dsh_stop)
+    (entry_id, dsh_edit, dsh_stop)
 }
 
 #[test]
-fn queue_alarm_ignores_empty_paths_and_never_blocks_or_wakes() {
+fn queue_alarm_never_blocks_or_wakes_idle_session_and_surfaces_on_next_activity() {
     let scene = Scene::new("queue-alarm-note", &["a"]);
     scene.config("aigit-agent.turnEndWait", "1");
-    scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"wait"}\n'"#);
+    scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"等人审批"}\n'"#);
 
     let wakes = WakeCounter::start();
     let wake_obj = json!({"port": wakes.port, "token": "tok-qa"});
-    let (change_a, version_a, entry_id, dsh_edit, dsh_stop) =
-        setup_idle_dsh_with_waiting_entry(&scene, &wake_obj);
+    let (entry_id, dsh_edit, dsh_stop) = setup_idle_dsh_with_waiting_entry(&scene, &wake_obj);
 
-    feed_events(
-        &scene,
-        &[queue_alarm_event(
-            200,
-            999,
-            Some(&change_a),
-            "",
-            "queued",
-            1900,
-            None,
-        )],
-    );
-    assert!(undelivered(&scene, "a").is_empty());
-
-    feed_events(
-        &scene,
-        &[queue_alarm_event(
-            201,
-            entry_id,
-            Some(&change_a),
-            &version_a,
-            "waiting",
-            1900,
-            Some(("upstream", "等人审批")),
-        )],
-    );
+    // Queue timeout while idle never wakes the session.
+    scene.config("aigit.queueAlarm", "1");
+    wait_alarm_ready(&scene, "a", entry_id);
+    scene.aigit(&scene.repo, &["plugin", "run"]);
     assert_eq!(wakes.finish(), 0);
-    let held = undelivered(&scene, "a");
-    assert_eq!(held.len(), 1);
-    assert_eq!(held[0]["todo"], false);
 
+    // TurnEnd still never blocks on queue alarms.
     let stop_out2 = scene.host_hook("dsh", "turn-end", &dsh_stop);
     assert!(
         stop_out2.status.success() && String::from_utf8_lossy(&stop_out2.stdout).trim().is_empty()
     );
+
+    // Next edit to `f.txt` refreshes `queue_alarms` from `status --json` and delivers the note.
     scene.write("a", "f.txt", "one\ntwo-a2\nthree\n");
     let edit_out = scene.host_hook("dsh", "after-tool", &dsh_edit);
     let edit_json: Value = serde_json::from_slice(&edit_out.stdout).unwrap();
     let said = edit_json["text"].as_str().unwrap_or("");
     assert!(
         said.starts_with("（aigit 附注）")
-            && said.contains("aigit-upstream")
-            && said.contains("等人审批")
+            && said.contains(&format!("#{entry_id}"))
+            && said.contains("等人审批"),
+        "{said}"
     );
 }

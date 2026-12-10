@@ -1,11 +1,10 @@
-//! Reading what the kernel did, and checking it against the model. The
-//! queue and the events are read straight from the database: a command
-//! that reads them would, on its way out, say alarms and start runners of
-//! its own, and hide whether the runner did.
+//! Checking real kernel SQLite state, `queue` request replies, and mainline git
+//! history against each `QueueV3` model observation.
 use crate::common::MAIN;
-use crate::replay::{ActiveObs, Obs, Replay};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use crate::model::{ActiveObs, CheckObs, EndedObs, Obs};
+use crate::replay::Replay;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 
 pub fn check_eq<T: PartialEq + Debug>(actual: &T, expected: &T, label: &str, ctx: &str) {
@@ -15,271 +14,458 @@ pub fn check_eq<T: PartialEq + Debug>(actual: &T, expected: &T, label: &str, ctx
     );
 }
 
-const IN_LINE: [&str; 4] = ["queued", "asking", "landing", "waiting"];
+#[derive(Debug)]
+struct DbRow {
+    id: i64,
+    kind: String,
+    change: String,
+    version: String,
+    reverts: Option<String>,
+    target: Option<String>,
+    upto: Option<String>,
+    candidate: Option<String>,
+    main_at: Option<String>,
+    outcome: Option<String>,
+    reason: String,
+    detail: Value,
+}
 
 impl Replay {
-    /// Every event so far, oldest first: kind, change, data, seq.
-    fn events(&self) -> Vec<(String, Option<String>, Value, i64)> {
-        let sql = "SELECT kind, change_id, data, seq FROM events ORDER BY seq";
+    fn all_queue_rows(&self) -> Vec<DbRow> {
+        let sql = "SELECT id, kind, change_id, version, reverts, target, upto,
+                          candidate, main_at, outcome, reason, detail
+                   FROM queue ORDER BY id";
         let mut stmt = self.db.prepare(sql).unwrap();
-        let rows = stmt.query_map([], |r| {
-            let data: String = r.get(2)?;
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                serde_json::from_str(&data).unwrap_or(Value::Null),
-                r.get(3)?,
-            ))
-        });
-        rows.unwrap().map(Result::unwrap).collect()
+        stmt.query_map([], |r| {
+            let detail_raw: String = r.get(11)?;
+            Ok(DbRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                change: r.get(2)?,
+                version: r.get(3)?,
+                reverts: r.get(4)?,
+                target: r.get(5)?,
+                upto: r.get(6)?,
+                candidate: r.get(7)?,
+                main_at: r.get(8)?,
+                outcome: r.get(9)?,
+                reason: r.get(10)?,
+                detail: serde_json::from_str(&detail_raw).unwrap_or(Value::Null),
+            })
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
     }
 
-    fn tally(&self, ctx: &str) -> (Obs, BTreeMap<usize, usize>, BTreeMap<usize, usize>) {
-        let mut obs = Obs::default();
-        let (mut alarms, mut waits) = (BTreeMap::new(), BTreeMap::new());
-        for (kind, change, data, _) in self.events() {
-            if kind == "landed" {
-                if let Some(mid) = change.and_then(|c| usize::from_str_radix(&c, 16).ok())
-                    && self.to_entry.contains_key(&mid)
-                {
-                    obs.landed.push(mid);
-                }
-                continue;
-            }
-            let entry = data["entry"].as_i64();
-            let Some(&mid) = entry.and_then(|e| self.to_model.get(&e)) else {
-                continue;
-            };
-            match kind.as_str() {
-                "rejected" => match data["reason"].as_str().unwrap_or("") {
-                    "hook" => obs.rejected_hook.push(mid),
-                    "main_moved" => obs.rejected_moved.push(mid),
-                    "conflict" => obs.dropped.push(mid),
-                    other => panic!("{ctx}: unexpected reject reason {other}: {data}"),
-                },
-                "canceled" => obs.canceled.push(mid),
-                "queue_alarm" => {
-                    obs.alarmed.push(mid);
-                    *alarms.entry(mid).or_insert(0) += 1;
-                }
-                "enqueued" if data["reask"] == true => {
-                    assert_eq!(data["retry"], true, "{ctx}: reask missing retry");
-                    obs.reasked.push(mid);
-                }
-                "waiting" => {
-                    obs.waited.push(mid);
-                    *waits.entry(mid).or_insert(0) += 1;
-                }
-                _ => {}
-            }
+    fn db_main(&self) -> String {
+        self.db
+            .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+    }
+
+    pub fn verify_step(&self, st: &Value, expected: &Obs, ctx: &str) {
+        self.verify_step_reply(st, expected, ctx);
+        self.verify_mains_and_closed(expected, ctx);
+        self.verify_db_queue(expected, ctx);
+        self.verify_landings_and_reverted(expected, ctx);
+        self.verify_verdict_cleanup(expected, ctx);
+        self.verify_queue_request(expected, ctx);
+    }
+
+    fn verify_step_reply(&self, st: &Value, expected: &Obs, ctx: &str) {
+        let Some(run) = &self.last_run else {
+            return;
+        };
+        let note = expected.step_note.as_str();
+        if note.starts_with("crashed:") {
+            assert_eq!(
+                run.code, 86,
+                "{ctx}: expected failpoint exit 86, got {}: {}",
+                run.code, run.out
+            );
+            return;
         }
-        (obs, alarms, waits)
+        match note {
+            "enqueued" | "already_queued" | "already_landed" | "already_ended" | "replaced"
+            | "canceled" | "already_closed" | "reconciled" | "noop" => {
+                assert_eq!(
+                    run.code, 0,
+                    "{ctx}: note={note} failed: {} {}",
+                    run.out, run.err
+                );
+            }
+            "closed" => match st["op"].as_str().unwrap() {
+                "close" => assert_eq!(run.code, 0, "{ctx}: close failed: {}", run.out),
+                "enqueue" => {
+                    assert_ne!(run.code, 0, "{ctx}: enqueue on closed should fail");
+                    assert_eq!(run.json["error"], "closed", "{ctx}: {}", run.out);
+                }
+                other => panic!("{ctx}: unexpected op {other} for note closed"),
+            },
+            "rejected_older" => {
+                assert_ne!(run.code, 0, "{ctx}: older version should fail");
+                assert_eq!(run.json["error"], "replaced", "{ctx}: {}", run.out);
+            }
+            "changed_expect" => {
+                assert_ne!(run.code, 0, "{ctx}: expect mismatch should fail");
+                assert_eq!(run.json["error"], "changed", "{ctx}: {}", run.out);
+            }
+            "invalid_target" => {
+                assert_ne!(run.code, 0, "{ctx}: invalid target should fail");
+                let code = run.json["error"].as_str().unwrap_or("");
+                assert!(
+                    matches!(code, "not_found" | "reverted" | "empty" | "not_on_main"),
+                    "{ctx}: unexpected error {code}: {}",
+                    run.out
+                );
+            }
+            "ok" => {
+                assert_eq!(
+                    run.code, 0,
+                    "{ctx}: ok step failed: {} {}",
+                    run.out, run.err
+                );
+                if let Some(exp_used) = expected.used {
+                    assert_eq!(
+                        run.json["used"], exp_used,
+                        "{ctx}: verdict used: {}",
+                        run.out
+                    );
+                }
+            }
+            "advanced" => {
+                assert_eq!(run.code, 0, "{ctx}: advance failed: {}", run.out);
+                assert_eq!(run.json["advanced"], true, "{ctx}: {}", run.out);
+            }
+            "already_advanced" => {
+                assert_eq!(run.code, 0, "{ctx}: already_advanced failed: {}", run.out);
+                assert_eq!(run.json["advanced"], false, "{ctx}: {}", run.out);
+            }
+            other => panic!("{ctx}: unhandled step_note {other}"),
+        }
     }
 
-    fn observe(&self, ctx: &str) -> Obs {
-        let (mut obs, alarms, waits) = self.tally(ctx);
-        let sql = "SELECT id, state, attempts FROM queue ORDER BY id";
-        let mut stmt = self.db.prepare(sql).unwrap();
-        let rows: Vec<(i64, String, i64)> = stmt
+    fn verify_mains_and_closed(&self, expected: &Obs, ctx: &str) {
+        let db_main = self.db_main();
+        let ref_main = self.lab.main();
+        check_eq(&db_main, &self.resolve_sym(&expected.main), "db main", ctx);
+        check_eq(
+            &ref_main,
+            &self.resolve_sym(&expected.ref_main),
+            "ref main",
+            ctx,
+        );
+
+        let mut stmt = self
+            .db
+            .prepare("SELECT id FROM changes WHERE state='closed'")
+            .unwrap();
+        let actual_closed: BTreeSet<usize> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .map(|r| Replay::parse_change_id(&r.unwrap()))
+            .collect();
+        let exp_closed: BTreeSet<usize> = expected.closed.iter().copied().collect();
+        check_eq(&actual_closed, &exp_closed, "closed changes", ctx);
+    }
+
+    fn verify_db_queue(&self, expected: &Obs, ctx: &str) {
+        let rows = self.all_queue_rows();
+        let active: Vec<&DbRow> = rows.iter().filter(|r| r.outcome.is_none()).collect();
+        let ended: Vec<&DbRow> = rows.iter().filter(|r| r.outcome.is_some()).collect();
+
+        let got_ids: Vec<i64> = active.iter().map(|r| r.id).collect();
+        let exp_ids: Vec<i64> = expected.queue.iter().map(|e| e.entry).collect();
+        check_eq(&got_ids, &exp_ids, "active queue order", ctx);
+        for (row, exp) in active.iter().zip(&expected.queue) {
+            self.verify_active_row(row, exp, ctx);
+        }
+
+        let got_ended_ids: BTreeSet<i64> = ended.iter().map(|r| r.id).collect();
+        let exp_ended_ids: BTreeSet<i64> = expected.ended.iter().map(|e| e.entry).collect();
+        check_eq(&got_ended_ids, &exp_ended_ids, "ended entry ids", ctx);
+        let ended_map: BTreeMap<i64, &DbRow> = ended.into_iter().map(|r| (r.id, r)).collect();
+        for exp in &expected.ended {
+            self.verify_ended_row(ended_map[&exp.entry], exp, ctx);
+        }
+    }
+
+    fn verify_active_row(&self, row: &DbRow, exp: &ActiveObs, ctx: &str) {
+        let ectx = format!("{ctx} entry #{}", exp.entry);
+        check_eq(&row.kind, &exp.kind, "kind", &ectx);
+        self.verify_kind_fields(
+            row,
+            exp.change,
+            exp.version,
+            exp.reverts.as_deref(),
+            exp.to.as_deref(),
+            exp.upto.as_deref(),
+            &ectx,
+        );
+        let exp_cand = exp.candidate.as_deref().map(|s| self.resolve_sym(s));
+        let exp_main = exp.main.as_deref().map(|s| self.resolve_sym(s));
+        check_eq(&row.candidate, &exp_cand, "candidate", &ectx);
+        check_eq(&row.main_at, &exp_main, "main_at", &ectx);
+
+        let before = self.before_cands.get(&exp.entry);
+        let actual_rebuilt = matches!(
+            (before, &row.candidate),
+            (Some((Some(prev_c), prev_m)), Some(cur_c))
+                if (prev_c, prev_m.as_deref()) != (cur_c, row.main_at.as_deref())
+        );
+        check_eq(&actual_rebuilt, &exp.rebuilt, "candidate rebuilt", &ectx);
+    }
+
+    fn verify_ended_row(&self, row: &DbRow, exp: &EndedObs, ctx: &str) {
+        let ectx = format!("{ctx} ended #{}", exp.entry);
+        check_eq(&row.kind, &exp.kind, "kind", &ectx);
+        self.verify_kind_fields(
+            row,
+            exp.change,
+            exp.version,
+            exp.reverts.as_deref(),
+            exp.to.as_deref(),
+            exp.upto.as_deref(),
+            &ectx,
+        );
+        check_eq(
+            &row.outcome.as_deref(),
+            &Some(exp.state.as_str()),
+            "outcome",
+            &ectx,
+        );
+
+        let exp_cand = exp.candidate.as_deref().map(|s| self.resolve_sym(s));
+        let exp_main = exp.main.as_deref().map(|s| self.resolve_sym(s));
+        check_eq(&row.candidate, &exp_cand, "ended candidate", &ectx);
+        check_eq(&row.main_at, &exp_main, "ended main_at", &ectx);
+        if let Some(landed) = exp.landed_commit.as_deref() {
+            check_eq(
+                &row.candidate,
+                &Some(self.resolve_sym(landed)),
+                "landed_commit",
+                &ectx,
+            );
+        }
+        match exp.state.as_str() {
+            "rejected" => {
+                let exp_reason = exp.reason.as_deref().unwrap_or("");
+                check_eq(&row.reason.as_str(), &exp_reason, "reject reason", &ectx);
+                if exp_reason == "hook" {
+                    check_eq(
+                        &row.detail["by"].as_str(),
+                        &exp.detail.as_deref(),
+                        "hook detail.by",
+                        &ectx,
+                    );
+                }
+            }
+            "noop" => check_eq(&row.reason.as_str(), &"empty", "noop reason", &ectx),
+            "landed" => check_eq(&row.reason.as_str(), &"", "landed reason", &ectx),
+            "canceled" => assert!(
+                matches!(row.reason.as_str(), "canceled" | "closed"),
+                "{ectx}: unexpected cancel reason {}",
+                row.reason
+            ),
+            other => panic!("{ectx}: unknown ended state {other}"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_kind_fields(
+        &self,
+        row: &DbRow,
+        change: Option<usize>,
+        version: Option<usize>,
+        reverts: Option<&str>,
+        to: Option<&str>,
+        upto: Option<&str>,
+        ctx: &str,
+    ) {
+        match row.kind.as_str() {
+            "land" => {
+                let (ch, ver) = (change.unwrap(), version.unwrap());
+                check_eq(&row.change, &Replay::change_id(ch), "change", ctx);
+                check_eq(
+                    &row.version,
+                    &self.resolve_sym(&format!("v:{ch}:{ver}")),
+                    "version",
+                    ctx,
+                );
+            }
+            "revert" => {
+                let rev = self.resolve_sym(reverts.unwrap());
+                check_eq(&row.reverts, &Some(rev), "reverts", ctx);
+            }
+            "rollback" => {
+                check_eq(&row.target, &Some(self.resolve_sym(to.unwrap())), "to", ctx);
+                check_eq(
+                    &row.upto,
+                    &Some(self.resolve_sym(upto.unwrap())),
+                    "upto",
+                    ctx,
+                );
+            }
+            other => panic!("{ctx}: unknown kind {other}"),
+        }
+    }
+
+    fn verify_landings_and_reverted(&self, expected: &Obs, ctx: &str) {
+        let mut stmt = self
+            .db
+            .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY rowid")
+            .unwrap();
+        let actual_landings: Vec<(String, String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
-        for (id, state, attempts) in rows {
-            if !IN_LINE.contains(&state.as_str()) {
-                continue;
-            }
-            let mid = self.to_model[&id];
-            assert!(
-                matches!(state.as_str(), "queued" | "waiting"),
-                "{ctx}: #{mid} {state}"
-            );
-            let al_n = alarms.get(&mid).copied().unwrap_or(0);
-            assert!(al_n <= 1, "{ctx}: entry #{mid} alarmed {al_n} times");
-            obs.q.push(ActiveObs {
-                id: mid,
-                state,
-                attempts,
-                alarmed: al_n > 0,
-                p: waits.get(&mid).copied().unwrap_or(0),
-            });
-        }
-        obs
-    }
-
-    pub fn verify(&mut self, expected: &Obs, ctx: &str) {
-        let actual = self.observe(ctx);
-        check_eq(&actual.q, &expected.q, "active queue", ctx);
-        for (label, got, exp) in [
-            ("landed", &actual.landed, &expected.landed),
-            (
-                "rejected_hook",
-                &actual.rejected_hook,
-                &expected.rejected_hook,
-            ),
-            (
-                "rejected_moved",
-                &actual.rejected_moved,
-                &expected.rejected_moved,
-            ),
-            ("dropped", &actual.dropped, &expected.dropped),
-            ("canceled", &actual.canceled, &expected.canceled),
-            ("queue_alarm events", &actual.alarmed, &expected.alarmed),
-            ("reask events", &actual.reasked, &expected.reasked),
-            ("waiting events", &actual.waited, &expected.waited),
-        ] {
-            check_eq(got, exp, label, ctx);
-        }
-        self.verify_rows(expected, ctx);
-        self.verify_new_events(ctx);
-        self.verify_status(expected, ctx);
-    }
-
-    /// What each request carries in the state it is in, and how it ended.
-    fn verify_rows(&self, expected: &Obs, ctx: &str) {
-        for &(mid, attempts) in &expected.done_attempts {
-            let row = self.row(self.to_entry[&mid]);
-            assert_eq!(row["attempts"], attempts, "{ctx}: #{mid} attempts {row}");
-        }
-        for (ids, state, reason) in [
-            (&expected.landed, "landed", ""),
-            (&expected.rejected_hook, "rejected", "hook"),
-            (&expected.rejected_moved, "rejected", "main_moved"),
-            (&expected.dropped, "rejected", "conflict"),
-            (&expected.canceled, "canceled", "canceled"),
-        ] {
-            for &mid in ids {
-                let row = self.row(self.to_entry[&mid]);
-                assert_eq!(
-                    (row["state"].as_str(), row["reason"].as_str()),
-                    (Some(state), Some(reason)),
-                    "{ctx}: #{mid} {row}"
-                );
-            }
-        }
-        for e in &expected.q {
-            let row = self.row(self.to_entry[&e.id]);
-            if e.state == "queued" {
-                // Nothing of an earlier ask is kept (`queue/state.rs`).
-                let cleared = (
-                    &row["reason"],
-                    &row["detail"],
-                    &row["candidate"],
-                    &row["main_at"],
-                );
-                let none = (&Value::from(""), &Value::Null, &Value::Null, &Value::Null);
-                assert_eq!(cleared, none, "{ctx}: #{} {row}", e.id);
-            } else {
-                assert_eq!(row["reason"], "hook", "{ctx}: #{} {row}", e.id);
-                assert_eq!(
-                    row["detail"]["message"], "golden wait",
-                    "{ctx}: #{} {row}",
-                    e.id
-                );
-                assert!(row["candidate"].is_string(), "{ctx}: #{} {row}", e.id);
-            }
-        }
-    }
-
-    /// What the events said since the last step: every `queue_alarm` in full.
-    fn verify_new_events(&mut self, ctx: &str) {
-        for (kind, change, data, seq) in self.events() {
-            if seq <= self.seen_seq {
-                continue;
-            }
-            self.seen_seq = seq;
-            if kind != "queue_alarm" {
-                continue;
-            }
-            let mid = self.to_model[&data["entry"].as_i64().unwrap()];
-            assert_eq!(change, Some(Replay::change_id(mid)), "{ctx}: {data}");
-            self.check_alarm(mid, &data, ctx);
-        }
-    }
-
-    /// One alarm, from an event or from `status`: about request `mid`.
-    fn check_alarm(&self, mid: usize, a: &Value, ctx: &str) {
-        let state = a["state"].as_str().unwrap_or("");
-        assert!(IN_LINE.contains(&state), "{ctx}: alarm {a}");
-        assert!(
-            a["waited"].as_i64().unwrap() >= self.cfg_alarm,
-            "{ctx}: alarm {a}"
-        );
-        assert!(
-            a["ahead"].is_i64() && a["enqueued"].is_i64(),
-            "{ctx}: alarm {a}"
-        );
-        let version = a["version"].as_str().unwrap_or("");
-        assert!(
-            self.versions[&mid].iter().any(|v| v == version),
-            "{ctx}: alarm {a}"
-        );
-        // The file in `hooks/` speaks for itself: no `by`.
-        assert!(a["by"].is_null(), "{ctx}: alarm {a}");
-        let said = match state {
-            "waiting" => Value::from("golden wait"),
-            _ => Value::Null,
-        };
-        assert_eq!(a["message"], said, "{ctx}: alarm {a}");
-    }
-
-    /// `aigit status` lists the requests in line too long; on its way out
-    /// it says nothing new: the runner said it already.
-    fn verify_status(&mut self, expected: &Obs, ctx: &str) {
-        let said = self
-            .lab
-            .quiet(&self.lab.repo(), &["status", "--no-plugins"]);
-        let status_alarms = said["queue_alarms"].as_array().cloned().unwrap();
-        let exp: Vec<_> = expected
-            .q
+        let exp_landings: Vec<(String, String, String)> = expected
+            .landings
             .iter()
-            .enumerate()
-            .filter(|(_, e)| e.alarmed)
-            .map(|(i, e)| (e.id, i as i64, e.state.as_str()))
+            .map(|l| {
+                (
+                    self.resolve_sym(&l.commit),
+                    Replay::change_id(l.change),
+                    self.resolve_sym(&format!("v:{}:{}", l.change, l.version)),
+                )
+            })
             .collect();
-        let mut got = vec![];
-        for a in &status_alarms {
-            let entry = a["entry"].as_i64().unwrap();
-            let mid = self.to_model[&entry];
-            self.check_alarm(mid, a, ctx);
-            let row = self.row(entry);
-            assert_eq!(
-                (&a["version"], &a["enqueued"]),
-                (&row["version"], &row["enqueued"]),
-                "{ctx}: {a}"
-            );
-            assert_eq!(a["change"], Replay::change_id(mid), "{ctx}: {a}");
-            got.push((
-                mid,
-                a["ahead"].as_i64().unwrap(),
-                a["state"].as_str().unwrap(),
-            ));
-        }
-        check_eq(&got, &exp, "status queue_alarms", ctx);
-        let later = self.events().into_iter().filter(|e| e.3 > self.seen_seq);
-        let raised: Vec<_> = later.filter(|e| e.0 == "queue_alarm").collect();
-        assert!(
-            raised.is_empty(),
-            "{ctx}: alarms the runner did not say: {raised:?}"
-        );
+        check_eq(&actual_landings, &exp_landings, "landings", ctx);
+
+        let mut stmt = self.db.prepare("SELECT landing FROM reverted").unwrap();
+        let actual_rev: BTreeSet<String> = stmt
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let exp_rev: BTreeSet<String> = expected
+            .reverted
+            .iter()
+            .map(|s| self.resolve_sym(s))
+            .collect();
+        check_eq(&actual_rev, &exp_rev, "reverted", ctx);
     }
 
-    /// Main has each landed request's last version, once, in the order the
-    /// model landed them, and no other version.
-    pub fn verify_main_history(&self, expected: &Obs, ctx: &str) {
+    /// Dropped/stale candidates never retain verdicts in SQLite; landed candidates keep theirs.
+    fn verify_verdict_cleanup(&self, expected: &Obs, ctx: &str) {
+        let keep: BTreeSet<String> = expected
+            .queue
+            .iter()
+            .filter_map(|e| e.candidate.as_deref().map(|s| self.resolve_sym(s)))
+            .chain(
+                expected
+                    .ended
+                    .iter()
+                    .filter(|e| e.state == "landed")
+                    .filter_map(|e| e.landed_commit.as_deref().map(|s| self.resolve_sym(s))),
+            )
+            .collect();
+        for cand in &self.tracked_cands {
+            if keep.contains(cand) {
+                continue;
+            }
+            let n: i64 = self
+                .db
+                .query_row(
+                    "SELECT COUNT(*) FROM verdicts WHERE commit_sha=?1",
+                    [cand],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                n, 0,
+                "{ctx}: stale/non-landed candidate {cand} still has {n} verdicts"
+            );
+        }
+    }
+
+    /// `op: "queue"` computes the exact `state` and `checks` of every active entry.
+    fn verify_queue_request(&self, expected: &Obs, ctx: &str) {
+        let res = self.lab.request(json!({"op": "queue"}));
+        assert_eq!(res.code, 0, "{ctx}: op queue failed: {}", res.out);
+        let entries = res.json["entries"].as_array().unwrap();
+        assert_eq!(
+            entries.len(),
+            expected.queue.len(),
+            "{ctx}: queue len: {}",
+            res.out
+        );
+        for (got, exp) in entries.iter().zip(&expected.queue) {
+            let ectx = format!("{ctx} op:queue #{}", exp.entry);
+            check_eq(&got["entry"].as_i64().unwrap(), &exp.entry, "entry", &ectx);
+            check_eq(
+                &got["state"].as_str().unwrap(),
+                &exp.state.as_str(),
+                "state",
+                &ectx,
+            );
+            let got_checks: Vec<CheckObs> = got["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| CheckObs {
+                    by: c["by"].as_str().unwrap().to_string(),
+                    decision: c["decision"].as_str().map(str::to_string),
+                    about: c["about"].as_str().map(str::to_string),
+                })
+                .collect();
+            let got_req: Vec<&str> = got_checks.iter().map(|c| c.by.as_str()).collect();
+            let exp_req: Vec<&str> = expected.required.iter().map(String::as_str).collect();
+            check_eq(&got_req, &exp_req, "required checks", &ectx);
+            check_eq(&got_checks, &exp.checks, "checks", &ectx);
+        }
+    }
+
+    /// Final `refs/aigit/main` first-parent history contains the exact landed
+    /// versions, in exact order and count.
+    pub fn verify_main_history(&self, last: &Obs, ctx: &str) {
+        let range = format!("{}..{MAIN}", self.init_sha);
         let log = self.lab.git(
             &self.lab.repo(),
-            &["log", "--first-parent", "--reverse", "--format=%B", MAIN],
+            &[
+                "log",
+                "--first-parent",
+                "--reverse",
+                "--format=%H%n%B%x00",
+                &range,
+            ],
         );
-        let on_main: Vec<&str> = log
-            .lines()
-            .filter_map(|l| l.strip_prefix("Aigit-Version: "))
-            .collect();
-        let landed: Vec<&str> = expected
-            .landed
+        let mut landed_on_main: Vec<(String, String)> = Vec::new();
+        for rec in log.split('\0') {
+            let rec = rec.trim();
+            if rec.is_empty() {
+                continue;
+            }
+            let (sha, body) = rec.split_once('\n').unwrap_or((rec, ""));
+            let mut version = None;
+            for line in body.lines() {
+                if let Some(v) = line.strip_prefix("Aigit-Version: ") {
+                    version = Some(v.trim().to_string());
+                }
+            }
+            if let Some(v) = version {
+                landed_on_main.push((sha.to_string(), v));
+            }
+        }
+        let exp: Vec<(String, String)> = last
+            .landings
             .iter()
-            .map(|mid| self.versions[mid].last().unwrap().as_str())
+            .map(|l| {
+                (
+                    self.resolve_sym(&l.commit),
+                    self.resolve_sym(&format!("v:{}:{}", l.change, l.version)),
+                )
+            })
             .collect();
-        check_eq(&on_main, &landed, "versions on main, in order", ctx);
+        check_eq(
+            &landed_on_main,
+            &exp,
+            "mainline landed versions & order",
+            ctx,
+        );
     }
 }

@@ -25,10 +25,33 @@ fn show(lab: &Lab, change: &str) -> Value {
     lab.quiet(&lab.repo(), &["show", change])
 }
 
+/// Live landing SHA of `change` (most recent non-reverted landing).
+fn live_landing_of(lab: &Lab, change: &str) -> String {
+    let shown = show(lab, change);
+    shown["landed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|l| l["reverted"].is_null())
+        .and_then(|l| l["main"].as_str())
+        .unwrap_or_else(|| panic!("no live landing for {change}: {shown}"))
+        .to_string()
+}
+
 fn revert(lab: &Lab, req: Value) -> Value {
-    let mut req = req;
-    req["op"] = json!("revert");
-    let r = lab.request(req);
+    let landing = if let Some(l) = req["landing"].as_str() {
+        l.to_string()
+    } else if let Some(c) = req["change"].as_str() {
+        live_landing_of(lab, c)
+    } else {
+        panic!("revert helper needs change or landing: {req}");
+    };
+    let mut ask = json!({"op": "enqueue", "revert": landing});
+    if let Some(m) = req.get("message") {
+        ask["message"] = m.clone();
+    }
+    let r = lab.request(ask);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     r.json
 }
@@ -49,7 +72,7 @@ fn a_landing_is_taken_back_and_the_change_opens_again() {
 
     let entry = revert(&lab, json!({"change": c1}));
     assert_eq!(entry["reverts"], landing.as_str());
-    assert_eq!(entry["state"], "queued");
+    assert_eq!(entry["state"], "landed");
     run(&lab);
 
     assert_eq!(lab.main_line("f.txt", 2), "2", "the landing is undone");
@@ -120,17 +143,18 @@ fn a_landing_is_taken_back_once() {
         .as_str()
         .unwrap()
         .to_string();
+    lab.hook("cat > /dev/null; exit 0");
     let a = revert(&lab, json!({"landing": landing}));
     let b = revert(&lab, json!({"change": c1}));
     assert_eq!(a["entry"], b["entry"], "asking twice is one request");
     run(&lab);
     assert_eq!(lab.commits_on_main(), 3);
 
-    let again = lab.request(json!({"op": "revert", "landing": landing}));
+    let again = lab.request(json!({"op": "enqueue", "revert": landing}));
     assert_ne!(again.code, 0);
     assert_eq!(again.json["error"], "reverted", "{}", again.out);
-    // With nothing of the change left in effect, there is nothing to name.
-    let none = lab.request(json!({"op": "revert", "change": c1}));
+    // With nothing of the change left in effect, CLI `revert <change>` reports `not_found`.
+    let none = lab.run(&lab.repo(), &["revert", "--no-wait", &c1], &[], None);
     assert_eq!(none.json["error"], "not_found", "{}", none.out);
 
     // A second commit on main that names the same landing takes nothing more back.
@@ -164,6 +188,7 @@ fn a_revert_waiting_in_line_is_not_taken_for_a_landing_of_the_change() {
     let c1 = lab.change(&w);
     assert_eq!(show(&lab, &c1)["change"]["state"], "open");
 
+    lab.hook("cat > /dev/null; exit 0");
     let r = revert(&lab, json!({"change": c1}));
     let l = lab.quiet(&w, &["land", "--no-wait"]);
     assert_ne!(l["entry"]["entry"], r["entry"], "{l}");
@@ -182,6 +207,7 @@ fn a_revert_waiting_in_line_survives_main_being_put_back() {
     let c1 = land(&lab, "w1", 2, "two");
     let first = lab.main();
     land(&lab, "w2", 8, "eight");
+    lab.hook("cat > /dev/null; exit 0");
     let r = revert(&lab, json!({"change": c1}));
     lab.git(&lab.repo(), &["update-ref", MAIN, &first]);
     lab.git(&lab.repo(), &["reset", "-q", "--hard", &first]);
@@ -221,12 +247,13 @@ fn an_interrupted_revert_is_recorded_once() {
     for point in ["after_candidate", "before_land", "after_land"] {
         let lab = Lab::new(&format!("revert-{point}"));
         let c1 = land(&lab, "w1", 2, "two");
-        revert(&lab, json!({"change": c1}));
+        let landing = live_landing_of(&lab, &c1);
+        let ask = json!({"protocol": 2, "op": "enqueue", "revert": landing}).to_string();
         let crashed = lab.run(
             &lab.repo(),
-            &["queue", "run"],
+            &["request"],
             &[("AIGIT_FAILPOINT", point), ("AIGIT_NO_RUNNER", "1")],
-            None,
+            Some(&ask),
         );
         assert_eq!(crashed.code, 86, "{point}");
         run(&lab);
@@ -280,6 +307,7 @@ fn a_landing_asked_for_again_is_not_taken_as_landed_when_main_is_read_again() {
     lab.git(&repo, &["update-ref", MAIN, &plain]);
     lab.quiet(&repo, &["ls"]);
 
+    lab.hook("cat > /dev/null; exit 0");
     let r = lab.request(json!({"op": "enqueue", "change": c1, "version": version}));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     let entry = r.json["entry"].as_i64().unwrap();
@@ -328,6 +356,7 @@ fn a_revert_asked_for_before_the_directory_ends_the_change_is_kept() {
     lab.quiet(&w, &["land", "--no-wait"]);
     run(&lab);
     let c1 = lab.change(&w);
+    lab.hook("cat > /dev/null; exit 0");
     let r = revert(&lab, json!({"change": c1}));
     let synced = lab.quiet(&w, &["sync"]);
     assert_eq!(synced["closed"], "landed", "{synced}");

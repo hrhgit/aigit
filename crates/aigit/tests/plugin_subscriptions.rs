@@ -182,6 +182,13 @@ fn bare_repo_status_shows_center_and_null_workdir() {
         .code,
         0
     );
+    // Install a pre-land check on the bare center so `land --no-wait` stays active in the queue.
+    let hooks = bare.join("aigit").join("hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    common::write_exec(
+        &hooks.join("pre-land"),
+        "#!/bin/sh\ncat >/dev/null\nexit 0\n",
+    );
     lab.set_line(&w, "f.txt", 2, "from-w1");
     assert_eq!(
         lab.run(

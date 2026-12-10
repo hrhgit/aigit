@@ -23,37 +23,66 @@ struct Seen {
     commits: Vec<Logged>,
 }
 
-/// The entries whose candidate `commit` is have landed, whatever their state
-/// says: one may have been canceled a moment too late. Returns their entry ids.
-pub(crate) fn landed_candidate(db: &Connection, commit: &str) -> Result<Vec<i64>> {
-    let made = column(
+/// The entries whose candidate `commit` is have landed, whatever their outcome
+/// says. Returns their entry ids.
+pub(crate) fn landed_candidate(
+    db: &Connection,
+    commit: &str,
+    prev_main: Option<&str>,
+) -> Result<Vec<i64>> {
+    let made = column::<i64>(
         db,
         "SELECT id FROM queue WHERE candidate=?1 ORDER BY id",
         [commit],
     )?;
-    queue::shift_all(db, &made, queue::NOT_LANDED, queue::To::Landed)?;
+    for &id in &made {
+        queue::settle_landed_in(db, id, commit, prev_main, false)?;
+    }
     Ok(made)
 }
 
 /// Settle local rollback entries matching `(target, upto)` (plus any entry
-/// whose candidate is `commit`). Every still-in-line rollback asking for the
+/// whose candidate is `commit`). Every still-active rollback asking for the
 /// same `(target, upto)` means the same rollback and becomes `landed`.
-fn settle_rollback(db: &Connection, commit: &str, target: &str, upto: &str) -> Result<Option<i64>> {
-    let made = landed_candidate(db, commit)?;
-    let asked = column(
+fn settle_rollback(
+    db: &Connection,
+    commit: &str,
+    prev_main: Option<&str>,
+    target: &str,
+    upto: &str,
+) -> Result<Option<i64>> {
+    let made = landed_candidate(db, commit, prev_main)?;
+    let asked = column::<i64>(
         db,
-        "SELECT entry FROM rollbacks WHERE target=?1 AND upto=?2 ORDER BY entry",
+        "SELECT id FROM queue
+         WHERE kind='rollback' AND target=?1 AND upto=?2 AND outcome IS NULL
+         ORDER BY id",
         [target, upto],
     )?;
-    let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+    let mut shifted = Vec::new();
+    for &id in &asked {
+        if queue::settle_landed_in(db, id, commit, prev_main, true)? {
+            shifted.push(id);
+        }
+    }
     Ok(made.last().or_else(|| shifted.last()).copied())
 }
 
-/// Record `commit` as reverting `landing` in `reverted` and settle matching
-/// candidate/revert queue entries. Returns `Ok(None)` if `landing` was already
-/// recorded in `reverted`.
-fn record_reverted(db: &Connection, commit: &str, landing: &str) -> Result<Option<Option<i64>>> {
-    let made = landed_candidate(db, commit)?;
+/// Record `commit` as reverting `landing` in `reverted` and, for single-revert
+/// commits (not rollbacks), settle matching active revert queue entries.
+/// Returns `Ok(None)` if `landing` was already recorded in `reverted`.
+fn record_reverted(
+    db: &Connection,
+    commit: &str,
+    prev_main: Option<&str>,
+    landing: &str,
+    is_rollback: bool,
+) -> Result<Option<Option<i64>>> {
+    let made = if is_rollback {
+        vec![]
+    } else {
+        landed_candidate(db, commit, prev_main)?
+    };
     let added = db.execute(
         "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
         params![landing, commit, now()],
@@ -61,13 +90,22 @@ fn record_reverted(db: &Connection, commit: &str, landing: &str) -> Result<Optio
     if added == 0 {
         return Ok(None);
     }
-    // Requests to take it back that are still to be carried out are done.
-    let asked = column(
+    if is_rollback {
+        // A rollback marks reverted landings in `reverted`; separate active
+        // `revert` entries end as `noop` on the next `pass` (`QueueV3/Model.lean`).
+        return Ok(Some(None));
+    }
+    let asked = column::<i64>(
         db,
-        "SELECT entry FROM reverts WHERE landing=?1 ORDER BY entry",
+        "SELECT id FROM queue WHERE kind='revert' AND reverts=?1 AND outcome IS NULL ORDER BY id",
         [landing],
     )?;
-    let shifted = queue::shift_all(db, &asked, queue::IN_LINE, queue::To::Landed)?;
+    let mut shifted = Vec::new();
+    for &id in &asked {
+        if queue::settle_landed_in(db, id, commit, prev_main, true)? {
+            shifted.push(id);
+        }
+    }
     Ok(Some(made.last().or_else(|| shifted.last()).copied()))
 }
 
@@ -80,15 +118,17 @@ fn record_reverted(db: &Connection, commit: &str, landing: &str) -> Result<Optio
 fn taken_back(
     db: &Connection,
     commit: &str,
+    prev_main: Option<&str>,
     landing: &str,
     undone: &HashSet<String>,
     rollback_entry: Option<i64>,
+    is_rollback: bool,
 ) -> Result<bool> {
     let sql = "SELECT change_id, version FROM landings WHERE main_commit=?1";
     let Some((change, version)) = row::<(String, String)>(db, sql, [landing])? else {
         return Ok(false);
     };
-    let Some(entry) = record_reverted(db, commit, landing)? else {
+    let Some(entry) = record_reverted(db, commit, prev_main, landing, is_rollback)? else {
         return Ok(false);
     };
     if undone.contains(landing) {
@@ -154,6 +194,7 @@ fn record_commit(
     // takes back every landing it names.
     let rollback_targets = trailers(&c.message, key::ROLLBACK);
     let rollback = !rollback_targets.is_empty();
+    let prev_main = c.parent.as_deref();
     let rollback_entry = if rollback {
         let target = rollback_targets
             .last()
@@ -163,7 +204,7 @@ fn record_commit(
             .pop()
             .filter(|s| !s.is_empty());
         match (target, upto.as_deref()) {
-            (Some(target), Some(upto)) => settle_rollback(db, &c.id, target, upto)?,
+            (Some(target), Some(upto)) => settle_rollback(db, &c.id, prev_main, target, upto)?,
             _ => None,
         }
     } else {
@@ -173,7 +214,15 @@ fn record_commit(
     if rollback || !reverts.is_empty() {
         let mut any = false;
         for landing in &reverts {
-            any |= taken_back(db, &c.id, landing, undone, rollback_entry)?;
+            any |= taken_back(
+                db,
+                &c.id,
+                prev_main,
+                landing,
+                undone,
+                rollback_entry,
+                rollback,
+            )?;
         }
         return Ok(!any && !rollback);
     }
@@ -186,7 +235,7 @@ fn record_commit(
     let announce =
         |change: &str, version: &str| !known.contains(&(change.to_string(), version.to_string()));
     Ok(!crate::landing::record(
-        db, &c.id, &change, &version, &who, &announce, taken,
+        db, &c.id, prev_main, &change, &version, &who, &announce, taken,
     )?)
 }
 
@@ -213,7 +262,12 @@ impl Store {
         }
         let (main, news) = self.record_main()?;
         if news {
-            return self.recorded(main);
+            let final_main = if queue::has_active(&self.db)? {
+                queue::pass_after_reconcile(self)?
+            } else {
+                main
+            };
+            return self.recorded(final_main);
         }
         crate::conflict::catch_up(self); // a refresh that was cut short
         if self.refresh_errors.borrow().is_empty() {

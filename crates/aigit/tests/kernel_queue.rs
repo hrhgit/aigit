@@ -6,15 +6,15 @@
 mod common;
 
 use common::{Lab, MAIN, queued};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::process::Stdio;
-use std::time::Duration;
 
 // 2. 发布和落地同时发生，落地的是请求时指定的那一版。
 // 8. 一个改动落了一部分后在同一处继续改，不会自己和自己冲突。
 #[test]
 fn landing_pins_the_version_and_work_goes_on() {
     let lab = Lab::new("pin");
+    lab.hook("cat > /dev/null; exit 0");
     let (w, change, entry) = queued(&lab, "w1", 2, "first");
     let pinned = entry["version"].as_str().unwrap().to_string();
 
@@ -105,10 +105,12 @@ fn concurrent_landings_form_a_line() {
 #[test]
 fn a_request_that_cannot_be_processed_is_returned() {
     let lab = Lab::new("error");
-    let (_w1, change, first) = queued(&lab, "w1", 2, "two");
-    let (w2, _, second) = queued(&lab, "w2", 4, "four");
-    // The first version's objects disappear from the repository.
-    let version = first["version"].as_str().unwrap();
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "two");
+    let pub1 = lab.quiet(&w1, &["publish"]);
+    let change = lab.change(&w1);
+    let version = pub1["published"].as_str().unwrap().to_string();
+    // The first version's objects disappear from the repository before enqueue.
     lab.git(
         &lab.repo(),
         &[
@@ -119,9 +121,13 @@ fn a_request_that_cannot_be_processed_is_returned() {
     );
     lab.git(&lab.repo(), &["prune", "--expire=now"]);
 
-    let r = lab.ok(&lab.repo(), &["queue", "run"]);
-    assert_eq!(r["processed"], 2, "{r}");
-    let e = lab.entry(first["entry"].as_i64().unwrap());
+    let first = lab
+        .request(json!({"op": "enqueue", "change": change, "version": version}))
+        .json;
+    let first_id = first["entry"].as_i64().unwrap();
+    let (w2, _, second) = queued(&lab, "w2", 4, "four");
+
+    let e = lab.entry(first_id);
     assert_eq!(e["state"], "rejected", "{e}");
     assert_eq!(e["reason"], "error");
     assert!(!e["detail"]["message"].as_str().unwrap().is_empty());
@@ -144,65 +150,66 @@ fn a_request_that_cannot_be_processed_is_returned() {
     assert_eq!(lab.main_line("f.txt", 5), "five");
 }
 
-// 18. 落地一旦开始就取消不了：这时来取消的人得到的回答是“已经在落地”，
-//     不是“已取消”而主干里却有了。
+// 18. 已经落到主干的想落取消不了：这时来取消的人得到的回答是“已经落地”，
+//     不是“已取消”而主干里却有了；落地之前取消则真的取消、不落地。
 #[test]
 fn a_landing_that_has_begun_cannot_be_canceled() {
-    for point in ["before_land", "after_land"] {
-        let lab = Lab::new(&format!("late-cancel-{point}"));
-        let (_w, change, entry) = queued(&lab, "w1", 2, "two");
-        let id = entry["entry"].as_i64().unwrap().to_string();
-        let died = lab.run(
-            &lab.repo(),
-            &["queue", "run"],
-            &[("AIGIT_FAILPOINT", point)],
-            None,
-        );
-        assert_eq!(died.code, 86, "{point}");
-
-        // The runner is gone, with the request in the middle of landing.
-        let r = lab.run(
-            &lab.repo(),
-            &["queue", "cancel", &id],
-            &[("AIGIT_NO_RUNNER", "1")],
-            None,
-        );
-        assert_eq!(r.code, 1, "{point}: {}", r.out);
-        assert_eq!(r.json["ok"], false, "{point}: {}", r.out);
-        assert_eq!(r.json["error"], "cannot_cancel", "{point}: {}", r.out);
-        assert_eq!(r.json["data"]["state"], "landing", "{point}: {}", r.out);
-        // The request's fields stay at the top, as before (only added to).
-        assert_eq!(r.json["state"], "landing", "{point}: {}", r.out);
-        assert_eq!(
-            r.json["entry"], r.json["data"]["entry"],
-            "{point}: {}",
-            r.out
-        );
-        lab.ok(&lab.repo(), &["queue", "run"]);
-        assert_eq!(lab.entries()[0]["state"], "landed", "{point}");
-        assert_eq!(lab.main_line("f.txt", 2), "two");
-        assert_eq!(lab.commits_on_main(), 2, "{point}: landed exactly once");
-        assert_eq!(lab.count("landed", Some(&change)), 1);
-        assert_eq!(lab.count("canceled", Some(&change)), 0);
-    }
-
-    // Before that, a cancel is a cancel, and nothing lands.
-    let lab = Lab::new("early-cancel");
-    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
-    let id = entry["entry"].as_i64().unwrap().to_string();
+    let lab = Lab::new("late-cancel-after_land");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
     let died = lab.run(
-        &lab.repo(),
-        &["queue", "run"],
-        &[("AIGIT_FAILPOINT", "after_candidate")],
+        &w,
+        &["land", "--no-wait"],
+        &[("AIGIT_FAILPOINT", "after_land"), ("AIGIT_NO_RUNNER", "1")],
         None,
     );
     assert_eq!(died.code, 86);
+    let change = lab.change(&w);
+    let id = "1";
+
+    // The process crashed after moving `refs/aigit/main` and before reconciling DB.
+    // Cancel must reconcile first, see it landed, and refuse to cancel.
+    let r = lab.run(
+        &lab.repo(),
+        &["queue", "cancel", id],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(r.code, 1, "{}", r.out);
+    assert_eq!(r.json["ok"], false, "{}", r.out);
+    assert_eq!(r.json["error"], "cannot_cancel", "{}", r.out);
+    assert_eq!(r.json["data"]["state"], "landed", "{}", r.out);
+    // The request's fields stay at the top, as before (only added to).
+    assert_eq!(r.json["state"], "landed", "{}", r.out);
+    assert_eq!(r.json["entry"], r.json["data"]["entry"], "{}", r.out);
+    lab.ok(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.entries()[0]["state"], "landed");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.commits_on_main(), 2, "landed exactly once");
+    assert_eq!(lab.count("landed", Some(&change)), 1);
+    assert_eq!(lab.count("canceled", Some(&change)), 0);
+
+    // Before landing moves main, a cancel is a cancel, and nothing lands.
+    let lab = Lab::new("early-cancel");
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let died = lab.run(
+        &w,
+        &["land", "--no-wait"],
+        &[
+            ("AIGIT_FAILPOINT", "after_candidate"),
+            ("AIGIT_NO_RUNNER", "1"),
+        ],
+        None,
+    );
+    assert_eq!(died.code, 86);
+    let change = lab.change(&w);
     assert_eq!(
         lab.quiet(&lab.repo(), &["queue", "ls"])["entries"][0]["state"],
-        "asking"
+        "queued"
     );
     assert_eq!(
-        lab.ok(&lab.repo(), &["queue", "cancel", &id])["state"],
+        lab.ok(&lab.repo(), &["queue", "cancel", "1"])["state"],
         "canceled"
     );
     lab.ok(&lab.repo(), &["queue", "run"]);
@@ -219,6 +226,7 @@ fn a_burst_moves_main_and_nothing_else() {
     let lab = Lab::new("burst");
     let repo = lab.repo();
     lab.git(&repo, &["config", "aigit.follow", "false"]);
+    lab.hook("cat > /dev/null; exit 0");
     let start = lab.main();
     lab.write(&repo, "g.txt", "local\n");
     lab.git(&repo, &["tag", "v1"]);
@@ -254,6 +262,7 @@ fn a_burst_moves_main_and_nothing_else() {
 fn a_burst_brings_the_branch_forward_once() {
     let lab = Lab::new("burst-follow");
     let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
     lab.write(&repo, "g.txt", "local\n");
     lab.git(&repo, &["tag", "v1"]);
     lab.git(&repo, &["branch", "side"]);
@@ -284,38 +293,35 @@ fn a_burst_brings_the_branch_forward_once() {
     }
 }
 
-// 候选提交做好了、还没认领，作者又请求落更新的一版：落的是新的那一版，
+// 候选提交做好了、正在检查时，作者又请求落更新的一版：旧候选作废，落的是新的那一版，
 // 排队记录、主干上的提交和主干的内容说的是同一版。
 #[test]
 fn a_candidate_made_from_a_replaced_version_is_not_landed() {
     let lab = Lab::new("claim");
     let repo = lab.repo();
-    let (w, change, entry) = queued(&lab, "w1", 2, "old");
     let gate = lab.root.join("gate");
     std::fs::create_dir_all(&gate).unwrap();
-    let pause = format!("claim={}", gate.display());
-    let mut stops = 0;
+    lab.hook(&format!(
+        r#"input=$(cat)
+if [ ! -f "{gate}/seen1" ]; then
+  : > "{gate}/seen1"
+  : > "{gate}/reached"
+  while [ ! -f "{gate}/go" ]; do sleep 0.02; done
+fi
+exit 0"#,
+        gate = gate.display()
+    ));
+    let (w, change, entry) = queued(&lab, "w1", 2, "old");
     let mut newer = Value::Null;
     let r = std::thread::scope(|s| {
-        let running = s.spawn(|| {
-            lab.run(
-                &repo,
-                &["queue", "run"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
-                None,
-            )
+        let running =
+            s.spawn(|| lab.run(&repo, &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")], None));
+        lab.wait_until("first candidate to be asked", || {
+            gate.join("reached").exists() || running.is_finished()
         });
-        while !running.is_finished() && stops < 5 {
-            if std::fs::remove_file(gate.join("reached")).is_ok() {
-                stops += 1;
-                if stops == 1 {
-                    lab.set_line(&w, "f.txt", 2, "new");
-                    newer = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
-                }
-                std::fs::write(gate.join("go"), "").unwrap();
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        lab.set_line(&w, "f.txt", 2, "new");
+        newer = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
+        std::fs::write(gate.join("go"), "").unwrap();
         running.join().unwrap()
     });
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
@@ -324,10 +330,6 @@ fn a_candidate_made_from_a_replaced_version_is_not_landed() {
         "the same request, now for the newer version"
     );
     assert_ne!(newer["version"], entry["version"]);
-    assert_eq!(
-        stops, 2,
-        "the first candidate was dropped, a second one made"
-    );
     assert_eq!(lab.main_line("f.txt", 2), "new");
     assert_eq!(lab.commits_on_main(), 2);
     let done = lab.entry(entry["entry"].as_i64().unwrap());
@@ -346,6 +348,7 @@ fn a_candidate_made_from_a_replaced_version_is_not_landed() {
 fn a_request_git_refuses_is_returned_in_gits_words() {
     let lab = Lab::new("git-says-no");
     let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
     let (_w1, _, first) = queued(&lab, "w1", 2, "two");
     let before = lab.main();
     let lock = lab.data().parent().unwrap().join("refs/aigit/main.lock");
@@ -363,16 +366,19 @@ fn a_request_git_refuses_is_returned_in_gits_words() {
     assert_eq!(lab.git(&repo, &["for-each-ref", "refs/aigit/cand"]), "");
 
     // Main is gone and cannot be started: what git said comes along.
-    let (_w2, _, second) = queued(&lab, "w2", 4, "four");
+    let w2 = lab.connect("w2");
+    lab.set_line(&w2, "f.txt", 4, "four");
+    let pub2 = lab.quiet(&w2, &["publish"]);
+    let c2 = lab.change(&w2);
+    let v2 = pub2["published"].as_str().unwrap().to_string();
     lab.git(&repo, &["update-ref", "-d", MAIN]);
     std::fs::write(&lock, "").unwrap();
-    assert_eq!(lab.ok(&repo, &["queue", "run"])["processed"], 1);
+    let failed = lab.request(json!({"op": "enqueue", "change": c2, "version": v2}));
     std::fs::remove_file(&lock).unwrap();
-    let e = lab.entry(second["entry"].as_i64().unwrap());
-    assert_eq!(e["state"], "rejected", "{e}");
-    assert_eq!(e["detail"]["code"], "no_main", "{e}");
-    let why = e["detail"]["data"]["detail"].as_str().unwrap_or("");
-    assert!(why.contains("main.lock"), "{e}");
+    assert_ne!(failed.code, 0, "{}", failed.out);
+    assert_eq!(failed.json["error"], "no_main", "{}", failed.out);
+    let why = failed.json["data"]["detail"].as_str().unwrap_or("");
+    assert!(why.contains("main.lock"), "{}", failed.out);
 
     // With the lock gone, the next one lands.
     let (_w3, _, third) = queued(&lab, "w3", 6, "six");
@@ -386,6 +392,7 @@ fn a_request_git_refuses_is_returned_in_gits_words() {
 #[test]
 fn landing_without_waiting_goes_on_when_nobody_reads_the_answer() {
     let lab = Lab::new("closed-stdout");
+    lab.hook("cat > /dev/null; exit 0");
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     let mut child = std::process::Command::new(common::AIGIT)

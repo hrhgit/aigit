@@ -9,7 +9,7 @@ use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::message::trailers;
 use crate::queue;
-use crate::store::{Store, column, event, failpoint, mark_stale, now, one, row, rows};
+use crate::store::{Store, event, failpoint, mark_stale, now, one, row, rows};
 use rusqlite::{Connection, Row, params};
 use serde_json::{Map, Value, json};
 
@@ -317,19 +317,75 @@ fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()>
     Ok(())
 }
 
-/// Pure-SQLite close transaction; returns ids of canceled queue entries whose
-/// candidate refs may need cleanup after commit.
+/// Close `change` under `queue.lock` so canceling its active `land` entry is
+/// mutually exclusive with `queue::pass`.
+pub(crate) fn close_change(
+    store: &Store,
+    change_prefix: &str,
+    reason: &str,
+    expect_not_queued: bool,
+) -> Result<Value> {
+    let rules_changed = store.sync_merge_rules()?;
+    let lock = crate::locks::LockGuard::take(&store.dir.join("queue.lock"))?;
+    let (mut cur_main, mut main_moved) = store.record_main()?;
+    if main_moved && queue::has_active(&store.db)? {
+        let (fm, p_moved) = queue::pass_locked(store, &cur_main, queue::PassPhase::After)?;
+        cur_main = fm;
+        main_moved |= p_moved;
+    }
+    let required = queue::required_checks(store)?;
+    let res: Result<(Value, Vec<i64>)> = (|| {
+        let change = resolve(&store.db, change_prefix)?;
+        store.write(|db| {
+            let (closed, canceled) =
+                commit_close(db, &change, reason, expect_not_queued, &cur_main)?;
+            let out = one_change_in(db, &change, &With::status_like(), &required)?;
+            if closed || !canceled.is_empty() {
+                store.hand_out(db)?;
+            }
+            Ok((out, canceled))
+        })
+    })();
+    let (out, canceled) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            drop(lock);
+            if main_moved {
+                store.recorded(cur_main)?;
+            } else if rules_changed {
+                conflict::catch_up(store);
+            }
+            return Err(e);
+        }
+    };
+    for id in canceled {
+        queue::delete_cand_ref(store, id);
+    }
+    drop(lock);
+    if main_moved {
+        store.recorded(cur_main)?;
+    } else if rules_changed {
+        conflict::catch_up(store);
+    }
+    Ok(out)
+}
+
+/// Pure-SQLite close transaction; returns `(changed_state, canceled_ids)`.
 pub(crate) fn commit_close(
     db: &Connection,
     change: &str,
     reason: &str,
     expect_not_queued: bool,
-) -> Result<Vec<i64>> {
-    let asked = format!(
-        "SELECT 1 FROM queue WHERE change_id=?1 AND state IN {} AND kind='land'",
-        queue::listed(queue::IN_LINE)
-    );
-    if expect_not_queued && one::<i64>(db, &asked, [change])?.is_some() {
+    cur_main: &str,
+) -> Result<(bool, Vec<i64>)> {
+    if expect_not_queued
+        && one::<i64>(
+            db,
+            "SELECT 1 FROM queue WHERE change_id=?1 AND outcome IS NULL AND kind='land' LIMIT 1",
+            [change],
+        )?
+        .is_some()
+    {
         return Err(crate::request::expect::changed(
             "queued",
             json!(true),
@@ -347,22 +403,34 @@ pub(crate) fn commit_close(
              WHERE change_id=?1 AND EXISTS(SELECT 1 FROM changes WHERE id=?1 AND state<>'open')",
             [change],
         )?;
-        return Ok(vec![]);
+        return Ok((false, vec![]));
     }
     // Nobody is at work on it any more, wherever it was published from.
     db.execute("UPDATE origins SET attached=0 WHERE change_id=?1", [change])?;
-    let asked = column::<i64>(
+    let active: Vec<(i64, Option<String>)> = rows(
         db,
-        "SELECT id FROM queue WHERE change_id=?1 AND kind='land'",
+        "SELECT id, candidate FROM queue
+         WHERE change_id=?1 AND outcome IS NULL AND kind='land'
+         ORDER BY id",
         [change],
     )?;
-    let to = queue::To::Ended {
-        state: "canceled",
-        reason: "closed",
-        detail: &Value::Null,
-    };
-    let canceled = queue::shift_all(db, &asked, queue::UNSTARTED, to)?;
+    let mut canceled = Vec::new();
+    for (id, cand) in active {
+        if let Some(c) = cand.as_deref() {
+            queue::verdicts::delete_for_commit(db, c)?;
+        }
+        let end = queue::End {
+            outcome: "canceled",
+            reason: "closed",
+            detail: &Value::Null,
+            main_at: Some(cur_main),
+            clear_candidate: false,
+        };
+        if queue::end_entry_in(db, id, end)? {
+            canceled.push(id);
+        }
+    }
     event(db, "closed", Some(change), json!({"reason": reason}))?;
     conflict::purge(db)?;
-    Ok(canceled)
+    Ok((true, canceled))
 }

@@ -29,10 +29,6 @@ CREATE TABLE IF NOT EXISTS landings(
 CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
 CREATE TABLE IF NOT EXISTS reverted(
   landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS reverts(entry INTEGER PRIMARY KEY, landing TEXT NOT NULL, who TEXT);
-CREATE INDEX IF NOT EXISTS reverts_landing ON reverts(landing);
-CREATE TABLE IF NOT EXISTS rollbacks(entry INTEGER PRIMARY KEY, target TEXT NOT NULL, upto TEXT NOT NULL, who TEXT);
-CREATE INDEX IF NOT EXISTS rollbacks_target_upto ON rollbacks(target, upto);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
@@ -44,22 +40,40 @@ CREATE TABLE IF NOT EXISTS conflicts(
   paths TEXT NOT NULL, since INTEGER NOT NULL, PRIMARY KEY(a, b));
 CREATE INDEX IF NOT EXISTS conflicts_b ON conflicts(b);
 CREATE TABLE IF NOT EXISTS queue(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL, version TEXT NOT NULL,
-  message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
-  detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
-  attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
-  files INTEGER, alarmed INTEGER,
-  kind TEXT NOT NULL DEFAULT 'land');
-CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL DEFAULT 'land',
+  change_id TEXT NOT NULL,
+  version TEXT NOT NULL,
+  reverts TEXT,
+  target TEXT,
+  upto TEXT,
+  who TEXT,
+  message TEXT NOT NULL DEFAULT '',
+  files INTEGER NOT NULL DEFAULT 0,
+  enqueued INTEGER NOT NULL,
+  candidate TEXT,
+  main_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  outcome TEXT,
+  reason TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT 'null',
+  ended INTEGER);
+CREATE INDEX IF NOT EXISTS queue_active ON queue(id) WHERE outcome IS NULL;
 CREATE INDEX IF NOT EXISTS queue_change ON queue(change_id, id);
 CREATE INDEX IF NOT EXISTS queue_candidate ON queue(candidate) WHERE candidate IS NOT NULL;
-CREATE TABLE IF NOT EXISTS queue_holders(
-  entry INTEGER NOT NULL, by TEXT NOT NULL, since INTEGER NOT NULL,
-  PRIMARY KEY(entry, by));
-CREATE TABLE IF NOT EXISTS queue_hook_answers(
-  id INTEGER PRIMARY KEY AUTOINCREMENT, entry INTEGER NOT NULL, by TEXT NOT NULL,
-  infra_kind TEXT, message TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL);
-CREATE INDEX IF NOT EXISTS queue_hook_answers_by_id ON queue_hook_answers(by, id);
+CREATE INDEX IF NOT EXISTS queue_reverts ON queue(reverts) WHERE reverts IS NOT NULL;
+CREATE INDEX IF NOT EXISTS queue_rollback ON queue(target, upto) WHERE target IS NOT NULL;
+CREATE TABLE IF NOT EXISTS verdicts(
+  by TEXT NOT NULL,
+  commit_sha TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  message TEXT NOT NULL DEFAULT '',
+  paths TEXT,
+  auto INTEGER NOT NULL DEFAULT 0,
+  infra TEXT,
+  time INTEGER NOT NULL,
+  PRIMARY KEY(by, commit_sha));
+CREATE INDEX IF NOT EXISTS verdicts_commit ON verdicts(commit_sha);
 CREATE TABLE IF NOT EXISTS merges(
   rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,

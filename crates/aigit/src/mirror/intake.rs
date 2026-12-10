@@ -128,7 +128,7 @@ fn run_core_advance(store: &Store, main: &str, branch: &str, seen: Option<&str>)
     let msg = format!("aigit: 并入分支 {} 上的提交", store.main_branch);
     let ask = core_advance::Ask {
         commit: branch,
-        base: None,
+        expect_main: None,
         merge: true,
         message: Some(&msg),
         who: None,

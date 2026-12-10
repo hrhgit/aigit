@@ -235,6 +235,9 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
             .unwrap()
             .unwrap_or(i64::MAX)
     };
+    // With a pre-land check, the first enqueue stays queued so we can test both
+    // initial durability, in-place replacement durability, and revert durability.
+    lab.hook("cat > /dev/null; exit 0");
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     let r = lab.quiet(&w, &["land", "--no-wait"]);
@@ -245,12 +248,11 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
     let r = lab.quiet(&w, &["land", "--no-wait"]);
     assert_eq!(r["entry"]["entry"], first, "{r}");
     assert!(durable(&lab) >= said(&lab, first), "{r}");
-    // Read from the answer: asking `status` would start a runner, and the
-    // run below could find it at work and return before the landing.
-    let c = r["entry"]["change"].as_str().unwrap().to_string();
     lab.quiet(&lab.repo(), &["queue", "run"]);
-    // The same for a revert request.
-    let r = lab.request(json!({"op": "revert", "change": c}));
+    // Also check immediate-landing durability (without hooks) and revert durability.
+    std::fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();
+    let landing = lab.main();
+    let r = lab.request(json!({"op": "enqueue", "revert": landing}));
     let second = r.json["entry"].as_i64().unwrap();
     assert!(second > first, "{}", r.out);
     assert!(durable(&lab) >= said(&lab, second), "{}", r.out);

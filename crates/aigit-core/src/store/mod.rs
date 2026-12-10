@@ -283,9 +283,24 @@ impl Store {
         self.write(|db| event(db, "dir_connected", None, data))
     }
 
-    /// Whether the queue has work (`WORKED_ON` or a `waiting` entry due for re-ask).
-    pub fn has_queue_work(&self) -> Result<bool> {
-        crate::overdue::has_work_now(self)
+    /// Single-query summary for `op: "main"`: `(last_event, wanted, events_durable, machine_id)`.
+    pub(crate) fn main_summary(&self) -> Result<(i64, i64, i64, String)> {
+        let sql = "SELECT COALESCE((SELECT MAX(seq) FROM events), 0),
+                          (SELECT COUNT(*) FROM queue WHERE outcome IS NULL),
+                          COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0),
+                          (SELECT value FROM meta WHERE key='machine')";
+        let (last_event, wanted, durable, machine): (i64, i64, i64, Option<String>) = self
+            .db
+            .prepare_cached(sql)?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let machine = match machine {
+            Some(id) => {
+                let _ = self.machine_id.set(id.clone());
+                id
+            }
+            None => self.machine_id()?,
+        };
+        Ok((last_event, wanted, durable, machine))
     }
 
     /// Whether `commit` is recorded as a landing on main (live or already reverted).
@@ -388,6 +403,16 @@ impl Store {
         self.hand_out_pending
             .set(self.hand_out_pending.get().max(newest));
         self.hand_out_flush.set(true);
+        Ok(())
+    }
+
+    /// Ensure every event written so far is durable on disk; no-op when
+    /// `events_durable` already covers `MAX(seq)`.
+    pub(crate) fn ensure_events_durable(&self) -> Result<()> {
+        let newest = max_event_seq(&self.db)?;
+        if newest > 0 && self.durable_events()? < newest {
+            self.durable_to(newest)?;
+        }
         Ok(())
     }
 

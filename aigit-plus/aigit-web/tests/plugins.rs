@@ -7,17 +7,16 @@ use serde_json::{Value, json};
 
 fn wait_landed(lab: &Lab, entry_id: i64) -> Value {
     let repo = lab.repo();
-    let entry_req = json!({"protocol": 2, "op": "entry", "entry": entry_id}).to_string();
+    let entry_req = json!({"protocol": 2, "op": "queue", "entry": entry_id}).to_string();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
-        let (_, entry) = lab.try_aigit(&repo, &["request"], Some(&entry_req));
+        let (_, resp) = lab.try_aigit(&repo, &["request"], Some(&entry_req));
+        let entry = resp["entries"][0].clone();
         let st = entry["state"].as_str().unwrap_or("");
-        if !matches!(st, "queued" | "asking" | "landing") || std::time::Instant::now() >= deadline {
+        if st != "queued" || std::time::Instant::now() >= deadline {
             return entry;
         }
-        if st == "queued" {
-            let _ = lab.aigit(&repo, &["queue", "run"]);
-        }
+        let _ = lab.aigit(&repo, &["queue", "run"]);
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
@@ -264,7 +263,7 @@ fn watch_events_kick_queue_run_uses_plugin_path() {
         .as_i64()
         .unwrap_or_else(|| panic!("缺 entry id：{}", enq.out));
 
-    let ask = json!({"protocol": 2, "op": "entry", "entry": entry_id}).to_string();
+    let ask = json!({"protocol": 2, "op": "queue", "entry": entry_id}).to_string();
     let final_entry = aigit_plugin_kit::testing::wait_for_ok(
         "watch 醒来踢起的 queue run 经 aigit.pluginPath 完成落地",
         || {
@@ -275,11 +274,12 @@ fn watch_events_kick_queue_run_uses_plugin_path() {
                 &no_runner,
                 Some(ask.as_bytes()),
             );
-            let st = res.json["state"].as_str().unwrap_or("");
-            if matches!(st, "queued" | "asking" | "landing") {
+            let entry = res.json["entries"][0].clone();
+            let st = entry["state"].as_str().unwrap_or("");
+            if st == "queued" {
                 Err(format!("state={st} {}", res.json))
             } else {
-                Ok(res.json)
+                Ok(entry)
             }
         },
     );

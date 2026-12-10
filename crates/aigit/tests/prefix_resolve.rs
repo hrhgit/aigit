@@ -88,7 +88,6 @@ fn change_ops_for(id: &str, v2: &str, v2_tree: &str, main: &str) -> Vec<(&'stati
             "enqueue",
             json!({"op": "enqueue", "change": id, "version": v2}),
         ),
-        ("revert", json!({"op": "revert", "change": id})),
     ]
 }
 
@@ -142,9 +141,8 @@ fn all_change_ops_resolve_unique_prefix_report_not_found_and_usage_with_candidat
         "op": "merge", "change": &c2[..6], "tree": v2_tree, "base": main,
     }));
     assert_eq!(merged.code, 0, "merge: {}", merged.out);
-    let rev = lab.request(json!({"op": "revert", "change": &c1[..6]}));
-    assert_eq!(rev.code, 0, "revert by prefix: {}", rev.out);
-    assert_eq!(rev.json["change"], c1, "{}", rev.out);
+    let rev = lab.quiet(&lab.repo(), &["revert", "--no-wait", &c1[..6]]);
+    assert_eq!(rev["entry"]["change"], c1, "{rev}");
 
     // 2. Nonexistent hex prefix returns `not_found` across all change-taking ops.
     for (name, req) in change_ops_for("deadbeef", &v2, &v2_tree, &main) {

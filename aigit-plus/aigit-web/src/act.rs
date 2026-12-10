@@ -309,13 +309,10 @@ fn entry_of(answer: &Value) -> Value {
 }
 
 fn unsettled(entry: &Value) -> bool {
-    matches!(
-        entry["state"].as_str(),
-        Some("queued" | "asking" | "landing")
-    )
+    entry["state"].as_str() == Some("queued")
 }
 
-/// 等排进队的请求出结果，像 `aigit land` 那样：隔一会儿问一次 `entry`，久了没动就拉一个处理
+/// 等排进队的请求出结果，像 `aigit land` 那样：隔一会儿问一次 `queue`，久了没动就拉一个处理
 /// 队列的程序。最多等 `WAIT`，到时候给出那时的样子。
 fn wait(source: &Source, mut entry: Value) -> Value {
     let Some(id) = entry["entry"].as_i64() else {
@@ -323,7 +320,7 @@ fn wait(source: &Source, mut entry: Value) -> Value {
     };
     let start = Instant::now();
     let mut kicked = Instant::now();
-    let ask = json!({"protocol": 2, "op": "entry", "entry": id}).to_string();
+    let ask = json!({"protocol": 2, "op": "queue", "entry": id}).to_string();
     while unsettled(&entry) && start.elapsed() < WAIT {
         if kicked.elapsed() > KICK_AFTER {
             kick(&source.cwd);
@@ -341,8 +338,9 @@ fn wait(source: &Source, mut entry: Value) -> Value {
             Some(ask.as_bytes()),
             source.timeout,
         ) && succeeded(&ran)
+            && let Some(item) = ran.value["entries"].as_array().and_then(|a| a.first())
         {
-            entry = ran.value;
+            entry = item.clone();
         }
     }
     entry
@@ -377,11 +375,25 @@ fn settle(mut out: Value, entry: Value) -> (u16, Value) {
     let state = entry["state"].as_str().unwrap_or("").to_string();
     out["entry"] = entry.clone();
     let detail = |key: &str| entry["detail"][key].as_str().unwrap_or("").to_string();
+    let waiting_msg = || {
+        let direct = detail("message");
+        if !direct.is_empty() {
+            return direct;
+        }
+        entry["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["decision"] == "pending")
+            .and_then(|c| c["message"].as_str())
+            .unwrap_or("")
+            .to_string()
+    };
     let message = match state.as_str() {
         "landed" => "落地了".to_string(),
         "noop" => "主干上已经是这个内容，不用再落".to_string(),
-        "waiting" => format!("hook 说还要等：{}", detail("message")),
-        "queued" | "asking" | "landing" => {
+        "waiting" => format!("hook 说还要等：{}", waiting_msg()),
+        "queued" => {
             out["pending"] = json!(true);
             format!(
                 "等了 {} 秒还在队里（{state}），结果会随事件推到页面",
