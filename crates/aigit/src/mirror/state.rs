@@ -63,6 +63,20 @@ pub(crate) fn note_for(center: &Center, main: &str, branch: &str) -> Option<Valu
     note_for_branch(center, branch).filter(|n| n["main"] == main)
 }
 
+/// Whether raw `branch_note` JSON text matches `(center.main_branch, main, branch)`.
+pub(super) fn raw_note_for(
+    center: &Center,
+    raw_note: Option<&str>,
+    main: &str,
+    branch: &str,
+) -> bool {
+    raw_note
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .is_some_and(|n| {
+            n["name"] == center.main_branch.as_str() && n["branch"] == branch && n["main"] == main
+        })
+}
+
 /// Whether `branch_note` already records the current `main_branch` at `branch`
 /// (used to avoid repeating the one-shot rewrite stderr notice across main moves).
 pub(crate) fn note_matches_branch(center: &Center, branch: &str) -> bool {

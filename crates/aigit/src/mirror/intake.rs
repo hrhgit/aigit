@@ -10,15 +10,15 @@
 //! suppressing it forever ("再也不说").
 use super::branch::branch_lock;
 use super::state::{
-    NOTE, Note, branch_at, forget_note, note_matches_branch, remember, seen_and_note, seen_key,
-    set_note,
+    NOTE, Note, branch_at, forget_note, note_matches_branch, raw_note_for, remember, seen_and_note,
+    seen_key, set_note,
 };
 use crate::center::Center;
 use crate::mainhook::journal;
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
 use aigit_core::platform::{failpoint, test_pause};
-use serde_json::{Value, json};
+use serde_json::json;
 
 /// Outcome of intake: `Some((main, branch))` when `aigit.main` is behind `refs/aigit/main`.
 pub(super) struct Looked {
@@ -40,7 +40,7 @@ enum IntakeStep {
 
 /// Returns `Some(old)` when `seen` exists and `branch` is no longer a descendant
 /// of `old` (the branch was reset or rewritten since last alignment).
-fn moved_back(center: &Center, seen: Option<&str>, branch: &str) -> Option<String> {
+pub(super) fn moved_back(center: &Center, seen: Option<&str>, branch: &str) -> Option<String> {
     let old = seen?;
     if old == branch {
         return None;
@@ -108,13 +108,7 @@ fn inspect_intake_locked(
             behind: Some((main, branch)),
         }));
     }
-    let matches_note = raw_note
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<Value>(s).ok())
-        .is_some_and(|n| {
-            n["name"] == center.main_branch.as_str() && n["branch"] == branch && n["main"] == main
-        });
-    if matches_note {
+    if raw_note_for(center, raw_note.as_deref(), &main, &branch) {
         return Ok(IntakeStep::Done(Looked { behind: None }));
     }
     Ok(IntakeStep::Advance { main, branch, seen })

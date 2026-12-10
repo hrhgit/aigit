@@ -5,8 +5,10 @@
 //! Global lock order across the whole CLI is strictly:
 //! `aigit-work.lock -> branch.lock -> SQLite write`.
 use super::branch::{Advance, AdvanceOutcome, Checkout, Who, advance, branch_lock};
-use super::intake::take_in;
-use super::state::{Note, branch_at, branch_ref, follows, note_for, set_note};
+use super::intake::{moved_back, take_in};
+use super::state::{
+    Note, branch_at, branch_ref, follows, note_for, raw_note_for, seen_and_note, set_note,
+};
 use crate::center::Center;
 use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome, change_worked_on};
 use crate::workdir::spread::BusyLock;
@@ -62,7 +64,11 @@ pub fn needs_align(center: &Center, known_main: Option<&str>) -> Result<bool> {
     if branch == main {
         return Ok(false);
     }
-    if note_for(center, &main, &branch).is_some() || !center.git.is_ancestor(&branch, &main)? {
+    let (seen, raw_note) = seen_and_note(center)?;
+    if raw_note_for(center, raw_note.as_deref(), &main, &branch)
+        || moved_back(center, seen.as_deref(), &branch).is_some()
+        || !center.git.is_ancestor(&branch, &main)?
+    {
         return Ok(false);
     }
     match worktree::checked_out(center, &branch_ref(center))? {

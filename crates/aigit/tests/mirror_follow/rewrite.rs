@@ -219,7 +219,11 @@ fn run_paused_runner_with_rewrite(
     });
     let landed_main = lab.main();
     assert_ne!(landed_main, c1, "landing must still advance main");
-    // Startup align of `queue run` and `plugin run` must also defer the rewrite.
+    // Startup align of `queue run` and `plugin run` must also defer the rewrite,
+    // and neither `plugin run` nor `request` may kick a background `queue run`
+    // for a deferred reset (`needs_align` must respect `moved_back`).
+    let queue_log = repo.join(".git/aigit/queue.log");
+    let _ = fs::remove_file(&queue_log);
     for args in [&["queue", "run"][..], &["plugin", "run"][..]] {
         let bg = lab.run(&repo, args, &[], None);
         assert_eq!(bg.code, 0, "{} {}", bg.out, bg.err);
@@ -229,6 +233,17 @@ fn run_paused_runner_with_rewrite(
             bg.err
         );
     }
+    let req = lab.run(
+        &repo,
+        &["request"],
+        &[],
+        Some("{\"protocol\":2,\"op\":\"main\"}\n"),
+    );
+    assert_eq!(req.code, 0, "{} {}", req.out, req.err);
+    assert!(
+        !queue_log.exists(),
+        "deferred rewrite must not kick a background queue run (queue.log appeared)"
+    );
     (lab, c1, landed_main, rewritten)
 }
 
