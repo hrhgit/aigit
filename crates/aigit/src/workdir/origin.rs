@@ -83,19 +83,19 @@ pub(super) fn open_for_dir_fresh(center: &Center, dir_id: &str) -> Result<(Strin
 }
 
 /// Whether the work directory a change was published from (`dir` of `show`) is
-/// gone, using `worktree::locate_gitdir`. `None`: another machine, no `git_dir`,
-/// or `Location::Unreachable` (cannot determine whether gone).
+/// gone, using `worktree::locate_gitdir`. `None`: another machine or no `git_dir`.
+/// `Location::Unreachable` maps to `Some(false)` (matches `worktree_locate.rs`
+/// and `docs/core/commands.md` JSON contract: `null` is reserved for other machines).
 fn origin_gone(center: &Center, dir: &Value) -> Option<bool> {
     let ours = center.machine_id().ok()?;
     if dir["machine"].as_str() != Some(ours.as_str()) {
         return None;
     }
     let git_dir = dir["git_dir"].as_str()?;
-    match super::worktree::locate_gitdir(center, git_dir, dir["id"].as_str()) {
-        super::worktree::Location::Live { .. } => Some(false),
-        super::worktree::Location::Gone => Some(true),
-        super::worktree::Location::Unreachable { .. } => None,
-    }
+    Some(matches!(
+        super::worktree::locate_gitdir(center, git_dir, dir["id"].as_str()),
+        super::worktree::Location::Gone
+    ))
 }
 
 /// `show`/`latest`'s answer, enriched with whether the directory of the change
