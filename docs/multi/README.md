@@ -99,7 +99,7 @@
 做到哪（2026-12-10）：第一批派出三件，互不相干。
 
 - 第 0 步的模型：`formal/AigitFormal/Multi/`。
-- 第 1 步里不靠内核新接口的部分（第一轮已做）：同步程序的骨架、和远端来往的那一层（`remote.rs`，含故障注入）、现状单（含 `kept`、单调 `seq` 与已注销单子）、在做的版本互相看见（推、收、基线没到等待、对面关了、`closed_here`）、主干“远端空/本机在前就推”、上手与管理命令（`install`/`uninstall`/`run [--once]`/`status [--json]`/`forget`）、事件拉起与闲时退出。代码在 `aigit-pro/aigit-multi/`。主干的“本机落后”和“分叉”（合入、抢输自动撤回）、认别的机器的落地、`--service`、`also`、`wait` 还没做，等内核新接口与后续轮次。
+- 第 1 步里不靠内核新接口的部分（第一轮骨架 + 第二轮结构理顺已做）：同步程序、单点远端层（`remote.rs`，固定 `LC_ALL=C`、四类错误分类与故障注入）、唯一归属规则（只看 `dir.machine`）、现状单（`changes` + 每轮主干现算的 `landed`、`max(now, prev+1)` 单调 `seq` 与已注销单子）、三步推送（先加、再带条件换单、最后删）、对端现状单 `seen` 校验后收下与每日/`forget` 孤儿清扫、输入指纹空转与精简 8 字段 `state.json`、`daemon.lock`/`round.lock` 两把锁与常驻退避/配置容错/日志截断、五步 `install` 与 `uninstall`/`run [--once]`/`status`/`forget`。代码在 `aigit-pro/aigit-multi/`。主干的“本机落后”和“分叉”（合入、抢输自动撤回）、认别的机器的落地、`--service`、`also`、`wait` 还没做，等内核新接口与后续轮次。
 - 第 0 步的“落地以后被撤回”：单机上实测过了，结果在 `revert-findings.md`。内容不丢，但 agent 不知道、重新打开的改动没人管。改法写在 `../plan-revert.md`，还没做。
 
 内核那三样还没动：等模型证完就做（“要负责人定的”第 3 条）。
