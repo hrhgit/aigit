@@ -48,6 +48,41 @@ cd formal && ./check.sh
 
 前提（也写在 `Model.lean` 开头）：时间只在有命令结束时往前走，有活的时候总有命令在结束（命令结束时报警、到期的拉起处理程序；处理程序每处理一个请求之前看一次到期的重问和报警，一批处理完还有到期的就接着做），模型的一步是一格时间、有一条命令结束；有活的时候总有处理程序在跑（有命令结束时拉起它，或者它还活着）；问一次算一步（处理程序死在“正在落地”时，下一个先核对主干，这一问照样结束），所以主干最终读得出来：读不出时有请求正在落地，处理程序就停下不动，这期间队列不走；换版本不会无限次打断处理程序认领候选（上一段）；取消目标请求本来就是离开队列，不用证。
 
+## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `docs/plan-queue.md` 与 `docs/plan-interface.md`）
+
+照 2026-12-09 定下的新排队做法建模（内核换实现前的参考模型与对照轨迹）：
+
+- `Types.lean`、`Model.lean`：主干拆成引用（`refChain`）和库记录（`dbChain`），建出“引用动了、库还没记就死机”的窗口；队列（`wanted`）按排上先后存三种想落（`land`/`revert`/`rollback`），各带编号、排上时刻和候选（候选提交 + 做它时的主干）；结论表（`verdicts`）按（检查名，提交）记 `pass`/`fail`/`pending`，后写盖先写；要的检查（`required`）是配置，可随时改；结束的想落记入 `outcomes`，主干上的落地与撤回记入 `landings`/`reverted`。合并是确定的纯函数 `MergeFn`（返回 `ok`/`conflict`/`noop`，不同（主干，想落）产不同候选、父提交是给定主干）。对手每步任选 `enqueue`、`cancel`、`cancelChange`（关改动）、`verdict`、`advance`、`setChecks`、`reconcile`，或在引用已动、库未记的节点死机（`CrashPoint`）；会引出落地的写后紧跟确定函数 `pass`（核对 1–4 步，落一条立即回到队首重扫直到不动）。没有时钟（重问和报警在内核外面）。
+- `Invariants.lean`、`Inv*.lean`、`Mono.lean`、`Recorded.lean`：状态不变式 `Inv`（`reachable_inv`）、主干/结局/落地单调性（`Steps_mono`）和已落候选补记不变式（`reachable_dbCandsRecorded`）。
+- `Safety.lean`：
+  - `live_version_unique`、`version_lands_at_most_once_without_revert`：同一版本不会同时有两条未撤回落地（未撤回时最多落一次）。
+  - `ref_cand_recorded_after_reconcile`、`recorded_stays_recorded`：引用指向过的候选，死机后经一次 `reconcile` 即补记进库且不再丢失。
+  - `passScan_landing_sound`：落地那一刻，每个要的检查都对候选或版本说了 `pass`、无人说 `fail`，候选父提交即当前主干。
+  - `unrelated_verdicts_irrelevant`、`verdict_unrelated_no_landing`：改与某条候选和版本无关的结论不改变该条去留，也不会在静止队列上引发落地。
+  - `outcome_unique`、`outcome_immutable`、`canceled_never_lands`：每条想落至多一个结局且永不改变；已取消的想落之后永不落地。
+- `Idem.lean`、`IdemVerdict.lean`、`IdemDirty.lean`、`IdemEnqueue.lean`：`cancel_idemp`、`cancelChange_idemp`、`verdict_idemp`、`verdict_crash_retry`、`advance_idemp`、`advance_crash_retry`、`enqueue_idemp`、`enqueue_crash_retry`，合为总定理 `step_idemp`（同一写连做两遍状态不变）和 `stepCrash_retry`（死机后重做同一写与未死机完全一致）。
+- `Live.lean`：`pass_lands_ready_version`（版本级结论全放行且总能并上时，即使前面有别的条目先落，下一次 `pass` 也必落该条）、`pass_lands_ready_cand`、`pass_lands_ready_fresh`、`verdict_cand_completes_and_lands`（静止队列上收齐候选结论即落）。
+- `Counter.lean`：`candidate_verdict_starves`（只对候选说话且主干持续外面前进时，对任意 `n` 轮都落不了）、`version_verdict_lands_after_advance`（同场景改对版本说放行，下一遍即落）、`behind_lands_first`（排在后面的 `#2` 先收齐结论时先于 `#1` 落地）。
+- `Trace.lean`、`GoldenJson.lean`、`Golden.lean`、`queue-v3-golden.jsonl`：给模型带上观测记录并证明每一步就是模型的一步（`stepL_model`、`stepL_step`、`runL_reachable`），生成 28 条轨迹（16 条定向覆盖全部规则与死机恢复 + 12 条固定种子随机，共 252 步），由 `check.sh` 核对。
+
+`queue-v3-golden.jsonl` 每行一条轨迹，顶层字段：`seed`（编号/种子）、`name`（场景名）、`required`（初始 `aigit.preLand` 检查表）、`merge_rules`（覆写默认 `ok` 的合并规则，每项含 `main`/`kind`/种类字段/`outcome`）、`steps`（动作序列）、`obs`（与 `steps` 等长的步后观测）。
+
+- `steps[i]`：按 `docs/plan-interface.md` 请求名编码：`op` 为 `enqueue`（带 `change`+`version`、`revert` 或 `to`+`expect.main`，另带 `at`）、`cancel`（`entry` 与可选 `expect.version`）、`close`（`change`）、`verdict`（`by`/`commit`/`decision`）、`advance`（`ext_id` 与可选 `expect.main`）、`set_checks`（`required`）、`reconcile`；可选 `crash`（`pass_at:<idx>`、`pass_before_at:<idx>`、`advance_ref`）。
+- `obs[i]`：`main`（库主干符号提交）、`ref_main`（引用主干，死机未核对前与 `main` 不同）、`required`（当前配置）、`queue`（按先后排的活跃想落，每项含 `entry`/`kind`/种类字段/`enqueued`/`state`（算出的 `queued` 或 `waiting`）/`candidate`/`main`/`rebuilt`（本步候选是否重做）/`checks`（每项 `by`/`decision`/`about`））、`ended`（已结束想落，含 `state`/`candidate`/`main`/`landed_commit`/`reason`/`detail`）、`landings`（主干落地次序，每项 `commit`/`change`/`version`/`reverted`）、`reverted`（已撤回提交列表）、`step_note`（请求处置记号）、`used`（`verdict` 回答里的 `used`）。
+
+重放时模型与真程序的对应造法：
+
+- 符号提交（`init`、`v:<c>:<v>`、`ext:<id>`、`cand:<id>:...`、`bogus:<n>`）：重放器维护“符号提交 → 真实 git SHA”表；每次发布版本、外部提交或看到新候选时记下映射，后续 `verdict`/`revert`/`rollback`/`expect.main` 按表换成真 SHA，`bogus:*` 用不存在的 40 位 hex 或游离提交。
+- `merge_rules`：每个改动默认改各自独立文件保证 `ok`；`conflict` 规则用改动版本与目标主干（或前序 `ext`）改同一文件同一行造出；`noop` 规则发布与目标主干内容相同的版本（空差异）造出。
+- `set_checks`：重放前改仓库 `git config aigit.preLand`；`at` 仅作排上序号/时间戳对齐。
+- `crash`：用测试开关（如 `AIGIT_TEST_CRASH_AFTER_REF_UPDATE`）在 `update-ref` 移动主干引用之后、提交 SQLite 事务之前中止进程，再由下一步 `reconcile` 或重发同一请求触发核对。
+
+重放时故意不重放的部分及原因：
+
+- 检查程序本身、超时、重问定时器与排队报警：新设计里这些全部移出内核、归命令行与外部程序管，不在内核状态机中，另由集成测试覆盖。
+- `verdict` 的展示字段（`message`/`paths`/`auto`/`infra`）、事件序号与 `request` 之外的 `changes` 视图：不影响内核排队转移，由协议与事件测试单独核对。
+- 非规则触发的 `git reset` 强行改写主干历史（`main_advanced.rewritten`）：模型前提主干只往前加；异常绕过 aigit 改引用属于告警/人工恢复路径，不进队列重放。
+
 ## 设计要补的
 
 多机同步（`docs/plus/upstream/`）。第 1–9 条都定了，怎么定的见 `docs/plus/upstream/gaps.md` 同号的一条，这里只留和模型的对应：
