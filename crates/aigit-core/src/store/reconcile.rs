@@ -162,12 +162,9 @@ fn record_commit(
         let upto = trailers(&c.message, key::ROLLBACK_UPTO)
             .pop()
             .filter(|s| !s.is_empty());
-        if let (Some(target), Some(upto)) = (target, upto.as_deref()) {
-            settle_rollback(db, &c.id, target, upto)?
-        } else {
-            super::compat::settle_legacy_rollback(db, &c.id)?
-                .last()
-                .copied()
+        match (target, upto.as_deref()) {
+            (Some(target), Some(upto)) => settle_rollback(db, &c.id, target, upto)?,
+            _ => None,
         }
     } else {
         None

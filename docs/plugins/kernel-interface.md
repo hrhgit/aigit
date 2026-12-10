@@ -82,5 +82,5 @@
 
 - `Aigit-Change`、`Aigit-Version`：落地提交对应的改动号与版本提交号，核对主干时按 `(change, version)` 把未结束的本机落地条目记成 `landed`。
 - `Aigit-Revert`：撤回提交或退回主干提交撤回的落地提交号，核对主干时按 `landing` 把未结束的本机撤回条目记成 `landed`。
-- `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回主干提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把未结束的本机退回条目都记成 `landed`（只带 `Aigit-Rollback` 的旧提交由 `store/compat.rs` 过渡按候选提交号认）。
+- `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回主干提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把未结束的本机退回条目都记成 `landed`。
 - `op: "advance"` 一律拒绝携带以上五种说明行的外来提交（`landing_outside`）。

@@ -443,59 +443,6 @@ fn rollback_counterexample_b_pre_reverted_landing_different_upto_not_missettled(
     );
 }
 
-// 旧格式提交（只有 Aigit-Rollback、没有 Aigit-Rollback-Upto）：
-// 外部提交（提交号不同）不按目标乱认；本机候选提交号一致的照旧认成 landed。
-#[test]
-fn legacy_rollback_commit_without_upto_only_settles_matching_candidate() {
-    // 1. 外部旧格式提交（提交号不同）：不认。
-    let lab = Lab::new("to-legacy-foreign");
-    let start = lab.main();
-    land(&lab, "w1", 2, "two");
-    let l1 = lab.main();
-    let _go = hold_rollbacks(&lab);
-    let e1 = ask_to(&lab, &start);
-    run(&lab);
-    assert_eq!(lab.entry(e1)["state"], "waiting");
-
-    let legacy_msg = format!("legacy rollback\n\nAigit-Rollback: {start}\nAigit-Revert: {l1}\n");
-    let foreign = commit_on(&lab, &l1, &start, &legacy_msg);
-    advance_landings(&lab, &foreign);
-    assert_eq!(
-        lab.entry(e1)["state"],
-        "waiting",
-        "legacy rollback without Aigit-Rollback-Upto must not match foreign commit: {}",
-        lab.entry(e1)
-    );
-
-    // 2. 本机旧格式提交（候选提交号一致）：经 compat::settle_legacy_rollback 照旧认成 landed。
-    let lab2 = Lab::new("to-legacy-own");
-    let start2 = lab2.main();
-    land(&lab2, "w1", 2, "two");
-    let l1_2 = lab2.main();
-    let _go2 = hold_rollbacks(&lab2);
-    let e2 = ask_to(&lab2, &start2);
-    run(&lab2);
-    assert_eq!(lab2.entry(e2)["state"], "waiting");
-
-    let own_msg = format!("legacy own\n\nAigit-Rollback: {start2}\nAigit-Revert: {l1_2}\n");
-    let own = commit_on(&lab2, &l1_2, &start2, &own_msg);
-    rusqlite::Connection::open(lab2.data().join("state.db"))
-        .unwrap()
-        .execute(
-            "UPDATE queue SET candidate=?1, state='landing' WHERE id=?2",
-            rusqlite::params![own, e2],
-        )
-        .unwrap();
-    lab2.git(&lab2.repo(), &["update-ref", crate::common::MAIN, &own]);
-    lab2.quiet(&lab2.repo(), &["ls"]);
-    assert_eq!(
-        lab2.entry(e2)["state"],
-        "landed",
-        "legacy rollback with matching candidate must still settle: {}",
-        lab2.entry(e2)
-    );
-}
-
 #[test]
 fn put_back_with_aigit_revert_to_it_does_not_come_back() {
     let lab = Lab::new("to-does-not-come-back");

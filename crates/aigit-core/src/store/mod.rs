@@ -2,7 +2,6 @@
 //!
 //! git objects and refs are the facts; SQLite holds what git cannot (order,
 //! queue, events) and can always be checked against the history of main.
-pub(crate) mod compat;
 mod db;
 mod origins;
 mod reconcile;
