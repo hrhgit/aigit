@@ -247,7 +247,9 @@ impl SimState {
         Ok(())
     }
 
-    /// Pick a live workdir that cleanly syncs to current main, or connect a new one.
+    /// Pick a live workdir that cleanly syncs to current main with a clean tree
+    /// (so piggybacked landings during `land_clean_prep_now` cannot conflict with
+    /// uncommitted/local shared-file edits), or connect a new one.
     pub fn pick_clean_sync_wd(&mut self) -> usize {
         for i in 0..self.workdirs.len() {
             if !self.workdirs[i].alive {
@@ -259,7 +261,11 @@ impl SimState {
                 .run(&p, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
             self.sync_recorded_from_db();
             self.record_main();
-            if sr.code == 0 && sr.json["pending"].as_array().is_none_or(Vec::is_empty) {
+            if sr.code == 0
+                && sr.json["pending"].as_array().is_none_or(Vec::is_empty)
+                && self.lab.status(&p).is_empty()
+                && self.lab.git(&p, &["rev-parse", "HEAD"]) == self.lab.main()
+            {
                 return i;
             }
         }

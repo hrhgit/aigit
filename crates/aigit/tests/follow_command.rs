@@ -188,9 +188,20 @@ fn killed_half_way_the_next_command_looks() {
     assert_eq!(lab.line(&w2, "f.txt", 2), "two", "the program wrote");
     assert_eq!(head(&lab, &w2), start, "aigit did not get to move HEAD");
     assert_eq!(state(&w2, &lab)["following"]["main"], main.as_str());
-    let st = lab.ok(&w2, &["status"]);
+    let st = lab.quiet(&w2, &["status"]);
     assert_eq!(st["following"], main.as_str(), "{st}");
-    assert!(lab.text(&w2, &["status"]).contains("followCommand"));
+    let out = lab
+        .command(common::AIGIT, &w2)
+        .args(["status"])
+        .env("AIGIT_NO_RUNNER", "1")
+        .output()
+        .unwrap();
+    let st_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(st_text.contains("followCommand"), "{st_text}");
 
     let published = lab.ok(&w2, &["publish"]);
     assert_eq!(head(&lab, &w2), main, "finished: {published}");

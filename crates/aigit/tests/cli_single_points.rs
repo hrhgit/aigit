@@ -109,6 +109,7 @@ fn hooks_pre_land_uses_pre_land_in_json_hook_in_text_and_includes_enqueued() {
     let w1 = lab.connect("w1");
     lab.write(&w1, "a.txt", "a\n");
     let land_text = lab.text(&w1, &["land"]);
+    lab.settle();
     assert!(
         land_text.contains("已交给 hook，会自动收尾"),
         "auto waiting text must say hook, not aigit-pre-land:\n{land_text}"

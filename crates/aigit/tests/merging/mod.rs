@@ -206,7 +206,10 @@ pub fn conflict_partners(lab: &Lab, change: &str) -> BTreeSet<String> {
 pub fn merge_trees_started(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> usize {
     let trace = lab.root.join(name);
     std::fs::create_dir_all(&trace).unwrap();
-    let env = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let env = [
+        ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ("AIGIT_NO_RUNNER", "1"),
+    ];
     let r = lab.run(dir, args, &env, None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     std::fs::read_dir(&trace)

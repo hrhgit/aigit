@@ -207,7 +207,8 @@ fn from_scratch_connect_existing_publish_land_sync_and_readonly_status() {
     lab.git(&repo, &["commit", "-q", "-m", "initial"]);
 
     // 1. Initialize center.
-    lab.ok(&repo, &["init"]);
+    lab.quiet(&repo, &["init"]);
+    lab.quiet(&repo, &["queue", "run"]);
 
     // 2. Manually create two git worktrees and enlist both via `aigit connect`.
     let w1 = lab.root.join("manual-w1");
@@ -235,11 +236,11 @@ fn from_scratch_connect_existing_publish_land_sync_and_readonly_status() {
         ],
     );
     assert_eq!(
-        lab.ok(&repo, &["connect", w1.to_str().unwrap()])["existing"],
+        lab.quiet(&repo, &["connect", w1.to_str().unwrap()])["existing"],
         true
     );
     assert_eq!(
-        lab.ok(&repo, &["connect", w2.to_str().unwrap()])["existing"],
+        lab.quiet(&repo, &["connect", w2.to_str().unwrap()])["existing"],
         true
     );
 
@@ -310,7 +311,8 @@ fn init_and_connect_disable_maintenance_auto_and_keep_user_value() {
     );
 
     // 1. `aigit init` writes `maintenance.auto = false` and stops commit from launching it.
-    lab.ok(&repo, &["init"]);
+    lab.quiet(&repo, &["init"]);
+    lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(
         lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
         "false"
@@ -322,7 +324,7 @@ fn init_and_connect_disable_maintenance_auto_and_keep_user_value() {
 
     // 2. Re-running `init` and `connect` (new and existing) fills in a missing `maintenance.auto`.
     lab.git(&repo, &["config", "--local", "--unset", "maintenance.auto"]);
-    lab.ok(&repo, &["init"]);
+    lab.quiet(&repo, &["init"]);
     assert_eq!(
         lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
         "false"
@@ -336,7 +338,7 @@ fn init_and_connect_disable_maintenance_auto_and_keep_user_value() {
     );
 
     lab.git(&repo, &["config", "--local", "--unset", "maintenance.auto"]);
-    lab.ok(&repo, &["connect", w1.to_str().unwrap()]);
+    lab.quiet(&repo, &["connect", w1.to_str().unwrap()]);
     assert_eq!(
         lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
         "false"
@@ -344,8 +346,8 @@ fn init_and_connect_disable_maintenance_auto_and_keep_user_value() {
 
     // 3. Explicit user value in local config is preserved and never mentioned in `status`.
     lab.git(&repo, &["config", "--local", "maintenance.auto", "true"]);
-    lab.ok(&repo, &["init"]);
-    lab.ok(&repo, &["connect", w1.to_str().unwrap()]);
+    lab.quiet(&repo, &["init"]);
+    lab.quiet(&repo, &["connect", w1.to_str().unwrap()]);
     assert_eq!(
         lab.git(&repo, &["config", "--local", "--get", "maintenance.auto"]),
         "true"
@@ -364,7 +366,8 @@ fn init_and_connect_disable_maintenance_auto_and_keep_user_value() {
     lab2.write(&repo2, "f.txt", "1\n");
     lab2.git(&repo2, &["add", "f.txt"]);
     lab2.git(&repo2, &["commit", "-q", "-m", "init"]);
-    lab2.ok(&repo2, &["init"]);
+    lab2.quiet(&repo2, &["init"]);
+    lab2.quiet(&repo2, &["queue", "run"]);
     lab2.connect("w1");
     let (code, _) = lab2.git_code(&repo2, &["config", "--local", "--get", "maintenance.auto"]);
     assert_ne!(code, 0, "must not write local maintenance.auto over global");

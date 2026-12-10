@@ -9,9 +9,13 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
+
+/// 防止同进程其它测试在 `fork()`–`execve()` 窗口内继承临时 `UnixListener` 句柄。
+static FORK_LOCK: RwLock<()> = RwLock::new(());
 
 fn temp_root(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -90,7 +94,10 @@ fn process_lifecycle_uses_syscalls_and_guards_pid_zero() {
     assert!(platform::is_process_alive(std::process::id()));
 
     let (prog, args) = platform::sleep_command(30);
-    let mut child = Command::new(prog).args(args).spawn().unwrap();
+    let mut child = {
+        let _fork = FORK_LOCK.read().unwrap();
+        Command::new(prog).args(args).spawn().unwrap()
+    };
     let pid = child.id();
     assert!(platform::is_process_alive(pid));
     assert!(platform::kill_pid(pid));
@@ -124,16 +131,20 @@ fn local_socket_sends_and_times_out_without_detached_thread() {
     platform::send_local_socket(&sock_path, b"ring\n", Duration::from_millis(500)).unwrap();
     assert_eq!(reader.join().unwrap(), "ring\n");
 
-    // 无人监听的残留套接字路径应快速失败而不是阻塞。
+    // 无人监听的残留套接字路径应快速失败而不是阻塞；创建和关闭期间禁掉同进程并发 fork，
+    // 避免子进程在 execve 前短暂继承监听句柄。
     let dead_sock = root.join("dead.sock");
-    let dead_listener = UnixListener::bind(&dead_sock).unwrap();
-    drop(dead_listener);
+    {
+        let _no_fork = FORK_LOCK.write().unwrap();
+        let dead_listener = UnixListener::bind(&dead_sock).unwrap();
+        drop(dead_listener);
+    }
     let t0 = Instant::now();
     assert!(!platform::local_socket_connectable(
         &dead_sock,
-        Duration::from_millis(200)
+        Duration::from_secs(5)
     ));
-    assert!(t0.elapsed() < Duration::from_millis(200));
+    assert!(t0.elapsed() < Duration::from_secs(2));
 
     // 超长路径报错而不崩溃。
     let too_long = root.join("a".repeat(200));
@@ -323,7 +334,10 @@ fn process_group_child_kill_tree_terminates_grandchild() {
     };
     let mut cmd = Command::new(prog);
     cmd.args(args);
-    let mut child = platform::ProcessGroupChild::spawn(&mut cmd).unwrap();
+    let mut child = {
+        let _fork = FORK_LOCK.read().unwrap();
+        platform::ProcessGroupChild::spawn(&mut cmd).unwrap()
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let pid: u32 = loop {
         if let Ok(text) = fs::read_to_string(&pid_file)
@@ -396,15 +410,21 @@ fn hostname_and_shell_command_work() {
     assert!(!host.trim().is_empty());
     assert!(!host.contains(['\n', '\r', '\0']));
 
-    let plain = platform::shell_command("printf '%s' ok", &[])
-        .output()
-        .unwrap();
+    let plain = {
+        let _fork = FORK_LOCK.read().unwrap();
+        platform::shell_command("printf '%s' ok", &[])
+            .output()
+            .unwrap()
+    };
     assert!(plain.status.success());
     assert_eq!(String::from_utf8_lossy(&plain.stdout), "ok");
 
-    let with_args = platform::shell_command("printf '%s:%s'", &["a b", "c"])
-        .output()
-        .unwrap();
+    let with_args = {
+        let _fork = FORK_LOCK.read().unwrap();
+        platform::shell_command("printf '%s:%s'", &["a b", "c"])
+            .output()
+            .unwrap()
+    };
     assert!(with_args.status.success());
     assert_eq!(String::from_utf8_lossy(&with_args.stdout), "a b:c");
 }

@@ -66,7 +66,12 @@ fn deleted_cli_db_redecides_branch_seen_from_ancestry() {
     assert_ne!(lab.main(), b2);
 
     remove_cli_db(&lab);
-    let r2 = lab.run(&repo, &["status", "--no-plugins"], &[], None);
+    let r2 = lab.run(
+        &repo,
+        &["status", "--no-plugins"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
     assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
     assert!(!r2.err.contains("分支被退回或改写过"), "{}", r2.err);
     assert_eq!(lab.main(), b2);
@@ -97,7 +102,7 @@ fn deleted_cli_db_re_records_branch_note_on_persistent_conflict() {
     remove_cli_db(&lab);
     assert!(cli_val(&lab, "branch_note").is_none());
 
-    let st2 = lab.ok(&w1, &["status", "--no-plugins"]);
+    let st2 = lab.quiet(&w1, &["status", "--no-plugins"]);
     assert_eq!(st2["mirror"]["state"], "conflict", "{st2}");
     assert_eq!(st2["mirror"]["alarm"], true, "{st2}");
     let note: Value = serde_json::from_str(&cli_val(&lab, "branch_note").unwrap()).unwrap();

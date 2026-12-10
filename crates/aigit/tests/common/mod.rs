@@ -18,6 +18,15 @@ pub const AIGIT: &str = env!("CARGO_BIN_EXE_aigit");
 pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
 /// Main: a ref of the center's own, not a branch.
 pub const MAIN: &str = "refs/aigit/main";
+/// All center locks a background runner / event delivery / conflict refresh may hold.
+pub const CENTER_LOCKS: &[&str] = &[
+    "runner.lock",
+    "queue.lock",
+    "branch.lock",
+    "spread.lock",
+    "event.lock",
+    "refresh.lock",
+];
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 pub struct Lab {
@@ -242,7 +251,7 @@ impl Lab {
 
     pub fn connect(&self, name: &str) -> PathBuf {
         let path = self.root.join(name);
-        self.ok(&self.repo(), &["connect", path.to_str().unwrap()]);
+        self.quiet(&self.repo(), &["connect", path.to_str().unwrap()]);
         path
     }
 
@@ -385,19 +394,22 @@ impl Lab {
     /// `runner.lock`, so it cannot loop back on `has_work` and pick up work
     /// enqueued later with `AIGIT_NO_RUNNER=1`.
     pub fn settle(&self) {
+        self.settle_at(&self.repo(), &self.data());
+    }
+
+    /// Wait until background runners/plugins on an arbitrary center directory
+    /// (`dir` inside the repo, `data_dir` = `<common>/aigit`) have drained and
+    /// released all center locks.
+    pub fn settle_at(&self, dir: &Path, data_dir: &Path) {
         self.wait_until_ok("the queue to drain", || {
-            let r = self.quiet(&self.repo(), &["queue", "run"]);
+            let r = self.quiet(dir, &["queue", "run"]);
             if r["running"] == false {
                 Ok(())
             } else {
                 Err(r)
             }
         });
-        if let Err(held) = wait::wait_locks_free(
-            &self.data(),
-            &["runner.lock", "queue.lock", "branch.lock", "spread.lock"],
-            WAIT_LIMIT,
-        ) {
+        if let Err(held) = wait::wait_locks_free(data_dir, CENTER_LOCKS, WAIT_LIMIT) {
             panic!(
                 "timed out after {WAIT_LIMIT:?} waiting for background runner locks to clear; still held: {held:?}"
             );
@@ -428,17 +440,7 @@ impl Drop for Lab {
         // directories; removed under it, the directory would come back half
         // made. Free twice running: a command holds none for a moment in
         // between.
-        let _ = wait::wait_locks_free(
-            &self.data(),
-            &[
-                "runner.lock",
-                "queue.lock",
-                "branch.lock",
-                "spread.lock",
-                "event.lock",
-            ],
-            Duration::from_secs(30),
-        );
+        let _ = wait::wait_locks_free(&self.data(), CENTER_LOCKS, Duration::from_secs(30));
         let _ = fs::remove_dir_all(&self.root);
     }
 }

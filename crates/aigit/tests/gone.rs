@@ -247,7 +247,8 @@ fn a_bare_repository_can_be_the_center() {
             center.to_str().unwrap(),
         ],
     );
-    assert_eq!(lab.run(&center, &["init"], &[], None).code, 0);
+    lab.quiet(&center, &["init"]);
+    lab.quiet(&center, &["queue", "run"]);
 
     // Another machine: a clone with a center of its own, whose version is sent over.
     let b = root.join("b");
@@ -255,7 +256,8 @@ fn a_bare_repository_can_be_the_center() {
         &root,
         &["clone", "-q", center.to_str().unwrap(), b.to_str().unwrap()],
     );
-    assert_eq!(lab.run(&b, &["init"], &[], None).code, 0);
+    lab.quiet(&b, &["init"]);
+    lab.quiet(&b, &["queue", "run"]);
     lab.set_line(&b, "f.txt", 2, "from b");
     let p = lab.run(&b, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
     let change = p.json["status"]["change"]["id"]

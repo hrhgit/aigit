@@ -17,7 +17,10 @@ fn tree_files(lab: &Lab, dir: &Path, commit: &str) -> Vec<String> {
 fn traced_gits(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> Vec<String> {
     let trace = lab.root.join(name);
     fs::create_dir_all(&trace).unwrap();
-    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let traced = [
+        ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ("AIGIT_NO_RUNNER", "1"),
+    ];
     let r = lab.run(dir, args, &traced, None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     let mut gits = vec![];
@@ -57,6 +60,7 @@ fn newly_ignored_and_rm_cached_file_leaves_main() {
     lab.git(&w, &["add", "secret.env"]);
     lab.git(&w, &["commit", "-q", "-m", "add secret"]);
     lab.ok(&w, &["land", "-m", "add secret"]);
+    lab.settle();
     assert!(tree_files(&lab, &lab.repo(), MAIN).contains(&"secret.env".to_string()));
 
     // Ensure aigit-index exists and holds secret.env.
@@ -110,6 +114,7 @@ fn untracked_published_file_added_to_gitignore_is_dropped() {
     );
 
     lab.ok(&w, &["land", "-m", "ignore local"]);
+    lab.settle();
     let main_files = tree_files(&lab, &lab.repo(), MAIN);
     assert!(!main_files.contains(&"local.tmp".to_string()));
     assert!(w.join("local.tmp").is_file());
@@ -177,6 +182,7 @@ fn ignored_cleanup_only_runs_on_full_scan_with_reasonable_overhead() {
     lab.git(&w, &["add", "-A"]);
     lab.git(&w, &["commit", "-q", "-m", "seed 500 files"]);
     lab.ok(&w, &["land", "-m", "seed 500 files"]);
+    lab.settle();
 
     // Warm aigit-index.
     lab.set_line(&w, "f.txt", 2, "warm");
@@ -273,6 +279,7 @@ fn committed_ignored_files_skip_second_ls_files_with_library() {
     lab.git(&w, &["add", "-f", "kept.ignored"]);
     lab.git(&w, &["commit", "-q", "-m", "commit ignored file"]);
     lab.ok(&w, &["land", "-m", "commit ignored file"]);
+    lab.settle();
 
     lab.set_line(&w, "f.txt", 2, "edit-1");
     lab.ok(&w, &["publish"]);

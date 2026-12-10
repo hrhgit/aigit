@@ -232,9 +232,35 @@ impl TestRepo {
         r.json
     }
 
-    /// 在 `self.repo` 里执行 `aigit init`。
+    /// 在 `self.repo` 里执行 `aigit init` 并同步排空一次 `queue run`，
+    /// 避免遗留后台 runner 与后续测试步骤竞态。
     pub fn init_aigit(&self) -> Value {
-        self.aigit(&self.repo, &["init"])
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        let r = self.aigit_raw(&self.repo, &["init"], &env, None);
+        assert_eq!(r.code, 0, "aigit init: {} {}", r.out, r.err);
+        let q = self.aigit_raw(&self.repo, &["queue", "run"], &env, None);
+        assert_eq!(q.code, 0, "aigit queue run: {} {}", q.out, q.err);
+        r.json
+    }
+
+    /// 等待后台队列处理程序、分支对齐与铺主干全部结束，且中心锁全部释放。
+    pub fn settle(&self) {
+        self.settle_at(&self.repo, &self.data_dir(), &self.extra_locks);
+    }
+
+    /// 在指定目录与数据目录上等待后台队列与中心锁全部释放。
+    pub fn settle_at(&self, dir: &Path, data_dir: &Path, extra_locks: &[PathBuf]) {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        super::wait_for_ok("queue runner to settle", || {
+            let r = self.aigit_raw(dir, &["queue", "run"], &env, None);
+            assert_eq!(r.code, 0, "aigit queue run: {} {}", r.out, r.err);
+            if r.json["running"] == false {
+                Ok(())
+            } else {
+                Err(r.out)
+            }
+        });
+        wait_center_idle(data_dir, extra_locks, super::WAIT_LIMIT);
     }
 
     /// 在仓库里写一个本地配置项。
@@ -242,10 +268,16 @@ impl TestRepo {
         self.git(&self.repo, &["config", key, value]);
     }
 
-    /// 经 `aigit connect` 建一个名为 `name` 的工作目录并返回路径。
+    /// 经 `aigit connect` 建一个名为 `name` 的工作目录并返回路径（不拉起后台 runner）。
     pub fn connect(&self, name: &str) -> PathBuf {
         let path = self.root.join(name);
-        self.aigit(&self.repo, &["connect", path.to_str().unwrap()]);
+        let r = self.aigit_raw(
+            &self.repo,
+            &["connect", path.to_str().unwrap()],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
+        assert_eq!(r.code, 0, "aigit connect {name}: {} {}", r.out, r.err);
         path
     }
 
