@@ -18,17 +18,19 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 
 ## 插件清单
 
-| 插件 | 做什么 | 默认安装 | 文档 |
+“`aigit setup` 装不装”说的是不带参数的 `aigit setup`（`local` 角色，见 `setup.md`）会不会把它登记到仓库上；稳定包里带着哪些程序是另一回事，见 `../release.md`。
+
+| 插件 | 做什么 | `aigit setup` 装不装 | 文档 |
 |---|---|---|---|
-| `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 是 | `agent/README.md` |
-| `aigit-test` | 落地之后测主干，坏了二分归因并通知作者 | 是 | `test.md` |
-| `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 是 | `bigfile.md` |
-| `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 是 | `crosscheck.md` |
-| `aigit-graph` | 共用代码依赖图 | 是 | `graph.md` |
-| `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 是 | `mergedriver.md` |
-| `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 是 | `setup.md` |
-| `aigit-web` | 网页总览与操作入口 | 是 | `web.md` |
-| `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 默认不装 | `readfs.md`、`cow/README.md` |
+| `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 装 | `agent/README.md` |
+| `aigit-test` | 落地之后测主干，坏了二分归因并通知作者 | 装 | `test.md` |
+| `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 装 | `bigfile.md` |
+| `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 装 | `crosscheck.md` |
+| `aigit-graph` | 共用代码依赖图 | 不用装：包里带着，没有要登记的东西，库编进用它的插件，命令 `aigit graph` 直接能用 | `graph.md` |
+| `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 装 | `mergedriver.md` |
+| `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 包里带着，就是 `aigit setup` 这条命令 | `setup.md` |
+| `aigit-web` | 网页总览与操作入口 | 不装：包里带着，要用时 `aigit web install` | `web.md` |
+| `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 不装，包里默认也不带 | `readfs.md`、`cow/README.md` |
 | `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
 | `aigit-disk` | 把工作目录里能还的空间还回去：看占用、清没人用的缓存（第一版已做，第二版未做） | 没定 | `disk/README.md` |
 

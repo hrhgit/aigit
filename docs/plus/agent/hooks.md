@@ -5,7 +5,7 @@
 - **用各家自己的插件系统。** 一个核心程序配四家薄插件包（Claude Code、Codex、
   `agy`、dsh），四家包名与 `displayName` 都是 `aigit-agent`，市场名都是 `aigit`。
   仓库侧用 `aigit agent install` 登记 `aigit.onEvent` 和 `aigit.status`（`onEvent` 带
-  `--events` 仅订阅核心实际处理的 11 种事件，见 `SUBSCRIBED_EVENTS`）。
+  `--events` 仅订阅核心实际处理的 9 种事件，见 `SUBSCRIBED_EVENTS`）。
 - **命令行、TUI、桌面端共用同一套引擎。** 不靠外部常驻服务或替换启动方式。
   四家支持矩阵统一见 [hosts/README.md](hosts/README.md)。
 - **只经命令和 JSON 与 aigit 来往。** 统一走 `aigit-plugin-kit::center`

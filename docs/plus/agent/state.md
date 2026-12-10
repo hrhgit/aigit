@@ -92,6 +92,6 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 - `--path <路径>` 只列读过或改过这些路径的目录；`--help`/`-h` 仅打印用法。
 - `install` / `uninstall`、`--help` 与提示文字共用单一清单常量 `REGISTER_POINTS`
   （`Point::OnEvent`、`Point::Status`，对应 `aigit.onEvent` 和 `aigit.status`），经
-  `aigit plugin add|remove agent --on-event --events <11 种事件> --status` 登记或撤销
+  `aigit plugin add|remove agent --on-event --events <9 种事件> --status` 登记或撤销
   （事件清单单一来源为 `events::SUBSCRIBED_EVENTS`，重跑 `install` 可为旧配置补齐
   `aigit.agent.events`）。

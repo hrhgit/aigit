@@ -47,7 +47,7 @@ Aigit-Agent: codex/…
 Aigit-Label: task=login
 ```
 
-撤回一次落地也是主干上新加的一个提交（没给 `message` 时用被撤回的那次落地提交自己的标题行；为空时回退前 8 位改动号或落地提交前 12 位），末尾写 `Aigit-Revert: <那次落地的提交>` 及发起方的 `Aigit-Machine`、`Aigit-Agent`；退回到某个提交的撤回提交末尾写 `Aigit-Rollback: <目标提交>`、`Aigit-Rollback-Upto: <upto>`、这段里每次生效落地的 `Aigit-Revert: <落地提交>`，以及发起方的 `Aigit-Machine`、`Aigit-Agent`（见 `merge.md`）。
+撤回一次落地也是主干上新加的一个提交（没给 `message` 时标题是“撤回：”加被撤回的那次落地提交自己的标题行；那一行为空时改用前 8 位改动号或落地提交前 12 位），末尾写 `Aigit-Revert: <那次落地的提交>` 及发起方的 `Aigit-Machine`、`Aigit-Agent`；退回到某个提交的撤回提交末尾写 `Aigit-Rollback: <目标提交>`、`Aigit-Rollback-Upto: <upto>`、这段里每次生效落地的 `Aigit-Revert: <落地提交>`，以及发起方的 `Aigit-Machine`、`Aigit-Agent`（见 `merge.md`）。
 
 **落地记录只认主干的第一父提交这条线。** 从主干现在的提交起，沿每个提交的第一个父提交往回走，路上的 aigit 落地提交才算落地，先后就是它们在这条线上的先后。别人用 git 合并进主干的分支里就算有 aigit 落地提交（在第二个父提交那一侧），也不算。**只有中心里有的版本才算落地。** 这条线上的提交写着某个改动某个版本，而这个中心里确实有这个改动的这一版，它才是落地；手写的、从别处抄来的说明行说的版本不在中心里，这个提交算外来提交（`main_advanced` 的 `external`），不说 `landed`，不碰队列，增量核对忽略、不会因后来再补发那一版追认；若之后主干被改写或 `meta.last_main` 丢失触发全量重读，此时版本已在 `versions` 表里的提交会被认出。
 
