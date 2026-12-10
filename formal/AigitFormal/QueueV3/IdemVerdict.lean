@@ -10,8 +10,8 @@ once without crashing.
 
 namespace QueueV3
 
-theorem setVerdict_of_eq {v : Verdicts} {by_ : CheckName} {c : Commit} {dec : Decision}
-    (h : v by_ c = some dec) : setVerdict v by_ c dec = v := by
+theorem setVerdict_of_eq {v : Verdicts} {by_ : CheckName} {c : Commit} {dec : Option Decision}
+    (h : v by_ c = dec) : setVerdict v by_ c dec = v := by
   funext b x
   unfold setVerdict
   by_cases hbx : b = by_ ∧ x = c
@@ -120,17 +120,17 @@ private theorem isVerdictTarget_after_rebuild {s : State} {e : Entry} {keptRev r
         exact absurd (hc.trans hyc.symm) hneNew
       · exact List.any_eq_true.2 ⟨y, List.mem_append_right _ hy, hyc⟩
 
-/-- `passScan` preserves `isVerdictTarget s c = true → s.verdicts by_ c = some dec` and `CandBound`. -/
-private theorem passScan_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c : Commit) (dec : Decision) :
+/-- `passScan` preserves `isVerdictTarget s c = true → s.verdicts by_ c = dec` and `CandBound`. -/
+private theorem passScan_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c : Commit) (dec : Option Decision) :
     ∀ (rem keptRev : List Entry) (s : State),
       ScanInv s keptRev rem →
       CandBound c s rem →
-      (isVerdictTarget { s with wanted := keptRev.reverse ++ rem } c = true → s.verdicts by_ c = some dec) →
+      (isVerdictTarget { s with wanted := keptRev.reverse ++ rem } c = true → s.verdicts by_ c = dec) →
       match passScan mf s keptRev rem with
       | .done s' =>
-        isVerdictTarget s' c = true → s'.verdicts by_ c = some dec
+        isVerdictTarget s' c = true → s'.verdicts by_ c = dec
       | .landed sCr _ =>
-        (isVerdictTarget sCr c = true → sCr.verdicts by_ c = some dec) ∧
+        (isVerdictTarget sCr c = true → sCr.verdicts by_ c = dec) ∧
         (c.isCand = true → c ∉ sCr.dbChain → commitDepth c ≤ commitDepth (dbMain sCr) + 1)
   | [], keptRev, s, _, _, hv => by
     simp only [passScan]
@@ -162,7 +162,7 @@ private theorem passScan_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c :
           verdicts := v1
           outcomes := s.outcomes ++ [ended]
           wanted   := keptRev.reverse ++ rest }
-      have hv1 : isVerdictTarget sNext c = true → v1 by_ c = some dec := by
+      have hv1 : isVerdictTarget sNext c = true → v1 by_ c = dec := by
         intro ht'
         have ht0 : isVerdictTarget { s with wanted := keptRev.reverse ++ rest } c = true := ht'
         unfold ensureCand at he1
@@ -194,7 +194,7 @@ private theorem passScan_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c :
       rw [he1] at hs1; dsimp only
       obtain ⟨_, _, _, ⟨cand1, hcand1⟩, hsc1⟩ := hs1
       let sMid : State := { s with verdicts := v1, wanted := keptRev.reverse ++ e1 :: rest }
-      have hv1 : isVerdictTarget sMid c = true → v1 by_ c = some dec := by
+      have hv1 : isVerdictTarget sMid c = true → v1 by_ c = dec := by
         intro ht'
         have ht0 : isVerdictTarget { s with wanted := keptRev.reverse ++ e1 :: rest } c = true := ht'
         unfold ensureCand at he1
@@ -253,7 +253,7 @@ private theorem passScan_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c :
             outcomes := s.outcomes ++ [endedHook]
             wanted   := keptRev.reverse ++ rest }
         have hv2 : isVerdictTarget sHook c = true →
-            delOptCandVerdicts v1 (e1.cand.map (·.commit)) by_ c = some dec := by
+            delOptCandVerdicts v1 (e1.cand.map (·.commit)) by_ c = dec := by
           intro ht'
           obtain ⟨hne, htOld⟩ := isVerdictTarget_not_removed_cand hsc1.1 hcand1 ht'
           rw [hcand1]; simp only [Option.map_some, delOptCandVerdicts]
@@ -283,13 +283,13 @@ private theorem passScan_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c :
           · exact Nat.le_succ_of_le hle
           · exact Nat.le_of_eq heq
 
-private theorem passFuel_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c : Commit) (dec : Decision) :
+private theorem passFuel_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c : Commit) (dec : Option Decision) :
     ∀ (fuel : Nat) (s : State),
       Inv s → s.refChain = s.dbChain → s.wanted.length < fuel →
       CandBound c s s.wanted →
-      (isVerdictTarget s c = true → s.verdicts by_ c = some dec) →
+      (isVerdictTarget s c = true → s.verdicts by_ c = dec) →
       isVerdictTarget (passFuel mf fuel s) c = true →
-      (passFuel mf fuel s).verdicts by_ c = some dec
+      (passFuel mf fuel s).verdicts by_ c = dec
   | 0, _, _, _, hlt, _, _, _ => by omega
   | fuel + 1, s, hinv, href, hlt, hcb, hv, ht' => by
     have hsc : ScanInv s [] s.wanted := ⟨hinv, href, by simp⟩
@@ -319,7 +319,7 @@ private theorem passFuel_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c :
         have hmain' : dbMain (applyCommitToDb sCr cand) = cand := by simp [dbMain, hdb_eq, chainHead]
         rw [hmain', hcand_dep]; exact hle
       have hv' : isVerdictTarget (applyCommitToDb sCr cand) c = true →
-          (applyCommitToDb sCr cand).verdicts by_ c = some dec := by
+          (applyCommitToDb sCr cand).verdicts by_ c = dec := by
         intro htDb
         obtain ⟨_, hcand_or⟩ := hcr_inv.ref_pending_valid cand hcr_ref
         rcases hcand_or with hfalse | ⟨e, he_mem, htr, he_cand⟩
@@ -359,7 +359,7 @@ private theorem passFuel_preserves_verdict (mf : MergeFn) (by_ : CheckName) (c :
       exact passFuel_preserves_verdict mf by_ c dec fuel _ hinv' href' (by omega) hcb' hv' ht'
 
 theorem verdict_idemp (mf : MergeFn) {s : State} (h : Inv s)
-    (by_ : CheckName) (c : Commit) (dec : Decision) :
+    (by_ : CheckName) (c : Commit) (dec : Option Decision) :
     step mf (step mf s (.verdict by_ c dec)) (.verdict by_ c dec) = step mf s (.verdict by_ c dec) := by
   obtain ⟨h1, href1⟩ := reconcile_inv mf h
   obtain ⟨h2, hq2⟩ := pass_inv mf h1 href1
@@ -403,7 +403,7 @@ theorem verdict_idemp (mf : MergeFn) {s : State} (h : Inv s)
               dsimp only at hmk
               refine ⟨?_, hall⟩
               rw [← hec, hmk, mkCand_depth, dbMain, dbMain, hdb2]
-      have hv2 : isVerdictTarget s2 c = true → s2.verdicts by_ c = some dec := by
+      have hv2 : isVerdictTarget s2 c = true → s2.verdicts by_ c = dec := by
         intro ht2
         have hdb2 : s2.dbChain = s1.dbChain := (mutateVerdict_unchanged_db by_ c dec s1).1
         have hw2 : s2.wanted = s1.wanted := by unfold s2 mutateVerdict; split <;> rfl
@@ -411,7 +411,7 @@ theorem verdict_idemp (mf : MergeFn) {s : State} (h : Inv s)
           unfold isVerdictTarget isActiveCand at ht2 ⊢
           cases c <;> simp [hdb2, hw2] at ht2 ⊢ <;> exact ht2
         simp [s2, mutateVerdict, ht1, setVerdict]
-      have hveq : s'.verdicts by_ c = some dec :=
+      have hveq : s'.verdicts by_ c = dec :=
         passFuel_preserves_verdict mf by_ c dec (s2.wanted.length + 1) s2 h3 href3
           (Nat.lt_succ_self _) hcb2 hv2 ht'
       have hset := setVerdict_of_eq hveq
@@ -420,7 +420,7 @@ theorem verdict_idemp (mf : MergeFn) {s : State} (h : Inv s)
   rw [hmut_noop, pass_of_quiescent mf hq']
 
 theorem verdict_crash_retry (mf : MergeFn) {s : State} (h : Inv s)
-    (by_ : CheckName) (c : Commit) (dec : Decision) (cp : CrashPoint) :
+    (by_ : CheckName) (c : Commit) (dec : Option Decision) (cp : CrashPoint) :
     step mf (stepCrash mf s (.verdict by_ c dec) cp) (.verdict by_ c dec) =
     step mf s (.verdict by_ c dec) := by
   cases cp with
@@ -447,5 +447,19 @@ theorem verdict_crash_retry (mf : MergeFn) {s : State} (h : Inv s)
   | advanceRef =>
     dsimp only [stepCrash]
     exact verdict_idemp mf h by_ c dec
+
+/-- Withdrawing a verdict (`decision = null`) twice yields the exact same state as doing it once. -/
+theorem verdict_clear_idemp (mf : MergeFn) {s : State} (h : Inv s)
+    (by_ : CheckName) (c : Commit) :
+    step mf (step mf s (.verdict by_ c none)) (.verdict by_ c none) =
+    step mf s (.verdict by_ c none) :=
+  verdict_idemp mf h by_ c none
+
+/-- Crashing during a verdict withdrawal and retrying yields the exact same state as not crashing. -/
+theorem verdict_clear_crash_retry (mf : MergeFn) {s : State} (h : Inv s)
+    (by_ : CheckName) (c : Commit) (cp : CrashPoint) :
+    step mf (stepCrash mf s (.verdict by_ c none) cp) (.verdict by_ c none) =
+    step mf s (.verdict by_ c none) :=
+  verdict_crash_retry mf h by_ c none cp
 
 end QueueV3

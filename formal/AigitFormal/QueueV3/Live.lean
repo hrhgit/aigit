@@ -528,24 +528,24 @@ theorem verdict_cand_completes_and_lands (mf : MergeFn) {s : State} {pfx sfx : L
     (hinv : Inv s) (hq : Quiescent s)
     (hw : s.wanted = pfx ++ e :: sfx)
     (hcand : e.cand = some { commit := cand, base := dbMain s })
-    (hff : firstFail s.required (setVerdict s.verdicts by_ cand .pass) e = none)
-    (hap : allPass s.required (setVerdict s.verdicts by_ cand .pass) e = true) :
-    ∃ o ∈ (step mf s (.verdict by_ cand .pass)).outcomes, o.id = e.id ∧ o.outcome = .landed cand := by
+    (hff : firstFail s.required (setVerdict s.verdicts by_ cand (some .pass)) e = none)
+    (hap : allPass s.required (setVerdict s.verdicts by_ cand (some .pass)) e = true) :
+    ∃ o ∈ (step mf s (.verdict by_ cand (some .pass))).outcomes, o.id = e.id ∧ o.outcome = .landed cand := by
   have he_mem : e ∈ s.wanted := by rw [hw]; simp
   have ht : isVerdictTarget s cand = true := by
     have hact : isActiveCand s cand = true :=
       List.any_eq_true.2 ⟨e, he_mem, by simp [hcand]⟩
     unfold isVerdictTarget
     cases cand <;> simp [hact]
-  have hstep : step mf s (.verdict by_ cand .pass) =
-      pass mf { s with verdicts := setVerdict s.verdicts by_ cand .pass } := by
+  have hstep : step mf s (.verdict by_ cand (some .pass)) =
+      pass mf { s with verdicts := setVerdict s.verdicts by_ cand (some .pass) } := by
     dsimp only [step]
     rw [reconcile_eq_of_eq mf hq.1, pass_of_quiescent mf hq]
     simp [mutateVerdict, ht]
   rw [hstep]
-  let s2 : State := { s with verdicts := setVerdict s.verdicts by_ cand .pass }
-  have hs2_eq : mutateVerdict by_ cand .pass s = s2 := by simp [mutateVerdict, ht, s2]
-  obtain ⟨h2, href2⟩ := mutateVerdict_inv by_ cand .pass hinv hq.1
+  let s2 : State := { s with verdicts := setVerdict s.verdicts by_ cand (some .pass) }
+  have hs2_eq : mutateVerdict by_ cand (some .pass) s = s2 := by simp [mutateVerdict, ht, s2]
+  obtain ⟨h2, href2⟩ := mutateVerdict_inv by_ cand (some .pass) hinv hq.1
   rw [hs2_eq] at h2 href2
   have hqPfx : ∀ x ∈ pfx, QuiescentEntry s2 x := by
     intro x hx

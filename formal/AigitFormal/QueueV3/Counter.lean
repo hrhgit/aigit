@@ -55,7 +55,7 @@ the candidate from round `n`), then `"ci"` posts `pass` on that now-stale candid
 def starveRound (n : Nat) (s : State) : State :=
   let staleCand := mkCand (extMain n) 1 (.land 1 1)
   let s1 := step mfAllOk s (.advance (n + 1) none)
-  step mfAllOk s1 (.verdict "ci" staleCand .pass)
+  step mfAllOk s1 (.verdict "ci" staleCand (some .pass))
 
 /-- Run `n` rounds of the starvation adversary from `starveInit`. -/
 def starveRun : Nat → State
@@ -180,7 +180,7 @@ theorem candidate_verdict_starves (n : Nat) :
 /-- Property 7b: in the exact same scenario after `n` external advances, recording `pass` on
 the version commit (`Commit.ver 1 1`) lands entry #1 immediately in the very next pass. -/
 theorem version_verdict_lands_after_advance (n : Nat) :
-    let s' := step mfAllOk (starveRun n) (.verdict "ci" (.ver 1 1) .pass)
+    let s' := step mfAllOk (starveRun n) (.verdict "ci" (.ver 1 1) (some .pass))
     s'.wanted = [] ∧
     s'.landings = [{ commit := mkCand (extMain n) 1 (.land 1 1), change := 1, ver := 1 }] := by
   have heq := (candidate_verdict_starves n).1
@@ -201,8 +201,8 @@ lands `#1` immediately. -/
 theorem starve_then_version_concrete :
     (starveRun 2).wanted.length = 1 ∧
     (starveRun 2).landings.length = 0 ∧
-    (step mfAllOk (starveRun 2) (.verdict "ci" (.ver 1 1) .pass)).wanted.length = 0 ∧
-    (step mfAllOk (starveRun 2) (.verdict "ci" (.ver 1 1) .pass)).landings.length = 1 := by
+    (step mfAllOk (starveRun 2) (.verdict "ci" (.ver 1 1) (some .pass))).wanted.length = 0 ∧
+    (step mfAllOk (starveRun 2) (.verdict "ci" (.ver 1 1) (some .pass))).landings.length = 1 := by
   decide
 
 /-! ## 3. A later entry in `wanted` can land before an earlier entry -/
@@ -214,7 +214,7 @@ def behindTrace : State :=
   let s1 := step mfAllOk s0 (.enqueue (.land 1 1) 0)
   let s2 := step mfAllOk s1 (.enqueue (.land 2 1) 1)
   let cand2 := mkCand .init 2 (.land 2 1)
-  step mfAllOk s2 (.verdict "ci" cand2 .pass)
+  step mfAllOk s2 (.verdict "ci" cand2 (some .pass))
 
 /-- Property 7c: entry `#2` (behind `#1` in `wanted`) lands first, while `#1` remains queued
 with its candidate rebuilt on top of `#2`'s landed commit. -/

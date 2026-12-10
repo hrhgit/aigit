@@ -56,7 +56,8 @@ def computeStepNote (mf : MergeFn) (s : State) (act : Act) (cp? : Option CrashPo
     let s1 := pass mf (reconcile mf s)
     let note := match req with
       | .land c v =>
-        if s1.wanted.any (fun e => e.kind == .land c v) then "already_queued"
+        if s1.closed.contains c then "closed"
+        else if s1.wanted.any (fun e => e.kind == .land c v) then "already_queued"
         else if isLiveLanded s1 c v then "already_landed"
         else if hasNewerActiveOrLive s1 c v then "rejected_older"
         else if (replaceInPlace c v s1.verdicts s1.wanted).1 then "replaced"
@@ -88,7 +89,9 @@ def computeStepNote (mf : MergeFn) (s : State) (act : Act) (cp? : Option CrashPo
   | .cancelChange ch =>
     let s1 := reconcile mf s
     let (ended, _, _) := cancelByChange ch (dbMain s1) s1.verdicts s1.wanted
-    let note := match ended with | some _ => "canceled" | none => "not_found"
+    let note := match ended with
+      | some _ => "canceled"
+      | none   => if s1.closed.contains ch then "already_closed" else "closed"
     (note, none)
   | .verdict _ c _ =>
     let s1 := pass mf (reconcile mf s)

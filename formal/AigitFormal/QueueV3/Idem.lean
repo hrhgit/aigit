@@ -92,6 +92,8 @@ theorem cancelChange_idemp (mf : MergeFn) {s : State} (h : Inv s) (ch : ChangeId
     step mf (step mf s (.cancelChange ch)) (.cancelChange ch) = step mf s (.cancelChange ch) := by
   obtain ⟨h1, href1⟩ := reconcile_inv mf h
   let s1 := reconcile mf s
+  have hcl_idem : appendUnique (appendUnique s1.closed ch) ch = appendUnique s1.closed ch :=
+    appendUnique_self (appendUnique_mem.2 (Or.inr rfl))
   dsimp only [step]
   cases hc : cancelByChange ch (dbMain s1) s1.verdicts s1.wanted with
   | mk o pair =>
@@ -99,7 +101,26 @@ theorem cancelChange_idemp (mf : MergeFn) {s : State} (h : Inv s) (ch : ChangeId
     cases o with
     | none =>
       dsimp only
-      rw [reconcile_eq_of_eq mf href1, hc]
+      let s' : State := { s1 with closed := appendUnique s1.closed ch }
+      have hrec' : reconcile mf s' = s' := reconcile_eq_of_eq mf href1
+      change (let s2 := reconcile mf s'
+        let closed' := appendUnique s2.closed ch
+        let x := cancelByChange ch (dbMain s2) s2.verdicts s2.wanted
+        match x.1 with
+        | none => { s2 with closed := closed' }
+        | some en' => { s2 with wanted := x.2.1, verdicts := x.2.2,
+                                outcomes := s2.outcomes ++ [en'], closed := closed' }) = s'
+      rw [hrec']
+      have hdb' : dbMain s' = dbMain s1 := rfl
+      change (match (cancelByChange ch (dbMain s') s'.verdicts s'.wanted).1 with
+        | none => { s' with closed := appendUnique s'.closed ch }
+        | some en' => { s' with wanted := (cancelByChange ch (dbMain s') s'.verdicts s'.wanted).2.1,
+                                verdicts := (cancelByChange ch (dbMain s') s'.verdicts s'.wanted).2.2,
+                                outcomes := s'.outcomes ++ [en'],
+                                closed := appendUnique s'.closed ch }) = s'
+      rw [hdb']
+      dsimp only [s']
+      rw [hc, hcl_idem]
     | some ended =>
       dsimp only
       obtain ⟨pfx, sfx, e, v0, hw, hek, rfl, rfl, rfl⟩ := cancelByChange_some hc
@@ -110,7 +131,8 @@ theorem cancelChange_idemp (mf : MergeFn) {s : State} (h : Inv s) (ch : ChangeId
         { s1 with
           wanted := pfx ++ sfx
           verdicts := delOptCandVerdicts s1.verdicts (e.cand.map (·.commit))
-          outcomes := s1.outcomes ++ [en] }
+          outcomes := s1.outcomes ++ [en]
+          closed := appendUnique s1.closed ch }
       have hrec' : reconcile mf s' = s' := reconcile_eq_of_eq mf href1
       have he_mem : e ∈ s1.wanted := by rw [hw]; simp
       have hnd := h1.wanted_ids_nodup
@@ -128,17 +150,21 @@ theorem cancelChange_idemp (mf : MergeFn) {s : State} (h : Inv s) (ch : ChangeId
         · exact (List.nodup_cons.1 hnd'.2.1).1 (List.mem_map.2 ⟨x, hx, hid⟩)
       have hnone := cancelByChange_none_of_not_mem (curMain := dbMain s') (verds := s'.verdicts) hno
       change (let s2 := reconcile mf s'
+        let closed' := appendUnique s2.closed ch
         let x := cancelByChange ch (dbMain s2) s2.verdicts s2.wanted
         match x.1 with
-        | none => s2
-        | some en' => { s2 with wanted := x.2.1, verdicts := x.2.2, outcomes := s2.outcomes ++ [en'] }) = s'
+        | none => { s2 with closed := closed' }
+        | some en' => { s2 with wanted := x.2.1, verdicts := x.2.2,
+                                outcomes := s2.outcomes ++ [en'], closed := closed' }) = s'
       rw [hrec']
       dsimp only
       cases hc2 : cancelByChange ch (dbMain s') s'.verdicts s'.wanted with
       | mk o2 pair2 =>
         rcases pair2 with ⟨w2, v2⟩
         have ho2 : o2 = none := by rw [hc2] at hnone; exact hnone
-        subst ho2; rfl
+        subst ho2
+        dsimp only [s']
+        rw [hcl_idem]
 
 /-! ## `advance` idempotency and crash-retry -/
 

@@ -227,7 +227,7 @@ theorem unrelated_verdicts_irrelevant (req : List CheckName) (v1 v2 : Verdicts) 
 active entry's candidate nor any active entry's version triggers zero landings, rejections,
 or queue changes. -/
 theorem verdict_unrelated_no_landing (mf : MergeFn) {s : State} (hq : Quiescent s)
-    (by_ : CheckName) (c : Commit) (dec : Decision) (hunused : isUsedCommit s c = false) :
+    (by_ : CheckName) (c : Commit) (dec : Option Decision) (hunused : isUsedCommit s c = false) :
     let s' := step mf s (.verdict by_ c dec)
     s'.refChain = s.refChain ∧ s'.dbChain = s.dbChain ∧
     s'.wanted = s.wanted ∧ s'.outcomes = s.outcomes ∧ s'.landings = s.landings := by

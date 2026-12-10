@@ -87,6 +87,7 @@ theorem Inv.applyCommitToDb_cons {s : State} {c : Commit} (h : Inv s)
         ⟨fun l hl => List.mem_cons_of_mem _ (h1 l hl),
          fun to up hrb => let ⟨a, b⟩ := h2 to up hrb; ⟨List.mem_cons_of_mem _ a, List.mem_cons_of_mem _ b⟩⟩
       reverted_on_dbChain := fun r hr => List.mem_cons_of_mem _ (h.reverted_on_dbChain r hr)
+      closed_no_active_land := h.closed_no_active_land
     }, href⟩
   · -- Candidate commit `c` matching unique active entry `e`
     obtain ⟨hmk, _⟩ := h.active_cand_wf e he_mem _ he_cand
@@ -319,6 +320,10 @@ theorem Inv.applyCommitToDb_cons {s : State} {c : Commit} (h : Inv s)
           · exact List.mem_cons_of_mem _ (h.reverted_on_dbChain r hr)
           · obtain ⟨l, hl, rfl⟩ := List.mem_map.1 hr
             exact List.mem_cons_of_mem _ (h.landings_on_dbChain l (List.mem_filter.1 hl).1)
+      closed_no_active_land := fun ch hch x hx v => by
+        have hcl_eq : (applyCommitToDb s c).closed = s.closed := by simp [applyCommitToDb, htr]
+        rw [hcl_eq] at hch; rw [hw_eq] at hx
+        exact h.closed_no_active_land ch hch x (hrem_sub x hx) v
     }
 
 theorem applyCommitToDb_wanted_lt {s : State} {c : Commit} (h : Inv s)

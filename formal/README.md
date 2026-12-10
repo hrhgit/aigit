@@ -6,7 +6,7 @@
 cd formal && ./check.sh
 ```
 
-`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v2-golden.jsonl` 和新队列模型 `QueueV2` 生成的一样。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
+`check.sh` 先 `lake build`，再用 `Axioms.lean` 列出各条主要定理用到的公理，有 `sorryAx` 就失败，最后核对 `queue-v2-golden.jsonl`、`queue-v3-golden.jsonl` 与模型生成的一样，并运行 `verify_queue_v3_golden.py` 按内容模型独立复算每条 `QueueV3` 轨迹。用到的公理只有 Lean 标准的 `propext`、`Classical.choice`、`Quot.sound`。`.lake/` 是构建产物，不进仓库。
 
 ## 旧版的（对的是旧版服务器）
 
@@ -52,28 +52,31 @@ cd formal && ./check.sh
 
 照 2026-12-09 定下的新排队做法建模（内核换实现前的参考模型与对照轨迹）：
 
-- `Types.lean`、`Model.lean`：主干拆成引用（`refChain`）和库记录（`dbChain`），建出“引用动了、库还没记就死机”的窗口；队列（`wanted`）按排上先后存三种想落（`land`/`revert`/`rollback`），各带编号、排上时刻和候选（候选提交 + 做它时的主干）；结论表（`verdicts`）按（检查名，提交）记 `pass`/`fail`/`pending`，后写盖先写；要的检查（`required`）是配置，可随时改；结束的想落记入 `outcomes`，主干上的落地与撤回记入 `landings`/`reverted`。合并是确定的纯函数 `MergeFn`（返回 `ok`/`conflict`/`noop`，不同（主干，想落）产不同候选、父提交是给定主干）。对手每步任选 `enqueue`、`cancel`、`cancelChange`（关改动）、`verdict`、`advance`、`setChecks`、`reconcile`，或在引用已动、库未记的节点死机（`CrashPoint`）；会引出落地的写后紧跟确定函数 `pass`（核对 1–4 步，落一条立即回到队首重扫直到不动）。没有时钟（重问和报警在内核外面）。
-- `Invariants.lean`、`Inv*.lean`、`Mono.lean`、`Recorded.lean`：状态不变式 `Inv`（`reachable_inv`）、主干/结局/落地单调性（`Steps_mono`）和已落候选补记不变式（`reachable_dbCandsRecorded`）。
-- `Safety.lean`：
+- `Types.lean`、`Model.lean`：主干拆成引用（`refChain`）和库记录（`dbChain`），建出“引用动了、库还没记就死机”的窗口；队列（`wanted`）按排上先后存三种想落（`land`/`revert`/`rollback`），各带编号、排上时刻和候选（候选提交 + 做它时的主干）；结论表（`verdicts`）按（检查名，提交）记 `pass`/`fail`/`pending`，后写盖先写，`verdict` 带 `none`（JSON `null`）撤掉自己说过的话；要的检查（`required`）是配置，可随时改；`closed` 记已关掉的改动，对关了的改动 `enqueue` 落一版不排、状态不变（说明 `closed`），`revert`/`rollback` 不看 `closed`；结束的想落记入 `outcomes`，主干上的落地与撤回记入 `landings`/`reverted`。合并是确定的纯函数 `MergeFn`（返回 `ok`/`conflict`/`noop`，不同（主干，想落）产不同候选、父提交是给定主干）。对手每步任选 `enqueue`、`cancel`、`cancelChange`（关改动）、`verdict`（写或撤掉结论）、`advance`、`setChecks`、`reconcile`，或在引用已动、库未记的节点死机（`CrashPoint`）；会引出落地的写后紧跟确定函数 `pass`（核对 1–4 步，落一条立即回到队首重扫直到不动）。没有时钟（重问和报警在内核外面）。
+- `Invariants.lean`、`MutHelpers.lean`、`Inv*.lean`、`Mono.lean`、`Recorded.lean`：状态不变式 `Inv`（含 `closed_no_active_land`，`reachable_inv`）、主干/结局/落地/已关改动单调性（`Steps_mono`）和已落候选补记不变式（`reachable_dbCandsRecorded`）。
+- `Safety.lean`、`Closed.lean`：
   - `live_version_unique`、`version_lands_at_most_once_without_revert`：同一版本不会同时有两条未撤回落地（未撤回时最多落一次）。
   - `ref_cand_recorded_after_reconcile`、`recorded_stays_recorded`：引用指向过的候选，死机后经一次 `reconcile` 即补记进库且不再丢失。
   - `passScan_landing_sound`：落地那一刻，每个要的检查都对候选或版本说了 `pass`、无人说 `fail`，候选父提交即当前主干。
   - `unrelated_verdicts_irrelevant`、`verdict_unrelated_no_landing`：改与某条候选和版本无关的结论不改变该条去留，也不会在静止队列上引发落地。
   - `outcome_unique`、`outcome_immutable`、`canceled_never_lands`：每条想落至多一个结局且永不改变；已取消的想落之后永不落地。
-- `Idem.lean`、`IdemVerdict.lean`、`IdemDirty.lean`、`IdemEnqueue.lean`：`cancel_idemp`、`cancelChange_idemp`、`verdict_idemp`、`verdict_crash_retry`、`advance_idemp`、`advance_crash_retry`、`enqueue_idemp`、`enqueue_crash_retry`，合为总定理 `step_idemp`（同一写连做两遍状态不变）和 `stepCrash_retry`（死机后重做同一写与未死机完全一致）。
+  - `closed_change_no_new_landings`、`after_close_no_new_landings`：关了的改动之后不会有新的落地（除非关前已落），也不会再有活跃的 `land` 想落。
+- `Idem.lean`、`IdemVerdict.lean`、`VerdictClear.lean`、`IdemDirty.lean`、`IdemEnqueue.lean`：`cancel_idemp`、`cancelChange_idemp`、`verdict_idemp`、`verdict_crash_retry`、`verdict_clear_idemp`、`verdict_clear_crash_retry`、`advance_idemp`、`advance_crash_retry`、`enqueue_idemp`、`enqueue_crash_retry`，合为总定理 `step_idemp`（同一写连做两遍状态不变）和 `stepCrash_retry`（死机后重做同一写与未死机完全一致）；另证 `verdict_clear_entry_same_as_never_spoken`、`verdict_speak_then_clear_pass`、`verdict_clear_pass_same_as_never_spoken`、`verdict_pending_then_clear_eq`（撤掉结论后再看一遍，条目的去留与从没说过一样；静止状态下说 `pending` 再撤回精确还原原状态）。
 - `Live.lean`：`pass_lands_ready_version`（版本级结论全放行且总能并上时，即使前面有别的条目先落，下一次 `pass` 也必落该条）、`pass_lands_ready_cand`、`pass_lands_ready_fresh`、`verdict_cand_completes_and_lands`（静止队列上收齐候选结论即落）。
 - `Counter.lean`：`candidate_verdict_starves`（只对候选说话且主干持续外面前进时，对任意 `n` 轮都落不了）、`version_verdict_lands_after_advance`（同场景改对版本说放行，下一遍即落）、`behind_lands_first`（排在后面的 `#2` 先收齐结论时先于 `#1` 落地）。
-- `Trace.lean`、`GoldenJson.lean`、`Golden.lean`、`queue-v3-golden.jsonl`：给模型带上观测记录并证明每一步就是模型的一步（`stepL_model`、`stepL_step`、`runL_reachable`），生成 28 条轨迹（16 条定向覆盖全部规则与死机恢复 + 12 条固定种子随机，共 252 步），由 `check.sh` 核对。
+- `Trace.lean`、`ContentModel.lean`、`GoldenJson.lean`、`Golden.lean`、`queue-v3-golden.jsonl`、`verify_queue_v3_golden.py`：给模型带上观测记录并证明每一步就是模型的一步（`stepL_model`、`stepL_step`、`runL_reachable`）；生成器用 `ContentModel.lean` 的文件表三方合并函数 `contentMergeFn`（按 `docs/core/merge.md` 算 `land`/`revert`/`rollback` 与有效基线，证了 `contentMergeFn_empty_rollback_noop`、`contentMergeFn_ext_rollback_ok`、`contentMergeFn_revert_superseded_conflicts`、`contentMergeFn_runL_inv`），生成 31 条轨迹（19 条定向覆盖全部规则、撤掉结论、关改动、空退回、不存在的 `expect.main` 与死机恢复 + 12 条固定种子随机，共 273 步），`check.sh` 核对输出一致并用 `verify_queue_v3_golden.py` 按内容模型独立复算每步结局与主干次序。
 
-`queue-v3-golden.jsonl` 每行一条轨迹，顶层字段：`seed`（编号/种子）、`name`（场景名）、`required`（初始 `aigit.preLand` 检查表）、`merge_rules`（覆写默认 `ok` 的合并规则，每项含 `main`/`kind`/种类字段/`outcome`）、`steps`（动作序列）、`obs`（与 `steps` 等长的步后观测）。
+`queue-v3-golden.jsonl` 每行一条轨迹，顶层字段：`seed`（编号/种子）、`name`（场景名）、`required`（初始 `aigit.preLand` 检查表）、`merge_rules`（专门造 `conflict`/`noop` 的声明，每项含 `main`/`kind`/种类字段/`outcome`）、`steps`（动作序列）、`obs`（与 `steps` 等长的步后观测）。
 
-- `steps[i]`：按 `docs/plan-interface.md` 请求名编码：`op` 为 `enqueue`（带 `change`+`version`、`revert` 或 `to`+`expect.main`，另带 `at`）、`cancel`（`entry` 与可选 `expect.version`）、`close`（`change`）、`verdict`（`by`/`commit`/`decision`）、`advance`（`ext_id` 与可选 `expect.main`）、`set_checks`（`required`）、`reconcile`；可选 `crash`（`pass_at:<idx>`、`pass_before_at:<idx>`、`advance_ref`）。
-- `obs[i]`：`main`（库主干符号提交）、`ref_main`（引用主干，死机未核对前与 `main` 不同）、`required`（当前配置）、`queue`（按先后排的活跃想落，每项含 `entry`/`kind`/种类字段/`enqueued`/`state`（算出的 `queued` 或 `waiting`）/`candidate`/`main`/`rebuilt`（本步候选是否重做）/`checks`（每项 `by`/`decision`/`about`））、`ended`（已结束想落，含 `state`/`candidate`/`main`/`landed_commit`/`reason`/`detail`）、`landings`（主干落地次序，每项 `commit`/`change`/`version`/`reverted`）、`reverted`（已撤回提交列表）、`step_note`（请求处置记号）、`used`（`verdict` 回答里的 `used`）。
+- `steps[i]`：按 `docs/plan-interface.md` 请求名编码：`op` 为 `enqueue`（带 `change`+`version`、`revert` 或 `to`+`expect.main`，另带 `at`）、`cancel`（`entry` 与可选 `expect.version`）、`close`（`change`）、`verdict`（`by`/`commit`/`decision`，其中 `decision` 可为 `"pass"`/`"fail"`/`"pending"`/`null`）、`advance`（`ext_id` 与可选 `expect.main`）、`set_checks`（`required`）、`reconcile`；可选 `crash`（`pass_at:<idx>`、`pass_before_at:<idx>`、`advance_ref`）。
+- `obs[i]`：`main`（库主干符号提交）、`ref_main`（引用主干，死机未核对前与 `main` 不同）、`required`（当前配置）、`closed`（已关掉的改动号列表）、`queue`（按先后排的活跃想落，每项含 `entry`/`kind`/种类字段/`enqueued`/`state`（算出的 `queued` 或 `waiting`）/`candidate`/`main`/`rebuilt`（本步候选是否重做）/`checks`（每项 `by`/`decision`/`about`））、`ended`（已结束想落，含 `state`/`candidate`/`main`/`landed_commit`/`reason`/`detail`）、`landings`（主干落地次序，每项 `commit`/`change`/`version`/`reverted`）、`reverted`（已撤回提交列表）、`step_note`（请求处置记号，含 `closed`/`already_closed`/`changed_expect` 等）、`used`（`verdict` 回答里的 `used`）。
 
 重放时模型与真程序的对应造法：
 
-- 符号提交（`init`、`v:<c>:<v>`、`ext:<id>`、`cand:<id>:...`、`bogus:<n>`）：重放器维护“符号提交 → 真实 git SHA”表；每次发布版本、外部提交或看到新候选时记下映射，后续 `verdict`/`revert`/`rollback`/`expect.main` 按表换成真 SHA，`bogus:*` 用不存在的 40 位 hex 或游离提交。
-- `merge_rules`：每个改动默认改各自独立文件保证 `ok`；`conflict` 规则用改动版本与目标主干（或前序 `ext`）改同一文件同一行造出；`noop` 规则发布与目标主干内容相同的版本（空差异）造出。
+- 符号提交（`init`、`v:<c>:<v>`、`ext:<id>`、`cand:<id>:...`、`bogus:<n>`）：重放器维护“符号提交 → 真实 git SHA”表；每次发布版本、外部提交或看到新候选时记下映射，后续 `verdict`/`revert`/`rollback`/`expect.main` 按表换成真 SHA，`bogus:*` 用不存在的 40 位 hex 或游离提交（放在 `expect.main` 时内核报 `changed`，对应 `step_note: "changed_expect"`）。
+- 文件内容与 `merge_rules`：每个普通版本 `v:<c>:<v>` 都以 `init` 为基线、只把改动 `<c>` 自己的独立文件设为版本 `<v>` 的内容；每个 `ext:<id>` 改自己独立的文件。`main: null` 的 `conflict` 规则用 `pre_init -> init` 两笔初始提交造（版本基于 `pre_init` 与 `init` 改同一冲突文件）；`main: ext:<id>` 的 `conflict` 规则由版本（基于 `init`）与 `ext:<id>` 改同一冲突文件造；`noop` 规则的版本基于 `init` 且不改任何文件（空差异）。
+- 关了的改动（`close`）：发 `{"op":"close","change":<c>}`（默认关闭原因非 `landed`，之后撤回它的落地也不会重开）；之后再遇到该改动的 `enqueue` 落一版，若该版本在关前已发布则直接发 `enqueue` 并核对报错 `closed`（若未发布则 `publish` 已报 `closed`），状态不变；撤回它之前的落地照常发 `enqueue`（`revert`）并正常落地。
+- 撤掉结论（`verdict` 带 `decision: null`）：直接发 `{"op":"verdict","by":<名>,"commit":<真 SHA>,"decision":null}`，清掉该检查对该提交的记录；核对返回 `used`，若原为 `pending` 则对应条目的 `state` 回到 `queued`、`checks` 里该项的 `decision`/`about` 回到 `null`。
 - `set_checks`：重放前改仓库 `git config aigit.preLand`；`at` 仅作排上序号/时间戳对齐。
 - `crash`：用测试开关（如 `AIGIT_TEST_CRASH_AFTER_REF_UPDATE`）在 `update-ref` 移动主干引用之后、提交 SQLite 事务之前中止进程，再由下一步 `reconcile` 或重发同一请求触发核对。
 

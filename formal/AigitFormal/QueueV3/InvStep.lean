@@ -105,7 +105,40 @@ private theorem inv_cancel_entry {s : State} (h : Inv s) (href : s.refChain = s.
       · simp [ended] at hc
     active_targets_on_db := fun x hx => h.active_targets_on_db x (hsub x hx)
     reverted_on_dbChain := h.reverted_on_dbChain
+    closed_no_active_land := fun ch hch x hx v =>
+      h.closed_no_active_land ch hch x (hsub x hx) v
   }, href⟩
+
+private theorem inv_add_closed {s : State} (h : Inv s) (ch : ChangeId)
+    (hno : ∀ e ∈ s.wanted, ∀ v, e.kind ≠ .land ch v) :
+    Inv { s with closed := appendUnique s.closed ch } := {
+  dbChain_nonempty := h.dbChain_nonempty
+  ref_eq_or_cons := h.ref_eq_or_cons
+  ref_strict_depth := h.ref_strict_depth
+  ref_pending_valid := h.ref_pending_valid
+  wanted_ids_lt := h.wanted_ids_lt
+  outcomes_ids_lt := h.outcomes_ids_lt
+  wanted_ids_nodup := h.wanted_ids_nodup
+  outcomes_ids_nodup := h.outcomes_ids_nodup
+  wanted_outcomes_disjoint := h.wanted_outcomes_disjoint
+  one_land_per_change := h.one_land_per_change
+  unique_active_kind := h.unique_active_kind
+  active_land_newer_than_live := h.active_land_newer_than_live
+  live_landings_unique := h.live_landings_unique
+  landings_commit_nodup := h.landings_commit_nodup
+  landings_on_dbChain := h.landings_on_dbChain
+  active_cand_wf := h.active_cand_wf
+  db_cands_ended := h.db_cands_ended
+  no_stale_cand_verdicts := h.no_stale_cand_verdicts
+  canceled_not_on_ref := h.canceled_not_on_ref
+  outcomes_landed_on_db := h.outcomes_landed_on_db
+  active_targets_on_db := h.active_targets_on_db
+  reverted_on_dbChain := h.reverted_on_dbChain
+  closed_no_active_land := fun ch' hch' x hx v => by
+    rcases appendUnique_mem.1 hch' with hch' | rfl
+    · exact h.closed_no_active_land ch' hch' x hx v
+    · exact hno x hx v
+}
 
 private theorem inv_ext_ref {s : State} (h : Inv s) (href : s.refChain = s.dbChain) (eid : ExtId) :
     let c := Commit.ext eid (dbMain s)
@@ -146,6 +179,7 @@ private theorem inv_ext_ref {s : State} (h : Inv s) (href : s.refChain = s.dbCha
     outcomes_landed_on_db := h.outcomes_landed_on_db
     active_targets_on_db := h.active_targets_on_db
     reverted_on_dbChain := h.reverted_on_dbChain
+    closed_no_active_land := h.closed_no_active_land
   }, hcr_ref⟩
 
 theorem inv_ext_both {s : State} (h : Inv s) (href : s.refChain = s.dbChain) (eid : ExtId) :
@@ -186,10 +220,27 @@ theorem step_inv (mf : MergeFn) {s : State} (h : Inv s) (act : Act) : Inv (step 
     | mk o pair =>
       rcases pair with ⟨wanted', v'⟩
       cases o with
-      | none => exact h1
+      | none =>
+        have hno := cancelByChange_none (by rw [hc])
+        exact inv_add_closed h1 ch hno
       | some ended =>
-        obtain ⟨pfx, sfx, e, _, hw, _, rfl, rfl, rfl⟩ := cancelByChange_some hc
-        exact (inv_cancel_entry h1 href1 hw).1
+        obtain ⟨pfx, sfx, e, v0, hw, hek, rfl, rfl, rfl⟩ := cancelByChange_some hc
+        have hcan := (inv_cancel_entry h1 href1 hw).1
+        have he_mem : e ∈ (reconcile mf s).wanted := by rw [hw]; simp
+        have hnd := h1.wanted_ids_nodup
+        rw [hw, List.map_append, List.map_cons] at hnd
+        have hnd' := List.nodup_append.1 hnd
+        have hno : ∀ x ∈ pfx ++ sfx, ∀ vx, x.kind ≠ .land ch vx := by
+          intro x hx vx hxk
+          have hx_mem : x ∈ (reconcile mf s).wanted := by
+            rw [hw]; simp only [List.mem_append, List.mem_cons] at hx ⊢
+            rcases hx with hx | hx <;> simp [hx]
+          have hid := h1.one_land_per_change x hx_mem e he_mem ch vx v0 hxk hek
+          simp only [List.mem_append] at hx
+          rcases hx with hx | hx
+          · exact hnd'.2.2 x.id (List.mem_map.2 ⟨x, hx, rfl⟩) e.id (by simp) hid
+          · exact (List.nodup_cons.1 hnd'.2.1).1 (List.mem_map.2 ⟨x, hx, hid⟩)
+        exact inv_add_closed hcan ch hno
   | verdict by_ c dec =>
     obtain ⟨h1, href1⟩ := reconcile_inv mf h
     obtain ⟨h2, hq2⟩ := pass_inv mf h1 href1
@@ -237,6 +288,7 @@ theorem step_inv (mf : MergeFn) {s : State} (h : Inv s) (act : Act) : Inv (step 
       outcomes_landed_on_db := h.outcomes_landed_on_db
       active_targets_on_db := h.active_targets_on_db
       reverted_on_dbChain := h.reverted_on_dbChain
+      closed_no_active_land := h.closed_no_active_land
     }
   | reconcile =>
     exact (reconcile_inv mf h).1

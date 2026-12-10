@@ -191,6 +191,12 @@ theorem enqueue_idemp (mf : MergeFn) {s : State} (h : Inv s) (req : EnqReq) (at_
           · exact h3.active_targets_on_db e he_mem
           · exact h3.active_targets_on_db x (hsubO x (Or.inr hx))
         reverted_on_dbChain := h3.reverted_on_dbChain
+        closed_no_active_land := fun ch hch x hx vx => by
+          simp only [sCr, List.mem_append, List.mem_cons] at hx
+          rcases hx with hx | rfl | hx
+          · exact h3.closed_no_active_land ch hch x (hsubO x (Or.inl hx)) vx
+          · exact h3.closed_no_active_land ch hch e he_mem vx
+          · exact h3.closed_no_active_land ch hch x (hsubO x (Or.inr hx)) vx
       }
     obtain ⟨hdb_inv, hdb_ref⟩ := hcr_inv.applyCommitToDb_cons hcr_ref
     have hm_after : Mono (applyCommitToDb sCr cand) s' := by
@@ -240,7 +246,9 @@ theorem enqueue_idemp (mf : MergeFn) {s : State} (h : Inv s) (req : EnqReq) (at_
       unfold mutateEnqueue; dsimp only
       split
       · rfl
-      · rfl
+      · split
+        · rfl
+        · rfl
     | revert l =>
       dsimp only at hreqK
       have htr : commitTrailer cand = some (.revert l) := by rw [← hreqK]; exact mkCand_trailer _ _ _
@@ -277,29 +285,143 @@ theorem enqueue_idemp (mf : MergeFn) {s : State} (h : Inv s) (req : EnqReq) (at_
       · exact hnoop_case hmut_def
       · split at hmut_def
         · exact hnoop_case hmut_def
-        · cases hrep : replaceInPlace c v s1.verdicts s1.wanted with
-          | mk b pair =>
-            rcases pair with ⟨wanted', v'⟩
-            rw [hrep] at hmut_def
-            cases b
-            · simp only [Bool.false_eq_true, ite_false] at hmut_def
-              split at hmut_def
-              · exact hnoop_case hmut_def
-              · -- Appended fresh entry `e` at end of `s1.wanted`
-                let e : Entry := { id := s1.nextId, kind := .land c v, enqueuedAt := at_, cand := none }
-                have hs2_eq : s2 = { s1 with wanted := s1.wanted ++ [e], nextId := s1.nextId + 1 } := hmut_def
-                obtain ⟨hqPfx, hfresh⟩ := happend_fresh (.land c v)
+        · split at hmut_def
+          · exact hnoop_case hmut_def
+          · cases hrep : replaceInPlace c v s1.verdicts s1.wanted with
+            | mk b pair =>
+              rcases pair with ⟨wanted', v'⟩
+              rw [hrep] at hmut_def
+              cases b
+              · simp only [Bool.false_eq_true, ite_false] at hmut_def
+                split at hmut_def
+                · exact hnoop_case hmut_def
+                · -- Appended fresh entry `e` at end of `s1.wanted`
+                  let e : Entry := { id := s1.nextId, kind := .land c v, enqueuedAt := at_, cand := none }
+                  have hs2_eq : s2 = { s1 with wanted := s1.wanted ++ [e], nextId := s1.nextId + 1 } := hmut_def
+                  obtain ⟨hqPfx, hfresh⟩ := happend_fresh (.land c v)
+                  have hdirty := pass_single_dirty_entry mf h3 href3
+                    (pfx := s1.wanted) (sfx := []) (e := e) (by simp [hs2_eq]) rfl
+                    (by rw [hs2_eq]; exact hqPfx) (by simp) (by rw [hs2_eq]; exact hfresh)
+                  rcases hdirty with ⟨e1, he1, hk1⟩ | ⟨_, hw', hme⟩ | hland
+                  · unfold mutateEnqueue; dsimp only
+                    split
+                    · rfl
+                    · have hany : s'.wanted.any (fun x => x.kind == .land c v) = true :=
+                        List.any_eq_true.2 ⟨e1, he1, by simp [hk1, e]⟩
+                      simp [hany]
+                  · unfold mutateEnqueue; dsimp only
+                    have hf : (replaceInPlace c v s1.verdicts s1.wanted).1 = false := by rw [hrep]
+                    obtain ⟨_, _, hall⟩ := replaceInPlace_false hf
+                    have hrep' : (replaceInPlace c v s'.verdicts s'.wanted).1 = false := by
+                      cases hb' : (replaceInPlace c v s'.verdicts s'.wanted).1
+                      · rfl
+                      · exfalso
+                        cases hrr : replaceInPlace c v s'.verdicts s'.wanted with
+                        | mk bb pp =>
+                          rcases pp with ⟨ww, vv⟩
+                          rw [hrr] at hb'; dsimp only at hb'; subst hb'
+                          obtain ⟨p0, s0, e0, v0, hw0, hek0, _, _, _⟩ := replaceInPlace_true hrr
+                          have he0 : e0 ∈ s1.wanted := by
+                            have : e0 ∈ s'.wanted := by rw [hw0]; simp
+                            rw [hw', List.append_nil] at this; exact this
+                          exact hall e0 he0 v0 hek0
+                    split
+                    · rfl
+                    · split
+                      · rfl
+                      · split
+                        · rfl
+                        · split
+                          · rfl
+                          · cases hrr : replaceInPlace c v s'.verdicts s'.wanted with
+                            | mk bb pp =>
+                              rcases pp with ⟨ww, vv⟩
+                              rw [hrr] at hrep'; dsimp only at hrep'; subst hrep'
+                              simp only [Bool.false_eq_true, ↓reduceIte]
+                  · exact hlanded_noop (by rw [hs2_eq]) (by simp [hs2_eq]) rfl rfl hland
+              · -- In-place replaced `e` (`v0 -> v`) inside `s1.wanted`
+                simp only [ite_true] at hmut_def
+                obtain ⟨pfx, sfx, e0, v0, hw1, hek0, hw', hv', _⟩ := replaceInPlace_true hrep
+                let e : Entry := { e0 with kind := .land c v, cand := none }
+                have hs2_eq : s2 =
+                  { s1 with
+                    wanted   := pfx ++ e :: sfx
+                    verdicts := delOptCandVerdicts s1.verdicts (e0.cand.map (·.commit)) } := by
+                  rw [hmut_def, hw', hv']
+                have he0_mem : e0 ∈ s1.wanted := by rw [hw1]; simp
+                have hnd1 := h2.wanted_ids_nodup
+                rw [hw1, List.map_append, List.map_cons] at hnd1
+                have hnd1' := List.nodup_append.1 hnd1
+                have hq_other : ∀ x, (x ∈ pfx ∨ x ∈ sfx) → QuiescentEntry s2 x := by
+                  intro x hx
+                  have hx1 : x ∈ s1.wanted := by
+                    rw [hw1]; simp only [List.mem_append, List.mem_cons]; rcases hx with hx | hx <;> simp [hx]
+                  obtain ⟨⟨cx, hcx⟩, hff, hap⟩ := hq2.2 x hx1
+                  have hx_ne : x.id ≠ e0.id := by
+                    intro hEq
+                    rcases hx with hx | hx
+                    · exact hnd1'.2.2 x.id (List.mem_map.2 ⟨x, hx, rfl⟩) e0.id (by simp) hEq
+                    · exact (List.nodup_cons.1 hnd1'.2.1).1 (List.mem_map.2 ⟨x, hx, hEq⟩)
+                  have hne_cand : e0.cand.map (·.commit) ≠ some cx := by
+                    intro hEq
+                    cases hec0 : e0.cand with
+                    | none => rw [hec0] at hEq; simp at hEq
+                    | some ec0 =>
+                      rw [hec0] at hEq; simp only [Option.map_some, Option.some.injEq] at hEq
+                      exact hx_ne (by rw [h2.active_cand_unique he0_mem hx1 hec0 hcx hEq])
+                  have hagree : ∀ b y, (x.cand.map (·.commit) = some y ∨ entryVersion x.kind = some y) →
+                      s2.verdicts b y = s1.verdicts b y := by
+                    intro b y hy
+                    rw [hs2_eq]; dsimp only
+                    apply delOptCandVerdicts_ne
+                    rcases hy with hy | hy
+                    · rw [hcx] at hy; simp only [Option.map_some, Option.some.injEq] at hy
+                      rw [← hy]; exact hne_cand
+                    · cases hec0 : e0.cand with
+                      | none => simp
+                      | some ec0 =>
+                        obtain ⟨hmk0, _⟩ := h2.active_cand_wf e0 he0_mem ec0 hec0
+                        intro hEq; simp only [Option.map_some, Option.some.injEq] at hEq
+                        have hisC := mkCand_isCand ec0.base e0.id e0.kind
+                        rw [← hmk0, hEq] at hisC
+                        cases hkx : x.kind <;> rw [hkx] at hy <;> simp [entryVersion] at hy
+                        subst hy; simp [Commit.isCand] at hisC
+                  obtain ⟨hff', hap', _⟩ := unrelated_verdicts_irrelevant s1.required s2.verdicts s1.verdicts x hagree
+                  refine ⟨⟨cx, by rw [hs2_eq]; exact hcx⟩, ?_, ?_⟩
+                  · have hreq : s2.required = s1.required := by rw [hs2_eq]
+                    rw [hreq, hff', hff]
+                  · have hreq : s2.required = s1.required := by rw [hs2_eq]
+                    rw [hreq, hap', hap]
+                have hfresh : ∀ by_, s2.verdicts by_ (mkCand (dbMain s2) e.id e.kind) = none := by
+                  intro by_
+                  apply h3.fresh_cand_no_verdict (id := e.id) (k := e.kind)
+                  cases ha : isActiveCand s2 (mkCand (dbMain s2) e.id e.kind)
+                  · rfl
+                  · exfalso
+                    obtain ⟨y, hy, hyc⟩ := List.any_eq_true.1 ha
+                    cases hycand : y.cand with
+                    | none => rw [hycand] at hyc; simp at hyc
+                    | some yc =>
+                      rw [hycand] at hyc; simp only [Option.map_some, beq_iff_eq, Option.some.injEq] at hyc
+                      obtain ⟨hmk, _⟩ := h3.active_cand_wf y hy yc hycand
+                      rw [hmk] at hyc
+                      obtain ⟨_, hid, _⟩ := mkCand_inj hyc
+                      rw [hs2_eq] at hy; simp only [List.mem_append, List.mem_cons] at hy
+                      rcases hy with hy | rfl | hy
+                      · exact hnd1'.2.2 y.id (List.mem_map.2 ⟨y, hy, rfl⟩) e0.id (by simp) hid
+                      · simp [e] at hycand
+                      · exact (List.nodup_cons.1 hnd1'.2.1).1 (List.mem_map.2 ⟨y, hy, hid⟩)
                 have hdirty := pass_single_dirty_entry mf h3 href3
-                  (pfx := s1.wanted) (sfx := []) (e := e) (by simp [hs2_eq]) rfl
-                  (by rw [hs2_eq]; exact hqPfx) (by simp) (by rw [hs2_eq]; exact hfresh)
-                rcases hdirty with ⟨e1, he1, hk1⟩ | ⟨_, hw', hme⟩ | hland
+                  (pfx := pfx) (sfx := sfx) (e := e) (by rw [hs2_eq]) rfl
+                  (fun x hx => hq_other x (Or.inl hx)) (fun x hx => hq_other x (Or.inr hx)) hfresh
+                rcases hdirty with ⟨e1, he1, hk1⟩ | ⟨_, hw'', hme⟩ | hland
                 · unfold mutateEnqueue; dsimp only
-                  have hany : s'.wanted.any (fun x => x.kind == .land c v) = true :=
-                    List.any_eq_true.2 ⟨e1, he1, by simp [hk1, e]⟩
-                  simp [hany]
+                  split
+                  · rfl
+                  · have hany : s'.wanted.any (fun x => x.kind == .land c v) = true :=
+                      List.any_eq_true.2 ⟨e1, he1, by simp [hk1, e]⟩
+                    simp [hany]
                 · unfold mutateEnqueue; dsimp only
-                  have hf : (replaceInPlace c v s1.verdicts s1.wanted).1 = false := by rw [hrep]
-                  obtain ⟨_, _, hall⟩ := replaceInPlace_false hf
                   have hrep' : (replaceInPlace c v s'.verdicts s'.wanted).1 = false := by
                     cases hb' : (replaceInPlace c v s'.verdicts s'.wanted).1
                     · rfl
@@ -308,135 +430,31 @@ theorem enqueue_idemp (mf : MergeFn) {s : State} (h : Inv s) (req : EnqReq) (at_
                       | mk bb pp =>
                         rcases pp with ⟨ww, vv⟩
                         rw [hrr] at hb'; dsimp only at hb'; subst hb'
-                        obtain ⟨p0, s0, e0, v0, hw0, hek0, _, _, _⟩ := replaceInPlace_true hrr
-                        have he0 : e0 ∈ s1.wanted := by
-                          have : e0 ∈ s'.wanted := by rw [hw0]; simp
-                          rw [hw', List.append_nil] at this; exact this
-                        exact hall e0 he0 v0 hek0
+                        obtain ⟨p0, s0, x, vx, hw0, hxk, _, _, _⟩ := replaceInPlace_true hrr
+                        have hx_mem : x ∈ pfx ++ sfx := by
+                          rw [← hw'', hw0]; simp
+                        have hx1 : x ∈ s1.wanted := by
+                          rw [hw1]; simp only [List.mem_append, List.mem_cons] at hx_mem ⊢
+                          rcases hx_mem with hx_mem | hx_mem <;> simp [hx_mem]
+                        have hid := h2.one_land_per_change x hx1 e0 he0_mem c vx v0 hxk hek0
+                        simp only [List.mem_append] at hx_mem
+                        rcases hx_mem with hx_mem | hx_mem
+                        · exact hnd1'.2.2 x.id (List.mem_map.2 ⟨x, hx_mem, rfl⟩) e0.id (by simp) hid
+                        · exact (List.nodup_cons.1 hnd1'.2.1).1 (List.mem_map.2 ⟨x, hx_mem, hid⟩)
                   split
                   · rfl
                   · split
                     · rfl
                     · split
                       · rfl
-                      · cases hrr : replaceInPlace c v s'.verdicts s'.wanted with
-                        | mk bb pp =>
-                          rcases pp with ⟨ww, vv⟩
-                          rw [hrr] at hrep'; dsimp only at hrep'; subst hrep'
-                          simp only [Bool.false_eq_true, ↓reduceIte]
-                · exact hlanded_noop (by rw [hs2_eq]) (by simp [hs2_eq]) rfl rfl hland
-            · -- In-place replaced `e` (`v0 -> v`) inside `s1.wanted`
-              simp only [ite_true] at hmut_def
-              obtain ⟨pfx, sfx, e0, v0, hw1, hek0, hw', hv', _⟩ := replaceInPlace_true hrep
-              let e : Entry := { e0 with kind := .land c v, cand := none }
-              have hs2_eq : s2 =
-                { s1 with
-                  wanted   := pfx ++ e :: sfx
-                  verdicts := delOptCandVerdicts s1.verdicts (e0.cand.map (·.commit)) } := by
-                rw [hmut_def, hw', hv']
-              have he0_mem : e0 ∈ s1.wanted := by rw [hw1]; simp
-              have hnd1 := h2.wanted_ids_nodup
-              rw [hw1, List.map_append, List.map_cons] at hnd1
-              have hnd1' := List.nodup_append.1 hnd1
-              have hq_other : ∀ x, (x ∈ pfx ∨ x ∈ sfx) → QuiescentEntry s2 x := by
-                intro x hx
-                have hx1 : x ∈ s1.wanted := by
-                  rw [hw1]; simp only [List.mem_append, List.mem_cons]; rcases hx with hx | hx <;> simp [hx]
-                obtain ⟨⟨cx, hcx⟩, hff, hap⟩ := hq2.2 x hx1
-                have hx_ne : x.id ≠ e0.id := by
-                  intro hEq
-                  rcases hx with hx | hx
-                  · exact hnd1'.2.2 x.id (List.mem_map.2 ⟨x, hx, rfl⟩) e0.id (by simp) hEq
-                  · exact (List.nodup_cons.1 hnd1'.2.1).1 (List.mem_map.2 ⟨x, hx, hEq⟩)
-                have hne_cand : e0.cand.map (·.commit) ≠ some cx := by
-                  intro hEq
-                  cases hec0 : e0.cand with
-                  | none => rw [hec0] at hEq; simp at hEq
-                  | some ec0 =>
-                    rw [hec0] at hEq; simp only [Option.map_some, Option.some.injEq] at hEq
-                    exact hx_ne (by rw [h2.active_cand_unique he0_mem hx1 hec0 hcx hEq])
-                have hagree : ∀ b y, (x.cand.map (·.commit) = some y ∨ entryVersion x.kind = some y) →
-                    s2.verdicts b y = s1.verdicts b y := by
-                  intro b y hy
-                  rw [hs2_eq]; dsimp only
-                  apply delOptCandVerdicts_ne
-                  rcases hy with hy | hy
-                  · rw [hcx] at hy; simp only [Option.map_some, Option.some.injEq] at hy
-                    rw [← hy]; exact hne_cand
-                  · cases hec0 : e0.cand with
-                    | none => simp
-                    | some ec0 =>
-                      obtain ⟨hmk0, _⟩ := h2.active_cand_wf e0 he0_mem ec0 hec0
-                      intro hEq; simp only [Option.map_some, Option.some.injEq] at hEq
-                      have hisC := mkCand_isCand ec0.base e0.id e0.kind
-                      rw [← hmk0, hEq] at hisC
-                      cases hkx : x.kind <;> rw [hkx] at hy <;> simp [entryVersion] at hy
-                      subst hy; simp [Commit.isCand] at hisC
-                obtain ⟨hff', hap', _⟩ := unrelated_verdicts_irrelevant s1.required s2.verdicts s1.verdicts x hagree
-                refine ⟨⟨cx, by rw [hs2_eq]; exact hcx⟩, ?_, ?_⟩
-                · have hreq : s2.required = s1.required := by rw [hs2_eq]
-                  rw [hreq, hff', hff]
-                · have hreq : s2.required = s1.required := by rw [hs2_eq]
-                  rw [hreq, hap', hap]
-              have hfresh : ∀ by_, s2.verdicts by_ (mkCand (dbMain s2) e.id e.kind) = none := by
-                intro by_
-                apply h3.fresh_cand_no_verdict (id := e.id) (k := e.kind)
-                cases ha : isActiveCand s2 (mkCand (dbMain s2) e.id e.kind)
-                · rfl
-                · exfalso
-                  obtain ⟨y, hy, hyc⟩ := List.any_eq_true.1 ha
-                  cases hycand : y.cand with
-                  | none => rw [hycand] at hyc; simp at hyc
-                  | some yc =>
-                    rw [hycand] at hyc; simp only [Option.map_some, beq_iff_eq, Option.some.injEq] at hyc
-                    obtain ⟨hmk, _⟩ := h3.active_cand_wf y hy yc hycand
-                    rw [hmk] at hyc
-                    obtain ⟨_, hid, _⟩ := mkCand_inj hyc
-                    rw [hs2_eq] at hy; simp only [List.mem_append, List.mem_cons] at hy
-                    rcases hy with hy | rfl | hy
-                    · exact hnd1'.2.2 y.id (List.mem_map.2 ⟨y, hy, rfl⟩) e0.id (by simp) hid
-                    · simp [e] at hycand
-                    · exact (List.nodup_cons.1 hnd1'.2.1).1 (List.mem_map.2 ⟨y, hy, hid⟩)
-              have hdirty := pass_single_dirty_entry mf h3 href3
-                (pfx := pfx) (sfx := sfx) (e := e) (by rw [hs2_eq]) rfl
-                (fun x hx => hq_other x (Or.inl hx)) (fun x hx => hq_other x (Or.inr hx)) hfresh
-              rcases hdirty with ⟨e1, he1, hk1⟩ | ⟨_, hw'', hme⟩ | hland
-              · unfold mutateEnqueue; dsimp only
-                have hany : s'.wanted.any (fun x => x.kind == .land c v) = true :=
-                  List.any_eq_true.2 ⟨e1, he1, by simp [hk1, e]⟩
-                simp [hany]
-              · unfold mutateEnqueue; dsimp only
-                have hrep' : (replaceInPlace c v s'.verdicts s'.wanted).1 = false := by
-                  cases hb' : (replaceInPlace c v s'.verdicts s'.wanted).1
-                  · rfl
-                  · exfalso
-                    cases hrr : replaceInPlace c v s'.verdicts s'.wanted with
-                    | mk bb pp =>
-                      rcases pp with ⟨ww, vv⟩
-                      rw [hrr] at hb'; dsimp only at hb'; subst hb'
-                      obtain ⟨p0, s0, x, vx, hw0, hxk, _, _, _⟩ := replaceInPlace_true hrr
-                      have hx_mem : x ∈ pfx ++ sfx := by
-                        rw [← hw'', hw0]; simp
-                      have hx1 : x ∈ s1.wanted := by
-                        rw [hw1]; simp only [List.mem_append, List.mem_cons] at hx_mem ⊢
-                        rcases hx_mem with hx_mem | hx_mem <;> simp [hx_mem]
-                      have hid := h2.one_land_per_change x hx1 e0 he0_mem c vx v0 hxk hek0
-                      simp only [List.mem_append] at hx_mem
-                      rcases hx_mem with hx_mem | hx_mem
-                      · exact hnd1'.2.2 x.id (List.mem_map.2 ⟨x, hx_mem, rfl⟩) e0.id (by simp) hid
-                      · exact (List.nodup_cons.1 hnd1'.2.1).1 (List.mem_map.2 ⟨x, hx_mem, hid⟩)
-                split
-                · rfl
-                · split
-                  · rfl
-                  · split
-                    · rfl
-                    · cases hrr : replaceInPlace c v s'.verdicts s'.wanted with
-                      | mk bb pp =>
-                        rcases pp with ⟨ww, vv⟩
-                        rw [hrr] at hrep'; dsimp only at hrep'; subst hrep'
-                        simp only [Bool.false_eq_true, ↓reduceIte]
-              · exact hlanded_noop (by rw [hs2_eq]) (by rw [hs2_eq]) rfl rfl hland
+                      · split
+                        · rfl
+                        · cases hrr : replaceInPlace c v s'.verdicts s'.wanted with
+                          | mk bb pp =>
+                            rcases pp with ⟨ww, vv⟩
+                            rw [hrr] at hrep'; dsimp only at hrep'; subst hrep'
+                            simp only [Bool.false_eq_true, ↓reduceIte]
+                · exact hlanded_noop (by rw [hs2_eq]) (by rw [hs2_eq]) rfl rfl hland
   | revert l =>
     have hmut_def : s2 = mutateEnqueue (.revert l) at_ s1 := rfl
     unfold mutateEnqueue at hmut_def; dsimp only at hmut_def

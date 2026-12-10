@@ -1,10 +1,10 @@
 import AigitFormal.QueueV3.GoldenJson
 
 /-!
-Writes `queue-v3-golden.jsonl`: 16 targeted scenarios covering every QueueV3 rule plus 12
-fixed-seed random scenarios, each recording every action (with full parameters) and the
-model's post-step observation (`queue`, `ended`, `landings`, `reverted`, `checks`, `rebuilt`,
-`main`, `ref_main`, `step_note`, `used`).
+Writes `queue-v3-golden.jsonl`: 19 targeted scenarios covering every QueueV3 rule plus 12
+fixed-seed random scenarios, each driven by the concrete file-content 3-way merge model
+(`contentMergeFn`) and recording every action and post-step observation (`queue`, `ended`,
+`landings`, `reverted`, `closed`, `checks`, `rebuilt`, `main`, `ref_main`, `step_note`, `used`).
 -/
 
 open QueueV3
@@ -14,7 +14,7 @@ open QueueV3
 private def ok (a : Act) : Act × Option CrashPoint := (a, none)
 private def cr (a : Act) (cp : CrashPoint) : Act × Option CrashPoint := (a, some cp)
 
-/-! ## 16 Targeted scenarios covering every QueueV3 rule -/
+/-! ## 19 Targeted scenarios covering every QueueV3 rule -/
 
 /-- 0. No required checks: `enqueue` lands immediately; repeating `enqueue` is idempotent. -/
 def sc0NoChecks : String :=
@@ -28,7 +28,7 @@ def sc1OneCheckPass : String :=
   let cand1 := mkCand .init 1 (.land 1 1)
   runScenario "one_check_pass_lands" 1 ["ci"] [] [
     ok (.enqueue (.land 1 1) 0),
-    ok (.verdict "ci" cand1 .pass)
+    ok (.verdict "ci" cand1 (some .pass))
   ]
 
 /-- 2. Check fails candidate: entry rejected with `reason = "hook"`, `detail = "ci"`; repeat verdict ignored. -/
@@ -36,8 +36,8 @@ def sc2CheckFailRejects : String :=
   let cand1 := mkCand .init 1 (.land 1 1)
   runScenario "check_fail_rejects" 2 ["ci"] [] [
     ok (.enqueue (.land 1 1) 0),
-    ok (.verdict "ci" cand1 .fail),
-    ok (.verdict "ci" cand1 .fail)
+    ok (.verdict "ci" cand1 (some .fail)),
+    ok (.verdict "ci" cand1 (some .fail))
   ]
 
 /-- 3. `pending` puts entry in `waiting`, then overwriting with `pass` lands it. -/
@@ -45,8 +45,8 @@ def sc3PendingThenPass : String :=
   let cand1 := mkCand .init 1 (.land 1 1)
   runScenario "pending_then_pass_lands" 3 ["ci"] [] [
     ok (.enqueue (.land 1 1) 0),
-    ok (.verdict "ci" cand1 .pending),
-    ok (.verdict "ci" cand1 .pass)
+    ok (.verdict "ci" cand1 (some .pending)),
+    ok (.verdict "ci" cand1 (some .pass))
   ]
 
 /-- 4. Version `pass` survives main moving; candidate `pass` is invalidated on candidate rebuild. -/
@@ -56,11 +56,11 @@ def sc4VersionVsCand : String :=
   let cand2 := mkCand ext1 1 (.land 1 1)
   runScenario "version_pass_survives_main_move" 4 ["lint", "test", "sec"] [] [
     ok (.enqueue (.land 1 1) 0),
-    ok (.verdict "lint" (.ver 1 1) .pass),
-    ok (.verdict "test" cand1 .pass),
+    ok (.verdict "lint" (.ver 1 1) (some .pass)),
+    ok (.verdict "test" cand1 (some .pass)),
     ok (.advance 1 none),
-    ok (.verdict "test" cand2 .pass),
-    ok (.verdict "sec" cand2 .pass)
+    ok (.verdict "test" cand2 (some .pass)),
+    ok (.verdict "sec" cand2 (some .pass))
   ]
 
 /-- 5. Late verdicts on obsolete candidate (both `pass` and `fail`) and nonexistent commit are ignored (`used = false`). -/
@@ -71,10 +71,10 @@ def sc5LateOldCandIgnored : String :=
   runScenario "late_old_cand_verdict_ignored" 5 ["ci"] [] [
     ok (.enqueue (.land 1 1) 0),
     ok (.advance 1 none),
-    ok (.verdict "ci" cand1 .pass),
-    ok (.verdict "ci" cand1 .fail),
-    ok (.verdict "ci" (.bogus 99) .pass),
-    ok (.verdict "ci" cand2 .pass)
+    ok (.verdict "ci" cand1 (some .pass)),
+    ok (.verdict "ci" cand1 (some .fail)),
+    ok (.verdict "ci" (.bogus 99) (some .pass)),
+    ok (.verdict "ci" cand2 (some .pass))
   ]
 
 /-- 6. In-place version replacement keeps entry id, position, and `enqueued` time, rebuilds candidate, clears old candidate verdict. -/
@@ -84,9 +84,9 @@ def sc6ReplaceInPlace : String :=
   runScenario "replace_in_place_version" 6 ["ci"] [] [
     ok (.enqueue (.land 1 1) 0),
     ok (.enqueue (.land 2 1) 1),
-    ok (.verdict "ci" cand1v1 .pending),
+    ok (.verdict "ci" cand1v1 (some .pending)),
     ok (.enqueue (.land 1 2) 2),
-    ok (.verdict "ci" cand1v2 .pass)
+    ok (.verdict "ci" cand1v2 (some .pass))
   ]
 
 /-- 7. Older version refused both while a newer version is queued and after a newer version landed; same landed version is idempotent. -/
@@ -95,7 +95,7 @@ def sc7OlderRefused : String :=
   runScenario "older_version_refused" 7 ["ci"] [] [
     ok (.enqueue (.land 1 2) 0),
     ok (.enqueue (.land 1 1) 1),
-    ok (.verdict "ci" cand1 .pass),
+    ok (.verdict "ci" cand1 (some .pass)),
     ok (.enqueue (.land 1 1) 2),
     ok (.enqueue (.land 1 2) 3)
   ]
@@ -107,8 +107,8 @@ def sc8CancelThenPass : String :=
     ok (.enqueue (.land 1 1) 0),
     ok (.cancel 1 (some 2)),
     ok (.cancel 1 (some 1)),
-    ok (.verdict "ci" cand1 .pass),
-    ok (.verdict "ci" (.ver 1 1) .pass),
+    ok (.verdict "ci" cand1 (some .pass)),
+    ok (.verdict "ci" (.ver 1 1) (some .pass)),
     ok (.enqueue (.land 2 1) 1),
     ok (.cancelChange 2)
   ]
@@ -154,8 +154,8 @@ def sc12BehindLandsFirst : String :=
   runScenario "behind_lands_first" 12 ["ci"] [] [
     ok (.enqueue (.land 1 1) 0),
     ok (.enqueue (.land 2 1) 1),
-    ok (.verdict "ci" cand2 .pass),
-    ok (.verdict "ci" cand1b .pass)
+    ok (.verdict "ci" cand2 (some .pass)),
+    ok (.verdict "ci" cand1b (some .pass))
   ]
 
 /-- 13. Revert a landed commit: lands revert, marks original landing reverted, refuses duplicate revert, and allows re-landing the reverted version. -/
@@ -166,7 +166,7 @@ def sc13RevertLanding : String :=
     ok (.enqueue (.land 1 1) 0),
     ok (.setChecks ["ci"]),
     ok (.enqueue (.revert l1) 1),
-    ok (.verdict "ci" revCand .pass),
+    ok (.verdict "ci" revCand (some .pass)),
     ok (.enqueue (.revert l1) 2),
     ok (.setChecks []),
     ok (.enqueue (.land 1 1) 3)
@@ -183,7 +183,7 @@ def sc14RollbackToCommit : String :=
     ok (.setChecks ["ci"]),
     ok (.enqueue (.rollback .init l1) 2),
     ok (.enqueue (.rollback .init l2) 3),
-    ok (.verdict "ci" rbCand .pass)
+    ok (.verdict "ci" rbCand (some .pass))
   ]
 
 /-- 15. Crashes between `ref_main` update and SQLite commit: explicit `reconcile` recovers a crashed landing, retrying crashed `advance` and crashed `verdict` finishes idempotently. -/
@@ -193,13 +193,57 @@ def sc15CrashAndReconcile : String :=
   let cand2 := mkCand ext1 2 (.land 2 1)
   runScenario "crash_between_ref_and_db" 15 ["ci"] [] [
     ok (.enqueue (.land 1 1) 0),
-    cr (.verdict "ci" cand1 .pass) (.passAt 0),
+    cr (.verdict "ci" cand1 (some .pass)) (.passAt 0),
     ok .reconcile,
     cr (.advance 1 none) .advanceRef,
     ok (.advance 1 none),
     ok (.enqueue (.land 2 1) 1),
-    cr (.verdict "ci" cand2 .pass) (.passAt 0),
-    ok (.verdict "ci" cand2 .pass)
+    cr (.verdict "ci" cand2 (some .pass)) (.passAt 0),
+    ok (.verdict "ci" cand2 (some .pass))
+  ]
+
+/-- 16. Withdraw verdict (`decision = null`): `waiting` (pending) -> withdraw back to `queued`
+(and repeat withdraw idempotently) -> `pass` -> lands. -/
+def sc16PendingClearThenPass : String :=
+  let cand1 := mkCand .init 1 (.land 1 1)
+  runScenario "pending_clear_then_pass_lands" 16 ["ci"] [] [
+    ok (.enqueue (.land 1 1) 0),
+    ok (.verdict "ci" cand1 (some .pending)),
+    ok (.verdict "ci" cand1 none),
+    ok (.verdict "ci" cand1 none),
+    ok (.verdict "ci" cand1 (some .pass))
+  ]
+
+/-- 17. Closed changes: `close` cancels active `land` and records change closed; further `land`
+enqueues return `closed` without changing state; `close` is idempotent; `revert` of a closed
+change's landing still succeeds and does not reopen the change. -/
+def sc17ClosedChangeRefused : String :=
+  let l1 := mkCand .init 1 (.land 1 1)
+  runScenario "closed_change_refused" 17 [] [] [
+    ok (.enqueue (.land 1 1) 0),
+    ok (.setChecks ["ci"]),
+    ok (.enqueue (.land 2 1) 1),
+    ok (.cancelChange 2),
+    ok (.enqueue (.land 2 1) 2),
+    ok (.cancelChange 1),
+    ok (.cancelChange 1),
+    ok (.enqueue (.land 1 1) 3),
+    ok (.setChecks []),
+    ok (.enqueue (.revert l1) 4),
+    ok (.enqueue (.land 1 1) 5)
+  ]
+
+/-- 18. Rollback whose range has matching content and no live landings (only a landing and its
+revert) ends as `noop` (and repeat is idempotent); nonexistent `expect.main` returns `changed_expect`. -/
+def sc18RollbackEmptyNoop : String :=
+  let l1 := mkCand .init 1 (.land 1 1)
+  let r1 := mkCand l1 2 (.revert l1)
+  runScenario "rollback_empty_noop" 18 [] [] [
+    ok (.enqueue (.land 1 1) 0),
+    ok (.enqueue (.revert l1) 1),
+    ok (.enqueue (.rollback .init r1) 2),
+    ok (.enqueue (.rollback .init r1) 2),
+    ok (.enqueue (.rollback .init (.bogus 1)) 3)
   ]
 
 /-! ## Fixed-seed pseudo-random scenarios (12 traces) -/
@@ -225,8 +269,9 @@ def seededScenario (seed : Nat) : String := Id.run do
   if hasConflict then
     rules := rules ++ [{ main := none, kind := .land 4 1, outcome := .conflict }]
   if hasNoop then
-    rules := rules ++ [{ main := none, kind := .land 4 2, outcome := .noop }]
-  let mf := evalMergeRules rules
+    let noopVer := if hasConflict then 2 else 1
+    rules := rules ++ [{ main := none, kind := .land 4 noopVer, outcome := .noop }]
+  let mf := contentMergeFn rules
   let nSteps := 12 + pick x 7  -- 12..18 steps
   x := nextRng x
 
@@ -262,7 +307,8 @@ def seededScenario (seed : Nat) : String := Id.run do
         let x2 := nextRng x1
         let curV := nextVer[ch]!
         let v :=
-          if curV > 1 && pick x2 5 == 0 then curV - 1  -- duplicate or older!
+          if ls.state.closed.contains ch && curV > 1 then curV - 1  -- already-published version on closed change
+          else if curV > 1 && pick x2 5 == 0 then curV - 1  -- duplicate or older!
           else curV
         return (Act.enqueue (.land ch v) stepIdx, none)
       else if roll < 64 && !ls.state.wanted.isEmpty && !ls.state.required.isEmpty then
@@ -274,10 +320,11 @@ def seededScenario (seed : Nat) : String := Id.run do
           let x2 := nextRng x1
           let by_ := (ls.state.required[pick x2 ls.state.required.length]?).getD "ci"
           let x3 := nextRng x2
-          let dec : Decision := match pick x3 6 with
-            | 0 | 1 | 2 => .pass
-            | 3 | 4     => .pending
-            | _         => .fail
+          let dec : Option Decision := match pick x3 7 with
+            | 0 | 1 | 2 => some .pass
+            | 3 | 4     => some .pending
+            | 5         => none
+            | _         => some .fail
           let x4 := nextRng x3
           let targetRoll := pick x4 10
           let target : Commit :=
@@ -292,16 +339,26 @@ def seededScenario (seed : Nat) : String := Id.run do
               | some sc => sc
               | none    => .bogus stepIdx
           let x5 := nextRng x4
-          let cp? := if dec == .pass && pick x5 6 == 0 then some (.passAt 0) else none
-          return (Act.verdict by_ target dec, cp?)
+          let act := Act.verdict by_ target dec
+          let cp? :=
+            if dec == some .pass && pick x5 6 == 0 then
+              let sCr := stepCrash mf ls.state act (.passAt 0)
+              if sCr.refChain != sCr.dbChain then some (.passAt 0) else none
+            else none
+          return (act, cp?)
       else if roll < 74 then
         -- External advance (occasionally crashing at `advanceRef`).
         let x1 := nextRng x
         let useExp := pick x1 2 == 0
         let exp := if useExp then some (dbMain ls.state) else none
         let x2 := nextRng x1
-        let cp? := if pick x2 5 == 0 then some .advanceRef else none
-        return (Act.advance nextExt exp, cp?)
+        let act := Act.advance nextExt exp
+        let cp? :=
+          if pick x2 5 == 0 then
+            let sCr := stepCrash mf ls.state act .advanceRef
+            if sCr.refChain != sCr.dbChain then some .advanceRef else none
+          else none
+        return (act, cp?)
       else if roll < 82 && !ls.state.wanted.isEmpty then
         -- Cancel by entry id or close change.
         let x1 := nextRng x
@@ -342,7 +399,7 @@ def seededScenario (seed : Nat) : String := Id.run do
     x := nextRng (nextRng (nextRng x))
     match act with
     | .enqueue (.land ch v) _ =>
-      if ch < nextVer.size && v >= nextVer[ch]! then
+      if !ls.state.closed.contains ch && ch < nextVer.size && v >= nextVer[ch]! then
         nextVer := nextVer.set! ch (v + 1)
     | .advance eid _ =>
       if eid >= nextExt then
@@ -380,7 +437,10 @@ def main : IO Unit := do
     sc12BehindLandsFirst,
     sc13RevertLanding,
     sc14RollbackToCommit,
-    sc15CrashAndReconcile
+    sc15CrashAndReconcile,
+    sc16PendingClearThenPass,
+    sc17ClosedChangeRefused,
+    sc18RollbackEmptyNoop
   ] do
     IO.println line
   for seed in [100:112] do

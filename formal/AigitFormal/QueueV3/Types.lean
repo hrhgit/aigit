@@ -133,8 +133,8 @@ abbrev Verdicts := CheckName → Commit → Option Decision
 
 def emptyVerdicts : Verdicts := fun _ _ => none
 
-def setVerdict (v : Verdicts) (by_ : CheckName) (c : Commit) (d : Decision) : Verdicts :=
-  fun b x => if b == by_ && x == c then some d else v b x
+def setVerdict (v : Verdicts) (by_ : CheckName) (c : Commit) (d : Option Decision) : Verdicts :=
+  fun b x => if b == by_ && x == c then d else v b x
 
 def delCommitVerdicts (v : Verdicts) (c : Commit) : Verdicts :=
   fun b x => if x == c then none else v b x
@@ -221,6 +221,8 @@ structure State where
   landings : List LandingRec := []
   /-- Landing commits that have been reverted, oldest first. -/
   reverted : List Commit := []
+  /-- Changes that have been closed (`close`); new `land` enqueues for them are refused. -/
+  closed   : List ChangeId := []
   /-- Next fresh entry id (starts at 1). -/
   nextId   : EntryId := 1
 
@@ -354,7 +356,7 @@ inductive Act where
   | enqueue (req : EnqReq) (at_ : Nat)
   | cancel (id : EntryId) (expectVer : Option VerSeq)
   | cancelChange (change : ChangeId)
-  | verdict (by_ : CheckName) (commit : Commit) (dec : Decision)
+  | verdict (by_ : CheckName) (commit : Commit) (dec : Option Decision)
   | advance (extId : ExtId) (expectMain : Option Commit)
   | setChecks (required : List CheckName)
   | reconcile

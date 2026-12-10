@@ -119,10 +119,18 @@ import AigitFormal
 #print axioms QueueV3.outcome_unique
 #print axioms QueueV3.outcome_immutable
 #print axioms QueueV3.canceled_never_lands
+#print axioms QueueV3.closed_change_no_new_landings
+#print axioms QueueV3.after_close_no_new_landings
 #print axioms QueueV3.cancel_idemp
 #print axioms QueueV3.cancelChange_idemp
 #print axioms QueueV3.verdict_idemp
 #print axioms QueueV3.verdict_crash_retry
+#print axioms QueueV3.verdict_clear_idemp
+#print axioms QueueV3.verdict_clear_crash_retry
+#print axioms QueueV3.verdict_clear_entry_same_as_never_spoken
+#print axioms QueueV3.verdict_speak_then_clear_pass
+#print axioms QueueV3.verdict_clear_pass_same_as_never_spoken
+#print axioms QueueV3.verdict_pending_then_clear_eq
 #print axioms QueueV3.advance_idemp
 #print axioms QueueV3.advance_crash_retry
 #print axioms QueueV3.enqueue_idemp
@@ -141,3 +149,7 @@ import AigitFormal
 #print axioms QueueV3.stepL_step
 #print axioms QueueV3.runL_reachable
 #print axioms QueueV3.runL_init_inv
+#print axioms QueueV3.contentMergeFn_empty_rollback_noop
+#print axioms QueueV3.contentMergeFn_ext_rollback_ok
+#print axioms QueueV3.contentMergeFn_revert_superseded_conflicts
+#print axioms QueueV3.contentMergeFn_runL_inv

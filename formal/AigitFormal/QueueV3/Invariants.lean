@@ -103,6 +103,11 @@ theorem appendUnique_mem [BEq α] [LawfulBEq α] {xs : List α} {a x : α} :
       · exact hx
       · exact List.contains_iff_mem.1 h
 
+theorem appendUnique_self [BEq α] [LawfulBEq α] {xs : List α} {a : α} (h : a ∈ xs) :
+    appendUnique xs a = xs := by
+  unfold appendUnique
+  simp [h]
+
 theorem appendUniqueAll_mem [BEq α] [LawfulBEq α] :
     ∀ {xs ys : List α} {x : α}, x ∈ appendUniqueAll xs ys ↔ x ∈ xs ∨ x ∈ ys
   | _, [], _ => by simp [appendUniqueAll]
@@ -230,6 +235,7 @@ structure Inv (s : State) : Prop where
     (∀ l, e.kind = .revert l → l ∈ s.dbChain) ∧
     (∀ to up, e.kind = .rollback to up → to ∈ s.dbChain ∧ up ∈ s.dbChain)
   reverted_on_dbChain : ∀ r ∈ s.reverted, r ∈ s.dbChain
+  closed_no_active_land : ∀ ch ∈ s.closed, ∀ e ∈ s.wanted, ∀ v, e.kind ≠ .land ch v
 
 theorem Inv.db_strict_depth {s : State} (h : Inv s) : StrictDepth s.dbChain := by
   have hsd := h.ref_strict_depth
@@ -313,5 +319,6 @@ theorem Inv.init (req : List CheckName) : Inv (initState req) where
   outcomes_landed_on_db := by simp [initState]
   active_targets_on_db := by simp [initState]
   reverted_on_dbChain := by simp [initState]
+  closed_no_active_land := by simp [initState]
 
 end QueueV3

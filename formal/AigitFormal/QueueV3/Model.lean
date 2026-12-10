@@ -240,7 +240,8 @@ def replaceInPlace (ch : ChangeId) (v : VerSeq) (verds : Verdicts) :
 def mutateEnqueue (req : EnqReq) (at_ : Nat) (s : State) : State :=
   match req with
   | .land c v =>
-    if s.wanted.any (fun e => e.kind == .land c v) then s
+    if s.closed.contains c then s
+    else if s.wanted.any (fun e => e.kind == .land c v) then s
     else if isLiveLanded s c v then s
     else if hasNewerActiveOrLive s c v then s
     else
@@ -320,9 +321,10 @@ def cancelByChange (ch : ChangeId) (curMain : Commit) (verds : Verdicts) :
       let (ended, rest, v') := cancelByChange ch curMain verds es
       (ended, e :: rest, v')
 
-/-- Apply the DB write of `verdict`: only persists for versions, main commits, and active
-candidates; obsolete/nonexistent commits are accepted (`used = false`) without polluting state. -/
-def mutateVerdict (by_ : CheckName) (c : Commit) (dec : Decision) (s : State) : State :=
+/-- Apply the DB write of `verdict` (setting `some d` or withdrawing with `none`): only
+persists for versions, main commits, and active candidates; obsolete/nonexistent commits are
+accepted (`used = false`) without polluting state. -/
+def mutateVerdict (by_ : CheckName) (c : Commit) (dec : Option Decision) (s : State) : State :=
   if isVerdictTarget s c then { s with verdicts := setVerdict s.verdicts by_ c dec } else s
 
 /-! ## Top-level transition relations: normal `step` and crash `stepCrash` -/
@@ -341,10 +343,12 @@ def step (mf : MergeFn) (s : State) : Act → State
     | some en => { s1 with wanted := wanted', verdicts := v', outcomes := s1.outcomes ++ [en] }
   | .cancelChange ch =>
     let s1 := reconcile mf s
+    let closed' := appendUnique s1.closed ch
     let (ended, wanted', v') := cancelByChange ch (dbMain s1) s1.verdicts s1.wanted
     match ended with
-    | none    => s1
-    | some en => { s1 with wanted := wanted', verdicts := v', outcomes := s1.outcomes ++ [en] }
+    | none    => { s1 with closed := closed' }
+    | some en =>
+      { s1 with wanted := wanted', verdicts := v', outcomes := s1.outcomes ++ [en], closed := closed' }
   | .verdict by_ c dec =>
     let s1 := pass mf (reconcile mf s)
     pass mf (mutateVerdict by_ c dec s1)

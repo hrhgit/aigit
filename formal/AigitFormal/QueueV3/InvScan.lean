@@ -117,6 +117,8 @@ theorem scanInv_end_entry {s : State} {keptRev rest : List Entry} {e : Entry}
       · exact absurd hc (hnotLand c)
     active_targets_on_db := fun x hx => hinv.active_targets_on_db x (hsub x hx)
     reverted_on_dbChain := hinv.reverted_on_dbChain
+    closed_no_active_land := fun ch hch x hx v =>
+      hinv.closed_no_active_land ch hch x (hsub x hx) v
   }
   refine ⟨hinvNew, href, ?_⟩
   intro y hy
@@ -302,6 +304,11 @@ theorem scanInv_ensureCand {mf : MergeFn} {s : State} {keptRev rest : List Entry
             · exact hinv.active_targets_on_db e he_mem
             · exact hinv.active_targets_on_db x (hsub_other x (Or.inr hx))
           reverted_on_dbChain := hinv.reverted_on_dbChain
+          closed_no_active_land := fun ch hch x hx v => by
+            rcases (hmem_iff x).1 hx with hx | rfl | hx
+            · exact hinv.closed_no_active_land ch hch x (hsub_other x (Or.inl hx)) v
+            · exact hinv.closed_no_active_land ch hch e he_mem v
+            · exact hinv.closed_no_active_land ch hch x (hsub_other x (Or.inr hx)) v
         }
         refine ⟨hinvNew, href, ?_⟩
         intro y hy
@@ -514,6 +521,7 @@ theorem passScan_inv (mf : MergeFn) :
             outcomes_landed_on_db := hinv1.outcomes_landed_on_db
             active_targets_on_db := hinv1.active_targets_on_db
             reverted_on_dbChain := hinv1.reverted_on_dbChain
+            closed_no_active_land := hinv1.closed_no_active_land
           }
           exact ⟨hcr_inv, hcr_ref, hisC, rfl, rfl, rfl, rfl, rfl, by simp⟩
 

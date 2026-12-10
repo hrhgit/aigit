@@ -148,7 +148,7 @@ private theorem dbCandsRecorded_step (mf : MergeFn) {s : State} (hinv : Inv s)
       | some en =>
         dsimp only
         exact dbCandsRecorded_of_same_db hr1 rfl
-          ⟨fun _ h => h, ⟨[en], rfl⟩, ⟨[], by simp⟩, fun _ h => h⟩
+          ⟨fun _ h => h, ⟨[en], rfl⟩, ⟨[], by simp⟩, fun _ h => h, fun _ h => h⟩
   | cancelChange ch =>
     have hr1 := dbCandsRecorded_reconcile mf hinv hrec
     dsimp only [step]
@@ -160,7 +160,8 @@ private theorem dbCandsRecorded_step (mf : MergeFn) {s : State} (hinv : Inv s)
       | some en =>
         dsimp only
         exact dbCandsRecorded_of_same_db hr1 rfl
-          ⟨fun _ h => h, ⟨[en], rfl⟩, ⟨[], by simp⟩, fun _ h => h⟩
+          ⟨fun _ h => h, ⟨[en], rfl⟩, ⟨[], by simp⟩, fun _ h => h,
+           fun _ h => appendUnique_mem.2 (Or.inl h)⟩
   | verdict by_ c dec =>
     obtain ⟨h1, href1⟩ := reconcile_inv mf hinv
     have hr1 := dbCandsRecorded_reconcile mf hinv hrec

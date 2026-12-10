@@ -1,7 +1,7 @@
-import AigitFormal.QueueV3.Trace
+import AigitFormal.QueueV3.ContentModel
 
 /-!
-# JSON serialization and merge-rule helpers for `queue-v3-golden.jsonl`
+# JSON serialization helpers for `queue-v3-golden.jsonl`
 
 Encodes `QueueV3` actions, merge rules, and post-step observations using the field names from
 `docs/plan-interface.md` (`entry`, `kind`, `change`, `version`, `enqueued`, `state`, `candidate`,
@@ -9,20 +9,6 @@ Encodes `QueueV3` actions, merge rules, and post-step observations using the fie
 -/
 
 namespace QueueV3
-
-/-- One declarative override in a scenario's `MergeFn` (default outcome is `.ok`). -/
-structure MergeRule where
-  main    : Option Commit := none
-  kind    : EntryKind
-  outcome : MergeOutcome
-deriving Repr, DecidableEq
-
-/-- Evaluate a finite list of `MergeRule`s into a deterministic `MergeFn`. -/
-def evalMergeRules (rules : List MergeRule) : MergeFn := fun m k =>
-  match rules.find? (fun r =>
-      (match r.main with | none => true | some rm => rm == m) && r.kind == k) with
-  | some r => r.outcome
-  | none   => .ok
 
 /-- Short, injective (on any linear main chain) symbolic label for a `Commit`. -/
 def commitLabel : Commit → String
@@ -56,10 +42,17 @@ def optCommitJson : Option Commit → String
 def strListJson (xs : List String) : String :=
   "[" ++ ",".intercalate (xs.map strJson) ++ "]"
 
+def natListJson (xs : List Nat) : String :=
+  "[" ++ ",".intercalate (xs.map toString) ++ "]"
+
 def decisionName : Decision → String
   | .pass    => "pass"
   | .fail    => "fail"
   | .pending => "pending"
+
+def optDecisionJson : Option Decision → String
+  | none   => "null"
+  | some d => strJson (decisionName d)
 
 def aboutName : VerdictAbout → String
   | .candidate => "candidate"
@@ -111,7 +104,7 @@ def actBodyJson : Act → String
   | .verdict by_ c dec =>
     "\"op\":\"verdict\",\"by\":" ++ strJson by_ ++
     ",\"commit\":" ++ strJson (commitLabel c) ++
-    ",\"decision\":" ++ strJson (decisionName dec)
+    ",\"decision\":" ++ optDecisionJson dec
   | .advance eid none =>
     s!"\"op\":\"advance\",\"ext_id\":{eid}"
   | .advance eid (some m) =>
@@ -180,6 +173,7 @@ def obsJson (s : State) (sm : StepMeta) : String :=
   "{\"main\":" ++ strJson (commitLabel (dbMain s)) ++
   ",\"ref_main\":" ++ strJson (commitLabel (refMain s)) ++
   ",\"required\":" ++ strListJson s.required ++
+  ",\"closed\":" ++ natListJson s.closed ++
   ",\"queue\":" ++ q ++
   ",\"ended\":" ++ ended ++
   ",\"landings\":" ++ lands ++
@@ -187,10 +181,10 @@ def obsJson (s : State) (sm : StepMeta) : String :=
   ",\"step_note\":" ++ strJson sm.note ++
   ",\"used\":" ++ optBoolJson sm.used ++ "}"
 
-/-- Run a static script of steps through `stepL` and format the complete JSONL scenario record. -/
+/-- Run a static script of steps through `stepL` (using `contentMergeFn`) and format JSONL. -/
 def runScenario (name : String) (seed : Nat) (req0 : List CheckName)
     (rules : List MergeRule) (steps : List (Act × Option CrashPoint)) : String := Id.run do
-  let mf := evalMergeRules rules
+  let mf := contentMergeFn rules
   let mut ls := initL req0
   let mut obs : Array String := #[]
   for (act, cp?) in steps do
