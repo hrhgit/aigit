@@ -1,6 +1,6 @@
 //! Word delivery, single completion predicate `Word::finished()`, pure premise
 //! staleness checks, dynamically computed alarms (no `inbox.alarms`), and
-//! unified `is_idle_without_work` across `caught_up` and `status`.
+//! `is_idle_without_work` skipping new `caught-up` notes on idle directories.
 
 mod common;
 

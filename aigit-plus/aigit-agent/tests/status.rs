@@ -1,9 +1,9 @@
 //! `aigit-agent status` top-level alarm attribution, current-directory-first
-//! ordering, and dormant workdir `caught-up` hiding.
+//! ordering, and state-file vs `status` consistency for undelivered notes.
 
 mod common;
 
-use common::{Scene, undelivered, wait_for};
+use common::{Scene, undelivered};
 use serde_json::Value;
 use std::fs;
 use std::process::Command;
@@ -103,36 +103,121 @@ fn status_top_level_alarms_keep_plain_text_and_prioritize_current_dir() {
     }
 }
 
-/// Dormant workdir without `SessionEnd` or `idle` must hide `caught-up` in
-/// `status` once it has no open change and has been quiet past `alarmAfter`,
-/// while still warning if the agent resumes and edits without re-reading.
+fn run_status_text(scene: &Scene, dir: &str) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_aigit-agent"));
+    cmd.current_dir(scene.dir(dir)).arg("status");
+    scene.env(&mut cmd);
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn count_pending_in_state(state: &Value) -> usize {
+    state["inbox"]["notes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| {
+            let todo = n["todo"].as_bool().unwrap_or(false);
+            let once = n["once"].as_bool().unwrap_or(false);
+            let paths = n["paths"].as_array().map_or(0, Vec::len);
+            if todo || once || paths == 0 {
+                return n["said"].is_null();
+            }
+            let told: Vec<&str> = n["told"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            n["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|p| !told.contains(&p))
+        })
+        .count()
+}
+
+/// A `caught-up` note hung in `inbox.notes` is still delivered on the next turn
+/// when the agent touches that file, so `aigit agent status` (both `--json`
+/// `held` and text count) must match the number of pending notes in the state
+/// file even after the turn ends idle or stays quiet past `alarmAfter`.
 #[test]
-fn dormant_workdir_without_session_end_or_idle_hides_caught_up_in_status() {
-    let scene = Scene::new("dormant-caught-up", &["a", "b"]);
-    scene.config("aigit-agent.alarmAfter", "3600");
-
-    scene.read_file("b", "sb", "g.txt");
-    scene.edit("a", "sa", "g.txt", "from a\n");
-    assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    common::wait_caught_up(&scene, "b", "g.txt", "from a\n");
-    scene.prompt("b", "sb");
-    assert!(
-        undelivered(&scene, "b")
-            .iter()
-            .any(|h| h["key"] == "caught-up"),
-        "active session must initially show caught-up"
-    );
-
+fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_delivery() {
+    let scene = Scene::new("status-state-consistency", &["a", "b"]);
     scene.config("aigit-agent.alarmAfter", "1");
-    wait_for(
-        "dormant workdir without SessionEnd/idle hides stale caught-up",
-        || undelivered(&scene, "b").is_empty(),
+
+    // `a` reads `f.txt`; `b` updates `f.txt` and lands; `a` catches up.
+    scene.session_start("a", "sa");
+    scene.read_file("a", "sa", "f.txt");
+    scene.edit("b", "sb", "f.txt", "one\nfrom b\nthree\n");
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    common::wait_caught_up(&scene, "a", "f.txt", "one\nfrom b\nthree\n");
+
+    // `a` edits an unrelated file `g.txt`: hangs `caught-up(f.txt)` without delivering it.
+    assert!(
+        Scene::said(&scene.edit("a", "sa", "g.txt", "edit g\n")).is_empty(),
+        "editing unrelated g.txt must not deliver caught-up(f.txt)"
+    );
+    // Turn ends and lands `g.txt` cleanly -> `a` becomes idle with no open change.
+    assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
+    assert_eq!(scene.state("a")["session"]["idle"]["state"], "idle");
+
+    // Wait past `alarmAfter` (1s) so `is_idle_without_work` would also trigger by time.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    // Also attach a second pending note via `tell` on `g.txt` -> 2 pending notes in state file.
+    scene.agent(
+        &scene.dir("a"),
+        &[
+            "tell",
+            "--key",
+            "extra-note",
+            "--path",
+            "g.txt",
+            "--text",
+            "补充提示",
+        ],
     );
 
-    // Resuming later and editing g.txt without re-reading still warns.
-    let said = Scene::said(&scene.edit("b", "sb", "g.txt", "from a\nb edit\n"));
+    let pending_in_file = count_pending_in_state(&scene.state("a"));
+    assert_eq!(pending_in_file, 2, "state={}", scene.state("a"));
+    let held = undelivered(&scene, "a");
+    assert_eq!(held.len(), pending_in_file, "held={held:?}");
+    assert!(
+        held.iter().any(|h| h["key"] == "caught-up"),
+        "idle status must still report caught-up stored in inbox.notes: {held:?}"
+    );
+    let txt = run_status_text(&scene, "a");
+    assert!(
+        txt.contains("2 条话没送"),
+        "text status must match state file pending count (2):\n{txt}"
+    );
+
+    // Next turn: touching `f.txt` still delivers `caught-up`, dropping count from 2 to 1.
+    let said = Scene::said(&scene.edit("a", "sa", "f.txt", "one\nfrom b\nthree\nedit a\n"));
     assert!(
         said.contains("刚被主干的新内容改过"),
-        "resumed session must still be warned on edit: {said}"
+        "caught-up must still be delivered on the next turn: {said}"
+    );
+    assert_eq!(count_pending_in_state(&scene.state("a")), 1);
+    assert_eq!(undelivered(&scene, "a").len(), 1);
+    let txt1 = run_status_text(&scene, "a");
+    assert!(
+        txt1.contains("1 条话没送"),
+        "text status must drop to 1 after caught-up delivery:\n{txt1}"
+    );
+
+    // SessionEnd drops remaining plain notes in the state file; status drops to 0.
+    scene.session_end("a", "sa");
+    assert_eq!(count_pending_in_state(&scene.state("a")), 0);
+    assert!(undelivered(&scene, "a").is_empty());
+    let txt0 = run_status_text(&scene, "a");
+    assert!(
+        txt0.contains("0 条话没送"),
+        "text status must drop to 0 after SessionEnd:\n{txt0}"
     );
 }

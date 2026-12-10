@@ -6,7 +6,6 @@
 //! directories that read or wrote the given paths.
 
 use super::alarms;
-use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
 use super::note::CORE;
@@ -159,8 +158,8 @@ fn is_installed(place: &Place) -> Result<bool, String> {
 
 /// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.
 /// In `AIGIT_IN_PLUGIN_STATUS=1` fast mode, only queries the kernel when some
-/// directory with an open change is ended, idle, has a pending landing-failure
-/// word, or has a dormant caught-up candidate so active worktrees stay O(0)
+/// directory with an open change is ended, idle, has an env-fault entry, or
+/// has a pending landing-failure/reverted note so active worktrees stay O(0)
 /// git subprocesses.
 fn fetch_kernel_views(
     place: &Place,
@@ -171,7 +170,6 @@ fn fetch_kernel_views(
         return None;
     }
     if fast_plugin {
-        let t = now();
         let needs_check = states.iter().any(|s| {
             if !s.landing.reverted.is_empty()
                 || s.inbox.notes.iter().any(|w| {
@@ -185,19 +183,9 @@ fn fetch_kernel_views(
             if s.repo.change.is_none() {
                 return false;
             }
-            if s.session.ended.is_some()
+            s.session.ended.is_some()
                 || s.session.idle.is_idle()
                 || s.landing.reported_env_entry.is_some()
-            {
-                return true;
-            }
-            let has_caught_up = s
-                .inbox
-                .notes
-                .iter()
-                .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
-            has_caught_up
-                && t.saturating_sub(s.session.last_hook) >= Config::load_for(place).alarm_after
         });
         if !needs_check {
             return None;
@@ -217,14 +205,6 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
     if !s.inbox.notes.iter().any(|w| !w.finished()) {
         return Vec::new();
     }
-    let has_caught_up = s
-        .inbox
-        .notes
-        .iter()
-        .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
-    let dormant_caught_up = has_caught_up
-        && (s.session.ended.is_some()
-            || s.is_idle_without_work(view, t, || Config::load_for(place).alarm_after));
     let wait = if s.inbox.notes.iter().any(|w| s.awaits(w)) {
         Config::load_for(place).wait
     } else {
@@ -236,7 +216,6 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
         if w.finished()
             || outcome::is_stale_landing_note(w, view)
             || reverted::is_stale_reverted_note(s, w, view)
-            || (dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key))
         {
             continue;
         }

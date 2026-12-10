@@ -486,10 +486,11 @@ impl DirState {
             .is_some_and(|e| e.kind == "land" && e.is_active())
     }
 
-    /// Single predicate shared by `caught_up` (skip writing) and `status` (hide
-    /// dormant `caught-up`): this directory has no unlanded work, no active
-    /// landing request, no main conflict, and the session is either idle or
-    /// quiet past a positive `alarm_after`.
+    /// Used by `caught_up` to skip writing new `caught-up` notes while this
+    /// directory has no unlanded work, no active landing request, no main
+    /// conflict, and the session is either idle or quiet past a positive
+    /// `alarm_after` (existing undelivered notes stay visible in `status`
+    /// because they will still be delivered on the next touch).
     pub fn is_idle_without_work(
         &self,
         view: Option<&LandingView>,

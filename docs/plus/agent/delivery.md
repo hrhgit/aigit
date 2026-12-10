@@ -49,7 +49,9 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   时按基线双侧归并排除本目录自有改动。该 agent 完整成功重读（`Tool::reads` 且
   `ok == Some(true)`）静默清掉该文件；部分成功重读（`Tool::read_ranges`）从 `PerFile::hunks`
   排除已读行段并重算剩余位置（全部覆盖则静默清掉）；更新时原地修改 `inbox.notes[i]`。
-  “目录闲着、没有在途改动”与 `status` 共用 `DirState::is_idle_without_work`。
+  目录闲着且没有未落地改动时（`DirState::is_idle_without_work`）跳过新挂 `caught-up`
+  （保留 `caught_told`，恢复干活后再算）；已经挂进状态文件、下一回合仍会送出的
+  `caught-up`，`status` 照常列出，直到读清、送出、文件删除或会话结束。
 - **和另一个未落地改动冲突（`peer:*`）**：与 `caught-up` 共用 `PerFile` + `told` 按文件投递，
   同一对方改动、同一文件只说一次；新重叠的文件只说新的，对方落地或不再重叠时撤掉。
   对方改动记着的目录就是本目录时（如被撤回重开的旧改动尚未收拢的短暂窗口）不挂不说。
