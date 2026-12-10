@@ -297,6 +297,7 @@ fn own_landing_after_unrelated_catch_up_excludes_own_lines_and_names_only_peer()
     let ch_a = repo_a["change"].as_str().unwrap();
     let v1_a = repo_a["version"].as_str().unwrap();
     let req = serde_json::json!({
+        "protocol": 2,
         "op": "enqueue",
         "kind": "land",
         "change": ch_a,

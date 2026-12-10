@@ -91,19 +91,21 @@ fn stale_versions_are_refused_and_helper_versions_adopted() {
 
     // A helper worked from the first version; the author has moved on since.
     let old = helper_version(&lab, &change, &v1, &base, "g.txt", "helped\n");
-    let refused =
-        lab.request(json!({"op": "publish", "change": change, "commit": old, "previous": v1}));
+    let refused = lab.request(json!({
+        "op": "publish", "change": change, "commit": old, "expect": {"latest": v1}
+    }));
     assert_eq!(refused.code, 1);
-    assert_eq!(refused.json["error"], "stale");
+    assert_eq!(refused.json["error"], "changed");
     assert_eq!(refused.json["data"]["latest"], v2);
     assert_eq!(lab.ok(&lab.repo(), &["show", &change])["versions"], 2);
 
     // Worked from the newest version: accepted.
     let good = helper_version(&lab, &change, &v2, &base, "g.txt", "helped\n");
-    let accepted =
-        lab.request(json!({"op": "publish", "change": change, "commit": good, "previous": v2}));
+    let accepted = lab.request(json!({
+        "op": "publish", "change": change, "commit": good, "expect": {"latest": v2}
+    }));
     assert_eq!(accepted.code, 0, "{}", accepted.out);
-    assert_eq!(accepted.json["version"]["seq"], 3);
+    assert_eq!(accepted.json["latest"]["seq"], 3);
 
     // The author meanwhile edited something else; sync brings the helper's work in.
     lab.set_line(&w, "f.txt", 9, "nine");
@@ -315,8 +317,9 @@ fn a_helpers_version_is_not_taken_for_ones_own() {
     let v1 = shown["version"]["commit"].as_str().unwrap().to_string();
     let base = lab.main();
     let helped = helper_version(&lab, &change, &v1, &base, "g.txt", "helped\n");
-    let accepted =
-        lab.request(json!({"op": "publish", "change": change, "commit": helped, "previous": v1}));
+    let accepted = lab.request(json!({
+        "op": "publish", "change": change, "commit": helped, "expect": {"latest": v1}
+    }));
     assert_eq!(accepted.code, 0, "{}", accepted.out);
 
     // The author's files are what the first version says: nothing new to record.
@@ -329,7 +332,7 @@ fn a_helpers_version_is_not_taken_for_ones_own() {
     // An edit made without the helper's version is refused, as it always was.
     lab.set_line(&w, "f.txt", 9, "nine");
     let refused = lab.run(&w, &["publish"], &[], None);
-    assert_eq!(refused.json["error"], "stale", "{}", refused.out);
+    assert_eq!(refused.json["error"], "changed", "{}", refused.out);
     assert_eq!(lab.ok(&lab.repo(), &["show", &change])["versions"], 2);
 
     // sync takes the helper's version into the files, then records the edit on top.
@@ -494,7 +497,7 @@ fn an_old_look_at_main_does_not_undo_what_was_recorded_since() {
                     ("AIGIT_NO_RUNNER", "1"),
                     ("AIGIT_TEST_PAUSE", pause.as_str()),
                 ],
-                Some(r#"{"op":"main"}"#),
+                Some(r#"{"protocol":2,"op":"main"}"#),
             )
         });
         lab.wait_until("the request to have begun to look", || {

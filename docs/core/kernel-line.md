@@ -23,12 +23,11 @@
 | `store.set_metas` | 1 | 记号 |
 | `store.dir` | 28 | 读 |
 | `store.main_branch` | 20 | 读 |
-| `store.machine_id` | 6 | 读 |
+| `store.machine_id` | 3 | 读 |
 | `store.changed_paths` | 6 | 读 |
 | `publish::VersionMeta` | 4 | 读 |
 | `store.change_versions` | 4 | 读 |
 | `events::last_event` | 2 | 读 |
-| `store.policy` | 3 | 读 |
 | `store.resolve_change` | 3 | 读 |
 | `events::scan_kinds` | 2 | 读 |
 | `events::Ask` | 1 | 读 |
@@ -45,7 +44,6 @@
 | `store::Store` | 176 | 步骤 |
 | `locks::LockGuard` | 12 | 步骤 |
 | `store.reconcile_for_write` | 5 | 步骤 |
-| `store.reconcile` | 3 | 步骤 |
 | `store::lock_at` | 4 | 步骤 |
 | `locks::check_not_held` | 3 | 步骤 |
 | `store.durable_to` | 2 | 步骤 |

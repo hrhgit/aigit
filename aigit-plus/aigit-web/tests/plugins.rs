@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 fn wait_landed(lab: &Lab, entry_id: i64) -> Value {
     let repo = lab.repo();
-    let entry_req = json!({"op": "entry", "entry": entry_id}).to_string();
+    let entry_req = json!({"protocol": 2, "op": "entry", "entry": entry_id}).to_string();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let (_, entry) = lab.try_aigit(&repo, &["request"], Some(&entry_req));
@@ -96,7 +96,7 @@ fn real_aigit_test_culprit_object_populates_culprit_landing_and_fixer() {
     // 再多改一行未落地内容，避免落地后 `catch_up` 把改动自动关掉（#30）。
     lab.write(&b, "keep-open.txt", "wip-2\n");
     let _ = lab.publish(&b);
-    let enq = json!({"op": "enqueue", "change": b_change, "version": b_ver, "message": "break"});
+    let enq = json!({"protocol": 2, "op": "enqueue", "change": b_change, "version": b_ver, "message": "break"});
     let (ok, enq_out) = lab.try_aigit(&repo, &["request"], Some(&enq.to_string()));
     assert!(ok, "enqueue 失败：{enq_out}");
     let _ = lab.aigit(&repo, &["queue", "run"]);
@@ -264,7 +264,7 @@ fn watch_events_kick_queue_run_uses_plugin_path() {
         .as_i64()
         .unwrap_or_else(|| panic!("缺 entry id：{}", enq.out));
 
-    let ask = json!({"op": "entry", "entry": entry_id}).to_string();
+    let ask = json!({"protocol": 2, "op": "entry", "entry": entry_id}).to_string();
     let final_entry = aigit_plugin_kit::testing::wait_for_ok(
         "watch 醒来踢起的 queue run 经 aigit.pluginPath 完成落地",
         || {

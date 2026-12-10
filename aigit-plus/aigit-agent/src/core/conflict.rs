@@ -194,8 +194,7 @@ fn fetch_opened_batch(
         if item["ok"] != true {
             continue;
         }
-        if let (Some(id), Some(seq)) = (item["id"].as_str(), item["change"]["opened_seq"].as_i64())
-        {
+        if let (Some(id), Some(seq)) = (item["id"].as_str(), item["opened_seq"].as_i64()) {
             cache_opened(state, id, seq);
         }
     }

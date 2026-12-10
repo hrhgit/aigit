@@ -17,12 +17,12 @@ fn opened_seq(lab: &Lab, change: &str) -> i64 {
     opened.unwrap()["seq"].as_i64().unwrap()
 }
 
-// 163. `latest` 带 `open: true` 一次给出所有开着的改动最新的一版；每项另有
-// `latest_landed`、`first_base`、`change.opened_seq`，带 `conflicts: true` 时有冲突；
-// 顶层 `main` 是读的那一刻的主干。`ids` 和 `open` 只能写一个。
+// 163. `changes` 带 `open: true` 一次给出所有开着的改动；每项另有
+// `latest_landed`、`first_base`、`opened_seq`；带 `with` 才给清单与 `dir`；
+// 顶层有 `main` 和 `last_event`。`ids`、`open: true`、`all: true` 三选一。
 #[test]
-fn latest_reads_every_open_change_at_once() {
-    let lab = Lab::new("latest-open");
+fn changes_reads_every_open_and_all_change_at_once() {
+    let lab = Lab::new("changes-open");
     let first_main = lab.main();
     let a = lab.connect("a");
     lab.set_line(&a, "f.txt", 2, "a two");
@@ -39,9 +39,12 @@ fn latest_reads_every_open_change_at_once() {
     lab.ok(&a, &["sync"]);
     let (ca, cb) = (lab.change(&a), lab.change(&b));
 
-    let r = lab.request(json!({"op": "latest", "open": true, "conflicts": true}));
+    let r = lab.request(json!({
+        "op": "changes", "open": true, "with": ["conflicts", "dir"]
+    }));
     assert_eq!(r.code, 0, "{}", r.out);
     assert_eq!(r.json["main"], lab.main(), "{}", r.out);
+    assert!(r.json["last_event"].as_i64().unwrap_or(0) > 0, "{}", r.out);
     let items = r.json["changes"].as_array().unwrap();
     // Only the open ones (c's closed when it landed), oldest first: in one
     // second, by id.
@@ -55,39 +58,75 @@ fn latest_reads_every_open_change_at_once() {
     let (ia, ib) = (item(&ca), item(&cb));
     assert_eq!(ia["latest_landed"], false);
     assert_eq!(ia["first_base"], first_main, "{ia}");
-    assert_eq!(ia["version"]["base"], lab.main(), "{ia}");
-    assert_eq!(ia["change"]["opened_seq"], opened_seq(&lab, &ca));
-    assert_eq!(ib["change"]["opened_seq"], opened_seq(&lab, &cb));
+    assert_eq!(ia["latest"]["base"], lab.main(), "{ia}");
+    assert_eq!(ia["opened_seq"], opened_seq(&lab, &ca));
+    assert_eq!(ib["opened_seq"], opened_seq(&lab, &cb));
     assert_eq!(ia["dir"]["gone"], false, "{ia}");
-    // What `status` says of the conflicts, `latest` says the same.
+    // What CLI `status` says of the conflicts, `changes` says the same.
     let conflicts = &ia["conflicts"];
     assert_eq!(conflicts[0]["with"], cb.as_str(), "{ia}");
     assert_eq!(conflicts[0]["opened_seq"], opened_seq(&lab, &cb), "{ia}");
     let st = lab.ok(&a, &["status"]);
     assert_eq!(st["status"]["conflicts"], *conflicts);
-    // Without `conflicts`, none.
-    let r = lab.request(json!({"op": "latest", "open": true}));
+    // Without `with`, optional sections are omitted while counts stay present.
+    let r = lab.request(json!({"op": "changes", "open": true}));
     let items = r.json["changes"].as_array().unwrap();
     assert!(
-        items.iter().all(|i| i.get("conflicts").is_none()),
+        items
+            .iter()
+            .all(|i| i.get("conflicts").is_none() && i.get("dir").is_none()),
         "{}",
         r.out
+    );
+    assert!(items.iter().all(|i| i["conflict_count"] == 1), "{}", r.out);
+
+    // `all: true` returns closed changes as well (c + a + b = 3).
+    let all = lab.request(json!({"op": "changes", "all": true}));
+    assert_eq!(all.code, 0, "{}", all.out);
+    assert_eq!(
+        all.json["changes"].as_array().unwrap().len(),
+        3,
+        "{}",
+        all.out
     );
 
     // A change whose newest version is on main: `latest_landed`, until it is reverted.
     lab.set_line(&b, "f.txt", 2, "a two");
     lab.ok(&b, &["land"]);
     lab.settle();
-    let r = lab.request(json!({"op": "latest", "ids": [cb]}));
+    let r = lab.request(json!({"op": "changes", "ids": [cb], "with": ["landings"]}));
     assert_eq!(r.json["changes"][0]["latest_landed"], true, "{}", r.out);
+    assert!(r.json["changes"][0]["last_landing"]["main_commit"].is_string());
+    assert_eq!(r.json["changes"][0]["landing_count"], 1);
     lab.ok(&lab.repo(), &["revert", &cb]);
     lab.settle();
-    let r = lab.request(json!({"op": "latest", "ids": [cb]}));
+    let r = lab.request(json!({"op": "changes", "ids": [cb], "with": ["landings"]}));
     assert_eq!(r.json["changes"][0]["latest_landed"], false, "{}", r.out);
+    assert!(r.json["changes"][0]["last_landing"].is_null());
+    assert_eq!(r.json["changes"][0]["landing_count"], 0);
+    assert_eq!(
+        r.json["changes"][0]["landings"].as_array().unwrap().len(),
+        1
+    );
+
+    // Same-snapshot `events` option works on `changes`.
+    let with_ev = lab.request(json!({
+        "op": "changes", "ids": [ca], "events": {"since": 0, "limit": 50}
+    }));
+    assert_eq!(with_ev.code, 0, "{}", with_ev.out);
+    assert!(with_ev.json["events"].is_array(), "{}", with_ev.out);
+    assert!(with_ev.json["next"].as_i64().is_some(), "{}", with_ev.out);
 
     for bad in [
-        json!({"op": "latest"}),
-        json!({"op": "latest", "open": true, "ids": [ca]}),
+        json!({"op": "changes"}),
+        json!({"op": "changes", "open": false}),
+        json!({"op": "changes", "all": false}),
+        json!({"op": "changes", "open": true, "ids": [ca]}),
+        json!({"op": "changes", "open": true, "all": true}),
+        json!({"op": "changes", "all": true, "ids": [ca]}),
+        json!({"op": "changes", "open": true, "with": ["nope"]}),
+        json!({"op": "changes", "open": true, "with": "dir"}),
+        json!({"op": "changes", "open": true, "events": "bad"}),
     ] {
         let r = lab.request(bad);
         assert_eq!(r.json["error"], "usage", "{}", r.out);
@@ -184,11 +223,11 @@ fn many_requests_on_one_stream() {
     // land before the stream is done (followups 145).
     let main = lab.main();
     let lines = [
-        json!({"op": "main"}).to_string(),
+        json!({"protocol": 2, "op": "main"}).to_string(),
         "not json".to_string(),
         String::new(),
-        json!({"op": "latest", "ids": [change]}).to_string(),
-        json!({"op": "enqueue", "change": change, "version": version}).to_string(),
+        json!({"protocol": 2, "op": "changes", "ids": [change], "with": ["dir"]}).to_string(),
+        json!({"protocol": 2, "op": "enqueue", "change": change, "version": version}).to_string(),
     ];
     let mut child = Command::new(env!("CARGO_BIN_EXE_aigit"))
         .args(["request", "--stream"])
@@ -217,8 +256,8 @@ fn many_requests_on_one_stream() {
     assert_eq!(said[0]["main"], main);
     assert_eq!(said[1]["ok"], false);
     assert_eq!(said[1]["error"], "usage");
-    assert_eq!(said[1]["protocol"], 1);
-    assert_eq!(said[2]["changes"][0]["version"]["commit"], version);
+    assert_eq!(said[1]["protocol"], 2);
+    assert_eq!(said[2]["changes"][0]["latest"]["commit"], version);
     assert_eq!(said[2]["changes"][0]["dir"]["gone"], false);
     let entry = said[3]["entry"].as_i64().unwrap().to_string();
     let r = lab.run(

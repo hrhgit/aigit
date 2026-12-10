@@ -264,7 +264,7 @@ fn fetch_versions(
                     out.insert(id.to_string(), Err(format!("{code}: {msg}")));
                     continue;
                 }
-                out.insert(id.to_string(), Ok(version_pair(&item["version"])));
+                out.insert(id.to_string(), Ok(version_pair(&item["latest"])));
             }
         }
         Err(e) => {

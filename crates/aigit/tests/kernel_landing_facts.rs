@@ -252,14 +252,14 @@ fn dirs_status_and_latest_queue_return_batch_state_in_one_read() {
     assert!(d3["change"].is_null());
     assert!(d3["status"].is_null());
 
-    // Direct `latest` with `"queue": true` matches.
-    let latest_run = lab.request(json!({"op": "latest", "ids": [c1, c2], "queue": true}));
+    // Direct `changes` with `"with": ["queue"]` matches.
+    let latest_run = lab.request(json!({"op": "changes", "ids": [c1, c2], "with": ["queue"]}));
     assert_eq!(latest_run.code, 0, "{} {}", latest_run.out, latest_run.err);
     let latest = latest_run.json;
     assert_eq!(latest["changes"][0]["queue"]["entry"], e1);
     assert_eq!(
-        latest["changes"][0]["last_landed"],
-        json!({"version": v1, "head": h1, "main": main1})
+        latest["changes"][0]["last_landing"],
+        json!({"version": v1, "head": h1, "main_commit": main1})
     );
     assert_eq!(latest["changes"][1]["queue"]["entry"], e2);
     assert_eq!(latest["changes"][1]["queue"]["state"], "rejected");

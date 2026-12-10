@@ -266,7 +266,10 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
             &format!("{version}:refs/aigit/v/{change}/{version}"),
         ],
     );
-    let ask_center = |req: Value| {
+    let ask_center = |mut req: Value| {
+        if let Some(m) = req.as_object_mut() {
+            m.entry("protocol").or_insert_with(|| json!(2));
+        }
         lab.run(
             &center,
             &["request"],
@@ -339,7 +342,10 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
         &c,
         &["request"],
         &[("AIGIT_NO_RUNNER", "1")],
-        Some(&json!({"op": "publish", "change": change, "commit": version}).to_string()),
+        Some(
+            &json!({"protocol": 2, "op": "publish", "change": change, "commit": version})
+                .to_string(),
+        ),
     );
     assert_eq!(published.code, 0, "{}", published.out);
     assert!(c_landed().is_none(), "no retroactive claims settle");

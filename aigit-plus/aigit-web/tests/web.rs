@@ -49,7 +49,7 @@ fn state_lists_each_dir_its_files_and_who_collides() {
     }
     // 别的机器上的一个改动：经请求接口记进来，目录在那台机器上。
     let (_, commit) = foreign_commit(&lab, &c);
-    let req = json!({"op": "publish", "change": "f".repeat(32), "commit": commit, "title": "far away",
+    let req = json!({"protocol": 2, "op": "publish", "change": "f".repeat(32), "commit": commit, "title": "far away",
         "dir": {"machine": "far-machine", "path": "/far/w", "git_dir": "worktrees/w", "id": "e".repeat(32)}});
     let (ok, r) = lab.try_aigit(&lab.repo(), &["request"], Some(&req.to_string()));
     assert!(ok, "{r}");
@@ -514,12 +514,15 @@ fn fresh_repo_with_zero_open_changes_reports_local_machine_id_and_separates_unkn
     let idle = lab.connect("idle");
     let (_, commit) = foreign_commit(&lab, &idle);
     // 手工经请求接口记进一个无 dir（未知机器）的改动。
-    let req =
-        json!({"op": "publish", "change": "f".repeat(32), "commit": commit, "title": "orphan"});
+    let req = json!({"protocol": 2, "op": "publish", "change": "f".repeat(32), "commit": commit, "title": "orphan"});
     let (ok, r) = lab.try_aigit(&lab.repo(), &["request"], Some(&req.to_string()));
     assert!(ok, "{r}");
 
-    let main_req = lab.try_aigit(&lab.repo(), &["request"], Some(r#"{"op":"main"}"#));
+    let main_req = lab.try_aigit(
+        &lab.repo(),
+        &["request"],
+        Some(r#"{"protocol":2,"op":"main"}"#),
+    );
     assert!(main_req.0, "{}", main_req.1);
     let want_machine = main_req.1["machine"]
         .as_str()

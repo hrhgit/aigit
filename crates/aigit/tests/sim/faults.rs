@@ -4,7 +4,6 @@ use crate::races::inject_pause_race;
 use crate::rng::{FaultPlan, HookPlan, KernelFailpoint, PowerCut, WorkdirFailpoint};
 use crate::runner::SimState;
 use rusqlite::Connection;
-use serde_json::json;
 use std::fs;
 use std::path::Path;
 
@@ -178,7 +177,6 @@ fn inject_workdir_fp(sim: &mut SimState, fp: WorkdirFailpoint) -> Result<(), Str
         WorkdirFailpoint::MergeFiles
         | WorkdirFailpoint::MergeIndex
         | WorkdirFailpoint::MergeHead => inject_merge_fp(sim, name),
-        WorkdirFailpoint::RequestBeforeRecord => inject_request_fp(sim, name),
     }
 }
 
@@ -215,47 +213,6 @@ fn inject_merge_fp(sim: &mut SimState, name: &str) -> Result<(), String> {
         ));
     }
     sim.log(format!("hit {name} (code 86) during sync on w{w_sync}"));
-    Ok(())
-}
-
-fn inject_request_fp(sim: &mut SimState, name: &str) -> Result<(), String> {
-    let wd = sim.ensure_live_wd(0);
-    sim.edit_private(wd, "fp-req-before");
-    let (change, ver) = sim.publish_wd(wd, false)?;
-    let req = json!({
-        "op": "enqueue",
-        "change": change,
-        "version": ver,
-        "message": "sim-req-fp",
-        "request_id": format!("sim-fp-{}", sim.seed),
-    });
-    let r = sim.lab.run(
-        &sim.lab.repo(),
-        &["request"],
-        &[("AIGIT_FAILPOINT", name), ("AIGIT_NO_RUNNER", "1")],
-        Some(&req.to_string()),
-    );
-    if r.code != 86 {
-        return Err(format!(
-            "expected failpoint {name} exit 86, got {}: {} {}",
-            r.code, r.out, r.err
-        ));
-    }
-    let replay1 = sim.lab.request(req.clone());
-    if replay1.code != 0 {
-        return Err(format!(
-            "replaying request after {name} failed: {} {}",
-            replay1.out, replay1.err
-        ));
-    }
-    let replay2 = sim.lab.request(req);
-    if replay2.code != 0 || replay2.json != replay1.json {
-        return Err(format!(
-            "idempotent replay mismatch: first={} second={}",
-            replay1.out, replay2.out
-        ));
-    }
-    sim.log(format!("hit {name} (code 86) and verified replay"));
     Ok(())
 }
 

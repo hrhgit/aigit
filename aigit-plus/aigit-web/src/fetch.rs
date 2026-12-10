@@ -96,7 +96,7 @@ impl Source {
             && let Ok(ran) = run_aigit(
                 &self.cwd,
                 &["request"],
-                Some(br#"{"op":"main"}"#),
+                Some(br#"{"protocol":2,"op":"main"}"#),
                 self.timeout,
             )
             && ran.ok

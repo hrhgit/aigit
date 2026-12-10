@@ -219,7 +219,14 @@ impl Lab {
         r.json
     }
 
-    pub fn request(&self, req: Value) -> Run {
+    pub fn request(&self, mut req: Value) -> Run {
+        if let Some(map) = req.as_object_mut() {
+            map.entry("protocol").or_insert_with(|| Value::from(2));
+        }
+        self.raw_request(req)
+    }
+
+    pub fn raw_request(&self, req: Value) -> Run {
         self.run(
             &self.repo(),
             &["request"],

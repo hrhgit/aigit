@@ -146,7 +146,7 @@ fn land(source: &Source, req: &Value) -> Result<Plan, String> {
         }
         Some(_) => hex(req, "version")?.to_string(),
     };
-    let input = json!({"op": "enqueue", "change": change, "version": version, "message": ""});
+    let input = json!({"protocol": 2, "op": "enqueue", "change": change, "version": version, "message": ""});
     let mut plan = Plan::new(vec!["request".into()], true);
     plan.command = format!("aigit request <<< '{input}'");
     plan.input = Some(input);
@@ -323,7 +323,7 @@ fn wait(source: &Source, mut entry: Value) -> Value {
     };
     let start = Instant::now();
     let mut kicked = Instant::now();
-    let ask = json!({"op": "entry", "entry": id}).to_string();
+    let ask = json!({"protocol": 2, "op": "entry", "entry": id}).to_string();
     while unsettled(&entry) && start.elapsed() < WAIT {
         if kicked.elapsed() > KICK_AFTER {
             kick(&source.cwd);

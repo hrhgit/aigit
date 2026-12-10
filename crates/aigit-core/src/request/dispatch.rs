@@ -1,5 +1,6 @@
 //! Read and write operation parsing and dispatch for JSON kernel requests.
 use super::PreparedWrite;
+use super::expect::Expect;
 use crate::error::{Error, Result, err};
 use crate::names::Who;
 use crate::store::{MAIN, Store};
@@ -48,25 +49,10 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
                 "last_event": last_event,
             }))
         }
-        "status" => {
-            store.reconcile()?;
-            let change = publish::resolve(&store.db, a.need("change")?)?;
-            match req.get("events") {
-                None | Some(Value::Null) => publish::status(store, &change),
-                Some(ask) => status_with_events(store, &change, ask, a.flag("on_disk")),
-            }
-        }
         "changes" => {
+            let ask = publish::ChangesAsk::of(req)?;
             store.reconcile()?;
-            publish::changes(store, a.flag("all"))
-        }
-        "show" => {
-            store.reconcile()?;
-            publish::show(store, a.need("id")?)
-        }
-        "latest" => {
-            store.reconcile()?;
-            publish::latest(store, &publish::LatestAsk::of(req)?)
+            publish::changes(store, &ask)
         }
         "events" => {
             let change = a
@@ -80,24 +66,14 @@ pub(super) fn execute_read(store: &Store, req: &Value) -> Result<Value> {
             events::events(store, &events_ask(req, change.as_deref(), &only, &skip))
         }
         "queue" => {
-            let prefix = match req.get("request_prefix") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return err("usage", "请求的 request_prefix 要是字符串"),
-            };
-            match prefix {
-                Some(prefix) => super::asked::list_by_prefix(&store.db, prefix, a.flag("all")),
-                None => queue::list(store, a.flag("all")),
+            if req.get("request_prefix").is_some() {
+                return err("usage", "queue 不再支持 request_prefix");
             }
+            queue::list(store, a.flag("all"))
         }
-        // By its number, or by the number of a request that got it.
         "entry" => {
-            let main = store.reconcile()?;
-            let out = match (a.int("entry"), a.text("request_id")) {
-                (None, Some(id)) => super::asked::entry_of(&store.db, id)?,
-                _ => queue::entry(store, a.entry()?)?,
-            };
-            super::entry_answer(store, out, Some(&main))
+            store.reconcile()?;
+            queue::entry(store, a.entry()?)
         }
         "merge" => merge(store, a.text("change"), a.need("tree")?, a.need("base")?),
         other => err("usage", format!("不认识的请求：{other}")),
@@ -109,25 +85,45 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
     let op = a.need("op")?;
 
     match op {
-        "publish" => Ok(PreparedWrite::Publish(Box::new(publish::prepare_publish(
-            store,
-            a.need("change")?,
-            a.need("commit")?,
-            a.text("previous"),
-            a.text("title"),
-            origin(req)?,
-            publish_head(req)?,
-        )?))),
+        "publish" => {
+            if req.get("previous").is_some() {
+                return err("usage", "publish 不再支持 previous，改用 expect.latest");
+            }
+            let expect = Expect::from_request(req, &["latest"])?;
+            let expect_latest = expect.opt_str("latest")?;
+            Ok(PreparedWrite::Publish(Box::new(publish::prepare_publish(
+                store,
+                a.need("change")?,
+                a.need("commit")?,
+                expect_latest,
+                a.text("title"),
+                origin(req)?,
+                publish_head(req)?,
+            )?)))
+        }
         "close" => {
+            if req.get("unless_queued").is_some() {
+                return err("usage", "close 不再支持 unless_queued，改用 expect.queued");
+            }
+            let expect = Expect::from_request(req, &["queued"])?;
+            let expect_not_queued = match expect.opt_bool("queued")? {
+                None => false,
+                Some(false) => true,
+                Some(true) => return err("usage", "close 的 expect.queued 只认 false"),
+            };
             store.reconcile_for_write()?;
             let change = publish::resolve(&store.db, a.need("change")?)?;
             // Its requests are canceled the one way requests are: the plugin
             // that holds one is asked first (`queue/cancel.rs`). One that
             // closes only when nothing is in line cancels nothing.
-            if !a.flag("unless_queued") {
+            if !expect_not_queued {
                 queue::ask_cancel_holders(store, &queue::unstarted_of(&store.db, &change)?)?;
             }
-            close(store, req, &change)
+            Ok(PreparedWrite::Close {
+                change,
+                reason: a.text("reason").unwrap_or("closed").to_string(),
+                expect_not_queued,
+            })
         }
         "enqueue" => {
             let version = a.need("version")?.to_string();
@@ -143,7 +139,6 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                 version,
                 message,
                 files,
-                request_id: a.text("request_id").map(str::to_string),
             })
         }
         // Main put back to a commit: one request for everything after it.
@@ -159,7 +154,6 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                 upto,
                 message: a.text("message").unwrap_or(""),
                 who: opt_who(req)?,
-                request_id: a.text("request_id"),
             };
             Ok(PreparedWrite::Rollback(rollback::prepare_enqueue(
                 store, to, ask,
@@ -173,73 +167,25 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
                 a.text("change"),
                 a.text("message").unwrap_or(""),
                 who,
-                a.text("request_id"),
             )?))
         }
         "cancel" => {
-            let entry = match req.get("entry") {
-                None | Some(Value::Null) => None,
-                Some(v) => match v.as_i64() {
-                    Some(id) => Some(id),
-                    None => return err("usage", "请求的 entry 要是整数"),
-                },
-            };
-            let if_request = match req.get("if_request") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(r)) => Some(r.clone()),
-                Some(_) => return err("usage", "请求的 if_request 要是字符串"),
-            };
-            if entry.is_none() && if_request.as_deref().is_none_or(str::is_empty) {
-                return match if_request {
-                    Some(_) => err("usage", "请求的 if_request 不能为空"),
-                    None => Err(Args::missing("entry")),
-                };
+            if req.get("if_request").is_some() {
+                return err("usage", "cancel 不再支持 if_request");
             }
-            // Refused before the plugin holding it is asked (it may act on
-            // a cancel), and checked again in the write. When another active
-            // requester still wants a shared entry, only this request is
-            // withdrawn and the entry stays in line, so holders are not asked.
-            let target = match (entry, &if_request) {
-                (Some(id), None) => Some(id),
-                (Some(id), Some(request)) => {
-                    let check = super::asked::check_cancel(&store.db, id, request)?;
-                    (!check.withdrawn
-                        && !check.has_others
-                        && queue::UNSTARTED.contains(&check.state.as_str()))
-                    .then_some(id)
-                }
-                (None, Some(request)) => match super::asked::entry_id_of(&store.db, request)? {
-                    Some(id) => {
-                        let check = super::asked::check_cancel(&store.db, id, request)?;
-                        (!check.withdrawn
-                            && !check.has_others
-                            && queue::UNSTARTED.contains(&check.state.as_str()))
-                        .then_some(id)
-                    }
-                    None => None,
-                },
-                (None, None) => unreachable!(),
+            let id = match req.get("entry") {
+                None | Some(Value::Null) => return Err(Args::missing("entry")),
+                Some(v) => v
+                    .as_i64()
+                    .ok_or_else(|| Error::new("usage", "请求的 entry 要是整数"))?,
             };
-            if let Some(id) = target {
-                queue::ask_cancel_holders(store, &[id])?;
-            }
-            Ok(PreparedWrite::Cancel {
-                id: entry,
-                if_request,
-                asked_holders: target.is_some(),
-            })
+            queue::ask_cancel_holders(store, &[id])?;
+            Ok(PreparedWrite::Cancel { id })
         }
         "retry" => Ok(PreparedWrite::Retry { id: a.entry()? }),
         "advance" => {
             const ALLOWED: &[&str] = &[
-                "op",
-                "protocol",
-                "request_id",
-                "commit",
-                "base",
-                "merge",
-                "message",
-                "who",
+                "op", "protocol", "commit", "base", "merge", "message", "who",
             ];
             if let Some(obj) = req.as_object() {
                 for key in obj.keys() {
@@ -262,19 +208,8 @@ pub(super) fn prepare_write(store: &Store, req: &Value) -> Result<PreparedWrite>
     }
 }
 
-fn close(store: &Store, req: &Value, change: &str) -> Result<PreparedWrite> {
-    let text = |k: &str| req.get(k).and_then(Value::as_str);
-    Ok(PreparedWrite::Close {
-        change: change.to_string(),
-        reason: text("reason").unwrap_or("closed").to_string(),
-        unless_queued: req.get("unless_queued").and_then(Value::as_bool) == Some(true),
-        machine: store.machine_id()?,
-        merge_rules: store.policy()?.fingerprint.clone(),
-    })
-}
-
 /// What `events` asks for, read from `req` (`since`, `limit`, `on_disk`).
-fn events_ask<'a>(
+pub(crate) fn events_ask<'a>(
     req: &Value,
     change: Option<&'a str>,
     only: &'a [&'a str],
@@ -290,37 +225,6 @@ fn events_ask<'a>(
     }
 }
 
-/// `status` with `events` (`{"since", "limit", "kinds", "exclude",
-/// "on_disk"}`, as for `op:"events"` about this change): the change and the
-/// events after `since` read in one snapshot, so the two never disagree. The
-/// reader's place is its own: nothing is moved, nothing is written for it
-/// (`next` is made durable before the answer leaves, `request::handle`).
-fn status_with_events(
-    store: &Store,
-    change: &str,
-    ask: &Value,
-    top_on_disk: bool,
-) -> Result<Value> {
-    if !ask.is_object() {
-        return err("usage", "请求的 events 要是一个 JSON 对象");
-    }
-    let only = kinds(ask, "kinds")?;
-    let skip = kinds(ask, "exclude")?;
-    let only: Vec<&str> = only.iter().map(String::as_str).collect();
-    let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-    let mut ask = events_ask(ask, Some(change), &only, &skip);
-    ask.on_disk |= top_on_disk;
-    let machine = store.machine_id()?;
-    let rules = store.policy()?.fingerprint.clone();
-    store.read_snapshot(|db| {
-        let mut out = publish::status_in(db, change, &machine, &rules)?;
-        let read = events::read_in(store, db, &ask)?;
-        out["events"] = read["events"].clone();
-        out["next"] = read["next"].clone();
-        Ok(out)
-    })
-}
-
 fn opt_who(req: &Value) -> Result<Option<Who>> {
     match req.get("who") {
         None => Ok(None),
@@ -330,7 +234,7 @@ fn opt_who(req: &Value) -> Result<Option<Who>> {
 
 /// A list of event kinds under `key` (`kinds`, `exclude`): strings, or
 /// nothing.
-fn kinds(req: &Value, key: &str) -> Result<Vec<String>> {
+pub(crate) fn kinds(req: &Value, key: &str) -> Result<Vec<String>> {
     let bad = || err("usage", format!("请求的 {key} 要是字符串列表"));
     match req.get(key) {
         None | Some(Value::Null) => Ok(vec![]),

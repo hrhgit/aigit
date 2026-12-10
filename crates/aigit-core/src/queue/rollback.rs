@@ -28,16 +28,14 @@ pub(crate) struct PreparedRollback {
     pub main: String,
     pub message: String,
     pub who_text: String,
-    pub request_id: Option<String>,
 }
 
 /// What a request to put main back says besides where to: main as whoever
-/// asked saw it (`upto`, optional), its text, who asked, its number.
+/// asked saw it (`upto`, optional), its text, who asked.
 pub(crate) struct RollbackAsk<'a> {
     pub upto: Option<&'a str>,
     pub message: &'a str,
     pub who: Option<Who>,
-    pub request_id: Option<&'a str>,
 }
 
 /// Phase 1 of `rollback::enqueue`: reconcile main, check it is still main
@@ -80,7 +78,6 @@ pub(crate) fn prepare_enqueue(
         main,
         message: ask.message.to_string(),
         who_text: initiator.to_json().to_string(),
-        request_id: ask.request_id.map(str::to_string),
     })
 }
 
@@ -89,13 +86,12 @@ pub(crate) fn commit_enqueue(db: &Connection, p: &PreparedRollback) -> Result<i6
     let asked = Asked {
         message: &p.message,
         files: 0,
-        request_id: p.request_id.as_deref(),
     };
     let id = add(db, Kind::Rollback, "", "", asked)?;
     let sql = "INSERT INTO rollbacks(entry, target, upto, who) VALUES(?1, ?2, ?3, ?4)";
     db.execute(sql, params![id, p.target, p.main, p.who_text])?;
     let data = json!({"entry": id, "kind": "rollback", "version": "", "to": p.target,
-                      "upto": p.main, "request_id": p.request_id});
+                      "upto": p.main});
     event(db, "enqueued", None, data)?;
     Ok(id)
 }

@@ -47,7 +47,7 @@ fn dirs_and_show_share_center_title_and_labels_without_local_drift() {
     let msg = format!("T2\n\nAigit-Change: {c1}\nAigit-Previous: {v1}\nAigit-Label: env=new\n");
     let v2 = lab.git(&repo, &["commit-tree", &v1_tree, "-p", &base, "-m", &msg]);
     let r = lab.request(json!({
-        "op": "publish", "change": c1, "commit": v2, "previous": v1, "title": "T2",
+        "op": "publish", "change": c1, "commit": v2, "expect": {"latest": v1}, "title": "T2",
     }));
     assert_eq!(r.code, 0, "{}", r.out);
 

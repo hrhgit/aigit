@@ -1,27 +1,48 @@
 # 内核接口清单
 
-列出内核接受的全部 JSON 请求（`crates/aigit-core/src/request/dispatch.rs`）和内核与命令行读取的全部 `aigit.*` 配置项（`crates/aigit-core/src`、`crates/aigit/src`）。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对这份清单和代码一致；新增或增删任何一项前，先过 `AGENTS.md` 里往内核加接口的三问。命令行这一层尚未改走请求、直接用到内核库的地方，另记在 `../core/kernel-line.md`。
+列出内核接受的全部 JSON 请求（`crates/aigit-core/src/request/dispatch.rs`）和内核与命令行读取的全部 `aigit.*` 配置项（`crates/aigit-core/src`、`crates/aigit/src`）。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对这份清单和代码一致；新增或增删任何一项前，先过 `AGENTS.md` 里往内核加接口的三问。协议号现为 `2`（只认 `2`），不再支持 `request_id`。命令行这一层尚未改走请求、直接用到内核库的地方，另记在 `../core/kernel-line.md`。
 
 ## 请求（`op`）
 
 | `op` | 做什么 | 谁在用 |
 |---|---|---|
-| `main` | 读主干、最新事件序号 `last_event`、机器号、合并规则指纹与 `mirror` 状态 | `aigit-upstream`、`aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
-| `status` | 读单个改动的版本、冲突与排队现状，可同快照附带事件（`events`） | 命令行（`status`/`publish`/`sync`/`land`） |
-| `changes` | 列出开着或全部改动及最新一版摘要 | `aigit-upstream`（旧服兼容）、命令行（`ls`） |
-| `show` | 读单个改动的全部版本、已落地记录、冲突、排队与来源目录 `dir` | `aigit-upstream`、命令行（`show`）；`aigit-web`/`aigit-test` 经命令行 |
-| `latest` | 批量查指定改动（`ids`）或全部开着改动（`open: true`）的最新一版、冲突与排队 | `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`、`aigit-upstream`、`aigit-plugin-kit`、命令行 |
-| `events` | 按序号、`change`、`kinds`/`exclude` 读取事件 | `aigit-upstream`（服务端）、`aigit-plugin-kit`、命令行（`events`/`plugin run`） |
-| `queue` | 列出队列里在排或全部请求，可按 `request_prefix` 过滤 | `aigit-upstream`、命令行（`queue ls`） |
-| `entry` | 按队列号或 `request_id` 查一条排队记录及 `live`/`withdrawn`/`replaced`/`queued` | `aigit-upstream`、`aigit-web`、命令行（`queue wait`） |
+| `main` | 读主干、最新事件序号 `last_event`、机器号 `machine`、合并规则指纹 `merge_rules` 与 `mirror` 状态 | `aigit-web`、`aigit-readfs`、`aigit-setup`、`aigit-plugin-kit`、命令行 |
+| `changes` | 统一读改动：按 `ids`、`open: true` 或 `all: true` 三选一，按 `with`（`versions`/`conflicts`/`landings`/`queue`/`dir`）附明细，可同快照带 `events` | `aigit-agent`、`aigit-bigfile`、`aigit-crosscheck`、`aigit-web`、`aigit-plugin-kit`、命令行 |
+| `events` | 按序号、`change`、`kinds`/`exclude` 读取事件 | `aigit-plugin-kit`、命令行（`events`/`plugin run`） |
+| `queue` | 列出队列里在排或全部请求 | `aigit-web`、命令行（`queue ls`） |
+| `entry` | 按队列号 `entry` 查一条排队记录 | `aigit-web`、命令行（`queue wait`） |
 | `merge` | 按内核唯一合并规则把工作目录树与主干三方合并 | 命令行（`sync`/`merge`） |
-| `publish` | 记下改动的新版本、基线、标题、标签、来源目录 `dir` 与 `head` | `aigit-upstream`、命令行（`publish`）；`aigit-agent` 等经命令行 |
-| `close` | 关闭改动（可带 `unless_queued: true` 在仍有在排落地时保留打开） | `aigit-upstream`、命令行（`close`/`abandon`） |
-| `enqueue` | 把改动的某版排进落地队列（可带 `files`、`request_id`） | `aigit-agent`、`aigit-upstream`、`aigit-web`、命令行（`land`） |
-| `revert` | 排队撤回单次落地（`landing`/`change`）或把主干退回到指定提交（`to`/`upto`） | `aigit-upstream`、命令行（`revert`） |
-| `cancel` | 取消排队中的请求，或按 `if_request` 条件撤回并记入 `withdrawn_requests` 围栏 | `aigit-upstream`、命令行（`queue cancel`） |
-| `retry` | 让停在一边等（`waiting`）的排队请求重新入队问 hook | `aigit-upstream`、命令行（`queue retry`） |
-| `advance` | 把队列外用 git 做的提交并进主干（主干只往前加） | `aigit-upstream`、`aigit-plugin-kit`、命令行（`mirror::intake`） |
+| `publish` | 记下改动的新版本、基线、标题、标签、来源目录 `dir` 与 `head`；支持 `expect.latest` 条件写 | 命令行（`publish`）；`aigit-agent` 等经命令行 |
+| `close` | 关闭改动；支持 `expect.queued: false` 条件写（有在排落地时报 `changed`） | `aigit-web`、命令行（`close`/`abandon`） |
+| `enqueue` | 把改动的某版排进落地队列（可带 `files`） | `aigit-agent`、`aigit-web`、命令行（`land`） |
+| `revert` | 排队撤回单次落地（`landing`/`change`）或把主干退回到指定提交（`to`/`upto`） | 命令行（`revert`） |
+| `cancel` | 取消队列里尚未开始落地的请求（按 `entry`） | `aigit-web`、命令行（`queue cancel`） |
+| `retry` | 让停在一边等（`waiting`）的排队请求重新入队问 hook | `aigit-web`、命令行（`queue retry`） |
+| `advance` | 把队列外用 git 做的提交并进主干（主干只往前加） | `aigit-plugin-kit`、命令行（`mirror::intake`） |
+
+## `changes` 的回答
+
+顶层返回 `changes`（数组：`ids` 按问的顺序，`open`/`all` 按 `created, id` 升序）、`main`（当前主干提交或 `null`）、`last_event`（最新事件序号）；带 `events` 对象时同快照另加 `events` 与 `next`（单个 `ids` 仅含该改动事件，其余为中心级）。`ids` 里找不到或写法不对的项为 `{"id":<原值>,"ok":false,"error","message","data"?}`，不连累其余项。`publish` 与 `close` 返回同一个单项结构（含 `conflicts`/`landings`/`queue`）加顶层 `main`（`publish` 另带 `added`）。
+
+| 字段 | 何时给 | 含义 |
+|---|---|---|
+| `ok` | `changes[*]` 总是 | `true`（失败项为 `false`） |
+| `id` | 总是 | 完整 32 位改动号 |
+| `title` / `name` / `who` | 总是 | 标题、作者名、三段名字对象 |
+| `state` / `created` / `closed` / `close_reason` | 总是 | 状态（`open`/`closed`）、创建/关闭时间戳、关闭原因 |
+| `opened_seq` | 总是 | `opened` 事件序号（无或被 `on_disk` 截断为 `null`） |
+| `behind` | 总是 | 最新版基线是否不等于当前主干（布尔） |
+| `latest` | 总是 | 最新一版对象（`commit`/`change`/`seq`/`tree`/`base`/`name`/`email`/`title`/`labels`/`created`/`who`/`head`）或 `null` |
+| `first_base` | 总是 | 第 1 版的基线提交或 `null` |
+| `latest_landed` | 总是 | 最新版是否已落地且未撤回（布尔） |
+| `last_landing` | 总是 | 最近一次未撤回落地 `{"version","head","main_commit"}` 或 `null` |
+| `last_entry_state` | 总是 | 最近一条 `land` 排队记录的状态或 `null` |
+| `version_count` / `conflict_count` / `landing_count` | 总是 | 总版本数、当前冲突数、未撤回落地数 |
+| `versions` | `with` 含 `versions` | 全部版本对象列表（按 `seq` 升序，字段同 `latest`） |
+| `conflicts` | `with` 含 `conflicts` | 当前冲突列表（`with`/`with_title`/`with_name`/`who`/`with_who`/`opened_seq`/`paths`） |
+| `landings` | `with` 含 `landings` | 全部落地记录（含已撤回，按落地顺序：`version`/`main_commit`/`reverted`/`who`/`head`） |
+| `queue` | `with` 含 `queue` | 最近一条 `land` 排队记录对象（不含 `request_id`）或 `null` |
+| `dir` | `with` 含 `dir` | 来源目录 `{"machine","path","git_dir","id","gone"}` 或 `null`（`gone` 由命令行层补上） |
 
 ## 配置（`aigit.*`）
 
@@ -49,9 +70,12 @@
 | `aigit.mainHook` | 主检出 git 钩子（`post-commit`）开关 | `true` |
 | `aigit.mainHookChained` | `aigit init` 记下 `post-commit` 钩子是否串联了原仓库钩子 | 不设 |
 
-## 错码区分：`upto_stale` 与 `main_moved`
+## 错码
 
-- `upto_stale`：`op: "revert"` 带 `to` 与 `upto` 退回主干时，中心主干已经不是 `upto`（`data` 带 `upto`、`main`）。这个请求的 `upto` 固定，重发不会成功，调用方应同步后重新发起。原先这里也报 `main_moved`，外部程序分不清“该重来”还是“永远不会成”（要么按请求种类开特例，要么把并发冲突误判成内容被拒），因此单独拆出 `upto_stale`。
+- `changed`：带 `expect` 的条件写与现状不符（`publish` 的 `expect.latest`、`close` 的 `expect.queued`），`data` 用和 `expect` 相同的键给出当前值（原 `stale` 及 `previous`/`unless_queued` 已去掉）。
+- `protocol`：协议号不是 `2`（`data` 带 `protocol`、`oldest: 2`、`newest: 2`）。
+- `usage`：缺字段、类型不对、写了不认识的 `with`/`expect` 键，或传了已去掉的参数（`request_id`、`previous`、`unless_queued`、`if_request`、`request_prefix`；原错码 `request_reused`、`request_unknown`、`withdrawn` 已去掉）。
+- `upto_stale`：`op: "revert"` 带 `to` 与 `upto` 退回主干时，中心主干已经不是 `upto`（`data` 带 `upto`、`main`）。这个请求的 `upto` 固定，重发不会成功，调用方应同步后重新发起。
 - `main_moved`：只表示“主干在并发写入或落地时动了，再试一次”——`op: "advance"` 比较交换试满返回此错码；队列落地试满 `MAX_ATTEMPTS` 结束为 `rejected` / `main_moved` 时，在 `detail` 里带 `infra: true`，表示基础设施没赶上而非内容不行。
 
 ## 落地提交说明行

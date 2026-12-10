@@ -20,36 +20,26 @@ fn read_only_ops_include_merge_and_idempotent_keys_retry_after_send() {
         READ_ONLY_KERNEL_OPS.contains(&"merge"),
         "内核只读操作清单应含 merge：{READ_ONLY_KERNEL_OPS:?}"
     );
-    for op in [
-        "main", "status", "changes", "show", "latest", "events", "queue", "entry", "merge",
-    ] {
+    for op in ["main", "changes", "events", "queue", "entry", "merge"] {
         assert!(
             can_retry_after_send(&json!({"op": op})),
             "只读操作 {op} 发出后断流应可重发"
         );
     }
 
-    // 带幂等键的写请求可重发。
+    // 带 expect.queued: false 的 close 可安全重发。
     assert!(can_retry_after_send(
-        &json!({"op": "enqueue", "request_id": "up/m/1/land/v"})
-    ));
-    assert!(can_retry_after_send(
-        &json!({"op": "cancel", "if_request": "up/m/1/land/v"})
-    ));
-    assert!(can_retry_after_send(
-        &json!({"op": "close", "change": "c1", "unless_queued": true})
+        &json!({"op": "close", "change": "c1", "expect": {"queued": false}})
     ));
 
-    // 不带幂等键的写请求（含空串、false 或错放字段）不得发出后重发。
+    // 不满足条件的写请求不得发出后重发。
     for req in [
         json!({"op": "publish", "change": "c1"}),
-        json!({"op": "enqueue", "change": "c1", "request_id": ""}),
+        json!({"op": "enqueue", "change": "c1"}),
         json!({"op": "cancel", "entry": 1}),
-        json!({"op": "cancel", "if_request": ""}),
         json!({"op": "close", "change": "c1"}),
-        json!({"op": "close", "change": "c1", "unless_queued": false}),
-        json!({"op": "enqueue", "unless_queued": true}),
-        json!({"op": "publish", "if_request": "r1"}),
+        json!({"op": "close", "change": "c1", "expect": {"queued": true}}),
+        json!({"op": "enqueue", "expect": {"queued": false}}),
     ] {
         assert!(
             !can_retry_after_send(&req),

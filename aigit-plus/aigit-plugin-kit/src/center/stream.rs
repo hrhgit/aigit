@@ -10,19 +10,14 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
 
 /// 内核只读请求名清单（与 `aigit-core::request::dispatch::execute_read` 一致）。
-pub const READ_ONLY_KERNEL_OPS: &[&str] = &[
-    "main", "status", "changes", "show", "latest", "events", "queue", "entry", "merge",
-];
+pub const READ_ONLY_KERNEL_OPS: &[&str] = &["main", "changes", "events", "queue", "entry", "merge"];
 
 /// 请求发出后若流中断，能否在重开流后安全重发：
-/// 只读内核操作（[`READ_ONLY_KERNEL_OPS`]），或带幂等键的写请求
-/// （非空 `request_id`、`cancel` 的非空 `if_request`、`close` 的 `unless_queued: true`）。
+/// 只读内核操作（[`READ_ONLY_KERNEL_OPS`]），或带 `expect.queued: false` 的 `close`。
 pub fn can_retry_after_send(req: &Value) -> bool {
     let op = req["op"].as_str().unwrap_or("");
     READ_ONLY_KERNEL_OPS.contains(&op)
-        || req["request_id"].as_str().is_some_and(|s| !s.is_empty())
-        || (op == "cancel" && req["if_request"].as_str().is_some_and(|s| !s.is_empty()))
-        || (op == "close" && req["unless_queued"].as_bool() == Some(true))
+        || (op == "close" && req["expect"]["queued"].as_bool() == Some(false))
 }
 
 /// 流式 `aigit request --stream` 中断的位置：区分“发出前流已死”和“发出后读回答时断”，
@@ -125,7 +120,8 @@ impl Stream {
                 "aigit request --stream 已经关闭".into(),
             ));
         };
-        let mut buf = serde_json::to_vec(req)
+        let wire = super::with_protocol(req);
+        let mut buf = serde_json::to_vec(&*wire)
             .map_err(|e| StreamBreak::BeforeSend(format!("序列化请求失败：{e}")))?;
         buf.push(b'\n');
         if let Err(e) = input.write_all(&buf).and_then(|_| input.flush()) {

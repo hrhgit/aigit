@@ -75,13 +75,18 @@ pub(crate) fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
     let Some(change) = wd.state.change.as_deref() else {
         return Ok(false);
     };
-    let st = match ask(store, json!({"op": "status", "change": change})) {
-        Ok(st) => st,
-        Err(e) if e.code == "not_found" => return Ok(false),
-        Err(e) => return Err(e),
+    let resp = ask(store, json!({"op": "changes", "ids": [change]}))?;
+    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
+        return Ok(false);
     };
+    if item["ok"] != true {
+        if item["error"] == "not_found" {
+            return Ok(false);
+        }
+        return Err(super::view::item_err(item));
+    }
     Ok(queue::is_worked_on(
-        st["queue"]["state"].as_str().unwrap_or(""),
+        item["last_entry_state"].as_str().unwrap_or(""),
     ))
 }
 

@@ -65,11 +65,19 @@ fn conflicts_are_up_to_date_after_a_batch() {
     let with_late: i64 = db.query_row(sql, [&late], |r| r.get(0)).unwrap();
     assert_eq!(with_late, 1, "its conflict, with main as it is now");
     for change in &queued {
-        let st = lab.request(json!({"op": "status", "change": change})).json;
-        assert_eq!(st["landed"].as_array().map_or(0, Vec::len), 1, "{st}");
+        let st = lab
+            .request(json!({"op": "changes", "ids": [change], "with": ["landings"]}))
+            .json;
+        assert_eq!(
+            st["changes"][0]["landings"].as_array().map_or(0, Vec::len),
+            1,
+            "{st}"
+        );
     }
-    let st = lab.request(json!({"op": "status", "change": late})).json;
-    let conflicts = st["conflicts"].as_array().unwrap();
+    let st = lab
+        .request(json!({"op": "changes", "ids": [late], "with": ["conflicts"]}))
+        .json;
+    let conflicts = st["changes"][0]["conflicts"].as_array().unwrap();
     assert_eq!(conflicts.len(), 1, "{st}");
     assert!(
         conflicts[0]["with"].is_null(),

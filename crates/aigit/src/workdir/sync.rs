@@ -57,7 +57,7 @@ pub fn sync(store: &Store, wd: &mut WorkDir, markers: bool, describe: &Describe)
                 describe = &empty;
             }
             Ok(None) => {}
-            Err(e) if e.code == "stale" => continue,
+            Err(e) if e.code == "changed" => continue,
             Err(e) => return Err(e),
         }
         if base == main {
@@ -160,14 +160,14 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
     if let Some(w) = wd.as_deref_mut() {
         w.pause("cancel")?;
     }
-    let status = close_change(store, &change, "closed");
-    if let Err(e) = status {
+    let closed = close_change(store, &change, "closed");
+    if let Err(e) = closed {
         if let Some(w) = wd.as_deref_mut() {
             w.clear_pause();
         }
         return Err(e);
     }
-    let status = status?;
+    let closed = closed?;
     if let Some(w) = wd {
         w.resume(store)?;
         if w.state.change.as_deref() == Some(change.as_str()) {
@@ -175,7 +175,8 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
             w.save()?;
         }
     }
-    Ok(status)
+    let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+    Ok(super::view::legacy_status(&closed, &closed["main"], &meta))
 }
 
 struct AbandonPlan {

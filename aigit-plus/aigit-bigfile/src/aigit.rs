@@ -50,7 +50,7 @@ pub fn open_changes(repo: &Repo) -> Option<Vec<OpenChange>> {
         if item["ok"] != true || item["latest_landed"] == true {
             continue;
         }
-        let (Some(id), v) = (item["change"]["id"].as_str(), &item["version"]) else {
+        let (Some(id), v) = (item["id"].as_str(), &item["latest"]) else {
             continue;
         };
         let (Some(version), Some(base)) = (v["commit"].as_str(), v["base"].as_str()) else {

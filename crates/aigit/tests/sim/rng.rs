@@ -157,7 +157,6 @@ pub enum WorkdirFailpoint {
     MergeFiles,
     MergeIndex,
     MergeHead,
-    RequestBeforeRecord,
 }
 
 impl WorkdirFailpoint {
@@ -168,7 +167,6 @@ impl WorkdirFailpoint {
             WorkdirFailpoint::MergeFiles => "merge_files",
             WorkdirFailpoint::MergeIndex => "merge_index",
             WorkdirFailpoint::MergeHead => "merge_head",
-            WorkdirFailpoint::RequestBeforeRecord => "request_before_record",
         }
     }
 }
@@ -188,7 +186,6 @@ pub enum PauseRace {
     ClaimReplace,
     ClaimCancel,
     MainReadLand,
-    RequestCheckedDup,
     MergeWhileMainAdvances,
     SpreadWhileEnqueue,
     FollowWhileEnqueue,
@@ -233,7 +230,7 @@ pub enum StepOp {
         wd: usize,
     },
     PollEvents,
-    RequestIdReplay {
+    EnqueueReplay {
         wd: usize,
     },
 }
@@ -307,7 +304,6 @@ fn gen_fault_plan(seed: u64, rng: &mut Rng) -> FaultPlan {
             WorkdirFailpoint::MergeFiles,
             WorkdirFailpoint::MergeIndex,
             WorkdirFailpoint::MergeHead,
-            WorkdirFailpoint::RequestBeforeRecord,
         ])),
         2 => FaultPlan::Power(*rng.choose(&[
             PowerCut::LostNewestVersion,
@@ -322,7 +318,6 @@ fn gen_fault_plan(seed: u64, rng: &mut Rng) -> FaultPlan {
                 PauseRace::ClaimReplace,
                 PauseRace::ClaimCancel,
                 PauseRace::MainReadLand,
-                PauseRace::RequestCheckedDup,
                 PauseRace::MergeWhileMainAdvances,
                 PauseRace::SpreadWhileEnqueue,
                 PauseRace::FollowWhileEnqueue,
@@ -362,7 +357,7 @@ fn gen_op(rng: &mut Rng, workdirs: usize) -> StepOp {
         },
         16..=17 => StepOp::Sync { wd },
         18 => StepOp::PollEvents,
-        _ => StepOp::RequestIdReplay { wd },
+        _ => StepOp::EnqueueReplay { wd },
     }
 }
 

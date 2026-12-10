@@ -1,5 +1,6 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
 use super::origin::attached_here;
+use super::view;
 use super::worktree::{self, Location};
 use super::{WorkDir, ask, items};
 use aigit_core::error::Result;
@@ -15,15 +16,14 @@ struct OpenCenterInfo {
 }
 
 /// The work directories of ours, each with the open change being worked on in
-/// it. Both `title` and `labels` come directly from the center (`op:"latest"`),
+/// it. Both `title` and `labels` come directly from the center (`op:"changes"`),
 /// never from `aigit-work.json`, so `dirs` and `show`/`status` never drift.
 pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
-    let req = json!({
-        "op": "latest",
-        "open": true,
-        "queue": with_status,
-        "conflicts": with_status,
-    });
+    let req = if with_status {
+        json!({"op": "changes", "open": true, "with": ["conflicts", "queue"]})
+    } else {
+        json!({"op": "changes", "open": true})
+    };
     let latest = ask(store, req)?;
     let main = latest["main"].clone();
     let mut open_info: HashMap<String, OpenCenterInfo> = HashMap::new();
@@ -31,28 +31,16 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
         if item["ok"] != true {
             continue;
         }
-        let Some(id) = item["change"]["id"].as_str() else {
+        let Some(id) = item["id"].as_str() else {
             continue;
         };
-        let title = item["change"]["title"].as_str().unwrap_or("").to_string();
-        let labels = item["version"]["labels"]
+        let title = item["title"].as_str().unwrap_or("").to_string();
+        let labels = item["latest"]["labels"]
             .as_object()
             .map(|m| Value::Object(m.clone()))
             .unwrap_or_else(|| json!({}));
         let status = if with_status {
-            let behind = item["version"]["base"]
-                .as_str()
-                .is_some_and(|b| Some(b) != main.as_str());
-            json!({
-                "change": item["change"],
-                "version": item["version"],
-                "versions": item["versions"],
-                "main": main,
-                "behind": behind,
-                "conflicts": item["conflicts"],
-                "queue": item["queue"],
-                "last_landed": item["last_landed"],
-            })
+            view::legacy_dir_status(item, &main)
         } else {
             Value::Null
         };
@@ -125,13 +113,17 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
             "op": "close",
             "change": origin.change,
             "reason": "gone",
-            "unless_queued": true,
+            "expect": {"queued": false},
         });
-        let ended = ask(store, close)?;
-        if ended["change"]["state"] == "open" {
+        let ended = match ask(store, close) {
+            Ok(ended) => ended,
+            Err(e) if e.code == "changed" => continue,
+            Err(e) => return Err(e),
+        };
+        if ended["state"] == "open" {
             continue;
         }
-        if ended["change"]["close_reason"] == "gone" {
+        if ended["close_reason"] == "gone" {
             closed.push(origin.change);
         }
     }

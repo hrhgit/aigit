@@ -271,7 +271,7 @@ fn deleted_worktree_refreshes_stale_show_cache_and_emits_dir_gone_decision() {
         .as_str()
         .unwrap()
         .to_string();
-    let enq = json!({"op": "enqueue", "change": change, "version": ver, "message": "hold"});
+    let enq = json!({"protocol": 2, "op": "enqueue", "change": change, "version": ver, "message": "hold"});
     assert!(
         lab.try_aigit(&lab.repo(), &["request"], Some(&enq.to_string()))
             .0

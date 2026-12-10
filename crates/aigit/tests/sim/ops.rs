@@ -36,7 +36,7 @@ impl SimState {
                     self.event_cursor
                 ));
             }
-            StepOp::RequestIdReplay { wd } => self.op_request_id_replay(step, *wd),
+            StepOp::EnqueueReplay { wd } => self.op_enqueue_replay(step, *wd),
         }
     }
 
@@ -273,11 +273,11 @@ impl SimState {
         self.log(format!("step {step:02}: sync w{wd} -> code={}", r.code));
     }
 
-    fn op_request_id_replay(&mut self, step: usize, wd: usize) {
+    fn op_enqueue_replay(&mut self, step: usize, wd: usize) {
         if !self.workdirs[wd].alive {
             return;
         }
-        self.edit_private(wd, &format!("reqid{step}"));
+        self.edit_private(wd, &format!("replay{step}"));
         let Ok((change, ver)) = self.publish_wd(wd, false) else {
             return;
         };
@@ -285,18 +285,16 @@ impl SimState {
             return;
         }
         self.req_seq += 1;
-        let rid = format!("sim-{}-{}", self.seed, self.req_seq);
         let req = json!({
             "op": "enqueue",
             "change": change,
             "version": ver,
-            "message": format!("sim req {rid}"),
-            "request_id": rid,
+            "message": format!("sim req {}-{}", self.seed, self.req_seq),
         });
         let r1 = self.lab.request(req.clone());
         let r2 = self.lab.request(req);
         self.log(format!(
-            "step {step:02}: request_id replay {rid} -> codes=({},{}) same={}",
+            "step {step:02}: enqueue replay -> codes=({},{}) same={}",
             r1.code,
             r2.code,
             r1.json == r2.json

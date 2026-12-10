@@ -48,8 +48,12 @@ fn show_gives_the_directory_of_a_closed_change() {
     );
 
     // The kernel's own answer says the same.
-    let asked = lab.request(json!({"op": "show", "id": change}));
-    assert_eq!(asked.json["dir"], shown["dir"], "{}", asked.out);
+    let asked = lab.request(json!({"op": "changes", "ids": [change], "with": ["dir"]}));
+    assert_eq!(
+        asked.json["changes"][0]["dir"], shown["dir"],
+        "{}",
+        asked.out
+    );
 
     // A second change from the same directory has its own record; the first keeps its.
     lab.write(&w1, "g.txt", "two\n");

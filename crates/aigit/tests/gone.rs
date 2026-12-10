@@ -7,15 +7,17 @@ use serde_json::json;
 use std::fs;
 
 fn state(lab: &Lab, change: &str) -> (String, String) {
-    let r = lab.request(json!({"op": "status", "change": change}));
-    let c = &r.json["change"];
+    let r = lab.request(json!({"op": "changes", "ids": [change]}));
+    let c = &r.json["changes"][0];
     let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
     (text(&c["state"]), text(&c["close_reason"]))
 }
 
 fn conflicts(lab: &Lab, change: &str) -> usize {
-    let r = lab.request(json!({"op": "status", "change": change}));
-    r.json["conflicts"].as_array().map_or(0, Vec::len)
+    let r = lab.request(json!({"op": "changes", "ids": [change], "with": ["conflicts"]}));
+    r.json["changes"][0]["conflicts"]
+        .as_array()
+        .map_or(0, Vec::len)
 }
 
 fn entry_state(lab: &Lab, id: i64) -> String {
@@ -260,7 +262,10 @@ fn a_bare_repository_can_be_the_center() {
         ],
     );
 
-    let ask = |req: serde_json::Value| {
+    let ask = |mut req: serde_json::Value| {
+        if let Some(m) = req.as_object_mut() {
+            m.entry("protocol").or_insert_with(|| json!(2));
+        }
         lab.run(
             &center,
             &["request"],
@@ -360,9 +365,9 @@ fn a_repository_moved_elsewhere_keeps_the_changes_of_its_directories() {
     let r = lab.run(&w, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(r.json["status"]["change"]["id"], c.as_str(), "{}", r.out);
-    let ask = json!({"op": "status", "change": c}).to_string();
+    let ask = json!({"protocol": 2, "op": "changes", "ids": [c]}).to_string();
     let r = lab.run(&w, &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&ask));
-    assert_eq!(r.json["change"]["state"], "open", "{}", r.out);
+    assert_eq!(r.json["changes"][0]["state"], "open", "{}", r.out);
 }
 
 // 同一个改动先排了一次落地，之后又排了一条撤回并取消了：目录被删时，先排的那次落地还在等，

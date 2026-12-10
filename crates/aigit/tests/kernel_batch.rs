@@ -6,11 +6,11 @@ mod common;
 use common::Lab;
 use serde_json::{Value, json};
 
-// 152. `latest` 一次给出一批改动最新的一版，按问的次序，一个改动一项；没有的
-// 那一项说 `not_found`，不连累别的；不带全部版本。不是列表、超过上限时整个拒绝。
+// 152. `changes` 一次给出一批改动，按问的次序，一个改动一项；没有的
+// 那一项说 `not_found`，不连累别的；不带 `with` 时不给清单。不是列表、超过上限时整个拒绝。
 #[test]
-fn latest_answers_a_batch_in_order() {
-    let lab = Lab::new("latest");
+fn changes_answers_a_batch_in_order() {
+    let lab = Lab::new("changes-batch");
     let a = lab.connect("a");
     lab.set_line(&a, "f.txt", 2, "two");
     lab.ok(&a, &["publish"]);
@@ -22,34 +22,42 @@ fn latest_answers_a_batch_in_order() {
     let (ca, cb) = (lab.change(&a), lab.change(&b));
 
     let ids = json!([cb, "0123456789abcdef", &ca[..8]]);
-    let r = lab.request(json!({"op": "latest", "ids": ids}));
+    let r = lab.request(json!({"op": "changes", "ids": ids, "with": ["dir"]}));
     assert_eq!(r.code, 0, "{}", r.out);
+    assert!(r.json["last_event"].as_i64().unwrap_or(0) > 0, "{}", r.out);
     let items = r.json["changes"].as_array().unwrap();
     assert_eq!(items.len(), 3, "{}", r.out);
+    assert_eq!(items[0]["ok"], true);
     assert_eq!(items[0]["id"], cb.as_str());
-    assert_eq!(items[0]["change"]["id"], cb.as_str());
     assert_eq!(items[1]["ok"], false);
+    assert_eq!(items[1]["id"], "0123456789abcdef");
     assert_eq!(items[1]["error"], "not_found");
-    // Asked by a prefix: the item says the id asked and the change found.
-    assert_eq!(items[2]["id"], &ca[..8]);
-    assert_eq!(items[2]["change"]["id"], ca.as_str());
-    assert_eq!(items[2]["version"]["commit"], newest);
-    assert_eq!(items[2]["versions"], 2);
+    // Asked by a prefix: the found item has the canonical full change id.
+    assert_eq!(items[2]["ok"], true);
+    assert_eq!(items[2]["id"], ca.as_str());
+    assert_eq!(items[2]["latest"]["commit"], newest);
+    assert_eq!(items[2]["version_count"], 2);
     // The directory, and on this machine whether it is gone.
     assert_eq!(items[2]["dir"]["gone"], false, "{}", r.out);
-    assert!(items[2].get("all_versions").is_none());
-
-    // What `show` says of it, `latest` says the same.
-    let shown = lab.ok(&a, &["show", &ca]);
-    for key in ["change", "version", "versions", "dir"] {
-        assert_eq!(items[2][key], shown[key], "{key}");
+    for omitted in ["versions", "conflicts", "landings", "queue"] {
+        assert!(items[2].get(omitted).is_none(), "{omitted}: {}", items[2]);
     }
 
-    let bad = lab.request(json!({"op": "latest", "ids": "abc"}));
+    // What CLI `show` says of it matches the unified `changes` fields.
+    let shown = lab.ok(&a, &["show", &ca]);
+    assert_eq!(items[2]["id"], shown["change"]["id"]);
+    assert_eq!(items[2]["title"], shown["change"]["title"]);
+    assert_eq!(items[2]["latest"], shown["version"]);
+    assert_eq!(items[2]["version_count"], shown["versions"]);
+    assert_eq!(items[2]["dir"], shown["dir"]);
+
+    let bad = lab.request(json!({"op": "changes", "ids": "abc"}));
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
     let many: Vec<Value> = (0..1001).map(|i| json!(format!("{i:08x}"))).collect();
-    let bad = lab.request(json!({"op": "latest", "ids": many}));
+    let bad = lab.request(json!({"op": "changes", "ids": many}));
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
+    let bad_with = lab.request(json!({"op": "changes", "open": true, "with": ["bogus"]}));
+    assert_eq!(bad_with.json["error"], "usage", "{}", bad_with.out);
 }
 
 // 153. 落地请求带 `files`：落地提交第一行列出这次落地让主干变了的文件，按候选
@@ -159,16 +167,20 @@ fn joined_queries_preserve_fields_across_conflicts_reverts_and_rollbacks() {
         assert!(item["who"]["name"].is_string(), "{item}");
     }
 
-    // show / status / latest (including uppercase prefix) must agree.
+    // CLI `show` and unified `changes` (including uppercase prefix) must agree.
     let upper_prefix = cb[..10].to_ascii_uppercase();
     let lat = lab
-        .request(json!({"op": "latest", "ids": [upper_prefix, cc, "zzzz"]}))
+        .request(json!({
+            "op": "changes",
+            "ids": [upper_prefix, cc, "zzzz"],
+            "with": ["versions", "conflicts", "landings", "queue", "dir"],
+        }))
         .json;
     let items = lat["changes"].as_array().unwrap();
     assert_eq!(items[0]["ok"], true, "{lat}");
-    assert_eq!(items[0]["change"]["id"], cb.as_str());
+    assert_eq!(items[0]["id"], cb.as_str());
     assert_eq!(items[1]["ok"], true, "{lat}");
-    assert_eq!(items[1]["change"]["id"], cc.as_str());
+    assert_eq!(items[1]["id"], cc.as_str());
     assert_eq!(items[2]["ok"], false);
     assert_eq!(items[2]["error"], "invalid");
 
@@ -183,7 +195,11 @@ fn joined_queries_preserve_fields_across_conflicts_reverts_and_rollbacks() {
         shown_b["conflicts"][0]["who"],
         shown_b["conflicts"][0]["with_who"]
     );
-    assert_eq!(items[0]["change"], shown_b["change"]);
-    assert_eq!(items[0]["version"], shown_b["version"]);
-    assert_eq!(items[0]["versions"], shown_b["versions"]);
+    assert_eq!(items[0]["id"], shown_b["change"]["id"]);
+    assert_eq!(items[0]["latest"], shown_b["version"]);
+    assert_eq!(items[0]["version_count"], shown_b["versions"]);
+    assert_eq!(items[0]["versions"], shown_b["all_versions"]);
+    assert_eq!(items[0]["conflicts"], shown_b["conflicts"]);
+    assert_eq!(items[0]["queue"], shown_b["queue"]);
+    assert_eq!(items[0]["dir"], shown_b["dir"]);
 }

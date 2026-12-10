@@ -406,8 +406,10 @@ fn a_merge_does_not_depend_on_where_the_command_runs() {
     lab.set_line(&w2, "f.txt", 2, "two");
     lab.ok(&w2, &["publish"]);
     let c1 = lab.change(&w1);
-    let r = lab.request(json!({"op": "status", "change": c1}));
-    let found = r.json["conflicts"].as_array().map_or(0, Vec::len);
+    let r = lab.request(json!({"op": "changes", "ids": [c1], "with": ["conflicts"]}));
+    let found = r.json["changes"][0]["conflicts"]
+        .as_array()
+        .map_or(0, Vec::len);
     assert_eq!(found, 1, "untracked local .gitattributes leaked: {}", r.out);
 
     // 2. Committed .gitattributes in the merged tree (main) DOES take effect
@@ -425,8 +427,10 @@ fn a_merge_does_not_depend_on_where_the_command_runs() {
     assert!(!a.join(".gitattributes").exists());
     // Query from the main repo dir (which has no .gitattributes on disk).
     let ca = lab2.change(&a);
-    let r = lab2.request(json!({"op": "status", "change": ca}));
-    let found = r.json["conflicts"].as_array().map_or(99, Vec::len);
+    let r = lab2.request(json!({"op": "changes", "ids": [ca], "with": ["conflicts"]}));
+    let found = r.json["changes"][0]["conflicts"]
+        .as_array()
+        .map_or(99, Vec::len);
     assert_eq!(
         found, 0,
         ".gitattributes in main tree must apply via --attr-source: {}",

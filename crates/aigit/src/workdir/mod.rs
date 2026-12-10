@@ -25,6 +25,7 @@ pub(crate) mod spread;
 mod state;
 mod sync;
 mod tree_snap;
+mod view;
 pub(crate) mod worktree;
 
 pub use connect::{connect_command, init_command};
@@ -38,6 +39,7 @@ pub use report::status_command;
 pub use runner::{kick_runner, run_queue, runner_lives};
 pub use state::State;
 pub use sync::{abandon, close, new_change, sync};
+pub use view::{legacy_ls, legacy_show};
 pub(crate) use worktree::git_busy;
 
 use aigit_core::error::{Error, Result, err};
@@ -154,7 +156,14 @@ pub struct WorkDir {
     ident: OnceCell<Ident>,
 }
 
-pub fn ask(store: &Store, req: Value) -> Result<Value> {
+/// Kernel request protocol spoken by CLI wrappers.
+const CLIENT_PROTOCOL: u64 = 2;
+
+pub fn ask(store: &Store, mut req: Value) -> Result<Value> {
+    if let Some(map) = req.as_object_mut() {
+        map.entry("protocol")
+            .or_insert_with(|| json!(CLIENT_PROTOCOL));
+    }
     request::handle(store, &req)
 }
 

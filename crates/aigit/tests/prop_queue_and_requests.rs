@@ -144,19 +144,18 @@ proptest! {
         }
     }
 
-    // B09：请求的格式版本和请求号（commands.md“请求的格式有版本号”“拒绝之前什么都不做”）：
-    // 版本不认或不是整数、request_id 不是字符串时拒绝且什么都不做，回答里带着 protocol；
-    // 同号重发（不写 protocol 和写 1 算同一个请求）只排一次、回答一致，同号换内容报 request_reused
-    // （来源：52cfc97、16da0eb、2a42643 M6）。
+    // B09：请求的格式版本（只认第 2 版）与按内容幂等（commands.md“请求的格式有版本号”“拒绝之前什么都不做”）：
+    // 协议号不是 2 或不是整数、带了去掉的 request_id 时拒绝且什么都不做，回答里带着 protocol: 2；
+    // 同一个版本重复 enqueue 只排一次、回答一致。
     #[test]
-    fn b09_request_id_idempotency_and_protocol_validation(
-        req_id in "[a-z0-9]{4,12}",
+    fn b09_protocol_validation_and_content_idempotency(
         bad_proto in prop_oneof![
             Just(json!(0)),
             Just(json!(-1)),
-            Just(json!(2)),
+            Just(json!(1)),
+            Just(json!(3)),
             Just(json!(999_999_999_999_999i64)),
-            Just(json!("1")),
+            Just(json!("2")),
         ],
         replays in 2usize..=4,
     ) {
@@ -170,9 +169,8 @@ proptest! {
         let ch = lab.change(&w);
 
         let before_events = lab.events().len();
-        let bad = lab.request(json!({
+        let bad = lab.raw_request(json!({
             "protocol": bad_proto,
-            "request_id": format!("bad-{req_id}"),
             "op": "enqueue",
             "change": ch,
             "version": ver,
@@ -180,63 +178,35 @@ proptest! {
         prop_assert_ne!(bad.code, 0);
         let want = if bad_proto.is_string() { "usage" } else { "protocol" };
         prop_assert_eq!(&bad.json["error"], want, "{}", bad.json);
-        prop_assert!(
-            bad.json["protocol"].is_i64(),
-            "error response must include protocol: {}",
-            bad.json
-        );
+        prop_assert_eq!(bad.json["protocol"].as_i64(), Some(2), "{}", bad.json);
         prop_assert_eq!(lab.events().len(), before_events);
         prop_assert!(lab.entries().is_empty());
 
-        let bad_id = lab.request(json!({
-            "request_id": 12345,
+        let omitted = lab.raw_request(json!({
             "op": "enqueue",
             "change": ch,
             "version": ver,
         }));
-        prop_assert_ne!(bad_id.code, 0);
-        prop_assert!(bad_id.json["protocol"].is_i64(), "{}", bad_id.json);
+        prop_assert_ne!(omitted.code, 0);
+        prop_assert_eq!(&omitted.json["error"], "protocol", "{}", omitted.json);
+        prop_assert_eq!(omitted.json["protocol"].as_i64(), Some(2), "{}", omitted.json);
         prop_assert_eq!(lab.events().len(), before_events);
         prop_assert!(lab.entries().is_empty());
 
         let mut first_answer: Option<Value> = None;
-        for i in 0..replays {
-            let req = if i % 2 == 0 {
-                json!({
-                    "request_id": req_id,
-                    "op": "enqueue",
-                    "change": ch,
-                    "version": ver,
-                    "message": "m1",
-                })
-            } else {
-                json!({
-                    "message": "m1",
-                    "version": ver,
-                    "change": ch,
-                    "op": "enqueue",
-                    "protocol": 1,
-                    "request_id": req_id,
-                })
-            };
-            let r = lab.request(req);
+        for _ in 0..replays {
+            let r = lab.request(json!({
+                "op": "enqueue",
+                "change": ch,
+                "version": ver,
+                "message": "m1",
+            }));
             prop_assert_eq!(r.code, 0, "{} {}", r.out, r.err);
             match &first_answer {
                 None => first_answer = Some(r.json),
                 Some(prev) => prop_assert_eq!(&r.json, prev),
             }
         }
-        prop_assert_eq!(lab.entries().len(), 1);
-
-        let mismatch = lab.request(json!({
-            "request_id": req_id,
-            "op": "enqueue",
-            "change": ch,
-            "version": ver,
-            "message": "different-message",
-        }));
-        prop_assert_ne!(mismatch.code, 0);
-        prop_assert_eq!(&mismatch.json["error"], "request_reused", "{}", mismatch.json);
         prop_assert_eq!(lab.entries().len(), 1);
     }
 

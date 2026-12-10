@@ -256,8 +256,10 @@ fn concurrent_rule_switch_cannot_poison_merges_cache() {
         assert!(out.status.success());
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
-    let pub_req =
-        serde_json::json!({"op": "publish", "change": w2_change, "commit": w2_commit}).to_string();
+    let pub_req = serde_json::json!({
+        "protocol": 2, "op": "publish", "change": w2_change, "commit": w2_commit
+    })
+    .to_string();
 
     let gate = lab.root.join("poison-gate");
     std::fs::create_dir_all(&gate).unwrap();
@@ -376,18 +378,18 @@ fn rule_switch_recomputes_conflicts_for_all_entries_under_fallback_modes() {
                     assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
                 }
                 "changes" => {
-                    let r = lab.request(serde_json::json!({"op": "changes"}));
+                    let r = lab.request(serde_json::json!({"op": "changes", "open": true}));
                     assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
                     let list = r.json["changes"].as_array().unwrap();
                     let found = list.iter().find(|c| c["id"] == c1.as_str()).unwrap();
                     assert_eq!(
-                        found["conflicts"], expect_conflicts,
+                        found["conflict_count"], expect_conflicts,
                         "{mode}/{entry}/{tag}: {found}"
                     );
                 }
                 "latest" => {
                     let r = lab.request(serde_json::json!({
-                        "op": "latest", "ids": [&c1, &c2], "conflicts": true
+                        "op": "changes", "ids": [&c1, &c2], "with": ["conflicts"]
                     }));
                     assert_eq!(r.code, 0, "{mode}/{entry}/{tag}: {}", r.out);
                     let got = r.json["changes"][0]["conflicts"].as_array().unwrap().len() as i64;

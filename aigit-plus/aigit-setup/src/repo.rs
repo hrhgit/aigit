@@ -109,7 +109,11 @@ pub fn inspect_center(ctx: &RepoContext) -> CenterState {
             hint: Some("运行 aigit setup 会自动初始化 git 仓库并建立中心".into()),
         };
     };
-    let out = aigit::run(&g.common_dir, &["request"], Some(br#"{"op":"main"}"#));
+    let out = aigit::run(
+        &g.common_dir,
+        &["request"],
+        Some(br#"{"protocol":2,"op":"main"}"#),
+    );
     let Some(out) = out else {
         return CenterState {
             ok: false,

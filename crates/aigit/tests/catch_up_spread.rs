@@ -95,7 +95,7 @@ fn standalone_advance_and_no_main_branch_trigger_spread() {
     let tree = lab.git(&repo, &["rev-parse", &format!("{m0}^{{tree}}")]);
     let m1 = lab.git(&repo, &["commit-tree", &tree, "-p", &m0, "-m", "ext-1"]);
 
-    let req = json!({"op": "advance", "commit": m1}).to_string();
+    let req = json!({"protocol": 2, "op": "advance", "commit": m1}).to_string();
     let r = lab.run(&repo, &["request"], &[], Some(&req));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(lab.branch_main(), m1);
@@ -110,7 +110,7 @@ fn standalone_advance_and_no_main_branch_trigger_spread() {
     let b0 = lab2.main();
     let t0 = lab2.git(&repo2, &["rev-parse", &format!("{b0}^{{tree}}")]);
     let b1 = lab2.git(&repo2, &["commit-tree", &t0, "-p", &b0, "-m", "ext-nb-1"]);
-    let req2 = json!({"op": "advance", "commit": b1}).to_string();
+    let req2 = json!({"protocol": 2, "op": "advance", "commit": b1}).to_string();
     assert_eq!(lab2.run(&repo2, &["request"], &[], Some(&req2)).code, 0);
     lab2.wait_until("w2 catches up after advance", || head(&lab2, &w2) == b1);
     lab2.settle();
@@ -118,8 +118,13 @@ fn standalone_advance_and_no_main_branch_trigger_spread() {
     let b2 = lab2.git(&repo2, &["commit-tree", &t0, "-p", &b1, "-m", "ext-nb-2"]);
     lab2.git(&repo2, &["update-ref", MAIN, &b2, &b1]);
     assert_eq!(
-        lab2.run(&repo2, &["request"], &[], Some(r#"{"op":"main"}"#))
-            .code,
+        lab2.run(
+            &repo2,
+            &["request"],
+            &[],
+            Some(r#"{"protocol":2,"op":"main"}"#)
+        )
+        .code,
         0
     );
     lab2.wait_until("w2 catches up after op:main", || head(&lab2, &w2) == b2);
@@ -152,7 +157,12 @@ fn stream_advance_triggers_spread_before_eof() {
     let mut stdin = child.stdin.take().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-    writeln!(stdin, "{}", json!({"op": "advance", "commit": m1})).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"protocol": 2, "op": "advance", "commit": m1})
+    )
+    .unwrap();
     stdin.flush().unwrap();
     let mut line = String::new();
     stdout.read_line(&mut line).unwrap();

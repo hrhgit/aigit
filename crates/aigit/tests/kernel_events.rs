@@ -98,6 +98,7 @@ fn events_exclude_uses_one_snapshot_and_does_not_skip_concurrent_events() {
     std::fs::create_dir_all(&gate).unwrap();
     let pause = format!("events_exclude_after_select={}", gate.display());
     let req = json!({
+        "protocol": 2,
         "op": "events",
         "since": 0,
         "change": change,
@@ -207,7 +208,7 @@ fn the_durable_mark_only_goes_up() {
     let gate = lab.root.join("durable-gate");
     std::fs::create_dir_all(&gate).unwrap();
     let pause = format!("durable_checked={}", gate.display());
-    let short = json!({"op": "events", "since": low, "limit": 2}).to_string();
+    let short = json!({"protocol": 2, "op": "events", "since": low, "limit": 2}).to_string();
     let slow = std::thread::scope(|s| {
         let reader = s.spawn(|| {
             lab.run(
@@ -234,7 +235,7 @@ fn the_durable_mark_only_goes_up() {
     assert_eq!(durable(&lab), newest, "the mark went back down");
 }
 
-// #8/#9: `status` with `events` reads both in one go and, when everything it
+// #8/#9: `changes` with `events` reads both in one go and, when everything it
 // hands out is already on the disk, writes nothing; the reader's place is
 // its own (`since`), nothing kept for it moves.
 #[test]
@@ -244,13 +245,13 @@ fn status_with_events_reads_once_and_writes_nothing_when_all_is_on_disk() {
     lab.set_line(&w, "f.txt", 2, "mine");
     lab.quiet(&w, &["sync"]);
     let change = lab.change(&w);
-    let ask = json!({"op": "status", "change": change,
+    let ask = json!({"op": "changes", "ids": [change],
         "events": {"since": 0, "exclude": ["main_advanced"]}});
     let first = lab.request(ask.clone());
     assert_eq!(first.code, 0, "{}", first.out);
     let evs = first.json["events"].as_array().unwrap();
     assert!(evs.iter().any(|e| e["kind"] == "opened"), "{}", first.out);
-    assert_eq!(first.json["change"]["id"], change);
+    assert_eq!(first.json["changes"][0]["id"], change);
     let next = first.json["next"].as_i64().unwrap();
     assert!(durable(&lab) >= next);
 
@@ -264,7 +265,7 @@ fn status_with_events_reads_once_and_writes_nothing_when_all_is_on_disk() {
     assert_eq!(again.json["events"], first.json["events"], "{}", again.out);
     assert_eq!(version(&db), before, "a read with all on the disk wrote");
 
-    let bad = lab.request(json!({"op": "status", "change": change, "events": 3}));
+    let bad = lab.request(json!({"op": "changes", "ids": [change], "events": 3}));
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
 }
 

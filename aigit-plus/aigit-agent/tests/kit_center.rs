@@ -16,12 +16,11 @@ use std::io::Write;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 
-/// `footprint::fetch_versions` must NOT fall back to N serial `aigit show` calls
-/// when `op: "latest"` fails with a non-`usage` error, and MUST fall back when
-/// `op: "latest"` returns `usage` (moved from `core_wake_races.rs`).
+/// `footprint::fetch_versions` propagates `op: "changes"` errors directly
+/// without falling back to serial `aigit show` calls.
 #[cfg(unix)]
 #[test]
-fn footprint_fetch_versions_falls_back_only_on_usage_error() {
+fn footprint_fetch_versions_propagates_changes_errors_without_serial_show() {
     use std::os::unix::fs::PermissionsExt;
 
     let scene = Scene::new("kit-center-fallback", &["a", "b"]);
@@ -87,16 +86,18 @@ fn footprint_fetch_versions_falls_back_only_on_usage_error() {
         "error must propagate to wrote_error: {val_err}"
     );
 
-    // 2. `usage` error (older aigit without `op: "latest"`): falls back to `show`.
+    // 2. `usage` error also propagates directly without falling back to `show`.
     let (val_usage, log_usage) = run_case("usage", "usage");
     assert!(
-        log_usage.contains("show c1") && log_usage.contains("show c2"),
-        "usage error must fall back to show: {log_usage}"
+        !log_usage.contains("show "),
+        "usage error must not fall back to serial show under protocol 2: {log_usage}"
     );
     let dirs_usage = val_usage["dirs"].as_array().unwrap();
     assert!(
-        dirs_usage.iter().all(|d| d["wrote_error"].is_null()),
-        "fallback show should succeed cleanly: {val_usage}"
+        dirs_usage.iter().all(|d| d["wrote_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("usage: boom"))),
+        "usage error should propagate to wrote_error: {val_usage}"
     );
 }
 
@@ -126,7 +127,8 @@ if sys.argv[1] == "dirs":
     sys.exit(0)
 if sys.argv[1] == "request":
     req = json.loads(sys.stdin.read())
-    assert req["op"] == "latest"
+    assert req["protocol"] == 2
+    assert req["op"] == "changes"
     changes = []
     for cid in req["ids"]:
         if cid == "remote-chg":

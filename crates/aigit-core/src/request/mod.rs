@@ -2,22 +2,22 @@
 //!
 //! Every command is a wrapper around this. Sending the same request to a
 //! center on another machine is all a remote transport has to do.
-mod asked;
 mod dispatch;
+pub(crate) mod expect;
+
+pub(crate) use dispatch::{events_ask, kinds};
 
 use crate::error::{Error, Result, err};
-use crate::store::{Store, failpoint, now, row, test_pause};
+use crate::store::{Store, test_pause};
 use crate::{publish, queue, rollback};
 use dispatch::{execute_read, prepare_write};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 
-/// Which way of writing requests this center reads: every one from 1 up to
-/// this. A request says which it is written for in `protocol`; a request
-/// that does not say is written for 1, the first. One that is written for a
-/// newer way than this is refused, never guessed at: the center and whoever
-/// sends to it (a plugin, another machine) need not be the same aigit.
-pub const PROTOCOL: i64 = 1;
+/// Which way of writing requests this center reads: only this version.
+/// A request says which it is written for in `protocol`; a request that does
+/// not say is written for 1, the first, and is refused here.
+pub const PROTOCOL: i64 = 2;
 
 /// The way `req` is written, if this center reads it.
 fn protocol(req: &Value) -> Result<i64> {
@@ -27,74 +27,33 @@ fn protocol(req: &Value) -> Result<i64> {
         Some(v) if v.is_i64() || v.is_u64() => v.as_i64().unwrap_or(i64::MAX),
         Some(_) => return err("usage", "请求的 protocol 要是整数"),
     };
-    if !(1..=PROTOCOL).contains(&written) {
-        let said = &req["protocol"];
+    if written != PROTOCOL {
+        let said = req.get("protocol").cloned().unwrap_or_else(|| json!(1));
         let text = format!(
-            "这个请求是按第 {said} 版的格式写的，这个中心只认第 1 到第 {PROTOCOL} 版：升级中心的 aigit，或者按第 {PROTOCOL} 版写"
+            "这个请求是按第 {said} 版的格式写的，这个中心只认第 {PROTOCOL} 版：升级中心的 aigit，或者按第 {PROTOCOL} 版写"
         );
-        let data = json!({"protocol": said, "oldest": 1, "newest": PROTOCOL});
+        let data = json!({"protocol": said, "oldest": PROTOCOL, "newest": PROTOCOL});
         return Err(Error::new("protocol", text).with(data));
     }
     Ok(written)
 }
 
 /// What can be told of a request before anything is done for it: whether
-/// this center reads the way it is written, and that its id is a string.
-/// Refused here, it has done nothing, not even what a command does first.
+/// this center reads the way it is written, and that it does not carry the
+/// removed `request_id` field. Refused here, it has done nothing, not even
+/// what a command does first.
 pub fn check(req: &Value) -> Result<()> {
     protocol(req)?;
-    let id = req.get("request_id");
-    if id.is_some_and(|id| !id.is_string() && !id.is_null()) {
-        return err("usage", "请求的 request_id 要是字符串");
+    if req.get("request_id").is_some() {
+        return err("usage", "不再支持 request_id");
     }
     Ok(())
 }
 
-/// Check if an unexpired answer is already recorded for `id`.
-fn lookup_request(db: &Connection, id: &str, digest: &str, cutoff: i64) -> Result<Option<Value>> {
-    let sql = "SELECT digest, response FROM requests WHERE id=?1 AND time>=?2";
-    if let Some((previous, response)) = row::<(String, String)>(db, sql, params![id, cutoff])? {
-        // Old rows have no original content to compare against.
-        if previous.is_empty() {
-            let text = format!("旧记录没有保存请求号 {id} 的内容，无法核对");
-            return err("request_unknown", text);
-        }
-        if previous != digest {
-            let text = format!("请求号 {id} 已用于内容不同的请求");
-            return err("request_reused", text);
-        }
-        return Ok(Some(serde_json::from_str(&response)?));
-    }
-    Ok(None)
-}
-
 enum Post {
     None,
-    EntryLive,
     DeleteCandRefs(Vec<i64>),
     RefreshPublish { change: String, added: bool },
-}
-
-/// Attach `live` (matching `op:"entry"`) to any single-entry answer.
-/// When `state == "landed"`, reconciles main first if `main` was not already reconciled.
-pub(super) fn entry_answer(store: &Store, out: Value, main: Option<&str>) -> Result<Value> {
-    let live = if out["state"].as_str() == Some("landed") {
-        match main {
-            Some(m) => queue::entry_live(store, &out, m)?,
-            None => {
-                let m = store.reconcile()?;
-                queue::entry_live(store, &out, &m)?
-            }
-        }
-    } else {
-        None
-    };
-    Ok(with_live(out, live))
-}
-
-fn with_live(mut out: Value, live: Option<bool>) -> Value {
-    out["live"] = json!(live);
-    out
 }
 
 pub(super) enum PreparedWrite {
@@ -102,212 +61,114 @@ pub(super) enum PreparedWrite {
     Close {
         change: String,
         reason: String,
-        unless_queued: bool,
-        machine: String,
-        merge_rules: String,
+        expect_not_queued: bool,
     },
     Enqueue {
         change: String,
         version: String,
         message: String,
         files: i64,
-        request_id: Option<String>,
     },
     Rollback(rollback::PreparedRollback),
     Revert(queue::PreparedRevert),
     Cancel {
-        /// `None` when canceling solely by `if_request`.
-        id: Option<i64>,
-        /// Only if the entry is still what this request asked for (`asked.rs`).
-        if_request: Option<String>,
-        /// Whether holders were already asked in `prepare_write`.
-        asked_holders: bool,
+        id: i64,
     },
     Retry {
         id: i64,
     },
-    /// Done while preparing (`advance` moves main itself): only the answer is left to keep.
+    /// Done while preparing (`advance` moves main itself): only the answer is left.
     Ready(Value),
 }
 
 impl PreparedWrite {
-    /// Inside the write: what it answers, what is left to do after it, and
-    /// whether it changed anything (left an event: every write that moves a
-    /// change, the queue or main says so with one).
-    fn commit(&self, store: &Store, db: &Connection) -> Result<(Value, Post, bool)> {
+    /// Inside the write: what it answers and what is left to do after it.
+    fn commit(&self, store: &Store, db: &Connection) -> Result<(Value, Post)> {
         let newest = || -> Result<i64> {
             Ok(db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
         };
         let before = newest()?;
-        let (answer, post, extra_moved) = self.commit_in(db)?;
-        let moved = extra_moved || newest()? > before;
+        let (answer, post) = self.commit_in(db)?;
+        let moved = newest()? > before;
         // What a write answers is on the disk before it is told: a queue
-        // number handed out, a request said to be canceled or withdrawn. One
-        // that moved nothing has nothing of its own to hand out (`close` with
-        // `unless_queued` that found a request in line, a `cancel` of one
-        // already landing), and waits on no disk.
+        // number handed out, a request said to be canceled. One that moved
+        // nothing has nothing of its own to hand out (`cancel` of one already
+        // landing) and waits on no disk.
         if moved && !matches!(self, PreparedWrite::Publish(_)) {
             store.hand_out(db)?;
         }
-        Ok((answer, post, moved))
+        Ok((answer, post))
     }
 
-    fn commit_in(&self, db: &Connection) -> Result<(Value, Post, bool)> {
+    fn commit_in(&self, db: &Connection) -> Result<(Value, Post)> {
         match self {
             PreparedWrite::Publish(prep) => {
                 let added = publish::commit_publish(db, prep)?;
-                // `requests.response` only keeps what `publish::after_replay`
-                // needs (`added`); the full status is computed fresh after
-                // conflict refresh (or on replay).
                 Ok((
-                    json!({"added": added}),
+                    Value::Null,
                     Post::RefreshPublish {
                         change: prep.change.clone(),
                         added,
                     },
-                    false,
                 ))
             }
             PreparedWrite::Close {
                 change,
                 reason,
-                unless_queued,
-                machine,
-                merge_rules,
+                expect_not_queued,
             } => {
-                let canceled = publish::commit_close(db, change, reason, *unless_queued)?;
-                let out = publish::status_in(db, change, machine, merge_rules)?;
+                let canceled = publish::commit_close(db, change, reason, *expect_not_queued)?;
+                let out = publish::one_change_in(db, change, &publish::With::status_like())?;
                 let post = if canceled.is_empty() {
                     Post::None
                 } else {
                     Post::DeleteCandRefs(canceled)
                 };
-                Ok((out, post, false))
+                Ok((out, post))
             }
             PreparedWrite::Enqueue {
                 change,
                 version,
                 message,
                 files,
-                request_id,
             } => {
                 let asked = queue::Asked {
                     message,
                     files: *files,
-                    request_id: request_id.as_deref(),
                 };
                 let id = queue::commit_enqueue(db, change, version, asked)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((with_live(out, None), Post::None, false))
+                Ok((out, Post::None))
             }
             PreparedWrite::Rollback(prep) => {
                 let id = rollback::commit_enqueue(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((with_live(out, None), Post::None, false))
+                Ok((out, Post::None))
             }
             PreparedWrite::Revert(prep) => {
                 let id = queue::commit_revert(db, prep)?;
                 let out = queue::entry_json(db, id)?
                     .ok_or_else(|| Error::new("db", "刚写入的排队记录不见了"))?;
-                Ok((with_live(out, None), Post::None, false))
+                Ok((out, Post::None))
             }
-            PreparedWrite::Cancel {
-                id,
-                if_request,
-                asked_holders,
-            } => commit_cancel_request(db, *id, if_request.as_deref(), *asked_holders),
+            PreparedWrite::Cancel { id } => {
+                let (out, moved) = queue::commit_cancel(db, *id)?;
+                let post = if moved {
+                    Post::DeleteCandRefs(vec![*id])
+                } else {
+                    Post::None
+                };
+                Ok((out, post))
+            }
             PreparedWrite::Retry { id } => {
                 let out = queue::commit_retry(db, *id)?;
-                if out["retried"] == true {
-                    Ok((with_live(out, None), Post::None, false))
-                } else {
-                    Ok((out, Post::EntryLive, false))
-                }
+                Ok((out, Post::None))
             }
-            PreparedWrite::Ready(value) => Ok((value.clone(), Post::None, false)),
+            PreparedWrite::Ready(value) => Ok((value.clone(), Post::None)),
         }
     }
-}
-
-fn commit_cancel_request(
-    db: &Connection,
-    id: Option<i64>,
-    if_request: Option<&str>,
-    asked_holders: bool,
-) -> Result<(Value, Post, bool)> {
-    match (id, if_request) {
-        (Some(id), None) => {
-            let (out, moved) = queue::commit_cancel(db, id)?;
-            if moved {
-                Ok((with_live(out, None), Post::DeleteCandRefs(vec![id]), false))
-            } else {
-                Ok((out, Post::EntryLive, false))
-            }
-        }
-        (Some(id), Some(request)) => {
-            commit_cancel_entry_for_request(db, id, request, asked_holders)
-        }
-        (None, Some(request)) => match asked::entry_id_of(db, request)? {
-            Some(id) => commit_cancel_entry_for_request(db, id, request, asked_holders),
-            None => {
-                let added = asked::mark_withdrawn_unqueued(db, request)?;
-                Ok((asked::withdrawn_unqueued_json(request), Post::None, added))
-            }
-        },
-        (None, None) => err("usage", "请求缺少字段 entry"),
-    }
-}
-
-fn commit_cancel_entry_for_request(
-    db: &Connection,
-    id: i64,
-    request: &str,
-    asked_holders: bool,
-) -> Result<(Value, Post, bool)> {
-    let check = asked::check_cancel(db, id, request)?;
-    let missing = || Error::new("not_found", format!("没有排队记录 {id}"));
-    if check.withdrawn {
-        let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
-        out["withdrawn"] = json!(true);
-        out["queued"] = json!(true);
-        return Ok((out, Post::EntryLive, false));
-    }
-    if !queue::UNSTARTED.contains(&check.state.as_str()) {
-        let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
-        out["withdrawn"] = json!(false);
-        out["queued"] = json!(true);
-        return Ok((out, Post::EntryLive, false));
-    }
-    if check.has_others {
-        asked::mark_withdrawn(db, request)?;
-        let mut out = queue::entry_json(db, id)?.ok_or_else(missing)?;
-        out["withdrawn"] = json!(true);
-        out["queued"] = json!(true);
-        return Ok((with_live(out, None), Post::None, true));
-    }
-    if !asked_holders && queue::first_holder(db, id)?.is_some() {
-        return err(
-            "busy",
-            "刚才别的请求也撤回了，需要再问一次拿着这条请求的插件",
-        );
-    }
-    asked::mark_withdrawn(db, request)?;
-    let (mut out, moved) = queue::commit_cancel(db, id)?;
-    out["withdrawn"] = json!(true);
-    out["queued"] = json!(true);
-    let post = if moved {
-        Post::DeleteCandRefs(vec![id])
-    } else {
-        Post::None
-    };
-    Ok((with_live(out, None), post, true))
-}
-
-enum WriteOutcome {
-    Cached(Value),
-    Fresh(Value, Post),
 }
 
 /// One request, answered. Every event number in the answer (`next`,
@@ -397,86 +258,30 @@ fn handed(answer: &Value) -> i64 {
 
 fn answer(store: &Store, req: &Value) -> Result<Value> {
     check(req)?;
-    let request_id = req.get("request_id").and_then(Value::as_str);
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
-    if !needs_answer_record(op) {
+    if !is_write_op(op) {
         return execute_read(store, req);
     }
-    if let Some(id) = request_id {
-        let digest = digest(req)?;
-        let cutoff = now() - 7 * 86400;
-        // Fast-path read-only lookup avoids reconcile/git work on replays.
-        if let Some(cached) = lookup_request(&store.db, id, &digest, cutoff)? {
-            return publish::after_replay(store, op, req, cached);
-        }
-        let queues = asked::queues(op);
-        if queues && let Some(entry) = asked::lookup(&store.db, id, &digest)? {
-            return entry_answer(store, entry, None);
-        }
-        // Phase 1: all reconcile/git work runs outside SQLite's write lock so
-        // it can never invert lock order with `conflict::refresh`'s `refresh.lock`.
-        let prepared = prepare_write(store, req)?;
-        // Phase 2: atomic idempotency check + pure-SQLite state mutation + answer record.
-        let outcome = match store.write(|db| {
-            let cutoff = now() - 7 * 86400;
-            db.execute("DELETE FROM requests WHERE time < ?1", [cutoff])?;
-            if let Some(cached) = lookup_request(db, id, &digest, cutoff)? {
-                return Ok(WriteOutcome::Cached(cached));
-            }
-            if queues && let Some(entry) = asked::lookup(db, id, &digest)? {
-                return Ok(WriteOutcome::Cached(entry));
-            }
-            test_pause("request_checked");
-            let (response, post, moved) = prepared.commit(store, db)?;
-            failpoint("request_before_record");
-            if queues {
-                asked::note(db, id, &digest, &response)?;
-            }
-            // Kept as this request's answer only when it changed something
-            // (or is `advance`, done before this write). One that changed
-            // nothing is done again when sent again: by then the state may
-            // let it (a cancel that found the request landing, which went
-            // back in line since).
-            if moved || matches!(prepared, PreparedWrite::Ready(_)) {
-                db.execute(
-                    "INSERT INTO requests(id, digest, response, time) VALUES(?1, ?2, ?3, ?4)",
-                    params![id, digest, response.to_string(), now()],
-                )?;
-            }
-            Ok(WriteOutcome::Fresh(response, post))
-        }) {
-            Ok(outcome) => outcome,
+    // Phase 1: all reconcile/git work runs outside SQLite's write lock so
+    // it can never invert lock order with `conflict::refresh`'s `refresh.lock`.
+    let prepared = prepare_write(store, req)?;
+    // Phase 2: pure-SQLite state mutation.
+    let (response, post) = match prepared {
+        PreparedWrite::Ready(value) => (value, Post::None),
+        other => match store.write(|db| other.commit(store, db)) {
+            Ok(done) => done,
             Err(error) => {
-                cleanup_failed_prepare(store, &prepared);
+                cleanup_failed_prepare(store, &other);
                 return Err(error);
             }
-        };
-        // Phase 3: advisory conflict refresh / ref cleanup outside the write lock.
-        match outcome {
-            WriteOutcome::Cached(resp) if queues && resp.get("live").is_none() => {
-                entry_answer(store, resp, None)
-            }
-            WriteOutcome::Cached(resp) => publish::after_replay(store, op, req, resp),
-            WriteOutcome::Fresh(response, post) => finish_post(store, response, post),
-        }
-    } else {
-        let prepared = prepare_write(store, req)?;
-        let (response, post) = match prepared {
-            PreparedWrite::Ready(value) => (value, Post::None),
-            other => match store.write(|db| other.commit(store, db)) {
-                Ok((answer, post, _)) => (answer, post),
-                Err(error) => {
-                    cleanup_failed_prepare(store, &other);
-                    return Err(error);
-                }
-            },
-        };
-        finish_post(store, response, post)
-    }
+        },
+    };
+    // Phase 3: advisory conflict refresh / ref cleanup outside the write lock.
+    finish_post(store, response, post)
 }
 
 /// Remove a freshly created version ref if `commit_publish` rejected the write
-/// (e.g. raced `closed`, `stale`, `invalid`), leaving no orphan ref behind.
+/// (e.g. raced `closed`, `changed`, `invalid`), leaving no orphan ref behind.
 fn cleanup_failed_prepare(store: &Store, prepared: &PreparedWrite) {
     if let PreparedWrite::Publish(prep) = prepared
         && prep.created_ref
@@ -488,51 +293,28 @@ fn cleanup_failed_prepare(store: &Store, prepared: &PreparedWrite) {
 fn finish_post(store: &Store, response: Value, post: Post) -> Result<Value> {
     match post {
         Post::None => Ok(response),
-        Post::EntryLive => entry_answer(store, response, None),
         Post::DeleteCandRefs(ids) => {
             for id in ids {
                 queue::delete_cand_ref(store, id);
             }
             Ok(response)
         }
-        Post::RefreshPublish { change, added, .. } => {
+        Post::RefreshPublish { change, added } => {
             publish::after_publish(store, &change, added);
             test_pause("publish_after_refresh");
             // The answer is the change as it is now, conflicts worked out:
             // read once more, after the refresh, so that what others did
             // meanwhile (closed it, asked to land it) is in it too.
-            let mut fresh = publish::status(store, &change)?;
+            let mut fresh =
+                publish::one_change_in(&store.db, &change, &publish::With::status_like())?;
             fresh["added"] = json!(added);
             Ok(fresh)
         }
     }
 }
 
-/// A stable hash of the JSON value, with object keys normalized by serde_json
-/// and the transport's request id removed, and `protocol` when it is the
-/// first way, which is what a request that does not say is written for.
-fn digest(req: &Value) -> Result<String> {
-    let mut normalized = req.clone();
-    if let Some(object) = normalized.as_object_mut() {
-        object.remove("request_id");
-        // Saying the first way and not saying are one request.
-        if object.get("protocol").and_then(Value::as_i64) == Some(1) {
-            object.remove("protocol");
-        }
-    }
-    normalized.sort_all_objects();
-    let text = normalized.to_string();
-    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
-    hasher.update(text.as_bytes());
-    hasher
-        .try_finalize()
-        .map(|id| id.to_string())
-        .map_err(|error| Error::new("digest", error.to_string()))
-}
-
-/// Only write operations record idempotent answers under `request_id`.
-/// Read-only and unknown operations skip the `requests` table.
-fn needs_answer_record(op: &str) -> bool {
+/// Write operations go through `prepare_write` -> `store.write` -> `finish_post`.
+fn is_write_op(op: &str) -> bool {
     matches!(
         op,
         "publish" | "close" | "enqueue" | "revert" | "cancel" | "retry" | "advance"

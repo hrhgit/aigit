@@ -348,7 +348,12 @@ fn external_main_advance_triggers_spread_and_auto_closes_landed_change() {
     let m1 = lab.git(&repo, &["commit-tree", &tree, "-p", &m0, "-m", &msg]);
     lab.git(&repo, &["update-ref", common::MAIN, &m1, &m0]);
 
-    let r = lab.run(&repo, &["request"], &[], Some(r#"{"op":"main"}"#));
+    let r = lab.run(
+        &repo,
+        &["request"],
+        &[],
+        Some(r#"{"protocol":2,"op":"main"}"#),
+    );
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     lab.wait_until("idle workdirs catch up", || {
         head(&lab, &w1) == m1 && head(&lab, &w2) == m1

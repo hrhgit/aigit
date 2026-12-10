@@ -79,10 +79,10 @@ impl WorkDir {
                 agent.clone(),
             )?;
             let from = self.own(store)?;
-            let previous = self.state.last_version.clone().unwrap_or_default();
             let req = json!({
                 "op": "publish", "change": change, "commit": commit,
-                "previous": previous, "title": title, "dir": from, "head": head,
+                "expect": {"latest": self.state.last_version},
+                "title": title, "dir": from, "head": head,
             });
             match ask(store, req) {
                 Ok(_) => {
@@ -217,7 +217,7 @@ impl WorkDir {
         agent: Option<&str>,
         index_head: Option<&str>,
     ) -> Result<Option<Option<String>>> {
-        if e.code == "stale"
+        if e.code == "changed"
             && let Some(latest) = e.data["latest"].as_str().filter(|l| !l.is_empty())
             && let Ok(info) = store.git.commit_info(latest)
             && info.tree == tree
@@ -231,7 +231,7 @@ impl WorkDir {
             }
             return Ok(Some(None));
         }
-        if e.code == "stale"
+        if e.code == "changed"
             && let Some(all) = self.center_lost(store, change)?
         {
             let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());

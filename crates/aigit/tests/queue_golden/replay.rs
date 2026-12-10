@@ -231,13 +231,11 @@ esac"#,
         let model_id = self.next_id;
         self.next_id += 1;
         let commit = self.publish_version(model_id);
-        let rid = format!("arrive-{model_id}");
         let res = self.lab.request(json!({
             "op": "enqueue", "change": Self::change_id(model_id),
-            "version": commit, "message": format!("c{model_id}"), "request_id": rid
+            "version": commit, "message": format!("c{model_id}")
         }));
         assert_eq!(res.code, 0, "enqueue c{model_id}: {}", res.out);
-        assert_eq!(res.json["request_id"], rid, "{}", res.out);
         let entry_id = res.json["entry"].as_i64().unwrap();
         self.to_entry.insert(model_id, entry_id);
         self.to_model.insert(entry_id, model_id);
@@ -251,9 +249,8 @@ esac"#,
             .request(json!({"op": "entry", "entry": entry_id}))
             .json;
         let commit = self.publish_version(model_id);
-        let rid = format!("replace-{model_id}-{}", self.revs[&model_id]);
         let res = self.lab.request(json!({
-            "op": "enqueue", "change": Self::change_id(model_id), "request_id": rid,
+            "op": "enqueue", "change": Self::change_id(model_id),
             "version": commit, "message": format!("c{model_id} replace")
         }));
         assert_eq!(res.code, 0, "{ctx}: replace c{model_id}: {}", res.out);
@@ -263,7 +260,6 @@ esac"#,
         assert_eq!(after["attempts"], before["attempts"], "{ctx}: attempts");
         assert_eq!(after["enqueued"], before["enqueued"], "{ctx}: enqueued");
         assert_eq!(after["version"], commit.as_str(), "{ctx}: version");
-        assert_eq!(after["request_id"], rid, "{ctx}: request_id");
     }
 
     fn state_of(&self, model_id: usize) -> String {

@@ -87,13 +87,15 @@ fn land_from_afar(lab: &Lab) -> String {
     });
     let no_runner = [("AIGIT_NO_RUNNER", "1")];
     let pub_req = serde_json::json!({
-        "op": "publish", "change": change, "commit": commit, "dir": far
+        "protocol": 2, "op": "publish", "change": change, "commit": commit, "dir": far
     })
     .to_string();
     let r = lab.aigit_raw(&lab.repo(), &["request"], &no_runner, Some(&pub_req));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    let land_req =
-        serde_json::json!({"op": "enqueue", "change": change, "version": commit}).to_string();
+    let land_req = serde_json::json!({
+        "protocol": 2, "op": "enqueue", "change": change, "version": commit
+    })
+    .to_string();
     let r = lab.aigit_raw(&lab.repo(), &["request"], &no_runner, Some(&land_req));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     let entry_id = r.json["entry"]

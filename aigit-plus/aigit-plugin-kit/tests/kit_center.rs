@@ -117,7 +117,7 @@ fn latest_empty_ids_returns_without_spawning() {
 
 #[cfg(unix)]
 #[test]
-fn latest_batches_by_200_falls_back_to_show_on_usage_and_propagates_errors() {
+fn latest_batches_by_200_and_propagates_errors() {
     const CHILD: &str = "AIGIT_KIT_LATEST_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {
         let dir = PathBuf::from(std::env::var_os("AIGIT_KIT_LATEST_DIR").unwrap());
@@ -133,19 +133,9 @@ fn latest_batches_by_200_falls_back_to_show_on_usage_and_propagates_errors() {
                 assert_eq!(changes[0]["id"], "c-0000");
                 assert_eq!(changes[449]["id"], "c-0449");
             }
-            "compat-show" => {
-                let got = latest(&dir, &["c1", "missing-id", "c2"], true).unwrap();
-                assert_eq!(got["ok"], true);
-                assert_eq!(got["main"], "m-from-show");
-                let arr = got["changes"].as_array().unwrap();
-                assert_eq!(arr.len(), 3);
-                assert_eq!(arr[0]["ok"], true);
-                assert_eq!(arr[0]["id"], "c1");
-                assert_eq!(arr[0]["dir"]["path"], "/wt/c1");
-                assert_eq!(arr[1]["ok"], false);
-                assert_eq!(arr[1]["error"], "not_found");
-                assert_eq!(arr[2]["ok"], true);
-                assert_eq!(arr[2]["id"], "c2");
+            "propagate-usage" => {
+                let err = latest(&dir, &["c1", "c2"], true).unwrap_err();
+                assert_eq!(err.code, "usage");
             }
             "propagate-err" => {
                 let err = latest(&dir, &["c1", "c2"], false).unwrap_err();
@@ -166,7 +156,7 @@ fn latest_batches_by_200_falls_back_to_show_on_usage_and_propagates_errors() {
     let root = temp_root("latest-modes");
     let log = root.join("calls.log");
 
-    // 1. Batching by 200 -> 3 invocations for 450 ids (200 + 200 + 50).
+    // 1. Batching by 200 -> 3 invocations for 450 ids (200 + 200 + 50), sending protocol 2 `op: "changes"`.
     let fake_batch = root.join("fake-batch");
     fs::write(
         &fake_batch,
@@ -174,13 +164,15 @@ fn latest_batches_by_200_falls_back_to_show_on_usage_and_propagates_errors() {
             r#"#!/usr/bin/env python3
 import json, sys, os
 data = json.loads(sys.stdin.read())
-assert data["op"] == "latest"
+assert data["protocol"] == 2
+assert data["op"] == "changes"
+assert data["with"] == ["dir"]
 ids = data["ids"]
 assert len(ids) <= {LATEST_BATCH_SIZE}
 with open({log:?}, "a") as f:
     f.write(f"{{len(ids)}}\n")
-items = [{{"id": i, "ok": True, "change": {{"id": i}}, "version": None, "dir": None}} for i in ids]
-print(json.dumps({{"ok": True, "main": "m-head", "changes": items}}))
+items = [{{"id": i, "ok": True, "latest": None, "dir": None}} for i in ids]
+print(json.dumps({{"ok": True, "main": "m-head", "last_event": 7, "changes": items}}))
 "#,
             log = log.to_str().unwrap()
         ),
@@ -191,7 +183,7 @@ print(json.dumps({{"ok": True, "main": "m-head", "changes": items}}))
     let run = |mode: &str, exe: &Path| {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
-                "latest_batches_by_200_falls_back_to_show_on_usage_and_propagates_errors",
+                "latest_batches_by_200_and_propagates_errors",
                 "--exact",
                 "--nocapture",
             ])
@@ -210,35 +202,21 @@ print(json.dumps({{"ok": True, "main": "m-head", "changes": items}}))
     run("batch", &fake_batch);
     assert_eq!(fs::read_to_string(&log).unwrap(), "200\n200\n50\n");
 
-    // 2. Compat fallback to `aigit show <id> --json` ONLY on `usage`.
+    // 2. `usage` errors propagate directly (protocol 2 drops old `show` fallback).
     let fake_old = root.join("fake-old");
     fs::write(
         &fake_old,
         r#"#!/usr/bin/env python3
 import json, sys
 if sys.argv[1] == "request":
-    print(json.dumps({"ok": False, "error": "usage", "message": "不认识的请求：latest"}))
+    print(json.dumps({"ok": False, "error": "usage", "message": "bad request"}))
     sys.exit(1)
-if sys.argv[1] == "show":
-    cid = sys.argv[2]
-    if cid == "missing-id":
-        print(json.dumps({"ok": False, "error": "not_found", "message": "not found"}))
-        sys.exit(1)
-    print(json.dumps({
-        "ok": True,
-        "main": "m-from-show",
-        "change": {"id": cid, "opened_seq": 5},
-        "version": {"base": "b1", "commit": "v1"},
-        "dir": {"machine": "m1", "path": f"/wt/{cid}", "gone": False},
-        "conflicts": []
-    }))
-    sys.exit(0)
 sys.exit(2)
 "#,
     )
     .unwrap();
     platform::set_executable(&fake_old).unwrap();
-    run("compat-show", &fake_old);
+    run("propagate-usage", &fake_old);
 
     // 3. Non-usage errors (e.g. `db`) propagate instead of falling back to `show`.
     let fake_err = root.join("fake-err");

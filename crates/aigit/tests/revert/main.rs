@@ -402,8 +402,11 @@ fn a_landing_with_no_parent_can_be_taken_back() {
     lab.set_line(&w, "f.txt", 2, "two");
     lab.quiet(&w, &["publish"]);
     let c1 = lab.change(&w);
-    let v = lab.request(json!({"op": "status", "change": c1}));
-    let version = v.json["version"]["commit"].as_str().unwrap().to_string();
+    let v = lab.request(json!({"op": "changes", "ids": [c1]}));
+    let version = v.json["changes"][0]["latest"]["commit"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let repo = lab.repo();
     let tree = lab.git(&repo, &["rev-parse", &format!("{version}^{{tree}}")]);
     let message = format!("root\n\nAigit-Change: {c1}\nAigit-Version: {version}\n");

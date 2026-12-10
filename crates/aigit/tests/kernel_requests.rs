@@ -1,14 +1,12 @@
-//! Kernel request idempotency, request_id reuse and concurrency, crash
-//! rollback, expiry of answers, and protocol/format validation
-//! (docs/core/acceptance.md #4, #108, #109, #114, #115, #127;
+//! Kernel request idempotency, protocol 2 validation, publish conflict refresh,
+//! and pre-check guarantees (docs/core/acceptance.md #4, #114, #127;
 //! docs/core/commands.md).
 mod common;
 
 use common::{Lab, helper_version, queued};
 use serde_json::json;
-use std::time::{Duration, Instant};
 
-// 4. 同一个版本、同一个请求重发，只记一次。
+// 4. 同一个版本、同一个请求重发，只记一次（幂等靠内容，不用请求号）。
 #[test]
 fn resending_changes_nothing() {
     let lab = Lab::new("resend");
@@ -20,265 +18,90 @@ fn resending_changes_nothing() {
         .to_string();
     let change = lab.change(&w);
 
-    let again = lab.request(json!({"op": "publish", "change": change, "commit": version}));
+    // Same commit published twice (even with expect.latest matching the previous null): idempotent.
+    let again = lab.request(json!({
+        "op": "publish", "change": change, "commit": version, "expect": {"latest": null}
+    }));
     assert_eq!(again.code, 0, "{}", again.out);
-    assert_eq!(again.json["added"], false);
-    assert_eq!(again.json["versions"], 1);
+    assert_eq!(again.json["added"], false, "{}", again.out);
+    assert_eq!(again.json["version_count"], 1, "{}", again.out);
     assert_eq!(lab.count("version", Some(&change)), 1);
 
-    let enqueue =
-        json!({"op": "enqueue", "change": change, "version": version, "request_id": "r-1"});
+    // Same version enqueued twice: returns the same entry, one event.
+    let enqueue = json!({"op": "enqueue", "change": change, "version": version});
     let first = lab.request(enqueue.clone()).json;
     let second = lab.request(enqueue).json;
     assert_eq!(first, second);
-    let third = lab
-        .request(json!({"op": "enqueue", "change": change, "version": version}))
-        .json;
-    assert_eq!(third["entry"], first["entry"]);
     assert_eq!(lab.entries().len(), 1);
     assert_eq!(lab.count("enqueued", Some(&change)), 1);
+
+    // Cancel twice: returns the same canceled entry, one canceled event.
+    let id = first["entry"].as_i64().unwrap();
+    let c1 = lab.request(json!({"op": "cancel", "entry": id}));
+    let c2 = lab.request(json!({"op": "cancel", "entry": id}));
+    assert_eq!(c1.code, 0, "{}", c1.out);
+    assert_eq!(c2.code, 0, "{}", c2.out);
+    assert_eq!(c1.json["state"], "canceled");
+    assert_eq!(c2.json["state"], "canceled");
+    assert_eq!(lab.count("canceled", Some(&change)), 1);
+
+    // Close twice: idempotent, one closed event.
+    let cl1 = lab.request(json!({"op": "close", "change": change, "reason": "done"}));
+    let cl2 = lab.request(json!({"op": "close", "change": change, "reason": "done"}));
+    assert_eq!(cl1.code, 0, "{}", cl1.out);
+    assert_eq!(cl2.code, 0, "{}", cl2.out);
+    assert_eq!(cl1.json["state"], "closed");
+    assert_eq!(cl2.json["state"], "closed");
+    assert_eq!(lab.count("closed", Some(&change)), 1);
 }
 
 #[test]
-fn request_id_reuse_with_different_content_is_rejected() {
-    let lab = Lab::new("request-reuse");
-    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
-    let version = entry["version"].as_str().unwrap();
-    let first = lab.request(json!({
-        "op": "enqueue", "change": change, "version": version,
-        "message": "first", "request_id": "reuse-me"
-    }));
-    assert_eq!(first.code, 0, "{}", first.out);
-
-    // JSON key order and the transport id do not affect the request digest.
-    let same = lab.run(&lab.repo(), &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&format!(
-        r#"{{ "request_id":"reuse-me", "message":"first", "version":"{version}", "change":"{change}", "op":"enqueue" }}"#
-    )));
-    assert_eq!(same.json, first.json);
-
-    let different = lab.request(json!({
-        "op": "enqueue", "change": change, "version": version,
-        "message": "different", "request_id": "reuse-me"
-    }));
-    assert_eq!(different.code, 1, "{}", different.out);
-    assert_eq!(different.json["error"], "request_reused");
-    assert!(
-        different.json["message"]
-            .as_str()
-            .unwrap()
-            .contains("reuse-me")
-    );
-
-    // A read does not save an answer under its request id: reusing that id for
-    // another request succeeds instead of reporting request_reused.
-    let read = lab.request(json!({
-        "op": "queue", "all": true, "request_id": "read-only"
-    }));
-    assert_eq!(read.code, 0, "{}", read.out);
-    let reuse = lab.request(json!({
-        "op": "enqueue", "change": entry["change"], "version": version,
-        "message": "after read", "request_id": "read-only"
-    }));
-    assert_eq!(reuse.code, 0, "{}", reuse.out);
-    assert_ne!(reuse.json["error"], "request_reused");
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64
-}
-
-#[test]
-fn a_request_without_a_saved_digest_is_refused_after_upgrade() {
-    let lab = Lab::new("old-request");
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute(
-        "INSERT INTO requests(id, digest, response, time) VALUES('old', '', '{}', ?1)",
-        [unix_now()],
-    )
-    .unwrap();
-    drop(db);
-    let refused = lab.request(json!({"op": "cancel", "entry": 1, "request_id": "old"}));
-    assert_eq!(refused.json["error"], "request_unknown", "{}", refused.out);
-}
-
-#[test]
-fn requests_with_same_id_serialize_before_the_operation() {
-    let lab = Lab::new("request-lock");
-    let w = lab.connect("w1");
-    lab.set_line(&w, "f.txt", 2, "two");
-    let published = lab.quiet(&w, &["publish"]);
-    let first = json!({
-        "op": "enqueue", "change": published["status"]["change"]["id"],
-        "version": published["published"], "request_id": "concurrent"
-    });
-    let gate = lab.root.join("request-gate");
-    std::fs::create_dir_all(&gate).unwrap();
-    let pause = format!("request_checked={}", gate.display());
-
-    std::thread::scope(|scope| {
-        let first_run = scope.spawn(|| {
-            lab.run(
-                &lab.repo(),
-                &["request"],
-                &[
-                    ("AIGIT_NO_RUNNER", "1"),
-                    ("AIGIT_TEST_PAUSE", pause.as_str()),
-                ],
-                Some(&first.to_string()),
-            )
-        });
-        let until = Instant::now() + Duration::from_secs(30);
-        while !gate.join("reached").exists() {
-            assert!(
-                !first_run.is_finished() && Instant::now() < until,
-                "timed out waiting for the first request"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        db.busy_timeout(Duration::ZERO).unwrap();
-        let competing_write = db.execute_batch("BEGIN IMMEDIATE");
-        if competing_write.is_ok() {
-            db.execute_batch("ROLLBACK").unwrap();
-        }
-        let second_run = scope.spawn(|| lab.request(first.clone()));
-        std::fs::write(gate.join("go"), "").unwrap();
-        let first_result = first_run.join().unwrap();
-        let second_result = second_run.join().unwrap();
-        assert!(
-            matches!(
-                competing_write,
-                Err(rusqlite::Error::SqliteFailure(error, _))
-                    if error.code == rusqlite::ErrorCode::DatabaseBusy
-            ),
-            "the first request must hold a write transaction while checking the id"
-        );
-        assert_eq!(first_result.code, 0, "{}", first_result.out);
-        assert_eq!(second_result.code, 0, "{}", second_result.out);
-        assert_eq!(first_result.json, second_result.json);
-    });
-    assert_eq!(lab.entries().len(), 1);
-    assert_eq!(lab.count("enqueued", None), 1);
-}
-
-#[test]
-fn request_publish_retries_when_its_answer_was_not_recorded() {
-    let lab = Lab::new("request-publish-crash");
-    let change = "0123456789abcdef0123456789abcdef";
-    let version = helper_version(
-        &lab,
-        change,
-        &lab.main(),
-        &lab.main(),
-        "request.txt",
-        "published\n",
-    );
-    let request = json!({
-        "op": "publish", "change": change, "commit": version,
-        "request_id": "publish-crash"
-    });
-    let died = lab.run(
-        &lab.repo(),
-        &["request"],
-        &[("AIGIT_FAILPOINT", "request_before_record")],
-        Some(&request.to_string()),
-    );
-    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
-    let reference = format!("refs/aigit/v/{change}/{version}");
-    assert_eq!(lab.git(&lab.repo(), &["rev-parse", &reference]), version);
-
-    // publish writes the git ref before its database row. Replaying safely
-    // installs the missing row against that same ref.
-    let replay = lab.request(request);
-    assert_eq!(replay.code, 0, "{}", replay.out);
-    assert_eq!(replay.json["added"], true);
-    let shown = lab.ok(&lab.repo(), &["show", change]);
-    assert_eq!(shown["versions"], 1);
-    assert_eq!(shown["version"]["commit"], version);
-    assert_eq!(lab.git(&lab.repo(), &["rev-parse", &reference]), version);
-}
-
-#[test]
-fn a_request_without_an_answer_leaves_no_queue_entry() {
-    let lab = Lab::new("request-rollback");
-    let w = lab.connect("w1");
-    lab.set_line(&w, "f.txt", 2, "two");
-    let published = lab.quiet(&w, &["publish"]);
-    let request = json!({
-        "op": "enqueue", "change": published["status"]["change"]["id"],
-        "version": published["published"], "request_id": "enqueue-crash"
-    });
-    let died = lab.run(
-        &lab.repo(),
-        &["request"],
-        &[("AIGIT_FAILPOINT", "request_before_record")],
-        Some(&request.to_string()),
-    );
-    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
-    assert!(
-        lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-    let first = lab.request(request.clone());
-    assert_eq!(first.code, 0, "{} {}", first.out, first.err);
-    lab.ok(&lab.repo(), &["queue", "run"]);
-    assert_eq!(lab.request(request).json, first.json);
-    assert_eq!(lab.entries().len(), 1);
-    assert_eq!(lab.count("enqueued", None), 1);
-}
-
-#[test]
-fn a_request_written_for_a_newer_way_is_refused() {
+fn only_protocol_two_is_accepted() {
     let lab = Lab::new("protocol");
     let (_w, change, _entry) = queued(&lab, "w1", 2, "two");
 
-    // Any answer says which way this center reads up to.
+    // Any answer says which protocol version this center speaks.
     let main = lab.request(json!({"op": "main"}));
     assert_eq!(main.code, 0, "{}", main.out);
-    assert_eq!(main.json["protocol"], 1);
-    let said = lab.request(json!({"op": "main", "protocol": 1}));
+    assert_eq!(main.json["protocol"], 2);
+    let said = lab.raw_request(json!({"op": "main", "protocol": 2}));
     assert_eq!(said.code, 0, "{}", said.out);
 
-    // Written for a way this center does not know: refused, nothing done.
-    let newer = lab.request(json!({"op": "close", "change": change, "protocol": 2}));
-    assert_eq!(newer.code, 1, "{}", newer.out);
-    assert_eq!(newer.json["error"], "protocol");
-    assert_eq!(newer.json["data"]["protocol"], 2);
-    assert_eq!(newer.json["data"]["newest"], 1);
-    let status = lab.request(json!({"op": "status", "change": change}));
-    assert_eq!(status.json["change"]["state"], "open", "{}", status.out);
+    // Omitted protocol (= 1), explicit protocol 1, and protocol 3 are all refused without side effects.
+    for (req, expected_proto) in [
+        (json!({"op": "close", "change": change}), json!(1)),
+        (
+            json!({"op": "close", "change": change, "protocol": 1}),
+            json!(1),
+        ),
+        (
+            json!({"op": "close", "change": change, "protocol": 3}),
+            json!(3),
+        ),
+        (json!({"op": "main", "protocol": 0}), json!(0)),
+    ] {
+        let refused = lab.raw_request(req);
+        assert_eq!(refused.code, 1, "{}", refused.out);
+        assert_eq!(refused.json["error"], "protocol", "{}", refused.out);
+        assert_eq!(refused.json["protocol"], 2, "{}", refused.out);
+        assert_eq!(
+            refused.json["data"]["protocol"], expected_proto,
+            "{}",
+            refused.out
+        );
+        assert_eq!(refused.json["data"]["oldest"], 2, "{}", refused.out);
+        assert_eq!(refused.json["data"]["newest"], 2, "{}", refused.out);
+    }
 
-    let zero = lab.request(json!({"op": "main", "protocol": 0}));
-    assert_eq!(zero.json["error"], "protocol", "{}", zero.out);
-    let text = lab.request(json!({"op": "main", "protocol": "1"}));
+    let status = lab.request(json!({"op": "changes", "ids": [change]}));
+    assert_eq!(status.json["changes"][0]["state"], "open", "{}", status.out);
+
+    let text = lab.raw_request(json!({"op": "main", "protocol": "2"}));
     assert_eq!(text.json["error"], "usage", "{}", text.out);
 }
 
-#[test]
-fn saying_the_first_way_is_the_same_request_as_not_saying() {
-    let lab = Lab::new("protocol-id");
-    let (_w, change, entry) = queued(&lab, "w1", 2, "two");
-    let version = entry["version"].as_str().unwrap();
-    let first = lab.request(json!({
-        "op": "enqueue", "change": change, "version": version,
-        "message": "m", "request_id": "same"
-    }));
-    assert_eq!(first.code, 0, "{}", first.out);
-    let again = lab.request(json!({
-        "op": "enqueue", "change": change, "version": version,
-        "message": "m", "request_id": "same", "protocol": 1
-    }));
-    assert_eq!(again.code, 0, "{}", again.out);
-    assert_eq!(again.json, first.json);
-}
-
-// 请求先核对格式再做事：版本不认、JSON 坏了、protocol 大到装不下、request_id 不是字符串，都什么也
-// 不做；回答（包括出错的）顶层都说这个中心认到第几版。
+// 请求先核对格式再做事：协议号不对、JSON 坏了、protocol 大到装不下、带了去掉的 request_id，
+// 都什么也不做；回答（包括出错的）顶层都说这个中心认第 2 版。
 #[test]
 fn a_refused_request_does_nothing_first() {
     let lab = Lab::new("protocol-first");
@@ -291,9 +114,12 @@ fn a_refused_request_does_nothing_first() {
         &["worktree", "remove", "--force", w.to_str().unwrap()],
     );
 
-    let newer = lab.request(json!({"op": "main", "protocol": 2}));
+    let older = lab.raw_request(json!({"op": "main", "protocol": 1}));
+    assert_eq!(older.json["error"], "protocol", "{}", older.out);
+    assert_eq!(older.json["protocol"], 2, "{}", older.out);
+    let newer = lab.raw_request(json!({"op": "main", "protocol": 3}));
     assert_eq!(newer.json["error"], "protocol", "{}", newer.out);
-    assert_eq!(newer.json["protocol"], 1, "{}", newer.out);
+    assert_eq!(newer.json["protocol"], 2, "{}", newer.out);
     let broken = lab.run(
         &lab.repo(),
         &["request"],
@@ -301,11 +127,13 @@ fn a_refused_request_does_nothing_first() {
         Some("{not json"),
     );
     assert_ne!(broken.code, 0);
-    assert_eq!(broken.json["protocol"], 1, "{}", broken.out);
-    let huge = lab.request(json!({"op": "main", "protocol": u64::MAX}));
+    assert_eq!(broken.json["protocol"], 2, "{}", broken.out);
+    let huge = lab.raw_request(json!({"op": "main", "protocol": u64::MAX}));
     assert_eq!(huge.json["error"], "protocol", "{}", huge.out);
-    let id = lab.request(json!({"op": "main", "request_id": 7}));
-    assert_eq!(id.json["error"], "usage", "{}", id.out);
+    let rid = lab.request(json!({"op": "main", "request_id": "r1"}));
+    assert_eq!(rid.json["error"], "usage", "{}", rid.out);
+    let rid_num = lab.request(json!({"op": "main", "request_id": 7}));
+    assert_eq!(rid_num.json["error"], "usage", "{}", rid_num.out);
 
     let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
     let state: String = db
@@ -319,9 +147,9 @@ fn a_refused_request_does_nothing_first() {
     );
 }
 
-// request_id 的 publish：冲突重算在写事务外执行，重算失败不回滚已提交的版本，重发返回保存的回答。
+// publish 的冲突重算在写事务外执行，重算失败不回滚已提交的版本，按内容重发幂等。
 #[test]
-fn request_id_publish_survives_conflict_refresh_error_and_replays_cleanly() {
+fn publish_survives_conflict_refresh_error_and_replays_cleanly() {
     let lab = Lab::new("req-pub-refresh");
     let change = "0123456789abcdef0123456789abcdef";
     let version = helper_version(
@@ -333,8 +161,7 @@ fn request_id_publish_survives_conflict_refresh_error_and_replays_cleanly() {
         "published\n",
     );
     let req = json!({
-        "op": "publish", "change": change, "commit": version,
-        "request_id": "pub-refresh-err"
+        "protocol": 2, "op": "publish", "change": change, "commit": version,
     });
     let first = lab.run(
         &lab.repo(),
@@ -352,15 +179,15 @@ fn request_id_publish_survives_conflict_refresh_error_and_replays_cleanly() {
         "{}",
         first.err
     );
-    // Version is committed in DB and stale note remains for catch-up.
     let shown = lab.ok(&lab.repo(), &["show", change]);
     assert_eq!(shown["versions"], 1, "{shown}");
-    // Replay returns the recorded answer identically.
+    // Re-sending the same commit is content-idempotent (`added: false`).
     let replay = lab.request(req);
     assert_eq!(replay.code, 0, "{}", replay.out);
-    assert_eq!(replay.json, first.json);
+    assert_eq!(replay.json["added"], false, "{}", replay.out);
+    assert_eq!(replay.json["version_count"], 1, "{}", replay.out);
 
-    // With an active conflict, publish with request_id refreshes conflicts and replay matches.
+    // With an active conflict, publish refreshes conflicts and returns them.
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "from w1");
     lab.quiet(&w1, &["publish"]);
@@ -373,7 +200,7 @@ fn request_id_publish_survives_conflict_refresh_error_and_replays_cleanly() {
         "f.txt",
         "1\nfrom c2\n3\n",
     );
-    let req2 = json!({"op": "publish", "change": c2, "commit": v2, "request_id": "pub-conflict"});
+    let req2 = json!({"op": "publish", "change": c2, "commit": v2});
     let r2 = lab.request(req2.clone());
     assert_eq!(r2.code, 0, "{}", r2.out);
     assert_eq!(
@@ -382,10 +209,12 @@ fn request_id_publish_survives_conflict_refresh_error_and_replays_cleanly() {
         "{}",
         r2.out
     );
-    assert_eq!(lab.request(req2).json, r2.json);
+    let r2_again = lab.request(req2);
+    assert_eq!(r2_again.json["added"], false);
+    assert_eq!(r2_again.json["conflicts"], r2.json["conflicts"]);
 }
 
-// 首次发版前，main、status 请求和 aigit status --json 都给出持久的 machine 号和统一的 merge_rules 指纹。
+// 首次发版前，main 请求和 aigit status --json 都给出持久的 machine 号和统一的 merge_rules 指纹。
 #[test]
 fn main_and_status_expose_machine_and_merge_rules_before_first_publish() {
     let lab = Lab::new("machine-and-rules");
@@ -409,33 +238,34 @@ fn main_and_status_expose_machine_and_merge_rules_before_first_publish() {
     assert_eq!(m2["machine"], machine.as_str());
     assert_ne!(rules2, rules1);
 
-    // After first publish, show.dir.machine and request status match the same machine & merge_rules.
+    // After first publish, CLI `show` and `status` expose the same machine & merge_rules.
     lab.set_line(&w, "f.txt", 2, "two");
     lab.ok(&w, &["publish"]);
     let change = lab.change(&w);
     let shown = lab.ok(&repo, &["show", &change]);
     assert_eq!(shown["dir"]["machine"], machine.as_str(), "{shown}");
-    let req_st = lab.request(json!({"op": "status", "change": change})).json;
-    assert_eq!(req_st["machine"], machine.as_str(), "{req_st}");
-    assert_eq!(req_st["merge_rules"], rules2.as_str(), "{req_st}");
+    assert_eq!(shown["machine"], machine.as_str(), "{shown}");
+    assert_eq!(shown["merge_rules"], rules2.as_str(), "{shown}");
+    let cli_st = lab.ok(&w, &["status"]);
+    assert_eq!(cli_st["status"]["machine"], machine.as_str(), "{cli_st}");
+    assert_eq!(cli_st["status"]["merge_rules"], rules2.as_str(), "{cli_st}");
 }
 
-// #7 / wdreview M13: `publish` 的回答是冲突重算之后读的现状（加上 `added`），同号重发也一样：
-// 并发发布了新版本，回答里的 `version` 是更新的那一版（发的人按 `commit` 认出自己的不再是最新）；
-// 并发关闭了改动，回答说已关。存下的回答不回填。
+// #7 / wdreview M13: `publish` 的回答是冲突重算之后读的现状（加上 `added`）：
+// 并发发布了新版本，回答里的 `latest` 是更新的那一版；并发关闭了改动，回答说已关。
 #[test]
-fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_updates() {
+fn publish_finish_post_preserves_version_and_state_under_concurrent_updates() {
     let lab = Lab::new("pub-finish-race");
     let main = lab.main();
 
-    // Case 1: concurrent v2 on the same change while v1 is paused before finish_post backfill.
+    // Case 1: concurrent v2 on the same change while v1 is paused before finish_post read.
     let c1 = "11112222333344445555666677778888";
     let v1 = helper_version(&lab, c1, &main, &main, "a.txt", "v1\n");
     let v2 = helper_version(&lab, c1, &main, &main, "a.txt", "v2\n");
     let gate1 = lab.root.join("finish-gate-1");
     std::fs::create_dir_all(&gate1).unwrap();
     let pause1 = format!("publish_after_refresh={}", gate1.display());
-    let req1 = json!({"op": "publish", "change": c1, "commit": v1, "request_id": "pub-v1"});
+    let req1 = json!({"protocol": 2, "op": "publish", "change": c1, "commit": v1});
 
     let res1 = std::thread::scope(|s| {
         let t1 = s.spawn(|| {
@@ -456,24 +286,23 @@ fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_u
 
         let r2 = lab.request(json!({"op": "publish", "change": c1, "commit": v2}));
         assert_eq!(r2.code, 0, "{}", r2.out);
-        assert_eq!(r2.json["versions"], 2);
+        assert_eq!(r2.json["version_count"], 2);
 
         std::fs::write(gate1.join("go"), "").unwrap();
         t1.join().unwrap()
     });
     assert_eq!(res1.code, 0, "{} {}", res1.out, res1.err);
-    assert_eq!(res1.json["version"]["commit"], v2.as_str(), "{}", res1.out);
-    assert_eq!(res1.json["versions"], 2, "{}", res1.out);
+    assert_eq!(res1.json["latest"]["commit"], v2.as_str(), "{}", res1.out);
+    assert_eq!(res1.json["version_count"], 2, "{}", res1.out);
     assert_eq!(res1.json["added"], true, "{}", res1.out);
-    assert_eq!(lab.request(req1).json, res1.json);
 
-    // Case 2: concurrent close on the same change while v1 is paused before finish_post backfill.
+    // Case 2: concurrent close on the same change while v1 is paused before finish_post read.
     let c2 = "88887777666655554444333322221111";
     let v2_1 = helper_version(&lab, c2, &main, &main, "b.txt", "b1\n");
     let gate2 = lab.root.join("finish-gate-2");
     std::fs::create_dir_all(&gate2).unwrap();
     let pause2 = format!("publish_after_refresh={}", gate2.display());
-    let req2 = json!({"op": "publish", "change": c2, "commit": v2_1, "request_id": "pub-close"});
+    let req2 = json!({"protocol": 2, "op": "publish", "change": c2, "commit": v2_1});
 
     let res2 = std::thread::scope(|s| {
         let t2 = s.spawn(|| {
@@ -499,21 +328,15 @@ fn publish_request_id_finish_post_preserves_version_and_state_under_concurrent_u
         t2.join().unwrap()
     });
     assert_eq!(res2.code, 0, "{} {}", res2.out, res2.err);
-    assert_eq!(res2.json["change"]["state"], "closed", "{}", res2.out);
-    assert_eq!(
-        res2.json["version"]["commit"],
-        v2_1.as_str(),
-        "{}",
-        res2.out
-    );
+    assert_eq!(res2.json["state"], "closed", "{}", res2.out);
+    assert_eq!(res2.json["latest"]["commit"], v2_1.as_str(), "{}", res2.out);
     assert_eq!(res2.json["added"], true, "{}", res2.out);
-    assert_eq!(lab.request(req2).json, res2.json);
 }
 
-// #15：带 request_id 的 publish 崩在 after_version 后，同号重放应补算冲突、清掉 stale 并按当前库现算回答。
+// #15：publish 崩在 after_version 后，stale 记号留在库里，下一条命令补算冲突并清掉 stale。
 #[test]
-fn publish_request_id_replay_after_crash_backfills_conflicts_and_clears_stale() {
-    let lab = Lab::new("pub-replay-stale");
+fn publish_crash_after_version_backfills_conflicts_on_next_command() {
+    let lab = Lab::new("pub-crash-stale");
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "from w1");
     lab.quiet(&w1, &["publish"]);
@@ -528,8 +351,7 @@ fn publish_request_id_replay_after_crash_backfills_conflicts_and_clears_stale() 
         "1\nfrom c2\n3\n",
     );
     let req = json!({
-        "op": "publish", "change": c2, "commit": v2,
-        "request_id": "pub-after-version-crash"
+        "protocol": 2, "op": "publish", "change": c2, "commit": v2,
     });
     let crashed = lab.run(
         &lab.repo(),
@@ -542,21 +364,21 @@ fn publish_request_id_replay_after_crash_backfills_conflicts_and_clears_stale() 
     );
     assert_eq!(crashed.code, 86, "{} {}", crashed.out, crashed.err);
 
-    // Immediately replay the same request_id without any intervening command.
-    let replay = lab.request(req.clone());
-    assert_eq!(replay.code, 0, "{} {}", replay.out, replay.err);
-    assert_eq!(replay.json["added"], true, "{}", replay.out);
+    // Next read command reconciles and catches up stale conflicts.
+    let read = lab.request(json!({"op": "changes", "ids": [c2], "with": ["conflicts"]}));
+    assert_eq!(read.code, 0, "{} {}", read.out, read.err);
     assert_eq!(
-        replay.json["conflicts"].as_array().unwrap().len(),
+        read.json["changes"][0]["conflicts"]
+            .as_array()
+            .unwrap()
+            .len(),
         1,
-        "replay must backfill fresh conflicts: {}",
-        replay.out
+        "next command must backfill fresh conflicts: {}",
+        read.out
     );
     let stale_left: i64 = rusqlite::Connection::open(lab.data().join("state.db"))
         .unwrap()
         .query_row("SELECT COUNT(*) FROM stale", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(stale_left, 0, "replay must clear stale");
-    // A subsequent replay recomputes the same current status from the database.
-    assert_eq!(lab.request(req).json, replay.json);
+    assert_eq!(stale_left, 0, "next command must clear stale");
 }

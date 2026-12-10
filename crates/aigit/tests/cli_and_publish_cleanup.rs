@@ -38,79 +38,6 @@ fn req_ok(lab: &Lab, req: Value) -> Value {
 }
 
 #[test]
-fn merge_and_unknown_ops_do_not_cache_in_requests() {
-    let lab = Lab::new("merge-readonly");
-    let repo = lab.repo();
-    let w1 = lab.connect("w1");
-    let w2 = lab.connect("w2");
-    let base = lab.git(&repo, &["rev-parse", MAIN]);
-
-    lab.set_line(&w1, "f.txt", 2, "w1-change");
-    let p1 = lab.ok(&w1, &["publish"]);
-    let tree1 = p1["status"]["version"]["tree"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let cid1 = p1["status"]["change"]["id"].as_str().unwrap().to_string();
-
-    // First `merge` with a `request_id` sees current main.
-    let m1 = req_ok(
-        &lab,
-        json!({
-            "op": "merge",
-            "change": cid1,
-            "tree": tree1,
-            "base": base,
-            "request_id": "req-merge-1",
-        }),
-    );
-    assert_eq!(m1["main"].as_str().unwrap(), base);
-
-    // Advance main via w2 landing.
-    lab.set_line(&w2, "f.txt", 9, "w2-landed");
-    lab.ok(&w2, &["land", "-m", "w2"]);
-    let new_main = lab.git(&repo, &["rev-parse", MAIN]);
-    assert_ne!(new_main, base);
-
-    // Replaying `merge` with the SAME `request_id` must recompute against the new main!
-    let m2 = req_ok(
-        &lab,
-        json!({
-            "op": "merge",
-            "change": cid1,
-            "tree": tree1,
-            "base": base,
-            "request_id": "req-merge-1",
-        }),
-    );
-    assert_eq!(m2["main"].as_str().unwrap(), new_main);
-    assert_ne!(m2["tree"], m1["tree"]);
-
-    // Unknown op with `request_id` fails with `usage` without recording into `requests`.
-    let r = lab.run(
-        &repo,
-        &["request"],
-        &[],
-        Some(&json!({"op": "no_such_op", "request_id": "req-unknown-1"}).to_string()),
-    );
-    assert_eq!(r.code, 1);
-    assert_eq!(r.json["error"], "usage");
-
-    let conn = Connection::open(lab.data().join("state.db")).unwrap();
-    let count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM requests WHERE id IN ('req-merge-1', 'req-unknown-1')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(
-        count, 0,
-        "read-only and unknown ops must not write requests"
-    );
-}
-
-#[test]
 fn changes_name_follows_latest_author_and_rejects_bad_labels() {
     let lab = Lab::new("name-and-labels");
     let repo = lab.repo();
@@ -144,15 +71,15 @@ fn changes_name_follows_latest_author_and_rejects_bad_labels() {
             "op": "publish",
             "change": cid,
             "commit": v2,
-            "previous": v1,
+            "expect": {"latest": v1},
             "title": "second title",
         }),
     );
-    assert_eq!(pub2["change"]["name"], "Bob");
-    assert_eq!(pub2["change"]["who"]["name"], "Bob");
-    assert_eq!(pub2["change"]["title"], "second title");
+    assert_eq!(pub2["name"], "Bob");
+    assert_eq!(pub2["who"]["name"], "Bob");
+    assert_eq!(pub2["title"], "second title");
 
-    // Verify `ls`, `show`, `latest`, and w2's `conflicts` all agree on "Bob".
+    // Verify `ls`, `show`, `changes`, and w2's `conflicts` all agree on "Bob".
     let ls = lab.ok(&repo, &["ls"]);
     let c_ls = ls["changes"]
         .as_array()
@@ -167,11 +94,14 @@ fn changes_name_follows_latest_author_and_rejects_bad_labels() {
     assert_eq!(shown["change"]["name"], "Bob");
     assert_eq!(shown["change"]["who"]["name"], "Bob");
 
-    let latest = req_ok(&lab, json!({"op": "latest", "ids": [cid]}));
-    assert_eq!(latest["changes"][0]["change"]["name"], "Bob");
+    let latest = req_ok(&lab, json!({"op": "changes", "ids": [cid]}));
+    assert_eq!(latest["changes"][0]["name"], "Bob");
 
-    let st2 = req_ok(&lab, json!({"op": "status", "change": cid2}));
-    let cf = st2["conflicts"]
+    let st2 = req_ok(
+        &lab,
+        json!({"op": "changes", "ids": [cid2], "with": ["conflicts"]}),
+    );
+    let cf = st2["changes"][0]["conflicts"]
         .as_array()
         .unwrap()
         .iter()
@@ -201,12 +131,7 @@ fn changes_name_follows_latest_author_and_rejects_bad_labels() {
         let msg = format!("bad label\n\nAigit-Change: {cid}\nAigit-Label: {bad}\n");
         let commit =
             lab.run_git_commit_tree(&repo, &tree2, &base, &msg, "Bob", "bob@example.invalid");
-        let r = lab.run(
-            &repo,
-            &["request"],
-            &[],
-            Some(&json!({"op": "publish", "change": cid, "commit": commit}).to_string()),
-        );
+        let r = lab.request(json!({"op": "publish", "change": cid, "commit": commit}));
         assert_eq!(r.code, 1, "bad label {bad:?} must fail");
         assert_eq!(r.json["error"], "invalid", "bad label {bad:?}: {}", r.out);
     }

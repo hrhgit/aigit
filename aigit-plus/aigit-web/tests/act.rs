@@ -461,7 +461,7 @@ fn runner_kicked_by_ordinary_aigit_command_finds_plugin_via_plugin_path() {
     let kicked = lab.aigit(&repo, &["ls"]);
     assert!(kicked["changes"].is_array(), "{kicked}");
 
-    let ask = json!({"op": "entry", "entry": entry_id}).to_string();
+    let ask = json!({"protocol": 2, "op": "entry", "entry": entry_id}).to_string();
     let final_entry = aigit_plugin_kit::testing::wait_for_ok(
         "普通 aigit 命令踢起的处理程序通过 aigit.pluginPath 完成落地",
         || {

@@ -106,7 +106,10 @@ impl StreamProc {
         }
     }
 
-    fn send(&mut self, req: Value) -> Value {
+    fn send(&mut self, mut req: Value) -> Value {
+        if let Some(map) = req.as_object_mut() {
+            map.entry("protocol").or_insert_with(|| json!(2));
+        }
         let stdin = self.stdin.as_mut().expect("stdin still open");
         writeln!(stdin, "{req}").unwrap();
         stdin.flush().unwrap();
@@ -254,7 +257,7 @@ fn stream_first_line_error_does_not_lose_owed_spread() {
     let mut stream = StreamProc::spawn(&lab, &[]);
 
     // Line 1 fails inside `answer()` after center is opened; owed spread must still be kicked.
-    let err = stream.send(json!({"op": "show", "id": "00000000000000000000000000000000"}));
+    let err = stream.send(json!({"op": "entry", "entry": 999999}));
     assert_eq!(err["ok"], false, "{err}");
 
     lab.wait_until("w2 catches up even though line 1 errored", || {
@@ -309,19 +312,19 @@ fn stream_closes_gone_worktree_change_on_next_line() {
     let change = lab.change(&w);
 
     let mut stream = StreamProc::spawn(&lab, &[("AIGIT_NO_RUNNER", "1")]);
-    let s1 = stream.send(json!({"op": "show", "id": &change}));
-    assert_eq!(s1["change"]["state"], "open", "{s1}");
+    let s1 = stream.send(json!({"op": "changes", "ids": [&change]}));
+    assert_eq!(s1["changes"][0]["state"], "open", "{s1}");
 
     // Remove the worktree mid-stream; the next line must detect the worktree change and close it.
     lab.git(
         &lab.repo(),
         &["worktree", "remove", "--force", w.to_str().unwrap()],
     );
-    let s2 = stream.send(json!({"op": "show", "id": &change}));
+    let s2 = stream.send(json!({"op": "changes", "ids": [&change]}));
     assert_eq!(
-        s2["change"]["state"], "closed",
+        s2["changes"][0]["state"], "closed",
         "worktree removed mid-stream must close its change on next line: {s2}"
     );
-    assert_eq!(s2["change"]["close_reason"], "gone", "{s2}");
+    assert_eq!(s2["changes"][0]["close_reason"], "gone", "{s2}");
     stream.finish();
 }

@@ -322,7 +322,7 @@ fn remote_machine_dir_is_not_told_locally() {
         "id": "remote-id"
     });
     let req = serde_json::json!({
-        "op": "publish", "change": change, "commit": commit, "dir": far
+        "protocol": 2, "op": "publish", "change": change, "commit": commit, "dir": far
     })
     .to_string();
     let r = lab.run(&lab.repo(), &["request"], Some(&req));

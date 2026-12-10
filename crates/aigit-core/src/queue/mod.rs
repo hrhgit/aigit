@@ -26,7 +26,7 @@ mod state;
 
 pub(crate) use candidate::Made;
 pub(crate) use health::infra_alarms;
-pub(crate) use holders::{ask_cancel_holders, ask_replace_holders, first_holder};
+pub(crate) use holders::{ask_cancel_holders, ask_replace_holders};
 pub(crate) use ops::{
     PreparedRevert, commit_cancel, commit_enqueue, commit_retry, commit_revert, prepare_revert,
     replace_target,
@@ -67,20 +67,9 @@ impl Kind {
 const ENTRY_SELECT: &str =
     "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail, q.candidate,
             q.main_at, q.attempts, q.enqueued, q.updated,
-            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), q.request_id, q.kind,
+            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), q.kind,
             v.head, COALESCE(rv.who, rb.who)
      FROM queue q
-     LEFT JOIN reverts rv ON q.kind='revert' AND rv.entry=q.id
-     LEFT JOIN rollbacks rb ON q.kind='rollback' AND rb.entry=q.id
-     LEFT JOIN versions v ON v.commit_sha=q.version";
-
-pub(crate) const ASKED_ENTRY_SELECT: &str =
-    "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail, q.candidate,
-            q.main_at, q.attempts, q.enqueued, q.updated,
-            rv.landing, rb.target, rb.upto, COALESCE(q.files, 0), a.request_id, q.kind,
-            v.head, COALESCE(rv.who, rb.who), a.withdrawn, a.version <> q.version
-     FROM asked a
-     JOIN queue q ON q.id=a.entry
      LEFT JOIN reverts rv ON q.kind='revert' AND rv.entry=q.id
      LEFT JOIN rollbacks rb ON q.kind='rollback' AND rb.entry=q.id
      LEFT JOIN versions v ON v.commit_sha=q.version";
@@ -88,7 +77,7 @@ pub(crate) const ASKED_ENTRY_SELECT: &str =
 fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let change: String = r.get(1)?;
     let change = (!change.is_empty()).then_some(change);
-    let who: Option<String> = r.get(19)?;
+    let who: Option<String> = r.get(18)?;
     let who = who.map(parsed).unwrap_or(Value::Null);
     Ok(json!({
         "entry": r.get::<_, i64>(0)?, "change": change, "version": r.get::<_, String>(2)?,
@@ -98,18 +87,11 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "enqueued": r.get::<_, i64>(10)?, "updated": r.get::<_, i64>(11)?,
         "reverts": r.get::<_, Option<String>>(12)?,
         "to": r.get::<_, Option<String>>(13)?, "upto": r.get::<_, Option<String>>(14)?,
-        "files": r.get::<_, i64>(15)?, "request_id": r.get::<_, Option<String>>(16)?,
-        "kind": r.get::<_, String>(17)?,
-        "head": r.get::<_, Option<String>>(18)?,
+        "files": r.get::<_, i64>(15)?,
+        "kind": r.get::<_, String>(16)?,
+        "head": r.get::<_, Option<String>>(17)?,
         "who": who,
     }))
-}
-
-pub(crate) fn asked_entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
-    let mut out = entry_from_row(r)?;
-    out["withdrawn"] = json!(r.get::<_, i64>(20)? != 0);
-    out["replaced"] = json!(r.get::<_, i64>(21)? != 0);
-    Ok(out)
 }
 
 pub fn entry_json(db: &Connection, id: i64) -> Result<Option<Value>> {
@@ -126,52 +108,6 @@ pub fn entry(store: &Store, id: i64) -> Result<Value> {
     entry_json(&store.db, id)?.ok_or_else(missing)
 }
 
-/// Whether a `landed` queue entry is still live on `main` (reconciled first):
-/// `None` when the entry is not `landed`; for `land`, whether an un-reverted
-/// landing of `(change, version)` is on main; for `revert`, whether its target
-/// landing is in `reverted`; for `rollback`, whether its candidate commit is on
-/// main's first-parent line.
-pub(crate) fn entry_live(store: &Store, entry: &Value, main: &str) -> Result<Option<bool>> {
-    if entry["state"].as_str() != Some("landed") {
-        return Ok(None);
-    }
-    match entry["kind"].as_str() {
-        Some("land") => {
-            let (Some(change), Some(version)) =
-                (entry["change"].as_str(), entry["version"].as_str())
-            else {
-                return Ok(Some(false));
-            };
-            let live: bool = store
-                .db
-                .prepare_cached(
-                    "SELECT EXISTS(
-                   SELECT 1 FROM landings l
-                   WHERE l.change_id=?1 AND l.version=?2
-                     AND NOT EXISTS(SELECT 1 FROM reverted r WHERE r.landing=l.main_commit)
-                 )",
-                )?
-                .query_row([change, version], |r| r.get(0))?;
-            Ok(Some(live))
-        }
-        Some("revert") => {
-            let Some(landing) = entry["reverts"].as_str() else {
-                return Ok(Some(false));
-            };
-            let live: bool = store
-                .db
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM reverted WHERE landing=?1)")?
-                .query_row([landing], |r| r.get(0))?;
-            Ok(Some(live))
-        }
-        Some("rollback") => match entry["candidate"].as_str() {
-            Some(cand) => Ok(Some(store.git.is_first_parent_ancestor(cand, main)?)),
-            None => Ok(Some(false)),
-        },
-        _ => Ok(None),
-    }
-}
-
 /// The change's latest request to land a version, in whatever state; not
 /// one that takes a landing back. While one is in line it is the newest of
 /// them: the one that is not landing yet, if there is one behind one that
@@ -179,7 +115,7 @@ pub(crate) fn entry_live(store: &Store, entry: &Value, main: &str) -> Result<Opt
 pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
     let sql = "SELECT q.id, q.change_id, q.version, q.message, q.state, q.reason, q.detail,
                       q.candidate, q.main_at, q.attempts, q.enqueued, q.updated,
-                      NULL, NULL, NULL, COALESCE(q.files, 0), q.request_id, q.kind,
+                      NULL, NULL, NULL, COALESCE(q.files, 0), q.kind,
                       v.head, NULL
                FROM queue q
                LEFT JOIN versions v ON v.commit_sha=q.version
@@ -192,13 +128,12 @@ pub fn last_entry(db: &Connection, change: &str) -> Result<Option<Value>> {
 }
 
 /// What a request to the queue says besides what it asks for: the text
-/// for the commit it makes, how many changed files its first line names
-/// (0: none), and the request's own number, if it gave one.
+/// for the commit it makes, and how many changed files its first line names
+/// (0: none).
 #[derive(Clone, Copy)]
 pub(crate) struct Asked<'a> {
     pub message: &'a str,
     pub files: i64,
-    pub request_id: Option<&'a str>,
 }
 
 /// Inside a write: a new entry at the end of the line. Its number is made
@@ -211,14 +146,13 @@ pub(crate) fn add(
     asked: Asked,
 ) -> Result<i64> {
     db.execute(
-        "INSERT INTO queue(change_id, version, message, files, request_id, kind, state, enqueued, updated)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 'queued', ?7, ?7)",
+        "INSERT INTO queue(change_id, version, message, files, kind, state, enqueued, updated)
+         VALUES(?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?6)",
         params![
             change,
             version,
             asked.message,
             asked.files,
-            asked.request_id,
             kind.as_str(),
             now()
         ],

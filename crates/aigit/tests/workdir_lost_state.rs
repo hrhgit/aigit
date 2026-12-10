@@ -21,7 +21,7 @@ fn publish_collaborator_v2(lab: &Lab, helper: &Path, change: &str, v1: &str, bas
     let msg = format!("collab v2\n\nAigit-Change: {change}\nAigit-Previous: {v1}\n");
     let v2 = lab.git(&repo, &["commit-tree", &tree, "-p", base, "-m", &msg]);
     let r = lab.request(json!({
-        "op": "publish", "change": change, "commit": v2, "previous": v1,
+        "op": "publish", "change": change, "commit": v2, "expect": {"latest": v1},
     }));
     assert_eq!(r.code, 0, "{}", r.out);
     v2
@@ -85,7 +85,7 @@ fn lost_state_sync_preserves_collaborator_v2_with_local_edits() {
     // Plain `publish` refuses to clobber collaborator's v2.
     let stale = lab.run(&w1, &["publish"], &[], None);
     assert_eq!(stale.code, 1, "{}", stale.out);
-    assert_eq!(stale.json["error"], "stale", "{}", stale.out);
+    assert_eq!(stale.json["error"], "changed", "{}", stale.out);
 
     // `sync` adopts v2 via 3-way merge against v1 and publishes v3 keeping both edits.
     let synced = lab.ok(&w1, &["sync"]);

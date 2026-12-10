@@ -2,7 +2,7 @@
 //!
 //! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
-use super::{Outcome, WorkDir, ask, items};
+use super::{Outcome, WorkDir, ask, items, view};
 use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
 use aigit_core::overdue;
@@ -38,17 +38,16 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
             (r, wd.root.clone())
         }
         Err(e) if e.code == "not_a_workdir" && store.git.config_bool("core.bare", false) => {
-            let main = store.reconcile()?;
-            let machine = store.machine_id()?;
-            let merge_rules = store.policy()?.fingerprint.clone();
+            let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+            let main = meta["main"].as_str().unwrap_or_default().to_string();
             let mirror = mirror::state_at(store, Some(&main))?;
             let queue = ask(store, json!({"op": "queue", "all": false}))?;
             let r = json!({
                 "workdir": Value::Null,
                 "branch": Value::Null,
                 "main": main,
-                "machine": machine,
-                "merge_rules": merge_rules,
+                "machine": meta["machine"],
+                "merge_rules": meta["merge_rules"],
                 "base": Value::Null,
                 "head": Value::Null,
                 "behind": Value::Null,
@@ -192,7 +191,7 @@ pub(crate) fn show_rejection(status: &Value, event: &Value) -> bool {
 }
 
 /// The change and its events after this directory's cursor, from one kernel
-/// `op:"status"` read. Only `ReportMode::Sync` advances the cursor.
+/// `op:"changes"` read. Only `ReportMode::Sync` advances the cursor.
 fn change_report(
     store: &Store,
     wd: &mut WorkDir,
@@ -202,29 +201,31 @@ fn change_report(
     let since = wd.state.cursor;
     let on_disk = mode == ReportMode::Publish;
     let req = json!({
-        "op": "status", "change": change,
+        "op": "changes",
+        "ids": [change],
+        "with": ["conflicts", "landings", "queue"],
         "events": {"since": since, "limit": 200, "on_disk": on_disk, "exclude": ["main_advanced", "dir_connected"]},
     });
-    let mut status = match ask(store, req) {
-        Ok(st) => st,
-        Err(e) if e.code == "not_found" => return Ok((Value::Null, vec![])),
-        Err(e) => return Err(e),
+    let resp = ask(store, req)?;
+    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
+        return Ok((Value::Null, vec![]));
     };
-    let events = match status.as_object_mut() {
-        Some(map) => {
-            let next = map.remove("next").and_then(|n| n.as_i64());
-            if mode == ReportMode::Sync
-                && let Some(next) = next
-                && next > since
-            {
-                wd.state.cursor = next;
-                wd.state_dirty.set(true);
-            }
-            map.remove("events").unwrap_or_default()
+    if item["ok"] != true {
+        if item["error"] == "not_found" {
+            return Ok((Value::Null, vec![]));
         }
-        None => Value::Null,
-    };
-    let news = items(&events)
+        return Err(view::item_err(item));
+    }
+    let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+    let status = view::legacy_status(item, &resp["main"], &meta);
+    if mode == ReportMode::Sync
+        && let Some(next) = resp["next"].as_i64()
+        && next > since
+    {
+        wd.state.cursor = next;
+        wd.state_dirty.set(true);
+    }
+    let news = items(&resp["events"])
         .filter(|e| e["kind"] != "rejected" || show_rejection(&status, e))
         .cloned()
         .collect();
@@ -319,27 +320,44 @@ pub(super) fn report_with(
     let (status, events, main, machine, merge_rules) = match &change {
         Some(change) => {
             let (st, ev) = change_report(store, wd, change, mode)?;
-            let main = match st["main"].as_str() {
-                Some(m) if !m.is_empty() => m.to_string(),
-                _ => store.reconcile()?,
-            };
-            let machine = match st["machine"].as_str() {
-                Some(m) if !m.is_empty() => m.to_string(),
-                _ => store.machine_id()?,
-            };
-            let merge_rules = match st["merge_rules"].as_str() {
-                Some(m) if !m.is_empty() => m.to_string(),
-                _ => store.policy()?.fingerprint.clone(),
-            };
-            (st, ev, main, machine, merge_rules)
+            let main = st["main"].as_str().filter(|m| !m.is_empty());
+            let machine = st["machine"].as_str().filter(|m| !m.is_empty());
+            let merge_rules = st["merge_rules"].as_str().filter(|m| !m.is_empty());
+            if let (Some(m), Some(mid), Some(mr)) = (main, machine, merge_rules) {
+                (
+                    st.clone(),
+                    ev,
+                    m.to_string(),
+                    mid.to_string(),
+                    mr.to_string(),
+                )
+            } else {
+                let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+                let m = main
+                    .or_else(|| meta["main"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let mid = machine
+                    .or_else(|| meta["machine"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let mr = merge_rules
+                    .or_else(|| meta["merge_rules"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                (st, ev, m, mid, mr)
+            }
         }
-        None => (
-            Value::Null,
-            vec![],
-            store.reconcile()?,
-            store.machine_id()?,
-            store.policy()?.fingerprint.clone(),
-        ),
+        None => {
+            let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+            (
+                Value::Null,
+                vec![],
+                meta["main"].as_str().unwrap_or_default().to_string(),
+                meta["machine"].as_str().unwrap_or_default().to_string(),
+                meta["merge_rules"].as_str().unwrap_or_default().to_string(),
+            )
+        }
     };
     let base = wd.base_against(store, &main)?;
     let notes = compute_notes(wd, change.is_some(), &main, base == main, mode);

@@ -15,7 +15,7 @@ fn publish_version(store: &Store, change: &str, tree: &str, base: &str, title: &
         .unwrap();
     let res = request::handle(
         store,
-        &json!({"op": "publish", "change": change, "commit": commit}),
+        &json!({"protocol": 2, "op": "publish", "change": change, "commit": commit}),
     )
     .unwrap();
     assert_eq!(res["added"], json!(true), "publish failed: {res}");
@@ -89,7 +89,7 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
     let v1 = publish_version(&store, change, &tree1, &base, "add a");
     let enq = request::handle(
         &store,
-        &json!({"op": "enqueue", "change": change, "version": v1}),
+        &json!({"protocol": 2, "op": "enqueue", "change": change, "version": v1}),
     )
     .unwrap();
     let entry_id = enq["entry"].as_i64().unwrap();
@@ -97,7 +97,11 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
     // A pending `pre-land` hook builds `candidate`, records it on the queue row,
     // and leaves the entry in `waiting` without advancing `refs/aigit/main`.
     aigit_core::queue::run(&store, &|_| {}).unwrap();
-    let waiting = request::handle(&store, &json!({"op": "entry", "entry": entry_id})).unwrap();
+    let waiting = request::handle(
+        &store,
+        &json!({"protocol": 2, "op": "entry", "entry": entry_id}),
+    )
+    .unwrap();
     assert_eq!(waiting["state"], "waiting", "{waiting}");
     let cand = waiting["candidate"]
         .as_str()
@@ -129,14 +133,23 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
     );
     assert_eq!(store.reconcile().unwrap(), r1);
 
-    let after = request::handle(&store, &json!({"op": "entry", "entry": entry_id})).unwrap();
+    let after = request::handle(
+        &store,
+        &json!({"protocol": 2, "op": "entry", "entry": entry_id}),
+    )
+    .unwrap();
     assert_eq!(
         after["state"], "waiting",
         "same-batch reverted landing must not mark its candidate entry landed: {after}"
     );
-    let shown = request::handle(&store, &json!({"op": "show", "id": change})).unwrap();
-    assert_eq!(shown["landed"][0]["main"], cand.as_str(), "{shown}");
-    assert_eq!(shown["landed"][0]["reverted"], r1.as_str(), "{shown}");
+    let shown = request::handle(
+        &store,
+        &json!({"protocol": 2, "op": "changes", "ids": [change], "with": ["landings"]}),
+    )
+    .unwrap();
+    let item = &shown["changes"][0];
+    assert_eq!(item["landings"][0]["main_commit"], cand.as_str(), "{shown}");
+    assert_eq!(item["landings"][0]["reverted"], r1.as_str(), "{shown}");
 }
 
 #[test]
@@ -196,7 +209,7 @@ fn attached_origins_and_closed_idempotent_publish() {
         json!({"machine": machine_a, "path": "/wt/a", "git_dir": "worktrees/a", "id": "da"});
     request::handle(
         &store_a,
-        &json!({"op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
+        &json!({"protocol": 2, "op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
     )
     .unwrap();
     assert_eq!(store_a.change_state(c1).unwrap().as_deref(), Some("open"));
@@ -206,14 +219,14 @@ fn attached_origins_and_closed_idempotent_publish() {
     // Closing detaches; idempotent republish on closed rejects with `closed` and never re-attaches.
     request::handle(
         &store_a,
-        &json!({"op": "close", "change": c1, "reason": "done"}),
+        &json!({"protocol": 2, "op": "close", "change": c1, "reason": "done"}),
     )
     .unwrap();
     assert_eq!(store_a.change_state(c1).unwrap().as_deref(), Some("closed"));
     assert!(store_a.attached_to(&machine_a, "da").unwrap().is_empty());
     let err = request::handle(
         &store_a,
-        &json!({"op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
+        &json!({"protocol": 2, "op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
     )
     .unwrap_err();
     assert_eq!(err.code, "closed");

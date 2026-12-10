@@ -19,6 +19,19 @@ use std::process::Output;
 /// `latest` 每次请求最多带的改动号数量。
 pub const LATEST_BATCH_SIZE: usize = 200;
 
+/// 当前内核请求的协议版本。
+pub const PROTOCOL: i64 = 2;
+
+pub(super) fn with_protocol(req: &Value) -> Cow<'_, Value> {
+    if req.is_object() && req.get("protocol").is_none() {
+        let mut copy = req.clone();
+        copy["protocol"] = json!(PROTOCOL);
+        Cow::Owned(copy)
+    } else {
+        Cow::Borrowed(req)
+    }
+}
+
 /// 中心 / CLI JSON 回答是否表示成功：唯一判法是 `ok == true`。
 pub fn is_ok_response(said: &Value) -> bool {
     matches!(said.get("ok"), Some(Value::Bool(true)))
@@ -126,7 +139,7 @@ fn answer_with(
     agent: Option<&str>,
     req: &Value,
 ) -> Result<std::result::Result<Value, Refused>> {
-    let input = req.to_string();
+    let input = with_protocol(req).to_string();
     let (out, said) = run_raw(
         cwd,
         agent,
@@ -183,95 +196,62 @@ pub fn request(cwd: &Path, req: &Value) -> Result<Value> {
     }
 }
 
-/// 所有开着的改动各自最新的一版，一次问完（`{"op":"latest","open":true}`）。每项有
-/// `change`（带 `opened_seq`）、`version`、`dir`、`latest_landed`、`first_base`；
-/// `conflicts` 为真时还有 `conflicts`。顶层 `main` 是读的那一刻的主干。
+fn changes_with(conflicts: bool) -> Value {
+    if conflicts {
+        json!(["dir", "conflicts"])
+    } else {
+        json!(["dir"])
+    }
+}
+
+/// 所有开着的改动各自最新的一版，一次问完（`{"op":"changes","open":true,"with":[…]}`）。
+/// 每项扁平包含 `id`、`title`、`opened_seq`、`latest`、`dir`、`latest_landed`、`first_base` 等；
+/// `conflicts` 为真时还有 `conflicts`。顶层 `main` 和 `last_event` 是读的那一刻的快照。
 pub fn latest_open(cwd: &Path, conflicts: bool) -> Result<Value> {
     request(
         cwd,
-        &json!({"op": "latest", "open": true, "conflicts": conflicts}),
+        &json!({"op": "changes", "open": true, "with": changes_with(conflicts)}),
     )
-}
-
-/// 兼容过渡：旧版 `aigit` 不认识 `op: "latest"` 时返回 `usage` 错误，这里在一处退回逐条
-/// `aigit show <id> --json` 拼装成与 `latest` 相同的 `changes` 项结构。非单条查不到的
-/// 中心级错误（如 `not_a_repo`、`db`、进程启动失败）直接向上报，不静默吞掉。
-/// 删除条件：确认所有已部署的 `aigit` 内核都支持 `op: "latest"` 后整段删除。
-fn latest_compat_show(
-    cwd: &Path,
-    agent: Option<&str>,
-    ids: &[&str],
-    conflicts: bool,
-    main: &mut Option<Value>,
-) -> Result<Vec<Value>> {
-    let mut items = Vec::with_capacity(ids.len());
-    for &id in ids {
-        match command_json_answer(cwd, agent, &["show", id], &[])? {
-            Ok(shown) => {
-                if main.is_none() && !shown["main"].is_null() {
-                    *main = Some(shown["main"].clone());
-                }
-                let mut item = json!({
-                    "id": id,
-                    "ok": true,
-                    "change": shown["change"],
-                    "version": shown["version"],
-                    "dir": shown["dir"],
-                });
-                if conflicts && !shown["conflicts"].is_null() {
-                    item["conflicts"] = shown["conflicts"].clone();
-                }
-                items.push(item);
-            }
-            Err(refused)
-                if matches!(refused.code.as_str(), "not_found" | "ambiguous" | "usage") =>
-            {
-                items.push(json!({
-                    "id": id,
-                    "ok": false,
-                    "error": refused.code,
-                    "message": refused.message,
-                }));
-            }
-            Err(refused) => return Err(refused.into_error()),
-        }
-    }
-    Ok(items)
 }
 
 fn latest_with(cwd: &Path, agent: Option<&str>, ids: &[&str], conflicts: bool) -> Result<Value> {
     if ids.is_empty() {
         return Ok(json!({"ok": true, "changes": [], "main": Value::Null}));
     }
+    let with = changes_with(conflicts);
     let mut all_changes = Vec::with_capacity(ids.len());
     let mut main: Option<Value> = None;
+    let mut last_event: Option<Value> = None;
     for chunk in ids.chunks(LATEST_BATCH_SIZE) {
-        let req = json!({"op": "latest", "ids": chunk, "conflicts": conflicts});
+        let req = json!({"op": "changes", "ids": chunk, "with": with});
         match answer_with(cwd, agent, &req)? {
             Ok(mut val) => {
                 if main.is_none() && !val["main"].is_null() {
                     main = Some(val["main"].take());
                 }
+                if !val["last_event"].is_null() {
+                    last_event = Some(val["last_event"].take());
+                }
                 if let Some(arr) = val["changes"].as_array_mut() {
                     all_changes.append(arr);
                 }
             }
-            Err(refused) if refused.code == "usage" => {
-                let mut fallback = latest_compat_show(cwd, agent, chunk, conflicts, &mut main)?;
-                all_changes.append(&mut fallback);
-            }
             Err(refused) => return Err(refused.into_error()),
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "ok": true,
         "changes": all_changes,
         "main": main.unwrap_or(Value::Null),
-    }))
+    });
+    if let Some(le) = last_event {
+        out["last_event"] = le;
+    }
+    Ok(out)
 }
 
-/// 一批改动各自最新的一版，按问的次序一个号一项（`{"op":"latest","ids":[…]}`），
-/// 超过 200 个时自动分批；旧内核不认 `latest` 时在一处兼容退回 `show`，其余错误往上报。
+/// 一批改动各自最新的一版，按问的次序一个号一项（`{"op":"changes","ids":[…],"with":[…]}`），
+/// 超过 200 个时自动分批。
 pub fn latest(cwd: &Path, ids: &[&str], conflicts: bool) -> Result<Value> {
     latest_with(cwd, None, ids, conflicts)
 }

@@ -78,8 +78,6 @@ fn assert_ambiguous(r: &common::Run, label: &str, expected: &[&str]) {
 
 fn change_ops_for(id: &str, v2: &str, v2_tree: &str, main: &str) -> Vec<(&'static str, Value)> {
     vec![
-        ("show", json!({"op": "show", "id": id})),
-        ("status", json!({"op": "status", "change": id})),
         ("events", json!({"op": "events", "since": 0, "change": id})),
         (
             "merge",
@@ -112,12 +110,11 @@ fn all_change_ops_resolve_unique_prefix_report_not_found_and_usage_with_candidat
     lab.quiet(&lab.repo(), &["queue", "run"]);
 
     // 1. Unique prefix works across every change-taking kernel op + CLI `events --change`.
-    let show = lab.request(json!({"op": "show", "id": &c2[..6]}));
-    assert_eq!(show.code, 0, "show: {}", show.out);
-    assert_eq!(show.json["change"]["id"], c2);
-    let status = lab.request(json!({"op": "status", "change": &c2[..6]}));
-    assert_eq!(status.code, 0, "status: {}", status.out);
-    assert_eq!(status.json["change"]["id"], c2);
+    let ch = lab.request(json!({"op": "changes", "ids": [&c2[..6]]}));
+    assert_eq!(ch.code, 0, "changes: {}", ch.out);
+    assert_eq!(ch.json["changes"][0]["id"], c2);
+    let show_cli = lab.ok(&lab.repo(), &["show", &c2[..6]]);
+    assert_eq!(show_cli["change"]["id"], c2);
     let ev_req = lab.request(json!({"op": "events", "since": 0, "change": &c2[..8]}));
     assert_eq!(ev_req.code, 0, "events op: {}", ev_req.out);
     assert!(
@@ -156,27 +153,27 @@ fn all_change_ops_resolve_unique_prefix_report_not_found_and_usage_with_candidat
         assert_eq!(r.json["error"], "not_found", "{name}: {}", r.out);
     }
 
-    // 3. Ambiguous prefix returns `usage` with candidate list across all ops (including `latest`).
+    // 3. Ambiguous prefix returns `usage` with candidate list across all ops (including `changes`).
     let expected = [c1, c2];
     for (name, req) in change_ops_for("aa", &v2, &v2_tree, &main) {
         assert_ambiguous(&lab.request(req), name, &expected);
     }
-    let lat = lab.request(json!({"op": "latest", "ids": ["aa"]}));
-    assert_eq!(lat.code, 0, "latest: {}", lat.out);
+    let lat = lab.request(json!({"op": "changes", "ids": ["aa"]}));
+    assert_eq!(lat.code, 0, "changes: {}", lat.out);
     let item = &lat.json["changes"][0];
     assert_eq!(item["ok"], false, "{item}");
     assert_eq!(item["error"], "usage", "{item}");
     assert!(
         item["message"].as_str().unwrap_or("").contains(c1)
             && item["message"].as_str().unwrap_or("").contains(c2),
-        "latest ambiguous item must list candidates: {item}"
+        "changes ambiguous item must list candidates: {item}"
     );
 
     // 4. `close` by unique prefix closes the resolved change.
     let closed = lab.request(json!({"op": "close", "change": &c2[..6]}));
     assert_eq!(closed.code, 0, "close by prefix: {}", closed.out);
-    assert_eq!(closed.json["change"]["id"], c2);
-    assert_eq!(closed.json["change"]["state"], "closed");
+    assert_eq!(closed.json["id"], c2);
+    assert_eq!(closed.json["state"], "closed");
 }
 
 #[test]

@@ -1,87 +1,14 @@
-//! `publish` idempotent replay (`requests.response`, `reconcile`, per-change
-//! `stale`) and indexed `events` queries excluding `main_advanced` (W21).
+//! Indexed `events` queries excluding `main_advanced` (W21).
 mod common;
 use common::*;
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::json;
 
 fn quiet_lab(name: &str) -> Lab {
     let mut lab = Lab::new(name);
     lab.env
         .push(("AIGIT_NO_RUNNER".to_string(), "1".to_string()));
     lab
-}
-
-#[test]
-fn publish_replay_stores_only_added_reconciles_main_and_ignores_global_stale() {
-    let lab = quiet_lab("publish-replay-w21");
-    let start = lab.main();
-    let change = "abcdef0123456789abcdef0123456789";
-    let version = helper_version(&lab, change, &start, &start, "f.txt", "1\nv1\n3\n");
-    let req_id = "pub-replay-minimal";
-    let req = json!({
-        "op": "publish", "change": change, "commit": version, "request_id": req_id,
-    });
-    let first = lab.request(req.clone());
-    assert_eq!(first.code, 0, "{}", first.out);
-    assert_eq!(first.json["added"], true, "{}", first.out);
-    assert_eq!(first.json["main"], start, "{}", first.out);
-
-    // `requests.response` only stores what replay needs (`{"added": true}`).
-    let stored: String = Connection::open(lab.data().join("state.db"))
-        .unwrap()
-        .query_row("SELECT response FROM requests WHERE id=?1", [req_id], |r| {
-            r.get(0)
-        })
-        .unwrap();
-    let stored_val: Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(stored_val, json!({"added": true}), "{stored}");
-
-    // Advance `refs/aigit/main` externally; replaying the same `publish` must
-    // reconcile main first and return the updated `main` and `behind: true`.
-    let repo = lab.repo();
-    lab.write(&repo, "ext.txt", "external\n");
-    lab.git(&repo, &["add", "ext.txt"]);
-    lab.git(&repo, &["commit", "-q", "-m", "external"]);
-    let moved = lab.git(&repo, &["rev-parse", "HEAD"]);
-    lab.git(&repo, &["update-ref", MAIN, &moved]);
-
-    let replay = lab.request(req.clone());
-    assert_eq!(replay.code, 0, "{}", replay.out);
-    assert_eq!(replay.json["added"], true, "{}", replay.out);
-    assert_eq!(replay.json["main"], moved, "replay must reconcile main");
-    assert_eq!(replay.json["behind"], true, "{}", replay.out);
-
-    // With only a global `stale('')` row (and `refresh.lock` held so `catch_up`
-    // leaves it alone), replaying `publish` must NOT run `conflict::refresh(Some(change))`
-    // because `change` itself is not marked stale.
-    let db = Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("INSERT INTO stale(change_id) VALUES('')", [])
-        .unwrap();
-    drop(db);
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(lab.data().join("refresh.lock"))
-        .unwrap();
-    lock.lock().unwrap();
-    let replay2 = lab.run(
-        &lab.repo(),
-        &["request"],
-        &[
-            ("AIGIT_NO_RUNNER", "1"),
-            ("AIGIT_TEST_ERRORPOINT", "conflict_refresh"),
-        ],
-        Some(&req.to_string()),
-    );
-    drop(lock);
-    assert_eq!(replay2.code, 0, "{}", replay2.out);
-    assert!(
-        !replay2.err.contains("没能重算冲突"),
-        "global stale('') must not trigger single-change refresh on replay: {}",
-        replay2.err
-    );
 }
 
 #[test]

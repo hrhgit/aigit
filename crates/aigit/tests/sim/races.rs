@@ -3,7 +3,6 @@
 use crate::faults::with_forced_allow;
 use crate::rng::PauseRace;
 use crate::runner::SimState;
-use serde_json::json;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -44,7 +43,6 @@ pub fn inject_pause_race(
     match race {
         PauseRace::ClaimReplace | PauseRace::ClaimCancel => race_claim(sim, &gate, race),
         PauseRace::MainReadLand => race_main_read(sim, &gate, stack_fault),
-        PauseRace::RequestCheckedDup => race_request_checked(sim, &gate),
         PauseRace::MergeWhileMainAdvances => race_merge(sim, &gate, stack_fault),
         PauseRace::SpreadWhileEnqueue | PauseRace::FollowWhileEnqueue => {
             race_mirror(sim, &gate, race)
@@ -162,50 +160,6 @@ fn race_main_read(sim: &mut SimState, gate: &Path, crash_lander: bool) -> Result
     sim.log(format!(
         "completed pause race MainReadLand (crash_lander={crash_lander})"
     ));
-    Ok(())
-}
-
-fn race_request_checked(sim: &mut SimState, gate: &Path) -> Result<(), String> {
-    let wd = sim.ensure_live_wd(0);
-    sim.edit_private(wd, "race-req-dup");
-    let (change, ver) = sim.publish_wd(wd, false)?;
-    let req = json!({
-        "op": "enqueue",
-        "change": change,
-        "version": ver,
-        "message": "sim-race-dup",
-        "request_id": format!("sim-race-dup-{}", sim.seed),
-    });
-    let pause = format!("request_checked={}", gate.display());
-    let repo = sim.lab.repo();
-    let req_s = req.to_string();
-    let (reached, r1, r2) = std::thread::scope(|s| {
-        let first = s.spawn(|| {
-            sim.lab.run(
-                &repo,
-                &["request"],
-                &[
-                    ("AIGIT_TEST_PAUSE", pause.as_str()),
-                    ("AIGIT_NO_RUNNER", "1"),
-                ],
-                Some(&req_s),
-            )
-        });
-        let reached = wait_gate_reached(gate, || first.is_finished());
-        let second = s.spawn(|| sim.lab.request(req.clone()));
-        release_gate_until(gate, || first.is_finished());
-        (reached, first.join().unwrap(), second.join().unwrap())
-    });
-    if !reached {
-        return Err("pause point `request_checked` never reached".to_string());
-    }
-    if r1.code != 0 || r2.code != 0 || r1.json != r2.json {
-        return Err(format!(
-            "RequestCheckedDup mismatch: r1=({}, {}) r2=({}, {})",
-            r1.code, r1.out, r2.code, r2.out
-        ));
-    }
-    sim.log("completed pause race RequestCheckedDup".to_string());
     Ok(())
 }
 

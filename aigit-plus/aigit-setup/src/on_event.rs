@@ -226,7 +226,11 @@ fn parse_dir_connected_events(input: &str) -> Vec<(String, Option<String>)> {
 }
 
 fn local_machine_id(git: &Git) -> Option<String> {
-    let out = aigit::run(&git.common_dir, &["request"], Some(br#"{"op":"main"}"#))?;
+    let out = aigit::run(
+        &git.common_dir,
+        &["request"],
+        Some(br#"{"protocol":2,"op":"main"}"#),
+    )?;
     if !out.status.success() {
         return None;
     }

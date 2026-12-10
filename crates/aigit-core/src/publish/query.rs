@@ -1,17 +1,16 @@
-//! Read queries over changes, versions, landings, and batches.
+//! Shared helpers for reading change metadata, versions, conflicts, and prefix resolution.
 use crate::conflict;
 use crate::error::{Error, Result, err};
-use crate::names::{Who, opt_who, who_or_name};
-use crate::queue;
-use crate::store::{Store, column, meta_get, one, origin_json, parsed, row, rows};
-use rusqlite::{Connection, OptionalExtension, Row};
+use crate::names::Who;
+use crate::store::{Store, column, one, parsed, row, rows};
+use rusqlite::{Connection, Row};
 use serde_json::{Value, json};
 
-const VERSION_COLS: &str = "commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent, head";
+pub(super) const VERSION_COLS: &str = "commit_sha, change_id, seq, tree, base, name, email, title, labels, created, machine, machine_id, agent, head";
 
 pub(super) struct VersionRow {
     pub(super) json: Value,
-    base: String,
+    pub(super) base: String,
     pub(super) who: Value,
 }
 
@@ -42,18 +41,6 @@ pub(super) fn version_from_row(r: &Row<'_>, off: usize) -> rusqlite::Result<Vers
     Ok(VersionRow { json, base, who })
 }
 
-pub(super) fn change_from_row(r: &Row<'_>, who: Value) -> rusqlite::Result<Value> {
-    // `opened_seq` is filled in by `with_opened`.
-    let stored_name: String = r.get(2)?;
-    let name = who["name"].as_str().unwrap_or(&stored_name);
-    Ok(json!({
-        "id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "name": name,
-        "state": r.get::<_, String>(3)?, "created": r.get::<_, i64>(4)?,
-        "closed": r.get::<_, Option<i64>>(5)?, "close_reason": r.get::<_, Option<String>>(6)?,
-        "who": who,
-    }))
-}
-
 /// The sequence number of the event that opened `change` (`opened`), if it
 /// is still kept. A reader that remembers one change's place in the events
 /// learns from it which of two changes began first, with no events read.
@@ -67,17 +54,9 @@ pub(super) fn opened_seq(db: &Connection, change: &str) -> Result<Option<i64>> {
     )
 }
 
-/// `change` (a change's JSON) with its `opened_seq`.
-pub(super) fn with_opened(db: &Connection, mut change: Value) -> Result<Value> {
-    if let Some(id) = change["id"].as_str().map(str::to_string) {
-        change["opened_seq"] = json!(opened_seq(db, &id)?);
-    }
-    Ok(change)
-}
-
 /// What `change` is in conflict with (`conflict::of_change`), each other
 /// change with its `opened_seq` (`null` for main).
-pub fn conflicts_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
+pub(super) fn conflicts_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
     let mut found = conflict::of_change(db, change)?;
     for item in &mut found {
         let other = item["with"].as_str().map(str::to_string);
@@ -98,34 +77,6 @@ pub(super) fn fallback_who(latest_who: Option<&Value>, name: String) -> Value {
         }
         .to_json(),
     }
-}
-
-pub(super) fn last_entry_with_state(
-    db: &Connection,
-    change: &str,
-) -> Result<(Option<Value>, Option<String>)> {
-    let entry = queue::last_entry(db, change)?;
-    let state = entry
-        .as_ref()
-        .and_then(|e| e["state"].as_str())
-        .map(str::to_string);
-    Ok((entry, state))
-}
-
-fn change_json_with_who(
-    db: &Connection,
-    id: &str,
-    latest_who: Option<&Value>,
-) -> Result<Option<Value>> {
-    let sql =
-        "SELECT id, title, name, state, created, closed, close_reason FROM changes WHERE id=?1";
-    Ok(db
-        .prepare_cached(sql)?
-        .query_row([id], |r| {
-            let who = fallback_who(latest_who, r.get(2)?);
-            change_from_row(r, who)
-        })
-        .optional()?)
 }
 
 /// Minimal version metadata for work-directory recovery and adoption.
@@ -215,192 +166,4 @@ pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
             Err(Error::new("usage", msg).with(json!({"candidates": ids})))
         }
     }
-}
-
-/// Everything a work directory wants to know about its change.
-pub fn status(store: &Store, change: &str) -> Result<Value> {
-    let machine = store.machine_id()?;
-    let merge_rules = store.policy()?.fingerprint.clone();
-    status_in(&store.db, change, &machine, &merge_rules)
-}
-
-/// Pure-SQLite view of `status` for use inside write transactions (no git or
-/// nested `machine_id` writes).
-pub(crate) fn status_in(
-    db: &Connection,
-    change: &str,
-    machine: &str,
-    merge_rules: &str,
-) -> Result<Value> {
-    let main = meta_get(db, "last_main")?;
-    let latest_sql =
-        format!("SELECT {VERSION_COLS} FROM versions WHERE change_id=?1 ORDER BY seq DESC LIMIT 1");
-    let latest = db
-        .prepare_cached(&latest_sql)?
-        .query_row([change], |r| version_from_row(r, 0))
-        .optional()?;
-    let sql = "SELECT COUNT(*) FROM versions WHERE change_id=?1";
-    let count: Option<i64> = one(db, sql, [change])?;
-    let sql = "SELECT l.version, l.main_commit, r.main_commit,
-                      l.name, l.email, l.machine, l.machine_id, l.agent, v.head
-               FROM landings l
-               LEFT JOIN reverted r ON r.landing=l.main_commit
-               LEFT JOIN versions v ON v.commit_sha=l.version
-               WHERE l.change_id=?1 ORDER BY l.rowid";
-    type LandedRow = (
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let mut landed = vec![];
-    let mut last_landed = Value::Null;
-    for (version, at, reverted, name, email, mach, mid, agent, head) in
-        rows::<LandedRow>(db, sql, [change])?
-    {
-        if reverted.is_none() {
-            last_landed = json!({"version": &version, "head": &head, "main": &at});
-        }
-        let who = opt_who((name, email, mach, mid, agent)).map(|w| w.to_json());
-        landed.push(
-            json!({"version": version, "main": at, "reverted": reverted, "who": who, "head": head}),
-        );
-    }
-    let change_val = change_json_with_who(db, change, latest.as_ref().map(|v| &v.who))?
-        .map(|c| with_opened(db, c))
-        .transpose()?;
-    let behind = latest
-        .as_ref()
-        .is_some_and(|l| Some(&l.base) != main.as_ref());
-    let (last_entry, last_entry_state) = last_entry_with_state(db, change)?;
-    Ok(json!({
-        "change": change_val,
-        "version": latest.map(|v| v.json),
-        "versions": count,
-        "main": main,
-        "machine": machine,
-        "merge_rules": merge_rules,
-        "behind": behind,
-        "conflicts": conflicts_of(db, change)?,
-        "queue": last_entry,
-        "last_entry_state": last_entry_state,
-        "landed": landed,
-        "last_landed": last_landed,
-    }))
-}
-
-/// The most recent unreverted landing of `change`: `{version, head, main}`, or `null`.
-pub(super) fn last_landed_of(db: &Connection, change: &str) -> Result<Value> {
-    let sql = concat!(
-        "SELECT l.version, v.head, l.main_commit
-         FROM landings l
-         LEFT JOIN versions v ON v.commit_sha=l.version
-         WHERE l.change_id=?1 AND ",
-        crate::store::live_landing!(),
-        " ORDER BY l.rowid DESC LIMIT 1"
-    );
-    let found = row::<(String, Option<String>, String)>(db, sql, [change])?;
-    Ok(match found {
-        Some((version, head, main)) => json!({"version": version, "head": head, "main": main}),
-        None => Value::Null,
-    })
-}
-
-pub fn changes(store: &Store, all: bool) -> Result<Value> {
-    let filter = if all { "" } else { "WHERE c.state='open'" };
-    let sql = format!(
-        concat!(
-            "SELECT c.id, c.title, c.name, c.state, c.created,
-                    (SELECT COUNT(*) FROM versions v WHERE v.change_id=c.id),
-                    (SELECT COUNT(*) FROM landings l WHERE l.change_id=c.id AND ",
-            crate::store::live_landing!(),
-            "),
-                    (SELECT COUNT(*) FROM conflicts x WHERE x.a=c.id)
-                      + (SELECT COUNT(*) FROM conflicts x WHERE x.b=c.id),
-                    (SELECT q.state FROM queue q WHERE q.change_id=c.id AND q.kind='land'
-                       ORDER BY q.id DESC LIMIT 1),
-                    lv.name, lv.email, lv.machine, lv.machine_id, lv.agent
-             FROM changes c
-             LEFT JOIN versions lv ON lv.change_id=c.id
-               AND lv.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
-             {filter} ORDER BY c.created, c.id"
-        ),
-        filter = filter
-    );
-    type Change = (
-        String,
-        String,
-        String,
-        String,
-        i64,
-        i64,
-        i64,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let mut found = vec![];
-    for (
-        id,
-        title,
-        name,
-        state,
-        created,
-        versions,
-        landed,
-        conflicts,
-        last_entry_state,
-        vn,
-        ve,
-        vm,
-        vmid,
-        va,
-    ) in rows::<Change>(&store.db, &sql, [])?
-    {
-        let who = who_or_name((vn, ve, vm, vmid, va), &name);
-        found.push(json!({
-            "id": id, "title": title, "name": who.name, "who": who.to_json(),
-            "state": state, "created": created,
-            "versions": versions, "landed": landed, "conflicts": conflicts,
-            "last_entry_state": last_entry_state,
-        }));
-    }
-    Ok(json!({"changes": found}))
-}
-
-/// One change with all its versions.
-pub fn show(store: &Store, id: &str) -> Result<Value> {
-    let change = resolve(&store.db, id)?;
-    let sql = format!("SELECT {VERSION_COLS} FROM versions WHERE change_id=?1 ORDER BY seq");
-    let mut stmt = store.db.prepare_cached(&sql)?;
-    let versions: Vec<Value> = stmt
-        .query_map([&change], |r| Ok(version_from_row(r, 0)?.json))?
-        .collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
-    type OriginCols = (
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let dir = row::<OriginCols>(
-        &store.db,
-        "SELECT machine, path, git_dir, dir_id FROM origins WHERE change_id=?1",
-        [&change],
-    )?
-    .map(|(m, p, g, id)| origin_json(m, p, g, id))
-    .unwrap_or(Value::Null);
-    let mut out = status(store, &change)?;
-    out["all_versions"] = json!(versions);
-    out["dir"] = dir;
-    Ok(out)
 }

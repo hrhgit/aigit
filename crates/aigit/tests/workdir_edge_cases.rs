@@ -35,27 +35,33 @@ fn readonly_requests_reconcile_main_updates() {
 
         match op {
             "changes" => {
-                let r = lab.request(json!({"op": "changes", "all": false}));
+                let r = lab.request(json!({"op": "changes", "open": true}));
                 assert_eq!(r.code, 0, "{}", r.out);
                 let items = r.json["changes"].as_array().unwrap();
                 assert_eq!(items.len(), 1, "{items:?}");
-                assert_eq!(items[0]["landed"], 1, "changes must reconcile: {}", r.out);
+                assert_eq!(
+                    items[0]["landing_count"], 1,
+                    "changes must reconcile: {}",
+                    r.out
+                );
             }
             "show" => {
-                let r = lab.request(json!({"op": "show", "id": change}));
+                let r = lab.request(json!({
+                    "op": "changes", "ids": [change], "with": ["landings"]
+                }));
                 assert_eq!(r.code, 0, "{}", r.out);
                 assert_eq!(r.json["main"], landed_main.as_str(), "{}", r.out);
                 assert_eq!(
-                    r.json["landed"][0]["main"],
+                    r.json["changes"][0]["landings"][0]["main_commit"],
                     landed_main.as_str(),
-                    "show must reconcile: {}",
+                    "changes(with:landings) must reconcile: {}",
                     r.out
                 );
             }
             "latest" => {
                 // Close the change first, then put a revert commit directly on `refs/aigit/main`
-                // so reconciling reopens the change; `latest` must observe the reopened state.
-                let r = lab.request(json!({"op": "show", "id": change}));
+                // so reconciling reopens the change; `changes` must observe the reopened state.
+                let r = lab.request(json!({"op": "changes", "ids": [change]}));
                 assert_eq!(r.code, 0, "{}", r.out);
                 let r = lab.request(json!({"op": "close", "change": change, "reason": "landed"}));
                 assert_eq!(r.code, 0, "{}", r.out);
@@ -70,11 +76,11 @@ fn readonly_requests_reconcile_main_updates() {
                 );
                 lab.git(&repo, &["update-ref", MAIN, &rev]);
 
-                let r = lab.request(json!({"op": "latest", "ids": [change]}));
+                let r = lab.request(json!({"op": "changes", "ids": [change]}));
                 assert_eq!(r.code, 0, "{}", r.out);
                 assert_eq!(
-                    r.json["changes"][0]["change"]["state"], "open",
-                    "latest must reconcile reopened change: {}",
+                    r.json["changes"][0]["state"], "open",
+                    "changes must reconcile reopened change: {}",
                     r.out
                 );
             }
@@ -223,8 +229,8 @@ fn origins_only_no_dir_meta_and_reopened_change_stays_open_when_gone() {
     let rev = lab.ok(&repo, &["revert", &change]);
     assert_eq!(rev["entry"]["state"], "landed", "{rev}");
     lab.settle();
-    let st = lab.request(json!({"op": "status", "change": change}));
-    assert_eq!(st.json["change"]["state"], "open", "{}", st.out);
+    let st = lab.request(json!({"op": "changes", "ids": [change]}));
+    assert_eq!(st.json["changes"][0]["state"], "open", "{}", st.out);
 
     // Removing the worktree leaves the reopened change open: no directory has it.
     lab.git(
@@ -232,9 +238,9 @@ fn origins_only_no_dir_meta_and_reopened_change_stays_open_when_gone() {
         &["worktree", "remove", "--force", w.to_str().unwrap()],
     );
     lab.ok(&repo, &["status"]);
-    let st = lab.request(json!({"op": "status", "change": change}));
+    let st = lab.request(json!({"op": "changes", "ids": [change]}));
     assert_eq!(
-        st.json["change"]["state"], "open",
+        st.json["changes"][0]["state"], "open",
         "a reopened change nobody took up again is not closed as gone: {}",
         st.out
     );

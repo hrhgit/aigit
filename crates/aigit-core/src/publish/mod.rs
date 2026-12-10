@@ -1,9 +1,9 @@
 //! Duty 1: record the versions of a change and what each is based on.
-mod latest;
+mod changes;
 mod query;
-pub(crate) use latest::{LatestAsk, latest};
+pub(crate) use changes::{ChangesAsk, With, changes, one_change_in};
 pub use query::{ChangeVersions, VersionMeta};
-pub(crate) use query::{change_meta, change_versions, changes, resolve, show, status, status_in};
+pub(crate) use query::{change_meta, change_versions, resolve};
 
 use crate::conflict;
 use crate::error::{Error, Result, err};
@@ -85,7 +85,7 @@ pub(crate) struct PreparedPublish {
     pub subject: String,
     pub who: crate::names::Who,
     pub labels: String,
-    pub previous: Option<String>,
+    pub expect_latest: Option<Option<String>>,
     pub title: Option<String>,
     pub dir: Option<Value>,
     pub head: Option<String>,
@@ -99,7 +99,7 @@ pub(crate) fn prepare_publish(
     store: &Store,
     change: &str,
     commit: &str,
-    previous: Option<&str>,
+    expect_latest: Option<Option<&str>>,
     title: Option<&str>,
     dir: Option<&Value>,
     head: Option<&str>,
@@ -152,7 +152,7 @@ pub(crate) fn prepare_publish(
     }
     // The ref first: a ref without a row is harmless, a row without a ref could
     // lose its commit. If the write transaction fails (e.g. raced `closed` or
-    // `stale`), `request::answer` deletes `version_ref` when `created_ref` is true.
+    // `changed`), `request::answer` deletes `version_ref` when `created_ref` is true.
     let version_ref = format!("refs/aigit/v/{change}/{commit}");
     let created_ref = !store.git.has_ref(&version_ref)?;
     store
@@ -167,7 +167,7 @@ pub(crate) fn prepare_publish(
         subject: info.subject().to_string(),
         who,
         labels: Value::Object(labels).to_string(),
-        previous: previous.map(str::to_string),
+        expect_latest: expect_latest.map(|e| e.map(str::to_string)),
         title: title.map(str::to_string),
         dir: dir.cloned(),
         head: head.filter(|h| !h.is_empty()).map(str::to_string),
@@ -230,13 +230,14 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
         Some(_) => return err("closed", "这个改动已经关闭，不能再发布版本"),
     }
     let latest = latest_version(db, change)?;
-    if let Some(expected) = p.previous.as_deref() {
-        let actual = latest.as_ref().map(|l| l.version.as_str()).unwrap_or("");
-        if actual != expected {
-            return Err(
-                Error::new("stale", "这个改动已经有了更新的版本，先接上它再发布")
-                    .with(json!({"latest": actual})),
-            );
+    if let Some(expected) = &p.expect_latest {
+        let actual = latest.as_ref().map(|l| l.version.as_str());
+        if actual != expected.as_deref() {
+            return Err(crate::request::expect::changed(
+                "latest",
+                json!(actual),
+                "这个改动已经有了更新的版本，先接上它再发布",
+            ));
         }
     }
     let seq = latest.map(|l| l.seq).unwrap_or(0) + 1;
@@ -287,30 +288,6 @@ pub(crate) fn after_publish(store: &Store, change: &str, added: bool) -> bool {
     }
 }
 
-/// A `publish` sent again under its request id gets what a fresh one gets:
-/// reconcile main first, refresh this change's conflicts only if this change
-/// itself is still marked stale (e.g. the first attempt died before it ran,
-/// #15), and compute the status answer fresh from the database. Only `added`
-/// comes from `requests.response`.
-pub(crate) fn after_replay(store: &Store, op: &str, req: &Value, cached: Value) -> Result<Value> {
-    if op != "publish" {
-        return Ok(cached);
-    }
-    let Some(change) = req.get("change").and_then(Value::as_str) else {
-        return Ok(cached);
-    };
-    store.reconcile_for_write()?;
-    let owed = "SELECT 1 FROM stale WHERE change_id=?1 LIMIT 1";
-    if one::<i64>(&store.db, owed, [change])?.is_some()
-        && let Err(error) = conflict::refresh(store, Some(change))
-    {
-        store.note_refresh_error(error);
-    }
-    let mut fresh = status(store, change)?;
-    fresh["added"] = cached["added"].clone();
-    Ok(fresh)
-}
-
 /// Where `change` was last published from, as the publisher said (`dir`
 /// of `publish`), and that the directory there is at work on it
 /// (`attached`) until the change is closed (`commit_close`, same write). Kept
@@ -346,14 +323,18 @@ pub(crate) fn commit_close(
     db: &Connection,
     change: &str,
     reason: &str,
-    unless_queued: bool,
+    expect_not_queued: bool,
 ) -> Result<Vec<i64>> {
     let asked = format!(
         "SELECT 1 FROM queue WHERE change_id=?1 AND state IN {} AND kind='land'",
         queue::listed(queue::IN_LINE)
     );
-    if unless_queued && one::<i64>(db, &asked, [change])?.is_some() {
-        return Ok(vec![]);
+    if expect_not_queued && one::<i64>(db, &asked, [change])?.is_some() {
+        return Err(crate::request::expect::changed(
+            "queued",
+            json!(true),
+            "这个改动还有没结束的落地请求，未关闭",
+        ));
     }
     let n = db.execute(
         "UPDATE changes SET state='closed', closed=?2, close_reason=?3 WHERE id=?1 AND state='open'",

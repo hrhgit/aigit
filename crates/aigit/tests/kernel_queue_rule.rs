@@ -1,8 +1,7 @@
-//! One request in line per change, and which request a queue entry is
-//! (`docs/core/merge.md`, "排队和落地"): versions of a change land in the
-//! order they were published; an older one does not take the place of a
-//! newer one; a queue entry says which request put it there
-//! (`request_id`); `show`'s `queue` is the change's latest landing request.
+//! One request in line per change (`docs/core/merge.md`, "排队和落地"):
+//! versions of a change land in the order they were published; an older one
+//! does not take the place of a newer one; `changes` (`with: ["queue"]`)'s
+//! `queue` is the change's latest landing request.
 mod common;
 
 use common::{Lab, queued};
@@ -92,8 +91,10 @@ exit 0"#,
     let third = lab.quiet(&w, &["land", "--no-wait"])["entry"].clone();
     assert_eq!(third["entry"], second_id, "put in place of the queued one");
     assert_eq!(in_line(&lab, &change).len(), 1);
-    let shown = lab.request(json!({"op": "show", "id": change})).json;
-    assert_eq!(shown["queue"]["entry"], second_id, "{shown}");
+    let shown = lab
+        .request(json!({"op": "changes", "ids": [change], "with": ["queue"]}))
+        .json;
+    assert_eq!(shown["changes"][0]["queue"]["entry"], second_id, "{shown}");
 
     lab.quiet(&repo, &["queue", "cancel", &second_id.to_string()]);
     lab.ok(&repo, &["queue", "run"]);
@@ -126,42 +127,7 @@ fn an_older_version_does_not_take_the_place_of_a_newer_one() {
     assert!(r.json["data"]["landed"].is_string(), "{}", r.out);
 }
 
-// 排队记录记着是哪个请求把它排上的：带了请求号就存，回答、queue、show 里给出；
-// 没带的是 null。原位换版本时换成新请求的号，事件里也有。
-#[test]
-fn a_queue_entry_says_which_request_put_it_there() {
-    let lab = Lab::new("request-id");
-    let (w, change, plain) = queued(&lab, "w1", 2, "one");
-    assert!(plain["request_id"].is_null(), "{plain}");
-    let id = plain["entry"].as_i64().unwrap();
-    let v2 = publish(&lab, &w, 2, "two");
-    let asked = json!({"op": "enqueue", "change": change, "version": v2, "request_id": "r-2"});
-    let r = lab.request(asked);
-    assert_eq!(r.code, 0, "{}", r.out);
-    assert_eq!(r.json["entry"], id, "in place");
-    assert_eq!(r.json["request_id"], "r-2", "{}", r.out);
-    let listed = lab.request(json!({"op": "queue", "all": true})).json;
-    assert_eq!(listed["entries"][0]["request_id"], "r-2", "{listed}");
-    let shown = lab.request(json!({"op": "show", "id": change})).json;
-    assert_eq!(shown["queue"]["request_id"], "r-2", "{shown}");
-    let said = lab.events();
-    let replaced = said
-        .iter()
-        .rfind(|e| e["kind"] == "enqueued" && e["data"]["entry"] == id)
-        .unwrap();
-    assert_eq!(replaced["data"]["request_id"], "r-2", "{replaced}");
-    assert!(replaced["data"]["replaces"].is_string(), "{replaced}");
-
-    lab.ok(&lab.repo(), &["queue", "run"]);
-    let back = json!({"op": "revert", "change": change, "request_id": "r-back"});
-    let r = lab.request(back);
-    assert_eq!(r.json["request_id"], "r-back", "{}", r.out);
-    let to = lab.git(&lab.repo(), &["rev-parse", &format!("{}~1", common::MAIN)]);
-    let r = lab.request(json!({"op": "revert", "to": to, "request_id": "r-to"}));
-    assert_eq!(r.json["request_id"], "r-to", "{}", r.out);
-}
-
-// show 的 queue 是这个改动最近一次请求落地的那条，不是撤回它的请求。
+// changes (with: ["queue"]) 的 queue 是这个改动最近一次请求落地的那条，不是撤回它的请求。
 #[test]
 fn show_gives_the_landing_request_not_a_revert() {
     let lab = Lab::new("show-queue");
@@ -170,9 +136,14 @@ fn show_gives_the_landing_request_not_a_revert() {
     let r = lab.request(json!({"op": "revert", "change": change}));
     assert_eq!(r.code, 0, "{}", r.out);
     assert_ne!(r.json["entry"], first["entry"]);
-    let shown = lab.request(json!({"op": "show", "id": change})).json;
-    assert_eq!(shown["queue"]["entry"], first["entry"], "{shown}");
-    assert_eq!(shown["queue"]["state"], "landed", "{shown}");
+    let shown = lab
+        .request(json!({"op": "changes", "ids": [change], "with": ["queue"]}))
+        .json;
+    assert_eq!(
+        shown["changes"][0]["queue"]["entry"], first["entry"],
+        "{shown}"
+    );
+    assert_eq!(shown["changes"][0]["queue"]["state"], "landed", "{shown}");
 }
 
 // revert --to 可以带上请求的人看到的主干（upto）：主干已经不是它，就拒绝，

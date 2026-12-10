@@ -143,7 +143,9 @@ fn origins_reads_split_columns_and_leaves_dir_column_empty() {
     let shown = lab.ok(&repo, &["show", &c1]);
     assert_ne!(shown["dir"]["machine"], "BOGUS", "{shown}");
     assert_ne!(shown["dir"]["path"], "/bogus", "{shown}");
-    let latest = lab.request(json!({"op": "latest", "open": true})).json;
+    let latest = lab
+        .request(json!({"op": "changes", "open": true, "with": ["dir"]}))
+        .json;
     assert_eq!(
         latest["changes"][0]["dir"]["machine"],
         shown["dir"]["machine"]
@@ -335,7 +337,10 @@ fn gone_directory_with_queued_landing_and_stream_once() {
         serde_json::from_str(&line).unwrap()
     };
     assert_eq!(
-        ask(&mut input, json!({"op": "status", "change": c2}))["change"]["state"],
+        ask(
+            &mut input,
+            json!({"protocol": 2, "op": "changes", "ids": [c2]})
+        )["changes"][0]["state"],
         "open"
     );
     lab.git(
@@ -343,9 +348,12 @@ fn gone_directory_with_queued_landing_and_stream_once() {
         &["worktree", "remove", "--force", w2.to_str().unwrap()],
     );
     // W16 stamped stream session detects worktree removal immediately on the next line.
-    let after = ask(&mut input, json!({"op": "status", "change": c2}));
-    assert_eq!(after["change"]["state"], "closed", "{after}");
-    assert_eq!(after["change"]["close_reason"], "gone", "{after}");
+    let after = ask(
+        &mut input,
+        json!({"protocol": 2, "op": "changes", "ids": [c2]}),
+    );
+    assert_eq!(after["changes"][0]["state"], "closed", "{after}");
+    assert_eq!(after["changes"][0]["close_reason"], "gone", "{after}");
     drop(input);
     assert!(child.wait().unwrap().success());
     assert_eq!(

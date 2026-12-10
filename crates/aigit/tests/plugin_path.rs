@@ -282,7 +282,7 @@ fn runner_kicked_by_ordinary_command_without_plugin_in_path_uses_plugin_path() {
     let kicked = lab.ok(&repo, &["ls"]);
     assert!(kicked["changes"].is_array(), "{kicked}");
 
-    let ask = json!({"op": "entry", "entry": entry_id}).to_string();
+    let ask = json!({"protocol": 2, "op": "entry", "entry": entry_id}).to_string();
     let final_entry: Value = lab.wait_until_ok("entry to settle via kicked runner", || {
         let r = lab.run(&repo, &["request"], &[("AIGIT_NO_RUNNER", "1")], Some(&ask));
         let st = r.json["state"].as_str().unwrap_or("");

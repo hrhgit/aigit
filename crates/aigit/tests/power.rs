@@ -10,8 +10,8 @@ use std::fs;
 use std::path::Path;
 
 fn versions(lab: &Lab, change: &str) -> Vec<String> {
-    let r = lab.request(json!({"op": "show", "id": change}));
-    let all = r.json["all_versions"]
+    let r = lab.request(json!({"op": "changes", "ids": [change], "with": ["versions"]}));
+    let all = r.json["changes"][0]["versions"]
         .as_array()
         .cloned()
         .unwrap_or_default();
@@ -177,8 +177,9 @@ fn a_helpers_version_on_what_the_center_kept_is_taken_in() {
     lines[4] = "helper";
     let content = lines.join("\n") + "\n";
     let helper = helper_version(&lab, &change, v1, &base, "f.txt", &content);
-    let r =
-        lab.request(json!({"op": "publish", "change": change, "commit": helper, "previous": v1}));
+    let r = lab.request(json!({
+        "op": "publish", "change": change, "commit": helper, "expect": {"latest": v1}
+    }));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
 
     let r = lab.ok(&w, &["sync"]);
@@ -248,8 +249,8 @@ fn queue_numbers_are_on_the_disk_before_they_are_handed_out() {
     // run below could find it at work and return before the landing.
     let c = r["entry"]["change"].as_str().unwrap().to_string();
     lab.quiet(&lab.repo(), &["queue", "run"]);
-    // The same for a request with an id of its own, whose answer is kept with it.
-    let r = lab.request(json!({"op": "revert", "change": c, "request_id": "r"}));
+    // The same for a revert request.
+    let r = lab.request(json!({"op": "revert", "change": c}));
     let second = r.json["entry"].as_i64().unwrap();
     assert!(second > first, "{}", r.out);
     assert!(durable(&lab) >= said(&lab, second), "{}", r.out);

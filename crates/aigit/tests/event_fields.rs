@@ -238,15 +238,16 @@ fn on_disk_requests_never_flush_wal_and_cap_handed_out_seqs() {
     assert_eq!(durable_events(&conn), fake_durable);
     assert_eq!(data_version(&conn), dv0);
 
-    // 3. `op:"status"` with `on_disk: true` (and `events.on_disk: true`):
-    //    masks `opened_seq > durable` to null, clamps `next`, and does not flush.
+    // 3. `op:"changes"` with `on_disk: true` (and `events.on_disk: true`):
+    //    masks `opened_seq > durable` to null, clamps `next` and `last_event`, and does not flush.
     let st = lab.request(json!({
-        "op": "status", "change": change,
+        "op": "changes", "ids": [change],
         "events": {"since": opened, "on_disk": true}
     }));
     assert_eq!(st.code, 0, "{}", st.out);
-    assert!(st.json["change"]["opened_seq"].is_null(), "{}", st.out);
+    assert!(st.json["changes"][0]["opened_seq"].is_null(), "{}", st.out);
     assert_eq!(st.json["next"], fake_durable, "{}", st.out);
+    assert_eq!(st.json["last_event"], fake_durable, "{}", st.out);
     assert_eq!(durable_events(&conn), fake_durable);
     assert_eq!(data_version(&conn), dv0);
 }
@@ -264,7 +265,7 @@ fn superseded_rejection_uses_last_entry_state_beyond_200_event_window() {
     assert_eq!(lab.entry(id1)["state"], "rejected");
 
     let change = lab.change(&w);
-    let st_rej = lab.request(json!({"op": "status", "change": change})).json;
+    let st_rej = lab.request(json!({"op": "changes", "ids": [change]})).json["changes"][0].clone();
     assert_eq!(st_rej["last_entry_state"], "rejected", "{st_rej}");
     let cli_rej = lab.quiet(&w, &["status", "--no-plugins"]);
     assert!(
@@ -292,13 +293,13 @@ fn superseded_rejection_uses_last_entry_state_beyond_200_event_window() {
 
     // Remove failing hook and land the version in a second entry.
     std::fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();
-    let version = st_rej["version"]["commit"].as_str().unwrap();
+    let version = st_rej["latest"]["commit"].as_str().unwrap();
     let enq2 = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
     assert_eq!(enq2.code, 0, "{}", enq2.out);
     lab.quiet(&lab.repo(), &["queue", "run"]);
 
-    // Kernel `op:"status"` exposes `last_entry_state: "landed"`.
-    let st_land = lab.request(json!({"op": "status", "change": change})).json;
+    // Kernel `op:"changes"` exposes `last_entry_state: "landed"`.
+    let st_land = lab.request(json!({"op": "changes", "ids": [change]})).json["changes"][0].clone();
     assert_eq!(st_land["last_entry_state"], "landed", "{st_land}");
 
     // Even though the 200-event window only covers the old `rejected` + filler

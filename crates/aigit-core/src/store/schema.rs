@@ -48,7 +48,7 @@ CREATE TABLE IF NOT EXISTS queue(
   message TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '',
   detail TEXT NOT NULL DEFAULT 'null', candidate TEXT, main_at TEXT,
   attempts INTEGER NOT NULL DEFAULT 0, enqueued INTEGER NOT NULL, updated INTEGER NOT NULL,
-  files INTEGER, alarmed INTEGER, request_id TEXT,
+  files INTEGER, alarmed INTEGER,
   kind TEXT NOT NULL DEFAULT 'land');
 CREATE INDEX IF NOT EXISTS queue_state ON queue(state, id);
 CREATE INDEX IF NOT EXISTS queue_change ON queue(change_id, id);
@@ -60,13 +60,6 @@ CREATE TABLE IF NOT EXISTS queue_hook_answers(
   id INTEGER PRIMARY KEY AUTOINCREMENT, entry INTEGER NOT NULL, by TEXT NOT NULL,
   infra_kind TEXT, message TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS queue_hook_answers_by_id ON queue_hook_answers(by, id);
-CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, digest TEXT NOT NULL, response TEXT NOT NULL, time INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS asked(
-  request_id TEXT PRIMARY KEY, entry INTEGER NOT NULL, version TEXT NOT NULL,
-  digest TEXT NOT NULL, withdrawn INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS asked_entry ON asked(entry);
-CREATE TABLE IF NOT EXISTS withdrawn_requests(
-  request_id TEXT PRIMARY KEY, time INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS merges(
   rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
@@ -81,7 +74,6 @@ CREATE TABLE IF NOT EXISTS diffs(
   kinds TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(a, b));
 CREATE INDEX IF NOT EXISTS merges_time ON merges(time);
 CREATE INDEX IF NOT EXISTS diffs_time ON diffs(time);
-CREATE INDEX IF NOT EXISTS requests_time ON requests(time);
 ";
 
 /// What `SCHEMA` is, in the 31 bits SQLite keeps for it (`user_version`).

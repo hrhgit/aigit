@@ -327,13 +327,28 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         }
         Cmd::Ls { all } => {
             let store = session.prepare()?;
-            let r = ask(store, json!({"op": "changes", "all": all}))?;
+            let req = if all {
+                json!({"op": "changes", "all": true})
+            } else {
+                json!({"op": "changes", "open": true})
+            };
+            let raw = ask(store, req)?;
+            let r = workdir::legacy_ls(&raw);
             let text = lines_or(&r["changes"], change_line, "没有进行中的改动");
             out(r, text)
         }
         Cmd::Show { id } => {
             let store = session.prepare()?;
-            let mut r = ask(store, json!({"op": "show", "id": id}))?;
+            let raw = ask(
+                store,
+                json!({
+                    "op": "changes",
+                    "ids": [id],
+                    "with": ["versions", "conflicts", "landings", "queue", "dir"],
+                }),
+            )?;
+            let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+            let mut r = workdir::legacy_show(&raw, &meta)?;
             workdir::tell_gone(store, &mut r);
             told(r, show_text)
         }

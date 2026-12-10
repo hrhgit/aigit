@@ -226,16 +226,17 @@ fn s5_refresh_under_old_rules_does_not_overwrite_conflicts() {
         &[("f.txt", Some(&body.replace("row line 3\n", "B\n")))],
     );
     publish_raw(&lab, C1, &v1);
-    // A publish answered once, replayed below: a replay works everything
-    // out again, waiting for whoever is at it (`publish::after_replay`).
+    // A publish answered once, repeated below: re-sending reconciles under the new rules.
     let v3 = make_commit(&lab, &repo, &m0, C3, &[("g.txt", Some("c3\n"))]);
-    let replay =
-        serde_json::json!({"op": "publish", "change": C3, "commit": v3, "request_id": "r-s5"});
+    let replay = serde_json::json!({"op": "publish", "change": C3, "commit": v3});
     assert_eq!(lab.request(replay.clone()).code, 0);
     let gate = lab.root.join("gate");
     std::fs::create_dir_all(&gate).unwrap();
     let pause = format!("refresh_before_write={}", gate.display());
-    let req = serde_json::json!({"op": "publish", "change": C2, "commit": v2}).to_string();
+    let req = serde_json::json!({
+        "protocol": 2, "op": "publish", "change": C2, "commit": v2
+    })
+    .to_string();
     let p1 = std::thread::scope(|s| {
         let h = s.spawn(|| {
             lab.run(

@@ -81,15 +81,14 @@ pub(crate) fn commit_enqueue(
             // The request it is now is the one that asked for this version.
             shift(db, id, &["queued", "waiting"], To::Queued)?;
             db.execute(
-                "UPDATE queue SET version=?2, message=?3, files=?4, request_id=?5 WHERE id=?1",
-                params![id, version, asked.message, asked.files, asked.request_id],
+                "UPDATE queue SET version=?2, message=?3, files=?4 WHERE id=?1",
+                params![id, version, asked.message, asked.files],
             )?;
             (id, Some(old))
         }
         EnqueuePlan::Append => (add(db, Kind::Land, change, version, asked)?, None),
     };
-    let mut data = json!({"entry": id, "kind": "land", "version": version,
-                          "request_id": asked.request_id});
+    let mut data = json!({"entry": id, "kind": "land", "version": version});
     if let Some(old) = replaced {
         data["replaces"] = json!(old);
     }
@@ -157,7 +156,6 @@ pub(crate) struct PreparedRevert {
     pub change: Option<String>,
     pub message: String,
     pub who_text: String,
-    pub request_id: Option<String>,
 }
 
 pub(crate) fn prepare_revert(
@@ -166,7 +164,6 @@ pub(crate) fn prepare_revert(
     change: Option<&str>,
     message: &str,
     who: Option<Who>,
-    request_id: Option<&str>,
 ) -> Result<PreparedRevert> {
     store.reconcile_for_write()?;
     let change = change
@@ -181,7 +178,6 @@ pub(crate) fn prepare_revert(
         change,
         message: message.to_string(),
         who_text: initiator.to_json().to_string(),
-        request_id: request_id.map(str::to_string),
     })
 }
 
@@ -225,15 +221,13 @@ pub(crate) fn commit_revert(db: &Connection, p: &PreparedRevert) -> Result<i64> 
     let asked = Asked {
         message: &p.message,
         files: 0,
-        request_id: p.request_id.as_deref(),
     };
     let id = add(db, Kind::Revert, &change, &version, asked)?;
     db.execute(
         "INSERT INTO reverts(entry, landing, who) VALUES(?1, ?2, ?3)",
         params![id, landing, p.who_text],
     )?;
-    let data = json!({"entry": id, "kind": "revert", "version": version, "reverts": landing,
-                      "request_id": p.request_id});
+    let data = json!({"entry": id, "kind": "revert", "version": version, "reverts": landing});
     event(db, "enqueued", Some(&change), data)?;
     Ok(id)
 }

@@ -34,10 +34,7 @@ pub fn answer(store: &Store, req: &Value) -> Result<Value> {
         let main = r["main"].as_str().map(str::to_string);
         r["mirror"] = crate::mirror::state_at(store, main.as_deref())?;
     }
-    if req["op"] == "show" {
-        tell_gone(store, &mut r);
-    }
-    if req["op"] == "latest"
+    if req["op"] == "changes"
         && let Some(items) = r["changes"].as_array_mut()
     {
         items.iter_mut().for_each(|item| tell_gone(store, item));

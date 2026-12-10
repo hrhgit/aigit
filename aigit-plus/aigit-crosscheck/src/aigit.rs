@@ -19,16 +19,19 @@ pub struct OpenChange {
     /// 最新一版是什么时候记下的。
     pub created: i64,
     /// 最近一次从哪个工作目录交上来：本机目录，或 `dir_gone`（目录已删但改动仍开着，如排队中受
-    /// `unless_queued` 保留或撤回重开且原目录已删）/`dir_remote`/`dir_unknown`。
+    /// `expect.queued: false` 保留或撤回重开且原目录已删）/`dir_remote`/`dir_unknown`。
     pub dir: std::result::Result<String, &'static str>,
     /// 来源目录路径（本机、远端或已删只要中心记着都有），用于向别的目录展示名字。
     pub dir_path: Option<String>,
 }
 
-/// 所有还开着、发过版本的改动：一次 `latest` 问完，不逐个 `show`。
+/// 所有还开着、发过版本的改动：一次 `changes` 问完，不逐个 `show`。
 pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
     let latest = aigit_plugin_kit::center::latest_open(&repo.common_dir, false).map_err(|e| {
-        crate::Error::new("aigit", format!("aigit request latest 失败：{}", e.message))
+        crate::Error::new(
+            "aigit",
+            format!("aigit request changes 失败：{}", e.message),
+        )
     })?;
     let mut res = Vec::new();
     for item in latest["changes"].as_array().into_iter().flatten() {
@@ -37,14 +40,16 @@ pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
         if item["ok"] != true || item["latest_landed"] == true {
             continue;
         }
-        let (c, v) = (&item["change"], &item["version"]);
-        let Some(id) = c["id"].as_str() else { continue };
+        let v = &item["latest"];
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
         let (Some(commit), Some(base)) = (v["commit"].as_str(), v["base"].as_str()) else {
             continue;
         };
         res.push(OpenChange {
             id: id.to_string(),
-            title: c["title"].as_str().unwrap_or("").to_string(),
+            title: item["title"].as_str().unwrap_or("").to_string(),
             commit: commit.to_string(),
             base: base.to_string(),
             origin: item["first_base"].as_str().unwrap_or(base).to_string(),

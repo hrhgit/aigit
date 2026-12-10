@@ -19,7 +19,7 @@ pub(super) struct ClosedChange {
 
 /// Close this directory's open change once its files equal `main` and nothing
 /// is in line (`queue::is_in_line`, including `waiting`). Always fetches a fresh
-/// `op:"status"` AFTER the directory moved to `main`.
+/// `op:"changes"` AFTER the directory moved to `main`.
 ///
 /// If the change has a reverted landing and no active landing, it stays open
 /// and keeps its local binding (`status` tells the user to keep editing or
@@ -36,30 +36,36 @@ fn end_if_done(
     if tree != store.git.tree_of(main)? {
         return Ok(None);
     }
-    let st = match ask(store, json!({"op": "status", "change": change})) {
-        Ok(st) => st,
-        Err(e) if e.code == "not_found" => return Ok(None),
-        Err(e) => return Err(e),
+    let resp = ask(
+        store,
+        json!({"op": "changes", "ids": [change], "with": ["landings"]}),
+    )?;
+    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
+        return Ok(None);
     };
-    if st["change"]["state"] != "open" {
+    if item["ok"] != true {
+        if item["error"] == "not_found" {
+            return Ok(None);
+        }
+        return Err(super::view::item_err(item));
+    }
+    if item["state"] != "open" {
         // Binding alignment lives in `WorkDir::load` and `WorkDir::publish`.
         return Ok(None);
     }
-    let qstate = st["queue"]["state"].as_str().unwrap_or("");
+    let qstate = item["last_entry_state"].as_str().unwrap_or("");
     if queue::is_in_line(qstate) {
         return Ok(None);
     }
     // Someone else published a newer version (`adopt` takes it in): not in files yet.
-    let newest = st["version"]["commit"].as_str();
+    let newest = item["latest"]["commit"].as_str();
     if newest.is_some() && newest != wd.state.last_version.as_deref() {
         return Ok(None);
     }
-    let landed_main = st["landed"]
-        .as_array()
-        .and_then(|a| a.iter().rfind(|l| l["reverted"].is_null()))
-        .and_then(|l| l["main"].as_str())
+    let landed_main = item["last_landing"]["main_commit"]
+        .as_str()
         .map(str::to_string);
-    let has_reverted = st["landed"]
+    let has_reverted = item["landings"]
         .as_array()
         .is_some_and(|a| a.iter().any(|l| l["reverted"].is_string()));
     if landed_main.is_none() && has_reverted {
@@ -72,13 +78,16 @@ fn end_if_done(
     } else {
         "empty"
     };
-    let req = json!({"op": "close", "change": change, "reason": reason, "unless_queued": true});
-    let closed = ask(store, req)?;
-    if closed["change"]["state"] == "open" {
-        return Ok(None);
+    let req =
+        json!({"op": "close", "change": change, "reason": reason, "expect": {"queued": false}});
+    match ask(store, req) {
+        Ok(closed) if closed["state"] == "open" => return Ok(None),
+        Ok(_) => {}
+        Err(e) if e.code == "changed" => return Ok(None),
+        Err(e) => return Err(e),
     }
     failpoint("close_forget");
-    let title = text(&st["change"]["title"]);
+    let title = text(&item["title"]);
     wd.forget();
     wd.save()?;
     Ok(Some(ClosedChange {
