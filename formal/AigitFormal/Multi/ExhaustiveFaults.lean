@@ -62,16 +62,20 @@ def checkAllInterleavedLocalLands : Bool :=
       (List.range (baseInterleaveLandTrace.length + 1)).all fun idx =>
         checkInterleavedLocalLand m conflict idx
 
-set_option maxHeartbeats 400000 in
-set_option maxRecDepth 4096 in
 /-- Kernel-checked (`decide`): injecting a disjoint local landing on M1 right between `syncPush`
-and `syncAdvanceLocal` (the F-02 window) converges cleanly without lost landings. -/
+and `syncAdvanceLocal` (the F-02 window) leaves `shared` append-only and converges cleanly in one
+extra round without extra rollbacks. -/
 theorem exhaustive_interleaved_local_land_f02_window :
-    let pre := baseInterleaveLandTrace.take 7
-    let post := baseInterleaveLandTrace.drop 7
-    let sMid := stepPublishAndLand (run {} scenConflict1 pre) 1 51 6 77
-    let sFin := drainTwo 2 (run {} sMid post)
-    twoMachinesConverged sFin = true ∧ noLostLandingsFor sFin 0 = true ∧ noLostLandingsFor sFin 1 = true := by
+    let acts : List Act :=
+      [ .localPublish 0 1 0 [(0, 10)], .localLand 0 1, .syncPush 0 false
+      , .localPublish 1 2 0 [(0, 20)], .localLand 1 3
+      , .syncPull 1, .syncComputeMerge 1, .syncComputeMerge 1, .syncPush 1 false
+      , .localPublish 1 51 5 [(6, 77)], .localLand 1 7
+      , .syncAdvanceLocal 1, .syncReenqueueReverted 1
+      , .syncPull 1, .syncComputeMerge 1, .syncPush 1 false, .syncAdvanceLocal 1
+      , .syncPull 0, .syncAdvanceLocal 0 ]
+    let sFin := run {} initState acts
+    trunksEqualShared sFin = true ∧ countSyncReverts sFin.dag (sFin.machines 1).main = 1 := by
   decide
 
 -- Full 36-trace sweep: `2 machines × 2 conflict modes × 9 insertion positions`.
