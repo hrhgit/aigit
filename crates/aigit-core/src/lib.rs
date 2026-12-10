@@ -27,3 +27,16 @@ pub use git::{
 };
 pub use message::trailers;
 pub use store::Store;
+
+/// Transitional center database upgrade entry point.
+pub mod upgrade {
+    use crate::error::Result;
+    use serde_json::Value;
+    use std::path::Path;
+
+    /// Inspect (`dry_run: true`) or atomically upgrade the kernel SQLite
+    /// database under `<common>/aigit`.
+    pub fn run(common: &Path, dry_run: bool) -> Result<Value> {
+        crate::store::upgrade::run(common, dry_run)
+    }
+}

@@ -6,6 +6,7 @@ mod db;
 mod origins;
 mod reconcile;
 mod schema;
+pub(crate) mod upgrade;
 
 pub use origins::LocalOrigin;
 

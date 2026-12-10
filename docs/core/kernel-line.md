@@ -25,6 +25,7 @@
 | `store.merge3` | 1 | 步骤 | `merge` 请求固定以 `refs/aigit/main` 为 `theirs`，不能合并任意三棵树（供 `adopt`、`finalize`、`post-commit` 使用） |
 | `store.record_dir_connected` | 1 | 步骤 | 现有请求没有写 `dir_connected` 事件（`change: null`）的入口，供 `aigit connect` 调用 |
 | `store.clear_reconcile_cache` | 1 | 步骤 | `aigit request --stream` 在每条请求之间清掉内核句柄的核对缓存，现有请求无对应参数 |
+| `upgrade::run` | 1 | 步骤 | 过渡：将格式 1 中心升级到格式 2（请求接口须先打开格式 2 中心，无法做成请求）；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同升级代码、测试和样本一起删 |
 | `request::PROTOCOL` | 2 | 借 | `aigit request` 在正常应答和拒绝报错里声明中心支持的协议号 |
 | `request::check` | 1 | 借 | `aigit request` 在打开中心之前先校验请求协议号与合法性 |
 

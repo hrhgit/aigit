@@ -7,7 +7,7 @@ use crate::message::trailers as key;
 use crate::queue;
 use rusqlite::{Connection, params};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 /// Main as it is, next to what was recorded of it.
 #[derive(Default)]
@@ -420,4 +420,164 @@ impl Store {
         }
         Ok(main)
     }
+}
+
+/// Summary returned when `landings`, `reverted`, and `meta.last_main` agree
+/// with `refs/aigit/main`'s first-parent git history.
+pub(super) struct MainCheck {
+    pub(super) main: String,
+    pub(super) commits: usize,
+    pub(super) landings: usize,
+    pub(super) reverted: usize,
+}
+
+/// Verify inside a transaction (or read-only inspection) that `meta.last_main`,
+/// `landings`, and `reverted` match `refs/aigit/main`'s first-parent history
+/// under the exact same trailer rules as `record_commit`, without writing
+/// anything or emitting events.
+pub(super) fn verify_main_history(git: &Git, db: &Connection) -> Result<MainCheck> {
+    let Some(main) = git.ref_commit(MAIN)? else {
+        return err("reconcile", format!("主干引用 {MAIN} 不存在，无法核对主干"));
+    };
+    let last_main = meta_get(db, "last_main")?;
+    if last_main.as_deref() != Some(main.as_str()) {
+        let recorded = last_main.as_deref().unwrap_or("无");
+        return err(
+            "reconcile",
+            format!(
+                "核对主干未通过：库里记的 last_main（{recorded}）和当前主干 {MAIN}（{main}）不一致"
+            ),
+        );
+    }
+    let versions: HashSet<(String, String)> =
+        rows(db, "SELECT commit_sha, change_id FROM versions", [])?
+            .into_iter()
+            .collect();
+    let commits = git.log_first_parent(None, &main)?;
+    let mut exp_landings: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut exp_reverted: BTreeMap<String, String> = BTreeMap::new();
+    for c in &commits {
+        let rollback = !trailers(&c.message, key::ROLLBACK).is_empty();
+        let reverts = trailers(&c.message, key::REVERT);
+        if rollback || !reverts.is_empty() {
+            for landing in reverts {
+                if exp_landings.contains_key(&landing) {
+                    exp_reverted.entry(landing).or_insert_with(|| c.id.clone());
+                }
+            }
+            continue;
+        }
+        let change = trailers(&c.message, key::CHANGE).pop();
+        let version = trailers(&c.message, key::VERSION).pop();
+        if let (Some(change), Some(version)) = (change, version)
+            && versions.contains(&(version.clone(), change.clone()))
+        {
+            exp_landings
+                .entry(c.id.clone())
+                .or_insert((change, version));
+        }
+    }
+    let db_landings: BTreeMap<String, (String, String)> = rows::<(String, String, String)>(
+        db,
+        "SELECT main_commit, change_id, version FROM landings",
+        [],
+    )?
+    .into_iter()
+    .map(|(m, c, v)| (m, (c, v)))
+    .collect();
+    let db_reverted: BTreeMap<String, String> =
+        rows::<(String, String)>(db, "SELECT landing, main_commit FROM reverted", [])?
+            .into_iter()
+            .collect();
+    if let Some(msg) = diff_main_tables(&exp_landings, &db_landings, &exp_reverted, &db_reverted) {
+        return err("reconcile", msg);
+    }
+    Ok(MainCheck {
+        main,
+        commits: commits.len(),
+        landings: db_landings.len(),
+        reverted: db_reverted.len(),
+    })
+}
+
+fn diff_main_tables(
+    exp_l: &BTreeMap<String, (String, String)>,
+    db_l: &BTreeMap<String, (String, String)>,
+    exp_r: &BTreeMap<String, String>,
+    db_r: &BTreeMap<String, String>,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    let missing_l: Vec<&str> = exp_l
+        .keys()
+        .filter(|k| !db_l.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let extra_l: Vec<&str> = db_l
+        .keys()
+        .filter(|k| !exp_l.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let bad_l: Vec<&str> = exp_l
+        .iter()
+        .filter(|(k, v)| db_l.get(*k).is_some_and(|dv| dv != *v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if !missing_l.is_empty() {
+        parts.push(format!(
+            "主干上有 {} 条落地不在 landings 表里（如 {}）",
+            missing_l.len(),
+            missing_l[0]
+        ));
+    }
+    if !extra_l.is_empty() {
+        parts.push(format!(
+            "landings 表里有 {} 条不在主干第一父提交线上（如 {}）",
+            extra_l.len(),
+            extra_l[0]
+        ));
+    }
+    if !bad_l.is_empty() {
+        parts.push(format!(
+            "landings 表里有 {} 条的改动/版本与主干提交不一致（如 {}）",
+            bad_l.len(),
+            bad_l[0]
+        ));
+    }
+    let missing_r: Vec<&str> = exp_r
+        .keys()
+        .filter(|k| !db_r.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let extra_r: Vec<&str> = db_r
+        .keys()
+        .filter(|k| !exp_r.contains_key(*k))
+        .map(String::as_str)
+        .collect();
+    let bad_r: Vec<&str> = exp_r
+        .iter()
+        .filter(|(k, v)| db_r.get(*k).is_some_and(|dv| dv != *v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if !missing_r.is_empty() {
+        parts.push(format!(
+            "主干上有 {} 条撤回不在 reverted 表里（如 {}）",
+            missing_r.len(),
+            missing_r[0]
+        ));
+    }
+    if !extra_r.is_empty() {
+        parts.push(format!(
+            "reverted 表里有 {} 条不在主干上（如 {}）",
+            extra_r.len(),
+            extra_r[0]
+        ));
+    }
+    if !bad_r.is_empty() {
+        parts.push(format!(
+            "reverted 表里有 {} 条撤回提交号与主干不一致（如 {}）",
+            bad_r.len(),
+            bad_r[0]
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("核对主干未通过：{}", parts.join("；")))
 }

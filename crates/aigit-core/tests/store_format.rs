@@ -10,7 +10,7 @@ use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
 
-const FORMAT_1_MSG: &str = "这个中心是旧格式（1），这一版 aigit 只认格式 2。升级旧中心的代码还没放进这一版；在那之前请用旧版的 aigit 打开它。";
+const FORMAT_1_MSG: &str = "这个中心是旧格式（1），这一版 aigit 只认格式 2。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。";
 
 fn make_raw_db(common: &Path, sql: &str) -> std::path::PathBuf {
     let dir = common.join("aigit");

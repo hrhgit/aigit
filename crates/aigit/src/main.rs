@@ -11,6 +11,7 @@ mod queue_text;
 mod request_cmd;
 mod revert;
 mod text;
+mod upgrade;
 mod version;
 mod wait;
 mod workdir;
@@ -183,8 +184,16 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
     let session = session_slot.insert(CenterSession::new(dir.clone(), background));
     let markers = matches!(cli.cmd, Cmd::Merge(_));
     match cli.cmd {
-        Cmd::Init { main } => {
-            let (value, text) = workdir::init_command(&dir, main.as_deref(), session)?;
+        Cmd::Init {
+            main,
+            upgrade,
+            dry_run,
+        } => {
+            let (value, text) = if upgrade {
+                upgrade::run(&dir, main.as_deref(), dry_run, session)?
+            } else {
+                workdir::init_command(&dir, main.as_deref(), session)?
+            };
             out(value, text)
         }
         Cmd::Connect { path, name } => {

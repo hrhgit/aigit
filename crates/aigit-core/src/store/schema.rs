@@ -101,7 +101,7 @@ pub(super) fn check_format(format: Option<&str>) -> Result<()> {
     }
     let text = match format {
         Some("1") => {
-            "这个中心是旧格式（1），这一版 aigit 只认格式 2。升级旧中心的代码还没放进这一版；在那之前请用旧版的 aigit 打开它。"
+            "这个中心是旧格式（1），这一版 aigit 只认格式 2。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
                 .to_string()
         }
         Some(v) if !v.is_empty() => format!("数据目录的格式是 {v}，这个程序只认 {FORMAT}。"),

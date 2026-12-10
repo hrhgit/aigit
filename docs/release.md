@@ -113,7 +113,7 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 - **PATH 配置**：Linux/macOS 首次安装把 `~/.local/aigit/current/bin` 同时写进交互 shell 启动文件（`~/.bashrc`、`~/.zshrc` 或 fish 配置）和 `~/.profile`（登录 shell 与多数桌面会话读它；默认 shell 本身就是 `sh` 时只写 `~/.profile` 一处）；Windows 写用户 PATH。写入前明说改了哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 两处都不改。
 - **图形界面与 IDE 宿主**：宿主（Claude Code、agy 等）通常从图形界面或 IDE 启动，装完要重新登录或重启宿主才看得到新的 PATH。宿主 hook 的命令照旧写 `aigit-agent`，不写绝对路径，安装包可以随时挪位置或切换版本。
 - **幂等与保留**：重跑同一版本不覆盖已有文件、不重复改 PATH；默认保留最近 3 个版本（`--keep N` 可调），多余的旧版本在新安装时自动清理。
-- **升级与退回方式**：升级与退回都是重跑安装脚本（新版本打包进 `~/aigit-releases/<版本>/` 后再跑一次 `install.sh` 即升级，`--rollback` 退回上一版），不做 `aigit self-update` 命令。0.1 版建的中心（格式 1）这一版不认，升级代码随后放进来。
+- **升级与退回方式**：升级与退回都是重跑安装脚本（新版本打包进 `~/aigit-releases/<版本>/` 后再跑一次 `install.sh` 即升级，`--rollback` 退回上一版），不做 `aigit self-update` 命令。格式 1 的中心升级到这个版本：先用旧版程序确认队列没有未结束条目（`aigit queue ls`，排空或取消）并停掉所有在跑的 aigit 程序；再用新版程序在仓库里运行 `aigit init --upgrade --dry-run` 预演检查；确认无误后运行 `aigit init --upgrade`（自动在线留底到 `state.db.format1`、抄出命令行记号、单事务升级内核库并核对主干、撤掉旧版 `reference-transaction` 钩子、补齐 `aigit init` 并清理废弃配置）。升级后若尚无新落地想退回：停掉所有 aigit 程序，删掉数据目录下的 `state.db-wal` 和 `state.db-shm`，把 `state.db.format1` 拷回 `state.db`，再换回旧版程序。
 - **失败说清**：任一步失败立即中止，输出卡在哪一步以及处理建议，不悄悄降级。
 
 ## 以后要放到网上时改哪几处
