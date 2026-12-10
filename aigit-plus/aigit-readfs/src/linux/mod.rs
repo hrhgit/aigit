@@ -130,19 +130,30 @@ pub enum StrictUnmount {
     Busy(String),
 }
 
-/// 严格卸载（`fusermount3 -u` 不加 `-z`）：遇占用立刻返回 `Busy` 且不动挂载点（S14）。
+/// 严格卸载（`fusermount3 -u` 不加 `-z`）：遇忙在收尾时间（`RELEASE_SETTLE`）内翻倍退避重试，
+/// 给内核异步释放留出窗口；到时仍忙才返回 `Busy` 且不动挂载点（S14）。
 pub fn strict_unmount(mountpoint: &Path) -> Result<StrictUnmount> {
     let prog = fusermount().ok_or_else(|| unsupported("找不到 fusermount3".into()))?;
-    let out = Command::new(&prog)
+    match crate::timeouts::wait_release(|| try_strict_unmount_once(&prog, mountpoint))? {
+        crate::timeouts::Settle::Ready(()) => Ok(StrictUnmount::Clean),
+        crate::timeouts::Settle::Busy(stderr) => Ok(StrictUnmount::Busy(stderr)),
+    }
+}
+
+fn try_strict_unmount_once(
+    prog: &Path,
+    mountpoint: &Path,
+) -> Result<crate::timeouts::Settle<(), String>> {
+    let out = Command::new(prog)
         .args(["-u", "--"])
         .arg(mountpoint)
         .output()
-        .map_err(|e| crate::slots::io_error(&prog, e))?;
+        .map_err(|e| crate::slots::io_error(prog, e))?;
     if out.status.success() || !is_mounted(mountpoint)? {
-        return Ok(StrictUnmount::Clean);
+        return Ok(crate::timeouts::Settle::Ready(()));
     }
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    Ok(StrictUnmount::Busy(stderr))
+    Ok(crate::timeouts::Settle::Busy(stderr))
 }
 
 /// 懒卸载：马上从路径上拿掉，还在用的进程用完再断开。

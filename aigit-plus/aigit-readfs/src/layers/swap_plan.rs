@@ -151,6 +151,22 @@ pub(super) fn plain(rel: &Path) -> bool {
     rel.components().all(|c| matches!(c, Component::Normal(_))) && !rel.as_os_str().is_empty()
 }
 
+/// `must_update` 中是否存在正被打开来写的上层非目录文件（与 `check_must_update_files` 口径一致）。
+pub(super) fn has_blocking_active_write(
+    layers: &Layers,
+    must_update: &[PathBuf],
+    active_writes: &HashSet<PathBuf>,
+) -> bool {
+    if active_writes.is_empty() {
+        return false;
+    }
+    must_update.iter().any(|rel| {
+        plain(rel)
+            && active_writes.contains(rel)
+            && std::fs::symlink_metadata(layers.upper(rel)).is_ok_and(|m| !m.is_dir())
+    })
+}
+
 fn matches_old_or_new(
     ctx: &PlanCtx<'_>,
     rel: &Path,

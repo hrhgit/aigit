@@ -10,15 +10,19 @@
 //!    及清理暂存文件、空父目录与 `swap.pending`。
 
 use super::copy_up::WritableDirGuard;
-use super::swap_plan::{Swapped, build_plan, dir_mode_matches_lower, precheck_upper_copies};
+use super::swap_plan::{
+    Swapped, build_plan, dir_mode_matches_lower, has_blocking_active_write, precheck_upper_copies,
+};
 use super::{Cow, LOWER, Layers, LowerSlot, SWAP_PENDING};
 use crate::slots::io_error;
+use crate::timeouts::{Settle, wait_release};
 use crate::whiteouts::Whiteouts;
 use crate::{Error, imp, linefile, testhook};
 use aigit_plugin_kit::fsutil;
 use std::collections::{BTreeSet, HashSet};
 use std::io::{ErrorKind, Result as IoResult};
 use std::path::{Path, PathBuf};
+use std::sync::RwLockWriteGuard;
 
 const RESTORE_MANIFEST: &str = "restore";
 
@@ -215,6 +219,78 @@ struct PostCommitCleanup {
     staged: Vec<PathBuf>,
 }
 
+/// 获取 `cow.op` 写锁并快照活跃写句柄；若 `must_update` 命中正被打开来写的上层文件，
+/// 立刻放开写锁并在收尾时间内按翻倍间隔重试（绝不持写锁睡眠，避免阻塞 FUSE 操作），
+/// 到时仍开着则带当时的 `active_writes` 交由 `build_plan` 报“正被打开来写”。
+fn lock_for_swap<'a>(
+    layers: &Layers,
+    cow: &'a Cow,
+    must_update: &[PathBuf],
+    active_writes: &mut impl FnMut() -> HashSet<PathBuf>,
+) -> (RwLockWriteGuard<'a, ()>, HashSet<PathBuf>) {
+    let settled = wait_release::<_, _, std::convert::Infallible>(|| {
+        try_lock_for_swap_once(layers, cow, must_update, active_writes)
+    });
+    finish_lock_for_swap(cow, active_writes, settled)
+}
+
+#[cfg(test)]
+pub(super) fn lock_for_swap_within<'a>(
+    layers: &Layers,
+    cow: &'a Cow,
+    must_update: &[PathBuf],
+    active_writes: &mut impl FnMut() -> HashSet<PathBuf>,
+    limit: std::time::Duration,
+    initial: std::time::Duration,
+    max_step: std::time::Duration,
+) -> (RwLockWriteGuard<'a, ()>, HashSet<PathBuf>) {
+    let settled = crate::timeouts::wait_release_within::<_, _, std::convert::Infallible>(
+        limit,
+        initial,
+        max_step,
+        || try_lock_for_swap_once(layers, cow, must_update, active_writes),
+    );
+    finish_lock_for_swap(cow, active_writes, settled)
+}
+
+fn try_lock_for_swap_once<'a>(
+    layers: &Layers,
+    cow: &'a Cow,
+    must_update: &[PathBuf],
+    active_writes: &mut impl FnMut() -> HashSet<PathBuf>,
+) -> std::result::Result<
+    Settle<(RwLockWriteGuard<'a, ()>, HashSet<PathBuf>), ()>,
+    std::convert::Infallible,
+> {
+    let guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
+    let active = active_writes();
+    if has_blocking_active_write(layers, must_update, &active) {
+        drop(guard);
+        Ok(Settle::Busy(()))
+    } else {
+        Ok(Settle::Ready((guard, active)))
+    }
+}
+
+fn finish_lock_for_swap<'a>(
+    cow: &'a Cow,
+    active_writes: &mut impl FnMut() -> HashSet<PathBuf>,
+    settled: std::result::Result<
+        Settle<(RwLockWriteGuard<'a, ()>, HashSet<PathBuf>), ()>,
+        std::convert::Infallible,
+    >,
+) -> (RwLockWriteGuard<'a, ()>, HashSet<PathBuf>) {
+    match settled {
+        Ok(Settle::Ready(pair)) => pair,
+        Ok(Settle::Busy(())) => {
+            let guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
+            let active = active_writes();
+            (guard, active)
+        }
+        Err(never) => match never {},
+    }
+}
+
 impl Layers {
     /// 原子换下层事务（见模块头注释）：直接返回 `crate::Result` 保留 `hold_lower` 原始错误（C10）。
     pub(crate) fn swap_lower_with<FActive, FSwitched, R>(
@@ -223,10 +299,10 @@ impl Layers {
         old: Option<&Path>,
         must_update: &[PathBuf],
         rebase_only: &[PathBuf],
-        hooks: SwapHooks<FActive, FSwitched>,
+        mut hooks: SwapHooks<FActive, FSwitched>,
     ) -> crate::Result<(Swapped, R)>
     where
-        FActive: FnOnce() -> HashSet<PathBuf>,
+        FActive: FnMut() -> HashSet<PathBuf>,
         FSwitched: FnOnce(&Layers, &Cow, &Path, &Swapped) -> R,
     {
         let Some(cow) = &self.cow else {
@@ -257,7 +333,8 @@ impl Layers {
         let precheck = precheck_upper_copies(&self.upper, &pre_old, new, &all_candidates);
 
         let (plan, switched_res, old_slot, cleanup) = {
-            let _guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
+            let (_guard, active_writes) =
+                lock_for_swap(self, cow, must_update, &mut hooks.active_writes);
             let current = cow
                 .lower
                 .read()
@@ -265,7 +342,6 @@ impl Layers {
                 .path
                 .clone();
             let old_dir = old.map_or_else(|| current.clone(), Path::to_path_buf);
-            let active_writes = (hooks.active_writes)();
             let plan = build_plan(
                 self,
                 cow,

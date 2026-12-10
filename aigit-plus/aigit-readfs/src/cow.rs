@@ -235,7 +235,7 @@ pub(crate) fn swap_in_with<FActive, FSwitched, R>(
     hooks: SwapHooks<FActive, FSwitched>,
 ) -> Result<(Swapped, R)>
 where
-    FActive: FnOnce() -> HashSet<PathBuf>,
+    FActive: FnMut() -> HashSet<PathBuf>,
     FSwitched: FnOnce(&Layers, &crate::layers::Cow, &Path, &Swapped) -> R,
 {
     let lower = std::fs::canonicalize(lower).map_err(|e| io_error(lower, e))?;

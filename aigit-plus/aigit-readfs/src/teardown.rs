@@ -1,8 +1,9 @@
 //! 统一收场与控制端调用模块（C2 / C5 / C10）。
 //!
 //! 规则：
-//! - 遇忙只有一套规则：[`How::Polite`] 遇 `EBUSY` 立刻报 `busy` 并列出占用者（无 5×40ms 重试、不偷偷降级）；
-//!   [`How::Lazy`] 先试干净卸载，遇 `EBUSY` 才懒卸载并如实回传 `lazy = true`；
+//! - 遇忙只有一套规则：[`imp::strict_unmount`] 在收尾时间（`RELEASE_SETTLE`）内给异步释放留出重试窗口，
+//!   到时仍忙才判 `Busy`；[`How::Polite`] 报 `busy` 并列出占用者（不偷偷降级懒卸载），
+//!   [`How::Lazy`] 才回退懒卸载并如实回传 `lazy = true`；
 //! - 6 条收场路径（控制端 `stop`、`Session::unmount`、`cow unmount`、`Rollback`、
 //!   `terminate_failed_daemon`、`clean`）全部走这里；
 //! - 连控制端只有一个函数 [`control_call`]，`swap` 与 `stop` 共享同一套启动交接重试逻辑；
@@ -28,7 +29,7 @@ use std::time::Duration;
 /// 遇忙卸载策略：全仓唯一一套规则（C2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum How {
-    /// 严格卸载：遇 `EBUSY` 报 `busy` 并列出占用者，不降级懒卸载。
+    /// 严格卸载：收尾等待后仍遇 `EBUSY` 报 `busy` 并列出占用者，不降级懒卸载。
     Polite,
     /// 遇 `EBUSY` 回退懒卸载（`fusermount3 -u -z`），如实回报 `lazy = true`。
     Lazy,

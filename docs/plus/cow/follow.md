@@ -44,7 +44,7 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
 ### 3. 换下层（一个规划函数、一个事务）
 
 - **统一规划函数**：`cow follow` 与 `cow swap` 共用 `cli::swap::swap_to_commit`，对称执行两次 `git check-ignore`（拦截主干 `git add -f` 被忽略文件与挡路的上层被忽略文件；两次调用非 0/1 错误均向上报错）。规划区分 `must_update`（`old_main..new_main`）与 `rebase_only`（`current..old_main`）：
-  - `must_update` 上层非目录副本：有活跃上层写句柄拒换；否则比对类型、权限位与 64 KiB 流式内容，与旧或新下层一致则扔掉并清残留白名单，不一致报冲突。
+  - `must_update` 上层非目录副本：有活跃上层写句柄时先放开 `cow.op` 写锁并在收尾时间（`RELEASE_SETTLE = 2s`，与严格卸载共用翻倍退避）内等异步 `FUSE_RELEASE` 释放，到时仍开着才拒换；否则比对类型、权限位与 64 KiB 流式内容，与旧或新下层一致则扔掉并清残留白名单，不一致报冲突。
   - `must_update` 精准白名单：新下层已无或旧无新有则清白名单，两边都有报冲突。祖先为非目录或有效目录白名单时拒换，僵尸目录白名单顺手清掉。
   - `rebase_only`：只扔掉与新下层一致且无活跃写的冗余副本和僵尸白名单；上层未盖住且现下层与新下层不同时报冲突。
   - 扔掉上层副本后自底向上清理变空、非 opaque 且目录权限未改（与旧下层一致）的上层父目录。

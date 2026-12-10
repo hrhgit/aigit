@@ -306,3 +306,76 @@ fn crash_rollforward_preserves_chmodded_empty_upper_dir() {
     );
     let _ = (reloaded, plan);
 }
+
+#[test]
+fn swap_waits_for_delayed_active_write_release_without_holding_op_write_lock() {
+    let dir = TempDir::new("swap-settle");
+    dir.write("old/a.txt", "v1\n");
+    dir.write("new/a.txt", "v2\n");
+    let old = dir.0.join("old");
+    let new = dir.0.join("new");
+    let layer = dir.0.join("layer");
+    let layers = Arc::new(Layers::cow(&old, &layer).unwrap());
+    layers.copy_up(Path::new("a.txt")).unwrap();
+
+    // 1. 模拟异步 `FUSE_RELEASE` 延迟 60ms 才移除写句柄：等待期间 `cow.op` 读锁必须保持可用，释放后立刻换层成功。
+    let open = Arc::new(AtomicBool::new(true));
+    let open_rel = Arc::clone(&open);
+    let layers_rd = Arc::clone(&layers);
+    let reader_ok = Arc::new(AtomicBool::new(false));
+    let reader_flag = Arc::clone(&reader_ok);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        // 若 `swap` 持写锁睡眠，这里 `locate`（取 `cow.op.read()`）会被卡住到释放后。
+        if layers_rd.locate(Path::new("a.txt")).is_ok() {
+            reader_flag.store(true, Ordering::SeqCst);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        open_rel.store(false, Ordering::SeqCst);
+    });
+
+    let (swapped, ()) = layers
+        .swap_lower_with(
+            &new,
+            None,
+            &[PathBuf::from("a.txt")],
+            &[],
+            SwapHooks {
+                active_writes: || {
+                    let mut set = std::collections::HashSet::new();
+                    if open.load(Ordering::SeqCst) {
+                        set.insert(PathBuf::from("a.txt"));
+                    }
+                    set
+                },
+                on_switched: |_: &Layers, _: &Cow, _: &Path, _: &Swapped| {},
+            },
+        )
+        .unwrap();
+    releaser.join().unwrap();
+    assert!(
+        reader_ok.load(Ordering::SeqCst),
+        "收尾等待期间不能持写锁阻塞读"
+    );
+    assert_eq!(swapped.dropped, vec![PathBuf::from("a.txt")]);
+    assert_eq!(layers.current_lower(), Some(new.clone()));
+
+    // 2. 句柄一直未释放时，到收尾上限返回仍带该路径的 `active_writes`（纯内存短超时验证）。
+    layers.copy_up(Path::new("a.txt")).unwrap();
+    let cow = layers.cow.as_ref().unwrap();
+    let mut polls = 0usize;
+    let (_guard, active) = swap::lock_for_swap_within(
+        &layers,
+        cow,
+        &[PathBuf::from("a.txt")],
+        &mut || {
+            polls += 1;
+            std::collections::HashSet::from([PathBuf::from("a.txt")])
+        },
+        std::time::Duration::from_millis(90),
+        std::time::Duration::from_millis(15),
+        std::time::Duration::from_millis(60),
+    );
+    assert!(active.contains(Path::new("a.txt")));
+    assert!((3..=7).contains(&polls), "翻倍退避不应忙等：polls={polls}");
+}
