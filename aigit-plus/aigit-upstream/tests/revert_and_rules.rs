@@ -486,6 +486,8 @@ fn rollback_landed_on_server_marks_local_entry_landed_even_after_later_landing()
     assert_ne!(rb, l1);
 
     // 退回之后主干又落了同一行的新改动：本机同步仍应直接把退回条目记成 landed（不拒、不冲突）。
+    w.sync(&a);
+    w.ok(&a.wt, &["sync"]);
     let l2 = land_to_server(&w, &a, "f0.txt", 1, "after-rollback");
     assert_ne!(l2, rb);
     w.sync(&b);
@@ -545,8 +547,11 @@ fn legacy_server_rollback_without_upto_settles_via_compat() {
     w.git(&w.server, &["update-ref", common::MAIN, &legacy_commit]);
     w.ok(&w.server, &["ls"]);
 
-    // 之后主干另落一个文件，避免本机重跑时走 noop；本机条目必须由 compat 干净拒掉，不卡在 waiting。
-    let l2 = land_to_server(&w, &a, "f1.txt", 1, "later");
+    // 之后主干重新落回同样修改（避免本机重跑时走 noop）：本机条目必须由 compat 写入拒绝并干净收尾，不卡在 waiting。
+    w.sync(&a);
+    w.ok(&a.wt, &["sync"]);
+    let l2 = land_to_server(&w, &a, "f0.txt", 1, "first");
+    assert_ne!(l2, legacy_commit);
     w.sync(&b);
     w.local_queue_run(&b);
     assert_eq!(w.main_of(&b.repo), l2);
