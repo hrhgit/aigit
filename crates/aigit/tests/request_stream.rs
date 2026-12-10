@@ -328,3 +328,28 @@ fn stream_closes_gone_worktree_change_on_next_line() {
     assert_eq!(s2["changes"][0]["close_reason"], "gone", "{s2}");
     stream.finish();
 }
+
+#[test]
+fn stream_queue_line_does_not_reconcile_and_defers_close_gone_to_changes() {
+    let lab = Lab::new("stream-defer-gone");
+    lab.no_follow();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    lab.quiet(&w, &["publish"]);
+    let change = lab.change(&w);
+
+    lab.git(
+        &lab.repo(),
+        &["worktree", "remove", "--force", w.to_str().unwrap()],
+    );
+    let mut stream = StreamProc::spawn(&lab, &[("AIGIT_NO_RUNNER", "1")]);
+    let q = stream.send(json!({"op": "queue"}));
+    assert_eq!(q["ok"], true, "{q}");
+
+    // `op: "queue"` must not have stamped worktrees as checked; the following
+    // `op: "changes"` still detects and closes the gone worktree.
+    let s = stream.send(json!({"op": "changes", "ids": [&change]}));
+    assert_eq!(s["changes"][0]["state"], "closed", "{s}");
+    assert_eq!(s["changes"][0]["close_reason"], "gone", "{s}");
+    stream.finish();
+}
