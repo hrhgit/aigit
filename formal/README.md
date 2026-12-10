@@ -59,31 +59,36 @@ cd formal && ./check.sh
 - `verdict` 的展示字段（`message`/`paths`/`auto`/`infra`）、事件序号与 `request` 之外的 `changes` 视图：不影响内核排队转移，由协议与事件测试单独核对。
 - 非规则触发的 `git reset` 强行改写主干历史（`main_advanced.rewritten`）：模型前提主干只往前加；异常绕过 aigit 改引用属于告警/人工恢复路径，不进队列重放。
 
-## 多机（`AigitFormal/Multi/`，对的是 `docs/multi/` 与 `docs/plugins/multi-machine.md`）
+## 多机（`AigitFormal/Multi/`，对的是 `docs/multi/` 与 `docs/plugins/multi-machine.md`，第二轮）
 
-照 2026-12-10 的新多机方案（`aigit-pro` 系列，哑 git 远端 + 各机照常本机落地 + 同步程序轮转）建模与证明（零 `sorry`、零自定义公理；所有文件按模块拆分，不生成对照轨迹）：
+照 2026-12-10 新多机方案与第二轮规则改法（抢输改退回、补请须主干已合上共有主干、撤回统一提交级、落地不关改动、现状单 `changes` + `landed` 与 `forgotten seq`、持久化 `acceptedSheets`、`site`+CAS 与 `pre-land` 挡退回）建模与证明（45 个模块文件 + `Multi.lean`，零 `sorry`、零自定义公理、零 `native_decide`，`Axioms.lean` 核验全部 117 条 `Multi.*` 声明；这一轮不生成对照轨迹）：
 
-- **模型**（`Types.lean`、`Dag.lean`、`Ancestry.lean`、`History.lean`、`Kernel.lean`、`Model.lean`）：
-  - 只增不减的提交有向无环图（0/1/2 父提交，种类含落地、撤回、双父合并提交、普通 git 提交、版本提交）；内容抽象为文件到版本值的确定三方合并函数 `merge3Tree`（能分清并得上/冲突、撤回后能否并上、同版双落内容合一）。
-  - 每台机器含机器号、本机主干、改动表（归属/开关/关闭原因/最新版）、本机已知版本、落地请求日志与可随时清空的临时同步状态 `SyncTmp`（不存别处没有的持久状态）；落地记录从主干历史纯函数重算（`computeLandings`），并照“要补的三样”建了带 `shared` 的 `advance`、按主干可达历史认落地与撤回、后到版本补认。
-  - 远端含共有主干（仅快进收下）、每台机器带 `seq` 与 `syncedShared` 的现状单（可缺席或 `forgotten`）、版本引用集。
-  - 动作按 `docs/multi/` 命名且均为确定纯函数：本机动作（`localPublish`/`localClose`/`localLand`/`localRevert`/`localGitCommit`）、一轮各小步（`syncAsk`/`syncPull`/`syncComputeMerge`/`syncPush`/`syncAdvanceLocal`/`syncReceiveVersions`/`syncCloseChanges`/`syncReenqueueReverted`）与故障（`killSync`/`setOnline`/`resetRemote`/`forcePushRemote`/`forgetMachine`/`staleSheetArrive`/`remoteDirectCommit`），任意两步之间可交错他机动作。
-- **不变式与八条性质（全部直接证明）**：
-  - `Invariants.lean`、`InvStep.lean`、`InvSync.lean`、`TrunkInv.lean`、`TrunkAdd.lean`、`TrunkMerge.lean`、`TrunkPush.lean`、`TrunkStep.lean`：状态不变式 `BasicInv`/`FullBasicInv`/`TrunkInv`。
-  - **1. 共有主干只往后接**（`Safety.lean`）：`step_shared_append_only`、`run_shared_append_only`、`reach_shared_some`——无强推/换空远端时，共有主干每次变化新提交皆为旧提交的后代。
-  - **2. 靠拢**（`ConvergeAux.lean`、`Converge.lean`）：`one_round_converges_or_decreases`（不被打断走完一轮主干同步，要么 `m.main = remote.shared`、要么只在本机的未撤回落地数严格减小、要么因本机冲突的普通 git 提交报 `mainConflict`）、`converge_one_machine`、`converge_all_machines`（任意有限台在线未注销机器，有限轮后主干提交号与树内容完全一致，除非某台遇 `mainConflict`）。
-  - **3. 落地不丢**（`NoLoss.lean`、`ReenqueueAux.lean`）：`local_landing_stays_in_history`、`landing_live_or_reverted`、`sync_revert_reenqueued_on_converged`——每次本机落地始终留在历史里，要么仍在生效、要么被撤回，且同步程序做的撤回在进入共有主干并靠拢后必为其版本补发一次落地请求。
-  - **4. 定局不动**（`Committed.lean`、`CommittedLive.lean`）：`committed_not_in_localOnly`、`committed_not_reverted_by_sync`、`shared_firstParentChain_extends`、`committed_version_stays_live_step`、`committed_version_stays_live_run`——进了共有主干的落地同步程序永不撤回；只要无人手动撤回该版，其版本在共有主干上始终生效（采用修复后的首父步进判活规则，避免同版双落抢输误撤定局）。
-  - **5. 重做一轮不多做事**（`Restart.lean`）：`killSync_preserves_persistent`、`sync_revert_not_reenqueued_before_shared`、`sync_revert_not_reenqueued_by_other`、`sync_revert_reenqueued_at_most_once`、`killSync_trunk_steps_idempotent_when_synced`——`killSync` 不丢任何持久状态；同步撤回进共有主干前不补请求、仅创建机补请求、且每次同步撤回对同一版至多补请求一次；已靠拢时被杀重跑幂等。
-  - **6. 各台认的一样**（`Safety.lean`）：`cached_landings_eq_computed`、`agreed_landing_records`、`late_version_recovers_landing`——落地记录恒等于主干历史算出的结果；靠拢后两台都有的版本落地记录一致；落地先到、版本后到收下后即补认。
-  - **7. 改动的开关跟着它自己的机器**（`Owner.lean`）：`missing_sheet_keeps_open`、`resetRemote_keeps_open`、`stale_sheet_ignored`、`forgotten_closes_all`、`landing_entry_closes_when_live`、`landing_entry_reverted_stays_open`、`change_open_follows_owner`——整张现状单不在或换空远端时不关任何改动；旧 `seq` 现状单被拒；注销即全关；`landing` 在落地生效后关为 `landed`、被撤回时保持打开；已跟上 `syncedShared` 且无未消化撤回时跟随归属机关闭。
-  - **8. 一直往前走**（`Live.lean`）：`push_race_progress`——任意列表的机器按任意顺序与任意 `lostAnswer` 标志抢推，只要至少一台就绪，共有主干必严格往前走。
-- **小规模穷举补充**（`Exhaustive.lean`）：2 台机器、每台至多 2 次落地，通过内核 `decide`（`micro_interleavings_count`、`exhaustive_alternating_conflict1_decide`、`exhaustive_push_race_conflict1`）加编译期 `#guard` 跑遍 501 条轨迹：5 类场景（2×2 无冲突、1×1 冲突、1×2 连带撤回、同版双落、2×2 混合）× 全部 `C(8,4)=70` 种微步交错（350 条）；连带双撤回全流程每一步 `0..24` 注入 `killSync 0`/`1`/双杀（75 条）；5 场景 × 2 推序 × 4 种 `lostAnswer`（40 条）；`(n0,n1)∈{0,1,2}² × {无冲突,冲突} × 2 轮序`（36 条）。
-- **反例**（`Counter.lean`、`CounterQuestions.lean`，全部 `decide`）：
-  - 五条必留反例（`Counter.lean`）：`advance_before_push_*`（先动本机主干再推留下孤立合并提交并污染共有主干）；`keep_first_parent_diverges`（各保各的第一父提交线导致双机永不靠拢）；`close_by_version_ref_wipes_on_reset`（按版本引用存在与否关改动在远端换空时误关全部他机改动）；`sheet_without_seq_regresses`（现状单不带 `seq` 时旧单晚到覆盖新版）；`no_reenqueue_loses_collateral`（撤回后不补请求导致连带撤回的落地丢失）。各配正常配置对照。
-  - 四个方案待定问题的反例与修复验证（`CounterQuestions.lean`）：Q1 同版双落按旧规则误撤共有定局（`q1_double_land_naive_reverts_shared`）与首父步进修复；Q2 强推后重并回不错认（`q2_force_push_dropped_pushed_back_ok`）与伪造落地/撤回说明行被误认（`q2_forged_*`）；Q3 进共有主干前补请求成环、他机误补请求、同主干去重在主干移动后重请两次（`q3_*`）；Q4 `landing` 永不关、未确认先省去误关、旧现状单碰上他机撤回误关（`q4_*`）。
-- **模型证不了的**：真实 git 三方合并的文本/合并驱动结果（模型里 `merge3Tree` 是给定纯函数）、远端限额与推送频率限制、墙钟时间/通知延迟/超时报警、远端认人与把关（伪造说明行需由远端门口挡住）。
-- **下一轮带记录时的真程序造法**：每台机器对应一个带独立 `.git/aigit/` 的临时仓库，远端是一个本地裸仓库；`Act` 逐一对应命令——`localPublish`/`localClose`/`localLand`/`localRevert` 调本机 `aigit request`（`publish`/`close`/`enqueue`），`localGitCommit` 在主检出上 `git commit`；`sync*` 对应 `aigit-multi` 注入的细粒度阶段钩子（或带单步选项的测试入口），`killSync` 对应直接丢弃进程内存状态重启，`lostAnswer` 对应推送钩子放行裸仓写入后人为返回传输错误，`resetRemote`/`forcePushRemote`/`staleSheetArrive` 通过替换裸仓目录、强制更新裸仓引用、双远端镜像回放旧现状单造出；状态观测对照各机 `main`、计算出的 `landings`、`changes` 开关与 `reqLog`（从 `queue` 结局核对）。
+- **模型**（`Types.lean`、`Dag.lean`、`Ancestry.lean`、`History.lean`、`Kernel.lean`、`SyncTrunk.lean`、`Model.lean`）：
+  - 只增提交 DAG（含 `land`/`revert`/`rollback`（单提交多 `reverts`）/`merge`/`git`/`version`）；内容为确定三方合并函数 `merge3Tree`；内核落地不关改动，`publish` 拒收已关改动，撤回请求统一按提交级 `isCommitLive` 判资格，按 `history_batch.rs` 首父批步进判活（`liveVersionStep`）。
+  - 每台机器含不可变 `site`、本机主干、改动表、已知版本、请求日志 `reqLog`、持久收单表 `acceptedSheets`（不被 `killSync` 清空）、本次看见的表 `seenSheets`、本地 `sheetSeq`/`selfSheetSeen` 与易失 `SyncTmp`；`preLandBlocksRollback` 建出 `pre-land` 挡住退回。
+  - 远端含共有主干（快进）、带 `seq`/`site`/`changes`/`landed` 的活跃现状单与带 `seq` 的 `.forgotten seq`、版本引用集。
+  - 动作均为确定纯函数：本机动作（`localPublish`/`localClose`/`localLand`/`localRevert`/`localRollback`/`localGitCommit`）、同步微步（`syncAsk`/`syncPull`/`syncComputeMerge`/`syncPush`/`syncAdvanceLocal`/`syncReceiveVersions`/`syncCloseRemote`/`syncReenqueueReverted`）与故障/身份动作（`killSync`/`setOnline`/`setPreLandBlock`/`resetRemote`/`forcePushRemote`/`forgetMachine`/`reinstallMachine`/`deliverStaleSheet`/`dupSitePush`/`loseSelfSeq`/`remoteDirectCommit`）。
+- **八条性质与身份保护（按实际证到的程度与前提照实列）**：
+  - **1. 共有主干只往后接**（`Safety.lean`，全称无界）：`step_shared_append_only`、`run_shared_append_only`、`shared_append_only_after_reset`、`reach_shared_some`。前提：无 `resetRemote`/`forcePushRemote`（`Act.noForcePush`）；换空/强推后一旦共有主干重新非空，后续 `noForcePush` 步骤仍成立。
+  - **2. 靠拢**（`RollbackProg.lean`、`ConvergeAux.lean`、`Converge.lean`、`ConvergeFair*.lean`、`ConvergeFull*.lean`，全称无界）：
+    - 精确停止出口（`converge_one_machine`、`converge_all_machines`）：`TrunkInv`（`Act.isNormal`，不含换空/强推/伪造）下，在有限在线未注销且无同号冲突机器上，不靠拢的唯二出口是 `(mergeBase..main]` 含人做的提交/撤回/退回（`hasHumanCommitInSegment = true`）或 `preLandBlocksRollback = true`。
+    - 任意公平交错（`converge_fair_trunk`）：在 `FairClean`（无人类提交挡路、无 `pre-land` 挡退回、未共享分枝互不相交）下，对**任意**允许跨机微步交错、任意 `killSync` 与任意 `lostAnswer = true` 的公平调度器 `sched`，有限步内全员 `main = shFin` 且树一致。
+    - 含补请求的完整闭环（`converge_all_full_rounds`）：在 `FairClean` 加 `LandedReconciled` 下，先经任意公平调度靠拢主干，再经一轮有限补请求加快进扫过全员，到达全员同 `shFin` 且 `doSyncReenqueueReverted` 为不动点。
+  - **3. 落地不丢**（`NoLoss.lean`、`ReenqueueAux.lean`，全称无界）：`local_landing_stays_in_history`（`Act.isNormal`）、`landing_live_or_reverted`（任意 `DagWf`）、`sync_revert_reenqueued_on_converged`（结论绑在步后态 `s'`，要求改动未关且本机 `main` 已包含 `lastShared`；`Witnesses.lean` 另证把补请求换成空操作时该结论在具体可达态上为 `False`）。注意：`resetRemote` 叠加冲突时会打破本条（见 `F05RemoteReset.lean`）。
+  - **4. 定局不动**（`Committed.lean`、`CommittedLive.lean`，全称无界）：`committed_not_in_localOnly`、`committed_not_reverted_by_sync`、`shared_firstParentChain_extends`、`committed_version_stays_live_step`、`committed_version_stays_live_run`。前提：`Act.isNormal`、`noUnsharedHumanRevertOf s.dag oldSh ch ver`（允许曾被人工撤回又重落回共有主干的版本），多步定理允许序列中对**其他版本**做人工 `localRevert`/`localRollback`（只排除了对本版的人工撤回/退回）。强推覆写会打破本条（`F05RemoteReset.lean`）。
+  - **5. 重做一轮不多做事**（`Restart.lean`，全称无界 + 有限穷举）：全称证了 `killSync_preserves_persistent`、`sync_revert_not_reenqueued_before_shared`、`sync_revert_not_reenqueued_before_main_caught_up`、`sync_revert_not_reenqueued_by_other`、`sync_revert_reenqueued_at_most_once`、`killSync_trunk_steps_idempotent_when_synced`、`killSync_closeRemote_no_extra_close`（任意状态被杀重跑关改动不多关）、`killSync_preserves_stale_sheet_protection`（被杀不丢持久化 `acceptedSheets` 序号高水位）。非靠拢中途任意位点被杀后“树内容与无崩溃一致且不丢落地”由 `Exhaustive.lean` 75 条穷举覆盖（注：核对的是靠拢、最终树内容一致与 `noLostLandingsFor`，而非提交号逐一相同）。
+  - **6. 各台认的一样**（`Safety.lean`、`LateVersion.lean`，全称无界）：`cached_landings_eq_computed`、`agreed_landing_records`（任意可达态含全部故障，同 `main` 且双方有该版即一致）、`late_version_recovers_landing`（落地先到、版本后到，在改动未关闭且版本仍在远端引用里时补认）。
+  - **7. 改动的开关跟着它自己的机器**（`Owner.lean`、`OwnerSheet.lean`、`OwnerLive.lean`，全称无界）：`missing_sheet_keeps_open`、`resetRemote_keeps_open`、`stale_sheet_ignored`、`reinstall_overrides_forgotten`（`forgotten` 带 `seq`）、`forgotten_closes_all`、`landing_entry_closes_when_live`、`landing_entry_unseen_or_unsettled_stays_open`、`unseen_revert_blocks_close`、`f03_live_landing_never_misclosed_plain`、`change_open_follows_owner`（重写于 `Reach {} isNormalNoFake` 可达态，无空前提与未证假设）、`change_eventually_closes`（同可达态下归属机关闭后对端按主干是否仍有生效落地精确关为 `.landed`/`.closed`）。
+  - **8. 一直往前走**（`Live.lean`、`Converge.lean`、`ConvergeFull.lean`，全称无界）：`push_race_progress`（单波抢推，至少一台就绪）、`race_round_progress_with_losers`（含冲突抢输退回的回合）、`multi_round_race_progress`（连续 `k` 回合 `sh + k ≤ shFin`，前提每回合环境暴露至少一台无人类提交与 `pre-land` 阻挡的就绪未靠拢机器）。
+  - **同机器号撞号与 CAS 保护**（`Identity.lean`，全称无界）：`dup_machine_stops_all_sync`、`dup_machine_detected_no_overwrite`、`dupSitePush_rejected_by_cas`、`loseSelfSeq_cas_protects_and_pull_recovers`。
+- **非空实例见证**（`Witnesses.lean`）：为上述主要全称定理提供具体可达状态见证并直接调用对应定理，另证 `sync_revert_reenqueued_fails_on_noop`。
+- **小规模穷举补充**（`Exhaustive.lean`、`ExhaustiveFaults.lean`，带界：2 机、每机至多 2 笔初始落地，共 653 条轨迹，5 条内核 `decide` + 10 条编译期 `#guard`）：
+  - `Exhaustive.lean`（501 条）：5 场景 × 70 种微步交错（350 条）、连带抢输全流程 25 位点 × 3 种杀法（75 条，核对靠拢、同终态树与 `noLostLandingsFor`）、5 场景 × 8 种抢推序/丢回答（40 条）、`(n0,n1)∈{0,1,2}² × 2 × 2`（36 条）。
+  - `ExhaustiveFaults.lean`（152 条）：微步间穿插本机新落地（36 条，含推后未推进窗口）、微步间穿插人手动 `localRevert`/`localRollback`（28 条）、全位点 `resetRemote` ± `killSync`（26 条）、注销/重接 + 旧 `.active`/`.forgotten` 单 + `killSync`（20 条）、`pre-land` 挡退回全位点切换 ± `killSync`（18 条）、`dupSitePush` 与 `loseSelfSeq`（24 条）。
+- **反例与对照**（`Counter.lean`、`CounterQuestions.lean`、`CounterRound2.lean`、`F05RemoteReset.lean`）：
+  - 五条必留反例（`Counter.lean`）：反例 1 证留孤立合并提交并嵌入 `k(k-1)/2` 个多余合并（`k=2` 时共 3 vs 2，非死循环）；反例 2 除 3 轮 `decide` 外另证无界归纳 `keep_first_parent_never_converges`（`∀ n` 永不靠拢且合并数 `+ n`）；反例 3、4、5 同旧版配单开关对照。
+  - Q1–Q4 对照（`CounterQuestions.lean`）、第二轮规则与审查反例（`CounterRound2.lean`：旧版逐个撤回 Path 3a/3b 无故障卡死 vs 退回靠拢、F-02 未跟上共有主干提前重落、规则 6 字面说法的三处反例 R6-1/R6-2/R6-3 与 F-03、F-04 旧 `forgotten`、F-06 撞号与丢 `seq`、F-07 `pre-land` 挡退回）与 `F05RemoteReset.lean`（换空/强推后哪些性质成立、哪些被打破的 4 条反例与干净恢复）。
+- **模型未建与需实现兜底的**：真实 git 合并细节（改名、合并驱动与 `.gitattributes` 跨文件冲突）、限速与重试退避、墙钟时间与超时报警、多远端、远端门口认人与防伪造说明行。
 
 ## 设计要补的（旧版留下的，不再对着现在的内核）
 
