@@ -1,6 +1,6 @@
 # 读请求
 
-全部 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）。每个请求顶层均必填 `"protocol": 2` 和 `"op"`；不认识的参数或类型不对一律报 `usage`。成功回答外层由 `aigit request` 附 `"ok": true` 与 `"protocol": 2`；顺手重算冲突等环节出了不挡路的错时，回答顶层附可选 `warnings`（字符串数组）。
+全部 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）。每个请求顶层均必填 `"protocol": 2` 和 `"op"`；不认识的顶层或嵌套参数键、参数类型不对一律在打开中心前由 `request::check` 报 `usage`（`changes.ids` 数组内非字符串元素除外，逐项报 `usage`）。成功回答外层由 `aigit request` 附 `"ok": true` 与 `"protocol": 2`；顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选 `warnings`（字符串数组）。
 
 ## `main`
 
@@ -24,7 +24,7 @@
 
 命令行包装层 `aigit request` 在上述回答之上另补 `mirror` 对象（`main` 分支对齐状态，见 `../../core/main-branch.md`）；直接调用内核 `request::handle` 不含 `mirror`。
 
-会报的错码：`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`config`、`nested`。
+会报的错码：`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `changes`
 
@@ -32,7 +32,7 @@
 
 | 参数 | 类型 | 必填 | 默认值 | 含义 |
 |---|---|---|---|---|
-| `ids` | string[] | 与下五项至少填一 | 无 | 改动号或前缀列表（最多 1000 个）；与 `open`/`all` 互斥 |
+| `ids` | array（元素应为 string） | 与下五项至少填一 | 无 | 改动号或前缀列表（最多 1000 个）；非数组报 `usage`，数组内非字符串元素逐项返回 `usage` 错误而不整批拒绝；与 `open`/`all` 互斥 |
 | `open` | bool（仅 `true`） | 同上 | `false` | 选全部开着的改动；与 `ids`/`all` 互斥 |
 | `all` | bool（仅 `true`） | 同上 | `false` | 选全部改动（含已关闭）；与 `ids`/`open` 互斥 |
 | `attached` | bool（仅 `true`） | 否 | `false` | 筛选本机中心仍附着工作目录且开着的改动（`attached=1` 且 `machine=本机` 且 `state='open'`） |
@@ -46,10 +46,10 @@
 
 顶层回答：
 
-- `changes`：改动数组。按 `ids` 查时按问的顺序一项一个；找不到或写法不对的项为 `{"id":<原值>,"ok":false,"error","message","data"?}` 不连累其余项；`ids` 与筛选联用时，已有但不满足筛选条件的改动直接略过。其余查询按 `(created, id)` 升序。
+- `changes`：改动数组。按 `ids` 查时按问的顺序一项一个；找不到、写法不对或非字符串元素的项为 `{"id":<原值>,"ok":false,"error","message","data"?}`（非字符串项报 `usage`、`message` 为 `"ids 里要写字符串"`）不连累其余项；`ids` 与筛选联用时，已有但不满足筛选条件的改动直接略过。其余查询按 `(created, id)` 升序。
 - `main`（string \| null）：当前主干提交号。
 - `last_event`（i64）：快照内最新事件序号（顶层 `on_disk: true` 或 `events.on_disk: true` 时截到 `events_durable`），不小于同回答内任意事件和 `opened_seq` 的序号。
-- `events`、`next`：仅在请求带 `events` 时给出。单个 `ids` 读该改动事件加 `change_id IS NULL` 中心级事件（找不到该改动时仍返回中心级事件），其余读中心全部事件。
+- `events`、`next`：仅在请求带 `events` 时给出。带 `ids` 时只返回所命中且通过筛选的改动的事件，不含 `change_id IS NULL` 中心级事件（`ids` 为空或全部未命中/被滤掉时返回空列表）；`open`/`all` 或仅带筛选条件（`attached`/`dir_id`/`heads`，不写 `ids`）的查询返回中心全部事件（含 `change_id IS NULL` 中心级事件）。
 
 `changes[*]` 单项字段（成功项）：
 
@@ -122,7 +122,7 @@
 | `base` | string | 是 | 无 | 基础提交或树号 |
 | `change` | string | 否 | 无 | 改动号或前缀；给定时按已落地有效基线规则算 `base_tree` |
 | `theirs` | 非空 string | 否 | 无 | 对方提交或树号；省略时用当前主干 |
-| `on_disk` | bool | 否 | `false` | 为 `true` 时回答返回前不触发事件落盘（不改变合并结果） |
+| `on_disk` | bool | 否 | `false` | 为 `true` 时回答返回前不触发事件落盘（不改变合并结果，也不跳过开场核对） |
 
 回答固定 6 键（带与不带 `theirs` 开头均核对主干）：`main`、`main_tree`、`theirs_tree`（省略 `theirs` 时等于 `main_tree`）、`base_tree`、`tree`、`conflicts`（string[]）。
 

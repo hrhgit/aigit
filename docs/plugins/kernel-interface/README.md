@@ -8,7 +8,7 @@
 
 协议号现为 `2`（顶层必填 `"protocol": 2`，不留旧别名）。命令行经 `aigit request` 原样转发请求给内核：发请求前不做命令行自己的顺手动作（不对齐 `main` 分支、不关已消失目录的改动、不登记事件游标）；回答外层由 `aigit request` 补上 `protocol: 2` 和 `ok: true`（出错时 `ok: false`），并仅为 `main` 补 `mirror`、为 `changes` 补 `dir.gone`（`advance` 推进主干后命令行同步对齐一次 `main` 分支）。
 
-所有请求在顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选的 `warnings`（字符串数组）；没有时不带此键。不认识的参数、写请求传 `on_disk`、读请求传 `expect`，或不认识的 `with`/`expect`/`changes.events` 键一律报 `usage`。新增或删改任何接口前先过 `AGENTS.md` 的三问；命令行和内核的固定边界记在 `../../core/kernel-line.md`。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对下表的请求 `op` 与 `aigit.*` 配置键和代码一致。
+所有请求在顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选的 `warnings`（字符串数组）；没有时不带此键。不认识的顶层参数（含写请求传 `on_disk`、读请求传 `expect`）、不认识的 `with`/`expect`/`changes.events`/`publish.dir`/`who` 键，以及全部顶层与嵌套对象参数的类型不对，均在打开中心前由 `request::check` 统一报 `usage`（`message` 点出键名与要求的类型）。新增或删改任何接口前先过 `AGENTS.md` 的三问；命令行和内核的固定边界记在 `../../core/kernel-line.md`。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对下表的请求 `op` 与 `aigit.*` 配置键和代码一致。
 
 ## 各页
 
@@ -31,7 +31,7 @@
 | `publish` | 记下改动的新版本、基线、标题、标签、工作目录 `dir` 与 `head`；支持 `expect.latest` | 命令行（`publish`/`sync`/`land`；`aigit-agent` 等经命令行） |
 | `close` | 关闭改动并在 `queue.lock` 内取消它排着的 `land` 条目；支持 `expect.queued: false` | 命令行（`close`/`abandon`/自动收尾与消失目录清理） |
 | `enqueue` | 排入条目：落一版（`change`+`version`，可带 `files`）、撤回一次落地（`revert`）、或退回到某个提交（`to`+必填 `expect.main`） | `aigit-agent`、`aigit-web`、命令行（`land`/`revert`） |
-| `cancel` | 取消尚未结束的条目（按 `entry`，支持 `expect.version`）；已结束的直接返回现状 | 命令行（`queue cancel`；`aigit-web` 经命令行） |
+| `cancel` | 取消尚未结束的条目（按 `entry`，支持 `expect.version`）；带 `expect.version` 时无论条目是否已结束均先核对，不符报 `changed`，相符或未带时已结束条目直接返回现状 | 命令行（`queue cancel`；`aigit-web` 经命令行） |
 | `verdict` | 写下或撤掉（`decision: null`）一个检查程序对某个提交的结论（`pass`/`fail`/`pending`）；回答 `used` 并看一遍队列 | 命令行（`queue run`/`queue retry`）、外部检查程序 |
 | `advance` | 把队列外用 git 做的提交并进主干（主干只往前加），支持 `expect.main` | 命令行（`mirror::intake`） |
 | `connect` | 记一个 `dir_connected` 事件（`dir`、可选 `dir_id` 与 `branch`），落盘后回答事件序号 `seq`；不存别的状态，重复发重复记 | 命令行（`aigit connect`） |

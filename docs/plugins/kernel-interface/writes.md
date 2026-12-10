@@ -1,6 +1,6 @@
 # 写请求与 `expect`
 
-全部 7 个写请求（`publish`、`close`、`enqueue`、`cancel`、`verdict`、`advance`、`connect`）。每种写按内容幂等，不再认 `request_id`；顶层必填 `"protocol": 2` 和 `"op"`，不认识的参数、类型不对或旧参数（含写请求传 `on_disk`）一律报 `usage`。条件写统一经 `expect` 对象。
+全部 7 个写请求（`publish`、`close`、`enqueue`、`cancel`、`verdict`、`advance`、`connect`）。每种写按内容幂等，不再认 `request_id`；顶层必填 `"protocol": 2` 和 `"op"`，不认识的顶层或嵌套参数（含写请求传 `on_disk` 及不认识的 `expect`/`publish.dir`/`who` 键）、类型不对或旧参数一律在打开中心前由 `request::check` 报 `usage`。条件写统一经 `expect` 对象。
 
 ## `publish`
 
@@ -56,9 +56,9 @@
 | 参数 | 类型 | 必填 | 默认值 | 含义 |
 |---|---|---|---|---|
 | `entry` | i64 | 是 | 无 | 队列条目号 |
-| `expect` | object | 否 | 无 | 仅认 `version`（string \| null）：排着的 `land` 条目当前版本须等于它（`revert`/`rollback` 视作 `null`） |
+| `expect` | object | 否 | 无 | 仅认 `version`（string \| null）：该条目当前版本须等于它（`revert`/`rollback` 视作 `null`）；无论条目是否已结束均先核对，不符报 `changed` |
 
-对已结束条目（含 `landed`、`rejected`、`noop`、`canceled`），内核直接返回该条目现状（`ok: true`，不报 `cannot_cancel`；`cannot_cancel` 只由命令行 `aigit queue cancel` 包装）。注：当前代码对已结束条目先直接返回，不校 `expect.version`。
+无论条目是否已结束（含 `landed`、`rejected`、`noop`、`canceled`），带 `expect.version` 时均先核对，不符报 `changed`（`data.version` 给出当前版本或 `null`）；相符或未带时，对已结束条目幂等返回该条目现状（`ok: true`，不报 `cannot_cancel`；`cannot_cancel` 只由命令行 `aigit queue cancel` 包装）。
 
 回答：单个 20 键条目对象。
 
@@ -122,5 +122,5 @@
 | `close` | `queued` | 仅 `false` | 改动没有排着的 `land` 条目（写 `true` 报 `usage`） |
 | `enqueue`（`to`） | `main` | string（必填） | 与当前主干精确相等（`null` 报 `usage`） |
 | `advance` | `main` | string | 是当前主干或其祖先（`null` 报 `usage`） |
-| `cancel` | `version` | string \| null | 排着的条目当前版本精确相等（`revert`/`rollback` 视作 `null`） |
+| `cancel` | `version` | string \| null | 该条目当前版本精确相等（无论是否已结束均核对；`revert`/`rollback` 视作 `null`） |
 | `enqueue`（`land`/`revert`）、`verdict`、`connect` | 无 | 仅允许省略/`null`/`{}` | 写任何键报 `usage` |

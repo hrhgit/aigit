@@ -15,7 +15,7 @@
 | 错码 | 什么时候报 | `data` |
 |---|---|---|
 | `protocol` | `protocol` 不是 `2`（缺失视作 `1`，过大整数按比中心新拒） | `{"protocol":<请求值>,"oldest":2,"newest":2}` |
-| `usage` | 缺字段、类型不对、写了不认识的参数或 `with`/`expect` 键、参数组合互斥、传了已去掉的旧操作或旧参数、或改动前缀匹配多个改动 | `null`；改动前缀歧义时为 `{"candidates":[<改动号>…]}`（最多 10 个） |
+| `usage` | 缺字段、顶层或嵌套字段类型不对、写了不认识的顶层参数或 `with`/`expect`/`changes.events`/`publish.dir`/`who` 键、参数组合互斥、传了已去掉的旧操作或旧参数、或改动前缀匹配多个改动 | `null`；改动前缀歧义时为 `{"candidates":[<改动号>…]}`（最多 10 个） |
 | `changed` | `expect` 条件写与现状不符（含写了不存在的提交） | 与 `expect` 同键给出当前值：`{"latest"}`、`{"queued":true}`、`{"main"}` 或 `{"version"}` |
 | `not_found` | 找不到指定的改动、版本、队列条目、落地或提交 | `null` |
 | `invalid` | 改动号格式不合法（`publish` 要求 8..=64 位小写 hex；前缀须十六进制）、版本提交父提交数不是 1、基线不在主干历史、缺 `Aigit-Change`、`Aigit-Label` 格式错、或提交已属另一改动 | `null`；基线不在主干历史时为 `{"base","main"}` |
@@ -35,7 +35,6 @@
 | `bad_ref` | `refs/aigit/main` 是符号引用或引用名不合法 | `null` |
 | `path` | 改到或冲突涉及非 UTF-8 路径、或树编辑遇到非法路径 | `null` |
 | `nested` | 尝试获取已被 `AIGIT_LOCKS` 中存活祖先进程持有的排他锁 | `{"lock","path","holder_pid"}` |
-| `config` | 严格布尔 git 配置值不合法 | `null` |
 | `git` | 底层 git 库或 git 进程调用失败 | `null` |
 | `db` | SQLite 读写失败或库内记录损坏 | `null` |
 | `io` | 文件系统读写失败 | `null` |
@@ -52,7 +51,7 @@
 | `exists` | 已有中心再跑 `init --main <别的分支>` | `null` |
 | `no_branch` | `init` 时 HEAD 分离未给 `--main`，或指定分支不存在 | `null` |
 | `name` | 仓库已有叫 `aigit/main` 的分支，与主干简写重名 | `null` |
-| `format` | `state.db` 格式号不是 `2`（含格式 1 提示升级；另注：缺 `meta` 表时 `Store::open_with` 当前报 `db`） | `null` |
+| `format` | `state.db` 格式号不是 `2`（含格式 1 提示升级）或缺少 `meta` 表（`Store::open_with` 与 `Store::init` 统一报 `format`；`init` 对无任何表的空库仍放行重建） | `null` |
 | `active_queue` | 格式 1→2 升级时队列仍有未结束条目（过渡） | `{"active_count","entries":[…]}` |
 | `upgrade` | 格式 1→2 升级检查或迁移失败（过渡） | `null` |
 | `reconcile` | 升级核对主干历史与 `landings`/`reverted` 不一致（过渡） | `null` |
