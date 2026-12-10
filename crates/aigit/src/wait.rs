@@ -26,7 +26,7 @@ pub struct EventsAsk {
 pub fn events(center: &Center, ask_for: &EventsAsk) -> Result<Value> {
     let wait = ask_for.wait.unwrap_or(0);
     if wait > 0 {
-        center.git.rest();
+        center.done();
     }
     let until = Instant::now() + Duration::from_secs(wait);
     let mut since = ask_for.since;
@@ -41,6 +41,7 @@ pub fn events(center: &Center, ask_for: &EventsAsk) -> Result<Value> {
             return Ok(r);
         }
         since = r["next"].as_i64().unwrap_or(since).max(since);
+        center.done();
         std::thread::sleep(Duration::from_millis(100));
     }
 }
@@ -63,43 +64,62 @@ pub enum WaitOutcome {
     TimedOut(Value),
 }
 
+fn keep_waiting(found: &Value, opts: WaitOpts) -> bool {
+    let state = found["state"].as_str().unwrap_or("");
+    state == "queued"
+        || (state == "waiting"
+            && (opts.settled || (opts.wait_auto && found["detail"]["auto"] == true)))
+}
+
 /// Single waiting loop for `land`, `revert`, and `queue wait`: fails fast via
 /// `platform::check_not_held` if the caller already holds `runner.lock`, kicks the
-/// runner before entering the loop and every 2 seconds while waiting, and stops
-/// once the entry leaves `queued` (and, when `settled` or `wait_auto`, leaves
-/// the relevant `waiting` state).
+/// runner before entering the loop and every 2 seconds while waiting, reads
+/// `op: "queue"` once initially, and thereafter polls only lightweight
+/// `op: "main"` (`last_event`) — re-reading `op: "queue"` only when `last_event`
+/// advances.
 pub fn entry(center: &Center, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
     platform::check_not_held(&center.lock_path(RUNNER_LOCK))?;
     workdir::kick_runner(center, None);
-    center.git.rest();
+    center.done();
     let until = opts
         .timeout
         .map(|secs| Instant::now() + Duration::from_secs(secs));
     let start = Instant::now();
     let mut kicked = Instant::now();
+
+    let mut seen_event = center.main_info(true)?.last_event;
+    let resp = ask(center, json!({"op": "queue", "entry": id}))?;
+    let mut last_found = cli_entry(&resp["entries"][0]);
+    if !keep_waiting(&last_found, opts) {
+        return Ok(WaitOutcome::Done(last_found));
+    }
+
     loop {
-        let resp = ask(center, json!({"op": "queue", "entry": id}))?;
-        let found = cli_entry(&resp["entries"][0]);
-        let state = found["state"].as_str().unwrap_or("");
-        let keep_waiting = state == "queued"
-            || (state == "waiting"
-                && (opts.settled || (opts.wait_auto && found["detail"]["auto"] == true)));
-        if !keep_waiting {
-            return Ok(WaitOutcome::Done(found));
-        }
         if until.is_some_and(|until| Instant::now() >= until) {
-            return Ok(WaitOutcome::TimedOut(found));
+            return Ok(WaitOutcome::TimedOut(last_found));
         }
         if kicked.elapsed() > Duration::from_secs(2) {
             workdir::kick_runner(center, None);
             kicked = Instant::now();
         }
+        center.done();
         let pause = if start.elapsed() < Duration::from_secs(2) {
             10
         } else {
             100
         };
         std::thread::sleep(Duration::from_millis(pause));
+
+        let cur_event = center.main_info(true)?.last_event;
+        if cur_event == seen_event {
+            continue;
+        }
+        seen_event = cur_event;
+        let resp = ask(center, json!({"op": "queue", "entry": id}))?;
+        last_found = cli_entry(&resp["entries"][0]);
+        if !keep_waiting(&last_found, opts) {
+            return Ok(WaitOutcome::Done(last_found));
+        }
     }
 }
 

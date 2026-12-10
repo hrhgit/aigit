@@ -358,5 +358,8 @@ pub fn build_note(summaries: &[UnitSummary], problems: &[&BlockRecord]) -> Strin
             culprits.push(c);
         }
     }
+    if problems.iter().all(|b| b.state == "flaky") {
+        return notes::format_tests_flaky(&details);
+    }
     notes::format_tests_fail(&details, &culprits)
 }

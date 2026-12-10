@@ -156,7 +156,21 @@ fn queue_run_does_not_restart_itself_at_command_exit() {
     let lab = Lab::new("queue-no-self-kick");
     let repo = lab.repo();
     lab.hook("cat > /dev/null; exit 0");
+    // Connect w2 before queuing w1 so connect's own finish() has nothing to land;
+    // holding w2's lock keeps `needs_spread` true at exit so we verify `queue run`
+    // never self-kicks `queue.log`.
+    let w2 = lab.connect("w2");
     let (w, _, _) = queued(&lab, "w1", 2, "two");
+    let w2_gitdir = std::path::PathBuf::from(
+        lab.git(&w2, &["rev-parse", "--path-format=absolute", "--git-dir"]),
+    );
+    let w2_lock = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(w2_gitdir.join("aigit-work.lock"))
+        .unwrap();
+    w2_lock.lock().unwrap();
     let gate = lab.root.join("gate");
     std::fs::create_dir_all(&gate).unwrap();
     let pause = format!("spread={}", gate.display());
@@ -179,10 +193,20 @@ fn queue_run_does_not_restart_itself_at_command_exit() {
         }
         lab.write(&w, "new.txt", "new\n");
         lab.quiet(&w, &["land", "--no-wait"]);
+        let _ = std::fs::remove_file(gate.join("reached"));
         std::fs::write(gate.join("go"), "").unwrap();
+        while !runner.is_finished() {
+            assert!(Instant::now() < until, "runner did not finish");
+            if gate.join("reached").exists() {
+                let _ = std::fs::remove_file(gate.join("reached"));
+                std::fs::write(gate.join("go"), "").unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let result = runner.join().unwrap();
         assert_eq!(result.code, 0, "{} {}", result.out, result.err);
     });
+    drop(w2_lock);
     assert!(
         !lab.data().join("queue.log").exists(),
         "queue run started itself again"

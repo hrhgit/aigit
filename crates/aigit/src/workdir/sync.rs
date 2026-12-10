@@ -2,7 +2,6 @@
 use super::adopt::Adopt;
 use super::done::reached_main;
 use super::report::{ReportMode, report_with};
-use super::snapshot::INDEX;
 use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
 use crate::center::Center;
 use crate::mirror::{Who, align::ensure_intake_synced, branch::branch_ref};
@@ -120,34 +119,17 @@ fn close_change(center: &Center, change: &str, reason: &str) -> Result<Value> {
     )
 }
 
-/// Release `aigit-work.lock`, ask the center to close `change` (ignoring
-/// `not_found`), and re-acquire the lock.
-fn close_with_pause(center: &Center, wd: &mut WorkDir, change: &str, reason: &str) -> Result<()> {
-    wd.pause("cancel")?;
-    if let Err(e) = close_change(center, change, reason)
-        && e.code != "not_found"
-    {
-        wd.clear_pause();
-        return Err(e);
-    }
-    wd.resume(center)
-}
-
 /// `aigit new`: what is done here from now on is another change.
 pub fn new_change(center: &Center, wd: &mut WorkDir, title: Option<&str>) -> Result<Value> {
     let old = wd.state.change.clone();
-    if let Some(change) = &old {
-        close_with_pause(center, wd, change, "replaced")?;
+    if let Some(change) = &old
+        && let Err(e) = close_change(center, change, "replaced")
+        && e.code != "not_found"
+    {
+        return Err(e);
     }
-    if wd.state.change == old {
-        wd.forget();
-        wd.state.last_landed = None;
-    } else if wd.state.change.is_some() {
-        return err(
-            "busy",
-            "等取消确认期间这个目录已经换成了另一个改动，请重新运行 aigit new",
-        );
-    }
+    wd.forget();
+    wd.state.last_landed = None;
     wd.state.next_title = title.map(clean).filter(|t| !t.is_empty());
     wd.save()?;
     Ok(json!({"closed": old, "title": wd.state.next_title}))
@@ -165,25 +147,13 @@ pub fn close(center: &Center, wd: Option<&mut WorkDir>, id: Option<&str>) -> Res
             }
         },
     };
-    let mut wd = wd;
-    if let Some(w) = wd.as_deref_mut() {
-        w.pause("cancel")?;
-    }
-    let closed = close_change(center, &target, "closed");
-    if let Err(e) = closed {
-        if let Some(w) = wd.as_deref_mut() {
-            w.clear_pause();
-        }
-        return Err(e);
-    }
-    let closed = closed?;
+    let closed = close_change(center, &target, "closed")?;
     let resolved_id = closed["id"].as_str().unwrap_or(&target);
-    if let Some(w) = wd {
-        w.resume(center)?;
-        if w.state.change.as_deref() == Some(resolved_id) {
-            w.forget();
-            w.save()?;
-        }
+    if let Some(w) = wd
+        && w.state.change.as_deref() == Some(resolved_id)
+    {
+        w.forget();
+        w.save()?;
     }
     let (machine, merge_rules) = center.center_meta()?;
     Ok(super::view::cli_status(
@@ -214,9 +184,10 @@ fn prepare_abandon(center: &Center, wd: &mut WorkDir) -> Result<AbandonPlan> {
     let main_tree = center.git.tree_of(&main)?;
     let (head, branch) = wd.position()?;
     // Guard ignored files before closing or resetting so a blocked abandon leaves state untouched.
-    let index = wd.gitdir.join(INDEX).to_string_lossy().into_owned();
-    if tree != main_tree && !wd.ignored_in_the_way(&tree, &main_tree, &index)?.is_empty() {
-        wd.apply(&tree, &main_tree)?;
+    if tree != main_tree
+        && let Some(lost) = wd.ignored_in_the_way(&tree, &main_tree)?
+    {
+        return Err(lost.into_error());
     }
     Ok(AbandonPlan {
         main,
@@ -227,24 +198,17 @@ fn prepare_abandon(center: &Center, wd: &mut WorkDir) -> Result<AbandonPlan> {
     })
 }
 
-/// `aigit abandon`: release `aigit-work.lock` and ask the center to close the
-/// change FIRST (including any `pre-land(stage:"cancel")` hook); only once
-/// allowed, re-acquire the lock, re-verify the worktree, save a backup commit,
-/// and reset files, index, and HEAD to main.
+/// `aigit abandon`: verify worktree state, ask the center to close the change
+/// under `aigit-work.lock`, save a backup commit, and reset files, index, and
+/// HEAD to main.
 pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
-    let mut plan = prepare_abandon(center, wd)?;
-    // Close BEFORE touching worktree files, index, or HEAD (`pre-land(stage:"cancel")`).
+    let plan = prepare_abandon(center, wd)?;
     let change = wd.state.change.clone();
-    if let Some(id) = &change {
-        close_with_pause(center, wd, id, "abandoned")?;
-        if wd.state.change != change && wd.state.change.is_some() {
-            return err(
-                "busy",
-                "等取消确认期间这个目录已经换成了另一个改动，请重新运行 aigit abandon",
-            );
-        }
-        // Re-verify worktree state and snapshot after releasing the lock.
-        plan = prepare_abandon(center, wd)?;
+    if let Some(id) = &change
+        && let Err(e) = close_change(center, id, "abandoned")
+        && e.code != "not_found"
+    {
+        return Err(e);
     }
     let note = "aigit: 放弃前的备份\n";
     let backup = center

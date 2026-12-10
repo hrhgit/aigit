@@ -102,7 +102,7 @@ fn reset_and_compatible_rewrites_keep_main_moving_forward() {
 // 且 stderr 提示只说一次（主干继续前进也不重复说）。
 #[test]
 fn conflicting_and_landing_amend_are_reported_once() {
-    // 1. Conflicting `git commit --amend`: recorded as `conflict` + `branch_apart`, notice once.
+    // 1. Conflicting `git commit --amend`: recorded as `conflict` in `branch_note`, notice once.
     let lab_c = Lab::new("m-fwd-conflict");
     let repo_c = lab_c.repo();
     lab_c.set_line(&repo_c, "f.txt", 9, "nine");
@@ -124,7 +124,6 @@ fn conflicting_and_landing_amend_are_reported_once() {
     assert_eq!(lab_c.branch_main(), bad);
     assert_eq!(r1.json["mirror"]["state"], "conflict", "{}", r1.out);
     assert_eq!(strings(&r1.json["mirror"]["paths"]), ["f.txt"]);
-    assert_eq!(lab_c.count("branch_apart", None), 0);
     let r2 = lab_c.run(&repo_c, &["status", "--no-plugins"], &[], None);
     assert!(!r2.err.contains("分支被退回或改写过"), "{}", r2.err);
     // Even after main advances via another landing, the same branch tip does not re-warn.

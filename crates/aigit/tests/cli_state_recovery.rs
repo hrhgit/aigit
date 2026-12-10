@@ -51,6 +51,7 @@ fn deleted_cli_db_redecides_branch_seen_from_ancestry() {
     let r = lab.run(&repo, &["status", "--no-plugins"], &[], None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert!(!r.err.contains("分支被退回或改写过"), "{}", r.err);
+    lab.settle();
     assert_eq!(lab.branch_main(), m1);
     assert_eq!(
         cli_val(&lab, "branch_seen:main").as_deref(),
@@ -224,7 +225,7 @@ fn deleted_cli_db_clears_hook_health_and_redetects_on_next_check() {
     let lab = Lab::new("cli-db-hook-health");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
-    // Hook that replies with an infrastructure failure -> recorded in `hook_health:`.
+    // Hook that replies with an infrastructure failure -> recorded in `hook_health:pre-land`.
     lab.hook(r#"echo '{"decision":"deny","infra":true,"reason":"env broken"}'"#);
 
     lab.set_line(&w1, "f.txt", 2, "v1");
@@ -237,7 +238,7 @@ fn deleted_cli_db_clears_hook_health_and_redetects_on_next_check() {
             .is_some_and(|a| a.iter().any(|x| x["alarm"] == "hook_infra")),
         "expected hook_infra alarm before deletion: {st1}"
     );
-    assert!(cli_val(&lab, "hook_health:").is_some());
+    assert!(cli_val(&lab, "hook_health:pre-land").is_some());
 
     // Delete cli/state.db -> treated as healthy (no alarm right now).
     remove_cli_db(&lab);

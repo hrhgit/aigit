@@ -40,7 +40,7 @@ impl QueueAlarm {
             state: v["state"].as_str().unwrap_or("queued").to_string(),
             waited: v["waited"].as_i64().unwrap_or(0),
             ahead: v["ahead"].as_i64().unwrap_or(0),
-            by: text(&v["by"]).filter(|s| !s.is_empty()),
+            by: text(&v["by"]).filter(|s| !s.is_empty() && s != "pre-land"),
             message: text(&v["message"]).filter(|s| !s.is_empty()),
         })
     }

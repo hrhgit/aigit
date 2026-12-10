@@ -17,6 +17,7 @@ mod land;
 mod origin;
 mod paths;
 mod publish;
+mod queue_ops;
 mod report;
 mod runner;
 mod scan;
@@ -34,13 +35,13 @@ pub(crate) use done::after_main_checkout_ff;
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
 pub use publish::publish_only;
+pub use queue_ops::retry_entry;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
-pub use runner::{
-    RUNNER_LOCK, has_queue_work, kick_runner, retry_entry, run_queue, try_runner_lock,
-};
+pub use runner::{RUNNER_LOCK, has_queue_work, kick_runner, run_queue};
 pub use state::State;
 pub use sync::{abandon, close, new_change, sync};
+pub(crate) use view::item_err;
 pub use view::{cli_entry, cli_ls, cli_queue, cli_show};
 pub(crate) use worktree::git_busy;
 
@@ -55,7 +56,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-const LOCK: &str = "aigit-work.lock";
+pub(crate) const LOCK: &str = "aigit-work.lock";
 
 /// Every read-time queue entry state that has not ended.
 pub const IN_LINE: &[&str] = &["queued", "waiting"];
@@ -288,9 +289,9 @@ impl WorkDir {
     }
 
     /// Let other commands use this directory while we wait for something
-    /// slow (waiting on landing or asking `stage: "cancel"`). Writes a PID
-    /// hold under `aigit-hold/` before releasing `aigit-work.lock` so
-    /// `spread`/`align` leave this directory alone until `resume()` or exit.
+    /// slow (waiting on landing). Writes a PID hold under `aigit-hold/` before
+    /// releasing `aigit-work.lock` so `spread`/`align` leave this directory
+    /// alone until `resume()` or exit.
     pub(super) fn pause(&mut self, prefix: &str) -> Result<()> {
         let waiting = hold::acquire_pid_hold(&self.gitdir, prefix)?;
         self.waiting = Some(waiting);

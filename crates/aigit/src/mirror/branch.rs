@@ -3,7 +3,7 @@ use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
 use crate::mainhook::journal::{self, JournalMove};
 use crate::workdir::WorkDir;
-use crate::workdir::apply::{INDEX_LOCK_BACKOFF_MS, IndexReset};
+use crate::workdir::apply::ReadTreeOutcome;
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Result, err};
@@ -40,8 +40,11 @@ pub(crate) enum Checkout<'a> {
         record_dirty_note: bool,
     },
     /// Files were already updated; update index (`read-tree --reset <to_tree>`)
-    /// inside `branch.lock`, guarded by double `<gitdir>/HEAD` check and rollback.
-    IndexOnly(&'a WorkDir),
+    /// and branch ref inside `branch.lock` via `WorkDir::advance_index_and_ref`.
+    IndexOnly {
+        wd: &'a WorkDir,
+        with_test_hooks: bool,
+    },
     /// Record a `Blocked` note inside `branch.lock` only if branch, `branch_seen`,
     /// `refs/aigit/main`, and `<gitdir>/HEAD` are all still at the expected commit.
     RecordBlocked {
@@ -116,7 +119,7 @@ pub(crate) fn advance(center: &Center, req: Advance<'_>) -> Result<AdvanceOutcom
         .as_deref()
         .is_some_and(|m| m == req.to || center.git.is_ancestor(req.to, m).unwrap_or(false));
 
-    if req.from == req.to {
+    if req.from == req.to && !matches!(req.checkout, Some(Checkout::IndexOnly { .. })) {
         return finish_same_commit(center, &req, current, seen.as_deref(), on_main_line);
     }
     if current.as_deref() == Some(req.to) && req.checkout.is_none() {
@@ -151,9 +154,17 @@ pub(crate) fn advance(center: &Center, req: Advance<'_>) -> Result<AdvanceOutcom
             seen.as_deref(),
             on_main_line,
         ),
-        Some(Checkout::IndexOnly(wd)) => {
-            advance_index_only(center, &req, wd, seen.as_deref(), on_main_line)
-        }
+        Some(Checkout::IndexOnly {
+            wd,
+            with_test_hooks,
+        }) => advance_index_only(
+            center,
+            &req,
+            wd,
+            with_test_hooks,
+            seen.as_deref(),
+            on_main_line,
+        ),
         Some(Checkout::RecordBlocked {
             wd,
             why,
@@ -301,6 +312,49 @@ fn check_worktree_ready(
     Ok(None)
 }
 
+fn check_ignored_in_way(
+    center: &Center,
+    req: &Advance<'_>,
+    wd: &WorkDir,
+    from_tree: &str,
+    to_tree: &str,
+) -> Result<Option<AdvanceOutcome>> {
+    let Some(ignored) = wd.ignored_in_the_way(from_tree, to_tree)? else {
+        return Ok(None);
+    };
+    let why = format!(
+        "检出它的目录 {} 里有被 git 忽略的文件挡着新文件：{}。把它们挪走或者删掉后运行 aigit sync",
+        wd.root.display(),
+        ignored.summary()
+    );
+    if req.who == Who::Follow {
+        set_note(
+            center,
+            (req.to, req.from),
+            Note {
+                kind: "blocked",
+                reason: None,
+                paths: &ignored.paths,
+                why: &why,
+                dir: Some(&wd.root),
+                dirty: false,
+                failed: true,
+            },
+        )?;
+    }
+    Ok(Some(AdvanceOutcome::Blocked { why, dirty: false }))
+}
+
+fn rollback_worktree_tree(wd: &WorkDir, to_tree: &str, from_tree: &str) -> Result<Option<String>> {
+    match wd.read_tree_with_retry(&["read-tree", "-m", "-u", to_tree, from_tree], || Ok(false))? {
+        ReadTreeOutcome::Done => Ok(None),
+        ReadTreeOutcome::LockBusy { stderr } | ReadTreeOutcome::Failed { stderr } => {
+            Ok(Some(stderr))
+        }
+        ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
+    }
+}
+
 fn apply_worktree_tree(
     center: &Center,
     req: &Advance<'_>,
@@ -313,84 +367,46 @@ fn apply_worktree_tree(
     if req.who == Who::Follow {
         test_pause("follow_merge");
     }
-    let real_index = wd.gitdir.join("index").to_string_lossy().into_owned();
-    let ignored = wd.ignored_in_the_way(from_tree, to_tree, &real_index)?;
-    if !ignored.is_empty() {
-        let named: Vec<&str> = ignored.iter().take(20).map(String::as_str).collect();
-        let why = format!(
-            "检出它的目录 {} 里有被 git 忽略的文件挡着新文件：{}。把它们挪走或者删掉后运行 aigit sync",
-            wd.root.display(),
-            named.join("、")
-        );
-        if req.who == Who::Follow {
-            set_note(
-                center,
-                (req.to, req.from),
-                Note {
-                    kind: "blocked",
-                    reason: None,
-                    paths: &ignored,
-                    why: &why,
-                    dir: Some(&wd.root),
-                    dirty: false,
-                    failed: true,
-                },
-            )?;
-        }
-        return Ok(Some(AdvanceOutcome::Blocked { why, dirty: false }));
+    if let Some(early) = check_ignored_in_way(center, req, wd, from_tree, to_tree)? {
+        return Ok(Some(early));
     }
-    let lock = wd.gitdir.join("index.lock");
-    let mut lock_tries = 0usize;
-    let mut vanished_retried = false;
-    loop {
-        let out = wd
-            .git
-            .exec(&["read-tree", "-m", "-u", from_tree, to_tree], &[], None)?;
-        if out.code == 0 {
-            break;
+    // Re-check branch & HEAD on any `read-tree` failure so a concurrent
+    // switch/commit/reset is never mistaken for a lock race or local-edit block.
+    let read_res =
+        wd.read_tree_with_retry(&["read-tree", "-m", "-u", from_tree, to_tree], || {
+            Ok(
+                center.git.ref_commit(req.branch)?.as_deref() != Some(req.from)
+                    || !head_matches(wd, req.branch, req.from)?,
+            )
+        })?;
+    match read_res {
+        ReadTreeOutcome::Done => {}
+        ReadTreeOutcome::Aborted => return Ok(Some(moved_now(center, req)?)),
+        ReadTreeOutcome::LockBusy { stderr } => {
+            return Ok(Some(AdvanceOutcome::Busy { detail: stderr }));
         }
-        // Re-check branch & HEAD so a concurrent switch/commit/reset during `read-tree`
-        // is never mistaken for a lock race or local-edit block (no spurious `branch_note`).
-        if center.git.ref_commit(req.branch)?.as_deref() != Some(req.from)
-            || !head_matches(wd, req.branch, req.from)?
-        {
-            return Ok(Some(moved_now(center, req)?));
-        }
-        if lock.exists() {
-            if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
-                lock_tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(ms));
-                continue;
+        ReadTreeOutcome::Failed { stderr } => {
+            let why = format!(
+                "git 没有让检出它的目录 {} 前进（多半是那里有没提交的改动挡着）。在那里运行 aigit sync 可以把主干并进去。git 的原话：{stderr}",
+                wd.root.display()
+            );
+            if req.who == Who::Follow && record_dirty_note {
+                set_note(
+                    center,
+                    (req.to, req.from),
+                    Note {
+                        kind: "blocked",
+                        reason: None,
+                        paths: &[],
+                        why: &why,
+                        dir: Some(&wd.root),
+                        dirty: true,
+                        failed: false,
+                    },
+                )?;
             }
-            return Ok(Some(AdvanceOutcome::Busy {
-                detail: out.stderr.trim().to_string(),
-            }));
+            return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
         }
-        if !vanished_retried {
-            vanished_retried = true;
-            continue;
-        }
-        let detail = out.stderr.trim();
-        let why = format!(
-            "git 没有让检出它的目录 {} 前进（多半是那里有没提交的改动挡着）。在那里运行 aigit sync 可以把主干并进去。git 的原话：{detail}",
-            wd.root.display()
-        );
-        if req.who == Who::Follow && record_dirty_note {
-            set_note(
-                center,
-                (req.to, req.from),
-                Note {
-                    kind: "blocked",
-                    reason: None,
-                    paths: &[],
-                    why: &why,
-                    dir: Some(&wd.root),
-                    dirty: true,
-                    failed: false,
-                },
-            )?;
-        }
-        return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
     }
     if use_journal {
         let entry = JournalMove {
@@ -399,9 +415,7 @@ fn apply_worktree_tree(
             to: req.to.to_string(),
         };
         if let Err(e) = journal::save(center, &entry) {
-            let _ = wd
-                .git
-                .exec(&["read-tree", "-m", "-u", to_tree, from_tree], &[], None);
+            let _ = rollback_worktree_tree(wd, to_tree, from_tree);
             return Err(e);
         }
     }
@@ -442,23 +456,20 @@ fn advance_worktree(
         test_pause("main_hook_move");
         failpoint("main_hook_before_ref");
     }
-    let rollback = || {
-        wd.git
-            .exec(&["read-tree", "-m", "-u", &to_tree, &from_tree], &[], None)
-    };
     // Check 2: verify `<gitdir>/HEAD` still points to `branch` at `from` before moving the ref.
     if !head_matches(wd, req.branch, req.from)? {
         if updated_tree {
             if use_journal {
                 journal::clear(center);
             }
-            let _ = rollback();
+            let _ = rollback_worktree_tree(wd, &to_tree, &from_tree);
         }
         return moved_now(center, req);
     }
     let res = center
         .git
         .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?;
+    wd.clear_position();
     match res {
         RefUpdate::Moved | RefUpdate::AlreadyThere => {
             if use_journal && updated_tree {
@@ -471,9 +482,10 @@ fn advance_worktree(
                 if use_journal {
                     journal::clear(center);
                 }
-                let back = rollback()?;
-                if back.code != 0 && use_journal {
-                    return err("git", format!("撤回工作区更新失败：{}", back.stderr.trim()));
+                if let Some(detail) = rollback_worktree_tree(wd, &to_tree, &from_tree)?
+                    && use_journal
+                {
+                    return err("git", format!("撤回工作区更新失败：{detail}"));
                 }
             }
             Ok(AdvanceOutcome::Moved { now })
@@ -482,7 +494,7 @@ fn advance_worktree(
             // For `post-commit` journal, keep both the updated tree and journal so `recover`
             // finishes the ref move once the transient lock clears.
             if updated_tree && !use_journal {
-                let _ = rollback();
+                let _ = rollback_worktree_tree(wd, &to_tree, &from_tree);
             }
             Ok(AdvanceOutcome::Busy { detail })
         }
@@ -493,50 +505,29 @@ fn advance_index_only(
     center: &Center,
     req: &Advance<'_>,
     wd: &WorkDir,
+    with_test_hooks: bool,
     seen: Option<&str>,
     on_main_line: bool,
 ) -> Result<AdvanceOutcome> {
-    if let Some(busy) = check_live(wd) {
-        return Ok(busy);
+    let outcome = wd.advance_index_and_ref(
+        center,
+        Some(req.branch),
+        req.from,
+        req.to,
+        req.message,
+        with_test_hooks,
+    )?;
+    if matches!(
+        outcome,
+        AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere
+    ) && on_main_line
+        && (req.from != req.to
+            || seen
+                .is_none_or(|s| s == req.to || center.git.is_ancestor(s, req.to).unwrap_or(false)))
+    {
+        finish_seen(center, seen, req.to, req.sync_seen);
     }
-    if !head_matches(wd, req.branch, req.from)? {
-        return moved_now(center, req);
-    }
-    let from_tree = center.git.tree_of(req.from)?;
-    let to_tree = center.git.tree_of(req.to)?;
-    let changed_index = from_tree != to_tree;
-    if changed_index && wd.reset_index(&to_tree)? == IndexReset::LockBusy {
-        return Ok(AdvanceOutcome::Busy {
-            detail: "index.lock 被占用".to_string(),
-        });
-    }
-    failpoint("merge_index");
-    test_pause("finalize_move_head");
-    if !head_matches(wd, req.branch, req.from)? {
-        if changed_index
-            && let Ok((cur_head, _)) = wd.git.head_position(&wd.gitdir)
-            && center.git.tree_of(&cur_head).ok().as_deref() == Some(from_tree.as_str())
-        {
-            let _ = wd.reset_index(&from_tree);
-        }
-        return moved_now(center, req);
-    }
-    let res = center
-        .git
-        .update_ref(req.branch, req.to, Some(req.from), Some(req.message))?;
-    match res {
-        RefUpdate::Moved | RefUpdate::AlreadyThere => {
-            Ok(finish_update(center, req, res, seen, on_main_line))
-        }
-        RefUpdate::Raced { now } => {
-            wd.restore_index_if_at(req.from, &from_tree, changed_index);
-            Ok(AdvanceOutcome::Moved { now })
-        }
-        RefUpdate::LockBusy { detail } => {
-            wd.restore_index_if_at(req.from, &from_tree, changed_index);
-            Ok(AdvanceOutcome::Busy { detail })
-        }
-    }
+    Ok(outcome)
 }
 
 fn record_blocked_locked(

@@ -45,6 +45,7 @@ fn a_change_whose_directory_was_removed_is_ended() {
         &lab.repo(),
         &["worktree", "remove", "--force", w2.to_str().unwrap()],
     );
+    lab.quiet(&lab.repo(), &["ls"]);
     assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
     assert_eq!(lab.count("closed", Some(&c2)), 1);
     assert_eq!(
@@ -67,6 +68,7 @@ fn a_directory_deleted_without_git_is_gone_unless_locked() {
     let c1 = lab.change(&w1);
 
     fs::remove_dir_all(&w1).unwrap();
+    lab.quiet(&lab.repo(), &["ls"]);
     assert_eq!(state(&lab, &c1), ("closed".to_string(), "gone".to_string()));
 
     // Locked worktree (`git worktree lock`) whose directory disappeared: `Unreachable`,
@@ -77,12 +79,14 @@ fn a_directory_deleted_without_git_is_gone_unless_locked() {
     let c2 = lab.change(&w2);
     lab.git(&lab.repo(), &["worktree", "lock", w2.to_str().unwrap()]);
     fs::remove_dir_all(&w2).unwrap();
+    lab.quiet(&lab.repo(), &["ls"]);
     assert_eq!(
         state(&lab, &c2).0,
         "open",
         "locked missing worktree is unreachable"
     );
     lab.git(&lab.repo(), &["worktree", "unlock", w2.to_str().unwrap()]);
+    lab.quiet(&lab.repo(), &["ls"]);
     assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
 }
 
@@ -148,6 +152,7 @@ fn a_new_directory_under_the_old_name_does_not_keep_the_change() {
     // The new directory already keeps a record of its own, with no change in it.
     let gitdir = lab.git(&w2, &["rev-parse", "--absolute-git-dir"]);
     fs::write(std::path::Path::new(&gitdir).join("aigit-work.json"), "{}").unwrap();
+    lab.quiet(&repo, &["ls"]);
     assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
 }
 
@@ -183,6 +188,7 @@ fn a_new_directory_under_the_old_name_with_an_id_of_its_own_does_not_keep_the_ch
         "another\n",
     )
     .unwrap();
+    lab.quiet(&repo, &["ls"]);
     assert_eq!(state(&lab, &c2), ("closed".to_string(), "gone".to_string()));
 }
 
@@ -215,6 +221,7 @@ fn a_change_from_another_machine_is_not_ended_here() {
         &lab.repo(),
         &["worktree", "remove", "--force", w1.to_str().unwrap()],
     );
+    lab.quiet(&lab.repo(), &["ls"]);
     assert_eq!(state(&lab, &c1).1, "gone");
     assert_eq!(state(&lab, other).0, "open");
 }

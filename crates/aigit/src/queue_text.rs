@@ -142,8 +142,8 @@ fn queue_alarm_line(a: &Value) -> String {
             // What a plugin said is passed on under its name already.
             let why = s(&a["message"]).lines().next().unwrap_or("");
             match (s(&a["by"]), why) {
-                ("", "") => "在等 hook".to_string(),
-                ("", why) => format!("在等 hook：{why}"),
+                ("" | "pre-land", "") => "在等 hook".to_string(),
+                ("" | "pre-land", why) => format!("在等 hook：{why}"),
                 (by, "") => format!("在等 aigit-{by}"),
                 (_, why) => format!("在等 {why}"),
             }

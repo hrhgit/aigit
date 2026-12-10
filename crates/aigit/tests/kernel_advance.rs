@@ -231,6 +231,9 @@ fn main_request_exposes_mirror_and_landing_outside_reason() {
     lab.git(&repo, &["commit", "-q", "-m", msg]);
     let tip = lab.git(&repo, &["rev-parse", "HEAD"]);
 
+    // Run a normal command first so `mirror::align` inspects the forged commit
+    // and records `landing_outside`; raw `aigit request` does not align `main`.
+    lab.quiet(&repo, &["ls"]);
     let info1 = lab.request(json!({"op": "main"}));
     assert_eq!(info1.code, 0, "{}", info1.out);
     assert_eq!(info1.json["main"], m0.as_str(), "{}", info1.out);

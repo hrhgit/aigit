@@ -170,22 +170,14 @@ impl CliDb {
         self.write(|db| set_in(db, key, value))
     }
 
-    /// Write several keys atomically in one transaction.
-    pub fn set_many(&self, pairs: &[(&str, &str)]) -> Result<()> {
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        self.write(|db| {
-            for (k, v) in pairs {
-                set_in(db, k, v)?;
-            }
-            Ok(())
-        })
+    /// Delete one key atomically (no-op if the database does not exist yet).
+    pub fn delete(&self, key: &str) -> Result<()> {
+        self.delete_many(&[key])
     }
 
-    /// Delete keys atomically in one transaction.
+    /// Delete keys atomically in one transaction (no-op if the database does not exist yet).
     pub fn delete_many(&self, keys: &[&str]) -> Result<()> {
-        if keys.is_empty() {
+        if keys.is_empty() || (self.conn.borrow().is_none() && !self.path.is_file()) {
             return Ok(());
         }
         self.write(|db| {
@@ -196,6 +188,30 @@ impl CliDb {
                 stmt.execute([key]).map_err(db_err)?;
             }
             Ok(())
+        })
+    }
+
+    /// Compare-and-swap one key and delete another key atomically in one
+    /// transaction (`del_key` is always deleted even if `key` moved ahead).
+    pub fn cas_and_delete(
+        &self,
+        key: &str,
+        expected: Option<&str>,
+        value: &str,
+        del_key: &str,
+    ) -> Result<bool> {
+        self.write(|db| {
+            let updated = if get_in(db, key)?.as_deref() == expected {
+                set_in(db, key, value)?;
+                true
+            } else {
+                false
+            };
+            db.prepare_cached("DELETE FROM state WHERE key=?1")
+                .map_err(db_err)?
+                .execute([del_key])
+                .map_err(db_err)?;
+            Ok(updated)
         })
     }
 
@@ -292,14 +308,14 @@ mod tests {
         assert!(db.get_many(&["a", "b"]).unwrap().is_empty());
         assert!(!path.exists());
 
-        // Write creates DB and supports CAS, set_many, delete_many, set_new_many.
+        // Write creates DB and supports CAS, cas_and_delete, delete/delete_many, set_new_many.
         assert!(!db.cas("k", Some("wrong"), "v1").unwrap());
         assert!(db.cas("k", None, "v1").unwrap());
         assert!(db.cas("k", Some("v1"), "v2").unwrap());
         assert_eq!(db.get("k").unwrap().as_deref(), Some("v2"));
 
-        db.set_many(&[("hook_health:a", "1"), ("hook_health:b", "2")])
-            .unwrap();
+        db.set("hook_health:a", "1").unwrap();
+        db.set("hook_health:b", "2").unwrap();
         let got = db.get_many(&["hook_health:a", "hook_health:b"]).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got["hook_health:a"], "1");
@@ -307,13 +323,20 @@ mod tests {
         db.set_new_many(&[("once", "second")]).unwrap();
         assert_eq!(db.get("once").unwrap().as_deref(), Some("first"));
 
-        db.delete_many(&["k", "hook_health:a"]).unwrap();
+        assert!(
+            db.cas_and_delete("once", Some("first"), "third", "hook_health:b")
+                .unwrap()
+        );
+        assert_eq!(db.get("once").unwrap().as_deref(), Some("third"));
+        assert_eq!(db.get("hook_health:b").unwrap(), None);
+
+        db.delete("k").unwrap();
+        db.delete_many(&["hook_health:a"]).unwrap();
         assert_eq!(db.get("k").unwrap(), None);
-        assert_eq!(
+        assert!(
             db.get_many(&["hook_health:a", "hook_health:b"])
                 .unwrap()
-                .len(),
-            1
+                .is_empty()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

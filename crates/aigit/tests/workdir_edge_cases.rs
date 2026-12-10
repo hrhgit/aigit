@@ -199,11 +199,11 @@ fn base_clearing_merging_also_clears_resolved_unresolved_list() {
 }
 
 // #19-1: 发布不再写 meta["dir:*"]。落地关闭后再 revert 重开的改动不属于哪个目录
-// （`origins.attached` 在关闭时清掉，revert 不置回，wdfixk M1/M2），删掉原来的目录
+// （`changes.attached` 在关闭时清掉，revert 不置回，wdfixk M1/M2），删掉原来的目录
 // 也不会把它当“目录没了”关掉；哪个目录再发它一版才又归那个目录。
 #[test]
-fn origins_only_no_dir_meta_and_reopened_change_stays_open_when_gone() {
-    let lab = Lab::new("origins-only");
+fn no_dir_meta_and_reopened_change_stays_open_when_gone() {
+    let lab = Lab::new("no-dir-meta");
     let repo = lab.repo();
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
@@ -316,7 +316,7 @@ fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
     assert_eq!(pub_r["unresolved"], json!([]), "{pub_r}");
     assert_eq!(pub_r["behind"], false, "{pub_r}");
 
-    // Enqueue and run queue: main checkout catches up cleanly, closes change (#30), no branch_apart.
+    // Enqueue and run queue: main checkout catches up cleanly, closes change (#30), no branch_note.
     let c1 = pub_r["status"]["change"]["id"]
         .as_str()
         .unwrap()

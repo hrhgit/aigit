@@ -241,7 +241,7 @@ fn entry_returns_who_for_revert_and_rollback_without_removed_fields() {
     let id1 = e1["entry"].as_i64().unwrap();
     let q1 = lab.request(json!({"op": "queue", "entry": id1}));
     let q1_entry = &q1.json["entries"][0];
-    for gone in ["live", "withdrawn", "replaced", "queued"] {
+    for gone in ["request_id", "live", "withdrawn", "replaced", "queued"] {
         assert!(
             q1_entry.get(gone).is_none(),
             "unexpected {gone}: {}",

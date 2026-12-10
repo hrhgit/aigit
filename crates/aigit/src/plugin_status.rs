@@ -73,7 +73,7 @@ pub fn collect(center: &Center, cwd: &Path) -> Result<Value> {
     let pid = std::process::id();
     let needs_spawn = programs.iter().any(|p| !has_status_file(&center.dir, p));
     if needs_spawn {
-        center.git.rest();
+        center.done();
         // What an `aigit status` killed while it asked left behind: none runs
         // anywhere near this long.
         exec::sweep(

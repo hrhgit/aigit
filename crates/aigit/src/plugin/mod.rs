@@ -31,7 +31,7 @@ pub const KEY: &str = "aigit.onEvent";
 const SEEN: &str = "event_seen";
 /// The last failure of a program, until it is told again with success.
 const FAILED: &str = "event_failed";
-const LOCK: &str = "event.lock";
+pub const LOCK: &str = "event.lock";
 /// So many events at a time.
 const BATCH: i64 = 1000;
 
@@ -81,13 +81,12 @@ fn retry_at(center: &Center, failed: &Value) -> i64 {
     failed["time"].as_i64().unwrap_or(0).saturating_add(wait)
 }
 
-/// When a command starts (or repository config changes): whoever is named and
-/// has not been seen before is told of what happens from here on, this
-/// command's own events included. Returns the current `on-event` program names.
-pub fn notice(center: &Center) -> Result<Vec<String>> {
-    let names = exec::names(center, POINT, KEY)?;
+/// Ensure every `on-event` program in `names` has an initial `event_seen:<name>`
+/// cursor in `cli/state.db`, pointing at the current durable `last_event` (no
+/// historical replay). Safe under concurrency (`INSERT OR IGNORE`).
+pub fn ensure_noticed(center: &Center, names: &[String]) -> Result<()> {
     if names.is_empty() {
-        return Ok(names);
+        return Ok(());
     }
     let keys: Vec<String> = names.iter().map(|n| format!("{SEEN}:{n}")).collect();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -104,6 +103,20 @@ pub fn notice(center: &Center) -> Result<Vec<String>> {
         let pairs: Vec<(&str, &str)> = missing.into_iter().map(|k| (k, last.as_str())).collect();
         center.cli.set_new_many(&pairs)?;
     }
+    Ok(())
+}
+
+/// Current `on-event` program names (without writing initial cursors).
+pub fn on_event_names(center: &Center) -> Result<Vec<String>> {
+    exec::names(center, POINT, KEY)
+}
+
+/// When a command starts (or `aigit init` finishes): whoever is named and
+/// has not been seen before is told of what happens from here on, this
+/// command's own events included. Returns the current `on-event` program names.
+pub fn notice(center: &Center) -> Result<Vec<String>> {
+    let names = on_event_names(center)?;
+    ensure_noticed(center, &names)?;
     Ok(names)
 }
 
@@ -148,7 +161,24 @@ fn events_due_for(
         return Ok(false);
     }
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let state = center.cli.get_many(&key_refs)?;
+    let mut state = center.cli.get_many(&key_refs)?;
+    let missing: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            !skip.contains(*name)
+                && state
+                    .get(&format!("{SEEN}:{name}"))
+                    .and_then(|t| t.parse::<i64>().ok())
+                    .is_none()
+        })
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        ensure_noticed(center, &missing)?;
+        let added_keys: Vec<String> = missing.iter().map(|n| format!("{SEEN}:{n}")).collect();
+        let added_refs: Vec<&str> = added_keys.iter().map(String::as_str).collect();
+        state.extend(center.cli.get_many(&added_refs)?);
+    }
     let mut unfiltered_min: Option<i64> = None;
     let mut filtered: Vec<(&str, i64, Vec<String>)> = Vec::new();
     let cur_now = now();
@@ -290,8 +320,15 @@ fn next_batch(
 /// after a failure or a crash of ours it is handed the same events again.
 fn tell(center: &Center, program: &exec::Program) -> Result<Told> {
     let name = &program.name;
-    let Some(mut at) = seen(center, name)? else {
-        return Ok(Told::All(0)); // named while this command ran: the next one notices it
+    let mut at = match seen(center, name)? {
+        Some(at) => at,
+        None => {
+            ensure_noticed(center, std::slice::from_ref(name))?;
+            let Some(at) = seen(center, name)? else {
+                return Ok(Told::All(0));
+            };
+            at
+        }
     };
     let mut failed = failure(center, name);
     if failed.as_ref().is_some_and(|f| now() < retry_at(center, f)) {
@@ -316,7 +353,7 @@ fn tell(center: &Center, program: &exec::Program) -> Result<Told> {
             Err(why) => Some(why.message),
             Ok(mut cmd) => {
                 cmd.current_dir(&center.git.common);
-                center.git.rest(); // it may run for a while
+                center.done(); // it may run for a while
                 exec::run(cmd, &scratch, &input, limit, &|| Ok(false))?.failure(limit, 2000)
             }
         };
@@ -325,9 +362,10 @@ fn tell(center: &Center, program: &exec::Program) -> Result<Told> {
             None => {
                 let seen_key = format!("{SEEN}:{name}");
                 let next_text = next_seen.to_string();
+                let at_text = at.to_string();
                 center
                     .cli
-                    .set_many(&[(&seen_key, &next_text), (&note, "")])?;
+                    .cas_and_delete(&seen_key, Some(&at_text), &next_text, &note)?;
                 at = next_seen;
                 told += events.len();
                 failed = None; // a failure after this one is the first in a row
@@ -352,7 +390,7 @@ fn tell_all(center: &Center, programs: &[exec::Program]) -> Vec<(String, Result<
         return vec![(program.shown(POINT), tell(center, program))];
     }
     let common = &center.git.common;
-    center.git.rest();
+    center.done();
     std::thread::scope(|scope| {
         let running: Vec<_> = programs
             .iter()
@@ -375,13 +413,24 @@ fn tell_all(center: &Center, programs: &[exec::Program]) -> Vec<(String, Result<
 
 /// Hand over what is owed. One at a time: a second one returns at once.
 /// `told`: how many events each program took.
-pub fn run(center: &Center) -> Result<Value> {
+pub fn run(center: &Center, mut initial_lock: Option<LockGuard>) -> Result<Value> {
     let mut told = Map::new();
     let mut skip = BTreeSet::new();
+    let mut first_pass = true;
     loop {
-        let Some(lock) = LockGuard::try_take(&center.lock_path(LOCK))? else {
-            return Ok(json!({"running": true, "told": told}));
+        let lock = match initial_lock.take() {
+            Some(g) => g,
+            None => match LockGuard::try_take(&center.lock_path(LOCK))? {
+                Some(g) => g,
+                None => {
+                    if first_pass {
+                        return Ok(json!({"running": true, "told": told}));
+                    }
+                    return Ok(json!({"running": false, "told": told}));
+                }
+            },
         };
+        first_pass = false;
         // Only the one holding the lock tells: what is in `tmp/` is left
         // by one that was killed.
         exec::sweep(&center.dir, "event-", std::time::Duration::ZERO);
@@ -423,6 +472,7 @@ pub fn run(center: &Center) -> Result<Value> {
         if let Some(e) = first_error {
             return Err(e);
         }
+        center.done();
         // Events may have come while we were letting go, to someone who found the lock taken.
         let names = exec::names(center, POINT, KEY)?;
         if !events_due_for(center, &names, &skip, None, false)? {

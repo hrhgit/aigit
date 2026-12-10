@@ -21,10 +21,13 @@ pub(super) enum FinalizeOutcome {
 }
 
 impl WorkDir {
-    /// Move a non-main branch ref (or detached HEAD) and its real index together,
-    /// checking `<gitdir>/HEAD` before and after `reset_index` and rolling back
-    /// the index if HEAD changed or `update_ref` did not succeed.
-    pub(super) fn advance_other_branch(
+    /// Unified index-and-ref advancement for both `aigit.main` (called inside
+    /// `mirror::branch::advance` under `branch.lock`) and any other branch /
+    /// detached HEAD: verifies worktree liveness, checks `<gitdir>/HEAD` before
+    /// and after `reset_index`, gates test hooks on `with_test_hooks`, checks
+    /// `from == to` in one place, rolls back the index on race/busy, and always
+    /// clears `self`'s position cache.
+    pub(crate) fn advance_index_and_ref(
         &self,
         center: &Center,
         branch: Option<&str>,
@@ -34,12 +37,12 @@ impl WorkDir {
         with_test_hooks: bool,
     ) -> Result<AdvanceOutcome> {
         self.ensure_worktree()?;
-        let from_tree = center.git.tree_of(from)?;
-        let to_tree = center.git.tree_of(to)?;
         let (h1, b1) = self.git.head_position(&self.gitdir)?;
         if h1 != from || b1.as_deref() != branch {
             return Ok(AdvanceOutcome::Moved { now: Some(h1) });
         }
+        let from_tree = center.git.tree_of(from)?;
+        let to_tree = center.git.tree_of(to)?;
         let changed_index = from_tree != to_tree;
         if changed_index && self.reset_index(&to_tree)? == IndexReset::LockBusy {
             return Ok(AdvanceOutcome::Busy {
@@ -59,6 +62,7 @@ impl WorkDir {
             return Ok(AdvanceOutcome::Moved { now: Some(h2) });
         }
         if from == to {
+            self.clear_position();
             return Ok(AdvanceOutcome::AlreadyThere);
         }
         let target = branch.unwrap_or("HEAD");
@@ -91,7 +95,7 @@ impl WorkDir {
     }
 
     /// Move HEAD + index for `abandon`: uses `mirror::advance` for `aigit.main`
-    /// and `advance_other_branch` for any other branch or detached HEAD.
+    /// and `advance_index_and_ref` for any other branch or detached HEAD.
     pub(super) fn reset_head_and_index(
         &self,
         center: &Center,
@@ -107,7 +111,10 @@ impl WorkDir {
                     branch: &main_ref,
                     from,
                     to,
-                    checkout: Some(Checkout::IndexOnly(self)),
+                    checkout: Some(Checkout::IndexOnly {
+                        wd: self,
+                        with_test_hooks: false,
+                    }),
                     who: Who::User,
                     message: "aigit: abandon",
                     sync_seen: true,
@@ -115,7 +122,7 @@ impl WorkDir {
                 },
             )?
         } else {
-            self.advance_other_branch(center, branch, from, to, "aigit: abandon", false)?
+            self.advance_index_and_ref(center, branch, from, to, "aigit: abandon", false)?
         };
         self.clear_position();
         match outcome {
@@ -250,7 +257,10 @@ impl WorkDir {
                     branch: &main_ref,
                     from: &head,
                     to: &new_head,
-                    checkout: Some(Checkout::IndexOnly(self)),
+                    checkout: Some(Checkout::IndexOnly {
+                        wd: self,
+                        with_test_hooks: true,
+                    }),
                     who: effective_who,
                     message: msg,
                     sync_seen: true,
@@ -258,7 +268,7 @@ impl WorkDir {
                 },
             )?
         } else {
-            self.advance_other_branch(center, branch.as_deref(), &head, &new_head, msg, true)?
+            self.advance_index_and_ref(center, branch.as_deref(), &head, &new_head, msg, true)?
         };
         self.clear_position();
         self.finish_finalize(center, &m, branch.as_deref(), on_main, who, outcome)

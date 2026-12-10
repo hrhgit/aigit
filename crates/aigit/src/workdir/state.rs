@@ -1,6 +1,6 @@
 //! What a work directory remembers locally (`aigit-work.json`): strictly facts
 //! the center does not know (plus `change`, a local cache aligned against
-//! center `origins.attached` on `WorkDir::load`).
+//! center `changes.attached` on `WorkDir::load`).
 //!
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
@@ -19,7 +19,7 @@ pub(super) const STATE: &str = "aigit-work.json";
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct State {
-    /// Cache of center `origins.attached`: the change being worked on here.
+    /// Cache of center `changes.attached`: the change being worked on here.
     pub change: Option<String>,
     /// Title requested by `aigit new <title>` before a change exists in center.
     /// Consumed and cleared on the first publish (never cached for active changes).

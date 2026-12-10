@@ -1,4 +1,5 @@
-//! Applying merged trees to worktree files, guarding ignored files, and resetting the git index.
+//! Applying merged trees to worktree files, guarding ignored files, and running
+//! real-worktree `git read-tree` with unified `index.lock` retry.
 use super::WorkDir;
 use super::scan::{files_below, test_edit};
 use super::snapshot::INDEX;
@@ -22,6 +23,65 @@ pub(crate) enum IndexReset {
     LockBusy,
 }
 
+/// Result of one real-worktree `git read-tree` invocation run through
+/// [`WorkDir::read_tree_with_retry`].
+pub(crate) enum ReadTreeOutcome {
+    Done,
+    /// Caller's `abort_if` callback observed that HEAD or the branch moved.
+    Aborted,
+    /// `<gitdir>/index.lock` stayed held past `INDEX_LOCK_BACKOFF_MS`.
+    LockBusy {
+        stderr: String,
+    },
+    /// `git read-tree` failed without `index.lock` contention.
+    Failed {
+        stderr: String,
+    },
+}
+
+/// Ignored and/or non-UTF-8 files lying where an incoming tree adds a file.
+pub(crate) struct IgnoredInWay {
+    /// All blocking paths (ignored paths followed by lossy non-UTF-8 paths).
+    pub paths: Vec<String>,
+    /// Count of non-UTF-8 paths that cannot be queried with `git check-ignore`.
+    pub non_utf8: usize,
+}
+
+impl IgnoredInWay {
+    pub fn named(&self) -> Vec<&str> {
+        self.paths.iter().take(20).map(String::as_str).collect()
+    }
+
+    /// Unified listing shared by `apply`, `abandon`, `followCommand`, and
+    /// `mirror::branch`: at most 20 paths, `，还有 N 个` when truncated, and an
+    /// explicit note when any filename is non-UTF-8.
+    pub fn summary(&self) -> String {
+        let named = self.named();
+        let mut text = named.join("、");
+        if self.paths.len() > named.len() {
+            text.push_str(&format!("，还有 {} 个", self.paths.len() - named.len()));
+        }
+        if self.non_utf8 > 0 {
+            text.push_str(&format!(
+                "（其中 {} 个文件名不是 UTF-8，无法向 git 确认是否被忽略）",
+                self.non_utf8
+            ));
+        }
+        text
+    }
+
+    /// Build the structured `changed` error returned by `apply` / `abandon`.
+    pub fn into_error(self) -> Error {
+        let named = self.named();
+        let text = format!(
+            "没有动文件：这些位置上有被 git 忽略的文件（或者名字不是 UTF-8、没法向 git 问清的文件），而要放进来的内容在同样的位置有文件，git 会不声不响地盖掉它们：{}。把它们挪走或者删掉之后再运行",
+            self.summary()
+        );
+        let data = json!({"ignored": named, "ignored_count": self.paths.len()});
+        Error::new("changed", text).with(data)
+    }
+}
+
 impl WorkDir {
     /// Change the files from tree `from` (what `snapshot` just saw) to tree `to`.
     /// If any file to be changed was touched in between, nothing is changed.
@@ -31,21 +91,10 @@ impl WorkDir {
             return Ok(());
         }
         test_edit(&self.root);
-        let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
-        let lost = self.ignored_in_the_way(from, to, &index)?;
-        if !lost.is_empty() {
-            let named: Vec<&str> = lost.iter().take(20).map(String::as_str).collect();
-            let more = match lost.len() - named.len() {
-                0 => String::new(),
-                more => format!("，还有 {more} 个"),
-            };
-            let text = format!(
-                "没有动文件：这些位置上有被 git 忽略的文件（或者名字不是 UTF-8、没法向 git 问清的文件），而要放进来的内容在同样的位置有文件，git 会不声不响地盖掉它们：{}{more}。把它们挪走或者删掉之后再运行",
-                named.join("、")
-            );
-            let data = json!({"ignored": named, "ignored_count": lost.len()});
-            return Err(Error::new("changed", text).with(data));
+        if let Some(lost) = self.ignored_in_the_way(from, to)? {
+            return Err(lost.into_error());
         }
+        let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
         let read = ["read-tree", "-m", "-u", from, to];
         let out = self.git.exec(&read, &env, None)?;
@@ -58,14 +107,10 @@ impl WorkDir {
         Ok(())
     }
 
-    /// What git ignores here and does not track, lying where `to` puts a file
-    /// that `from` has not.
-    pub(crate) fn ignored_in_the_way(
-        &self,
-        from: &str,
-        to: &str,
-        index: &str,
-    ) -> Result<Vec<String>> {
+    /// What git ignores here and does not track (using the real worktree index
+    /// `<gitdir>/index` uniformly across all callers), lying where `to` puts a
+    /// file that `from` has not.
+    pub(crate) fn ignored_in_the_way(&self, from: &str, to: &str) -> Result<Option<IgnoredInWay>> {
         let mut there = BTreeSet::new();
         let mut odd = vec![];
         for path in self.git.added(from, to)? {
@@ -88,38 +133,49 @@ impl WorkDir {
                 }
             }
         }
-        if there.is_empty() {
-            return Ok(odd);
-        }
-        let asked: String = there.iter().map(|path| format!("{path}\0")).collect();
-        let ask = ["check-ignore", "--stdin", "-z"];
-        let env = [("GIT_INDEX_FILE", index)];
-        let out = self.git.exec(&ask, &env, Some(&asked))?;
-        let named = || out.stdout.split('\0').filter(|path| !path.is_empty());
-        match out.code {
-            0 => Ok(named().map(str::to_string).chain(odd).collect()),
-            1 => Ok(odd),
-            _ => err(
-                "git",
-                format!("git check-ignore 失败：{}", out.stderr.trim()),
-            ),
-        }
+        let non_utf8 = odd.len();
+        let paths: Vec<String> = if there.is_empty() {
+            odd
+        } else {
+            let real_index = self.gitdir.join("index").to_string_lossy().into_owned();
+            let asked: String = there.iter().map(|path| format!("{path}\0")).collect();
+            let ask = ["check-ignore", "--stdin", "-z"];
+            let env = [("GIT_INDEX_FILE", real_index.as_str())];
+            let out = self.git.exec(&ask, &env, Some(&asked))?;
+            let named = || out.stdout.split('\0').filter(|path| !path.is_empty());
+            match out.code {
+                0 => named().map(str::to_string).chain(odd).collect(),
+                1 => odd,
+                _ => {
+                    return err(
+                        "git",
+                        format!("git check-ignore 失败：{}", out.stderr.trim()),
+                    );
+                }
+            }
+        };
+        Ok((!paths.is_empty()).then_some(IgnoredInWay { paths, non_utf8 }))
     }
 
-    /// Reset the real worktree index to `tree`. Retries briefly on transient
-    /// `index.lock` contention (e.g. concurrent `git status` refreshing the
-    /// stat cache), detecting contention by checking `index.lock` on disk
-    /// (plus immediate retry when a transient lock vanished right before the
-    /// check) rather than parsing localized stderr text.
-    pub(crate) fn reset_index(&self, tree: &str) -> Result<IndexReset> {
-        self.ensure_worktree()?;
+    /// Single helper for every real-worktree `git read-tree` call (forward,
+    /// reset, and rollback): retries transiently on `<gitdir>/index.lock` using
+    /// `INDEX_LOCK_BACKOFF_MS` plus at most one immediate retry when a transient
+    /// lock vanished right before the on-disk check.
+    pub(crate) fn read_tree_with_retry(
+        &self,
+        args: &[&str],
+        mut abort_if: impl FnMut() -> Result<bool>,
+    ) -> Result<ReadTreeOutcome> {
         let lock = self.gitdir.join("index.lock");
         let mut lock_tries = 0usize;
-        let mut vanished_tries = 0usize;
+        let mut vanished_retried = false;
         loop {
-            let out = self.git.exec(&["read-tree", "--reset", tree], &[], None)?;
+            let out = self.git.exec(args, &[], None)?;
             if out.code == 0 {
-                return Ok(IndexReset::Done);
+                return Ok(ReadTreeOutcome::Done);
+            }
+            if abort_if()? {
+                return Ok(ReadTreeOutcome::Aborted);
             }
             if lock.exists() {
                 if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
@@ -127,13 +183,31 @@ impl WorkDir {
                     std::thread::sleep(Duration::from_millis(ms));
                     continue;
                 }
-                return Ok(IndexReset::LockBusy);
+                return Ok(ReadTreeOutcome::LockBusy {
+                    stderr: out.stderr.trim().to_string(),
+                });
             }
-            if vanished_tries < 2 {
-                vanished_tries += 1;
+            if !vanished_retried {
+                vanished_retried = true;
                 continue;
             }
-            return err("git", format!("git read-tree 失败：{}", out.stderr.trim()));
+            return Ok(ReadTreeOutcome::Failed {
+                stderr: out.stderr.trim().to_string(),
+            });
+        }
+    }
+
+    /// Reset the real worktree index to `tree`, retrying transiently on
+    /// `index.lock` via [`Self::read_tree_with_retry`].
+    pub(crate) fn reset_index(&self, tree: &str) -> Result<IndexReset> {
+        self.ensure_worktree()?;
+        match self.read_tree_with_retry(&["read-tree", "--reset", tree], || Ok(false))? {
+            ReadTreeOutcome::Done => Ok(IndexReset::Done),
+            ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
+            ReadTreeOutcome::Failed { stderr } => {
+                err("git", format!("git read-tree 失败：{stderr}"))
+            }
+            ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
         }
     }
 }

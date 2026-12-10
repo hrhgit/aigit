@@ -123,8 +123,8 @@ pub(crate) fn set_note(center: &Center, (main, branch): (&str, &str), n: Note<'_
 }
 
 pub(crate) fn forget_note(center: &Center) -> Result<()> {
-    if center.cli.get(NOTE)?.is_some_and(|n| !n.is_empty()) {
-        center.cli.set(NOTE, "")?;
+    if center.cli.get(NOTE)?.is_some() {
+        center.cli.delete(NOTE)?;
     }
     Ok(())
 }
@@ -158,13 +158,8 @@ pub(crate) fn finish_seen(center: &Center, seen: Option<&str>, to: &str, sync_se
 /// `alarm`: `true` only when genuinely stuck (conflict/unrelated/bad_ref/apart, a failed
 /// sync or catch-up, or blocked for at least 24 hours). Normal uncommitted edits in the
 /// main checkout have `state: "blocked"`, `dirty: true`, `alarm: false`.
-#[allow(dead_code)]
-pub fn state(center: &Center) -> Result<Value> {
-    state_at(center, None)
-}
-
-/// Same as `state`, reusing an already-known `refs/aigit/main` commit when
-/// provided so `status`/`sync`/`publish` stay on a single main snapshot.
+/// Reuses an already-known `refs/aigit/main` commit when provided so
+/// `status`/`sync`/`publish` stay on a single main snapshot.
 pub fn state_at(center: &Center, known_main: Option<&str>) -> Result<Value> {
     let mut said = json!({
         "branch": center.main_branch,

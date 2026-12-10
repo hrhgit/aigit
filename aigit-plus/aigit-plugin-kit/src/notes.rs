@@ -18,6 +18,7 @@ pub struct Paragraph<'a> {
 pub enum TestsOutcome {
     Pass,
     Fail,
+    Flaky,
 }
 
 impl TestsOutcome {
@@ -25,6 +26,7 @@ impl TestsOutcome {
         match self {
             Self::Pass => "pass",
             Self::Fail => "fail",
+            Self::Flaky => "flaky",
         }
     }
 }
@@ -138,6 +140,23 @@ pub fn format_tests_pass(blocks: &[&str]) -> String {
     }
 }
 
+/// 组装时好时坏（不怪任何落地）时的 `tests:` 段落：首行摘要与正文结论一致。
+pub fn format_tests_flaky(details: &[String]) -> String {
+    let mut lines = vec!["tests: flaky（时好时坏，不怪任何落地）".to_string()];
+    for item in details {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("- ") {
+            lines.push(trimmed.to_string());
+        } else {
+            lines.push(format!("- {trimmed}"));
+        }
+    }
+    lines.join("\n")
+}
+
 /// 组装失败时的 `tests:` 段落：先列给人看的明细行，末尾附结构化 `culprit: <完整提交号>`（去重保序）。
 pub fn format_tests_fail(details: &[String], culprits: &[&str]) -> String {
     let mut lines = vec!["tests: fail".to_string()];
@@ -189,6 +208,12 @@ pub fn parse_tests_note(note: &str) -> Option<TestsNote> {
     if rest.starts_with("pass") {
         return Some(TestsNote {
             outcome: TestsOutcome::Pass,
+            culprits: Vec::new(),
+        });
+    }
+    if rest.starts_with("flaky") {
+        return Some(TestsNote {
+            outcome: TestsOutcome::Flaky,
             culprits: Vec::new(),
         });
     }
@@ -346,5 +371,19 @@ mod tests {
         let parsed = parse_tests_note(&note).unwrap();
         assert_eq!(parsed.outcome, TestsOutcome::Fail);
         assert_eq!(parsed.culprits, vec![c1.to_string()]);
+    }
+
+    #[test]
+    fn format_and_parse_flaky_tests_note() {
+        let note = format_tests_flaky(&["all：时好时坏（不怪任何落地）".to_string()]);
+        assert_eq!(
+            note,
+            "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）"
+        );
+        let parsed = parse_tests_note(&note).unwrap();
+        assert_eq!(parsed.outcome, TestsOutcome::Flaky);
+        assert!(parsed.culprits.is_empty());
+        assert!(same_tests_result(Some(&note), &note));
+        assert!(!same_tests_result(Some(&note), "tests: pass"));
     }
 }

@@ -89,7 +89,7 @@ fn version_head_last_landed_and_queue_entry_head() {
 
 #[test]
 fn publish_without_head_yields_null_head() {
-    let lab = Lab::new("no-head-compat");
+    let lab = Lab::new("publish-no-head");
     let repo = lab.repo();
     let main = lab.git(&repo, &["rev-parse", MAIN]);
     let tree = lab.git(&repo, &["rev-parse", &format!("{main}^{{tree}}")]);

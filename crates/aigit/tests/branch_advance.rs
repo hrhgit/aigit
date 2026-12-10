@@ -76,7 +76,6 @@ fn clean_follow_switch_window_rolls_back_and_leaves_topic_untouched() {
     assert_eq!(lab.branch_main(), m0);
     assert_eq!(lab.line(&repo, "f.txt", 2), "2");
     assert_eq!(lab.status(&repo), "");
-    assert_eq!(lab.count("branch_apart", None), 0);
 }
 
 // W01 #2: `publish` finishing a pending `merging` on main checkout switched to

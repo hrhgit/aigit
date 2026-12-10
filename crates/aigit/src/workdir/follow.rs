@@ -3,7 +3,7 @@
 //! remote/container filesystem).
 use super::WorkDir;
 use super::finalize::FinalizeOutcome;
-use super::snapshot::{INDEX, SnapshotScope};
+use super::snapshot::SnapshotScope;
 use super::state::{Following, Merging};
 use crate::center::Center;
 use crate::mirror::Who;
@@ -49,14 +49,11 @@ impl WorkDir {
         run: Following,
     ) -> Result<FollowOutcome> {
         self.ensure_worktree()?;
-        let index = self.gitdir.join(INDEX).to_string_lossy().into_owned();
-        let lost = self.ignored_in_the_way(&run.from, &run.to, &index)?;
         let run_main = run.main.clone();
-        if !lost.is_empty() {
-            let named: Vec<&str> = lost.iter().take(20).map(String::as_str).collect();
+        if let Some(lost) = self.ignored_in_the_way(&run.from, &run.to)? {
             let msg = format!(
                 "没有运行 {KEY}：有被 git 忽略的文件挡着主干的新文件（{}）。把它们挪走或者删掉后再试",
-                named.join("、")
+                lost.summary()
             );
             self.state.catch_up_error.set(msg, run_main);
             self.save()?;

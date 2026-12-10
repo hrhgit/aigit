@@ -98,7 +98,9 @@ fn standalone_advance_and_no_main_branch_trigger_spread() {
     let req = json!({"protocol": 2, "op": "advance", "commit": m1}).to_string();
     let r = lab.run(&repo, &["request"], &[], Some(&req));
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    assert_eq!(lab.branch_main(), m1);
+    lab.wait_until("branch main catches up via background runner", || {
+        lab.branch_main() == m1
+    });
     lab.wait_until("w1 catches up", || head(&lab, &w1) == m1);
     lab.settle();
 

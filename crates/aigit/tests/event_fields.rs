@@ -22,7 +22,7 @@ fn last_event(lab: &Lab, kind: &str) -> Value {
 }
 
 #[test]
-fn waiting_canceled_and_queue_alarm_always_carry_entry_and_kind() {
+fn waiting_canceled_and_queue_alarms_always_carry_entry_and_kind() {
     let lab = quiet_lab("event-fields-kind");
     lab.plugin(
         "waiter",
@@ -39,7 +39,7 @@ fn waiting_canceled_and_queue_alarm_always_carry_entry_and_kind() {
     assert_eq!(w_ev["data"]["kind"], "land", "{w_ev}");
     assert_eq!(w_ev["data"]["auto"], true, "{w_ev}");
 
-    // 2. Overdue `queue_alarm` event and `status.queue_alarms` both carry `kind`.
+    // 2. On-read `status.queue_alarms` carries `kind`, and no `queue_alarm` kernel event is emitted.
     let db = Connection::open(lab.data().join("state.db")).unwrap();
     db.execute(
         "UPDATE queue SET enqueued = enqueued - 2000 WHERE id=?1",

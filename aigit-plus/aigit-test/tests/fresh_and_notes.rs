@@ -99,12 +99,28 @@ fn fresh_reruns_without_the_cache_and_the_note_follows_the_result() {
     assert_eq!(r["passed"], false, "{r}");
     let flaky_note = note(&lab, &flaky_main);
     assert!(
+        flaky_note.starts_with("tests: flaky"),
+        "flaky note first line must match flaky conclusion, not tests: fail: {flaky_note}"
+    );
+    assert!(
         !flaky_note.contains("culprit:"),
         "flaky note must not carry culprit: {flaky_note}"
     );
     let parsed = aigit_plugin_kit::notes::parse_tests_note(&flaky_note).unwrap();
-    assert_eq!(parsed.outcome, aigit_plugin_kit::notes::TestsOutcome::Fail);
+    assert_eq!(parsed.outcome, aigit_plugin_kit::notes::TestsOutcome::Flaky);
     assert!(parsed.culprits.is_empty(), "{parsed:?}");
+
+    // `aigit status` summary line must agree with flaky (never show `tests: fail`).
+    let status_out = std::process::Command::new(common::aigit_bin())
+        .current_dir(lab.repo())
+        .args(["status", "--no-plugins"])
+        .output()
+        .unwrap();
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(
+        status_text.contains("时好时坏") && !status_text.contains("tests: fail"),
+        "aigit status summary should match flaky conclusion:\n{status_text}"
+    );
 }
 
 #[test]

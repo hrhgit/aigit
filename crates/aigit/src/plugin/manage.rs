@@ -108,7 +108,7 @@ impl Points {
 /// Register plugin `name` on the chosen points in local git config
 /// (idempotent), optionally record subscribed `events` under
 /// `aigit.<name>.events` (requires `--on-event`), and write down where its
-/// program is now (`hook::program_key`).
+/// program is now (`exec::program_key`).
 pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Result<Value> {
     exec::check_plain("插件名", name)?;
     let list = points.chosen(false)?;
@@ -162,6 +162,10 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
         "program": found.or(before),
     });
     if points.on_event {
+        if crate::center::is_initialized(common) {
+            let center = Center::open(common)?;
+            super::ensure_noticed(&center, &[name.to_string()])?;
+        }
         out["events"] = json!(git.config_all(&ev_key)?);
     }
     Ok(out)
@@ -206,11 +210,20 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
         }
     }
     let cli_path = common.join("aigit").join("cli").join("state.db");
-    if !git.config_all(KEY)?.iter().any(|v| v == name) && cli_path.is_file() {
-        let cli = CliDb::new(cli_path);
-        let seen_key = format!("{SEEN}:{name}");
-        let failed_key = format!("{FAILED}:{name}");
-        cli.delete_many(&[&seen_key, &failed_key])?;
+    if cli_path.is_file() {
+        let mut drop_keys = Vec::new();
+        if !git.config_all(KEY)?.iter().any(|v| v == name) {
+            drop_keys.push(format!("{SEEN}:{name}"));
+            drop_keys.push(format!("{FAILED}:{name}"));
+        }
+        if !git.config_all(pre_land::KEY)?.iter().any(|v| v == name) {
+            drop_keys.push(pre_land::health_key(name));
+        }
+        if !drop_keys.is_empty() {
+            let cli = CliDb::new(cli_path);
+            let refs: Vec<&str> = drop_keys.iter().map(String::as_str).collect();
+            cli.delete_many(&refs)?;
+        }
     }
     let removing_status = list.iter().any(|(p, _)| *p == plugin_status::POINT);
     if removing_status
@@ -278,7 +291,7 @@ pub fn remove_text(r: &Value) -> String {
 
 /// `aigit <name> …` for a name we do not know runs the plugin of that name:
 /// the program `aigit-<name>`, found the way the plugins named for a point
-/// are (`hook::locate`), so that one plugin is the same program wherever it
+/// are (`locate::locate`), so that one plugin is the same program wherever it
 /// is called from. Returns the plugin's exit code.
 pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result<i32> {
     let name = args

@@ -477,7 +477,7 @@ pub(crate) fn land_text(v: &Value) -> String {
 }
 
 fn waiting_who(by: &str) -> String {
-    if by.is_empty() {
+    if by.is_empty() || by == crate::plugin::pre_land::POINT {
         "hook".to_string()
     } else {
         format!("aigit-{by}")

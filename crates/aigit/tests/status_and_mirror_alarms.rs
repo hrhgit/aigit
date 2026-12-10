@@ -1,6 +1,6 @@
 //! Status landing visibility (#34), auto-closing on `catch_up` with one-time
 //! last-landed notice (#30), per-source lookback and older-commit wording for
-//! main notes (#40), and `branch_apart` / status alarms when `main` checkout
+//! main notes (#40), and `branch_note` / status alarms when `main` checkout
 //! is blocked by uncommitted edits (#55).
 mod common;
 

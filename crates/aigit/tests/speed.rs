@@ -47,8 +47,7 @@ fn started(lab: &Lab, dir: &Path, name: &str, args: &[&str]) -> Vec<String> {
 }
 
 // 改了一个文件之后的 publish 直接沿路径编辑上一版的树，不拷不写私有索引，
-// 有库模式下不起任何 git 进程（新版本的引用也在进程里建，安装主检出钩子时记在 git 配置里的
-// `aigit.mainHookChained=none` 说明了 reference-transaction 钩子只看分支，不用为它交给 git）。
+// 有库模式下不起任何 git 进程（新版本的引用也在进程里直接建）。
 #[test]
 fn publishing_one_file_starts_only_the_gits_that_read_it() {
     if std::env::var_os("AIGIT_NO_LIB").is_some() {

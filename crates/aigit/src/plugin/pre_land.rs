@@ -17,6 +17,12 @@ pub const POINT: &str = "pre-land";
 pub const KEY: &str = "aigit.preLand";
 const HEALTH_PREFIX: &str = "hook_health:";
 
+/// Key in `cli/state.db` storing the latest infrastructure failure for a
+/// `pre-land` check (`"pre-land"` for `hooks/pre-land`, or the plugin name).
+pub(crate) fn health_key(check_by: &str) -> String {
+    format!("{HEALTH_PREFIX}{check_by}")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum TargetAbout {
     Candidate,
@@ -82,7 +88,7 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
         Ok(!is_in_line(state) || !same_cand)
     };
 
-    center.git.rest();
+    center.done();
     let decision = ask_one(center, &program, &input, &scratch, &stop)?;
     let version = entry["version"].as_str().unwrap_or("");
     let is_land = entry["kind"].as_str() == Some("land");
@@ -98,7 +104,7 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
     match decision {
         Decision::Stopped => Ok(false),
         Decision::Allow(about) => {
-            record_health(center, program_name, entry_id, None, "")?;
+            record_health(center, check_by, entry_id, None, "")?;
             let commit = target_commit(about);
             ask(
                 center,
@@ -112,7 +118,7 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
             Ok(true)
         }
         Decision::Pending(said) => {
-            record_health(center, program_name, entry_id, None, "")?;
+            record_health(center, check_by, entry_id, None, "")?;
             let commit = target_commit(said.about);
             ask(
                 center,
@@ -129,7 +135,7 @@ pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> 
             Ok(true)
         }
         Decision::Deny(said) => {
-            record_health(center, program_name, entry_id, said.infra, &said.why)?;
+            record_health(center, check_by, entry_id, said.infra, &said.why)?;
             let commit = target_commit(said.about);
             let infra = said.infra.map(InfraKind::as_str);
             ask(
@@ -430,15 +436,17 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
     })
 }
 
-/// Record or clear one `pre-land` program's latest infrastructure failure in `cli/state.db`.
+/// Record or clear one `pre-land` check's latest infrastructure failure in
+/// `cli/state.db` (`check_by` is `"pre-land"` for `hooks/pre-land`, or the
+/// plugin name). Clearing deletes the row rather than writing an empty string.
 fn record_health(
     center: &Center,
-    program_name: &str,
+    check_by: &str,
     entry: i64,
     infra: Option<InfraKind>,
     message: &str,
 ) -> Result<()> {
-    let key = format!("{HEALTH_PREFIX}{program_name}");
+    let key = health_key(check_by);
     let prev = center.cli.get(&key)?;
     match infra {
         Some(kind) => {
@@ -458,8 +466,8 @@ fn record_health(
             center.cli.set(&key, &rec.to_string())?;
         }
         None => {
-            if prev.as_deref().is_some_and(|s| !s.is_empty()) {
-                center.cli.set(&key, "")?;
+            if prev.is_some() {
+                center.cli.delete(&key)?;
             }
         }
     }
@@ -467,7 +475,8 @@ fn record_health(
 }
 
 /// Center-level `hook_infra` alarms for currently configured `pre-land` programs
-/// whose latest answer was an infrastructure failure.
+/// whose latest answer was an infrastructure failure. Legacy empty-suffix
+/// `hook_health:` keys from older `cli/state.db` files are ignored as absent.
 pub(crate) fn infra_alarms(center: &Center) -> Result<Vec<Value>> {
     let names = exec::names(center, POINT, KEY)?;
     if names.is_empty() {
@@ -475,7 +484,7 @@ pub(crate) fn infra_alarms(center: &Center) -> Result<Vec<Value>> {
     }
     let keys: Vec<String> = names
         .iter()
-        .map(|n| format!("{HEALTH_PREFIX}{n}"))
+        .map(|n| health_key(if n.is_empty() { POINT } else { n.as_str() }))
         .collect();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let records = center.cli.get_many(&key_refs)?;
@@ -493,10 +502,15 @@ pub(crate) fn infra_alarms(center: &Center) -> Result<Vec<Value>> {
         if !v.is_object() {
             continue;
         }
+        let by = if name.is_empty() {
+            POINT
+        } else {
+            name.as_str()
+        };
         alarms.push(json!({
             "alarm": "hook_infra",
             "program": exec::shown_name(&name, POINT),
-            "by": name,
+            "by": by,
             "infra": true,
             "kind": v["kind"],
             "entry": v["entry"],

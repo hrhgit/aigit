@@ -253,7 +253,6 @@ fn what_cannot_be_joined_is_settled_on_the_branch() {
     assert_eq!(strings(&m["paths"]), ["f.txt"]);
     assert_eq!(lab.main(), landing, "nothing was moved");
     assert_eq!(lab.branch_main(), own);
-    assert_eq!(lab.count("branch_apart", None), 0);
     let cli_db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
     let note: Value = serde_json::from_str(
         &cli_db
@@ -277,7 +276,6 @@ fn what_cannot_be_joined_is_settled_on_the_branch() {
     assert!(landed(&lab.ok(&w2, &["land"])));
     lab.settle();
     assert_eq!(mirror(&lab, &w1)["state"], "conflict");
-    assert_eq!(lab.count("branch_apart", None), 0);
     assert_eq!(lab.branch_main(), own);
     let before = lab.main();
 

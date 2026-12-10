@@ -363,8 +363,9 @@ fn held_reports_no_agent_tell_failed_dir_gone_and_by_within_excludes_signature()
     let st_fail = lab.status();
     assert_eq!(st_fail["held"][0]["reason"], "tell_failed", "{st_fail}");
 
-    // 删掉未排队的工作目录 b：改动立即以 gone 关闭，held 不再列它。
+    // 删掉未排队的工作目录 b：先跑一条普通命令关掉已消失目录的改动，held 不再列它。
     fs::remove_dir_all(&b).unwrap();
+    lab.aigit(&lab.repo(), &["ls"]);
     lab.check();
     let st_gone = lab.status();
     assert_eq!(

@@ -102,7 +102,7 @@ fn a_landing_names_what_it_changes_on_main() {
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
 }
 
-// 合并查询后 queue/list、changes、show、latest、status 在含冲突、撤回、回退与大写前缀时字段一致。
+// 合并查询后 queue、changes 以及 CLI ls/show/status 在含冲突、撤回、回退与大写前缀时字段一致。
 #[test]
 fn joined_queries_preserve_fields_across_conflicts_reverts_and_rollbacks() {
     let lab = Lab::new("joined-queries");

@@ -11,6 +11,8 @@ mod queue_text;
 mod request_cmd;
 mod revert;
 mod text;
+// Transitional format 1 -> 2 upgrade module (removed once `/srv/aigit` is on
+// format 2 + one stable release).
 mod upgrade;
 mod version;
 mod wait;
@@ -153,7 +155,36 @@ fn main() {
 /// left to do when it ends (starting the runner) is still done.
 fn say(text: &str) {
     use std::io::Write;
-    let _ = writeln!(std::io::stdout().lock(), "{text}");
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{text}").and_then(|_| out.flush());
+}
+
+enum BgLock {
+    Taken(aigit_core::platform::LockGuard),
+    Busy,
+    NoCenter,
+}
+
+/// Take a background worker's exclusive lock (`runner.lock` or `event.lock`)
+/// BEFORE `session.prepare()` runs `mirror::align` / `close_gone`, so a second
+/// worker returns immediately without doing prepare work.
+fn try_bg_lock(dir: &std::path::Path, lock_name: &str, unexport: bool) -> Result<BgLock> {
+    let Ok(common) = Center::common_dir(dir) else {
+        return Ok(BgLock::NoCenter);
+    };
+    if !center::is_initialized(&common) {
+        return Ok(BgLock::NoCenter);
+    }
+    let data = common.join("aigit");
+    match aigit_core::platform::LockGuard::try_take(&data.join(lock_name))? {
+        Some(mut lock) => {
+            if unexport {
+                lock.unexport();
+            }
+            Ok(BgLock::Taken(lock))
+        }
+        None => Ok(BgLock::Busy),
+    }
 }
 
 fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
@@ -189,6 +220,8 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             upgrade,
             dry_run,
         } => {
+            // Transitional format 1 -> 2 upgrade entry (removed together with `upgrade.rs`
+            // once `/srv/aigit` is on format 2 + one stable release).
             let (value, text) = if upgrade {
                 upgrade::run(&dir, main.as_deref(), dry_run, session)?
             } else {
@@ -369,22 +402,14 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             told(r, show_text)
         }
         Cmd::Queue { cmd } => {
-            // Take the exclusive runner lock before `session.prepare()` runs `mirror::align`
-            // so callers checking `runner_alive` (and tests waiting for runners to exit)
-            // see this runner for its whole lifetime, and a second runner returns at once.
-            let runner_lock = if matches!(cmd, QueueCmd::Run)
-                && let Ok(found) = Center::common_dir(&dir)
-                && found.join("aigit").join("state.db").is_file()
-            {
-                match workdir::try_runner_lock(&found.join("aigit"))? {
-                    Some(mut lock) => {
-                        lock.unexport();
-                        Some(lock)
-                    }
-                    None => {
+            let runner_lock = if matches!(cmd, QueueCmd::Run) {
+                match try_bg_lock(&dir, workdir::RUNNER_LOCK, true)? {
+                    BgLock::Taken(lock) => Some(lock),
+                    BgLock::Busy => {
                         let r = json!({"running": true, "processed": 0, "brought": []});
                         return out(r, "已经有一个处理程序在跑");
                     }
+                    BgLock::NoCenter => None,
                 }
             } else {
                 None
@@ -447,8 +472,16 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 told(r, plugin::list_text)
             }
             PluginCmd::Run => {
+                let event_lock = match try_bg_lock(&dir, plugin::LOCK, false)? {
+                    BgLock::Taken(lock) => Some(lock),
+                    BgLock::Busy => {
+                        let r = json!({"running": true, "told": {}});
+                        return out(r, "已经有一个程序在送事件");
+                    }
+                    BgLock::NoCenter => None,
+                };
                 let center = session.prepare()?;
-                let r = plugin::run(center)?;
+                let r = plugin::run(center, event_lock)?;
                 let text = if r["running"] == true {
                     "已经有一个程序在送事件".to_string()
                 } else {
@@ -481,7 +514,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
-            let center = session.prepare_for_request(&req)?;
+            let center = session.open_for_request()?;
             out(request_cmd::answer(center, &req)?, "")
         }
         Cmd::MainHook => unreachable!("handled before nested check"),

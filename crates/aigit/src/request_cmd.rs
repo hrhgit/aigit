@@ -20,16 +20,10 @@ pub fn parse(input: &str) -> Result<Value> {
 }
 
 /// The answer to `req`, as `aigit request` gives it.
-/// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch.
+/// Augments only the two work-directory facts unknown to the kernel:
+/// `mirror` on `op: "main"` and `dir.gone` on `op: "changes"`.
 pub fn answer(center: &Center, req: &Value) -> Result<Value> {
     let mut r = center.request(req)?;
-    if req["op"] == "advance"
-        && r["advanced"] == true
-        && let Err(e) = crate::mirror::align(center, crate::mirror::AlignMode::Foreground)
-    {
-        let name = &center.main_branch;
-        eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
-    }
     if req["op"] == "main" {
         let main = r["main"].as_str().map(str::to_string);
         r["mirror"] = crate::mirror::state_at(center, main.as_deref())?;
@@ -56,10 +50,10 @@ pub fn refused(e: &Error) -> Value {
 
 /// `aigit request --stream`. Each line of the input is one request; each
 /// is answered with one line, `ok` true or false, before the next is read.
-/// A line that is not a request is answered with its error, and the stream
-/// goes on. Empty lines are skipped. Each line prepares the center via the
-/// same stamped `CenterSession` and finishes via the same `finish()` path as a
-/// standalone command.
+/// A line that is not a request is answered with its error (without running
+/// `finish()`), and the stream goes on. Empty lines are skipped. Valid lines
+/// match single-shot `aigit request` order: open center, forward request, write
+/// and flush the JSON line, run `finish()`, then clear per-line caches (`done()`).
 pub fn stream(session: &mut CenterSession) -> Result<()> {
     let stdin = std::io::stdin();
     let mut out = std::io::stdout().lock();
@@ -73,13 +67,15 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        let said = parse(&line).and_then(|req| {
-            let center = session.prepare_for_request(&req)?;
-            let r = answer(center, &req);
-            center.done();
-            r
-        });
-        session.finish(FinishOpts::default());
+        let (said, ran_request) = match parse(&line) {
+            Err(e) => (Err(e), false),
+            Ok(req) => {
+                let r = session
+                    .open_for_request()
+                    .and_then(|center| answer(center, &req));
+                (r, true)
+            }
+        };
         let mut value = match said {
             Ok(value) => value,
             Err(e) => refused(&e),
@@ -87,8 +83,15 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
         if let Some(map) = value.as_object_mut() {
             map.entry("ok").or_insert(json!(true));
         }
-        // Nobody reading any more: nothing more to answer.
-        if writeln!(out, "{value}").and_then(|_| out.flush()).is_err() {
+        // Write and flush the answer BEFORE finish() so callers don't wait for
+        // runner/plugin kicks. If nobody is reading any more, still finish what
+        // this request already did, then stop.
+        let broken = writeln!(out, "{value}").and_then(|_| out.flush()).is_err();
+        if ran_request {
+            session.finish(FinishOpts::default());
+            session.done();
+        }
+        if broken {
             return Ok(());
         }
     }

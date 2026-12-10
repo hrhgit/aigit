@@ -157,7 +157,10 @@ pub fn queue_alarm(
 ) -> String {
     let dur = how_long(waited);
     let stuck = match state {
-        "waiting" => match by.map(str::trim).filter(|s| !s.is_empty()) {
+        "waiting" => match by
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "pre-land")
+        {
             Some(name) => format!("正在等 aigit-{name} 放行"),
             None => "正在等合并前检查放行".to_string(),
         },
@@ -306,6 +309,10 @@ mod tests {
         let behind = queue_alarm(8, 3660, "queued", 2, None, None);
         assert!(behind.contains("1 小时 1 分钟"), "{behind}");
         assert!(behind.contains("前面还有 2 项"), "{behind}");
+
+        let hook_wait = queue_alarm(9, 1800, "waiting", 0, Some("pre-land"), Some("等审批"));
+        assert!(hook_wait.contains("正在等合并前检查放行"), "{hook_wait}");
+        assert!(!hook_wait.contains("aigit-pre-land"), "{hook_wait}");
     }
 
     #[test]

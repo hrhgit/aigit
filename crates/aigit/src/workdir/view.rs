@@ -5,7 +5,7 @@ use aigit_core::error::{Error, Result};
 use serde_json::{Value, json};
 
 /// Convert a failed `changes[*]` item (`ok: false`) back into a kernel `Error`.
-pub(super) fn item_err(item: &Value) -> Error {
+pub(crate) fn item_err(item: &Value) -> Error {
     let code = match item["error"].as_str() {
         Some("not_found") => "not_found",
         Some("invalid") => "invalid",
@@ -94,10 +94,7 @@ pub fn cli_entry(raw: &Value) -> Value {
     {
         out.insert("reason".into(), json!("hook"));
         let mut detail = json!({"message": pending["message"].as_str().unwrap_or("")});
-        if let Some(by) = pending["by"]
-            .as_str()
-            .filter(|b| !b.is_empty() && *b != crate::plugin::pre_land::POINT)
-        {
+        if let Some(by) = pending["by"].as_str().filter(|b| !b.is_empty()) {
             detail["by"] = json!(by);
         }
         if pending["paths"].is_array() {

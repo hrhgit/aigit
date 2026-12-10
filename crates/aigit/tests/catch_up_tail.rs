@@ -1,5 +1,5 @@
-//! Unified catch-up tail (`reached_main`), `queue::IN_LINE` vs `queue::WORKED_ON`,
-//! `follow_by` guards and single-run deduplication, `abandon` cancel-before-reset
+//! Unified catch-up tail (`reached_main`), CLI `IN_LINE` vs active `queued` guard,
+//! `follow_by` guards and single-run deduplication, `abandon` close-before-reset
 //! order, `publish_only` empty-version guard, and reverted-change binding (W05).
 mod common;
 
@@ -12,7 +12,7 @@ fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
 }
 
-// W05 #1: reverted change stays open & attached (`origins.attached == 1` + local
+// W05 #1: reverted change stays open & attached (`changes.attached == 1` + local
 // `aigit-work.json`), `sync`/`status` do NOT enter a forget/worked_here rebind loop,
 // `status` prompts to continue editing or `aigit abandon`, and `abandon` closes cleanly.
 #[test]
@@ -26,7 +26,7 @@ fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     let enq = lab.quiet(&w1, &["land", "--no-wait"]);
     let c1 = enq["entry"]["change"].as_str().unwrap().to_string();
     lab.quiet(&repo, &["queue", "run"]);
-    // `w1` hasn't caught up yet (`origins.attached == 1`, change still open).
+    // `w1` hasn't caught up yet (`changes.attached == 1`, change still open).
     let landing = lab.main();
     let rev = lab.request(json!({"op": "enqueue", "revert": landing}));
     assert_eq!(rev.code, 0, "{}", rev.out);

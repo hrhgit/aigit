@@ -1,4 +1,4 @@
-//! Work-directory binding alignment (`origins.attached`), revert-rebind rules,
+//! Work-directory binding alignment (`changes.attached`), revert-rebind rules,
 //! `close_gone`, orphan ref cleanup, and split origin columns
 //! (W03 #1/#4/#5; migrated from `workdir_attached.rs` and
 //! `workdir_revert_rebind.rs`).
@@ -29,7 +29,7 @@ fn meta(lab: &Lab, key: &str) -> Option<String> {
 }
 
 /// W03 #1: idempotent `op:"publish"` with `dir` on an already-closed change must
-/// return `closed` without resetting `origins.attached = 1`; idempotent
+/// return `closed` without resetting `changes.attached = 1`; idempotent
 /// `op:"close"` (when `UPDATE changes` touches 0 rows) must still detach.
 #[test]
 fn closed_change_idempotent_publish_rejects_and_close_idempotently_detaches() {
@@ -117,11 +117,11 @@ fn closed_publish_leaves_no_orphan_version_ref() {
     );
 }
 
-/// W03 #5: `origins` stores only split columns (`machine`, `path`, `git_dir`, `dir_id`)
-/// without the old `dir` JSON column; `show` and `changes` read from those columns.
+/// W03 #5: `changes` stores split origin columns (`machine`, `path`, `git_dir`, `dir_id`)
+/// with no separate `origins` table or `dir` JSON column; `show` and `changes` read from them.
 #[test]
-fn origins_has_no_dir_column_and_reads_split_columns() {
-    let lab = Lab::new("bind-w03-5-origins-cols");
+fn changes_stores_split_dir_columns_without_origins_table() {
+    let lab = Lab::new("bind-w03-5-split-cols");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "v1");
@@ -362,15 +362,16 @@ fn gone_directory_with_queued_landing_and_stream_once() {
         &repo,
         &["worktree", "remove", "--force", w2.to_str().unwrap()],
     );
-    // W16 stamped stream session detects worktree removal immediately on the next line.
+    // Raw `aigit request --stream` does not close gone worktree changes; it only reports `dir.gone`.
     let after = ask(
         &mut input,
-        json!({"protocol": 2, "op": "changes", "ids": [c2]}),
+        json!({"protocol": 2, "op": "changes", "ids": [c2], "with": ["dir"]}),
     );
-    assert_eq!(after["changes"][0]["state"], "closed", "{after}");
-    assert_eq!(after["changes"][0]["close_reason"], "gone", "{after}");
+    assert_eq!(after["changes"][0]["state"], "open", "{after}");
+    assert_eq!(after["changes"][0]["dir"]["gone"], true, "{after}");
     drop(input);
     assert!(child.wait().unwrap().success());
+    // A normal command (`show`) runs `close_gone` and closes the gone change.
     assert_eq!(
         lab.quiet(&repo, &["show", &c2])["change"]["close_reason"],
         "gone"

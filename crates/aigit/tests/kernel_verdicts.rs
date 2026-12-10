@@ -1,5 +1,5 @@
-//! QueueV3 wanted/candidate/verdict semantics (`docs/plan-queue.md`,
-//! `docs/plan-interface.md`, `formal/AigitFormal/QueueV3/`):
+//! QueueV3 wanted/candidate/verdict semantics (`docs/core/merge.md`,
+//! `docs/plugins/kernel-interface/`, `formal/AigitFormal/QueueV3/`):
 //! version-level verdicts, late/obsolete candidate verdicts, out-of-order
 //! landing, zero-check immediate landing, verdict withdrawal, and the three
 //! `expect` write guards (`enqueue to`, `advance`, `cancel`).

@@ -298,3 +298,142 @@ fn unified_git_busy_markers_block_both_workdir_commands_and_mirror_align() {
         );
     }
 }
+
+// A.1-5: `core.worktree` points the main checkout to a separate directory;
+// `dirs`, `mirror::align`, and `close_gone` / `show.dir.gone` all resolve it.
+#[test]
+fn core_worktree_resolves_across_dirs_align_and_close_gone() {
+    let lab = Lab::new("wl-core-worktree");
+    let wt_dir = lab.root.join("sep-wt");
+    let git_dir = lab.root.join("sep-git");
+    fs::create_dir_all(&wt_dir).unwrap();
+    lab.git(
+        &wt_dir,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            git_dir.to_str().unwrap(),
+        ],
+    );
+    lab.git(&wt_dir, &["config", "user.name", "tester"]);
+    lab.git(&wt_dir, &["config", "user.email", "tester@example.invalid"]);
+    lab.git(
+        &wt_dir,
+        &["config", "core.worktree", wt_dir.to_str().unwrap()],
+    );
+    lab.write(&wt_dir, "f.txt", "one\ntwo\n");
+    lab.git(&wt_dir, &["add", "f.txt"]);
+    lab.git(&wt_dir, &["commit", "-q", "-m", "initial"]);
+
+    let init = lab.run(&wt_dir, &["init"], &[], None);
+    assert_eq!(init.code, 0, "{} {}", init.out, init.err);
+    let conn_main = lab.run(&wt_dir, &["connect", wt_dir.to_str().unwrap()], &[], None);
+    assert_eq!(conn_main.code, 0, "{} {}", conn_main.out, conn_main.err);
+
+    // Enlist a linked worktree and land a change.
+    let w1 = lab.root.join("sep-w1");
+    let conn_w1 = lab.run(&wt_dir, &["connect", w1.to_str().unwrap()], &[], None);
+    assert_eq!(conn_w1.code, 0, "{} {}", conn_w1.out, conn_w1.err);
+
+    lab.write(&wt_dir, "local.txt", "mine\n");
+    let pub_r = lab.run(&wt_dir, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(pub_r.code, 0, "{} {}", pub_r.out, pub_r.err);
+    let c_main = pub_r.json["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // `dirs` and `show.dir.gone` both see the `core.worktree` checkout as live.
+    let dirs = lab.run(&wt_dir, &["dirs"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(dirs.code, 0, "{} {}", dirs.out, dirs.err);
+    assert!(
+        dirs.json["dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["change"] == c_main.as_str()),
+        "dirs should list core.worktree checkout: {}",
+        dirs.out
+    );
+    let shown = lab.run(
+        &wt_dir,
+        &["show", &c_main],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(shown.json["change"]["state"], "open", "{}", shown.out);
+    assert_eq!(shown.json["dir"]["gone"], false, "{}", shown.out);
+
+    // Landing from `w1` advances `main` and updates `core.worktree` via `mirror::align`.
+    lab.write(&w1, "from_w1.txt", "hello\n");
+    let land_r = lab.run(&w1, &["land"], &[], None);
+    assert_eq!(land_r.code, 0, "{} {}", land_r.out, land_r.err);
+    let st = lab.run(&wt_dir, &["status"], &[], None);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    let main_sha = lab.git(&wt_dir, &["rev-parse", "refs/aigit/main"]);
+    assert_eq!(
+        lab.git(&wt_dir, &["rev-parse", "refs/heads/main"]),
+        main_sha
+    );
+    assert_eq!(lab.read(&wt_dir, "from_w1.txt"), "hello\n");
+}
+
+// A.1-5: a linked worktree under `.git/worktrees/` whose directory name is not
+// valid UTF-8 must NOT be silently dropped by `checked_out` / `list`:
+// `mirror::align` must see it as `Unreachable` and refuse to move `refs/heads/main`
+// out from under it.
+#[cfg(unix)]
+#[test]
+fn non_utf8_worktree_name_is_seen_by_checked_out_and_not_moved_under() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let lab = Lab::new("wl-nonutf8-wt");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let start = lab.main();
+
+    // Detach main checkout so `refs/heads/main` is only checked out in the
+    // non-UTF-8 linked worktree.
+    lab.git(&repo, &["checkout", "-q", "--detach", &start]);
+
+    let bad_name = OsString::from_vec(b"wt-\xff-main".to_vec());
+    let bad_wt_root = lab.root.join(&bad_name);
+    let bad_gitdir = repo.join(".git").join("worktrees").join(&bad_name);
+    fs::create_dir_all(&bad_wt_root).unwrap();
+    fs::create_dir_all(&bad_gitdir).unwrap();
+    fs::write(bad_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(bad_gitdir.join("commondir"), "../..\n").unwrap();
+    let mut dotgit_bytes = b"gitdir: ".to_vec();
+    dotgit_bytes.extend_from_slice(std::os::unix::ffi::OsStrExt::as_bytes(
+        bad_gitdir.as_os_str(),
+    ));
+    dotgit_bytes.push(b'\n');
+    fs::write(bad_wt_root.join(".git"), dotgit_bytes).unwrap();
+    let mut gitdir_ptr =
+        std::os::unix::ffi::OsStrExt::as_bytes(bad_wt_root.join(".git").as_os_str()).to_vec();
+    gitdir_ptr.push(b'\n');
+    fs::write(bad_gitdir.join("gitdir"), gitdir_ptr).unwrap();
+
+    // Land a commit from w1 and run status: `mirror::align` must see the
+    // non-UTF-8 worktree as `Unreachable` and leave `refs/heads/main` at `start`.
+    lab.set_line(&w1, "f.txt", 2, "from-w1");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    let st = lab.run(&w1, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+    assert_eq!(
+        lab.branch_main(),
+        start,
+        "mirror::align must NOT move refs/heads/main out from under a non-UTF-8 worktree! stderr={}",
+        st.err
+    );
+    assert!(
+        st.err.contains("无法访问的工作目录") || st.err.contains("UTF-8"),
+        "expected unreachable warning on stderr, got: {}",
+        st.err
+    );
+}

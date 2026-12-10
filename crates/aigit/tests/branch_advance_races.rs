@@ -24,16 +24,6 @@ fn branch_note(lab: &Lab) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-fn branch_apart_count(lab: &Lab) -> i64 {
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.query_row(
-        "SELECT COUNT(*) FROM events WHERE kind='branch_apart'",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap()
-}
-
 // Main checkout `land` / `sync` updates `branch_seen:main` and clears `branch_note`;
 // under forward-only main, a subsequent `git reset --hard` brings the branch back and warns once.
 #[test]
@@ -45,6 +35,7 @@ fn main_checkout_finalize_updates_branch_seen_and_git_reset_brings_branch_back()
     lab.set_line(&repo, "f.txt", 2, "v1");
     let r = lab.ok(&repo, &["land"]);
     assert!(landed(&r), "{r}");
+    lab.settle();
     let m1 = lab.main();
     assert_ne!(m1, m0);
     assert_eq!(lab.branch_main(), m1);
@@ -89,10 +80,10 @@ fn main_checkout_abandon_updates_branch_seen_and_clears_branch_note() {
     assert_eq!(lab.branch_main(), m1);
 }
 
-// Main checkout `land --no-wait` then `queue run` reports `brought`, emits 0 `branch_apart`,
-// updates `branch_seen`, and auto-closes the change with `last_landed`.
+// Main checkout `land --no-wait` then `queue run` reports `brought`,
+// updates `branch_seen`, clears `branch_note`, and auto-closes the change with `last_landed`.
 #[test]
-fn main_checkout_land_no_wait_then_queue_run_emits_no_spurious_branch_apart() {
+fn main_checkout_land_no_wait_then_queue_run_updates_branch_seen_and_closes_change() {
     let lab = Lab::new("bar-co-nowait");
     lab.hook("cat > /dev/null; exit 0");
     let repo = lab.repo();
@@ -119,7 +110,6 @@ fn main_checkout_land_no_wait_then_queue_run_emits_no_spurious_branch_apart() {
     assert_eq!(lab.branch_main(), m1);
     assert_eq!(lab.line(&repo, "f.txt", 2), "v1");
     assert_eq!(lab.status(&repo), "");
-    assert_eq!(lab.count("branch_apart", None), 0);
     assert_eq!(branch_seen(&lab).as_deref(), Some(m1.as_str()));
     assert_eq!(branch_note(&lab), None);
     assert_eq!(
@@ -132,7 +122,7 @@ fn main_checkout_land_no_wait_then_queue_run_emits_no_spurious_branch_apart() {
 }
 
 // Dirty main checkout switching to `topic` during `follow_merge` neither fast-forwards
-// `topic` nor emits spurious `branch_apart`.
+// `topic` nor leaves a stale `branch_note`.
 #[test]
 fn follow_failure_does_not_fast_forward_switched_branch() {
     let lab = Lab::new("bar-switch");
@@ -172,10 +162,10 @@ fn follow_failure_does_not_fast_forward_switched_branch() {
     });
     assert_eq!(lab.git(&repo, &["rev-parse", "refs/heads/topic"]), c1);
     assert_eq!(lab.branch_main(), c1);
-    assert_eq!(branch_apart_count(&lab), 0);
+    assert_eq!(branch_note(&lab), None);
 }
 
-// Concurrent user commit on `main` during `follow_merge` is preserved with 0 `branch_apart`.
+// Concurrent user commit on `main` during `follow_merge` is preserved cleanly.
 #[test]
 fn follow_failure_does_not_create_merge_commit_over_user_commit() {
     let lab = Lab::new("bar-commit");
@@ -221,10 +211,10 @@ fn follow_failure_does_not_create_merge_commit_over_user_commit() {
             .count(),
         2
     );
-    assert_eq!(branch_apart_count(&lab), 0);
+    assert_eq!(branch_note(&lab), None);
 }
 
-// Concurrent mixed `git reset m0` during `follow_merge` is preserved with 0 `branch_apart`.
+// Concurrent mixed `git reset m0` during `follow_merge` is preserved cleanly.
 #[test]
 fn follow_failure_does_not_overwrite_mixed_reset() {
     let lab = Lab::new("bar-reset");
@@ -268,7 +258,7 @@ fn follow_failure_does_not_overwrite_mixed_reset() {
     assert_eq!(lab.line(&repo, "f.txt", 2), "2");
     assert_eq!(lab.line(&repo, "f.txt", 7), "seven-c1");
     assert_eq!(branch_seen(&lab).as_deref(), Some(c1.as_str()));
-    assert_eq!(branch_apart_count(&lab), 0);
+    assert_eq!(branch_note(&lab), None);
 }
 
 // `spread` catch-up on enlisted main checkout respects concurrent `git reset --hard`.
@@ -324,9 +314,9 @@ fn spread_catch_up_respects_concurrent_git_reset_in_main_checkout() {
     assert_eq!(lab.branch_main(), m1, "{}", st.out);
 }
 
-// Releasing `hold` on main checkout catches up cleanly without `branch_apart`.
+// Releasing `hold` on main checkout catches up cleanly without `branch_note`.
 #[test]
-fn main_checkout_catches_up_after_hold_release_without_branch_apart() {
+fn main_checkout_catches_up_after_hold_release() {
     let lab = Lab::new("bar-hold-release");
     let repo = lab.repo();
     lab.set_line(&repo, "f.txt", 2, "mine-hold");
@@ -336,20 +326,20 @@ fn main_checkout_catches_up_after_hold_release_without_branch_apart() {
     lab.quiet(&repo, &["queue", "run"]);
     let m1 = lab.main();
     assert_ne!(lab.branch_main(), m1);
-    assert_eq!(lab.count("branch_apart", None), 0);
+    assert_eq!(branch_note(&lab), None);
 
     lab.quiet(&repo, &["hold", "--release", "h"]);
     lab.quiet(&repo, &["ls"]);
     assert_eq!(lab.branch_main(), m1);
-    assert_eq!(lab.count("branch_apart", None), 0);
+    assert_eq!(branch_note(&lab), None);
     let shown = lab.ok(&repo, &["show", &c1]);
     assert_eq!(shown["change"]["state"], "closed", "{shown}");
     assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
 }
 
-// External advance and runner crash at `after_main` recover with 0 spurious `branch_apart`.
+// External advance and runner crash at `after_main` recover cleanly without `branch_note`.
 #[test]
-fn external_advance_and_after_main_crash_emit_no_spurious_branch_apart() {
+fn external_advance_and_after_main_crash_recover_cleanly() {
     let lab = Lab::new("bar-ext-advance");
     let repo = lab.repo();
     let m0 = lab.main();
@@ -364,7 +354,7 @@ fn external_advance_and_after_main_crash_emit_no_spurious_branch_apart() {
 
     let st = lab.quiet(&repo, &["status", "--no-plugins"]);
     assert_eq!(lab.branch_main(), m1, "{st}");
-    assert_eq!(lab.count("branch_apart", None), 0);
+    assert_eq!(branch_note(&lab), None);
     let shown = lab.ok(&repo, &["show", &c1]);
     assert_eq!(shown["change"]["state"], "closed", "{shown}");
     assert_eq!(shown["change"]["close_reason"], "landed", "{shown}");
@@ -386,12 +376,12 @@ fn external_advance_and_after_main_crash_emit_no_spurious_branch_apart() {
 
     let st2 = lab2.quiet(&repo2, &["status", "--no-plugins"]);
     assert_eq!(lab2.branch_main(), m1_2, "{st2}");
-    assert_eq!(lab2.count("branch_apart", None), 0);
+    assert_eq!(branch_note(&lab2), None);
 }
 
-// Main checkout's own change becoming queued during `follow_merge` defers with 0 `branch_apart`.
+// Main checkout's own change becoming queued during `follow_merge` defers cleanly.
 #[test]
-fn queued_change_in_main_checkout_defers_without_branch_apart() {
+fn queued_change_in_main_checkout_defers_cleanly() {
     let lab = Lab::new("bar-queued-defers");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -437,11 +427,11 @@ fn queued_change_in_main_checkout_defers_without_branch_apart() {
         assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     });
     assert_ne!(lab.branch_main(), lab.main());
-    assert_eq!(branch_apart_count(&lab), 0);
+    assert_eq!(branch_note(&lab), None);
 
     lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(lab.branch_main(), lab.main());
-    assert_eq!(branch_apart_count(&lab), 0);
+    assert_eq!(branch_note(&lab), None);
 }
 
 // `finalize` updates `branch_seen` inside `branch.lock` before `merge_head` failpoint,
@@ -500,5 +490,5 @@ fn merge_head_failpoint_keeps_branch_seen_consistent() {
     assert_eq!(lab2.main(), m1_2, "{}", st.out);
     assert_eq!(lab2.branch_main(), m1_2, "{}", st.out);
     assert_eq!(st.json["mirror"]["state"], "level", "{}", st.out);
-    assert_eq!(lab2.count("branch_apart", None), 0);
+    assert_eq!(branch_note(&lab2), None);
 }

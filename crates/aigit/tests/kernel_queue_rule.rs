@@ -38,8 +38,8 @@ fn in_line(lab: &Lab, change: &str) -> Vec<Value> {
     all.into_iter().filter(|e| e["change"] == change).collect()
 }
 
-// 一个改动最多一条没结束的想落。第 1 版正在被 hook 问时又请求落第 2 版：原位换进同一号，
-// 旧候选作废，正在问第 1 版的 hook 停掉或回答不起作用；再请求第 3 版仍原位换进同一号。
+// 一个改动最多一条没结束的想落。第 1 版的 pre-land hook 还在跑时又请求落第 2 版：原位换进同一号，
+// 旧候选作废，正在跑第 1 版的 hook 停掉或回答不起作用；再请求第 3 版仍原位换进同一号。
 // 之后取消这条想落，什么也不落：旧版本不会冒出来。
 #[test]
 fn a_change_has_one_request_in_line() {

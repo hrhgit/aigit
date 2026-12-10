@@ -3,12 +3,79 @@
 use crate::center::Center;
 use crate::text::{s, short, waiting_text};
 use crate::wait::{self, WaitOpts, WaitOutcome};
-use crate::workdir::{RUNNER_LOCK, ask, cli_entry, not_landed, rejection};
+use crate::workdir::{RUNNER_LOCK, ask, cli_entry, item_err, not_landed, rejection};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::git::MAIN;
+use aigit_core::git::{Git, MAIN};
 use aigit_core::{names, platform, trailers};
 use serde_json::{Value, json};
 use std::path::Path;
+
+/// Resolve a `what` argument (either a landing commit SHA or a change ID/prefix)
+/// to the landing commit SHA to revert.
+fn resolve_revert_landing(center: &Center, git: &Git, what: &str) -> Result<String> {
+    let rev = git.rev(what)?;
+    let landing_change = match rev.as_deref() {
+        Some(sha) => git
+            .commit_info(sha)
+            .ok()
+            .and_then(|info| info.trailers(trailers::CHANGE).pop()),
+        None => None,
+    };
+    let mut ids = vec![what.to_string()];
+    let lc_idx = match landing_change.as_deref() {
+        Some(lc) if lc == what => Some(0),
+        Some(lc) => {
+            ids.push(lc.to_string());
+            Some(1)
+        }
+        None => None,
+    };
+    let resp = ask(
+        center,
+        json!({"op": "changes", "ids": ids, "with": ["landings"], "on_disk": true}),
+    )?;
+    let item_what = &resp["changes"][0];
+    let landing = rev.as_deref().and_then(|sha| {
+        let idx = lc_idx?;
+        let item = &resp["changes"][idx];
+        (item["ok"] == true
+            && item["landings"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|l| l["main_commit"].as_str() == Some(sha)))
+        .then(|| sha.to_string())
+    });
+    let change: Result<(String, Option<String>)> = if item_what["ok"] == true {
+        let cid = item_what["id"].as_str().unwrap_or_default().to_string();
+        let last_commit = item_what["last_landing"]["main_commit"]
+            .as_str()
+            .map(str::to_string);
+        Ok((cid, last_commit))
+    } else {
+        Err(item_err(item_what))
+    };
+    match (landing, change) {
+        (Some(l), Ok((c, _))) => {
+            let short_l: String = l.chars().take(8).collect();
+            let text = format!("{what} 既对应落地提交 {short_l}，又对应改动 {c}，请写完整编号");
+            Err(Error::new("usage", text).with(json!({"landing": l, "change": c})))
+        }
+        (Some(l), Err(e)) if e.code == "usage" => {
+            let short_l: String = l.chars().take(8).collect();
+            let text = format!("{what} 既对应落地提交 {short_l}，又对应多个改动，请写完整编号");
+            Err(Error::new("usage", text)
+                .with(json!({"landing": l, "candidates": e.data["candidates"]})))
+        }
+        (Some(l), Err(_)) => Ok(l),
+        (None, Ok((_, last_commit))) => {
+            last_commit.ok_or_else(|| Error::new("not_found", "主干上没有这次落地"))
+        }
+        (None, Err(e)) if e.code == "usage" => Err(e),
+        (None, Err(_)) if rev.is_some() => err("not_found", "主干上没有这次落地"),
+        (None, Err(e)) => Err(e),
+    }
+}
 
 /// What to ask for: `what` is a landing commit or a change; `to` a commit.
 pub fn run(
@@ -40,83 +107,8 @@ pub fn run(
             said(json!({"op": "enqueue", "to": target, "expect": {"main": cur_main}}))?
         }
         (Some(what), None) => {
-            let rev = git.rev(what)?;
-            let landing_change = match rev.as_deref() {
-                Some(sha) => git
-                    .commit_info(sha)
-                    .ok()
-                    .and_then(|info| info.trailers(trailers::CHANGE).pop()),
-                None => None,
-            };
-            let mut ids = vec![what.to_string()];
-            let lc_idx = match landing_change.as_deref() {
-                Some(lc) if lc == what => Some(0),
-                Some(lc) => {
-                    ids.push(lc.to_string());
-                    Some(1)
-                }
-                None => None,
-            };
-            let resp = ask(
-                center,
-                json!({"op": "changes", "ids": ids, "with": ["landings"], "on_disk": true}),
-            )?;
-            let item_what = &resp["changes"][0];
-            let landing = rev.as_deref().and_then(|sha| {
-                let idx = lc_idx?;
-                let item = &resp["changes"][idx];
-                (item["ok"] == true
-                    && item["landings"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|l| l["main_commit"].as_str() == Some(sha)))
-                .then(|| sha.to_string())
-            });
-            let change: Result<(String, Option<String>)> = if item_what["ok"] == true {
-                let cid = item_what["id"].as_str().unwrap_or_default().to_string();
-                let last_commit = item_what["last_landing"]["main_commit"]
-                    .as_str()
-                    .map(str::to_string);
-                Ok((cid, last_commit))
-            } else {
-                let code = match item_what["error"].as_str() {
-                    Some("not_found") => "not_found",
-                    Some("invalid") => "invalid",
-                    Some("usage") => "usage",
-                    _ => "error",
-                };
-                let msg = item_what["message"].as_str().unwrap_or("没有找到这个改动");
-                let mut e = Error::new(code, msg);
-                if !item_what["data"].is_null() {
-                    e = e.with(item_what["data"].clone());
-                }
-                Err(e)
-            };
-            match (landing, change) {
-                (Some(l), Ok((c, _))) => {
-                    let short_l: String = l.chars().take(8).collect();
-                    let text =
-                        format!("{what} 既对应落地提交 {short_l}，又对应改动 {c}，请写完整编号");
-                    return Err(Error::new("usage", text).with(json!({"landing": l, "change": c})));
-                }
-                (Some(l), Err(e)) if e.code == "usage" => {
-                    let short_l: String = l.chars().take(8).collect();
-                    let text =
-                        format!("{what} 既对应落地提交 {short_l}，又对应多个改动，请写完整编号");
-                    return Err(Error::new("usage", text)
-                        .with(json!({"landing": l, "candidates": e.data["candidates"]})));
-                }
-                (Some(l), Err(_)) => said(json!({"op": "enqueue", "revert": l}))?,
-                (None, Ok((_, last_commit))) => {
-                    let landing =
-                        last_commit.ok_or_else(|| Error::new("not_found", "主干上没有这次落地"))?;
-                    said(json!({"op": "enqueue", "revert": landing}))?
-                }
-                (None, Err(e)) if e.code == "usage" => return Err(e),
-                (None, Err(_)) if rev.is_some() => return err("not_found", "主干上没有这次落地"),
-                (None, Err(e)) => return Err(e),
-            }
+            let landing = resolve_revert_landing(center, &git, what)?;
+            said(json!({"op": "enqueue", "revert": landing}))?
         }
         _ => {
             let text = "要说撤回哪一次落地（提交或改动号），或者用 --to <提交> 说主干退回到哪里";

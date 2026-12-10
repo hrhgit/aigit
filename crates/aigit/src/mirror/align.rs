@@ -9,8 +9,9 @@ use super::intake::take_in;
 use super::state::{Note, branch_at, branch_ref, follows, note_for, set_note};
 use crate::center::Center;
 use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome, change_worked_on};
+use crate::workdir::spread::BusyLock;
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
-use crate::workdir::{TryOpen, WorkDir, after_main_checkout_ff};
+use crate::workdir::{LOCK as WORK_LOCK, TryOpen, WorkDir, after_main_checkout_ff, hold};
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
 use std::path::PathBuf;
@@ -37,6 +38,38 @@ pub enum AlignMode {
 pub struct AlignResult {
     pub caught_up: Option<PathBuf>,
     pub failed: Option<PathBuf>,
+    /// Transient lock that blocked alignment during this pass (for runner recheck).
+    pub(crate) busy: Option<BusyLock>,
+}
+
+/// Whether `aigit.main` is behind `refs/aigit/main` and eligible for automatic
+/// alignment (fast path: returns `false` without SQL or worktree checks when
+/// `branch == main` or `aigit.follow` is off).
+pub fn needs_align(center: &Center, known_main: Option<&str>) -> Result<bool> {
+    if !follows(center) {
+        return Ok(false);
+    }
+    let Some(branch) = branch_at(center)? else {
+        return Ok(false);
+    };
+    let main = match known_main {
+        Some(m) if !m.is_empty() => m.to_string(),
+        _ => match center.git.ref_commit(MAIN)? {
+            Some(m) => m,
+            None => return Ok(false),
+        },
+    };
+    if branch == main {
+        return Ok(false);
+    }
+    if note_for(center, &main, &branch).is_some() || !center.git.is_ancestor(&branch, &main)? {
+        return Ok(false);
+    }
+    match worktree::checked_out(center, &branch_ref(center))? {
+        CheckedOut::Nowhere => Ok(true),
+        CheckedOut::Unreachable { .. } => Ok(false),
+        CheckedOut::Live(wt) => Ok(!hold::held(&wt.gitdir)),
+    }
 }
 
 /// Target `(branch_ref, main_sha, branch_sha)` for one follow attempt.
@@ -86,8 +119,13 @@ fn follow_via_catch_up(
         Ok(CatchUpOutcome::CaughtUp) => Ok(AlignResult {
             caught_up: Some(root),
             failed: None,
+            busy: None,
         }),
-        Ok(CatchUpOutcome::Deferred | CatchUpOutcome::Busy) => Ok(AlignResult::default()),
+        Ok(CatchUpOutcome::Deferred) => Ok(AlignResult::default()),
+        Ok(CatchUpOutcome::Busy) => Ok(AlignResult {
+            busy: Some(BusyLock::detect(center, &wd.gitdir, Some(target.name))),
+            ..AlignResult::default()
+        }),
         Ok(CatchUpOutcome::Blocked { why, dirty, failed }) => {
             let note_why = why.or(fallback_why).unwrap_or_else(|| {
                 format!(
@@ -99,9 +137,13 @@ fn follow_via_catch_up(
             Ok(AlignResult {
                 caught_up: None,
                 failed: failed.then_some(root),
+                busy: None,
             })
         }
-        Err(e) if e.code == "busy" => Ok(AlignResult::default()),
+        Err(e) if e.code == "busy" => Ok(AlignResult {
+            busy: Some(BusyLock::detect(center, &wd.gitdir, Some(target.name))),
+            ..AlignResult::default()
+        }),
         Err(e) => {
             let transient = e.code == "worktree_missing";
             let msg = e.message.clone();
@@ -115,26 +157,40 @@ fn follow_via_catch_up(
             Ok(AlignResult {
                 caught_up: None,
                 failed: Some(root),
+                busy: None,
             })
         }
     }
 }
 
-/// Phase 2: bring a checked-out `aigit.main` work directory forward.
-/// Acquires `aigit-work.lock` FIRST, then enters `branch::advance` (global lock order).
-fn follow_checked_out(center: &Center, wt: Worktree, target: &Target<'_>) -> Result<AlignResult> {
-    let TryOpen::Free(mut wd) = WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)?
-    else {
-        return Ok(AlignResult::default());
+/// Single unified path to bring a checked-out `aigit.main` worktree forward
+/// from `branch` to `main`. Shared by `mirror::align` and `workdir::spread` so
+/// both preserve non-conflicting staged index edits (`read-tree -m -u`) and
+/// record `branch_note` identically when blocked.
+///
+/// Caller MUST already hold `wd`'s `aigit-work.lock` (global lock order:
+/// `aigit-work.lock -> branch.lock -> SQLite write`).
+pub(crate) fn follow_main_checkout(
+    center: &Center,
+    wd: &mut WorkDir,
+    main_ref: &str,
+    main: &str,
+    branch: &str,
+) -> Result<AlignResult> {
+    let target = Target {
+        name: main_ref,
+        main,
+        branch,
     };
+    let root = wd.root.clone();
     let enlisted = wd.is_enlisted();
     let by_program = wd.follow_command()?.is_some();
     let skip_ff =
         enlisted && (by_program || wd.state.following.is_some() || wd.state.merging.is_some());
     if skip_ff {
-        return follow_via_catch_up(center, &mut wd, wt.root, target, None);
+        return follow_via_catch_up(center, wd, root, &target, None);
     }
-    if enlisted && change_worked_on(center, &wd)? {
+    if enlisted && change_worked_on(center, wd)? {
         return Ok(AlignResult::default());
     }
     let outcome = advance(
@@ -144,7 +200,7 @@ fn follow_checked_out(center: &Center, wt: Worktree, target: &Target<'_>) -> Res
             from: target.branch,
             to: target.main,
             checkout: Some(Checkout::Worktree {
-                wd: &wd,
+                wd,
                 journal: false,
                 record_dirty_note: !enlisted,
             }),
@@ -159,28 +215,49 @@ fn follow_checked_out(center: &Center, wt: Worktree, target: &Target<'_>) -> Res
             if !enlisted {
                 return Ok(AlignResult::default());
             }
-            if let Err(e) = after_main_checkout_ff(center, &mut wd, target.branch, target.main) {
+            if let Err(e) = after_main_checkout_ff(center, wd, target.branch, target.main) {
                 wd.state
                     .catch_up_error
                     .set(e.message, target.main.to_string());
                 let _ = wd.save();
             }
             Ok(AlignResult {
-                caught_up: Some(wt.root),
+                caught_up: Some(root),
                 failed: None,
+                busy: None,
             })
         }
         AdvanceOutcome::Blocked { why, dirty: true } if enlisted => {
-            follow_via_catch_up(center, &mut wd, wt.root, target, Some(why))
+            follow_via_catch_up(center, wd, root, &target, Some(why))
         }
         AdvanceOutcome::Blocked { dirty: false, .. } if enlisted => Ok(AlignResult {
             caught_up: None,
-            failed: Some(wt.root),
+            failed: Some(root),
+            busy: None,
         }),
-        AdvanceOutcome::Blocked { .. }
-        | AdvanceOutcome::Moved { .. }
-        | AdvanceOutcome::Busy { .. } => Ok(AlignResult::default()),
+        AdvanceOutcome::Busy { .. } => Ok(AlignResult {
+            busy: Some(BusyLock::detect(center, &wd.gitdir, Some(target.name))),
+            ..AlignResult::default()
+        }),
+        AdvanceOutcome::Blocked { .. } | AdvanceOutcome::Moved { .. } => Ok(AlignResult::default()),
     }
+}
+
+/// Phase 2: bring a checked-out `aigit.main` work directory forward.
+/// Acquires `aigit-work.lock` FIRST, then enters `follow_main_checkout`.
+fn follow_checked_out(center: &Center, wt: Worktree, target: &Target<'_>) -> Result<AlignResult> {
+    let wt_gitdir = wt.gitdir.clone();
+    let mut wd = match WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)? {
+        TryOpen::Free(wd) => wd,
+        TryOpen::CommandBusy => {
+            return Ok(AlignResult {
+                busy: Some(BusyLock::Flock(wt_gitdir.join(WORK_LOCK))),
+                ..AlignResult::default()
+            });
+        }
+        TryOpen::Occupied => return Ok(AlignResult::default()),
+    };
+    follow_main_checkout(center, &mut wd, target.name, target.main, target.branch)
 }
 
 /// One pass of `align`. Returns `(moved_to_main, pass_result)`.
@@ -192,7 +269,13 @@ fn align_pass(
     let defer_rewrite = mode != AlignMode::Foreground;
     let after_batch = mode == AlignMode::AfterBatch;
     let Some(looked) = take_in(center, false, defer_rewrite, fetch_attached)? else {
-        return Ok((None, AlignResult::default()));
+        return Ok((
+            None,
+            AlignResult {
+                busy: Some(BusyLock::Flock(center.lock_path("branch.lock"))),
+                ..AlignResult::default()
+            },
+        ));
     };
     if !follows(center) {
         return Ok((None, AlignResult::default()));
@@ -286,6 +369,9 @@ pub fn align_prepare(
         }
         if pass.failed.is_some() {
             result.failed = pass.failed;
+        }
+        if pass.busy.is_some() {
+            result.busy = pass.busy;
         }
         let Some(main) = moved_main else {
             break;

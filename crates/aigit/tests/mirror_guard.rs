@@ -91,7 +91,6 @@ fn histories_with_nothing_in_common_are_left_apart() {
     assert_eq!(lab.main(), main);
     assert_eq!(lab.branch_main(), alone);
     lab.ok(&w1, &["status"]);
-    assert_eq!(lab.count("branch_apart", None), 0);
     let note = branch_note(&lab);
     assert_eq!(note["name"], "main", "{note}");
     assert_eq!(note["branch"], alone, "{note}");
@@ -261,7 +260,6 @@ fn what_was_told_of_one_branch_is_told_of_another() {
     assert_eq!(mirror(&lab, &w1)["state"], "conflict");
     assert_eq!(branch_note(&lab)["name"], "main");
     assert_eq!(branch_note(&lab)["kind"], "conflict");
-    assert_eq!(lab.count("branch_apart", None), 0);
 
     lab.git(&repo, &["branch", "other", &own]);
     lab.git(&repo, &["config", "aigit.main", "other"]);
@@ -271,7 +269,6 @@ fn what_was_told_of_one_branch_is_told_of_another() {
     assert_eq!(m["alarm"], true, "{m}");
     assert_eq!(branch_note(&lab)["name"], "other");
     assert_eq!(branch_note(&lab)["kind"], "conflict");
-    assert_eq!(lab.count("branch_apart", None), 0);
     lab.settle();
 }
 

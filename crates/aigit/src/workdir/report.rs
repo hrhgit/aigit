@@ -2,7 +2,7 @@
 //!
 //! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
-use super::runner::queue_alarms;
+use super::queue_ops::queue_alarms;
 use super::{Outcome, WorkDir, ask, items, view};
 use crate::center::Center;
 use crate::{mainhook, mirror, notes, plugin_status};
@@ -116,7 +116,7 @@ fn compute_notes(
             },
         };
     }
-    if mode == ReportMode::Publish {
+    let (caught_up_from, caught_up_to) = if mode == ReportMode::Publish {
         if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
             && wd.state.catch_up_error.clear()
         {
@@ -125,10 +125,21 @@ fn compute_notes(
         if has_change && wd.state.last_landed.take().is_some() {
             wd.state_dirty.set(true);
         }
-    }
+        let from = wd.state.caught_up_from.take();
+        let to = wd.state.caught_up_to.take();
+        if from.is_some() || to.is_some() {
+            wd.state_dirty.set(true);
+        }
+        (from, to)
+    } else {
+        (
+            wd.state.caught_up_from.clone(),
+            wd.state.caught_up_to.clone(),
+        )
+    };
     ReportNotes {
-        caught_up_from: wd.state.caught_up_from.clone(),
-        caught_up_to: wd.state.caught_up_to.clone(),
+        caught_up_from,
+        caught_up_to,
         catch_up_error: wd
             .state
             .catch_up_error

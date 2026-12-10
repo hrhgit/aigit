@@ -1,5 +1,7 @@
-//! `aigit request --stream` parity with single commands: stamped center/config/main/worktree
-//! caching and unified per-line finish (`docs/core/commands.md`, W16).
+//! `aigit request` (single and `--stream`) raw passthrough contract:
+//! stamped center/config reopening, no pre-request align/close_gone/notice,
+//! stdout flushed before `finish()`, `done()` after `finish()`, and unified
+//! event cursor registration (`docs/core/commands.md`).
 mod common;
 
 use common::Lab;
@@ -106,12 +108,9 @@ impl StreamProc {
         }
     }
 
-    fn send(&mut self, mut req: Value) -> Value {
-        if let Some(map) = req.as_object_mut() {
-            map.entry("protocol").or_insert_with(|| json!(2));
-        }
+    fn send_raw(&mut self, raw: &str) -> Value {
         let stdin = self.stdin.as_mut().expect("stdin still open");
-        writeln!(stdin, "{req}").unwrap();
+        writeln!(stdin, "{raw}").unwrap();
         stdin.flush().unwrap();
         let mut line = String::new();
         let n = self.stdout.read_line(&mut line).unwrap();
@@ -119,10 +118,22 @@ impl StreamProc {
         serde_json::from_str(&line).unwrap_or_else(|e| panic!("bad json `{line}`: {e}"))
     }
 
-    fn finish(mut self) {
+    fn send(&mut self, mut req: Value) -> Value {
+        if let Some(map) = req.as_object_mut() {
+            map.entry("protocol").or_insert_with(|| json!(2));
+        }
+        self.send_raw(&req.to_string())
+    }
+
+    fn finish(self) {
+        let _ = self.finish_stderr();
+    }
+
+    fn finish_stderr(mut self) -> Vec<String> {
         drop(self.stdin.take());
         let status = self.child.wait().unwrap();
         assert!(status.success(), "stream exited with {status}");
+        self.stderr_rx.iter().collect()
     }
 }
 
@@ -304,53 +315,219 @@ fn stream_flushes_refresh_errors_per_line_before_eof() {
     stream.finish();
 }
 
-#[test]
-fn stream_closes_gone_worktree_change_on_next_line() {
-    let lab = Lab::new("stream-close-gone");
-    let w = lab.connect("w1");
-    lab.set_line(&w, "f.txt", 2, "two");
-    lab.quiet(&w, &["publish"]);
-    let change = lab.change(&w);
-
-    let mut stream = StreamProc::spawn(&lab, &[("AIGIT_NO_RUNNER", "1")]);
-    let s1 = stream.send(json!({"op": "changes", "ids": [&change]}));
-    assert_eq!(s1["changes"][0]["state"], "open", "{s1}");
-
-    // Remove the worktree mid-stream; the next line must detect the worktree change and close it.
-    lab.git(
-        &lab.repo(),
-        &["worktree", "remove", "--force", w.to_str().unwrap()],
-    );
-    let s2 = stream.send(json!({"op": "changes", "ids": [&change]}));
-    assert_eq!(
-        s2["changes"][0]["state"], "closed",
-        "worktree removed mid-stream must close its change on next line: {s2}"
-    );
-    assert_eq!(s2["changes"][0]["close_reason"], "gone", "{s2}");
-    stream.finish();
+fn cli_val(lab: &Lab, key: &str) -> Option<String> {
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).ok()?;
+    db.query_row("SELECT value FROM state WHERE key=?1", [key], |r| r.get(0))
+        .ok()
 }
 
 #[test]
-fn stream_queue_line_does_not_reconcile_and_defers_close_gone_to_changes() {
-    let lab = Lab::new("stream-defer-gone");
-    lab.no_follow();
+fn request_passthrough_does_not_align_main_close_gone_or_notice_hooks() {
+    let lab = Lab::new("req-raw-passthrough");
+    let repo = lab.repo();
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     lab.quiet(&w, &["publish"]);
     let change = lab.change(&w);
+    let m0 = lab.main();
 
+    // Advance refs/aigit/main externally so refs/heads/main is behind.
+    let tree = lab.git(&repo, &["rev-parse", &format!("{m0}^{{tree}}")]);
+    let m1 = lab.git(&repo, &["commit-tree", &tree, "-p", &m0, "-m", "ext"]);
+    lab.git(&repo, &["update-ref", "refs/aigit/main", &m1, &m0]);
+    // Leave a bogus `mainhook.json` that only `align_prepare` recovers.
+    let journal = lab.data().join("mainhook.json");
+    fs::write(
+        &journal,
+        json!({"branch": "refs/heads/main", "from": m0, "to": m1}).to_string(),
+    )
+    .unwrap();
+    // Install `hooks/on-event` without running any normal command.
+    let hook = lab.data().join("hooks").join("on-event");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    common::write_exec(&hook, "#!/bin/sh\ncat > /dev/null\n");
+    // Remove worktree w1.
     lab.git(
-        &lab.repo(),
+        &repo,
         &["worktree", "remove", "--force", w.to_str().unwrap()],
     );
-    let mut stream = StreamProc::spawn(&lab, &[("AIGIT_NO_RUNNER", "1")]);
-    let q = stream.send(json!({"op": "queue"}));
-    assert_eq!(q["ok"], true, "{q}");
 
-    // `op: "queue"` must not have stamped worktrees as checked; the following
-    // `op: "changes"` still detects and closes the gone worktree.
-    let s = stream.send(json!({"op": "changes", "ids": [&change]}));
-    assert_eq!(s["changes"][0]["state"], "closed", "{s}");
-    assert_eq!(s["changes"][0]["close_reason"], "gone", "{s}");
+    // Single-shot `aigit request` (with AIGIT_NO_RUNNER=1) must not align main,
+    // recover mainhook.json, close gone change, or notice hooks/on-event.
+    let ask_one = |req: Value| {
+        let mut req = req;
+        req["protocol"] = json!(2);
+        lab.run(
+            &repo,
+            &["request"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            Some(&req.to_string()),
+        )
+    };
+    let r_main = ask_one(json!({"op": "main"}));
+    assert_eq!(r_main.code, 0, "{}", r_main.out);
+    assert_eq!(r_main.json["main"], m1.as_str(), "{}", r_main.out);
+    assert_eq!(r_main.json["mirror"]["at"], m0.as_str(), "{}", r_main.out);
+    assert_eq!(lab.branch_main(), m0, "request must not align main branch");
+    assert!(journal.exists(), "request must not recover mainhook.json");
+    assert_eq!(
+        cli_val(&lab, "event_seen:"),
+        None,
+        "request must not register hooks/on-event cursor before forwarding"
+    );
+
+    let r_ch = ask_one(json!({"op": "changes", "ids": [&change], "with": ["dir"]}));
+    assert_eq!(r_ch.code, 0, "{}", r_ch.out);
+    assert_eq!(r_ch.json["changes"][0]["state"], "open", "{}", r_ch.out);
+    assert_eq!(r_ch.json["changes"][0]["dir"]["gone"], true, "{}", r_ch.out);
+
+    // Same under `--stream`.
+    let mut stream = StreamProc::spawn(&lab, &[("AIGIT_NO_RUNNER", "1")]);
+    let s_q = stream.send(json!({"op": "queue"}));
+    assert_eq!(s_q["ok"], true, "{s_q}");
+    let s_ch = stream.send(json!({"op": "changes", "ids": [&change], "with": ["dir"]}));
+    assert_eq!(s_ch["changes"][0]["state"], "open", "{s_ch}");
+    assert_eq!(s_ch["changes"][0]["dir"]["gone"], true, "{s_ch}");
+    assert_eq!(lab.branch_main(), m0);
+    assert!(journal.exists());
     stream.finish();
+
+    // A normal command (`aigit ls`) aligns main, recovers journal, notices hook, and closes gone.
+    let _ = fs::remove_file(&journal);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(lab.branch_main(), m1);
+    assert!(cli_val(&lab, "event_seen:").is_some());
+    let after = ask_one(json!({"op": "changes", "ids": [&change]}));
+    assert_eq!(after.json["changes"][0]["state"], "closed", "{}", after.out);
+    assert_eq!(
+        after.json["changes"][0]["close_reason"], "gone",
+        "{}",
+        after.out
+    );
+}
+
+#[test]
+fn stream_bad_line_skips_finish_and_warnings_print_once_per_line() {
+    // 1. Malformed JSON and bad protocol lines must NOT trigger `finish()` (even after center is open).
+    let lab = Lab::new("stream-bad-no-finish");
+    let repo = lab.repo();
+    let w2 = lab.connect("w2");
+    let m0 = lab.main();
+    install_keeper(&lab, "ready");
+
+    let mut stream = StreamProc::spawn(&lab, &[]);
+    // Line 1 opens the center and emits an event; waiting for `ready` to receive it
+    // proves Line 1's `finish()` has completed and `stream` is idle at `read_line()`.
+    let probe_change = "cccccccccccccccccccccccccccccccc";
+    let probe_ver = helper_version(&lab, probe_change, &m0, "probe.txt", "p\n");
+    assert_eq!(
+        stream.send(json!({"op": "publish", "change": probe_change, "commit": probe_ver}))["ok"],
+        true
+    );
+    lab.wait_until("line 1 finish() delivered event", || {
+        kept(&lab, "ready")
+            .iter()
+            .any(|e| e["kind"] == "version" && e["change"] == probe_change)
+    });
+    lab.settle();
+    assert_eq!(lab.git(&w2, &["rev-parse", "HEAD"]), m0);
+
+    // Advance refs/aigit/main externally (no runner kicked) so spread to `w2` is now owed.
+    let _ = fs::remove_file(lab.data().join("queue.log"));
+    let tree = lab.git(&repo, &["rev-parse", &format!("{m0}^{{tree}}")]);
+    let m1 = lab.git(&repo, &["commit-tree", &tree, "-p", &m0, "-m", "ext-m1"]);
+    lab.git(&repo, &["update-ref", "refs/aigit/main", &m1, &m0]);
+
+    // Send malformed JSON and bad-protocol lines; a third bad line synchronizes
+    // the loop so the first two iterations are guaranteed finished.
+    let bad_json = stream.send_raw("{not json");
+    assert_eq!(bad_json["ok"], false, "{bad_json}");
+    let bad_proto = stream.send_raw(r#"{"protocol":999,"op":"main"}"#);
+    assert_eq!(bad_proto["ok"], false, "{bad_proto}");
+    let bad_sync = stream.send_raw("still-not-json");
+    assert_eq!(bad_sync["ok"], false, "{bad_sync}");
+    assert!(
+        !lab.data().join("queue.log").exists(),
+        "malformed/bad-protocol lines must not spawn background queue run"
+    );
+    assert_eq!(
+        lab.git(&w2, &["rev-parse", "HEAD"]),
+        m0,
+        "malformed/bad-protocol lines must not kick runner via finish()"
+    );
+
+    // Next valid line DOES run `finish()`, kicking spread so `w2` catches up.
+    assert_eq!(stream.send(json!({"op": "main"}))["ok"], true);
+    lab.wait_until("valid line kicks spread", || {
+        lab.git(&w2, &["rev-parse", "HEAD"]) == m1
+    });
+    stream.finish();
+    lab.settle();
+
+    // 2. With runner/finish enabled (no AIGIT_NO_RUNNER), a line that triggers a kernel warning
+    //    must print the warning ONCE (not twice), proving `center.done()` runs AFTER `finish()`.
+    let lab2 = Lab::new("stream-warn-once");
+    let main = lab2.main();
+    let c1 = "33333333333333333333333333333333";
+    let v1 = helper_version(&lab2, c1, &main, "a.txt", "a\n");
+    let mut s2 = StreamProc::spawn(&lab2, &[("AIGIT_TEST_ERRORPOINT", "conflict_refresh")]);
+    let ans = s2.send(json!({"op": "publish", "change": c1, "commit": v1}));
+    assert_eq!(ans["ok"], true, "{ans}");
+    let stderr_lines = s2.finish_stderr();
+    lab2.settle();
+    let warn_count = stderr_lines
+        .iter()
+        .filter(|l| l.contains("没能重算冲突"))
+        .count();
+    assert_eq!(
+        warn_count, 1,
+        "each stream line must reconcile/warn once, got {warn_count}: {stderr_lines:?}"
+    );
+}
+
+#[test]
+fn plugin_add_records_cursor_for_immediate_request_and_missing_cursor_recovers() {
+    let lab = Lab::new("req-plugin-cursor");
+    let repo = lab.repo();
+    install_keeper(&lab, "watch");
+    assert!(
+        cli_val(&lab, "event_seen:watch").is_some(),
+        "aigit plugin add --on-event must record initial event_seen immediately"
+    );
+
+    // Immediately send a raw `aigit request` publish without any intermediate normal command.
+    let change = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let main = lab.main();
+    let ver = helper_version(&lab, change, &main, "x.txt", "x\n");
+    let req = json!({"protocol": 2, "op": "publish", "change": change, "commit": ver}).to_string();
+    let r = lab.run(&repo, &["request"], &[], Some(&req));
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    lab.wait_until(
+        "watch receives event published right after plugin add",
+        || {
+            kept(&lab, "watch")
+                .iter()
+                .any(|e| e["kind"] == "version" && e["change"] == change)
+        },
+    );
+    lab.settle();
+
+    // Delete cli/state.db, then run `aigit plugin run` via `tell` without running `prepare`:
+    // missing `event_seen` must be initialized by `ensure_noticed` (not silently skipped).
+    for name in ["state.db", "state.db-wal", "state.db-shm"] {
+        let _ = fs::remove_file(lab.data().join("cli").join(name));
+    }
+    assert_eq!(cli_val(&lab, "event_seen:watch"), None);
+    // A raw `request` (with finish enabled) initializes the missing cursor via `events_due_for`.
+    let r2 = lab.run(
+        &repo,
+        &["request"],
+        &[],
+        Some(&json!({"protocol": 2, "op": "main"}).to_string()),
+    );
+    assert_eq!(r2.code, 0, "{} {}", r2.out, r2.err);
+    assert!(
+        cli_val(&lab, "event_seen:watch").is_some(),
+        "events_due_for must initialize missing cursor instead of skipping"
+    );
 }
