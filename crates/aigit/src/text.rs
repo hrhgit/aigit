@@ -533,8 +533,22 @@ pub(crate) fn show_text(r: &Value) -> String {
     };
     let mut lines = vec![format!("改动 {id}  “{title}”  {who}  {state}")];
     for v in items(&r["all_versions"]) {
-        let landed = items(&r["landed"]).any(|l| l["version"] == v["commit"]);
-        let landed = if landed { "  [已落地]" } else { "" };
+        let mut live = false;
+        let mut reverted = false;
+        for l in items(&r["landed"]).filter(|l| l["version"] == v["commit"]) {
+            if l["reverted"].is_null() {
+                live = true;
+            } else {
+                reverted = true;
+            }
+        }
+        let landed = if live {
+            "  [已落地]"
+        } else if reverted {
+            "  [已撤回]"
+        } else {
+            ""
+        };
         let (commit, base, who) = (
             s(&v["commit"]),
             short(&v["base"]),

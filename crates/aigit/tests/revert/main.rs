@@ -466,3 +466,53 @@ fn a_revert_is_named_after_the_change() {
     let subject = lab.git(&repo, &["log", "-1", "--format=%s", MAIN]);
     assert_eq!(subject, "撤回：explicit change title");
 }
+
+// `aigit show` 文本输出和 `--json` 一致：未落地无标记，已落地标 [已落地]，撤回后标 [已撤回]，
+// 同一版重新落地后再标 [已落地]。
+#[test]
+fn show_text_marks_reverted_landing_and_restores_landed_when_relanded() {
+    let lab = Lab::new("revert-show-text");
+    let repo = lab.repo();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let pub_r = lab.ok(&w, &["publish"]);
+    let change = lab.change(&w);
+    let version = pub_r["published"].as_str().unwrap().to_string();
+
+    let before = lab.text(&repo, &["show", &change]);
+    assert!(
+        !before.contains("[已落地]") && !before.contains("[已撤回]"),
+        "before land: {before}"
+    );
+
+    assert!(common::landed(&lab.ok(&w, &["land"])));
+    lab.settle();
+    let after_land = lab.text(&repo, &["show", &change]);
+    assert!(
+        after_land.contains("[已落地]") && !after_land.contains("[已撤回]"),
+        "after land: {after_land}"
+    );
+
+    revert(&lab, json!({"change": change}));
+    run(&lab);
+    let shown_json = lab.ok(&repo, &["show", &change]);
+    assert!(
+        shown_json["landed"][0]["reverted"].is_string(),
+        "{shown_json}"
+    );
+    let after_revert = lab.text(&repo, &["show", &change]);
+    assert!(
+        after_revert.contains("[已撤回]") && !after_revert.contains("[已落地]"),
+        "after revert: {after_revert}"
+    );
+
+    // Re-landing the same version restores `[已落地]`.
+    let enq = lab.request(json!({"op": "enqueue", "change": change, "version": version}));
+    assert_eq!(enq.code, 0, "{} {}", enq.out, enq.err);
+    run(&lab);
+    let after_reland = lab.text(&repo, &["show", &change]);
+    assert!(
+        after_reland.contains("[已落地]") && !after_reland.contains("[已撤回]"),
+        "after reland: {after_reland}"
+    );
+}
