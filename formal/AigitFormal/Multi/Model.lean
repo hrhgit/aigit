@@ -1,242 +1,24 @@
-import AigitFormal.Multi.Kernel
+import AigitFormal.Multi.SyncTrunk
 
 /-!
-# Multi-machine protocol (`docs/multi/`): sync steps, faults, and transition relation
+# Multi-machine protocol (`docs/multi/`): version sync, closing, re-enqueue, faults, and `step` (Round 2)
 
-Implements each sync micro-step (`syncAsk`, `syncPull`, `syncComputeMerge` with single-step
-`抢输` lost-race revert, `syncPush` with optional lost answer, `syncAdvanceLocal`,
-`syncReceiveVersions`, `syncCloseRemote`, `syncReenqueueReverted`), adversary faults
-(`killSync`, `setOnline`, `resetRemote`, `forcePushRemote`, `remoteDirectCommit`,
-`forgetMachine`, `deliverStaleSheet`), and the top-level `step` / `run` / `syncRound` / `Reach`.
+Completes the protocol transition system on top of `SyncTrunk.lean`:
+* Steps 5a–5c (`doSyncReceiveVersions`, `doSyncCloseRemote`, `doSyncReenqueueReverted`).
+* Adversary faults and identity actions (`killSync`, `setOnline`, `setPreLandBlock`, `resetRemote`,
+  `forcePushRemote`, `remoteDirectCommit`, `forgetMachine`, `reinstallMachine`,
+  `deliverStaleSheet`, `loseSelfSeq`, `dupSitePush`).
+* Top-level `step`, `run`, `syncRound`, `Act.isNormal`, `Act.noForcePush`, and `Reach`.
 -/
 
 namespace Multi
 
-/-! ## Sync program micro-steps -/
+/-! ## Steps 5a–5c: Receive versions, close remote changes, re-enqueue sync-reverted versions -/
 
-/-- Accept a remote status sheet for `other` into `pulledSheets`, honoring `seq` monotonicity
-unless `cfg.ignoreSheetSeq` is enabled. -/
-def acceptRemoteSheet (cfg : Cfg) (pulled : List (MachineId × RemoteSheet))
-    (other : MachineId) (rs : RemoteSheet) : List (MachineId × RemoteSheet) :=
-  match rs with
-  | .forgotten => upsertRemoteSheet pulled other .forgotten
-  | .active sh =>
-    if cfg.ignoreSheetSeq then
-      upsertRemoteSheet pulled other (.active sh)
-    else
-      match findRemoteSheet pulled other with
-      | none => upsertRemoteSheet pulled other (.active sh)
-      | some .forgotten => pulled
-      | some (.active oldSh) =>
-        if oldSh.seq < sh.seq then upsertRemoteSheet pulled other (.active sh)
-        else pulled
-
-/-- Step 1 (Ask): check remote reachability and whether this machine has been forgotten. -/
-def doSyncAsk (s : State) (m : MachineId) : State :=
-  let ms := s.machines m
-  if !ms.online || ms.forgotten then s
-  else if findRemoteSheet s.remote.sheets m == some .forgotten then
-    { s with machines := updMachine s.machines m { ms with forgotten := true } }
-  else s
-
-/-- Step 2 (Pull): pull `remote.shared` into `sync.lastShared` and pull others' status sheets
-into `sync.pulledSheets` (respecting `seq` monotonicity). -/
-def doSyncPull (cfg : Cfg) (s : State) (m : MachineId) : State :=
-  let ms := s.machines m
-  if !ms.online || ms.forgotten then s
-  else if findRemoteSheet s.remote.sheets m == some .forgotten then
-    { s with machines := updMachine s.machines m { ms with forgotten := true } }
-  else
-    let pulled' := s.remote.sheets.foldl (fun acc (other, rs) =>
-      if other == m then acc else acceptRemoteSheet cfg acc other rs) ms.sync.pulledSheets
-    let sharedChanged := ms.sync.lastShared != s.remote.shared
-    let sync' : SyncTmp := {
-      lastShared   := s.remote.shared
-      pulledSheets := pulled'
-      pendingMerge := if sharedChanged then none else ms.sync.pendingMerge
-      mainConflict := if sharedChanged then false else ms.sync.mainConflict
-    }
-    { s with machines := updMachine s.machines m { ms with sync := sync' } }
-
-/-- Follow "撤不动就先撤后面那个" (`docs/multi/trunk.md` step 2) starting at conflicting landing
-`target` among local-only live landings `locals` (sorted oldest first). Performs at most ONE
-revert commit so crashes can interleave between any two reverts. -/
-def revertWithBlockers (cfg : Cfg) (s : State) (m : MachineId) (locals : List CommitId) :
-    Nat → CommitId → State
-  | 0, _ =>
-    let ms := s.machines m
-    let ms' := { ms with sync := { ms.sync with mainConflict := true, pendingMerge := none } }
-    { s with machines := updMachine s.machines m ms' }
-  | fuel + 1, target =>
-    match kernelRevertLanding cfg s m target (some m) with
-    | (s', none) =>
-      let ms' := s'.machines m
-      let ms'' := { ms' with sync := { ms'.sync with pendingMerge := none, mainConflict := false } }
-      { s' with machines := updMachine s'.machines m ms'' }
-    | (_, some blockFiles) =>
-      let laterBlockers := locals.filter fun c =>
-        decide (target < c) && listsIntersect (commitChangedFiles s.dag c) blockFiles
-      match laterBlockers.getLast? with
-      | some nextTarget => revertWithBlockers cfg s m locals fuel nextTarget
-      | none =>
-        let ms := s.machines m
-        let ms' := { ms with sync := { ms.sync with mainConflict := true, pendingMerge := none } }
-        { s with machines := updMachine s.machines m ms' }
-
-/-- Step 3 (Trunk / Merge / `抢输`): compare `m.main` with `sync.lastShared`. If diverged and
-clean, build merge commit (`p1 = shared`, `p2 = local`) without moving `m.main` yet (unless
-`cfg.advanceBeforePush`); if conflicted, execute ONE lost-race revert step. -/
-def doSyncComputeMerge (cfg : Cfg) (s : State) (m : MachineId) : State :=
-  let ms := s.machines m
-  if ms.forgotten then s
-  else
-    match ms.sync.lastShared with
-    | none =>
-      let ms' := { ms with sync := { ms.sync with pendingMerge := some ms.main, mainConflict := false } }
-      { s with machines := updMachine s.machines m ms' }
-    | some sh =>
-      if ms.main == sh then
-        let ms' := { ms with sync := { ms.sync with pendingMerge := none, mainConflict := false } }
-        { s with machines := updMachine s.machines m ms' }
-      else if isAncestor s.dag sh ms.main then
-        let ms' := { ms with sync := { ms.sync with pendingMerge := some ms.main, mainConflict := false } }
-        { s with machines := updMachine s.machines m ms' }
-      else if isAncestor s.dag ms.main sh then
-        if cfg.keepOwnFirstParent && !(firstParentChain s.dag sh).contains ms.main then
-          let node : CommitNode := {
-            parents := [ms.main, sh]
-            kind    := .merge m
-            tree    := treeOf s.dag sh
-          }
-          let (dag', mc) := internCommit s.dag node
-          let ms' := { ms with sync := { ms.sync with pendingMerge := some mc, mainConflict := false } }
-          { s with dag := dag', machines := updMachine s.machines m ms' }
-        else
-          let ms' := { ms with sync := { ms.sync with pendingMerge := none, mainConflict := false } }
-          { s with machines := updMachine s.machines m ms' }
-      else
-        let mb := mergeBase s.dag sh ms.main
-        match merge3Tree (treeOf s.dag mb) (treeOf s.dag sh) (treeOf s.dag ms.main) with
-        | .ok mergedTree =>
-          let ps := if cfg.keepOwnFirstParent then [ms.main, sh] else [sh, ms.main]
-          let node : CommitNode := { parents := ps, kind := .merge m, tree := mergedTree }
-          let (dag', mc) := internCommit s.dag node
-          if cfg.advanceBeforePush then
-            let ms1 := { ms with
-              main := mc
-              sync := { ms.sync with pendingMerge := some mc, mainConflict := false } }
-            let ms2 := reconcileChangesOnMain cfg dag' m ms1
-            { s with dag := dag', machines := updMachine s.machines m ms2 }
-          else
-            let ms' := { ms with sync := { ms.sync with pendingMerge := some mc, mainConflict := false } }
-            { s with dag := dag', machines := updMachine s.machines m ms' }
-        | .conflict cfiles =>
-          let locals := localOnlyLiveLandings s.dag sh ms.main ms.knownVersions
-          let hitting := locals.filter fun c => listsIntersect (commitChangedFiles s.dag c) cfiles
-          match hitting.getLast? with
-          | some latestHit => revertWithBlockers cfg s m locals (locals.length + 1) latestHit
-          | none =>
-            let ms' := { ms with sync := { ms.sync with mainConflict := true, pendingMerge := none } }
-            { s with machines := updMachine s.machines m ms' }
-
-/-- Build machine `m`'s status sheet before executing `git push` (`docs/multi/remote.md`,
-plus Question 4 fix: always carries `syncedShared` and keeps `landing` until confirmed). -/
-def buildStatusSheet (cfg : Cfg) (d : Dag) (m : MachineId) (ms : MachineState) : StatusSheet :=
-  let syncedSh := match ms.sync.lastShared with
-    | some sh => mergeBase d ms.main sh
-    | none    => 0
-  let entries := ms.changes.filterMap fun e =>
-    if e.owner != m then none
-    else
-      match e.closed with
-      | none => some (e.id, SheetEntry.latest e.latest)
-      | some .landed =>
-        if cfg.optimisticOmitLanding then none
-        else
-          match latestLiveLandingOfChange cfg.naiveDoubleLandRevert d ms.main ms.knownVersions e.id with
-          | some landC =>
-            if !isAncestor d landC syncedSh then some (e.id, SheetEntry.landing landC)
-            else none
-          | none => none
-      | some .closed => none
-  { seq := ms.sheetSeq + 1, syncedShared := syncedSh, main := ms.main, entries := entries }
-
-/-- Rebuild machine `m`'s version refs on the remote: latest version of each open change of `m`,
-plus any landed version of `m` (pruning superseded unlanded versions). -/
-def rebuildMachineVersionRefs (d : Dag) (m : MachineId) (ms : MachineState)
-    (existing : List VersionRef) : List VersionRef :=
-  let others := existing.filter fun vr => vr.owner != m
-  let openRefs := ms.changes.filterMap fun e =>
-    if e.owner == m && e.closed.isNone then some { owner := m, change := e.id, ver := e.latest }
-    else none
-  let landedRefs := ms.knownVersions.filterMap fun v =>
-    match commitVersionInfo d v with
-    | some (ch, _, owner, _) =>
-      if owner == m && !(landingCommitsFor d ms.main v).isEmpty then
-        some { owner := m, change := ch, ver := v }
-      else none
-    | none => none
-  (openRefs ++ landedRefs).foldl appendUnique others
-
-/-- Step 4 (Push): push trunk (accepted iff fast-forward on `remote.shared`), status sheet,
-and version refs (deleting superseded unlanded refs). Non-atomic: even when trunk push is
-rejected, status sheet and version refs still go through (`docs/multi/remote.md`). When
-`lostAnswer = true`, remote updates succeed but `sync.lastShared` does not record the reply. -/
-def doSyncPush (cfg : Cfg) (s : State) (m : MachineId) (lostAnswer : Bool) : State :=
-  let ms := s.machines m
-  if !ms.online || ms.forgotten then s
-  else if findRemoteSheet s.remote.sheets m == some .forgotten then
-    { s with machines := updMachine s.machines m { ms with forgotten := true } }
-  else
-    let pushTarget? : Option CommitId :=
-      match ms.sync.pendingMerge with
-      | some mc => some mc
-      | none =>
-        match ms.sync.lastShared with
-        | none => some ms.main
-        | some sh =>
-          if isAncestor s.dag sh ms.main && ms.main != sh then some ms.main
-          else none
-    let (shared', lastShared') :=
-      match pushTarget? with
-      | none => (s.remote.shared, ms.sync.lastShared)
-      | some t =>
-        let ok := match s.remote.shared with
-          | none     => true
-          | some cur => isAncestor s.dag cur t
-        if ok then
-          (some t, if lostAnswer then none else some t)
-        else
-          (s.remote.shared, ms.sync.lastShared)
-    let sheet := buildStatusSheet cfg s.dag m ms
-    let sheets' := upsertRemoteSheet s.remote.sheets m (.active sheet)
-    let vrefs' := rebuildMachineVersionRefs s.dag m ms s.remote.versionRefs
-    let ms' := { ms with
-      sheetSeq := sheet.seq
-      sync     := { ms.sync with lastShared := lastShared', pendingMerge := none } }
-    let remote' : RemoteState := {
-      shared      := shared'
-      sheets      := sheets'
-      versionRefs := vrefs'
-    }
-    { s with remote := remote', machines := updMachine s.machines m ms' }
-
-/-- Step 4b (Advance local trunk): move `m.main` to `sync.lastShared` when `m.main` is an
-ancestor of `sync.lastShared` (shared trunk). Never moves `m.main` to an unconfirmed commit. -/
-def doSyncAdvanceLocal (cfg : Cfg) (s : State) (m : MachineId) : State :=
-  let ms := s.machines m
-  if ms.forgotten then s
-  else
-    match ms.sync.lastShared with
-    | none => s
-    | some sh =>
-      if cfg.keepOwnFirstParent && !(firstParentChain s.dag sh).contains ms.main then s
-      else kernelAdvanceShared cfg s m sh
-
-/-- Record one version commit from another machine into `m`'s center if its base is already in
-`m.main`'s history. When `fromLanding = false` (from owner's status sheet), updates `e.latest`
-on open changes and refuses closed changes; when `fromLanding = true` (recovering a landed
-version from `remote.versionRefs`), adds to `knownVersions` without overwriting `e.latest`. -/
+/-- Record one version commit from another machine into `m`'s center if its base is in `m.main`.
+Matches real `publish` (Rule 4 / F-09): ALWAYS rejects already-closed changes (no `fromLanding`
+bypass!). When `fromLanding = true`, preserves `e.latest` on an open change while adding `ver` to
+`knownVersions` and promoting any pending landing on `m.main`. -/
 def receiveOneVersion (cfg : Cfg) (d : Dag) (m : MachineId) (ms : MachineState)
     (ver : CommitId) (fromLanding : Bool) : MachineState :=
   match commitVersionInfo d ver with
@@ -246,52 +28,66 @@ def receiveOneVersion (cfg : Cfg) (d : Dag) (m : MachineId) (ms : MachineState)
     else
       match findChange ms.changes ch with
       | some e =>
-        if fromLanding then
+        if e.closed.isSome then ms
+        else if fromLanding then
           if ms.knownVersions.contains ver then ms
           else
-            reconcileChangesOnMain cfg d m
+            reconcileChangesOnMain cfg d
               { ms with knownVersions := appendUnique ms.knownVersions ver }
         else
-          if e.closed.isSome then ms
-          else if ms.knownVersions.contains ver && e.latest == ver then ms
+          if ms.knownVersions.contains ver && e.latest == ver then ms
           else
             let e' := { e with latest := ver, nextVerSeq := max e.nextVerSeq verSeq }
-            reconcileChangesOnMain cfg d m
+            reconcileChangesOnMain cfg d
               { ms with changes := upsertChange ms.changes e'
                         knownVersions := appendUnique ms.knownVersions ver }
       | none =>
         let e : ChangeEntry := { id := ch, owner := owner, closed := none, latest := ver, nextVerSeq := verSeq }
-        reconcileChangesOnMain cfg d m
+        reconcileChangesOnMain cfg d
           { ms with changes := upsertChange ms.changes e
                     knownVersions := appendUnique ms.knownVersions ver }
 
-/-- Step 5a (Receive versions): record other machines' versions listed in `pulledSheets` (when
-their base is in `m.main`), plus recover landed versions whose landing commit arrived first. -/
+/-- Helper: receive versions listed in `sheet.landed` while their change is open
+(or absent when `allowNew = true`). -/
+def receiveLandedFromSheet (cfg : Cfg) (d : Dag) (m : MachineId) (ms : MachineState)
+    (sheet : StatusSheet) (allowNew : Bool) : MachineState :=
+  sheet.landed.foldl (fun acc le =>
+    if le.ver < d.length && !acc.knownVersions.contains le.ver then
+      let okOpen :=
+        match findChange acc.changes le.change with
+        | some e => e.closed.isNone
+        | none   => allowNew
+      if okOpen then receiveOneVersion cfg d m acc le.ver true else acc
+    else acc) ms
+
+/-- Step 5a (Receive versions): record other machines' versions listed in persistent
+`acceptedSheets` (`changes` and `landed`), plus recover late landed versions from
+`remote.versionRefs` (when online). -/
 def doSyncReceiveVersions (cfg : Cfg) (s : State) (m : MachineId) : State :=
   let ms := s.machines m
-  if ms.forgotten then s
+  if ms.forgotten || ms.dupMachine then s
   else
-    let ms1 := ms.sync.pulledSheets.foldl (fun acc (other, rs) =>
+    let ms1 := ms.acceptedSheets.foldl (fun acc (other, rs) =>
       if other == m then acc
       else
         match rs with
-        | .forgotten => acc
+        | .forgotten _ => acc
         | .active sheet =>
-          sheet.entries.foldl (fun acc2 (_, se) =>
-            match se with
-            | .latest ver =>
-              if ver < s.dag.length then
-                receiveOneVersion cfg s.dag m acc2 ver false
-              else acc2
-            | .landing _ => acc2) acc) ms
-    let ms2 := s.remote.versionRefs.foldl (fun acc vr =>
-      if vr.owner == m then acc
-      else if !(landingCommitsFor s.dag acc.main vr.ver).isEmpty then
-        receiveOneVersion cfg s.dag m acc vr.ver true
-      else acc) ms1
+          let accA := sheet.changes.foldl (fun acc2 (_, ver) =>
+            if ver < s.dag.length then receiveOneVersion cfg s.dag m acc2 ver false
+            else acc2) acc
+          receiveLandedFromSheet cfg s.dag m accA sheet true) ms
+    let ms2 :=
+      if ms1.online then
+        s.remote.versionRefs.foldl (fun acc vr =>
+          if vr.owner == m then acc
+          else if !(landingCommitsFor s.dag acc.main vr.change vr.ver).isEmpty then
+            receiveOneVersion cfg s.dag m acc vr.ver true
+          else acc) ms1
+      else ms1
     { s with machines := updMachine s.machines m ms2 }
 
-/-- Close decision for a single remote change entry in `doSyncCloseRemote`. -/
+/-- Close decision for a single remote change entry in `doSyncCloseRemote` (Rule 6). -/
 def closeOneChange (cfg : Cfg) (s : State) (m : MachineId) (ms : MachineState)
     (e : ChangeEntry) : ChangeEntry :=
   if e.owner == m || e.closed.isSome then e
@@ -299,54 +95,90 @@ def closeOneChange (cfg : Cfg) (s : State) (m : MachineId) (ms : MachineState)
     if s.remote.versionRefs.any (fun vr => vr.ver == e.latest) then e
     else { e with closed := some .closed }
   else
-    match findRemoteSheet ms.sync.pulledSheets e.owner with
+    match findRemoteSheet ms.seenSheets e.owner with
     | none => e
-    | some .forgotten => { e with closed := some .closed }
-    | some (.active sheet) =>
-      match sheet.entries.find? (fun p => p.1 == e.id) with
-      | some (_, .latest _) => e
-      | some (_, .landing landC) =>
-        if cfg.neverCloseOnLanding then e
-        else if isCommitLive s.dag ms.main landC &&
-                changeHasLiveLanding cfg.naiveDoubleLandRevert s.dag ms.main ms.knownVersions e.id then
-          { e with closed := some .landed }
-        else e
-      | none =>
-        if cfg.closeWithoutSharedCheck then
-          let hadAny := (computeLandings cfg.naiveDoubleLandRevert s.dag ms.main ms.knownVersions).any
-            (fun r => r.change == e.id)
-          { e with closed := some (if hadAny then .landed else .closed) }
+    | some _ =>
+      match findRemoteSheet ms.acceptedSheets e.owner with
+      | none => e
+      | some (.forgotten _) => { e with closed := some .closed }
+      | some (.active sheet) =>
+        if sheet.changes.any (fun p => p.1 == e.id) then e
         else
-          let caughtUpToSheet := isAncestor s.dag sheet.syncedShared ms.main
-          let caughtUpToShared := match ms.sync.lastShared with
-            | some sh => isAncestor s.dag sh ms.main
-            | none    => true
-          if !caughtUpToSheet || !caughtUpToShared then e
-          else if changeHasLiveLanding cfg.naiveDoubleLandRevert s.dag ms.main ms.knownVersions e.id then
-            { e with closed := some .landed }
-          else if (revertsOfChange s.dag ms.main e.id).any
-              (fun r => !isAncestor s.dag r sheet.syncedShared) then
+          let closeAbsent : ChangeEntry :=
+            if cfg.closeWithoutSharedCheck then
+              let hadAny := (computeLandings cfg.naiveDoubleLandRevert s.dag ms.main ms.knownVersions).any
+                (fun r => r.change == e.id)
+              { e with closed := some (if hadAny then .landed else .closed) }
+            else
+              let caughtUpToSheet := isAncestor s.dag sheet.syncedShared ms.main
+              let caughtUpToShared := match ms.sync.lastShared with
+                | some sh => isAncestor s.dag sh ms.main
+                | none    => false
+              let hasUnseenRevert := (revertsOfChange s.dag ms.main e.id).any
+                (fun r => !isAncestor s.dag r sheet.syncedShared)
+              if !caughtUpToSheet || !caughtUpToShared || hasUnseenRevert then e
+              else
+                let hasLive :=
+                  if cfg.literalCloseOnlyKnown then
+                    changeHasLiveLanding cfg.naiveDoubleLandRevert s.dag ms.main ms.knownVersions e.id
+                  else
+                    changeHasAnyTrunkLiveLanding cfg.naiveDoubleLandRevert s.dag ms.main e.id
+                { e with closed := some (if hasLive then .landed else .closed) }
+          let landedForCh := sheet.landed.filter (fun le => le.change == e.id)
+          if landedForCh.isEmpty then
+            closeAbsent
+          else if cfg.neverCloseOnLanding then
             e
+          else if cfg.literalCloseAnyLandedEntry then
+            if landedForCh.any (fun le =>
+                isCommitLive s.dag ms.main le.landCommit &&
+                ms.knownVersions.contains le.ver &&
+                liveVersion cfg.naiveDoubleLandRevert s.dag ms.main e.id le.ver) then
+              { e with closed := some .landed }
+            else e
           else
-            { e with closed := some .closed }
+            if !landedForCh.all (fun le => isAncestor s.dag le.landCommit ms.main) then
+              e
+            else if landedForCh.any (fun le =>
+                isCommitLive s.dag ms.main le.landCommit &&
+                ms.knownVersions.contains le.ver &&
+                liveVersion cfg.naiveDoubleLandRevert s.dag ms.main e.id le.ver) then
+              { e with closed := some .landed }
+            else if landedForCh.any (fun le => isCommitLive s.dag ms.main le.landCommit) then
+              e
+            else if cfg.literalCloseStayOnRevertedLanded then
+              e
+            else
+              closeAbsent
 
-/-- Step 5b (Close remote changes): close open changes owned by other machines according to their
-status sheet (`docs/multi/versions.md`, with Question 4 fixes). -/
+/-- Step 5b (Close remote changes): first receives any missing versions listed in peers'
+`landed` (while open, Rule 6 bullet 1), then applies `closeOneChange` to every change. -/
 def doSyncCloseRemote (cfg : Cfg) (s : State) (m : MachineId) : State :=
   let ms := s.machines m
-  if ms.forgotten then s
+  if ms.forgotten || ms.dupMachine then s
   else
-    let changes' := ms.changes.map (closeOneChange cfg s m ms)
-    { s with machines := updMachine s.machines m { ms with changes := changes' } }
+    let ms1 :=
+      if ms.online then
+        ms.acceptedSheets.foldl (fun acc (other, rs) =>
+          if other == m || (findRemoteSheet acc.seenSheets other).isNone then acc
+          else
+            match rs with
+            | .forgotten _ => acc
+            | .active sheet => receiveLandedFromSheet cfg s.dag m acc sheet false) ms
+      else ms
+    let changes' := ms1.changes.map (closeOneChange cfg s m ms1)
+    { s with machines := updMachine s.machines m { ms1 with changes := changes' } }
 
-/-- Step 5c (Re-enqueue reverted versions): for each own sync-marked revert already in shared
-trunk (sorted by original landing order), re-enqueue its version if not already requested after
-that revert entered shared trunk (`docs/multi/trunk.md` step 5, with Question 3 fixes). -/
+/-- Step 5c (Re-enqueue reverted versions, Rule 2): only when `ms.main` already includes
+`ms.sync.lastShared` (unless `reenqueueWithoutMainCatchup`), re-enqueue each own sync-reverted
+version (sorted by original landing order) if not live and not already requested since entry. -/
 def doSyncReenqueueReverted (cfg : Cfg) (s : State) (m : MachineId) : State :=
   let ms := s.machines m
-  if ms.forgotten || cfg.skipReenqueue then s
+  if ms.forgotten || ms.dupMachine || cfg.skipReenqueue then s
   else
-    let revs := pendingSyncReverts cfg.ignoreSyncOwner (!cfg.reenqueueBeforeShared)
+    let reqShared := !cfg.reenqueueBeforeShared
+    let reqCaughtUp := !cfg.reenqueueBeforeShared && !cfg.reenqueueWithoutMainCatchup
+    let revs := pendingSyncReverts cfg.ignoreSyncOwner reqShared reqCaughtUp
       s.dag ms.sync.lastShared ms.main m
     revs.foldl (fun acc (_, targetL, ver, entryC) =>
       let mcur := acc.machines m
@@ -359,7 +191,7 @@ def doSyncReenqueueReverted (cfg : Cfg) (s : State) (m : MachineId) : State :=
       if alreadyLive || alreadyAsked then acc
       else kernelLandVersion cfg acc m ver) s
 
-/-! ## Fault actions and full deterministic `step` -/
+/-! ## Fault actions, identity actions, and full deterministic `step` -/
 
 def doKillSync (s : State) (m : MachineId) : State :=
   let ms := s.machines m
@@ -368,6 +200,10 @@ def doKillSync (s : State) (m : MachineId) : State :=
 def doSetOnline (s : State) (m : MachineId) (online : Bool) : State :=
   let ms := s.machines m
   { s with machines := updMachine s.machines m { ms with online := online } }
+
+def doSetPreLandBlock (s : State) (m : MachineId) (blocked : Bool) : State :=
+  let ms := s.machines m
+  { s with machines := updMachine s.machines m { ms with preLandBlocksRollback := blocked } }
 
 def doResetRemote (s : State) : State :=
   { s with remote := { shared := none, sheets := [], versionRefs := [] } }
@@ -395,28 +231,99 @@ def doRemoteDirectCommit (s : State) (parent : CommitId) (tag : Nat)
     { s with dag := dag', remote := { s.remote with shared := some cid } }
   else s
 
+/-- Forget `target`: writes `.forgotten (oldSeq + 1)` (F-04: forgotten carries monotonic `seq`)
+and deletes `target`'s version refs on remote. -/
 def doForgetMachine (s : State) (target : MachineId) : State :=
-  let sheets' := upsertRemoteSheet s.remote.sheets target .forgotten
+  let oldSeq := match findRemoteSheet s.remote.sheets target with
+    | some rs => rs.seq
+    | none    => 0
+  let sheets' := upsertRemoteSheet s.remote.sheets target (.forgotten (oldSeq + 1))
   let vrefs' := s.remote.versionRefs.filter fun vr => vr.owner != target
   { s with remote := { s.remote with sheets := sheets', versionRefs := vrefs' } }
 
-def doDeliverStaleSheet (cfg : Cfg) (s : State) (m other : MachineId) (sheet : StatusSheet) :
+/-- Re-run `install` on a forgotten machine `m` (`remote.md:101`): clears `forgotten`, writes an
+active sheet with strictly larger `seq`, and restores `selfSheetCopy`/`selfSheetSeen` (F-04). -/
+def doReinstallMachine (cfg : Cfg) (s : State) (m : MachineId) : State :=
+  let ms := s.machines m
+  if !ms.online || ms.dupMachine then s
+  else
+    let remSeq := match findRemoteSheet s.remote.sheets m with
+      | some rs => rs.seq
+      | none    => 0
+    let newSeq := max ms.sheetSeq remSeq + 1
+    let sheet := buildStatusSheetAt cfg s.dag m ms newSeq
+    let sheets' := upsertRemoteSheet s.remote.sheets m (.active sheet)
+    let vrefs' := rebuildMachineVersionRefs m sheet s.remote.versionRefs
+    let ms' := { ms with
+      forgotten     := false
+      sheetSeq      := newSeq
+      selfSheetCopy := some (.active sheet)
+      selfSheetSeen := some (.active sheet) }
+    { s with
+      remote   := { s.remote with sheets := sheets', versionRefs := vrefs' }
+      machines := updMachine s.machines m ms' }
+
+/-- Deliver an arbitrary (possibly stale) `.active` or `.forgotten` sheet from a second source
+into `m`'s persistent `acceptedSheets` (F-04 & F-21). -/
+def doDeliverStaleSheet (cfg : Cfg) (s : State) (m other : MachineId) (rs : RemoteSheet) :
     State :=
   let ms := s.machines m
-  if other == m || ms.forgotten then s
+  if other == m || ms.forgotten || ms.dupMachine then s
   else
-    let pulled' := acceptRemoteSheet cfg ms.sync.pulledSheets other (.active sheet)
-    let ms' := { ms with sync := { ms.sync with pulledSheets := pulled' } }
+    let accepted' := acceptRemoteSheet cfg ms.acceptedSheets other rs
+    let ms' := { ms with acceptedSheets := accepted' }
     { s with machines := updMachine s.machines m ms' }
+
+/-- Simulate losing machine `m`'s local self-sheet copy / `seq` counter (F-06). -/
+def doLoseSelfSeq (s : State) (m : MachineId) : State :=
+  let ms := s.machines m
+  let ms' := { ms with sheetSeq := 0, selfSheetCopy := none, selfSheetSeen := none }
+  { s with machines := updMachine s.machines m ms' }
+
+/-- Simulate a second clone at `otherSite` sharing machine id `target` attempting to push its
+status sheet with CAS `expected` (F-06). Under `{}` (`ignoreSiteAndCas = false`), it refuses to
+overwrite a different `site`, refuses `.forgotten`, and requires CAS match `cur == expected`. -/
+def doDupSitePush (cfg : Cfg) (s : State) (target : MachineId) (otherSite : SiteId)
+    (changes : List (ChangeId × CommitId)) (expected : Option RemoteSheet) : State :=
+  let cur := findRemoteSheet s.remote.sheets target
+  let curSeq := match cur with | some rs => rs.seq | none => 0
+  let siteOk :=
+    if cfg.ignoreSiteAndCas then true
+    else
+      match cur with
+      | none                => true
+      | some (.active sh)   => sh.site == otherSite
+      | some (.forgotten _) => false
+  let casOk := cfg.ignoreSiteAndCas || (cur == expected)
+  if !siteOk || !casOk then s
+  else
+    let syncedSh := match s.remote.shared with | some sh => sh | none => 0
+    let sheet : StatusSheet := {
+      seq := curSeq + 1
+      site := otherSite
+      syncedShared := syncedSh
+      main := syncedSh
+      changes := changes
+      landed := []
+    }
+    let sheets' := upsertRemoteSheet s.remote.sheets target (.active sheet)
+    { s with remote := { s.remote with sheets := sheets' } }
 
 /-- Single deterministic transition step of the multi-machine protocol. -/
 def step (cfg : Cfg) (s : State) : Act → State
   | .localPublish m ch base edits         => doLocalPublish cfg s m ch base edits
-  | .localClose m ch                      => doLocalClose s m ch
+  | .localClose m ch reason               => doLocalClose cfg s m ch reason
   | .localLand m ver                      => kernelLandVersion cfg s m ver
-  | .localRevert m landCommit             => (kernelRevertLanding cfg s m landCommit none).1
+  | .localRevert m landCommit             =>
+    match kernelRevertLanding cfg s m landCommit none with
+    | .ok s' => s'
+    | _      => s
+  | .localRollback m target               =>
+    match kernelRollback cfg s m target none with
+    | .ok s' => s'
+    | _      => s
   | .localGitCommit m tag edits           => doLocalGitCommit cfg s m tag edits
-  | .syncAsk m                            => doSyncAsk s m
+  | .syncAsk m                            => doSyncAsk cfg s m
   | .syncPull m                           => doSyncPull cfg s m
   | .syncComputeMerge m                   => doSyncComputeMerge cfg s m
   | .syncPush m lostAnswer                => doSyncPush cfg s m lostAnswer
@@ -426,11 +333,15 @@ def step (cfg : Cfg) (s : State) : Act → State
   | .syncReenqueueReverted m              => doSyncReenqueueReverted cfg s m
   | .killSync m                           => doKillSync s m
   | .setOnline m online                   => doSetOnline s m online
+  | .setPreLandBlock m blocked            => doSetPreLandBlock s m blocked
   | .resetRemote                          => doResetRemote s
   | .forcePushRemote target               => doForcePushRemote s target
   | .remoteDirectCommit p tag edits frg   => doRemoteDirectCommit s p tag edits frg
   | .forgetMachine target                 => doForgetMachine s target
-  | .deliverStaleSheet m other sheet      => doDeliverStaleSheet cfg s m other sheet
+  | .reinstallMachine m                   => doReinstallMachine cfg s m
+  | .deliverStaleSheet m other rs         => doDeliverStaleSheet cfg s m other rs
+  | .loseSelfSeq m                        => doLoseSelfSeq s m
+  | .dupSitePush t site chs exp           => doDupSitePush cfg s t site chs exp
 
 def run (cfg : Cfg) (s : State) (acts : List Act) : State :=
   acts.foldl (step cfg) s
@@ -446,12 +357,13 @@ def syncRound (m : MachineId) : List Act :=
   , .syncCloseRemote m
   , .syncReenqueueReverted m ]
 
-/-- Standard safety-preserving predicate on actions: no remote replacement/force-push, and no
-forged landing/revert trailers pushed directly onto remote. -/
+/-- Standard safety-preserving predicate on actions: no remote replacement/force-push, no
+forged landing/revert trailers pushed directly onto remote, and no duplicate-machine collision. -/
 def Act.isNormal : Act → Bool
   | .resetRemote                       => false
   | .forcePushRemote _                 => false
   | .remoteDirectCommit _ _ _ (some _) => false
+  | .dupSitePush _ _ _ _               => false
   | _                                  => true
 
 /-- Predicate allowing everything except remote reset / force-push (permits forged commits

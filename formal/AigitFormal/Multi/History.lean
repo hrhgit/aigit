@@ -1,15 +1,21 @@
 import AigitFormal.Multi.Ancestry
 
 /-!
-# Multi-machine protocol: trunk history landing/revert recognition
+# Multi-machine protocol: trunk history landing/revert/rollback recognition (Round 2)
 
-Recognizes landings, reverts, and pending sync-reverts purely from the commit DAG
-(`docs/plugins/multi-machine.md`, `docs/multi/trunk.md`):
-* `liveVersion` implements the fixed 3-case first-parent-step rule (Question 1 fix) alongside
-  the draft naive rule (`naive = true`) for counterexamples.
-* `computeLandings` derives a machine's landing records purely from `(dag, main, knownVersions)`.
-* Prefix-invariance theorems (`liveVersion_prefix`, `computeLandings_prefix`, etc.) ensure
-  appending commits to `dag` never alters the landing/revert history of any existing trunk tip.
+Recognizes landings, reverts, multi-target rollbacks, human commits, and pending sync-reverts
+purely from the commit DAG (`docs/plugins/multi-machine.md`, `docs/multi/trunk.md`,
+`crates/aigit-core/src/store/history_batch.rs`):
+
+* `commitRevertTargets` unifies `.revert`, `.rollback` (multiple `Aigit-Revert` trailers),
+  and forged `.git` revert trailers.
+* `liveVersionStep` matches `crates/aigit-core/src/store/history_batch.rs`: requires revert
+  targets to be reachable in trunk history up to the batch, ignores duplicate reverts of
+  already-reverted earlier-batch landings, cancels in-batch pairs without touching earlier live
+  landings, and gives `hasNetLiveLand` priority over `hasRevertingCommit`.
+* `landingCommitsFor` checks both `change` and `ver` (F-23).
+* `pendingSyncReverts` supports multi-target sync rollbacks and enforces `isAncestor d sh localTip`
+  (F-02) alongside `isAncestor d r sh`.
 -/
 
 namespace Multi
@@ -24,28 +30,42 @@ def commitLanding (d : Dag) (c : CommitId) : Option (ChangeId × CommitId) :=
     | _                            => none
   | none => none
 
-/-- Revert target landing commit carried by commit `c` (real `revert` or forged `git`). -/
-def commitRevertTarget (d : Dag) (c : CommitId) : Option CommitId :=
+/-- All landing commit targets reverted by commit `c` (`.revert`, `.rollback`, or forged `.git`). -/
+def commitRevertTargets (d : Dag) (c : CommitId) : List CommitId :=
   match d[c]? with
   | some n =>
     match n.kind with
-    | .revert target _                 => some target
-    | .git _ _ (some (.revert target)) => some target
-    | _                                => none
-  | none => none
+    | .revert target _                 => [target]
+    | .rollback _ reverts _            => reverts
+    | .git _ _ (some (.revert target)) => [target]
+    | _                                => []
+  | none => []
 
-/-- `(change, verCommit)` of the landing targeted by revert commit `c`. -/
-def commitRevertVersion (d : Dag) (c : CommitId) : Option (ChangeId × CommitId) :=
-  (commitRevertTarget d c).bind (commitLanding d)
-
-/-- Sync-revert creator if `c` is a sync-marked revert commit (`none` for human reverts / others). -/
-def commitSyncRevertInfo (d : Dag) (c : CommitId) : Option (CommitId × MachineId) :=
+/-- Sync-created revert/rollback targets and creator (`none` for human reverts/rollbacks/others). -/
+def commitSyncRevertTargets (d : Dag) (c : CommitId) : Option (List CommitId × MachineId) :=
   match d[c]? with
   | some n =>
     match n.kind with
-    | .revert target (some m) => some (target, m)
-    | _                       => none
+    | .revert target (some m)      => some ([target], m)
+    | .rollback _ reverts (some m) => some (reverts, m)
+    | _                            => none
   | none => none
+
+/-- Whether commit `c` is human-made on `main`: plain `git` commit, human `revert`, or human
+`rollback` (`docs/multi/trunk.md`: sync never rolls back human commits, stopping with `main_conflict`). -/
+def isHumanCommit (d : Dag) (c : CommitId) : Bool :=
+  match d[c]? with
+  | some n =>
+    match n.kind with
+    | .git _ _ _         => true
+    | .revert _ none     => true
+    | .rollback _ _ none => true
+    | _                  => false
+  | none => false
+
+/-- Whether the segment `(target..tip]` contains any human-made commit. -/
+def hasHumanCommitInSegment (d : Dag) (target tip : CommitId) : Bool :=
+  (reachSet d tip).any fun c => !isAncestor d c target && isHumanCommit d c
 
 /-- Version commit metadata `(change, verSeq, owner, base)` if `c` is a version commit. -/
 def commitVersionInfo (d : Dag) (c : CommitId) : Option (ChangeId × Nat × MachineId × CommitId) :=
@@ -60,22 +80,26 @@ theorem commitLanding_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2) {c : CommitId}
     (hc : c < d1.length) : commitLanding d2 c = commitLanding d1 c := by
   unfold commitLanding; rw [hp.2 c hc]
 
-theorem commitRevertTarget_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2) {c : CommitId}
-    (hc : c < d1.length) : commitRevertTarget d2 c = commitRevertTarget d1 c := by
-  unfold commitRevertTarget; rw [hp.2 c hc]
+theorem commitRevertTargets_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2) {c : CommitId}
+    (hc : c < d1.length) : commitRevertTargets d2 c = commitRevertTargets d1 c := by
+  unfold commitRevertTargets; rw [hp.2 c hc]
+
+theorem commitSyncRevertTargets_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2) {c : CommitId}
+    (hc : c < d1.length) : commitSyncRevertTargets d2 c = commitSyncRevertTargets d1 c := by
+  unfold commitSyncRevertTargets; rw [hp.2 c hc]
+
+theorem isHumanCommit_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2) {c : CommitId}
+    (hc : c < d1.length) : isHumanCommit d2 c = isHumanCommit d1 c := by
+  unfold isHumanCommit; rw [hp.2 c hc]
 
 theorem commitVersionInfo_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2) {c : CommitId}
     (hc : c < d1.length) : commitVersionInfo d2 c = commitVersionInfo d1 c := by
   unfold commitVersionInfo; rw [hp.2 c hc]
 
-theorem commitSyncRevertInfo_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2) {c : CommitId}
-    (hc : c < d1.length) : commitSyncRevertInfo d2 c = commitSyncRevertInfo d1 c := by
-  unfold commitSyncRevertInfo; rw [hp.2 c hc]
-
-/-- Whether a specific landing commit `l` is reachable from `tip` and has no direct revert
-commit reachable from `tip`. -/
+/-- Commit-level liveness: landing commit `l` is reachable from `tip` and no commit reachable from
+`tip` names `l` in its `commitRevertTargets`. -/
 def isCommitLive (d : Dag) (tip : CommitId) (l : CommitId) : Bool :=
-  isAncestor d l tip && !(reachSet d tip).any (fun r => commitRevertTarget d r == some l)
+  isAncestor d l tip && !(reachSet d tip).any (fun r => (commitRevertTargets d r).contains l)
 
 /-- New commits brought into trunk history by step `cur` on the first-parent line after `prev?`. -/
 def stepNewCommits (d : Dag) (prev? : Option CommitId) (cur : CommitId) : List CommitId :=
@@ -83,12 +107,23 @@ def stepNewCommits (d : Dag) (prev? : Option CommitId) (cur : CommitId) : List C
   | none      => reachSet d cur
   | some prev => (reachSet d cur).filter (fun x => !isAncestor d x prev)
 
-/-- Single first-parent-step transition for whether `(ch, ver)` is live-landed.
-* Under the fixed rule (`naive = false`, Question 1 fix): a revert `r ∈ newCs` whose target
-  landing `t` is ALSO in `newCs` only cancels `t` inside `newCs` and does NOT revert a landing
-  of `(ch, ver)` that was already on trunk before this step.
-* Under the draft naive rule (`naive = true`): any revert `r ∈ newCs` of any landing of
-  `(ch, ver)` flips live status to `false` when no unreverted landing of `(ch, ver)` is in `newCs`. -/
+/-- Whether commit `t` was commit-live in optional previous first-parent step `prev?`. -/
+def prevCommitLive (d : Dag) (prev? : Option CommitId) (t : CommitId) : Bool :=
+  match prev? with
+  | none      => false
+  | some prev => isCommitLive d prev t
+
+/-- Whether revert target `t` is valid for `(ch, ver)` in the batch `newCs` after `prev?`
+(`crates/aigit-core/src/store/history_batch.rs`): `t` is a landing of `(ch, ver)` that is either
+in this batch (`newCs`) or was commit-live in `prev` (reachable in an earlier batch and not yet
+reverted before this batch). -/
+def validBatchRevertTarget (d : Dag) (prev? : Option CommitId) (newCs : List CommitId)
+    (ch : ChangeId) (ver : CommitId) (t : CommitId) : Bool :=
+  commitLanding d t == some (ch, ver) &&
+  (newCs.contains t || prevCommitLive d prev? t)
+
+/-- Single first-parent-step transition for whether `(ch, ver)` is live-landed, matching
+`crates/aigit-core/src/store/history_batch.rs`. -/
 def liveVersionStep (naive : Bool) (d : Dag) (ch : ChangeId) (ver : CommitId)
     (state : Option CommitId × Bool) (cur : CommitId) : Option CommitId × Bool :=
   let (prev?, isLive) := state
@@ -96,16 +131,19 @@ def liveVersionStep (naive : Bool) (d : Dag) (ch : ChangeId) (ver : CommitId)
   let hasNetLiveLand := newCs.any fun l =>
     commitLanding d l == some (ch, ver) &&
     !newCs.any (fun r =>
-      commitRevertTarget d r == some l ||
-      (commitRevertVersion d r == some (ch, ver) && isAncestor d l r))
+      (commitRevertTargets d r).any (fun t =>
+        validBatchRevertTarget d prev? newCs ch ver t &&
+        (t == l || isAncestor d l r)))
   let hasRevertingCommit :=
     if naive then
-      newCs.any fun r => commitRevertVersion d r == some (ch, ver)
+      newCs.any fun r =>
+        (commitRevertTargets d r).any (fun t => commitLanding d t == some (ch, ver))
     else
       newCs.any fun r =>
-        match commitRevertTarget d r with
-        | some t => commitLanding d t == some (ch, ver) && !newCs.contains t
-        | none   => false
+        (commitRevertTargets d r).any (fun t =>
+          commitLanding d t == some (ch, ver) &&
+          !newCs.contains t &&
+          prevCommitLive d prev? t)
   let isLive' :=
     if hasNetLiveLand then true
     else if hasRevertingCommit then false
@@ -116,47 +154,41 @@ def liveVersionStep (naive : Bool) (d : Dag) (ch : ChangeId) (ver : CommitId)
 def liveVersion (naive : Bool) (d : Dag) (tip : CommitId) (ch : ChangeId) (ver : CommitId) : Bool :=
   ((firstParentChain d tip).foldl (liveVersionStep naive d ch ver) (none, false)).2
 
-/-- All landing commits for `ver` reachable from `tip`. -/
-def landingCommitsFor (d : Dag) (tip : CommitId) (ver : CommitId) : List CommitId :=
-  (reachSet d tip).filter fun c =>
-    match commitLanding d c with
-    | some (_, v) => v == ver
-    | none        => false
+/-- All landing commits for `(ch, ver)` reachable from `tip` (checks both `ch` and `ver`, F-23). -/
+def landingCommitsFor (d : Dag) (tip : CommitId) (ch : ChangeId) (ver : CommitId) : List CommitId :=
+  (reachSet d tip).filter fun c => commitLanding d c == some (ch, ver)
 
-/-- Recompute the local center's landing records purely from trunk `tip` and `knownVersions`
-(`docs/plugins/multi-machine.md`: reachable landing commits whose version is in the center). -/
+/-- Recompute the local center's landing records purely from trunk `tip` and `knownVersions`. -/
 def computeLandings (naive : Bool) (d : Dag) (tip : CommitId) (knownVersions : List CommitId) :
     List LandingRec :=
   knownVersions.filterMap fun v =>
-    let cs := landingCommitsFor d tip v
-    if cs.isEmpty then none
-    else
-      match commitVersionInfo d v with
-      | some (ch, _, _, _) =>
-        some { ver := v, change := ch, live := liveVersion naive d tip ch v, commits := cs }
-      | none => none
+    match commitVersionInfo d v with
+    | some (ch, _, _, _) =>
+      let cs := landingCommitsFor d tip ch v
+      if cs.isEmpty then none
+      else some { ver := v, change := ch, live := liveVersion naive d tip ch v, commits := cs }
+    | none => none
 
-/-- Whether change `ch` has any currently live-landed version in `tip` among `knownVersions`. -/
+/-- Whether change `ch` has any currently live-landed KNOWN version in `tip`. -/
 def changeHasLiveLanding (naive : Bool) (d : Dag) (tip : CommitId)
     (knownVersions : List CommitId) (ch : ChangeId) : Bool :=
   (computeLandings naive d tip knownVersions).any fun r => r.change == ch && r.live
 
-/-- Latest live landing commit of change `ch` reachable from `tip` (among `knownVersions`). -/
-def latestLiveLandingOfChange (naive : Bool) (d : Dag) (tip : CommitId)
-    (knownVersions : List CommitId) (ch : ChangeId) : Option CommitId :=
-  let cands := (reachSet d tip).filter fun c =>
+/-- Whether change `ch` has ANY currently live landing on trunk `tip` (including versions not yet
+in `knownVersions`, corresponding to SQLite `trunk_landings` pending rows; closes Review 1.7). -/
+def changeHasAnyTrunkLiveLanding (naive : Bool) (d : Dag) (tip : CommitId) (ch : ChangeId) : Bool :=
+  (reachSet d tip).any fun c =>
     match commitLanding d c with
-    | some (ch', v) =>
-      ch' == ch && knownVersions.contains v && isCommitLive d tip c && liveVersion naive d tip ch v
-    | none => false
-  cands.getLast?
+    | some (ch', v) => ch' == ch && liveVersion naive d tip ch v
+    | none          => false
 
-/-- All revert commits reachable from `tip` that revert a landing of change `ch`. -/
+/-- All revert/rollback commits reachable from `tip` that target any landing of change `ch`. -/
 def revertsOfChange (d : Dag) (tip : CommitId) (ch : ChangeId) : List CommitId :=
   (reachSet d tip).filter fun r =>
-    match commitRevertVersion d r with
-    | some (ch', _) => ch' == ch
-    | none          => false
+    (commitRevertTargets d r).any fun t =>
+      match commitLanding d t with
+      | some (ch', _) => ch' == ch
+      | none          => false
 
 /-- Files modified by single-parent commit `c` relative to its first parent. -/
 def commitChangedFiles (d : Dag) (c : CommitId) : List FileId :=
@@ -175,45 +207,64 @@ def localOnlyLiveLandings (d : Dag) (sharedTip localTip : CommitId)
     | some (_, v) => knownVersions.contains v
     | none        => false
 
+/-- Commit-live landings in `(target..main]` whose version is known (targets written into a
+rollback commit's `Aigit-Revert` trailers, matching `crates/aigit-core/src/queue/rollback.rs`). -/
+def rollbackTargets (d : Dag) (main : CommitId) (knownVersions : List CommitId)
+    (target : CommitId) : List CommitId :=
+  (reachSet d main).filter fun c =>
+    !isAncestor d c target &&
+    isCommitLive d main c &&
+    match commitLanding d c with
+    | some (_, v) => knownVersions.contains v
+    | none        => false
+
 /-- First commit on `tip`'s first-parent chain that made `c` reachable (`none` if unreachable). -/
 def entryCommitOnFirstParent (d : Dag) (tip c : CommitId) : Option CommitId :=
   (firstParentChain d tip).find? (fun fp => isAncestor d c fp)
 
-/-- Insert a `(revCommit, targetLand, ver, entryCommit)` tuple into a list sorted ascending by
-`targetLand`. -/
+/-- Insert a `(revCommit, targetLand, ver, entryCommit)` tuple sorted ascending by `targetLand`. -/
 def insByTarget (item : CommitId × CommitId × CommitId × CommitId) :
     List (CommitId × CommitId × CommitId × CommitId) →
     List (CommitId × CommitId × CommitId × CommitId)
   | [] => [item]
   | x :: xs => if item.2.1 < x.2.1 then item :: x :: xs else x :: insByTarget item xs
 
-/-- Sync-marked revert commits `(revCommit, targetLand, ver, mergeEntryCommit)` created by `m`
-(or any machine when `ignoreOwner = true`) that are reachable from `localTip` (and also from
-`sharedTip` when `requireShared = true`), sorted by original landing commit id (`targetLand`). -/
-def pendingSyncReverts (ignoreOwner requireShared : Bool) (d : Dag)
+/-- Sync-marked revert/rollback items `(revCommit, targetLand, ver, entryCommit)` created by `m`
+(or any machine when `ignoreOwner = true`) reachable from `localTip`, ordered by `targetLand`.
+When `requireMainCaughtUp = true` (F-02 fix), requires `localTip` to already include `sharedTip`. -/
+def pendingSyncReverts (ignoreOwner requireShared requireMainCaughtUp : Bool) (d : Dag)
     (sharedTip? : Option CommitId) (localTip : CommitId) (m : MachineId) :
     List (CommitId × CommitId × CommitId × CommitId) :=
-  let raw := (reachSet d localTip).filterMap fun r =>
-    match commitSyncRevertInfo d r with
-    | some (target, creator) =>
-      if !ignoreOwner && creator != m then none
-      else
-        match commitLanding d target with
-        | some (_, ver) =>
-          if requireShared then
-            match sharedTip? with
-            | some sh =>
-              if isAncestor d r sh then
-                match entryCommitOnFirstParent d localTip r with
-                | some entryC => some (r, target, ver, entryC)
-                | none        => none
-              else none
+  let mainOk :=
+    if requireMainCaughtUp then
+      match sharedTip? with
+      | some sh => isAncestor d sh localTip
+      | none    => false
+    else true
+  if !mainOk then []
+  else
+    let raw := (reachSet d localTip).flatMap fun r =>
+      match commitSyncRevertTargets d r with
+      | some (targets, creator) =>
+        if !ignoreOwner && creator != m then []
+        else
+          targets.filterMap fun target =>
+            match commitLanding d target with
+            | some (_, ver) =>
+              if requireShared then
+                match sharedTip? with
+                | some sh =>
+                  if isAncestor d r sh then
+                    match entryCommitOnFirstParent d localTip r with
+                    | some entryC => some (r, target, ver, entryC)
+                    | none        => none
+                  else none
+                | none => none
+              else
+                some (r, target, ver, r)
             | none => none
-          else
-            some (r, target, ver, r)
-        | none => none
-    | none => none
-  raw.foldl (fun acc item => insByTarget item acc) []
+      | none => []
+    raw.foldl (fun acc item => insByTarget item acc) []
 
 theorem mem_insByTarget (item : CommitId × CommitId × CommitId × CommitId) :
     ∀ (xs : List (CommitId × CommitId × CommitId × CommitId)) x,
@@ -229,41 +280,49 @@ theorem mem_insByTarget (item : CommitId × CommitId × CommitId × CommitId) :
       · intro h; rcases h with rfl | rfl | h2; exact Or.inr (Or.inl rfl); exact Or.inl rfl; exact Or.inr (Or.inr h2)
       · intro h; rcases h with rfl | rfl | h2; exact Or.inr (Or.inl rfl); exact Or.inl rfl; exact Or.inr (Or.inr h2)
 
-theorem mem_pendingSyncReverts_iff {ignoreOwner requireShared : Bool} {d : Dag}
+theorem foldl_insByTarget_mem {item : CommitId × CommitId × CommitId × CommitId} :
+    ∀ (rs acc : List (CommitId × CommitId × CommitId × CommitId)),
+      item ∈ rs.foldl (fun acc it => insByTarget it acc) acc ↔ item ∈ rs ∨ item ∈ acc := by
+  intro rs
+  induction rs with
+  | nil => intro acc; simp
+  | cons it rest ih =>
+    intro acc; simp only [List.foldl_cons, ih, mem_insByTarget, List.mem_cons]
+    constructor
+    · intro h; rcases h with h1 | rfl | h2; exact Or.inl (Or.inr h1); exact Or.inl (Or.inl rfl); exact Or.inr h2
+    · intro h; rcases h with (rfl | h1) | h2; exact Or.inr (Or.inl rfl); exact Or.inl h1; exact Or.inr (Or.inr h2)
+
+theorem mem_pendingSyncReverts_iff {ignoreOwner requireShared requireMainCaughtUp : Bool} {d : Dag}
     {sh? : Option CommitId} {tip : CommitId} {m : MachineId}
     {item : CommitId × CommitId × CommitId × CommitId} :
-    item ∈ pendingSyncReverts ignoreOwner requireShared d sh? tip m ↔
-    item ∈ (reachSet d tip).filterMap (fun r =>
-      match commitSyncRevertInfo d r with
-      | some (target, creator) =>
-        if !ignoreOwner && creator != m then none
-        else match commitLanding d target with
-          | some (_, ver) =>
-            if requireShared then
-              match sh? with
-              | some sh =>
-                if isAncestor d r sh then
-                  match entryCommitOnFirstParent d tip r with
-                  | some entryC => some (r, target, ver, entryC)
-                  | none        => none
-                else none
-              | none => none
-            else some (r, target, ver, r)
-          | none => none
-      | none => none) := by
+    item ∈ pendingSyncReverts ignoreOwner requireShared requireMainCaughtUp d sh? tip m ↔
+    (if requireMainCaughtUp then match sh? with | some sh => isAncestor d sh tip | none => false else true) = true ∧
+    item ∈ (reachSet d tip).flatMap (fun r =>
+      match commitSyncRevertTargets d r with
+      | some (targets, creator) =>
+        if !ignoreOwner && creator != m then []
+        else
+          targets.filterMap fun target =>
+            match commitLanding d target with
+            | some (_, ver) =>
+              if requireShared then
+                match sh? with
+                | some sh =>
+                  if isAncestor d r sh then
+                    match entryCommitOnFirstParent d tip r with
+                    | some entryC => some (r, target, ver, entryC)
+                    | none        => none
+                  else none
+                | none => none
+              else some (r, target, ver, r)
+            | none => none
+      | none => []) := by
   unfold pendingSyncReverts; dsimp only
-  generalize ((reachSet d tip).filterMap _) = raw
-  have hfold : ∀ (rs acc : List (CommitId × CommitId × CommitId × CommitId)),
-      item ∈ rs.foldl (fun acc it => insByTarget it acc) acc ↔ item ∈ rs ∨ item ∈ acc := by
-    intro rs
-    induction rs with
-    | nil => intro acc; simp
-    | cons it rest ih =>
-      intro acc; simp only [List.foldl_cons, ih, mem_insByTarget, List.mem_cons]
-      constructor
-      · intro h; rcases h with h1 | rfl | h2; exact Or.inl (Or.inr h1); exact Or.inl (Or.inl rfl); exact Or.inr h2
-      · intro h; rcases h with (rfl | h1) | h2; exact Or.inr (Or.inl rfl); exact Or.inl h1; exact Or.inr (Or.inr h2)
-  rw [hfold raw []]; simp
+  cases hm : (if requireMainCaughtUp then match sh? with | some sh => isAncestor d sh tip | none => false else true) with
+  | false => simp
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, true_and]
+    rw [foldl_insByTarget_mem]; simp
 
 /-! ## Prefix invariance lemmas for history queries -/
 
@@ -298,8 +357,7 @@ theorem firstParentChain_lt {d : Dag} (hwf : DagWf d) {c x : CommitId}
 theorem firstParentChain_last (d : Dag) (c : CommitId) :
     (firstParentChain d c).getLast? = some c := by
   cases c with
-  | zero =>
-    unfold firstParentChain firstParentChainFuel; rfl
+  | zero => unfold firstParentChain firstParentChainFuel; rfl
   | succ k =>
     unfold firstParentChain firstParentChainFuel
     cases firstParent d (k + 1) with
@@ -314,17 +372,12 @@ theorem foldl_liveVersionStep_fst (naive : Bool) (d : Dag) (ch : ChangeId) (ver 
   | nil => simp at hlast
   | cons x rest ih =>
     cases rest with
-    | nil =>
-      simp at hlast
-      subst hlast
-      rfl
-    | cons y ys =>
-      simp only [List.foldl_cons]
-      exact ih _ (by simpa using hlast)
+    | nil => simp at hlast; subst hlast; rfl
+    | cons y ys => simp only [List.foldl_cons]; exact ih _ (by simpa using hlast)
 
 theorem landingCommitsFor_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hp : DagPrefix d1 d2)
-    {tip ver : CommitId} (htip : tip < d1.length) :
-    landingCommitsFor d2 tip ver = landingCommitsFor d1 tip ver := by
+    {tip : CommitId} {ch : ChangeId} {ver : CommitId} (htip : tip < d1.length) :
+    landingCommitsFor d2 tip ch ver = landingCommitsFor d1 tip ch ver := by
   unfold landingCommitsFor
   rw [reachSet_prefix hwf1 hp htip]
   apply List.filter_congr
@@ -332,21 +385,27 @@ theorem landingCommitsFor_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hp : DagPrefix
   have hle : c ≤ tip := isAncestor_le hwf1 ((mem_reachSet hwf1).1 hc)
   rw [commitLanding_prefix hp (Nat.lt_of_le_of_lt hle htip)]
 
-theorem commitRevertVersion_prefix {d1 d2 : Dag} (hp : DagPrefix d1 d2)
-    {c : CommitId} (hc : c < d1.length)
-    (htarget : ∀ t, commitRevertTarget d1 c = some t → t < d1.length) :
-    commitRevertVersion d2 c = commitRevertVersion d1 c := by
-  unfold commitRevertVersion
-  rw [commitRevertTarget_prefix hp hc]
-  cases h : commitRevertTarget d1 c with
-  | none => rfl
-  | some t =>
-    dsimp only [Option.bind]
-    exact commitLanding_prefix hp (htarget t h)
-
-/-- Every revert commit in `d` points to a target `< d.length`. -/
+/-- Every revert/rollback target named by a commit in `d` is `< d.length`. -/
 def RevertTargetsLt (d : Dag) : Prop :=
-  ∀ c t, c < d.length → commitRevertTarget d c = some t → t < d.length
+  ∀ c t, c < d.length → t ∈ commitRevertTargets d c → t < d.length
+
+private theorem list_any_congr_h {α : Type} {l : List α} {f g : α → Bool}
+    (h : ∀ x ∈ l, f x = g x) : l.any f = l.any g := by
+  induction l with
+  | nil => rfl
+  | cons a xs ih =>
+    simp only [List.any_cons, h a (List.Mem.head _), ih (fun x hx => h x (List.Mem.tail _ hx))]
+
+theorem isCommitLive_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hp : DagPrefix d1 d2)
+    {tip l : CommitId} (htip : tip < d1.length) :
+    isCommitLive d2 tip l = isCommitLive d1 tip l := by
+  unfold isCommitLive
+  rw [isAncestor_prefix hwf1 hp htip, reachSet_prefix hwf1 hp htip]
+  congr 2
+  apply list_any_congr_h
+  intro r hr
+  have hrlt := Nat.lt_of_le_of_lt (isAncestor_le hwf1 ((mem_reachSet hwf1).1 hr)) htip
+  rw [commitRevertTargets_prefix hp hrlt]
 
 theorem stepNewCommits_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hp : DagPrefix d1 d2)
     {prev? : Option CommitId} {cur : CommitId} (hcur : cur < d1.length)
@@ -361,12 +420,22 @@ theorem stepNewCommits_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hp : DagPrefix d1
     intro x _
     rw [isAncestor_prefix hwf1 hp (hprev prev rfl)]
 
-private theorem list_any_congr_h {α : Type} {l : List α} {f g : α → Bool}
-    (h : ∀ x ∈ l, f x = g x) : l.any f = l.any g := by
-  induction l with
-  | nil => rfl
-  | cons a xs ih =>
-    simp only [List.any_cons, h a (List.Mem.head _), ih (fun x hx => h x (List.Mem.tail _ hx))]
+theorem prevCommitLive_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hp : DagPrefix d1 d2)
+    {prev? : Option CommitId} {t : CommitId}
+    (hprev : ∀ p, prev? = some p → p < d1.length) :
+    prevCommitLive d2 prev? t = prevCommitLive d1 prev? t := by
+  unfold prevCommitLive
+  cases prev? with
+  | none => rfl
+  | some prev => exact isCommitLive_prefix hwf1 hp (hprev prev rfl)
+
+theorem validBatchRevertTarget_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hp : DagPrefix d1 d2)
+    {prev? : Option CommitId} {newCs : List CommitId} {ch : ChangeId} {ver t : CommitId}
+    (ht : t < d1.length) (hprev : ∀ p, prev? = some p → p < d1.length) :
+    validBatchRevertTarget d2 prev? newCs ch ver t =
+      validBatchRevertTarget d1 prev? newCs ch ver t := by
+  unfold validBatchRevertTarget
+  rw [commitLanding_prefix hp ht, prevCommitLive_prefix hwf1 hp hprev]
 
 theorem liveVersionStep_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hrt1 : RevertTargetsLt d1)
     (hp : DagPrefix d1 d2) (naive : Bool) (ch : ChangeId) (ver : CommitId)
@@ -378,68 +447,61 @@ theorem liveVersionStep_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hrt1 : RevertTar
   have hnew : stepNewCommits d2 prev? cur = stepNewCommits d1 prev? cur :=
     stepNewCommits_prefix hwf1 hp hcur hprev
   have hmemLt : ∀ x ∈ stepNewCommits d1 prev? cur, x < d1.length := by
-    intro x hx
-    unfold stepNewCommits at hx
+    intro x hx; unfold stepNewCommits at hx
     cases prev? with
-    | none =>
-      exact Nat.lt_of_le_of_lt (isAncestor_le hwf1 ((mem_reachSet hwf1).1 hx)) hcur
-    | some p =>
+    | none => exact Nat.lt_of_le_of_lt (isAncestor_le hwf1 ((mem_reachSet hwf1).1 hx)) hcur
+    | some _ =>
       rw [List.mem_filter] at hx
       exact Nat.lt_of_le_of_lt (isAncestor_le hwf1 ((mem_reachSet hwf1).1 hx.1)) hcur
-  dsimp only
-  rw [hnew]
+  dsimp only at hprev ⊢; rw [hnew]
   have h1 : (stepNewCommits d1 prev? cur).any (fun l =>
       commitLanding d2 l == some (ch, ver) &&
       !(stepNewCommits d1 prev? cur).any (fun r =>
-        commitRevertTarget d2 r == some l ||
-        (commitRevertVersion d2 r == some (ch, ver) && isAncestor d2 l r))) =
+        (commitRevertTargets d2 r).any (fun t =>
+          validBatchRevertTarget d2 prev? (stepNewCommits d1 prev? cur) ch ver t &&
+          (t == l || isAncestor d2 l r)))) =
     (stepNewCommits d1 prev? cur).any (fun l =>
       commitLanding d1 l == some (ch, ver) &&
       !(stepNewCommits d1 prev? cur).any (fun r =>
-        commitRevertTarget d1 r == some l ||
-        (commitRevertVersion d1 r == some (ch, ver) && isAncestor d1 l r))) := by
-    apply list_any_congr_h
-    intro l hl
+        (commitRevertTargets d1 r).any (fun t =>
+          validBatchRevertTarget d1 prev? (stepNewCommits d1 prev? cur) ch ver t &&
+          (t == l || isAncestor d1 l r)))) := by
+    apply list_any_congr_h; intro l hl
     rw [commitLanding_prefix hp (hmemLt l hl)]
-    congr 2
-    apply list_any_congr_h
-    intro r hr
+    congr 2; apply list_any_congr_h; intro r hr
     have hrlt := hmemLt r hr
-    rw [commitRevertTarget_prefix hp hrlt,
-        commitRevertVersion_prefix hp hrlt (fun t ht => hrt1 r t hrlt ht),
+    rw [commitRevertTargets_prefix hp hrlt]
+    apply list_any_congr_h; intro t ht
+    rw [validBatchRevertTarget_prefix hwf1 hp (hrt1 r t hrlt ht) hprev,
         isAncestor_prefix hwf1 hp hrlt]
   have h2 : (if naive then
-      (stepNewCommits d1 prev? cur).any fun r => commitRevertVersion d2 r == some (ch, ver)
+      (stepNewCommits d1 prev? cur).any fun r =>
+        (commitRevertTargets d2 r).any (fun t => commitLanding d2 t == some (ch, ver))
     else
       (stepNewCommits d1 prev? cur).any fun r =>
-        match commitRevertTarget d2 r with
-        | some t => commitLanding d2 t == some (ch, ver) && !(stepNewCommits d1 prev? cur).contains t
-        | none   => false) =
+        (commitRevertTargets d2 r).any (fun t =>
+          commitLanding d2 t == some (ch, ver) &&
+          !(stepNewCommits d1 prev? cur).contains t &&
+          prevCommitLive d2 prev? t)) =
     (if naive then
-      (stepNewCommits d1 prev? cur).any fun r => commitRevertVersion d1 r == some (ch, ver)
+      (stepNewCommits d1 prev? cur).any fun r =>
+        (commitRevertTargets d1 r).any (fun t => commitLanding d1 t == some (ch, ver))
     else
       (stepNewCommits d1 prev? cur).any fun r =>
-        match commitRevertTarget d1 r with
-        | some t => commitLanding d1 t == some (ch, ver) && !(stepNewCommits d1 prev? cur).contains t
-        | none   => false) := by
+        (commitRevertTargets d1 r).any (fun t =>
+          commitLanding d1 t == some (ch, ver) &&
+          !(stepNewCommits d1 prev? cur).contains t &&
+          prevCommitLive d1 prev? t)) := by
     cases naive with
     | true =>
-      simp only [↓reduceIte]
-      apply list_any_congr_h
-      intro r hr
-      have hrlt := hmemLt r hr
-      rw [commitRevertVersion_prefix hp hrlt (fun t ht => hrt1 r t hrlt ht)]
+      simp only [↓reduceIte]; apply list_any_congr_h; intro r hr
+      have hrlt := hmemLt r hr; rw [commitRevertTargets_prefix hp hrlt]
+      apply list_any_congr_h; intro t ht; rw [commitLanding_prefix hp (hrt1 r t hrlt ht)]
     | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      apply list_any_congr_h
-      intro r hr
-      have hrlt := hmemLt r hr
-      rw [commitRevertTarget_prefix hp hrlt]
-      cases ht : commitRevertTarget d1 r with
-      | none => rfl
-      | some t =>
-        dsimp only
-        rw [commitLanding_prefix hp (hrt1 r t hrlt ht)]
+      simp only [Bool.false_eq_true, ↓reduceIte]; apply list_any_congr_h; intro r hr
+      have hrlt := hmemLt r hr; rw [commitRevertTargets_prefix hp hrlt]
+      apply list_any_congr_h; intro t ht
+      rw [commitLanding_prefix hp (hrt1 r t hrlt ht), prevCommitLive_prefix hwf1 hp hprev]
   rw [h1, h2]
 
 theorem liveVersion_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hrt1 : RevertTargetsLt d1)
@@ -457,15 +519,13 @@ theorem liveVersion_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hrt1 : RevertTargets
     induction xs with
     | nil => intro _ _ _; rfl
     | cons x rest ih =>
-      intro st hxs hst
-      simp only [List.foldl_cons]
-      have hxlt : x < d1.length := hxs x (List.Mem.head _)
+      intro st hxs hst; simp only [List.foldl_cons]
+      have hxlt := hxs x (List.Mem.head _)
       rw [liveVersionStep_prefix hwf1 hrt1 hp naive ch ver st x hxlt hst]
       exact ih _ (fun y hy => hxs y (List.Mem.tail _ hy))
         (fun p hp' => by simp [liveVersionStep] at hp'; subst hp'; exact hxlt)
   rw [hfold (firstParentChain d1 tip) (none, false)
-        (fun x hx => firstParentChain_lt hwf1 htip hx)
-        (fun _ h => by cases h)]
+        (fun x hx => firstParentChain_lt hwf1 htip hx) (fun _ h => by cases h)]
 
 theorem computeLandings_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hrt1 : RevertTargetsLt d1)
     (hp : DagPrefix d1 d2) (naive : Bool) {tip : CommitId} {vs : List CommitId}
@@ -476,21 +536,18 @@ theorem computeLandings_prefix {d1 d2 : Dag} (hwf1 : DagWf d1) (hrt1 : RevertTar
   | nil => rfl
   | cons v rest ih =>
     simp only [List.filterMap_cons]
-    have hvlt : v < d1.length := hvs v (List.Mem.head _)
-    rw [landingCommitsFor_prefix hwf1 hp htip, commitVersionInfo_prefix hp hvlt]
-    cases hcs : (landingCommitsFor d1 tip v).isEmpty with
-    | true =>
-      simp only [↓reduceIte]
-      exact ih (fun x hx => hvs x (List.Mem.tail _ hx))
-    | false =>
-      simp only [Bool.false_eq_true, ↓reduceIte]
-      cases hv : commitVersionInfo d1 v with
-      | none => exact ih (fun x hx => hvs x (List.Mem.tail _ hx))
-      | some info =>
-        rcases info with ⟨ch, seq, owner, base⟩
-        dsimp only
-        rw [liveVersion_prefix hwf1 hrt1 hp naive ch v htip]
-        congr 1
-        exact ih (fun x hx => hvs x (List.Mem.tail _ hx))
+    have hvlt := hvs v (List.Mem.head _)
+    rw [commitVersionInfo_prefix hp hvlt]
+    cases hv : commitVersionInfo d1 v with
+    | none => exact ih (fun x hx => hvs x (List.Mem.tail _ hx))
+    | some info =>
+      rcases info with ⟨ch, seq, owner, base⟩
+      dsimp only
+      rw [landingCommitsFor_prefix hwf1 hp htip]
+      cases hcs : (landingCommitsFor d1 tip ch v).isEmpty with
+      | true => simp only [↓reduceIte]; exact ih (fun x hx => hvs x (List.Mem.tail _ hx))
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, liveVersion_prefix hwf1 hrt1 hp naive ch v htip]
+        congr 1; exact ih (fun x hx => hvs x (List.Mem.tail _ hx))
 
 end Multi

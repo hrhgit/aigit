@@ -1,18 +1,22 @@
 import AigitFormal.Multi.History
 
 /-!
-# Multi-machine protocol: local center kernel operations
+# Multi-machine protocol: local center kernel operations (Round 2)
 
-Models the local center's behavior including the three kernel extensions in
-`docs/plugins/multi-machine.md`:
-1. `kernelAdvanceShared`: `advance` with `shared = true` moves `m.main` directly to any
-   descendant commit without creating a merge commit, accepting landing/revert trailers.
-2. `reconcileChangesOnMain`: landing records (`cachedLandings`) are derived purely from trunk
-   history (`computeLandings`) for versions present in `knownVersions`, closing owner changes
-   that become live-landed and reopening `landed`-closed changes whose landing is no longer live.
-3. `doLocalPublish`, `doLocalClose`, `kernelLandVersion`, `kernelRevertLanding`,
-   `doLocalGitCommit`: local center operations (idempotent landing requests, revert with
-   conflict reporting for `抢输`, plain git commits on `main`).
+Matches the real `crates/aigit-core` kernel (`docs/plugins/multi-machine.md`,
+`crates/aigit-core/src/publish/mod.rs`, `store/history.rs`, `store/history_batch.rs`,
+`queue/rollback.rs`, `queue/candidate.rs`, `advance.rs`):
+
+* **Landing does NOT close changes** (Rule 4 / F-10): `reconcileChangesOnMain` only recomputes
+  `cachedLandings` and reopens `landed`-closed changes when no live landing remains; closing as
+  `.landed` is a separate workdir action (`doLocalClose m ch .landed`).
+* **Unified commit-level revert** (Rule 3 / F-20): `kernelRevertLanding` checks only commit-level
+  `isCommitLive`, identically for human and legacy sync reverts.
+* **Unified rollback** (Rule 1 / F-08): `kernelRollback` restores `target`'s tree in one commit
+  carrying all commit-live landings in `(target..main]` as `Aigit-Revert` trailers, requiring
+  `target` on `firstParentChain`, identically for human and sync rollbacks.
+* **`pre-land` gating** (Rule 7 / F-07): `preLandBlocksRollback` can block `kernelRollback` and
+  `kernelRevertLanding`.
 -/
 
 namespace Multi
@@ -47,26 +51,40 @@ def upsertRemoteSheet (sheets : List (MachineId × RemoteSheet)) (m : MachineId)
 def listsIntersect [BEq α] (xs ys : List α) : Bool :=
   xs.any (fun x => ys.contains x)
 
+/-! ## Outcomes of kernel revert and rollback requests -/
+
+inductive RevertRes where
+  | ok (s : State)
+  | conflict (files : List FileId)
+  | preLandBlocked
+  | noop
+
+inductive RollbackRes where
+  | ok (s : State)
+  | preLandBlocked
+  | noop
+
 /-! ## Local center kernel operations -/
 
-/-- Recompute `cachedLandings` from `ms.main` and `ms.knownVersions`, closing owner's open
-changes that became live-landed and reopening `landed`-closed changes whose landing is no longer
-live (e.g., after a revert). -/
-def reconcileChangesOnMain (cfg : Cfg) (d : Dag) (m : MachineId) (ms : MachineState) :
+/-- Recompute `cachedLandings` from `ms.main` and `ms.knownVersions`, and reopen `landed`-closed
+changes whose landing is no longer live. Does NOT auto-close open changes (Rule 4 / F-10). -/
+def reconcileChangesOnMain (cfg : Cfg) (d : Dag) (ms : MachineState) :
     MachineState :=
   let landings := computeLandings cfg.naiveDoubleLandRevert d ms.main ms.knownVersions
   let changes' := ms.changes.map fun e =>
-    let nowLive := landings.any fun r => r.change == e.id && r.live
     match e.closed with
-    | none =>
-      if e.owner == m && nowLive then { e with closed := some .landed } else e
+    | none => e
     | some .landed =>
+      let nowLive :=
+        if cfg.literalCloseOnlyKnown then
+          landings.any fun r => r.change == e.id && r.live
+        else
+          changeHasAnyTrunkLiveLanding cfg.naiveDoubleLandRevert d ms.main e.id
       if !nowLive then { e with closed := none } else e
     | some .closed => e
   { ms with cachedLandings := landings, changes := changes' }
 
-/-- Publish a new version locally on machine `m` (opening a new change owned by `m`, or adding
-a new version to an open change owned by `m`; `base` must be in `m.main`'s history). -/
+/-- Publish a new version locally on machine `m` (rejects already-closed changes, Rule 4). -/
 def doLocalPublish (cfg : Cfg) (s : State) (m : MachineId) (ch : ChangeId) (base : CommitId)
     (edits : List (FileId × Val)) : State :=
   let ms := s.machines m
@@ -78,7 +96,7 @@ def doLocalPublish (cfg : Cfg) (s : State) (m : MachineId) (ch : ChangeId) (base
       let node : CommitNode := { parents := [base], kind := .version ch 1 m, tree := newTree }
       let (dag', verId) := internCommit s.dag node
       let e : ChangeEntry := { id := ch, owner := m, closed := none, latest := verId, nextVerSeq := 1 }
-      let ms' := reconcileChangesOnMain cfg dag' m
+      let ms' := reconcileChangesOnMain cfg dag'
         { ms with changes := upsertChange ms.changes e
                   knownVersions := appendUnique ms.knownVersions verId }
       { s with dag := dag', machines := updMachine s.machines m ms' }
@@ -89,25 +107,29 @@ def doLocalPublish (cfg : Cfg) (s : State) (m : MachineId) (ch : ChangeId) (base
         let node : CommitNode := { parents := [base], kind := .version ch seq' m, tree := newTree }
         let (dag', verId) := internCommit s.dag node
         let e' := { e with latest := verId, nextVerSeq := seq' }
-        let ms' := reconcileChangesOnMain cfg dag' m
+        let ms' := reconcileChangesOnMain cfg dag'
           { ms with changes := upsertChange ms.changes e'
                     knownVersions := appendUnique ms.knownVersions verId }
         { s with dag := dag', machines := updMachine s.machines m ms' }
 
-/-- Explicitly close an open change on machine `m` (reason `closed`). -/
-def doLocalClose (s : State) (m : MachineId) (ch : ChangeId) : State :=
+/-- Explicitly close an open change on machine `m` (`reason = .landed` by owning workdir after
+landing, matching `crates/aigit/src/workdir/done.rs`; or `reason = .closed` on any machine). -/
+def doLocalClose (cfg : Cfg) (s : State) (m : MachineId) (ch : ChangeId)
+    (reason : CloseReason) : State :=
   let ms := s.machines m
   match findChange ms.changes ch with
   | some e =>
     if e.closed.isSome then s
+    else if reason == .landed &&
+        (e.owner != m || !changeHasLiveLanding cfg.naiveDoubleLandRevert s.dag ms.main ms.knownVersions ch) then
+      s
     else
-      let ms' := { ms with changes := upsertChange ms.changes { e with closed := some .closed } }
+      let ms' := { ms with changes := upsertChange ms.changes { e with closed := some reason } }
       { s with machines := updMachine s.machines m ms' }
   | none => s
 
-/-- Simplified local landing request (`enqueue land ver`): merges cleanly → lands immediately;
-conflicts → rejected and recorded in `reqLog`; duplicate at same `main` or already live-landed
-is a no-op. Can land another machine's change if its version is in `ms.knownVersions`. -/
+/-- Simplified local landing request (`enqueue land ver`): merges cleanly → lands immediately
+without closing the change; conflicts → rejected and recorded in `reqLog`. -/
 def kernelLandVersion (cfg : Cfg) (s : State) (m : MachineId) (ver : CommitId) : State :=
   let ms := s.machines m
   if !ms.knownVersions.contains ver then s
@@ -154,22 +176,22 @@ def kernelLandVersion (cfg : Cfg) (s : State) (m : MachineId) (ver : CommitId) :
                 let (dag', landId) := internCommit s.dag node
                 let rec' : ReqRecord := { ver := ver, mainAt := ms.main, outcome := .landed landId }
                 let ms1 := { ms with main := landId, reqLog := ms.reqLog ++ [rec'] }
-                let ms2 := reconcileChangesOnMain cfg dag' m ms1
+                let ms2 := reconcileChangesOnMain cfg dag' ms1
                 { s with dag := dag', machines := updMachine s.machines m ms2 }
 
-/-- Revert a live landing commit `landCommit` on machine `m`. Returns `(state', none)` on clean
-revert (or no-op if not live), or `(s, some conflictFiles)` if blocked by a later commit. -/
+/-- Revert a commit-live landing commit `landCommit` on machine `m` (Rule 3: unified commit-level
+check for human and sync alike; Rule 7: gated by `preLandBlocksRollback`). -/
 def kernelRevertLanding (cfg : Cfg) (s : State) (m : MachineId) (landCommit : CommitId)
-    (syncBy : Option MachineId) : State × Option (List FileId) :=
+    (syncBy : Option MachineId) : RevertRes :=
   let ms := s.machines m
   match commitLanding s.dag landCommit, firstParent s.dag landCommit with
-  | some (ch, ver), some lp =>
-    if !ms.knownVersions.contains ver then (s, none)
-    else if !isCommitLive s.dag ms.main landCommit then (s, none)
-    else if syncBy.isNone && !liveVersion cfg.naiveDoubleLandRevert s.dag ms.main ch ver then (s, none)
+  | some (_, ver), some lp =>
+    if !ms.knownVersions.contains ver then .noop
+    else if !isCommitLive s.dag ms.main landCommit then .noop
+    else if ms.preLandBlocksRollback then .preLandBlocked
     else
       match merge3Tree (treeOf s.dag landCommit) (treeOf s.dag lp) (treeOf s.dag ms.main) with
-      | .conflict files => (s, some files)
+      | .conflict files => .conflict files
       | .ok revertedTree =>
         let node : CommitNode := {
           parents := [ms.main]
@@ -178,9 +200,35 @@ def kernelRevertLanding (cfg : Cfg) (s : State) (m : MachineId) (landCommit : Co
         }
         let (dag', revId) := internCommit s.dag node
         let ms1 := { ms with main := revId }
-        let ms2 := reconcileChangesOnMain cfg dag' m ms1
-        ({ s with dag := dag', machines := updMachine s.machines m ms2 }, none)
-  | _, _ => (s, none)
+        let ms2 := reconcileChangesOnMain cfg dag' ms1
+        .ok { s with dag := dag', machines := updMachine s.machines m ms2 }
+  | _, _ => .noop
+
+/-- Roll back `m.main` to earlier first-parent commit `target` (`enqueue to`), restoring
+`treeOf s.dag target` and marking every commit-live known landing in `(target..m.main]` as
+reverted in a single commit (Rule 1 & Rule 7). Same request for human and sync alike. -/
+def kernelRollback (cfg : Cfg) (s : State) (m : MachineId) (target : CommitId)
+    (syncBy : Option MachineId) : RollbackRes :=
+  let ms := s.machines m
+  if target == ms.main || !(firstParentChain s.dag ms.main).contains target then
+    .noop
+  else if ms.preLandBlocksRollback then
+    .preLandBlocked
+  else
+    let reverts := rollbackTargets s.dag ms.main ms.knownVersions target
+    let targetTree := treeOf s.dag target
+    if targetTree == treeOf s.dag ms.main && reverts.isEmpty then
+      .noop
+    else
+      let node : CommitNode := {
+        parents := [ms.main]
+        kind    := .rollback target reverts syncBy
+        tree    := targetTree
+      }
+      let (dag', rbId) := internCommit s.dag node
+      let ms1 := { ms with main := rbId }
+      let ms2 := reconcileChangesOnMain cfg dag' ms1
+      .ok { s with dag := dag', machines := updMachine s.machines m ms2 }
 
 /-- Plain git commit on machine `m`'s `main` branch (`docs/multi/trunk.md`). -/
 def doLocalGitCommit (cfg : Cfg) (s : State) (m : MachineId) (tag : Nat)
@@ -190,7 +238,7 @@ def doLocalGitCommit (cfg : Cfg) (s : State) (m : MachineId) (tag : Nat)
   let node : CommitNode := { parents := [ms.main], kind := .git m tag none, tree := newTree }
   let (dag', gid) := internCommit s.dag node
   let ms1 := { ms with main := gid }
-  let ms2 := reconcileChangesOnMain cfg dag' m ms1
+  let ms2 := reconcileChangesOnMain cfg dag' ms1
   { s with dag := dag', machines := updMachine s.machines m ms2 }
 
 /-- Kernel `advance` with `shared = true`: moves `m.main` directly to any descendant `target`
@@ -200,7 +248,7 @@ def kernelAdvanceShared (cfg : Cfg) (s : State) (m : MachineId) (target : Commit
   if ms.main == target || !isAncestor s.dag ms.main target then s
   else
     let ms1 := { ms with main := target }
-    let ms2 := reconcileChangesOnMain cfg s.dag m ms1
+    let ms2 := reconcileChangesOnMain cfg s.dag ms1
     { s with machines := updMachine s.machines m ms2 }
 
 end Multi

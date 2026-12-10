@@ -1,33 +1,31 @@
 /-!
-# Multi-machine protocol (`docs/multi/`): core data types and content model
+# Multi-machine protocol (`docs/multi/`): core data types and content model (Round 2)
 
 Models the git-based multi-machine sync design (`docs/multi/README.md`, `trunk.md`,
-`remote.md`, `versions.md`, `facts.md`, `testing.md`, `docs/plugins/multi-machine.md`):
+`remote.md`, `versions.md`, `facts.md`, `testing.md`, `docs/plugins/multi-machine.md`)
+faithfully against the real kernel (`crates/aigit-core`) and sync program (`aigit-multi`):
 
 * **Commit DAG** (`Dag`): append-only list of `CommitNode`s indexed by `CommitId := Nat`,
   where `0` is `init` and every newly created commit has parents strictly smaller than its id.
-  Commit kinds cover the five git commit roles (`land`, `revert` with optional sync marker
-  carrying the creating machine id, 2-parent `merge`, plain `git` commit on `main` with
-  optional forged trailer for Question 2, and 1-parent `version` commit), plus root `init`.
-* **Content & 3-way merge**: each commit carries a deterministic per-file `Tree`
-  (`List (FileId × Val)`, absent files default to `0`). Standard per-file 3-way merge
-  `merge3Tree` is pure and deterministic: same inputs yield the same result, reverting a
-  landing restores prior file values so merges succeed, and landing the same version twice
-  merges cleanly with one copy of the content.
-* **Machines**: each machine has its local center (`main`, `changes`, `knownVersions`,
-  `cachedLandings`, `reqLog`, `sheetSeq`, `online`, `forgotten`) and its ephemeral sync
-  daemon state (`sync : SyncTmp`), which holds ONLY copies/scratch (`lastShared`,
-  `pulledSheets`, `pendingMerge`, `mainConflict`) and is wiped completely by `killSync`.
-* **Remote**: `shared : Option CommitId` (append-only unless force-pushed/reset), per-machine
-  `sheets` (`active` status sheet with `seq` and `syncedShared`, or `forgotten`), and
-  `versionRefs`.
-* **`Cfg`**: all switches default to `false` (the fixed protocol); individual switches restore
-  faulty variants or the original draft rules for `Counter.lean` and `CounterQuestions.lean`.
+  Commit kinds cover `init`, `version`, `land`, `revert` (single target), `rollback` (restores
+  target tree and reverts a list of landings in one commit, with optional sync marker carrying
+  the creating machine id), 2-parent `merge`, and plain `git` commit (optional forged trailer).
+* **Content & 3-way merge**: deterministic per-file `Tree` (`List (FileId × Val)`, absent files
+  default to `0`) and pure `merge3Tree`.
+* **Machines**: local center (`main`, `changes`, `knownVersions`, `cachedLandings`, `reqLog`,
+  `online`, `forgotten`, `preLandBlocksRollback`) + persistent sync refs (`site`, `sheetSeq`,
+  `selfSheetCopy`, `selfSheetSeen`, `seenSheets`, `acceptedSheets`, `dupMachine`) + ephemeral
+  in-memory sync scratch (`sync : SyncTmp`, wiped completely by `killSync`).
+* **Remote**: `shared : Option CommitId`, per-machine `sheets` (`active` with `seq`/`site`/
+  `syncedShared`/`changes`/`landed`, or `forgotten` with `seq`), and `versionRefs`.
+* **`Cfg`**: all switches default to `false` (fixed protocol); individual switches restore faulty
+  or unfixed variants for `Counter*.lean`.
 -/
 
 namespace Multi
 
 abbrev MachineId := Nat
+abbrev SiteId    := Nat
 abbrev ChangeId  := Nat
 abbrev CommitId  := Nat
 abbrev FileId    := Nat
@@ -120,9 +118,11 @@ inductive CommitKind where
   | version (change : ChangeId) (verSeq : Nat) (owner : MachineId)
   /-- Landing commit created by a center for `(change, ver)`. -/
   | land (change : ChangeId) (ver : CommitId) (byMachine : MachineId)
-  /-- Revert commit targeting a landing commit `target`; `syncBy = some m` marks an automatic
-  lost-race revert created by machine `m`'s sync program (`none` = human `aigit revert`). -/
+  /-- Single-landing revert commit (`none` = human `aigit revert`; `some m` = legacy sync). -/
   | revert (target : CommitId) (syncBy : Option MachineId)
+  /-- Rollback commit restoring `target`'s tree and reverting `reverts` in one commit
+  (`none` = human `aigit revert --to`; `some m` = sync lost-race rollback). -/
+  | rollback (target : CommitId) (reverts : List CommitId) (syncBy : Option MachineId)
   /-- Two-parent merge commit joining shared trunk (`p1`) and a machine's trunk (`p2`). -/
   | merge (byMachine : MachineId)
   /-- Plain git commit on `main` (optionally carrying forged trailers for Question 2). -/
@@ -142,7 +142,7 @@ abbrev Dag := List CommitNode
 def initNode : CommitNode := { parents := [], kind := .init, tree := [] }
 def initDag : Dag := [initNode]
 
-/-! ## Per-machine center, status sheet, remote, and sync daemon state -/
+/-! ## Per-machine center, status sheet, remote, and sync state -/
 
 /-- Why a change was closed (`docs/multi/versions.md`: `landed` reopens on revert, `closed` does not). -/
 inductive CloseReason where
@@ -186,51 +186,78 @@ structure ReqRecord where
   outcome : ReqOutcome
 deriving Repr, DecidableEq
 
-/-- Entry for one change inside a machine's status sheet (`docs/multi/remote.md`). -/
-inductive SheetEntry where
-  /-- Change is open on its owner machine; `ver` is its latest version commit. -/
-  | latest (ver : CommitId)
-  /-- Change landed locally on its owner machine as `landCommit`, not yet confirmed on shared trunk. -/
-  | landing (landCommit : CommitId)
+/-- One entry in `StatusSheet.landed`: landing commit `landCommit` of `(change, ver)`. -/
+structure LandedSheetEntry where
+  landCommit : CommitId
+  change     : ChangeId
+  ver        : CommitId
 deriving Repr, DecidableEq
 
-/-- Status sheet written by one machine to `refs/aigit/machines/<machine>`. -/
+/-- Status sheet written by one machine to `refs/aigit/machines/<machine>` (`docs/multi/remote.md`). -/
 structure StatusSheet where
   seq          : Nat
-  /-- Latest shared trunk commit this machine has synced (`mergeBase main lastShared`). -/
+  /-- Identifies host + repo path (`<hostname>:<path>`) for `duplicate_machine` detection (F-06). -/
+  site         : SiteId := 0
+  /-- Latest shared trunk commit synced when writing this sheet (`mergeBase main lastShared`). -/
   syncedShared : CommitId
   /-- This machine's local trunk tip (informational). -/
   main         : CommitId
-  entries      : List (ChangeId × SheetEntry)
+  /-- Open changes owned by this machine: `(change, latestVer)`. -/
+  changes      : List (ChangeId × CommitId) := []
+  /-- Own landings whose version refs remain on remote, indexed by landing commit. -/
+  landed       : List LandedSheetEntry := []
 deriving Repr, DecidableEq
 
-/-- Value of a machine's status-sheet ref on the remote (`active` or `forgotten`). -/
+/-- Value of a machine's status-sheet ref on the remote (`active` or `forgotten`, both with `seq`). -/
 inductive RemoteSheet where
   | active (sheet : StatusSheet)
-  | forgotten
+  | forgotten (seq : Nat)
 deriving Repr, DecidableEq
+
+def RemoteSheet.seq : RemoteSheet → Nat
+  | .active sh    => sh.seq
+  | .forgotten sq => sq
+
+def RemoteSheet.isForgotten : RemoteSheet → Bool
+  | .forgotten _ => true
+  | .active _    => false
 
 /-- Ephemeral state held ONLY by the sync program in memory; wiped completely by `killSync`. -/
 structure SyncTmp where
-  lastShared   : Option CommitId := none
-  pulledSheets : List (MachineId × RemoteSheet) := []
-  pendingMerge : Option CommitId := none
-  mainConflict : Bool := false
+  lastShared     : Option CommitId := none
+  pendingMerge   : Option CommitId := none
+  mainConflict   : Bool := false
+  preLandBlocked : Bool := false
+  rolledBackOnce : Bool := false
 deriving Repr, DecidableEq
 
 def SyncTmp.empty : SyncTmp := {}
 
-/-- Full state of one machine: local center + ephemeral sync program state. -/
+/-- Full state of one machine: local center + persistent sync refs + ephemeral sync scratch. -/
 structure MachineState where
-  main           : CommitId := 0
-  changes        : List ChangeEntry := []
-  knownVersions  : List CommitId := []
-  cachedLandings : List LandingRec := []
-  reqLog         : List ReqRecord := []
-  sheetSeq       : Nat := 0
-  online         : Bool := true
-  forgotten      : Bool := false
-  sync           : SyncTmp := {}
+  main                  : CommitId := 0
+  changes               : List ChangeEntry := []
+  knownVersions         : List CommitId := []
+  cachedLandings        : List LandingRec := []
+  reqLog                : List ReqRecord := []
+  /-- Repo identity (`<hostname>:<path>`), distinguishes clones colliding on `MachineId` (F-06). -/
+  site                  : SiteId := 0
+  /-- Persistent monotonic seq high-water mark (recovered from self copy or remote on pull). -/
+  sheetSeq              : Nat := 0
+  /-- Persistent local copy of own last pushed sheet (`refs/aigit/remote/<r>/machines/<self>`). -/
+  selfSheetCopy         : Option RemoteSheet := none
+  /-- Last remote value observed for own sheet ref (expected value for `--force-with-lease` CAS). -/
+  selfSheetSeen         : Option RemoteSheet := none
+  /-- Persistent `seen` sheets (`refs/aigit/remote/<r>/seen/machines/<peer>`): mirrors remote presence. -/
+  seenSheets            : List (MachineId × RemoteSheet) := []
+  /-- Persistent `accepted` sheets (`refs/aigit/remote/<r>/machines/<peer>`): seq-monotonic, survives kill/reset. -/
+  acceptedSheets        : List (MachineId × RemoteSheet) := []
+  online                : Bool := true
+  forgotten             : Bool := false
+  dupMachine            : Bool := false
+  /-- Whether a configured `aigit.preLand` check currently blocks revert/rollback (F-07). -/
+  preLandBlocksRollback : Bool := false
+  sync                  : SyncTmp := {}
 deriving Repr, DecidableEq
 
 /-- A version ref published on the remote: `refs/aigit/v/<change>/<ver>` (owned by `owner`). -/
@@ -251,37 +278,49 @@ deriving Repr, DecidableEq
 enabling a toggle reproduces a broken design variant or an unfixed draft rule in `Counter*.lean`. -/
 structure Cfg where
   /-- Counterexample 1: move local `main` to the merge commit BEFORE pushing it to remote. -/
-  advanceBeforePush       : Bool := false
+  advanceBeforePush                : Bool := false
   /-- Counterexample 2: keep machine's own first-parent line on `advance` (wrap shared in a merge). -/
-  keepOwnFirstParent      : Bool := false
+  keepOwnFirstParent               : Bool := false
   /-- Counterexample 3: close remote changes whenever their version ref is absent from remote. -/
-  closeByVersionRef       : Bool := false
+  closeByVersionRef                : Bool := false
   /-- Counterexample 4: ignore status-sheet `seq` when receiving a sheet (stale sheet overwrites). -/
-  ignoreSheetSeq          : Bool := false
+  ignoreSheetSeq                   : Bool := false
   /-- Counterexample 5: do not re-enqueue versions reverted by lost-race (`抢输`). -/
-  skipReenqueue           : Bool := false
-  /-- Question 1 (draft rule): naive "any revert of any landing of `v` later on first-parent line
-  reverts `v`" without checking whether landing & revert are a self-contained pair in `New_i`. -/
-  naiveDoubleLandRevert   : Bool := false
-  /-- Question 3 hole 1: re-enqueue sync-reverted versions even before the revert is in `shared`. -/
-  reenqueueBeforeShared   : Bool := false
+  skipReenqueue                    : Bool := false
+  /-- Question 1 (draft rule): naive revert rule without in-batch self-cancellation. -/
+  naiveDoubleLandRevert            : Bool := false
+  /-- Question 3 hole 1: re-enqueue sync-reverted versions before the revert is in `shared`. -/
+  reenqueueBeforeShared            : Bool := false
   /-- Question 3 hole 2: sync-revert marker lacks machine id (other machines also re-enqueue it). -/
-  ignoreSyncOwner         : Bool := false
-  /-- Question 3 hole 3: rely only on kernel's same-`mainAt` dedup instead of checking request
-  history after the revert entered shared trunk. -/
-  dedupOnlySameMain       : Bool := false
-  /-- Question 4 hole 1: never close a remote change while its sheet entry says `landing`. -/
-  neverCloseOnLanding     : Bool := false
-  /-- Question 4 hole 2: optimistically omit `landing` from the status sheet before push succeeds. -/
-  optimisticOmitLanding   : Bool := false
+  ignoreSyncOwner                  : Bool := false
+  /-- Question 3 hole 3: rely only on kernel's same-`mainAt` dedup. -/
+  dedupOnlySameMain                : Bool := false
+  /-- Question 4 hole 1: never close a remote change while its sheet lists it in `landed`. -/
+  neverCloseOnLanding              : Bool := false
+  /-- Question 4 hole 2: optimistically omit unshared landings from `sheet.landed`. -/
+  optimisticOmitLanding            : Bool := false
   /-- Question 4 hole 3: close absent remote changes without checking `syncedShared` / unseen reverts. -/
-  closeWithoutSharedCheck : Bool := false
+  closeWithoutSharedCheck          : Bool := false
+  /-- Round 2 / F-01: legacy one-by-one revert lost-race (reproduces Path 3a & 3b deadlock). -/
+  oneByOneRevert                   : Bool := false
+  /-- Round 2 / F-02: re-enqueue without checking `isAncestor sh ms.main`. -/
+  reenqueueWithoutMainCatchup      : Bool := false
+  /-- Round 2 / Rule 6 (R6-1, Review 1.7): absent-from-sheet close checks only `knownVersions`. -/
+  literalCloseOnlyKnown            : Bool := false
+  /-- Round 2 / Rule 6 (R6-2): if `ch` has reverted entries in `landed`, never fall through to close. -/
+  literalCloseStayOnRevertedLanded : Bool := false
+  /-- Round 2 / Rule 6 (R6-3): close `.landed` if ANY `landed` entry is live (even if another is unshared). -/
+  literalCloseAnyLandedEntry       : Bool := false
+  /-- Round 2 / F-06: disable `site` check and `--force-with-lease` CAS on status sheet push. -/
+  ignoreSiteAndCas                 : Bool := false
+  /-- Round 2 / `remote.md` (`keepDays = 0`): drop shared landings from `sheet.landed` once in `syncedShared`. -/
+  keepDaysZero                     : Bool := false
 deriving Repr, DecidableEq
 
-/-- Whole multi-machine system state. -/
+/-- Whole multi-machine system state. Each machine `m` starts with distinct `site := m`. -/
 structure State where
   dag      : Dag := initDag
-  machines : MachineId → MachineState := fun _ => {}
+  machines : MachineId → MachineState := fun m => { site := m }
   remote   : RemoteState := {}
 
 def initState : State := {}
@@ -302,11 +341,12 @@ theorem updMachine_other {f : MachineId → MachineState} {m x : MachineId} {ms 
 /-! ## Adversary actions (local, sync micro-steps, and faults) -/
 
 inductive Act where
-  -- Local center actions
+  -- Local center / workdir actions
   | localPublish (m : MachineId) (ch : ChangeId) (base : CommitId) (edits : List (FileId × Val))
-  | localClose (m : MachineId) (ch : ChangeId)
+  | localClose (m : MachineId) (ch : ChangeId) (reason : CloseReason := .closed)
   | localLand (m : MachineId) (ver : CommitId)
   | localRevert (m : MachineId) (landCommit : CommitId)
+  | localRollback (m : MachineId) (target : CommitId)
   | localGitCommit (m : MachineId) (tag : Nat) (edits : List (FileId × Val))
   -- Sync program micro-steps (one round broken into individually interleavable actions)
   | syncAsk (m : MachineId)
@@ -317,15 +357,20 @@ inductive Act where
   | syncReceiveVersions (m : MachineId)
   | syncCloseRemote (m : MachineId)
   | syncReenqueueReverted (m : MachineId)
-  -- Faults and adversarial remote events
+  -- Faults, environment toggles, and adversarial remote events
   | killSync (m : MachineId)
   | setOnline (m : MachineId) (online : Bool)
+  | setPreLandBlock (m : MachineId) (blocked : Bool)
   | resetRemote
   | forcePushRemote (target : CommitId)
   | remoteDirectCommit (parent : CommitId) (tag : Nat) (edits : List (FileId × Val))
       (forged : Option ForgedTrailer := none)
   | forgetMachine (target : MachineId)
-  | deliverStaleSheet (m : MachineId) (other : MachineId) (sheet : StatusSheet)
+  | reinstallMachine (m : MachineId)
+  | deliverStaleSheet (m : MachineId) (other : MachineId) (rs : RemoteSheet)
+  | loseSelfSeq (m : MachineId)
+  | dupSitePush (target : MachineId) (otherSite : SiteId)
+      (changes : List (ChangeId × CommitId)) (expected : Option RemoteSheet)
 deriving Repr, DecidableEq
 
 end Multi
