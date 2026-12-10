@@ -173,12 +173,23 @@ fn f14_daemon_all_rejected_does_not_busy_spin() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // 只数碰远端的命令：空转时狂刷的是 ls-remote 和 push。不走内置 git 库
+    // （AIGIT_NO_LIB=1）时，每 100ms 问一次中心本身就起很多 git 进程，
+    // 那不是空转，数总进程数在那种方式下不成立。
     let gits = collect_git_trace(&trace_dir);
+    let mut by_cmd = std::collections::BTreeMap::<&str, usize>::new();
+    for g in &gits {
+        *by_cmd.entry(g.as_str()).or_default() += 1;
+    }
+    eprintln!("f14 git procs: {} {by_cmd:?}", gits.len());
+    let remote_calls: usize = ["ls-remote", "push", "fetch"]
+        .iter()
+        .map(|c| by_cmd.get(c).copied().unwrap_or(0))
+        .sum();
     assert!(
-        gits.len() < 60,
-        "daemon busy-spun on rejected push: {} git procs ({:?})",
-        gits.len(),
-        &gits[..gits.len().min(20)]
+        remote_calls < 16,
+        "daemon busy-spun on rejected push: {remote_calls} remote calls of {} git procs ({by_cmd:?})",
+        gits.len()
     );
 }
 
