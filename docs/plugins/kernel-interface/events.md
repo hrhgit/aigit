@@ -29,7 +29,7 @@
 | `reverted` | 改动号 | 一次落地被撤回 | `entry`（对应撤回或退回条目号，外部撤回时为 `null`）、`landing`（被撤回的落地提交）、`version`、`main`（撤回提交）、`reopened`（bool，是否因此重开）、`who` |
 | `rejected` | `land`/`revert` 为改动号；`rollback` 为 `null` | 条目被拒 | `entry`、`kind`、`version`、`reason`、`detail`（见下节） |
 | `noop` | 同上 | 内容已在主干里或已被撤回 | `entry`、`kind`、`version`、`reason`（`"empty"`）、`detail`（`main`；撤回另带 `reverts`，退回另带 `to`） |
-| `canceled` | 同上 | 条目被取消（`cancel`、`close` 取消排着的 `land` 条目，或 `pass` 发现更新版本顶替） | `entry`、`kind`、`version`、`reason`（`"canceled"`\|`"closed"`\|`"replaced"`） |
+| `canceled` | 同上 | 条目被取消（`cancel`、`close` 取消排着的 `land` 条目，或 `pass` 发现更新版本顶替） | `entry`、`kind`、`version`、`reason`（`"canceled"`\|`"closed"`\|`"replaced"`）；有附加信息时（如 `reason: "replaced"`）附带 `detail`（`{"by","version"}` 或 `{"landed","version"}`） |
 | `closed` | 改动号 | 改动关闭 | `reason`（关闭原因） |
 | `main_advanced` | `null` | 主干变化 | `from`、`to`、`rewritten`（仅绕过 aigit 改主干引用时为 `true`）、`external`（第一父提交线上新增的非落地提交数；头一次撤回与退回提交不算；`rewritten` 为 `true` 时为 `null`） |
 | `dir_connected` | `null` | `op: "connect"` 记下工作目录接上中心 | `dir`（工作目录绝对路径）、`branch`（分支短名，分离 HEAD 为 `null`）、`machine`（中心机器号）；传入 `dir_id` 时另带 `dir_id` |

@@ -1,6 +1,6 @@
 # 写请求与 `expect`
 
-全部 7 个写请求（`publish`、`close`、`enqueue`、`cancel`、`verdict`、`advance`、`connect`）。每种写按内容幂等，不再认 `request_id`；顶层必填 `"protocol": 2` 和 `"op"`，不认识的参数、类型不对或旧参数一律报 `usage`。条件写统一经 `expect` 对象。
+全部 7 个写请求（`publish`、`close`、`enqueue`、`cancel`、`verdict`、`advance`、`connect`）。每种写按内容幂等，不再认 `request_id`；顶层必填 `"protocol": 2` 和 `"op"`，不认识的参数、类型不对或旧参数（含写请求传 `on_disk`）一律报 `usage`。条件写统一经 `expect` 对象。
 
 ## `publish`
 
@@ -14,7 +14,6 @@
 | `title` | string | 否 | 提交首行 | 改动标题（后续版非空时更新 `changes.title`） |
 | `dir` | object \| null | 否 | `null` | 工作目录对象，允许键 `machine`/`path`/`git_dir`/`id`（各为 string \| null） |
 | `head` | string \| null | 否 | `null` | 工作目录当时的 `HEAD` 提交号（空串视作 `null`） |
-| `on_disk` | bool | 否 | `false` | 截断回答里的 `opened_seq` 到 `events_durable`、不刷盘 |
 
 回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。
 
@@ -46,7 +45,7 @@
 
 `land` 与 `revert` 不支持任何 `expect` 键（可省略或写 `null`/`{}`）。
 
-回答：单个 20 键条目对象（同 `reads.md` 的 `queue` 单条，不包 `entries`）。若该版已被外部直接落地且库里无对应队列行，返回合成 `landed` 条目（`entry: null`、`attempts: 0`、`candidate` 与 `main` 均为该落地提交）。
+回答：单个 20 键条目对象（同 `reads.md` 的 `queue` 单条，不包 `entries`）。若该版已被外部直接落地且库里无对应队列行，返回合成 `landed` 条目（`entry: null`、`attempts: 0`、`candidate` 为该落地提交、`main` 为落地提交的第一父[落地前主干，根提交为 `null`]、`who` 取 `landings` 表所记作者）。
 
 会报的错码：`protocol`、`usage`、`invalid`、`not_found`、`closed`、`replaced`（`data: {"by","version"}` 或 `{"landed","version"}`）、`reverted`（`data: {"landing","by"}`）、`changed`（`data: {"main"}`）、`empty`、`not_on_main`（`data: {"to","main"}`）、`bad_name`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
@@ -111,7 +110,7 @@
 | `dir_id` | 非空 string \| null | 否 | `null` | 工作目录编号 |
 | `branch` | 非空 string \| null | 否 | `null` | 分支名（分离 HEAD 为 `null`） |
 
-回答：`{"seq": i64}`（`dir_connected` 事件序号，已落盘）。会报的错码：`protocol`、`usage`、`db`、`io`。
+回答：`{"seq": i64}`（`dir_connected` 事件序号，已落盘）。会报的错码：`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `expect` 条件写细则
 

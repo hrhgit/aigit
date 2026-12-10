@@ -48,7 +48,7 @@
 
 - `changes`：改动数组。按 `ids` 查时按问的顺序一项一个；找不到或写法不对的项为 `{"id":<原值>,"ok":false,"error","message","data"?}` 不连累其余项；`ids` 与筛选联用时，已有但不满足筛选条件的改动直接略过。其余查询按 `(created, id)` 升序。
 - `main`（string \| null）：当前主干提交号。
-- `last_event`（i64）：最新事件序号；带 `events` 时为 `min(last_event, max(events_durable, returned_max))`。
+- `last_event`（i64）：快照内最新事件序号（顶层 `on_disk: true` 或 `events.on_disk: true` 时截到 `events_durable`），不小于同回答内任意事件和 `opened_seq` 的序号。
 - `events`、`next`：仅在请求带 `events` 时给出。单个 `ids` 读该改动事件加 `change_id IS NULL` 中心级事件（找不到该改动时仍返回中心级事件），其余读中心全部事件。
 
 `changes[*]` 单项字段（成功项）：
@@ -77,7 +77,7 @@
 
 ## `events`
 
-按序号读事件流（不核对主干，不读 git）。
+按序号读事件流（开头照统一规则核对主干并同步合并规则）。
 
 | 参数 | 类型 | 必填 | 默认值 | 含义 |
 |---|---|---|---|---|
@@ -90,16 +90,17 @@
 
 回答：`{"events": [{"seq","time","kind","change","data"}], "next": i64}`。使用 `kinds`/`exclude` 且返回条数少于 `limit` 时，`next` 越过已落盘的跳过事件（不超过 `events_durable`）。
 
-会报的错码：`protocol`、`usage`（含歧义 `change` 前缀 `data.candidates`）、`invalid`、`not_found`、`db`、`io`。
+会报的错码：`protocol`、`usage`（含歧义 `change` 前缀 `data.candidates`）、`invalid`、`not_found`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `queue`
 
-读队列条目。
+读队列条目。不论列出活跃条目、全部条目还是按 `entry` 查单条，开头均核对主干并先尝试跑一趟 `pass`（队列为空时不拿 `queue.lock`，锁忙或被祖先进程持有时跳过 `pass` 直接读）。
 
 | 参数 | 类型 | 必填 | 默认值 | 含义 |
 |---|---|---|---|---|
 | `all` | bool | 否 | `false` | `false` 只列排着的条目，`true` 含已结束；与 `entry` 互斥 |
-| `entry` | i64 | 否 | 无 | 只查这一条（此时开头会核对主干）；与 `all: true` 互斥 |
+| `entry` | i64 | 否 | 无 | 只查这一条；与 `all: true` 互斥 |
+| `on_disk` | bool | 否 | `false` | 为 `true` 时回答返回前不触发事件落盘（不改变条目结果，也不跳过开场核对与 `pass`） |
 
 回答总是 `{"entries": [...]}`（按 `entry` 查也是单元素数组；列表按 `entry` 升序）。
 
@@ -109,7 +110,7 @@
 
 `checks[*]` 对应当前配置的每个必需检查程序（`hooks/pre-land` 排最先且 `by` 为 `"pre-land"`，后接 `aigit.preLand`），每项固定 9 个键：`by`（string）、`decision`（`pass`\|`fail`\|`pending`\|`null`）、`about`（`candidate`\|`version`\|`null`）、`commit`（string \| null）、`message`（string，无结论为 `""`）、`paths`（string[] \| null）、`auto`（bool）、`infra`（string \| null）、`time`（i64 \| null）。
 
-会报的错码：`protocol`、`usage`、`not_found`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`protocol`、`usage`、`not_found`、`no_main`、`bad_ref`、`git`、`db`、`io`。
 
 ## `merge`
 
@@ -121,9 +122,8 @@
 | `base` | string | 是 | 无 | 基础提交或树号 |
 | `change` | string | 否 | 无 | 改动号或前缀；给定时按已落地有效基线规则算 `base_tree` |
 | `theirs` | 非空 string | 否 | 无 | 对方提交或树号；省略时用当前主干 |
+| `on_disk` | bool | 否 | `false` | 为 `true` 时回答返回前不触发事件落盘（不改变合并结果） |
 
-回答：
-- 带 `theirs`（4 键）：`theirs_tree`、`base_tree`、`tree`、`conflicts`（string[]）。
-- 省略 `theirs`（6 键）：另含 `main`、`main_tree`（此时 `theirs_tree` 等于 `main_tree`）。
+回答固定 6 键（带与不带 `theirs` 开头均核对主干）：`main`、`main_tree`、`theirs_tree`（省略 `theirs` 时等于 `main_tree`）、`base_tree`、`tree`、`conflicts`（string[]）。
 
 会报的错码：`protocol`、`usage`、`invalid`、`not_found`、`path`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。

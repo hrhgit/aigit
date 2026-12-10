@@ -8,7 +8,7 @@
 
 协议号现为 `2`（顶层必填 `"protocol": 2`，不留旧别名）。命令行经 `aigit request` 原样转发请求给内核：发请求前不做命令行自己的顺手动作（不对齐 `main` 分支、不关已消失目录的改动、不登记事件游标）；回答外层由 `aigit request` 补上 `protocol: 2` 和 `ok: true`（出错时 `ok: false`），并仅为 `main` 补 `mirror`、为 `changes` 补 `dir.gone`（`advance` 推进主干后命令行同步对齐一次 `main` 分支）。
 
-所有请求在顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选的 `warnings`（字符串数组）；没有时不带此键。不认识的参数或 `with`/`expect` 键一律报 `usage`。新增或删改任何接口前先过 `AGENTS.md` 的三问；命令行和内核的固定边界记在 `../../core/kernel-line.md`。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对下表的请求 `op` 与 `aigit.*` 配置键和代码一致。
+所有请求在顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选的 `warnings`（字符串数组）；没有时不带此键。不认识的参数、写请求传 `on_disk`、读请求传 `expect`，或不认识的 `with`/`expect`/`changes.events` 键一律报 `usage`。新增或删改任何接口前先过 `AGENTS.md` 的三问；命令行和内核的固定边界记在 `../../core/kernel-line.md`。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对下表的请求 `op` 与 `aigit.*` 配置键和代码一致。
 
 ## 各页
 
@@ -40,22 +40,11 @@
 
 ## 核对主干、排队与落盘
 
-以下按当前代码逐个请求列出：
+全部 12 个请求统一走三条规则（不再逐请求分情况）：
 
-| `op` | 开头核对主干 / 同步合并规则 | 跑排队（`queue::pass`） | 回答交出前落盘与 `on_disk` |
-|---|---|---|---|
-| `main` | `reconcile`（核对主干并同步规则） | 主干动了且有排着的条目时跑 | `last_event` 刷到 `events_durable`；`on_disk: true` 截断不刷盘 |
-| `changes` | `reconcile`（核对主干并同步规则） | 主干动了且有排着的条目时跑 | `last_event`/`next`/`opened_seq` 刷盘；顶层或 `events.on_disk: true` 截断不刷盘 |
-| `events` | 不核对，不同步规则 | 不跑 | `next` 刷盘；`on_disk: true` 只读已落盘不刷盘 |
-| `queue` | 仅带 `entry` 时 `reconcile`；列表不核对 | 仅带 `entry` 且主干动了且有排着的条目时跑 | 不交事件序号，不刷盘；不接受 `on_disk` |
-| `merge` | 缺 `theirs` 或带 `change` 时 `reconcile`；带 `theirs` 且无 `change` 仅同步规则 | 仅核对分支主干动了且有排着的条目时跑 | 不交事件序号，不刷盘；不接受 `on_disk` |
-| `publish` | `reconcile`（核对主干并同步规则） | 主干动了且有排着的条目时跑 | 按回答里的 `opened_seq` 刷盘（首版刷盘，后续版若 `opened_seq` 已落盘则不刷）；`on_disk: true` 截断 `opened_seq` 不刷盘 |
-| `close` | 同步规则，持 `queue.lock` 跑 `record_main` | 主干动了且有排着的条目时写前跑 | 状态变更或取消条目时 `hand_out` 刷盘；不接受 `on_disk` |
-| `enqueue` | 同步规则，持 `queue.lock` 跑 `record_main` | 写前总是跑，有变更时写后跑 | 有变更 `hand_out` 刷盘，无变更 `ensure_events_durable` 刷盘；不接受 `on_disk` |
-| `cancel` | 同步规则，持 `queue.lock` 跑 `record_main` | 主干动了且有排着的条目时写前跑 | 取消成功时 `hand_out` 刷盘；不接受 `on_disk` |
-| `verdict` | 同步规则，持 `queue.lock` 跑 `record_main` | 写前、写后总是跑 | 不刷盘（回答不含事件序号，未调 `hand_out`）；不接受 `on_disk` |
-| `advance` | 同步规则，持 `queue.lock` 跑 `record_main`（最多 5 轮） | 主干有新提交且有排着的条目时写前跑；推进或已在主干后跑 | `durable_to(last_event)` 刷盘；不接受 `on_disk` |
-| `connect` | 不核对，不同步规则 | 不跑 | `hand_out` 刷盘后返回 `seq`；不接受 `on_disk` |
+1. **开头核对一次主干并同步合并规则**：每个请求开头都查合并规则并与 `refs/aigit/main` 核对一次（`close`/`enqueue`/`cancel`/`verdict`/`advance` 在 `queue.lock` 内核对，其余在锁外核对；长开着的把手在同一进程内主干和规则未变时复用核对结果）。主干动了且队列里有排着的条目时，拿 `queue.lock` 推进一趟排队（`queue::pass`）；放开 `queue.lock` 后补算冲突。
+2. **推进排队**：除主干动了触发开场 `pass` 外，`queue` 每次读之前都会先尝试推进一趟 `pass`（队列为空时不拿 `queue.lock`，锁忙或被祖先进程持有时跳过 `pass` 直接读）；可能改变队列进展的写操作（`enqueue` 新增、换版或命中排着的条目、`verdict`、`advance`）在锁内写完后再推进一趟 `pass`。
+3. **交出回答前按事件水位落盘**：非 `on_disk: true` 的请求在回答返回前，只要库里存在比 `events_durable` 更新的事件（`MAX(events.seq) > events_durable`），就统一以 `PRAGMA synchronous=FULL` 落盘并抬高 `events_durable` 到 `MAX(seq)`；事件已全部落盘的读请求或未产生新事件的写（例如仍需等别的检查程序放行的 `verdict` 或撤回结论）不触发额外落盘，产生新事件的写（含各版 `publish`、发 `waiting` 或触发 `pass` 产生事件的 `verdict`、`connect`、`enqueue`、`cancel`、`close`、`advance`）返回前各落盘一次。`on_disk: true` 只有 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）接受，7 个写请求一律拒收（报 `usage`）：它会跳过返回前的事件落盘，对返回事件或事件序号的请求（`main`、`changes`、`events`）改为只读已落盘内容并将 `last_event`/`next`/`opened_seq` 截到 `events_durable`（`changes` 顶层 `on_disk: true` 或 `events.on_disk: true` 均生效）。
 
 ## 配置（`aigit.*`）
 
