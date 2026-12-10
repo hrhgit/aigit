@@ -182,20 +182,24 @@ fn case9_revert_to_keeps_each_dirs_own_content_only() {
     assert_eq!(lab.read(&repo, "bing.txt"), "bing-init\n");
 
     // w1 keeps ONLY jia-step2 (peeling c1b then c1a cleanly); yi & bing reverted to init.
+    // F40 + F54: c1b (newer by git ancestry) must win deterministically, c1a closes as `closed`,
+    // HEAD reaches main, and zero detached open changes remain.
+    let main_now = lab.main();
     assert_eq!(lab.read(&w1, "jia.txt"), "jia-step2\n");
     assert_eq!(lab.read(&w1, "yi.txt"), "yi-init\n");
     assert_eq!(lab.read(&w1, "bing.txt"), "bing-init\n");
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), main_now);
     let w1_st = lab.ok(&w1, &["status"]);
-    let w1_bound = w1_st["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(w1_bound == c1a || w1_bound == c1b, "{w1_st}");
+    assert_eq!(w1_st["status"]["change"]["id"], c1b.as_str(), "{w1_st}");
+    assert_eq!(show(&lab, &c1a)["change"]["state"], "closed");
+    assert_eq!(show(&lab, &c1a)["change"]["close_reason"], "closed");
+    assert!(open_detached_for_dir(&lab, &w1).is_empty());
 
     // w2 keeps ONLY yi-new.
     assert_eq!(lab.read(&w2, "jia.txt"), "jia-init\n");
     assert_eq!(lab.read(&w2, "yi.txt"), "yi-new\n");
     assert_eq!(lab.read(&w2, "bing.txt"), "bing-init\n");
+    assert_eq!(lab.git(&w2, &["rev-parse", "HEAD"]), main_now);
     assert_eq!(
         lab.ok(&w2, &["status"])["status"]["change"]["id"],
         c2.as_str()
@@ -205,6 +209,7 @@ fn case9_revert_to_keeps_each_dirs_own_content_only() {
     assert_eq!(lab.read(&w3, "jia.txt"), "jia-init\n");
     assert_eq!(lab.read(&w3, "yi.txt"), "yi-init\n");
     assert_eq!(lab.read(&w3, "bing.txt"), "bing-new\n");
+    assert_eq!(lab.git(&w3, &["rev-parse", "HEAD"]), main_now);
     assert_eq!(
         lab.ok(&w3, &["status"])["status"]["change"]["id"],
         c3.as_str()
@@ -214,6 +219,7 @@ fn case9_revert_to_keeps_each_dirs_own_content_only() {
     assert_eq!(lab.read(&w4, "jia.txt"), "jia-init\n");
     assert_eq!(lab.read(&w4, "yi.txt"), "yi-init\n");
     assert_eq!(lab.read(&w4, "bing.txt"), "bing-init\n");
+    assert_eq!(lab.git(&w4, &["rev-parse", "HEAD"]), main_now);
     assert!(lab.ok(&w4, &["status"])["status"].is_null());
 }
 

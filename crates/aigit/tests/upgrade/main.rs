@@ -122,13 +122,19 @@ fn norm_entry(mut v: Value, is_f2: bool) -> Value {
 /// Allowed format 1 -> format 2 `status --no-plugins --json` diffs:
 /// - `workdir` path normalized to `<ROOT>`;
 /// - deprecated `parked` and `carried` removed in format 2;
+/// - `reverted` (`[]`) added in format 2 (verified explicitly before stripping);
 /// - `status.queue` follows `norm_entry`.
 fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
     if let Some(obj) = v.as_object_mut() {
         if let Some(wd) = obj.get("workdir").and_then(Value::as_str) {
             obj.insert("workdir".into(), json!(wd.replace(root, "<ROOT>")));
         }
-        if !is_f2 {
+        if is_f2 {
+            assert!(
+                obj.remove("reverted").is_some_and(|r| r.is_array()),
+                "format 2 status must include `reverted` array"
+            );
+        } else {
             obj.remove("parked");
             obj.remove("carried");
         }

@@ -181,6 +181,27 @@ fn partition_open_changes(
     })
 }
 
+fn survivor_based_on_reverted(
+    center: &Center,
+    open: &[Value],
+    crossed_reverted: &[(String, Value)],
+    survivor_id: &str,
+) -> bool {
+    let Some(lb) = open
+        .iter()
+        .find(|i| i["id"].as_str() == Some(survivor_id))
+        .and_then(|i| i["latest"]["base"].as_str())
+    else {
+        return false;
+    };
+    crossed_reverted
+        .iter()
+        .flat_map(|(_, item)| items(&item["landings"]))
+        .filter(|l| l["reverted"].is_string())
+        .filter_map(|l| l["main_commit"].as_str())
+        .any(|mc| has_crossed(center, mc, lb).unwrap_or(false))
+}
+
 /// Post-crossing settlement (Req 5): runs ONLY in writing paths after `base`
 /// moved and no unresolved merge is active (`merging.is_none() && unresolved.is_empty()`).
 pub(super) fn settle_crossed_reverts(
@@ -210,19 +231,19 @@ pub(super) fn settle_crossed_reverts(
     }
     let crossed_reverted = sort_newest_by_ancestry(center, crossed_reverted, |(l, _)| l);
 
-    let survivor_id = match wd.state.change.clone() {
+    let (survivor_id, was_bound) = match wd.state.change.clone() {
         Some(cur) if open_ids.contains(&cur) => {
             if wd.state.last_landed.take().is_some() {
                 wd.state_dirty.set(true);
             }
-            cur
+            (cur, true)
         }
         _ => {
             let first = &crossed_reverted[0].1;
             let cid = first["id"].as_str().unwrap_or("").to_string();
             rebind_reverted(wd, &cid, first);
             wd.save()?;
-            cid
+            (cid, false)
         }
     };
     let others: Vec<String> = crossed_reverted
@@ -238,6 +259,14 @@ pub(super) fn settle_crossed_reverts(
         for old_cid in others {
             let _ = close_if_still_unlanded(center, &old_cid, "empty")?;
         }
+        wd.save_if_dirty()?;
+        return Ok(None);
+    }
+
+    if others.is_empty()
+        && !(was_bound
+            && survivor_based_on_reverted(center, &open, &crossed_reverted, &survivor_id))
+    {
         wd.save_if_dirty()?;
         return Ok(None);
     }

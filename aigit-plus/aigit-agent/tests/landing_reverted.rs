@@ -90,11 +90,17 @@ fn idle_session_woken_once_when_own_landing_reverted() {
         assert!(!text.contains(bad), "forbidden word {bad} in {text}");
     }
 
-    // Re-running plugins and hooks must NOT repeat the wake or message.
+    // Re-running plugins and hooks must NOT repeat the wake or message, and must not re-land.
     run_plugins(&scene);
     assert_eq!(agy.count(), 0);
+    assert_eq!(
+        fs::read_to_string(scene.dir("a").join("f.txt")).unwrap(),
+        "one\nfrom-a\nthree\n"
+    );
     let stop_again = agy_stop(&scene, "a", "s-a", true, false);
     assert!(Scene::said(&stop_again).is_empty(), "{stop_again}");
+    scene.settle();
+    assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
     // Unrelated dir `b` has no reverted todos.
     assert!(undelivered(&scene, "b").is_empty());
 }
@@ -129,9 +135,9 @@ fn mid_turn_revert_speaks_at_turn_end_listing_reverted_files_only() {
 
     // Subsequent mid-turn tool calls (read and edit on `g.txt`) must NOT interrupt!
     let read_out = scene.read("a", "s1");
-    assert!(!Scene::said(&read_out).contains("被撤回了"), "{read_out}");
+    assert!(Scene::said(&read_out).is_empty(), "{read_out}");
     let edit_g2 = scene.edit("a", "s1", "g.txt", "g-edit-2\n");
-    assert!(!Scene::said(&edit_g2).contains("被撤回了"), "{edit_g2}");
+    assert!(Scene::said(&edit_g2).is_empty(), "{edit_g2}");
     assert!(
         undelivered(&scene, "a").is_empty(),
         "mid-turn must not hang reverted todo before boundary"
@@ -147,12 +153,13 @@ fn mid_turn_revert_speaks_at_turn_end_listing_reverted_files_only() {
         !said.contains("`g.txt`"),
         "must list reverted files only: {said}"
     );
-    // Main still does NOT have `from-l1`.
+    scene.settle();
     assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
 
     // Following Stop without new edits does NOT repeat the todo and still does NOT auto-land.
     let stop2 = scene.stop("a", "s1", Some(0), false);
     assert!(stop2.is_null(), "must not repeat reverted todo: {stop2}");
+    scene.settle();
     assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
 }
 
@@ -273,13 +280,19 @@ fn unchanged_gate_blocks_turn_end_and_commit_until_edited_or_explicit_land() {
         scene.prompt("a", "s1");
         revert_and_deliver(&scene, &l1, "再核对");
         wait_dir_caught_up(&scene, "a");
-        assert_eq!(scene.stop("a", "s1", Some(0), false)["decision"], "block");
+        let stop_b = scene.stop("a", "s1", Some(0), false);
+        assert_eq!(stop_b["decision"], "block", "{stop_b}");
+        assert!(
+            Scene::said(&stop_b).contains("被撤回了：再核对。"),
+            "{stop_b}"
+        );
 
         // Committing unchanged reverted content via git must NOT auto-land.
         scene.prompt("a", "s1");
         scene.git(&scene.dir("a"), &["add", "f.txt"]);
         scene.git(&scene.dir("a"), &["commit", "-qm", "reland confirmed"]);
-        scene.bash("a", "s1", "git commit -m 'reland confirmed'");
+        let bash_out = scene.bash("a", "s1", "git commit -m 'reland confirmed'");
+        assert!(Scene::said(&bash_out).is_empty(), "{bash_out}");
         scene.settle();
         assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
 
@@ -383,13 +396,19 @@ fn no_self_peer_conflict_and_wait_until_crossed_before_telling() {
         "must not warn self as another workdir: {edit_c2}"
     );
 
-    // Once `a` syncs across R1, `Stop` delivers the revert todo.
+    // Once `a` syncs across R1, `a/f.txt` keeps BOTH `from-c1` and `three-more`, and
+    // `Stop` delivers the revert todo naming `f.txt`.
     let synced = scene.aigit(&scene.dir("a"), &["sync"]);
     assert_eq!(synced["ok"], true, "{synced}");
+    assert_eq!(
+        fs::read_to_string(scene.dir("a").join("f.txt")).unwrap(),
+        "one\nfrom-c1\nthree-more\n"
+    );
     let post_stop = scene.stop("a", "s1", Some(0), false);
     assert_eq!(post_stop["decision"], "block", "{post_stop}");
+    let said = Scene::said(&post_stop);
     assert!(
-        Scene::said(&post_stop).contains("被撤回了：暂缓合入。"),
+        said.contains("被撤回了：暂缓合入。") && said.contains("`f.txt`"),
         "{post_stop}"
     );
 }

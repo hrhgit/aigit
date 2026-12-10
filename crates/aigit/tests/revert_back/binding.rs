@@ -80,8 +80,10 @@ fn req2_status_and_dirs_report_reverted_crossed_and_content_states() {
     assert_eq!(st3["reverted"][0]["content"], "removed", "{st3}");
 }
 
-// F16: after `spread` crosses R1, w1 immediately publishes a new version on R1 so
-// (a) `w1` has zero false main conflict and (b) another dir `w2` editing f.txt sees peer conflict!
+// F16: when `w1` has an in-flight change `c2` and `spread` crosses `R1` (reverting `c1`),
+// `spread` MUST publish a fresh version of `c2` on `R1` containing BOTH `c1` and `c2`
+// BEFORE closing `c1`, so `c2` has zero false main conflict AND `w2` editing `c1`'s file
+// immediately detects peer conflict with `c2`!
 #[test]
 fn f16_spread_crossing_revert_publishes_version_for_peer_visibility() {
     let lab = Lab::new("f16-spread-publish");
@@ -96,32 +98,40 @@ fn f16_spread_crossing_revert_publishes_version_for_peer_visibility() {
         .to_string();
     lab.settle();
 
+    // Start in-flight change c2 in w1 on g.txt (based on L1).
+    lab.set_line(&w1, "g.txt", 1, "jia-c2-g");
+    lab.ok(&w1, &["publish"]);
+    let c2 = lab.change(&w1);
+    assert_ne!(c1, c2);
+
     assert!(landed(&lab.ok(&repo, &["revert", &c1])));
     lab.settle();
     let r1 = lab.main();
 
-    // Without running `publish` or `sync` manually in w1, c1 MUST already be attached
-    // with a fresh version based on R1 and ZERO main conflicts.
-    let c1_show = show(&lab, &c1);
-    assert_eq!(c1_show["dir"]["attached"], true, "{c1_show}");
+    // Without running `publish` or `sync` manually in w1:
+    // - c1 is closed ONLY after c2 published v2 on R1 containing f.txt + g.txt;
+    // - c2 has ZERO false main conflicts;
+    // - w2 editing f.txt line 2 detects peer conflict with c2!
+    assert_eq!(show(&lab, &c1)["change"]["state"], "closed");
+    let c2_show = show(&lab, &c2);
+    assert_eq!(c2_show["dir"]["attached"], true, "{c2_show}");
     assert_eq!(
-        c1_show["version"]["base"],
+        c2_show["version"]["base"],
         r1.as_str(),
-        "spread must publish a version on R1: {c1_show}"
+        "F16: spread must publish c2 v2 on R1 before closing c1: {c2_show}"
     );
     let st1 = lab.ok(&w1, &["status"]);
     assert!(
         st1["status"]["conflicts"].as_array().unwrap().is_empty(),
-        "no false main conflict after spread: {st1}"
+        "F16: no false main conflict after spread: {st1}"
     );
 
-    // w2 edits the same line and publishes -> kernel MUST detect peer conflict with c1!
     lab.set_line(&w2, "f.txt", 2, "yi-edit");
     let pub2 = lab.ok(&w2, &["publish"]);
     let conflicts = pub2["status"]["conflicts"].as_array().unwrap();
     assert!(
-        conflicts.iter().any(|c| c["with"] == c1.as_str()),
-        "w2 must see peer conflict with w1's restored c1: {pub2}"
+        conflicts.iter().any(|c| c["with"] == c2.as_str()),
+        "F16: w2 must see peer conflict with c2 on reverted f.txt: {pub2}"
     );
 }
 
