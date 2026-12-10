@@ -64,22 +64,12 @@ fn db_err(e: rusqlite::Error) -> Error {
 
 fn sqlite_uri(path: &Path, query: &str) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    let mut out = String::with_capacity(raw.len() + query.len() + 8);
-    out.push_str("file:");
-    if !raw.starts_with('/') {
-        out.push('/');
-    }
-    for ch in raw.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            '?' => out.push_str("%3f"),
-            '#' => out.push_str("%23"),
-            c => out.push(c),
-        }
-    }
-    out.push('?');
-    out.push_str(query);
-    out
+    let lead = if raw.starts_with('/') { "" } else { "/" };
+    let enc = raw
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    format!("file:{lead}{enc}?{query}")
 }
 
 fn open_readonly(data_dir: &Path) -> Result<Connection> {
@@ -106,15 +96,17 @@ fn open_readonly(data_dir: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+fn table_exists(db: &Connection, name: &str) -> Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+    .map_err(db_err)
+}
+
 fn read_format(db: &Connection) -> Result<Option<String>> {
-    let has_meta: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
-    if !has_meta {
+    if !table_exists(db, "meta")? {
         return Ok(None);
     }
     db.query_row("SELECT value FROM meta WHERE key='format'", [], |r| {
@@ -126,11 +118,8 @@ fn read_format(db: &Connection) -> Result<Option<String>> {
 
 fn locked_error(name: &str, holder: &str, path: &Path) -> Error {
     let msg = format!("中心锁 {name} 正被占用（{holder}），请先停掉正在运行的 aigit 程序再重试");
-    Error::new("locked", msg).with(json!({
-        "lock": name,
-        "holder": holder,
-        "path": path.to_string_lossy(),
-    }))
+    Error::new("locked", msg)
+        .with(json!({"lock": name, "holder": holder, "path": path.to_string_lossy()}))
 }
 
 fn acquire_center_locks(data_dir: &Path, dry_run: bool) -> Result<Vec<LockGuard>> {
@@ -156,14 +145,7 @@ fn acquire_center_locks(data_dir: &Path, dry_run: bool) -> Result<Vec<LockGuard>
 }
 
 fn check_no_active_queue(db: &Connection) -> Result<()> {
-    let has_queue: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queue')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(db_err)?;
-    if !has_queue {
+    if !table_exists(db, "queue")? {
         return Ok(());
     }
     let mut stmt = db
@@ -177,10 +159,8 @@ fn check_no_active_queue(db: &Connection) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
-    if rows
-        .iter()
-        .all(|(_, s)| matches!(s.as_str(), "queued" | "asking" | "landing" | "waiting"))
-    {
+    let is_active = |s: &str| matches!(s, "queued" | "asking" | "landing" | "waiting");
+    if rows.iter().all(|(_, s)| is_active(s)) {
         let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
         let msg = format!(
             "队列里还有 {} 条未结束的条目，先用旧版程序把队列排空或取消（aigit queue ls）",
@@ -191,7 +171,7 @@ fn check_no_active_queue(db: &Connection) -> Result<()> {
     }
     let bad: Vec<String> = rows
         .iter()
-        .filter(|(_, s)| !matches!(s.as_str(), "queued" | "asking" | "landing" | "waiting"))
+        .filter(|(_, s)| !is_active(s))
         .map(|(id, s)| format!("#{id}({s})"))
         .collect();
     err(
@@ -264,18 +244,15 @@ enum MovedHook {
 }
 
 fn parse_chained_orig(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix("orig=\"$hook_dir/\"") else {
-            continue;
-        };
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("orig=\"$hook_dir/\"")?;
         let name = rest.strip_prefix('\'').and_then(|s| s.strip_suffix('\''))?;
-        let ok = !name.is_empty()
+        let safe = !name.is_empty()
             && !name.contains(['/', '\\', '\0'])
             && !matches!(name, "." | "..")
             && name.starts_with(OLD_MOVED_ORIG_PREFIX);
-        return ok.then(|| name.to_string());
-    }
-    None
+        safe.then(|| name.to_string())
+    })
 }
 
 fn inspect_moved_hook(common: &Path, git: &Git) -> Result<MovedHook> {
@@ -370,12 +347,9 @@ fn handle_retired_configs(git: &Git, dry_run: bool) -> Result<(Vec<String>, Vec<
             removed.push(key.clone());
             desc.push(format!("{key}（{reason}）"));
         }
-        let still_external = if dry_run {
-            !was_local && git.config_is_set(&key)?
-        } else {
-            git.config_is_set(&key)?
-        };
-        if still_external {
+        if (dry_run && !was_local && git.config_is_set(&key)?)
+            || (!dry_run && git.config_is_set(&key)?)
+        {
             external.push(key);
         }
     }
@@ -401,7 +375,7 @@ fn format_text(
     steps: &[Value],
     backup: Option<&str>,
     unmapped: &[Value],
-    external_configs: &[String],
+    external: &[String],
     init_text: Option<&str>,
 ) -> String {
     let mut lines = vec![match (from, dry_run) {
@@ -436,10 +410,10 @@ fn format_text(
             ));
         }
     }
-    if !external_configs.is_empty() {
+    if !external.is_empty() {
         lines.push(format!(
             "提示：以下废弃配置项设在仓库外（全局/系统配置），未自动改动：{}",
-            external_configs.join("、")
+            external.join("、")
         ));
     }
     if let Some(b) = backup {
@@ -476,7 +450,7 @@ fn run_already_format_2(
         } else {
             apply_moved_hook(common, &moved_action, dry_run)?
         };
-    let (removed_configs, external_configs, cfg_detail) = handle_retired_configs(&git, dry_run)?;
+    let (removed, external, cfg_detail) = handle_retired_configs(&git, dry_run)?;
     let (init_val, init_text, init_detail) = if dry_run {
         (
             Value::Null,
@@ -499,7 +473,7 @@ fn run_already_format_2(
         step_json("hooks_and_init", !dry_run, init_detail),
         step_json(
             "cleanup_config",
-            !dry_run && !removed_configs.is_empty(),
+            !dry_run && !removed.is_empty(),
             cfg_detail,
         ),
     ];
@@ -509,17 +483,12 @@ fn run_already_format_2(
         &steps,
         backup.as_deref(),
         &[],
-        &external_configs,
+        &external,
         init_text.as_deref(),
     );
-    Ok((
-        json!({
-            "from": 2, "to": 2, "dry_run": dry_run, "already_current": true,
-            "backup": backup, "steps": steps, "removed_configs": removed_configs,
-            "unmapped": [], "rollback": ROLLBACK_TEXT, "init": init_val,
-        }),
-        text,
-    ))
+    let val = json!({"from": 2, "to": 2, "dry_run": dry_run, "already_current": true, "backup": backup,
+        "steps": steps, "removed_configs": removed, "unmapped": [], "rollback": ROLLBACK_TEXT, "init": init_val});
+    Ok((val, text))
 }
 
 fn step_backup_and_cli_meta(
@@ -596,15 +565,12 @@ fn upgrade_from_1(
         return run_already_format_2(common, dir, main, dry_run, session);
     }
     check_no_active_queue(&ro)?;
-    let mut steps = vec![step_json(
-        "check",
-        !dry_run,
-        if dry_run {
-            "格式为 1，全部中心锁空闲，队列无未结束条目"
-        } else {
-            "格式为 1，已拿住全部 6 把中心锁，队列无未结束条目"
-        },
-    )];
+    let check_msg = if dry_run {
+        "格式为 1，全部中心锁空闲，队列无未结束条目"
+    } else {
+        "格式为 1，已拿住全部 6 把中心锁，队列无未结束条目"
+    };
+    let mut steps = vec![step_json("check", !dry_run, check_msg)];
     let backup_str = step_backup_and_cli_meta(&ro, &data_dir, dry_run, &mut steps)?;
     drop(ro);
 
@@ -635,7 +601,7 @@ fn upgrade_from_1(
         ),
     ));
     let hook_note = apply_moved_hook(common, &inspect_moved_hook(common, &git)?, dry_run)?;
-    let (removed_configs, external_configs, cfg_detail) = handle_retired_configs(&git, dry_run)?;
+    let (removed, external, cfg_detail) = handle_retired_configs(&git, dry_run)?;
     drop(locks);
 
     let (init_val, init_text, init_detail) = if dry_run {
@@ -656,17 +622,13 @@ fn upgrade_from_1(
         &steps,
         Some(&backup_str),
         &unmapped,
-        &external_configs,
+        &external,
         init_text.as_deref(),
     );
-    Ok((
-        json!({
-            "from": 1, "to": 2, "dry_run": dry_run, "already_current": false,
-            "backup": backup_str, "steps": steps, "removed_configs": removed_configs,
-            "unmapped": unmapped, "rollback": ROLLBACK_TEXT, "kernel": kernel, "init": init_val,
-        }),
-        text,
-    ))
+    let val = json!({"from": 1, "to": 2, "dry_run": dry_run, "already_current": false,
+        "backup": backup_str, "steps": steps, "removed_configs": removed,
+        "unmapped": unmapped, "rollback": ROLLBACK_TEXT, "kernel": kernel, "init": init_val});
+    Ok((val, text))
 }
 
 /// `aigit init --upgrade [--dry-run] [--main <branch>]`.
@@ -684,8 +646,7 @@ pub(crate) fn run(
             "这个仓库还没有 aigit 中心，不需要升级；建新中心请运行 aigit init",
         );
     }
-    let fmt = read_format(&open_readonly(&data_dir)?)?;
-    match fmt.as_deref() {
+    match read_format(&open_readonly(&data_dir)?)?.as_deref() {
         Some("2") => run_already_format_2(&common, dir, main, dry_run, session),
         Some("1") => upgrade_from_1(&common, dir, main, dry_run, session),
         Some(v) if !v.is_empty() => err(

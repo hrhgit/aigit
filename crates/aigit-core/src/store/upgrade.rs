@@ -16,89 +16,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
 
-const F1_TABLES: &[&str] = &[
-    "asked",
-    "changes",
-    "claims",
-    "conflicts",
-    "diffs",
-    "dropped",
-    "events",
-    "landings",
-    "merges",
-    "meta",
-    "origins",
-    "queue",
-    "queue_holders",
-    "queue_hook_answers",
-    "requests",
-    "reverted",
-    "reverts",
-    "rollbacks",
-    "stale",
-    "versions",
-    "withdrawn_requests",
-];
-const F2_TABLES: &[&str] = &[
-    "changes",
-    "conflicts",
-    "diffs",
-    "events",
-    "landings",
-    "merges",
-    "meta",
-    "queue",
-    "reverted",
-    "stale",
-    "verdicts",
-    "versions",
-];
-const DROPPED_F1_TABLES: &[&str] = &[
-    "requests",
-    "asked",
-    "withdrawn_requests",
-    "claims",
-    "dropped",
-    "queue_holders",
-    "queue_hook_answers",
-    "reverts",
-    "rollbacks",
-];
-const KERNEL_META_KEYS: &[&str] = &[
-    "format",
-    "machine",
-    "last_main",
-    "merge_rules",
-    "events_durable",
-];
-const RETIRED_META_KEYS: &[&str] = &[
-    "dir_meta_migrated",
-    "queue_durable",
-    "spread_gen",
-    "spread_owed",
-    "told_dropped",
-    "told_dropped_hook",
-    "dropped_check",
-];
-const CACHE_SCHEMAS: &[(&str, &[&str])] = &[
-    (
-        "conflicts",
-        &["a", "b", "a_version", "b_version", "paths", "since"],
-    ),
-    ("stale", &["id", "change_id"]),
-    (
-        "merges",
-        &[
-            "rules",
-            "base",
-            "ours",
-            "theirs",
-            "tree",
-            "conflicts",
-            "time",
-        ],
-    ),
-    ("diffs", &["a", "b", "paths", "links", "kinds", "time"]),
+const F1_TABLES: &str = "asked changes claims conflicts diffs dropped events landings merges meta \
+    origins queue queue_holders queue_hook_answers requests reverted reverts rollbacks stale \
+    versions withdrawn_requests";
+const F2_TABLES: &str =
+    "changes conflicts diffs events landings merges meta queue reverted stale verdicts versions";
+const DROPPED_F1_TABLES: &str = "requests asked withdrawn_requests claims dropped queue_holders queue_hook_answers reverts rollbacks";
+const KERNEL_META_KEYS: &str = "format machine last_main merge_rules events_durable";
+const RETIRED_META_KEYS: &str = "dir_meta_migrated queue_durable spread_gen spread_owed told_dropped told_dropped_hook dropped_check";
+const CACHE_SCHEMAS: &[(&str, &str)] = &[
+    ("conflicts", "a b a_version b_version paths since"),
+    ("stale", "id change_id"),
+    ("merges", "rules base ours theirs tree conflicts time"),
+    ("diffs", "a b paths links kinds time"),
 ];
 
 type RevertsMap = BTreeMap<i64, (String, Option<String>)>;
@@ -120,6 +50,10 @@ type OldQueueRow = (
     i64,
 );
 
+fn has_word(list: &str, word: &str) -> bool {
+    list.split_ascii_whitespace().any(|w| w == word)
+}
+
 fn is_cli_meta_key(key: &str) -> bool {
     matches!(key, "branch_note" | "spread_seen")
         || key.starts_with("branch_seen:")
@@ -140,22 +74,12 @@ fn is_known_f2_pair(outcome: &str, reason: &str) -> bool {
 
 fn sqlite_uri(path: &Path, query: &str) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    let mut out = String::with_capacity(raw.len() + query.len() + 8);
-    out.push_str("file:");
-    if !raw.starts_with('/') {
-        out.push('/');
-    }
-    for ch in raw.chars() {
-        match ch {
-            '%' => out.push_str("%25"),
-            '?' => out.push_str("%3f"),
-            '#' => out.push_str("%23"),
-            c => out.push(c),
-        }
-    }
-    out.push('?');
-    out.push_str(query);
-    out
+    let lead = if raw.starts_with('/') { "" } else { "/" };
+    let enc = raw
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    format!("file:{lead}{enc}?{query}")
 }
 
 /// Open `state.db` without mutating it or creating `-wal`/`-shm` files.
@@ -198,11 +122,9 @@ fn table_columns(db: &Connection, table: &str) -> Result<Vec<String>> {
 
 fn table_counts(db: &Connection, tables: &[String]) -> Result<BTreeMap<String, i64>> {
     let mut map = BTreeMap::new();
-    for table in tables {
-        let n: i64 = db.query_row(&format!("SELECT COUNT(*) FROM \"{table}\""), [], |r| {
-            r.get(0)
-        })?;
-        map.insert(table.clone(), n);
+    for t in tables {
+        let n: i64 = db.query_row(&format!("SELECT COUNT(*) FROM \"{t}\""), [], |r| r.get(0))?;
+        map.insert(t.clone(), n);
     }
     Ok(map)
 }
@@ -259,13 +181,12 @@ fn inspect_format_1(db: &Connection) -> Result<()> {
 }
 
 fn inspect_meta_keys(db: &Connection) -> Result<Vec<String>> {
-    let mut remove = Vec::new();
-    let mut unknown = Vec::new();
+    let (mut remove, mut unknown) = (Vec::new(), Vec::new());
     for key in column::<String>(db, "SELECT key FROM meta ORDER BY key", [])? {
-        if KERNEL_META_KEYS.contains(&key.as_str()) {
+        if has_word(KERNEL_META_KEYS, &key) {
             continue;
         }
-        if is_cli_meta_key(&key) || RETIRED_META_KEYS.contains(&key.as_str()) {
+        if is_cli_meta_key(&key) || has_word(RETIRED_META_KEYS, &key) {
             remove.push(key);
         } else {
             unknown.push(key);
@@ -289,25 +210,31 @@ fn load_subtables(
 ) -> Result<(RevertsMap, RollbacksMap)> {
     let mut rev = BTreeMap::new();
     if tables.contains("reverts") {
-        let cols: BTreeSet<String> = table_columns(db, "reverts")?.into_iter().collect();
-        let sql = if cols.contains("who") {
-            "SELECT entry, landing, who FROM reverts"
+        let who = if table_columns(db, "reverts")?.iter().any(|c| c == "who") {
+            "who"
         } else {
-            "SELECT entry, landing, NULL FROM reverts"
+            "NULL"
         };
-        for (e, l, w) in rows::<(i64, String, Option<String>)>(db, sql, [])? {
+        for (e, l, w) in rows::<(i64, String, Option<String>)>(
+            db,
+            &format!("SELECT entry, landing, {who} FROM reverts"),
+            [],
+        )? {
             rev.insert(e, (l, w));
         }
     }
     let mut rb = BTreeMap::new();
     if tables.contains("rollbacks") {
-        let cols: BTreeSet<String> = table_columns(db, "rollbacks")?.into_iter().collect();
-        let sql = if cols.contains("who") {
-            "SELECT entry, target, upto, who FROM rollbacks"
+        let who = if table_columns(db, "rollbacks")?.iter().any(|c| c == "who") {
+            "who"
         } else {
-            "SELECT entry, target, upto, NULL FROM rollbacks"
+            "NULL"
         };
-        for (e, t, u, w) in rows::<(i64, String, String, Option<String>)>(db, sql, [])? {
+        for (e, t, u, w) in rows::<(i64, String, String, Option<String>)>(
+            db,
+            &format!("SELECT entry, target, upto, {who} FROM rollbacks"),
+            [],
+        )? {
             rb.insert(e, (t, u, w));
         }
     }
@@ -317,16 +244,14 @@ fn load_subtables(
 fn check_no_active_queue(db: &Connection) -> Result<()> {
     let active: Vec<(i64, String)> = rows(
         db,
-        "SELECT id, state FROM queue WHERE state NOT IN ('landed', 'rejected', 'canceled', 'noop') ORDER BY id",
+        "SELECT id, state FROM queue WHERE state NOT IN ('landed','rejected','canceled','noop') ORDER BY id",
         [],
     )?;
     if active.is_empty() {
         return Ok(());
     }
-    if active
-        .iter()
-        .all(|(_, s)| matches!(s.as_str(), "queued" | "asking" | "landing" | "waiting"))
-    {
+    let is_active = |s: &str| matches!(s, "queued" | "asking" | "landing" | "waiting");
+    if active.iter().all(|(_, s)| is_active(s)) {
         let ids: Vec<i64> = active.iter().map(|(id, _)| *id).collect();
         let msg = format!(
             "队列里还有 {} 条未结束的条目，先用旧版程序把队列排空或取消（aigit queue ls）",
@@ -337,7 +262,7 @@ fn check_no_active_queue(db: &Connection) -> Result<()> {
     }
     let bad: Vec<String> = active
         .iter()
-        .filter(|(_, s)| !matches!(s.as_str(), "queued" | "asking" | "landing" | "waiting"))
+        .filter(|(_, s)| !is_active(s))
         .map(|(id, s)| format!("#{id}({s})"))
         .collect();
     err(
@@ -350,7 +275,7 @@ fn check_no_active_queue(db: &Connection) -> Result<()> {
 }
 
 fn convert_queue_row(
-    row: OldQueueRow,
+    r: OldQueueRow,
     reverts_map: &RevertsMap,
     rollbacks_map: &RollbacksMap,
     unmapped: &mut Vec<Value>,
@@ -370,7 +295,7 @@ fn convert_queue_row(
         enqueued,
         updated,
         files,
-    ) = row;
+    ) = r;
     let (rev, rb) = (reverts_map.get(&id), rollbacks_map.get(&id));
     if rev.is_some() && rb.is_some() {
         return err(
@@ -378,26 +303,18 @@ fn convert_queue_row(
             format!("队列记录 #{id} 同时出现在 reverts 和 rollbacks 表里"),
         );
     }
-    let kind = if rev.is_some() {
-        "revert".to_string()
-    } else if rb.is_some() {
-        "rollback".to_string()
-    } else {
-        raw_kind
+    let kind = match (rev.is_some(), rb.is_some()) {
+        (true, _) => "revert".to_string(),
+        (_, true) => "rollback".to_string(),
+        _ => raw_kind,
     };
     if !matches!(kind.as_str(), "land" | "revert" | "rollback") {
         return err("upgrade", format!("队列记录 #{id} 有不认识的种类 {kind:?}"));
     }
-    if kind == "revert" && rev.is_none() {
+    if (kind == "revert" && rev.is_none()) || (kind == "rollback" && rb.is_none()) {
         return err(
             "upgrade",
-            format!("撤回队列记录 #{id} 在 reverts 表里缺少对应记录"),
-        );
-    }
-    if kind == "rollback" && rb.is_none() {
-        return err(
-            "upgrade",
-            format!("退回队列记录 #{id} 在 rollbacks 表里缺少对应记录"),
+            format!("队列记录 #{id}（{kind}）缺少子表对应记录"),
         );
     }
     if !is_known_f2_pair(&state, &reason) {
@@ -410,6 +327,9 @@ fn convert_queue_row(
             json!({"entry": id, "kind": kind, "state": state, "reason": reason, "note": note}),
         );
     }
+    let who = rev
+        .and_then(|(_, w)| w.clone())
+        .or_else(|| rb.and_then(|(_, _, w)| w.clone()));
     Ok(QueueEntry {
         id,
         kind,
@@ -418,9 +338,7 @@ fn convert_queue_row(
         reverts: rev.map(|(l, _)| l.clone()),
         target: rb.map(|(t, _, _)| t.clone()),
         upto: rb.map(|(_, u, _)| u.clone()),
-        who: rev
-            .and_then(|(_, w)| w.clone())
-            .or_else(|| rb.and_then(|(_, _, w)| w.clone())),
+        who,
         message,
         files,
         enqueued,
@@ -461,8 +379,7 @@ fn inspect_queue(
     );
     let raw_rows: Vec<OldQueueRow> = rows(db, &sql, [])?;
     let mut seen_ids = BTreeSet::new();
-    let mut converted = Vec::with_capacity(raw_rows.len());
-    let mut unmapped = Vec::new();
+    let (mut converted, mut unmapped) = (Vec::with_capacity(raw_rows.len()), Vec::new());
     for raw in raw_rows {
         seen_ids.insert(raw.0);
         converted.push(convert_queue_row(
@@ -472,27 +389,30 @@ fn inspect_queue(
             &mut unmapped,
         )?);
     }
-    let orphan_rev: Vec<i64> = reverts_map
-        .keys()
-        .copied()
-        .filter(|id| !seen_ids.contains(id))
-        .collect();
-    if !orphan_rev.is_empty() {
-        return err(
-            "upgrade",
-            format!("reverts 表里有找不到对应队列记录的条目：{orphan_rev:?}"),
-        );
-    }
-    let orphan_rb: Vec<i64> = rollbacks_map
-        .keys()
-        .copied()
-        .filter(|id| !seen_ids.contains(id))
-        .collect();
-    if !orphan_rb.is_empty() {
-        return err(
-            "upgrade",
-            format!("rollbacks 表里有找不到对应队列记录的条目：{orphan_rb:?}"),
-        );
+    for (name, orphan) in [
+        (
+            "reverts",
+            reverts_map
+                .keys()
+                .copied()
+                .filter(|id| !seen_ids.contains(id))
+                .collect::<Vec<_>>(),
+        ),
+        (
+            "rollbacks",
+            rollbacks_map
+                .keys()
+                .copied()
+                .filter(|id| !seen_ids.contains(id))
+                .collect::<Vec<_>>(),
+        ),
+    ] {
+        if !orphan.is_empty() {
+            return err(
+                "upgrade",
+                format!("{name} 表里有找不到对应队列记录的条目：{orphan:?}"),
+            );
+        }
     }
     let old_seq = one::<i64>(db, "SELECT seq FROM sqlite_sequence WHERE name='queue'", [])
         .ok()
@@ -504,11 +424,10 @@ fn inspect_queue(
 fn inspect_plan(db: &Connection) -> Result<UpgradePlan> {
     inspect_format_1(db)?;
     let tables = user_tables(db)?;
-    let known: BTreeSet<&str> = F1_TABLES.iter().copied().collect();
     let unknown: Vec<&str> = tables
         .iter()
         .map(String::as_str)
-        .filter(|t| !known.contains(*t))
+        .filter(|t| !has_word(F1_TABLES, t))
         .collect();
     if !unknown.is_empty() {
         return err(
@@ -526,7 +445,7 @@ fn inspect_plan(db: &Connection) -> Result<UpgradePlan> {
             && table_columns(db, name)?
                 .iter()
                 .map(String::as_str)
-                .eq(expected.iter().copied());
+                .eq(expected.split_ascii_whitespace());
         if same {
             kept_caches.push(name.to_string());
         } else {
@@ -534,9 +453,9 @@ fn inspect_plan(db: &Connection) -> Result<UpgradePlan> {
         }
     }
     let mut dropped_tables: Vec<String> = DROPPED_F1_TABLES
-        .iter()
-        .filter(|t| table_set.contains(**t))
-        .map(|t| (*t).to_string())
+        .split_ascii_whitespace()
+        .filter(|t| table_set.contains(*t))
+        .map(str::to_string)
         .collect();
     let has_origins = table_set.contains("origins");
     if has_origins {
@@ -578,17 +497,17 @@ fn merge_origins_into_changes(tx: &Connection, has_origins: bool) -> Result<usiz
     }
     let o_cols: BTreeSet<String> = table_columns(tx, "origins")?.into_iter().collect();
     let col_or_json = |col: &str, key: &str| -> String {
-        let fallback = if o_cols.contains("dir") {
+        let fb = if o_cols.contains("dir") {
             format!(
-                "CASE WHEN json_valid(o.dir) AND json_type(o.dir, '$.{key}')='text' THEN json_extract(o.dir, '$.{key}') END"
+                "CASE WHEN json_valid(o.dir) AND json_type(o.dir,'$.{key}')='text' THEN json_extract(o.dir,'$.{key}') END"
             )
         } else {
             "NULL".to_string()
         };
         if o_cols.contains(col) {
-            format!("COALESCE(o.{col}, {fallback})")
+            format!("COALESCE(o.{col}, {fb})")
         } else {
-            fallback
+            fb
         }
     };
     let time_expr = if o_cols.contains("time") {
@@ -596,14 +515,14 @@ fn merge_origins_into_changes(tx: &Connection, has_origins: bool) -> Result<usiz
     } else {
         "NULL"
     };
-    let attached_expr = if o_cols.contains("attached") {
+    let att_expr = if o_cols.contains("attached") {
         "CASE WHEN changes.state='open' THEN COALESCE(o.attached, 0) ELSE 0 END"
     } else {
         "CASE WHEN changes.state='open' THEN 1 ELSE 0 END"
     };
     let sql = format!(
         "UPDATE changes
-         SET time={time_expr}, machine={}, path={}, dir_id={}, git_dir={}, attached={attached_expr}
+         SET time={time_expr}, machine={}, path={}, dir_id={}, git_dir={}, attached={att_expr}
          FROM origins o WHERE o.change_id = changes.id",
         col_or_json("machine", "machine"),
         col_or_json("path", "path"),
@@ -631,7 +550,7 @@ fn rebuild_queue(tx: &Connection, entries: &[QueueEntry], old_seq: i64) -> Resul
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         )?;
         for r in entries {
-            stmt.execute(params![
+            let p = params![
                 r.id,
                 r.kind,
                 r.change_id,
@@ -650,7 +569,8 @@ fn rebuild_queue(tx: &Connection, entries: &[QueueEntry], old_seq: i64) -> Resul
                 r.reason,
                 r.detail,
                 r.ended,
-            ])?;
+            ];
+            stmt.execute(p)?;
         }
     }
     tx.execute_batch("DROP TABLE IF EXISTS queue; ALTER TABLE queue_v2 RENAME TO queue;")?;
@@ -677,7 +597,7 @@ fn apply_in_tx(tx: &Connection, git: &Git, plan: &UpgradePlan) -> Result<(MainCh
     }
     tx.execute_batch("DROP INDEX IF EXISTS events_change;")?;
     rebuild_queue(tx, &plan.queue_rows, plan.old_queue_seq)?;
-    for table in DROPPED_F1_TABLES {
+    for table in DROPPED_F1_TABLES.split_ascii_whitespace() {
         tx.execute_batch(&format!("DROP TABLE IF EXISTS \"{table}\";"))?;
     }
     let mut conflicts_rebuilt = false;
@@ -696,7 +616,7 @@ fn apply_in_tx(tx: &Connection, git: &Git, plan: &UpgradePlan) -> Result<(MainCh
     if !final_tables
         .iter()
         .map(String::as_str)
-        .eq(F2_TABLES.iter().copied())
+        .eq(F2_TABLES.split_ascii_whitespace())
     {
         return err(
             "upgrade",
@@ -717,21 +637,14 @@ fn report_json(
     after_counts: Option<BTreeMap<String, i64>>,
 ) -> Value {
     json!({
-        "dry_run": dry_run,
-        "before_counts": plan.before_counts,
-        "after_counts": after_counts,
-        "queue_entries": plan.queue_rows.len(),
-        "origins_merged": origins_merged,
-        "meta_removed": plan.meta_remove,
-        "dropped_tables": plan.dropped_tables,
-        "kept_caches": plan.kept_caches,
-        "rebuilt_caches": plan.rebuilt_caches,
+        "dry_run": dry_run, "before_counts": plan.before_counts, "after_counts": after_counts,
+        "queue_entries": plan.queue_rows.len(), "origins_merged": origins_merged,
+        "meta_removed": plan.meta_remove, "dropped_tables": plan.dropped_tables,
+        "kept_caches": plan.kept_caches, "rebuilt_caches": plan.rebuilt_caches,
         "unmapped": plan.unmapped,
         "reconcile": {
-            "main": checked.main,
-            "first_parent_commits": checked.commits,
-            "landings": checked.landings,
-            "reverted": checked.reverted,
+            "main": checked.main, "first_parent_commits": checked.commits,
+            "landings": checked.landings, "reverted": checked.reverted,
         },
     })
 }
