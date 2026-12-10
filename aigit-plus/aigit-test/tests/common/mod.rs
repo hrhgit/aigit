@@ -68,7 +68,7 @@ impl Lab {
         lab.write(&repo, "other.txt", "v1\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
-        lab.aigit_ok(&repo, &["init"]);
+        lab.init_aigit();
         lab
     }
 
@@ -263,11 +263,26 @@ impl Lab {
         wait_center_idle(&self.data(), &[], WAIT_LIMIT);
     }
 
-    /// Edit `file` in `dir`, land synchronously, and return the resulting main commit.
+    /// Wait until all due `on-event` plugin deliveries finish and center locks clear.
+    pub fn drain_plugins(&self) {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        self.wait_until_ok("plugin run to finish", || {
+            let r = self.aigit_ok_env(&self.repo(), &["plugin", "run"], &env);
+            if r["running"] == false {
+                Ok(())
+            } else {
+                Err(r)
+            }
+        });
+        wait_center_idle(&self.data(), &[], WAIT_LIMIT);
+    }
+
+    /// Edit `file` in `dir`, land synchronously, settle background runner, and return the new main commit.
     pub fn land_file(&self, dir: &Path, file: &str, content: &str) -> String {
         self.write(dir, file, content);
         let r = self.aigit_ok(dir, &["land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
+        self.settle();
         self.main()
     }
 
@@ -277,22 +292,24 @@ impl Lab {
     pub fn run_queue_until_landed(&self, entry_id: i64) {
         let env = [("AIGIT_NO_RUNNER", "1")];
         self.wait_until(&format!("queue entry {entry_id} to land"), || {
-            let _ = self.aigit_ok_env(&self.repo(), &["queue", "run"], &env);
+            let run = self.aigit_ok_env(&self.repo(), &["queue", "run"], &env);
             let ls = self.aigit_ok_env(&self.repo(), &["queue", "ls", "--all"], &env);
-            ls["entries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|e| e["entry"].as_i64() == Some(entry_id))
-                .is_some_and(|e| {
-                    let state = e["state"].as_str().unwrap_or("");
-                    assert!(
-                        matches!(state, "queued" | "landed"),
-                        "entry {entry_id} unexpected state: {e}"
-                    );
-                    state == "landed"
-                })
+            run["running"] == false
+                && ls["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e["entry"].as_i64() == Some(entry_id))
+                    .is_some_and(|e| {
+                        let state = e["state"].as_str().unwrap_or("");
+                        assert!(
+                            matches!(state, "queued" | "landed"),
+                            "entry {entry_id} unexpected state: {e}"
+                        );
+                        state == "landed"
+                    })
         });
+        wait_center_idle(&self.data(), &[], WAIT_LIMIT);
     }
 
     /// Edit `file` in `dir`, request `--no-wait` landing with `AIGIT_NO_RUNNER=1`,

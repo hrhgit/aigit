@@ -434,6 +434,7 @@ fn auto_prune_respects_worktree_config_cleans_orphans_and_handles_packed_refs() 
     });
 
     // C7 #4 + S10：打包进 `packed-refs`（无松散 `refs/aigit/main`）后清理必须保留主干下层。
+    common::settle_repo(&lab, &repo);
     git(&lab, &repo, &["pack-refs", "--all", "--prune"]);
     assert!(!repo.join(".git/refs/aigit/main").exists());
     run_prune(

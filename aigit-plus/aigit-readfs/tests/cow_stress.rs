@@ -42,7 +42,8 @@ fn make_repo(lab: &Scratch) -> PathBuf {
     lab.write("repo/del_me.txt", "del-me\n");
     git(lab, &repo, &["add", "-A"]);
     git(lab, &repo, &["commit", "-q", "-m", "init"]);
-    aigit(lab, &repo, &["init"]);
+    common::aigit_quiet(lab, &repo, &["init"]);
+    common::aigit_quiet(lab, &repo, &["queue", "run"]);
     repo
 }
 

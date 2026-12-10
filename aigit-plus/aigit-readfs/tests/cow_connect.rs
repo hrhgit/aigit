@@ -69,6 +69,7 @@ fn cow_connect_creates_ready_workdir_with_zero_config() {
     );
 
     aigit(&lab, &w2.path, &["land"]);
+    common::settle_repo(&lab, &repo);
     let main2 = git(&lab, &repo, &["rev-parse", "refs/aigit/main"]);
     assert_ne!(main2, main);
     assert_eq!(

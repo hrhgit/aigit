@@ -43,7 +43,8 @@ fn build_many_commits(lab: &Scratch, n: usize, files: usize) -> (PathBuf, Vec<St
         git(lab, &repo, &["commit", "-q", "-m", &format!("c{i}")]);
         commits.push(git(lab, &repo, &["rev-parse", "HEAD"]));
     }
-    aigit(lab, &repo, &["init"]);
+    common::aigit_quiet(lab, &repo, &["init"]);
+    common::aigit_quiet(lab, &repo, &["queue", "run"]);
     (repo, commits)
 }
 
@@ -93,7 +94,8 @@ fn build_morph_commits(lab: &Scratch, n: usize) -> (PathBuf, Vec<String>) {
         git(lab, &repo, &["commit", "-q", "-m", &format!("t{i}")]);
         commits.push(git(lab, &repo, &["rev-parse", "HEAD"]));
     }
-    aigit(lab, &repo, &["init"]);
+    common::aigit_quiet(lab, &repo, &["init"]);
+    common::aigit_quiet(lab, &repo, &["queue", "run"]);
     (repo, commits)
 }
 

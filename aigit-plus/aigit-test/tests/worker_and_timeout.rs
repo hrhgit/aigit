@@ -298,7 +298,7 @@ fn foreground_run_wakes_worker_for_landing_arriving_while_locked() {
         // Land c2 while `run_foreground` holds `worker.lock`, and flush on-event
         // so its wakeup runs and skips spawning `_worker` while the lock is busy.
         let c2 = lab.land_file(&w1, "a/file.txt", "v2\n");
-        lab.aigit_ok(&lab.repo(), &["plugin", "run"]);
+        lab.drain_plugins();
 
         fs::write(&gate, "go").unwrap();
         let report = fg.join().expect("foreground run thread");

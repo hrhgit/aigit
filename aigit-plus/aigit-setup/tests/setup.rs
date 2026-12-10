@@ -262,7 +262,8 @@ fn remove_keeps_center_and_purge_deletes_center() {
     assert_eq!(rm2.code, 0);
     assert_eq!(rm2.json["changed"], false);
 
-    // 3. --remove --purge 删除中心。
+    // 3. --remove --purge 删除中心（先等先前 init 拉起的后台 runner 结束）。
+    env.repo.settle();
     let purge = env.setup(&["--remove", "--purge"]);
     assert_eq!(purge.code, 0, "{} {}", purge.out, purge.err);
     assert_eq!(step_status(&purge.json, "purge"), Some("done"));

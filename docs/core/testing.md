@@ -79,6 +79,12 @@
 ## 写测试的几点约定
 
 - **少用固定 `sleep`**：等后台状态或跨进程同步用轮询条件或门控文件（`reached`/`go`），需要跨 Unix 秒边界时用 `common::next_second()`，避免硬睡整秒。
-- **防后台 runner 竞态**：`land` 返回后后台队列处理程序可能仍在对齐分支或铺主干；后续紧接着要注入故障点、直接跑 `queue run`、动 git 引用或删工作目录时，先调 `lab.settle()`（或用 `AIGIT_NO_RUNNER=1` 自己驱动队列）。
+- **防后台 runner 竞态**：凡未带 `AIGIT_NO_RUNNER=1` 的 `aigit` 命令（不仅 `land`/`revert`，也包括 `init`、`connect`、刚把主干往前带或刚删 `cli/state.db` 后的 `ls`/`status`、以及触发 `on-event` 的命令）返回时，后台队列处理程序（`aigit queue run`）或事件投递程序（`aigit plugin run`）可能仍在持锁对齐分支、铺主干或写状态。紧接着若要做下面任一件，必须先等它们结束（`lab.settle()` / `scene.settle()` / `drain_plugins()` / `settle_repo()`，或在搭建与纯手驱步骤里传 `AIGIT_NO_RUNNER=1`）：
+  1. 直接跑会改引用、分支、索引或工作树的 git 命令（`commit`、`reset`、`update-ref`、`checkout`/`switch`、`rebase`、`merge`、`pack-refs`、`worktree remove`）或直接写/删工作目录里的文件；
+  2. 修改或删除 `.git/aigit/` 里的文件、钩子、SQLite 状态库或切换 `aigit.*` 配置；
+  3. 删除/卸载工作目录或裸中心（含自定义路径中心在 `Drop` 前）；
+  4. 断言“主干 / 分支 / 记号 / 目录**还没**变”；
+  5. 断言“紧接着的这一条命令当场对齐了分支、当场说了某句话、或当场跑完 `queue run` / `plugin run`”，或给该命令挂 `GIT_TRACE2_EVENT`、故障点（`AIGIT_FAILPOINT`）或暂停点（`AIGIT_TEST_PAUSE`）。
+  测环境初始化的公共帮手（`Lab::new`、`TestRepo::init_aigit`、`Scene::new` 等）和封装 `land` 的公共帮手统一用 `AIGIT_NO_RUNNER=1` 做初始化并排空，避免把竞态留给每个测试。
 - **验证真正触发了路径**：用门控/暂停点测竞态时必须断言 `reached` 确实发生过；测缓存/内置库/过滤逻辑时必须断言目标路径确实生效，防止删掉被测代码后测试仍“静默通过”。
 - **文件大小**：遵守 `AGENTS.md`，单个测试文件按主题划分，超过 600 行及时拆分、不超过 1000 行。

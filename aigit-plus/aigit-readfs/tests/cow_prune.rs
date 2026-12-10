@@ -196,6 +196,7 @@ fn cow_follow_auto_prunes_when_store_exceeds_threshold() {
         std::fs::read_to_string(w2.path.join("foo.txt")).unwrap(),
         "land-3\n"
     );
+    common::settle_repo(&lab, &repo);
     cow_unmount(&lab, &w2.layer);
 }
 

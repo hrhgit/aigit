@@ -4,8 +4,8 @@
 mod proc;
 
 pub use aigit_plugin_kit::testing::{
-    TestRepo, WAIT_LIMIT, expensive, run_output_timeout, wait_child_output, wait_for, wait_for_ok,
-    wait_until,
+    TestRepo, WAIT_LIMIT, expensive, run_output_timeout, wait_center_idle, wait_child_output,
+    wait_for, wait_for_ok, wait_until,
 };
 pub use proc::{read_line_timeout, run_timeout, try_output_timeout, wait_dead_mount, wait_head};
 use serde_json::Value;
@@ -25,6 +25,19 @@ impl Deref for Scratch {
 
     fn deref(&self) -> &Self::Target {
         &self.inner
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if std::env::var_os("AIGIT_TEST_KEEP").is_some() || std::thread::panicking() {
+            return;
+        }
+        let data = self.inner.root.join("repo").join(".git").join("aigit");
+        if data.is_dir() {
+            let prune_lock = data.join("cow").join("lowers").join(".prune.lock");
+            wait_center_idle(&data, &[prune_lock], Duration::from_secs(30));
+        }
     }
 }
 
@@ -178,10 +191,13 @@ pub fn parse_json(out: &Output) -> Value {
     })
 }
 
-pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
+fn aigit_with_env(lab: &Scratch, dir: &Path, args: &[&str], envs: &[(&str, &str)]) -> Value {
     let bin = aigit_plugin_kit::testing::aigit_bin(env!("CARGO_BIN_EXE_aigit-readfs"));
     let mut cmd = Command::new(bin);
     cmd.current_dir(dir).arg("--json").args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
     let out = run_timeout("aigit", git_env(lab, &mut cmd));
     assert!(
         out.status.success(),
@@ -190,6 +206,29 @@ pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
         String::from_utf8_lossy(&out.stderr)
     );
     parse_json(&out)
+}
+
+pub fn aigit_quiet(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
+    aigit_with_env(lab, dir, args, &[("AIGIT_NO_RUNNER", "1")])
+}
+
+/// 等待 `repo` 中心上的后台 `queue run`、中心锁与自动下层清理锁全部释放。
+pub fn settle_repo(lab: &Scratch, repo: &Path) {
+    wait_for_ok("readfs repo queue runner to settle", || {
+        let r = aigit_quiet(lab, repo, &["queue", "run"]);
+        if r["running"] == false {
+            Ok(())
+        } else {
+            Err(r)
+        }
+    });
+    let data = repo.join(".git").join("aigit");
+    let prune_lock = data.join("cow").join("lowers").join(".prune.lock");
+    wait_center_idle(&data, &[prune_lock], WAIT_LIMIT);
+}
+
+pub fn aigit(lab: &Scratch, dir: &Path, args: &[&str]) -> Value {
+    aigit_with_env(lab, dir, args, &[])
 }
 
 /// 等文件出现（用于测试暂停点 `reached` 或子进程就绪文件，统一 120s 截止时间并报最后状态）。
@@ -282,7 +321,8 @@ pub fn repo_with_commits(lab: &Scratch, count: usize) -> (PathBuf, Vec<String>) 
         git(lab, &repo, &["commit", "-q", "-m", &format!("c{i}")]);
         commits.push(git(lab, &repo, &["rev-parse", "HEAD"]));
     }
-    aigit(lab, &repo, &["init"]);
+    aigit_quiet(lab, &repo, &["init"]);
+    aigit_quiet(lab, &repo, &["queue", "run"]);
     (repo, commits)
 }
 
@@ -449,7 +489,8 @@ pub fn init_cow_repo(lab: &Scratch) -> PathBuf {
     std::fs::set_permissions(repo.join("run.sh"), std::fs::Permissions::from_mode(0o644)).unwrap();
     git(lab, &repo, &["add", "-A"]);
     git(lab, &repo, &["commit", "-q", "-m", "init"]);
-    aigit(lab, &repo, &["init"]);
+    aigit_quiet(lab, &repo, &["init"]);
+    aigit_quiet(lab, &repo, &["queue", "run"]);
     repo
 }
 

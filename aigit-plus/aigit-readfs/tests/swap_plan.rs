@@ -427,6 +427,7 @@ fn sync_updates_and_dir_or_zombie_whiteouts_all_follow_cleanly() {
     std::fs::remove_file(w2.path.join("d/a.txt")).unwrap();
     std::fs::remove_dir(w2.path.join("d")).unwrap();
     aigit(&lab, &w2.path, &["land"]);
+    common::settle_repo(&lab, &repo);
     std::fs::remove_file(w2.path.join("x")).unwrap();
     std::fs::remove_file(w1.join("x")).unwrap();
     aigit(&lab, &w1, &["land"]);

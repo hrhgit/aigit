@@ -94,6 +94,7 @@ fn waited_and_immediate_action_entries_share_the_same_cli_keys() {
     let rev_imm = post_do(addr, &token, &json!({"op": "revert", "landing": landing1}));
     assert_eq!(rev_imm["entry"]["state"], "landed", "{rev_imm}");
     assert_eq!(entry_keys(&rev_imm), imm_keys, "revert 不等路径键应一致");
+    lab.settle();
 
     // 3. 等路径：装 pre-land 后 land 进队列并经 queue wait 等到 landed / waiting / retry landed。
     let mode_file = install_toggle_gate(&lab);
@@ -108,6 +109,7 @@ fn waited_and_immediate_action_entries_share_the_same_cli_keys() {
         imm_keys,
         "等与不等路径 entry 键必须相同"
     );
+    lab.settle();
 
     std::fs::write(&mode_file, "pending").unwrap();
     lab.write(&a, "f.txt", "waited-pending\n");

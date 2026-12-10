@@ -419,7 +419,8 @@ fn started_from_removable_worktree_survives_worktree_removal() {
         .parse()
         .unwrap();
 
-    // 删掉启动时所在的附属 worktree。
+    // 删掉启动时所在的附属 worktree（先等后台 runner 结束）。
+    lab.settle();
     lab.git(
         &lab.repo(),
         &["worktree", "remove", "--force", wt.to_str().unwrap()],
@@ -452,6 +453,7 @@ fn closed_landing_who_and_old_culprit_are_shown() {
     lab.write(&a, "f.txt", "first\n");
     let (_, _) = lab.try_aigit(&a, &["publish"], None);
     let (_, _) = lab.try_aigit(&a, &["land"], None);
+    lab.settle();
     let old_landing = lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]);
     let a_change = lab.aigit(&lab.repo(), &["ls", "--all"])["changes"][0]["id"]
         .as_str()
@@ -474,6 +476,7 @@ fn closed_landing_who_and_old_culprit_are_shown() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    lab.settle();
     let _ = lab.try_aigit(&b, &["close"], None);
 
     // 假装 aigit-test 指认超出 landings=1 窗口的 old_landing 为 culprit。

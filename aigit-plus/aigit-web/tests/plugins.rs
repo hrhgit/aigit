@@ -101,6 +101,7 @@ fn real_aigit_test_culprit_object_populates_culprit_landing_and_fixer() {
     let _ = lab.aigit(&repo, &["queue", "run"]);
     let entry = wait_landed(&lab, enq_out["entry"].as_i64().unwrap());
     assert_eq!(entry["state"], "landed", "b 应落地成功：{entry}");
+    lab.settle();
     let culprit2 = lab.git(&repo, &["rev-parse", "refs/aigit/main"]);
     let (ok, run_fail2) = lab.try_aigit(&repo, &["test", "run"], None);
     assert!(!ok, "b 落地后测试应失败：{run_fail2}");
@@ -160,6 +161,7 @@ fn real_aigit_crosscheck_null_other_and_closed_other_are_rendered_cleanly() {
     let a_change = lab.publish(&a);
     let (ok, r) = lab.try_aigit(&a, &["land"], None);
     assert!(ok, "a land 失败：{r}");
+    lab.settle();
 
     // 3. 改动 b 同时撞上主干的 E100（other: null）和已关闭的改动 a 的 E200（other: a_change）。
     let b = lab.connect("b");

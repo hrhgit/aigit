@@ -73,7 +73,7 @@ const ONE_TEST_XML: &str = r#"<testsuite><testcase name="t1"/></testsuite>"#;
 
 fn advance_main_empty_for_change(lab: &Lab, workdir: &std::path::Path) {
     lab.write(workdir, "a/scratch.txt", "wip\n");
-    let pub_out = lab.aigit_ok(workdir, &["publish"]);
+    let pub_out = lab.aigit_ok_env(workdir, &["publish"], &[("AIGIT_NO_RUNNER", "1")]);
     let ch = pub_out["status"]["change"]["id"]
         .as_str()
         .unwrap_or_else(|| panic!("no change id in {pub_out}"))

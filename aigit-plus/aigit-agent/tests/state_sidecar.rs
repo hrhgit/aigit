@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{Scene, Sub, base, kernel_holds, post_tool, tell, undelivered, wait_for};
+use common::{Scene, Sub, base, kernel_holds, post_tool, tell, undelivered};
 use serde_json::{Value, json};
 use std::fs;
 

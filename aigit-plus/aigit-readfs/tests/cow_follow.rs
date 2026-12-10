@@ -282,6 +282,7 @@ fn a_cow_work_directory_follows_main() {
             .unwrap(),
         lab.path("store").canonicalize().unwrap().join(&main)
     );
+    common::settle_repo(&lab, &repo);
     mount.unmount().unwrap();
 }
 
