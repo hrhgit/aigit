@@ -452,6 +452,50 @@ fn missing_rejections_mark_detail_infra() {
 }
 
 #[test]
+fn main_moved_max_attempts_rejection_marks_detail_infra() {
+    let lab = quiet_lab("reject-infra-main-moved");
+    let repo = lab.repo();
+    // Advance refs/aigit/main on every hook call so the entry exhausts MAX_ATTEMPTS (20).
+    lab.hook(
+        r#"cat > /dev/null
+main=$(git rev-parse refs/aigit/main)
+tree=$(git rev-parse "$main^{tree}")
+n=0
+if [ -f "$AIGIT_DIR/moved-count" ]; then
+  n=$(cat "$AIGIT_DIR/moved-count")
+fi
+n=$((n + 1))
+echo "$n" > "$AIGIT_DIR/moved-count"
+commit=$(echo "move $n" | git commit-tree "$tree" -p "$main")
+git update-ref refs/aigit/main "$commit" "$main"
+exit 0"#,
+    );
+    let w = work(&lab, "w-moved", 2);
+    let enq = lab.quiet(&w, &["land", "--no-wait"]);
+    let id = enq["entry"]["entry"].as_i64().unwrap();
+    lab.quiet(&repo, &["queue", "run"]);
+
+    let e = lab.entry(id);
+    assert_eq!(e["state"], "rejected", "{e}");
+    assert_eq!(e["reason"], "main_moved", "{e}");
+    assert_eq!(e["attempts"], 20, "{e}");
+    assert_eq!(e["detail"]["attempts"], 20, "{e}");
+    assert_eq!(e["detail"]["infra"], true, "{e}");
+    assert!(
+        said(&e).contains("主干一直在变"),
+        "expected Chinese detail.message: {e}"
+    );
+    let ev = lab
+        .events()
+        .into_iter()
+        .find(|ev| ev["kind"] == "rejected" && ev["data"]["entry"] == id)
+        .expect("main_moved rejected event");
+    assert_eq!(ev["data"]["reason"], "main_moved", "{ev}");
+    assert_eq!(ev["data"]["detail"]["infra"], true, "{ev}");
+    assert_eq!(ev["data"]["detail"]["attempts"], 20, "{ev}");
+}
+
+#[test]
 fn pre_land_receives_center_machine_id_in_land_and_cancel_stages() {
     let lab = quiet_lab("pre-land-machine");
     let repo = lab.repo();

@@ -24,7 +24,7 @@ aigit 把发生的每件事记成一个事件，按序号排好。登记之后�
 | `queue_alarm` | 一个请求排上队超过 `aigit.queueAlarm` 还没离开队列，每个请求只记一次 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`state`（现在卡在哪），`enqueued`，`waited`（排了几秒），`ahead`（前面几个），停在一边等时有 `by`、`message`；把主干退回的请求 `change` 是 `null` |
 | `landed` | 落地了 | `entry` 对应的队列号（无本机排队记录时为 `null`），`version`，`main` 新的主干 |
 | `reverted` | 一次落地被撤回了 | `entry` 对应的队列号（外部撤回时为 `null`），`landing` 被撤回的落地提交，`version` 它落的那一版，`main` 撤回它的提交，`reopened` 改动是不是因此重新打开 |
-| `rejected` | 被退回 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`reason`，`detail` 处理结果的详细信息（`conflict`、`main_moved`、`missing`、`hook`、`error` 均带给人看的一句话 `detail.message`） |
+| `rejected` | 被退回 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`reason`，`detail` 处理结果的详细信息（`conflict`、`main_moved`、`missing`、`hook`、`error` 均带给人看的一句话 `detail.message`；`main_moved`、`missing`、`error` 与环境故障类 `hook` 另带 `detail.infra: true`） |
 | `noop` | 内容已经在主干里 | `entry`，`kind`（`land`/`revert`/`rollback`），`version`，`reason`，`detail` |
 | `canceled` | 请求被取消，或被这个改动更新的一版顶替 | `entry`，`kind`（`land`/`revert`/`rollback`）。被顶替时另有 `version`、`reason`（`replaced`）和 `detail`：排着的更新的请求 `by` 或已经落了的 `landed`，和那一版 `version`（见 `docs/core/merge.md` 的“一个改动一条在排的请求”） |
 | `closed` | 改动结束 | `reason` |

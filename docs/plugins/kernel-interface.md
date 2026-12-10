@@ -50,3 +50,8 @@
 | `aigit.followTimeout` | `aigit.followCommand` 单次执行超时秒数 | `120` |
 | `aigit.mainHook` | 主检出 git 钩子（`post-commit`/`reference-transaction`）开关 | `true` |
 | `aigit.mainHookChained` | `aigit init` 记下哪些主检出钩子串联了原仓库钩子 | 不设 |
+
+## 错码区分：`upto_stale` 与 `main_moved`
+
+- `upto_stale`：`op: "revert"` 带 `to` 与 `upto` 退回主干时，中心主干已经不是 `upto`（`data` 带 `upto`、`main`）。这个请求的 `upto` 固定，重发不会成功，调用方应同步后重新发起。原先这里也报 `main_moved`，外部程序分不清“该重来”还是“永远不会成”（要么按请求种类开特例，要么把并发冲突误判成内容被拒），因此单独拆出 `upto_stale`。
+- `main_moved`：只表示“主干在并发写入或落地时动了，再试一次”——`op: "advance"` 比较交换试满返回此错码；队列落地试满 `MAX_ATTEMPTS` 结束为 `rejected` / `main_moved` 时，在 `detail` 里带 `infra: true`，表示基础设施没赶上而非内容不行。

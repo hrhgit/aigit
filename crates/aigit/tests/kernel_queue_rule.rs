@@ -191,9 +191,17 @@ fn putting_main_back_refuses_when_main_is_not_what_was_seen() {
 
     let r = lab.request(json!({"op": "revert", "to": start, "upto": seen}));
     assert_ne!(r.code, 0, "{}", r.out);
-    assert_eq!(r.json["error"], "main_moved", "{}", r.out);
+    assert_eq!(r.json["error"], "upto_stale", "{}", r.out);
     assert_eq!(r.json["data"]["upto"], seen, "{}", r.out);
     assert_eq!(r.json["data"]["main"], now, "{}", r.out);
+    assert!(
+        r.json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("退回会把请求时没看到的落地也退掉"),
+        "{}",
+        r.out
+    );
     assert!(
         lab.entries().iter().all(|e| e["to"].is_null()),
         "nothing queued"
