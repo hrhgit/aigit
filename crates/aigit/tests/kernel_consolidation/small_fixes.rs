@@ -6,15 +6,28 @@
 use crate::common::Lab;
 use serde_json::json;
 
+fn assert_usage(lab: &Lab, req: serde_json::Value, needles: &[&str]) {
+    let r = lab.request(req.clone());
+    assert_eq!(r.code, 1, "req={req} out={}", r.out);
+    assert_eq!(r.json["error"], "usage", "req={req} out={}", r.out);
+    let msg = r.json["message"].as_str().unwrap_or("");
+    for needle in needles {
+        assert!(
+            msg.contains(needle),
+            "message must contain `{needle}` for req={req}, got: {msg}"
+        );
+    }
+}
+
 #[test]
-fn request_check_rejects_wrong_param_types_and_unknown_nested_keys() {
+fn request_check_rejects_wrong_param_types() {
     let lab = Lab::new("sf1-param-types");
     let main = lab.main();
     let tree = lab.git(&lab.repo(), &["rev-parse", &format!("{main}^{{tree}}")]);
     let cid = "0123456789abcdef0123456789abcdef";
 
     // Wrong types that previously silently fell back to defaults in `Args::int`/`flag`/`text`:
-    let wrong_types = [
+    let cases = [
         (json!({"op": "events", "since": "abc"}), "since", "整数"),
         (json!({"op": "events", "limit": "10"}), "limit", "整数"),
         (json!({"op": "events", "change": 123}), "change", "字符串"),
@@ -104,17 +117,16 @@ fn request_check_rejects_wrong_param_types_and_unknown_nested_keys() {
             "字符串",
         ),
     ];
-
-    for (req, key, want_type) in wrong_types {
-        let r = lab.request(req.clone());
-        assert_eq!(r.code, 1, "req={req} out={}", r.out);
-        assert_eq!(r.json["error"], "usage", "req={req} out={}", r.out);
-        let msg = r.json["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains(key) && msg.contains(want_type),
-            "message must name key `{key}` and type `{want_type}` for req={req}, got: {msg}"
-        );
+    for (req, key, want_type) in cases {
+        assert_usage(&lab, req, &[key, want_type]);
     }
+}
+
+#[test]
+fn request_check_rejects_unknown_nested_keys() {
+    let lab = Lab::new("sf1-nested-keys");
+    let main = lab.main();
+    let cid = "0123456789abcdef0123456789abcdef";
 
     // Unknown keys inside nested objects (`publish.dir`, `changes.events`, `expect`, `who`).
     let bad_nested = [
@@ -136,14 +148,7 @@ fn request_check_rejects_wrong_param_types_and_unknown_nested_keys() {
         ),
     ];
     for (req, bad_key) in bad_nested {
-        let r = lab.request(req.clone());
-        assert_eq!(r.code, 1, "req={req} out={}", r.out);
-        assert_eq!(r.json["error"], "usage", "req={req} out={}", r.out);
-        let msg = r.json["message"].as_str().unwrap_or("");
-        assert!(
-            msg.contains(bad_key),
-            "message must name unknown nested key `{bad_key}` for req={req}, got: {msg}"
-        );
+        assert_usage(&lab, req, &[bad_key]);
     }
 }
 
