@@ -1,7 +1,9 @@
 //! Unified plugin program lookup (`aigit.<name>.program`, `aigit.pluginPath`, `PATH`).
-use super::exec::{InfraKind, Missing};
+use super::exec::{self, InfraKind, Missing};
 use aigit_core::git::Git;
 use aigit_core::platform;
+use std::collections::{BTreeSet, HashSet};
+use std::fs;
 use std::path::PathBuf;
 
 /// Multi-valued git config key listing extra absolute directories searched for
@@ -127,17 +129,47 @@ pub fn plugin_paths(git: &Git) -> PluginPaths {
     }
 }
 
+/// Complete ordered list of absolute existing directories searched for
+/// `aigit-<name>` programs: valid `aigit.pluginPath` entries first, then `PATH`.
+/// Single directory source shared by external command dispatch and `aigit --help`.
+pub(crate) fn search_dirs(extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for dir in extra {
+        if dir.is_absolute() && dir.is_dir() && !out.contains(dir) {
+            out.push(dir.clone());
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.is_absolute() && dir.is_dir() && !out.contains(&dir) {
+                out.push(dir);
+            }
+        }
+    }
+    out
+}
+
+/// Ordered search directories for `git` (`aigit.pluginPath` then `PATH`).
+pub(crate) fn search_dirs_for(git: Option<&Git>) -> Vec<PathBuf> {
+    let extra = git.map(|g| plugin_paths(g).dirs).unwrap_or_default();
+    search_dirs(&extra)
+}
+
+fn find_in_dirs(dirs: &[PathBuf], program: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .find_map(|dir| platform::find_hook(dir, program))
+}
+
 /// Search `aigit.pluginPath` (in order) then `PATH` for `aigit-<name>`,
 /// bypassing any previously recorded `aigit.<name>.program` (used by `plugin add`).
 pub fn find_plugin(git: &Git, name: &str) -> Option<PathBuf> {
-    let dirs = plugin_paths(git).dirs;
-    platform::find_program_with(&dirs, &format!("aigit-{name}"))
+    let dirs = search_dirs_for(Some(git));
+    find_in_dirs(&dirs, &format!("aigit-{name}"))
 }
 
 /// Single lookup implementation shared by `locate` and `exec::programs`:
 /// 1. `aigit.<name>.program` if recorded (missing file is reported, never falls back);
-/// 2. `aigit.pluginPath` valid absolute directories in order;
-/// 3. `PATH` (absolute directories only).
+/// 2. `dirs` (from `search_dirs_for`: `aigit.pluginPath` then `PATH`).
 pub(crate) fn locate_with_dirs(
     git: Option<&Git>,
     name: &str,
@@ -169,7 +201,7 @@ pub(crate) fn locate_with_dirs(
             }
         }
     }
-    platform::find_program_with(dirs, &program).ok_or_else(|| Missing {
+    find_in_dirs(dirs, &program).ok_or_else(|| Missing {
         kind: InfraKind::NotFound,
         message: not_found_message(&program),
     })
@@ -178,8 +210,60 @@ pub(crate) fn locate_with_dirs(
 /// Where plugin `name`'s program `aigit-<name>` is: `aigit.<name>.program`,
 /// else first match in `aigit.pluginPath`, else first match on `PATH`.
 pub fn locate(git: Option<&Git>, name: &str) -> std::result::Result<PathBuf, Missing> {
-    let dirs = git.map(|g| plugin_paths(g).dirs).unwrap_or_default();
+    let dirs = search_dirs_for(git);
     locate_with_dirs(git, name, &dirs)
+}
+
+/// Strip the platform executable suffix (e.g. `.exe` on Windows, empty on Unix),
+/// case-insensitively, without using platform-conditional code outside `platform.rs`.
+fn strip_exe_suffix(name: &str) -> &str {
+    strip_suffix_ci(name, std::env::consts::EXE_SUFFIX)
+}
+
+fn strip_suffix_ci<'a>(name: &'a str, suffix: &str) -> &'a str {
+    if !suffix.is_empty() && name.len() >= suffix.len() {
+        let split = name.len() - suffix.len();
+        if name.is_char_boundary(split) && name[split..].eq_ignore_ascii_case(suffix) {
+            return &name[..split];
+        }
+    }
+    name
+}
+
+/// Discover installed `aigit-<name>` external commands in `search_dirs_for(git)`,
+/// returning deduplicated, alphabetically sorted `<name>` entries excluding
+/// `builtins`. Never executes any external program.
+pub(crate) fn discover_external_commands(
+    git: Option<&Git>,
+    builtins: &HashSet<&str>,
+) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for dir in search_dirs_for(git) {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            let Some(rest) = file_name.strip_prefix("aigit-") else {
+                continue;
+            };
+            let name = strip_exe_suffix(rest);
+            if !exec::plain(name) || builtins.contains(name) {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(entry.path()) else {
+                continue;
+            };
+            if !meta.is_file() || (platform::DEFAULT_FILE_MODE && !platform::is_executable(&meta)) {
+                continue;
+            }
+            found.insert(name.to_string());
+        }
+    }
+    found.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -231,5 +315,14 @@ mod tests {
             msg.contains("git config --add aigit.pluginPath <目录>"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn strip_suffix_ci_handles_windows_suffix_and_empty() {
+        let suf = [".", "e", "x", "e"].concat();
+        assert_eq!(strip_suffix_ci(&format!("foo{suf}"), &suf), "foo");
+        assert_eq!(strip_suffix_ci("foo.EXE", &suf), "foo");
+        assert_eq!(strip_suffix_ci("foo", &suf), "foo");
+        assert_eq!(strip_suffix_ci("foo.bar", ""), "foo.bar");
     }
 }

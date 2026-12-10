@@ -1,6 +1,7 @@
 //! Plugin registration (`aigit plugin ls|add|remove`) and external subcommand
 //! dispatch (`aigit <name> …`).
 use super::exec;
+use super::locate;
 use super::pre_land;
 use super::{FAILED, KEY, POINT, SEEN, failure, seen, subscribed_events};
 use crate::center::{Center, CliDb};
@@ -9,6 +10,7 @@ use crate::text::{lines_or, s};
 use aigit_core::error::{Error, Result, err};
 use aigit_core::{Git, platform};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -289,6 +291,22 @@ pub fn remove_text(r: &Value) -> String {
     text
 }
 
+/// Resolve the `Git` handle used to read `aigit.pluginPath` for commands run in `dir`.
+fn git_for_dir(dir: &Path) -> Option<Git> {
+    match Center::common_dir(dir) {
+        Ok(common) => Some(Git::new(&common)),
+        Err(_) if dir.is_dir() => Some(Git::around(dir)),
+        Err(_) => None,
+    }
+}
+
+/// Discover installed `aigit-<name>` external commands visible from `dir`,
+/// using the exact same `Git` handle and directory search list as `run_external`.
+pub fn external_commands(dir: &Path, builtins: &HashSet<&str>) -> Vec<String> {
+    let git = git_for_dir(dir);
+    locate::discover_external_commands(git.as_ref(), builtins)
+}
+
 /// `aigit <name> …` for a name we do not know runs the plugin of that name:
 /// the program `aigit-<name>`, found the way the plugins named for a point
 /// are (`locate::locate`), so that one plugin is the same program wherever it
@@ -302,11 +320,7 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
     if !exec::plain(&name) {
         return err("usage", format!("不认识的命令：{name}"));
     }
-    let git = match Center::common_dir(dir) {
-        Ok(common) => Some(Git::new(&common)),
-        Err(_) if dir.is_dir() => Some(Git::around(dir)),
-        Err(_) => None,
-    };
+    let git = git_for_dir(dir);
     let found = exec::locate(git.as_ref(), &name).map_err(|m| m.message);
     let path = match found {
         Ok(path) => path,

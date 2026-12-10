@@ -16,7 +16,9 @@ pub(crate) mod locate;
 mod manage;
 pub(crate) mod pre_land;
 
-pub use manage::{Points, add, add_text, list, list_text, remove, remove_text, run_external};
+pub use manage::{
+    Points, add, add_text, external_commands, list, list_text, remove, remove_text, run_external,
+};
 
 use crate::center::{Center, MainInfo};
 use aigit_core::error::{Result, err};

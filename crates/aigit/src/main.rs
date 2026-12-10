@@ -62,15 +62,22 @@ fn parse_cli() -> Cli {
     match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
-            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+            let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+            if e.kind() == ErrorKind::DisplayHelp {
+                cli::maybe_exit_top_level_help(&raw);
                 e.exit();
             }
-            let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+            if e.kind() == ErrorKind::DisplayVersion {
+                e.exit();
+            }
             if has_json_flag(raw.iter().map(OsString::as_os_str)) {
                 say(&Error::new("usage", e.to_string().trim_end())
                     .to_json()
                     .to_string());
                 std::process::exit(1);
+            }
+            if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                cli::maybe_exit_top_level_help(&raw);
             }
             e.exit();
         }

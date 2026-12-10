@@ -1,8 +1,9 @@
 //! Clap argument schema for the `aigit` command.
 use crate::plugin;
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -224,4 +225,125 @@ pub(crate) enum PluginCmd {
         #[command(flatten)]
         points: plugin::Points,
     },
+}
+
+fn resolve_help_dir(dir: Option<&Path>) -> PathBuf {
+    match dir {
+        Some(d) => std::path::absolute(d).unwrap_or_else(|_| d.to_path_buf()),
+        None => std::env::current_dir().unwrap_or_default(),
+    }
+}
+
+/// If `raw` (argv without program name) asks for top-level help (`aigit`,
+/// `aigit --help`, `aigit -h`, `aigit help`, with optional global `-C`/`--json`),
+/// return the working directory to inspect for `aigit.pluginPath`. Returns
+/// `None` for subcommand help (`aigit land --help`, `aigit help land`, etc.).
+fn top_level_help_dir(raw: &[OsString]) -> Option<PathBuf> {
+    let mut dir: Option<PathBuf> = None;
+    let mut saw_help = false;
+    let mut i = 0;
+    while i < raw.len() {
+        let arg = &raw[i];
+        if arg == "--" {
+            return None;
+        }
+        if !saw_help && (arg == "-h" || arg == "--help") {
+            return Some(resolve_help_dir(dir.as_deref()));
+        }
+        if arg == "--json" {
+            i += 1;
+            continue;
+        }
+        if arg == "-C" {
+            let val = raw.get(i + 1)?;
+            dir = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = arg.to_str().and_then(|s| s.strip_prefix("-C"))
+            && !rest.is_empty()
+        {
+            dir = Some(PathBuf::from(rest));
+            i += 1;
+            continue;
+        }
+        if !saw_help && arg == "help" {
+            saw_help = true;
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    Some(resolve_help_dir(dir.as_deref()))
+}
+
+fn external_commands_section(dir: &Path) -> Option<String> {
+    let cmd = Cli::command();
+    let mut builtins: HashSet<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
+    builtins.insert("help");
+    let found = plugin::external_commands(dir, &builtins);
+    if found.is_empty() {
+        return None;
+    }
+    let mut out = String::from("外部命令：\n");
+    for name in found {
+        out.push_str("  ");
+        out.push_str(&name);
+        out.push('\n');
+    }
+    out.push_str("用 aigit <名字> --help 看各自的说明");
+    Some(out)
+}
+
+/// If `raw` asks for top-level help and at least one `aigit-<name>` external
+/// command is found, re-render clap help with the `外部命令` section appended
+/// and exit with clap's status code.
+pub(crate) fn maybe_exit_top_level_help(raw: &[OsString]) {
+    let Some(dir) = top_level_help_dir(raw) else {
+        return;
+    };
+    let Some(section) = external_commands_section(&dir) else {
+        return;
+    };
+    let argv = std::iter::once(OsString::from("aigit")).chain(raw.iter().cloned());
+    if let Err(err) = Cli::command()
+        .after_help(section)
+        .try_get_matches_from(argv)
+    {
+        err.exit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::top_level_help_dir;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    fn os(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn top_level_help_dir_distinguishes_top_level_from_subcommand_help() {
+        assert!(top_level_help_dir(&os(&[])).is_some());
+        assert!(top_level_help_dir(&os(&["--help"])).is_some());
+        assert!(top_level_help_dir(&os(&["-h"])).is_some());
+        assert!(top_level_help_dir(&os(&["help"])).is_some());
+        assert!(top_level_help_dir(&os(&["--json", "--help"])).is_some());
+        assert_eq!(
+            top_level_help_dir(&os(&["-C", "/tmp", "--help"])),
+            Some(PathBuf::from("/tmp"))
+        );
+        assert_eq!(
+            top_level_help_dir(&os(&["-C/tmp", "help"])),
+            Some(PathBuf::from("/tmp"))
+        );
+
+        assert!(top_level_help_dir(&os(&["land", "--help"])).is_none());
+        assert!(top_level_help_dir(&os(&["land", "-h"])).is_none());
+        assert!(top_level_help_dir(&os(&["help", "land"])).is_none());
+        assert!(top_level_help_dir(&os(&["help", "--help"])).is_none());
+        assert!(top_level_help_dir(&os(&["queue", "ls", "--help"])).is_none());
+    }
 }

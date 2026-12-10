@@ -85,7 +85,7 @@ pub fn names(center: &Center, point: &str, key: &str) -> Result<Vec<String>> {
 pub fn programs(center: &Center, point: &str, key: &str) -> Result<Vec<Program>> {
     let list = names(center, point, key)?;
     let dirs = if list.iter().any(|n| !n.is_empty() && plain(n)) {
-        plugin_paths(&center.git).dirs
+        locate::search_dirs_for(Some(&center.git))
     } else {
         vec![]
     };
@@ -125,7 +125,7 @@ pub fn resolve_one(center: &Center, point: &str, key: &str, name: &str) -> Progr
             message: bad_name_message(&format!("配置 {key} 里的名字"), name),
         })
     } else {
-        let dirs = plugin_paths(&center.git).dirs;
+        let dirs = locate::search_dirs_for(Some(&center.git));
         locate::locate_with_dirs(Some(&center.git), name, &dirs).map_err(|mut why| {
             why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
             why
