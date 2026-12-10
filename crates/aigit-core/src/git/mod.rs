@@ -27,6 +27,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Main. A ref of the center's own and not a branch: git cannot check it
+/// out as one, so it never moves under anybody's files. In git commands it
+/// can be written `aigit/main`.
+pub const MAIN: &str = "refs/aigit/main";
+
 /// Set for every git we start, and so for whatever that git starts in turn:
 /// the repository's hooks. A command of ours run from there would wait for
 /// what the command outside holds while it waits for git, and neither would

@@ -24,13 +24,12 @@ pub(crate) use ops::{
 };
 pub(crate) use pass::{PassPhase, pass_after_reconcile, pass_locked};
 pub(crate) use state::{End, end_entry_in, settle_landed_in};
-pub use state::{IN_LINE, is_in_line};
 
 /// Check name for `<data-dir>/hooks/pre-land`.
-pub const PRE_LAND_HOOK: &str = "pre-land";
+pub(crate) const PRE_LAND_HOOK: &str = "pre-land";
 
 /// Git config key listing `pre-land` plugin check names.
-pub const PRE_LAND_KEY: &str = "aigit.preLand";
+pub(crate) const PRE_LAND_KEY: &str = "aigit.preLand";
 
 /// What a queue entry asks to do on main.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,7 +61,7 @@ impl Kind {
 /// Checks required before landing: `"pre-land"` first if `<data-dir>/hooks/pre-land`
 /// exists, followed by each unique name configured under `aigit.preLand`.
 /// Always read fresh; never cached.
-pub fn required_checks(store: &Store) -> Result<Vec<String>> {
+pub(crate) fn required_checks(store: &Store) -> Result<Vec<String>> {
     let mut checks = Vec::new();
     if platform::find_hook(&store.dir.join("hooks"), PRE_LAND_HOOK).is_some() {
         checks.push(PRE_LAND_HOOK.to_string());

@@ -2,8 +2,9 @@
 //! private index (`TempIndex`), and newly-ignored cleanup (W14).
 use super::WorkDir;
 use super::state::STATE;
+use crate::center::Center;
 use aigit_core::error::{Result, err};
-use aigit_core::store::{Store, failpoint};
+use aigit_core::platform::failpoint;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
@@ -159,7 +160,7 @@ impl WorkDir {
     /// `followCommand` named-path verification (W14).
     pub(super) fn snapshot_scope(
         &mut self,
-        store: &Store,
+        center: &Center,
         scope: SnapshotScope<'_>,
     ) -> Result<Snapshot> {
         self.ensure_worktree()?;
@@ -187,7 +188,7 @@ impl WorkDir {
                 base,
                 head,
             } => {
-                let specs = self.pathspecs(store, paths, current_dir)?;
+                let specs = self.pathspecs(center, paths, current_dir)?;
                 self.reject_ignored_dirs(&specs)?;
                 let rules = [".gitignore", ".gitattributes"];
                 let touches_rules = specs.iter().any(|(_, rel)| {
@@ -227,8 +228,8 @@ impl WorkDir {
     }
 
     /// Convenience wrapper for full worktree snapshot.
-    pub(super) fn snapshot(&mut self, store: &Store) -> Result<String> {
-        Ok(self.snapshot_scope(store, SnapshotScope::Full)?.tree)
+    pub(super) fn snapshot(&mut self, center: &Center) -> Result<String> {
+        Ok(self.snapshot_scope(center, SnapshotScope::Full)?.tree)
     }
 
     /// Execute one atomic snapshot pass into a `TempIndex`.

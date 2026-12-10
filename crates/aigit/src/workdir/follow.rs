@@ -5,12 +5,12 @@ use super::WorkDir;
 use super::finalize::FinalizeOutcome;
 use super::snapshot::{INDEX, SnapshotScope};
 use super::state::{Following, Merging};
+use crate::center::Center;
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
 use crate::plugin::exec::{self, Called, Places};
 use aigit_core::error::Result;
-use aigit_core::platform;
-use aigit_core::store::{Store, failpoint};
+use aigit_core::platform::{self, failpoint};
 use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
@@ -44,7 +44,7 @@ impl WorkDir {
     /// `ignored_in_the_way` first, then settle via `taken_in` -> `reached_main`.
     pub(super) fn follow_by(
         &mut self,
-        store: &Store,
+        center: &Center,
         line: &str,
         run: Following,
     ) -> Result<FollowOutcome> {
@@ -62,7 +62,7 @@ impl WorkDir {
             self.save()?;
             return Ok(FollowOutcome::Blocked);
         }
-        let paths = store.changed_paths(&run.from, &run.to)?;
+        let paths = center.git.changed_paths(&run.from, &run.to)?;
         let input = json!({
             "dir": self.root.to_string_lossy(),
             "git_dir": self.gitdir.to_string_lossy(),
@@ -74,22 +74,22 @@ impl WorkDir {
         });
         self.state.following = Some(run);
         self.save()?;
-        let limit = store.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
+        let limit = center.git.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
         exec::sweep(
-            &store.dir,
+            &center.dir,
             "follow-",
             Duration::from_secs(3600).max(limit * 2),
         );
         let mut cmd = platform::shell_command(line);
         cmd.current_dir(&self.root);
-        Called::Follow.prepare(&mut cmd, &Places::of(store));
-        let scratch = exec::scratch(&store.dir, &format!("follow-{}", std::process::id()))?;
+        Called::Follow.prepare(&mut cmd, &Places::of(center));
+        let scratch = exec::scratch(&center.dir, &format!("follow-{}", std::process::id()))?;
         let ran = exec::run(cmd, &scratch, &format!("{input}\n"), limit, &|| Ok(false))?;
         failpoint("follow_ran");
         let said = ran.failure(limit, 400);
         // Only `paths` were for it to write. If the worktree vanished meanwhile,
         // `settle` returns `Err("worktree_missing")` without clearing `following`.
-        let outcome = self.settle(store, Some(&paths), Who::Follow)?;
+        let outcome = self.settle(center, Some(&paths), Who::Follow)?;
         if outcome == FollowOutcome::Blocked {
             let msg = match said {
                 Some(why) => format!("{KEY} 没有把主干并进这个目录：{why}"),
@@ -102,13 +102,13 @@ impl WorkDir {
     }
 
     /// Settle a leftover `following` record (from a previously killed `followCommand`).
-    pub(super) fn settle_follow(&mut self, store: &Store, who: Who) -> Result<FollowOutcome> {
-        self.settle(store, None, who)
+    pub(super) fn settle_follow(&mut self, center: &Center, who: Who) -> Result<FollowOutcome> {
+        self.settle(center, None, who)
     }
 
     fn settle(
         &mut self,
-        store: &Store,
+        center: &Center,
         named: Option<&[String]>,
         who: Who,
     ) -> Result<FollowOutcome> {
@@ -117,10 +117,10 @@ impl WorkDir {
         };
         self.ensure_worktree()?;
         let (cur_head, cur_branch) = self.position()?;
-        let main_ref = branch_ref(store);
+        let main_ref = branch_ref(center);
         let on_main = cur_branch.as_deref() == Some(main_ref.as_str());
         let seen_ok =
-            !on_main || store.meta(&seen_key(store))?.as_deref() == Some(cur_head.as_str());
+            !on_main || center.cli.get(&seen_key(center))?.as_deref() == Some(cur_head.as_str());
         if cur_head != run.head || run.branch.as_deref() != cur_branch.as_deref() || !seen_ok {
             self.state.following = None;
             self.save()?;
@@ -134,16 +134,17 @@ impl WorkDir {
         }
         let now = match named {
             Some(paths) => {
-                self.snapshot_scope(store, SnapshotScope::Named(paths))?
+                self.snapshot_scope(center, SnapshotScope::Named(paths))?
                     .tree
             }
-            None => self.snapshot(store)?,
+            None => self.snapshot(center)?,
         };
-        let paths: HashSet<String> = store
+        let paths: HashSet<String> = center
+            .git
             .changed_paths(&run.from, &run.to)?
             .into_iter()
             .collect();
-        let left = store.changed_paths(&now, &run.to)?;
+        let left = center.git.changed_paths(&now, &run.to)?;
         let done = !left.iter().any(|path| paths.contains(path));
         self.state.following = None;
         if !done {
@@ -156,7 +157,7 @@ impl WorkDir {
             branch: run.branch,
             auto: true,
         });
-        match self.taken_in(store, &now, &run.main, &run.base)? {
+        match self.taken_in(center, &now, &run.main, &run.base)? {
             FinalizeOutcome::Done => Ok(FollowOutcome::CaughtUp),
             FinalizeOutcome::Busy => Ok(FollowOutcome::Deferred),
             FinalizeOutcome::Moved => Ok(FollowOutcome::Aborted),

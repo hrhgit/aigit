@@ -207,9 +207,9 @@ fn held_workdir_skips_immediately_without_spinning_spread() {
         w2_status["catch_up_error"].is_null(),
         "skipping held w2 must not record catch_up_error: {w2_status}"
     );
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
     let seen: Option<String> = db
-        .query_row("SELECT value FROM meta WHERE key='spread_seen'", [], |r| {
+        .query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
             r.get(0)
         })
         .ok();
@@ -243,9 +243,9 @@ fn external_non_ff_main_rewrite_advances_spread_seen_and_keeps_branch_main() {
 
     lab.ok(&repo, &["ls"]);
     lab.settle();
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
     let seen: Option<String> = db
-        .query_row("SELECT value FROM meta WHERE key='spread_seen'", [], |r| {
+        .query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
             r.get(0)
         })
         .ok();
@@ -517,15 +517,15 @@ fn old_center_without_spread_seen_spreads_on_first_status() {
     assert_eq!(head(&lab, &w2), m0);
 
     // Simulate an old center that has no `spread_seen` key; re-running `init` must not populate it.
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.execute("DELETE FROM meta WHERE key='spread_seen'", [])
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
+    db.execute("DELETE FROM state WHERE key='spread_seen'", [])
         .unwrap();
     drop(db);
     lab.git(&repo, &["config", "aigit.follow", "true"]);
     lab.quiet(&repo, &["init"]);
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
     let seen_after_init: Option<String> = db
-        .query_row("SELECT value FROM meta WHERE key='spread_seen'", [], |r| {
+        .query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
             r.get(0)
         })
         .ok();

@@ -185,10 +185,10 @@ fn main_notes_look_back_per_source_and_label_older_commits() {
 // #55 + kstream #13: 主检出有没提交的改动挡住 `main`（blocked）时：
 // 1) 正常状态下不算警报（`mirror.state == "blocked"`, `dirty == true`, `alarm == false`），
 //    所有工作目录的 `status` 正文用同一句单次提示（不出空的或重复的“警报：”段）；
-// 2) `branch_apart` 按提交去重，事件文字与 `status` 共用 `mirror_line`；
+// 2) 状态记在命令行状态库 `branch_note` 里，不再发内核 `branch_apart` 事件；
 // 3) 落后超过一天（或真的失败）时升级进“警报：”段，且仍只输出一次不重复。
 #[test]
-fn blocked_main_checkout_emits_branch_apart_once_and_escalates_only_when_stuck() {
+fn blocked_main_checkout_records_branch_note_and_escalates_only_when_stuck() {
     let lab = Lab::new("mirror-blocked-alarm");
     let repo = lab.repo();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
@@ -201,44 +201,31 @@ fn blocked_main_checkout_emits_branch_apart_once_and_escalates_only_when_stuck()
     lab.settle();
     assert_eq!(lab.branch_main(), start);
 
-    // One `branch_apart` event with `kind == "blocked"`, `dirty: true`, `failed: false`.
-    let apart: Vec<_> = lab
-        .events()
-        .into_iter()
-        .filter(|e| e["kind"] == "branch_apart")
-        .collect();
-    assert_eq!(apart.len(), 1, "blocked must emit branch_apart: {apart:?}");
-    assert_eq!(apart[0]["data"]["kind"], "blocked", "{apart:?}");
-    assert_eq!(apart[0]["data"]["name"], "main", "{apart:?}");
-    assert_eq!(apart[0]["data"]["at"], start.as_str(), "{apart:?}");
-    assert_eq!(apart[0]["data"]["dirty"], true, "{apart:?}");
-    assert_eq!(apart[0]["data"]["failed"], false, "{apart:?}");
+    // `branch_apart` event is removed; blocked state lives in `cli/state.db` `branch_note`.
+    assert_eq!(lab.count("branch_apart", None), 0);
+    let cli_db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
+    let raw: String = cli_db
+        .query_row("SELECT value FROM state WHERE key='branch_note'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let note: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(note["kind"], "blocked", "{note}");
+    assert_eq!(note["name"], "main", "{note}");
+    assert_eq!(note["branch"], start.as_str(), "{note}");
+    assert_eq!(note["dirty"], true, "{note}");
+    assert_eq!(note["failed"], false, "{note}");
     assert!(
-        apart[0]["data"]["why"]
-            .as_str()
-            .is_some_and(|w| w.contains("f.txt")),
-        "blocked event must carry git's reason: {apart:?}"
+        note["why"].as_str().is_some_and(|w| w.contains("f.txt")),
+        "blocked note must carry git's reason: {note}"
     );
+    drop(cli_db);
 
-    // Event text uses unified `mirror_line` wording (not conflict).
-    let ev_text = lab.text(&w1, &["events"]);
-    assert!(
-        ev_text.contains("主检出")
-            && ev_text.contains("有没提交的修改")
-            && ev_text.contains("aigit sync"),
-        "events text must format dirty blocked branch_apart via mirror_line: {ev_text}"
-    );
-    assert!(!ev_text.contains("冲突，没有并入主干"), "{ev_text}");
-
-    // Another landing moves main further while branch stays at `start`: deduped by `told`.
+    // Another landing moves main further while branch stays at `start`.
     lab.set_line(&w2, "f.txt", 9, "landed nine");
     assert!(landed(&lab.ok(&w2, &["land"])));
     lab.settle();
-    assert_eq!(
-        lab.count("branch_apart", None),
-        1,
-        "blocked branch_apart must be deduped for the same branch commit"
-    );
+    assert_eq!(lab.count("branch_apart", None), 0);
 
     // Normal dirty state: JSON `state == "blocked"`, `alarm == false`; status shows one
     // normal line across all workdirs with lag count and NO `警报：` block.
@@ -272,16 +259,16 @@ fn blocked_main_checkout_emits_branch_apart_once_and_escalates_only_when_stuck()
     }
 
     // Backdate `branch_note.since` past 24 hours: now escalates into `警报：`, still once!
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
     let raw: String = db
-        .query_row("SELECT value FROM meta WHERE key='branch_note'", [], |r| {
+        .query_row("SELECT value FROM state WHERE key='branch_note'", [], |r| {
             r.get(0)
         })
         .unwrap();
     let mut note_val: serde_json::Value = serde_json::from_str(&raw).unwrap();
     note_val["since"] = json!(1_000_000_i64);
     db.execute(
-        "UPDATE meta SET value=?1 WHERE key='branch_note'",
+        "UPDATE state SET value=?1 WHERE key='branch_note'",
         [note_val.to_string()],
     )
     .unwrap();

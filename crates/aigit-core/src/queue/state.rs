@@ -10,14 +10,6 @@ use crate::store::{now, one};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
-/// Every read-time state of an entry that has not ended.
-pub const IN_LINE: &[&str] = &["queued", "waiting"];
-
-/// Whether read-time `state` is still active (`queued` or `waiting`).
-pub fn is_in_line(state: &str) -> bool {
-    IN_LINE.contains(&state)
-}
-
 /// Terminal transition payload for ending an active queue entry (`rejected`,
 /// `noop`, or `canceled`).
 pub(crate) struct End<'a> {

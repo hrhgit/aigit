@@ -76,17 +76,34 @@ impl PreparedWrite {
     }
 }
 
+/// Whether `request::handle` still needs to flush `events_durable` for the response.
+#[derive(Clone, Copy)]
+pub(super) enum Durable {
+    /// Already satisfied (or `on_disk: true` already applied).
+    Done,
+    /// Caller has not checked `events_durable` yet.
+    Check,
+    /// Caller already observed `events_durable < seq` in the read snapshot.
+    Flush(i64),
+}
+
 /// One request, answered. Every event number in the answer (`next`,
 /// `last_event`, any `opened_seq`) is on the disk before it leaves unless
 /// `on_disk: true` asks to cap sequence numbers to `events_durable` instead.
 pub fn handle(store: &Store, req: &Value) -> Result<Value> {
     let on_disk = wants_on_disk(req);
-    let (mut answer, durable_done) = answer(store, req, on_disk)?;
-    if !durable_done {
-        if on_disk {
-            cap_on_disk(&mut answer, store.durable_events()?);
-        } else {
-            store.durable_to(handed(&answer))?;
+    let (mut answer, durable) = answer(store, req, on_disk)?;
+    match durable {
+        Durable::Done => {}
+        Durable::Check => {
+            if on_disk {
+                cap_on_disk(&mut answer, store.durable_events()?);
+            } else {
+                store.durable_to(handed(&answer))?;
+            }
+        }
+        Durable::Flush(seq) => {
+            store.flush_durable_to(seq)?;
         }
     }
     Ok(answer)
@@ -103,7 +120,7 @@ fn wants_on_disk(req: &Value) -> bool {
 
 /// Cap sequence numbers in `answer` to `durable` (`events_durable`) when the
 /// caller requested `on_disk: true`.
-fn cap_on_disk(answer: &mut Value, durable: i64) {
+pub(crate) fn cap_on_disk(answer: &mut Value, durable: i64) {
     fn cap_opened(v: &mut Value, durable: i64) {
         match v {
             Value::Object(map) => {
@@ -158,7 +175,7 @@ fn handed(answer: &Value) -> i64 {
     opened(answer).max(top("next")).max(top("last_event"))
 }
 
-fn answer(store: &Store, req: &Value, on_disk: bool) -> Result<(Value, bool)> {
+fn answer(store: &Store, req: &Value, on_disk: bool) -> Result<(Value, Durable)> {
     check(req)?;
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     if !is_write_op(op) {
@@ -175,7 +192,7 @@ fn answer(store: &Store, req: &Value, on_disk: bool) -> Result<(Value, bool)> {
             }
         },
     };
-    Ok((finish_post(store, response, post)?, false))
+    Ok((finish_post(store, response, post)?, Durable::Check))
 }
 
 fn cleanup_failed_prepare(store: &Store, prepared: &PreparedWrite) {

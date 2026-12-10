@@ -46,11 +46,9 @@ fn closed_change_idempotent_publish_rejects_and_close_idempotently_detaches() {
     assert_eq!(closed.code, 0, "{}", closed.out);
     let attached = |lab: &Lab| -> i64 {
         db(lab)
-            .query_row(
-                "SELECT attached FROM origins WHERE change_id=?1",
-                [&c1],
-                |r| r.get(0),
-            )
+            .query_row("SELECT attached FROM changes WHERE id=?1", [&c1], |r| {
+                r.get(0)
+            })
             .unwrap()
     };
     assert_eq!(attached(&lab), 0);
@@ -68,7 +66,7 @@ fn closed_change_idempotent_publish_rejects_and_close_idempotently_detaches() {
 
     // Simulate stale attached=1 on a closed change: idempotent close clears it.
     db(&lab)
-        .execute("UPDATE origins SET attached=1 WHERE change_id=?1", [&c1])
+        .execute("UPDATE changes SET attached=1 WHERE id=?1", [&c1])
         .unwrap();
     let close2 = lab.request(json!({"op": "close", "change": c1, "reason": "abandoned"}));
     assert_eq!(close2.code, 0, "{}", close2.out);
@@ -125,7 +123,15 @@ fn origins_has_no_dir_column_and_reads_split_columns() {
     let c1 = lab.change(&w1);
 
     let conn = db(&lab);
-    let mut stmt = conn.prepare("PRAGMA table_info(origins)").unwrap();
+    let has_origins: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='origins')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!has_origins, "origins table must be merged into changes");
+    let mut stmt = conn.prepare("PRAGMA table_info(changes)").unwrap();
     let cols: Vec<String> = stmt
         .query_map([], |r| r.get::<_, String>(1))
         .unwrap()
@@ -133,8 +139,14 @@ fn origins_has_no_dir_column_and_reads_split_columns() {
         .collect();
     assert!(
         !cols.iter().any(|c| c == "dir"),
-        "origins.dir column must be removed: {cols:?}"
+        "changes.dir JSON column must not exist: {cols:?}"
     );
+    for col in ["time", "machine", "path", "dir_id", "git_dir", "attached"] {
+        assert!(
+            cols.iter().any(|c| c == col),
+            "changes must carry merged origin column {col}: {cols:?}"
+        );
+    }
 
     let shown = lab.ok(&repo, &["show", &c1]);
     assert!(shown["dir"]["machine"].is_string(), "{shown}");

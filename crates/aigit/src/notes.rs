@@ -6,9 +6,9 @@
 //! does not read them. `status` shows the newest one on main, and of it what
 //! each plugin said last: a plugin that looks again appends what it finds
 //! now, and what it said before no longer holds.
-use aigit_core::Store;
+use crate::center::Center;
 use aigit_core::error::Result;
-use aigit_core::store::MAIN;
+use aigit_core::git::MAIN;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -23,18 +23,18 @@ const LOOK_BACK: usize = 50;
 /// says. Each source (`tests:`, `lint:`, …) looks back independently within
 /// those `LOOK_BACK` commits so one plugin's note on a newer commit does not
 /// hide another plugin's note on an earlier commit. `null` when there is none.
-pub fn on_main(store: &Store, main: Option<&str>) -> Result<Value> {
-    if !store.git.has_ref(NOTES)? {
+pub fn on_main(center: &Center, main: Option<&str>) -> Result<Value> {
+    if !center.git.has_ref(NOTES)? {
         return Ok(Value::Null);
     }
     let main = match main {
         Some(main) => main.to_string(),
-        None => match store.git.ref_commit(MAIN)? {
+        None => match center.git.ref_commit(MAIN)? {
             Some(main) => main,
             None => return Ok(Value::Null),
         },
     };
-    let found = store.git.first_parent_notes(&main, NOTES, LOOK_BACK)?;
+    let found = center.git.first_parent_notes(&main, NOTES, LOOK_BACK)?;
     let mut newest: Option<(String, usize, String)> = None;
     let mut seen: HashSet<String> = HashSet::new();
     let mut per_source: Vec<Value> = vec![];

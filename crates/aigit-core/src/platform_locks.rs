@@ -4,7 +4,6 @@
 //! aigit and hits a lock held by its caller (`docs/core/main-branch.md`).
 use crate::error::{Error, Result};
 use crate::platform;
-use crate::store::{lock_at, try_take};
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io;
@@ -19,6 +18,21 @@ pub const ENV: &str = "AIGIT_LOCKS";
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 static HELD: LazyLock<Mutex<Vec<(u64, PathBuf)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// A file to take a lock on, made if missing; not taken yet.
+pub fn lock_at(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.create(true).write(true).truncate(false).open(path)
+}
+
+/// Take a lock if it is free. `false`: someone else holds it.
+pub fn try_take(lock: &File) -> Result<bool> {
+    match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
 
 /// RAII guard for an exclusive OS file lock that is registered in-process
 /// while held so spawned external programs receive it in `AIGIT_LOCKS`.

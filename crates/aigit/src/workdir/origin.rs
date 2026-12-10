@@ -1,8 +1,9 @@
-//! Work-directory identity (`aigit-dir-id`), center `origins` attachment
-//! queries, and `dir.gone` enrichment for `show`/`latest`.
+//! Work-directory identity (`aigit-dir-id`), center attachment queries, and
+//! `dir.gone` enrichment for `show`/`latest`.
 use super::WorkDir;
+use crate::center::{Center, LocalOrigin};
 use aigit_core::error::Result;
-use aigit_core::store::{LocalOrigin, Store};
+use aigit_core::names;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -19,36 +20,34 @@ pub(super) fn dir_id(gitdir: &Path) -> Option<String> {
 
 /// The changes this machine's work directories are at work on, excluding those
 /// with a landing in line.
-pub(super) fn attached_here(store: &Store) -> Result<Vec<LocalOrigin>> {
-    let machine = store.machine_id()?;
-    store.attached_on(&machine)
+pub(super) fn attached_here(center: &Center) -> Result<Vec<LocalOrigin>> {
+    center.attached_on()
 }
 
 /// The open changes the work directory with `dir_id` on this machine is at work on.
-pub(super) fn attached_to(store: &Store, dir_id: &str) -> Result<Vec<String>> {
-    let machine = store.machine_id()?;
-    store.attached_to(&machine, dir_id)
+pub(super) fn attached_to(center: &Center, dir_id: &str) -> Result<Vec<String>> {
+    center.attached_to(dir_id)
 }
 
 /// Whether the work directory a change was published from (`dir` of `show`) is
 /// gone, using `worktree::locate_gitdir`. `None`: another machine or no `git_dir`.
-fn origin_gone(store: &Store, dir: &Value) -> Option<bool> {
-    let ours = store.meta(aigit_core::names::MACHINE_META).ok().flatten()?;
+fn origin_gone(center: &Center, dir: &Value) -> Option<bool> {
+    let ours = center.machine_id().ok()?;
     if dir["machine"].as_str() != Some(ours.as_str()) {
         return None;
     }
     let git_dir = dir["git_dir"].as_str()?;
     Some(matches!(
-        super::worktree::locate_gitdir(store, git_dir, dir["id"].as_str()),
+        super::worktree::locate_gitdir(center, git_dir, dir["id"].as_str()),
         super::worktree::Location::Gone
     ))
 }
 
 /// `show`/`latest`'s answer, enriched with whether the directory of the change
 /// is gone (`dir.gone`; `null` when this machine cannot tell).
-pub fn tell_gone(store: &Store, shown: &mut Value) {
+pub fn tell_gone(center: &Center, shown: &mut Value) {
     if shown["dir"].is_object() {
-        let gone = origin_gone(store, &shown["dir"]);
+        let gone = origin_gone(center, &shown["dir"]);
         shown["dir"]["gone"] = json!(gone);
     }
 }
@@ -56,24 +55,24 @@ pub fn tell_gone(store: &Store, shown: &mut Value) {
 impl WorkDir {
     /// Build the `dir` origin object sent to the kernel along with `publish`:
     /// machine, worktree path, git directory (relative to common dir), and id.
-    pub(super) fn own(&self, store: &Store) -> Result<Value> {
+    pub(super) fn own(&self, center: &Center) -> Result<Value> {
         let id = match dir_id(&self.gitdir) {
             Some(id) => id,
             None => {
-                let id = store.new_id()?;
+                let id = names::new_id()?;
                 let tmp = self.gitdir.join(format!("{DIR_ID}.tmp"));
                 fs::write(&tmp, &id)?;
                 fs::rename(&tmp, self.gitdir.join(DIR_ID))?;
                 id
             }
         };
-        let dir = match self.gitdir.strip_prefix(&store.git.common) {
+        let dir = match self.gitdir.strip_prefix(&center.git.common) {
             Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
             Ok(rel) => rel.to_string_lossy().into_owned(),
             Err(_) => self.gitdir.to_string_lossy().into_owned(),
         };
         Ok(json!({
-            "machine": store.machine_id()?,
+            "machine": center.machine_id()?,
             "path": self.root.to_string_lossy(),
             "git_dir": dir,
             "id": id,

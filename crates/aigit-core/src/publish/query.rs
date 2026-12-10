@@ -2,7 +2,7 @@
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::names::Who;
-use crate::store::{Store, column, one, parsed, row, rows};
+use crate::store::{column, one, parsed};
 use rusqlite::{Connection, Row};
 use serde_json::{Value, json};
 
@@ -79,70 +79,10 @@ pub(super) fn fallback_who(latest_who: Option<&Value>, name: String) -> Value {
     }
 }
 
-/// Minimal version metadata for work-directory recovery and adoption.
-#[derive(Clone, Debug)]
-pub struct VersionMeta {
-    pub commit: String,
-    pub tree: String,
-    pub base: String,
-    pub head: Option<String>,
-    pub agent: Option<String>,
-}
-
-/// One change's state (`"open"` / `"closed"`) and recorded versions in sequence
-/// order.
-#[derive(Clone, Debug)]
-pub struct ChangeVersions {
-    pub state: String,
-    pub versions: Vec<VersionMeta>,
-}
-
-/// Read one change's state and all versions in a single WAL snapshot, or `None`
-/// if the change row is absent.
-pub(crate) fn change_versions(store: &Store, change: &str) -> Result<Option<ChangeVersions>> {
-    store.read_snapshot(|db| {
-        let Some(state) = one::<String>(db, "SELECT state FROM changes WHERE id=?1", [change])?
-        else {
-            return Ok(None);
-        };
-        type Row = (String, String, String, Option<String>, Option<String>);
-        let list = rows::<Row>(
-            db,
-            "SELECT commit_sha, tree, base, head, agent FROM versions WHERE change_id=?1 ORDER BY seq",
-            [change],
-        )?
-        .into_iter()
-        .map(|(commit, tree, base, head, agent)| VersionMeta {
-            commit,
-            tree,
-            base,
-            head,
-            agent,
-        })
-        .collect();
-        Ok(Some(ChangeVersions {
-            state,
-            versions: list,
-        }))
-    })
-}
-
-/// Read one change's title and latest version's `labels` JSON, or `None` if
-/// the change row is absent.
-pub(crate) fn change_meta(store: &Store, change: &str) -> Result<Option<(String, Value)>> {
-    let sql = "SELECT c.title, lv.labels
-               FROM changes c
-               LEFT JOIN versions lv ON lv.change_id=c.id
-                 AND lv.seq=(SELECT MAX(seq) FROM versions WHERE change_id=c.id)
-               WHERE c.id=?1";
-    Ok(row::<(String, Option<String>)>(&store.db, sql, [change])?
-        .map(|(title, labels)| (title, labels.map(parsed).unwrap_or(Value::Null))))
-}
-
 /// Find a change by its id or a unique prefix of it.
 /// Unique match returns the full id; 0 matches returns `not_found`; >1 matches
 /// returns `usage` listing the candidate ids in `message` and `data.candidates`.
-pub fn resolve(db: &Connection, prefix: &str) -> Result<String> {
+pub(crate) fn resolve(db: &Connection, prefix: &str) -> Result<String> {
     if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
         return err("invalid", format!("改动号不合法：{prefix}"));
     }

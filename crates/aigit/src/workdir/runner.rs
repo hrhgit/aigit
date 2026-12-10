@@ -8,14 +8,13 @@
 //! from `AIGIT_LOCKS` while staying OS-locked so `followCommand` can still run
 //! `queue wait` and `runner_alive` remains true for the runner's full lifetime.
 use super::spread::{needs_spread, spread};
-use super::{ask, lock_at, try_take, view};
+use super::{ask, view};
+use crate::center::{Center, MainInfo};
 use crate::mirror::AlignResult;
 use crate::plugin::{exec, pre_land};
 use aigit_core::error::Result;
-use aigit_core::locks::LockGuard;
-use aigit_core::platform;
-use aigit_core::queue::PRE_LAND_HOOK;
-use aigit_core::store::{MAIN, Store, now};
+use aigit_core::git::MAIN;
+use aigit_core::platform::{self, LockGuard, lock_at, now, try_take};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -142,12 +141,12 @@ fn find_next_work(
 }
 
 /// Trigger one kernel `pass` without writing any verdict (nonexistent commit).
-fn nudge_pass(store: &Store) -> Result<()> {
+fn nudge_pass(center: &Center) -> Result<()> {
     ask(
-        store,
+        center,
         json!({
             "op": "verdict",
-            "by": PRE_LAND_HOOK,
+            "by": pre_land::POINT,
             "commit": "0000000000000000000000000000000000000000",
             "decision": Value::Null,
         }),
@@ -157,49 +156,58 @@ fn nudge_pass(store: &Store) -> Result<()> {
 
 /// Whether the queue currently has askable or due-reask work (used by
 /// `kick_runner` and `mirror::align`).
-pub fn has_queue_work(store: &Store) -> Result<bool> {
-    let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-    if meta["wanted"].as_i64().unwrap_or(0) == 0 {
+pub fn has_queue_work(center: &Center) -> Result<bool> {
+    let info = center.main_info(true)?;
+    if info.wanted == 0 {
         return Ok(false);
     }
-    has_queue_work_when_wanted(store)
+    has_queue_work_when_wanted(center)
 }
 
-fn has_queue_work_when_wanted(store: &Store) -> Result<bool> {
-    let q = ask(store, json!({"op": "queue", "all": false}))?;
+fn has_queue_work_when_wanted(center: &Center) -> Result<bool> {
+    let q = ask(center, json!({"op": "queue", "all": false}))?;
     let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
     if entries.is_empty() {
         return Ok(false);
     }
-    let reask_after = store
+    let reask_after = center
+        .git
         .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
         .as_secs() as i64;
     let empty = HashSet::new();
     Ok(find_next_work(entries, reask_after, now(), &empty).is_some())
 }
 
-/// At command exit: check `op: "main"` (`on_disk: true`, one SQL query when the
-/// queue is empty); if `wanted > 0` and checks need asking or re-asking, or
-/// idle work directories need `spread`, start `aigit queue run` in the background.
-pub fn kick_runner(store: &Store) {
+/// At command exit: reuse `known_main` (from `CenterSession::finish`, or fetch
+/// `op: "main"` with `on_disk: true` if absent); if `wanted > 0` and checks need
+/// asking or re-asking, or idle work directories need `spread`, start
+/// `aigit queue run` in the background.
+pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
-    let Ok(meta) = ask(store, json!({"op": "main", "on_disk": true})) else {
-        return;
+    let owned;
+    let info = match known_main {
+        Some(info) => info,
+        None => {
+            let Ok(fetched) = center.main_info(true) else {
+                return;
+            };
+            owned = fetched;
+            &owned
+        }
     };
-    let wanted = meta["wanted"].as_i64().unwrap_or(0);
-    let queue_work = if wanted > 0 {
-        has_queue_work_when_wanted(store).unwrap_or(false)
+    let queue_work = if info.wanted > 0 {
+        has_queue_work_when_wanted(center).unwrap_or(false)
     } else {
         false
     };
     let need_spread =
-        !queue_work && needs_spread(store).unwrap_or(false) && !runner_alive(&store.dir);
+        !queue_work && needs_spread(center).unwrap_or(false) && !runner_alive(&center.dir);
     if !queue_work && !need_spread {
         return;
     }
-    spawn_runner(&store.git.common, &store.dir);
+    spawn_runner(&center.git.common, &center.dir);
 }
 
 fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
@@ -230,15 +238,15 @@ fn finish_run_reply(processed: u64, all: Vec<String>) -> (Value, String) {
 /// submit verdicts until no checks remain to ask, align `aigit.main`, spread
 /// new main to idle work directories, and run auto git maintenance.
 pub fn run_queue(
-    store: &Store,
+    center: &Center,
     lock: Option<LockGuard>,
     initial: AlignResult,
-    after_batch: &dyn Fn(&Store) -> AlignResult,
+    after_batch: &dyn Fn(&Center) -> AlignResult,
 ) -> Result<(Value, String)> {
-    let lock_path = store.dir.join(RUNNER_LOCK);
+    let lock_path = center.lock_path(RUNNER_LOCK);
     let mut lock = match lock {
         Some(g) => g,
-        None => match try_runner_lock(&store.dir)? {
+        None => match try_runner_lock(&center.dir)? {
             Some(g) => g,
             None => {
                 let r = json!({"running": true, "processed": 0, "brought": []});
@@ -251,16 +259,17 @@ pub fn run_queue(
 
     let mut processed = 0u64;
     let mut reasked: HashSet<(i64, String, String)> = HashSet::new();
-    exec::sweep(&store.dir, "hook-", Duration::ZERO);
+    exec::sweep(&center.dir, "hook-", Duration::ZERO);
 
     loop {
         lock.reexport(&lock_path);
         let mut nudged = false;
         loop {
-            store.git.rest();
-            let q = ask(store, json!({"op": "queue", "all": false}))?;
+            center.git.rest();
+            let q = ask(center, json!({"op": "queue", "all": false}))?;
             let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let reask_after = store
+            let reask_after = center
+                .git
                 .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
                 .as_secs() as i64;
             match find_next_work(entries, reask_after, now(), &reasked) {
@@ -274,13 +283,13 @@ pub fn run_queue(
                         let cand = entry["candidate"].as_str().unwrap_or("").to_string();
                         reasked.insert((id, cand, by.clone()));
                     }
-                    if pre_land::ask_and_submit(store, &entry, &by)? {
+                    if pre_land::ask_and_submit(center, &entry, &by)? {
                         processed += 1;
                     }
                     nudged = false;
                 }
                 Some(QueueWork::Nudge) if !nudged => {
-                    nudge_pass(store)?;
+                    nudge_pass(center)?;
                     processed += 1;
                     nudged = true;
                 }
@@ -291,12 +300,13 @@ pub fn run_queue(
         // so `followCommand` can safely run `queue wait` while the OS lock keeps
         // other runners out and `runner_alive` true.
         lock.unexport();
-        record_align(after_batch(store), &mut all, &mut skip);
+        record_align(after_batch(center), &mut all, &mut skip);
 
-        store.git.rest();
-        let q = ask(store, json!({"op": "queue", "all": false}))?;
+        center.git.rest();
+        let q = ask(center, json!({"op": "queue", "all": false}))?;
         let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let reask_after = store
+        let reask_after = center
+            .git
             .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
             .as_secs() as i64;
         if find_next_work(entries, reask_after, now(), &reasked).is_none() {
@@ -305,7 +315,7 @@ pub fn run_queue(
     }
 
     for _ in 0..8 {
-        let outcome = match spread(store, &skip) {
+        let outcome = match spread(center, &skip) {
             Ok(outcome) => outcome,
             Err(e) => {
                 eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
@@ -315,18 +325,19 @@ pub fn run_queue(
         for dir in outcome.brought {
             push_unique(&mut all, dir);
         }
-        if outcome.skipped_busy && store.git.ref_commit(MAIN).ok().flatten() == outcome.start_main {
+        if outcome.skipped_busy && center.git.ref_commit(MAIN).ok().flatten() == outcome.start_main
+        {
             break;
         }
-        if !needs_spread(store).unwrap_or(false) {
+        if !needs_spread(center).unwrap_or(false) {
             break;
         }
-        if let Some(dir) = after_batch(store).caught_up {
+        if let Some(dir) = after_batch(center).caught_up {
             push_unique(&mut all, dir.to_string_lossy().into_owned());
         }
     }
     if processed > 0 {
-        run_maintenance(store);
+        run_maintenance(center);
     }
     drop(lock);
     Ok(finish_run_reply(processed, all))
@@ -335,8 +346,8 @@ pub fn run_queue(
 /// `aigit queue retry <id>`: withdraw every `pending` verdict on entry `id`'s
 /// current candidate and (for `land`) version, preserving all `pass` verdicts.
 /// If the entry is not `waiting`, does nothing and sets `retried: false`.
-pub fn retry_entry(store: &Store, id: i64) -> Result<Value> {
-    let raw = ask(store, json!({"op": "queue", "entry": id}))?;
+pub fn retry_entry(center: &Center, id: i64) -> Result<Value> {
+    let raw = ask(center, json!({"op": "queue", "entry": id}))?;
     let entry = raw["entries"][0].clone();
     if entry["state"].as_str() != Some("waiting") {
         let mut out = view::cli_entry(&entry);
@@ -365,18 +376,18 @@ pub fn retry_entry(store: &Store, id: i64) -> Result<Value> {
     for by in pending_checks {
         if let Some(c) = &cand {
             ask(
-                store,
+                center,
                 json!({"op": "verdict", "by": by, "commit": c, "decision": Value::Null}),
             )?;
         }
         if let Some(v) = &ver {
             ask(
-                store,
+                center,
                 json!({"op": "verdict", "by": by, "commit": v, "decision": Value::Null}),
             )?;
         }
     }
-    let after = ask(store, json!({"op": "queue", "entry": id}))?;
+    let after = ask(center, json!({"op": "queue", "entry": id}))?;
     let mut out = view::cli_entry(&after["entries"][0]);
     out["retried"] = json!(true);
     Ok(out)
@@ -384,13 +395,14 @@ pub fn retry_entry(store: &Store, id: i64) -> Result<Value> {
 
 /// Compute on-read `queue_alarms` for `aigit status`: active entries waiting
 /// longer than `aigit.queueAlarm` seconds (0 disables) plus `hook_infra` alarms.
-pub fn queue_alarms(store: &Store) -> Result<Vec<Value>> {
-    let alarm_after = store
+pub fn queue_alarms(center: &Center) -> Result<Vec<Value>> {
+    let alarm_after = center
+        .git
         .config_secs("aigit.queueAlarm", DEFAULT_ALARM_SECS)
         .as_secs() as i64;
     let mut out = Vec::new();
     if alarm_after > 0 {
-        let q = ask(store, json!({"op": "queue", "all": false}))?;
+        let q = ask(center, json!({"op": "queue", "all": false}))?;
         let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let ts = now();
         for (idx, entry) in entries.iter().enumerate() {
@@ -406,7 +418,7 @@ pub fn queue_alarms(store: &Store) -> Result<Vec<Value>> {
                 Some(p) => {
                     let by = p["by"]
                         .as_str()
-                        .filter(|b| !b.is_empty() && *b != PRE_LAND_HOOK)
+                        .filter(|b| !b.is_empty() && *b != pre_land::POINT)
                         .map(|b| json!(b))
                         .unwrap_or(Value::Null);
                     let msg = p["message"].as_str().unwrap_or("").to_string();
@@ -427,15 +439,18 @@ pub fn queue_alarms(store: &Store) -> Result<Vec<Value>> {
             }));
         }
     }
-    out.extend(pre_land::infra_alarms(store)?);
+    out.extend(pre_land::infra_alarms(center)?);
     Ok(out)
 }
 
 /// Run `git maintenance run --auto` once after a batch of work has finished.
-fn run_maintenance(store: &Store) {
-    store.git.rest();
+fn run_maintenance(center: &Center) {
+    center.git.rest();
     let mut lines = Vec::new();
-    match store.git.exec(&["maintenance", "run", "--auto"], &[], None) {
+    match center
+        .git
+        .exec(&["maintenance", "run", "--auto"], &[], None)
+    {
         Ok(out) => {
             if out.code != 0 {
                 lines.push(format!(
@@ -459,7 +474,7 @@ fn run_maintenance(store: &Store) {
     if lines.is_empty() {
         return;
     }
-    let log = store.dir.join("queue.log");
+    let log = center.dir.join("queue.log");
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

@@ -15,8 +15,8 @@ fn head(lab: &Lab, dir: &Path) -> String {
 }
 
 fn spread_seen(lab: &Lab) -> Option<String> {
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.query_row("SELECT value FROM meta WHERE key='spread_seen'", [], |r| {
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).ok()?;
+    db.query_row("SELECT value FROM state WHERE key='spread_seen'", [], |r| {
         r.get(0)
     })
     .ok()

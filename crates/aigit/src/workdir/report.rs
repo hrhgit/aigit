@@ -4,9 +4,10 @@
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
 use super::runner::queue_alarms;
 use super::{Outcome, WorkDir, ask, items, view};
+use crate::center::Center;
 use crate::{mainhook, mirror, notes, plugin_status};
 use aigit_core::error::Result;
-use aigit_core::store::{Store, test_pause};
+use aigit_core::platform::test_pause;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::Path;
@@ -26,28 +27,27 @@ pub(super) enum ReportMode {
 /// notes, overdue queue alarms, and (after releasing the workdir lock) plugin
 /// status reports. In a bare repository, returns the center portion (main,
 /// queue, alarms, plugins) with workdir fields set to `null`.
-pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Value> {
-    let (mut r, plugin_cwd) = match WorkDir::open(store, dir) {
+pub fn status_command(center: &Center, dir: &Path, no_plugins: bool) -> Result<Value> {
+    let (mut r, plugin_cwd) = match WorkDir::open(center, dir) {
         Ok(mut wd) => {
-            let mut r = report_with(store, &mut wd, Outcome::default(), ReportMode::Status)?;
+            let mut r = report_with(center, &mut wd, Outcome::default(), ReportMode::Status)?;
             let main = r["main"].as_str().map(str::to_string);
-            r["mirror"] = mirror::state_at(store, main.as_deref())?;
-            if let Some(hook) = mainhook::status(store, &wd.root)? {
+            r["mirror"] = mirror::state_at(center, main.as_deref())?;
+            if let Some(hook) = mainhook::status(center, &wd.root)? {
                 r["main_hook"] = hook;
             }
             (r, wd.root.clone())
         }
-        Err(e) if e.code == "not_a_workdir" && store.git.config_bool("core.bare", false) => {
-            let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-            let main = meta["main"].as_str().unwrap_or_default().to_string();
-            let mirror = mirror::state_at(store, Some(&main))?;
-            let queue = view::cli_queue(&ask(store, json!({"op": "queue", "all": false}))?);
+        Err(e) if e.code == "not_a_workdir" && center.git.config_bool("core.bare", false) => {
+            let info = center.main_info(true)?;
+            let mirror = mirror::state_at(center, Some(&info.main))?;
+            let queue = view::cli_queue(&ask(center, json!({"op": "queue", "all": false}))?);
             let r = json!({
                 "workdir": Value::Null,
                 "branch": Value::Null,
-                "main": main,
-                "machine": meta["machine"],
-                "merge_rules": meta["merge_rules"],
+                "main": info.main,
+                "machine": info.machine,
+                "merge_rules": info.merge_rules,
                 "base": Value::Null,
                 "head": Value::Null,
                 "behind": Value::Null,
@@ -56,22 +56,22 @@ pub fn status_command(store: &Store, dir: &Path, no_plugins: bool) -> Result<Val
                 "status": Value::Null,
                 "events": [],
             });
-            (r, store.git.common.clone())
+            (r, center.git.common.clone())
         }
         Err(e) => return Err(e),
     };
     let main = r["main"].as_str().map(str::to_string);
     r["main_note"] =
-        notes::on_main(store, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
-    r["queue_alarms"] = json!(queue_alarms(store)?);
+        notes::on_main(center, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
+    r["queue_alarms"] = json!(queue_alarms(center)?);
     // Release the workdir lock before invoking plugins so any plugin
     // inspecting this workdir cannot deadlock on it.
     let (plugins, plugin_path_warnings) = if no_plugins || plugin_status::in_plugin_status() {
         (json!([]), json!([]))
     } else {
         (
-            plugin_status::collect(store, &plugin_cwd)?,
-            plugin_status::path_warnings(store),
+            plugin_status::collect(center, &plugin_cwd)?,
+            plugin_status::path_warnings(center),
         )
     };
     r["plugins"] = plugins;
@@ -192,7 +192,7 @@ pub(crate) fn show_rejection(status: &Value, event: &Value) -> bool {
 /// The change and its events after this directory's cursor, from one kernel
 /// `op:"changes"` read. Only `ReportMode::Sync` advances the cursor.
 fn change_report(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     change: &str,
     mode: ReportMode,
@@ -205,7 +205,7 @@ fn change_report(
         "with": ["conflicts", "landings", "queue"],
         "events": {"since": since, "limit": 200, "on_disk": on_disk, "exclude": ["main_advanced", "dir_connected"]},
     });
-    let resp = ask(store, req)?;
+    let resp = ask(center, req)?;
     let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
         return Ok((Value::Null, vec![]));
     };
@@ -215,8 +215,8 @@ fn change_report(
         }
         return Err(view::item_err(item));
     }
-    let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-    let status = view::cli_status(item, &resp["main"], &meta);
+    let (machine, merge_rules) = center.center_meta()?;
+    let status = view::cli_status(item, &resp["main"], &machine, &merge_rules);
     if mode == ReportMode::Sync
         && let Some(next) = resp["next"].as_i64()
         && next > since
@@ -238,11 +238,11 @@ fn change_report(
 /// merges whose tree already matched their `main` parent, and commits recorded
 /// as `versions.head` of a live landing. Returns `{"first": null, "count": 0}`
 /// when every commit under the catch-up merge is already on `main`.
-fn commits_under_catch_up(store: &Store, head: &str, main: &str) -> Result<Value> {
+fn commits_under_catch_up(center: &Center, head: &str, main: &str) -> Result<Value> {
     if head == main {
         return Ok(Value::Null);
     }
-    let head_info = store.git.commit_info(head)?;
+    let head_info = center.git.commit_info(head)?;
     if head_info.parents.len() < 2
         || head_info
             .trailers(aigit_core::trailers::CATCH_UP)
@@ -255,18 +255,18 @@ fn commits_under_catch_up(store: &Store, head: &str, main: &str) -> Result<Value
     let mut cur = head_info.sha.clone();
     let mut first_step = Some(head_info);
     while seen.insert(cur.clone()) {
-        if cur == main || store.git.is_ancestor(&cur, main)? {
+        if cur == main || center.git.is_ancestor(&cur, main)? {
             break;
         }
         let info = match first_step.take() {
             Some(i) => i,
-            None => store.git.commit_info(&cur)?,
+            None => center.git.commit_info(&cur)?,
         };
         let is_catch_up = !info.trailers(aigit_core::trailers::CATCH_UP).is_empty();
         if is_catch_up
             && let Some(p2) = info.parents.get(1)
-            && store.git.tree_of(p2).ok().as_deref() == Some(info.tree.as_str())
-            && store.git.is_ancestor(p2, main).unwrap_or(false)
+            && center.git.tree_of(p2).ok().as_deref() == Some(info.tree.as_str())
+            && center.git.is_ancestor(p2, main).unwrap_or(false)
         {
             break;
         }
@@ -278,7 +278,7 @@ fn commits_under_catch_up(store: &Store, head: &str, main: &str) -> Result<Value
     }
     if !chain.is_empty() {
         let shas: Vec<&str> = chain.iter().map(|(s, _)| s.as_str()).collect();
-        let landed = store.live_landed_heads(&shas)?;
+        let landed = center.live_landed_heads(&shas)?;
         if let Some(pos) = chain.iter().position(|(s, _)| landed.contains(s)) {
             chain.truncate(pos);
         }
@@ -300,11 +300,40 @@ fn commits_under_catch_up(store: &Store, head: &str, main: &str) -> Result<Value
     }))
 }
 
+/// Build the change status and unread events from an already-fetched
+/// `op: "publish"` response (`ReportMode::Publish` only), querying only
+/// `op: "events"` (`on_disk: true`) instead of repeating `op: "changes"`.
+fn change_report_from_publish(
+    center: &Center,
+    wd: &WorkDir,
+    change: &str,
+    item: &Value,
+) -> Result<(Value, Vec<Value>)> {
+    let (machine, merge_rules) = center.center_meta()?;
+    let status = view::cli_status(item, &item["main"], &machine, &merge_rules);
+    let resp = ask(
+        center,
+        json!({
+            "op": "events",
+            "change": change,
+            "since": wd.state.cursor,
+            "limit": 200,
+            "on_disk": true,
+            "exclude": ["main_advanced", "dir_connected"],
+        }),
+    )?;
+    let news = items(&resp["events"])
+        .filter(|e| e["kind"] != "rejected" || show_rejection(&status, e))
+        .cloned()
+        .collect();
+    Ok((status, news))
+}
+
 /// Build the unified work report for `status`, `publish`, `sync`, and `land`.
 pub(super) fn report_with(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
-    out: Outcome,
+    mut out: Outcome,
     mode: ReportMode,
 ) -> Result<Value> {
     test_pause("report");
@@ -316,9 +345,17 @@ pub(super) fn report_with(
     if mode == ReportMode::Status {
         wd.let_go();
     }
+    let published_item = out.published_item.take();
     let (status, events, main, machine, merge_rules) = match &change {
         Some(change) => {
-            let (st, ev) = change_report(store, wd, change, mode)?;
+            let (st, ev) = match (mode, published_item.as_ref()) {
+                (ReportMode::Publish, Some(item))
+                    if item["main"].as_str().is_some_and(|m| !m.is_empty()) =>
+                {
+                    change_report_from_publish(center, wd, change, item)?
+                }
+                _ => change_report(center, wd, change, mode)?,
+            };
             let main = st["main"].as_str().filter(|m| !m.is_empty());
             let machine = st["machine"].as_str().filter(|m| !m.is_empty());
             let merge_rules = st["merge_rules"].as_str().filter(|m| !m.is_empty());
@@ -331,34 +368,25 @@ pub(super) fn report_with(
                     mr.to_string(),
                 )
             } else {
-                let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-                let m = main
-                    .or_else(|| meta["main"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let mid = machine
-                    .or_else(|| meta["machine"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let mr = merge_rules
-                    .or_else(|| meta["merge_rules"].as_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let info = center.main_info(true)?;
+                let m = main.unwrap_or(&info.main).to_string();
+                let mid = machine.unwrap_or(&info.machine).to_string();
+                let mr = merge_rules.unwrap_or(&info.merge_rules).to_string();
                 (st, ev, m, mid, mr)
             }
         }
         None => {
-            let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
+            let info = center.main_info(true)?;
             (
                 Value::Null,
                 vec![],
-                meta["main"].as_str().unwrap_or_default().to_string(),
-                meta["machine"].as_str().unwrap_or_default().to_string(),
-                meta["merge_rules"].as_str().unwrap_or_default().to_string(),
+                info.main,
+                info.machine,
+                info.merge_rules,
             )
         }
     };
-    let base = wd.base_against(store, &main)?;
+    let base = wd.base_against(center, &main)?;
     let notes = compute_notes(wd, change.is_some(), &main, base == main, mode);
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
@@ -367,7 +395,7 @@ pub(super) fn report_with(
     let under_catch_up = if mode == ReportMode::Publish {
         Value::Null
     } else {
-        commits_under_catch_up(store, &head, &main)?
+        commits_under_catch_up(center, &head, &main)?
     };
     Ok(json!({
         "workdir": wd.root.to_string_lossy(),

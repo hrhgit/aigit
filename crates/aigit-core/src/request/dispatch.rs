@@ -1,6 +1,6 @@
 //! Read and write operation parsing and dispatch for JSON kernel requests.
-use super::PreparedWrite;
 use super::expect::Expect;
+use super::{Durable, PreparedWrite};
 use crate::error::{Error, Result, err};
 use crate::names::Who;
 use crate::queue::verdicts::{Decision, VerdictWrite};
@@ -28,7 +28,7 @@ impl<'a> Args<'a> {
     }
 }
 
-pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<(Value, bool)> {
+pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<(Value, Durable)> {
     let a = Args(req);
     let op = a.need("op")?;
 
@@ -36,10 +36,12 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
         "main" => {
             let main = store.reconcile()?;
             let (raw_last, wanted, durable, machine) = store.main_summary()?;
-            let (last_event, durable_done) = if on_disk {
-                (raw_last.min(durable), true)
+            let (last_event, dur) = if on_disk {
+                (raw_last.min(durable), Durable::Done)
+            } else if raw_last <= durable {
+                (raw_last, Durable::Done)
             } else {
-                (raw_last, raw_last <= durable)
+                (raw_last, Durable::Flush(raw_last))
             };
             let out = json!({
                 "main": main,
@@ -50,12 +52,13 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
                 "last_event": last_event,
                 "wanted": wanted,
             });
-            Ok((out, durable_done))
+            Ok((out, dur))
         }
         "changes" => {
             let ask = publish::ChangesAsk::of(req)?;
             store.reconcile()?;
-            Ok((publish::changes(store, &ask)?, false))
+            let (out, done) = publish::changes(store, &ask, on_disk)?;
+            Ok((out, if done { Durable::Done } else { Durable::Check }))
         }
         "events" => {
             let change = a
@@ -66,8 +69,15 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
             let skip = kinds(req, "exclude")?;
             let only: Vec<&str> = only.iter().map(String::as_str).collect();
             let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-            let out = events::events(store, &events_ask(req, change.as_deref(), &only, &skip))?;
-            Ok((out, false))
+            let (out, durable) =
+                events::events(store, &events_ask(req, change.as_deref(), &only, &skip))?;
+            let next = out["next"].as_i64().unwrap_or(0);
+            let dur = if on_disk || next <= durable {
+                Durable::Done
+            } else {
+                Durable::Flush(next)
+            };
+            Ok((out, dur))
         }
         "queue" => {
             if req.get("request_prefix").is_some() {
@@ -91,11 +101,11 @@ pub(super) fn execute_read(store: &Store, req: &Value, on_disk: bool) -> Result<
             if entry_id.is_some() {
                 store.reconcile()?;
             }
-            Ok((queue::list(store, all, entry_id)?, false))
+            Ok((queue::list(store, all, entry_id)?, Durable::Done))
         }
         "merge" => Ok((
             merge(store, a.text("change"), a.need("tree")?, a.need("base")?)?,
-            false,
+            Durable::Done,
         )),
         other => err("usage", format!("不认识的请求：{other}")),
     }

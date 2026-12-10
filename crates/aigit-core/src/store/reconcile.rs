@@ -1,8 +1,6 @@
 //! Reconciling SQLite state with `refs/aigit/main`: the single recovery path.
-use super::db::{
-    column, event, failpoint, mark_stale, meta_get, meta_set, now, row, rows, test_pause,
-};
-use super::{MAIN, Store};
+use super::db::{column, event, mark_stale, meta_get, meta_set, row, rows};
+use super::{MAIN, Store, failpoint, now, test_pause};
 use crate::error::{Error, Result, err};
 use crate::git::{Git, Logged, trailers};
 use crate::message::trailers as key;
@@ -248,7 +246,7 @@ impl Store {
     /// not continue from what was seen last (someone reset or rewrote it), all
     /// of its history is read again: a landing that is no longer in main is no
     /// longer a landing.
-    pub fn reconcile(&self) -> Result<String> {
+    pub(crate) fn reconcile(&self) -> Result<String> {
         if self.sync_merge_rules()? {
             self.reconciled_main.take();
         } else {
@@ -277,7 +275,7 @@ impl Store {
     }
 
     /// Reconcile main for a write path (alias of `reconcile`).
-    pub fn reconcile_for_write(&self) -> Result<String> {
+    pub(crate) fn reconcile_for_write(&self) -> Result<String> {
         self.reconcile()
     }
 

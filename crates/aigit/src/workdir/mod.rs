@@ -44,13 +44,11 @@ pub use sync::{abandon, close, new_change, sync};
 pub use view::{cli_entry, cli_ls, cli_queue, cli_show};
 pub(crate) use worktree::git_busy;
 
+use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
-use aigit_core::locks::LockGuard;
-use aigit_core::platform::{self, FileStamp};
-use aigit_core::request;
-use aigit_core::store::{Store, usable_dir};
-pub(crate) use aigit_core::store::{lock_at, try_take};
+use aigit_core::names;
+use aigit_core::platform::{self, FileStamp, LockGuard, usable_dir};
 use scan::has_markers;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -58,6 +56,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const LOCK: &str = "aigit-work.lock";
+
+/// Every read-time queue entry state that has not ended.
+pub const IN_LINE: &[&str] = &["queued", "waiting"];
+
+/// Whether read-time queue entry `state` is still active (`queued` or `waiting`).
+pub fn is_in_line(state: &str) -> bool {
+    IN_LINE.contains(&state)
+}
 
 /// Explicit `--title` / `--label` flags passed to the current command.
 /// Parsed at the command entry and applied only when a version is actually
@@ -81,7 +87,7 @@ impl Describe {
         };
         for label in labels {
             // Kept as written. It becomes one line of a commit message, so it has to be one line.
-            let Some((k, v)) = aigit_core::publish::parse_label(label) else {
+            let Some((k, v)) = names::parse_label(label) else {
                 let shown = label.escape_debug();
                 return err("usage", format!("标签要写成一行 键=值，键不能空：{shown}"));
             };
@@ -113,6 +119,9 @@ impl Describe {
 pub struct Outcome {
     pub merged: bool,
     pub published: Option<String>,
+    /// Fresh status-like change object returned by `op: "publish"` so
+    /// `ReportMode::Publish` avoids a duplicate `op: "changes"` read.
+    pub(super) published_item: Option<Value>,
     /// Paths that conflict; nothing was changed because of them (JSON `"pending"`).
     pub conflicts: Vec<String>,
     pub closed: Option<(String, String)>,
@@ -158,15 +167,8 @@ pub struct WorkDir {
     ident: OnceCell<Ident>,
 }
 
-/// Kernel request protocol spoken by CLI wrappers.
-const CLIENT_PROTOCOL: u64 = 2;
-
-pub fn ask(store: &Store, mut req: Value) -> Result<Value> {
-    if let Some(map) = req.as_object_mut() {
-        map.entry("protocol")
-            .or_insert_with(|| json!(CLIENT_PROTOCOL));
-    }
-    request::handle(store, &req)
+pub fn ask(center: &Center, req: Value) -> Result<Value> {
+    center.ask(req)
 }
 
 /// The items of a JSON array; none when it is not one.
@@ -191,26 +193,26 @@ pub fn clean(text: &str) -> String {
 
 impl WorkDir {
     /// Open the work directory that contains `start`. One command at a time per directory.
-    pub fn open(store: &Store, start: &Path) -> Result<WorkDir> {
-        let (root, gitdir) = WorkDir::find(store, start)?;
-        WorkDir::open_at(store, root, gitdir)
+    pub fn open(center: &Center, start: &Path) -> Result<WorkDir> {
+        let (root, gitdir) = WorkDir::find(center, start)?;
+        WorkDir::open_at(center, root, gitdir)
     }
 
     /// Open a work directory whose `(root, gitdir)` are already known.
-    pub(crate) fn open_at(store: &Store, root: PathBuf, gitdir: PathBuf) -> Result<WorkDir> {
+    pub(crate) fn open_at(center: &Center, root: PathBuf, gitdir: PathBuf) -> Result<WorkDir> {
         let lock = LockGuard::take(&gitdir.join(LOCK))?;
-        Ok(WorkDir::with_lock(store, root, gitdir, lock, false))
+        Ok(WorkDir::with_lock(center, root, gitdir, lock, false))
     }
 
     /// Open a work directory without blocking on `aigit-work.lock`, ignoring
     /// `aigit hold` (used by `mainhook/post_commit.rs`, M-05: holds only block
     /// automatic main catch-up, not recording/replaying commits).
-    pub(crate) fn try_open_at(store: &Store, root: PathBuf, gitdir: PathBuf) -> Result<TryOpen> {
+    pub(crate) fn try_open_at(center: &Center, root: PathBuf, gitdir: PathBuf) -> Result<TryOpen> {
         let Some(lock) = LockGuard::try_take(&gitdir.join(LOCK))? else {
             return Ok(TryOpen::CommandBusy);
         };
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
-            store, root, gitdir, lock, true,
+            center, root, gitdir, lock, true,
         ))))
     }
 
@@ -219,7 +221,7 @@ impl WorkDir {
     /// (`CommandBusy`), or one holds it (`aigit hold`, including waiting `land`
     /// PID holds) (`Occupied`).
     pub(crate) fn open_if_free_at(
-        store: &Store,
+        center: &Center,
         root: PathBuf,
         gitdir: PathBuf,
     ) -> Result<TryOpen> {
@@ -230,16 +232,16 @@ impl WorkDir {
             return Ok(TryOpen::Occupied);
         }
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
-            store, root, gitdir, lock, true,
+            center, root, gitdir, lock, true,
         ))))
     }
 
     /// The top of the work tree around `start`, and its git directory.
-    pub(crate) fn find(store: &Store, start: &Path) -> Result<(PathBuf, PathBuf)> {
-        WorkDir::find_at(&store.git.at(start), start)
+    pub(crate) fn find(center: &Center, start: &Path) -> Result<(PathBuf, PathBuf)> {
+        WorkDir::find_at(&center.git.at(start), start)
     }
 
-    /// Locate a work directory without opening the center (`Store`).
+    /// Locate a work directory without opening the center.
     pub(crate) fn find_at(git: &Git, start: &Path) -> Result<(PathBuf, PathBuf)> {
         let Some((top, gitdir)) = git
             .discover_repo()?
@@ -257,14 +259,14 @@ impl WorkDir {
     }
 
     fn with_lock(
-        store: &Store,
+        center: &Center,
         root: PathBuf,
         gitdir: PathBuf,
         lock: LockGuard,
         quiet: bool,
     ) -> WorkDir {
         let mut wd = WorkDir {
-            git: store.git.for_worktree(&root, &gitdir),
+            git: center.git.for_worktree(&root, &gitdir),
             root,
             gitdir,
             state: State::default(),
@@ -274,7 +276,7 @@ impl WorkDir {
             at: RefCell::new(None),
             ident: OnceCell::new(),
         };
-        wd.load(store, quiet);
+        wd.load(center, quiet);
         wd
     }
 
@@ -301,11 +303,11 @@ impl WorkDir {
         self.lock = None;
     }
 
-    pub(super) fn resume(&mut self, store: &Store) -> Result<()> {
+    pub(super) fn resume(&mut self, center: &Center) -> Result<()> {
         self.lock = Some(LockGuard::take(&self.gitdir.join(LOCK))?);
         self.waiting = None;
         self.clear_position();
-        self.load(store, false);
+        self.load(center, false);
         Ok(())
     }
 
@@ -385,14 +387,14 @@ impl WorkDir {
         self.ident.get_or_init(|| self.git.ident()).clone()
     }
 
-    pub(super) fn title_for(&self, store: &Store, explicit: Option<&str>) -> String {
+    pub(super) fn title_for(&self, center: &Center, explicit: Option<&str>) -> String {
         if let Some(t) = explicit.map(clean).filter(|t| !t.is_empty()) {
             return t;
         }
         if let Ok(Some(branch)) = self.branch() {
             let short = branch.strip_prefix("refs/heads/").unwrap_or(&branch);
             let short = short.strip_prefix("aigit/").unwrap_or(short);
-            if short != store.main_branch {
+            if short != center.main_branch {
                 return clean(short);
             }
         }

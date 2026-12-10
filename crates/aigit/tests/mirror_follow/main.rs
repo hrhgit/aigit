@@ -249,33 +249,35 @@ fn what_cannot_be_joined_is_settled_on_the_branch() {
 
     let m = mirror(&lab, &w1);
     assert_eq!(m["state"], "conflict", "{m}");
+    assert_eq!(m["alarm"], true, "{m}");
     assert_eq!(strings(&m["paths"]), ["f.txt"]);
     assert_eq!(lab.main(), landing, "nothing was moved");
     assert_eq!(lab.branch_main(), own);
-    // Earlier `land` emitted one `blocked` event; committing now emitted one `conflict` event.
-    let conflicts: Vec<_> = lab
-        .events()
-        .into_iter()
-        .filter(|e| e["kind"] == "branch_apart" && e["data"]["kind"] == "conflict")
-        .collect();
-    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
-    let apart = &conflicts[0];
-    assert_eq!(apart["change"], Value::Null);
-    assert_eq!(
-        apart["data"],
-        json!({"name": "main", "at": own, "main": landing, "kind": "conflict", "paths": ["f.txt"]})
-    );
+    assert_eq!(lab.count("branch_apart", None), 0);
+    let cli_db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
+    let note: Value = serde_json::from_str(
+        &cli_db
+            .query_row("SELECT value FROM state WHERE key='branch_note'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(note["name"], "main", "{note}");
+    assert_eq!(note["branch"], own, "{note}");
+    assert_eq!(note["main"], landing, "{note}");
+    assert_eq!(note["kind"], "conflict", "{note}");
+    assert_eq!(note["paths"], json!(["f.txt"]), "{note}");
+    drop(cli_db);
     let said = lab.text(&w1, &["status"]);
     assert!(said.contains("git merge aigit/main"), "{said}");
-    let told = lab.text(&repo, &["events"]);
-    assert!(told.contains("冲突，没有并入主干：f.txt"), "{told}");
-    // Said once, however far main moves on meanwhile.
-    let total_before = lab.count("branch_apart", None);
+    assert!(said.contains("冲突，没有并入主干：f.txt"), "{said}");
+    // Main keeps advancing without clearing the conflict note on `own`.
     lab.set_line(&w2, "f.txt", 9, "nine");
     assert!(landed(&lab.ok(&w2, &["land"])));
     lab.settle();
     assert_eq!(mirror(&lab, &w1)["state"], "conflict");
-    assert_eq!(lab.count("branch_apart", None), total_before);
+    assert_eq!(lab.count("branch_apart", None), 0);
     assert_eq!(lab.branch_main(), own);
     let before = lab.main();
 
@@ -352,8 +354,8 @@ fn following_can_be_switched_off() {
 #[test]
 fn with_nothing_remembered_the_two_are_told_apart_by_what_they_hold() {
     let forget = |lab: &Lab| {
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        db.execute("DELETE FROM meta WHERE key LIKE 'branch_%'", [])
+        let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
+        db.execute("DELETE FROM state WHERE key LIKE 'branch_%'", [])
             .unwrap();
     };
     let lab = Lab::new("m-new");

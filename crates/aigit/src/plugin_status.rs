@@ -6,8 +6,8 @@
 //! --json`, at most `aigit.pluginStatusTimeout` each (default 2s). A
 //! program not found, that cannot start, runs too long, fails, or says no
 //! JSON object, is said with `ok: false` and why, never skipped.
+use crate::center::Center;
 use crate::plugin::exec;
-use aigit_core::Store;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
 use std::fs;
@@ -37,8 +37,8 @@ pub fn in_plugin_status() -> bool {
 
 /// Ignored entries in `aigit.pluginPath` (relative paths or missing directories),
 /// reported once by `aigit status` without failing the command.
-pub fn path_warnings(store: &Store) -> Value {
-    let warnings: Vec<Value> = exec::plugin_paths(&store.git)
+pub fn path_warnings(center: &Center) -> Value {
+    let warnings: Vec<Value> = exec::plugin_paths(&center.git)
         .warnings
         .into_iter()
         .map(|w| {
@@ -53,8 +53,8 @@ pub fn path_warnings(store: &Store) -> Value {
 }
 
 /// The programs to ask: those at the point `status`.
-fn programs(store: &Store) -> Result<Vec<exec::Program>> {
-    exec::programs(store, POINT, KEY)
+fn programs(center: &Center) -> Result<Vec<exec::Program>> {
+    exec::programs(center, POINT, KEY)
 }
 
 fn has_status_file(data_dir: &Path, program: &exec::Program) -> bool {
@@ -64,26 +64,26 @@ fn has_status_file(data_dir: &Path, program: &exec::Program) -> bool {
 }
 
 /// Ask every program at the point `status` how it stands, all at once.
-pub fn collect(store: &Store, cwd: &Path) -> Result<Value> {
-    let programs = programs(store)?;
+pub fn collect(center: &Center, cwd: &Path) -> Result<Value> {
+    let programs = programs(center)?;
     if programs.is_empty() {
         return Ok(json!([]));
     }
-    let limit = store.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
+    let limit = center.git.config_secs(TIMEOUT_KEY, DEFAULT_TIMEOUT_SECS);
     let pid = std::process::id();
-    let needs_spawn = programs.iter().any(|p| !has_status_file(&store.dir, p));
+    let needs_spawn = programs.iter().any(|p| !has_status_file(&center.dir, p));
     if needs_spawn {
-        store.git.rest();
+        center.git.rest();
         // What an `aigit status` killed while it asked left behind: none runs
         // anywhere near this long.
         exec::sweep(
-            &store.dir,
+            &center.dir,
             "status-",
             Duration::from_secs(3600).max(limit * 2),
         );
     }
 
-    let at = &exec::Places::of(store);
+    let at = &exec::Places::of(center);
     if programs.len() == 1 {
         let one = query_one(&programs[0], 0, cwd, at, limit, pid);
         return Ok(Value::Array(vec![one]));

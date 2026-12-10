@@ -1,8 +1,9 @@
 //! Installing and upgrading the shared main-checkout hook (`post-commit`).
 use super::{hooks_elsewhere, post_commit};
+use crate::center::Center;
 use crate::mirror::branch;
 use aigit_core::error::{Result, err};
-use aigit_core::{Store, git, platform};
+use aigit_core::{git, platform};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -38,15 +39,15 @@ fn format_chained(post_commit_chained: bool) -> &'static str {
 /// Preserves an existing non-aigit `post-commit` hook by renaming it alongside
 /// ours (`orig`) and calling it first, recording chained state in
 /// `aigit.mainHookChained`.
-pub fn install(store: &Store, dir: &Path) -> Result<Value> {
-    if let Some((path, why)) = hooks_elsewhere(store, dir)? {
+pub fn install(center: &Center, dir: &Path) -> Result<Value> {
+    if let Some((path, why)) = hooks_elsewhere(center, dir)? {
         let why = format!("未安装主检出钩子（post-commit）：{why}。");
         return Ok(json!({"state": "skipped", "hooks_path": path, "why": why}));
     }
-    let _turn = branch::branch_lock(store, true)?;
-    let configured = store.git.config(git::MAIN_HOOK_CHAINED)?;
+    let _turn = branch::branch_lock(center, true)?;
+    let configured = center.git.config(git::MAIN_HOOK_CHAINED)?;
     let (state, orig, post_chained) = install_one(
-        store,
+        center,
         post_commit::HOOK_NAME,
         post_commit::ORIG_NAME,
         post_commit::MARKER,
@@ -55,7 +56,7 @@ pub fn install(store: &Store, dir: &Path) -> Result<Value> {
     )?;
     let chained_value = format_chained(post_chained);
     if configured.as_deref() != Some(chained_value) {
-        store
+        center
             .git
             .config_local_set(git::MAIN_HOOK_CHAINED, chained_value)?;
     }
@@ -70,14 +71,14 @@ type Build = fn(Option<&str>, Option<&str>) -> String;
 
 /// Install one hook: returns `(state, backup_name, is_chained)`.
 fn install_one(
-    store: &Store,
+    center: &Center,
     name: &str,
     orig_name: &str,
     marker: &str,
     build: Build,
     configured_chained: Option<&str>,
 ) -> Result<(&'static str, Option<String>, bool)> {
-    let hooks_dir = store.git.common.join("hooks");
+    let hooks_dir = center.git.common.join("hooks");
     let hook_path = hooks_dir.join(name);
     let exe = std::env::current_exe()
         .ok()

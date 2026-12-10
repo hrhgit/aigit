@@ -1,16 +1,20 @@
 //! Asking `pre-land` checks (`hooks/pre-land` and `aigit.preLand` plugins)
 //! from `aigit queue run`, submitting their answers via `op: "verdict"`, and
-//! tracking per-program infrastructure health (`hook_infra` alarms).
+//! tracking per-program infrastructure health (`hook_infra` alarms) in `cli/state.db`.
+//!
+//! Missing-value semantics (`hook_health:<program>`): absent means healthy;
+//! any persistent infrastructure failure is rediscovered on the next check.
 use super::exec::{self, Called, InfraKind, Places, Program, Ran};
-use crate::workdir::ask;
+use crate::center::Center;
+use crate::workdir::{ask, is_in_line};
 use aigit_core::error::Result;
+use aigit_core::git;
 use aigit_core::names::{self, Who};
-use aigit_core::store::{Store, now};
-use aigit_core::{git, queue};
+use aigit_core::platform::now;
 use serde_json::{Value, json};
 
-pub const POINT: &str = queue::PRE_LAND_HOOK;
-pub const KEY: &str = queue::PRE_LAND_KEY;
+pub const POINT: &str = "pre-land";
+pub const KEY: &str = "aigit.preLand";
 const HEALTH_PREFIX: &str = "hook_health:";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -60,26 +64,26 @@ enum JsonReply {
 /// Ask one check (`check_by`: `"pre-land"` for `hooks/pre-land`, or plugin name)
 /// about `entry`, record its health, and write back its `op: "verdict"`.
 /// Returns `Ok(true)` if a verdict was submitted, `Ok(false)` if stopped early.
-pub(crate) fn ask_and_submit(store: &Store, entry: &Value, check_by: &str) -> Result<bool> {
+pub(crate) fn ask_and_submit(center: &Center, entry: &Value, check_by: &str) -> Result<bool> {
     let entry_id = entry["entry"].as_i64().unwrap_or(0);
     let candidate = entry["candidate"].as_str().unwrap_or("");
     if candidate.is_empty() {
         return Ok(false);
     }
     let program_name = if check_by == POINT { "" } else { check_by };
-    let program = exec::resolve_one(store, POINT, KEY, program_name);
-    let input = build_input(store, entry)?;
+    let program = exec::resolve_one(center, POINT, KEY, program_name);
+    let input = build_input(center, entry)?;
     let scratch = format!("hook-{entry_id}");
     let stop = || -> Result<bool> {
-        let resp = ask(store, json!({"op": "queue", "entry": entry_id}))?;
+        let resp = ask(center, json!({"op": "queue", "entry": entry_id}))?;
         let cur = &resp["entries"][0];
         let state = cur["state"].as_str().unwrap_or("");
         let same_cand = cur["candidate"].as_str() == Some(candidate);
-        Ok(!queue::is_in_line(state) || !same_cand)
+        Ok(!is_in_line(state) || !same_cand)
     };
 
-    store.git.rest();
-    let decision = ask_one(store, &program, &input, &scratch, &stop)?;
+    center.git.rest();
+    let decision = ask_one(center, &program, &input, &scratch, &stop)?;
     let version = entry["version"].as_str().unwrap_or("");
     let is_land = entry["kind"].as_str() == Some("land");
 
@@ -94,10 +98,10 @@ pub(crate) fn ask_and_submit(store: &Store, entry: &Value, check_by: &str) -> Re
     match decision {
         Decision::Stopped => Ok(false),
         Decision::Allow(about) => {
-            record_health(store, program_name, entry_id, None, "")?;
+            record_health(center, program_name, entry_id, None, "")?;
             let commit = target_commit(about);
             ask(
-                store,
+                center,
                 json!({
                     "op": "verdict",
                     "by": check_by,
@@ -108,10 +112,10 @@ pub(crate) fn ask_and_submit(store: &Store, entry: &Value, check_by: &str) -> Re
             Ok(true)
         }
         Decision::Pending(said) => {
-            record_health(store, program_name, entry_id, None, "")?;
+            record_health(center, program_name, entry_id, None, "")?;
             let commit = target_commit(said.about);
             ask(
-                store,
+                center,
                 json!({
                     "op": "verdict",
                     "by": check_by,
@@ -125,11 +129,11 @@ pub(crate) fn ask_and_submit(store: &Store, entry: &Value, check_by: &str) -> Re
             Ok(true)
         }
         Decision::Deny(said) => {
-            record_health(store, program_name, entry_id, said.infra, &said.why)?;
+            record_health(center, program_name, entry_id, said.infra, &said.why)?;
             let commit = target_commit(said.about);
             let infra = said.infra.map(InfraKind::as_str);
             ask(
-                store,
+                center,
                 json!({
                     "op": "verdict",
                     "by": check_by,
@@ -200,7 +204,7 @@ fn extract_change_meta(
 }
 
 /// Build the `pre-land` protocol stdin JSON (`docs/plugins/pre-land.md`).
-fn build_input(store: &Store, entry: &Value) -> Result<String> {
+fn build_input(center: &Center, entry: &Value) -> Result<String> {
     let entry_id = entry["entry"].as_i64().unwrap_or(0);
     let kind = entry["kind"].as_str().unwrap_or("land");
     let main = entry["main"].as_str().unwrap_or("");
@@ -209,13 +213,13 @@ fn build_input(store: &Store, entry: &Value) -> Result<String> {
     let change_id = entry["change"].as_str().unwrap_or("");
     let attempt = entry["attempts"].as_i64().unwrap_or(1);
 
-    let main_tree = store.git.tree_of(main)?;
-    let cand_info = store.git.commit_info(candidate)?;
-    let paths = store.changed_paths(&main_tree, &cand_info.tree)?;
-    let machine = store.machine_id()?;
-    let fallback = names::local_who(store, &store.git)
+    let main_tree = center.git.tree_of(main)?;
+    let cand_info = center.git.commit_info(candidate)?;
+    let paths = center.git.changed_paths(&main_tree, &cand_info.tree)?;
+    let machine = center.machine_id()?;
+    let fallback = names::local_who(machine.clone(), &center.git)
         .unwrap_or_else(|_| {
-            let ident = store.git.ident();
+            let ident = center.git.ident();
             Who {
                 name: ident.name,
                 email: ident.email,
@@ -226,8 +230,8 @@ fn build_input(store: &Store, entry: &Value) -> Result<String> {
 
     let meta = if !change_id.is_empty() {
         let resp = ask(
-            store,
-            json!({"op": "changes", "ids": [change_id], "with": ["versions"]}),
+            center,
+            json!({"op": "changes", "ids": [change_id], "with": ["versions"], "on_disk": true}),
         )?;
         let item = resp["changes"]
             .as_array()
@@ -236,7 +240,7 @@ fn build_input(store: &Store, entry: &Value) -> Result<String> {
         extract_change_meta(entry, item, kind, version, &fallback, || {
             entry["reverts"]
                 .as_str()
-                .and_then(|l| store.git.commit_info(l).ok())
+                .and_then(|l| center.git.commit_info(l).ok())
                 .and_then(|i| i.parents.into_iter().next())
                 .unwrap_or_default()
         })
@@ -286,7 +290,7 @@ fn build_input(store: &Store, entry: &Value) -> Result<String> {
 }
 
 fn ask_one(
-    store: &Store,
+    center: &Center,
     program: &Program,
     input: &str,
     scratch: &str,
@@ -300,7 +304,7 @@ fn ask_one(
         };
         said
     };
-    Ok(match answer(store, program, input, scratch, stop)? {
+    Ok(match answer(center, program, input, scratch, stop)? {
         Decision::Deny(said) => Decision::Deny(named(said)),
         Decision::Pending(said) => Decision::Pending(named(said)),
         other => other,
@@ -308,7 +312,7 @@ fn ask_one(
 }
 
 fn answer(
-    store: &Store,
+    center: &Center,
     program: &Program,
     input: &str,
     scratch: &str,
@@ -316,13 +320,13 @@ fn answer(
 ) -> Result<Decision> {
     let deny = |why: String| Ok(Decision::Deny(Said::new(why)));
     let infra_deny = |kind: InfraKind, why: String| Ok(Decision::Deny(Said::infra(kind, why)));
-    let mut cmd = match program.command(POINT, Called::PreLand, &Places::of(store)) {
+    let mut cmd = match program.command(POINT, Called::PreLand, &Places::of(center)) {
         Ok(cmd) => cmd,
         Err(why) => return infra_deny(why.kind, why.message),
     };
-    cmd.current_dir(&store.dir);
-    let limit = store.config_secs("aigit.hookTimeout", 3600);
-    let scratch = exec::scratch(&store.dir, scratch)?;
+    cmd.current_dir(&center.dir);
+    let limit = center.git.config_secs("aigit.hookTimeout", 3600);
+    let scratch = exec::scratch(&center.dir, scratch)?;
     let (status, stdout, stderr) = match exec::run(cmd, &scratch, input, limit, stop)? {
         Ran::Exited {
             status,
@@ -426,16 +430,16 @@ fn parse_json_reply(stdout: &str, ok_exit: bool) -> Option<JsonReply> {
     })
 }
 
-/// Record or clear one `pre-land` program's latest infrastructure failure in `meta`.
+/// Record or clear one `pre-land` program's latest infrastructure failure in `cli/state.db`.
 fn record_health(
-    store: &Store,
+    center: &Center,
     program_name: &str,
     entry: i64,
     infra: Option<InfraKind>,
     message: &str,
 ) -> Result<()> {
     let key = format!("{HEALTH_PREFIX}{program_name}");
-    let prev = store.meta(&key)?;
+    let prev = center.cli.get(&key)?;
     match infra {
         Some(kind) => {
             let ts = now();
@@ -451,11 +455,11 @@ fn record_health(
                 "last_seen": ts,
                 "message": message,
             });
-            store.set_meta(&key, &rec.to_string())?;
+            center.cli.set(&key, &rec.to_string())?;
         }
         None => {
             if prev.as_deref().is_some_and(|s| !s.is_empty()) {
-                store.set_meta(&key, "")?;
+                center.cli.set(&key, "")?;
             }
         }
     }
@@ -464,17 +468,26 @@ fn record_health(
 
 /// Center-level `hook_infra` alarms for currently configured `pre-land` programs
 /// whose latest answer was an infrastructure failure.
-pub(crate) fn infra_alarms(store: &Store) -> Result<Vec<Value>> {
+pub(crate) fn infra_alarms(center: &Center) -> Result<Vec<Value>> {
+    let names = exec::names(center, POINT, KEY)?;
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keys: Vec<String> = names
+        .iter()
+        .map(|n| format!("{HEALTH_PREFIX}{n}"))
+        .collect();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let records = center.cli.get_many(&key_refs)?;
     let mut alarms = Vec::new();
-    for name in exec::names(store, POINT, KEY)? {
-        let key = format!("{HEALTH_PREFIX}{name}");
-        let Some(raw) = store.meta(&key)? else {
+    for (name, key) in names.into_iter().zip(keys.iter()) {
+        let Some(raw) = records.get(key.as_str()) else {
             continue;
         };
         if raw.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<Value>(&raw) else {
+        let Ok(v) = serde_json::from_str::<Value>(raw) else {
             continue;
         };
         if !v.is_object() {

@@ -2,11 +2,12 @@
 //! directory's baseline to main, plus `taken_in` and `after_main_checkout_ff`.
 use super::finalize::FinalizeOutcome;
 use super::state::LastLanded;
-use super::{WorkDir, ask, text};
+use super::{WorkDir, ask, is_in_line, text};
+use crate::center::Center;
 use crate::mirror::Who;
 use aigit_core::error::Result;
-use aigit_core::queue;
-use aigit_core::store::{MAIN, Store, failpoint, test_pause};
+use aigit_core::git::MAIN;
+use aigit_core::platform::{failpoint, test_pause};
 use serde_json::json;
 
 /// What `reached_main` / `end_if_done` closed, for callers that report or remember it.
@@ -25,7 +26,7 @@ pub(super) struct ClosedChange {
 /// and keeps its local binding (`status` tells the user to keep editing or
 /// `aigit abandon`): no `wd.forget()`/`worked_here` loop.
 fn end_if_done(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     tree: &str,
     main: &str,
@@ -33,12 +34,12 @@ fn end_if_done(
     let Some(change) = wd.state.change.clone() else {
         return Ok(None);
     };
-    if tree != store.git.tree_of(main)? {
+    if tree != center.git.tree_of(main)? {
         return Ok(None);
     }
     let resp = ask(
-        store,
-        json!({"op": "changes", "ids": [change], "with": ["landings"]}),
+        center,
+        json!({"op": "changes", "ids": [change], "with": ["landings"], "on_disk": true}),
     )?;
     let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
         return Ok(None);
@@ -54,7 +55,7 @@ fn end_if_done(
         return Ok(None);
     }
     let qstate = item["last_entry_state"].as_str().unwrap_or("");
-    if queue::is_in_line(qstate) {
+    if is_in_line(qstate) {
         return Ok(None);
     }
     // Someone else published a newer version (`adopt` takes it in): not in files yet.
@@ -69,7 +70,7 @@ fn end_if_done(
         .as_array()
         .is_some_and(|a| a.iter().any(|l| l["reverted"].is_string()));
     if landed_main.is_none() && has_reverted {
-        // Reverted landing reopened the change while still attached here (`origins.attached = 1`).
+        // Reverted landing reopened the change while still attached here (`changes.attached = 1`).
         // Keep local binding so `status` guides the user without a forget/rebind loop.
         return Ok(None);
     }
@@ -80,7 +81,7 @@ fn end_if_done(
     };
     let req =
         json!({"op": "close", "change": change, "reason": reason, "expect": {"queued": false}});
-    match ask(store, req) {
+    match ask(center, req) {
         Ok(closed) if closed["state"] == "open" => return Ok(None),
         Ok(_) => {}
         Err(e) if e.code == "changed" => return Ok(None),
@@ -99,10 +100,10 @@ fn end_if_done(
 }
 
 /// Single post-catch-up tail called AFTER a directory's baseline has moved to `main`:
-/// fetches fresh `op:"status"`, closes the change if done, and (when `remember_landed`)
+/// fetches fresh `op:"changes"`, closes the change if done, and (when `remember_landed`)
 /// records `last_landed`. Snapshots only when `tree` is `None` AND a change is open.
 pub(super) fn reached_main(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     tree: Option<&str>,
     main: &str,
@@ -111,7 +112,7 @@ pub(super) fn reached_main(
     if wd.state.change.is_none()
         || wd.state.merging.is_some()
         || !wd.state.unresolved.is_empty()
-        || wd.base_against(store, main).ok().as_deref() != Some(main)
+        || wd.base_against(center, main).ok().as_deref() != Some(main)
     {
         return Ok(None);
     }
@@ -119,11 +120,11 @@ pub(super) fn reached_main(
     let tree = match tree {
         Some(t) => t,
         None => {
-            owned_tree = wd.snapshot(store)?;
+            owned_tree = wd.snapshot(center)?;
             &owned_tree
         }
     };
-    let ended = end_if_done(store, wd, tree, main)?;
+    let ended = end_if_done(center, wd, tree, main)?;
     if remember_landed
         && let Some(ref closed) = ended
         && closed.reason == "landed"
@@ -145,7 +146,7 @@ impl WorkDir {
     /// Finalize an automatic catch-up (`merging` already set) and run `reached_main`.
     pub(super) fn taken_in(
         &mut self,
-        store: &Store,
+        center: &Center,
         merged: &str,
         main: &str,
         base: &str,
@@ -157,14 +158,14 @@ impl WorkDir {
         self.state.catch_up_error.clear();
         self.save()?;
         test_pause("catch_up_before_finalize");
-        let outcome = self.finalize(store, merged, Who::Follow)?;
+        let outcome = self.finalize(center, merged, Who::Follow)?;
         if outcome != FinalizeOutcome::Done {
             self.state.caught_up_from = prev_caught;
             self.state.caught_up_to = prev_to;
             self.save()?;
             return Ok(outcome);
         }
-        reached_main(store, self, Some(merged), main, true)?;
+        reached_main(center, self, Some(merged), main, true)?;
         Ok(FinalizeOutcome::Done)
     }
 }
@@ -173,7 +174,7 @@ impl WorkDir {
 /// checkout from `from` to `main` (and after `branch.lock` was released).
 /// Scans files only when an open change is attached here, then runs `reached_main`.
 pub(crate) fn after_main_checkout_ff(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     from: &str,
     main: &str,
@@ -185,9 +186,9 @@ pub(crate) fn after_main_checkout_ff(
     if wd.state.change.is_none() {
         return Ok(());
     }
-    if store.git.ref_commit(MAIN)?.as_deref() != Some(main) {
+    if center.git.ref_commit(MAIN)?.as_deref() != Some(main) {
         return Ok(());
     }
-    reached_main(store, wd, None, main, true)?;
+    reached_main(center, wd, None, main, true)?;
     Ok(())
 }

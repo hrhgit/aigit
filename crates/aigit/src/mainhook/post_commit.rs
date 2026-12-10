@@ -7,10 +7,11 @@
 //! the branch from the original commit to the new one.
 use super::journal;
 use super::{enabled, find_aigit, find_orig, skip};
+use crate::center::Center;
 use crate::mirror::branch::{self, Advance, AdvanceOutcome, Checkout, Who};
 use crate::workdir::{self, TryOpen, WorkDir};
 use aigit_core::error::{Result, err};
-use aigit_core::store::{MAIN, Store};
+use aigit_core::git::MAIN;
 use aigit_core::{Git, git};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -132,7 +133,7 @@ fn create_commit(git: &Git, tree: &str, parent: &str, raw: &RawCommit) -> Result
 /// single-parent local commits `fork..head` should be replayed onto `main`,
 /// or `None` when nothing should be rebased.
 fn rebase_fork(
-    store: &Store,
+    center: &Center,
     parent: &str,
     head: &str,
     main: &str,
@@ -146,7 +147,7 @@ fn rebase_fork(
     if seen == Some(main) {
         return Ok(None);
     }
-    let Some(fork) = store.git.merge_base(parent, main)? else {
+    let Some(fork) = center.git.merge_base(parent, main)? else {
         return Ok(None);
     };
     if fork == main {
@@ -156,7 +157,7 @@ fn rebase_fork(
     // past `seen`, not fresh commits sitting behind new landings.
     if let Some(seen) = seen
         && fork != seen
-        && store.git.is_ancestor(&fork, seen)?
+        && center.git.is_ancestor(&fork, seen)?
     {
         return Ok(None);
     }
@@ -188,21 +189,21 @@ fn linear_chain(git: &Git, fork: &str, head: &str) -> Result<Option<Vec<(String,
 }
 
 fn replay(
-    store: &Store,
+    center: &Center,
     wd: &WorkDir,
     wanted_branch: &str,
     head: &str,
     fork: &str,
     main: &str,
 ) -> Result<Value> {
-    let Some(chain) = linear_chain(&store.git, fork, head)? else {
+    let Some(chain) = linear_chain(&center.git, fork, head)? else {
         return Ok(skip("unreplayable_chain"));
     };
     let mut onto = main.to_string();
-    let mut onto_tree = store.git.tree_of(main)?;
+    let mut onto_tree = center.git.tree_of(main)?;
     for (parent, raw) in &chain {
-        let parent_tree = store.git.tree_of(parent)?;
-        let merged = store.merge3(&parent_tree, &raw.tree, &onto_tree)?;
+        let parent_tree = center.git.tree_of(parent)?;
+        let merged = center.merge3(&parent_tree, &raw.tree, &onto_tree)?;
         if !merged.clean() {
             let list = merged.conflicts.join("、");
             eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
@@ -213,7 +214,7 @@ fn replay(
         onto_tree = merged.tree;
     }
     match branch::advance(
-        store,
+        center,
         Advance {
             branch: wanted_branch,
             from: head,
@@ -237,27 +238,27 @@ fn replay(
             Ok(json!({"action": "blocked", "detail": why}))
         }
         AdvanceOutcome::Moved { .. } => {
-            let name = &store.main_branch;
+            let name = &center.main_branch;
             eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
             Ok(skip("branch_moved"))
         }
         AdvanceOutcome::Busy { detail } => {
-            let name = &store.main_branch;
+            let name = &center.main_branch;
             err("git", format!("移动分支 {name} 失败：{detail}"))
         }
     }
 }
 
 fn try_run(dir: &Path) -> Result<Value> {
-    let store = Store::discover(dir)?;
-    let (root, gitdir) = WorkDir::find(&store, dir)?;
+    let center = Center::discover(dir)?;
+    let (root, gitdir) = WorkDir::find(&center, dir)?;
     if !matches!(
-        workdir::worktree::locate_at(&store.git, &root, &gitdir),
+        workdir::worktree::locate_at(&center.git, &root, &gitdir),
         workdir::worktree::Location::Live { .. }
     ) {
         return Ok(skip("worktree_missing"));
     }
-    let git = store.git.for_worktree(&root, &gitdir);
+    let git = center.git.for_worktree(&root, &gitdir);
     if !enabled(&git) {
         return Ok(skip("disabled"));
     }
@@ -267,7 +268,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     if let Some(what) = workdir::git_busy(&gitdir) {
         return Ok(skip(what));
     }
-    let wanted_branch = branch::branch_ref(&store);
+    let wanted_branch = branch::branch_ref(&center);
     if let Some((_, on)) = git.head_in(&gitdir)
         && on.as_deref() != Some(wanted_branch.as_str())
     {
@@ -275,13 +276,13 @@ fn try_run(dir: &Path) -> Result<Value> {
     }
     // Global lock order: `aigit-work.lock` FIRST, then `branch.lock`.
     // Foreground `aigit hold` only blocks automatic main catch-up, not post-commit (M-05).
-    let TryOpen::Free(wd) = WorkDir::try_open_at(&store, root, gitdir)? else {
+    let TryOpen::Free(wd) = WorkDir::try_open_at(&center, root, gitdir)? else {
         return Ok(skip("workdir_busy"));
     };
-    let Some(_branch_turn) = branch::branch_lock(&store, false)? else {
+    let Some(_branch_turn) = branch::branch_lock(&center, false)? else {
         return Ok(skip("locked"));
     };
-    journal::recover(&store)?;
+    journal::recover(&center)?;
     if wd.midway(true).is_some() {
         return Ok(skip("busy"));
     }
@@ -289,7 +290,7 @@ fn try_run(dir: &Path) -> Result<Value> {
         return Ok(skip("other_branch"));
     }
     let head = wd.head()?;
-    let branch_tip = match store.git.ref_commit(&wanted_branch) {
+    let branch_tip = match center.git.ref_commit(&wanted_branch) {
         Ok(Some(tip)) => tip,
         Ok(None) => return Ok(skip("no_branch")),
         Err(e) if e.code == "bad_ref" => return Ok(skip("bad_ref")),
@@ -298,19 +299,19 @@ fn try_run(dir: &Path) -> Result<Value> {
     if branch_tip != head {
         return Ok(skip("moved"));
     }
-    let seen = store.meta(&branch::seen_key(&store))?;
-    let Some(main) = store.git.ref_commit(MAIN)? else {
+    let seen = center.cli.get(&branch::seen_key(&center))?;
+    let Some(main) = center.git.ref_commit(MAIN)? else {
         return Ok(skip("no_main"));
     };
-    let info = store.git.commit_info(&head)?;
+    let info = center.git.commit_info(&head)?;
     if info.parents.len() != 1 {
         return Ok(skip("not_single_parent"));
     }
     let parent = &info.parents[0];
-    let Some(fork) = rebase_fork(&store, parent, &head, &main, seen.as_deref())? else {
+    let Some(fork) = rebase_fork(&center, parent, &head, &main, seen.as_deref())? else {
         return Ok(skip("up_to_date"));
     };
-    replay(&store, &wd, &wanted_branch, &head, &fork, &main)
+    replay(&center, &wd, &wanted_branch, &head, &fork, &main)
 }
 
 /// Entry point for `aigit main-hook`. Never fails loudly: the git commit is

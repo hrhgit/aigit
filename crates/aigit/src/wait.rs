@@ -1,9 +1,10 @@
 //! Commands that wait in one process for the center to change: `aigit events --wait`
 //! and the single queue-entry wait loop (`entry`, shared by `land`, `revert`,
 //! and `queue wait`).
+use crate::center::Center;
 use crate::workdir::{self, RUNNER_LOCK, ask, cli_entry, not_landed, rejection};
 use aigit_core::error::Result;
-use aigit_core::{Store, locks};
+use aigit_core::platform;
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 
@@ -22,10 +23,10 @@ pub struct EventsAsk {
 
 /// `aigit events`: the events after `since` (of the kinds asked), waiting
 /// up to `wait` seconds for one when there is none yet.
-pub fn events(store: &Store, ask_for: &EventsAsk) -> Result<Value> {
+pub fn events(center: &Center, ask_for: &EventsAsk) -> Result<Value> {
     let wait = ask_for.wait.unwrap_or(0);
     if wait > 0 {
-        store.git.rest();
+        center.git.rest();
     }
     let until = Instant::now() + Duration::from_secs(wait);
     let mut since = ask_for.since;
@@ -34,7 +35,7 @@ pub fn events(store: &Store, ask_for: &EventsAsk) -> Result<Value> {
             "op": "events", "since": since, "change": ask_for.change,
             "limit": ask_for.limit, "kinds": ask_for.kinds, "exclude": ask_for.exclude,
         });
-        let r = ask(store, req)?;
+        let r = ask(center, req)?;
         let found = r["events"].as_array().is_some_and(|e| !e.is_empty());
         if found || Instant::now() >= until {
             return Ok(r);
@@ -63,21 +64,21 @@ pub enum WaitOutcome {
 }
 
 /// Single waiting loop for `land`, `revert`, and `queue wait`: fails fast via
-/// `locks::check_not_held` if the caller already holds `runner.lock`, kicks the
+/// `platform::check_not_held` if the caller already holds `runner.lock`, kicks the
 /// runner before entering the loop and every 2 seconds while waiting, and stops
 /// once the entry leaves `queued` (and, when `settled` or `wait_auto`, leaves
 /// the relevant `waiting` state).
-pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
-    locks::check_not_held(&store.dir.join(RUNNER_LOCK))?;
-    workdir::kick_runner(store);
-    store.git.rest();
+pub fn entry(center: &Center, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
+    platform::check_not_held(&center.lock_path(RUNNER_LOCK))?;
+    workdir::kick_runner(center, None);
+    center.git.rest();
     let until = opts
         .timeout
         .map(|secs| Instant::now() + Duration::from_secs(secs));
     let start = Instant::now();
     let mut kicked = Instant::now();
     loop {
-        let resp = ask(store, json!({"op": "queue", "entry": id}))?;
+        let resp = ask(center, json!({"op": "queue", "entry": id}))?;
         let found = cli_entry(&resp["entries"][0]);
         let state = found["state"].as_str().unwrap_or("");
         let keep_waiting = state == "queued"
@@ -90,7 +91,7 @@ pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
             return Ok(WaitOutcome::TimedOut(found));
         }
         if kicked.elapsed() > Duration::from_secs(2) {
-            workdir::kick_runner(store);
+            workdir::kick_runner(center, None);
             kicked = Instant::now();
         }
         let pause = if start.elapsed() < Duration::from_secs(2) {
@@ -104,13 +105,13 @@ pub fn entry(store: &Store, id: i64, opts: WaitOpts) -> Result<WaitOutcome> {
 
 /// `aigit queue wait <entry>`: wait until request `entry` leaves the line.
 pub fn queue_wait(
-    store: &Store,
+    center: &Center,
     id: i64,
     timeout: Option<u64>,
     settled: bool,
 ) -> Result<(Value, i32)> {
     let found = match entry(
-        store,
+        center,
         id,
         WaitOpts {
             timeout,

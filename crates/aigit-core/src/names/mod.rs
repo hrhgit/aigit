@@ -278,27 +278,51 @@ pub fn validate_local(git: &Git) -> Result<(Option<String>, Option<String>)> {
     Ok((machine, agent))
 }
 
+/// Generate a random 128-bit lowercase hex identifier (32 hex chars).
+pub fn new_id() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| crate::error::Error::new("io", format!("无法生成随机编号：{e}")))?;
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    Ok(out)
+}
+
+/// Parse one `key=value` label line (shared by `Aigit-Label` trailers and
+/// CLI `--label`): must be single-line without NUL, contain `=`, and have a
+/// non-empty trimmed key.
+pub fn parse_label(raw: &str) -> Option<(&str, &str)> {
+    if raw.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    let (k, v) = raw.split_once('=')?;
+    let (k, v) = (k.trim(), v.trim());
+    (!k.is_empty()).then_some((k, v))
+}
+
 /// Complete a local `Stamp` using the center's machine id and hostname fallback.
 pub fn resolve_stamp(
-    store: &Store,
+    machine_id: String,
     configured_machine: Option<String>,
     agent: Option<String>,
-) -> Result<Stamp> {
-    let machine_id = store.machine_id()?;
+) -> Stamp {
     let machine = configured_machine
         .or_else(platform::hostname)
         .unwrap_or_else(|| machine_id.chars().take(8).collect());
-    Ok(Stamp {
+    Stamp {
         machine_id,
         machine,
         agent,
-    })
+    }
 }
 
 /// Resolve the full local three-part `Who` (owner, machine, agent).
-pub fn local_who(store: &Store, git: &Git) -> Result<Who> {
+pub fn local_who(machine_id: String, git: &Git) -> Result<Who> {
     let (configured, agent) = validate_local(git)?;
-    let stamp = resolve_stamp(store, configured, agent)?;
+    let stamp = resolve_stamp(machine_id, configured, agent);
     let ident = git.ident();
     Ok(Who {
         name: ident.name,
@@ -307,6 +331,11 @@ pub fn local_who(store: &Store, git: &Git) -> Result<Who> {
         machine_id: Some(stamp.machine_id),
         agent: stamp.agent,
     })
+}
+
+/// Kernel-internal helper resolving the local three-part `Who` from a `Store`.
+pub(crate) fn store_local_who(store: &Store) -> Result<Who> {
+    local_who(store.machine_id()?, &store.git)
 }
 
 /// Parse an `Aigit-Machine` trailer value (`<id> <name>`).

@@ -6,9 +6,10 @@
 use super::WorkDir;
 use super::origin::{attached_to, dir_id};
 use super::scan::has_markers;
+use crate::center::Center;
 use aigit_core::error::{Error, Result};
-use aigit_core::store::Store;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::fs;
 use std::path::Path;
 
@@ -273,9 +274,9 @@ impl WorkDir {
     }
 
     /// Load `aigit-work.json` and align `state.change` against center
-    /// `origins.attached` once in memory (never writes `aigit-work.json` so
+    /// `changes.attached` once in memory (never writes `aigit-work.json` so
     /// read-only commands such as `status` leave disk untouched).
-    pub(super) fn load(&mut self, store: &Store, quiet: bool) {
+    pub(super) fn load(&mut self, center: &Center, quiet: bool) {
         self.state_dirty.set(false);
         let read = fs::read_to_string(self.gitdir.join(STATE));
         match read.map(|text| serde_json::from_str::<State>(&text)) {
@@ -284,7 +285,7 @@ impl WorkDir {
             Err(e) => self.mend(&e.to_string(), quiet),
             Ok(Err(e)) => self.mend(&e.to_string(), quiet),
         }
-        self.align_binding(store, quiet);
+        self.align_binding(center, quiet);
     }
 
     /// Move a corrupt `aigit-work.json` aside to `aigit-work.json.bad` and
@@ -301,10 +302,10 @@ impl WorkDir {
         }
     }
 
-    /// Single binding alignment point: center `origins.attached` is the source
+    /// Single binding alignment point: center `changes.attached` is the source
     /// of truth. Updates only in-memory `self.state` and marks `state_dirty`.
-    fn align_binding(&mut self, store: &Store, quiet: bool) {
-        let center_open = dir_id(&self.gitdir).and_then(|me| match attached_to(store, &me) {
+    fn align_binding(&mut self, center: &Center, quiet: bool) {
+        let center_open = dir_id(&self.gitdir).and_then(|me| match attached_to(center, &me) {
             Ok(open) => Some(open),
             Err(e) => {
                 if !quiet {
@@ -329,19 +330,33 @@ impl WorkDir {
         let Some(local) = self.state.change.clone() else {
             return;
         };
-        match store.change_state(&local) {
-            Ok(Some(state)) if state != "open" => {
+        let resp = center.ask(json!({"op": "changes", "ids": [&local], "on_disk": true}));
+        let state = match resp {
+            Ok(v) => {
+                let item = &v["changes"][0];
+                if item["ok"] == true {
+                    Some(item["state"].as_str().unwrap_or("").to_string())
+                } else if item["error"] == "not_found" {
+                    None
+                } else {
+                    return;
+                }
+            }
+            Err(_) => return,
+        };
+        match state.as_deref() {
+            Some(s) if s != "open" => {
                 self.forget();
                 self.state_dirty.set(true);
             }
             // Local change id never reached center (no `last_version` recorded).
             // When `last_version` is present, keep it so power-cut recovery can
             // re-record a change lost by SQLite (`tests/power.rs`).
-            Ok(None) if self.state.last_version.is_none() => {
+            None if self.state.last_version.is_none() => {
                 self.forget();
                 self.state_dirty.set(true);
             }
-            Ok(_) | Err(_) => {}
+            _ => {}
         }
     }
 
@@ -376,12 +391,12 @@ impl WorkDir {
     /// Clear stale `merging` and resolved `unresolved` entries in memory when
     /// HEAD moved off `m.head`. Never writes disk; writing callers persist via
     /// `save_if_dirty()`.
-    pub(super) fn refresh_merging(&mut self, store: &Store) -> Result<()> {
+    pub(super) fn refresh_merging(&mut self, center: &Center) -> Result<()> {
         let Some(m) = &self.state.merging else {
             return Ok(());
         };
         let head = self.head()?;
-        if store.git.is_ancestor(&m.head, &head)? {
+        if center.git.is_ancestor(&m.head, &head)? {
             return Ok(());
         }
         if matches!(
@@ -400,13 +415,13 @@ impl WorkDir {
     /// The commit on `main` that the files are based on, computed against an
     /// already-known `main` commit. Updates stale `merging`/`unresolved` in
     /// memory only (read-only on disk).
-    pub(super) fn base_against(&mut self, store: &Store, main: &str) -> Result<String> {
-        self.refresh_merging(store)?;
+    pub(super) fn base_against(&mut self, center: &Center, main: &str) -> Result<String> {
+        self.refresh_merging(center)?;
         if let Some(m) = &self.state.merging {
             return Ok(m.main.clone());
         }
         let head = self.head()?;
-        store
+        center
             .git
             .merge_base(&head, main)?
             .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))

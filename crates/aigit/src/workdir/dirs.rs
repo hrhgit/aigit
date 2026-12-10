@@ -3,8 +3,8 @@ use super::origin::attached_here;
 use super::view;
 use super::worktree::{self, Location};
 use super::{WorkDir, ask, items};
+use crate::center::Center;
 use aigit_core::error::Result;
-use aigit_core::store::Store;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,13 +18,13 @@ struct OpenCenterInfo {
 /// The work directories of ours, each with the open change being worked on in
 /// it. Both `title` and `labels` come directly from the center (`op:"changes"`),
 /// never from `aigit-work.json`, so `dirs` and `show`/`status` never drift.
-pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
+pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     let req = if with_status {
         json!({"op": "changes", "open": true, "with": ["conflicts", "queue"]})
     } else {
         json!({"op": "changes", "open": true})
     };
-    let latest = ask(store, req)?;
+    let latest = ask(center, req)?;
     let main = latest["main"].clone();
     let mut open_info: HashMap<String, OpenCenterInfo> = HashMap::new();
     for item in items(&latest["changes"]) {
@@ -55,7 +55,7 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
     }
 
     let mut found = vec![];
-    for wt in worktree::list(store)? {
+    for wt in worktree::list(center)? {
         let Some(state) = WorkDir::glance_gitdir(&wt.gitdir) else {
             continue;
         };
@@ -93,13 +93,13 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
 
 /// Close the changes this machine's work directories are at work on
 /// (`origins.attached`) whose directory is gone.
-pub fn close_gone(store: &Store) -> Result<Vec<String>> {
+pub fn close_gone(center: &Center) -> Result<Vec<String>> {
     let mut closed = vec![];
     let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
-    for origin in attached_here(store)? {
+    for origin in attached_here(center)? {
         let key = (origin.git_dir, origin.id);
         let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
-            worktree::locate_gitdir(store, git_dir, id.as_deref())
+            worktree::locate_gitdir(center, git_dir, id.as_deref())
         });
         match loc {
             Location::Live { .. } => continue,
@@ -115,7 +115,7 @@ pub fn close_gone(store: &Store) -> Result<Vec<String>> {
             "reason": "gone",
             "expect": {"queued": false},
         });
-        let ended = match ask(store, close) {
+        let ended = match ask(center, close) {
             Ok(ended) => ended,
             Err(e) if e.code == "changed" => continue,
             Err(e) => return Err(e),

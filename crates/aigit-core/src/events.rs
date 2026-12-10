@@ -8,14 +8,14 @@ type EventRow = (i64, i64, String, Option<String>, String);
 
 /// The sequence number of the newest event; 0 when there is none. Before it
 /// is told to anyone outside, see that it is on the disk (`Store::durable_to`).
-pub fn last_event(store: &Store) -> Result<i64> {
+pub(crate) fn last_event(store: &Store) -> Result<i64> {
     crate::store::max_event_seq(&store.db)
 }
 
 /// Which kinds of events a read wants: `only` these (all when empty), and
 /// not the ones in `skip`. Both are applied in SQL before `limit`.
 #[derive(Clone, Copy, Default)]
-pub struct Kinds<'a> {
+pub(crate) struct Kinds<'a> {
     pub only: &'a [&'a str],
     pub skip: &'a [&'a str],
 }
@@ -156,7 +156,7 @@ fn rows_to_json(found: Vec<EventRow>) -> Vec<Value> {
 /// keep or omit in SQL before `limit`. `on_disk`: only those already on the
 /// disk; the rest come with a later read.
 #[derive(Clone, Copy, Default)]
-pub struct Ask<'a> {
+pub(crate) struct Ask<'a> {
     pub since: i64,
     pub change: Option<&'a str>,
     pub limit: i64,
@@ -168,9 +168,8 @@ pub struct Ask<'a> {
 /// trailing filtered-out rows when fewer than `limit` rows match, so a reader
 /// that wants few kinds is not handed the same window again. Nothing is
 /// written: the numbers are made durable by whoever hands them out.
-pub(crate) fn read_in(store: &Store, db: &Connection, ask: &Ask<'_>) -> Result<Value> {
+pub(crate) fn read_in(db: &Connection, durable: i64, ask: &Ask<'_>) -> Result<Value> {
     let capped = ask.limit.clamp(1, 100_000);
-    let durable = store.durable_events()?;
     let upto = match ask.on_disk {
         true => durable,
         false => i64::MAX,
@@ -200,40 +199,15 @@ pub(crate) fn read_in(store: &Store, db: &Connection, ask: &Ask<'_>) -> Result<V
     Ok(json!({"events": list, "next": next}))
 }
 
-/// Events after `since`, in order (`read_in`), read in one snapshot.
-/// Whoever hands returned sequence numbers out ensures they are durable
-/// (`request::handle` for JSON requests, `Store::durable_to` for direct callers).
-pub fn events(store: &Store, ask: &Ask<'_>) -> Result<Value> {
-    store.read_snapshot(|db| read_in(store, db, ask))
-}
-
-/// Scan up to `limit` events after `since` matching `only` in one WAL snapshot.
-/// Returns `(matching_events, scanned_to)` where `scanned_to` is the highest
-/// sequence number examined in this snapshot (the last matching event when the
-/// batch hit `limit`, or the snapshot's `MAX(seq)` when fewer than `limit`
-/// matched) so internal cursors such as `event_seen:<plugin>` advance past
-/// unmatched events without rescanning.
-pub fn scan_kinds(
-    store: &Store,
-    since: i64,
-    limit: i64,
-    only: &[&str],
-) -> Result<(Vec<Value>, i64)> {
-    let capped = limit.clamp(1, 100_000);
+/// Events after `since`, in order (`read_in`), read in one snapshot along with
+/// the `events_durable` watermark observed in the same snapshot.
+pub(crate) fn events(store: &Store, ask: &Ask<'_>) -> Result<(Value, i64)> {
     store.read_snapshot(|db| {
-        let kinds = Kinds { only, skip: &[] };
-        let found = query_events(db, since, None, None, capped, kinds)?;
-        let last = found.last().map_or(since, |row| row.0);
-        let scanned_to = if (found.len() as i64) < capped {
-            db.query_row(
-                "SELECT COALESCE(MAX(seq), ?1) FROM events WHERE seq>?1",
-                params![since],
-                |r| r.get::<_, i64>(0),
-            )?
-        } else {
-            last
-        };
-        Ok((rows_to_json(found), last.max(scanned_to)))
+        let durable = crate::store::meta_get(db, "events_durable")?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let out = read_in(db, durable, ask)?;
+        Ok((out, durable))
     })
 }
 

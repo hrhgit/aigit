@@ -10,12 +10,11 @@
 //! older than 60s are cleaned up by `current()`.
 //!
 //! `aigit hold` operates purely on the local worktree's `<gitdir>/aigit-hold/`
-//! without opening the center (`Store`).
+//! without opening the center (`Center`).
 use super::{LOCK, WorkDir};
 use aigit_core::error::{Result, err};
-use aigit_core::locks::LockGuard;
-use aigit_core::store::now;
-use aigit_core::{Git, names, platform};
+use aigit_core::platform::{self, LockGuard, now};
+use aigit_core::{Git, names};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::ErrorKind;
@@ -149,7 +148,7 @@ pub(crate) fn held(gitdir: &Path) -> bool {
 }
 
 /// `aigit hold`: operate purely on the local work directory's `aigit-hold/`
-/// without opening the center (`Store`).
+/// without opening the center (`Center`).
 /// - No key (or `--list`): list current holds without writing anything.
 /// - `<key>`: acquire for `--for <secs>` (default 600s).
 /// - `--release <key>`: release `<key>`.

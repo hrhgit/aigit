@@ -7,9 +7,10 @@ mod origins;
 mod reconcile;
 mod schema;
 
-pub use db::{failpoint, lock_at, now, test_pause, try_take, usable_dir};
 pub use origins::LocalOrigin;
 
+pub(crate) use crate::git::MAIN;
+pub(crate) use crate::platform::{failpoint, now, test_pause, usable_dir};
 pub(crate) use db::{
     column, event, fnv, live_landing, mark_stale, max_event_seq, meta_get, meta_new, meta_set, one,
     parsed, row, rows,
@@ -26,7 +27,6 @@ use schema::{
 use crate::error::{Error, Result, err};
 use crate::git::Git;
 use rusqlite::{Connection, Transaction, TransactionBehavior};
-use serde_json::Value;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -61,14 +61,10 @@ pub struct Store {
     pub main_branch: String,
 }
 
-/// Main. A ref of the center's own and not a branch: git cannot check it
-/// out as one, so it never moves under anybody's files. In git commands it
-/// can be written `aigit/main`.
-pub const MAIN: &str = "refs/aigit/main";
-
 impl Store {
     /// The shared git directory of the repository that contains `start`.
-    pub fn common_dir(start: &Path) -> Result<PathBuf> {
+    #[cfg(test)]
+    pub(crate) fn common_dir(start: &Path) -> Result<PathBuf> {
         Store::common_of(&Git::around(start), start)
     }
 
@@ -160,22 +156,12 @@ impl Store {
         self.reconciled_main.borrow_mut().take();
     }
 
-    /// Re-read config-derived fields after repository configuration changed.
-    pub fn reload_config(&mut self) -> Result<()> {
-        self.git.rest();
-        self.rules_checked.borrow_mut().take();
-        self.main_branch = self
-            .git
-            .config("aigit.main")?
-            .unwrap_or_else(|| "main".into());
-        Ok(())
-    }
-
     pub fn open(common: &Path) -> Result<Store> {
         Store::open_with(Git::new(common))
     }
 
-    fn open_with(git: Git) -> Result<Store> {
+    /// Open a center sharing an existing [`Git`] handle (its object/config caches).
+    pub fn open_with(git: Git) -> Result<Store> {
         let dir = git.common.join("aigit");
         if !dir.join("state.db").is_file() {
             return err(
@@ -207,68 +193,8 @@ impl Store {
         Store::open_with(around.found_at(&common))
     }
 
-    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+    pub(crate) fn meta(&self, key: &str) -> Result<Option<String>> {
         meta_get(&self.db, key)
-    }
-
-    /// Write one metadata key in a write transaction.
-    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.write(|db| meta_set(db, key, value))
-    }
-
-    /// Write several metadata keys atomically in one write transaction.
-    pub fn set_metas(&self, pairs: &[(&str, &str)]) -> Result<()> {
-        self.write(|db| {
-            for (k, v) in pairs {
-                meta_set(db, k, v)?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Delete metadata keys atomically in one write transaction.
-    pub fn delete_metas(&self, keys: &[&str]) -> Result<()> {
-        self.write(|db| {
-            let mut stmt = db.prepare_cached("DELETE FROM meta WHERE key=?1")?;
-            for key in keys {
-                stmt.execute([key])?;
-            }
-            Ok(())
-        })
-    }
-
-    /// Compare-and-swap one metadata key atomically. Returns whether the write happened.
-    pub fn cas_meta(&self, key: &str, expected: Option<&str>, value: &str) -> Result<bool> {
-        self.write(|db| {
-            if meta_get(db, key)?.as_deref() != expected {
-                return Ok(false);
-            }
-            meta_set(db, key, value)?;
-            Ok(true)
-        })
-    }
-
-    /// Atomically initialize `key` to the current newest event sequence if absent.
-    pub fn init_meta_to_last_event(&self, key: &str) -> Result<bool> {
-        self.write(|db| {
-            let last = max_event_seq(db)?;
-            meta_new(db, key, &last.to_string())
-        })
-    }
-
-    /// Atomically record `branch_note` and, when `emit` is `Some`, emit one `branch_apart` event.
-    pub fn record_branch_apart(
-        &self,
-        note_key: &str,
-        note_value: &str,
-        emit: Option<Value>,
-    ) -> Result<()> {
-        self.write(|db| {
-            if let Some(data) = emit {
-                event(db, "branch_apart", None, data)?;
-            }
-            meta_set(db, note_key, note_value)
-        })
     }
 
     /// Record a `dir_connected` event (`change` is `null`) after a work directory
@@ -303,11 +229,6 @@ impl Store {
         Ok((last_event, wanted, durable, machine))
     }
 
-    /// Whether `commit` is recorded as a landing on main (live or already reverted).
-    pub fn has_landing(&self, commit: &str) -> Result<bool> {
-        db::has_landing(&self.db, commit)
-    }
-
     /// Whether `commit` is an active (unreverted) landing on main.
     pub(crate) fn is_live_landing(&self, commit: &str) -> Result<bool> {
         db::is_live_landing(&self.db, commit)
@@ -319,21 +240,6 @@ impl Store {
         db::live_landed_heads(&self.db, heads)
     }
 
-    /// Resolve a change id or unique hex prefix to its full id (`publish::resolve`).
-    pub fn resolve_change(&self, prefix: &str) -> Result<String> {
-        crate::publish::resolve(&self.db, prefix)
-    }
-
-    /// One change's state and versions in sequence order, or `None` if absent.
-    pub fn change_versions(&self, change: &str) -> Result<Option<crate::publish::ChangeVersions>> {
-        crate::publish::change_versions(self, change)
-    }
-
-    /// One change's title and latest version's `labels` JSON, or `None` if absent.
-    pub fn change_meta(&self, change: &str) -> Result<Option<(String, Value)>> {
-        crate::publish::change_meta(self, change)
-    }
-
     /// Make sure the events up to `seq` survive a power cut. Commits are not
     /// each waited onto the disk (`synchronous=NORMAL`: as with git, the last
     /// moments before a power cut may be lost). Sequence numbers that leave
@@ -341,28 +247,37 @@ impl Store {
     /// and whoever kept count would pass those by. One wait covers many.
     /// Only ever raised: looked at again inside the write, so two that race
     /// cannot put it back below what the other made durable (wdreview M11).
-    pub fn durable_to(&self, seq: i64) -> Result<()> {
+    pub(crate) fn durable_to(&self, seq: i64) -> Result<()> {
         if seq <= 0 || self.durable_events()? >= seq {
+            return Ok(());
+        }
+        self.flush_durable_to(seq)
+    }
+
+    /// Raise `events_durable` to `seq` when caller already observed `durable < seq`.
+    pub(crate) fn flush_durable_to(&self, seq: i64) -> Result<()> {
+        if seq <= 0 {
             return Ok(());
         }
         test_pause("durable_checked");
         // Written only this way, so what it says is on the disk, and so is
-        // everything written before it. Read again under the lock, and only
-        // ever raised (M11). A number past the newest event was never handed
-        // out by us (a `since` past the end comes back as its `next`): nothing
-        // to make durable.
+        // everything written before it. Checked again inside the write lock,
+        // and only ever raised (M11). A number past the newest event is ignored.
         self.write_full(|db| {
-            let now = Self::durable_in(db)?;
-            let top = max_event_seq(db)?;
-            if now < seq && seq <= top {
-                meta_set(db, EVENTS_DURABLE, &seq.to_string())?;
-            }
+            db.prepare_cached(
+                "INSERT INTO meta(key, value)
+                 SELECT ?1, CAST(?2 AS TEXT)
+                 WHERE COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1), 0) < ?2
+                   AND ?2 <= COALESCE((SELECT MAX(seq) FROM events), 0)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            )?
+            .execute(rusqlite::params![EVENTS_DURABLE, seq])?;
             Ok(())
         })
     }
 
     /// The events up to this sequence number are on the disk.
-    pub fn durable_events(&self) -> Result<i64> {
+    pub(crate) fn durable_events(&self) -> Result<i64> {
         Self::durable_in(&self.db)
     }
 
@@ -477,8 +392,8 @@ impl Store {
     }
 
     /// Try to exclusively lock `name` in the data directory without blocking.
-    pub(crate) fn try_take_lock(&self, name: &str) -> Result<Option<crate::locks::LockGuard>> {
-        crate::locks::LockGuard::try_take(&self.dir.join(name))
+    pub(crate) fn try_take_lock(&self, name: &str) -> Result<Option<crate::platform::LockGuard>> {
+        crate::platform::LockGuard::try_take(&self.dir.join(name))
     }
 
     /// Exclusively lock `name` in the data directory, blocking up to `timeout`
@@ -488,37 +403,27 @@ impl Store {
         &self,
         name: &str,
         timeout: Duration,
-    ) -> Result<Option<crate::locks::LockGuard>> {
-        crate::locks::LockGuard::take_timeout(&self.dir.join(name), timeout)
-    }
-
-    pub fn new_id(&self) -> Result<String> {
-        Ok(self
-            .db
-            .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?)
+    ) -> Result<Option<crate::platform::LockGuard>> {
+        crate::platform::LockGuard::take_timeout(&self.dir.join(name), timeout)
     }
 
     /// This machine's random id (`meta` key `"machine"`), created on first use
     /// and cached in-process (immutable once created).
     /// Shared by `Aigit-Machine` trailers and `publish`'s `dir.machine`.
-    pub fn machine_id(&self) -> Result<String> {
+    pub(crate) fn machine_id(&self) -> Result<String> {
         if let Some(id) = self.machine_id.get() {
             return Ok(id.clone());
         }
         let id = match self.meta(crate::names::MACHINE_META)? {
             Some(id) => id,
             None => {
-                let id = self.new_id()?;
+                let id = crate::names::new_id()?;
                 self.write(|db| meta_new(db, crate::names::MACHINE_META, &id).map(|_| ()))?;
                 self.meta(crate::names::MACHINE_META)?.unwrap_or(id)
             }
         };
         let _ = self.machine_id.set(id.clone());
         Ok(id)
-    }
-
-    pub fn config_secs(&self, key: &str, default: u64) -> Duration {
-        self.git.config_secs(key, default)
     }
 
     /// Advisory failures after main was recorded, for the caller to report.

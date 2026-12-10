@@ -2,12 +2,12 @@
 mod changes;
 mod query;
 pub(crate) use changes::{ChangesAsk, With, changes, one_change_in};
-pub use query::{ChangeVersions, VersionMeta};
-pub(crate) use query::{change_meta, change_versions, resolve};
+pub(crate) use query::resolve;
 
 use crate::conflict;
 use crate::error::{Error, Result, err};
 use crate::message::trailers;
+use crate::names::parse_label;
 use crate::queue;
 use crate::store::{Store, event, failpoint, mark_stale, now, one, row, rows};
 use rusqlite::{Connection, Row, params};
@@ -62,18 +62,6 @@ pub(crate) fn check_id(id: &str) -> Result<()> {
         return err("invalid", format!("改动号不合法：{id}"));
     }
     Ok(())
-}
-
-/// Parse one `key=value` label line (shared by `Aigit-Label` trailers and
-/// CLI `--label`): must be single-line without NUL, contain `=`, and have a
-/// non-empty trimmed key.
-pub fn parse_label(raw: &str) -> Option<(&str, &str)> {
-    if raw.contains(['\n', '\r', '\0']) {
-        return None;
-    }
-    let (k, v) = raw.split_once('=')?;
-    let (k, v) = (k.trim(), v.trim());
-    (!k.is_empty()).then_some((k, v))
 }
 
 /// Validated git-side facts for `publish`, prepared outside any SQLite write lock.
@@ -200,12 +188,36 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
     }
     let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
     let who_json = p.who.to_json();
+    let dir_field = |k: &str| {
+        p.dir
+            .as_ref()
+            .and_then(|d| d.get(k))
+            .and_then(Value::as_str)
+    };
+    let now_ts = now();
     match state.as_deref() {
         None => {
             let shown_title = p.title.as_deref().unwrap_or(&p.subject);
+            let (origin_time, attached) = if p.dir.is_some() {
+                (Some(now_ts), 1i64)
+            } else {
+                (None, 0i64)
+            };
             db.execute(
-                "INSERT INTO changes(id, title, name, created) VALUES(?1, ?2, ?3, ?4)",
-                params![change, shown_title, p.who.name, now()],
+                "INSERT INTO changes(id, title, name, created, time, machine, path, dir_id, git_dir, attached)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    change,
+                    shown_title,
+                    p.who.name,
+                    now_ts,
+                    origin_time,
+                    dir_field("machine"),
+                    dir_field("path"),
+                    dir_field("id"),
+                    dir_field("git_dir"),
+                    attached,
+                ],
             )?;
             event(
                 db,
@@ -215,7 +227,25 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
             )?;
         }
         Some("open") => {
-            if let Some(t) = p.title.as_deref().filter(|t| !t.is_empty()) {
+            let new_title = p.title.as_deref().filter(|t| !t.is_empty());
+            if p.dir.is_some() {
+                db.prepare_cached(
+                    "UPDATE changes
+                     SET title=COALESCE(?2, title), name=?3,
+                         time=?4, machine=?5, path=?6, dir_id=?7, git_dir=?8, attached=1
+                     WHERE id=?1",
+                )?
+                .execute(params![
+                    change,
+                    new_title,
+                    p.who.name.as_str(),
+                    now_ts,
+                    dir_field("machine"),
+                    dir_field("path"),
+                    dir_field("id"),
+                    dir_field("git_dir"),
+                ])?;
+            } else if let Some(t) = new_title {
                 db.execute(
                     "UPDATE changes SET title=?2, name=?3 WHERE id=?1",
                     [change, t, p.who.name.as_str()],
@@ -254,14 +284,13 @@ pub(crate) fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<boo
             p.who.email,
             p.subject,
             p.labels,
-            now(),
+            now_ts,
             p.who.machine,
             p.who.machine_id,
             p.who.agent,
             p.head,
         ],
     )?;
-    note_origin(db, change, p.dir.as_ref())?;
     event(
         db,
         "version",
@@ -300,11 +329,9 @@ fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()>
     };
     let field = |k: &str| dir.get(k).and_then(Value::as_str);
     db.prepare_cached(
-        "INSERT INTO origins(change_id, time, machine, path, dir_id, git_dir, attached)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1)
-         ON CONFLICT(change_id) DO UPDATE SET time=excluded.time,
-           machine=excluded.machine, path=excluded.path, dir_id=excluded.dir_id,
-           git_dir=excluded.git_dir, attached=1",
+        "UPDATE changes
+         SET time=?2, machine=?3, path=?4, dir_id=?5, git_dir=?6, attached=1
+         WHERE id=?1",
     )?
     .execute(params![
         change,
@@ -326,7 +353,7 @@ pub(crate) fn close_change(
     expect_not_queued: bool,
 ) -> Result<Value> {
     let rules_changed = store.sync_merge_rules()?;
-    let lock = crate::locks::LockGuard::take(&store.dir.join("queue.lock"))?;
+    let lock = crate::platform::LockGuard::take(&store.dir.join("queue.lock"))?;
     let (mut cur_main, mut main_moved) = store.record_main()?;
     if main_moved && queue::has_active(&store.db)? {
         let (fm, p_moved) = queue::pass_locked(store, &cur_main, queue::PassPhase::After)?;
@@ -393,20 +420,17 @@ pub(crate) fn commit_close(
         ));
     }
     let n = db.execute(
-        "UPDATE changes SET state='closed', closed=?2, close_reason=?3 WHERE id=?1 AND state='open'",
+        "UPDATE changes SET state='closed', closed=?2, close_reason=?3, attached=0 WHERE id=?1 AND state='open'",
         params![change, now(), reason],
     )?;
     if n == 0 {
         // Idempotent cleanup: ensure an already-closed change never stays attached.
         db.execute(
-            "UPDATE origins SET attached=0
-             WHERE change_id=?1 AND EXISTS(SELECT 1 FROM changes WHERE id=?1 AND state<>'open')",
+            "UPDATE changes SET attached=0 WHERE id=?1 AND state<>'open' AND attached<>0",
             [change],
         )?;
         return Ok((false, vec![]));
     }
-    // Nobody is at work on it any more, wherever it was published from.
-    db.execute("UPDATE origins SET attached=0 WHERE change_id=?1", [change])?;
     let active: Vec<(i64, Option<String>)> = rows(
         db,
         "SELECT id, candidate FROM queue

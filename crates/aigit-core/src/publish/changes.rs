@@ -144,12 +144,7 @@ impl ChangesAsk {
 
 fn base_select_sql(with_dir: bool, filter: &str) -> String {
     let dir_cols = if with_dir {
-        ", o.machine, o.path, o.git_dir, o.dir_id"
-    } else {
-        ""
-    };
-    let dir_join = if with_dir {
-        "LEFT JOIN origins o ON o.change_id=c.id"
+        ", c.machine, c.path, c.git_dir, c.dir_id"
     } else {
         ""
     };
@@ -186,11 +181,9 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
             " ORDER BY l.rowid DESC LIMIT 1
              )
              LEFT JOIN versions llv ON llv.commit_sha=ll.version
-             {dir_join}
              {filter}"
         ),
         dir_cols = dir_cols,
-        dir_join = dir_join,
         filter = filter,
     )
 }
@@ -401,19 +394,20 @@ fn fetch_many(
     Ok(items)
 }
 
-fn main_and_last_event(db: &Connection) -> Result<(Option<String>, i64)> {
+fn main_and_event_watermarks(db: &Connection) -> Result<(Option<String>, i64, i64)> {
     let sql = "SELECT (SELECT value FROM meta WHERE key='last_main'),
-                      COALESCE((SELECT MAX(seq) FROM events), 0)";
+                      COALESCE((SELECT MAX(seq) FROM events), 0),
+                      COALESCE((SELECT CAST(value AS INTEGER) FROM meta WHERE key='events_durable'), 0)";
     Ok(db
         .prepare_cached(sql)?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
 }
 
-/// Unified `op: "changes"` read in a single WAL snapshot.
-pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
+/// Unified `op: "changes"` read in a single WAL snapshot. Returns `(answer, durable_done)`.
+pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<(Value, bool)> {
     let required = queue::required_checks(store)?;
     store.read_snapshot(|db| {
-        let (main, last_event) = main_and_last_event(db)?;
+        let (main, last_event, durable) = main_and_event_watermarks(db)?;
         let (items, single_scope) = match &ask.select {
             Select::Ids(ids) => {
                 let mut out = Vec::with_capacity(ids.len());
@@ -447,11 +441,10 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
             let skip: Vec<&str> = ev.skip.iter().map(String::as_str).collect();
             let mut ev_ask = events_ask(&ev.raw, single_scope.as_deref(), &only, &skip);
             ev_ask.on_disk |= ev.top_on_disk;
-            let read = events::read_in(store, db, &ev_ask)?;
+            let read = events::read_in(db, durable, &ev_ask)?;
             // Do not force a WAL flush for other changes' or filtered-out
             // unflushed events: keep `last_event` within what is already on
             // disk plus whatever events this call actually returned.
-            let durable = store.durable_events()?;
             let returned_max = read["events"]
                 .as_array()
                 .and_then(|a| a.last())
@@ -461,7 +454,13 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk) -> Result<Value> {
             resp["events"] = read["events"].clone();
             resp["next"] = read["next"].clone();
         }
-        Ok(resp)
+        if on_disk {
+            crate::request::cap_on_disk(&mut resp, durable);
+            return Ok((resp, true));
+        }
+        let next = resp.get("next").and_then(Value::as_i64).unwrap_or(0);
+        let durable_done = last_event <= durable && next <= durable;
+        Ok((resp, durable_done))
     })
 }
 

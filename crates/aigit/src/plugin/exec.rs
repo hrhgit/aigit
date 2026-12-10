@@ -1,9 +1,10 @@
 //! Running external hook and plugin programs for `pre-land`, `on-event`,
 //! `status`, and `followCommand`. Lives in the CLI layer; the kernel never
 //! spawns external programs other than `git`.
-use super::locate;
+use super::{locate, pre_land};
+use crate::center::Center;
 use aigit_core::error::Result;
-use aigit_core::{Store, git, locks, names as core_names, platform, queue};
+use aigit_core::{git, names as core_names, platform};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -67,12 +68,12 @@ pub struct Program {
 
 /// Who there is for `point`, by name: "" for `hooks/<point>` if present, then
 /// every unique name under `key` in config order.
-pub fn names(store: &Store, point: &str, key: &str) -> Result<Vec<String>> {
+pub fn names(center: &Center, point: &str, key: &str) -> Result<Vec<String>> {
     let mut found = vec![];
-    if platform::find_hook(&store.dir.join("hooks"), point).is_some() {
+    if platform::find_hook(&center.dir.join("hooks"), point).is_some() {
         found.push(String::new());
     }
-    for name in store.git.config_all(key)? {
+    for name in center.git.config_all(key)? {
         if !found.contains(&name) {
             found.push(name);
         }
@@ -81,16 +82,16 @@ pub fn names(store: &Store, point: &str, key: &str) -> Result<Vec<String>> {
 }
 
 /// The programs for `point` (see `names`), each with where it is.
-pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
-    let list = names(store, point, key)?;
+pub fn programs(center: &Center, point: &str, key: &str) -> Result<Vec<Program>> {
+    let list = names(center, point, key)?;
     let dirs = if list.iter().any(|n| !n.is_empty() && plain(n)) {
-        plugin_paths(&store.git).dirs
+        plugin_paths(&center.git).dirs
     } else {
         vec![]
     };
     let locate_one = |name: String| {
         let path = if name.is_empty() {
-            platform::find_hook(&store.dir.join("hooks"), point).ok_or_else(|| Missing {
+            platform::find_hook(&center.dir.join("hooks"), point).ok_or_else(|| Missing {
                 kind: InfraKind::NotFound,
                 message: format!("hooks/{point} 不见了"),
             })
@@ -100,7 +101,7 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
                 message: bad_name_message(&format!("配置 {key} 里的名字"), &name),
             })
         } else {
-            locate::locate_with_dirs(Some(&store.git), &name, &dirs).map_err(|mut why| {
+            locate::locate_with_dirs(Some(&center.git), &name, &dirs).map_err(|mut why| {
                 why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
                 why
             })
@@ -112,9 +113,9 @@ pub fn programs(store: &Store, point: &str, key: &str) -> Result<Vec<Program>> {
 
 /// Resolve one specific check program at `point` (`name == ""` for `hooks/<point>`,
 /// else plugin `name` configured under `key`).
-pub fn resolve_one(store: &Store, point: &str, key: &str, name: &str) -> Program {
+pub fn resolve_one(center: &Center, point: &str, key: &str, name: &str) -> Program {
     let path = if name.is_empty() {
-        platform::find_hook(&store.dir.join("hooks"), point).ok_or_else(|| Missing {
+        platform::find_hook(&center.dir.join("hooks"), point).ok_or_else(|| Missing {
             kind: InfraKind::NotFound,
             message: format!("hooks/{point} 不见了"),
         })
@@ -124,8 +125,8 @@ pub fn resolve_one(store: &Store, point: &str, key: &str, name: &str) -> Program
             message: bad_name_message(&format!("配置 {key} 里的名字"), name),
         })
     } else {
-        let dirs = plugin_paths(&store.git).dirs;
-        locate::locate_with_dirs(Some(&store.git), name, &dirs).map_err(|mut why| {
+        let dirs = plugin_paths(&center.git).dirs;
+        locate::locate_with_dirs(Some(&center.git), name, &dirs).map_err(|mut why| {
             why.message = format!("{}（配置 {key} 里登记了 {name}）", why.message);
             why
         })
@@ -174,10 +175,10 @@ pub struct Places {
 }
 
 impl Places {
-    pub fn of(store: &Store) -> Places {
+    pub fn of(center: &Center) -> Places {
         Places {
-            data_dir: store.dir.clone(),
-            common: store.git.common.clone(),
+            data_dir: center.dir.clone(),
+            common: center.git.common.clone(),
         }
     }
 }
@@ -220,14 +221,13 @@ impl Called {
             .env_remove(IN_HOOK)
             .env_remove(git::NESTED)
             .env_remove(IN_PLUGIN_STATUS)
-            .env_remove(locks::ENV);
-        if let Some(held) = locks::export_env() {
-            cmd.env(locks::ENV, held);
+            .env_remove(platform::ENV);
+        if let Some(held) = platform::export_env() {
+            cmd.env(platform::ENV, held);
         }
         match self {
             Called::PreLand => {
-                cmd.env("GIT_DIR", &at.common)
-                    .env(IN_HOOK, queue::PRE_LAND_HOOK);
+                cmd.env("GIT_DIR", &at.common).env(IN_HOOK, pre_land::POINT);
             }
             Called::Status => {
                 cmd.env(IN_PLUGIN_STATUS, "1");
@@ -447,7 +447,7 @@ mod tests {
             IN_HOOK.to_string(),
             git::NESTED.to_string(),
             IN_PLUGIN_STATUS.to_string(),
-            locks::ENV.to_string(),
+            platform::ENV.to_string(),
         ];
         assert_eq!(
             code_hook, doc_hook,

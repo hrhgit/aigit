@@ -423,6 +423,11 @@ impl Git {
             .collect())
     }
 
+    /// Paths that differ between two trees.
+    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
+        Ok(self.diff(a, b)?.iter().map(|e| e.path.clone()).collect())
+    }
+
     /// The files that tree `b` has where tree `a` has none.
     pub fn added(&self, a: &str, b: &str) -> Result<Vec<String>> {
         Ok(self

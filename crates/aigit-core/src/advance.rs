@@ -17,9 +17,9 @@
 //!   before writing so the caller's observed main is not moved away first.
 use crate::error::{Error, Result, err};
 use crate::git::trailers;
-use crate::locks::LockGuard;
 use crate::message::trailers as key;
-use crate::names::{Who, local_who};
+use crate::names::{Who, store_local_who};
+use crate::platform::LockGuard;
 use crate::queue::{self, PassPhase};
 use crate::request::expect;
 use crate::store::{MAIN, Store, failpoint, now};
@@ -185,7 +185,7 @@ fn merged(store: &Store, ask: &Ask, main: &str, commit: &str) -> Result<String> 
     }
     let who = match &ask.who {
         Some(who) => who.clone(),
-        None => local_who(store, &store.git)?,
+        None => store_local_who(store)?,
     };
     let message = match ask.message.filter(|m| !m.trim().is_empty()) {
         Some(message) => message.to_string(),

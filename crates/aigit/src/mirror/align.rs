@@ -7,11 +7,12 @@
 use super::branch::{Advance, AdvanceOutcome, Checkout, Who, advance, branch_lock};
 use super::intake::take_in;
 use super::state::{Note, branch_at, branch_ref, follows, note_for, set_note};
+use crate::center::Center;
 use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome, change_worked_on};
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
 use crate::workdir::{TryOpen, WorkDir, after_main_checkout_ff};
 use aigit_core::error::Result;
-use aigit_core::store::{MAIN, Store};
+use aigit_core::git::MAIN;
 use std::path::PathBuf;
 
 pub(crate) use super::intake::ensure_intake_synced;
@@ -46,7 +47,7 @@ struct Target<'a> {
 }
 
 fn record_blocked(
-    store: &Store,
+    center: &Center,
     wd: &WorkDir,
     target: &Target<'_>,
     why: &str,
@@ -54,7 +55,7 @@ fn record_blocked(
     failed: bool,
 ) -> Result<()> {
     let _ = advance(
-        store,
+        center,
         Advance {
             branch: target.name,
             from: target.branch,
@@ -75,13 +76,13 @@ fn record_blocked(
 }
 
 fn follow_via_catch_up(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     root: PathBuf,
     target: &Target<'_>,
     fallback_why: Option<String>,
 ) -> Result<AlignResult> {
-    match catch_up_outcome(store, wd, Some(target.name)) {
+    match catch_up_outcome(center, wd, Some(target.name)) {
         Ok(CatchUpOutcome::CaughtUp) => Ok(AlignResult {
             caught_up: Some(root),
             failed: None,
@@ -94,7 +95,7 @@ fn follow_via_catch_up(
                     root.display()
                 )
             });
-            record_blocked(store, wd, target, &note_why, dirty, failed)?;
+            record_blocked(center, wd, target, &note_why, dirty, failed)?;
             Ok(AlignResult {
                 caught_up: None,
                 failed: failed.then_some(root),
@@ -109,7 +110,7 @@ fn follow_via_catch_up(
                 .set(msg.clone(), target.main.to_string());
             let _ = wd.save();
             if !transient {
-                record_blocked(store, wd, target, &msg, false, true)?;
+                record_blocked(center, wd, target, &msg, false, true)?;
             }
             Ok(AlignResult {
                 caught_up: None,
@@ -121,8 +122,9 @@ fn follow_via_catch_up(
 
 /// Phase 2: bring a checked-out `aigit.main` work directory forward.
 /// Acquires `aigit-work.lock` FIRST, then enters `branch::advance` (global lock order).
-fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Result<AlignResult> {
-    let TryOpen::Free(mut wd) = WorkDir::open_if_free_at(store, wt.root.clone(), wt.gitdir)? else {
+fn follow_checked_out(center: &Center, wt: Worktree, target: &Target<'_>) -> Result<AlignResult> {
+    let TryOpen::Free(mut wd) = WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)?
+    else {
         return Ok(AlignResult::default());
     };
     let enlisted = wd.is_enlisted();
@@ -130,13 +132,13 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
     let skip_ff =
         enlisted && (by_program || wd.state.following.is_some() || wd.state.merging.is_some());
     if skip_ff {
-        return follow_via_catch_up(store, &mut wd, wt.root, target, None);
+        return follow_via_catch_up(center, &mut wd, wt.root, target, None);
     }
-    if enlisted && change_worked_on(store, &wd)? {
+    if enlisted && change_worked_on(center, &wd)? {
         return Ok(AlignResult::default());
     }
     let outcome = advance(
-        store,
+        center,
         Advance {
             branch: target.name,
             from: target.branch,
@@ -157,7 +159,7 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
             if !enlisted {
                 return Ok(AlignResult::default());
             }
-            if let Err(e) = after_main_checkout_ff(store, &mut wd, target.branch, target.main) {
+            if let Err(e) = after_main_checkout_ff(center, &mut wd, target.branch, target.main) {
                 wd.state
                     .catch_up_error
                     .set(e.message, target.main.to_string());
@@ -169,7 +171,7 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
             })
         }
         AdvanceOutcome::Blocked { why, dirty: true } if enlisted => {
-            follow_via_catch_up(store, &mut wd, wt.root, target, Some(why))
+            follow_via_catch_up(center, &mut wd, wt.root, target, Some(why))
         }
         AdvanceOutcome::Blocked { dirty: false, .. } if enlisted => Ok(AlignResult {
             caught_up: None,
@@ -182,28 +184,28 @@ fn follow_checked_out(store: &Store, wt: Worktree, target: &Target<'_>) -> Resul
 }
 
 /// One pass of `align`. Returns `(moved_to_main, pass_result)`.
-fn align_pass(store: &Store, mode: AlignMode) -> Result<(Option<String>, AlignResult)> {
+fn align_pass(center: &Center, mode: AlignMode) -> Result<(Option<String>, AlignResult)> {
     let defer_rewrite = mode != AlignMode::Foreground;
     let after_batch = mode == AlignMode::AfterBatch;
-    let Some(looked) = take_in(store, false, defer_rewrite)? else {
+    let Some(looked) = take_in(center, false, defer_rewrite)? else {
         return Ok((None, AlignResult::default()));
     };
-    if !follows(store) {
+    if !follows(center) {
         return Ok((None, AlignResult::default()));
     }
     let Some((main, branch)) = looked.behind else {
         return Ok((None, AlignResult::default()));
     };
     if !after_batch
-        && (crate::workdir::has_queue_work(store)? || note_for(store, &main, &branch).is_some())
+        && (crate::workdir::has_queue_work(center)? || note_for(center, &main, &branch).is_some())
     {
         return Ok((None, AlignResult::default()));
     }
-    if !store.git.is_ancestor(&branch, &main)? {
-        if let Some(_turn) = branch_lock(store, false)? {
+    if !center.git.is_ancestor(&branch, &main)? {
+        if let Some(_turn) = branch_lock(center, false)? {
             let why = "主干被直接挪到了这个分支没有的位置，而分支只会被往前带。要让分支过去，在检出它的目录里运行 git reset --keep aigit/main";
             set_note(
-                store,
+                center,
                 (&main, &branch),
                 Note {
                     kind: "apart",
@@ -218,11 +220,11 @@ fn align_pass(store: &Store, mode: AlignMode) -> Result<(Option<String>, AlignRe
         }
         return Ok((None, AlignResult::default()));
     }
-    let name = branch_ref(store);
-    match worktree::checked_out(store, &name)? {
+    let name = branch_ref(center);
+    match worktree::checked_out(center, &name)? {
         CheckedOut::Nowhere => {
             let out = advance(
-                store,
+                center,
                 Advance {
                     branch: &name,
                     from: &branch,
@@ -247,9 +249,9 @@ fn align_pass(store: &Store, mode: AlignMode) -> Result<(Option<String>, AlignRe
                 main: &main,
                 branch: &branch,
             };
-            let pass = follow_checked_out(store, wt, &target)?;
+            let pass = follow_checked_out(center, wt, &target)?;
             let moved =
-                pass.caught_up.is_some() || branch_at(store)?.as_deref() == Some(main.as_str());
+                pass.caught_up.is_some() || branch_at(center)?.as_deref() == Some(main.as_str());
             Ok((moved.then_some(main), pass))
         }
     }
@@ -259,12 +261,12 @@ fn align_pass(store: &Store, mode: AlignMode) -> Result<(Option<String>, AlignRe
 /// (`Who::Follow` returns immediately when busy). In [`AlignMode::AfterBatch`],
 /// loops when a newer landing arrived while advancing (e.g. during a slow hook)
 /// so the branch finishes at the newest main without holding up landings.
-pub fn align(store: &Store, mode: AlignMode) -> Result<AlignResult> {
+pub fn align(center: &Center, mode: AlignMode) -> Result<AlignResult> {
     let after_batch = mode == AlignMode::AfterBatch;
     let mut result = AlignResult::default();
     let max_passes = if after_batch { 4 } else { 1 };
     for _ in 0..max_passes {
-        let (moved_main, pass) = align_pass(store, mode)?;
+        let (moved_main, pass) = align_pass(center, mode)?;
         if pass.caught_up.is_some() {
             result.caught_up = pass.caught_up;
         }
@@ -274,7 +276,7 @@ pub fn align(store: &Store, mode: AlignMode) -> Result<AlignResult> {
         let Some(main) = moved_main else {
             break;
         };
-        if !after_batch || store.git.ref_commit(MAIN)?.as_deref() == Some(main.as_str()) {
+        if !after_batch || center.git.ref_commit(MAIN)?.as_deref() == Some(main.as_str()) {
             break;
         }
     }

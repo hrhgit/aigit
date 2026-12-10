@@ -6,4 +6,4 @@ pub mod state;
 
 pub use align::{AlignMode, AlignResult, align};
 pub(crate) use branch::{Advance, AdvanceOutcome, Checkout, Who, advance};
-pub use state::{state, state_at};
+pub use state::state_at;

@@ -1,11 +1,81 @@
 //! Recovering lost local/center version state (`recall`, `center_lost`,
 //! `newest_kept`) and adopting collaborator versions (`adopt`).
 use super::WorkDir;
+use crate::center::Center;
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
-use aigit_core::publish::VersionMeta;
-use aigit_core::store::Store;
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// Minimal version metadata parsed from `op: "changes"` (`with: ["versions"]`).
+#[derive(Clone, Debug)]
+pub(super) struct VersionMeta {
+    pub commit: String,
+    pub tree: String,
+    pub base: String,
+    pub head: Option<String>,
+    pub agent: Option<String>,
+}
+
+/// One change's state, title, latest labels, and recorded versions in sequence
+/// order, fetched via `op: "changes"` (`on_disk: true`).
+#[derive(Clone, Debug)]
+pub(super) struct ChangeVersions {
+    pub state: String,
+    pub title: String,
+    pub latest_labels: Value,
+    pub versions: Vec<VersionMeta>,
+}
+
+/// Fetch one change's state, title, latest labels, and optionally all versions
+/// via `op: "changes"` (`on_disk: true`). Returns `Ok(None)` when absent.
+pub(super) fn fetch_change_versions(
+    center: &Center,
+    change: &str,
+    with_versions: bool,
+) -> Result<Option<ChangeVersions>> {
+    let req = if with_versions {
+        json!({"op": "changes", "ids": [change], "with": ["versions"], "on_disk": true})
+    } else {
+        json!({"op": "changes", "ids": [change], "on_disk": true})
+    };
+    let resp = center.ask(req)?;
+    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
+        return Ok(None);
+    };
+    if item["ok"] != true {
+        if item["error"] == "not_found" {
+            return Ok(None);
+        }
+        return Err(super::view::item_err(item));
+    }
+    let parse_ver = |v: &Value| -> VersionMeta {
+        VersionMeta {
+            commit: v["commit"].as_str().unwrap_or("").to_string(),
+            tree: v["tree"].as_str().unwrap_or("").to_string(),
+            base: v["base"].as_str().unwrap_or("").to_string(),
+            head: v["head"].as_str().map(str::to_string),
+            agent: v["who"]["agent"].as_str().map(str::to_string),
+        }
+    };
+    let versions = if with_versions {
+        item["versions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(parse_ver)
+            .collect()
+    } else if item["latest"].is_object() {
+        vec![parse_ver(&item["latest"])]
+    } else {
+        vec![]
+    };
+    Ok(Some(ChangeVersions {
+        state: item["state"].as_str().unwrap_or("").to_string(),
+        title: item["title"].as_str().unwrap_or("").to_string(),
+        latest_labels: item["latest"]["labels"].clone(),
+        versions,
+    }))
+}
 
 pub(super) enum Adopt {
     /// Nothing to adopt.
@@ -35,7 +105,7 @@ impl WorkDir {
         self.save()
     }
 
-    /// The same for a version read directly from the center (`VersionMeta`).
+    /// The same for a version read from the center (`VersionMeta`).
     pub(super) fn note_meta(&mut self, v: &VersionMeta) -> Result<()> {
         self.note_last_with_index(&v.commit, &v.tree, &v.base, v.head.as_deref(), None)
     }
@@ -43,17 +113,11 @@ impl WorkDir {
     /// Recover `last_version` when this directory is bound to `change` without
     /// a locally recorded version (e.g. lost `aigit-work.json` or crash before
     /// `save()`).
-    ///
-    /// First matches the current file tree against all versions of `change`
-    /// (preferring same `base`, then newest match). If none matches, treats
-    /// this directory as starting from the first version so later collaborator
-    /// versions are 3-way merged by `adopt` without overwriting them
-    /// (`docs/core/merge.md`).
-    pub(super) fn recall(&mut self, store: &Store, tree: &str, base: &str) -> Result<()> {
+    pub(super) fn recall(&mut self, center: &Center, tree: &str, base: &str) -> Result<()> {
         let (None, Some(change)) = (&self.state.last_version, self.state.change.clone()) else {
             return Ok(());
         };
-        let Some(cv) = store.change_versions(&change)? else {
+        let Some(cv) = fetch_change_versions(center, &change, true)? else {
             return Ok(());
         };
         if cv.state != "open" || cv.versions.is_empty() {
@@ -74,14 +138,13 @@ impl WorkDir {
     /// change, the versions of it that it still has (`None`: not lost).
     pub(super) fn center_lost(
         &self,
-        store: &Store,
+        center: &Center,
         change: &str,
     ) -> Result<Option<Vec<VersionMeta>>> {
         let Some(mine) = self.state.last_version.as_deref() else {
             return Ok(None);
         };
-        let all = store
-            .change_versions(change)?
+        let all = fetch_change_versions(center, change, true)?
             .map(|cv| cv.versions)
             .unwrap_or_default();
         if all.iter().any(|v| v.commit == mine) {
@@ -92,14 +155,14 @@ impl WorkDir {
 
     /// Of the versions published from here, the newest one still present in
     /// `all`, walking back along `Aigit-Previous`.
-    pub(super) fn newest_kept(&self, store: &Store, all: &[VersionMeta]) -> Option<VersionMeta> {
+    pub(super) fn newest_kept(&self, center: &Center, all: &[VersionMeta]) -> Option<VersionMeta> {
         let mut at = self.state.last_version.clone();
         for _ in 0..64 {
             let commit = at?;
             if let Some(kept) = all.iter().find(|v| v.commit == commit) {
                 return Some(kept.clone());
             }
-            let info = store.git.commit_info(&commit).ok()?;
+            let info = center.git.commit_info(&commit).ok()?;
             at = trailers(&info.message, aigit_core::trailers::PREVIOUS).pop();
         }
         None
@@ -117,41 +180,52 @@ impl WorkDir {
 
     /// Someone else published a newer version of this directory's change.
     /// Merge it into the worktree files using 3-way merge.
+    /// Returns `(Adopt, Option<ChangeVersions>)` so `sync` can reuse the
+    /// already-fetched change info in `publish` without a duplicate query.
     pub(super) fn adopt(
         &mut self,
-        store: &Store,
+        center: &Center,
         tree: &str,
         base: &str,
         markers: bool,
-    ) -> Result<Adopt> {
-        self.recall(store, tree, base)?;
+    ) -> Result<(Adopt, Option<ChangeVersions>)> {
         let Some(change) = self.state.change.clone() else {
-            return Ok(Adopt::No);
+            return Ok((Adopt::No, None));
         };
-        let Some(cv) = store.change_versions(&change)? else {
+        let Some(cv) = fetch_change_versions(center, &change, true)? else {
             if self.state.last_version.is_some() {
                 self.go_on_from(None)?;
             }
-            return Ok(Adopt::No);
+            return Ok((Adopt::No, None));
         };
+        if self.state.last_version.is_none() && cv.state == "open" && !cv.versions.is_empty() {
+            let matched = cv
+                .versions
+                .iter()
+                .rev()
+                .find(|v| v.tree == tree && v.base == base)
+                .or_else(|| cv.versions.iter().rev().find(|v| v.tree == tree))
+                .unwrap_or(&cv.versions[0]);
+            self.note_meta(matched)?;
+        }
         if cv.state != "open" {
             // Closed mid-flight: handled in the single closed handler inside `publish`.
-            return Ok(Adopt::No);
+            return Ok((Adopt::No, Some(cv)));
         }
         let Some(latest) = cv.versions.last() else {
-            return Ok(Adopt::No);
+            return Ok((Adopt::No, Some(cv)));
         };
         let commit = latest.commit.as_str();
         if self.state.last_version.as_deref() == Some(commit) {
-            return Ok(Adopt::No);
+            return Ok((Adopt::No, Some(cv)));
         }
         if let Some(mine) = self.state.last_version.as_deref()
             && !cv.versions.iter().any(|v| v.commit == mine)
         {
-            match self.newest_kept(store, &cv.versions) {
+            match self.newest_kept(center, &cv.versions) {
                 Some(kept) if kept.commit == commit => {
                     self.go_on_from(Some(commit))?;
-                    return Ok(Adopt::No);
+                    return Ok((Adopt::No, Some(cv)));
                 }
                 Some(kept) => self.note_meta(&kept)?,
                 None => {
@@ -164,30 +238,30 @@ impl WorkDir {
             }
         }
         let Some(mine) = self.state.last_version.clone() else {
-            return Ok(Adopt::No);
+            return Ok((Adopt::No, Some(cv)));
         };
         let my_base = self
             .state
             .last_base
             .clone()
             .unwrap_or_else(|| base.to_string());
-        if !store.git.is_ancestor(&my_base, &latest.base)? {
+        if !center.git.is_ancestor(&my_base, &latest.base)? {
             let e = Error::new(
                 "stale",
                 "这个改动有别人发的新版本，但它基于更旧的主干，接不上；可以用 aigit new 从现在的文件另起一个改动",
             );
             return Err(e.with(json!({"latest": commit})));
         }
-        let merged = store.merge3(&store.git.tree_of(&mine)?, tree, &latest.tree)?;
+        let merged = center.merge3(&center.git.tree_of(&mine)?, tree, &latest.tree)?;
         if !merged.clean() && !markers {
-            return Ok(Adopt::Conflict(merged.conflicts));
+            return Ok((Adopt::Conflict(merged.conflicts), None));
         }
         self.apply(tree, &merged.tree)?;
-        if !store.git.is_ancestor(&latest.base, base)? {
+        if !center.git.is_ancestor(&latest.base, base)? {
             self.merging_in(latest.base.clone(), false)?;
         }
         self.state.unresolved = merged.conflicts;
         self.note_meta(latest)?;
-        Ok(Adopt::Done(merged.tree))
+        Ok((Adopt::Done(merged.tree), None))
     }
 }

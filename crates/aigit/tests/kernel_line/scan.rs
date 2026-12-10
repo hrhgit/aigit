@@ -29,6 +29,8 @@ pub(crate) type CrateReexports = BTreeMap<(Vec<String>, String), ImportTarget>;
 pub(crate) struct ScanReport {
     pub(crate) counts: BTreeMap<String, usize>,
     pub(crate) non_store_bindings: Vec<(String, String)>,
+    /// Files that import or reference `aigit_core::store` / `Store` / `store.<member>`.
+    pub(crate) store_files: BTreeSet<String>,
 }
 
 fn resolve_use_leaf(
@@ -392,9 +394,25 @@ pub(crate) fn scan_parsed_files(
     }
     let mut counts = BTreeMap::new();
     let mut non_store_bindings = Vec::new();
+    let mut store_files = BTreeSet::new();
     for (rel, mp, toks) in parsed {
         let imports = collect_file_imports(meta, mp, toks, &reexports, None);
-        scan_tokens(meta, toks, &imports, &mut counts);
+        let mut file_counts = BTreeMap::new();
+        scan_tokens(meta, toks, &imports, &mut file_counts);
+        let touches_store = imports.mod_imports.values().any(|m| m == "store")
+            || imports
+                .item_imports
+                .values()
+                .any(|item| item.starts_with("store::"))
+            || file_counts
+                .keys()
+                .any(|k| k.starts_with("store::") || k.starts_with("store."));
+        if touches_store {
+            store_files.insert(rel.clone());
+        }
+        for (k, v) in file_counts {
+            *counts.entry(k).or_insert(0) += v;
+        }
         for name in find_non_store_bindings(toks, &imports) {
             non_store_bindings.push((rel.clone(), name));
         }
@@ -402,6 +420,7 @@ pub(crate) fn scan_parsed_files(
     ScanReport {
         counts,
         non_store_bindings,
+        store_files,
     }
 }
 

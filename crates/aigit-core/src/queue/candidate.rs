@@ -120,7 +120,7 @@ impl Version {
 /// or this center's own name.
 pub(super) fn initiator(store: &Store, said: Option<Who>) -> Who {
     said.unwrap_or_else(|| {
-        names::local_who(store, &store.git).unwrap_or_else(|_| Who::from_ident(store.git.ident()))
+        names::store_local_who(store).unwrap_or_else(|_| Who::from_ident(store.git.ident()))
     })
 }
 

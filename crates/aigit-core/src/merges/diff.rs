@@ -68,7 +68,7 @@ impl Store {
 
     /// What differs between two trees, remembered like merges are: each
     /// path, and whether it is a submodule pointer on either side.
-    pub fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
+    pub(crate) fn changed(&self, a: &str, b: &str) -> Result<Vec<(String, bool)>> {
         Ok(self
             .diff(a, b)?
             .iter()
@@ -77,7 +77,7 @@ impl Store {
     }
 
     /// Paths that differ between two trees.
-    pub fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
+    pub(crate) fn changed_paths(&self, a: &str, b: &str) -> Result<Vec<String>> {
         Ok(self.diff(a, b)?.iter().map(|e| e.path.clone()).collect())
     }
 }

@@ -2,9 +2,11 @@
 //!
 //! Everything else in the kernel and the command line goes through these
 //! functions, so supporting another system means touching this file only.
+pub use crate::platform_locks::{ENV, LockGuard, check_not_held, export_env, lock_at, try_take};
 pub use crate::platform_util::{
-    FileIdentity, FileStamp, file_identity, file_stamp, find_hook, find_program_with, hostname,
-    kill_tree, lock_timeout, shell_command, shell_path, spawn_detached,
+    FileIdentity, FileStamp, failpoint, file_identity, file_stamp, find_hook, find_program_with,
+    hostname, kill_tree, lock_timeout, now, shell_command, shell_path, spawn_detached, test_pause,
+    usable_dir,
 };
 pub(crate) use crate::platform_util::{program_identity, username};
 use std::ffi::OsStr;

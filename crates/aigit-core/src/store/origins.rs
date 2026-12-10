@@ -1,4 +1,4 @@
-//! Which work directories are at work on which changes (`origins.attached`).
+//! Which work directories are at work on which changes (`changes.attached`).
 //! Kept as named kernel methods so the CLI never touches `Store.db` directly.
 //!
 //! One record says it: `publish` with a `dir` attaches the change to that
@@ -7,7 +7,7 @@
 //! it again. A power cut loses a publish or a close whole, its `attached` with
 //! it, so what is read here always agrees with `changes` and `versions`.
 use super::Store;
-use super::db::{column, one, rows};
+use super::db::{column, rows};
 use crate::error::Result;
 use serde_json::{Map, Value};
 
@@ -18,7 +18,7 @@ pub struct LocalOrigin {
     pub id: Option<String>,
 }
 
-/// Reconstruct the `dir` JSON object solely from the split `origins` columns
+/// Reconstruct the `dir` JSON object solely from the origin columns on `changes`
 /// (`machine`, `path`, `git_dir`, `dir_id`), omitting absent fields.
 pub(crate) fn origin_json(
     machine: Option<String>,
@@ -46,15 +46,15 @@ pub(crate) fn origin_json(
 }
 
 impl Store {
-    /// The changes the work directories on `machine` are at work on, but for
+    /// The changes the work directories on this machine are at work on, but for
     /// those with a landing on its way (that landing says how they end).
-    pub fn attached_on(&self, machine: &str) -> Result<Vec<LocalOrigin>> {
-        let sql = "SELECT o.change_id, o.git_dir, o.dir_id FROM origins o
-             JOIN changes c ON c.id=o.change_id AND c.state='open'
-             WHERE o.attached=1 AND o.machine=?1 AND o.git_dir IS NOT NULL
-               AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.change_id=o.change_id
+    pub fn attached_on(&self) -> Result<Vec<LocalOrigin>> {
+        let machine = self.machine_id()?;
+        let sql = "SELECT c.id, c.git_dir, c.dir_id FROM changes c
+             WHERE c.attached=1 AND c.machine=?1 AND c.state='open' AND c.git_dir IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.change_id=c.id
                                AND q.kind='land' AND q.outcome IS NULL)
-             ORDER BY o.change_id";
+             ORDER BY c.id";
         Ok(
             rows::<(String, String, Option<String>)>(&self.db, sql, [machine])?
                 .into_iter()
@@ -67,16 +67,11 @@ impl Store {
         )
     }
 
-    /// The open changes the work directory with `dir_id` on `machine` is at work on.
-    pub fn attached_to(&self, machine: &str, dir_id: &str) -> Result<Vec<String>> {
-        let sql = "SELECT o.change_id FROM origins o
-                   JOIN changes c ON c.id=o.change_id AND c.state='open'
-                   WHERE o.attached=1 AND o.machine=?1 AND o.dir_id=?2 LIMIT 2";
-        column(&self.db, sql, [machine, dir_id])
-    }
-
-    /// Pure-read state (`"open"` / `"closed"` / `None`) of one change.
-    pub fn change_state(&self, id: &str) -> Result<Option<String>> {
-        one(&self.db, "SELECT state FROM changes WHERE id=?1", [id])
+    /// The open changes the work directory with `dir_id` on this machine is at work on.
+    pub fn attached_to(&self, dir_id: &str) -> Result<Vec<String>> {
+        let machine = self.machine_id()?;
+        let sql = "SELECT id FROM changes
+                   WHERE attached=1 AND machine=?1 AND dir_id=?2 AND state='open' LIMIT 2";
+        column(&self.db, sql, [machine.as_str(), dir_id])
     }
 }

@@ -4,9 +4,9 @@
 //! `..` cancellation over files or non-existent segments) and no segment may
 //! point to or traverse through `.git` / the repository git directories.
 use super::WorkDir;
+use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::platform;
-use aigit_core::store::Store;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -212,13 +212,13 @@ impl WorkDir {
     /// repo-relative `(raw_git_bytes, PathBuf)` pairs.
     pub(super) fn pathspecs(
         &self,
-        store: &Store,
+        center: &Center,
         paths: &[PathBuf],
         current_dir: &Path,
     ) -> Result<Vec<(Vec<u8>, PathBuf)>> {
         let top = fs::canonicalize(&self.root)?;
         let base_dir = fs::canonicalize(current_dir).unwrap_or_else(|_| current_dir.to_path_buf());
-        let forbid = GitBoundary::new(&top, &self.gitdir, &store.git.common);
+        let forbid = GitBoundary::new(&top, &self.gitdir, &center.git.common);
         let fold = platform::NAMES_FOLD || self.git.config_bool("core.ignoreCase", false);
         let mut found = BTreeMap::new();
         for path in paths {

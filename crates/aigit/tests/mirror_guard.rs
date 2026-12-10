@@ -8,6 +8,16 @@ use common::{Lab, MAIN, landed, mirror, strings};
 use serde_json::{Value, json};
 use std::fs;
 
+fn branch_note(lab: &Lab) -> Value {
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
+    let raw: String = db
+        .query_row("SELECT value FROM state WHERE key='branch_note'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    serde_json::from_str(&raw).unwrap()
+}
+
 // main 分支没有被任何目录检出：只挪引用，从读到的位置挪。有目录在它上面 rebase 到一半：
 // 不动，等它做完。
 #[test]
@@ -77,20 +87,17 @@ fn histories_with_nothing_in_common_are_left_apart() {
 
     let m = mirror(&lab, &w1);
     assert_eq!(m["state"], "unrelated", "{m}");
+    assert_eq!(m["alarm"], true, "{m}");
     assert_eq!(lab.main(), main);
     assert_eq!(lab.branch_main(), alone);
     lab.ok(&w1, &["status"]);
-    assert_eq!(lab.count("branch_apart", None), 1);
-    let apart = lab
-        .events()
-        .into_iter()
-        .find(|e| e["kind"] == "branch_apart")
-        .unwrap();
-    assert_eq!(apart["change"], Value::Null);
-    assert_eq!(
-        apart["data"],
-        json!({"name": "main", "at": alone, "main": main, "kind": "unrelated", "paths": []})
-    );
+    assert_eq!(lab.count("branch_apart", None), 0);
+    let note = branch_note(&lab);
+    assert_eq!(note["name"], "main", "{note}");
+    assert_eq!(note["branch"], alone, "{note}");
+    assert_eq!(note["main"], main, "{note}");
+    assert_eq!(note["kind"], "unrelated", "{note}");
+    assert_eq!(note["paths"], json!([]), "{note}");
 }
 
 // 有人直接把主干引用挪回去了：分支不跟着往回走（它只被往前带），说明原因。
@@ -252,25 +259,19 @@ fn what_was_told_of_one_branch_is_told_of_another() {
     lab.git(&repo, &["commit", "-q", "-am", "by hand"]);
     let own = lab.branch_main();
     assert_eq!(mirror(&lab, &w1)["state"], "conflict");
-    let conflict_count = |lab: &Lab| {
-        lab.events()
-            .into_iter()
-            .filter(|e| e["kind"] == "branch_apart" && e["data"]["kind"] == "conflict")
-            .count()
-    };
-    assert_eq!(conflict_count(&lab), 1);
+    assert_eq!(branch_note(&lab)["name"], "main");
+    assert_eq!(branch_note(&lab)["kind"], "conflict");
+    assert_eq!(lab.count("branch_apart", None), 0);
 
     lab.git(&repo, &["branch", "other", &own]);
     lab.git(&repo, &["config", "aigit.main", "other"]);
     let m = mirror(&lab, &w1);
     assert_eq!(m["branch"], "other", "{m}");
     assert_eq!(m["state"], "conflict", "{m}");
-    assert_eq!(conflict_count(&lab), 2, "told of the branch named now");
-    let last = lab
-        .events()
-        .into_iter()
-        .rfind(|e| e["kind"] == "branch_apart");
-    assert_eq!(last.unwrap()["data"]["name"], "other");
+    assert_eq!(m["alarm"], true, "{m}");
+    assert_eq!(branch_note(&lab)["name"], "other");
+    assert_eq!(branch_note(&lab)["kind"], "conflict");
+    assert_eq!(lab.count("branch_apart", None), 0);
     lab.settle();
 }
 

@@ -89,7 +89,7 @@ impl Git {
     }
 
     /// A non-negative duration in seconds from git config; falls back to `default`.
-    pub(crate) fn config_secs(&self, key: &str, default: u64) -> Duration {
+    pub fn config_secs(&self, key: &str, default: u64) -> Duration {
         let set = self.config(key).ok().flatten();
         Duration::from_secs(set.and_then(|v| v.parse().ok()).unwrap_or(default))
     }

@@ -1,19 +1,24 @@
-//! Unified center session lifecycle shared by single CLI commands and
-//! `aigit request --stream` (W16).
+//! Unified center handle and session lifecycle shared by single CLI commands
+//! and `aigit request --stream` (W16).
 //!
 //! Single commands call `prepare()` once (no prior stamps, so every check runs)
 //! and `finish()` once at exit. `request --stream` calls the same `prepare()`
 //! and `finish()` on every line, caching only what has not changed since the
 //! previous line according to filesystem stamps:
-//! - center identity (`state.db` file identity) -> reopen `Store` on change;
-//! - git config & hooks stamps -> reload config-derived state (`main_branch`,
-//!   `on-event` plugins, merge policy);
+//! - center identity (`state.db` / `cli/state.db` file identity) -> reopen on change;
+//! - git config & hooks stamps -> reopen center and reload `on-event` plugins;
 //! - `refs/aigit/main` + mirrored branch refs and worktree list -> re-run
 //!   `mirror::align` / `workdir::close_gone` only when changed.
+mod cli_db;
+mod handle;
+
+pub use cli_db::CliDb;
+pub use handle::{Center, LocalOrigin, MainInfo};
+
 use crate::{mirror, plugin, workdir};
 use aigit_core::error::Result;
+use aigit_core::git::MAIN;
 use aigit_core::platform::{self, FileIdentity, FileStamp};
-use aigit_core::store::{MAIN, Store};
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,8 +60,9 @@ struct WorktreeStamp {
 pub struct CenterSession {
     dir: PathBuf,
     background: bool,
-    store: Option<Store>,
+    center: Option<Center>,
     db_id: Option<FileIdentity>,
+    cli_db_id: Option<FileIdentity>,
     config_stamp: Option<Vec<Option<FileStamp>>>,
     main_stamp: Option<MainStamp>,
     worktree_stamp: Option<WorktreeStamp>,
@@ -70,8 +76,9 @@ impl CenterSession {
         Self {
             dir,
             background,
-            store: None,
+            center: None,
             db_id: None,
+            cli_db_id: None,
             config_stamp: None,
             main_stamp: None,
             worktree_stamp: None,
@@ -81,62 +88,70 @@ impl CenterSession {
         }
     }
 
-    /// Record a store created by `aigit init` so `finish()` handles it uniformly.
-    pub fn set_initialized(&mut self, store: Store) -> &Store {
-        self.db_id = platform::file_identity(&store.dir.join("state.db"));
-        self.on_event_names = load_on_event_names(&store);
-        self.store = Some(store);
-        self.store.as_ref().expect("initialized center")
+    /// Record a center created by `aigit init` so `finish()` handles it uniformly.
+    pub fn set_initialized(&mut self, center: Center) -> &Center {
+        self.db_id = platform::file_identity(&center.dir.join("state.db"));
+        self.cli_db_id = platform::file_identity(center.cli.path());
+        self.on_event_names = load_on_event_names(&center);
+        self.center = Some(center);
+        self.center.as_ref().expect("initialized center")
     }
 
     /// Prepare the center and take the latest `AlignResult` (used by `queue run`).
-    pub fn prepare_with_align(&mut self) -> Result<(&Store, mirror::AlignResult)> {
+    pub fn prepare_with_align(&mut self) -> Result<(&Center, mirror::AlignResult)> {
         let _ = self.prepare()?;
         let aligned = std::mem::take(&mut self.align_result);
-        Ok((self.store.as_ref().expect("opened center"), aligned))
+        Ok((self.center.as_ref().expect("opened center"), aligned))
     }
 
     /// Ensure the center is open and up to date with on-disk state.
     ///
     /// On the first call (single command or first stream line), all checks run.
     /// On subsequent calls in a stream, only parts whose stamps changed are redone.
-    pub fn prepare(&mut self) -> Result<&Store> {
-        if let Some(store) = self.store.as_ref()
-            && platform::file_identity(&store.dir.join("state.db")) != self.db_id
-        {
-            self.reset();
+    pub fn prepare(&mut self) -> Result<&Center> {
+        if let Some(center) = self.center.as_ref() {
+            if platform::file_identity(&center.dir.join("state.db")) != self.db_id {
+                self.reset();
+            } else {
+                let cur_cli_id = platform::file_identity(center.cli.path());
+                if cur_cli_id != self.cli_db_id {
+                    center.cli.reset();
+                    self.cli_db_id = cur_cli_id;
+                }
+            }
         }
-        if self.store.is_none() {
-            let store = Store::discover(&self.dir)?;
-            self.db_id = platform::file_identity(&store.dir.join("state.db"));
-            self.store = Some(store);
+        if self.center.is_none() {
+            let center = Center::discover(&self.dir)?;
+            self.db_id = platform::file_identity(&center.dir.join("state.db"));
+            self.cli_db_id = platform::file_identity(center.cli.path());
+            self.center = Some(center);
         }
 
         let cur_cfg = read_config_stamp(
-            self.store.as_ref().expect("opened center"),
+            self.center.as_ref().expect("opened center"),
             &self.global_config_paths,
         );
         let config_changed = self.config_stamp.as_ref() != Some(&cur_cfg);
         if config_changed {
             if self.config_stamp.is_some() {
-                self.store
-                    .as_mut()
-                    .expect("opened center")
-                    .reload_config()?;
+                let reopened = Center::discover(&self.dir)?;
+                self.db_id = platform::file_identity(&reopened.dir.join("state.db"));
+                self.cli_db_id = platform::file_identity(reopened.cli.path());
+                self.center = Some(reopened);
             }
-            let store = self.store.as_ref().expect("opened center");
-            self.on_event_names = load_on_event_names(store);
+            let center = self.center.as_ref().expect("opened center");
+            self.on_event_names = load_on_event_names(center);
             self.config_stamp = Some(cur_cfg);
         }
 
-        let store = self.store.as_ref().expect("opened center");
+        let center = self.center.as_ref().expect("opened center");
         let first = self.main_stamp.is_none();
         let cur_main = if first {
             None
         } else {
-            Some(read_main_stamp(store))
+            Some(read_main_stamp(center))
         };
-        let cur_wt = read_worktree_stamp(store);
+        let cur_wt = read_worktree_stamp(center);
         let main_changed = first || config_changed || self.main_stamp != cur_main;
         let wt_changed = first || config_changed || self.worktree_stamp.as_ref() != Some(&cur_wt);
 
@@ -146,23 +161,23 @@ impl CenterSession {
             } else {
                 mirror::AlignMode::Foreground
             };
-            match mirror::align(store, mode) {
+            match mirror::align(center, mode) {
                 Ok(res) => self.align_result = res,
                 Err(e) => {
-                    let name = &store.main_branch;
+                    let name = &center.main_branch;
                     eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
                 }
             }
-            self.main_stamp = Some(read_main_stamp(store));
+            self.main_stamp = Some(read_main_stamp(center));
         }
         if wt_changed {
-            if let Err(e) = workdir::close_gone(store) {
+            if let Err(e) = workdir::close_gone(center) {
                 eprintln!("aigit: 没能结束工作目录已经不在的改动：{}", e.message);
             }
             self.worktree_stamp = Some(cur_wt);
         }
 
-        Ok(self.store.as_ref().expect("opened center"))
+        Ok(self.center.as_ref().expect("opened center"))
     }
 
     /// Single unified post-command / post-stream-line finish step:
@@ -170,24 +185,37 @@ impl CenterSession {
     /// 2. Kick event delivery if on-event plugins have undelivered events.
     /// 3. Flush accumulated `refresh_errors` to stderr.
     pub fn finish(&mut self, opts: FinishOpts) {
-        let Some(store) = self.store.as_ref() else {
+        let Some(center) = self.center.as_ref() else {
             return;
         };
+        let need_runner = !opts.queue_run && !opts.is_hook;
+        let need_events = !opts.handing_events && !opts.is_hook && !self.on_event_names.is_empty();
+        // Coalesce `op: "main"` once across runner kick and plugin kick. When an
+        // unfiltered `on-event` plugin is registered, ask without `on_disk` so
+        // `last_event` is exact (0 fsync when idle; skips `op: "events"` probe).
+        let exact_events = need_events && plugin::has_unfiltered(center, &self.on_event_names);
+        let main = if (need_runner || need_events) && std::env::var_os("AIGIT_NO_RUNNER").is_none()
+        {
+            center.main_info(!exact_events).ok()
+        } else {
+            None
+        };
         // Before plugins are kicked: an overdue alarm raised here is theirs too.
-        if !opts.queue_run && !opts.is_hook {
-            workdir::kick_runner(store);
+        if need_runner {
+            workdir::kick_runner(center, main.as_ref());
         }
-        if !opts.handing_events && !opts.is_hook {
-            plugin::kick(store, &self.on_event_names);
+        if need_events {
+            plugin::kick(center, &self.on_event_names, main.as_ref(), exact_events);
         }
-        for error in store.take_refresh_errors() {
+        for error in center.take_refresh_errors() {
             eprintln!("aigit: 没能重算冲突：{}", error.message);
         }
     }
 
     fn reset(&mut self) {
-        self.store = None;
+        self.center = None;
         self.db_id = None;
+        self.cli_db_id = None;
         self.config_stamp = None;
         self.main_stamp = None;
         self.worktree_stamp = None;
@@ -196,8 +224,8 @@ impl CenterSession {
     }
 }
 
-fn load_on_event_names(store: &Store) -> Vec<String> {
-    match plugin::notice(store) {
+fn load_on_event_names(center: &Center) -> Vec<String> {
+    match plugin::notice(center) {
         Ok(names) => names,
         Err(e) => {
             eprintln!("aigit: 没能看有哪些程序要告诉事件：{}", e.message);
@@ -229,18 +257,18 @@ fn global_config_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn read_config_stamp(store: &Store, global_paths: &[PathBuf]) -> Vec<Option<FileStamp>> {
+fn read_config_stamp(center: &Center, global_paths: &[PathBuf]) -> Vec<Option<FileStamp>> {
     let mut stamps = Vec::with_capacity(4 + global_paths.len());
-    stamps.push(platform::file_stamp(&store.git.common.join("config")));
+    stamps.push(platform::file_stamp(&center.git.common.join("config")));
     stamps.push(platform::file_stamp(
-        &store.git.common.join("info").join("attributes"),
+        &center.git.common.join("info").join("attributes"),
     ));
-    stamps.push(platform::file_stamp(&store.dir.join("hooks")));
+    stamps.push(platform::file_stamp(&center.dir.join("hooks")));
     stamps.push(platform::file_stamp(
-        &store.dir.join("hooks").join(plugin::POINT),
+        &center.dir.join("hooks").join(plugin::POINT),
     ));
     stamps.push(platform::file_stamp(
-        &store.dir.join("hooks").join(plugin::pre_land::POINT),
+        &center.dir.join("hooks").join(plugin::pre_land::POINT),
     ));
     for path in global_paths {
         stamps.push(platform::file_stamp(path));
@@ -263,16 +291,16 @@ fn read_ref_snap(common: &Path, ref_name: &str) -> RefSnap {
     }
 }
 
-fn read_main_stamp(store: &Store) -> MainStamp {
-    let branch_ref = format!("refs/heads/{}", store.main_branch);
+fn read_main_stamp(center: &Center) -> MainStamp {
+    let branch_ref = format!("refs/heads/{}", center.main_branch);
     MainStamp {
-        main: read_ref_snap(&store.git.common, MAIN),
-        branch: read_ref_snap(&store.git.common, &branch_ref),
+        main: read_ref_snap(&center.git.common, MAIN),
+        branch: read_ref_snap(&center.git.common, &branch_ref),
     }
 }
 
-fn read_worktree_stamp(store: &Store) -> WorktreeStamp {
-    let common = &store.git.common;
+fn read_worktree_stamp(center: &Center) -> WorktreeStamp {
+    let common = &center.git.common;
     let main_checkout = (common.file_name() == Some(OsStr::new(".git")))
         .then(|| {
             common

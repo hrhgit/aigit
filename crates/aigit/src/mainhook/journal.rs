@@ -1,8 +1,8 @@
 //! Crash-recovery journal for `post-commit` branch moves (`mainhook.json`).
+use crate::center::Center;
 use crate::mirror::branch::{Advance, AdvanceOutcome, Who, advance};
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
 use aigit_core::error::{Error, Result};
-use aigit_core::store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs;
@@ -33,9 +33,9 @@ fn write_synced(tmp: &Path, path: &Path, body: &[u8]) -> std::io::Result<()> {
 }
 
 /// Persist `mainhook.json` durably (fsync before rename) before moving the branch.
-pub(crate) fn save(store: &Store, move_: &JournalMove) -> Result<()> {
-    let path = store.dir.join(JOURNAL);
-    let tmp = store.dir.join(format!("{JOURNAL}.tmp"));
+pub(crate) fn save(center: &Center, move_: &JournalMove) -> Result<()> {
+    let path = center.dir.join(JOURNAL);
+    let tmp = center.dir.join(format!("{JOURNAL}.tmp"));
     let body = serde_json::to_vec(move_)?;
     if let Err(e) = write_synced(&tmp, &path, &body) {
         let _ = fs::remove_file(&tmp);
@@ -44,8 +44,8 @@ pub(crate) fn save(store: &Store, move_: &JournalMove) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn clear(store: &Store) {
-    let _ = fs::remove_file(store.dir.join(JOURNAL));
+pub(crate) fn clear(center: &Center) {
+    let _ = fs::remove_file(center.dir.join(JOURNAL));
 }
 
 fn nul_paths(raw: &str) -> impl Iterator<Item = &str> {
@@ -55,17 +55,18 @@ fn nul_paths(raw: &str) -> impl Iterator<Item = &str> {
 /// Verify that `wt` is still checked out on `pending.branch` at `pending.from`
 /// AND that every path changed between `pending.from` and `pending.to` matches
 /// `pending.to` in both index and working tree (preserving unrelated dirty files).
-fn worktree_matches_target(store: &Store, wt: &Worktree, entry: &JournalMove) -> Result<bool> {
-    let wt_git = store.git.for_worktree(&wt.root, &wt.gitdir);
+fn worktree_matches_target(center: &Center, wt: &Worktree, entry: &JournalMove) -> Result<bool> {
+    let wt_git = center.git.for_worktree(&wt.root, &wt.gitdir);
     let Ok((head, branch)) = wt_git.head_position(&wt.gitdir) else {
         return Ok(false);
     };
     if head != entry.from || branch.as_deref() != Some(entry.branch.as_str()) {
         return Ok(false);
     }
-    let from_tree = store.git.tree_of(&entry.from)?;
-    let to_tree = store.git.tree_of(&entry.to)?;
-    let changed: HashSet<String> = store
+    let from_tree = center.git.tree_of(&entry.from)?;
+    let to_tree = center.git.tree_of(&entry.to)?;
+    let changed: HashSet<String> = center
+        .git
         .changed_paths(&from_tree, &to_tree)?
         .into_iter()
         .collect();
@@ -85,7 +86,7 @@ fn worktree_matches_target(store: &Store, wt: &Worktree, entry: &JournalMove) ->
         return Ok(false);
     }
     let refs: Vec<&str> = changed.iter().map(String::as_str).collect();
-    let in_to = store.git.tree_paths_present(&to_tree, &refs)?;
+    let in_to = center.git.tree_paths_present(&to_tree, &refs)?;
     for path in &changed {
         if !in_to.contains(path.as_str()) && wt.root.join(path).symlink_metadata().is_ok() {
             return Ok(false);
@@ -97,22 +98,22 @@ fn worktree_matches_target(store: &Store, wt: &Worktree, entry: &JournalMove) ->
 /// Complete a branch-ref move left unfinished if `main-hook` crashed or hit a
 /// transient ref-lock error between `read-tree -m -u` and `update-ref`.
 /// Caller holds `branch.lock`.
-pub(crate) fn recover(store: &Store) -> Result<()> {
-    let path = store.dir.join(JOURNAL);
+pub(crate) fn recover(center: &Center) -> Result<()> {
+    let path = center.dir.join(JOURNAL);
     let text = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
     let Ok(entry) = serde_json::from_str::<JournalMove>(&text) else {
-        clear(store);
+        clear(center);
         return Ok(());
     };
-    if store.git.ref_commit(&entry.branch)?.as_deref() != Some(entry.from.as_str()) {
-        clear(store);
+    if center.git.ref_commit(&entry.branch)?.as_deref() != Some(entry.from.as_str()) {
+        clear(center);
         return Ok(());
     }
-    match worktree::checked_out(store, &entry.branch)? {
+    match worktree::checked_out(center, &entry.branch)? {
         CheckedOut::Unreachable { why } => {
             return Err(Error::new(
                 "git",
@@ -122,25 +123,25 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
         CheckedOut::Nowhere => {
             eprintln!(
                 "aigit: 分支 {} 已不在任何工作目录检出，无法核对工作树是否为重放结果，不再移动分支，已清理恢复日志",
-                store.main_branch
+                center.main_branch
             );
-            clear(store);
+            clear(center);
             return Ok(());
         }
         CheckedOut::Live(wt) => {
-            if !worktree_matches_target(store, &wt, &entry)? {
+            if !worktree_matches_target(center, &wt, &entry)? {
                 eprintln!(
                     "aigit: 工作目录 {} 的内容和上次未完成的提交重放对不上，不再移动分支 {}，已清理恢复日志",
                     wt.root.display(),
-                    store.main_branch
+                    center.main_branch
                 );
-                clear(store);
+                clear(center);
                 return Ok(());
             }
         }
     }
     match advance(
-        store,
+        center,
         Advance {
             branch: &entry.branch,
             from: &entry.from,
@@ -153,7 +154,7 @@ pub(crate) fn recover(store: &Store) -> Result<()> {
         },
     )? {
         AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere | AdvanceOutcome::Moved { .. } => {
-            clear(store);
+            clear(center);
             Ok(())
         }
         AdvanceOutcome::Busy { detail } | AdvanceOutcome::Blocked { why: detail, .. } => {

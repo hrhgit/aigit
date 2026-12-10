@@ -124,12 +124,7 @@ fn conflicting_and_landing_amend_are_reported_once() {
     assert_eq!(lab_c.branch_main(), bad);
     assert_eq!(r1.json["mirror"]["state"], "conflict", "{}", r1.out);
     assert_eq!(strings(&r1.json["mirror"]["paths"]), ["f.txt"]);
-    let conflicts: Vec<_> = lab_c
-        .events()
-        .into_iter()
-        .filter(|e| e["kind"] == "branch_apart" && e["data"]["kind"] == "conflict")
-        .collect();
-    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(lab_c.count("branch_apart", None), 0);
     let r2 = lab_c.run(&repo_c, &["status", "--no-plugins"], &[], None);
     assert!(!r2.err.contains("分支被退回或改写过"), "{}", r2.err);
     // Even after main advances via another landing, the same branch tip does not re-warn.

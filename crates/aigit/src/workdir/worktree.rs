@@ -5,9 +5,10 @@
 //! whether `<root>/.git` still points back to its gitdir, or whether git is
 //! halfway through an operation goes through this module.
 use super::origin::DIR_ID;
+use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::git::Git;
-use aigit_core::store::{Store, usable_dir};
+use aigit_core::platform::usable_dir;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -68,17 +69,17 @@ pub(crate) fn git_busy(gitdir: &Path) -> Option<&'static str> {
         .map(|(_, what)| what)
 }
 
-/// Whether any worktree of `store` has an in-progress git operation involving
+/// Whether any worktree of `center` has an in-progress git operation involving
 /// `branch_ref` (full ref name, e.g. `refs/heads/main`) / `short_name` (`main`)
 /// when `branch_ref` is not checked out on a live worktree.
 pub(crate) fn branch_in_use(
-    store: &Store,
+    center: &Center,
     branch_ref: &str,
     short_name: &str,
     branch_tip: Option<&str>,
 ) -> Option<&'static str> {
-    let mut dirs = vec![store.git.common.clone()];
-    if let Ok(entries) = fs::read_dir(store.git.common.join("worktrees")) {
+    let mut dirs = vec![center.git.common.clone()];
+    if let Ok(entries) = fs::read_dir(center.git.common.join("worktrees")) {
         let mut linked: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -105,7 +106,7 @@ pub(crate) fn branch_in_use(
         let head_matches = match read_head_symref(&gd) {
             Some(ref sym) => sym == branch_ref,
             None => branch_tip.is_some_and(|tip| {
-                store
+                center
                     .git
                     .head_position(&gd)
                     .ok()
@@ -157,25 +158,25 @@ fn check_gitdir(gitdir: &Path) -> Option<Location> {
     }
 }
 
-/// Resolve the worktree root for `git_dir` (relative to `store.git.common`),
+/// Resolve the worktree root for `git_dir` (relative to `center.git.common`),
 /// following git's rules for bare repositories, `core.worktree`, and relative
 /// `<gitdir>/gitdir` pointers.
-pub(crate) fn derive_root(store: &Store, git_dir: &str) -> Result<Option<PathBuf>> {
+pub(crate) fn derive_root(center: &Center, git_dir: &str) -> Result<Option<PathBuf>> {
     if git_dir == "." {
-        if store.git.config_bool("core.bare", false) {
+        if center.git.config_bool("core.bare", false) {
             return Ok(None);
         }
-        if let Some(wt) = store.git.config("core.worktree")? {
+        if let Some(wt) = center.git.config("core.worktree")? {
             return Ok(Some(clean_path(&join_relative(
-                &store.git.common,
+                &center.git.common,
                 Path::new(wt.trim()),
             ))));
         }
-        return Ok((store.git.common.file_name() == Some(OsStr::new(".git")))
-            .then(|| store.git.common.parent().map(clean_path))
+        return Ok((center.git.common.file_name() == Some(OsStr::new(".git")))
+            .then(|| center.git.common.parent().map(clean_path))
             .flatten());
     }
-    let gitdir = store.git.common.join(git_dir);
+    let gitdir = center.git.common.join(git_dir);
     let pointer = match fs::read_to_string(gitdir.join("gitdir")) {
         Ok(text) => text,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
@@ -185,10 +186,10 @@ pub(crate) fn derive_root(store: &Store, git_dir: &str) -> Result<Option<PathBuf
     Ok(clean_path(&dot_git).parent().map(Path::to_path_buf))
 }
 
-/// Locate a worktree by its `git_dir` (relative to `store.git.common`) and
+/// Locate a worktree by its `git_dir` (relative to `center.git.common`) and
 /// optional `aigit-dir-id`.
-pub(crate) fn locate_gitdir(store: &Store, git_dir: &str, id: Option<&str>) -> Location {
-    let gitdir = resolve_gitdir(&store.git.common, git_dir);
+pub(crate) fn locate_gitdir(center: &Center, git_dir: &str, id: Option<&str>) -> Location {
+    let gitdir = resolve_gitdir(&center.git.common, git_dir);
     if let Some(early) = check_gitdir(&gitdir) {
         return early;
     }
@@ -205,7 +206,7 @@ pub(crate) fn locate_gitdir(store: &Store, git_dir: &str, id: Option<&str>) -> L
         }
     }
     let locked = git_dir != "." && gitdir.join("locked").exists();
-    let root = match derive_root(store, git_dir) {
+    let root = match derive_root(center, git_dir) {
         Ok(Some(root)) => root,
         Ok(None) => {
             return if locked {
@@ -222,7 +223,7 @@ pub(crate) fn locate_gitdir(store: &Store, git_dir: &str, id: Option<&str>) -> L
             };
         }
     };
-    let explicit_wt = git_dir == "." && store.git.config("core.worktree").ok().flatten().is_some();
+    let explicit_wt = git_dir == "." && center.git.config("core.worktree").ok().flatten().is_some();
     verify_live(&root, &gitdir, locked, explicit_wt)
 }
 
@@ -240,7 +241,7 @@ pub(crate) fn locate_at(git: &Git, root: &Path, gitdir: &Path) -> Location {
 
 /// Resolve `(root, gitdir)` directly from a worktree root path (e.g. just
 /// created by `git worktree add`) without spawning `git rev-parse`.
-pub(crate) fn locate_from_root(store: &Store, root: &Path) -> Result<(PathBuf, PathBuf)> {
+pub(crate) fn locate_from_root(center: &Center, root: &Path) -> Result<(PathBuf, PathBuf)> {
     let dot_git = root.join(".git");
     let meta = fs::metadata(&dot_git).map_err(|e| {
         Error::new(
@@ -265,22 +266,22 @@ pub(crate) fn locate_from_root(store: &Store, root: &Path) -> Result<(PathBuf, P
         return err("not_a_workdir", format!("{} 不是工作目录", root.display()));
     };
     let root = usable_path(root)?;
-    match locate_at(&store.git, &root, &gitdir) {
+    match locate_at(&center.git, &root, &gitdir) {
         Location::Live { root } => Ok((root, gitdir)),
         Location::Gone => err("not_a_workdir", format!("{} 不是工作目录", root.display())),
         Location::Unreachable { why } => err("worktree_missing", why),
     }
 }
 
-/// Enumerate every live worktree registered under `store.git.common`.
+/// Enumerate every live worktree registered under `center.git.common`.
 /// Skips `Gone` silently and warns once for `Unreachable`.
-pub(crate) fn list(store: &Store) -> Result<Vec<Worktree>> {
+pub(crate) fn list(center: &Center) -> Result<Vec<Worktree>> {
     let mut live = vec![];
-    for git_dir in registered_git_dirs(store) {
-        let gitdir = resolve_gitdir(&store.git.common, &git_dir);
-        match locate_gitdir(store, &git_dir, None) {
+    for git_dir in registered_git_dirs(center) {
+        let gitdir = resolve_gitdir(&center.git.common, &git_dir);
+        match locate_gitdir(center, &git_dir, None) {
             Location::Live { root } => {
-                let branch = branch_of(store, &gitdir);
+                let branch = branch_of(center, &gitdir);
                 live.push(Worktree {
                     root,
                     gitdir,
@@ -296,14 +297,14 @@ pub(crate) fn list(store: &Store) -> Result<Vec<Worktree>> {
 
 /// Find whether `branch_ref` (full name, e.g. `refs/heads/main`) is checked out
 /// in any registered worktree (live or unreachable).
-pub(crate) fn checked_out(store: &Store, branch_ref: &str) -> Result<CheckedOut> {
-    for git_dir in registered_git_dirs(store) {
-        let gitdir = resolve_gitdir(&store.git.common, &git_dir);
-        let branch = branch_of(store, &gitdir);
+pub(crate) fn checked_out(center: &Center, branch_ref: &str) -> Result<CheckedOut> {
+    for git_dir in registered_git_dirs(center) {
+        let gitdir = resolve_gitdir(&center.git.common, &git_dir);
+        let branch = branch_of(center, &gitdir);
         if branch.as_deref() != Some(branch_ref) {
             continue;
         }
-        return Ok(match locate_gitdir(store, &git_dir, None) {
+        return Ok(match locate_gitdir(center, &git_dir, None) {
             Location::Live { root } => CheckedOut::Live(Worktree {
                 root,
                 gitdir,
@@ -316,9 +317,9 @@ pub(crate) fn checked_out(store: &Store, branch_ref: &str) -> Result<CheckedOut>
     Ok(CheckedOut::Nowhere)
 }
 
-fn registered_git_dirs(store: &Store) -> Vec<String> {
+fn registered_git_dirs(center: &Center) -> Vec<String> {
     let mut dirs = vec![".".to_string()];
-    if let Ok(entries) = fs::read_dir(store.git.common.join("worktrees")) {
+    if let Ok(entries) = fs::read_dir(center.git.common.join("worktrees")) {
         let mut names: Vec<String> = entries
             .flatten()
             .filter(|e| e.path().is_dir())
@@ -405,7 +406,7 @@ fn read_head_symref(gitdir: &Path) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn branch_of(store: &Store, gitdir: &Path) -> Option<String> {
+fn branch_of(center: &Center, gitdir: &Path) -> Option<String> {
     let head_file = gitdir.join("HEAD");
     if fs::symlink_metadata(&head_file)
         .ok()
@@ -422,7 +423,7 @@ fn branch_of(store: &Store, gitdir: &Path) -> Option<String> {
             return None;
         }
     }
-    store.git.head_position(gitdir).ok().and_then(|(_, b)| b)
+    center.git.head_position(gitdir).ok().and_then(|(_, b)| b)
 }
 
 fn usable_path(path: &Path) -> Result<PathBuf> {

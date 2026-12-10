@@ -3,10 +3,11 @@
 use super::WorkDir;
 use super::apply::IndexReset;
 use super::state::Merging;
+use crate::center::Center;
 use crate::mirror::{self, Advance, AdvanceOutcome, Checkout, Who};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Error, Result, err};
-use aigit_core::store::{Store, failpoint, now, test_pause};
+use aigit_core::platform::{failpoint, now, test_pause};
 
 /// Outcome of `WorkDir::finalize`: decided cleanly without lock-outside guessing or spin-retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +26,7 @@ impl WorkDir {
     /// the index if HEAD changed or `update_ref` did not succeed.
     pub(super) fn advance_other_branch(
         &self,
-        store: &Store,
+        center: &Center,
         branch: Option<&str>,
         from: &str,
         to: &str,
@@ -33,8 +34,8 @@ impl WorkDir {
         with_test_hooks: bool,
     ) -> Result<AdvanceOutcome> {
         self.ensure_worktree()?;
-        let from_tree = store.git.tree_of(from)?;
-        let to_tree = store.git.tree_of(to)?;
+        let from_tree = center.git.tree_of(from)?;
+        let to_tree = center.git.tree_of(to)?;
         let (h1, b1) = self.git.head_position(&self.gitdir)?;
         if h1 != from || b1.as_deref() != branch {
             return Ok(AdvanceOutcome::Moved { now: Some(h1) });
@@ -51,7 +52,8 @@ impl WorkDir {
         }
         let (h2, b2) = self.git.head_position(&self.gitdir)?;
         if h2 != from || b2.as_deref() != branch {
-            if changed_index && store.git.tree_of(&h2).ok().as_deref() == Some(from_tree.as_str()) {
+            if changed_index && center.git.tree_of(&h2).ok().as_deref() == Some(from_tree.as_str())
+            {
                 let _ = self.reset_index(&from_tree);
             }
             return Ok(AdvanceOutcome::Moved { now: Some(h2) });
@@ -92,15 +94,15 @@ impl WorkDir {
     /// and `advance_other_branch` for any other branch or detached HEAD.
     pub(super) fn reset_head_and_index(
         &self,
-        store: &Store,
+        center: &Center,
         branch: Option<&str>,
         from: &str,
         to: &str,
     ) -> Result<()> {
-        let main_ref = mirror::branch::branch_ref(store);
+        let main_ref = mirror::branch::branch_ref(center);
         let outcome = if branch == Some(main_ref.as_str()) {
             mirror::advance(
-                store,
+                center,
                 Advance {
                     branch: &main_ref,
                     from,
@@ -113,7 +115,7 @@ impl WorkDir {
                 },
             )?
         } else {
-            self.advance_other_branch(store, branch, from, to, "aigit: abandon", false)?
+            self.advance_other_branch(center, branch, from, to, "aigit: abandon", false)?
         };
         self.clear_position();
         match outcome {
@@ -148,7 +150,7 @@ impl WorkDir {
     /// `Aigit-Catch-Up: <main>` joining local commits with `main`.
     fn compute_finalize_head(
         &self,
-        store: &Store,
+        center: &Center,
         head: &str,
         main: &str,
         fork: Option<String>,
@@ -160,11 +162,11 @@ impl WorkDir {
         let fork =
             fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
         let (fork, ours, theirs) = (
-            store.git.tree_of(&fork)?,
-            store.git.tree_of(head)?,
-            store.git.tree_of(main)?,
+            center.git.tree_of(&fork)?,
+            center.git.tree_of(head)?,
+            center.git.tree_of(main)?,
         );
-        let committed = store.merge3(&fork, &ours, &theirs)?;
+        let committed = center.merge3(&fork, &ours, &theirs)?;
         let joined = if committed.clean() {
             committed.tree
         } else {
@@ -175,7 +177,7 @@ impl WorkDir {
             &main[..main.len().min(12)],
             aigit_core::trailers::CATCH_UP
         );
-        store
+        center
             .git
             .commit_tree(&joined, &[head, main], &message, &self.ident(), now())
     }
@@ -185,7 +187,7 @@ impl WorkDir {
     /// (for `Who::User`, `Busy` is turned into `Err("busy")`).
     pub(super) fn finalize(
         &mut self,
-        store: &Store,
+        center: &Center,
         tree: &str,
         who: Who,
     ) -> Result<FinalizeOutcome> {
@@ -196,9 +198,9 @@ impl WorkDir {
             return Ok(FinalizeOutcome::Moved);
         }
         let (head, branch) = self.position()?;
-        let main_ref = mirror::branch::branch_ref(store);
+        let main_ref = mirror::branch::branch_ref(center);
         let stale_branch = m.branch.as_deref() != branch.as_deref();
-        let stale_head = !store.git.is_ancestor(&m.head, &head)?
+        let stale_head = !center.git.is_ancestor(&m.head, &head)?
             || ((who == Who::Follow || m.auto) && head != m.head);
         if stale_branch || stale_head {
             self.state.merging = None;
@@ -213,11 +215,11 @@ impl WorkDir {
         }
         let on_main = branch.as_deref() == Some(main_ref.as_str());
         let effective_who = if m.auto && on_main { Who::Follow } else { who };
-        let fork = store.git.merge_base(&head, &m.main)?;
+        let fork = center.git.merge_base(&head, &m.main)?;
         if fork.as_deref() == Some(m.main.as_str()) {
             if on_main && head == m.main {
                 let _ = mirror::advance(
-                    store,
+                    center,
                     Advance {
                         branch: &main_ref,
                         from: &head,
@@ -239,7 +241,7 @@ impl WorkDir {
             self.save()?;
             return Ok(FinalizeOutcome::Moved);
         }
-        let new_head = self.compute_finalize_head(store, &head, &m.main, fork, tree)?;
+        let new_head = self.compute_finalize_head(center, &head, &m.main, fork, tree)?;
         let msg = if effective_who == Who::Follow {
             "aigit: follow main"
         } else {
@@ -247,7 +249,7 @@ impl WorkDir {
         };
         let outcome = if on_main {
             mirror::advance(
-                store,
+                center,
                 Advance {
                     branch: &main_ref,
                     from: &head,
@@ -260,15 +262,15 @@ impl WorkDir {
                 },
             )?
         } else {
-            self.advance_other_branch(store, branch.as_deref(), &head, &new_head, msg, true)?
+            self.advance_other_branch(center, branch.as_deref(), &head, &new_head, msg, true)?
         };
         self.clear_position();
-        self.finish_finalize(store, &m, branch.as_deref(), on_main, who, outcome)
+        self.finish_finalize(center, &m, branch.as_deref(), on_main, who, outcome)
     }
 
     fn finish_finalize(
         &mut self,
-        store: &Store,
+        center: &Center,
         m: &Merging,
         branch: Option<&str>,
         on_main: bool,
@@ -291,7 +293,7 @@ impl WorkDir {
                         .ok()
                         .is_some_and(|(h, b)| {
                             b.as_deref() == branch
-                                && store.git.is_ancestor(&m.head, &h).unwrap_or(false)
+                                && center.git.is_ancestor(&m.head, &h).unwrap_or(false)
                         });
                 if !keep {
                     self.state.merging = None;

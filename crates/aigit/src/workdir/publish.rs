@@ -1,13 +1,15 @@
 //! Publishing versions (`WorkDir::publish`) and the `aigit publish` command.
+use super::adopt::{ChangeVersions, fetch_change_versions};
 use super::done::reached_main;
 use super::follow::FollowOutcome;
 use super::report::{ReportMode, report_with};
 use super::snapshot::{INDEX, SnapshotScope};
 use super::{Describe, Outcome, WorkDir, ask, clean};
+use crate::center::Center;
 use crate::mirror::Who;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::names;
-use aigit_core::store::{Store, now};
+use aigit_core::platform::now;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -25,6 +27,19 @@ fn agent_matches(recorded: Option<&str>, current: Option<&str>) -> bool {
     }
 }
 
+fn meta_from_change(cv: &ChangeVersions) -> (Option<String>, BTreeMap<String, String>) {
+    let title = Some(clean(&cv.title)).filter(|t| !t.is_empty());
+    let mut labels = BTreeMap::new();
+    if let Some(map) = cv.latest_labels.as_object() {
+        for (k, v) in map {
+            if let Some(val) = v.as_str() {
+                labels.insert(k.clone(), val.to_string());
+            }
+        }
+    }
+    (title, labels)
+}
+
 impl WorkDir {
     /// Record the files as the next version of this directory's change; returns
     /// the version commit SHA if a new version was recorded.
@@ -34,42 +49,44 @@ impl WorkDir {
     /// new change. Title and labels are read from the center, never cached locally.
     pub(super) fn publish(
         &mut self,
-        store: &Store,
+        center: &Center,
         tree: &str,
         base: &str,
         describe: &Describe,
         index_head: Option<&str>,
-    ) -> Result<Option<String>> {
+        mut prefetched: Option<ChangeVersions>,
+    ) -> Result<Option<(String, Value)>> {
         let (configured_machine, agent) = names::validate_local(&self.git)?;
         let head = self.head()?;
         let force = !describe.is_empty();
         for _ in 0..MAX_PUBLISH_ROUNDS {
-            self.recall(store, tree, base)?;
+            self.recall(center, tree, base)?;
+            let reused = prefetched.take();
             if self.state.last_tree.as_deref() == Some(tree)
                 && self.state.last_base.as_deref() == Some(base)
                 && !force
-                && self.center_matches_version(store, agent.as_deref())?
+                && self.center_matches_version(center, agent.as_deref(), reused.as_ref())?
             {
-                if self.sync_head_only(store, &head)? {
+                if self.sync_head_only(center, &head)? {
                     return Ok(None);
                 }
                 continue; // closed mid-flight: retry as a new change
             }
             // Single empty-version guard shared by `sync` and `publish_only` (W05 #6).
-            if store.git.tree_of(base)? == tree {
+            if center.git.tree_of(base)? == tree {
                 self.save_if_dirty()?;
                 return Ok(None);
             }
-            let (mut next_title, mut next_labels) = self.current_meta(store)?;
+            let (mut next_title, mut next_labels) = self.current_meta(center, reused.as_ref())?;
             describe.apply_to(&mut next_title, &mut next_labels);
             if self.state.change.is_none() {
-                self.state.change = Some(store.new_id()?);
+                self.state.change = Some(names::new_id()?);
                 self.state.last_landed = None;
                 self.save()?; // before publishing, so a retry uses the same id
             }
             let change = self.state.change.clone().unwrap_or_default();
             let (commit, title) = self.build_version_commit(
-                store,
+                center,
                 &change,
                 tree,
                 base,
@@ -78,17 +95,17 @@ impl WorkDir {
                 configured_machine.clone(),
                 agent.clone(),
             )?;
-            let from = self.own(store)?;
+            let from = self.own(center)?;
             let req = json!({
                 "op": "publish", "change": change, "commit": commit,
                 "expect": {"latest": self.state.last_version},
                 "title": title, "dir": from, "head": head,
             });
-            match ask(store, req) {
-                Ok(_) => {
+            match ask(center, req) {
+                Ok(fresh) => {
                     self.state.next_title = None;
                     self.note_last_with_index(&commit, tree, base, Some(&head), index_head)?;
-                    return Ok(Some(commit));
+                    return Ok(Some((commit, fresh)));
                 }
                 Err(e) if e.code == "closed" => {
                     self.forget();
@@ -97,7 +114,7 @@ impl WorkDir {
                 }
                 Err(e) => {
                     if let Some(done) = self.recover_publish_error(
-                        store,
+                        center,
                         e,
                         &change,
                         tree,
@@ -118,19 +135,19 @@ impl WorkDir {
     /// Update only `versions.head` when files and base are unchanged.
     /// Returns `Ok(true)` when finished (or no update needed), `Ok(false)` when
     /// the change was closed mid-flight and the caller should retry as new.
-    fn sync_head_only(&mut self, store: &Store, head: &str) -> Result<bool> {
+    fn sync_head_only(&mut self, center: &Center, head: &str) -> Result<bool> {
         if self.state.last_head.as_deref() != Some(head)
             && let (Some(change), Some(commit)) = (
                 self.state.change.as_deref(),
                 self.state.last_version.as_deref(),
             )
         {
-            let from = self.own(store)?;
+            let from = self.own(center)?;
             let req = json!({
                 "op": "publish", "change": change, "commit": commit,
                 "head": head, "dir": from,
             });
-            match ask(store, req) {
+            match ask(center, req) {
                 Ok(_) => {
                     self.state.last_head = Some(head.to_string());
                     self.save()?;
@@ -152,12 +169,25 @@ impl WorkDir {
     /// an open change and its recorded agent covers `agent`. Returns `false` if
     /// lost, closed, or missing/different agent so the caller records a new version
     /// (and handles `closed` in one place).
-    fn center_matches_version(&self, store: &Store, agent: Option<&str>) -> Result<bool> {
+    fn center_matches_version(
+        &self,
+        center: &Center,
+        agent: Option<&str>,
+        prefetched: Option<&ChangeVersions>,
+    ) -> Result<bool> {
         let (Some(change), Some(mine)) = (&self.state.change, &self.state.last_version) else {
             return Ok(false);
         };
-        let Some(cv) = store.change_versions(change)? else {
-            return Ok(false);
+        let owned;
+        let cv = match prefetched {
+            Some(cv) => cv,
+            None => {
+                let Some(found) = fetch_change_versions(center, change, true)? else {
+                    return Ok(false);
+                };
+                owned = found;
+                &owned
+            }
         };
         Ok(cv.state == "open"
             && cv
@@ -169,31 +199,29 @@ impl WorkDir {
 
     /// Read the active change's current `(title, labels)` from the center
     /// (falling back to the git version commit if center SQLite lost the row).
-    fn current_meta(&self, store: &Store) -> Result<(Option<String>, BTreeMap<String, String>)> {
+    fn current_meta(
+        &self,
+        center: &Center,
+        prefetched: Option<&ChangeVersions>,
+    ) -> Result<(Option<String>, BTreeMap<String, String>)> {
         let Some(change) = self.state.change.as_deref() else {
             return Ok((self.state.next_title.clone(), BTreeMap::new()));
         };
-        if let Some((raw_title, raw_labels)) = store.change_meta(change)? {
-            let title = Some(clean(&raw_title)).filter(|t| !t.is_empty());
-            let mut labels = BTreeMap::new();
-            if let Some(map) = raw_labels.as_object() {
-                for (k, v) in map {
-                    if let Some(val) = v.as_str() {
-                        labels.insert(k.clone(), val.to_string());
-                    }
-                }
-            }
-            return Ok((title, labels));
+        if let Some(cv) = prefetched {
+            return Ok(meta_from_change(cv));
+        }
+        if let Some(cv) = fetch_change_versions(center, change, false)? {
+            return Ok(meta_from_change(&cv));
         }
         // Center lost the change row (power cut): recover metadata from the git
         // version commit if available.
         if let Some(ver) = self.state.last_version.as_deref()
-            && let Ok(info) = store.git.commit_info(ver)
+            && let Ok(info) = center.git.commit_info(ver)
         {
             let title = Some(clean(info.subject())).filter(|t| !t.is_empty());
             let mut labels = BTreeMap::new();
             for raw in info.trailers(aigit_core::trailers::LABEL) {
-                if let Some((k, v)) = aigit_core::publish::parse_label(&raw) {
+                if let Some((k, v)) = names::parse_label(&raw) {
                     labels.insert(k.to_string(), v.to_string());
                 }
             }
@@ -208,7 +236,7 @@ impl WorkDir {
     #[allow(clippy::too_many_arguments)]
     fn recover_publish_error(
         &mut self,
-        store: &Store,
+        center: &Center,
         e: Error,
         change: &str,
         tree: &str,
@@ -216,10 +244,10 @@ impl WorkDir {
         describe: &Describe,
         agent: Option<&str>,
         index_head: Option<&str>,
-    ) -> Result<Option<Option<String>>> {
+    ) -> Result<Option<Option<(String, Value)>>> {
         if e.code == "changed"
             && let Some(latest) = e.data["latest"].as_str().filter(|l| !l.is_empty())
-            && let Ok(info) = store.git.commit_info(latest)
+            && let Ok(info) = center.git.commit_info(latest)
             && info.tree == tree
             && info.parents.first().map(String::as_str) == Some(base)
         {
@@ -232,10 +260,10 @@ impl WorkDir {
             return Ok(Some(None));
         }
         if e.code == "changed"
-            && let Some(all) = self.center_lost(store, change)?
+            && let Some(all) = self.center_lost(center, change)?
         {
             let latest = e.data["latest"].as_str().filter(|l| !l.is_empty());
-            let kept = self.newest_kept(store, &all);
+            let kept = self.newest_kept(center, &all);
             if kept.as_ref().map(|v| v.commit.as_str()) == latest {
                 self.go_on_from(latest)?;
                 return Ok(None);
@@ -250,7 +278,7 @@ impl WorkDir {
     #[allow(clippy::too_many_arguments)]
     fn build_version_commit(
         &self,
-        store: &Store,
+        center: &Center,
         change: &str,
         tree: &str,
         base: &str,
@@ -259,8 +287,8 @@ impl WorkDir {
         configured_machine: Option<String>,
         agent: Option<String>,
     ) -> Result<(String, String)> {
-        let stamp = names::resolve_stamp(store, configured_machine, agent)?;
-        let title = self.title_for(store, explicit_title);
+        let stamp = names::resolve_stamp(center.machine_id()?, configured_machine, agent);
+        let title = self.title_for(center, explicit_title);
         let mut message = format!("{title}\n\n{}: {change}\n", aigit_core::trailers::CHANGE);
         if let Some(previous) = &self.state.last_version {
             message.push_str(&format!("{}: {previous}\n", aigit_core::trailers::PREVIOUS));
@@ -269,7 +297,7 @@ impl WorkDir {
         for (k, v) in labels {
             message.push_str(&format!("{}: {k}={v}\n", aigit_core::trailers::LABEL));
         }
-        let commit = store
+        let commit = center
             .git
             .commit_tree(tree, &[base], &message, &self.ident(), now())?;
         Ok((commit, title))
@@ -279,7 +307,7 @@ impl WorkDir {
 /// `aigit publish`: record the current version and nothing else. No file is touched.
 /// Any `--release-hold <key>` keys are released under `aigit-work.lock` once publishing finishes.
 pub fn publish_only(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     describe: &Describe,
     paths: &[PathBuf],
@@ -288,21 +316,21 @@ pub fn publish_only(
 ) -> Result<Value> {
     const STALE_FOLLOW: &str = "先前自动跟主干中断后，当前分支或 HEAD 已被改动；已清掉遗留状态。先检查工作目录里的文件，或运行 aigit sync 再发布";
     for key in release_holds {
-        aigit_core::names::check_plain("占位键", key)?;
+        names::check_plain("占位键", key)?;
     }
     wd.check_idle()?;
-    if wd.settle_follow(store, Who::User)? == FollowOutcome::Aborted {
+    if wd.settle_follow(center, Who::User)? == FollowOutcome::Aborted {
         return err("stale_follow", STALE_FOLLOW);
     }
     wd.check_resolved()?;
-    let main = store.reconcile_for_write()?;
-    let base = wd.base_against(store, &main)?;
+    let main = center.main_info(true)?.main;
+    let base = wd.base_against(center, &main)?;
     let head = wd.head()?;
     let snap = if paths.is_empty() {
-        wd.snapshot_scope(store, SnapshotScope::Full)?
+        wd.snapshot_scope(center, SnapshotScope::Full)?
     } else {
         wd.snapshot_scope(
-            store,
+            center,
             SnapshotScope::UserPaths {
                 paths,
                 current_dir,
@@ -314,28 +342,32 @@ pub fn publish_only(
     let (tree, scan) = (snap.tree, snap.mode);
     let (base, head) = if wd.state.merging.is_some() {
         let was_auto = wd.state.merging.as_ref().is_some_and(|m| m.auto);
-        let outcome = wd.finalize(store, &tree, Who::User)?;
+        let outcome = wd.finalize(center, &tree, Who::User)?;
         if was_auto && outcome == super::finalize::FinalizeOutcome::Moved {
             return err("stale_follow", STALE_FOLLOW);
         }
-        (wd.base_against(store, &main)?, wd.head()?)
+        (wd.base_against(center, &main)?, wd.head()?)
     } else {
         (base, head)
     };
     let mut out = Outcome::default();
     if base == main
-        && let Some(ended) = reached_main(store, wd, Some(&tree), &main, false)?
+        && let Some(ended) = reached_main(center, wd, Some(&tree), &main, false)?
     {
         out.closed = Some((ended.change, ended.reason));
     }
-    if out.closed.is_none() {
-        out.published = wd.publish(store, &tree, &base, describe, Some(&head))?;
+    if out.closed.is_none()
+        && let Some((commit, fresh)) =
+            wd.publish(center, &tree, &base, describe, Some(&head), None)?
+    {
+        out.published = Some(commit);
+        out.published_item = Some(fresh);
     }
     wd.remember_index_snapshot(&tree, &head, &base)?;
     for key in release_holds {
         super::hold::release_locked(&wd.gitdir, key)?;
     }
-    let mut result = report_with(store, wd, out, ReportMode::Publish)?;
+    let mut result = report_with(center, wd, out, ReportMode::Publish)?;
     result["snapshot"] = json!(scan);
     Ok(result)
 }

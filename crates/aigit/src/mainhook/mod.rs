@@ -6,8 +6,9 @@ mod post_commit;
 
 pub use install::install;
 
+use crate::center::Center;
 use aigit_core::error::Result;
-use aigit_core::{Git, Store, git};
+use aigit_core::{Git, git};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -55,11 +56,11 @@ pub(super) fn find_orig(orig_name: &str) -> Vec<String> {
 }
 
 /// When `core.hooksPath` keeps our hooks out: the path, and why that matters.
-pub(super) fn hooks_elsewhere(store: &Store, dir: &Path) -> Result<Option<(String, String)>> {
-    let Some(path) = store.git.at(dir).config("core.hooksPath")? else {
+pub(super) fn hooks_elsewhere(center: &Center, dir: &Path) -> Result<Option<(String, String)>> {
+    let Some(path) = center.git.at(dir).config("core.hooksPath")? else {
         return Ok(None);
     };
-    let branch = &store.main_branch;
+    let branch = &center.main_branch;
     let why = format!(
         "仓库设置了 core.hooksPath（{path}），钩子目录在别处，aigit 不改动那里的文件；在 {branch} 分支上的 git 提交会在下一条 aigit 命令时对齐"
     );
@@ -67,8 +68,8 @@ pub(super) fn hooks_elsewhere(store: &Store, dir: &Path) -> Result<Option<(Strin
 }
 
 /// Report for `aigit status` when `core.hooksPath` prevents installing our hooks.
-pub fn status(store: &Store, dir: &Path) -> Result<Option<Value>> {
-    let found = hooks_elsewhere(store, dir)?;
+pub fn status(center: &Center, dir: &Path) -> Result<Option<Value>> {
+    let found = hooks_elsewhere(center, dir)?;
     Ok(found.map(|(path, why)| json!({"state": "skipped", "hooks_path": path, "why": why})))
 }
 

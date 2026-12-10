@@ -5,10 +5,11 @@ use super::finalize::FinalizeOutcome;
 use super::follow::FollowOutcome;
 use super::state::Following;
 use super::{WorkDir, ask, git_busy, strings, text};
+use crate::center::Center;
 use crate::mirror::Who;
 use crate::mirror::branch::{branch_ref, seen_key};
 use aigit_core::error::Result;
-use aigit_core::store::{MAIN, Store};
+use aigit_core::git::MAIN;
 use serde_json::json;
 use std::collections::HashSet;
 
@@ -50,18 +51,18 @@ fn restore_trust(
 
 /// Finish any in-progress `following` (from a killed `followCommand`) or
 /// resolved `merging` record, running `reached_main` on completion (W05 #2).
-fn settle_in_progress(store: &Store, wd: &mut WorkDir) -> Result<bool> {
+fn settle_in_progress(center: &Center, wd: &mut WorkDir) -> Result<bool> {
     let mut progressed = matches!(
-        wd.settle_follow(store, Who::Follow)?,
+        wd.settle_follow(center, Who::Follow)?,
         FollowOutcome::CaughtUp
     );
     if let Some(m) = wd.state.merging.clone()
         && wd.state.unresolved.is_empty()
         && git_busy(&wd.gitdir).is_none()
     {
-        let tree = wd.snapshot(store)?;
-        if wd.finalize(store, &tree, Who::Follow)? == FinalizeOutcome::Done {
-            reached_main(store, wd, Some(&tree), &m.main, true)?;
+        let tree = wd.snapshot(center)?;
+        if wd.finalize(center, &tree, Who::Follow)? == FinalizeOutcome::Done {
+            reached_main(center, wd, Some(&tree), &m.main, true)?;
             progressed = true;
         }
     }
@@ -70,11 +71,14 @@ fn settle_in_progress(store: &Store, wd: &mut WorkDir) -> Result<bool> {
 
 /// Whether this directory's bound change has an actively queued entry
 /// (`queued`, excluding `waiting` per acceptance #84).
-pub(crate) fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
+pub(crate) fn change_worked_on(center: &Center, wd: &WorkDir) -> Result<bool> {
     let Some(change) = wd.state.change.as_deref() else {
         return Ok(false);
     };
-    let resp = ask(store, json!({"op": "changes", "ids": [change]}))?;
+    let resp = ask(
+        center,
+        json!({"op": "changes", "ids": [change], "on_disk": true}),
+    )?;
     let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
         return Ok(false);
     };
@@ -90,11 +94,11 @@ pub(crate) fn change_worked_on(store: &Store, wd: &WorkDir) -> Result<bool> {
 /// Unified catch-up used by both `spread` and `mirror::align` (always runs
 /// outside `branch.lock`; moving `refs/heads/<main>` goes through `mirror::advance`).
 pub(crate) fn catch_up_outcome(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     expected_main_branch: Option<&str>,
 ) -> Result<CatchUpOutcome> {
-    let main_ref = branch_ref(store);
+    let main_ref = branch_ref(center);
     let (head, cur_branch) = wd.position()?;
     if let Some(want) = expected_main_branch
         && cur_branch.as_deref() != Some(want)
@@ -102,13 +106,13 @@ pub(crate) fn catch_up_outcome(
         return Ok(CatchUpOutcome::Deferred);
     }
     let on_main = cur_branch.as_deref() == Some(main_ref.as_str());
-    if on_main && store.meta(&seen_key(store))?.as_deref() != Some(head.as_str()) {
+    if on_main && center.cli.get(&seen_key(center))?.as_deref() != Some(head.as_str()) {
         return Ok(CatchUpOutcome::Deferred);
     }
-    let progressed = settle_in_progress(store, wd)?;
-    wd.refresh_merging(store)?;
+    let progressed = settle_in_progress(center, wd)?;
+    wd.refresh_merging(center)?;
     wd.save_if_dirty()?;
-    let outcome = catch_up_step(store, wd, &main_ref, on_main)?;
+    let outcome = catch_up_step(center, wd, &main_ref, on_main)?;
     Ok(if progressed {
         CatchUpOutcome::CaughtUp
     } else {
@@ -117,7 +121,7 @@ pub(crate) fn catch_up_outcome(
 }
 
 fn catch_up_step(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     main_ref: &str,
     on_main: bool,
@@ -129,10 +133,10 @@ fn catch_up_step(
             failed: true,
         });
     }
-    let Some(main_now) = store.git.ref_commit(MAIN)? else {
+    let Some(main_now) = center.git.ref_commit(MAIN)? else {
         return Ok(CatchUpOutcome::Deferred);
     };
-    let Ok(base) = wd.base_against(store, &main_now) else {
+    let Ok(base) = wd.base_against(center, &main_now) else {
         return Ok(CatchUpOutcome::Deferred);
     };
     if main_now == base {
@@ -147,28 +151,28 @@ fn catch_up_step(
     let (head, cur_branch) = wd.position()?;
     if on_main
         && (cur_branch.as_deref() != Some(main_ref)
-            || store.meta(&seen_key(store))?.as_deref() != Some(head.as_str())
-            || !store.git.is_ancestor(&head, &main_now)?)
+            || center.cli.get(&seen_key(center))?.as_deref() != Some(head.as_str())
+            || !center.git.is_ancestor(&head, &main_now)?)
     {
         return Ok(CatchUpOutcome::Deferred);
     }
-    if change_worked_on(store, wd)? {
+    if change_worked_on(center, wd)? {
         return Ok(CatchUpOutcome::Deferred);
     }
-    apply_catch_up(store, wd, &base, &head, on_main)
+    apply_catch_up(center, wd, &base, &head, on_main)
 }
 
 fn apply_catch_up(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     base: &str,
     head: &str,
     on_main: bool,
 ) -> Result<CatchUpOutcome> {
     let had_trust = wd.state.index.is_some();
-    let tree = wd.snapshot(store)?;
+    let tree = wd.snapshot(center)?;
     let m = ask(
-        store,
+        center,
         json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
     )?;
     let (main, merged) = (text(&m["main"]), text(&m["tree"]));
@@ -177,8 +181,9 @@ fn apply_catch_up(
         return Ok(CatchUpOutcome::Deferred);
     }
     let blocked_dirty = !strings(&m["conflicts"]).is_empty() || {
-        let written = store.changed_paths(&tree, &merged)?;
-        let own: HashSet<String> = store
+        let written = center.git.changed_paths(&tree, &merged)?;
+        let own: HashSet<String> = center
+            .git
             .changed_paths(&text(&m["base_tree"]), &tree)?
             .into_iter()
             .collect();
@@ -194,10 +199,10 @@ fn apply_catch_up(
     }
     if on_main {
         let (now_head, now_branch) = wd.position()?;
-        if now_branch.as_deref() != Some(branch_ref(store).as_str())
+        if now_branch.as_deref() != Some(branch_ref(center).as_str())
             || now_head != head
-            || store.meta(&seen_key(store))?.as_deref() != Some(head)
-            || !store.git.is_ancestor(head, &main)?
+            || center.cli.get(&seen_key(center))?.as_deref() != Some(head)
+            || !center.git.is_ancestor(head, &main)?
         {
             restore_trust(wd, had_trust, &tree, head, base)?;
             return Ok(CatchUpOutcome::Deferred);
@@ -212,7 +217,7 @@ fn apply_catch_up(
             from: tree,
             to: merged,
         };
-        return match wd.follow_by(store, &line, run)? {
+        return match wd.follow_by(center, &line, run)? {
             FollowOutcome::CaughtUp => Ok(CatchUpOutcome::CaughtUp),
             FollowOutcome::Blocked => Ok(CatchUpOutcome::Blocked {
                 why: wd.state.catch_up_error.message().map(str::to_string),
@@ -235,7 +240,7 @@ fn apply_catch_up(
         other => other?,
     }
     wd.merging_in(main.clone(), true)?;
-    match wd.taken_in(store, &merged, &main, base)? {
+    match wd.taken_in(center, &merged, &main, base)? {
         FinalizeOutcome::Done => Ok(CatchUpOutcome::CaughtUp),
         FinalizeOutcome::Busy => Ok(CatchUpOutcome::Busy),
         FinalizeOutcome::Moved => Ok(CatchUpOutcome::Deferred),

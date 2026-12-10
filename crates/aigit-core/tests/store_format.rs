@@ -3,7 +3,8 @@
 //! without modifying `state.db`.
 mod common;
 
-use aigit_core::store::{MAIN, Store};
+use aigit_core::git::MAIN;
+use aigit_core::store::Store;
 use common::Repo;
 use rusqlite::Connection;
 use std::fs;
@@ -38,6 +39,14 @@ fn user_version(db_path: &Path) -> i64 {
         .unwrap()
 }
 
+fn format_value(common: &Path) -> Option<String> {
+    let db = Connection::open(common.join("aigit/state.db")).unwrap();
+    db.query_row("SELECT value FROM meta WHERE key='format'", [], |r| {
+        r.get(0)
+    })
+    .ok()
+}
+
 #[test]
 fn init_writes_format_2_and_reinit_succeeds() {
     let repo = Repo::new("format2-init");
@@ -45,15 +54,16 @@ fn init_writes_format_2_and_reinit_succeeds() {
     let common = repo.dir().join(".git");
 
     let store = Store::init(&common, &repo.dir(), Some("main")).unwrap();
-    assert_eq!(store.meta("format").unwrap().as_deref(), Some("2"));
+    assert_eq!(format_value(&common).as_deref(), Some("2"));
     drop(store);
 
     let opened = Store::open(&common).unwrap();
-    assert_eq!(opened.meta("format").unwrap().as_deref(), Some("2"));
+    assert_eq!(format_value(&common).as_deref(), Some("2"));
     drop(opened);
 
     let reinit = Store::init(&common, &repo.dir(), Some("main")).unwrap();
-    assert_eq!(reinit.meta("format").unwrap().as_deref(), Some("2"));
+    assert_eq!(format_value(&common).as_deref(), Some("2"));
+    drop(reinit);
 }
 
 #[test]
@@ -180,7 +190,8 @@ fn empty_state_db_finishes_init_while_non_empty_without_meta_is_refused() {
     fs::create_dir_all(common_empty.join("aigit")).unwrap();
     fs::write(common_empty.join("aigit/state.db"), b"").unwrap();
     let store = Store::init(&common_empty, &repo_empty.dir(), Some("main")).unwrap();
-    assert_eq!(store.meta("format").unwrap().as_deref(), Some("2"));
+    assert_eq!(format_value(&common_empty).as_deref(), Some("2"));
+    drop(store);
 
     let repo_other = Repo::new("format-no-meta-table");
     let _ = repo_other.commit("base");

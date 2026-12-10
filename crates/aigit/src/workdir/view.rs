@@ -96,7 +96,7 @@ pub fn cli_entry(raw: &Value) -> Value {
         let mut detail = json!({"message": pending["message"].as_str().unwrap_or("")});
         if let Some(by) = pending["by"]
             .as_str()
-            .filter(|b| !b.is_empty() && *b != aigit_core::queue::PRE_LAND_HOOK)
+            .filter(|b| !b.is_empty() && *b != crate::plugin::pre_land::POINT)
         {
             detail["by"] = json!(by);
         }
@@ -124,15 +124,15 @@ pub fn cli_queue(raw: &Value) -> Value {
 
 /// Adapt one unified kernel change object (with `conflicts`, `landings`, `queue`)
 /// into the CLI `status` / `close` JSON object, taking `machine` and
-/// `merge_rules` from an `op: "main"` response `meta`.
-pub(super) fn cli_status(item: &Value, main: &Value, meta: &Value) -> Value {
+/// `merge_rules` from the center handle (`op: "main"`).
+pub(super) fn cli_status(item: &Value, main: &Value, machine: &str, merge_rules: &str) -> Value {
     json!({
         "change": change_obj(item),
         "version": item["latest"],
         "versions": item["version_count"],
         "main": main,
-        "machine": meta["machine"],
-        "merge_rules": meta["merge_rules"],
+        "machine": machine,
+        "merge_rules": merge_rules,
         "behind": item["behind"],
         "conflicts": item["conflicts"],
         "queue": cli_entry(&item["queue"]),
@@ -144,7 +144,7 @@ pub(super) fn cli_status(item: &Value, main: &Value, meta: &Value) -> Value {
 
 /// Adapt a single-id `op: "changes"` response (with all 5 `with` sections)
 /// into the CLI `aigit show --json` shape.
-pub fn cli_show(resp: &Value, meta: &Value) -> Result<Value> {
+pub fn cli_show(resp: &Value, machine: &str, merge_rules: &str) -> Result<Value> {
     let item = resp["changes"]
         .as_array()
         .and_then(|a| a.first())
@@ -152,7 +152,7 @@ pub fn cli_show(resp: &Value, meta: &Value) -> Result<Value> {
     if item["ok"] != true {
         return Err(item_err(item));
     }
-    let mut out = cli_status(item, &resp["main"], meta);
+    let mut out = cli_status(item, &resp["main"], machine, merge_rules);
     out["all_versions"] = item["versions"].clone();
     out["dir"] = item["dir"].clone();
     Ok(out)

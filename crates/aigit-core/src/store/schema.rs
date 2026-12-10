@@ -15,8 +15,11 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS changes(
   id TEXT PRIMARY KEY, title TEXT NOT NULL, name TEXT NOT NULL,
   state TEXT NOT NULL DEFAULT 'open', created INTEGER NOT NULL,
-  closed INTEGER, close_reason TEXT);
+  closed INTEGER, close_reason TEXT,
+  time INTEGER, machine TEXT, path TEXT, dir_id TEXT, git_dir TEXT,
+  attached INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS changes_state ON changes(state);
+CREATE INDEX IF NOT EXISTS origins_attached ON changes(machine, dir_id) WHERE attached=1;
 CREATE TABLE IF NOT EXISTS versions(
   commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL,
   tree TEXT NOT NULL, base TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
@@ -78,10 +81,6 @@ CREATE TABLE IF NOT EXISTS merges(
   rules TEXT NOT NULL, base TEXT NOT NULL, ours TEXT NOT NULL, theirs TEXT NOT NULL,
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
   PRIMARY KEY(rules, base, ours, theirs));
-CREATE TABLE IF NOT EXISTS origins(
-  change_id TEXT PRIMARY KEY, time INTEGER NOT NULL,
-  machine TEXT, path TEXT, dir_id TEXT, git_dir TEXT, attached INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS origins_attached ON origins(machine, dir_id) WHERE attached=1;
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS diffs(
   a TEXT NOT NULL, b TEXT NOT NULL, paths TEXT NOT NULL, links TEXT NOT NULL,

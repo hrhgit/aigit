@@ -1,7 +1,6 @@
 //! Human-readable formatting for `aigit` command outputs.
-use crate::workdir::{self, items};
+use crate::workdir::{self, IN_LINE, items};
 use aigit_core::names::format_who;
-use aigit_core::queue;
 use serde_json::Value;
 
 /// One line for each item of the array `v`, or `none` when there are none.
@@ -155,9 +154,6 @@ pub(crate) fn event_line(e: &Value) -> String {
         "closed" => format!("改动已关闭（{}）", s(&d["reason"])),
         "main_advanced" if d["rewritten"] == true => format!("主干被改写，现在在 {}", sh("to")),
         "main_advanced" => format!("主干前进到 {}", sh("to")),
-        "branch_apart" => {
-            mirror_line(d).unwrap_or_else(|| format!("分支 {} 和主干不在一条线上", s(&d["name"])))
-        }
         "dir_connected" => {
             let (dir, branch) = (s(&d["dir"]), s(&d["branch"]));
             match branch.is_empty() {
@@ -176,7 +172,7 @@ pub(crate) fn event_line(e: &Value) -> String {
 }
 
 /// Single formatter for mirror status across `status`, `sync`, `publish`, `land`,
-/// alarms, and `branch_apart` events.
+/// and alarms.
 pub(crate) fn mirror_line(m: &Value) -> Option<String> {
     let name = match s(&m["branch"]) {
         "" => s(&m["name"]),
@@ -349,7 +345,6 @@ fn work_events_lines(r: &Value) -> Vec<String> {
                     // and since cleared is not news to act on.
                     | "conflict_found"
                     | "conflict_cleared"
-                    | "branch_apart" // said above for as long as it stands
                     | "dir_connected"
             )
         })
@@ -428,7 +423,7 @@ pub(crate) fn work_text(r: &Value) -> String {
     lines.extend(main_note_lines(&r["main_note"]));
     lines.extend(items(&st["conflicts"]).map(conflict_line));
     let q = &st["queue"];
-    if queue::IN_LINE.contains(&s(&q["state"])) {
+    if IN_LINE.contains(&s(&q["state"])) {
         lines.push(format!("落地请求：{}", entry_line(q)));
     }
     if r["closed"].is_null() && st.is_object() {

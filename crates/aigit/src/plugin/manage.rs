@@ -3,10 +3,11 @@
 use super::exec;
 use super::pre_land;
 use super::{FAILED, KEY, POINT, SEEN, failure, seen, subscribed_events};
+use crate::center::{Center, CliDb};
 use crate::plugin_status;
 use crate::text::{lines_or, s};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::{Git, Store, events, platform};
+use aigit_core::{Git, platform};
 use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::fs;
@@ -14,22 +15,21 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 /// Everyone named, at every point, and how each stands.
-pub fn list(store: &Store) -> Result<Value> {
-    let last = events::last_event(store)?;
-    store.durable_to(last)?; // told: one may start counting from it
+pub fn list(center: &Center) -> Result<Value> {
+    let last = center.main_info(false)?.last_event;
     let mut rows = vec![];
     for (point, key) in all_points() {
-        for program in exec::programs(store, point, key)? {
+        for program in exec::programs(center, point, key)? {
             let mut row = json!({
                 "point": point, "name": program.name, "program": program.shown(point),
                 "path": program.path.as_ref().ok().map(|path| path.to_string_lossy().into_owned()),
                 "problem": program.path.as_ref().err().map(|m| m.message.as_str()),
             });
             if point == POINT {
-                let at = seen(store, &program.name)?;
+                let at = seen(center, &program.name)?;
                 row["behind"] = json!(at.map_or(0, |at| (last - at).max(0)));
-                row["failed"] = failure(store, &program.name).unwrap_or(Value::Null);
-                row["events"] = json!(subscribed_events(store, &program.name)?);
+                row["failed"] = failure(center, &program.name).unwrap_or(Value::Null);
+                row["events"] = json!(subscribed_events(center, &program.name)?);
             }
             rows.push(row);
         }
@@ -205,12 +205,12 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
             still.push(*point);
         }
     }
-    if !git.config_all(KEY)?.iter().any(|v| v == name)
-        && let Ok(store) = Store::open(common)
-    {
+    let cli_path = common.join("aigit").join("cli").join("state.db");
+    if !git.config_all(KEY)?.iter().any(|v| v == name) && cli_path.is_file() {
+        let cli = CliDb::new(cli_path);
         let seen_key = format!("{SEEN}:{name}");
         let failed_key = format!("{FAILED}:{name}");
-        store.delete_metas(&[&seen_key, &failed_key])?;
+        cli.delete_many(&[&seen_key, &failed_key])?;
     }
     let removing_status = list.iter().any(|(p, _)| *p == plugin_status::POINT);
     if removing_status
@@ -289,7 +289,7 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
     if !exec::plain(&name) {
         return err("usage", format!("不认识的命令：{name}"));
     }
-    let git = match Store::common_dir(dir) {
+    let git = match Center::common_dir(dir) {
         Ok(common) => Some(Git::new(&common)),
         Err(_) if dir.is_dir() => Some(Git::around(dir)),
         Err(_) => None,

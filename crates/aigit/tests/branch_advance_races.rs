@@ -6,9 +6,9 @@ mod common;
 use common::{Lab, landed};
 
 fn branch_seen(lab: &Lab) -> Option<String> {
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).ok()?;
     db.query_row(
-        "SELECT value FROM meta WHERE key='branch_seen:main'",
+        "SELECT value FROM state WHERE key='branch_seen:main'",
         [],
         |r| r.get(0),
     )
@@ -16,8 +16,8 @@ fn branch_seen(lab: &Lab) -> Option<String> {
 }
 
 fn branch_note(lab: &Lab) -> Option<String> {
-    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-    db.query_row("SELECT value FROM meta WHERE key='branch_note'", [], |r| {
+    let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).ok()?;
+    db.query_row("SELECT value FROM state WHERE key='branch_note'", [], |r| {
         r.get::<_, String>(0)
     })
     .ok()

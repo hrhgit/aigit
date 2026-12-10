@@ -16,8 +16,8 @@ mod wait;
 mod workdir;
 
 use aigit_core::error::{Error, Result, err};
-use aigit_core::{Store, git};
-use center::{CenterSession, FinishOpts};
+use aigit_core::git;
+use center::{Center, CenterSession, FinishOpts};
 use clap::{Parser, error::ErrorKind};
 use cli::{Cli, Cmd, PluginCmd, QueueCmd};
 use serde_json::{Value, json};
@@ -188,17 +188,17 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(value, text)
         }
         Cmd::Connect { path, name } => {
-            let store = session.prepare()?;
-            let (value, text) = workdir::connect_command(store, &dir, path, name)?;
+            let center = session.prepare()?;
+            let (value, text) = workdir::connect_command(center, &dir, path, name)?;
             out(value, text)
         }
         Cmd::Sync(d) | Cmd::Merge(d) => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let store = session.prepare()?;
-            let mut wd = WorkDir::open(store, &dir)?;
-            let mut r = workdir::sync(store, &mut wd, markers, &desc)?;
+            let center = session.prepare()?;
+            let mut wd = WorkDir::open(center, &dir)?;
+            let mut r = workdir::sync(center, &mut wd, markers, &desc)?;
             let main = r["main"].as_str().map(str::to_string);
-            r["mirror"] = mirror::state_at(store, main.as_deref())?;
+            r["mirror"] = mirror::state_at(center, main.as_deref())?;
             let blocked = !markers
                 && r["pending"]
                     .as_array()
@@ -216,17 +216,18 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             describe: d,
         } => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let store = session.prepare()?;
-            let mut wd = WorkDir::open(store, &dir)?;
+            let center = session.prepare()?;
+            let mut wd = WorkDir::open(center, &dir)?;
             let (mut value, code) = workdir::land(
-                store,
+                center,
                 &mut wd,
                 message.as_deref().unwrap_or(""),
                 !no_wait,
                 &desc,
             )?;
             if value["ok"] != false {
-                value["mirror"] = mirror::state(store)?;
+                let main = value["work"]["main"].as_str().map(str::to_string);
+                value["mirror"] = mirror::state_at(center, main.as_deref())?;
             }
             let text = land_text(&value);
             Ok(Out { value, text, code })
@@ -237,9 +238,9 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             message,
             no_wait,
         } => {
-            let store = session.prepare()?;
+            let center = session.prepare()?;
             let (value, code) = revert::run(
-                store,
+                center,
                 &dir,
                 what.as_deref(),
                 to.as_deref(),
@@ -250,20 +251,20 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             Ok(Out { value, text, code })
         }
         Cmd::Status { no_plugins } => {
-            let store = session.prepare()?;
-            let r = workdir::status_command(store, &dir, no_plugins)?;
+            let center = session.prepare()?;
+            let r = workdir::status_command(center, &dir, no_plugins)?;
             told(r, work_text)
         }
         Cmd::New { title } => {
-            let store = session.prepare()?;
-            let mut wd = WorkDir::open(store, &dir)?;
-            let r = workdir::new_change(store, &mut wd, title.as_deref())?;
+            let center = session.prepare()?;
+            let mut wd = WorkDir::open(center, &dir)?;
+            let r = workdir::new_change(center, &mut wd, title.as_deref())?;
             out(r, "好，从现在起算另一个改动")
         }
         Cmd::Close { id } => {
-            let store = session.prepare()?;
-            let mut wd = WorkDir::open(store, &dir).ok();
-            let r = workdir::close(store, wd.as_mut(), id.as_deref())?;
+            let center = session.prepare()?;
+            let mut wd = WorkDir::open(center, &dir).ok();
+            let r = workdir::close(center, wd.as_mut(), id.as_deref())?;
             let text = format!("已关闭改动 {}", short(&r["change"]["id"]));
             out(r, text)
         }
@@ -284,9 +285,9 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             out(r, text)
         }
         Cmd::Abandon => {
-            let store = session.prepare()?;
-            let mut wd = WorkDir::open(store, &dir)?;
-            let r = workdir::abandon(store, &mut wd)?;
+            let center = session.prepare()?;
+            let mut wd = WorkDir::open(center, &dir)?;
+            let r = workdir::abandon(center, &mut wd)?;
             let backup = r["backup"].as_str().unwrap_or("").to_string();
             out(
                 r,
@@ -301,11 +302,12 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             describe: d,
         } => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
-            let store = session.prepare()?;
-            let mut wd = WorkDir::open(store, &dir)?;
-            let mut r = workdir::publish_only(store, &mut wd, &desc, &paths, &release_holds, &dir)?;
+            let center = session.prepare()?;
+            let mut wd = WorkDir::open(center, &dir)?;
+            let mut r =
+                workdir::publish_only(center, &mut wd, &desc, &paths, &release_holds, &dir)?;
             let main = r["main"].as_str().map(str::to_string);
-            r["mirror"] = mirror::state_at(store, main.as_deref())?;
+            r["mirror"] = mirror::state_at(center, main.as_deref())?;
             told(r, work_text)
         }
         Cmd::Events {
@@ -316,7 +318,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             kinds,
             exclude,
         } => {
-            let store = session.prepare()?;
+            let center = session.prepare()?;
             let ask_for = wait::EventsAsk {
                 since,
                 change,
@@ -325,36 +327,36 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 kinds,
                 exclude,
             };
-            let r = wait::events(store, &ask_for)?;
+            let r = wait::events(center, &ask_for)?;
             let events = r["events"].as_array().cloned().unwrap_or_default();
             let text = events.iter().map(event_line).collect::<Vec<_>>().join("\n");
             out(r, text)
         }
         Cmd::Ls { all } => {
-            let store = session.prepare()?;
+            let center = session.prepare()?;
             let req = if all {
                 json!({"op": "changes", "all": true})
             } else {
                 json!({"op": "changes", "open": true})
             };
-            let raw = ask(store, req)?;
+            let raw = ask(center, req)?;
             let r = workdir::cli_ls(&raw);
             let text = lines_or(&r["changes"], change_line, "没有进行中的改动");
             out(r, text)
         }
         Cmd::Show { id } => {
-            let store = session.prepare()?;
+            let center = session.prepare()?;
             let raw = ask(
-                store,
+                center,
                 json!({
                     "op": "changes",
                     "ids": [id],
                     "with": ["versions", "conflicts", "landings", "queue", "dir"],
                 }),
             )?;
-            let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-            let mut r = workdir::cli_show(&raw, &meta)?;
-            workdir::tell_gone(store, &mut r);
+            let (machine, merge_rules) = center.center_meta()?;
+            let mut r = workdir::cli_show(&raw, &machine, &merge_rules)?;
+            workdir::tell_gone(center, &mut r);
             told(r, show_text)
         }
         Cmd::Queue { cmd } => {
@@ -362,7 +364,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             // so callers checking `runner_alive` (and tests waiting for runners to exit)
             // see this runner for its whole lifetime, and a second runner returns at once.
             let runner_lock = if matches!(cmd, QueueCmd::Run)
-                && let Ok(found) = Store::common_dir(&dir)
+                && let Ok(found) = Center::common_dir(&dir)
                 && found.join("aigit").join("state.db").is_file()
             {
                 match workdir::try_runner_lock(&found.join("aigit"))? {
@@ -378,10 +380,10 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             } else {
                 None
             };
-            let (store, initial) = session.prepare_with_align()?;
+            let (center, initial) = session.prepare_with_align()?;
             match cmd {
                 QueueCmd::Ls { all } => {
-                    let raw = ask(store, json!({"op": "queue", "all": all}))?;
+                    let raw = ask(center, json!({"op": "queue", "all": all}))?;
                     let r = workdir::cli_queue(&raw);
                     let text = lines_or(&r["entries"], entry_line, "队列是空的");
                     out(r, text)
@@ -389,26 +391,26 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 QueueCmd::Run => {
                     // Landings are carried to the branch `main` when the
                     // queue has been worked through: once for all of them.
-                    let after = |store: &Store| -> mirror::AlignResult {
-                        match mirror::align(store, mirror::AlignMode::AfterBatch) {
+                    let after = |center: &Center| -> mirror::AlignResult {
+                        match mirror::align(center, mirror::AlignMode::AfterBatch) {
                             Ok(res) => res,
                             Err(e) => {
-                                let name = &store.main_branch;
+                                let name = &center.main_branch;
                                 eprintln!("aigit: 没能让分支 {name} 跟上主干：{}", e.message);
                                 mirror::AlignResult::default()
                             }
                         }
                     };
-                    let (r, text) = workdir::run_queue(store, runner_lock, initial, &after)?;
+                    let (r, text) = workdir::run_queue(center, runner_lock, initial, &after)?;
                     out(r, text)
                 }
                 QueueCmd::Retry { entry } => {
-                    let r = workdir::retry_entry(store, entry)?;
+                    let r = workdir::retry_entry(center, entry)?;
                     let (r, text) = queue_text::retried(r);
                     out(r, text)
                 }
                 QueueCmd::Cancel { entry } => {
-                    let raw = ask(store, json!({"op": "cancel", "entry": entry}))?;
+                    let raw = ask(center, json!({"op": "cancel", "entry": entry}))?;
                     let r = workdir::cli_entry(&raw);
                     let (value, text, code) = queue_text::canceled(r);
                     Ok(Out { value, text, code })
@@ -418,26 +420,26 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                     timeout,
                     settled,
                 } => {
-                    let (value, code) = wait::queue_wait(store, entry, timeout, settled)?;
+                    let (value, code) = wait::queue_wait(center, entry, timeout, settled)?;
                     let text = queue_text::waited(&value);
                     Ok(Out { value, text, code })
                 }
             }
         }
         Cmd::Dirs { status } => {
-            let store = session.prepare()?;
-            let r = workdir::dirs(store, status)?;
+            let center = session.prepare()?;
+            let r = workdir::dirs(center, status)?;
             told(r, dirs_text)
         }
         Cmd::Plugin { cmd } => match cmd {
             PluginCmd::Ls => {
-                let store = session.prepare()?;
-                let r = plugin::list(store)?;
+                let center = session.prepare()?;
+                let r = plugin::list(center)?;
                 told(r, plugin::list_text)
             }
             PluginCmd::Run => {
-                let store = session.prepare()?;
-                let r = plugin::run(store)?;
+                let center = session.prepare()?;
+                let r = plugin::run(center)?;
                 let text = if r["running"] == true {
                     "已经有一个程序在送事件".to_string()
                 } else {
@@ -452,12 +454,12 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 points,
                 events,
             } => {
-                let common = Store::common_dir(&dir)?;
+                let common = Center::common_dir(&dir)?;
                 let r = plugin::add(&common, &name, points, &events)?;
                 told(r, plugin::add_text)
             }
             PluginCmd::Remove { name, points } => {
-                let common = Store::common_dir(&dir)?;
+                let common = Center::common_dir(&dir)?;
                 let r = plugin::remove(&common, &name, points)?;
                 told(r, plugin::remove_text)
             }
@@ -470,8 +472,8 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
-            let store = session.prepare()?;
-            out(request_cmd::answer(store, &req)?, "")
+            let center = session.prepare()?;
+            out(request_cmd::answer(center, &req)?, "")
         }
         Cmd::MainHook => unreachable!("handled before nested check"),
         Cmd::External(mut args) => {

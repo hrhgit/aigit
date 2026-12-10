@@ -2,11 +2,11 @@
 //! directories (`aigit connect`).
 use super::WorkDir;
 use super::worktree::{self, Worktree};
-use crate::center::CenterSession;
+use crate::center::{Center, CenterSession};
 use crate::{mainhook, mirror};
+use aigit_core::Git;
 use aigit_core::error::{Result, err};
-use aigit_core::store::MAIN;
-use aigit_core::{Git, Store};
+use aigit_core::git::MAIN;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -28,20 +28,20 @@ pub fn init_command(
     main: Option<&str>,
     session: &mut CenterSession,
 ) -> Result<(Value, String)> {
-    let found = match Store::common_dir(dir) {
+    let found = match Center::common_dir(dir) {
         Ok(common) => common,
         Err(e) if e.code == "not_a_repo" => {
             Git::around(dir).run(&["init", "-q"])?;
-            Store::common_dir(dir)?
+            Center::common_dir(dir)?
         }
         Err(e) => return Err(e),
     };
-    let store = session.set_initialized(Store::init(&found, dir, main)?);
-    ensure_maintenance_auto_off(&store.git)?;
-    mirror::align(store, mirror::AlignMode::Foreground)?;
-    let hook = mainhook::install(store, dir)?;
-    let data = store.dir.to_string_lossy().into_owned();
-    let branch = &store.main_branch;
+    let center = session.set_initialized(Center::init(&found, dir, main)?);
+    ensure_maintenance_auto_off(&center.git)?;
+    mirror::align(center, mirror::AlignMode::Foreground)?;
+    let hook = mainhook::install(center, dir)?;
+    let data = center.dir.to_string_lossy().into_owned();
+    let branch = &center.main_branch;
     let mut text = format!("aigit 中心在 {data}：主干是 aigit/main，和分支 {branch} 保持对齐");
     if let Some(note) = hook["why"].as_str() {
         text.push('\n');
@@ -52,11 +52,11 @@ pub fn init_command(
 }
 
 /// Find `path` among live worktrees of THIS repository (including main checkout).
-fn find_existing_worktree(store: &Store, path: &Path) -> Result<Option<Worktree>> {
+fn find_existing_worktree(center: &Center, path: &Path) -> Result<Option<Worktree>> {
     let Ok(canon) = fs::canonicalize(path) else {
         return Ok(None);
     };
-    for wt in worktree::list(store)? {
+    for wt in worktree::list(center)? {
         if fs::canonicalize(&wt.root).ok().as_deref() == Some(canon.as_path()) {
             return Ok(Some(wt));
         }
@@ -68,9 +68,9 @@ fn find_existing_worktree(store: &Store, path: &Path) -> Result<Option<Worktree>
 /// worktree): records `aigit-work.json` without fast-forwarding or opening a
 /// change, using its current HEAD as baseline, and emits `dir_connected`.
 /// Re-running on an already enlisted worktree is an idempotent no-op.
-fn connect_existing(store: &Store, wt: Worktree) -> Result<(Value, String)> {
-    ensure_maintenance_auto_off(&store.git)?;
-    let wd = WorkDir::open_at(store, wt.root, wt.gitdir)?;
+fn connect_existing(center: &Center, wt: Worktree) -> Result<(Value, String)> {
+    ensure_maintenance_auto_off(&center.git)?;
+    let wd = WorkDir::open_at(center, wt.root, wt.gitdir)?;
     let target = wd.root.to_string_lossy().into_owned();
     let (head, branch_full) = wd.position()?;
     let branch = branch_full
@@ -81,7 +81,7 @@ fn connect_existing(store: &Store, wt: Worktree) -> Result<(Value, String)> {
         format!("工作目录 {target} 已接上")
     } else {
         wd.enlist()?;
-        store.record_dir_connected(&target, branch.as_deref())?;
+        center.record_dir_connected(&target, branch.as_deref())?;
         match &branch {
             Some(b) => format!("已接上已有工作目录 {target}（分支 {b}）"),
             None => format!("已接上已有工作目录 {target}"),
@@ -103,15 +103,15 @@ fn connect_existing(store: &Store, wt: Worktree) -> Result<(Value, String)> {
 /// - If `<path>` exists and is not a worktree of this repo, return a clear error.
 /// - Otherwise, create a new linked worktree on `aigit/<name>` and enlist it.
 pub fn connect_command(
-    store: &Store,
+    center: &Center,
     dir: &Path,
     path: PathBuf,
     name: Option<String>,
 ) -> Result<(Value, String)> {
     let path = std::path::absolute(dir.join(path))?;
     if fs::symlink_metadata(&path).is_ok() {
-        if let Some(wt) = find_existing_worktree(store, &path)? {
-            return connect_existing(store, wt);
+        if let Some(wt) = find_existing_worktree(center, &path)? {
+            return connect_existing(center, wt);
         }
         return err(
             "not_a_workdir",
@@ -124,17 +124,17 @@ pub fn connect_command(
     let name = name
         .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()))
         .unwrap_or_default();
-    check_workdir_name(store, &name)?;
+    check_workdir_name(center, &name)?;
     let branch = format!("aigit/{name}");
-    let main = store.reconcile_for_write()?;
+    let main = center.main_info(true)?.main;
     let target = path.to_string_lossy().into_owned();
     let add = ["worktree", "add", "-q", "-b", &branch, &target, &main];
-    store.git.at(dir).run(&add)?;
-    let (root, gitdir) = worktree::locate_from_root(store, &path)?;
+    center.git.at(dir).run(&add)?;
+    let (root, gitdir) = worktree::locate_from_root(center, &path)?;
     let target = root.to_string_lossy().into_owned();
-    WorkDir::open_at(store, root, gitdir)?.enlist()?;
-    ensure_maintenance_auto_off(&store.git)?;
-    store.record_dir_connected(&target, Some(&branch))?;
+    WorkDir::open_at(center, root, gitdir)?.enlist()?;
+    ensure_maintenance_auto_off(&center.git)?;
+    center.record_dir_connected(&target, Some(&branch))?;
     let value = json!({"path": target, "branch": branch, "base": main});
     let text = format!("已建好工作目录 {target}（分支 {branch}）");
     Ok((value, text))
@@ -142,7 +142,7 @@ pub fn connect_command(
 
 /// Reject work directory names whose first segment matches either aigit's
 /// built-in ref namespaces or any existing top-level name under `refs/aigit/`.
-fn check_workdir_name(store: &Store, name: &str) -> Result<()> {
+fn check_workdir_name(center: &Center, name: &str) -> Result<()> {
     let first = name.split('/').next().unwrap_or_default();
     let ours = ["main", "v", "cand", "abandoned"];
     if let Some(own) = ours.iter().find(|own| first.eq_ignore_ascii_case(own)) {
@@ -151,7 +151,7 @@ fn check_workdir_name(store: &Store, name: &str) -> Result<()> {
         );
         return err("name", text);
     }
-    let listed = store
+    let listed = center
         .git
         .run(&["for-each-ref", "--format=%(refname)", "refs/aigit"])?;
     for full_ref in listed.lines() {

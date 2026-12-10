@@ -3,10 +3,10 @@
 //! in order, until the input ends: a program that asks a lot (a server
 //! that forwards requests, a batch of reads) starts one aigit for all of
 //! them. Still no service: it ends when its input does.
-use crate::center::{CenterSession, FinishOpts};
+use crate::center::{Center, CenterSession, FinishOpts};
 use crate::workdir::tell_gone;
 use aigit_core::error::{Error, Result};
-use aigit_core::{Store, request};
+use aigit_core::request;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
@@ -21,23 +21,23 @@ pub fn parse(input: &str) -> Result<Value> {
 
 /// The answer to `req`, as `aigit request` gives it.
 /// When `op: "advance"` moved `refs/aigit/main`, aligns the mirrored branch.
-pub fn answer(store: &Store, req: &Value) -> Result<Value> {
-    let mut r = request::handle(store, req)?;
+pub fn answer(center: &Center, req: &Value) -> Result<Value> {
+    let mut r = center.request(req)?;
     if req["op"] == "advance"
         && r["advanced"] == true
-        && let Err(e) = crate::mirror::align(store, crate::mirror::AlignMode::Foreground)
+        && let Err(e) = crate::mirror::align(center, crate::mirror::AlignMode::Foreground)
     {
-        let name = &store.main_branch;
+        let name = &center.main_branch;
         eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
     }
     if req["op"] == "main" {
         let main = r["main"].as_str().map(str::to_string);
-        r["mirror"] = crate::mirror::state_at(store, main.as_deref())?;
+        r["mirror"] = crate::mirror::state_at(center, main.as_deref())?;
     }
     if req["op"] == "changes"
         && let Some(items) = r["changes"].as_array_mut()
     {
-        items.iter_mut().for_each(|item| tell_gone(store, item));
+        items.iter_mut().for_each(|item| tell_gone(center, item));
     }
     // Whoever sends requests from outside learns from any answer which
     // way of writing them this center reads up to.
@@ -74,9 +74,9 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
             continue;
         }
         let said = parse(&line).and_then(|req| {
-            let store = session.prepare()?;
-            let r = answer(store, &req);
-            store.clear_reconcile_cache();
+            let center = session.prepare()?;
+            let r = answer(center, &req);
+            center.clear_reconcile_cache();
             r
         });
         session.finish(FinishOpts::default());

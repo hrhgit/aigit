@@ -3,9 +3,10 @@
 use super::runner::RUNNER_LOCK;
 use super::sync::sync;
 use super::{Describe, WorkDir, ask, strings, text, view};
+use crate::center::Center;
 use crate::wait::{self, WaitOpts, WaitOutcome};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::store::{Store, test_pause};
+use aigit_core::platform::{self, test_pause};
 use serde_json::{Value, json};
 
 /// Turn a rejected queue entry or `rejected` event `data` into one human-
@@ -28,16 +29,16 @@ pub fn rejection(entry: &Value) -> String {
 /// Returns the report and the exit code (0: landed/queued/auto-waiting;
 /// 2: manual waiting).
 pub fn land(
-    store: &Store,
+    center: &Center,
     wd: &mut WorkDir,
     message: &str,
     wait_done: bool,
     describe: &Describe,
 ) -> Result<(Value, i32)> {
     if wait_done {
-        aigit_core::locks::check_not_held(&store.dir.join(RUNNER_LOCK))?;
+        platform::check_not_held(&center.lock_path(RUNNER_LOCK))?;
     }
-    let before = sync(store, wd, false, describe)?;
+    let before = sync(center, wd, false, describe)?;
     let pending = strings(&before["pending"]);
     if !pending.is_empty() {
         let e = Error::new(
@@ -52,7 +53,7 @@ pub fn land(
     };
     wd.pause("land")?;
     let entry = match ask(
-        store,
+        center,
         json!({"op": "enqueue", "change": change, "version": version, "message": message}),
     ) {
         Ok(entry) => view::cli_entry(&entry),
@@ -68,19 +69,19 @@ pub fn land(
     let state = entry["state"].as_str().unwrap_or("");
     let entry = if state == "queued" {
         let id = entry["entry"].as_i64().unwrap_or(0);
-        let waited = wait::entry(store, id, WaitOpts::default());
+        let waited = wait::entry(center, id, WaitOpts::default());
         test_pause("work_landed");
-        wd.resume(store)?;
+        wd.resume(center)?;
         match waited? {
             WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
         }
     } else {
         test_pause("work_landed");
-        wd.resume(store)?;
+        wd.resume(center)?;
         entry
     };
     match entry["state"].as_str().unwrap_or("") {
-        "landed" | "noop" => match sync(store, wd, false, &Describe::default()) {
+        "landed" | "noop" => match sync(center, wd, false, &Describe::default()) {
             Ok(work) => Ok((json!({"entry": entry, "work": work}), 0)),
             // It did land. Only this directory could not catch up: say both.
             Err(e) => {

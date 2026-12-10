@@ -138,8 +138,8 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
     let lab = Lab::new("m-seen");
     let repo = lab.repo();
     let seen = || {
-        let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
-        let ask = "SELECT value FROM meta WHERE key='branch_seen:main'";
+        let db = rusqlite::Connection::open(lab.data().join("cli").join("state.db")).unwrap();
+        let ask = "SELECT value FROM state WHERE key='branch_seen:main'";
         db.query_row(ask, [], |r| r.get::<_, String>(0)).unwrap()
     };
     assert_eq!(seen(), lab.main(), "noted when the center was made");

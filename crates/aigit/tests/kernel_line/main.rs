@@ -16,9 +16,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 const VALID_CATEGORIES: &[&str] = &["记号", "读", "步骤", "借"];
+const ALLOWED_STORE_FILE: &str = "crates/aigit/src/center/handle.rs";
 const KNOWN_STORE_BINDING_EXCEPTIONS: &[(&str, &str)] = &[];
 
-fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String)> {
+fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String, String)> {
     let mut rows = BTreeMap::new();
     for (idx, line) in doc.lines().enumerate() {
         let trimmed = line.trim();
@@ -26,7 +27,7 @@ fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String)> {
             continue;
         }
         let cols: Vec<&str> = trimmed.split('|').map(str::trim).collect();
-        if cols.len() < 4 {
+        if cols.len() < 5 {
             continue;
         }
         let Some(entry) = cols[1].strip_prefix('`').and_then(|s| s.strip_suffix('`')) else {
@@ -46,9 +47,18 @@ fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String)> {
             idx + 1,
             category
         );
+        let reason = cols[4];
         assert!(
-            rows.insert(entry.to_string(), (count, category.to_string()))
-                .is_none(),
+            !reason.is_empty(),
+            "docs/core/kernel-line.md 第 {} 行 `{entry}` 必须写明“为什么还在”",
+            idx + 1
+        );
+        assert!(
+            rows.insert(
+                entry.to_string(),
+                (count, category.to_string(), reason.to_string())
+            )
+            .is_none(),
             "docs/core/kernel-line.md 重复列出了 `{entry}`"
         );
     }
@@ -57,7 +67,7 @@ fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String)> {
 
 fn diff_counts(
     code: &BTreeMap<String, usize>,
-    doc: &BTreeMap<String, (usize, String)>,
+    doc: &BTreeMap<String, (usize, String, String)>,
 ) -> Vec<String> {
     let mut all_keys: BTreeSet<&str> = BTreeSet::new();
     for k in code.keys() {
@@ -69,7 +79,7 @@ fn diff_counts(
     let mut diffs = Vec::new();
     for key in all_keys {
         let m = code.get(key).copied().unwrap_or(0);
-        let n = doc.get(key).map(|(c, _)| *c).unwrap_or(0);
+        let n = doc.get(key).map(|(c, _, _)| *c).unwrap_or(0);
         if m > n {
             diffs.push(format!(
                 "命令行又多了一处直接用内核的 {key}（清单 {n} 处，现在 {m} 处）。命令行这一层要经请求和内核来往（docs/plan.md 第 3 步）：改成发请求；请求里没有要的东西就停下写进报告，不要加这一处。"
@@ -107,6 +117,13 @@ fn kernel_line_doc_matches_cli_direct_kernel_uses() {
     let diffs = diff_counts(&report.counts, &doc_rows);
     assert!(diffs.is_empty(), "\n{}", diffs.join("\n"));
 
+    assert_eq!(
+        report.store_files,
+        BTreeSet::from([ALLOWED_STORE_FILE.to_string()]),
+        "内核 Store 只许出现在把手文件 {ALLOWED_STORE_FILE} 里，实际出现在：{:?}",
+        report.store_files
+    );
+
     let expected_exc: Vec<(String, String)> = KNOWN_STORE_BINDING_EXCEPTIONS
         .iter()
         .map(|(f, n)| ((*f).to_string(), (*n).to_string()))
@@ -119,7 +136,9 @@ fn kernel_line_doc_matches_cli_direct_kernel_uses() {
 
 #[test]
 fn scanner_handles_imports_whitespace_shadowing_and_exclusions() {
-    let meta = load_kernel_meta(&repo_root());
+    let mut meta = load_kernel_meta(&repo_root());
+    meta.store_members.insert("meta".into());
+    meta.store_members.insert("dir".into());
     let sample = r##"
         // store.meta("in_comment"); aigit_core::queue::run(store, &after);
         /* store.dir; hook::programs(); */
@@ -247,7 +266,7 @@ fn scanner_tracks_reexports_bindings_and_diff_messages() {
         vec!["s", "m", "lt", "own", "x", "y", "z"]
     );
 
-    let doc = "| 用到的 | 几处 | 哪一类 |\r\n|---|---|---|\r\n| `store.meta` | 2 | 记号 |\r\n| `hook::run` | 3 | 借 |\r\n";
+    let doc = "| 用到的 | 几处 | 哪一类 | 为什么还在 |\r\n|---|---|---|---|\r\n| `store.meta` | 2 | 记号 | 示例原因 |\r\n| `hook::run` | 3 | 借 | 示例原因 |\r\n";
     let parsed_doc = parse_kernel_line_doc(doc);
     let code = BTreeMap::from([
         ("store.meta".into(), 4),
@@ -289,6 +308,13 @@ fn scanner_tracks_reexports_bindings_and_diff_messages() {
 #[test]
 #[should_panic(expected = "不在四类")]
 fn doc_parser_rejects_unknown_category() {
-    let bad_doc = "| 用到的 | 几处 | 哪一类 |\n|---|---|---|\n| `store.meta` | 1 | 别的 |\n";
+    let bad_doc = "| 用到的 | 几处 | 哪一类 | 为什么还在 |\n|---|---|---|---|\n| `store.meta` | 1 | 别的 | 原因 |\n";
+    let _ = parse_kernel_line_doc(bad_doc);
+}
+
+#[test]
+#[should_panic(expected = "为什么还在")]
+fn doc_parser_rejects_empty_reason() {
+    let bad_doc = "| 用到的 | 几处 | 哪一类 | 为什么还在 |\n|---|---|---|---|\n| `store.meta` | 1 | 记号 |  |\n";
     let _ = parse_kernel_line_doc(bad_doc);
 }

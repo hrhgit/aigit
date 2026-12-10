@@ -11,8 +11,8 @@ use super::{
     verdicts::VerdictWrite,
 };
 use crate::error::{Error, Result, err};
-use crate::locks::LockGuard;
 use crate::names::{self, Who};
+use crate::platform::LockGuard;
 use crate::request::expect;
 use crate::store::{Store, event, now, one, row, rows};
 use rusqlite::{Connection, params};
@@ -345,7 +345,7 @@ pub(crate) fn enqueue_revert(
         }
         let initiator = match who {
             Some(w) => w,
-            None => names::local_who(store, &store.git)?,
+            None => names::store_local_who(store)?,
         };
         let who_text = initiator.to_json().to_string();
         let id = store.write(|db| {
@@ -433,7 +433,7 @@ pub(crate) fn enqueue_rollback(
         }
         let initiator = match who {
             Some(w) => w,
-            None => names::local_who(store, &store.git)?,
+            None => names::store_local_who(store)?,
         };
         let who_text = initiator.to_json().to_string();
         let id = store.write(|db| {

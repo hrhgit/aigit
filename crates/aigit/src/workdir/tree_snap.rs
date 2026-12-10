@@ -8,8 +8,7 @@
 use super::WorkDir;
 use super::snapshot::check_wt_on_err;
 use aigit_core::error::{Result, err};
-use aigit_core::platform::{self, TildePath};
-use aigit_core::store::failpoint;
+use aigit_core::platform::{self, TildePath, failpoint};
 use aigit_core::{ExistingEntry, TreeEdit, TreeEditor, TreeMode};
 use std::collections::HashSet;
 use std::fs::{self, Metadata};

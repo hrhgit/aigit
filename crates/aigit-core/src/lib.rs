@@ -2,21 +2,21 @@
 //!
 //! It does four things: record versions with their base, detect conflicts,
 //! queue and atomically land candidates, and check verdicts before landing.
-pub mod advance;
+mod advance;
 mod conflict;
 pub mod error;
-pub mod events;
+mod events;
 pub mod git;
 mod inside;
 mod landing;
-pub mod locks;
 mod merges;
 mod message;
 pub mod names;
 pub mod platform;
+mod platform_locks;
 mod platform_util;
-pub mod publish;
-pub mod queue;
+mod publish;
+mod queue;
 pub mod request;
 pub mod store;
 

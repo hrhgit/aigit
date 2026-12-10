@@ -99,17 +99,103 @@ fn schema_indexes_are_used_by_hot_query_plans() {
     );
     assert!(latest_open_plan.contains("change_id=? AND seq=?"));
     let attached = plan(
-        "SELECT change_id FROM origins WHERE attached=1 AND machine='m' AND dir_id='d' LIMIT 2",
+        "SELECT id FROM changes WHERE attached=1 AND machine='m' AND dir_id='d' AND state='open' LIMIT 2",
     );
     assert!(attached.contains("origins_attached"), "{attached}");
     let here = plan(
-        "SELECT change_id FROM origins WHERE attached=1 AND machine='m' AND git_dir IS NOT NULL",
+        "SELECT id FROM changes WHERE attached=1 AND machine='m' AND state='open' AND git_dir IS NOT NULL",
     );
     assert!(here.contains("origins_attached"), "{here}");
+    let tables: Vec<String> = {
+        let mut stmt = db
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    assert_eq!(tables.len(), 12, "expected 12 kernel tables: {tables:?}");
+    assert!(!tables.iter().any(|t| t == "origins"), "{tables:?}");
     let events_plan = plan(
         "SELECT seq, time, kind, change_id, data FROM events
          WHERE seq>0 AND seq<=100 AND (change_id='c1' OR change_id IS NULL)
          ORDER BY seq LIMIT 100",
     );
     assert!(events_plan.contains("events_change_kind"));
+}
+
+// machine_id 与 Store::changed 优先命中进程内缓存；git.rest() 后规则变化会重新触发 same_rules 清理。
+#[test]
+fn store_caches_machine_id_and_changed_in_memory_before_sqlite() {
+    use std::process::Command;
+    let dir = std::env::temp_dir().join(format!(
+        "aigit-core-mem-cache-{}-{}",
+        std::process::id(),
+        crate::platform::now()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {:?}", out.stderr);
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+    git(&["add", "a.txt"]);
+    git(&["commit", "-q", "-m", "one"]);
+    let c1 = git(&["rev-parse", "HEAD"]);
+    std::fs::write(dir.join("extra.txt"), "hello\n").unwrap();
+    git(&["add", "extra.txt"]);
+    git(&["commit", "-q", "-m", "two"]);
+    let c2 = git(&["rev-parse", "HEAD"]);
+    let t1 = git(&["rev-parse", &format!("{c1}^{{tree}}")]);
+    let t2 = git(&["rev-parse", &format!("{c2}^{{tree}}")]);
+
+    let store = crate::store::Store::init(&dir.join(".git"), &dir, None).unwrap();
+    let id1 = store.machine_id().unwrap();
+    let db2 = Connection::open(store.dir.join("state.db")).unwrap();
+    db2.execute("UPDATE meta SET value='other' WHERE key='machine'", [])
+        .unwrap();
+    assert_eq!(store.machine_id().unwrap(), id1);
+
+    let diff1 = store.changed(&t1, &t2).unwrap();
+    assert!(
+        diff1.contains(&("extra.txt".to_string(), false)),
+        "{diff1:?}"
+    );
+    db2.execute("DELETE FROM diffs", []).unwrap();
+    let before_gits = store.git.started();
+    let diff2 = store.changed(&t1, &t2).unwrap();
+    assert_eq!(diff2, diff1);
+    assert_eq!(store.git.started(), before_gits);
+    let sqlite_rows: i64 = db2
+        .query_row("SELECT COUNT(*) FROM diffs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        sqlite_rows, 0,
+        "L1 memory hit must not re-query/write SQLite"
+    );
+
+    let fp1 = store.policy().unwrap().fingerprint.clone();
+    git(&["config", "merge.default", "union"]);
+    store.git.rest();
+    store.reconcile().unwrap();
+    let fp2 = store.policy().unwrap().fingerprint.clone();
+    assert_ne!(fp1, fp2);
+
+    drop(db2);
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -1,11 +1,12 @@
 //! OS-agnostic helpers re-exported by `platform`. Kept separate so `platform.rs`
 //! stays focused on OS-specific interfaces and within the 600-line size limit.
+use crate::error::{Result, err};
 use crate::platform;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// The log of a program in the background starts afresh once it is this long.
 const LOG_MAX: u64 = 1 << 20;
@@ -61,7 +62,7 @@ pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::
         .env_remove("AIGIT_HOOK")
         .env_remove(crate::git::NESTED)
         .env_remove("AIGIT_IN_PLUGIN_STATUS")
-        .env_remove(crate::locks::ENV);
+        .env_remove(crate::platform_locks::ENV);
     platform::detach_command(&mut cmd);
     cmd.spawn().map(|_| ())
 }
@@ -185,4 +186,54 @@ pub(crate) fn program_identity(program: &Path) -> Option<String> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
     Some(format!("{}:{}:{written}", found.display(), meta.len()))
+}
+
+/// Current UNIX timestamp in seconds.
+pub fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// A directory as git printed it. Paths travel as text here, so one that text
+/// cannot carry (a line break in it, or bytes that are not UTF-8) is refused
+/// rather than half understood.
+pub fn usable_dir(text: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(text);
+    if text.contains('\n') || (text.contains('\u{FFFD}') && !path.is_dir()) {
+        let shown = text.escape_debug();
+        let text = format!("aigit 现在不支持这样的路径（带换行，或者不是 UTF-8）：{shown}");
+        return err("path", text);
+    }
+    Ok(path)
+}
+
+/// Test hook: exit abruptly at a named point when `AIGIT_FAILPOINT` names it.
+pub fn failpoint(name: &str) {
+    if std::env::var("AIGIT_FAILPOINT").is_ok_and(|v| v == name) {
+        std::process::exit(86);
+    }
+}
+
+/// Test hook: stop at a named point until the test says go, so that it can
+/// put something of its own between two steps. `AIGIT_TEST_PAUSE` is
+/// `<point>=<directory>`: the file `reached` appears there, and `go` is waited
+/// for (and taken away, so the same point stops again next time).
+pub fn test_pause(point: &str) {
+    let Ok(spec) = std::env::var("AIGIT_TEST_PAUSE") else {
+        return;
+    };
+    let Some((name, dir)) = spec.split_once('=') else {
+        return;
+    };
+    if name != point {
+        return;
+    }
+    let dir = Path::new(dir);
+    let _ = std::fs::write(dir.join("reached"), "");
+    let until = Instant::now() + Duration::from_secs(30);
+    while std::fs::remove_file(dir.join("go")).is_err() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

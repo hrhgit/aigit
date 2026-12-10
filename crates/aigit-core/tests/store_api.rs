@@ -1,9 +1,12 @@
 //! Contract tests for encapsulated `Store` metadata/lock APIs.
 mod common;
 
+use aigit_core::git::MAIN;
+use aigit_core::platform::{lock_at, try_take};
 use aigit_core::request;
-use aigit_core::store::{MAIN, Store, lock_at, try_take};
+use aigit_core::store::Store;
 use common::Repo;
+use rusqlite::Connection;
 use serde_json::json;
 use std::fs;
 
@@ -23,34 +26,10 @@ fn publish_version(store: &Store, change: &str, tree: &str, base: &str, title: &
 }
 
 #[test]
-fn store_meta_helpers_and_try_take_lock_contract() {
-    let repo = Repo::new("store-meta-helpers");
+fn try_take_lock_contract() {
+    let repo = Repo::new("store-try-take-lock");
     let _ = repo.commit("base");
     let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
-
-    // `cas_meta`, `set_metas`, `delete_metas`.
-    assert!(!store.cas_meta("k", Some("wrong"), "v1").unwrap());
-    assert!(store.cas_meta("k", None, "v1").unwrap());
-    assert!(store.cas_meta("k", Some("v1"), "v2").unwrap());
-    assert_eq!(store.meta("k").unwrap().as_deref(), Some("v2"));
-
-    store.set_metas(&[("k1", "a"), ("k2", "b")]).unwrap();
-    assert_eq!(store.meta("k1").unwrap().as_deref(), Some("a"));
-    assert_eq!(store.meta("k2").unwrap().as_deref(), Some("b"));
-    store.delete_metas(&["k1", "k"]).unwrap();
-    assert_eq!(store.meta("k1").unwrap(), None);
-    assert_eq!(store.meta("k").unwrap(), None);
-    assert_eq!(store.meta("k2").unwrap().as_deref(), Some("b"));
-
-    // `record_branch_apart` + `init_meta_to_last_event`.
-    store
-        .record_branch_apart("note_k", "note_v", Some(json!({"branch": "main"})))
-        .unwrap();
-    assert_eq!(store.meta("note_k").unwrap().as_deref(), Some("note_v"));
-    assert!(store.init_meta_to_last_event("cursor").unwrap());
-    let cursor: i64 = store.meta("cursor").unwrap().unwrap().parse().unwrap();
-    assert!(cursor >= 1);
-    assert!(!store.init_meta_to_last_event("cursor").unwrap());
 
     // `lock_at` + `try_take` returns Ok(false) on contention, never swallows other errors.
     let path = store.dir.join("unit.lock");
@@ -142,7 +121,14 @@ fn same_batch_reverted_landing_does_not_mark_its_candidate_entry_landed() {
             .unwrap()
             .is_at_target()
     );
-    assert_eq!(store.reconcile().unwrap(), r1);
+    assert_eq!(
+        request::handle(
+            &store,
+            &json!({"protocol": 2, "op": "main", "on_disk": true})
+        )
+        .unwrap()["main"],
+        r1
+    );
 
     let after = request::handle(
         &store,
@@ -171,8 +157,18 @@ fn reconcile_cache_short_circuits_until_main_moves_or_cleared() {
     let repo = Repo::new("reconcile-cache");
     let _ = repo.commit("base");
     let store = Store::init(&repo.dir().join(".git"), &repo.dir(), Some("main")).unwrap();
-    let m0 = store.reconcile().unwrap();
-    assert_eq!(store.reconcile().unwrap(), m0);
+    let main_of = || {
+        request::handle(
+            &store,
+            &json!({"protocol": 2, "op": "main", "on_disk": true}),
+        )
+        .unwrap()["main"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let m0 = main_of();
+    assert_eq!(main_of(), m0);
 
     // Move `refs/aigit/main` externally: cache misses immediately and reconciles to `m1`.
     let tree = store.git.tree_of(&m0).unwrap();
@@ -187,15 +183,18 @@ fn reconcile_cache_short_circuits_until_main_moves_or_cleared() {
             .unwrap()
             .is_at_target()
     );
-    assert_eq!(store.reconcile().unwrap(), m1);
-    assert_eq!(
-        store.meta("last_main").unwrap().as_deref(),
-        Some(m1.as_str())
-    );
+    assert_eq!(main_of(), m1);
+    let db = Connection::open(store.dir.join("state.db")).unwrap();
+    let last_main: String = db
+        .query_row("SELECT value FROM meta WHERE key='last_main'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(last_main, m1);
 
     // Explicit invalidation (e.g. `request --stream` between lines) forces fresh check.
     store.clear_reconcile_cache();
-    assert_eq!(store.reconcile().unwrap(), m1);
+    assert_eq!(main_of(), m1);
 }
 
 #[test]
@@ -204,8 +203,14 @@ fn attached_origins_and_closed_idempotent_publish() {
     let _ = repo_a.commit("base");
     let store_a = Store::init(&repo_a.dir().join(".git"), &repo_a.dir(), Some("main")).unwrap();
 
-    // Publish one change with `dir` in center A, then verify `attached_on`, `attached_to`, `change_state`.
-    let base_a = store_a.reconcile().unwrap();
+    // Publish one change with `dir` in center A, then verify `attached_on`, `attached_to`, `changes`.
+    let main_info = request::handle(
+        &store_a,
+        &json!({"protocol": 2, "op": "main", "on_disk": true}),
+    )
+    .unwrap();
+    let base_a = main_info["main"].as_str().unwrap().to_string();
+    let machine_a = main_info["machine"].as_str().unwrap().to_string();
     let tree_a = store_a.git.tree_of(&base_a).unwrap();
     let c1 = "aaaa1111bbbb2222cccc3333dddd4444";
     let v1 = store_a
@@ -218,7 +223,6 @@ fn attached_origins_and_closed_idempotent_publish() {
             1_700_000_030,
         )
         .unwrap();
-    let machine_a = store_a.machine_id().unwrap();
     let dir_obj =
         json!({"machine": machine_a, "path": "/wt/a", "git_dir": "worktrees/a", "id": "da"});
     request::handle(
@@ -226,9 +230,19 @@ fn attached_origins_and_closed_idempotent_publish() {
         &json!({"protocol": 2, "op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
     )
     .unwrap();
-    assert_eq!(store_a.change_state(c1).unwrap().as_deref(), Some("open"));
-    assert_eq!(store_a.attached_to(&machine_a, "da").unwrap(), vec![c1]);
-    assert_eq!(store_a.attached_on(&machine_a).unwrap().len(), 1);
+    let state_of = || {
+        request::handle(
+            &store_a,
+            &json!({"protocol": 2, "op": "changes", "ids": [c1], "on_disk": true}),
+        )
+        .unwrap()["changes"][0]["state"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(state_of(), "open");
+    assert_eq!(store_a.attached_to("da").unwrap(), vec![c1]);
+    assert_eq!(store_a.attached_on().unwrap().len(), 1);
 
     // Closing detaches; idempotent republish on closed rejects with `closed` and never re-attaches.
     request::handle(
@@ -236,13 +250,13 @@ fn attached_origins_and_closed_idempotent_publish() {
         &json!({"protocol": 2, "op": "close", "change": c1, "reason": "done"}),
     )
     .unwrap();
-    assert_eq!(store_a.change_state(c1).unwrap().as_deref(), Some("closed"));
-    assert!(store_a.attached_to(&machine_a, "da").unwrap().is_empty());
+    assert_eq!(state_of(), "closed");
+    assert!(store_a.attached_to("da").unwrap().is_empty());
     let err = request::handle(
         &store_a,
         &json!({"protocol": 2, "op": "publish", "change": c1, "commit": v1, "dir": dir_obj}),
     )
     .unwrap_err();
     assert_eq!(err.code, "closed");
-    assert!(store_a.attached_to(&machine_a, "da").unwrap().is_empty());
+    assert!(store_a.attached_to("da").unwrap().is_empty());
 }

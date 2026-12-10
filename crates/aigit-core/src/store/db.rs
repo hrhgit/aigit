@@ -1,9 +1,8 @@
-//! Low-level SQLite helpers, file locks, and test hooks shared across the kernel.
-use crate::error::{Result, err};
+//! Low-level SQLite helpers shared across the kernel.
+use crate::error::Result;
+use crate::platform::now;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use serde_json::Value;
-use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// FNV-1a: a stable hash, the same in every build.
 pub(crate) fn fnv(bytes: &[u8]) -> u64 {
@@ -60,13 +59,6 @@ pub(crate) fn column<T: rusqlite::types::FromSql>(
 /// The sequence number of the newest event in `events`, or `0` when empty.
 pub(crate) fn max_event_seq(db: &Connection) -> Result<i64> {
     Ok(db.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?)
-}
-
-pub fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// Append one event inside a write transaction. Returns its sequence number.
@@ -132,11 +124,6 @@ macro_rules! live_landing {
 }
 pub(crate) use live_landing;
 
-/// Whether `commit` is recorded as a landing on main (whether live or already reverted).
-pub(crate) fn has_landing(db: &Connection, commit: &str) -> Result<bool> {
-    Ok(one::<i64>(db, "SELECT 1 FROM landings WHERE main_commit=?1", [commit])?.is_some())
-}
-
 /// Whether `commit` is recorded as a landing on main that has not been reverted.
 pub(crate) fn is_live_landing(db: &Connection, commit: &str) -> Result<bool> {
     let sql = concat!(
@@ -179,61 +166,4 @@ pub(crate) fn live_landed_heads(
 pub(crate) fn mark_stale(db: &Connection, change: &str) -> Result<()> {
     db.execute("INSERT INTO stale(change_id) VALUES(?1)", [change])?;
     Ok(())
-}
-
-/// A directory as git printed it. Paths travel as text here, so one that text
-/// cannot carry (a line break in it, or bytes that are not UTF-8) is refused
-/// rather than half understood.
-pub fn usable_dir(text: &str) -> Result<PathBuf> {
-    let path = PathBuf::from(text);
-    if text.contains('\n') || (text.contains('\u{FFFD}') && !path.is_dir()) {
-        let shown = text.escape_debug();
-        let text = format!("aigit 现在不支持这样的路径（带换行，或者不是 UTF-8）：{shown}");
-        return err("path", text);
-    }
-    Ok(path)
-}
-
-/// A file to take a lock on, made if missing; not taken yet.
-pub fn lock_at(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut options = std::fs::File::options();
-    options.create(true).write(true).truncate(false).open(path)
-}
-
-/// Take a lock if it is free. `false`: someone else holds it.
-pub fn try_take(lock: &std::fs::File) -> Result<bool> {
-    match lock.try_lock() {
-        Ok(()) => Ok(true),
-        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
-        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
-/// Test hook: exit abruptly at a named point when `AIGIT_FAILPOINT` names it.
-pub fn failpoint(name: &str) {
-    if std::env::var("AIGIT_FAILPOINT").is_ok_and(|v| v == name) {
-        std::process::exit(86);
-    }
-}
-
-/// Test hook: stop at a named point until the test says go, so that it can
-/// put something of its own between two steps. `AIGIT_TEST_PAUSE` is
-/// `<point>=<directory>`: the file `reached` appears there, and `go` is waited
-/// for (and taken away, so the same point stops again next time).
-pub fn test_pause(point: &str) {
-    let Ok(spec) = std::env::var("AIGIT_TEST_PAUSE") else {
-        return;
-    };
-    let Some((name, dir)) = spec.split_once('=') else {
-        return;
-    };
-    if name != point {
-        return;
-    }
-    let dir = Path::new(dir);
-    let _ = std::fs::write(dir.join("reached"), "");
-    let until = Instant::now() + Duration::from_secs(30);
-    while std::fs::remove_file(dir.join("go")).is_err() && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(5));
-    }
 }

@@ -3,7 +3,7 @@ use super::WorkDir;
 use super::scan::{files_below, test_edit};
 use super::snapshot::INDEX;
 use aigit_core::error::{Error, Result, err};
-use aigit_core::store::failpoint;
+use aigit_core::platform::failpoint;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;

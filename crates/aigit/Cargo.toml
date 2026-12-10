@@ -12,10 +12,10 @@ aigit-core = { path = "../aigit-core" }
 serde = { workspace = true }
 serde_json.workspace = true
 clap.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 proptest = "1"
-rusqlite.workspace = true
 
 [lints.cargo]
 # `proptest` is used only in integration tests (`tests/*.rs`); running
