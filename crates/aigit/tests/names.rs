@@ -328,8 +328,8 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
     assert_eq!(shown_b["landed"][0]["who"], expected_who, "{shown_b}");
 
     // Clone C reads main before it has the version: without the version in this
-    // center, it is not recorded as a landing (#179) and later publish does not
-    // retroactively settle it.
+    // center, it is cached as pending and promoted once `publish` records the
+    // version, preserving the original landing's three-part `who`.
     let c_landed = || {
         let events = lab.ok(&c, &["events", "--limit", "1000"])["events"].clone();
         let events = events.as_array().unwrap().clone();
@@ -351,7 +351,9 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
         ),
     );
     assert_eq!(published.code, 0, "{}", published.out);
-    assert!(c_landed().is_none(), "no retroactive claims settle");
+    let promoted = c_landed().expect("publish promotes pending landing");
+    assert_eq!(promoted["data"]["who"], expected_who, "{promoted}");
+    assert_eq!(promoted["data"]["main"], landed_commit.as_str());
 
     // Revert on center writes the reverter's Aigit-Machine and Aigit-Agent.
     lab.git(&center, &["config", "user.name", "carol"]);
