@@ -412,3 +412,56 @@ fn no_self_peer_conflict_and_wait_until_crossed_before_telling() {
         "{post_stop}"
     );
 }
+
+// 8. Live batch `revert --to` across 3 idle dirs (Case 9): background `spread`
+// finishes before `on-event` runs (via `kick_runner` deferring `plugin::kick`),
+// so all 3 idle origin sessions receive their wake deterministically with no
+// polling loop in `aigit-agent`.
+#[test]
+fn batch_revert_to_wakes_all_three_idle_dirs_after_background_spread() {
+    let scene = Scene::new("rev-batch-wake", &["a", "b", "c"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    let (code, tok) = wake_token_raw(&scene, &scene.repo, &["--json"]);
+    assert_eq!(code, 0);
+    let token = serde_json::from_str::<Value>(&tok).unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let agy = FakeAgy::start(token);
+    for (i, sid) in ["s-a", "s-b", "s-c"].iter().enumerate() {
+        write_agy_log(&scene, &format!("cli-20261210_10000{i}.log"), sid, agy.port);
+    }
+    let init = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+    for (dir, sid, file, body) in [
+        ("a", "s-a", "a.txt", "a-v1\n"),
+        ("b", "s-b", "b.txt", "b-v1\n"),
+        ("c", "s-c", "c.txt", "c-v1\n"),
+    ] {
+        agy_session_start(&scene, dir, sid);
+        agy_edit(&scene, dir, sid, file, body);
+        agy_stop(&scene, dir, sid, true, false);
+        wait_dir_caught_up(&scene, dir);
+    }
+    for dir in ["a", "b", "c"] {
+        wait_dir_caught_up(&scene, dir);
+        assert_eq!(scene.state(dir)["session"]["idle"]["state"], "idle");
+    }
+
+    // Run `aigit revert --to <init>` ONLY — do NOT manually call `queue run` or
+    // `plugin run`; rely on real background `kick_runner` -> `spread` -> `plugin::kick`!
+    let rev = scene.aigit(&scene.repo, &["revert", "--to", &init, "-m", "批量退回"]);
+    assert_eq!(rev["entry"]["state"], "landed", "{rev}");
+
+    wait_for("all 3 idle origin sessions woken", || agy.count() >= 3);
+    let reqs = agy.take();
+    let mut ids: Vec<String> = reqs
+        .iter()
+        .filter_map(|r| r.body["cascadeId"].as_str().map(str::to_string))
+        .collect();
+    ids.sort();
+    assert_eq!(ids, vec!["s-a", "s-b", "s-c"], "all 3 dirs woken: {reqs:?}");
+    for r in &reqs {
+        assert!(wake_text(r).contains("被撤回了：批量退回。"), "{r:?}");
+    }
+}

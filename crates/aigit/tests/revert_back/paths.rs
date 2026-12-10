@@ -393,6 +393,8 @@ fn f15_f25_f26_base_adjust_conflict_is_normal_main_conflict_no_sticky_error() {
     lab.settle();
 
     // 1. Auto spread must NOT wipe w1's g.txt and must NOT set bogus `catch_up_error`.
+    //    Both w1 (peel conflict) and w2 (post-peel 3-way conflict) must report normal
+    //    main conflict on f.txt via `status.pending`.
     let st = lab.ok(&w1, &["status"]);
     assert!(
         st["catch_up_error"].is_null(),
@@ -407,6 +409,19 @@ fn f15_f25_f26_base_adjust_conflict_is_normal_main_conflict_no_sticky_error() {
         "status must report normal main conflict on f.txt: {st}"
     );
     assert_eq!(lab.read(&w1, "g.txt"), "w1-g-l1\n");
+    let st2 = lab.ok(&w2, &["status"]);
+    assert!(
+        st2["catch_up_error"].is_null(),
+        "w2 must NOT set catch_up_error on post-peel conflict: {st2}"
+    );
+    assert!(
+        st2["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "f.txt"),
+        "w2 status must also report normal main conflict on f.txt: {st2}"
+    );
 
     // 2. Manual `aigit sync` must refuse with pending conflict (NOT silently wipe f.txt or g.txt).
     let synced = lab.run(&w1, &["sync"], &[], None);
