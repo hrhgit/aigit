@@ -79,7 +79,7 @@
 
 种类不变的：`opened`、`version`、`conflict_found`、`conflict_cleared`、`branch_apart`、`enqueued`、`candidate`、`waiting`、`landed`、`reverted`、`rejected`、`noop`、`canceled`、`closed`、`main_advanced`、`dir_connected`。
 
-- `waiting`：有检查对候选说了还在看时记。
+- `waiting`：有检查对候选或者对版本说了还在看时记。
 - `main_advanced` 的 `rewritten`：只有人绕过 aigit 直接改主干引用时才是 `true`。
 - 没有了：`landings_dropped`、`queue_alarm`；`enqueued` 里的 `request_id`、`reask`；`waiting` 里的 `ask_cancel`。
 
