@@ -187,7 +187,7 @@ function renderDecisions() {
 
 const KIND = {
   opened: "开始", version: "新版本", conflict_found: "撞上", conflict_cleared: "不撞了", enqueued: "排队",
-  candidate: "候选", waiting: "在等", landed: "落地", reverted: "撤回", rejected: "退回", noop: "已在主干",
+  candidate: "候选", waiting: "在等", landed: "落地", reverted: "撤回", rejected: "被拒", noop: "已在主干",
   canceled: "取消", closed: "结束", main_advanced: "主干前进", dir_connected: "接入目录",
 };
 

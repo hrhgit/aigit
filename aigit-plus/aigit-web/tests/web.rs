@@ -91,7 +91,12 @@ fn state_lists_each_dir_its_files_and_who_collides() {
     let (code, html) = get(addr, "/");
     assert_eq!(code, 200);
     assert!(html.contains("谁在改什么") && html.contains("/app.js"));
-    assert_eq!(get(addr, "/app.js").0, 200);
+    let (js_code, js) = get(addr, "/app.js");
+    assert_eq!(js_code, 200);
+    assert!(
+        js.contains(r#"rejected: "被拒""#) && !js.contains(r#"rejected: "退回""#),
+        "app.js event kind label for rejected must be 被拒"
+    );
     assert_eq!(get(addr, "/app.css").0, 200);
     assert_eq!(get(addr, "/nothing").0, 404);
 }
