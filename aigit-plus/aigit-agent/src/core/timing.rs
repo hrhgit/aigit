@@ -57,7 +57,7 @@ pub fn land(
     let Some(change) = snap.change.as_deref() else {
         return Landing::Nothing;
     };
-    if !allow_after_failed_check && state.landing.check_failed {
+    if !allow_after_failed_check && state.landing.has_failed_checks() {
         if already_handled(snap, version) {
             return Landing::Nothing;
         }

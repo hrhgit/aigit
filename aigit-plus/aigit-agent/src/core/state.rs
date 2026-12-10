@@ -514,6 +514,14 @@ impl DirState {
         lim > 0 && self.session.last_hook > 0 && at.saturating_sub(self.session.last_hook) >= lim
     }
 
+    /// Clear one failed check kind (and any legacy unknown failure), withdrawing
+    /// the once-only notice once no failed checks remain.
+    pub fn clear_check_kind(&mut self, kind: &str) {
+        if self.landing.clear_check_kind(kind) {
+            self.withdraw(CORE, super::hook_land::CHECK_FAILED_NOTE);
+        }
+    }
+
     /// Clear the failed-check gate and withdraw its once-only notice.
     pub fn clear_check_failed(&mut self) {
         self.landing.clear_check_failed();

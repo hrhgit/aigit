@@ -174,7 +174,10 @@ fn end_report_with_code_1_is_a_failed_check_and_does_not_land() {
         scene.queue().is_empty(),
         "turn end after failed check must not land"
     );
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
 
     // Re-running the check and passing lands the version as usual.
     start_background(&scene, 5, "cargo test -p aigit-core");
@@ -363,7 +366,10 @@ fn parallel_sibling_passing_then_other_failing_blocks_both_and_turn_end() {
     assert!(!held(&scene, "a"));
     assert!(scene.queue().is_empty());
     assert!(scene.state("a")["landing"]["checked_version"].is_null());
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
 
     // TurnEnd afterwards must also not land because the latest check failed.
     stop(&scene, true);

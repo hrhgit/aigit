@@ -153,7 +153,7 @@ fn update_check_outcome<'a>(
     start_ver: Option<&str>,
     checks: impl Fn() -> &'a [String],
 ) -> bool {
-    if is_failed_check(tool, &checks) {
+    if let Some(kind) = failed_check(tool, &checks) {
         state.landing.checked_version = None;
         state.landing.idle_steps = 0;
         let cur_snap = step.snapshot.as_ref().or(snap);
@@ -162,12 +162,12 @@ fn update_check_outcome<'a>(
             let last_landed = cur_snap
                 .and_then(|s| s.last_landed.as_ref())
                 .map(|ll| ll.version.as_str());
-            state.landing.mark_check_failed(last_landed);
+            state.landing.mark_check_failed(kind, last_landed);
         }
         return true;
     }
-    if is_passed_check(tool, step, start_ver, &checks) {
-        state.clear_check_failed();
+    if let Some(kind) = passed_check(tool, step, start_ver, &checks) {
+        state.clear_check_kind(kind);
     }
     false
 }
@@ -427,27 +427,27 @@ fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
     }
 }
 
-/// Whether `tool` is a check command that ran to the end and failed.
-fn is_failed_check<'a>(tool: &Tool, checks: impl FnOnce() -> &'a [String]) -> bool {
-    tool.ok == Some(false)
-        && tool.background != Some(true)
-        && tool
-            .command
-            .as_deref()
-            .is_some_and(|c| timing::is_check_lazy(c, checks))
+/// Return the check prefix when `tool` is a check command that ran to completion and failed.
+fn failed_check<'a>(tool: &Tool, checks: impl FnOnce() -> &'a [String]) -> Option<&'a str> {
+    if tool.ok != Some(false) || tool.background == Some(true) {
+        return None;
+    }
+    tool.command
+        .as_deref()
+        .and_then(|c| timing::is_check_lazy(c, checks))
 }
 
-/// Whether `tool` is a check command that ran to the end and passed on the
-/// current version (excluding stale background checks superseded by another
-/// step's edits while running).
-fn is_passed_check<'a>(
+/// Return the check prefix when `tool` is a check command that ran to completion
+/// and passed on the current version (excluding stale background checks superseded
+/// by another step's edits while running).
+fn passed_check<'a>(
     tool: &Tool,
     step: &Step,
     start_ver: Option<&str>,
     checks: impl FnOnce() -> &'a [String],
-) -> bool {
+) -> Option<&'a str> {
     if tool.ok != Some(true) || tool.background == Some(true) || step.snapshot.is_none() {
-        return false;
+        return None;
     }
     let cur_ver = step.snapshot.as_ref().and_then(|s| s.version.as_deref());
     let stale_bg = match (start_ver, cur_ver) {
@@ -456,11 +456,12 @@ fn is_passed_check<'a>(
         }
         _ => false,
     };
-    !stale_bg
-        && tool
-            .command
-            .as_deref()
-            .is_some_and(|c| timing::is_check_lazy(c, checks))
+    if stale_bg {
+        return None;
+    }
+    tool.command
+        .as_deref()
+        .and_then(|c| timing::is_check_lazy(c, checks))
 }
 
 /// Whether `tool` verified the current version:
@@ -491,7 +492,8 @@ fn is_verified_check<'a>(
         && tool
             .command
             .as_deref()
-            .is_some_and(|c| timing::is_check_lazy(c, checks))
+            .and_then(|c| timing::is_check_lazy(c, checks))
+            .is_some()
 }
 
 #[cfg(test)]

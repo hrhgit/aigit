@@ -113,7 +113,10 @@ fn failed_check_blocks_turn_end_and_delivers_notice_once_on_next_edit() {
 
     let fail_reply = fail_bash(&scene, "a", "s1", "cargo test");
     assert!(Scene::said(&fail_reply).is_empty(), "{fail_reply}");
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
     assert!(scene.queue().is_empty());
 
     // TurnEnd does not land and does not force-continue the agent.
@@ -171,7 +174,10 @@ fn failed_check_blocks_signal4_and_signal5_and_agy_delivers_once_at_pre_invocati
     agy_edit(&scene, CONV, "e1", "src/lib.rs", "pub fn red() {}\n");
     agy_run_command(&scene, CONV, 2, "cargo test -p aigit-agent", 1);
     assert!(scene.queue().is_empty());
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
 
     // Signal 5 (idleSteps = 3 reads): must not land.
     agy_pre_inv(&scene, CONV, 2);
@@ -253,7 +259,10 @@ fn commit_after_failed_check_lands_and_next_unchecked_change_lands_at_turn_end()
     // earlier `last_landed` already exists) must stay blocked at TurnEnd.
     scene.edit("a", "s1", "src/lib.rs", "pub fn broken_again() {}\n");
     fail_bash(&scene, "a", "s1", "cargo test");
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
     let before_stop = scene.queue().len();
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
     assert_eq!(
@@ -357,7 +366,10 @@ fn failed_check_persists_across_session_switch_with_and_without_session_end() {
 
     // Session 2 opens and runs only read-only commands + TurnEnd: must still NOT land.
     scene.session_start("a", "s2");
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
     for _ in 0..3 {
         assert!(Scene::said(&scene.read("a", "s2")).is_empty());
     }
@@ -381,7 +393,10 @@ fn failed_check_persists_across_session_switch_with_and_without_session_end() {
         "SessionStart",
         &agy_base(&scene.dir("a"), "s3", "SessionStart"),
     );
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
     agy_read(&scene, "s3", "r1", "f.txt");
     agy_stop(&scene, "s3");
     assert!(
@@ -413,10 +428,11 @@ fn stale_background_check_pass_does_not_clear_newer_version_failure() {
         &agy_base(&dir, CONV, "SessionStart"),
     );
 
-    // v1 edited, background check 1 starts on v1.
+    // v1 edited, background check 1 starts on v1 (same check kind as v2's failure
+    // so only the stale-version guard prevents it from clearing v2's failure).
     agy_pre_inv(&scene, CONV, 1);
     agy_edit(&scene, CONV, "e1", "src/lib.rs", "pub fn v1() {}\n");
-    let args1 = json!({"CommandLine": "cargo clippy", "WaitMsBeforeAsync": 10000});
+    let args1 = json!({"CommandLine": "cargo test", "WaitMsBeforeAsync": 10000});
     let mut pre1 = agy_base(&dir, CONV, "PreToolUse");
     pre1["stepIndex"] = json!(2);
     pre1["toolCall"] = json!({"id": "call-2", "name": "run_command", "args": args1});
@@ -426,7 +442,10 @@ fn stale_background_check_pass_does_not_clear_newer_version_failure() {
     // While check 1 is still running, agent edits v2 and runs a check on v2 that fails.
     agy_edit(&scene, CONV, "e3", "src/lib.rs", "pub fn v2_bad() {}\n");
     agy_run_command(&scene, CONV, 4, "cargo test", 1);
-    assert_eq!(scene.state("a")["landing"]["check_failed"], json!(true));
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
 
     // Now the stale check 1 (which started on v1 != v2) finishes with exit 0:
     // must NOT clear `check_failed` or land v2.
@@ -439,7 +458,7 @@ fn stale_background_check_pass_does_not_clear_newer_version_failure() {
 
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
-        json!(true),
+        json!(["cargo test"]),
         "stale background check on v1 must not clear check_failed on v2"
     );
     assert!(scene.queue().is_empty());
