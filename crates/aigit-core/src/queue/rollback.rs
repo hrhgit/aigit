@@ -58,7 +58,7 @@ pub(crate) fn prepare_enqueue(
             short(upto),
             short(&main)
         );
-        return Err(Error::new("main_moved", text).with(json!({"upto": upto, "main": main})));
+        return Err(Error::new("upto_stale", text).with(json!({"upto": upto, "main": main})));
     }
     let Some(target) = store.git.rev(to)? else {
         return err("not_found", format!("没有提交 {to}"));

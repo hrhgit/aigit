@@ -374,6 +374,7 @@ fn answered(
                 let detail = json!({
                     "attempts": e.attempts + 1,
                     "message": "主干一直在变，试了多次都没赶上",
+                    "infra": true,
                 });
                 finish(store, e, "rejected", "main_moved", detail)?;
             } else {
