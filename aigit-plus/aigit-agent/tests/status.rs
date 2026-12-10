@@ -141,9 +141,10 @@ fn count_pending_in_state(state: &Value) -> usize {
 }
 
 /// A `caught-up` note hung in `inbox.notes` is still delivered on the next turn
-/// when the agent touches that file, so `aigit agent status` (both `--json`
-/// `held` and text count) must match the number of pending notes in the state
-/// file even after the turn ends idle or stays quiet past `alarmAfter`.
+/// when the agent touches that file, so `dirs[].held` and text counts always
+/// reflect the state file, while top-level `held` (forwarded to `aigit status`)
+/// omits `caught-up` notes of dormant directories until the directory wakes up
+/// for a new turn.
 #[test]
 fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_delivery() {
     let scene = Scene::new("status-state-consistency", &["a", "b"]);
@@ -166,10 +167,33 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
     scene.settle();
     assert_eq!(scene.state("a")["session"]["idle"]["state"], "idle");
 
-    // Wait past `alarmAfter` (1s) so `is_idle_without_work` would also trigger by time.
+    // Wait past `alarmAfter` (1s) so `is_idle_without_work` also triggers by time.
     std::thread::sleep(std::time::Duration::from_secs(2));
 
-    // Also attach a second pending note via `tell` on `g.txt` -> 2 pending notes in state file.
+    // Dormant directory with only `caught-up`: `dirs[].held` and text report 1,
+    // while top-level `held` (for `aigit status`) is empty.
+    assert_eq!(count_pending_in_state(&scene.state("a")), 1);
+    let dir_held_1 = undelivered(&scene, "a");
+    assert_eq!(dir_held_1.len(), 1, "dir held={dir_held_1:?}");
+    assert_eq!(dir_held_1[0]["key"], "caught-up");
+    let txt_only_cu = run_status_text(&scene, "a");
+    assert!(
+        txt_only_cu.contains("1 条话没送"),
+        "text status must report 1 pending note in state file:\n{txt_only_cu}"
+    );
+    let full_idle = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        full_idle["held"].as_array().unwrap().is_empty(),
+        "top-level held must omit dormant dir caught-up: {full_idle}"
+    );
+    let plugin_idle = run_plugin_status(&scene, "a");
+    assert!(
+        plugin_idle["held"].as_array().unwrap().is_empty(),
+        "plugin-mode top-level held must omit dormant dir caught-up: {plugin_idle}"
+    );
+
+    // Attach a `tell` note on `g.txt` -> 2 pending in state & `dirs[].held`,
+    // while top-level `held` only carries the `tell` note (still omits dormant `caught-up`).
     scene.agent(
         &scene.dir("a"),
         &[
@@ -189,15 +213,52 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
     assert_eq!(held.len(), pending_in_file, "held={held:?}");
     assert!(
         held.iter().any(|h| h["key"] == "caught-up"),
-        "idle status must still report caught-up stored in inbox.notes: {held:?}"
+        "dirs[].held must still report caught-up stored in inbox.notes: {held:?}"
     );
     let txt = run_status_text(&scene, "a");
     assert!(
         txt.contains("2 条话没送"),
         "text status must match state file pending count (2):\n{txt}"
     );
+    let top_with_tell = run_plugin_status(&scene, "a");
+    let top_keys: Vec<&str> = top_with_tell["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|h| h["key"].as_str())
+        .collect();
+    assert_eq!(
+        top_keys,
+        vec!["extra-note"],
+        "dormant top-level held must keep tell note and omit caught-up: {top_with_tell}"
+    );
 
-    // Next turn: touching `f.txt` still delivers `caught-up`, dropping count from 2 to 1.
+    // Start a new turn on an unrelated file -> directory is no longer dormant,
+    // so top-level `held` now includes `caught-up` as well.
+    scene.read_file("a", "sa", "g.txt");
+    assert!(
+        scene.state("a")["session"]["idle"].is_null(),
+        "new turn must clear idle state: {}",
+        scene.state("a")
+    );
+    for (label, val) in [
+        ("full", scene.agent(&scene.repo, &["status", "--json"])),
+        ("plugin", run_plugin_status(&scene, "a")),
+    ] {
+        let keys: Vec<&str> = val["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|h| h["key"].as_str())
+            .collect();
+        assert_eq!(keys.len(), 2, "{label} active top-level held={val}");
+        assert!(
+            keys.contains(&"caught-up") && keys.contains(&"extra-note"),
+            "{label} active top-level held must include caught-up: {val}"
+        );
+    }
+
+    // Touching `f.txt` delivers `caught-up`, dropping counts from 2 to 1 everywhere.
     let said = Scene::said(&scene.edit("a", "sa", "f.txt", "one\nfrom b\nthree\nedit a\n"));
     assert!(
         said.contains("刚被主干的新内容改过"),
@@ -205,6 +266,13 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
     );
     assert_eq!(count_pending_in_state(&scene.state("a")), 1);
     assert_eq!(undelivered(&scene, "a").len(), 1);
+    assert_eq!(
+        run_plugin_status(&scene, "a")["held"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let txt1 = run_status_text(&scene, "a");
     assert!(
         txt1.contains("1 条话没送"),
@@ -215,9 +283,61 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
     scene.session_end("a", "sa");
     assert_eq!(count_pending_in_state(&scene.state("a")), 0);
     assert!(undelivered(&scene, "a").is_empty());
+    assert!(
+        run_plugin_status(&scene, "a")["held"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let txt0 = run_status_text(&scene, "a");
     assert!(
         txt0.contains("0 条话没送"),
         "text status must drop to 0 after SessionEnd:\n{txt0}"
     );
+}
+
+#[test]
+fn dormant_dir_landing_rejection_stays_in_top_level_held() {
+    let scene = Scene::new("status-dormant-rejected", &["a"]);
+    scene.config("aigit-agent.wake", "false");
+    scene.pre_land("echo 'check failed' >&2; exit 1");
+
+    scene.session_start("a", "sa");
+    scene.edit("a", "sa", "f.txt", "rejected change\n");
+    // `stop_hook_active = true` records the boundary rejection without blocking
+    // delivery, leaving `land-failed:<entry>` pending while the session goes idle.
+    let _ = scene.stop("a", "sa", Some(0), true);
+    scene.settle();
+    // End the session so the directory is dormant (`session.ended` is set) while
+    // the todo `land-failed:<entry>` stays pending for the next session.
+    scene.session_end("a", "sa");
+    assert!(
+        scene.state("a")["session"]["ended"].is_u64(),
+        "session must be ended (dormant): {}",
+        scene.state("a")
+    );
+
+    let dir_held = undelivered(&scene, "a");
+    assert!(
+        dir_held.iter().any(|h| {
+            h["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("land-failed:"))
+        }),
+        "dirs[].held must keep land-failed todo: {dir_held:?}"
+    );
+    for (label, val) in [
+        ("full", scene.agent(&scene.repo, &["status", "--json"])),
+        ("plugin", run_plugin_status(&scene, "a")),
+    ] {
+        let top = val["held"].as_array().unwrap();
+        assert!(
+            top.iter().any(|h| {
+                h["key"]
+                    .as_str()
+                    .is_some_and(|k| k.starts_with("land-failed:"))
+            }),
+            "{label} top-level held must still keep dormant dir's land-failed todo: {val}"
+        );
+    }
 }

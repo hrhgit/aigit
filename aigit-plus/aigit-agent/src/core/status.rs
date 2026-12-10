@@ -6,6 +6,7 @@
 //! directories that read or wrote the given paths.
 
 use super::alarms;
+use super::caught_up;
 use super::config::Config;
 use super::footprint::{self, Footprint};
 use super::note::CORE;
@@ -40,6 +41,66 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         Err(e) => return failure("config", e),
     };
     let data = place.data();
+    let (states, corrupt, corrupt_since) = scan_states(&data);
+    let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
+    let views = fetch_kernel_views(&place, &states, fast_plugin);
+    let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
+    let entries: Vec<DirReport> = if fast_plugin {
+        states
+            .iter()
+            .map(|s| dir_json(&place, s, view_of(s), None))
+            .collect()
+    } else {
+        let prints = footprint::of_all(&place, &states);
+        states
+            .iter()
+            .zip(&prints)
+            .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
+            .map(|(s, f)| dir_json(&place, s, view_of(s), Some(f)))
+            .collect()
+    };
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    // Place the caller's own work directory first in top-level `alarms`/`held`
+    // so `aigit status` (which caps displayed alarms) always shows local alarms
+    // before sibling worktrees.
+    if entries.len() > 1
+        && entries.iter().any(|e| {
+            e.json["alarms"].as_array().is_some_and(|a| !a.is_empty()) || !e.top_held.is_empty()
+        })
+    {
+        order.sort_by_key(|&i| {
+            let p = entries[i].json["dir"].as_str().unwrap_or("");
+            let is_cur =
+                p == place.root.to_string_lossy() || place::same_dir(Path::new(p), &place.root);
+            (!is_cur, i)
+        });
+    }
+    let mut all_alarms = Vec::new();
+    let mut all_undelivered = Vec::new();
+    for i in order {
+        let entry = &entries[i];
+        let dir_path = entry.json["dir"].clone();
+        for alarm in entry.json["alarms"].as_array().into_iter().flatten() {
+            let mut item = alarm.clone();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("dir".to_string(), dir_path.clone());
+            }
+            all_alarms.push(item);
+        }
+        all_undelivered.extend(entry.top_held.iter().cloned());
+    }
+    if corrupt > 0 {
+        all_alarms.push(json!({
+            "kind": "corrupt_state",
+            "text": format!("{corrupt} 个状态文件损坏，下次 hook 会自动重建"),
+            "since": corrupt_since.unwrap_or_else(now),
+        }));
+    }
+    let dirs: Vec<Value> = entries.into_iter().map(|e| e.json).collect();
+    json!({"ok": true, "installed": installed, "dirs": dirs, "alarms": all_alarms, "held": all_undelivered})
+}
+
+fn scan_states(data: &Path) -> (Vec<DirState>, usize, Option<u64>) {
     // Read-only: event updates (`main`, conflicts, finished landings, queue
     // alarms) are already persisted by `on-event` and hooks, so `status` never
     // spawns per-directory refreshes. Uses the single `scan_all` read path:
@@ -49,7 +110,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
     let mut states = Vec::new();
     let mut corrupt = 0usize;
     let mut corrupt_since: Option<u64> = None;
-    for entry in state::scan_all(&data) {
+    for entry in state::scan_all(data) {
         match entry.result {
             Ok(ReadResult::Ok(st)) => {
                 if Path::new(&st.dir).is_dir() {
@@ -67,64 +128,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         }
     }
     states.sort_by(|a, b| a.dir.cmp(&b.dir));
-    let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
-    let views = fetch_kernel_views(&place, &states, fast_plugin);
-    let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
-    let dirs: Vec<Value> = if fast_plugin {
-        states
-            .iter()
-            .map(|s| dir_json(&place, s, view_of(s), None))
-            .collect()
-    } else {
-        let prints = footprint::of_all(&place, &states);
-        states
-            .iter()
-            .zip(&prints)
-            .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
-            .map(|(s, f)| dir_json(&place, s, view_of(s), Some(f)))
-            .collect()
-    };
-    let mut order: Vec<usize> = (0..dirs.len()).collect();
-    // Place the caller's own work directory first in top-level `alarms`/`held`
-    // so `aigit status` (which caps displayed alarms) always shows local alarms
-    // before sibling worktrees.
-    if dirs.len() > 1
-        && dirs.iter().any(|d| {
-            d["alarms"].as_array().is_some_and(|a| !a.is_empty())
-                || d["held"].as_array().is_some_and(|h| !h.is_empty())
-        })
-    {
-        order.sort_by_key(|&i| {
-            let p = dirs[i]["dir"].as_str().unwrap_or("");
-            let is_cur =
-                p == place.root.to_string_lossy() || place::same_dir(Path::new(p), &place.root);
-            (!is_cur, i)
-        });
-    }
-    let mut all_alarms = Vec::new();
-    let mut all_undelivered = Vec::new();
-    for i in order {
-        let dir = &dirs[i];
-        let dir_path = dir["dir"].clone();
-        for alarm in dir["alarms"].as_array().into_iter().flatten() {
-            let mut item = alarm.clone();
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("dir".to_string(), dir_path.clone());
-            }
-            all_alarms.push(item);
-        }
-        for item in dir["held"].as_array().into_iter().flatten() {
-            all_undelivered.push(item.clone());
-        }
-    }
-    if corrupt > 0 {
-        all_alarms.push(json!({
-            "kind": "corrupt_state",
-            "text": format!("{corrupt} 个状态文件损坏，下次 hook 会自动重建"),
-            "since": corrupt_since.unwrap_or_else(now),
-        }));
-    }
-    json!({"ok": true, "installed": installed, "dirs": dirs, "alarms": all_alarms, "held": all_undelivered})
+    (states, corrupt, corrupt_since)
 }
 
 fn is_installed(place: &Place) -> Result<bool, String> {
@@ -158,9 +162,9 @@ fn is_installed(place: &Place) -> Result<bool, String> {
 
 /// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.
 /// In `AIGIT_IN_PLUGIN_STATUS=1` fast mode, only queries the kernel when some
-/// directory with an open change is ended, idle, has an env-fault entry, or
-/// has a pending landing-failure/reverted note so active worktrees stay O(0)
-/// git subprocesses.
+/// directory with an open change is ended, idle, has an env-fault entry, has a
+/// dormant `caught-up` candidate, or has a pending landing-failure/reverted
+/// note so active worktrees stay O(0) git subprocesses.
 fn fetch_kernel_views(
     place: &Place,
     states: &[DirState],
@@ -170,6 +174,8 @@ fn fetch_kernel_views(
         return None;
     }
     if fast_plugin {
+        let t = now();
+        let mut alarm_after: Option<u64> = None;
         let needs_check = states.iter().any(|s| {
             if !s.landing.reverted.is_empty()
                 || s.inbox.notes.iter().any(|w| {
@@ -183,9 +189,22 @@ fn fetch_kernel_views(
             if s.repo.change.is_none() {
                 return false;
             }
-            s.session.ended.is_some()
+            if s.session.ended.is_some()
                 || s.session.idle.is_idle()
                 || s.landing.reported_env_entry.is_some()
+            {
+                return true;
+            }
+            let has_caught_up = s
+                .inbox
+                .notes
+                .iter()
+                .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
+            if !has_caught_up {
+                return false;
+            }
+            let lim = *alarm_after.get_or_insert_with(|| Config::load_for(place).alarm_after);
+            lim > 0 && s.session.last_hook > 0 && t.saturating_sub(s.session.last_hook) >= lim
         });
         if !needs_check {
             return None;
@@ -196,22 +215,48 @@ fn fetch_kernel_views(
         .map(|resp| LandingView::from_dirs_status(&resp).0)
 }
 
+struct DirReport {
+    json: Value,
+    top_held: Vec<Value>,
+}
+
+struct Undelivered {
+    /// Every pending note stored in this directory's state file (`dirs[].held`).
+    all: Vec<Value>,
+    /// Subset forwarded to top-level `held` (and thus `aigit status`): skips
+    /// `caught-up` notes of dormant directories (ended session or idle without
+    /// work) while keeping todos, `tell` notes, and active-dir `caught-up`.
+    top: Vec<Value>,
+}
+
 /// Undelivered notes, the core's and other plugins', with whose they are
 /// (`owner`: `null` nobody's yet, `""` the main agent, else a subagent).
 /// `reason` is `unconfirmed` while notes wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
 /// else `waiting`. Emitted under the fixed JSON key `"held"`.
-fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) -> Vec<Value> {
+fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) -> Undelivered {
     if !s.inbox.notes.iter().any(|w| !w.finished()) {
-        return Vec::new();
+        return Undelivered {
+            all: Vec::new(),
+            top: Vec::new(),
+        };
     }
+    let has_caught_up = s
+        .inbox
+        .notes
+        .iter()
+        .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
+    let dormant_caught_up = has_caught_up
+        && (s.session.ended.is_some()
+            || s.is_idle_without_work(view, t, || Config::load_for(place).alarm_after));
     let wait = if s.inbox.notes.iter().any(|w| s.awaits(w)) {
         Config::load_for(place).wait
     } else {
         Default::default()
     };
     let workdir = Path::new(&s.dir);
-    let mut out = Vec::new();
+    let mut all = Vec::new();
+    let mut top = Vec::new();
     for w in &s.inbox.notes {
         if w.finished()
             || outcome::is_stale_landing_note(w, view)
@@ -234,7 +279,7 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
         } else {
             "waiting"
         };
-        out.push(json!({
+        let item = json!({
             "dir": s.dir,
             "key": note.key,
             "todo": note.todo,
@@ -247,9 +292,13 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
             "version": note.version(),
             "main": note.main(),
             "checking": note.checking(),
-        }));
+        });
+        if !(dormant_caught_up && w.from == CORE && caught_up::is_key(&w.key)) {
+            top.push(item.clone());
+        }
+        all.push(item);
     }
-    out
+    Undelivered { all, top }
 }
 
 fn dir_json(
@@ -257,7 +306,7 @@ fn dir_json(
     s: &DirState,
     view: Option<&LandingView>,
     print: Option<&Footprint>,
-) -> Value {
+) -> DirReport {
     let t = now();
     let undelivered_list = undelivered(place, s, view, t);
     let alarms: Vec<Value> = alarms::compute(s, view, t, || Config::load_for(place).alarm_after)
@@ -296,25 +345,28 @@ fn dir_json(
         ),
         None => (None, None, None, None),
     };
-    json!({
-        "dir": s.dir,
-        "session": s.session.id,
-        "session_ended": s.session.ended,
-        "last_hook": s.session.last_hook,
-        "idle": s.session.idle.since(),
-        "woken": woken,
-        "held": undelivered_list,
-        "alarms": alarms,
-        "blocked": s.repo.blocked,
-        "main_conflict": conflict,
-        "landing": landing,
-        "rejected": rejected,
-        "recovered": s.recovered,
-        "read": read,
-        "read_error": read_error,
-        "wrote": wrote,
-        "wrote_error": wrote_error,
-    })
+    DirReport {
+        json: json!({
+            "dir": s.dir,
+            "session": s.session.id,
+            "session_ended": s.session.ended,
+            "last_hook": s.session.last_hook,
+            "idle": s.session.idle.since(),
+            "woken": woken,
+            "held": undelivered_list.all,
+            "alarms": alarms,
+            "blocked": s.repo.blocked,
+            "main_conflict": conflict,
+            "landing": landing,
+            "rejected": rejected,
+            "recovered": s.recovered,
+            "read": read,
+            "read_error": read_error,
+            "wrote": wrote,
+            "wrote_error": wrote_error,
+        }),
+        top_held: undelivered_list.top,
+    }
 }
 
 /// The same, for people.

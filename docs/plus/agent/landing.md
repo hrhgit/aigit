@@ -102,7 +102,9 @@
 
 ## 主干并入与队列告警
 
-- **主干自动并入（`caught_up`）**：按 `(agent, 路径)` 合并挂 `caught-up` 附注，详见 [delivery.md](delivery.md)。
+- **主干自动并入（`caught_up`）**：按 `(agent, 路径)` 合并挂 `caught-up` 附注，休眠判断与
+  `status` 顶层 `held` 过滤共用 `DirState::is_idle_without_work`，详见 [delivery.md](delivery.md)
+  与 [state.md](state.md)。
 - **队列告警（`queue_alarms`）**：不再订阅 `queue_alarm` 事件，改为在 hook 刷新时读取
   `aigit status --json` 的 `queue_alarms`，给所属工作目录挂不阻断的 `queue-alarm:<entry>`
   附注，用普通 git/代码措辞说明等待时长与瓶颈，条目结束后自动撤回。排队超时不再单独

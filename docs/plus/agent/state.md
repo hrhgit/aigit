@@ -87,7 +87,10 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 - `--json` 顶层输出 `ok`、`installed`、`dirs`、`alarms`、`held`（当前目录优先）。
   - JSON 字段 **`"held"`** 表示还没交出去的话（代码里叫 `undelivered`，与内核目录占锁
     `hold` 区分；字段名保持 `"held"` 不改）；列 `held` 前按对应工作目录核对核心附注路径，
-    工作目录里已不存在的路径去掉，路径全没了的核心附注整条省略。
+    工作目录里已不存在的路径去掉，路径全没了的核心附注整条省略。`dirs[].held`（及文字
+    输出里的“N 条话没送”）如实列出状态文件里全部待送的话；顶层 `held`（供 `aigit status`
+    转述）只收还有人会来听的话，跳过休眠目录（会话已结束或 `is_idle_without_work`）里的
+    `caught-up` 附注，其余待办与 `tell` 附注照旧收入。
   - 每目录新增 **`"rejected"`** 字段（`{entry, version, reason, infra}` 或 `null`），
     直接展示最新版本的当前被拒（含尚未到边界挂入 `held` 的中途被拒）；文字模式同样输出。
   - 目录警报带 `dir`，插件**不再**给 `text` 拼 `目录 <名>：` 前缀（由内核 `aigit status`
