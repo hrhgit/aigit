@@ -147,6 +147,12 @@ fn rebase_fork(
     if seen == Some(main) {
         return Ok(None);
     }
+    // A concurrent `mirror::intake` may have already merged `head` into `main`
+    // before `post-commit` took `branch.lock`: never replay an already-ingested
+    // commit on top of its own merge.
+    if center.git.is_ancestor(head, main)? {
+        return Ok(None);
+    }
     let Some(fork) = center.git.merge_base(parent, main)? else {
         return Ok(None);
     };

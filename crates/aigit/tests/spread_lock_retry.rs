@@ -231,3 +231,217 @@ fn spread_does_not_busy_spin_while_workdir_lock_stays_held() {
     assert_eq!(lab.line(&w2, "f.txt", 2), "two");
     assert_eq!(spread_seen(&lab).as_deref(), Some(m1.as_str()));
 }
+
+/// While a runner already skipped `w2` (`CommandBusy`) and is about to exit
+/// holding `runner.lock`, `w2`'s `status` finishes, releases `aigit-work.lock`,
+/// and calls `kick_runner()`. The kick must NOT be lost: the runner re-checks
+/// after releasing `runner.lock` and catches `w2` up to `m1`.
+#[test]
+fn spread_skipped_lock_unlock_while_runner_holds_lock_is_not_lost() {
+    let lab = Lab::new("spread-kick-race");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    let start = lab.main();
+    let status_gate = lab.root.join("gate-status");
+    let spread_gate = lab.root.join("gate-spread");
+    fs::create_dir_all(&status_gate).unwrap();
+    fs::create_dir_all(&spread_gate).unwrap();
+    let status_pause = format!("report={}", status_gate.display());
+    let spread_pause = format!("spread_before_seen={}", spread_gate.display());
+
+    let m1 = std::thread::scope(|s| {
+        let looking = s.spawn(|| {
+            lab.run(
+                &w2,
+                &["status"],
+                &[("AIGIT_TEST_PAUSE", status_pause.as_str())],
+                None,
+            )
+        });
+        let _rel_status = ReleaseGate(&status_gate);
+        lab.wait_until("status holds w2 aigit-work.lock", || {
+            status_gate.join("reached").exists() || looking.is_finished()
+        });
+        assert!(status_gate.join("reached").exists());
+
+        lab.set_line(&w1, "f.txt", 2, "two");
+        lab.quiet(&w1, &["land", "--no-wait"]);
+        let m1 = lab.main();
+
+        let runner = s.spawn(|| {
+            lab.run_timeout(
+                &repo,
+                &["queue", "run"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", spread_pause.as_str()),
+                ],
+                None,
+                WAIT_LIMIT,
+            )
+        });
+        let _rel_spread = ReleaseGate(&spread_gate);
+        lab.wait_until(
+            "runner paused at spread_before_seen after skipping w2",
+            || spread_gate.join("reached").exists() || runner.is_finished(),
+        );
+        assert!(
+            spread_gate.join("reached").exists(),
+            "pause point spread_before_seen was never reached"
+        );
+        assert_eq!(head(&lab, &w2), start, "w2 was skipped by pass 1");
+
+        // Release `status` while runner STILL holds `runner.lock`: `status` drops
+        // `aigit-work.lock` and calls `kick_runner()`, leaving `runner.kick`.
+        drop(_rel_status);
+        let st = looking.join().unwrap();
+        assert_eq!(st.code, 0, "{} {}", st.out, st.err);
+
+        // Release pass 1 and let pass 2 (triggered by `runner.kick`) pass the gate too.
+        let _ = fs::remove_file(spread_gate.join("reached"));
+        fs::write(spread_gate.join("go"), "").unwrap();
+        lab.wait_until("runner re-entered spread pass 2 after kick", || {
+            spread_gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(
+            spread_gate.join("reached").exists(),
+            "runner must loop for pass 2 after kick while holding runner.lock"
+        );
+        drop(_rel_spread);
+        let run = runner.join().unwrap();
+        assert_eq!(run.code, 0, "{} {}", run.out, run.err);
+        let mut dirs = brought(&run.json);
+        dirs.sort();
+        assert_eq!(dirs, ["w1", "w2"], "{}", run.out);
+        m1
+    });
+
+    assert_eq!(head(&lab, &w2), m1);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    assert_eq!(spread_seen(&lab).as_deref(), Some(m1.as_str()));
+}
+
+/// A new `pre-land`-gated landing enqueued (with runner kicking enabled) while
+/// an active runner is already in `spread` must not be orphaned when that runner
+/// exits: `runner.kick` makes the runner loop in-process and process it.
+#[test]
+fn queue_entry_enqueued_during_spread_is_processed_without_lost_wakeup() {
+    let lab = Lab::new("spread-enqueue-kick");
+    let repo = lab.repo();
+    lab.hook("cat > /dev/null; exit 0");
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+    lab.set_line(&w1, "f.txt", 2, "two");
+    lab.quiet(&w1, &["land", "--no-wait"]);
+
+    let gate = lab.root.join("gate-spread");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("spread={}", gate.display());
+
+    let e2_id = std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run_timeout(
+                &repo,
+                &["queue", "run"],
+                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                None,
+                WAIT_LIMIT,
+            )
+        });
+        let _rel = ReleaseGate(&gate);
+        lab.wait_until("runner entered spread after landing w1", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(gate.join("reached").exists());
+
+        // Enqueue w2 with runner kicking enabled while `runner.lock` is held.
+        lab.write(&w2, "g.txt", "from w2\n");
+        let enq = lab.ok(&w2, &["land", "--no-wait"]);
+        assert_eq!(enq["entry"]["state"], "queued", "{enq}");
+        let id = enq["entry"]["entry"].as_i64().unwrap();
+
+        let _ = fs::remove_file(gate.join("reached"));
+        fs::write(gate.join("go"), "").unwrap();
+        lab.wait_until("runner processed w2 and entered second spread", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        if gate.join("reached").exists() {
+            let _ = fs::remove_file(gate.join("reached"));
+            fs::write(gate.join("go"), "").unwrap();
+        }
+        drop(_rel);
+        let run = runner.join().unwrap();
+        assert_eq!(run.code, 0, "{} {}", run.out, run.err);
+        assert_eq!(run.json["processed"], 2, "{}", run.out);
+        id
+    });
+
+    assert_eq!(lab.entry(e2_id)["state"], "landed");
+    assert_eq!(lab.on_main("g.txt"), "from w2");
+    assert_eq!(head(&lab, &w1), lab.main());
+    assert_eq!(head(&lab, &w2), lab.main());
+}
+
+/// A transient `index.lock` (e.g. concurrent `git status --porcelain`) during
+/// `spread`'s `finalize` (`reset_index`) must retry briefly instead of leaving
+/// `merging` stuck on disk or recording a permanent `catch_up_error`.
+#[test]
+fn transient_index_lock_during_spread_finalize_retries_and_clears_merging() {
+    let lab = Lab::new("spread-index-lock-retry");
+    let repo = lab.repo();
+    let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
+
+    lab.no_follow();
+    lab.set_line(&w1, "f.txt", 2, "two");
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    let m1 = lab.main();
+    assert_eq!(head(&lab, &w1), m1);
+
+    lab.git(&repo, &["config", "aigit.follow", "true"]);
+    let gate = lab.root.join("gate-finalize");
+    fs::create_dir_all(&gate).unwrap();
+    let pause = format!("catch_up_before_finalize={}", gate.display());
+    let w2_gitdir = std::path::PathBuf::from(lab.git(&w2, &["rev-parse", "--absolute-git-dir"]));
+    let idx_lock = w2_gitdir.join("index.lock");
+
+    std::thread::scope(|s| {
+        let runner = s.spawn(|| {
+            lab.run_timeout(
+                &repo,
+                &["queue", "run"],
+                &[
+                    ("AIGIT_NO_RUNNER", "1"),
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                ],
+                None,
+                WAIT_LIMIT,
+            )
+        });
+        let _rel = ReleaseGate(&gate);
+        lab.wait_until("spread paused right before finalize", || {
+            gate.join("reached").exists() || runner.is_finished()
+        });
+        assert!(
+            gate.join("reached").exists(),
+            "pause point catch_up_before_finalize was never reached"
+        );
+
+        // Hold `index.lock` briefly across the start of `reset_index`, then release.
+        fs::write(&idx_lock, "").unwrap();
+        drop(_rel);
+        std::thread::sleep(Duration::from_millis(40));
+        fs::remove_file(&idx_lock).unwrap();
+
+        let run = runner.join().unwrap();
+        assert_eq!(run.code, 0, "{} {}", run.out, run.err);
+        assert_eq!(brought(&run.json), ["w2"], "{}", run.out);
+    });
+
+    assert_eq!(head(&lab, &w2), m1);
+    assert_eq!(lab.status(&w2), "");
+    assert_eq!(lab.line(&w2, "f.txt", 2), "two");
+    let st = lab.quiet(&w2, &["status"]);
+    assert!(st["catch_up_error"].is_null(), "{st}");
+    assert!(st["merging"].is_null(), "{st}");
+    assert_eq!(spread_seen(&lab).as_deref(), Some(m1.as_str()));
+}

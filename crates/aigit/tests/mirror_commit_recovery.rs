@@ -439,3 +439,50 @@ fn linked_worktree_on_main_shares_the_hook() {
     assert_eq!(lab.line(&wt, "f.txt", 2), "two");
     assert_eq!(lab.status(&wt), "");
 }
+
+// 并发 mirror::intake 已经把 main 分支提交并进主干时，后拿到锁的 main-hook 不能把它重放成重复提交。
+#[test]
+fn main_hook_skips_commit_already_merged_into_main() {
+    let (lab, start, landing) = ahead_lab("mh-already-merged");
+    let repo = lab.repo();
+
+    // Commit on `main` while main-hook is temporarily suppressed (simulating git
+    // moving `refs/heads/main` before post-commit acquires `branch.lock`).
+    lab.git(&repo, &["config", "aigit.mainHook", "false"]);
+    lab.write(&repo, "own.txt", "own\n");
+    lab.git(&repo, &["add", "own.txt"]);
+    lab.git(&repo, &["commit", "-q", "-m", "plain commit"]);
+    let plain = lab.branch_main();
+    assert_eq!(parents(&lab, &plain), [start.as_str()]);
+
+    // Simulate concurrent `op: "advance"` having moved `refs/aigit/main` to
+    // `merge(landing, plain)` before updating `branch_seen` (which stays at `start`).
+    let tree = lab.git(&repo, &["rev-parse", &format!("{plain}^{{tree}}")]);
+    let merged_main = lab.git(
+        &repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &landing,
+            "-p",
+            &plain,
+            "-m",
+            "aigit: 并入分支 main 上的提交",
+        ],
+    );
+    lab.git(&repo, &["update-ref", MAIN, &merged_main, &landing]);
+    assert_eq!(parents(&lab, &merged_main), [landing, plain.clone()]);
+
+    // Now `aigit main-hook` runs: must skip because `plain` is already an ancestor of `main`.
+    lab.git(&repo, &["config", "--unset", "aigit.mainHook"]);
+    let hook = lab.run(&repo, &["main-hook"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(hook.code, 0, "{} {}", hook.out, hook.err);
+    assert_eq!(hook.json["action"], "skip", "{}", hook.out);
+    assert_eq!(
+        lab.branch_main(),
+        plain,
+        "main-hook must not replay a commit already merged into refs/aigit/main"
+    );
+    assert_eq!(lab.main(), merged_main);
+}

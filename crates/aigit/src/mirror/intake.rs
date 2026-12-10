@@ -162,23 +162,32 @@ fn run_core_advance(
     match center.ask(req) {
         Ok(ans) => {
             let new_main = ans["main"].as_str().unwrap_or(main).to_string();
+            let mut still_on_branch = true;
             if let Some(_turn) = branch_lock(center, false)? {
-                let (cur_seen, _) = seen_and_note(center)?;
-                let already_told = note_matches_branch(center, branch);
-                // Only warn if `branch_seen` still matches `seen` (another
-                // process has not already handled this rewrite). Warn before
-                // persisting `branch_seen` so a crash in between repeats it.
-                if cur_seen.as_deref() == seen
-                    && !already_told
-                    && let Some(old) = moved_back(center, seen, branch)
-                {
-                    warn_branch_rewritten(center, &old, branch);
-                    failpoint("branch_seen_before_write");
+                let cur_branch = branch_at(center)?;
+                still_on_branch = cur_branch.as_deref() == Some(branch)
+                    || cur_branch
+                        .as_deref()
+                        .is_some_and(|cur| center.git.is_ancestor(branch, cur).unwrap_or(false));
+                if still_on_branch {
+                    let (cur_seen, _) = seen_and_note(center)?;
+                    let already_told = note_matches_branch(center, branch);
+                    // Only warn if `branch_seen` still matches `seen` (another
+                    // process has not already handled this rewrite). Warn before
+                    // persisting `branch_seen` so a crash in between repeats it.
+                    if cur_seen.as_deref() == seen
+                        && !already_told
+                        && let Some(old) = moved_back(center, seen, branch)
+                    {
+                        warn_branch_rewritten(center, &old, branch);
+                        failpoint("branch_seen_before_write");
+                    }
+                    let _ = remember(center, seen, branch);
+                    let _ = forget_note(center);
                 }
-                let _ = remember(center, seen, branch);
-                let _ = forget_note(center);
             }
-            let behind = (new_main != branch).then(|| (new_main, branch.to_string()));
+            let behind =
+                (still_on_branch && new_main != branch).then(|| (new_main, branch.to_string()));
             Ok(Looked { behind })
         }
         Err(e) if e.code == "conflict" => {

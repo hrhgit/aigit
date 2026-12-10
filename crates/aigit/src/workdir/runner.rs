@@ -22,6 +22,11 @@ use std::time::Duration;
 
 /// Exclusive runner lock file inside `<data-dir>`.
 pub const RUNNER_LOCK: &str = "runner.lock";
+/// Wakeup marker written by `kick_runner` BEFORE checking `runner.lock` and
+/// removed by `run_queue` at the start of each pass under `runner.lock`.
+/// Prevents lost wakeups when a landing, enqueue, or workdir unlock kicks while
+/// the active runner is past its work loop and about to release `runner.lock`.
+const RUNNER_KICK: &str = "runner.kick";
 
 /// Default `aigit.reaskAfter` seconds (10 minutes; 0 disables re-asking).
 const DEFAULT_REASK_SECS: u64 = 600;
@@ -33,9 +38,20 @@ pub fn try_runner_lock(data_dir: &Path) -> Result<Option<LockGuard>> {
     LockGuard::try_take(&data_dir.join(RUNNER_LOCK))
 }
 
-/// Whether some runner lives (holds `runner.lock`).
-fn runner_alive(data_dir: &Path) -> bool {
-    lock_at(&data_dir.join(RUNNER_LOCK)).map_or(true, |lock| lock.try_lock().is_err())
+fn mark_kick(data_dir: &Path) {
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(data_dir.join(RUNNER_KICK));
+}
+
+fn clear_kick(data_dir: &Path) {
+    let _ = std::fs::remove_file(data_dir.join(RUNNER_KICK));
+}
+
+fn kick_pending(data_dir: &Path) -> bool {
+    data_dir.join(RUNNER_KICK).exists()
 }
 
 /// Start `aigit queue run` in the background unless `AIGIT_NO_RUNNER` is set or
@@ -44,6 +60,10 @@ fn spawn_runner(common: &Path, data_dir: &Path) {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
+    // Mark kick BEFORE testing `runner.lock`: an active runner that already
+    // finished its work loop will see `runner.kick` after dropping `runner.lock`
+    // and loop in-process instead of dropping the wakeup.
+    mark_kick(data_dir);
     let ready = || try_take(&lock_at(&data_dir.join(RUNNER_LOCK))?);
     match ready() {
         Ok(true) => {}
@@ -202,8 +222,7 @@ pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) {
     } else {
         false
     };
-    let need_spread =
-        !queue_work && needs_spread(center).unwrap_or(false) && !runner_alive(&center.dir);
+    let need_spread = !queue_work && needs_spread(center).unwrap_or(false);
     if !queue_work && !need_spread {
         return;
     }
@@ -234,35 +253,21 @@ fn finish_run_reply(processed: u64, all: Vec<String>) -> (Value, String) {
     (r, format!("处理了 {processed} 个请求{more}"))
 }
 
-/// `aigit queue run`: hold exclusive `runner.lock`, ask `pre-land` checks and
-/// submit verdicts until no checks remain to ask, align `aigit.main`, spread
-/// new main to idle work directories, and run auto git maintenance.
-pub fn run_queue(
+/// Drain askable / due-reask queue entries while `runner.lock` is exported in
+/// `AIGIT_LOCKS`, then unexport and align `aigit.main`. Returns `(processed, aligned_main)`.
+fn drain_queue_loop(
     center: &Center,
-    lock: Option<LockGuard>,
-    initial: AlignResult,
+    lock: &mut LockGuard,
+    lock_path: &Path,
+    reasked: &mut HashSet<(i64, String, String)>,
     after_batch: &dyn Fn(&Center) -> AlignResult,
-) -> Result<(Value, String)> {
-    let lock_path = center.lock_path(RUNNER_LOCK);
-    let mut lock = match lock {
-        Some(g) => g,
-        None => match try_runner_lock(&center.dir)? {
-            Some(g) => g,
-            None => {
-                let r = json!({"running": true, "processed": 0, "brought": []});
-                return Ok((r, "已经有一个处理程序在跑".to_string()));
-            }
-        },
-    };
-    let (mut all, mut skip) = (Vec::<String>::new(), Vec::<PathBuf>::new());
-    record_align(initial, &mut all, &mut skip);
-
-    let mut processed = 0u64;
-    let mut reasked: HashSet<(i64, String, String)> = HashSet::new();
-    exec::sweep(&center.dir, "hook-", Duration::ZERO);
-
+    all: &mut Vec<String>,
+    skip: &mut Vec<PathBuf>,
+) -> Result<(u64, Option<String>)> {
+    let mut batch_processed = 0u64;
+    let mut aligned_main;
     loop {
-        lock.reexport(&lock_path);
+        lock.reexport(lock_path);
         let mut nudged = false;
         loop {
             center.git.rest();
@@ -272,7 +277,7 @@ pub fn run_queue(
                 .git
                 .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
                 .as_secs() as i64;
-            match find_next_work(entries, reask_after, now(), &reasked) {
+            match find_next_work(entries, reask_after, now(), reasked) {
                 Some(QueueWork::Ask {
                     entry,
                     by,
@@ -284,13 +289,13 @@ pub fn run_queue(
                         reasked.insert((id, cand, by.clone()));
                     }
                     if pre_land::ask_and_submit(center, &entry, &by)? {
-                        processed += 1;
+                        batch_processed += 1;
                     }
                     nudged = false;
                 }
                 Some(QueueWork::Nudge) if !nudged => {
                     nudge_pass(center)?;
-                    processed += 1;
+                    batch_processed += 1;
                     nudged = true;
                 }
                 _ => break,
@@ -298,9 +303,10 @@ pub fn run_queue(
         }
         // Unexport `runner.lock` from `AIGIT_LOCKS` before `after_batch` / `spread`
         // so `followCommand` can safely run `queue wait` while the OS lock keeps
-        // other runners out and `runner_alive` true.
+        // other runners out for the runner's full lifetime.
         lock.unexport();
-        record_align(after_batch(center), &mut all, &mut skip);
+        aligned_main = center.git.ref_commit(MAIN).ok().flatten();
+        record_align(after_batch(center), all, skip);
 
         center.git.rest();
         let q = ask(center, json!({"op": "queue", "all": false}))?;
@@ -309,37 +315,127 @@ pub fn run_queue(
             .git
             .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
             .as_secs() as i64;
-        if find_next_work(entries, reask_after, now(), &reasked).is_none() {
+        if find_next_work(entries, reask_after, now(), reasked).is_none() {
             break;
         }
     }
+    Ok((batch_processed, aligned_main))
+}
 
+/// Run up to 8 `spread` rounds while main advances, keeping `aigit.main` aligned
+/// if main moved after `drain_queue_loop`. Returns `(last_spread_main, spread_errored)`.
+fn spread_loop(
+    center: &Center,
+    mut aligned_main: Option<String>,
+    after_batch: &dyn Fn(&Center) -> AlignResult,
+    all: &mut Vec<String>,
+    skip: &mut Vec<PathBuf>,
+) -> (Option<String>, bool) {
+    let mut last_spread_main = None;
+    let mut errored = false;
     for _ in 0..8 {
-        let outcome = match spread(center, &skip) {
+        let outcome = match spread(center, skip) {
             Ok(outcome) => outcome,
             Err(e) => {
                 eprintln!("aigit: 没能把主干带到各个工作目录：{}", e.message);
+                errored = true;
                 break;
             }
         };
         for dir in outcome.brought {
-            push_unique(&mut all, dir);
+            push_unique(all, dir);
         }
-        if outcome.skipped_busy && center.git.ref_commit(MAIN).ok().flatten() == outcome.start_main
-        {
+        if outcome.start_main.is_some() {
+            last_spread_main = outcome.start_main.clone();
+        }
+        let cur_main = center.git.ref_commit(MAIN).ok().flatten();
+        if cur_main != aligned_main {
+            aligned_main = cur_main.clone();
+            record_align(after_batch(center), all, skip);
+        }
+        if outcome.skipped_busy && cur_main == outcome.start_main {
             break;
         }
         if !needs_spread(center).unwrap_or(false) {
             break;
         }
-        if let Some(dir) = after_batch(center).caught_up {
-            push_unique(&mut all, dir.to_string_lossy().into_owned());
+    }
+    (last_spread_main, errored)
+}
+
+/// `aigit queue run`: hold exclusive `runner.lock`, ask `pre-land` checks and
+/// submit verdicts until no checks remain to ask, align `aigit.main`, spread
+/// new main to idle work directories, and run auto git maintenance.
+///
+/// After dropping `runner.lock`, re-checks `runner.kick` (and whether `main`
+/// advanced past the last spread pass) and loops in-process so a concurrent
+/// landing, enqueue, or workdir unlock never loses its wakeup.
+pub fn run_queue(
+    center: &Center,
+    mut initial_lock: Option<LockGuard>,
+    initial: AlignResult,
+    after_batch: &dyn Fn(&Center) -> AlignResult,
+) -> Result<(Value, String)> {
+    let lock_path = center.lock_path(RUNNER_LOCK);
+    let (mut all, mut skip) = (Vec::<String>::new(), Vec::<PathBuf>::new());
+    record_align(initial, &mut all, &mut skip);
+    let mut processed = 0u64;
+    let mut reasked: HashSet<(i64, String, String)> = HashSet::new();
+    let mut first_pass = true;
+
+    loop {
+        let mut lock = match initial_lock.take() {
+            Some(g) => g,
+            None => match try_runner_lock(&center.dir)? {
+                Some(mut g) => {
+                    g.unexport();
+                    g
+                }
+                None => {
+                    if first_pass {
+                        let r = json!({"running": true, "processed": 0, "brought": []});
+                        return Ok((r, "已经有一个处理程序在跑".to_string()));
+                    }
+                    break;
+                }
+            },
+        };
+        // Clear pending kick BEFORE inspecting queue/main/workdirs so any kick
+        // written after this point is observed after `drop(lock)`.
+        clear_kick(&center.dir);
+        if !first_pass {
+            skip.clear();
+        }
+        first_pass = false;
+        exec::sweep(&center.dir, "hook-", Duration::ZERO);
+
+        let (batch_processed, aligned_main) = drain_queue_loop(
+            center,
+            &mut lock,
+            &lock_path,
+            &mut reasked,
+            after_batch,
+            &mut all,
+            &mut skip,
+        )?;
+        processed += batch_processed;
+
+        let (last_spread_main, spread_errored) =
+            spread_loop(center, aligned_main, after_batch, &mut all, &mut skip);
+        if batch_processed > 0 {
+            run_maintenance(center);
+        }
+        drop(lock);
+
+        let kicked = kick_pending(&center.dir);
+        let main_advanced = !kicked
+            && !spread_errored
+            && needs_spread(center).unwrap_or(false)
+            && center.git.ref_commit(MAIN).ok().flatten() != last_spread_main;
+        if !kicked && !main_advanced {
+            break;
         }
     }
-    if processed > 0 {
-        run_maintenance(center);
-    }
-    drop(lock);
     Ok(finish_run_reply(processed, all))
 }
 

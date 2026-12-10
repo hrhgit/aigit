@@ -166,7 +166,9 @@ fn bisect_includes_external_git_commits_on_first_parent_line() {
     assert_eq!(lab.test_run(false)["passed"], true);
 
     let w1 = lab.connect("w1");
-    let _c1 = lab.land_file(&w1, "b/file.txt", "ok-1\n");
+    let c1 = lab.land_file(&w1, "b/file.txt", "ok-1\n");
+    lab.settle();
+    assert_eq!(lab.git(&lab.repo(), &["rev-parse", "refs/heads/main"]), c1);
 
     // Make a plain git commit directly on `main` branch (no Aigit-Change trailer).
     lab.write(&lab.repo(), "a/file.txt", "bad-ext\n");
@@ -373,6 +375,7 @@ fn missing_agent_and_gone_dir_keep_message_in_status() {
     lab.install_mock_agent();
     let w2 = lab.connect("w2");
     let c2 = lab.land_file(&w2, "a/file.txt", "bad again\n");
+    lab.settle();
     lab.git(
         &lab.repo(),
         &["worktree", "remove", "--force", w2.to_str().unwrap()],

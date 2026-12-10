@@ -7,6 +7,13 @@ use aigit_core::platform::failpoint;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
+use std::time::Duration;
+
+/// Backoff delays (ms) when a real-worktree `git read-tree` hits a transient
+/// `index.lock` (e.g. concurrent `git status` refreshing the stat cache).
+/// Total ~255ms: outlasts brief git readers under load without stalling long
+/// if a lock stays held.
+pub(crate) const INDEX_LOCK_BACKOFF_MS: &[u64] = &[5, 10, 20, 40, 80, 100];
 
 /// Result of resetting the worktree's real git index (`read-tree --reset`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,17 +106,34 @@ impl WorkDir {
         }
     }
 
-    /// Reset the real worktree index to `tree`. Detects `index.lock` contention
-    /// by checking for the lock file on disk rather than parsing English stderr.
+    /// Reset the real worktree index to `tree`. Retries briefly on transient
+    /// `index.lock` contention (e.g. concurrent `git status` refreshing the
+    /// stat cache), detecting contention by checking `index.lock` on disk
+    /// (plus immediate retry when a transient lock vanished right before the
+    /// check) rather than parsing localized stderr text.
     pub(crate) fn reset_index(&self, tree: &str) -> Result<IndexReset> {
         self.ensure_worktree()?;
-        let out = self.git.exec(&["read-tree", "--reset", tree], &[], None)?;
-        if out.code == 0 {
-            return Ok(IndexReset::Done);
+        let lock = self.gitdir.join("index.lock");
+        let mut lock_tries = 0usize;
+        let mut vanished_tries = 0usize;
+        loop {
+            let out = self.git.exec(&["read-tree", "--reset", tree], &[], None)?;
+            if out.code == 0 {
+                return Ok(IndexReset::Done);
+            }
+            if lock.exists() {
+                if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
+                    lock_tries += 1;
+                    std::thread::sleep(Duration::from_millis(ms));
+                    continue;
+                }
+                return Ok(IndexReset::LockBusy);
+            }
+            if vanished_tries < 2 {
+                vanished_tries += 1;
+                continue;
+            }
+            return err("git", format!("git read-tree 失败：{}", out.stderr.trim()));
         }
-        if self.gitdir.join("index.lock").exists() {
-            return Ok(IndexReset::LockBusy);
-        }
-        err("git", format!("git read-tree 失败：{}", out.stderr.trim()))
     }
 }

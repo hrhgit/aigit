@@ -2,7 +2,9 @@
 //! in isolated temporary git repositories.
 #![allow(dead_code, unused_imports)]
 
-pub use aigit_plugin_kit::testing::{MAIN_REF as MAIN, RunOut, TestRepo, expensive, test_path};
+pub use aigit_plugin_kit::testing::{
+    MAIN_REF as MAIN, RunOut, TestRepo, WAIT_LIMIT, expensive, test_path, wait_center_idle,
+};
 use serde_json::Value;
 use std::fs;
 use std::ops::Deref;
@@ -246,6 +248,19 @@ impl Lab {
 
     pub fn main(&self) -> String {
         self.main_commit()
+    }
+
+    /// Wait until background queue runner, branch alignment, and `spread` settle.
+    pub fn settle(&self) {
+        self.wait_until_ok("queue runner to settle", || {
+            let r = self.aigit_ok_env(&self.repo(), &["queue", "run"], &[("AIGIT_NO_RUNNER", "1")]);
+            if r["running"] == false {
+                Ok(())
+            } else {
+                Err(r)
+            }
+        });
+        wait_center_idle(&self.data(), &[], WAIT_LIMIT);
     }
 
     /// Edit `file` in `dir`, land synchronously, and return the resulting main commit.

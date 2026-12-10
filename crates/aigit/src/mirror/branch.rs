@@ -3,7 +3,7 @@ use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
 use crate::mainhook::journal::{self, JournalMove};
 use crate::workdir::WorkDir;
-use crate::workdir::apply::IndexReset;
+use crate::workdir::apply::{INDEX_LOCK_BACKOFF_MS, IndexReset};
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Result, err};
@@ -339,21 +339,36 @@ fn apply_worktree_tree(
         }
         return Ok(Some(AdvanceOutcome::Blocked { why, dirty: false }));
     }
-    let out = wd
-        .git
-        .exec(&["read-tree", "-m", "-u", from_tree, to_tree], &[], None)?;
-    if out.code != 0 {
-        if wd.gitdir.join("index.lock").exists() {
-            return Ok(Some(AdvanceOutcome::Busy {
-                detail: out.stderr.trim().to_string(),
-            }));
+    let lock = wd.gitdir.join("index.lock");
+    let mut lock_tries = 0usize;
+    let mut vanished_retried = false;
+    loop {
+        let out = wd
+            .git
+            .exec(&["read-tree", "-m", "-u", from_tree, to_tree], &[], None)?;
+        if out.code == 0 {
+            break;
         }
         // Re-check branch & HEAD so a concurrent switch/commit/reset during `read-tree`
-        // is never mistaken for a local-edit block (no spurious `branch_note`).
+        // is never mistaken for a lock race or local-edit block (no spurious `branch_note`).
         if center.git.ref_commit(req.branch)?.as_deref() != Some(req.from)
             || !head_matches(wd, req.branch, req.from)?
         {
             return Ok(Some(moved_now(center, req)?));
+        }
+        if lock.exists() {
+            if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
+                lock_tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                continue;
+            }
+            return Ok(Some(AdvanceOutcome::Busy {
+                detail: out.stderr.trim().to_string(),
+            }));
+        }
+        if !vanished_retried {
+            vanished_retried = true;
+            continue;
         }
         let detail = out.stderr.trim();
         let why = format!(
