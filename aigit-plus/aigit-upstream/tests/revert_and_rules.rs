@@ -222,6 +222,14 @@ fn rollback_to_from_client_forwards_who_and_guards_stale_upto() {
     w.local_queue_run(&b);
     assert_eq!(w.main_of(&w.server), l2, "未同步的 --to 不能误退 l2");
     assert_eq!(w.local_entries(&b)[0]["state"], "rejected");
+    assert!(
+        w.local_entries(&b)[0]["detail"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("upto_stale"),
+        "过期 upto 拒绝原因应指出 upto_stale：{:?}",
+        w.local_entries(&b)[0]
+    );
 
     // 场景 B：beta 同步到 l2 后发起 revert --to start -> 带 beta 的 who 在服务器落地，本机干净收尾。
     w.sync(&b);
@@ -263,4 +271,188 @@ fn rollback_to_from_client_forwards_who_and_guards_stale_upto() {
         "{body}"
     );
     assert!(body.contains("Aigit-Agent: codex/rb9988"), "{body}");
+}
+
+struct RevertInterceptLink<'a> {
+    server: &'a Server,
+    session: aigit_upstream::server::ConnSession,
+    local: Runner,
+    server_url: String,
+    inject_once: Option<serde_json::Value>,
+}
+
+impl aigit_upstream::link::Link for RevertInterceptLink<'_> {
+    fn call(
+        &mut self,
+        req: serde_json::Value,
+    ) -> aigit_upstream::link::LinkResult<serde_json::Value> {
+        if req["op"] == "revert"
+            && let Some(reply) = self.inject_once.take()
+        {
+            return Ok(reply);
+        }
+        Ok(self.server.handle_in_session(&mut self.session, &req))
+    }
+
+    fn pushes(&mut self) -> Vec<serde_json::Value> {
+        vec![]
+    }
+
+    fn push(&mut self, refspecs: &[String]) -> aigit_upstream::link::LinkResult<()> {
+        let mut args = vec!["push", "-q", &self.server_url];
+        args.extend(refspecs.iter().map(String::as_str));
+        self.local
+            .git(&args)
+            .map_err(|e| aigit_upstream::link::LinkError::Down(e.message))?;
+        Ok(())
+    }
+
+    fn fetch(&mut self, refspecs: &[String]) -> aigit_upstream::link::LinkResult<()> {
+        let mut args = vec!["fetch", "-q", &self.server_url];
+        args.extend(refspecs.iter().map(String::as_str));
+        self.local
+            .git(&args)
+            .map_err(|e| aigit_upstream::link::LinkError::Down(e.message))?;
+        Ok(())
+    }
+}
+
+#[test]
+fn rollback_transient_main_moved_retries_next_pass_while_legacy_upto_denies() {
+    let w = World::new("rollback-main-moved-split");
+    let a = w.machine("alpha");
+    let start = w.main_of(&w.server);
+    let l1 = land_to_server(&w, &a, "f0.txt", 1, "first");
+    assert_eq!(w.main_of(&a.repo), l1);
+
+    // 1. 退回主干遇到瞬时 `main_moved`（不带 data.upto）：本机保持 waiting，下一轮照常送到服务器落地。
+    w.ok(&a.repo, &["revert", "--to", &start, "--no-wait"]);
+    w.local_queue_run(&a);
+    let srv = w.open_server();
+    {
+        let mut m = w.open_machine(&a);
+        let mut link = RevertInterceptLink {
+            server: &srv,
+            session: Default::default(),
+            local: m.run.clone(),
+            server_url: w.server.to_string_lossy().into_owned(),
+            inject_once: Some(serde_json::json!({
+                "ok": false,
+                "error": "main_moved",
+                "message": "主干一直在动，再试一次",
+            })),
+        };
+        m.pass(&mut link).unwrap();
+    }
+    w.local_queue_run(&a);
+    let entries = w.local_entries(&a);
+    let rb = entries.last().unwrap();
+    assert_eq!(rb["kind"], "rollback", "最后一条应是退回请求：{entries:?}");
+    assert_eq!(
+        rb["state"], "waiting",
+        "瞬时 main_moved 不得永久拒掉退回请求：{entries:?}"
+    );
+    // 下一轮正常送达并落地。
+    w.sync(&a);
+    w.server_queue_run();
+    w.sync(&a);
+    w.local_queue_run(&a);
+    assert_ne!(w.main_of(&w.server), l1, "重试后应在服务器落地退回提交");
+    assert_eq!(w.main_of(&a.repo), w.main_of(&w.server));
+
+    // 2. 兼容旧服：退回主干遇到带 data.upto 的 `main_moved`，经 compat 归为 upto_stale 并拒掉本机条目。
+    let l2 = land_to_server(&w, &a, "f1.txt", 1, "second");
+    let before_legacy = w.main_of(&w.server);
+    assert_eq!(before_legacy, l2);
+    w.ok(&a.repo, &["revert", "--to", &start, "--no-wait"]);
+    w.local_queue_run(&a);
+    {
+        let mut m = w.open_machine(&a);
+        let mut link = RevertInterceptLink {
+            server: &srv,
+            session: Default::default(),
+            local: m.run.clone(),
+            server_url: w.server.to_string_lossy().into_owned(),
+            inject_once: Some(serde_json::json!({
+                "ok": false,
+                "error": "main_moved",
+                "message": "主干已经不在旧提交，在最新提交",
+                "data": {"upto": l1, "main": l2},
+            })),
+        };
+        m.pass(&mut link).unwrap();
+    }
+    w.local_queue_run(&a);
+    let entries = w.local_entries(&a);
+    let last = entries.last().unwrap();
+    assert_eq!(
+        last["state"], "rejected",
+        "旧服带 data.upto 的 main_moved 应拒掉本机退回请求：{last}"
+    );
+    assert!(
+        last["detail"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("upto_stale"),
+        "{last}"
+    );
+}
+
+#[test]
+fn land_rejected_main_moved_with_infra_is_not_permanently_denied() {
+    let w = World::new("land-main-moved-infra");
+    let a = w.machine("alpha");
+    w.sync(&a);
+
+    // 服务器 pre-land 每次被问都推进 refs/aigit/main，让落地条目打满 MAX_ATTEMPTS=20 结束为
+    // state=rejected, reason=main_moved, detail.infra=true。
+    let hooks = w.server.join("aigit").join("hooks");
+    common::write_exec(
+        hooks.join("pre-land"),
+        r#"#!/bin/sh
+cat > /dev/null
+main=$(git rev-parse refs/aigit/main)
+tree=$(git rev-parse "$main^{tree}")
+n=0
+if [ -f "$AIGIT_DIR/moved-count" ]; then
+  n=$(cat "$AIGIT_DIR/moved-count")
+fi
+n=$((n + 1))
+echo "$n" > "$AIGIT_DIR/moved-count"
+commit=$(echo "busy $n" | git commit-tree "$tree" -p "$main")
+git update-ref refs/aigit/main "$commit" "$main"
+exit 0
+"#,
+    );
+
+    w.edit(&a, "f0.txt", 1, "keep-waiting");
+    w.ok(&a.wt, &["land", "--no-wait"]);
+    w.local_queue_run(&a);
+    w.sync(&a);
+    w.server_queue_run();
+
+    let srv_entries = w.ok(&w.server, &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(srv_entries.len(), 1, "{srv_entries:?}");
+    assert_eq!(srv_entries[0]["state"], "rejected", "{srv_entries:?}");
+    assert_eq!(srv_entries[0]["reason"], "main_moved", "{srv_entries:?}");
+    assert_eq!(srv_entries[0]["detail"]["infra"], true, "{srv_entries:?}");
+
+    // 客户端同步并跑本机队列：服务器的 main_moved+infra 不得变成客户端永久拒绝。
+    w.sync(&a);
+    w.local_queue_run(&a);
+    let local = w.local_entries(&a);
+    assert_eq!(local.len(), 1, "{local:?}");
+    assert_eq!(
+        local[0]["state"], "waiting",
+        "服务器 rejected/main_moved 带 infra: true 时本机条目不得被永久拒掉：{local:?}"
+    );
+    let m = w.open_machine(&a);
+    assert!(
+        m.state.alarms().unwrap().is_empty(),
+        "瞬时基础设施退回不应记同步警报：{:?}",
+        m.state.alarms().unwrap()
+    );
 }

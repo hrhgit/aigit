@@ -70,10 +70,10 @@ fn setup_m1_rollback(name: &str, seed: u64) -> (Sim, String, String) {
 }
 
 // S6：退回主干（revert --to）不论送过没有、删库重建还是 hello 到 revert 之间主干前进，
-// 都必须带着本机记的 upto，服务器见主干已变以 main_moved 拒收，绝不误退未见过的新落地。
+// 都必须带着本机记的 upto，服务器见主干已变以 upto_stale 拒收，绝不误退未见过的新落地。
 #[test]
 fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
-    // 场景 A：首次到达服务器前断掉，期间 M0 落了 l2，重试仍带 upto=l1 被 main_moved 拒收。
+    // 场景 A：首次到达服务器前断掉，期间 M0 落了 l2，重试仍带 upto=l1 被 upto_stale 拒收。
     let (mut sim, _, _) = setup_m1_rollback("s6-rb-sending", 71);
     {
         let mut m1 = sim.machine(1);
@@ -88,6 +88,14 @@ fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
     sim.w.local_queue_run(&sim.ms[1]);
     assert_eq!(sim.w.main_of(&sim.w.server), l2, "重试退回不能误退 l2");
     assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "rejected");
+    assert!(
+        sim.w.local_entries(&sim.ms[1])[0]["detail"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("upto_stale"),
+        "{:?}",
+        sim.w.local_entries(&sim.ms[1])[0]
+    );
 
     // 场景 B：hello 返回时服务器仍是 l1，在 hello 和 revert RPC 之间 M0 落了 l2（TOCTOU 竞态）。
     let (mut sim, _, l1) = setup_m1_rollback("s6-rb-toctou", 72);
@@ -112,8 +120,16 @@ fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
     sim.w.local_queue_run(&sim.ms[1]);
     assert_eq!(sim.w.main_of(&sim.w.server), l2, "并发前进时绝不能误退 l2");
     assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "rejected");
+    assert!(
+        sim.w.local_entries(&sim.ms[1])[0]["detail"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("upto_stale"),
+        "{:?}",
+        sim.w.local_entries(&sim.ms[1])[0]
+    );
 
-    // 场景 C：state.db 被删后同步，期间服务器前进到 l2，仍带本机中心记的 upto=l1 被 main_moved 拒收。
+    // 场景 C：state.db 被删后同步，期间服务器前进到 l2，仍带本机中心记的 upto=l1 被 upto_stale 拒收。
     let (mut sim, _, _) = setup_m1_rollback("s6-rb-recover", 77);
     let up = sim.ms[1].repo.join(".git/aigit/upstream");
     for name in ["state.db", "state.db-wal", "state.db-shm"] {
@@ -129,6 +145,14 @@ fn s6_rollback_always_sends_upto_on_retry_and_concurrent_main_advance() {
         "state.db 丢失后的退回绝不能误退 l2"
     );
     assert_eq!(sim.w.local_entries(&sim.ms[1])[0]["state"], "rejected");
+    assert!(
+        sim.w.local_entries(&sim.ms[1])[0]["detail"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("upto_stale"),
+        "{:?}",
+        sim.w.local_entries(&sim.ms[1])[0]
+    );
 }
 
 // S7：服务器落地后在本机同步前被 revert 或 git 退回，本机那条不能永远卡在 waiting，

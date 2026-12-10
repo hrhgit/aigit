@@ -370,4 +370,71 @@ mod tests {
             SettleAction::Wait
         );
     }
+
+    #[test]
+    fn rollback_upto_stale_is_content_denied_while_main_moved_is_transient() {
+        let stale = json!({
+            "ok": false,
+            "error": "upto_stale",
+            "message": "主干已经不在 aaaa，在 bbbb",
+            "data": {"upto": "aaaa", "main": "bbbb"}
+        });
+        match classify_enqueue_reply(&stale, ReqKind::Rollback).unwrap() {
+            EnqueueReply::ContentDenied(msg) => {
+                assert!(msg.contains("upto_stale"), "{msg}");
+                assert!(msg.contains("aigit revert --to"), "{msg}");
+            }
+            other => panic!("upto_stale must be ContentDenied, got {other:?}"),
+        }
+
+        // Modern transient `main_moved` (without `data.upto`) must retry next pass for all kinds.
+        let transient = json!({
+            "ok": false,
+            "error": "main_moved",
+            "message": "主干一直在动，没并进去，再请求一次"
+        });
+        for kind in [ReqKind::Land, ReqKind::Revert, ReqKind::Rollback] {
+            assert!(
+                matches!(
+                    classify_enqueue_reply(&transient, kind).unwrap(),
+                    EnqueueReply::Transient
+                ),
+                "{kind:?} main_moved must stay Transient"
+            );
+        }
+
+        // Legacy server compat: rollback `main_moved` carrying `data.upto` normalizes to ContentDenied.
+        let legacy_stale = json!({
+            "ok": false,
+            "error": "main_moved",
+            "message": "主干已经不在 aaaa，在 bbbb",
+            "data": {"upto": "aaaa", "main": "bbbb"}
+        });
+        match classify_enqueue_reply(&legacy_stale, ReqKind::Rollback).unwrap() {
+            EnqueueReply::ContentDenied(msg) => {
+                assert!(msg.contains("upto_stale"), "{msg}");
+                assert!(msg.contains("aigit revert --to"), "{msg}");
+            }
+            other => panic!("legacy rollback main_moved with data.upto must deny, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejected_main_moved_with_infra_is_transient_and_waits() {
+        let entry = json!({
+            "entry": 9,
+            "state": "rejected",
+            "reason": "main_moved",
+            "detail": {
+                "attempts": 20,
+                "message": "主干一直在变，试了多次都没赶上",
+                "infra": true,
+            }
+        });
+        let out = ServerEntryOutcome::from_entry(&entry);
+        assert_eq!(out, ServerEntryOutcome::Transient { server_entry: 9 });
+        for kind in [ReqKind::Land, ReqKind::Revert, ReqKind::Rollback] {
+            assert_eq!(settle_action(kind, &out, true), SettleAction::Wait);
+        }
+    }
 }
