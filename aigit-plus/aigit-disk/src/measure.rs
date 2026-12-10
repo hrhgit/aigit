@@ -217,6 +217,7 @@ mod tests {
             why: CacheWhy::Tag,
             scope: CacheScope::Worktree(root.clone()),
             is_symlink: false,
+            has_worktree: false,
         };
         let m = measure_cache(cand).unwrap();
         assert!(!m.has_mount);

@@ -9,6 +9,7 @@ pub mod find;
 pub mod inuse;
 pub mod measure;
 pub mod remove;
+pub mod report;
 pub mod space;
 pub mod state;
 pub mod status;

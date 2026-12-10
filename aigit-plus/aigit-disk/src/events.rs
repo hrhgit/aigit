@@ -11,13 +11,26 @@ pub fn should_trigger(cfg: &Config, state: Option<&State>, now_secs: i64, tight_
     let Some(st) = state else {
         return true;
     };
-    let Some(last) = &st.last else {
-        return true;
+    let last_time = match (&st.last, &st.round_failure) {
+        (Some(last), Some(rf)) => last.time.max(rf.time),
+        (Some(last), None) => last.time,
+        (None, Some(rf)) => rf.time,
+        (None, None) => return true,
     };
-    let elapsed = now_secs.saturating_sub(last.time);
+    let elapsed = now_secs.saturating_sub(last_time);
     let interval = i64::try_from(cfg.interval).unwrap_or(i64::MAX);
     if elapsed >= interval {
         return true;
+    }
+    let Some(last) = &st.last else {
+        return false;
+    };
+    if st
+        .round_failure
+        .as_ref()
+        .is_some_and(|rf| rf.time >= last.time)
+    {
+        return false;
     }
     tight_now && last.cleaned > 0
 }
@@ -71,7 +84,7 @@ pub fn handle(repo: &Repo) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{CacheSummary, LastRun, STATE_VERSION};
+    use crate::state::{CacheSummary, LastRun, RoundFailure, STATE_VERSION};
 
     fn state_with(time: i64, cleaned: usize, exhausted: bool) -> State {
         State {
@@ -86,6 +99,7 @@ mod tests {
             caches: CacheSummary::default(),
             filesystems: vec![],
             failures: Default::default(),
+            round_failure: None,
         }
     }
 
@@ -110,5 +124,51 @@ mod tests {
         // 超过 interval -> 跑（哪怕上一圈没清出）。
         assert!(should_trigger(&cfg, Some(&st_none), 1600, true));
         assert!(should_trigger(&cfg, Some(&st_ok), 1600, false));
+    }
+
+    #[test]
+    fn gate_waits_interval_after_round_failure() {
+        let cfg = Config::default(); // interval = 600
+
+        // 1. 只有失败记录、没有 last：interval 内不跑（即便 tight），满 interval 后跑。
+        let only_fail = State {
+            version: STATE_VERSION,
+            last: None,
+            caches: CacheSummary::default(),
+            filesystems: vec![],
+            failures: Default::default(),
+            round_failure: Some(RoundFailure {
+                count: 1,
+                error: "git failed".into(),
+                since: 1000,
+                time: 1000,
+            }),
+        };
+        assert!(!should_trigger(&cfg, Some(&only_fail), 1599, false));
+        assert!(!should_trigger(&cfg, Some(&only_fail), 1599, true));
+        assert!(should_trigger(&cfg, Some(&only_fail), 1600, false));
+
+        // 2. 既有 last（清出过东西）又有更晚的失败记录：按失败时间算 interval，且紧时也不提前跑。
+        let mut after_ok = state_with(1000, 2, false);
+        after_ok.round_failure = Some(RoundFailure {
+            count: 1,
+            error: "hold failed".into(),
+            since: 1200,
+            time: 1200,
+        });
+        assert!(!should_trigger(&cfg, Some(&after_ok), 1700, false));
+        assert!(!should_trigger(&cfg, Some(&after_ok), 1700, true));
+        assert!(should_trigger(&cfg, Some(&after_ok), 1800, false));
+
+        // 3. 同一秒内先成功后失败（round_failure.time == last.time）：仍按失败算，紧时照常等 interval。
+        let mut same_sec = state_with(1000, 2, false);
+        same_sec.round_failure = Some(RoundFailure {
+            count: 1,
+            error: "same sec fail".into(),
+            since: 1000,
+            time: 1000,
+        });
+        assert!(!should_trigger(&cfg, Some(&same_sec), 1100, true));
+        assert!(should_trigger(&cfg, Some(&same_sec), 1600, false));
     }
 }

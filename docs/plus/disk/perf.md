@@ -1,6 +1,6 @@
 # `aigit-disk`：实测数据、性能与测试情况
 
-本文记录开发机上的初测占用、第一版在 20 个工作目录 / 20 万缓存文件规模下的实测耗时与进程开销，以及默认级测试覆盖的全部 10 类情况。总览见 `README.md`。
+本文记录开发机上的初测占用、第一版在 20 个工作目录 / 20 万缓存文件规模下的实测耗时与进程开销，以及默认级测试覆盖的全部 12 类情况。总览见 `README.md`。
 
 ## 量到的（2026-12-10，本仓库的开发机）
 
@@ -51,3 +51,5 @@
 8. `clean -n` 什么都不改，每一块都说清为什么清、为什么不清（`tests/clean_rules.rs`）。
 9. 事件来得密：`interval` 之内只跑一圈、不起 `ls-files`；空间紧且上一圈清出过东西时不等，上一圈没清出东西就照常等；两圈同时起，一个直接退出；装上后真实事件触发脱开 `sweep` 完成清理（`tests/edge_and_events.rs`）。
 10. 没装时 `status --json` 给 `installed: false`；`status` 不扫目录、不建锁、不写文件（`tests/install_status.rs`）。
+11. 自动整圈失败（工作目录 index 写坏等）：记入 `round_failure`，失败后 `interval` 内 `on-event` 不重起，连着 3 圈出不带 `dir` 的 `clean_failed` 且 `aigit status` 可见，修好跑成后清除；`state.json` 损坏时 `status` 报 `state` 错误、自动一圈重写恢复（`tests/edge_and_events.rs`）。
+12. 缓存目录里包含本仓库工作目录（如 `aigit-disk.cache = tmp` 且 `tmp/try` 是工作目录，或中心缓存含工作目录）：`du`、`clean -n`、`clean --now` 均保留并标 `worktree`，未提交文件原样留着，同规则配中但无工作目录的旧目录照常清掉（`tests/clean_rules.rs`）。

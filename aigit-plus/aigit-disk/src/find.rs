@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use crate::{Repo, Result};
+use aigit_plugin_kit::fsutil::normalize_path;
 use aigit_plugin_kit::git::{self, WorktreeInfo};
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -72,6 +73,8 @@ pub struct CacheCandidate {
     pub why: CacheWhy,
     pub scope: CacheScope,
     pub is_symlink: bool,
+    /// 缓存根目录等于或包含本仓库的某个工作目录（结构不可清）。
+    pub has_worktree: bool,
 }
 
 /// 工作目录里一条被 git 忽略的叶项（供 `du` 统计“其它被忽略的”）。
@@ -133,16 +136,33 @@ pub fn filter_leaf_entries(mut records: Vec<String>) -> Vec<String> {
     out
 }
 
+/// 判断缓存目录 `cache_path` 是否包含任一工作目录（等于缓存根或在其下方）。
+pub fn cache_contains_worktree(cache_path: &Path, normalized_worktrees: &[PathBuf]) -> bool {
+    let cache_norm = normalize_path(cache_path);
+    normalized_worktrees
+        .iter()
+        .any(|wt| wt.starts_with(&cache_norm))
+}
+
 /// 扫描全部非裸、存在的工作目录以及中心数据目录里的缓存。
 pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
     let wts = repo.worktrees()?;
+    let wt_norms: Vec<PathBuf> = wts.iter().map(|wt| normalize_path(&wt.path)).collect();
     let mut worktrees = Vec::with_capacity(wts.len());
     for wt in &wts {
         if let Some(scan) = scan_worktree(wt, cfg)? {
             worktrees.push(scan);
         }
     }
-    let center_caches = scan_center(&repo.data_dir);
+    let mut center_caches = scan_center(&repo.data_dir);
+    for wt in &mut worktrees {
+        for c in &mut wt.caches {
+            c.has_worktree = cache_contains_worktree(&c.path, &wt_norms);
+        }
+    }
+    for c in &mut center_caches {
+        c.has_worktree = cache_contains_worktree(&c.path, &wt_norms);
+    }
     Ok(DiscoverResult {
         worktrees,
         center_caches,
@@ -210,6 +230,7 @@ fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeScan>
                         why: CacheWhy::Tag,
                         scope: CacheScope::Worktree(wt.path.clone()),
                         is_symlink,
+                        has_worktree: false,
                     },
                 ));
             }
@@ -271,6 +292,7 @@ fn find_config_caches(
                 why: CacheWhy::Config(pattern),
                 scope: CacheScope::Worktree(wt.to_path_buf()),
                 is_symlink,
+                has_worktree: false,
             },
         ));
     }
@@ -372,6 +394,7 @@ pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
                             owner_dir: owner_dir.clone(),
                         },
                         is_symlink: true,
+                        has_worktree: false,
                     });
                 }
                 continue;
@@ -388,6 +411,7 @@ pub fn scan_center(data_dir: &Path) -> Vec<CacheCandidate> {
                         owner_dir: owner_dir.clone(),
                     },
                     is_symlink: false,
+                    has_worktree: false,
                 });
                 continue;
             }
@@ -449,6 +473,7 @@ mod tests {
                     why: CacheWhy::Tag,
                     scope: CacheScope::Worktree(PathBuf::from("/wt")),
                     is_symlink: false,
+                    has_worktree: false,
                 },
             )
         };
@@ -462,5 +487,39 @@ mod tests {
             paths,
             vec![PathBuf::from("/wt/build"), PathBuf::from("/wt/build2")]
         );
+    }
+
+    #[test]
+    fn cache_contains_worktree_matches_root_descendant_and_missing_paths() {
+        let base = std::env::temp_dir().join(format!("aigit-disk-wt-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let tmp_cache = base.join("tmp");
+        let nested_wt = tmp_cache.join("try");
+        let sibling_wt = base.join("tmp2").join("try");
+        fs::create_dir_all(&nested_wt).unwrap();
+        fs::create_dir_all(&sibling_wt).unwrap();
+
+        let missing_wt = tmp_cache.join("gone-wt");
+        let wts = vec![
+            normalize_path(&base),
+            normalize_path(&nested_wt),
+            normalize_path(&sibling_wt),
+            normalize_path(&missing_wt),
+        ];
+
+        assert!(cache_contains_worktree(&tmp_cache, &wts));
+        assert!(cache_contains_worktree(&nested_wt, &wts));
+        assert!(cache_contains_worktree(&missing_wt, &wts));
+        assert!(!cache_contains_worktree(&base.join("other"), &wts));
+
+        // 只含不存在的工作目录时也命中。
+        let only_missing = vec![normalize_path(&missing_wt)];
+        assert!(cache_contains_worktree(&tmp_cache, &only_missing));
+
+        // 名字前缀相似的兄弟目录不误判。
+        let only_sibling = vec![normalize_path(&sibling_wt)];
+        assert!(!cache_contains_worktree(&tmp_cache, &only_sibling));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

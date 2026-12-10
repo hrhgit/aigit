@@ -125,6 +125,22 @@ impl Lab {
             Some(input.as_bytes()),
         )
     }
+
+    /// 直接调用 `aigit-disk sweep`（模拟脱开后的自动一圈）。
+    pub fn sweep(&self) -> Out {
+        let aigit_exe = self.inner.aigit.to_string_lossy().into_owned();
+        let data_dir = self.data_dir().to_string_lossy().into_owned();
+        self.inner.exec(
+            DISK,
+            &self.repo().join(".git"),
+            &["sweep"],
+            &[
+                ("AIGIT_EXE", aigit_exe.as_str()),
+                ("AIGIT_DIR", data_dir.as_str()),
+            ],
+            None,
+        )
+    }
 }
 
 /// 在 `dir/rel` 建一块带 `CACHEDIR.TAG` 的缓存并把里面所有文件与目录修改时间拨回 `age_secs` 秒前。

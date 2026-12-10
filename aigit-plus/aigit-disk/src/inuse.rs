@@ -14,6 +14,7 @@ pub const REASON_OPEN: &str = "open";
 pub const REASON_CWD: &str = "cwd";
 pub const REASON_LINK: &str = "link";
 pub const REASON_MOUNT: &str = "mount";
+pub const REASON_WORKTREE: &str = "worktree";
 pub const REASON_NO_PROCS: &str = "no_procs";
 
 /// 一块缓存的清理结论。
@@ -94,6 +95,12 @@ pub fn decide(
             pids: Vec::new(),
         };
     }
+    if cache.candidate.has_worktree {
+        return Verdict::Keep {
+            reason: REASON_WORKTREE,
+            pids: Vec::new(),
+        };
+    }
     if held {
         return Verdict::Keep {
             reason: REASON_HELD,
@@ -104,46 +111,8 @@ pub fn decide(
     let idle_i64 = i64::try_from(idle_secs).unwrap_or(i64::MAX);
     match procs {
         Some(table) => {
-            let cache_dir = normalize_path(&cache.candidate.path);
-            let mut open_pids = Vec::new();
-            for p in &table.procs {
-                if ignored_pids.contains(&p.pid) {
-                    continue;
-                }
-                let exe_in = p.exe.as_deref().is_some_and(|e| e.starts_with(&cache_dir));
-                let file_in = p.open_files.iter().any(|f| f.starts_with(&cache_dir));
-                if exe_in || file_in {
-                    open_pids.push(p.pid);
-                }
-            }
-            if !open_pids.is_empty() {
-                open_pids.sort_unstable();
-                open_pids.dedup();
-                return Verdict::Keep {
-                    reason: REASON_OPEN,
-                    pids: open_pids,
-                };
-            }
-
-            let scope_dir = normalize_path(cache.candidate.scope.cwd_scope_dir());
-            let mut cwd_pids = Vec::new();
-            for p in &table.procs {
-                if ignored_pids.contains(&p.pid) {
-                    continue;
-                }
-                if now_secs.saturating_sub(p.start_time) < idle_i64
-                    && p.cwd.as_deref().is_some_and(|c| c.starts_with(&scope_dir))
-                {
-                    cwd_pids.push(p.pid);
-                }
-            }
-            if !cwd_pids.is_empty() {
-                cwd_pids.sort_unstable();
-                cwd_pids.dedup();
-                return Verdict::Keep {
-                    reason: REASON_CWD,
-                    pids: cwd_pids,
-                };
+            if let Some(verdict) = check_processes(cache, table, ignored_pids, idle_i64, now_secs) {
+                return verdict;
             }
         }
         None => {
@@ -167,6 +136,57 @@ pub fn decide(
         reason: REASON_RECENT,
         pids: Vec::new(),
     }
+}
+
+fn check_processes(
+    cache: &MeasuredCache,
+    table: &ProcessTable,
+    ignored_pids: &HashSet<u32>,
+    idle_i64: i64,
+    now_secs: i64,
+) -> Option<Verdict> {
+    let cache_dir = normalize_path(&cache.candidate.path);
+    let mut open_pids = Vec::new();
+    for p in &table.procs {
+        if ignored_pids.contains(&p.pid) {
+            continue;
+        }
+        let exe_in = p.exe.as_deref().is_some_and(|e| e.starts_with(&cache_dir));
+        let file_in = p.open_files.iter().any(|f| f.starts_with(&cache_dir));
+        if exe_in || file_in {
+            open_pids.push(p.pid);
+        }
+    }
+    if !open_pids.is_empty() {
+        open_pids.sort_unstable();
+        open_pids.dedup();
+        return Some(Verdict::Keep {
+            reason: REASON_OPEN,
+            pids: open_pids,
+        });
+    }
+
+    let scope_dir = normalize_path(cache.candidate.scope.cwd_scope_dir());
+    let mut cwd_pids = Vec::new();
+    for p in &table.procs {
+        if ignored_pids.contains(&p.pid) {
+            continue;
+        }
+        if now_secs.saturating_sub(p.start_time) < idle_i64
+            && p.cwd.as_deref().is_some_and(|c| c.starts_with(&scope_dir))
+        {
+            cwd_pids.push(p.pid);
+        }
+    }
+    if !cwd_pids.is_empty() {
+        cwd_pids.sort_unstable();
+        cwd_pids.dedup();
+        return Some(Verdict::Keep {
+            reason: REASON_CWD,
+            pids: cwd_pids,
+        });
+    }
+    None
 }
 
 /// 询问一个工作目录是否正被 `aigit hold` 占着。
@@ -215,6 +235,7 @@ pub fn describe_reason(reason: Option<&str>, pids: &[u32]) -> String {
         Some(REASON_CWD) => format!("有刚启动的进程在目录里{}", fmt_pids()),
         Some(REASON_LINK) => "缓存根是软链接，不动".into(),
         Some(REASON_MOUNT) => "里面挂着别的文件系统，不动".into(),
+        Some(REASON_WORKTREE) => "里面有工作目录，不动".into(),
         Some(REASON_NO_PROCS) => "当前系统看不到进程".into(),
         Some(other) => other.to_string(),
     }
@@ -234,6 +255,7 @@ mod tests {
                 why: CacheWhy::Tag,
                 scope: CacheScope::Worktree(PathBuf::from("/wt/a")),
                 is_symlink,
+                has_worktree: false,
             },
             bytes: 4096,
             files: 1,
@@ -329,6 +351,76 @@ mod tests {
         assert_eq!(
             decide(&old, Some(&table), &ignored, false, false, false, idle, now),
             Verdict::Clean
+        );
+    }
+
+    #[test]
+    fn worktree_blocks_even_when_tight_and_sits_between_mount_and_held() {
+        let now = 100_000;
+        let idle = 10_800;
+        let table = empty_table();
+        let ignored = HashSet::new();
+
+        // 里面有工作目录：排在 link/mount 之后、held 之前，tight/--now 都挡得住。
+        let mut wt_cache = sample_cache(0, false, false);
+        wt_cache.candidate.has_worktree = true;
+        assert_eq!(
+            decide(
+                &wt_cache,
+                Some(&table),
+                &ignored,
+                true,
+                true,
+                false,
+                idle,
+                now
+            ),
+            Verdict::Keep {
+                reason: REASON_WORKTREE,
+                pids: vec![]
+            }
+        );
+        assert_eq!(
+            describe_reason(Some(REASON_WORKTREE), &[]),
+            "里面有工作目录，不动"
+        );
+
+        let mut link_and_wt = sample_cache(0, true, false);
+        link_and_wt.candidate.has_worktree = true;
+        assert_eq!(
+            decide(
+                &link_and_wt,
+                Some(&table),
+                &ignored,
+                false,
+                true,
+                false,
+                idle,
+                now
+            ),
+            Verdict::Keep {
+                reason: REASON_LINK,
+                pids: vec![]
+            }
+        );
+
+        let mut mount_and_wt = sample_cache(0, false, true);
+        mount_and_wt.candidate.has_worktree = true;
+        assert_eq!(
+            decide(
+                &mount_and_wt,
+                Some(&table),
+                &ignored,
+                false,
+                true,
+                false,
+                idle,
+                now
+            ),
+            Verdict::Keep {
+                reason: REASON_MOUNT,
+                pids: vec![]
+            }
         );
     }
 

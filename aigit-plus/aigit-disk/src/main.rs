@@ -3,7 +3,7 @@
 use aigit_disk::{
     NAME, REGISTER_POINTS, Repo, Result, SUBSCRIBED_EVENTS,
     config::Config,
-    du, events, status,
+    du, events, now, state, status,
     sweep::{self, SweepOptions},
 };
 use aigit_plugin_kit::Global;
@@ -136,17 +136,23 @@ fn dispatch(cli: &Cli) -> Result<()> {
             events::handle(&repo)?;
         }
         Cmd::Sweep => {
-            let cfg = Config::load(&repo)?;
-            let _ = sweep::run(
-                &repo,
-                &cfg,
-                &SweepOptions {
-                    dry_run: false,
-                    now_mode: false,
-                    manual: false,
-                    filter_dirs: Vec::new(),
-                },
-            )?;
+            let started_at = now();
+            let res = Config::load(&repo).and_then(|cfg| {
+                sweep::run(
+                    &repo,
+                    &cfg,
+                    &SweepOptions {
+                        dry_run: false,
+                        now_mode: false,
+                        manual: false,
+                        filter_dirs: Vec::new(),
+                    },
+                )
+            });
+            if let Err(e) = res {
+                let _ = state::record_round_failure(&repo.state_path(), &e.message, started_at);
+                return Err(e);
+            }
         }
     }
     Ok(())

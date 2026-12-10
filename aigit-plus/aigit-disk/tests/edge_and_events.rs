@@ -262,3 +262,136 @@ fn end_to_end_auto_sweep_triggered_by_real_aigit_event() {
     assert_eq!(st["last"]["cleaned"], 1, "{st}");
     assert!(st["last"]["freed"].as_u64().unwrap() > 0, "{st}");
 }
+
+#[test]
+fn round_failure_waits_interval_alarms_at_three_and_clears_on_recovery() {
+    let lab = Lab::new("round-fail");
+    lab.install();
+    let wt = lab.connect("wt-fail");
+    let state_path = lab.data_dir().join("disk/state.json");
+
+    // 写坏工作目录的 git index，让该目录的 git ls-files 必然失败。
+    let idx_path = wt.join(lab.git(&wt, &["rev-parse", "--git-path", "index"]));
+    let orig_idx = fs::read(&idx_path).unwrap();
+    fs::write(&idx_path, b"BROKEN-INDEX").unwrap();
+
+    // 手动 clean 失败不记 round_failure；锁忙（Busy）也不算失败。
+    assert_ne!(lab.disk(&["clean", "--json"]).code, 0);
+    assert!(!state_path.exists());
+    let lock = fsutil::try_lock_exclusive(&lab.data_dir().join("disk/lock"))
+        .unwrap()
+        .expect("acquire lock");
+    assert_eq!(lab.sweep().code, 0);
+    assert!(!state_path.exists());
+    drop(lock);
+
+    // 第 1 次失败：退出码非 0，写下 round_failure，但不出警报；last/caches 仍为 null。
+    assert_ne!(lab.sweep().code, 0);
+    let st1 = lab.disk(&["status", "--json"]).json;
+    assert_eq!(st1["alarms"].as_array().unwrap().len(), 0, "{st1}");
+    assert!(st1["last"].is_null() && st1["caches"].is_null(), "{st1}");
+    let sf1: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(sf1["round_failure"]["count"], 1, "{sf1}");
+    let first_since = sf1["round_failure"]["since"].as_i64().unwrap();
+
+    // 失败一次后在 interval 内喂 on-event：不起新的一圈。
+    let trace_dir = lab.root.join("trace-after-fail");
+    fs::create_dir_all(&trace_dir).unwrap();
+    let ev = [json!({"seq": 1, "kind": "version", "time": 1, "change": null, "data": {}})];
+    let ev_out = lab.on_event_env(&ev, &[("GIT_TRACE2_EVENT", trace_dir.to_str().unwrap())]);
+    assert_eq!(ev_out.code, 0, "{} {}", ev_out.out, ev_out.err);
+    let gits = collect_git_trace(&trace_dir);
+    assert!(
+        !gits.iter().any(|c| c == "ls-files" || c == "worktree"),
+        "失败后 interval 内不应重起 sweep：{gits:?}"
+    );
+    assert!(!lab.data_dir().join("disk/sweep.log").exists());
+
+    // 第 2 次失败：仍不出警报；第 3 次失败：出不带 dir 的 clean_failed，aigit status 可见。
+    assert_ne!(lab.sweep().code, 0);
+    assert_eq!(
+        lab.disk(&["status", "--json"]).json["alarms"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_ne!(lab.sweep().code, 0);
+    let st3 = lab.disk(&["status", "--json"]).json;
+    let alarms = st3["alarms"].as_array().unwrap();
+    assert_eq!(alarms.len(), 1, "{st3}");
+    assert_eq!(alarms[0]["kind"], "clean_failed");
+    assert!(
+        alarms[0].get("dir").is_none(),
+        "整圈失败不应带 dir：{}",
+        alarms[0]
+    );
+    assert!(
+        alarms[0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("连着 3 圈没清成："),
+        "{}",
+        alarms[0]
+    );
+    assert_eq!(alarms[0]["since"], first_since);
+
+    let core_txt = lab.run(&lab.repo(), &["status"], None);
+    assert_eq!(core_txt.code, 0, "{} {}", core_txt.out, core_txt.err);
+    assert!(
+        core_txt.out.contains("连着 3 圈没清成："),
+        "aigit status 应显示整圈失败警报：\n{}",
+        core_txt.out
+    );
+
+    // 修好后再跑一圈：退出码 0，警报消失，state.json 里不再有 round_failure。
+    fs::write(&idx_path, &orig_idx).unwrap();
+    let ok_sweep = lab.sweep();
+    assert_eq!(ok_sweep.code, 0, "{} {}", ok_sweep.out, ok_sweep.err);
+    let st_ok = lab.disk(&["status", "--json"]).json;
+    assert_eq!(st_ok["alarms"].as_array().unwrap().len(), 0, "{st_ok}");
+    let sf_ok: serde_json::Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert!(
+        sf_ok.get("round_failure").is_none(),
+        "恢复后 state.json 不应保留 round_failure：{sf_ok}"
+    );
+}
+
+#[test]
+fn corrupted_state_json_reports_status_error_and_auto_sweep_recovers() {
+    let lab = Lab::new("corrupt-state");
+    lab.install();
+    let state_path = lab.data_dir().join("disk/state.json");
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+    fs::write(&state_path, b"{not-valid-json").unwrap();
+
+    // status 给出能看懂的 state 错误。
+    let st_json = lab.disk(&["status", "--json"]);
+    assert_ne!(st_json.code, 0);
+    assert_eq!(st_json.json["ok"], false);
+    assert_eq!(st_json.json["error"], "state");
+    assert!(
+        st_json.json["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("state.json"),
+        "{}",
+        st_json.out
+    );
+    let st_txt = lab.disk(&["status"]);
+    assert_ne!(st_txt.code, 0);
+    assert!(st_txt.err.contains("state.json"), "{}", st_txt.err);
+
+    // 喂 on-event 触发自动一圈：照常跑完并重写好 state.json。
+    let ev = [json!({"seq": 1, "kind": "version", "time": 1, "change": null, "data": {}})];
+    let ev_out = lab.on_event_env(&ev, &[]);
+    assert_eq!(ev_out.code, 0, "{} {}", ev_out.out, ev_out.err);
+    wait_for_ok("损坏的 state.json 被自动 sweep 重写好", || {
+        let st = lab.disk(&["status", "--json"]);
+        if st.code == 0 && st.json["ok"] == true && st.json["last"].is_object() {
+            Ok(())
+        } else {
+            Err(format!("code={} out={} err={}", st.code, st.out, st.err))
+        }
+    });
+}

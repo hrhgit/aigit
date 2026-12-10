@@ -32,6 +32,7 @@
   - `"cwd"`：有启动时间在 `idle` 之内的进程当前目录在作用域目录里（`pids` 列出进程号）；
   - `"link"`：缓存根是软链接，不动；
   - `"mount"`：块内挂着别的文件系统，不动；
+  - `"worktree"`：块内包含本仓库的工作目录（等于缓存根或在其下方），不动；
   - `"no_procs"`：当前系统读不出进程表。
 
 ## `aigit disk du --json`
@@ -108,7 +109,7 @@
 ```
 
 - 还没跑过一圈时 `last` 与 `caches` 为 `null`；`free` 退回查询仓库公共目录所在文件系统。
-- `alarms[].text` 不带插件名（`aigit status` 转述时自动冠上 `aigit-disk：`）。`clean_failed` 对应缓存位于工作目录时带 `dir`，位于中心数据目录时不带 `dir`。
+- `alarms[].text` 不带插件名（`aigit status` 转述时自动冠上 `aigit-disk：`）。`clean_failed` 对应缓存位于工作目录时带 `dir`，位于中心数据目录或整圈失败的那条不带 `dir`。
 - `held` 固定为空数组 `[]`。
 
 ## 状态文件 `<数据目录>/disk/state.json`
@@ -119,4 +120,5 @@
 - `last`：上一圈开始时间 `time`、清掉块数 `cleaned`、释放字节 `freed`、结束时是否无可清仍紧 `exhausted`、剩余最大最多 5 块 `top_kept`（`path`、`bytes`、`reason`，给 `low_space` 警报正文用）；
 - `caches`：剩余缓存合计（`count`、`bytes`）；
 - `filesystems`：缓存及仓库涉及的各文件系统代表路径列表（`[{"path": "…"}]`），供 `on-event` 与 `status` 现问剩余空间；
-- `failures`：按路径记录的连续删除失败计数（`count`、`error`、`since`、可选 `dir`），连着 3 圈失败出 `clean_failed`，删成或不再算缓存时清除。
+- `failures`：按路径记录的连续删除失败计数（`count`、`error`、`since`、可选 `dir`），连着 3 圈失败出 `clean_failed`，删成或不再算缓存时清除；
+- `round_failure`（可选，正常跑完时不写出）：自动整圈连续失败记录（`count`、`error`、`since`、`time`），连着 3 圈失败出不带 `dir` 的 `clean_failed`，下一圈跑成后清除。

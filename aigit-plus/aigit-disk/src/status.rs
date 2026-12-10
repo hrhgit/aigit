@@ -46,7 +46,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             "freed": l.freed,
         })
     });
-    let caches_json = st.as_ref().map(|s| {
+    let caches_json = st.as_ref().filter(|s| s.last.is_some()).map(|s| {
         json!({
             "count": s.caches.count,
             "bytes": s.caches.bytes,
@@ -113,6 +113,16 @@ fn compute_alarms(cfg: &Config, st: Option<&State>, free: &[FsSnapshot]) -> Vec<
             }
             alarms.push(alarm);
         }
+    }
+
+    if let Some(rf) = &st.round_failure
+        && rf.count >= CLEAN_FAILED_THRESHOLD
+    {
+        alarms.push(json!({
+            "kind": "clean_failed",
+            "text": format!("连着 {} 圈没清成：{}", rf.count, rf.error),
+            "since": rf.since,
+        }));
     }
     alarms
 }

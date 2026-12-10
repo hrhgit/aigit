@@ -5,61 +5,14 @@ use crate::find::{DiscoverResult, discover_all};
 use crate::inuse::{self, Verdict};
 use crate::measure::{MeasuredCache, measure_cache};
 use crate::remove;
+pub use crate::report::{CacheReport, CleanedItem, FailedItem, SweepOutcome, SweepReport};
 use crate::space::SpaceTracker;
 use crate::state::{self, CacheSummary, FsRecord, KeptSummary, LastRun, STATE_VERSION, State};
-use crate::{Repo, Result, err, format_age, format_bytes, now};
+use crate::{Repo, Result, err, now};
 use aigit_plugin_kit::fsutil::{self, DirMap};
 use aigit_plugin_kit::platform::{self, ProcessTable};
-use serde::Serialize;
-use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-
-/// `<缓存>` 的统一 JSON 结构（`du`、`clean`、`clean -n` 共用）。
-#[derive(Debug, Clone, Serialize)]
-pub struct CacheReport {
-    pub path: String,
-    pub bytes: u64,
-    pub files: u64,
-    pub why: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub pattern: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner: Option<String>,
-    pub written: i64,
-    pub verdict: &'static str,
-    pub reason: Option<&'static str>,
-    pub pids: Vec<u32>,
-}
-
-impl CacheReport {
-    pub fn from_measured(m: &MeasuredCache, v: &Verdict) -> Self {
-        Self {
-            path: m.candidate.path.to_string_lossy().into_owned(),
-            bytes: m.bytes,
-            files: m.files,
-            why: m.candidate.why.kind_str(),
-            pattern: m.candidate.why.pattern().map(str::to_string),
-            owner: m.candidate.scope.owner().map(str::to_string),
-            written: m.written,
-            verdict: v.verdict_str(),
-            reason: v.reason(),
-            pids: v.pids().to_vec(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct CleanedItem {
-    pub path: String,
-    pub bytes: u64,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct FailedItem {
-    pub path: String,
-    pub error: String,
-}
 
 /// 一圈清理的选项。
 #[derive(Debug, Clone, Default)]
@@ -69,105 +22,6 @@ pub struct SweepOptions {
     pub manual: bool,
     /// 非空时只在第 4 步动这些工作目录里的缓存，别的照量、照报。
     pub filter_dirs: Vec<PathBuf>,
-}
-
-/// 一圈清理的最终输出。
-#[derive(Debug, Clone)]
-pub enum SweepOutcome {
-    /// 锁被另一圈拿着，直接退出 0。
-    Busy,
-    /// 自动模式下当前平台问不出进程表，不跑。
-    SkippedNoProcs,
-    /// 正常跑完一圈（或预演完成）。
-    Done(SweepReport),
-}
-
-#[derive(Debug, Clone)]
-pub struct SweepReport {
-    pub dry_run: bool,
-    pub no_procs_notice: bool,
-    pub cleaned: Vec<CleanedItem>,
-    pub kept: Vec<CacheReport>,
-    pub failed: Vec<FailedItem>,
-    pub freed: u64,
-    pub tight: bool,
-    pub exhausted: bool,
-}
-
-impl SweepOutcome {
-    pub fn to_json(&self) -> Value {
-        match self {
-            Self::Busy => json!({"ok": true, "busy": true}),
-            Self::SkippedNoProcs => json!({
-                "ok": true, "dry_run": false,
-                "cleaned": [], "kept": [], "failed": [],
-                "freed": 0, "tight": false, "exhausted": false,
-            }),
-            Self::Done(r) => json!({
-                "ok": true, "dry_run": r.dry_run,
-                "cleaned": r.cleaned, "kept": r.kept, "failed": r.failed,
-                "freed": r.freed, "tight": r.tight, "exhausted": r.exhausted,
-            }),
-        }
-    }
-
-    pub fn render_text(&self) -> String {
-        match self {
-            Self::Busy => "aigit-disk：另一圈正在清".into(),
-            Self::SkippedNoProcs => "aigit-disk：当前系统看不到进程，已跳过自动清理".into(),
-            Self::Done(r) => render_report(r),
-        }
-    }
-}
-
-fn render_report(r: &SweepReport) -> String {
-    let mut lines = Vec::new();
-    let now_secs = now();
-    if r.no_procs_notice {
-        lines.push("这个系统上看不到进程，只看了写入时间和占位".into());
-    }
-    let prefix = if r.dry_run { "将清理" } else { "已清理" };
-    if r.cleaned.is_empty() && r.kept.is_empty() && r.failed.is_empty() {
-        lines.push("没有找到缓存目录。".into());
-        return lines.join("\n");
-    }
-    lines.push(format!(
-        "aigit-disk：{} {} 块缓存（{}），保留 {} 块{}",
-        prefix,
-        r.cleaned.len(),
-        format_bytes(r.freed),
-        r.kept.len(),
-        if r.failed.is_empty() {
-            String::new()
-        } else {
-            format!("，失败 {} 块", r.failed.len())
-        }
-    ));
-    for c in &r.cleaned {
-        lines.push(format!(
-            "  [{}] {}（{}）",
-            if r.dry_run { "将清" } else { "已清" },
-            c.path,
-            format_bytes(c.bytes)
-        ));
-    }
-    for k in &r.kept {
-        let why = inuse::describe_reason(k.reason, &k.pids);
-        lines.push(format!(
-            "  [留] {}（{}，{}，原因：{}）",
-            k.path,
-            format_bytes(k.bytes),
-            format_age(now_secs, k.written),
-            why
-        ));
-    }
-    for f in &r.failed {
-        lines.push(format!("  [失败] {}：{}", f.path, f.error));
-    }
-    if r.exhausted {
-        lines.push("提示：空间仍然紧张，已无可自动清理的缓存。".into());
-    }
-    lines.join("\n")
 }
 
 /// 纯规划判断（供 `du` 复用，与 `clean -n` 走同一套排序与算线逻辑）。
@@ -237,18 +91,25 @@ fn validate_filter_dirs(discover: &DiscoverResult, raw_dirs: &[PathBuf]) -> Resu
 }
 
 struct LiveChecks {
-    procs: Option<Option<ProcessTable>>,
+    /// 当前正在处理的缓存块序号：用于区分缓存值是不是“为这一块刚取的”。
+    seq: u64,
+    procs: Option<(Option<ProcessTable>, u64)>,
     ignored: HashSet<u32>,
-    held: DirMap<bool>,
+    held: DirMap<(bool, u64)>,
 }
 
 impl LiveChecks {
     fn new() -> Self {
         Self {
+            seq: 0,
             procs: None,
             ignored: HashSet::new(),
             held: DirMap::new(),
         }
+    }
+
+    fn begin_item(&mut self) {
+        self.seq = self.seq.saturating_add(1);
     }
 
     fn invalidate(&mut self) {
@@ -257,24 +118,48 @@ impl LiveChecks {
         self.held = DirMap::new();
     }
 
-    fn ensure_procs(&mut self, force_fresh: bool) -> (Option<&ProcessTable>, &HashSet<u32>) {
-        if force_fresh || self.procs.is_none() {
-            let table = platform::list_processes();
+    fn ensure_procs(&mut self, need_fresh: bool) -> (Option<&ProcessTable>, &HashSet<u32>) {
+        self.ensure_procs_with(need_fresh, platform::list_processes)
+    }
+
+    fn ensure_procs_with<F>(
+        &mut self,
+        need_fresh: bool,
+        fetch: F,
+    ) -> (Option<&ProcessTable>, &HashSet<u32>)
+    where
+        F: FnOnce() -> Option<ProcessTable>,
+    {
+        let is_fresh = self.procs.as_ref().is_some_and(|(_, s)| *s == self.seq);
+        if self.procs.is_none() || (need_fresh && !is_fresh) {
+            let table = fetch();
             self.ignored = table
                 .as_ref()
                 .map(|t| inuse::ancestor_pids(t, std::process::id()))
                 .unwrap_or_default();
-            self.procs = Some(table);
+            self.procs = Some((table, self.seq));
         }
-        (self.procs.as_ref().and_then(Option::as_ref), &self.ignored)
+        (
+            self.procs.as_ref().and_then(|(t, _)| t.as_ref()),
+            &self.ignored,
+        )
     }
 
-    fn held_for(&mut self, wt: &Path, force_fresh: bool) -> Result<bool> {
-        if !force_fresh && let Some(&h) = self.held.get(wt) {
+    fn held_for(&mut self, wt: &Path, need_fresh: bool) -> Result<bool> {
+        self.held_for_with(wt, need_fresh, inuse::is_worktree_held)
+    }
+
+    fn held_for_with<F>(&mut self, wt: &Path, need_fresh: bool, fetch: F) -> Result<bool>
+    where
+        F: FnOnce(&Path) -> Result<bool>,
+    {
+        if let Some(&(h, s)) = self.held.get(wt)
+            && (!need_fresh || s == self.seq)
+        {
             return Ok(h);
         }
-        let h = inuse::is_worktree_held(wt)?;
-        self.held.insert(wt.to_path_buf(), h);
+        let h = fetch(wt)?;
+        self.held.insert(wt.to_path_buf(), (h, self.seq));
         Ok(h)
     }
 }
@@ -482,6 +367,7 @@ pub fn run(repo: &Repo, cfg: &Config, opts: &SweepOptions) -> Result<SweepOutcom
 
     let mut checks = LiveChecks::new();
     for m in measured {
+        checks.begin_item();
         process_one(
             repo,
             cfg,
@@ -568,6 +454,7 @@ fn save_state(
         },
         filesystems,
         failures,
+        round_failure: None,
     };
     state::write(&repo.state_path(), &next_state)
 }
@@ -594,4 +481,59 @@ fn build_top_kept(
     items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path)));
     items.truncate(5);
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LiveChecks;
+    use aigit_plugin_kit::platform::ProcessTable;
+    use std::path::Path;
+
+    fn empty_procs() -> Option<ProcessTable> {
+        Some(ProcessTable {
+            procs: Vec::new(),
+            skipped: 0,
+        })
+    }
+
+    #[test]
+    fn live_checks_skips_redundant_fetch_within_same_item() {
+        let mut checks = LiveChecks::new();
+        let (mut proc_calls, mut held_calls) = (0usize, 0usize);
+        let (wt1, wt2) = (Path::new("/tmp/wt-live-1"), Path::new("/tmp/wt-live-2"));
+        let check = |c: &mut LiveChecks, wt: &Path, fresh: bool, pc: &mut usize, hc: &mut usize| {
+            let _ = c.ensure_procs_with(fresh, || {
+                *pc += 1;
+                empty_procs()
+            });
+            assert!(
+                !c.held_for_with(wt, fresh, |_| {
+                    *hc += 1;
+                    Ok(false)
+                })
+                .unwrap()
+            );
+        };
+
+        // 第 1 块：头一次判断刚取过，接着动手前 need_fresh=true 不再白取第二遍。
+        checks.begin_item();
+        check(&mut checks, wt1, false, &mut proc_calls, &mut held_calls);
+        check(&mut checks, wt1, true, &mut proc_calls, &mut held_calls);
+        assert_eq!((proc_calls, held_calls), (1, 1));
+
+        // 删完第 1 块后 invalidate，第 2 块同样只取 1 遍。
+        checks.invalidate();
+        checks.begin_item();
+        check(&mut checks, wt1, false, &mut proc_calls, &mut held_calls);
+        check(&mut checks, wt1, true, &mut proc_calls, &mut held_calls);
+        assert_eq!((proc_calls, held_calls), (2, 2));
+
+        // 第 2 块未删进入第 3 块（不同目录 wt2）：
+        // 头一次复用进程表、新取 wt2 占位；动手前只重取进程表，wt2 占位不重取。
+        checks.begin_item();
+        check(&mut checks, wt2, false, &mut proc_calls, &mut held_calls);
+        assert_eq!((proc_calls, held_calls), (2, 3));
+        check(&mut checks, wt2, true, &mut proc_calls, &mut held_calls);
+        assert_eq!((proc_calls, held_calls), (3, 3));
+    }
 }

@@ -22,6 +22,21 @@ pub struct State {
     pub filesystems: Vec<FsRecord>,
     #[serde(default)]
     pub failures: BTreeMap<String, FailureRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_failure: Option<RoundFailure>,
+}
+
+/// 自动清理整圈失败的连续记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoundFailure {
+    /// 连续失败的圈数。
+    pub count: u32,
+    /// 最近一次失败的出错文字。
+    pub error: String,
+    /// 第一次失败的时间（Unix 秒）。
+    pub since: i64,
+    /// 最近一次失败那一圈的开始时间（Unix 秒）。
+    pub time: i64,
 }
 
 /// 上一圈清理的摘要。
@@ -84,6 +99,30 @@ pub fn write(path: &Path, state: &State) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state)?;
     fsutil::write_atomic(path, &bytes, true, false)?;
     Ok(())
+}
+
+/// 记一次自动整圈失败：读现有状态（不存在或损坏当空的），累加 `round_failure`，其余字段原样原子写回。
+pub fn record_round_failure(path: &Path, error: &str, started_at: i64) -> Result<()> {
+    let mut st = read(path).ok().flatten().unwrap_or_default();
+    if st.version == 0 {
+        st.version = STATE_VERSION;
+    }
+    match &mut st.round_failure {
+        Some(rf) => {
+            rf.count = rf.count.saturating_add(1);
+            rf.error = error.to_string();
+            rf.time = started_at;
+        }
+        None => {
+            st.round_failure = Some(RoundFailure {
+                count: 1,
+                error: error.to_string(),
+                since: started_at,
+                time: started_at,
+            });
+        }
+    }
+    write(path, &st)
 }
 
 /// 按本圈结果更新连续失败计数：
@@ -164,5 +203,84 @@ mod tests {
         let disc2: HashSet<String> = ["/c".into()].into();
         let f3 = update_failures(&f2, &disc2, &none, &[], 300);
         assert!(f3.is_empty());
+    }
+
+    #[test]
+    fn record_round_failure_creates_increments_preserves_fields_and_recovers_corrupt() {
+        let dir = std::env::temp_dir().join(format!("aigit-disk-state-rf-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+
+        // 1. 不存在时新建：version=1, count=1, since=time。
+        record_round_failure(&path, "first err", 1000).unwrap();
+        let st1 = read(&path).unwrap().unwrap();
+        assert_eq!(st1.version, STATE_VERSION);
+        assert!(st1.last.is_none());
+        let rf1 = st1.round_failure.unwrap();
+        assert_eq!(rf1.count, 1);
+        assert_eq!(rf1.error, "first err");
+        assert_eq!(rf1.since, 1000);
+        assert_eq!(rf1.time, 1000);
+
+        // 2. 已有 last 与 failures 时，再失败只更新 round_failure，其余字段原样保留。
+        let mut with_last = State {
+            version: STATE_VERSION,
+            last: Some(LastRun {
+                time: 900,
+                cleaned: 2,
+                freed: 4096,
+                exhausted: false,
+                top_kept: vec![],
+            }),
+            caches: CacheSummary {
+                count: 1,
+                bytes: 1024,
+            },
+            filesystems: vec![FsRecord {
+                path: "/tmp".into(),
+            }],
+            failures: BTreeMap::from([(
+                "/c".into(),
+                FailureRecord {
+                    count: 1,
+                    error: "perm".into(),
+                    since: 900,
+                    dir: Some("/wt".into()),
+                },
+            )]),
+            round_failure: Some(rf1),
+        };
+        write(&path, &with_last).unwrap();
+        record_round_failure(&path, "second err", 1600).unwrap();
+        let st2 = read(&path).unwrap().unwrap();
+        assert_eq!(st2.last.as_ref().unwrap().cleaned, 2);
+        assert_eq!(st2.caches.bytes, 1024);
+        assert_eq!(st2.filesystems.len(), 1);
+        assert_eq!(st2.failures["/c"].count, 1);
+        let rf2 = st2.round_failure.unwrap();
+        assert_eq!(rf2.count, 2);
+        assert_eq!(rf2.error, "second err");
+        assert_eq!(rf2.since, 1000);
+        assert_eq!(rf2.time, 1600);
+
+        // 3. round_failure 为 None 时不写出该字段。
+        with_last.round_failure = None;
+        write(&path, &with_last).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("round_failure"), "unexpected key in: {raw}");
+
+        // 4. 文件损坏时当空的重建。
+        fs::write(&path, b"{not valid json").unwrap();
+        assert!(read(&path).is_err());
+        record_round_failure(&path, "after corrupt", 2000).unwrap();
+        let st3 = read(&path).unwrap().unwrap();
+        assert_eq!(st3.version, STATE_VERSION);
+        assert!(st3.last.is_none());
+        let rf3 = st3.round_failure.unwrap();
+        assert_eq!(rf3.count, 1);
+        assert_eq!(rf3.since, 2000);
+        assert_eq!(rf3.time, 2000);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

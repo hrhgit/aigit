@@ -196,3 +196,105 @@ fn clean_scoped_dirs_and_dry_run_text_explain_every_cache() {
     assert_eq!(bad.json["ok"], false);
     assert_eq!(bad.json["error"], "no_dir");
 }
+
+#[test]
+fn cache_containing_worktree_is_protected_even_with_now() {
+    let lab = Lab::new("wt-in-cache");
+    let repo = lab.repo();
+    let ignore = format!("{}tmp/\n", lab.read(&repo, ".gitignore"));
+    lab.write(&repo, ".gitignore", &ignore);
+    lab.git(&repo, &["add", ".gitignore"]);
+    lab.git(&repo, &["commit", "-q", "-m", "ignore tmp"]);
+    lab.config_add("aigit-disk.cache", "tmp");
+
+    // 1. 在配成缓存的 tmp/ 里建工作目录 tmp/try，并留一个未提交文件和旧文件。
+    lab.git(&repo, &["worktree", "add", "-q", "-b", "try-wt", "tmp/try"]);
+    let wt_inside = repo.join("tmp/try");
+    let wip_file = wt_inside.join("wip.txt");
+    fs::write(&wip_file, "keep uncommitted work\n").unwrap();
+    let tmp_root = repo.join("tmp");
+    fs::write(tmp_root.join("old.bin"), vec![b'x'; 8_192]).unwrap();
+    set_tree_age(&tmp_root, 20_000);
+
+    // 2. 另一工作目录里同样配中 tmp 的旧缓存（里面没有工作目录）照常清掉。
+    let wt_plain = lab.connect("wt-plain");
+    let plain_tmp = make_plain_dir(&wt_plain, "tmp", 20_000, 8_192);
+
+    // du 与 clean -n 均列出并标注 worktree 原因。
+    let du = lab.disk(&["du", "--json"]);
+    assert_eq!(du.code, 0, "{} {}", du.out, du.err);
+    let main_caches = du.json["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["dir"].as_str().unwrap() == repo.to_string_lossy())
+        .expect("main repo in du")["caches"]
+        .as_array()
+        .unwrap();
+    assert_eq!(main_caches.len(), 1, "{main_caches:?}");
+    assert_eq!(main_caches[0]["verdict"], "keep");
+    assert_eq!(main_caches[0]["reason"], "worktree");
+
+    let dry_txt = lab.disk(&["clean", "-n", "--now"]);
+    assert_eq!(dry_txt.code, 0, "{} {}", dry_txt.out, dry_txt.err);
+    assert!(
+        dry_txt.out.contains("里面有工作目录，不动"),
+        "{}",
+        dry_txt.out
+    );
+
+    // clean --now：带工作目录的那块留着，普通那块照常清掉。
+    let res = lab.disk(&["clean", "--now", "--json"]);
+    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
+    let cleaned = res.json["cleaned"].as_array().unwrap();
+    assert_eq!(cleaned.len(), 1, "{}", res.out);
+    assert_eq!(cleaned[0]["path"], plain_tmp.to_string_lossy().as_ref());
+    assert!(!plain_tmp.exists());
+
+    let kept = res.json["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{}", res.out);
+    assert_eq!(kept[0]["verdict"], "keep");
+    assert_eq!(kept[0]["reason"], "worktree");
+    assert!(wt_inside.is_dir());
+    assert_eq!(
+        fs::read_to_string(&wip_file).unwrap(),
+        "keep uncommitted work\n"
+    );
+}
+
+#[test]
+fn center_cache_containing_worktree_is_protected_even_with_now() {
+    let lab = Lab::new("center-wt-in-cache");
+    let repo = lab.repo();
+
+    // 中心数据目录里的带标记缓存如果包含工作目录，同样标 worktree 不动。
+    let center_cache = make_tagged_cache(&lab.data_dir(), "plug/cache", 20_000, 4_096);
+    let center_wt = center_cache.join("nested-wt");
+    lab.git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "center-nested-wt",
+            center_wt.to_str().unwrap(),
+        ],
+    );
+    let wip = center_wt.join("center-wip.txt");
+    fs::write(&wip, "keep center work\n").unwrap();
+    set_tree_age(&center_cache, 20_000);
+
+    let res = lab.disk(&["clean", "--now", "--json"]);
+    assert_eq!(res.code, 0, "{} {}", res.out, res.err);
+    assert!(
+        res.json["cleaned"].as_array().unwrap().is_empty(),
+        "{}",
+        res.out
+    );
+    let kept = res.json["kept"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{}", res.out);
+    assert_eq!(kept[0]["verdict"], "keep");
+    assert_eq!(kept[0]["reason"], "worktree");
+    assert_eq!(fs::read_to_string(&wip).unwrap(), "keep center work\n");
+}
