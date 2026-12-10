@@ -487,11 +487,24 @@ pub fn run(center: &Center, mut initial_lock: Option<LockGuard>) -> Result<Value
 /// matching events, start a program that hands them over. Nobody waits for it.
 /// While one is handing over none is started: that one looks again before it
 /// ends (`run`), and what this command left is there for it to find.
-pub fn kick(center: &Center, names: &[String], known_main: Option<&MainInfo>, main_exact: bool) {
+///
+/// When `defer_spawn` is true (a spread-only runner was just kicked), still
+/// run `events_due_for` so missing `event_seen:*` cursors are initialized
+/// synchronously, but let that runner's exit spawn `plugin run` after `spread`.
+pub fn kick(
+    center: &Center,
+    names: &[String],
+    known_main: Option<&MainInfo>,
+    main_exact: bool,
+    defer_spawn: bool,
+) {
     if names.is_empty() || std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
     if !events_due_for(center, names, &BTreeSet::new(), known_main, main_exact).unwrap_or(false) {
+        return;
+    }
+    if defer_spawn {
         return;
     }
     // Let go at once, before the one we start asks for it.
