@@ -148,4 +148,4 @@ aigit: main 分支被退回或改写过（<旧 12 位> → <新 12 位>）。主
 
 新来的提交里只要带落地说明行（`Aigit-Change`、`Aigit-Version`、`Aigit-Revert`、`Aigit-Rollback`、`Aigit-Rollback-Upto`）一律报 `landing_outside`（`data.commits`）：落地只经队列。写了上述表外或已去掉的参数报 `usage`。
 
-回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。可以带 `request_id`，重发取回同一个回答。不要直接 `git update-ref refs/aigit/main`。
+回答：`main`（现在的主干）、`from`（并之前的）、`advanced`（动没动）、`merged`（做没做合并提交）。主干已经包含 `commit` 什么也不做，`advanced` 是 `false`。主干只从读到的那个提交移走，中间被别人动了就重读重做，几次都不成报 `main_moved`。事件照常是 `main_advanced`，回答交出去之前事件已落盘。不要直接 `git update-ref refs/aigit/main`。
