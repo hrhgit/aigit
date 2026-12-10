@@ -42,7 +42,7 @@ pub enum Store {
 pub struct AlarmSpec {
     /// 精确名，或带尾冒号的前缀（如 `"cancel_late:"`）。
     pub pattern: &'static str,
-    /// 给人看的模式名（如 `"cancel_late:*"`、`"mail:<failed|aborted|dir_gone>:<号>"`）。
+    /// 给人看的模式名（如 `"cancel_late:*"`、`"mail:failed:<号>"`）。
     pub display: &'static str,
     pub owner: Owner,
     pub clear: ClearPolicy,
@@ -227,7 +227,7 @@ pub const CATALOG: &[AlarmSpec] = &[
         clear: ClearPolicy::AutoWhenResolved,
         store: Store::Computed,
         divergence: false,
-        help: "同步把中断状态回报给服务器后会自动清除",
+        help: "同步把本机未回报的信件状态回报给服务器后会自动清除",
     },
     AlarmSpec {
         pattern: "mail:stale:",
@@ -285,17 +285,44 @@ pub const CATALOG: &[AlarmSpec] = &[
         help: "服务器上记录的同号冲突提醒",
     },
     AlarmSpec {
-        pattern: "mail:",
-        display: "mail:<failed|aborted|dir_gone>:<号>",
+        pattern: "mail:failed:",
+        display: "mail:failed:<号>",
         owner: Owner::Server,
         clear: ClearPolicy::OneShotDismiss,
         store: Store::MailDb,
         divergence: false,
-        help: "服务器上已终结的异常信提醒",
+        help: "服务器上执行失败的信提醒",
+    },
+    AlarmSpec {
+        pattern: "mail:aborted:",
+        display: "mail:aborted:<号>",
+        owner: Owner::Server,
+        clear: ClearPolicy::OneShotDismiss,
+        store: Store::MailDb,
+        divergence: false,
+        help: "服务器上已中断的信提醒",
+    },
+    AlarmSpec {
+        pattern: "mail:dir_gone:",
+        display: "mail:dir_gone:<号>",
+        owner: Owner::Server,
+        clear: ClearPolicy::OneShotDismiss,
+        store: Store::MailDb,
+        divergence: false,
+        help: "服务器上目标目录已删除的信提醒",
+    },
+    AlarmSpec {
+        pattern: "mail:unknown:",
+        display: "mail:unknown:<号>",
+        owner: Owner::Server,
+        clear: ClearPolicy::OneShotDismiss,
+        store: Store::MailDb,
+        divergence: false,
+        help: "服务器上处于不认识状态的信提醒",
     },
 ];
 
-/// 按精确匹配优先、最长前缀次之查找警报元数据（如 `mail:stale:1` 优先命中 `mail:stale:` 而非 `mail:`）。
+/// 按精确匹配优先、最长前缀次之查找警报元数据。
 pub fn lookup(kind: &str) -> Option<&'static AlarmSpec> {
     if let Some(exact) = CATALOG.iter().find(|s| !s.is_prefix() && s.pattern == kind) {
         return Some(exact);
@@ -333,16 +360,33 @@ pub fn is_dismissible_in(kind: &str, store: Store) -> bool {
     lookup(kind).is_some_and(|s| s.store == store && s.dismissible())
 }
 
+/// 给人看的“可清除信箱警报格式”（由 `CATALOG` 中 `Store::MailDb` 一次性条目算出，
+/// 形如 `"mail:<failed|aborted|dir_gone|unknown>:<号>"`），供 `--help` 和 `dismiss` 共用。
+pub fn dismissible_mail_display() -> String {
+    let states: Vec<&str> = CATALOG
+        .iter()
+        .filter(|s| s.store == Store::MailDb && s.dismissible())
+        .filter_map(|s| s.pattern.strip_prefix("mail:")?.strip_suffix(':'))
+        .collect();
+    format!("mail:<{}>:<号>", states.join("|"))
+}
+
 /// 给人看的“全部可 `dismiss` 的一次性警报类别”摘要，供 `--help` 和 `dismiss` 兜底提示共用。
 pub fn dismissible_summary() -> String {
-    let items: Vec<&'static str> = CATALOG
+    let mut items: Vec<String> = CATALOG
         .iter()
-        .filter(|s| s.dismissible())
-        .map(|s| s.display)
+        .filter(|s| s.dismissible() && s.store != Store::MailDb)
+        .map(|s| s.display.to_string())
         .collect();
+    if CATALOG
+        .iter()
+        .any(|s| s.store == Store::MailDb && s.dismissible())
+    {
+        items.push(dismissible_mail_display());
+    }
     match items.as_slice() {
         [] => String::new(),
-        [only] => (*only).to_string(),
+        [only] => only.clone(),
         [head @ .., last] => format!("{} 或 {last}", head.join("、")),
     }
 }
@@ -368,9 +412,44 @@ mod tests {
         assert!(!stale.dismissible());
 
         let failed = lookup("mail:failed:7").unwrap();
-        assert_eq!(failed.pattern, "mail:");
+        assert_eq!(failed.pattern, "mail:failed:");
         assert!(failed.dismissible());
         assert_eq!(failed.store, Store::MailDb);
+
+        let unknown = lookup("mail:unknown:7").unwrap();
+        assert_eq!(unknown.pattern, "mail:unknown:");
+        assert!(unknown.dismissible());
+        assert_eq!(unknown.store, Store::MailDb);
+
+        // `MailState::TROUBLE_NAMES` + `"unknown"` 与 CATALOG 里的 MailDb 一次性条目完全一致；
+        // 非异常状态（new/taken/done）与未登记状态不得匹配成可清除。
+        let mail_dismissible: Vec<&str> = CATALOG
+            .iter()
+            .filter(|s| s.store == Store::MailDb && s.dismissible())
+            .map(|s| s.pattern)
+            .collect();
+        let mut expected: Vec<String> = crate::mail::MailState::TROUBLE_NAMES
+            .iter()
+            .map(|name| format!("mail:{name}:"))
+            .collect();
+        expected.push("mail:unknown:".to_string());
+        assert_eq!(
+            mail_dismissible,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        for non_alarm in [
+            "mail:new:7",
+            "mail:taken:7",
+            "mail:done:7",
+            "mail:mystery:7",
+        ] {
+            assert!(
+                lookup(non_alarm).is_none(),
+                "{non_alarm} 不应匹配进 CATALOG：{:?}",
+                lookup(non_alarm)
+            );
+            assert!(!is_dismissible_in(non_alarm, Store::MailDb));
+        }
 
         let cli_dup = lookup("duplicate_machine").unwrap();
         assert_eq!(cli_dup.owner, Owner::Client);
@@ -412,7 +491,7 @@ mod tests {
             "mailbox_reset",
             "machine_changed",
             "duplicate_machine:*",
-            "mail:<failed|aborted|dir_gone>:<号>",
+            "mail:<failed|aborted|dir_gone|unknown>:<号>",
         ] {
             assert!(summary.contains(tok), "summary 缺少 {tok}：{summary}");
         }

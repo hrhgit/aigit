@@ -57,9 +57,9 @@
   - 收到信后先查目录在不在，先在 `state.db:mail` 落盘带随机口令的 `new` 行，再向服务器 `mail_take` 登记 `taken`（扛住本机 `state.db` 丢失），随后在那个目录里运行 `aigit -C <目录> <参数…>`（透传标准输入；输出为带布尔 `ok` 的 JSON 对象时按 `ok` 判成败，退出码 0 判失败时统一算 1，写进信箱的失败结果按 64 KiB 截断）。
   - 跑完回报服务器，服务器确认后删掉本机 `state.db:mail` 中的待报记录（若 `mail_done` 回包丢失，下次同步自动补报）。
   - 信的状态全仓统一用服务器那一套（`new`、`taken`、`done`、`failed`、`aborted`、`dir_gone`），以服务器 `mail.db` 为准；客户端 `state.db:mail` 记发 `mail_take` 前落盘的 `new` 口令、正在跑的 `taken` 口令以及尚未回报的结果。
-  - 信箱带持久随机标识，信箱缺失或更换时所有信箱请求统一回 `ok: false, error: "stale_mailbox"`，客户端三处走同一处理函数丢弃旧信箱待报结果并写日志；两端按同一规则在 30 天后清理已结束的信（`done`/`failed`/`aborted`/`dir_gone`）。
+  - 信箱带持久随机标识，信箱缺失、更换或服务器已有信箱却收到 `mail_box: null`/空串时，`mail`/`mail_take`/`mail_done` 统一回 `ok: false, error: "stale_mailbox"`，客户端三处走同一处理函数丢弃旧信箱待报结果并写日志；两端按同一规则在 30 天后清理已结束的信（`done`/`failed`/`aborted`/`dir_gone`）。
   - 目录确实没了回报 `dir_gone`，留在服务器的 `aigit upstream status` 里；查本机改动遇到瞬时错误留待下次重试。
-  - 信件号字段名全仓统一叫 `id`（`at` 回答、`mail_take`/`mail_done` 入参、`status.alarms[]`、`op:"mail"`、`mail ls`/`show` 与 `status.mail[]`；旧字段 `mail` 留作过渡兼容）。本机未回报的异常信出现在本机 `aigit upstream status`（`local_mail:<状态>:<号>`），服务器上停在 `new`/`taken` 超过 `alarmAfter` 报 `mail:stale:<号>`，不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`。
+  - 信件号字段名全仓统一叫 `id`（`at` 回答、`mail_take`/`mail_done` 入参、`status.alarms[]`、`op:"mail"`、`mail ls`/`show` 与 `status.mail[]`；旧字段 `mail` 留作过渡兼容）。本机所有未回报的信（`failed`/`aborted`/`dir_gone`/`unknown` 报出了问题，`new`/`taken`/`done` 报等着回报，与补报共用 `unreported_mail` 且文字取自 `MailState`）出现在本机 `aigit upstream status`（`local_mail:<状态>:<号>`）；服务器上停在 `new`/`taken` 超过 `alarmAfter` 报 `mail:stale:<号>`，不认识的状态值报 `mail:unknown:<号>` 且可 `dismiss`（`alarms::CATALOG` 按 `MailState` 明确列出 `mail:<failed|aborted|dir_gone|unknown>:`，不再用宽前缀 `mail:`）。
   - 放信的插件按 `aigit upstream mail show <号> --json` 查完整载荷、精确终态与 `dismissed`（区分已清除的失败信与已跑完的 `done`），也可用 `aigit upstream mail ls` 查看摘要列表；只读查询均不建库、不建锁、不切 WAL。
 - 只能放 aigit 的命令，不能放任意程序。
 - `aigit-test` 遇到目录在别的机器上时改用 `at --stdin -- agent tell … --paths-from -` 和 `mail show <号> --json` 闭环（校验 `mail_box`/`change`/`dir` 与确认调用的 `confirmed: true`，发 `--checking` 前也先查上一封回执），之后的撤话、确认、`--checking` 也一样；没装 `aigit-upstream`（命令起不来或报错）时照旧留在 `held` 里（`dir_remote`）。话照旧不插话：到了本机，由 `aigit-agent` 按它的规矩说；那台机器上的 agent 全闲着时，照常叫醒（`../agent/wake.md`）。

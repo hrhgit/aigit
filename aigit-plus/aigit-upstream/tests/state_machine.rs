@@ -304,8 +304,8 @@ fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
     let id_old_fail = mb.put_with_stdin("m1", "c2", "/w", &args, None).unwrap();
     let id_old_new = mb.put_with_stdin("m1", "c3", "/w", &args, None).unwrap();
     let id_recent = mb.put_with_stdin("m1", "c4", "/w", &args, None).unwrap();
-    mb.done(id_old_done, "done", "ok").unwrap();
-    mb.done(id_old_fail, "failed", "boom").unwrap();
+    mb.done_for("m1", id_old_done, "done", "ok").unwrap();
+    mb.done_for("m1", id_old_fail, "failed", "boom").unwrap();
     let conn = Connection::open(root.join("upstream/mail.db")).unwrap();
     conn.execute(
         "UPDATE mail SET updated=?1 WHERE id IN (?2, ?3, ?4)",
@@ -313,7 +313,7 @@ fn mail_tables_prune_old_completed_entries_and_keep_recent_or_troubles() {
     )
     .unwrap();
     drop(conn);
-    mb.done(id_recent, "done", "ok").unwrap();
+    mb.done_for("m1", id_recent, "done", "ok").unwrap();
     assert!(
         mb.show(id_old_done).unwrap().is_none(),
         "过期 done 应自动清理"

@@ -1,8 +1,8 @@
 //! 清除一次性警报：`aigit upstream dismiss <kind>|--all`，以及同步时按主干
 //! `revert` 记录自动清掉对应的 `cancel_late:<改动>@<版本>`。
 //!
-//! 只允许清一次性警报：`cancel_late:*`（删本机 `alarms` 行）与服务器上的异常信
-//! `mail:<failed|aborted|dir_gone>:<id>`（记 `dismissed` 保留审计记录，`status` 跳过）。
+//! 只允许清一次性警报：`cancel_late:*`（删本机 `alarms` 行）与服务器上的异常/未知态信
+//! `mail:<failed|aborted|dir_gone|unknown>:<id>`（记 `dismissed` 保留审计记录，`status` 跳过）。
 //! 状态型警报和状态为 `new` 的信一律显式拒绝并说明原因。
 
 use crate::Result;
@@ -45,8 +45,8 @@ pub fn dismiss_one_with_config(git: &Git, cfg: &Config, kind: &str) -> Result<Va
     }
     match spec.store {
         AlarmStore::ClientDb => {
-            if git.data_dir.join("upstream").join("state.db").is_file()
-                && State::open(&git.data_dir)?.delete_alarm(kind)?
+            if let Some(st) = State::open_existing(&git.data_dir)?
+                && st.delete_alarm(kind)?
             {
                 return Ok(json!({"ok": true, "dismissed": [kind]}));
             }
@@ -73,14 +73,18 @@ fn dismiss_mail(git: &Git, kind: &str) -> Result<Value> {
     let Some((state_name, id_str)) = rest.split_once(':') else {
         return crate::err(
             "usage",
-            format!("信箱警报格式不对：{kind}（应为 mail:<failed|aborted|dir_gone|unknown>:<号>）"),
+            format!(
+                "信箱警报格式不对：{kind}（应为 {}）",
+                alarms::dismissible_mail_display()
+            ),
         );
     };
     let Ok(id) = id_str.parse::<i64>() else {
         return crate::err(
             "usage",
             format!(
-                "信箱警报里的信件号不是整数：{kind}（应为 mail:<failed|aborted|dir_gone|unknown>:<号>）"
+                "信箱警报里的信件号不是整数：{kind}（应为 {}）",
+                alarms::dismissible_mail_display()
             ),
         );
     };
@@ -104,11 +108,10 @@ pub fn dismiss_all(git: &Git) -> Result<Value> {
 /// 同 [`dismiss_all`]，复用单次读出的配置快照。
 pub fn dismiss_all_with_config(git: &Git, cfg: &Config) -> Result<Value> {
     role::check(cfg, Need::Any)?;
-    let mut dismissed = if git.data_dir.join("upstream").join("state.db").is_file() {
-        State::open(&git.data_dir)?.dismiss_one_shot_all()?
-    } else {
-        vec![]
-    };
+    let mut dismissed = vec![];
+    if let Some(st) = State::open_existing(&git.data_dir)? {
+        dismissed.extend(st.dismiss_one_shot_all()?);
+    }
     if let Some(srv) = ServerState::open_existing(&git.data_dir)? {
         dismissed.extend(srv.dismiss_one_shot_all()?);
     }

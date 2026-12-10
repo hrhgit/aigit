@@ -2,7 +2,7 @@
 //! - S17 / M11：`status` 和 `mail ls` 走摘要视图（省略完整 `stdin`、截断 `result` 与警报文本），
 //!   4 MiB 大 `stdin` 或 2.2 MiB `\n` 大 `result` 绝不撑破 `aigit status` 4 MiB Flood；`mail show` 仍返回完整内容；
 //! - S21：客户端 `mail_done` 回答丢在半路后，下次同步从 `unreported_mail` 自愈清掉幽灵 `local_mail:aborted:*`；
-//! - S22：`MailBox::done` 与 `serve mail_done` 拒绝非法终态和缺省 `state`；
+//! - S22：`MailBox::done_for` 与 `serve mail_done` 拒绝非法终态和缺省 `state`；
 //! - M1：`status`、`mail show`、`mail ls`、`machine ls` 严格只读，新仓不建库、只读目录/旧 `DELETE` 模式库可正常读；
 //! - L1：`mail ls --machine/--change` 前缀匹配不把 `%`/`_` 当 SQL `LIKE` 通配符；
 //! - L7：`exec_mail` 用换行拼 stdout/stderr，`report_mail_done` 失败时不误标 `reported=1`。
@@ -59,7 +59,10 @@ fn summary_view_bounds_status_and_mail_ls_while_mail_show_is_full_and_literal_pr
         .put_with_stdin("m_literal", &ca, "/wt/m", &["status".into()], None)
         .unwrap();
     let big_result = "\n".repeat(2_200_000);
-    assert!(mb.done(id2, "failed", &big_result).unwrap());
+    assert!(
+        mb.done_for("m_literal", id2, "failed", &big_result)
+            .unwrap()
+    );
     // 再放一封 `mXliteral` 用来测 L1（`_` 不得通配 `X`）。
     let _id3 = mb
         .put_with_stdin("mXliteral", &ca, "/wt/x", &["status".into()], None)
@@ -149,7 +152,7 @@ fn summary_view_bounds_status_and_mail_ls_while_mail_show_is_full_and_literal_pr
     assert_eq!(ls_under.json["mail"][0]["id"], id2);
 }
 
-/// 回归 S22：`MailBox::done` 与 `serve mail_done` 拒绝非法或缺失的 `state`。
+/// 回归 S22：`MailBox::done_for` 与 `serve mail_done` 拒绝非法或缺失的 `state`。
 #[test]
 fn mail_done_rejects_missing_or_unknown_terminal_state() {
     let w = World::new("mail-s22");
@@ -164,10 +167,10 @@ fn mail_done_rejects_missing_or_unknown_terminal_state() {
         )
         .unwrap();
     assert!(
-        mb.done(id, "typo_state", "x").is_err(),
-        "MailBox::done 不得把非法终态静默写成 done"
+        mb.done_for("m1", id, "typo_state", "x").is_err(),
+        "MailBox::done_for 不得把非法终态静默写成 done"
     );
-    assert!(mb.done(id, "new", "x").is_err());
+    assert!(mb.done_for("m1", id, "new", "x").is_err());
     assert_eq!(
         mb.show(id).unwrap().map(|m| m.state).as_deref(),
         Some("new")
@@ -360,9 +363,10 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
     let server = w.open_server();
     let mut session = aigit_upstream::server::ConnSession::default();
     let site = aigit_upstream::identity::client_site(&m.git);
+    let mid = m.machine_id().unwrap().unwrap();
     let h = server.handle_in_session(
         &mut session,
-        &json!({"op": "hello", "machine": m.machine_id().unwrap().unwrap(), "since": null, "site": site}),
+        &json!({"op": "hello", "machine": &mid, "since": null, "site": site}),
     );
     assert_eq!(h["ok"], true, "{h}");
     m.mail_box = h["mail_box"].as_str().map(String::from);
@@ -379,7 +383,7 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
         .unwrap();
     drop(st);
     let mb = MailBox::open(&w.server.join("aigit")).unwrap();
-    assert!(mb.done(id, "aborted", "interrupted").unwrap());
+    assert!(mb.done_for(&mid, id, "aborted", "interrupted").unwrap());
     drop(mb);
 
     // 此时本机 status 应有 `local_mail:aborted:<id>` 警报，而服务器 pending 已不含该信。
@@ -401,7 +405,7 @@ fn lost_mail_done_reply_self_heals_ghost_alarm_and_reports_errors_and_formats_ou
     let still = State::open_readonly(&m.git.data_dir)
         .unwrap()
         .unwrap()
-        .unreported_trouble_mail()
+        .unreported_mail(None)
         .unwrap();
     assert_eq!(still.len(), 1, "L7: mail_done 失败后不得误标 reported=1");
 

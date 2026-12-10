@@ -277,13 +277,7 @@ fn m13_transient_local_show_error_does_not_report_dir_gone() {
     sim.pass(0, Faults::none(), None).unwrap();
     let change = sim.w.change(&sim.ms[0]);
     let data = sim.server.git.data_dir.clone();
-    let put = aigit_upstream::at::at_with(
-        &sim.server.run,
-        &data,
-        &change,
-        &["count".into(), "retry-ok".into()],
-    )
-    .unwrap();
+    let put = sim.at(&change, &["count", "retry-ok"]).unwrap();
     let mail_id = put["mail"].as_i64().unwrap();
 
     // 造一个包装脚本：只在收到 `op == "show"` 的 request 时返回 busy，其余正常转给真 aigit。
@@ -416,18 +410,14 @@ fn m9_mail_crash_fault_points_abort_at_most_once_and_settle() {
     sim.w.edit(&sim.ms[0], "f0.txt", 1, "a");
     sim.pass(0, Faults::none(), None).unwrap();
     let ca = sim.w.change(&sim.ms[0]);
-    let data = sim.server.git.data_dir.clone();
 
-    let srv_run = sim.server.run.clone();
-    let put = |tag: &str| -> i64 {
-        let v =
-            aigit_upstream::at::at_with(&srv_run, &data, &ca, &["count".into(), tag.to_string()])
-                .unwrap();
+    let put = |sim: &Sim, tag: &str| -> i64 {
+        let v = sim.at(&ca, &["count", tag]).unwrap();
         v["mail"].as_i64().unwrap()
     };
 
     // 1. 故障点 mail_before_exec：已记 running，还没执行命令就被杀 -> 0 次执行，aborted 进警报。
-    let id1 = put("before-exec");
+    let id1 = put(&sim, "before-exec");
     sim.mail.push((id1, "before-exec".into()));
     {
         let mut m0 = sim.machine(0);
@@ -440,7 +430,7 @@ fn m9_mail_crash_fault_points_abort_at_most_once_and_settle() {
     assert!(sim.w.count_log().is_empty(), "重连后绝不补跑第二遍");
 
     // 2. 故障点 mail_after_exec：已执行完命令，finish_mail 落盘前被杀 -> 1 次执行，aborted 进警报。
-    let id2 = put("after-exec");
+    let id2 = put(&sim, "after-exec");
     sim.mail.push((id2, "after-exec".into()));
     {
         let mut m0 = sim.machine(0);
@@ -453,7 +443,7 @@ fn m9_mail_crash_fault_points_abort_at_most_once_and_settle() {
     assert_eq!(sim.w.count_log().len(), 1, "重连后绝不再跑第二遍");
 
     // 3. 正常未中断的一封信 -> 跑 1 次，done。
-    let id3 = put("normal-ok");
+    let id3 = put(&sim, "normal-ok");
     sim.mail.push((id3, "normal-ok".into()));
 
     // stabilize() 会运行 invariants::settled 严格核对 3 封信的状态、执行次数与服务器警报。

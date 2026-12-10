@@ -413,16 +413,31 @@ fn legacy_server_without_hello_ops_skips_mail_take() {
 }
 
 #[test]
-fn dismiss_mail_delegates_all_validation_to_mailbox() {
+fn dismiss_mail_catalog_gates_allowed_states_and_mailbox_validates_entries() {
     let w = World::new("wire-mb-dismiss-single");
     w.aigit(&w.server, &["upstream", "install", "--server"]);
 
-    // 1. 无 mail.db 时，mail:new:999 / mail:done:999 均报 not_found（而非 cannot_dismiss）。
+    // 1. 无 mail.db 时：非异常状态（new/taken/done）由 CATALOG 直接拒为 cannot_dismiss；
+    //    可清除的异常/未知态格式（failed/aborted/dir_gone/unknown）因无库报 not_found，且不建 mail.db。
     for kind in ["mail:new:999", "mail:taken:999", "mail:done:999"] {
+        let r = w.aigit(&w.server, &["upstream", "dismiss", kind, "--json"]);
+        assert_ne!(r.code, 0, "{kind}: {}", r.out);
+        assert_eq!(r.json["error"], "cannot_dismiss", "{kind}: {}", r.out);
+    }
+    for kind in [
+        "mail:failed:999",
+        "mail:aborted:999",
+        "mail:dir_gone:999",
+        "mail:unknown:999",
+    ] {
         let r = w.aigit(&w.server, &["upstream", "dismiss", kind, "--json"]);
         assert_ne!(r.code, 0, "{kind}: {}", r.out);
         assert_eq!(r.json["error"], "not_found", "{kind}: {}", r.out);
     }
+    assert!(
+        !w.server.join("aigit/upstream/mail.db").exists(),
+        "dismiss 不应凭空建 mail.db"
+    );
 
     // 2. 建出 mail.db，包含 new / taken / done / mystery 四种状态的信。
     let mb = MailBox::open(&w.server.join("aigit")).unwrap();
@@ -434,22 +449,32 @@ fn dismiss_mail_delegates_all_validation_to_mailbox() {
     let id_taken = put("b");
     let id_done = put("c");
     let id_mystery = put("d");
-    assert!(mb.take(id_taken, "claim-1").unwrap().0);
-    assert!(mb.done(id_done, "done", "ok").unwrap());
+    assert!(mb.take_for("m1", id_taken, "claim-1").unwrap().0);
+    assert!(mb.done_for("m1", id_done, "done", "ok").unwrap());
     drop(mb);
     let conn = Connection::open(w.server.join("aigit/upstream/mail.db")).unwrap();
     conn.execute("UPDATE mail SET state='mystery' WHERE id=?1", [id_mystery])
         .unwrap();
     drop(conn);
 
-    // 3. 信不存在一律回 not_found，即使写成 new/taken/done。
+    // 3. 已有 mail.db：new/taken/done 仍由 CATALOG 拒为 cannot_dismiss；可清除格式查不到信报 not_found。
     for kind in ["mail:new:999", "mail:taken:999", "mail:done:999"] {
+        let r = w.aigit(&w.server, &["upstream", "dismiss", kind, "--json"]);
+        assert_ne!(r.code, 0, "{kind}: {}", r.out);
+        assert_eq!(r.json["error"], "cannot_dismiss", "{kind}: {}", r.out);
+    }
+    for kind in [
+        "mail:failed:999",
+        "mail:aborted:999",
+        "mail:dir_gone:999",
+        "mail:unknown:999",
+    ] {
         let r = w.aigit(&w.server, &["upstream", "dismiss", kind, "--json"]);
         assert_ne!(r.code, 0, "{kind}: {}", r.out);
         assert_eq!(r.json["error"], "not_found", "{kind}: {}", r.out);
     }
 
-    // 4. 信存在且为 new/taken/done 一律回 cannot_dismiss。
+    // 4. 信存在且为 new/taken/done 一律回 cannot_dismiss（含猜错成 mail:failed:<id_new>）。
     for kind in [
         format!("mail:new:{id_new}"),
         format!("mail:failed:{id_new}"),
@@ -473,7 +498,7 @@ fn dismiss_mail_delegates_all_validation_to_mailbox() {
     );
     assert_ne!(raw_unknown.code, 0, "{}", raw_unknown.out);
     assert_eq!(
-        raw_unknown.json["error"], "not_found",
+        raw_unknown.json["error"], "cannot_dismiss",
         "{}",
         raw_unknown.out
     );

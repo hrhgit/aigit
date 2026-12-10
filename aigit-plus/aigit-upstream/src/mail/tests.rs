@@ -241,8 +241,8 @@ fn client_and_server_prune_handle_zero_updated_identically() {
     let id1 = mb.put_with_stdin("m1", "c1", "/w", &args, None).unwrap();
     let id2 = mb.put_with_stdin("m1", "c2", "/w", &args, None).unwrap();
     let id3 = mb.put_with_stdin("m1", "c3", "/w", &args, None).unwrap();
-    mb.done(id1, "done", "ok").unwrap();
-    mb.done(id2, "failed", "err").unwrap();
+    mb.done_for("m1", id1, "done", "ok").unwrap();
+    mb.done_for("m1", id2, "failed", "err").unwrap();
     mb.db.execute("UPDATE mail SET updated = 0", []).unwrap();
     let srv_pruned = mb.prune_ended(cutoff).unwrap();
 
@@ -332,10 +332,71 @@ fn readonly_mail_compat_drops_expired_columns_and_keeps_meta_compat() {
     assert!(st.mail_entry("b1", 1).unwrap().is_none());
     assert_eq!(st.mail_entry("b1", 2).unwrap().unwrap().state, "taken");
     assert_eq!(st.mail_entry("b1", 3).unwrap().unwrap().state, "new");
-    let trouble = st.unreported_trouble_mail().unwrap();
-    assert_eq!(trouble.len(), 1);
-    assert_eq!(trouble[0].id, 2);
-    assert_eq!(trouble[0].state, "taken");
+    let unreported = st.unreported_mail(None).unwrap();
+    assert_eq!(unreported.len(), 2);
+    assert_eq!(unreported[0].id, 2);
+    assert_eq!(unreported[0].state, "taken");
+    assert_eq!(unreported[1].id, 3);
+    assert_eq!(unreported[1].state, "new");
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn take_for_and_done_for_enforce_ownership_and_missing_not_found() {
+    let mb = mem_mailbox();
+    let id = mb
+        .put_with_stdin("m1", "c1", "/wt", &["status".into()], None)
+        .unwrap();
+
+    // 不存在的信件号和别机的信件号一律报 not_found。
+    assert_eq!(mb.take_for("m1", 999, "c").unwrap_err().code, "not_found");
+    assert_eq!(mb.take_for("m2", id, "c").unwrap_err().code, "not_found");
+    assert_eq!(
+        mb.done_for("m1", 999, "done", "ok").unwrap_err().code,
+        "not_found"
+    );
+    assert_eq!(
+        mb.done_for("m2", id, "done", "ok").unwrap_err().code,
+        "not_found"
+    );
+
+    // 本机取信成功、同口令幂等、异口令拒绝；回报一次生效、重复回报返回 false 且不改原结果。
+    assert_eq!(mb.take_for("m1", id, "c1").unwrap(), (true, "taken".into()));
+    assert_eq!(mb.take_for("m1", id, "c1").unwrap(), (true, "taken".into()));
+    assert_eq!(
+        mb.take_for("m1", id, "c2").unwrap(),
+        (false, "taken".into())
+    );
+    assert!(mb.done_for("m1", id, "done", "first").unwrap());
+    assert!(!mb.done_for("m1", id, "failed", "second").unwrap());
+    let rec = mb.show(id).unwrap().unwrap();
+    assert_eq!(rec.state, "done");
+    assert_eq!(rec.result, "first");
+}
+
+#[test]
+fn state_open_existing_only_opens_existing_db() {
+    let root = std::env::temp_dir().join(format!(
+        "aigit-up-state-open-existing-{}-{}",
+        std::process::id(),
+        aigit_plugin_kit::now()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    assert!(
+        crate::local::State::open_existing(&root).unwrap().is_none(),
+        "state.db 不存在时 open_existing 应返回 None"
+    );
+    assert!(!root.exists(), "open_existing 不得凭空建目录或 state.db");
+
+    let st = crate::local::State::open(&root).unwrap();
+    st.alarm("server_changed", "changed", 1).unwrap();
+    drop(st);
+
+    let existing = crate::local::State::open_existing(&root)
+        .unwrap()
+        .expect("已有 state.db 时 open_existing 应打开成功");
+    assert!(existing.delete_alarm("server_changed").unwrap());
+    drop(existing);
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -157,6 +157,15 @@ pub fn server_supports_mail_take(m: &Machine) -> bool {
     m.supports_op("mail_take")
 }
 
+/// 过渡兼容（删除条件：2027-03-01 之后确认不再兼容忽略 `op:"mail"` 里 `mail_box: null` 的旧服务器时删除）。
+///
+/// 新服务器已有信箱却收到 `mail_box: null` 时会直接回 `stale_mailbox`；
+/// 若旧服务器忽略 `mail_box: null` 并在回答里带回中途建出的非空 `mail_box`，客户端不得采信它，
+/// 跳过本轮取信，等下轮 `hello` 核对后再取。
+pub fn legacy_server_ignored_null_mail_box(box_id: &str, reply: &Value) -> bool {
+    box_id.is_empty() && reply["mail_box"].as_str().is_some_and(|s| !s.is_empty())
+}
+
 /// 过渡兼容（删除条件：2027-03-01 之后确认所有调用方均改为读 `id` 而不再读旧字段 `mail` 时删除）。
 /// 为 `at` 放信回答、`mail_take`/`mail_done` 请求与 `status.alarms[]` 保留同值的旧字段 `"mail"`。
 pub fn add_legacy_mail_id_field(out: &mut Value, id: i64) {
@@ -285,14 +294,6 @@ impl LocalMailReadCompat {
     pub const fn reported_and_clause(self) -> &'static str {
         if self.has_reported {
             " AND reported = 0"
-        } else {
-            ""
-        }
-    }
-
-    pub const fn reported_where_prefix(self) -> &'static str {
-        if self.has_reported {
-            "reported = 0 AND "
         } else {
             ""
         }

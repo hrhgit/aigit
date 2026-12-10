@@ -32,8 +32,7 @@ pub fn mail(m: &mut Machine, link: &mut dyn Link) -> Result<usize> {
         return Ok(0);
     }
     let got = crate::machine::checked(said)?;
-    if box_id.is_empty() && got["mail_box"].as_str().is_some_and(|s| !s.is_empty()) {
-        // hello 时服务器尚无信箱，中途才建出：不采信回答里带来的 mail_box，等下轮 hello 核对后再取。
+    if crate::compat::legacy_server_ignored_null_mail_box(&box_id, &got) {
         return Ok(0);
     }
     let mut count = 0;
@@ -122,7 +121,7 @@ fn reconcile_unreported_local_mail(
     box_id: &str,
     seen_ids: &HashSet<i64>,
 ) -> Result<()> {
-    for local in m.state.unreported_mail(box_id)? {
+    for local in m.state.unreported_mail(Some(box_id))? {
         if seen_ids.contains(&local.id) {
             continue;
         }

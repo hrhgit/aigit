@@ -51,6 +51,31 @@ impl Sim {
         m
     }
 
+    /// 在指定服务器仓库运行 `aigit upstream at <change> --json -- <args...>`（走真实 CLI 入口与隔离环境）。
+    pub fn at_on(
+        &self,
+        server_path: &std::path::Path,
+        change: &str,
+        args: &[&str],
+    ) -> Result<serde_json::Value, String> {
+        let mut full = vec!["upstream", "at", change, "--json", "--"];
+        full.extend_from_slice(args);
+        let r = self.w.aigit(server_path, &full);
+        if r.code == 0 && r.json["ok"] == true {
+            Ok(r.json)
+        } else {
+            Err(r.json["error"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| format!("exit {}: {} {}", r.code, r.out, r.err)))
+        }
+    }
+
+    /// 在主服务器仓库运行 `aigit upstream at <change> --json -- <args...>`。
+    pub fn at(&self, change: &str, args: &[&str]) -> Result<serde_json::Value, String> {
+        self.at_on(&self.w.server, change, args)
+    }
+
     /// 同步一次。`budget`：做到第几步时本机服务被杀。
     pub fn pass(
         &mut self,

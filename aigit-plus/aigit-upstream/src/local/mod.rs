@@ -17,7 +17,7 @@ use crate::compat::LocalMailReadCompat;
 use crate::db::{has_table, open_db, open_db_readonly, write_tx};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// 客户端唯一分叉警报格的两种取值（同一时间最多只存在一条）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,8 +72,12 @@ pub struct State {
 }
 
 impl State {
+    fn path(data_dir: &Path) -> PathBuf {
+        data_dir.join("upstream").join("state.db")
+    }
+
     pub fn open(data_dir: &Path) -> Result<Self> {
-        let db = open_db(&data_dir.join("upstream").join("state.db"), SCHEMA)?;
+        let db = open_db(&Self::path(data_dir), SCHEMA)?;
         crate::compat::migrate_state_mail_table(&db)?;
         crate::compat::migrate_state_denials_table(&db)?;
         crate::compat::migrate_unverified_denials(&db)?;
@@ -87,9 +91,17 @@ impl State {
         })
     }
 
+    /// 仅当 `state.db` 已存在时按读写打开（避免在无状态库仓库上凭空建库）。
+    pub fn open_existing(data_dir: &Path) -> Result<Option<Self>> {
+        if !Self::path(data_dir).is_file() {
+            return Ok(None);
+        }
+        Self::open(data_dir).map(Some)
+    }
+
     /// 严格只读地打开已存在的 `state.db`（不建文件、不切 WAL、不跑迁移 DDL，M1）。
     pub fn open_readonly(data_dir: &Path) -> Result<Option<Self>> {
-        let Some(db) = open_db_readonly(&data_dir.join("upstream").join("state.db"))? else {
+        let Some(db) = open_db_readonly(&Self::path(data_dir))? else {
             return Ok(None);
         };
         let mail_compat = LocalMailReadCompat::probe(&db);

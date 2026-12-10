@@ -4,7 +4,6 @@
 
 use crate::net::Faults;
 use crate::world::Sim;
-use aigit_upstream::at::at_with;
 
 /// 一步做什么。
 #[derive(Debug, Clone, Copy)]
@@ -160,18 +159,10 @@ fn apply(sim: &mut Sim, op: Op, step: usize) {
                 return;
             }
             let tag = format!("mail{step}");
-            let data = sim.server.git.data_dir.clone();
-            let r = at_with(
-                &sim.server.run,
-                &data,
-                &change,
-                &["count".into(), tag.clone()],
-            );
+            let r = sim.at(&change, &["count", &tag]);
             sim.trace.push(format!(
                 "  at {change} -> {:?}",
-                r.as_ref()
-                    .map(|v| v["mail"].clone())
-                    .map_err(|e| e.code.as_ref())
+                r.as_ref().map(|v| v["mail"].clone())
             ));
             if let Ok(v) = r
                 && let Some(id) = v["mail"].as_i64()

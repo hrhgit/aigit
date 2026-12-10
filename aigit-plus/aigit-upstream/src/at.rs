@@ -78,10 +78,11 @@ pub fn at_stdin_with_config(
     args: &[String],
     stdin: Option<&str>,
 ) -> Result<Value> {
-    at_with_checked(
+    role::check(cfg, Need::Any)?;
+    at_checked(
         &Runner::new(&git.common_dir),
         &git.data_dir,
-        Some(cfg),
+        cfg,
         change,
         args,
         stdin,
@@ -128,10 +129,10 @@ pub fn at_json_input_with_config(git: &Git, cfg: &Config, raw: &str) -> Result<V
         return crate::err("usage", "at --input-json 的 meta 必须是 JSON 对象或 null");
     }
     let remote_hint = parse_remote_hint(&req)?;
-    at_with_checked(
+    at_checked(
         &Runner::new(&git.common_dir),
         &git.data_dir,
-        Some(cfg),
+        cfg,
         change,
         &args,
         stdin,
@@ -163,48 +164,17 @@ fn parse_remote_hint(req: &Value) -> Result<Option<(&str, &str)>> {
     }
 }
 
-/// 同 `at`，用给的 `run` 跑 aigit（`data_dir` 是服务器的数据目录，信箱在那里）。
-pub fn at_with(run: &Runner, data_dir: &Path, change: &str, args: &[String]) -> Result<Value> {
-    at_with_checked(run, data_dir, None, change, args, None, None, None)
-}
-
-/// 同 `at_with`，并支持把可选标准输入透传给本机命令或存入远端信箱。
-pub fn at_with_stdin(
-    run: &Runner,
-    data_dir: &Path,
-    change: &str,
-    args: &[String],
-    stdin: Option<&str>,
-) -> Result<Value> {
-    at_with_checked(run, data_dir, None, change, args, stdin, None, None)
-}
-
-/// 完整入口：支持透传 `stdin` 与结构化 `meta`（存入远端信箱供 `mail show` 返回）。
-pub fn at_with_full(
-    run: &Runner,
-    data_dir: &Path,
-    change: &str,
-    args: &[String],
-    stdin: Option<&str>,
-    meta: Option<&Value>,
-) -> Result<Value> {
-    at_with_checked(run, data_dir, None, change, args, stdin, meta, None)
-}
-
 #[allow(clippy::too_many_arguments)]
-fn at_with_checked(
+fn at_checked(
     run: &Runner,
     data_dir: &Path,
-    cfg: Option<&Config>,
+    cfg: &Config,
     change: &str,
     args: &[String],
     stdin: Option<&str>,
     meta: Option<&Value>,
     remote_hint: Option<(&str, &str)>,
 ) -> Result<Value> {
-    if let Some(cfg) = cfg {
-        role::check(cfg, Need::Any)?;
-    }
     if args.is_empty() {
         return crate::err(
             "usage",
@@ -251,7 +221,7 @@ fn at_with_checked(
 #[allow(clippy::too_many_arguments)]
 fn queue_remote_mail(
     data_dir: &Path,
-    cfg: Option<&Config>,
+    cfg: &Config,
     change: &str,
     machine: &str,
     path: &str,
@@ -259,9 +229,7 @@ fn queue_remote_mail(
     stdin: Option<&str>,
     meta: Option<&Value>,
 ) -> Result<Value> {
-    if let Some(cfg) = cfg {
-        role::check(cfg, Need::ServerOnly)?;
-    }
+    role::check(cfg, Need::ServerOnly)?;
     let mb = MailBox::open(data_dir)?;
     let box_id = mb.box_id()?;
     let id = mb.put_full(machine, change, path, args, stdin, meta)?;

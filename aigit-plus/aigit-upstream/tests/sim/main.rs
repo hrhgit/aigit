@@ -101,14 +101,9 @@ fn killed_mid_sync_loses_and_repeats_nothing() {
             .edit(&sim.ms[1].clone(), "f3.txt", 5 + round % 5, &text);
         // 给 alpha 的目录放一封信（改动送上去了才放得进）。
         let change = sim.w.change(&sim.ms[0]);
-        let data = sim.server.git.data_dir.clone();
         let tag = format!("mail{round}");
-        if let Ok(v) = aigit_upstream::at::at_with(
-            &sim.server.run,
-            &data,
-            &change,
-            &["count".into(), tag.clone()],
-        ) && let Some(id) = v["mail"].as_i64()
+        if let Ok(v) = sim.at(&change, &["count", &tag])
+            && let Some(id) = v["mail"].as_i64()
         {
             sim.mail.push((id, tag));
         }
@@ -253,13 +248,7 @@ fn crashed_mid_mail_reports_aborted_and_alarms() {
     sim.pass(0, Faults::none(), None).unwrap();
     let change = sim.w.change(&sim.ms[0]);
     let data = sim.server.git.data_dir.clone();
-    let v = aigit_upstream::at::at_with(
-        &sim.server.run,
-        &data,
-        &change,
-        &["count".into(), "crash-tag".into()],
-    )
-    .unwrap();
+    let v = sim.at(&change, &["count", "crash-tag"]).unwrap();
     let id = v["mail"].as_i64().unwrap();
     let box_id = aigit_upstream::mail::MailBox::open(&data)
         .unwrap()

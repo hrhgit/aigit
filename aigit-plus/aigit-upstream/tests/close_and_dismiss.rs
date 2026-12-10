@@ -413,7 +413,7 @@ fn dismiss_help_and_fallback_match_catalog_and_server_rejections_clear_on_sync()
         "mailbox_reset",
         "machine_changed",
         "duplicate_machine:*",
-        "mail:<failed|aborted|dir_gone>:<号>",
+        "mail:<failed|aborted|dir_gone|unknown>:<号>",
     ] {
         assert!(
             help.out.contains(token),

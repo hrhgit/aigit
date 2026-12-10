@@ -300,3 +300,111 @@ fn rebuilt_mailbox_between_hello_and_mail_rpc_returns_stale_mailbox() {
         Some("new")
     );
 }
+
+#[test]
+fn server_mailbox_rpcs_reject_null_and_empty_mail_box_when_box_exists() {
+    let w = World::new("mb-sess-null-box");
+    let srv = w.open_server();
+
+    // 1. 尚无 mail.db 时：op:"mail" 带 null / 空串 返回空数组不报错，mail_take / mail_done 仍回 stale_mailbox 且不建库。
+    let mut sess = ConnSession::default();
+    let h = srv.handle_in_session(
+        &mut sess,
+        &json!({"op": "hello", "machine": "m-alpha", "since": null, "site": "h:/alpha"}),
+    );
+    assert_eq!(h["ok"], true, "{h}");
+    assert!(h["mail_box"].is_null(), "{h}");
+    for empty_box in [Value::Null, json!("")] {
+        let m = srv.handle_in_session(&mut sess, &json!({"op": "mail", "mail_box": empty_box}));
+        assert_eq!(m["ok"], true, "无箱时 op:mail 带 {empty_box} 应放行：{m}");
+        assert!(m["mail_box"].is_null(), "{m}");
+        assert_eq!(m["mail"], json!([]));
+
+        let t = srv.handle_in_session(
+            &mut sess,
+            &json!({"op": "mail_take", "id": 1, "claim": "c1", "mail_box": empty_box}),
+        );
+        assert_eq!(t["ok"], false, "{t}");
+        assert_eq!(t["error"], "stale_mailbox", "{t}");
+
+        let d = srv.handle_in_session(
+            &mut sess,
+            &json!({"op": "mail_done", "id": 1, "state": "done", "result": "ok", "mail_box": empty_box}),
+        );
+        assert_eq!(d["ok"], false, "{d}");
+        assert_eq!(d["error"], "stale_mailbox", "{d}");
+    }
+    assert!(!w.server.join("aigit/upstream/mail.db").exists());
+
+    // 2. 服务器中途建出 mail.db 并放入一封信：三个入口收到 mail_box: null 或空串一律答 stale_mailbox。
+    let mb = MailBox::open(&w.server.join("aigit")).unwrap();
+    let id = mb
+        .put_with_stdin(
+            "m-alpha",
+            &"a".repeat(32),
+            "/wt/alpha",
+            &["status".into()],
+            None,
+        )
+        .unwrap();
+    drop(mb);
+
+    for bad_box in [Value::Null, json!("")] {
+        for req in [
+            json!({"op": "mail", "mail_box": bad_box}),
+            json!({"op": "mail_take", "id": id, "claim": "c1", "mail_box": bad_box}),
+            json!({"op": "mail_done", "id": id, "state": "done", "result": "ok", "mail_box": bad_box}),
+        ] {
+            let ans = srv.handle_in_session(&mut sess, &req);
+            assert_eq!(ans["ok"], false, "{req} -> {ans}");
+            assert_eq!(
+                ans["error"], "stale_mailbox",
+                "服务器已有信箱时 {req} 必须统一回 stale_mailbox：{ans}"
+            );
+        }
+    }
+
+    let mb_check = MailBox::open_readonly(&w.server.join("aigit"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        mb_check.show(id).unwrap().map(|x| x.state).as_deref(),
+        Some("new"),
+        "被 stale_mailbox 拒绝后信件状态不得被修改"
+    );
+}
+
+#[test]
+fn down_mail_skips_legacy_server_that_ignores_null_mail_box() {
+    let w = World::new("mb-sess-legacy-null-box");
+    let a = w.machine("alpha");
+    w.edit(&a, "f0.txt", 1, "hi");
+    let ca = w.change(&a);
+    w.sync(&a);
+
+    let mut m = w.open_machine(&a);
+    m.mail_box = None;
+    let mid = m.machine_id().unwrap().unwrap();
+    let shown = m.local(json!({"op": "show", "id": &ca})).unwrap();
+    let wt = shown["dir"]["path"].as_str().unwrap().to_string();
+    let mut link = MockLink {
+        on_call: Box::new(move |req| match req["op"].as_str().unwrap_or("") {
+            "mail" => {
+                assert!(req["mail_box"].is_null(), "{req}");
+                json!({
+                    "ok": true,
+                    "mail_box": "mid-created-box",
+                    "mail": [{
+                        "id": 1, "machine": mid, "change": ca, "dir": wt,
+                        "args": ["count", "should-skip"], "stdin": null, "state": "new",
+                        "result": "", "created": 1, "updated": 1, "dismissed": null
+                    }]
+                })
+            }
+            other => panic!("旧服忽略 mail_box: null 时客户端应跳过本轮，不应再发 {other}"),
+        }),
+    };
+    let ran = aigit_upstream::down::mail(&mut m, &mut link).unwrap();
+    assert_eq!(ran, 0);
+    assert!(w.count_log().is_empty());
+}

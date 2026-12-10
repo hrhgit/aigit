@@ -45,26 +45,14 @@ fn s8_server_rebuilt_mailbox_does_not_swallow_new_mail() {
     let change = sim.w.change(&sim.ms[0]);
     let data = sim.server.git.data_dir.clone();
 
-    let put1 = aigit_upstream::at::at_with(
-        &sim.server.run,
-        &data,
-        &change,
-        &["count".into(), "old-box".into()],
-    )
-    .unwrap();
+    let put1 = sim.at(&change, &["count", "old-box"]).unwrap();
     assert_eq!(put1["mail"].as_i64(), Some(1));
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(sim.w.count_log().len(), 1);
 
     // 删掉服务器 mail.db 重建，新放一封全新信件（id 仍为 1）。
     delete_upstream_db(&data, "mail.db");
-    let put2 = aigit_upstream::at::at_with(
-        &sim.server.run,
-        &data,
-        &change,
-        &["count".into(), "new-box".into()],
-    )
-    .unwrap();
+    let put2 = sim.at(&change, &["count", "new-box"]).unwrap();
     assert_eq!(put2["mail"].as_i64(), Some(1));
 
     sim.pass(0, Faults::none(), None).unwrap();
@@ -101,14 +89,7 @@ fn s8_switching_server_alarms_and_invalidates_per_server_caches() {
         sim.w.ok(&sim.ms[0].repo, &["show", &cb])["change"]["state"],
         "open"
     );
-    let data1 = sim.server.git.data_dir.clone();
-    let put1 = aigit_upstream::at::at_with(
-        &sim.server.run,
-        &data1,
-        &ca,
-        &["count".into(), "srv1-mail".into()],
-    )
-    .unwrap();
+    let put1 = sim.at(&ca, &["count", "srv1-mail"]).unwrap();
     assert_eq!(put1["mail"].as_i64(), Some(1));
     sim.pass(0, Faults::none(), None).unwrap();
     assert_eq!(sim.w.count_log().len(), 1);
@@ -158,14 +139,9 @@ fn s8_switching_server_alarms_and_invalidates_per_server_caches() {
     );
 
     // server2 发第 1 封信给 M0（id=1）：绝不能撞上 server1 的 mail #1。
-    let data2 = server2.git.data_dir.clone();
-    let put2 = aigit_upstream::at::at_with(
-        &server2.run,
-        &data2,
-        &ca,
-        &["count".into(), "srv2-mail".into()],
-    )
-    .unwrap();
+    let put2 = sim
+        .at_on(&server2_path, &ca, &["count", "srv2-mail"])
+        .unwrap();
     assert_eq!(put2["mail"].as_i64(), Some(1));
     {
         let mut m0 = sim.machine(0);
@@ -254,7 +230,6 @@ fn m14_duplicate_machine_id_alarms_and_refuses_sync() {
     sim.pass(0, Faults::none(), None).unwrap();
     let id0 = state(&sim, 0).meta(MACHINE_KEY).unwrap().unwrap();
     let ca = sim.w.change(&sim.ms[0]);
-    let data = sim.server.git.data_dir.clone();
 
     // 模拟把 M0 的 `.git/aigit/state.db` 拷贝到 M1（使两机同号）。
     // 先让 M1 在自己的目录里发一个改动并同步一次（单次换位 A->B 视作搬家），
@@ -264,13 +239,7 @@ fn m14_duplicate_machine_id_alarms_and_refuses_sync() {
     let cb = sim.w.change(&sim.ms[1]);
     sim.pass(1, Faults::none(), None).unwrap();
 
-    let put = aigit_upstream::at::at_with(
-        &sim.server.run,
-        &data,
-        &cb,
-        &["count".into(), "for-m1".into()],
-    )
-    .unwrap();
+    let put = sim.at(&cb, &["count", "for-m1"]).unwrap();
     let mail_id = put["mail"].as_i64().unwrap();
 
     let err = sim.pass(0, Faults::none(), None).unwrap_err();
@@ -283,7 +252,7 @@ fn m14_duplicate_machine_id_alarms_and_refuses_sync() {
         "M0 应记 duplicate_machine 警报：{:?}",
         alarm_kinds(&sim, 0)
     );
-    let mb = aigit_upstream::mail::MailBox::open(&data).unwrap();
+    let mb = aigit_upstream::mail::MailBox::open(&sim.server.git.data_dir).unwrap();
     assert_eq!(
         mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
         Some("new"),
@@ -354,14 +323,7 @@ fn m7_state_db_loss_after_mail_run_does_not_run_mail_twice() {
     sim.w.edit(&sim.ms[0], "f0.txt", 1, "a");
     sim.pass(0, Faults::none(), None).unwrap();
     let ca = sim.w.change(&sim.ms[0]);
-    let data = sim.server.git.data_dir.clone();
-    let put = aigit_upstream::at::at_with(
-        &sim.server.run,
-        &data,
-        &ca,
-        &["count".into(), "once-only".into()],
-    )
-    .unwrap();
+    let put = sim.at(&ca, &["count", "once-only"]).unwrap();
     let mail_id = put["mail"].as_i64().unwrap();
 
     // 第一次同步：信执行完一次，但 `mail_done` 到达服务器前断了。
@@ -387,7 +349,7 @@ fn m7_state_db_loss_after_mail_run_does_not_run_mail_twice() {
         "state.db 丢失后同一封信绝不能跑第二遍：{:?}",
         sim.w.count_log()
     );
-    let mb = aigit_upstream::mail::MailBox::open(&data).unwrap();
+    let mb = aigit_upstream::mail::MailBox::open(&sim.server.git.data_dir).unwrap();
     assert_eq!(
         mb.show(mail_id).unwrap().map(|m| m.state).as_deref(),
         Some("aborted"),

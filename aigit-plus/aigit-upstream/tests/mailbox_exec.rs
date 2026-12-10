@@ -340,3 +340,64 @@ fn kit_tell_passes_resolved_remote_target_so_at_skips_second_show() {
     assert_ne!(bad.code, 0, "{}", bad.out);
     assert_eq!(bad.json["error"], "usage", "{}", bad.out);
 }
+
+#[test]
+fn local_status_surfaces_all_unreported_mail_states_with_unified_labels() {
+    let w = World::new("mb-local-unreported-all");
+    let a = w.machine("alpha");
+    w.sync(&a);
+
+    let data_dir = a.repo.join(".git/aigit");
+    let st = aigit_upstream::local::State::open(&data_dir).unwrap();
+    let box_id = "box-local-all";
+    st.prepare_mail(box_id, 1).unwrap();
+    st.mark_mail_taken(box_id, 2).unwrap();
+    st.finish_mail(box_id, 3, "done", "ok-out").unwrap();
+    st.finish_mail(box_id, 4, "failed", "cmd-boom").unwrap();
+    st.finish_mail(box_id, 5, "aborted", "stopped-midway")
+        .unwrap();
+    st.finish_mail(box_id, 6, "dir_gone", "wt-removed").unwrap();
+    st.finish_mail(box_id, 7, "mystery", "odd-state").unwrap();
+
+    // `unreported_mail(Some(box_id))` 与 `unreported_mail(None)` 对同一信箱返回完全一致的全部 7 条。
+    let by_box = st.unreported_mail(Some(box_id)).unwrap();
+    let all = st.unreported_mail(None).unwrap();
+    assert_eq!(by_box, all);
+    assert_eq!(all.len(), 7);
+    drop(st);
+
+    let cli_st = w.aigit(&a.repo, &["upstream", "status", "--json"]);
+    assert_eq!(cli_st.code, 0, "{} {}", cli_st.out, cli_st.err);
+
+    // 等待回报的三态（new / taken / done）与出问题的四态（failed / aborted / dir_gone / unknown）全部出现。
+    let cases = [
+        (1, "local_mail:new:1", "new", "等着回报", "待领"),
+        (2, "local_mail:taken:2", "taken", "等着回报", "已取"),
+        (3, "local_mail:done:3", "done", "等着回报", "完成"),
+        (4, "local_mail:failed:4", "failed", "出了问题", "失败"),
+        (5, "local_mail:aborted:5", "aborted", "出了问题", "中断"),
+        (
+            6,
+            "local_mail:dir_gone:6",
+            "dir_gone",
+            "出了问题",
+            "目录没了",
+        ),
+        (7, "local_mail:unknown:7", "mystery", "出了问题", "mystery"),
+    ];
+    for (id, kind, state, group_word, label_word) in cases {
+        assert_alarm_has_id_and_mail(&cli_st.json, kind, id);
+        let alarm = cli_st.json["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["kind"] == kind)
+            .unwrap();
+        assert_eq!(alarm["state"], state, "{alarm}");
+        let text = alarm["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains(group_word) && text.contains(label_word),
+            "{kind} 文案应含 {group_word} 与 {label_word}：{text}"
+        );
+    }
+}
