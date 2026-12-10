@@ -99,7 +99,6 @@ pub fn tell(
                 version: None,
                 main: None,
             },
-            allow_remote: false,
         },
     );
     match report.outcome.held_reason() {
@@ -116,7 +115,6 @@ pub fn clear(repo: &Repo, dir: &str, key: &str) {
             target: aigit::TellTarget::LocalDir(dir),
             key,
             action: aigit::TellAction::Clear,
-            allow_remote: false,
         },
     );
 }

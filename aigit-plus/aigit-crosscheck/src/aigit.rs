@@ -88,7 +88,6 @@ pub fn tell(
             target: aigit::TellTarget::LocalDir(dir),
             key,
             action,
-            allow_remote: false,
         },
     );
     match report.outcome.held_reason() {

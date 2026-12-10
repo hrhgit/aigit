@@ -170,46 +170,9 @@ pub fn command_json(cwd: &Path, args: &[&str]) -> Result<Value> {
 
 /// 在 `cwd` 里发一个请求：照办了是 `Ok(Ok(回答))`；中心不照办（`ok: false`）是
 /// `Ok(Err(Refused))`，错误码和 `data` 都在；连 aigit 都没跑成、回答不是 JSON 才是 `Err`。
-/// 要按错误码分开处理的请求（`advance` 的 `rewound`、`conflict`，取消的
-/// `cancel_pending`）用它，不用 `request`。
+/// 要按错误码分开处理的请求（如取消的 `cancel_pending`）用它，不用 `request`。
 pub fn answer(cwd: &Path, req: &Value) -> Result<std::result::Result<Value, Refused>> {
     answer_with(cwd, None, req)
-}
-
-/// 把别处用 git 做的提交并进主干（`{"op":"advance"}`，见 `docs/core/main-branch.md`）。
-#[derive(Debug, Clone, Default)]
-pub struct Advance<'a> {
-    /// 要并进来的提交，要已经在这个仓库里。
-    pub commit: &'a str,
-    /// 调用方看到的主干：中心的主干已经不在它后面（被退回过）就不并，错误码 `rewound`。
-    pub base: Option<&'a str>,
-    /// 分开了做合并提交（第一个父提交是主干）；不写时分开了报 `not_fast_forward`。
-    pub merge: bool,
-    /// 跟着一个会落地的中心走：新来的提交可以带落地说明行。不写时带了报 `landing_outside`。
-    pub landings: bool,
-    /// 合并提交的说明。
-    pub message: Option<&'a str>,
-    /// 请求号：重发取回同一个回答。
-    pub request_id: Option<&'a str>,
-}
-
-/// 发 `advance`。回答有 `main`、`from`、`advanced`、`merged`；不并时的错误码有
-/// `rewound`、`not_fast_forward`、`conflict`（`data.paths`）、`landing_outside`
-/// （`data.commits`）、`unrelated`、`main_moved`。
-pub fn advance(cwd: &Path, ask: &Advance) -> Result<std::result::Result<Value, Refused>> {
-    let mut req = json!({
-        "op": "advance", "commit": ask.commit, "merge": ask.merge, "landings": ask.landings,
-    });
-    for (key, value) in [
-        ("base", ask.base),
-        ("message", ask.message),
-        ("request_id", ask.request_id),
-    ] {
-        if let Some(value) = value {
-            req[key] = json!(value);
-        }
-    }
-    answer(cwd, &req)
 }
 
 /// 在 `cwd` 里发一个请求（`aigit request`），给出回答。回答说 `ok: false` 时是错误。

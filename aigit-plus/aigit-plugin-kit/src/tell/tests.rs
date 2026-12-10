@@ -27,11 +27,10 @@ fn local_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
             version: Some("v1"),
             main: Some("m1"),
         },
-        allow_remote: false,
     }
 }
 
-fn change_say_req<'a>(paths: &'a [String], allow_remote: bool) -> TellReq<'a> {
+fn change_say_req<'a>(paths: &'a [String]) -> TellReq<'a> {
     TellReq {
         target: TellTarget::Change("12345678"),
         key: "k",
@@ -42,7 +41,6 @@ fn change_say_req<'a>(paths: &'a [String], allow_remote: bool) -> TellReq<'a> {
             version: None,
             main: Some("m0"),
         },
-        allow_remote,
     }
 }
 
@@ -108,7 +106,6 @@ fn send_tell_local_classifies_no_paths_no_agent_and_failures() {
             version: None,
             main: None,
         },
-        allow_remote: false,
     };
     let r = send_tell_with(Path::new("."), &no_paths, |_, _, _| {
         called = true;
@@ -166,95 +163,31 @@ fn send_tell_local_classifies_no_paths_no_agent_and_failures() {
 }
 
 #[test]
-fn send_tell_by_change_routes_remote_through_upstream_at() {
+fn send_tell_by_change_resolves_local_and_classifies_remote_gone_unknown() {
     let paths = vec!["a.rs".to_string()];
-    let req = change_say_req(&paths, true);
+    let req = change_say_req(&paths);
 
+    // Local dir resolves via `aigit show` and invokes `agent tell`.
     let mut calls = vec![];
-    let r = send_tell_with(Path::new("."), &req, |_, args, stdin| {
-        calls.push((
-            args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>(),
-            stdin.map(|b| String::from_utf8_lossy(b).into_owned()),
-        ));
+    let r = send_tell_with(Path::new("."), &req, |_, args, _| {
+        calls.push(args.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
         if args[0] == "show" {
             ok_json(json!({
                 "ok": true,
-                "dir": {"machine": "m-far", "path": "/far/w", "gone": null}
+                "dir": {"machine": "m1", "path": "/work/here", "gone": false}
             }))
         } else {
-            ok_json(json!({
-                "ok": true,
-                "ran": false,
-                "mail": 42,
-                "mail_box": "box-aaa",
-                "machine": "m-far",
-                "dir": "/far/w"
-            }))
+            ok_json(json!({"ok": true, "confirmed": true}))
         }
     });
-    assert_eq!(
-        r.outcome,
-        TellOutcome::Queued {
-            mail_id: 42,
-            mail_box: Some("box-aaa".into()),
-            machine: "m-far".into(),
-            dir: "/far/w".into(),
-        }
-    );
-    assert_eq!(r.outcome.mail_id(), Some(42));
-    assert_eq!(r.outcome.mail_ref(), Some((42, Some("box-aaa"))));
-    assert_eq!(calls[1].0, vec!["upstream", "at", "--input-json", "--json"]);
-    let sent: Value = serde_json::from_str(calls[1].1.as_deref().unwrap()).unwrap();
-    assert_eq!(sent["change"], "12345678");
-    assert_eq!(
-        sent["args"],
-        json!([
-            "agent",
-            "tell",
-            "--key",
-            "k",
-            "--todo",
-            "--paths-from",
-            "-",
-            "--text",
-            "hi",
-            "--main",
-            "m0",
-            "--json"
-        ])
-    );
-    assert_eq!(sent["stdin"], "a.rs\n");
-    assert_eq!(sent["machine"], "m-far");
-    assert_eq!(sent["dir"], "/far/w");
-    assert!(sent.get("meta").is_none());
+    assert_eq!(r.outcome, TellOutcome::Delivered { confirmed: true });
+    assert!(r.outcome.confirmed());
+    assert_eq!(calls[0], vec!["show", "12345678", "--json"]);
+    assert_eq!(calls[1][..4], ["-C", "/work/here", "agent", "tell"]);
 
-    // 放信回答仅含新字段 `id`（不含旧字段 `mail`）时同样归类为 Queued。
-    let r_id_only = send_tell_with(
-        Path::new("."),
-        &TellReq {
-            target: TellTarget::RemoteChange("12345678"),
-            ..req
-        },
-        |_, _, _| {
-            ok_json(json!({
-                "ok": true,
-                "ran": false,
-                "id": 99,
-                "mail_box": "box-bbb",
-                "machine": "m-far",
-                "dir": "/far/w"
-            }))
-        },
-    );
-    assert_eq!(r_id_only.outcome.mail_id(), Some(99));
-}
-
-#[test]
-fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
-    let paths = vec!["a.rs".to_string()];
-    let no_remote_req = change_say_req(&paths, false);
+    // Remote dir -> DirRemote without a second call.
     let mut count = 0;
-    let r = send_tell_with(Path::new("."), &no_remote_req, |_, _, _| {
+    let r = send_tell_with(Path::new("."), &req, |_, _, _| {
         count += 1;
         ok_json(json!({
             "ok": true,
@@ -263,188 +196,22 @@ fn send_tell_remote_handles_disabled_missing_upstream_and_local_run() {
     });
     assert_eq!(count, 1);
     assert_eq!(r.outcome, TellOutcome::DirRemote);
+    assert_eq!(r.outcome.held_reason(), Some("dir_remote"));
 
-    // Upstream plugin missing -> DirRemote (not NoAgent).
-    let req = change_say_req(&paths, true);
-    let r = send_tell_with(Path::new("."), &req, |_, args, _| {
-        if args[0] == "show" {
-            ok_json(json!({
-                "ok": true,
-                "dir": {"machine": "m-far", "path": "/far/w", "gone": null}
-            }))
-        } else {
-            err_json(json!({
-                "ok": false,
-                "error": "plugin_not_found",
-                "message": "不认识的命令：upstream（没有找到程序 aigit-upstream）",
-                "data": {"name": "upstream", "program": "aigit-upstream"}
-            }))
-        }
-    });
-    assert_eq!(r.outcome, TellOutcome::DirRemote);
-
-    // RemoteChange ran locally via upstream at and failed with missing agent -> NoAgent
-    // (reads data.ran / data.error / data.name without top-level transitional fields).
-    let r = send_tell_with(
-        Path::new("."),
-        &TellReq {
-            target: TellTarget::RemoteChange("12345678"),
-            ..req
-        },
-        |_, _, _| {
-            err_json(json!({
-                "ok": false,
-                "error": "plugin_not_found",
-                "message": "不认识的命令：agent（没有找到程序 aigit-agent）",
-                "data": {"ran": true, "error": "plugin_not_found", "name": "agent", "code": 1}
-            }))
-        },
-    );
-    assert_eq!(r.outcome, TellOutcome::NoAgent);
-
-    // Confirm sends meta.confirm_only: true and parses `confirmed: true` when `upstream at` ran locally.
-    let confirm = TellReq {
-        target: TellTarget::RemoteChange("12345678"),
-        key: "k",
-        action: TellAction::Confirm {
-            version: None,
-            main: Some("m2"),
-        },
-        allow_remote: true,
-    };
-    let mut confirm_payload: Option<Value> = None;
-    let r = send_tell_with(Path::new("."), &confirm, |_, _, stdin| {
-        confirm_payload = stdin.and_then(|b| serde_json::from_slice(b).ok());
+    // Gone dir -> DirGone.
+    let r = send_tell_with(Path::new("."), &req, |_, _, _| {
         ok_json(json!({
             "ok": true,
-            "ran": true,
-            "output": "{\"ok\":true,\"confirmed\":true}\n"
+            "dir": {"machine": "m1", "path": "/work/old", "gone": true}
         }))
     });
-    assert_eq!(
-        confirm_payload.unwrap()["meta"]["confirm_only"],
-        json!(true)
-    );
-    assert_eq!(r.outcome, TellOutcome::Delivered { confirmed: true });
-    assert!(r.outcome.confirmed());
-}
+    assert_eq!(r.outcome, TellOutcome::DirGone);
+    assert_eq!(r.outcome.held_reason(), Some("dir_gone"));
 
-#[test]
-fn parse_mail_state_and_confirm_only_result() {
-    assert_eq!(
-        parse_mail_state(&json!({"ok": true, "state": "done"})),
-        Some(MailState::Done)
-    );
-    assert_eq!(
-        parse_mail_state(&json!({"ok": true, "state": "dir_gone", "dismissed": 123})),
-        Some(MailState::DirGone)
-    );
-    assert_eq!(
-        parse_mail_state(&json!({"ok": true, "state": "failed", "dismissed": 123})),
-        Some(MailState::Failed)
-    );
-    assert_eq!(
-        parse_mail_state(&json!({"ok": true, "state": "new"})),
-        Some(MailState::New)
-    );
-    assert_eq!(
-        parse_mail_state(&json!({"ok": true, "state": "taken"})),
-        Some(MailState::Taken)
-    );
-    assert_eq!(
-        parse_mail_state(&json!({"ok": true, "state": "aborted"})),
-        Some(MailState::Aborted)
-    );
-    assert_eq!(
-        parse_mail_state(&json!({"ok": false, "error": "not_found"})),
-        None
-    );
-
-    // Confirm-only mail (marked by `meta.confirm_only: true`, not CLI arg guessing) requires `confirmed: true`.
-    assert_eq!(
-        parse_mail_state(&json!({
-            "ok": true,
-            "state": "done",
-            "meta": {"confirm_only": true},
-            "result": "{\"ok\":true,\"confirmed\":false}\n"
-        })),
-        None
-    );
-    assert_eq!(
-        parse_mail_state(&json!({
-            "ok": true,
-            "state": "done",
-            "meta": {"confirm_only": true},
-            "result": "{\"ok\":true,\"confirmed\":true}\n"
-        })),
-        Some(MailState::Done)
-    );
-    assert_eq!(
-        parse_mail_state(&json!({
-            "ok": true,
-            "state": "done",
-            "meta": null,
-            "result": "{\"ok\":true,\"confirmed\":false}\n"
-        })),
-        Some(MailState::Done)
-    );
-}
-
-#[test]
-fn parse_mail_state_checks_mailbox_identity() {
-    // Mismatched mail_box / change / dir rejects rebuilt-mailbox ID collision.
-    let expect = MailExpect {
-        mail_box: Some("box-old"),
-        change: Some("chg-1"),
-        dir: Some("/wt/a"),
-    };
-    assert_eq!(
-        parse_mail_state_checked(
-            &json!({
-                "ok": true,
-                "mail_box": "box-new",
-                "change": "chg-1",
-                "dir": "/wt/a",
-                "state": "dir_gone"
-            }),
-            expect
-        ),
-        None
-    );
-    assert_eq!(
-        parse_mail_state_checked(
-            &json!({
-                "ok": true,
-                "mail_box": "box-old",
-                "change": "chg-other",
-                "dir": "/wt/a",
-                "state": "dir_gone"
-            }),
-            expect
-        ),
-        None
-    );
-    assert_eq!(
-        parse_mail_state_checked(
-            &json!({
-                "ok": true,
-                "mail_box": "box-old",
-                "change": "chg-1",
-                "dir": "/wt/a",
-                "state": "dir_gone"
-            }),
-            expect
-        ),
-        Some(MailState::DirGone)
-    );
-}
-
-#[test]
-fn mail_state_labels_and_active_names_cover_all_states() {
-    assert_eq!(MailState::ACTIVE_NAMES, ["new", "taken"]);
-    for s in MailState::ALL {
-        assert!(!s.label().is_empty());
-        assert_eq!(MailState::label_of(s.as_str()), s.label());
-    }
-    assert_eq!(MailState::label_of("mystery"), "mystery");
+    // Failed show -> DirUnknown.
+    let r = send_tell_with(Path::new("."), &req, |_, _, _| {
+        err_json(json!({"ok": false, "error": "not_found"}))
+    });
+    assert_eq!(r.outcome, TellOutcome::DirUnknown);
+    assert_eq!(r.outcome.held_reason(), Some("dir_unknown"));
 }

@@ -12,8 +12,7 @@ pub use crate::plugin_path::{
     plugin_paths,
 };
 pub use crate::tell::{
-    MAIL_KEEP_SECS, MailExpect, MailState, TellAction, TellExec, TellOutcome, TellReport, TellReq,
-    TellTarget, send_tell, send_tell_with, upstream_mail_state, upstream_mail_state_checked,
+    TellAction, TellExec, TellOutcome, TellReport, TellReq, TellTarget, send_tell, send_tell_with,
 };
 
 /// 和主干冲突时给正在干活的 agent 的统一做法（aigit-agent、aigit-crosscheck 共用）。
@@ -130,39 +129,6 @@ pub fn change_dir(cwd: &Path, change: &str) -> Result<String, &'static str> {
         .as_ref()
         .map_or(&Value::Null, |(_, shown)| &shown["dir"]);
     parse_change_dir(dir)
-}
-
-/// 改动的目录在哪：在这台机器上，或者在别的机器上（`dir.gone` 是 `null`）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Side {
-    Here(String),
-    Remote { machine: String, path: String },
-}
-
-pub fn parse_change_side(dir: &Value) -> Result<Side, &'static str> {
-    match (
-        parse_change_dir(dir),
-        dir["machine"].as_str(),
-        dir["path"].as_str(),
-    ) {
-        (Ok(path), _, _) => Ok(Side::Here(path)),
-        (Err("dir_remote"), Some(machine), Some(path)) => Ok(Side::Remote {
-            machine: machine.to_string(),
-            path: path.to_string(),
-        }),
-        (Err("dir_remote"), None, _) => Err("dir_unknown"),
-        (Err(why), _, _) => Err(why),
-    }
-}
-
-/// 同 `change_dir`，目录在别的机器上时也给出那台机器和目录（不报 `dir_remote`），
-/// 给要经多机同步的信箱把话送过去的插件用。
-pub fn change_side(cwd: &Path, change: &str) -> Result<Side, &'static str> {
-    let shown = json(cwd, &["show", change, "--json"]).filter(|(ok, _)| *ok);
-    let dir = shown
-        .as_ref()
-        .map_or(&Value::Null, |(_, shown)| &shown["dir"]);
-    parse_change_side(dir)
 }
 
 /// 插件在 aigit 里登记的钩子点：命令行选项与 git 配置键只写这一处，
@@ -320,23 +286,9 @@ pub fn hold(dir: &Path, key: &str, secs: Option<u64>) -> crate::Result<Value> {
     }
 }
 
-/// `pre-land` 的回答（`docs/plugins/pre-land.md`）：`decision` 是 `allow`、`deny` 或
-/// `pending`；`paths` 是这个回答说的文件（空的不写）；`ask_cancel` 说请求拿到了别处、
-/// 取消之前要先问这个插件（只对 `pending` 有用，它会以 `stage: "cancel"` 再被问）。
-pub fn pre_land_answer(decision: &str, reason: &str, paths: &[&str], ask_cancel: bool) -> Value {
-    let mut said = serde_json::json!({"decision": decision, "reason": reason});
-    if !paths.is_empty() {
-        said["paths"] = serde_json::json!(paths);
-    }
-    if ask_cancel {
-        said["ask_cancel"] = Value::Bool(true);
-    }
-    said
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{Side, parse_change_dir, parse_change_side};
+    use super::parse_change_dir;
     use serde_json::{Value, json};
 
     #[test]
@@ -359,26 +311,6 @@ mod tests {
             parse_change_dir(&json!({"path": null, "gone": false})),
             Err("dir_unknown")
         );
-    }
-
-    #[test]
-    fn change_side_says_which_machine() {
-        let local = json!({"machine": "m1", "path": "/work/a", "gone": false});
-        assert_eq!(
-            parse_change_side(&local),
-            Ok(Side::Here("/work/a".to_string()))
-        );
-        let remote = json!({"machine": "m2", "path": "/work/a", "gone": null});
-        let far = Side::Remote {
-            machine: "m2".to_string(),
-            path: "/work/a".to_string(),
-        };
-        assert_eq!(parse_change_side(&remote), Ok(far));
-        let gone = json!({"machine": "m1", "path": "/work/a", "gone": true});
-        assert_eq!(parse_change_side(&gone), Err("dir_gone"));
-        let nameless = json!({"path": "/work/a", "gone": null});
-        assert_eq!(parse_change_side(&nameless), Err("dir_unknown"));
-        assert_eq!(parse_change_side(&Value::Null), Err("dir_unknown"));
     }
 
     #[test]
