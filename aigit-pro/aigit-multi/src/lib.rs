@@ -1,0 +1,422 @@
+//! `aigit-multi`：多机同步插件（aigit-pro 系列）。
+//!
+//! 只通过普通的 git 远端搬提交与引用，对本机中心只发内核请求，不依赖内核代码。
+
+pub mod alarms;
+pub mod config;
+pub mod daemon;
+pub mod events;
+pub mod forget;
+pub mod install;
+mod install_report;
+pub mod manifest;
+pub mod own;
+pub mod refs;
+pub mod remote;
+pub mod round;
+pub mod round_push;
+pub mod state;
+pub mod status;
+pub mod theirs;
+pub mod trunk;
+pub mod uninstall;
+
+pub use aigit_plugin_kit::aigit::Point;
+use aigit_plugin_kit::center::{self, CHANGES_BATCH_SIZE, Refused, Stream, StreamBreak};
+use aigit_plugin_kit::git::{Git, normalize_repo_path};
+use aigit_plugin_kit::platform;
+pub use aigit_plugin_kit::{Error, Result, err, now, short_id};
+use serde_json::{Value, json};
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+
+/// 本插件在 aigit 里的名字。
+pub const NAME: &str = "multi";
+
+/// 现状单格式号。
+pub const MANIFEST_FORMAT: u32 = 1;
+
+/// `install` / `uninstall` 登记的钩子点清单。
+pub const REGISTER_POINTS: &[Point] = &[Point::OnEvent, Point::Status];
+
+/// 订阅的本机内核事件种类（见 `docs/plugins/kernel-interface/events.md`）。
+pub const SUBSCRIBED_EVENTS: &[&str] = &[
+    "opened",
+    "version",
+    "closed",
+    "landed",
+    "reverted",
+    "main_advanced",
+];
+
+/// 仓库以及插件自己的目录 `<git 公共目录>/aigit/multi`。
+#[derive(Debug, Clone)]
+pub struct Repo {
+    git: Git,
+    pub state_dir: PathBuf,
+}
+
+impl Deref for Repo {
+    type Target = Git;
+
+    fn deref(&self) -> &Git {
+        &self.git
+    }
+}
+
+impl Repo {
+    /// 从 `start` 往上找仓库（免子进程快路径优先）。
+    pub fn discover(start: &Path) -> Result<Self> {
+        let git = Git::discover(start, false)?;
+        let state_dir = git.data_dir.join(NAME);
+        Ok(Self { git, state_dir })
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.state_dir.join("lock")
+    }
+
+    pub fn state_path(&self) -> PathBuf {
+        self.state_dir.join("state.json")
+    }
+
+    pub fn daemon_log_path(&self) -> PathBuf {
+        self.state_dir.join("daemon.log")
+    }
+
+    /// 仓库位置标识 `<主机名>:<仓库路径>`（同仓库所有工作目录算出来一致）。
+    pub fn site(&self) -> String {
+        let host = platform::hostname().unwrap_or_else(|| "unknown".to_string());
+        let repo_root = if self.common_dir.file_name().is_some_and(|n| n == ".git") {
+            self.common_dir
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.common_dir.clone())
+        } else {
+            self.common_dir.clone()
+        };
+        let norm = normalize_repo_path(repo_root);
+        format!("{host}:{}", norm.to_string_lossy())
+    }
+
+    /// 本机给人看的名字：先读 `aigit.machineName`，再退回主机名，再退回机器号前 8 位。
+    pub fn machine_name(&self, machine_id: &str) -> String {
+        if let Ok(Some(raw)) = self.config("aigit.machineName") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !trimmed.contains(['\n', '\r', '\0']) {
+                return trimmed.to_string();
+            }
+        }
+        platform::hostname().unwrap_or_else(|| short_id(machine_id).to_string())
+    }
+
+    /// 列出以 `prefix` 开头的所有本地引用 `(完整引用名, 对象号)`。
+    pub fn list_refs(&self, prefix: &str) -> Result<std::collections::BTreeMap<String, String>> {
+        let out = self.run(&["for-each-ref", "--format=%(refname)\t%(objectname)", prefix])?;
+        if out.code != 0 {
+            return err(
+                "git",
+                format!("列本地引用 {prefix} 失败：{}", out.stderr.trim()),
+            );
+        }
+        let mut map = std::collections::BTreeMap::new();
+        for line in out.text().lines() {
+            if let Some((name, oid)) = line.split_once('\t')
+                && !name.is_empty()
+                && !oid.is_empty()
+            {
+                map.insert(name.to_string(), oid.to_string());
+            }
+        }
+        Ok(map)
+    }
+
+    /// 读一个本地引用指向的对象号（精确引用名，不解标签）。
+    pub fn read_ref(&self, refname: &str) -> Result<Option<String>> {
+        let out = self.run(&["rev-parse", "--verify", "--quiet", refname])?;
+        let text = out.text();
+        Ok((out.code == 0 && !text.is_empty()).then_some(text))
+    }
+
+    /// 写本地引用到指定对象号。
+    pub fn update_ref(&self, refname: &str, oid: &str) -> Result<()> {
+        self.checked(&["update-ref", refname, oid])?;
+        Ok(())
+    }
+
+    /// 删除本地引用（不存在视为成功）。
+    pub fn delete_ref(&self, refname: &str) -> Result<()> {
+        let out = self.run(&["update-ref", "-d", refname])?;
+        if out.code != 0 && !out.stderr.contains("cannot lock ref") {
+            // 引用本就不存在时 update-ref -d 通常返回 0；兜底忽略不存在报错。
+            if self.read_ref(refname)?.is_some() {
+                return err(
+                    "git",
+                    format!("删引用 {refname} 失败：{}", out.stderr.trim()),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// 判断 `ancestor` 是否是 `descendant` 的祖先（相等也算 true）；对象缺失时返回 false。
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        if ancestor == descendant {
+            return Ok(true);
+        }
+        let out = self.run(&["merge-base", "--is-ancestor", ancestor, descendant])?;
+        match out.code {
+            0 => Ok(true),
+            1 | 128 => Ok(false),
+            _ => err(
+                "git",
+                format!("git merge-base --is-ancestor 失败：{}", out.stderr.trim()),
+            ),
+        }
+    }
+
+    /// 检查本地对象库里有没有这个提交对象。
+    pub fn has_commit(&self, oid: &str) -> Result<bool> {
+        let spec = format!("{oid}^{{commit}}");
+        let out = self.run(&["cat-file", "-e", &spec])?;
+        Ok(out.code == 0)
+    }
+
+    /// 批量检查本地有没有这些提交对象，返回缺失的那一部分。
+    pub fn missing_commits(&self, oids: &[String]) -> Result<Vec<String>> {
+        if oids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = String::new();
+        for oid in oids {
+            input.push_str(oid);
+            input.push('\n');
+        }
+        let out = self.run_input(
+            &["cat-file", "--batch-check=%(objecttype)"],
+            Some(input.as_bytes()),
+        )?;
+        if out.code != 0 {
+            return err(
+                "git",
+                format!("git cat-file --batch-check 失败：{}", out.stderr.trim()),
+            );
+        }
+        let mut missing = Vec::new();
+        let text = out.text();
+        let lines: Vec<&str> = text.lines().collect();
+        for (idx, oid) in oids.iter().enumerate() {
+            let line = lines.get(idx).copied().unwrap_or("");
+            if line.trim() != "commit" {
+                missing.push(oid.clone());
+            }
+        }
+        Ok(missing)
+    }
+
+    /// 读取提交的父提交列表（直接读提交头，哪怕父提交对象不在本机库里也能拿到 SHA）。
+    pub fn commit_parents(&self, oid: &str) -> Result<Vec<String>> {
+        let out = self.run(&["cat-file", "commit", oid])?;
+        if out.code != 0 {
+            return err("git", format!("读提交 {oid} 失败：{}", out.stderr.trim()));
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut parents = Vec::new();
+        for line in text.lines() {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(p) = line.strip_prefix("parent ") {
+                parents.push(p.trim().to_string());
+            }
+        }
+        Ok(parents)
+    }
+
+    /// 提交者时间戳（Unix 秒）。
+    pub fn commit_time(&self, oid: &str) -> Result<i64> {
+        let out = self.ok(&["show", "-s", "--format=%ct", oid])?;
+        out.trim()
+            .parse::<i64>()
+            .map_err(|_| Error::new("git", format!("无法解析提交 {oid} 的时间：{out}")))
+    }
+}
+
+/// 解析后的 `op: "main"` 回答。
+#[derive(Debug, Clone)]
+pub struct MainInfo {
+    pub main: String,
+    pub branch: String,
+    pub machine: String,
+    pub merge_rules: String,
+    pub last_event: i64,
+    pub wanted: i64,
+}
+
+/// 复用同一条 `aigit request --stream` 和本机中心来往；断流时按幂等性自动重开一次。
+pub struct CenterConn {
+    cwd: PathBuf,
+    stream: Option<Stream>,
+}
+
+impl CenterConn {
+    pub fn new(cwd: &Path) -> Self {
+        Self {
+            cwd: cwd.to_path_buf(),
+            stream: None,
+        }
+    }
+
+    /// 主动关闭底层流（如空等较久前释放资源）。
+    pub fn close(&mut self) {
+        self.stream = None;
+    }
+
+    fn can_retry_after(req: &Value) -> bool {
+        center::can_retry_after_send(req) || req["op"].as_str() == Some("publish")
+    }
+
+    /// 发一个请求，保留中心业务拒绝（`Refused`）。
+    pub fn answer(&mut self, req: &Value) -> Result<std::result::Result<Value, Refused>> {
+        for attempt in 0..2 {
+            if self.stream.is_none() {
+                self.stream = Some(Stream::open(&self.cwd)?);
+            }
+            let raw = self.stream.as_mut().expect("opened").raw_ask(req);
+            match raw {
+                Ok(said) => {
+                    if said["ok"] == Value::Bool(false) && said["error"].is_string() {
+                        return Ok(Err(Refused {
+                            code: said["error"].as_str().unwrap_or("").to_string(),
+                            message: said["message"].as_str().unwrap_or("").to_string(),
+                            data: said["data"].clone(),
+                        }));
+                    }
+                    return center::checked(said, "aigit request --stream", &[]).map(Ok);
+                }
+                Err(StreamBreak::BeforeSend(why)) => {
+                    self.stream = None;
+                    if attempt == 1 {
+                        return err("aigit", why);
+                    }
+                }
+                Err(StreamBreak::AfterSend(why)) => {
+                    self.stream = None;
+                    if attempt == 0 && Self::can_retry_after(req) {
+                        continue;
+                    }
+                    return err("aigit", why);
+                }
+            }
+        }
+        err("aigit", "aigit request --stream 重开后仍中断")
+    }
+
+    /// 发一个请求，中心拒绝折成 `Error`。
+    pub fn ask(&mut self, req: &Value) -> Result<Value> {
+        match self.answer(req)? {
+            Ok(v) => Ok(v),
+            Err(r) => {
+                let code = if r.code.is_empty() {
+                    "aigit".to_string()
+                } else {
+                    r.code
+                };
+                Err(Error::new(code, r.message))
+            }
+        }
+    }
+
+    /// 发 `op: "main"` 并解析出结构化摘要。
+    pub fn main_info(&mut self, on_disk: bool) -> Result<MainInfo> {
+        let req = if on_disk {
+            json!({"op": "main", "on_disk": true})
+        } else {
+            json!({"op": "main"})
+        };
+        let ans = self.ask(&req)?;
+        let main = ans["main"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("no_main", "本机中心还没有主干提交"))?
+            .to_string();
+        let branch = ans["branch"].as_str().unwrap_or("main").to_string();
+        let machine = ans["machine"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| Error::new("aigit", "中心回答里缺少 machine"))?
+            .to_string();
+        let merge_rules = ans["merge_rules"].as_str().unwrap_or("").to_string();
+        let last_event = ans["last_event"].as_i64().unwrap_or(0);
+        let wanted = ans["wanted"].as_i64().unwrap_or(0);
+        Ok(MainInfo {
+            main,
+            branch,
+            machine,
+            merge_rules,
+            last_event,
+            wanted,
+        })
+    }
+
+    /// 一次读出全部开着的改动。
+    pub fn open_changes(
+        &mut self,
+        with: &[&str],
+        on_disk: bool,
+    ) -> Result<(String, i64, Vec<Value>)> {
+        let mut req = json!({"op": "changes", "open": true, "with": with});
+        if on_disk {
+            req["on_disk"] = json!(true);
+        }
+        let ans = self.ask(&req)?;
+        let main = ans["main"].as_str().unwrap_or("").to_string();
+        let last_event = ans["last_event"].as_i64().unwrap_or(0);
+        let changes = ans["changes"].as_array().cloned().unwrap_or_default();
+        Ok((main, last_event, changes))
+    }
+
+    /// 分批按改动号读改动（每批最多 200 个）。
+    pub fn changes_by_ids(
+        &mut self,
+        ids: &[String],
+        with: &[&str],
+        on_disk: bool,
+    ) -> Result<Vec<Value>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(CHANGES_BATCH_SIZE) {
+            let mut req = json!({"op": "changes", "ids": chunk, "with": with});
+            if on_disk {
+                req["on_disk"] = json!(true);
+            }
+            let ans = self.ask(&req)?;
+            if let Some(arr) = ans["changes"].as_array() {
+                out.extend(arr.iter().cloned());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// 给人看的时间差（多久之前，如 `2 秒前`、`3 分钟前`）。
+pub fn format_age(now_secs: i64, ts: i64) -> String {
+    let diff = now_secs.saturating_sub(ts);
+    format!("{}前", format_duration(diff))
+}
+
+/// 给人看的持续时长（如 `5 秒`、`12 分钟`、`2 小时`、`3 天`）。
+pub fn format_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs < 3600 {
+        format!("{} 分钟", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} 小时", secs / 3600)
+    } else {
+        format!("{} 天", secs / 86_400)
+    }
+}

@@ -1,0 +1,386 @@
+//! 现状单：格式、读、写成无父提交、比新旧。
+
+use crate::remote;
+use crate::{Error, MANIFEST_FORMAT, Repo, Result, err};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// 现状单里改动的目录信息（不含 `machine`，机器号在现状单顶层）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestDir {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+impl ManifestDir {
+    pub fn is_empty(&self) -> bool {
+        self.path.is_none() && self.git_dir.is_none() && self.id.is_none()
+    }
+
+    /// 从中心 `changes` 回答的 `dir` 对象提取，去掉 `machine`、`attached`、`gone`。
+    pub fn from_center_dir(val: &Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let pick = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let d = Self {
+            path: pick("path"),
+            git_dir: pick("git_dir"),
+            id: pick("id"),
+        };
+        (!d.is_empty()).then_some(d)
+    }
+
+    /// 拼回发给 `op: "publish"` 的 `dir` 对象（总是带上对面的 `machine`）。
+    pub fn to_publish_dir(dir: Option<&Self>, machine: &str) -> Value {
+        let mut map = serde_json::Map::new();
+        map.insert("machine".into(), Value::String(machine.to_string()));
+        if let Some(d) = dir {
+            if let Some(path) = &d.path {
+                map.insert("path".into(), Value::String(path.clone()));
+            }
+            if let Some(git_dir) = &d.git_dir {
+                map.insert("git_dir".into(), Value::String(git_dir.clone()));
+            }
+            if let Some(id) = &d.id {
+                map.insert("id".into(), Value::String(id.clone()));
+            }
+        }
+        Value::Object(map)
+    }
+}
+
+/// 现状单 `changes` 中的一项。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<ManifestDir>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub landing: Option<String>,
+}
+
+/// 现状单 `kept` 中的一项：落过地、已进共有主干、在保留期内还留在远端上的版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptEntry {
+    pub commit: String,
+    pub landing: String,
+}
+
+/// 正常（未注销）的现状单。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub format: u32,
+    pub machine: String,
+    pub name: String,
+    pub site: String,
+    pub written: i64,
+    pub seq: i64,
+    pub main: String,
+    pub merge_rules: String,
+    #[serde(default)]
+    pub changes: BTreeMap<String, ChangeEntry>,
+    #[serde(default)]
+    pub kept: BTreeMap<String, KeptEntry>,
+}
+
+impl Manifest {
+    /// 除 `written` 与 `seq` 之外的实质内容是否完全一致（决定要不要重写现状单）。
+    pub fn same_content(&self, other: &Self) -> bool {
+        self.format == other.format
+            && self.machine == other.machine
+            && self.name == other.name
+            && self.site == other.site
+            && self.main == other.main
+            && self.merge_rules == other.merge_rules
+            && self.changes == other.changes
+            && self.kept == other.kept
+    }
+
+    /// 这份现状单声明“本机名下应该在远端上的版本引用”集合：`changes.*.latest` 加上 `kept`。
+    pub fn desired_version_refs(&self) -> BTreeSet<String> {
+        let mut refs = BTreeSet::new();
+        for (cid, entry) in &self.changes {
+            if let Some(commit) = &entry.latest {
+                refs.insert(remote::version_ref(cid, commit));
+            }
+        }
+        for (cid, kept) in &self.kept {
+            refs.insert(remote::version_ref(cid, &kept.commit));
+        }
+        refs
+    }
+}
+
+/// 已注销的现状单。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgottenManifest {
+    pub format: u32,
+    pub machine: String,
+    pub forgotten: bool,
+    pub written: i64,
+    pub seq: i64,
+}
+
+impl ForgottenManifest {
+    pub fn new(machine: String, written: i64, seq: i64) -> Self {
+        Self {
+            format: MANIFEST_FORMAT,
+            machine,
+            forgotten: true,
+            written,
+            seq,
+        }
+    }
+}
+
+/// 读出来的现状单：正常、已注销、或格式号比本机认得的新。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParsedManifest {
+    Active(Manifest),
+    Forgotten(ForgottenManifest),
+    UnsupportedFormat {
+        format: u32,
+        machine: Option<String>,
+        written: i64,
+        seq: i64,
+    },
+}
+
+impl ParsedManifest {
+    pub fn seq(&self) -> i64 {
+        match self {
+            Self::Active(m) => m.seq,
+            Self::Forgotten(f) => f.seq,
+            Self::UnsupportedFormat { seq, .. } => *seq,
+        }
+    }
+
+    pub fn written(&self) -> i64 {
+        match self {
+            Self::Active(m) => m.written,
+            Self::Forgotten(f) => f.written,
+            Self::UnsupportedFormat { written, .. } => *written,
+        }
+    }
+
+    pub fn format(&self) -> u32 {
+        match self {
+            Self::Active(m) => m.format,
+            Self::Forgotten(f) => f.format,
+            Self::UnsupportedFormat { format, .. } => *format,
+        }
+    }
+
+    pub fn is_forgotten(&self) -> bool {
+        matches!(self, Self::Forgotten(_))
+    }
+}
+
+/// 解析现状单 JSON；遇到不认得的新格式号不报错，返回 `UnsupportedFormat` 以便出 `format` 警报。
+pub fn parse(bytes: &[u8]) -> Result<ParsedManifest> {
+    let val: Value = serde_json::from_slice(bytes)?;
+    let Some(obj) = val.as_object() else {
+        return err("manifest", "现状单不是 JSON 对象");
+    };
+    let fmt = obj
+        .get("format")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| Error::new("manifest", "现状单缺少整数 format 字段"))?;
+    let format = u32::try_from(fmt).unwrap_or(u32::MAX);
+    if format > MANIFEST_FORMAT {
+        return Ok(ParsedManifest::UnsupportedFormat {
+            format,
+            machine: obj
+                .get("machine")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            written: obj.get("written").and_then(Value::as_i64).unwrap_or(0),
+            seq: obj.get("seq").and_then(Value::as_i64).unwrap_or(0),
+        });
+    }
+    if obj.get("forgotten").and_then(Value::as_bool) == Some(true) {
+        let f: ForgottenManifest = serde_json::from_value(val)?;
+        return Ok(ParsedManifest::Forgotten(f));
+    }
+    let m: Manifest = serde_json::from_value(val)?;
+    Ok(ParsedManifest::Active(m))
+}
+
+/// 比新旧：别的机器的现状单只认 `seq` 严格大于手里那份的（旧的后到不盖新的）。
+pub fn is_newer(incoming: &ParsedManifest, current: Option<&ParsedManifest>) -> bool {
+    match current {
+        None => true,
+        Some(cur) => incoming.seq() > cur.seq(),
+    }
+}
+
+/// 计算本机下一份现状单的 `seq`：取 `local_last_event` 与 `prev_seq + 1` 中较大者（至少 1）。
+pub fn next_seq(local_last_event: i64, prev_seq: Option<i64>) -> i64 {
+    match prev_seq {
+        Some(p) => local_last_event.max(p.saturating_add(1)),
+        None => local_last_event.max(1),
+    }
+}
+
+/// 把一份正常现状单写成无父提交并返回提交号（树里只有一个文件 `manifest.json`）。
+pub fn write_active_commit(repo: &Repo, manifest: &Manifest) -> Result<String> {
+    let json = serde_json::to_vec_pretty(manifest)?;
+    write_raw_commit(repo, &json)
+}
+
+/// 把一份已注销现状单写成无父提交并返回提交号。
+pub fn write_forgotten_commit(repo: &Repo, manifest: &ForgottenManifest) -> Result<String> {
+    let json = serde_json::to_vec_pretty(manifest)?;
+    write_raw_commit(repo, &json)
+}
+
+fn write_raw_commit(repo: &Repo, payload: &[u8]) -> Result<String> {
+    let blob = repo
+        .run_input(&["hash-object", "-w", "--stdin"], Some(payload))?
+        .checked(|| "git hash-object 写现状单".into())?
+        .text();
+    let tree_entry = format!("100644 blob {blob}\tmanifest.json\n");
+    let tree = repo
+        .run_input(&["mktree"], Some(tree_entry.as_bytes()))?
+        .checked(|| "git mktree 写现状单".into())?
+        .text();
+    let mut cmd = repo.command();
+    cmd.args(["commit-tree", &tree]);
+    // 兜底作者/提交者信息，确保未配置 user.name/email 的仓库也能生成现状单提交。
+    if repo.config("user.name").ok().flatten().is_none() {
+        cmd.env("GIT_AUTHOR_NAME", "aigit-multi")
+            .env("GIT_COMMITTER_NAME", "aigit-multi");
+    }
+    if repo.config("user.email").ok().flatten().is_none() {
+        cmd.env("GIT_AUTHOR_EMAIL", "aigit-multi@aigit.local")
+            .env("GIT_COMMITTER_EMAIL", "aigit-multi@aigit.local");
+    }
+    let commit = aigit_plugin_kit::git::output(&mut cmd, Some(b"aigit-multi manifest\n"))?
+        .checked(|| "git commit-tree 写现状单".into())?
+        .text();
+    Ok(commit)
+}
+
+/// 从一个提交对象读出并解析 `manifest.json`。
+pub fn read_commit(repo: &Repo, commit: &str) -> Result<ParsedManifest> {
+    let spec = format!("{commit}:manifest.json");
+    let out = repo.run(&["cat-file", "-p", &spec])?;
+    if out.code != 0 {
+        return err(
+            "manifest",
+            format!("读现状单 {commit} 失败：{}", out.stderr.trim()),
+        );
+    }
+    parse(&out.stdout)
+}
+
+/// 读本地引用里的现状单（引用不存在返回 `Ok(None)`）。
+pub fn read_ref(repo: &Repo, refname: &str) -> Result<Option<(String, ParsedManifest)>> {
+    let Some(oid) = repo.read_ref(refname)? else {
+        return Ok(None);
+    };
+    let parsed = read_commit(repo, &oid)?;
+    Ok(Some((oid, parsed)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_manifest(seq: i64, commit: &str) -> Manifest {
+        let mut changes = BTreeMap::new();
+        changes.insert(
+            "aaaaaaaa".into(),
+            ChangeEntry {
+                latest: Some(commit.into()),
+                head: Some("1234".into()),
+                dir: Some(ManifestDir {
+                    path: Some("/work/demo/a".into()),
+                    git_dir: Some("worktrees/a".into()),
+                    id: Some("d1".into()),
+                }),
+                landing: None,
+            },
+        );
+        let mut kept = BTreeMap::new();
+        kept.insert(
+            "bbbbbbbb".into(),
+            KeptEntry {
+                commit: "cccc".into(),
+                landing: "dddd".into(),
+            },
+        );
+        Manifest {
+            format: MANIFEST_FORMAT,
+            machine: "m1".into(),
+            name: "laptop".into(),
+            site: "laptop:/work/demo".into(),
+            written: 1_700_000_000,
+            seq,
+            main: "0000".into(),
+            merge_rules: "0123456789abcdef".into(),
+            changes,
+            kept,
+        }
+    }
+
+    #[test]
+    fn roundtrip_active_forgotten_and_future_format() {
+        let m = sample_manifest(10, "v1");
+        let bytes = serde_json::to_vec(&m).unwrap();
+        assert_eq!(parse(&bytes).unwrap(), ParsedManifest::Active(m.clone()));
+
+        let refs = m.desired_version_refs();
+        assert!(refs.contains("refs/aigit/v/aaaaaaaa/v1"));
+        assert!(refs.contains("refs/aigit/v/bbbbbbbb/cccc"));
+        assert_eq!(refs.len(), 2);
+
+        let f = ForgottenManifest::new("m1".into(), 1_700_000_100, 11);
+        let fbytes = serde_json::to_vec(&f).unwrap();
+        assert_eq!(parse(&fbytes).unwrap(), ParsedManifest::Forgotten(f));
+
+        let future = br#"{"format": 99, "machine": "m2", "written": 123, "seq": 5, "extra": true}"#;
+        assert_eq!(
+            parse(future).unwrap(),
+            ParsedManifest::UnsupportedFormat {
+                format: 99,
+                machine: Some("m2".into()),
+                written: 123,
+                seq: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn stale_manifest_does_not_overwrite_newer() {
+        let newer = ParsedManifest::Active(sample_manifest(10, "v2"));
+        let older = ParsedManifest::Active(sample_manifest(9, "v1"));
+        let same = ParsedManifest::Active(sample_manifest(10, "v1"));
+        let newest = ParsedManifest::Active(sample_manifest(11, "v3"));
+
+        assert!(is_newer(&older, None));
+        assert!(!is_newer(&older, Some(&newer)));
+        assert!(!is_newer(&same, Some(&newer)));
+        assert!(is_newer(&newest, Some(&newer)));
+    }
+
+    #[test]
+    fn next_seq_is_strictly_monotonic() {
+        assert_eq!(next_seq(0, None), 1);
+        assert_eq!(next_seq(42, None), 42);
+        assert_eq!(next_seq(10, Some(20)), 21);
+        assert_eq!(next_seq(50, Some(20)), 50);
+    }
+}

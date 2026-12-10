@@ -1,0 +1,435 @@
+//! `aigit-multi` 集成测试共用帮手：临时裸远端、多台隔离机器、事件投递、`GIT_TRACE2` 统计。
+#![allow(dead_code, unused_imports)]
+
+pub use aigit_plugin_kit::testing::{
+    RunOut as Out, TestRepo, expensive, wait_for, wait_for_ok, wait_until, wait_until_ok,
+};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+pub const MULTI: &str = env!("CARGO_BIN_EXE_aigit-multi");
+
+static CLUSTER_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+pub fn aigit_bin() -> &'static Path {
+    aigit_plugin_kit::testing::aigit_bin(MULTI)
+}
+
+/// 一套多机试验场：一个临时裸远端 + 若干台各自独立 `aigit init` 的机器（从同一种子克隆）。
+pub struct Cluster {
+    pub root: PathBuf,
+    pub remote: PathBuf,
+    pub seed: PathBuf,
+    pub machines: Vec<Machine>,
+}
+
+/// 试验场里的一台机器（隔离的 `TestRepo`，已链接 `aigit-multi`，可独立运行 `aigit` / `aigit multi`）。
+pub struct Machine {
+    pub name: String,
+    pub inner: TestRepo,
+}
+
+impl Cluster {
+    /// 建一个含初始提交的裸远端，再克隆出 `names` 指定的各台机器并各自 `aigit init`。
+    pub fn new(tag: &str, names: &[&str]) -> Self {
+        Self::new_with_remote_main(tag, names, true)
+    }
+
+    /// 建一个裸远端（`seed_remote_main == false` 时远端初始为空）与同源历史的多台机器。
+    pub fn new_with_remote_main(tag: &str, names: &[&str], seed_remote_main: bool) -> Self {
+        let id = CLUSTER_SEQ.fetch_add(1, Ordering::SeqCst);
+        let root =
+            std::env::temp_dir().join(format!("aigit-multi-it-{}-{id}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let remote = root.join("remote.git");
+        let seed = root.join("seed");
+        fs::create_dir_all(&remote).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+
+        let aigit = aigit_bin();
+        let gitconfig = root.join("seed.gitconfig");
+        fs::write(
+            &gitconfig,
+            "[user]\n\tname = tester\n\temail = tester@example.invalid\n[init]\n\tdefaultBranch = main\n",
+        )
+        .unwrap();
+
+        run_git(&remote, &gitconfig, &["init", "-q", "--bare", "-b", "main"]);
+        run_git(&seed, &gitconfig, &["init", "-q", "-b", "main"]);
+        fs::write(seed.join("README.md"), "# demo\nline2\nline3\n").unwrap();
+        fs::write(seed.join("shared.txt"), "base line 1\nbase line 2\n").unwrap();
+        run_git(&seed, &gitconfig, &["add", "-A"]);
+        run_git(&seed, &gitconfig, &["commit", "-q", "-m", "initial"]);
+        if seed_remote_main {
+            run_git(
+                &seed,
+                &gitconfig,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            run_git(&seed, &gitconfig, &["push", "-q", "origin", "main"]);
+        }
+
+        let _ = aigit;
+        let mut machines = Vec::new();
+        for name in names {
+            machines.push(Self::make_machine(&root, &seed, &remote, tag, name));
+        }
+
+        Self {
+            root,
+            remote,
+            seed,
+            machines,
+        }
+    }
+
+    fn make_machine(root: &Path, seed: &Path, remote: &Path, tag: &str, name: &str) -> Machine {
+        let mut inner = TestRepo::new("aigit-multi-m", &format!("{tag}-{name}"), MULTI);
+        inner.link_bin(MULTI, "aigit-multi");
+        inner.add_extra_lock(inner.data_dir().join("multi").join("lock"));
+        // 用种子仓库替换空 repo，使各台机器从同一份历史起步但各自独立 aigit init。
+        fs::remove_dir_all(&inner.repo).unwrap();
+        let out = inner.git_try(
+            &inner.root,
+            &[
+                "clone",
+                "-q",
+                seed.to_str().unwrap(),
+                inner.repo.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(out.code, 0, "clone seed: {} {}", out.out, out.err);
+        inner.git(
+            &inner.repo,
+            &["remote", "set-url", "origin", remote.to_str().unwrap()],
+        );
+        inner.config("aigit.machineName", name);
+        inner.init_aigit();
+        let _ = root;
+        Machine {
+            name: name.to_string(),
+            inner,
+        }
+    }
+
+    /// 列出裸远端上的全部引用 `(refname -> oid)`。
+    pub fn remote_refs(&self) -> BTreeMap<String, String> {
+        let out = self.machines[0].inner.git_try(
+            &self.remote,
+            &["for-each-ref", "--format=%(refname)\t%(objectname)"],
+        );
+        assert_eq!(out.code, 0, "for-each-ref remote: {} {}", out.out, out.err);
+        let mut map = BTreeMap::new();
+        for line in out.out.lines() {
+            if let Some((r, o)) = line.split_once('\t') {
+                map.insert(r.to_string(), o.to_string());
+            }
+        }
+        map
+    }
+
+    /// 把裸远端清空换成一个新的空裸仓库（场景 12）。
+    pub fn replace_remote_with_empty(&self) {
+        let _ = fs::remove_dir_all(&self.remote);
+        fs::create_dir_all(&self.remote).unwrap();
+        let out = self.machines[0]
+            .inner
+            .git_try(&self.remote, &["init", "-q", "--bare", "-b", "main"]);
+        assert_eq!(out.code, 0, "reinit bare: {} {}", out.out, out.err);
+    }
+
+    /// 在裸远端上安装拒收 `refs/aigit/*` 的 `pre-receive` 钩子。
+    pub fn install_reject_aigit_refs_hook(&self) {
+        let hook = self.remote.join("hooks").join("pre-receive");
+        aigit_plugin_kit::testing::write_exec(
+            &hook,
+            "#!/bin/sh\nwhile read old new ref; do\n  case \"$ref\" in\n    refs/aigit/*) echo \"custom refs refused: $ref\" >&2; exit 1 ;;\n  esac\ndone\n",
+        );
+    }
+
+    /// 删除裸远端上指定引用。
+    pub fn delete_remote_ref(&self, refname: &str) {
+        self.machines[0]
+            .inner
+            .git(&self.remote, &["update-ref", "-d", refname]);
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        // 先让所有机器的同步程序尽快退出（若有在跑的）。
+        for m in &self.machines {
+            let _ = m.inner.git_try(
+                &m.inner.repo,
+                &["config", "--unset-all", "aigit-multi.remote"],
+            );
+        }
+        // 等待各机器释放 multi/lock 和中心锁。
+        let locks: Vec<PathBuf> = self
+            .machines
+            .iter()
+            .map(|m| m.inner.data_dir().join("multi").join("lock"))
+            .collect();
+        aigit_plugin_kit::testing::wait_locks_free(&locks, Duration::from_secs(10));
+        self.machines.clear();
+        if std::env::var_os("AIGIT_TEST_KEEP").is_none() && !std::thread::panicking() {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+}
+
+impl Machine {
+    pub fn repo(&self) -> &Path {
+        &self.inner.repo
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.data_dir()
+    }
+
+    pub fn machine_id(&self) -> String {
+        let ans = self.request(&serde_json::json!({"op": "main"}));
+        ans["machine"].as_str().unwrap().to_string()
+    }
+
+    pub fn main_commit(&self) -> String {
+        self.inner.main_commit()
+    }
+
+    pub fn config(&self, k: &str, v: &str) {
+        self.inner.config(k, v);
+    }
+
+    pub fn config_unset(&self, k: &str) {
+        let _ = self
+            .inner
+            .git_try(&self.inner.repo, &["config", "--unset-all", k]);
+    }
+
+    pub fn connect(&self, name: &str) -> PathBuf {
+        self.inner.connect(name)
+    }
+
+    pub fn write(&self, dir: &Path, rel: &str, content: &str) {
+        self.inner.write(dir, rel, content);
+    }
+
+    /// 跑 `aigit multi <args>`（不自动加 `--json`，不触发后台事件 runner）。
+    pub fn multi(&self, args: &[&str]) -> Out {
+        self.multi_env(args, &[])
+    }
+
+    pub fn multi_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Out {
+        let mut full = vec!["multi"];
+        full.extend_from_slice(args);
+        let mut all_envs: Vec<(&str, &str)> = vec![("AIGIT_NO_RUNNER", "1")];
+        all_envs.extend_from_slice(envs);
+        self.inner
+            .aigit_plain(&self.inner.repo, &full, &all_envs, None)
+    }
+
+    /// 跑 `aigit multi install origin --json` 并设置小间隔以便测试。
+    pub fn install_origin(&self) -> Value {
+        let r = self.multi(&["install", "origin", "--json"]);
+        assert_eq!(
+            r.code, 0,
+            "{} install failed: {} {}",
+            self.name, r.out, r.err
+        );
+        assert_eq!(r.json["ok"], true, "{}", r.out);
+        self.config("aigit-multi.pushInterval", "0");
+        self.config("aigit-multi.pollInterval", "1");
+        r.json
+    }
+
+    pub fn run_once(&self) -> Out {
+        self.multi(&["run", "--once", "--json"])
+    }
+
+    pub fn run_once_ok(&self) -> Value {
+        let r = self.run_once();
+        assert_eq!(
+            r.code, 0,
+            "{} run --once failed: {} {}",
+            self.name, r.out, r.err
+        );
+        assert_ne!(
+            r.json["skipped"], true,
+            "{} run --once was unexpectedly skipped: {}",
+            self.name, r.out
+        );
+        r.json
+    }
+
+    pub fn status_json(&self) -> Value {
+        let r = self.multi(&["status", "--json"]);
+        assert_eq!(
+            r.code, 0,
+            "{} status failed: {} {}",
+            self.name, r.out, r.err
+        );
+        r.json
+    }
+
+    pub fn publish(&self, wt: &Path) -> Value {
+        let r = self
+            .inner
+            .aigit_raw(wt, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
+        assert_eq!(
+            r.code, 0,
+            "{} publish failed: {} {}",
+            self.name, r.out, r.err
+        );
+        r.json
+    }
+
+    /// 在工作目录记版本且允许后台事件投递（用于测试 `on-event` 拉起守护进程）。
+    pub fn publish_live(&self, wt: &Path) -> Value {
+        let r = self.inner.aigit_raw(wt, &["publish"], &[], None);
+        assert_eq!(
+            r.code, 0,
+            "{} publish_live failed: {} {}",
+            self.name, r.out, r.err
+        );
+        r.json
+    }
+
+    pub fn land(&self, wt: &Path) -> Value {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        let r = self.inner.aigit_raw(wt, &["land", "--no-wait"], &env, None);
+        assert_eq!(r.code, 0, "{} land failed: {} {}", self.name, r.out, r.err);
+        let q = self
+            .inner
+            .aigit_raw(&self.inner.repo, &["queue", "run"], &env, None);
+        assert_eq!(
+            q.code, 0,
+            "{} queue run failed: {} {}",
+            self.name, q.out, q.err
+        );
+        let s = self.inner.aigit_raw(wt, &["sync"], &env, None);
+        assert_eq!(
+            s.code, 0,
+            "{} sync after land failed: {} {}",
+            self.name, s.out, s.err
+        );
+        self.inner.settle();
+        r.json
+    }
+
+    /// 向本机中心发一条内核请求（protocol: 2 自动补全）。
+    pub fn request(&self, req: &Value) -> Value {
+        let mut copy = req.clone();
+        if copy.get("protocol").is_none() {
+            copy["protocol"] = serde_json::json!(2);
+        }
+        let body = copy.to_string();
+        let r = self.inner.aigit_plain(
+            &self.inner.repo,
+            &["request"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            Some(body.as_bytes()),
+        );
+        assert_eq!(
+            r.code, 0,
+            "{} request {req}: {} {}",
+            self.name, r.out, r.err
+        );
+        r.json
+    }
+
+    pub fn open_changes(&self) -> Vec<Value> {
+        let ans = self.request(&serde_json::json!({
+            "op": "changes",
+            "open": true,
+            "with": ["dir", "conflicts"],
+        }));
+        ans["changes"].as_array().cloned().unwrap_or_default()
+    }
+
+    pub fn events(&self, kind: &str) -> Vec<Value> {
+        let ans = self.request(&serde_json::json!({
+            "op": "events",
+            "since": 0,
+            "kinds": [kind],
+        }));
+        ans["events"].as_array().cloned().unwrap_or_default()
+    }
+}
+
+fn run_git(dir: &Path, gitconfig: &Path, args: &[&str]) {
+    let mut cmd = std::process::Command::new(aigit_plugin_kit::platform::git_program());
+    cmd.current_dir(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    for v in aigit_plugin_kit::git::LOCATION_VARS {
+        cmd.env_remove(v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// 统计 `GIT_TRACE2_EVENT` 目录下所有记录下来的 `git` 子命令名。
+pub fn collect_git_trace(trace_dir: &Path) -> Vec<String> {
+    let mut gits = Vec::new();
+    let Ok(entries) = fs::read_dir(trace_dir) else {
+        return gits;
+    };
+    for entry in entries.flatten() {
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        for line in text.lines() {
+            let Ok(event) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if event["event"] != "start" {
+                continue;
+            }
+            let Some(argv) = event["argv"].as_array() else {
+                continue;
+            };
+            let mut words = argv.iter().skip(1).filter_map(Value::as_str);
+            while let Some(word) = words.next() {
+                if word == "-C" || word == "-c" {
+                    words.next();
+                } else if !word.starts_with('-') {
+                    gits.push(word.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    gits
+}
+
+/// 计算目录内全部文件的总字节数。
+pub fn dir_bytes(root: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(p);
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+    }
+    total
+}

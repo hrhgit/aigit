@@ -75,7 +75,7 @@
 
 ## 多机（aigit-pro，在做）：`multi/`
 
-多机 2026-12-10 开工，归 aigit-pro 系列，做到哪见 `multi/README.md` 的“先后”。这里是同一天写下的重做方案：各台机器照常在本机落地，机器之间只搬 git 的提交和引用，靠一个普通的 git 远端就能跑通。要本机的接口补什么，在 `plugins/multi-machine.md`。
+多机 2026-12-10 开工，归 aigit-pro 系列，代码在 `aigit-pro/aigit-multi/`，做到哪见 `multi/README.md` 的“先后”。这里是同一天写下的重做方案：各台机器照常在本机落地，机器之间只搬 git 的提交和引用，靠一个普通的 git 远端就能跑通。要本机的接口补什么，在 `plugins/multi-machine.md`。
 
 | 篇 | 讲什么 |
 |---|---|

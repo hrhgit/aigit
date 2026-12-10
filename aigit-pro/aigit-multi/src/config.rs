@@ -1,0 +1,283 @@
+//! 配置：全部存在 git 配置里（`aigit-multi.*`），每项都有默认值；写错的值显式报 `config` 错。
+
+use crate::{Error, NAME, REGISTER_POINTS, Repo, Result};
+use aigit_plugin_kit::git::parse_bool;
+
+/// 默认没有通知时隔几秒问一次远端。
+pub const DEFAULT_POLL_INTERVAL: u64 = 5;
+/// 默认两次推送之间至少隔几秒。
+pub const DEFAULT_PUSH_INTERVAL: u64 = 2;
+/// 远端是 github.com 时 `install` 写入的推送间隔（秒）。
+pub const GITHUB_PUSH_INTERVAL: u64 = 30;
+/// 默认本机多久没有事件同步程序自己退出（秒；0 是不退）。
+pub const DEFAULT_IDLE_EXIT: u64 = 600;
+/// 默认落过地的版本在远端上再留几天（0 是一直留）。
+pub const DEFAULT_KEEP_DAYS: u64 = 14;
+/// 默认一台机器多少天没来在状态里标为过期。
+pub const DEFAULT_STALE_DAYS: u64 = 30;
+
+/// 第一轮读取的 `aigit-multi.*` 配置（不留未做功能的空壳）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub remote: Option<String>,
+    pub versions: bool,
+    pub poll_interval: u64,
+    pub push_interval: u64,
+    pub idle_exit: u64,
+    pub keep_days: u64,
+    pub stale_days: u64,
+    /// `aigit.machineName`（随同一条 `git config --get-regexp` 顺带读出，供快路径感知改名）。
+    pub machine_name: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            remote: None,
+            versions: true,
+            poll_interval: DEFAULT_POLL_INTERVAL,
+            push_interval: DEFAULT_PUSH_INTERVAL,
+            idle_exit: DEFAULT_IDLE_EXIT,
+            keep_days: DEFAULT_KEEP_DAYS,
+            stale_days: DEFAULT_STALE_DAYS,
+            machine_name: None,
+        }
+    }
+}
+
+impl Config {
+    /// 一次 `git config --get-regexp` 读完 `aigit-multi.*`（顺带读 `aigit.machineName`）。
+    pub fn load(repo: &Repo) -> Result<Self> {
+        let pairs = repo.config_regexp_opt(r"^(aigit-multi\.|aigit\.machinename$)")?;
+        Self::from_pairs(&pairs)
+    }
+
+    /// 一次 `git config --get-regexp` 同时读出 `aigit-multi.*` 与是否已登记到全部钩子点（给 `status` 用）。
+    pub fn load_with_installed(repo: &Repo) -> Result<(Self, bool)> {
+        let pairs =
+            repo.config_regexp_opt(r"^(aigit\.(onevent|status|machinename)$|aigit-multi\.)")?;
+        let mut multi_pairs = Vec::new();
+        let mut on_event = false;
+        let mut on_status = false;
+        for (k, v) in pairs {
+            if k == "aigit.onevent" {
+                if v.as_deref().is_some_and(|s| s.trim() == NAME) {
+                    on_event = true;
+                }
+            } else if k == "aigit.status" {
+                if v.as_deref().is_some_and(|s| s.trim() == NAME) {
+                    on_status = true;
+                }
+            } else if k.starts_with("aigit-multi.") || k == "aigit.machinename" {
+                multi_pairs.push((k, v));
+            }
+        }
+        let cfg = Self::from_pairs(&multi_pairs)?;
+        let points_ok = REGISTER_POINTS.iter().all(|p| match p {
+            crate::Point::OnEvent => on_event,
+            crate::Point::Status => on_status,
+            crate::Point::PreLand => false,
+        });
+        let installed = points_ok && cfg.remote.is_some();
+        Ok((cfg, installed))
+    }
+
+    /// 从配置键值对解析 `Config`（单值项取最后一个）。
+    pub fn from_pairs(pairs: &[(String, Option<String>)]) -> Result<Self> {
+        let mut remote_val: Option<Option<&str>> = None;
+        let mut versions_val: Option<Option<&str>> = None;
+        let mut poll_val: Option<Option<&str>> = None;
+        let mut push_val: Option<Option<&str>> = None;
+        let mut idle_val: Option<Option<&str>> = None;
+        let mut keep_val: Option<Option<&str>> = None;
+        let mut stale_val: Option<Option<&str>> = None;
+        let mut machine_name: Option<String> = None;
+
+        for (key, val) in pairs {
+            match key.to_ascii_lowercase().as_str() {
+                "aigit-multi.remote" => remote_val = Some(val.as_deref()),
+                "aigit-multi.versions" => versions_val = Some(val.as_deref()),
+                "aigit-multi.pollinterval" => poll_val = Some(val.as_deref()),
+                "aigit-multi.pushinterval" => push_val = Some(val.as_deref()),
+                "aigit-multi.idleexit" => idle_val = Some(val.as_deref()),
+                "aigit-multi.keepdays" => keep_val = Some(val.as_deref()),
+                "aigit-multi.staledays" => stale_val = Some(val.as_deref()),
+                "aigit.machinename" => {
+                    machine_name = val
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+                        .map(str::to_string);
+                }
+                _ => {}
+            }
+        }
+
+        let remote = match remote_val {
+            Some(v) => Some(parse_remote("aigit-multi.remote", v)?),
+            None => None,
+        };
+        let versions = match versions_val {
+            Some(v) => parse_bool("aigit-multi.versions", v)?,
+            None => true,
+        };
+        let poll_interval = match poll_val {
+            Some(v) => parse_u64("aigit-multi.pollInterval", v, "需要非负整数秒")?,
+            None => DEFAULT_POLL_INTERVAL,
+        };
+        let push_interval = match push_val {
+            Some(v) => parse_u64("aigit-multi.pushInterval", v, "需要非负整数秒")?,
+            None => DEFAULT_PUSH_INTERVAL,
+        };
+        let idle_exit = match idle_val {
+            Some(v) => parse_u64("aigit-multi.idleExit", v, "需要非负整数秒（0 表示不退出）")?,
+            None => DEFAULT_IDLE_EXIT,
+        };
+        let keep_days = match keep_val {
+            Some(v) => parse_u64("aigit-multi.keepDays", v, "需要非负整数天（0 表示一直留）")?,
+            None => DEFAULT_KEEP_DAYS,
+        };
+        let stale_days = match stale_val {
+            Some(v) => parse_u64("aigit-multi.staleDays", v, "需要非负整数天")?,
+            None => DEFAULT_STALE_DAYS,
+        };
+
+        Ok(Self {
+            remote,
+            versions,
+            poll_interval,
+            push_interval,
+            idle_exit,
+            keep_days,
+            stale_days,
+            machine_name,
+        })
+    }
+
+    /// 要求已配置 `aigit-multi.remote`，否则报 `not_installed`。
+    pub fn require_remote(&self) -> Result<&str> {
+        self.remote.as_deref().ok_or_else(|| {
+            Error::new(
+                "not_installed",
+                "还没有配置远端（aigit-multi.remote）：先运行 aigit multi install <远端>",
+            )
+        })
+    }
+}
+
+fn bad_config(key: &str, raw: Option<&str>, expect: &str) -> Error {
+    let shown = raw.unwrap_or("<未给值>");
+    Error::new("config", format!("{key} 的值 `{shown}` 不合法：{expect}"))
+}
+
+fn parse_remote(key: &str, raw: Option<&str>) -> Result<String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(bad_config(key, raw, "需要非空的 git 远端名"));
+    };
+    if s.contains(['\n', '\r', '\0']) || s.chars().any(char::is_whitespace) {
+        return Err(bad_config(key, raw, "git 远端名不能包含空白或换行"));
+    }
+    Ok(s.to_string())
+}
+
+fn parse_u64(key: &str, raw: Option<&str>, expect: &str) -> Result<u64> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(bad_config(key, raw, expect));
+    };
+    s.parse::<u64>().map_err(|_| bad_config(key, raw, expect))
+}
+
+/// 判断一个 git 远端地址的主机是不是 `github.com`（支持 https/http/ssh/git URL 和 SCP 写法）。
+pub fn is_github_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let host = if let Some((_, after_scheme)) = trimmed.split_once("://") {
+        let authority = after_scheme.split('/').next().unwrap_or("");
+        let after_at = authority.rsplit('@').next().unwrap_or(authority);
+        after_at.split(':').next().unwrap_or("")
+    } else if let Some((before_colon, _)) = trimmed.split_once(':') {
+        // 排除 Windows 盘符路径（如 C:\... 或 C:/...）与带路径前缀的本地目录。
+        if before_colon.len() <= 1 || before_colon.contains('/') || before_colon.contains('\\') {
+            return false;
+        }
+        before_colon.rsplit('@').next().unwrap_or(before_colon)
+    } else {
+        return false;
+    };
+    host.eq_ignore_ascii_case("github.com")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(items: &[(&str, Option<&str>)]) -> Vec<(String, Option<String>)> {
+        items
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), v.map(str::to_string)))
+            .collect()
+    }
+
+    #[test]
+    fn defaults_and_overrides() {
+        assert_eq!(Config::from_pairs(&[]).unwrap(), Config::default());
+        let cfg = Config::from_pairs(&pairs(&[
+            ("aigit-multi.remote", Some("origin")),
+            ("aigit-multi.versions", Some("false")),
+            ("aigit-multi.pollinterval", Some("1")),
+            ("aigit-multi.pushinterval", Some("30")),
+            ("aigit-multi.idleexit", Some("0")),
+            ("aigit-multi.keepdays", Some("7")),
+            ("aigit-multi.staledays", Some("60")),
+            ("aigit-multi.futurekey", Some("ignored")),
+        ]))
+        .unwrap();
+        assert_eq!(cfg.remote.as_deref(), Some("origin"));
+        assert!(!cfg.versions);
+        assert_eq!(cfg.poll_interval, 1);
+        assert_eq!(cfg.push_interval, 30);
+        assert_eq!(cfg.idle_exit, 0);
+        assert_eq!(cfg.keep_days, 7);
+        assert_eq!(cfg.stale_days, 60);
+    }
+
+    #[test]
+    fn rejects_invalid_values() {
+        for (k, v) in [
+            ("aigit-multi.remote", Some("")),
+            ("aigit-multi.remote", None),
+            ("aigit-multi.remote", Some("bad remote")),
+            ("aigit-multi.versions", Some("maybe")),
+            ("aigit-multi.pollInterval", Some("-1")),
+            ("aigit-multi.pollInterval", Some("5s")),
+            ("aigit-multi.pushInterval", Some("abc")),
+            ("aigit-multi.idleExit", Some("-10")),
+            ("aigit-multi.keepDays", Some("14d")),
+            ("aigit-multi.staleDays", None),
+        ] {
+            let err = Config::from_pairs(&pairs(&[(k, v)])).unwrap_err();
+            assert_eq!(err.code, "config", "{k}={v:?}: {err}");
+            assert!(
+                err.message
+                    .to_ascii_lowercase()
+                    .contains(&k.to_ascii_lowercase()),
+                "error should name key {k}: {}",
+                err.message
+            );
+        }
+    }
+
+    #[test]
+    fn detects_github_urls_accurately() {
+        assert!(is_github_url("https://github.com/org/repo.git"));
+        assert!(is_github_url("https://user@GITHUB.COM/org/repo"));
+        assert!(is_github_url("ssh://git@github.com:22/org/repo.git"));
+        assert!(is_github_url("git@github.com:org/repo.git"));
+        assert!(is_github_url("github.com:org/repo.git"));
+
+        assert!(!is_github_url("https://evilgithub.com/org/repo.git"));
+        assert!(!is_github_url("https://github.com.evil.com/org/repo.git"));
+        assert!(!is_github_url("/tmp/github.com/repo.git"));
+        assert!(!is_github_url("C:\\github.com\\repo.git"));
+        assert!(!is_github_url("git@gitlab.com:org/repo.git"));
+    }
+}

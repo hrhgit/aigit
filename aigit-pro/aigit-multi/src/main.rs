@@ -1,0 +1,135 @@
+//! `aigit-multi`：多机同步插件命令行入口（命令分发）。
+
+use aigit_multi::{
+    REGISTER_POINTS, Repo, Result, daemon, events, forget,
+    install::{self, InstallOpts},
+    status, uninstall,
+};
+use aigit_plugin_kit::Global;
+use aigit_plugin_kit::aigit::format_point_keys;
+use clap::{Parser, Subcommand};
+use std::io::Read;
+
+fn install_about() -> String {
+    format!(
+        "接上远端：登记到 {}，写入 aigit-multi.remote 并开始多机同步",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
+
+fn uninstall_about() -> String {
+    format!(
+        "退出多机同步：从 {} 撤掉登记，清除 aigit-multi.remote 等配置并注销远端现状单",
+        format_point_keys(REGISTER_POINTS)
+    )
+}
+
+#[derive(Parser)]
+#[command(
+    name = "aigit-multi",
+    version,
+    about = "多机同步插件：通过普通 git 远端共享主干与正在做的版本"
+)]
+struct Cli {
+    #[command(flatten)]
+    global: Global,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    #[command(about = install_about())]
+    Install {
+        /// git 远端名（如 origin；须先用 git remote add 配好）
+        remote: String,
+        /// 只说要做什么，不推不拉不写配置
+        #[arg(short = 'n', long = "dry-run")]
+        dry_run: bool,
+        /// 本机仓库搬了位置后覆盖远端同机器号现状单
+        #[arg(long)]
+        moved: bool,
+        /// 只共用主干，写 aigit-multi.versions=false，不上传未落地版本与现状单
+        #[arg(long = "main-only")]
+        main_only: bool,
+    },
+    #[command(about = uninstall_about())]
+    Uninstall,
+    /// 运行同步程序（默认常驻并在闲置 idleExit 秒后退出；加 --once 走一轮即退）
+    Run {
+        /// 只走一轮就退出
+        #[arg(long)]
+        once: bool,
+    },
+    /// 只读查看同步状态、机器列表、等主干改动与警报（不碰远端）
+    Status,
+    /// 注销一台不再来的机器（可给机器号前缀或机器名）
+    Forget {
+        /// 目标机器号前缀或机器名
+        machine: String,
+    },
+    /// 由 aigit 调用：标准输入一行一个事件，仅在需要时拉起同步程序
+    #[command(name = "on-event")]
+    OnEvent,
+}
+
+fn main() {
+    aigit_plugin_kit::version::handle(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let cli: Cli = aigit_plugin_kit::cli::parse(&["on-event"]);
+    if let Err(e) = dispatch(&cli) {
+        cli.global.fail("aigit-multi", &e, 1);
+    }
+}
+
+fn dispatch(cli: &Cli) -> Result<()> {
+    let start = cli.global.start()?;
+    let repo = Repo::discover(&start)?;
+
+    match &cli.cmd {
+        Cmd::Install {
+            remote,
+            dry_run,
+            moved,
+            main_only,
+        } => {
+            let (val, text) = install::install(
+                &repo,
+                &InstallOpts {
+                    remote: remote.clone(),
+                    dry_run: *dry_run,
+                    moved: *moved,
+                    main_only: *main_only,
+                },
+            )?;
+            cli.global.say(val, text);
+        }
+        Cmd::Uninstall => {
+            let (val, text) = uninstall::uninstall(&repo)?;
+            cli.global.say(val, text);
+        }
+        Cmd::Run { once } => {
+            if *once {
+                let outcome = daemon::run_once(&repo)?;
+                cli.global.say(outcome.to_json(), outcome.render_text());
+            } else {
+                daemon::run_daemon(&repo)?;
+            }
+        }
+        Cmd::Status => {
+            let report = status::collect(&repo)?;
+            let text = status::render(&report);
+            cli.global.say(report, text);
+        }
+        Cmd::Forget { machine } => {
+            let (val, text) = forget::run(&repo, machine)?;
+            cli.global.say(val, text);
+        }
+        Cmd::OnEvent => {
+            let mut sink = Vec::new();
+            let _ = std::io::stdin().read_to_end(&mut sink);
+            events::handle(&repo)?;
+        }
+    }
+    Ok(())
+}

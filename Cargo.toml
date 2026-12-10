@@ -13,8 +13,9 @@ members = [
     "aigit-plus/aigit-setup",
     "aigit-plus/aigit-test",
     "aigit-plus/aigit-web",
+    "aigit-pro/aigit-multi",
 ]
-# 多机搁置，重做之前停用，见 docs/plan.md
+# 旧的多机插件，已停用，见 docs/plus/upstream/
 exclude = [
     "aigit-plus/aigit-upstream",
 ]

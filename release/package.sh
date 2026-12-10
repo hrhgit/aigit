@@ -173,6 +173,10 @@ EXCLUDED_LINES=()
 
 while IFS=$'\t' read -r pkg bin; do
     [ -n "$pkg" ] || continue
+    if [ "$pkg" = "aigit-multi" ]; then
+        EXCLUDED_LINES+=("$bin (默认不包含；属于 aigit-pro 系列，暂不进 aigit-plus 稳定包)")
+        continue
+    fi
     if [ "$pkg" = "aigit-readfs" ] && [ "$WITH_READFS" -eq 0 ]; then
         if [ "$IS_LINUX" -eq 1 ]; then
             EXCLUDED_LINES+=("$bin (默认不包含；Linux 目标如需带上请传 --with-readfs，或从源码编译)")
