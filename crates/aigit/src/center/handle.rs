@@ -277,9 +277,10 @@ impl Center {
         self.seen_warnings.borrow_mut().clear();
     }
 
-    /// Fixed kernel boundary for long-lived handles (`aigit request --stream`
-    /// between lines): clear per-request CLI and kernel caches. One-shot
-    /// commands do not call this.
+    /// Fixed kernel boundary to clear per-request CLI and kernel caches and
+    /// release open git handles: called between lines in `aigit request --stream`,
+    /// across wait/queue-runner idle intervals (`wait`, `queue run`), and before
+    /// invoking external hooks/plugins (`pre_land`, `plugin run`, `status`).
     pub fn done(&self) {
         self.merge_rules.borrow_mut().take();
         self.last_wanted.set(None);

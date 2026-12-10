@@ -34,6 +34,10 @@ pub struct State {
     /// still contains this last recorded version on the same base and HEAD.
     #[serde(flatten, default)]
     pub index: IndexTrustSlot,
+    /// O(1) stamp of `<gitdir>/index` when `aigit-index` last synced force-added
+    /// ignored paths from the user's real index (`real_index.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_index_stamp: Option<String>,
     /// The files already contain `main`, but HEAD does not say so yet.
     pub merging: Option<Merging>,
     /// A program from outside was asked to bring main in

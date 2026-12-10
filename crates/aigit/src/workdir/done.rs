@@ -190,5 +190,5 @@ pub(crate) fn after_main_checkout_ff(
         return Ok(());
     }
     reached_main(center, wd, None, main, true)?;
-    Ok(())
+    wd.save_if_dirty()
 }

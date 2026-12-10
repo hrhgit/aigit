@@ -1,6 +1,7 @@
 //! Unified worktree snapshot entry point (`snapshot_scope`), atomic temporary
 //! private index (`TempIndex`), and newly-ignored cleanup (W14).
 use super::WorkDir;
+use super::real_index::IgnoredCache;
 use super::state::STATE;
 use crate::center::Center;
 use aigit_core::error::{Result, err};
@@ -48,6 +49,7 @@ fn copy_preserving_mtime(src: &Path, dst: &Path) -> std::io::Result<()> {
 struct TempIndex {
     final_path: PathBuf,
     tmp_path: PathBuf,
+    had_private: bool,
     committed: bool,
 }
 
@@ -58,7 +60,8 @@ impl TempIndex {
         let _ = fs::remove_file(&tmp_path);
         let _ = fs::remove_file(format!("{}.lock", tmp_path.display()));
         let _ = fs::remove_file(gitdir.join(format!("{INDEX}.lock")));
-        let seed = if final_path.is_file() {
+        let had_private = final_path.is_file();
+        let seed = if had_private {
             final_path.as_path()
         } else {
             &gitdir.join("index")
@@ -69,6 +72,7 @@ impl TempIndex {
         Self {
             final_path,
             tmp_path,
+            had_private,
             committed: false,
         }
     }
@@ -244,10 +248,13 @@ impl WorkDir {
         let tmp = TempIndex::prepare(&self.gitdir);
         let index = tmp.tmp_path.to_string_lossy().into_owned();
         let env = [("GIT_INDEX_FILE", index.as_str())];
-        match scoped {
+        let next_stamp = match scoped {
             None => {
                 check_wt_on_err(self, self.git.run_env(&["add", "-A"], &env, None))?;
-                check_wt_on_err(self, self.drop_newly_ignored(&index, None))?;
+                let synced =
+                    check_wt_on_err(self, self.sync_real_ignored(&index, tmp.had_private))?;
+                check_wt_on_err(self, self.drop_newly_ignored(&index, None, synced.cache))?;
+                synced.next_stamp
             }
             Some(specs) => {
                 let input: Vec<u8> = specs
@@ -266,10 +273,17 @@ impl WorkDir {
                     return Ok(None);
                 }
                 check_wt_on_err(self, self.drop_newly_ignored_scoped(&index, specs))?;
+                None
             }
-        }
+        };
         let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
         tmp.commit()?;
+        if let Some(stamp) = next_stamp
+            && self.state.real_index_stamp != stamp
+        {
+            self.state.real_index_stamp = stamp;
+            self.state_dirty.set(true);
+        }
         if let Some(name) = fp {
             failpoint(name);
         }
@@ -287,7 +301,7 @@ impl WorkDir {
             base.eq_ignore_ascii_case(b".gitignore") || base.eq_ignore_ascii_case(b".gitattributes")
         });
         if specs.iter().any(|s| s.as_slice() == b".") || touches_rules {
-            return self.drop_newly_ignored(index, None);
+            return self.drop_newly_ignored(index, None, None);
         }
         let mut must_check: Vec<Vec<u8>> = Vec::new();
         let mut utf8_files: Vec<&str> = Vec::new();
@@ -313,7 +327,7 @@ impl WorkDir {
         if must_check.is_empty() {
             return Ok(());
         }
-        self.drop_newly_ignored(index, Some(&must_check))
+        self.drop_newly_ignored(index, Some(&must_check), None)
     }
 
     pub(super) fn remember_index_snapshot(
@@ -332,7 +346,7 @@ impl WorkDir {
         Ok(())
     }
 
-    fn cached_ignored(
+    pub(super) fn cached_ignored(
         &self,
         env: &[(&str, &str)],
         scope: Option<&[Vec<u8>]>,
@@ -421,9 +435,26 @@ impl WorkDir {
 
     /// Drop paths from the private index that now match ignore rules, unless
     /// still tracked in `HEAD` or the user's real index (`git add -f`).
-    fn drop_newly_ignored(&self, index: &str, scope: Option<&[Vec<u8>]>) -> Result<()> {
+    fn drop_newly_ignored(
+        &self,
+        index: &str,
+        scope: Option<&[Vec<u8>]>,
+        prefetched: Option<IgnoredCache>,
+    ) -> Result<()> {
         let env = [("GIT_INDEX_FILE", index)];
-        let ignored = self.cached_ignored(&env, scope)?;
+        let (ignored, cached_real) = match prefetched {
+            Some(IgnoredCache {
+                tmp_ignored,
+                real_ignored,
+            }) => {
+                let ignored = match tmp_ignored {
+                    Some(list) => list,
+                    None => self.cached_ignored(&env, scope)?,
+                };
+                (ignored, real_ignored)
+            }
+            None => (self.cached_ignored(&env, scope)?, None),
+        };
         if ignored.is_empty() {
             return Ok(());
         }
@@ -440,7 +471,10 @@ impl WorkDir {
         if candidates.is_empty() {
             return Ok(());
         }
-        let in_real: BTreeSet<Vec<u8>> = self.cached_ignored(&[], scope)?.into_iter().collect();
+        let in_real: BTreeSet<Vec<u8>> = match cached_real {
+            Some(set) => set,
+            None => self.cached_ignored(&[], scope)?.into_iter().collect(),
+        };
         let remaining: Vec<&[u8]> = candidates
             .into_iter()
             .filter(|p| !in_real.contains(*p))

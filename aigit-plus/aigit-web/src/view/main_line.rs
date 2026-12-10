@@ -51,7 +51,7 @@ pub fn build(ctx: &Ctx, queue: Option<&Value>, landings: Option<&Value>) -> Valu
     })
 }
 
-/// 主干提交上的说明里测试的结果：`tests: pass` 是 `"pass"`，`tests: fail` 是 `"fail"`。
+/// 主干提交上的说明里测试的结果：`tests: pass` 是 `"pass"`，`tests: fail` 是 `"fail"`，`tests: flaky` 是 `"flaky"`。
 fn note_tests(note: &Value) -> Value {
     let Some(text) = note.as_str() else {
         return Value::Null;

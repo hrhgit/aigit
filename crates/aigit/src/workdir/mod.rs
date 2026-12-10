@@ -18,6 +18,7 @@ mod origin;
 mod paths;
 mod publish;
 mod queue_ops;
+mod real_index;
 mod report;
 mod runner;
 mod scan;

@@ -46,7 +46,7 @@ fn restore_trust(
     {
         wd.remember_index_snapshot(tree, head, base)?;
     }
-    Ok(())
+    wd.save_if_dirty()
 }
 
 /// Finish any in-progress `following` (from a killed `followCommand`) or
