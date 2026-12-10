@@ -82,7 +82,7 @@ fn inspect_intake_locked(
     };
     if main == branch {
         remember(center, seen.as_deref(), &branch)?;
-        if raw_note.is_some() {
+        if raw_note.as_deref().is_some_and(|s| !s.is_empty()) {
             center.cli.delete(NOTE)?;
         }
         return Ok(IntakeStep::Done(Looked { behind: None }));
@@ -244,7 +244,7 @@ pub(super) fn take_in(
         IntakeStep::CheckMainViaAttached { branch, raw_note } => {
             let (main, _) = center.fetch_attached()?;
             if main == branch {
-                if raw_note.is_some()
+                if raw_note.as_deref().is_some_and(|s| !s.is_empty())
                     && let Some(_turn) = branch_lock(center, false)?
                     && branch_at(center)?.as_deref() == Some(main.as_str())
                 {

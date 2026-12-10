@@ -31,7 +31,7 @@ proptest! {
     // （来源：215fc81、d4d3104、904bcdc、8307e62、386e1b0、2a42643 M8/M9）。
     // 不变量：
     // 1. 一个请求的冲突或取消绝不阻塞队列里后续合法请求的落地；
-    // 2. 在 asking/landing 故障点中断后，只靠一次普通 status 就能拉起处理程序把队列收敛完；
+    // 2. 在入队/落地故障点中断后，只靠一次普通 status 就能拉起处理程序把队列收敛完；
     // 3. 收敛后，每一项的 state == "landed" 当且仅当其 version 出现在主干历史中；绝无 canceled 却进了主干。
     #[test]
     fn b08_queue_converges_under_interleaving_cancels_and_failpoints(

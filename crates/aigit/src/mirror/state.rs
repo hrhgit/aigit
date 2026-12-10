@@ -123,7 +123,7 @@ pub(crate) fn set_note(center: &Center, (main, branch): (&str, &str), n: Note<'_
 }
 
 pub(crate) fn forget_note(center: &Center) -> Result<()> {
-    if center.cli.get(NOTE)?.is_some() {
+    if center.cli.get(NOTE)?.is_some_and(|v| !v.is_empty()) {
         center.cli.delete(NOTE)?;
     }
     Ok(())

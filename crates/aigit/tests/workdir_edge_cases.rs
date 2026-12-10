@@ -18,7 +18,7 @@ fn advance_main_with_landing(lab: &Lab, change: &str, version: &str) -> String {
     commit
 }
 
-// #13: 只读请求 changes / show / latest 在 refs/aigit/main 被外部更新后自动核对主干。
+// #13: 只读 `op: "changes"`（open / with:landings / ids）在 refs/aigit/main 被外部更新后自动核对主干。
 #[test]
 fn readonly_requests_reconcile_main_updates() {
     for op in ["changes", "show", "latest"] {

@@ -1,4 +1,4 @@
-//! What a plugin reads and waits for in one call instead of many: `latest`
+//! What a plugin reads and waits for in one call instead of many: `changes`
 //! over every open change, events of some kinds, the newest event, when a
 //! change was opened, waiting for a request, and many requests on one
 //! stream (docs/core/acceptance.md #163–#167; docs/core/commands.md).
