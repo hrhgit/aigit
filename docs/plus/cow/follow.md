@@ -50,6 +50,7 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
   - 扔掉上层副本后自底向上清理变空、非 opaque 且目录权限未改（与旧下层一致）的上层父目录。
 - **两阶段落盘与崩溃自愈**：行文件转义、原子写与落盘复用统一 `src/linefile.rs`。有删减时先把待删副本暂存到 `work/stage-*` 并落盘 `work/restore`（含父目录同步），再原子写 `<layer>/swap.pending`（记 `O <old_lower>` 供崩溃前滚保留 `chmod` 过的空上层目录）作为唯一提交点；重挂时 `recover_on_load` 见 `swap.pending` 自动前滚，否则按 `work/restore` 原位回滚。
 - **FUSE 锁边界、解绑与失效**：`lookup`（`locate` 至 `nodes.lookup`）与 `do_setattr`（`copy_up` 至改属性）整段持 `cow.op` 读锁，换下层拿写锁不插进中间；写锁内切下层并解绑变动路径旧 inode，旧打开句柄保读旧内容且按 inode 保留目录元数据与 `dirty_dir_sync` 标记；放锁后对去重祖先发 `inval_entry` / `inval_inode`。
+- **挂载就绪前预刷根属性**：挂载后、开放控制套接字接受并发换下层之前，先同步读一次挂载点根目录属性（`symlink_metadata` 触发 `FUSE_GETATTR(ROOT)`），把真实权限与属主写入内核缓存；因为 `fusermount3` 挂上时只传占位态 `rootmode=040000`（权限位 `0000`、`uid/gid 0`），不先刷一次时首次访问若与并发换下层的失效通知交错（推进根 inode 的 `attr_version`），内核会丢弃属性回复并按占位权限报 `EACCES`。
 
 **建下层。** `git ls-tree` 列出提交里的文件，没变的持 `from` 共享锁硬链接，变了的用流式 `git cat-file --batch` 按长度分块写出。可执行位照 `100755`，符号链接照 `120000`，子模块是空目录。
 
@@ -64,6 +65,10 @@ aigit-readfs cow prune   [--expire 7d] [--dry-run]      # 清理不再使用且�
 ## 开销与实测
 
 子进程数与延迟的最新改前/改后对比（`cow connect`、`cow follow`、`cow prune` 50 候选 `packed-refs`）统一见 `lifecycle.md` 第 6 节：本轮重构后，`cow connect` 复用下层总子进程 22→11（`-50%`，`git` 15→4），`cow follow` 冷/暖子进程 8→4 / 5→2（耗时 41.7→30.0 ms / 22.4→18.6 ms），`packed-refs` 下 50 候选实删子进程 54→5（耗时 312.7→42.9 ms，快 7.3×）。大规模仓库（3000 文件 / 1000 变更）与 `cow follow` 后台脱离清理的基准历史：祖先去重使 1000 变更失效耗时压至 ~5 ms，后台脱离清理将前台阻塞从 ~826 ms 压至 ~31 ms。
+
+## 已知限制
+
+- 下层里某个目录的权限从不可进放宽成可进，紧接着连续换两次下层时，系统内核可能因失效通知推进 `attr_version` 丢弃中间属性回复、拿旧权限判一次“没有权限”（`EACCES`）；git 检出的目录恒为 `0755`，碰不到。
 
 ## 没做的
 

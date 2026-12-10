@@ -3,12 +3,12 @@ import AigitFormal.QueueV3.Types
 /-!
 # QueueV3 transition model: `pass`, `reconcile`, `step`, and crash-step
 
-Implements the deterministic pass loop (`docs/plan-queue.md` steps 1–4), crash-recovery via
+Implements the deterministic pass loop (`docs/core/merge.md` steps 1–4), crash-recovery via
 `reconcile` (reading trailers from `refChain` commits not yet in `dbChain`), and every
 adversary action (`enqueue`, `cancel`, `cancelChange`, `verdict`, `advance`, `setChecks`,
 `reconcile`), together with crash injection between `refs/aigit/main` update and SQLite commit.
 
-Design choices that fix vulnerabilities found in `docs/plan-queue.md`:
+Key design choices captured in `docs/core/merge.md`:
 1. `enqueue (land c v)` treats an already-landed (unreverted) version the same as an active
    same-version entry (no-op, returns existing), preventing double-landing and broken idempotency.
 2. Landed candidates keep their verdicts (the candidate is now a main commit); non-landed and
@@ -94,7 +94,7 @@ def pendingRefCommits (s : State) : List Commit :=
 def syncDbFromRef (s : State) : State :=
   (pendingRefCommits s).foldl applyCommitToDb s
 
-/-! ## Deterministic `pass` (steps 1–4 of `docs/plan-queue.md`) -/
+/-! ## Deterministic `pass` (steps 1–4 of `docs/core/merge.md`) -/
 
 /-- Result of scanning `wanted` once in queue order until either one entry lands or the scan
 reaches the end of `wanted`. -/

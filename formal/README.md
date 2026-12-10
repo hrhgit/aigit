@@ -50,7 +50,8 @@ cd formal && ./check.sh
 - 关了的改动（`close`）：发 `{"op":"close","change":<c>}`（默认关闭原因非 `landed`，之后撤回它的落地也不会重开）；之后再遇到该改动的 `enqueue` 落一版，若该版本在关前已发布则直接发 `enqueue` 并核对报错 `closed`（若未发布则 `publish` 已报 `closed`），状态不变；撤回它之前的落地照常发 `enqueue`（`revert`）并正常落地。
 - 撤掉结论（`verdict` 带 `decision: null`）：直接发 `{"op":"verdict","by":<名>,"commit":<真 SHA>,"decision":null}`，清掉该检查对该提交的记录；核对返回 `used`，若原为 `pending` 则对应条目的 `state` 回到 `queued`、`checks` 里该项的 `decision`/`about` 回到 `null`。
 - `set_checks`：重放前改仓库 `git config aigit.preLand`；`at` 仅作排上序号/时间戳对齐。
-- `crash`：用 `AIGIT_FAILPOINT`（`pass_at:0`、`advance_ref` 等）在 `update-ref` 移动主干引用之后、提交 SQLite 事务之前中止进程，再由下一步 `reconcile` 或重发同一请求触发核对。
+- `crash`：用 `AIGIT_FAILPOINT`（`pass_at:0`、`advance_ref` 等）在 `update-ref` 移动主干引用之后、提交 SQLite 事务之前中止进程，再由下一步 `reconcile` 或重发同一请求触发核对。死机后未核对的中间步（`main != ref_main`），对照测试直接核对 SQLite 表，不发 `op: "queue"`（因为 `queue` 请求会先核对主干并推进队列）。
+- 被取消、被拒条目的候选号差异：模型里被取消、被拒的条目还留着候选号（`ended[*].candidate`），内核实现里非落地结局一律清掉了 `queue.candidate`（为 `null`，其中 `rejected/hook` 的候选号留在 `detail.candidate`），对照测试按这个差异核对。
 
 重放时故意不重放的部分及原因：
 

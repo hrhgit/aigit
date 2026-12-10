@@ -4,7 +4,7 @@ import AigitFormal.QueueV3.ContentModel
 # JSON serialization helpers for `queue-v3-golden.jsonl`
 
 Encodes `QueueV3` actions, merge rules, and post-step observations using the field names from
-`docs/plan-interface.md` (`entry`, `kind`, `change`, `version`, `enqueued`, `state`, `candidate`,
+`docs/plugins/kernel-interface/README.md` (`entry`, `kind`, `change`, `version`, `enqueued`, `state`, `candidate`,
 `main`, `checks`, `by`, `decision`, `about`, `reason`, `detail`, `used`, `expect`, `op`).
 -/
 
@@ -85,7 +85,7 @@ def mergeRuleJson (r : MergeRule) : String :=
   kindFieldsJson r.kind ++
   ",\"outcome\":" ++ strJson (mergeOutcomeName r.outcome) ++ "}"
 
-/-! ## Action encoding (matches `docs/plan-interface.md` request syntax) -/
+/-! ## Action encoding (matches `docs/plugins/kernel-interface/README.md` request syntax) -/
 
 def actBodyJson : Act → String
   | .enqueue (.land c v) at_ =>
@@ -121,7 +121,7 @@ def stepActJson (stepPair : Act × Option CrashPoint) : String :=
     | some cp => ",\"crash\":" ++ strJson (crashPointName cp)
   "{" ++ actBodyJson act ++ crashField ++ "}"
 
-/-! ## Observation encoding (matches `docs/plan-interface.md` `queue` reply) -/
+/-! ## Observation encoding (matches `docs/plugins/kernel-interface/README.md` `queue` reply) -/
 
 def checkObsJson (s : State) (e : Entry) (by_ : CheckName) : String :=
   let eff := effVerdictAbout s.verdicts by_ (e.cand.map (·.commit)) (entryVersion e.kind)

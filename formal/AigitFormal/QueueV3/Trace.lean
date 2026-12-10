@@ -33,7 +33,7 @@ def initL (req0 : List CheckName) : LState :=
   { state := initState req0, history := [] }
 
 /-- Whether `c` is currently the candidate or version commit of an active entry in `s.wanted`
-(matches `plan-interface.md` `verdict` reply `used`). -/
+(matches `docs/plugins/kernel-interface/README.md` `verdict` reply `used`). -/
 def isActiveVerdictTarget (s : State) (c : Commit) : Bool :=
   s.wanted.any fun e =>
     e.cand.map (·.commit) == some c || entryVersion e.kind == some c

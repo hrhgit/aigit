@@ -1,5 +1,5 @@
 /-!
-# QueueV3 (`docs/plan-queue.md`): core data types and helpers
+# QueueV3 (`docs/core/merge.md`): core data types and helpers
 
 Models the state-based queue design:
 * `refChain` and `dbChain` are kept separate (newest-first chains of commits on main) so a crash
@@ -35,7 +35,7 @@ inductive Commit where
   | bogus (id : Nat)
 deriving Repr, DecidableEq
 
-/-- The three kinds of wanted entries (`docs/plan-queue.md`, `docs/plan-interface.md`). -/
+/-- The three kinds of wanted entries (`docs/core/merge.md`, `docs/plugins/kernel-interface/README.md`). -/
 inductive EntryKind where
   | land (change : ChangeId) (ver : VerSeq)
   | revert (landing : Commit)
@@ -198,7 +198,7 @@ structure LandingRec where
   ver    : VerSeq
 deriving Repr, DecidableEq
 
-/-- Computed read-time state of an active entry (`docs/plan-interface.md`). -/
+/-- Computed read-time state of an active entry (`docs/plugins/kernel-interface/README.md`). -/
 inductive ActiveState where
   | queued | waiting
 deriving Repr, DecidableEq
@@ -240,7 +240,7 @@ def initState (required : List CheckName := []) : State :=
 
 /-- Effective verdict of check `by_` on an entry with optional candidate commit `cand` and
 optional version commit `ver`. `fail` takes precedence over `pass`, which takes precedence
-over `pending` (matching steps 2 and 3 of `docs/plan-queue.md`). -/
+over `pending` (matching steps 2 and 3 of `docs/core/merge.md`). -/
 def effVerdict (v : Verdicts) (by_ : CheckName) (cand : Option Commit) (ver : Option Commit) :
     Option Decision :=
   let dc := cand.bind (v by_)
@@ -344,7 +344,7 @@ def hasMatchingEnded (s : State) (k : EntryKind) : Bool :=
       | .rejected (.hook _)  => hasVersionFail s.required s.verdicts k
       | _                    => false
 
-/-- Enqueue request payload (the three kinds of `enqueue` in `docs/plan-interface.md`). -/
+/-- Enqueue request payload (the three kinds of `enqueue` in `docs/plugins/kernel-interface/README.md`). -/
 inductive EnqReq where
   | land (change : ChangeId) (ver : VerSeq)
   | revert (landing : Commit)

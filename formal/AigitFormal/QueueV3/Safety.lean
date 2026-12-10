@@ -1,7 +1,7 @@
 import AigitFormal.QueueV3.Recorded
 
 /-!
-# QueueV3 safety proofs (Properties 1–4 of `docs/plan-queue.md`)
+# QueueV3 safety proofs (Properties 1–4 of `docs/core/merge.md`)
 
 1. `live_version_unique`, `version_lands_at_most_once_without_revert`,
    `ref_cand_recorded_after_reconcile`, `recorded_stays_recorded`:
