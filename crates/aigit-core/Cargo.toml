@@ -12,3 +12,4 @@ filetime = "0.2"
 
 [dev-dependencies]
 proptest = "1"
+rusqlite = { workspace = true, features = ["trace"] }

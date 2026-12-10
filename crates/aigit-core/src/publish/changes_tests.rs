@@ -1,7 +1,7 @@
 use super::*;
 use crate::request;
 use crate::store::SCHEMA;
-use std::ffi::{CStr, c_int, c_uint, c_void};
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
@@ -94,20 +94,6 @@ fn init_temp_store_with_five_changes(tag: &str) -> (std::path::PathBuf, Store, V
 #[test]
 fn changes_sql_statement_counts_stay_within_baseline() {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
-    unsafe extern "C" fn trace(
-        _mask: c_uint,
-        _ctx: *mut c_void,
-        _p: *mut c_void,
-        x: *mut c_void,
-    ) -> c_int {
-        if !x.is_null() {
-            let s = unsafe { CStr::from_ptr(x as *const _) }.to_string_lossy();
-            if !s.starts_with("BEGIN") && !s.starts_with("COMMIT") && !s.starts_with("PRAGMA") {
-                COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        0
-    }
 
     let (dir, store, ids) = init_temp_store_with_five_changes("changes-sql");
     // Warm durable_events and reconcile cache (steady-state hot path).
@@ -119,18 +105,20 @@ fn changes_sql_statement_counts_stay_within_baseline() {
 
     let measure = |req: Value| -> usize {
         COUNT.store(0, Ordering::Relaxed);
-        unsafe {
-            rusqlite::ffi::sqlite3_trace_v2(
-                store.db.handle(),
-                rusqlite::ffi::SQLITE_TRACE_STMT,
-                Some(trace),
-                std::ptr::null_mut(),
-            );
-        }
+        store.db.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(|ev| {
+                if let TraceEvent::Stmt(_, sql) = ev
+                    && !sql.starts_with("BEGIN")
+                    && !sql.starts_with("COMMIT")
+                    && !sql.starts_with("PRAGMA")
+                {
+                    COUNT.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
         request::handle(&store, &req).unwrap();
-        unsafe {
-            rusqlite::ffi::sqlite3_trace_v2(store.db.handle(), 0, None, std::ptr::null_mut());
-        }
+        store.db.trace_v2(TraceEventCodes::empty(), None);
         COUNT.load(Ordering::Relaxed)
     };
 

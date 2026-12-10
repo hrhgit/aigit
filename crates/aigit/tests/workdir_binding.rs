@@ -234,7 +234,7 @@ fn reopened_change_taken_up_again_is_found_after_lost_state_file() {
         .to_string();
     quiet(&repo, &["queue", "run"]);
     let closed = lab.request(json!({"op": "close", "change": c1, "reason": "landed"}));
-    assert_eq!(closed.json["change"]["state"], "closed", "{}", closed.out);
+    assert_eq!(closed.json["state"], "closed", "{}", closed.out);
     quiet(&repo, &["revert", &c1, "--no-wait"]);
     quiet(&repo, &["queue", "run"]);
     assert_eq!(quiet(&repo, &["show", &c1])["change"]["state"], "open");
