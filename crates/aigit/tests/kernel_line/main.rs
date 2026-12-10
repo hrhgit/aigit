@@ -27,6 +27,16 @@ const FIXED_BOUNDARY: &[(&str, usize)] = &[
     // Transitional format 1 -> 2 upgrade (removed once /srv/aigit is on format 2 + one stable release).
     ("upgrade::run", 1),
 ];
+/// Existing CLI references to kernel-owned data files (`state.db`, `queue.lock`,
+/// `refresh.lock`). Monotonic cap: counts may shrink, never grow or appear in new files.
+const KNOWN_KERNEL_PATHS: &[(&str, &str, usize)] = &[
+    ("crates/aigit/src/center/mod.rs", "state.db", 4),
+    ("crates/aigit/src/main.rs", "state.db", 1),
+    // Transitional format 1 -> 2 upgrade (removed together with `crates/aigit/src/upgrade.rs`).
+    ("crates/aigit/src/upgrade.rs", "queue.lock", 1),
+    ("crates/aigit/src/upgrade.rs", "refresh.lock", 1),
+    ("crates/aigit/src/upgrade.rs", "state.db", 2),
+];
 
 fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String, String)> {
     let mut rows = BTreeMap::new();
@@ -102,6 +112,26 @@ fn diff_counts(
     diffs
 }
 
+fn check_kernel_paths(
+    found: &BTreeMap<(String, String), usize>,
+    known: &[(&str, &str, usize)],
+) -> Vec<String> {
+    let cap: BTreeMap<(&str, &str), usize> = known.iter().map(|&(f, p, n)| ((f, p), n)).collect();
+    let mut violations = Vec::new();
+    for ((file, path), &actual) in found {
+        let allowed = cap
+            .get(&(file.as_str(), path.as_str()))
+            .copied()
+            .unwrap_or(0);
+        if actual > allowed {
+            violations.push(format!(
+                "命令行在 {file} 多了直接拼内核数据文件路径 `{path}`（已知上限 {allowed} 处，现在 {actual} 处）。只许少不许多。"
+            ));
+        }
+    }
+    violations
+}
+
 #[test]
 fn kernel_line_doc_matches_cli_direct_kernel_uses() {
     let root = repo_root();
@@ -151,6 +181,13 @@ fn kernel_line_doc_matches_cli_direct_kernel_uses() {
     assert_eq!(
         report.non_store_bindings, expected_exc,
         "crates/aigit/src 里 Store 参数或 let 绑定只许叫 store（已知例外仅 {expected_exc:?}）"
+    );
+
+    let path_violations = check_kernel_paths(&report.kernel_paths, KNOWN_KERNEL_PATHS);
+    assert!(
+        path_violations.is_empty(),
+        "\n{}",
+        path_violations.join("\n")
     );
 }
 
@@ -265,12 +302,14 @@ fn scanner_tracks_reexports_bindings_and_diff_messages() {
         use aigit_core::Store;
         fn ok(store: &Store, _: &Store) {
             let store = Store::open(p).unwrap();
+            let store = Store::open_with(git).unwrap();
             let _ = store.dir;
         }
         fn bad<'a>(s: &Store, m: &mut Store, lt: &'a Store, own: Store) {
             let x: &Store = s;
             let y = Store::discover(p).unwrap();
             let Ok(z) = Store::init(p, p, None) else { return };
+            let w = Store::open_with(git).unwrap();
         }
     "#;
     let toks = tokenize_prod(sample);
@@ -283,7 +322,7 @@ fn scanner_tracks_reexports_bindings_and_diff_messages() {
     );
     assert_eq!(
         find_non_store_bindings(&toks, &imports),
-        vec!["s", "m", "lt", "own", "x", "y", "z"]
+        vec!["s", "m", "lt", "own", "x", "y", "z", "w"]
     );
 
     let doc = "| 用到的 | 几处 | 哪一类 | 为什么还在 |\r\n|---|---|---|---|\r\n| `store.meta` | 2 | 记号 | 示例原因 |\r\n| `hook::run` | 3 | 借 | 示例原因 |\r\n";
@@ -337,4 +376,69 @@ fn doc_parser_rejects_unknown_category() {
 fn doc_parser_rejects_empty_reason() {
     let bad_doc = "| 用到的 | 几处 | 哪一类 | 为什么还在 |\n|---|---|---|---|\n| `store.meta` | 1 | 记号 |  |\n";
     let _ = parse_kernel_line_doc(bad_doc);
+}
+
+#[test]
+fn scanner_detects_direct_kernel_file_paths_and_ignores_cli_db() {
+    let meta = load_kernel_meta(&repo_root());
+    let sample = r#"
+        // dir.join("state.db"); dir.join("queue.lock"); dir.join("refresh.lock");
+        fn cli_only(dir: &Path) {
+            let _ = dir.join("cli").join("state.db");
+            let _ = dir.join("cli/state.db");
+            let _ = "把 state.db.format1 拷回 state.db，再换回旧版程序。";
+            let _ = "将抄入 cli/state.db（跳过已有键）";
+        }
+        fn kernel_paths(dir: &Path, common: &Path) {
+            let _ = dir.join("state.db");
+            let _ = common.join("aigit").join("state.db");
+            let _ = ".git/aigit/state.db";
+            let _ = dir.join("queue.lock");
+            let _ = format!("{}/queue.lock", dir.display());
+            let _ = dir.join("refresh.lock");
+        }
+        #[cfg(test)]
+        mod tests {
+            fn fake(dir: &Path) {
+                let _ = dir.join("state.db");
+                let _ = dir.join("queue.lock");
+                let _ = dir.join("refresh.lock");
+            }
+        }
+    "#;
+    let parsed = vec![(
+        "crates/aigit/src/sample.rs".to_string(),
+        vec!["crate".into(), "sample".into()],
+        tokenize_prod(sample),
+    )];
+    let report = scan_parsed_files(&meta, &parsed);
+    assert_eq!(
+        report.kernel_paths,
+        BTreeMap::from([
+            (
+                ("crates/aigit/src/sample.rs".into(), "queue.lock".into()),
+                2
+            ),
+            (
+                ("crates/aigit/src/sample.rs".into(), "refresh.lock".into()),
+                1,
+            ),
+            (("crates/aigit/src/sample.rs".into(), "state.db".into()), 3),
+        ])
+    );
+
+    // Monotonic cap allows equal or fewer occurrences and rejects any increase or new file.
+    let cap = &[
+        ("crates/aigit/src/sample.rs", "queue.lock", 2),
+        ("crates/aigit/src/sample.rs", "refresh.lock", 2),
+        ("crates/aigit/src/sample.rs", "state.db", 3),
+    ];
+    assert!(check_kernel_paths(&report.kernel_paths, cap).is_empty());
+    let tighter = &[
+        ("crates/aigit/src/sample.rs", "queue.lock", 1),
+        ("crates/aigit/src/sample.rs", "state.db", 3),
+    ];
+    let errs = check_kernel_paths(&report.kernel_paths, tighter);
+    assert_eq!(errs.len(), 2, "{errs:?}");
+    assert!(errs[0].contains("queue.lock") && errs[1].contains("refresh.lock"));
 }

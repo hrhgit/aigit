@@ -21,7 +21,7 @@ pub(crate) use origins::origin_json;
 pub(crate) use schema::SCHEMA;
 pub(crate) use schema::schema_mark;
 use schema::{
-    check_existing_db_format, check_format, configure_wal, connect, ensure_schema, open_raw,
+    check_db_format, check_existing_db_format, configure_wal, connect, ensure_schema, open_raw,
 };
 
 use crate::error::{Error, Result, err};
@@ -163,8 +163,7 @@ impl Store {
             );
         }
         let db = open_raw(&dir)?;
-        let format = meta_get(&db, "format")?;
-        check_format(format.as_deref())?;
+        check_db_format(&db, false)?;
         configure_wal(&db)?;
         // A table that only remembers answers may be newer than this center.
         // Looked at only when the center was last brought up to another

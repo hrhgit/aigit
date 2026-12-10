@@ -1,8 +1,8 @@
 //! Building a candidate commit on `main` for one active queue entry
 //! (`land`, `revert`, or `rollback`).
+use super::Kind;
 use super::order::newer_than;
 use super::rollback::{self, Back};
-use super::{Kind, title};
 use crate::error::{Result, err};
 use crate::git::Merge;
 use crate::merges;
@@ -311,7 +311,7 @@ fn make_revert(
     let text = message::revert(
         &entry.message,
         &entry.change,
-        &title(db, &entry.change)?,
+        landed.subject(),
         landing,
         &who,
     );

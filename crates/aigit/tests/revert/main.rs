@@ -471,7 +471,7 @@ fn a_landing_whose_version_record_is_lost_can_be_taken_back() {
     assert_eq!(lab.main_line("f.txt", 2), "2");
 }
 
-// 没给撤回说明时，默认说明用改动的标题，不用版本提交的标题。
+// 没给撤回说明时，默认说明用被撤的那次落地提交自己的标题行，不用改动的自定义标题。
 #[test]
 fn a_revert_is_named_after_the_change() {
     let lab = Lab::new("revert-title");
@@ -493,7 +493,7 @@ fn a_revert_is_named_after_the_change() {
     revert(&lab, json!({"change": change}));
     run(&lab);
     let subject = lab.git(&repo, &["log", "-1", "--format=%s", MAIN]);
-    assert_eq!(subject, "撤回：explicit change title");
+    assert_eq!(subject, "撤回：genuine commit title");
 }
 
 // `aigit show` 文本输出和 `--json` 一致：未落地无标记，已落地标 [已落地]，撤回后标 [已撤回]，

@@ -1,8 +1,9 @@
 //! The kernel's single entry: one JSON request in, one JSON answer out.
 //!
 //! Every request follows one pipeline in [`handle`]:
-//! 1. Validate `protocol`, `op`, top-level keys, `expect`, and `with` against
-//!    `spec::REQUEST_SPECS` (`check`).
+//! 1. Validate `protocol`, `op`, top-level keys, nested objects (`publish.dir`,
+//!    `changes.events`, `who`, `expect`), `with` values, and all JSON types
+//!    against `spec::REQUEST_SPECS` (`check`).
 //! 2. Reconcile `refs/aigit/main` once at request start (running the opening
 //!    `pass` if main moved, or always on `op: "queue"` unless locked/empty).
 //! 3. Execute the op (for queue-locked ops, optionally followed by the single
@@ -47,7 +48,8 @@ pub(crate) enum PostPassReply {
 }
 
 /// What can be told of a request before anything is done for it: protocol
-/// version, known `op`, recognized parameters, `expect` keys, and `with` keys.
+/// version, known `op`, recognized parameters, nested objects, `with` values,
+/// and all parameter JSON types.
 pub fn check(req: &Value) -> Result<()> {
     spec::check_req(req).map(|_| ())
 }

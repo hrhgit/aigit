@@ -284,13 +284,16 @@ fn parse_str_slice(t: &[Tok], mut i: usize) -> (usize, BTreeSet<String>) {
         return (i, set);
     }
     i += 1;
-    while i < t.len() && t[i] != Tok::Punct(']') {
-        if let Tok::Str(s) = &t[i] {
-            set.insert(s.clone());
+    let mut depth = 1usize;
+    while i < t.len() && depth > 0 {
+        match &t[i] {
+            Tok::Punct('[') => depth += 1,
+            Tok::Punct(']') => depth -= 1,
+            Tok::Str(s) if depth == 1 => {
+                set.insert(s.clone());
+            }
+            _ => {}
         }
-        i += 1;
-    }
-    if i < t.len() {
         i += 1;
     }
     (i, set)
@@ -404,7 +407,7 @@ fn extractor_detects_added_ops_and_configs_and_ignores_tests_and_comments() {
                 op: "alpha",
                 is_write: false,
                 queue_lock: false,
-                params: &["op", "protocol", "with"],
+                params: &[("op", Ty::Str), ("protocol", Ty::Int), ("with", Ty::With)],
                 expect: &[],
                 with: &["dir", "queue"],
             },
@@ -412,8 +415,8 @@ fn extractor_detects_added_ops_and_configs_and_ignores_tests_and_comments() {
                 op: "beta",
                 is_write: true,
                 queue_lock: true,
-                params: &["op", "protocol", "expect"],
-                expect: &["main"],
+                params: &[("op", Ty::Str), ("protocol", Ty::Int), ("expect", Ty::Expect)],
+                expect: &[("main", ExpectTy::Str)],
                 with: &[],
             },
         ];

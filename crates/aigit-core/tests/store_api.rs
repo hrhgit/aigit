@@ -447,3 +447,53 @@ fn pass_reads_fresh_pre_land_config_even_on_long_lived_store() {
         "long-lived store must not land while aigit.preLand=gate has no verdict"
     );
 }
+
+#[test]
+fn request_check_validates_types_and_nested_keys_before_opening_center() {
+    let cases = [
+        (
+            json!({"protocol": 2, "op": "events", "since": "abc"}),
+            "since",
+            "整数",
+        ),
+        (
+            json!({"protocol": 2, "op": "advance", "commit": "abc", "merge": "true"}),
+            "merge",
+            "布尔",
+        ),
+        (
+            json!({"protocol": 2, "op": "publish", "change": "01234567", "commit": "abc", "title": 123}),
+            "title",
+            "字符串",
+        ),
+        (
+            json!({"protocol": 2, "op": "publish", "change": "01234567", "commit": "abc", "dir": {"unknown": 1}}),
+            "unknown",
+            "publish.dir",
+        ),
+        (
+            json!({"protocol": 2, "op": "changes", "open": true, "events": {"since": "bad"}}),
+            "since",
+            "整数",
+        ),
+        (
+            json!({"protocol": 2, "op": "changes", "open": true, "events": {"unknown": 1}}),
+            "unknown",
+            "changes.events",
+        ),
+        (
+            json!({"protocol": 2, "op": "cancel", "entry": 1, "expect": {"unknown": 1}}),
+            "unknown",
+            "expect",
+        ),
+    ];
+    for (req, k1, k2) in cases {
+        let e = request::check(&req).unwrap_err();
+        assert_eq!(e.code, "usage", "req={req} err={e:?}");
+        assert!(
+            e.message.contains(k1) && e.message.contains(k2),
+            "req={req} message={}",
+            e.message
+        );
+    }
+}

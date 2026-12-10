@@ -32,34 +32,21 @@ impl With {
         }
     }
 
-    fn parse(req: &Value) -> Result<Self> {
-        let arr = match req.get("with") {
-            None | Some(Value::Null) => return Ok(Self::default()),
-            Some(Value::Array(arr)) => arr,
-            Some(_) => return err("usage", "请求的 with 要是字符串列表"),
-        };
+    fn parse(req: &Value) -> Self {
         let mut out = Self::default();
-        for item in arr {
-            let Some(name) = item.as_str() else {
-                return err("usage", "with 里要写字符串");
-            };
-            match name {
-                "versions" => out.versions = true,
-                "conflicts" => out.conflicts = true,
-                "landings" => out.landings = true,
-                "queue" => out.queue = true,
-                "dir" => out.dir = true,
-                other => {
-                    return err(
-                        "usage",
-                        format!(
-                            "with 不认识 {other}（只认 versions、conflicts、landings、queue、dir）"
-                        ),
-                    );
+        if let Some(arr) = req.get("with").and_then(Value::as_array) {
+            for item in arr {
+                match item.as_str() {
+                    Some("versions") => out.versions = true,
+                    Some("conflicts") => out.conflicts = true,
+                    Some("landings") => out.landings = true,
+                    Some("queue") => out.queue = true,
+                    Some("dir") => out.dir = true,
+                    _ => unreachable!("spec validated with items"),
                 }
             }
         }
-        Ok(out)
+        out
     }
 }
 
@@ -102,30 +89,18 @@ fn true_only_flag(req: &Value, key: &str) -> Result<bool> {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(true)) => Ok(true),
         Some(Value::Bool(false)) => err("usage", format!("changes 的 {key} 只认 true")),
-        Some(_) => err("usage", format!("请求的 {key} 要是布尔值")),
-    }
-}
-
-fn opt_flag(req: &Value, key: &str) -> Result<bool> {
-    match req.get(key) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(_) => err("usage", format!("请求的 {key} 要是布尔值")),
+        Some(_) => unreachable!("spec validated {key} as bool|null"),
     }
 }
 
 fn parse_heads(req: &Value) -> Result<Option<Vec<String>>> {
-    let arr = match req.get("heads") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Array(arr)) => arr,
-        Some(_) => return err("usage", "请求的 heads 要是提交号的字符串列表"),
+    let Some(arr) = req.get("heads").and_then(Value::as_array) else {
+        return Ok(None);
     };
     let mut seen = HashSet::with_capacity(arr.len());
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let Some(s) = item.as_str() else {
-            return err("usage", "请求的 heads 要是提交号的字符串列表");
-        };
+        let s = item.as_str().expect("spec validated heads as string[]");
         if s.is_empty() {
             return err("usage", "请求的 heads 里不能有空字符串");
         }
@@ -140,17 +115,13 @@ impl ChangesAsk {
     /// Parse `req`: at most one of `ids`, `open: true`, `all: true`; optional
     /// filters `attached: true`, `dir_id`, `heads` (combinable with each other
     /// and with scope selectors, meaning AND); at least one selector or filter
-    /// is required. Top-level, `with`, and `events` key allowlists are already
-    /// validated in `request::spec`.
+    /// is required. Top-level, `with`, and `events` key allowlists and JSON
+    /// types are already validated in `request::spec`.
     pub(crate) fn of(req: &Value) -> Result<Self> {
         let open = true_only_flag(req, "open")?;
         let all = true_only_flag(req, "all")?;
         let attached = true_only_flag(req, "attached")?;
-        let ids = match req.get("ids") {
-            None | Some(Value::Null) => None,
-            Some(Value::Array(ids)) => Some(ids.clone()),
-            Some(_) => return err("usage", "请求的 ids 要是改动号的列表"),
-        };
+        let ids = req.get("ids").and_then(Value::as_array).cloned();
         let dir_id = match req.get("dir_id") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -183,18 +154,17 @@ impl ChangesAsk {
             }
             None => Select::Query { only_open: open },
         };
-        let with = With::parse(req)?;
-        let top_on_disk = opt_flag(req, "on_disk")?;
-        let events = match req.get("events") {
-            None | Some(Value::Null) => None,
-            Some(ask) if ask.is_object() => Some(EventsOpt {
-                only: kinds(ask, "kinds")?,
-                skip: kinds(ask, "exclude")?,
+        let with = With::parse(req);
+        let top_on_disk = req.get("on_disk").and_then(Value::as_bool).unwrap_or(false);
+        let events = req
+            .get("events")
+            .filter(|v| v.is_object())
+            .map(|ask| EventsOpt {
+                only: kinds(ask, "kinds"),
+                skip: kinds(ask, "exclude"),
                 raw: ask.clone(),
                 top_on_disk,
-            }),
-            Some(_) => return err("usage", "请求的 events 要是一个 JSON 对象"),
-        };
+            });
         Ok(Self {
             select,
             filter,

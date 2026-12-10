@@ -40,7 +40,13 @@ fn closed_change_idempotent_publish_rejects_and_close_idempotently_detaches() {
     let pub1 = lab.ok(&w1, &["publish"]);
     let c1 = lab.change(&w1);
     let v1 = pub1["published"].as_str().unwrap().to_string();
-    let dir_obj = lab.ok(&repo, &["show", &c1])["dir"].clone();
+    let shown_dir = lab.ok(&repo, &["show", &c1])["dir"].clone();
+    let dir_obj = json!({
+        "machine": shown_dir["machine"],
+        "path": shown_dir["path"],
+        "git_dir": shown_dir["git_dir"],
+        "id": shown_dir["id"],
+    });
 
     let closed = lab.request(json!({"op": "close", "change": c1, "reason": "abandoned"}));
     assert_eq!(closed.code, 0, "{}", closed.out);

@@ -6,6 +6,23 @@ use serde_json::{Value, json};
 
 type EventRow = (i64, i64, String, Option<String>, String);
 
+/// Maximum `change_id` bind variables inlined into one `IN (...)` query.
+const CHANGE_IDS_CHUNK: usize = 500;
+
+/// Which changes an event query selects.
+#[derive(Clone, Copy, Default)]
+pub(crate) enum Scope<'a> {
+    /// All events (change-scoped and center-level `change_id IS NULL`).
+    #[default]
+    All,
+    /// Events of one change plus center-level (`change_id IS NULL`) events
+    /// (`op: "events"` with `change`).
+    ChangeAndCenter(&'a str),
+    /// Only events belonging to these changes (never `change_id IS NULL`);
+    /// an empty slice yields no events (`op: "changes"` with `ids`).
+    ChangesOnly(&'a [&'a str]),
+}
+
 /// Which kinds of events a read wants: `only` these (all when empty), and
 /// not the ones in `skip`. Both are applied in SQL before `limit`.
 #[derive(Clone, Copy, Default)]
@@ -24,29 +41,45 @@ fn query_events_unfiltered(
     db: &Connection,
     since: i64,
     upto: Option<i64>,
-    change: Option<&str>,
+    scope: Scope<'_>,
     capped: i64,
 ) -> Result<Vec<EventRow>> {
-    match (upto, change) {
-        (Some(upto), Some(ch)) => {
+    match (upto, scope) {
+        (_, Scope::ChangesOnly([])) => Ok(Vec::new()),
+        (Some(upto), Scope::ChangeAndCenter(ch)) => {
             let sql = "SELECT seq, time, kind, change_id, data FROM events
                  WHERE seq>?1 AND seq<=?4 AND (change_id=?2 OR change_id IS NULL)
                  ORDER BY seq LIMIT ?3";
             rows(db, sql, params![since, ch, capped, upto])
         }
-        (Some(upto), None) => {
-            let sql = "SELECT seq, time, kind, change_id, data FROM events
-                 WHERE seq>?1 AND seq<=?3
-                 ORDER BY seq LIMIT ?2";
-            rows(db, sql, params![since, capped, upto])
-        }
-        (None, Some(ch)) => {
+        (None, Scope::ChangeAndCenter(ch)) => {
             let sql = "SELECT seq, time, kind, change_id, data FROM events
                  WHERE seq>?1 AND (change_id=?2 OR change_id IS NULL)
                  ORDER BY seq LIMIT ?3";
             rows(db, sql, params![since, ch, capped])
         }
-        (None, None) => {
+        (Some(upto), Scope::ChangesOnly([ch])) => {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE change_id=?2 AND seq>?1 AND seq<=?4
+                 ORDER BY seq LIMIT ?3";
+            rows(db, sql, params![since, ch, capped, upto])
+        }
+        (None, Scope::ChangesOnly([ch])) => {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE change_id=?2 AND seq>?1
+                 ORDER BY seq LIMIT ?3";
+            rows(db, sql, params![since, ch, capped])
+        }
+        (upto, Scope::ChangesOnly(ids)) => {
+            query_changes_only(db, since, upto, ids, capped, Kinds::default())
+        }
+        (Some(upto), Scope::All) => {
+            let sql = "SELECT seq, time, kind, change_id, data FROM events
+                 WHERE seq>?1 AND seq<=?3
+                 ORDER BY seq LIMIT ?2";
+            rows(db, sql, params![since, capped, upto])
+        }
+        (None, Scope::All) => {
             let sql = "SELECT seq, time, kind, change_id, data FROM events
                  WHERE seq>?1 ORDER BY seq LIMIT ?2";
             rows(db, sql, params![since, capped])
@@ -54,17 +87,7 @@ fn query_events_unfiltered(
     }
 }
 
-fn query_events(
-    db: &Connection,
-    since: i64,
-    upto: Option<i64>,
-    change: Option<&str>,
-    capped: i64,
-    kinds: Kinds<'_>,
-) -> Result<Vec<EventRow>> {
-    if !kinds.any() {
-        return query_events_unfiltered(db, since, upto, change, capped);
-    }
+fn build_kind_filter<'a>(kinds: Kinds<'a>) -> (String, Vec<&'a str>) {
     let marks = |n: usize| vec!["?"; n].join(", ");
     // SQLite matches the partial indexes `events_non_main` and
     // `events_change_non_main` only when `kind <> 'main_advanced'` appears as
@@ -87,6 +110,81 @@ fn query_events(
     if !rest_skip.is_empty() {
         filter.push_str(&format!(" AND kind NOT IN ({})", marks(rest_skip.len())));
     }
+    (filter, rest_skip)
+}
+
+fn query_changes_only(
+    db: &Connection,
+    since: i64,
+    upto: Option<i64>,
+    ids: &[&str],
+    capped: i64,
+    kinds: Kinds<'_>,
+) -> Result<Vec<EventRow>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (filter, rest_skip) = if kinds.any() {
+        build_kind_filter(kinds)
+    } else {
+        (String::new(), Vec::new())
+    };
+    let upto_clause = if upto.is_some() { " AND seq<=?" } else { "" };
+    let run_chunk = |chunk: &[&str]| -> Result<Vec<EventRow>> {
+        let change_cond = if chunk.len() == 1 {
+            "change_id=?".to_string()
+        } else {
+            format!("change_id IN ({})", vec!["?"; chunk.len()].join(", "))
+        };
+        let sql = format!(
+            "SELECT seq, time, kind, change_id, data FROM events
+             WHERE {change_cond} AND seq>?{upto_clause}{filter}
+             ORDER BY seq LIMIT ?"
+        );
+        let mut vals: Vec<rusqlite::types::Value> =
+            Vec::with_capacity(chunk.len() + 4 + kinds.only.len() + rest_skip.len());
+        for &id in chunk {
+            vals.push(id.to_string().into());
+        }
+        vals.push(since.into());
+        if let Some(u) = upto {
+            vals.push(u.into());
+        }
+        for &kind in kinds.only.iter().chain(rest_skip.iter()) {
+            vals.push(kind.to_string().into());
+        }
+        vals.push(capped.into());
+        let mut stmt = db.prepare(&sql)?;
+        let iter = stmt.query_map(rusqlite::params_from_iter(vals), |r| EventRow::try_from(r))?;
+        Ok(iter.collect::<rusqlite::Result<_>>()?)
+    };
+    if ids.len() <= CHANGE_IDS_CHUNK {
+        return run_chunk(ids);
+    }
+    let mut combined = Vec::new();
+    for chunk in ids.chunks(CHANGE_IDS_CHUNK) {
+        combined.extend(run_chunk(chunk)?);
+    }
+    combined.sort_by_key(|row| row.0);
+    combined.truncate(usize::try_from(capped).unwrap_or(usize::MAX));
+    Ok(combined)
+}
+
+fn query_events(
+    db: &Connection,
+    since: i64,
+    upto: Option<i64>,
+    scope: Scope<'_>,
+    capped: i64,
+    kinds: Kinds<'_>,
+) -> Result<Vec<EventRow>> {
+    if !kinds.any() {
+        return query_events_unfiltered(db, since, upto, scope, capped);
+    }
+    if let Scope::ChangesOnly(ids) = scope {
+        return query_changes_only(db, since, upto, ids, capped, kinds);
+    }
+    let (filter, rest_skip) = build_kind_filter(kinds);
     let upto_clause = if upto.is_some() { " AND seq<=?" } else { "" };
     let push_branch = |vals: &mut Vec<rusqlite::types::Value>, ch: Option<&str>| {
         if let Some(ch) = ch {
@@ -100,8 +198,8 @@ fn query_events(
             vals.push(kind.to_string().into());
         }
     };
-    let (sql, mut vals) = match change {
-        Some(ch) => {
+    let (sql, mut vals) = match scope {
+        Scope::ChangeAndCenter(ch) => {
             // `UNION ALL` over disjoint `(change_id=? , change_id IS NULL)` lets
             // SQLite do a streaming `MERGE (UNION ALL)` using `events_change_non_main`
             // without a temp B-tree (where `MULTI-INDEX OR` falls back to
@@ -119,7 +217,7 @@ fn query_events(
             push_branch(&mut vals, None);
             (sql, vals)
         }
-        None => {
+        Scope::All => {
             let sql = format!(
                 "SELECT seq, time, kind, change_id, data FROM events
                  WHERE seq>?{upto_clause}{filter}
@@ -129,6 +227,7 @@ fn query_events(
             push_branch(&mut vals, None);
             (sql, vals)
         }
+        Scope::ChangesOnly(_) => unreachable!("handled above"),
     };
     vals.push(capped.into());
     let mut stmt = db.prepare(&sql)?;
@@ -145,14 +244,15 @@ fn rows_to_json(found: Vec<EventRow>) -> Vec<Value> {
         .collect()
 }
 
-/// What a read of events asks for. With `change`: that change's events plus
-/// the ones that concern everybody (main advancing). `kinds`: event kinds to
-/// keep or omit in SQL before `limit`. `on_disk`: only those already on the
-/// disk; the rest come with a later read.
+/// What a read of events asks for. `scope` selects either all events, one
+/// change plus center-level events (`op: "events"` with `change`), or strictly
+/// a list of changes (`op: "changes"` with `ids`). `kinds`: event kinds to keep
+/// or omit in SQL before `limit`. `on_disk`: only those already on the disk;
+/// the rest come with a later read.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Ask<'a> {
     pub since: i64,
-    pub change: Option<&'a str>,
+    pub scope: Scope<'a>,
     pub limit: i64,
     pub on_disk: bool,
     pub kinds: Kinds<'a>,
@@ -168,7 +268,7 @@ pub(crate) fn read_in(db: &Connection, durable: i64, ask: &Ask<'_>) -> Result<Va
         true => durable,
         false => i64::MAX,
     };
-    let found = query_events(db, ask.since, Some(upto), ask.change, capped, ask.kinds)?;
+    let found = query_events(db, ask.since, Some(upto), ask.scope, capped, ask.kinds)?;
     // Past the events left out (`kinds`), the place jumps only as far as
     // what is already on the disk: a number handed out must be durable, and
     // making other readers' events durable is not this reader's to pay for.
@@ -237,5 +337,16 @@ mod tests {
         );
         assert!(by_change.contains("events_change_non_main"), "{by_change}");
         assert!(!by_change.contains("TEMP B-TREE"), "{by_change}");
+        let single_only = plan(
+            "SELECT seq, time, kind, change_id, data FROM events
+             WHERE change_id='c1' AND seq>0 AND seq<=1000
+               AND kind <> 'main_advanced' AND kind NOT IN ('dir_connected')
+             ORDER BY seq LIMIT 200",
+        );
+        assert!(
+            single_only.contains("events_change_non_main"),
+            "{single_only}"
+        );
+        assert!(!single_only.contains("TEMP B-TREE"), "{single_only}");
     }
 }

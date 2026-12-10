@@ -31,6 +31,8 @@ pub(crate) struct ScanReport {
     pub(crate) non_store_bindings: Vec<(String, String)>,
     /// Files that import or reference `aigit_core::store` / `Store` / `store.<member>`.
     pub(crate) store_files: BTreeSet<String>,
+    /// Direct path references to kernel data files (`state.db`, `queue.lock`, `refresh.lock`).
+    pub(crate) kernel_paths: BTreeMap<(String, String), usize>,
 }
 
 fn resolve_use_leaf(
@@ -377,6 +379,53 @@ fn skip_path_tail(t: &[Tok], mut j: usize) -> usize {
     j
 }
 
+const KERNEL_DATA_FILES: &[&str] = &["state.db", "queue.lock", "refresh.lock"];
+
+fn preceded_by_cli_join(t: &[Tok], i: usize) -> bool {
+    i >= 8
+        && t[i - 1] == Tok::Punct('(')
+        && t[i - 2] == Tok::Ident("join".into())
+        && t[i - 3] == Tok::Punct('.')
+        && t[i - 4] == Tok::Punct(')')
+        && t[i - 5] == Tok::Str("cli".into())
+        && t[i - 6] == Tok::Punct('(')
+        && t[i - 7] == Tok::Ident("join".into())
+        && t[i - 8] == Tok::Punct('.')
+}
+
+fn has_path_suffix(s: &str, name: &str) -> bool {
+    s.strip_suffix(name)
+        .is_some_and(|prefix| prefix.ends_with(['/', '\\']))
+}
+
+fn has_cli_state_db_suffix(s: &str) -> bool {
+    matches!(s, "cli/state.db" | "cli\\state.db")
+        || s.ends_with("/cli/state.db")
+        || s.ends_with("\\cli\\state.db")
+}
+
+/// Detect direct references to kernel-owned data files (`state.db`,
+/// `queue.lock`, `refresh.lock`), excluding CLI's own `cli/state.db`.
+pub(crate) fn scan_kernel_paths(t: &[Tok], out: &mut BTreeMap<String, usize>) {
+    for (i, tok) in t.iter().enumerate() {
+        let Tok::Str(s) = tok else {
+            continue;
+        };
+        for &name in KERNEL_DATA_FILES {
+            let matched = if s == name {
+                name != "state.db" || !preceded_by_cli_join(t, i)
+            } else if has_path_suffix(s, name) {
+                name != "state.db" || !has_cli_state_db_suffix(s)
+            } else {
+                false
+            };
+            if matched {
+                *out.entry(name.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+}
+
 pub(crate) fn scan_parsed_files(
     meta: &KernelMeta,
     parsed: &[(String, Vec<String>, Vec<Tok>)],
@@ -395,6 +444,7 @@ pub(crate) fn scan_parsed_files(
     let mut counts = BTreeMap::new();
     let mut non_store_bindings = Vec::new();
     let mut store_files = BTreeSet::new();
+    let mut kernel_paths = BTreeMap::new();
     for (rel, mp, toks) in parsed {
         let imports = collect_file_imports(meta, mp, toks, &reexports, None);
         let mut file_counts = BTreeMap::new();
@@ -416,11 +466,17 @@ pub(crate) fn scan_parsed_files(
         for name in find_non_store_bindings(toks, &imports) {
             non_store_bindings.push((rel.clone(), name));
         }
+        let mut file_paths = BTreeMap::new();
+        scan_kernel_paths(toks, &mut file_paths);
+        for (name, count) in file_paths {
+            *kernel_paths.entry((rel.clone(), name)).or_insert(0) += count;
+        }
     }
     ScanReport {
         counts,
         non_store_bindings,
         store_files,
+        kernel_paths,
     }
 }
 

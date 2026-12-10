@@ -10,6 +10,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 mod single_points;
+mod small_fixes;
 
 use common::{Lab, MAIN};
 use rusqlite::Connection;

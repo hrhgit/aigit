@@ -417,9 +417,15 @@ fn expect_guards_on_rollback_advance_and_cancel() {
     assert_eq!(ok_c.code, 0, "{}", ok_c.out);
     assert_eq!(ok_c.json["state"], "canceled");
 
-    // Already-ended entry ignores expect.version and returns existing state idempotently.
-    let again_c = lab.request(json!({
+    // Already-ended entry still checks expect.version (mismatched -> changed; matching -> ok).
+    let bad_again = lab.request(json!({
         "op": "cancel", "entry": id1, "expect": {"version": bogus}
+    }));
+    assert_eq!(bad_again.code, 1, "{}", bad_again.out);
+    assert_eq!(bad_again.json["error"], "changed", "{}", bad_again.out);
+    assert_eq!(bad_again.json["data"]["version"], v1, "{}", bad_again.out);
+    let again_c = lab.request(json!({
+        "op": "cancel", "entry": id1, "expect": {"version": v1}
     }));
     assert_eq!(again_c.code, 0, "{}", again_c.out);
     assert_eq!(again_c.json["state"], "canceled");

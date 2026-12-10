@@ -400,7 +400,7 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
     };
     store.read_snapshot(|db| {
         let (main, last_event, durable) = main_and_event_watermarks(db)?;
-        let (items, single_scope) = match &ask.select {
+        let (items, ids_scope) = match &ask.select {
             Select::Ids(ids) => {
                 let prematched = match ask.filter.heads.as_deref() {
                     Some(heads) if heads.len() > HEADS_CHUNK => {
@@ -409,8 +409,9 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
                     _ => None,
                 };
                 let mut out = Vec::with_capacity(ids.len());
-                let mut only_one = None;
-                for (i, id) in ids.iter().enumerate() {
+                let mut matched_ids = Vec::new();
+                let mut seen_ids = BTreeSet::new();
+                for id in ids {
                     let (item, resolved) = fetch_one_by_id(
                         db,
                         id,
@@ -421,14 +422,16 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
                         &ask.with,
                         &required,
                     )?;
-                    if i == 0 && ids.len() == 1 {
-                        only_one = Some(resolved.unwrap_or_default());
-                    }
                     if let Some(item) = item {
+                        if let Some(cid) = resolved
+                            && seen_ids.insert(cid.clone())
+                        {
+                            matched_ids.push(cid);
+                        }
                         out.push(item);
                     }
                 }
-                (out, only_one)
+                (out, Some(matched_ids))
             }
             Select::Query { only_open } => (
                 fetch_many(
@@ -451,7 +454,15 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
         if let Some(ev) = &ask.events {
             let only: Vec<&str> = ev.only.iter().map(String::as_str).collect();
             let skip: Vec<&str> = ev.skip.iter().map(String::as_str).collect();
-            let mut ev_ask = events_ask(&ev.raw, single_scope.as_deref(), &only, &skip);
+            let id_refs: Vec<&str> = ids_scope
+                .as_deref()
+                .map(|v| v.iter().map(String::as_str).collect())
+                .unwrap_or_default();
+            let scope = match &ids_scope {
+                Some(_) => events::Scope::ChangesOnly(&id_refs),
+                None => events::Scope::All,
+            };
+            let mut ev_ask = events_ask(&ev.raw, scope, &only, &skip);
             ev_ask.on_disk |= ev.top_on_disk;
             let read = events::read_in(db, durable, &ev_ask)?;
             resp["events"] = read["events"].clone();

@@ -1,8 +1,10 @@
 //! Operation argument parsing and dispatch for the 12 JSON kernel requests.
 //!
-//! Top-level parameter allowlists, `expect` keys, and `with` keys are already
-//! validated in `spec::check_req`; opening reconcile/pass, post-op pass,
-//! conflict catch-up, and durability are orchestrated in `request/mod.rs`.
+//! Top-level parameter allowlists, nested object keys (`publish.dir`,
+//! `changes.events`, `who`, `expect`), `with` values, and all JSON types are
+//! already validated in `spec::check_req`; readers on `Args` are infallible.
+//! Opening reconcile/pass, post-op pass, conflict catch-up, and durability are
+//! orchestrated in `request/mod.rs`.
 use super::LockedOutcome;
 use super::expect::Expect;
 use crate::error::{Error, Result, err};
@@ -19,16 +21,50 @@ impl<'a> Args<'a> {
         Error::new("usage", format!("请求缺少字段 {k}"))
     }
     fn text(&self, k: &str) -> Option<&'a str> {
-        self.0.get(k).and_then(Value::as_str)
+        let v = self.0.get(k)?;
+        debug_assert!(
+            v.is_null() || v.is_string(),
+            "spec must validate {k} as string|null"
+        );
+        v.as_str()
     }
     fn need(&self, k: &str) -> Result<&'a str> {
         self.text(k).ok_or_else(|| Self::missing(k))
     }
     fn int(&self, k: &str) -> Option<i64> {
-        self.0.get(k).and_then(Value::as_i64)
+        let v = self.0.get(k)?;
+        debug_assert!(
+            v.is_null() || v.as_i64().is_some(),
+            "spec must validate {k} as int|null"
+        );
+        v.as_i64()
     }
     fn flag(&self, k: &str) -> bool {
-        self.0.get(k).and_then(Value::as_bool).unwrap_or(false)
+        let Some(v) = self.0.get(k) else {
+            return false;
+        };
+        debug_assert!(
+            v.is_null() || v.is_boolean(),
+            "spec must validate {k} as bool|null"
+        );
+        v.as_bool().unwrap_or(false)
+    }
+    fn str_list(&self, k: &str) -> Vec<String> {
+        let Some(v) = self.0.get(k) else {
+            return Vec::new();
+        };
+        debug_assert!(
+            v.is_null() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+            "spec must validate {k} as string[]|null"
+        );
+        v.as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -73,25 +109,19 @@ pub(super) fn execute_unlocked(
                 .text("change")
                 .map(|c| publish::resolve(&store.db, c))
                 .transpose()?;
-            let only = kinds(req, "kinds")?;
-            let skip = kinds(req, "exclude")?;
+            let only = a.str_list("kinds");
+            let skip = a.str_list("exclude");
             let only: Vec<&str> = only.iter().map(String::as_str).collect();
             let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-            events::events(store, &events_ask(req, change.as_deref(), &only, &skip))
+            let scope = match change.as_deref() {
+                Some(ch) => events::Scope::ChangeAndCenter(ch),
+                None => events::Scope::All,
+            };
+            events::events(store, &events_ask(req, scope, &only, &skip))
         }
         "queue" => {
-            let all = match req.get("all") {
-                None | Some(Value::Null) => false,
-                Some(Value::Bool(b)) => *b,
-                Some(_) => return err("usage", "请求的 all 要是布尔值"),
-            };
-            let entry_id = match req.get("entry") {
-                None | Some(Value::Null) => None,
-                Some(v) => Some(
-                    v.as_i64()
-                        .ok_or_else(|| Error::new("usage", "请求的 entry 要是整数"))?,
-                ),
-            };
+            let all = a.flag("all");
+            let entry_id = a.int("entry");
             if all && entry_id.is_some() {
                 return err("usage", "queue 请求里 all 和 entry 不能同时写");
             }
@@ -100,20 +130,19 @@ pub(super) fn execute_unlocked(
             }
             Ok((queue::list(store, all, entry_id)?, false))
         }
-        "merge" => Ok((dispatch_merge(store, req, &a, main)?, false)),
+        "merge" => Ok((dispatch_merge(store, &a, main)?, false)),
         "publish" => {
-            let expect = Expect::from_request(req, &["latest"])?;
             let ask = publish::PublishAsk {
                 change: a.need("change")?,
                 commit: a.need("commit")?,
-                expect_latest: expect.opt_str("latest")?,
+                expect_latest: Expect::of(req).opt_str("latest"),
                 title: a.text("title"),
-                dir: origin(req)?,
-                head: publish_head(req)?,
+                dir: req.get("dir").filter(|v| v.is_object()),
+                head: a.text("head"),
             };
             Ok((publish::publish(store, main, ask)?, false))
         }
-        "connect" => Ok((dispatch_connect(store, req)?, false)),
+        "connect" => Ok((dispatch_connect(store, &a)?, false)),
         other => err("usage", format!("不认识的请求：{other}")),
     }
 }
@@ -129,8 +158,7 @@ pub(super) fn execute_locked(
     let a = Args(req);
     match op {
         "close" => {
-            let expect = Expect::from_request(req, &["queued"])?;
-            let expect_not_queued = match expect.opt_bool("queued")? {
+            let expect_not_queued = match Expect::of(req).opt_bool("queued") {
                 None => false,
                 Some(false) => true,
                 Some(true) => return err("usage", "close 的 expect.queued 只认 false"),
@@ -145,27 +173,15 @@ pub(super) fn execute_locked(
         }
         "enqueue" => dispatch_enqueue(store, req, &a, cur_main),
         "cancel" => {
-            let expect = Expect::from_request(req, &["version"])?;
-            let expect_version = expect.opt_str("version")?;
-            let id = match req.get("entry") {
-                None | Some(Value::Null) => return Err(Args::missing("entry")),
-                Some(v) => v
-                    .as_i64()
-                    .ok_or_else(|| Error::new("usage", "请求的 entry 要是整数"))?,
-            };
+            let expect_version = Expect::of(req).opt_str("version");
+            let id = a.int("entry").ok_or_else(|| Args::missing("entry"))?;
             queue::cancel(store, id, expect_version, cur_main)
         }
-        "verdict" => dispatch_verdict(store, req, cur_main),
+        "verdict" => dispatch_verdict(store, req, &a, cur_main),
         "advance" => {
-            let expect = Expect::from_request(req, &["main"])?;
-            let expect_main = match expect.opt_str("main")? {
-                None => None,
-                Some(Some(s)) => Some(s),
-                Some(None) => return err("usage", "advance 的 expect.main 要是字符串"),
-            };
             let ask = crate::advance::Ask {
                 commit: a.need("commit")?,
-                expect_main,
+                expect_main: Expect::of(req).str("main"),
                 merge: a.flag("merge"),
                 message: a.text("message"),
                 who: opt_who(req)?,
@@ -201,81 +217,62 @@ fn dispatch_enqueue(
     }
     let message = a.text("message").unwrap_or("");
     if has_to {
-        let expect = Expect::from_request(req, &["main"])?;
-        let Some(Some(exp_main)) = expect.opt_str("main")? else {
+        let Some(exp_main) = Expect::of(req).str("main") else {
             return err("usage", "退回请求必须带 expect.main");
         };
-        let to = a
-            .text("to")
-            .ok_or_else(|| Error::new("usage", "字段 to 要写一个提交"))?;
+        let to = a.need("to")?;
         return queue::enqueue_rollback(store, to, exp_main, message, opt_who(req)?, cur_main);
     }
-    Expect::from_request(req, &[])?;
+    Expect::reject_any(req)?;
     if has_revert {
-        let landing = a
-            .text("revert")
-            .ok_or_else(|| Error::new("usage", "字段 revert 要写一次落地的提交"))?;
+        let landing = a.need("revert")?;
         return queue::enqueue_revert(store, landing, message, opt_who(req)?, cur_main);
     }
     let change = a.need("change")?;
     let version = a.need("version")?;
-    let asked = queue::Asked {
-        message,
-        files: files(req)?,
+    let files = match a.int("files") {
+        None => 0,
+        Some(n) if n >= 0 => n,
+        Some(_) => return err("usage", "请求的 files 要是不小于 0 的整数"),
     };
+    let asked = queue::Asked { message, files };
     queue::enqueue_land(store, change, version, asked, cur_main)
 }
 
-fn dispatch_verdict(store: &Store, req: &Value, cur_main: &str) -> Result<LockedOutcome> {
-    let by = match req.get("by") {
-        None | Some(Value::Null) => return Err(Args::missing("by")),
-        Some(Value::String(s)) if !s.trim().is_empty() && !s.contains(['\n', '\r', '\0']) => {
-            s.as_str()
-        }
+fn dispatch_verdict(
+    store: &Store,
+    req: &Value,
+    a: &Args<'_>,
+    cur_main: &str,
+) -> Result<LockedOutcome> {
+    let by = match a.text("by") {
+        None => return Err(Args::missing("by")),
+        Some(s) if !s.trim().is_empty() && !s.contains(['\n', '\r', '\0']) => s,
         Some(_) => return err("usage", "verdict 的 by 要是非空字符串且不能包含换行"),
     };
-    let commit = match req.get("commit") {
-        None | Some(Value::Null) => return Err(Args::missing("commit")),
-        Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+    let commit = match a.text("commit") {
+        None => return Err(Args::missing("commit")),
+        Some(s) if !s.is_empty() => s,
         Some(_) => return err("usage", "verdict 的 commit 要是非空字符串"),
     };
     let decision = match req.get("decision") {
         None => return Err(Args::missing("decision")),
         Some(Value::Null) => None,
         Some(Value::String(s)) => Some(Decision::parse(s)?),
-        Some(_) => {
-            return err(
-                "usage",
-                "verdict 的 decision 只认 pass、fail、pending 或 null",
-            );
-        }
+        Some(_) => unreachable!("spec validated decision as string|null"),
     };
-    let message = match req.get("message") {
-        None | Some(Value::Null) => "",
-        Some(Value::String(s)) => s.as_str(),
-        Some(_) => return err("usage", "verdict 的 message 要是字符串"),
-    };
-    let paths = match req.get("paths") {
-        None | Some(Value::Null) => None,
-        Some(Value::Array(arr)) if arr.iter().all(Value::is_string) => Some(
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect(),
-        ),
-        Some(_) => return err("usage", "verdict 的 paths 要是字符串列表"),
-    };
-    let auto = match req.get("auto") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => return err("usage", "verdict 的 auto 要是布尔值"),
-    };
+    let message = a.text("message").unwrap_or("");
+    let paths = req
+        .get("paths")
+        .filter(|v| v.is_array())
+        .map(|_| a.str_list("paths"));
+    let auto = a.flag("auto");
     let infra = match req.get("infra") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) => Some("infra"),
         Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => return err("usage", "verdict 的 infra 要是字符串、布尔值或 null"),
+        Some(_) => unreachable!("spec validated infra as string|bool|null"),
     };
     queue::verdict(
         store,
@@ -292,21 +289,26 @@ fn dispatch_verdict(store: &Store, req: &Value, cur_main: &str) -> Result<Locked
     )
 }
 
-/// What `events` asks for, read from `req` (`since`, `limit`, `on_disk`).
+/// What `events` asks for, read from validated `req` (`since`, `limit`, `on_disk`).
 pub(crate) fn events_ask<'a>(
     req: &Value,
-    change: Option<&'a str>,
+    scope: events::Scope<'a>,
     only: &'a [&'a str],
     skip: &'a [&'a str],
 ) -> events::Ask<'a> {
     let a = Args(req);
     events::Ask {
         since: a.int("since").unwrap_or(0),
-        change,
+        scope,
         limit: a.int("limit").unwrap_or(1000),
         on_disk: a.flag("on_disk"),
         kinds: events::Kinds { only, skip },
     }
+}
+
+/// Validated string list under `key` (`kinds`, `exclude`, `heads`).
+pub(crate) fn kinds(req: &Value, key: &str) -> Vec<String> {
+    Args(req).str_list(key)
 }
 
 fn opt_who(req: &Value) -> Result<Option<Who>> {
@@ -316,90 +318,31 @@ fn opt_who(req: &Value) -> Result<Option<Who>> {
     }
 }
 
-/// A list of event kinds under `key` (`kinds`, `exclude`): strings, or nothing.
-pub(crate) fn kinds(req: &Value, key: &str) -> Result<Vec<String>> {
-    let bad = || err("usage", format!("请求的 {key} 要是字符串列表"));
-    match req.get(key) {
-        None | Some(Value::Null) => Ok(vec![]),
-        Some(Value::Array(arr)) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for v in arr {
-                let Some(s) = v.as_str() else {
-                    return bad();
-                };
-                out.push(s.to_string());
-            }
-            Ok(out)
-        }
-        Some(_) => bad(),
-    }
-}
-
-/// How many of the files a landing changes its first line names (`enqueue`'s `files`).
-fn files(req: &Value) -> Result<i64> {
-    match req.get("files") {
-        None | Some(Value::Null) => Ok(0),
-        Some(n) => match n.as_i64() {
-            Some(n) if n >= 0 => Ok(n),
-            _ => err("usage", "请求的 files 要是不小于 0 的整数"),
-        },
-    }
-}
-
-/// Where a version is sent from (`publish`'s `dir`).
-fn origin(req: &Value) -> Result<Option<&Value>> {
-    match req.get("dir") {
-        None | Some(Value::Null) => Ok(None),
-        Some(dir) if dir.is_object() => {
-            for key in ["machine", "path", "git_dir", "id"] {
-                if dir.get(key).is_some_and(|v| !v.is_string() && !v.is_null()) {
-                    return err("usage", format!("请求的 dir.{key} 要是字符串"));
-                }
-            }
-            Ok(Some(dir))
-        }
-        Some(_) => err("usage", "请求的 dir 要是一个 JSON 对象"),
-    }
-}
-
-/// Optional work-directory `HEAD` commit sent with `publish`: a string or null.
-fn publish_head(req: &Value) -> Result<Option<&str>> {
-    match req.get("head") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) => Ok(Some(s.as_str())),
-        Some(_) => err("usage", "请求的 head 要是字符串"),
-    }
-}
-
-fn opt_non_empty_str<'a>(req: &'a Value, key: &str) -> Result<Option<&'a str>> {
-    match req.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.as_str())),
+fn opt_non_empty_str<'a>(a: &Args<'a>, key: &str) -> Result<Option<&'a str>> {
+    match a.text(key) {
+        None => Ok(None),
+        Some(s) if !s.is_empty() => Ok(Some(s)),
         Some(_) => err("usage", format!("请求的 {key} 要是非空字符串")),
     }
 }
 
-fn dispatch_connect(store: &Store, req: &Value) -> Result<Value> {
-    let dir = match req.get("dir") {
-        None | Some(Value::Null) => return Err(Args::missing("dir")),
-        Some(Value::String(s)) if !s.is_empty() => s.as_str(),
+fn dispatch_connect(store: &Store, a: &Args<'_>) -> Result<Value> {
+    let dir = match a.text("dir") {
+        None => return Err(Args::missing("dir")),
+        Some(s) if !s.is_empty() => s,
         Some(_) => return err("usage", "请求的 dir 要是非空字符串"),
     };
-    let dir_id = opt_non_empty_str(req, "dir_id")?;
-    let branch = opt_non_empty_str(req, "branch")?;
+    let dir_id = opt_non_empty_str(a, "dir_id")?;
+    let branch = opt_non_empty_str(a, "branch")?;
     let seq = store.record_dir_connected(dir, dir_id, branch)?;
     Ok(json!({"seq": seq}))
 }
 
-fn dispatch_merge(store: &Store, req: &Value, a: &Args<'_>, main: &str) -> Result<Value> {
-    let change = match req.get("change") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(_) => return err("usage", "请求的 change 要是字符串"),
-    };
+fn dispatch_merge(store: &Store, a: &Args<'_>, main: &str) -> Result<Value> {
+    let change = a.text("change");
     let tree = a.need("tree")?;
     let base = a.need("base")?;
-    let theirs = opt_non_empty_str(req, "theirs")?;
+    let theirs = opt_non_empty_str(a, "theirs")?;
     let change = change.map(|c| publish::resolve(&store.db, c)).transpose()?;
     let main_tree = store.git.tree_of(main)?;
     let theirs_tree = match theirs {

@@ -204,6 +204,67 @@ fn empty_state_db_finishes_init_while_non_empty_without_meta_is_refused() {
         .err()
         .expect("init must refuse non-empty db without meta table");
     assert_eq!(err.code, "format");
-    assert_eq!(err.message, "数据目录的格式是 无，这个程序只认 2。");
+    assert_eq!(
+        err.message,
+        "数据目录缺少 meta 表，不是这个程序能认的格式 2。"
+    );
     assert_eq!(fs::read(&db_path).unwrap(), before);
+}
+
+#[test]
+fn open_without_meta_table_returns_format_without_modifying_db() {
+    // 1. Non-empty SQLite DB missing `meta` table -> `Store::open` / `Store::open_with` report `format`.
+    let repo_other = Repo::new("format-open-no-meta");
+    let _ = repo_other.commit("base");
+    let common_other = repo_other.dir().join(".git");
+    let db_path = make_raw_db(&common_other, "CREATE TABLE other(id INTEGER PRIMARY KEY);");
+    let before = fs::read(&db_path).unwrap();
+
+    let open_err = Store::open(&common_other)
+        .err()
+        .expect("open must refuse db without meta table");
+    assert_eq!(open_err.code, "format", "got: {open_err:?}");
+    assert!(
+        open_err.message.contains("meta") || open_err.message.contains("格式"),
+        "unexpected message: {}",
+        open_err.message
+    );
+    assert_eq!(fs::read(&db_path).unwrap(), before);
+    assert!(!common_other.join("aigit/state.db-wal").exists());
+    assert!(!common_other.join("aigit/state.db-shm").exists());
+
+    // 2. Empty 0-byte `state.db` -> `Store::open_with` also reports `format` (not `db`) and leaves file empty.
+    let repo_empty = Repo::new("format-open-empty-db");
+    let _ = repo_empty.commit("base");
+    let common_empty = repo_empty.dir().join(".git");
+    fs::create_dir_all(common_empty.join("aigit")).unwrap();
+    let empty_path = common_empty.join("aigit/state.db");
+    fs::write(&empty_path, b"").unwrap();
+
+    let empty_err = Store::open_with(aigit_core::Git::new(&common_empty))
+        .err()
+        .expect("open_with must refuse empty db without meta table");
+    assert_eq!(empty_err.code, "format", "got: {empty_err:?}");
+    assert!(
+        empty_err.message.contains("meta") || empty_err.message.contains("格式"),
+        "unexpected message: {}",
+        empty_err.message
+    );
+    assert_eq!(fs::read(&empty_path).unwrap(), b"");
+    assert!(!common_empty.join("aigit/state.db-wal").exists());
+
+    // 3. Truly corrupt non-SQLite file still reports `db`, not `format`.
+    let repo_bad = Repo::new("format-open-corrupt-db");
+    let _ = repo_bad.commit("base");
+    let common_bad = repo_bad.dir().join(".git");
+    fs::create_dir_all(common_bad.join("aigit")).unwrap();
+    fs::write(
+        common_bad.join("aigit/state.db"),
+        b"not a sqlite database\n",
+    )
+    .unwrap();
+    let bad_err = Store::open(&common_bad)
+        .err()
+        .expect("open must fail on corrupt file");
+    assert_eq!(bad_err.code, "db", "got: {bad_err:?}");
 }

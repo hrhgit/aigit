@@ -6,7 +6,7 @@
 //! `pass` under `queue.lock`.
 use crate::error::{Error, Result, err};
 use crate::platform;
-use crate::store::{Store, one, parsed};
+use crate::store::{Store, parsed};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 
@@ -300,11 +300,6 @@ pub(crate) fn list(store: &Store, all: bool, entry_id: Option<i64>) -> Result<Va
         }
         Ok(json!({"entries": entries}))
     })
-}
-
-/// The title of a change; empty for one not known.
-pub(crate) fn title(db: &Connection, change: &str) -> Result<String> {
-    Ok(one(db, "SELECT title FROM changes WHERE id=?1", [change])?.unwrap_or_default())
 }
 
 /// Delete `refs/aigit/cand/<id>` if it exists (no git spawn when absent under `gix`).

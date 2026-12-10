@@ -182,10 +182,10 @@ fn files_named(changed: &[String], max: i64) -> String {
 pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, who: &Who) -> String {
     let mut text = message.trim().to_string();
     if text.is_empty() {
-        // Named after the change: the title of its version is only what
-        // its author's commit happened to say.
+        // Named after the reverted landing commit's own subject line.
         let what = match title.trim() {
-            "" => &change[..8.min(change.len())],
+            "" if !change.is_empty() => &change[..8.min(change.len())],
+            "" => &landing[..12.min(landing.len())],
             title => title,
         };
         text = format!("撤回：{what}");

@@ -114,29 +114,48 @@ pub(super) fn check_format(format: Option<&str>) -> Result<()> {
     err("format", text)
 }
 
+/// Verify an already-opened `state.db`'s `meta.format == FORMAT` without
+/// modifying the database or switching journal mode. When `meta` table is
+/// missing, returns `format` (unless `allow_empty` is true and the file has
+/// no tables yet, e.g. an interrupted `Store::init`).
+pub(super) fn check_db_format(db: &Connection, allow_empty: bool) -> Result<()> {
+    match meta_get(db, "format") {
+        Ok(format) => check_format(format.as_deref()),
+        Err(e) => {
+            let has_meta: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap_or(true);
+            if has_meta {
+                return Err(e);
+            }
+            if allow_empty {
+                let any_table: bool = db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                if !any_table {
+                    return Ok(());
+                }
+            }
+            err(
+                "format",
+                format!("数据目录缺少 meta 表，不是这个程序能认的格式 {FORMAT}。"),
+            )
+        }
+    }
+}
+
 /// Before `Store::init` touches an existing `state.db`, verify its `meta.format`
 /// without switching journal mode or writing anything. An empty SQLite file
 /// with no tables (e.g. from an interrupted `init`) is allowed to proceed.
 pub(super) fn check_existing_db_format(dir: &Path) -> Result<()> {
     let db = open_raw(dir)?;
-    let has_meta: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_meta {
-        let format = meta_get(&db, "format")?;
-        return check_format(format.as_deref());
-    }
-    let any_table: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
-        [],
-        |r| r.get(0),
-    )?;
-    if any_table {
-        return check_format(None);
-    }
-    Ok(())
+    check_db_format(&db, true)
 }
 
 /// Create any missing tables and indexes (`IF NOT EXISTS`) and update

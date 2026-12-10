@@ -147,7 +147,7 @@ fn match_let_store_ctor(
     if t.get(after) == Some(&Tok::Punct(':'))
         && t.get(after + 1) == Some(&Tok::Punct(':'))
         && let Some(Tok::Ident(ctor)) = t.get(after + 2)
-        && matches!(ctor.as_str(), "open" | "discover" | "init")
+        && matches!(ctor.as_str(), "open" | "open_with" | "discover" | "init")
         && t.get(after + 3) == Some(&Tok::Punct('('))
     {
         return Some(name);

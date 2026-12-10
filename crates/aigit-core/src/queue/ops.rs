@@ -373,18 +373,18 @@ pub(crate) fn cancel(
     else {
         return err("not_found", format!("没有排队记录 {id}"));
     };
-    if outcome.is_none() {
-        let kind = Kind::parse(&kind_str)?;
-        if let Some(expected) = expect_version {
-            let actual = (kind == Kind::Land).then_some(version.as_str());
-            if actual != expected {
-                return Err(expect::changed(
-                    "version",
-                    json!(actual),
-                    "这条想落排的版本已经变了，未取消",
-                ));
-            }
+    let kind = Kind::parse(&kind_str)?;
+    if let Some(expected) = expect_version {
+        let actual = (kind == Kind::Land).then_some(version.as_str());
+        if actual != expected {
+            return Err(expect::changed(
+                "version",
+                json!(actual),
+                "这条想落排的版本已经变了，未取消",
+            ));
         }
+    }
+    if outcome.is_none() {
         end_entry(
             store,
             id,
