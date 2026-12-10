@@ -1,6 +1,6 @@
 # 计划：落地被撤回以后
 
-> 2026-12-10 下午：对照只读审查（`/home/user/wt/revbackrev-out/report.md`，59 条）完成结构重做（`revfix`）：被撤落地只问内核、命令行把结构化状态完整交出、所有把目录带到主干的路径共用一处换基础、换基础冲突照普通主干冲突走、旧改动先发新版再关、“原样内容不自动再落”每次现算并删掉 `revert_hold`/`landing.reverted`/`all_told`/`catch_up_error_keep`/`wait_for_spread`。下面各条“实际实现”已按重做后的代码更新。第 2 条里“`aigit status` 严格只读”不对：它平时也会带着目录跟主干。
+> 2026-12-10 下午：对照只读审查（`/home/user/wt/revbackrev-out/report.md`，59 条）完成结构重做（`revfix`）：被撤落地只问内核、命令行把结构化状态完整交出、所有把目录带到主干的路径共用一处换基础、换基础冲突照普通主干冲突走、旧改动先发新版再关、“原样内容不自动再落”每次现算并删掉 `revert_hold`/`landing.reverted`/`all_told`/`catch_up_error_keep`/`wait_for_spread`。下面各条“实际实现”已按重做后的代码更新。第 2 条里“`aigit status` 严格只读”不对：它平时也会带着目录跟主干。 这一轮还没复审过，复审（`revfixrev`）在跑；留下两处要内核补的：关改动时带“现在没有生效的落地”这个条件，同一步里到了又被撤的落地查不到。
 
 2026-12-10 写并实现完成。实测的现状在 `multi/revert-findings.md`：内容不丢，但 agent 不知道，重新打开的改动没人管，几处说法互相矛盾。多机的抢输靠这条路（`multi/trunk.md`），所以排在多机第 0 步里。下面“做法”的六条均已按方案落进 `crates/aigit` 和 `aigit-plus/aigit-agent`，内核库 `crates/aigit-core` 未改，各条末尾注明实际实现与细微差别。
 
