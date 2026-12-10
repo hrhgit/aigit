@@ -18,6 +18,7 @@
 | `workdir.md` | 工作目录这一边：改动什么时候开始和结束、并入主干、跟上主干 |
 | `main-branch.md` | `main` 分支和主干自动对齐 |
 | `plugins.md` | 内核给插件开的接口，为什么这样开 |
+| `kernel-line.md` | 命令行和内核之间的线：命令行直接用内核库的清单 |
 | `commands.md` | 命令 |
 | `platforms.md` | 能在各种系统上用 |
 | `performance/` | 速度；`README.md` 是初测和索引，各次实测按主题各一篇 |

@@ -1,6 +1,6 @@
 # 内核接口清单
 
-列出内核接受的全部 JSON 请求（`crates/aigit-core/src/request/dispatch.rs`）和内核与命令行读取的全部 `aigit.*` 配置项（`crates/aigit-core/src`、`crates/aigit/src`）。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对这份清单和代码一致；新增或增删任何一项前，先过 `AGENTS.md` 里往内核加接口的三问。
+列出内核接受的全部 JSON 请求（`crates/aigit-core/src/request/dispatch.rs`）和内核与命令行读取的全部 `aigit.*` 配置项（`crates/aigit-core/src`、`crates/aigit/src`）。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对这份清单和代码一致；新增或增删任何一项前，先过 `AGENTS.md` 里往内核加接口的三问。命令行这一层尚未改走请求、直接用到内核库的地方，另记在 `../core/kernel-line.md`。
 
 ## 请求（`op`）
 
