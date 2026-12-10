@@ -144,9 +144,10 @@ fn seed_many_files(lab: &Lab, dirs: usize, per_dir: usize) -> std::path::PathBuf
     lab.git(&repo, &["reset", "--hard", "-q", "refs/heads/main"]);
     let head = lab.git(&repo, &["rev-parse", "HEAD"]);
     lab.git(&repo, &["update-ref", "refs/aigit/main", &head]);
+    lab.settle();
     let w = lab.connect("w");
     lab.write(&w, "d000/f000.txt", "warm\n");
-    let first = lab.ok(&w, &["publish"]);
+    let first = lab.quiet(&w, &["publish"]);
     assert_eq!(first["snapshot"], "full");
     w
 }

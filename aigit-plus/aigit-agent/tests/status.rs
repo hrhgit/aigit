@@ -110,14 +110,11 @@ fn status_top_level_alarms_keep_plain_text_and_prioritize_current_dir() {
 fn dormant_workdir_without_session_end_or_idle_hides_caught_up_in_status() {
     let scene = Scene::new("dormant-caught-up", &["a", "b"]);
     scene.config("aigit-agent.alarmAfter", "3600");
-    let dir_b = scene.dir("b");
 
     scene.read_file("b", "sb", "g.txt");
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    wait_for("b caught up", || {
-        fs::read_to_string(dir_b.join("g.txt")).ok().as_deref() == Some("from a\n")
-    });
+    common::wait_caught_up(&scene, "b", "g.txt", "from a\n");
     scene.prompt("b", "sb");
     assert!(
         undelivered(&scene, "b")

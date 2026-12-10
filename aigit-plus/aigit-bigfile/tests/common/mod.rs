@@ -39,7 +39,7 @@ impl Lab {
         lab.write(&repo, "README.md", "# demo\n");
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
-        lab.aigit(&repo, &["--json", "init"]);
+        lab.init_aigit();
         let r = lab.bigfile(&["install", "--json"]);
         assert_eq!(r.json["changed"], true, "{} {}", r.out, r.err);
         lab
@@ -101,6 +101,11 @@ impl Lab {
                 None => Err(ls),
             }
         });
+        aigit_plugin_kit::testing::wait_center_idle(
+            &self.data_dir(),
+            &[],
+            aigit_plugin_kit::testing::WAIT_LIMIT,
+        );
     }
 
     /// `aigit bigfile <args>`，在仓库顶层。
@@ -128,18 +133,20 @@ impl Lab {
         self.deliver();
     }
 
-    /// 落地这个目录现在的内容，等事件都送到。
+    /// 落地这个目录现在的内容，等后台 runner 与事件都送完。
     pub fn land(&self, dir: &Path) {
         let r = self.aigit(dir, &["--json", "land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
+        self.settle();
         self.deliver();
     }
 
-    /// 把欠着 `aigit-bigfile` 的事件都送完。
+    /// 把欠着 `aigit-bigfile` 的事件都送完（不顺手拉起后台队列 runner）。
     pub fn deliver(&self) {
+        let env = [("AIGIT_NO_RUNNER", "1")];
         aigit_plugin_kit::testing::wait_for_ok("事件送完", || {
-            self.aigit(&self.repo(), &["--json", "plugin", "run"]);
-            let ls = self.aigit(&self.repo(), &["--json", "plugin", "ls"]);
+            self.aigit_env(&self.repo(), &["--json", "plugin", "run"], &env);
+            let ls = self.aigit_env(&self.repo(), &["--json", "plugin", "ls"], &env);
             let row = ls["plugins"]
                 .as_array()
                 .unwrap()

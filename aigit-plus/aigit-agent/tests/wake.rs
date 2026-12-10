@@ -254,6 +254,7 @@ fn wake_refresh_updates_observed_version_and_head() {
     agy_session_start(&scene, "b", "sess-obs");
     agy_edit(&scene, "b", "sess-obs", "f.txt", "one\ntwo-b\nthree\n");
     assert_eq!(agy_stop(&scene, "b", "sess-obs", true, false), json!({}));
+    scene.settle();
     assert!(scene.agent_status("b")["idle"].is_u64());
 
     scene.write("b", "f.txt", "one\ntwo-b-ext\nthree\n");
@@ -262,7 +263,8 @@ fn wake_refresh_updates_observed_version_and_head() {
 
     scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.settle();
+    scene.drain_plugins();
     wait_for("b woken by conflict", || fake.count() > 0);
 
     let raw_state = scene.state("b");

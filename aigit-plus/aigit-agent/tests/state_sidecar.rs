@@ -339,12 +339,7 @@ fn finished_notes_are_bounded_and_seen_stays_out_of_state_json() {
     scene.session_start("c", "sc");
     scene.edit("c", "sc", "g.txt", "from c for sidecar test\n");
     assert!(scene.stop("c", "sc", Some(0), false).is_null());
-    wait_for("b caught up", || {
-        fs::read_to_string(scene.dir("b").join("g.txt"))
-            .ok()
-            .as_deref()
-            == Some("from c for sidecar test\n")
-    });
+    common::wait_caught_up(&scene, "b", "g.txt", "from c for sidecar test\n");
     let said = Scene::said(&scene.edit("b", "sb", "g.txt", "b overwrote without reading\n"));
     assert!(said.contains("刚被主干的新内容改过"), "{said}");
 }

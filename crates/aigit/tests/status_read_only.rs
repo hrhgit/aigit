@@ -346,6 +346,7 @@ fn superseded_rejection_is_not_shown_in_status() {
             .collect()
     };
     assert!(kinds(&lab.quiet(&w1, &["status", "--no-plugins"])).contains(&"rejected".into()));
+    lab.settle();
     fs::remove_file(lab.data().join("hooks").join("pre-land")).unwrap();
     assert!(landed(&lab.ok(&w1, &["land"])));
     let after = lab.quiet(&w1, &["status", "--no-plugins"]);

@@ -122,6 +122,7 @@ fn agy_stop_with_fully_idle_false_acquires_hold_to_block_catch_up() {
         "continuationActive": false
     });
     assert!(scene.host_hook("agy", "Stop", &stop_idle).status.success());
+    scene.settle();
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 10; }\n");
     wait_for("agy hold released", || !held(&scene, "a"));
     assert!(b_lands_and_a_follows(&scene, "from b after agy finished\n"));

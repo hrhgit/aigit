@@ -136,6 +136,7 @@ fn rejected_detail_paths_are_normalized_on_ingest() {
     common::wait_for("queue rejected with normalized detail.paths", || {
         scene.queue().iter().any(|e| e["state"] == "rejected")
     });
+    scene.settle();
 
     // Non-boundary prompt does not hang land-failed yet; TurnEnd hangs it with
     // normalized paths (`./src/lib.rs` and `.\f.txt` -> `["f.txt", "src/lib.rs"]`).

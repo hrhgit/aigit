@@ -303,7 +303,11 @@ fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
     let scene = Scene::new("wake-event-reject", &["a"]);
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.config("aigit-agent.turnEndWait", "0");
-    scene.pre_land("sleep 0.3\necho 'lint 没过' >&2\nexit 1");
+    let gate = scene.root.join("reject-go");
+    scene.pre_land(&format!(
+        "while [ ! -f '{}' ]; do sleep 0.05; done\necho 'lint 没过' >&2\nexit 1",
+        gate.display()
+    ));
     let (_, token) = wake_token_raw(&scene, &scene.repo, &[]);
     let fake = FakeAgy::start(&token);
     write_agy_log(&scene, "cli-20261207_120000.log", "sess-rej", fake.port);
@@ -312,6 +316,7 @@ fn event_refresh_wakes_idle_session_on_rejected_landing_and_main_conflict() {
     agy_edit(&scene, "a", "sess-rej", "f.txt", "one\nnew-a\nthree\n");
     assert_eq!(agy_stop(&scene, "a", "sess-rej", true, false), json!({}));
     assert!(scene.agent_status("a")["idle"].is_u64());
+    fs::write(&gate, "go").unwrap();
 
     scene.settle();
     scene.drain_plugins();

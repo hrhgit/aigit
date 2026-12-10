@@ -262,6 +262,7 @@ proptest! {
         scene.read_file("a", "sa", "g.txt");
         scene.edit("a", "sa", "f.txt", &format!("a-{a_text}\n"));
         prop_assert!(scene.stop("a", "sa", Some(0), false).is_null());
+        scene.settle();
         prop_assert_eq!(scene.on_main("f.txt"), Some(format!("a-{a_text}\n")));
 
         let b_content = format!("b-{b_text}\n");

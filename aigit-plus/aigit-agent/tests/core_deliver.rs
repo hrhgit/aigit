@@ -62,6 +62,7 @@ fn only_the_call_just_before_counts_for_a_step_late() {
     // A new turn starts afresh.
     scene.edit("a", "s1", "g.txt", "g3\n");
     assert!(scene.stop("a", "s1", None, false).is_null());
+    scene.settle();
     tell(
         &scene,
         &["--key", "m", "--path", "g.txt", "--text", "aigit-x：又一条"],
@@ -83,6 +84,7 @@ fn an_untouched_todo_is_handed_over_at_turn_end_and_an_untouched_note_never() {
     // Handed over once; the note waits on, never at a turn end.
     scene.prompt("a", "s1");
     assert!(scene.stop("a", "s1", None, false).is_null());
+    scene.settle();
     let held = scene.agent_status("a")["held"].clone();
     assert_eq!(held.as_array().unwrap().len(), 1, "{held}");
     assert_eq!(held[0]["key"], "n", "{held}");

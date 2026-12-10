@@ -62,6 +62,7 @@ fn own_and_another_landing_brought_in_together_name_only_the_other() {
     scene.read_file("b", "sb", "g.txt");
     scene.edit("b", "sb", "src/lib.rs", "pub fn x() { 3; }\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 3; }\n");
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
@@ -261,7 +262,7 @@ fn stirred_read_updates_head_so_later_shell_does_not_falsely_trigger_commit_sign
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     wait_caught_up(&scene, "b", "g.txt", "from a\n");
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     wait_for_ok("b stirred", || {
         let st = scene.state("b");
         if st["inbox"]["stirred"].is_u64() {
@@ -307,7 +308,7 @@ fn ended_or_finished_idle_dir_does_not_show_caught_up_in_status() {
     scene.edit("a", "sa", "g.txt", "from a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     wait_caught_up(&scene, "b", "g.txt", "from a\n");
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
 
     // While b stays finished/idle with no active change, status shows no caught-up note.
     assert_eq!(scene.agent_status("b")["held"], serde_json::json!([]));

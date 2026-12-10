@@ -67,21 +67,20 @@ fn relative_gitdir_and_bare_repo_resolve_worktree_roots_consistently() {
         &repo,
         &["clone", "-q", "--bare", ".", bare.to_str().unwrap()],
     );
-    let init = lab.run(&bare, &["init"], &[], None);
-    assert_eq!(init.code, 0, "{} {}", init.out, init.err);
+    lab.quiet(&bare, &["init"]);
+    lab.quiet(&bare, &["queue", "run"]);
     let b1 = lab.root.join("b1");
-    let conn = lab.run(&bare, &["connect", b1.to_str().unwrap()], &[], None);
-    assert_eq!(conn.code, 0, "{} {}", conn.out, conn.err);
+    lab.quiet(&bare, &["connect", b1.to_str().unwrap()]);
     lab.set_line(&b1, "f.txt", 2, "bare-edit");
-    let pub_r = lab.run(&b1, &["publish"], &[], None);
+    let pub_r = lab.run(&b1, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(pub_r.code, 0, "{} {}", pub_r.out, pub_r.err);
     let bc = pub_r.json["status"]["change"]["id"]
         .as_str()
         .unwrap()
         .to_string();
-    let show_b = lab.run(&bare, &["show", &bc], &[], None);
+    let show_b = lab.run(&bare, &["show", &bc], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(show_b.json["dir"]["gone"], false, "{}", show_b.out);
-    let dirs_b = lab.run(&bare, &["dirs"], &[], None);
+    let dirs_b = lab.run(&bare, &["dirs"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(dirs_b.code, 0, "{} {}", dirs_b.out, dirs_b.err);
     assert!(
         dirs_b.json["dirs"]
@@ -112,7 +111,12 @@ fn nested_missing_or_bogus_dotgit_never_escapes_to_parent_repo() {
 
         let nested = repo.join("sub/nested_wt");
         fs::create_dir_all(nested.parent().unwrap()).unwrap();
-        let conn = lab.run(&repo, &["connect", nested.to_str().unwrap()], &[], None);
+        let conn = lab.run(
+            &repo,
+            &["connect", nested.to_str().unwrap()],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
         assert_eq!(conn.code, 0, "{} {}", conn.out, conn.err);
 
         // Case A: delete `nested/.git` (simulating missing/unmounted nested worktree).
@@ -290,7 +294,7 @@ fn unified_git_busy_markers_block_both_workdir_commands_and_mirror_align() {
         } else {
             fs::remove_file(&p).unwrap();
         }
-        lab.ok(&repo, &["queue", "run"]);
+        lab.settle();
         assert_eq!(
             lab.branch_main(),
             lab.main(),
@@ -328,15 +332,13 @@ fn core_worktree_resolves_across_dirs_align_and_close_gone() {
     lab.git(&wt_dir, &["add", "f.txt"]);
     lab.git(&wt_dir, &["commit", "-q", "-m", "initial"]);
 
-    let init = lab.run(&wt_dir, &["init"], &[], None);
-    assert_eq!(init.code, 0, "{} {}", init.out, init.err);
-    let conn_main = lab.run(&wt_dir, &["connect", wt_dir.to_str().unwrap()], &[], None);
-    assert_eq!(conn_main.code, 0, "{} {}", conn_main.out, conn_main.err);
+    lab.quiet(&wt_dir, &["init"]);
+    lab.quiet(&wt_dir, &["queue", "run"]);
+    lab.quiet(&wt_dir, &["connect", wt_dir.to_str().unwrap()]);
 
     // Enlist a linked worktree and land a change.
     let w1 = lab.root.join("sep-w1");
-    let conn_w1 = lab.run(&wt_dir, &["connect", w1.to_str().unwrap()], &[], None);
-    assert_eq!(conn_w1.code, 0, "{} {}", conn_w1.out, conn_w1.err);
+    lab.quiet(&wt_dir, &["connect", w1.to_str().unwrap()]);
 
     lab.write(&wt_dir, "local.txt", "mine\n");
     let pub_r = lab.run(&wt_dir, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
@@ -371,7 +373,8 @@ fn core_worktree_resolves_across_dirs_align_and_close_gone() {
     lab.write(&w1, "from_w1.txt", "hello\n");
     let land_r = lab.run(&w1, &["land"], &[], None);
     assert_eq!(land_r.code, 0, "{} {}", land_r.out, land_r.err);
-    let st = lab.run(&wt_dir, &["status"], &[], None);
+    lab.settle_at(&wt_dir, &git_dir.join("aigit"));
+    let st = lab.run(&wt_dir, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(st.code, 0, "{} {}", st.out, st.err);
     let main_sha = lab.git(&wt_dir, &["rev-parse", "refs/aigit/main"]);
     assert_eq!(

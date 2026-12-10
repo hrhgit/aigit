@@ -263,7 +263,8 @@ fn deleted_worktree_is_pruned_and_never_raises_phantom_waiting_alarm() {
 
     scene.edit("a", "sa", "f.txt", "one\nupdated\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.settle();
+    scene.drain_plugins();
     wait_for("b and c pruned", || {
         !b_state_path.exists() && !c_state_path.exists()
     });

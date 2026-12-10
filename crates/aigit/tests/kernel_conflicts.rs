@@ -57,6 +57,7 @@ fn conflicts_are_announced_once() {
     lab.ok(&w3, &["sync"]);
     let c3 = lab.change(&w3);
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
     let with_main = |c: &str| {
         lab.events()
             .iter()
@@ -218,6 +219,7 @@ fn git_below_2_43_is_rejected() {
     lab.set_line(&w1, "f.txt", 2, "a");
     lab.set_line(&w2, "f.txt", 9, "b");
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+    lab.settle();
     lab.settle();
     let synced = lab.run(&w2, &["sync"], &[], None);
     assert_ne!(synced.code, 0, "{} {}", synced.out, synced.err);
@@ -459,6 +461,7 @@ fn merge_works_across_git_versions() {
         lab.quiet(&w3, &["sync"]);
         assert_eq!(lab.ok(&w3, &["land"])["entry"]["state"], "landed");
         assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
+        lab.settle();
         assert_eq!(lab.main_line("f.txt", 2), "side-1");
         assert_eq!(lab.main_line("f.txt", 9), "side-3");
         let blocked = lab.run(&w2, &["sync"], &[], None);

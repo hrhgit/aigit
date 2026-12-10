@@ -322,6 +322,8 @@ fn external_plugin_does_not_open_center_while_ls_updates_schema_and_kicks_runner
     // Drop the recomputable `diffs` table and reset `user_version` so opening the center
     // leaves an observable mark (`diffs` recreated).
     let conn = db(&lab);
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
     conn.execute_batch("DROP TABLE diffs; PRAGMA user_version=0;")
         .unwrap();
     drop(conn);
@@ -331,6 +333,8 @@ fn external_plugin_does_not_open_center_while_ls_updates_schema_and_kicks_runner
     let out = lab.run(&lab.repo(), &["noop"], &[], None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     let conn = db(&lab);
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
     let has_diffs_after_ext: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='diffs')",
@@ -348,6 +352,8 @@ fn external_plugin_does_not_open_center_while_ls_updates_schema_and_kicks_runner
     let out = lab.run(&lab.repo(), &["ls"], &[], None);
     assert_eq!(out.code, 0, "{} {}", out.out, out.err);
     let conn = db(&lab);
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
     let has_diffs: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='diffs')",

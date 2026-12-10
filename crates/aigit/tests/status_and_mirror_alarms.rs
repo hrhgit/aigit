@@ -173,11 +173,13 @@ fn main_notes_look_back_per_source_and_label_older_commits() {
     let w1 = lab.connect("w1");
     lab.set_line(&w1, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
     let c1 = lab.main();
 
     let w2 = lab.connect("w2");
     lab.set_line(&w2, "f.txt", 8, "eight");
     assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
     let c2 = lab.main();
 
     let w3 = lab.connect("w3");

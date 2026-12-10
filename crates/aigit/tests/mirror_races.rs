@@ -21,7 +21,10 @@ fn the_directory_is_not_moved_under_a_command_running_in_it() {
             lab.run(
                 &repo,
                 &["status"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                &[
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                    ("AIGIT_NO_RUNNER", "1"),
+                ],
                 None,
             )
         });
@@ -176,6 +179,7 @@ fn a_command_that_looked_earlier_does_not_put_back_what_it_saw() {
     });
     assert_eq!(seen(), one, "what the first saw");
     lab.ok(&repo, &["ls"]);
+    lab.settle();
     let two = lab.branch_main();
     assert_eq!(seen(), two, "the newer note stands");
     assert_eq!(lab.main(), two);
@@ -232,7 +236,10 @@ fn bringing_the_branch_forward_starts_no_upkeep_of_gits() {
     lab.git(&repo, &["config", "aigit.follow", "true"]);
     let trace_ls = lab.root.join("trace-ls");
     fs::create_dir_all(&trace_ls).unwrap();
-    let traced_ls = [("GIT_TRACE2_EVENT", trace_ls.to_str().unwrap())];
+    let traced_ls = [
+        ("GIT_TRACE2_EVENT", trace_ls.to_str().unwrap()),
+        ("AIGIT_NO_RUNNER", "1"),
+    ];
     let r_ls = lab.run(&repo, &["ls"], &traced_ls, None);
     assert_eq!(r_ls.code, 0, "{} {}", r_ls.out, r_ls.err);
     assert_eq!(lab.branch_main(), lab.main());
@@ -489,6 +496,7 @@ fn resetting_main_before_follow_merge_is_not_overwritten() {
     lab.git(&repo, &["add", "extra.txt"]);
     lab.git(&repo, &["commit", "-q", "-m", "second"]);
     lab.ok(&repo, &["ls"]);
+    lab.settle();
     let second = lab.main();
     assert_ne!(second, first);
 

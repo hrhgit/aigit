@@ -34,6 +34,7 @@ fn deleted_file_is_dropped_from_held_and_not_mentioned_on_other_file() {
     std::fs::remove_file(scene.dir("b").join("f.txt")).unwrap();
     scene.bash("b", "sb", "rm f.txt");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
     wait_for("f.txt deleted in a", || {
         !scene.dir("a").join("f.txt").exists()
     });

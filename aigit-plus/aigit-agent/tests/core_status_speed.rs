@@ -73,6 +73,7 @@ fn plugin_status_stays_fast_and_constant_work_across_15_stirred_workdirs() {
     // Advance main via `lander` so every workdir catches up and is marked `stirred`.
     scene.edit("lander", "sl", "g.txt", "landed from lander\n");
     assert!(scene.stop("lander", "sl", Some(0), false).is_null());
+    scene.settle();
     wait_for("all 15 workdirs caught up", || {
         names.iter().all(|name| {
             fs::read_to_string(scene.dir(name).join("g.txt"))
@@ -81,7 +82,7 @@ fn plugin_status_stays_fast_and_constant_work_across_15_stirred_workdirs() {
                 == Some("landed from lander\n")
         })
     });
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     wait_for("all 15 workdirs stirred", || {
         names
             .iter()

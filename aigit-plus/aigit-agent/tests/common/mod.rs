@@ -75,10 +75,11 @@ impl Scene {
         fs::write(scene.repo.join("src/lib.rs"), "pub fn x() {}\n").unwrap();
         scene.git(&scene.repo, &["add", "."]);
         scene.git(&scene.repo, &["commit", "-qm", "init"]);
-        scene.aigit(&scene.repo, &["init"]);
+        scene.aigit_quiet(&scene.repo, &["init"]);
         for dir in dirs {
-            scene.aigit(&scene.repo, &["connect", &format!("../{dir}")]);
+            scene.aigit_quiet(&scene.repo, &["connect", &format!("../{dir}")]);
         }
+        scene.aigit_quiet(&scene.repo, &["queue", "run"]);
         scene.config("aigit-agent.turnEndWait", &WAIT_LIMIT.as_secs().to_string());
         scene
     }
@@ -120,6 +121,22 @@ impl Scene {
 
     pub fn config(&self, key: &str, value: &str) {
         self.git(&self.repo, &["config", key, value]);
+    }
+
+    /// `aigit -C dir args… --json` with `AIGIT_NO_RUNNER=1`, parsed.
+    pub fn aigit_quiet(&self, dir: &Path, args: &[&str]) -> Value {
+        let mut cmd = Command::new(bin_dir().join("aigit"));
+        cmd.arg("-C").arg(dir).args(args).arg("--json");
+        self.env(&mut cmd);
+        cmd.env("AIGIT_NO_RUNNER", "1");
+        let out = cmd.output().expect("run aigit");
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|_| {
+            panic!(
+                "aigit {args:?}: {}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+        })
     }
 
     /// `aigit -C dir args… --json`, parsed.

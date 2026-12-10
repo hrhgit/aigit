@@ -36,7 +36,7 @@ impl Lab {
         lab.write(&repo, file, content);
         lab.git(&repo, &["add", "-A"]);
         lab.git(&repo, &["commit", "-q", "-m", "init"]);
-        lab.aigit(&repo, &["--json", "init"]);
+        lab.init_aigit();
         lab
     }
 
@@ -98,10 +98,11 @@ impl Lab {
         paths
     }
 
-    /// 落地这个目录现在的内容，要落成。
+    /// 落地这个目录现在的内容，等后台 runner 结束，要落成。
     pub fn land(&self, dir: &Path) -> Value {
         let r = self.aigit(dir, &["--json", "land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
+        self.settle();
         r
     }
 }

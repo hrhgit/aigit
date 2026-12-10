@@ -248,6 +248,7 @@ fn more_files_in_conflict_is_a_new_conflict_counted_from_the_start() {
     // `a` lands g.txt too: now two files.
     scene.edit("a", "sa", "g.txt", "g-a\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
     // Edit another file unrelated to the conflict.
     let said = Scene::said(&scene.edit("b", "sb", "h.txt", "h-b\n"));
     assert!(said.is_empty(), "not on these files: {said}");
@@ -280,7 +281,7 @@ fn events_mark_the_directory_so_the_next_hook_looks() {
     scene.edit("a", "sa", "g.txt", "new g\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
     common::wait_caught_up(&scene, "b", "g.txt", "new g\n");
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     wait_for("b marked", || scene.state("b")["inbox"]["stirred"].is_u64());
     // A tool that writes nothing: the mark makes the hook look.
     assert!(Scene::said(&scene.read("b", "sb")).is_empty());
@@ -344,7 +345,7 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
     scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     scene.settle();
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
 
     let dsh_stop = |continued: bool| {
         json!({
@@ -373,7 +374,7 @@ fn continued_turn_end_does_not_queue_conflict_again_or_wake_on_sibling_land() {
     scene.edit("b", "sb", "g.txt", "unrelated b\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     scene.settle();
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     assert_eq!(listener.finish(), 0);
 
     tell(
@@ -417,6 +418,7 @@ fn aigit_merge_preserves_uncommitted_changes_and_sync_clears_merging() {
     scene.aigit(&a, &["publish"]);
     let land = scene.aigit(&a, &["land"]);
     assert_eq!(land["entry"]["state"], "landed", "{land}");
+    scene.settle();
 
     // 3. b 直接运行 `aigit merge`（不先 git commit）：留下冲突标记，其余未提交修改都还在。
     let merged = scene.aigit(&b, &["merge"]);

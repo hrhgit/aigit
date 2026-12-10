@@ -200,6 +200,7 @@ fn a_program_that_is_named_and_cannot_be_run_refuses() {
     );
     assert_eq!(entry["detail"]["by"], "ghost");
     assert!(said(entry).contains("aigit-ghost"), "{entry}");
+    lab.settle();
 
     // A name that is no plain word is not looked for as a program at all.
     lab.git(&lab.repo(), &["config", ASK, "../sneaky"]);

@@ -456,7 +456,8 @@ fn held_reports_no_agent_tell_failed_dir_gone_and_by_within_excludes_signature()
     let st_fail = lab.status();
     assert_eq!(st_fail["held"][0]["reason"], "tell_failed", "{st_fail}");
 
-    // 删掉未排队的工作目录 b：先跑一条普通命令关掉已消失目录的改动，held 不再列它。
+    // 删掉未排队的工作目录 b：先等后台 runner 结束再删目录并关掉已消失目录的改动，held 不再列它。
+    lab.settle();
     fs::remove_dir_all(&b).unwrap();
     lab.aigit(&lab.repo(), &["ls"]);
     lab.check();
@@ -487,8 +488,8 @@ fn held_reports_no_agent_tell_failed_dir_gone_and_by_within_excludes_signature()
         &hook,
         "#!/bin/sh\ncat > /dev/null\nprintf '{\"decision\":\"pending\",\"reason\":\"hold\"}\\n'\n",
     );
-    lab.aigit(&c_use, &["land", "--no-wait"]);
-    lab.aigit(&lab.repo(), &["queue", "run"]);
+    lab.aigit_with_env(&c_use, &["land", "--no-wait"], &[("AIGIT_NO_RUNNER", "1")]);
+    lab.settle();
     fs::remove_dir_all(&c_use).unwrap();
 
     lab.check();

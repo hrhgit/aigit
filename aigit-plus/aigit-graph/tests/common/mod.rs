@@ -123,10 +123,11 @@ impl Lab {
         (change, ver)
     }
 
-    /// 在工作目录落地，返回落地后的主干提交号。
+    /// 在工作目录落地，等后台 runner 结束，返回落地后的主干提交号。
     pub fn land(&self, dir: &Path) -> String {
         let r = self.aigit(dir, &["land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
+        self.settle();
         self.main_commit()
     }
 

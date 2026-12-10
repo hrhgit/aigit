@@ -10,6 +10,7 @@ fn land(lab: &Lab, name: &str, n: usize, text: &str) -> String {
     lab.set_line(&w, "f.txt", n, text);
     let r = lab.ok(&w, &["land"]);
     assert_eq!(r["entry"]["state"], "landed", "{r}");
+    lab.settle();
     lab.main()
 }
 
@@ -54,7 +55,10 @@ fn with_no_notes_status_asks_git_nothing_about_them() {
     let w = lab.connect("w2");
     let trace = lab.root.join("trace");
     fs::create_dir_all(&trace).unwrap();
-    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let traced = [
+        ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ("AIGIT_NO_RUNNER", "1"),
+    ];
     let r = lab.run(&w, &["status"], &traced, None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     let mut started = String::new();
@@ -95,7 +99,6 @@ fn a_note_is_shown_whole() {
 fn notes_are_looked_for_fifty_commits_back() {
     let lab = Lab::new("notes-far");
     let first = land(&lab, "w1", 2, "two");
-    lab.settle();
     note(&lab, &first, "far");
     let repo = lab.repo();
     let tree = lab.git(&repo, &["rev-parse", &format!("{first}^{{tree}}")]);
@@ -106,11 +109,11 @@ fn notes_are_looked_for_fifty_commits_back() {
     }
     lab.git(&repo, &["update-ref", common::MAIN, &tip]);
     let w = lab.connect("w2");
-    let r = lab.ok(&w, &["status"]);
+    let r = lab.quiet(&w, &["status"]);
     assert_eq!(r["main_note"]["behind"], 49, "{r}");
     let past = lab.git(&repo, &["commit-tree", &tree, "-p", &tip, "-m", "c49"]);
     lab.git(&repo, &["update-ref", common::MAIN, &past]);
-    let r = lab.ok(&w, &["status"]);
+    let r = lab.quiet(&w, &["status"]);
     assert!(r["main_note"].is_null(), "{r}");
 }
 
@@ -155,7 +158,10 @@ fn with_notes_present_status_starts_no_git_with_library() {
 
     let trace = lab.root.join("trace-notes");
     fs::create_dir_all(&trace).unwrap();
-    let traced = [("GIT_TRACE2_EVENT", trace.to_str().unwrap())];
+    let traced = [
+        ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+        ("AIGIT_NO_RUNNER", "1"),
+    ];
     let r = lab.run(&w, &["status", "--no-plugins"], &traced, None);
     assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     assert_eq!(r.json["main_note"]["commit"], first.as_str());

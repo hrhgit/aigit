@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{Scene, WAIT_LIMIT, post_tool, wait_center_idle, wait_for, wait_for_ok};
+use common::{Scene, WAIT_LIMIT, post_tool, wait_center_idle, wait_for_ok};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -215,13 +215,7 @@ fn caught_up_skip_and_status_hide_agree_via_is_idle_without_work() {
     // `b` edits `f.txt` and lands -> `a` auto-catches up while idle.
     scene.edit("b", "sb", "f.txt", "b updated f\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
-    scene.settle();
-    wait_for("a caught up with f.txt", || {
-        fs::read_to_string(scene.dir("a").join("f.txt"))
-            .ok()
-            .as_deref()
-            == Some("b updated f\n")
-    });
+    common::wait_caught_up(&scene, "a", "f.txt", "b updated f\n");
 
     // Trigger refresh while `a` is idle: caught_up skips writing note AND status shows none.
     scene.agent(
@@ -277,6 +271,7 @@ fn codex_short_turn_idle_with_unlanded_work_raises_unlanded_alarm() {
         "stop_hook_active": false
     });
     assert!(scene.host_hook("codex", "Stop", &stop).status.success());
+    scene.settle();
     // Stop landed the earlier edit and marked idle; a new unlanded version published
     // while idle must raise the computed `unlanded` alarm.
     scene.write("a", "f.txt", "codex unlanded while idle\n");

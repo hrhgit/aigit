@@ -75,6 +75,7 @@ fn merge_finalize_via_aigit_merge_and_sync_lands_unlanded_commit_immediately() {
     // `b` lands a conflicting change to f.txt on main.
     scene.edit("b", "sb", "f.txt", "one\nfrom b main\nthree\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(
         scene.on_main("f.txt").as_deref(),
         Some("one\nfrom b main\nthree\n")
@@ -112,18 +113,17 @@ fn merge_finalize_via_aigit_merge_and_sync_lands_unlanded_commit_immediately() {
             scene.write("a", "f.txt", "one\nmerged a W09 and b\nthree\n");
             let sync_out = scene.aigit(&a, &["sync"]);
             assert_eq!(sync_out["ok"], true, "{sync_out}");
+            assert!(
+                scene.git(&a, &["status", "--porcelain"]).is_empty(),
+                "a should sit cleanly on the merge commit"
+            );
+            let parents = scene.git(&a, &["log", "-1", "--format=%P", "HEAD"]);
+            assert_eq!(
+                parents.split_whitespace().count(),
+                2,
+                "HEAD must be a 2-parent merge commit: {parents}"
+            );
         },
-    );
-
-    assert!(
-        scene.git(&a, &["status", "--porcelain"]).is_empty(),
-        "a should sit cleanly on the merge commit"
-    );
-    let parents = scene.git(&a, &["log", "-1", "--format=%P", "HEAD"]);
-    assert_eq!(
-        parents.split_whitespace().count(),
-        2,
-        "HEAD must be a 2-parent merge commit: {parents}"
     );
 
     // 3. Merge finalization must have triggered landing immediately with W09's title.
@@ -168,6 +168,7 @@ fn git_merge_finalize_lands_with_unlanded_commit_title_not_merge_title() {
 
     scene.edit("b", "sb", "f.txt", "one\nfrom b main\nthree\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
 
     run_shell_tool(
         &scene,
@@ -246,6 +247,7 @@ fn merge_finalize_with_multiple_unlanded_commits_lands_with_their_titles() {
 
     scene.edit("b", "sb", "f.txt", "one\nfrom b main\nthree\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
 
     // Two unlanded local commits while blocked by conflict.
     run_shell_tool(
@@ -368,6 +370,7 @@ fn merge_finalize_without_unlanded_own_commits_does_not_trigger_commit_landing()
     );
     scene.edit("b", "sb", "f.txt", "one\nfrom b\nthree\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
 
     let queue_before = scene.queue().len();
     run_shell_tool(

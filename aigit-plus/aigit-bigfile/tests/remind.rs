@@ -398,7 +398,7 @@ fn older_base_edit_does_not_clear_split_until_main_drops() {
     lab.write(&lab.repo(), "src/big.rs", &lines("line", 900));
     lab.git(&lab.repo(), &["add", "src/big.rs"]);
     lab.git(&lab.repo(), &["commit", "-q", "-m", "shrink on main"]);
-    lab.aigit(&lab.repo(), &["--json", "status"]);
+    lab.settle();
     lab.deliver();
     let splits = lab.tells(SPLIT);
     assert_eq!(

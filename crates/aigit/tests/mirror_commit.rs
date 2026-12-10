@@ -270,6 +270,7 @@ fn uncommitted_edit_and_ignored_file_block_without_conflict() {
     lab2.git(&repo2, &["add", ".gitignore"]);
     lab2.git(&repo2, &["commit", "-q", "-m", "ignore"]);
     lab2.ok(&repo2, &["status"]);
+    lab2.settle();
     let w2 = lab2.connect("w2");
     let start2 = lab2.main();
     lab2.write(&repo2, "local.txt", "precious ignored\n");
@@ -411,15 +412,16 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
         ),
     );
 
-    let r1 = lab.ok(&repo, &["init"]);
+    let r1 = lab.quiet(&repo, &["init"]);
     assert_eq!(r1["main_hook"]["state"], "installed", "{r1}");
     assert_eq!(r1["main_hook"]["orig"], "post-commit.aigit-orig", "{r1}");
     assert!(repo.join(".git/hooks/post-commit.aigit-orig").is_file());
 
     let snapshot = fs::read_to_string(&hook_path).unwrap();
-    let r2 = lab.ok(&repo, &["init"]);
+    let r2 = lab.quiet(&repo, &["init"]);
     assert_eq!(r2["main_hook"]["state"], "existing", "{r2}");
     assert_eq!(fs::read_to_string(&hook_path).unwrap(), snapshot);
+    lab.quiet(&repo, &["queue", "run"]);
 
     lab.no_follow();
     let w1 = lab.connect("w1");
@@ -445,7 +447,7 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
 
     fs::remove_file(&hook_path).unwrap();
     fs::remove_file(repo.join(".git/hooks/post-commit.aigit-orig")).unwrap();
-    let r3 = lab.ok(&repo, &["init"]);
+    let r3 = lab.quiet(&repo, &["init"]);
     assert_eq!(r3["main_hook"]["state"], "installed", "{r3}");
     assert!(hook_path.is_file());
 

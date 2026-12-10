@@ -83,7 +83,7 @@ fn enlisted_main_checkout_preserves_staged_edits_via_both_align_and_spread() {
     {
         let lab = Lab::new("main-staged-align");
         let repo = lab.repo();
-        lab.ok(&repo, &["connect", repo.to_str().unwrap()]);
+        lab.quiet(&repo, &["connect", repo.to_str().unwrap()]);
         let w1 = lab.connect("w1");
 
         lab.write(&repo, "staged.txt", "staged content\n");
@@ -109,7 +109,7 @@ fn enlisted_main_checkout_preserves_staged_edits_via_both_align_and_spread() {
     {
         let lab = Lab::new("main-staged-spread");
         let repo = lab.repo();
-        lab.ok(&repo, &["connect", repo.to_str().unwrap()]);
+        lab.quiet(&repo, &["connect", repo.to_str().unwrap()]);
         let w1 = lab.connect("w1");
 
         lab.write(&repo, "staged.txt", "staged content\n");
@@ -144,7 +144,7 @@ fn blocked_enlisted_main_checkout_records_branch_note_via_both_align_and_spread(
         };
         let lab = Lab::new(tag);
         let repo = lab.repo();
-        lab.ok(&repo, &["connect", repo.to_str().unwrap()]);
+        lab.quiet(&repo, &["connect", repo.to_str().unwrap()]);
         let w1 = lab.connect("w1");
 
         lab.set_line(&repo, "f.txt", 2, "local main edit");

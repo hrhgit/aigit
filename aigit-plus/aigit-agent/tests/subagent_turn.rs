@@ -102,6 +102,7 @@ fn agy_swarm_and_dsh_standalone_subagents_land_at_turn_end() {
         "continuationActive": false
     });
     assert!(scene.host_hook("agy", "Stop", &agy_stop).status.success());
+    scene.settle();
     assert_eq!(
         scene.on_main("swarm.rs").as_deref(),
         Some("pub fn from_swarm() {}\n")

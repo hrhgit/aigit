@@ -64,6 +64,7 @@ fn run_enqueue_wakeup_rounds(tag: &str, rounds: usize) {
             !lab.data().join("runner.kick").exists(),
             "runner.kick must not exist"
         );
+        lab.wait_idle();
     }
 }
 
@@ -106,6 +107,7 @@ fn run_unlock_wakeup_rounds(tag: &str, rounds: usize) {
                 runner_lock_free(&lab)
                     && lab.main() == target
                     && lab.branch_main() == target
+                    && head(&lab, &w1) == target
                     && head(&lab, &w2) == target
             },
         );
@@ -113,6 +115,7 @@ fn run_unlock_wakeup_rounds(tag: &str, rounds: usize) {
             !lab.data().join("runner.kick").exists(),
             "runner.kick must not exist"
         );
+        lab.wait_idle();
     }
 }
 

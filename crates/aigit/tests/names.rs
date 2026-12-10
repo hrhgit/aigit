@@ -218,7 +218,8 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
             center.to_str().unwrap(),
         ],
     );
-    assert_eq!(lab.run(&center, &["init"], &[], None).code, 0);
+    lab.quiet(&center, &["init"]);
+    lab.quiet(&center, &["queue", "run"]);
 
     // Clone C is created before the landing on center so pulling main advances its refs/aigit/main.
     let c = root.join("c");
@@ -226,7 +227,8 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
         &root,
         &["clone", "-q", center.to_str().unwrap(), c.to_str().unwrap()],
     );
-    assert_eq!(lab.run(&c, &["init"], &[], None).code, 0);
+    lab.quiet(&c, &["init"]);
+    lab.quiet(&c, &["queue", "run"]);
 
     // Clone B publishes a version with bob / workstation / codex/ab12cd34.
     let b = root.join("b");
@@ -234,7 +236,8 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
         &root,
         &["clone", "-q", center.to_str().unwrap(), b.to_str().unwrap()],
     );
-    assert_eq!(lab.run(&b, &["init"], &[], None).code, 0);
+    lab.quiet(&b, &["init"]);
+    lab.quiet(&b, &["queue", "run"]);
     lab.git(&b, &["config", "user.name", "bob"]);
     lab.git(&b, &["config", "user.email", "bob@example.com"]);
     lab.git(&b, &["config", "aigit.machineName", "workstation"]);
@@ -285,7 +288,7 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
         ask_center(json!({"op": "enqueue", "change": change, "version": version})).code,
         0
     );
-    assert_eq!(lab.run(&center, &["queue", "run"], &[], None).code, 0);
+    lab.quiet(&center, &["queue", "run"]);
 
     // Landing commit on center's main copied Aigit-Machine and Aigit-Agent.
     let landed_commit = lab.git(&center, &["rev-parse", MAIN]);
@@ -334,7 +337,7 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
             .into_iter()
             .find(|e| e["kind"] == "landed" && e["change"] == change)
     };
-    lab.ok(&c, &["status"]);
+    lab.quiet(&c, &["status"]);
     assert!(c_landed().is_none(), "a version C does not have");
     let fetch = format!("refs/aigit/v/{change}/{version}:refs/aigit/v/{change}/{version}");
     lab.git(&c, &["fetch", "-q", center.to_str().unwrap(), &fetch]);
@@ -361,6 +364,7 @@ fn acceptance_149_landing_copies_trailers_across_repos_and_revert_uses_initiator
         None,
     );
     assert_eq!(rev.code, 0, "{} {}", rev.out, rev.err);
+    lab.settle_at(&center, &center.join("aigit"));
     let rev_msg = lab.git(&center, &["log", "-1", "--format=%B", MAIN]);
     let rev_machine = trailer(&rev_msg, "Aigit-Machine").expect("revert has Aigit-Machine");
     assert!(rev_machine.ends_with(" reviewer-box"), "{rev_msg}");

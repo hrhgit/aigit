@@ -237,6 +237,7 @@ fn bare_repo_status_shows_center_and_null_workdir() {
     );
 
     let text = lab.text(&bare, &["status"]);
+    lab.wait_idle_at(&bare.join("aigit"));
     assert!(text.contains("裸仓库中心"), "{text}");
     assert!(text.contains("disk full"), "{text}");
     assert!(

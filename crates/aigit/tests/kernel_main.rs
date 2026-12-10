@@ -17,6 +17,7 @@ fn merging_main_in_keeps_local_work() {
     lab.write(&w1, "notes.txt", "not added to git\n");
     lab.set_line(&w2, "f.txt", 9, "theirs");
     assert_eq!(lab.ok(&w2, &["land"])["entry"]["state"], "landed");
+    lab.settle();
 
     let r = lab.ok(&w1, &["sync"]);
     assert_eq!(r["merged"], true);
@@ -32,6 +33,7 @@ fn merging_main_in_keeps_local_work() {
     lab.set_line(&w2, "f.txt", 5, "five");
     lab.write(&w2, "new.txt", "new\n");
     assert_eq!(lab.ok(&w2, &["land"])["entry"]["state"], "landed");
+    lab.settle();
     let before = lab.read(&w1, "f.txt");
     let torn = lab.run(
         &w1,
@@ -199,7 +201,7 @@ fn rewritten_main_is_read_again() {
     );
     assert_ne!(replaced, old);
     lab.git(&lab.repo(), &["update-ref", MAIN, &replaced]);
-    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    let shown = lab.quiet(&lab.repo(), &["show", &change]);
     assert_eq!(lab.main(), replaced);
     assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
     assert_eq!(shown["landed"][0]["main"], replaced.as_str());
@@ -207,13 +209,14 @@ fn rewritten_main_is_read_again() {
 
     // Then `refs/aigit/main` is directly moved back to `start` outside aigit.
     lab.git(&lab.repo(), &["update-ref", MAIN, &start]);
-    let shown = lab.ok(&lab.repo(), &["show", &change]);
+    let shown = lab.quiet(&lab.repo(), &["show", &change]);
     assert_eq!(lab.main(), start);
     assert!(shown["landed"].as_array().unwrap().is_empty(), "{shown}");
 
     // The rest of the change lands with everything in it, not only what came after the first part.
     let r = lab.ok(&w, &["land"]);
     assert_eq!(r["entry"]["state"], "landed", "{r}");
+    lab.settle();
     assert_eq!(lab.on_main("a.txt"), "a");
     assert_eq!(lab.on_main("b.txt"), "b");
     assert_eq!(lab.commits_on_main(), 2);
@@ -245,6 +248,7 @@ fn a_center_made_by_an_older_version_gets_the_newer_table() {
     lab.set_line(&w, "f.txt", 2, "two");
     let r = lab.ok(&w, &["land"]);
     assert_eq!(r["entry"]["state"], "landed", "{r}");
+    lab.settle();
     assert_eq!(lab.main_line("f.txt", 2), "two");
     assert_eq!(tables(), 1);
 }
@@ -382,12 +386,12 @@ fn a_main_whose_first_parent_line_was_swapped_is_read_again() {
     lab.ok(&repo, &["queue", "run"]);
     let b = lab.main();
     lab.git(&repo, &["update-ref", MAIN, &root]);
-    lab.ok(&repo, &["status"]);
+    lab.quiet(&repo, &["status"]);
     let (_wa, change_a, _) = queued(&lab, "wa", 2, "from a");
-    lab.ok(&repo, &["queue", "run"]);
+    lab.quiet(&repo, &["queue", "run"]);
     let a = lab.main();
     let landed_of = |change: &str| {
-        lab.ok(&repo, &["show", change])["landed"]
+        lab.quiet(&repo, &["show", change])["landed"]
             .as_array()
             .unwrap()
             .clone()
@@ -436,6 +440,7 @@ fn main_read_with_the_database_held_is_read_the_same() {
     lab.set_line(&w2, "f.txt", 9, "nine");
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
     assert_eq!(lab.ok(&w2, &["land"])["entry"]["state"], "landed");
+    lab.settle();
     assert_eq!(lab.commits_on_main(), 3);
     lab.settle();
 
@@ -445,6 +450,7 @@ fn main_read_with_the_database_held_is_read_the_same() {
     lab.git(&repo, &["add", "plain.txt"]);
     lab.git(&repo, &["commit", "-q", "-m", "plain"]);
     lab.ok(&repo, &["status"]);
+    lab.settle();
     let plain = lab.main();
     assert_eq!(plain, lab.branch_main());
     let plain_tree = lab.git(&repo, &["rev-parse", &format!("{plain}^{{tree}}")]);

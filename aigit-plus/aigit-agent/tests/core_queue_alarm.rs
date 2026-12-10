@@ -303,6 +303,7 @@ fn setup_idle_dsh_with_waiting_entry(scene: &Scene, wake_obj: &Value) -> (i64, V
 #[test]
 fn queue_alarm_never_blocks_or_wakes_idle_session_and_surfaces_on_next_activity() {
     let scene = Scene::new("queue-alarm-note", &["a"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
     scene.config("aigit-agent.turnEndWait", "1");
     scene.pre_land(r#"cat > /dev/null; printf '{"decision":"pending","reason":"等人审批"}\n'"#);
 
@@ -313,7 +314,7 @@ fn queue_alarm_never_blocks_or_wakes_idle_session_and_surfaces_on_next_activity(
     // Queue timeout while idle never wakes the session.
     scene.config("aigit.queueAlarm", "1");
     wait_alarm_ready(&scene, "a", entry_id);
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     assert_eq!(wakes.finish(), 0);
 
     // TurnEnd still never blocks on queue alarms.

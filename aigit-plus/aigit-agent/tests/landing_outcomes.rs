@@ -286,6 +286,7 @@ fn v1_landed_does_not_erase_v2_rejection() {
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 1; }\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
         Some("pub fn x() { 1; }\n")
@@ -330,6 +331,7 @@ fn change_switch_closes_old_change_first_and_keeps_new_rejection() {
     // Land C1 externally (closing C1), then open C2 and get C2 rejected before any hook runs.
     let l1 = scene.aigit(&a, &["land"]);
     assert_eq!(l1["ok"], true, "{l1}");
+    scene.settle();
     fs::remove_file(&allow).unwrap();
     scene.write("a", "g.txt", "c2 edit\n");
     let _ = scene.aigit(&a, &["land", "--no-wait"]);

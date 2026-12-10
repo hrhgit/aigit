@@ -44,6 +44,7 @@ fn wait_released(scene: &Scene, dir: &str, what: &str) {
 fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
     scene.edit("b", "sb", "g.txt", text);
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(scene.on_main("g.txt").unwrap(), text);
     let read = |dir: &str| std::fs::read_to_string(scene.dir(dir).join("g.txt")).ok();
     wait_for_ok("main came into c", || {

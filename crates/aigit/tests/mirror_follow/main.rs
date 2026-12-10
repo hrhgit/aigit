@@ -374,6 +374,7 @@ fn with_nothing_remembered_the_two_are_told_apart_by_what_they_hold() {
     off(false);
     forget(&lab);
     lab.ok(&w1, &["status"]);
+    lab.settle();
     assert_eq!(lab.branch_main(), lab.main());
     assert_eq!(lab.line(&repo, "f.txt", 2), "two");
     let merges = lab.git(&repo, &["rev-list", "--merges", "--count", MAIN]);

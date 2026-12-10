@@ -42,6 +42,7 @@ fn own_landing_changed_further_and_brought_back_is_not_told() {
     scene.read_file("a", "sa", "g.txt");
     scene.edit("a", "sa", "f.txt", "one-a\ntwo\nthree\n");
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(scene.on_main("f.txt").unwrap(), "one-a\ntwo\nthree\n");
     scene.edit("a", "sa", "f.txt", "one-a2\ntwo\nthree\n");
     scene.config("aigit.follow", "true");
@@ -68,6 +69,7 @@ fn another_change_in_the_same_file_is_told_with_its_lines_and_heading() {
     let mine = DOC.replace("a2", "a2 by a");
     scene.edit("a", "sa", "doc.md", &mine);
     assert!(scene.stop("a", "sa", Some(0), false).is_null());
+    scene.settle();
     scene.edit("b", "sb", "doc.md", &DOC.replace("c1", "c1 by b"));
     scene.config("aigit.follow", "true");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());

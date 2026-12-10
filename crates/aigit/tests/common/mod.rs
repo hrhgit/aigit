@@ -409,6 +409,16 @@ impl Lab {
                 Err(r)
             }
         });
+        self.wait_idle_at(data_dir);
+    }
+
+    /// Wait until all center locks are free without starting a new `queue run`.
+    pub fn wait_idle(&self) {
+        self.wait_idle_at(&self.data());
+    }
+
+    /// Wait until all center locks under `data_dir` are free without starting a new `queue run`.
+    pub fn wait_idle_at(&self, data_dir: &Path) {
         if let Err(held) = wait::wait_locks_free(data_dir, CENTER_LOCKS, WAIT_LIMIT) {
             panic!(
                 "timed out after {WAIT_LIMIT:?} waiting for background runner locks to clear; still held: {held:?}"

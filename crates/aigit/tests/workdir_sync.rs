@@ -121,10 +121,12 @@ fn nothing_moves_under_an_unfinished_git_operation() {
 #[test]
 fn a_main_that_keeps_moving_is_taken_in_once() {
     let lab = Lab::new("moving");
+    lab.no_follow();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "mine");
     lab.set_line(&w2, "f.txt", 9, "nine 0");
     assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
 
     let gate = lab.root.join("gate");
     fs::create_dir_all(&gate).unwrap();
@@ -145,6 +147,7 @@ fn a_main_that_keeps_moving_is_taken_in_once() {
                 stops += 1;
                 lab.set_line(&w2, "f.txt", 9, &format!("nine {stops}"));
                 assert!(landed(&lab.ok(&w2, &["land"])));
+                lab.settle();
                 fs::write(gate.join("go"), "").unwrap();
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -174,10 +177,12 @@ fn a_main_that_keeps_moving_is_taken_in_once() {
 #[test]
 fn an_edit_made_during_a_command_waits_for_the_next() {
     let lab = Lab::new("midway");
+    lab.no_follow();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "mine");
     lab.set_line(&w2, "f.txt", 9, "theirs");
     assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
 
     let gate = lab.root.join("gate");
     fs::create_dir_all(&gate).unwrap();
@@ -383,10 +388,12 @@ fn a_branch_switched_to_during_a_command_is_the_one_that_moves() {
 #[test]
 fn a_main_that_moved_after_the_merge_is_reported_as_ahead() {
     let lab = Lab::new("moved-after");
+    lab.no_follow();
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
     lab.set_line(&w1, "f.txt", 2, "mine");
     lab.set_line(&w2, "f.txt", 9, "nine 0");
     assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
 
     let gate = lab.root.join("gate");
     fs::create_dir_all(&gate).unwrap();
@@ -405,6 +412,7 @@ fn a_main_that_moved_after_the_merge_is_reported_as_ahead() {
         });
         lab.set_line(&w2, "f.txt", 9, "nine 1");
         assert!(landed(&lab.ok(&w2, &["land"])));
+        lab.settle();
         fs::write(gate.join("go"), "").unwrap();
         syncing.join().unwrap()
     });

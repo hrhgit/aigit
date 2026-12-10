@@ -213,7 +213,7 @@ fn on_event_matches_symlinked_workdir_path_against_aigit_dirs() {
             .as_array()
             .is_some_and(|cs| cs.iter().any(|c| c["with"].is_null()))
     });
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     wait_for("symlinked state got conflict", || {
         let cur: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
         cur["repo"]["main_conflict"]["paths"] == json!(["f.txt"])
@@ -346,6 +346,7 @@ fn install_subscribes_only_handled_events_and_skips_unmatched() {
 
     // Subscribed events (`landed`, `main_advanced`, `closed`): must spawn and deliver only subscribed kinds.
     assert_eq!(scene.aigit(&scene.dir("a"), &["land"])["ok"], true);
+    scene.settle();
     run_plugins(&scene);
     wait_for("aigit-agent spawned for subscribed landing events", || {
         fs::read_to_string(&recv_log)

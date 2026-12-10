@@ -125,7 +125,7 @@ fn notes_after_the_session_ended_are_not_kept() {
     // The landing's result comes in through the event reader: "landed" is
     // a note, not kept either.
     scene.settle();
-    scene.aigit(&scene.repo, &["plugin", "run"]);
+    scene.drain_plugins();
     wait_for("a marked", || scene.state("a")["inbox"]["stirred"].is_u64());
     let status = scene.agent_status("a");
     assert!(undelivered_from(&status).is_empty(), "{status}");

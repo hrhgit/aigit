@@ -105,10 +105,11 @@ impl Lab {
         st["status"]["change"]["id"].as_str().unwrap().to_string()
     }
 
-    /// 在目录里落地，给出新的主干提交。
+    /// 在目录里落地，等后台 runner 结束，给出新的主干提交。
     pub fn land(&self, dir: &Path) -> String {
         let r = self.aigit(dir, &["land"]);
         assert_eq!(r["entry"]["state"], "landed", "{r}");
+        self.settle();
         self.main_commit()
     }
 
@@ -126,22 +127,28 @@ impl Lab {
         let wip = dir.join("land-keep-open.wip");
         fs::write(&wip, "still editing\n").unwrap();
         self.wait_until("queue entry landed", || {
-            let _ = self.aigit_with_env(&self.repo(), &["queue", "run"], &env);
+            let run = self.aigit_with_env(&self.repo(), &["queue", "run"], &env);
             let ls = self.aigit_with_env(&self.repo(), &["queue", "ls", "--all"], &env);
-            ls["entries"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|e| e["entry"].as_i64() == Some(entry_id))
-                .is_some_and(|e| {
-                    let state = e["state"].as_str().unwrap_or("");
-                    assert!(
-                        matches!(state, "queued" | "landed"),
-                        "entry {entry_id} unexpected state: {e}"
-                    );
-                    state == "landed"
-                })
+            run["running"] == false
+                && ls["entries"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|e| e["entry"].as_i64() == Some(entry_id))
+                    .is_some_and(|e| {
+                        let state = e["state"].as_str().unwrap_or("");
+                        assert!(
+                            matches!(state, "queued" | "landed"),
+                            "entry {entry_id} unexpected state: {e}"
+                        );
+                        state == "landed"
+                    })
         });
+        aigit_plugin_kit::testing::wait_center_idle(
+            &self.data_dir(),
+            &[],
+            aigit_plugin_kit::testing::WAIT_LIMIT,
+        );
         fs::remove_file(&wip).unwrap();
         self.main_commit()
     }

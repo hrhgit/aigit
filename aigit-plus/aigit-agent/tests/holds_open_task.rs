@@ -110,6 +110,7 @@ fn asked_from(scene: &Scene, file: &str, text: &str) -> bool {
 fn b_lands_and_a_follows(scene: &Scene, text: &str) -> bool {
     scene.edit("b", "sb", "g.txt", text);
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(scene.on_main("g.txt").unwrap(), text);
     wait_center_idle(&scene.data(), &[], WAIT_LIMIT);
     std::fs::read_to_string(scene.dir("a").join("g.txt"))

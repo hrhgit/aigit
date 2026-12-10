@@ -140,6 +140,7 @@ fn starting_from_an_empty_directory() {
     lab.write(&dir, "hello.txt", "hello\n");
     let r = lab.ok(&dir, &["land", "-m", "第一个文件"]);
     assert!(landed(&r), "{r}");
+    lab.settle_at(&dir, &dir.join(".git/aigit"));
     assert_eq!(lab.git(&dir, &["show", "aigit/main:hello.txt"]), "hello");
     assert_eq!(lab.branch(&dir), "refs/heads/main");
     assert_eq!(
@@ -197,6 +198,7 @@ fn main_is_started_from_the_branch_once() {
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
     assert!(landed(&lab.ok(&w, &["land"])));
+    lab.settle();
     assert_eq!(lab.commits_on_main(), 2);
     assert_eq!(lab.branch_main(), start);
 
@@ -378,7 +380,7 @@ fn init_says_which_branch_main_starts_from() {
         &a,
         &["worktree", "add", "-q", linked.to_str().unwrap(), "other"],
     );
-    let r = lab.ok(&linked, &["init"]);
+    let r = lab.quiet(&linked, &["init"]);
     assert_eq!(r["main"], "other");
     assert_eq!(r["ref"], MAIN);
     assert_eq!(tip(&a, MAIN), tip(&a, "other"));
@@ -389,7 +391,7 @@ fn init_says_which_branch_main_starts_from() {
     lab.git(&b, &["checkout", "-q", "--detach"]);
     refused(&b, &["init"], "no_branch");
     nothing_made(&b);
-    assert_eq!(lab.ok(&b, &["init", "--main", "other"])["main"], "other");
+    assert_eq!(lab.quiet(&b, &["init", "--main", "other"])["main"], "other");
     assert_eq!(tip(&b, MAIN), tip(&b, "other"));
 
     // A branch that is not there is not made up.
@@ -405,12 +407,12 @@ fn init_says_which_branch_main_starts_from() {
 
     // A center that exists is not given another start.
     let d = fresh("d");
-    assert_eq!(lab.ok(&d, &["init"])["main"], "main");
+    assert_eq!(lab.quiet(&d, &["init"])["main"], "main");
     let main = tip(&d, MAIN);
     assert_eq!(main, tip(&d, "main"));
     refused(&d, &["init", "--main", "other"], "exists");
-    assert_eq!(lab.ok(&d, &["init", "--main", "main"])["main"], "main");
-    assert_eq!(lab.ok(&d, &["init"])["main"], "main");
+    assert_eq!(lab.quiet(&d, &["init", "--main", "main"])["main"], "main");
+    assert_eq!(lab.quiet(&d, &["init"])["main"], "main");
     assert_eq!(tip(&d, MAIN), main);
     assert_eq!(lab.git(&d, &["config", "aigit.main"]), "main");
 

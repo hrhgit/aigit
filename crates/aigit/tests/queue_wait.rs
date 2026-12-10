@@ -36,6 +36,7 @@ fn queue_wait_waits_for_one_request() {
     let r = lab.run(&lab.repo(), &args, &[], None);
     assert_eq!(r.code, 3, "{} {}", r.out, r.err);
     assert_eq!(r.json["timed_out"], true, "{}", r.out);
+    lab.settle();
 
     // Turned down.
     lab.hook("cat >/dev/null; echo no; exit 1");
@@ -148,6 +149,7 @@ fn queue_wait_keeps_waiting_for_auto_pending_until_settled_or_timeout() {
     );
     assert_eq!(timed.code, 3, "{} {}", timed.out, timed.err);
     assert_eq!(timed.json["timed_out"], true, "{}", timed.out);
+    lab.settle();
 
     // Once the plugin finishes (e.g. reask/retry allows it), `queue wait` settles with code 0.
     fs::write(&reply, json!({"decision": "allow"}).to_string()).unwrap();

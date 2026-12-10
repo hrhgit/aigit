@@ -131,10 +131,11 @@ fn reftable_repo_records_head_via_git_fallback() {
     scene.git(&rt_repo, &["add", "."]);
     scene.git(&rt_repo, &["commit", "-qm", "init"]);
     let expected_head = scene.git(&rt_repo, &["rev-parse", "HEAD"]);
-    let aigit_init = scene.aigit(&rt_repo, &["init"]);
+    let aigit_init = scene.aigit_quiet(&rt_repo, &["init"]);
     if aigit_init["ok"] != true {
         return;
     }
+    scene.aigit_quiet(&rt_repo, &["queue", "run"]);
 
     let pre = json!({
         "hookEventName": "PreInvocation",

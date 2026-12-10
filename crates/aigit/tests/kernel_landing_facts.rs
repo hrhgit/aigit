@@ -281,6 +281,7 @@ fn landing_message_lists_multiple_own_commits_in_order() {
     lab.git(&w1, &["commit", "-qm", "W17: second step"]);
     let landed = lab.ok(&w1, &["land", "-m", "W17: second step"]);
     assert_eq!(landed["entry"]["state"], "landed", "{landed}");
+    lab.settle();
     let msg = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
     let paras: Vec<&str> = msg.trim().split("\n\n").collect();
     assert_eq!(
@@ -300,6 +301,7 @@ fn landing_message_lists_multiple_own_commits_in_order() {
     lab.git(&w1, &["commit", "-qm", "new change single"]);
     let landed_next = lab.ok(&w1, &["land", "-m", "new change single"]);
     assert_eq!(landed_next["entry"]["state"], "landed", "{landed_next}");
+    lab.settle();
     let msg_next = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
     let paras_next: Vec<&str> = msg_next.trim().split("\n\n").collect();
     assert_eq!(
@@ -318,12 +320,14 @@ fn landing_message_lists_multiple_own_commits_in_order() {
     lab.git(&w2, &["commit", "-qm", "part one"]);
     lab.write(&w3, "other.txt", "main moved\n");
     lab.ok(&w3, &["land", "-m", "unrelated landing"]);
+    lab.settle();
     lab.ok(&w2, &["sync"]); // creates an Aigit-Catch-Up merge commit
     lab.write(&w2, "e.txt", "part2\n");
     lab.git(&w2, &["add", "e.txt"]);
     lab.git(&w2, &["commit", "-qm", "part two"]);
     let landed2 = lab.ok(&w2, &["land", "-m", "part two"]);
     assert_eq!(landed2["entry"]["state"], "landed", "{landed2}");
+    lab.settle();
     let msg2 = lab.git(&repo, &["log", "-1", "--format=%B", MAIN]);
     let paras2: Vec<&str> = msg2.trim().split("\n\n").collect();
     assert_eq!(paras2.len(), 3, "{msg2:?}");

@@ -49,6 +49,7 @@ fn turn_end_gives_up_waiting_and_says_it_later() {
         "waited about the configured time"
     );
     let entry = scene.queue()[0]["entry"].as_i64().unwrap();
+    scene.settle();
     // The result arrives later: visible in status while v1 is still latest, quiet on
     // non-boundary prompt/read, hung and handed over at the next turn end.
     std::fs::write(&flag, "").unwrap();
@@ -171,6 +172,7 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 42; }\n");
     assert!(scene.agent_status("a")["idle"].is_null());
+    scene.settle();
 
     // 2. Claude Stop with error/rate_limit: lands, does not continue, stays busy.
     scene.write("a", "src/lib.rs", "pub fn x() { 43; }\n");
@@ -182,6 +184,7 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 43; }\n");
     assert!(scene.agent_status("a")["idle"].is_null());
+    scene.settle();
 
     // 3. agy Stop with non-empty error (quota limit): lands, does not continue, stays busy.
     scene.write("a", "src/lib.rs", "pub fn x() { 44; }\n");
@@ -204,6 +207,7 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("后台命令还在跑"));
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 44; }\n");
     assert!(scene.agent_status("a")["idle"].is_null());
+    scene.settle();
 
     // 4. Codex Interrupt and dsh error stop: land without continuing or marking idle.
     scene.write("a", "src/lib.rs", "pub fn x() { 45; }\n");
@@ -217,6 +221,7 @@ fn failed_turn_end_lands_without_continuing_or_marking_idle() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 45; }\n");
     assert!(scene.agent_status("a")["idle"].is_null());
+    scene.settle();
 
     scene.write("a", "src/lib.rs", "pub fn x() { 46; }\n");
     let dsh_err = serde_json::json!({

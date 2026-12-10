@@ -30,6 +30,7 @@ fn advance_main(scene: &Scene, file: &str) -> String {
     scene.edit("b", "sb", file, "from b\n");
     assert!(scene.stop("b", "sb", Some(0), false).is_null());
     wait_for("b landed", || main_now(scene) != before);
+    scene.settle();
     main_now(scene)
 }
 

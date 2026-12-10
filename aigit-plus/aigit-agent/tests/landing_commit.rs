@@ -21,12 +21,19 @@ fn commit_with_clean_directory_lands_that_commit() {
     let scene = Scene::new("commit", &["a"]);
     let a = scene.dir("a");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 4; }\n");
+    let change = scene.status("a")["status"]["change"]["id"]
+        .as_str()
+        .expect("open change")
+        .to_string();
     scene.git(&a, &["commit", "-qam", "make x four"]);
     scene.bash("a", "s1", "git commit -am 'make x four'");
-    let version = scene.version("a");
+    scene.settle();
+    let version = scene.aigit(&scene.repo, &["show", &change])["version"]["commit"]
+        .as_str()
+        .expect("a version")
+        .to_string();
     let (asked, _) = newest(&scene).expect("asked to land");
     assert_eq!(asked, version);
-    scene.settle();
     assert_eq!(scene.on_main("src/lib.rs").unwrap(), "pub fn x() { 4; }\n");
     assert_eq!(main_subject(&scene), "make x four");
     assert!(Scene::said(&scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 44; }\n")).is_empty());
@@ -416,11 +423,13 @@ fn non_commit_landing_reuses_unlanded_and_bg_deferred_branch_commit_subject() {
     assert!(scene.queue().is_empty());
 
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(main_subject(&scene), "refactor: 分支上的真实说明");
 
     // 2. Subsequent uncommitted edit must NOT reuse already-landed subject (kernel `last_landed.head`).
     scene.edit("a", "s1", "g.txt", "after reuse\n");
     assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    scene.settle();
     assert_eq!(main_subject(&scene), "a：g.txt");
     // Wait until `a` catches up with its own landed `g.txt` so the working tree is clean.
     wait_for("a workdir clean after landing g.txt", || {

@@ -157,7 +157,10 @@ fn a_busy_directory_skips_immediately_and_catches_up_next_round() {
             lab.run(
                 &w2,
                 &["status"],
-                &[("AIGIT_TEST_PAUSE", pause.as_str())],
+                &[
+                    ("AIGIT_TEST_PAUSE", pause.as_str()),
+                    ("AIGIT_NO_RUNNER", "1"),
+                ],
                 None,
             )
         });

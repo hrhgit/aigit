@@ -74,10 +74,12 @@ fn hook_decides() {
             .contains("缺测试")
     );
     assert_eq!(lab.main(), start);
+    lab.settle();
 
     lab.hook("cat > /dev/null; kill -9 $$");
     assert_eq!(lab.run(&w, &["land"], &[], None).json["error"], "rejected");
     assert_eq!(lab.main(), start);
+    lab.settle();
 
     lab.git(&lab.repo(), &["config", "aigit.hookTimeout", "1"]);
     lab.hook("cat > /dev/null; sleep 30");
@@ -91,11 +93,13 @@ fn hook_decides() {
     );
     assert!(began.elapsed() < Duration::from_secs(15));
     assert_eq!(lab.main(), start);
+    lab.settle();
 
     // What the hook is told.
     lab.hook(r#"cat > "$AIGIT_DIR/seen.json"; exit 0"#);
     let r = lab.ok(&w, &["land"]);
     assert_eq!(r["entry"]["state"], "landed");
+    lab.settle();
     let seen: Value =
         serde_json::from_str(&std::fs::read_to_string(lab.data().join("seen.json")).unwrap())
             .unwrap();
@@ -270,6 +274,7 @@ fn non_utf8_pre_land_output_never_fails_open() {
         denied.out
     );
     assert_eq!(lab.main(), start);
+    lab.settle();
 
     // Exit 0 with pending JSON containing invalid UTF-8 byte 0xfe in reason.
     lab.hook(
@@ -287,6 +292,7 @@ fn non_utf8_pre_land_output_never_fails_open() {
         held.out
     );
     assert_eq!(lab.main(), start);
+    lab.settle();
 
     // Non-zero exit with non-UTF-8 stderr preserves diagnostic text.
     let id = held.json["entry"]["entry"].as_i64().unwrap();
