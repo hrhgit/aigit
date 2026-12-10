@@ -1,6 +1,6 @@
 #[cfg(unix)]
-use aigit_plugin_kit::center::{Client, LATEST_BATCH_SIZE};
-use aigit_plugin_kit::center::{Stream, StreamBreak, checked, is_ok_response, latest};
+use aigit_plugin_kit::center::{CHANGES_BATCH_SIZE, Client};
+use aigit_plugin_kit::center::{Stream, StreamBreak, changes, checked, is_ok_response};
 use aigit_plugin_kit::git::{
     cat_file_batch_at, command, config_list_with_origin_at, diff_names, diff_names_at,
     diff_raw_hunks_at, discover_dirs, is_reftable, lookup_packed_ref, output, resolve_ref_fast,
@@ -70,17 +70,16 @@ fn is_ok_response_and_checked_follow_single_rule() {
     assert!(e.is_code("not_found"));
 
     for known in [
-        "stale",
+        "changed",
         "closed",
         "conflict",
         "landing_outside",
-        "rewound",
         "main_moved",
         "replaced",
         "no_main",
         "not_aigit",
         "no_paths",
-        "held",
+        "protocol",
         "db",
     ] {
         let e = checked(
@@ -107,9 +106,9 @@ fn is_ok_response_and_checked_follow_single_rule() {
 }
 
 #[test]
-fn latest_empty_ids_returns_without_spawning() {
-    let dir = temp_root("latest-empty");
-    let val = latest(&dir, &[], false).unwrap();
+fn changes_empty_ids_returns_without_spawning() {
+    let dir = temp_root("changes-empty");
+    let val = changes(&dir, &[], false).unwrap();
     assert_eq!(val["ok"], true);
     assert_eq!(val["changes"].as_array().unwrap().len(), 0);
     let _ = fs::remove_dir_all(&dir);
@@ -117,28 +116,28 @@ fn latest_empty_ids_returns_without_spawning() {
 
 #[cfg(unix)]
 #[test]
-fn latest_batches_by_200_and_propagates_errors() {
-    const CHILD: &str = "AIGIT_KIT_LATEST_CHILD";
+fn changes_batches_by_200_and_propagates_errors() {
+    const CHILD: &str = "AIGIT_KIT_CHANGES_CHILD";
     if let Ok(mode) = std::env::var(CHILD) {
-        let dir = PathBuf::from(std::env::var_os("AIGIT_KIT_LATEST_DIR").unwrap());
+        let dir = PathBuf::from(std::env::var_os("AIGIT_KIT_CHANGES_DIR").unwrap());
         let ids_owned: Vec<String> = (0..450).map(|i| format!("c-{i:04}")).collect();
         let ids: Vec<&str> = ids_owned.iter().map(String::as_str).collect();
         match mode.as_str() {
             "batch" => {
-                let got = latest(&dir, &ids, false).unwrap();
+                let got = changes(&dir, &ids, false).unwrap();
                 assert_eq!(got["ok"], true);
                 assert_eq!(got["main"], "m-head");
-                let changes = got["changes"].as_array().unwrap();
-                assert_eq!(changes.len(), 450);
-                assert_eq!(changes[0]["id"], "c-0000");
-                assert_eq!(changes[449]["id"], "c-0449");
+                let list = got["changes"].as_array().unwrap();
+                assert_eq!(list.len(), 450);
+                assert_eq!(list[0]["id"], "c-0000");
+                assert_eq!(list[449]["id"], "c-0449");
             }
             "propagate-usage" => {
-                let err = latest(&dir, &["c1", "c2"], true).unwrap_err();
+                let err = changes(&dir, &["c1", "c2"], true).unwrap_err();
                 assert_eq!(err.code, "usage");
             }
             "propagate-err" => {
-                let err = latest(&dir, &["c1", "c2"], false).unwrap_err();
+                let err = changes(&dir, &["c1", "c2"], false).unwrap_err();
                 assert_eq!(err.code, "db");
                 assert!(err.message.contains("corrupt"));
             }
@@ -153,7 +152,7 @@ fn latest_batches_by_200_and_propagates_errors() {
         return;
     }
 
-    let root = temp_root("latest-modes");
+    let root = temp_root("changes-modes");
     let log = root.join("calls.log");
 
     // 1. Batching by 200 -> 3 invocations for 450 ids (200 + 200 + 50), sending protocol 2 `op: "changes"`.
@@ -168,7 +167,7 @@ assert data["protocol"] == 2
 assert data["op"] == "changes"
 assert data["with"] == ["dir"]
 ids = data["ids"]
-assert len(ids) <= {LATEST_BATCH_SIZE}
+assert len(ids) <= {CHANGES_BATCH_SIZE}
 with open({log:?}, "a") as f:
     f.write(f"{{len(ids)}}\n")
 items = [{{"id": i, "ok": True, "latest": None, "dir": None}} for i in ids]
@@ -183,12 +182,12 @@ print(json.dumps({{"ok": True, "main": "m-head", "last_event": 7, "changes": ite
     let run = |mode: &str, exe: &Path| {
         let out = Command::new(std::env::current_exe().unwrap())
             .args([
-                "latest_batches_by_200_and_propagates_errors",
+                "changes_batches_by_200_and_propagates_errors",
                 "--exact",
                 "--nocapture",
             ])
             .env(CHILD, mode)
-            .env("AIGIT_KIT_LATEST_DIR", &root)
+            .env("AIGIT_KIT_CHANGES_DIR", &root)
             .env("AIGIT_EXE", exe)
             .output()
             .unwrap();
@@ -255,7 +254,7 @@ fn stream_raw_ask_and_drop_flood_and_stderr_capture() {
     let script = r#"
 while IFS= read -r line; do
   case "$line" in
-    *'"stale"'*) printf '{"ok":false,"error":"stale","message":"stale","data":{"latest":"v2"}}\n' ;;
+    *'"changed"'*) printf '{"ok":false,"error":"changed","message":"changed","data":{"latest":"v2"}}\n' ;;
     *'"custom_err"'*) printf '{"ok":false,"error":"custom_code","message":"custom","data":{"k":1}}\n' ;;
     *'"echo_env"'*) printf '{"ok":true,"custom":"%s","hook":"%s"}\n' "$AIGIT_KIT_CUSTOM_ENV" "$AIGIT_HOOK" ;;
     *'"die_silent"'*) exit 0 ;;
@@ -269,10 +268,10 @@ done
     let mut stream = Stream::open_command(cmd).unwrap();
     assert!(stream.pid() > 0);
 
-    let stale = stream.raw_ask(&json!({"op": "stale"})).unwrap();
-    assert_eq!(stale["ok"], false);
-    assert_eq!(stale["error"], "stale");
-    assert_eq!(stale["data"]["latest"], "v2");
+    let changed = stream.raw_ask(&json!({"op": "changed"})).unwrap();
+    assert_eq!(changed["ok"], false);
+    assert_eq!(changed["error"], "changed");
+    assert_eq!(changed["data"]["latest"], "v2");
 
     let refused = stream
         .answer(&json!({"op": "custom_err"}))
@@ -281,8 +280,8 @@ done
     assert_eq!(refused.code, "custom_code");
     assert_eq!(refused.data["k"], 1);
 
-    let err = stream.ask(&json!({"op": "stale"})).unwrap_err();
-    assert_eq!(err.code, "stale");
+    let err = stream.ask(&json!({"op": "changed"})).unwrap_err();
+    assert_eq!(err.code, "changed");
 
     let ok = stream.ask(&json!({"op": "ping"})).unwrap();
     assert_eq!(ok["got"], "ping");

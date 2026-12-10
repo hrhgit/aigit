@@ -57,7 +57,7 @@ pub(super) fn resolve_targets(
     }
 
     // Any change no state file has seen yet: ask aigit once for open dirs, then
-    // batch-resolve any already-closed changes via `kit::center::latest`.
+    // batch-resolve any already-closed changes via `kit::center::changes`.
     if changes.iter().any(|c| !change_dirs.contains_key(c)) {
         let out = center::command_json(cwd, &["dirs"])
             .map_err(|e| format!("没能读取目录列表（{}）：{}", e.code, e.message))?;
@@ -109,7 +109,7 @@ fn resolve_closed_changes(
     known_map: &DirMap<String>,
     change_dirs: &mut HashMap<String, BTreeSet<String>>,
 ) -> Result<(), String> {
-    let out = center::latest(cwd, missing, false)
+    let out = center::changes(cwd, missing, false)
         .map_err(|e| format!("没能读取已关闭改动（{}）：{}", e.code, e.message))?;
     for item in out["changes"].as_array().into_iter().flatten() {
         if item["ok"] != true {

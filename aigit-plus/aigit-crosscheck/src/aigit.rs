@@ -27,14 +27,14 @@ pub struct OpenChange {
 
 /// 所有还开着、发过版本的改动：一次 `changes` 问完，不逐个 `show`。
 pub fn open_changes(repo: &Repo) -> Result<Vec<OpenChange>> {
-    let latest = aigit_plugin_kit::center::latest_open(&repo.common_dir, false).map_err(|e| {
+    let resp = aigit_plugin_kit::center::changes_open(&repo.common_dir, false).map_err(|e| {
         crate::Error::new(
             "aigit",
             format!("aigit request changes 失败：{}", e.message),
         )
     })?;
     let mut res = Vec::new();
-    for item in latest["changes"].as_array().into_iter().flatten() {
+    for item in resp["changes"].as_array().into_iter().flatten() {
         // 最新一版已经落地且未撤回的改动，内容已在主干上（只是工作目录还没来得及关），
         // 不再当成未落地的在途改动去和主干比。
         if item["ok"] != true || item["latest_landed"] == true {

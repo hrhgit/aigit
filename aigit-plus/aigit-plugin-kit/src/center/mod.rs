@@ -1,6 +1,6 @@
 //! 问中心、等中心：`aigit request`、`Client` 和几条读、等的命令，给插件一个现成的写法。
 //!
-//! 看很多改动用一次 `latest`（每 200 个分批），不一个一个 `show`；要最新的事件序号问
+//! 看很多改动用一次 `changes`（每 200 个分批），不一个一个 `show`；要最新的事件序号问
 //! `main`，不借 `plugin ls`；等事件、等落地各起一个 aigit 在里面等，不自己轮询；要连着
 //! 问很多句就开一个 [`Stream`]（`aigit request --stream`），整批只起一个 aigit。
 
@@ -16,8 +16,8 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-/// `latest` 每次请求最多带的改动号数量。
-pub const LATEST_BATCH_SIZE: usize = 200;
+/// `changes` 每次请求最多带的改动号数量。
+pub const CHANGES_BATCH_SIZE: usize = 200;
 
 /// 当前内核请求的协议版本。
 pub const PROTOCOL: i64 = 2;
@@ -80,7 +80,7 @@ impl Refused {
     }
 }
 
-/// 检查回答：`ok == true`（及 `is_ok_response` 的单点兼容分支）原样给出，否则变成结构化错误。
+/// 检查回答：`ok == true` 原样给出，否则变成结构化错误。
 pub fn checked(said: Value, what: &str, stderr: &[u8]) -> Result<Value> {
     if is_ok_response(&said) {
         return Ok(said);
@@ -183,7 +183,7 @@ pub fn command_json(cwd: &Path, args: &[&str]) -> Result<Value> {
 
 /// 在 `cwd` 里发一个请求：照办了是 `Ok(Ok(回答))`；中心不照办（`ok: false`）是
 /// `Ok(Err(Refused))`，错误码和 `data` 都在；连 aigit 都没跑成、回答不是 JSON 才是 `Err`。
-/// 要按错误码分开处理的请求（如取消的 `cancel_pending`）用它，不用 `request`。
+/// 要按错误码分开处理的请求（如条件写的 `changed`）用它，不用 `request`。
 pub fn answer(cwd: &Path, req: &Value) -> Result<std::result::Result<Value, Refused>> {
     answer_with(cwd, None, req)
 }
@@ -196,7 +196,7 @@ pub fn request(cwd: &Path, req: &Value) -> Result<Value> {
     }
 }
 
-fn changes_with(conflicts: bool) -> Value {
+fn with_fields(conflicts: bool) -> Value {
     if conflicts {
         json!(["dir", "conflicts"])
     } else {
@@ -207,22 +207,22 @@ fn changes_with(conflicts: bool) -> Value {
 /// 所有开着的改动各自最新的一版，一次问完（`{"op":"changes","open":true,"with":[…]}`）。
 /// 每项扁平包含 `id`、`title`、`opened_seq`、`latest`、`dir`、`latest_landed`、`first_base` 等；
 /// `conflicts` 为真时还有 `conflicts`。顶层 `main` 和 `last_event` 是读的那一刻的快照。
-pub fn latest_open(cwd: &Path, conflicts: bool) -> Result<Value> {
+pub fn changes_open(cwd: &Path, conflicts: bool) -> Result<Value> {
     request(
         cwd,
-        &json!({"op": "changes", "open": true, "with": changes_with(conflicts)}),
+        &json!({"op": "changes", "open": true, "with": with_fields(conflicts)}),
     )
 }
 
-fn latest_with(cwd: &Path, agent: Option<&str>, ids: &[&str], conflicts: bool) -> Result<Value> {
+fn changes_with(cwd: &Path, agent: Option<&str>, ids: &[&str], conflicts: bool) -> Result<Value> {
     if ids.is_empty() {
         return Ok(json!({"ok": true, "changes": [], "main": Value::Null}));
     }
-    let with = changes_with(conflicts);
+    let with = with_fields(conflicts);
     let mut all_changes = Vec::with_capacity(ids.len());
     let mut main: Option<Value> = None;
     let mut last_event: Option<Value> = None;
-    for chunk in ids.chunks(LATEST_BATCH_SIZE) {
+    for chunk in ids.chunks(CHANGES_BATCH_SIZE) {
         let req = json!({"op": "changes", "ids": chunk, "with": with});
         match answer_with(cwd, agent, &req)? {
             Ok(mut val) => {
@@ -252,8 +252,8 @@ fn latest_with(cwd: &Path, agent: Option<&str>, ids: &[&str], conflicts: bool) -
 
 /// 一批改动各自最新的一版，按问的次序一个号一项（`{"op":"changes","ids":[…],"with":[…]}`），
 /// 超过 200 个时自动分批。
-pub fn latest(cwd: &Path, ids: &[&str], conflicts: bool) -> Result<Value> {
-    latest_with(cwd, None, ids, conflicts)
+pub fn changes(cwd: &Path, ids: &[&str], conflicts: bool) -> Result<Value> {
+    changes_with(cwd, None, ids, conflicts)
 }
 
 /// 绑定到一个工作目录的 aigit 客户端（可选带 `AIGIT_AGENT`），与中心说话的唯一入口。
@@ -297,8 +297,8 @@ impl Client {
         }
     }
 
-    pub fn latest(&self, ids: &[&str], conflicts: bool) -> Result<Value> {
-        latest_with(&self.dir, self.agent.as_deref(), ids, conflicts)
+    pub fn changes(&self, ids: &[&str], conflicts: bool) -> Result<Value> {
+        changes_with(&self.dir, self.agent.as_deref(), ids, conflicts)
     }
 
     pub fn publish(&self, paths: &[PathBuf]) -> Result<Value> {

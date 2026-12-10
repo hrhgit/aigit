@@ -241,7 +241,7 @@ fn save_cache(data: &Path, added: &[(String, Vec<String>)], keep: &[(String, Str
 }
 
 /// Fetch `(base, commit)` of the newest version for each change in `ids` via
-/// kit's unified `center::latest` (auto-batched by 200).
+/// kit's unified `center::changes` (auto-batched by 200).
 fn fetch_versions(
     cwd: &Path,
     ids: &[String],
@@ -251,7 +251,7 @@ fn fetch_versions(
         return out;
     }
     let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
-    match center::latest(cwd, &id_refs, false) {
+    match center::changes(cwd, &id_refs, false) {
         Ok(resp) => {
             for item in resp["changes"].as_array().into_iter().flatten() {
                 let Some(id) = item["id"].as_str() else {

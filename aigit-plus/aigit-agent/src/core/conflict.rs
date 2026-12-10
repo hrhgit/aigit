@@ -189,7 +189,7 @@ fn fetch_opened_batch(
     aigit: &Client,
     ids: &[&str],
 ) -> aigit_plugin_kit::Result<()> {
-    let out = aigit.latest(ids, false)?;
+    let out = aigit.changes(ids, false)?;
     for item in out["changes"].as_array().into_iter().flatten() {
         if item["ok"] != true {
             continue;
