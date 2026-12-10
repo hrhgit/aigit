@@ -249,10 +249,9 @@ pub fn parse_use_tree(t: &[Tok], mut i: usize, prefix: &[String], out: &mut Vec<
             if i < t.len() && t[i] == Tok::Punct('{') {
                 i += 1;
                 while i < t.len() && t[i] != Tok::Punct('}') {
-                    i = parse_use_tree(t, i, &segs, out);
-                    if i < t.len() && t[i] == Tok::Punct(',') {
-                        i += 1;
-                    } else if i < t.len() && t[i] != Tok::Punct('}') {
+                    let next = parse_use_tree(t, i, &segs, out);
+                    i = if next == i { i + 1 } else { next };
+                    if t.get(i) == Some(&Tok::Punct(',')) {
                         i += 1;
                     }
                 }
