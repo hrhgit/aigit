@@ -56,7 +56,13 @@ pub fn land(
     let enqueue_message = match message {
         Some(m) => m.to_string(),
         None if describe.title.is_some() => String::new(),
-        None => default_commit_message(center, wd, before["main"].as_str())?.unwrap_or_default(),
+        None => default_commit_message(
+            center,
+            wd,
+            before["main"].as_str(),
+            before["status"]["last_landed"]["head"].as_str(),
+        )?
+        .unwrap_or_default(),
     };
     wd.pause("land")?;
     let entry = match ask(
@@ -127,49 +133,140 @@ pub fn not_landed(entry: Value, what: &str, why: String) -> Result<(Value, i32)>
 }
 
 /// Default landing message when neither `-m` nor `--title` was given on this
-/// `aigit land` invocation: if the version being landed matches `HEAD` exactly
-/// (no uncommitted edits and no untracked non-ignored files) and `HEAD` is a
-/// commit made in this directory after its baseline, return `HEAD`'s full
-/// message with git comment lines stripped.
+/// `aigit land` invocation: if the version being landed matches `HEAD`'s tree
+/// (no uncommitted edits and no untracked non-ignored files), walk back from
+/// `HEAD` for the newest non-merge commit (`parents < 2`) not reachable from
+/// `base`, `main`, or an earlier landed boundary (`last_landed.head` / clean
+/// `Aigit-Catch-Up` merge whose tree already matched its main parent), and
+/// return its full message with git comment lines stripped.
 ///
-/// The "own commit" rule follows `aigit-agent`'s `record::is_catch_up_merge`
-/// (`aigit-plus/aigit-agent/src/core/record.rs`, referenced alongside
-/// `record::own_commit_subject`): catch-up merges created by aigit itself
-/// (`Aigit-Catch-Up` matching the second parent) do not count, while
-/// user-committed conflict-resolution merges do count.
+/// Follows `aigit-agent`'s `record::own_commit_subject`
+/// (`aigit-plus/aigit-agent/src/core/record.rs`), skipping all merge commits
+/// (both aigit catch-up merges and user conflict-resolution merges) so manual
+/// `aigit land` and automatic plugin landing pick the same commit.
 fn default_commit_message(
     center: &Center,
     wd: &WorkDir,
     main: Option<&str>,
+    landed_head: Option<&str>,
 ) -> Result<Option<String>> {
     let (Some(tree), Some(base)) = (wd.state.last_tree.as_deref(), wd.state.last_base.as_deref())
     else {
         return Ok(None);
     };
     let head = wd.head()?;
-    if head == base || center.git.is_ancestor(&head, base)? {
-        return Ok(None);
-    }
-    if let Some(main) = main
-        && (head == main || center.git.is_ancestor(&head, main)?)
+    let info = center.git.commit_info(&head)?;
+    if info.tree != tree
+        || head == base
+        || main == Some(head.as_str())
+        || landed_head == Some(head.as_str())
     {
         return Ok(None);
     }
-    let info = center.git.commit_info(&head)?;
-    if info.tree != tree || is_catch_up_merge(&info) {
-        return Ok(None);
-    }
+    let message = if info.parents.len() < 2
+        && !center.git.is_ancestor(&head, base)?
+        && match main {
+            Some(m) if m != base => !center.git.is_ancestor(&head, m)?,
+            _ => true,
+        }
+        && match landed_head.filter(|lh| !lh.is_empty() && *lh != base && Some(*lh) != main) {
+            Some(lh) => !center.git.is_ancestor(&head, lh)?,
+            None => true,
+        } {
+        info.message
+    } else {
+        let Some(sha) = newest_own_commit(&center.git, &info, base, main, landed_head)? else {
+            return Ok(None);
+        };
+        center.git.commit_info(&sha)?.message
+    };
     let comment = comment_prefix(&wd.git);
-    let cleaned = strip_git_comments(&info.message, &comment);
+    let cleaned = strip_git_comments(&message, &comment);
     Ok((!cleaned.is_empty()).then_some(cleaned))
 }
 
-fn is_catch_up_merge(info: &CommitInfo) -> bool {
-    info.parents.len() == 2
-        && info
-            .trailers(trailers::CATCH_UP)
-            .iter()
-            .any(|v| v == &info.parents[1])
+fn newest_own_commit(
+    git: &Git,
+    head: &CommitInfo,
+    base: &str,
+    main: Option<&str>,
+    landed_head: Option<&str>,
+) -> Result<Option<String>> {
+    let clean_stop = clean_catch_up_stop(git, head, base, main)?;
+    let mut args = vec![
+        "rev-list",
+        "--no-merges",
+        "-n",
+        "1",
+        &head.sha,
+        "--not",
+        base,
+    ];
+    if let Some(m) = main
+        && m != base
+    {
+        args.push(m);
+    }
+    if let Some(lh) = landed_head.filter(|s| !s.is_empty())
+        && lh != base
+        && Some(lh) != main
+    {
+        args.push(lh);
+    }
+    if let Some(stop) = clean_stop.as_deref() {
+        args.push(stop);
+    }
+    let out = git.run(&args)?;
+    let sha = out.trim();
+    Ok((!sha.is_empty()).then(|| sha.to_string()))
+}
+
+/// First clean `Aigit-Catch-Up` merge along `head`'s first-parent chain whose
+/// tree already matched its `main` parent (a closed prior landing boundary,
+/// matching `report::commits_under_catch_up`), so walking past a fresh merge
+/// commit never picks up commits from an already-landed earlier change.
+fn clean_catch_up_stop(
+    git: &Git,
+    head: &CommitInfo,
+    base: &str,
+    main: Option<&str>,
+) -> Result<Option<String>> {
+    let mut cur = head.sha.clone();
+    let mut first = Some(head);
+    loop {
+        if cur == base || git.is_ancestor(&cur, base)? {
+            return Ok(None);
+        }
+        if let Some(m) = main
+            && m != base
+            && (cur == m || git.is_ancestor(&cur, m)?)
+        {
+            return Ok(None);
+        }
+        let owned;
+        let info = match first.take() {
+            Some(i) => i,
+            None => {
+                owned = git.commit_info(&cur)?;
+                &owned
+            }
+        };
+        if info.parents.len() == 2
+            && info
+                .trailers(trailers::CATCH_UP)
+                .iter()
+                .any(|v| v == &info.parents[1])
+            && git.tree_of(&info.parents[1]).ok().as_deref() == Some(info.tree.as_str())
+            && (git.is_ancestor(&info.parents[1], base)?
+                || main.is_some_and(|m| git.is_ancestor(&info.parents[1], m).unwrap_or(false)))
+        {
+            return Ok(Some(info.sha.clone()));
+        }
+        let Some(p1) = info.parents.first() else {
+            return Ok(None);
+        };
+        cur = p1.clone();
+    }
 }
 
 fn comment_prefix(git: &Git) -> String {

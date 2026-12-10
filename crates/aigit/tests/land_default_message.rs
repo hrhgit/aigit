@@ -99,15 +99,25 @@ fn land_uses_head_when_multiple_commits_and_same_for_no_wait() {
 }
 
 #[test]
-fn land_skips_aigit_catch_up_merge_but_uses_user_merge_commit() {
+fn land_skips_merge_commits_and_uses_prior_own_commit() {
     let lab = Lab::new("land-merge-commits");
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");
 
-    // 1. After `aigit sync` creates an `Aigit-Catch-Up` merge at HEAD, `land` must NOT use it.
+    // 1. After `aigit sync` creates an `Aigit-Catch-Up` merge at HEAD, `land`
+    //    skips the merge commit and uses the prior own non-merge commit message.
     lab.write(&w1, "w1.txt", "from w1\n");
     lab.git(&w1, &["add", "w1.txt"]);
-    lab.git(&w1, &["commit", "-qm", "w1 自己的提交"]);
+    lab.git(
+        &w1,
+        &[
+            "commit",
+            "-q",
+            "--cleanup=verbatim",
+            "-m",
+            "w1 自己的提交\n\n# 应去掉的注释\n保留的正文\n",
+        ],
+    );
     lab.write(&w2, "w2.txt", "from w2\n");
     assert!(landed(&lab.ok(&w2, &["land", "-m", "w2 落地"])));
     lab.settle();
@@ -120,14 +130,32 @@ fn land_skips_aigit_catch_up_merge_but_uses_user_merge_commit() {
     );
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
-    let landed_subject = main_subject(&lab);
-    assert_eq!(landed_subject, "w1", "must not use catch-up merge subject");
+    let catch_up_body = main_body(&lab);
+    assert_eq!(
+        main_subject(&lab),
+        "w1 自己的提交",
+        "must skip catch-up merge and use prior own commit: {catch_up_body:?}"
+    );
+    assert!(catch_up_body.contains("保留的正文"), "{catch_up_body:?}");
+    assert!(
+        !catch_up_body.contains("# 应去掉的注释"),
+        "{catch_up_body:?}"
+    );
 
-    // 2. A user-committed conflict-resolution merge commit (no Aigit-Catch-Up trailer)
-    //    IS counted as this directory's own commit, with `# Conflicts:` comment lines stripped.
+    // 2. After a user-committed conflict-resolution merge commit at HEAD, `land`
+    //    likewise skips the 2-parent merge commit and uses the prior own commit.
     lab.set_line(&w1, "f.txt", 1, "from-w1");
     lab.git(&w1, &["add", "f.txt"]);
-    lab.git(&w1, &["commit", "-qm", "w1 改第一行"]);
+    lab.git(
+        &w1,
+        &[
+            "commit",
+            "-q",
+            "--cleanup=verbatim",
+            "-m",
+            "w1 改第一行\n\n第一行正文\n# 注释行\n",
+        ],
+    );
 
     lab.set_line(&w2, "f.txt", 1, "from-w2");
     assert!(landed(&lab.ok(&w2, &["land", "-m", "w2 改第一行"])));
@@ -153,9 +181,42 @@ fn land_skips_aigit_catch_up_merge_but_uses_user_merge_commit() {
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
     let body = main_body(&lab);
-    assert_eq!(main_subject(&lab), "解完冲突合并主干", "{body:?}");
-    assert!(!body.contains("# Conflicts:"), "{body:?}");
-    assert!(!body.contains("#\tf.txt"), "{body:?}");
+    assert_eq!(
+        main_subject(&lab),
+        "w1 改第一行",
+        "must skip user merge commit and use prior own commit: {body:?}"
+    );
+    assert!(
+        body.starts_with("w1 改第一行\n\n第一行正文\n"),
+        "expected prior own commit message before trailers/summary: {body:?}"
+    );
+    assert!(!body.contains("# 注释行"), "{body:?}");
+
+    // 3. When HEAD is a merge commit with NO prior own non-merge commit outside
+    //    baseline/main, `land` falls back to the change title ("w1").
+    lab.no_follow();
+    lab.write(&w2, "w2-extra.txt", "from w2 extra\n");
+    assert!(landed(&lab.ok(&w2, &["land", "-m", "w2 额外提交"])));
+    lab.settle();
+    let (code, out) = lab.git_code(&w1, &["merge", "--no-ff", "--no-commit", MAIN]);
+    assert_eq!(code, 0, "expected clean --no-ff merge: {out}");
+    lab.write(&w1, "merge-only.txt", "only in merge commit\n");
+    lab.git(&w1, &["add", "merge-only.txt"]);
+    lab.git(&w1, &["commit", "-qm", "仅合并提交里的修改"]);
+    assert_eq!(
+        lab.git(&w1, &["rev-list", "--parents", "-n", "1", "HEAD"])
+            .split_whitespace()
+            .count(),
+        3,
+        "HEAD must be a 2-parent merge commit"
+    );
+    assert!(landed(&lab.ok(&w1, &["land"])));
+    lab.settle();
+    assert_eq!(
+        main_subject(&lab),
+        "w1",
+        "merge commit with no prior own non-merge commit must fall back to change title"
+    );
 }
 
 #[test]
