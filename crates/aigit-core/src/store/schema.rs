@@ -65,7 +65,7 @@ CREATE TABLE IF NOT EXISTS merges(
   tree TEXT NOT NULL, conflicts TEXT NOT NULL, time INTEGER NOT NULL,
   PRIMARY KEY(rules, base, ours, theirs));
 CREATE TABLE IF NOT EXISTS origins(
-  change_id TEXT PRIMARY KEY, dir TEXT NOT NULL DEFAULT '', time INTEGER NOT NULL,
+  change_id TEXT PRIMARY KEY, time INTEGER NOT NULL,
   machine TEXT, path TEXT, dir_id TEXT, git_dir TEXT, attached INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS origins_attached ON origins(machine, dir_id) WHERE attached=1;
 CREATE TABLE IF NOT EXISTS stale(id INTEGER PRIMARY KEY AUTOINCREMENT, change_id TEXT NOT NULL);

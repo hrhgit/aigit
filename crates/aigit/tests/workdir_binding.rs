@@ -113,10 +113,10 @@ fn closed_publish_leaves_no_orphan_version_ref() {
     );
 }
 
-/// W03 #5: `origins.dir` is no longer written (`""`); `show` and `latest` read
-/// exclusively from split columns (`machine`, `path`, `git_dir`, `dir_id`).
+/// W03 #5: `origins` stores only split columns (`machine`, `path`, `git_dir`, `dir_id`)
+/// without the old `dir` JSON column; `show` and `changes` read from those columns.
 #[test]
-fn origins_reads_split_columns_and_leaves_dir_column_empty() {
+fn origins_has_no_dir_column_and_reads_split_columns() {
     let lab = Lab::new("bind-w03-5-origins-cols");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -124,25 +124,21 @@ fn origins_reads_split_columns_and_leaves_dir_column_empty() {
     lab.ok(&w1, &["publish"]);
     let c1 = lab.change(&w1);
 
-    let dir_col: String = db(&lab)
-        .query_row("SELECT dir FROM origins WHERE change_id=?1", [&c1], |r| {
-            r.get(0)
-        })
-        .unwrap();
+    let conn = db(&lab);
+    let mut stmt = conn.prepare("PRAGMA table_info(origins)").unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
     assert!(
-        dir_col.is_empty(),
-        "origins.dir must stay empty: {dir_col:?}"
+        !cols.iter().any(|c| c == "dir"),
+        "origins.dir column must be removed: {cols:?}"
     );
 
-    db(&lab)
-        .execute(
-            "UPDATE origins SET dir='{\"machine\":\"BOGUS\",\"path\":\"/bogus\",\"git_dir\":\"/bogus\",\"id\":\"bogus\"}' WHERE change_id=?1",
-            [&c1],
-        )
-        .unwrap();
     let shown = lab.ok(&repo, &["show", &c1]);
-    assert_ne!(shown["dir"]["machine"], "BOGUS", "{shown}");
-    assert_ne!(shown["dir"]["path"], "/bogus", "{shown}");
+    assert!(shown["dir"]["machine"].is_string(), "{shown}");
+    assert!(shown["dir"]["path"].is_string(), "{shown}");
     let latest = lab
         .request(json!({"op": "changes", "open": true, "with": ["dir"]}))
         .json;

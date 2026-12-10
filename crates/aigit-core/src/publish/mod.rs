@@ -300,9 +300,9 @@ fn note_origin(db: &Connection, change: &str, dir: Option<&Value>) -> Result<()>
     };
     let field = |k: &str| dir.get(k).and_then(Value::as_str);
     db.prepare_cached(
-        "INSERT INTO origins(change_id, dir, time, machine, path, dir_id, git_dir, attached)
-         VALUES(?1, '', ?2, ?3, ?4, ?5, ?6, 1)
-         ON CONFLICT(change_id) DO UPDATE SET dir='', time=excluded.time,
+        "INSERT INTO origins(change_id, time, machine, path, dir_id, git_dir, attached)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1)
+         ON CONFLICT(change_id) DO UPDATE SET time=excluded.time,
            machine=excluded.machine, path=excluded.path, dir_id=excluded.dir_id,
            git_dir=excluded.git_dir, attached=1",
     )?
