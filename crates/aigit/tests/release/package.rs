@@ -236,8 +236,12 @@ fn package_script_real_linux_build_and_install() {
         "{readfs_entries}"
     );
     let readfs_txt = read_archive_release_txt(&out_readfs.join(&archive_name), &pkg_root);
+    // `excluded:` 一节现在总在（列着 aigit-multi），只看它里面没有 aigit-readfs。
+    let readfs_excluded = readfs_txt
+        .split_once("excluded:")
+        .map_or("", |(_, rest)| rest.split("\n\n").next().unwrap_or(""));
     assert!(
-        readfs_txt.contains("- aigit-readfs\n") && !readfs_txt.contains("excluded:"),
+        readfs_txt.contains("- aigit-readfs\n") && !readfs_excluded.contains("aigit-readfs"),
         "with-readfs RELEASE.txt:\n{readfs_txt}"
     );
 
