@@ -88,7 +88,7 @@
 3. **`aigit queue retry <号>`**：把这条想落当前候选和版本上的 `pending` 结论撤掉（`decision: null`），再拉起后台程序；已结束的什么也不做，`retried` 为 false，退出码 0。
 4. 接着让 `main` 分支跟上、把主干铺到空闲工作目录、跑 `git maintenance run --auto`。
 
-**什么时候拉起与命令出口开销。** 命令结束时发一次 `main` 请求：空队列时 `wanted == 0`，只查一次库、不读超时配置、不写库、不起 git；`wanted > 0` 时再读 `queue`，有缺结论或到期重问的，或者需要补铺主干时，在后台拉起 `aigit queue run`（`AIGIT_NO_RUNNER` 关掉）。不要检查时，`enqueue` 回答里就已经是 `landed`。
+**什么时候拉起与命令出口开销。** 命令结束时发一次 `main` 请求：空队列时 `wanted == 0`，只查一次库、不读超时配置、不写库、不起 git；`wanted > 0` 时再读 `queue`，有缺结论或到期重问的，或者需要补铺主干时，先落一个 `runner.kick` 记号再检查 `runner.lock`，没人拿着就在后台拉起 `aigit queue run`（`AIGIT_NO_RUNNER` 关掉）。后台程序每轮开始清掉 `runner.kick`，放开 `runner.lock` 后复查 `runner.kick` 或主干前进，避免退出窗口里丢失新落地、新入队或目录放锁的唤醒。不要检查时，`enqueue` 回答里就已经是 `landed`。
 
 **报警在读的时候现算。** `aigit status`（及 `--json` 的 `queue_alarms`）按当前时间与 `aigit.queueAlarm`（默认 1800 秒，0 不报）现算：排上队超时未结束的想落列出号、改动、已等秒数和卡在哪（有 `pending` 检查说等谁与原话第一行，否则说前面几条）；另有最近一次环境故障的 `pre-land` 程序警报（`hook_infra`，正常回答或移出配置即撤）。不再记录 `queue_alarm` 事件，命令出口也不补报。
 

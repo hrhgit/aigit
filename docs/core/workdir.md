@@ -92,7 +92,7 @@ HEAD 怎么动：
 - git 自己的操作做到一半，或者 `aigit merge` 留下的冲突标记还没解完，或者一次并入没走完。
 - 这个目录自己的落地请求还在队列里等。被 hook 放到一边的请求（hook 说“还要等”）不算：那可能一等很久，这期间没有命令在目录里等结果，目录照常跟上主干。等着的请求记的是当初那一版，目录里的文件之后怎么变都不影响它。
 
-正有命令在跑（`CommandBusy`）、被 `aigit-hold` 占着、或遇到引用锁/`index.lock`/`branch.lock` 忙的目录，首轮即跳过，不持 `spread.lock` 空等，也不把 `Busy` 写进 `catch_up_error`，留给下一条命令或下一轮处理程序。其中因瞬时锁（`CommandBusy` 或引用/`index.lock`/`branch.lock` 忙）跳过的目录不推进 `spread_seen`，避免要等到主干下次前进才跟上；被 `aigit-hold` 长时占着的目录照常推进 `spread_seen`，不反复铺主干。
+正有命令在跑（`CommandBusy`）、被 `aigit-hold` 占着、或遇到引用锁/`index.lock`/`branch.lock` 忙的目录，首轮即跳过（`index.lock` 短暂退避重试约 255ms 避开并发 `git status` 等短锁后仍忙再跳过），不持 `spread.lock` 空等，也不把 `Busy` 写进 `catch_up_error`，留给下一条命令或下一轮处理程序。其中因瞬时锁（`CommandBusy` 或引用/`index.lock`/`branch.lock` 忙）跳过的目录不推进 `spread_seen`，避免要等到主干下次前进才跟上；被 `aigit-hold` 长时占着的目录照常推进 `spread_seen`，不反复铺主干。
 
 **只在不碰这个目录自己的修改时才做。** 主干改到的文件里，只要有一个是这个目录自己也改了的，整个目录就都不动，一个文件也不更新。哪怕两边改的是不同的位置、`sync` 合得起来，也不动：agent 正在改的文件，不能在它不知道的时候变了内容。两边有冲突时同样不动。两边改成了一样的内容不算挡路。被 git 忽略的文件挡在主干新增文件的位置上时也不动（见上一小节）。
 
