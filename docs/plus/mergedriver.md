@@ -120,10 +120,10 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 
 ## 要内核知道的
 
-**内核记着合过的结果，按三棵树和合并规则认**（`core/merge.md`）。`install`、`uninstall` 写的驱动配置以及外部工具 `merge.aigit-mergedriver.tool` 都在 `merge.*` 里，改了之后下一条命令就会因 `merge_rules` 指纹变化扔掉记下的合并、重算冲突，多机同步的规则核对也能查出工具差异。内核合并要求 git 2.43 以上并用 `git --attr-source` 读对方树的 `.gitattributes`，主干 `.gitattributes` 里写的 `merge` 属性与 `info/attributes` 都算数。
+**内核记着合过的结果，按三棵树和合并规则认**（`../core/merge.md`）。`install`、`uninstall` 写的驱动配置以及外部工具 `merge.aigit-mergedriver.tool` 都在 `merge.*` 里，改了之后下一条命令就会因 `merge_rules` 指纹变化扔掉记下的合并、重算冲突，多机同步的规则核对也能查出工具差异。内核合并要求 git 2.43 以上并用 `git --attr-source` 读对方树的 `.gitattributes`，主干 `.gitattributes` 里写的 `merge` 属性与 `info/attributes` 都算数。
 
 ## 以后
 
-- lockfile、生成的代码、格式化这类，不在合并时解：在合并后的树上重新生成，经“别人替作者发了新版本”（`core/workdir.md`）交回去。
+- lockfile、生成的代码、格式化这类，不在合并时解：在合并后的树上重新生成，经“别人替作者发了新版本”（`../core/workdir.md`）交回去。
 - 和 `aigit-crosscheck` 分开：一个改合并结果、管假冲突，一个只提示、管漏掉的冲突，要能单独关掉（`../ideas.md` 的“想过、不做的”）。以后都用上语法树时可以共用一个解析的库。
 - 再跑几圈，看 `status` 里 `by_inserts`、`left` 的数和落地后测试坏了几次，再定要不要默认配一个外部工具。
