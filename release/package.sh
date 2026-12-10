@@ -10,6 +10,7 @@ VERSION=""
 TARGET=""
 OUT_DIR=""
 RELEASE_ROOT="${AIGIT_RELEASE_DIR:-$HOME/aigit-releases}"
+WITH_READFS=0
 DRY_RUN=0
 ALLOW_VERSION_MISMATCH=0
 
@@ -23,6 +24,7 @@ usage() {
                             支持 Linux（.tar.gz）、Windows（x86_64-pc-windows-gnu，.zip）、
                             macOS（aarch64-apple-darwin / x86_64-apple-darwin，需在 macOS 或配好交叉工具链）
   --out <目录>              输出目录（默认 ~/aigit-releases/<版本>/，可用 AIGIT_RELEASE_DIR 改根目录）
+  --with-readfs             把已冻结的 aigit-readfs 一并打进包（默认所有目标都不带；仅限 Linux 目标）
   --dry-run                 只打印打包计划，不编译、不写文件
   --allow-version-mismatch  允许 --version 与 Cargo.toml 版本不同（仅供测试）
   -h, --help                显示本说明
@@ -56,6 +58,10 @@ while [ $# -gt 0 ]; do
             [ $# -ge 2 ] || die "参数解析" "--out 缺少输出目录参数" "例如：--out ~/aigit-releases/0.1.0"
             OUT_DIR="$2"
             shift 2
+            ;;
+        --with-readfs)
+            WITH_READFS=1
+            shift
             ;;
         --dry-run)
             DRY_RUN=1
@@ -138,6 +144,12 @@ case "$TARGET" in
         ;;
 esac
 
+if [ "$WITH_READFS" -eq 1 ] && [ "$IS_LINUX" -eq 0 ]; then
+    die "检查参数" \
+        "--with-readfs 仅支持 Linux 目标，不能用于 $TARGET（aigit-readfs 依赖 Linux FUSE）" \
+        "请去掉 --with-readfs，或改用 Linux 目标（例如 --target x86_64-unknown-linux-gnu）"
+fi
+
 # 解析全部 workspace 可执行目标：每行 "<package>\t<bin>"。
 ALL_BINS="$(printf '%s' "$METADATA_JSON" | python3 -c '
 import json, sys
@@ -161,13 +173,27 @@ EXCLUDED_LINES=()
 
 while IFS=$'\t' read -r pkg bin; do
     [ -n "$pkg" ] || continue
-    if [ "$IS_LINUX" -eq 0 ] && [ "$pkg" = "aigit-readfs" ]; then
-        EXCLUDED_LINES+=("$bin (仅支持 Linux FUSE，此目标不包含)")
+    if [ "$pkg" = "aigit-readfs" ] && [ "$WITH_READFS" -eq 0 ]; then
+        if [ "$IS_LINUX" -eq 1 ]; then
+            EXCLUDED_LINES+=("$bin (默认不包含；Linux 目标如需带上请传 --with-readfs，或从源码编译)")
+        else
+            EXCLUDED_LINES+=("$bin (默认不包含；仅支持 Linux FUSE，此目标不可带入)")
+        fi
         continue
     fi
     INCLUDED_PKGS+=("$pkg")
     INCLUDED_BINS+=("$bin")
 done <<< "$ALL_BINS"
+
+if [ "$WITH_READFS" -eq 1 ]; then
+    found_readfs=0
+    for pkg in "${INCLUDED_PKGS[@]}"; do
+        if [ "$pkg" = "aigit-readfs" ]; then found_readfs=1; break; fi
+    done
+    [ "$found_readfs" -eq 1 ] || die "收集程序清单" \
+        "已指定 --with-readfs，但未在 workspace 中找到 aigit-readfs 可执行目标" \
+        "检查 Cargo.toml 的 workspace.members 是否包含 aigit-plus/aigit-readfs"
+fi
 
 [ "${#INCLUDED_BINS[@]}" -gt 0 ] || die "收集程序清单" "未在 workspace 成员中找到可打包的程序" "检查 Cargo.toml 的 workspace.members"
 

@@ -217,16 +217,11 @@ is_installed_ver() {
 
 atomic_switch_current() {
     ver="$1"; link="$INSTALL_ROOT/current"
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] 将原子切换符号链接：%s -> %s\n' "$link" "$ver"
-        return 0
-    fi
+    if [ "$DRY_RUN" -eq 1 ]; then printf '[dry-run] 将原子切换符号链接：%s -> %s\n' "$link" "$ver"; return 0; fi
     tmp_link="$INSTALL_ROOT/.current.tmp.$$"
     rm -f "$tmp_link"
     ln -s "$ver" "$tmp_link" || die "切换当前版本" "无法创建临时符号链接 $tmp_link" "检查 $INSTALL_ROOT 目录权限"
-    if mv -Tf "$tmp_link" "$link" 2>/dev/null; then
-        return 0
-    fi
+    if mv -Tf "$tmp_link" "$link" 2>/dev/null; then return 0; fi
     # macOS BSD mv 不支持 -T，改用 python3 os.replace 保持原子替换；最后退回 ln -sfn。
     if command -v python3 >/dev/null 2>&1; then
         python3 -c 'import os,sys; os.replace(sys.argv[1], sys.argv[2])' "$tmp_link" "$link" \
@@ -235,6 +230,23 @@ atomic_switch_current() {
         rm -f "$tmp_link"
         ln -sfn "$ver" "$link" || die "切换当前版本" "更新符号链接 $link 失败" "检查 $INSTALL_ROOT 目录权限"
     fi
+}
+
+list_removed_bins() {
+    _rb_old="$1"; _rb_new="$2"; _rb_out=""
+    [ -n "$_rb_old" ] && [ -d "$_rb_old" ] && [ -d "$_rb_new" ] || return 0
+    for _rb_f in "$_rb_old"/*; do
+        [ -f "$_rb_f" ] || [ -L "$_rb_f" ] || continue
+        _rb_name="$(basename "$_rb_f")"
+        [ -e "$_rb_new/$_rb_name" ] || [ -L "$_rb_new/$_rb_name" ] || _rb_out="${_rb_out:+$_rb_out、}$_rb_name"
+    done
+    printf '%s' "$_rb_out"
+}
+
+report_removed_bins() {
+    [ -n "$3" ] || return 0
+    if [ "$1" = "$2" ]; then printf '重装后的版本 %s 不包含原目录中的程序：%s（已随旧目录换下，未留在 current/bin）。\n' "$2" "$3"
+    else printf '版本 %s 不包含上一版 %s 中的程序：%s（已随旧版换下，未留在 current/bin）。\n' "$2" "$1" "$3"; fi
 }
 
 write_filtered_history() {
@@ -279,17 +291,11 @@ prune_old_versions() {
     for v in $ordered; do
         count=$((count + 1))
         if [ "$count" -gt "$KEEP" ]; then
-            if [ "$DRY_RUN" -eq 1 ]; then
-                printf '[dry-run] 将清理旧版本：%s（保留最近 %s 个版本）\n' "$INSTALL_ROOT/$v" "$KEEP"
-            else
-                printf '清理旧版本：%s（保留最近 %s 个版本）\n' "$INSTALL_ROOT/$v" "$KEEP"
-                rm -rf "${INSTALL_ROOT:?}/$v"
-            fi
+            if [ "$DRY_RUN" -eq 1 ]; then printf '[dry-run] 将清理旧版本：%s（保留最近 %s 个版本）\n' "$INSTALL_ROOT/$v" "$KEEP"
+            else printf '清理旧版本：%s（保留最近 %s 个版本）\n' "$INSTALL_ROOT/$v" "$KEEP"; rm -rf "${INSTALL_ROOT:?}/$v"; fi
         fi
     done
-    if [ "$DRY_RUN" -eq 0 ] && [ -f "$hist" ]; then
-        write_filtered_history "" ""
-    fi
+    if [ "$DRY_RUN" -eq 0 ] && [ -f "$hist" ]; then write_filtered_history "" ""; fi
 }
 
 detect_shell_rc() {
@@ -391,31 +397,30 @@ if [ "$ROLLBACK" -eq 1 ]; then
     fi
     [ -n "$prev" ] || die "退回版本" "没有可退回的上一版本（当前版本：$cur）" "如需切换其他已装版本，请运行 --version <版本号>"
     if [ "$DRY_RUN" -eq 1 ]; then
-        printf '[dry-run] 将从版本 %s 退回到上一版 %s\n' "$cur" "$prev"
-        atomic_switch_current "$prev"
-        exit 0
+        printf '[dry-run] 将从版本 %s 退回到上一版 %s\n' "$cur" "$prev"; atomic_switch_current "$prev"; exit 0
     fi
+    removed_bins="$(list_removed_bins "$INSTALL_ROOT/$cur/bin" "$INSTALL_ROOT/$prev/bin")"
     atomic_switch_current "$prev"
     if [ -f "$hist" ]; then write_filtered_history "$cur" ""; fi
     printf '已从 %s 退回到 %s（%s/current -> %s）。\n' "$cur" "$prev" "$INSTALL_ROOT" "$prev"
+    report_removed_bins "$cur" "$prev" "$removed_bins"
     exit 0
 fi
 
 # 路径二：仅指定 --version 且该版本已安装（无 --from、无 --force）
 if [ -z "$FROM" ] && [ -n "$REQ_VERSION" ] && [ "$FORCE" -eq 0 ] && is_installed_ver "$REQ_VERSION"; then
     cur="$(current_version || true)"
-    if [ "$cur" = "$REQ_VERSION" ]; then
-        printf '版本 %s 已是当前版本，无需改动。\n' "$REQ_VERSION"
-        ensure_path; exit 0
-    fi
+    if [ "$cur" = "$REQ_VERSION" ]; then printf '版本 %s 已是当前版本，无需改动。\n' "$REQ_VERSION"; ensure_path; exit 0; fi
     if [ "$DRY_RUN" -eq 1 ]; then
         printf '[dry-run] 版本 %s 已安装在 %s/%s，将直接切换（不重新下载）\n' "$REQ_VERSION" "$INSTALL_ROOT" "$REQ_VERSION"
         atomic_switch_current "$REQ_VERSION"; ensure_path; exit 0
     fi
+    removed_bins=""; if [ -n "$cur" ]; then removed_bins="$(list_removed_bins "$INSTALL_ROOT/$cur/bin" "$INSTALL_ROOT/$REQ_VERSION/bin")"; fi
     atomic_switch_current "$REQ_VERSION"
     write_filtered_history "" "$REQ_VERSION"
     ensure_path
     printf '已切换到已安装版本 %s。\n' "$REQ_VERSION"
+    report_removed_bins "$cur" "$REQ_VERSION" "$removed_bins"
     exit 0
 fi
 
@@ -557,12 +562,15 @@ for f in "$EXTRACTED_ROOT/bin"/*; do
     if [ -f "$f" ]; then chmod 0755 "$f"; fi
 done
 
+PREV_VER="$cur"
+REMOVED_BINS=""
 DEST_DIR="$INSTALL_ROOT/$VERSION"
 if [ -d "$DEST_DIR" ]; then
     if [ "$FORCE" -eq 1 ]; then
         BACKUP_DIR="$INSTALL_ROOT/.old-${VERSION}.$$"
         mv "$DEST_DIR" "$BACKUP_DIR" || die "替换版本目录" "无法移走旧的 $DEST_DIR" "检查权限"
         if mv "$EXTRACTED_ROOT" "$DEST_DIR"; then
+            if [ "$PREV_VER" = "$VERSION" ]; then REMOVED_BINS="$(list_removed_bins "$BACKUP_DIR/bin" "$DEST_DIR/bin")"; fi
             rm -rf "$BACKUP_DIR"
         else
             mv "$BACKUP_DIR" "$DEST_DIR" 2>/dev/null || true
@@ -574,6 +582,7 @@ if [ -d "$DEST_DIR" ]; then
 else
     mv "$EXTRACTED_ROOT" "$DEST_DIR" || die "写入版本目录" "无法将解压结果移到 $DEST_DIR" "检查目录权限"
 fi
+if [ -n "$PREV_VER" ] && [ "$PREV_VER" != "$VERSION" ]; then REMOVED_BINS="$(list_removed_bins "$INSTALL_ROOT/$PREV_VER/bin" "$DEST_DIR/bin")"; fi
 
 # 5. 原子切换 current、记历史、清理多余旧版本、更新 PATH
 atomic_switch_current "$VERSION"
@@ -582,6 +591,5 @@ prune_old_versions "$VERSION"
 ensure_path
 
 printf '已安装 aigit %s 到 %s（current -> %s）。\n' "$VERSION" "$DEST_DIR" "$VERSION"
-if [ -d "$DEST_DIR/hosts" ]; then
-    printf '各家宿主插件包位于：%s/current/hosts/\n' "$INSTALL_ROOT"
-fi
+report_removed_bins "$PREV_VER" "$VERSION" "$REMOVED_BINS"
+if [ -d "$DEST_DIR/hosts" ]; then printf '各家宿主插件包位于：%s/current/hosts/\n' "$INSTALL_ROOT"; fi

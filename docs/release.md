@@ -1,6 +1,6 @@
 # 稳定版：版本号、打包、安装与退回
 
-新机器上不用装 Rust，一条命令装好 `aigit` 和 `aigit-plus` 全部插件；升级和退回各一条命令，重启不丢，正在运行的旧进程不受影响。
+新机器上不用装 Rust，一条命令装好 `aigit` 和 `aigit-plus` 默认插件；升级和退回各一条命令，重启不丢，正在运行的旧进程不受影响。
 
 ## 什么主干能定为稳定版
 
@@ -40,8 +40,11 @@
 ## 打包（`release/package.sh`）
 
 ```sh
-# 打包本机 Linux 版，默认输出到 ~/aigit-releases/<版本>/
+# 打包本机 Linux 版，默认输出到 ~/aigit-releases/<版本>/（默认不含 aigit-readfs）
 release/package.sh --target x86_64-unknown-linux-gnu
+
+# 如需在 Linux 包里一并带上已冻结的 aigit-readfs
+release/package.sh --target x86_64-unknown-linux-gnu --with-readfs
 
 # 交叉打包 Windows 版，同样落到 ~/aigit-releases/<版本>/
 release/package.sh --target x86_64-pc-windows-gnu
@@ -51,20 +54,20 @@ release/package.sh --dry-run
 ```
 
 - **默认输出位置**：不给 `--out` 时默认输出到 `~/aigit-releases/<版本>/`（可用 `AIGIT_RELEASE_DIR` 改根目录，或用 `--out <目录>` 直接指定目录），压缩包和 `.sha256` 并排放。
-- **动态程序清单**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；后续加入 workspace 的插件（如 `aigit-setup`）自动进入发行包。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。
+- **动态程序清单与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；后续加入 workspace 的插件（如 `aigit-setup`）自动进入发行包。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
 - **产物**：输出 `aigit-<版本>-<目标>.tar.gz`（Windows 为 `.zip`）及同目录的 `<压缩包>.sha256`。
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 下包含：
   - `bin/`：当前平台适用的全部可执行程序；
   - `hosts/`：照 `aigit-plus/aigit-agent/hosts/` 原样带上的各家宿主插件包（`agy/`、`claude/`、`codex/`、`dsh/`，含隐藏配置目录）；
-  - `RELEASE.txt`：版本号、提交号、目标平台、包含与排除的程序清单及安装提示。
+  - `RELEASE.txt`：版本号、提交号、目标平台、包含与排除的程序清单（含未带原因及 `--with-readfs` 说明）及安装提示。
 
 各目标平台情况：
 
 | 目标平台 | 包格式 | 排除的程序与说明 |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | `.tar.gz` | 无排除，包含全部 workspace 程序；本机 Linux/WSL 直接编译 |
-| `x86_64-pc-windows-gnu` | `.zip` | 排除 `aigit-readfs`（依赖 Linux FUSE，在 Windows 上只报 `unsupported`）；Linux/WSL 下经 mingw-w64 交叉编译 |
-| `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 排除 `aigit-readfs`；脚本保留目标参数，Linux/WSL 机器无法编译，需在 macOS 上或配好交叉 SDK 的环境构建 |
+| `x86_64-unknown-linux-gnu` | `.tar.gz` | 默认排除 `aigit-readfs`（已冻结，传 `--with-readfs` 可带入）；本机 Linux/WSL 直接编译 |
+| `x86_64-pc-windows-gnu` | `.zip` | 默认排除 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；Linux/WSL 下经 mingw-w64 交叉编译 |
+| `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 默认排除 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；脚本保留目标参数，Linux/WSL 机器无法编译，需在 macOS 上或配好交叉 SDK 的环境构建 |
 
 ## 安装、升级与退回（`release/install.sh`、`release/install.ps1`）
 
@@ -113,6 +116,7 @@ Windows PowerShell 对应使用 `release\install.ps1`（默认从 `~\aigit-relea
 - **PATH 配置**：Linux/macOS 首次安装把 `~/.local/aigit/current/bin` 同时写进交互 shell 启动文件（`~/.bashrc`、`~/.zshrc` 或 fish 配置）和 `~/.profile`（登录 shell 与多数桌面会话读它；默认 shell 本身就是 `sh` 时只写 `~/.profile` 一处）；Windows 写用户 PATH。写入前明说改了哪个文件、加哪一行；重跑不重复加；传 `--no-modify-path` 两处都不改。
 - **图形界面与 IDE 宿主**：宿主（Claude Code、agy 等）通常从图形界面或 IDE 启动，装完要重新登录或重启宿主才看得到新的 PATH。宿主 hook 的命令照旧写 `aigit-agent`，不写绝对路径，安装包可以随时挪位置或切换版本。
 - **幂等与保留**：重跑同一版本不覆盖已有文件、不重复改 PATH；默认保留最近 3 个版本（`--keep N` 可调），多余的旧版本在新安装时自动清理。
+- **旧包删减程序的处理**：每个版本装在独立目录、`current` 整份原子切换（`--force` 整目录替换），从带 `aigit-readfs` 等程序的旧包升级到不再包含它们的新包时，旧程序随旧版本目录一起换下，不会留在 `current/bin` 混充新版，安装脚本也会在输出里列出已换下的程序名；若旧版本尚未清理，`--rollback` 仍可整份退回。
 - **升级与退回方式**：升级与退回都是重跑安装脚本（新版本打包进 `~/aigit-releases/<版本>/` 后再跑一次 `install.sh` 即升级，`--rollback` 退回上一版），不做 `aigit self-update` 命令。格式 1 的中心升级到这个版本：先用旧版程序确认队列没有未结束条目（`aigit queue ls`，排空或取消）并停掉所有在跑的 aigit 程序；再用新版程序在仓库里运行 `aigit init --upgrade --dry-run` 预演检查；确认无误后运行 `aigit init --upgrade`（自动在线留底到 `state.db.format1`、抄出命令行记号、单事务升级内核库并核对主干、撤掉旧版 `reference-transaction` 钩子、补齐 `aigit init` 并清理废弃配置；过渡代码删除条件见 `docs/core/storage.md`）。升级后若尚无新落地想退回：停掉所有 aigit 程序，删掉数据目录下的 `state.db-wal` 和 `state.db-shm`，把 `state.db.format1` 拷回 `state.db`，再换回旧版程序。
 - **失败说清**：任一步失败立即中止，输出卡在哪一步以及处理建议，不悄悄降级。
 

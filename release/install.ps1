@@ -213,20 +213,34 @@ function Switch-CurrentJunction {
     }
 }
 
+function Get-RemovedBins {
+    param([string]$OldBinDir, [string]$NewBinDir)
+    if (-not $OldBinDir -or -not (Test-Path -LiteralPath $OldBinDir -PathType Container) -or -not (Test-Path -LiteralPath $NewBinDir -PathType Container)) { return @() }
+    $removed = New-Object System.Collections.Generic.List[string]
+    foreach ($f in @(Get-ChildItem -LiteralPath $OldBinDir -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
+        if ($f -and -not (Test-Path -LiteralPath (Join-Path $NewBinDir $f.Name))) { $removed.Add($f.Name) }
+    }
+    return @($removed)
+}
+
+function Write-RemovedBinsNotice {
+    param([string]$OldVer, [string]$NewVer, [string[]]$Removed)
+    if (-not $Removed -or $Removed.Count -eq 0) { return }
+    $names = $Removed -join '、'
+    if ($OldVer -eq $NewVer) { Write-Host "重装后的版本 $NewVer 不包含原目录中的程序：$names（已随旧目录换下，未留在 current\bin）。" }
+    else { Write-Host "版本 $NewVer 不包含上一版 $OldVer 中的程序：$names（已随旧版换下，未留在 current\bin）。" }
+}
+
 function Read-History {
     param([string]$Root)
     $histFile = Join-Path $Root ".history"
-    if (-not (Test-Path -LiteralPath $histFile -PathType Leaf)) {
-        return @()
-    }
-    $lines = Get-Content -LiteralPath $histFile | Where-Object { $_.Trim() -ne "" }
-    return @($lines)
+    if (-not (Test-Path -LiteralPath $histFile -PathType Leaf)) { return @() }
+    return @(Get-Content -LiteralPath $histFile | Where-Object { $_.Trim() -ne "" })
 }
 
 function Write-History {
     param([string]$Root, [string[]]$Items)
-    $histFile = Join-Path $Root ".history"
-    $tmpFile = Join-Path $Root ".history.tmp.$PID"
+    $histFile = Join-Path $Root ".history"; $tmpFile = Join-Path $Root ".history.tmp.$PID"
     Set-Content -LiteralPath $tmpFile -Value ($Items -join "`n") -Encoding UTF8
     Move-Item -LiteralPath $tmpFile -Destination $histFile -Force
 }
@@ -234,51 +248,29 @@ function Write-History {
 function Push-History {
     param([string]$Root, [string]$Ver)
     $existing = @(Read-History $Root | Where-Object { $_ -ne $Ver -and (Test-InstalledVersion $Root $_) })
-    $existing += $Ver
-    Write-History $Root $existing
+    Write-History $Root ($existing + $Ver)
 }
 
 function Prune-OldVersions {
     param([string]$Root, [string]$CurrentVer)
     $ordered = New-Object System.Collections.Generic.List[string]
-    $addUnique = {
-        param([string]$v)
-        if ($v -and -not $ordered.Contains($v)) {
-            $ordered.Add($v)
-        }
-    }
+    $addUnique = { param([string]$v); if ($v -and -not $ordered.Contains($v)) { $ordered.Add($v) } }
     & $addUnique $CurrentVer
-    $hist = @(Read-History $Root)
-    [array]::Reverse($hist)
-    foreach ($v in $hist) {
-        if (Test-InstalledVersion $Root $v) {
-            & $addUnique $v
-        }
-    }
+    $hist = @(Read-History $Root); [array]::Reverse($hist)
+    foreach ($v in $hist) { if (Test-InstalledVersion $Root $v) { & $addUnique $v } }
     if (Test-Path -LiteralPath $Root) {
         Get-ChildItem -LiteralPath $Root -Directory | Sort-Object LastWriteTimeUtc -Descending | ForEach-Object {
-            if ($_.Name -ne "current" -and -not $_.Name.StartsWith(".") -and (Test-InstalledVersion $Root $_.Name)) {
-                & $addUnique $_.Name
-            }
+            if ($_.Name -ne "current" -and -not $_.Name.StartsWith(".") -and (Test-InstalledVersion $Root $_.Name)) { & $addUnique $_.Name }
         }
     }
-
     for ($i = $Keep; $i -lt $ordered.Count; $i++) {
-        $oldVer = $ordered[$i]
-        $oldDir = Join-Path $Root $oldVer
-        if ($DryRun) {
-            Write-Host "[dry-run] 将清理旧版本：$oldDir（保留最近 $Keep 个版本）"
-        } else {
-            Write-Host "清理旧版本：$oldDir（保留最近 $Keep 个版本）"
-            Remove-Item -LiteralPath $oldDir -Recurse -Force
-        }
+        $oldDir = Join-Path $Root $ordered[$i]
+        if ($DryRun) { Write-Host "[dry-run] 将清理旧版本：$oldDir（保留最近 $Keep 个版本）" }
+        else { Write-Host "清理旧版本：$oldDir（保留最近 $Keep 个版本）"; Remove-Item -LiteralPath $oldDir -Recurse -Force }
     }
-
     if (-not $DryRun) {
         $kept = @(Read-History $Root | Where-Object { Test-InstalledVersion $Root $_ })
-        if ($kept.Count -gt 0) {
-            Write-History $Root $kept
-        }
+        if ($kept.Count -gt 0) { Write-History $Root $kept }
     }
 }
 
@@ -377,35 +369,31 @@ if ($Rollback) {
         Fail-Step "退回版本" "没有可退回的上一版本（当前版本：$cur）" "如需切换其他已装版本，请使用 -Version <版本号>"
     }
     if ($DryRun) {
-        Write-Host "[dry-run] 将从版本 $cur 退回到上一版 $prev"
-        Switch-CurrentJunction $InstallDir $prev
-        exit 0
+        Write-Host "[dry-run] 将从版本 $cur 退回到上一版 $prev"; Switch-CurrentJunction $InstallDir $prev; exit 0
     }
+    $removedBins = @(Get-RemovedBins (Join-Path (Join-Path $InstallDir $cur) "bin") (Join-Path (Join-Path $InstallDir $prev) "bin"))
     Switch-CurrentJunction $InstallDir $prev
     $nextHist = @(Read-History $InstallDir | Where-Object { $_ -ne $cur -and (Test-InstalledVersion $InstallDir $_) })
     Write-History $InstallDir $nextHist
     Write-Host "已从 $cur 退回到 $prev（$InstallDir\current -> $prev）。"
+    Write-RemovedBinsNotice $cur $prev $removedBins
     exit 0
 }
 
 # 路径二：仅指定 -Version 且该版本已安装
 if (-not $From -and $ReqVersion -and -not $Force -and (Test-InstalledVersion $InstallDir $ReqVersion)) {
     $cur = Get-CurrentVersion $InstallDir
-    if ($cur -eq $ReqVersion) {
-        Write-Host "版本 $ReqVersion 已是当前版本，无需改动。"
-        Ensure-UserPath $InstallDir
-        exit 0
-    }
+    if ($cur -eq $ReqVersion) { Write-Host "版本 $ReqVersion 已是当前版本，无需改动。"; Ensure-UserPath $InstallDir; exit 0 }
     if ($DryRun) {
         Write-Host "[dry-run] 版本 $ReqVersion 已安装在 $InstallDir\$ReqVersion，将直接切换（不重新下载）"
-        Switch-CurrentJunction $InstallDir $ReqVersion
-        Ensure-UserPath $InstallDir
-        exit 0
+        Switch-CurrentJunction $InstallDir $ReqVersion; Ensure-UserPath $InstallDir; exit 0
     }
+    $removedBins = if ($cur) { @(Get-RemovedBins (Join-Path (Join-Path $InstallDir $cur) "bin") (Join-Path (Join-Path $InstallDir $ReqVersion) "bin")) } else { @() }
     Switch-CurrentJunction $InstallDir $ReqVersion
     Push-History $InstallDir $ReqVersion
     Ensure-UserPath $InstallDir
     Write-Host "已切换到已安装版本 $ReqVersion。"
+    Write-RemovedBinsNotice $cur $ReqVersion $removedBins
     exit 0
 }
 
@@ -564,6 +552,7 @@ try {
         exit 0
     }
 
+    $removedBins = @()
     $destDir = Join-Path $InstallDir $finalVer
     if (Test-Path -LiteralPath $destDir) {
         if ($Force) {
@@ -571,6 +560,7 @@ try {
             Move-Item -LiteralPath $destDir -Destination $backup -Force
             try {
                 Move-Item -LiteralPath $extractedRoot -Destination $destDir -Force
+                if ($cur -eq $finalVer) { $removedBins = @(Get-RemovedBins (Join-Path $backup "bin") (Join-Path $destDir "bin")) }
                 Remove-Item -LiteralPath $backup -Recurse -Force
             } catch {
                 try { Move-Item -LiteralPath $backup -Destination $destDir -Force } catch {}
@@ -582,6 +572,7 @@ try {
     } else {
         Move-Item -LiteralPath $extractedRoot -Destination $destDir -Force
     }
+    if ($cur -and $cur -ne $finalVer) { $removedBins = @(Get-RemovedBins (Join-Path (Join-Path $InstallDir $cur) "bin") (Join-Path $destDir "bin")) }
 
     # 5. 切换目录联接、记历史、清理旧版本、配置 PATH
     Switch-CurrentJunction $InstallDir $finalVer
@@ -590,6 +581,7 @@ try {
     Ensure-UserPath $InstallDir
 
     Write-Host "已安装 aigit $finalVer 到 $destDir（current -> $finalVer）。"
+    Write-RemovedBinsNotice $cur $finalVer $removedBins
     if (Test-Path -LiteralPath (Join-Path $destDir "hosts") -PathType Container) {
         Write-Host "各家宿主插件包位于：$InstallDir\current\hosts\"
     }

@@ -20,7 +20,7 @@
 
 **自动分块（负责人 2026-12-07 定的，分两步，均已实现）。** 每块依赖哪些文件不用手写，由两样拼起来：依赖图上，从这块测试的代码一路引用下去的文件（见 `graph.md`）；这块测试以前真跑起来时读过的文件（运行时读集）。第一步只核对；第二步由 `aigit-test.autoBlocks`（默认 `false`）打开，自动选块并进缓存键。
 
-- **读集。** 装了 `aigit-readfs`、`aigit-readfs check` 说这台机器能挂时，需要记读集的命名块经 `aigit-readfs run --dir <测试目录> --out <json> -- sh -c <命令>` 跑（二分、确认时也是），只经它的命令和 JSON 来往。默认（`autoBlocks = false`）只对配了 `paths` 的命名块挂挂载；打开 `autoBlocks = true` 后，所有命名块（含未配 `paths` 的）都记读集，`aigit-test.cmd`（`@all`）按整棵树算、仍直接原样跑，免付挂载开销。读集取 `read` 和 `stat`（构建缓存命中时源码只在 `stat` 里），只留主干树里有的文件；`missing` 里在树里某个目录下的路径也记下（以后出现了会触发重测并使缓存键失效）。存在 `state.db` 的 `read_sets` 里，块通过后记下 `read_set_at`，平时按块只增不减（一次运行看到的可能不全，少读了不删）；`aigit test run --fresh` 或定期干净重跑通过时会用当次记录替换该块的读集（关闭 `readSet` 或未装 `aigit-readfs` 时清空），让重构删掉的旧依赖不再长期残留。
+- **读集。** 稳定包默认不带 `aigit-readfs`（已冻结，见 `readfs.md` 与 `../release.md`；Linux 如需使用，用 `release/package.sh --with-readfs` 打包或从源码编译）。没装 `aigit-readfs` 时（`ReadFs::probe()` 探不到，命令直接原样跑、不记读集）：`autoBlocks = false` 下只按手写 `paths` 选块并用依赖图核对；`autoBlocks = true` 下因各命名块没有通过时记下的读集，按冷启动安全退回全跑。装了 `aigit-readfs`、`aigit-readfs check` 说这台机器能挂时，需要记读集的命名块经 `aigit-readfs run --dir <测试目录> --out <json> -- sh -c <命令>` 跑（二分、确认时也是），只经它的命令和 JSON 来往。默认（`autoBlocks = false`）只对配了 `paths` 的命名块挂挂载；打开 `autoBlocks = true` 后，所有命名块（含未配 `paths` 的）都记读集，`aigit-test.cmd`（`@all`）按整棵树算、仍直接原样跑，免付挂载开销。读集取 `read` 和 `stat`（构建缓存命中时源码只在 `stat` 里），只留主干树里有的文件；`missing` 里在树里某个目录下的路径也记下（以后出现了会触发重测并使缓存键失效）。存在 `state.db` 的 `read_sets` 里，块通过后记下 `read_set_at`，平时按块只增不减（一次运行看到的可能不全，少读了不删）；`aigit test run --fresh` 或定期干净重跑通过时会用当次记录替换该块的读集（关闭 `readSet` 或未装 `aigit-readfs` 时清空），让重构删掉的旧依赖不再长期残留。
 - **挂不上就跳过。** 没装、`check` 不过（没有 FUSE、别的系统）、`aigit-test.readSet` 设成 `false`：命令照原样跑，不记读集，只核对依赖图。`check` 过了、真挂的时候却挂不上（`unsupported`、`mount`、`busy`，命令没跑）：这一次照原样再跑一遍，这次测试里不再试。命令跑了但没给出记录（超时被杀、卸不掉）：通过和超时照算；失败的照原样再跑一遍，免得把它自己的错算成测试失败。
 - **依赖图。** 从这块手写的 `paths` 在主干树里匹配到的文件出发（`autoBlocks = true` 时同时从该块读集里存在的文件出发），沿引用一路走下去；改动前（上次测的主干）、改动后（这次测的主干）两张图都走，合起来。按名字对引用会连到别的包里的同名定义，在本仓库上从一个测试文件走下去几乎走遍整个仓库（343 个能解析的文件走到 330 个），所以只在同一个包里走（`Graph::transitive_dependencies_in_package`：包是离文件最近的、放着 `Cargo.toml`、`package.json`、`pyproject.toml` 或 `setup.py` 的目录）。跨包的依赖靠读集补。`aigit-test.graphCheck` 设成 `false` 就不看图。
 - **第一步报警（`autoBlocks = false`）。** 一块真跑了（不是复用结果）之后核对一次：读集里、图上走得到的文件，主干树里有、却不在这块的 `paths` 和 `aigit-test.global` 里的，记在 `state.db` 的 `uncovered` 里，`aigit test status` 的 `alarms` 里每块一条 `uncovered` 警报（`files` 列出每个文件的 `path`、`source`（`read`、`graph` 或 `read+graph`）、`since`），由 `aigit status` 汇总。配置补上了，下一次看 `status` 警报就没了，不用重跑。只报警，不改选块、不改缓存键。打开 `autoBlocks = true` 后依赖已自动纳入，不再报 `uncovered`。
@@ -97,7 +97,7 @@
 | `aigit-test.dir` | `<AIGIT_DIR>/test/work` | 固定测试检出目录，保留未跟踪构建缓存供复用；相对路径按主仓库根目录算（裸仓库按公共目录算），各工作目录与后台进程一致 |
 | `aigit-test.alarmAfter` | `3` | 块失败后，再经过多少次仍失败的主干测试触发警报 |
 | `aigit-test.goneDays` | `14` | `tests_gone` 警报在 `status` 里自动保留的天数 |
-| `aigit-test.readSet` | `true` | 装了 `aigit-readfs` 且能挂时，经它跑块命令、记读集 |
+| `aigit-test.readSet` | `true` | 装了 `aigit-readfs` 且能挂时，经它跑块命令、记读集（稳定包默认不带 `aigit-readfs`；没装时直接原样跑，`autoBlocks` 下退回全跑） |
 | `aigit-test.graphCheck` | `true` | 沿依赖图核对块的 `paths`（`autoBlocks = true` 时同时纳入自动依赖集并检出 `unknown` 文件） |
 | `aigit-test.autoBlocks` | `false` | 自动分块第 2 步开关：按手写 `paths` ∪ 读集（含 `missing`）∪ 依赖图自动选块、算缓存键 |
 | `aigit-test.readSetRefreshDays` | `7` | `autoBlocks` 开启时，距上次读集刷新超过多少天触发一次干净构建全量重跑（`0` 关闭） |

@@ -1,5 +1,7 @@
 # aigit-readfs：透明的读文件记录层
 
+> 现状（2026-12-10 负责人定）：留着、不再投入、稳定包默认不装。代码、测试和文档留在仓库里照常编、照常测；要用就用 `release/package.sh --with-readfs`（仅 Linux）打的包，或自己从源码编；出了错只修会影响别的部分的。
+
 把一个目录原样挂到一个临时挂载点，在挂载点里读写都照穿到原目录，只记下碰过哪些文件。它是写时复制工作目录的第一步（见 `../ideas.md`），第二步的分层和写时复制也做在它上面（`aigit-readfs cow`，见 `cow/README.md`）；它也是 `aigit-test` 运行时读集的来源（见 `test.md` 的“自动分块”，已接上）。
 
 先只做 Linux（FUSE）。代码在 `aigit-plus/aigit-readfs`：一个库，一个命令 `aigit-readfs`。它不依赖内核代码；照穿模式（`run`）和底层 `cow` 命令可独立使用，`cow connect` 与 `cow follow` 经外部命令和 JSON 与 `aigit` 来往。

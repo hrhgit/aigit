@@ -7,7 +7,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 **这一层不另起 AI。** 只把话交给已经在跑的 agent；要另派一个 AI 去做的事（比如替作者解冲突）
 不在这里。
 
-**一个安装包，几个插件。** aigit-plus 是安装包的名字，一次把下面的插件都装上。
+**一个安装包，几个插件。** aigit-plus 是安装包的名字，一次把默认包含的插件都装上（已冻结的 `aigit-readfs` 默认不装，见下表）。
 用的时候没有 `aigit plus` 这条命令：每个插件是自己的程序 `aigit-<名字>`，有自己的命令
 （`aigit <名字> …`）、自己的 `install` 和 `uninstall`，互不依赖，单装、单拿掉都行。
 它们只经 `docs/plugins/README.md` 的接口和 aigit 来往，不改内核。
@@ -15,6 +15,21 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 公用的仓库发现、读 git 配置、调 aigit、经 `aigit plugin add|remove` 登记 `aigit.onEvent`、
 跨平台进程/套接字原语、命令行选项和出错格式放在库 `aigit-plugin-kit` 里，编进各插件，
 插件仍各自运行、互不依赖。
+
+## 插件清单
+
+| 插件 | 做什么 | 默认安装 | 文档 |
+|---|---|---|---|
+| `aigit-agent` | 接各家 agent 宿主，记版本、送话、在边界落地 | 是 | `agent/README.md` |
+| `aigit-test` | 落地之后测主干，坏了二分归因并通知作者 | 是 | `test.md` |
+| `aigit-bigfile` | 大文件和热点文件：给规范、提醒、列热点、出拆分任务 | 是 | `bigfile.md` |
+| `aigit-crosscheck` | 提前发现不碰同一个文件的冲突 | 是 | `crosscheck.md` |
+| `aigit-graph` | 共用代码依赖图 | 是 | `graph.md` |
+| `aigit-mergedriver` | 合并驱动，解掉两边在同一处各插几行的假冲突 | 是 | `mergedriver.md` |
+| `aigit-setup` | 一键初始化中心、安装各插件并接入宿主 hook | 是 | `setup.md` |
+| `aigit-web` | 网页总览与操作入口 | 是 | `web.md` |
+| `aigit-readfs` | 透明读记录层与写时复制工作目录（仅 Linux，已冻结、不再投入；需 `--with-readfs` 打包或自己编） | 默认不装 | `readfs.md`、`cow/README.md` |
+| `aigit-upstream` | 多机同步（已停用，重做前不编、不测、不打包；重做方案见 `../multi/README.md`） | 已停用 | `upstream/README.md` |
 
 ## 一圈怎么转
 
