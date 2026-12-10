@@ -74,7 +74,7 @@ pub fn stream(session: &mut CenterSession) -> Result<()> {
             continue;
         }
         let said = parse(&line).and_then(|req| {
-            let center = session.prepare()?;
+            let center = session.prepare_for_request(&req)?;
             let r = answer(center, &req);
             center.done();
             r

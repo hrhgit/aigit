@@ -109,6 +109,21 @@ impl CenterSession {
     /// On the first call (single command or first stream line), all checks run.
     /// On subsequent calls in a stream, only parts whose stamps changed are redone.
     pub fn prepare(&mut self) -> Result<&Center> {
+        self.prepare_inner(true)
+    }
+
+    /// Prepare the center for a raw `aigit request` call.
+    ///
+    /// Only `op: "changes"` runs `workdir::close_gone` (which queries `op: "changes"`
+    /// and therefore reconciles `refs/aigit/main`). Other requests — especially
+    /// non-reconciling `op: "queue"` and atomic `QueueV3` transitions — must not
+    /// have `reconcile()` triggered before they run.
+    pub fn prepare_for_request(&mut self, req: &serde_json::Value) -> Result<&Center> {
+        let run_close_gone = req.get("op").and_then(serde_json::Value::as_str) == Some("changes");
+        self.prepare_inner(run_close_gone)
+    }
+
+    fn prepare_inner(&mut self, run_close_gone: bool) -> Result<&Center> {
         if let Some(center) = self.center.as_ref() {
             if platform::file_identity(&center.dir.join("state.db")) != self.db_id {
                 self.reset();
@@ -142,6 +157,7 @@ impl CenterSession {
             let center = self.center.as_ref().expect("opened center");
             self.on_event_names = load_on_event_names(center);
             self.config_stamp = Some(cur_cfg);
+            self.worktree_stamp = None;
         }
 
         let center = self.center.as_ref().expect("opened center");
@@ -151,9 +167,14 @@ impl CenterSession {
         } else {
             Some(read_main_stamp(center))
         };
-        let cur_wt = read_worktree_stamp(center);
         let main_changed = first || config_changed || self.main_stamp != cur_main;
-        let wt_changed = first || config_changed || self.worktree_stamp.as_ref() != Some(&cur_wt);
+        let (cur_wt, wt_changed) = if run_close_gone {
+            let cur_wt = read_worktree_stamp(center);
+            let changed = self.worktree_stamp.as_ref() != Some(&cur_wt);
+            (Some(cur_wt), changed)
+        } else {
+            (None, false)
+        };
 
         if main_changed || wt_changed {
             let mode = if self.background {
@@ -170,7 +191,9 @@ impl CenterSession {
             }
             self.main_stamp = Some(read_main_stamp(center));
         }
-        if wt_changed {
+        if let Some(cur_wt) = cur_wt
+            && wt_changed
+        {
             if let Err(e) = workdir::close_gone(center) {
                 eprintln!("aigit: 没能结束工作目录已经不在的改动：{}", e.message);
             }

@@ -481,7 +481,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let mut input = String::new();
             std::io::stdin().read_to_string(&mut input)?;
             let req = request_cmd::parse(&input)?;
-            let center = session.prepare()?;
+            let center = session.prepare_for_request(&req)?;
             out(request_cmd::answer(center, &req)?, "")
         }
         Cmd::MainHook => unreachable!("handled before nested check"),
