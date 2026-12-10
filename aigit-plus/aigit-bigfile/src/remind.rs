@@ -162,14 +162,6 @@ pub fn update(
     look: &Look,
     dirs: &mut DirCache,
 ) {
-    // 过渡清理旧单键 `aigit-bigfile`。
-    if let Some(old) = rec.notice.take()
-        && old.sent
-        && let Some(dir) = rec.dir.as_deref()
-    {
-        aigit::clear(repo, dir, aigit::KEY);
-    }
-
     let gone_splits: Vec<String> = rec
         .live_splits()
         .filter(|(p, _)| !look.crossed.contains_key(*p) && !look.grown.contains_key(*p))
@@ -437,17 +429,12 @@ pub fn split_on_land(
     }
 }
 
-/// 改动结束：撤掉所有按文件的附注（含过渡旧单键）。
+/// 改动结束：撤掉所有按文件的附注。
 /// 为撑过上限插的话留着：文件进了主干还超，正该由刚写它的这个 agent 收尾前拆开。
 pub fn closed(repo: &Repo, rec: &ChangeRec) {
     let Some(dir) = rec.dir.as_deref() else {
         return;
     };
-    if let Some(n) = &rec.notice
-        && n.sent
-    {
-        aigit::clear(repo, dir, aigit::KEY);
-    }
     for (path, n) in &rec.notices {
         if n.sent {
             aigit::clear(repo, dir, &aigit::notice_key(path));

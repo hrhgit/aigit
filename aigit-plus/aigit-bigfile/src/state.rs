@@ -14,7 +14,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const FILE: &str = "state.json";
 const LOCK: &str = "state.lock";
 const LOCK_TIMEOUT: Duration = Duration::from_secs(30);
@@ -45,19 +45,13 @@ pub struct ChangeRec {
     pub paths: BTreeSet<String>,
     /// 上次找到的工作目录。
     pub dir: Option<String>,
-    /// 过渡兼容旧单键 `aigit-bigfile`：升级后在下次更新或改动关闭时发一次 `--clear` 清空。
-    /// 删除条件：所有部署迁移到按文件键 `aigit-bigfile:notice:<path>` 并跑过至少一轮事件后可删除。
-    #[serde(default)]
-    pub notice: Option<Notice>,
     /// 按文件独立键（`aigit-bigfile:notice:<path>`）的附注，避免一行波动刷屏与跨文件重发。
-    #[serde(default)]
     pub notices: BTreeMap<String, Notice>,
     /// 撑过上限的文件：路径 → 行数和上限。
     pub crossed: BTreeMap<String, (u64, u64)>,
     /// 为撑过上限插过话的文件（每个文件只插一次），和插的话。
     pub splits: BTreeMap<String, Notice>,
     /// 改动关掉的时间。关掉的只为还挂着的插话才还记着：文件降到上限以内时撤掉它，没交出去的给 `status` 看。
-    #[serde(default)]
     pub closed: Option<i64>,
 }
 
@@ -79,15 +73,13 @@ impl ChangeRec {
 pub struct Notice {
     pub text: String,
     pub todo: bool,
-    #[serde(default)]
     pub paths: Vec<String>,
     /// 交给了 `aigit agent tell`。
     pub sent: bool,
     /// 没交出去的原因：`dir_gone`、`dir_unknown`、`no_agent`、`tell_failed` 或已撤回的 `cleared`。
     pub reason: Option<String>,
     pub since: i64,
-    /// 附注类别（`"crossed"` / `"grown"`），用于按 `(path, kind)` 判重；拆分任务和旧记录为 `None`。
-    #[serde(default)]
+    /// 附注类别（`"crossed"` / `"grown"`），用于按 `(path, kind)` 判重；拆分任务为 `None`。
     pub kind: Option<String>,
 }
 
@@ -232,8 +224,16 @@ fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
     };
     match serde_json::from_slice::<State>(&bytes) {
         Ok(s) if s.format == FORMAT => Ok((s, false)),
-        _ => {
+        other => {
             if quarantine {
+                let why = match other {
+                    Ok(s) => format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", s.format),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!(
+                    "aigit-bigfile: 状态文件 {} 无法读取（{why}），已移至 {FILE}.bad 并重建",
+                    path.display()
+                );
                 let _ = fs::rename(&path, repo.state_dir.join(format!("{FILE}.bad")));
             }
             Ok((fresh(Some(crate::now())), true))

@@ -1,4 +1,4 @@
-//! 名字命中的 `within` 分类、`summary.by_within` 计数与旧状态兼容。
+//! 名字命中的 `within` 分类与 `summary.by_within` 计数。
 //!
 //! 依赖图知道的文件（`.rs`、`.py`、`.ts`）只算代码里的名字，命中都是 `code`；注释、字符串的分类只在
 //! 图不知道的文件（这里用 `.c`、`.sh`）上按文本切时用到，所以这些例子放在那样的文件里。
@@ -6,7 +6,6 @@
 mod common;
 use common::Lab;
 use std::collections::HashMap;
-use std::fs;
 
 #[test]
 fn within_classifies_all_contexts_end_to_end() {
@@ -203,45 +202,4 @@ fn summary_by_within_tracks_tested_and_blamed_and_renders_text() {
     assert!(text.contains("code 1（测 1 / 怪 1）"), "{text}");
     assert!(text.contains("comment 1（测 1 / 怪 0）"), "{text}");
     assert!(text.contains("string 1（测 0 / 怪 0）"), "{text}");
-}
-
-#[test]
-fn legacy_state_without_within_reads_as_null() {
-    let lab = Lab::new("within-legacy");
-    let state_dir = lab.repo().join(".git/aigit/crosscheck");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::write(
-        state_dir.join("state.json"),
-        r#"{
-  "format": 1,
-  "hits": [
-    {
-      "kind": "name",
-      "rule": null,
-      "key": "old_helper",
-      "change": "1111111111111111",
-      "other": "2222222222222222",
-      "other_landed": false,
-      "at": {"file": "src/a.rs", "line": 1, "text": "old_helper();"},
-      "other_at": {"file": "src/lib.rs", "line": 0, "text": ""},
-      "first_seen": 100,
-      "last_seen": 100,
-      "active": true
-    }
-  ],
-  "checked_main": null,
-  "checked_at": null
-}"#,
-    )
-    .unwrap();
-
-    let st = lab.status();
-    assert_eq!(st["recovered"], false, "{st}");
-    let hits = st["hits"].as_array().unwrap();
-    assert_eq!(hits.len(), 1, "{st}");
-    assert!(hits[0]["within"].is_null(), "{st}");
-    assert_eq!(st["summary"]["hits"], 1, "{st}");
-    assert_eq!(st["summary"]["by_within"]["code"]["hits"], 0, "{st}");
-    assert_eq!(st["summary"]["by_within"]["comment"]["hits"], 0, "{st}");
-    assert_eq!(st["summary"]["by_within"]["string"]["hits"], 0, "{st}");
 }

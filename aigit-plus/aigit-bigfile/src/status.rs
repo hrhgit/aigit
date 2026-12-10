@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::files::lines_on;
 
-const SCAN_CACHE_FORMAT: u32 = 1;
+const SCAN_CACHE_FORMAT: u32 = 2;
 const SCAN_CACHE_FILE: &str = "scan-cache.json";
 static NEXT_CACHE_TMP: AtomicU64 = AtomicU64::new(0);
 
@@ -33,7 +33,6 @@ struct ScanCache {
     commit: String,
     config_key: String,
     big: BTreeMap<String, u64>,
-    #[serde(default)]
     checked: BTreeMap<String, Option<u64>>,
 }
 
@@ -296,13 +295,8 @@ pub fn collect(repo: &Repo) -> Result<Value> {
             .iter()
             .filter(|(_, n)| !n.sent)
             .map(|(p, n)| (aigit::notice_key(p), n));
-        let legacy = c
-            .notice
-            .iter()
-            .filter(|n| !n.sent)
-            .map(|n| (aigit::KEY.to_string(), n));
         let splits = c.kept_splits().map(|(p, n)| (aigit::split_key(p), n));
-        for (key, n) in per_file.chain(legacy).chain(splits) {
+        for (key, n) in per_file.chain(splits) {
             held.push(json!({
                 "change": id,
                 "dir": c.dir,

@@ -4,15 +4,14 @@ use crate::git::Repo;
 use aigit_plugin_kit::aigit;
 use serde_json::Value;
 
-/// 过渡兼容旧版单键；新版按文件拆成 `aigit-bigfile:notice:<路径>` 与 `aigit-bigfile:split:<路径>`。
-pub const KEY: &str = "aigit-bigfile";
+const KEY_PREFIX: &str = "aigit-bigfile";
 
 pub fn notice_key(path: &str) -> String {
-    format!("{KEY}:notice:{path}")
+    format!("{KEY_PREFIX}:notice:{path}")
 }
 
 pub fn split_key(path: &str) -> String {
-    format!("{KEY}:split:{path}")
+    format!("{KEY_PREFIX}:split:{path}")
 }
 
 /// 一个还开着、有未落地版本的改动。

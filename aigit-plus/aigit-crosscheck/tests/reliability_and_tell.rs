@@ -1,5 +1,5 @@
 //! #22（崩溃/损坏恢复/卸载清 todo、I/O 错误不洗白）、#23（实时配置问题/稳定 since/held/by_within/config 报错）
-//! 与 #29（按文件与 todo 分键、话术不泄露内部术语、旧单键过渡清理）集成测试。
+//! 与 #29（按文件与 todo 分键、话术不泄露内部术语）集成测试。
 
 mod common;
 use aigit_plugin_kit::aigit::MERGE_MAIN;
@@ -52,7 +52,7 @@ fn log_entries(lab: &Lab) -> Vec<String> {
 }
 
 #[test]
-fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
+fn per_file_keys_isolate_todo_from_note_and_omit_jargon() {
     let lab = Lab::new("tell-per-file");
     // 主干放两个函数：old_helper（将由在途改动删）和 landed_fn（将由先落地改动删）。
     let setup = lab.connect("setup");
@@ -90,23 +90,6 @@ fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
         "pub fn landed_fn() {}\npub fn keep_me() {}\n",
     );
     let c_open = lab.publish(&del_open);
-
-    // 预置旧版单键 state.json，验证升级时对旧键 `aigit-crosscheck` 发一次 --clear。
-    let state_dir = lab.repo().join(".git/aigit/crosscheck");
-    fs::create_dir_all(&state_dir).unwrap();
-    fs::write(
-        state_dir.join("state.json"),
-        serde_json::json!({
-            "format": 1,
-            "hits": [],
-            "checked_main": null,
-            "checked_at": null,
-            "told": [user.to_str().unwrap()],
-            "problems": []
-        })
-        .to_string(),
-    )
-    .unwrap();
 
     lab.check();
 
@@ -161,14 +144,6 @@ fn per_file_keys_isolate_todo_from_note_omit_jargon_and_clear_legacy() {
             );
         }
     }
-
-    // 过渡清理：旧单键 `aigit-crosscheck` 收到一次 --clear。
-    assert!(
-        entries
-            .iter()
-            .any(|e| e.contains("args=tell --key aigit-crosscheck --clear")),
-        "升级迁移后应清理旧单键：{entries:?}"
-    );
 }
 
 #[test]
@@ -255,10 +230,6 @@ fn corrupt_state_recovers_persists_flag_and_clears_orphan_todos() {
     assert!(
         log.contains("args=tell --key aigit-crosscheck:todo:src/orphan.rs --clear"),
         "损坏恢复应主动清理孤儿 todo 键：{log}"
-    );
-    assert!(
-        log.contains("args=tell --key aigit-crosscheck --clear"),
-        "损坏恢复应兜底清理旧单键：{log}"
     );
     let st_after = lab.status();
     assert_eq!(

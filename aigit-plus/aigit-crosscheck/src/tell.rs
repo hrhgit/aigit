@@ -13,10 +13,7 @@ use crate::{Result, names, signature, unique};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-/// 过渡兼容旧单键；升级后对残留目录发一次 `--clear`。
-/// 删除条件：所有部署迁移到按 `(文件, todo)` 分键并至少跑过一次 `check`/`uninstall` 后可删除。
-pub const LEGACY_KEY: &str = "aigit-crosscheck";
-
+const KEY_PREFIX: &str = "aigit-crosscheck:";
 const TODO_PREFIX: &str = "aigit-crosscheck:todo:";
 const NOTE_PREFIX: &str = "aigit-crosscheck:note:";
 const TODO_FALLBACK_KEY: &str = "aigit-crosscheck:todo";
@@ -33,7 +30,7 @@ pub fn note_key(path: &str) -> String {
     format!("{NOTE_PREFIX}{path}")
 }
 
-/// 从键里取回对应的文件路径；旧单键返回 `None`。
+/// 从键里取回对应的文件路径。
 fn key_file(key: &str) -> Option<&str> {
     if let Some(p) = key.strip_prefix(TODO_PREFIX) {
         Some(p)
@@ -89,7 +86,6 @@ pub fn sync(
     let (to_send, mut next_held) = build_desired(st, changes, &prev_held, now);
 
     let prev_told = st.told_keys.clone();
-    let prev_legacy = st.told.clone();
     // 崩溃安全：调外部 `agent tell` 前先把拟通知的 `(dir, key)` 落盘，断电后下次检查或卸载也能撤回。
     if !to_send.is_empty() {
         for item in &to_send {
@@ -103,7 +99,6 @@ pub fn sync(
 
     let mut next_told: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut desired_pairs: HashSet<(String, String)> = HashSet::new();
-    let mut failed_dirs: HashSet<String> = HashSet::new();
     let mut failed_file_groups: HashSet<(String, String)> = HashSet::new();
 
     for item in to_send {
@@ -124,7 +119,6 @@ pub fn sync(
                 next_told.entry(item.dir).or_default().insert(item.key);
             }
             Err(reason) => {
-                failed_dirs.insert(item.dir.clone());
                 failed_file_groups.insert((item.dir.clone(), item.path.clone()));
                 if prev_told
                     .get(&item.dir)
@@ -156,28 +150,19 @@ pub fn sync(
     clear_obsolete(
         repo,
         &prev_told,
-        &prev_legacy,
         quarantined,
         &desired_pairs,
-        &failed_dirs,
         &failed_file_groups,
         &mut next_told,
     );
-    st.told.clear();
     st.told_keys = next_told;
     st.held = next_held;
     Ok(())
 }
 
-/// 关闭开关或卸载插件时，撤掉全部已发提醒与过渡旧键；单次 `--clear` 失败且目录仍存在时保留重试。
+/// 关闭开关或卸载插件时，撤掉全部已发提醒；单次 `--clear` 失败且目录仍存在时保留重试。
 pub fn clear_all_told(repo: &Repo, st: &mut State, quarantined: bool) {
     let mut candidates = st.told_keys.clone();
-    for dir in st.told.drain(..) {
-        candidates
-            .entry(dir)
-            .or_default()
-            .insert(LEGACY_KEY.to_string());
-    }
     if quarantined {
         collect_orphan_keys(repo, &mut candidates);
     }
@@ -302,24 +287,15 @@ fn group_header(todo: bool, sources: &BTreeSet<String>) -> String {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn clear_obsolete(
     repo: &Repo,
     prev_told: &BTreeMap<String, BTreeSet<String>>,
-    prev_legacy: &[String],
     quarantined: bool,
     desired_pairs: &HashSet<(String, String)>,
-    failed_dirs: &HashSet<String>,
     failed_file_groups: &HashSet<(String, String)>,
     next_told: &mut BTreeMap<String, BTreeSet<String>>,
 ) {
     let mut candidates = prev_told.clone();
-    for dir in prev_legacy {
-        candidates
-            .entry(dir.clone())
-            .or_default()
-            .insert(LEGACY_KEY.to_string());
-    }
     if quarantined {
         collect_orphan_keys(repo, &mut candidates);
     }
@@ -329,10 +305,8 @@ fn clear_obsolete(
                 continue;
             }
             // 同文件替换通知（如 note 升级成 todo）失败时，保留旧提醒不误撤。
-            let keep_prior = match key_file(&key) {
-                Some(file) => failed_file_groups.contains(&(dir.clone(), file.to_string())),
-                None => failed_dirs.contains(&dir),
-            };
+            let keep_prior = key_file(&key)
+                .is_some_and(|file| failed_file_groups.contains(&(dir.clone(), file.to_string())));
             if keep_prior {
                 next_told.entry(dir.clone()).or_default().insert(key);
                 continue;
@@ -344,12 +318,9 @@ fn clear_obsolete(
     }
 }
 
-/// 损坏恢复时主动向 `aigit agent status` 和 `aigit dirs` 收集可能残留的本插件键。
+/// 损坏恢复时主动向 `aigit agent status` 收集可能残留的本插件键。
 fn collect_orphan_keys(repo: &Repo, out: &mut BTreeMap<String, BTreeSet<String>>) {
-    for (dir, key) in aigit::agent_held_keys(repo, LEGACY_KEY) {
+    for (dir, key) in aigit::agent_held_keys(repo, KEY_PREFIX) {
         out.entry(dir).or_default().insert(key);
-    }
-    for dir in aigit::known_dirs(repo) {
-        out.entry(dir).or_default().insert(LEGACY_KEY.to_string());
     }
 }

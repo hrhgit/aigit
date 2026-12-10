@@ -1,4 +1,4 @@
-//! #11（撤回 enqueued 过滤、行数波动不刷屏、旧单键过渡清理）、
+//! #11（撤回 enqueued 过滤、行数波动不刷屏）、
 //! #21（dir_gone / no_agent / tell_failed 错因区分）、
 //! #30（未送达 split 重试、损坏静默重放清孤儿 todo、git 读错不误撤、锁超时、非法配置显式报错、扫描缓存）。
 
@@ -76,7 +76,7 @@ fn revert_enqueued_never_sends_split_todo_or_reactivates_change() {
 }
 
 #[test]
-fn line_count_jitter_does_not_re_tell_and_legacy_key_is_cleared() {
+fn line_count_jitter_does_not_re_tell() {
     let lab = Lab::new("jitter-dedup");
     lab.mock_agent();
     small_limits(&lab);
@@ -94,30 +94,6 @@ fn line_count_jitter_does_not_re_tell_and_legacy_key_is_cleared() {
         1,
         "行数小幅波动（12 -> 14 -> 11）不应重复发附注：{:?}",
         lab.tells(NOTICE_BIG)
-    );
-
-    // 注入旧单键 `notice` 到 state.json，验证下次版本事件触发一次旧键 --clear 清理。
-    let state_path = lab.repo().join(".git/aigit/bigfile/state.json");
-    let mut saved: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&state_path).unwrap()).unwrap();
-    for rec in saved["changes"].as_object_mut().unwrap().values_mut() {
-        rec["notice"] = json!({
-            "text": "old",
-            "todo": false,
-            "paths": ["src/big.rs"],
-            "sent": true,
-            "reason": null,
-            "since": 1
-        });
-    }
-    fs::write(&state_path, serde_json::to_vec(&saved).unwrap()).unwrap();
-    lab.publish(&a, "src/other.rs", "fn hi() {}\n");
-    assert!(
-        lab.tells("aigit-bigfile")
-            .iter()
-            .any(|c| c.contains(&"--clear".to_string())),
-        "升级后应对旧单键 aigit-bigfile 发一次 --clear：{:?}",
-        lab.agent_calls()
     );
 }
 

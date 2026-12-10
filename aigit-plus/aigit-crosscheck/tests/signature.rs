@@ -50,7 +50,7 @@ fn last_told(lab: &Lab, dir: &Path) -> String {
         .unwrap_or_default()
 }
 
-/// 对目录 `dir` 最后一次带 `--text` 的提醒（排除紧随其后的旧键 `--clear`）。
+/// 对目录 `dir` 最后一次带 `--text` 的提醒（排除 `--clear`）。
 fn last_told_text(lab: &Lab, dir: &Path) -> String {
     told_entries(lab, dir)
         .into_iter()

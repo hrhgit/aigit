@@ -13,7 +13,7 @@ use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 /// 历史已失效命中最多保留的天数。
 pub const KEEP_INACTIVE_SECS: i64 = 90 * 86_400;
 /// 历史已失效命中最多保留的条数（按 `last_seen` 留最新的）。
@@ -40,16 +40,13 @@ pub struct Hit {
     pub key: String,
     /// 会被坏到、该被告诉的改动：用了被删名字的一方，或后加重号的一方。
     pub change: String,
-    /// `change` 所在的工作目录路径；旧记录或未知目录为 `null`。
-    #[serde(default)]
+    /// `change` 所在的工作目录路径；未知目录为 `null`。
     pub dir: Option<String>,
     /// 另一方的改动号：删了名字的一方，或先有这个号的一方。在主干上又认不出是哪次落地时是 `null`。
     pub other: Option<String>,
-    /// 另一方在途改动所在的工作目录路径；另一方已落地、旧记录或未知目录为 `null`。
-    #[serde(default)]
+    /// 另一方在途改动所在的工作目录路径；另一方已落地或未知目录为 `null`。
     pub other_dir: Option<String>,
-    /// 另一方已在主干时对应的主干完整提交号；未落地或旧记录为 `null`。
-    #[serde(default)]
+    /// 另一方已在主干时对应的主干完整提交号；未落地为 `null`。
     pub other_commit: Option<String>,
     /// 另一方落没落地（在主干上就是落了）。
     pub other_landed: bool,
@@ -57,18 +54,14 @@ pub struct Hit {
     pub at: Place,
     /// 另一方的那一处：名字是在哪个文件里删掉的，编号原来在哪。
     pub other_at: Place,
-    /// 名字命中出现在 `at` 这一行的哪里：`code`、`comment`、`string`；唯一编号命中（或旧记录）是 `null`。
-    #[serde(default)]
+    /// 名字命中出现在 `at` 这一行的哪里：`code`、`comment`、`string`；唯一编号命中是 `null`。
     pub within: Option<String>,
     /// 名字命中里 `change` 是删名字的一方（还在途），`other` 是主干上新写了用法的那次落地：
     /// `at` 是它删掉名字的那个文件（行号是 0，`text` 是删掉的那一行），`other_at` 是主干上用的那一行。
-    /// 其余命中（和旧记录）是 false。
-    #[serde(default)]
+    /// 其余命中是 false。
     pub deletes: bool,
-    /// 签名命中（`kind` 是 `signature`）里改之前、改之后的签名；别的命中（和旧记录）是 `null`。
-    #[serde(default)]
+    /// 签名命中（`kind` 是 `signature`）里改之前、改之后的签名；别的命中是 `null`。
     pub old_signature: Option<String>,
-    #[serde(default)]
     pub new_signature: Option<String>,
     pub first_seen: i64,
     pub last_seen: i64,
@@ -115,24 +108,15 @@ pub struct State {
     /// 上一次检查时的主干。
     pub checked_main: Option<String>,
     pub checked_at: Option<i64>,
-    /// 过渡兼容旧状态文件（单一键 `aigit-crosscheck` 的目录列表）：升级后发一次 `--clear` 清空。
-    /// 删除条件：所有部署完成键拆分迁移并至少跑过一次 `check`/`uninstall` 后可删除。
-    #[serde(default)]
-    pub told: Vec<String>,
     /// 经 `aigit agent tell` 记过话、还没撤掉的键：目录 → 键集合。
-    #[serde(default)]
     pub told_keys: BTreeMap<String, BTreeSet<String>>,
     /// 上一次检查没能送出的提醒（不含远端目录 `dir_remote`）。
-    #[serde(default)]
     pub held: Vec<HeldNotice>,
     /// 上一次检查遇到的规则问题（配置写错之类）。
-    #[serde(default)]
     pub problems: Vec<String>,
     /// 每条规则问题首次看到的时间（Unix 秒），供 `status` 输出稳定的 `alarm.since`。
-    #[serde(default)]
     pub problem_since: BTreeMap<String, i64>,
     /// 状态文件读不出来、从头记过。
-    #[serde(default)]
     pub recovered: bool,
 }
 
@@ -143,7 +127,6 @@ impl Default for State {
             hits: vec![],
             checked_main: None,
             checked_at: None,
-            told: vec![],
             told_keys: BTreeMap::new(),
             held: vec![],
             problems: vec![],
@@ -186,8 +169,16 @@ pub fn load(repo: &Repo, quarantine: bool) -> Result<(State, bool)> {
     };
     match serde_json::from_slice::<State>(&bytes) {
         Ok(s) if s.format == FORMAT => Ok((s, false)),
-        _ => {
+        other => {
             if quarantine {
+                let why = match other {
+                    Ok(s) => format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", s.format),
+                    Err(e) => e.to_string(),
+                };
+                eprintln!(
+                    "aigit-crosscheck: 状态文件 {} 无法读取（{why}），已移至 state.json.bad 并重建",
+                    target.display()
+                );
                 let _ = fs::rename(&target, repo.state_dir.join("state.json.bad"));
             }
             Ok((
@@ -322,9 +313,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_state_without_within_defaults_to_none() {
+    fn missing_hit_fields_fail_deserialization() {
         let raw = r#"{
-            "format": 1,
+            "format": 2,
             "hits": [{
                 "kind": "name",
                 "rule": null,
@@ -339,17 +330,14 @@ mod tests {
                 "active": true
             }],
             "checked_main": null,
-            "checked_at": null
+            "checked_at": null,
+            "told_keys": {},
+            "held": [],
+            "problems": [],
+            "problem_since": {},
+            "recovered": false
         }"#;
-        let mut st: State = serde_json::from_str(raw).expect("parse legacy state");
-        assert_eq!(st.hits.len(), 1);
-        assert_eq!(st.hits[0].within, None);
-
-        // 下一次 merge 会补上 within。
-        let mut updated = st.hits[0].clone();
-        updated.within = Some("code".into());
-        merge(&mut st, vec![updated]);
-        assert_eq!(st.hits[0].within.as_deref(), Some("code"));
+        assert!(serde_json::from_str::<State>(raw).is_err());
     }
 
     #[test]

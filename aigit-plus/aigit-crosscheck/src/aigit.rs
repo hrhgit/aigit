@@ -101,31 +101,12 @@ pub fn tell(
     }
 }
 
-/// 本机已知还存在的工作目录（`aigit dirs --json`），供损坏恢复兜底清理旧键。
-pub fn known_dirs(repo: &Repo) -> Vec<String> {
-    let Some((true, v)) = aigit::json(&repo.common_dir, &["dirs", "--json"]) else {
-        return vec![];
-    };
-    v["dirs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|d| d["gone"] != true)
-        .filter_map(|d| {
-            d["path"]
-                .as_str()
-                .or_else(|| d["dir"].as_str())
-                .map(str::to_string)
-        })
-        .collect()
-}
-
 /// 查 `aigit agent status --json` 里仍挂着本插件键的 `(dir, key)` 列表，供状态文件损坏恢复时清理孤儿 `--todo`。
 pub fn agent_held_keys(repo: &Repo, prefix: &str) -> Vec<(String, String)> {
     let Some((true, v)) = aigit::json(&repo.common_dir, &["agent", "status", "--json"]) else {
         return vec![];
     };
-    let matches_key = |k: &str| k == prefix || k.starts_with(&format!("{prefix}:"));
+    let matches_key = |k: &str| k.starts_with(prefix);
     let mut found = Vec::new();
     let collect = |items: Option<&Vec<Value>>, fallback_dir: Option<&str>, out: &mut Vec<_>| {
         for h in items.into_iter().flatten() {

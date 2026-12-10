@@ -318,7 +318,6 @@ fn handle_closed(
         if !silent {
             remind::closed(repo, rec);
         }
-        rec.notice = None;
         rec.notices.clear();
         rec.paths.clear();
         rec.closed = Some(ev["time"].as_i64().unwrap_or_else(crate::now));
