@@ -202,9 +202,9 @@ fn mount_timer_touches_last_used_under_traffic_and_refuses_unwritable_locks() {
     assert!(res.is_err());
 }
 
-/// S4 & M2：不完整根集拒绝、`--no-repo`、无锁旧下层不续命且 `--dry-run` 与实跑一致。
+/// S4 & M2：不完整根集拒绝、`--no-repo`、无锁下层不续命且 `--dry-run` 与实跑一致。
 #[test]
-fn prune_refuses_incomplete_roots_and_legacy_lockless_lower_matches_dry_run() {
+fn prune_refuses_incomplete_roots_and_lockless_lower_matches_dry_run() {
     let lab = Scratch::new("prune-s4-m2");
     let (repo, commits) = repo_with_commits(&lab, 3);
     let store = lab.path("store");

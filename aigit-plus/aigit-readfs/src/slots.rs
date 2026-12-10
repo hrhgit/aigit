@@ -8,7 +8,7 @@
 //!   4. 校验目标（非目录 `usage`、悬空软链 `usage`、非空 `busy`、挂着别的东西 `busy`、嵌套 `mount`）；
 //!   5. 取挂载点目录锁（不重试 2s，`PATIENCE` 已删除），护到 `imp::mount` 完成后释放；
 //! - 只直接用 `kit::fsutil::FileLock`，删除 `Lock` 别名与薄包装；
-//! - 清理时顺手回收 `clean-locks/` 与历史遗留的 `<base>/*.lock`/`*.clean.lock`。
+//! - 清理时顺手回收 `clean-locks/` 中无人持有的清理锁。
 
 use crate::identity::parse_cow_fsname;
 use crate::{Error, Result, imp};
@@ -374,21 +374,11 @@ pub(crate) fn clean_dead_mount_at(
     clean_dead_mount_locked(&mp, &fresh, policy)
 }
 
-/// 回收无人持有的清理锁与历史遗留槽位锁文件（`clean-locks/*.clean.lock` 与 `<base>/*.lock`/`*.clean.lock`，C2）。
+/// 回收无人持有的清理锁文件（`clean-locks/mp-*.clean.lock`，C2）。
 pub(crate) fn sweep_stale_locks() {
     if let Ok(lock_dir) = imp::runtime_lock_dir() {
         sweep_lock_dir(&lock_dir, |s| {
             s.starts_with("mp-") && s.ends_with(".clean.lock")
-        });
-    }
-    if let Ok(base) = imp::base_dir() {
-        sweep_lock_dir(&base, |s| {
-            s.ends_with(".lock") || s.ends_with(".clean.lock")
-        });
-    }
-    if let Ok(short) = imp::short_control_dir() {
-        sweep_lock_dir(&short, |s| {
-            s.ends_with(".lock") || s.ends_with(".clean.lock")
         });
     }
 }

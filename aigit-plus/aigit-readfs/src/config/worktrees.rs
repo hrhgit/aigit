@@ -2,7 +2,6 @@
 
 use super::{CowConfig, read_cow_config, resolve_common_dir};
 use crate::Result;
-use crate::compat;
 use crate::slots::io_error;
 use aigit_plugin_kit::fsutil;
 use std::io::ErrorKind;
@@ -19,7 +18,7 @@ pub struct WorktreeInfo {
 /// 单个工作树对应的写时复制层信息。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorktreeLayer {
-    /// 该工作树的主层目录（配置优先，兼容旧 `followCommand --layer`，再回退默认 `<gitdir>/aigit-cow`）。
+    /// 该工作树的主层目录（配置优先，再回退默认 `<gitdir>/aigit-cow`）。
     pub layer: PathBuf,
     pub layer_id: Option<String>,
     /// 若工作树同时存在与 `layer` 不同的默认 `<gitdir>/aigit-cow`，一并记下供 `cow prune` 保护。
@@ -92,11 +91,6 @@ pub fn layer_from_config(wt_gitdir: &Path, cfg: &CowConfig) -> Result<Option<Wor
         .layer
         .as_deref()
         .map(PathBuf::from)
-        .or_else(|| {
-            cfg.follow_cmd
-                .as_deref()
-                .and_then(compat::parse_follow_command_layer)
-        })
         .map(|p| fsutil::normalize_path(&p));
 
     let Some(layer) = configured.or_else(|| default_exists.clone()) else {

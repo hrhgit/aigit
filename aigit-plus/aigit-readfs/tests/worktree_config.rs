@@ -1,4 +1,4 @@
-//! 统一工作树配置读取（`git --git-dir config --includes`）、统一层发现、兼容层、bare 仓、
+//! 统一工作树配置读取（`git --git-dir config --includes`）、统一层发现、bare 仓、
 //! `cow init`/`cow connect` 共享路径、C9-3 大输出排空与 CLI 契约测试
 //! （C1 #1/#3、C4、C9 #3、C10 #2、C13、M7/M8/M11/M12/L2/L4/L7）。没有 FUSE 时跳过依赖挂载的测试。
 
@@ -15,11 +15,11 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::PathBuf;
 use std::process::Stdio;
 
-/// C4 #1 & #2：`[include]`、空值清空、`[aigit-readfs] layer = /x` 单行语法、工作树旧键覆盖仓库新键
+/// C4 #1 & #2：`[include]`、空值清空、`[aigit-readfs] layer = /x` 单行语法、工作树配置覆盖仓库配置
 /// 全部严格服从 git 语义（删除手写 INI 解析后不再分叉）。
 #[test]
-fn git_config_include_empty_clear_inline_section_and_legacy_scope() {
-    if !fuse_or_skip("git_config_include_empty_clear_inline_section_and_legacy_scope") {
+fn git_config_include_empty_clear_inline_section_and_worktree_scope() {
+    if !fuse_or_skip("git_config_include_empty_clear_inline_section_and_worktree_scope") {
         return;
     }
     let lab = Scratch::new("cfg-c4-git");
@@ -59,14 +59,14 @@ fn git_config_include_empty_clear_inline_section_and_legacy_scope() {
         ),
     )
     .unwrap();
-    // 先设旧值再空值清空，再由 `[include]` 注入最终层路径；仓库级新 store，工作树级旧 `aigit.cowStore` 覆盖。
-    let wt_legacy_store = lab.path("wt-legacy-store");
+    // 先设旧值再空值清空，再由 `[include]` 注入最终层路径；工作树级 `aigit-readfs.store` 覆盖仓库级配置。
+    let wt_store = lab.path("wt-store");
     std::fs::write(
         wt_gitdir.join("config.worktree"),
         format!(
-            "[aigit-readfs]\n\tlayer = /wrong/first\n\tlayer =\n[include]\n\tpath = {}\n[aigit]\n\tcowStore = {}\n",
+            "[aigit-readfs]\n\tlayer = /wrong/first\n\tlayer =\n\tstore = {}\n[include]\n\tpath = {}\n",
+            wt_store.display(),
             inc_file.display(),
-            wt_legacy_store.display(),
         ),
     )
     .unwrap();
@@ -89,73 +89,24 @@ fn git_config_include_empty_clear_inline_section_and_legacy_scope() {
         "C4 #1/#2：[include] + 单行语法配置的层下层必须被 prune 保留：{p_json}"
     );
 
-    // 2. 工作树级旧键 `aigit.cowStore` 必须覆盖仓库级新键 `aigit-readfs.store`（按 git 作用域顺序，C4 #2）。
+    // 2. 工作树级 `aigit-readfs.store` 必须覆盖仓库级配置（按 git 作用域顺序，C4 #2）。
     let ctx = aigit_readfs::config::RepoCtx::from_gitdir(&wt_gitdir).unwrap();
     assert_eq!(
         ctx.resolve_store(None).unwrap(),
-        wt_legacy_store,
-        "C4 #2：工作树旧键必须按 git 作用域覆盖仓库新键"
+        wt_store,
+        "C4 #2：工作树配置必须按 git 作用域覆盖仓库配置"
     );
 }
 
-/// C4 #3：主工作树 CoW 层与旧版仅在 `aigit.followCommand` 里写 `--layer` 的工作树，
-/// 被 `cow prune`、`cow status`、`cow mount`/`unmount` 一视同仁识别。
+/// C4 #3：主工作树 CoW 层被 `list_worktrees` 与 `cow unmount <repo>` 一视同仁识别。
 #[test]
-fn unified_layer_discovery_for_main_worktree_and_legacy_follow_command() {
-    if !fuse_or_skip("unified_layer_discovery_for_main_worktree_and_legacy_follow_command") {
+fn unified_layer_discovery_for_main_worktree() {
+    if !fuse_or_skip("unified_layer_discovery_for_main_worktree") {
         return;
     }
     let lab = Scratch::new("cfg-c4-discover");
-    let (repo, commits) = repo_with_commits(&lab, 3);
-    let store = lab.path("store");
-    lower::build(&repo, &store, &commits[0], None).unwrap();
-    lower::build(&repo, &store, &commits[1], Some(&commits[0])).unwrap();
-    lower::build(&repo, &store, &commits[2], Some(&commits[1])).unwrap();
+    let (repo, _commits) = repo_with_commits(&lab, 1);
 
-    // 1. 旧版工作树：删除 `aigit-readfs.layer`，只在 `aigit.followCommand` 里留 `--layer`。
-    let leg_layer = lab.path("legacy-follow-layer");
-    let leg_mp = lab.path("legacy-follow-mp");
-    let mut init_cmd = readfs();
-    init_cmd
-        .current_dir(&repo)
-        .args(["cow", "init", "--layer"])
-        .arg(&leg_layer)
-        .arg("--store")
-        .arg(&store)
-        .args([
-            "--commit",
-            &commits[0],
-            "--branch",
-            "aigit/leg",
-            "--mountpoint",
-        ])
-        .arg(&leg_mp);
-    assert!(env(&lab, &mut init_cmd).output().unwrap().status.success());
-
-    let wt_gitdir = repo.join(".git/worktrees/legacy-follow-mp");
-    let leg_layer_canon = leg_layer.canonicalize().unwrap();
-    std::fs::write(
-        wt_gitdir.join("config.worktree"),
-        format!(
-            "[aigit]\n\tfollowCommand = aigit-readfs cow follow --layer '{}'\n",
-            leg_layer_canon.display()
-        ),
-    )
-    .unwrap();
-
-    // `cow unmount`（未挂载但能找到层）、`cow prune` 与 `layer_of` 全部一致认出该层。
-    let wl = aigit_readfs::config::layer_of(&wt_gitdir).unwrap().unwrap();
-    assert_eq!(wl.layer, leg_layer_canon);
-    let mut um = readfs();
-    um.current_dir(&repo).args(["cow", "unmount"]).arg(&leg_mp);
-    let um_out = env(&lab, &mut um).output().unwrap();
-    assert!(um_out.status.success(), "{um_out:?}");
-    assert_eq!(
-        PathBuf::from(json(&um_out)["layer"].as_str().unwrap()),
-        leg_layer_canon
-    );
-
-    // 2. 主工作树也配置 CoW 层：被 `list_worktrees` + `cow unmount <repo>` 同样识别。
     let main_layer = lab.path("main-wt-layer");
     std::fs::create_dir_all(&main_layer).unwrap();
     let main_layer_canon = main_layer.canonicalize().unwrap();
@@ -230,10 +181,10 @@ fn changing_repo_store_takes_effect_immediately_with_clean_follow_command() {
     );
 }
 
-/// M7：插件配置命名空间、`--store` 显式写入 `config.worktree`、旧键兼容与 `~` 展开。
+/// M7：插件配置命名空间、`--store` 显式写入 `config.worktree` 与 `~` 展开。
 #[test]
-fn config_namespace_tilde_and_legacy_compat() {
-    if !fuse_or_skip("config_namespace_tilde_and_legacy_compat") {
+fn config_namespace_and_tilde_expansion() {
+    if !fuse_or_skip("config_namespace_and_tilde_expansion") {
         return;
     }
     let lab = Scratch::new("cfg-m7");
@@ -269,23 +220,9 @@ fn config_namespace_tilde_and_legacy_compat() {
     );
     cow_unmount(&lab, &layer);
 
-    // M7b：旧键 `aigit.cow*` + `~` 展开生效，新键覆盖旧键。
+    // M7b：`aigit-readfs.*` 配置键与 `~` 展开生效。
     let fake_home = lab.path("fake-home");
     std::fs::create_dir_all(&fake_home).unwrap();
-    git(&lab, &repo, &["config", "aigit.cowStore", "~/legacy-store"]);
-    git(&lab, &repo, &["config", "aigit.cowPruneExpire", "never"]);
-    let mut p_leg = readfs();
-    p_leg
-        .current_dir(&repo)
-        .env("HOME", &fake_home)
-        .args(["cow", "prune", "--dry-run"]);
-    let pl = json(&env(&lab, &mut p_leg).output().unwrap());
-    assert_eq!(
-        PathBuf::from(pl["store"].as_str().unwrap()),
-        fake_home.join("legacy-store")
-    );
-    assert!(pl["expire_secs"].is_null());
-
     git(
         &lab,
         &repo,

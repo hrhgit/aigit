@@ -7,7 +7,6 @@
 //! 只有 Linux（FUSE）能用。系统相关的代码都在 `linux/` 里；别的系统编译得过，
 //! 用的时候明确报 `unsupported`（不静默）。
 
-pub(crate) mod compat;
 #[doc(hidden)]
 pub mod config;
 mod cow;
@@ -40,7 +39,7 @@ mod imp;
 
 pub use cow::{Changes, changes, read_mountpoint, stop_mount, swap, swap_online};
 #[doc(hidden)]
-pub use cow::{is_layer_locked, is_mounted_path, swap_online_with_rebase, swap_with_rebase};
+pub use cow::{is_layer_locked, is_mounted_path, swap_with_rebase};
 pub use layers::Swapped;
 pub use record::{Kind, Record};
 pub use teardown::wait_unmounted;

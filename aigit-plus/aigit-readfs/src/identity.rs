@@ -8,7 +8,6 @@
 //!   `fsname = aigit-readfs.<layer_id>.<mount_id>` 对上才算挂着；
 //! - 所有挂载/卸载入口共用同一套 `verify_mount_identity` 与 `verify_expected_layer_id`。
 
-use crate::compat;
 use crate::config::{
     self, WorktreeLayer, find_candidate_repos, find_repo, layer_of, read_layer_tree_gitdir,
     resolve_gitdir_pointer,
@@ -94,13 +93,6 @@ impl LiveRecord {
     pub fn fsname(&self) -> String {
         fsname_for_cow(&self.layer_id, &self.mount_id)
     }
-}
-
-/// `<layer>/control` 读出的记录（含 `compat.rs` 的旧版单行套接字路径兼容）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ControlEntry {
-    Live(LiveRecord),
-    LegacySocket(PathBuf),
 }
 
 /// 生成 128 位（32 位小写十六进制）随机身份号。
@@ -222,24 +214,21 @@ pub(crate) fn write_live_record(layer: &Path, rec: &LiveRecord) -> Result<()> {
     fsutil::write_private_atomic(&path, &bytes, false, false).map_err(|e| io_error(&path, e))
 }
 
-/// 读取 `<layer>/control`；兼容 `compat.rs` 里登记的旧版单行套接字路径。
-pub(crate) fn read_control_entry(layer: &Path) -> Result<Option<ControlEntry>> {
+/// 读取 `<layer>/control` 里的 JSON 活记录。
+pub(crate) fn read_live_record(layer: &Path) -> Result<Option<LiveRecord>> {
     let path = layer.join(CONTROL_FILE);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io_error(&path, e)),
     };
-    if let Some(sock) = compat::parse_legacy_control_line(&bytes) {
-        return Ok(Some(ControlEntry::LegacySocket(sock)));
-    }
     let trimmed = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
     if trimmed.is_empty() {
         return Ok(None);
     }
     let rec: LiveRecord = serde_json::from_slice(trimmed)
         .map_err(|e| Error::new("io", format!("{} 不是合法 JSON：{e}", path.display())))?;
-    Ok(Some(ControlEntry::Live(rec)))
+    Ok(Some(rec))
 }
 
 pub(crate) fn remove_live_record(layer: &Path) {
@@ -248,7 +237,7 @@ pub(crate) fn remove_live_record(layer: &Path) {
 
 /// 读当前活记录里的 PID（先经 `MountTable` 核对挂载仍在内核挂载表里，防陈旧 PID 误报，C1）。
 pub(crate) fn verified_live_pid(layer: &Path, table: &imp::MountTable) -> Option<u32> {
-    let Ok(Some(ControlEntry::Live(rec))) = read_control_entry(layer) else {
+    let Ok(Some(rec)) = read_live_record(layer) else {
         return None;
     };
     table
@@ -261,7 +250,7 @@ pub(crate) fn active_live_record(
     layer: &Path,
     table: &imp::MountTable,
 ) -> Result<Option<LiveRecord>> {
-    let Some(ControlEntry::Live(rec)) = read_control_entry(layer)? else {
+    let Some(rec) = read_live_record(layer)? else {
         return Ok(None);
     };
     if !table.has_live_mount(&rec.mountpoint, &rec.fsname()) {
@@ -305,7 +294,7 @@ pub(crate) fn current_or_home_mountpoint(
     layer: &Path,
     table: &imp::MountTable,
 ) -> Result<Option<PathBuf>> {
-    if let Some(ControlEntry::Live(rec)) = read_control_entry(layer)?
+    if let Some(rec) = read_live_record(layer)?
         && table.has_live_mount(&rec.mountpoint, &rec.fsname())
     {
         return Ok(Some(rec.mountpoint));
@@ -473,7 +462,7 @@ pub(crate) fn fsname_for_run(mount_id: &str) -> String {
     format!("{FSNAME_RUN_PREFIX}{mount_id}")
 }
 
-/// 从 `/proc/self/mountinfo` 的源名解析出写时复制的 `(layer_id, mount_id)`；非 CoW 或旧版返回 `None`。
+/// 从 `/proc/self/mountinfo` 的源名解析出写时复制的 `(layer_id, mount_id)`；非 CoW 返回 `None`。
 pub(crate) fn parse_cow_fsname(fsname: &str) -> Option<(&str, &str)> {
     let rest = fsname.strip_prefix(FSNAME_PREFIX)?;
     if rest.starts_with("run.") {

@@ -10,11 +10,10 @@
 //! - 读 `/proc/self/mountinfo` 出错一律向上报错，不静默猜成已挂或未挂；
 //! - `clean` 清残留不看卸没卸成：层不活就清 `<layer>/control`、套接字与 `<layer>/run/ctl`，并回收锁文件。
 
-use crate::compat;
 use crate::identity::{
-    ControlEntry, MountIdentity, active_live_record, current_or_home_mountpoint, identity_matches,
-    inspect_layer_identity, parse_cow_fsname, read_control_entry, read_layer_id,
-    remove_live_record, verified_live_pid, verify_expected_layer_id,
+    MountIdentity, active_live_record, current_or_home_mountpoint, identity_matches,
+    inspect_layer_identity, parse_cow_fsname, read_layer_id, read_live_record, remove_live_record,
+    verified_live_pid, verify_expected_layer_id,
 };
 use crate::slots::{
     self, DeadMountPolicy, clean_dead_mount_at, clean_dead_mount_locked, io_error,
@@ -209,45 +208,26 @@ fn try_control_once(
 }
 
 fn prepare_control_target(layer: &Path) -> Result<Option<(Vec<PathBuf>, MountIdentity)>> {
-    let entry = read_control_entry(layer)?;
-    let expected_mount_id = match &entry {
-        Some(ControlEntry::Live(rec)) => Some(rec.mount_id.as_str()),
-        _ => None,
+    let Some(rec) = read_live_record(layer)? else {
+        return Ok(None);
     };
-    let actual = inspect_layer_identity(layer, expected_mount_id)?;
-
-    match entry {
-        Some(ControlEntry::Live(rec)) => {
-            if !identity_matches(&rec.identity(), &actual) {
-                return Err(Error::new(
-                    "conflict",
-                    format!(
-                        "层目录 {} 与记录的活挂载身份不符（可能是复制出来的层副本），拒绝操作原挂载",
-                        layer.display()
-                    ),
-                ));
-            }
-            let mut paths = vec![rec.socket];
-            // 层目录活挂期间被 mv 走时，当前层内 `run/ctl` 仍对应同一套监听套接字，供 `stop` 触达。
-            let local = layer.join("run").join("ctl");
-            if !paths.contains(&local) && local.exists() {
-                paths.push(local);
-            }
-            Ok(Some((paths, actual)))
-        }
-        Some(ControlEntry::LegacySocket(sock)) => Ok(Some((vec![sock], actual))),
-        None => {
-            // 过渡兼容（compat.rs）：`<layer>/control` 缺失时探测旧版 `$TMPDIR` 套接字路径。
-            let mut fallback = Vec::new();
-            if let Ok(base) = imp::base_dir() {
-                if let Ok(Some(id)) = read_layer_id(layer) {
-                    fallback.push(slots::control_path_for_id(&base, &id));
-                }
-                fallback.push(compat::legacy_control_socket(&base, layer));
-            }
-            Ok((!fallback.is_empty()).then_some((fallback, actual)))
-        }
+    let actual = inspect_layer_identity(layer, Some(rec.mount_id.as_str()))?;
+    if !identity_matches(&rec.identity(), &actual) {
+        return Err(Error::new(
+            "conflict",
+            format!(
+                "层目录 {} 与记录的活挂载身份不符（可能是复制出来的层副本），拒绝操作原挂载",
+                layer.display()
+            ),
+        ));
     }
+    let mut paths = vec![rec.socket];
+    // 层目录活挂期间被 mv 走时，当前层内 `run/ctl` 仍对应同一套监听套接字，供 `stop` 触达。
+    let local = layer.join("run").join("ctl");
+    if !paths.contains(&local) && local.exists() {
+        paths.push(local);
+    }
+    Ok(Some((paths, actual)))
 }
 
 fn teardown_layer(
@@ -463,12 +443,8 @@ pub fn wait_unmounted(layer: &Path, mountpoint: Option<&Path>, timeout: Duration
 
 /// 清理单个不活层残留的 `<layer>/control`、记录套接字与 `<layer>/run/ctl`（C2）。
 pub fn clean_layer_session_files(layer: &Path) {
-    if let Ok(Some(entry)) = read_control_entry(layer) {
-        let sock = match entry {
-            ControlEntry::Live(rec) => rec.socket,
-            ControlEntry::LegacySocket(s) => s,
-        };
-        imp::cleanup_dead_socket_file(&sock);
+    if let Ok(Some(rec)) = read_live_record(layer) {
+        imp::cleanup_dead_socket_file(&rec.socket);
     }
     imp::cleanup_dead_socket_file(&layer.join("run").join("ctl"));
     remove_live_record(layer);

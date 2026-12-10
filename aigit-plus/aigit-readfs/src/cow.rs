@@ -309,18 +309,6 @@ pub fn swap_with_rebase(
     swap_with_mode(layer, lower, old, must_update, rebase_only, online_only)
 }
 
-/// 保留旧内部导出名供兼容过渡调用。
-#[doc(hidden)]
-pub fn swap_online_with_rebase(
-    layer: &Path,
-    lower: &Path,
-    old: Option<&Path>,
-    must_update: &[PathBuf],
-    rebase_only: &[PathBuf],
-) -> Result<serde_json::Value> {
-    swap_with_mode(layer, lower, old, must_update, rebase_only, true)
-}
-
 fn build_swap_request(
     lower: &Path,
     old: Option<&Path>,

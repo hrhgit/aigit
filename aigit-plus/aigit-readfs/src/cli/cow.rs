@@ -51,7 +51,7 @@ pub enum CowCmd {
         /// 分支名 `aigit/<名字>`（默认用目录名）
         #[arg(long, value_name = "名字")]
         name: Option<String>,
-        /// 下层库（默认读 `aigit-readfs.store`，兼容旧 `aigit.cowStore`，再默认 `<数据目录>/cow/lowers`）
+        /// 下层库（默认读 `aigit-readfs.store`，再默认 `<数据目录>/cow/lowers`）
         #[arg(long, value_name = "目录")]
         store: Option<PathBuf>,
         /// 层目录（默认放在工作树自己的 git 目录里）

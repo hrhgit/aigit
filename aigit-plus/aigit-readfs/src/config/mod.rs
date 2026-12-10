@@ -3,7 +3,6 @@
 //! 规则：
 //! - 读工作树配置只用一次 `git --git-dir=<wt_gitdir> config --includes --null --get-regexp ...`：
 //!   天然认 `config.worktree`、`[include]`/`[includeIf]`，工作树没挂着也能读，按 git 出现顺序后值覆盖前值；
-//! - 旧 `aigit.cow*` 键名与旧 `followCommand --layer` 兼容集中在 `compat.rs`；
 //! - 枚举工作树（含主工作树）、工作树→层发现与仓库查找集中在 `config/worktrees.rs`。
 
 mod worktrees;
@@ -14,7 +13,6 @@ pub use worktrees::{
     layer_of, list_worktrees, read_layer_tree_gitdir, resolve_gitdir_pointer,
 };
 
-use crate::compat;
 use crate::slots::io_error;
 use crate::{Error, Result};
 use aigit_plugin_kit::{fsutil, git};
@@ -32,7 +30,7 @@ pub const KEY_FOLLOW_CMD: &str = "aigit.followCommand";
 pub const FOLLOW_COMMAND_VALUE: &str = "aigit readfs cow follow";
 
 const COW_CONFIG_REGEX: &str =
-    r"^(aigit-readfs\.|aigit\.(cow|followcommand$)|extensions\.worktreeconfig$|core\.bare$)";
+    r"^(aigit-readfs\.|aigit\.followcommand$|extensions\.worktreeconfig$|core\.bare$)";
 
 /// 一次 `git --git-dir=<gitdir> config --includes` 读出来的全部写时复制配置。
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -329,7 +327,7 @@ pub fn expand_tilde(raw: &str) -> Result<PathBuf> {
 }
 
 /// 唯一的工作树配置读取入口：用一次 `git --git-dir=<wt_gitdir> config --includes --null --get-regexp`
-/// 拿齐全部键，工作树未挂载也能读，按 git 出现顺序后值覆盖前值（含空值清空与旧键名映射，C4）。
+/// 拿齐全部键，工作树未挂载也能读，按 git 出现顺序后值覆盖前值（含空值清空，C4）。
 pub fn read_cow_config(wt_gitdir: &Path) -> Result<CowConfig> {
     let cwd = if wt_gitdir.is_dir() {
         wt_gitdir
@@ -387,15 +385,13 @@ pub(crate) fn parse_config_records(stdout: &[u8]) -> CowConfig {
             cfg.follow_cmd = value;
             continue;
         }
-        if let Some(canon) = compat::normalize_config_key(&key_lower) {
-            match canon {
-                "store" => cfg.store = value,
-                "layer" => cfg.layer = value,
-                "layerid" => cfg.layer_id = value,
-                "pruneexpire" => cfg.prune_expire = value,
-                "autoprune" => cfg.auto_prune = value,
-                _ => {}
-            }
+        match key_lower.as_str() {
+            "aigit-readfs.store" => cfg.store = value,
+            "aigit-readfs.layer" => cfg.layer = value,
+            "aigit-readfs.layerid" => cfg.layer_id = value,
+            "aigit-readfs.pruneexpire" => cfg.prune_expire = value,
+            "aigit-readfs.autoprune" => cfg.auto_prune = value,
+            _ => {}
         }
     }
     cfg.repo_is_bare = first_bare.unwrap_or(false);
@@ -411,14 +407,14 @@ mod tests {
         let raw = b"core.bare\ntrue\0\
             extensions.worktreeconfig\ntrue\0\
             aigit-readfs.store\n/repo/store\0\
-            aigit.cowstore\n/wt/legacy-store\0\
+            aigit-readfs.store\n/wt/store\0\
             aigit-readfs.layer\n/first/layer\0\
             aigit-readfs.layer\n\0\
             core.bare\nfalse\0";
         let cfg = parse_config_records(raw);
         assert!(cfg.repo_is_bare);
         assert!(cfg.worktree_config_enabled);
-        assert_eq!(cfg.store.as_deref(), Some("/wt/legacy-store"));
+        assert_eq!(cfg.store.as_deref(), Some("/wt/store"));
         assert_eq!(cfg.layer, None);
     }
 
