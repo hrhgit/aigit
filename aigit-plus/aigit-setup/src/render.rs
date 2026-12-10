@@ -131,10 +131,7 @@ fn render_summary(r: &RunReport) -> String {
             };
             let next = match r.role {
                 Role::Local => "下一步：用 aigit connect <目录> 新建工作目录，或直接开始干活。",
-                Role::Client => "下一步：运行 aigit upstream start（或 aigit upstream）同步上游。",
-                Role::Server => {
-                    "下一步：需要网页总览时运行 aigit web start；客户端接入后用 aigit status 查看状态。"
-                }
+                Role::Client | Role::Server => "",
             };
             msg.push_str(next);
             msg

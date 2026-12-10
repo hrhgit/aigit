@@ -19,7 +19,7 @@ struct Cli {
     #[command(flatten)]
     global: Global,
 
-    /// 仓库角色：local（单机默认）、client（接上游服务器）、server（服务器）
+    /// 仓库角色：local（单机默认；client、server 多机同步现已停用）
     #[arg(long, value_enum)]
     role: Option<Role>,
 

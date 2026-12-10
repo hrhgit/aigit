@@ -1,7 +1,7 @@
 //! 各内置插件的只读检查、安装和卸载：统一经 `install` / `uninstall` / `status --json`
 //! （顶层 `installed` 布尔字段）与插件来往，不为单个插件开特例。
 
-use crate::config::{Plugin, Role};
+use crate::config::Plugin;
 use crate::repo::{RepoContext, extract_error_message, map_error_code};
 use crate::{Error, Result, err, platform};
 use aigit_plugin_kit::aigit;
@@ -33,23 +33,20 @@ pub struct PluginActionOutcome {
 }
 
 /// 安装该插件时会调用的命令说明（给人看和 `--dry-run` 用）。
-pub fn install_command_label(plugin: Plugin, role: Role) -> &'static str {
-    match (plugin, role) {
-        (Plugin::Upstream, Role::Server) => "aigit upstream install --server",
-        (Plugin::Upstream, _) => "aigit upstream install",
-        (Plugin::Agent, _) => "aigit agent install",
-        (Plugin::Crosscheck, _) => "aigit crosscheck install",
-        (Plugin::Bigfile, _) => "aigit bigfile install",
-        (Plugin::Mergedriver, _) => "aigit mergedriver install",
-        (Plugin::Test, _) => "aigit test install",
-        (Plugin::Web, _) => "aigit web install",
+pub fn install_command_label(plugin: Plugin) -> &'static str {
+    match plugin {
+        Plugin::Agent => "aigit agent install",
+        Plugin::Crosscheck => "aigit crosscheck install",
+        Plugin::Bigfile => "aigit bigfile install",
+        Plugin::Mergedriver => "aigit mergedriver install",
+        Plugin::Test => "aigit test install",
+        Plugin::Web => "aigit web install",
     }
 }
 
 /// 卸载该插件时会调用的命令说明。
 pub fn uninstall_command_label(plugin: Plugin) -> &'static str {
     match plugin {
-        Plugin::Upstream => "aigit upstream uninstall",
         Plugin::Agent => "aigit agent uninstall",
         Plugin::Crosscheck => "aigit crosscheck uninstall",
         Plugin::Bigfile => "aigit bigfile uninstall",
@@ -61,7 +58,7 @@ pub fn uninstall_command_label(plugin: Plugin) -> &'static str {
 
 /// 只读检查一个插件在当前仓库的安装与 PATH 状态：统一调
 /// `aigit <插件> status --json` 读顶层 `installed`（插件只读 `status` 不会写盘）。
-pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<PluginInspection> {
+pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin) -> Result<PluginInspection> {
     let program = plugin.program_name();
     let path = platform::find_program(program);
     let on_path = path.is_some();
@@ -90,19 +87,7 @@ pub fn inspect_plugin(ctx: &RepoContext, plugin: Plugin, role: Role) -> Result<P
     if on_path && !insp.needs_reinstall {
         match query_status(ctx.aigit_cwd(), plugin) {
             StatusQuery::Ok(val) => {
-                let role_ok = match val["role"].as_str() {
-                    Some(r) => r == role.as_str(),
-                    None => true,
-                };
-                insp.registered = val["installed"] == true && role_ok;
-                if val["installed"] == true && !role_ok && insp.problem.is_none() {
-                    let cur = val["role"].as_str().unwrap_or("");
-                    insp.problem = Some(format!("当前角色为 {cur}，目标角色为 {}", role.as_str()));
-                    insp.hint = Some(format!(
-                        "运行 aigit setup --role {} 直接切换角色",
-                        role.as_str()
-                    ));
-                }
+                insp.registered = val["installed"] == true;
                 insp.status = Some(val);
             }
             StatusQuery::NotInitialized => {
@@ -191,11 +176,10 @@ pub fn query_plugin_status(ctx: &RepoContext, plugin: Plugin) -> Option<Value> {
     }
 }
 
-/// 执行单个插件的安装：统一调 `aigit <插件> install [--server] --json`。
+/// 执行单个插件的安装：统一调 `aigit <插件> install --json`。
 pub fn install_plugin(
     ctx: &RepoContext,
     plugin: Plugin,
-    role: Role,
     insp: &PluginInspection,
 ) -> Result<PluginActionOutcome> {
     if !insp.on_path {
@@ -208,13 +192,7 @@ pub fn install_plugin(
     if let Some(git) = &ctx.git {
         clear_stale_recorded_program(git, plugin.as_str())?;
     }
-    let val = match (plugin, role) {
-        (Plugin::Upstream, Role::Server) => {
-            run_aigit_checked(cwd, &["upstream", "install", "--server", "--json"])?
-        }
-        (Plugin::Upstream, Role::Local) => return err("usage", "local 角色不能安装 upstream 插件"),
-        _ => run_aigit_checked(cwd, &[plugin.as_str(), "install", "--json"])?,
-    };
+    let val = run_aigit_checked(cwd, &[plugin.as_str(), "install", "--json"])?;
     Ok(PluginActionOutcome {
         changed: val["changed"] == true,
         note: None,

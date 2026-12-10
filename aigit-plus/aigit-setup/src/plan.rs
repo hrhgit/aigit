@@ -108,31 +108,14 @@ fn build_setup_plan(
 ) -> Result<Vec<PlannedStep>> {
     let mut steps = Vec::new();
     let center = repo::inspect_center(ctx);
-    let init_step = make_init_step(&center, opts.main_branch.as_deref());
-
-    // client / server 角色先把 `plugin:upstream` 排在 `init` 之前：由 `aigit upstream install` 自己
-    // 校验远端、连通性与角色冲突，不满足直接停下，绝不提前建中心或降级成本机模式。
-    let upstream_first =
-        cfg.plugins.contains(&Plugin::Upstream) && matches!(cfg.role, Role::Client | Role::Server);
-
-    if upstream_first {
-        let up_insp = plugins::inspect_plugin(ctx, Plugin::Upstream, cfg.role)?;
-        steps.push(make_plugin_install_step(&up_insp, cfg.role));
-        steps.push(init_step);
-        steps.push(make_config_step(cfg));
-    } else {
-        steps.push(init_step);
-        steps.push(make_config_step(cfg));
-    }
+    steps.push(make_init_step(&center, opts.main_branch.as_deref()));
+    steps.push(make_config_step(cfg));
 
     append_stale_steps(ctx, cfg, &mut steps)?;
 
     for &plugin in &cfg.plugins {
-        if upstream_first && plugin == Plugin::Upstream {
-            continue;
-        }
-        let insp = plugins::inspect_plugin(ctx, plugin, cfg.role)?;
-        steps.push(make_plugin_install_step(&insp, cfg.role));
+        let insp = plugins::inspect_plugin(ctx, plugin)?;
+        steps.push(make_plugin_install_step(&insp));
     }
 
     if cfg.plugins.contains(&Plugin::Agent) {
@@ -254,8 +237,8 @@ fn run_one_action(
             Ok((changed, None))
         }
         Action::InstallPlugin(plugin) => {
-            let insp = plugins::inspect_plugin(ctx, plugin, cfg.role).map_err(|e| (e, None))?;
-            let out = plugins::install_plugin(ctx, plugin, cfg.role, &insp).map_err(|e| {
+            let insp = plugins::inspect_plugin(ctx, plugin).map_err(|e| (e, None))?;
+            let out = plugins::install_plugin(ctx, plugin, &insp).map_err(|e| {
                 let hint =
                     hint_for_error(&e.code, Some(plugin), cfg.role).or_else(|| insp.hint.clone());
                 (e, hint)

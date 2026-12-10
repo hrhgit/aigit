@@ -1,7 +1,7 @@
 //! `aigit setup` 各步骤的纯规划构造器（init、config、插件、dir_connected 钩子、exclude 与多目录宿主 hook）。
 
 use crate::Result;
-use crate::config::{Plugin, ResolvedConfig, Role};
+use crate::config::{Plugin, ResolvedConfig};
 use crate::exclude;
 use crate::hosts::{self, Host, HostInspection};
 use crate::on_event;
@@ -236,9 +236,9 @@ fn make_stale_uninstall_step(plugin: Plugin) -> PlannedStep {
     }
 }
 
-pub(crate) fn make_plugin_install_step(insp: &PluginInspection, role: Role) -> PlannedStep {
+pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
     let name = insp.plugin.as_str();
-    let command = plugins::install_command_label(insp.plugin, role);
+    let command = plugins::install_command_label(insp.plugin);
     if insp.registered && insp.on_path && !insp.needs_reinstall {
         let rec = StepRecord::simple(
             format!("plugin:{name}"),

@@ -13,13 +13,12 @@ pub const SETUP_BIN: &str = env!("CARGO_BIN_EXE_aigit-setup");
 
 const HOST_BINS: [&str; 4] = ["claude", "codex", "agy", "dsh"];
 
-const REAL_PLUGINS: [(&str, &str); 7] = [
+const REAL_PLUGINS: [(&str, &str); 6] = [
     ("aigit-agent", "aigit-agent"),
     ("aigit-crosscheck", "aigit-crosscheck"),
     ("aigit-bigfile", "aigit-bigfile"),
     ("aigit-mergedriver", "aigit-mergedriver"),
     ("aigit-test", "aigit-test"),
-    ("aigit-upstream", "aigit-upstream"),
     ("aigit-web", "aigit-web"),
 ];
 
@@ -77,7 +76,7 @@ pub struct Env {
 }
 
 impl Env {
-    /// 创建带一个初始提交的新仓库，并链接 `aigit`、`aigit-setup` 与全部 7 个真实插件。
+    /// 创建带一个初始提交的新仓库，并链接 `aigit`、`aigit-setup` 与全部 6 个真实插件。
     pub fn new(name: &str) -> Self {
         let env = Self::empty(name);
         env.link_all_plugins();
@@ -92,7 +91,6 @@ impl Env {
         repo.link_bin(SETUP_BIN, "aigit-setup");
         let path_env = isolated_path(&repo.bin_dir);
         repo.set_env("PATH", path_env.to_string_lossy().into_owned());
-        repo.set_env("AIGIT_UPSTREAM_NO_DAEMON", "1");
         repo.set_env(
             "CLAUDE_CONFIG_DIR",
             repo.root.join(".claude").to_string_lossy().into_owned(),

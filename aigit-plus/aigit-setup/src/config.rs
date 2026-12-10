@@ -13,15 +13,17 @@ pub const KEY_DSH_PROFILES: &str = "aigit-setup.dshProfiles";
 
 const DEFAULT_DSH_PROFILES: [&str; 2] = ["headless", "web"];
 
+pub const MULTI_MACHINE_DISABLED_MSG: &str = "多机同步现在停用，等重做（docs/plan.md）";
+
 /// 仓库在协作拓扑里的角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     /// 单机多工作目录（默认）
     Local,
-    /// 连接上游服务器的客户端机器
+    /// 连接上游服务器的客户端机器（多机同步现已停用）
     Client,
-    /// 集中排队、测试与展示的服务器仓库
+    /// 集中排队、测试与展示的服务器仓库（多机同步现已停用）
     Server,
 }
 
@@ -41,12 +43,12 @@ impl Role {
             "server" => Ok(Self::Server),
             other => err(
                 "config",
-                format!("不认识的角色 {other:?}（只支持 local、client、server）"),
+                format!("不认识的角色 {other:?}（只支持 local；client、server 多机同步已停用）"),
             ),
         }
     }
 
-    /// 该角色默认要装的插件（顺序有意义：client/server 先装 upstream 以便缺配置或角色冲突时立刻停下）。
+    /// 该角色默认要装的插件。
     pub fn default_plugins(self) -> Vec<Plugin> {
         match self {
             Self::Local => vec![
@@ -56,19 +58,7 @@ impl Role {
                 Plugin::Mergedriver,
                 Plugin::Test,
             ],
-            Self::Client => vec![
-                Plugin::Upstream,
-                Plugin::Agent,
-                Plugin::Crosscheck,
-                Plugin::Bigfile,
-                Plugin::Mergedriver,
-            ],
-            Self::Server => vec![
-                Plugin::Upstream,
-                Plugin::Test,
-                Plugin::Mergedriver,
-                Plugin::Web,
-            ],
+            Self::Client | Self::Server => Vec::new(),
         }
     }
 }
@@ -77,7 +67,6 @@ impl Role {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Plugin {
-    Upstream,
     Agent,
     Crosscheck,
     Bigfile,
@@ -87,8 +76,7 @@ pub enum Plugin {
 }
 
 impl Plugin {
-    pub const ALL: [Self; 7] = [
-        Self::Upstream,
+    pub const ALL: [Self; 6] = [
         Self::Agent,
         Self::Crosscheck,
         Self::Bigfile,
@@ -99,7 +87,6 @@ impl Plugin {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Upstream => "upstream",
             Self::Agent => "agent",
             Self::Crosscheck => "crosscheck",
             Self::Bigfile => "bigfile",
@@ -111,7 +98,6 @@ impl Plugin {
 
     pub fn program_name(self) -> &'static str {
         match self {
-            Self::Upstream => "aigit-upstream",
             Self::Agent => "aigit-agent",
             Self::Crosscheck => "aigit-crosscheck",
             Self::Bigfile => "aigit-bigfile",
@@ -123,7 +109,10 @@ impl Plugin {
 
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "upstream" => Ok(Self::Upstream),
+            "upstream" => err(
+                "disabled",
+                format!("upstream 插件不可用：{MULTI_MACHINE_DISABLED_MSG}"),
+            ),
             "agent" => Ok(Self::Agent),
             "crosscheck" => Ok(Self::Crosscheck),
             "bigfile" => Ok(Self::Bigfile),
@@ -193,7 +182,10 @@ fn parse_saved_plugins(raw: Option<String>, key: &str) -> Result<Option<Vec<Plug
     }
     let mut out = Vec::new();
     for item in items {
-        let p = Plugin::parse(item).map_err(|_| {
+        let p = Plugin::parse(item).map_err(|e| {
+            if e.code == "disabled" {
+                return e;
+            }
             let valid = Plugin::ALL.map(Plugin::as_str).join("、");
             crate::Error::new(
                 "config",
@@ -232,6 +224,12 @@ pub fn resolve(
         return err("usage", "--only 和 --skip 不能同时使用");
     }
     let role = cli_role.or(saved.role).unwrap_or(Role::Local);
+    if matches!(role, Role::Client | Role::Server) {
+        return err(
+            "disabled",
+            format!("--role {}：{MULTI_MACHINE_DISABLED_MSG}", role.as_str()),
+        );
+    }
     let role_switched = cli_role.is_some() && saved.role.is_some_and(|prev| prev != role);
 
     let (only, skip) = if let Some(raw) = cli_only {
@@ -250,7 +248,7 @@ pub fn resolve(
         (saved.only.clone(), saved.skip.clone())
     };
 
-    let plugins = compute_plugins(role, only.as_deref(), skip.as_deref())?;
+    let plugins = compute_plugins(role, only.as_deref(), skip.as_deref());
     let stale_plugins: Vec<Plugin> = saved
         .managed
         .iter()
@@ -290,33 +288,19 @@ fn parse_cli_plugins(raw: &[String]) -> Result<Option<Vec<Plugin>>> {
     Ok((!out.is_empty()).then_some(out))
 }
 
-fn compute_plugins(
-    role: Role,
-    only: Option<&[Plugin]>,
-    skip: Option<&[Plugin]>,
-) -> Result<Vec<Plugin>> {
-    let list = match (only, skip) {
-        (Some(only), _) => {
-            // 按规范顺序排列（保证 client/server 下 upstream 始终排在最前面）。
-            Plugin::ALL
-                .into_iter()
-                .filter(|p| only.contains(p))
-                .collect()
-        }
+fn compute_plugins(role: Role, only: Option<&[Plugin]>, skip: Option<&[Plugin]>) -> Vec<Plugin> {
+    match (only, skip) {
+        (Some(only), _) => Plugin::ALL
+            .into_iter()
+            .filter(|p| only.contains(p))
+            .collect(),
         (None, Some(skip)) => role
             .default_plugins()
             .into_iter()
             .filter(|p| !skip.contains(p))
             .collect(),
         (None, None) => role.default_plugins(),
-    };
-    if role == Role::Local && list.contains(&Plugin::Upstream) {
-        return err(
-            "usage",
-            "upstream 插件只在 client 或 server 角色下安装；请显式指定 --role client 或 --role server",
-        );
     }
-    Ok(list)
 }
 
 /// 写入本仓库的 `aigit-setup.*` 本地配置；返回是否改了配置。
@@ -392,29 +376,10 @@ mod tests {
                 Plugin::Test,
             ]
         );
-        assert_eq!(
-            Role::Client.default_plugins(),
-            vec![
-                Plugin::Upstream,
-                Plugin::Agent,
-                Plugin::Crosscheck,
-                Plugin::Bigfile,
-                Plugin::Mergedriver,
-            ]
-        );
-        assert_eq!(
-            Role::Server.default_plugins(),
-            vec![
-                Plugin::Upstream,
-                Plugin::Test,
-                Plugin::Mergedriver,
-                Plugin::Web
-            ]
-        );
     }
 
     #[test]
-    fn resolve_preserves_saved_and_resets_filters_on_role_switch() {
+    fn resolve_preserves_saved_and_updates_filters() {
         let saved = SavedConfig {
             role: Some(Role::Local),
             only: None,
@@ -433,20 +398,39 @@ mod tests {
         assert!(!rerun.plugins.contains(&Plugin::Bigfile));
         assert!(!rerun.config_changed);
 
-        let switched = resolve(&saved, Some(Role::Server), None, None).unwrap();
-        assert_eq!(switched.role, Role::Server);
-        assert_eq!(switched.skip, None);
-        assert_eq!(switched.plugins, Role::Server.default_plugins());
-        assert!(switched.stale_plugins.contains(&Plugin::Agent));
-        assert!(switched.config_changed);
+        let narrowed = resolve(&saved, None, Some(&["agent".into(), "web".into()]), None).unwrap();
+        assert_eq!(narrowed.role, Role::Local);
+        assert_eq!(narrowed.skip, None);
+        assert_eq!(narrowed.plugins, vec![Plugin::Agent, Plugin::Web]);
+        assert!(narrowed.stale_plugins.contains(&Plugin::Test));
+        assert!(narrowed.config_changed);
     }
 
     #[test]
-    fn rejects_upstream_in_local_and_unknown_plugin() {
+    fn rejects_disabled_roles_upstream_and_unknown_plugin() {
         let saved = SavedConfig::default();
-        let err_local =
-            resolve(&saved, Some(Role::Local), Some(&["upstream".into()]), None).unwrap_err();
-        assert_eq!(err_local.code, "usage");
+        for role in [Role::Client, Role::Server] {
+            let err_role = resolve(&saved, Some(role), None, None).unwrap_err();
+            assert_eq!(err_role.code, "disabled");
+            assert!(err_role.message.contains(MULTI_MACHINE_DISABLED_MSG));
+
+            let saved_role = SavedConfig {
+                role: Some(role),
+                ..Default::default()
+            };
+            let err_saved = resolve(&saved_role, None, None, None).unwrap_err();
+            assert_eq!(err_saved.code, "disabled");
+            assert!(err_saved.message.contains(MULTI_MACHINE_DISABLED_MSG));
+        }
+
+        let err_only = resolve(&saved, None, Some(&["upstream".into()]), None).unwrap_err();
+        assert_eq!(err_only.code, "disabled");
+        assert!(err_only.message.contains(MULTI_MACHINE_DISABLED_MSG));
+
+        let err_skip = resolve(&saved, None, None, Some(&["upstream".into()])).unwrap_err();
+        assert_eq!(err_skip.code, "disabled");
+        assert!(err_skip.message.contains(MULTI_MACHINE_DISABLED_MSG));
+
         let err_unknown = resolve(&saved, None, Some(&["bogus".into()]), None).unwrap_err();
         assert_eq!(err_unknown.code, "usage");
     }

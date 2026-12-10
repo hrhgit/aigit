@@ -173,7 +173,7 @@ fn check_plugins(
     let mut plugin_versions = Vec::new();
     let mut test_status: Option<Value> = None;
     for &plugin in &resolved.plugins {
-        let insp = plugins::inspect_plugin(ctx, plugin, resolved.role)?;
+        let insp = plugins::inspect_plugin(ctx, plugin)?;
         if plugin == Plugin::Test {
             test_status = insp.status.clone();
         }
