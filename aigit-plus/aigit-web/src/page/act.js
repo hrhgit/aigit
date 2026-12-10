@@ -20,7 +20,7 @@ const PLANS = {
   }),
   retry: (ds) => ({
     title: "重试排队的请求",
-    body: `<p>让第 ${esc(ds.entry)} 号请求（${esc(ds.what)}）重新问一遍落地前的 hook（<code>aigit queue retry ${esc(ds.entry)}</code>）。</p>`,
+    body: `<p>撤掉第 ${esc(ds.entry)} 号请求（${esc(ds.what)}）“还要等”的结论，让检查程序重新看一次（<code>aigit queue retry ${esc(ds.entry)}</code>）。</p>`,
     ok: "重试",
     req: () => ({ op: "retry", entry: Number(ds.entry) }),
   }),

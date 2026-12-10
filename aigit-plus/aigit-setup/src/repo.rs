@@ -8,7 +8,9 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// `aigit init` 装进 `.git/hooks/` 的两个钩子标记与原钩子备份名。
+/// `aigit init` 现在只装 `post-commit` 一个钩子；`reference-transaction` 是旧版装过的，
+/// 留在这里供 `--remove --purge` 清理旧仓库（过渡代码，删除条件与格式升级代码相同：
+/// `/srv/aigit` 换上格式 2、之后出过一个稳定包后删除）。
 const HOOK_PAIRS: [(&str, &str, &str); 2] = [
     ("post-commit", "post-commit.aigit-orig", "# aigit-main-hook"),
     (

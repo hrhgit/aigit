@@ -97,7 +97,10 @@ fn decisions(ctx: &Ctx, alarms: &[Value], main: &Value) -> Vec<Value> {
             &e["updated"],
             vec![
                 option("等着", "等的那件事办完，插件会让它重问"),
-                option("重问一次（aigit queue retry）", "从第一个插件重新问起"),
+                option(
+                    "重问一次（aigit queue retry）",
+                    "撤掉“还要等”的结论，让检查程序重新看一次",
+                ),
                 option("取消（aigit queue cancel）", "这次不落了，改动照旧开着"),
             ],
         ));

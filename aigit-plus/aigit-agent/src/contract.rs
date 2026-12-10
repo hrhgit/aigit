@@ -465,10 +465,32 @@ pub trait Host {
     }
 
     /// Start a new turn for an idle session from outside, handing `call.text`
-    /// over as a user message. Returns `Err(reason)` when the host cannot do it
-    /// or the call fails.
-    fn wake(&self, _call: &WakeCall) -> Result<(), String> {
-        Err("这个宿主不能从外面开一轮".into())
+    /// over as a user message.
+    fn wake(&self, _call: &WakeCall) -> WakeOutcome {
+        WakeOutcome::Failed("这个宿主不能从外面开一轮".into())
+    }
+}
+
+/// Outcome of asking a host to wake an idle session from outside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// The host confirmed it accepted the wake message.
+    Delivered,
+    /// Definite failure before delivery or explicit refusal by the host: safe
+    /// to keep the todos undelivered and retry later.
+    Failed(String),
+    /// The complete request was already written to a live local endpoint, then
+    /// reading the reply timed out (`LOCAL_TCP_TIMEOUT`): the host may already
+    /// be acting on it, so retries must not deliver the same todos twice.
+    Uncertain(String),
+}
+
+impl From<Result<(), String>> for WakeOutcome {
+    fn from(res: Result<(), String>) -> Self {
+        match res {
+            Ok(()) => Self::Delivered,
+            Err(why) => Self::Failed(why),
+        }
     }
 }
 

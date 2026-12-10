@@ -212,7 +212,7 @@ fn failed_check_after_idle_reads_and_truncated_output_does_not_land() {
     let scene = Scene::new("open-task-code1-idle", &["a"]);
     scene.config("aigit-agent.idleSteps", "3");
     write(&scene, 1, "src/lib.rs", "pub fn x() { 4; }\n");
-    let cmd = "cargo test -p aigit-core -p aigit -p aigit-upstream";
+    let cmd = "cargo test -p aigit-core -p aigit -p aigit-agent";
     start_background(&scene, 346, cmd);
     for step in 348..353 {
         read(&scene, step);
@@ -277,8 +277,8 @@ fn parallel_command_still_running_before_pre_invocation_holds_landing() {
     let dir = scene.dir("a");
     write(&scene, 223, "src/lib.rs", "pub fn x() { 6; }\n");
 
-    let cmd_a = "cargo test -p aigit-upstream --test flow";
-    let cmd_b = "cargo test -p aigit-upstream --test mailbox";
+    let cmd_a = "cargo test -p aigit-agent --test flow";
+    let cmd_b = "cargo test -p aigit-agent --test mailbox";
     agy(
         &scene,
         "PreToolUse",

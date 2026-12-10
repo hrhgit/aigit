@@ -380,7 +380,7 @@ fn on_event_ignores_stale_change_and_revert_rejections() {
     );
 }
 
-/// #03-4: when an entry is rejected (`main_moved` or hook denial at M1) and main then
+/// #03-4: when an entry is rejected (e.g. hook denial at M1) and main then
 /// advances to M2, dedup reads kernel `main_at` (M1 != M2) and allows re-enqueuing on M2.
 #[test]
 fn rejection_on_old_main_allows_re_enqueue_after_main_advances() {

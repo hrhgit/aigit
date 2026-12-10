@@ -365,7 +365,7 @@ impl Scene {
                 .as_array()
                 .into_iter()
                 .flatten()
-                .any(|e| matches!(e["state"].as_str(), Some("queued" | "asking" | "landing")));
+                .any(|e| e["state"].as_str() == Some("queued"));
             if !busy {
                 Ok(())
             } else {

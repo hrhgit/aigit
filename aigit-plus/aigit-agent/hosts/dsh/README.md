@@ -25,9 +25,7 @@
 ## 推荐：用 `aigit setup` 自动安装
 
 在目标仓库根目录运行，`aigit setup --global` 会自动找到 `hosts/dsh/` 并装入
-`aigit-setup.dshProfiles` 指定的 profile（默认 `headless,web`；旧版曾按 `aigit-dsh` 装过
-的 profile 重跑 `aigit setup --global` 会自动卸载旧名并换到 `aigit-agent`；
-详情见 `docs/plus/setup.md`）：
+`aigit-setup.dshProfiles` 指定的 profile（默认 `headless,web`；详情见 `docs/plus/setup.md`）：
 
 ```sh
 aigit setup --global

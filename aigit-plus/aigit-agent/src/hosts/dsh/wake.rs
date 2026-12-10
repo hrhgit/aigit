@@ -6,8 +6,8 @@
 //! and send one line of JSON (`{token, session, text}\n`) when the session is
 //! idle.
 
-use crate::contract::HookEvent;
-use crate::hosts::util::{LocalTcpError, send_local_tcp};
+use crate::contract::{HookEvent, WakeOutcome};
+use crate::hosts::util::{LocalTcpError, is_io_timeout, send_local_tcp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read};
@@ -60,16 +60,18 @@ fn parse_address_value(value: &Value) -> Option<WakeAddress> {
 }
 
 /// Wake an idle dsh session by sending one JSON line to its bridge TCP endpoint.
-pub(super) fn wake(session: &str, address: Option<&str>, text: &str) -> Result<(), String> {
-    let raw = address
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| NO_ADDRESS_WHY.to_string())?;
-    let addr = parse_address(raw)?;
+pub(super) fn wake(session: &str, address: Option<&str>, text: &str) -> WakeOutcome {
+    let Some(raw) = address.map(str::trim).filter(|s| !s.is_empty()) else {
+        return WakeOutcome::Failed(NO_ADDRESS_WHY.to_string());
+    };
+    let addr = match parse_address(raw) {
+        Ok(addr) => addr,
+        Err(e) => return WakeOutcome::Failed(e),
+    };
     send_request(&addr, session, text)
 }
 
-fn send_request(addr: &WakeAddress, session: &str, text: &str) -> Result<(), String> {
+fn send_request(addr: &WakeAddress, session: &str, text: &str) -> WakeOutcome {
     let mut line = json!({
         "token": addr.token,
         "session": session,
@@ -77,34 +79,46 @@ fn send_request(addr: &WakeAddress, session: &str, text: &str) -> Result<(), Str
     })
     .to_string();
     line.push('\n');
-    let stream = send_local_tcp(addr.port, line.as_bytes()).map_err(|e| match e {
-        LocalTcpError::Connect(err) => {
-            format!("连不上本机 dsh 叫醒入口（端口 {}）：{err}", addr.port)
+    let stream = match send_local_tcp(addr.port, line.as_bytes()) {
+        Ok(stream) => stream,
+        Err(LocalTcpError::Connect(err)) => {
+            return WakeOutcome::Failed(format!(
+                "连不上本机 dsh 叫醒入口（端口 {}）：{err}",
+                addr.port
+            ));
         }
-        LocalTcpError::Write(err) => format!("往 dsh 叫醒入口发请求失败：{err}"),
-    })?;
+        Err(LocalTcpError::Write(err)) => {
+            return WakeOutcome::Failed(format!("往 dsh 叫醒入口发请求失败：{err}"));
+        }
+    };
 
     read_response(stream)
 }
 
-fn read_response(stream: TcpStream) -> Result<(), String> {
+fn read_response(stream: TcpStream) -> WakeOutcome {
     let mut reader = BufReader::new(stream).take(MAX_RESPONSE_BYTES);
     let mut line = String::new();
-    let n = reader
-        .read_line(&mut line)
-        .map_err(|e| format!("没读到 dsh 叫醒入口的回复：{e}"))?;
+    let n = match reader.read_line(&mut line) {
+        Ok(n) => n,
+        Err(e) if is_io_timeout(&e) => {
+            return WakeOutcome::Uncertain(format!("没读到 dsh 叫醒入口的回复：{e}"));
+        }
+        Err(e) => return WakeOutcome::Failed(format!("没读到 dsh 叫醒入口的回复：{e}")),
+    };
     if n == 0 {
-        return Err("dsh 叫醒入口关闭了连接，没有返回结果".into());
+        return WakeOutcome::Failed("dsh 叫醒入口关闭了连接，没有返回结果".into());
     }
     let trimmed = line.trim();
-    let resp: WakeResponse = serde_json::from_str(trimmed)
-        .map_err(|_| format!("看不懂 dsh 叫醒入口的回复：{trimmed}"))?;
+    let resp: WakeResponse = match serde_json::from_str(trimmed) {
+        Ok(resp) => resp,
+        Err(_) => return WakeOutcome::Failed(format!("看不懂 dsh 叫醒入口的回复：{trimmed}")),
+    };
     if resp.ok {
-        return Ok(());
+        return WakeOutcome::Delivered;
     }
     match resp.why.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(why) => Err(format!("dsh 拒绝了叫醒请求：{why}")),
-        None => Err("dsh 拒绝了叫醒请求".into()),
+        Some(why) => WakeOutcome::Failed(format!("dsh 拒绝了叫醒请求：{why}")),
+        None => WakeOutcome::Failed("dsh 拒绝了叫醒请求".into()),
     }
 }
 
@@ -181,12 +195,12 @@ mod tests {
     #[test]
     fn wake_without_address_returns_expected_reason() {
         assert_eq!(
-            wake("session-1", None, "hello").unwrap_err(),
-            NO_ADDRESS_WHY
+            wake("session-1", None, "hello"),
+            WakeOutcome::Failed(NO_ADDRESS_WHY.into())
         );
         assert_eq!(
-            wake("session-1", Some("   "), "hello").unwrap_err(),
-            NO_ADDRESS_WHY
+            wake("session-1", Some("   "), "hello"),
+            WakeOutcome::Failed(NO_ADDRESS_WHY.into())
         );
     }
 }

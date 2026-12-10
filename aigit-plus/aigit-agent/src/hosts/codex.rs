@@ -5,7 +5,7 @@ mod wake;
 use super::{Obj, RawTurnEnd, any_bool, exit_code, listed, object, opt_str, trim_non_empty};
 use crate::contract::{
     HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
-    WakeCall,
+    WakeCall, WakeOutcome,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -75,8 +75,8 @@ impl Host for Codex {
         wake::wake_address(event)
     }
 
-    fn wake(&self, call: &WakeCall) -> Result<(), String> {
-        wake::wake(call)
+    fn wake(&self, call: &WakeCall) -> WakeOutcome {
+        wake::wake(call).into()
     }
 }
 

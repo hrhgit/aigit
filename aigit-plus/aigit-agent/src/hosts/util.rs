@@ -10,6 +10,16 @@ use std::time::{Duration, SystemTime};
 /// Default connect/read/write timeout for local loopback wake endpoints.
 pub(crate) const LOCAL_TCP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Whether an I/O error represents a socket timeout (`SO_RCVTIMEO` /
+/// `SO_SNDTIMEO` surfaces as `WouldBlock` on Linux and `TimedOut` on
+/// macOS/Windows).
+pub(crate) fn is_io_timeout(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    )
+}
+
 /// Error returned by [`send_local_tcp`].
 pub(crate) enum LocalTcpError {
     Connect(io::Error),

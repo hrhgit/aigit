@@ -93,7 +93,7 @@ impl Lab {
                 Some(e) => {
                     let state = e["state"].as_str().unwrap_or("");
                     assert!(
-                        matches!(state, "queued" | "asking" | "landing" | "landed"),
+                        matches!(state, "queued" | "landed"),
                         "entry {entry_id} unexpected state: {e}"
                     );
                     if state == "landed" { Ok(()) } else { Err(e) }

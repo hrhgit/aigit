@@ -473,7 +473,6 @@ mod tests {
         for ignored in [
             "opened",
             "version",
-            "branch_apart",
             "enqueued",
             "candidate",
             "waiting",

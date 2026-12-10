@@ -8,8 +8,8 @@
 //! send a `SendUserCascadeMessage` POST with the CSRF token the user passed
 //! via `ANTIGRAVITY_SERVER_CSRF_TOKEN`.
 
-use crate::contract::{HookEvent, Moment};
-use crate::hosts::util::{LocalTcpError, scan_dir_sorted, send_local_tcp};
+use crate::contract::{HookEvent, Moment, WakeOutcome};
+use crate::hosts::util::{LocalTcpError, is_io_timeout, scan_dir_sorted, send_local_tcp};
 use crate::platform;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -123,47 +123,67 @@ pub(crate) fn app_data_dir_from_path(path: &Path) -> Option<PathBuf> {
 }
 
 enum PostOutcome {
-    Ok,
+    Delivered,
     ConnectFailed(String),
-    OtherError(String),
+    Failed(String),
+    Uncertain(String),
+}
+
+impl PostOutcome {
+    fn into_wake(self) -> WakeOutcome {
+        match self {
+            PostOutcome::Delivered => WakeOutcome::Delivered,
+            PostOutcome::ConnectFailed(e) | PostOutcome::Failed(e) => WakeOutcome::Failed(e),
+            PostOutcome::Uncertain(e) => WakeOutcome::Uncertain(e),
+        }
+    }
 }
 
 /// Wake an idle agy session by posting `text` to its local HTTP server.
 /// Uses the cached port from `address` first; only rescans `log/` if the
-/// cached port is missing or unreachable.
+/// cached port is missing or unreachable before sending.
 pub(super) fn wake(
     session: &str,
     address: Option<&str>,
     token: Option<&str>,
     text: &str,
-) -> Result<(), String> {
-    let token = token.ok_or_else(|| NO_TOKEN_WHY.to_string())?;
+) -> WakeOutcome {
+    let Some(token) = token else {
+        return WakeOutcome::Failed(NO_TOKEN_WHY.to_string());
+    };
     if token.contains(['\r', '\n']) {
-        return Err("叫醒口令格式不对".into());
+        return WakeOutcome::Failed("叫醒口令格式不对".into());
     }
     let addr = parse_address(address);
     if let Some(cached_port) = addr.port {
         match post_message_classified(cached_port, session, token, text) {
-            PostOutcome::Ok => return Ok(()),
-            PostOutcome::OtherError(e) => return Err(e),
+            PostOutcome::Delivered => return WakeOutcome::Delivered,
+            PostOutcome::Failed(e) => return WakeOutcome::Failed(e),
+            PostOutcome::Uncertain(e) => return WakeOutcome::Uncertain(e),
             PostOutcome::ConnectFailed(connect_err) => {
                 // Cached port is unreachable (e.g. agy restarted): fall back to log scan.
                 let Ok((log_dir, cli_only)) = resolve_log_dir(addr.app_dir.as_deref()) else {
-                    return Err(connect_err);
+                    return WakeOutcome::Failed(connect_err);
                 };
                 let Ok(fresh_port) = find_port_in_dir_filtered(&log_dir, session, cli_only) else {
-                    return Err(connect_err);
+                    return WakeOutcome::Failed(connect_err);
                 };
                 if fresh_port == cached_port {
-                    return Err(connect_err);
+                    return WakeOutcome::Failed(connect_err);
                 }
-                return post_message(fresh_port, session, token, text);
+                return post_message_classified(fresh_port, session, token, text).into_wake();
             }
         }
     }
-    let (log_dir, cli_only) = resolve_log_dir(addr.app_dir.as_deref())?;
-    let port = find_port_in_dir_filtered(&log_dir, session, cli_only)?;
-    post_message(port, session, token, text)
+    let (log_dir, cli_only) = match resolve_log_dir(addr.app_dir.as_deref()) {
+        Ok(v) => v,
+        Err(e) => return WakeOutcome::Failed(e),
+    };
+    let port = match find_port_in_dir_filtered(&log_dir, session, cli_only) {
+        Ok(p) => p,
+        Err(e) => return WakeOutcome::Failed(e),
+    };
+    post_message_classified(port, session, token, text).into_wake()
 }
 
 fn resolve_log_dir(address: Option<&str>) -> Result<(PathBuf, bool), String> {
@@ -297,13 +317,6 @@ fn scan_log_bounded(path: &Path, session: &str, budget: &mut u64) -> Option<u16>
     if found_session { port } else { None }
 }
 
-fn post_message(port: u16, session: &str, token: &str, text: &str) -> Result<(), String> {
-    match post_message_classified(port, session, token, text) {
-        PostOutcome::Ok => Ok(()),
-        PostOutcome::ConnectFailed(e) | PostOutcome::OtherError(e) => Err(e),
-    }
-}
-
 fn post_message_classified(port: u16, session: &str, token: &str, text: &str) -> PostOutcome {
     let body = json!({
         "cascadeId": session,
@@ -329,37 +342,44 @@ fn post_message_classified(port: u16, session: &str, token: &str, text: &str) ->
             return PostOutcome::ConnectFailed(format!("连不上本机 agy 端口 {port}：{err}"));
         }
         Err(LocalTcpError::Write(err)) => {
-            return PostOutcome::OtherError(format!("往 agy 发消息失败：{err}"));
+            return PostOutcome::Failed(format!("往 agy 发消息失败：{err}"));
         }
     };
 
-    match read_status(stream) {
-        Ok(()) => PostOutcome::Ok,
-        Err(e) => PostOutcome::OtherError(e),
-    }
+    read_status(stream)
 }
 
-fn read_status(stream: TcpStream) -> Result<(), String> {
+fn read_status(stream: TcpStream) -> PostOutcome {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("没读到 agy 的回复：{e}"))?;
+    let n = match reader.read_line(&mut status_line) {
+        Ok(n) => n,
+        Err(e) if is_io_timeout(&e) => {
+            return PostOutcome::Uncertain(format!("没读到 agy 的回复：{e}"));
+        }
+        Err(e) => return PostOutcome::Failed(format!("没读到 agy 的回复：{e}")),
+    };
     if n == 0 {
-        return Err("agy 关闭了连接，没有返回状态行".into());
+        return PostOutcome::Failed("agy 关闭了连接，没有返回状态行".into());
     }
-    let code: u16 = status_line
+    let Some(code) = status_line
         .split_whitespace()
         .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("看不懂 agy 的 HTTP 状态行：{}", status_line.trim()))?;
+        .and_then(|s| s.parse::<u16>().ok())
+    else {
+        return PostOutcome::Failed(format!("看不懂 agy 的 HTTP 状态行：{}", status_line.trim()));
+    };
 
     let mut content_length: Option<usize> = None;
     loop {
         let mut line = String::new();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("没读完 agy 的响应头：{e}"))?;
+        let read = match reader.read_line(&mut line) {
+            Ok(read) => read,
+            Err(e) if is_io_timeout(&e) => {
+                return PostOutcome::Uncertain(format!("没读完 agy 的响应头：{e}"));
+            }
+            Err(e) => return PostOutcome::Failed(format!("没读完 agy 的响应头：{e}")),
+        };
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -371,14 +391,14 @@ fn read_status(stream: TcpStream) -> Result<(), String> {
     }
 
     if code == 200 {
-        return Ok(());
+        return PostOutcome::Delivered;
     }
 
     let detail = read_error_body(&mut reader, content_length);
     if detail.is_empty() {
-        Err(format!("agy 拒绝了叫醒请求（HTTP {code}）"))
+        PostOutcome::Failed(format!("agy 拒绝了叫醒请求（HTTP {code}）"))
     } else {
-        Err(format!("agy 拒绝了叫醒请求（HTTP {code}）：{detail}"))
+        PostOutcome::Failed(format!("agy 拒绝了叫醒请求（HTTP {code}）：{detail}"))
     }
 }
 

@@ -287,7 +287,7 @@ impl Lab {
                 .is_some_and(|e| {
                     let state = e["state"].as_str().unwrap_or("");
                     assert!(
-                        matches!(state, "queued" | "asking" | "landing" | "landed"),
+                        matches!(state, "queued" | "landed"),
                         "entry {entry_id} unexpected state: {e}"
                     );
                     state == "landed"

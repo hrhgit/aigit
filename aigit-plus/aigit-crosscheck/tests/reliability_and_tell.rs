@@ -373,7 +373,7 @@ fn held_reports_no_agent_tell_failed_dir_gone_and_by_within_excludes_signature()
         "删掉未排队工作目录后改动已关，held 应清空：{st_gone}"
     );
 
-    // 排队中的改动（`unless_queued` 保留为 open）删掉工作目录：改动仍开着且 dir.gone=true，
+    // 排队中的改动（`expect.queued: false` 保留为 open）删掉工作目录：改动仍开着且 dir.gone=true，
     // `held` 仍报告 `dir_gone` 且 `dir` 为 null。
     let c_del = lab.connect("c_del");
     let c_use = lab.connect("c_use");

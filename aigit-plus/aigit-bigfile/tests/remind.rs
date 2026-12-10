@@ -519,7 +519,7 @@ fn stale_enqueued_version_does_not_overwrite_latest_change_state() {
         "time": 1_700_000_000,
         "kind": "enqueued",
         "change": change,
-        "data": {"version": v1, "retry": false}
+        "data": {"version": v1}
     })]);
 
     let raw = std::fs::read_to_string(lab.repo().join(".git/aigit/bigfile/state.json")).unwrap();

@@ -17,9 +17,7 @@
 
 ## 推荐：用 `aigit setup` 自动安装
 
-在目标仓库根目录运行，`aigit setup` 会自动找到安装包里的 `hosts/claude/` 并装好
-（旧版曾按 `aigit-local` 市场装过的机器，重跑 `aigit setup` 会自动卸载旧名并换到 `aigit`；
-详情见 `docs/plus/setup.md`）：
+在目标仓库根目录运行，`aigit setup` 会自动找到安装包里的 `hosts/claude/` 并装好（详情见 `docs/plus/setup.md`）：
 
 ```bash
 # 默认装在本仓库（--scope project，写入 .claude/settings.json）

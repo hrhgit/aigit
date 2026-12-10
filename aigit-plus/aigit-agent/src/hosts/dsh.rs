@@ -9,7 +9,7 @@
 use super::{Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64};
 use crate::contract::{
     HookEvent, Host, HostCapabilities, Moment, Reply, Subagent, SubagentMoment, ToolHoldSpec,
-    TurnEnd, WakeCall,
+    TurnEnd, WakeCall, WakeOutcome,
 };
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -83,7 +83,7 @@ impl Host for Dsh {
         wake::wake_address(event)
     }
 
-    fn wake(&self, call: &WakeCall) -> Result<(), String> {
+    fn wake(&self, call: &WakeCall) -> WakeOutcome {
         wake::wake(call.session, call.address, call.text)
     }
 }

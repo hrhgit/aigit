@@ -50,14 +50,14 @@ fn revert_enqueued_never_sends_split_todo_or_reactivates_change() {
             "time": 1_700_000_000,
             "kind": "enqueued",
             "change": change,
-            "data": {"version": ver, "retry": false, "reverts": "abc12345"}
+            "data": {"version": ver, "reverts": "abc12345"}
         }),
         json!({
             "seq": 900_002,
             "time": 1_700_000_001,
             "kind": "enqueued",
             "change": "",
-            "data": {"version": "", "retry": false, "to": "def67890"}
+            "data": {"version": "", "to": "def67890"}
         }),
     ]);
 
@@ -150,7 +150,7 @@ fn unsent_split_retries_on_next_enqueued_and_preserves_since() {
         "time": 1_700_000_020,
         "kind": "enqueued",
         "change": change,
-        "data": {"version": ver, "retry": false}
+        "data": {"version": ver}
     })]);
     let st1 = lab.status();
     let split1 = st1["held"]
@@ -169,7 +169,7 @@ fn unsent_split_retries_on_next_enqueued_and_preserves_since() {
         "time": 1_700_000_021,
         "kind": "enqueued",
         "change": change,
-        "data": {"version": ver, "retry": false}
+        "data": {"version": ver}
     })]);
     let st2 = lab.status();
     let split2 = st2["held"]
@@ -187,7 +187,7 @@ fn unsent_split_retries_on_next_enqueued_and_preserves_since() {
         "time": 1_700_000_022,
         "kind": "enqueued",
         "change": change,
-        "data": {"version": ver, "retry": false}
+        "data": {"version": ver}
     })]);
     assert_eq!(lab.tells(SPLIT).len(), 1, "{:?}", lab.agent_calls());
     let st3 = lab.status();

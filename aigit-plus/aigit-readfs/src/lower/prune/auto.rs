@@ -21,7 +21,7 @@ pub const AUTO_PRUNE_THRESHOLD_DEFAULT: usize = 32;
 const BASE_COOLDOWN_SECS: u64 = 300;
 const MAX_COOLDOWN_SECS: u64 = 6 * 3600;
 
-/// 仓库/工作树级清理配置（`aigit-readfs.autoPrune`、`aigit-readfs.pruneExpire`，兼容旧 `aigit.cow*`）。
+/// 仓库/工作树级清理配置（`aigit-readfs.autoPrune`、`aigit-readfs.pruneExpire`）。
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct PruneConfig {

@@ -166,7 +166,7 @@ fn same_as_main(state: &mut DirState, place: &Place, snap: &Snapshot, version: &
 
 /// Wait up to `limit` for a landing to finish in a single `aigit queue wait`
 /// subprocess, returning the latest entry JSON so callers avoid a second
-/// `request entry` subprocess (M-22).
+/// `request queue` subprocess (M-22).
 pub fn wait(aigit: &Client, entry: i64, limit: Duration) -> Option<Value> {
     let timeout = if limit.is_zero() {
         0

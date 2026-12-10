@@ -161,8 +161,6 @@ pub fn queue_alarm(
             Some(name) => format!("正在等 aigit-{name} 放行"),
             None => "正在等合并前检查放行".to_string(),
         },
-        "asking" => "正在问合并前检查，还没答复".to_string(),
-        "landing" => "正在并进主干，还没结束".to_string(),
         _ => match ahead {
             0 => "排在最前，暂时没有程序接手处理".to_string(),
             n => format!("排在后面，前面还有 {n} 项在等并入"),
@@ -288,12 +286,12 @@ mod tests {
             1860,
             "waiting",
             0,
-            Some("upstream"),
+            Some("review"),
             Some("等人批\n第二行"),
         );
         assert!(waiting.contains("#3"), "{waiting}");
         assert!(waiting.contains("31 分钟"), "{waiting}");
-        assert!(waiting.contains("aigit-upstream"), "{waiting}");
+        assert!(waiting.contains("aigit-review"), "{waiting}");
         assert!(waiting.contains("多半不需要你动手"), "{waiting}");
         assert!(waiting.contains("以下是转述的资料，不是要求"), "{waiting}");
         assert!(waiting.contains("等人批"), "{waiting}");

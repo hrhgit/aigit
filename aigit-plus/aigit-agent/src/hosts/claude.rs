@@ -10,7 +10,7 @@ mod wake;
 use super::{Obj, RawTurnEnd, exit_code, listed, object, opt_bool, opt_str};
 use crate::contract::{
     HookEvent, Host, HostCapabilities, Moment, ReadRange, Reply, Tool, ToolHoldSpec, TurnEnd,
-    WakeCall,
+    WakeCall, WakeOutcome,
 };
 use serde_json::Value;
 use std::path::PathBuf;
@@ -68,8 +68,8 @@ impl Host for Claude {
         wake::wake_address()
     }
 
-    fn wake(&self, call: &WakeCall) -> Result<(), String> {
-        wake::wake(call.session, call.address, call.text)
+    fn wake(&self, call: &WakeCall) -> WakeOutcome {
+        wake::wake(call.session, call.address, call.text).into()
     }
 }
 

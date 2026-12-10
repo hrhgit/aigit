@@ -404,16 +404,12 @@ fn settle(mut out: Value, entry: Value) -> (u16, Value) {
         _ => match entry["reason"].as_str().unwrap_or("") {
             "conflict" => "被退回：和主干冲突".to_string(),
             "hook" => format!("被退回：hook 不放行。{}", detail("message")),
-            "main_moved" => "被退回：主干一直在变，试了多次都没赶上".to_string(),
             "missing" => "被退回：主干上已经没有要撤回的那个提交了".to_string(),
             "error" => format!("被退回：处理时出错（{}）", detail("message")),
             other => format!("被退回：{other}"),
         },
     };
-    let ok = matches!(
-        state.as_str(),
-        "landed" | "noop" | "waiting" | "queued" | "asking" | "landing"
-    );
+    let ok = matches!(state.as_str(), "landed" | "noop" | "waiting" | "queued");
     out["ok"] = json!(ok);
     if !ok {
         out["error"] = json!(if state == "canceled" {

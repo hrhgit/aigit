@@ -17,7 +17,6 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::mpsc;
 
 /// 通过 `FUSE_SETATTR(fh=None)` 同步触发不改内容和权限的 `copy_up`，
@@ -561,9 +560,18 @@ fn concurrent_setattr_and_lookup_safe_across_online_swap() {
     );
     let mount = Mount::cow_at(&l1, &layer, &mp).unwrap();
 
+    struct SetOnDrop(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (stop_t, mp_t) = (std::sync::Arc::clone(&stop), mp.clone());
     let worker = std::thread::spawn(move || {
+        // 即使工作线程中途 panic，也通过 Drop 守卫置位 stop，避免主线程死循环并把 panic 露出来。
+        let _done = SetOnDrop(stop_t);
         for i in 0..80 {
             let mode = if i % 2 == 0 { 0o644 } else { 0o600 };
             std::fs::set_permissions(
@@ -575,16 +583,17 @@ fn concurrent_setattr_and_lookup_safe_across_online_swap() {
                 .expect("lookup must not fail during swap");
             assert_eq!(meta.len(), 3);
         }
-        stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 
     let mut toggle = false;
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+    while !stop.load(std::sync::atomic::Ordering::Acquire) && !worker.is_finished() {
         let next = if toggle { &l1 } else { &l2 };
         toggle = !toggle;
         let _ = aigit_readfs::swap(&layer, next, None, &[PathBuf::from("other.txt")]);
     }
-    worker.join().unwrap();
+    let worker_res = worker.join();
     mount.unmount().unwrap();
-    let _ = Stdio::null();
+    if let Err(payload) = worker_res {
+        std::panic::resume_unwind(payload);
+    }
 }

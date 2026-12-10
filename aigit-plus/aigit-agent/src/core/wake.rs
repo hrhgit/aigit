@@ -10,7 +10,7 @@ use super::run::now;
 use super::state::{self, DirState, IdleState, Locked, Woken};
 use super::tell::failure;
 use super::texts;
-use crate::contract::{Host, WakeCall};
+use crate::contract::{Host, WakeCall, WakeOutcome};
 use crate::hosts;
 use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
@@ -282,14 +282,14 @@ fn record_wake_outcome(
     hook_seq_before: u64,
     picked: &[deliver::PickedNote],
     at: u64,
-    wake_res: Result<(), String>,
+    wake_res: WakeOutcome,
 ) {
     deliver::clear_waking(state, picked);
     if state.session.id.as_deref() != Some(session) || state.session.ended.is_some() {
         return;
     }
     match wake_res {
-        Ok(()) => {
+        WakeOutcome::Delivered => {
             deliver::finish_picked(state, picked, at);
             state.withdraw(CORE, alarms::WAKE_FAILED);
             if state.session.hook_seq == hook_seq_before {
@@ -301,7 +301,19 @@ fn record_wake_outcome(
                 why: String::new(),
             });
         }
-        Err(why) => {
+        WakeOutcome::Uncertain(why) => {
+            // The wake request was already written to a live local endpoint
+            // before hitting `LOCAL_TCP_TIMEOUT`: finish the sent todos and
+            // clear idle (when `hook_seq` has not moved) so neither `wake_dirty`
+            // retries nor a subsequent `tell`/`Stop` runs the same work twice,
+            // while still recording the unconfirmed timeout in `woken`.
+            deliver::finish_picked(state, picked, at);
+            if state.session.hook_seq == hook_seq_before {
+                state.session.idle = IdleState::Busy;
+            }
+            state.session.woken = Some(Woken { at, ok: false, why });
+        }
+        WakeOutcome::Failed(why) => {
             state.session.woken = Some(Woken { at, ok: false, why });
         }
     }
@@ -372,7 +384,7 @@ mod tests {
         st.put(Note::new(TELL, "k", true, vec![], "do it".into()), false);
         let picked = deliver::snapshot_picked(&st, &[0]);
 
-        record_wake_outcome(&mut st, "s1", 10, &picked, 205, Ok(()));
+        record_wake_outcome(&mut st, "s1", 10, &picked, 205, WakeOutcome::Delivered);
         assert!(st.session.woken.is_none());
         assert_eq!(st.session.idle.since(), Some(200));
         assert!(!st.note(TELL, "k").unwrap().finished());
@@ -382,7 +394,7 @@ mod tests {
         // `idle` must NOT be cleared even though idle timestamp equals 200.
         let mut aba = st.clone();
         aba.session.hook_seq = 12;
-        record_wake_outcome(&mut aba, "s2", 10, &picked, 200, Ok(()));
+        record_wake_outcome(&mut aba, "s2", 10, &picked, 200, WakeOutcome::Delivered);
         assert_eq!(aba.session.woken.as_ref().map(|w| w.ok), Some(true));
         assert_eq!(
             aba.session.idle.since(),
@@ -392,9 +404,36 @@ mod tests {
         assert!(aba.note(TELL, "k").unwrap().finished());
 
         // Matching session and unchanged hook_seq clears idle cleanly.
-        record_wake_outcome(&mut st, "s2", 10, &picked, 205, Ok(()));
+        record_wake_outcome(&mut st, "s2", 10, &picked, 205, WakeOutcome::Delivered);
         assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(true));
         assert_eq!(st.session.idle, IdleState::Busy);
         assert!(st.note(TELL, "k").unwrap().finished());
+    }
+
+    #[test]
+    fn record_wake_outcome_uncertain_finishes_sent_todos_and_preserves_unpicked() {
+        let mut st = DirState::fresh("/tmp");
+        st.session.id = Some("s1".into());
+        st.session.idle = IdleState::Idle {
+            since: 200,
+            confirmed: true,
+        };
+        st.session.hook_seq = 10;
+        st.put(Note::new(TELL, "k1", true, vec![], "sent".into()), false);
+        let picked = deliver::snapshot_picked(&st, &[0]);
+        st.put(Note::new(TELL, "k2", true, vec![], "later".into()), false);
+
+        record_wake_outcome(
+            &mut st,
+            "s1",
+            10,
+            &picked,
+            205,
+            WakeOutcome::Uncertain("读回复超时".into()),
+        );
+        assert_eq!(st.session.idle, IdleState::Busy);
+        assert_eq!(st.session.woken.as_ref().map(|w| w.ok), Some(false));
+        assert!(st.note(TELL, "k1").unwrap().finished());
+        assert!(!st.note(TELL, "k2").unwrap().finished());
     }
 }

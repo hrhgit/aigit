@@ -216,11 +216,7 @@ fn apply_event(
                 .remove(&state::pair_key(&change, data["with"].as_str()));
         }
         "enqueued" => {
-            if data["retry"] == true
-                || change.is_empty()
-                || !data["reverts"].is_null()
-                || !data["to"].is_null()
-            {
+            if change.is_empty() || !data["reverts"].is_null() || !data["to"].is_null() {
                 return true;
             }
             let Some(version) = data["version"].as_str().filter(|v| !v.is_empty()) else {
