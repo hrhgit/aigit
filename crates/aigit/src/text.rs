@@ -172,8 +172,10 @@ pub(crate) fn event_line(e: &Value) -> String {
 }
 
 /// Single formatter for mirror status across `status`, `sync`, `publish`, `land`,
-/// and alarms.
-pub(crate) fn mirror_line(m: &Value) -> Option<String> {
+/// and alarms. When `conflict_here` is true (displayed in the blocked main
+/// checkout itself while it currently conflicts with main), advise resolving
+/// the conflict instead of telling the user to run `aigit sync` there.
+pub(crate) fn mirror_line(m: &Value, conflict_here: bool) -> Option<String> {
     let name = match s(&m["branch"]) {
         "" => s(&m["name"]),
         b => b,
@@ -196,16 +198,49 @@ pub(crate) fn mirror_line(m: &Value) -> Option<String> {
                 0 => format!("{name} 落后主干"),
                 n => format!("{name} 落后主干 {n} 次落地"),
             };
-            if dir.is_empty() {
-                format!("主检出有没提交的修改，{lag}；在那里运行 aigit sync 跟上")
+            let action = if conflict_here {
+                "先解掉这里和主干的冲突（aigit merge）"
             } else {
-                format!("主检出 {dir} 有没提交的修改，{lag}；在那里运行 aigit sync 跟上")
+                "在那里运行 aigit sync 跟上"
+            };
+            if dir.is_empty() {
+                format!("主检出有没提交的修改，{lag}；{action}")
+            } else {
+                format!("主检出 {dir} 有没提交的修改，{lag}；{action}")
             }
         }
         "blocked" | "behind" if !why.is_empty() => format!("分支 {name} 还没跟上主干：{why}"),
         "blocked" => format!("分支 {name} 还没跟上主干"),
         _ => return None,
     })
+}
+
+fn same_path(a: &str, b: &str) -> bool {
+    std::fs::canonicalize(a)
+        .ok()
+        .is_some_and(|ca| std::fs::canonicalize(b).ok().is_some_and(|cb| ca == cb))
+}
+
+fn main_checkout_has_conflict(r: &Value, m: &Value) -> bool {
+    let here = s(&r["workdir"]);
+    if here.is_empty() {
+        return false;
+    }
+    let dir = s(&m["dir"]);
+    let is_main_checkout = if !dir.is_empty() {
+        here == dir || same_path(here, dir)
+    } else {
+        let name = match s(&m["branch"]) {
+            "" => s(&m["name"]),
+            b => b,
+        };
+        !name.is_empty() && s(&r["branch"]) == format!("refs/heads/{name}")
+    };
+    if !is_main_checkout || items(&r["unresolved"]).next().is_some() {
+        return false;
+    }
+    items(&r["pending"]).next().is_some()
+        || items(&r["status"]["conflicts"]).any(|c| c["with"].is_null())
 }
 
 fn main_note_lines(note: &Value) -> Vec<String> {
@@ -363,7 +398,7 @@ fn split_mirror_for_alarms(r: &Value) -> (bool, Option<String>, Option<String>) 
     let has_alarm_section = r["queue_alarms"].is_array()
         || r["plugins"].is_array()
         || r["plugin_path_warnings"].is_array();
-    let mirror_msg = mirror_line(&r["mirror"]);
+    let mirror_msg = mirror_line(&r["mirror"], main_checkout_has_conflict(r, &r["mirror"]));
     if has_alarm_section && r["mirror"]["alarm"] == true {
         (true, None, mirror_msg)
     } else {
@@ -464,7 +499,9 @@ pub(crate) fn land_text(v: &Value) -> String {
                 let main = short(&v["work"]["main"]);
                 format!("已落地，主干现在是 {main}。\n{}", work_text(&v["work"]))
             };
-            if let Some(line) = mirror_line(&v["mirror"]) {
+            let conflict_here =
+                v["work"].is_object() && main_checkout_has_conflict(&v["work"], &v["mirror"]);
+            if let Some(line) = mirror_line(&v["mirror"], conflict_here) {
                 text.push('\n');
                 text.push_str(&line);
             }

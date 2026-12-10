@@ -320,3 +320,65 @@ fn blocked_main_checkout_records_branch_note_and_escalates_only_when_stuck() {
         "overdue mirror alarm must appear ONCE (in 警报： only, never duplicated in body):\n{overdue_text}"
     );
 }
+
+#[test]
+fn main_checkout_conflict_hint_avoids_contradictory_sync_instruction() {
+    let lab = Lab::new("mirror-main-conflict-hint");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+
+    // Untracked file in main checkout collides with same path landed from w1.
+    lab.write(&repo, "todo.txt", "local untracked\n");
+    lab.write(&w1, "todo.txt", "from w1\n");
+    assert!(landed(&lab.ok(&w1, &["land", "-m", "add todo"])));
+    lab.settle();
+
+    // `aigit sync` in the main checkout fails with conflict (exit 1).
+    let sync_out = lab
+        .command(common::AIGIT, &repo)
+        .arg("sync")
+        .output()
+        .unwrap();
+    assert_eq!(sync_out.status.code(), Some(1));
+    let sync_text = String::from_utf8_lossy(&sync_out.stdout);
+    assert!(
+        !sync_text.contains("运行 aigit sync 跟上"),
+        "sync in conflicting main checkout must not say '运行 aigit sync 跟上':\n{sync_text}"
+    );
+    assert!(
+        sync_text.contains("先解掉这里和主干的冲突（aigit merge）"),
+        "sync in conflicting main checkout must advise resolving conflict:\n{sync_text}"
+    );
+    assert_eq!(
+        sync_text.matches("运行 aigit merge").count(),
+        1,
+        "'运行 aigit merge' must appear exactly once:\n{sync_text}"
+    );
+
+    // `aigit status` in the main checkout also avoids '运行 aigit sync 跟上'.
+    let status_main = lab.text(&repo, &["status"]);
+    assert!(
+        !status_main.contains("运行 aigit sync 跟上"),
+        "status in conflicting main checkout must not say '运行 aigit sync 跟上':\n{status_main}"
+    );
+    assert!(
+        status_main.contains("先解掉这里和主干的冲突（aigit merge）"),
+        "status in conflicting main checkout must advise resolving conflict:\n{status_main}"
+    );
+    assert!(
+        status_main.matches("运行 aigit merge").count() <= 1,
+        "status must not repeat '运行 aigit merge':\n{status_main}"
+    );
+
+    // `aigit status` in another workdir keeps the original wording.
+    let status_other = lab.text(&w1, &["status"]);
+    assert!(
+        status_other.contains("在那里运行 aigit sync 跟上"),
+        "status in another workdir must keep original mirror hint:\n{status_other}"
+    );
+
+    // `--json` fields remain unchanged (`mirror.state == "blocked"`, `dirty == true`).
+    let main_json = lab.ok(&repo, &["status"]);
+    assert_eq!(main_json["mirror"]["state"], "blocked", "{main_json}");
+    assert_eq!(main_json["mirror"]["dirty"], true, "{main_json}");
+}
