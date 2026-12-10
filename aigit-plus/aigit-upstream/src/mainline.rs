@@ -8,9 +8,69 @@
 //!   是内核的 `advance` 查的（`docs/core/main-branch.md`），服务器的 `main_in` 用它。
 
 use crate::Result;
+use crate::link::answer;
 use crate::local::{DivergenceKind, State};
+use crate::machine::Machine;
+use crate::reaction::{self, Reaction};
 use crate::run::Runner;
 use crate::up::UPSTREAM_MAIN;
+use serde_json::Value;
+
+/// 统一给出“用 `aigit upstream reset` 把本机主干对齐到服务器主干”的提示（5 处共用）。
+pub fn reset_hint() -> String {
+    format!("运行 aigit upstream reset（一次把本机 main 和主干对齐到 {UPSTREAM_MAIN}）")
+}
+
+/// 错误码是否属于主干分叉类（服务器 `apart:<机器>` 与客户端分叉警报共用 `reaction::classify` 一份清单）。
+pub fn is_divergence_error(code: &str) -> bool {
+    matches!(reaction::classify(code), Reaction::Divergence(_))
+}
+
+/// 处理本机中心 `op:"advance"` 的失败回答（`up::take_resolved_merge` 与 `down::follow_main` 共用）：
+/// 一律按 `reaction::classify` 走：
+/// - `Offline`：向上返回原错误，中止本轮按掉线处理；
+/// - `Transient`：不记警报，返回 `Ok(false)`，下一轮再来；
+/// - `Divergence(kind)`：按对应种类记客户端唯一分叉警报格，返回 `Ok(false)`；
+/// - `SameNameAlarm` / `SyncAlarm`：记对应警报并向上返回错误（避免同步末尾按成功自动清掉）。
+pub(crate) fn handle_local_advance_error(m: &Machine, said: &Value, context: &str) -> Result<bool> {
+    let Err((raw_code, msg)) = answer(said) else {
+        return Ok(true);
+    };
+    let code = if raw_code.is_empty() {
+        "server".to_string()
+    } else {
+        raw_code
+    };
+    let now = aigit_plugin_kit::now();
+    match reaction::classify(&code) {
+        Reaction::Offline => crate::up::report_error(said),
+        Reaction::Transient => Ok(false),
+        Reaction::Divergence(kind) => {
+            let text = format!("{context}（{code}）：{msg}");
+            m.state.set_divergence(kind, &text, now)?;
+            Ok(false)
+        }
+        Reaction::SameNameAlarm => {
+            let detail = if msg.is_empty() {
+                context.to_string()
+            } else {
+                format!("{context}：{msg}")
+            };
+            m.state.alarm(&code, &detail, now)?;
+            Err(crate::Error::new(code, detail))
+        }
+        Reaction::SyncAlarm => {
+            let detail = if msg.is_empty() {
+                context.to_string()
+            } else {
+                format!("{context}：{msg}")
+            };
+            let text = reaction::sync_alarm_text(&code, &detail);
+            m.state.alarm("sync", &text, now)?;
+            Err(crate::Error::new(code, detail))
+        }
+    }
+}
 
 /// `commit` 是否带着 `dropped_tip` 上已有、但当前主干 `server` 上已经没有的提交。
 /// 用 `git merge-base --all` 检查全部极大公共祖先，覆盖多父合并（criss-cross merge）情形。
@@ -41,10 +101,11 @@ pub fn alarm_rewound(state: &State, seen: &str, server: &str, local: &str) -> Re
     let short = aigit_plugin_kit::short_id;
     let text = format!(
         "服务器主干从 {} 退回到了 {}，本机主干 {} 还带着退掉的提交：本机主干先不送也不跟。\
-         要跟服务器：运行 aigit upstream reset（一次把本机 main 和主干对齐到 {UPSTREAM_MAIN}）",
+         要跟服务器：{}",
         short(seen),
         short(server),
-        short(local)
+        short(local),
+        reset_hint()
     );
     state.set_divergence(DivergenceKind::Rewound, &text, aigit_plugin_kit::now())
 }

@@ -244,13 +244,16 @@ fn build_land_request(
             )?;
             return Ok(None);
         }
-        push_change_for_request(
+        if push_change_for_request(
             m,
             link,
             &ask.change,
             srv_shown.as_ref(),
             &local_queue.waiting,
-        )?;
+            report,
+        )? {
+            return Ok(None);
+        }
         srv_shown = show_on_server(link, &ask.change)?;
         if landed_live_on_server(srv_shown.as_ref(), &ask.version) {
             ctx.need_follow_main = true;

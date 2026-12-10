@@ -8,6 +8,11 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 const REWOUND_SEQ: &str = "rewound_seq";
+/// 仅在 `main_in` 成功时写入、仅由 `sync_rewound_pages` 读取的兜底记录：
+/// - 队列落地等其它路径不更新它，落后于当前主干时不会答错：正常前推时旧提交仍是当前主干的祖先，
+///   不会误报；主干被退回时主来源是内核 `main_advanced(rewritten=true)` 事件（`main_in` 开头先调
+///   `op:"main"` 对账），不会漏报。
+/// - 它仅作为内核 `state.db` 丢失重建时针对上次 `main_in` 写入提交的额外兜底。
 const LAST_MAIN: &str = "last_main";
 const REWOUND_PAGE_LIMIT: usize = 1000;
 const REWOUND_MAX_PAGES: usize = 100;
@@ -38,22 +43,25 @@ impl Server {
     }
 
     /// 检查 `commit` 是否带着服务器曾被 git 退回掉的提交；顺带清理已经回到 `main` 上的记录。
-    /// 对象已被 gc 回收（`rev` 为空）时跳过但不删记录：客户端推回带着该提交的分支时对象会回来，照样拦。
+    /// 对象已被 gc 回收（`existing_commits` 为 `None`）时跳过但不删记录：客户端推回带着该提交的
+    /// 分支时对象会回来，照样拦。全表只跑一次 `git cat-file --batch-check`，不逐行起 `rev-parse`。
     fn carries_rewound(
         &self,
         st: &ServerState,
         commit: &str,
         main: &str,
     ) -> Result<Option<String>> {
-        for tip in st.rewound_tips()? {
-            if self.run.rev(&tip)?.is_none() {
+        let tips = st.rewound_tips()?;
+        let present = self.run.existing_commits(&tips)?;
+        for (tip, resolved) in tips.into_iter().zip(present) {
+            let Some(resolved) = resolved else {
                 continue;
-            }
-            if self.run.is_ancestor(&tip, main)? {
+            };
+            if self.run.is_ancestor(&resolved, main)? {
                 st.drop_rewound(&tip)?;
                 continue;
             }
-            if crate::mainline::carries_from(&self.run, commit, &tip, main)? {
+            if crate::mainline::carries_from(&self.run, commit, &resolved, main)? {
                 return Ok(Some(tip));
             }
         }
@@ -144,10 +152,11 @@ fn reject_rewound_main_in(
     }
     let text = format!(
         "服务器主干曾从 {} 退回到 {}，本机主干 {} 还带着被退掉的提交，不收。\
-         要跟服务器：在本机运行 aigit upstream reset",
+         要跟服务器：在本机{}",
         short(tip),
         short(main),
-        short(commit)
+        short(commit),
+        crate::mainline::reset_hint()
     );
     let mut v = fail("rewound", text);
     v["data"] = json!({"dropped": tip, "main": main});
@@ -163,32 +172,7 @@ fn handle_main_in_advance_error(
     let short = aigit_plugin_kit::short_id;
     let data = &said["data"];
     let err_code = said["error"].as_str().unwrap_or("");
-    let text = match err_code {
-        "rewound" => format!(
-            "本机看到的服务器主干 {} 已经被退回掉了（现在是 {}），不收，免得把退掉的提交送回去。\
-             要跟服务器：在本机运行 aigit upstream reset",
-            short(base.unwrap_or("")),
-            short(data["main"].as_str().unwrap_or(""))
-        ),
-        "landing_outside" => {
-            let marked: Vec<&str> = data["commits"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c.as_str().map(short))
-                .collect();
-            format!(
-                "本机 main 分支上的提交 {} 带着落地的说明行（Aigit-Change、Aigit-Version 等），落地只能经服务器的队列，不收。\
-                 本机中心自己落了地时先 aigit upstream install，再把本机 main 退到服务器的主干、重新请求落地；\
-                 手写的说明行改掉提交说明再提交",
-                marked.join("、")
-            )
-        }
-        "conflict" => "本机 main 分支上的提交和服务器的主干冲突，在检出 main 的目录里 git merge refs/aigit/upstream/main、解决后提交，下次同步会接过去".to_string(),
-        "main_moved" => return fail("busy", "主干一直在动，下次再并"),
-        _ => return said,
-    };
-    if !machine.is_empty() && matches!(err_code, "rewound" | "landing_outside" | "conflict") {
+    if !machine.is_empty() && crate::mainline::is_divergence_error(err_code) {
         let srv_text = format!(
             "机器 {} 并入主干失败（{err_code}）：需在该机器处理主干分叉后重同步",
             short(machine)
@@ -199,6 +183,33 @@ fn handle_main_in_advance_error(
             aigit_plugin_kit::now(),
         );
     }
+    let text = match err_code {
+        "rewound" => format!(
+            "本机看到的服务器主干 {} 已经被退回掉了（现在是 {}），不收，免得把退掉的提交送回去。\
+             要跟服务器：在本机{}",
+            short(base.unwrap_or("")),
+            short(data["main"].as_str().unwrap_or("")),
+            crate::mainline::reset_hint()
+        ),
+        "landing_outside" => {
+            let marked: Vec<&str> = data["commits"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.as_str().map(short))
+                .collect();
+            format!(
+                "本机 main 分支上的提交 {} 带着落地的说明行（Aigit-Change、Aigit-Version 等），落地只能经服务器的队列，不收。\
+                 本机中心自己落了地时先 aigit upstream install，再{}、重新请求落地；\
+                 手写的说明行改掉提交说明再提交",
+                marked.join("、"),
+                crate::mainline::reset_hint()
+            )
+        }
+        "conflict" => "本机 main 分支上的提交和服务器的主干冲突，在检出 main 的目录里 git merge refs/aigit/upstream/main、解决后提交，下次同步会接过去".to_string(),
+        "main_moved" => return fail("busy", "主干一直在动，下次再并"),
+        _ => return said,
+    };
     let mut v = fail(err_code, text);
     v["data"] = data.clone();
     v
@@ -215,6 +226,7 @@ fn sync_rewound_pages(
 ) -> Result<std::result::Result<ServerState, Value>> {
     let st = ServerState::open(data_dir)?;
     let mut tips = vec![];
+    // `LAST_MAIN` 仅是内核 `state.db` 丢失重建时的额外兜底；正常情形以内核 `main_advanced` 事件为准。
     if let Some(prev) = st.meta(LAST_MAIN)?
         && prev != main
         && run.rev(&prev)?.is_some()

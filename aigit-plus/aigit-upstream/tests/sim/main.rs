@@ -278,7 +278,7 @@ fn crashed_mid_mail_reports_aborted_and_alarms() {
 
 struct FaultLink<'a> {
     inner: net::FakeLink<'a>,
-    fail_publish: bool,
+    fail_publish: Option<&'static str>,
     wrong_protocol: bool,
     busy_latest_once: bool,
     busy_old_show_once: bool,
@@ -288,7 +288,7 @@ impl<'a> FaultLink<'a> {
     fn new(inner: net::FakeLink<'a>) -> Self {
         Self {
             inner,
-            fail_publish: false,
+            fail_publish: None,
             wrong_protocol: false,
             busy_latest_once: false,
             busy_old_show_once: false,
@@ -306,8 +306,11 @@ impl aigit_upstream::link::Link for FaultLink<'_> {
             Some("hello") if self.wrong_protocol => {
                 return Ok(json!({"ok": true, "protocol": 999, "main": ""}));
             }
-            Some("publish") if self.fail_publish => {
-                return Ok(json!({"ok": false, "error": "busy", "message": "注入的 publish 忙"}));
+            Some("publish") if self.fail_publish.is_some() => {
+                let code = self.fail_publish.unwrap();
+                return Ok(
+                    json!({"ok": false, "error": code, "message": format!("注入的 publish 失败（{code}）")}),
+                );
             }
             Some("latest") if self.busy_latest_once => {
                 self.busy_latest_once = false;
@@ -381,7 +384,8 @@ fn protocol_mismatch_alarms_and_clears_on_recovery() {
     );
 }
 
-// 警报与恢复回归：send:<change> 失败记警报，下次成功送上去后清除。
+// 警报与恢复回归：send:<change> 失败记警报，下次成功送上去后清除；
+// 瞬时错（busy / stale_session）按 reaction::classify 不记 send:<change>，留待下轮重发。
 #[test]
 fn send_alarm_clears_after_successful_retry() {
     let sim = Sim::new("alarm-send", 1, 89);
@@ -389,7 +393,7 @@ fn send_alarm_clears_after_successful_retry() {
     let ca = sim.w.change(&sim.ms[0]);
     let mut m = sim.machine(0);
     let mut link = FaultLink::new(net::FakeLink::new(&sim.net, &sim.server, m.run.clone()));
-    link.fail_publish = true;
+    link.fail_publish = Some("invalid");
     m.pass(&mut link).unwrap();
     let alarm_key = format!("send:{ca}");
     assert!(
@@ -400,7 +404,7 @@ fn send_alarm_clears_after_successful_retry() {
             .any(|(k, _, _)| k == &alarm_key),
         "publish 失败应记 send:<change> 警报"
     );
-    link.fail_publish = false;
+    link.fail_publish = None;
     m.pass(&mut link).unwrap();
     assert!(
         !m.state
@@ -410,6 +414,36 @@ fn send_alarm_clears_after_successful_retry() {
             .any(|(k, _, _)| k == &alarm_key),
         "后续发送成功后应清除 send:<change> 警报"
     );
+}
+
+#[test]
+fn publish_transient_errors_do_not_write_send_alarm_and_retry_next_round() {
+    let sim = Sim::new("alarm-send-transient", 1, 93);
+    sim.w.edit(&sim.ms[0], "f0.txt", 1, "alpha-transient");
+    let ca = sim.w.change(&sim.ms[0]);
+    let alarm_key = format!("send:{ca}");
+    let mut m = sim.machine(0);
+    let mut link = FaultLink::new(net::FakeLink::new(&sim.net, &sim.server, m.run.clone()));
+
+    for code in ["busy", "stale_session"] {
+        link.fail_publish = Some(code);
+        let rep = m.pass(&mut link).unwrap();
+        assert_eq!(rep.sent_versions, 0, "瞬时错 {code} 本轮未送出");
+        assert!(
+            !m.state
+                .alarms()
+                .unwrap()
+                .iter()
+                .any(|(k, _, _)| k == &alarm_key),
+            "publish 遇瞬时错 {code} 不得写 send:<change> 警报：{:?}",
+            m.state.alarms().unwrap()
+        );
+    }
+
+    link.fail_publish = None;
+    let rep = m.pass(&mut link).unwrap();
+    assert_eq!(rep.sent_versions, 1, "恢复后下一轮应成功补送版本");
+    assert!(m.state.alarms().unwrap().is_empty());
 }
 
 // 恢复回归：同步遇服务器 latest/show 暂时 busy 不吞错、不丢改动，恢复后下次同步能拿进来。

@@ -416,3 +416,33 @@ fn parse_worktrees_porcelain_z_skips_bare_and_prunable_and_keeps_special_paths()
         ]
     );
 }
+
+#[test]
+fn trailers_matches_kernel_rules() {
+    use super::trailers;
+
+    // 只看末段（正文引用不算，后面跟了文字的段落也不算）。
+    let quoted = "title\n\nAs the old commit said:\nAigit-Version: old\n";
+    let message = format!("{quoted}\nAigit-Change: c1\nAigit-Version: v1\nAigit-Label: a=b\n\n");
+    assert_eq!(trailers(&message, "Aigit-Change"), vec!["c1"]);
+    assert_eq!(trailers(&message, "Aigit-Version"), vec!["v1"]);
+    assert_eq!(trailers(&message, "Aigit-Label"), vec!["a=b"]);
+
+    let followed_by_text = "title\n\nAigit-Change: c1\n\nmore text\n";
+    assert!(trailers(followed_by_text, "Aigit-Change").is_empty());
+
+    // 缩进、小写、冒号后缺空格都不算。
+    let non_matching = concat!(
+        "title\n\n",
+        "  Aigit-Change: indented\n",
+        "\tAigit-Change: tabbed\n",
+        "aigit-change: lower\n",
+        "Aigit-Change:nospace\n",
+    );
+    assert!(trailers(non_matching, "Aigit-Change").is_empty());
+
+    // 同一键多条及首尾空白裁剪。
+    let multi = "title\n\nAigit-Revert: r1\nAigit-Revert:  r2  \n";
+    assert_eq!(trailers(multi, "Aigit-Revert"), vec!["r1", "r2"]);
+    assert!(trailers("", "Aigit-Change").is_empty());
+}

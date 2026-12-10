@@ -200,36 +200,43 @@ pub fn run(git: &Git, clock: &dyn Clock) -> Result<()> {
             clock.sleep(backoff.wait());
             continue;
         }
-        let _ = machine.state.clear_alarm("config");
         match PipeLink::connect(git, &cfg) {
-            Ok(mut link) => match connected(
-                &mut machine,
-                &mut link,
-                &mut cfg,
-                &mut cfg_watch,
-                &local,
-                clock,
-                &mut backoff,
-            ) {
-                LoopEnd::Reconnect => continue,
-                LoopEnd::Exit => return Ok(()),
-                LoopEnd::Backoff => {
-                    clock.sleep(backoff.wait());
-                    continue;
+            Ok(mut link) => {
+                let _ = machine.state.clear_alarm("config");
+                match connected(
+                    &mut machine,
+                    &mut link,
+                    &mut cfg,
+                    &mut cfg_watch,
+                    &local,
+                    clock,
+                    &mut backoff,
+                ) {
+                    LoopEnd::Reconnect => continue,
+                    LoopEnd::Exit => return Ok(()),
+                    LoopEnd::Backoff => {
+                        clock.sleep(backoff.wait());
+                        continue;
+                    }
+                    LoopEnd::Offline => {
+                        let _ = machine.check_installed_with(&cfg);
+                        offline(&machine, &cfg, clock)?;
+                        clock.sleep(backoff.wait());
+                    }
                 }
-                LoopEnd::Offline => {}
-            },
-            Err(e) if e.code == "config" || e.code == "no_remote" => {
-                let _ = machine.state.alarm("config", &e.message, clock.unix());
-                eprintln!("aigit-upstream：配置无效：{}", e.message);
-                clock.sleep(backoff.wait());
-                continue;
             }
-            Err(e) => eprintln!("aigit-upstream：连不上服务器：{}", e.message),
+            Err(e) => {
+                match super::handle_connect_error(&machine, &cfg, clock, &e)? {
+                    super::ConnectErrorKind::Config => {
+                        eprintln!("aigit-upstream：配置无效：{}", e.message);
+                    }
+                    super::ConnectErrorKind::Offline => {
+                        eprintln!("aigit-upstream：连不上服务器：{}", e.message);
+                    }
+                }
+                clock.sleep(backoff.wait());
+            }
         }
-        let _ = machine.check_installed_with(&cfg);
-        offline(&machine, &cfg, clock)?;
-        clock.sleep(backoff.wait());
     }
 }
 

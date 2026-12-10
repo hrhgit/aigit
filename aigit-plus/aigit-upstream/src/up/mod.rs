@@ -129,27 +129,13 @@ fn take_resolved_merge(
         "commit": branch,
         "base": local,
     }));
-    match answer(&said) {
-        Ok(v) => {
-            if let Some(new_local) = v["main"].as_str() {
-                *local = new_local.to_string();
-            }
-            Ok(true)
-        }
-        Err((code, msg)) => match reaction::classify(&code) {
-            Reaction::Offline => report_error(&said),
-            Reaction::Transient => Ok(false),
-            _ => {
-                let text = format!("本机主干接不住分支上的提交（{code}）：{msg}");
-                m.state.set_divergence(
-                    DivergenceKind::MainConflict,
-                    &text,
-                    aigit_plugin_kit::now(),
-                )?;
-                Ok(false)
-            }
-        },
+    if said["ok"] != true {
+        return mainline::handle_local_advance_error(m, &said, "本机主干接不住分支上的提交");
     }
+    if let Some(new_local) = said["main"].as_str() {
+        *local = new_local.to_string();
+    }
+    Ok(true)
 }
 
 fn apply_main_in_reply(
@@ -329,18 +315,68 @@ fn clear_stale_send_alarms(m: &Machine, local_own: &[(&str, &Value)]) -> Result<
     Ok(())
 }
 
-/// 批量推送并逐个 `publish` 待发版本；单改动出错记 `send:<改动>` 不挡其它改动。
+struct SendPlan<'a> {
+    change: &'a str,
+    local_item: &'a Value,
+    versions: Vec<String>,
+    prev: Option<String>,
+}
+
+/// 为单个本机自有改动规划待送版本（先补送排队中的中间版本，再送最新一版），并收集推包 refspec。
+fn plan_change_versions<'a>(
+    m: &Machine,
+    change: &'a str,
+    local_item: &'a Value,
+    srv_ver: Option<&str>,
+    local_waiting: &[LocalAsk],
+    refspecs: &mut Vec<String>,
+) -> Result<Option<SendPlan<'a>>> {
+    let Some(local_ver) = local_item["version"]["commit"].as_str() else {
+        return Ok(None);
+    };
+    let was = srv_ver.unwrap_or("");
+    let mut versions = pending_intermediate_versions(m, change, local_ver, was, local_waiting)?;
+    if local_ver != was {
+        versions.push(local_ver.to_string());
+    }
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    for v in &versions {
+        refspecs.push(version_ref(change, v));
+    }
+    Ok(Some(SendPlan {
+        change,
+        local_item,
+        versions,
+        prev: srv_ver.map(str::to_string),
+    }))
+}
+
+/// 批量推送并逐个 `publish` 待发版本（`sync_versions` 与 `push_change_for_request` 共用）：
+/// - `Offline` 中断整轮；
+/// - `Transient`（`busy`、`stale_session` 等）不记 `send:<改动>`，留待下轮重试；
+/// - 其余要人处理的错记 `send:<改动>` 不挡其它改动；服务器已关记 `server_closed:<改动>`。
+///
+/// 返回是否遇到瞬时错误（供 `build_land_request` 决定下轮重试而不是永久拒绝请求）。
 fn publish_plans(
     m: &Machine,
     link: &mut dyn Link,
     refspecs: &[String],
-    plans: Vec<(&str, &Value, Vec<String>, Option<String>)>,
+    plans: Vec<SendPlan<'_>>,
     report: &mut Report,
-) -> Result<()> {
+) -> Result<bool> {
     if !refspecs.is_empty() {
         link.push(refspecs)?;
     }
-    for (cid, local_item, versions, mut prev) in plans {
+    let mut had_transient = false;
+    for SendPlan {
+        change: cid,
+        local_item,
+        versions,
+        mut prev,
+    } in plans
+    {
         let dir = &local_item["dir"];
         let mut ok = true;
         for v in versions {
@@ -355,23 +391,28 @@ fn publish_plans(
                     }
                     m.state.clear_alarm(&format!("server_closed:{cid}"))?;
                 }
-                Err(e) if matches!(reaction::classify(&e.code), Reaction::Offline) => {
-                    return Err(e);
-                }
-                Err(e) => {
-                    ok = false;
-                    let text = format!("改动 {cid} 送不上去：{}", e.message);
-                    m.state
-                        .alarm(&format!("send:{cid}"), &text, aigit_plugin_kit::now())?;
-                    break;
-                }
+                Err(e) => match reaction::classify(&e.code) {
+                    Reaction::Offline => return Err(e),
+                    Reaction::Transient => {
+                        ok = false;
+                        had_transient = true;
+                        break;
+                    }
+                    Reaction::Divergence(_) | Reaction::SameNameAlarm | Reaction::SyncAlarm => {
+                        ok = false;
+                        let text = format!("改动 {cid} 送不上去：{}", e.message);
+                        m.state
+                            .alarm(&format!("send:{cid}"), &text, aigit_plugin_kit::now())?;
+                        break;
+                    }
+                },
             }
         }
         if ok {
             m.state.clear_alarm(&format!("send:{cid}"))?;
         }
     }
-    Ok(())
+    Ok(had_transient)
 }
 
 /// 比对本机开着的自有改动与服务器现状：服务器缺的版本一次推上去并 `publish`。
@@ -431,13 +472,11 @@ pub fn sync_versions(
             m.state.clear_alarm(&format!("server_closed:{cid}"))?;
             continue;
         }
-        let mut to_send =
-            pending_intermediate_versions(m, cid, local_ver, srv_ver.unwrap_or(""), local_waiting)?;
-        to_send.push(local_ver.to_string());
-        for v in &to_send {
-            refspecs.push(version_ref(cid, v));
+        if let Some(plan) =
+            plan_change_versions(m, cid, local_item, srv_ver, local_waiting, &mut refspecs)?
+        {
+            plans.push(plan);
         }
-        plans.push((cid, local_item, to_send, srv_ver.map(str::to_string)));
     }
 
     publish_plans(m, link, &refspecs, plans, report)?;
@@ -446,40 +485,30 @@ pub fn sync_versions(
 }
 
 /// 供 `reconcile` 在本机落地请求的某一版尚不在服务器上时临时补发一次。
+/// 与 `sync_versions` 共用同一条“规划版本 → push → 逐版 publish”路径（含更新
+/// `report.sent_versions` 与维护 `send:<改动>` / `server_closed:<改动>` 警报）。
+/// 返回 `Ok(true)` 表示遇到瞬时错误，调用方应留待下轮重试而非永久拒绝请求。
 pub(super) fn push_change_for_request(
     m: &Machine,
     link: &mut dyn Link,
     change: &str,
     server_shown: Option<&Value>,
     local_waiting: &[LocalAsk],
-) -> Result<()> {
+    report: &mut Report,
+) -> Result<bool> {
     let shown = batch::local(m, &[change.to_string()])?;
     let local_item = &shown[0];
     if local_item["ok"] != true || !local_item["dir"]["gone"].is_boolean() {
-        return Ok(());
+        return Ok(false);
     }
-    let Some(local_ver) = local_item["version"]["commit"].as_str() else {
-        return Ok(());
-    };
     let srv_ver = server_shown.and_then(|s| s["version"]["commit"].as_str());
-    let was = srv_ver.unwrap_or("");
-    let mut versions = pending_intermediate_versions(m, change, local_ver, was, local_waiting)?;
-    if local_ver != was {
-        versions.push(local_ver.to_string());
-    }
-    if versions.is_empty() {
-        return Ok(());
-    }
-    let refspecs: Vec<String> = versions.iter().map(|v| version_ref(change, v)).collect();
-    link.push(&refspecs)?;
-    let mut prev = srv_ver.map(str::to_string);
-    for v in versions {
-        let (_, closed) = publish_one(link, change, &v, &local_item["dir"], &mut prev, true)?;
-        if closed {
-            break;
-        }
-    }
-    Ok(())
+    let mut refspecs = vec![];
+    let Some(plan) =
+        plan_change_versions(m, change, local_item, srv_ver, local_waiting, &mut refspecs)?
+    else {
+        return Ok(false);
+    };
+    publish_plans(m, link, &refspecs, vec![plan], report)
 }
 
 /// 双向同步关闭（放在排队请求对账之后）：

@@ -260,6 +260,31 @@ pub fn on_event_with_config(git: &Git, cfg: &Config) -> Result<()> {
     ensure_with_config(git, cfg)
 }
 
+/// `PipeLink::connect` 失败时的分类结果（前台 `once_with_config` 与常驻 `watch::run` 共用）。
+pub(super) enum ConnectErrorKind {
+    /// 配置无效或缺远端地址（`config`、`no_remote`）：记 `config` 警报，不算掉线。
+    Config,
+    /// 其余连服失败：清 `config` 警报、核对安装并按掉线计 `offline_since`/`offline`。
+    Offline,
+}
+
+/// 统一处理 `PipeLink::connect` 失败（前台 `once_with_config` 与常驻 `watch::run` 共用）。
+pub(super) fn handle_connect_error(
+    machine: &Machine,
+    cfg: &Config,
+    clock: &dyn crate::clock::Clock,
+    err: &crate::Error,
+) -> Result<ConnectErrorKind> {
+    if matches!(err.code.as_ref(), "config" | "no_remote") {
+        machine.state.alarm("config", &err.message, clock.unix())?;
+        return Ok(ConnectErrorKind::Config);
+    }
+    let _ = machine.state.clear_alarm("config");
+    let _ = machine.check_installed_with(cfg);
+    offline(machine, cfg, clock)?;
+    Ok(ConnectErrorKind::Offline)
+}
+
 /// 前台同步一次（`aigit upstream`）：单次读配置校验客户端角色（不建库、不写警报），再连上、送、拿并退出。
 pub fn once(git: &Git) -> Result<crate::machine::Report> {
     let cfg = Config::load(git)?;
@@ -271,11 +296,14 @@ pub fn once_with_config(git: &Git, cfg: &Config) -> Result<crate::machine::Repor
     crate::role::check(cfg, crate::role::Need::Client)?;
     cfg.validate_timing()?;
     let mut machine = Machine::from_git(git.clone())?;
+    let clock = crate::clock::SystemClock::default();
     let mut link = match PipeLink::connect(git, cfg) {
-        Ok(l) => l,
+        Ok(l) => {
+            let _ = machine.state.clear_alarm("config");
+            l
+        }
         Err(e) => {
-            let _ = machine.check_installed_with(cfg);
-            offline(&machine, cfg, &crate::clock::SystemClock::default())?;
+            handle_connect_error(&machine, cfg, &clock, &e)?;
             return Err(e);
         }
     };
@@ -285,12 +313,7 @@ pub fn once_with_config(git: &Git, cfg: &Config) -> Result<crate::machine::Repor
             machine.state.set_meta("offline_since", "")?;
         }
         Err(e) => {
-            crate::reaction::record_pass_error(
-                &machine,
-                cfg,
-                &crate::clock::SystemClock::default(),
-                e,
-            )?;
+            crate::reaction::record_pass_error(&machine, cfg, &clock, e)?;
         }
     }
     report

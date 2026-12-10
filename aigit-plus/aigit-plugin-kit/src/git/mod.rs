@@ -490,5 +490,22 @@ impl Git {
     }
 }
 
+/// 读取提交说明末段里所有 `键: 值` 行的值（与内核 `aigit-core::git::trailers` 规则完全一致）：
+/// 只看最后一个非空段落，严格区分大小写、不允许前导缩进、要求 `"{key}: "`（冒号后带空格）。
+/// 末段以外（正文引用等）不算说明行。
+pub fn trailers(message: &str, key: &str) -> Vec<String> {
+    let prefix = format!("{key}: ");
+    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let start = lines
+        .iter()
+        .rposition(|l| l.trim().is_empty())
+        .map_or(0, |blank| blank + 1);
+    lines[start..]
+        .iter()
+        .filter_map(|l| l.strip_prefix(&prefix))
+        .map(|v| v.trim().to_string())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests;

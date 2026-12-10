@@ -301,19 +301,25 @@ fn read_local_main_if_initialized(git: &Git) -> Option<Value> {
     (info["ok"] == true).then_some(info)
 }
 
-fn has_landing_trailers(run: &Runner, base: &str, tip: &str) -> Result<bool> {
+const LANDING_TRAILER_KEYS: [&str; 4] = [
+    "Aigit-Change",
+    "Aigit-Version",
+    "Aigit-Revert",
+    "Aigit-Rollback",
+];
+
+/// 检查 `base..tip` 之间是否有任何提交在末段带着内核认的落地说明行（与内核 `advance::outside_only` 一致）。
+/// `git log` 失败直接向上报错，不再悄悄当成“没有”。
+pub fn has_landing_trailers(run: &Runner, base: &str, tip: &str) -> Result<bool> {
     let range = format!("{base}..{tip}");
-    let out = run.git(&["log", "--format=%B", &range])?;
-    if out.code != 0 {
-        return Ok(false);
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    Ok(text.lines().any(|line| {
-        let low = line.trim_start().to_ascii_lowercase();
-        low.starts_with("aigit-change:")
-            || low.starts_with("aigit-version:")
-            || low.starts_with("aigit-revert:")
-            || low.starts_with("aigit-rollback:")
+    let out = run
+        .git(&["log", "-z", "--format=%B", &range])?
+        .checked(|| format!("git log -z --format=%B {range}"))?;
+    Ok(out.stdout.split(|&b| b == 0).any(|rec| {
+        let msg = String::from_utf8_lossy(rec);
+        LANDING_TRAILER_KEYS
+            .iter()
+            .any(|key| !aigit_plugin_kit::git::trailers(&msg, key).is_empty())
     }))
 }
 
@@ -364,11 +370,12 @@ fn check_initial_divergence(
     let kind = DivergenceKind::MainConflict;
     let msg = format!(
         "本机主干 {} 已与服务器主干 {} 分叉（可能曾在本机单机落地或双方各自前进）；\
-         已记入 {} 警报并拉回 {}。如需放弃本机分叉直接跟上服务器，请运行 aigit upstream reset",
+         已记入 {} 警报并拉回 {}。如需放弃本机分叉直接跟上服务器，请{}",
         short(local_main),
         short(server_main),
         kind.as_str(),
         crate::up::UPSTREAM_MAIN,
+        crate::mainline::reset_hint(),
     );
     let st = State::open(&git.data_dir)?;
     st.set_divergence(kind, &msg, aigit_plugin_kit::now())?;

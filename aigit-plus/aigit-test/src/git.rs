@@ -11,6 +11,7 @@ use std::fs;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
+pub use aigit_plugin_kit::git::trailers;
 pub use aigit_plugin_kit::short_id;
 
 pub const NOTES_REF: &str = "aigit";
@@ -229,21 +230,6 @@ impl Repo {
         let out = output(command(test_dir).args(["clean", "-fdx"]), None)?;
         out.checked(|| "清理测试目录构建缓存".to_string()).map(drop)
     }
-}
-
-/// Extract trailer values (`Key: value`) from the last paragraph of a commit message.
-pub fn trailers(message: &str, key: &str) -> Vec<String> {
-    let prefix = format!("{key}: ");
-    let lines: Vec<&str> = message.trim_end().lines().collect();
-    let start = lines
-        .iter()
-        .rposition(|l| l.trim().is_empty())
-        .map_or(0, |blank| blank + 1);
-    lines[start..]
-        .iter()
-        .filter_map(|l| l.strip_prefix(&prefix))
-        .map(|v| v.trim().to_string())
-        .collect()
 }
 
 #[cfg(test)]

@@ -98,6 +98,55 @@ impl Runner {
             .filter(|s| !s.is_empty()))
     }
 
+    /// 一次 `git cat-file --batch-check` 批量查询多个对象是否为仓库里存在的提交，
+    /// 返回与 `specs` 一一对应的完整提交号（不存在或非提交为 `None`）。
+    pub fn existing_commits(&self, specs: &[String]) -> Result<Vec<Option<String>>> {
+        if specs.is_empty() {
+            return Ok(vec![]);
+        }
+        let mut results = vec![None; specs.len()];
+        let mut query_indices = Vec::with_capacity(specs.len());
+        let mut input = Vec::new();
+        for (idx, spec) in specs.iter().enumerate() {
+            if spec.is_empty() || spec.contains(['\n', '\r', '\0']) {
+                continue;
+            }
+            query_indices.push(idx);
+            input.extend_from_slice(spec.as_bytes());
+            input.extend_from_slice(b"^{commit}\n");
+        }
+        if query_indices.is_empty() {
+            return Ok(results);
+        }
+        let mut cmd = self.git_command(&["cat-file", "--batch-check"]);
+        let out =
+            git::output(&mut cmd, Some(&input))?.checked(|| "git cat-file --batch-check".into())?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = text.lines().collect();
+        if lines.len() != query_indices.len() {
+            return crate::err(
+                "git",
+                format!(
+                    "git cat-file --batch-check 输出行数不符（期望 {}，得到 {}）",
+                    query_indices.len(),
+                    lines.len()
+                ),
+            );
+        }
+        for (idx, line) in query_indices.into_iter().zip(lines) {
+            if line.ends_with(" missing") || line.ends_with(" ambiguous") {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            if let (Some(oid), Some("commit"), Some(_size)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                results[idx] = Some(oid.to_string());
+            }
+        }
+        Ok(results)
+    }
+
     /// `a` 在不在 `b` 的历史里（`a` 是 `b` 也算）。
     pub fn is_ancestor(&self, a: &str, b: &str) -> Result<bool> {
         let out = self.git(&["merge-base", "--is-ancestor", a, b])?;

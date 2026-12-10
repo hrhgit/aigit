@@ -50,7 +50,7 @@ pub fn follow_main(m: &mut Machine, link: &mut dyn Link) -> Result<bool> {
         "op": "advance", "commit": server, "base": local, "landings": true,
     }));
     if said["ok"] != true {
-        return Ok(false); // 主干在动、被退回：这次不移，下次再看
+        return mainline::handle_local_advance_error(m, &said, "本机主干跟不上服务器主干");
     }
     let now_local = said["main"].as_str().unwrap_or(&server);
     mainline::clear_divergence_if_ancestor(&m.run, &m.state, now_local, &server)?;
