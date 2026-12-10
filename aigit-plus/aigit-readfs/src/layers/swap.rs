@@ -219,6 +219,8 @@ struct PostCommitCleanup {
     staged: Vec<PathBuf>,
 }
 
+type SwapLock<'a> = (RwLockWriteGuard<'a, ()>, HashSet<PathBuf>);
+
 /// 获取 `cow.op` 写锁并快照活跃写句柄；若 `must_update` 命中正被打开来写的上层文件，
 /// 立刻放开写锁并在收尾时间内按翻倍间隔重试（绝不持写锁睡眠，避免阻塞 FUSE 操作），
 /// 到时仍开着则带当时的 `active_writes` 交由 `build_plan` 报“正被打开来写”。
@@ -227,9 +229,14 @@ fn lock_for_swap<'a>(
     cow: &'a Cow,
     must_update: &[PathBuf],
     active_writes: &mut impl FnMut() -> HashSet<PathBuf>,
-) -> (RwLockWriteGuard<'a, ()>, HashSet<PathBuf>) {
-    let settled = wait_release::<_, _, std::convert::Infallible>(|| {
-        try_lock_for_swap_once(layers, cow, must_update, active_writes)
+) -> SwapLock<'a> {
+    let Ok(settled) = wait_release::<_, _, std::convert::Infallible>(|| {
+        Ok(try_lock_for_swap_once(
+            layers,
+            cow,
+            must_update,
+            active_writes,
+        ))
     });
     finish_lock_for_swap(cow, active_writes, settled)
 }
@@ -243,12 +250,19 @@ pub(super) fn lock_for_swap_within<'a>(
     limit: std::time::Duration,
     initial: std::time::Duration,
     max_step: std::time::Duration,
-) -> (RwLockWriteGuard<'a, ()>, HashSet<PathBuf>) {
-    let settled = crate::timeouts::wait_release_within::<_, _, std::convert::Infallible>(
+) -> SwapLock<'a> {
+    let Ok(settled) = crate::timeouts::wait_release_within::<_, _, std::convert::Infallible>(
         limit,
         initial,
         max_step,
-        || try_lock_for_swap_once(layers, cow, must_update, active_writes),
+        || {
+            Ok(try_lock_for_swap_once(
+                layers,
+                cow,
+                must_update,
+                active_writes,
+            ))
+        },
     );
     finish_lock_for_swap(cow, active_writes, settled)
 }
@@ -258,36 +272,29 @@ fn try_lock_for_swap_once<'a>(
     cow: &'a Cow,
     must_update: &[PathBuf],
     active_writes: &mut impl FnMut() -> HashSet<PathBuf>,
-) -> std::result::Result<
-    Settle<(RwLockWriteGuard<'a, ()>, HashSet<PathBuf>), ()>,
-    std::convert::Infallible,
-> {
+) -> Settle<SwapLock<'a>, ()> {
     let guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
     let active = active_writes();
     if has_blocking_active_write(layers, must_update, &active) {
         drop(guard);
-        Ok(Settle::Busy(()))
+        Settle::Busy(())
     } else {
-        Ok(Settle::Ready((guard, active)))
+        Settle::Ready((guard, active))
     }
 }
 
 fn finish_lock_for_swap<'a>(
     cow: &'a Cow,
     active_writes: &mut impl FnMut() -> HashSet<PathBuf>,
-    settled: std::result::Result<
-        Settle<(RwLockWriteGuard<'a, ()>, HashSet<PathBuf>), ()>,
-        std::convert::Infallible,
-    >,
-) -> (RwLockWriteGuard<'a, ()>, HashSet<PathBuf>) {
+    settled: Settle<SwapLock<'a>, ()>,
+) -> SwapLock<'a> {
     match settled {
-        Ok(Settle::Ready(pair)) => pair,
-        Ok(Settle::Busy(())) => {
+        Settle::Ready(pair) => pair,
+        Settle::Busy(()) => {
             let guard = cow.op.write().unwrap_or_else(|e| e.into_inner());
             let active = active_writes();
             (guard, active)
         }
-        Err(never) => match never {},
     }
 }
 
