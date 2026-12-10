@@ -35,7 +35,7 @@
 
 冲突出现和消失各记一个事件（`conflict_found`、`conflict_cleared`）。
 
-**合并结果记在库里，按合并规则和三棵树认。** 同样的三棵树和规则只合一次，结果记两天、最多留 5 万条（`diffs` 缓存同样上限）：`merges` 按最近用过的时间淘汰（命中距上次记时间超过一小时刷新），`diffs` 按写入时间淘汰，在重算写完之后用自己的短事务分批删（每表先删最多 2000 条过期，再删最多 2000 条超量），不占落地的写锁。合并规则指的是三棵树以外会改变合并结果的东西：`merge.*`、`diff.*`、`filter.*` 和几项 `core.*` 配置、`info/attributes`、全局和系统的属性文件，以及 git 程序本身；全表和读法见 `merge-check.md` 的“合并规则”。`.gitattributes` 取自对方树，已经算在三棵树里。`merges` 主键带上规则的键，写入时在写事务内校验当前规则未变，所以并发切换规则时旧规则的合并结果不会污染新缓存。会同步合并规则的请求（见 `../plugins/kernel-interface/README.md` 的核对表）统一查一次规则和记下的是不是同一份，不是就清掉旧合并、留一条“全部要重算”的记号：装上、拿掉合并驱动或改配置马上生效，不用等哪一边记新版本。比的时候优先用进程内的 git 库，不起 git；库答不了（`AIGIT_NO_LIB=1`、含 `includeIf` 或 `extensions.worktreeConfig`）时改用 `git` 进程读，不跳过。规则里有读不清的一项时，合并结果不记、也不走任何省事的路，每个合并都问 git。合并驱动自己的设置（比如它调哪个外部工具）不在里面，改了只影响以后新算的合并。一次重算问 git 几次、哪些合并可以不问，见 `merge-check.md`。工作目录每次跑 `aigit sync` 或 `aigit status` 都会看到当前的冲突和没读过的事件。
+**合并结果记在库里，按合并规则和三棵树认。** 同样的三棵树和规则只合一次，结果记两天、最多留 5 万条（`diffs` 缓存同样上限）：`merges` 按最近用过的时间淘汰（命中距上次记时间超过一小时刷新），`diffs` 按写入时间淘汰，在重算写完之后用自己的短事务分批删（每表先删最多 2000 条过期，再删最多 2000 条超量），不占落地的写锁。合并规则指的是三棵树以外会改变合并结果的东西：`merge.*`、`diff.*`、`filter.*` 和几项 `core.*` 配置、`info/attributes`、全局和系统的属性文件，以及 git 程序本身；全表和读法见 `merge-check.md` 的“合并规则”。`.gitattributes` 取自对方树，已经算在三棵树里。`merges` 主键带上规则的键，写入时在写事务内校验当前规则未变，所以并发切换规则时旧规则的合并结果不会污染新缓存。全部请求开头都会查一次规则和记下的是不是同一份（见 `../plugins/kernel-interface/README.md`），不是（或库里缺 `meta.merge_rules` 键）就清掉旧合并、留一条“全部要重算”的记号：装上、拿掉合并驱动或改配置马上生效，不用等哪一边记新版本。比的时候优先用进程内的 git 库，不起 git；库答不了（`AIGIT_NO_LIB=1`、含 `includeIf` 或 `extensions.worktreeConfig`）时改用 `git` 进程读，不跳过。规则里有读不清的一项时，合并结果不记、也不走任何省事的路，每个合并都问 git。合并驱动自己的设置（比如它调哪个外部工具）不在里面，改了只影响以后新算的合并。一次重算问 git 几次、哪些合并可以不问，见 `merge-check.md`。工作目录每次跑 `aigit sync` 或 `aigit status` 都会看到当前的冲突和没读过的事件。
 
 **重算不会漏。** 让结果过时的那次写入（主干前进、收下新版本），在同一次写入里留一条“要重算”的记号；重算把结果写进库的时候擦掉它已经算进去的记号。进程死在这两步之间（包括 `publish` 落库后、重算前），记号还在，下一条命令看到就补算。所以通知不丢，补算也不会把同一个冲突再通知一遍。
 
@@ -53,27 +53,27 @@
 
 - 改动已关闭：不排，报 `closed`。
 - 就是在排的那一版：回答那条，不另排。
-- 这一版已经落了且没被撤回：回答已落的那条（若外部直接落地无队列行，返回 `entry: null` 的合成 `landed` 条目），不另排。
+- 这一版已经落了且没被撤回：回答已落的那条（若外部直接落地无队列行，返回 `entry: null` 的合成 `landed` 条目：`candidate` 为该落地提交、`main` 为落地提交的第一父即落地前主干、`who` 取 `landings` 表所记作者），不另排。
 - 比排着的、或已经落了没被撤回的那一版旧：不排，错误码 `replaced`，`data` 里写着更新的那一版（`version`）和它在哪（`by` 或 `landed`）。要落旧的内容，请把它发成新的一版。
 - 这个改动另有一条排着的 `land` 条目：原位换成新版本，清掉旧候选和旧候选上的结论（号、位置与 `enqueued` 不变，`attempts` 不清零；随即 `pass` 立刻重做新候选，`attempts` 加一），记 `enqueued` 事件（带 `replaces`）。
 - 这个版本（或同撤回、同退回）在当前主干上刚以 `noop`、`rejected/conflict` 结束过，或 `land` 刚以 `rejected/hook` 结束且当前仍有必需检查程序对该版本记着 `fail` 结论：回答原来那条，不另排。仅对候选说 `fail` 时再次 `enqueue` 照常新排。
 - 否则：排在最后，记 `enqueued` 事件。
 
-**看一遍（`queue::pass`）。** 拿着 `queue.lock`，按当前主干和配置（存在时的 `hooks/pre-land` 排最先记 `"pre-land"`，后接 `aigit.preLand`，每次现读不缓存）扫一遍全部排着的条目。触发时机按代码逐个请求记在 `../plugins/kernel-interface/README.md`：`enqueue`、`verdict` 持锁先核对主干并写前看一遍（先消化配置变更等），写完再看一遍（`enqueue` 有变更时）；`close`、`cancel` 持锁核对发现主干动了且有排着的条目时写前看一遍；`advance` 持锁核对发现主干有新提交且有排着的条目时写前看一遍、推进或确认已在主干后再看一遍；`main`、`changes`、`queue`（带 `entry`）、`merge`（核对分支）和 `publish` 在 `reconcile` 发现主干动了且有排着的条目时也会拿锁跑一遍。步骤：
+**看一遍（`queue::pass`）。** 拿着 `queue.lock`，先刷掉缓存的 git 配置快照再按当前主干和配置（存在时的 `hooks/pre-land` 排最先记 `"pre-land"`，后接 `aigit.preLand`，每次现读不缓存）扫一遍全部排着的条目。触发时机统一走三条规则（见 `../plugins/kernel-interface/README.md`）：全部 12 个请求开头核对主干，主干动了且有排着的条目时跑一趟开场 `pass`；`queue` 每次读之前先尝试跑一趟 `pass`（队列为空不拿锁，锁忙跳过照读）；`enqueue`（新增、换版或命中排着的条目）、`verdict`、`advance` 在锁内写完后再跑一趟 `pass`。步骤：
 
-1. **确保候选**：没有候选、或候选不是基于当前主干时，按同一条三方合并规则重做候选（删掉旧候选上的结论）：冲突记 `rejected/conflict`，没变化记 `noop/empty`，版本/落地/退回边界缺失记 `rejected/missing`（`detail.infra: true`），发现已有更新版本在排或已落记 `canceled/replaced`，其他出错记 `rejected/error`（`detail.infra: true`）；做成新候选则记 `candidate` 事件、`attempts` 加一。
-2. **有 `fail` 就被拒**：任意一个必需检查程序对候选或版本说了 `fail`（优先级：`cand fail > ver fail > cand pass > ver pass > cand pending > ver pending`），记 `rejected/hook`，把结论抄进 `detail`，删候选上的结论。
+1. **确保候选**：没有候选、或候选不是基于当前主干时，按同一条三方合并规则重做候选（删掉旧候选上的结论）：冲突记 `rejected/conflict`，没变化记 `noop/empty`，版本/落地/退回边界缺失记 `rejected/missing`（`detail.infra: true`），发现已有更新版本在排或已落记 `canceled/replaced`，其他出错记 `rejected/error`（`detail.infra: true`）；非落地结局一律清空 `queue.candidate`、删旧候选结论与 `refs/aigit/cand/<号>`；做成新候选则记 `candidate` 事件、`attempts` 加一。
+2. **有 `fail` 就被拒**：任意一个必需检查程序对候选或版本说了 `fail`（优先级：`cand fail > ver fail > cand pass > ver pass > cand pending > ver pending`），记 `rejected/hook`，把结论（含 `by`，`hooks/pre-land` 为 `"pre-land"`）和被拒候选提交号（`detail.candidate`）写进 `detail`，同时清空 `queue.candidate`、删候选上的结论与 `refs/aigit/cand/<号>`。
 3. **全 `pass` 就落地**：必需检查程序都对候选或版本说了 `pass`（一个检查程序都不要时直接满足），用“主干还是候选父提交才更新”原子移动 `refs/aigit/main`、记录主干，候选上的结论留在库里，然后**回到队首从头再看**，直到没有能落的。不保证排在前面的先落，后排的先收齐结论且并得上可以先落。
 4. **其余留着**：继续等结论。没有“最多试 20 次”（`MAX_ATTEMPTS`）上限。
 
 这一批落完、放开 `queue.lock` 之后按最后的主干算一遍冲突；锁里只核对主干并留“要重算”记号（量到的数见 `performance/queue.md`）。`enqueue`、`cancel`、`close`（取消该改动排着的 `land` 条目）都在 `queue.lock` 内写入，与 `pass` 互斥：回答了“已取消”的不会再落；已经落了的条目再发内核 `cancel` 直接返回现状（`state: "landed"`），命令行 `aigit queue cancel` 才把未取消成包装成 `cannot_cancel`。
 
-**中断后怎么恢复与断电之后。** 主干的历史是唯一的依据：落地提交末尾写着它来自哪个版本。核对主干（`reconcile` 或锁内 `record_main`，哪些请求触发见 `../plugins/kernel-interface/README.md`）发现主干上有库里没记的落地提交就补记，并把对应的排着的条目记成 `landed`。断电丢掉 SQLite 最后几次写入时：
+**中断后怎么恢复与断电之后。** 主干的历史是唯一的依据：落地提交末尾写着它来自哪个版本。全部请求开头核对主干时发现主干上有库里没记的落地提交就补记，并把对应的排着的条目记成 `landed`；结算只认仍排着的条目（`outcome IS NULL`），已经取消或被拒的条目不会因为之前的候选被外部放上主干而改写为 `landed`。断电丢掉 SQLite 最后几次写入时：
 
 - 工作目录记着的版本中心没有了：顺着 `Aigit-Previous` 往回找中心还有的最新一版再记；帮手发的新版照常并入；一版也接不上报 `stale`。
 - 工作目录 `aigit-work.json` 读不了、没了或变旧：按中心 `changes.attached` 找回仍开着的改动接着做，损坏文件改名为 `aigit-work.json.bad` 并提示。
-- 交出去的事件序号（`seq`/`next`/`last_event`/`opened_seq`）与写操作（`enqueue`、`cancel`、`close`、`advance`、`connect`；不含 `verdict`）在回答离开前刷到 `events_durable`；`main`、`events`、`changes`（及 `publish` 的 `opened_seq`）带 `on_disk: true` 时截断到 `events_durable` 不刷盘（命令行 `aigit publish` 事后另发带 `on_disk: true` 的 `events`）。
-- 核对主干先读后写、连续竞态 4 次后改先占库写锁再读；主干被绕过 aigit 改写时沿第一父提交线重读 `landings`/`reverted`，发 `main_advanced`（`rewritten: true`）。
+- 回答交出去之前统一按事件水位落盘：除带 `on_disk: true` 的读请求外，只要 `MAX(events.seq) > events_durable` 就以 `PRAGMA synchronous=FULL` 刷盘并抬高 `events_durable`（含各版 `publish` 与产生 `waiting`/队列事件的 `verdict`）；未产生新事件的 `verdict` 写入（例如仍需等别的检查程序放行的 `pass` 或撤回结论）不单独刷盘（断电丢了由 `aigit queue run` 重问）。仅 5 个读请求（`main`、`changes`、`events`、`queue`、`merge`）接受 `on_disk: true`（写请求一律拒收）：跳过返回前刷盘，并对 `main`/`changes`/`events` 将返回的事件与序号截到 `events_durable`（命令行 `aigit publish` 事后另发带 `on_disk: true` 的 `events`）。
+- 核对主干先读后写、连续竞态 4 次后改先占库写锁再读；主干被绕过 aigit 改写时沿第一父提交线全量重读 `landings`/`reverted` 并发 `main_advanced`（`rewritten: true`）；缺 `meta.last_main` 时同样按全量重读处理（`versions` 与 `queue` 均为空时跳过扫历史，且不发 `main_advanced`）。
 
 **撤回一次落地与退回到某个提交。** 都经 `enqueue` 入队，各排各的且幂等，与落地走同一条 `pass`；它们没有“版本”，对版本说的结论不管它们：
 

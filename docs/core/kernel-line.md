@@ -4,6 +4,11 @@
 
 不数五样：`git`（含 `store.git` 和 `Git` 等类型）、`platform`、`error`（`Error`、`Result`、`err`）、`trailers`、`names`。它们是命令行借来用的库，不碰内核的状态。
 
+关于 git 引用有两条界限：
+
+- **读 git 引用不算绕过内核**：主干（`refs/aigit/main`）和版本引用本来就是真的 git 提交，命令行、插件和用户都可以直接用 git 读；**写**（推进主干、收版本、改队列状态）才必须经请求交给内核。
+- **`refs/aigit/abandoned/*` 归工作目录这一边自己管**：这是 `aigit abandon` 留下的备份提交，由命令行自己建、自己读，内核不读也不写。
+
 ## 怎么数
 
 - 扫 `crates/aigit/src` 下全部 `.rs`，先去掉注释、字符串和 `#[cfg(test)]` 条目。
@@ -18,10 +23,10 @@
 |---|---|---|---|
 | `store::Store` | 4 | 步骤 | 打开中心并在把手 `center/handle.rs` 中持有私有内核句柄（结构体字段、`build` 参数、`Store::init`、`Store::open_with`） |
 | `request::handle` | 1 | 步骤 | 命令行向内核发 JSON 请求的唯一入口（仅在把手 `center/handle.rs` 里调用） |
-| `store.done` | 1 | 步骤 | 长开着的把手（仅 `aigit request --stream`）在两条请求之间通知内核上一条已结束、清掉核对缓存；一次性的命令不调 |
+| `store.done` | 1 | 步骤 | 长开着的把手（仅 `aigit request --stream`）在两条请求之间通知内核上一条已结束，一并清掉核对缓存 `reconciled_main`、已检合并规则 `rules_checked` 并调 `git.rest()`；一次性的命令不调 |
 | `upgrade::run` | 1 | 步骤 | 过渡：将格式 1 中心升级到格式 2（请求接口须先打开格式 2 中心，无法做成请求）；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同升级代码、测试和样本一起删 |
 | `request::PROTOCOL` | 2 | 借 | `aigit request` 在正常应答和拒绝报错里声明中心支持的协议号 |
-| `request::check` | 1 | 借 | `aigit request` 在打开中心之前先校验协议号（只认 `2`）并拒绝已去掉的 `request_id` |
+| `request::check` | 1 | 借 | `aigit request` 在打开中心之前先统一校验 `protocol`（只认 `2`）、`op`、顶层允许参数、`on_disk` 类型、`expect` 键、`with` 键与 `changes.events` 键 |
 
 ## 四类的定义
 
