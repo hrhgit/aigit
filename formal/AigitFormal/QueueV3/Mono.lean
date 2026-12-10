@@ -78,7 +78,7 @@ theorem applyCommitToDb_mono (s : State) (c : Commit) : Mono s (applyCommitToDb 
       | revert l => exact appendUnique_mem.2 (Or.inl hx)
       | rollback to up => exact appendUniqueAll_mem.2 (Or.inl hx)
 
-private theorem passScan_mono (mf : MergeFn) :
+theorem passScan_mono (mf : MergeFn) :
     ∀ (rem keptRev : List Entry) (s : State),
       match passScan mf s keptRev rem with
       | .done s'      => Mono s s'

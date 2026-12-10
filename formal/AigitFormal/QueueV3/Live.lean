@@ -106,7 +106,7 @@ private theorem passScan_must_land_of_ready_version (mf : MergeFn) {c : ChangeId
         cases hbase : (xc.base == dbMain s)
         · rw [hbase] at hcase; simp only [Bool.false_eq_true, ite_false] at hcase
           unfold buildNewCand at hcase; dsimp only at hcase
-          refine Or.inr ⟨xc, hxc, ?_⟩
+          refine Or.inr ⟨xc, rfl, ?_⟩
           rcases hcase with ⟨o, h1⟩ | ⟨x1, h1⟩
           · split at h1
             · injection h1 with _ h; exact h.symm
