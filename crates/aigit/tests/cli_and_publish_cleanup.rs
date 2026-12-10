@@ -219,6 +219,7 @@ fn revert_hook_guard_head_error_and_unified_text() {
     let before = lab.git(&repo, &["rev-parse", MAIN]);
     lab.set_line(&w1, "f.txt", 2, "landed-v1");
     lab.ok(&w1, &["land", "-m", "v1"]);
+    lab.settle();
     let landed = lab.git(&repo, &["rev-parse", MAIN]);
 
     lab.hook("echo 'hook says nope' >&2; exit 1");
