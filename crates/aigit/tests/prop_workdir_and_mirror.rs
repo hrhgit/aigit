@@ -182,53 +182,7 @@ proptest! {
         chained in any::<bool>(),
     ) {
         prop_assume!(other_branch != "main");
-        let lab = Lab::new("prop-b13");
-        let repo = lab.repo();
-
-        let bad_name = lab.run(
-            &repo,
-            &["connect", lab.root.join("d").to_str().unwrap(), "--name", &format!("{reserved}/{suffix}")],
-            &[],
-            None,
-        );
-        prop_assert_ne!(bad_name.code, 0, "{}", bad_name.out);
-        prop_assert!(!lab.root.join("d").exists(), "nothing made for a refused name");
-
-        let nested = lab.run(&repo, &["status"], &[("AIGIT_NESTED", "1")], None);
-        prop_assert_ne!(nested.code, 0);
-        prop_assert_eq!(&nested.json["error"], "nested");
-
-        let start_main = lab.main();
-        lab.git(&repo, &["branch", &other_branch, &start_main]);
-        let w = lab.connect("w1");
-        lab.set_line(&w, "f.txt", 2, &suffix);
-        prop_assert_eq!(&lab.ok(&w, &["land"])["entry"]["state"], "landed");
-        lab.settle();
-        let advanced_main = lab.main();
-        prop_assert_ne!(&advanced_main, &start_main);
-
-        lab.git(&repo, &["config", "aigit.main", &other_branch]);
-        lab.ok(&repo, &["status"]);
-        prop_assert_eq!(
-            lab.main(),
-            advanced_main,
-            "switching aigit.main to an older branch must not rewind refs/aigit/main"
-        );
-
-        // 串不串联由 aigit.mainHookChained 说了算，不看钩子正文。
-        let hook_path = repo.join(".git").join("hooks").join("post-commit");
-        let script = "#!/bin/sh\n# aigit-main-hook\n# old version\nexit 0\n";
-        fs::write(&hook_path, script).unwrap();
-        let said = if chained { "post-commit" } else { "none" };
-        lab.git(&repo, &["config", "aigit.mainHookChained", said]);
-        let reinit = lab.ok(&repo, &["init"]);
-        if chained {
-            prop_assert_eq!(&reinit["main_hook"]["state"], "existing", "{}", reinit);
-            prop_assert_eq!(fs::read_to_string(&hook_path).unwrap(), script);
-        } else {
-            prop_assert_eq!(&reinit["main_hook"]["state"], "upgraded", "{}", reinit);
-            prop_assert_ne!(fs::read_to_string(&hook_path).unwrap(), script);
-        }
+        run_b13(reserved, &suffix, &other_branch, chained)?;
     }
 
     // B15（docs/plugins/commands.md、docs/core/plugins.md“从哪里开始”；来源：2a42643 M11、
@@ -353,4 +307,76 @@ proptest! {
         );
         prop_assert_eq!(r.code, 0, "{} {}", r.out, r.err);
     }
+}
+
+fn run_b13(
+    reserved: &str,
+    suffix: &str,
+    other_branch: &str,
+    chained: bool,
+) -> Result<(), TestCaseError> {
+    let lab = Lab::new("prop-b13");
+    let repo = lab.repo();
+
+    let bad_name = lab.run(
+        &repo,
+        &[
+            "connect",
+            lab.root.join("d").to_str().unwrap(),
+            "--name",
+            &format!("{reserved}/{suffix}"),
+        ],
+        &[],
+        None,
+    );
+    prop_assert_ne!(bad_name.code, 0, "{}", bad_name.out);
+    prop_assert!(
+        !lab.root.join("d").exists(),
+        "nothing made for a refused name"
+    );
+
+    let nested = lab.run(&repo, &["status"], &[("AIGIT_NESTED", "1")], None);
+    prop_assert_ne!(nested.code, 0);
+    prop_assert_eq!(&nested.json["error"], "nested");
+
+    let start_main = lab.main();
+    lab.git(&repo, &["branch", other_branch, &start_main]);
+    let w = lab.connect("w1");
+    let old_line = lab.line(&w, "f.txt", 2);
+    let edited = format!("{old_line}-{suffix}");
+    prop_assert_ne!(&edited, &old_line);
+    lab.set_line(&w, "f.txt", 2, &edited);
+    prop_assert_eq!(&lab.ok(&w, &["land"])["entry"]["state"], "landed");
+    lab.settle();
+    let advanced_main = lab.main();
+    prop_assert_ne!(&advanced_main, &start_main);
+
+    lab.git(&repo, &["config", "aigit.main", other_branch]);
+    lab.ok(&repo, &["status"]);
+    prop_assert_eq!(
+        lab.main(),
+        advanced_main,
+        "switching aigit.main to an older branch must not rewind refs/aigit/main"
+    );
+
+    // 串不串联由 aigit.mainHookChained 说了算，不看钩子正文。
+    let hook_path = repo.join(".git").join("hooks").join("post-commit");
+    let script = "#!/bin/sh\n# aigit-main-hook\n# old version\nexit 0\n";
+    fs::write(&hook_path, script).unwrap();
+    let said = if chained { "post-commit" } else { "none" };
+    lab.git(&repo, &["config", "aigit.mainHookChained", said]);
+    let reinit = lab.ok(&repo, &["init"]);
+    if chained {
+        prop_assert_eq!(&reinit["main_hook"]["state"], "existing", "{}", reinit);
+        prop_assert_eq!(fs::read_to_string(&hook_path).unwrap(), script);
+    } else {
+        prop_assert_eq!(&reinit["main_hook"]["state"], "upgraded", "{}", reinit);
+        prop_assert_ne!(fs::read_to_string(&hook_path).unwrap(), script);
+    }
+    Ok(())
+}
+
+#[test]
+fn b13_regression_suffix_matching_existing_line_still_edits() {
+    run_b13("main", "2", "older", false).unwrap();
 }
