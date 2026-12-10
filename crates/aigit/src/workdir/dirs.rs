@@ -40,7 +40,7 @@ pub fn dirs(store: &Store, with_status: bool) -> Result<Value> {
             .map(|m| Value::Object(m.clone()))
             .unwrap_or_else(|| json!({}));
         let status = if with_status {
-            view::legacy_dir_status(item, &main)
+            view::cli_dir_status(item, &main)
         } else {
             Value::Null
         };

@@ -217,7 +217,7 @@ fn change_report(
         return Err(view::item_err(item));
     }
     let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-    let status = view::legacy_status(item, &resp["main"], &meta);
+    let status = view::cli_status(item, &resp["main"], &meta);
     if mode == ReportMode::Sync
         && let Some(next) = resp["next"].as_i64()
         && next > since

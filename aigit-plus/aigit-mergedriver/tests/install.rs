@@ -34,6 +34,7 @@ fn install_and_uninstall_only_touch_the_config() {
         config(&lab, "merge.default").as_deref(),
         Some("aigit-mergedriver")
     );
+    assert_eq!(config(&lab, "aigit.status").as_deref(), Some("mergedriver"));
     let driver = config(&lab, "merge.aigit-mergedriver.driver").unwrap();
     assert!(
         driver.starts_with("aigit-mergedriver driver %O %A %B %L %P"),
@@ -62,6 +63,7 @@ fn install_and_uninstall_only_touch_the_config() {
     assert_eq!(lab.driver(&["uninstall", "--json"]).json["changed"], false);
     assert_eq!(config(&lab, "merge.default"), None);
     assert_eq!(config(&lab, "merge.aigit-mergedriver.driver"), None);
+    assert_eq!(config(&lab, "aigit.status"), None);
     let st = lab.status();
     assert_eq!(st["installed"], false);
     assert_eq!(st["as_default"], false);
@@ -79,6 +81,7 @@ fn another_default_driver_is_left_alone() {
     assert_eq!(r.json["error"], "taken", "{}", r.out);
     assert_eq!(config(&lab, "merge.default").as_deref(), Some("other"));
     assert_eq!(config(&lab, "merge.aigit-mergedriver.driver"), None);
+    assert_eq!(config(&lab, "aigit.status"), None);
     lab.driver(&["uninstall", "--json"]);
     assert_eq!(config(&lab, "merge.default").as_deref(), Some("other"));
 }
@@ -241,6 +244,7 @@ fn uninstall_preserves_merge_tool_config() {
     assert_eq!(r.json["changed"], true);
     assert_eq!(config(&lab, "merge.default"), None);
     assert_eq!(config(&lab, "merge.aigit-mergedriver.driver"), None);
+    assert_eq!(config(&lab, "aigit.status"), None);
     assert_eq!(config(&lab, "merge.aigit-mergedriver.name"), None);
     assert_eq!(
         config(&lab, "merge.aigit-mergedriver.tool").as_deref(),
@@ -306,6 +310,7 @@ fn install_no_default_for_gitattributes_reports_installed_and_surfaces_alarms() 
     );
     assert_eq!(config(&lab, "merge.default").as_deref(), Some("other"));
     assert!(config(&lab, "merge.aigit-mergedriver.driver").is_some());
+    assert_eq!(config(&lab, "aigit.status").as_deref(), Some("mergedriver"));
 
     // 配一个缺失的外部工具，验证局部启用模式下 status 既报 installed: true，也不吞 tool_missing 警报。
     lab.config(
@@ -361,13 +366,66 @@ fn help_matches_install_config() {
     let added = aigit_plugin_kit::testing::assert_help_matches_install_config(
         &lab,
         common::DRIVER,
-        None,
-        &["merge."],
+        Some(aigit_mergedriver::PLUGIN_NAME),
+        &["merge.", "aigit."],
     );
     aigit_plugin_kit::testing::assert_doc_matches_install_config(
         "docs/plus/mergedriver.md",
         &["aigit mergedriver install"],
         &added,
-        &["merge."],
+        &["merge.", "aigit."],
+    );
+}
+
+#[test]
+fn aigit_status_queries_mergedriver_and_surfaces_tool_missing_alarm() {
+    let lab = Lab::new("aigit-status-reg", "f.txt", BASE);
+    let find_plugin = |st: &serde_json::Value| {
+        st["plugins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|p| p["name"] == aigit_mergedriver::PLUGIN_NAME)
+            .cloned()
+    };
+
+    let before = lab.aigit(&lab.repo(), &["--json", "status"]);
+    assert!(
+        find_plugin(&before).is_none(),
+        "未安装时 aigit status 不应询问 mergedriver：{before}"
+    );
+
+    lab.install();
+    let installed = lab.aigit(&lab.repo(), &["--json", "status"]);
+    let entry = find_plugin(&installed)
+        .unwrap_or_else(|| panic!("安装后 aigit status 必须询问 mergedriver：{installed}"));
+    assert_eq!(entry["ok"], true, "{entry}");
+    assert_eq!(entry["alarm_count"], 0, "{entry}");
+
+    // 配置一个找不到的外部工具并触发一次合并冲突，验证 aigit status 能汇总 tool_missing 警报。
+    lab.config(
+        "merge.aigit-mergedriver.tool",
+        "no-such-aigit-status-tool %O %A %B",
+    );
+    assert!(race(&lab, ("a", "b"), "f.txt").is_empty());
+
+    let alarmed = lab.aigit(&lab.repo(), &["--json", "status"]);
+    let entry = find_plugin(&alarmed).unwrap();
+    assert_eq!(entry["ok"], true, "{entry}");
+    assert_eq!(entry["alarm_count"], 1, "{entry}");
+    assert_eq!(entry["alarms"][0]["kind"], "tool_missing", "{entry}");
+
+    let text = lab.run(&lab.repo(), &["status"]).out;
+    assert!(
+        text.contains("aigit-mergedriver：") && text.contains("外部工具"),
+        "aigit status 文本输出应带出 mergedriver 的 tool_missing 警报：{text}"
+    );
+
+    let uninst = lab.driver(&["uninstall", "--json"]);
+    assert_eq!(uninst.code, 0, "{} {}", uninst.out, uninst.err);
+    let after = lab.aigit(&lab.repo(), &["--json", "status"]);
+    assert!(
+        find_plugin(&after).is_none(),
+        "卸载后 aigit status 不应再询问 mergedriver：{after}"
     );
 }

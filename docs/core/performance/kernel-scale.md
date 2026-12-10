@@ -1,6 +1,6 @@
 # 内核随规模变慢的几处优化
 
-2026-12-08 实测。Linux（WSL2）上的正式版程序，没装 hook，脚本和数据见工作区外记录。“之前”是提交 `9bd7c021`，“之后”是 `5d9f648b`（含审查报告第 1、5、7、8、10 项改动）。机器同时有多个 agent 在编译，每次耗时受负载起伏影响，除中位数外同时对比了 SQLite 查询计划、`git` 子进程数和文件落盘次数。
+2026-12-08 实测。Linux（WSL2）上的正式版程序，没装 hook，脚本和数据见工作区外记录。“之前”是提交 `9bd7c021`，“之后”是 `5d9f648b`（含审查报告第 1、5、7、10 项改动；#8 已随主干只往前加去掉）。机器同时有多个 agent 在编译，每次耗时受负载起伏影响，除中位数外同时对比了 SQLite 查询计划、`git` 子进程数和文件落盘次数。
 
 ## 1. SQLite 历史表索引与 N+1 查询（#1）
 
@@ -27,17 +27,7 @@
 - `Store::changed` 与 `Git::differing` 改为先查进程内结构化缓存再查 SQLite `diffs`（回填改用 `prepare_cached`），消除未命中时刚序列化又立刻反序列化的开销。
 - `workdir` 的 `publish`/`sync` 复用内核刚算好的 `status` 供 `report` 与 `end_if_done` 使用，并把 `note_last` 和 `remember_index_snapshot` 合并为一次落盘。一次有改动的 `publish --path` 写并重命名 `aigit-work.json` 从 3 次降为 2 次（快照前防崩溃清除 + 发布后合并写入）。
 
-## 4. `dropped` 正逆向区分与 `gix` 树条目短路（#8）
-
-- 核对主干是否已拿回被丢落地改用正向重放 `merge3(before, after, main_tree)`（仅 `clean() && tree == main_tree` 才算拿回），修复主干出现同位置无关冲突提交时误删 `dropped` 记录的缺陷；核对携带目录仍保留逆向合并。
-- 调 `merge3` 前先用进程内 `gix` 比对 `dropped.paths` 在 `before`、`after` 与目标树中的 `(mode, oid)`，可直接判定的情形零子进程短路；`reconcile` 持 SQLite 写锁回退分支跳过 `dropped::resolved`，不在写锁内起外部合并。
-
-| 被丢落地条数 $D$（冷 `merges` 缓存） | 之前 | 之后 |
-|---|---|---|
-| 携带目录 `status --no-plugins`（$D = 1 / 10 / 30$） | 4.9 / 58.6 / 117.2 ms（0 / 18 / 58 个 `merge-tree`） | 3.3 / 5.0 / 8.3 ms（0 / 0 / 0 个） |
-| 主干无关推进后 `ls`（$D = 1 / 10 / 30$） | 20.5 / 51.7 / 68.3 ms（0 / 9 / 29 个 `merge-tree`） | 19.7 / 29.0 / 30.0 ms（0 / 0 / 0 个） |
-
-## 5. 冲突重算去写锁内 $O(N^2)$ SQL 与惰性 `onto_main`（#10）
+## 4. 冲突重算去写锁内 $O(N^2)$ SQL 与惰性 `onto_main`（#10）
 
 - `conflict::refresh_locked` 在写锁内改为一次读取全部进行中改动的最新版本和现有 `conflicts` 表，只对有变化的稀疏对做增删改（零冲突时写锁内 SQL 从 $O(N^2)$ 降为常数条）。
 - 用路径/目录倒排索引替代 $\binom{N}{2}$ 次双 `HashSet` 构造；单改动 `publish` 时先算自身的 `onto_main`，若已与主干冲突则跳过其余改动，否则仅对路径重叠的候选对惰性计算 `onto_main`；`catch_up` 把多个 `stale` 改动合并为一次调用。
@@ -47,12 +37,12 @@
 | 冷缓存单改动 `publish`（$N = 10 / 40 / 100$） | 40.3 / 158.9 / 352.9 ms（10 / 40 / 100 个 `merge-tree`） | 28.9 / 30.0 / 32.5 ms（1 / 1 / 1 个） |
 | 暖缓存全量刷新（$N = 100$，含写锁内冲突比对） | 41.3 ms | 22.2 ms |
 
-## 6. 冲突索引正确性、热点文件行区间筛查与剩余查询开销（#2、#4、#11、#20、#21、#24、#25、#26、#27）
+## 5. 冲突索引正确性、热点文件行区间筛查与剩余查询开销（#4、#11、#20、#21、#24、#25、#26）
 
 2026-12-08 实测（Linux WSL2，debug 版 `/home/user/wt/kfixcf/target/debug/aigit`，`AIGIT_NO_RUNNER=1`，脚本见工作区外 `bench_hotspot.py`；“之前”为 `dcfcaa89` 后基线，“之后”含本轮全部修复）：
 
-- **热点文件与全量刷新（#11、#26）**：按 `base_tree` 分组缓存 `diff(base_tree, main_tree)`，与主干改动无路径/目录/重命名交集的改动直接跳过 `onto_main`；同基线热点文本文件经进程内 `gix` 记忆化读取 blob 与保守行区间（`conflict::text::TextScreen`），对互不相邻行改动（含主干同时修改该热点文件）零 `git merge-tree` 证明无冲突，并把单次刷新产生的新 `merges` 缓存批量并入同一次写事务。**行区间筛查（#11，及下面 #27 的同类判定）后来查出漏报（git 的 diff 会滑动、两两干净的三方会冲突、合并驱动不对称），已在 kfixcf2 去掉，改为批量、并排交给 `git merge-tree`；下表 #11 两行是当时的数字，现行做法和实测见 `../merge-check.md`。**
-- **查询、写锁与携带检查（#20、#21、#24、#25、#27）**：`conflict::latest_open` 改为 `change_id=c.id` 点查；`apply_computed` 单 scope 走 `a=?1 OR b=?1`、跳过未变行的 `UPDATE` 并合入已关闭清理；合并 `Store::diffs` 与 `Git::diffs` 为单层 `Arc` 缓存；`publish::events` 按 `change.is_some()` 拆分以命中 `events_change` 索引；`overdue::alarms`/`raise` 改为单条 $O(Q)$ 查询并加只读预检；`dropped::quick_noop` 接入行区间筛查，消除携带目录修改被丢文件不相邻行时的重复 `merge-tree`（这一筛查已去掉，`quick_noop` 只按树条目判定，见 `../merge-check.md`）。
+- **热点文件与全量刷新（#11、#26）**：按 `base_tree` 分组缓存 `diff(base_tree, main_tree)`，与主干改动无路径/目录/重命名交集的改动直接跳过 `onto_main`；同基线热点文本文件经进程内 `gix` 记忆化读取 blob 与保守行区间（`conflict::text::TextScreen`），对互不相邻行改动（含主干同时修改该热点文件）零 `git merge-tree` 证明无冲突，并把单次刷新产生的新 `merges` 缓存批量并入同一次写事务。**行区间筛查（#11）后来查出漏报（git 的 diff 会滑动、两两干净的三方会冲突、合并驱动不对称），已在 kfixcf2 去掉，改为批量、并排交给 `git merge-tree`；下表 #11 两行是当时的数字，现行做法和实测见 `../merge-check.md`。**
+- **查询与写锁（#20、#21、#24、#25）**：`conflict::latest_open` 改为 `change_id=c.id` 点查；`apply_computed` 单 scope 走 `a=?1 OR b=?1`、跳过未变行的 `UPDATE` 并合入已关闭清理；合并 `Store::diffs` 与 `Git::diffs` 为单层 `Arc` 缓存；`publish::events` 按 `change.is_some()` 拆分以命中 `events_change` 索引；`overdue::alarms`/`raise` 改为单条 $O(Q)$ 查询并加只读预检。
 - **关于大平铺目录写树（#28）**：按 `write-tree.md` 的既有权衡保持不变（3,000 平铺文件下 `git add` 本身会清空根 cache-tree，发布版 2 万文件写树仅 3 ms（这是嵌套目录、cache-tree 未失效时的数；平铺 3,000 / 10,000 个文件的目录在发布版实测 16.3 / 47.5 ms，仍比 `git write-tree` 快 2.2–3.6 倍），且新建树需保留 `has_object` 校验以维持与 `git write-tree` 的缺对象一致性）。
 
 | 场景（debug 版，同机同脚本） | 之前（总耗时 / `refresh.lock` 持锁 / `merge-tree` 次数） | 之后（总耗时 / `refresh.lock` 持锁 / `merge-tree` 次数） |

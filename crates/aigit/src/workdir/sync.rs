@@ -176,7 +176,7 @@ pub fn close(store: &Store, wd: Option<&mut WorkDir>, id: Option<&str>) -> Resul
         }
     }
     let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-    Ok(super::view::legacy_status(&closed, &closed["main"], &meta))
+    Ok(super::view::cli_status(&closed, &closed["main"], &meta))
 }
 
 struct AbandonPlan {

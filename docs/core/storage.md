@@ -47,7 +47,7 @@ Aigit-Version: <版本的提交号>
 
 **格式号与兼容**。数据目录的格式号记在 `meta["format"]` 里，现在是 `"2"`（2026-12-09 定的；以后再有旧程序不能读的改动才提）。打开中心和 `aigit init` 遇到已有的 `state.db` 时，都会先在不动库、不改日志方式的前提下核对格式号，不是 `"2"` 就拒绝（错误码 `format`）：是 `"1"` 时说明这是旧格式 1、这一版只认格式 2、升级旧中心的代码还没放进这一版、在那之前请用旧版 aigit 打开；别的值或缺少格式行时说明读到的值和只认 2。格式 1 的建表/补列/回填迁移已经删掉。以后确需加兼容旧格式的过渡代码时，集中放在对应包的 `compat.rs` 里，并在注释里写明删除条件（例如下次提格式号或目标版本/日期）。
 
-库用 SQLite 的日志方式（WAL）打开。每条命令是一个单独的进程，最后一个关库的进程不把日志并进库、不删日志（并一次、下一个再建日志要等磁盘五次）；日志攒到 64 页时由写的那个进程并进去。日志留短：每个进程第一次打开时要把它整个读一遍。库的表结构记一个号（`PRAGMA user_version`，由建表语句 `SCHEMA` 算出来，不再混入迁移步骤），号对得上就不再执行建表；换了程序版本、建表语句变了，第一次打开时按 `IF NOT EXISTS` 补上缺的表和索引。
+库用 SQLite 的日志方式（WAL）打开。每条命令是一个单独的进程，最后一个关库的进程不把日志并进库、不删日志（并一次、下一个再建日志要等磁盘五次）；日志攒到 64 页时由写的那个进程并进去。日志留短：每个进程第一次打开时要把它整个读一遍。库的表结构记一个号（`PRAGMA user_version`，由建表语句 `SCHEMA` 算出来），号对得上就不再执行建表；换了程序版本、建表语句变了，第一次打开时按 `IF NOT EXISTS` 补上缺的表和索引。
 
 **配置**用 git 的配置，全部有默认值，一项不写也能用：`aigit.main`（`main` 分支是哪一个）、`aigit.follow`（自动跟上主干的总开关：落地之后带不带动 `main` 分支以及对空闲工作目录铺主干，默认开）、`aigit.followCommand`（把主干新内容写入工作目录时改由外部程序执行，见 `../plugins/follow.md`）、`aigit.followTimeout`（`aigit.followCommand` 单次超时秒数，默认 120）、`aigit.mainHook`（主检出钩子 `post-commit` 是否生效，默认开，见 `main-branch.md`）、`aigit.mainHookChained`（`aigit init` 写入，记录 `post-commit` 钩子是否串联了原有钩子）、`aigit.name`、`aigit.email`（版本的作者名和邮箱，默认取 git 的 `user.name`/`user.email` 或登录名）、`aigit.machineName`（这台机器给人看的名字，默认主机名，见 `names.md`）、`aigit.hookTimeout`、`aigit.reaskAfter`（hook 答还要等之后过多少秒内核自己重问，默认 600，0 不重问）、`aigit.queueAlarm`（请求排上队过多少秒报警，默认 1800，0 不报，见 `merge.md` 第 4 节）、`aigit.preLand`、`aigit.onEvent` 与 `aigit.status`（三个点上登记的插件，各自可以写多行）、`aigit.<名字>.program`（`aigit plugin add` 记下的插件程序完整路径，见 `plugins.md`）、`aigit.eventTimeout`、`aigit.eventRetry`、`aigit.pluginStatusTimeout`（`aigit status` 查单个插件状态的时限，默认 2 秒）。
 

@@ -8,7 +8,7 @@
 //! 跑的 `git merge` 用的都是它。
 
 use crate::git::{self, Repo};
-use crate::{NAME, Result, err};
+use crate::{NAME, PLUGIN_NAME, REGISTER_POINTS, Result, err};
 
 /// 默认合并驱动的那一项配置。
 pub const DEFAULT_KEY: &str = "merge.default";
@@ -122,6 +122,10 @@ pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
             _ => unreachable!("unexpected mergedriver register key: {key}"),
         }
     }
+    let reg = repo.set_registered_points(PLUGIN_NAME, REGISTER_POINTS, true)?;
+    if reg["changed"] == true {
+        changed = true;
+    }
     Ok(changed)
 }
 
@@ -155,6 +159,10 @@ pub fn uninstall(repo: &Repo) -> Result<bool> {
             // 新版 git 在最后一个键 unset 后会自动删掉空节；旧版可能留空节头，这里尽力清掉。
             let _ = repo.run(&["config", "--local", "--remove-section", &section]);
         }
+    }
+    let reg = repo.set_registered_points(PLUGIN_NAME, REGISTER_POINTS, false)?;
+    if reg["changed"] == true {
+        changed = true;
     }
     Ok(changed)
 }

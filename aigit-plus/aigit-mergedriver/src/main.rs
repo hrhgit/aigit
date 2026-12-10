@@ -1,19 +1,25 @@
 //! `aigit-mergedriver`：合并驱动，解掉两边在同一处各插了几行的假冲突。
 
 use aigit_mergedriver::git::Repo;
-use aigit_mergedriver::{NAME, Result, driver, install, status};
+use aigit_mergedriver::{NAME, REGISTER_POINTS, Result, driver, install, status};
 use aigit_plugin_kit::Global;
+use aigit_plugin_kit::aigit::format_point_keys;
 use clap::{Parser, Subcommand};
 
 fn install_about() -> String {
     format!(
-        "写好 git 的配置（{}），不往主干提交任何东西",
-        install::REGISTER_KEYS.join("、")
+        "写好 git 的配置（{}）并登记到 {}，不往主干提交任何东西",
+        install::REGISTER_KEYS.join("、"),
+        format_point_keys(REGISTER_POINTS)
     )
 }
 
 fn uninstall_about() -> String {
-    format!("撤掉 git 的配置（{}）", install::REGISTER_KEYS.join("、"))
+    format!(
+        "撤掉 git 的配置（{}）并从 {} 撤掉登记",
+        install::REGISTER_KEYS.join("、"),
+        format_point_keys(REGISTER_POINTS)
+    )
 }
 
 #[derive(Parser)]
@@ -74,13 +80,14 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Install { no_default } => {
             let changed = install::install(&repo, *no_default)?;
             let st = install::state(&repo)?;
+            let keys = format_point_keys(REGISTER_POINTS);
             let text = if st.as_default {
                 format!(
-                    "{NAME}：已装上。属性里没写 merge 的文件合并有冲突时交给它，两边在同一处各插了几行的两边都留"
+                    "{NAME}：已装上并登记到 {keys}。属性里没写 merge 的文件合并有冲突时交给它，两边在同一处各插了几行的两边都留"
                 )
             } else {
                 format!(
-                    "{NAME}：已装上驱动（未设 merge.default）。在 .gitattributes 里写 merge={NAME} 的文件合并有冲突时交给它"
+                    "{NAME}：已装上驱动（未设 merge.default）并登记到 {keys}。在 .gitattributes 里写 merge={NAME} 的文件合并有冲突时交给它"
                 )
             };
             let json = serde_json::json!({
@@ -94,8 +101,9 @@ fn dispatch(cli: &Cli) -> Result<()> {
         Cmd::Uninstall => {
             let changed = install::uninstall(&repo)?;
             let st = install::state(&repo)?;
+            let keys = format_point_keys(REGISTER_POINTS);
             let text = if !st.installed {
-                format!("{NAME}：已拿掉，合并照 git 平常的做法")
+                format!("{NAME}：已拿掉并从 {keys} 撤掉登记，合并照 git 平常的做法")
             } else if changed {
                 format!(
                     "{NAME}：已拿掉本仓库配置，但全局或外部配置里仍启用着这个驱动（用 git config --show-origin 查来源）"

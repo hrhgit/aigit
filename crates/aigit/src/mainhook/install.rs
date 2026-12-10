@@ -1,5 +1,4 @@
-//! Installing and upgrading the shared main-checkout hook (`post-commit`),
-//! and removing any legacy aigit `reference-transaction` hook on re-init.
+//! Installing and upgrading the shared main-checkout hook (`post-commit`).
 use super::{hooks_elsewhere, post_commit};
 use crate::mirror::branch;
 use aigit_core::error::{Result, err};
@@ -9,56 +8,10 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-const LEGACY_MOVED_HOOK: &str = "reference-transaction";
-const LEGACY_MOVED_MARKER: &str = "# aigit-moved-hook";
-
 fn has_marker(bytes: &[u8], marker: &str) -> bool {
     bytes
         .windows(marker.len())
         .any(|window| window == marker.as_bytes())
-}
-
-/// Extract the single-quoted backup filename from `orig="$hook_dir/"'<name>'`.
-fn parse_chained_orig(bytes: &[u8]) -> Option<String> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    let line = text
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("orig=\"$hook_dir/\""))?;
-    let quoted = line.strip_prefix('\'')?.strip_suffix('\'')?;
-    let name = quoted.replace("'\\''", "'");
-    (!name.is_empty() && !name.contains(['/', '\\', '\0'])).then_some(name)
-}
-
-/// Remove a legacy aigit `reference-transaction` hook installed by an older
-/// version, restoring any chained pre-existing user hook back into place.
-fn remove_legacy_ref_hook(hooks_dir: &Path) -> Result<()> {
-    let hook_path = hooks_dir.join(LEGACY_MOVED_HOOK);
-    let meta = match fs::symlink_metadata(&hook_path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-        Ok(meta) => meta,
-    };
-    if meta.is_dir() {
-        return Ok(());
-    }
-    let Ok(bytes) = fs::read(&hook_path) else {
-        return Ok(());
-    };
-    if !has_marker(&bytes, LEGACY_MOVED_MARKER) {
-        return Ok(());
-    }
-    if let Some(orig_name) = parse_chained_orig(&bytes) {
-        let orig_path = hooks_dir.join(&orig_name);
-        if fs::symlink_metadata(&orig_path).is_ok() {
-            if fs::rename(&orig_path, &hook_path).is_err() {
-                fs::remove_file(&hook_path)?;
-                fs::rename(&orig_path, &hook_path)?;
-            }
-            return Ok(());
-        }
-    }
-    fs::remove_file(&hook_path)?;
-    Ok(())
 }
 
 /// `orig_name`, or `orig_name.<n>` for the first n that is not taken.
@@ -79,9 +32,7 @@ fn format_chained(post_commit_chained: bool) -> &'static str {
     }
 }
 
-/// Install the shared main-checkout hook (`post-commit`) in `<git-common-dir>/hooks`,
-/// and strip any legacy aigit `reference-transaction` hook while preserving the
-/// repository's own hook if one was chained.
+/// Install the shared main-checkout hook (`post-commit`) in `<git-common-dir>/hooks`.
 ///
 /// Skips repositories with `core.hooksPath` configured (`why` says so).
 /// Preserves an existing non-aigit `post-commit` hook by renaming it alongside
@@ -93,7 +44,6 @@ pub fn install(store: &Store, dir: &Path) -> Result<Value> {
         return Ok(json!({"state": "skipped", "hooks_path": path, "why": why}));
     }
     let _turn = branch::branch_lock(store, true)?;
-    remove_legacy_ref_hook(&store.git.common.join("hooks"))?;
     let configured = store.git.config(git::MAIN_HOOK_CHAINED)?;
     let (state, orig, post_chained) = install_one(
         store,

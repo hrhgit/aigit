@@ -449,13 +449,13 @@ fn acceptance_150_bad_name_refused_and_nothing_recorded() {
 fn acceptance_151_early_version_without_machine_or_agent_trailers() {
     let lab = Lab::new("names-151");
     let repo = lab.repo();
-    let hook_in = lab.root.join("hook-legacy.json");
+    let hook_in = lab.root.join("hook-minimal.json");
     lab.hook(&format!("cat > '{}'", hook_in.display()));
 
     let main = lab.main();
     let change = "abcdef0123456789abcdef0123456789";
-    // Build a tree that actually changes f.txt, with a legacy commit message (only Aigit-Change).
-    let commit = common::helper_version(&lab, change, &main, &main, "f.txt", "legacy content\n");
+    // Build a tree that actually changes f.txt, with a minimal commit message (only Aigit-Change, no machine/agent trailers).
+    let commit = common::helper_version(&lab, change, &main, &main, "f.txt", "minimal content\n");
     let pub_r = lab.request(json!({"op": "publish", "change": change, "commit": commit}));
     assert_eq!(pub_r.code, 0, "{}", pub_r.out);
 

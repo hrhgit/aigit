@@ -25,7 +25,7 @@
 | `plugins.md` | 加了插件之后 |
 | `per-step.md` | 每一步的开销 |
 | `write-tree.md` | 索引的树在进程里写 |
-| `kernel-scale.md` | 内核随规模变慢的几处优化（索引、查询、缓存、`dropped`、冲突重算） |
+| `kernel-scale.md` | 内核随规模变慢的几处优化（索引、查询、缓存、冲突重算） |
 | `queue.md` | 一批落地时冲突在锁外算一次 |
 | `first-parent.md` | 第一父提交线单遍遍历与队列 `kind` 列 |
 | `loose-refs.md` | 常驻松散引用直读（跳过重复刷新 `packed-refs`） |

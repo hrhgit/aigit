@@ -39,7 +39,7 @@ pub use report::status_command;
 pub use runner::{kick_runner, run_queue, runner_lives};
 pub use state::State;
 pub use sync::{abandon, close, new_change, sync};
-pub use view::{legacy_ls, legacy_show};
+pub use view::{cli_ls, cli_show};
 pub(crate) use worktree::git_busy;
 
 use aigit_core::error::{Error, Result, err};

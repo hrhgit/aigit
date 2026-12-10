@@ -34,7 +34,7 @@ fn change_obj(item: &Value) -> Value {
     })
 }
 
-fn legacy_last_landed(item: &Value) -> Value {
+fn cli_last_landed(item: &Value) -> Value {
     match item["last_landing"].as_object() {
         Some(ll) => json!({
             "version": ll.get("version").cloned().unwrap_or(Value::Null),
@@ -45,7 +45,7 @@ fn legacy_last_landed(item: &Value) -> Value {
     }
 }
 
-fn legacy_landed(item: &Value) -> Value {
+fn cli_landed(item: &Value) -> Value {
     let list: Vec<Value> = item["landings"]
         .as_array()
         .into_iter()
@@ -64,9 +64,9 @@ fn legacy_landed(item: &Value) -> Value {
 }
 
 /// Adapt one unified kernel change object (with `conflicts`, `landings`, `queue`)
-/// into the legacy CLI `status` / `close` JSON object, taking `machine` and
+/// into the CLI `status` / `close` JSON object, taking `machine` and
 /// `merge_rules` from an `op: "main"` response `meta`.
-pub(super) fn legacy_status(item: &Value, main: &Value, meta: &Value) -> Value {
+pub(super) fn cli_status(item: &Value, main: &Value, meta: &Value) -> Value {
     json!({
         "change": change_obj(item),
         "version": item["latest"],
@@ -78,14 +78,14 @@ pub(super) fn legacy_status(item: &Value, main: &Value, meta: &Value) -> Value {
         "conflicts": item["conflicts"],
         "queue": item["queue"],
         "last_entry_state": item["last_entry_state"],
-        "landed": legacy_landed(item),
-        "last_landed": legacy_last_landed(item),
+        "landed": cli_landed(item),
+        "last_landed": cli_last_landed(item),
     })
 }
 
 /// Adapt a single-id `op: "changes"` response (with all 5 `with` sections)
-/// into the legacy CLI `aigit show --json` shape.
-pub fn legacy_show(resp: &Value, meta: &Value) -> Result<Value> {
+/// into the CLI `aigit show --json` shape.
+pub fn cli_show(resp: &Value, meta: &Value) -> Result<Value> {
     let item = resp["changes"]
         .as_array()
         .and_then(|a| a.first())
@@ -93,15 +93,15 @@ pub fn legacy_show(resp: &Value, meta: &Value) -> Result<Value> {
     if item["ok"] != true {
         return Err(item_err(item));
     }
-    let mut out = legacy_status(item, &resp["main"], meta);
+    let mut out = cli_status(item, &resp["main"], meta);
     out["all_versions"] = item["versions"].clone();
     out["dir"] = item["dir"].clone();
     Ok(out)
 }
 
 /// Adapt an `op: "changes"` response (`open: true` or `all: true`) into the
-/// legacy CLI `aigit ls --json` shape.
-pub fn legacy_ls(resp: &Value) -> Value {
+/// CLI `aigit ls --json` shape.
+pub fn cli_ls(resp: &Value) -> Value {
     let found: Vec<Value> = resp["changes"]
         .as_array()
         .into_iter()
@@ -125,8 +125,8 @@ pub fn legacy_ls(resp: &Value) -> Value {
 }
 
 /// Adapt one unified kernel change item (with `conflicts` and `queue`) into
-/// the legacy CLI `aigit dirs --status --json` per-directory `status` object.
-pub(super) fn legacy_dir_status(item: &Value, main: &Value) -> Value {
+/// the CLI `aigit dirs --status --json` per-directory `status` object.
+pub(super) fn cli_dir_status(item: &Value, main: &Value) -> Value {
     json!({
         "change": change_obj(item),
         "version": item["latest"],
@@ -135,6 +135,6 @@ pub(super) fn legacy_dir_status(item: &Value, main: &Value) -> Value {
         "behind": item["behind"],
         "conflicts": item["conflicts"],
         "queue": item["queue"],
-        "last_landed": legacy_last_landed(item),
+        "last_landed": cli_last_landed(item),
     })
 }

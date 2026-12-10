@@ -331,7 +331,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 json!({"op": "changes", "open": true})
             };
             let raw = ask(store, req)?;
-            let r = workdir::legacy_ls(&raw);
+            let r = workdir::cli_ls(&raw);
             let text = lines_or(&r["changes"], change_line, "没有进行中的改动");
             out(r, text)
         }
@@ -346,7 +346,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 }),
             )?;
             let meta = ask(store, json!({"op": "main", "on_disk": true}))?;
-            let mut r = workdir::legacy_show(&raw, &meta)?;
+            let mut r = workdir::cli_show(&raw, &meta)?;
             workdir::tell_gone(store, &mut r);
             told(r, show_text)
         }

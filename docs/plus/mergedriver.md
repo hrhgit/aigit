@@ -8,15 +8,16 @@
 
 ## 怎么接上
 
-照 git 的做法：合并驱动是 git 配置里的一条命令（`merge.<驱动>.driver`），哪些文件用它看属性（`merge=<驱动>`）；属性里没写 `merge` 的文件用 `merge.default` 指的驱动。`aigit mergedriver install` 只写仓库的 git 配置，不往主干提交任何东西：
+照 git 的做法：合并驱动是 git 配置里的一条命令（`merge.<驱动>.driver`），哪些文件用它看属性（`merge=<驱动>`）；属性里没写 `merge` 的文件用 `merge.default` 指的驱动。`aigit mergedriver install` 只写仓库的 git 配置并登记到 `aigit.status`（让 `aigit status` 汇总它的警报），不往主干提交任何东西：
 
 ```
 merge.aigit-mergedriver.name   = aigit-mergedriver：两边在同一处各插了几行时两边都留
 merge.aigit-mergedriver.driver = aigit-mergedriver driver %O %A %B %L %P %S %X %Y
 merge.default                  = aigit-mergedriver
+aigit.status                   = mergedriver
 ```
 
-`%S %X %Y`（三边的名字，写进冲突标记）git 2.44 起才有，更旧的 git 只写到 `%P`。驱动按名字在 PATH 上找，和别的插件一样。`install` 一律写本仓库（`--local`）配置；`merge.default` 已经是别的驱动时不动它，按来源（本地或全局/外部）给出提示并报 `taken`。`install --no-default` 只写驱动定义、不动 `merge.default`，供在 `.gitattributes` 里按文件启用。`uninstall` 只撤本仓库里的 `merge.default`（只在指着它时）和 `name`/`driver`（保留 `merge.aigit-mergedriver.tool` 和已记下的日志），返回当前实际生效的 `installed` / `as_default`（若全局配置仍启用会在文字里说明）。
+`%S %X %Y`（三边的名字，写进冲突标记）git 2.44 起才有，更旧的 git 只写到 `%P`。驱动按名字在 PATH 上找，和别的插件一样。`install` 一律写本仓库（`--local`）配置，并经 `aigit plugin add mergedriver --status` 登记到 `aigit.status`；`merge.default` 已经是别的驱动时不动它，按来源（本地或全局/外部）给出提示并报 `taken`。`install --no-default` 只写驱动定义并登记 `aigit.status`、不动 `merge.default`，供在 `.gitattributes` 里按文件启用。`uninstall` 只撤本仓库里的 `merge.default`（只在指着它时）、`name`/`driver` 与 `aigit.status` 登记（保留 `merge.aigit-mergedriver.tool` 和已记下的日志），返回当前实际生效的 `installed` / `as_default`（若全局配置仍启用会在文字里说明）。
 
 在 git 2.56 上核实过：
 
@@ -113,6 +114,7 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 | `merge.aigit-mergedriver.tool` | 没有 | 外部工具的命令，见上（兼容旧键 `aigit-mergedriver.tool`） |
 | `merge.conflictStyle` | git 的默认 | 交回作者的冲突块风格：`diff3` 写基础段，`zdiff3` 还将两边共同的前缀/后缀行移出冲突标记 |
 | `merge.default`、`merge.aigit-mergedriver.*` | `install` 写 | 见“怎么接上” |
+| `aigit.status` | `install` 登记 | `aigit status` 问情况，汇总 `tool_missing` 等警报 |
 
 ## 性能
 
@@ -120,7 +122,7 @@ git config merge.aigit-mergedriver.tool 'mergiraf merge --git %O %A %B -p %P -l 
 
 ## 要内核知道的
 
-**内核记着合过的结果，按三棵树和合并规则认**（`core/merge.md`）。`install`、`uninstall` 以及外部工具 `merge.aigit-mergedriver.tool` 都在 `merge.*` 里，改了之后下一条命令就会因 `merge_rules` 指纹变化扔掉记下的合并、重算冲突，多机同步的规则核对也能查出工具差异。内核合并要求 git 2.43 以上并用 `git --attr-source` 读对方树的 `.gitattributes`，主干 `.gitattributes` 里写的 `merge` 属性与 `info/attributes` 都算数。
+**内核记着合过的结果，按三棵树和合并规则认**（`core/merge.md`）。`install`、`uninstall` 写的驱动配置以及外部工具 `merge.aigit-mergedriver.tool` 都在 `merge.*` 里，改了之后下一条命令就会因 `merge_rules` 指纹变化扔掉记下的合并、重算冲突，多机同步的规则核对也能查出工具差异。内核合并要求 git 2.43 以上并用 `git --attr-source` 读对方树的 `.gitattributes`，主干 `.gitattributes` 里写的 `merge` 属性与 `info/attributes` 都算数。
 
 ## 以后
 
