@@ -13,4 +13,6 @@ if grep -q sorryAx <<<"$axioms"; then
 fi
 lake exe queue_v2_golden > .lake/queue-v2-golden.jsonl
 diff -u queue-v2-golden.jsonl .lake/queue-v2-golden.jsonl
-echo "formal: proofs build and queue-v2-golden.jsonl matches the model"
+lake exe queue_v3_golden > .lake/queue-v3-golden.jsonl
+diff -u queue-v3-golden.jsonl .lake/queue-v3-golden.jsonl
+echo "formal: proofs build and queue-v2/v3 golden files match the models"

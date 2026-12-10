@@ -7,3 +7,7 @@ name = "AigitFormal"
 [[lean_exe]]
 name = "queue_v2_golden"
 root = "AigitFormal.QueueV2.Golden"
+
+[[lean_exe]]
+name = "queue_v3_golden"
+root = "AigitFormal.QueueV3.Golden"
