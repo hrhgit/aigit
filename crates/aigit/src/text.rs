@@ -300,7 +300,20 @@ fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
                 true => format!("改动 {id}"),
                 false => format!("改动 {id} “{title}”"),
             };
-            lines.push(format!("上一个{named}已落地（主干 {main}）。"));
+            if last["reverted"].is_string() {
+                if last["relanded"].is_string() {
+                    lines.push(format!(
+                        "上一个{named}已落地（主干 {}）。",
+                        short(&last["relanded"])
+                    ));
+                } else {
+                    lines.push(format!(
+                        "上一个{named}的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。"
+                    ));
+                }
+            } else {
+                lines.push(format!("上一个{named}已落地（主干 {main}）。"));
+            }
         }
     } else {
         let (id, title) = (short(&st["change"]["id"]), s(&st["change"]["title"]));

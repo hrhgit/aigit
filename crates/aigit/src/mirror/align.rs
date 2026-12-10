@@ -199,6 +199,12 @@ pub(crate) fn follow_main_checkout(
     if enlisted && change_worked_on(center, wd)? {
         return Ok(AlignResult::default());
     }
+    if enlisted
+        && !crate::workdir::reverted::own_reverts(center, wd, target.branch, target.main)?
+            .is_empty()
+    {
+        return follow_via_catch_up(center, wd, root, &target, None);
+    }
     let outcome = advance(
         center,
         Advance {

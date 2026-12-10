@@ -4,7 +4,7 @@
 //! `workdir_revert_rebind.rs`).
 mod common;
 
-use common::{LINES, Lab, landed};
+use common::{Lab, landed};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
@@ -168,7 +168,7 @@ fn changes_stores_split_dir_columns_without_origins_table() {
 }
 
 #[test]
-fn reopened_multi_version_change_is_not_rebound_or_corrupted_on_sync() {
+fn reopened_multi_version_change_rebinds_and_syncs_cleanly() {
     let lab = Lab::new("bind-revert-v2");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -184,26 +184,34 @@ fn reopened_multi_version_change_is_not_rebound_or_corrupted_on_sync() {
 
     assert!(landed(&lab.ok(&repo, &["revert", &c1])));
     lab.settle();
-    assert_eq!(lab.read(&w1, "f.txt"), LINES);
+    // Reverted content stays in w1 and the reopened change rebinds cleanly.
+    let expected = lab.read(&w1, "f.txt");
+    assert!(
+        expected.contains("two-v1") && expected.contains("four-v2"),
+        "{expected}"
+    );
 
-    assert!(lab.ok(&w1, &["status"])["status"].is_null());
+    assert_eq!(
+        lab.ok(&w1, &["status"])["status"]["change"]["id"],
+        c1.as_str()
+    );
     let synced = lab.ok(&w1, &["sync"]);
-    assert!(synced["status"].is_null(), "{synced}");
-    assert!(synced["published"].is_null(), "{synced}");
+    assert_eq!(synced["status"]["change"]["id"], c1.as_str(), "{synced}");
     assert!(synced["closed"].is_null(), "{synced}");
-    assert_eq!(lab.read(&w1, "f.txt"), LINES);
+    assert!(synced["published"].is_string(), "{synced}");
+    assert_eq!(lab.read(&w1, "f.txt"), expected);
 
     assert_eq!(lab.ok(&repo, &["show", &c1])["change"]["state"], "open");
     lab.write(&w1, "fresh.txt", "brand new\n");
-    let c2 = lab.ok(&w1, &["publish"])["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert_ne!(c2, c1);
+    let pub_r = lab.ok(&w1, &["publish"]);
+    assert_eq!(pub_r["status"]["change"]["id"], c1.as_str(), "{pub_r}");
+    let shown = lab.ok(&repo, &["show", &c1]);
+    assert_eq!(shown["versions"], 4, "{shown}");
+    assert_eq!(shown["dir"]["attached"], true, "{shown}");
 }
 
 #[test]
-fn reopened_single_version_and_lost_state_stay_unbound_after_close() {
+fn reopened_single_version_rebinds_recovers_lost_state_and_closes_when_gone() {
     let lab = Lab::new("bind-revert-v1-lost");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -217,17 +225,26 @@ fn reopened_single_version_and_lost_state_stay_unbound_after_close() {
     assert!(landed(&lab.ok(&repo, &["revert", &c1])));
     lab.settle();
 
+    assert!(lab.read(&w1, "f.txt").contains("two-v1"));
     let synced = lab.ok(&w1, &["sync"]);
     assert!(synced["closed"].is_null(), "{synced}");
-    assert!(synced["status"].is_null(), "{synced}");
+    assert_eq!(synced["status"]["change"]["id"], c1.as_str(), "{synced}");
 
+    // Even if aigit-work.json is lost, read-only `status` still finds the reopened change
+    // without recreating the local state file.
     let _ = fs::remove_file(state_file(&lab, &w1));
-    assert!(lab.ok(&w1, &["status"])["status"].is_null());
+    let st = lab.ok(&w1, &["status"]);
+    assert_eq!(st["status"]["change"]["id"], c1.as_str(), "{st}");
+    assert!(!state_file(&lab, &w1).exists());
+
+    // Removing the origin worktree closes the reopened (detached) change as `gone`.
     lab.git(
         &repo,
         &["worktree", "remove", "--force", w1.to_str().unwrap()],
     );
-    assert_eq!(lab.ok(&repo, &["show", &c1])["change"]["state"], "open");
+    let shown = lab.ok(&repo, &["show", &c1]);
+    assert_eq!(shown["change"]["state"], "closed", "{shown}");
+    assert_eq!(shown["change"]["close_reason"], "gone", "{shown}");
 }
 
 #[test]
@@ -277,7 +294,7 @@ fn reopened_change_taken_up_again_is_found_after_lost_state_file() {
 }
 
 #[test]
-fn finished_changes_stay_unbound_without_events_and_odd_origins_refused() {
+fn reopened_and_finished_changes_work_without_events_and_odd_origins_refused() {
     let lab = Lab::new("bind-no-events-odd");
     let repo = lab.repo();
     for dir in [
@@ -297,12 +314,18 @@ fn finished_changes_stay_unbound_without_events_and_odd_origins_refused() {
     let c1 = lab.change(&w1);
     assert!(landed(&lab.ok(&w1, &["land"])));
     lab.settle();
+    // Finished (landed) change stays unbound even if events table is cleared.
+    db(&lab).execute("DELETE FROM events", []).unwrap();
+    let synced_done = lab.ok(&w1, &["sync"]);
+    assert!(synced_done["status"].is_null(), "{synced_done}");
+
+    // Reverted reopened change rebinds and keeps its content even without events.
     assert!(landed(&lab.ok(&repo, &["revert", &c1])));
     lab.settle();
     db(&lab).execute("DELETE FROM events", []).unwrap();
     let synced = lab.ok(&w1, &["sync"]);
-    assert!(synced["status"].is_null(), "{synced}");
-    assert_eq!(lab.read(&w1, "f.txt"), LINES);
+    assert_eq!(synced["status"]["change"]["id"], c1.as_str(), "{synced}");
+    assert!(lab.read(&w1, "f.txt").contains("two-v1"));
     assert_eq!(lab.ok(&repo, &["show", &c1])["change"]["state"], "open");
 }
 

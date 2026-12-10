@@ -4,7 +4,7 @@
 //!
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
-use super::origin::{attached_to, dir_id};
+use super::origin::{dir_id, open_for_dir};
 use super::scan::has_markers;
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
@@ -147,6 +147,9 @@ impl IndexTrustSlot {
 pub struct CatchUpError {
     pub message: String,
     pub main: Option<String>,
+    /// Keep visible even after reaching `main` (used for revert-base fallback
+    /// diagnostics so they are not silently dropped once the merge completes).
+    pub sticky: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -156,10 +159,12 @@ struct RawCatchUpError {
     catch_up_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     catch_up_error_main: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    catch_up_error_keep: bool,
 }
 
 /// Optional `CatchUpError` serialized as flat keys `catch_up_error` and
-/// `catch_up_error_main`.
+/// `catch_up_error_main` (plus optional `catch_up_error_keep`).
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
 #[serde(from = "RawCatchUpError", into = "RawCatchUpError")]
 pub struct CatchUpErrorSlot(Option<CatchUpError>);
@@ -170,6 +175,7 @@ impl From<RawCatchUpError> for CatchUpErrorSlot {
             Some(message) if !message.is_empty() => Self(Some(CatchUpError {
                 message,
                 main: raw.catch_up_error_main.filter(|m| !m.is_empty()),
+                sticky: raw.catch_up_error_keep,
             })),
             _ => Self(None),
         }
@@ -179,9 +185,14 @@ impl From<RawCatchUpError> for CatchUpErrorSlot {
 impl From<CatchUpErrorSlot> for RawCatchUpError {
     fn from(slot: CatchUpErrorSlot) -> Self {
         match slot.0 {
-            Some(CatchUpError { message, main }) => Self {
+            Some(CatchUpError {
+                message,
+                main,
+                sticky,
+            }) => Self {
                 catch_up_error: Some(message),
                 catch_up_error_main: main,
+                catch_up_error_keep: sticky,
             },
             None => Self::default(),
         }
@@ -193,10 +204,31 @@ impl CatchUpErrorSlot {
         self.0 = Some(CatchUpError {
             message: message.into(),
             main: Some(main.into()),
+            sticky: false,
+        });
+    }
+
+    pub fn set_sticky(&mut self, message: impl Into<String>, main: impl Into<String>) {
+        self.0 = Some(CatchUpError {
+            message: message.into(),
+            main: Some(main.into()),
+            sticky: true,
         });
     }
 
     pub fn clear(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+
+    /// Clear unless this is a sticky diagnostic for `main`.
+    pub fn clear_non_sticky(&mut self, main: &str) -> bool {
+        if self
+            .0
+            .as_ref()
+            .is_some_and(|e| e.sticky && e.main.as_deref() == Some(main))
+        {
+            return false;
+        }
         self.0.take().is_some()
     }
 
@@ -207,19 +239,21 @@ impl CatchUpErrorSlot {
     pub fn matches_main(&self, main: &str) -> bool {
         self.0
             .as_ref()
-            .is_some_and(|e| e.main.as_deref() == Some(main))
+            .is_some_and(|e| !e.sticky && e.main.as_deref() == Some(main))
     }
 
-    /// Computed display value: visible only when `main` is still the commit
-    /// where catch-up failed and the directory has not yet reached `main`.
+    /// Computed display value: visible when `main` is still the commit where
+    /// catch-up failed and the directory has not yet reached `main` (or when
+    /// `sticky` is set for a revert-base fallback note on `main`).
     pub fn visible(&self, main: &str, at_main: bool, merging: bool) -> Option<&str> {
-        if at_main && !merging {
+        let err = self.0.as_ref()?;
+        if err.main.as_deref() != Some(main) {
             return None;
         }
-        self.0
-            .as_ref()
-            .filter(|e| e.main.as_deref() == Some(main))
-            .map(|e| e.message.as_str())
+        if at_main && !merging && !err.sticky {
+            return None;
+        }
+        Some(err.message.as_str())
     }
 }
 
@@ -306,10 +340,14 @@ impl WorkDir {
         }
     }
 
-    /// Single binding alignment point: center `changes.attached` is the source
-    /// of truth. Updates only in-memory `self.state` and marks `state_dirty`.
+    /// Single binding alignment point: queries all open changes for this
+    /// directory (`dir_id`, both attached and detached reopened changes), aligns
+    /// attached state, and reconciles detached reverted changes in memory only
+    /// (writing commands persist and send queued closes via
+    /// `flush_pending_closes` + `save_if_dirty`).
     fn align_binding(&mut self, center: &Center, quiet: bool) {
-        let center_open = dir_id(&self.gitdir).and_then(|me| match attached_to(center, &me) {
+        self.pending_closes.borrow_mut().clear();
+        let fetched = dir_id(&self.gitdir).and_then(|me| match open_for_dir(center, &me) {
             Ok(open) => Some(open),
             Err(e) => {
                 if !quiet {
@@ -318,19 +356,48 @@ impl WorkDir {
                 None
             }
         });
-        if let Some([center_change]) = center_open.as_deref() {
-            if self.state.change.as_deref() != Some(center_change.as_str()) {
+        let Some((main, open)) = fetched else {
+            self.verify_local_change(center);
+            return;
+        };
+        let mut attached = Vec::new();
+        let mut detached = Vec::new();
+        for item in open {
+            if item["dir"]["attached"] == true {
+                attached.push(item);
+            } else {
+                detached.push(item);
+            }
+        }
+        if let [center_item] = attached.as_slice()
+            && let Some(center_change) = center_item["id"].as_str()
+        {
+            if self.state.change.as_deref() != Some(center_change) {
                 if self.state.change.is_none() && !quiet {
                     eprintln!(
                         "aigit: 这个目录没记着在做哪个改动，中心记着这里在做改动 {center_change}：接着做"
                     );
                 }
                 self.forget();
-                self.state.change = Some(center_change.clone());
+                self.state.change = Some(center_change.to_string());
                 self.state_dirty.set(true);
             }
-            return;
+        } else if attached.is_empty() {
+            let local_in_detached = self.state.change.as_deref().is_some_and(|local| {
+                detached
+                    .iter()
+                    .any(|item| item["id"].as_str() == Some(local))
+            });
+            if !local_in_detached {
+                self.verify_local_change(center);
+            }
         }
+        if !detached.is_empty() {
+            self.reconcile_detached_items(center, &main, &detached, None);
+        }
+    }
+
+    fn verify_local_change(&mut self, center: &Center) {
         let Some(local) = self.state.change.clone() else {
             return;
         };

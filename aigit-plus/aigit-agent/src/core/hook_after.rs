@@ -11,6 +11,7 @@ use super::hook_land::maybe_land_after_tool;
 use super::looklog;
 use super::note::agent_of;
 use super::record;
+use super::reverted;
 use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};
 use crate::contract::{Reply, Tool};
@@ -31,6 +32,7 @@ fn needs_seen_for_refresh(state: &DirState, snap: &Snapshot) -> bool {
         || !snap.main_conflict.is_empty()
         || !snap.peers.is_empty()
         || snap.last_entry.is_some()
+        || !state.landing.reverted.is_empty()
         || state.inbox.stirred.is_some()
 }
 
@@ -113,6 +115,13 @@ pub(super) fn after_tool(
     let state = &mut locked.state;
     let actor = state.actor_role(call.event, at);
     state.wrote(&agent, &step.files);
+    if state.landing.revert_hold
+        && (step.touched || !step.files.is_empty())
+        && !step.catch_up_only
+        && reverted::all_told(state)
+    {
+        state.landing.clear_revert_hold();
+    }
     let head = step.snapshot.as_ref().and_then(|snap| snap.head.clone());
     let (mut snap, fast_head) = resolve_after_tool_snapshot(
         call,

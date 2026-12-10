@@ -3,11 +3,12 @@
 use crate::center::Center;
 use crate::text::{s, short, waiting_text};
 use crate::wait::{self, WaitOpts, WaitOutcome};
-use crate::workdir::{RUNNER_LOCK, ask, cli_entry, item_err, not_landed, rejection};
+use crate::workdir::{RUNNER_LOCK, ask, cli_entry, item_err, not_landed, rejection, strings};
 use aigit_core::error::{Error, Result, err};
-use aigit_core::git::{Git, MAIN};
+use aigit_core::git::{self, Git, MAIN};
 use aigit_core::{names, platform, trailers};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Resolve a `what` argument (either a landing commit SHA or a change ID/prefix)
@@ -132,9 +133,113 @@ pub fn run(
         "landed" | "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
         _ => {
             let why = rejection(&entry);
-            not_landed(entry, "请求", why)
+            let res = not_landed(entry.clone(), "请求", why);
+            enrich_revert_conflict(center, &entry, main.as_deref(), res)
         }
     }
+}
+
+/// When a revert/rollback is rejected due to a conflict with later landings,
+/// list the still-active landings after the target that touched `detail.paths`
+/// (newest to oldest) in `data.blocking` and append a human-readable hint in
+/// `data.detail`.
+fn enrich_revert_conflict(
+    center: &Center,
+    entry: &Value,
+    cur_main: Option<&str>,
+    res: Result<(Value, i32)>,
+) -> Result<(Value, i32)> {
+    let Err(mut err) = res else {
+        return res;
+    };
+    if entry["state"].as_str() != Some("rejected") || entry["reason"].as_str() != Some("conflict") {
+        return Err(err);
+    }
+    let paths = strings(&entry["detail"]["paths"]);
+    if paths.is_empty() {
+        return Err(err);
+    }
+    let after = match entry["kind"].as_str() {
+        Some("rollback") => entry["upto"].as_str(),
+        _ => entry["reverts"].as_str(),
+    };
+    let at_main = entry["detail"]["main"]
+        .as_str()
+        .or_else(|| entry["main"].as_str())
+        .or(cur_main);
+    let (Some(after), Some(at_main)) = (after, at_main) else {
+        return Err(err);
+    };
+    let blocking = find_blocking_landings(center, after, at_main, &paths);
+    if !blocking.is_empty() {
+        let mut detail = String::from("压在上面的落地（先撤最上面的那个）：");
+        for item in &blocking {
+            let sha: String = s(&item["commit"]).chars().take(8).collect();
+            detail.push_str(&format!("\n  {sha} {}", s(&item["title"])));
+        }
+        err.data["detail"] = json!(detail);
+    }
+    err.data["blocking"] = json!(blocking);
+    Err(err)
+}
+
+/// Find active landings (commits with `Aigit-Change`, excluding those already
+/// reverted by a later commit in the same range) on `after..at_main`'s
+/// first-parent line that touched any path in `paths`, newest to oldest.
+fn find_blocking_landings(
+    center: &Center,
+    after: &str,
+    at_main: &str,
+    paths: &[String],
+) -> Vec<Value> {
+    if after.is_empty() || at_main.is_empty() || after == at_main || paths.is_empty() {
+        return Vec::new();
+    }
+    let range = format!("{after}..{at_main}");
+    let mut args = vec![
+        "log",
+        "-z",
+        "--first-parent",
+        "--format=%H%x1f%s%x1f%B",
+        &range,
+        "--",
+    ];
+    for p in paths {
+        args.push(p.as_str());
+    }
+    let Ok(out) = center
+        .git
+        .run_env(&args, &[("GIT_LITERAL_PATHSPECS", "1")], None)
+    else {
+        return Vec::new();
+    };
+    let mut reverted: HashSet<String> = HashSet::new();
+    let mut blocking = Vec::new();
+    for rec in out.split('\0') {
+        let rec = rec.trim_start_matches(['\n', '\r']);
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(3, '\x1f');
+        let (Some(sha), Some(title), Some(body)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        for rev_target in git::trailers(body, trailers::REVERT) {
+            reverted.insert(rev_target);
+        }
+        if reverted.contains(sha) {
+            continue;
+        }
+        if let Some(change) = git::trailers(body, trailers::CHANGE).pop() {
+            blocking.push(json!({
+                "commit": sha,
+                "change": change,
+                "title": title.trim(),
+            }));
+        }
+    }
+    blocking
 }
 
 pub fn text(v: &Value) -> String {

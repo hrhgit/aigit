@@ -10,12 +10,15 @@
 //!   change, only for the side that started later.
 
 use super::note::{CORE, MAIN, Note, PerFile};
+use super::place;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::{DirState, MainConflict};
 use super::texts;
+use aigit_plugin_kit::aigit::parse_change_dir;
 use aigit_plugin_kit::center::Client;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
@@ -112,8 +115,47 @@ pub fn blocked(state: &mut DirState) -> bool {
 /// one of them, a note on all the files they share, if this change started
 /// later. Notes on conflicts that went away are taken back.
 pub fn peers(state: &mut DirState, aigit: &Client, snap: &Snapshot, files: &[String]) {
-    let keep: Vec<String> = snap
+    let mut same_dir_peers: BTreeSet<String> = state
+        .landing
+        .reverted
+        .iter()
+        .map(|r| r.change.clone())
+        .collect();
+    if let Some(own) = snap.change.as_deref()
+        && !snap.peers.is_empty()
+    {
+        if let Some(seq) = snap.change_opened_seq {
+            cache_opened(state, own, seq);
+        }
+        for peer in &snap.peers {
+            if let Some(seq) = peer.opened_seq {
+                cache_opened(state, &peer.with, seq);
+            }
+        }
+        // One batched `changes` query resolves both `dir` (to suppress peers that
+        // belong to this directory itself, e.g. a reverted old change) and any
+        // uncached `opened_seq`. Runs only when `snap.peers` is non-empty.
+        let mut query_ids: Vec<&str> = Vec::new();
+        if !state.repo.opened.contains_key(own) {
+            query_ids.push(own);
+        }
+        for peer in &snap.peers {
+            if !same_dir_peers.contains(&peer.with) && !query_ids.contains(&peer.with.as_str()) {
+                query_ids.push(&peer.with);
+            }
+        }
+        if !query_ids.is_empty()
+            && let Err(e) = fetch_peer_info_batch(state, aigit, &query_ids, &mut same_dir_peers)
+        {
+            eprintln!("aigit-agent: 没能查询改动信息（{}）：{}", e.code, e.message);
+        }
+    }
+    let visible_peers: Vec<_> = snap
         .peers
+        .iter()
+        .filter(|p| !same_dir_peers.contains(&p.with))
+        .collect();
+    let keep: Vec<String> = visible_peers
         .iter()
         .map(|p| format!("peer:{}", p.with))
         .collect();
@@ -124,37 +166,7 @@ pub fn peers(state: &mut DirState, aigit: &Client, snap: &Snapshot, files: &[Str
     let Some(own) = snap.change.clone() else {
         return;
     };
-    if let Some(seq) = snap.change_opened_seq {
-        cache_opened(state, &own, seq);
-    }
-    for peer in &snap.peers {
-        if let Some(seq) = peer.opened_seq {
-            cache_opened(state, &peer.with, seq);
-        }
-    }
-    // Batch-resolve any change ids whose `opened_seq` was not already supplied
-    // in `Snapshot` or cached in `state.repo.opened` (0 subprocesses on current kernels).
-    let mut need_opened: Vec<&str> = Vec::new();
-    for peer in &snap.peers {
-        let key = format!("peer:{}", peer.with);
-        let existing = state.note(CORE, &key).is_some();
-        if !existing && peer.paths.iter().any(|p| files.contains(p)) {
-            if !state.repo.opened.contains_key(&own) && !need_opened.contains(&own.as_str()) {
-                need_opened.push(&own);
-            }
-            if !state.repo.opened.contains_key(&peer.with)
-                && !need_opened.contains(&peer.with.as_str())
-            {
-                need_opened.push(&peer.with);
-            }
-        }
-    }
-    if !need_opened.is_empty()
-        && let Err(e) = fetch_opened_batch(state, aigit, &need_opened)
-    {
-        eprintln!("aigit-agent: 没能查询改动顺序（{}）：{}", e.code, e.message);
-    }
-    for peer in &snap.peers {
+    for peer in visible_peers {
         let key = format!("peer:{}", peer.with);
         let mut paths = peer.paths.clone();
         paths.sort();
@@ -184,18 +196,27 @@ fn started_later(state: &DirState, own: &str, other: &str) -> bool {
     }
 }
 
-fn fetch_opened_batch(
+fn fetch_peer_info_batch(
     state: &mut DirState,
     aigit: &Client,
     ids: &[&str],
+    same_dir_peers: &mut BTreeSet<String>,
 ) -> aigit_plugin_kit::Result<()> {
     let out = aigit.changes(ids, false)?;
     for item in out["changes"].as_array().into_iter().flatten() {
         if item["ok"] != true {
             continue;
         }
-        if let (Some(id), Some(seq)) = (item["id"].as_str(), item["opened_seq"].as_i64()) {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        if let Some(seq) = item["opened_seq"].as_i64() {
             cache_opened(state, id, seq);
+        }
+        if let Ok(path) = parse_change_dir(&item["dir"])
+            && place::same_dir(Path::new(&path), Path::new(&state.dir))
+        {
+            same_dir_peers.insert(id.to_string());
         }
     }
     Ok(())

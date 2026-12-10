@@ -9,6 +9,7 @@
 
 use super::note::{CORE, Note};
 use super::place::Place;
+use super::reverted::{self, RevertedItemPlan};
 use super::snapshot::{LandingView, QueueAlarm, QueueEntry, Snapshot};
 use super::state::DirState;
 use super::texts;
@@ -151,7 +152,9 @@ pub fn is_stale_landing_note(note: &Note, view: Option<&LandingView>) -> bool {
 /// Idempotent: calling `settle` repeatedly with the same `view` produces the
 /// exact same state without re-delivering already-delivered entry-keyed words.
 pub fn settle(state: &mut DirState, place: &Place, view: &LandingView, at: SettleAt) -> Settled {
-    settle_with_resolver(state, view, at, |entry| failure_files(place, entry))
+    let settled = settle_rejection(state, view, at, |entry| failure_files(place, entry));
+    reverted::reconcile(state, place, view, at);
+    settled
 }
 
 /// Precompute rejection failure files outside a directory lock so
@@ -166,24 +169,29 @@ pub fn prefetch_failure_files(place: &Place, view: &LandingView) -> Option<Vec<S
 }
 
 /// Pure in-memory variant of [`settle`] using files precomputed outside the
-/// directory lock via [`prefetch_failure_files`].
+/// directory lock via [`prefetch_failure_files`] and [`reverted::prefetch`].
 pub fn settle_precomputed(
     state: &mut DirState,
     view: &LandingView,
     prefetched: Option<&[String]>,
+    reverted_plans: Option<&[RevertedItemPlan]>,
     at: SettleAt,
 ) -> Settled {
-    settle_with_resolver(state, view, at, |entry| {
+    let settled = settle_rejection(state, view, at, |entry| {
         let paths = entry.detail_paths();
         if !paths.is_empty() {
             paths
         } else {
             prefetched.unwrap_or(&[]).to_vec()
         }
-    })
+    });
+    if let Some(plans) = reverted_plans {
+        reverted::reconcile_precomputed(state, view, plans, at);
+    }
+    settled
 }
 
-fn settle_with_resolver(
+fn settle_rejection(
     state: &mut DirState,
     view: &LandingView,
     at: SettleAt,

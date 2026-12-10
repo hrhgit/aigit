@@ -86,39 +86,91 @@ struct ReportNotes {
     last_landed: Value,
 }
 
+/// Enrich a locally remembered `last_landed` entry with live landing status
+/// from the center (`reverted` and optional newer `relanded` commit), querying
+/// `op: "changes"` only when `last_landed` is present.
+fn format_last_landed(center: &Center, last: Option<&super::state::LastLanded>) -> Value {
+    let Some(ll) = last else {
+        return Value::Null;
+    };
+    let mut out = json!(ll);
+    let resp = ask(
+        center,
+        json!({
+            "op": "changes",
+            "ids": [&ll.change],
+            "with": ["landings"],
+            "on_disk": true,
+        }),
+    );
+    let Ok(resp) = resp else {
+        return out;
+    };
+    let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
+        return out;
+    };
+    if item["ok"] != true {
+        return out;
+    }
+    let reverted = items(&item["landings"])
+        .find(|l| l["main_commit"].as_str() == Some(ll.main.as_str()))
+        .and_then(|l| l["reverted"].as_str())
+        .map(str::to_string);
+    out["reverted"] = json!(reverted);
+    if reverted.is_some()
+        && let Some(new_main) = item["last_landing"]["main_commit"]
+            .as_str()
+            .filter(|m| !m.is_empty())
+    {
+        out["relanded"] = json!(new_main);
+    }
+    out
+}
+
 fn compute_notes(
+    center: &Center,
     wd: &mut WorkDir,
     has_change: bool,
     main: &str,
     at_main: bool,
     mode: ReportMode,
+    keep_catch_up_error: bool,
 ) -> ReportNotes {
     let merging = wd.state.merging.is_some();
     if mode == ReportMode::Sync {
         let caught_up_from = wd.state.caught_up_from.take();
         let caught_up_to = wd.state.caught_up_to.take();
         let taken_landed = wd.state.last_landed.take();
+        let cleared_err = !keep_catch_up_error && wd.state.catch_up_error.clear();
         if caught_up_from.is_some()
             || caught_up_to.is_some()
-            || wd.state.catch_up_error.clear()
+            || cleared_err
             || taken_landed.is_some()
         {
             wd.state_dirty.set(true);
         }
+        let catch_up_error = if keep_catch_up_error {
+            wd.state
+                .catch_up_error
+                .visible(main, at_main, merging)
+                .map(str::to_string)
+        } else {
+            None
+        };
         return ReportNotes {
             caught_up_from,
             caught_up_to,
-            catch_up_error: None,
+            catch_up_error,
             last_landed: if has_change {
                 Value::Null
             } else {
-                json!(taken_landed)
+                format_last_landed(center, taken_landed.as_ref())
             },
         };
     }
     let (caught_up_from, caught_up_to) = if mode == ReportMode::Publish {
         if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
-            && wd.state.catch_up_error.clear()
+            && wd.state.catch_up_error.clear_non_sticky(main)
         {
             wd.state_dirty.set(true);
         }
@@ -137,6 +189,11 @@ fn compute_notes(
             wd.state.caught_up_to.clone(),
         )
     };
+    let last_landed = if has_change {
+        Value::Null
+    } else {
+        format_last_landed(center, wd.state.last_landed.as_ref())
+    };
     ReportNotes {
         caught_up_from,
         caught_up_to,
@@ -145,11 +202,7 @@ fn compute_notes(
             .catch_up_error
             .visible(main, at_main, merging)
             .map(str::to_string),
-        last_landed: if has_change {
-            Value::Null
-        } else {
-            json!(wd.state.last_landed)
-        },
+        last_landed,
     }
 }
 
@@ -425,7 +478,15 @@ pub(super) fn report_with(
         }
     };
     let base = wd.base_against(center, &main)?;
-    let notes = compute_notes(wd, change.is_some(), &main, base == main, mode);
+    let notes = compute_notes(
+        center,
+        wd,
+        change.is_some(),
+        &main,
+        base == main,
+        mode,
+        out.keep_catch_up_error,
+    );
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
     }

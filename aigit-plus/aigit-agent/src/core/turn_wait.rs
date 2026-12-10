@@ -50,8 +50,10 @@ fn view_after_wait(
                 change: state.repo.change.clone(),
                 version: state.repo.version.clone(),
                 main: state.repo.main.clone(),
+                base: state.repo.head.clone(),
                 last_entry: Some(qe),
                 last_landed: None,
+                top_active_landed_main: None,
             });
         }
     }

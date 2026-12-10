@@ -9,6 +9,7 @@
 use super::conflict;
 use super::note::{CORE, Note};
 use super::outcome;
+use super::reverted;
 use super::snapshot::LandingView;
 use super::state::DirState;
 use super::texts;
@@ -68,11 +69,12 @@ pub fn compute(
 
     let has_unlanded = state.has_unlanded_work(view);
     let has_active = DirState::has_active_landing(view);
-    let has_unfinished_todo = state
-        .inbox
-        .notes
-        .iter()
-        .any(|w| w.todo && !w.finished() && !outcome::is_stale_landing_note(w, view));
+    let has_unfinished_todo = state.inbox.notes.iter().any(|w| {
+        w.todo
+            && !w.finished()
+            && !outcome::is_stale_landing_note(w, view)
+            && !reverted::is_stale_reverted_note(state, w, view)
+    });
     let unfinished =
         has_unfinished_todo || has_unlanded || has_active || state.repo.main_conflict.is_some();
     if let Some(ended) = state.session.ended
@@ -90,7 +92,12 @@ pub fn compute(
         .inbox
         .notes
         .iter()
-        .filter(|w| w.todo && !w.finished() && !outcome::is_stale_landing_note(w, view))
+        .filter(|w| {
+            w.todo
+                && !w.finished()
+                && !outcome::is_stale_landing_note(w, view)
+                && !reverted::is_stale_reverted_note(state, w, view)
+        })
         .map(|w| w.since)
         .min();
     if let Some(since) = oldest_todo {

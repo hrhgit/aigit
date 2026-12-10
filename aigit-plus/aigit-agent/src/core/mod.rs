@@ -37,6 +37,7 @@ mod place_find;
 pub mod premise;
 mod prune;
 mod record;
+mod reverted;
 mod run;
 mod seen_store;
 mod snapshot;

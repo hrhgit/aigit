@@ -216,7 +216,7 @@ fn settle_helper_owned_rejection(call: &Call, state: &mut DirState, agent: &str)
         return;
     };
     if state.owner_of(&files).as_deref() == Some(agent) {
-        outcome::settle_precomputed(state, &view, Some(&files), SettleAt::Boundary);
+        outcome::settle_precomputed(state, &view, Some(&files), None, SettleAt::Boundary);
     }
 }
 
@@ -412,7 +412,9 @@ fn publish_and_land_at_turn_end(
     let (asked, skip_settle) = if plan.land && allowed && snap.version.is_some() {
         match land_now(call, state, &snap) {
             Landing::Asked(entry) => (Some(entry), false),
-            Landing::Nothing | Landing::CheckFailed => (active_in_kernel, false),
+            Landing::Nothing | Landing::CheckFailed | Landing::Reverted => {
+                (active_in_kernel, false)
+            }
             Landing::SameAsMain | Landing::Held => (None, true),
             Landing::Blocked => (None, false),
         }

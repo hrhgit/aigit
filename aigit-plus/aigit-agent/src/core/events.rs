@@ -10,8 +10,11 @@
 use super::config::Config;
 use super::conflict;
 use super::events_targets::resolve_targets;
+use super::landing_state::RevertedLanding;
+use super::note::CORE;
 use super::outcome::{self, SettleAt};
 use super::place::Place;
+use super::reverted;
 use super::run::now;
 use super::snapshot::{LandingView, strings};
 use super::state::{self, DirState};
@@ -153,13 +156,13 @@ pub fn on_event() -> i32 {
         return 0;
     }
 
-    let has_landing = events.iter().any(|ev| {
+    let has_landing_or_reverted = events.iter().any(|ev| {
         ev["kind"]
             .as_str()
             .and_then(SubscribedEvent::parse)
-            .is_some_and(SubscribedEvent::is_landing)
+            .is_some_and(|k| k.is_landing() || k == SubscribedEvent::Reverted)
     });
-    let views = if has_landing {
+    let views = if has_landing_or_reverted {
         match center::command_json(&cwd, &["dirs", "--status"]) {
             Ok(resp) => Some(LandingView::from_dirs_status(&resp).0),
             Err(e) => {
@@ -174,7 +177,7 @@ pub fn on_event() -> i32 {
         None
     };
 
-    let (wake_dirs, saved, failed) = update_targets(
+    let (mut wake_dirs, wait_spread_dirs, saved, failed) = update_targets(
         &data,
         &live_targets,
         &events,
@@ -185,6 +188,14 @@ pub fn on_event() -> i32 {
     if saved > 0 {
         state::sync_dirs(&data);
     }
+    if !wait_spread_dirs.is_empty() && std::env::var_os("AIGIT_NO_RUNNER").is_none() {
+        wait_for_spread(&cwd);
+        for dir in wait_spread_dirs {
+            if !wake_dirs.contains(&dir) {
+                wake_dirs.push(dir);
+            }
+        }
+    }
     // Wake idle sessions with pending todos after durable state updates are
     // persisted, outside directory locks, with bounded concurrency and budget.
     wake_all(&data, &wake_dirs);
@@ -194,7 +205,7 @@ pub fn on_event() -> i32 {
 }
 
 /// Update each target directory (with bounded parallelism when multiple targets
-/// exist), returning `(wake_dirs, saved_count, failed_count)`.
+/// exist), returning `(wake_dirs, wait_spread_dirs, saved_count, failed_count)`.
 fn update_targets(
     data: &Path,
     targets: &[String],
@@ -202,17 +213,21 @@ fn update_targets(
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
     views: Option<&DirMap<LandingView>>,
-) -> (Vec<String>, usize, usize) {
+) -> (Vec<String>, Vec<String>, usize, usize) {
     let saved = AtomicUsize::new(0);
     let failed = AtomicUsize::new(0);
     let wake_dirs = Mutex::new(Vec::new());
+    let wait_spread_dirs = Mutex::new(Vec::new());
     for_each_parallel(targets, |dir| {
         match update_one(data, dir, events, change_dirs, current_open, views) {
-            Ok((did_save, should_wake)) => {
+            Ok((did_save, should_wake, wait_spread)) => {
                 if did_save {
                     saved.fetch_add(1, Ordering::Relaxed);
                 }
                 if should_wake && let Ok(mut list) = wake_dirs.lock() {
+                    list.push(dir.clone());
+                }
+                if wait_spread && let Ok(mut list) = wait_spread_dirs.lock() {
                     list.push(dir.clone());
                 }
             }
@@ -222,8 +237,10 @@ fn update_targets(
         }
     });
     let wake_dirs = wake_dirs.into_inner().unwrap_or_default();
+    let wait_spread_dirs = wait_spread_dirs.into_inner().unwrap_or_default();
     (
         wake_dirs,
+        wait_spread_dirs,
         saved.load(Ordering::Relaxed),
         failed.load(Ordering::Relaxed),
     )
@@ -263,8 +280,11 @@ fn needs_writers_for_dir(
             | SubscribedEvent::Canceled
             | SubscribedEvent::Landed
             | SubscribedEvent::Noop => idle_rejection && owns(state, dir, change, change_dirs),
+            SubscribedEvent::Reverted => {
+                (wake::may_wake(state) || state.session.ended.is_some())
+                    && owns(state, dir, change, change_dirs)
+            }
             SubscribedEvent::ConflictCleared
-            | SubscribedEvent::Reverted
             | SubscribedEvent::Closed
             | SubscribedEvent::MainAdvanced => false,
         }
@@ -272,7 +292,7 @@ fn needs_writers_for_dir(
 }
 
 /// Apply `events` to one directory and persist with file-level fsync.
-/// Returns `Ok((saved, should_wake))` or `Err(())` after logging the error.
+/// Returns `Ok((saved, should_wake, wait_spread))` or `Err(())` after logging.
 fn update_one(
     data: &Path,
     dir: &str,
@@ -280,7 +300,7 @@ fn update_one(
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
     views: Option<&DirMap<LandingView>>,
-) -> Result<(bool, bool), ()> {
+) -> Result<(bool, bool, bool), ()> {
     let mut locked = match state::lock_light(data, dir) {
         Ok(locked) => locked,
         Err(e) => {
@@ -295,7 +315,7 @@ fn update_one(
         });
     if all_seen {
         let should_wake = wake::may_wake(&locked.state) && locked.state.inbox.wake_dirty;
-        return Ok((false, should_wake));
+        return Ok((false, should_wake, false));
     }
     if needs_writers_for_dir(&locked.state, dir, events, change_dirs, views)
         && let Err(e) = locked.ensure_seen_loaded()
@@ -316,6 +336,7 @@ fn update_one(
     // Only invoke `wake::wake_dir` when this directory is wake-eligible AND
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs.
+    let may_wake = wake::may_wake(&locked.state);
     let has_todo = locked
         .state
         .inbox
@@ -323,12 +344,19 @@ fn update_one(
         .iter()
         .any(|w| w.todo && !w.finished())
         || locked.state.inbox.wake_dirty;
-    let should_wake = has_todo && wake::may_wake(&locked.state);
+    let should_wake = has_todo && may_wake;
+    let wait_spread = may_wake
+        && locked.state.landing.reverted.iter().any(|rev| {
+            locked
+                .state
+                .note(CORE, &reverted::reverted_key(&rev.landing))
+                .is_none()
+        });
     if let Err(e) = locked.save_file_durable() {
         eprintln!("aigit-agent: {dir}: {e}");
         return Err(());
     }
-    Ok((true, should_wake))
+    Ok((true, should_wake, wait_spread))
 }
 
 /// Apply all events in `events` relevant to `dir` in order, skipping any
@@ -344,6 +372,7 @@ fn apply_events(
 ) {
     let mut max_seq = state.inbox.event_seq;
     let mut settle_landing = false;
+    let dir_view = views.and_then(|m| m.get(Path::new(dir)));
     for ev in events {
         let seq = ev["seq"].as_i64().unwrap_or(0);
         if seq > 0 && seq <= state.inbox.event_seq {
@@ -352,14 +381,16 @@ fn apply_events(
         if seq > max_seq {
             max_seq = seq;
         }
-        if apply_one(state, dir, ev, change_dirs, current_open) {
+        if apply_one(state, dir, ev, change_dirs, current_open, dir_view) {
             settle_landing = true;
         }
     }
-    if settle_landing
-        && let Some(view) = views.and_then(|m| m.get(Path::new(dir)))
-        && let Some(place) = Place::locate_at(Path::new(dir))
-    {
+    if settle_landing && let Some(place) = Place::locate_at(Path::new(dir)) {
+        let fallback = LandingView {
+            main: state.repo.main.clone(),
+            ..LandingView::default()
+        };
+        let view = dir_view.unwrap_or(&fallback);
         // Only an already-idle, wake-enabled session treats a late landing
         // rejection as its delayed `TurnEnd` boundary (`docs/plus/agent/wake.md`);
         // mid-turn `on-event` never hangs `land-failed` todos.
@@ -374,13 +405,14 @@ fn apply_events(
 }
 
 /// Apply one non-landing event; returns `true` when this event is a landing
-/// outcome event (`landed`/`rejected`/`canceled`/`noop`) concerning `dir`.
+/// outcome or own `reverted` event concerning `dir`.
 fn apply_one(
     state: &mut DirState,
     dir: &str,
     ev: &Value,
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
+    dir_view: Option<&LandingView>,
 ) -> bool {
     let Some(kind) = ev["kind"].as_str().and_then(SubscribedEvent::parse) else {
         return false;
@@ -398,10 +430,27 @@ fn apply_one(
             if let Some(main) = data["main"].as_str() {
                 state.repo.main = Some(main.to_string());
             }
+            if mine && let Some(landing) = data["landing"].as_str().filter(|s| !s.is_empty()) {
+                let baseline_landed = dir_view
+                    .and_then(|v| v.last_landed.as_ref())
+                    .map(|ll| ll.main.clone())
+                    .filter(|m| m != landing);
+                state.landing.record_reverted(RevertedLanding {
+                    landing: landing.to_string(),
+                    change: change.unwrap_or("").to_string(),
+                    revert_commit: data["main"].as_str().unwrap_or("").to_string(),
+                    version: data["version"].as_str().unwrap_or("").to_string(),
+                    baseline_landed,
+                });
+                return true;
+            }
         }
         SubscribedEvent::Landed => {
             if let Some(main) = data["main"].as_str() {
                 state.repo.main = Some(main.to_string());
+            }
+            if mine {
+                reverted::withdraw_on_landed(state, data["main"].as_str());
             }
             return mine;
         }
@@ -457,6 +506,20 @@ fn wake_all(data: &Path, dirs: &[String]) {
             eprintln!("aigit-agent: {e}");
         }
     });
+}
+
+/// When `on-event` raced ahead of a background `spread` for an idle directory
+/// whose landing was just reverted, wait briefly for `queue run` (outside all
+/// directory locks) so `wake_loop` sees the caught-up worktree.
+fn wait_for_spread(cwd: &Path) {
+    for _ in 0..20 {
+        match center::command_json(cwd, &["queue", "run"]) {
+            Ok(resp) if resp["running"] == true => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => break,
+        }
+    }
 }
 
 #[cfg(test)]

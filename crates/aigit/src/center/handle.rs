@@ -28,6 +28,7 @@ pub struct MainInfo {
 }
 
 struct AttachedSnap {
+    main: String,
     changes: Vec<Value>,
     close_gone_done: bool,
 }
@@ -185,38 +186,40 @@ impl Center {
         self.last_wanted.get()
     }
 
-    /// Query all open attached changes on this machine via `op: "changes"` and
-    /// remember them for `close_gone` and `WorkDir::open` in the same command.
+    /// Query all open changes (with `dir` and `landings`) via `op: "changes"` and
+    /// remember them for `close_gone`, `WorkDir::open`, and `reconcile_detached`.
     pub fn fetch_attached(&self) -> Result<(String, Vec<Value>)> {
         let ans = self.ask(json!({
             "op": "changes",
-            "attached": true,
-            "with": ["dir"],
+            "open": true,
+            "with": ["dir", "landings"],
             "on_disk": true,
         }))?;
         let main = ans["main"].as_str().unwrap_or("").to_string();
         let changes = ans["changes"].as_array().cloned().unwrap_or_default();
         *self.attached_snap.borrow_mut() = Some(AttachedSnap {
+            main: main.clone(),
             changes: changes.clone(),
             close_gone_done: false,
         });
         Ok((main, changes))
     }
 
-    /// Take attached changes already fetched during `mirror::align` for `close_gone`.
-    pub fn take_pending_attached(&self) -> Option<Vec<Value>> {
+    /// Take open changes already fetched during `mirror::align` for `close_gone`.
+    pub fn take_pending_attached(&self) -> Option<(String, Vec<Value>)> {
         let mut slot = self.attached_snap.borrow_mut();
         let snap = slot.as_ref()?;
         if snap.close_gone_done {
             return None;
         }
-        slot.take().map(|s| s.changes)
+        slot.take().map(|s| (s.main, s.changes))
     }
 
-    /// Cache attached changes verified live by `close_gone` for `WorkDir::open`
+    /// Cache live open local changes verified by `close_gone` for `WorkDir::open`
     /// and same-command read reuse (cleared on any write or lock contention).
-    pub fn cache_attached_after_close_gone(&self, changes: Vec<Value>) {
+    pub fn cache_attached_after_close_gone(&self, main: String, changes: Vec<Value>) {
         *self.attached_snap.borrow_mut() = Some(AttachedSnap {
+            main,
             changes,
             close_gone_done: true,
         });
@@ -227,29 +230,35 @@ impl Center {
         self.attached_snap.borrow_mut().take();
     }
 
-    /// Look up open attached change ids for `dir_id` from the fresh same-command
-    /// snapshot (`None` when no valid snapshot is cached).
-    pub fn cached_attached_to(&self, dir_id: &str) -> Option<Vec<String>> {
-        let slot = self.attached_snap.borrow();
-        let snap = slot.as_ref()?;
-        let ids = snap
-            .changes
-            .iter()
-            .filter(|c| c["dir"]["id"].as_str() == Some(dir_id))
-            .filter_map(|c| c["id"].as_str().map(str::to_string))
-            .take(2)
-            .collect();
-        Some(ids)
-    }
-
     /// Look up one attached change item from the fresh same-command snapshot.
     pub fn cached_attached_item(&self, change: &str) -> Option<Value> {
         let slot = self.attached_snap.borrow();
         let snap = slot.as_ref()?;
         snap.changes
             .iter()
-            .find(|c| c["id"].as_str() == Some(change))
+            .find(|c| c["id"].as_str() == Some(change) && c["dir"]["attached"] == true)
             .cloned()
+    }
+
+    /// Look up all open changes on this machine matching `dir_id` from the fresh
+    /// same-command snapshot (optionally requiring the snapshot's `main` to match).
+    pub fn cached_open_for_dir(
+        &self,
+        dir_id: &str,
+        expected_main: Option<&str>,
+    ) -> Option<(String, Vec<Value>)> {
+        let slot = self.attached_snap.borrow();
+        let snap = slot.as_ref()?;
+        if !snap.close_gone_done || expected_main.is_some_and(|m| m != snap.main) {
+            return None;
+        }
+        let items = snap
+            .changes
+            .iter()
+            .filter(|c| c["dir"]["id"].as_str() == Some(dir_id))
+            .cloned()
+            .collect();
+        Some((snap.main.clone(), items))
     }
 
     /// Three-way merge of arbitrary commits/trees via `op: "merge"` (`theirs`).

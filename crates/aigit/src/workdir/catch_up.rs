@@ -3,6 +3,7 @@
 use super::done::reached_main;
 use super::finalize::FinalizeOutcome;
 use super::follow::FollowOutcome;
+use super::reverted::merge_with_reverts;
 use super::state::Following;
 use super::{WorkDir, ask, git_busy, strings, text};
 use crate::center::Center;
@@ -111,6 +112,7 @@ pub(crate) fn catch_up_outcome(
     }
     let progressed = settle_in_progress(center, wd)?;
     wd.refresh_merging(center)?;
+    wd.flush_pending_closes(center)?;
     wd.save_if_dirty()?;
     let outcome = catch_up_step(center, wd, &main_ref, on_main)?;
     Ok(if progressed {
@@ -140,7 +142,7 @@ fn catch_up_step(
         return Ok(CatchUpOutcome::Deferred);
     };
     if main_now == base {
-        if wd.state.catch_up_error.clear() {
+        if wd.state.catch_up_error.clear_non_sticky(&main_now) {
             wd.save()?;
         }
         return Ok(CatchUpOutcome::Deferred);
@@ -159,23 +161,25 @@ fn catch_up_step(
     if change_worked_on(center, wd)? {
         return Ok(CatchUpOutcome::Deferred);
     }
-    apply_catch_up(center, wd, &base, &head, on_main)
+    apply_catch_up(center, wd, &base, &main_now, &head, on_main)
 }
 
 fn apply_catch_up(
     center: &Center,
     wd: &mut WorkDir,
     base: &str,
+    main_now: &str,
     head: &str,
     on_main: bool,
 ) -> Result<CatchUpOutcome> {
     let had_trust = wd.state.index.is_some();
     let tree = wd.snapshot(center)?;
-    let m = ask(
-        center,
-        json!({"op": "merge", "change": wd.state.change, "tree": tree, "base": base}),
-    )?;
+    let (m, fallback_why) = merge_with_reverts(center, wd, &tree, base, main_now)?;
     let (main, merged) = (text(&m["main"]), text(&m["tree"]));
+    if let Some(why) = fallback_why {
+        wd.state.catch_up_error.set_sticky(why, main.clone());
+        wd.state_dirty.set(true);
+    }
     if main == base {
         restore_trust(wd, had_trust, &tree, head, base)?;
         return Ok(CatchUpOutcome::Deferred);

@@ -18,25 +18,47 @@ pub(super) fn dir_id(gitdir: &Path) -> Option<String> {
     Some(text.trim().to_string()).filter(|id| !id.is_empty())
 }
 
-/// The open changes the work directory with `dir_id` on this machine is at work on.
-pub(super) fn attached_to(center: &Center, dir_id: &str) -> Result<Vec<String>> {
-    if let Some(ids) = center.cached_attached_to(dir_id) {
-        return Ok(ids);
+/// All open changes on this machine whose recorded `dir.id` matches `dir_id`
+/// (both `dir.attached == true` and detached reopened changes), together with
+/// the snapshot `main` commit. Reuses the fresh same-command cache from
+/// `close_gone` when available.
+pub(super) fn open_for_dir(center: &Center, dir_id: &str) -> Result<(String, Vec<Value>)> {
+    open_for_dir_at(center, dir_id, None)
+}
+
+/// Same as [`open_for_dir`], but bypasses the same-command cache if its `main`
+/// differs from `expected_main`.
+pub(super) fn open_for_dir_at(
+    center: &Center,
+    dir_id: &str,
+    expected_main: Option<&str>,
+) -> Result<(String, Vec<Value>)> {
+    if let Some(hit) = center.cached_open_for_dir(dir_id, expected_main) {
+        return Ok(hit);
     }
     let resp = center.ask(json!({
         "op": "changes",
         "open": true,
-        "attached": true,
         "dir_id": dir_id,
+        "with": ["dir", "landings"],
         "on_disk": true,
     }))?;
-    Ok(resp["changes"]
-        .as_array()
+    let main = resp["main"].as_str().unwrap_or("").to_string();
+    let raw = resp["changes"].as_array().cloned().unwrap_or_default();
+    if raw.is_empty() {
+        return Ok((main, Vec::new()));
+    }
+    let ours = center.machine_id()?;
+    let items = raw
         .into_iter()
-        .flatten()
-        .filter_map(|c| c["id"].as_str().map(str::to_string))
-        .take(2)
-        .collect())
+        .filter(|c| {
+            c["ok"] == true
+                && c["dir"]["machine"]
+                    .as_str()
+                    .is_none_or(|m| m.is_empty() || m == ours.as_str())
+        })
+        .collect();
+    Ok((main, items))
 }
 
 /// Whether the work directory a change was published from (`dir` of `show`) is

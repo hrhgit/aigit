@@ -323,6 +323,8 @@ pub fn publish_only(
         return err("stale_follow", STALE_FOLLOW);
     }
     wd.check_resolved()?;
+    wd.flush_pending_closes(center)?;
+    wd.save_if_dirty()?;
     let main = center.main_info(true)?.main;
     let base = wd.base_against(center, &main)?;
     let head = wd.head()?;
@@ -346,7 +348,13 @@ pub fn publish_only(
         if was_auto && outcome == super::finalize::FinalizeOutcome::Moved {
             return err("stale_follow", STALE_FOLLOW);
         }
-        (wd.base_against(center, &main)?, wd.head()?)
+        let new_base = wd.base_against(center, &main)?;
+        if outcome == super::finalize::FinalizeOutcome::Done && new_base != main {
+            wd.reconcile_detached(center, &new_base)?;
+            wd.flush_pending_closes(center)?;
+            wd.save_if_dirty()?;
+        }
+        (new_base, wd.head()?)
     } else {
         (base, head)
     };

@@ -90,24 +90,40 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     }
 }
 
-/// Close the changes this machine's work directories are at work on
-/// (`attached: true`) whose directory is gone.
+/// Close open changes on this machine (both attached and detached reopened
+/// changes) whose work directory is gone.
 pub fn close_gone(center: &Center) -> Result<Vec<String>> {
-    let changes = match center.take_pending_attached() {
-        Some(items) => items,
-        None => center.fetch_attached()?.1,
+    let (main, open) = match center.take_pending_attached() {
+        Some(pair) => pair,
+        None => {
+            let resp = ask(
+                center,
+                json!({"op": "changes", "open": true, "with": ["dir", "landings"], "on_disk": true}),
+            )?;
+            let main = resp["main"].as_str().unwrap_or("").to_string();
+            let open = resp["changes"].as_array().cloned().unwrap_or_default();
+            (main, open)
+        }
     };
+    if open.is_empty() {
+        center.cache_attached_after_close_gone(main, Vec::new());
+        return Ok(Vec::new());
+    }
+    let ours = center.machine_id()?;
     let mut closed = vec![];
     let mut attempted_close = false;
     let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
-    for item in &changes {
-        if item["last_entry_state"].as_str().is_some_and(is_in_line) {
+    for item in &open {
+        if item["ok"] != true || item["last_entry_state"].as_str().is_some_and(is_in_line) {
             continue;
         }
         let Some(change) = item["id"].as_str() else {
             continue;
         };
         let dir = &item["dir"];
+        if dir["machine"].as_str() != Some(ours.as_str()) {
+            continue;
+        }
         let Some(git_dir) = dir["git_dir"].as_str() else {
             continue;
         };
@@ -144,7 +160,16 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
         }
     }
     if !attempted_close {
-        center.cache_attached_after_close_gone(changes);
+        let live: Vec<Value> = open
+            .into_iter()
+            .filter(|c| {
+                c["ok"] == true
+                    && c["dir"]["machine"]
+                        .as_str()
+                        .is_none_or(|m| m.is_empty() || m == ours.as_str())
+            })
+            .collect();
+        center.cache_attached_after_close_gone(main, live);
     }
     Ok(closed)
 }

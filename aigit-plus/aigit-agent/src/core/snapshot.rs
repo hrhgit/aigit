@@ -53,6 +53,7 @@ pub struct QueueEntry {
     pub kind: String,
     pub state: String,
     pub version: String,
+    pub candidate: Option<String>,
     pub reason: String,
     pub main_at: Option<String>,
     pub detail: Value,
@@ -74,6 +75,7 @@ impl QueueEntry {
             kind,
             state,
             version: value["version"].as_str().unwrap_or("").to_string(),
+            candidate: text(&value["candidate"]),
             reason: value["reason"].as_str().unwrap_or("").to_string(),
             main_at: text(&value["main_at"]),
             detail: value.get("detail").cloned().unwrap_or(Value::Null),
@@ -139,8 +141,12 @@ pub struct LandingView {
     pub change: Option<String>,
     pub version: Option<String>,
     pub main: Option<String>,
+    pub base: Option<String>,
     pub last_entry: Option<QueueEntry>,
     pub last_landed: Option<LastLanded>,
+    /// Active (unreverted or relanded) main commit from top-level `last_landed`
+    /// when a directory's previous change already closed as landed.
+    pub top_active_landed_main: Option<String>,
 }
 
 impl LandingView {
@@ -160,21 +166,26 @@ impl LandingView {
         let change = text(&dir_obj["change"]);
         let status = &dir_obj["status"];
         let main = text(&status["main"]).or_else(|| top_main.map(str::to_string));
+        let base = text(&dir_obj["base"]);
         if change.is_none() || !status.is_object() {
             return LandingView {
                 change: None,
                 version: None,
                 main,
+                base,
                 last_entry: None,
                 last_landed: None,
+                top_active_landed_main: None,
             };
         }
         LandingView {
             change,
             version: text(&status["version"]["commit"]),
             main,
+            base,
             last_entry: QueueEntry::from_value(&status["queue"]),
             last_landed: LastLanded::from_value(&status["last_landed"]),
+            top_active_landed_main: None,
         }
     }
 
@@ -222,6 +233,8 @@ pub struct Snapshot {
     pub last_entry: Option<QueueEntry>,
     /// The change's newest unreverted landing from the kernel (`status.last_landed`).
     pub last_landed: Option<LastLanded>,
+    /// Active main commit from top-level `last_landed` when still live (or relanded).
+    pub top_active_landed_main: Option<String>,
     /// Whether this snapshot came from `aigit status --json` (carrying `queue_alarms`).
     pub has_queue_alarms: bool,
     /// Overdue queue entry alarms from `aigit status --json` (`queue_alarms`).
@@ -282,6 +295,15 @@ impl Snapshot {
             snap.last_entry = QueueEntry::from_value(&status["queue"]);
             snap.last_landed = LastLanded::from_value(&status["last_landed"]);
         }
+        if let Some(last) = value.get("last_landed").filter(|v| v.is_object()) {
+            snap.top_active_landed_main = if let Some(relanded) = text(&last["relanded"]) {
+                Some(relanded)
+            } else if last["reverted"].is_null() {
+                text(&last["main"])
+            } else {
+                None
+            };
+        }
         if let Some(arr) = value.get("queue_alarms").and_then(Value::as_array) {
             snap.has_queue_alarms = true;
             snap.queue_alarms = arr.iter().filter_map(QueueAlarm::from_value).collect();
@@ -294,8 +316,10 @@ impl Snapshot {
             change: self.change.clone(),
             version: self.version.clone(),
             main: self.main.clone(),
+            base: self.base.clone(),
             last_entry: self.last_entry.clone(),
             last_landed: self.last_landed.clone(),
+            top_active_landed_main: self.top_active_landed_main.clone(),
         }
     }
 }

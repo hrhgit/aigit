@@ -19,6 +19,7 @@ fn rejected_entry(id: i64, version: &str, detail: Value) -> QueueEntry {
         detail,
         head: Some("h1".into()),
         updated: 1_700_000_000,
+        ..QueueEntry::default()
     }
 }
 
@@ -61,6 +62,7 @@ fn settle_is_idempotent_and_keys_notes_by_entry() {
             json!({"message": "fmt needed", "paths": ["a.rs"]}),
         )),
         last_landed: None,
+        ..LandingView::default()
     };
     // Mid-turn settle never hangs a new land-failed note.
     settle(&mut st, &place, &view, SettleAt::MidTurn);
@@ -111,6 +113,7 @@ fn settle_classifies_env_fault_solely_by_detail_infra() {
             json!({"message": "hook 无法启动：spoofed", "paths": ["a.rs"]}),
         )),
         last_landed: None,
+        ..LandingView::default()
     };
     let res = settle(&mut st, &place, &no_infra, SettleAt::Boundary);
     assert!(res.env_fault.is_none());
@@ -174,6 +177,7 @@ fn settle_ignores_revert_preserves_v2_rejection_over_v1_landed_and_handles_chang
             head: Some("h1".into()),
             main: "m1".into(),
         }),
+        ..LandingView::default()
     };
     settle(&mut st, &place, &c2_rej, SettleAt::Boundary);
     assert_eq!(st.repo.change.as_deref(), Some("c2"));

@@ -109,11 +109,16 @@ pub(super) fn reached_main(
     main: &str,
     remember_landed: bool,
 ) -> Result<Option<ClosedChange>> {
-    if wd.state.change.is_none()
-        || wd.state.merging.is_some()
+    if wd.state.merging.is_some()
         || !wd.state.unresolved.is_empty()
         || wd.base_against(center, main).ok().as_deref() != Some(main)
     {
+        return Ok(None);
+    }
+    wd.reconcile_detached(center, main)?;
+    wd.flush_pending_closes(center)?;
+    wd.save_if_dirty()?;
+    if wd.state.change.is_none() {
         return Ok(None);
     }
     let owned_tree;
@@ -155,7 +160,7 @@ impl WorkDir {
         let prev_to = self.state.caught_up_to.clone();
         self.state.caught_up_from.get_or_insert(base.to_string());
         self.state.caught_up_to = Some(main.to_string());
-        self.state.catch_up_error.clear();
+        self.state.catch_up_error.clear_non_sticky(main);
         self.save()?;
         test_pause("catch_up_before_finalize");
         let outcome = self.finalize(center, merged, Who::Follow)?;
@@ -181,8 +186,11 @@ pub(crate) fn after_main_checkout_ff(
 ) -> Result<()> {
     wd.state.caught_up_from.get_or_insert(from.to_string());
     wd.state.caught_up_to = Some(main.to_string());
-    wd.state.catch_up_error.clear();
+    wd.state.catch_up_error.clear_non_sticky(main);
     wd.save()?;
+    wd.reconcile_detached(center, main)?;
+    wd.flush_pending_closes(center)?;
+    wd.save_if_dirty()?;
     if wd.state.change.is_none() {
         return Ok(());
     }

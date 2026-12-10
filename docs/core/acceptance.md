@@ -192,3 +192,7 @@
 190. 不要检查程序时，`land`、`revert`、`rollback` 的 `enqueue` 回答里就已经是 `landed`，主干已更新。
 191. `verdict` 带 `decision: null` 撤掉自己说过的话，不影响别的检查的结论，若原为 `pending` 则条目 `state` 回到 `queued`。
 192. `expect` 三处条件写：`enqueue to`（`expect.main` 必填）、`advance`（`expect.main` 祖先检查）、`cancel`（`expect.version`）；写不存在的提交都算对不上报 `changed`，不报 `not_found`。
+193. 目录跟主干越过撤回自己落地的提交（含主检出与 `aigit revert --to`）时换基础三方合并并保留自己的内容，别人的改动照常并入；换基础有冲突时退回原基础，不在文件里留乱内容，并在状态记录原因。
+194. 撤回重开的本机改动在原目录越过撤回提交后自动重绑（无其他改动时）或并入并关成 `closed`（正在做另一个改动时），再次落成后自动关成 `landed`，原目录已删时关成 `gone`；`aigit status` 严格只读且不再把已撤回落地写成“已落地”。
+195. `aigit revert` 被后来的落地挡住时，报错按从新到旧列出压在上面的落地（文字列表与 `--json` 的 `data.blocking`）。
+196. `aigit-agent` 收到本机目录的 `reverted` 事件后在边界（回合结束、提交工具调用、空闲叫醒，及会话结束后下一会话）挂 `reverted:<落地提交>` 待办只说一次，期间未写文件且未提交时不自动重落原样内容，写文件、提交、再落成或改回与主干一致后放下拦截并按规矩撤掉待办，且不对原目录误报“另一个工作目录也在改”。

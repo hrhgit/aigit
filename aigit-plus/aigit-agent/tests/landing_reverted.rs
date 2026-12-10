@@ -1,0 +1,373 @@
+//! Reverted-landing notification and unchanged-reland suppression in `aigit-agent`
+//! (docs/plan-revert.md §4-§5).
+mod common;
+
+use common::wake::{FakeAgy, agy_edit, agy_session_start, agy_stop, wake_token_raw, write_agy_log};
+use common::{Scene, undelivered, wait_dir_caught_up, wait_for};
+use serde_json::Value;
+use std::fs;
+
+fn run_plugins(scene: &Scene) {
+    wait_for("aigit plugin run finishes", || {
+        scene.aigit(&scene.repo, &["plugin", "run"])["running"] == false
+    });
+}
+
+fn revert_and_deliver(scene: &Scene, target: &str, reason: &str) {
+    let mut args = vec!["revert", target];
+    if !reason.is_empty() {
+        args.push("-m");
+        args.push(reason);
+    }
+    let rev = scene.aigit(&scene.repo, &args);
+    assert_eq!(rev["entry"]["state"], "landed", "{rev}");
+    scene.settle();
+    run_plugins(scene);
+}
+
+fn wake_text(req: &common::wake::RecordedReq) -> String {
+    req.body["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|i| i["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// 1. Idle after landing -> reverted -> idle session woken once with exact wording, never repeated.
+#[test]
+fn idle_session_woken_once_when_own_landing_reverted() {
+    let scene = Scene::new("rev-idle-wake", &["a", "b"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    let (code, tok) = wake_token_raw(&scene, &scene.repo, &["--json"]);
+    assert_eq!(code, 0);
+    let tok_json: Value = serde_json::from_str(&tok).unwrap();
+    let token = tok_json["token"].as_str().unwrap().to_string();
+    let agy = FakeAgy::start(token);
+    write_agy_log(&scene, "cli-20261210_100000.log", "s-a", agy.port);
+    write_agy_log(&scene, "cli-20261210_100001.log", "s-b", agy.port);
+
+    // Both `a` and `b` are idle; `a` landed `f.txt` first.
+    agy_session_start(&scene, "a", "s-a");
+    agy_session_start(&scene, "b", "s-b");
+    agy_stop(&scene, "b", "s-b", true, false);
+    agy_edit(&scene, "a", "s-a", "f.txt", "one\nfrom-a\nthree\n");
+    agy_stop(&scene, "a", "s-a", true, false);
+    wait_dir_caught_up(&scene, "a");
+    wait_dir_caught_up(&scene, "b");
+    let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+    assert_eq!(
+        scene.on_main("f.txt").as_deref(),
+        Some("one\nfrom-a\nthree\n")
+    );
+    assert_eq!(scene.state("a")["session"]["idle"]["state"], "idle");
+    assert_eq!(scene.state("b")["session"]["idle"]["state"], "idle");
+
+    // Revert L1 with a custom reason: `a` is woken once; `b` is NOT woken (other dir's landing).
+    revert_and_deliver(&scene, &l1, "主干测试未通过");
+    wait_for("idle wake received", || agy.count() >= 1);
+
+    let reqs = agy.take();
+    assert_eq!(
+        reqs.len(),
+        1,
+        "only origin dir `a` should be woken: {reqs:?}"
+    );
+    assert_eq!(reqs[0].body["cascadeId"], "s-a");
+    let text = wake_text(&reqs[0]);
+    assert!(text.contains("被撤回了：主干测试未通过。"), "{text}");
+    assert!(
+        text.contains("内容还在这个目录里，现在是没落地的修改（`f.txt`）。"),
+        "{text}"
+    );
+    assert!(
+        text.contains("改好以后照常落地；不要了就把它从文件里去掉。"),
+        "{text}"
+    );
+    // Forbidden internal words must not appear.
+    for bad in ["改动", "版本", "队列"] {
+        assert!(!text.contains(bad), "forbidden word {bad} in {text}");
+    }
+
+    // Re-running plugins and hooks must NOT repeat the wake or message.
+    run_plugins(&scene);
+    assert_eq!(agy.count(), 0);
+    let stop_again = agy_stop(&scene, "a", "s-a", true, false);
+    assert!(Scene::said(&stop_again).is_empty(), "{stop_again}");
+    // Unrelated dir `b` has no reverted state or hold.
+    assert!(scene.state("b")["landing"]["reverted"].is_null());
+    assert!(scene.state("b")["landing"]["revert_hold"].is_null());
+    assert!(undelivered(&scene, "b").is_empty());
+}
+
+// 2. Mid-turn revert does not interrupt tool calls; spoken once at TurnEnd boundary.
+// 4. While editing another file (`g.txt`), the message still lists the reverted file (`f.txt`).
+#[test]
+fn mid_turn_revert_speaks_at_turn_end_listing_reverted_files_only() {
+    let scene = Scene::new("rev-midturn", &["a"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.session_start("a", "s1");
+
+    // Land `f.txt` cleanly.
+    scene.edit("a", "s1", "f.txt", "one\nfrom-l1\nthree\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    wait_dir_caught_up(&scene, "a");
+    let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+    // Start a new turn editing a DIFFERENT file `g.txt`.
+    scene.prompt("a", "s1");
+    let edit_g = scene.edit("a", "s1", "g.txt", "g-edit-1\n");
+    assert!(Scene::said(&edit_g).is_empty(), "{edit_g}");
+
+    // Revert L1 mid-turn.
+    revert_and_deliver(&scene, &l1, "回退 f.txt");
+    wait_dir_caught_up(&scene, "a");
+    // Reverted content is back in `a/f.txt`, alongside `g.txt` edits.
+    assert_eq!(
+        fs::read_to_string(scene.dir("a").join("f.txt")).unwrap(),
+        "one\nfrom-l1\nthree\n"
+    );
+
+    // Subsequent mid-turn tool calls (read and edit on `g.txt`) must NOT interrupt!
+    let read_out = scene.read("a", "s1");
+    assert!(!Scene::said(&read_out).contains("被撤回了"), "{read_out}");
+    let edit_g2 = scene.edit("a", "s1", "g.txt", "g-edit-2\n");
+    assert!(!Scene::said(&edit_g2).contains("被撤回了"), "{edit_g2}");
+    assert!(
+        undelivered(&scene, "a").is_empty(),
+        "mid-turn must not hang reverted todo before boundary"
+    );
+
+    // TurnEnd boundary: does NOT silently re-land `f.txt`, blocks Stop to deliver todo listing `f.txt`.
+    let stop1 = scene.stop("a", "s1", Some(0), false);
+    assert_eq!(stop1["decision"], "block", "{stop1}");
+    let said = Scene::said(&stop1);
+    assert!(said.contains("被撤回了：回退 f.txt。"), "{said}");
+    assert!(said.contains("`f.txt`"), "{said}");
+    assert!(
+        !said.contains("`g.txt`"),
+        "must list reverted files only: {said}"
+    );
+    // Main still does NOT have `from-l1`.
+    assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
+
+    // Following Stop without new edits does NOT repeat the todo and still does NOT auto-land.
+    let stop2 = scene.stop("a", "s1", Some(0), false);
+    assert!(stop2.is_null(), "must not repeat reverted todo: {stop2}");
+    assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
+}
+
+// 3. Session ended before revert: next session hears it by normal rules (silent at SessionStart,
+// spoken when touching reverted file or at TurnEnd).
+#[test]
+fn session_ended_before_revert_delivers_in_next_session() {
+    let scene = Scene::new("rev-ended", &["a"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "f.txt", "one\ns1-work\nthree\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    wait_dir_caught_up(&scene, "a");
+    let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+    scene.session_end("a", "s1");
+
+    revert_and_deliver(&scene, &l1, "s1 改动回退");
+    wait_dir_caught_up(&scene, "a");
+    assert!(
+        common::alarm_kinds(&scene, "a")
+            .iter()
+            .any(|k| k == "session_ended"),
+        "ended session with undelivered revert todo should raise session_ended alarm"
+    );
+
+    // New session s2 starts: SessionStart only gives the normal commit reminder.
+    let start = scene.session_start("a", "s2");
+    assert!(!Scene::said(&start).contains("被撤回了"), "{start}");
+
+    // Touching an unrelated file stays silent mid-turn; TurnEnd hands over the todo.
+    let edit_g = scene.edit("a", "s2", "g.txt", "g-in-s2\n");
+    assert!(!Scene::said(&edit_g).contains("被撤回了"), "{edit_g}");
+    let stop = scene.stop("a", "s2", Some(0), false);
+    assert_eq!(stop["decision"], "block", "{stop}");
+    assert!(
+        Scene::said(&stop).contains("被撤回了：s1 改动回退。"),
+        "{stop}"
+    );
+    assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
+
+    // Twin case: next session edits the reverted file itself -> delivered immediately on that edit.
+    let scene2 = Scene::new("rev-ended-touch", &["a"]);
+    scene2.agent(&scene2.repo, &["install", "--json"]);
+    scene2.session_start("a", "s1");
+    scene2.edit("a", "s1", "f.txt", "one\ns1-work\nthree\n");
+    assert!(scene2.stop("a", "s1", Some(0), false).is_null());
+    wait_dir_caught_up(&scene2, "a");
+    let l2 = scene2.git(&scene2.repo, &["rev-parse", "refs/aigit/main"]);
+    scene2.session_end("a", "s1");
+    revert_and_deliver(&scene2, &l2, "直接编辑触发");
+    wait_dir_caught_up(&scene2, "a");
+
+    scene2.session_start("a", "s2");
+    let edit_f = scene2.edit("a", "s2", "f.txt", "one\ns2-edit\nthree\n");
+    assert!(
+        Scene::said(&edit_f).contains("被撤回了：直接编辑触发。"),
+        "editing reverted file in new session must deliver todo on that tool call: {edit_f}"
+    );
+}
+
+// 5. Auto-land suppression: unchanged Stop does not land; editing a file unblocks TurnEnd;
+// explicit `git commit` bypasses the hold and lands immediately.
+#[test]
+fn revert_hold_blocks_unchanged_turn_end_and_unblocks_on_edit_or_commit() {
+    // 5a: unchanged Stop blocked -> edit unblocks -> next Stop lands.
+    {
+        let scene = Scene::new("rev-hold-edit", &["a"]);
+        scene.agent(&scene.repo, &["install", "--json"]);
+        scene.session_start("a", "s1");
+        scene.edit("a", "s1", "f.txt", "one\nv1\nthree\n");
+        assert!(scene.stop("a", "s1", Some(0), false).is_null());
+        wait_dir_caught_up(&scene, "a");
+        let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+        // Revert while `s1` is in a fresh turn so `Stop` delivers the todo.
+        scene.prompt("a", "s1");
+        revert_and_deliver(&scene, &l1, "先撤回");
+        wait_dir_caught_up(&scene, "a");
+        let stop1 = scene.stop("a", "s1", Some(0), false);
+        assert_eq!(stop1["decision"], "block", "{stop1}");
+        assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
+
+        // Next turn: read only, no file writes -> Stop must NOT auto-land.
+        scene.prompt("a", "s1");
+        scene.read("a", "s1");
+        assert!(scene.stop("a", "s1", Some(0), false).is_null());
+        scene.settle();
+        assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
+        assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
+
+        // Next turn: edit a file -> lowers revert_hold -> Stop lands!
+        scene.prompt("a", "s1");
+        scene.edit("a", "s1", "f.txt", "one\nv1-fixed\nthree\n");
+        assert!(scene.state("a")["landing"]["revert_hold"].is_null());
+        assert!(scene.stop("a", "s1", Some(0), false).is_null());
+        scene.settle();
+        run_plugins(&scene);
+        assert_eq!(
+            scene.on_main("f.txt").as_deref(),
+            Some("one\nv1-fixed\nthree\n")
+        );
+        assert!(scene.state("a")["landing"]["reverted"].is_null());
+    }
+
+    // 5b: explicit `git commit` bypasses revert_hold and lands immediately.
+    {
+        let scene = Scene::new("rev-hold-commit", &["a"]);
+        scene.agent(&scene.repo, &["install", "--json"]);
+        scene.session_start("a", "s1");
+        scene.edit("a", "s1", "f.txt", "one\nv1\nthree\n");
+        assert!(scene.stop("a", "s1", Some(0), false).is_null());
+        wait_dir_caught_up(&scene, "a");
+        let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+        scene.prompt("a", "s1");
+        revert_and_deliver(&scene, &l1, "再核对");
+        wait_dir_caught_up(&scene, "a");
+        assert_eq!(scene.stop("a", "s1", Some(0), false)["decision"], "block");
+        assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
+
+        // Agent explicitly commits the unchanged reverted content via Bash.
+        scene.prompt("a", "s1");
+        scene.git(&scene.dir("a"), &["add", "f.txt"]);
+        scene.git(&scene.dir("a"), &["commit", "-qm", "reland confirmed"]);
+        scene.bash("a", "s1", "git commit -m 'reland confirmed'");
+        scene.settle();
+        run_plugins(&scene);
+        assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\nv1\nthree\n"));
+        assert!(scene.state("a")["landing"]["revert_hold"].is_null());
+        assert!(scene.state("a")["landing"]["reverted"].is_null());
+    }
+}
+
+// 6. Reverting the files back to match main withdraws the reverted todo and lowers revert_hold
+// (including newly added files deleted back out of the worktree).
+#[test]
+fn matching_files_to_main_withdraws_reverted_todo_and_hold() {
+    let scene = Scene::new("rev-match-main", &["a"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "f.txt", "one\ntemp\nthree\n");
+    scene.edit("a", "s1", "added.txt", "new file\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    wait_dir_caught_up(&scene, "a");
+    let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+    scene.prompt("a", "s1");
+    revert_and_deliver(&scene, &l1, "不需要了");
+    wait_dir_caught_up(&scene, "a");
+    assert_eq!(scene.state("a")["landing"]["revert_hold"], true);
+
+    // Restore `f.txt` to main, keeping `added.txt` still present: NOT withdrawn yet!
+    scene.edit("a", "s1", "f.txt", "one\ntwo\nthree\n");
+    assert_eq!(
+        scene.state("a")["landing"]["revert_hold"],
+        true,
+        "untracked added.txt still differs from main"
+    );
+
+    // Delete `added.txt` too: now every file of L1 matches main -> withdraws & lowers hold.
+    fs::remove_file(scene.dir("a").join("added.txt")).unwrap();
+    scene.bash("a", "s1", "rm added.txt");
+    let stop = scene.stop("a", "s1", Some(0), false);
+    assert!(
+        stop.is_null(),
+        "withdrawn reverted todo must not block Stop: {stop}"
+    );
+    assert!(scene.state("a")["landing"]["reverted"].is_null());
+    assert!(scene.state("a")["landing"]["revert_hold"].is_null());
+    assert!(undelivered(&scene, "a").is_empty());
+}
+
+// 7. Origin directory is never told "另一个工作目录也在改" for its own reverted change,
+// and does not hear the revert before catching up past the revert commit.
+#[test]
+fn no_self_peer_conflict_and_wait_until_crossed_before_telling() {
+    let scene = Scene::new("rev-no-self-peer", &["a"]);
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "f.txt", "one\nfrom-c1\nthree\n");
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    wait_dir_caught_up(&scene, "a");
+    let l1 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);
+
+    // Turn off auto-follow so `a` hasn't crossed the revert commit yet.
+    scene.config("aigit.follow", "false");
+    scene.prompt("a", "s1");
+    revert_and_deliver(&scene, &l1, "暂缓合入");
+
+    // Before crossing R1: Stop must NOT speak the revert yet!
+    let pre_stop = scene.stop("a", "s1", Some(0), false);
+    assert!(
+        !Scene::said(&pre_stop).contains("被撤回了"),
+        "must wait until dir crosses revert commit: {pre_stop}"
+    );
+
+    // While `c1` is still open & detached in kernel, editing `f.txt` opens `c2` and
+    // triggers a kernel peer conflict between `c2` and `c1` (same dir!).
+    // `aigit-agent` must suppress the false "另一个工作目录也在改" warning.
+    scene.prompt("a", "s1");
+    let edit_c2 = scene.edit("a", "s1", "f.txt", "one\nfrom-c1\nthree-more\n");
+    assert!(
+        !Scene::said(&edit_c2).contains("另一个工作目录也在改"),
+        "must not warn self as another workdir: {edit_c2}"
+    );
+
+    // Once `a` syncs across R1, `Stop` delivers the revert todo.
+    let synced = scene.aigit(&scene.dir("a"), &["sync"]);
+    assert_eq!(synced["ok"], true, "{synced}");
+    let post_stop = scene.stop("a", "s1", Some(0), false);
+    assert_eq!(post_stop["decision"], "block", "{post_stop}");
+    assert!(
+        Scene::said(&post_stop).contains("被撤回了：暂缓合入。"),
+        "{post_stop}"
+    );
+}

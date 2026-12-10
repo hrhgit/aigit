@@ -20,6 +20,7 @@ mod publish;
 mod queue_ops;
 mod real_index;
 mod report;
+pub(crate) mod reverted;
 mod runner;
 mod scan;
 mod snapshot;
@@ -127,6 +128,9 @@ pub struct Outcome {
     /// Paths that conflict; nothing was changed because of them (JSON `"pending"`).
     pub conflicts: Vec<String>,
     pub closed: Option<(String, String)>,
+    /// Keep a newly recorded sticky `catch_up_error` (e.g. revert-base fallback)
+    /// visible in `ReportMode::Sync` instead of clearing it immediately.
+    pub(super) keep_catch_up_error: bool,
 }
 
 /// Result of attempting to open a work directory without blocking (`open_if_free`).
@@ -163,6 +167,9 @@ pub struct WorkDir {
     pub git: Git,
     pub state: State,
     pub(super) state_dirty: Cell<bool>,
+    /// Detached reopened changes scheduled to be closed (`(change_id, reason)`)
+    /// on the next writing command so `aigit status` remains strictly read-only.
+    pub(super) pending_closes: RefCell<Vec<(String, String)>>,
     lock: Option<LockGuard>,
     waiting: Option<hold::PidHoldGuard>,
     at: RefCell<Option<CachedPosition>>,
@@ -280,6 +287,7 @@ impl WorkDir {
             gitdir,
             state: State::default(),
             state_dirty: Cell::new(false),
+            pending_closes: RefCell::new(Vec::new()),
             lock: Some(lock),
             waiting: None,
             at: RefCell::new(None),

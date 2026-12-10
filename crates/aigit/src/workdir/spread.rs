@@ -156,7 +156,7 @@ fn spread_main_checkout(
     };
     let has_in_progress = wd.state.following.is_some() || wd.state.merging.is_some();
     if head == main_now && !has_in_progress {
-        if wd.state.catch_up_error.clear() {
+        if wd.state.catch_up_error.clear_non_sticky(&main_now) {
             let _ = wd.save();
         }
         return Ok(true);

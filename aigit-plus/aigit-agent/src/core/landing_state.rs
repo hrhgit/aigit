@@ -16,6 +16,25 @@ fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
+/// A landing from this directory that was reverted on main and awaits withdrawal
+/// (by a newer active landing or by reverting its files to match main).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RevertedLanding {
+    /// Reverted landing commit SHA on main (dedup key and note key suffix).
+    pub landing: String,
+    /// Change id that owned the reverted landing.
+    pub change: String,
+    /// The revert (or rollback) commit SHA on main.
+    pub revert_commit: String,
+    /// Version commit SHA that had landed.
+    pub version: String,
+    /// Active `last_landed.main` observed when this revert was recorded (if any),
+    /// so an earlier unrelated active landing is not mistaken for a newer landing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_landed: Option<String>,
+}
+
 /// Plugin-local landing state (no kernel queue/outcome mirrors; outcomes are
 /// computed from the kernel's `LandingView` via `outcome::settle`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -75,6 +94,16 @@ pub struct LandingTrack {
     /// at a boundary (so each env-fault entry prints once).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reported_env_entry: Option<i64>,
+    /// Landings from this directory that were reverted on main and have not yet
+    /// been superseded by a newer landing or matched back to main. Persists across
+    /// sessions (`reset_session` keeps it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reverted: Vec<RevertedLanding>,
+    /// Auto-landing gate raised when a landing from this directory is reverted;
+    /// lowers when the agent writes a file (after being told), commits, or all
+    /// reverted todos are withdrawn. Persists across sessions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub revert_hold: bool,
 }
 
 impl LandingTrack {
@@ -106,6 +135,22 @@ impl LandingTrack {
     pub fn clear_check_failed(&mut self) {
         self.check_failed.clear();
         self.check_failed_landed = None;
+    }
+
+    /// Record a reverted landing (deduped by landing commit) and raise `revert_hold`.
+    pub fn record_reverted(&mut self, entry: RevertedLanding) {
+        if entry.landing.is_empty() {
+            return;
+        }
+        if !self.reverted.iter().any(|r| r.landing == entry.landing) {
+            self.reverted.push(entry);
+        }
+        self.revert_hold = true;
+    }
+
+    /// Lower the reverted-landing auto-land gate.
+    pub fn clear_revert_hold(&mut self) {
+        self.revert_hold = false;
     }
 
     /// Current model step counter for `agent` (`""` = main agent).

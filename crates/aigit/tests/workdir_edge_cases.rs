@@ -198,11 +198,10 @@ fn base_clearing_merging_also_clears_resolved_unresolved_list() {
     );
 }
 
-// #19-1: 发布不再写 meta["dir:*"]。落地关闭后再 revert 重开的改动不属于哪个目录
-// （`changes.attached` 在关闭时清掉，revert 不置回，wdfixk M1/M2），删掉原来的目录
-// 也不会把它当“目录没了”关掉；哪个目录再发它一版才又归那个目录。
+// #19-1: 发布不再写 meta["dir:*"]。落地关闭后再 revert 重开的改动（`changes.attached == 0`）
+// 记着原目录号，删掉原来的目录也会把它当“目录没了”关成 `gone`。
 #[test]
-fn no_dir_meta_and_reopened_change_stays_open_when_gone() {
+fn no_dir_meta_and_reopened_change_closes_when_gone() {
     let lab = Lab::new("no-dir-meta");
     let repo = lab.repo();
     let w = lab.connect("w1");
@@ -225,14 +224,19 @@ fn no_dir_meta_and_reopened_change_stays_open_when_gone() {
     let change = landed["entry"]["change"].as_str().unwrap().to_string();
     lab.settle();
 
-    // Revert the landing so the change reopens even after `forget()` ran on `w`.
+    // Revert the landing so the change reopens with `attached == false` after `forget()` ran on `w`.
     let rev = lab.ok(&repo, &["revert", &change]);
     assert_eq!(rev["entry"]["state"], "landed", "{rev}");
     lab.settle();
-    let st = lab.request(json!({"op": "changes", "ids": [change]}));
+    let st = lab.request(json!({"op": "changes", "ids": [change], "with": ["dir"]}));
     assert_eq!(st.json["changes"][0]["state"], "open", "{}", st.out);
+    assert_eq!(
+        st.json["changes"][0]["dir"]["attached"], false,
+        "{}",
+        st.out
+    );
 
-    // Removing the worktree leaves the reopened change open: no directory has it.
+    // Removing the origin worktree closes the reopened detached change as `gone`.
     lab.git(
         &repo,
         &["worktree", "remove", "--force", w.to_str().unwrap()],
@@ -240,10 +244,11 @@ fn no_dir_meta_and_reopened_change_stays_open_when_gone() {
     lab.ok(&repo, &["status"]);
     let st = lab.request(json!({"op": "changes", "ids": [change]}));
     assert_eq!(
-        st.json["changes"][0]["state"], "open",
-        "a reopened change nobody took up again is not closed as gone: {}",
+        st.json["changes"][0]["state"], "closed",
+        "a reopened change whose origin dir is removed must close as gone: {}",
         st.out
     );
+    assert_eq!(st.json["changes"][0]["close_reason"], "gone", "{}", st.out);
 }
 
 // #19-3: `aigit dirs` 对未传 `--title` 的改动显示中心标题（不为 null），且不把外部已关闭的改动报为进行中。

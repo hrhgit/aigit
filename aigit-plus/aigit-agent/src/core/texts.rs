@@ -121,6 +121,53 @@ pub fn not_landed(signal: &str) -> String {
     )
 }
 
+/// Strip trailing `Aigit-*` trailer block from a revert commit message body,
+/// keeping the human-readable subject and explanation.
+pub fn revert_reason(commit_message: &str) -> String {
+    let trimmed = commit_message.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let paragraphs: Vec<&str> = trimmed.split("\n\n").collect();
+    let keep = if paragraphs.len() > 1
+        && paragraphs.last().is_some_and(|p| {
+            p.lines()
+                .all(|l| l.trim().is_empty() || l.starts_with("Aigit-"))
+        }) {
+        &paragraphs[..paragraphs.len() - 1]
+    } else {
+        &paragraphs[..]
+    };
+    keep.iter()
+        .flat_map(|p| p.lines())
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Aigit-"))
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Todo spoken once when a landing from this directory was reverted on main.
+pub fn reverted_landing(title: &str, reason: &str, paths: &[String]) -> String {
+    let title = if title.trim().is_empty() {
+        "上次修改"
+    } else {
+        title.trim()
+    };
+    let reason = if reason.trim().is_empty() {
+        "未说明原因"
+    } else {
+        reason.trim()
+    };
+    let file_list = if paths.is_empty() {
+        "相关文件".to_string()
+    } else {
+        files(paths)
+    };
+    format!(
+        "你落地的“{title}”被撤回了：{reason}。内容还在这个目录里，现在是没落地的修改（{file_list}）。改好以后照常落地；不要了就把它从文件里去掉。"
+    )
+}
+
 pub fn land_env_note(reason: &str) -> String {
     format!(
         "前面的修改没能进主干，属于环境或钩子故障，需要人工处理，不用你改代码。\n{}",

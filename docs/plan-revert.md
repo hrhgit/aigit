@@ -1,6 +1,6 @@
-# 计划：落地被撤回以后（方案，在做）
+# 计划：落地被撤回以后（已做完）
 
-2026-12-10 写。实测的现状在 `multi/revert-findings.md`：内容不丢，但 agent 不知道，重新打开的改动没人管，几处说法互相矛盾。多机的抢输靠这条路（`multi/trunk.md`），所以排在多机第 0 步里。这一页是改法。负责人同一天定了方向（问的是内容留在原目录还是从目录里拿掉、给一条取回的命令，答“我同意留在原目录”）；下面“做法”的六条是照这个方向推出来的，他没有一条条看过。
+2026-12-10 写并实现完成。实测的现状在 `multi/revert-findings.md`：内容不丢，但 agent 不知道，重新打开的改动没人管，几处说法互相矛盾。多机的抢输靠这条路（`multi/trunk.md`），所以排在多机第 0 步里。下面“做法”的六条均已按方案落进 `crates/aigit` 和 `aigit-plus/aigit-agent`，内核库 `crates/aigit-core` 未改，各条末尾注明实际实现与细微差别。
 
 ## 一条规矩
 
@@ -20,6 +20,8 @@
 
 所有把目录带到主干的路径（`core/workdir.md` 列的那几条）用同一处判断，不各写一套。
 
+> **实际实现**：集中在 `crates/aigit/src/workdir/reverted.rs`（`own_reverts`、`base_without`、`merge_with_reverts`），供 `sync.rs`、`catch_up.rs` 和主检出 `mirror/align.rs` 共用。两点与初案略有差异：(1) 对于 `aigit revert --to`（一个回退提交含多条 `Aigit-Revert`），按本目录自己的每次被撤落地逐个从基础树剥离（同一次回退内按从新到旧剥离），避免误保留其他目录或外部提交的内容；(2) 核对发现内核 `effective_base` 在改动仍有活落地时不支持 `base` 传树号（`is_ancestor` 会报 128），命令行在不改内核的前提下，先带 `change` 与提交号取一次 `base_tree`，再对树号做 `base_without`，最后不带 `change` 调 `merge` 完成合并。换基础冲突时退回原基础，并在目录状态记一条常驻 `catch_up_error` 说明。
+
 ### 2. 改动跟着内容回到目录
 
 越过的那一刻：
@@ -30,9 +32,13 @@
 
 所以不再有开着却不挂在任何目录上的本机改动。实测里那一串毛病（旧改动永远留在 `aigit ls`、对原目录说“另一个工作目录也在改”、重落被退回后 `aigit merge` 说没有改动、重落成了不关）都出在这种改动上，一起没有。
 
+> **实际实现**：`origin.rs::open_for_dir` 一次查本机本目录所有开着的改动，`state.rs::align_binding`、`done.rs::reached_main`、`sync.rs`、`publish.rs` 共用 `reverted.rs::reconcile_detached`，关旧改动统一带 `expect.queued: false`，`aigit status` 仍只在内存现算、严格只读；`dirs.rs::close_gone` 同步覆盖不挂着的重开改动，原目录删掉后关成 `gone`。
+
 ### 3. `aigit status` 不再说已经被撤的落地“已落地”
 
 “上一个改动 … 已落地”只在那次落地还算数时显示。
+
+> **实际实现**：`report.rs::format_last_landed` 仅在存在 `last_landed` 时查一次该改动的 `landings`，在 `--json` 中追加 `reverted`（以及重落时的 `relanded`）；`text.rs` 在已撤回且尚未越过时改说“上一个改动 … 的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。”。
 
 ### 4. aigit-agent 说一次，走“被退回”那条路
 
@@ -42,15 +48,21 @@
 
 之后它和主干有冲突，走现成的“主干有新内容，和你改的冲突”。
 
+> **实际实现**：`aigit-agent` 新增 `core/reverted.rs`，由 `events.rs` 记入 `landing.reverted`，在 `outcome::settle` 路径中于边界（回合结束、提交工具调用、空闲叫醒；会话已结束时立即可挂以便新会话照现有规矩在改到文件或回合结束时听到并触发 `session_ended` 警报）挂 `reverted:<落地提交>` 待办（未越过撤回提交前不挂；空闲叫醒若早于后台 `spread` 则在锁外短暂等 `queue run`）；工作区是否与主干一致按 `ls-tree` + 磁盘检查 + `git diff --quiet` 判断（能认出被撤回的新增未跟踪文件）；`conflict.rs` 过滤本目录改动，不再误报“另一个工作目录也在改”。
+
 ### 5. 原样的内容不自动再落
 
 aigit-agent 每个回合结束都自动落地。目录里的内容和被撤回时一模一样、agent 没改过时，这一次不自动落；改过了，或者 agent 自己提交了，照常落。不然人刚撤回，下一个回合结束它又原样回到主干。
 
 这是落地时机上的一处例外，原因和“最近一次检查失败，这一版先不自动落”一样：已经有人明说这一版不行。
 
+> **实际实现**：`landing_state.rs` 新增 `revert_hold`，`timing.rs` 新增 `Landing::Reverted`（不另挂附注）。与初案有一处防漏细化：在 agent 尚未被告知撤回之前（例如回合中途收到撤回事件后又改了别的文件），写文件不提前放下 `revert_hold`，避免回合结束时还没说就被静默重落；一旦全部撤回待办都已说出，随后任意写文件即放下标记，提交与待办撤掉照常放下标记。
+
 ### 6. 撤不动时说出压在上面的是谁
 
 `aigit revert` 因为后来的落地改过同一处被退回时，报错里列出压在上面的那几次落地（提交号、标题），并给一种办法：先撤它们。命令行自己从主干历史算，不加内核接口。
+
+> **实际实现**：`crates/aigit/src/revert.rs` 在撤回遇 `conflict` 时，用 `git log -z --first-parent -- <paths>` 查出被撤落地之后、改过冲突文件且尚未被撤回的落地，从新到旧写入 `--json` 的 `data.blocking` 并接在报错文字后面。
 
 ## 不做的
 

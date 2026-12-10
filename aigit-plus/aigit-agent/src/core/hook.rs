@@ -12,6 +12,7 @@ use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
+use super::reverted;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::{self, DirState, IdleState, Locked};
@@ -457,11 +458,11 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
 }
 
 pub(super) fn has_due_landing_failure(state: &DirState) -> bool {
-    state
-        .inbox
-        .notes
-        .iter()
-        .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key) && !w.due.is_empty())
+    state.inbox.notes.iter().any(|w| {
+        w.from == CORE
+            && (outcome::is_landing_failure_key(&w.key) || reverted::is_reverted_key(&w.key))
+            && !w.due.is_empty()
+    })
 }
 
 /// How long notes wait for their teller (`aigit-agent.confirmWait`,
