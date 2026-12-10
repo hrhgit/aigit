@@ -165,7 +165,9 @@ theorem revertWithBlockers_dagPrefix (cfg : Cfg) (s : State) (m : MachineId)
   | succ k ih =>
     unfold revertWithBlockers
     cases hrev : kernelRevertLanding cfg s m target (some m) with
-    | ok s' => exact kernelRevertLanding_dagPrefix cfg s m target (some m) hrev
+    | ok s' =>
+      dsimp only
+      exact kernelRevertLanding_dagPrefix cfg s m target (some m) hrev
     | preLandBlocked => exact DagPrefix.refl _
     | noop => exact DagPrefix.refl _
     | conflict _ =>
@@ -179,8 +181,11 @@ theorem rollbackLostRace_dagPrefix (cfg : Cfg) (s : State) (m : MachineId)
   unfold rollbackLostRace; dsimp only
   split; · exact DagPrefix.refl _
   split; · exact DagPrefix.refl _
-  cases hrb : kernelRollback cfg s m _ (some m) with
-  | ok s' => exact kernelRollback_dagPrefix cfg s m _ (some m) hrb
+  rename_i target _ _
+  cases hrb : kernelRollback cfg s m target (some m) with
+  | ok s' =>
+    dsimp only
+    exact kernelRollback_dagPrefix cfg s m target (some m) hrb
   | preLandBlocked => exact DagPrefix.refl _
   | noop => exact DagPrefix.refl _
 
@@ -318,6 +323,8 @@ theorem step_dagPrefix (cfg : Cfg) (s : State) (a : Act) :
   | reinstallMachine m => dsimp only [step, doReinstallMachine]; split <;> exact DagPrefix.refl _
   | deliverStaleSheet m _ _ => dsimp only [step, doDeliverStaleSheet]; split <;> exact DagPrefix.refl _
   | loseSelfSeq _ => exact DagPrefix.refl _
-  | dupSitePush _ _ _ _ => dsimp only [step, doDupSitePush]; split <;> exact DagPrefix.refl _
+  | dupSitePush _ _ _ _ =>
+    unfold step doDupSitePush; dsimp only
+    repeat (first | exact DagPrefix.refl _ | split)
 
 end Multi

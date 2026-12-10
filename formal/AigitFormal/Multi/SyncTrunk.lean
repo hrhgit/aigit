@@ -305,14 +305,14 @@ def doSyncPush (cfg : Cfg) (s : State) (m : MachineId) (lostAnswer : Bool) : Sta
           else (s.remote.shared, ms.sync.lastShared)
       let casOk := cfg.ignoreSiteAndCas || (rSelf == ms.selfSheetSeen)
       if casOk then
-        let sheet := buildStatusSheetAt cfg s.dag m ms1 (ms1.sheetSeq + 1)
+        let msForSheet := { ms1 with sync := { ms.sync with lastShared := lastShared', pendingMerge := none } }
+        let sheet := buildStatusSheetAt cfg s.dag m msForSheet (ms1.sheetSeq + 1)
         let sheets' := upsertRemoteSheet s.remote.sheets m (.active sheet)
         let vrefs' := rebuildMachineVersionRefs m sheet s.remote.versionRefs
-        let ms2 := { ms1 with
+        let ms2 := { msForSheet with
           sheetSeq      := sheet.seq
           selfSheetCopy := some (.active sheet)
-          selfSheetSeen := some (.active sheet)
-          sync          := { ms.sync with lastShared := lastShared', pendingMerge := none } }
+          selfSheetSeen := some (.active sheet) }
         { s with
           remote   := { shared := shared', sheets := sheets', versionRefs := vrefs' }
           machines := updMachine s.machines m ms2 }

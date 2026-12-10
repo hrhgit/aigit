@@ -1,11 +1,9 @@
 import AigitFormal.Multi.TrunkAdd
 
 /-!
-# Multi-machine protocol: `TrunkInv` preservation for sync steps and `reach_trunkInv`
+# Multi-machine protocol: `TrunkInv` preservation for `rollbackLostRace` and `doSyncComputeMerge`
 
-Completes the preservation of `TrunkInv` across `doSyncComputeMerge`, `doSyncPush`,
-`doSyncAdvanceLocal`, `doSyncPull`, `doKillSync`, `doRemoteDirectCommit`, and all remaining
-`Act.isNormal` steps, yielding `step_trunkInv` and `reach_trunkInv`.
+Proves `trunkInv_rollbackLostRace` and `trunkInv_doSyncComputeMerge`.
 -/
 
 namespace Multi
@@ -16,7 +14,8 @@ private theorem trunkInv_set_pending_main {s : State} (ht : TrunkInv s) {m : Mac
     (hfb' : FullBasicInv {} { s with machines := updMachine s.machines m ms' })
     (hmain : ms'.main = (s.machines m).main)
     (hls : ms'.sync.lastShared = (s.machines m).sync.lastShared)
-    (hpm : ms'.sync.pendingMerge = some (s.machines m).main) :
+    (hpm : ms'.sync.pendingMerge = some (s.machines m).main)
+    (hkv : ∀ v, v ∈ (s.machines m).knownVersions → v ∈ ms'.knownVersions) :
     TrunkInv { s with machines := updMachine s.machines m ms' } := by
   have hlr' : ∀ x c, isLocalReach { s with machines := updMachine s.machines m ms' } x c →
       isLocalReach s x c := fun x c h => by
@@ -30,6 +29,7 @@ private theorem trunkInv_set_pending_main {s : State} (ht : TrunkInv s) {m : Mac
   refine {
     toFullBasicInv := hfb'
     sharedSome := ht.sharedSome
+    zeroAnc := ht.zeroAnc
     noForged := ht.noForged
     lastSharedAnc := fun x s0 remSh hsh hx => by
       dsimp only at hx; by_cases hxm : x = m
@@ -39,6 +39,10 @@ private theorem trunkInv_set_pending_main {s : State} (ht : TrunkInv s) {m : Mac
       dsimp only; by_cases hcm : cr = m
       · subst hcm; rw [updMachine_same, hmain]; exact ht.landCreatorMain c ch ver cr hl
       · rw [updMachine_other hcm]; exact ht.landCreatorMain c ch ver cr hl
+    landCreatorKnown := fun c ch ver cr hl => by
+      dsimp only; by_cases hcm : cr = m
+      · subst hcm; rw [updMachine_same]; exact hkv ver (ht.landCreatorKnown c ch ver cr hl)
+      · rw [updMachine_other hcm]; exact ht.landCreatorKnown c ch ver cr hl
     unsharedLandOwner := fun x c ch ver cr remSh hsh hlr hl hf =>
       ht.unsharedLandOwner x c ch ver cr remSh hsh (hlr' x c hlr) hl hf
     sharedLandKnown := fun x s0 remSh c ch ver cr hsh hx hlr hl ha => by
@@ -51,17 +55,24 @@ private theorem trunkInv_set_pending_main {s : State} (ht : TrunkInv s) {m : Mac
       dsimp only at hc1; by_cases hxm : x = m
       · subst hxm; rw [updMachine_same, hmain] at hc1; exact ht.unsharedMainSingleParent x c remSh hsh hc1 hc2
       · rw [updMachine_other hxm] at hc1; exact ht.unsharedMainSingleParent x c remSh hsh hc1 hc2
+    mainAboveLastSharedSingleParent := fun x s0 c hx hc1 hc2 => by
+      dsimp only at hx hc1; by_cases hxm : x = m
+      · subst hxm; rw [updMachine_same, hls] at hx; rw [updMachine_same, hmain] at hc1
+        exact ht.mainAboveLastSharedSingleParent x s0 c hx hc1 hc2
+      · rw [updMachine_other hxm] at hx hc1; exact ht.mainAboveLastSharedSingleParent x s0 c hx hc1 hc2
     pendingMergeShape := fun x mc remSh hsh hpmc => by
       dsimp only at hpmc ⊢; by_cases hxm : x = m
       · subst hxm; rw [updMachine_same, hpm] at hpmc; injection hpmc with heq; subst heq
         rw [updMachine_same, hmain]; exact Or.inl (isAncestor_refl s.dag _)
       · rw [updMachine_other hxm] at hpmc ⊢; exact ht.pendingMergeShape x mc remSh hsh hpmc
-    syncRevertInv := fun r t cr remSh hsh hr => by
-      have ⟨h1, h2, h3, h4, h5, h6⟩ := ht.syncRevertInv r t cr remSh hsh hr
+    syncRevertInv := fun r ts cr remSh hsh hr => by
+      have ⟨h1, hall⟩ := ht.syncRevertInv r ts cr remSh hsh hr
       dsimp only; by_cases hcm : cr = m
       · subst hcm; rw [updMachine_same, hmain, hpm]
-        exact ⟨h1, h2, h3, h4, h5, fun mc hpmc _ => by injection hpmc with heq; subst heq; exact h1⟩
-      · rw [updMachine_other hcm]; exact ⟨h1, h2, h3, h4, h5, h6⟩
+        exact ⟨h1, fun t htMem => by
+          have ⟨h2, h3, h4, h5, _⟩ := hall t htMem
+          exact ⟨h2, h3, h4, h5, fun mc hpmc _ => by injection hpmc with heq; subst heq; exact h1⟩⟩
+      · rw [updMachine_other hcm]; exact ⟨h1, hall⟩
   }
 
 /-- Appending a 2-parent merge commit `[sh, m.main]` to `s.dag` and setting `m.sync.pendingMerge`
@@ -74,7 +85,8 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
                                      machines := updMachine s.machines m ms' })
     (hmain : ms'.main = (s.machines m).main)
     (hls' : ms'.sync.lastShared = some sh)
-    (hpm' : ms'.sync.pendingMerge = some (internCommit s.dag { parents := [sh, (s.machines m).main], kind := .merge m, tree := mergedTree }).2) :
+    (hpm' : ms'.sync.pendingMerge = some (internCommit s.dag { parents := [sh, (s.machines m).main], kind := .merge m, tree := mergedTree }).2)
+    (hkv : ∀ v, v ∈ (s.machines m).knownVersions → v ∈ ms'.knownVersions) :
     TrunkInv { s with dag := (internCommit s.dag { parents := [sh, (s.machines m).main], kind := .merge m, tree := mergedTree }).1,
                       machines := updMachine s.machines m ms' } := by
   let node : CommitNode := { parents := [sh, (s.machines m).main], kind := .merge m, tree := mergedTree }
@@ -83,15 +95,14 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
   have hp : DagPrefix s.dag d' := internCommit_prefix s.dag node
   have hwf' : DagWf d' := hfb'.dagWf
   have hmcNode : d'[mc]? = some node := internCommit_node s.dag node
-  have hmcPars : parentsOf d' mc = [sh, (s.machines m).main] := by
-    unfold parentsOf; rw [hmcNode]
+  have hmcPars : parentsOf d' mc = [sh, (s.machines m).main] := by unfold parentsOf; rw [hmcNode]
   have hnewNode : ∀ c n, d'[c]? = some n → (c < s.dag.length ∧ s.dag[c]? = some n) ∨ (c = mc ∧ n = node) := by
     intro c n hc
     by_cases hlt : c < s.dag.length
     · rw [hp.2 c hlt] at hc; exact Or.inl ⟨hlt, hc⟩
     · dsimp only [d'] at hc; unfold internCommit at hc
       cases hf : s.dag.findIdx? (· == node) with
-      | some idx => rw [hf] at hc; dsimp only at hc; exact absurd (List.getElem?_eq_some_iff.mp hc).1 hlt
+      | some _ => rw [hf] at hc; exact absurd (List.getElem?_eq_some_iff.mp hc).1 hlt
       | none =>
         rw [hf] at hc; dsimp only at hc
         have hmcEq : mc = s.dag.length := by dsimp only [mc]; unfold internCommit; rw [hf]
@@ -122,8 +133,7 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
     · exact absurd hcm hnotMc
   have hlr' : ∀ x c, isLocalReach { s with dag := d', machines := updMachine s.machines m ms' } x c →
       (x = m ∧ (c = mc ∨ isAncestor s.dag c sh = true)) ∨ isLocalReach s x c := by
-    intro x c h
-    unfold isLocalReach at h; dsimp only at h
+    intro x c h; unfold isLocalReach at h; dsimp only at h
     by_cases hxm : x = m
     · subst hxm; rw [updMachine_same, hmain, hpm'] at h
       rcases h with h1 | ⟨mc0, hpmc, h2⟩
@@ -138,16 +148,15 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
       · rw [isAncestor_prefix ht.dagWf hp (ht.mainLt x)] at h1; exact Or.inr (Or.inl h1)
       · rw [isAncestor_prefix ht.dagWf hp (ht.pendingMergeLt x mc0 hpmc)] at h2; exact Or.inr (Or.inr ⟨mc0, hpmc, h2⟩)
   have hmainAll : ∀ x, (updMachine s.machines m ms' x).main = (s.machines x).main := fun x => by
-    by_cases hxm : x = m
-    · subst hxm; rw [updMachine_same]; exact hmain
+    by_cases hxm : x = m; · subst hxm; rw [updMachine_same]; exact hmain
     · rw [updMachine_other hxm]
   have hlsAll : ∀ x, (updMachine s.machines m ms' x).sync.lastShared = (s.machines x).sync.lastShared := fun x => by
-    by_cases hxm : x = m
-    · subst hxm; rw [updMachine_same, hls', hls]
+    by_cases hxm : x = m; · subst hxm; rw [updMachine_same, hls', hls]
     · rw [updMachine_other hxm]
   refine {
     toFullBasicInv := hfb'
     sharedSome := ht.sharedSome
+    zeroAnc := internCommit_zeroAnc ht.dagWf ht.zeroAnc (List.Mem.head _) hshLt hwf'
     noForged := fun c n hn x tag f => by
       rcases hnewNode c n hn with ⟨_, hold⟩ | ⟨_, rfl⟩
       · exact ht.noForged c n hold x tag f
@@ -160,6 +169,11 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
       have ⟨_, hlOld⟩ := hlandOld c ch ver cr hl
       dsimp only; rw [hmainAll cr, isAncestor_prefix ht.dagWf hp (ht.mainLt cr)]
       exact ht.landCreatorMain c ch ver cr hlOld
+    landCreatorKnown := fun c ch ver cr hl => by
+      have ⟨_, hlOld⟩ := hlandOld c ch ver cr hl
+      dsimp only; by_cases hcm : cr = m
+      · subst hcm; rw [updMachine_same]; exact hkv ver (ht.landCreatorKnown c ch ver cr hlOld)
+      · rw [updMachine_other hcm]; exact ht.landCreatorKnown c ch ver cr hlOld
     unsharedLandOwner := fun x c ch ver cr remSh hsh hlrx hl hnot => by
       have ⟨hnotMc, hlOld⟩ := hlandOld c ch ver cr hl
       rw [isAncestor_prefix ht.dagWf hp (ht.sharedLt remSh hsh)] at hnot
@@ -182,14 +196,18 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
       dsimp only at hc1; rw [hmainAll x, isAncestor_prefix ht.dagWf hp (ht.mainLt x)] at hc1
       rw [isAncestor_prefix ht.dagWf hp (ht.sharedLt remSh hsh)] at hc2
       have hcLt := Nat.lt_of_le_of_lt (isAncestor_le ht.dagWf hc1) (ht.mainLt x)
-      rw [parentsOf_prefix hp hcLt]
-      exact ht.unsharedMainSingleParent x c remSh hsh hc1 hc2
+      rw [parentsOf_prefix hp hcLt]; exact ht.unsharedMainSingleParent x c remSh hsh hc1 hc2
+    mainAboveLastSharedSingleParent := fun x s0 c hx hc1 hc2 => by
+      dsimp only at hx hc1; rw [hlsAll x] at hx
+      rw [hmainAll x, isAncestor_prefix ht.dagWf hp (ht.mainLt x)] at hc1
+      rw [isAncestor_prefix ht.dagWf hp (ht.lastSharedLt x s0 hx)] at hc2
+      have hcLt := Nat.lt_of_le_of_lt (isAncestor_le ht.dagWf hc1) (ht.mainLt x)
+      rw [parentsOf_prefix hp hcLt]; exact ht.mainAboveLastSharedSingleParent x s0 c hx hc1 hc2
     pendingMergeShape := fun x mc0 remSh hsh hpmc => by
       dsimp only at hpmc ⊢; rw [hmainAll x]
       by_cases hxm : x = m
       · subst hxm; rw [updMachine_same, hpm'] at hpmc
-        injection hpmc with heq; subst heq
-        right
+        injection hpmc with heq; subst heq; right
         refine ⟨sh, (s.machines x).main, hmcPars, ?_, isAncestor_refl d' _, ?_⟩
         · rw [isAncestor_prefix ht.dagWf hp (ht.sharedLt remSh hsh)]
           exact ht.lastSharedAnc x sh remSh hsh hls
@@ -204,21 +222,22 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
             by rw [isAncestor_prefix ht.dagWf hp (ht.sharedLt remSh hsh)]; exact h1,
             by rw [isAncestor_prefix ht.dagWf hp (ht.mainLt x)]; exact h2,
             by rw [isAncestor_prefix ht.dagWf hp homLt]; exact h3⟩
-    syncRevertInv := fun r t cr remSh hsh hr => by
-      have hrOld : r < s.dag.length ∧ commitSyncRevertInfo s.dag r = some (t, cr) := by
-        unfold commitSyncRevertInfo at hr
+    syncRevertInv := fun r ts cr remSh hsh hr => by
+      have hrOld : r < s.dag.length ∧ commitSyncRevertTargets s.dag r = some (ts, cr) := by
+        unfold commitSyncRevertTargets at hr
         cases hget : d'[r]? with
         | none => rw [hget] at hr; cases hr
         | some n =>
           rw [hget] at hr
           rcases hnewNode r n hget with ⟨hlt, hold⟩ | ⟨_, rfl⟩
-          · exact ⟨hlt, by unfold commitSyncRevertInfo; rw [hold]; exact hr⟩
+          · exact ⟨hlt, by unfold commitSyncRevertTargets; rw [hold]; exact hr⟩
           · dsimp only at hr; cases hr
-      have ⟨h1, h2, ⟨ch, ver, h3⟩, ⟨sh0, h4a, h4b⟩, h5, h6⟩ := ht.syncRevertInv r t cr remSh hsh hrOld.2
-      have htLt := isLandKind_lt h3
+      have ⟨h1, hall⟩ := ht.syncRevertInv r ts cr remSh hsh hrOld.2
       dsimp only
-      refine ⟨by rw [hmainAll cr, isAncestor_prefix ht.dagWf hp (ht.mainLt cr)]; exact h1,
-        by rw [isAncestor_prefix ht.dagWf hp hrOld.1]; exact h2,
+      refine ⟨by rw [hmainAll cr, isAncestor_prefix ht.dagWf hp (ht.mainLt cr)]; exact h1, fun t htMem => ?_⟩
+      have ⟨h2, ⟨ch, ver, h3⟩, ⟨sh0, h4a, h4b⟩, h5, h6⟩ := hall t htMem
+      have htLt := isLandKind_lt h3
+      refine ⟨by rw [isAncestor_prefix ht.dagWf hp hrOld.1]; exact h2,
         ⟨ch, ver, (isLandKind_prefix hp htLt).mpr h3⟩,
         ⟨sh0, by rw [isAncestor_prefix ht.dagWf hp (ht.sharedLt remSh hsh)]; exact h4a,
               by rw [isAncestor_prefix ht.dagWf hp htLt]; exact h4b⟩, ?_, ?_⟩
@@ -226,8 +245,7 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
         rw [firstParentChain_prefix ht.dagWf hp (ht.sharedLt remSh hsh)] at hx
         have hxLt := Nat.lt_of_le_of_lt (isAncestor_le ht.dagWf (firstParentChain_mem_isAncestor ht.dagWf hx))
           (ht.sharedLt remSh hsh)
-        rw [isAncestor_prefix ht.dagWf hp hxLt] at htx ⊢
-        exact h5 x hx htx
+        rw [isAncestor_prefix ht.dagWf hp hxLt] at htx ⊢; exact h5 x hx htx
       · intro mc0 hpmc htmc
         by_cases hcm : cr = m
         · subst hcm; rw [updMachine_same, hpm'] at hpmc; injection hpmc with heq; subst heq
@@ -236,60 +254,189 @@ private theorem trunkInv_set_pending_merge {s : State} (ht : TrunkInv s) {m : Ma
           exact isAncestor_step hwf' (by rw [hmcPars]; simp) hrMain
         · rw [updMachine_other hcm] at hpmc
           have hmcLt := ht.pendingMergeLt cr mc0 hpmc
-          rw [isAncestor_prefix ht.dagWf hp hmcLt] at htmc ⊢
-          exact h6 mc0 hpmc htmc
+          rw [isAncestor_prefix ht.dagWf hp hmcLt] at htmc ⊢; exact h6 mc0 hpmc htmc
   }
+
+/-- Every target collected by `rollbackLostRace` above `mb := mergeBase s.dag sh m.main` is a
+local-only unshared landing created by `m`, so `rollbackLostRace` preserves `TrunkInv`. -/
+theorem trunkInv_rollbackLostRace {s : State} (ht : TrunkInv s) {m : MachineId}
+    {sh : CommitId} (hls : (s.machines m).sync.lastShared = some sh)
+    (hdiv : isAncestor s.dag sh (s.machines m).main = false)
+    (cfiles : List FileId) :
+    TrunkInv (rollbackLostRace {} s m sh (mergeBase s.dag sh (s.machines m).main) cfiles) := by
+  let mb := mergeBase s.dag sh (s.machines m).main
+  have hmbProp := singleParent_mergeBase ht.dagWf (s.machines m).main
+    (ht.zeroAnc sh (ht.lastSharedLt m sh hls))
+    (ht.zeroAnc (s.machines m).main (ht.mainLt m))
+    (fun c hc1 hc2 => ht.mainAboveLastSharedSingleParent m sh c hls hc1 hc2)
+  have hfb := rollbackLostRace_fullBasicInv ht.toFullBasicInv m sh mb cfiles
+  unfold rollbackLostRace at hfb ⊢
+  let locals := localOnlyLiveLandings s.dag sh (s.machines m).main (s.machines m).knownVersions
+  let hitting := locals.filter fun c => listsIntersect (commitChangedFiles s.dag c) cfiles
+  let candTarget : CommitId :=
+    if (s.machines m).sync.rolledBackOnce then mb
+    else match hitting.head? with
+      | some earliest => match firstParent s.dag earliest with | some lp => lp | none => mb
+      | none => mb
+  have hmbAncCand : isAncestor s.dag mb candTarget = true := by
+    dsimp only [candTarget]
+    split
+    · exact isAncestor_refl s.dag mb
+    · cases hh : hitting.head? with
+      | none => exact isAncestor_refl s.dag mb
+      | some earliest =>
+        dsimp only
+        have heMem : earliest ∈ locals := by
+          have h1 := List.mem_of_head? hh; rw [List.mem_filter] at h1; exact h1.1
+        have heMain : isAncestor s.dag earliest (s.machines m).main = true :=
+          (mem_reachSet ht.dagWf).mp (List.mem_filter.mp heMem).1
+        have heNotSh : isAncestor s.dag earliest sh = false := by
+          have h2 := (List.mem_filter.mp heMem).2
+          rw [Bool.and_eq_true, Bool.and_eq_true] at h2
+          cases h0 : isAncestor s.dag earliest sh; rfl; rw [h0] at h2; simp at h2
+        have heNotMb : isAncestor s.dag earliest mb = false := by
+          cases h0 : isAncestor s.dag earliest mb
+          · rfl
+          · rw [(hmbProp.2.2.2.1 earliest heMain).mpr h0] at heNotSh; cases heNotSh
+        have ⟨_, hmbEar, hlen⟩ := hmbProp.2.2.2.2 earliest heMain heNotMb
+        cases hps : parentsOf s.dag earliest with
+        | nil => rw [hps] at hlen; cases hlen
+        | cons lp rest =>
+          cases rest with
+          | cons _ _ => rw [hps] at hlen; cases hlen
+          | nil =>
+            have hfp : firstParent s.dag earliest = some lp := by unfold firstParent; rw [hps]; rfl
+            rw [hfp]; dsimp only
+            rcases isAncestor_cases ht.dagWf hmbEar with hEq | ⟨q, hq, hmbq⟩
+            · subst hEq; rw [isAncestor_refl s.dag mb] at heNotMb; cases heNotMb
+            · rw [hps, List.mem_singleton] at hq; subst hq; exact hmbq
+  let fpChain := firstParentChain s.dag (s.machines m).main
+  let targetOpt : Option CommitId :=
+    if candTarget != (s.machines m).main && fpChain.contains candTarget then some candTarget
+    else if mb != (s.machines m).main && fpChain.contains mb then some mb
+    else none
+  have hmbAncTarget : ∀ target, targetOpt = some target → isAncestor s.dag mb target = true := by
+    intro target htOpt; dsimp only [targetOpt] at htOpt
+    split at htOpt
+    · injection htOpt with heq; subst heq; exact hmbAncCand
+    · split at htOpt
+      · injection htOpt with heq; subst heq; exact isAncestor_refl s.dag mb
+      · cases htOpt
+  dsimp only at hfb ⊢
+  have hgen : ∀ (targetOpt' : Option CommitId),
+      (∀ target, targetOpt' = some target → isAncestor s.dag mb target = true) →
+      FullBasicInv {} (match targetOpt' with
+        | none => { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with mainConflict := true, pendingMerge := none, preLandBlocked := false } } }
+        | some target =>
+          if hasHumanCommitInSegment s.dag target (s.machines m).main then
+            { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with mainConflict := true, pendingMerge := none, preLandBlocked := false } } }
+          else match kernelRollback {} s m target (some m) with
+            | .ok s' => { s' with machines := updMachine s'.machines m { s'.machines m with sync := { (s'.machines m).sync with pendingMerge := none, mainConflict := false, preLandBlocked := false, rolledBackOnce := true } } }
+            | .preLandBlocked => { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with preLandBlocked := true, pendingMerge := none, mainConflict := false } } }
+            | .noop => { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with mainConflict := true, pendingMerge := none, preLandBlocked := false } } }) →
+      TrunkInv (match targetOpt' with
+        | none => { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with mainConflict := true, pendingMerge := none, preLandBlocked := false } } }
+        | some target =>
+          if hasHumanCommitInSegment s.dag target (s.machines m).main then
+            { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with mainConflict := true, pendingMerge := none, preLandBlocked := false } } }
+          else match kernelRollback {} s m target (some m) with
+            | .ok s' => { s' with machines := updMachine s'.machines m { s'.machines m with sync := { (s'.machines m).sync with pendingMerge := none, mainConflict := false, preLandBlocked := false, rolledBackOnce := true } } }
+            | .preLandBlocked => { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with preLandBlocked := true, pendingMerge := none, mainConflict := false } } }
+            | .noop => { s with machines := updMachine s.machines m { s.machines m with sync := { (s.machines m).sync with mainConflict := true, pendingMerge := none, preLandBlocked := false } } }) := by
+    intro targetOpt' hmbAncT hfb'
+    cases targetOpt' with
+    | none => exact trunkInv_clear_pending ht hfb' rfl rfl rfl (fun _ h => h)
+    | some target =>
+      dsimp only at hfb' ⊢
+      cases hhum : hasHumanCommitInSegment s.dag target (s.machines m).main with
+      | true =>
+        simp only [hhum, ↓reduceIte] at hfb' ⊢
+        exact trunkInv_clear_pending ht hfb' rfl rfl rfl (fun _ h => h)
+      | false =>
+        simp only [hhum, Bool.false_eq_true, ↓reduceIte] at hfb' ⊢
+        cases hrb : kernelRollback {} s m target (some m) with
+        | preLandBlocked =>
+          rw [hrb] at hfb'; dsimp only at hfb' ⊢
+          exact trunkInv_clear_pending ht hfb' rfl rfl rfl (fun _ h => h)
+        | noop =>
+          rw [hrb] at hfb'; dsimp only at hfb' ⊢
+          exact trunkInv_clear_pending ht hfb' rfl rfl rfl (fun _ h => h)
+        | ok s' =>
+          rw [hrb] at hfb'; dsimp only at hfb' ⊢
+          have hmbT := hmbAncT target rfl
+          unfold kernelRollback at hrb; dsimp only at hrb
+          split at hrb
+          · cases hrb
+          · split at hrb
+            · cases hrb
+            · split at hrb
+              · cases hrb
+              · injection hrb with hs'Eq; subst hs'Eq
+                simp only [updMachine_same, updMachine_idem] at hfb' ⊢
+                exact trunkInv_add_main_commit ht rfl (fun _ _ _ h => by cases h)
+                  (fun _ _ _ h => by cases h)
+                  (fun ts cr hmatch => by
+                    dsimp only at hmatch; rcases hmatch with ⟨rfl, rfl⟩
+                    refine ⟨rfl, rfl, fun t htMem => ?_⟩
+                    have hlocMem : t ∈ localOnlyLiveLandings s.dag sh (s.machines m).main (s.machines m).knownVersions := by
+                      unfold rollbackTargets at htMem; unfold localOnlyLiveLandings
+                      rw [List.mem_filter] at htMem ⊢
+                      have htMain : isAncestor s.dag t (s.machines m).main = true := (mem_reachSet ht.dagWf).mp htMem.1
+                      have hcond := htMem.2; rw [Bool.and_eq_true, Bool.and_eq_true] at hcond
+                      have hnotT : isAncestor s.dag t target = false := by
+                        cases h0 : isAncestor s.dag t target; rfl; rw [h0] at hcond; simp at hcond
+                      have hnotMb : isAncestor s.dag t mb = false := by
+                        cases h0 : isAncestor s.dag t mb
+                        · rfl
+                        · have := isAncestor_trans ht.dagWf h0 hmbT; rw [this] at hnotT; cases hnotT
+                      have hnotSh : isAncestor s.dag t sh = false := by
+                        cases h0 : isAncestor s.dag t sh
+                        · rfl
+                        · rw [(hmbProp.2.2.2.1 t htMain).mp h0] at hnotMb; cases hnotMb
+                      exact ⟨htMem.1, by simp only [hnotSh, Bool.not_false, Bool.true_and, hcond.1.2, hcond.2]⟩
+                    exact localOnly_unshared_land ht hls hdiv hlocMem)
+                  hfb' rfl rfl (Or.inr rfl) (fun _ h => h)
+  exact hgen targetOpt hmbAncTarget hfb
 
 theorem trunkInv_doSyncComputeMerge {s : State} (ht : TrunkInv s) (m : MachineId) :
     TrunkInv (doSyncComputeMerge {} s m) := by
   have hfb := doSyncComputeMerge_fullBasicInv ht.toFullBasicInv m
   unfold doSyncComputeMerge at hfb ⊢; dsimp only at hfb ⊢
-  cases hfg : (s.machines m).forgotten with
+  cases hfg : ((s.machines m).forgotten || (s.machines m).dupMachine) with
   | true => simp only [↓reduceIte]; exact ht
   | false =>
     simp only [hfg, Bool.false_eq_true, ↓reduceIte] at hfb ⊢
     cases hls : (s.machines m).sync.lastShared with
     | none =>
       simp only [hls] at hfb ⊢
-      exact trunkInv_set_pending_main ht hfb rfl hls.symm rfl
+      exact trunkInv_set_pending_main ht hfb rfl hls.symm rfl (fun _ h => h)
     | some sh =>
       simp only [hls] at hfb ⊢
       cases heq : ((s.machines m).main == sh) with
       | true =>
         simp only [heq, ↓reduceIte] at hfb ⊢
-        exact trunkInv_clear_pending ht hfb rfl hls.symm rfl
+        exact trunkInv_clear_pending ht hfb rfl hls.symm rfl (fun _ h => h)
       | false =>
         simp only [heq, Bool.false_eq_true, ↓reduceIte] at hfb ⊢
         cases ha1 : isAncestor s.dag sh (s.machines m).main with
         | true =>
           simp only [ha1, ↓reduceIte] at hfb ⊢
-          exact trunkInv_set_pending_main ht hfb rfl hls.symm rfl
+          exact trunkInv_set_pending_main ht hfb rfl hls.symm rfl (fun _ h => h)
         | false =>
           simp only [ha1, Bool.false_eq_true, ↓reduceIte] at hfb ⊢
           cases ha2 : isAncestor s.dag (s.machines m).main sh with
           | true =>
             simp only [ha2, ↓reduceIte, Bool.false_and, Bool.false_eq_true] at hfb ⊢
-            exact trunkInv_clear_pending ht hfb rfl hls.symm rfl
+            exact trunkInv_clear_pending ht hfb rfl hls.symm rfl (fun _ h => h)
           | false =>
             simp only [ha2, Bool.false_eq_true, ↓reduceIte] at hfb ⊢
             cases hm : merge3Tree (treeOf s.dag (mergeBase s.dag sh (s.machines m).main))
                 (treeOf s.dag sh) (treeOf s.dag (s.machines m).main) with
             | ok mergedTree =>
               simp only [hm] at hfb ⊢
-              exact trunkInv_set_pending_merge ht hls ha1 hfb rfl rfl rfl
+              exact trunkInv_set_pending_merge ht hls ha1 hfb rfl rfl rfl (fun _ h => h)
             | conflict cfiles =>
               simp only [hm] at hfb ⊢
-              let locals := localOnlyLiveLandings s.dag sh (s.machines m).main (s.machines m).knownVersions
-              cases hhit : (locals.filter fun c => listsIntersect (commitChangedFiles s.dag c) cfiles).getLast? with
-              | some latestHit =>
-                have hmem : latestHit ∈ locals := by
-                  have h1 := List.mem_of_getLast? hhit
-                  rw [List.mem_filter] at h1; exact h1.1
-                exact trunkInv_revertWithBlockers ht hls ha1 (fun _ h => h) (locals.length + 1) latestHit hmem
-              | none =>
-                dsimp only [locals] at hhit
-                rw [hhit] at hfb
-                exact trunkInv_clear_pending ht hfb rfl hls.symm rfl
-
+              exact trunkInv_rollbackLostRace ht hls ha1 cfiles
 
 end Multi
