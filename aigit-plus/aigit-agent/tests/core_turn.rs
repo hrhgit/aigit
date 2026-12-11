@@ -123,7 +123,7 @@ fn session_start_reminds_to_commit_and_hands_over_nothing() {
     let said = Scene::said(&scene.session_start("a", "s1"));
     assert!(said.contains("git commit"), "{said}");
     assert!(
-        said.contains("提交时会请求落地到主干（`aigit/main`）"),
+        said.contains("你的改动会自动落到主干"),
         "followups #10 reminder missing: {said}"
     );
     // Once per session.
