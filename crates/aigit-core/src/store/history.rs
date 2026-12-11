@@ -473,7 +473,12 @@ fn settle_queue(
         }
     }
     let mut land_entries = HashMap::new();
-    for (mc, row) in after_known {
+    // A landing that is exactly an entry's candidate settles that entry first;
+    // only then may another landing of the same version claim what is left.
+    let (exact, by_version): (Vec<_>, Vec<_>) = after_known
+        .iter()
+        .partition(|(mc, _)| active.candidates.contains(*mc));
+    for (mc, row) in exact.into_iter().chain(by_version) {
         if retracted
             .0
             .get(mc.as_str())

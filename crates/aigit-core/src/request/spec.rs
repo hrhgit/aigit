@@ -295,10 +295,10 @@ fn check_protocol(req: &Value) -> Result<()> {
 /// (`publish.dir`, `changes.events`, `who`, `expect`), `with` values, and every
 /// parameter's JSON type against `REQUEST_SPECS`.
 pub(super) fn check_req(req: &Value) -> Result<&'static RequestSpec> {
-    check_protocol(req)?;
     let Some(obj) = req.as_object() else {
         return err("usage", "请求要是一个 JSON 对象");
     };
+    check_protocol(req)?;
     let op = match obj.get("op") {
         None | Some(Value::Null) => return err("usage", "请求缺少字段 op"),
         Some(Value::String(s)) => s.as_str(),

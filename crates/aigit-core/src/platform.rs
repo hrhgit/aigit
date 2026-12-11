@@ -16,9 +16,13 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 /// The git program to start.
+///
+/// Found once, the same way inside and outside a hook (see
+/// `platform_util::find_on_path`), and started by that path, so the git that
+/// runs is the git whose identity keys the merge cache.
 pub(crate) fn git_program() -> &'static Path {
     static GIT: OnceLock<PathBuf> = OnceLock::new();
-    GIT.get_or_init(imp::git_program)
+    GIT.get_or_init(|| imp::git_program(crate::platform_util::find_on_path(Path::new("git"))))
 }
 
 /// The user's home directory as git resolves `~` and default XDG config files.
@@ -58,10 +62,15 @@ pub fn expand_tilde(raw: &str) -> TildePath {
 
 pub(crate) fn program_candidates(program: &Path) -> Vec<PathBuf> {
     if cfg!(windows) {
-        vec![program.to_path_buf(), program.with_extension("exe")]
+        vec![program.with_extension("exe"), program.to_path_buf()]
     } else {
         vec![program.to_path_buf()]
     }
+}
+
+/// Whether `path` is a file this system would start as a program.
+pub(crate) fn runnable(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (cfg!(windows) || is_executable(&m)))
 }
 
 pub(crate) fn raw_file_stamp(path: &Path) -> Option<FileStamp> {
@@ -197,8 +206,8 @@ mod imp {
     pub fn sh() -> Command {
         Command::new("sh")
     }
-    pub fn git_program() -> std::path::PathBuf {
-        "git".into()
+    pub fn git_program(found: Option<std::path::PathBuf>) -> std::path::PathBuf {
+        found.unwrap_or_else(|| "git".into())
     }
     pub fn home_dir() -> Option<std::path::PathBuf> {
         std::env::var_os("HOME")
@@ -292,8 +301,8 @@ mod imp {
     /// Git for Windows puts a small launcher on PATH (`…\cmd\git.exe`) that
     /// starts the real program. Starting the real one ourselves halves the
     /// cost of every call.
-    pub fn git_program() -> PathBuf {
-        if let Some(launcher) = on_path("git.exe")
+    pub fn git_program(found: Option<PathBuf>) -> PathBuf {
+        if let Some(launcher) = found.clone()
             && let Some(dir) = launcher.parent()
             && dir
                 .file_name()
@@ -317,7 +326,7 @@ mod imp {
             if let Some(sh) = on_path("sh.exe") {
                 return sh;
             }
-            let git = on_path("git.exe");
+            let git = crate::platform_util::find_on_path(Path::new("git"));
             // …\cmd\git.exe, …\bin\git.exe or …\mingw64\bin\git.exe: sh is one or two levels up.
             let near = git.iter().flat_map(|g| g.ancestors().skip(2).take(2));
             for root in near {

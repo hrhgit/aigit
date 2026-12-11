@@ -347,9 +347,9 @@ fn convert_queue_row(
     }
     if !is_known_f2_pair(&state, &reason) {
         let note = if state == "rejected" && reason == "main_moved" {
-            "格式 1 排队重试上限原因，格式 2 不再产生，已原样保留历史"
+            "格式 1 排队重试上限原因，现在不再产生，已原样保留历史"
         } else {
-            "未在格式 2 队列原因表中，已原样保留历史"
+            "不在现在的队列原因表中，已原样保留历史"
         };
         unmapped.push(
             json!({"entry": id, "kind": kind, "state": state, "reason": reason, "note": note}),

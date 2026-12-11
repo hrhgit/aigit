@@ -17,7 +17,7 @@
 
 回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。若主干历史里已有落这一版的记录（`trunk_landings`），在同一次写入里按改动索引 `trunk_landings_change` 查出（不扫 git 历史）：每笔仍生效的落地各发一次 `landed`；早已被撤回的不发 `landed`/`reverted`。
 
-会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`invalid`（基线不在主干带 `data: {"base","main"}`）、`submodule`（`data: {"paths"}`）、`bad_name`、`path`、`closed`、`changed`（`data: {"latest"}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`invalid`（基线不在主干带 `data: {"base","main"}`）、`submodule`（`data: {"paths"}`）、`bad_name`、`path`、`closed`、`changed`（`data: {"latest"}`）、`no_main`、`bad_ref`、`not_found`（版本提交不存在）、`git`、`db`、`io`、`nested`。
 
 ## `close`
 

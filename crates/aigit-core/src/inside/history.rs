@@ -1,5 +1,5 @@
-//! In-process reachable trunk history traversal and object completeness checks
-//! (`gix`) without spawning `git log` or `git rev-list`.
+//! In-process reachable trunk history traversal (`gix`) without spawning
+//! `git log` or `git rev-list`.
 use super::Inside;
 use crate::git::Ident;
 use crate::git::history::{StepBatch, StepCommit, build_step_batches, topo_sort_batch};

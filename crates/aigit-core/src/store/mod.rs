@@ -130,6 +130,8 @@ impl Store {
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
         store.reconcile()?;
+        // Events the opening reconcile wrote leave through this command, not a request.
+        store.ensure_events_durable()?;
         Ok(store)
     }
 

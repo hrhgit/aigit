@@ -170,9 +170,7 @@ pub(crate) fn program_identity(program: &Path) -> Option<String> {
     let found = if program.components().count() > 1 {
         Some(program.to_path_buf())
     } else {
-        let path = std::env::var_os("PATH")?;
-        let exec = std::env::var_os("GIT_EXEC_PATH").map(PathBuf::from);
-        find_program(program, &path, exec.as_deref())
+        find_on_path(program)
     }?;
     let meta = std::fs::metadata(&found).ok()?;
     let written = meta
@@ -183,22 +181,38 @@ pub(crate) fn program_identity(program: &Path) -> Option<String> {
     Some(format!("{}:{}:{written}", found.display(), meta.len()))
 }
 
-/// First `program` on `path`. Git puts its own helper directory
+/// Where `program` (a bare name) is on this process's `PATH`; see `find_program`.
+pub(crate) fn find_on_path(program: &Path) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exec = std::env::var_os("GIT_EXEC_PATH").map(PathBuf::from);
+    find_program(program, &path, exec.as_deref())
+}
+
+/// First runnable `program` in an absolute directory of `path` (an empty or
+/// relative entry means wherever the caller happens to be and is ignored, as
+/// in `find_program_with`). Git puts its own helper directory
 /// (`GIT_EXEC_PATH`) in front of `PATH` while it runs a hook or an alias,
 /// once per nesting level; those entries are skipped so the same git is found
 /// inside and outside a hook. They are used only when nothing else has it.
 fn find_program(program: &Path, path: &std::ffi::OsStr, exec: Option<&Path>) -> Option<PathBuf> {
     let names = platform::program_candidates(program);
-    let same = |dir: &Path, other: &Path| {
-        dir == other
-            || matches!(
-                (std::fs::canonicalize(dir), std::fs::canonicalize(other)),
-                (Ok(a), Ok(b)) if a == b
-            )
+    let in_dir = |dir: &Path| {
+        names
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|p| platform::runnable(p))
     };
-    let in_dir = |dir: &Path| names.iter().map(|n| dir.join(n)).find(|p| p.is_file());
-    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
-    let is_exec = |dir: &Path| exec.is_some_and(|e| !e.as_os_str().is_empty() && same(dir, e));
+    let dirs: Vec<PathBuf> = std::env::split_paths(path)
+        .filter(|d| d.is_absolute())
+        .collect();
+    let exec = exec
+        .filter(|e| !e.as_os_str().is_empty())
+        .map(|e| (e, std::fs::canonicalize(e).ok()));
+    let is_exec = |dir: &Path| {
+        exec.as_ref().is_some_and(|(e, canon)| {
+            dir == *e || canon.is_some() && std::fs::canonicalize(dir).ok() == *canon
+        })
+    };
     dirs.iter()
         .filter(|d| !is_exec(d))
         .find_map(|d| in_dir(d))
@@ -263,7 +277,7 @@ mod tests {
     fn fake_git(dir: &Path) {
         std::fs::create_dir_all(dir).unwrap();
         for name in super::platform::program_candidates(Path::new("git")) {
-            std::fs::write(dir.join(name), b"x").unwrap();
+            super::platform::write_shell_script(&dir.join(name), "").unwrap();
         }
     }
 
@@ -279,6 +293,14 @@ mod tests {
         let outside = find_program(git, &plain, None).unwrap();
         assert_eq!(find_program(git, &hooked, Some(&exec)).unwrap(), outside);
         assert!(find_program(git, &hooked, None).unwrap().starts_with(&exec));
+        // A plain file and a relative entry are not where a program is.
+        let plain_file = root.join("plain");
+        std::fs::create_dir_all(&plain_file).unwrap();
+        std::fs::write(plain_file.join("git"), b"x").unwrap();
+        let odd = std::env::join_paths([Path::new("rel"), &plain_file, &bin]).unwrap();
+        if super::platform::DEFAULT_FILE_MODE {
+            assert_eq!(find_program(git, &odd, None).unwrap(), outside);
+        }
         let only_exec = std::env::join_paths([&exec]).unwrap();
         assert!(
             find_program(git, &only_exec, Some(&exec))

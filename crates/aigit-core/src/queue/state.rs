@@ -165,7 +165,8 @@ fn settle_one_landed_in(
     landed_commit: &str,
     prev_main: Option<&str>,
 ) -> Result<bool> {
-    let old_cand: Option<String> = one(db, "SELECT candidate FROM queue WHERE id=?1", [id])?;
+    let old_cand: Option<String> =
+        one::<Option<String>>(db, "SELECT candidate FROM queue WHERE id=?1", [id])?.flatten();
     let moved = db.execute(
         "UPDATE queue
          SET outcome='landed', reason='', detail='null',

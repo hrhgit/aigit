@@ -10,9 +10,12 @@
 //! tables because those tables were the facts. In format 2 the facts were
 //! already recomputed from git on every open, so the rebuild runs at the
 //! `main` the center last saw (`last_main`). If main moved after that (a
-//! crash between the ref and the database, a ref moved by hand), the next
-//! command follows main from there through the ordinary reconcile, the one
-//! recovery path (我推的，负责人没有逐条看).
+//! crash between the ref and the database, a ref moved by hand), the
+//! ordinary reconcile follows main from there (the one recovery path): `aigit
+//! init --upgrade` runs it as it finishes, which may land queued entries as
+//! any command does. A `last_main` git no longer has (main rewritten and
+//! collected) is rebuilt from at `refs/aigit/main` instead
+//! (我推的，负责人没有逐条看).
 use super::super::MAIN;
 use super::super::db::{column, meta_get};
 use super::super::history::OldRecords;
@@ -34,7 +37,7 @@ fn has_word(list: &str, word: &str) -> bool {
 
 pub(super) struct Plan {
     /// The `main` the old tables describe: `last_main`, or `refs/aigit/main`
-    /// when the center never recorded one.
+    /// when the center never recorded one or git no longer has it.
     pub(super) recorded: String,
     before_counts: BTreeMap<String, i64>,
     meta_remove: Vec<String>,
@@ -92,15 +95,14 @@ pub(super) fn inspect(git: &Git, db: &Connection) -> Result<Plan> {
     })
 }
 
+/// Where format 2 last saw main. A `last_main` git has since pruned (main was
+/// rewritten and collected) cannot be rebuilt at; the rebuild then starts at
+/// the main reference, as a center that never recorded one would.
 fn recorded_main(git: &Git, db: &Connection) -> Result<String> {
-    if let Some(last) = meta_get(db, "last_main")? {
-        if git.rev(&last)?.as_deref() == Some(last.as_str()) {
-            return Ok(last);
-        }
-        return err(
-            "reconcile",
-            format!("库里记的 last_main（{last}）在 git 里找不到，无法按它重算落地记录"),
-        );
+    if let Some(last) = meta_get(db, "last_main")?
+        && git.rev(&last)?.as_deref() == Some(last.as_str())
+    {
+        return Ok(last);
     }
     match git.ref_commit(MAIN)? {
         Some(main) => Ok(main),
@@ -121,8 +123,22 @@ pub(super) fn apply(tx: &Connection, plan: &Plan) -> Result<OldRecords> {
     if plan.drop_intent {
         tx.execute_batch("ALTER TABLE queue DROP COLUMN intent;")?;
     }
+    // Late format 2 kept landings it had not yet matched only here: keep
+    // their times too, the old landing records win where both have one.
+    let pending: Vec<(String, i64)> = if table_columns(tx, "trunk_landings")?
+        .iter()
+        .any(|c| c == "created")
+    {
+        crate::store::db::rows(tx, "SELECT main_commit, created FROM trunk_landings", [])?
+    } else {
+        Vec::new()
+    };
     tx.execute_batch("DROP TABLE IF EXISTS trunk_landings; DROP TABLE IF EXISTS trunk_positions;")?;
-    super::take_landing_records(tx)
+    let mut old = super::take_landing_records(tx)?;
+    for (commit, created) in pending {
+        old.created.entry(commit).or_insert(created);
+    }
+    Ok(old)
 }
 
 pub(super) fn report(plan: &Plan, dry_run: bool, after_counts: BTreeMap<String, i64>) -> Value {

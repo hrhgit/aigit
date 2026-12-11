@@ -180,7 +180,7 @@ pub(crate) fn enqueue_land(
         return Ok(LockedOutcome::PostPass(PostPassReply::Entry(*id)));
     }
     if let Some((main_commit, created)) = order::live_landing_of(&store.db, &change, version)? {
-        return match order::landed_entry_id(&store.db, &change, version)? {
+        return match order::landed_entry_id(&store.db, &change, &main_commit)? {
             Some(id) => Ok(LockedOutcome::Done(read_entry(store, id)?)),
             None => Ok(LockedOutcome::Done(external_landed_entry(
                 store,

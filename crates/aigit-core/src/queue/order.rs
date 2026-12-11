@@ -37,14 +37,19 @@ pub(crate) fn live_landing_of(
     landings::latest_known_live_for_version(db, change, version)
 }
 
-/// Latest `queue` entry id that landed `(change, version)`, if any.
-pub(crate) fn landed_entry_id(db: &Connection, change: &str, version: &str) -> Result<Option<i64>> {
+/// The `queue` entry whose landing is `main_commit`, if a queue entry made it
+/// (an entry settled by an earlier, since reverted landing does not count).
+pub(crate) fn landed_entry_id(
+    db: &Connection,
+    change: &str,
+    main_commit: &str,
+) -> Result<Option<i64>> {
     one(
         db,
         "SELECT id FROM queue
-         WHERE change_id=?1 AND version=?2 AND kind='land' AND outcome='landed'
+         WHERE change_id=?1 AND candidate=?2 AND kind='land' AND outcome='landed'
          ORDER BY id DESC LIMIT 1",
-        [change, version],
+        [change, main_commit],
     )
 }
 

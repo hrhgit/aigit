@@ -232,7 +232,7 @@ pub(super) fn schema_is_current(db: &Connection) -> Result<bool> {
     Ok(REQUIRED_INDEXES.iter().all(|idx| indexes.contains(*idx)))
 }
 
-/// Create any missing tables, columns, and indexes (`IF NOT EXISTS`) in one
+/// Create any missing tables and indexes (`IF NOT EXISTS`) in one
 /// atomic transaction. Writes `PRAGMA user_version` only when `write_mark` is
 /// true (`Store::init`) so read-only opens never rewrite `user_version` (R-45).
 ///

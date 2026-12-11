@@ -14,7 +14,7 @@
 
 | 错码 | 什么时候报 | `data` |
 |---|---|---|
-| `reconcile` | 核对主干时发现候选已落地但排队未结算，停止本次请求。升级时也报此码：格式 1 旧记录和主干核对不符；格式 2 库里记的 `last_main` 在 git 里找不到，或没记 `last_main` 又没有主干引用（主干挪过了 `last_main` 不报：升级在 `last_main` 上重算，下一条命令照普通核对跟上）。 | `null` |
+| `reconcile` | 核对主干时发现候选已落地但排队未结算，停止本次请求。升级时也报此码：格式 1 旧记录和主干核对不符；格式 2 库里既没有 git 里还在的 `last_main`，又没有主干引用（主干挪过了 `last_main` 不报：升级在 `last_main` 上重算，收尾时照普通核对跟上；`last_main` 已被 git 清掉的，从主干引用重算）。 | `null` |
 | `protocol` | `protocol` 不是 `2`（缺失视作 `1`，过大整数按比中心新拒） | `{"protocol":<请求值>,"oldest":2,"newest":2}` |
 | `usage` | 缺字段、顶层或嵌套字段类型不对、写了不认识的顶层参数或 `with`/`expect`/`changes.events`/`publish.dir`/`who` 键、参数组合互斥、传了已去掉的旧操作或旧参数、或改动前缀匹配多个改动 | `null`；改动前缀歧义时为 `{"candidates":[<改动号>…]}`（最多 10 个） |
 | `changed` | `expect` 条件写与现状不符（含写了不存在的提交） | 与 `expect` 同键给出当前值：`{"latest"}`、`{"queued":true}`、`{"main"}` 或 `{"version"}` |
