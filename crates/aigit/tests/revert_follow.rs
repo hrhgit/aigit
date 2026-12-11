@@ -410,3 +410,175 @@ fn v13_sync_step1_advance_then_step2_conflict_publishes_new_base() {
         "second sync must be idempotent"
     );
 }
+
+#[test]
+fn w01_intake_second_parent_skips_unrelated_first_parent_landing() {
+    let lab = Lab::new("w01-intake-second-parent");
+    let repo = lab.repo();
+    let peer = lab.connect("peer");
+    lab.quiet(&repo, &["hold", "t", "--for", "60"]);
+    lab.set_line(&repo, "f.txt", 2, "L1");
+    let p1 = lab.quiet(&repo, &["publish"]);
+    assert_eq!(
+        lab.request(
+            json!({"op":"enqueue","change":p1["status"]["change"]["id"],"version":p1["published"]})
+        )
+        .code,
+        0
+    );
+    lab.quiet(&repo, &["queue", "run"]);
+    let l1 = lab.main();
+    lab.quiet(&peer, &["revert", &l1, "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    // Merge commit C1 on main checkout (g.txt = G1-IMPORTANT) ingested as second parent of M_intake.
+    let m0 = lab.git(&repo, &["rev-parse", "HEAD"]);
+    lab.git(&repo, &["checkout", "-qb", "feat", &m0]);
+    lab.write(&repo, "g.txt", "G1-IMPORTANT\n");
+    lab.git(&repo, &["add", "g.txt"]);
+    lab.git(&repo, &["commit", "-qm", "feat G1"]);
+    lab.git(&repo, &["checkout", "-q", "main"]);
+    lab.git(&repo, &["merge", "--no-ff", "-qm", "merge C1", "feat"]);
+    let c1 = lab.git(&repo, &["rev-parse", "HEAD"]);
+
+    // Intake runs via status; FollowSteps(base=C1, main=M_intake) must skip L1 (not descending from C1).
+    let st = lab.quiet(&repo, &["status", "--no-plugins"]);
+    assert!(st["missed_landing"].is_null(), "{st}");
+    lab.quiet(&repo, &["hold", "t", "--release"]);
+    lab.quiet(&repo, &["sync"]);
+    assert_eq!(lab.read(&repo, "g.txt"), "G1-IMPORTANT\n");
+    let head = lab.git(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        lab.git_code(&repo, &["merge-base", "--is-ancestor", &c1, &head])
+            .0,
+        0
+    );
+    lab.quiet(&repo, &["land", "-m", "land after sync", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+    assert_eq!(
+        lab.git(&repo, &["show", "refs/aigit/main:g.txt"]),
+        "G1-IMPORTANT"
+    );
+}
+
+#[test]
+fn w10_post_commit_refining_own_landing_merges_cleanly() {
+    let lab = Lab::new("w10-post-commit-refine");
+    let repo = lab.repo();
+    let peer = lab.connect("peer");
+    lab.quiet(&repo, &["hold", "t", "--for", "60"]);
+    lab.set_line(&repo, "f.txt", 2, "L1");
+    let p1 = lab.quiet(&repo, &["publish"]);
+    assert_eq!(
+        lab.request(
+            json!({"op":"enqueue","change":p1["status"]["change"]["id"],"version":p1["published"]})
+        )
+        .code,
+        0
+    );
+    lab.quiet(&repo, &["queue", "run"]);
+    lab.quiet(&peer, &["sync"]);
+    lab.write(&peer, "g.txt", "peer-p1\n");
+    lab.quiet(&peer, &["land", "-m", "P1", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    lab.set_line(&repo, "f.txt", 2, "L1-refined");
+    lab.git(&repo, &["add", "f.txt"]);
+    let (rc, out) = lab.git_code(&repo, &["commit", "-m", "refine L1"]);
+    assert_eq!(rc, 0, "{out}");
+    lab.quiet(&repo, &["hold", "t", "--release"]);
+    let st = lab.quiet(&repo, &["status", "--no-plugins"]);
+    assert_ne!(st["mirror"]["state"], "conflict", "{st}");
+    assert_eq!(lab.line(&repo, "f.txt", 2), "L1-refined");
+    assert_eq!(lab.read(&repo, "g.txt"), "peer-p1\n");
+}
+
+#[test]
+fn w24_post_commit_with_missed_landing_preserves_staged_edits() {
+    let lab = Lab::new("w24-post-commit-staged");
+    let repo = lab.repo();
+    lab.write(&repo, "h.txt", "h1\nh2\nh3\nh4\nh5\nh6\nh7\nh8\nh9\nh10\n");
+    lab.git(&repo, &["add", "h.txt"]);
+    lab.git(&repo, &["commit", "-qm", "add h"]);
+    lab.quiet(&repo, &["status", "--no-plugins"]);
+    let peer = lab.connect("peer");
+    lab.quiet(&repo, &["hold", "t", "--for", "60"]);
+    lab.set_line(&repo, "f.txt", 2, "L1");
+    let p1 = lab.quiet(&repo, &["publish"]);
+    assert_eq!(
+        lab.request(
+            json!({"op":"enqueue","change":p1["status"]["change"]["id"],"version":p1["published"]})
+        )
+        .code,
+        0
+    );
+    lab.quiet(&repo, &["queue", "run"]);
+    lab.quiet(&peer, &["sync"]);
+    lab.set_line(&peer, "h.txt", 1, "P1-h1");
+    lab.quiet(&peer, &["land", "-m", "P1", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    lab.set_line(&repo, "h.txt", 10, "STAGED-h10");
+    lab.git(&repo, &["add", "h.txt"]);
+    lab.set_line(&repo, "h.txt", 9, "WT-h9");
+    lab.write(&repo, "g.txt", "only-g\n");
+    lab.git(&repo, &["commit", "g.txt", "-m", "only g"]);
+
+    let staged = lab.git(&repo, &["show", ":h.txt"]);
+    assert!(staged.contains("STAGED-h10"), "{staged}");
+    let disk = lab.read(&repo, "h.txt");
+    assert!(!disk.contains("P1-h1"), "{disk}");
+    assert!(
+        disk.contains("WT-h9") && disk.contains("STAGED-h10"),
+        "{disk}"
+    );
+}
+
+#[test]
+fn w27_follow_steps_skips_rev_list_when_all_own_landings_followed() {
+    let lab = Lab::new("w27-no-rev-list");
+    let repo = lab.repo();
+    lab.no_follow();
+    let w1 = lab.connect("w1");
+    let peer = lab.connect("peer");
+    lab.set_line(&w1, "f.txt", 2, "w1-L1");
+    lab.quiet(&w1, &["land", "-m", "L1", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+    lab.quiet(&w1, &["sync"]);
+    lab.quiet(&peer, &["sync"]);
+    lab.write(&peer, "p.txt", "peer\n");
+    lab.quiet(&peer, &["land", "-m", "P1", "--no-wait"]);
+    lab.quiet(&repo, &["queue", "run"]);
+
+    let trace = lab.root.join("trace-w27");
+    fs::create_dir_all(&trace).unwrap();
+    let r = lab.run(
+        &w1,
+        &["status", "--no-plugins"],
+        &[
+            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ("AIGIT_NO_RUNNER", "1"),
+        ],
+        None,
+    );
+    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+    let rev_lists = fs::read_dir(&trace)
+        .unwrap()
+        .map(|e| fs::read_to_string(e.unwrap().path()).unwrap())
+        .flat_map(|s| s.lines().map(str::to_string).collect::<Vec<_>>())
+        .filter(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .ok()
+                .is_some_and(|ev| {
+                    ev["event"] == "start"
+                        && ev["argv"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some("rev-list")))
+                })
+        })
+        .count();
+    assert_eq!(
+        rev_lists, 0,
+        "rev-list should not run when all own landings are already followed"
+    );
+}

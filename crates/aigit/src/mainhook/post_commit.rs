@@ -12,7 +12,7 @@ use crate::mirror::branch::{self, Advance, AdvanceOutcome, Checkout, Who};
 use crate::workdir::{
     self, TreeMove, TryOpen, WorkDir,
     apply::IndexMove,
-    follow_steps::FollowSteps,
+    follow_steps::{FollowSteps, Target},
     recover_files::{Action, MAIN_JOURNAL, WriteStep},
 };
 use aigit_core::error::{Result, err};
@@ -211,19 +211,58 @@ fn replay_chain(
     center: &Center,
     wd: &WorkDir,
     chain: &[(String, RawCommit)],
-    base_commit: &str,
+    to: &Target,
 ) -> Result<std::result::Result<String, Vec<String>>> {
-    let mut onto = base_commit.to_string();
-    let mut onto_tree = center.git.tree_of(base_commit)?;
-    for (parent, raw) in chain {
-        let merged = center.merge_trees(parent, &raw.tree, &onto_tree)?;
-        if !merged.clean() {
-            return Ok(Err(merged.conflicts));
-        }
-        onto = create_commit(&wd.git, &merged.tree, &onto, raw)?;
-        onto_tree = merged.tree;
+    let mut onto = to.commit.clone();
+    let mut onto_tree = center.git.tree_of(&to.commit)?;
+    for (idx, (parent, raw)) in chain.iter().enumerate() {
+        let next_tree = if idx == 0 {
+            let m = to.merge(center, wd.state.change.as_deref(), &raw.tree, parent)?;
+            let conflicts = workdir::strings(&m["conflicts"]);
+            if !conflicts.is_empty() {
+                return Ok(Err(conflicts));
+            }
+            m["tree"].as_str().unwrap_or(&onto_tree).to_string()
+        } else {
+            let merged = center.merge_trees(parent, &raw.tree, &onto_tree)?;
+            if !merged.clean() {
+                return Ok(Err(merged.conflicts));
+            }
+            merged.tree
+        };
+        onto = create_commit(&wd.git, &next_tree, &onto, raw)?;
+        onto_tree = next_tree;
     }
     Ok(Ok(onto))
+}
+
+/// Paths with staged index modifications that conflict with `from -> to`
+/// (i.e. `index[p] != from[p]`, `index[p] != to[p]`, and `from[p] != to[p]`),
+/// matching `git read-tree -m -u`'s refusal on staged edits (W24).
+fn staged_conflicts(center: &Center, wd: &WorkDir, from: &str, to: &str) -> Result<Vec<String>> {
+    let from_tree = center.git.tree_of(from)?;
+    let to_tree = center.git.tree_of(to)?;
+    let incoming = center.git.changed_paths(&from_tree, &to_tree)?;
+    if incoming.is_empty() {
+        return Ok(Vec::new());
+    }
+    let diff_from = wd
+        .git
+        .run(&["diff-index", "--cached", "--name-only", "-z", from])?;
+    let staged_from: std::collections::BTreeSet<&str> =
+        diff_from.split('\0').filter(|p| !p.is_empty()).collect();
+    if staged_from.is_empty() {
+        return Ok(Vec::new());
+    }
+    let diff_to = wd
+        .git
+        .run(&["diff-index", "--cached", "--name-only", "-z", to])?;
+    let staged_to: std::collections::BTreeSet<&str> =
+        diff_to.split('\0').filter(|p| !p.is_empty()).collect();
+    Ok(incoming
+        .into_iter()
+        .filter(|p| staged_from.contains(p.as_str()) && staged_to.contains(p.as_str()))
+        .collect())
 }
 
 fn advance_worktree_step(
@@ -355,7 +394,7 @@ fn replay(
     if steps.missed().is_none() {
         let mut outcome = Ok(skip("up_to_date"));
         steps.walk(fork, |_from, to| {
-            let onto = match replay_chain(center, wd, &chain, &to.commit)? {
+            let onto = match replay_chain(center, wd, &chain, to)? {
                 Ok(onto) => onto,
                 Err(conflicts) => {
                     outcome = Ok(report_conflict(conflicts));
@@ -371,13 +410,21 @@ fn replay(
     let mut cur_disk = wd.snapshot(center)?;
     let mut stopped: Option<Value> = None;
     steps.walk(fork, |from, to| {
-        let onto = match replay_chain(center, wd, &chain, &to.commit)? {
+        let onto = match replay_chain(center, wd, &chain, to)? {
             Ok(onto) => onto,
             Err(conflicts) => {
                 stopped = Some(report_conflict(conflicts));
                 return Ok(ControlFlow::Break(()));
             }
         };
+        let staged = staged_conflicts(center, wd, &cur_head, &onto)?;
+        if !staged.is_empty() {
+            let list = staged.join("、");
+            let why = format!("暂存区里有改动挡着，没有把提交接到主干后面：{list}");
+            eprintln!("aigit: {why}");
+            stopped = Some(json!({"action": "blocked", "detail": why}));
+            return Ok(ControlFlow::Break(()));
+        }
         let merged = to.merge(center, wd.state.change.as_deref(), &cur_disk, from)?;
         let conflicts = workdir::strings(&merged["conflicts"]);
         if !conflicts.is_empty() {

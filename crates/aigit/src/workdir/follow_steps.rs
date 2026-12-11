@@ -36,20 +36,18 @@ impl FollowSteps {
     ) -> Result<Self> {
         let mut missed = Vec::new();
         if base != main {
-            let own: HashMap<_, _> = history
-                .iter()
-                .flat_map(|c| items(&c["landings"]))
-                .filter_map(|l| {
-                    Some((
-                        l["main_commit"].as_str()?,
-                        (
-                            l["version"].as_str()?,
-                            l["head"].as_str().map(str::to_string),
-                        ),
-                    ))
-                })
-                .filter(|(id, _)| *id != base)
-                .collect();
+            let mut own = HashMap::new();
+            for c in history {
+                for l in items(&c["landings"]) {
+                    let (Some(id), Some(v)) = (l["main_commit"].as_str(), l["version"].as_str())
+                    else {
+                        continue;
+                    };
+                    if id != base && !own.contains_key(id) && center.git.is_ancestor(base, id)? {
+                        own.insert(id, (v, l["head"].as_str().map(str::to_string)));
+                    }
+                }
+            }
             if !own.is_empty() {
                 let range = format!("{base}..{main}");
                 let interval =

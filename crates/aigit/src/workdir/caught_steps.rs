@@ -50,12 +50,6 @@ pub(super) struct CaughtStepView {
     pub after_tree: String,
 }
 
-impl CaughtStepView {
-    /// The same step as the older `caught_up_steps` four-element array.
-    pub(super) fn row(&self) -> [&str; 4] {
-        [&self.base, &self.main, &self.before_tree, &self.after_tree]
-    }
-}
 impl WorkDir {
     pub(super) fn clear_steps(&mut self) {
         self.state.caught_up_steps.clear();

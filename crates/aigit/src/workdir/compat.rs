@@ -11,6 +11,9 @@
 //!   0.3 main-checkout journal has been consumed.
 //! - `LegacyCaughtStep`: 0.3 four-element array rows of `caught_up_steps`.
 //!   Delete together with `import_applying`.
+//! - `legacy_caught_step_rows`: JSON output compatibility emitting the 0.3
+//!   four-element `caught_up_steps` array alongside `caught_up_step_list`.
+//!   Delete once all callers (including `aigit-agent`) read only `caught_up_step_list`.
 use super::TreeMove;
 use super::WorkDir;
 use super::caught_steps::CaughtStepView;
@@ -37,6 +40,15 @@ impl LegacyCaughtStep {
             after_tree: self.0[3].clone(),
         }
     }
+}
+
+/// Emit the 0.3 four-element `caught_up_steps` JSON array from `CaughtStepView`
+/// rows. Delete once all callers read only `caught_up_step_list`.
+pub(super) fn legacy_caught_step_rows(steps: &[CaughtStepView]) -> Vec<[&str; 4]> {
+    steps
+        .iter()
+        .map(|s| [&*s.base, &*s.main, &*s.before_tree, &*s.after_tree])
+        .collect()
 }
 
 /// Turn the 0.3 `state.applying` record into a `WriteStep` journal.

@@ -469,7 +469,7 @@ fn report_listing(
         "merged": out.merged,
         "caught_up_from": notes.caught_up_from,
         "caught_up_to": notes.caught_up_to,
-        "caught_up_steps": caught_up_steps.iter().map(CaughtStepView::row).collect::<Vec<_>>(),
+        "caught_up_steps": super::compat::legacy_caught_step_rows(&caught_up_steps),
         "caught_up_step_list": caught_up_steps,
         "catch_up_error": notes.catch_up_error,
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
