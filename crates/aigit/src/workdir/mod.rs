@@ -39,7 +39,7 @@ pub(crate) mod worktree;
 
 pub use connect::{connect_command, init_command};
 pub use dirs::{close_gone, dirs};
-pub(crate) use done::after_main_checkout_ff;
+pub(crate) use done::{after_main_checkout_ff, reached_main};
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
 pub use publish::publish_only;
@@ -59,7 +59,6 @@ use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{Git, Ident};
 use aigit_core::names;
 use aigit_core::platform::{self, FileStamp, LockGuard, usable_dir};
-use scan::has_markers;
 use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -505,25 +504,28 @@ impl WorkDir {
         None
     }
 
-    /// Conflict markers must be gone before anything new is recorded.
-    pub(super) fn check_resolved(&mut self) -> Result<()> {
+    /// Conflict markers and non-text conflicts must be resolved before anything
+    /// new is recorded (W06).
+    pub(super) fn check_resolved(&mut self, center: &Center) -> Result<()> {
         if self.state.unresolved.is_empty() {
             return Ok(());
         }
         self.ensure_worktree()?;
+        let all = self.state.unresolved.clone();
         let mut left = vec![];
-        for p in &self.state.unresolved {
-            if has_markers(&self.root.join(p))? {
+        for p in &all {
+            if self.is_path_unresolved(center, p, &all)? {
                 left.push(p.clone());
             }
         }
         if left.is_empty() {
             self.state.unresolved.clear();
+            self.state.unresolved_entries.clear();
             return self.save();
         }
         let e = Error::new(
             "unresolved",
-            format!("还有 {} 个文件里的冲突标记没解，解完再运行", left.len()),
+            format!("还有 {} 个文件里的冲突没解，解完再运行", left.len()),
         );
         Err(e.with(json!({"paths": left})))
     }

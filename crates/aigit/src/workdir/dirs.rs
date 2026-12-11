@@ -1,5 +1,7 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
-use super::origin::{is_local_machine, is_strict_local_machine, read_dir_id};
+use super::origin::{
+    is_local_machine, is_strict_local_machine, is_tracked_dir, newest_attached, read_dir_id,
+};
 use super::worktree::{self, Location};
 use super::{WorkDir, ask, is_in_line, reverted_status, view};
 use crate::center::Center;
@@ -55,12 +57,11 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     let mut reports = reverted_status::Reports::new(center, by_dir.values().map(Vec::as_slice))?;
     let mut found = vec![];
     for wt in worktree::list(center)? {
+        if !is_tracked_dir(&wt.gitdir) {
+            continue;
+        }
         let id = read_dir_id(&wt.gitdir)?;
-        let state = match WorkDir::glance_gitdir(&wt.gitdir) {
-            Some(state) => state,
-            None if id.is_some() => super::State::default(),
-            None => continue,
-        };
+        let state = WorkDir::glance_gitdir(&wt.gitdir).unwrap_or_default();
         let dir = wt.root.to_string_lossy().into_owned();
         let branch = wt.branch.map(|name| {
             name.strip_prefix("refs/heads/")
@@ -71,9 +72,11 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
             .as_ref()
             .and_then(|id| by_dir.get(id))
             .map_or(&[][..], Vec::as_slice);
-        let item = history
+        let open_attached: Vec<&Value> = history
             .iter()
-            .find(|c| c["state"] == "open" && c["dir"]["attached"] == true);
+            .filter(|c| c["state"] == "open" && c["dir"]["attached"] == true)
+            .collect();
+        let item = newest_attached(&open_attached);
         let change = item.and_then(|c| c["id"].as_str());
         let title = item
             .and_then(|c| c["title"].as_str().filter(|t| !t.is_empty()))
@@ -91,11 +94,12 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
             let status = item
                 .map(|c| view::cli_dir_status(c, &main))
                 .unwrap_or(Value::Null);
-            let (reverted, total) = reports.list(center, history, Some(reverted_status::SHOWN))?;
-            entry["reverted_total"] = json!(total);
+            let rev = reports.list(center, history, Some(reverted_status::SHOWN))?;
+            entry["reverted_total"] = json!(rev.total);
+            entry["reverted_skipped"] = json!(rev.skipped);
             entry["status"] = status;
             entry["base"] = json!(base);
-            entry["reverted"] = json!(reverted);
+            entry["reverted"] = json!(rev.items);
         }
         found.push(entry);
     }
@@ -135,6 +139,26 @@ fn close_detached(center: &Center) -> Result<()> {
         return Ok(());
     }
     let ours = center.machine_id()?;
+    // When the same local directory has >1 open attached changes, keep only the
+    // newest one and close the older ones as `replaced` (W26).
+    let mut attached_by_dir: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for item in &open {
+        if item["ok"] == true
+            && is_strict_local_machine(item, &ours)
+            && item["dir"]["attached"] == true
+            && let Some(did) = item["dir"]["id"].as_str()
+        {
+            attached_by_dir.entry(did).or_default().push(item);
+        }
+    }
+    let winners: HashMap<&str, &str> = attached_by_dir
+        .into_iter()
+        .filter(|(_, list)| list.len() > 1)
+        .filter_map(|(did, list)| {
+            let id = newest_attached(&list)?.get("id")?.as_str()?;
+            Some((did, id))
+        })
+        .collect();
     let mut attempted_close = false;
     let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
     for item in &open {
@@ -157,23 +181,31 @@ fn close_detached(center: &Center) -> Result<()> {
                 "landed"
             }
         } else {
-            let Some(git_dir) = dir["git_dir"].as_str() else {
-                continue;
-            };
-            let key = (git_dir.to_string(), dir["id"].as_str().map(str::to_string));
-            let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
-                worktree::locate_gitdir(center, git_dir, id.as_deref())
-            });
-            match loc {
-                Location::Live { .. } => continue,
-                Location::Unreachable { why } => {
-                    worktree::warn_unreachable_once(
-                        &worktree::resolve_gitdir(&center.git.common, git_dir),
-                        why,
-                    );
-                    continue;
+            let duplicate = dir["id"]
+                .as_str()
+                .and_then(|did| winners.get(did))
+                .is_some_and(|winner| *winner != change);
+            if let Some(git_dir) = dir["git_dir"].as_str() {
+                let key = (git_dir.to_string(), dir["id"].as_str().map(str::to_string));
+                let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
+                    worktree::locate_gitdir(center, git_dir, id.as_deref())
+                });
+                match loc {
+                    Location::Live { .. } if duplicate => "replaced",
+                    Location::Live { .. } => continue,
+                    Location::Unreachable { why } => {
+                        worktree::warn_unreachable_once(
+                            &worktree::resolve_gitdir(&center.git.common, git_dir),
+                            why,
+                        );
+                        continue;
+                    }
+                    Location::Gone => "gone",
                 }
-                Location::Gone => "gone",
+            } else if duplicate {
+                "replaced"
+            } else {
+                continue;
             }
         };
         attempted_close = true;

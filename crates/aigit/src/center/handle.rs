@@ -115,14 +115,20 @@ impl Center {
     /// Any advisory `warnings` returned by the kernel are printed to stderr
     /// once per command/stream line while staying intact in the JSON answer.
     pub fn request(&self, req: &Value) -> Result<Value> {
-        let op = req.get("op").and_then(Value::as_str);
-        let is_read = matches!(op, Some("main" | "changes" | "events" | "queue" | "merge"));
-        if !is_read {
-            self.attached_snap.borrow_mut().take();
-            self.last_wanted.set(None);
-            self.main_cache.borrow_mut().take();
+        // Any request that may mutate state or trigger a queue landing pass
+        // (including `op: "queue"`, which runs `queue::pass` and can land
+        // queued reverts) must not keep stale same-command caches (W12).
+        if Self::request_may_write(req) {
+            self.invalidate_caches();
         }
         let ans = request::handle(&self.store, req)?;
+        // Even a read request may observe an externally advanced `main` via
+        // opening reconcile; drop stale caches whenever `main` moved.
+        if let Some(main) = ans.get("main").and_then(Value::as_str)
+            && self.cached_main_differs(main)
+        {
+            self.invalidate_caches();
+        }
         if let Some(list) = ans.get("warnings").and_then(Value::as_array) {
             let mut seen = self.seen_warnings.borrow_mut();
             for msg in list.iter().filter_map(Value::as_str) {
@@ -132,6 +138,34 @@ impl Center {
             }
         }
         Ok(ans)
+    }
+
+    fn request_may_write(req: &Value) -> bool {
+        !matches!(
+            req.get("op").and_then(Value::as_str),
+            Some("main" | "changes" | "events" | "merge")
+        )
+    }
+
+    fn invalidate_caches(&self) {
+        self.attached_snap.borrow_mut().take();
+        self.last_wanted.set(None);
+        self.main_cache.borrow_mut().take();
+    }
+
+    fn cached_main_differs(&self, main: &str) -> bool {
+        if self
+            .main_cache
+            .borrow()
+            .as_ref()
+            .is_some_and(|c| c.info.main != main)
+        {
+            return true;
+        }
+        self.attached_snap
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.main != main)
     }
 
     /// Send a protocol-v2 JSON request to the kernel.

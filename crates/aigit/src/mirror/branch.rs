@@ -136,7 +136,13 @@ pub(crate) fn advance(center: &Center, mut req: Advance<'_>) -> Result<AdvanceOu
     }
 
     match req.checkout.take() {
-        None => advance_ref_only(center, &req, seen.as_deref(), on_main_line),
+        None => advance_ref_only(
+            center,
+            &req,
+            seen.as_deref(),
+            on_main_line,
+            main_now.as_deref(),
+        ),
         Some(Checkout::Worktree {
             wd,
             record_dirty_note,
@@ -224,6 +230,7 @@ fn advance_ref_only(
     req: &Advance<'_>,
     seen: Option<&str>,
     on_main_line: bool,
+    main_now: Option<&str>,
 ) -> Result<AdvanceOutcome> {
     if req.who == Who::Follow {
         test_pause("follow");
@@ -233,7 +240,7 @@ fn advance_ref_only(
             let why = format!("有目录正在这个分支上做 git {what}，做完之前不动它");
             set_note(
                 center,
-                (req.to, req.from),
+                (main_now.unwrap_or(req.to), req.from),
                 Note {
                     kind: "blocked",
                     reason: None,
@@ -263,6 +270,7 @@ fn check_worktree_ready(
     center: &Center,
     req: &Advance<'_>,
     wd: &WorkDir,
+    main_now: Option<&str>,
 ) -> Result<Option<AdvanceOutcome>> {
     if let Some(busy) = check_live(wd) {
         return Ok(Some(busy));
@@ -273,7 +281,7 @@ fn check_worktree_ready(
         let note_why = format!("检出它的目录 {} 里{why}", wd.root.display());
         set_note(
             center,
-            (req.to, req.from),
+            (main_now.unwrap_or(req.to), req.from),
             Note {
                 kind: "blocked",
                 reason: None,
@@ -305,6 +313,7 @@ fn check_ignored_in_way(
     wd: &WorkDir,
     from_tree: &str,
     to_tree: &str,
+    main_now: Option<&str>,
 ) -> Result<Option<AdvanceOutcome>> {
     let Some(ignored) = wd.ignored_in_the_way(from_tree, to_tree)? else {
         return Ok(None);
@@ -317,7 +326,7 @@ fn check_ignored_in_way(
     if req.who == Who::Follow {
         set_note(
             center,
-            (req.to, req.from),
+            (main_now.unwrap_or(req.to), req.from),
             Note {
                 kind: "blocked",
                 reason: None,
@@ -380,7 +389,7 @@ fn apply_worktree_tree(
     if req.who == Who::Follow {
         test_pause("follow_merge");
     }
-    if let Some(early) = check_ignored_in_way(center, req, wd, from_tree, to_tree)? {
+    if let Some(early) = check_ignored_in_way(center, req, wd, from_tree, to_tree, main_now)? {
         return Ok(Some(early));
     }
     let mut pending = worktree_step(req, from_tree, to_tree, main_now, WritePhase::Writing);
@@ -443,7 +452,7 @@ fn advance_worktree(
     on_main_line: bool,
     main_now: Option<&str>,
 ) -> Result<AdvanceOutcome> {
-    if let Some(early) = check_worktree_ready(center, req, wd)? {
+    if let Some(early) = check_worktree_ready(center, req, wd, main_now)? {
         return Ok(early);
     }
     let from_tree = center.git.tree_of(req.from)?;

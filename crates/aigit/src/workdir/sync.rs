@@ -28,7 +28,7 @@ pub fn sync(
         ensure_intake_synced(center, wd)?;
     }
     wd.settle_follow(center, Who::User)?;
-    wd.check_resolved()?;
+    wd.check_resolved(center)?;
     wd.enlist()?;
     wd.save_if_dirty()?;
     let mut out = Outcome::default();
@@ -307,19 +307,24 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
     {
         return Err(e);
     }
-    wd.end_abandon(Vec::new())?;
+    wd.end_abandon(center, &plan.main_tree, Vec::new())?;
     wd.clear_write_step()?;
     Ok(json!({"abandoned": change, "backup": backup, "main": plan.main}))
 }
 
 impl WorkDir {
-    pub(super) fn end_abandon(&mut self, unresolved: Vec<String>) -> Result<()> {
+    pub(super) fn end_abandon(
+        &mut self,
+        center: &Center,
+        merged_tree: &str,
+        unresolved: Vec<String>,
+    ) -> Result<()> {
         self.forget();
         self.clear_steps();
         self.state.last_landed = None;
         self.state.catch_up_error.clear();
         self.state.merging = None;
-        self.state.unresolved = unresolved;
+        self.set_unresolved(center, merged_tree, unresolved)?;
         self.save()
     }
 }

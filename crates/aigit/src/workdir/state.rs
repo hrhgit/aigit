@@ -4,12 +4,12 @@
 //!
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
-use super::origin::{dir_id, open_for_dir, open_for_dir_fresh};
-use super::scan::has_markers;
+use super::origin::{dir_id, ensure_dir_id, newest_attached, open_for_dir, open_for_dir_fresh};
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -48,8 +48,11 @@ pub struct State {
     /// (`aigit.followCommand`), and nobody has looked yet whether it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub following: Option<Following>,
-    /// Files that were left with conflict markers.
+    /// Files that were left with conflict markers or non-text conflicts.
     pub unresolved: Vec<String>,
+    /// `<mode>:<oid>` left on disk for non-marker conflicts (symlink/binary, W06).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unresolved_entries: BTreeMap<String, String>,
     /// Events up to here have been shown.
     pub cursor: i64,
     /// Main was brought in here while no command was running here (`catch_up`),
@@ -294,6 +297,7 @@ impl WorkDir {
 
     /// From now on this is a work directory of ours.
     pub fn enlist(&self) -> Result<()> {
+        ensure_dir_id(&self.gitdir)?;
         if self.gitdir.join(STATE).is_file() {
             return Ok(());
         }
@@ -358,7 +362,7 @@ impl WorkDir {
             .iter()
             .filter(|item| item["dir"]["attached"] == true)
             .collect();
-        if let [center_item] = attached.as_slice()
+        if let Some(center_item) = newest_attached(&attached)
             && let Some(center_change) = center_item["id"].as_str()
         {
             if self.state.change.as_deref() != Some(center_change) {
@@ -466,9 +470,16 @@ impl WorkDir {
             super::worktree::Location::Live { .. }
         ) {
             self.state.merging = None;
+            let all = self.state.unresolved.clone();
+            let kept: Vec<String> = all
+                .iter()
+                .filter(|p| self.is_path_unresolved(center, p, &all).unwrap_or(true))
+                .cloned()
+                .collect();
+            self.state.unresolved = kept;
             self.state
-                .unresolved
-                .retain(|p| has_markers(&self.root.join(p)).unwrap_or(true));
+                .unresolved_entries
+                .retain(|k, _| self.state.unresolved.contains(k));
             self.state_dirty.set(true);
         }
         Ok(())

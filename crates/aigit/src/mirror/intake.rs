@@ -156,6 +156,7 @@ fn run_core_advance(
     main: &str,
     branch: &str,
     seen: Option<&str>,
+    wd: Option<&mut crate::workdir::WorkDir>,
 ) -> Result<Looked> {
     let msg = format!("aigit: 并入分支 {} 上的提交", center.main_branch);
     let req = json!({
@@ -191,8 +192,12 @@ fn run_core_advance(
                     let _ = forget_note(center);
                 }
             }
-            let behind =
-                (still_on_branch && new_main != branch).then(|| (new_main, branch.to_string()));
+            let behind = (still_on_branch && new_main != branch)
+                .then(|| (new_main.clone(), branch.to_string()));
+            if still_on_branch && new_main == branch {
+                close_main_checkout_at_trunk(center, wd, &new_main);
+            }
+            crate::workdir::close_gone(center);
             Ok(Looked { behind })
         }
         Err(e) if e.code == "conflict" => {
@@ -216,6 +221,29 @@ fn run_core_advance(
     }
 }
 
+/// Close a clean main checkout's attached change once `intake` has moved
+/// `refs/aigit/main` to match its `HEAD` (W13).
+fn close_main_checkout_at_trunk(
+    center: &Center,
+    wd: Option<&mut crate::workdir::WorkDir>,
+    new_main: &str,
+) {
+    if let Some(wd) = wd {
+        let _ = crate::workdir::reached_main(center, wd, None, new_main, true);
+        return;
+    }
+    let Ok(crate::workdir::worktree::CheckedOut::Live(wt)) =
+        crate::workdir::worktree::checked_out(center, &super::state::branch_ref(center))
+    else {
+        return;
+    };
+    if let Ok(crate::workdir::TryOpen::Free(mut main_wd)) =
+        crate::workdir::WorkDir::try_open_at(center, wt.root, wt.gitdir)
+    {
+        let _ = crate::workdir::reached_main(center, &mut main_wd, None, new_main, true);
+    }
+}
+
 /// Run intake once (non-blocking when `!wait`). When `fetch_attached` is true
 /// and `branch_seen == branch` (the hot path), coalesces reading `refs/aigit/main`
 /// with `close_gone`'s `op: "changes"` (`attached: true`) outside `branch.lock`.
@@ -226,7 +254,7 @@ pub(super) fn take_in(
     defer_rewrite: bool,
     fetch_attached: bool,
     readonly: bool,
-    wd: Option<&mut crate::workdir::WorkDir>,
+    mut wd: Option<&mut crate::workdir::WorkDir>,
 ) -> Result<Option<Looked>> {
     if readonly
         && center
@@ -240,7 +268,7 @@ pub(super) fn take_in(
         let Some(_turn) = branch_lock(center, wait)? else {
             return Ok(None);
         };
-        if let Err(e) = journal::recover(center, wd) {
+        if let Err(e) = journal::recover(center, wd.as_deref_mut()) {
             eprintln!("aigit: 主检出更新未完成，下次重试：{}", e.message);
             return Ok(None);
         }
@@ -265,7 +293,7 @@ pub(super) fn take_in(
             }
         }
         IntakeStep::Advance { main, branch, seen } => {
-            run_core_advance(center, &main, &branch, seen.as_deref())?
+            run_core_advance(center, &main, &branch, seen.as_deref(), wd)?
         }
     };
     Ok(Some(looked))

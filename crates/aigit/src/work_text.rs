@@ -255,33 +255,42 @@ fn text_of(r: &Value, with_reverted: bool) -> String {
 /// there are when the list stops short of `reverted_total`.
 fn reverted_lines(r: &Value) -> Vec<String> {
     let listed: Vec<&Value> = items(&r["reverted"]).collect();
-    if listed.is_empty() {
+    let skipped = r["reverted_skipped"].as_u64().unwrap_or(0);
+    if listed.is_empty() && skipped == 0 {
         return vec![];
     }
-    let mut lines = vec!["这个目录被撤回的落地（最新的撤回在前）：".to_string()];
-    for row in &listed {
-        let title = match s(&row["title"]).trim() {
-            "" => format!("落地 {}", short(&row["landing"])),
-            title => format!("“{title}”（落地 {}）", short(&row["landing"])),
-        };
-        let reason = match s(&row["reason"]).lines().next() {
-            Some(said) if row["default_reason"] != true && !said.trim().is_empty() => {
-                format!("：{said}")
-            }
-            _ => String::new(),
-        };
-        let files = paths(&row["files"]);
-        lines.push(format!(
-            "  {title} 被 {} 撤回{reason}。改到的文件：{files}",
-            short(&row["revert_commit"])
-        ));
+    let mut lines = Vec::new();
+    if !listed.is_empty() {
+        lines.push("这个目录被撤回的落地（最新的撤回在前）：".to_string());
+        for row in &listed {
+            let title = match s(&row["title"]).trim() {
+                "" => format!("落地 {}", short(&row["landing"])),
+                title => format!("“{title}”（落地 {}）", short(&row["landing"])),
+            };
+            let reason = match s(&row["reason"]).lines().next() {
+                Some(said) if row["default_reason"] != true && !said.trim().is_empty() => {
+                    format!("：{said}")
+                }
+                _ => String::new(),
+            };
+            let files = paths(&row["files"]);
+            lines.push(format!(
+                "  {title} 被 {} 撤回{reason}。改到的文件：{files}",
+                short(&row["revert_commit"])
+            ));
+        }
+        let more = r["reverted_total"]
+            .as_u64()
+            .map_or(0, |total| total.saturating_sub(listed.len() as u64));
+        if more > 0 {
+            lines.push(format!(
+                "另有 {more} 次，用 aigit status --all-reverted 看全部。"
+            ));
+        }
     }
-    let more = r["reverted_total"]
-        .as_u64()
-        .map_or(0, |total| total.saturating_sub(listed.len() as u64));
-    if more > 0 {
+    if skipped > 0 {
         lines.push(format!(
-            "另有 {more} 次，用 aigit status --all-reverted 看全部。"
+            "另有 {skipped} 条撤回记录的目标提交找不到，已跳过。"
         ));
     }
     lines

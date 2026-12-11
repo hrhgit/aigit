@@ -16,6 +16,7 @@ pub(super) struct VersionMeta {
     pub base: String,
     pub head: Option<String>,
     pub agent: Option<String>,
+    pub machine_id: Option<String>,
 }
 
 /// One change's state, title, latest labels, and recorded versions in sequence
@@ -31,16 +32,36 @@ pub(super) struct ChangeVersions {
 }
 
 impl ChangeVersions {
-    /// Which version the files here were made from, when this directory lost
-    /// its record: the one with the same tree (and base), else the version of
-    /// the newest landing this directory has already followed (its base
-    /// contains it), else the first.
+    /// Which version the files here were made from when this directory lost
+    /// `aigit-work.json`: prefer the newest version published by this directory
+    /// itself (`head` set and matching `machine_id`) so discarded or edited own
+    /// versions are never resurrected or falsely conflicted (W04); if newer
+    /// collaborator versions follow it, match exact tree among them first.
     pub(super) fn own_version(
         &self,
         center: &Center,
         tree: &str,
         base: &str,
+        our_machine_id: &str,
     ) -> Result<Option<&VersionMeta>> {
+        if let Some(own_idx) = self
+            .versions
+            .iter()
+            .rposition(|v| v.head.is_some() && v.machine_id.as_deref() == Some(our_machine_id))
+        {
+            let tail = &self.versions[own_idx..];
+            if tail.len() > 1 {
+                let by_tree = tail
+                    .iter()
+                    .rev()
+                    .find(|v| v.tree == tree && v.base == base)
+                    .or_else(|| tail.iter().rev().find(|v| v.tree == tree));
+                if by_tree.is_some() {
+                    return Ok(by_tree);
+                }
+            }
+            return Ok(Some(&self.versions[own_idx]));
+        }
         let by_tree = (self.versions.iter().rev())
             .find(|v| v.tree == tree && v.base == base)
             .or_else(|| self.versions.iter().rev().find(|v| v.tree == tree));
@@ -64,6 +85,7 @@ fn parse_change_versions(item: &Value, with_versions: bool) -> ChangeVersions {
             base: v["base"].as_str().unwrap_or("").to_string(),
             head: v["head"].as_str().map(str::to_string),
             agent: v["who"]["agent"].as_str().map(str::to_string),
+            machine_id: v["who"]["machine_id"].as_str().map(str::to_string),
         }
     };
     let versions = if with_versions {
@@ -168,7 +190,8 @@ impl WorkDir {
         if cv.state != "open" || cv.versions.is_empty() {
             return Ok(());
         }
-        if let Some(matched) = cv.own_version(center, tree, base)? {
+        let ours = center.machine_id()?;
+        if let Some(matched) = cv.own_version(center, tree, base, &ours)? {
             self.note_meta(matched)?;
         }
         Ok(())
@@ -245,12 +268,12 @@ impl WorkDir {
             }
             return Ok((Adopt::No, None));
         };
-        if self.state.last_version.is_none()
-            && cv.state == "open"
-            && let Some(matched) = cv.own_version(center, tree, base)?
-        {
-            let matched = matched.clone();
-            self.note_meta(&matched)?;
+        if self.state.last_version.is_none() && cv.state == "open" {
+            let ours = center.machine_id()?;
+            if let Some(matched) = cv.own_version(center, tree, base, &ours)? {
+                let matched = matched.clone();
+                self.note_meta(&matched)?;
+            }
         }
         if cv.state != "open" {
             // Closed mid-flight: handled in the single closed handler inside `publish`.
@@ -302,12 +325,13 @@ impl WorkDir {
         }
         let taken = Taken::from(latest);
         let merging = (!center.git.is_ancestor(&latest.base, base)?).then(|| latest.base.clone());
-        self.write_adopted(tree, &merged.tree, merged.conflicts, taken, merging)?;
+        self.write_adopted(center, tree, &merged.tree, merged.conflicts, taken, merging)?;
         Ok((Adopt::Done(merged.tree), None))
     }
 
     fn write_adopted(
         &mut self,
+        center: &Center,
         from_tree: &str,
         to_tree: &str,
         conflicts: Vec<String>,
@@ -336,7 +360,7 @@ impl WorkDir {
         if let Some(main) = merging {
             self.merging_in(main, false)?;
         }
-        self.state.unresolved = conflicts;
+        self.set_unresolved(center, to_tree, conflicts)?;
         self.note_taken(&taken)?;
         self.clear_write_step()
     }

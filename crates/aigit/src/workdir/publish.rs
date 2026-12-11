@@ -325,7 +325,7 @@ pub fn publish_only(
     if wd.settle_follow(center, Who::User)? == FollowOutcome::Aborted {
         return err("stale_follow", STALE_FOLLOW);
     }
-    wd.check_resolved()?;
+    wd.check_resolved(center)?;
     wd.save_if_dirty()?;
     let main = center.main_info(true)?.main;
     let base = wd.base_against(center, &main)?;

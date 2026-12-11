@@ -1,9 +1,80 @@
 //! Worktree file scanning utilities: conflict-marker inspection, subtree listing,
 //! and test-only concurrent edit hook.
+use aigit_core::Git;
 use aigit_core::error::{Result, err};
+use aigit_core::platform;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
+
+/// Whether `path` is a relocated file/dir collision sidecar (`<prefix>~<hex>`).
+pub(super) fn is_collision_sidecar(path: &str) -> bool {
+    collision_prefix(path).is_some()
+}
+
+fn collision_prefix(path: &str) -> Option<&str> {
+    let (prefix, hex) = path.rsplit_once('~')?;
+    (!prefix.is_empty() && hex.len() >= 7 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(prefix)
+}
+
+/// If `path` is paired with a file/dir collision sidecar in `all`, return that sidecar path.
+pub(super) fn paired_sidecar<'a>(path: &str, all: &'a [String]) -> Option<&'a str> {
+    all.iter().find_map(|cand| {
+        let prefix = collision_prefix(cand)?;
+        (path == prefix
+            || (path.starts_with(prefix) && path.as_bytes().get(prefix.len()) == Some(&b'/')))
+        .then_some(cand.as_str())
+    })
+}
+
+/// Whether `path` on disk still matches the recorded non-text conflict entry
+/// (`"<mode>:<oid>"`), meaning the author has not modified or deleted it yet (W06).
+pub(super) fn entry_matches_disk(git: &Git, path: &Path, spec: &str) -> Result<bool> {
+    let Some((mode, oid)) = spec.split_once(':') else {
+        return Ok(false);
+    };
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return err(
+                "worktree_missing",
+                format!("无法读取冲突文件 {}：{e}（保留冲突状态）", path.display()),
+            );
+        }
+    };
+    let disk_bytes = if mode == "120000" {
+        if !meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        let target = fs::read_link(path)?;
+        platform::path_bytes(target.as_os_str())?
+    } else {
+        if !meta.is_file() {
+            return Ok(false);
+        }
+        fs::read(path)?
+    };
+    let out = git.exec_bytes(&["cat-file", "blob", oid], &[], None)?;
+    if out.code != 0 {
+        return Ok(false);
+    }
+    Ok(disk_bytes == out.stdout)
+}
+
+/// Whether `path` still exists on disk (used for `fd~<oid>` collision sidecars).
+pub(super) fn path_exists_on_disk(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => err(
+            "worktree_missing",
+            format!("无法读取冲突文件 {}：{e}（保留冲突状态）", path.display()),
+        ),
+    }
+}
 
 /// Whether `path` still contains conflict markers.
 /// - `NotFound` -> `Ok(false)` (the file was deleted)
@@ -75,5 +146,71 @@ pub(super) fn files_below(
             }
             Err(_) => {}
         }
+    }
+}
+
+impl super::WorkDir {
+    /// Record unresolved conflict paths and snapshot `<mode>:<oid>` for non-marker
+    /// conflicts (symlinks, binary, modify-delete) so `check_resolved` does not
+    /// silently clear untouched non-text conflicts (W06).
+    pub(super) fn set_unresolved(
+        &mut self,
+        center: &crate::center::Center,
+        merged_tree: &str,
+        conflicts: Vec<String>,
+    ) -> Result<()> {
+        self.state.unresolved_entries.clear();
+        if !conflicts.is_empty() {
+            let mut editor = aigit_core::TreeEditor::new(&center.git);
+            for p in &conflicts {
+                if is_collision_sidecar(p) || paired_sidecar(p, &conflicts).is_some() {
+                    continue;
+                }
+                let Ok(Some(aigit_core::ExistingEntry::File { mode, oid })) =
+                    editor.lookup(merged_tree, p.as_bytes())
+                else {
+                    continue;
+                };
+                if mode == aigit_core::TreeMode::Link
+                    || !has_markers(&self.root.join(p)).unwrap_or(false)
+                {
+                    let octal = match mode {
+                        aigit_core::TreeMode::Link => "120000",
+                        aigit_core::TreeMode::BlobExecutable => "100755",
+                        aigit_core::TreeMode::Blob => "100644",
+                        aigit_core::TreeMode::Commit => "160000",
+                    };
+                    self.state
+                        .unresolved_entries
+                        .insert(p.clone(), format!("{octal}:{oid}"));
+                }
+            }
+        }
+        self.state.unresolved = conflicts;
+        Ok(())
+    }
+
+    pub(super) fn is_path_unresolved(
+        &self,
+        center: &crate::center::Center,
+        path: &str,
+        all: &[String],
+    ) -> Result<bool> {
+        let full = self.root.join(path);
+        if is_collision_sidecar(path) {
+            return path_exists_on_disk(&full);
+        }
+        if let Some(sidecar) = paired_sidecar(path, all)
+            && path_exists_on_disk(&self.root.join(sidecar))?
+        {
+            return Ok(true);
+        }
+        if has_markers(&full)? {
+            return Ok(true);
+        }
+        if let Some(spec) = self.state.unresolved_entries.get(path) {
+            return entry_matches_disk(&center.git, &full, spec);
+        }
+        Ok(false)
     }
 }

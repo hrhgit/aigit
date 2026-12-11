@@ -64,7 +64,7 @@ pub fn status_command(
                 "queue": queue["entries"],
                 "status": Value::Null,
                 "unfinished_write": false,
-                "reverted": [], "reverted_total":0,"missed_landing":null,
+                "reverted": [], "reverted_total": 0, "reverted_skipped": 0, "missed_landing": null,
                 "events": [],
             });
             (r, center.git.common.clone())
@@ -447,11 +447,11 @@ fn report_listing(
     let base = wd.base_against(center, &main)?;
     let history = reverted_status::history(center, &wd.gitdir)?;
     let steps = super::follow_steps::FollowSteps::from_history(center, &history, &base, &main)?;
-    let (reverted_list, reverted_total) = reverted_status::Reports::new(
+    let rev = reverted_status::Reports::new(center, std::iter::once(history.as_slice()))?.list(
         center,
-        std::iter::once(history.as_slice()),
-    )?
-    .list(center, &history, reverted_limit)?;
+        &history,
+        reverted_limit,
+    )?;
     let caught_up_steps = caught_steps(center, wd, mode)?;
     let notes = compute_notes(&history, wd, change.is_some(), &main, base == main, mode);
     if mode != ReportMode::Status {
@@ -490,7 +490,7 @@ fn report_listing(
         "last_landed": notes.last_landed,
         "commits_under_catch_up": under_catch_up,
         "status": status,
-        "reverted": reverted_list, "reverted_total":reverted_total,
+        "reverted": rev.items, "reverted_total": rev.total, "reverted_skipped": rev.skipped,
         "events": events,
     }))
 }

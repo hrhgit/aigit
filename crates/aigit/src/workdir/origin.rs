@@ -25,6 +25,40 @@ pub(super) fn read_dir_id(gitdir: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Create `aigit-dir-id` if absent and return the directory's persistent id.
+pub(super) fn ensure_dir_id(gitdir: &Path) -> Result<String> {
+    if let Some(id) = read_dir_id(gitdir)? {
+        return Ok(id);
+    }
+    let id = names::new_id()?;
+    let tmp = gitdir.join(format!("{DIR_ID}.tmp"));
+    fs::write(&tmp, &id)?;
+    fs::rename(&tmp, gitdir.join(DIR_ID))?;
+    Ok(id)
+}
+
+/// Whether `gitdir` belongs to an aigit-managed work directory: checked
+/// primarily by `aigit-dir-id` (with `aigit-work.json` fallback for legacy
+/// directories) so deleting or corrupting `aigit-work.json` never drops it
+/// from `aigit dirs` or `spread` (W14, W26).
+pub(super) fn is_tracked_dir(gitdir: &Path) -> bool {
+    dir_id(gitdir).is_some() || gitdir.join(super::state::STATE).is_file()
+}
+
+/// Ordering key for open attached changes of the same directory: newest wins.
+pub(super) fn attached_order_key(item: &Value) -> (i64, i64, &str) {
+    (
+        item["opened_seq"].as_i64().unwrap_or(0),
+        item["created"].as_i64().unwrap_or(0),
+        item["id"].as_str().unwrap_or(""),
+    )
+}
+
+/// Pick the newest open attached change among `items` (W26).
+pub(super) fn newest_attached<'a>(items: &[&'a Value]) -> Option<&'a Value> {
+    items.iter().copied().max_by_key(|c| attached_order_key(c))
+}
+
 /// Whether `item`'s recorded `dir.machine` belongs to this machine (missing or
 /// empty machine counts as local for legacy/minimal center records).
 pub(super) fn is_local_machine(item: &Value, machine: &str) -> bool {
@@ -107,16 +141,7 @@ impl WorkDir {
     /// Build the `dir` origin object sent to the kernel along with `publish`:
     /// machine, worktree path, git directory (relative to common dir), and id.
     pub(super) fn own(&self, center: &Center) -> Result<Value> {
-        let id = match read_dir_id(&self.gitdir)? {
-            Some(id) => id,
-            None => {
-                let id = names::new_id()?;
-                let tmp = self.gitdir.join(format!("{DIR_ID}.tmp"));
-                fs::write(&tmp, &id)?;
-                fs::rename(&tmp, self.gitdir.join(DIR_ID))?;
-                id
-            }
-        };
+        let id = ensure_dir_id(&self.gitdir)?;
         let dir = match self.gitdir.strip_prefix(&center.git.common) {
             Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
             Ok(rel) => rel.to_string_lossy().into_owned(),

@@ -78,6 +78,7 @@ fn connect_existing(center: &Center, wt: Worktree) -> Result<(Value, String)> {
         .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b).to_string());
     let already_connected = wd.is_enlisted();
     let text = if already_connected {
+        super::origin::ensure_dir_id(&wd.gitdir)?;
         format!("工作目录 {target} 已接上")
     } else {
         wd.enlist()?;

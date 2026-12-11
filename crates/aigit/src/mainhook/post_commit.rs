@@ -473,7 +473,9 @@ fn replay(
 fn try_run(dir: &Path) -> Result<Value> {
     let center = Center::discover(dir)?;
     workdir::close_gone(&center);
-    replay_if_needed(&center, dir)
+    let res = replay_if_needed(&center, dir)?;
+    workdir::close_gone(&center);
+    Ok(res)
 }
 
 fn replay_if_needed(center: &Center, dir: &Path) -> Result<Value> {
@@ -505,7 +507,7 @@ fn replay_if_needed(center: &Center, dir: &Path) -> Result<Value> {
     let TryOpen::Free(mut wd) = WorkDir::try_open_at(center, root, gitdir)? else {
         return Ok(skip("workdir_busy"));
     };
-    let Some(_branch_turn) = branch::branch_lock(center, false)? else {
+    let Some(branch_turn) = branch::branch_lock(center, false)? else {
         return Ok(skip("locked"));
     };
     journal::recover(center, Some(&mut wd))?;
@@ -537,7 +539,12 @@ fn replay_if_needed(center: &Center, dir: &Path) -> Result<Value> {
     let Some(fork) = rebase_fork(center, parent, &head, &main, seen.as_deref())? else {
         return Ok(skip("up_to_date"));
     };
-    replay(center, &mut wd, &wanted_branch, &head, &fork, &main)
+    let out = replay(center, &mut wd, &wanted_branch, &head, &fork, &main)?;
+    drop(branch_turn);
+    if out["action"] == "rebased" {
+        let _ = workdir::reached_main(center, &mut wd, None, &main, true);
+    }
+    Ok(out)
 }
 
 /// Entry point for `aigit main-hook`. Never fails loudly: the git commit is

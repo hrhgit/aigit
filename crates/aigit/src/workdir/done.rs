@@ -11,7 +11,7 @@ use aigit_core::platform::{failpoint, test_pause};
 use serde_json::json;
 
 /// What `reached_main` / `end_if_done` closed, for callers that report or remember it.
-pub(super) struct ClosedChange {
+pub(crate) struct ClosedChange {
     pub change: String,
     pub reason: String,
     pub title: String,
@@ -93,7 +93,7 @@ fn end_if_done(
 
 /// Single post-catch-up tail called AFTER a directory's baseline has moved to `main`:
 /// closes an attached change when done and remembers its live landing.
-pub(super) fn reached_main(
+pub(crate) fn reached_main(
     center: &Center,
     wd: &mut WorkDir,
     tree: Option<&str>,

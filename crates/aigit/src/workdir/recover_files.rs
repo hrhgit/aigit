@@ -71,20 +71,15 @@ pub(crate) struct Taken {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
-    /// Main checkout fast-forward (`read-tree -m -u`), then the branch moves.
     Follow,
-    /// Main checkout rebase of plain commits (`post-commit`), then the branch moves.
     Replay,
-    /// Worktree merge of main; HEAD moves in `finalize`.
     Merge {
         follow_base: Option<String>,
         conflicts: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         commit_base: Option<String>,
     },
-    /// `aigit abandon`: files, index and HEAD go to main.
     Abandon,
-    /// `adopt`: another writer's version of this change goes into the files.
     Adopt {
         version: Taken,
         conflicts: Vec<String>,
@@ -185,7 +180,7 @@ impl WriteStep {
     fn finish_moved_head_state(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
         if matches!(self.action, Action::Abandon) && self.phase == WritePhase::Written {
             close_abandoned_if_open(center, wd)?;
-            return wd.end_abandon(Vec::new());
+            return wd.end_abandon(center, &self.files.to, Vec::new());
         }
         wd.refresh_merging(center)?;
         if wd
@@ -292,6 +287,7 @@ impl WriteStep {
                     self,
                     follow_base.as_deref(),
                     commit_base.clone(),
+                    tree,
                     &conflicts,
                 )?;
                 if conflicts.is_empty() {
@@ -307,7 +303,7 @@ impl WriteStep {
             Action::Follow | Action::Replay => {
                 if !conflicts.is_empty() {
                     self.rollback_index_to_from(center, wd)?;
-                    wd.begin_merge(center, self, None, None, &conflicts)?;
+                    wd.begin_merge(center, self, None, None, tree, &conflicts)?;
                     return Self::clear(path);
                 }
                 if self.move_branch(center, wd)? {
@@ -329,7 +325,7 @@ impl WriteStep {
                     wd.reset_head_and_index(center, self.branch.as_deref(), &head, &self.to)?;
                 }
                 close_abandoned_if_open(center, wd)?;
-                wd.end_abandon(conflicts)?;
+                wd.end_abandon(center, tree, conflicts)?;
             }
             Action::Adopt {
                 version, merging, ..
@@ -337,7 +333,7 @@ impl WriteStep {
                 if let Some(main) = merging {
                     wd.merging_in(main.clone(), false)?;
                 }
-                wd.state.unresolved = conflicts;
+                wd.set_unresolved(center, tree, conflicts)?;
                 wd.note_taken(version)?;
             }
         }
@@ -397,7 +393,7 @@ impl WriteStep {
             Action::Replay | Action::Adopt { .. } => Ok(()),
             Action::Abandon => {
                 close_abandoned_if_open(center, wd)?;
-                wd.end_abandon(Vec::new())
+                wd.end_abandon(center, &self.files.to, Vec::new())
             }
             Action::Merge { .. } => {
                 if let Some(m) = wd.state.merging.clone()
@@ -443,6 +439,7 @@ impl WorkDir {
         step: &WriteStep,
         base: Option<&str>,
         commit_base: Option<String>,
+        merged_tree: &str,
         conflicts: &[String],
     ) -> Result<()> {
         let main = match &step.action {
@@ -462,7 +459,7 @@ impl WorkDir {
                 .map(|base| [base.into(), step.files.from.clone(), step.files.to.clone()]),
             commit_base,
         });
-        self.state.unresolved = conflicts.to_vec();
+        self.set_unresolved(center, merged_tree, conflicts.to_vec())?;
         self.save()
     }
 
@@ -512,9 +509,14 @@ impl WorkDir {
             staged: Vec::new(),
         };
         self.write_step(&step, "merge_before_files")?;
-        self.begin_merge(center, &step, follow_base, commit_base, &conflicts)?;
-        // A conflicting merge now belongs to the author. A clean merge retains
-        // its intent until finalize has advanced the index and HEAD.
+        self.begin_merge(
+            center,
+            &step,
+            follow_base,
+            commit_base,
+            &step.files.to,
+            &conflicts,
+        )?;
         if !conflicts.is_empty() {
             self.clear_write_step()?;
         }

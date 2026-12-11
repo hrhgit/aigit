@@ -7,7 +7,7 @@
 //! counts as needing spread — "没有时当没铺过，重铺一遍" — so losing
 //! `cli/state.db` or opening a fresh center never skips spreading).
 use super::catch_up::{CatchUpOutcome, catch_up_outcome};
-use super::state::STATE;
+use super::origin::is_tracked_dir;
 use super::worktree;
 use super::{LOCK as WORK_LOCK, TryOpen, WorkDir};
 use crate::center::Center;
@@ -106,11 +106,12 @@ pub(crate) fn needs_spread_at(center: &Center, known_main: Option<&str>) -> Resu
     Ok(due(center, known_main)?.is_some())
 }
 
-/// All live enlisted worktree gitdirs under `center`.
+/// All live tracked worktree gitdirs under `center` (by `aigit-dir-id`, with
+/// `aigit-work.json` fallback, matching `aigit dirs`, W14/W26).
 pub(crate) fn enlisted_gitdirs(center: &Center) -> Result<Vec<PathBuf>> {
     Ok(worktree::list(center)?
         .into_iter()
-        .filter(|wt| wt.gitdir.join(STATE).is_file())
+        .filter(|wt| is_tracked_dir(&wt.gitdir))
         .map(|wt| wt.gitdir)
         .collect())
 }
@@ -210,11 +211,11 @@ pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
     // Pre-fetch all open changes once for this spread pass so every idle
     // worktree reuses one cached snapshot (0 extra `op: "changes"` per dir, F49).
     let worktrees = worktree::list(center)?;
-    if worktrees.iter().any(|wt| wt.gitdir.join(STATE).is_file()) {
+    if worktrees.iter().any(|wt| is_tracked_dir(&wt.gitdir)) {
         let _ = center.fetch_attached();
     }
     for wt in worktrees {
-        if !wt.gitdir.join(STATE).is_file() {
+        if !is_tracked_dir(&wt.gitdir) {
             continue;
         }
         enlisted.push(wt.gitdir.clone());

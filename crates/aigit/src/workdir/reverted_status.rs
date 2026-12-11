@@ -39,7 +39,15 @@ pub(super) fn history(center: &Center, gitdir: &Path) -> Result<Vec<Value>> {
 pub(super) struct Reports {
     /// Position in `rev-list --topo-order` output: 0 is the newest.
     rank: HashMap<String, usize>,
-    reasons: HashMap<String, (String, bool)>,
+    /// `None` when the revert commit or its `Aigit-Rollback` target commit is
+    /// missing from git so the entry is skipped without failing `status` (W15).
+    reasons: HashMap<String, Option<(String, bool)>>,
+}
+
+pub(super) struct RevertedList {
+    pub items: Vec<Value>,
+    pub total: usize,
+    pub skipped: usize,
 }
 
 /// `(change, landing, landing commit, revert commit)` for each reverted landing.
@@ -121,11 +129,21 @@ impl Reports {
         if reverted < 2 {
             return Ok(result);
         }
-        let ids: Vec<_> = candidates.iter().copied().collect();
+        let ids: Vec<_> = candidates
+            .iter()
+            .copied()
+            .filter(|id| center.git.commit_info(id).is_ok())
+            .collect();
+        if ids.len() < 2 {
+            return Ok(result);
+        }
+        let valid: BTreeSet<&str> = ids.iter().copied().collect();
         let mut query = ids.join("\n");
         for bound in lower_bounds(center, &ids)? {
-            for p in center.git.commit_info(&bound)?.parents {
-                query.push_str(&format!("\n^{p}"));
+            if let Ok(info) = center.git.commit_info(&bound) {
+                for p in info.parents {
+                    query.push_str(&format!("\n^{p}"));
+                }
             }
         }
         query.push('\n');
@@ -135,16 +153,23 @@ impl Reports {
                 .run_env(&["rev-list", "--topo-order", "--stdin"], &[], Some(&query))?;
         result.rank = order
             .lines()
-            .filter(|id| candidates.contains(id))
+            .filter(|id| valid.contains(id))
             .enumerate()
             .map(|(i, id)| (id.into(), i))
             .collect();
         Ok(result)
     }
 
-    fn reason(&mut self, center: &Center, revert: &str) -> Result<&(String, bool)> {
+    fn reason(&mut self, center: &Center, revert: &str) -> Result<Option<&(String, bool)>> {
         if !self.reasons.contains_key(revert) {
-            let undo = center.git.commit_info(revert)?;
+            let undo = match center.git.commit_info(revert) {
+                Ok(info) => info,
+                Err(e) if e.code == "not_found" => {
+                    self.reasons.insert(revert.into(), None);
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            };
             let message = undo.message.trim_end();
             let (body, trailers) = message.rsplit_once("\n\n").unwrap_or(("", message));
             let tail = trailers
@@ -159,44 +184,64 @@ impl Reports {
                 .join("\n\n");
             let default_rollback = if let Some(target) = trailers
                 .lines()
-                .find_map(|l| l.strip_prefix("Aigit-Rollback: "))
+                .find_map(|l| l.strip_prefix("Aigit-Rollback:").map(str::trim))
+                .filter(|s| !s.is_empty())
             {
+                let target_info = match center.git.commit_info(target) {
+                    Ok(info) => info,
+                    Err(e) if e.code == "not_found" => {
+                        self.reasons.insert(revert.into(), None);
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(e),
+                };
                 reason
                     == format!(
                         "退回到 {}：{}",
                         &target[..target.len().min(12)],
-                        center.git.commit_info(target)?.subject()
+                        target_info.subject()
                     )
             } else {
                 false
             };
             self.reasons
-                .insert(revert.into(), (reason, default_rollback));
+                .insert(revert.into(), Some((reason, default_rollback)));
         }
-        Ok(&self.reasons[revert])
+        Ok(self.reasons[revert].as_ref())
     }
 
     /// This directory's reverted landings, newest revert first, at most
-    /// `limit` of them (`None`: all), and how many there are in total.
+    /// `limit` of them (`None`: all), how many valid entries exist in total,
+    /// and how many were skipped because their target commit was missing (W15).
     pub(super) fn list(
         &mut self,
         center: &Center,
         history: &[Value],
         limit: Option<usize>,
-    ) -> Result<(Vec<Value>, usize)> {
+    ) -> Result<RevertedList> {
         let mut rows: Vec<_> = rows(history).collect();
-        let total = rows.len();
         let rank = |id: &str| self.rank.get(id).copied().unwrap_or(usize::MAX);
         rows.sort_by_key(|(_, _, landing, revert)| (rank(revert), rank(landing)));
         let mut list = Vec::new();
-        for (change, landing, commit, revert) in rows.into_iter().take(limit.unwrap_or(total)) {
-            let info = center.git.commit_info(commit)?;
-            let parent = match info.parents.first() {
-                Some(parent) => center.git.tree_of(parent)?,
-                None => center.git.empty_tree()?,
+        let mut total = 0usize;
+        let mut skipped = 0usize;
+        for (change, landing, commit, revert) in rows {
+            let info = match center.git.commit_info(commit) {
+                Ok(info) => info,
+                Err(e) if e.code == "not_found" => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(e) => return Err(e),
             };
-            let files = center.git.changed_paths(&parent, &info.tree)?;
-            let (reason, default_rollback) = self.reason(center, revert)?;
+            let Some((reason, default_rollback)) = self.reason(center, revert)? else {
+                skipped += 1;
+                continue;
+            };
+            total += 1;
+            if limit.is_some_and(|n| list.len() >= n) {
+                continue;
+            }
             let default_reason = *default_rollback
                 || default_revert_reason(
                     reason,
@@ -204,6 +249,12 @@ impl Reports {
                     change["id"].as_str().unwrap_or(""),
                     commit,
                 );
+            let reason = reason.clone();
+            let parent = match info.parents.first() {
+                Some(parent) => center.git.tree_of(parent)?,
+                None => center.git.empty_tree()?,
+            };
+            let files = center.git.changed_paths(&parent, &info.tree)?;
             list.push(json!({
                 "landing": commit,
                 "revert_commit": revert,
@@ -215,7 +266,11 @@ impl Reports {
                 "files": files,
             }));
         }
-        Ok((list, total))
+        Ok(RevertedList {
+            items: list,
+            total,
+            skipped,
+        })
     }
 }
 
