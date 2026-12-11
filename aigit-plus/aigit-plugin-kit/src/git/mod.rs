@@ -407,39 +407,63 @@ impl Git {
 pub struct WorktreeInfo {
     pub path: PathBuf,
     pub branch: Option<String>,
+    /// 是否是主检出（`git worktree list` 第一段且非裸仓）。
+    pub is_main: bool,
+    /// 是否被 `git worktree lock` 锁住。
+    pub locked: bool,
+    /// 锁定说明（`git worktree lock --reason` 填写的内容，没有时为 `None`）。
+    pub lock_reason: Option<String>,
 }
 
 /// 解析 `git worktree list --porcelain -z` 输出，跳过 `bare` 与 `prunable` 工作树。
 pub fn parse_worktrees_porcelain_z(stdout: &[u8]) -> Vec<WorktreeInfo> {
     let mut out = Vec::new();
+    let mut stanza_idx = 0usize;
     let mut cur_path: Option<PathBuf> = None;
     let mut cur_branch: Option<String> = None;
     let mut bare = false;
     let mut prunable = false;
-    let flush = |out: &mut Vec<WorktreeInfo>,
-                 path: &mut Option<PathBuf>,
-                 branch: &mut Option<String>,
-                 bare: &mut bool,
-                 prunable: &mut bool| {
+    let mut locked = false;
+    let mut lock_reason: Option<String> = None;
+    let mut flush = |stanza_idx: &mut usize,
+                     path: &mut Option<PathBuf>,
+                     branch: &mut Option<String>,
+                     bare: &mut bool,
+                     prunable: &mut bool,
+                     locked: &mut bool,
+                     lock_reason: &mut Option<String>| {
         if let Some(p) = path.take() {
             let b = branch.take();
+            let reason = lock_reason.take();
+            let is_main = *stanza_idx == 0;
+            *stanza_idx += 1;
             if !*bare && !*prunable {
-                out.push(WorktreeInfo { path: p, branch: b });
+                out.push(WorktreeInfo {
+                    path: p,
+                    branch: b,
+                    is_main,
+                    locked: *locked,
+                    lock_reason: reason,
+                });
             }
         } else {
             *branch = None;
+            *lock_reason = None;
         }
         *bare = false;
         *prunable = false;
+        *locked = false;
     };
     for rec in stdout.split(|&b| b == 0) {
         if rec.is_empty() {
             flush(
-                &mut out,
+                &mut stanza_idx,
                 &mut cur_path,
                 &mut cur_branch,
                 &mut bare,
                 &mut prunable,
+                &mut locked,
+                &mut lock_reason,
             );
             continue;
         }
@@ -452,14 +476,23 @@ pub fn parse_worktrees_porcelain_z(stdout: &[u8]) -> Vec<WorktreeInfo> {
             bare = true;
         } else if s == "prunable" || s.starts_with("prunable ") {
             prunable = true;
+        } else if s == "locked" {
+            locked = true;
+            lock_reason = None;
+        } else if let Some(reason) = s.strip_prefix("locked ") {
+            locked = true;
+            let trimmed = reason.trim();
+            lock_reason = (!trimmed.is_empty()).then(|| trimmed.to_string());
         }
     }
     flush(
-        &mut out,
+        &mut stanza_idx,
         &mut cur_path,
         &mut cur_branch,
         &mut bare,
         &mut prunable,
+        &mut locked,
+        &mut lock_reason,
     );
     out
 }

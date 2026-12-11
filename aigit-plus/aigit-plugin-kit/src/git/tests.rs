@@ -398,8 +398,8 @@ fn parse_worktrees_porcelain_z_skips_bare_and_prunable_and_keeps_special_paths()
     let raw = concat!(
         "worktree /srv/bare.git\0bare\0\0",
         "worktree /work/gone wt\0HEAD 1111\0branch refs/heads/main\0prunable gitdir file points to non-existent location\0\0",
-        "worktree /work/dir \"quoted\" space\0HEAD 2222\0branch refs/heads/main\0\0",
-        "worktree /work/detached\0HEAD 3333\0detached\0\0",
+        "worktree /work/dir \"quoted\" space\0HEAD 2222\0branch refs/heads/main\0locked\0\0",
+        "worktree /work/detached\0HEAD 3333\0detached\0locked keep me\0\0",
     );
     let list = parse_worktrees_porcelain_z(raw.as_bytes());
     assert_eq!(
@@ -408,10 +408,41 @@ fn parse_worktrees_porcelain_z_skips_bare_and_prunable_and_keeps_special_paths()
             WorktreeInfo {
                 path: PathBuf::from("/work/dir \"quoted\" space"),
                 branch: Some("refs/heads/main".to_string()),
+                is_main: false,
+                locked: true,
+                lock_reason: None,
             },
             WorktreeInfo {
                 path: PathBuf::from("/work/detached"),
                 branch: None,
+                is_main: false,
+                locked: true,
+                lock_reason: Some("keep me".to_string()),
+            },
+        ]
+    );
+
+    let normal = concat!(
+        "worktree /work/main\0HEAD 1111\0branch refs/heads/main\0\0",
+        "worktree /work/wt1\0HEAD 2222\0branch refs/heads/aigit/wt1\0\0",
+    );
+    let normal_list = parse_worktrees_porcelain_z(normal.as_bytes());
+    assert_eq!(
+        normal_list,
+        vec![
+            WorktreeInfo {
+                path: PathBuf::from("/work/main"),
+                branch: Some("refs/heads/main".to_string()),
+                is_main: true,
+                locked: false,
+                lock_reason: None,
+            },
+            WorktreeInfo {
+                path: PathBuf::from("/work/wt1"),
+                branch: Some("refs/heads/aigit/wt1".to_string()),
+                is_main: false,
+                locked: false,
+                lock_reason: None,
             },
         ]
     );
