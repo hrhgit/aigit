@@ -6,7 +6,7 @@ use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
 use crate::center::Center;
 use crate::mirror::{Who, align::ensure_intake_synced, branch::branch_ref};
 use aigit_core::error::{Result, err};
-use aigit_core::platform::{now, test_pause};
+use aigit_core::platform::{failpoint, now, test_pause};
 use serde_json::{Value, json};
 
 use super::follow_steps::FollowSteps;
@@ -305,6 +305,7 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
     };
     wd.write_step(&step, "abandon_before_files")?;
     wd.reset_head_and_index(center, plan.branch.as_deref(), &plan.head, &plan.main)?;
+    failpoint("abandon_after_ref");
     if let Some(id) = &change
         && let Err(e) = close_change(center, id, "abandoned")
         && e.code != "not_found"

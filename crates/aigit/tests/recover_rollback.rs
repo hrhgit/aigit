@@ -337,6 +337,43 @@ fn x20_abandon_crash_rolls_back_cleanly_without_half_closing_or_dirty_index() {
     assert_eq!(lab2.line(&w2, "f.txt", 2), "abandoned-staged");
 }
 
+// Abandon interrupted after the ref moved: files, index and ref are written, so
+// recovery only finishes the tail (close the change) instead of rolling the files
+// back under a HEAD that already sits on main.
+#[test]
+fn abandon_crash_after_ref_moved_finishes_instead_of_rolling_back() {
+    let lab = Lab::new("abandon-after-ref");
+    let repo = lab.repo();
+    lab.no_follow();
+    let m0 = lab.main();
+    let w1 = lab.connect("w1");
+    lab.set_line(&w1, "f.txt", 2, "c1-edit");
+    lab.git(&w1, &["add", "f.txt"]);
+    lab.git(&w1, &["commit", "-qm", "local C1"]);
+    let cid = lab.quiet(&w1, &["publish"])["status"]["change"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let cr = lab.run(
+        &w1,
+        &["abandon"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_FAILPOINT", "abandon_after_ref"),
+        ],
+        None,
+    );
+    assert_eq!(cr.code, 86);
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), m0);
+    lab.quiet(&w1, &["sync"]);
+    assert_eq!(lab.ok(&repo, &["show", &cid])["change"]["state"], "closed");
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), m0);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "2");
+    assert_eq!(lab.git(&w1, &["status", "--porcelain"]), "");
+    assert!(!gitdir(&lab, &w1).join("aigit-apply.json").exists());
+}
+
 // X32: journal stays until tail succeeds, and stays when rollback is blocked by index.lock.
 #[test]
 fn x32_tail_failure_and_blocked_rollback_preserve_journal() {

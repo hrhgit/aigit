@@ -142,6 +142,9 @@ impl WriteStep {
                     && info.parents[0] == self.from
                     && info.parents[1] == self.to)
             }
+            // The index is reset before the ref moves, so a ref at `to` means files,
+            // index and ref are all written; closing the change is the tail's job.
+            // With nothing to move (`from == to`) the reset index itself is the mark.
             Action::Abandon => {
                 let Some(entries) = self.index.as_deref() else {
                     return Ok(false);
@@ -149,8 +152,11 @@ impl WriteStep {
                 let Some(at) = self.target_commit(center, head)? else {
                     return Ok(false);
                 };
-                if at != self.to || wd.state.change.is_some() {
+                if at != self.to {
                     return Ok(false);
+                }
+                if self.from != self.to {
+                    return Ok(true);
                 }
                 wd.index_entries_settled(entries)
             }
