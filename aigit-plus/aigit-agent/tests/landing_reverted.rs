@@ -170,7 +170,8 @@ fn mid_turn_revert_speaks_at_turn_end_listing_reverted_files_only() {
     );
 }
 
-// A session ended before the revert. The next session hears it on startup.
+// W19: A session ended before the revert -> no `session_ended` alarm; stays
+// silent at next session startup and delivers once when touching the related file.
 #[test]
 fn case8_session_ended_before_revert_delivers_in_next_session() {
     let scene = Scene::new("rev-ended", &["a"]);
@@ -185,15 +186,19 @@ fn case8_session_ended_before_revert_delivers_in_next_session() {
     revert_and_deliver(&scene, &l1, "s1 改动回退");
     wait_dir_caught_up(&scene, "a");
     assert!(
-        common::alarm_kinds(&scene, "a")
+        !common::alarm_kinds(&scene, "a")
             .iter()
             .any(|k| k == "session_ended"),
-        "ended session with undelivered revert todo should raise session_ended alarm"
+        "post-SessionEnd revert is informational and must not raise session_ended alarm"
     );
 
     let start = scene.session_start("a", "s2");
-    let said = Scene::said(&start);
-    assert!(said.contains(&format!("git show {l1}")), "{start}");
+    assert!(
+        !Scene::said(&start).contains("被撤回了"),
+        "post-SessionEnd revert waits for touching related files: {start}"
+    );
+    let edit_said = Scene::said(&scene.edit("a", "s2", "f.txt", "one\ns2-work\nthree\n"));
+    assert!(edit_said.contains(&format!("git show {l1}")), "{edit_said}");
     assert!(!Scene::said(&scene.stop("a", "s2", Some(0), false)).contains("被撤回了"));
     scene.session_end("a", "s2");
     assert!(!Scene::said(&scene.session_start("a", "s3")).contains("被撤回了"));
@@ -470,8 +475,11 @@ fn v15_v27_no_last_files_interrupt_waiting_bg_and_todo_alarm_consistent() {
         "{prompt_while_bg}"
     );
 
-    // V27: undelivered revert note is a normal todo (`todo: true`) consistent with session_ended alarm.
+    // W19: once unlanded edits are discarded (`abandon`), a remaining reverted notice
+    // alone never triggers `session_ended` alarm and can be cleared with `tell --clear`.
     scene.session_end("a", "s1");
+    scene.aigit_quiet(&scene.dir("a"), &["abandon"]);
+    run_plugins(&scene);
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let revert_held = st["held"]
         .as_array()
@@ -479,14 +487,22 @@ fn v15_v27_no_last_files_interrupt_waiting_bg_and_todo_alarm_consistent() {
         .iter()
         .find(|n| n["text"].as_str().is_some_and(|t| t.contains(&l1)))
         .expect("reverted note present in status");
-    assert_eq!(
-        revert_held["todo"], true,
-        "reverted note must be a normal todo: {revert_held}"
-    );
+    let rev_key = revert_held["key"].as_str().unwrap().to_string();
     assert!(
-        common::alarm_kinds(&scene, "a")
+        !common::alarm_kinds(&scene, "a")
             .iter()
             .any(|k| k == "session_ended"),
-        "session_ended alarm must match todo:true"
+        "reverted notice alone must not raise session_ended alarm: {st}"
+    );
+    let cleared = scene.agent(&scene.dir("a"), &["tell", "--key", &rev_key, "--clear"]);
+    assert_eq!(cleared["cleared"], true, "{cleared}");
+    let st2 = scene.agent(&scene.repo, &["status", "--json"]);
+    assert!(
+        !st2["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["key"] == rev_key.as_str()),
+        "tell --clear must remove reverted notice: {st2}"
     );
 }

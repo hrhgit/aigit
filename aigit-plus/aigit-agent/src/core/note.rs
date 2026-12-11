@@ -390,7 +390,7 @@ impl DirState {
         // Changed by the step just before by this note's owner (or any agent if
         // unowned): delivered at the next step.
         self.apply_last_files_due(&mut note);
-        if self.session.ended.is_some() && !note.todo {
+        if self.session.ended.is_some() && !note.todo && !super::reverted::is_note(&note) {
             if note.from == CORE {
                 return false;
             }

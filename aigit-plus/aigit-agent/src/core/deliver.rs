@@ -29,6 +29,26 @@ use crate::contract::{HookEvent, Host, Moment, Reply};
 use aigit_plugin_kit::center::Client;
 use std::path::Path;
 
+/// Withdraw `PUBLISH_FAILED` only when the blocking condition is genuinely gone:
+/// no git operation in progress, no unfinished write journal, no unresolved
+/// conflicts, no pending merge, no missed own landing, and either this snapshot
+/// published or the directory is cleanly at `main` (W17).
+pub(super) fn maybe_withdraw_publish_failed(state: &mut DirState, snap: &Snapshot, git_busy: bool) {
+    if git_busy
+        || snap.unfinished_write
+        || !snap.unresolved.is_empty()
+        || snap.merging.is_some()
+        || snap.missed_landing.is_some()
+    {
+        return;
+    }
+    let settled = snap.published.is_some()
+        || (snap.base.is_some() && snap.base == snap.main && snap.main_conflict.is_empty());
+    if settled {
+        state.withdraw(CORE, super::turn::PUBLISH_FAILED);
+    }
+}
+
 /// Bring what is to be delivered up to date with the directory as it is now.
 pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snapshot) {
     if snap.main.is_some() {
@@ -52,9 +72,7 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
         let status_snap = Snapshot::from(&raw);
         outcome::sync_queue_alarms(state, place, &status_snap);
     }
-    if snap.missed_landing.is_none() && (snap.published.is_some() || snap.base == snap.main) {
-        state.withdraw(CORE, super::turn::PUBLISH_FAILED);
-    }
+    maybe_withdraw_publish_failed(state, snap, place.git_busy());
     caught_up(state, place, snap);
     state.inbox.stirred = None;
 }
@@ -64,6 +82,7 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
 pub struct PreparedRefresh {
     pub snapshot: Snapshot,
     pub head: Option<String>,
+    pub git_busy: bool,
     pub rejection_files: Option<Vec<String>>,
     pub queue_alarm_files: Vec<(i64, Vec<String>)>,
     pub caught_up: CaughtUpPlan,
@@ -84,6 +103,7 @@ pub fn prepare_stirred(
     let out = aigit.status().ok()?;
     let snapshot = Snapshot::from(&out);
     let head = snapshot.head.clone();
+    let git_busy = dir_place.git_busy();
     let view = snapshot.landing_view();
     let rejection_files = outcome::prefetch_failure_files(&dir_place, &view);
     let queue_alarm_files = outcome::prefetch_queue_alarm_files(&dir_place, &snapshot);
@@ -91,6 +111,7 @@ pub fn prepare_stirred(
     Some(PreparedRefresh {
         snapshot,
         head,
+        git_busy,
         rejection_files,
         queue_alarm_files,
         caught_up,
@@ -112,6 +133,7 @@ pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
         SettleAt::Boundary,
     );
     outcome::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
+    maybe_withdraw_publish_failed(state, &prepared.snapshot, prepared.git_busy);
     apply_caught_up(state, prepared.caught_up);
     state.inbox.stirred = None;
     record::observe(state, &prepared.snapshot, prepared.head);

@@ -1,7 +1,7 @@
 //! Commands for people and other plugins: `aigit agent tell`, `install`,
 //! `uninstall`. Their JSON output keeps its fields; new ones may be added.
 
-use super::note::{Note, TELL};
+use super::note::{CORE, Note, TELL};
 use super::place::Place;
 use super::run::{MAIN_REF, now};
 use super::state;
@@ -304,7 +304,10 @@ pub fn tell(cwd: &Path, args: &[String]) -> Result<Value, Value> {
     let (mut waiting, mut cleared, mut confirmed, mut checking) = (false, false, false, false);
     let mut should_wake = false;
     match parsed.form {
-        Form::Clear => cleared = state.withdraw(TELL, &key),
+        Form::Clear => {
+            cleared = state.withdraw(TELL, &key)
+                || (super::reverted::is_key(&key) && state.withdraw(CORE, &key));
+        }
         Form::Say(text) => {
             let mut note = Note::new(TELL, &key, todo, paths.clone(), text);
             if let Some((commit, tree)) = &version {

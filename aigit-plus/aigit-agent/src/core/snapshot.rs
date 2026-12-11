@@ -277,6 +277,12 @@ pub struct Snapshot {
     pub missed_landing: Option<String>,
     /// Files in conflict with main.
     pub main_conflict: Vec<String>,
+    /// Unresolved merge conflict paths from CLI (`unresolved`).
+    pub unresolved: Vec<String>,
+    /// Pending merge target (`merging`).
+    pub merging: Option<String>,
+    /// Whether the directory has an unfinished write journal (`unfinished_write`).
+    pub unfinished_write: bool,
     /// Conflicts with other open changes: the other change, paths, and `opened_seq`.
     pub peers: Vec<PeerConflict>,
     /// The change's newest landing request from the kernel (`status.queue`).
@@ -324,7 +330,7 @@ fn parse_caught_up_steps(value: &Value) -> Vec<[String; 4]> {
             return out;
         }
     }
-    serde_json::from_value(value["caught_up_steps"].clone()).unwrap_or_default()
+    super::compat::legacy_caught_up_steps(&value["caught_up_steps"])
 }
 
 impl Snapshot {
@@ -342,6 +348,9 @@ impl Snapshot {
             head: text(&value["head"]),
             caught_up_from: text(&value["caught_up_from"]),
             missed_landing: text(&value["missed_landing"]),
+            unresolved: strings(&value["unresolved"]),
+            merging: text(&value["merging"]),
+            unfinished_write: value["unfinished_write"].as_bool().unwrap_or(false),
             caught_up_steps: parse_caught_up_steps(value),
             ..Snapshot::default()
         };

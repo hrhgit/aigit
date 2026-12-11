@@ -56,6 +56,7 @@ struct TurnPlan {
     holds: HoldAction,
     land: bool,
     can_continue: bool,
+    bg_running: bool,
     idle: IdleMark,
 }
 
@@ -91,6 +92,7 @@ fn decide_turn(input: TurnInput) -> TurnPlan {
         holds,
         land: input.is_lead,
         can_continue,
+        bg_running,
         idle,
     }
 }
@@ -317,12 +319,13 @@ fn hand_over_turn<'a>(
         None => mains(owner),
         Some(agent) => owner.is_none() || owner == Some(agent) || owner == Some(MAIN),
     };
-    let bg_waiting = call.event.turn_end.as_ref().is_some_and(|t| {
-        matches!(
-            t.disposition(),
-            crate::contract::TurnDisposition::WaitingBackground
-        )
-    });
+    let bg_waiting = plan.bg_running
+        || call.event.turn_end.as_ref().is_some_and(|t| {
+            matches!(
+                t.disposition(),
+                crate::contract::TurnDisposition::WaitingBackground
+            )
+        });
     if !plan.can_continue {
         super::handover::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
         return Some((locked, Reply::Nothing));

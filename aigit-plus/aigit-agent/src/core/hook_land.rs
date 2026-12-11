@@ -49,8 +49,7 @@ pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
 ///   last one (`freed`); a failing check clears `checked_version`;
 /// - Signal 5 (idle steps): lands current version once `idle_steps >= idleSteps`.
 ///
-/// Returns paths of any newly hung/unfinished boundary `land-failed` todo so
-/// `deliver::say_read` delivers it on the commit tool call itself.
+/// Returns whether a clean commit boundary was handled on this tool call (W28).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_land_after_tool<'a>(
     call: &Call,

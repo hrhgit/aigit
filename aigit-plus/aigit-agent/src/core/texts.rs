@@ -147,11 +147,11 @@ pub fn reverted_overflow(more: usize) -> String {
     format!("另有 {more} 次撤回未列出，用 `aigit status --all-reverted` 看全部。")
 }
 
-/// Turn-end `publish --catch-up` failed: one todo telling the agent what to do,
-/// with the external/CLI error quoted below it.
+/// Turn-end `publish --catch-up` failed: quote aigit's own error and command
+/// guidance without adding a conflicting outer command (W18).
 pub fn publish_failed(error: &str) -> String {
     format!(
-        "当前目录还没跟上主干，请先按下面转述的原因处理，再运行 `aigit sync`。\n{}",
+        "当前目录没能记下这一版，请按下面转述的原因和命令处理。\n{}",
         quoted(error)
     )
 }

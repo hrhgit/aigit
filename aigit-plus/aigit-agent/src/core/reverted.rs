@@ -1,4 +1,4 @@
-//! Convert newly observed CLI facts to ordinary once-only file todos. Queuing
+//! Convert newly observed CLI facts to once-only file notices. Queuing
 //! the notes and acknowledging their revert commit are one state-file update.
 use super::{
     note::{CORE, MAIN, Note},
@@ -7,6 +7,18 @@ use super::{
     texts,
 };
 use std::collections::BTreeSet;
+
+/// Whether `key` identifies a reverted-landing notice or overflow summary.
+pub fn is_key(key: &str) -> bool {
+    key.starts_with("reverted:")
+        || key == "reverted-overflow"
+        || key.starts_with("reverted-overflow:")
+}
+
+/// Whether `note` is a core reverted-landing notice or overflow summary.
+pub fn is_note(note: &Note) -> bool {
+    note.from == CORE && is_key(&note.key)
+}
 
 fn put_without_last_files_due(state: &mut DirState, note: Note) {
     let key = note.key.clone();
@@ -24,6 +36,10 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
     let Some(previous) = state.inbox.reverted_seen.replace(current) else {
         return;
     };
+    // Reverts arriving after SessionEnd are informational file notes (`todo = false`)
+    // so they never trigger a `session_ended` alarm or decision card and wait for
+    // the next session to touch related files (W19).
+    let active_session = state.session.ended.is_none();
     let mut new_count = 0usize;
     let mut overflow_files = BTreeSet::new();
     for rev in items
@@ -37,7 +53,7 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
         let mut note = Note::new(
             CORE,
             &format!("reverted:{}:{}", rev.revert_commit, rev.landing),
-            true,
+            active_session,
             rev.files.clone(),
             text,
         );
@@ -47,21 +63,26 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
         overflow_files.extend(rev.files.iter().cloned());
         new_count += 1;
     }
-    let base_total = prev_total.unwrap_or(state.inbox.legacy_landings.len());
-    let delta = total.saturating_sub(base_total);
-    if new_count == items.len() && !items.is_empty() && delta > new_count {
-        let extra = delta - new_count;
-        let files: Vec<String> = overflow_files.into_iter().collect();
-        let mut note = Note::new(
-            CORE,
-            "reverted-overflow",
-            true,
-            files,
-            texts::reverted_overflow(extra),
-        );
-        note.once = true;
-        note.owner = Some(MAIN.into());
-        put_without_last_files_due(state, note);
+    // Start overflow counting from the migration baseline (`prev_total == None`
+    // after upgrading from format 9 emits no false overflow, W21). Each overflow
+    // batch uses its own key so consecutive batches do not overwrite each other.
+    if let Some(base_total) = prev_total {
+        let delta = total.saturating_sub(base_total);
+        if new_count == items.len() && !items.is_empty() && delta > new_count {
+            let extra = delta - new_count;
+            let files: Vec<String> = overflow_files.into_iter().collect();
+            let key = format!("reverted-overflow:{base_total}:{total}");
+            let mut note = Note::new(
+                CORE,
+                &key,
+                active_session,
+                files,
+                texts::reverted_overflow(extra),
+            );
+            note.once = true;
+            note.owner = Some(MAIN.into());
+            put_without_last_files_due(state, note);
+        }
     }
     state.inbox.legacy_landings.clear();
 }

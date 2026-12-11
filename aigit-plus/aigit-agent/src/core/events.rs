@@ -10,10 +10,11 @@
 use super::config::Config;
 use super::conflict;
 use super::events_targets::resolve_targets;
+use super::note::CORE;
 use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::run::now;
-use super::snapshot::{LandingView, strings};
+use super::snapshot::{LandingView, Snapshot, strings};
 use super::state::{self, DirState};
 use super::wake;
 use aigit_plugin_kit::center;
@@ -383,6 +384,15 @@ fn apply_events(
             SettleAt::MidTurn
         };
         outcome::settle(state, &place, view, at);
+    }
+    if state
+        .note(CORE, super::turn::PUBLISH_FAILED)
+        .is_some_and(|w| !w.finished())
+        && let Some(place) = Place::locate_at(Path::new(dir))
+        && let Ok(raw) = center::Client::new(&place.root).status()
+    {
+        let snap = Snapshot::from(&raw);
+        super::deliver::maybe_withdraw_publish_failed(state, &snap, place.git_busy());
     }
     state.inbox.event_seq = max_seq;
     Ok(())

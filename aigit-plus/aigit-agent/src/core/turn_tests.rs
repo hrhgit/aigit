@@ -16,6 +16,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
             land: true,
             can_continue: false,
+            bg_running: true,
             idle: IdleMark::Busy,
         }
     );
@@ -32,6 +33,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             holds: HoldAction::ReleaseSubtreeAll,
             land: true,
             can_continue: true,
+            bg_running: false,
             idle: IdleMark::Idle { confirmed: true },
         }
     );
@@ -48,6 +50,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
             land: true,
             can_continue: true,
+            bg_running: false,
             idle: IdleMark::Idle { confirmed: false },
         }
     );
@@ -64,6 +67,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             holds: HoldAction::ReleaseSubtreeAll,
             land: true,
             can_continue: false,
+            bg_running: false,
             idle: IdleMark::Busy,
         }
     );
@@ -81,6 +85,7 @@ fn decision_table_lead_dispositions_and_local_bg() {
             holds: HoldAction::ConfirmBackground,
             land: true,
             can_continue: false,
+            bg_running: true,
             idle: IdleMark::Busy,
         }
     );
@@ -118,6 +123,7 @@ fn decision_table_helper_and_host_bg_release_rules() {
             holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
             land: false,
             can_continue: false,
+            bg_running: true,
             idle: IdleMark::Busy,
         }
     );
@@ -134,6 +140,7 @@ fn decision_table_helper_and_host_bg_release_rules() {
             holds: HoldAction::ReleaseSubtreeAll,
             land: false,
             can_continue: true,
+            bg_running: false,
             idle: IdleMark::Busy,
         }
     );

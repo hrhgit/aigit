@@ -30,10 +30,17 @@ impl FileSpot {
     /// coalesce with `next`'s own hunks.
     pub(super) fn apply_step(&mut self, next: &StepSpot) {
         if next.spot.hunks.is_empty() {
+            // Mode-only step (`chmod +x`): keep prior hunks/text intact (W20).
+            if next.spot.text.is_empty() && next.edits.is_empty() {
+                return;
+            }
             *self = next.spot.clone();
             return;
         }
         if self.hunks.is_empty() {
+            if !matches!(self.text.as_str(), "新加的文件" | "删掉了") {
+                *self = next.spot.clone();
+            }
             return;
         }
         let mut combined = shift_hunks(&self.hunks, &next.edits);
@@ -59,10 +66,15 @@ fn shift_hunks(prior: &[FileHunk], edits: &[kit_git::DiffHunk]) -> Vec<FileHunk>
 
 fn shift_deletion_hunk(h: &FileHunk, edits: &[kit_git::DiffHunk]) -> Option<FileHunk> {
     if h.start == 0 {
-        let covered = edits.iter().any(|e| {
-            (e.old_count == 0 && e.old_start == 0) || (e.old_count > 0 && e.old_start == 1)
-        });
-        return (!covered).then(|| h.clone());
+        for e in edits {
+            if e.old_count == 0 && e.old_start == 0 {
+                return None;
+            }
+            if e.old_count > 0 && e.old_start == 1 {
+                return (e.new_count == 0).then(|| h.clone());
+            }
+        }
+        return Some(h.clone());
     }
     let mut shift: isize = 0;
     for e in edits {
@@ -77,6 +89,16 @@ fn shift_deletion_hunk(h: &FileHunk, edits: &[kit_git::DiffHunk]) -> Option<File
             if e_hi < h.start {
                 shift += e.new_count as isize - e.old_count as isize;
             } else if e.old_start <= h.start {
+                // Adjacent pure deletion covering `h.start`: move anchor to the
+                // line before `e` so `coalesce_hunks` sums both counts (W20).
+                if e.new_count == 0 {
+                    return Some(FileHunk {
+                        start: (e.old_start as isize - 1 + shift).max(0) as usize,
+                        len: 0,
+                        removed: h.removed,
+                        heading: h.heading.clone(),
+                    });
+                }
                 return None;
             } else {
                 break;
@@ -171,7 +193,7 @@ fn coalesce_hunks(mut hunks: Vec<FileHunk>) -> Vec<FileHunk> {
                     cur.len = cur_end - prev_end;
                 }
             } else if prev.len == 0 && cur.len == 0 && prev.start == cur.start {
-                prev.removed = prev.removed.max(cur.removed);
+                prev.removed = prev.removed.saturating_add(cur.removed);
                 continue;
             }
         }
@@ -276,6 +298,18 @@ fn collect_diff_entries(
                     StepSpot {
                         spot: FileSpot {
                             text: "删掉了".to_string(),
+                            hunks: Vec::new(),
+                        },
+                        edits: Vec::new(),
+                    },
+                );
+            }
+            'T' if entry.new_mode == "120000" => {
+                found.insert(
+                    entry.path,
+                    StepSpot {
+                        spot: FileSpot {
+                            text: "变成了符号链接".to_string(),
                             hunks: Vec::new(),
                         },
                         edits: Vec::new(),
