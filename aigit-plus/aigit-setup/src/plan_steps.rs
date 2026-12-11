@@ -3,6 +3,7 @@
 use crate::Result;
 use crate::config::{Plugin, ResolvedConfig};
 use crate::exclude;
+use crate::generated;
 use crate::hosts::{self, Host, HostInspection};
 use crate::on_event;
 use crate::plan::{Action, PlannedStep};
@@ -49,6 +50,21 @@ pub(crate) fn append_stale_steps(
             steps.push(PlannedStep {
                 record: rec,
                 action: Some(Action::RemoveExclude),
+                disclose_global: false,
+            });
+        }
+        if !generated::managed_patterns(git)?.is_empty() {
+            let rec = StepRecord::simple(
+                "uninstall:generated",
+                "generated_remove",
+                generated::KEY_GENERATED,
+                StepStatus::Planned,
+                "从 aigit.generated 撤掉本程序写入的宿主 hook 条目",
+            )
+            .with_affects(vec![".git/config (aigit.generated)".into()]);
+            steps.push(PlannedStep {
+                record: rec,
+                action: Some(Action::RemoveGenerated),
                 disclose_global: false,
             });
         }
@@ -146,6 +162,63 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext) -> Result<PlannedStep> {
         action: Some(Action::ApplyExclude),
         disclose_global: false,
     })
+}
+
+pub(crate) fn make_generated_step(
+    ctx: &RepoContext,
+    cfg: &ResolvedConfig,
+) -> Result<Option<PlannedStep>> {
+    let desired =
+        generated::desired_patterns_for_setup(ctx, &cfg.plugins, &cfg.dsh_profiles, false);
+    if desired.is_empty() {
+        return Ok(None);
+    }
+    let cmd = format!("写入 aigit.generated（{}）", desired.join("、"));
+    let Some(git) = &ctx.git else {
+        let rec = StepRecord::simple(
+            "generated",
+            "generated",
+            generated::KEY_GENERATED,
+            StepStatus::Planned,
+            cmd,
+        )
+        .with_affects(vec![".git/config (aigit.generated)".into()]);
+        return Ok(Some(PlannedStep {
+            record: rec,
+            action: Some(Action::ApplyGenerated(desired)),
+            disclose_global: false,
+        }));
+    };
+    let insp = generated::inspect(git, &desired)?;
+    if insp.up_to_date {
+        let rec = StepRecord::simple(
+            "generated",
+            "generated",
+            generated::KEY_GENERATED,
+            StepStatus::Skip,
+            cmd,
+        )
+        .with_affects(vec![".git/config (aigit.generated)".into()])
+        .with_note(Some("已写入，跳过".into()));
+        return Ok(Some(PlannedStep {
+            record: rec,
+            action: None,
+            disclose_global: false,
+        }));
+    }
+    let rec = StepRecord::simple(
+        "generated",
+        "generated",
+        generated::KEY_GENERATED,
+        StepStatus::Planned,
+        cmd,
+    )
+    .with_affects(vec![".git/config (aigit.generated)".into()]);
+    Ok(Some(PlannedStep {
+        record: rec,
+        action: Some(Action::ApplyGenerated(desired)),
+        disclose_global: false,
+    }))
 }
 
 pub(crate) fn make_init_step(center: &repo::CenterState, main_branch: Option<&str>) -> PlannedStep {

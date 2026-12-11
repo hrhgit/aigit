@@ -2,12 +2,13 @@
 
 use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
+use crate::generated;
 use crate::hosts::{self, HostInspection};
 use crate::notices;
 use crate::on_event;
 use crate::plan_steps::{
     add_host_install_steps, append_stale_steps, make_config_step, make_dir_hook_step,
-    make_exclude_step, make_init_step, make_plugin_install_step,
+    make_exclude_step, make_generated_step, make_init_step, make_plugin_install_step,
 };
 use crate::plugins;
 use crate::repo::{self, RepoContext};
@@ -34,9 +35,11 @@ pub(crate) enum Action {
     UninstallPlugin(Plugin),
     UnregisterDirHook,
     RemoveExclude,
+    RemoveGenerated,
     InstallPlugin(Plugin),
     RegisterDirHook,
     ApplyExclude,
+    ApplyGenerated(Vec<String>),
     InstallHost {
         insp: Box<HostInspection>,
         target_dir: Option<PathBuf>,
@@ -126,6 +129,12 @@ fn build_setup_plan(
             }
         }
         add_host_install_steps(ctx, cfg, opts.global, &mut steps);
+        if !ctx.bare
+            && !opts.global
+            && let Some(step) = make_generated_step(ctx, cfg)?
+        {
+            steps.push(step);
+        }
     }
     Ok(steps)
 }
@@ -236,6 +245,14 @@ fn run_one_action(
             let changed = exclude::remove(git).map_err(|e| (e, None))?;
             Ok((changed, None))
         }
+        Action::RemoveGenerated => {
+            let git = ctx
+                .git
+                .as_ref()
+                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
+            let changed = generated::remove(git).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
         Action::InstallPlugin(plugin) => {
             let insp = plugins::inspect_plugin(ctx, plugin).map_err(|e| (e, None))?;
             let out = plugins::install_plugin(ctx, plugin, &insp).map_err(|e| {
@@ -255,6 +272,14 @@ fn run_one_action(
                 .as_ref()
                 .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
             let changed = exclude::apply(git, ctx.project_dir()).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
+        Action::ApplyGenerated(desired) => {
+            let git = ctx
+                .git
+                .as_ref()
+                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
+            let changed = generated::apply(git, &desired).map_err(|e| (e, None))?;
             Ok((changed, None))
         }
         Action::InstallHost { insp, target_dir } => {

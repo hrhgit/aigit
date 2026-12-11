@@ -277,6 +277,20 @@ fn render_check_plugins_and_hosts(r: &CheckReport, lines: &mut Vec<String>) {
             lines.push(format!("    怎么修：{hint}"));
         }
     }
+    if let Some(gc) = &r.generated {
+        if gc.ok {
+            lines.push(format!(
+                "  [正常] 生成物配置（aigit.generated）：{}",
+                gc.expected.join("、")
+            ));
+        } else {
+            lines.push(format!(
+                "  [缺失] 生成物配置（aigit.generated）：缺少 {}",
+                gc.missing.join("、")
+            ));
+            lines.push("    怎么修：运行 aigit setup 补齐".into());
+        }
+    }
 }
 
 fn render_check_versions(r: &CheckReport, lines: &mut Vec<String>) {

@@ -3,6 +3,7 @@
 
 use crate::config::{self, Plugin, SavedConfig};
 use crate::exclude;
+use crate::generated;
 use crate::hosts;
 use crate::repo::RepoContext;
 use crate::{NAME, Result, err, platform};
@@ -179,6 +180,7 @@ pub fn run_on_event(start: &Path) -> Result<()> {
     clear_alarm(&git.data_dir, &dirs[0], "exclude");
 
     let mut failures = Vec::new();
+    let mut generated_patterns: Vec<String> = Vec::new();
     for dir_path in &dirs {
         let detected = hosts::detect_all(Some(dir_path), &resolved.dsh_profiles);
         for insp in detected {
@@ -187,16 +189,44 @@ pub fn run_on_event(start: &Path) -> Result<()> {
             }
             let host_name = insp.host.as_str();
             if insp.is_ready(false) {
+                if insp.project_installed
+                    && let Some(pat) = insp.host.generated_pattern()
+                    && !generated_patterns
+                        .iter()
+                        .any(|p| generated::same_pattern(p, pat))
+                {
+                    generated_patterns.push(pat.to_string());
+                }
                 clear_alarm(&git.data_dir, dir_path, host_name);
                 continue;
             }
             match hosts::install_host(&insp, Some(dir_path), dir_path, false) {
-                Ok(_) => clear_alarm(&git.data_dir, dir_path, host_name),
+                Ok(_) => {
+                    if let Some(pat) = insp.host.generated_pattern()
+                        && !generated_patterns
+                            .iter()
+                            .any(|p| generated::same_pattern(p, pat))
+                    {
+                        generated_patterns.push(pat.to_string());
+                    }
+                    clear_alarm(&git.data_dir, dir_path, host_name);
+                }
                 Err(e) => {
                     let msg = format!("给新工作目录装 {host_name} hook 失败：{}", e.message);
                     record_alarm(&git.data_dir, dir_path, host_name, msg.clone());
                     failures.push(msg);
                 }
+            }
+        }
+    }
+
+    if !generated_patterns.is_empty() {
+        match generated::apply(&git, &generated_patterns) {
+            Ok(_) => clear_alarm(&git.data_dir, &dirs[0], "generated"),
+            Err(e) => {
+                let msg = format!("写入 aigit.generated 失败：{}", e.message);
+                record_alarm(&git.data_dir, &dirs[0], "generated", msg.clone());
+                failures.push(msg);
             }
         }
     }

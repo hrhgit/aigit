@@ -38,6 +38,15 @@ impl Host {
         matches!(self, Self::Claude | Self::Agy)
     }
 
+    /// 项目级宿主 hook 在工作目录里生成的被忽略路径（写入 `aigit.generated`）。
+    pub fn generated_pattern(self) -> Option<&'static str> {
+        match self {
+            Self::Claude => Some(".claude/settings.json"),
+            Self::Agy => Some(".agents/plugins/aigit-agent/"),
+            Self::Codex | Self::Dsh => None,
+        }
+    }
+
     /// 用来核验宿主插件包目录完整性的标志文件。
     pub fn manifest_rel(self) -> &'static str {
         match self {

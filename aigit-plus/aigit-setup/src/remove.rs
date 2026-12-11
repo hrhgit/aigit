@@ -3,9 +3,11 @@
 
 use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
-use crate::hosts::{self, Host, HostInspection};
+use crate::generated;
+use crate::hosts::{self, HostInspection};
 use crate::on_event;
 use crate::plugins;
+use crate::remove_hosts::add_host_remove_steps;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus};
 use crate::{Error, Result, err};
@@ -22,13 +24,14 @@ pub struct RemoveOpts {
     pub purge: bool,
 }
 
-enum RemoveAction {
+pub(crate) enum RemoveAction {
     Host {
         insp: Box<HostInspection>,
         target_dir: Option<PathBuf>,
         global: bool,
     },
     OrphanAgyProject(PathBuf),
+    RemoveGenerated,
     RemoveExclude,
     UnregisterDirHook,
     Plugin(Plugin),
@@ -36,10 +39,10 @@ enum RemoveAction {
     PurgeCenter,
 }
 
-struct PlannedRemove {
-    record: StepRecord,
-    action: Option<RemoveAction>,
-    disclose_global: bool,
+pub(crate) struct PlannedRemove {
+    pub(crate) record: StepRecord,
+    pub(crate) action: Option<RemoveAction>,
+    pub(crate) disclose_global: bool,
 }
 
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup --remove`。
@@ -139,14 +142,20 @@ fn build_remove_plan(
     let touches_agent = cfg.plugins.contains(&Plugin::Agent)
         || (!partial && saved.managed.contains(&Plugin::Agent));
 
-    // 1. 撤宿主 hook、info/exclude 与 setup 自身事件登记。
+    // 1. 撤宿主 hook、aigit.generated、info/exclude 与 setup 自身事件登记。
     if touches_agent {
         add_host_remove_steps(ctx, cfg, opts.global, &mut steps);
         if !ctx.bare {
+            if let Some(step) = make_generated_remove_step(git)? {
+                steps.push(step);
+            }
             steps.push(make_exclude_remove_step(ctx)?);
             steps.push(make_dir_hook_remove_step(git)?);
         }
     } else if !partial {
+        if let Some(step) = make_generated_remove_step(git)? {
+            steps.push(step);
+        }
         if exclude::inspect(git, ctx.project_dir())?.has_block {
             steps.push(make_exclude_remove_step(ctx)?);
         }
@@ -205,7 +214,7 @@ fn build_remove_plan(
     Ok(steps)
 }
 
-fn skip_remove(
+pub(crate) fn skip_remove(
     id: impl Into<String>,
     kind: &'static str,
     target: impl Into<String>,
@@ -218,6 +227,27 @@ fn skip_remove(
         action: None,
         disclose_global: false,
     }
+}
+
+fn make_generated_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Option<PlannedRemove>> {
+    let managed = generated::managed_patterns(git)?;
+    if managed.is_empty() {
+        return Ok(None);
+    }
+    let cmd = format!("从 aigit.generated 撤掉 {}", managed.join("、"));
+    let rec = StepRecord::simple(
+        "generated",
+        "generated_remove",
+        generated::KEY_GENERATED,
+        StepStatus::Planned,
+        cmd,
+    )
+    .with_affects(vec![".git/config (aigit.generated)".into()]);
+    Ok(Some(PlannedRemove {
+        record: rec,
+        action: Some(RemoveAction::RemoveGenerated),
+        disclose_global: false,
+    }))
 }
 
 fn make_exclude_remove_step(ctx: &RepoContext) -> Result<PlannedRemove> {
@@ -272,192 +302,6 @@ fn make_dir_hook_remove_step(git: &aigit_plugin_kit::git::Git) -> Result<Planned
         action: Some(RemoveAction::UnregisterDirHook),
         disclose_global: false,
     })
-}
-
-fn add_host_remove_steps(
-    ctx: &RepoContext,
-    cfg: &ResolvedConfig,
-    global: bool,
-    steps: &mut Vec<PlannedRemove>,
-) {
-    let workdirs = repo::list_workdirs(ctx);
-    let mut saw_agy = false;
-    for host in Host::ALL {
-        if global || !host.supports_project() || workdirs.len() <= 1 {
-            let dir = workdirs.first().map(PathBuf::as_path).or(ctx.project_dir());
-            if let Some(insp) = hosts::inspect_one(host, dir, &cfg.dsh_profiles) {
-                if host == Host::Agy {
-                    saw_agy = true;
-                }
-                steps.push(make_host_remove_step(
-                    insp,
-                    dir.map(PathBuf::from),
-                    format!("host:{}", host.as_str()),
-                    host.as_str().to_string(),
-                    global,
-                ));
-            }
-            if global && host.supports_project() {
-                add_project_host_removes(host, &workdirs, &cfg.dsh_profiles, steps);
-            }
-            continue;
-        }
-        for (idx, dir) in workdirs.iter().enumerate() {
-            let Some(insp) = hosts::inspect_one(host, Some(dir.as_path()), &cfg.dsh_profiles)
-            else {
-                break;
-            };
-            if host == Host::Agy {
-                saw_agy = true;
-            }
-            let label = hosts::dir_label(dir, &workdirs);
-            let (id, target) = if idx == 0 {
-                (format!("host:{}", host.as_str()), host.as_str().to_string())
-            } else {
-                (
-                    format!("host:{}:{label}", host.as_str()),
-                    format!("{} ({label})", host.as_str()),
-                )
-            };
-            steps.push(make_host_remove_step(
-                insp,
-                Some(dir.clone()),
-                id,
-                target,
-                false,
-            ));
-        }
-    }
-    if !saw_agy {
-        for (idx, dir) in workdirs.iter().enumerate() {
-            if hosts::has_orphan_agy_project(Some(dir.as_path())) {
-                let label = hosts::dir_label(dir, &workdirs);
-                let (id, target) = if idx == 0 {
-                    ("host:agy".to_string(), "agy".to_string())
-                } else {
-                    (format!("host:agy:{label}"), format!("agy ({label})"))
-                };
-                steps.push(make_orphan_agy_remove_step(dir, id, target));
-            }
-        }
-    }
-}
-
-/// `--remove --global` 时，仓库里顺手留下的项目级 hook 也一并撤掉，免得撤掉 `info/exclude` 后残留未跟踪文件。
-fn add_project_host_removes(
-    host: Host,
-    workdirs: &[PathBuf],
-    dsh_profiles: &[String],
-    steps: &mut Vec<PlannedRemove>,
-) {
-    for dir in workdirs {
-        let Some(insp) = hosts::inspect_one(host, Some(dir.as_path()), dsh_profiles) else {
-            break;
-        };
-        if !insp.project_installed {
-            continue;
-        }
-        let label = hosts::dir_label(dir, workdirs);
-        let (id, target) = if workdirs.len() <= 1 {
-            (
-                format!("host:{}:project", host.as_str()),
-                format!("{} (project)", host.as_str()),
-            )
-        } else {
-            (
-                format!("host:{}:project:{label}", host.as_str()),
-                format!("{} (project, {label})", host.as_str()),
-            )
-        };
-        steps.push(make_host_remove_step(
-            insp,
-            Some(dir.clone()),
-            id,
-            target,
-            false,
-        ));
-    }
-}
-
-fn make_host_remove_step(
-    insp: HostInspection,
-    target_dir: Option<PathBuf>,
-    step_id: String,
-    target_label: String,
-    global: bool,
-) -> PlannedRemove {
-    let affects = insp.affects(global);
-    if !global && !insp.host.supports_project() {
-        let note = if insp.global_installed || !insp.dsh_installed_profiles.is_empty() {
-            "装在用户全局，默认不改动；如需一并撤掉请加 --global"
-        } else {
-            "未安装，跳过"
-        };
-        return skip_remove(
-            step_id,
-            "host_uninstall",
-            target_label,
-            insp.remove_command_label(true),
-            note,
-        );
-    }
-    let should_remove = if global {
-        insp.global_installed || insp.global_disabled || !insp.dsh_installed_profiles.is_empty()
-    } else {
-        insp.project_installed
-    };
-    if !should_remove {
-        let note = if !global && insp.global_installed {
-            "本仓库未装项目级 hook（用户全局仍装着；如需撤掉全局请加 --global）"
-        } else {
-            "未安装，跳过"
-        };
-        return skip_remove(
-            step_id,
-            "host_uninstall",
-            target_label,
-            insp.remove_command_label(global),
-            note,
-        );
-    }
-    let rec = StepRecord::simple(
-        step_id,
-        "host_uninstall",
-        target_label,
-        StepStatus::Planned,
-        insp.remove_command_label(global),
-    )
-    .with_affects(affects);
-    PlannedRemove {
-        record: rec,
-        action: Some(RemoveAction::Host {
-            insp: Box::new(insp),
-            target_dir,
-            global,
-        }),
-        disclose_global: global,
-    }
-}
-
-fn make_orphan_agy_remove_step(
-    dir: &std::path::Path,
-    step_id: String,
-    target_label: String,
-) -> PlannedRemove {
-    let target_dir = hosts::agy::project_dir(dir).display().to_string();
-    let rec = StepRecord::simple(
-        step_id,
-        "host_uninstall",
-        target_label,
-        StepStatus::Planned,
-        "删除 .agents/plugins/aigit-agent/",
-    )
-    .with_affects(vec![target_dir]);
-    PlannedRemove {
-        record: rec,
-        action: Some(RemoveAction::OrphanAgyProject(dir.to_path_buf())),
-        disclose_global: false,
-    }
 }
 
 fn make_plugin_remove_step(plugin: Plugin, installed: bool) -> PlannedRemove {
@@ -570,6 +414,7 @@ fn execute_one(
         RemoveAction::OrphanAgyProject(root) => {
             hosts::remove_orphan_agy_project(&root).map_err(|e| (e, None))
         }
+        RemoveAction::RemoveGenerated => generated::remove(git).map_err(|e| (e, None)),
         RemoveAction::RemoveExclude => exclude::remove(git).map_err(|e| (e, None)),
         RemoveAction::UnregisterDirHook => on_event::unregister(ctx).map_err(|e| (e, None)),
         RemoveAction::Plugin(plugin) => {

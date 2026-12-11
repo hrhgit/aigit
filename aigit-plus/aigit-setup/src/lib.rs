@@ -5,6 +5,7 @@
 pub mod check;
 pub mod config;
 pub mod exclude;
+pub mod generated;
 pub mod hosts;
 pub mod notices;
 pub mod on_event;
@@ -13,6 +14,7 @@ mod plan_steps;
 pub mod platform;
 pub mod plugins;
 pub mod remove;
+mod remove_hosts;
 pub mod render;
 pub mod repo;
 pub mod steps;
