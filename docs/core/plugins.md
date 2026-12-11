@@ -18,7 +18,7 @@
 
 **插件程序在哪，由配置说了算，和是谁踢起的无关。** 命令行找任何插件程序（三个点、`plugin ls` 与外部命令 `aigit <名字>`）走同一套逻辑（`crates/aigit/src/plugin/locate.rs`），顺序固定：先看登记时记下的 `aigit.<名字>.program`（有这条配置就只认它，不在了明说带着配置名，不另找），没有就按顺序找多值配置 `aigit.pluginPath`（每条须是存在的绝对目录，默认空），再找调用者的 `PATH`。`aigit plugin add` 同样先按 `aigit.pluginPath` 再按 `PATH` 找 `aigit-<名字>` 并记进 `aigit.<名字>.program`（再 `add` 一次重记；没找到时原来记的不动；每个点都撤掉时这条也撤掉）。`aigit.pluginPath` 里写了相对路径或找不到的目录时，忽略这一条并在 `aigit status` 的插件部分提示一次（`--json` 的 `plugin_path_warnings`），不报错停下；找不到插件时的报错提示用 `git config --add aigit.pluginPath <目录>`。这样不管排队的后台程序、投递事件的后台程序是由哪个进程踢起来的，各自的 `PATH` 是什么，都能稳定找到装在 `PATH` 外的插件。
 
-`aigit plugin ls` 列出三个点上登记的每个程序：找到的程序在哪里，找不到是为什么；被告诉事件的程序订阅了哪些种类（`events`，空数组表示全部）、还有多少个事件没送到，上次为什么没送成。`aigit status` 并行问 `status` 点上的每个程序（插件若在 `.git/aigit/<名字>/status.json` 写了状态文件则直接读文件不起进程，否则运行 `aigit-<名字> status --json`，单个时限 `aigit.pluginStatusTimeout`，默认 2 秒），把警报和未交出的话汇总到 `plugins` 字段；找不到程序、超时或输出不是 JSON 对象时记为 `ok: false` 并写明原因。只接事件、只在落地前被问的插件不用写 `status`，也就不被问；`status` 点上一个都没有时就不问谁。
+`aigit plugin ls` 列出三个点上登记的每个程序：找到的程序在哪里，找不到是为什么；被告诉事件的程序订阅了哪些种类（`events`，空数组表示全部）、还有多少个事件没送到，上次为什么没送成。`aigit status` 并行问 `status` 点上的每个程序（插件若在 `.git/aigit/<名字>/status.json` 写了状态文件则直接读文件不起进程，否则运行 `aigit-<名字> status --json`，单个时限 `aigit.pluginStatusTimeout`，默认 10 秒），把警报和未交出的话汇总到 `plugins` 字段；找不到程序、超时或输出不是 JSON 对象时记为 `ok: false` 并写明原因。只接事件、只在落地前被问的插件不用写 `status`，也就不被问；`status` 点上一个都没有时就不问谁。
 
 ## 有事件时告诉
 

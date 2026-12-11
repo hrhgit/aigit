@@ -205,3 +205,86 @@ fn status_notes_keep_blank_line_continuations_and_ignore_body_colons() {
     assert_eq!(latest[2]["source"], "lint");
     assert_eq!(latest[2]["text"], "lint: ok");
 }
+
+#[test]
+fn older_tests_note_states_untested_count_and_newer_pass_hides_older_fail() {
+    let lab = Lab::new("notes-tests-latest-untested");
+    let first = land(&lab, "w1", 2, "two");
+    let repo = lab.repo();
+    let tree = lab.git(&repo, &["rev-parse", &format!("{first}^{{tree}}")]);
+    let mut commits = vec![first.clone()];
+    let mut tip = first.clone();
+    for n in 1..=20 {
+        let msg = format!("step-{n}");
+        tip = lab.git(&repo, &["commit-tree", &tree, "-p", &tip, "-m", &msg]);
+        commits.push(tip.clone());
+    }
+    lab.git(&repo, &["update-ref", common::MAIN, &tip]);
+    let w = lab.connect("w2");
+
+    // Only an older commit (20 commits behind main) has a `tests: fail` note:
+    // status states it is the latest tested commit and 20 commits after it are untested.
+    let c_old = &commits[0];
+    note(&lab, c_old, "tests: fail\n- all：失败");
+    let st_old = lab.quiet(&w, &["status", "--no-plugins"]);
+    assert_eq!(st_old["main_note"]["commit"], c_old.as_str(), "{st_old}");
+    assert_eq!(st_old["main_note"]["behind"], 20, "{st_old}");
+    assert_eq!(
+        st_old["main_note"]["latest"].as_array().unwrap().len(),
+        1,
+        "{st_old}"
+    );
+    let text_old = lab.text(&w, &["status", "--no-plugins"]);
+    assert!(
+        text_old.contains(&format!(
+            "最新测过的是较早的主干提交 {}（非当前主干，之后还有 20 个提交没测）：tests: fail",
+            &c_old[..8]
+        )),
+        "older tests note must name latest tested commit and untested count:\n{text_old}"
+    );
+
+    // A newer commit (5 commits behind main) passes tests, and current main has a `lint:` note:
+    // status only reports the newer pass (with 5 untested commits) and never mentions the older fail.
+    let c_pass = &commits[15];
+    let c_main = &commits[20];
+    note(&lab, c_pass, "tests: pass");
+    note(&lab, c_main, "lint: ok");
+    let st_pass = lab.quiet(&w, &["status", "--no-plugins"]);
+    let latest = st_pass["main_note"]["latest"].as_array().unwrap();
+    assert_eq!(latest.len(), 2, "{st_pass}");
+    let tests_item = latest.iter().find(|x| x["source"] == "tests").unwrap();
+    assert_eq!(tests_item["commit"], c_pass.as_str(), "{st_pass}");
+    assert_eq!(tests_item["behind"], 5, "{st_pass}");
+    assert_eq!(tests_item["text"], "tests: pass", "{st_pass}");
+    let text_pass = lab.text(&w, &["status", "--no-plugins"]);
+    assert!(
+        text_pass.contains(&format!("主干 {} 上有说明：lint: ok", &c_main[..8])),
+        "current main lint note missing:\n{text_pass}"
+    );
+    assert!(
+        text_pass.contains(&format!(
+            "最新测过的是较早的主干提交 {}（非当前主干，之后还有 5 个提交没测）：tests: pass",
+            &c_pass[..8]
+        )),
+        "newer pass note must show 5 untested commits:\n{text_pass}"
+    );
+    assert!(
+        !text_pass.contains(&c_old[..8]) && !text_pass.contains("fail"),
+        "newer pass must hide earlier fail:\n{text_pass}"
+    );
+
+    // Once current main itself passes tests, no untested lag or older commit is mentioned.
+    note(&lab, c_main, "tests: pass");
+    let text_cur = lab.text(&w, &["status", "--no-plugins"]);
+    assert!(
+        text_cur.contains(&format!(
+            "主干 {} 上有说明：lint: ok；tests: pass",
+            &c_main[..8]
+        )),
+        "current main should group notes on one line:\n{text_cur}"
+    );
+    assert!(
+        !text_cur.contains("没测") && !text_cur.contains("fail") && !text_cur.contains(&c_old[..8]),
+        "current main pass must not mention untested lag or older fail:\n{text_cur}"
+    );
+}

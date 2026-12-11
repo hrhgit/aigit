@@ -57,7 +57,7 @@ agent 的改动记成版本、把撞上的事告诉它、替它请求落地、�
 的话，没有这个概念的插件给空数组）。
 
 `aigit status` 并行调用 `hooks/status` 和登记在 `aigit.status` 里的每个插件的
-`status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 2 秒；没配 `aigit.status` 且无 `hooks/status` 时不问谁）：`--json` 汇总在
+`status --json`（单个时限 `aigit.pluginStatusTimeout`，默认 10 秒；没配 `aigit.status` 且无 `hooks/status` 时不问谁）：`--json` 汇总在
 `plugins` 里，文字输出在末尾“警报：”下按目录分组列出每个插件最多 3 条警报首行，多的报
 剩余条数；插件找不到、超时或输出非 JSON 时显式报错。落地后测试结果写成主干上的 git notes，
 在 `aigit status` 的 `main_note` 里看得到。

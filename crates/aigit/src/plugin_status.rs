@@ -3,7 +3,7 @@
 //!
 //! The point is found and run like the other two (`hook.rs`): the file
 //! `hooks/status`, then each name in `aigit.status`, as `aigit-<name> status
-//! --json`, at most `aigit.pluginStatusTimeout` each (default 2s). A
+//! --json`, at most `aigit.pluginStatusTimeout` each (default 10s). A
 //! program not found, that cannot start, runs too long, fails, or says no
 //! JSON object, is said with `ok: false` and why, never skipped.
 use crate::center::Center;
@@ -21,7 +21,7 @@ pub const KEY: &str = "aigit.status";
 /// inside its own `status --json` never recurses.
 pub use exec::IN_PLUGIN_STATUS;
 pub const TIMEOUT_KEY: &str = "aigit.pluginStatusTimeout";
-pub const DEFAULT_TIMEOUT_SECS: u64 = 2;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
 /// Path where plugin `name` may atomically publish its status JSON so
 /// `aigit status` can read it without spawning a process:

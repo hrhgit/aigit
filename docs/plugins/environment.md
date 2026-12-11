@@ -14,7 +14,7 @@
 | `AIGIT_HOOK` | `pre-land` | 没有 | 没有 | 没有 | 用户的 |
 | `AIGIT_IN_PLUGIN_STATUS` | 没有 | 没有 | `1` | 没有 | 用户的 |
 | `AIGIT_LOCKS` | 有（调用方正拿着的排他锁） | 有（调用方正拿着的排他锁） | 无锁时不设 | 有（调用方正拿着的排他锁） | 用户的 |
-| 时间限制 | `aigit.hookTimeout`，默认 3600 秒 | `aigit.eventTimeout`，默认 60 秒 | `aigit.pluginStatusTimeout`，默认 2 秒 | `aigit.followTimeout`，默认 120 秒 | 没有 |
+| 时间限制 | `aigit.hookTimeout`，默认 3600 秒 | `aigit.eventTimeout`，默认 60 秒 | `aigit.pluginStatusTimeout`，默认 10 秒 | `aigit.followTimeout`，默认 120 秒 | 没有 |
 | aigit 在等你吗 | 在等 | 不等 | 在等 | 在等 | 在等 |
 
 各回调实际持有哪几把锁、嵌套调用遇到同锁如何立刻报 `nested`，统一见 `../core/main-branch.md` 的“锁顺序”。

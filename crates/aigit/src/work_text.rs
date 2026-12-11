@@ -7,10 +7,23 @@ use crate::text::{
 use crate::workdir::{self, IN_LINE, items};
 use serde_json::Value;
 
+fn is_tests_source(item: &Value, first_line: &str) -> bool {
+    match item["source"].as_str() {
+        Some(src) => src == "tests",
+        None => first_line.starts_with("tests:") || first_line.starts_with("tests："),
+    }
+}
+
 fn main_note_lines(note: &Value) -> Vec<String> {
-    let format_at = |behind: u64, commit: &str, said: &str| match behind {
-        0 => format!("主干 {commit} 上有说明：{said}"),
-        n => format!("较早的主干提交 {commit}（往回第 {n} 个，非当前主干）上有说明：{said}"),
+    let format_at = |is_tests: bool, behind: u64, commit: &str, said: &str| match (is_tests, behind)
+    {
+        (_, 0) => format!("主干 {commit} 上有说明：{said}"),
+        (true, n) => format!(
+            "最新测过的是较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交没测）：{said}"
+        ),
+        (false, n) => format!(
+            "较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交无新说明）上有说明：{said}"
+        ),
     };
     let Some(text) = note["text"].as_str() else {
         return note["error"]
@@ -20,7 +33,7 @@ fn main_note_lines(note: &Value) -> Vec<String> {
     };
     let fallback_commit = short(&note["commit"]);
     let fallback_behind = note["behind"].as_u64().unwrap_or(0);
-    let mut groups: Vec<(u64, String, Vec<&str>)> = vec![];
+    let mut groups: Vec<(bool, u64, String, Vec<&str>)> = vec![];
     for item in items(&note["latest"]) {
         let Some(first) = item["text"].as_str().and_then(|t| t.lines().next()) else {
             continue;
@@ -30,22 +43,32 @@ fn main_note_lines(note: &Value) -> Vec<String> {
             None => fallback_commit.clone(),
         };
         let behind = item["behind"].as_u64().unwrap_or(fallback_behind);
-        if let Some((_, _, list)) = groups
+        let tests_tag = behind > 0 && is_tests_source(item, first);
+        if let Some((_, _, _, list)) = groups
             .iter_mut()
-            .find(|(b, c, _)| *b == behind && *c == commit)
+            .find(|(t, b, c, _)| *t == tests_tag && *b == behind && *c == commit)
         {
             list.push(first);
         } else {
-            groups.push((behind, commit, vec![first]));
+            groups.push((tests_tag, behind, commit, vec![first]));
         }
     }
     if groups.is_empty() {
         let first = text.lines().next().unwrap_or("");
-        return vec![format_at(fallback_behind, &fallback_commit, first)];
+        let tests_tag =
+            fallback_behind > 0 && (first.starts_with("tests:") || first.starts_with("tests："));
+        return vec![format_at(
+            tests_tag,
+            fallback_behind,
+            &fallback_commit,
+            first,
+        )];
     }
     groups
         .into_iter()
-        .map(|(behind, commit, list)| format_at(behind, &commit, &list.join("；")))
+        .map(|(is_tests, behind, commit, list)| {
+            format_at(is_tests, behind, &commit, &list.join("；"))
+        })
         .collect()
 }
 
@@ -325,4 +348,96 @@ pub(super) fn work_details(r: &Value) -> Vec<String> {
         lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::main_note_lines;
+    use serde_json::json;
+
+    #[test]
+    fn main_note_lines_distinguish_tests_lag_other_sources_and_current_main() {
+        let older_tests = json!({
+            "commit": "1111111100000000",
+            "behind": 20,
+            "text": "tests: fail\n- all：失败",
+            "latest": [
+                {
+                    "source": "tests",
+                    "commit": "1111111100000000",
+                    "behind": 20,
+                    "text": "tests: fail\n- all：失败"
+                }
+            ]
+        });
+        assert_eq!(
+            main_note_lines(&older_tests),
+            vec![
+                "最新测过的是较早的主干提交 11111111（非当前主干，之后还有 20 个提交没测）：tests: fail"
+            ]
+        );
+
+        let mixed_same_older = json!({
+            "commit": "2222222200000000",
+            "behind": 5,
+            "text": "tests: pass\n\nlint: ok",
+            "latest": [
+                {
+                    "source": "tests",
+                    "commit": "2222222200000000",
+                    "behind": 5,
+                    "text": "tests: pass"
+                },
+                {
+                    "source": "lint",
+                    "commit": "2222222200000000",
+                    "behind": 5,
+                    "text": "lint: ok"
+                }
+            ]
+        });
+        assert_eq!(
+            main_note_lines(&mixed_same_older),
+            vec![
+                "最新测过的是较早的主干提交 22222222（非当前主干，之后还有 5 个提交没测）：tests: pass",
+                "较早的主干提交 22222222（非当前主干，之后还有 5 个提交无新说明）上有说明：lint: ok",
+            ]
+        );
+
+        let current_both = json!({
+            "commit": "3333333300000000",
+            "behind": 0,
+            "text": "lint: ok\n\ntests: pass",
+            "latest": [
+                {
+                    "source": "lint",
+                    "commit": "3333333300000000",
+                    "behind": 0,
+                    "text": "lint: ok"
+                },
+                {
+                    "source": "tests",
+                    "commit": "3333333300000000",
+                    "behind": 0,
+                    "text": "tests: pass"
+                }
+            ]
+        });
+        assert_eq!(
+            main_note_lines(&current_both),
+            vec!["主干 33333333 上有说明：lint: ok；tests: pass"]
+        );
+
+        let fallback_tests = json!({
+            "commit": "4444444400000000",
+            "behind": 3,
+            "text": "tests: pass"
+        });
+        assert_eq!(
+            main_note_lines(&fallback_tests),
+            vec![
+                "最新测过的是较早的主干提交 44444444（非当前主干，之后还有 3 个提交没测）：tests: pass"
+            ]
+        );
+    }
 }

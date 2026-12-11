@@ -64,7 +64,7 @@
 | `aigit.eventTimeout` | 命令行 | `on-event` 单次投递超时秒数 | `60` |
 | `aigit.eventRetry` | 命令行 | `on-event` 失败后首次退避重试秒数（指数加倍至一小时） | `60` |
 | `aigit.status` | 命令行 | `aigit status` 询问情况的插件名列表（多值） | 空 |
-| `aigit.pluginStatusTimeout` | 命令行 | `aigit status` 询问单个插件的超时秒数 | `2` |
+| `aigit.pluginStatusTimeout` | 命令行 | `aigit status` 询问单个插件的超时秒数 | `10` |
 | `aigit.pluginPath` | 命令行 | 查找插件程序 `aigit-<名字>` 时先于 `PATH` 搜索的绝对目录列表（多值；相对路径或不存在的目录忽略并在 `aigit status` 提示一次） | 空 |
 | `aigit.<name>.program` | 命令行 | `aigit plugin add` 记下的插件程序完整路径 | 不设（依次按 `aigit.pluginPath`、`PATH` 查找） |
 | `aigit.<name>.events` | 命令行 | 插件在 `on-event` 订阅的事件种类列表（多值） | 不设（收全部事件） |

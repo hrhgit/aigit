@@ -365,3 +365,43 @@ exit 0
     assert_eq!(selfie["ok"], true, "{selfie}");
     assert_eq!(selfie["alarm_count"], 0, "{selfie}");
 }
+
+#[test]
+fn default_plugin_status_timeout_tolerates_busy_startup_delay() {
+    let lab = quiet_lab("status-default-timeout");
+    let repo = lab.repo();
+    let dir = lab.connect("a");
+
+    // Simulate a millisecond plugin delayed 3s by OS process-spawn queueing on a busy machine
+    // (exceeds the old 2s default, well within the 10s default).
+    lab.plugin(
+        "busy",
+        r#"
+if [ "$1" = "status" ]; then
+  sleep 3
+  printf '%s\n' '{"ok":true,"alarms":[],"held":[]}'
+  exit 0
+fi
+exit 0
+"#,
+    );
+    lab.ok(&repo, &["plugin", "add", "busy", "--status"]);
+
+    let st = lab.ok(&dir, &["status"]);
+    let busy = plugin_row(&st, "busy");
+    assert_eq!(
+        busy["ok"], true,
+        "default timeout must not false-timeout on 3s startup delay: {busy}"
+    );
+    assert!(busy["error"].is_null(), "{busy}");
+
+    // Explicit `aigit.pluginStatusTimeout` override still enforces a tighter limit.
+    lab.git(&repo, &["config", "aigit.pluginStatusTimeout", "1"]);
+    let tight = lab.ok(&dir, &["status"]);
+    let busy_tight = plugin_row(&tight, "busy");
+    assert_eq!(busy_tight["ok"], false, "{busy_tight}");
+    assert!(
+        busy_tight["error"].as_str().unwrap_or("").contains("1 秒"),
+        "explicit 1s override must still time out: {busy_tight}"
+    );
+}
