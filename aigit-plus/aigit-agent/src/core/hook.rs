@@ -325,6 +325,16 @@ pub(super) fn seen(
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session.id {
             hold::drain_all(state, place, at);
+            let client = Client::new(&place.root);
+            match client.status() {
+                Ok(raw) => {
+                    let snap = Snapshot::from(&raw);
+                    reverted::notify(state, &snap.reverted);
+                }
+                Err(error) => {
+                    eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message)
+                }
+            }
             state.close_session();
             state.landing.reset_session();
         }
@@ -384,15 +394,15 @@ pub(super) fn snapshot_now_at(
     Some(snap)
 }
 
-/// Start of a session: only the reminder to commit (once a session). What
-/// is undelivered is said by the usual rules once the agent is at work.
+/// Deliver notices due at the next opening together with the session reminder.
 fn session_start(call: &Call, state: &mut DirState) -> Reply {
     let agent = agent_of(call.event);
     if call.event.subagent.is_some() {
         record_agent_head(state, &agent, call.place.head_fast().as_deref());
         return Reply::Nothing;
     }
-    if snapshot_now(call, state).is_some() {
+    if let Some(snap) = snapshot_now(call, state) {
+        reverted::notify(state, &snap.reverted);
         let h = state.repo.head.clone();
         record_agent_head(state, &agent, h.as_deref());
     } else {
@@ -403,11 +413,23 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
     if state.session.reminded.as_deref() == Some(session.as_str()) {
         return Reply::Nothing;
     }
-    let reply = Reply::Context {
+    for note in &mut state.inbox.notes {
+        if note.from == CORE && reverted::is_reverted_key(&note.key) && !note.finished() {
+            note.due_next_turn = true;
+        }
+    }
+    let mut reply = Reply::Context {
         text: texts::SESSION_START.into(),
     };
     if !call.host.can_reply(call.event, &reply) {
         return Reply::Nothing;
+    }
+    if let Reply::Context { text } = deliver::say(state, call.host, call.event, &agent, &[], || {
+        Config::load_for(&call.place).wait
+    }) {
+        reply = Reply::Context {
+            text: format!("{}\n{text}", texts::SESSION_START),
+        };
     }
     state.session.reminded = Some(session);
     reply

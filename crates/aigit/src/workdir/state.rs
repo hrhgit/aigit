@@ -5,7 +5,6 @@
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
 use super::origin::{dir_id, open_for_dir, open_for_dir_fresh};
-use super::reverted;
 use super::scan::has_markers;
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
@@ -16,6 +15,8 @@ use std::path::Path;
 
 pub(super) const STATE: &str = "aigit-work.json";
 
+/// Serde ignores obsolete fields (including `absorbed_reverts`). This compatibility
+/// note can go once all pre-release worktree states have been rewritten.
 /// What a work directory remembers between commands. Lives in its git directory.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
@@ -65,12 +66,6 @@ pub struct State {
     /// by `status`.
     #[serde(flatten, default)]
     pub catch_up_error: CatchUpErrorSlot,
-    /// Reverted old changes whose content was absorbed into `self.change` after
-    /// crossing their revert commits; cleared by `forget()` so `status` and
-    /// `dirs --status` continue reporting those reverted landings until the
-    /// absorbing change lands, closes, or is abandoned.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub absorbed_reverts: Vec<String>,
 }
 
 /// Atomic triple recording when `aigit-index` can be trusted for `publish --path`.
@@ -314,16 +309,13 @@ impl WorkDir {
         }
     }
 
-    /// Single read-only binding alignment point: aligns `state.change` against
-    /// center open changes in memory ONLY (never closes any change; closing old
-    /// reverted changes happens exclusively in `reverted::settle_crossed_reverts`
-    /// after content is published into the surviving change — Req 5).
+    /// Recover the local binding from the attached change in the center.
     fn align_binding(&mut self, center: &Center, quiet: bool) {
         let Some(me) = dir_id(&self.gitdir) else {
             self.verify_local_change(center);
             return;
         };
-        let (mut main, mut open) = match open_for_dir(center, &me) {
+        let (_, mut open) = match open_for_dir(center, &me) {
             Ok(pair) => pair,
             Err(e) => {
                 if !quiet {
@@ -335,24 +327,17 @@ impl WorkDir {
         };
         // F31: if the same-command cache disagrees with local `state.change`,
         // bypass cache once under `aigit-work.lock` to avoid stale binding flips.
-        let attached_matches_local = self
-            .state
-            .change
-            .as_deref()
-            .is_none_or(|local| open.iter().any(|item| item["id"].as_str() == Some(local)));
+        let attached_matches_local = self.state.change.as_deref().is_none_or(|local| {
+            open.iter()
+                .any(|item| item["id"].as_str() == Some(local) && item["dir"]["attached"] == true)
+        });
         if !attached_matches_local && let Ok(fresh) = open_for_dir_fresh(center, &me) {
-            main = fresh.0;
             open = fresh.1;
         }
-        let mut attached = Vec::new();
-        let mut detached = Vec::new();
-        for item in open {
-            if item["dir"]["attached"] == true {
-                attached.push(item);
-            } else {
-                detached.push(item);
-            }
-        }
+        let attached: Vec<_> = open
+            .iter()
+            .filter(|item| item["dir"]["attached"] == true)
+            .collect();
         if let [center_item] = attached.as_slice()
             && let Some(center_change) = center_item["id"].as_str()
         {
@@ -367,28 +352,7 @@ impl WorkDir {
                 self.state_dirty.set(true);
             }
         } else if attached.is_empty() {
-            let local_in_detached = self.state.change.as_deref().is_some_and(|local| {
-                detached
-                    .iter()
-                    .any(|item| item["id"].as_str() == Some(local))
-            });
-            if !local_in_detached {
-                self.verify_local_change(center);
-            }
-            // F52: if local state is unbound (e.g. lost `aigit-work.json`), recover
-            // the newest crossed detached reverted change in memory (read-only).
-            if self.state.change.is_none()
-                && !detached.is_empty()
-                && self.state.merging.is_none()
-                && self.state.unresolved.is_empty()
-                && !main.is_empty()
-                && let Ok(base) = self.base_against(center, &main)
-                && let Some(item) =
-                    reverted::pick_crossed_reverted_for_load(center, &detached, &base)
-                && let Some(cid) = item["id"].as_str()
-            {
-                reverted::rebind_reverted(self, cid, &item);
-            }
+            self.verify_local_change(center);
         }
     }
 
@@ -396,11 +360,14 @@ impl WorkDir {
         let Some(local) = self.state.change.clone() else {
             return;
         };
-        let resp = center.ask(json!({"op": "changes", "ids": [&local], "on_disk": true}));
+        let resp =
+            center.ask(json!({"op": "changes", "ids": [&local], "with": ["dir"], "on_disk": true}));
         let state = match resp {
             Ok(v) => {
                 let item = &v["changes"][0];
-                if item["ok"] == true {
+                if item["ok"] == true && item["dir"]["attached"] == false {
+                    Some("detached".to_string())
+                } else if item["ok"] == true {
                     Some(item["state"].as_str().unwrap_or("").to_string())
                 } else if item["error"] == "not_found" {
                     None
@@ -452,7 +419,6 @@ impl WorkDir {
         self.state.last_base = None;
         self.state.last_head = None;
         self.state.index.clear();
-        self.state.absorbed_reverts.clear();
     }
 
     /// Clear stale `merging` and resolved `unresolved` entries in memory when
@@ -498,6 +464,21 @@ impl WorkDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn previous_worktree_state_ignores_obsolete_revert_list() {
+        let old: State = serde_json::from_value(serde_json::json!({
+            "change": "current", "absorbed_reverts": ["previous"]
+        }))
+        .unwrap();
+        assert_eq!(old.change.as_deref(), Some("current"));
+        assert!(
+            serde_json::to_value(old)
+                .unwrap()
+                .get("absorbed_reverts")
+                .is_none()
+        );
+    }
 
     #[test]
     fn index_trust_preserves_flat_json_keys_and_rejects_partial_state() {

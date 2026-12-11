@@ -9,7 +9,6 @@
 
 use super::caught_up::{
     CaughtUpPlan, apply_caught_up, caught_up, clear_read_paths, clear_read_ranges, plan_caught_up,
-    strip_paths as strip_caught_up_paths,
 };
 use super::conflict;
 pub use super::deliver_notes::{deliver_notes, say_visitor};
@@ -21,7 +20,6 @@ use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
-use super::reverted;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
@@ -36,8 +34,6 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
         state.repo.main = snap.main.clone();
     }
     record::switch(state, snap);
-    // Track main conflicts BEFORE `outcome::settle` so `reverted::reconcile`
-    // suppresses reverted todos while a main conflict is active (Req 7 / F27).
     conflict::track_main(state, snap);
     let view = snap.landing_view();
     outcome::settle(state, place, &view, SettleAt::MidTurn);
@@ -56,10 +52,6 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
         outcome::sync_queue_alarms(state, place, &status_snap);
     }
     caught_up(state, place, snap);
-    let rev_files = reverted::active_files(&snap.reverted);
-    if !rev_files.is_empty() {
-        strip_caught_up_paths(state, &rev_files);
-    }
     state.inbox.stirred = None;
 }
 
@@ -117,10 +109,6 @@ pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
     );
     outcome::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
     apply_caught_up(state, prepared.caught_up);
-    let rev_files = reverted::active_files(&prepared.snapshot.reverted);
-    if !rev_files.is_empty() {
-        strip_caught_up_paths(state, &rev_files);
-    }
     state.inbox.stirred = None;
     record::observe(state, &prepared.snapshot, prepared.head);
 }
@@ -171,7 +159,14 @@ pub fn say(
 /// session) also hear `owner == Some(MAIN)` (matching `turn.rs`, F46).
 fn is_audible(state: &DirState, event: &HookEvent, agent: &str, w: &Note) -> bool {
     let unattached_note = w.from == CORE && !w.todo && w.paths.is_empty();
-    let is_standalone_lead = state.session.id.is_none() && event.subagent.is_some();
+    let is_standalone_lead = event.subagent.is_some()
+        && matches!(
+            state.actor_role(event, now()),
+            super::agents::ActorRole::Lead {
+                is_subagent: true,
+                ..
+            }
+        );
     if (w.read_clears || unattached_note) && w.owner.is_some() {
         w.owner.as_deref() == Some(agent)
     } else {
@@ -209,6 +204,9 @@ pub fn say_read(
         if w.finished() || w.is_waking(at) || !is_audible(state, event, agent, w) {
             continue;
         }
+        if event.moment == Moment::SessionStart && !(w.todo && w.due_next_turn) {
+            continue;
+        }
         if w.from == CORE && !w.todo && w.paths.is_empty() {
             if carry {
                 state.inbox.notes[i].finish(at);
@@ -218,7 +216,10 @@ pub fn say_read(
         }
         if w.todo
             && w.due_next_turn
-            && matches!(event.moment, Moment::TurnStart | Moment::BeforeModel)
+            && matches!(
+                event.moment,
+                Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
+            )
         {
             if carry {
                 let suffix = stale_suffix(state, &state.inbox.notes[i]);

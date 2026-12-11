@@ -12,7 +12,7 @@ use crate::plugin::exec::{self, Called, Places};
 use aigit_core::error::Result;
 use aigit_core::platform::{self, failpoint};
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 /// The program, a command line run as git runs `core.editor`.
@@ -47,6 +47,8 @@ impl WorkDir {
         center: &Center,
         line: &str,
         run: Following,
+        paths: &[String],
+        mut own: BTreeSet<String>,
     ) -> Result<FollowOutcome> {
         self.ensure_worktree()?;
         let run_main = run.main.clone();
@@ -58,23 +60,6 @@ impl WorkDir {
             self.state.catch_up_error.set(msg, run_main);
             self.save()?;
             return Ok(FollowOutcome::Blocked);
-        }
-        let paths = center.git.changed_paths(&run.from, &run.to)?;
-        // F11 / Req 3: when crossing only own reverts (`run.from == run.to`,
-        // `paths` empty), no worktree files need to change — settle directly
-        // without invoking external `followCommand`.
-        if paths.is_empty() {
-            self.state.merging = Some(Merging {
-                main: run.main.clone(),
-                head: run.head,
-                branch: run.branch,
-                auto: true,
-            });
-            return match self.taken_in(center, &run.to, &run.main, &run.base)? {
-                FinalizeOutcome::Done => Ok(FollowOutcome::CaughtUp),
-                FinalizeOutcome::Busy => Ok(FollowOutcome::Deferred),
-                FinalizeOutcome::Moved => Ok(FollowOutcome::Aborted),
-            };
         }
         let input = json!({
             "dir": self.root.to_string_lossy(),
@@ -109,9 +94,10 @@ impl WorkDir {
         }
         // Only `paths` were for it to write. If the worktree vanished meanwhile,
         // `settle` returns `Err("worktree_missing")` without clearing `following`.
-        let outcome = self.settle(center, Some(&paths), Who::Follow)?;
+        own.extend(paths.iter().cloned());
+        let outcome = self.settle(center, Some(own), Who::Follow)?;
         if outcome == FollowOutcome::Blocked {
-            let msg = format!("{KEY} 说做完了，但目录里的文件不是主干的样子，这次不算并上");
+            let msg = format!("{KEY} 说做完了，但目录里的文件和目标树不一致，这次不算并上");
             self.state.catch_up_error.set(msg, run_main);
             self.save()?;
         }
@@ -126,7 +112,7 @@ impl WorkDir {
     fn settle(
         &mut self,
         center: &Center,
-        named: Option<&[String]>,
+        verified_paths: Option<BTreeSet<String>>,
         who: Who,
     ) -> Result<FollowOutcome> {
         let Some(run) = self.state.following.clone() else {
@@ -149,18 +135,27 @@ impl WorkDir {
             }
             return Ok(FollowOutcome::Aborted);
         }
-        let now = match named {
+        // Check both the requested writes and local content the target keeps
+        // relative to main. A follow program could have replaced either.
+        let (now, paths) = match verified_paths {
+            Some(paths) if paths.is_empty() => (self.snapshot(center)?, paths),
             Some(paths) => {
-                self.snapshot_scope(center, SnapshotScope::Named(paths))?
-                    .tree
+                let named: Vec<_> = paths.iter().cloned().collect();
+                let tree = self
+                    .snapshot_scope(center, SnapshotScope::Named(&named))?
+                    .tree;
+                (tree, paths)
             }
-            None => self.snapshot(center)?,
+            None => {
+                let mut paths: BTreeSet<_> = center
+                    .git
+                    .changed_paths(&run.from, &run.to)?
+                    .into_iter()
+                    .collect();
+                paths.extend(center.git.changed_paths(&run.main, &run.to)?);
+                (self.snapshot(center)?, paths)
+            }
         };
-        let paths: HashSet<String> = center
-            .git
-            .changed_paths(&run.from, &run.to)?
-            .into_iter()
-            .collect();
         let left = center.git.changed_paths(&now, &run.to)?;
         let done = !left.iter().any(|path| paths.contains(path));
         self.state.following = None;

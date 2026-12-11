@@ -174,7 +174,23 @@ fn host_agy_stop_and_failed_stop_deliver_reverted() {
 // next `agent/pre-step` MUST deliver so `dsh` is never stuck blocking silently!
 #[test]
 fn f21_host_dsh_turn_end_delivers_on_next_pre_step() {
-    let scene = Scene::new("f21-host-dsh", &["a"]);
+    dsh_deferred_revert(false);
+}
+
+#[test]
+fn r18_deferred_revert_survives_a_session_change() {
+    dsh_deferred_revert(true);
+}
+
+fn dsh_deferred_revert(new_session: bool) {
+    let scene = Scene::new(
+        if new_session {
+            "r18-dsh"
+        } else {
+            "f21-host-dsh"
+        },
+        &["a"],
+    );
     scene.agent(&scene.repo, &["install", "--json"]);
     let dir = scene.dir("a");
 
@@ -234,8 +250,25 @@ fn f21_host_dsh_turn_end_delivers_on_next_pre_step() {
     assert_eq!(scene.on_main("f.txt").as_deref(), Some("one\ntwo\nthree\n"));
 
     // Next turn's `agent/pre-step` MUST deliver the reverted todo as `action: "context"`!
+    let session = if new_session {
+        scene.host_hook("dsh", "session-end", &json!({"session_id":"d1","cwd":dir}));
+        let start = parse_stdout(&scene.host_hook(
+            "dsh",
+            "agent/created",
+            &json!({"session_id":"d2","cwd":dir,"source":"startup"}),
+        ));
+        if start.to_string().contains("被撤回了") {
+            assert!(start.to_string().contains(&format!("git show {l1}")));
+            let next = parse_stdout(&scene.host_hook("dsh", "agent/pre-step", &json!({"dsh_event":"agent/pre-step","session_id":"d2","cwd":dir,"turn":3,"step":1})));
+            assert!(!next.to_string().contains("被撤回了"));
+            return;
+        }
+        "d2"
+    } else {
+        "d1"
+    };
     let pre_next = json!({
-        "dsh_event": "agent/pre-step", "session_id": "d1", "cwd": dir, "turn": 3, "step": 1
+        "dsh_event": "agent/pre-step", "session_id": session, "cwd": dir, "turn": 3, "step": 1
     });
     let next_out = parse_stdout(&scene.host_hook("dsh", "agent/pre-step", &pre_next));
     assert_eq!(

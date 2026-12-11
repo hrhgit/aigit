@@ -243,14 +243,15 @@ fn settle_commit_boundary(
     land_snap: &Snapshot,
     landing: Landing,
 ) -> Vec<String> {
+    let view = land_snap.landing_view();
     if matches!(
         landing,
         Landing::Asked(_) | Landing::SameAsMain | Landing::Held
     ) {
-        return Vec::new();
+        reverted::notify(state, &view.reverted);
+    } else {
+        settle_boundary(call, state, &view, true);
     }
-    let view = land_snap.landing_view();
-    settle_boundary(call, state, &view, true);
     let mut paths = Vec::new();
     if let Some(entry) = outcome::active_rejection(&view).filter(|e| !e.is_infra())
         && let Some(w) = state

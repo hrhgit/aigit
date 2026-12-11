@@ -3,7 +3,6 @@
 use super::done::reached_main;
 use super::finalize::FinalizeOutcome;
 use super::follow::FollowOutcome;
-use super::reverted::merge_with_reverts;
 use super::state::Following;
 use super::{WorkDir, ask, git_busy, strings, text};
 use crate::center::Center;
@@ -12,7 +11,7 @@ use crate::mirror::branch::{branch_ref, seen_key};
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
 use serde_json::json;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 
 /// Detailed result of `catch_up_outcome` so `mirror::align` can distinguish
 /// transient busy/deferral from a genuine block (normal dirty vs failure).
@@ -160,35 +159,31 @@ fn catch_up_step(
     if change_worked_on(center, wd)? {
         return Ok(CatchUpOutcome::Deferred);
     }
-    apply_catch_up(center, wd, &base, &main_now, &head, on_main)
+    apply_catch_up(center, wd, &base, &head, on_main)
 }
 
 fn apply_catch_up(
     center: &Center,
     wd: &mut WorkDir,
     base: &str,
-    main_now: &str,
     head: &str,
     on_main: bool,
 ) -> Result<CatchUpOutcome> {
     let had_trust = wd.state.index.is_some();
     let tree = wd.snapshot(center)?;
-    let m = merge_with_reverts(center, wd, &tree, base, main_now)?;
+    let m = wd.merge_main(center, &tree, base)?;
     let (main, merged) = (text(&m["main"]), text(&m["tree"]));
     if main == base {
         restore_trust(wd, had_trust, &tree, head, base)?;
         return Ok(CatchUpOutcome::Deferred);
     }
-    let blocked_dirty = !strings(&m["conflicts"]).is_empty() || {
-        let written = center.git.changed_paths(&tree, &merged)?;
-        let own: HashSet<String> = center
-            .git
-            .changed_paths(&text(&m["base_tree"]), &tree)?
-            .into_iter()
-            .collect();
-        written.iter().any(|path| own.contains(path))
-    };
-    if blocked_dirty {
+    let written = center.git.changed_paths(&tree, &merged)?;
+    let own: BTreeSet<_> = center
+        .git
+        .changed_paths(&text(&m["base_tree"]), &tree)?
+        .into_iter()
+        .collect();
+    if !strings(&m["conflicts"]).is_empty() || written.iter().any(|path| own.contains(path)) {
         restore_trust(wd, had_trust, &tree, head, base)?;
         return Ok(CatchUpOutcome::Blocked {
             why: None,
@@ -216,7 +211,7 @@ fn apply_catch_up(
             from: tree,
             to: merged,
         };
-        return match wd.follow_by(center, &line, run)? {
+        return match wd.follow_by(center, &line, run, &written, own)? {
             FollowOutcome::CaughtUp => Ok(CatchUpOutcome::CaughtUp),
             FollowOutcome::Blocked => Ok(CatchUpOutcome::Blocked {
                 why: wd.state.catch_up_error.message().map(str::to_string),

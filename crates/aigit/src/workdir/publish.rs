@@ -351,15 +351,6 @@ pub fn publish_only(
             return err("stale_follow", STALE_FOLLOW);
         }
         let new_base = wd.base_against(center, &main)?;
-        if outcome == super::finalize::FinalizeOutcome::Done && new_base != main {
-            let _ = super::reverted::settle_crossed_reverts(
-                center,
-                wd,
-                &tree,
-                &new_base,
-                &Describe::default(),
-            )?;
-        }
         (new_base, wd.head()?)
     } else {
         (base, head)

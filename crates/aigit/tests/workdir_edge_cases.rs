@@ -229,26 +229,8 @@ fn no_dir_meta_and_reopened_change_closes_when_gone() {
     assert_eq!(rev["entry"]["state"], "landed", "{rev}");
     lab.settle();
     let st = lab.request(json!({"op": "changes", "ids": [change], "with": ["dir"]}));
-    assert_eq!(st.json["changes"][0]["state"], "open", "{}", st.out);
-    assert_eq!(
-        st.json["changes"][0]["dir"]["attached"], false,
-        "{}",
-        st.out
-    );
-
-    // Removing the origin worktree closes the reopened detached change as `gone`.
-    lab.git(
-        &repo,
-        &["worktree", "remove", "--force", w.to_str().unwrap()],
-    );
-    lab.ok(&repo, &["status"]);
-    let st = lab.request(json!({"op": "changes", "ids": [change]}));
-    assert_eq!(
-        st.json["changes"][0]["state"], "closed",
-        "a reopened change whose origin dir is removed must close as gone: {}",
-        st.out
-    );
-    assert_eq!(st.json["changes"][0]["close_reason"], "gone", "{}", st.out);
+    assert_eq!(st.json["changes"][0]["close_reason"], "reverted");
+    assert_eq!(st.json["changes"][0]["dir"]["attached"], false);
 }
 
 // #19-3: `aigit dirs` 对未传 `--title` 的改动显示中心标题（不为 null），且不把外部已关闭的改动报为进行中。

@@ -14,8 +14,15 @@ pub(super) const DIR_ID: &str = "aigit-dir-id";
 
 /// The id of the work directory whose git directory is `gitdir`, if it has one.
 pub(crate) fn dir_id(gitdir: &Path) -> Option<String> {
-    let text = fs::read_to_string(gitdir.join(DIR_ID)).ok()?;
-    Some(text.trim().to_string()).filter(|id| !id.is_empty())
+    read_dir_id(gitdir).ok().flatten()
+}
+
+pub(super) fn read_dir_id(gitdir: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(gitdir.join(DIR_ID)) {
+        Ok(text) => Ok(Some(text.trim().to_string()).filter(|id| !id.is_empty())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Whether `item`'s recorded `dir.machine` belongs to this machine (missing or
@@ -43,17 +50,7 @@ pub(super) fn is_local_dir(item: &Value, dir_id: &str, machine: &str) -> bool {
 /// (both `dir.attached == true` and detached reopened changes), together with
 /// the snapshot `main` commit. Reuses the fresh same-command cache when available.
 pub(super) fn open_for_dir(center: &Center, dir_id: &str) -> Result<(String, Vec<Value>)> {
-    open_for_dir_at(center, dir_id, None)
-}
-
-/// Same as [`open_for_dir`], but bypasses the same-command cache if its `main`
-/// differs from `expected_main`.
-pub(super) fn open_for_dir_at(
-    center: &Center,
-    dir_id: &str,
-    expected_main: Option<&str>,
-) -> Result<(String, Vec<Value>)> {
-    if let Some(hit) = center.cached_open_for_dir(dir_id, expected_main) {
+    if let Some(hit) = center.cached_open_for_dir(dir_id) {
         return Ok(hit);
     }
     open_for_dir_fresh(center, dir_id)
@@ -111,7 +108,7 @@ impl WorkDir {
     /// Build the `dir` origin object sent to the kernel along with `publish`:
     /// machine, worktree path, git directory (relative to common dir), and id.
     pub(super) fn own(&self, center: &Center) -> Result<Value> {
-        let id = match dir_id(&self.gitdir) {
+        let id = match read_dir_id(&self.gitdir)? {
             Some(id) => id,
             None => {
                 let id = names::new_id()?;

@@ -12,7 +12,6 @@ use super::footprint::{self, Footprint};
 use super::note::CORE;
 use super::outcome;
 use super::place::{self, Place};
-use super::reverted;
 use super::run::now;
 use super::snapshot::LandingView;
 use super::state::{self, DirState, ReadResult};
@@ -177,11 +176,11 @@ fn fetch_kernel_views(
         let t = now();
         let mut alarm_after: Option<u64> = None;
         let needs_check = states.iter().any(|s| {
-            if s.inbox.notes.iter().any(|w| {
-                w.from == CORE
-                    && (outcome::is_landing_failure_key(&w.key)
-                        || reverted::is_reverted_key(&w.key))
-            }) {
+            if s.inbox
+                .notes
+                .iter()
+                .any(|w| w.from == CORE && outcome::is_landing_failure_key(&w.key))
+            {
                 return true;
             }
             if s.repo.change.is_none() {
@@ -256,10 +255,7 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
     let mut all = Vec::new();
     let mut top = Vec::new();
     for w in &s.inbox.notes {
-        if w.finished()
-            || outcome::is_stale_landing_note(w, view)
-            || reverted::is_stale_reverted_note(w, view)
-        {
+        if w.finished() || outcome::is_stale_landing_note(w, view) {
             continue;
         }
         let mut pruned;

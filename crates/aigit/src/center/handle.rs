@@ -50,10 +50,6 @@ pub struct Center {
     last_wanted: Cell<Option<i64>>,
     main_cache: RefCell<Option<MainCache>>,
     attached_snap: RefCell<Option<AttachedSnap>>,
-    /// Open changes that have at least one reverted landing, keyed by `main`.
-    /// Preserved across `op: "publish"` (which cannot create or undo reverts)
-    /// so dirty `sync` avoids an extra `op: "changes"` when 0 reverts exist.
-    reverted_open_snap: RefCell<Option<(String, Vec<Value>)>>,
     seen_warnings: RefCell<HashSet<String>>,
     store: Store,
 }
@@ -104,7 +100,6 @@ impl Center {
             last_wanted: Cell::new(None),
             main_cache: RefCell::new(None),
             attached_snap: RefCell::new(None),
-            reverted_open_snap: RefCell::new(None),
             seen_warnings: RefCell::new(HashSet::new()),
             store,
         })
@@ -126,9 +121,6 @@ impl Center {
             self.attached_snap.borrow_mut().take();
             self.last_wanted.set(None);
             self.main_cache.borrow_mut().take();
-            if op != Some("publish") {
-                self.reverted_open_snap.borrow_mut().take();
-            }
         }
         let ans = request::handle(&self.store, req)?;
         if let Some(list) = ans.get("warnings").and_then(Value::as_array) {
@@ -212,7 +204,7 @@ impl Center {
     }
 
     /// Query all open changes (with `dir` and `landings`) via `op: "changes"` and
-    /// remember them for `close_gone`, `WorkDir::open`, `spread`, and `own_reverts`.
+    /// remember them for `close_gone`, `WorkDir::open`, and `spread`.
     pub fn fetch_attached(&self) -> Result<(String, Vec<Value>)> {
         let ans = self.ask(json!({
             "op": "changes",
@@ -222,27 +214,12 @@ impl Center {
         }))?;
         let main = ans["main"].as_str().unwrap_or("").to_string();
         let changes = ans["changes"].as_array().cloned().unwrap_or_default();
-        self.remember_reverted_open(&main, &changes);
         *self.attached_snap.borrow_mut() = Some(AttachedSnap {
             main: main.clone(),
             changes: changes.clone(),
             close_gone_done: false,
         });
         Ok((main, changes))
-    }
-
-    fn remember_reverted_open(&self, main: &str, changes: &[Value]) {
-        let reverted: Vec<Value> = changes
-            .iter()
-            .filter(|c| {
-                c["ok"] == true
-                    && c["landings"]
-                        .as_array()
-                        .is_some_and(|a| a.iter().any(|l| l["reverted"].is_string()))
-            })
-            .cloned()
-            .collect();
-        *self.reverted_open_snap.borrow_mut() = Some((main.to_string(), reverted));
     }
 
     /// Take open changes already fetched during `mirror::align` for `close_gone`.
@@ -258,7 +235,6 @@ impl Center {
     /// Cache live open local changes verified by `close_gone` for `WorkDir::open`
     /// and same-command read reuse (cleared on any write or lock contention).
     pub fn cache_attached_after_close_gone(&self, main: String, changes: Vec<Value>) {
-        self.remember_reverted_open(&main, &changes);
         *self.attached_snap.borrow_mut() = Some(AttachedSnap {
             main,
             changes,
@@ -269,7 +245,6 @@ impl Center {
     /// Drop any cached attached changes snapshot.
     pub fn clear_attached_cache(&self) {
         self.attached_snap.borrow_mut().take();
-        self.reverted_open_snap.borrow_mut().take();
     }
 
     /// Look up one attached change item from the fresh same-command snapshot.
@@ -282,29 +257,12 @@ impl Center {
             .cloned()
     }
 
-    /// Look up any open change item (attached or detached) from the same-command snapshot.
-    pub fn cached_open_item(&self, change: &str) -> Option<Value> {
-        let slot = self.attached_snap.borrow();
-        let snap = slot.as_ref()?;
-        snap.changes
-            .iter()
-            .find(|c| c["id"].as_str() == Some(change))
-            .cloned()
-    }
-
     /// Look up all open changes on this machine matching `dir_id` from the fresh
-    /// same-command snapshot (optionally requiring the snapshot's `main` to match).
-    pub fn cached_open_for_dir(
-        &self,
-        dir_id: &str,
-        expected_main: Option<&str>,
-    ) -> Option<(String, Vec<Value>)> {
+    /// same-command snapshot.
+    pub fn cached_open_for_dir(&self, dir_id: &str) -> Option<(String, Vec<Value>)> {
         let (main, raw, needs_machine_filter) = {
             let slot = self.attached_snap.borrow();
             let snap = slot.as_ref()?;
-            if expected_main.is_some_and(|m| m != snap.main) {
-                return None;
-            }
             let items: Vec<Value> = snap
                 .changes
                 .iter()
@@ -326,37 +284,6 @@ impl Center {
             })
             .collect();
         Some((main, items))
-    }
-
-    /// Look up open changes for `dir_id` that carry at least one reverted landing,
-    /// reusing `reverted_open_snap` when `main` matches (survives `op: "publish"`).
-    pub fn cached_reverted_for_dir(&self, dir_id: &str, expected_main: &str) -> Option<Vec<Value>> {
-        let raw = {
-            let slot = self.reverted_open_snap.borrow();
-            let (snap_main, list) = slot.as_ref()?;
-            if snap_main != expected_main {
-                return None;
-            }
-            let items: Vec<Value> = list
-                .iter()
-                .filter(|c| c["ok"] == true && c["dir"]["id"].as_str() == Some(dir_id))
-                .cloned()
-                .collect();
-            items
-        };
-        if raw.is_empty() {
-            return Some(raw);
-        }
-        let ours = self.machine_id().ok()?;
-        Some(
-            raw.into_iter()
-                .filter(|c| {
-                    c["dir"]["machine"]
-                        .as_str()
-                        .is_none_or(|m| m.is_empty() || m == ours.as_str())
-                })
-                .collect(),
-        )
     }
 
     /// Three-way merge of arbitrary commits/trees via `op: "merge"` (`theirs`).
@@ -393,7 +320,6 @@ impl Center {
         self.last_wanted.set(None);
         self.main_cache.borrow_mut().take();
         self.attached_snap.borrow_mut().take();
-        self.reverted_open_snap.borrow_mut().take();
         self.seen_warnings.borrow_mut().clear();
         self.store.done();
     }

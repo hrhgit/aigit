@@ -269,7 +269,7 @@ proptest! {
                 prop_assert_eq!(got_tree, want_tree);
                 for ch in &changes[target_i..] {
                     let show = lab.ok(&repo, &["show", ch]);
-                    prop_assert_eq!(&show["change"]["state"], "open", "{}", show);
+                    prop_assert_eq!(&show["change"]["close_reason"], "reverted", "{}", show);
                 }
             }
             _ => {
@@ -285,7 +285,7 @@ proptest! {
                 prop_assert_eq!(&rev["entry"]["state"], "landed", "{}", rev);
                 prop_assert_eq!(lab.on_main("f.txt"), before, "content already gone stays the same");
                 let show = lab.ok(&repo, &["show", ch]);
-                prop_assert_eq!(&show["change"]["state"], "open", "{}", show);
+                prop_assert_eq!(&show["change"]["close_reason"], "reverted", "{}", show);
             }
         }
     }

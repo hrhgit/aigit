@@ -1,9 +1,8 @@
 //! Single catch-up tail (`reached_main`) called after any path moves a work
 //! directory's baseline to main, plus `taken_in` and `after_main_checkout_ff`.
 use super::finalize::FinalizeOutcome;
-use super::reverted::{has_any_open_reverted, settle_crossed_reverts};
 use super::state::LastLanded;
-use super::{Describe, WorkDir, ask, is_in_line, text};
+use super::{WorkDir, ask, is_in_line, text};
 use crate::center::Center;
 use crate::mirror::Who;
 use aigit_core::error::Result;
@@ -22,10 +21,6 @@ pub(super) struct ClosedChange {
 /// Close this directory's open change once its files equal `main` and nothing
 /// is in line (`queue::is_in_line`, including `waiting`). Always fetches a fresh
 /// `op:"changes"` AFTER the directory moved to `main`.
-///
-/// If the change has a reverted landing and no active landing, it stays open
-/// and keeps its local binding (`status` tells the user to keep editing or
-/// `aigit abandon`): no `wd.forget()`/`worked_here` loop.
 fn end_if_done(
     center: &Center,
     wd: &mut WorkDir,
@@ -93,10 +88,7 @@ fn end_if_done(
 }
 
 /// Single post-catch-up tail called AFTER a directory's baseline has moved to `main`:
-/// settles any crossed reverted changes (publishing on `main` before closing old
-/// absorbed changes), closes the change if done, and (when `remember_landed`)
-/// records `last_landed`. Snapshots only when `tree` is `None` AND a change or
-/// reverted open change is present (0 snapshots for normal idle dirs, F49).
+/// closes an attached change when done and remembers its live landing.
 pub(super) fn reached_main(
     center: &Center,
     wd: &mut WorkDir,
@@ -110,8 +102,7 @@ pub(super) fn reached_main(
     {
         return Ok(None);
     }
-    let has_reverted = has_any_open_reverted(center, wd, main)?;
-    if wd.state.change.is_none() && !has_reverted {
+    if wd.state.change.is_none() {
         return Ok(None);
     }
     let owned_tree;
@@ -122,12 +113,6 @@ pub(super) fn reached_main(
             &owned_tree
         }
     };
-    if has_reverted {
-        let _ = settle_crossed_reverts(center, wd, tree, main, &Describe::default())?;
-    }
-    if wd.state.change.is_none() {
-        return Ok(None);
-    }
     let ended = end_if_done(center, wd, tree, main)?;
     if remember_landed
         && let Some(ref closed) = ended
@@ -176,7 +161,7 @@ impl WorkDir {
 
 /// Called right after `mirror::branch::advance` fast-forwarded an enlisted main
 /// checkout from `from` to `main` (and after `branch.lock` was released).
-/// Scans files only when an open change or reverted change exists, then runs `reached_main`.
+/// Scans files only when an attached change exists, then runs `reached_main`.
 pub(crate) fn after_main_checkout_ff(
     center: &Center,
     wd: &mut WorkDir,

@@ -82,7 +82,7 @@ fn a_landing_is_taken_back_and_the_change_opens_again() {
         "by a new commit: main keeps its history"
     );
     let shown = show(&lab, &c1);
-    assert_eq!(shown["change"]["state"], "open", "{shown}");
+    assert_eq!(shown["change"]["close_reason"], "reverted", "{shown}");
     assert_eq!(shown["landed"][0]["reverted"], lab.main());
     assert_eq!(
         lab.entry(entry["entry"].as_i64().unwrap())["state"],
@@ -96,16 +96,6 @@ fn a_landing_is_taken_back_and_the_change_opens_again() {
         .unwrap();
     assert_eq!(said["data"]["landing"], landing.as_str());
     assert_eq!(said["data"]["reopened"], true);
-
-    // The change is open with what it had: landing its version again brings it back.
-    let version = shown["landed"][0]["version"].as_str().unwrap().to_string();
-    let r = lab.request(json!({"op": "enqueue", "change": c1, "version": version}));
-    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-    run(&lab);
-    assert_eq!(lab.main_line("f.txt", 2), "two");
-    let shown = show(&lab, &c1);
-    assert_eq!(shown["landed"].as_array().unwrap().len(), 2, "{shown}");
-    assert!(shown["landed"][1]["reverted"].is_null());
 }
 
 #[test]
@@ -260,7 +250,7 @@ fn an_interrupted_revert_is_recorded_once() {
         assert_eq!(lab.commits_on_main(), 3, "{point}: taken back exactly once");
         assert_eq!(lab.main_line("f.txt", 2), "2");
         assert_eq!(lab.count("reverted", Some(&c1)), 1, "{point}");
-        assert_eq!(show(&lab, &c1)["change"]["state"], "open");
+        assert_eq!(show(&lab, &c1)["change"]["close_reason"], "reverted");
     }
 }
 
@@ -288,7 +278,11 @@ fn landing_of(lab: &Lab, change: &str) -> String {
 #[test]
 fn a_landing_asked_for_again_is_not_taken_as_landed_when_main_is_read_again() {
     let lab = Lab::new("revert-again-rescan");
-    let c1 = land(&lab, "w1", 2, "two");
+    lab.no_follow();
+    let w = lab.connect("w1");
+    lab.set_line(&w, "f.txt", 2, "two");
+    let entry = lab.quiet(&w, &["land", "--no-wait"]);
+    let c1 = entry["entry"]["change"].as_str().unwrap().to_owned();
     lab.settle();
     let version = show(&lab, &c1)["landed"][0]["version"]
         .as_str()
@@ -385,7 +379,7 @@ fn a_landing_undone_by_hand_is_taken_back_all_the_same() {
     assert_eq!(done["state"], "landed", "{done}");
     let shown = show(&lab, &c1);
     assert_eq!(shown["landed"][0]["reverted"], lab.main(), "{shown}");
-    assert_eq!(shown["change"]["state"], "open");
+    assert_eq!(shown["change"]["close_reason"], "reverted");
     assert_eq!(lab.count("reverted", Some(&c1)), 1);
 }
 
@@ -501,6 +495,7 @@ fn a_revert_is_named_after_the_change() {
 #[test]
 fn show_text_marks_reverted_landing_and_restores_landed_when_relanded() {
     let lab = Lab::new("revert-show-text");
+    lab.no_follow();
     let repo = lab.repo();
     let w = lab.connect("w1");
     lab.set_line(&w, "f.txt", 2, "two");
@@ -514,7 +509,7 @@ fn show_text_marks_reverted_landing_and_restores_landed_when_relanded() {
         "before land: {before}"
     );
 
-    assert!(common::landed(&lab.ok(&w, &["land"])));
+    assert!(common::landed(&lab.quiet(&w, &["land", "--no-wait"])));
     lab.settle();
     let after_land = lab.text(&repo, &["show", &change]);
     assert!(

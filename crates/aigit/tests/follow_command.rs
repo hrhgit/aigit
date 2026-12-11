@@ -26,6 +26,7 @@ no) echo "not now" >&2; exit 1 ;;
 slow) sleep 30; exit 0 ;;
 half) set -- $paths; git diff --binary "$old" "$new" -- "$1" | git apply; exit 1 ;;
 esac
+[ -n "$paths" ] || exit 0
 git diff --binary "$old" "$new" -- $paths | git apply || exit 1
 echo '{"ok":true}'
 "#;
@@ -236,4 +237,56 @@ fn half_written_the_next_run_asks_for_the_rest() {
     let told = calls(&lab);
     assert_eq!(told.len(), 2, "{told:?}");
     assert_eq!(told[1]["paths"], serde_json::json!(["g.txt", "h.txt"]));
+}
+
+#[test]
+fn external_follow_must_preserve_local_edits() {
+    let Setup { lab, w1, w2 } = setup(
+        "follow-r50",
+        Some("git show refs/aigit/main:g.txt > g.txt && git show refs/aigit/main:f.txt > f.txt"),
+    );
+    lab.no_follow();
+    lab.set_line(&w2, "f.txt", 2, "kept in w2");
+    let before = head(&lab, &w2);
+    lab.quiet(&w1, &["sync"]);
+    lab.write(&w1, "g.txt", "other directory\n");
+    assert!(landed(&lab.quiet(&w1, &["land"])));
+    lab.git(&lab.repo(), &["config", "aigit.follow", "true"]);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(lab.read(&w2, "g.txt"), "other directory\n");
+    assert_eq!(
+        lab.line(&w2, "f.txt", 2),
+        "2",
+        "fixture must overwrite the protected line"
+    );
+    assert_eq!(head(&lab, &w2), before);
+    assert!(
+        lab.quiet(&w2, &["status"])["catch_up_error"]
+            .as_str()
+            .unwrap()
+            .contains("这次不算并上")
+    );
+}
+
+#[test]
+fn author_with_external_follow_receives_own_revert_as_a_normal_path_update() {
+    let Setup { lab, w1, w2 } = setup("follow-own-revert", None);
+    lab.set_line(&w2, "f.txt", 2, "own");
+    let entry = lab.quiet(&w2, &["land", "--no-wait"]);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let original = entry["entry"]["candidate"].as_str().unwrap();
+    assert_eq!(head(&lab, &w2), original);
+    assert_eq!(calls(&lab).last().unwrap()["paths"], serde_json::json!([]));
+    lab.write(&w2, "independent", "local\n");
+    lab.quiet(&w1, &["revert", original]);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    let main = lab.main();
+    let calls = calls(&lab);
+    let undo = calls.last().unwrap();
+    assert_eq!(undo["old_main"], original);
+    assert_eq!(undo["new_main"], main);
+    assert_eq!(undo["paths"], serde_json::json!(["f.txt"]));
+    assert_eq!(head(&lab, &w2), main);
+    assert_eq!(lab.line(&w2, "f.txt", 2), "2");
+    assert_eq!(lab.read(&w2, "independent"), "local\n");
 }

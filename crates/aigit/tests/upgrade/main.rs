@@ -93,6 +93,19 @@ impl Fixture {
     }
 }
 
+/// The first ordinary CLI command after upgrade closes the fixture's detached
+/// reopened change. Compare all other events against the original snapshot.
+fn before_revert_cleanup(fx: &Fixture, mut events: Value) -> Value {
+    let close = events["events"].as_array_mut().unwrap().pop().unwrap();
+    assert_eq!(close["kind"], "closed");
+    assert_eq!(close["change"], fx.meta["c2"]);
+    assert_eq!(close["data"]["reason"], "reverted");
+    assert!(close["time"].is_i64());
+    assert_eq!(close["seq"], events["next"]);
+    events["next"] = json!(close["seq"].as_i64().unwrap() - 1);
+    events
+}
+
 fn dir_entries(dir: &Path) -> BTreeSet<String> {
     fs::read_dir(dir)
         .unwrap()
@@ -389,11 +402,21 @@ fn upgrade_outputs_match_format_1_snapshots() {
         ),
         norm_status(fx.expected("status_wt1.json"), old_root, false)
     );
-    assert_eq!(fx.lab.quiet(&repo, &["ls"]), fx.expected("ls_open.json"));
-    assert_eq!(
-        fx.lab.quiet(&repo, &["ls", "--all"]),
-        fx.expected("ls_all.json")
-    );
+    let mut expected_open = fx.expected("ls_open.json");
+    expected_open["changes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|c| c["id"] != fx.meta["c2"]);
+    assert_eq!(fx.lab.quiet(&repo, &["ls"]), expected_open);
+    let mut expected_all = fx.expected("ls_all.json");
+    let reopened = expected_all["changes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|c| c["id"] == fx.meta["c2"])
+        .unwrap();
+    reopened["state"] = json!("closed");
+    assert_eq!(fx.lab.quiet(&repo, &["ls", "--all"]), expected_all);
     for (key, file, attached) in [
         ("c1", "show_landed.json", false),
         ("c2", "show_reverted.json", false),
@@ -402,18 +425,22 @@ fn upgrade_outputs_match_format_1_snapshots() {
         ("c_open", "show_open.json", true),
     ] {
         let id = fx.meta[key].as_str().unwrap();
-        assert_eq!(
-            norm_show(fx.lab.quiet(&repo, &["show", id]), true, attached),
-            norm_show(fx.expected(file), false, attached),
-            "{key}"
-        );
+        let actual = norm_show(fx.lab.quiet(&repo, &["show", id]), true, attached);
+        let mut expected = norm_show(fx.expected(file), false, attached);
+        if key == "c2" {
+            expected["change"]["state"] = json!("closed");
+            expected["change"]["close_reason"] = json!("reverted");
+            assert!(actual["change"]["closed"].is_i64());
+            expected["change"]["closed"] = actual["change"]["closed"].clone();
+        }
+        assert_eq!(actual, expected, "{key}");
     }
     assert_eq!(
         norm_queue(fx.lab.quiet(&repo, &["queue", "ls", "--all"]), true),
         norm_queue(fx.expected("queue_ls_all.json"), false)
     );
     assert_eq!(
-        fx.lab.quiet(&repo, &["events", "--since", "0"]),
+        before_revert_cleanup(&fx, fx.lab.quiet(&repo, &["events", "--since", "0"])),
         fx.expected("events.json")
     );
     let log_after = fx.lab.git(

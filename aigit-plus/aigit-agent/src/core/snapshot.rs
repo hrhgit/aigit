@@ -133,25 +133,6 @@ impl LastLanded {
     }
 }
 
-/// Content status of a reverted landing reported by CLI (`"reverted"[].content`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RevertedContent {
-    #[default]
-    Unchanged,
-    Modified,
-    Removed,
-}
-
-impl RevertedContent {
-    fn from_str(s: Option<&str>) -> Self {
-        match s {
-            Some("modified") => Self::Modified,
-            Some("removed") => Self::Removed,
-            _ => Self::Unchanged,
-        }
-    }
-}
-
 /// One reverted landing belonging to this directory, computed by CLI `aigit`
 /// (`status --json` and `dirs --status --json`, Req 2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -163,8 +144,6 @@ pub struct RevertedItem {
     pub title: String,
     pub reason: String,
     pub files: Vec<String>,
-    pub crossed: bool,
-    pub content: RevertedContent,
 }
 
 impl RevertedItem {
@@ -178,8 +157,6 @@ impl RevertedItem {
             title: v["title"].as_str().unwrap_or("").to_string(),
             reason: v["reason"].as_str().unwrap_or("").to_string(),
             files: strings(&v["files"]),
-            crossed: v["crossed"].as_bool().unwrap_or(false),
-            content: RevertedContent::from_str(v["content"].as_str()),
         })
     }
 

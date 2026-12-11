@@ -82,7 +82,7 @@ fn f33_f34_f45_revert_blocking_list_and_queue_wait() {
 
 // F35: plain external git commit on main is listed in `blocking_commits`, NOT called a landing.
 #[test]
-fn f35_plain_external_commit_listed_separately() {
+fn r22_f35_plain_external_commit_listed_separately() {
     let lab = Lab::new("f35-plain-commit");
     let repo = lab.repo();
     let w1 = lab.connect("w1");
@@ -103,6 +103,10 @@ fn f35_plain_external_commit_listed_separately() {
 
     let blocked = lab.run(&repo, &["revert", &c1], &[], None);
     assert_ne!(blocked.code, 0, "{}", blocked.out);
+    assert_eq!(
+        blocked.json["message"],
+        "撤回请求被拒：这些文件和当前主干冲突。主干没动"
+    );
     let landings = blocked.json["data"]["blocking"].as_array().unwrap();
     assert!(
         landings.is_empty(),
@@ -187,4 +191,68 @@ fn f14_blocking_landing_on_side_parent_of_merge_is_listed() {
         blocked.out
     );
     let _ = fs::metadata(&repo);
+}
+
+#[test]
+fn r17_rejection_lists_descendants_including_remote_landings() {
+    let lab = Lab::new("r17-list");
+    let repo = lab.repo();
+    let w = lab.connect("w");
+    let start = lab.main();
+    lab.set_line(&w, "f.txt", 2, "ours");
+    let entry = lab.quiet(&w, &["land"])["entry"].clone();
+    let landing = lab.main();
+    lab.set_line(&w, "f.txt", 2, "remote");
+    lab.git(&w, &["add", "f.txt"]);
+    let tree = lab.git(&w, &["write-tree"]);
+    let remote = lab.git(
+        &repo,
+        &[
+            "commit-tree",
+            &tree,
+            "-p",
+            &landing,
+            "-m",
+            "remote change\n\nAigit-Change: aabbccdd\nAigit-Version: 12345678",
+        ],
+    );
+    lab.set_line(&w, "f.txt", 2, "parallel");
+    lab.git(&w, &["add", "f.txt"]);
+    let side_tree = lab.git(&w, &["write-tree"]);
+    let parallel = lab.git(
+        &repo,
+        &["commit-tree", &side_tree, "-p", &start, "-m", "parallel"],
+    );
+    lab.set_line(&w, "f.txt", 2, "merged");
+    lab.git(&w, &["add", "f.txt"]);
+    let merged_tree = lab.git(&w, &["write-tree"]);
+    let merged = lab.git(
+        &repo,
+        &[
+            "commit-tree",
+            &merged_tree,
+            "-p",
+            &parallel,
+            "-p",
+            &remote,
+            "-m",
+            "merge",
+        ],
+    );
+    let adv = lab.request(json!({"op":"advance","commit":merged,"shared":true}));
+    assert_eq!(adv.json["ok"], true, "{}", adv.out);
+    let rejected = lab.run(
+        &repo,
+        &["revert", entry["change"].as_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(rejected.code, 1, "{}", rejected.out);
+    let data = &rejected.json["data"];
+    assert_eq!(
+        data["blocking"],
+        json!([{"commit":remote,"change":"aabbccdd","title":"remote change"}]),
+        "{data}"
+    );
+    assert!(data["blocking_commits"].is_null(), "{data}");
 }

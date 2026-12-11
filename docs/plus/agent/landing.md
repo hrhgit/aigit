@@ -61,12 +61,6 @@
   后续成功落地、改动关闭或回到与主干一致时清零。挡住自动落地时，在该版本改动的文件上挂一次性
   核心附注（`check-failed`，`once: true, keep: true`），在 agent 下一次改到这些文件时送出一句
   “最近一次检查失败，这一版先不自动落，提交或检查通过后落”，同一件事只说一次。
-- **落地被撤回后原样内容不自动再落（单一门禁，每次现算）**：不持久化 `revert_hold` 或 `landing.reverted`。
-  每次进入 `timing::land`（回合结束、检查通过、信号 4/5，以及 `git commit` 和合并收尾信号 1）
-  都现场看命令行刚给的 `reverted` 数组：只要存在 `crossed == true && content == "unchanged"`
-  的被撤落地，就直接返回 `Landing::Reverted` 不自动落，并保证 `reverted:<落地提交>` 待办挂在
-  对应文件上；agent 改过这些内容（`modified`）或拿掉（`removed`）后门自动打开。未越过撤回提交
-  的目录不拦；显式运行 `aigit land` 或外部经内核请求重新排上的落地不过这道门。
 
 ## 落地后说什么（`outcome::settle`）
 
@@ -86,16 +80,7 @@
     信号 5）、忙碌期间的 `on-event` 刷新及其他非边界 hook；这些时候被拒只在
     `aigit agent status`（`rejected` 字段与文字行）和 `aigit status` 里看得到，
     下一个时机版本变了就照常再交。状态里不另存触发来源，只看此刻是不是边界和内核现状。
-- **落地被撤回走同一条边界路径（`reverted::reconcile`）**：`aigit-agent` 不再自己走 git
-  算越过或文件差异，也不在 `on-event` 里轮询 `queue run`。所有入口（hook 刷新、`on-event`
-  含 `closed` 事件经单次 `aigit dirs --status --json`）直接读命令行算好的 `reverted` 列表：
-  在边界（回合结束、提交工具调用、空闲叫醒、会话已结束）对 `crossed && content == "unchanged"`
-  挂 `reverted:<落地提交>` 待办（统一归主 agent `MAIN`，独立 `Lead` 子 agent 同样听得到，防同目录
-  `Helper` 偷听），中途改到被撤文件时当场挂出并送达。同文件优先级：`reverted` 压过 `caught-up`
-  （不误拒整文件写入）；有主干冲突时先只说冲突、解完再说撤回；与同改动或重叠文件的 `land-failed`
-  只留一句。内容改回与主干一致、重落或 `aigit abandon` 关改动后自动撤掉待办与警报。
-  回合结束无法回话的宿主或时刻（如 `dsh` `turn/end`、`StopFailure`、`Interrupt`、失败 `Stop`）
-  记 `due_next_turn`，于下一轮开头（`TurnStart` / `BeforeModel`）送出。
+- **落地被撤回**：本机作者目录从 `status` 或 `dirs --status` 的 `reverted` 历史生成一次待办，和落地被拒共用边界送话。空闲时叫醒，会话已结束时交给下一会话。消息列出撤回说明和文件，给出 `git show <落地提交>`。agent 自己取回内容再改时照常落地。
 - **环境故障（`detail.infra == true`）照旧**：不挂阻塞待办；`land_env` 警报由内核现状
   现算，边界上按 `reported_env_entry` 每条只在 stderr 提示一次后放行。
 - **回合结束等待**：经 `aigit queue wait --settled --json` 最多等 `turnEndWait`

@@ -528,6 +528,8 @@ impl DirState {
     /// Clear every field scoped to an open change. Shared by `events.rs`
     /// (`closed`), `record::switch`, `outcome::settle`, and `deliver::refresh`.
     pub fn close_change(&mut self) {
+        self.session.woken = None;
+        self.withdraw(CORE, alarms::WAKE_FAILED);
         self.repo.change = None;
         self.repo.version = None;
         self.repo.version_seq = 0;
@@ -562,11 +564,6 @@ impl DirState {
         self.session.reset_for(new_id);
         self.landing.reset_session();
         self.withdraw(CORE, alarms::WAKE_FAILED);
-        // Drop finished `reverted:*` notes on session switch so a new session
-        // inheriting unchanged reverted content hears it once (F05 / Req 6).
-        self.inbox.notes.retain(|w| {
-            !(w.from == CORE && super::reverted::is_reverted_key(&w.key) && w.finished())
-        });
         for w in self
             .inbox
             .notes
@@ -575,7 +572,6 @@ impl DirState {
         {
             w.said = None;
             w.told.clear();
-            w.due_next_turn = false;
             w.waking_until = None;
         }
         self.clear_due();

@@ -68,23 +68,11 @@ fn idle_last_landed_line(r: &Value) -> Option<String> {
                     short(&last["relanded"])
                 ));
             }
-            return Some(format!(
-                "上一个{named}的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。"
-            ));
+            return Some(format!("上一个{named}的落地已撤回（提交 {main}）。"));
         }
         return Some(format!("上一个{named}已落地（主干 {main}）。"));
     }
-    // F48: even after `last_landed` was consumed by an earlier `sync`/`land`,
-    // still surface an uncrossed reverted landing from `r["reverted"]`.
-    let rev = items(&r["reverted"]).find(|v| v["crossed"] == false)?;
-    let (id, title) = (short(&rev["change"]), s(&rev["title"]));
-    let named = match title.is_empty() {
-        true => format!("改动 {id}"),
-        false => format!("改动 {id} “{title}”"),
-    };
-    Some(format!(
-        "之前的{named}的落地被撤回了。这个目录跟上主干以后，那份内容留在这里，算没落地的修改。"
-    ))
+    None
 }
 
 fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
@@ -270,12 +258,14 @@ pub(crate) fn work_text(r: &Value) -> String {
         });
         if let Some(hit) = active_landed {
             lines.push(format!("当前版本已落地（主干 {}）。", short(&hit["main"])));
-        } else if items(&st["landed"]).any(|l| l["reverted"].is_string())
-            && items(&st["landed"]).all(|l| l["reverted"].is_string())
-        {
-            let id = short(&st["change"]["id"]);
-            lines.push(format!("改动 {id} 已撤回，可以接着改或者 aigit abandon。"));
         }
+    }
+    for rev in items(&r["reverted"]).filter(|rev| rev["landing"] != r["last_landed"]["main"]) {
+        lines.push(format!(
+            "落地 {} “{}”已撤回。",
+            short(&rev["landing"]),
+            s(&rev["title"])
+        ));
     }
     match s(&r["closed"]) {
         "landed" => lines.push("这个改动已全部落地，已关闭。".to_string()),

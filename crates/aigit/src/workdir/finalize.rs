@@ -1,14 +1,13 @@
 //! Finalizing `merging` records and moving a worktree's HEAD and index onto
 //! main (delegating `aigit.main` moves to `mirror::branch::advance`).
 use super::WorkDir;
-use super::apply::IndexReset;
-use super::reverted::{adjust_base_for_reverts, own_reverts};
+use super::apply::{IndexMove, IndexReset};
 use super::state::Merging;
 use crate::center::Center;
 use crate::mirror::{self, Advance, AdvanceOutcome, Checkout, Who};
+use aigit_core::RefUpdate;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::platform::{failpoint, now, test_pause};
-use aigit_core::{ExistingEntry, RefUpdate, TreeEdit, TreeEditor};
 
 /// Outcome of `WorkDir::finalize`: decided cleanly without lock-outside guessing or spin-retries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,7 +34,7 @@ impl WorkDir {
         from: &str,
         to: &str,
         message: &str,
-        with_test_hooks: bool,
+        mode: IndexMove,
     ) -> Result<AdvanceOutcome> {
         self.ensure_worktree()?;
         let (h1, b1) = self.git.head_position(&self.gitdir)?;
@@ -44,21 +43,33 @@ impl WorkDir {
         }
         let from_tree = center.git.tree_of(from)?;
         let to_tree = center.git.tree_of(to)?;
-        let changed_index = from_tree != to_tree;
-        if changed_index && self.merge_index(&from_tree, &to_tree)? == IndexReset::LockBusy {
+        let changed_index = mode == IndexMove::Abandon || from_tree != to_tree;
+        let before = if mode == IndexMove::Abandon {
+            Some(
+                self.git
+                    .write_tree(&self.gitdir.join("index").to_string_lossy())?,
+            )
+        } else {
+            None
+        };
+        let moved = match mode {
+            IndexMove::Abandon => self.reset_index(&to_tree)?,
+            _ if changed_index => self.merge_index(&from_tree, &to_tree)?,
+            _ => IndexReset::Done,
+        };
+        if moved == IndexReset::LockBusy {
             return Ok(AdvanceOutcome::Busy {
                 detail: "index.lock 被占用".to_string(),
             });
         }
-        if with_test_hooks {
+        if mode == IndexMove::Follow {
             failpoint("merge_index");
             test_pause("finalize_move_head");
         }
         let (h2, b2) = self.git.head_position(&self.gitdir)?;
         if h2 != from || b2.as_deref() != branch {
-            if changed_index && center.git.tree_of(&h2).ok().as_deref() == Some(from_tree.as_str())
-            {
-                let _ = self.reset_index(&from_tree);
+            if changed_index && center.git.tree_of(&h2)? == from_tree {
+                self.undo_index(&from_tree, &to_tree, before.as_deref())?;
             }
             return Ok(AdvanceOutcome::Moved { now: Some(h2) });
         }
@@ -71,11 +82,15 @@ impl WorkDir {
             RefUpdate::Moved => Ok(AdvanceOutcome::Advanced),
             RefUpdate::AlreadyThere => Ok(AdvanceOutcome::AlreadyThere),
             RefUpdate::Raced { now } => {
-                self.restore_index_if_at(from, &from_tree, changed_index);
+                if changed_index && self.git.head_position(&self.gitdir)?.0 == from {
+                    self.undo_index(&from_tree, &to_tree, before.as_deref())?;
+                }
                 Ok(AdvanceOutcome::Moved { now })
             }
             RefUpdate::LockBusy { detail } => {
-                self.restore_index_if_at(from, &from_tree, changed_index);
+                if changed_index && self.git.head_position(&self.gitdir)?.0 == from {
+                    self.undo_index(&from_tree, &to_tree, before.as_deref())?;
+                }
                 Ok(AdvanceOutcome::Busy { detail })
             }
         };
@@ -83,16 +98,15 @@ impl WorkDir {
         res
     }
 
-    pub(crate) fn restore_index_if_at(&self, commit: &str, tree: &str, changed: bool) {
-        if changed
-            && self
-                .git
-                .head_position(&self.gitdir)
-                .ok()
-                .is_some_and(|(h, _)| h == commit)
-        {
-            let _ = self.reset_index(tree);
+    fn undo_index(&self, from: &str, to: &str, original: Option<&str>) -> Result<()> {
+        let result = match original {
+            Some(tree) => self.reset_index(tree)?,
+            None => self.merge_index(to, from)?,
+        };
+        if result == IndexReset::LockBusy {
+            return err("busy", "恢复暂存区时 index.lock 被占用");
         }
+        Ok(())
     }
 
     /// Move HEAD + index for `abandon`: uses `mirror::advance` for `aigit.main`
@@ -114,7 +128,7 @@ impl WorkDir {
                     to,
                     checkout: Some(Checkout::IndexOnly {
                         wd: self,
-                        with_test_hooks: false,
+                        mode: IndexMove::Abandon,
                     }),
                     who: Who::User,
                     message: "aigit: abandon",
@@ -123,7 +137,14 @@ impl WorkDir {
                 },
             )?
         } else {
-            self.advance_index_and_ref(center, branch, from, to, "aigit: abandon", false)?
+            self.advance_index_and_ref(
+                center,
+                branch,
+                from,
+                to,
+                "aigit: abandon",
+                IndexMove::Abandon,
+            )?
         };
         self.clear_position();
         match outcome {
@@ -157,10 +178,7 @@ impl WorkDir {
     /// when `head` is an ancestor of `main`, or build a merge commit carrying
     /// `Aigit-Catch-Up: <main>` joining local commits with `main`.
     ///
-    /// Adjusts `fork` for own reverts via the shared helper (Req 3) and, when a
-    /// genuine conflict was resolved in the worktree, copies ONLY the conflicting
-    /// paths from `tree` onto `committed.tree` so uncommitted edits on other
-    /// files and untracked files are never silently committed (F08).
+    /// Only conflict resolutions enter the commit. Other local edits stay in the files.
     fn compute_finalize_head(
         &self,
         center: &Center,
@@ -176,29 +194,8 @@ impl WorkDir {
             fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
         let ours = center.git.tree_of(head)?;
         let main_tree = center.git.tree_of(main)?;
-        let reverts = own_reverts(center, self, &fork, main)?;
-        let merge_base = if reverts.is_empty() {
-            fork
-        } else {
-            let fork_tree = center.git.tree_of(&fork)?;
-            adjust_base_for_reverts(center, &fork_tree, &ours, &main_tree, &reverts)?.0
-        };
-        let committed = center.merge_trees(&merge_base, &ours, &main_tree)?;
-        let joined = if committed.clean() {
-            committed.tree
-        } else {
-            let mut editor = TreeEditor::new(&center.git);
-            let mut edits = Vec::with_capacity(committed.conflicts.len());
-            for path in &committed.conflicts {
-                let pb = path.as_bytes();
-                let edit = match editor.lookup(tree, pb)? {
-                    Some(ExistingEntry::File { mode, oid }) => TreeEdit::Set { mode, oid },
-                    _ => TreeEdit::Remove,
-                };
-                edits.push((pb.to_vec(), edit));
-            }
-            editor.apply(&committed.tree, &edits)?
-        };
+        let committed = center.merge_trees(&fork, &ours, &main_tree)?;
+        let joined = super::resolution::resolved_tree(center, committed, tree)?;
         let message = format!(
             "aigit: 并入主干 {}\n\n{}: {main}\n",
             &main[..main.len().min(12)],
@@ -283,7 +280,7 @@ impl WorkDir {
                     to: &new_head,
                     checkout: Some(Checkout::IndexOnly {
                         wd: self,
-                        with_test_hooks: true,
+                        mode: IndexMove::Follow,
                     }),
                     who: effective_who,
                     message: msg,
@@ -292,7 +289,14 @@ impl WorkDir {
                 },
             )?
         } else {
-            self.advance_index_and_ref(center, branch.as_deref(), &head, &new_head, msg, true)?
+            self.advance_index_and_ref(
+                center,
+                branch.as_deref(),
+                &head,
+                &new_head,
+                msg,
+                IndexMove::Follow,
+            )?
         };
         self.clear_position();
         self.finish_finalize(center, &m, branch.as_deref(), on_main, who, outcome)

@@ -117,10 +117,7 @@ pub fn run(
         }
     };
     let entry = cli_entry(&entry);
-    if !wait {
-        return Ok((json!({"entry": entry}), 0));
-    }
-    let entry = if entry["state"].as_str() == Some("queued") {
+    let entry = if wait && entry["state"].as_str() == Some("queued") {
         let id = entry["entry"].as_i64().unwrap_or(0);
         match wait::entry(center, id, WaitOpts::default())? {
             WaitOutcome::Done(e) | WaitOutcome::TimedOut(e) => e,
@@ -128,15 +125,15 @@ pub fn run(
     } else {
         entry
     };
+    if entry["state"] == "landed" {
+        crate::workdir::close_gone(center)?;
+    }
+    if !wait {
+        return Ok((json!({"entry": entry}), 0));
+    }
     let main = center.git.ref_commit(MAIN)?;
     match s(&entry["state"]) {
-        "landed" => {
-            // F44: immediately close reopened changes whose workdir was deleted
-            // before this revert ran.
-            let _ = crate::workdir::close_gone(center);
-            Ok((json!({"entry": entry, "main": main}), 0))
-        }
-        "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
+        "landed" | "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
         _ => {
             let why = rejection(&entry);
             let res = not_landed(entry.clone(), "请求", why);
@@ -178,10 +175,11 @@ pub(crate) fn enrich_revert_conflict(
     let (Some(after), Some(at_main)) = (after, at_main) else {
         return Err(err);
     };
-    let (blocking, plain_commits) = find_blocking_commits(center, after, at_main, &paths);
+    let (blocking, plain_commits) = find_blocking_commits(center, after, at_main, &paths)?;
+    err.message = "撤回请求被拒：这些文件和当前主干冲突。主干没动".to_string();
     let mut sections = Vec::new();
     if !blocking.is_empty() {
-        let mut sec = String::from("后来改过同一个文件的落地（先撤最上面的那个）：");
+        let mut sec = String::from("后来改过同一个文件的落地：");
         for item in &blocking {
             let sha: String = s(&item["commit"]).chars().take(8).collect();
             sec.push_str(&format!("\n  {sha} {}", s(&item["title"])));
@@ -197,6 +195,7 @@ pub(crate) fn enrich_revert_conflict(
         sections.push(sec);
     }
     if !sections.is_empty() {
+        sections.push("请先撤回上面列出的提交，再撤这次落地。".into());
         err.data["detail"] = json!(sections.join("\n"));
     }
     err.data["blocking"] = json!(blocking);
@@ -215,15 +214,18 @@ fn find_blocking_commits(
     after: &str,
     at_main: &str,
     paths: &[String],
-) -> (Vec<Value>, Vec<Value>) {
+) -> Result<(Vec<Value>, Vec<Value>)> {
     if after.is_empty() || at_main.is_empty() || after == at_main || paths.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
     let range = format!("{after}..{at_main}");
     let mut args = vec![
         "log",
         "-z",
         "--topo-order",
+        "--full-history",
+        "--ancestry-path",
+        "--no-merges",
         "--format=%H%x1f%s%x1f%B",
         &range,
         "--",
@@ -231,16 +233,11 @@ fn find_blocking_commits(
     for p in paths {
         args.push(p.as_str());
     }
-    let Ok(out) = center
+    let out = center
         .git
-        .run_env(&args, &[("GIT_LITERAL_PATHSPECS", "1")], None)
-    else {
-        return (Vec::new(), Vec::new());
-    };
+        .run_env(&args, &[("GIT_LITERAL_PATHSPECS", "1")], None)?;
     let mut candidates: Vec<(String, String, String)> = Vec::new();
     let mut plain: Vec<Value> = Vec::new();
-    let mut change_ids: Vec<String> = Vec::new();
-    let mut seen_changes: HashSet<String> = HashSet::new();
     for rec in out.split('\0') {
         let rec = rec.trim_start_matches(['\n', '\r']);
         if rec.is_empty() {
@@ -255,9 +252,6 @@ fn find_blocking_commits(
             continue;
         }
         if let Some(change) = git::trailers(body, trailers::CHANGE).pop() {
-            if seen_changes.insert(change.clone()) {
-                change_ids.push(change.clone());
-            }
             candidates.push((sha.to_string(), change, subject.trim().to_string()));
         } else {
             plain.push(json!({
@@ -266,36 +260,61 @@ fn find_blocking_commits(
             }));
         }
     }
-    if candidates.is_empty() {
-        return (Vec::new(), plain);
-    }
-    let mut live_landings: HashSet<String> = HashSet::new();
-    let mut titles: HashMap<String, String> = HashMap::new();
-    if let Ok(resp) = ask(
-        center,
-        json!({"op": "changes", "ids": change_ids, "with": ["landings"], "on_disk": true}),
-    ) {
+    Ok((blocking_landings(center, &range, candidates)?, plain))
+}
+
+/// Filter candidate landings by their current status and resolve their titles.
+fn blocking_landings(
+    center: &Center,
+    range: &str,
+    candidates: Vec<(String, String, String)>,
+) -> Result<Vec<Value>> {
+    let distinct: HashSet<_> = candidates.iter().map(|(_, change, _)| change).collect();
+    let change_ids: Vec<_> = distinct.into_iter().collect();
+    let mut undone = HashSet::new();
+    let mut titles = HashMap::new();
+    for ids in change_ids.chunks(1000) {
+        let resp = ask(
+            center,
+            json!({"op":"changes", "ids":ids,"with":["landings"],"on_disk":true}),
+        )?;
         for item in crate::workdir::items(&resp["changes"]) {
             if item["ok"] != true {
-                continue;
+                if item["error"] == "not_found" {
+                    continue;
+                }
+                return Err(item_err(item));
             }
-            if let Some(cid) = item["id"].as_str()
-                && let Some(t) = item["title"].as_str().filter(|t| !t.is_empty())
-            {
-                titles.insert(cid.to_string(), t.to_string());
+            if let (Some(cid), Some(title)) = (
+                item["id"].as_str(),
+                item["title"].as_str().filter(|t| !t.is_empty()),
+            ) {
+                titles.insert(cid.to_owned(), title.to_owned());
             }
             for l in crate::workdir::items(&item["landings"]) {
-                if l["reverted"].is_null()
-                    && let Some(mc) = l["main_commit"].as_str().filter(|s| !s.is_empty())
+                if l["reverted"].is_string()
+                    && let Some(commit) = l["main_commit"].as_str()
                 {
-                    live_landings.insert(mc.to_string());
+                    undone.insert(commit.to_owned());
                 }
             }
         }
     }
+    // A remote version may not have reached this center yet. Its landing and
+    // any later revert still have trailers in the reachable git history.
+    if candidates.iter().any(|(_, id, _)| !titles.contains_key(id)) {
+        let messages =
+            center
+                .git
+                .run(&["log", "-z", "--format=%B", "--grep=^Aigit-Revert:", range])?;
+        for msg in messages.split('\0') {
+            undone.extend(git::trailers(msg, trailers::REVERT));
+        }
+    }
+
     let blocking = candidates
         .into_iter()
-        .filter(|(sha, _, _)| live_landings.contains(sha))
+        .filter(|(sha, _, _)| !undone.contains(sha))
         .map(|(sha, change, subject)| {
             let title = titles.get(&change).cloned().unwrap_or(subject);
             json!({
@@ -305,7 +324,7 @@ fn find_blocking_commits(
             })
         })
         .collect();
-    (blocking, plain)
+    Ok(blocking)
 }
 
 pub fn text(v: &Value) -> String {

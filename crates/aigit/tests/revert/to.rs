@@ -24,8 +24,8 @@ fn run(lab: &Lab) {
     lab.settle();
 }
 
-fn state(lab: &Lab, change: &str) -> Value {
-    lab.quiet(&lab.repo(), &["show", change])["change"]["state"].clone()
+fn close_reason(lab: &Lab, change: &str) -> Value {
+    lab.quiet(&lab.repo(), &["show", change])["change"]["close_reason"].clone()
 }
 
 fn tree(lab: &Lab, commit: &str) -> String {
@@ -83,7 +83,7 @@ fn main_is_put_back_by_one_commit_and_every_landing_is_taken_back() {
     );
     for c in [&c1, &c2] {
         assert_eq!(lab.count("reverted", Some(c)), 1, "{c}");
-        assert_eq!(state(&lab, c), "open", "reopened");
+        assert_eq!(close_reason(&lab, c), "reverted", "{c}");
     }
     let said = lab.text(&repo, &["revert", "--to", &start]);
     assert!(said.contains("没有要退的"), "{said}");
@@ -344,7 +344,7 @@ fn rollback_from_another_center_settles_matching_in_line_entries_by_target_and_u
     );
     for c in [&c1, &c2] {
         assert_eq!(lab.count("reverted", Some(c)), 1, "{c}");
-        assert_eq!(state(&lab, c), "open", "{c}");
+        assert_eq!(close_reason(&lab, c), "reverted", "{c}");
     }
 }
 

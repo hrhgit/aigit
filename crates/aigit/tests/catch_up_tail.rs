@@ -12,9 +12,7 @@ fn head(lab: &Lab, dir: &Path) -> String {
     lab.git(dir, &["rev-parse", "HEAD"])
 }
 
-// W05 #1: reverted change stays open & attached (`changes.attached == 1` + local
-// `aigit-work.json`), `sync`/`status` do NOT enter a forget/worked_here rebind loop,
-// `status` prompts to continue editing or `aigit abandon`, and `abandon` closes cleanly.
+// A directory that never followed its own landing still has an independent local edit.
 #[test]
 fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     let lab = Lab::new("ct-w05-1-revert");
@@ -32,13 +30,14 @@ fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     assert_eq!(rev.code, 0, "{}", rev.out);
     lab.quiet(&repo, &["queue", "run"]);
 
-    // `sync` absorbs revert commit: files match main, change stays open & bound locally.
+    // The base and the new main have the same tree. The local edit survives.
     let synced = lab.quiet(&w1, &["sync"]);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "v1");
     assert!(synced["closed"].is_null(), "{synced}");
     assert_eq!(synced["status"]["change"]["id"], c1.as_str(), "{synced}");
 
     // Repeated `status` never prints a `worked_here` recovery warning on stderr and
-    // shows the clear guidance prompt.
+    // reports the historical revert.
     let st_run = lab.run(&w1, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(st_run.code, 0, "{} {}", st_run.out, st_run.err);
     assert!(
@@ -48,10 +47,7 @@ fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     );
     assert_eq!(st_run.json["status"]["change"]["id"], c1.as_str());
     let text = lab.text(&w1, &["status"]);
-    assert!(
-        text.contains("已撤回，可以接着改或者 aigit abandon"),
-        "{text}"
-    );
+    assert!(text.contains("已撤回"), "{text}");
 
     // `abandon` closes `c1` cleanly.
     lab.ok(&w1, &["abandon"]);

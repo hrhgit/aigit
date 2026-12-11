@@ -128,8 +128,8 @@ fn sync_does_not_close_change_with_in_flight_landing_or_waiting_entry() {
     assert_eq!(rev.code, 0, "{}", rev.out);
     let after_rev = lab.ok(&repo, &["show", &c1]);
     assert_eq!(
-        after_rev["change"]["state"], "open",
-        "revert must reopen landed change instead of being blocked by false empty close: {after_rev}"
+        after_rev["change"]["close_reason"], "reverted",
+        "{after_rev}"
     );
 
     // Case B: `waiting` entry keeps change open when local edit is reverted and `sync` runs.
@@ -155,11 +155,8 @@ fn sync_does_not_close_change_with_in_flight_landing_or_waiting_entry() {
     assert_eq!(open_changes(&lab), 1);
 }
 
-// W05 #1 / M22: 撤回一次落地后改动重新打开，无论是否曾发生 close/forget 崩溃：
-// 不把重开的改动误关成 `empty`，也不清本地绑定制造 `forget <-> worked_here` 循环；
-// `status` 明确提示“改动 X 已撤回，可以接着改或者 aigit abandon”，`abandon` 可干净关闭。
 #[test]
-fn reverted_change_keeps_binding_and_prompts_continue_or_abandon() {
+fn stale_binding_after_close_forget_cannot_rebind() {
     for follow_mode in [true, false] {
         let lab = Lab::new(&format!("m22-close-forget-{follow_mode}"));
         if !follow_mode {
@@ -207,29 +204,11 @@ fn reverted_change_keeps_binding_and_prompts_continue_or_abandon() {
             assert!(synced["closed"].is_null(), "follow={follow_mode}: {synced}");
         }
 
-        let shown = lab.ok(&repo, &["show", &c1]);
         assert_eq!(
-            shown["change"]["state"], "open",
-            "reopened change must not be misclosed as empty (follow={follow_mode}): {shown}"
+            lab.ok(&repo, &["show", &c1])["change"]["close_reason"],
+            "reverted"
         );
-        // w1 keeps local binding and `status` prompts to continue editing or run `aigit abandon`.
-        let st = lab.ok(&w1, &["status"]);
-        assert_eq!(
-            st["status"]["change"]["id"],
-            c1.as_str(),
-            "w1 must keep binding to reverted c1 (follow={follow_mode}): {st}"
-        );
-        let text = lab.text(&w1, &["status"]);
-        assert!(
-            text.contains("已撤回，可以接着改或者 aigit abandon"),
-            "follow={follow_mode}: {text}"
-        );
-
-        // `aigit abandon` cleanly closes c1 as `abandoned` and clears local binding.
-        lab.ok(&w1, &["abandon"]);
-        let after = lab.ok(&repo, &["show", &c1]);
-        assert_eq!(after["change"]["state"], "closed", "{after}");
-        assert_eq!(after["change"]["close_reason"], "abandoned", "{after}");
-        assert!(lab.ok(&w1, &["status"])["status"].is_null());
+        assert!(lab.quiet(&w1, &["status"])["status"].is_null());
+        assert_eq!(lab.line(&w1, "f.txt", 2), "2");
     }
 }

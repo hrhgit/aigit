@@ -1,5 +1,5 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
-use super::origin::{dir_id, is_local_machine, is_strict_local_machine};
+use super::origin::{is_local_machine, is_strict_local_machine, read_dir_id};
 use super::worktree::{self, Location};
 use super::{WorkDir, ask, is_in_line, items, reverted_status, view};
 use crate::center::Center;
@@ -7,12 +7,6 @@ use aigit_core::error::Result;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
-
-struct OpenCenterInfo {
-    title: String,
-    labels: Value,
-    status: Value,
-}
 
 fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &str) -> String {
     if let Some(m) = &state.merging {
@@ -32,92 +26,37 @@ fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &st
         .unwrap_or_default()
 }
 
-fn collect_open_maps(
-    latest: &Value,
-    main: &Value,
-    ours: &str,
-    with_status: bool,
-) -> (HashMap<String, OpenCenterInfo>, HashMap<String, Vec<Value>>) {
-    let mut open_info: HashMap<String, OpenCenterInfo> = HashMap::new();
-    let mut open_by_dir: HashMap<String, Vec<Value>> = HashMap::new();
-    for item in items(&latest["changes"]) {
-        if item["ok"] != true {
-            continue;
-        }
-        let Some(id) = item["id"].as_str() else {
-            continue;
-        };
-        let title = item["title"].as_str().unwrap_or("").to_string();
-        let labels = item["latest"]["labels"]
-            .as_object()
-            .map(|m| Value::Object(m.clone()))
-            .unwrap_or_else(|| json!({}));
-        let status = if with_status {
-            view::cli_dir_status(item, main)
-        } else {
-            Value::Null
-        };
-        open_info.insert(
-            id.to_string(),
-            OpenCenterInfo {
-                title,
-                labels,
-                status,
-            },
-        );
-        if with_status
-            && is_local_machine(item, ours)
-            && let Some(did) = item["dir"]["id"].as_str().filter(|s| !s.is_empty())
-        {
-            open_by_dir
-                .entry(did.to_string())
-                .or_default()
-                .push(item.clone());
-        }
-    }
-    (open_info, open_by_dir)
-}
-
-fn strip_dir_self_conflicts(status: &mut Value, dir_open: &[Value]) {
-    if dir_open.len() <= 1 {
-        return;
-    }
-    let Some(arr) = status["conflicts"].as_array_mut() else {
-        return;
-    };
-    arr.retain(|c| {
-        c["with"]
-            .as_str()
-            .is_none_or(|cid| !dir_open.iter().any(|item| item["id"].as_str() == Some(cid)))
-    });
-}
-
 /// The work directories of ours, each with the open change being worked on in
 /// it. Both `title` and `labels` come directly from the center (`op:"changes"`),
 /// never from `aigit-work.json`, so `dirs` and `show`/`status` never drift.
 ///
 /// With `with_status == true`, also attaches `"status"`, `"base"`, and
-/// `"reverted"` (Req 2) using a single batched `op: "changes"` read.
+/// `"reverted"` from the directory’s landing history.
 pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     let req = if with_status {
-        json!({"op": "changes", "open": true, "with": ["dir", "conflicts", "landings", "queue"]})
+        json!({"op":"changes", "all":true, "with":["dir", "conflicts", "landings", "queue"]})
     } else {
-        json!({"op": "changes", "open": true})
+        json!({"op":"changes", "open":true, "with":["dir"]})
     };
-    let latest = ask(center, req)?;
-    let main = latest["main"].clone();
+    let mut latest = ask(center, req)?;
+    let main = latest["main"].take();
     let main_str = main.as_str().unwrap_or("");
-    let ours = if with_status {
-        center.machine_id()?
-    } else {
-        String::new()
-    };
-    let (open_info, open_by_dir) = collect_open_maps(&latest, &main, &ours, with_status);
-
+    let mut by_dir: HashMap<String, Vec<Value>> = HashMap::new();
+    let ours = center.machine_id()?;
+    for item in latest["changes"].as_array_mut().into_iter().flatten() {
+        if is_local_machine(item, &ours)
+            && let Some(id) = item["dir"]["id"].as_str()
+        {
+            by_dir.entry(id.to_owned()).or_default().push(item.take());
+        }
+    }
     let mut found = vec![];
     for wt in worktree::list(center)? {
-        let Some(state) = WorkDir::glance_gitdir(&wt.gitdir) else {
-            continue;
+        let id = read_dir_id(&wt.gitdir)?;
+        let state = match WorkDir::glance_gitdir(&wt.gitdir) {
+            Some(state) => state,
+            None if id.is_some() => super::State::default(),
+            None => continue,
         };
         let dir = wt.root.to_string_lossy().into_owned();
         let branch = wt.branch.map(|name| {
@@ -125,36 +64,32 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
                 .unwrap_or(&name)
                 .to_string()
         });
-        let (change, title, labels, mut status) = match state.change.clone() {
-            Some(id) => match open_info.get(&id) {
-                Some(info) => {
-                    let title = (!info.title.is_empty()).then(|| info.title.clone());
-                    (Some(id), title, info.labels.clone(), info.status.clone())
-                }
-                None => (None, None, json!({}), Value::Null),
-            },
-            None => (None, state.next_title.clone(), json!({}), Value::Null),
-        };
+        let history = id
+            .as_ref()
+            .and_then(|id| by_dir.get(id))
+            .map_or(&[][..], Vec::as_slice);
+        let item = history
+            .iter()
+            .find(|c| c["state"] == "open" && c["dir"]["attached"] == true);
+        let change = item.and_then(|c| c["id"].as_str());
+        let title = item
+            .and_then(|c| c["title"].as_str().filter(|t| !t.is_empty()))
+            .or(state.next_title.as_deref());
+        let labels = item
+            .and_then(|c| c["latest"]["labels"].as_object())
+            .cloned()
+            .unwrap_or_default();
         let mut entry = json!({
             "dir": dir, "branch": branch, "change": change,
             "title": title, "labels": labels,
         });
         if with_status {
             let base = worktree_base(center, &wt.gitdir, &state, main_str);
-            let dir_open = dir_id(&wt.gitdir)
-                .and_then(|did| open_by_dir.get(&did))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            strip_dir_self_conflicts(&mut status, dir_open);
-            let reverted = reverted_status::collect_for_dir_entry(
-                center,
-                &wt.root,
-                dir_open,
-                &state.absorbed_reverts,
-                change.as_deref(),
-                &base,
-                main_str,
-            )?;
+            let mut status = item
+                .map(|c| view::cli_dir_status(c, &main))
+                .unwrap_or(Value::Null);
+            reverted_status::remove_own_peers(&mut status, history);
+            let reverted = reverted_status::reports(center, history)?;
             entry["status"] = status;
             entry["base"] = json!(base);
             entry["reverted"] = json!(reverted);
@@ -168,8 +103,8 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     }
 }
 
-/// Close open changes on this machine (both attached and detached reopened
-/// changes) whose work directory is gone.
+/// Close local changes whose worktree disappeared or whose landing was undone
+/// after the worktree had detached. Respect any concurrent landing request.
 pub fn close_gone(center: &Center) -> Result<Vec<String>> {
     let (main, open) = match center.take_pending_attached() {
         Some(pair) => pair,
@@ -205,35 +140,44 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
         let Some(git_dir) = dir["git_dir"].as_str() else {
             continue;
         };
-        let dir_id = dir["id"].as_str().map(str::to_string);
-        let key = (git_dir.to_string(), dir_id);
-        let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
-            worktree::locate_gitdir(center, git_dir, id.as_deref())
-        });
-        match loc {
-            Location::Live { .. } => continue,
-            Location::Unreachable { why } => {
-                worktree::warn_unreachable_once(Path::new(change), why);
-                continue;
+        let reverted = items(&item["landings"]).any(|l| l["reverted"].is_string());
+        let reason = if reverted && dir["attached"] == false {
+            if item["last_landing"].is_null() {
+                "reverted"
+            } else {
+                "landed"
             }
-            Location::Gone => {}
-        }
+        } else {
+            let key = (git_dir.to_string(), dir["id"].as_str().map(str::to_string));
+            let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
+                worktree::locate_gitdir(center, git_dir, id.as_deref())
+            });
+            match loc {
+                Location::Live { .. } => continue,
+                Location::Unreachable { why } => {
+                    worktree::warn_unreachable_once(Path::new(change), why);
+                    continue;
+                }
+                Location::Gone if reverted && item["last_landing"].is_null() => "reverted",
+                Location::Gone => "gone",
+            }
+        };
         attempted_close = true;
         let close = json!({
             "op": "close",
             "change": change,
-            "reason": "gone",
+            "reason": reason,
             "expect": {"queued": false},
         });
         let ended = match ask(center, close) {
             Ok(ended) => ended,
-            Err(e) if e.code == "changed" => continue,
+            Err(e) if e.code == "changed" && e.data["queued"] == true => continue,
             Err(e) => return Err(e),
         };
         if ended["state"] == "open" {
             continue;
         }
-        if ended["close_reason"] == "gone" {
+        if ended["close_reason"] == reason {
             closed.push(change.to_string());
         }
     }

@@ -122,7 +122,7 @@ pub fn not_landed(signal: &str) -> String {
 }
 
 /// Todo spoken once when a landing from this directory was reverted on main.
-pub fn reverted_landing(title: &str, reason: &str, paths: &[String]) -> String {
+pub fn reverted_landing(title: &str, reason: &str, paths: &[String], landing: &str) -> String {
     let title = if title.trim().is_empty() {
         "上次修改"
     } else {
@@ -139,7 +139,7 @@ pub fn reverted_landing(title: &str, reason: &str, paths: &[String]) -> String {
         files(paths)
     };
     format!(
-        "你落地的“{title}”被撤回了：{reason}。内容还在这个目录里，现在是没落地的修改（{file_list}）。改好以后照常落地；不要了就把它从文件里去掉。"
+        "你落地的“{title}”被撤回了：{reason}。改到的文件：{file_list}。原来的内容在提交 {landing}，用 `git show {landing}` 看；要的话自己从里面拿回来再改。"
     )
 }
 

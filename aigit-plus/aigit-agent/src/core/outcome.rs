@@ -10,7 +10,7 @@
 use super::note::{CORE, Note};
 use super::place::Place;
 use super::reverted;
-use super::snapshot::{LandingView, QueueAlarm, QueueEntry, RevertedContent, Snapshot};
+use super::snapshot::{LandingView, QueueAlarm, QueueEntry, Snapshot};
 use super::state::DirState;
 use super::texts;
 use aigit_plugin_kit::git as kit_git;
@@ -152,7 +152,6 @@ pub fn is_stale_landing_note(note: &Note, view: Option<&LandingView>) -> bool {
 /// Idempotent: calling `settle` repeatedly with the same `view` produces the
 /// exact same state without re-delivering already-delivered entry-keyed words.
 pub fn settle(state: &mut DirState, place: &Place, view: &LandingView, at: SettleAt) -> Settled {
-    reverted::reconcile(state, view, at);
     settle_rejection(state, view, at, |entry| failure_files(place, entry))
 }
 
@@ -175,7 +174,6 @@ pub fn settle_precomputed(
     prefetched: Option<&[String]>,
     at: SettleAt,
 ) -> Settled {
-    reverted::reconcile(state, view, at);
     settle_rejection(state, view, at, |entry| {
         let paths = entry.detail_paths();
         if !paths.is_empty() {
@@ -192,6 +190,9 @@ fn settle_rejection(
     at: SettleAt,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) -> Settled {
+    if at == SettleAt::Boundary {
+        reverted::notify(state, &view.reverted);
+    }
     if view.main.is_some() {
         state.repo.main = view.main.clone();
     }
@@ -260,15 +261,7 @@ fn settle_rejection(
     if entry.is_infra() {
         apply_env_fault(state, entry, shown, resolve_files)
     } else {
-        let same_ver_reverted = !entry.version.is_empty()
-            && view.reverted.iter().any(|r| {
-                r.crossed && r.content != RevertedContent::Removed && r.version == entry.version
-            });
-        if same_ver_reverted {
-            clear_landing_failures(state);
-            return Settled::default();
-        }
-        apply_land_failed(state, view, entry, &shown, resolve_files);
+        apply_land_failed(state, entry, &shown, resolve_files);
         Settled::default()
     }
 }
@@ -301,7 +294,6 @@ fn apply_env_fault(
 
 fn apply_land_failed(
     state: &mut DirState,
-    view: &LandingView,
     entry: &QueueEntry,
     shown: &str,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
@@ -310,16 +302,6 @@ fn apply_land_failed(
     retain_only_landing_key(state, &key);
     if state.note(CORE, &key).is_none() {
         let files = resolve_files(entry);
-        let overlaps_active_reverted = reverted::has_unchanged(&view.reverted)
-            && state.inbox.notes.iter().any(|w| {
-                w.from == CORE
-                    && reverted::is_reverted_key(&w.key)
-                    && !w.finished()
-                    && w.paths.iter().any(|p| files.contains(p))
-            });
-        if overlaps_active_reverted {
-            return;
-        }
         let text = format!("{}\n{}", texts::not_landed(""), texts::quoted(shown));
         let mut note = Note::new(CORE, &key, true, files, text);
         note.keep = true;

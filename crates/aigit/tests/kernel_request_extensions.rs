@@ -42,7 +42,6 @@ fn change_ids(resp: &Value) -> Vec<String> {
 #[test]
 fn changes_attached_and_dir_id_filters_and_reverted_detached() {
     let lab = Lab::new("req-attached-dir");
-    let repo = lab.repo();
     let w1 = lab.connect("w1");
     let w2 = lab.connect("w2");
 
@@ -91,8 +90,9 @@ fn changes_attached_and_dir_id_filters_and_reverted_detached() {
     // Land c2 (closes and detaches), then revert it so c2 reopens while staying detached (`attached: false`).
     assert!(landed(&lab.ok(&w2, &["land"])));
     lab.settle();
-    lab.ok(&repo, &["revert", &c2]);
-    lab.settle();
+    // Observe the kernel reopening before a work-directory command cleans up.
+    let reverted = lab.request(json!({"op":"enqueue", "revert":lab.main()}));
+    assert_eq!(reverted.json["state"], "landed", "{}", reverted.out);
 
     let c2_reopened = lab.request(json!({"op": "changes", "ids": [&c2], "with": ["dir"]}));
     assert_eq!(c2_reopened.code, 0, "{}", c2_reopened.out);
@@ -210,14 +210,14 @@ fn changes_heads_filter_mixes_unlanded_landed_and_reverted() {
     }
     assert_eq!(live_heads, HashSet::from([h_land.clone()]));
 
-    // Combining `heads` with `open: true` excludes the closed live-landed change.
+    // Only the unlanded change remains open after work-directory cleanup.
     let open_heads: HashSet<String> = change_ids(
         &lab.request(json!({"op": "changes", "open": true, "heads": [&h_open, &h_land, &h_rev]}))
             .json,
     )
     .into_iter()
     .collect();
-    assert_eq!(open_heads, HashSet::from([c_open.clone(), c_rev.clone()]));
+    assert_eq!(open_heads, HashSet::from([c_open.clone()]));
 
     // Combining `heads` with `ids` intersects both.
     let ids_heads = lab.request(json!({

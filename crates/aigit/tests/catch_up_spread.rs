@@ -266,7 +266,7 @@ fn follow_command_failure_records_catch_up_error_without_stderr_leak() {
         (
             "cs-f130-noop",
             "#!/bin/sh\ncat >/dev/null\nexit 0\n",
-            "不是主干的样子",
+            "和目标树不一致",
         ),
     ] {
         let lab = Lab::new(name);

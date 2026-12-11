@@ -1,15 +1,29 @@
 //! Work-directory commands: `sync`, `new`, `close`, and `abandon`.
 use super::adopt::Adopt;
 use super::done::reached_main;
-use super::finalize::FinalizeOutcome;
 use super::report::{ReportMode, report_with};
-use super::reverted::{close_reverted_on_abandon, merge_with_reverts, settle_crossed_reverts};
 use super::{Describe, Outcome, WorkDir, ask, clean, strings, text};
 use crate::center::Center;
 use crate::mirror::{Who, align::ensure_intake_synced, branch::branch_ref};
 use aigit_core::error::{Result, err};
 use aigit_core::platform::{now, test_pause};
 use serde_json::{Value, json};
+
+impl WorkDir {
+    /// Ask the kernel to merge from the version baseline onto its current main.
+    pub(super) fn merge_main(&self, center: &Center, tree: &str, base: &str) -> Result<Value> {
+        let merge = |change: Option<&str>| {
+            ask(
+                center,
+                json!({"op":"merge", "tree":tree, "base":base, "change":change}),
+            )
+        };
+        match merge(self.state.change.as_deref()) {
+            Err(e) if e.code == "not_found" && self.state.change.is_some() => merge(None),
+            result => result,
+        }
+    }
+}
 
 /// `aigit sync`: record the current version, bring main into the files,
 /// report. With `markers`, conflicts are written into the files to be resolved
@@ -41,14 +55,8 @@ pub fn sync(
         if round > 8 {
             return err("busy", "这个改动一直有别人在发新版本，稍后再试");
         }
-        let finalized = wd.finalize(center, &tree, Who::User)?;
+        wd.finalize(center, &tree, Who::User)?;
         let base = wd.base_against(center, &main)?;
-        if finalized == FinalizeOutcome::Done
-            && let Some((version, _)) = settle_crossed_reverts(center, wd, &tree, &base, describe)?
-        {
-            out.published = Some(version);
-            describe = &empty;
-        }
         let (adopted, prefetched) = wd.adopt(center, &tree, &base, markers)?;
         match adopted {
             Adopt::No => {}
@@ -79,7 +87,7 @@ pub fn sync(
             break base;
         }
         test_pause("merge");
-        let m = merge_with_reverts(center, wd, &tree, &base, &main)?;
+        let m = wd.merge_main(center, &tree, &base)?;
         main = text(&m["main"]);
         if base == main {
             break base;
@@ -212,7 +220,6 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
     {
         return Err(e);
     }
-    close_reverted_on_abandon(center, wd, change.as_deref())?;
     let note = "aigit: 放弃前的备份\n";
     let backup = center
         .git

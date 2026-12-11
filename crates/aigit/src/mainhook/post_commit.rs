@@ -218,36 +218,10 @@ fn replay(
         onto = create_commit(&wd.git, &merged.tree, &onto, raw)?;
         onto_tree = merged.tree;
     }
-    // F09 / Req 3: when crossing own reverts on `fork..main`, keep the replayed
-    // commit `onto` containing ONLY the user's committed diff (so `mirror::intake`
-    // does not silently re-land reverted content), and update the worktree files
-    // via the shared revert-adjusted merge + `Checkout::IndexOnly` so reverted
-    // content stays intact as an uncommitted local edit!
-    let reverts = workdir::reverted::own_reverts(center, wd, fork, main)?;
-    let checkout = if reverts.is_empty() {
-        Checkout::Worktree {
-            wd,
-            journal: true,
-            record_dirty_note: false,
-        }
-    } else {
-        let wd_tree = wd.snapshot(center)?;
-        let fork_tree = center.git.tree_of(fork)?;
-        let (adjusted_base, _) = workdir::reverted::adjust_base_for_reverts(
-            center, &fork_tree, &wd_tree, &onto_tree, &reverts,
-        )?;
-        let wt_merge = center.merge_trees(&adjusted_base, &wd_tree, &onto_tree)?;
-        if !wt_merge.clean() {
-            let list = wt_merge.conflicts.join("、");
-            eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
-            eprintln!("请运行 git merge aigit/main 解决冲突后提交。");
-            return Ok(json!({"action": "conflict", "paths": wt_merge.conflicts}));
-        }
-        wd.apply(&wd_tree, &wt_merge.tree)?;
-        Checkout::IndexOnly {
-            wd,
-            with_test_hooks: false,
-        }
+    let checkout = Checkout::Worktree {
+        wd,
+        journal: true,
+        record_dirty_note: false,
     };
     match branch::advance(
         center,

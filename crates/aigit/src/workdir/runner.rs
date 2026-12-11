@@ -488,6 +488,7 @@ pub fn run_queue(
             &mut all,
             &mut skip,
         )?;
+        super::close_gone(center)?;
         processed += drained.processed;
         let align_busy = drained.align_busy.or_else(|| initial_busy.take());
 

@@ -7,7 +7,6 @@
 use super::conflict;
 use super::outcome;
 use super::place::Place;
-use super::reverted;
 use super::run::MAIN_REF;
 use super::snapshot::Snapshot;
 use super::state::DirState;
@@ -32,9 +31,6 @@ pub enum Landing {
     /// The directory's latest check command failed: timing signals do not
     /// auto-land until the agent commits or a check passes.
     CheckFailed,
-    /// A landing from this directory was reverted and the agent has not edited
-    /// or committed yet: timing signals do not auto-land unchanged content.
-    Reverted,
     /// Asked; the entry's number.
     Asked(i64),
 }
@@ -61,16 +57,6 @@ pub fn land(
     let Some(change) = snap.change.as_deref() else {
         return Landing::Nothing;
     };
-    // Single auto-land gate (Req 6, F01–F07): never auto-land while any crossed
-    // reverted landing still has unchanged content on disk (even after `git commit`
-    // or merge-finalize; only explicit `aigit land` bypasses auto-landing).
-    if reverted::has_unchanged(&snap.reverted) {
-        if same_as_main(state, place, snap, version) {
-            clear_same_as_main(state);
-            return Landing::SameAsMain;
-        }
-        return Landing::Reverted;
-    }
     if !allow_after_failed_check && state.landing.has_failed_checks() {
         if already_handled(snap, version) {
             return Landing::Nothing;
@@ -115,14 +101,7 @@ pub fn land(
 
 fn already_handled(snap: &Snapshot, version: &str) -> bool {
     snap.last_entry.as_ref().is_some_and(|e| {
-        let entry_reverted = e.state == "landed"
-            && e.candidate
-                .as_deref()
-                .is_some_and(|c| snap.reverted.iter().any(|r| r.landing == c));
-        e.kind == "land"
-            && e.version == version
-            && !entry_reverted
-            && (e.is_active() || matches!(e.state.as_str(), "landed" | "noop"))
+        e.kind == "land" && e.version == version && (e.is_active() || e.state == "noop")
     }) || snap
         .last_landed
         .as_ref()
@@ -135,7 +114,6 @@ fn clear_same_as_main(state: &mut DirState) {
     state.landing.checked_version = None;
     state.clear_check_failed();
     outcome::clear_landing_failures(state);
-    reverted::clear_all(state);
 }
 
 /// The version holds exactly what main holds: nothing to land. Reuses

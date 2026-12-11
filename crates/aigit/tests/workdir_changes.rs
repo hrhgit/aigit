@@ -555,3 +555,25 @@ fn replaced_objects_are_not_looked_at() {
     assert_eq!(r["merged"], true, "{r}");
     assert_eq!(lab.read(&w2, "new.txt"), "real\n");
 }
+
+#[test]
+fn r07_abandon_resets_staged_add_delete_modify_even_on_same_head() {
+    let lab = Lab::new("r07");
+    let w = lab.connect("w");
+    lab.write(&w, "new", "new\n");
+    lab.set_line(&w, "f.txt", 3, "staged");
+    lab.git(&w, &["rm", "g.txt"]);
+    lab.git(&w, &["add", "-A"]);
+    let staged = lab.git(&w, &["write-tree"]);
+    let result = lab.ok(&w, &["abandon"]);
+    assert_eq!(
+        lab.git(&w, &["write-tree"]),
+        lab.git(&w, &["rev-parse", "HEAD^{tree}"])
+    );
+    assert_eq!(lab.status(&w), "");
+    let backup = result["backup"].as_str().unwrap();
+    assert_eq!(
+        lab.git(&w, &["rev-parse", &format!("{backup}^{{tree}}")]),
+        staged
+    );
+}

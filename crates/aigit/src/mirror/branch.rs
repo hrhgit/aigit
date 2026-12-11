@@ -3,7 +3,7 @@ use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
 use crate::mainhook::journal::{self, JournalMove};
 use crate::workdir::WorkDir;
-use crate::workdir::apply::ReadTreeOutcome;
+use crate::workdir::apply::{IndexMove, ReadTreeOutcome};
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Result, err};
@@ -41,10 +41,7 @@ pub(crate) enum Checkout<'a> {
     },
     /// Files were already updated; update index (`read-tree --reset <to_tree>`)
     /// and branch ref inside `branch.lock` via `WorkDir::advance_index_and_ref`.
-    IndexOnly {
-        wd: &'a WorkDir,
-        with_test_hooks: bool,
-    },
+    IndexOnly { wd: &'a WorkDir, mode: IndexMove },
     /// Record a `Blocked` note inside `branch.lock` only if branch, `branch_seen`,
     /// `refs/aigit/main`, and `<gitdir>/HEAD` are all still at the expected commit.
     RecordBlocked {
@@ -154,17 +151,9 @@ pub(crate) fn advance(center: &Center, req: Advance<'_>) -> Result<AdvanceOutcom
             seen.as_deref(),
             on_main_line,
         ),
-        Some(Checkout::IndexOnly {
-            wd,
-            with_test_hooks,
-        }) => advance_index_only(
-            center,
-            &req,
-            wd,
-            with_test_hooks,
-            seen.as_deref(),
-            on_main_line,
-        ),
+        Some(Checkout::IndexOnly { wd, mode }) => {
+            advance_index_only(center, &req, wd, mode, seen.as_deref(), on_main_line)
+        }
         Some(Checkout::RecordBlocked {
             wd,
             why,
@@ -505,7 +494,7 @@ fn advance_index_only(
     center: &Center,
     req: &Advance<'_>,
     wd: &WorkDir,
-    with_test_hooks: bool,
+    mode: IndexMove,
     seen: Option<&str>,
     on_main_line: bool,
 ) -> Result<AdvanceOutcome> {
@@ -515,7 +504,7 @@ fn advance_index_only(
         req.from,
         req.to,
         req.message,
-        with_test_hooks,
+        mode,
     )?;
     if matches!(
         outcome,

@@ -414,6 +414,7 @@ fn publish_and_land_at_turn_end(
         }
     };
     let snap = Snapshot::from(&out);
+    super::reverted::notify(state, &snap.reverted);
     refresh(state, &call.place, &call.aigit, &snap);
     let active_in_kernel = snap
         .last_entry
@@ -424,9 +425,7 @@ fn publish_and_land_at_turn_end(
     let (asked, skip_settle) = if plan.land && allowed && snap.version.is_some() {
         match land_now(call, state, &snap) {
             Landing::Asked(entry) => (Some(entry), false),
-            Landing::Nothing | Landing::CheckFailed | Landing::Reverted => {
-                (active_in_kernel, false)
-            }
+            Landing::Nothing | Landing::CheckFailed => (active_in_kernel, false),
             Landing::SameAsMain | Landing::Held => (None, true),
             Landing::Blocked => (None, false),
         }

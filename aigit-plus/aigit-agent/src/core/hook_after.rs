@@ -11,7 +11,6 @@ use super::hook_land::maybe_land_after_tool;
 use super::looklog;
 use super::note::agent_of;
 use super::record;
-use super::reverted;
 use super::snapshot::Snapshot;
 use super::state::{DirState, Locked};
 use crate::contract::{Reply, Tool};
@@ -32,7 +31,6 @@ fn needs_seen_for_refresh(state: &DirState, snap: &Snapshot) -> bool {
         || !snap.main_conflict.is_empty()
         || !snap.peers.is_empty()
         || snap.last_entry.is_some()
-        || !snap.reverted.is_empty()
         || state.inbox.stirred.is_some()
 }
 
@@ -125,11 +123,6 @@ pub(super) fn after_tool(
         &read_ranges,
         head.as_deref(),
     );
-    if let Some(s) = snap.as_ref()
-        && !s.reverted.is_empty()
-    {
-        reverted::hang_for_touched(state, &s.reverted, &step.files);
-    }
     let observed_head = head
         .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
         .or_else(|| fast_head.clone());

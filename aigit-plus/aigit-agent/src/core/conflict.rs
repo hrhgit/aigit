@@ -15,7 +15,7 @@ use super::snapshot::Snapshot;
 use super::state::{DirState, MainConflict};
 use super::texts;
 use aigit_plugin_kit::center::Client;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
@@ -111,29 +111,15 @@ pub fn blocked(state: &mut DirState) -> bool {
 /// The agent changed `files`: for each other change it conflicts with on
 /// one of them, a note on all the files they share, if this change started
 /// later. Notes on conflicts that went away are taken back.
-///
-/// Self-dir peer conflicts are already stripped by CLI (`report.rs` / `dirs.rs`);
-/// `snap.reverted` provides an O(1) defense-in-depth filter, so normal peer
-/// conflicts with inline `opened_seq` issue zero extra `aigit request` calls (F50).
 pub fn peers(state: &mut DirState, aigit: &Client, snap: &Snapshot, files: &[String]) {
-    let same_dir_peers: BTreeSet<&str> = snap
-        .reverted
-        .iter()
-        .map(|r| r.change.as_str())
-        .filter(|c| !c.is_empty())
-        .collect();
-    let visible_peers: Vec<_> = snap
-        .peers
-        .iter()
-        .filter(|p| !same_dir_peers.contains(p.with.as_str()))
-        .collect();
+    let visible_peers = &snap.peers;
     if let Some(own) = snap.change.as_deref()
         && !visible_peers.is_empty()
     {
         if let Some(seq) = snap.change_opened_seq {
             cache_opened(state, own, seq);
         }
-        for peer in &visible_peers {
+        for peer in visible_peers {
             if let Some(seq) = peer.opened_seq {
                 cache_opened(state, &peer.with, seq);
             }
@@ -142,7 +128,7 @@ pub fn peers(state: &mut DirState, aigit: &Client, snap: &Snapshot, files: &[Str
         if !state.repo.opened.contains_key(own) {
             missing.push(own);
         }
-        for peer in &visible_peers {
+        for peer in visible_peers {
             if !state.repo.opened.contains_key(&peer.with) && !missing.contains(&peer.with.as_str())
             {
                 missing.push(&peer.with);

@@ -338,7 +338,10 @@ fn interrupted_upgrade_after_steps_2_3_4_recovers_to_identical_state() {
         assert_eq!(cli_db_map(&data), ref_cli, "{fp}");
         assert_eq!(fx.lab.quiet(&repo, &["ls", "--all"]), ref_ls);
         assert_eq!(fx.lab.quiet(&repo, &["queue", "ls", "--all"]), ref_q);
-        assert_eq!(fx.lab.quiet(&repo, &["events", "--since", "0"]), ref_ev);
+        assert_eq!(
+            super::before_revert_cleanup(&fx, fx.lab.quiet(&repo, &["events", "--since", "0"])),
+            super::before_revert_cleanup(&reference, ref_ev.clone())
+        );
     }
 }
 

@@ -23,6 +23,13 @@ pub(crate) enum IndexReset {
     LockBusy,
 }
 
+/// Reason for moving a worktree's index together with its HEAD.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexMove {
+    Follow,
+    Abandon,
+}
+
 /// Result of one real-worktree `git read-tree` invocation run through
 /// [`WorkDir::read_tree_with_retry`].
 pub(crate) enum ReadTreeOutcome {
@@ -207,7 +214,31 @@ impl WorkDir {
         {
             ReadTreeOutcome::Done => Ok(IndexReset::Done),
             ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
-            ReadTreeOutcome::Failed { .. } => self.reset_index(to_tree),
+            ReadTreeOutcome::Failed { stderr } => {
+                // Git refused one staged path. Move only the paths changed by
+                // the incoming commit, leaving unrelated staged entries intact.
+                let paths = self.git.changed_paths(from_tree, to_tree)?;
+                let pathspec = paths.iter().map(|p| format!("{p}\0")).collect::<String>();
+                let args = [
+                    "--literal-pathspecs",
+                    "reset",
+                    "-q",
+                    to_tree,
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ];
+                let out = self.git.exec(&args, &[], Some(&pathspec))?;
+                if out.code == 0 {
+                    Ok(IndexReset::Done)
+                } else if self.gitdir.join("index.lock").exists() {
+                    Ok(IndexReset::LockBusy)
+                } else {
+                    err(
+                        "git",
+                        format!("无法更新暂存区：{stderr}；{}", out.stderr.trim()),
+                    )
+                }
+            }
             ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
         }
     }

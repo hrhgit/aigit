@@ -356,7 +356,6 @@ impl DirState {
         self.inbox.notes.retain_mut(|w| {
             if w.todo {
                 w.due.clear();
-                w.due_next_turn = false;
                 w.set_due_tree(None);
                 true
             } else {

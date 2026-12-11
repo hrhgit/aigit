@@ -444,8 +444,6 @@ fn apply_one(
             if same_change || dir_clean {
                 state.close_change();
             }
-            // F23: reconcile reverted notes against fresh `dirs --status` so
-            // `abandon`/`close` clears `reverted:*` and `session_ended` immediately.
             return mine || same_change;
         }
     }
