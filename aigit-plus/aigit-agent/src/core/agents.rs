@@ -354,7 +354,17 @@ impl DirState {
         self.end_subagents();
         let at = now();
         self.inbox.notes.retain_mut(|w| {
-            if w.todo || super::reverted::is_note(w) {
+            if super::reverted::is_note(w) {
+                if w.finished() {
+                    return drop_note(w, at);
+                }
+                if !w.due_next_turn {
+                    w.todo = false;
+                }
+                w.due.clear();
+                w.set_due_tree(None);
+                true
+            } else if w.todo {
                 w.due.clear();
                 w.set_due_tree(None);
                 true

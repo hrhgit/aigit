@@ -300,6 +300,38 @@ fn x35_session_end_reverted_becomes_note_and_status_text_prints_key() {
     );
     let s2_start = scene.session_start("a", "s2");
     assert!(!Scene::said(&s2_start).contains("被撤回"), "{s2_start}");
+
+    // Also verify the race where `on-event` delivers the revert right BEFORE `SessionEnd`.
+    let scene2 = Scene::new("x35-pre-end-race", &["a"]);
+    scene2.config("aigit-agent.wake", "false");
+    scene2.agent(&scene2.repo, &["install", "--json"]);
+    scene2.session_start("a", "s1");
+    let a2 = scene2.dir("a");
+    scene2.write("a", "f.txt", "one\nv2\nthree\n");
+    let l2 = scene2.aigit_quiet(&a2, &["land", "-m", "L2"])["entry"]["candidate"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    scene2.aigit_quiet(&a2, &["sync"]);
+    scene2.aigit_quiet(&scene2.repo, &["revert", &l2, "-m", "undo-before-end"]);
+    scene2.aigit_quiet(&a2, &["sync"]);
+    run_plugins(&scene2);
+    scene2.session_end("a", "s1");
+    let st2 = scene2.agent(&scene2.repo, &["status", "--json"]);
+    let rev2 = st2["held"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| {
+            h["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("reverted:"))
+        })
+        .expect("reverted note after pre-end race");
+    assert_eq!(
+        rev2["todo"], false,
+        "pre-end revert downgraded on SessionEnd: {rev2}"
+    );
 }
 
 #[test]
