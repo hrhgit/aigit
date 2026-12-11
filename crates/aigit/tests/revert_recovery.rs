@@ -178,7 +178,8 @@ fn v01_recover_third_value_merges_disjoint_and_marks_conflicts() {
     assert_eq!(lab.main_line("f.txt", 2), "peer-line2");
     assert_eq!(lab.main_line("f.txt", 8), "user-line8");
 
-    // Part B: conflict merge crash + conflicting edit -> conflict markers written.
+    // Part B: conflict merge crash before files + conflicting edit -> rollback keeps user edit,
+    // `sync` reports pending conflict cleanly, and `merge` writes conflict markers.
     let lab2 = Lab::new("v01-conflict");
     let w2 = lab2.connect("author");
     let peer2 = lab2.connect("peer");
@@ -200,11 +201,16 @@ fn v01_recover_third_value_merges_disjoint_and_marks_conflicts() {
     assert_eq!(lab2.quiet(&w2, &["status"])["unfinished_write"], true);
     let rec = lab2.run(&w2, &["sync"], &[], None);
     assert_eq!(rec.code, 1, "{}", rec.out);
+    assert_eq!(rec.json["pending"], json!(["f.txt"]), "{}", rec.out);
+    assert_eq!(lab2.line(&w2, "f.txt", 2), "w-conflict-v2");
+    lab2.quiet(&w2, &["merge"]);
     let st = lab2.quiet(&w2, &["status"]);
     assert_eq!(st["unresolved"], json!(["f.txt"]), "{st}");
     let disk = lab2.read(&w2, "f.txt");
     assert!(
-        disk.contains("<<<<<<<") && disk.contains("peer-conflict"),
+        disk.contains("<<<<<<<")
+            && disk.contains("w-conflict-v2")
+            && disk.contains("peer-conflict"),
         "{disk}"
     );
     assert_eq!(lab2.run(&w2, &["sync"], &[], None).code, 1);
@@ -325,18 +331,19 @@ fn v17_v23_v24_sync_recovery_blocked_publish_and_abandon_write_step() {
         .json;
     assert_eq!(open["changes"], json!([]), "{open}");
 
-    // V23: blocked recovery leaves aigit-apply.json -> publish refuses with unfinished_write.
-    lab.write(&peer, ".gitignore", "block.ign\n");
-    lab.write(&peer, "block.ign", "from-peer\n");
-    lab.git(&peer, &["add", "-f", ".gitignore", "block.ign"]);
+    // V23: blocked rollback leaves aigit-apply.json -> publish refuses with unfinished_write.
+    // Peer deletes a tracked file (`block.ign`), sync writes deletion + updates real index and
+    // crashes at `merge_index`, then user puts an ignored `block.ign` in the way so rollback
+    // cannot restore it without overwriting the ignored file.
+    lab.write(&peer, "block.ign", "tracked\n");
+    lab.quiet(&peer, &["land"]);
+    lab.quiet(&w, &["sync"]);
+    std::fs::remove_file(peer.join("block.ign")).unwrap();
     lab.quiet(&peer, &["land"]);
     let c2 = lab.run(
         &w,
         &["sync"],
-        &[
-            ("AIGIT_NO_RUNNER", "1"),
-            ("AIGIT_FAILPOINT", "merge_before_files"),
-        ],
+        &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_FAILPOINT", "merge_index")],
         None,
     );
     assert_eq!(c2.code, 86);
@@ -359,7 +366,7 @@ fn v17_v23_v24_sync_recovery_blocked_publish_and_abandon_write_step() {
     std::fs::remove_file(w.join(".gitignore")).unwrap();
     lab.quiet(&w, &["sync"]);
 
-    // V24: abandon goes through WriteStep and recovers cleanly after crash.
+    // V24: abandon interrupted before settling rolls back cleanly on sync, and completes on retry.
     lab.set_line(&w, "f.txt", 4, "discard-me");
     lab.quiet(&w, &["publish"]);
     let c3 = lab.run(
@@ -376,6 +383,8 @@ fn v17_v23_v24_sync_recovery_blocked_publish_and_abandon_write_step() {
     assert!(gitdir.join("aigit-apply.json").is_file());
     lab.quiet(&w, &["sync"]);
     assert!(!gitdir.join("aigit-apply.json").is_file());
+    assert_eq!(lab.line(&w, "f.txt", 4), "discard-me");
+    lab.quiet(&w, &["abandon"]);
     assert_eq!(lab.line(&w, "f.txt", 4), "4");
     assert_eq!(lab.git(&w, &["rev-parse", "HEAD"]), lab.main());
 }
@@ -409,11 +418,12 @@ fn v31_action_follow_conflict_rolls_back_index_and_clears_journal() {
     lab.set_line(&repo, "f.txt", 2, "user-edit-on-f");
 
     assert_eq!(lab.quiet(&repo, &["status"])["unfinished_write"], true);
-    let _ = lab.run(&repo, &["sync"], &[], None);
-    let st = lab.quiet(&repo, &["status"]);
+    let sy = lab.run(&repo, &["sync"], &[], None);
+    assert_eq!(sy.code, 1, "{}", sy.out);
+    assert_eq!(sy.json["pending"], json!(["f.txt"]), "{}", sy.out);
     assert!(!lab.data().join("mainhook.json").exists());
-    assert_eq!(st["unresolved"], json!(["f.txt"]), "{st}");
-    assert!(lab.read(&repo, "f.txt").contains("<<<<<<<"));
+    assert_eq!(lab.line(&repo, "f.txt", 2), "user-edit-on-f");
+    assert!(repo.join("new.txt").is_file());
     let porcelain = lab.status(&repo);
     assert!(
         !porcelain.lines().any(|l| l.starts_with("D  ")),

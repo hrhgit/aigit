@@ -4,6 +4,11 @@
 //! - `aigit-work.json` fields that are gone (`absorbed_reverts` and others):
 //!   serde ignores unknown fields, and the next write drops them. Nothing to
 //!   delete; noted here so nobody adds an import for them.
+//! - `parse_write_step`: tolerates legacy `WriteStep` fields removed when
+//!   two-phase recovery was replaced by single-path rollback (`phase`,
+//!   `trunk_main`, `staged`, `Action::Merge::{follow_base, commit_base}`,
+//!   `Action::Adopt::{conflicts, merging}`). Delete this helper and its compat
+//!   test two weeks after release (发版后两周).
 //! - `import_applying`: the 0.3 `applying` field of `aigit-work.json`, an
 //!   interrupted worktree write from before `aigit-apply.json`. Delete once
 //!   every worktree last opened by 0.3 has been opened again.
@@ -17,7 +22,7 @@
 use super::TreeMove;
 use super::WorkDir;
 use super::caught_steps::CaughtStepView;
-use super::recover_files::{Action, WritePhase, WriteStep};
+use super::recover_files::{Action, WriteStep};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde::{Deserialize, Serialize};
@@ -51,24 +56,28 @@ pub(super) fn legacy_caught_step_rows(steps: &[CaughtStepView]) -> Vec<[&str; 4]
         .collect()
 }
 
+/// Parse `aigit-apply.json` / `mainhook.json`, tolerating legacy `phase`,
+/// `trunk_main`, `staged`, and removed action fields (delete two weeks after
+/// release: 发版后两周).
+pub(crate) fn parse_write_step(bytes: &[u8]) -> std::result::Result<WriteStep, serde_json::Error> {
+    serde_json::from_slice(bytes)
+}
+
 /// Turn the 0.3 `state.applying` record into a `WriteStep` journal.
 pub(super) fn import_applying(wd: &mut WorkDir) -> Result<Option<WriteStep>> {
     let (Some(files), Some(m)) = (wd.state.applying.clone(), wd.state.merging.as_ref()) else {
         return Ok(None);
     };
     let step = WriteStep {
+        git_dir: None,
         branch: m.branch.clone(),
         from: m.head.clone(),
         to: m.main.clone(),
         files,
         action: Action::Merge {
-            follow_base: m.follow_step.as_ref().map(|s| s[0].clone()),
             conflicts: wd.state.unresolved.clone(),
-            commit_base: m.commit_base.clone(),
         },
-        phase: WritePhase::Writing,
-        trunk_main: None,
-        staged: Vec::new(),
+        index: None,
     };
     step.save(&wd.pending_write())?;
     wd.state.applying = None;
@@ -90,6 +99,7 @@ pub(crate) fn import_main_journal(center: &Center, bytes: &[u8]) -> Result<Optio
         return Ok(None);
     };
     Ok(Some(WriteStep {
+        git_dir: None,
         files: TreeMove {
             from: center.git.tree_of(&old.from)?,
             to: center.git.tree_of(&old.to)?,
@@ -102,8 +112,45 @@ pub(crate) fn import_main_journal(center: &Center, bytes: &[u8]) -> Result<Optio
         } else {
             Action::Replay
         },
-        phase: WritePhase::Writing,
-        trunk_main: None,
-        staged: Vec::new(),
+        index: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_write_step;
+    use crate::workdir::recover_files::Action;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_write_step_with_phase_trunk_main_and_staged_parses_cleanly() {
+        let merge_raw = json!({
+            "branch": "refs/heads/aigit/w1",
+            "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "to": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "files": {"from": "1111111111111111111111111111111111111111", "to": "2222222222222222222222222222222222222222"},
+            "action": {"merge": {"follow_base": "cccccccccccccccccccccccccccccccccccccccc", "conflicts": ["f.txt"], "commit_base": "dddddddddddddddddddddddddddddddddddddddd"}},
+            "phase": "written",
+            "trunk_main": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "staged": ["f.txt"]
+        });
+        let step = parse_write_step(&serde_json::to_vec(&merge_raw).unwrap()).unwrap();
+        assert!(matches!(step.action, Action::Merge { ref conflicts } if conflicts == &["f.txt"]));
+        assert!(step.index.is_none());
+
+        let adopt_raw = json!({
+            "branch": "refs/heads/aigit/w1",
+            "from": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "to": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "files": {"from": "1111111111111111111111111111111111111111", "to": "2222222222222222222222222222222222222222"},
+            "action": {"adopt": {
+                "version": {"commit": "vvvv", "tree": "tttt", "base": "bbbb"},
+                "conflicts": ["f.txt"],
+                "merging": "mmmm"
+            }},
+            "phase": "writing"
+        });
+        let step2 = parse_write_step(&serde_json::to_vec(&adopt_raw).unwrap()).unwrap();
+        assert!(matches!(step2.action, Action::Adopt { ref version } if version.commit == "vvvv"));
+    }
 }

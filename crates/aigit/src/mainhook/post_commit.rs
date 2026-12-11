@@ -13,7 +13,7 @@ use crate::workdir::{
     self, TreeMove, TryOpen, WorkDir,
     apply::IndexMove,
     follow_steps::{FollowSteps, Target},
-    recover_files::{Action, MAIN_JOURNAL, WritePhase, WriteStep},
+    recover_files::{Action, MAIN_JOURNAL, WriteStep},
 };
 use aigit_core::error::{Result, err};
 use aigit_core::git::MAIN;
@@ -316,11 +316,11 @@ fn replay_step_files(
     wanted_branch: &str,
     cur_head: &str,
     onto: &str,
-    trunk_main: &str,
     cur_disk: &str,
     disk_to: &str,
 ) -> Result<Option<Value>> {
-    let mut step = WriteStep {
+    let step = WriteStep {
+        git_dir: Some(wd.git_dir_rel(center)),
         branch: Some(wanted_branch.to_string()),
         from: cur_head.to_string(),
         to: onto.to_string(),
@@ -329,9 +329,7 @@ fn replay_step_files(
             to: disk_to.to_string(),
         },
         action: Action::Replay,
-        phase: WritePhase::Writing,
-        trunk_main: Some(trunk_main.to_string()),
-        staged: Vec::new(),
+        index: None,
     };
     let journal_path = center.dir.join(MAIN_JOURNAL);
     step.save(&journal_path)?;
@@ -343,8 +341,6 @@ fn replay_step_files(
         }
         return Err(e);
     }
-    step.phase = WritePhase::Written;
-    step.save(&journal_path)?;
     if cur_disk != disk_to {
         aigit_core::platform::failpoint("merge_files");
     }
@@ -357,6 +353,7 @@ fn replay_step_files(
             checkout: Some(Checkout::IndexOnly {
                 wd,
                 mode: IndexMove::Follow,
+                journal: Some(&journal_path),
             }),
             who: Who::User,
             message: "aigit: main-hook",
@@ -370,14 +367,12 @@ fn replay_step_files(
             Ok(None)
         }
         AdvanceOutcome::Blocked { why, .. } => {
-            let _ = wd.apply(disk_to, cur_disk);
-            WriteStep::clear(&journal_path)?;
+            WriteStep::rollback_at(center, wd, &journal_path)?;
             eprintln!("aigit: {why}");
             Ok(Some(json!({"action": "blocked", "detail": why})))
         }
         AdvanceOutcome::Moved { .. } => {
-            let _ = wd.apply(disk_to, cur_disk);
-            WriteStep::clear(&journal_path)?;
+            WriteStep::rollback_at(center, wd, &journal_path)?;
             let name = &center.main_branch;
             eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
             Ok(Some(skip("branch_moved")))
@@ -448,7 +443,6 @@ fn replay(
             wanted_branch,
             &cur_head,
             &onto,
-            &to.commit,
             &cur_disk,
             &disk_to,
         )? {

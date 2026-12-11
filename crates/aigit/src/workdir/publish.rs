@@ -364,6 +364,9 @@ pub fn publish_only(
     {
         out.closed = Some((ended.change, ended.reason));
     }
+    if wd.state.merging.is_none() {
+        wd.clear_write_step()?;
+    }
     if out.closed.is_none()
         && let Some((commit, fresh)) =
             wd.publish(center, &tree, &base, describe, Some(&head), None)?

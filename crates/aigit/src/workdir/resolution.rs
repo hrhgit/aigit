@@ -244,42 +244,72 @@ pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Resul
     editor.apply(&merged.tree, &edits)
 }
 
-/// Undo paths touched by `step_from -> step_to` whose current tree entry still
-/// equals `step_to`, restoring them to `head_tree` without disturbing edits the
-/// user made after an interrupted write (W05).
-pub(super) fn restore_matching_paths(
+fn tree_mode_from_octal(mode: &str) -> Option<TreeMode> {
+    match mode {
+        "100644" => Some(TreeMode::Blob),
+        "100755" => Some(TreeMode::BlobExecutable),
+        "120000" => Some(TreeMode::Link),
+        "160000" => Some(TreeMode::Commit),
+        _ => None,
+    }
+}
+
+fn file_entry_as_index(entry: Option<ExistingEntry>) -> Option<super::index_undo::IndexEntry> {
+    match entry {
+        Some(ExistingEntry::File { mode, oid }) => {
+            let mode = match mode {
+                TreeMode::Blob => "100644",
+                TreeMode::BlobExecutable => "100755",
+                TreeMode::Link => "120000",
+                TreeMode::Commit => "160000",
+            };
+            Some(super::index_undo::IndexEntry {
+                mode: mode.to_string(),
+                oid,
+            })
+        }
+        Some(ExistingEntry::Dir { .. }) | None => None,
+    }
+}
+
+/// Undo file-level changes between `step_from` and `step_to` (`diff-tree -r`):
+/// every path whose current entry in `now` still equals `step_to` (including
+/// absent) is restored to `step_from` (deletions first, then writes, so
+/// file<->dir swaps succeed cleanly without clobbering post-crash user edits).
+pub(super) fn rollback_tree(
     center: &Center,
     now: &str,
     step_from: &str,
     step_to: &str,
-    head_tree: &str,
 ) -> Result<String> {
     if step_from == step_to {
         return Ok(now.to_string());
     }
-    let touched = center.git.changed_paths(step_from, step_to)?;
-    if touched.is_empty() {
+    let diffs = super::index_undo::diff_tree_entries(&center.git, step_from, step_to)?;
+    if diffs.is_empty() {
         return Ok(now.to_string());
     }
     let mut editor = TreeEditor::new(&center.git);
     let mut removals = Vec::new();
     let mut sets = Vec::new();
-    for path in touched {
-        let now_entry = editor.lookup(now, path.as_bytes())?;
-        let to_entry = editor.lookup(step_to, path.as_bytes())?;
-        if now_entry != to_entry {
+    for diff in diffs {
+        let now_file = file_entry_as_index(editor.lookup(now, &diff.path)?);
+        if now_file != diff.dst || now_file == diff.src {
             continue;
         }
-        let head_entry = editor.lookup(head_tree, path.as_bytes())?;
-        if now_entry == head_entry {
-            continue;
-        }
-        match head_entry {
-            None => removals.push((path.into_bytes(), TreeEdit::Remove)),
-            Some(ExistingEntry::File { mode, oid }) => {
-                sets.push((path.into_bytes(), TreeEdit::Set { mode, oid }));
+        match diff.src {
+            None => removals.push((diff.path, TreeEdit::Remove)),
+            Some(entry) => {
+                if let Some(mode) = tree_mode_from_octal(&entry.mode) {
+                    sets.push((
+                        diff.path,
+                        TreeEdit::Set {
+                            mode,
+                            oid: entry.oid,
+                        },
+                    ));
+                }
             }
-            Some(ExistingEntry::Dir { .. }) => {}
         }
     }
     let after_rm = editor.apply(now, &removals)?;

@@ -16,6 +16,7 @@ mod finalize;
 mod follow;
 pub(crate) mod follow_steps;
 pub mod hold;
+pub(crate) mod index_undo;
 mod land;
 pub(crate) mod origin;
 mod paths;

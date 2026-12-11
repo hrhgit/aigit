@@ -147,12 +147,16 @@ fn join_relative(base: &Path, raw: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn resolve_gitdir(common: &Path, git_dir: &str) -> PathBuf {
+pub(crate) fn resolve_gitdir(common: &Path, git_dir: &str) -> PathBuf {
     if git_dir == "." {
         common.to_path_buf()
     } else {
         common.join(git_dir)
     }
+}
+
+pub(crate) fn same_gitdir(a: &Path, b: &Path) -> bool {
+    same_dir(a, b)
 }
 
 fn check_gitdir(gitdir: &Path) -> Option<Location> {

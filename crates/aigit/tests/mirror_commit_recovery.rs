@@ -47,7 +47,7 @@ fn ahead_lab(name: &str) -> (Lab, String, String) {
     (lab, start, landing)
 }
 
-// #3: mainhook::recover 遇 update-ref 失败（如锁竞争）时保留恢复日志，待下次重试并完成分支推进。
+// #3: mainhook::recover 遇回滚锁竞争（index.lock）时保留恢复日志，待下次重试回退并让对齐照常收编提交。
 #[test]
 fn recover_keeps_journal_on_update_ref_failure_and_succeeds_on_retry() {
     let (lab, _, landing) = ahead_lab("mh-rec-lock");
@@ -65,20 +65,20 @@ fn recover_keeps_journal_on_update_ref_failure_and_succeeds_on_retry() {
     assert!(journal.is_file());
     let unmoved = lab.branch_main();
 
-    // Simulate transient ref-lock contention when the next aigit command runs recover().
-    let lock = repo.join(".git/refs/heads/main.lock");
+    // Simulate transient index.lock contention when the next aigit command runs recover().
+    let lock = repo.join(".git/index.lock");
     fs::write(&lock, "").unwrap();
     let w2 = lab.connect("w2");
     let blocked = lab.run(&w2, &["sync"], &[], None);
     assert_eq!(blocked.code, 0, "{} {}", blocked.out, blocked.err);
     assert!(
-        blocked.err.contains("恢复主干分支"),
+        blocked.err.contains("index.lock"),
         "must report recovery failure: {}",
         blocked.err
     );
     assert!(
         journal.is_file(),
-        "journal must be preserved after update-ref failure"
+        "journal must be preserved after rollback lock failure"
     );
     assert_eq!(lab.branch_main(), unmoved);
     assert_eq!(
@@ -87,16 +87,17 @@ fn recover_keeps_journal_on_update_ref_failure_and_succeeds_on_retry() {
         "must not align stale branch before recovery"
     );
 
-    // Once the lock clears, the next writing command completes the ref move and clears the journal.
+    // Once index.lock clears, the next writing command rolls back the unsettled replay
+    // cleanly and normal intake merges `own` into `refs/aigit/main`.
     fs::remove_file(&lock).unwrap();
     lab.ok(&w2, &["sync"]);
     assert!(!journal.exists(), "journal should clear after recovery");
-    let recovered = lab.branch_main();
-    assert_eq!(parents(&lab, &recovered), [landing.as_str()]);
-    assert_eq!(lab.main(), recovered);
-    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.branch_main(), unmoved);
+    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
     assert_eq!(lab.read(&repo, "own.txt"), "own\n");
     assert_eq!(lab.status(&repo), "");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.on_main("own.txt"), "own");
 }
 
 // #10(a): save_journal 失败时必须回滚 read-tree，不留下与 HEAD 失步的工作树和索引。
@@ -120,10 +121,10 @@ fn replay_rolls_back_read_tree_when_saving_journal_fails() {
     assert_eq!(lab.status(&repo), "");
 }
 
-// #10(b): update-ref 因临时锁失败且分支仍在 head 时，保留 mainhook.json 与 onto_tree，交由下次 recover 完成。
+// #10(b): update-ref 因临时锁失败且分支仍在 head 时，保留 mainhook.json；锁释放后回退工作区与索引并由对齐收编提交。
 #[test]
 fn replay_transient_update_ref_lock_keeps_journal_for_recover() {
-    let (lab, _, landing) = ahead_lab("mh-ref-lock");
+    let (lab, _, _) = ahead_lab("mh-ref-lock");
     let repo = lab.repo();
     lab.write(&repo, "own.txt", "own\n");
     lab.git(&repo, &["add", "own.txt"]);
@@ -156,14 +157,17 @@ fn replay_transient_update_ref_lock_keeps_journal_for_recover() {
     assert!(journal.is_file(), "journal must stay for recover()");
     assert_eq!(lab.line(&repo, "f.txt", 2), "two");
 
-    // Removing the lock and running a writing aigit command finishes the move cleanly.
+    // Removing the lock and running a writing command rolls back the unsettled replay
+    // cleanly, clears the journal, and normal intake merges `own` into `refs/aigit/main`.
     fs::remove_file(&lock).unwrap();
     let w2 = lab.connect("w2");
     lab.ok(&w2, &["sync"]);
     assert!(!journal.exists());
-    assert_eq!(parents(&lab, &lab.branch_main()), [landing.as_str()]);
-    assert_eq!(lab.main(), lab.branch_main());
+    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
+    assert_eq!(lab.read(&repo, "own.txt"), "own\n");
     assert_eq!(lab.status(&repo), "");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.on_main("own.txt"), "own");
 }
 
 // #40: 仓库配了非 UTF-8 的 i18n.commitEncoding 时，重放原本 UTF-8 提交不能贴上仓库编码头。
@@ -208,70 +212,43 @@ fn utf8_commit_replay_does_not_inherit_repo_commit_encoding() {
     assert_eq!(&raw[pos + 2..], msg.as_bytes());
 }
 
-// W11.5 (two-phase): post-commit 在写盘前崩溃 + git reset --hard HEAD，恢复重放文件且工作区清洁；
-// 在写盘后（Written）崩溃 + git reset --hard HEAD，恢复不覆写盘面、推进分支与暂存区（无反向暂存）。
+// post-commit 在未到落定点（写盘前或 update-ref 前）崩溃且用户执行 git reset --hard HEAD：
+// 恢复统一回退（盘面与索引已回 HEAD 则不动）、清日志、无反向暂存，随后对齐照常收编提交。
 #[test]
 fn recover_reapplies_source_paths_after_worktree_reset() {
-    // Phase 1 (`writing`): crash before files written -> recovery reapplies files cleanly.
-    let (lab_w, _, landing_w) = ahead_lab("w11-mh-reset-writing");
-    let repo_w = lab_w.repo();
-    let w2_w = lab_w.connect("w2");
-    lab_w.write(&repo_w, "own.txt", "own\n");
-    lab_w.git(&repo_w, &["add", "own.txt"]);
-    let (code, out, err) = git_full(
-        &lab_w,
-        &repo_w,
-        &["commit", "-m", "own"],
-        &[("AIGIT_FAILPOINT", "main_checkout_before_files")],
-    );
-    assert_eq!(code, 0, "{out} {err}");
-    let journal_w = lab_w.data().join("mainhook.json");
-    assert!(journal_w.is_file());
-    lab_w.git(&repo_w, &["reset", "-q", "--hard", "HEAD"]);
-    let st_w = lab_w.run(&w2_w, &["sync"], &[], None);
-    assert_eq!(st_w.code, 0, "{} {}", st_w.out, st_w.err);
-    assert!(!journal_w.exists());
-    assert_eq!(parents(&lab_w, &lab_w.branch_main()), [landing_w.as_str()]);
-    assert_eq!(lab_w.line(&repo_w, "f.txt", 2), "two");
-    assert_eq!(lab_w.status(&repo_w), "");
+    for (tag, fp) in [
+        ("w11-mh-reset-before-files", "main_checkout_before_files"),
+        ("w11-mh-reset-before-ref", "main_hook_before_ref"),
+    ] {
+        let (lab, _, landing) = ahead_lab(tag);
+        let repo = lab.repo();
+        let w2 = lab.connect("w2");
+        lab.write(&repo, "own.txt", "own\n");
+        lab.git(&repo, &["add", "own.txt"]);
+        let (code, out, err) = git_full(
+            &lab,
+            &repo,
+            &["commit", "-m", "own"],
+            &[("AIGIT_FAILPOINT", fp)],
+        );
+        assert_eq!(code, 0, "{fp}: {out} {err}");
+        let journal = lab.data().join("mainhook.json");
+        assert!(journal.is_file());
+        let unmoved = lab.branch_main();
+        assert_ne!(parents(&lab, &unmoved), [landing.as_str()]);
 
-    // Phase 2 (`written`): crash after files written -> recovery does not overwrite disk,
-    // advances branch + index with no staged reversal.
-    let (lab, _, landing) = ahead_lab("w11-mh-reset-written");
-    let repo = lab.repo();
-    let w2 = lab.connect("w2");
-    lab.write(&repo, "own.txt", "own\n");
-    lab.git(&repo, &["add", "own.txt"]);
-    let (code, out, err) = git_full(
-        &lab,
-        &repo,
-        &["commit", "-m", "own"],
-        &[("AIGIT_FAILPOINT", "main_hook_before_ref")],
-    );
-    assert_eq!(code, 0, "{out} {err}");
-    let journal = lab.data().join("mainhook.json");
-    assert!(journal.is_file());
-    let unmoved = lab.branch_main();
-    assert_ne!(parents(&lab, &unmoved), [landing.as_str()]);
+        lab.git(&repo, &["reset", "-q", "--hard", "HEAD"]);
+        assert_eq!(lab.line(&repo, "f.txt", 2), "2");
 
-    // User resets worktree back to HEAD (`from`) after files were already written.
-    lab.git(&repo, &["reset", "-q", "--hard", "HEAD"]);
-    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
-
-    let st = lab.run(&w2, &["sync"], &[], None);
-    assert_eq!(st.code, 0, "{} {}", st.out, st.err);
-    assert!(!journal.exists());
-    assert_eq!(parents(&lab, &lab.branch_main()), [landing.as_str()]);
-    assert_eq!(
-        lab.line(&repo, "f.txt", 2),
-        "2",
-        "written-phase recovery must not overwrite user's post-crash disk state"
-    );
-    assert_eq!(
-        lab.git(&repo, &["diff", "--cached", "--name-only"]),
-        "",
-        "repo index must match new HEAD without staged reversal"
-    );
+        let st = lab.run(&w2, &["sync"], &[], None);
+        assert_eq!(st.code, 0, "{fp}: {} {}", st.out, st.err);
+        assert!(!journal.exists());
+        assert_eq!(lab.branch_main(), unmoved);
+        assert_eq!(lab.line(&repo, "f.txt", 2), "2");
+        assert_eq!(lab.status(&repo), "");
+        assert_eq!(lab.main_line("f.txt", 2), "two");
+        assert_eq!(lab.on_main("own.txt"), "own");
+    }
 }
 
 // 安装主检出钩子只装 post-commit、写 aigit.mainHookChained，不动用户自己的
@@ -412,7 +389,8 @@ fn non_utf8_encoding_commit_is_rebased_preserving_raw_bytes() {
     );
 }
 
-// main-hook 在 read-tree 之后、update-ref 之前崩溃：留下恢复日志，下一条 aigit 命令自动补完分支移动。
+// main-hook 在 read-tree 之后、update-ref 之前崩溃：留下恢复日志，下一条 aigit 命令回退工作区与索引并清日志，
+// 随后对齐把提交照常收进主干。
 #[test]
 fn main_hook_crash_before_update_ref_recovers_on_next_command() {
     let (lab, _, landing) = ahead_lab("mh-crash");
@@ -433,11 +411,12 @@ fn main_hook_crash_before_update_ref_recovers_on_next_command() {
     let w2 = lab.connect("w2");
     lab.ok(&w2, &["sync"]);
     assert!(!lab.data().join("mainhook.json").exists());
-    let recovered = lab.branch_main();
-    assert_eq!(parents(&lab, &recovered), [landing.as_str()]);
-    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
+    assert_eq!(lab.branch_main(), unmoved);
+    assert_eq!(lab.line(&repo, "f.txt", 2), "2");
     assert_eq!(lab.read(&repo, "own.txt"), "own\n");
     assert_eq!(lab.status(&repo), "");
+    assert_eq!(lab.main_line("f.txt", 2), "two");
+    assert_eq!(lab.on_main("own.txt"), "own");
 }
 
 // 138. 另一个工作树检出 main 时共用同一份钩子。

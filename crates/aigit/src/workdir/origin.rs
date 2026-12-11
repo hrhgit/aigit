@@ -138,15 +138,21 @@ pub fn tell_gone(center: &Center, shown: &mut Value) {
 }
 
 impl WorkDir {
+    /// Path of this work directory's gitdir relative to `center.git.common`
+    /// (`"."` for the main checkout, `"worktrees/<name>"` for linked worktrees).
+    pub(crate) fn git_dir_rel(&self, center: &Center) -> String {
+        match self.gitdir.strip_prefix(&center.git.common) {
+            Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
+            Ok(rel) => rel.to_string_lossy().into_owned(),
+            Err(_) => self.gitdir.to_string_lossy().into_owned(),
+        }
+    }
+
     /// Build the `dir` origin object sent to the kernel along with `publish`:
     /// machine, worktree path, git directory (relative to common dir), and id.
     pub(super) fn own(&self, center: &Center) -> Result<Value> {
         let id = ensure_dir_id(&self.gitdir)?;
-        let dir = match self.gitdir.strip_prefix(&center.git.common) {
-            Ok(rel) if rel.as_os_str().is_empty() => ".".to_string(),
-            Ok(rel) => rel.to_string_lossy().into_owned(),
-            Err(_) => self.gitdir.to_string_lossy().into_owned(),
-        };
+        let dir = self.git_dir_rel(center);
         Ok(json!({
             "machine": center.machine_id()?,
             "path": self.root.to_string_lossy(),

@@ -10,7 +10,7 @@ use aigit_core::platform::{now, test_pause};
 use serde_json::{Value, json};
 
 use super::follow_steps::FollowSteps;
-use super::recover_files::{Action, WritePhase, WriteStep};
+use super::recover_files::{Action, WriteStep};
 use super::state::TreeMove;
 use std::ops::ControlFlow;
 
@@ -110,6 +110,9 @@ pub fn sync(
     {
         out.closed = Some((ended.change, ended.reason));
     }
+    if wd.state.merging.is_none() {
+        wd.clear_write_step()?;
+    }
     report_with(center, wd, out, ReportMode::Sync)
 }
 
@@ -160,6 +163,9 @@ fn walk_sync_steps<'a>(
         wd.finalize(center, tree, Who::User)?;
         if wd.base_against(center, main)? != to_commit {
             return err("busy", "并入期间 HEAD 已移动，稍后再试");
+        }
+        if to_commit != main {
+            wd.clear_write_step()?;
         }
         if to_commit != main
             && (wd.state.change.is_some() || steps.all_own_followed(center, to_commit)?)
@@ -285,8 +291,8 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
         .git
         .update_ref(&kept, &backup, None, None)?
         .require_moved(&kept)?;
-    let staged = wd.staged_paths(&plan.head)?;
     let step = WriteStep {
+        git_dir: Some(wd.git_dir_rel(center)),
         branch: plan.branch.clone(),
         from: plan.head.clone(),
         to: plan.main.clone(),
@@ -295,9 +301,7 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
             to: plan.main_tree.clone(),
         },
         action: Action::Abandon,
-        phase: WritePhase::Writing,
-        trunk_main: None,
-        staged,
+        index: None,
     };
     wd.write_step(&step, "abandon_before_files")?;
     wd.reset_head_and_index(center, plan.branch.as_deref(), &plan.head, &plan.main)?;

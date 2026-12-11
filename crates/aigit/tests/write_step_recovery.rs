@@ -1,4 +1,4 @@
-//! Two-phase WriteStep recovery, moved-HEAD rollback, read-only status,
+//! Single-path WriteStep rollback recovery, moved-HEAD rollback, read-only status,
 //! and abandon ordering / index.lock consistency (W02, W03, W05, W07, W08, W22, W23, W25).
 mod common;
 
@@ -67,14 +67,14 @@ fn w02_same_head_abandon_written_phase_preserves_later_edits_and_staged_files() 
 }
 
 #[test]
-fn w03_written_phase_conflict_merge_and_adopt_do_not_double_merge_user_edits() {
-    // Part A: Conflict merge crashes at merge_files, user resolves markers -> sync finishes cleanly.
-    let lab = Lab::new("w03-merge-written");
+fn w03_unsettled_conflict_merge_and_adopt_rollback_preserves_user_edits() {
+    // Part A: Conflict merge crashes before `begin_merge`, user edits `f.txt` -> rollback keeps
+    // user edit without double-merging, and `sync` reports conflict cleanly without markers.
+    let lab = Lab::new("w03-merge-rollback");
     lab.no_follow();
     let (w1, peer) = (lab.connect("w1"), lab.connect("peer"));
     lab.set_line(&peer, "f.txt", 2, "peer-line2");
     lab.quiet(&peer, &["land"]);
-    let p1 = lab.main();
     lab.set_line(&w1, "f.txt", 2, "w1-line2");
     let crash = lab.run(
         &w1,
@@ -86,13 +86,14 @@ fn w03_written_phase_conflict_merge_and_adopt_do_not_double_merge_user_edits() {
     assert!(lab.read(&w1, "f.txt").contains("<<<<<<<"));
 
     lab.set_line(&w1, "f.txt", 2, "resolved-clean");
-    lab.quiet(&w1, &["sync"]);
-    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), p1);
+    let sy = lab.run(&w1, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(sy.json["pending"], json!(["f.txt"]), "{}", sy.out);
     assert_eq!(lab.line(&w1, "f.txt", 2), "resolved-clean");
     assert!(!lab.read(&w1, "f.txt").contains("<<<<<<<"));
 
-    // Part B: Clean adopt crashes at merge_files, user edits v3 -> sync keeps v3 cleanly.
-    let lab2 = Lab::new("w03-adopt-written");
+    // Part B: Clean adopt crashes before `note_taken`, user edits v3 -> rollback keeps v3
+    // cleanly without double-merging.
+    let lab2 = Lab::new("w03-adopt-rollback");
     let repo2 = lab2.repo();
     let (a1, a2) = (lab2.connect("a1"), lab2.connect("a2"));
     lab2.set_line(&a1, "f.txt", 2, "v1");
@@ -119,8 +120,8 @@ fn w03_written_phase_conflict_merge_and_adopt_do_not_double_merge_user_edits() {
     assert_eq!(crash2.code, 86);
     assert_eq!(lab2.line(&a1, "f.txt", 2), "v2-collab");
     lab2.set_line(&a1, "f.txt", 2, "v3-user");
-    let synced = lab2.quiet(&a1, &["sync"]);
-    assert_eq!(synced["unresolved"], json!([]), "{synced}");
+    let synced = lab2.run(&a1, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(synced.json["unresolved"], json!([]), "{}", synced.out);
     assert_eq!(lab2.line(&a1, "f.txt", 2), "v3-user");
     assert!(!lab2.read(&a1, "f.txt").contains("<<<<<<<"));
 }
@@ -173,14 +174,15 @@ fn w05_moved_head_after_crash_restores_step_written_paths_to_head_before_follow(
 
 #[test]
 fn w07_w08_merge_index_and_replay_recovery_keep_index_and_trunk_main_consistent() {
-    // W07: Action::Merge crash at merge_index + conflicting user edit keeps index == HEAD.
+    // W07: Action::Merge crash at merge_index + conflicting user edit rolls back added.txt
+    // and real index, preserves user edit, and reports pending conflict cleanly.
     let lab = Lab::new("w07-merge-index");
     lab.no_follow();
     let (w1, peer) = (lab.connect("w1"), lab.connect("peer"));
+    let m0 = lab.git(&w1, &["rev-parse", "HEAD"]);
     lab.set_line(&peer, "f.txt", 2, "peer-f2");
     lab.write(&peer, "added.txt", "peer-added\n");
     lab.quiet(&peer, &["land"]);
-    let p1 = lab.main();
     let crash = lab.run(
         &w1,
         &["sync"],
@@ -189,72 +191,57 @@ fn w07_w08_merge_index_and_replay_recovery_keep_index_and_trunk_main_consistent(
     );
     assert_eq!(crash.code, 86);
     lab.set_line(&w1, "f.txt", 2, "user-edit-after-index");
-    lab.quiet(&w1, &["sync"]);
-    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), p1);
+    let sy = lab.run(&w1, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(sy.json["pending"], json!(["f.txt"]), "{}", sy.out);
+    assert_eq!(lab.git(&w1, &["rev-parse", "HEAD"]), m0);
     assert_eq!(lab.line(&w1, "f.txt", 2), "user-edit-after-index");
+    assert!(!w1.join("added.txt").exists());
     assert_eq!(lab.git(&w1, &["diff", "--cached", "--name-only"]), "");
 
-    // W08: Action::Replay conflict recovery never sets merging.main to temporary `onto`.
-    let lab2 = Lab::new("w08-replay-trunk-main");
-    let repo2 = lab2.repo();
-    lab2.no_follow();
-    let peer2 = lab2.connect("peer");
-    lab2.set_line(&peer2, "f.txt", 2, "peer-M1");
-    lab2.quiet(&peer2, &["land"]);
-    let m1 = lab2.main();
-    lab2.write(&repo2, "g.txt", "g-C1\n");
-    lab2.git(&repo2, &["add", "g.txt"]);
-    // Crash in Writing phase (`main_checkout_before_files`) then edit f.txt conflictingly.
-    let mut cmd = std::process::Command::new("git");
-    cmd.current_dir(&repo2)
-        .args(["commit", "-qm", "plain C1"])
-        .env("HOME", &lab2.root)
-        .env("GIT_CONFIG_GLOBAL", lab2.root.join("gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("PATH", common::test_path([lab2.root.join("bin")]))
-        .env("AIGIT_FAILPOINT", "main_checkout_before_files");
-    assert!(cmd.status().unwrap().success());
-    assert!(lab2.data().join("mainhook.json").is_file());
-    lab2.set_line(&repo2, "f.txt", 2, "user-conflict");
-    let _ = lab2.run(&repo2, &["sync"], &[], None);
-    let st = lab2.quiet(&repo2, &["status", "--no-plugins"]);
-    assert_eq!(
-        st["merging"],
-        json!(m1),
-        "merging.main must be trunk commit, never onto: {st}"
-    );
-    lab2.write(&repo2, "f.txt", "1\nresolved\n3\n4\n5\n");
-    let done = lab2.quiet(&repo2, &["sync"]);
-    assert_eq!(done["pending"], json!([]), "{done}");
-    assert_eq!(lab2.line(&repo2, "f.txt", 2), "resolved");
-    assert_eq!(lab2.read(&repo2, "g.txt"), "g-C1\n");
-
-    // W08 (written phase): crash at main_hook_before_ref with post-crash edit keeps edit without duplicate C1.
-    let lab3 = Lab::new("w08-replay-written-phase");
-    let repo3 = lab3.repo();
-    lab3.no_follow();
-    let peer3 = lab3.connect("peer");
-    lab3.set_line(&peer3, "f.txt", 2, "peer-M1");
-    lab3.quiet(&peer3, &["land"]);
-    lab3.write(&repo3, "g.txt", "g-C1\n");
-    lab3.git(&repo3, &["add", "g.txt"]);
-    let mut cmd3 = std::process::Command::new("git");
-    cmd3.current_dir(&repo3)
-        .args(["commit", "-qm", "plain C1"])
-        .env("HOME", &lab3.root)
-        .env("GIT_CONFIG_GLOBAL", lab3.root.join("gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("PATH", common::test_path([lab3.root.join("bin")]))
-        .env("AIGIT_FAILPOINT", "main_hook_before_ref");
-    assert!(cmd3.status().unwrap().success());
-    assert!(lab3.data().join("mainhook.json").is_file());
-    lab3.set_line(&repo3, "f.txt", 2, "user-edit-after-written");
-    let done3 = lab3.quiet(&repo3, &["sync"]);
-    assert_eq!(done3["pending"], json!([]), "{done3}");
-    assert_eq!(lab3.line(&repo3, "f.txt", 2), "user-edit-after-written");
-    assert!(!lab3.read(&repo3, "f.txt").contains("<<<<<<<"));
-    let log3 = lab3.git(&repo3, &["log", "--oneline", "-n", "6", "HEAD"]);
-    assert_eq!(log3.matches("plain C1").count(), 1, "{log3}");
+    // W08: Action::Replay crash (before files or before ref) rolls back cleanly, never sets
+    // merging.main to temporary `onto`, and preserves user edits without duplicating C1.
+    for (tag, fp, edit) in [
+        (
+            "w08-replay-before-files",
+            "main_checkout_before_files",
+            "user-conflict",
+        ),
+        (
+            "w08-replay-before-ref",
+            "main_hook_before_ref",
+            "user-edit-after-written",
+        ),
+    ] {
+        let lab2 = Lab::new(tag);
+        let repo2 = lab2.repo();
+        lab2.no_follow();
+        let peer2 = lab2.connect("peer");
+        lab2.set_line(&peer2, "f.txt", 2, "peer-M1");
+        lab2.quiet(&peer2, &["land"]);
+        lab2.write(&repo2, "g.txt", "g-C1\n");
+        lab2.git(&repo2, &["add", "g.txt"]);
+        let mut cmd = std::process::Command::new("git");
+        cmd.current_dir(&repo2)
+            .args(["commit", "-qm", "plain C1"])
+            .env("HOME", &lab2.root)
+            .env("GIT_CONFIG_GLOBAL", lab2.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("PATH", common::test_path([lab2.root.join("bin")]))
+            .env("AIGIT_FAILPOINT", fp);
+        assert!(cmd.status().unwrap().success());
+        assert!(lab2.data().join("mainhook.json").is_file());
+        lab2.set_line(&repo2, "f.txt", 2, edit);
+        let sy2 = lab2.run(&repo2, &["sync"], &[], None);
+        assert!(!lab2.data().join("mainhook.json").exists());
+        assert_eq!(sy2.json["pending"], json!(["f.txt"]), "{}", sy2.out);
+        assert_eq!(lab2.line(&repo2, "f.txt", 2), edit);
+        assert_eq!(lab2.read(&repo2, "g.txt"), "g-C1\n");
+        assert_eq!(lab2.git(&repo2, &["diff", "--cached", "--name-only"]), "");
+        let st = lab2.quiet(&repo2, &["status", "--no-plugins"]);
+        assert!(st["merging"].is_null(), "{st}");
+        let log2 = lab2.git(&repo2, &["log", "--oneline", "-n", "6", "refs/aigit/main"]);
+        assert_eq!(log2.matches("plain C1").count(), 1, "{log2}");
+    }
 }
 
 #[test]
@@ -336,7 +323,12 @@ fn w22_w23_w25_readonly_status_abandon_ahead_and_index_lock_busy() {
     let shown = lab3.ok(&repo3, &["show", &cid3]);
     assert_eq!(shown["change"]["state"], "open", "{shown}");
     fs::remove_file(gd3.join("index.lock")).unwrap();
+    // Unsettled abandon rolls back cleanly on sync (keeping work and open change),
+    // and succeeds when retried with `abandon`.
     lab3.quiet(&w3, &["sync"]);
+    assert_eq!(lab3.line(&w3, "f.txt", 2), "work-to-abandon");
+    assert_eq!(lab3.ok(&repo3, &["show", &cid3])["change"]["state"], "open");
+    lab3.quiet(&w3, &["abandon"]);
     assert_eq!(
         lab3.ok(&repo3, &["show", &cid3])["change"]["close_reason"],
         "abandoned"

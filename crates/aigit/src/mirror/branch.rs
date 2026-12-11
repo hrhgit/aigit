@@ -3,12 +3,14 @@ use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
 use crate::workdir::WorkDir;
 use crate::workdir::apply::{IndexMove, ReadTreeOutcome};
-use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WritePhase, WriteStep};
+use crate::workdir::index_undo::IndexPathRecord;
+use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WriteStep};
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
-use aigit_core::error::{Result, err};
+use aigit_core::error::Result;
 use aigit_core::git::MAIN;
 use aigit_core::platform::{LockGuard, failpoint, test_pause};
+use std::path::Path;
 
 pub(crate) use super::state::{branch_ref, follows, seen_key};
 
@@ -40,7 +42,11 @@ pub(crate) enum Checkout<'a> {
     },
     /// Files were already updated; reconcile the index
     /// and branch ref inside `branch.lock` via `WorkDir::advance_index_and_ref`.
-    IndexOnly { wd: &'a WorkDir, mode: IndexMove },
+    IndexOnly {
+        wd: &'a WorkDir,
+        mode: IndexMove,
+        journal: Option<&'a Path>,
+    },
     /// Record a `Blocked` note inside `branch.lock` only if branch, `branch_seen`,
     /// `refs/aigit/main`, and `<gitdir>/HEAD` are all still at the expected commit.
     RecordBlocked {
@@ -155,9 +161,15 @@ pub(crate) fn advance(center: &Center, mut req: Advance<'_>) -> Result<AdvanceOu
             on_main_line,
             main_now.as_deref(),
         ),
-        Some(Checkout::IndexOnly { wd, mode }) => {
-            advance_index_only(center, &req, wd, mode, seen.as_deref(), on_main_line)
-        }
+        Some(Checkout::IndexOnly { wd, mode, journal }) => advance_index_only(
+            center,
+            &req,
+            wd,
+            mode,
+            journal,
+            seen.as_deref(),
+            on_main_line,
+        ),
         Some(Checkout::RecordBlocked {
             wd,
             why,
@@ -341,24 +353,16 @@ fn check_ignored_in_way(
     Ok(Some(AdvanceOutcome::Blocked { why, dirty: false }))
 }
 
-fn rollback_worktree_tree(wd: &WorkDir, to_tree: &str, from_tree: &str) -> Result<Option<String>> {
-    match wd.read_tree_with_retry(&["read-tree", "-m", "-u", to_tree, from_tree], || Ok(false))? {
-        ReadTreeOutcome::Done => Ok(None),
-        ReadTreeOutcome::LockBusy { stderr } | ReadTreeOutcome::Failed { stderr } => {
-            Ok(Some(stderr))
-        }
-        ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
-    }
-}
-
 fn worktree_step(
+    center: &Center,
+    wd: &WorkDir,
     req: &Advance<'_>,
     from_tree: &str,
     to_tree: &str,
-    main_now: Option<&str>,
-    phase: WritePhase,
+    index: Option<Vec<IndexPathRecord>>,
 ) -> WriteStep {
     WriteStep {
+        git_dir: Some(wd.git_dir_rel(center)),
         branch: Some(req.branch.into()),
         from: req.from.into(),
         to: req.to.into(),
@@ -371,16 +375,17 @@ fn worktree_step(
             from: from_tree.into(),
             to: to_tree.into(),
         },
-        phase,
-        trunk_main: (req.who != Who::Follow).then(|| main_now.unwrap_or(req.to).into()),
-        staged: Vec::new(),
+        index,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_worktree_tree(
     center: &Center,
     req: &Advance<'_>,
     wd: &WorkDir,
+    pending: &WriteStep,
+    journal_path: &Path,
     from_tree: &str,
     to_tree: &str,
     record_dirty_note: bool,
@@ -392,8 +397,7 @@ fn apply_worktree_tree(
     if let Some(early) = check_ignored_in_way(center, req, wd, from_tree, to_tree, main_now)? {
         return Ok(Some(early));
     }
-    let mut pending = worktree_step(req, from_tree, to_tree, main_now, WritePhase::Writing);
-    pending.save(&center.dir.join(MAIN_JOURNAL))?;
+    pending.save(journal_path)?;
     failpoint("main_checkout_before_files");
     // Re-check branch & HEAD on any `read-tree` failure so a concurrent
     // switch/commit/reset is never mistaken for a lock race or local-edit block.
@@ -405,13 +409,10 @@ fn apply_worktree_tree(
             )
         })?;
     if !matches!(read_res, ReadTreeOutcome::Done) {
-        WriteStep::clear(&center.dir.join(MAIN_JOURNAL))?;
+        WriteStep::clear(journal_path)?;
     }
     match read_res {
-        ReadTreeOutcome::Done => {
-            pending.phase = WritePhase::Written;
-            pending.save(&center.dir.join(MAIN_JOURNAL))?;
-        }
+        ReadTreeOutcome::Done => {}
         ReadTreeOutcome::Aborted => return Ok(Some(moved_now(center, req)?)),
         ReadTreeOutcome::LockBusy { stderr } => {
             return Ok(Some(AdvanceOutcome::Busy { detail: stderr }));
@@ -443,6 +444,19 @@ fn apply_worktree_tree(
     Ok(None)
 }
 
+fn rollback_pending(
+    center: &Center,
+    wd: &mut WorkDir,
+    pending: &WriteStep,
+    journal_path: &Path,
+) -> Result<Option<AdvanceOutcome>> {
+    match pending.rollback_and_clear(center, wd, journal_path) {
+        Ok(()) => Ok(None),
+        Err(e) if e.code == "busy" => Ok(Some(AdvanceOutcome::Busy { detail: e.message })),
+        Err(e) => Err(e),
+    }
+}
+
 fn advance_worktree(
     center: &Center,
     req: &Advance<'_>,
@@ -458,11 +472,16 @@ fn advance_worktree(
     let from_tree = center.git.tree_of(req.from)?;
     let to_tree = center.git.tree_of(req.to)?;
     let updated_tree = from_tree != to_tree;
-    if updated_tree {
+    let journal_path = center.dir.join(MAIN_JOURNAL);
+    let pending = if updated_tree {
+        let index = wd.plan_index_move(&from_tree, &to_tree)?;
+        let step = worktree_step(center, wd, req, &from_tree, &to_tree, Some(index));
         if let Some(early) = apply_worktree_tree(
             center,
             req,
             wd,
+            &step,
+            &journal_path,
             &from_tree,
             &to_tree,
             record_dirty_note,
@@ -470,23 +489,24 @@ fn advance_worktree(
         )? {
             return Ok(early);
         }
+        step
     } else {
         if req.who == Who::Follow {
             test_pause("follow_merge");
         }
-        worktree_step(req, &from_tree, &to_tree, main_now, WritePhase::Written)
-            .save(&center.dir.join(MAIN_JOURNAL))?;
-    }
+        let step = worktree_step(center, wd, req, &from_tree, &to_tree, None);
+        step.save(&journal_path)?;
+        step
+    };
     if req.who == Who::User {
         test_pause("main_hook_move");
         failpoint("main_hook_before_ref");
     }
     // Check 2: verify `<gitdir>/HEAD` still points to `branch` at `from` before moving the ref.
     if !head_matches(wd, req.branch, req.from)? {
-        if updated_tree {
-            let _ = rollback_worktree_tree(wd, &to_tree, &from_tree);
+        if let Some(busy) = rollback_pending(center, wd, &pending, &journal_path)? {
+            return Ok(busy);
         }
-        WriteStep::clear(&center.dir.join(MAIN_JOURNAL))?;
         return moved_now(center, req);
     }
     let res = center
@@ -496,16 +516,13 @@ fn advance_worktree(
     match res {
         RefUpdate::Moved | RefUpdate::AlreadyThere => {
             let outcome = finish_update(center, req, res, seen, on_main_line);
-            worktree_step(req, &from_tree, &to_tree, main_now, WritePhase::Written)
-                .finish_checkout(center, wd)?;
+            pending.finish_checkout(center, wd)?;
             Ok(outcome)
         }
         RefUpdate::Raced { now } => {
-            if updated_tree && let Some(detail) = rollback_worktree_tree(wd, &to_tree, &from_tree)?
-            {
-                return err("git", format!("撤回工作区更新失败：{detail}"));
+            if let Some(busy) = rollback_pending(center, wd, &pending, &journal_path)? {
+                return Ok(busy);
             }
-            WriteStep::clear(&center.dir.join(MAIN_JOURNAL))?;
             Ok(AdvanceOutcome::Moved { now })
         }
         RefUpdate::LockBusy { detail } => Ok(AdvanceOutcome::Busy { detail }),
@@ -517,6 +534,7 @@ fn advance_index_only(
     req: &Advance<'_>,
     wd: &WorkDir,
     mode: IndexMove,
+    journal: Option<&Path>,
     seen: Option<&str>,
     on_main_line: bool,
 ) -> Result<AdvanceOutcome> {
@@ -527,6 +545,7 @@ fn advance_index_only(
         req.to,
         req.message,
         mode,
+        journal,
     )?;
     if matches!(
         outcome,

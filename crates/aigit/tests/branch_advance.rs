@@ -95,14 +95,12 @@ fn finalize_switch_window_rolls_back_index_and_leaves_main_unmoved() {
     let m1 = lab.main();
     assert_ne!(m1, m0);
 
-    // Leave a pending `merging` record on `main` (simulating crash right before finalize).
-    let died = lab.run(
-        &repo,
-        &["sync"],
-        &[("AIGIT_NO_RUNNER", "1"), ("AIGIT_FAILPOINT", "merge_index")],
-        None,
-    );
-    assert_eq!(died.code, 86, "{} {}", died.out, died.err);
+    // Leave a settled `merging` record on `main` (conflict merge -> resolved on disk)
+    // so `publish` invokes `finalize` and hits the `finalize_move_head` pause window.
+    lab.set_line(&repo, "f.txt", 2, "repo-edit");
+    lab.quiet(&repo, &["merge"]);
+    assert!(lab.read(&repo, "f.txt").contains("<<<<<<<"));
+    lab.set_line(&repo, "f.txt", 2, "resolved");
 
     let gate = lab.root.join("gate-fin-switch");
     fs::create_dir_all(&gate).unwrap();

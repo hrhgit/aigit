@@ -1,30 +1,31 @@
-//! Durable intent for one checkout update: `writing` -> apply -> `written` ->
-//! update refs/index/state -> remove record. Recovery re-follows (`writing`),
-//! finishes refs/index/state without touching files (`written`), or restores
-//! step-written paths to `HEAD` when `HEAD` moved after a crash.
+//! Durable intent for one checkout update (`aigit-apply.json` / `mainhook.json`).
+//!
+//! Single recovery rule (no forward-completion phases):
+//! - Once the action's single settlement point (`WriteStep::done`) is reached,
+//!   run its idempotent `tail()` and remove the record only after `tail()` succeeds.
+//! - Otherwise, roll back only what this step wrote and nobody modified since
+//!   (worktree files `files.to -> files.from` at file level, plus recorded real
+//!   index entries when the step touched `<gitdir>/index`), then remove the
+//!   record so the current command proceeds normally from scratch.
 use super::{
     WorkDir,
-    apply::IndexReset,
     done::reached_main,
-    finalize::FinalizeOutcome,
+    index_undo::IndexPathRecord,
     state::{Merging, TreeMove},
     sync::close_change,
+    worktree,
 };
 use crate::{
     center::Center,
     mainhook::journal,
     mirror::branch::{branch_lock, branch_ref},
-    mirror::{Advance, AdvanceOutcome, Who, advance},
 };
 use aigit_core::{
-    Merge,
     error::{Error, Result, err},
-    git::MAIN,
     platform::failpoint,
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -33,29 +34,20 @@ use std::{
 pub(crate) const MAIN_JOURNAL: &str = "mainhook.json";
 pub(crate) const WORK_JOURNAL: &str = "aigit-apply.json";
 
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum WritePhase {
-    #[default]
-    Writing,
-    Written,
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct WriteStep {
+    /// Worktree gitdir relative to `center.git.common` (`"."` or `"worktrees/<name>"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_dir: Option<String>,
     pub branch: Option<String>,
     pub from: String,
     pub to: String,
     pub files: TreeMove,
     pub action: Action,
-    #[serde(default)]
-    pub phase: WritePhase,
-    /// Actual trunk commit for `Action::Replay` (never temporary `onto`, W08).
+    /// Real-index entries recorded right before modifying `<gitdir>/index`.
+    /// `None` means this step has not touched the real index yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trunk_main: Option<String>,
-    /// Pre-existing staged paths before `Action::Abandon` (W02).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub staged: Vec<String>,
+    pub index: Option<Vec<IndexPathRecord>>,
 }
 
 /// A version this directory takes as its own once the files are written.
@@ -74,26 +66,13 @@ pub(crate) enum Action {
     Follow,
     Replay,
     Merge {
-        follow_base: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         conflicts: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        commit_base: Option<String>,
     },
     Abandon,
     Adopt {
         version: Taken,
-        conflicts: Vec<String>,
-        merging: Option<String>,
     },
-}
-
-impl Action {
-    fn conflicts(&self) -> &[String] {
-        match self {
-            Action::Merge { conflicts, .. } | Action::Adopt { conflicts, .. } => conflicts,
-            _ => &[],
-        }
-    }
 }
 
 impl WriteStep {
@@ -111,6 +90,7 @@ impl WriteStep {
         }
         Ok(())
     }
+
     pub(crate) fn clear(path: &Path) -> Result<()> {
         match fs::remove_file(path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -118,84 +98,71 @@ impl WriteStep {
         }
     }
 
-    /// Whether the step already finished before the record was removed, decided
-    /// strictly by phase and exact refs/state (never ancestry guessing, W02/W23).
-    fn done(&self, center: &Center, wd: &WorkDir, head: &str) -> Result<bool> {
-        if self.phase != WritePhase::Written {
-            return Ok(false);
+    /// Persist real-index rollback entries onto an existing journal before
+    /// modifying `<gitdir>/index`.
+    pub(crate) fn record_index(path: &Path, entries: Vec<IndexPathRecord>) -> Result<()> {
+        let bytes = fs::read(path)?;
+        let mut step = super::compat::parse_write_step(&bytes)?;
+        step.index = Some(entries);
+        step.save(path)
+    }
+
+    fn target_commit(&self, center: &Center, head: &str) -> Result<Option<String>> {
+        match self.branch.as_deref() {
+            Some(branch) => center.git.ref_commit(branch),
+            None => Ok(Some(head.to_string())),
         }
+    }
+
+    /// Single strict settlement check per action (never guesses by ancestry).
+    fn done(&self, center: &Center, wd: &WorkDir, head: &str) -> Result<bool> {
         match &self.action {
-            Action::Adopt { version, .. } => {
-                Ok(wd.state.last_version.as_deref() == Some(version.commit.as_str()))
+            Action::Follow | Action::Replay => {
+                let Some(branch) = self.branch.as_deref() else {
+                    return Ok(false);
+                };
+                Ok(center.git.ref_commit(branch)?.as_deref() == Some(self.to.as_str()))
             }
-            Action::Abandon => {
-                if self.from != self.to {
-                    return Ok(head == self.to);
+            Action::Merge { conflicts } => {
+                if !conflicts.is_empty() {
+                    return Ok(wd
+                        .state
+                        .merging
+                        .as_ref()
+                        .is_some_and(|m| m.main == self.to && m.head == self.from));
                 }
-                Ok(head == self.to
-                    && wd.state.change.is_none()
-                    && wd.state.merging.is_none()
-                    && wd.state.unresolved.is_empty()
-                    && self.staged.is_empty())
-            }
-            Action::Follow | Action::Replay => Ok(head == self.to),
-            Action::Merge { .. } => {
-                if head == self.to {
+                let Some(at) = self.target_commit(center, head)? else {
+                    return Ok(false);
+                };
+                if at == self.to {
                     return Ok(true);
                 }
-                let info = center.git.commit_info(head)?;
+                let info = center.git.commit_info(&at)?;
                 Ok(info.parents.len() == 2
                     && info.parents[0] == self.from
                     && info.parents[1] == self.to)
             }
+            Action::Abandon => {
+                let Some(entries) = self.index.as_deref() else {
+                    return Ok(false);
+                };
+                let Some(at) = self.target_commit(center, head)? else {
+                    return Ok(false);
+                };
+                if at != self.to || wd.state.change.is_some() {
+                    return Ok(false);
+                }
+                wd.index_entries_settled(entries)
+            }
+            Action::Adopt { version } => {
+                Ok(wd.state.last_version.as_deref() == Some(version.commit.as_str()))
+            }
         }
     }
 
-    /// Undo paths written by this step (disk == `files.to`) back to `head`'s
-    /// tree when the user moved `HEAD` or switched branches after a crash (W05).
-    fn restore_step_paths_to_head(
-        &self,
-        center: &Center,
-        wd: &mut WorkDir,
-        head: &str,
-    ) -> Result<()> {
-        if self.files.from == self.files.to {
-            return Ok(());
-        }
-        let now = wd.snapshot(center)?;
-        let head_tree = center.git.tree_of(head)?;
-        let target = super::resolution::restore_matching_paths(
-            center,
-            &now,
-            &self.files.from,
-            &self.files.to,
-            &head_tree,
-        )?;
-        if target != now {
-            wd.apply(&now, &target)?;
-        }
-        Ok(())
-    }
-
-    fn finish_moved_head_state(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
-        if matches!(self.action, Action::Abandon) && self.phase == WritePhase::Written {
-            close_abandoned_if_open(center, wd)?;
-            return wd.end_abandon(center, &self.files.to, Vec::new());
-        }
-        wd.refresh_merging(center)?;
-        if wd
-            .state
-            .merging
-            .as_ref()
-            .is_some_and(|m| m.head == self.from)
-        {
-            wd.state.merging = None;
-            wd.state_dirty.set(true);
-        }
-        wd.save_if_dirty()
-    }
-
-    /// Finish an interrupted step (see the module comment).
+    /// Recover an interrupted step:
+    /// - Settled (`done == true`) -> run idempotent `tail()`, then remove record.
+    /// - Not settled -> roll back unchanged step writes, then remove record.
     pub(crate) fn finish(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
         let outer = wd.in_step.replace(true);
         let result = self.finish_inner(center, wd, path);
@@ -204,198 +171,86 @@ impl WriteStep {
     }
 
     fn finish_inner(&self, center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
-        let (head, branch) = wd.position()?;
-        if branch == self.branch && self.done(center, wd, &head)? {
-            Self::clear(path)?;
-            return self.tail(center, wd);
-        }
-        if branch != self.branch || head != self.from {
-            self.restore_step_paths_to_head(center, wd, &head)?;
-            self.finish_moved_head_state(center, wd)?;
+        let head = wd.head()?;
+        if self.done(center, wd, &head)? {
+            self.tail(center, wd)?;
             return Self::clear(path);
         }
-        if self.phase == WritePhase::Written {
-            return self.complete(
-                center,
-                wd,
-                path,
-                &self.files.to,
-                self.action.conflicts().to_vec(),
-                true,
-            );
-        }
-        let now = wd.snapshot(center)?;
-        let merged = if now == self.files.to || now == self.files.from {
-            Merge {
-                tree: self.files.to.clone(),
-                conflicts: Vec::new(),
-            }
-        } else {
-            center.merge_trees(&self.files.from, &now, &self.files.to)?
-        };
-        wd.apply(&now, &merged.tree)?;
-        let mut written = self.clone();
-        written.phase = WritePhase::Written;
-        written.save(path)?;
-        let conflicts: Vec<String> = self
-            .action
-            .conflicts()
-            .iter()
-            .chain(&merged.conflicts)
-            .cloned()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
-        self.complete(center, wd, path, &merged.tree, conflicts, false)
+        self.rollback_inner(center, wd)?;
+        Self::clear(path)
     }
 
-    fn rollback_index_to_from(&self, center: &Center, wd: &WorkDir) -> Result<()> {
-        let (from_tree, to_tree) = (
-            center.git.tree_of(&self.from)?,
-            center.git.tree_of(&self.to)?,
-        );
-        if from_tree != to_tree {
-            if wd.merge_index(&to_tree, &from_tree)? == IndexReset::LockBusy {
-                return err("busy", "index.lock 被占用");
-            }
-            wd.git.run(&["update-index", "-q", "--refresh"])?;
-        }
-        Ok(())
-    }
-
-    /// The files hold the target now; do what the step does after writing.
-    fn complete(
+    /// Roll back this step's worktree/index/state writes and clear `path` only
+    /// when rollback succeeds. Never swallows errors.
+    pub(crate) fn rollback_and_clear(
         &self,
         center: &Center,
         wd: &mut WorkDir,
         path: &Path,
-        tree: &str,
-        conflicts: Vec<String>,
-        written_already: bool,
     ) -> Result<()> {
-        match &self.action {
-            Action::Merge {
-                follow_base,
-                commit_base,
-                ..
-            } => {
-                if !conflicts.is_empty() && !written_already {
-                    self.rollback_index_to_from(center, wd)?;
-                }
-                wd.begin_merge(
-                    center,
-                    self,
-                    follow_base.as_deref(),
-                    commit_base.clone(),
-                    tree,
-                    &conflicts,
-                )?;
-                if conflicts.is_empty() {
-                    match wd.finalize(center, tree, Who::User)? {
-                        FinalizeOutcome::Done => {
-                            reached_main(center, wd, Some(tree), &self.to, true)?;
-                        }
-                        FinalizeOutcome::Moved => {}
-                        FinalizeOutcome::Busy => return err("busy", "目录的索引或引用正忙"),
-                    }
-                }
-            }
-            Action::Follow | Action::Replay => {
-                if !conflicts.is_empty() {
-                    self.rollback_index_to_from(center, wd)?;
-                    wd.begin_merge(center, self, None, None, tree, &conflicts)?;
-                    return Self::clear(path);
-                }
-                if self.move_branch(center, wd)? {
-                    Self::clear(path)?;
-                    return self.tail(center, wd);
-                }
-            }
-            Action::Abandon => {
-                if self.from == self.to && written_already {
-                    let to_tree = center.git.tree_of(&self.to)?;
-                    if wd.reset_index_paths(&to_tree, &self.staged)? == IndexReset::LockBusy {
-                        return err(
-                            "busy",
-                            "这个目录里有别的 git 操作正在更新引用或索引，稍后再试",
-                        );
-                    }
-                } else {
-                    let head = wd.head()?;
-                    wd.reset_head_and_index(center, self.branch.as_deref(), &head, &self.to)?;
-                }
-                close_abandoned_if_open(center, wd)?;
-                wd.end_abandon(center, tree, conflicts)?;
-            }
-            Action::Adopt {
-                version, merging, ..
-            } => {
-                if let Some(main) = merging {
-                    wd.merging_in(main.clone(), false)?;
-                }
-                wd.set_unresolved(center, tree, conflicts)?;
-                wd.note_taken(version)?;
-            }
-        }
+        let outer = wd.in_step.replace(true);
+        let result = self.rollback_inner(center, wd);
+        wd.in_step.set(outer);
+        result?;
         Self::clear(path)
     }
 
-    /// Main checkout: move the real index and the branch from `from` to `to`.
-    /// Returns `false` when someone else moved the branch meanwhile.
-    fn move_branch(&self, center: &Center, wd: &mut WorkDir) -> Result<bool> {
-        let (from_tree, to_tree) = (
-            center.git.tree_of(&self.from)?,
-            center.git.tree_of(&self.to)?,
-        );
-        if wd.merge_index(&from_tree, &to_tree)? == IndexReset::LockBusy {
-            return err("busy", "index.lock 被占用");
-        }
-        // read-tree -i has no worktree stat data for the new entries.
-        // Refresh clean entries so the next two-tree checkout accepts them.
-        if from_tree != to_tree {
-            wd.git.run(&["update-index", "-q", "--refresh"])?;
-        }
-        let follow = matches!(self.action, Action::Follow);
-        let branch = self
-            .branch
-            .as_deref()
-            .ok_or_else(|| Error::new("git", "恢复记录缺少分支"))?;
-        let outcome = advance(
-            center,
-            Advance {
-                branch,
-                from: &self.from,
-                to: &self.to,
-                checkout: None,
-                who: Who::User,
-                message: if follow {
-                    "aigit: follow main"
-                } else {
-                    "aigit: main-hook"
-                },
-                sync_seen: follow,
-                lock_held: true,
-            },
-        )?;
-        match outcome {
-            AdvanceOutcome::Busy { detail } | AdvanceOutcome::Blocked { why: detail, .. } => {
-                err("busy", format!("恢复主干分支失败：{detail}"))
-            }
-            AdvanceOutcome::Moved { .. } => Ok(false),
-            AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere => Ok(true),
-        }
+    /// Reload the latest journal from `path` (including any `index` entries
+    /// recorded inside `advance_index_and_ref`), roll back, and clear `path`
+    /// only on success.
+    pub(crate) fn rollback_at(center: &Center, wd: &mut WorkDir, path: &Path) -> Result<()> {
+        let bytes = match fs::read(path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        let step = super::compat::parse_write_step(&bytes)?;
+        step.rollback_and_clear(center, wd, path)
     }
 
-    /// What follows the write once HEAD is at `to`. Never touches files or index.
+    fn rollback_inner(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
+        if self.files.from != self.files.to {
+            let now = wd.snapshot(center)?;
+            let target =
+                super::resolution::rollback_tree(center, &now, &self.files.from, &self.files.to)?;
+            if target != now
+                && let Err(e) = wd.apply(&now, &target)
+            {
+                if e.code == "changed" && !e.data["ignored"].is_array() {
+                    return Err(Error::new("busy", e.message).with(e.data));
+                }
+                return Err(e);
+            }
+        }
+        if let Some(entries) = self.index.as_deref() {
+            wd.rollback_index_entries(entries, self.from.len())?;
+        }
+        if matches!(self.action, Action::Merge { ref conflicts } if conflicts.is_empty())
+            && wd
+                .state
+                .merging
+                .as_ref()
+                .is_some_and(|m| m.main == self.to && m.head == self.from)
+        {
+            wd.state.merging = None;
+            wd.save()?;
+        }
+        Ok(())
+    }
+
+    /// Idempotent post-settlement tail. Never touches worktree files or real index.
     fn tail(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
         match &self.action {
-            Action::Follow => self.finish_checkout(center, wd),
+            Action::Follow => self.finish_checkout_body(center, wd),
             Action::Replay | Action::Adopt { .. } => Ok(()),
             Action::Abandon => {
                 close_abandoned_if_open(center, wd)?;
                 wd.end_abandon(center, &self.files.to, Vec::new())
             }
-            Action::Merge { .. } => {
+            Action::Merge { conflicts } => {
+                if !conflicts.is_empty() {
+                    return Ok(());
+                }
                 if let Some(m) = wd.state.merging.clone()
                     && m.main == self.to
                 {
@@ -407,10 +262,7 @@ impl WriteStep {
         }
     }
 
-    /// After the main checkout followed main: remember the step and close the
-    /// change when the files are main. Uses the change bound from the center
-    /// even when `aigit-work.json` is missing.
-    pub(crate) fn finish_checkout(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
+    fn finish_checkout_body(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
         if matches!(self.action, Action::Follow) && (wd.is_enlisted() || wd.state.change.is_some())
         {
             let outer = wd.in_step.replace(true);
@@ -418,6 +270,13 @@ impl WriteStep {
             wd.in_step.set(outer);
             result?;
         }
+        Ok(())
+    }
+
+    /// After the main checkout followed main: remember the step, close the
+    /// change when files match main, and only then clear `mainhook.json`.
+    pub(crate) fn finish_checkout(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
+        self.finish_checkout_body(center, wd)?;
         Self::clear(&center.dir.join(MAIN_JOURNAL))
     }
 }
@@ -442,16 +301,8 @@ impl WorkDir {
         merged_tree: &str,
         conflicts: &[String],
     ) -> Result<()> {
-        let main = match &step.action {
-            Action::Replay => step
-                .trunk_main
-                .clone()
-                .or_else(|| center.git.ref_commit(MAIN).ok().flatten())
-                .unwrap_or_else(|| step.to.clone()),
-            _ => step.to.clone(),
-        };
         self.state.merging = Some(Merging {
-            main,
+            main: step.to.clone(),
             head: step.from.clone(),
             branch: step.branch.clone(),
             auto: base.is_some() && conflicts.is_empty(),
@@ -463,9 +314,9 @@ impl WorkDir {
         self.save()
     }
 
-    /// Record `step` (`writing`), write the files from `files.from` to `files.to`,
-    /// mark `step` `written`, and keep the record until the caller removes it.
-    /// A blocked write (`changed`) removes the record again: nothing was written.
+    /// Record `step`, write the files from `files.from` to `files.to`, and keep
+    /// the record until the caller removes it after settlement. A blocked write
+    /// (`changed`) removes the record again: nothing was written.
     pub(super) fn write_step(&mut self, step: &WriteStep, failpoint_name: &str) -> Result<()> {
         let path = self.pending_write();
         step.save(&path)?;
@@ -476,9 +327,6 @@ impl WorkDir {
             }
             return Err(e);
         }
-        let mut written = step.clone();
-        written.phase = WritePhase::Written;
-        written.save(&path)?;
         if step.files.from != step.files.to {
             failpoint("merge_files");
         }
@@ -495,18 +343,15 @@ impl WorkDir {
         conflicts: Vec<String>,
     ) -> Result<()> {
         let step = WriteStep {
+            git_dir: Some(self.git_dir_rel(center)),
             branch: self.branch()?,
             from: self.head()?,
             to: main,
             files,
             action: Action::Merge {
-                follow_base: follow_base.map(str::to_owned),
                 conflicts: conflicts.clone(),
-                commit_base: commit_base.clone(),
             },
-            phase: WritePhase::Writing,
-            trunk_main: None,
-            staged: Vec::new(),
+            index: None,
         };
         self.write_step(&step, "merge_before_files")?;
         self.begin_merge(
@@ -522,20 +367,43 @@ impl WorkDir {
         }
         Ok(())
     }
+
     pub(super) fn clear_write_step(&self) -> Result<()> {
         WriteStep::clear(&self.pending_write())
     }
+
+    /// Whether `mainhook.json` exists and belongs to this work directory
+    /// (by recorded `git_dir`, even if HEAD switched branches or detached;
+    /// falling back to `aigit.main` branch check for legacy records).
+    fn main_journal_here(&self, center: &Center) -> Result<bool> {
+        let path = center.dir.join(MAIN_JOURNAL);
+        let bytes = match fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if let Ok(step) = super::compat::parse_write_step(&bytes)
+            && let Some(git_dir) = step.git_dir.as_deref()
+        {
+            return Ok(worktree::same_gitdir(
+                &self.gitdir,
+                &worktree::resolve_gitdir(&center.git.common, git_dir),
+            ));
+        }
+        Ok(self.branch()?.as_deref() == Some(branch_ref(center).as_str()))
+    }
+
     pub(super) fn has_pending_write(&self, center: &Center) -> Result<bool> {
         if self.pending_write().exists() || self.state.applying.is_some() {
             return Ok(true);
         }
-        let main = center.dir.join(MAIN_JOURNAL);
-        Ok(main.exists() && self.branch()?.as_deref() == Some(branch_ref(center).as_str()))
+        self.main_journal_here(center)
     }
+
     pub(super) fn recover_files(&mut self, center: &Center) -> Result<()> {
         let path = self.pending_write();
         let step = match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Ok(bytes) => super::compat::parse_write_step(&bytes)?,
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 match super::compat::import_applying(self)? {
                     Some(step) => step,
@@ -546,20 +414,20 @@ impl WorkDir {
         };
         step.finish(center, self, &path)
     }
+
     pub(crate) fn pending_write(&self) -> PathBuf {
         self.gitdir.join(WORK_JOURNAL)
     }
 
-    /// A snapshot must not see half-written files. Finish an interrupted write
-    /// first; when that is still blocked, refuse and say where it is stuck.
+    /// A snapshot must not see half-written files. Finish or roll back an
+    /// interrupted write first; when still blocked, refuse and say where it is stuck.
     pub(super) fn check_no_pending_write(&mut self, center: &Center) -> Result<()> {
         if self.in_step.get() {
             return Ok(());
         }
         let own = self.pending_write();
         let main = center.dir.join(MAIN_JOURNAL);
-        let main_here =
-            main.exists() && self.branch()?.as_deref() == Some(branch_ref(center).as_str());
+        let main_here = self.main_journal_here(center)?;
         if !own.exists() && !main_here {
             return Ok(());
         }

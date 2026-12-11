@@ -139,7 +139,8 @@ pub(crate) fn reached_main(
 }
 
 impl WorkDir {
-    /// Persist the notice and end the merge. Automatic follow keeps its journal through the close check.
+    /// Persist the notice and end the merge. Callers clear `aigit-apply.json`
+    /// only after any post-settlement tail (`reached_main`) succeeds.
     pub(super) fn finish_follow(
         &mut self,
         center: &Center,
@@ -147,11 +148,7 @@ impl WorkDir {
     ) -> Result<()> {
         self.record_follow(center, m)?;
         self.state.merging = None;
-        self.save()?;
-        if !m.auto {
-            self.clear_write_step()?;
-        }
-        Ok(())
+        self.save()
     }
 
     /// Finalize an automatic catch-up (`merging` already set) and run `reached_main`.
