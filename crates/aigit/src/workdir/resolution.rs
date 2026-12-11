@@ -1,6 +1,7 @@
 //! Extract separable conflict edits, taking the full resolved path when necessary.
 use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
+use aigit_core::git::{entry_edit, expand_conflicts};
 use aigit_core::{ExistingEntry, Git, Merge, TreeEdit, TreeEditor, TreeMode};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -139,71 +140,6 @@ fn resolve_blob(
     git.write_blob_bytes(&output)
 }
 
-/// Expand `merge-tree`'s `<path>~<object>` directory/file collision entries so
-/// both the relocated file and the colliding directory root are replaced together.
-fn expand_conflicts(
-    editor: &mut TreeEditor<'_>,
-    tree: &str,
-    raw: Vec<String>,
-) -> Result<BTreeSet<String>> {
-    let mut conflicts: BTreeSet<_> = raw.into_iter().collect();
-    let mut roots = BTreeSet::new();
-    for path in &conflicts {
-        if let Some((root, suffix)) = path.rsplit_once('~')
-            && suffix.len() >= 7
-            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
-            && matches!(
-                editor.lookup(tree, root.as_bytes())?,
-                Some(ExistingEntry::Dir { .. })
-            )
-        {
-            roots.insert(root.to_owned());
-        }
-    }
-    conflicts.retain(|p| !p.match_indices('/').any(|(i, _)| roots.contains(&p[..i])));
-    conflicts.extend(roots);
-    Ok(conflicts)
-}
-
-fn entry_edit(
-    center: &Center,
-    editor: &mut TreeEditor<'_>,
-    entry: Option<ExistingEntry>,
-) -> Result<TreeEdit> {
-    Ok(match entry {
-        Some(ExistingEntry::File { mode, oid }) => TreeEdit::Set { mode, oid },
-        Some(ExistingEntry::Dir { oid }) => {
-            let mut entries = Vec::new();
-            for p in center.git.changed_paths(&center.git.empty_tree()?, &oid)? {
-                if let Some(ExistingEntry::File { mode, oid }) =
-                    editor.lookup(&oid, p.as_bytes())?
-                {
-                    entries.push((p.into_bytes(), mode, oid));
-                }
-            }
-            TreeEdit::ReplaceDir(entries)
-        }
-        None => TreeEdit::Remove,
-    })
-}
-
-/// Keep every cleanly merged path in `merged.tree` and revert only conflicting
-/// paths (including relocated dir/file collisions) back to `fallback`.
-pub(super) fn keep_clean_paths(center: &Center, merged: Merge, fallback: &str) -> Result<String> {
-    if merged.clean() {
-        return Ok(merged.tree);
-    }
-    let mut editor = TreeEditor::new(&center.git);
-    let conflicts = expand_conflicts(&mut editor, &merged.tree, merged.conflicts)?;
-    let mut edits = Vec::new();
-    for path in conflicts {
-        let entry = editor.lookup(fallback, path.as_bytes())?;
-        let edit = entry_edit(center, &mut editor, entry)?;
-        edits.push((path.into_bytes(), edit));
-    }
-    editor.apply(&merged.tree, &edits)
-}
-
 pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Result<String> {
     if merged.clean() {
         return Ok(merged.tree);
@@ -225,7 +161,7 @@ pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Resul
         let entry = editor.lookup(work, path.as_bytes())?;
         let resolved = file(entry.clone());
         let (Some((_, marked)), Some((mode, resolved))) = (marked, resolved) else {
-            let edit = entry_edit(center, &mut editor, entry)?;
+            let edit = entry_edit(&center.git, &mut editor, entry)?;
             edits.push((path.into_bytes(), edit));
             continue;
         };

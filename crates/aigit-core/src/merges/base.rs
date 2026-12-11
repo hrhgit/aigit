@@ -100,8 +100,10 @@ pub(crate) fn effective_base(
         Some(tree) => tree,
         None => store.git.tree_of(&landed_base)?,
     };
+    // Files the landed version cannot be put onto keep `base`'s content; the
+    // rest keep the landed version's changes.
     let moved = store.merge3(&landed_from, &landed_tree, &base_tree)?;
-    Ok(if moved.clean() { moved.tree } else { base_tree })
+    store.git.keep_clean_paths(moved, &base_tree)
 }
 
 /// Merge one version onto a tree (usually the tree of main).

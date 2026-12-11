@@ -1,6 +1,5 @@
 //! Follow a snapshot of trunk history in order. Each successful write commits its
 //! own baseline, so a later command can rebuild this plan from HEAD.
-use super::resolution::keep_clean_paths;
 use super::{WorkDir, ask, items, reverted_status};
 use crate::center::Center;
 use aigit_core::error::Result;
@@ -103,14 +102,9 @@ impl FollowSteps {
 }
 
 impl Target {
-    /// Merge `tree` (currently based on `base`) with `self.commit`.
-    ///
-    /// For the final non-own step (`version.is_none()`), delegates effective
-    /// base calculation to the kernel (`op: "merge"` with `change`). For an
-    /// explicit own-landing step (`version.is_some()`), puts the landed version
-    /// onto `base` per-path (reverting only conflicting paths, never discarding
-    /// cleanly merged paths) because kernel `effective_base` only sees live
-    /// landings and falls back the whole tree on conflict.
+    /// Merge `tree` (currently based on `base`) with `self.commit`. The kernel
+    /// works out the effective base (`op: "merge"` with `change`), counting the
+    /// change's landings and reverts as of `self.commit` (docs/core/merge.md).
     pub(crate) fn merge(
         &self,
         center: &Center,
@@ -118,28 +112,11 @@ impl Target {
         tree: &str,
         base: &str,
     ) -> Result<Value> {
-        let Some(version) = &self.version else {
-            let mut req = json!({"op": "merge", "base": base, "tree": tree, "theirs": self.commit});
-            if let Some(change) = change {
-                req["change"] = json!(change);
-            }
-            return ask(center, req);
-        };
-        let base_tree = center.git.tree_of(base)?;
-        let mut ancestor = base_tree.clone();
-        let info = center.git.commit_info(version)?;
-        if let Some(parent) = info.parents.first() {
-            if parent == base {
-                ancestor = info.tree;
-            } else {
-                let shared = center.merge_trees(parent, &info.tree, &base_tree)?;
-                ancestor = keep_clean_paths(center, shared, &base_tree)?;
-            }
+        let mut req = json!({"op": "merge", "base": base, "tree": tree, "theirs": self.commit});
+        if let Some(change) = change {
+            req["change"] = json!(change);
         }
-        ask(
-            center,
-            json!({"op": "merge", "base": ancestor, "tree": tree, "theirs": self.commit}),
-        )
+        ask(center, req)
     }
 
     /// Effective base tree for `compute_finalize_head` when the directory has
@@ -171,6 +148,6 @@ impl Target {
         };
         let fork_tree = center.git.tree_of(fork)?;
         let shared = center.merge_trees(&common, &v_head_tree, &fork_tree)?;
-        Ok(Some(keep_clean_paths(center, shared, &fork_tree)?))
+        Ok(Some(center.git.keep_clean_paths(shared, &fork_tree)?))
     }
 }
