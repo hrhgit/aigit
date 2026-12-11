@@ -8,6 +8,7 @@ mod cases;
 #[path = "../common/mod.rs"]
 mod common;
 mod format2;
+mod format2_review;
 
 use common::Lab;
 use rusqlite::Connection;

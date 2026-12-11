@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use std::fs;
 
 /// A center with two landings, the first one reverted, and one land entry still queued.
-fn center(name: &str) -> (Lab, String) {
+pub(super) fn center(name: &str) -> (Lab, String) {
     let lab = Lab::new(name);
     let repo = lab.repo();
     let (_, c1, _) = queued(&lab, "w1", 2, "one");
@@ -37,9 +37,9 @@ fn all_changes(lab: &Lab) -> Value {
         .clone()
 }
 
-const LANDED_AT: i64 = 1_234_567;
+pub(super) const LANDED_AT: i64 = 1_234_567;
 
-fn dress_as_format2(lab: &Lab) {
+pub(super) fn dress_as_format2(lab: &Lab) {
     let db = Connection::open(lab.data().join("state.db")).unwrap();
     db.execute_batch(&format!(
         "CREATE TABLE landings(
@@ -67,7 +67,7 @@ fn dress_as_format2(lab: &Lab) {
     .unwrap();
 }
 
-fn one<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
+pub(super) fn one<T: rusqlite::types::FromSql>(db: &Connection, sql: &str) -> T {
     db.query_row(sql, [], |r| r.get(0)).unwrap()
 }
 
