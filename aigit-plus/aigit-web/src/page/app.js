@@ -60,7 +60,10 @@ function renderWho() {
       const conf = d.conflicts > 0 ? `<span class="chip bad">撞 ${d.conflicts}</span>` : "";
       const gone = d.gone === true ? '<span class="chip warn">目录没了</span>' : "";
       const held = d.agent && d.agent.held ? `<span class="chip warn">话 ${d.agent.held}</span>` : "";
-      const meta = d.change ? `<span class="muted">${d.versions} 版 · 落地 ${d.landed} 次 · ${ago(d.updated)}</span>` : "";
+      const metaParts = [];
+      if (d.change) metaParts.push(`${d.versions} 版 · 落地 ${d.landed} 次 · ${ago(d.updated)}`);
+      if (d.agent && d.agent.blocked > 0) metaParts.push(`冲突挡过 ${d.agent.blocked} 次`);
+      const meta = metaParts.length ? `<span class="muted">${metaParts.join(" · ")}</span>` : "";
       const acts = actButtons(m, d, withAgent);
       return `<tr>
         <td class="mono">${esc(d.dir || "?")}${d.branch ? `<div class="muted">${esc(d.branch)}</div>` : ""}</td>

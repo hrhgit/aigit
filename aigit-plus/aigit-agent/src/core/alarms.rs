@@ -29,11 +29,26 @@ pub struct ComputedAlarm {
     pub since: u64,
 }
 
+fn is_active_alarm_todo(
+    state: &DirState,
+    w: &Note,
+    view: Option<&LandingView>,
+    publish_settled: bool,
+) -> bool {
+    w.todo
+        && !w.finished()
+        && !super::reverted::is_note(w)
+        && !outcome::is_stale_landing_note(w, view)
+        && !super::deliver::is_stale_publish_failed(w, publish_settled)
+        && !outcome::is_suppressed_by_main_conflict(state, w)
+}
+
 /// Compute all currently active alarms for `state` at timestamp `at`.
 /// `alarm_after` is evaluated lazily only when time-based alarms need it.
 pub fn compute(
     state: &DirState,
     view: Option<&LandingView>,
+    publish_settled: bool,
     at: u64,
     mut alarm_after: impl FnMut() -> u64,
 ) -> Vec<ComputedAlarm> {
@@ -68,12 +83,11 @@ pub fn compute(
 
     let has_unlanded = state.has_unlanded_work(view);
     let has_active = DirState::has_active_landing(view);
-    let has_unfinished_todo = state.inbox.notes.iter().any(|w| {
-        w.todo
-            && !w.finished()
-            && !super::reverted::is_note(w)
-            && !outcome::is_stale_landing_note(w, view)
-    });
+    let has_unfinished_todo = state
+        .inbox
+        .notes
+        .iter()
+        .any(|w| is_active_alarm_todo(state, w, view, publish_settled));
     let unfinished =
         has_unfinished_todo || has_unlanded || has_active || state.repo.main_conflict.is_some();
     if let Some(ended) = state.session.ended
@@ -91,12 +105,7 @@ pub fn compute(
         .inbox
         .notes
         .iter()
-        .filter(|w| {
-            w.todo
-                && !w.finished()
-                && !super::reverted::is_note(w)
-                && !outcome::is_stale_landing_note(w, view)
-        })
+        .filter(|w| is_active_alarm_todo(state, w, view, publish_settled))
         .map(|w| w.since)
         .min();
     if let Some(since) = oldest_todo {

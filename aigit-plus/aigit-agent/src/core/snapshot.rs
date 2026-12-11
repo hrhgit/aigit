@@ -267,6 +267,9 @@ pub struct Snapshot {
     pub version_base: Option<String>,
     /// The version this command recorded; `None` when nothing changed.
     pub published: Option<String>,
+    /// Whether this snapshot came from a successful `aigit publish` command
+    /// (which always includes `"snapshot"` in its JSON response).
+    pub from_publish: bool,
     pub base: Option<String>,
     pub main: Option<String>,
     /// The commit HEAD is at (`head`).
@@ -281,6 +284,8 @@ pub struct Snapshot {
     pub unresolved: Vec<String>,
     /// Pending merge target (`merging`).
     pub merging: Option<String>,
+    /// Pending external follow target (`following`).
+    pub following: Option<String>,
     /// Whether the directory has an unfinished write journal (`unfinished_write`).
     pub unfinished_write: bool,
     /// Conflicts with other open changes: the other change, paths, and `opened_seq`.
@@ -343,6 +348,7 @@ impl Snapshot {
                 .then(|| status["change"]["opened_seq"].as_i64())
                 .flatten(),
             published: text(&value["published"]),
+            from_publish: value.get("snapshot").is_some_and(|v| !v.is_null()),
             base: text(&value["base"]),
             main: text(&value["main"]),
             head: text(&value["head"]),
@@ -350,6 +356,7 @@ impl Snapshot {
             missed_landing: text(&value["missed_landing"]),
             unresolved: strings(&value["unresolved"]),
             merging: text(&value["merging"]),
+            following: text(&value["following"]),
             unfinished_write: value["unfinished_write"].as_bool().unwrap_or(false),
             caught_up_steps: parse_caught_up_steps(value),
             ..Snapshot::default()

@@ -34,6 +34,7 @@ pub fn pick_todos(
             || w.finished()
             || !mine(w.owner.as_deref())
             || w.is_waking(at)
+            || super::outcome::is_suppressed_by_main_conflict(state, w)
             || state.is_unconfirmed(w, wait, at)
         {
             continue;
@@ -144,8 +145,10 @@ pub fn mark_due_next_turn(
     mine: impl Fn(Option<&str>) -> bool,
     background: bool,
 ) {
+    let has_main_conflict = state.repo.main_conflict.is_some();
     for w in &mut state.inbox.notes {
-        if w.todo && !w.finished() && mine(w.owner.as_deref()) && !background {
+        let suppressed = has_main_conflict && super::outcome::is_conflict_land_failed(w);
+        if w.todo && !w.finished() && !suppressed && mine(w.owner.as_deref()) && !background {
             w.due_next_turn = true;
         }
     }

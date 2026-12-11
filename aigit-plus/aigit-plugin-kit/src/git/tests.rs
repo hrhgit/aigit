@@ -477,3 +477,65 @@ fn trailers_matches_kernel_rules() {
     assert_eq!(trailers(multi, "Aigit-Revert"), vec!["r1", "r2"]);
     assert!(trailers("", "Aigit-Change").is_empty());
 }
+
+#[test]
+fn git_busy_markers_match_cli_worktree_list_and_detect_all_seven() {
+    use super::{GIT_BUSY_MARKERS, git_busy};
+
+    let cli_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/aigit/src/workdir/worktree.rs");
+    let src = std::fs::read_to_string(&cli_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", cli_path.display()));
+    let start = src
+        .find("const GIT_BUSY_MARKERS:")
+        .expect("CLI GIT_BUSY_MARKERS definition");
+    let rest = &src[start..];
+    let body_start = rest.find('[').unwrap() + 1;
+    let body_end = rest[body_start..].find("];").unwrap() + body_start;
+    let mut cli_markers = Vec::new();
+    for line in rest[body_start..body_end].lines() {
+        let trimmed = line.trim();
+        let Some(inner) = trimmed.strip_prefix('(').and_then(|s| s.strip_suffix("),")) else {
+            continue;
+        };
+        let parts: Vec<&str> = inner
+            .split(',')
+            .map(|p| p.trim().trim_matches('"'))
+            .collect();
+        assert_eq!(parts.len(), 2, "unexpected marker row: {line}");
+        cli_markers.push((parts[0].to_string(), parts[1].to_string()));
+    }
+    let kit_markers: Vec<(String, String)> = GIT_BUSY_MARKERS
+        .iter()
+        .map(|(f, w)| ((*f).to_string(), (*w).to_string()))
+        .collect();
+    assert_eq!(
+        kit_markers, cli_markers,
+        "aigit-plugin-kit GIT_BUSY_MARKERS drifted from CLI worktree.rs"
+    );
+    assert!(
+        !GIT_BUSY_MARKERS.iter().any(|(f, _)| *f == "BISECT_LOG"),
+        "BISECT_LOG must not be in GIT_BUSY_MARKERS"
+    );
+
+    let root = temp_root("git-busy");
+    assert_eq!(git_busy(&root), None);
+    std::fs::write(root.join("BISECT_LOG"), "").unwrap();
+    assert_eq!(git_busy(&root), None);
+    std::fs::remove_file(root.join("BISECT_LOG")).unwrap();
+    for (file, what) in GIT_BUSY_MARKERS {
+        let p = root.join(file);
+        if file == "sequencer" || file.starts_with("rebase-") {
+            std::fs::create_dir(&p).unwrap();
+        } else {
+            std::fs::write(&p, "x\n").unwrap();
+        }
+        assert_eq!(git_busy(&root), Some(what), "marker {file}");
+        if p.is_dir() {
+            std::fs::remove_dir(&p).unwrap();
+        } else {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}

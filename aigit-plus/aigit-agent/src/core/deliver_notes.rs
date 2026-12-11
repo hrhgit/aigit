@@ -40,6 +40,7 @@ pub fn say_visitor(
         if w.finished()
             || w.read_clears
             || w.is_waking(at)
+            || super::outcome::is_suppressed_by_main_conflict(state, w)
             || (state.awaits(w) && state.is_unconfirmed(w, wait(), at))
         {
             continue;
@@ -50,8 +51,7 @@ pub fn say_visitor(
             .filter(|target| {
                 changed.iter().any(|f| path_matches(f, target))
                     && !w.told.contains(target)
-                    && (w.from != CORE
-                        || w.todo
+                    && (!w.prunes_missing_paths()
                         || !check_exists
                         || std::fs::symlink_metadata(workdir.join(target)).is_ok())
             })

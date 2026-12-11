@@ -495,12 +495,16 @@ impl DirState {
             .is_some_and(|e| e.kind == "land" && e.is_active())
     }
 
+    pub fn has_publish_failed(&self) -> bool {
+        self.note(CORE, super::turn::PUBLISH_FAILED).is_some()
+    }
+
     /// Dormant directory: no unlanded work, no active landing request, no main
-    /// conflict, and the session is either idle or quiet past a positive
-    /// `alarm_after`. `caught_up` uses it to skip writing new `caught-up`
-    /// notes; `status` uses it to keep a dormant directory's pending
-    /// `caught-up` notes out of the top-level `held` (they stay listed under
-    /// `dirs[].held` because they are still delivered on the next touch).
+    /// conflict, no open task hold, and the session is either idle or quiet
+    /// past a positive `alarm_after`. `caught_up` uses it to skip writing new
+    /// `caught-up` notes; `status` uses it to keep a dormant directory's
+    /// pending `caught-up` notes out of the top-level `held` (they stay listed
+    /// under `dirs[].held` because they are still delivered on the next touch).
     pub fn is_idle_without_work(
         &self,
         view: Option<&LandingView>,
@@ -510,6 +514,7 @@ impl DirState {
         if self.has_unlanded_work(view)
             || Self::has_active_landing(view)
             || self.repo.main_conflict.is_some()
+            || super::hold::has_open_task(self, at)
         {
             return false;
         }

@@ -102,12 +102,21 @@ pub fn inspect(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let meta = match (gone, path) {
-        (Some(true), _) => PeerMeta {
-            change: change_id.to_string(),
-            dir: None,
-            dir_gone: true,
-            activity: PeerActivity::Active,
-        },
+        (Some(true), path) => {
+            let activity = match path
+                .as_deref()
+                .map(|p| peer_activity(place, p, at, alarm_after))
+            {
+                Some(PeerActivity::Quiet { secs }) => PeerActivity::Quiet { secs },
+                _ => PeerActivity::Ended,
+            };
+            PeerMeta {
+                change: change_id.to_string(),
+                dir: None,
+                dir_gone: true,
+                activity,
+            }
+        }
         (Some(false), Some(p)) => {
             let activity = peer_activity(place, &p, at, alarm_after);
             PeerMeta {

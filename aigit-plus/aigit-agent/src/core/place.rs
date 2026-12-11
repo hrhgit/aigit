@@ -119,19 +119,10 @@ impl Place {
         self.data_dir.clone()
     }
 
-    /// Whether git has an in-progress operation in this worktree (`MERGE_HEAD`,
-    /// `CHERRY_PICK_HEAD`, `REVERT_HEAD`, rebase, or bisect).
+    /// Whether git has an in-progress operation in this worktree (shared 7-item
+    /// list in `aigit_plugin_kit::git::GIT_BUSY_MARKERS`).
     pub fn git_busy(&self) -> bool {
-        [
-            "MERGE_HEAD",
-            "CHERRY_PICK_HEAD",
-            "REVERT_HEAD",
-            "rebase-merge",
-            "rebase-apply",
-            "BISECT_LOG",
-        ]
-        .iter()
-        .any(|name| self.gitdir.join(name).exists())
+        kit_git::git_busy(&self.gitdir).is_some()
     }
 
     /// Read this work directory's `HEAD` commit via kit's `resolve_ref_fast`:

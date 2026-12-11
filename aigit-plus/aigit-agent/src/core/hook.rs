@@ -328,6 +328,11 @@ pub(super) fn seen(
     if event.moment == Moment::SessionEnd {
         if event.session.is_none() || event.session == state.session.id {
             hold::drain_all(state, place, at);
+            // Close the session BEFORE settling so any revert discovered at
+            // `SessionEnd` is recorded as a post-session informational note
+            // (`todo = false`) instead of a blocking todo (X35).
+            state.close_session();
+            state.landing.reset_session();
             let client = Client::new(&place.root);
             match client.status() {
                 Ok(raw) => {
@@ -343,8 +348,6 @@ pub(super) fn seen(
                     eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message)
                 }
             }
-            state.close_session();
-            state.landing.reset_session();
         }
         return Ok(());
     }

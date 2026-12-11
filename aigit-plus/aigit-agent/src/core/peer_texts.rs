@@ -85,7 +85,11 @@ fn stale_peer_item(peer: &PeerMeta, all_dirs: &[&str]) -> String {
     }
     let id = short_change(&peer.change);
     if peer.dir_gone && !id.is_empty() {
-        format!("已不在的目录（{id}，{reason}）")
+        if reason.is_empty() {
+            format!("已不在的目录（{id}）")
+        } else {
+            format!("已不在的目录（{id}，{reason}）")
+        }
     } else if !id.is_empty() {
         format!("另一个工作目录（{id}，{reason}）")
     } else {
@@ -111,16 +115,9 @@ fn stale_close_action(stale: &[&PeerMeta]) -> String {
 /// the same files, distinguishing active parallel work from ended/quiet dirs
 /// and offering a single concrete close command when stale.
 pub fn peer_group_template(peers: &[&PeerMeta], all_dirs: &[&str]) -> String {
-    let active: Vec<&PeerMeta> = peers
-        .iter()
-        .copied()
-        .filter(|p| p.activity == PeerActivity::Active)
-        .collect();
-    let stale: Vec<&PeerMeta> = peers
-        .iter()
-        .copied()
-        .filter(|p| p.activity != PeerActivity::Active)
-        .collect();
+    let is_stale = |p: &&PeerMeta| p.dir_gone || p.activity != PeerActivity::Active;
+    let active: Vec<&PeerMeta> = peers.iter().copied().filter(|p| !is_stale(p)).collect();
+    let stale: Vec<&PeerMeta> = peers.iter().copied().filter(is_stale).collect();
     match (active.is_empty(), stale.is_empty()) {
         (true, true) => PEER_TEMPLATE.to_string(),
         (false, true) => {
@@ -176,7 +173,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peer_group_formats_active_stale_mixed_gone_and_avoids_kernel_words() {
+    fn peer_group_formats_active_stale_and_mixed() {
         let files = vec!["f.txt".to_string()];
         let w1 = PeerMeta {
             change: "1111222233334444".into(),
@@ -201,12 +198,6 @@ mod tests {
             dir: Some("/wt/old2".into()),
             dir_gone: false,
             activity: PeerActivity::Quiet { secs: 2400 },
-        };
-        let gone = PeerMeta {
-            change: "eeee5555ffff6666".into(),
-            dir: None,
-            dir_gone: true,
-            activity: PeerActivity::Active,
         };
 
         let all = ["/wt/w1", "/wt/w2", "/wt/old1", "/wt/old2", "/wt/me"];
@@ -246,11 +237,34 @@ mod tests {
             "{mixed}"
         );
 
-        let gone_msg = peer_group(&[&gone], &files, &all);
-        assert!(
-            gone_msg.contains("已不在的目录（eeee5555）也在改 `f.txt`"),
-            "{gone_msg}"
+        for s in [
+            &single_active,
+            &multi_active,
+            &only_ended,
+            &multi_stale,
+            &mixed,
+        ] {
+            for forbidden in ["改动", "版本", "队列"] {
+                assert!(!s.contains(forbidden), "{forbidden} in {s}");
+            }
+        }
+    }
+
+    #[test]
+    fn peer_group_formats_gone_and_duplicate_dir_names() {
+        let files = vec!["f.txt".to_string()];
+        let gone = PeerMeta {
+            change: "eeee5555ffff6666".into(),
+            dir: None,
+            dir_gone: true,
+            activity: PeerActivity::Ended,
+        };
+        let gone_msg = peer_group(&[&gone], &files, &["/wt/me"]);
+        assert_eq!(
+            gone_msg,
+            "已不在的目录（eeee5555，会话已结束）里还留着未进主干的修改，也改了 `f.txt`；它要是已经不用了，运行 `aigit close eeee5555`。"
         );
+        assert!(!gone_msg.contains("也在改"), "{gone_msg}");
 
         let dup_dirs = ["/a/work", "/b/work"];
         let dup_peer = PeerMeta {
@@ -262,15 +276,7 @@ mod tests {
         let dup_msg = peer_group(&[&dup_peer], &files, &dup_dirs);
         assert!(dup_msg.contains("目录 /a/work 也在改 `f.txt`"), "{dup_msg}");
 
-        for s in [
-            &single_active,
-            &multi_active,
-            &only_ended,
-            &multi_stale,
-            &mixed,
-            &gone_msg,
-            &dup_msg,
-        ] {
+        for s in [&gone_msg, &dup_msg] {
             for forbidden in ["改动", "版本", "队列"] {
                 assert!(!s.contains(forbidden), "{forbidden} in {s}");
             }

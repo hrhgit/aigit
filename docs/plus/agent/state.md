@@ -78,14 +78,14 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 ## `aigit agent status`、`install`、`uninstall`
 
-- `status` 只读状态文件，不逐目录起 `aigit status`；`AIGIT_IN_PLUGIN_STATUS=1` 下跳过
+- `status` 只读状态文件，不逐目录起 `aigit status`（仅对仍挂着 `publish-failed` 的目录用 `deliver::probe_dir_publish_settled` 现查一次，人手修好且无事件时立即不再报出或触发 `session_ended`）；沉默时长统一按开始读状态那一刻的时间（`read_at`）计算，不把 `status` 自己跑的时间算进去。`AIGIT_IN_PLUGIN_STATUS=1` 下跳过
   `read`/`wrote` 计算，仅在存在待核对目录时调一次 `aigit dirs --status --json`。
 - `--json` 顶层输出 `ok`、`installed`、`dirs`、`alarms`、`held`（当前目录优先）。
   - JSON 字段 **`"held"`** 表示还没交出去的话（代码里叫 `undelivered`，与内核目录占锁
-    `hold` 区分；字段名保持 `"held"` 不改）；列 `held` 前按对应工作目录核对核心附注路径，
-    工作目录里已不存在的路径去掉，路径全没了的核心附注整条省略。`dirs[].held`（及文字
+    `hold` 区分；字段名保持 `"held"` 不改）；列 `held` 前按对应工作目录核对非撤回的核心附注路径（`Note::prunes_missing_paths`），
+    工作目录里已不存在的路径去掉，路径全没了的核心附注整条省略；文字输出在每条话前印出 `[<key>]` 供 `tell --clear` 使用。`dirs[].held`（及文字
     输出里的“N 条话没送”）如实列出状态文件里全部待送的话；顶层 `held`（供 `aigit status`
-    转述）只收还有人会来听的话，跳过休眠目录（会话已结束或 `is_idle_without_work`）里的
+    转述）只收还有人会来听的话，跳过休眠目录（会话已结束或 `is_idle_without_work`，其中有开着的任务占位 `hold::has_open_task` 不算闲着）里的
     `caught-up` 附注，其余待办与 `tell` 附注照旧收入。
   - 每目录新增 **`"rejected"`** 字段（`{entry, version, reason, infra}` 或 `null`），
     直接展示最新版本的当前被拒（含尚未到边界挂入 `held` 的中途被拒）；文字模式同样输出。

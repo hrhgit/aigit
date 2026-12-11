@@ -142,6 +142,10 @@ pub struct Note {
     /// Structured peer metadata for `peer:*` conflict notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<PeerMeta>,
+    /// True when this `land-failed:*` note came from a main-conflict rejection
+    /// (`reason == "conflict"`), so it stays suppressed while `main-conflict` is active.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflict_rejection: bool,
 }
 
 /// Maximum finished `keep = true` notes retained per directory.
@@ -259,11 +263,19 @@ impl Note {
         self.said.get_or_insert(at);
     }
 
+    /// Whether missing workdir paths should be pruned from this note:
+    /// only non-todo, non-reverted core notes (e.g. `caught-up`, `peer:*`).
+    /// Reverted landings legitimately delete newly added files, so reverted
+    /// notices stay attached to those paths until touched or recreated.
+    pub fn prunes_missing_paths(&self) -> bool {
+        self.from == CORE && !self.todo && !super::reverted::is_note(self)
+    }
+
     /// Drop missing workdir paths from a core plain note; returns `false` if
-    /// all paths are gone. Keeps todos, unattached notes, and external `tell`
-    /// notes (which may reference deleted files, e.g. `aigit-test-gone`).
+    /// all paths are gone. Keeps todos, reverted notices, unattached notes,
+    /// and external `tell` notes (which may reference deleted files, e.g. `aigit-test-gone`).
     pub fn prune_missing_paths(&mut self, workdir: &Path) -> bool {
-        if self.from != CORE || self.todo || self.paths.is_empty() || !workdir.is_dir() {
+        if !self.prunes_missing_paths() || self.paths.is_empty() || !workdir.is_dir() {
             return true;
         }
         let before = self.paths.len();

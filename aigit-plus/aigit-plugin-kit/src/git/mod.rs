@@ -9,8 +9,8 @@ pub use diff::{
     config_list_with_origin_at, diff_names, diff_names_at, diff_raw_hunks, diff_raw_hunks_at,
 };
 pub use discover::{
-    RepoDirs, command_at, command_for, discover_dirs, is_reftable, lookup_packed_ref,
-    normalize_repo_path, resolve_ref_fast,
+    GIT_BUSY_MARKERS, RepoDirs, command_at, command_for, discover_dirs, git_busy, is_reftable,
+    lookup_packed_ref, normalize_repo_path, resolve_ref_fast,
 };
 pub use watch::ConfigWatch;
 

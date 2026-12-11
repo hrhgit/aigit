@@ -29,22 +29,91 @@ use crate::contract::{HookEvent, Host, Moment, Reply};
 use aigit_plugin_kit::center::Client;
 use std::path::Path;
 
-/// Withdraw `PUBLISH_FAILED` only when the blocking condition is genuinely gone:
-/// no git operation in progress, no unfinished write journal, no unresolved
-/// conflicts, no pending merge, no missed own landing, and either this snapshot
-/// published or the directory is cleanly at `main` (W17).
-pub(super) fn maybe_withdraw_publish_failed(state: &mut DirState, snap: &Snapshot, git_busy: bool) {
-    if git_busy
-        || snap.unfinished_write
-        || !snap.unresolved.is_empty()
-        || snap.merging.is_some()
-        || snap.missed_landing.is_some()
-    {
-        return;
+/// Positive evidence that a directory's content is already recorded (or has
+/// nothing to record on `main`), so any pending `publish-failed` todo is settled.
+///
+/// Only true when git is not busy and no own landing is unfollowed, AND either:
+/// - this snapshot came from a successful `aigit publish` (`from_publish` or
+///   `published.is_some()`); OR
+/// - aigit status shows no open change (hence no newer collaborator version),
+///   no pending write/merge/follow/conflict, `base == main`, and the worktree
+///   has no uncommitted edits or unrecorded commits ahead of `main`.
+pub fn is_publish_settled(snap: &Snapshot, git_busy: bool, clean_at_main: bool) -> bool {
+    if git_busy || snap.missed_landing.is_some() {
+        return false;
     }
-    let settled = snap.published.is_some()
-        || (snap.base.is_some() && snap.base == snap.main && snap.main_conflict.is_empty());
-    if settled {
+    if snap.from_publish || snap.published.is_some() {
+        return true;
+    }
+    clean_at_main
+        && snap.change.is_none()
+        && !snap.unfinished_write
+        && snap.merging.is_none()
+        && snap.following.is_none()
+        && snap.unresolved.is_empty()
+        && snap.main_conflict.is_empty()
+        && snap.base.is_some()
+        && snap.base == snap.main
+}
+
+fn is_clean_at_main(place: &Place, snap: &Snapshot) -> bool {
+    let (Some(head), Some(main)) = (snap.head.as_deref(), snap.main.as_deref()) else {
+        return false;
+    };
+    if head != main {
+        let th = format!("{head}^{{tree}}");
+        let tm = format!("{main}^{{tree}}");
+        let Ok(out) = place.git(&["rev-parse", &th, &tm]) else {
+            return false;
+        };
+        let mut lines = out.lines();
+        if !matches!((lines.next(), lines.next(), lines.next()), (Some(a), Some(b), None) if a == b)
+        {
+            return false;
+        }
+    }
+    place
+        .git(&["status", "--porcelain", "--untracked-files=normal"])
+        .is_ok_and(|out| out.trim().is_empty())
+}
+
+/// Probe `place` and `snap` for positive evidence that `publish-failed` is settled.
+/// Call only when a `publish-failed` note exists so healthy directories incur zero cost.
+pub fn probe_publish_settled(place: &Place, snap: &Snapshot) -> bool {
+    let git_busy = place.git_busy();
+    if git_busy || snap.missed_landing.is_some() {
+        return false;
+    }
+    if snap.from_publish || snap.published.is_some() {
+        return true;
+    }
+    if !is_publish_settled(snap, false, true) {
+        return false;
+    }
+    is_publish_settled(snap, false, is_clean_at_main(place, snap))
+}
+
+/// Read-only live probe for `status` and `alarms` when a directory still holds
+/// `publish-failed` (handles manual `aigit sync` with no kernel events, X28).
+pub fn probe_dir_publish_settled(dir: &Path) -> bool {
+    let Some(place) = Place::locate_at(dir) else {
+        return false;
+    };
+    let Ok(raw) = Client::new(&place.root).status() else {
+        return false;
+    };
+    probe_publish_settled(&place, &Snapshot::from(&raw))
+}
+
+/// Whether `note` is an expired `publish-failed` todo according to the shared probe.
+pub fn is_stale_publish_failed(note: &Note, publish_settled: bool) -> bool {
+    publish_settled && note.from == CORE && note.key == super::turn::PUBLISH_FAILED
+}
+
+/// Withdraw `PUBLISH_FAILED` only when [`probe_publish_settled`] finds positive
+/// evidence that the directory's content is already recorded (X27/X28).
+pub(super) fn maybe_withdraw_publish_failed(state: &mut DirState, place: &Place, snap: &Snapshot) {
+    if state.has_publish_failed() && probe_publish_settled(place, snap) {
         state.withdraw(CORE, super::turn::PUBLISH_FAILED);
     }
 }
@@ -72,7 +141,7 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
         let status_snap = Snapshot::from(&raw);
         outcome::sync_queue_alarms(state, place, &status_snap);
     }
-    maybe_withdraw_publish_failed(state, snap, place.git_busy());
+    maybe_withdraw_publish_failed(state, place, snap);
     caught_up(state, place, snap);
     state.inbox.stirred = None;
 }
@@ -82,7 +151,7 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
 pub struct PreparedRefresh {
     pub snapshot: Snapshot,
     pub head: Option<String>,
-    pub git_busy: bool,
+    pub publish_settled: bool,
     pub rejection_files: Option<Vec<String>>,
     pub queue_alarm_files: Vec<(i64, Vec<String>)>,
     pub caught_up: CaughtUpPlan,
@@ -103,7 +172,8 @@ pub fn prepare_stirred(
     let out = aigit.status().ok()?;
     let snapshot = Snapshot::from(&out);
     let head = snapshot.head.clone();
-    let git_busy = dir_place.git_busy();
+    let publish_settled =
+        snap_state.has_publish_failed() && probe_publish_settled(&dir_place, &snapshot);
     let view = snapshot.landing_view();
     let rejection_files = outcome::prefetch_failure_files(&dir_place, &view);
     let queue_alarm_files = outcome::prefetch_queue_alarm_files(&dir_place, &snapshot);
@@ -111,7 +181,7 @@ pub fn prepare_stirred(
     Some(PreparedRefresh {
         snapshot,
         head,
-        git_busy,
+        publish_settled,
         rejection_files,
         queue_alarm_files,
         caught_up,
@@ -133,7 +203,9 @@ pub fn apply_prepared_refresh(state: &mut DirState, prepared: PreparedRefresh) {
         SettleAt::Boundary,
     );
     outcome::sync_queue_alarms_precomputed(state, &prepared.snapshot, &prepared.queue_alarm_files);
-    maybe_withdraw_publish_failed(state, &prepared.snapshot, prepared.git_busy);
+    if prepared.publish_settled {
+        state.withdraw(CORE, super::turn::PUBLISH_FAILED);
+    }
     apply_caught_up(state, prepared.caught_up);
     state.inbox.stirred = None;
     record::observe(state, &prepared.snapshot, prepared.head);
@@ -240,7 +312,11 @@ pub fn say_read(
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
-        if w.finished() || w.is_waking(at) || !is_audible(state, event, agent, w) {
+        if w.finished()
+            || w.is_waking(at)
+            || outcome::is_suppressed_by_main_conflict(state, w)
+            || !is_audible(state, event, agent, w)
+        {
             continue;
         }
         let at_boundary =

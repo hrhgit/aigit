@@ -131,8 +131,7 @@ pub(super) fn maybe_land_after_tool<'a>(
         {
             state.landing.last_commit_head = Some(h.to_string());
         }
-        settle_commit_boundary(call, state, land_snap, landing);
-        return true;
+        return settle_commit_boundary(call, state, land_snap, landing);
     }
 
     if check_due {
@@ -244,19 +243,22 @@ fn settle_commit_boundary(
     state: &mut DirState,
     land_snap: &Snapshot,
     landing: Landing,
-) {
+) -> bool {
+    if landing == Landing::Held {
+        return false;
+    }
     let view = land_snap.landing_view();
-    if !matches!(
-        landing,
-        Landing::Asked(_) | Landing::SameAsMain | Landing::Held
-    ) {
+    if !matches!(landing, Landing::Asked(_) | Landing::SameAsMain) {
         settle_boundary(call, state, &view, true);
     }
+    let has_main_conflict = state.repo.main_conflict.is_some();
     for w in &mut state.inbox.notes {
-        if w.from == CORE && w.todo && !w.finished() {
+        let suppressed = has_main_conflict && outcome::is_conflict_land_failed(w);
+        if w.from == CORE && w.todo && !w.finished() && !suppressed {
             w.due_next_turn = true;
         }
     }
+    true
 }
 
 fn maybe_land_idle<'a>(
@@ -330,6 +332,9 @@ fn land_with_subject(
     subject: Option<&str>,
     allow_after_failed_check: bool,
 ) -> Landing {
+    if hold::has_open_task(state, now()) {
+        return Landing::Held;
+    }
     let Some(version) = snap.version.clone() else {
         return Landing::Nothing;
     };

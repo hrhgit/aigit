@@ -8,7 +8,9 @@
 use super::alarms;
 use super::caught_up;
 use super::config::Config;
+use super::deliver;
 use super::footprint::{self, Footprint};
+use super::hold;
 use super::note::CORE;
 use super::outcome;
 use super::place::{self, Place};
@@ -40,14 +42,18 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         Err(e) => return failure("config", e),
     };
     let data = place.data();
+    let read_at = now();
     let (states, corrupt, corrupt_since) = scan_states(&data);
     let fast_plugin = std::env::var_os(IN_PLUGIN_STATUS).is_some() && wanted.is_empty();
-    let views = fetch_kernel_views(&place, &states, fast_plugin);
+    let views = fetch_kernel_views(&place, &states, fast_plugin, read_at);
     let view_of = |s: &DirState| views.as_ref().and_then(|m| m.get(Path::new(&s.dir)));
+    let settled_of = |s: &DirState| {
+        s.has_publish_failed() && deliver::probe_dir_publish_settled(Path::new(&s.dir))
+    };
     let entries: Vec<DirReport> = if fast_plugin {
         states
             .iter()
-            .map(|s| dir_json(&place, s, view_of(s), None))
+            .map(|s| dir_json(&place, s, view_of(s), settled_of(s), None, read_at))
             .collect()
     } else {
         let prints = footprint::of_all(&place, &states);
@@ -55,7 +61,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
             .iter()
             .zip(&prints)
             .filter(|(_, f)| wanted.is_empty() || f.touches(&wanted))
-            .map(|(s, f)| dir_json(&place, s, view_of(s), Some(f)))
+            .map(|(s, f)| dir_json(&place, s, view_of(s), settled_of(s), Some(f), read_at))
             .collect()
     };
     let mut order: Vec<usize> = (0..entries.len()).collect();
@@ -92,7 +98,7 @@ pub fn status(cwd: &Path, args: &[String]) -> Value {
         all_alarms.push(json!({
             "kind": "corrupt_state",
             "text": format!("{corrupt} 个状态文件损坏，下次 hook 会自动重建"),
-            "since": corrupt_since.unwrap_or_else(now),
+            "since": corrupt_since.unwrap_or(read_at),
         }));
     }
     let dirs: Vec<Value> = entries.into_iter().map(|e| e.json).collect();
@@ -168,12 +174,12 @@ fn fetch_kernel_views(
     place: &Place,
     states: &[DirState],
     fast_plugin: bool,
+    read_at: u64,
 ) -> Option<DirMap<LandingView>> {
     if states.is_empty() {
         return None;
     }
     if fast_plugin {
-        let t = now();
         let mut alarm_after: Option<u64> = None;
         let needs_check = states.iter().any(|s| {
             if s.inbox
@@ -197,11 +203,11 @@ fn fetch_kernel_views(
                 .notes
                 .iter()
                 .any(|w| !w.finished() && w.from == CORE && caught_up::is_key(&w.key));
-            if !has_caught_up {
+            if !has_caught_up || hold::has_open_task(s, read_at) {
                 return false;
             }
             let lim = *alarm_after.get_or_insert_with(|| Config::load_for(place).alarm_after);
-            lim > 0 && s.session.last_hook > 0 && t.saturating_sub(s.session.last_hook) >= lim
+            lim > 0 && s.session.last_hook > 0 && read_at.saturating_sub(s.session.last_hook) >= lim
         });
         if !needs_check {
             return None;
@@ -231,7 +237,13 @@ struct Undelivered {
 /// `reason` is `unconfirmed` while notes wait for their teller (told for
 /// an older version or main, or being checked again; see `premise.rs`),
 /// else `waiting`. Emitted under the fixed JSON key `"held"`.
-fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) -> Undelivered {
+fn undelivered(
+    place: &Place,
+    s: &DirState,
+    view: Option<&LandingView>,
+    publish_settled: bool,
+    t: u64,
+) -> Undelivered {
     if !s.inbox.notes.iter().any(|w| !w.finished()) {
         return Undelivered {
             all: Vec::new(),
@@ -255,11 +267,14 @@ fn undelivered(place: &Place, s: &DirState, view: Option<&LandingView>, t: u64) 
     let mut all = Vec::new();
     let mut top = Vec::new();
     for w in &s.inbox.notes {
-        if w.finished() || outcome::is_stale_landing_note(w, view) {
+        if w.finished()
+            || outcome::is_stale_landing_note(w, view)
+            || deliver::is_stale_publish_failed(w, publish_settled)
+        {
             continue;
         }
         let mut pruned;
-        let note = if w.from == CORE && !w.todo && !w.paths.is_empty() {
+        let note = if w.prunes_missing_paths() && !w.paths.is_empty() {
             pruned = w.clone();
             if !pruned.prune_missing_paths(workdir) || pruned.finished() {
                 continue;
@@ -299,14 +314,17 @@ fn dir_json(
     place: &Place,
     s: &DirState,
     view: Option<&LandingView>,
+    publish_settled: bool,
     print: Option<&Footprint>,
+    t: u64,
 ) -> DirReport {
-    let t = now();
-    let undelivered_list = undelivered(place, s, view, t);
-    let alarms: Vec<Value> = alarms::compute(s, view, t, || Config::load_for(place).alarm_after)
-        .into_iter()
-        .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
-        .collect();
+    let undelivered_list = undelivered(place, s, view, publish_settled, t);
+    let alarms: Vec<Value> = alarms::compute(s, view, publish_settled, t, || {
+        Config::load_for(place).alarm_after
+    })
+    .into_iter()
+    .map(|a| json!({"kind": a.kind, "text": a.text, "since": a.since}))
+    .collect();
     let conflict = s
         .repo
         .main_conflict
@@ -404,6 +422,12 @@ pub fn text(value: &Value) -> String {
             if p["reason"] == "unconfirmed" {
                 how.push_str("，等说话的插件核对");
             }
+            let key = p["key"].as_str().unwrap_or("");
+            let tag = if key.is_empty() {
+                String::new()
+            } else {
+                format!(" [{key}]")
+            };
             let paths: Vec<&str> = p["paths"]
                 .as_array()
                 .into_iter()
@@ -412,9 +436,9 @@ pub fn text(value: &Value) -> String {
                 .collect();
             let msg = p["text"].as_str().unwrap_or("");
             if paths.is_empty() {
-                lines.push(format!("  {how}：{msg}"));
+                lines.push(format!("  {how}{tag}：{msg}"));
             } else {
-                lines.push(format!("  {how}（{}）：{msg}", paths.join("、")));
+                lines.push(format!("  {how}{tag}（{}）：{msg}", paths.join("、")));
             }
         }
     }

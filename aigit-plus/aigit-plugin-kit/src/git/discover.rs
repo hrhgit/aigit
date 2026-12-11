@@ -366,3 +366,23 @@ pub fn resolve_ref_fast(git_dir: &Path, common_dir: &Path, name: &str) -> Option
     }
     resolve_loose_or_packed(git_dir, common_dir, name, 8)
 }
+
+/// 工作树里 git 正在进行中的操作标记（与命令行 `crates/aigit/src/workdir/worktree.rs`
+/// 的 7 项清单保持一致，由单元测试自动比对）。
+pub const GIT_BUSY_MARKERS: [(&str, &str); 7] = [
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("sequencer", "sequencer"),
+    ("BISECT_START", "bisect"),
+];
+
+/// 工作树的 `git_dir` 里 git 自己是否正在做某项未完成操作（merge/rebase/cherry-pick/revert/sequencer/bisect）。
+pub fn git_busy(git_dir: &Path) -> Option<&'static str> {
+    GIT_BUSY_MARKERS
+        .into_iter()
+        .find(|(file, _)| git_dir.join(file).exists())
+        .map(|(_, what)| what)
+}

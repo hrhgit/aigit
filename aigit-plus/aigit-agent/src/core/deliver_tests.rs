@@ -451,3 +451,77 @@ fn peer_notes_on_same_file_merge_into_one_sentence_even_across_due_delivery() {
         Reply::Nothing
     );
 }
+
+#[test]
+fn publish_settled_requires_positive_evidence() {
+    let base_clean = || Snapshot {
+        base: Some("m1".into()),
+        main: Some("m1".into()),
+        ..Default::default()
+    };
+
+    // Clean at main with no open change or blockers -> settled.
+    assert!(is_publish_settled(&base_clean(), false, true));
+
+    // Fresh publish (even with open change) -> settled unless git busy or missed landing.
+    let mut from_pub = base_clean();
+    from_pub.change = Some("c1".into());
+    from_pub.from_publish = true;
+    assert!(is_publish_settled(&from_pub, false, false));
+    assert!(!is_publish_settled(&from_pub, true, false));
+    from_pub.missed_landing = Some("l1".into());
+    assert!(!is_publish_settled(&from_pub, false, false));
+
+    // Without fresh publish, any missing positive evidence keeps publish-failed.
+    assert!(!is_publish_settled(&base_clean(), true, true));
+    assert!(!is_publish_settled(&base_clean(), false, false));
+
+    let mut open_change = base_clean();
+    open_change.change = Some("c1".into());
+    assert!(!is_publish_settled(&open_change, false, true));
+
+    let mut behind = base_clean();
+    behind.base = Some("m0".into());
+    assert!(!is_publish_settled(&behind, false, true));
+
+    let mut unfinished = base_clean();
+    unfinished.unfinished_write = true;
+    assert!(!is_publish_settled(&unfinished, false, true));
+
+    let mut merging = base_clean();
+    merging.merging = Some("m1".into());
+    assert!(!is_publish_settled(&merging, false, true));
+
+    let mut following = base_clean();
+    following.following = Some("m1".into());
+    assert!(!is_publish_settled(&following, false, true));
+
+    let mut unresolved = base_clean();
+    unresolved.unresolved = vec!["f.txt".into()];
+    assert!(!is_publish_settled(&unresolved, false, true));
+}
+
+#[test]
+fn idle_without_work_is_false_while_task_hold_is_open() {
+    use crate::core::state::{BgState, Hold, HoldKind};
+    let mut s = DirState::fresh("/wt/me");
+    s.session.last_hook = 100;
+    s.session.idle = crate::core::state::IdleState::Idle {
+        since: 100,
+        confirmed: true,
+    };
+    assert!(s.is_idle_without_work(None, 5000, || 1800));
+    let mut sources = std::collections::BTreeMap::new();
+    sources.insert("bg1".into(), BgState::Confirmed);
+    s.session.holds.push(Hold {
+        agent: MAIN.into(),
+        key: "agent-bg".into(),
+        kind: HoldKind::Background {
+            sources,
+            task_ids: Default::default(),
+        },
+        since: 100,
+        until: 10_000,
+    });
+    assert!(!s.is_idle_without_work(None, 5000, || 1800));
+}

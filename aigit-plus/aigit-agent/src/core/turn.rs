@@ -361,19 +361,19 @@ pub const PUBLISH_FAILED: &str = "publish-failed";
 
 /// The turn-end `publish` failed: one todo asking to deal with it, the error
 /// quoted under it. Handed over like every todo (now, or at the next moment
-/// that can carry it when this turn end cannot); taken back once a turn-end
-/// `publish` gets through. A conflict with main has its own todo.
+/// that can carry it when this turn end cannot). Withdrawal on success goes
+/// through the single `deliver::maybe_withdraw_publish_failed` check in `refresh`;
+/// a conflict with main has its own todo.
 fn hang_publish_failed(state: &mut DirState, actor_id: &str, error: Option<&str>) {
-    match error.filter(|_| state.repo.main_conflict.is_none()) {
-        Some(error) => {
-            let text = super::texts::publish_failed(error);
-            let mut note = Note::new(CORE, PUBLISH_FAILED, true, Vec::new(), text);
-            note.owner = Some(actor_id.to_string());
-            state.put(note, false);
-        }
-        None => {
-            state.withdraw(CORE, PUBLISH_FAILED);
-        }
+    if state.repo.main_conflict.is_some() {
+        state.withdraw(CORE, PUBLISH_FAILED);
+        return;
+    }
+    if let Some(error) = error {
+        let text = super::texts::publish_failed(error);
+        let mut note = Note::new(CORE, PUBLISH_FAILED, true, Vec::new(), text);
+        note.owner = Some(actor_id.to_string());
+        state.put(note, false);
     }
 }
 
@@ -395,11 +395,12 @@ fn finalize_turn_state(
         return;
     }
     let skipped_todos = continued
-        && state
-            .inbox
-            .notes
-            .iter()
-            .any(|w| w.todo && !w.finished() && mains(w.owner.as_deref()));
+        && state.inbox.notes.iter().any(|w| {
+            w.todo
+                && !w.finished()
+                && !outcome::is_suppressed_by_main_conflict(state, w)
+                && mains(w.owner.as_deref())
+        });
     match plan.idle {
         IdleMark::Idle { confirmed }
             if !skipped_todos

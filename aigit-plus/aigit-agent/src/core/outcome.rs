@@ -125,6 +125,18 @@ pub fn active_env_fault(view: &LandingView) -> Option<&QueueEntry> {
     active_rejection(view).filter(|e| e.is_infra())
 }
 
+/// Whether `note` is a core `land-failed:*` todo caused by a main conflict.
+pub fn is_conflict_land_failed(note: &Note) -> bool {
+    note.from == CORE && is_land_failed_key(&note.key) && note.conflict_rejection
+}
+
+/// Whether `note` is a conflict-rejected `land-failed:*` todo suppressed while
+/// a main conflict is active (the `main-conflict` / `main-conflict-again` todo
+/// already gives the single `aigit merge` + `aigit sync` instruction).
+pub fn is_suppressed_by_main_conflict(state: &DirState, note: &Note) -> bool {
+    state.repo.main_conflict.is_some() && is_conflict_land_failed(note)
+}
+
 /// Whether `note` is a core landing-failure note (`land-failed:*`/`land-env:*`)
 /// that is no longer active against the live kernel `view` (newer version
 /// published, change landed/closed, or superseded by a newer entry).
@@ -305,6 +317,7 @@ fn apply_land_failed(
         let text = format!("{}\n{}", texts::not_landed(""), texts::quoted(shown));
         let mut note = Note::new(CORE, &key, true, files, text);
         note.keep = true;
+        note.conflict_rejection = entry.reason == "conflict";
         state.put(note, false);
     }
 }

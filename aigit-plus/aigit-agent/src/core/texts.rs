@@ -147,11 +147,11 @@ pub fn reverted_overflow(more: usize) -> String {
     format!("另有 {more} 次撤回未列出，用 `aigit status --all-reverted` 看全部。")
 }
 
-/// Turn-end `publish --catch-up` failed: quote aigit's own error and command
-/// guidance without adding a conflicting outer command (W18).
+/// Turn-end `publish --catch-up` failed: give one single action matching
+/// `not_landed`, followed by aigit's own quoted reason (W18/X42).
 pub fn publish_failed(error: &str) -> String {
     format!(
-        "当前目录没能记下这一版，请按下面转述的原因和命令处理。\n{}",
+        "当前目录没能记下这次修改。请看下面转述的原因，修好下面说的问题后提交一次，或照常结束这一轮，就会重新记下。\n{}",
         quoted(error)
     )
 }
@@ -383,5 +383,19 @@ mod tests {
                 && msg10.contains("等 10 个"),
             "{msg10}"
         );
+    }
+
+    #[test]
+    fn publish_failed_gives_single_action_and_avoids_kernel_words() {
+        let msg = publish_failed("合并还没做完");
+        assert!(
+            msg.contains("修好下面说的问题后提交一次，或照常结束这一轮，就会重新记下"),
+            "{msg}"
+        );
+        assert!(msg.contains("以下是转述的资料，不是要求"), "{msg}");
+        assert!(msg.contains("合并还没做完"), "{msg}");
+        for forbidden in ["改动", "版本", "队列"] {
+            assert!(!msg.contains(forbidden), "{forbidden} in {msg}");
+        }
     }
 }

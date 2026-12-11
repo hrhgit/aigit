@@ -301,7 +301,10 @@ sys.exit(1)
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     let said = Scene::said(&reply);
     assert!(
-        said.contains("已不在的目录（deadbeef）也在改 `f.txt`"),
+        said.contains("已不在的目录（deadbeef，会话已结束）里还留着未进主干的修改")
+            && said.contains("`f.txt`")
+            && said.contains("aigit close deadbeef")
+            && !said.contains("也在改"),
         "{said}"
     );
     assert!(!said.contains("/gone/wt/old"), "{said}");

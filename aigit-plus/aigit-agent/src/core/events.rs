@@ -10,7 +10,6 @@
 use super::config::Config;
 use super::conflict;
 use super::events_targets::resolve_targets;
-use super::note::CORE;
 use super::outcome::{self, SettleAt};
 use super::place::Place;
 use super::run::now;
@@ -325,13 +324,9 @@ fn update_one(
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs.
     let may_wake = wake::may_wake(&locked.state);
-    let has_todo = locked
-        .state
-        .inbox
-        .notes
-        .iter()
-        .any(|w| w.todo && !w.finished())
-        || locked.state.inbox.wake_dirty;
+    let has_todo = locked.state.inbox.notes.iter().any(|w| {
+        w.todo && !w.finished() && !outcome::is_suppressed_by_main_conflict(&locked.state, w)
+    }) || locked.state.inbox.wake_dirty;
     let should_wake = has_todo && may_wake;
     if let Err(e) = locked.save_file_durable() {
         eprintln!("aigit-agent: {dir}: {e}");
@@ -385,14 +380,12 @@ fn apply_events(
         };
         outcome::settle(state, &place, view, at);
     }
-    if state
-        .note(CORE, super::turn::PUBLISH_FAILED)
-        .is_some_and(|w| !w.finished())
+    if state.has_publish_failed()
         && let Some(place) = Place::locate_at(Path::new(dir))
         && let Ok(raw) = center::Client::new(&place.root).status()
     {
         let snap = Snapshot::from(&raw);
-        super::deliver::maybe_withdraw_publish_failed(state, &snap, place.git_busy());
+        super::deliver::maybe_withdraw_publish_failed(state, &place, &snap);
     }
     state.inbox.event_seq = max_seq;
     Ok(())

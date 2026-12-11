@@ -122,15 +122,23 @@ fn agent_of(agent: Option<&Value>, dir: Option<&str>) -> Value {
     let Some(d) = list.into_iter().flatten().find(|d| d["dir"] == dir) else {
         return json!({});
     };
+    let todos = d["held"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|h| h["todo"] == true)
+        .count();
     json!({
         "session": d["session"], "session_ended": d["session_ended"], "last_hook": d["last_hook"],
         "idle": d["idle"], "blocked": d["blocked"], "main_conflict": d["main_conflict"],
         "alarms": d["alarms"].as_array().map_or(0, Vec::len),
         "held": d["held"].as_array().map_or(0, Vec::len),
+        "todos": todos,
     })
 }
 
 /// 忙着、闲着、卡住了、没有会话；没装 `aigit-agent`（或看不到这台机器）是 `null`。
+/// `blocked` 是历史累计统计，不代表当前卡住；现状看报警、主干冲突和未办的要办附注。
 fn state_of(agent: Option<&Value>, a: &Value) -> Value {
     if agent.is_none() || a.is_null() {
         return Value::Null;
@@ -139,7 +147,7 @@ fn state_of(agent: Option<&Value>, a: &Value) -> Value {
         "none"
     } else if a["alarms"].as_u64().unwrap_or(0) > 0
         || !a["main_conflict"].is_null()
-        || a["blocked"].as_u64().unwrap_or(0) > 0
+        || a["todos"].as_u64().unwrap_or(0) > 0
     {
         "stuck"
     } else if a["idle"].is_number() {

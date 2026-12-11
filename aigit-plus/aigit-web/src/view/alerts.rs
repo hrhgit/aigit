@@ -34,10 +34,20 @@ pub fn build(ctx: &Ctx, main: &Value) -> Alerts {
                 held.push(h);
             }
         };
-        // `aigit-agent` 的顶层是各目录的汇总（见 docs/plus/agent/README.md）：有 `dirs` 时只从
-        // 各目录收，不然每条会收两次。
+        // `aigit-agent` 的顶层 `alarms` 包含各目录汇总（带 `dir`）和仓库级警报（不带 `dir`，
+        // 如 `corrupt_state`）。有 `dirs` 时从各目录收目录级警报与 `held`（不重复收汇总），
+        // 同时仍收顶层不带 `dir` 的仓库级警报。
         match v["dirs"].as_array() {
-            Some(dirs) => dirs.iter().for_each(|d| take(d, &d["dir"])),
+            Some(dirs) => {
+                dirs.iter().for_each(|d| take(d, &d["dir"]));
+                for a in v["alarms"].as_array().into_iter().flatten() {
+                    if a["dir"].is_null() {
+                        let mut a = a.clone();
+                        a["plugin"] = json!(name);
+                        alarms.push(a);
+                    }
+                }
+            }
             None => take(v, &Value::Null),
         }
     }

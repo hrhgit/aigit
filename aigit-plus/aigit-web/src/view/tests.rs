@@ -400,3 +400,55 @@ fn note_tests_uses_latest_tests_paragraph_and_ignores_body_lines() {
     assert_eq!(v["main"]["tests"]["source"], "note");
     assert_eq!(v["main"]["tests"]["state"], "pass");
 }
+
+#[test]
+fn blocked_history_is_not_stuck_and_repo_alarms_survive_dirs() {
+    let mut raw = raw();
+    let dir_alarm = json!({"kind": "session_ended", "text": "会话结束了", "since": 50});
+    let mut dir_summary = dir_alarm.clone();
+    dir_summary["dir"] = json!("/w/b");
+    let repo_alarm = json!({"kind": "corrupt_state", "text": "1 个状态文件损坏", "since": 60});
+    let todo_held = json!({
+        "dir": "/w/c", "key": "k", "todo": true, "paths": [],
+        "text": "请修", "reason": "waiting", "since": 40
+    });
+    let agent = json!({
+        "alarms": [dir_summary, repo_alarm],
+        "held": [todo_held],
+        "dirs": [
+            {"dir": "/w/a", "session": "s1", "session_ended": null, "last_hook": 990, "idle": 980, "blocked": 5, "main_conflict": null, "alarms": [], "held": []},
+            {"dir": "/w/b", "session": "s2", "session_ended": null, "last_hook": 990, "idle": null, "blocked": 0, "main_conflict": null, "alarms": [dir_alarm], "held": []},
+            {"dir": "/w/c", "session": "s3", "session_ended": null, "last_hook": 990, "idle": 980, "blocked": 0, "main_conflict": null, "alarms": [], "held": [todo_held]},
+        ]
+    });
+    raw.plugins.insert("agent".into(), PluginState::Ok(agent));
+    let v = build(&raw, 1000);
+    let local = v["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["local"] == true)
+        .unwrap();
+    let dirs = local["dirs"].as_array().unwrap();
+    assert_eq!(dirs[0]["state"], "idle", "历史 blocked 不应标成 stuck：{v}");
+    assert_eq!(dirs[0]["agent"]["blocked"], 5);
+    assert_eq!(dirs[1]["state"], "stuck", "有报警应标成 stuck：{v}");
+    assert_eq!(dirs[2]["state"], "stuck", "有要办附注应标成 stuck：{v}");
+
+    let alarms = v["alarms"].as_array().unwrap();
+    assert_eq!(
+        alarms.len(),
+        2,
+        "目录警报不重复且仓库级警报不丢：{alarms:?}"
+    );
+    assert!(
+        alarms
+            .iter()
+            .any(|a| a["kind"] == "session_ended" && a["dir"] == "/w/b")
+    );
+    assert!(
+        alarms
+            .iter()
+            .any(|a| a["kind"] == "corrupt_state" && a.get("dir").is_none())
+    );
+}

@@ -118,7 +118,7 @@ fn settle_classifies_env_fault_solely_by_detail_infra() {
     let res = settle(&mut st, &place, &no_infra, SettleAt::Boundary);
     assert!(res.env_fault.is_none());
     assert!(st.note(CORE, "land-failed:1").is_some());
-    assert!(alarms::compute(&st, None, super::super::run::now(), || 1800).is_empty());
+    assert!(alarms::compute(&st, None, false, super::super::run::now(), || 1800).is_empty());
 
     // `detail.infra: true` classifies as `land_env` regardless of message text.
     let with_infra = LandingView {
@@ -136,12 +136,18 @@ fn settle_classifies_env_fault_solely_by_detail_infra() {
     assert_eq!(st.note(CORE, "land-env:2").unwrap().paths, vec!["b.rs"]);
     // Without kernel view (hook hot path), `land_env` is omitted.
     assert!(
-        alarms::compute(&st, None, super::super::run::now(), || 1800)
+        alarms::compute(&st, None, false, super::super::run::now(), || 1800)
             .iter()
             .all(|a| a.kind != "land_env")
     );
     // With live kernel view, `land_env` is derived directly from `last_entry`.
-    let computed = alarms::compute(&st, Some(&with_infra), super::super::run::now(), || 1800);
+    let computed = alarms::compute(
+        &st,
+        Some(&with_infra),
+        false,
+        super::super::run::now(),
+        || 1800,
+    );
     let env_alarm = computed
         .iter()
         .find(|a| a.kind == "land_env")
@@ -150,9 +156,15 @@ fn settle_classifies_env_fault_solely_by_detail_infra() {
     assert!(env_alarm.text.contains("custom infra crash"));
     // Non-infra rejection never produces `land_env`.
     assert!(
-        alarms::compute(&st, Some(&no_infra), super::super::run::now(), || 1800)
-            .iter()
-            .all(|a| a.kind != "land_env")
+        alarms::compute(
+            &st,
+            Some(&no_infra),
+            false,
+            super::super::run::now(),
+            || 1800,
+        )
+        .iter()
+        .all(|a| a.kind != "land_env")
     );
 }
 

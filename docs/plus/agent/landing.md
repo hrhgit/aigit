@@ -48,7 +48,7 @@
 - **同一版本不重交**：某一版在当前主干被拒后，只要版本没变、主干也没动，
   以上全部时机都不再为它排队（`timing::land` 按内核 `last_entry.rejected_main()` 去重）。
 - **任务开着不落地**：目录里有开着的后台任务或未闭合的并发命令时（`hold::has_open_task`），
-  上述时机都不排队，占位同时挡住主干并进工作目录（内核 `aigit hold` 让 `spread` 与
+  上述时机都不排队（提交被 `Landing::Held` 挡住时不算提交边界，不把未送待办翻到下一轮交），占位同时挡住主干并进工作目录（内核 `aigit hold` 让 `spread` 与
   `mirror::align` 跳过被占目录）；当前结束的工具或回合先放自身占位，再看是否仍有别的
   开着的任务。自动落地的标题沿用分支上未落地的本机提交标题，没有则写 `<目录名>：<文件清单>`。
 - **检查失败按种类记，未清前不自动落**：检查命令（沿用内置列表与 `aigit-agent.check`，
@@ -80,7 +80,7 @@
     信号 5）、忙碌期间的 `on-event` 刷新及其他非边界 hook；这些时候被拒只在
     `aigit agent status`（`rejected` 字段与文字行）和 `aigit status` 里看得到，
     下一个时机版本变了就照常再交。状态里不另存触发来源，只看此刻是不是边界和内核现状。
-- **落地被撤回**：CLI 给出按撤回提交从新到旧排的 `reverted` 和 `reverted_total`。插件挂为普通一次性文件待办（`todo: true, once: true`），碰到被撤文件就说（不经 `last_files` 插话无关调用），提交、回合或会话边界交付剩下的（后台任务挂着时等回合结束再交），空闲时叫醒；消息给出原因、文件和 `git show <落地提交>`，本轮新撤回超出窗口时指引 `aigit status --all-reverted`。六个自动落地时机只在有尚未跟过的自身落地（`missed_landing`）时先经 `publish --catch-up` 补跟，主干上别的无关提交不挡落地；补跟受阻时挂 `publish-failed` 待办（`aigit：` 开头、外部错误置入转述），回合边界照常结算。
+- **落地被撤回**：CLI 给出按撤回提交从新到旧排的 `reverted` 和 `reverted_total`。插件在活动会话中挂为一次性文件提醒（`todo: true, once: true`），碰到被撤文件就说（不经 `last_files` 插话无关调用），后台任务挂着时（含提交被 `Landing::Held` 挡住）等回合结束再交，其余在提交或回合边界交付，空闲时叫醒；`SessionEnd` 及会话结束后挂为普通文件附注（`todo: false, once: true`），留到下个会话碰到被撤文件时说。消息给出原因、文件和 `git show <落地提交>`，本轮新撤回超出窗口时指引 `aigit status --all-reverted`。六个自动落地时机只在有尚未跟过的自身落地（`missed_landing`）时先经 `publish --catch-up` 补跟，主干上别的无关提交不挡落地；补跟受阻时挂 `publish-failed` 待办（措辞与撤回判断见 [delivery.md](delivery.md)），回合边界照常结算。
 - **环境故障（`detail.infra == true`）照旧**：不挂阻塞待办；`land_env` 警报由内核现状
   现算，边界上按 `reported_env_entry` 每条只在 stderr 提示一次后放行。
 - **回合结束等待**：经 `aigit queue wait --settled --json` 最多等 `turnEndWait`
