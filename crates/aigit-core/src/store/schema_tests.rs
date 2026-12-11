@@ -243,9 +243,10 @@ fn trunk_landings_query_plans_avoid_table_scans() {
             ),
             (
                 "version_live_commits",
-                "SELECT main_commit, step_no, on_first_parent FROM trunk_landings
-             WHERE change_id='c1' AND version='v1' AND reverted_by IS NULL
-             ORDER BY step_no, batch_ord",
+                "SELECT tl.main_commit, tl.step_no, tl.on_first_parent FROM trunk_landings tl
+             WHERE tl.change_id='c1' AND tl.version='v1'
+               AND tl.step_no<=7 AND (tl.reverted_by IS NULL OR tl.reverted_step>7)
+             ORDER BY tl.step_no, tl.batch_ord",
                 "trunk_landings_change",
             ),
             (
@@ -268,11 +269,22 @@ fn trunk_landings_query_plans_avoid_table_scans() {
             ),
             (
                 "latest_live_landed_version",
-                "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no
+                "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no, lv.seq
              FROM trunk_landings tl
              JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
-             WHERE tl.change_id='c1' AND lv.seq<=10 AND tl.reverted_by IS NULL
+             WHERE tl.change_id='c1' AND lv.seq<=10
+               AND tl.step_no<=7 AND (tl.reverted_by IS NULL OR tl.reverted_step>7)
              ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1",
+                "trunk_landings_change",
+            ),
+            (
+                "earlier_live_landings_on",
+                "SELECT tl.main_commit, tl.step_no, lv.tree
+             FROM trunk_landings tl
+             JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
+             WHERE tl.change_id='c1' AND lv.base='b' AND lv.seq<10
+               AND tl.step_no<=7 AND (tl.reverted_by IS NULL OR tl.reverted_step>7)
+             ORDER BY tl.step_no DESC, tl.batch_ord DESC",
                 "trunk_landings_change",
             ),
             (

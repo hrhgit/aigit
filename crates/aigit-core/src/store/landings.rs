@@ -297,39 +297,78 @@ pub(crate) fn commits_above_step(db: &Connection, fork_step: i64) -> Result<Vec<
     Ok(out)
 }
 
-/// All unreverted landing commits (`reverted_by IS NULL`) for `(change, version)`
-/// with their trunk positions `(main_commit, step_no, on_first_parent)`.
+/// "Live at the trunk step bound to parameter `?n`": landed at or before that
+/// step and not reverted by then. With the step `i64::MAX` this is "live now"
+/// (`reverted_by IS NULL`).
+fn live_at(n: u8) -> String {
+    format!("tl.step_no<=?{n} AND (tl.reverted_by IS NULL OR tl.reverted_step>?{n})")
+}
+
+/// Landing commits of `(change, version)` live at trunk step `at`, with their
+/// trunk positions `(main_commit, step_no, on_first_parent)`.
 pub(crate) fn version_live_commits(
     db: &Connection,
     change: &str,
     version: &str,
+    at: i64,
 ) -> Result<Vec<(String, i64, bool)>> {
-    let sql = "SELECT main_commit, step_no, on_first_parent
-               FROM trunk_landings
-               WHERE change_id=?1 AND version=?2 AND reverted_by IS NULL
-               ORDER BY step_no, batch_ord";
-    Ok(rows::<(String, i64, i64)>(db, sql, [change, version])?
-        .into_iter()
-        .map(|(mc, step, fp)| (mc, step, fp != 0))
-        .collect())
+    let sql = format!(
+        "SELECT tl.main_commit, tl.step_no, tl.on_first_parent
+         FROM trunk_landings tl
+         WHERE tl.change_id=?1 AND tl.version=?2 AND {live}
+         ORDER BY tl.step_no, tl.batch_ord",
+        live = live_at(3)
+    );
+    Ok(
+        rows::<(String, i64, i64)>(db, &sql, params![change, version, at])?
+            .into_iter()
+            .map(|(mc, step, fp)| (mc, step, fp != 0))
+            .collect(),
+    )
 }
 
-/// `(main_commit, version, tree, base, step_no)` for `merges/base.rs::effective_base`.
-pub(crate) type LiveLandedVersionRow = (String, String, String, String, i64);
+/// `(main_commit, version, tree, base, step_no, seq)` for `merges/base.rs::effective_base`.
+pub(crate) type LiveLandedVersionRow = (String, String, String, String, i64, i64);
 
-/// Latest known live landed version of `change` with `versions.seq <= ceiling`,
-/// ordered strictly by trunk position (`step_no DESC, batch_ord DESC`, R-22).
+/// Latest landed version of `change` with `versions.seq <= ceiling` live at
+/// trunk step `at`, ordered strictly by trunk position (`step_no DESC,
+/// batch_ord DESC`, R-22).
 pub(crate) fn latest_live_landed_version(
     db: &Connection,
     change: &str,
     ceiling: i64,
+    at: i64,
 ) -> Result<Option<LiveLandedVersionRow>> {
-    let sql = "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no
-               FROM trunk_landings tl
-               JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
-               WHERE tl.change_id=?1 AND lv.seq<=?2 AND tl.reverted_by IS NULL
-               ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1";
-    row(db, sql, params![change, ceiling])
+    let sql = format!(
+        "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no, lv.seq
+         FROM trunk_landings tl
+         JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
+         WHERE tl.change_id=?1 AND lv.seq<=?2 AND {live}
+         ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1",
+        live = live_at(3)
+    );
+    row(db, &sql, params![change, ceiling, at])
+}
+
+/// `(main_commit, step_no, tree)` of landings live at trunk step `at` of the
+/// versions of `change` published on `base` before `before_seq`, newest
+/// landing first.
+pub(crate) fn earlier_live_landings_on(
+    db: &Connection,
+    change: &str,
+    base: &str,
+    before_seq: i64,
+    at: i64,
+) -> Result<Vec<(String, i64, String)>> {
+    let sql = format!(
+        "SELECT tl.main_commit, tl.step_no, lv.tree
+         FROM trunk_landings tl
+         JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
+         WHERE tl.change_id=?1 AND lv.base=?2 AND lv.seq<?3 AND {live}
+         ORDER BY tl.step_no DESC, tl.batch_ord DESC",
+        live = live_at(4)
+    );
+    rows(db, &sql, params![change, base, before_seq, at])
 }
 
 /// Distinct workdir `head` commits recorded on known live landed versions of

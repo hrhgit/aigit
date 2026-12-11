@@ -93,8 +93,14 @@ impl<'a> Context<'a> {
     /// version cannot be read; it gets no advice, and takes nobody else's.
     pub(super) fn shape(&mut self, latest: VersionSnap) -> Option<Shape> {
         let store = self.store;
-        let base_tree =
-            effective_base(store, &latest.change, Some(latest.seq), &latest.base).ok()?;
+        let base_tree = effective_base(
+            store,
+            &latest.change,
+            Some(latest.seq),
+            &latest.base,
+            i64::MAX,
+        )
+        .ok()?;
         let diff = store.diff(&base_tree, &latest.tree).ok()?;
         let has_add = diff.iter().any(|e| e.kind == DiffKind::Added);
         let has_del = diff.iter().any(|e| e.kind == DiffKind::Deleted);

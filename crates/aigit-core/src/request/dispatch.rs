@@ -361,7 +361,10 @@ fn dispatch_merge(store: &Store, a: &Args<'_>, main: &str) -> Result<Value> {
         None => main_tree.clone(),
     };
     let base_tree = match change.as_deref() {
-        Some(change) => merges::effective_base(store, change, None, base)?,
+        Some(change) => {
+            let at = merges::step_of(store, theirs)?;
+            merges::effective_base(store, change, None, base, at)?
+        }
         None => store.git.tree_of(base)?,
     };
     let merged = store.merge3(&base_tree, tree, &theirs_tree)?;
