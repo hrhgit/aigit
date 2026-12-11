@@ -228,8 +228,8 @@ fn w20_caught_up_shift_handles_chmod_adjacent_deletions_and_symlink_type_change(
 }
 
 #[test]
-fn w21_format9_migration_clears_due_avoids_false_overflow_and_uses_unique_overflow_keys() {
-    let scene = Scene::new("w21-mig-overflow", &["a"]);
+fn w21_format9_migration_clears_due_and_avoids_false_overflow() {
+    let scene = Scene::new("w21-mig-f9", &["a"]);
     scene.config("aigit-agent.wake", "false");
     scene.agent(&scene.repo, &["install", "--json"]);
     scene.session_start("a", "s1");
@@ -310,6 +310,15 @@ fn w21_format9_migration_clears_due_avoids_false_overflow_and_uses_unique_overfl
         !has_false_overflow,
         "must not emit false overflow on upgrade"
     );
+}
+
+#[test]
+fn w21_consecutive_overflow_batches_use_unique_keys() {
+    let scene = Scene::new("w21-overflow-keys", &["a"]);
+    scene.config("aigit-agent.wake", "false");
+    scene.agent(&scene.repo, &["install", "--json"]);
+    scene.session_start("a", "s1");
+    let a = scene.dir("a");
 
     // Two consecutive >20 batches before delivery must keep separate overflow keys and counts.
     let base2 = scene.git(&scene.repo, &["rev-parse", "refs/aigit/main"]);

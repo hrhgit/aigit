@@ -118,6 +118,72 @@ pub fn close_gone(center: &Center) {
     }
 }
 
+fn duplicate_attached_winners<'a>(open: &'a [Value], ours: &str) -> HashMap<&'a str, &'a str> {
+    let mut attached_by_dir: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for item in open {
+        if item["ok"] == true
+            && is_strict_local_machine(item, ours)
+            && item["dir"]["attached"] == true
+            && let Some(did) = item["dir"]["id"].as_str()
+        {
+            attached_by_dir.entry(did).or_default().push(item);
+        }
+    }
+    attached_by_dir
+        .into_iter()
+        .filter(|(_, list)| list.len() > 1)
+        .filter_map(|(did, list)| {
+            let id = newest_attached(&list)?.get("id")?.as_str()?;
+            Some((did, id))
+        })
+        .collect()
+}
+
+fn close_reason_for(
+    center: &Center,
+    item: &Value,
+    change: &str,
+    winners: &HashMap<&str, &str>,
+    checked: &mut HashMap<(String, Option<String>), Location>,
+) -> Option<&'static str> {
+    let dir = &item["dir"];
+    // A detached change needs no worktree to tell: it is closed on its
+    // landings alone, `git_dir` or not.
+    if dir["attached"] == false {
+        return Some(if item["last_landing"].is_null() {
+            "reverted"
+        } else {
+            "landed"
+        });
+    }
+    let duplicate = dir["id"]
+        .as_str()
+        .and_then(|did| winners.get(did))
+        .is_some_and(|winner| *winner != change);
+    if let Some(git_dir) = dir["git_dir"].as_str() {
+        let key = (git_dir.to_string(), dir["id"].as_str().map(str::to_string));
+        let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
+            worktree::locate_gitdir(center, git_dir, id.as_deref())
+        });
+        match loc {
+            Location::Live { .. } if duplicate => Some("replaced"),
+            Location::Live { .. } => None,
+            Location::Unreachable { why } => {
+                worktree::warn_unreachable_once(
+                    &worktree::resolve_gitdir(&center.git.common, git_dir),
+                    why,
+                );
+                None
+            }
+            Location::Gone => Some("gone"),
+        }
+    } else if duplicate {
+        Some("replaced")
+    } else {
+        None
+    }
+}
+
 fn close_detached(center: &Center) -> Result<()> {
     if center.close_gone_checked() {
         return Ok(());
@@ -141,24 +207,7 @@ fn close_detached(center: &Center) -> Result<()> {
     let ours = center.machine_id()?;
     // When the same local directory has >1 open attached changes, keep only the
     // newest one and close the older ones as `replaced` (W26).
-    let mut attached_by_dir: HashMap<&str, Vec<&Value>> = HashMap::new();
-    for item in &open {
-        if item["ok"] == true
-            && is_strict_local_machine(item, &ours)
-            && item["dir"]["attached"] == true
-            && let Some(did) = item["dir"]["id"].as_str()
-        {
-            attached_by_dir.entry(did).or_default().push(item);
-        }
-    }
-    let winners: HashMap<&str, &str> = attached_by_dir
-        .into_iter()
-        .filter(|(_, list)| list.len() > 1)
-        .filter_map(|(did, list)| {
-            let id = newest_attached(&list)?.get("id")?.as_str()?;
-            Some((did, id))
-        })
-        .collect();
+    let winners = duplicate_attached_winners(&open, &ours);
     let mut attempted_close = false;
     let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
     for item in &open {
@@ -168,45 +217,11 @@ fn close_detached(center: &Center) -> Result<()> {
         let Some(change) = item["id"].as_str() else {
             continue;
         };
-        let dir = &item["dir"];
         if !is_strict_local_machine(item, &ours) {
             continue;
         }
-        // A detached change needs no worktree to tell: it is closed on its
-        // landings alone, `git_dir` or not.
-        let reason = if dir["attached"] == false {
-            if item["last_landing"].is_null() {
-                "reverted"
-            } else {
-                "landed"
-            }
-        } else {
-            let duplicate = dir["id"]
-                .as_str()
-                .and_then(|did| winners.get(did))
-                .is_some_and(|winner| *winner != change);
-            if let Some(git_dir) = dir["git_dir"].as_str() {
-                let key = (git_dir.to_string(), dir["id"].as_str().map(str::to_string));
-                let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
-                    worktree::locate_gitdir(center, git_dir, id.as_deref())
-                });
-                match loc {
-                    Location::Live { .. } if duplicate => "replaced",
-                    Location::Live { .. } => continue,
-                    Location::Unreachable { why } => {
-                        worktree::warn_unreachable_once(
-                            &worktree::resolve_gitdir(&center.git.common, git_dir),
-                            why,
-                        );
-                        continue;
-                    }
-                    Location::Gone => "gone",
-                }
-            } else if duplicate {
-                "replaced"
-            } else {
-                continue;
-            }
+        let Some(reason) = close_reason_for(center, item, change, &winners, &mut checked) else {
+            continue;
         };
         attempted_close = true;
         let close = json!({

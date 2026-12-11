@@ -227,7 +227,7 @@ fn w11_w12_w13_branch_note_queue_autoland_and_intake_close_changes() {
 }
 
 #[test]
-fn w14_w15_w26_dir_id_discovery_duplicate_attached_and_rollback_tolerance() {
+fn w14_w26_dir_id_discovery_and_duplicate_attached() {
     // W14 + W26: pre-publish corrupt work.json still listed by dirs and followed by spread.
     let lab = Lab::new("w14-w26-dir-id");
     let repo = lab.repo();
@@ -299,7 +299,10 @@ fn w14_w15_w26_dir_id_discovery_duplicate_attached_and_rollback_tolerance() {
         lab2.quiet(&repo2, &["show", &c1])["change"]["close_reason"],
         "replaced"
     );
+}
 
+#[test]
+fn w15_rollback_trailer_trim_and_missing_target_tolerance() {
     // W15: Aigit-Rollback trailer with extra spaces trims cleanly; missing target commit skips row without failing status.
     let lab3 = Lab::new("w15-rollback-tolerance");
     let repo3 = lab3.repo();
