@@ -45,7 +45,7 @@
 
 待认版本的落地直接 `revert` 报 `not_found`。本机队列已结算的候选即使后来丢了版本行，仍可按提交撤回。
 
-`land` 与 `revert` 不支持任何 `expect` 键（可省略或写 `null`/`{}`）。
+`land` 与 `revert` 不支持任何 `expect` 键（可省略或写 `null`/`{}`）。三种之间不混用参数：`land` 带 `who` 报 `usage`（落地记的是这一版的作者），`revert` 和 `rollback` 带 `files` 报 `usage`，不再静默丢掉。
 
 回答：单个条目对象（同 `reads.md` 的 `queue` 单条，不包 `entries`）。若该版已被外部直接落地且库里无对应队列行，返回合成 `landed` 条目（`entry: null`、`attempts: 0`、`candidate` 为该落地提交、`main` 为落地提交的第一父[落地前主干，根提交为 `null`]、`who` 取 `trunk_landings` 表所记作者）。
 
