@@ -1,5 +1,5 @@
 //! A change ends by itself when the directory holds what main holds, also
-//! when nobody runs `sync` there (docs/core/acceptance.md #154;
+//! when nobody runs `sync` there (docs/core/acceptance/README.md #154;
 //! docs/core/workdir.md "改动什么时候开始和结束").
 mod common;
 

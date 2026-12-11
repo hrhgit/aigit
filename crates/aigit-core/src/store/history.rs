@@ -1,12 +1,10 @@
 //! Applying `trunk_step::eval_batch_parsed` plans to SQLite `trunk_landings`,
-//! projecting legacy `landings`/`reverted`, settling active queue entries,
-//! and emitting per-landing-commit state-diff events and change reopens.
-use super::db::rows;
+//! settling active queue entries, and emitting per-landing-commit state-diff
+//! events and change reopens.
 use super::history_diff::{LiveMap, emit_state_diff};
 use super::landings;
 use super::trunk_step::{
     BatchPlan, BatchRevertSettle, PriorCommit, PriorTrunk, RevertSettleKind, eval_batch_parsed,
-    parse_batch_kinds,
 };
 use super::{failpoint, now};
 use crate::error::Result;
@@ -18,9 +16,25 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// How `apply_reconcile` updates `trunk_landings`: either incremental from a
 /// trusted trunk watermark or the single unified full-rebuild path.
-pub(super) enum ReconcileMode {
-    Incremental { fork_step: i64, undo: bool },
-    FullRebuild { preserve_created: bool },
+#[derive(Clone, Copy)]
+pub(super) enum ReconcileMode<'a> {
+    Incremental {
+        fork_step: i64,
+        undo: bool,
+    },
+    /// `upgrade`: rebuilding while a data directory is upgraded; see `OldRecords`.
+    FullRebuild {
+        upgrade: Option<&'a OldRecords>,
+    },
+}
+
+/// What an upgraded data directory's old tables had told readers: each
+/// landing's time, and the known landings still live. The rebuild keeps the
+/// times and diffs against `live`, so readers get `landed`/`reverted` only
+/// where the facts from git differ from what they were told.
+pub(super) struct OldRecords {
+    pub(super) created: HashMap<String, i64>,
+    pub(super) live: LiveMap,
 }
 
 /// Summary returned to `store/reconcile.rs` after applying batches inside a write tx.
@@ -49,32 +63,132 @@ impl PriorTrunk for DbPriorTrunk<'_> {
     }
 }
 
-/// Apply `batches` to `trunk_landings`, update transitional legacy tables,
-/// settle active queue entries, and emit state-diff `landed`/`reverted` events.
+/// Apply `batches` to `trunk_landings`, settle active queue entries, and emit
+/// state-diff `landed`/`reverted` events.
 pub(super) fn apply_reconcile(
+    git: &crate::git::Git,
     db: &Connection,
     batches: &[StepBatch],
-    mode: ReconcileMode,
+    mode: ReconcileMode<'_>,
     new_commits: Option<&[String]>,
     new_main: &str,
 ) -> Result<ApplyOutcome> {
+    // Anything but a plain step forward rebuilds up to the tip these facts
+    // were last recorded for as one transition, then takes the steps after
+    // it one at a time, so each step's events keep their own order.
+    let prefix_len = match mode {
+        ReconcileMode::Incremental { undo: false, .. } => 0,
+        _ => {
+            let marked = super::meta_get(db, super::reconcile::TRUNK_MAIN)?;
+            let observed = marked.or(super::meta_get(db, "last_main")?);
+            observed
+                .as_ref()
+                .and_then(|old| {
+                    batches
+                        .iter()
+                        .position(|b| b.commits.iter().any(|c| c.id == *old))
+                })
+                .map_or(batches.len(), |i| i + 1)
+        }
+    };
+    let parsed: Vec<_> = batches
+        .iter()
+        .map(|b| {
+            b.commits
+                .iter()
+                .map(|c| git.commit_trailers(c).into_kind())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    // A candidate which is already reverted at the observed tip must stay in the
+    // queue. Its intermediate landed/reverted events still belong to their steps.
+    let mut retracted = HashMap::new();
+    if queue::has_active(db)? {
+        for (index, step) in parsed.iter().enumerate() {
+            for kind in step {
+                if let CommitKind::Revert { reverts, .. } | CommitKind::Rollback { reverts, .. } =
+                    kind
+                {
+                    retracted.extend(reverts.iter().map(|r| (r.as_str(), index)));
+                }
+            }
+        }
+    }
+    let (prefix, forward) = batches.split_at(prefix_len);
+    let (prefix_kinds, forward_kinds) = parsed.split_at(prefix_len);
     let new_set: Option<HashSet<&str>> =
         new_commits.map(|ids| ids.iter().map(String::as_str).collect());
-    let (is_full, preserve_created, start_step) = match mode {
-        ReconcileMode::Incremental { fork_step, .. } => (false, false, fork_step),
-        ReconcileMode::FullRebuild { preserve_created } => (true, preserve_created, 0),
+    let mut outcome = match mode {
+        ReconcileMode::Incremental {
+            fork_step,
+            undo: false,
+        } => ApplyOutcome {
+            external: 0,
+            final_step: fork_step,
+            settled_ids: Vec::new(),
+            state_changed: false,
+        },
+        _ => apply_transition(
+            db,
+            prefix,
+            prefix_kinds,
+            (&retracted, prefix_len.saturating_sub(1)),
+            mode,
+            new_set.as_ref(),
+            prefix.last().map_or(new_main, |b| &b.tip_id),
+        )?,
+    };
+    for (i, batch) in forward.iter().enumerate() {
+        let mode = ReconcileMode::Incremental {
+            fork_step: outcome.final_step,
+            undo: false,
+        };
+        let step = apply_transition(
+            db,
+            std::slice::from_ref(batch),
+            std::slice::from_ref(&forward_kinds[i]),
+            (&retracted, prefix_len + i),
+            mode,
+            new_set.as_ref(),
+            &batch.tip_id,
+        )?;
+        outcome.final_step = step.final_step;
+        outcome.external += step.external;
+        outcome.state_changed |= step.state_changed;
+        outcome.settled_ids.extend(step.settled_ids);
+        if i == 0 && forward.len() > 1 {
+            failpoint("reconcile_mid_batch");
+        }
+    }
+    Ok(outcome)
+}
+
+fn apply_transition(
+    db: &Connection,
+    batches: &[StepBatch],
+    parsed_batches: &[Vec<CommitKind>],
+    retracted: (&HashMap<&str, usize>, usize),
+    mode: ReconcileMode<'_>,
+    new_set: Option<&HashSet<&str>>,
+    new_main: &str,
+) -> Result<ApplyOutcome> {
+    let (is_full, upgrade, start_step) = match mode {
+        ReconcileMode::Incremental { fork_step, .. } => (false, None, fork_step),
+        ReconcileMode::FullRebuild { upgrade } => (true, upgrade, 0),
     };
 
-    // Parse commit trailers ONCE per commit across the entire request (R-38).
-    let parsed_batches: Vec<Vec<CommitKind>> = batches.iter().map(parse_batch_kinds).collect();
-
-    let before = capture_before(db, batches, &parsed_batches, &mode)?;
+    let before = capture_before(db, batches, parsed_batches, &mode)?;
     let mut scope_commits = before.scope_commits;
-    let (old_created, old_rev_created) = if is_full && preserve_created {
-        capture_created(db)?
-    } else {
-        (HashMap::new(), HashMap::new())
+
+    // A landing found again keeps the time it was first recorded (M-17):
+    // the rows about to go, or what the old tables said on an upgrade.
+    let mut created = match mode {
+        ReconcileMode::Incremental { undo: false, .. } => HashMap::new(),
+        _ => landing_times_above(db, start_step)?,
     };
+    if let Some(old) = upgrade {
+        created.extend(old.created.iter().map(|(k, v)| (k.clone(), *v)));
+    }
 
     match mode {
         ReconcileMode::Incremental {
@@ -83,6 +197,7 @@ pub(super) fn apply_reconcile(
         } => undo_above_step(db, fork_step)?,
         ReconcileMode::FullRebuild { .. } => {
             db.execute("DELETE FROM trunk_landings", [])?;
+            db.execute("DELETE FROM trunk_positions", [])?;
         }
         ReconcileMode::Incremental { undo: false, .. } => {}
     }
@@ -93,14 +208,17 @@ pub(super) fn apply_reconcile(
     let mut insert_prev_main: HashMap<String, Option<String>> = HashMap::new();
     let mut cur_step = start_step;
 
-    for (i, (batch, kinds)) in batches.iter().zip(&parsed_batches).enumerate() {
+    for (i, (batch, kinds)) in batches.iter().zip(parsed_batches).enumerate() {
         cur_step = start_step + (i as i64) + 1;
-        let plan = eval_batch_parsed(&DbPriorTrunk(db), batch, kinds, cur_step, new_set.as_ref())?;
-        external += plan.external;
-        apply_plan_to_trunk(db, &plan, ts, &old_created)?;
-        if !is_full {
-            landings::project_batch_delta(db, &plan, ts)?;
+        let plan = eval_batch_parsed(&DbPriorTrunk(db), batch, kinds, cur_step, new_set)?;
+        let mut position = db.prepare_cached(
+            "INSERT INTO trunk_positions(sha, step, first_parent) VALUES(?1,?2,?3)",
+        )?;
+        for commit in &batch.commits {
+            position.execute(params![commit.id, cur_step, commit.id == batch.tip_id])?;
         }
+        external += plan.external;
+        apply_plan_to_trunk(db, &plan, ts, &created)?;
         for ins in &plan.inserts {
             insert_prev_main.insert(ins.main_commit.clone(), ins.prev_main.clone());
         }
@@ -111,14 +229,14 @@ pub(super) fn apply_reconcile(
         }
     }
 
-    if is_full {
-        let rev_map = preserve_created.then_some(&old_rev_created);
-        landings::project_full(db, rev_map)?;
-    }
-
     let (after_known, after_all) = capture_after(db, is_full, &scope_commits)?;
-    let (settled_ids, land_entries, rev_entries) =
-        settle_queue(db, &after_known, &insert_prev_main, &all_revert_settles)?;
+    let (settled_ids, land_entries, rev_entries) = settle_queue(
+        db,
+        &after_known,
+        &insert_prev_main,
+        &all_revert_settles,
+        retracted,
+    )?;
 
     let diff_changed = emit_state_diff(
         db,
@@ -151,20 +269,20 @@ fn capture_before(
     db: &Connection,
     batches: &[StepBatch],
     parsed_batches: &[Vec<CommitKind>],
-    mode: &ReconcileMode,
+    mode: &ReconcileMode<'_>,
 ) -> Result<BeforeSnapshot> {
     match mode {
-        ReconcileMode::FullRebuild { .. } => {
-            // What readers already observed (`landings` minus `reverted`) is the
-            // unified baseline for known events; union with live `trunk_landings`
-            // (including pending landings) tracks reopen transitions.
-            let known_live = landings::announced_known_live(db)?;
-            let (_, mut all_live) = landings::all_live_from_trunk(db)?;
-            for (mc, row) in &known_live {
-                all_live
-                    .entry(mc.clone())
-                    .or_insert_with(|| row.change_id.clone());
-            }
+        ReconcileMode::FullRebuild { upgrade: Some(old) } => Ok(BeforeSnapshot {
+            known_live: old.live.clone(),
+            all_live: old
+                .live
+                .iter()
+                .map(|(mc, row)| (mc.clone(), row.change_id.clone()))
+                .collect(),
+            scope_commits: BTreeSet::new(),
+        }),
+        ReconcileMode::FullRebuild { upgrade: None } => {
+            let (known_live, all_live) = landings::all_live_from_trunk(db)?;
             Ok(BeforeSnapshot {
                 known_live,
                 all_live,
@@ -238,29 +356,24 @@ fn capture_after(
     }
 }
 
-fn capture_created(db: &Connection) -> Result<(HashMap<String, i64>, HashMap<String, i64>)> {
-    let landings_ts: HashMap<String, i64> =
-        rows::<(String, i64)>(db, "SELECT main_commit, created FROM landings", [])?
-            .into_iter()
-            .collect();
-    let rev_ts: HashMap<String, i64> =
-        rows::<(String, i64)>(db, "SELECT landing, created FROM reverted", [])?
-            .into_iter()
-            .collect();
-    Ok((landings_ts, rev_ts))
-}
-
 fn undo_above_step(db: &Connection, fork_step: i64) -> Result<()> {
-    landings::project_undo_above_step(db, fork_step)?;
+    db.execute("DELETE FROM trunk_positions WHERE step>?1", [fork_step])?;
     db.prepare_cached("DELETE FROM trunk_landings WHERE step_no>?1")?
         .execute([fork_step])?;
     db.prepare_cached(
         "UPDATE trunk_landings
-         SET reverted_by=NULL, reverted_step=NULL, reverted_ord=NULL, reverted_intent=NULL
+         SET reverted_by=NULL, reverted_step=NULL, reverted_ord=NULL
          WHERE reverted_step>?1",
     )?
     .execute([fork_step])?;
     Ok(())
+}
+
+fn landing_times_above(db: &Connection, step: i64) -> Result<HashMap<String, i64>> {
+    let mut stmt =
+        db.prepare_cached("SELECT main_commit, created FROM trunk_landings WHERE step_no>?1")?;
+    let rows = stmt.query_map([step], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn apply_plan_to_trunk(
@@ -270,11 +383,11 @@ fn apply_plan_to_trunk(
     old_created: &HashMap<String, i64>,
 ) -> Result<()> {
     let mut ins_stmt = db.prepare_cached(
-        "INSERT OR REPLACE INTO trunk_landings(
+        "INSERT INTO trunk_landings(
            main_commit, change_id, version, step_no, batch_ord, on_first_parent,
-           reverted_by, reverted_step, reverted_ord, reverted_intent,
+           reverted_by, reverted_step, reverted_ord,
            created, name, email, machine, machine_id, agent)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
     )?;
     for ins in &plan.inserts {
         let created = old_created.get(&ins.main_commit).copied().unwrap_or(ts);
@@ -288,7 +401,6 @@ fn apply_plan_to_trunk(
             ins.reverted_by,
             ins.reverted_step,
             ins.reverted_ord,
-            ins.reverted_intent,
             created,
             ins.who.name,
             ins.who.email,
@@ -299,7 +411,7 @@ fn apply_plan_to_trunk(
     }
     let mut cr_stmt = db.prepare_cached(
         "UPDATE trunk_landings
-         SET reverted_by=?2, reverted_step=?3, reverted_ord=?4, reverted_intent=?5
+         SET reverted_by=?2, reverted_step=?3, reverted_ord=?4
          WHERE main_commit=?1 AND reverted_by IS NULL",
     )?;
     for cr in &plan.prior_commit_reverts {
@@ -308,7 +420,6 @@ fn apply_plan_to_trunk(
             cr.reverted_by,
             cr.reverted_step,
             cr.reverted_ord,
-            cr.reverted_intent,
         ])?;
     }
     Ok(())
@@ -321,10 +432,14 @@ fn settle_queue(
     after_known: &LiveMap,
     insert_prev_main: &HashMap<String, Option<String>>,
     revert_settles: &[BatchRevertSettle],
+    retracted: (&HashMap<&str, usize>, usize),
 ) -> Result<SettleSummary> {
     if !queue::has_active(db)? {
         return Ok((Vec::new(), HashMap::new(), HashMap::new()));
     }
+    // Only landings an active entry can match are looked up: one query per
+    // landing made a change with many landings quadratic (M-20).
+    let active = queue::active_keys(db)?;
     let mut settled_ids = Vec::new();
     let mut rev_entries = HashMap::new();
     for rs in revert_settles {
@@ -359,6 +474,17 @@ fn settle_queue(
     }
     let mut land_entries = HashMap::new();
     for (mc, row) in after_known {
+        if retracted
+            .0
+            .get(mc.as_str())
+            .is_some_and(|i| *i > retracted.1)
+        {
+            continue;
+        }
+        let key = (row.change_id.clone(), row.version.clone());
+        if !active.candidates.contains(mc) && !active.lands.contains(&key) {
+            continue;
+        }
         let prev = insert_prev_main.get(mc).and_then(Option::as_deref);
         let (pref, ids) = queue::settle_landed(
             db,

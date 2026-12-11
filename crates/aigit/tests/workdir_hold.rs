@@ -1,5 +1,5 @@
 //! Holds on a work directory (`aigit hold`): main is not brought in while
-//! one lasts (docs/core/workdir.md; docs/core/acceptance.md #181).
+//! one lasts (docs/core/workdir.md; docs/core/acceptance/README.md #181).
 mod common;
 use common::{Lab, landed};
 use std::path::Path;

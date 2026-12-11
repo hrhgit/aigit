@@ -49,13 +49,17 @@ Aigit-Label: task=login
 
 撤回一次落地也是主干上新加的一个提交（没给 `message` 时标题是“撤回：”加被撤回的那次落地提交自己的标题行；那一行为空时改用前 8 位改动号或落地提交前 12 位），末尾写 `Aigit-Revert: <那次落地的提交>` 及发起方的 `Aigit-Machine`、`Aigit-Agent`；退回到某个提交的撤回提交末尾写 `Aigit-Rollback: <目标提交>`、`Aigit-Rollback-Upto: <upto>`、这段里每次生效落地的 `Aigit-Revert: <落地提交>`，以及发起方的 `Aigit-Machine`、`Aigit-Agent`（见 `merge.md`）。
 
-**落地记录只有一张事实表（`trunk_landings`），按主干够得着的历史与主干位置认。** 沿主干第一父提交线一步步看（第几步 `step_no`、批内先后 `batch_ord`、是否在第一父线 `on_first_parent`），每一步新带进来的提交（`上一步..这一步`，所有父提交都走）算一批，经唯一纯函数 `store::trunk_step::eval_batch` 算出后态（批内次序与合并提交两个父提交对调不影响结果）。主干历史里够得着的落地提交（含合并提交第二父一侧；空 `Aigit-Version:` 不算落地）全部记进 `trunk_landings`，同表记提交级撤回（`reverted_by`/`reverted_step`）与版本生效段（`spell_live`/`spell_reverted_by`/`spell_reverted_step`）。同一版在历史里有多个落地提交（两台机器各落了一次）按版本生效段记一条；撤回提交（含多行 `Aigit-Revert` 的退回提交）若撤的落地提交和它在同一批里，只抵消本批那次落地，不碰先前批里已生效的同一版；若撤的是先前批里的落地，则该版记成已撤回（规格见 `formal/AigitFormal/Multi/History.lean`）。事件（`landed`/`reverted`）与改动重开（因 `landed` 关闭的改动从“有生效落地”变成“一个都没有”时重开，还有其他生效落地则不重开）统一由“之前、之后两个状态的差”算出。全内核对“这次落地现在算不算数”“这一版现在生效没有”“这个改动现在有没有生效的落地”的询问都经 `store::landings` 查 `trunk_landings`，排序一律按 `(step_no, batch_ord)`，不按写进表的次序。**落地提交先到、版本后到也认**：随后 `publish` 记进那一版时只查索引 `trunk_landings_ver` 补记投影并按前后状态差发事件（此刻仍生效发一次 `landed`，先前已被撤回则只补记表记录、不发事件），不扫 git 历史。撤回请求（`enqueue` 的 `revert`）按提交级查 `trunk_landings`：该提交自己没被直接撤回就能入队。
+`trunk_landings` 以落地提交为主键，记录改动、版本、到达的第一父步和批内先后。一次合并带入的提交在同一步求值。`reverted_by` 为空表示仍然生效，其余行记着撤回提交、步号和批内先后。两次落同一版分记两笔。`trunk_positions` 按 SHA 索引所有可达提交的步号和第一父线标志，供合并基线、退回及主干核对使用。
 
-**主干往前走指到任意后代；缓存自己记着算到哪。** `meta` 记着 `trunk_landings` 算到的主干提交（`trunk_main`）和步数（`trunk_step`）。打开中心核对主干时，只要它和当前主干不一致（老程序动过主干、从格式 1 或旧格式 2 升上来、中途被杀、记号缺失）就从它补算到现在，没有记号则从头算；新建空库（尚无主干引用）跳过历史扫描。恢复只有这一条路。核对主干看到 `refs/aigit/main` 移到旧主干的任意后代（即使旧主干落在新合并提交的第二父一侧）都算往前走（`rewritten: false`），不把侧边落地丢掉；只有新主干不是旧主干的后代时才算被改写（`rewritten: true`），全量重算并与之前状态作差。`trunk_landings` 及由它投影出的老表 `landings`/`reverted` 均可随时从 git 主干历史重算，结果与逐条记录一致。
+每个第一父步比较观察前后的生效落地。已知版本按落地提交发 `landed` 和 `reverted`。以 `landed` 关闭的改动失去任意生效落地就重开，含待认落地。待认版本随后发布时，仍生效的每笔补发 `landed`。
 
-**实测开销（`crates/aigit-core/tests/shared_perf.rs`，release，`AIGIT_TEST_LONG=1`）**：在 10,000 提交主干上，新建空库 `init` 为 73.5–87.8ms（不扫历史；`AIGIT_NO_LIB=1` 88.1ms），`effective_base` 合并为 0.25–0.86ms（`AIGIT_NO_LIB=1` 2.9–3.4ms）；`advance(shared: true)` 带对象完整性校验一次带进 1,000 个新提交（含 500 个落地、真侧边合并带 20 条本地撤销），在 100 提交基线上快进 69.9–74.0ms（持锁 40.1–58.2ms）、真侧边合并 67.2–72.9ms（持锁 28.4–41.9ms），在 10,000 提交基线上快进 62.0–80.3ms（持锁 48.1–56.5ms）、真侧边合并 57.4–59.6ms（持锁 25.7–25.9ms），开销只跟新提交数走（`AIGIT_NO_LIB=1` 10,000 基线快进 189.7ms / 持锁 172.2ms、真侧边合并 314.4ms / 持锁 268.3ms）；本机 15 次中位数在 10,000 提交基线上 `publish` 为 10.3–30.0ms、落地为 38.7–40.1ms（持锁 7.0–20.8ms，与 100 提交基线同量级）。
+水位 `trunk_main`、`trunk_step` 和事实在同一事务写。水位和 `last_main` 一致、步号有效时，主干前进就从水位和当时已知的版本接着算后续步；水位缺失、步号失效或主干改写，都从 git 主干全量重算。新建中心包含主干已有历史，初次建表不发历史事件。可信水位上的侧边合并只重排涉及的步。`changes` 的 `landings` 按主干顺序，详见 `../plugins/kernel-interface/reads.md`。
 
-算落地的提交，不管是谁放上去的，这个版本在队列里排着的 `land` 条目都记成 `landed`，不再落一次。同一次读到的提交里又有撤回这次落地的，不这样记：内容已经不在主干里，排着的条目照常落。
+内核请求用位置索引找第一父分叉点。
+
+2026-12-10 在 WSL 上用 release 程序测量。主干从 100 步加到 10,000 步，第一父线上落后一步的普通基线合并耗时从 4.10 到 4.41 ms，纯 git 从 13.13 到 12.77 ms。纯 git 拒绝孤儿提交从 12.45 到 12.58 ms。200 个改动、每个有一笔落地，`changes` 加 `landings` 从 6.08 到 6.08 ms，纯 git 从 8.55 到 9.07 ms。两种读法都按最多 400 个改动一批查表。
+
+发版、落地每次写多少 WAL 帧只在格式 2 时量过，当时还有行数计数器和旧表投影；格式 3 去掉了这两样，还没有重量。
 
 **aigit 不看 `git replace`。** 它启动的每个 git 都带着 `GIT_NO_REPLACE_OBJECTS=1`，编在程序里的 git 库也关掉了替换。**标签**是一组“键=值”，内核只存、只展示，不解释，键不能空。标签、标题和落地说明都按写的原样记，不改写；内核只认提交说明最后一段里的 `Aigit-` 行。
 
@@ -63,7 +67,7 @@ Aigit-Label: task=login
 
 | 路径 | 归谁 | 存什么 |
 |---|---|---|
-| `state.db`（及 `-wal`/`-shm`） | 内核 | 内核 SQLite 库（13 张表，见下节） |
+| `state.db`（及 `-wal`/`-shm`） | 内核 | 内核 SQLite 库（12 张表，见下节） |
 | `cli/state.db`（及 `-wal`/`-shm`） | 命令行 | 命令行记号 SQLite 库（见下节） |
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
 | `runner.lock`、`spread.lock`、`event.lock`、`branch.lock` | 命令行 | 排队后台程序、铺主干、投递事件后台程序、`main` 分支对齐的排他锁 |
@@ -72,20 +76,19 @@ Aigit-Label: task=login
 | `tmp/` | 命令行 | 外调程序标准输入/输出/错误暂存（`hook-*`/`event-*`/`status-*`/`follow-*` 各带 `.in`/`.out`/`.err`） |
 | `hooks/pre-land`、`hooks/on-event`、`hooks/status` | 仓库 | 三个数据目录 hook 程序（不在工作目录里，改动碰不到） |
 | `<插件名>/`（含 `<插件名>/status.json`） | 各插件 | 各插件状态目录与 `aigit status` 原子状态文件 |
-| `state.db.format1`（及 `.tmp`） | 过渡升级 | 格式 1→2 升级在线留底（满足删除条件后连同升级代码一起删） |
+| `state.db.format1`、`state.db.format2`（及 `.tmp`） | 过渡升级 | 从格式 1 或 2 升级前的在线留底（满足删除条件后连同升级代码一起删） |
 
 ## 内核 SQLite（`.git/aigit/state.db`）
 
-共 13 张表、21 个显式索引（另 `versions` 含 `UNIQUE(change_id, seq)`）：
+共 12 张表（另 `versions` 含 `UNIQUE(change_id, seq)`）：
 
 | 表 | 存什么 | 显式索引 |
 |---|---|---|
-| `meta` | 内核自己的 7 个键：`format`、`machine`、`last_main`、`trunk_main`、`trunk_step`、`merge_rules`、`events_durable` | 无 |
-| `changes` | 改动索引，并入工作目录列（`time`、`machine`、`path`、`dir_id`、`git_dir`、`attached`，改动关了仍保留） | `changes_state(state)`、`origins_attached(machine, dir_id) WHERE attached=1` |
+| `meta` | 内核自己的水位和配置键：`format`、`machine`、`last_main`、`trunk_main`、`trunk_step`、`merge_rules`、`events_durable` | 无 |
+| `changes` | 改动索引，并入工作目录列（`time`、`machine`、`path`、`dir_id`、`git_dir`、`attached`，改动关了仍保留） | `changes_state(state)`、`origins_attached(machine, dir_id) WHERE attached=1`、`changes_dir(dir_id, created, id)`（按目录列改动，含已关的） |
 | `versions` | 版本索引（`UNIQUE(change_id, seq)`） | `versions_head(head, change_id) WHERE head IS NOT NULL` |
-| `trunk_landings` | 主干够得着历史上所有落地提交的唯一事实表（含主干位置 `step_no`/`batch_ord`/`on_first_parent`、提交级 `reverted_by`/`reverted_step`、版本生效段 `spell_live`/`spell_reverted_by`/`spell_reverted_step`，由 `meta.trunk_main`/`trunk_step` 记算到哪，可随时从 git 历史重算） | `trunk_landings_change(change_id, step_no, batch_ord)`、`trunk_landings_ver(version, change_id, step_no, batch_ord)`、`trunk_landings_step(step_no)`、`trunk_landings_rev_step(reverted_step) WHERE reverted_step IS NOT NULL`、`trunk_landings_spell_rev_step(spell_reverted_step) WHERE spell_reverted_step IS NOT NULL` |
-| `landings` | 过渡投影：仅由 `store::landings` 从 `trunk_landings` 投影出的版本级落地记录（留供旧版格式 2 程序只读兼容；删除条件：格式号升级到 3 或不再支持旧格式 2 二进制读库） | `landings_change(change_id)` |
-| `reverted` | 过渡投影：仅由 `store::landings` 从 `trunk_landings` 投影出的版本级撤回记录（删除条件同 `landings`） | 无 |
+| `trunk_positions` | 主干可达提交的位置 | 主键 `sha`、`trunk_positions_step(step)` |
+| `trunk_landings` | 主干够得着的每笔落地与其撤回提交、步号和先后 | 主键 `main_commit`、`trunk_landings_change`、`trunk_landings_step`、部分索引 `trunk_landings_rev_step` |
 | `events` | 全局递增序号事件流 | `events_change_kind(change_id, seq, kind)`、`events_non_main(seq, kind) WHERE kind<>'main_advanced'`、`events_change_non_main(change_id, seq, kind) WHERE kind<>'main_advanced'` |
 | `conflicts` | 当前冲突 | `conflicts_b(b)` |
 | `stale` | “冲突要重算”记号 | 无 |
@@ -113,8 +116,8 @@ Aigit-Label: task=login
 
 ## 格式号、WAL 与配置
 
-**格式号与兼容。** 数据目录的格式号记在 `meta["format"]` 里，现在是 `"2"`（2026-12-09 定的；以后再有旧程序不能读的改动才提）。打开中心和 `aigit init`（不带 `--upgrade`）遇到已有的 `state.db` 时，先在不改日志方式的前提下核对格式号，不是 `"2"` 或缺少 `meta` 表就拒绝（错误码 `format`，`Store::open_with` 与 `Store::init` 统一报 `format`，`init` 仍对无任何表的空库放行重建；真正损坏的非 SQLite 文件仍报 `db`）：是 `"1"` 时提示用 `aigit init --upgrade` 升级（预演加 `--dry-run`）。格式 1→2 过渡代码放在 `crates/aigit-core/src/store/upgrade/` 与 `crates/aigit/src/upgrade.rs`（拿全锁确认队列无排着的条目、在线留底到 `state.db.format1`、抄命令行记号进 `cli/state.db`、单事务改内核库并核对主干、撤旧 `reference-transaction` 钩子并清废弃配置；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同测试和样本一起删）。以后确需加兼容旧格式的过渡代码时，集中放在对应包的 `compat.rs` 里并在注释里写明删除条件。
+**格式号与兼容。** 数据目录的格式号记在 `meta["format"]` 里，现在是 `"3"`（2026-12-10 定的：去掉了给格式 2 旧程序投影的 `landings`、`reverted` 两张表、行数计数器和 `trunk_guard`，格式 2 的程序打不开格式 3 的中心；以后再有旧程序不能读的改动才提）。打开中心和 `aigit init`（不带 `--upgrade`）遇到已有的 `state.db` 时，先在不改日志方式的前提下核对格式号，不是 `"3"` 或缺少 `meta` 表就拒绝（错误码 `format`，`Store::open_with` 与 `Store::init` 统一报 `format`，`init` 仍对无任何表的空库放行重建；真正损坏的非 SQLite 文件仍报 `db`）：是 `"1"` 或 `"2"` 时提示用 `aigit init --upgrade` 升级（预演加 `--dry-run`）。升级的过渡代码放在 `crates/aigit-core/src/store/upgrade/` 与 `crates/aigit/src/upgrade/`，两种起点共用最后一段（建新表、按 git 主干全量重算落地事实、落地时间从旧 `landings` 表带过来、写格式号）。重算对着旧表给读者看过的样子补发差出来的 `landed`/`reverted` 事件（可能重开改动），冲突全标成要重算，`events_durable` 跟着推进；提交后删掉它结算了的队列条目的候选引用。从格式 1 起拿全锁确认队列无排着的条目、在线留底到 `state.db.format1`、抄命令行记号进 `cli/state.db`、单事务改内核库并逐笔核对主干；从格式 2 起拿全锁、留底到 `state.db.format2`、单事务删格式 2 自己的 `rows_*` 触发器和挂在删掉的表上的触发器（别的留着）、删 `rows_*`/`trunk_guard` 记号、去掉 `queue.intent`、删旧表后在库里记的 `last_main` 上重算（格式 2 的事实本来每次打开都从 git 重算，旧表不是依据），主干在那之后又挪过的不拒绝，下一条命令照普通核对跟上去；两种都撤旧 `reference-transaction` 钩子并清废弃配置。`--dry-run` 在内存里的库副本上真跑一遍升级再扔掉，真升级会失败的地方它也失败，且在动留底、钩子和配置之前。删除条件：`/srv/aigit` 换上格式 3、之后出过一个稳定包，连同测试和样本一起删。以后确需加兼容旧格式的过渡代码时，集中放在对应包的 `compat.rs` 里并在注释里写明删除条件。
 
-**WAL 与表结构号。** 库用 WAL 模式打开，最后一个关库的进程不并日志、不删日志；日志攒到 64 页时由写的进程并进去。表结构记 `PRAGMA user_version`（由 `SCHEMA` 算出），号对得上就不重跑建表；换了程序版本、建表语句变了时按 `IF NOT EXISTS` 补上缺的表和索引。
+**WAL 与表结构号。** 库用 WAL 模式打开，最后一个关库的进程不并日志、不删日志；日志攒到 64 页时由写的进程并进去。`init` 把 `SCHEMA` 的结构号记入 `PRAGMA user_version`。打开中心时若结构号不同，就检查所需的表和索引，按需补齐；补建了缺的 `trunk_landings`/`trunk_positions` 时同时清掉 `trunk_main`/`trunk_step` 水位，下次从 git 全量重算。只读请求保留库中原有的 `user_version`。
 
 **配置与插件查找。** 配置全部存在 git 配置里（共 21 项 `aigit.*`，均有默认值，完整清单及内核/命令行读取归属见 `../plugins/kernel-interface/README.md`）：内核读 `aigit.main`、`aigit.name`、`aigit.email`、`aigit.machineName`、`aigit.preLand` 5 项；命令行读 `aigit.hookTimeout`、`aigit.reaskAfter`、`aigit.queueAlarm`、`aigit.onEvent`、`aigit.eventTimeout`、`aigit.eventRetry`、`aigit.status`、`aigit.pluginStatusTimeout`、`aigit.pluginPath`、`aigit.<名字>.program`、`aigit.<名字>.events`、`aigit.follow`、`aigit.followCommand`、`aigit.followTimeout`、`aigit.mainHook`、`aigit.mainHookChained` 16 项。**hook** 是数据目录里的 `.git/aigit/hooks/{pre-land,on-event,status}`；**插件**是叫 `aigit-<名字>` 的程序，由命令行按 `aigit.<名字>.program` → `aigit.pluginPath` → `PATH` 三级查找，见 `plugins.md`。

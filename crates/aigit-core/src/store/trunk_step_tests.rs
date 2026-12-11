@@ -16,12 +16,8 @@ fn land_msg(ch: &str, ver: &str) -> String {
     format!("land\n\nAigit-Change: {ch}\nAigit-Version: {ver}\n")
 }
 
-fn rev_msg(target: &str, intent: Option<&str>) -> String {
-    let mut s = format!("rev\n\nAigit-Revert: {target}\n");
-    if let Some(i) = intent {
-        s.push_str(&format!("Aigit-Intent: {i}\n"));
-    }
-    s
+fn rev_msg(target: &str) -> String {
+    format!("rev\n\nAigit-Revert: {target}\n")
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,7 +29,6 @@ struct RowSnap {
     reverted_by: Option<String>,
     reverted_step: Option<i64>,
     reverted_ord: Option<i64>,
-    reverted_intent: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -72,7 +67,6 @@ impl MemTrunk {
                     reverted_by: ins.reverted_by.clone(),
                     reverted_step: ins.reverted_step,
                     reverted_ord: ins.reverted_ord,
-                    reverted_intent: ins.reverted_intent.clone(),
                 },
             );
         }
@@ -82,21 +76,15 @@ impl MemTrunk {
                 row.reverted_by = Some(pr.reverted_by.clone());
                 row.reverted_step = Some(pr.reverted_step);
                 row.reverted_ord = Some(pr.reverted_ord);
-                row.reverted_intent = pr.reverted_intent.clone();
             }
         }
         plan
     }
 }
 
-/// Independent reference implementation (R-37): computes reachability directly
-/// via BFS per commit and evaluates commit-level liveness without sharing
-/// `eval_batch`'s data structures.
-fn oracle_eval_step(
-    state: &mut BTreeMap<String, (String, String, Option<String>, Option<String>)>,
-    known: &HashSet<(String, String)>,
-    batch: &StepBatch,
-) -> usize {
+type OracleState = BTreeMap<String, (String, String, Option<String>)>;
+
+fn ancestry(batch: &StepBatch) -> impl Fn(&str, &str) -> bool + '_ {
     let ids: HashSet<&str> = batch.commits.iter().map(|c| c.id.as_str()).collect();
     let parents_of: HashMap<&str, Vec<&str>> = batch
         .commits
@@ -111,7 +99,7 @@ fn oracle_eval_step(
             (c.id.as_str(), ps)
         })
         .collect();
-    let is_anc = |anc: &str, desc: &str| -> bool {
+    move |anc: &str, desc: &str| -> bool {
         let mut seen = HashSet::from([desc]);
         let mut q = vec![desc];
         while let Some(cur) = q.pop() {
@@ -127,7 +115,18 @@ fn oracle_eval_step(
             }
         }
         false
-    };
+    }
+}
+
+/// Independent reference implementation (R-37): computes reachability directly
+/// via BFS per commit and evaluates commit-level liveness without sharing
+/// `eval_batch`'s data structures.
+fn oracle_eval_step(
+    state: &mut OracleState,
+    known: &HashSet<(String, String)>,
+    batch: &StepBatch,
+) -> usize {
+    let is_anc = ancestry(batch);
     let pick_best = |cands: &BTreeSet<String>| -> Option<String> {
         cands
             .iter()
@@ -138,7 +137,6 @@ fn oracle_eval_step(
 
     let mut batch_lands: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut rev_by_target: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut intent_of_commit: HashMap<String, Option<String>> = HashMap::new();
     let mut external = 0usize;
 
     for c in &batch.commits {
@@ -156,10 +154,7 @@ fn oracle_eval_step(
                     external += 1;
                 }
             }
-            CommitKind::Rollback {
-                reverts, intent, ..
-            } => {
-                intent_of_commit.insert(c.id.clone(), intent);
+            CommitKind::Rollback { reverts, .. } => {
                 for t in reverts {
                     let live_prior = state.get(&t).is_some_and(|r| r.2.is_none());
                     if batch_lands.contains_key(&t) || live_prior {
@@ -167,8 +162,7 @@ fn oracle_eval_step(
                     }
                 }
             }
-            CommitKind::Revert { reverts, intent } => {
-                intent_of_commit.insert(c.id.clone(), intent);
+            CommitKind::Revert { reverts } => {
                 let mut any_valid = false;
                 for t in reverts {
                     let live_prior = state.get(&t).is_some_and(|r| r.2.is_none());
@@ -185,18 +179,14 @@ fn oracle_eval_step(
     }
     for (l_id, (ch, ver)) in batch_lands {
         let rev = rev_by_target.get(&l_id).and_then(pick_best);
-        let intent = rev
-            .as_ref()
-            .and_then(|r| intent_of_commit.get(r).cloned().flatten());
-        state.insert(l_id, (ch, ver, rev, intent));
+        state.insert(l_id, (ch, ver, rev));
     }
     for (t, revs) in rev_by_target {
         if let Some(entry) = state.get_mut(&t)
             && entry.2.is_none()
             && let Some(best) = pick_best(&revs)
         {
-            entry.2 = Some(best.clone());
-            entry.3 = intent_of_commit.get(&best).cloned().flatten();
+            entry.2 = Some(best);
         }
     }
     external
@@ -229,14 +219,13 @@ fn parent_swap_invariance_in_pure_commit_level_state_machine() {
             first_parent: Some("l_old".into()),
             commits: vec![
                 sc("l_new", &["l_old"], &land_msg(ch, ver)),
-                sc("r_old", &["l_old"], &rev_msg("l_old", Some("retry"))),
+                sc("r_old", &["l_old"], &rev_msg("l_old")),
                 sc("s", &s_parents, "s"),
                 sc("m", &["l_old", "s"], "m"),
             ],
         };
         st.apply(&b2, 2);
         assert_eq!(st.rows["l_old"].reverted_by.as_deref(), Some("r_old"));
-        assert_eq!(st.rows["l_old"].reverted_intent.as_deref(), Some("retry"));
         assert_eq!(st.rows["l_new"].reverted_by, None);
     }
 
@@ -252,9 +241,9 @@ fn parent_swap_invariance_in_pure_commit_level_state_machine() {
             tip_id: "m".into(),
             first_parent: Some("l_old".into()),
             commits: vec![
-                sc("r1", &["l_old"], &rev_msg("l_old", None)),
+                sc("r1", &["l_old"], &rev_msg("l_old")),
                 sc("l_new", &["l_old"], &land_msg(ch, ver)),
-                sc("r2", &["l_new"], &rev_msg("l_old", Some("retry"))),
+                sc("r2", &["l_new"], &rev_msg("l_old")),
                 sc("s", &s_parents, "s"),
                 sc("m", &["l_old", "s"], "m"),
             ],
@@ -262,6 +251,82 @@ fn parent_swap_invariance_in_pure_commit_level_state_machine() {
         st.apply(&b2, 2);
         assert_eq!(st.rows["l_old"].reverted_by.as_deref(), Some("r1"));
         assert_eq!(st.rows["l_new"].reverted_by, None);
+    }
+}
+
+fn random_batch(
+    next_u64: &mut impl FnMut() -> u64,
+    trial: usize,
+    step: i64,
+    all_ids: &mut Vec<String>,
+    prev_tip: Option<&String>,
+) -> StepBatch {
+    let n_commits = 1 + (next_u64() as usize % 6);
+    let mut commits = Vec::with_capacity(n_commits);
+    let mut in_step_ids: Vec<String> = Vec::new();
+    for j in 0..n_commits {
+        let id = format!("t{trial:03}_s{step:02}_c{j:02}_{:04x}", next_u64() & 0xffff);
+        let mut parents = Vec::new();
+        if j == n_commits - 1 {
+            if let Some(pt) = prev_tip {
+                parents.push(pt.clone());
+            }
+            if let Some(last) = in_step_ids.last() {
+                parents.push(last.clone());
+            }
+        } else {
+            let k = 1 + (next_u64() as usize % 2);
+            for _ in 0..k {
+                if !in_step_ids.is_empty() && !next_u64().is_multiple_of(3) {
+                    let pick = &in_step_ids[next_u64() as usize % in_step_ids.len()];
+                    if !parents.contains(pick) {
+                        parents.push(pick.clone());
+                    }
+                } else if let Some(pt) = prev_tip
+                    && !parents.contains(pt)
+                {
+                    parents.push(pt.clone());
+                }
+            }
+        }
+        let kind_roll = next_u64() % 10;
+        let msg = match kind_roll {
+            0..=3 => {
+                let c = next_u64() % 3;
+                let v = next_u64() % 3;
+                land_msg(&format!("c{c}"), &format!("v{c}_{v}"))
+            }
+            4..=5 if !all_ids.is_empty() => {
+                let target = &all_ids[next_u64() as usize % all_ids.len()];
+                rev_msg(target)
+            }
+            6 if !all_ids.is_empty() => {
+                let t1 = &all_ids[next_u64() as usize % all_ids.len()];
+                let t2 = &all_ids[next_u64() as usize % all_ids.len()];
+                format!(
+                    "rb\n\nAigit-Rollback: {t1}\nAigit-Rollback-Upto: {t2}\nAigit-Revert: {t1}\nAigit-Revert: {t2}\n"
+                )
+            }
+            7 => {
+                String::from("mixed\n\nAigit-Change: c0\nAigit-Version: v0_0\nAigit-Revert: fake\n")
+            }
+            8 => String::from("empty\n\nAigit-Change: c0\nAigit-Version: \n"),
+            _ => "plain commit\n".to_string(),
+        };
+        in_step_ids.push(id.clone());
+        all_ids.push(id.clone());
+        commits.push(StepCommit {
+            id,
+            parents,
+            author: Ident::default(),
+            message: msg,
+        });
+    }
+    let tip_id = in_step_ids.last().unwrap().clone();
+    StepBatch {
+        tip_id: tip_id.clone(),
+        first_parent: prev_tip.cloned(),
+        commits,
     }
 }
 
@@ -288,85 +353,12 @@ fn r37_eval_batch_matches_independent_oracle_on_random_dags() {
             rows: BTreeMap::new(),
             known: known.clone(),
         };
-        let mut oracle: BTreeMap<String, (String, String, Option<String>, Option<String>)> =
-            BTreeMap::new();
+        let mut oracle: OracleState = BTreeMap::new();
         let mut all_ids: Vec<String> = Vec::new();
         let mut prev_tip: Option<String> = None;
 
         for step in 1..=8i64 {
-            let n_commits = 1 + (next_u64() as usize % 6);
-            let mut commits = Vec::with_capacity(n_commits);
-            let mut in_step_ids: Vec<String> = Vec::new();
-            for j in 0..n_commits {
-                let id = format!("t{trial:03}_s{step:02}_c{j:02}_{:04x}", next_u64() & 0xffff);
-                let mut parents = Vec::new();
-                if j == n_commits - 1 {
-                    if let Some(pt) = &prev_tip {
-                        parents.push(pt.clone());
-                    }
-                    if let Some(last) = in_step_ids.last() {
-                        parents.push(last.clone());
-                    }
-                } else {
-                    let k = 1 + (next_u64() as usize % 2);
-                    for _ in 0..k {
-                        if !in_step_ids.is_empty() && (next_u64() % 3) != 0 {
-                            let pick = &in_step_ids[next_u64() as usize % in_step_ids.len()];
-                            if !parents.contains(pick) {
-                                parents.push(pick.clone());
-                            }
-                        } else if let Some(pt) = &prev_tip
-                            && !parents.contains(pt)
-                        {
-                            parents.push(pt.clone());
-                        }
-                    }
-                }
-                let kind_roll = next_u64() % 10;
-                let msg = match kind_roll {
-                    0..=3 => {
-                        let c = next_u64() % 3;
-                        let v = next_u64() % 3;
-                        land_msg(&format!("c{c}"), &format!("v{c}_{v}"))
-                    }
-                    4..=5 if !all_ids.is_empty() => {
-                        let target = &all_ids[next_u64() as usize % all_ids.len()];
-                        let intent = ((next_u64() & 1) == 0).then_some("retry");
-                        rev_msg(target, intent)
-                    }
-                    6 if !all_ids.is_empty() => {
-                        let t1 = &all_ids[next_u64() as usize % all_ids.len()];
-                        let t2 = &all_ids[next_u64() as usize % all_ids.len()];
-                        let intent = if (next_u64() & 1) == 0 {
-                            "Aigit-Intent: retry\n"
-                        } else {
-                            ""
-                        };
-                        format!(
-                            "rb\n\nAigit-Rollback: {t1}\nAigit-Rollback-Upto: {t2}\nAigit-Revert: {t1}\nAigit-Revert: {t2}\n{intent}"
-                        )
-                    }
-                    7 => format!(
-                        "mixed\n\nAigit-Change: c0\nAigit-Version: v0_0\nAigit-Revert: fake\n"
-                    ),
-                    8 => format!("empty\n\nAigit-Change: c0\nAigit-Version: \n"),
-                    _ => "plain commit\n".to_string(),
-                };
-                in_step_ids.push(id.clone());
-                all_ids.push(id.clone());
-                commits.push(StepCommit {
-                    id,
-                    parents,
-                    author: Ident::default(),
-                    message: msg,
-                });
-            }
-            let tip_id = in_step_ids.last().unwrap().clone();
-            let batch = StepBatch {
-                tip_id: tip_id.clone(),
-                first_parent: prev_tip.clone(),
-                commits,
-            };
+            let batch = random_batch(&mut next_u64, trial, step, &mut all_ids, prev_tip.as_ref());
             let plan = mem.apply(&batch, step);
             let oracle_ext = oracle_eval_step(&mut oracle, &known, &batch);
             assert_eq!(
@@ -374,26 +366,25 @@ fn r37_eval_batch_matches_independent_oracle_on_random_dags() {
                 "trial={trial} step={step} external"
             );
 
-            let actual_map: BTreeMap<String, (String, String, Option<String>, Option<String>)> =
-                mem.rows
-                    .iter()
-                    .map(|(k, r)| {
+            let actual_map: OracleState = mem
+                .rows
+                .iter()
+                .map(|(k, r)| {
+                    (
+                        k.clone(),
                         (
-                            k.clone(),
-                            (
-                                r.change_id.clone(),
-                                r.version.clone(),
-                                r.reverted_by.clone(),
-                                r.reverted_intent.clone(),
-                            ),
-                        )
-                    })
-                    .collect();
+                            r.change_id.clone(),
+                            r.version.clone(),
+                            r.reverted_by.clone(),
+                        ),
+                    )
+                })
+                .collect();
             assert_eq!(
                 actual_map, oracle,
                 "trial={trial} step={step} state mismatch"
             );
-            prev_tip = Some(tip_id);
+            prev_tip = Some(batch.tip_id);
         }
     }
 }

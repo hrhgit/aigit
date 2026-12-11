@@ -14,7 +14,7 @@ mod write;
 pub(crate) use config::{normalize_config_key, parse_bool};
 pub use exec::LOCATION_VARS;
 pub use exec::{Out, RawOut};
-pub use history::{MainDiff, StepBatch, StepCommit};
+pub use history::{StepBatch, StepCommit};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;
 pub(crate) use policy::{POLICY_CORE_KEYS, POLICY_SECTIONS};
@@ -70,15 +70,13 @@ pub(crate) struct DiffEntry {
 
 type DiffCache = HashMap<(String, String), Arc<[DiffEntry]>>;
 type StepBatchCache = HashMap<(Option<String>, String), Vec<StepBatch>>;
-type RangeIdCache = HashMap<(String, String), Vec<String>>;
-type FirstParentWindowCache = HashMap<String, HashMap<String, usize>>;
 
 /// Per-request history caches cleared on `Git::rest()` (R-28, R-38).
 #[derive(Debug, Default)]
 struct HistoryCache {
+    trailers: HashMap<String, crate::message::CommitTrailers>,
     step_batches: StepBatchCache,
-    range_ids: RangeIdCache,
-    fp_windows: FirstParentWindowCache,
+    range: HashMap<(String, String), Vec<StepCommit>>,
 }
 
 #[derive(Clone, Debug)]
@@ -527,8 +525,8 @@ impl Git {
         self.lib.lock().unwrap().close();
         let mut hc = self.history_cache.lock().unwrap();
         hc.step_batches.clear();
-        hc.range_ids.clear();
-        hc.fp_windows.clear();
+        hc.range.clear();
+        hc.trailers.clear();
     }
 }
 

@@ -25,7 +25,6 @@ pub(super) struct ActiveEntry {
     pub target: Option<String>,
     pub upto: Option<String>,
     pub who: Option<Who>,
-    pub intent: Option<String>,
     pub message: String,
     pub files: i64,
     pub candidate: Option<String>,
@@ -151,7 +150,6 @@ pub(super) fn build(
                 target: target.to_string(),
                 upto: upto.to_string(),
                 who: entry.who.clone(),
-                intent: entry.intent.clone(),
             };
             match rollback::make(store, &entry.message, &back, main, main_tree)? {
                 Ok(m) => m,
@@ -313,7 +311,6 @@ fn make_revert(
         &entry.change,
         landed.subject(),
         landing,
-        entry.intent.as_deref(),
         &who,
     );
     Ok(Ok(Made {

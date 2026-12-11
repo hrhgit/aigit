@@ -1,6 +1,6 @@
 //! Requests that do one thing for many, or say more about what they did:
 //! `changes` for a batch of changes, and the files a landing names
-//! (docs/core/acceptance.md #152, #153; docs/core/commands.md).
+//! (docs/core/acceptance/README.md #152, #153; docs/core/commands.md).
 mod common;
 
 use common::Lab;

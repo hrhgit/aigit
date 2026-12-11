@@ -25,13 +25,13 @@
 | `enqueued` | `land`/`revert` 为改动号；`rollback` 为 `null` | 条目新入队或原位换版 | `entry`、`kind`（`land`\|`revert`\|`rollback`）、`version`（退回为 `""`）；原位换版另带 `replaces`（旧版提交）；撤回另带 `reverts`（落地提交）；退回另带 `to`、`upto` |
 | `candidate` | `land`/`revert` 为改动号；`rollback` 为 `null` | 做好新候选（含主干动后重做） | `entry`、`version`、`candidate`、`main` |
 | `waiting` | 同上 | 有检查程序对排着的条目的候选或版本写了 `pending` 结论 | `entry`、`kind`、`version`、`message`、`by`（检查程序名，`hooks/pre-land` 为 `"pre-land"`）；可选 `paths`、`auto: true`、`infra: true`、`candidate`（已有候选时） |
-| `landed` | 改动号 | 版本从不生效变为生效（含 `advance` `shared: true` 批量带入按主干先后发，及 `publish` 追认当前仍生效的先到落地；若先到落地已被撤回则不发） | `entry`（对应条目号，无本机队列记录时为 `null`）、`version`、`main`（新主干提交）、`who` |
-| `reverted` | 改动号 | 版本从生效变为不生效（含别处撤回/退回经共有主干到达；同批内的自撤只抵消本批落地，不发）；因 `landed` 关闭的改动在失去最后一条生效落地时重开，仍有其他生效落地则不重开 | `entry`（对应撤回或退回条目号，外部撤回时为 `null`）、`landing`（与表记录一致的被撤回落地提交）、`version`、`main`（撤回提交）、`reopened`（bool，是否因此重开）、`who` |
+| `landed` | 改动号 | 已知版本的一笔落地开始生效（含 `advance` `shared: true` 批量带入按主干先后发，及 `publish` 追认当前仍生效的先到落地；若先到落地已被撤回则不发） | `entry`（对应条目号，无本机队列记录时为 `null`）、`version`、`main`（这笔落地提交）、`who` |
+| `reverted` | 改动号 | 一笔已知落地失去效力（含别处撤回/退回经共有主干到达；同批内的自撤只抵消本批落地，不发）；因 `landed` 关闭的改动失去任意一笔生效落地就重开，待认版本也算 | `entry`（对应撤回或退回条目号，外部撤回时为 `null`）、`landing`（与表记录一致的被撤回落地提交）、`version`、`main`（撤回提交，外部改写直接移除落地时为新主干）、`reopened`（bool，是否因此重开）、`who` |
 | `rejected` | `land`/`revert` 为改动号；`rollback` 为 `null` | 条目被拒 | `entry`、`kind`、`version`、`reason`、`detail`（见下节） |
 | `noop` | 同上 | 内容已在主干里或已被撤回 | `entry`、`kind`、`version`、`reason`（`"empty"`）、`detail`（`main`；撤回另带 `reverts`，退回另带 `to`） |
 | `canceled` | 同上 | 条目被取消（`cancel`、`close` 取消排着的 `land` 条目，或 `pass` 发现更新版本顶替） | `entry`、`kind`、`version`、`reason`（`"canceled"`\|`"closed"`\|`"replaced"`）；有附加信息时（如 `reason: "replaced"`）附带 `detail`（`{"by","version"}` 或 `{"landed","version"}`） |
 | `closed` | 改动号 | 改动关闭 | `reason`（关闭原因） |
-| `main_advanced` | `null` | 主干变化 | `from`、`to`、`rewritten`（仅当新主干不是旧主干的后代时为 `true`；移到不在旧第一父提交线上的后代为 `false`）、`external`（本次推进新增的全部可达非落地提交数，含合并第二父侧支提交；有效撤回与退回提交不算；`rewritten` 为 `true` 时为 `null`） |
+| `main_advanced` | `null` | 主干变化 | `from`、`to`、`rewritten`（仅当新主干不是旧主干的后代时为 `true`；移到不在旧第一父提交线上的后代为 `false`）、`external`（普通推进计第一父步的外来提交；`shared: true` 计全部新增可达外来提交；有效撤回与退回提交不算；`rewritten` 为 `true` 时为 `null`） |
 | `dir_connected` | `null` | `op: "connect"` 记下工作目录接上中心 | `dir`（工作目录绝对路径）、`branch`（分支短名，分离 HEAD 为 `null`）、`machine`（中心机器号）；传入 `dir_id` 时另带 `dir_id` |
 
 ## `rejected` 的 `reason` 与 `detail`
@@ -45,4 +45,4 @@
 
 排队超时报警由 `aigit status` 现算（`queue_alarms`），`main` 分支偏离由命令行记在 `cli/state.db`，均不写入内核事件流。
 
-说明：2026-12-10 放宽主干可达历史规则后，单机与直接 `fetch`/`update-ref` 路径有两处口径变化并保持一致：(1) 合并推进时 `main_advanced.external` 统计本次新增的全部可达非落地提交（含第二父侧支提交，不再仅计第一父合并提交本身）；(2) 直接把主干移到含旧主干于第二父一侧的合并提交按 `rewritten: false` 保留侧支落地、`verdict` 接收主干可达侧支提交、落地提交先到而版本后 `publish` 时按 `trunk_landings` 补记。
+一次核对跨过多个第一父步时逐步发事件。撤回与落地通过同一个合并步一起到达并相互抵消时，该笔落地从未生效。

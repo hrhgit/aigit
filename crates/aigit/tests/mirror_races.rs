@@ -1,5 +1,5 @@
 //! Concurrency, hooks, and race conditions when aligning the branch `main`
-//! with main (docs/core/main-branch.md; docs/core/acceptance.md #44, #45, #46,
+//! with main (docs/core/main-branch.md; docs/core/acceptance/README.md #44, #45, #46,
 //! #47, #51, #52, #58, #102, #125).
 mod common;
 

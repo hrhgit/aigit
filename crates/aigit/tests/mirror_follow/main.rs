@@ -2,7 +2,7 @@
 //! commits into main (main only moves forward; resets/rewrites on the branch
 //! never move main back), joining or settling divergence, toggling
 //! `aigit.follow`, and centers without remembered state
-//! (docs/core/main-branch.md; docs/core/acceptance.md #29, #30, #40, #41, #48, #49, #113).
+//! (docs/core/main-branch.md; docs/core/acceptance/README.md #29, #30, #40, #41, #48, #49, #113).
 #[path = "../common/mod.rs"]
 mod common;
 mod rewrite;

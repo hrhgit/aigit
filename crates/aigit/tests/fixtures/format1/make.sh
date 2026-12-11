@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 生成格式 1 中心测试样本（center.tar）。
 # 用法：make.sh <旧版 aigit 程序目录> [输出 tar 路径]
-# 过渡文件：/srv/aigit 换上格式 2、之后出过一个稳定包，连同升级代码一起删。
+# 过渡文件：/srv/aigit 换上格式 3、之后出过一个稳定包，连同升级代码一起删。
 set -euo pipefail
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then

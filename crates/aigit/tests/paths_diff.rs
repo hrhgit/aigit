@@ -1,5 +1,5 @@
 //! Differential tests for `publish --path`: publishing named paths produces
-//! the same tree as a full work-directory scan (docs/core/acceptance.md #79).
+//! the same tree as a full work-directory scan (docs/core/acceptance/README.md #79).
 mod common;
 
 use common::Lab;
@@ -99,89 +99,7 @@ fn path_publish_matches_full_scans_across_file_operations() {
 
     for step in 0..steps {
         let index = seed_next(&mut seed, count);
-        let value = format!("step {step} value {index}\n");
-        let (paths, absolute) = match step % 9 {
-            0 => {
-                let path = format!("ordinary/file-{index}.txt");
-                lab.write(&fast, &path, &value);
-                lab.write(&full, &path, &value);
-                (vec![path], false)
-            }
-            1 => {
-                let path = format!("deletes/file-{step}.txt");
-                fs::remove_file(fast.join(&path)).unwrap();
-                fs::remove_file(full.join(&path)).unwrap();
-                (vec![path], false)
-            }
-            2 => {
-                let from = format!("renames/from-{step}.txt");
-                let to = format!("renames/to-{step}.txt");
-                fs::rename(fast.join(&from), fast.join(&to)).unwrap();
-                fs::rename(full.join(&from), full.join(&to)).unwrap();
-                (vec![from, to], false)
-            }
-            3 => {
-                let path = format!("switchdir-{step}");
-                fs::remove_dir_all(fast.join(&path)).unwrap();
-                fs::remove_dir_all(full.join(&path)).unwrap();
-                lab.write(&fast, &path, &value);
-                lab.write(&full, &path, &value);
-                (vec![path], false)
-            }
-            4 => {
-                let path = format!("switchfile-{step}");
-                fs::remove_file(fast.join(&path)).unwrap();
-                fs::remove_file(full.join(&path)).unwrap();
-                let child = format!("{path}/child.txt");
-                lab.write(&fast, &child, &value);
-                lab.write(&full, &child, &value);
-                (vec![path], false)
-            }
-            5 => {
-                let path = format!("exec-{step}.sh");
-                for dir in [&fast, &full] {
-                    let file = dir.join(&path);
-                    let mut permissions = fs::metadata(&file).unwrap().permissions();
-                    use std::os::unix::fs::PermissionsExt;
-                    permissions.set_mode(if step % 2 == 1 { 0o755 } else { 0o644 });
-                    fs::set_permissions(file, permissions).unwrap();
-                }
-                (vec![path], false)
-            }
-            6 => {
-                let path = format!("links/item-{step}");
-                replace_symlink(&fast.join(&path), "../ordinary-target");
-                replace_symlink(&full.join(&path), "../ordinary-target");
-                (vec![path], false)
-            }
-            7 => {
-                let path = format!("names/space line\nbreak *?[{step}].txt");
-                lab.write(&fast, &path, &value);
-                lab.write(&full, &path, &value);
-                let absolute_path = fast.join(&path).display().to_string();
-                if step % 2 == 1 {
-                    (vec![absolute_path], true)
-                } else {
-                    (vec![path], false)
-                }
-            }
-            _ => {
-                let path = format!("ordinary/file-{index}.txt");
-                lab.write(&fast, &path, &value);
-                lab.write(&full, &path, &value);
-                let ignored = format!("ignored-dir/file-{step}.txt");
-                lab.write(&fast, &ignored, &value);
-                lab.write(&full, &ignored, &value);
-                let nested = fast.join("nested");
-                let nested_full = full.join("nested");
-                fs::create_dir_all(&nested).unwrap();
-                fs::create_dir_all(&nested_full).unwrap();
-                lab.git(&nested, &["init", "-q", "-b", "main"]);
-                lab.git(&nested_full, &["init", "-q", "-b", "main"]);
-                (vec![path, ignored, "absent/path.txt".to_string()], false)
-            }
-        };
-
+        let (paths, absolute) = apply_file_operation(&lab, &fast, &full, index, step);
         let fast_tree = publish_tree(&lab, &fast, &paths, &format!("fast {step}"));
         let full_tree = full_publish_tree(&lab, &full, &format!("full {step}"));
         assert_eq!(
@@ -193,6 +111,98 @@ fn path_publish_matches_full_scans_across_file_operations() {
             fast_tree.1, expected_mode,
             "unexpected snapshot mode at step {step}, paths={paths:?}"
         );
+    }
+}
+
+#[cfg(unix)]
+fn apply_file_operation(
+    lab: &Lab,
+    fast: &std::path::Path,
+    full: &std::path::Path,
+    index: usize,
+    step: usize,
+) -> (Vec<String>, bool) {
+    let value = format!("step {step} value {index}\n");
+    match step % 9 {
+        0 => {
+            let path = format!("ordinary/file-{index}.txt");
+            lab.write(fast, &path, &value);
+            lab.write(full, &path, &value);
+            (vec![path], false)
+        }
+        1 => {
+            let path = format!("deletes/file-{step}.txt");
+            fs::remove_file(fast.join(&path)).unwrap();
+            fs::remove_file(full.join(&path)).unwrap();
+            (vec![path], false)
+        }
+        2 => {
+            let from = format!("renames/from-{step}.txt");
+            let to = format!("renames/to-{step}.txt");
+            fs::rename(fast.join(&from), fast.join(&to)).unwrap();
+            fs::rename(full.join(&from), full.join(&to)).unwrap();
+            (vec![from, to], false)
+        }
+        3 => {
+            let path = format!("switchdir-{step}");
+            fs::remove_dir_all(fast.join(&path)).unwrap();
+            fs::remove_dir_all(full.join(&path)).unwrap();
+            lab.write(fast, &path, &value);
+            lab.write(full, &path, &value);
+            (vec![path], false)
+        }
+        4 => {
+            let path = format!("switchfile-{step}");
+            fs::remove_file(fast.join(&path)).unwrap();
+            fs::remove_file(full.join(&path)).unwrap();
+            let child = format!("{path}/child.txt");
+            lab.write(fast, &child, &value);
+            lab.write(full, &child, &value);
+            (vec![path], false)
+        }
+        5 => {
+            let path = format!("exec-{step}.sh");
+            for dir in [fast, full] {
+                let file = dir.join(&path);
+                let mut permissions = fs::metadata(&file).unwrap().permissions();
+                use std::os::unix::fs::PermissionsExt;
+                permissions.set_mode(if step % 2 == 1 { 0o755 } else { 0o644 });
+                fs::set_permissions(file, permissions).unwrap();
+            }
+            (vec![path], false)
+        }
+        6 => {
+            let path = format!("links/item-{step}");
+            replace_symlink(&fast.join(&path), "../ordinary-target");
+            replace_symlink(&full.join(&path), "../ordinary-target");
+            (vec![path], false)
+        }
+        7 => {
+            let path = format!("names/space line\nbreak *?[{step}].txt");
+            lab.write(fast, &path, &value);
+            lab.write(full, &path, &value);
+            let absolute_path = fast.join(&path).display().to_string();
+            if step % 2 == 1 {
+                (vec![absolute_path], true)
+            } else {
+                (vec![path], false)
+            }
+        }
+        _ => {
+            let path = format!("ordinary/file-{index}.txt");
+            lab.write(fast, &path, &value);
+            lab.write(full, &path, &value);
+            let ignored = format!("ignored-dir/file-{step}.txt");
+            lab.write(fast, &ignored, &value);
+            lab.write(full, &ignored, &value);
+            let nested = fast.join("nested");
+            let nested_full = full.join("nested");
+            fs::create_dir_all(&nested).unwrap();
+            fs::create_dir_all(&nested_full).unwrap();
+            lab.git(&nested, &["init", "-q", "-b", "main"]);
+            lab.git(&nested_full, &["init", "-q", "-b", "main"]);
+            (vec![path, ignored, "absent/path.txt".to_string()], false)
+        }
     }
 }
 

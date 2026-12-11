@@ -1,5 +1,5 @@
 //! Pre-land plugins: `hooks/pre-land` and programs named in `aigit.preLand`
-//! (docs/core/plugins.md; docs/core/acceptance.md #63-#66, #103).
+//! (docs/core/plugins.md; docs/core/acceptance/README.md #63-#66, #103).
 mod common;
 use common::*;
 use serde_json::Value;

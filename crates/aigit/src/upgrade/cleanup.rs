@@ -6,7 +6,21 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-pub(super) const ROLLBACK_TEXT: &str = "只在升级后还没有新的落地时才能退回。先停掉所有 aigit 相关程序，删掉数据目录下的 state.db-wal、state.db-shm 与 cli/state.db，把 state.db.format1 拷回 state.db，再换回旧版程序。";
+/// The format this program writes; `aigit init --upgrade` brings 1 and 2 to it.
+pub(super) const CURRENT: u64 = 3;
+
+/// How to go back from format `from`; format 1 also had its command-line
+/// marks moved into `cli/state.db`, so that file goes too.
+pub(super) fn rollback_text(from: u64) -> String {
+    let cli = if from == 1 {
+        " 与 cli/state.db（命令行记号）"
+    } else {
+        ""
+    };
+    format!(
+        "只在升级后还没有新的落地时才能退回。先停掉所有 aigit 相关程序，删掉数据目录下的 state.db-wal、state.db-shm{cli}，把 state.db.format{from} 拷回 state.db，再换回旧版程序。"
+    )
+}
 
 const RETIRED_CONFIGS: &[(&str, &str, &str)] = &[
     (
@@ -177,11 +191,14 @@ pub(super) struct UpgradeOutput<'a> {
 }
 
 pub(super) fn build_output(o: UpgradeOutput<'_>) -> (Value, String) {
-    let mut lines = vec![match (o.from, o.dry_run) {
-        (2, true) => "已经是格式 2，无需升级（--dry-run，未修改任何文件）。".into(),
-        (2, false) => "已经是格式 2，按普通 aigit init 补齐检查。".into(),
-        (_, true) => "预演（--dry-run，未修改任何文件）：可将中心从格式 1 升级到格式 2：".into(),
-        (_, false) => "已将中心从格式 1 升级到格式 2：".into(),
+    let (from, current) = (o.from, o.from == CURRENT);
+    let mut lines = vec![match (current, o.dry_run) {
+        (true, true) => format!("已经是格式 {CURRENT}，无需升级（--dry-run，未修改任何文件）。"),
+        (true, false) => format!("已经是格式 {CURRENT}，按普通 aigit init 补齐检查。"),
+        (_, true) => format!(
+            "预演（--dry-run，未修改任何文件）：可将中心从格式 {from} 升级到格式 {CURRENT}："
+        ),
+        (_, false) => format!("已将中心从格式 {from} 升级到格式 {CURRENT}："),
     }];
     for s in &o.steps {
         let mark = if o.dry_run {
@@ -221,8 +238,9 @@ pub(super) fn build_output(o: UpgradeOutput<'_>) -> (Value, String) {
     if let Some(b) = o.backup.as_deref() {
         lines.push(format!("留底文件：{b}"));
     }
-    if o.from == 1 {
-        lines.push(format!("退回办法：{ROLLBACK_TEXT}"));
+    let rollback = (!current).then(|| rollback_text(from));
+    if let Some(r) = &rollback {
+        lines.push(format!("退回办法：{r}"));
     }
     if let Some(t) = o
         .init_text
@@ -233,9 +251,9 @@ pub(super) fn build_output(o: UpgradeOutput<'_>) -> (Value, String) {
         lines.push(t.to_string());
     }
     let mut val = json!({
-        "from": o.from, "to": 2, "dry_run": o.dry_run, "already_current": o.from == 2,
+        "from": from, "to": CURRENT, "dry_run": o.dry_run, "already_current": current,
         "backup": o.backup, "steps": o.steps, "removed_configs": o.removed,
-        "unmapped": o.unmapped, "rollback": ROLLBACK_TEXT, "init": o.init_val,
+        "unmapped": o.unmapped, "rollback": rollback, "init": o.init_val,
     });
     if let Some(k) = o.kernel {
         val["kernel"] = k;

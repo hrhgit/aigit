@@ -1,5 +1,5 @@
 //! Main moved to commits made outside the queue (`advance`) and what counts
-//! as a landing (docs/core/main-branch.md; docs/core/acceptance.md #177-#179).
+//! as a landing (docs/core/main-branch.md; docs/core/acceptance/README.md #177-#179).
 mod common;
 use common::*;
 use serde_json::{Value, json};

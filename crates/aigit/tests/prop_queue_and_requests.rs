@@ -1,4 +1,4 @@
-//! 队列交错、取消与中断恢复（B08，docs/core/acceptance.md #1, #12, #15, #18, #110）、
+//! 队列交错、取消与中断恢复（B08，docs/core/acceptance/README.md #1, #12, #15, #18, #110）、
 //! 格式版本与已去掉的请求号拒收（B09，#114, #127）、撤回与退回主干（B10，#140）的属性测试。
 
 mod common;
@@ -22,6 +22,52 @@ fn arb_job() -> impl Strategy<Value = Job> {
             cancel_before_run,
         },
     )
+}
+
+fn check_drained_queue(
+    lab: &Lab,
+    tracked: &[(i64, String, usize, bool)],
+) -> proptest::test_runner::TestCaseResult {
+    let log = lab.git(&lab.repo(), &["log", "--first-parent", "--format=%B", MAIN]);
+    let entries = lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut landed_lines: BTreeMap<usize, i64> = BTreeMap::new();
+
+    for (eid, ver, line, was_canceled) in tracked {
+        let entry = entries.iter().find(|e| e["entry"] == *eid).unwrap();
+        let state = entry["state"].as_str().unwrap();
+        prop_assert!(
+            matches!(state, "landed" | "rejected" | "canceled"),
+            "entry {eid} did not converge: {entry}"
+        );
+        let on_main = log.contains(&format!("Aigit-Version: {ver}"));
+        prop_assert_eq!(
+            state == "landed",
+            on_main,
+            "entry {} state={} disagrees with main history (on_main={})",
+            eid,
+            state,
+            on_main
+        );
+        if *was_canceled {
+            prop_assert_eq!(state, "canceled");
+            prop_assert!(!on_main);
+        } else if state == "landed" {
+            landed_lines.insert(*line, *eid);
+        }
+    }
+    // 每个未取消且首次触及该行的请求，其对应行必须有某项成功落地（不被前面失败卡死）。
+    for (_, _, line, was_canceled) in tracked {
+        if !*was_canceled {
+            prop_assert!(
+                landed_lines.contains_key(line),
+                "non-canceled job on line {line} blocked from landing: {entries:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 proptest! {
@@ -124,45 +170,7 @@ proptest! {
             })
         });
 
-        let log = lab.git(&lab.repo(), &["log", "--first-parent", "--format=%B", MAIN]);
-        let entries = lab.quiet(&lab.repo(), &["queue", "ls", "--all"])["entries"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default();
-        let mut landed_lines: BTreeMap<usize, i64> = BTreeMap::new();
-
-        for (eid, ver, line, was_canceled) in &tracked {
-            let entry = entries.iter().find(|e| e["entry"] == *eid).unwrap();
-            let state = entry["state"].as_str().unwrap();
-            prop_assert!(
-                matches!(state, "landed" | "rejected" | "canceled"),
-                "entry {eid} did not converge: {entry}"
-            );
-            let on_main = log.contains(&format!("Aigit-Version: {ver}"));
-            prop_assert_eq!(
-                state == "landed",
-                on_main,
-                "entry {} state={} disagrees with main history (on_main={})",
-                eid,
-                state,
-                on_main
-            );
-            if *was_canceled {
-                prop_assert_eq!(state, "canceled");
-                prop_assert!(!on_main);
-            } else if state == "landed" {
-                landed_lines.insert(*line, *eid);
-            }
-        }
-        // 每个未取消且首次触及该行的请求，其对应行必须有某项成功落地（不被前面失败卡死）。
-        for (_, _, line, was_canceled) in &tracked {
-            if !*was_canceled {
-                prop_assert!(
-                    landed_lines.contains_key(line),
-                    "non-canceled job on line {line} blocked from landing: {entries:?}"
-                );
-            }
-        }
+        check_drained_queue(&lab, &tracked)?;
     }
 
     // B09：请求的格式版本（只认第 2 版）与按内容幂等（commands.md“请求的格式有版本号”“拒绝之前什么都不做”）：

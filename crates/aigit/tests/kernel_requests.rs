@@ -1,5 +1,5 @@
 //! Kernel request idempotency, protocol 2 validation, publish conflict refresh,
-//! and pre-check guarantees (docs/core/acceptance.md #4, #114, #127;
+//! and pre-check guarantees (docs/core/acceptance/README.md #4, #114, #127;
 //! docs/core/commands.md).
 mod common;
 

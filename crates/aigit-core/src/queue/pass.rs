@@ -24,7 +24,6 @@ type RawActiveRow = (
     Option<String>,
     Option<String>,
     Option<String>,
-    Option<String>,
     String,
     i64,
     Option<String>,
@@ -32,26 +31,13 @@ type RawActiveRow = (
 );
 
 fn load_active(store: &Store) -> Result<Vec<ActiveEntry>> {
-    let sql = "SELECT id, kind, change_id, version, reverts, target, upto, who, intent,
+    let sql = "SELECT id, kind, change_id, version, reverts, target, upto, who,
                       message, files, candidate, main_at
                FROM queue WHERE outcome IS NULL ORDER BY id";
     let raw: Vec<RawActiveRow> = rows(&store.db, sql, [])?;
     let mut out = Vec::with_capacity(raw.len());
-    for (
-        id,
-        kind,
-        change,
-        version,
-        reverts,
-        target,
-        upto,
-        who,
-        intent,
-        message,
-        files,
-        cand,
-        main_at,
-    ) in raw
+    for (id, kind, change, version, reverts, target, upto, who, message, files, cand, main_at) in
+        raw
     {
         out.push(ActiveEntry {
             id,
@@ -62,7 +48,6 @@ fn load_active(store: &Store) -> Result<Vec<ActiveEntry>> {
             target,
             upto,
             who: who.and_then(|s| Who::from_json(&parsed(s))),
-            intent,
             message,
             files,
             candidate: cand,

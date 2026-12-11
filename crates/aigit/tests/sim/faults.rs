@@ -315,10 +315,14 @@ fn inject_stale_sqlite_main(sim: &mut SimState) -> Result<(), String> {
         [&parent],
     )
     .unwrap();
-    db.execute("DELETE FROM landings WHERE main_commit=?1", [&tip])
+    db.execute("DELETE FROM trunk_landings WHERE main_commit=?1", [&tip])
         .unwrap();
-    db.execute("DELETE FROM reverted WHERE main_commit=?1", [&tip])
-        .unwrap();
+    db.execute(
+        "UPDATE trunk_landings SET reverted_by=NULL, reverted_step=NULL, reverted_ord=NULL
+         WHERE reverted_by=?1",
+        [&tip],
+    )
+    .unwrap();
     db.execute(
         "UPDATE queue SET outcome=NULL, ended=NULL WHERE candidate=?1 AND outcome='landed'",
         [&tip],

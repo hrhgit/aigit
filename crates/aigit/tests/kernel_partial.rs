@@ -1,6 +1,6 @@
 //! A change that lands part of its work and goes on: what is left is
 //! measured from its base with the landed part on it, whatever main the
-//! directory caught up with in between (docs/core/acceptance.md #8, #147;
+//! directory caught up with in between (docs/core/acceptance/README.md #8, #147;
 //! docs/core/merge.md).
 mod common;
 

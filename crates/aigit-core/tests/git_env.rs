@@ -1,5 +1,5 @@
 //! Repository discovery, git configuration (global, included, per-worktree),
-//! and unusual repository formats left to git (docs/core/acceptance.md #25,
+//! and unusual repository formats left to git (docs/core/acceptance/README.md #25,
 //! docs/core/platforms.md).
 mod common;
 

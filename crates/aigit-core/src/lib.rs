@@ -27,8 +27,8 @@ pub use git::{
 pub use message::{CommitKind, CommitTrailers, trailers};
 pub use store::Store;
 
-/// Transitional format 1 -> 2 center database upgrade entry point.
-/// Deletion condition: remove once `/srv/aigit` has switched to format 2 and
+/// Transitional center database upgrade entry point (format 1 or 2 -> 3).
+/// Deletion condition: remove once `/srv/aigit` has switched to format 3 and
 /// one stable release has been cut afterward.
 pub mod upgrade {
     use crate::error::Result;

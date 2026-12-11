@@ -130,11 +130,11 @@ fn missing_last_main_triggers_full_reread_and_missing_merge_rules_marks_stale() 
     lab.quiet(&w1, &["land"]);
     let landed_main = lab.main();
 
-    // 1. Delete `meta['last_main']` and `landings`: next request must full-reread and restore `landings`.
+    // 1. Delete `meta['last_main']` and the trunk facts: next request must full-reread and restore them.
     let db = open_db(&lab);
     db.execute("DELETE FROM meta WHERE key='last_main'", [])
         .unwrap();
-    db.execute("DELETE FROM landings", []).unwrap();
+    db.execute("DELETE FROM trunk_landings", []).unwrap();
     drop(db);
     let m = lab.request(json!({"op": "main"}));
     assert_eq!(m.code, 0, "{}", m.out);
@@ -142,14 +142,14 @@ fn missing_last_main_triggers_full_reread_and_missing_merge_rules_marks_stale() 
     let db = open_db(&lab);
     let count: i64 = db
         .query_row(
-            "SELECT COUNT(*) FROM landings WHERE main_commit=?1",
+            "SELECT COUNT(*) FROM trunk_landings WHERE main_commit=?1",
             [&landed_main],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(
         count, 1,
-        "missing last_main must trigger full re-read restoring landings"
+        "missing last_main must trigger full re-read restoring trunk_landings"
     );
     drop(db);
 
@@ -262,7 +262,7 @@ fn external_landing_without_queue_row_formats_main_as_first_parent_and_keeps_who
     );
     assert_eq!(
         r.json["who"]["name"], "Alice",
-        "external landing `who` must come from landings table: {}",
+        "external landing `who` must come from trunk_landings: {}",
         r.out
     );
 }
@@ -334,7 +334,7 @@ fn advance_outside_only_and_reconcile_share_trailer_parser() {
     assert_eq!(m.json["main"], partial);
     let db = open_db(&lab);
     let landings: i64 = db
-        .query_row("SELECT COUNT(*) FROM landings", [], |r| r.get(0))
+        .query_row("SELECT COUNT(*) FROM trunk_landings", [], |r| r.get(0))
         .unwrap();
     assert_eq!(landings, 0);
 }

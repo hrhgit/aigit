@@ -1,12 +1,13 @@
-//! End-to-end tests for format 1 -> format 2 center upgrade (`aigit init --upgrade`).
+//! End-to-end tests for format 1/2 -> format 3 center upgrade (`aigit init --upgrade`).
 //!
 //! Deletion condition: delete this test (together with
 //! `crates/aigit-core/src/store/upgrade/`, `crates/aigit/src/upgrade/`,
 //! and `crates/aigit/tests/fixtures/format1/`) once `/srv/aigit` has switched
-//! to format 2 and one stable release has been cut afterward.
+//! to format 3 and one stable release has been cut afterward.
 mod cases;
 #[path = "../common/mod.rs"]
 mod common;
+mod format2;
 
 use common::Lab;
 use rusqlite::Connection;
@@ -251,7 +252,7 @@ fn dry_run_leaves_files_byte_identical_and_plain_init_refuses_format_1() {
     let dry = fx.lab.quiet(&repo, &["init", "--upgrade", "--dry-run"]);
     assert_eq!(
         (&dry["from"], &dry["to"], &dry["dry_run"]),
-        (&json!(1), &json!(2), &json!(true))
+        (&json!(1), &json!(3), &json!(true))
     );
     assert_eq!(
         dry["backup"].as_str().unwrap(),
@@ -289,7 +290,7 @@ fn upgrade_migrates_schema_cli_marks_hooks_configs_and_reruns() {
     let up = fx.lab.quiet(&repo, &["init", "--upgrade"]);
     assert_eq!(
         (&up["from"], &up["to"], &up["dry_run"], &up["unmapped"]),
-        (&json!(1), &json!(2), &json!(false), &json!([]))
+        (&json!(1), &json!(3), &json!(false), &json!([]))
     );
     let backup = PathBuf::from(up["backup"].as_str().unwrap());
     let bfmt: String = Connection::open(&backup)
@@ -301,7 +302,7 @@ fn upgrade_migrates_schema_cli_marks_hooks_configs_and_reruns() {
     assert_eq!(bfmt, "1");
 
     let snap = db_snapshot(&data.join("state.db"));
-    assert_eq!(snap.len(), 13);
+    assert_eq!(snap.len(), 12);
     let kdb = Connection::open(data.join("state.db")).unwrap();
     let has_versions_head: bool = kdb
         .query_row(
@@ -321,7 +322,7 @@ fn upgrade_migrates_schema_cli_marks_hooks_configs_and_reruns() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(kmeta.get("format").map(String::as_str), Some("2"));
+    assert_eq!(kmeta.get("format").map(String::as_str), Some("3"));
     assert!(kmeta.keys().all(|k| matches!(
         k.as_str(),
         "format"
@@ -329,7 +330,6 @@ fn upgrade_migrates_schema_cli_marks_hooks_configs_and_reruns() {
             | "last_main"
             | "trunk_main"
             | "trunk_step"
-            | "trunk_guard"
             | "merge_rules"
             | "events_durable"
     )));
@@ -368,12 +368,12 @@ fn upgrade_migrates_schema_cli_marks_hooks_configs_and_reruns() {
     let rerun_dry = fx.lab.quiet(&repo, &["init", "--upgrade", "--dry-run"]);
     assert_eq!(
         (&rerun_dry["from"], &rerun_dry["to"], &rerun_dry["dry_run"]),
-        (&json!(2), &json!(2), &json!(true))
+        (&json!(3), &json!(3), &json!(true))
     );
     assert!(
         fx.lab
             .text(&repo, &["init", "--upgrade"])
-            .contains("已经是格式 2")
+            .contains("已经是格式 3")
     );
     assert_eq!(fs::read(&backup).unwrap(), backup_bytes);
 }

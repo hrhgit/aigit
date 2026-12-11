@@ -16,7 +16,6 @@ pub mod trailers {
     pub const MACHINE: &str = "Aigit-Machine";
     pub const AGENT: &str = "Aigit-Agent";
     pub const CATCH_UP: &str = "Aigit-Catch-Up";
-    pub const INTENT: &str = "Aigit-Intent";
 }
 
 /// Classification of one commit's `Aigit-*` landing/revert/rollback trailers.
@@ -26,11 +25,9 @@ pub enum CommitKind {
         target: Option<String>,
         upto: Option<String>,
         reverts: Vec<String>,
-        intent: Option<String>,
     },
     Revert {
         reverts: Vec<String>,
-        intent: Option<String>,
     },
     Landing {
         change: String,
@@ -54,7 +51,6 @@ pub struct CommitTrailers {
     pub rollback_marked: bool,
     pub rollback_target: Option<String>,
     pub rollback_upto: Option<String>,
-    pub intent: Option<String>,
     /// True if any landing/revert/rollback trailer (`Aigit-Change`,
     /// `Aigit-Version`, `Aigit-Revert`, `Aigit-Rollback`, `Aigit-Rollback-Upto`)
     /// appeared (even empty or partial).
@@ -69,24 +65,20 @@ impl CommitTrailers {
         let reverts = read_trailers(message, trailers::REVERT);
         let rollbacks = read_trailers(message, trailers::ROLLBACK);
         let rollback_uptos = read_trailers(message, trailers::ROLLBACK_UPTO);
-        let intents = read_trailers(message, trailers::INTENT);
 
         let has_land = !changes.is_empty() || !versions.is_empty();
         let has_rev = !reverts.is_empty();
         let has_rb = !rollbacks.is_empty() || !rollback_uptos.is_empty();
-        let has_intent = !intents.is_empty();
         let has_any = has_land || has_rev || has_rb;
 
         let any_empty = changes.iter().any(String::is_empty)
             || versions.iter().any(String::is_empty)
             || reverts.iter().any(String::is_empty)
             || rollbacks.iter().any(String::is_empty)
-            || rollback_uptos.iter().any(String::is_empty)
-            || intents.iter().any(String::is_empty);
+            || rollback_uptos.iter().any(String::is_empty);
 
-        let mixed_kinds = (has_land && (has_rev || has_rb || has_intent))
-            || (!rollback_uptos.is_empty() && rollbacks.is_empty())
-            || (has_intent && !has_rev && rollbacks.is_empty());
+        let mixed_kinds = (has_land && (has_rev || has_rb))
+            || (!rollback_uptos.is_empty() && rollbacks.is_empty());
 
         let rollback_marked = !rollbacks.is_empty();
         let rollback_target = rollbacks.into_iter().last().filter(|s| !s.is_empty());
@@ -94,7 +86,6 @@ impl CommitTrailers {
         let change = changes.into_iter().last().filter(|s| !s.is_empty());
         let version = versions.into_iter().last().filter(|s| !s.is_empty());
         let reverts = reverts.into_iter().filter(|s| !s.is_empty()).collect();
-        let intent = intents.into_iter().last().filter(|s| !s.is_empty());
 
         Self {
             change,
@@ -103,7 +94,6 @@ impl CommitTrailers {
             rollback_marked,
             rollback_target,
             rollback_upto,
-            intent,
             has_any,
             malformed: any_empty || mixed_kinds,
         }
@@ -118,13 +108,11 @@ impl CommitTrailers {
                 target: self.rollback_target,
                 upto: self.rollback_upto,
                 reverts: self.reverts,
-                intent: self.intent,
             };
         }
         if !self.reverts.is_empty() {
             return CommitKind::Revert {
                 reverts: self.reverts,
-                intent: self.intent,
             };
         }
         if let (Some(change), Some(version)) = (self.change, self.version) {
@@ -214,14 +202,7 @@ fn files_named(changed: &[String], max: i64) -> String {
 
 /// A commit that takes a landing back says which one, where a landing says
 /// what it lands.
-pub(crate) fn revert(
-    message: &str,
-    change: &str,
-    title: &str,
-    landing: &str,
-    intent: Option<&str>,
-    who: &Who,
-) -> String {
+pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, who: &Who) -> String {
     let mut text = message.trim().to_string();
     if text.is_empty() {
         // Named after the reverted landing commit's own subject line.
@@ -233,9 +214,6 @@ pub(crate) fn revert(
         text = format!("撤回：{what}");
     }
     text.push_str(&format!("\n\n{}: {landing}\n", trailers::REVERT));
-    if let Some(intent) = intent.filter(|s| !s.is_empty()) {
-        text.push_str(&format!("{}: {intent}\n", trailers::INTENT));
-    }
     who.push_trailers(&mut text);
     text
 }
@@ -249,7 +227,6 @@ pub(crate) fn rollback(
     upto: &str,
     subject: &str,
     landings: &[String],
-    intent: Option<&str>,
     who: &Who,
 ) -> String {
     let mut text = message.trim().to_string();
@@ -264,9 +241,6 @@ pub(crate) fn rollback(
     ));
     for landing in landings {
         text.push_str(&format!("{}: {landing}\n", trailers::REVERT));
-    }
-    if let Some(intent) = intent.filter(|s| !s.is_empty()) {
-        text.push_str(&format!("{}: {intent}\n", trailers::INTENT));
     }
     who.push_trailers(&mut text);
     text
@@ -335,23 +309,12 @@ mod tests {
             "2222222222222222",
             "init",
             &paths(&["aaaa", "bbbb"]),
-            None,
             &who,
         );
         assert_eq!(
             text,
             "退回到 111111111111：init\n\nAigit-Rollback: 1111111111111111\nAigit-Rollback-Upto: 2222222222222222\nAigit-Revert: aaaa\nAigit-Revert: bbbb\n"
         );
-        let text_retry = rollback(
-            "",
-            "1111111111111111",
-            "2222222222222222",
-            "init",
-            &paths(&["aaaa"]),
-            Some("retry"),
-            &who,
-        );
-        assert!(text_retry.ends_with("Aigit-Revert: aaaa\nAigit-Intent: retry\n"));
     }
 
     #[test]
@@ -374,15 +337,12 @@ mod tests {
             }
         );
 
-        let rev = CommitTrailers::parse(
-            "rev\n\nAigit-Revert: m1\nAigit-Revert: m2\nAigit-Intent: retry\n",
-        );
+        let rev = CommitTrailers::parse("rev\n\nAigit-Revert: m1\nAigit-Revert: m2\n");
         assert!(rev.has_any);
         assert_eq!(
             rev.into_kind(),
             CommitKind::Revert {
                 reverts: vec!["m1".into(), "m2".into()],
-                intent: Some("retry".into()),
             }
         );
 
@@ -396,7 +356,6 @@ mod tests {
                 target: Some("t1".into()),
                 upto: Some("u1".into()),
                 reverts: vec!["m1".into()],
-                intent: None,
             }
         );
 
@@ -407,9 +366,7 @@ mod tests {
             "empty\n\nAigit-Change: c1\nAigit-Version: v1\nAigit-Revert: \n",
             "empty\n\nAigit-Change: c1\nAigit-Version: v1\nAigit-Rollback: \n",
             "empty\n\nAigit-Change: c1\nAigit-Version: v1\nAigit-Version: \n",
-            "empty\n\nAigit-Revert: m1\nAigit-Intent: \n",
             "upto-only\n\nAigit-Rollback-Upto: u1\n",
-            "land-intent\n\nAigit-Change: c1\nAigit-Version: v1\nAigit-Intent: retry\n",
         ] {
             let parsed = CommitTrailers::parse(bad);
             assert!(parsed.has_any, "expected has_any for {bad:?}");

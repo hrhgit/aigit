@@ -91,9 +91,21 @@ fn run_unlocked(
 }
 
 fn run_locked(store: &Store, spec: &RequestSpec, req: &Value) -> Result<Value> {
+    let prepared = if spec.op == "advance" {
+        crate::advance::prepare_shared(store, req)?
+    } else {
+        None
+    };
     let lock = LockGuard::take(&store.dir.join("queue.lock"))?;
     let (mut cur_main, mut main_moved) = store.opening_reconcile_locked()?;
-    let res = execute_locked(store, spec.op, req, &mut cur_main, &mut main_moved);
+    let res = execute_locked(
+        store,
+        spec.op,
+        req,
+        &mut cur_main,
+        &mut main_moved,
+        prepared,
+    );
     let outcome = match res {
         Ok(outcome) => outcome,
         Err(error) => {

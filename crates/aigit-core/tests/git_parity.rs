@@ -117,23 +117,6 @@ fn the_library_and_the_program_say_the_same() {
                 program.is_first_parent_ancestor(a, b),
             );
             assert_eq!(said(ours), said(theirs), "fp {pair}");
-            let (l_diff, p_diff) = (
-                lib.main_diff(a, b).unwrap(),
-                program.main_diff(a, b).unwrap(),
-            );
-            assert_eq!(
-                l_diff.rewritten, p_diff.rewritten,
-                "main_diff rewritten {pair}"
-            );
-            assert_eq!(
-                l_diff.fork_steps_back, p_diff.fork_steps_back,
-                "main_diff back {pair}"
-            );
-            assert_eq!(
-                l_diff.batches.len(),
-                p_diff.batches.len(),
-                "main_diff batches {pair}"
-            );
             let (ours, theirs) = (lib.changed(a, b), program.changed(a, b));
             assert_eq!(said(ours), said(theirs), "{pair}");
             let (ours, theirs) = (lib.added(a, b), program.added(a, b));
@@ -160,11 +143,6 @@ fn the_library_and_the_program_say_the_same() {
     assert!(program.started() > 100);
 
     let absent = "0".repeat(40);
-    // Missing/GC'd `from` commit triggers rewritten full replay identically in gix and git.
-    let l_diff = lib.main_diff(&absent, &commits[0]).unwrap();
-    let p_diff = program.main_diff(&absent, &commits[0]).unwrap();
-    assert!(l_diff.rewritten && p_diff.rewritten);
-    assert_eq!(l_diff.batches.len(), p_diff.batches.len());
 
     // What is not there, or is something else, or is listed by more than one line of history.
     for name in [&tree, &blob, &absent, &"refs/heads/none".to_string()] {

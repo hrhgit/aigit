@@ -80,6 +80,7 @@ impl Git {
         // What is recorded is what the objects say. A replacement set up in
         // this repository (git replace) would make one object read as another.
         c.env("GIT_NO_REPLACE_OBJECTS", "1");
+        c.env("GIT_NO_LAZY_FETCH", "1");
         c.env(NESTED, "1");
         c
     }

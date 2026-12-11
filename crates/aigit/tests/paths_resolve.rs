@@ -1,5 +1,5 @@
 //! Path resolution, outside-workdir rejection, symlinks, and non-UTF-8 paths
-//! for `publish --path` (docs/core/acceptance.md #79, #81).
+//! for `publish --path` (docs/core/acceptance/README.md #79, #81).
 mod common;
 
 #[cfg(unix)]

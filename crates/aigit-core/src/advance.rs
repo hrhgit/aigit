@@ -16,12 +16,12 @@
 //!   (including when `main` sits on a merge's second parent). Every commit,
 //!   tree, and blob in `main..commit` is verified present before `refs/aigit/main`
 //!   moves; missing objects fail without moving main.
-//! - Runs under `queue.lock` held by `request::run_locked`, which performs
+//! - A shared advance to a full SHA can verify objects before acquiring `queue.lock`.
+//!   `request::run_locked` rechecks the source and target under the lock and performs
 //!   opening reconcile, post-op `pass_locked`, conflict refresh, and durability
 //!   flush. Consequently, when active queue entries land in the post-op pass,
 //!   the returned `main` may already be ahead of `commit`.
 use crate::error::{Error, Result, err};
-use crate::message::CommitTrailers;
 use crate::names::{Who, store_local_who};
 use crate::queue;
 use crate::request::{LockedOutcome, PostPassReply, expect};
@@ -46,9 +46,58 @@ enum Resolved {
     MoveTo(String),
 }
 
+/// The queue lock protects decisions about the current main. Verification only
+/// reads immutable git objects. Reuse its result under the lock iff both IDs
+/// still match after the opening reconcile and pass.
+pub(crate) struct PreparedRange {
+    from: String,
+    to: String,
+    descendant: Result<bool>,
+}
+
+pub(crate) fn prepare_shared(
+    store: &Store,
+    req: &serde_json::Value,
+) -> Result<Option<PreparedRange>> {
+    if req["shared"] != true || req["merge"] == true {
+        return Ok(None);
+    }
+    let Some(to) = req["commit"].as_str().filter(|c| crate::git::is_id(c)) else {
+        return Ok(None);
+    };
+    let Some(from) = store.git.ref_commit(MAIN)? else {
+        return Ok(None);
+    };
+    if from == to {
+        return Ok(None);
+    }
+    let verified = store.read_snapshot(|db| {
+        if store.meta(crate::store::TRUNK_MAIN)?.as_deref() != Some(from.as_str())
+            || crate::store::landings::trunk_position(db, to)?.is_some()
+        {
+            return Ok(None);
+        }
+        let Some(to) = queue::safe_rev(store, to)? else {
+            return Ok(None);
+        };
+        let descendant = check_shared_range(store, &from, &to);
+        Ok(Some((to, descendant)))
+    })?;
+    let Some((to, descendant)) = verified else {
+        return Ok(None);
+    };
+    crate::store::test_pause("advance_verified");
+    Ok(Some(PreparedRange {
+        from,
+        to,
+        descendant,
+    }))
+}
+
 pub(crate) fn advance(
     store: &Store,
     ask: &Ask,
+    mut prepared: Option<PreparedRange>,
     cur_main: &mut String,
     main_moved: &mut bool,
 ) -> Result<LockedOutcome> {
@@ -74,7 +123,7 @@ pub(crate) fn advance(
         let target = if commit == *cur_main {
             Resolved::AlreadyIncluded
         } else if ask.shared {
-            resolve_shared_target(store, cur_main, &commit)?
+            resolve_shared_target(store, cur_main, &commit, prepared.take())?
         } else {
             resolve_outside_target(store, ask, cur_main, &commit)?
         };
@@ -94,7 +143,7 @@ pub(crate) fn advance(
             .require_moved(MAIN)?
         {
             failpoint("advance_ref");
-            let (after, news2) = store.record_main()?;
+            let (after, news2) = store.record_main_for(ask.shared)?;
             let from = std::mem::replace(cur_main, after);
             *main_moved |= news2;
             return Ok(LockedOutcome::PostPass(PostPassReply::Advance {
@@ -116,7 +165,7 @@ fn check_expect_main(
         return Ok(());
     };
     let ok = match sha {
-        Some(base) => store.git.is_ancestor(base, cur_main)?,
+        Some(base) => crate::store::landings::trunk_position(&store.db, base)?.is_some(),
         None => false,
     };
     if !ok {
@@ -130,22 +179,20 @@ fn check_expect_main(
     Ok(())
 }
 
-fn resolve_shared_target(store: &Store, cur_main: &str, commit: &str) -> Result<Resolved> {
-    // Check lockstep first-parent LCA before general `is_ancestor`: cached in
-    // `Git.facts` so the follow-up `record_main` -> `main_diff` reuses it.
-    let lca = store.git.first_parent_lca(commit, cur_main)?;
-    if lca.as_deref() == Some(commit) {
+fn resolve_shared_target(
+    store: &Store,
+    cur_main: &str,
+    commit: &str,
+    prepared: Option<PreparedRange>,
+) -> Result<Resolved> {
+    if crate::store::landings::trunk_position(&store.db, commit)?.is_some() {
         return Ok(Resolved::AlreadyIncluded);
     }
-    let is_fp_ff = lca.as_deref() == Some(cur_main);
-    let is_descendant = if is_fp_ff {
-        true
-    } else if store.git.is_ancestor(commit, cur_main)? {
-        return Ok(Resolved::AlreadyIncluded);
-    } else {
-        store.git.is_ancestor(cur_main, commit)?
+    let descendant = match prepared {
+        Some(range) if range.from == cur_main && range.to == commit => range.descendant?,
+        _ => check_shared_range(store, cur_main, commit)?,
     };
-    if !is_descendant {
+    if !descendant {
         let text = format!(
             "提交 {} 不是当前主干 {} 的后代，不推进",
             short(commit),
@@ -153,13 +200,28 @@ fn resolve_shared_target(store: &Store, cur_main: &str, commit: &str) -> Result<
         );
         return Err(Error::new("not_fast_forward", text).with(json!({"main": cur_main})));
     }
-    // Verify every commit, tree, and blob in `cur_main..commit` is present
-    // locally before touching `refs/aigit/main`; on first-parent fast-forward,
-    // also populate the per-request `step_batches` cache in the same pass (R-38).
-    store
-        .git
-        .verify_range_complete(cur_main, commit, is_fp_ff)?;
     Ok(Resolved::MoveTo(commit.to_string()))
+}
+
+fn check_shared_range(store: &Store, cur_main: &str, commit: &str) -> Result<bool> {
+    // If all parents are indexed, this candidate can only be a descendant
+    // through the current tip itself. In particular an orphan costs one commit,
+    // however deep the old trunk. Otherwise the verified range contains an edge
+    // from the tip iff it is a fast-forward (including via a second parent).
+    let tip = store.git.step_commit(commit)?;
+    let mut new_parent = false;
+    for parent in &tip.parents {
+        if parent != cur_main
+            && crate::store::landings::trunk_position(&store.db, parent)?.is_none()
+        {
+            new_parent = true;
+            break;
+        }
+    }
+    if !new_parent && !tip.parents.iter().any(|p| p == cur_main) {
+        return Ok(false);
+    }
+    store.git.verify_range_complete(cur_main, commit)
 }
 
 fn resolve_outside_target(
@@ -168,21 +230,27 @@ fn resolve_outside_target(
     cur_main: &str,
     commit: &str,
 ) -> Result<Resolved> {
-    // Share the lockstep first-parent LCA lookup with `resolve_shared_target` (R-47).
-    let lca = store.git.first_parent_lca(commit, cur_main)?;
-    if lca.as_deref() == Some(commit) {
+    if crate::store::landings::trunk_position(&store.db, commit)?.is_some() {
         return Ok(Resolved::AlreadyIncluded);
     }
-    let is_fp_ff = lca.as_deref() == Some(cur_main);
-    if !is_fp_ff && store.git.is_ancestor(commit, cur_main)? {
-        return Ok(Resolved::AlreadyIncluded);
+    let commits = store.git.range_commits(Some(cur_main), commit)?;
+    let mut boundary = commit;
+    for c in commits.iter().rev() {
+        if c.id == boundary {
+            boundary = c.parents.first().map_or("", String::as_str);
+        }
     }
-    outside_only(store, cur_main, commit, is_fp_ff)?;
+    let is_fp_ff = boundary == cur_main;
+    outside_only(store, &commits, cur_main)?;
     if is_fp_ff {
         return Ok(Resolved::MoveTo(commit.to_string()));
     }
     if ask.merge {
-        return Ok(Resolved::MoveTo(merged(store, ask, cur_main, commit)?));
+        let merge = merged(store, ask, cur_main, commit)?;
+        let mut range = commits;
+        range.push(store.git.step_commit(&merge)?);
+        store.git.cache_range(cur_main, &merge, range);
+        return Ok(Resolved::MoveTo(merge));
     }
     let text = format!(
         "主干 {} 不在 {} 的第一父提交线上：要并进来请求时写 \"merge\": true",
@@ -196,27 +264,13 @@ fn resolve_outside_target(
 /// only the queue lands (`CommitTrailers::parse`). Reports offending commits in
 /// newest-first order matching `git log` / `6a1fab4bd~1` (R-44), and reuses the
 /// cached `step_batches` walk on first-parent fast-forward (R-38).
-fn outside_only(store: &Store, main: &str, commit: &str, is_fp_ff: bool) -> Result<()> {
-    let marked: Vec<String> = if is_fp_ff {
-        store
-            .git
-            .step_batches(Some(main), commit)?
-            .into_iter()
-            .rev()
-            .flat_map(|b| b.commits.into_iter().rev())
-            .filter(|c| CommitTrailers::parse(&c.message).has_any)
-            .map(|c| c.id)
-            .collect()
-    } else {
-        store
-            .git
-            .range_commits(Some(main), commit)?
-            .into_iter()
-            .rev()
-            .filter(|c| CommitTrailers::parse(&c.message).has_any)
-            .map(|c| c.id)
-            .collect()
-    };
+fn outside_only(store: &Store, commits: &[crate::git::StepCommit], main: &str) -> Result<()> {
+    let marked: Vec<_> = commits
+        .iter()
+        .rev()
+        .filter(|c| store.git.commit_trailers(c).has_any)
+        .map(|c| &c.id)
+        .collect();
     if marked.is_empty() {
         return Ok(());
     }

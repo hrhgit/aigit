@@ -5,7 +5,9 @@
 //! both incremental reconciliation and full rebuild execute `eval_batch`.
 use crate::error::Result;
 use crate::git::StepBatch;
-use crate::message::{CommitKind, CommitTrailers};
+use crate::message::CommitKind;
+#[cfg(test)]
+use crate::message::CommitTrailers;
 use crate::names::{Who, from_commit};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -35,7 +37,6 @@ pub(crate) struct BatchInsert {
     pub reverted_by: Option<String>,
     pub reverted_step: Option<i64>,
     pub reverted_ord: Option<i64>,
-    pub reverted_intent: Option<String>,
     pub who: Who,
     pub prev_main: Option<String>,
 }
@@ -47,7 +48,6 @@ pub(crate) struct PriorCommitRevert {
     pub reverted_by: String,
     pub reverted_step: i64,
     pub reverted_ord: i64,
-    pub reverted_intent: Option<String>,
 }
 
 /// Queue-settling record for a valid revert or rollback commit in a batch.
@@ -75,7 +75,8 @@ pub(crate) struct BatchPlan {
 }
 
 /// Parse every commit in `batch` once into its classified [`CommitKind`].
-pub(crate) fn parse_batch_kinds(batch: &StepBatch) -> Vec<CommitKind> {
+#[cfg(test)]
+fn parse_batch_kinds(batch: &StepBatch) -> Vec<CommitKind> {
     batch
         .commits
         .iter()
@@ -211,13 +212,6 @@ fn pick_min_in_dag(
         .min_by(|&a, &b| batch.commits[a].id.cmp(&batch.commits[b].id))
 }
 
-fn intent_of(kind: &CommitKind) -> Option<String> {
-    match kind {
-        CommitKind::Revert { intent, .. } | CommitKind::Rollback { intent, .. } => intent.clone(),
-        _ => None,
-    }
-}
-
 fn collect_valid_reverts(
     prior: &impl PriorTrunk,
     parsed: &ParsedBatch<'_>,
@@ -327,6 +321,27 @@ pub(crate) fn eval_batch_parsed(
         }
     }
 
+    record_landing_changes(
+        batch,
+        kinds,
+        step_no,
+        &parsed,
+        prior_rev_by,
+        in_batch_rev_by,
+        &mut plan,
+    );
+    Ok(plan)
+}
+
+fn record_landing_changes(
+    batch: &StepBatch,
+    kinds: &[CommitKind],
+    step_no: i64,
+    parsed: &ParsedBatch<'_>,
+    prior_rev_by: BTreeMap<String, Vec<usize>>,
+    in_batch_rev_by: HashMap<usize, Vec<usize>>,
+    plan: &mut BatchPlan,
+) {
     let mut anc_cache: HashMap<usize, HashSet<usize>> = HashMap::new();
     for (target, rev_idxs) in prior_rev_by {
         if let Some(best) = pick_min_in_dag(batch, &parsed.by_id, &rev_idxs, &mut anc_cache) {
@@ -335,7 +350,6 @@ pub(crate) fn eval_batch_parsed(
                 reverted_by: batch.commits[best].id.clone(),
                 reverted_step: step_no,
                 reverted_ord: parsed.ord_of[best],
-                reverted_intent: intent_of(&kinds[best]),
             });
         }
     }
@@ -347,14 +361,13 @@ pub(crate) fn eval_batch_parsed(
         let best_rev = in_batch_rev_by
             .get(&idx)
             .and_then(|rs| pick_min_in_dag(batch, &parsed.by_id, rs, &mut anc_cache));
-        let (reverted_by, reverted_step, reverted_ord, reverted_intent) = match best_rev {
+        let (reverted_by, reverted_step, reverted_ord) = match best_rev {
             Some(r_idx) => (
                 Some(batch.commits[r_idx].id.clone()),
                 Some(step_no),
                 Some(parsed.ord_of[r_idx]),
-                intent_of(&kinds[r_idx]),
             ),
-            None => (None, None, None, None),
+            None => (None, None, None),
         };
         plan.inserts.push(BatchInsert {
             main_commit: c.id.clone(),
@@ -366,13 +379,11 @@ pub(crate) fn eval_batch_parsed(
             reverted_by,
             reverted_step,
             reverted_ord,
-            reverted_intent,
             who: from_commit(&c.author, &c.message),
             prev_main: c.parents.first().cloned(),
         });
     }
     plan.inserts.sort_by_key(|ins| ins.batch_ord);
-    Ok(plan)
 }
 
 #[cfg(test)]

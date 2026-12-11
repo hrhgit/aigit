@@ -75,7 +75,6 @@ pub(crate) struct PublishAsk<'a> {
     pub title: Option<&'a str>,
     pub dir: Option<&'a Value>,
     pub head: Option<&'a str>,
-    pub reopen: bool,
 }
 
 /// Validated git-side facts for `publish`, prepared outside any SQLite write lock.
@@ -91,7 +90,6 @@ struct PreparedPublish {
     title: Option<String>,
     dir: Option<Value>,
     head: Option<String>,
-    reopen: bool,
     version_ref: String,
     created_ref: bool,
 }
@@ -102,7 +100,7 @@ struct PreparedPublish {
 /// 3. refresh scoped conflicts and return the fresh change view with `added`.
 pub(crate) fn publish(store: &Store, main: &str, ask: PublishAsk<'_>) -> Result<Value> {
     let prep = prepare_publish(store, main, ask)?;
-    let (added, reopened, promoted) = match store.write(|db| commit_publish(db, &prep)) {
+    let (added, promoted) = match store.write(|db| commit_publish(db, &prep)) {
         Ok(res) => res,
         Err(error) => {
             if prep.created_ref {
@@ -111,7 +109,7 @@ pub(crate) fn publish(store: &Store, main: &str, ask: PublishAsk<'_>) -> Result<
             return Err(error);
         }
     };
-    after_publish(store, &prep.change, added, reopened, promoted);
+    after_publish(store, &prep.change, added, promoted);
     test_pause("publish_after_refresh");
     let required = queue::required_checks(store)?;
     let mut fresh = one_change_in(&store.db, &prep.change, &With::status_like(), &required)?;
@@ -159,10 +157,10 @@ fn prepare_publish(store: &Store, main: &str, ask: PublishAsk<'_>) -> Result<Pre
         };
         labels.insert(k.to_string(), json!(v));
     }
-    // Reject already-closed changes before writing a version ref unless `reopen: true`.
-    if !ask.reopen
-        && one::<String>(&store.db, "SELECT state FROM changes WHERE id=?1", [change])?
-            .is_some_and(|s| s != "open")
+    // Reject already-closed changes before writing a version ref so a stale
+    // caller does not leave an orphan `refs/aigit/v/<change>/<commit>` behind.
+    if one::<String>(&store.db, "SELECT state FROM changes WHERE id=?1", [change])?
+        .is_some_and(|s| s != "open")
     {
         return err("closed", "这个改动已经关闭，不能再发布版本");
     }
@@ -187,7 +185,6 @@ fn prepare_publish(store: &Store, main: &str, ask: PublishAsk<'_>) -> Result<Pre
         title: ask.title.map(str::to_string),
         dir: ask.dir.cloned(),
         head: ask.head.filter(|h| !h.is_empty()).map(str::to_string),
-        reopen: ask.reopen,
         version_ref,
         created_ref,
     })
@@ -198,7 +195,7 @@ fn upsert_change_for_publish(
     p: &PreparedPublish,
     who_json: &Value,
     now_ts: i64,
-) -> Result<bool> {
+) -> Result<()> {
     let change = p.change.as_str();
     let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
     let dir_field = |k: &str| {
@@ -238,14 +235,12 @@ fn upsert_change_for_publish(
                 json!({"title": shown_title, "name": p.who.name, "who": who_json}),
             )?;
         }
-        Some(st) if st == "open" || p.reopen => {
-            let was_closed = st != "open";
+        Some("open") => {
             let new_title = p.title.as_deref().filter(|t| !t.is_empty());
             if p.dir.is_some() {
                 db.prepare_cached(
                     "UPDATE changes
-                     SET state='open', closed=NULL, close_reason=NULL,
-                         title=COALESCE(?2, title), name=?3,
+                     SET title=COALESCE(?2, title), name=?3,
                          time=?4, machine=?5, path=?6, dir_id=?7, git_dir=?8, attached=1
                      WHERE id=?1",
                 )?
@@ -259,14 +254,6 @@ fn upsert_change_for_publish(
                     dir_field("id"),
                     dir_field("git_dir"),
                 ])?;
-            } else if was_closed {
-                db.prepare_cached(
-                    "UPDATE changes
-                     SET state='open', closed=NULL, close_reason=NULL,
-                         title=COALESCE(?2, title), name=?3
-                     WHERE id=?1",
-                )?
-                .execute(params![change, new_title, p.who.name.as_str()])?;
             } else if let Some(t) = new_title {
                 db.execute(
                     "UPDATE changes SET title=?2, name=?3 WHERE id=?1",
@@ -278,16 +265,15 @@ fn upsert_change_for_publish(
                     [change, p.who.name.as_str()],
                 )?;
             }
-            return Ok(was_closed);
         }
         Some(_) => return err("closed", "这个改动已经关闭，不能再发布版本"),
     }
-    Ok(false)
+    Ok(())
 }
 
 /// Phase 2 of `publish`: pure-SQLite write transaction recording the version.
-/// Returns `(added, reopened, promoted_pending)`.
-fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<(bool, bool, bool)> {
+/// Returns `(added, promoted_pending)`.
+fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<(bool, bool)> {
     let change = p.change.as_str();
     let sql = "SELECT change_id FROM versions WHERE commit_sha=?1";
     if let Some(owner) = one::<String>(db, sql, [&p.commit])? {
@@ -295,19 +281,8 @@ fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<(bool, bool, b
             return err("invalid", "这个提交已经是另一个改动的版本");
         }
         let state: Option<String> = one(db, "SELECT state FROM changes WHERE id=?1", [change])?;
-        let was_closed = state.as_deref() != Some("open");
-        if was_closed {
-            if !p.reopen {
-                return err("closed", "这个改动已经关闭，不能再发布版本");
-            }
-            let new_title = p.title.as_deref().filter(|t| !t.is_empty());
-            db.prepare_cached(
-                "UPDATE changes
-                 SET state='open', closed=NULL, close_reason=NULL,
-                     title=COALESCE(?2, title)
-                 WHERE id=?1",
-            )?
-            .execute(params![change, new_title])?;
+        if state.as_deref() != Some("open") {
+            return err("closed", "这个改动已经关闭，不能再发布版本");
         }
         if let Some(head) = p.head.as_deref() {
             db.execute(
@@ -317,14 +292,11 @@ fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<(bool, bool, b
             )?;
         }
         note_origin(db, change, p.dir.as_ref())?;
-        if was_closed {
-            mark_stale(db, change)?;
-        }
-        return Ok((false, was_closed, false));
+        return Ok((false, false));
     }
     let who_json = p.who.to_json();
     let now_ts = now();
-    let reopened = upsert_change_for_publish(db, p, &who_json, now_ts)?;
+    upsert_change_for_publish(db, p, &who_json, now_ts)?;
     let latest = latest_version(db, change)?;
     if let Some(expected) = &p.expect_latest {
         let actual = latest.as_ref().map(|l| l.version.as_str());
@@ -364,19 +336,16 @@ fn commit_publish(db: &Connection, p: &PreparedPublish) -> Result<(bool, bool, b
         json!({"version": p.commit, "seq": seq, "base": p.base, "tree": p.tree, "who": who_json}),
     )?;
     let promoted = crate::store::landings::promote_on_publish(db, change, &p.commit)?;
-    crate::store::refresh_trunk_guard(db, promoted)?;
     mark_stale(db, if promoted { "" } else { change })?;
-    Ok((true, reopened, promoted))
+    Ok((true, promoted))
 }
 
 /// Phase 3 of `publish`: advisory conflict refresh outside SQLite's write lock.
-fn after_publish(store: &Store, change: &str, added: bool, reopened: bool, promoted: bool) {
-    if !added && !reopened {
+fn after_publish(store: &Store, change: &str, added: bool, promoted: bool) {
+    if !added {
         return;
     }
-    if added {
-        failpoint("after_version");
-    }
+    failpoint("after_version");
     let scope = (!promoted).then_some(change);
     if let Err(error) = conflict::refresh(store, scope) {
         store.note_refresh_error(error);
@@ -412,20 +381,12 @@ pub(crate) fn close_change(
     change_prefix: &str,
     reason: &str,
     expect_not_queued: bool,
-    expect_not_landed: bool,
     cur_main: &str,
 ) -> Result<LockedOutcome> {
     let required = queue::required_checks(store)?;
     let change = resolve(&store.db, change_prefix)?;
     let (out, canceled) = store.write(|db| {
-        let canceled = commit_close(
-            db,
-            &change,
-            reason,
-            expect_not_queued,
-            expect_not_landed,
-            cur_main,
-        )?;
+        let canceled = commit_close(db, &change, reason, expect_not_queued, cur_main)?;
         let out = one_change_in(db, &change, &With::status_like(), &required)?;
         Ok((out, canceled))
     })?;
@@ -441,7 +402,6 @@ fn commit_close(
     change: &str,
     reason: &str,
     expect_not_queued: bool,
-    expect_not_landed: bool,
     cur_main: &str,
 ) -> Result<Vec<i64>> {
     if expect_not_queued
@@ -456,13 +416,6 @@ fn commit_close(
             "queued",
             json!(true),
             "这个改动还有没结束的落地请求，未关闭",
-        ));
-    }
-    if expect_not_landed && crate::store::landings::change_has_any_live_landing(db, change)? {
-        return Err(crate::request::expect::changed(
-            "landed",
-            json!(true),
-            "这个改动在主干上还有生效的落地，未关闭",
         ));
     }
     let n = db.execute(

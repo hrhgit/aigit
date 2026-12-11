@@ -1,5 +1,5 @@
 //! Trust-invalidation fallbacks and crash recovery for `publish --path`
-//! (docs/core/acceptance.md #79, #80).
+//! (docs/core/acceptance/README.md #79, #80).
 mod common;
 
 use common::Lab;
@@ -371,7 +371,10 @@ fn path_publish_on_directory_drops_files_ignored_by_hidden_or_external_rules() {
         !listed.lines().any(|p| p == "sub/local.tmp"),
         "self-ignoring sub/.gitignore must drop sub/local.tmp: {listed}"
     );
+}
 
+#[test]
+fn path_publish_on_directory_rechecks_external_excludes_and_forced_files() {
     // Case C (L14): root `.gitignore`, `.git/info/exclude`, and `core.excludesFile`.
     let lab = Lab::new("paths-l14-external-rules");
     let w = lab.connect("w");

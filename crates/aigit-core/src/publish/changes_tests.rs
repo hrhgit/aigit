@@ -50,7 +50,8 @@ fn changes_query_plans_use_indexes_without_table_scans() {
             "WHERE c.attached=1 AND c.machine='m1' AND c.state='open' AND c.dir_id='d1' ORDER BY c.created, c.id",
         ));
         assert!(
-            attached_dir.contains("origins_attached") && !attached_dir.contains("SCAN "),
+            (attached_dir.contains("origins_attached") || attached_dir.contains("changes_dir"))
+                && !attached_dir.contains("SCAN "),
             "unexpected plan in attached+dir_id: {attached_dir}"
         );
 

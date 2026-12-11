@@ -1,5 +1,5 @@
 //! What plugins wrote on main's commits, shown by `status`
-//! (docs/core/acceptance.md #156).
+//! (docs/core/acceptance/README.md #156).
 mod common;
 
 use common::Lab;

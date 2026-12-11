@@ -1,4 +1,4 @@
-//! Additional format 1 -> format 2 upgrade cases (post-upgrade operations,
+//! Additional format 1 -> format 3 upgrade cases (post-upgrade operations,
 //! refusal/rollback paths, interrupted recovery, and K-16/K-08).
 use crate::common::{Lab, write_exec};
 use crate::{Fixture, cli_db_map, db_snapshot};
@@ -129,11 +129,11 @@ fn upgrade_refuses_active_queue_held_lock_and_invalid_centers() {
     );
     drop(lock_file);
 
-    // Format 3 refused without touching DB; uninitialized repo refused cleanly.
+    // Unknown format refused without touching DB; uninitialized repo refused cleanly.
     let fx3 = Fixture::unpack("upgrade-bad-format");
     Connection::open(fx3.lab.data().join("state.db"))
         .unwrap()
-        .execute("UPDATE meta SET value='3' WHERE key='format'", [])
+        .execute("UPDATE meta SET value='9' WHERE key='format'", [])
         .unwrap();
     let bad_fmt = fx3.lab.run(
         &fx3.lab.repo(),
@@ -308,8 +308,8 @@ fn interrupted_upgrade_after_steps_2_3_4_recovers_to_identical_state() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(mid_fmt == "2", expect_f2_mid, "{fp}");
-        // R-25: once `format=2` is committed (`upgrade_after_db`), obsolete hook
+        assert_eq!(mid_fmt == "3", expect_f2_mid, "{fp}");
+        // R-25: once `format=3` is committed (`upgrade_after_db`), obsolete hook
         // and retired local configs are already gone even without re-running `--upgrade`.
         if expect_f2_mid {
             assert!(
@@ -326,7 +326,7 @@ fn interrupted_upgrade_after_steps_2_3_4_recovers_to_identical_state() {
         }
 
         let resumed = fx.lab.quiet(&repo, &["init", "--upgrade"]);
-        assert_eq!(resumed["to"], 2);
+        assert_eq!(resumed["to"], 3);
         assert!(!repo.join(".git/hooks/reference-transaction").exists());
         assert_eq!(
             fx.lab
@@ -500,7 +500,7 @@ fn r20_failed_validation_and_interrupted_retry_never_leave_stale_cli_meta() {
             .unwrap();
     }
     let resumed = fx.lab.quiet(&repo, &["init", "--upgrade"]);
-    assert_eq!(resumed["to"], 2);
+    assert_eq!(resumed["to"], 3);
     let cli = cli_db_map(&data);
     assert_eq!(cli.get("event_seen:echo").map(String::as_str), Some("99"));
     assert!(
@@ -542,11 +542,24 @@ fn r45_dry_run_with_nonempty_wal_and_missing_shm_creates_no_repo_shm() {
 
     let dry = fx.lab.quiet(&repo, &["init", "--upgrade", "--dry-run"]);
     assert_eq!(dry["dry_run"], true);
-    assert_eq!(dry["to"], 2);
+    assert_eq!(dry["to"], 3);
     assert!(
         !shm.exists(),
         "R-45: --dry-run must not create state.db-shm in .git/aigit/"
     );
     assert_eq!(std::fs::read(data.join("state.db")).unwrap(), before_db);
     assert_eq!(std::fs::read(&wal).unwrap(), before_wal);
+
+    let upgraded = fx.lab.quiet(&repo, &["init", "--upgrade"]);
+    assert_eq!(upgraded["to"], 3);
+    assert_eq!(cli_db_map(&data)["event_seen:echo"], "77");
+    let backup = Connection::open(data.join("state.db.format1")).unwrap();
+    let saved: String = backup
+        .query_row(
+            "SELECT value FROM meta WHERE key='event_seen:echo'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(saved, "77");
 }

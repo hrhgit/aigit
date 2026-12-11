@@ -361,11 +361,13 @@ fn scenario3_landing_before_version_matches_version_first() {
     );
     assert_eq!(view_a.json["changes"][1]["landing_count"], 0);
     assert!(view_a.json["changes"][1]["landings"][0]["reverted"].is_string());
-    assert_eq!(
-        landing_event_set(&p.a),
-        landing_event_set(&c),
-        "event streams must match"
-    );
+    // Versions that are already known report both first-parent steps. A version
+    // first published after its revert has no live landing to announce.
+    let mut expected = landing_event_set(&p.a);
+    let l2 = p.b.git(&p.b.repo(), &["rev-parse", &format!("{}^", f.r2)]);
+    expected.insert(("landed".into(), f.ch2.clone(), l2));
+    expected.insert(("reverted".into(), f.ch2.clone(), f.r2.clone()));
+    assert_eq!(expected, landing_event_set(&c));
 }
 
 // 197. Scenario 6: `advance(shared: true)` edge cases:

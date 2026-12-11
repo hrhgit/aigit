@@ -8,7 +8,7 @@
 
 协议号现为 `2`（顶层必填 `"protocol": 2`，不留旧别名）。命令行经 `aigit request` 原样转发请求给内核：发请求前不做命令行自己的顺手动作（不对齐 `main` 分支、不关已消失目录的改动、不登记事件游标）；回答外层由 `aigit request` 补上 `protocol: 2` 和 `ok: true`（出错时 `ok: false`），并仅为 `main` 补 `mirror`、为 `changes` 补 `dir.gone`（`advance` 推进主干后与 `enqueue`/`verdict` 一致，由命令收尾按需在后台拉起 `aigit queue run` 对齐 `main` 分支，不做同步对齐）。
 
-所有请求在顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选的 `warnings`（字符串数组）；没有时不带此键。不认识的顶层参数（含写请求传 `on_disk`、读请求传 `expect`）、不认识的 `with`/`expect`/`changes.events`/`publish.dir`/`who` 键，以及全部顶层与嵌套对象参数的类型不对，均在打开中心前由 `request::check` 统一报 `usage`（`message` 点出键名与要求的类型）。新增或删改任何接口前先过 `AGENTS.md` 的三问；命令行和内核的固定边界记在 `../../core/kernel-line.md`。测试 `crates/aigit/tests/kernel_interface.rs` 自动核对下表的请求 `op` 与 `aigit.*` 配置键和代码一致。
+所有请求在顺手重算冲突等环节出了不挡路的错时，回答顶层附带可选的 `warnings`（字符串数组）；没有时不带此键。不认识的顶层参数（含写请求传 `on_disk`、读请求传 `expect`）、不认识的 `with`/`expect`/`changes.events`/`publish.dir`/`who` 键，以及全部顶层与嵌套对象参数的类型不对，均在打开中心前由 `request::check` 统一报 `usage`（`message` 点出键名与要求的类型）。新增或删改任何接口前先过 `AGENTS.md` 的三问；命令行和内核的固定边界记在 `../../core/kernel-line.md`。测试 `crates/aigit/tests/kernel_interface.rs` 核对请求参数、条件、明细、请求错码、事件种类、主要回答字段和配置读取方。
 
 ## 各页
 
@@ -80,3 +80,5 @@
 - `Aigit-Revert`：撤回提交或退回提交撤回的落地提交号，单个撤回提交核对主干时按 `landing` 把排着的本机撤回条目记成 `landed`。
 - `Aigit-Rollback`、`Aigit-Rollback-Upto`：退回提交的目标提交（`to`）与排队时定下的主干提交（`upto`）；两行同时存在时，核对主干按 `(to, upto)` 把排着的本机退回条目记成 `landed`。
 - `op: "advance"` 未带 `shared: true` 时一律拒绝携带以上五种说明行的外来提交（错码 `landing_outside`，`data: {"commits","main"}`）；带 `shared: true` 时不拒收，由核对主干按够得着的历史认落地。
+
+同时含多种说明行或识别字段有空值的提交计为外来。退回的 `Aigit-Revert` 行列出它撤去的落地提交。

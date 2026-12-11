@@ -139,7 +139,6 @@ pub(super) fn execute_unlocked(
                 title: a.text("title"),
                 dir: req.get("dir").filter(|v| v.is_object()),
                 head: a.text("head"),
-                reopen: a.flag("reopen"),
             };
             Ok((publish::publish(store, main, ask)?, false))
         }
@@ -155,6 +154,7 @@ pub(super) fn execute_locked(
     req: &Value,
     cur_main: &mut String,
     main_moved: &mut bool,
+    prepared: Option<crate::advance::PreparedRange>,
 ) -> Result<LockedOutcome> {
     let a = Args(req);
     match op {
@@ -165,17 +165,11 @@ pub(super) fn execute_locked(
                 Some(false) => true,
                 Some(true) => return err("usage", "close 的 expect.queued 只认 false"),
             };
-            let expect_not_landed = match exp.opt_bool("landed") {
-                None => false,
-                Some(false) => true,
-                Some(true) => return err("usage", "close 的 expect.landed 只认 false"),
-            };
             publish::close_change(
                 store,
                 a.need("change")?,
                 a.text("reason").unwrap_or("closed"),
                 expect_not_queued,
-                expect_not_landed,
                 cur_main,
             )
         }
@@ -195,7 +189,7 @@ pub(super) fn execute_locked(
                 message: a.text("message"),
                 who: opt_who(req)?,
             };
-            crate::advance::advance(store, &ask, cur_main, main_moved)
+            crate::advance::advance(store, &ask, prepared, cur_main, main_moved)
         }
         other => err("usage", format!("不认识的请求：{other}")),
     }
@@ -224,39 +218,26 @@ fn dispatch_enqueue(
             "enqueue 请求里 change/version、revert、to 只能写一种",
         );
     }
+    // A field the chosen kind does not use is refused, not dropped (M-24):
+    // a landing is the version author's, and only a landing counts files.
+    if has_land && present("who") {
+        return err("usage", "落地请求不带 who：落地记的是这一版的作者");
+    }
+    if !has_land && present("files") {
+        return err("usage", "撤回和退回请求不带 files");
+    }
     let message = a.text("message").unwrap_or("");
-    let intent = match a.text("intent") {
-        None => None,
-        Some("retry") => Some("retry"),
-        Some(other) => {
-            return err(
-                "usage",
-                format!("enqueue 的 intent 只认 retry，不认 {other:?}"),
-            );
-        }
-    };
     if has_to {
         let Some(exp_main) = Expect::of(req).str("main") else {
             return err("usage", "退回请求必须带 expect.main");
         };
         let to = a.need("to")?;
-        return queue::enqueue_rollback(
-            store,
-            to,
-            exp_main,
-            message,
-            intent,
-            opt_who(req)?,
-            cur_main,
-        );
+        return queue::enqueue_rollback(store, to, exp_main, message, opt_who(req)?, cur_main);
     }
     Expect::reject_any(req)?;
     if has_revert {
         let landing = a.need("revert")?;
-        return queue::enqueue_revert(store, landing, message, intent, opt_who(req)?, cur_main);
-    }
-    if intent.is_some() {
-        return err("usage", "enqueue 落一版不支持 intent，只在撤回或退回时用");
+        return queue::enqueue_revert(store, landing, message, opt_who(req)?, cur_main);
     }
     let change = a.need("change")?;
     let version = a.need("version")?;

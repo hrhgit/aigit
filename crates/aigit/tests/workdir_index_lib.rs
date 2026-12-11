@@ -2,7 +2,7 @@
 //! (`AIGIT_NO_LIB`), leave the same files, indexes and history: what the
 //! library does in the process instead of a git (the tree of the
 //! directory's own index, docs/core/performance/write-tree.md) changes nothing.
-//! docs/core/acceptance.md #25.
+//! docs/core/acceptance/README.md #25.
 mod common;
 
 use common::{Lab, MAIN, landed, strings};

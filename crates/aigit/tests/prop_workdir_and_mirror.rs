@@ -3,7 +3,7 @@
 //! 分支、`AIGIT_NESTED` 与主检出钩子（B13）；转给插件的 `--json` 与新登记插件的起点（B15）；
 //! 后台插件不占命令的输出管道（B25）。
 //! 依据 docs/core/workdir.md、merge.md“断电之后”、main-branch.md、plugins.md 与
-//! docs/core/acceptance.md #52, #79, #81。
+//! docs/core/acceptance/README.md #52, #79, #81。
 
 mod common;
 

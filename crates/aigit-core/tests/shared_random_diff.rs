@@ -76,13 +76,11 @@ impl Center {
     }
 }
 
-type TrunkSnapRow = (String, String, String, Option<String>, Option<String>);
+type TrunkSnapRow = (String, String, String, Option<String>);
 
 #[derive(Debug, PartialEq, Eq)]
 struct Snap {
     trunk: Vec<TrunkSnapRow>,
-    landings: Vec<(String, String, String)>,
-    reverted: Vec<(String, String)>,
     changes: BTreeMap<String, Value>,
 }
 
@@ -90,27 +88,11 @@ fn snapshot(center: &Center) -> Snap {
     let db = Connection::open(center.store.dir.join("state.db")).unwrap();
     let trunk = db
         .prepare(
-            "SELECT main_commit, change_id, version, reverted_by, reverted_intent
+            "SELECT main_commit, change_id, version, reverted_by
              FROM trunk_landings ORDER BY step_no, batch_ord, main_commit",
         )
         .unwrap()
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let landings = db
-        .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY change_id, rowid")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let reverted = db
-        .prepare("SELECT landing, main_commit FROM reverted ORDER BY landing, main_commit")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect();
@@ -131,12 +113,7 @@ fn snapshot(center: &Center) -> Snap {
             }),
         );
     }
-    Snap {
-        trunk,
-        landings,
-        reverted,
-        changes,
-    }
+    Snap { trunk, changes }
 }
 
 fn assert_watermark_rebuild_eq(center: &Center, ctx: &str) {
@@ -148,7 +125,7 @@ fn assert_watermark_rebuild_eq(center: &Center, ctx: &str) {
     {
         let db = Connection::open(center.store.dir.join("state.db")).unwrap();
         db.execute_batch(
-            "DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step', 'trunk_guard');",
+            "DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step');",
         )
         .unwrap();
     }
@@ -171,10 +148,8 @@ fn assert_wipe_rebuild_eq(center: &Center, ctx: &str) {
     {
         let db = Connection::open(center.store.dir.join("state.db")).unwrap();
         db.execute_batch(
-            "DELETE FROM landings;
-             DELETE FROM reverted;
-             DELETE FROM trunk_landings;
-             DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step', 'trunk_guard');",
+            "DELETE FROM trunk_landings;
+             DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step');",
         )
         .unwrap();
     }
@@ -320,20 +295,13 @@ fn run_one_step(rng: &mut Rng, a: &mut Center, b: &mut Center, ctx: &mut SimCtx,
             if !ctx.landing_commits.is_empty() {
                 let c = if who == 0 { a } else { b };
                 let target = &ctx.landing_commits[rng.pick(ctx.landing_commits.len())];
-                let mut body = json!({"op": "enqueue", "revert": target});
-                if rng.pick(3) == 0 {
-                    body["intent"] = json!("retry");
-                }
-                let _ = try_req(&c.store, body);
+                let _ = try_req(&c.store, json!({"op": "enqueue", "revert": target}));
             }
         }
         3 => {
             let c = if who == 0 { a } else { b };
             let cur = c.main();
-            let mut body = json!({"op": "enqueue", "to": ctx.base, "expect": {"main": cur}});
-            if rng.pick(3) == 0 {
-                body["intent"] = json!("retry");
-            }
+            let body = json!({"op": "enqueue", "to": ctx.base, "expect": {"main": cur}});
             let _ = try_req(&c.store, body);
         }
         4 => {
@@ -390,101 +358,9 @@ fn run_one_step(rng: &mut Rng, a: &mut Center, b: &mut Center, ctx: &mut SimCtx,
     }
 }
 
-fn assert_fresh_centers_parity(
-    a: &Center,
-    final_tip: &str,
-    a_live: &BTreeMap<String, (String, String)>,
-    seed: u64,
-) {
-    // Fresh center 1 (version-first, one-shot advance): publish A's known versions in same seq order.
-    let mut fresh = clone_fresh_center(&format!("rdiff-{seed}-fresh"), &a.repo);
-    for (ch, ver) in &a.pub_order {
-        let rname = format!("refs/aigit/v/{ch}/{ver}");
-        fresh.fetch_from(a, &rname, &rname);
-        fresh.publish_if_needed(ch, ver);
-    }
-    fresh.fetch_from(a, MAIN, "refs/remotes/peer/final");
-    req(
-        &fresh.store,
-        json!({"op": "advance", "commit": final_tip, "shared": true}),
-    );
-    assert_eq!(snapshot(a), snapshot(&fresh), "seed={seed}: A != fresh");
-    let fresh_live = fold_events(&fresh, &format!("seed={seed} fresh"));
-    assert_eq!(
-        a_live, &fresh_live,
-        "seed={seed}: A folded events != fresh one-shot"
-    );
-    let fresh_revs = req(&fresh.store, json!({"op": "events", "since": 0}))["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["kind"] == "reverted")
-        .count();
-    assert_eq!(
-        fresh_revs, 0,
-        "seed={seed}: fresh one-shot must emit 0 reverted events"
-    );
-
-    // Fresh center 2 (landing-first, reversed out-of-order publish).
-    let mut late = clone_fresh_center(&format!("rdiff-{seed}-late"), &a.repo);
-    late.fetch_from(a, MAIN, "refs/remotes/peer/final");
-    req(
-        &late.store,
-        json!({"op": "advance", "commit": final_tip, "shared": true}),
-    );
-    for (ch, ver) in a.pub_order.iter().rev() {
-        let rname = format!("refs/aigit/v/{ch}/{ver}");
-        late.fetch_from(a, &rname, &rname);
-        late.publish_if_needed(ch, ver);
-    }
-    let (sa, sl) = (snapshot(a), snapshot(&late));
-    assert_eq!(sa.trunk, sl.trunk, "seed={seed}: trunk != late");
-    assert_eq!(
-        sa.landings, sl.landings,
-        "seed={seed}: landings order != late"
-    );
-    assert_eq!(sa.reverted, sl.reverted, "seed={seed}: reverted != late");
-    for (ch, ca) in &sa.changes {
-        let cl = &sl.changes[ch];
-        assert_eq!(ca["landing_count"], cl["landing_count"], "seed={seed} {ch}");
-        assert_eq!(ca["last_landing"], cl["last_landing"], "seed={seed} {ch}");
-        assert_eq!(ca["landings"], cl["landings"], "seed={seed} {ch}");
-    }
-    assert_eq!(a_live, &fold_events(&late, &format!("seed={seed} late")));
-
-    // Fresh center 3 (R-02): initialized directly on `final_tip` BEFORE publishing versions.
-    let pre_repo = Repo::new(&format!("rdiff-{seed}-preinit"));
-    pre_repo.git(&[
-        "fetch",
-        "-q",
-        a.repo.dir().to_str().unwrap(),
-        &format!("{MAIN}:refs/remotes/a/main"),
-    ]);
-    pre_repo.git(&["checkout", "-q", "-B", "main", "refs/remotes/a/main"]);
-    let pre_store =
-        Store::init(&pre_repo.dir().join(".git"), &pre_repo.dir(), Some("main")).unwrap();
-    let mut pre = Center {
-        repo: pre_repo,
-        store: pre_store,
-        published: BTreeSet::new(),
-        pub_order: Vec::new(),
-    };
-    assert_eq!(
-        req(&pre.store, json!({"op": "events", "since": 0}))["events"]
-            .as_array()
-            .unwrap()
-            .len(),
-        0,
-        "seed={seed}: fresh init on preexisting history must emit 0 events"
-    );
-    for (ch, ver) in &a.pub_order {
-        let rname = format!("refs/aigit/v/{ch}/{ver}");
-        pre.fetch_from(a, &rname, &rname);
-        pre.publish_if_needed(ch, ver);
-    }
-    assert_eq!(snapshot(a), snapshot(&pre), "seed={seed}: A != preinit");
-    assert_eq!(a_live, &fold_events(&pre, &format!("seed={seed} preinit")));
-}
+#[path = "shared_random_diff/replay.rs"]
+mod replay;
+use replay::assert_fresh_centers_parity;
 
 fn converge_and_verify(a: &mut Center, b: &mut Center, ctx: &SimCtx) {
     let seed = ctx.seed;

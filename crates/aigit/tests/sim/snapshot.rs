@@ -54,14 +54,24 @@ pub fn capture_recovery_snapshot(
     let db = Connection::open(lab.data().join("state.db")).expect("open state.db");
 
     let landings = db
-        .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY main_commit")
+        .prepare(
+            "SELECT tl.main_commit, tl.change_id, tl.version
+             FROM trunk_landings tl
+             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             ORDER BY tl.main_commit",
+        )
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .unwrap()
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     let reverted = db
-        .prepare("SELECT landing, main_commit FROM reverted ORDER BY landing")
+        .prepare(
+            "SELECT tl.main_commit, tl.reverted_by
+             FROM trunk_landings tl
+             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             WHERE tl.reverted_by IS NOT NULL ORDER BY tl.main_commit",
+        )
         .unwrap()
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
         .unwrap()

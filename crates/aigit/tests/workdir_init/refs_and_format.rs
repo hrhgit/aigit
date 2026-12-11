@@ -155,8 +155,8 @@ fn connect_emits_dir_connected_event_with_fields() {
     assert!(ev_text.contains("aigit/custom"), "{ev_text}");
 }
 
-// Transitional format 1 refusal check (removed together with `upgrade.rs`
-// once `/srv/aigit` is on format 2 + one stable release).
+// Transitional format 1 refusal check (removed together with `upgrade/`
+// once `/srv/aigit` is on format 3 + one stable release).
 #[test]
 fn cli_status_and_init_refuse_format_1_without_touching_db() {
     let lab = Lab::empty("cli-format-1");

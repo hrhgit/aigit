@@ -439,3 +439,7 @@ fn extractor_detects_added_ops_and_configs_and_ignores_tests_and_comments() {
         }
     );
 }
+
+mod common;
+#[path = "kernel_interface/contract.rs"]
+mod contract;

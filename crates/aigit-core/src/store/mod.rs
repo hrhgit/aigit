@@ -6,14 +6,13 @@ mod db;
 mod history;
 mod history_diff;
 pub(crate) mod landings;
-mod landings_legacy;
 mod origins;
 mod reconcile;
 mod reconcile_verify;
 mod schema;
 mod trunk_step;
-// Transitional format 1 -> 2 upgrade module: remove once /srv/aigit has
-// switched to format 2 and one stable release has been cut afterward.
+// Transitional format 1/2 -> 3 upgrade module: remove once /srv/aigit has
+// switched to format 3 and one stable release has been cut afterward.
 pub(crate) mod upgrade;
 
 pub(crate) use crate::git::MAIN;
@@ -22,7 +21,7 @@ pub(crate) use db::{
     column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
 };
 pub(crate) use origins::origin_json;
-pub(crate) use reconcile::{TRUNK_MAIN, TRUNK_STEP, refresh_trunk_guard};
+pub(crate) use reconcile::TRUNK_MAIN;
 #[cfg(test)]
 pub(crate) use schema::SCHEMA;
 pub(crate) use schema::schema_mark;

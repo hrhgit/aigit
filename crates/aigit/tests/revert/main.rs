@@ -1,5 +1,5 @@
 //! Taking one landing back out of main (docs/core/merge.md, "撤回一次落地";
-//! docs/core/acceptance.md #94-#100, #119-#121).
+//! docs/core/acceptance/README.md #94-#100, #119-#121).
 #[path = "../common/mod.rs"]
 mod common;
 mod to;

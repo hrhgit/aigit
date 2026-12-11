@@ -5,11 +5,11 @@ import AigitFormal.Multi.Ancestry
 
 Recognizes landings, reverts, multi-target rollbacks, human commits, and pending sync-reverts
 purely from the commit DAG (`docs/plugins/multi-machine.md`, `docs/multi/trunk.md`,
-`crates/aigit-core/src/store/history_batch.rs`):
+`crates/aigit-core/src/store/trunk_step.rs`):
 
 * `commitRevertTargets` unifies `.revert`, `.rollback` (multiple `Aigit-Revert` trailers),
   and forged `.git` revert trailers.
-* `liveVersionStep` matches `crates/aigit-core/src/store/history_batch.rs`: requires revert
+* `liveVersionStep` matches `crates/aigit-core/src/store/trunk_step.rs`: requires revert
   targets to be reachable in trunk history up to the batch, ignores duplicate reverts of
   already-reverted earlier-batch landings, cancels in-batch pairs without touching earlier live
   landings, and gives `hasNetLiveLand` priority over `hasRevertingCommit`.
@@ -114,7 +114,7 @@ def prevCommitLive (d : Dag) (prev? : Option CommitId) (t : CommitId) : Bool :=
   | some prev => isCommitLive d prev t
 
 /-- Whether revert target `t` is valid for `(ch, ver)` in the batch `newCs` after `prev?`
-(`crates/aigit-core/src/store/history_batch.rs`): `t` is a landing of `(ch, ver)` that is either
+(`crates/aigit-core/src/store/trunk_step.rs`): `t` is a landing of `(ch, ver)` that is either
 in this batch (`newCs`) or was commit-live in `prev` (reachable in an earlier batch and not yet
 reverted before this batch). -/
 def validBatchRevertTarget (d : Dag) (prev? : Option CommitId) (newCs : List CommitId)
@@ -123,7 +123,7 @@ def validBatchRevertTarget (d : Dag) (prev? : Option CommitId) (newCs : List Com
   (newCs.contains t || prevCommitLive d prev? t)
 
 /-- Single first-parent-step transition for whether `(ch, ver)` is live-landed, matching
-`crates/aigit-core/src/store/history_batch.rs`. -/
+`crates/aigit-core/src/store/trunk_step.rs`. -/
 def liveVersionStep (naive : Bool) (d : Dag) (ch : ChangeId) (ver : CommitId)
     (state : Option CommitId × Bool) (cur : CommitId) : Option CommitId × Bool :=
   let (prev?, isLive) := state

@@ -388,7 +388,7 @@ fn upgrade_accepts_canceled_closed_pair() {
     assert_eq!(
         report["unmapped"],
         json!([]),
-        "format-1 ('canceled','closed') must be recognized as valid format-2 pair: {report}"
+        "format-1 ('canceled','closed') must be recognized as a valid current pair: {report}"
     );
 }
 

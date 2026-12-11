@@ -127,31 +127,38 @@ fn versions_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
     Ok(list)
 }
 
-fn format_landings(rows_list: Vec<landings::ChangeLandingRow>) -> Vec<Value> {
-    let mut out = Vec::with_capacity(rows_list.len());
-    for (version, main_commit, reverted, reverted_intent, name, email, mach, mid, agent, head) in
-        rows_list
-    {
-        let who = opt_who((name, email, mach, mid, agent)).map(|w| w.to_json());
-        let live = reverted.is_none();
-        let mut obj = json!({
-            "version": version,
-            "main_commit": main_commit,
-            "live": live,
-            "reverted": reverted,
-            "who": who,
-            "head": head,
-        });
-        if let Some(intent) = reverted_intent {
-            obj["reverted_intent"] = json!(intent);
-        }
-        out.push(obj);
+fn attach_landings(db: &Connection, items: &mut [Value], with: &With) -> Result<()> {
+    if !with.landings {
+        return Ok(());
     }
-    out
-}
-
-fn landings_of(db: &Connection, change: &str) -> Result<Vec<Value>> {
-    Ok(format_landings(landings::change_landings_list(db, change)?))
+    let ids: BTreeSet<&str> = items
+        .iter()
+        .filter(|i| i["ok"] != false)
+        .filter_map(|i| i["id"].as_str())
+        .collect();
+    let ids: Vec<_> = ids.into_iter().collect();
+    let rows = landings::batch_change_landings(db, &ids)?;
+    for item in items.iter_mut().filter(|i| i["ok"] != false) {
+        let list: Vec<Value> = item["id"]
+            .as_str()
+            .and_then(|id| rows.get(id))
+            .into_iter()
+            .flatten()
+            .map(|(version, main_commit, reverted, n, e, m, mid, a, head)| {
+                let who = opt_who((n.clone(), e.clone(), m.clone(), mid.clone(), a.clone()));
+                json!({
+                    "version": version,
+                    "main_commit": main_commit,
+                    "live": reverted.is_none(),
+                    "reverted": reverted,
+                    "who": who.map(|w| w.to_json()),
+                    "head": head,
+                })
+            })
+            .collect();
+        item["landings"] = Value::Array(list);
+    }
+    Ok(())
 }
 
 fn finalize_item(
@@ -161,20 +168,12 @@ fn finalize_item(
     active_queue: ActiveQueueRef,
     with: &With,
     required: &[String],
-    preloaded_landings: Option<Vec<landings::ChangeLandingRow>>,
 ) -> Result<()> {
     if with.versions {
         item["versions"] = json!(versions_of(db, change)?);
     }
     if with.conflicts {
         item["conflicts"] = json!(conflicts_of(db, change)?);
-    }
-    if with.landings {
-        let list = match preloaded_landings {
-            Some(rows_list) => format_landings(rows_list),
-            None => landings_of(db, change)?,
-        };
-        item["landings"] = json!(list);
     }
     if with.queue {
         let entry = queue::last_entry(db, change, required)?;
@@ -285,7 +284,7 @@ fn fetch_one_by_id(
         let out = json!({"id": asked, "ok": false, "error": "not_found", "message": format!("没有改动 {change}")});
         return Ok((Some(out), None));
     };
-    finalize_item(db, &mut item, &change, active_queue, with, required, None)?;
+    finalize_item(db, &mut item, &change, active_queue, with, required)?;
     item["ok"] = json!(true);
     Ok((Some(item), Some(change)))
 }
@@ -296,26 +295,13 @@ fn finalize_rows(
     with: &With,
     required: &[String],
 ) -> Result<Vec<Value>> {
-    let needs_extra = with.versions || with.conflicts || with.landings || with.queue;
-    // Batch-load `landings` for all returned changes in one chunked SQL query (`revfixrev` R37).
-    let mut landings_map = if with.landings && !rows_list.is_empty() {
-        let ids: Vec<&str> = rows_list
-            .iter()
-            .filter_map(|(item, _)| item["id"].as_str())
-            .collect();
-        landings::batch_change_landings(db, &ids)?
-    } else {
-        std::collections::HashMap::new()
-    };
+    let needs_extra = with.versions || with.conflicts || with.queue;
     let mut items = Vec::with_capacity(rows_list.len());
     for (mut item, active_queue) in rows_list {
         if (needs_extra || (active_queue.is_some() && !required.is_empty()))
             && let Some(id) = item["id"].as_str().map(str::to_string)
         {
-            let preloaded = with
-                .landings
-                .then(|| landings_map.remove(&id).unwrap_or_default());
-            finalize_item(db, &mut item, &id, active_queue, with, required, preloaded)?;
+            finalize_item(db, &mut item, &id, active_queue, with, required)?;
         }
         item["ok"] = json!(true);
         items.push(item);
@@ -407,7 +393,7 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
     };
     store.read_snapshot(|db| {
         let (main, last_event, durable) = main_and_event_watermarks(db)?;
-        let (items, ids_scope) = match &ask.select {
+        let (mut items, ids_scope) = match &ask.select {
             Select::Ids(ids) => {
                 let prematched = match ask.filter.heads.as_deref() {
                     Some(heads) if heads.len() > HEADS_CHUNK => {
@@ -453,6 +439,7 @@ pub(crate) fn changes(store: &Store, ask: &ChangesAsk, on_disk: bool) -> Result<
                 None,
             ),
         };
+        attach_landings(db, &mut items, &ask.with)?;
         let mut resp = json!({
             "changes": items,
             "main": main,
@@ -498,7 +485,8 @@ pub(crate) fn one_change_in(
         .query_row([change], |r| row_to_change(r, main.as_deref(), with.dir))
         .optional()?
         .ok_or_else(|| Error::new("not_found", format!("没有改动 {change}")))?;
-    finalize_item(db, &mut item, change, active_queue, with, required, None)?;
+    finalize_item(db, &mut item, change, active_queue, with, required)?;
+    attach_landings(db, std::slice::from_mut(&mut item), with)?;
     item["main"] = json!(main);
     Ok(item)
 }

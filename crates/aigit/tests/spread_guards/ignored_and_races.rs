@@ -1,5 +1,5 @@
 //! Spread guards for ignored/non-UTF-8 files, concurrent git commits, ref lock
-//! contention, and non-transient target workdir errors (docs/core/acceptance.md
+//! contention, and non-transient target workdir errors (docs/core/acceptance/README.md
 //! #57, #82).
 use super::*;
 

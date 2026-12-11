@@ -1,5 +1,5 @@
 //! Main automatically spreading into idle work directories
-//! (docs/core/workdir.md; docs/core/acceptance.md #53, #56, #84, #126).
+//! (docs/core/workdir.md; docs/core/acceptance/README.md #53, #56, #84, #126).
 mod common;
 
 use common::{Lab, landed, strings};

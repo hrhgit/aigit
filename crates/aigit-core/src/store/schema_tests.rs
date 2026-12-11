@@ -1,6 +1,30 @@
 use super::*;
 use rusqlite::Connection;
 
+// 缺了主干事实表的中心（手工删表或别的程序建的）补建空表时，水位作废，
+// 下次核对从 git 全量重算，不把空表当成算到了主干（复审 M-03）。
+#[test]
+fn recreating_trunk_tables_drops_the_watermark() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute_batch(
+        "INSERT INTO meta VALUES('trunk_main','abc'),('trunk_step','7'),('last_main','abc');",
+    )
+    .unwrap();
+    let keys = |db: &Connection| -> Vec<String> {
+        let mut s = db.prepare("SELECT key FROM meta ORDER BY key").unwrap();
+        s.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect()
+    };
+    ensure_schema(&db, false).unwrap();
+    assert_eq!(keys(&db), ["last_main", "trunk_main", "trunk_step"]);
+    db.execute_batch("DROP TABLE trunk_positions;").unwrap();
+    ensure_schema(&db, false).unwrap();
+    assert_eq!(keys(&db), ["last_main"]);
+}
+
 #[test]
 fn schema_mark_is_nonzero_and_matches_schema_hash() {
     let mark = schema_mark();
@@ -12,26 +36,29 @@ fn schema_mark_is_nonzero_and_matches_schema_hash() {
 fn check_format_messages_cover_format_one_and_unknown_values() {
     assert!(check_format(Some(FORMAT)).is_ok());
 
-    // Transitional format 1 -> 2 message check: remove once `/srv/aigit` has
-    // switched to format 2 and one stable release has been cut afterward.
-    let e1 = check_format(Some("1")).unwrap_err();
-    assert_eq!(e1.code, "format");
-    assert_eq!(
-        e1.message,
-        "这个中心是旧格式（1），这一版 aigit 只认格式 2。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
-    );
+    // Transitional upgrade hints, removed together with `store/upgrade/`.
+    for old in ["1", "2"] {
+        let e = check_format(Some(old)).unwrap_err();
+        assert_eq!(e.code, "format");
+        assert_eq!(
+            e.message,
+            format!(
+                "这个中心是旧格式（{old}），这一版 aigit 只认格式 3。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
+            )
+        );
+    }
 
-    let e3 = check_format(Some("3")).unwrap_err();
-    assert_eq!(e3.code, "format");
-    assert_eq!(e3.message, "数据目录的格式是 3，这个程序只认 2。");
+    let e4 = check_format(Some("4")).unwrap_err();
+    assert_eq!(e4.code, "format");
+    assert_eq!(e4.message, "数据目录的格式是 4，这个程序只认 3。");
 
     let e_empty = check_format(Some("")).unwrap_err();
     assert_eq!(e_empty.code, "format");
-    assert_eq!(e_empty.message, "数据目录的格式是 空，这个程序只认 2。");
+    assert_eq!(e_empty.message, "数据目录的格式是 空，这个程序只认 3。");
 
     let e_none = check_format(None).unwrap_err();
     assert_eq!(e_none.code, "format");
-    assert_eq!(e_none.message, "数据目录的格式是 无，这个程序只认 2。");
+    assert_eq!(e_none.message, "数据目录的格式是 无，这个程序只认 3。");
 }
 
 fn query_plan(db: &Connection, sql: &str) -> String {
@@ -50,6 +77,7 @@ fn schema_has_expected_tables_and_indexes() {
     db.execute_batch(SCHEMA).unwrap();
     let expected = [
         "changes_state",
+        "changes_dir",
         "queue_active",
         "queue_change",
         "queue_candidate",
@@ -59,6 +87,7 @@ fn schema_has_expected_tables_and_indexes() {
         "conflicts_b",
         "origins_attached",
         "versions_head",
+        "trunk_positions_step",
         "trunk_landings_change",
         "trunk_landings_step",
         "trunk_landings_rev_step",
@@ -82,8 +111,27 @@ fn schema_has_expected_tables_and_indexes() {
             .map(|r| r.unwrap())
             .collect()
     };
-    assert_eq!(tables.len(), 13, "expected 13 kernel tables: {tables:?}");
-    assert!(!tables.iter().any(|t| t == "origins"), "{tables:?}");
+    assert_eq!(tables.len(), 12, "expected 12 kernel tables: {tables:?}");
+    for gone in ["origins", "landings", "reverted"] {
+        assert!(!tables.iter().any(|t| t == gone), "{tables:?}");
+    }
+}
+
+#[test]
+fn trunk_position_uses_index_lookups() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    assert!(
+        query_plan(
+            &db,
+            "SELECT step, first_parent FROM trunk_positions WHERE sha='tip'"
+        )
+        .contains("USING PRIMARY KEY")
+    );
+    assert!(
+        query_plan(&db, "SELECT sha FROM trunk_positions WHERE step>42")
+            .contains("trunk_positions_step")
+    );
 }
 
 #[test]
@@ -91,6 +139,14 @@ fn schema_indexes_are_used_by_hot_query_plans() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(SCHEMA).unwrap();
     assert!(query_plan(&db, "SELECT id FROM changes WHERE state='open'").contains("changes_state"));
+    let by_dir = query_plan(
+        &db,
+        "SELECT id FROM changes c WHERE c.dir_id='d' ORDER BY c.created, c.id",
+    );
+    assert!(
+        by_dir.contains("changes_dir") && !by_dir.contains("TEMP B-TREE"),
+        "{by_dir}"
+    );
     assert!(
         query_plan(&db, "SELECT COUNT(*) FROM queue WHERE outcome IS NULL")
             .contains("queue_active")
@@ -175,105 +231,91 @@ fn schema_indexes_are_used_by_hot_query_plans() {
 fn trunk_landings_query_plans_avoid_table_scans() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(SCHEMA).unwrap();
-    let cases = [
-        (
-            "latest_known_live_for_version",
-            "SELECT main_commit, created FROM trunk_landings
+    assert_indexed_queries(
+        &db,
+        &[
+            (
+                "latest_known_live_for_version",
+                "SELECT main_commit, created FROM trunk_landings
              WHERE change_id='c1' AND version='v1' AND reverted_by IS NULL
              ORDER BY step_no DESC, batch_ord DESC LIMIT 1",
-            "trunk_landings_change",
-        ),
-        (
-            "version_live_commits",
-            "SELECT main_commit, step_no, on_first_parent FROM trunk_landings
+                "trunk_landings_change",
+            ),
+            (
+                "version_live_commits",
+                "SELECT main_commit, step_no, on_first_parent FROM trunk_landings
              WHERE change_id='c1' AND version='v1' AND reverted_by IS NULL
              ORDER BY step_no, batch_ord",
-            "trunk_landings_change",
-        ),
-        (
-            "change_landings_list",
-            "SELECT tl.version, tl.main_commit, tl.reverted_by, tl.reverted_intent
+                "trunk_landings_change",
+            ),
+            (
+                "batch_change_landings",
+                "SELECT tl.change_id, tl.version, tl.main_commit, tl.reverted_by, v.head
              FROM trunk_landings tl
-             LEFT JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.change_id='c1'
-             ORDER BY tl.step_no, tl.batch_ord",
-            "trunk_landings_change",
-        ),
-        (
-            "batch_change_landings",
-            "SELECT tl.change_id, tl.version, tl.main_commit, tl.reverted_by
-             FROM trunk_landings tl
-             LEFT JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.change_id IN ('c1', 'c2')
+             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             WHERE tl.change_id IN ('c1', 'c2') AND tl.reverted_step IS NOT tl.step_no
              ORDER BY tl.change_id, tl.step_no, tl.batch_ord",
-            "trunk_landings_change",
-        ),
-        (
-            "last_landing_with_versions_exists",
-            "SELECT tl.main_commit FROM trunk_landings tl
+                "trunk_landings_change",
+            ),
+            (
+                "last_landing_with_versions_exists",
+                "SELECT tl.main_commit FROM trunk_landings tl
              WHERE tl.change_id='c1' AND tl.reverted_by IS NULL
                AND EXISTS(SELECT 1 FROM versions lv
                           WHERE lv.commit_sha=tl.version AND lv.change_id=tl.change_id)
              ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1",
-            "trunk_landings_change",
-        ),
-        (
-            "latest_live_landed_version",
-            "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no
+                "trunk_landings_change",
+            ),
+            (
+                "latest_live_landed_version",
+                "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no
              FROM trunk_landings tl
              JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
              WHERE tl.change_id='c1' AND lv.seq<=10 AND tl.reverted_by IS NULL
              ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1",
-            "trunk_landings_change",
-        ),
-        (
-            "change_has_any_live_landing",
-            "SELECT 1 FROM trunk_landings
-             WHERE change_id='c1' AND reverted_by IS NULL LIMIT 1",
-            "trunk_landings_change",
-        ),
-        (
-            "promote_on_publish",
-            "SELECT main_commit, step_no, batch_ord, reverted_by
+                "trunk_landings_change",
+            ),
+            (
+                "promote_on_publish",
+                "SELECT main_commit, reverted_by, name, email, machine, machine_id, agent
              FROM trunk_landings
              WHERE change_id='c1' AND version='v1'
              ORDER BY step_no, batch_ord",
-            "trunk_landings_change",
-        ),
-        (
-            "undo_step",
-            "DELETE FROM trunk_landings WHERE step_no>10",
-            "trunk_landings_step",
-        ),
-        (
-            "undo_reverted_step",
-            "UPDATE trunk_landings SET reverted_by=NULL, reverted_step=NULL WHERE reverted_step>10",
-            "trunk_landings_rev_step",
-        ),
-        (
-            "project_full_reverted",
-            "SELECT tl.main_commit, tl.reverted_by
-             FROM trunk_landings tl
-             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.reverted_step IS NOT NULL
-             ORDER BY tl.reverted_step, tl.reverted_ord, tl.step_no, tl.batch_ord",
-            "trunk_landings_rev_step",
-        ),
-        (
-            "undo_legacy_reverted_by_step",
-            "DELETE FROM reverted
-             WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE step_no>10)",
-            "trunk_landings_step",
-        ),
-        (
-            "undo_legacy_reverted_by_rev_step",
-            "DELETE FROM reverted
-             WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE reverted_step>10)",
-            "trunk_landings_rev_step",
-        ),
-    ];
-    for (name, sql, expected_idx) in cases {
-        let p = query_plan(&db, sql);
+                "trunk_landings_change",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn rollback_and_undo_query_plans_avoid_table_scans() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    assert_indexed_queries(
+        &db,
+        &[
+            (
+                "rollback_live_between_steps",
+                "SELECT main_commit FROM trunk_landings WHERE step_no>1 AND step_no<=10 AND reverted_by IS NULL ORDER BY step_no, batch_ord",
+                "trunk_landings_step",
+            ),
+            (
+                "undo_step",
+                "DELETE FROM trunk_landings WHERE step_no>10",
+                "trunk_landings_step",
+            ),
+            (
+                "undo_reverted_step",
+                "UPDATE trunk_landings SET reverted_by=NULL, reverted_step=NULL WHERE reverted_step>10",
+                "trunk_landings_rev_step",
+            ),
+        ],
+    );
+}
+
+fn assert_indexed_queries(db: &Connection, cases: &[(&str, &str, &str)]) {
+    for &(name, sql, expected_idx) in cases {
+        let p = query_plan(db, sql);
         assert!(
             p.contains(expected_idx) && !p.contains("SCAN "),
             "{name}: expected {expected_idx} without SCAN, got: {p}"

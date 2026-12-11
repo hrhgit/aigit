@@ -1,4 +1,4 @@
-//! 内置 git 库（gix）与原生 git 命令行一致性属性测试（B14，docs/core/acceptance.md #25）。
+//! 内置 git 库（gix）与原生 git 命令行一致性属性测试（B14，docs/core/acceptance/README.md #25）。
 //!
 //! 依赖的公开接口：`aigit_core::Git`（对照 `Git::new` 与 `Git::only_git`）。
 
@@ -26,6 +26,57 @@ fn arb_step() -> impl Strategy<Value = Step> {
     ]
 }
 
+fn apply_steps(
+    repo: &Repo,
+    base: &str,
+    steps: &[Step],
+    per_wt_config: bool,
+) -> (Vec<String>, Vec<String>) {
+    let mut commits = vec![base.to_owned()];
+    let mut config_keys = vec!["core.useReplaceRefs".to_string()];
+
+    for (idx, step) in steps.iter().enumerate() {
+        match step {
+            Step::CommitMain(msg) => {
+                repo.git(&["checkout", "-q", "main"]);
+                fs::write(repo.dir().join("main.txt"), format!("{idx}-{msg}\n")).unwrap();
+                repo.git(&["add", "-A"]);
+                repo.git(&["commit", "-q", "-m", &format!("m-{idx}-{msg}")]);
+                commits.push(repo.git(&["rev-parse", "HEAD"]));
+            }
+            Step::CommitSide(msg) => {
+                repo.git(&["checkout", "-q", "side"]);
+                fs::write(repo.dir().join("side.txt"), format!("{idx}-{msg}\n")).unwrap();
+                repo.git(&["add", "-A"]);
+                repo.git(&["commit", "-q", "-m", &format!("s-{idx}-{msg}")]);
+                commits.push(repo.git(&["rev-parse", "HEAD"]));
+            }
+            Step::MergeSideIntoMain => {
+                repo.git(&["checkout", "-q", "main"]);
+                let _ = repo.git_at(
+                    &repo.dir(),
+                    &["merge", "-q", "--no-ff", "-m", "merge-side", "side"],
+                );
+                commits.push(repo.git(&["rev-parse", "HEAD"]));
+            }
+            Step::SetConfig(k, v) => {
+                let full = format!("aigit.prop{k}");
+                repo.git(&["config", &full, v]);
+                config_keys.push(full);
+            }
+        }
+    }
+    repo.git(&["checkout", "-q", "main"]);
+
+    if per_wt_config {
+        repo.git(&["config", "extensions.worktreeConfig", "true"]);
+        repo.git(&["config", "--worktree", "aigit.wtOnly", "yes"]);
+        config_keys.push("aigit.wtOnly".to_string());
+    }
+
+    (commits, config_keys)
+}
+
 proptest! {
     #![proptest_config(common::proptest_config(4, 16))]
 
@@ -45,45 +96,7 @@ proptest! {
         let base = repo.commit("init");
         repo.git(&["branch", "side", &base]);
 
-        let mut commits = vec![base.clone()];
-        let mut config_keys = vec!["core.useReplaceRefs".to_string()];
-
-        for (idx, step) in steps.iter().enumerate() {
-            match step {
-                Step::CommitMain(msg) => {
-                    repo.git(&["checkout", "-q", "main"]);
-                    fs::write(repo.dir().join("main.txt"), format!("{idx}-{msg}\n")).unwrap();
-                    repo.git(&["add", "-A"]);
-                    repo.git(&["commit", "-q", "-m", &format!("m-{idx}-{msg}")]);
-                    commits.push(repo.git(&["rev-parse", "HEAD"]));
-                }
-                Step::CommitSide(msg) => {
-                    repo.git(&["checkout", "-q", "side"]);
-                    fs::write(repo.dir().join("side.txt"), format!("{idx}-{msg}\n")).unwrap();
-                    repo.git(&["add", "-A"]);
-                    repo.git(&["commit", "-q", "-m", &format!("s-{idx}-{msg}")]);
-                    commits.push(repo.git(&["rev-parse", "HEAD"]));
-                }
-                Step::MergeSideIntoMain => {
-                    repo.git(&["checkout", "-q", "main"]);
-                    let _ = repo.git_at(&repo.dir(), &["merge", "-q", "--no-ff", "-m", "merge-side", "side"]);
-                    commits.push(repo.git(&["rev-parse", "HEAD"]));
-                }
-                Step::SetConfig(k, v) => {
-                    let full = format!("aigit.prop{k}");
-                    repo.git(&["config", &full, v]);
-                    config_keys.push(full);
-                }
-            }
-        }
-        repo.git(&["checkout", "-q", "main"]);
-
-        if per_wt_config {
-            repo.git(&["config", "extensions.worktreeConfig", "true"]);
-            repo.git(&["config", "--worktree", "aigit.wtOnly", "yes"]);
-            config_keys.push("aigit.wtOnly".to_string());
-        }
-
+        let (commits, config_keys) = apply_steps(&repo, &base, &steps, per_wt_config);
         let prog = repo.open(How::Program);
         let lib = repo.open(How::Library);
 
@@ -120,11 +133,6 @@ proptest! {
                 said(prog.is_first_parent_ancestor(c, head)),
                 said(lib.is_first_parent_ancestor(c, head))
             );
-            let p_diff = prog.main_diff(c, head).unwrap();
-            let l_diff = lib.main_diff(c, head).unwrap();
-            prop_assert_eq!(p_diff.rewritten, l_diff.rewritten);
-            prop_assert_eq!(p_diff.fork_steps_back, l_diff.fork_steps_back);
-            prop_assert_eq!(p_diff.batches.len(), l_diff.batches.len());
         }
         // 确认内置库确实打开并回答了上面的对象/引用/历史问题，而不是静默退回外部 git。
         prop_assert!(

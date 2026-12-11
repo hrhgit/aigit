@@ -1,6 +1,6 @@
 //! Initializing a center, starting and protecting the main ref, naming work
 //! directories, and basic single- and multi-directory flows
-//! (docs/core/workdir.md, docs/core/commands.md; docs/core/acceptance.md #32, #37, #38).
+//! (docs/core/workdir.md, docs/core/commands.md; docs/core/acceptance/README.md #32, #37, #38).
 #[path = "../common/mod.rs"]
 mod common;
 mod refs_and_format;

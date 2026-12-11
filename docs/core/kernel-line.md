@@ -25,7 +25,7 @@
 | `store::Store` | 4 | 步骤 | 打开中心并在把手 `center/handle.rs` 中持有私有内核句柄（结构体字段、`build` 参数、`Store::init`、`Store::open_with`） |
 | `request::handle` | 1 | 步骤 | 命令行向内核发 JSON 请求的唯一入口（仅在把手 `center/handle.rs` 里调用） |
 | `store.done` | 1 | 步骤 | 长开着的把手及启动外部子进程前的路径（`aigit request --stream`、`wait` 等待循环、`queue run`、`pre_land`、`plugin run` 与 `status` 调外部插件前）经 `Center::done` 通知内核上一阶段已结束，一并清掉核对缓存 `reconciled_main`、已检合并规则 `rules_checked` 并调 `git.rest()` |
-| `upgrade::run` | 1 | 步骤 | 过渡：将格式 1 中心升级到格式 2（请求接口须先打开格式 2 中心，无法做成请求）；删除条件：`/srv/aigit` 换上格式 2、之后出过一个稳定包，连同升级代码、测试和样本一起删 |
+| `upgrade::run` | 1 | 步骤 | 过渡：将格式 1 或 2 的中心升级到格式 3（请求接口须先打开格式 3 中心，无法做成请求）；删除条件：`/srv/aigit` 换上格式 3、之后出过一个稳定包，连同升级代码、测试和样本一起删 |
 | `request::PROTOCOL` | 2 | 借 | `aigit request` 在正常应答和拒绝报错里声明中心支持的协议号 |
 | `request::check` | 1 | 借 | `aigit request` 在打开中心之前先统一校验 `protocol`（只认 `2`）、`op`、全部顶层与嵌套对象（`expect`/`with`/`changes.events`/`publish.dir`/`who`）的允许键与参数类型 |
 
@@ -36,11 +36,11 @@
 | 哪一类 | 文件 | 路径 | 几处 | 为什么还在 |
 |---|---|---|---|---|
 | 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 1 | 常量 `KERNEL_DB`，供 `center::is_initialized`（`queue run`/`plugin run` 拿锁前与 `plugin add` 探测中心是否已建）及 `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话共用 |
-| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `state.db` | 2 | 过渡：格式 1→2 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
-| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `queue.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
-| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `refresh.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `state.db` | 2 | 过渡：格式 1/2→3 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `queue.lock` | 1 | 过渡：格式 1/2→3 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `refresh.lock` | 1 | 过渡：格式 1/2→3 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
 
-命令行自己的 `cli/state.db` 不在限制之列（已由扫描器排除）；`crates/aigit/src/upgrade/mod.rs` 另含格式 1→2 升级过渡用的 `state.db-wal`、`state.db.format1` 引用，随 `upgrade/` 一并删除。
+命令行自己的 `cli/state.db` 不在限制之列（已由扫描器排除）；`crates/aigit/src/upgrade/mod.rs` 另含升级过渡用的 `state.db-wal`、`state.db.format<N>` 引用，随 `upgrade/` 一并删除。
 
 ## 四类的定义
 

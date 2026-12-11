@@ -1,7 +1,7 @@
 //! What a plugin reads and waits for in one call instead of many: `changes`
 //! over every open change, events of some kinds, the newest event, when a
 //! change was opened, waiting for a request, and many requests on one
-//! stream (docs/core/acceptance.md #163–#167; docs/core/commands.md).
+//! stream (docs/core/acceptance/README.md #163–#167; docs/core/commands.md).
 mod common;
 
 use common::Lab;
@@ -109,6 +109,10 @@ fn changes_reads_every_open_and_all_change_at_once() {
         1
     );
 
+    assert_changes_request_options(&lab, &ca);
+}
+
+fn assert_changes_request_options(lab: &Lab, ca: &str) {
     // Same-snapshot `events` option works on `changes`.
     let with_ev = lab.request(json!({
         "op": "changes", "ids": [ca], "events": {"since": 0, "limit": 50}

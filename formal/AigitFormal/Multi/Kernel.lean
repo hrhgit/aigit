@@ -4,7 +4,7 @@ import AigitFormal.Multi.History
 # Multi-machine protocol: local center kernel operations (Round 2)
 
 Matches the real `crates/aigit-core` kernel (`docs/plugins/multi-machine.md`,
-`crates/aigit-core/src/publish/mod.rs`, `store/history.rs`, `store/history_batch.rs`,
+`crates/aigit-core/src/publish/mod.rs`, `store/history.rs`, `store/trunk_step.rs`,
 `queue/rollback.rs`, `queue/candidate.rs`, `advance.rs`):
 
 * **Landing does NOT close changes** (Rule 4 / F-10): `reconcileChangesOnMain` only recomputes

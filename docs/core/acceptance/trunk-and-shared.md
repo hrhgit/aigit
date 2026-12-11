@@ -7,7 +7,7 @@
 13. 事件序号严格递增，按序号读不丢不重。
 14. 有人绕过 aigit 直接改写主干引用后，落地记录以主干现在的历史为准，后面的版本不丢内容。
 19. 冲突重算之前进程死了，下一条命令补上，通知不丢也不重复。
-26. 格式 2 的中心缺少后来新增的表或索引（`user_version` 不同）时，打开时自动补上；格式 1 旧中心打开时直接报 `format` 拒绝，须运行 `aigit init --upgrade` 升级。
+26. 格式 3 的中心缺少后来新增的表或索引（`user_version` 不同）时，打开时自动补上；格式 1 或 2 的旧中心打开时直接报 `format` 拒绝，须运行 `aigit init --upgrade` 升级。
 27. 发布已经记下、进程没来得及记就死了（第一次发布和之后的发布都算）：再运行时不把同样的内容再记一个版本；这期间别人替作者发的版本不会被当成作者自己发的。
 28. 冲突重算被别的进程占着迟迟不放：先等约 2 秒，再自己算，不会一直等。
 32. 中心里没有主干引用：第一条命令让它从 `main` 分支现在的提交开始；已经有了就不重新开始；两个程序同时建，后一个不会把主干挪回去；引用和分支都没有、或者 git 没建成，明说，带着 git 的原话。
@@ -30,7 +30,7 @@
 179. 主干上带落地说明行的提交，只有说的那一版在中心里时才算生效落地：手写且中心尚无该版时，核对主干将其暂记在 `trunk_landings` 缓存里，对外算外来提交（`main_advanced.external`）、不发 `landed`、排着的请求不动；随后若 `publish` 补发该版，直接按索引补记为落地（见 #199）；`Aigit-Version:` 为空的不算落地。
 197. `advance` 带 `shared: true` 推进共有主干：移动主干前校验 `main..commit` 的提交、树与文件对象齐全（缺失报 `git` 且主干不动，内置 git 库与纯 git 结果一致）；不拒收带落地说明行的提交，`commit` 只要是当前主干的后代（含原主干在合并提交第二父一侧）就直接推进不做合并提交；非后代报 `not_fast_forward`，`expect.main` 对不上报 `changed`，与 `merge: true` 互斥报 `usage`，重复发送幂等；回答里的 `main` 可能因同锁继续排队而越过 `commit`；不带 `shared` 时带落地说明行仍报 `landing_outside`。
 198. 核对主干把“往前走”放宽为到任意后代（`rewritten: false`），主干够得着历史上的落地（含合并提交第二父一侧）都算生效，跨合并提交的 `revert --to` 也撤回侧边落地（含尚未 `publish` 的待认落地）；仅当新主干不是旧主干的后代时算改写（`rewritten: true`）。
-199. 落地提交先到、版本后到：核对主干把主干够得着历史里的落地提交统一记在 `trunk_landings`，随后 `publish` 只查 `trunk_landings_ver` 索引补记成落地并按前后状态差发事件（现在生效才发一次 `landed`，先前已被撤回则只补记表记录、不发 `landed`/`reverted`），与版本先到、落地后到的最终状态和事件流完全一致；多版乱序补发与重复 `publish` 不乱序、不重复发事件。
-200. 同一版在两台机器各落一次：按版本记一条落地；沿主干第一父提交线按批重放时，批内次序与合并提交两父提交对调不影响结果，撤回提交和它撤的落地提交在同一批里只抵消本批那次落地，不碰先前已生效的同一版（`q1_double_land_fixed_keeps_shared`）；合并后撤回先前批里的落地才把该版记成已撤回并重开改动（`q1_post_merge_human_revert_still_reverts`）；`enqueue` 撤回请求按提交级检查（该落地提交本身未被直接撤回即可入队）。
-201. 别处机器的单个撤回提交与多行 `Aigit-Revert` 退回提交经 `advance`（`shared: true`）到达本机：对应落地记成已撤回；因 `landed` 关闭的改动从“有生效落地”变为“一个都没有”时重新打开，还有其他生效落地则不重开；`reverted` 事件的 `landing` 与表记录一致，其余字段与本机撤回一致。
-202. 共有主干推进在主干引用已更新未落库（`advance_ref`）、多批核对写到一半（`reconcile_mid_batch`）或记主干后（`after_main`）被杀：下一条命令按 `meta.trunk_main` 水位补算，事件不重不漏；清掉 `landings`、`reverted`、`trunk_landings` 和 `meta.last_main`/`trunk_main`/`trunk_step` 从主干历史重算，结果与逐条记录完全一致。
+199. 落地提交先到、版本后到：核对主干把主干够得着历史里的落地提交统一记在 `trunk_landings`，随后 `publish` 只查 `trunk_landings_change` 索引补记成落地并按前后状态差发事件（现在生效才发一次 `landed`，先前已被撤回则只补记表记录、不发 `landed`/`reverted`），与版本先到的最终事实相同；多版乱序补发与重复 `publish` 不乱序、不重复发事件。
+200. 同一版在两台机器各落一次：每个落地提交记一笔；沿主干第一父提交线按批重放时，批内次序与合并提交两父提交对调不影响结果，撤回提交和它撤的落地提交在同一批里只抵消本批那次落地，不碰先前已生效的同一版（`q1_double_land_fixed_keeps_shared`）；合并后撤回先前批里的落地才把该版记成已撤回并重开改动（`q1_post_merge_human_revert_still_reverts`）；`enqueue` 撤回请求按提交级检查（该落地提交本身未被直接撤回即可入队）。
+201. 别处机器的单个撤回提交与多行 `Aigit-Revert` 退回提交经 `advance`（`shared: true`）到达本机：对应落地记成已撤回；因 `landed` 关闭的改动失去任意一笔生效落地就重新打开；`reverted` 事件的 `landing` 与表记录一致，其余字段与本机撤回一致。
+202. 共有主干推进在主干引用已更新未落库（`advance_ref`）、多批核对写到一半（`reconcile_mid_batch`）或记主干后（`after_main`）被杀：下一条命令按 `meta.trunk_main` 水位补算，事件不重不漏；清掉 `trunk_landings` 和 `meta.last_main`/`trunk_main`/`trunk_step` 从主干历史重算，结果与逐条记录完全一致。

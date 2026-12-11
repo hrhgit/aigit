@@ -1,6 +1,6 @@
 //! Publishing/syncing versions, helper adoption and crash recall, reconciling
 //! external commits and rewritten main history, and schema migration
-//! (docs/core/acceptance.md #9, #10, #11, #14, #26, #27, #33, #34, #123;
+//! (docs/core/acceptance/README.md #9, #10, #11, #14, #26, #27, #33, #34, #123;
 //! docs/core/merge.md, docs/core/storage.md).
 mod common;
 
@@ -205,7 +205,9 @@ fn rewritten_main_is_read_again() {
     assert_eq!(lab.main(), replaced);
     assert_eq!(shown["landed"].as_array().unwrap().len(), 1, "{shown}");
     assert_eq!(shown["landed"][0]["main"], replaced.as_str());
-    assert_eq!(lab.count("landed", Some(&change)), 1, "not announced twice");
+    // 外部改写换掉了落地提交。两个提交各有一次 landed。
+    assert_eq!(lab.count("landed", Some(&change)), 2);
+    assert_eq!(lab.count("reverted", Some(&change)), 1);
 
     // Then `refs/aigit/main` is directly moved back to `start` outside aigit.
     lab.git(&lab.repo(), &["update-ref", MAIN, &start]);

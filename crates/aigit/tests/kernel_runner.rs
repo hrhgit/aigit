@@ -1,5 +1,5 @@
 //! Kernel queue runner recovery, single-runner exclusion, and automatic restart
-//! guards (docs/core/acceptance.md #1, #12, #110; docs/core/merge.md).
+//! guards (docs/core/acceptance/README.md #1, #12, #110; docs/core/merge.md).
 mod common;
 
 use common::{Lab, queued};

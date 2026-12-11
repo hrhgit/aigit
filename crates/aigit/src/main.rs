@@ -11,8 +11,8 @@ mod queue_text;
 mod request_cmd;
 mod revert;
 mod text;
-// Transitional format 1 -> 2 upgrade module (removed once `/srv/aigit` is on
-// format 2 + one stable release).
+// Transitional format 1/2 -> 3 upgrade module (removed once `/srv/aigit` is on
+// format 3 + one stable release).
 mod upgrade;
 mod version;
 mod wait;
@@ -228,8 +228,8 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             upgrade,
             dry_run,
         } => {
-            // Transitional format 1 -> 2 upgrade entry (removed together with `upgrade.rs`
-            // once `/srv/aigit` is on format 2 + one stable release).
+            // Transitional format 1/2 -> 3 upgrade entry (removed together with `upgrade/`
+            // once `/srv/aigit` is on format 3 + one stable release).
             let (value, text) = if upgrade {
                 upgrade::run(&dir, main.as_deref(), dry_run, session)?
             } else {

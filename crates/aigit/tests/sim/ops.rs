@@ -186,9 +186,11 @@ impl SimState {
         let db = Connection::open(self.lab.data().join("state.db")).unwrap();
         let live_landings: Vec<(String, String)> = db
             .prepare(
-                "SELECT main_commit, change_id FROM landings
-                 WHERE main_commit NOT IN (SELECT landing FROM reverted)
-                 ORDER BY rowid",
+                "SELECT tl.main_commit, tl.change_id
+                 FROM trunk_landings tl
+                 JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+                 WHERE tl.reverted_by IS NULL
+                 ORDER BY tl.step_no, tl.batch_ord",
             )
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))

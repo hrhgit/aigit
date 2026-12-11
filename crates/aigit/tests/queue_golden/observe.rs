@@ -330,7 +330,12 @@ impl Replay {
     fn verify_landings_and_reverted(&self, expected: &Obs, ctx: &str) {
         let mut stmt = self
             .db
-            .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY rowid")
+            .prepare(
+                "SELECT tl.main_commit, tl.change_id, tl.version
+                 FROM trunk_landings tl
+                 JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+                 ORDER BY tl.step_no, tl.batch_ord",
+            )
             .unwrap();
         let actual_landings: Vec<(String, String, String)> = stmt
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
@@ -350,7 +355,15 @@ impl Replay {
             .collect();
         check_eq(&actual_landings, &exp_landings, "landings", ctx);
 
-        let mut stmt = self.db.prepare("SELECT landing FROM reverted").unwrap();
+        let mut stmt = self
+            .db
+            .prepare(
+                "SELECT tl.main_commit
+                 FROM trunk_landings tl
+                 JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+                 WHERE tl.reverted_by IS NOT NULL",
+            )
+            .unwrap();
         let actual_rev: BTreeSet<String> = stmt
             .query_map([], |r| r.get(0))
             .unwrap()

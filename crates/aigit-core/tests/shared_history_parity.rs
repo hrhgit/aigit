@@ -1,5 +1,5 @@
 //! Parity between `gix` in-process reachable trunk history traversal and
-//! spawning `git` (`first_parent_lca`, `range_commits`, `step_batches`, `main_diff`).
+//! spawning `git` (`range_commits`, `step_batches`).
 mod common;
 
 use common::{How, Repo, library_is_off};
@@ -86,19 +86,9 @@ fn history_queries_match_between_library_and_program() {
         );
         for b in &commits {
             assert_eq!(
-                lib.first_parent_lca(a, b).unwrap(),
-                prog.first_parent_lca(a, b).unwrap(),
-                "first_parent_lca({a}, {b})"
-            );
-            assert_eq!(
                 lib.range_commits(Some(a), b).unwrap(),
                 prog.range_commits(Some(a), b).unwrap(),
                 "range_commits({a}, {b})"
-            );
-            assert_eq!(
-                lib.main_diff(a, b).unwrap(),
-                prog.main_diff(a, b).unwrap(),
-                "main_diff({a}, {b})"
             );
         }
     }
@@ -107,14 +97,5 @@ fn history_queries_match_between_library_and_program() {
         lib.started(),
         0,
         "in-process gix must answer all valid history queries without spawning git"
-    );
-
-    // Nonexistent `from` triggers rewrite full replay identically on both paths.
-    let missing = "0".repeat(40);
-    let tip = &commits[commits.len() - 2];
-    assert_eq!(
-        lib.main_diff(&missing, tip).unwrap(),
-        prog.main_diff(&missing, tip).unwrap(),
-        "main_diff(missing, tip)"
     );
 }

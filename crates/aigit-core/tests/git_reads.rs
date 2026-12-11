@@ -1,5 +1,5 @@
 //! Reading refs, objects, commits, missing names, resting the library, and
-//! tree additions (docs/core/acceptance.md #25, docs/core/platforms.md).
+//! tree additions (docs/core/acceptance/README.md #25, docs/core/platforms.md).
 mod common;
 
 use common::{BOTH, How, MAIN, Repo, answering, library_is_off};
@@ -301,51 +301,8 @@ fn tree_paths_present_subdir_non_utf8_and_missing_subtree_parity() {
     repo.git(&["add", "-A"]);
     repo.git(&["commit", "-q", "-m", "seed"]);
 
-    // Build a synthetic tree containing a non-UTF-8 sibling `dir/sub/bad\xff.txt`
-    // using raw `git mktree -z` (portable, touches no OS filename encoding).
     let (lib, program) = (repo.open(How::Library), repo.open(How::Program));
-    let blob = program
-        .exec_input(&["hash-object", "-w", "--stdin"], &[], Some(b"x\n"))
-        .unwrap();
-    assert_eq!(blob.code, 0);
-    let blob = blob.stdout.trim();
-    let sub_in = [
-        format!("100644 blob {blob}\ta.txt\0").into_bytes(),
-        [
-            format!("100644 blob {blob}\tbad").into_bytes(),
-            vec![0xff],
-            b".txt\0".to_vec(),
-        ]
-        .concat(),
-    ]
-    .concat();
-    let sub_tree = program
-        .exec_input(&["mktree", "-z"], &[], Some(&sub_in))
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string();
-    let dir_tree = program
-        .exec_input(
-            &["mktree", "-z"],
-            &[],
-            Some(format!("040000 tree {sub_tree}\tsub\0").as_bytes()),
-        )
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string();
-    let root_tree = program
-        .exec_input(
-            &["mktree", "-z"],
-            &[],
-            Some(format!("040000 tree {dir_tree}\tdir\0100644 blob {blob}\ttop.txt\0").as_bytes()),
-        )
-        .unwrap()
-        .stdout
-        .trim()
-        .to_string();
-    let commit = repo.git(&["commit-tree", &root_tree, "-m", "non-utf8"]);
+    let (commit, sub_tree) = commit_with_non_utf8_path(&repo, &program);
 
     // 1. Subdir `self.work` + dir path + non-UTF-8 descendant: both library and program agree.
     let subdir = repo.dir().join("dir");
@@ -403,6 +360,55 @@ fn tree_paths_present_subdir_non_utf8_and_missing_subtree_parity() {
         );
         assert!(lib.started() > before, "fallback must invoke git");
     }
+}
+
+fn commit_with_non_utf8_path(repo: &Repo, program: &aigit_core::Git) -> (String, String) {
+    // Build a synthetic tree containing a non-UTF-8 sibling `dir/sub/bad\xff.txt`
+    // using raw `git mktree -z` (portable, touches no OS filename encoding).
+    let blob = program
+        .exec_input(&["hash-object", "-w", "--stdin"], &[], Some(b"x\n"))
+        .unwrap();
+    assert_eq!(blob.code, 0);
+    let blob = blob.stdout.trim();
+    let sub_in = [
+        format!("100644 blob {blob}\ta.txt\0").into_bytes(),
+        [
+            format!("100644 blob {blob}\tbad").into_bytes(),
+            vec![0xff],
+            b".txt\0".to_vec(),
+        ]
+        .concat(),
+    ]
+    .concat();
+    let sub_tree = program
+        .exec_input(&["mktree", "-z"], &[], Some(&sub_in))
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let dir_tree = program
+        .exec_input(
+            &["mktree", "-z"],
+            &[],
+            Some(format!("040000 tree {sub_tree}\tsub\0").as_bytes()),
+        )
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let root_tree = program
+        .exec_input(
+            &["mktree", "-z"],
+            &[],
+            Some(format!("040000 tree {dir_tree}\tdir\0100644 blob {blob}\ttop.txt\0").as_bytes()),
+        )
+        .unwrap()
+        .stdout
+        .trim()
+        .to_string();
+    let commit = repo.git(&["commit-tree", &root_tree, "-m", "non-utf8"]);
+
+    (commit, sub_tree)
 }
 
 // #39: merge_rules 按工作目录缓存，直到 rest() 才重读，避免反复启动 git config。

@@ -1,6 +1,6 @@
 //! The point `status` (`aigit.status`), and where a registered plugin's
 //! program is: written down when it is registered, found there by every
-//! command whatever its PATH (docs/core/acceptance.md #168, #169;
+//! command whatever its PATH (docs/core/acceptance/README.md #168, #169;
 //! docs/core/plugins.md).
 mod common;
 

@@ -1,7 +1,7 @@
 //! Post-commit hook on the branch `main`: replaying commits onto main,
 //! conflicts, uncommitted/ignored blockers, skip conditions, preserving
 //! existing hooks, `core.hooksPath`, repeated `init`, and branch-move races
-//! (docs/core/main-branch.md; docs/core/acceptance.md #131-#138).
+//! (docs/core/main-branch.md; docs/core/acceptance/README.md #131-#138).
 mod common;
 
 use common::{Lab, MAIN, landed, mirror, parents, strings};

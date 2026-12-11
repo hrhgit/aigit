@@ -9,6 +9,7 @@ use crate::platform;
 use crate::store::{Store, parsed};
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 
 mod candidate;
 mod ops;
@@ -82,9 +83,43 @@ pub(crate) fn has_active(db: &Connection) -> Result<bool> {
     Ok(found != 0)
 }
 
+/// What the active (`outcome IS NULL`) entries can be settled by: their
+/// candidates, and the `(change, version)` of the land entries. Active
+/// entries are few; reconcile asks this once instead of once per landing.
+pub(crate) struct ActiveKeys {
+    pub candidates: HashSet<String>,
+    pub lands: HashSet<(String, String)>,
+}
+
+pub(crate) fn active_keys(db: &Connection) -> Result<ActiveKeys> {
+    let mut keys = ActiveKeys {
+        candidates: HashSet::new(),
+        lands: HashSet::new(),
+    };
+    let mut stmt = db.prepare_cached(
+        "SELECT candidate, kind, change_id, version FROM queue WHERE outcome IS NULL",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, Option<String>>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let (candidate, kind, change, version) = row?;
+        keys.candidates.extend(candidate);
+        if kind == "land" {
+            keys.lands.insert((change, version));
+        }
+    }
+    Ok(keys)
+}
+
 const ENTRY_SELECT: &str =
     "SELECT q.id, q.kind, q.change_id, q.version, q.reverts, q.target, q.upto,
-            q.who, q.intent, q.message, q.files, q.enqueued, q.candidate, q.main_at,
+            q.who, q.message, q.files, q.enqueued, q.candidate, q.main_at,
             q.attempts, q.outcome, q.reason, q.detail, q.ended, v.head
      FROM queue q
      LEFT JOIN versions v ON v.commit_sha=q.version";
@@ -94,7 +129,6 @@ type RawEntryRow = (
     String,
     String,
     String,
-    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -134,7 +168,6 @@ pub(super) struct EntryFields {
     pub files: i64,
     pub head: Option<String>,
     pub who: Value,
-    pub intent: Option<String>,
 }
 
 pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String]) -> Result<Value> {
@@ -147,7 +180,7 @@ pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String])
         ver_for_checks,
     )?;
     let change = (!f.change_id.is_empty()).then_some(f.change_id);
-    let mut out = json!({
+    Ok(json!({
         "entry": f.entry,
         "kind": f.kind,
         "change": change,
@@ -168,11 +201,7 @@ pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String])
         "head": f.head,
         "who": f.who,
         "checks": checks,
-    });
-    if let Some(intent) = f.intent {
-        out["intent"] = json!(intent);
-    }
-    Ok(out)
+    }))
 }
 
 fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Result<Value> {
@@ -185,7 +214,6 @@ fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Resul
         target,
         upto,
         who,
-        intent,
         message,
         files,
         enqueued,
@@ -220,7 +248,6 @@ fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Resul
             files,
             head,
             who: who.map(parsed).unwrap_or(Value::Null),
-            intent,
         },
         required,
     )
@@ -247,7 +274,6 @@ fn read_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntryRow> {
         r.get(16)?,
         r.get(17)?,
         r.get(18)?,
-        r.get(19)?,
     ))
 }
 

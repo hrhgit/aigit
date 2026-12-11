@@ -1,6 +1,6 @@
 //! Guards keeping main from being spread into busy, edited, conflicting, or
 //! blocked work directories (docs/core/workdir.md;
-//! docs/core/acceptance.md #54, #55, #57, #82).
+//! docs/core/acceptance/README.md #54, #55, #57, #82).
 #[path = "../common/mod.rs"]
 mod common;
 mod ignored_and_races;

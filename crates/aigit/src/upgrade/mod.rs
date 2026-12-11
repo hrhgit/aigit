@@ -1,9 +1,10 @@
-//! Transitional format 1 -> format 2 center upgrade (`aigit init --upgrade`).
+//! Transitional center upgrade from format 1 or 2 to the current format
+//! (`aigit init --upgrade`).
 //!
 //! Deletion condition: delete this directory (together with
 //! `crates/aigit-core/src/store/upgrade/`, `crates/aigit/tests/upgrade/`,
 //! `crates/aigit/tests/fixtures/format1/`, and `aigit_core::upgrade`) once
-//! `/srv/aigit` has switched to format 2 and one stable release has been cut
+//! `/srv/aigit` has switched to format 3 and one stable release has been cut
 //! afterward.
 mod cleanup;
 
@@ -14,7 +15,7 @@ use aigit_core::error::{Error, Result, err};
 use aigit_core::git::MAIN;
 use aigit_core::platform::{self, LockGuard};
 use cleanup::{
-    MovedHook, UpgradeOutput, apply_moved_hook, build_output, handle_retired_configs,
+    CURRENT, MovedHook, UpgradeOutput, apply_moved_hook, build_output, handle_retired_configs,
     inspect_moved_hook, replace_file,
 };
 use rusqlite::config::DbConfig;
@@ -56,13 +57,17 @@ fn sqlite_uri(path: &Path, query: &str) -> String {
     format!("file:{lead}{enc}?{query}")
 }
 
-struct ReadOnlyDb(Connection, Option<PathBuf>);
+// Field order closes SQLite (including its shm mapping) before deleting the copy.
+struct ReadOnlyDb {
+    db: Connection,
+    _copy: Option<WalCopy>,
+}
 
-impl Drop for ReadOnlyDb {
+struct WalCopy(PathBuf);
+
+impl Drop for WalCopy {
     fn drop(&mut self) {
-        if let Some(dir) = self.1.take() {
-            let _ = fs::remove_dir_all(dir);
-        }
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
@@ -80,26 +85,34 @@ fn open_readonly(data_dir: &Path) -> Result<ReadOnlyDb> {
         Ok(db)
     };
     if !wal_nonempty {
-        return Ok(ReadOnlyDb(try_open("immutable=1").map_err(db_err)?, None));
+        return Ok(ReadOnlyDb {
+            db: try_open("immutable=1").map_err(db_err)?,
+            _copy: None,
+        });
     }
     if data_dir.join("state.db-shm").is_file()
         && let Ok(db) = try_open("mode=ro")
     {
-        return Ok(ReadOnlyDb(db, None));
+        return Ok(ReadOnlyDb { db, _copy: None });
     }
     // Copy DB + WAL to a temp dir so SQLite builds `-shm` outside the repo (R-45).
     let seq = RO_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!("aigit-ro-cli-{}-{seq}", std::process::id()));
     fs::create_dir_all(&tmp)?;
-    let copy_db = tmp.join("copy.db");
+    let tmp = WalCopy(tmp);
+    let copy_db = tmp.0.join("copy.db");
     fs::copy(&path, &copy_db)?;
-    fs::copy(&wal, tmp.join("copy.db-wal"))?;
-    let db = Connection::open(&copy_db).map_err(db_err)?;
+    fs::copy(&wal, tmp.0.join("copy.db-wal"))?;
+    // SQLite can reconstruct shm in the temporary directory. Read-only open
+    // protects the source and still permits VACUUM INTO a separate backup.
+    let db = Connection::open_with_flags(&copy_db, flags).map_err(db_err)?;
     db.busy_timeout(Duration::from_secs(60)).map_err(db_err)?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)
         .map_err(db_err)?;
-    db.execute_batch("PRAGMA query_only=ON;").map_err(db_err)?;
-    Ok(ReadOnlyDb(db, Some(tmp)))
+    Ok(ReadOnlyDb {
+        db,
+        _copy: Some(tmp),
+    })
 }
 
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {
@@ -204,11 +217,13 @@ fn check_main_flag(git: &Git, main: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn backup_db(db: &Connection, data_dir: &Path) -> Result<PathBuf> {
-    let (dst, tmp) = (
-        data_dir.join("state.db.format1"),
-        data_dir.join("state.db.format1.tmp"),
-    );
+fn backup_path(data_dir: &Path, from: u64) -> PathBuf {
+    data_dir.join(format!("state.db.format{from}"))
+}
+
+fn backup_db(db: &Connection, data_dir: &Path, from: u64) -> Result<PathBuf> {
+    let dst = backup_path(data_dir, from);
+    let tmp = data_dir.join(format!("state.db.format{from}.tmp"));
     let _ = fs::remove_file(&tmp);
     db.execute("VACUUM INTO ?1", [&tmp.to_string_lossy().as_ref()])
         .map_err(db_err)?;
@@ -285,7 +300,7 @@ fn finish_init_step(
     Ok((v, Some(t), format!("{hook_detail}；{}", suffixes.1)))
 }
 
-fn run_already_format_2(
+fn run_already_current(
     common: &Path,
     dir: &Path,
     main: Option<&str>,
@@ -294,10 +309,11 @@ fn run_already_format_2(
 ) -> Result<(Value, String)> {
     let (git, data_dir) = (Git::new(common), common.join("aigit"));
     check_main_flag(&git, main)?;
-    let backup_path = data_dir.join("state.db.format1");
-    let backup = backup_path
-        .is_file()
-        .then(|| backup_path.to_string_lossy().into_owned());
+    let backup = (1..CURRENT)
+        .rev()
+        .map(|f| backup_path(&data_dir, f))
+        .find(|p| p.is_file())
+        .map(|p| p.to_string_lossy().into_owned());
     let moved_action = inspect_moved_hook(common, &git)?;
     let hook_detail =
         if !dry_run && matches!(moved_action, MovedHook::Remove | MovedHook::RestoreOrig(_)) {
@@ -318,11 +334,12 @@ fn run_already_format_2(
         ),
         session,
     )?;
+    let now = format!("已经是格式 {CURRENT}");
     let steps = vec![
-        step_json("check", !dry_run, "已经是格式 2"),
-        step_json("backup", false, "已经是格式 2，无需留底"),
-        step_json("cli_meta", false, "已经是格式 2，无需搬迁命令行记号"),
-        step_json("kernel_db", false, "已经是格式 2，无需升级内核库"),
+        step_json("check", !dry_run, now.clone()),
+        step_json("backup", false, format!("{now}，无需留底")),
+        step_json("cli_meta", false, format!("{now}，无需搬迁命令行记号")),
+        step_json("kernel_db", false, format!("{now}，无需升级内核库")),
         step_json("hooks_and_init", !dry_run, init_detail),
         step_json(
             "cleanup_config",
@@ -331,7 +348,7 @@ fn run_already_format_2(
         ),
     ];
     Ok(build_output(UpgradeOutput {
-        from: 2,
+        from: CURRENT,
         dry_run,
         steps,
         backup,
@@ -348,14 +365,15 @@ fn step_backup_and_cli_meta(
     ro: &Connection,
     data_dir: &Path,
     dry_run: bool,
+    from: u64,
     steps: &mut Vec<Value>,
 ) -> Result<String> {
-    let backup_path = data_dir.join("state.db.format1");
-    let existed = backup_path.is_file();
-    let backup_str = backup_path.to_string_lossy().into_owned();
+    let path = backup_path(data_dir, from);
+    let existed = path.is_file();
+    let backup_str = path.to_string_lossy().into_owned();
     let verb = if dry_run { "将" } else { "已" };
     if !dry_run {
-        backup_db(ro, data_dir)?;
+        backup_db(ro, data_dir, from)?;
         platform::failpoint("upgrade_after_backup");
     }
     let re = if existed { "重新" } else { "" };
@@ -364,6 +382,11 @@ fn step_backup_and_cli_meta(
         !dry_run,
         format!("{verb}{re}在线备份 state.db 到 {backup_str} 并落盘"),
     ));
+    if from != 1 {
+        let note = "命令行记号已在 cli/state.db，无需搬迁";
+        steps.push(step_json("cli_meta", false, note));
+        return Ok(backup_str);
+    }
     let cli_pairs = read_cli_meta(ro)?;
     if !dry_run {
         sync_cli_meta_db(data_dir, &cli_pairs)?;
@@ -384,26 +407,29 @@ fn step_backup_and_cli_meta(
     Ok(backup_str)
 }
 
-fn kernel_db_step(kernel: &Value, dry_run: bool) -> Value {
+fn kernel_db_step(kernel: &Value, dry_run: bool, from: u64) -> Value {
     let rec = &kernel["reconcile"];
-    let (v1, v2) = if dry_run {
-        ("将单事务升级", "将改为 2")
+    let verb = if dry_run { "将" } else { "已" };
+    let (landings, reverted) = (
+        rec["landings"].as_u64().unwrap_or(0),
+        rec["reverted"].as_u64().unwrap_or(0),
+    );
+    let facts = if from == 1 {
+        format!("核对主干 {landings} 个落地、{reverted} 个撤回通过")
     } else {
-        ("已单事务升级", "已改为 2")
+        format!("按主干历史重算落地记录，旧表原有 {landings} 个落地、{reverted} 个撤回")
     };
     step_json(
         "kernel_db",
         !dry_run,
         format!(
-            "{v1}内核库（队列 {} 条，核对主干 {} 个落地、{} 个撤回通过，格式号{v2}）",
+            "{verb}单事务升级内核库（队列 {} 条，{facts}，格式号{verb}改为 {CURRENT}）",
             kernel["queue_entries"].as_u64().unwrap_or(0),
-            rec["landings"].as_u64().unwrap_or(0),
-            rec["reverted"].as_u64().unwrap_or(0),
         ),
     )
 }
 
-fn upgrade_from_1(
+fn upgrade_from(
     common: &Path,
     dir: &Path,
     main: Option<&str>,
@@ -414,23 +440,36 @@ fn upgrade_from_1(
     check_main_flag(&git, main)?;
     let locks = acquire_center_locks(&data_dir, dry_run)?;
     let ro = open_readonly(&data_dir)?;
-    if read_format(&ro.0)?.as_deref() == Some("2") {
-        drop((ro, locks));
-        return run_already_format_2(common, dir, main, dry_run, session);
+    let from = match read_format(&ro.db)?.as_deref() {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => {
+            drop((ro, locks));
+            return run(dir, main, dry_run, session);
+        }
+    };
+    // Format 1 queue rows change shape; format 2 rows carry over as they are.
+    if from == 1 {
+        check_no_active_queue(&ro.db)?;
     }
-    check_no_active_queue(&ro.0)?;
     // Validate kernel plan before writing backup or `cli/state.db` (R-20).
     let precheck = run_kernel_upgrade(common, true)?;
-    let check_msg = if dry_run {
-        "格式为 1，全部中心锁空闲，队列无未结束条目"
+    let held = if dry_run {
+        "全部中心锁空闲"
     } else {
-        "格式为 1，已拿住全部 6 把中心锁，队列无未结束条目"
+        "已拿住全部 6 把中心锁"
     };
+    let queue = if from == 1 {
+        "，队列无未结束条目"
+    } else {
+        ""
+    };
+    let check_msg = format!("格式为 {from}，{held}{queue}");
     let mut steps = vec![step_json("check", !dry_run, check_msg)];
-    let backup_str = step_backup_and_cli_meta(&ro.0, &data_dir, dry_run, &mut steps)?;
+    let backup_str = step_backup_and_cli_meta(&ro.db, &data_dir, dry_run, from, &mut steps)?;
     drop(ro);
 
-    // Clean obsolete hook & retired configs BEFORE committing `format=2` (R-25).
+    // Clean obsolete hook & retired configs BEFORE committing the new format (R-25).
     let hook_note = apply_moved_hook(common, &inspect_moved_hook(common, &git)?, dry_run)?;
     let (removed, external, cfg_detail) = handle_retired_configs(&git, dry_run)?;
     let kernel = if dry_run {
@@ -441,7 +480,7 @@ fn upgrade_from_1(
         k
     };
     let unmapped = kernel["unmapped"].as_array().cloned().unwrap_or_default();
-    steps.push(kernel_db_step(&kernel, dry_run));
+    steps.push(kernel_db_step(&kernel, dry_run, from));
     drop(locks);
 
     let (init_val, init_text, init_detail) = finish_init_step(
@@ -458,7 +497,7 @@ fn upgrade_from_1(
     steps.push(step_json("hooks_and_init", !dry_run, init_detail));
     steps.push(step_json("cleanup_config", !dry_run, cfg_detail));
     Ok(build_output(UpgradeOutput {
-        from: 1,
+        from,
         dry_run,
         steps,
         backup: Some(backup_str),
@@ -487,16 +526,23 @@ pub(crate) fn run(
         );
     }
     let ro = open_readonly(&data_dir)?;
-    let fmt = read_format(&ro.0)?;
+    let fmt = read_format(&ro.db)?;
     drop(ro);
     match fmt.as_deref() {
-        Some("2") => run_already_format_2(&common, dir, main, dry_run, session),
-        Some("1") => upgrade_from_1(&common, dir, main, dry_run, session),
-        Some(v) if !v.is_empty() => err(
-            "format",
-            format!("数据目录的格式是 {v}，这个程序只认 2，无法升级。"),
-        ),
-        Some(_) => err("format", "数据目录的格式是 空，这个程序只认 2，无法升级。"),
-        None => err("format", "数据目录的格式是 无，这个程序只认 2，无法升级。"),
+        Some(v) if v == CURRENT.to_string() => {
+            run_already_current(&common, dir, main, dry_run, session)
+        }
+        Some("1" | "2") => upgrade_from(&common, dir, main, dry_run, session),
+        other => {
+            let v = match other {
+                Some("") => "空",
+                Some(v) => v,
+                None => "无",
+            };
+            err(
+                "format",
+                format!("数据目录的格式是 {v}，这个程序只认 1、2、{CURRENT}，无法升级。"),
+            )
+        }
     }
 }

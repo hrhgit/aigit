@@ -18,7 +18,7 @@ cd formal && ./check.sh
 
 ## 多机同步（`AigitFormal/Upstream/`，旧版留下的，不再对着现在的内核）
 
-对应已停用的 `aigit-upstream`（`docs/plus/upstream/`），现留作重做多机参考；模型里的 `request_id`、`asked`、`withdrawn_requests`、`if_request`、`rewound_tips` 等已在格式 2 内核中删掉。模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、当前信箱里的不无声地丢、不被杀时会走完（`Mail.lean`、`MailLive.lean`）；本机请求不丢（`Request.lean`）；阶段 B 送出的请求服务器按请求号找得到，退回确实是服务器退的（`Reaches.lean`、`ReachesStep.lean`）；单引用下退回丢掉的提交回不到服务器主干（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次、`state.db` 丢了也不重排（`Once.lean`）；撤回只撤自己（`Withdraw.lean`）；同步过的机器上，服务器的队列不停时每个请求都会结束（`Live.lean`、`LiveRound.lean`）；`pre-land` 放行了取消或不放行的请求不被落地，进了 `withdrawn_requests` 的请求永远进不了队（`no_unwanted_landing`、`withdrawn_never_requester`，`Unwanted*.lean`，见 [`upstream-cancel.md`](upstream-cancel.md)），前提是 `serve` 不在查过之后被杀、`server.db` 不丢（第 24、25 条）。`Counter.lean`、`CounterCancel.lean` 跑出取舍两边和还在的问题。
+对应已停用的 `aigit-upstream`（`docs/plus/upstream/`），现留作重做多机参考；模型里的 `request_id`、`asked`、`withdrawn_requests`、`if_request`、`rewound_tips` 等已在现在的内核中删掉。模型、定理、前提和没建的写在 [`upstream.md`](upstream.md)。证的是：落地只由服务器做（`Landed.lean`）；信最多跑一次、当前信箱里的不无声地丢、不被杀时会走完（`Mail.lean`、`MailLive.lean`）；本机请求不丢（`Request.lean`）；阶段 B 送出的请求服务器按请求号找得到，退回确实是服务器退的（`Reaches.lean`、`ReachesStep.lean`）；单引用下退回丢掉的提交回不到服务器主干（`Rewind.lean`）；一个改动最多一条在排、每条最多落一次、`state.db` 丢了也不重排（`Once.lean`）；撤回只撤自己（`Withdraw.lean`）；同步过的机器上，服务器的队列不停时每个请求都会结束（`Live.lean`、`LiveRound.lean`）；`pre-land` 放行了取消或不放行的请求不被落地，进了 `withdrawn_requests` 的请求永远进不了队（`no_unwanted_landing`、`withdrawn_never_requester`，`Unwanted*.lean`，见 [`upstream-cancel.md`](upstream-cancel.md)），前提是 `serve` 不在查过之后被杀、`server.db` 不丢（第 24、25 条）。`Counter.lean`、`CounterCancel.lean` 跑出取舍两边和还在的问题。
 
 ## 排队的新做法（`AigitFormal/QueueV3/`，对的是 `crates/aigit-core/src/queue/` 与 `docs/core/merge.md`）
 
@@ -64,7 +64,7 @@ cd formal && ./check.sh
 照 2026-12-10 新多机方案与第二轮规则改法（抢输改退回、补请须主干已合上共有主干、撤回统一提交级、落地不关改动、现状单 `changes` + `landed` 与 `forgotten seq`、持久化 `acceptedSheets`、`site`+CAS 与 `pre-land` 挡退回）建模与证明（45 个模块文件 + `Multi.lean`，零 `sorry`、零自定义公理、零 `native_decide`，`Axioms.lean` 核验全部 117 条 `Multi.*` 声明；这一轮不生成对照轨迹）：
 
 - **模型**（`Types.lean`、`Dag.lean`、`Ancestry.lean`、`History.lean`、`Kernel.lean`、`SyncTrunk.lean`、`Model.lean`）：
-  - 只增提交 DAG（含 `land`/`revert`/`rollback`（单提交多 `reverts`）/`merge`/`git`/`version`）；内容为确定三方合并函数 `merge3Tree`；内核落地不关改动，`publish` 拒收已关改动，撤回请求统一按提交级 `isCommitLive` 判资格，按 `history_batch.rs` 首父批步进判活（`liveVersionStep`）。
+  - 只增提交 DAG（含 `land`/`revert`/`rollback`（单提交多 `reverts`）/`merge`/`git`/`version`）；内容为确定三方合并函数 `merge3Tree`；内核落地不关改动，`publish` 拒收已关改动，撤回请求统一按提交级 `isCommitLive` 判资格，按 `store/trunk_step.rs` 首父批步进判活（`liveVersionStep`）。
   - 每台机器含不可变 `site`、本机主干、改动表、已知版本、请求日志 `reqLog`、持久收单表 `acceptedSheets`（不被 `killSync` 清空）、本次看见的表 `seenSheets`、本地 `sheetSeq`/`selfSheetSeen` 与易失 `SyncTmp`；`preLandBlocksRollback` 建出 `pre-land` 挡住退回。
   - 远端含共有主干（快进）、带 `seq`/`site`/`changes`/`landed` 的活跃现状单与带 `seq` 的 `.forgotten seq`、版本引用集。
   - 动作均为确定纯函数：本机动作（`localPublish`/`localClose`/`localLand`/`localRevert`/`localRollback`/`localGitCommit`）、同步微步（`syncAsk`/`syncPull`/`syncComputeMerge`/`syncPush`/`syncAdvanceLocal`/`syncReceiveVersions`/`syncCloseRemote`/`syncReenqueueReverted`）与故障/身份动作（`killSync`/`setOnline`/`setPreLandBlock`/`resetRemote`/`forcePushRemote`/`forgetMachine`/`reinstallMachine`/`deliverStaleSheet`/`dupSitePush`/`loseSelfSeq`/`remoteDirectCommit`）。
@@ -92,7 +92,7 @@ cd formal && ./check.sh
 
 ## 设计要补的（旧版留下的，不再对着现在的内核）
 
-以下第 1–26 条均为停用前的多机同步（`docs/plus/upstream/`）与已替换的旧版队列（`QueueV2`）的历史记录，留作参考，不再对着现在的格式 2 内核与 `QueueV3`：其中提到的 `queue.request_id`、`asked`（`request/asked.rs`）、`withdrawn_requests`、`if_request`、`rewound_tips`、旧格式请求号、内核兜底重问与 `eventually_leaves` 等均已删掉或移出内核。
+以下第 1–26 条均为停用前的多机同步（`docs/plus/upstream/`）与已替换的旧版队列（`QueueV2`）的历史记录，留作参考，不再对着现在的内核与 `QueueV3`：其中提到的 `queue.request_id`、`asked`（`request/asked.rs`）、`withdrawn_requests`、`if_request`、`rewound_tips`、旧格式请求号、内核兜底重问与 `eventually_leaves` 等均已删掉或移出内核。
 
 旧版多机同步（`docs/plus/upstream/`，已停用）。第 1–9 条都定了，怎么定的见 `docs/plus/upstream/gaps.md` 同号的一条，这里只留和模型的对应：
 

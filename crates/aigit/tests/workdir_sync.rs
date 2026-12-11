@@ -1,7 +1,7 @@
 //! Syncing and merging in work directories: interrupted merges, unfinished git
 //! operations, concurrent edits and moving main, branch switches, ignored files
 //! in the way, multi-round concurrent landings, and `AIGIT_NO_LIB`
-//! (docs/core/workdir.md; docs/core/acceptance.md #16, #17, #22, #23, #25, #31, #57).
+//! (docs/core/workdir.md; docs/core/acceptance/README.md #16, #17, #22, #23, #25, #31, #57).
 mod common;
 
 use common::{Lab, MAIN, landed, strings};

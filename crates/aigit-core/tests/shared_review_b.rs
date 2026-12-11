@@ -193,7 +193,7 @@ fn k07_duplicate_revert_of_already_reverted_does_not_break_settle() {
 }
 
 #[test]
-fn k08_old_format2_db_without_trunk_main_rebuilds_pending_and_side_branch() {
+fn k08_db_without_trunk_landings_rebuilds_pending_and_side_branch() {
     let (repo, store, base) = init_one("k08-old-f2");
     let ch_p = "81111111111111111111111111111111";
     let ch_s = "82222222222222222222222222222222";
@@ -220,13 +220,11 @@ fn k08_old_format2_db_without_trunk_main_rebuilds_pending_and_side_branch() {
     let m = raw_commit(&store, &tm, &[&lp, &ls], "merge", 1_700_000_020);
     repo.git(&["update-ref", MAIN, &m]);
 
-    // Simulate an old format-2 DB that had no `trunk_landings` / `trunk_main` and skipped side-branch.
+    // A center whose `trunk_landings` and watermark are gone and whose structure mark differs.
     {
         let db = rusqlite::Connection::open(repo.dir().join(".git/aigit/state.db")).unwrap();
         db.execute_batch(
             "DROP TABLE IF EXISTS trunk_landings;
-             DELETE FROM landings;
-             DELETE FROM reverted;
              DELETE FROM meta WHERE key IN ('trunk_main', 'trunk_step');
              PRAGMA user_version = 1185966960;",
         )

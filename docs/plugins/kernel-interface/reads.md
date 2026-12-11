@@ -24,7 +24,7 @@
 
 命令行包装层 `aigit request` 在上述回答之上另补 `mirror` 对象（`main` 分支对齐状态，见 `../../core/main-branch.md`）；直接调用内核 `request::handle` 不含 `mirror`。
 
-会报的错码：`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `changes`
 
@@ -69,11 +69,11 @@
 | `version_count` / `conflict_count` / `landing_count` | 总是 | i64：总版本数、当前冲突数、未撤回落地数 |
 | `versions` | `with` 含 `versions` | 全部版本对象数组（按 `seq` 升序，每项 11 键同 `latest`） |
 | `conflicts` | `with` 含 `conflicts` | 当前冲突数组。与主干冲突 5 键：`with: null`、`with_who: null`、`paths`、`since`（i64）、`opened_seq: null`；与另一改动冲突 8 键：另含 `title`、`name`、`who`（与 `with_who` 同为对方作者），`with` 为对方改动号、`opened_seq` 为对方 `opened` 序号 |
-| `landings` | `with` 含 `landings` | 全部落地记录数组（含已撤回，一律按主干位置 `(step_no, batch_ord)` 升序，不按 `publish` 写入次序；主干够得着的历史上同一版有多个落地提交时按版本生效段记一条）：`version`、`main_commit`、`reverted`（撤回提交或 `null`）、`who`、`head` |
+| `landings` | `with` 含 `landings` | 本机已有版本且曾经生效的落地，每个提交一条，按主干位置升序；待认版本的落地和同一第一父步内落了又撤的不列。每条带 `version`、`main_commit`、`live`、`reverted`（撤回提交或 `null`）、`who`、`head`。 |
 | `queue` | `with` 含 `queue` | 最近一条 `land` 条目的 20 键对象（同 `queue` 单条）或 `null` |
 | `dir` | `with` 含 `dir` | 工作目录对象或 `null`。`machine`/`path`/`git_dir`/`id` 四个均为空时返回 `null`，否则省略为空的键，始终含 `attached`（bool；关闭后及撤回重开未再发版时为 `false`）；`gone` 由命令行层 `aigit request` 补上 |
 
-会报的错码：`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`（`ids` 单项错误可为 `usage`[含歧义前缀 `data.candidates`]、`invalid`、`not_found`）。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`（`ids` 单项错误可为 `usage`[含歧义前缀 `data.candidates`]、`invalid`、`not_found`）。
 
 ## `events`
 
@@ -90,7 +90,7 @@
 
 回答：`{"events": [{"seq","time","kind","change","data"}], "next": i64}`。使用 `kinds`/`exclude` 且返回条数少于 `limit` 时，`next` 越过已落盘的跳过事件（不超过 `events_durable`）。
 
-会报的错码：`protocol`、`usage`（含歧义 `change` 前缀 `data.candidates`）、`invalid`、`not_found`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`（含歧义 `change` 前缀 `data.candidates`）、`invalid`、`not_found`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `queue`
 
@@ -104,13 +104,13 @@
 
 回答总是 `{"entries": [...]}`（按 `entry` 查也是单元素数组；列表按 `entry` 升序）。
 
-每条固定 20 个键：`entry`（i64 \| null）、`kind`（`land`\|`revert`\|`rollback`）、`change`（string \| null）、`version`（string，退回为空串）、`message`（string）、`state`、`reason`（string，未结束为 `""`）、`detail`（object \| null）、`candidate`（string \| null）、`main`（string \| null，做候选或结算时的主干）、`attempts`（i64，做过几次候选）、`enqueued`（i64）、`ended`（i64 \| null）、`reverts`（string \| null）、`to`（string \| null）、`upto`（string \| null）、`files`（i64）、`head`（string \| null）、`who`（Who \| null）、`checks`（数组）。
+每条有以下 20 个键：`entry`（i64 \| null）、`kind`（`land`\|`revert`\|`rollback`）、`change`（string \| null）、`version`（string，退回为空串）、`message`（string）、`state`、`reason`（string，未结束为 `""`）、`detail`（object \| null）、`candidate`（string \| null）、`main`（string \| null，做候选或结算时的主干）、`attempts`（i64，做过几次候选）、`enqueued`（i64）、`ended`（i64 \| null）、`reverts`（string \| null）、`to`（string \| null）、`upto`（string \| null）、`files`（i64）、`head`（string \| null）、`who`（Who \| null）、`checks`（数组）。
 
 `state` 共 6 种：`queued`（排着，无 `pending` 结论）、`waiting`（排着，至少一个必需检查程序的生效结论是 `pending`）、`landed`、`rejected`、`noop`、`canceled`。前两种读时现算，库里 `outcome` 均为 `NULL`。
 
 `checks[*]` 对应当前配置的每个必需检查程序（`hooks/pre-land` 排最先且 `by` 为 `"pre-land"`，后接 `aigit.preLand`），每项固定 9 个键：`by`（string）、`decision`（`pass`\|`fail`\|`pending`\|`null`）、`about`（`candidate`\|`version`\|`null`）、`commit`（string \| null）、`message`（string，无结论为 `""`）、`paths`（string[] \| null）、`auto`（bool）、`infra`（string \| null）、`time`（i64 \| null）。
 
-会报的错码：`protocol`、`usage`、`not_found`、`no_main`、`bad_ref`、`git`、`db`、`io`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`not_found`、`no_main`、`bad_ref`、`git`、`db`、`io`。
 
 ## `merge`
 
@@ -126,4 +126,4 @@
 
 回答固定 6 键（带与不带 `theirs` 开头均核对主干）：`main`、`main_tree`、`theirs_tree`（省略 `theirs` 时等于 `main_tree`）、`base_tree`、`tree`、`conflicts`（string[]）。
 
-会报的错码：`protocol`、`usage`、`invalid`、`not_found`、`path`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`invalid`、`not_found`、`path`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。

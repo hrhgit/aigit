@@ -1,32 +1,33 @@
-//! Format-1 upgrade verification and rebuild helpers split from `reconcile.rs`.
-use super::history::{ReconcileMode, apply_reconcile};
-use super::reconcile::{TRUNK_MAIN, TRUNK_STEP, write_trunk_guard};
+//! Upgrade verification and rebuild helpers split from `reconcile.rs`.
+use super::db::mark_stale;
+use super::history::{OldRecords, ReconcileMode, apply_reconcile};
+use super::reconcile::{TRUNK_MAIN, TRUNK_STEP};
 use super::{MAIN, meta_get, meta_set, rows};
 use crate::error::{Result, err};
 use crate::git::Git;
-use crate::message::{CommitKind, CommitTrailers};
+use crate::message::CommitKind;
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashSet};
 
-/// Unified rebuild helper for format 1 -> 2 upgrade (`store/upgrade/`):
-/// invokes the single `FullRebuild` path (preserving existing timestamps and
-/// emitting state-diff events for newly discovered side-branch landings, R-18)
-/// and records `trunk_main`, `trunk_step`, and `trunk_guard`.
-pub(super) fn rebuild_trunk_in_tx(git: &Git, db: &Connection, main: &str) -> Result<()> {
+/// Upgrade (`store/upgrade/`): build every trunk fact from git through the
+/// single `FullRebuild` path against what the old tables told readers
+/// (`OldRecords`); records `trunk_main` and `trunk_step`. Like the normal
+/// reconcile it marks every conflict stale (reopened changes need theirs
+/// computed) and returns the queue entries it settled, whose candidate refs
+/// the caller deletes after commit.
+pub(super) fn rebuild_trunk_in_tx(
+    git: &Git,
+    db: &Connection,
+    main: &str,
+    old: &OldRecords,
+) -> Result<Vec<i64>> {
     let batches = git.step_batches(None, main)?;
-    let outcome = apply_reconcile(
-        db,
-        &batches,
-        ReconcileMode::FullRebuild {
-            preserve_created: true,
-        },
-        None,
-        main,
-    )?;
+    let mode = ReconcileMode::FullRebuild { upgrade: Some(old) };
+    let outcome = apply_reconcile(git, db, &batches, mode, None, main)?;
     meta_set(db, TRUNK_MAIN, main)?;
     meta_set(db, TRUNK_STEP, &outcome.final_step.to_string())?;
-    write_trunk_guard(db, main, outcome.final_step)?;
-    Ok(())
+    mark_stale(db, "")?;
+    Ok(outcome.settled_ids)
 }
 
 /// Summary returned when `landings`, `reverted`, and `meta.last_main` agree
@@ -39,18 +40,19 @@ pub(super) struct MainCheck {
 }
 
 /// Verify a format-1 database against format-1's first-parent history rule
-/// before upgrading it to format 2 (K-16).
+/// before upgrading it (K-16).
 pub(super) fn verify_format1_main_history(git: &Git, db: &Connection) -> Result<MainCheck> {
     let main = check_last_main_ref(git, db)?;
     let versions: HashSet<(String, String)> =
         rows(db, "SELECT commit_sha, change_id FROM versions", [])?
             .into_iter()
             .collect();
-    let commits = git.log_first_parent(None, &main)?;
+    let batches = git.step_batches(None, &main)?;
     let mut exp_l: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut exp_r: BTreeMap<String, String> = BTreeMap::new();
-    for c in &commits {
-        match CommitTrailers::parse(&c.message).into_kind() {
+    for batch in &batches {
+        let c = batch.commits.last().expect("step contains its tip");
+        match git.commit_trailers(c).into_kind() {
             CommitKind::Landing { change, version }
                 if versions.contains(&(version.clone(), change.clone())) =>
             {
@@ -69,7 +71,7 @@ pub(super) fn verify_format1_main_history(git: &Git, db: &Connection) -> Result<
     check_legacy_tables(db, &exp_l, &exp_r)?;
     Ok(MainCheck {
         main,
-        commits: commits.len(),
+        commits: batches.len(),
         landings: exp_l.len(),
         reverted: exp_r.len(),
     })

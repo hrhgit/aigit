@@ -369,3 +369,29 @@ fn revert_uses_landed_commit_subject_line() {
     let rev2_subj = lab.git(&repo, &["log", "-1", "--format=%s", "refs/aigit/main"]);
     assert_eq!(rev2_subj, "撤回：explicit landing title");
 }
+
+// 从 git 全量重算主干事实时，重新认出来的落地保留第一次记下的时间，不改成重算的时刻
+// （复审 M-17）。
+#[test]
+fn full_rebuild_keeps_landing_times() {
+    let lab = Lab::new("sf7-rebuild-times");
+    let repo = lab.repo();
+    crate::common::queued(&lab, "w1", 2, "one");
+    lab.quiet(&repo, &["queue", "run"]);
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute_batch(
+        "UPDATE trunk_landings SET created=1234;
+         DELETE FROM meta WHERE key='trunk_main';",
+    )
+    .unwrap();
+    lab.quiet(&repo, &["ls"]);
+    let (rebuilt, times): (i64, String) = db
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM meta WHERE key='trunk_main'),
+                    (SELECT group_concat(created) FROM trunk_landings)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((rebuilt, times.as_str()), (1, "1234"));
+}

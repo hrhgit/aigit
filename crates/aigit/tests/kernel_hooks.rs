@@ -1,6 +1,6 @@
 //! Pre-land hooks: voided answers when main moves, allow/deny/crash/timeout,
 //! pending/retry, output flood, cancellation while asking, and nested `land`
-//! (docs/core/acceptance.md #5, #6, #20, #62, #65, #87; docs/core/merge.md,
+//! (docs/core/acceptance/README.md #5, #6, #20, #62, #65, #87; docs/core/merge.md,
 //! docs/core/plugins.md).
 mod common;
 

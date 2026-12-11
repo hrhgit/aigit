@@ -197,7 +197,7 @@ fn k15_gpg_signature_display_config_does_not_break_git_history_queries() {
 }
 
 #[test]
-fn k17_nolib_merges_and_lca_do_not_explode_git_spawns() {
+fn k17_nolib_merges_do_not_explode_git_spawns() {
     let repo = Repo::new("k17-nolib-spawns");
     let c0 = repo.commit("c0");
     let mut tip = c0.clone();
@@ -230,16 +230,6 @@ fn k17_nolib_merges_and_lca_do_not_explode_git_spawns() {
         spawns_batches <= 4,
         "step_batches over 30 merges spawned {spawns_batches} git processes (expected <= 4)"
     );
-
-    let b1 = prog.started();
-    let lca1 = prog.first_parent_lca(&tip, &c0).unwrap();
-    let s1 = prog.started() - b1;
-    let b2 = prog.started();
-    let lca2 = prog.first_parent_lca(&tip, &c0).unwrap();
-    let s2 = prog.started() - b2;
-    assert_eq!(lca1, lca2);
-    assert!(s1 > 0);
-    assert_eq!(s2, 0, "second first_parent_lca call should hit cache");
 }
 
 #[test]

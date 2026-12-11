@@ -146,42 +146,24 @@ pub fn advance_env(lab: &Lab, body: Value, envs: &[(&str, &str)]) -> Run {
     lab.run(&lab.repo(), &["request"], &all_envs, Some(&req.to_string()))
 }
 
-type TrunkLandingRow = (String, String, String, Option<String>, Option<String>);
+type TrunkLandingRow = (String, String, String, Option<String>);
 
-/// Normalized snapshot of SQLite landing/revert tables + `changes` view for rebuild parity checks.
+/// Normalized snapshot of the trunk facts + `changes` view for rebuild parity checks.
 #[derive(Debug, PartialEq, Eq)]
 pub struct LandingSnapshot {
-    pub landings: Vec<(String, String, String)>,
-    pub reverted: Vec<(String, String)>,
     pub trunk_landings: Vec<TrunkLandingRow>,
     pub changes: BTreeMap<String, Value>,
 }
 
 pub fn capture_landing_snapshot(lab: &Lab) -> LandingSnapshot {
     let db = Connection::open(lab.data().join("state.db")).unwrap();
-    let landings = db
-        .prepare("SELECT main_commit, change_id, version FROM landings ORDER BY change_id, rowid")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
-    let reverted = db
-        .prepare("SELECT landing, main_commit FROM reverted ORDER BY landing, main_commit")
-        .unwrap()
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .unwrap()
-        .map(Result::unwrap)
-        .collect();
     let trunk_landings = db
         .prepare(
-            "SELECT main_commit, change_id, version, reverted_by, reverted_intent
+            "SELECT main_commit, change_id, version, reverted_by
              FROM trunk_landings ORDER BY step_no, batch_ord, main_commit",
         )
         .unwrap()
-        .query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .unwrap()
         .map(Result::unwrap)
         .collect();
@@ -200,24 +182,20 @@ pub fn capture_landing_snapshot(lab: &Lab) -> LandingSnapshot {
         changes.insert(id, slim);
     }
     LandingSnapshot {
-        landings,
-        reverted,
         trunk_landings,
         changes,
     }
 }
 
-/// Clear all SQLite landing/revert tables and `meta.last_main`, then trigger
+/// Clear the trunk facts and `meta.last_main`, then trigger
 /// reconcile via a normal request and assert row-for-row identical tables & views.
 pub fn assert_rebuild_matches(lab: &Lab, label: &str) {
     let before = capture_landing_snapshot(lab);
     {
         let db = Connection::open(lab.data().join("state.db")).unwrap();
         db.execute_batch(
-            "DELETE FROM landings;
-             DELETE FROM reverted;
-             DELETE FROM trunk_landings;
-             DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step', 'trunk_guard');",
+            "DELETE FROM trunk_landings;
+             DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step');",
         )
         .unwrap();
     }

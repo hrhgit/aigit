@@ -1,4 +1,4 @@
-//! End-to-end regression tests for K-11 (old/new format-2 mix causing pass_locked
+//! End-to-end regression tests for K-11 (lost trunk facts once caused a pass_locked
 //! infinite loop on revert) and K-16 (format-1 upgrade with side-branch landing).
 use crate::common::{AIGIT, Lab, MAIN};
 use crate::land_line;
@@ -55,9 +55,9 @@ fn k11_old_binary_writes_without_trunk_landings_do_not_infinite_loop_on_revert()
     let (ch, _v1, l_mid) = land_line(&lab, "w1", 2, "two");
     let before_count = lab.commits_on_main();
 
-    // Simulate an old format-2 binary (`6a1fab4bd~1`) having written `l_mid` into
-    // `landings` and `meta.last_main` on a DB that already has an empty `trunk_landings`
-    // table (no `trunk_main` watermark or stale `trunk_main` pointing before `l_mid`).
+    // A center whose `meta.last_main` already covers `l_mid` but whose `trunk_landings`
+    // rows and `trunk_main` watermark are gone (the K-11 case once came from an old
+    // format-2 binary; format 3 refuses those, the lost-facts shape stays tested).
     {
         let db = Connection::open(lab.data().join("state.db")).unwrap();
         db.execute_batch(

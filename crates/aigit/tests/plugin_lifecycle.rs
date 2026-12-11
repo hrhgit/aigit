@@ -1,6 +1,6 @@
 //! How plugins are run and registered: told of events side by side,
 //! registered again from scratch, the environment each way of calling gets,
-//! a plugin that is not there (docs/core/acceptance.md #170-#173).
+//! a plugin that is not there (docs/core/acceptance/README.md #170-#173).
 mod common;
 use common::*;
 use serde_json::Value;

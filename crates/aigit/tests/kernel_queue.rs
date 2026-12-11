@@ -1,7 +1,7 @@
 //! Kernel landing queue: version pinning, concurrent linear landings, error
 //! isolation, late cancellation, batched landings, candidate replacement, git
 //! ref refusal, and closed stdout on `--no-wait`
-//! (docs/core/acceptance.md #2, #3, #8, #15, #18, #24, #39, #128;
+//! (docs/core/acceptance/README.md #2, #3, #8, #15, #18, #24, #39, #128;
 //! docs/core/merge.md).
 mod common;
 

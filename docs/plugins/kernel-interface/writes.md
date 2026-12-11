@@ -15,9 +15,9 @@
 | `dir` | object \| null | 否 | `null` | 工作目录对象，允许键 `machine`/`path`/`git_dir`/`id`（各为 string \| null） |
 | `head` | string \| null | 否 | `null` | 工作目录当时的 `HEAD` 提交号（空串视作 `null`） |
 
-回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。若主干历史里已有落这一版的记录（`trunk_landings`），在同一次写入里按索引 `trunk_landings_ver` 补记投影（不扫 git 历史）：仅当该版此刻在主干上生效时发一次 `landed`；若该版在主干上早已被撤回，则补记已撤回记录而不发 `landed`/`reverted`（与版本先到、落地后到的结果及事件流一致）。
+回答：单项改动对象（字段同 `reads.md` 的 `changes[*]`，不含 `ok`/`versions`/`dir`，固定带 `conflicts`/`landings`/`queue`），加顶层 `main`（string \| null）与 `added`（bool，新记一版为 `true`，同提交幂等重发为 `false`）。若主干历史里已有落这一版的记录（`trunk_landings`），在同一次写入里按改动索引 `trunk_landings_change` 查出（不扫 git 历史）：每笔仍生效的落地各发一次 `landed`；早已被撤回的不发 `landed`/`reverted`。
 
-会报的错码：`protocol`、`usage`、`invalid`（基线不在主干带 `data: {"base","main"}`）、`submodule`（`data: {"paths"}`）、`bad_name`、`path`、`closed`、`changed`（`data: {"latest"}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`invalid`（基线不在主干带 `data: {"base","main"}`）、`submodule`（`data: {"paths"}`）、`bad_name`、`path`、`closed`、`changed`（`data: {"latest"}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `close`
 
@@ -27,11 +27,11 @@
 |---|---|---|---|---|
 | `change` | string | 是 | 无 | 改动号或前缀 |
 | `reason` | string | 否 | `"closed"` | 关闭原因 |
-| `expect` | object | 否 | 无 | 仅认 `queued: false`：改动没有排着的 `land` 条目才关闭（不查 `revert`） |
+| `expect` | object | 否 | 无 | 仅认 `queued: false`：要求没有排着的 `land` 条目。 |
 
 回答：同 `publish` 的单项改动对象加顶层 `main`（不含 `added`）。
 
-会报的错码：`protocol`、`usage`（含歧义前缀 `data.candidates`）、`invalid`、`not_found`、`changed`（`data: {"queued": true}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`（含歧义前缀 `data.candidates`）、`invalid`、`not_found`、`changed`（`data: {"queued": true}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `enqueue`
 
@@ -43,11 +43,13 @@
 | 撤回一次落地（`revert`） | `revert`（主干够得着历史上的落地提交，按该提交本身是否已被直接撤回判定；按改动撤回由调用方先查 `changes`） | `message`（默认 `""`）、`who`（三段名字对象，省略用本机身份） |
 | 退回到某个提交（`rollback`） | `to`（第一父提交线上的提交）、`expect.main`（当前主干，**必填**） | `message`（默认 `""`）、`who`（三段名字对象） |
 
+待认版本的落地直接 `revert` 报 `not_found`。本机队列已结算的候选即使后来丢了版本行，仍可按提交撤回。
+
 `land` 与 `revert` 不支持任何 `expect` 键（可省略或写 `null`/`{}`）。
 
-回答：单个 20 键条目对象（同 `reads.md` 的 `queue` 单条，不包 `entries`）。若该版已被外部直接落地且库里无对应队列行，返回合成 `landed` 条目（`entry: null`、`attempts: 0`、`candidate` 为该落地提交、`main` 为落地提交的第一父[落地前主干，根提交为 `null`]、`who` 取 `landings` 表所记作者）。
+回答：单个条目对象（同 `reads.md` 的 `queue` 单条，不包 `entries`）。若该版已被外部直接落地且库里无对应队列行，返回合成 `landed` 条目（`entry: null`、`attempts: 0`、`candidate` 为该落地提交、`main` 为落地提交的第一父[落地前主干，根提交为 `null`]、`who` 取 `trunk_landings` 表所记作者）。
 
-会报的错码：`protocol`、`usage`、`invalid`、`not_found`、`closed`、`replaced`（`data: {"by","version"}` 或 `{"landed","version"}`）、`reverted`（`data: {"landing","by"}`）、`changed`（`data: {"main"}`）、`empty`、`not_on_main`（`data: {"to","main"}`）、`bad_name`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`invalid`、`not_found`、`closed`、`replaced`（`data: {"by","version"}` 或 `{"landed","version"}`）、`reverted`（`data: {"landing","by"}`）、`changed`（`data: {"main"}`）、`empty`、`not_on_main`（`data: {"to","main"}`）、`bad_name`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `cancel`
 
@@ -60,9 +62,9 @@
 
 无论条目是否已结束（含 `landed`、`rejected`、`noop`、`canceled`），带 `expect.version` 时均先核对，不符报 `changed`（`data.version` 给出当前版本或 `null`）；相符或未带时，对已结束条目幂等返回该条目现状（`ok: true`，不报 `cannot_cancel`；`cannot_cancel` 只由命令行 `aigit queue cancel` 包装）。
 
-回答：单个 20 键条目对象。
+回答：单个条目对象。
 
-会报的错码：`protocol`、`usage`、`not_found`、`changed`（`data: {"version"}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`not_found`、`changed`（`data: {"version"}`）、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `verdict`
 
@@ -77,12 +79,13 @@
 | `paths` | string[] \| null | 否 | `null` | 涉及文件路径列表 |
 | `auto` | bool \| null | 否 | `false` | `pending` 时是否由检查程序自动收尾 |
 | `infra` | string \| bool \| null | 否 | `null` | 环境故障种类（`true` 折算 `"infra"`，`false`/`""`/`null` 为无） |
+| `expect` | object | 否 | 无 | 仅接受空对象或 `null`。 |
 
-同一 `(by, commit)` 后写覆盖先写。内核仅对认得的提交落库：已记版本、主干够得着的历史上的提交、`landings` 记录、或排着的条目的当前候选；其余（旧候选、不存在提交）收下不记、不报错。写 `pending` 时对匹配的排着的条目发 `waiting` 事件。
+同一 `(by, commit)` 后写覆盖先写。内核仅对认得的提交落库：已记版本、主干第一父线上的提交、`trunk_landings` 记录、或排着的条目的当前候选；其余（旧候选、不存在提交）收下不记、不报错。写 `pending` 时对匹配的排着的条目发 `waiting` 事件。
 
 回答：`{"used": bool, "by": string, "commit": string, "decision": string | null}`。`used` 在写入前的核对态计算：该提交是不是任一排着的条目的候选或 `land` 版本（对主干提交落库时 `used` 为 `false`）；`commit` 为解析后的完整 SHA，找不到提交时原样返回入参。
 
-会报的错码：`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `advance`
 
@@ -97,9 +100,11 @@
 | `message` | string | 否 | `"并入 <前12位>"` | 合并提交说明 |
 | `who` | Who \| null | 否 | 本机身份 | 合并提交作者（三段名字对象） |
 
+传完整提交号时，中心可在队列锁外检查本地对象。拿锁后重新核对主干和目标，仍按当前主干决定能否推进。缺少对象时报错，不触发部分克隆的远端下载。
+
 回答：`{"main": string, "from": string, "advanced": bool, "merged": bool}`。主干已包含 `commit` 时不动（`advanced: false`、`merged: false`），仍跑一遍 `pass`。注意：返回前会在同一把 `queue.lock` 内继续跑 `pass`，若队列里有可落条目，回答里的 `main` 可能已经越过 `commit`（甚至 `advanced: false` 时 `main != from`）。
 
-会报的错码：`protocol`、`usage`、`not_found`、`changed`（`data: {"main"}`）、`landing_outside`（`data: {"commits","main"}`）、`not_fast_forward`（`data: {"main"}`）、`unrelated`（`data: {"main"}`）、`conflict`（`data: {"paths","main"}`）、`main_moved`、`bad_name`、`path`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`not_found`、`changed`（`data: {"main"}`）、`landing_outside`（`data: {"commits","main"}`）、`not_fast_forward`（`data: {"main"}`）、`unrelated`（`data: {"main"}`）、`conflict`（`data: {"paths","main"}`）、`main_moved`、`bad_name`、`path`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `connect`
 
@@ -109,13 +114,14 @@
 |---|---|---|---|---|
 | `dir` | 非空 string | 是 | 无 | 工作目录绝对路径 |
 | `dir_id` | 非空 string \| null | 否 | `null` | 工作目录编号 |
+| `expect` | object | 否 | 无 | 仅接受空对象或 `null`。 |
 | `branch` | 非空 string \| null | 否 | `null` | 分支名（分离 HEAD 为 `null`） |
 
-回答：`{"seq": i64}`（`dir_connected` 事件序号，已落盘）。会报的错码：`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
+回答：`{"seq": i64}`（`dir_connected` 事件序号，已落盘）。会报的错码：`reconcile`（核对时队列无法前进）、`protocol`、`usage`、`no_main`、`bad_ref`、`git`、`db`、`io`、`nested`。
 
 ## `expect` 条件写细则
 
-带条件的写统一放在顶层 `expect` 对象里（省略或 `null` 表示不带条件，非对象或写了该请求不认的键报 `usage`）。条件不符（包括写了不存在的提交）一律拒绝并报错误码 `changed`，`data` 用和 `expect` 相同的键给出当前值（不另报 `not_found`）。
+带条件的写统一放在顶层 `expect` 对象里（省略或 `null` 表示不带条件，非对象或写了该请求不认的键报 `usage`）。条件不符报 `changed`，`data` 用和 `expect` 相同的键给出当前值（不另报 `not_found`）。
 
 | 请求 | 允许的键 | 类型 | 核对规则 |
 |---|---|---|---|

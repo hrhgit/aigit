@@ -7,8 +7,9 @@ use std::path::Path;
 use std::time::Duration;
 
 /// Data directory format version.
-/// 格式 2 是 2026-12-09 定的；以后再有旧程序不能读的改动才提。
-pub(super) const FORMAT: &str = "2";
+/// 格式 3 是 2026-12-10 定的：主干事实表 `trunk_landings`，不再给格式 2 的
+/// 程序投影旧表。以后再有旧程序不能读的改动才提。
+pub(super) const FORMAT: &str = "3";
 
 pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS changes(
   attached INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS changes_state ON changes(state);
 CREATE INDEX IF NOT EXISTS origins_attached ON changes(machine, dir_id) WHERE attached=1;
+CREATE INDEX IF NOT EXISTS changes_dir ON changes(dir_id, created, id);
 CREATE TABLE IF NOT EXISTS versions(
   commit_sha TEXT PRIMARY KEY, change_id TEXT NOT NULL, seq INTEGER NOT NULL,
   tree TEXT NOT NULL, base TEXT NOT NULL, name TEXT NOT NULL, email TEXT NOT NULL,
@@ -27,16 +29,9 @@ CREATE TABLE IF NOT EXISTS versions(
   machine TEXT, machine_id TEXT, agent TEXT, head TEXT,
   UNIQUE(change_id, seq));
 CREATE INDEX IF NOT EXISTS versions_head ON versions(head, change_id) WHERE head IS NOT NULL;
--- Transitional format-2 legacy tables (`landings`, `reverted`): projected from
--- `trunk_landings` solely so format-2 readers prior to `trunk_landings` keep
--- working. Deletion condition: remove once format bumps to 3 (or pre-`trunk_landings`
--- format-2 binaries are no longer supported).
-CREATE TABLE IF NOT EXISTS landings(
-  main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
-  created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
-CREATE INDEX IF NOT EXISTS landings_change ON landings(change_id);
-CREATE TABLE IF NOT EXISTS reverted(
-  landing TEXT PRIMARY KEY, main_commit TEXT NOT NULL, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS trunk_positions(
+  sha TEXT PRIMARY KEY, step INTEGER NOT NULL, first_parent INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS trunk_positions_step ON trunk_positions(step);
 CREATE TABLE IF NOT EXISTS trunk_landings(
   main_commit TEXT PRIMARY KEY,
   change_id TEXT NOT NULL,
@@ -47,7 +42,6 @@ CREATE TABLE IF NOT EXISTS trunk_landings(
   reverted_by TEXT,
   reverted_step INTEGER,
   reverted_ord INTEGER,
-  reverted_intent TEXT,
   created INTEGER NOT NULL,
   name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
 CREATE INDEX IF NOT EXISTS trunk_landings_change ON trunk_landings(change_id, step_no, batch_ord);
@@ -72,7 +66,6 @@ CREATE TABLE IF NOT EXISTS queue(
   target TEXT,
   upto TEXT,
   who TEXT,
-  intent TEXT,
   message TEXT NOT NULL DEFAULT '',
   files INTEGER NOT NULL DEFAULT 0,
   enqueued INTEGER NOT NULL,
@@ -122,12 +115,10 @@ pub(super) fn check_format(format: Option<&str>) -> Result<()> {
         return Ok(());
     }
     let text = match format {
-        // Transitional format 1 -> 2 upgrade hint: remove once `/srv/aigit` has
-        // switched to format 2 and one stable release has been cut afterward.
-        Some("1") => {
-            "这个中心是旧格式（1），这一版 aigit 只认格式 2。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
-                .to_string()
-        }
+        // Transitional upgrade hint, removed together with `store/upgrade/`.
+        Some(old @ ("1" | "2")) => format!(
+            "这个中心是旧格式（{old}），这一版 aigit 只认格式 {FORMAT}。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。"
+        ),
         Some(v) if !v.is_empty() => format!("数据目录的格式是 {v}，这个程序只认 {FORMAT}。"),
         Some(_) => format!("数据目录的格式是 空，这个程序只认 {FORMAT}。"),
         None => format!("数据目录的格式是 无，这个程序只认 {FORMAT}。"),
@@ -184,22 +175,22 @@ const REQUIRED_TABLES: &[&str] = &[
     "conflicts",
     "diffs",
     "events",
-    "landings",
     "merges",
     "meta",
     "queue",
-    "reverted",
     "stale",
     "trunk_landings",
+    "trunk_positions",
     "verdicts",
     "versions",
 ];
 
 const REQUIRED_INDEXES: &[&str] = &[
     "changes_state",
+    "changes_dir",
     "origins_attached",
     "versions_head",
-    "landings_change",
+    "trunk_positions_step",
     "trunk_landings_change",
     "trunk_landings_step",
     "trunk_landings_rev_step",
@@ -217,9 +208,9 @@ const REQUIRED_INDEXES: &[&str] = &[
     "diffs_time",
 ];
 
-/// Read-only check whether all tables, columns, and indexes required by
-/// `SCHEMA` are already present (so opening a center touched by an older
-/// format-2 binary does not start a write transaction or rewrite `user_version`).
+/// Read-only check whether all tables and indexes required by `SCHEMA` are
+/// already present, so an open does not start a write transaction or rewrite
+/// `user_version` when they are.
 pub(super) fn schema_is_current(db: &Connection) -> Result<bool> {
     let tables: std::collections::HashSet<String> = super::db::column(
         db,
@@ -238,40 +229,35 @@ pub(super) fn schema_is_current(db: &Connection) -> Result<bool> {
     )?
     .into_iter()
     .collect();
-    if !REQUIRED_INDEXES.iter().all(|idx| indexes.contains(*idx)) {
-        return Ok(false);
-    }
-    let tl_cols: std::collections::HashSet<String> = super::db::column(
-        db,
-        "SELECT name FROM pragma_table_info('trunk_landings')",
-        [],
-    )?
-    .into_iter()
-    .collect();
-    if !tl_cols.contains("reverted_ord")
-        || !tl_cols.contains("reverted_intent")
-        || tl_cols.contains("spell_live")
-    {
-        return Ok(false);
-    }
-    let q_has_intent: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='intent')",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(q_has_intent)
+    Ok(REQUIRED_INDEXES.iter().all(|idx| indexes.contains(*idx)))
 }
 
 /// Create any missing tables, columns, and indexes (`IF NOT EXISTS`) in one
 /// atomic transaction. Writes `PRAGMA user_version` only when `write_mark` is
 /// true (`Store::init`) so read-only opens never rewrite `user_version` (R-45).
 ///
-/// Cache tables like `trunk_landings` are populated solely by the single main
-/// reconciliation path (`store/reconcile.rs`), never seeded from legacy tables.
+/// `trunk_landings` is filled solely by the single main reconciliation path
+/// (`store/reconcile.rs`).
 pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    upgrade_format2_preview_schema(&tx)?;
+    let trunk_tables = |tx: &Connection| -> Result<i64> {
+        Ok(tx.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' \
+             AND name IN ('trunk_landings','trunk_positions')",
+            [],
+            |r| r.get(0),
+        )?)
+    };
+    let had_trunk_tables = trunk_tables(&tx)? == 2;
     tx.execute_batch(SCHEMA)?;
+    if !had_trunk_tables {
+        // The trunk tables were just made empty: the watermark that said
+        // they were filled up to `trunk_main` no longer holds (M-03).
+        tx.execute(
+            "DELETE FROM meta WHERE key IN (?1, ?2)",
+            [super::reconcile::TRUNK_MAIN, super::reconcile::TRUNK_STEP],
+        )?;
+    }
     if write_format {
         if let Some(existing) = meta_get(&tx, "format")? {
             check_format(Some(&existing))?;
@@ -281,54 +267,6 @@ pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
         tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     }
     tx.commit()?;
-    Ok(())
-}
-
-/// Transitional migration for earlier format-2 layouts (`trunk_landings` with
-/// `spell_live` or without `reverted_intent`, and `queue` without `intent`):
-/// drop obsolete `trunk_landings` cache + watermarks so `reconcile` rebuilds it
-/// from git history, and add `queue.intent`.
-/// Deletion condition: remove once format bumps to 3 (or no earlier format-2
-/// databases remain).
-fn upgrade_format2_preview_schema(tx: &Connection) -> Result<()> {
-    let has_tl: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trunk_landings')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_tl {
-        let has_intent: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trunk_landings') WHERE name='reverted_intent')",
-            [],
-            |r| r.get(0),
-        )?;
-        let has_spell: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trunk_landings') WHERE name='spell_live')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_intent || has_spell {
-            tx.execute_batch(
-                "DROP TABLE trunk_landings;
-                 DELETE FROM meta WHERE key IN ('trunk_main', 'trunk_step', 'trunk_guard');",
-            )?;
-        }
-    }
-    let has_queue: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queue')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_queue {
-        let has_q_intent: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='intent')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_q_intent {
-            tx.execute("ALTER TABLE queue ADD COLUMN intent TEXT", [])?;
-        }
-    }
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! Data directory format (`meta.format = "2"`) refusal tests for `Store::open`
+//! Data directory format (`meta.format = "3"`) refusal tests for `Store::open`
 //! and `Store::init`, verifying old/unknown/missing formats are rejected
 //! without modifying `state.db`.
 mod common;
@@ -10,9 +10,9 @@ use rusqlite::Connection;
 use std::fs;
 use std::path::Path;
 
-// Transitional format-1 hint: remove together with `store/upgrade.rs` once
-// `/srv/aigit` has switched to format 2 and one stable release has been cut afterward.
-const FORMAT_1_MSG: &str = "这个中心是旧格式（1），这一版 aigit 只认格式 2。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。";
+// Transitional format-1 hint: remove together with `store/upgrade/mod.rs` once
+// `/srv/aigit` has switched to format 3 and one stable release has been cut afterward.
+const FORMAT_1_MSG: &str = "这个中心是旧格式（1），这一版 aigit 只认格式 3。用 aigit init --upgrade 升级；先看要做什么加 --dry-run。";
 
 fn make_raw_db(common: &Path, sql: &str) -> std::path::PathBuf {
     let dir = common.join("aigit");
@@ -50,21 +50,21 @@ fn format_value(common: &Path) -> Option<String> {
 }
 
 #[test]
-fn init_writes_format_2_and_reinit_succeeds() {
+fn init_writes_format_3_and_reinit_succeeds() {
     let repo = Repo::new("format2-init");
     let _ = repo.commit("base");
     let common = repo.dir().join(".git");
 
     let store = Store::init(&common, &repo.dir(), Some("main")).unwrap();
-    assert_eq!(format_value(&common).as_deref(), Some("2"));
+    assert_eq!(format_value(&common).as_deref(), Some("3"));
     drop(store);
 
     let opened = Store::open(&common).unwrap();
-    assert_eq!(format_value(&common).as_deref(), Some("2"));
+    assert_eq!(format_value(&common).as_deref(), Some("3"));
     drop(opened);
 
     let reinit = Store::init(&common, &repo.dir(), Some("main")).unwrap();
-    assert_eq!(format_value(&common).as_deref(), Some("2"));
+    assert_eq!(format_value(&common).as_deref(), Some("3"));
     drop(reinit);
 }
 
@@ -131,7 +131,7 @@ fn missing_format_row_is_refused_by_open_and_init_without_modifying_db() {
         .err()
         .expect("open must refuse missing format");
     assert_eq!(open_err.code, "format");
-    assert_eq!(open_err.message, "数据目录的格式是 无，这个程序只认 2。");
+    assert_eq!(open_err.message, "数据目录的格式是 无，这个程序只认 3。");
     assert_eq!(
         fs::read(&db_path).unwrap(),
         before,
@@ -142,7 +142,7 @@ fn missing_format_row_is_refused_by_open_and_init_without_modifying_db() {
         .err()
         .expect("init must refuse missing format");
     assert_eq!(init_err.code, "format");
-    assert_eq!(init_err.message, "数据目录的格式是 无，这个程序只认 2。");
+    assert_eq!(init_err.message, "数据目录的格式是 无，这个程序只认 3。");
     assert_eq!(
         fs::read(&db_path).unwrap(),
         before,
@@ -155,8 +155,9 @@ fn missing_format_row_is_refused_by_open_and_init_without_modifying_db() {
 #[test]
 fn unknown_format_value_is_refused_by_open_and_init_without_modifying_db() {
     for (val, expected_msg) in [
-        ("3", "数据目录的格式是 3，这个程序只认 2。"),
-        ("", "数据目录的格式是 空，这个程序只认 2。"),
+        ("4", "数据目录的格式是 4，这个程序只认 3。".to_string()),
+        ("", "数据目录的格式是 空，这个程序只认 3。".to_string()),
+        ("2", FORMAT_1_MSG.replace("（1）", "（2）")),
     ] {
         let repo = Repo::new(&format!("format-other-{val}"));
         let _ = repo.commit("base");
@@ -192,7 +193,7 @@ fn empty_state_db_finishes_init_while_non_empty_without_meta_is_refused() {
     fs::create_dir_all(common_empty.join("aigit")).unwrap();
     fs::write(common_empty.join("aigit/state.db"), b"").unwrap();
     let store = Store::init(&common_empty, &repo_empty.dir(), Some("main")).unwrap();
-    assert_eq!(format_value(&common_empty).as_deref(), Some("2"));
+    assert_eq!(format_value(&common_empty).as_deref(), Some("3"));
     drop(store);
 
     let repo_other = Repo::new("format-no-meta-table");
@@ -206,7 +207,7 @@ fn empty_state_db_finishes_init_while_non_empty_without_meta_is_refused() {
     assert_eq!(err.code, "format");
     assert_eq!(
         err.message,
-        "数据目录缺少 meta 表，不是这个程序能认的格式 2。"
+        "数据目录缺少 meta 表，不是这个程序能认的格式 3。"
     );
     assert_eq!(fs::read(&db_path).unwrap(), before);
 }

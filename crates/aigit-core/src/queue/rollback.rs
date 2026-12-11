@@ -2,7 +2,7 @@
 //! what happened on main's first-parent line after `target` up to `upto` is
 //! undone by one new commit on main.
 use crate::error::Result;
-use crate::message::{CommitKind, CommitTrailers};
+
 use crate::names::Who;
 use crate::queue::Made;
 use crate::store::Store;
@@ -18,17 +18,10 @@ pub(crate) fn on_main_line(store: &Store, commit: &str, main: &str) -> Result<bo
     if commit == main {
         return Ok(true);
     }
-    if store.meta(crate::store::TRUNK_MAIN)?.as_deref() == Some(main)
-        && let Some(cl) = crate::store::landings::commit_landing(&store.db, commit)?
-    {
-        return Ok(cl.on_first_parent);
-    }
-    if store
-        .git
-        .first_parent_dist_from(main, commit, 512)?
-        .is_some()
-    {
-        return Ok(true);
+    if store.meta(crate::store::TRUNK_MAIN)?.as_deref() == Some(main) {
+        return Ok(
+            crate::store::landings::trunk_position(&store.db, commit)?.is_some_and(|(_, fp)| fp)
+        );
     }
     store.git.is_first_parent_ancestor(commit, main)
 }
@@ -38,7 +31,6 @@ pub(crate) struct Back {
     pub target: String,
     pub upto: String,
     pub who: Option<Who>,
-    pub intent: Option<String>,
 }
 
 /// How the request ends without a candidate: `(outcome, reason, detail)`.
@@ -53,30 +45,13 @@ pub(crate) fn make(
     main: &str,
     main_tree: &str,
 ) -> Result<std::result::Result<Made, Ended>> {
-    for end in [&back.target, &back.upto] {
-        if !on_main_line(store, end, main).unwrap_or(false) {
-            let detail = json!({
-                "main": main,
-                "to": back.target,
-                "upto": back.upto,
-                "message": "主干上已经没有它说的那个提交了",
-                "infra": true,
-            });
-            return Ok(Err(("rejected", "missing", detail)));
-        }
-    }
-    let mut landings = vec![];
-    for c in store.git.range_commits(Some(&back.target), &back.upto)? {
-        if !matches!(
-            CommitTrailers::parse(&c.message).into_kind(),
-            CommitKind::Landing { .. }
-        ) {
-            continue;
-        }
-        if store.is_live_landing(&c.id)? {
-            landings.push(c.id);
-        }
-    }
+    let Some(landings) = rollback_landings(store, back, main)? else {
+        let detail = json!({
+            "main": main, "to": back.target, "upto": back.upto,
+            "message": "主干上已经没有它说的那个提交了", "infra": true,
+        });
+        return Ok(Err(("rejected", "missing", detail)));
+    };
     let upto_tree = store.git.tree_of(&back.upto)?;
     let target_tree = store.git.tree_of(&back.target)?;
     let merged = store.merge3(&upto_tree, &target_tree, main_tree)?;
@@ -87,15 +62,7 @@ pub(crate) fn make(
             true => store.git.commit_info(&back.target)?.subject().to_string(),
             false => String::new(),
         };
-        crate::message::rollback(
-            message,
-            &back.target,
-            &back.upto,
-            &subject,
-            &landings,
-            back.intent.as_deref(),
-            &who,
-        )
+        crate::message::rollback(message, &back.target, &back.upto, &subject, &landings, &who)
     } else {
         String::new()
     };
@@ -105,4 +72,28 @@ pub(crate) fn make(
         who,
         always,
     }))
+}
+
+fn rollback_landings(store: &Store, back: &Back, main: &str) -> Result<Option<Vec<String>>> {
+    if store.meta(crate::store::TRUNK_MAIN)?.as_deref() == Some(main) {
+        let pos = |sha| crate::store::landings::trunk_position(&store.db, sha);
+        let (Some((from, true)), Some((to, true))) = (pos(&back.target)?, pos(&back.upto)?) else {
+            return Ok(None);
+        };
+        return crate::store::landings::live_between_steps(&store.db, from, to).map(Some);
+    }
+    // The caller may still be settling a different main. Keep Git's own
+    // membership/error result until the index has caught up to that snapshot.
+    for end in [&back.target, &back.upto] {
+        if !store.git.is_first_parent_ancestor(end, main)? {
+            return Ok(None);
+        }
+    }
+    let mut commits = Vec::new();
+    for c in store.git.range_commits(Some(&back.target), &back.upto)? {
+        if store.is_live_landing(&c.id)? {
+            commits.push(c.id);
+        }
+    }
+    Ok(Some(commits))
 }

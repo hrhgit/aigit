@@ -1,6 +1,6 @@
 //! Event-delivery plugins (`aigit.onEvent`, `hooks/on-event`), `plugin ls/run`,
 //! `dirs`, and the `aigit-tell` example plugin
-//! (docs/core/plugins.md; docs/core/acceptance.md #67-#76, #78, #130).
+//! (docs/core/plugins.md; docs/core/acceptance/README.md #67-#76, #78, #130).
 mod common;
 use common::*;
 use serde_json::Value;

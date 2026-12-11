@@ -1,4 +1,5 @@
-//! Format-1 inspection and upgrade-plan validation (`store/upgrade/`).
+//! Format-1 inspection and upgrade-plan validation (`store/upgrade/`), and the
+//! read-only open shared by every `--dry-run`.
 use super::super::db::{column, meta_get, one, rows};
 use super::super::schema::check_format;
 use crate::error::{Error, Result, err};
@@ -14,7 +15,6 @@ use std::time::Duration;
 pub(super) const F1_TABLES: &str = "asked changes claims conflicts diffs dropped events landings merges meta \
     origins queue queue_holders queue_hook_answers requests reverted reverts rollbacks stale \
     versions withdrawn_requests";
-pub(super) const F2_TABLES: &str = "changes conflicts diffs events landings merges meta queue reverted stale trunk_landings verdicts versions";
 pub(super) const DROPPED_F1_TABLES: &str = "requests asked withdrawn_requests claims dropped queue_holders queue_hook_answers reverts rollbacks";
 const KERNEL_META_KEYS: &str = "format machine last_main merge_rules events_durable";
 const RETIRED_META_KEYS: &str = "dir_meta_migrated queue_durable spread_gen spread_owed told_dropped told_dropped_hook dropped_check";
@@ -203,7 +203,7 @@ fn inspect_format_1(db: &Connection) -> Result<()> {
     };
     if fmt.as_deref() != Some("1") {
         check_format(fmt.as_deref())?;
-        return err("format", "这个中心已经是格式 2，不需要升级内核库");
+        return err("format", "这个中心不是格式 1");
     }
     Ok(())
 }
