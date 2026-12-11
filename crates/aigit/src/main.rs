@@ -299,7 +299,7 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             no_plugins,
             all_reverted,
         } => {
-            let center = session.prepare()?;
+            let center = session.prepare_readonly()?;
             let r = workdir::status_command(center, &dir, no_plugins, all_reverted)?;
             told(r, work_text::status_text)
         }

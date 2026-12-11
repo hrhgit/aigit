@@ -291,6 +291,9 @@ pub(super) fn work_details(r: &Value) -> Vec<String> {
     let st = &r["status"];
     let mut lines = Vec::new();
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
+    if r["unfinished_write"] == true {
+        lines.push("有一步写盘没做完，运行 aigit sync 接着做。".to_string());
+    }
     if !unresolved.is_empty() {
         lines.push(format!(
             "这些文件里有冲突标记要解，解完运行 aigit sync：{unresolved}"

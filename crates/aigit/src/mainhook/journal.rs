@@ -28,16 +28,7 @@ pub(crate) fn recover(center: &Center, locked: Option<&mut WorkDir>) -> Result<(
         },
     };
     let branch = entry.branch.as_deref().unwrap_or("");
-    let current = center.git.ref_commit(branch)?;
-    let reached = match current.as_deref() {
-        Some(c) if c == entry.from || c == entry.to => true,
-        Some(c) => {
-            center.git.is_ancestor(&entry.to, c)?
-                && !center.git.is_ancestor(&entry.to, &entry.from)?
-        }
-        None => false,
-    };
-    if !reached {
+    if center.git.ref_commit(branch)?.is_none() {
         return WriteStep::clear(&path);
     }
     match worktree::checked_out(center, branch)? {

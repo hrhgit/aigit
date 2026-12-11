@@ -1,7 +1,7 @@
 //! Recovering lost local/center version state (`recall`, `center_lost`,
 //! `newest_kept`) and adopting collaborator versions (`adopt`).
 use super::WorkDir;
-use super::recover_files::{Action, Taken, WriteStep};
+use super::recover_files::{Action, Taken, WritePhase, WriteStep};
 use super::state::TreeMove;
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
@@ -328,6 +328,9 @@ impl WorkDir {
                 conflicts: conflicts.clone(),
                 merging: merging.clone(),
             },
+            phase: WritePhase::Writing,
+            trunk_main: None,
+            staged: Vec::new(),
         };
         self.write_step(&step, "adopt_before_files")?;
         if let Some(main) = merging {

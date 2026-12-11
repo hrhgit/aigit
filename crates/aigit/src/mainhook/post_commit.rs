@@ -13,7 +13,7 @@ use crate::workdir::{
     self, TreeMove, TryOpen, WorkDir,
     apply::IndexMove,
     follow_steps::{FollowSteps, Target},
-    recover_files::{Action, MAIN_JOURNAL, WriteStep},
+    recover_files::{Action, MAIN_JOURNAL, WritePhase, WriteStep},
 };
 use aigit_core::error::{Result, err};
 use aigit_core::git::MAIN;
@@ -309,16 +309,18 @@ fn advance_worktree_step(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn replay_step_files(
     center: &Center,
     wd: &mut WorkDir,
     wanted_branch: &str,
     cur_head: &str,
     onto: &str,
+    trunk_main: &str,
     cur_disk: &str,
     disk_to: &str,
 ) -> Result<Option<Value>> {
-    let step = WriteStep {
+    let mut step = WriteStep {
         branch: Some(wanted_branch.to_string()),
         from: cur_head.to_string(),
         to: onto.to_string(),
@@ -327,6 +329,9 @@ fn replay_step_files(
             to: disk_to.to_string(),
         },
         action: Action::Replay,
+        phase: WritePhase::Writing,
+        trunk_main: Some(trunk_main.to_string()),
+        staged: Vec::new(),
     };
     let journal_path = center.dir.join(MAIN_JOURNAL);
     step.save(&journal_path)?;
@@ -337,6 +342,11 @@ fn replay_step_files(
             return Ok(Some(json!({"action": "blocked", "detail": e.message})));
         }
         return Err(e);
+    }
+    step.phase = WritePhase::Written;
+    step.save(&journal_path)?;
+    if cur_disk != disk_to {
+        aigit_core::platform::failpoint("merge_files");
     }
     let adv = branch::advance(
         center,
@@ -438,6 +448,7 @@ fn replay(
             wanted_branch,
             &cur_head,
             &onto,
+            &to.commit,
             &cur_disk,
             &disk_to,
         )? {

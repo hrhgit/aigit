@@ -225,8 +225,17 @@ pub(super) fn take_in(
     wait: bool,
     defer_rewrite: bool,
     fetch_attached: bool,
+    readonly: bool,
     wd: Option<&mut crate::workdir::WorkDir>,
 ) -> Result<Option<Looked>> {
+    if readonly
+        && center
+            .dir
+            .join(crate::workdir::recover_files::MAIN_JOURNAL)
+            .exists()
+    {
+        return Ok(Some(Looked { behind: None }));
+    }
     let step = {
         let Some(_turn) = branch_lock(center, wait)? else {
             return Ok(None);
@@ -292,6 +301,6 @@ pub(crate) fn ensure_intake_synced(
             return Ok(());
         }
     }
-    let _ = take_in(center, true, false, false, Some(wd))?;
+    let _ = take_in(center, true, false, false, false, Some(wd))?;
     Ok(())
 }

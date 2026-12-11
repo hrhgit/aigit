@@ -10,7 +10,7 @@ use aigit_core::platform::{now, test_pause};
 use serde_json::{Value, json};
 
 use super::follow_steps::FollowSteps;
-use super::recover_files::{Action, WriteStep};
+use super::recover_files::{Action, WritePhase, WriteStep};
 use super::state::TreeMove;
 use std::ops::ControlFlow;
 
@@ -142,11 +142,14 @@ fn walk_sync_steps<'a>(
         }
         let merged = text(&m["tree"]);
         wd.apply_merge(
+            center,
             to_commit.to_owned(),
             None,
             commit_base,
-            tree,
-            &merged,
+            TreeMove {
+                from: tree.clone(),
+                to: merged.clone(),
+            },
             conflicts,
         )?;
         out.merged |= merged != *tree;
@@ -178,7 +181,7 @@ fn walk_sync_steps<'a>(
 }
 
 /// Ask the center to close `change`, saying why.
-fn close_change(center: &Center, change: &str, reason: &str) -> Result<Value> {
+pub(super) fn close_change(center: &Center, change: &str, reason: &str) -> Result<Value> {
     ask(
         center,
         json!({"op": "close", "change": change, "reason": reason}),
@@ -268,18 +271,11 @@ fn prepare_abandon(center: &Center, wd: &mut WorkDir) -> Result<AbandonPlan> {
     })
 }
 
-/// `aigit abandon`: verify worktree state, ask the center to close the change
-/// under `aigit-work.lock`, save a backup commit, and reset files, index, and
-/// HEAD to main.
+/// `aigit abandon`: save a backup commit, reset files/index/HEAD to main via
+/// `WriteStep`, and only then close the change as `abandoned` (W25).
 pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
     let plan = prepare_abandon(center, wd)?;
     let change = wd.state.change.clone();
-    if let Some(id) = &change
-        && let Err(e) = close_change(center, id, "abandoned")
-        && e.code != "not_found"
-    {
-        return Err(e);
-    }
     let note = "aigit: 放弃前的备份\n";
     let backup = center
         .git
@@ -289,6 +285,7 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
         .git
         .update_ref(&kept, &backup, None, None)?
         .require_moved(&kept)?;
+    let staged = wd.staged_paths(&plan.head)?;
     let step = WriteStep {
         branch: plan.branch.clone(),
         from: plan.head.clone(),
@@ -298,9 +295,18 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
             to: plan.main_tree.clone(),
         },
         action: Action::Abandon,
+        phase: WritePhase::Writing,
+        trunk_main: None,
+        staged,
     };
     wd.write_step(&step, "abandon_before_files")?;
     wd.reset_head_and_index(center, plan.branch.as_deref(), &plan.head, &plan.main)?;
+    if let Some(id) = &change
+        && let Err(e) = close_change(center, id, "abandoned")
+        && e.code != "not_found"
+    {
+        return Err(e);
+    }
     wd.end_abandon(Vec::new())?;
     wd.clear_write_step()?;
     Ok(json!({"abandoned": change, "backup": backup, "main": plan.main}))

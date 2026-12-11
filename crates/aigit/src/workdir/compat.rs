@@ -17,7 +17,7 @@
 use super::TreeMove;
 use super::WorkDir;
 use super::caught_steps::CaughtStepView;
-use super::recover_files::{Action, WriteStep};
+use super::recover_files::{Action, WritePhase, WriteStep};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde::{Deserialize, Serialize};
@@ -66,6 +66,9 @@ pub(super) fn import_applying(wd: &mut WorkDir) -> Result<Option<WriteStep>> {
             conflicts: wd.state.unresolved.clone(),
             commit_base: m.commit_base.clone(),
         },
+        phase: WritePhase::Writing,
+        trunk_main: None,
+        staged: Vec::new(),
     };
     step.save(&wd.pending_write())?;
     wd.state.applying = None;
@@ -99,5 +102,8 @@ pub(crate) fn import_main_journal(center: &Center, bytes: &[u8]) -> Result<Optio
         } else {
             Action::Replay
         },
+        phase: WritePhase::Writing,
+        trunk_main: None,
+        staged: Vec::new(),
     }))
 }

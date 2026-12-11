@@ -35,7 +35,7 @@ pub fn status_command(
     no_plugins: bool,
     all_reverted: bool,
 ) -> Result<Value> {
-    let (mut r, plugin_cwd) = match WorkDir::open(center, dir) {
+    let (mut r, plugin_cwd) = match WorkDir::open_readonly(center, dir) {
         Ok(mut wd) => {
             let limit = (!all_reverted).then_some(reverted_status::SHOWN);
             let out = Outcome::default();
@@ -63,6 +63,7 @@ pub fn status_command(
                 "mirror": mirror,
                 "queue": queue["entries"],
                 "status": Value::Null,
+                "unfinished_write": false,
                 "reverted": [], "reverted_total":0,"missed_landing":null,
                 "events": [],
             });
@@ -450,6 +451,7 @@ fn report_listing(
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
     }
+    let unfinished_write = wd.has_pending_write(center)?;
     let (head, branch) = wd.position()?;
     let under_catch_up = if mode == ReportMode::Publish {
         Value::Null
@@ -474,6 +476,7 @@ fn report_listing(
         "catch_up_error": notes.catch_up_error,
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
         "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),
+        "unfinished_write": unfinished_write,
         "published": out.published,
         "pending": out.conflicts,
         "unresolved": wd.state.unresolved,

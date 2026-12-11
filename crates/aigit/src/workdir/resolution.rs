@@ -243,3 +243,64 @@ pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Resul
     }
     editor.apply(&merged.tree, &edits)
 }
+
+/// Undo paths touched by `step_from -> step_to` whose current tree entry still
+/// equals `step_to`, restoring them to `head_tree` without disturbing edits the
+/// user made after an interrupted write (W05).
+pub(super) fn restore_matching_paths(
+    center: &Center,
+    now: &str,
+    step_from: &str,
+    step_to: &str,
+    head_tree: &str,
+) -> Result<String> {
+    if step_from == step_to {
+        return Ok(now.to_string());
+    }
+    let touched = center.git.changed_paths(step_from, step_to)?;
+    if touched.is_empty() {
+        return Ok(now.to_string());
+    }
+    let mut editor = TreeEditor::new(&center.git);
+    let mut removals = Vec::new();
+    let mut sets = Vec::new();
+    for path in touched {
+        let now_entry = editor.lookup(now, path.as_bytes())?;
+        let to_entry = editor.lookup(step_to, path.as_bytes())?;
+        if now_entry != to_entry {
+            continue;
+        }
+        let head_entry = editor.lookup(head_tree, path.as_bytes())?;
+        if now_entry == head_entry {
+            continue;
+        }
+        match head_entry {
+            None => removals.push((path.into_bytes(), TreeEdit::Remove)),
+            Some(ExistingEntry::File { mode, oid }) => {
+                sets.push((path.into_bytes(), TreeEdit::Set { mode, oid }));
+            }
+            Some(ExistingEntry::Dir { .. }) => {}
+        }
+    }
+    let after_rm = editor.apply(now, &removals)?;
+    let mut safe_sets = Vec::new();
+    for (path, edit) in sets {
+        let collides = match editor.lookup(&after_rm, &path)? {
+            Some(ExistingEntry::Dir { .. }) => true,
+            _ => path
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b == b'/')
+                .any(|(i, _)| {
+                    matches!(
+                        editor.lookup(&after_rm, &path[..i]).ok().flatten(),
+                        Some(ExistingEntry::File { .. })
+                    )
+                }),
+        };
+        if !collides {
+            safe_sets.push((path, edit));
+        }
+    }
+    editor.apply(&after_rm, &safe_sets)
+}

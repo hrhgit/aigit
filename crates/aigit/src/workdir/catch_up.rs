@@ -249,11 +249,14 @@ fn apply_catch_up(
         };
     }
     match wd.apply_merge(
+        center,
         main.clone(),
         Some(base),
         commit_base,
-        &tree,
-        &merged,
+        super::state::TreeMove {
+            from: tree.clone(),
+            to: merged.clone(),
+        },
         Vec::new(),
     ) {
         Err(e) if e.code == "changed" && e.data["ignored"].is_array() => {

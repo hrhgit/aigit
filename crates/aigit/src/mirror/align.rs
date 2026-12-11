@@ -299,10 +299,12 @@ fn align_pass(
     center: &Center,
     mode: AlignMode,
     fetch_attached: bool,
+    readonly: bool,
 ) -> Result<(Option<String>, AlignResult)> {
     let defer_rewrite = mode != AlignMode::Foreground;
     let after_batch = mode == AlignMode::AfterBatch;
-    let Some(looked) = take_in(center, false, defer_rewrite, fetch_attached, None)? else {
+    let Some(looked) = take_in(center, false, defer_rewrite, fetch_attached, readonly, None)?
+    else {
         return Ok((
             None,
             AlignResult {
@@ -365,6 +367,15 @@ fn align_pass(
             Ok((None, AlignResult::default()))
         }
         CheckedOut::Live(wt) => {
+            if readonly
+                && (wt
+                    .gitdir
+                    .join(crate::workdir::recover_files::WORK_JOURNAL)
+                    .exists()
+                    || WorkDir::glance_gitdir(&wt.gitdir).is_some_and(|s| s.applying.is_some()))
+            {
+                return Ok((None, AlignResult::default()));
+            }
             let target = Target {
                 name: &name,
                 main: &main,
@@ -393,11 +404,23 @@ pub fn align_prepare(
     mode: AlignMode,
     fetch_attached: bool,
 ) -> Result<AlignResult> {
+    align_prepare_opts(center, mode, fetch_attached, false)
+}
+
+/// Align as part of `CenterSession::prepare`: when `readonly` is true
+/// (`aigit status`), skips pending write-journal recovery (W22).
+pub fn align_prepare_opts(
+    center: &Center,
+    mode: AlignMode,
+    fetch_attached: bool,
+    readonly: bool,
+) -> Result<AlignResult> {
     let after_batch = mode == AlignMode::AfterBatch;
     let mut result = AlignResult::default();
     let max_passes = if after_batch { 4 } else { 1 };
     for pass_idx in 0..max_passes {
-        let (moved_main, pass) = align_pass(center, mode, fetch_attached && pass_idx == 0)?;
+        let (moved_main, pass) =
+            align_pass(center, mode, fetch_attached && pass_idx == 0, readonly)?;
         if pass.caught_up.is_some() {
             result.caught_up = pass.caught_up;
         }

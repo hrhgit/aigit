@@ -69,7 +69,7 @@ fn recover_keeps_journal_on_update_ref_failure_and_succeeds_on_retry() {
     let lock = repo.join(".git/refs/heads/main.lock");
     fs::write(&lock, "").unwrap();
     let w2 = lab.connect("w2");
-    let blocked = lab.run(&w2, &["status"], &[], None);
+    let blocked = lab.run(&w2, &["sync"], &[], None);
     assert_eq!(blocked.code, 0, "{} {}", blocked.out, blocked.err);
     assert!(
         blocked.err.contains("恢复主干分支"),
@@ -87,9 +87,9 @@ fn recover_keeps_journal_on_update_ref_failure_and_succeeds_on_retry() {
         "must not align stale branch before recovery"
     );
 
-    // Once the lock clears, the next command completes the ref move and clears the journal.
+    // Once the lock clears, the next writing command completes the ref move and clears the journal.
     fs::remove_file(&lock).unwrap();
-    lab.ok(&w2, &["status"]);
+    lab.ok(&w2, &["sync"]);
     assert!(!journal.exists(), "journal should clear after recovery");
     let recovered = lab.branch_main();
     assert_eq!(parents(&lab, &recovered), [landing.as_str()]);
@@ -156,10 +156,10 @@ fn replay_transient_update_ref_lock_keeps_journal_for_recover() {
     assert!(journal.is_file(), "journal must stay for recover()");
     assert_eq!(lab.line(&repo, "f.txt", 2), "two");
 
-    // Removing the lock and running any aigit command finishes the move cleanly.
+    // Removing the lock and running a writing aigit command finishes the move cleanly.
     fs::remove_file(&lock).unwrap();
     let w2 = lab.connect("w2");
-    lab.ok(&w2, &["status"]);
+    lab.ok(&w2, &["sync"]);
     assert!(!journal.exists());
     assert_eq!(parents(&lab, &lab.branch_main()), [landing.as_str()]);
     assert_eq!(lab.main(), lab.branch_main());
@@ -208,11 +208,36 @@ fn utf8_commit_replay_does_not_inherit_repo_commit_encoding() {
     assert_eq!(&raw[pos + 2..], msg.as_bytes());
 }
 
-// W11.5: post-commit 崩溃后用户运行 git reset --hard HEAD 使盘面回到起点，
-// 恢复按“再跟一次”补完这一步并推进分支、清掉 mainhook.json，不留下反向暂存脏状态。
+// W11.5 (two-phase): post-commit 在写盘前崩溃 + git reset --hard HEAD，恢复重放文件且工作区清洁；
+// 在写盘后（Written）崩溃 + git reset --hard HEAD，恢复不覆写盘面、推进分支与暂存区（无反向暂存）。
 #[test]
 fn recover_reapplies_source_paths_after_worktree_reset() {
-    let (lab, _, landing) = ahead_lab("w11-mh-reset");
+    // Phase 1 (`writing`): crash before files written -> recovery reapplies files cleanly.
+    let (lab_w, _, landing_w) = ahead_lab("w11-mh-reset-writing");
+    let repo_w = lab_w.repo();
+    let w2_w = lab_w.connect("w2");
+    lab_w.write(&repo_w, "own.txt", "own\n");
+    lab_w.git(&repo_w, &["add", "own.txt"]);
+    let (code, out, err) = git_full(
+        &lab_w,
+        &repo_w,
+        &["commit", "-m", "own"],
+        &[("AIGIT_FAILPOINT", "main_checkout_before_files")],
+    );
+    assert_eq!(code, 0, "{out} {err}");
+    let journal_w = lab_w.data().join("mainhook.json");
+    assert!(journal_w.is_file());
+    lab_w.git(&repo_w, &["reset", "-q", "--hard", "HEAD"]);
+    let st_w = lab_w.run(&w2_w, &["sync"], &[], None);
+    assert_eq!(st_w.code, 0, "{} {}", st_w.out, st_w.err);
+    assert!(!journal_w.exists());
+    assert_eq!(parents(&lab_w, &lab_w.branch_main()), [landing_w.as_str()]);
+    assert_eq!(lab_w.line(&repo_w, "f.txt", 2), "two");
+    assert_eq!(lab_w.status(&repo_w), "");
+
+    // Phase 2 (`written`): crash after files written -> recovery does not overwrite disk,
+    // advances branch + index with no staged reversal.
+    let (lab, _, landing) = ahead_lab("w11-mh-reset-written");
     let repo = lab.repo();
     let w2 = lab.connect("w2");
     lab.write(&repo, "own.txt", "own\n");
@@ -229,20 +254,23 @@ fn recover_reapplies_source_paths_after_worktree_reset() {
     let unmoved = lab.branch_main();
     assert_ne!(parents(&lab, &unmoved), [landing.as_str()]);
 
-    // User resets worktree back to HEAD (`from`), discarding the `to` checkout.
+    // User resets worktree back to HEAD (`from`) after files were already written.
     lab.git(&repo, &["reset", "-q", "--hard", "HEAD"]);
     assert_eq!(lab.line(&repo, "f.txt", 2), "2");
-    assert_eq!(lab.status(&repo), "");
 
-    let st = lab.run(&w2, &["status", "--no-plugins"], &[], None);
+    let st = lab.run(&w2, &["sync"], &[], None);
     assert_eq!(st.code, 0, "{} {}", st.out, st.err);
     assert!(!journal.exists());
     assert_eq!(parents(&lab, &lab.branch_main()), [landing.as_str()]);
-    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
     assert_eq!(
-        lab.status(&repo),
+        lab.line(&repo, "f.txt", 2),
+        "2",
+        "written-phase recovery must not overwrite user's post-crash disk state"
+    );
+    assert_eq!(
+        lab.git(&repo, &["diff", "--cached", "--name-only"]),
         "",
-        "repo worktree must stay clean without staged reversal"
+        "repo index must match new HEAD without staged reversal"
     );
 }
 
@@ -403,7 +431,7 @@ fn main_hook_crash_before_update_ref_recovers_on_next_command() {
     assert_ne!(parents(&lab, &unmoved), [landing.as_str()]);
 
     let w2 = lab.connect("w2");
-    lab.ok(&w2, &["status"]);
+    lab.ok(&w2, &["sync"]);
     assert!(!lab.data().join("mainhook.json").exists());
     let recovered = lab.branch_main();
     assert_eq!(parents(&lab, &recovered), [landing.as_str()]);

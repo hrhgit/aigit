@@ -94,6 +94,16 @@ impl CenterSession {
     /// unregistered `on-event` hooks/plugins, align `aigit.main`, and close
     /// gone worktree changes.
     pub fn prepare(&mut self) -> Result<&Center> {
+        self.prepare_inner(false)
+    }
+
+    /// Read-only prepare for `aigit status`: skips pending write-journal
+    /// recovery so `status` never writes worktree files or `aigit-work.json` (W22).
+    pub fn prepare_readonly(&mut self) -> Result<&Center> {
+        self.prepare_inner(true)
+    }
+
+    fn prepare_inner(&mut self, readonly: bool) -> Result<&Center> {
         self.ordinary = true;
         self.open_center()?;
         let center = self.center.as_ref().expect("opened center");
@@ -105,7 +115,7 @@ impl CenterSession {
         } else {
             mirror::AlignMode::Foreground
         };
-        match mirror::align_prepare(center, mode, true) {
+        match mirror::align_prepare_opts(center, mode, true, readonly) {
             Ok(res) => self.align_result = res,
             Err(e) => {
                 let name = &center.main_branch;

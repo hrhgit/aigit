@@ -101,7 +101,9 @@ fn unregistered_main_recovers_partial_revert_before_next_landing() {
             ],
         );
         assert_eq!(lab.request(json!({"op":"advance","commit":next})).code, 0);
-        let recovered = lab.quiet(&repo, &["status"]);
+        let st_pending = lab.quiet(&repo, &["status"]);
+        assert_eq!(st_pending["unfinished_write"], true, "{st_pending}");
+        let recovered = lab.quiet(&peer, &["sync"]);
         assert_eq!(lab.branch_main(), next, "{recovered}");
         assert_eq!(lab.status(&repo), "");
         lab.quiet(&peer, &["sync"]);
@@ -167,7 +169,8 @@ fn v01_recover_third_value_merges_disjoint_and_marks_conflicts() {
     );
     assert_eq!(crash.code, 86);
     lab.set_line(&w, "f.txt", 8, "user-line8");
-    lab.quiet(&w, &["status"]);
+    assert_eq!(lab.quiet(&w, &["status"])["unfinished_write"], true);
+    lab.quiet(&w, &["sync"]);
     assert_eq!(lab.git(&w, &["rev-parse", "HEAD"]), p1);
     assert_eq!(lab.line(&w, "f.txt", 2), "peer-line2");
     assert_eq!(lab.line(&w, "f.txt", 8), "user-line8");
@@ -194,6 +197,9 @@ fn v01_recover_third_value_merges_disjoint_and_marks_conflicts() {
     );
     assert_eq!(crash2.code, 86);
     lab2.set_line(&w2, "f.txt", 2, "w-conflict-v2");
+    assert_eq!(lab2.quiet(&w2, &["status"])["unfinished_write"], true);
+    let rec = lab2.run(&w2, &["sync"], &[], None);
+    assert_eq!(rec.code, 1, "{}", rec.out);
     let st = lab2.quiet(&w2, &["status"]);
     assert_eq!(st["unresolved"], json!(["f.txt"]), "{st}");
     let disk = lab2.read(&w2, "f.txt");
@@ -236,7 +242,7 @@ fn v02_recover_dir_to_file_partial_write_restores_file() {
         if empty_dir {
             std::fs::remove_file(w.join("d/b.txt")).unwrap();
         }
-        lab.quiet(&w, &["status"]);
+        lab.quiet(&w, &["sync"]);
         assert!(w.join("d").is_file(), "d must be restored as a file");
         assert_eq!(lab.read(&w, "d"), "file-d\n");
         assert_eq!(lab.status(&w), "");
@@ -266,7 +272,7 @@ fn v03_recover_after_head_reached_to_preserves_later_edits_and_index() {
     assert_eq!(crash.code, 86);
     assert_eq!(lab.git(&w, &["rev-parse", "HEAD"]), p1);
     lab.set_line(&w, "f.txt", 2, "2");
-    lab.quiet(&w, &["status"]);
+    lab.quiet(&w, &["sync"]);
     assert_eq!(lab.line(&w, "f.txt", 2), "2");
 
     // Main checkout crash at `close_forget` -> staged edit must stay staged.
@@ -288,7 +294,7 @@ fn v03_recover_after_head_reached_to_preserves_later_edits_and_index() {
     );
     lab.set_line(&repo, "f.txt", 2, "user-staged");
     lab.git(&repo, &["add", "f.txt"]);
-    lab.quiet(&repo, &["status"]);
+    lab.quiet(&repo, &["sync"]);
     let cached = lab.git(&repo, &["show", ":f.txt"]);
     assert_eq!(cached.lines().nth(1), Some("user-staged"), "{cached}");
 }
@@ -313,7 +319,7 @@ fn v17_v23_v24_sync_recovery_blocked_publish_and_abandon_write_step() {
         None,
     );
     assert_eq!(crash.code, 86);
-    lab.quiet(&w, &["status"]);
+    lab.quiet(&w, &["sync"]);
     let open = lab
         .request(json!({"op":"changes","open":true,"with":["dir"]}))
         .json;
@@ -351,7 +357,7 @@ fn v17_v23_v24_sync_recovery_blocked_publish_and_abandon_write_step() {
     );
     std::fs::remove_file(w.join("block.ign")).unwrap();
     std::fs::remove_file(w.join(".gitignore")).unwrap();
-    lab.quiet(&w, &["status"]);
+    lab.quiet(&w, &["sync"]);
 
     // V24: abandon goes through WriteStep and recovers cleanly after crash.
     lab.set_line(&w, "f.txt", 4, "discard-me");
@@ -368,7 +374,7 @@ fn v17_v23_v24_sync_recovery_blocked_publish_and_abandon_write_step() {
     assert_eq!(c3.code, 86);
     let gitdir = std::path::PathBuf::from(lab.git(&w, &["rev-parse", "--absolute-git-dir"]));
     assert!(gitdir.join("aigit-apply.json").is_file());
-    lab.quiet(&w, &["status"]);
+    lab.quiet(&w, &["sync"]);
     assert!(!gitdir.join("aigit-apply.json").is_file());
     assert_eq!(lab.line(&w, "f.txt", 4), "4");
     assert_eq!(lab.git(&w, &["rev-parse", "HEAD"]), lab.main());
@@ -402,6 +408,8 @@ fn v31_action_follow_conflict_rolls_back_index_and_clears_journal() {
     lab.git(&repo, &["read-tree", "-m", "-u", &t_l1, &t_r1]);
     lab.set_line(&repo, "f.txt", 2, "user-edit-on-f");
 
+    assert_eq!(lab.quiet(&repo, &["status"])["unfinished_write"], true);
+    let _ = lab.run(&repo, &["sync"], &[], None);
     let st = lab.quiet(&repo, &["status"]);
     assert!(!lab.data().join("mainhook.json").exists());
     assert_eq!(st["unresolved"], json!(["f.txt"]), "{st}");

@@ -4,7 +4,6 @@ use super::WorkDir;
 use super::scan::{files_below, test_edit};
 use super::snapshot::INDEX;
 use aigit_core::error::{Error, Result, err};
-use aigit_core::platform::failpoint;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fs;
@@ -110,7 +109,6 @@ impl WorkDir {
             let data = json!({"detail": out.stderr.trim()});
             return Err(Error::new("changed", text).with(data));
         }
-        failpoint("merge_files");
         Ok(())
     }
 
@@ -254,6 +252,76 @@ impl WorkDir {
                 err("git", format!("git read-tree 失败：{stderr}"))
             }
             ReadTreeOutcome::Aborted => unreachable!("abort_if always returns false"),
+        }
+    }
+
+    /// Snapshot the real worktree index as a tree, retrying transiently on
+    /// `index.lock` via `INDEX_LOCK_BACKOFF_MS`. Returns `Ok(None)` when
+    /// `index.lock` stays held (giving `"busy"` in both gix and no-lib modes).
+    pub(crate) fn write_real_index_tree(&self) -> Result<Option<String>> {
+        let index = self.gitdir.join("index").to_string_lossy().into_owned();
+        let lock = self.gitdir.join("index.lock");
+        let mut lock_tries = 0usize;
+        loop {
+            match self.git.write_tree(&index) {
+                Ok(tree) => return Ok(Some(tree)),
+                Err(_) if lock.exists() => {
+                    if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
+                        lock_tries += 1;
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                    return Ok(None);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Paths whose real-index entry differs from `commit`.
+    pub(crate) fn staged_paths(&self, commit: &str) -> Result<Vec<String>> {
+        let out = self
+            .git
+            .run(&["diff-index", "--cached", "--name-only", "-z", commit])?;
+        Ok(out
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    /// Reset only `paths` in the real worktree index to `tree`, leaving other
+    /// staged paths untouched.
+    pub(crate) fn reset_index_paths(&self, tree: &str, paths: &[String]) -> Result<IndexReset> {
+        if paths.is_empty() {
+            return Ok(IndexReset::Done);
+        }
+        self.ensure_worktree()?;
+        let pathspec = paths.iter().map(|p| format!("{p}\0")).collect::<String>();
+        let args = [
+            "--literal-pathspecs",
+            "reset",
+            "-q",
+            tree,
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ];
+        let lock = self.gitdir.join("index.lock");
+        let mut lock_tries = 0usize;
+        loop {
+            let out = self.git.exec(&args, &[], Some(&pathspec))?;
+            if out.code == 0 {
+                return Ok(IndexReset::Done);
+            }
+            if lock.exists() {
+                if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
+                    lock_tries += 1;
+                    std::thread::sleep(Duration::from_millis(ms));
+                    continue;
+                }
+                return Ok(IndexReset::LockBusy);
+            }
+            return err("git", format!("无法重置暂存区：{}", out.stderr.trim()));
         }
     }
 }

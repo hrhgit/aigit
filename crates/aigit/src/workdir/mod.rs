@@ -212,6 +212,21 @@ impl WorkDir {
         WorkDir::open_at(center, root, gitdir)
     }
 
+    /// Read-only open for `aigit status`: loads state in memory without running
+    /// write-step recovery or mutating worktree files (W22).
+    pub fn open_readonly(center: &Center, start: &Path) -> Result<WorkDir> {
+        let (root, gitdir) = WorkDir::find(center, start)?;
+        let lock = match LockGuard::try_take(&gitdir.join(LOCK))? {
+            Some(lock) => lock,
+            None => {
+                let lock = LockGuard::take(&gitdir.join(LOCK))?;
+                center.clear_attached_cache();
+                lock
+            }
+        };
+        WorkDir::with_lock(center, root, gitdir, lock, false, false)
+    }
+
     /// Open a work directory whose `(root, gitdir)` are already known.
     pub(crate) fn open_at(center: &Center, root: PathBuf, gitdir: PathBuf) -> Result<WorkDir> {
         let lock = match LockGuard::try_take(&gitdir.join(LOCK))? {
@@ -222,7 +237,7 @@ impl WorkDir {
                 lock
             }
         };
-        WorkDir::with_lock(center, root, gitdir, lock, false)
+        WorkDir::with_lock(center, root, gitdir, lock, false, true)
     }
 
     /// Open a work directory without blocking on `aigit-work.lock`, ignoring
@@ -233,7 +248,7 @@ impl WorkDir {
             return Ok(TryOpen::CommandBusy);
         };
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
-            center, root, gitdir, lock, true,
+            center, root, gitdir, lock, true, true,
         )?)))
     }
 
@@ -253,7 +268,7 @@ impl WorkDir {
             return Ok(TryOpen::Occupied);
         }
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
-            center, root, gitdir, lock, true,
+            center, root, gitdir, lock, true, true,
         )?)))
     }
 
@@ -285,6 +300,7 @@ impl WorkDir {
         gitdir: PathBuf,
         lock: LockGuard,
         quiet: bool,
+        do_recover: bool,
     ) -> Result<WorkDir> {
         let mut wd = WorkDir {
             git: center.git.for_worktree(&root, &gitdir),
@@ -300,7 +316,9 @@ impl WorkDir {
             ident: OnceCell::new(),
         };
         wd.load(center, quiet);
-        wd.recover(center);
+        if do_recover {
+            wd.recover(center);
+        }
         Ok(wd)
     }
 

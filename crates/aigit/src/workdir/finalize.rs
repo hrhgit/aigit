@@ -45,10 +45,12 @@ impl WorkDir {
         let to_tree = center.git.tree_of(to)?;
         let changed_index = mode == IndexMove::Abandon || from_tree != to_tree;
         let before = if mode == IndexMove::Abandon {
-            Some(
-                self.git
-                    .write_tree(&self.gitdir.join("index").to_string_lossy())?,
-            )
+            let Some(tree) = self.write_real_index_tree()? else {
+                return Ok(AdvanceOutcome::Busy {
+                    detail: "index.lock 被占用".to_string(),
+                });
+            };
+            Some(tree)
         } else {
             None
         };

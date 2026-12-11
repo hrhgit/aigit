@@ -488,10 +488,28 @@ impl WorkDir {
             return Ok(m.main.clone());
         }
         let head = self.head()?;
-        center
+        let mb = center
             .git
             .merge_base(&head, main)?
-            .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))
+            .ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
+        // Criss-cross merge: when HEAD is a catch-up commit `[C, M]` and `main`
+        // merged `[M, C]`, `merge-base` may pick the non-trunk parent `C` over `M`.
+        if let Ok(info) = center.git.commit_info(&head)
+            && info.parents.len() == 2
+            && info
+                .trailers(aigit_core::trailers::CATCH_UP)
+                .iter()
+                .any(|v| v == &info.parents[1])
+        {
+            let caught = &info.parents[1];
+            if caught != &mb
+                && center.git.is_ancestor(caught, main)?
+                && !center.git.is_ancestor(caught, &mb)?
+            {
+                return Ok(caught.clone());
+            }
+        }
+        Ok(mb)
     }
 }
 

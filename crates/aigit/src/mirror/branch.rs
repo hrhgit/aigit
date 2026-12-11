@@ -3,7 +3,7 @@ use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
 use crate::workdir::WorkDir;
 use crate::workdir::apply::{IndexMove, ReadTreeOutcome};
-use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WriteStep};
+use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WritePhase, WriteStep};
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Result, err};
@@ -342,7 +342,13 @@ fn rollback_worktree_tree(wd: &WorkDir, to_tree: &str, from_tree: &str) -> Resul
     }
 }
 
-fn worktree_step(req: &Advance<'_>, from_tree: &str, to_tree: &str) -> WriteStep {
+fn worktree_step(
+    req: &Advance<'_>,
+    from_tree: &str,
+    to_tree: &str,
+    main_now: Option<&str>,
+    phase: WritePhase,
+) -> WriteStep {
     WriteStep {
         branch: Some(req.branch.into()),
         from: req.from.into(),
@@ -356,6 +362,9 @@ fn worktree_step(req: &Advance<'_>, from_tree: &str, to_tree: &str) -> WriteStep
             from: from_tree.into(),
             to: to_tree.into(),
         },
+        phase,
+        trunk_main: (req.who != Who::Follow).then(|| main_now.unwrap_or(req.to).into()),
+        staged: Vec::new(),
     }
 }
 
@@ -374,7 +383,7 @@ fn apply_worktree_tree(
     if let Some(early) = check_ignored_in_way(center, req, wd, from_tree, to_tree)? {
         return Ok(Some(early));
     }
-    let pending = worktree_step(req, from_tree, to_tree);
+    let mut pending = worktree_step(req, from_tree, to_tree, main_now, WritePhase::Writing);
     pending.save(&center.dir.join(MAIN_JOURNAL))?;
     failpoint("main_checkout_before_files");
     // Re-check branch & HEAD on any `read-tree` failure so a concurrent
@@ -390,7 +399,10 @@ fn apply_worktree_tree(
         WriteStep::clear(&center.dir.join(MAIN_JOURNAL))?;
     }
     match read_res {
-        ReadTreeOutcome::Done => {}
+        ReadTreeOutcome::Done => {
+            pending.phase = WritePhase::Written;
+            pending.save(&center.dir.join(MAIN_JOURNAL))?;
+        }
         ReadTreeOutcome::Aborted => return Ok(Some(moved_now(center, req)?)),
         ReadTreeOutcome::LockBusy { stderr } => {
             return Ok(Some(AdvanceOutcome::Busy { detail: stderr }));
@@ -453,7 +465,8 @@ fn advance_worktree(
         if req.who == Who::Follow {
             test_pause("follow_merge");
         }
-        worktree_step(req, &from_tree, &to_tree).save(&center.dir.join(MAIN_JOURNAL))?;
+        worktree_step(req, &from_tree, &to_tree, main_now, WritePhase::Written)
+            .save(&center.dir.join(MAIN_JOURNAL))?;
     }
     if req.who == Who::User {
         test_pause("main_hook_move");
@@ -474,7 +487,8 @@ fn advance_worktree(
     match res {
         RefUpdate::Moved | RefUpdate::AlreadyThere => {
             let outcome = finish_update(center, req, res, seen, on_main_line);
-            worktree_step(req, &from_tree, &to_tree).finish_checkout(center, wd)?;
+            worktree_step(req, &from_tree, &to_tree, main_now, WritePhase::Written)
+                .finish_checkout(center, wd)?;
             Ok(outcome)
         }
         RefUpdate::Raced { now } => {

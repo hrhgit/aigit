@@ -1,18 +1,14 @@
-//! Durable intent for one checkout update. Every command that changes a
-//! worktree's files writes one `WriteStep` first and removes it when done.
-//!
-//! Recovery is following again: the files on disk are treated as edits the
-//! directory made on top of `files.from`, and are brought to `files.to` the way
-//! following main treats uncommitted edits. A path equal to `to` is written; a
-//! path equal to `from` becomes `to`; anything else is a three-way merge (base
-//! `from`, ours the disk, theirs `to`), with conflict markers when it does not
-//! merge. A step whose HEAD already reached `to` only loses its record.
+//! Durable intent for one checkout update: `writing` -> apply -> `written` ->
+//! update refs/index/state -> remove record. Recovery re-follows (`writing`),
+//! finishes refs/index/state without touching files (`written`), or restores
+//! step-written paths to `HEAD` when `HEAD` moved after a crash.
 use super::{
     WorkDir,
     apply::IndexReset,
     done::reached_main,
     finalize::FinalizeOutcome,
     state::{Merging, TreeMove},
+    sync::close_change,
 };
 use crate::{
     center::Center,
@@ -23,6 +19,7 @@ use crate::{
 use aigit_core::{
     Merge,
     error::{Error, Result, err},
+    git::MAIN,
     platform::failpoint,
 };
 use serde::{Deserialize, Serialize};
@@ -34,15 +31,31 @@ use std::{
 };
 
 pub(crate) const MAIN_JOURNAL: &str = "mainhook.json";
-pub(super) const WORK_JOURNAL: &str = "aigit-apply.json";
+pub(crate) const WORK_JOURNAL: &str = "aigit-apply.json";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum WritePhase {
+    #[default]
+    Writing,
+    Written,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
 pub(crate) struct WriteStep {
     pub branch: Option<String>,
     pub from: String,
     pub to: String,
     pub files: TreeMove,
     pub action: Action,
+    #[serde(default)]
+    pub phase: WritePhase,
+    /// Actual trunk commit for `Action::Replay` (never temporary `onto`, W08).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trunk_main: Option<String>,
+    /// Pre-existing staged paths before `Action::Abandon` (W02).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged: Vec<String>,
 }
 
 /// A version this directory takes as its own once the files are written.
@@ -55,7 +68,7 @@ pub(crate) struct Taken {
     pub head: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Action {
     /// Main checkout fast-forward (`read-tree -m -u`), then the branch moves.
@@ -110,35 +123,81 @@ impl WriteStep {
         }
     }
 
-    /// HEAD reached `to` (or went past it while `from` did not contain it):
-    /// the step finished before the record was removed.
+    /// Whether the step already finished before the record was removed, decided
+    /// strictly by phase and exact refs/state (never ancestry guessing, W02/W23).
     fn done(&self, center: &Center, wd: &WorkDir, head: &str) -> Result<bool> {
-        if let Action::Adopt { version, .. } = &self.action {
-            return Ok(wd.state.last_version.as_deref() == Some(version.commit.as_str()));
-        }
-        if matches!(self.action, Action::Abandon) && self.from == self.to {
+        if self.phase != WritePhase::Written {
             return Ok(false);
         }
-        Ok(head == self.to
-            || (center.git.is_ancestor(&self.to, head)?
-                && !center.git.is_ancestor(&self.to, &self.from)?))
+        match &self.action {
+            Action::Adopt { version, .. } => {
+                Ok(wd.state.last_version.as_deref() == Some(version.commit.as_str()))
+            }
+            Action::Abandon => {
+                if self.from != self.to {
+                    return Ok(head == self.to);
+                }
+                Ok(head == self.to
+                    && wd.state.change.is_none()
+                    && wd.state.merging.is_none()
+                    && wd.state.unresolved.is_empty()
+                    && self.staged.is_empty())
+            }
+            Action::Follow | Action::Replay => Ok(head == self.to),
+            Action::Merge { .. } => {
+                if head == self.to {
+                    return Ok(true);
+                }
+                let info = center.git.commit_info(head)?;
+                Ok(info.parents.len() == 2
+                    && info.parents[0] == self.from
+                    && info.parents[1] == self.to)
+            }
+        }
     }
 
-    /// Whether the step can still be followed from where HEAD is now. Plain
-    /// merges and adopting keep commits made on top of `from` meanwhile.
-    fn startable(&self, center: &Center, head: &str) -> Result<bool> {
-        if head == self.from {
-            return Ok(true);
+    /// Undo paths written by this step (disk == `files.to`) back to `head`'s
+    /// tree when the user moved `HEAD` or switched branches after a crash (W05).
+    fn restore_step_paths_to_head(
+        &self,
+        center: &Center,
+        wd: &mut WorkDir,
+        head: &str,
+    ) -> Result<()> {
+        if self.files.from == self.files.to {
+            return Ok(());
         }
-        let keeps = matches!(
-            self.action,
-            Action::Adopt { .. }
-                | Action::Merge {
-                    follow_base: None,
-                    ..
-                }
-        );
-        Ok(keeps && center.git.is_ancestor(&self.from, head)?)
+        let now = wd.snapshot(center)?;
+        let head_tree = center.git.tree_of(head)?;
+        let target = super::resolution::restore_matching_paths(
+            center,
+            &now,
+            &self.files.from,
+            &self.files.to,
+            &head_tree,
+        )?;
+        if target != now {
+            wd.apply(&now, &target)?;
+        }
+        Ok(())
+    }
+
+    fn finish_moved_head_state(&self, center: &Center, wd: &mut WorkDir) -> Result<()> {
+        if matches!(self.action, Action::Abandon) && self.phase == WritePhase::Written {
+            close_abandoned_if_open(center, wd)?;
+            return wd.end_abandon(Vec::new());
+        }
+        wd.refresh_merging(center)?;
+        if wd
+            .state
+            .merging
+            .as_ref()
+            .is_some_and(|m| m.head == self.from)
+        {
+            wd.state.merging = None;
+            wd.state_dirty.set(true);
+        }
+        wd.save_if_dirty()
     }
 
     /// Finish an interrupted step (see the module comment).
@@ -155,9 +214,20 @@ impl WriteStep {
             Self::clear(path)?;
             return self.tail(center, wd);
         }
-        if branch != self.branch || !self.startable(center, &head)? {
-            eprintln!("aigit: 改文件中断后分支或 HEAD 已移动，已放弃上次没做完的那一步");
+        if branch != self.branch || head != self.from {
+            self.restore_step_paths_to_head(center, wd, &head)?;
+            self.finish_moved_head_state(center, wd)?;
             return Self::clear(path);
+        }
+        if self.phase == WritePhase::Written {
+            return self.complete(
+                center,
+                wd,
+                path,
+                &self.files.to,
+                self.action.conflicts().to_vec(),
+                true,
+            );
         }
         let now = wd.snapshot(center)?;
         let merged = if now == self.files.to || now == self.files.from {
@@ -169,6 +239,9 @@ impl WriteStep {
             center.merge_trees(&self.files.from, &now, &self.files.to)?
         };
         wd.apply(&now, &merged.tree)?;
+        let mut written = self.clone();
+        written.phase = WritePhase::Written;
+        written.save(path)?;
         let conflicts: Vec<String> = self
             .action
             .conflicts()
@@ -178,7 +251,21 @@ impl WriteStep {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        self.complete(center, wd, path, &merged.tree, conflicts)
+        self.complete(center, wd, path, &merged.tree, conflicts, false)
+    }
+
+    fn rollback_index_to_from(&self, center: &Center, wd: &WorkDir) -> Result<()> {
+        let (from_tree, to_tree) = (
+            center.git.tree_of(&self.from)?,
+            center.git.tree_of(&self.to)?,
+        );
+        if from_tree != to_tree {
+            if wd.merge_index(&to_tree, &from_tree)? == IndexReset::LockBusy {
+                return err("busy", "index.lock 被占用");
+            }
+            wd.git.run(&["update-index", "-q", "--refresh"])?;
+        }
+        Ok(())
     }
 
     /// The files hold the target now; do what the step does after writing.
@@ -189,6 +276,7 @@ impl WriteStep {
         path: &Path,
         tree: &str,
         conflicts: Vec<String>,
+        written_already: bool,
     ) -> Result<()> {
         match &self.action {
             Action::Merge {
@@ -196,7 +284,11 @@ impl WriteStep {
                 commit_base,
                 ..
             } => {
+                if !conflicts.is_empty() && !written_already {
+                    self.rollback_index_to_from(center, wd)?;
+                }
                 wd.begin_merge(
+                    center,
                     self,
                     follow_base.as_deref(),
                     commit_base.clone(),
@@ -214,17 +306,8 @@ impl WriteStep {
             }
             Action::Follow | Action::Replay => {
                 if !conflicts.is_empty() {
-                    let (from_tree, to_tree) = (
-                        center.git.tree_of(&self.from)?,
-                        center.git.tree_of(&self.to)?,
-                    );
-                    if from_tree != to_tree {
-                        if wd.merge_index(&to_tree, &from_tree)? == IndexReset::LockBusy {
-                            return err("busy", "index.lock 被占用");
-                        }
-                        wd.git.run(&["update-index", "-q", "--refresh"])?;
-                    }
-                    wd.begin_merge(self, None, None, &conflicts)?;
+                    self.rollback_index_to_from(center, wd)?;
+                    wd.begin_merge(center, self, None, None, &conflicts)?;
                     return Self::clear(path);
                 }
                 if self.move_branch(center, wd)? {
@@ -233,8 +316,19 @@ impl WriteStep {
                 }
             }
             Action::Abandon => {
-                let head = wd.head()?;
-                wd.reset_head_and_index(center, self.branch.as_deref(), &head, &self.to)?;
+                if self.from == self.to && written_already {
+                    let to_tree = center.git.tree_of(&self.to)?;
+                    if wd.reset_index_paths(&to_tree, &self.staged)? == IndexReset::LockBusy {
+                        return err(
+                            "busy",
+                            "这个目录里有别的 git 操作正在更新引用或索引，稍后再试",
+                        );
+                    }
+                } else {
+                    let head = wd.head()?;
+                    wd.reset_head_and_index(center, self.branch.as_deref(), &head, &self.to)?;
+                }
+                close_abandoned_if_open(center, wd)?;
                 wd.end_abandon(conflicts)?;
             }
             Action::Adopt {
@@ -301,7 +395,10 @@ impl WriteStep {
         match &self.action {
             Action::Follow => self.finish_checkout(center, wd),
             Action::Replay | Action::Adopt { .. } => Ok(()),
-            Action::Abandon => wd.end_abandon(Vec::new()),
+            Action::Abandon => {
+                close_abandoned_if_open(center, wd)?;
+                wd.end_abandon(Vec::new())
+            }
             Action::Merge { .. } => {
                 if let Some(m) = wd.state.merging.clone()
                     && m.main == self.to
@@ -329,16 +426,35 @@ impl WriteStep {
     }
 }
 
+fn close_abandoned_if_open(center: &Center, wd: &WorkDir) -> Result<()> {
+    if let Some(id) = wd.state.change.as_deref()
+        && let Err(e) = close_change(center, id, "abandoned")
+        && e.code != "not_found"
+    {
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl WorkDir {
     pub(super) fn begin_merge(
         &mut self,
+        center: &Center,
         step: &WriteStep,
         base: Option<&str>,
         commit_base: Option<String>,
         conflicts: &[String],
     ) -> Result<()> {
+        let main = match &step.action {
+            Action::Replay => step
+                .trunk_main
+                .clone()
+                .or_else(|| center.git.ref_commit(MAIN).ok().flatten())
+                .unwrap_or_else(|| step.to.clone()),
+            _ => step.to.clone(),
+        };
         self.state.merging = Some(Merging {
-            main: step.to.clone(),
+            main,
             head: step.from.clone(),
             branch: step.branch.clone(),
             auto: base.is_some() && conflicts.is_empty(),
@@ -350,9 +466,9 @@ impl WorkDir {
         self.save()
     }
 
-    /// Record `step`, write the files from `files.from` to `files.to`, and keep
-    /// the record until the caller removes it. A blocked write (`changed`)
-    /// removes the record again: nothing was written.
+    /// Record `step` (`writing`), write the files from `files.from` to `files.to`,
+    /// mark `step` `written`, and keep the record until the caller removes it.
+    /// A blocked write (`changed`) removes the record again: nothing was written.
     pub(super) fn write_step(&mut self, step: &WriteStep, failpoint_name: &str) -> Result<()> {
         let path = self.pending_write();
         step.save(&path)?;
@@ -363,34 +479,40 @@ impl WorkDir {
             }
             return Err(e);
         }
+        let mut written = step.clone();
+        written.phase = WritePhase::Written;
+        written.save(&path)?;
+        if step.files.from != step.files.to {
+            failpoint("merge_files");
+        }
         Ok(())
     }
 
     pub(super) fn apply_merge(
         &mut self,
+        center: &Center,
         main: String,
         follow_base: Option<&str>,
         commit_base: Option<String>,
-        from: &str,
-        to: &str,
+        files: TreeMove,
         conflicts: Vec<String>,
     ) -> Result<()> {
         let step = WriteStep {
             branch: self.branch()?,
             from: self.head()?,
             to: main,
-            files: TreeMove {
-                from: from.into(),
-                to: to.into(),
-            },
+            files,
             action: Action::Merge {
                 follow_base: follow_base.map(str::to_owned),
                 conflicts: conflicts.clone(),
                 commit_base: commit_base.clone(),
             },
+            phase: WritePhase::Writing,
+            trunk_main: None,
+            staged: Vec::new(),
         };
         self.write_step(&step, "merge_before_files")?;
-        self.begin_merge(&step, follow_base, commit_base, &conflicts)?;
+        self.begin_merge(center, &step, follow_base, commit_base, &conflicts)?;
         // A conflicting merge now belongs to the author. A clean merge retains
         // its intent until finalize has advanced the index and HEAD.
         if !conflicts.is_empty() {
@@ -400,6 +522,13 @@ impl WorkDir {
     }
     pub(super) fn clear_write_step(&self) -> Result<()> {
         WriteStep::clear(&self.pending_write())
+    }
+    pub(super) fn has_pending_write(&self, center: &Center) -> Result<bool> {
+        if self.pending_write().exists() || self.state.applying.is_some() {
+            return Ok(true);
+        }
+        let main = center.dir.join(MAIN_JOURNAL);
+        Ok(main.exists() && self.branch()?.as_deref() == Some(branch_ref(center).as_str()))
     }
     pub(super) fn recover_files(&mut self, center: &Center) -> Result<()> {
         let path = self.pending_write();
@@ -442,24 +571,20 @@ impl WorkDir {
                 None => err("busy", "branch.lock 被别的命令占用"),
             };
         }
-        let left = if own.exists() {
-            Some(own)
-        } else if main_here && main.exists() {
-            Some(main)
-        } else {
-            None
-        };
+        let left = own
+            .exists()
+            .then_some(own)
+            .or_else(|| (main_here && main.exists()).then_some(main));
         if result.is_ok() && left.is_none() {
             return Ok(());
         }
         let left = left.unwrap_or_else(|| self.pending_write());
-        let why = match result {
-            Err(e) => match e.data["detail"].as_str().filter(|s| !s.is_empty()) {
+        let why = result.err().map_or_else(String::new, |e| {
+            match e.data["detail"].as_str().filter(|s| !s.is_empty()) {
                 Some(detail) => format!("{}（{detail}）", e.message),
                 None => e.message,
-            },
-            Ok(()) => String::new(),
-        };
+            }
+        });
         let e = Error::new(
             "unfinished_write",
             format!(
