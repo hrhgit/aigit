@@ -8,10 +8,10 @@
 
 ## 做法
 
-1. **跟主干不开例外。** 所有把目录带到主干的路（`core/workdir.md` 列的那几条，加上主检出对齐、主检出 `post-commit` 和外部文件系统跟随）按主干顺序经 `FollowSteps`（按 `aigit-dir-id` 从内核查落地记录，不靠 `aigit-work.json`）先并入本目录错过的每次落地，最后并入当前主干。每一步都做三方合并，走完才推进基线。目录里还有基于那份内容的没落地修改的，照平常的主干冲突走。
+1. **跟主干不开例外。** 所有把目录带到主干的路（`core/workdir.md` 列的那几条，加上主检出对齐、主检出 `post-commit` 和外部文件系统跟随）按主干顺序经 `FollowSteps`（按 `aigit-dir-id` 从内核查落地记录，不靠 `aigit-work.json`；跳过不以当前基线为祖先的第一父提交，不把 `HEAD` 换成不含当前基线的提交）先并入本目录错过的每次落地，最后并入当前主干。每一步都做三方合并，走完才推进基线。目录里还有基于那份内容的没落地修改的，照平常的主干冲突走。
 2. **改动的开关。** 内核的规则不动：因为落地关掉的改动，落地被撤、没有生效的落地了，就重新打开。工作目录这边只有一条：重新打开的改动，目录还挂着它就照旧（agent 接着改就是发新版）；目录仍挂着它却已删除时关成 `gone`。目录没挂着它（目录空着或在做别的），命令行把它关掉，有生效落地时关闭原因 `landed`，否则 `reverted`。关闭请求带 `expect.queued: false`。内核回 `changed` 且 `data.queued` 为 `true` 时保留排队的改动。重排成功后按 `landed` 收尾，取消后仍按 `reverted` 关闭。
 3. **`aigit status` 不说已经被撤的落地“已落地”。** 照旧。
-4. **aigit-agent 说一次。** 目录在本机、还在，就挂为普通一次性文件待办（`todo: true, once: true`，挂在被撤的文件上，不经 `last_files` 在无关工具调用插话）。改到被撤文件就说，后台任务挂着时等回合结束再交，剩下的在提交、回合或会话边界交付，空闲时叫醒。话只给一种做法：
+4. **aigit-agent 说一次。** 撤回附注是“看看就行”的话：活动会话中挂为一次性文件提醒（`todo: true, once: true`，挂在被撤的文件上，不经 `last_files` 在无关工具调用插话），改到被撤文件就说，后台任务挂着时（含宿主省略后台字段但本地有已确认后台占位）等回合结束再交，剩下的在提交或回合边界交付，空闲时叫醒；会话结束后才到的挂为普通文件附注（`todo: false, once: true`），留到下个会话碰到相关文件时说。无论何时到达，撤回附注都不建 `session_ended`/`waiting` 警报、不出 `aigit-web` 决策卡片，`aigit agent tell --key <键> --clear` 可以清掉。话只给一种做法：
 
    > 你落地的“<标题>”被撤回了：<撤回提交的说明>。改到的文件：<文件>。原来的内容在提交 <落地提交>，用 `git show <落地提交>` 看；要的话自己从里面拿回来再改。
 
@@ -21,9 +21,9 @@
 
 ## 实现
 
-工作目录、主检出（含 `post-commit`）和外部跟随共用 `FollowSteps` 与普通合并基础。`workdir/dirs.rs` 的 `close_gone` 在命令起止、`queue run` 每条后及 `main-hook` 统一清理。所有工作树写盘经 `workdir/recover_files.rs` 的 `WriteStep`，恢复按“再跟一次”三方合并。过渡兼容集中在 `workdir/compat.rs` 与 `aigit-agent/src/core/compat.rs`。
+工作目录、主检出（含 `post-commit`）和外部跟随共用 `FollowSteps`（仅在确有未跟过的本目录落地时才查 `rev-list`）。`workdir/dirs.rs` 的 `close_gone` 在命令起止、`queue run` 每条后、`mirror::intake` 及 `main-hook` 统一清理（含同一 `dir_id` 下多余的旧开改动按 `replaced` 关闭）；主检出 `post-commit` 与 `mirror::intake` 推进主干到清洁主检出后走同一个 `reached_main`。所有工作树写盘经 `workdir/recover_files.rs` 的两段 `WriteStep`（`writing`/`written`），只读 `aigit status` 不恢复写盘中断，只提示运行 `aigit sync` 接着做。过渡兼容集中在 `workdir/compat.rs` 与 `aigit-agent/src/core/compat.rs`。
 
-`workdir/reverted_status.rs` 生成 JSON 字段 `reverted` 和 `reverted_total`，按**撤回提交**在主干上的先后排（最新的撤回在前；同一撤回提交撤多笔时再按落地先后，新的在前），默认列 20 次，`aigit status` 文本也列出，`aigit status --all-reverted` 列全部。插件按撤回提交去重并跟踪 `reverted_total`，只有本轮新撤回超出窗口时才附一条同挂相关文件的溢出提示，指引 `aigit status --all-reverted`。取回的内容走普通自动落地时机。
+`workdir/reverted_status.rs` 生成 JSON 字段 `reverted`、`reverted_total` 和 `reverted_skipped`，按**撤回提交**在主干上的先后排（最新的撤回在前；同一撤回提交撤多笔时再按落地先后，新的在前），默认列 20 次，`aigit status` 文本也列出，`aigit status --all-reverted` 列全部；解析 `Aigit-Rollback:` 尾注去空白，目标提交找不到时跳过该条并在文字里提示一句，不让 `status` 整体失败。插件按撤回提交去重并从升级基线起跟踪 `reverted_total`，每批溢出用独立键（`reverted-overflow:<旧>:<新>`），指引 `aigit status --all-reverted`。取回的内容走普通自动落地时机。
 
 ## 不做的
 
