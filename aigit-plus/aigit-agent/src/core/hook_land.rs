@@ -17,7 +17,6 @@ use super::hook::Call;
 use super::note::{CORE, Note};
 use super::outcome;
 use super::record::{self, Step};
-use super::reverted;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
@@ -65,7 +64,7 @@ pub(super) fn maybe_land_after_tool<'a>(
     snap: &mut Option<Snapshot>,
     freed: bool,
     config: impl Fn() -> &'a Config,
-) -> Vec<String> {
+) -> bool {
     let tool_key = hold::tool_key(agent, tool.id.as_deref());
     let (start_ver, start_head) = if tool.background == Some(true) {
         (None, None)
@@ -85,10 +84,13 @@ pub(super) fn maybe_land_after_tool<'a>(
         || &config().checks,
     );
 
+    if snap.is_none() {
+        *snap = step.snapshot.clone();
+    }
     let mut blocked = false;
     if allowed
         && should_land_new_area(state, agent, step)
-        && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_ref())
+        && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_mut())
     {
         blocked = land_version(call, state, cur_snap, before, None, false) == Landing::Blocked;
     }
@@ -111,7 +113,7 @@ pub(super) fn maybe_land_after_tool<'a>(
     check_due |= freed && state.landing.checked_version.is_some();
 
     if !allowed || blocked {
-        return Vec::new();
+        return false;
     }
 
     if let Some(subject) = commit_subject(
@@ -122,26 +124,27 @@ pub(super) fn maybe_land_after_tool<'a>(
         start_head.as_deref().or(prev_agent_head),
         state.landing.last_commit_head.as_deref(),
         head,
-    ) && let Some(land_snap) = snap.as_ref().or(step.snapshot.as_ref())
+    ) && let Some(land_snap) = snap.as_mut()
     {
         let landing = land_with_subject(call, state, land_snap, Some(&subject), true);
-        if landing != Landing::Held
-            && let Some(h) = head
+        if !landing.waits()
+            && let Some(h) = land_snap.head.as_deref().or(head)
         {
             state.landing.last_commit_head = Some(h.to_string());
         }
-        return settle_commit_boundary(call, state, land_snap, landing);
+        settle_commit_boundary(call, state, land_snap, landing);
+        return true;
     }
 
     if check_due {
         land_checked_version(call, state, snap);
-        return Vec::new();
+        return false;
     }
 
     if !failed_check {
         maybe_land_idle(call, state, snap, config);
     }
-    Vec::new()
+    false
 }
 
 /// Update `check_failed` / `checked_version` / `idle_steps` from a completed
@@ -192,10 +195,10 @@ pub(super) fn maybe_land_checked_on_task_update(
 
 fn land_checked_version(call: &Call, state: &mut DirState, snap: &mut Option<Snapshot>) {
     ensure_snapshot(call, state, snap);
-    if let Some(land_snap) = snap.as_ref()
+    if let Some(land_snap) = snap.as_mut()
         && land_snap.version.is_some()
         && land_snap.version == state.landing.checked_version
-        && land_with_subject(call, state, land_snap, None, false) != Landing::Held
+        && !land_with_subject(call, state, land_snap, None, false).waits()
     {
         state.landing.checked_version = None;
     }
@@ -242,33 +245,19 @@ fn settle_commit_boundary(
     state: &mut DirState,
     land_snap: &Snapshot,
     landing: Landing,
-) -> Vec<String> {
+) {
     let view = land_snap.landing_view();
-    if matches!(
+    if !matches!(
         landing,
         Landing::Asked(_) | Landing::SameAsMain | Landing::Held
     ) {
-        reverted::notify(state, &view.reverted);
-    } else {
         settle_boundary(call, state, &view, true);
     }
-    let mut paths = Vec::new();
-    if let Some(entry) = outcome::active_rejection(&view).filter(|e| !e.is_infra())
-        && let Some(w) = state
-            .note(CORE, &outcome::land_failed_key(entry.entry))
-            .filter(|w| !w.finished())
-    {
-        paths.extend(w.paths.iter().cloned());
+    for w in &mut state.inbox.notes {
+        if w.from == CORE && w.todo && !w.finished() {
+            w.due_next_turn = true;
+        }
     }
-    for w in state
-        .inbox
-        .notes
-        .iter()
-        .filter(|w| w.from == CORE && reverted::is_reverted_key(&w.key) && !w.finished())
-    {
-        paths.extend(w.paths.iter().cloned());
-    }
-    paths
 }
 
 fn maybe_land_idle<'a>(
@@ -286,7 +275,7 @@ fn maybe_land_idle<'a>(
     }
     state.landing.idle_steps = 0;
     ensure_snapshot(call, state, snap);
-    if let Some(cur_snap) = snap.as_ref() {
+    if let Some(cur_snap) = snap.as_mut() {
         if cur_snap.version.is_some() {
             land_with_subject(call, state, cur_snap, None, false);
         } else {
@@ -329,35 +318,42 @@ fn count_step(state: &mut DirState, agent: &str, step: &Step) {
     }
 }
 
-/// Ask to land the version of this moment (turn end).
-pub fn land_now(call: &Call, state: &mut DirState, snap: &Snapshot) -> Landing {
+/// Ask to land the version of this moment (turn end). `snap` becomes the
+/// directory's status after following main when that had to come first.
+pub fn land_now(call: &Call, state: &mut DirState, snap: &mut Snapshot) -> Landing {
     land_with_subject(call, state, snap, None, false)
 }
 
 fn land_with_subject(
     call: &Call,
     state: &mut DirState,
-    snap: &Snapshot,
+    snap: &mut Snapshot,
     subject: Option<&str>,
     allow_after_failed_check: bool,
 ) -> Landing {
-    let Some(version) = snap.version.as_deref() else {
+    let Some(version) = snap.version.clone() else {
         return Landing::Nothing;
     };
     land_version(
         call,
         state,
         snap,
-        version,
+        &version,
         subject,
         allow_after_failed_check,
     )
 }
 
+/// Ask to land `version`. A landing of this directory that it has not
+/// followed yet (`missed_landing`) is followed first (`publish --catch-up`);
+/// `snap` then becomes the status after following, so callers record the new
+/// `HEAD` and version instead of the ones from before. Only the directory's own
+/// landing still not followed holds the moment back (`MissedLanding`); other
+/// commits main brought in along the way land as usual with the new version.
 fn land_version(
     call: &Call,
     state: &mut DirState,
-    snap: &Snapshot,
+    snap: &mut Snapshot,
     version: &str,
     subject: Option<&str>,
     allow_after_failed_check: bool,
@@ -365,6 +361,27 @@ fn land_version(
     if hold::has_open_task(state, now()) {
         return Landing::Held;
     }
+    let mut version = version.to_string();
+    if snap.missed_landing.is_some() {
+        // An area switch names an earlier version: after following it is no
+        // longer the directory's content, and landing it would bring back what
+        // the followed landing removed.
+        let earlier = snap.version.as_deref() != Some(version.as_str());
+        let Ok(value) = call.aigit.json(&["publish", "--catch-up"]) else {
+            return Landing::MissedLanding;
+        };
+        *snap = Snapshot::from(&value);
+        refresh(state, &call.place, &call.aigit, snap);
+        if snap.missed_landing.is_some() {
+            return Landing::MissedLanding;
+        }
+        match snap.version.clone() {
+            Some(v) if !earlier => version = v,
+            _ => return Landing::Nothing,
+        }
+    }
+    let version = version.as_str();
+    let snap = &*snap;
     let (place, aigit) = (&call.place, &call.aigit);
     let (message, use_files_summary) = if let Some(commit_subject) = subject {
         (commit_subject.to_string(), false)

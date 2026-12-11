@@ -1,7 +1,8 @@
 //! Reporting work-directory state for `aigit status`, `sync`, `land`, and `publish`.
 //!
-//! `ReportMode::Status` is strictly read-only on `aigit-work.json` and takes
+//! After worktree follow/recovery, `ReportMode::Status` reports
 //! `main`, `base`, `behind`, `status`, and `mirror` from a single `main` snapshot.
+use super::caught_steps::CaughtStepView;
 use super::queue_ops::queue_alarms;
 use super::{Outcome, WorkDir, ask, items, reverted_status, view};
 use crate::center::Center;
@@ -15,7 +16,7 @@ use std::path::Path;
 /// How `report_with` reads events and updates local one-shot state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ReportMode {
-    /// `aigit status`: strictly read-only on `aigit-work.json`.
+    /// `aigit status`: do not consume notices or advance the event cursor.
     Status,
     /// `aigit publish`: persists dirty local state; reads only already-flushed events.
     Publish,
@@ -23,14 +24,22 @@ pub(super) enum ReportMode {
     Sync,
 }
 
-/// `aigit status [--no-plugins]`: gather workdir (or bare center), mirror, hook,
-/// notes, overdue queue alarms, and (after releasing the workdir lock) plugin
-/// status reports. In a bare repository, returns the center portion (main,
-/// queue, alarms, plugins) with workdir fields set to `null`.
-pub fn status_command(center: &Center, dir: &Path, no_plugins: bool) -> Result<Value> {
+/// `aigit status [--no-plugins] [--all-reverted]`: gather workdir (or bare
+/// center), mirror, hook, notes, overdue queue alarms, and (after releasing
+/// the workdir lock) plugin status reports. In a bare repository, returns the
+/// center portion (main, queue, alarms, plugins) with workdir fields set to
+/// `null`. `all_reverted` lists every reverted landing, not just the newest.
+pub fn status_command(
+    center: &Center,
+    dir: &Path,
+    no_plugins: bool,
+    all_reverted: bool,
+) -> Result<Value> {
     let (mut r, plugin_cwd) = match WorkDir::open(center, dir) {
         Ok(mut wd) => {
-            let mut r = report_with(center, &mut wd, Outcome::default(), ReportMode::Status)?;
+            let limit = (!all_reverted).then_some(reverted_status::SHOWN);
+            let out = Outcome::default();
+            let mut r = report_listing(center, &mut wd, out, ReportMode::Status, limit)?;
             let main = r["main"].as_str().map(str::to_string);
             r["mirror"] = mirror::state_at(center, main.as_deref())?;
             if let Some(hook) = mainhook::status(center, &wd.root)? {
@@ -54,7 +63,7 @@ pub fn status_command(center: &Center, dir: &Path, no_plugins: bool) -> Result<V
                 "mirror": mirror,
                 "queue": queue["entries"],
                 "status": Value::Null,
-                "reverted": [],
+                "reverted": [], "reverted_total":0,"missed_landing":null,
                 "events": [],
             });
             (r, center.git.common.clone())
@@ -150,9 +159,7 @@ fn compute_notes(
         {
             wd.state_dirty.set(true);
         }
-        if has_change && wd.state.last_landed.take().is_some() {
-            wd.state_dirty.set(true);
-        }
+
         let from = wd.state.caught_up_from.take();
         let to = wd.state.caught_up_to.take();
         if from.is_some() || to.is_some() {
@@ -170,6 +177,12 @@ fn compute_notes(
     } else {
         format_last_landed(history, wd.state.last_landed.as_ref())
     };
+    if mode == ReportMode::Publish
+        && (has_change || last_landed["reverted"].is_string())
+        && wd.state.last_landed.take().is_some()
+    {
+        wd.state_dirty.set(true);
+    }
     ReportNotes {
         caught_up_from,
         caught_up_to,
@@ -401,8 +414,19 @@ fn change_report_from_publish(
 pub(super) fn report_with(
     center: &Center,
     wd: &mut WorkDir,
+    out: Outcome,
+    mode: ReportMode,
+) -> Result<Value> {
+    report_listing(center, wd, out, mode, Some(reverted_status::SHOWN))
+}
+
+/// `report_with`, listing at most `reverted_limit` reverted landings.
+fn report_listing(
+    center: &Center,
+    wd: &mut WorkDir,
     mut out: Outcome,
     mode: ReportMode,
+    reverted_limit: Option<usize>,
 ) -> Result<Value> {
     test_pause("report");
     let change = wd
@@ -411,50 +435,17 @@ pub(super) fn report_with(
         .clone()
         .or(out.closed.as_ref().map(|c| c.0.clone()));
     let published_item = out.published_item.take();
-    let (mut status, events, main, machine, merge_rules) = match &change {
-        Some(change) => {
-            let (st, ev) = match (mode, published_item.as_ref()) {
-                (ReportMode::Publish, Some(item))
-                    if item["main"].as_str().is_some_and(|m| !m.is_empty()) =>
-                {
-                    change_report_from_publish(center, wd, change, item)?
-                }
-                _ => change_report(center, wd, change, mode)?,
-            };
-            let main = st["main"].as_str().filter(|m| !m.is_empty());
-            let machine = st["machine"].as_str().filter(|m| !m.is_empty());
-            let merge_rules = st["merge_rules"].as_str().filter(|m| !m.is_empty());
-            if let (Some(m), Some(mid), Some(mr)) = (main, machine, merge_rules) {
-                (
-                    st.clone(),
-                    ev,
-                    m.to_string(),
-                    mid.to_string(),
-                    mr.to_string(),
-                )
-            } else {
-                let info = center.main_info(true)?;
-                let m = main.unwrap_or(&info.main).to_string();
-                let mid = machine.unwrap_or(&info.machine).to_string();
-                let mr = merge_rules.unwrap_or(&info.merge_rules).to_string();
-                (st, ev, m, mid, mr)
-            }
-        }
-        None => {
-            let info = center.main_info(true)?;
-            (
-                Value::Null,
-                vec![],
-                info.main,
-                info.machine,
-                info.merge_rules,
-            )
-        }
-    };
+    let (status, events, main, machine, merge_rules) =
+        report_main_context(center, wd, change.as_deref(), published_item.as_ref(), mode)?;
     let base = wd.base_against(center, &main)?;
     let history = reverted_status::history(center, &wd.gitdir)?;
-    reverted_status::remove_own_peers(&mut status, &history);
-    let reverted_list = reverted_status::reports(center, &history)?;
+    let steps = super::follow_steps::FollowSteps::from_history(center, &history, &base, &main)?;
+    let (reverted_list, reverted_total) = reverted_status::Reports::new(
+        center,
+        std::iter::once(history.as_slice()),
+    )?
+    .list(center, &history, reverted_limit)?;
+    let caught_up_steps = caught_steps(center, wd, mode)?;
     let notes = compute_notes(&history, wd, change.is_some(), &main, base == main, mode);
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
@@ -474,9 +465,12 @@ pub(super) fn report_with(
         "base": base,
         "head": head,
         "behind": base != main,
+        "missed_landing": steps.missed(),
         "merged": out.merged,
         "caught_up_from": notes.caught_up_from,
         "caught_up_to": notes.caught_up_to,
+        "caught_up_steps": caught_up_steps.iter().map(CaughtStepView::row).collect::<Vec<_>>(),
+        "caught_up_step_list": caught_up_steps,
         "catch_up_error": notes.catch_up_error,
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
         "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),
@@ -487,7 +481,75 @@ pub(super) fn report_with(
         "last_landed": notes.last_landed,
         "commits_under_catch_up": under_catch_up,
         "status": status,
-        "reverted": reverted_list,
+        "reverted": reverted_list, "reverted_total":reverted_total,
         "events": events,
     }))
+}
+
+fn report_main_context(
+    center: &Center,
+    wd: &mut WorkDir,
+    change: Option<&str>,
+    published_item: Option<&Value>,
+    mode: ReportMode,
+) -> Result<(Value, Vec<Value>, String, String, String)> {
+    let Some(change) = change else {
+        let info = center.main_info(true)?;
+        return Ok((
+            Value::Null,
+            vec![],
+            info.main,
+            info.machine,
+            info.merge_rules,
+        ));
+    };
+    let (st, ev) = match (mode, published_item) {
+        (ReportMode::Publish, Some(item))
+            if item["main"].as_str().is_some_and(|m| !m.is_empty()) =>
+        {
+            change_report_from_publish(center, wd, change, item)?
+        }
+        _ => change_report(center, wd, change, mode)?,
+    };
+    let main = st["main"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    let machine = st["machine"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    let merge_rules = st["merge_rules"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(str::to_owned);
+    if let (Some(m), Some(mid), Some(mr)) = (main.clone(), machine.clone(), merge_rules.clone()) {
+        return Ok((st, ev, m, mid, mr));
+    }
+    let info = center.main_info(true)?;
+    Ok((
+        st,
+        ev,
+        main.unwrap_or(info.main),
+        machine.unwrap_or(info.machine),
+        merge_rules.unwrap_or(info.merge_rules),
+    ))
+}
+
+fn caught_steps(
+    center: &Center,
+    wd: &mut WorkDir,
+    mode: ReportMode,
+) -> Result<Vec<CaughtStepView>> {
+    let rows = wd
+        .state
+        .caught_up_steps
+        .iter()
+        .map(|s| s.report(center))
+        .collect::<Result<_>>()?;
+    if mode != ReportMode::Status && !wd.state.caught_up_steps.is_empty() {
+        wd.state.caught_up_steps.clear();
+        wd.state_dirty.set(true);
+    }
+    Ok(rows)
 }

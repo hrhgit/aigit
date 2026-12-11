@@ -76,7 +76,7 @@ fn pre_catchup_status_remembers_reverted_last_landing() {
     lab.quiet(&repo, &["queue", "run"]);
     assert_eq!(show(&lab, &c1)["change"]["state"], "closed");
 
-    // Disable follow before reverting so w1 has NOT crossed the revert commit yet.
+    // Disable follow before reverting so w1 is still based on the original landing.
     lab.no_follow();
     lab.quiet(&repo, &["revert", &c1, "--no-wait"]);
     lab.quiet(&repo, &["queue", "run"]);

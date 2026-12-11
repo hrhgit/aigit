@@ -192,7 +192,11 @@ pub fn on_event() -> i32 {
     wake_all(&data, &wake_dirs);
     // Only fail the whole batch (triggering repo-wide backoff) when every
     // target directory failed; isolate single-dir errors (M-14).
-    if failed == live_targets.len() { 1 } else { 0 }
+    if failed > 0 && failed == live_targets.len() {
+        1
+    } else {
+        0
+    }
 }
 
 /// Update each target directory (with bounded parallelism when multiple targets
@@ -265,10 +269,7 @@ fn needs_writers_for_dir(
             | SubscribedEvent::Canceled
             | SubscribedEvent::Landed
             | SubscribedEvent::Noop => idle_rejection && owns(state, dir, change, change_dirs),
-            SubscribedEvent::Reverted => {
-                (wake::may_wake(state) || state.session.ended.is_some())
-                    && owns(state, dir, change, change_dirs)
-            }
+            SubscribedEvent::Reverted => owns(state, dir, change, change_dirs),
             SubscribedEvent::ConflictCleared
             | SubscribedEvent::Closed
             | SubscribedEvent::MainAdvanced => false,
@@ -317,7 +318,8 @@ fn update_one(
         change_dirs,
         current_open,
         views,
-    );
+    )
+    .map_err(|e| eprintln!("aigit-agent: {dir}: {e}"))?;
     // Only invoke `wake::wake_dir` when this directory is wake-eligible AND
     // actually holds an unfinished todo (or pending `wake_dirty` handoff),
     // avoiding subprocess + fsync storms across idle 0-todo dirs.
@@ -347,7 +349,7 @@ fn apply_events(
     change_dirs: &HashMap<String, BTreeSet<String>>,
     current_open: &HashMap<String, Option<String>>,
     views: Option<&DirMap<LandingView>>,
-) {
+) -> Result<(), String> {
     let mut max_seq = state.inbox.event_seq;
     let mut settle_landing = false;
     let dir_view = views.and_then(|m| m.get(Path::new(dir)));
@@ -363,15 +365,16 @@ fn apply_events(
             settle_landing = true;
         }
     }
-    if settle_landing && let Some(place) = Place::locate_at(Path::new(dir)) {
+    if settle_landing {
+        let place = Place::locate_at(Path::new(dir))
+            .ok_or_else(|| format!("找不到事件对应的工作目录 {dir}"))?;
         let fallback = LandingView {
             main: state.repo.main.clone(),
             ..LandingView::default()
         };
+        // File notes can be delivered on the next matching write. A boundary also
+        // carries remaining notes and landing failures.
         let view = dir_view.unwrap_or(&fallback);
-        // Unified boundary rule across both `land-failed` and `reverted` (F57):
-        // idle wake-enabled sessions and already-ended sessions settle at Boundary;
-        // active mid-turn sessions stay at MidTurn so mid-turn work is never interrupted.
         let at = if (wake::may_wake(state) && Config::load_for(&place).wake)
             || state.session.ended.is_some()
         {
@@ -382,6 +385,7 @@ fn apply_events(
         outcome::settle(state, &place, view, at);
     }
     state.inbox.event_seq = max_seq;
+    Ok(())
 }
 
 /// Apply one non-landing event; returns `true` when `outcome::settle` should

@@ -10,12 +10,14 @@ use super::state::{
     Note, branch_at, branch_ref, follows, note_for, raw_note_for, seen_and_note, set_note,
 };
 use crate::center::Center;
-use crate::workdir::catch_up::{CatchUpOutcome, catch_up_outcome, change_worked_on};
+use crate::workdir::catch_up::{CatchUpOutcome, catch_up_step, change_worked_on};
+use crate::workdir::follow_steps::{FollowSteps, Target as FollowTarget};
 use crate::workdir::spread::BusyLock;
 use crate::workdir::worktree::{self, CheckedOut, Worktree};
-use crate::workdir::{LOCK as WORK_LOCK, TryOpen, WorkDir, after_main_checkout_ff, hold};
+use crate::workdir::{LOCK as WORK_LOCK, TryOpen, WorkDir, hold};
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 
 pub(crate) use super::intake::ensure_intake_synced;
@@ -89,6 +91,7 @@ fn record_blocked(
     center: &Center,
     wd: &WorkDir,
     target: &Target<'_>,
+    trunk_main: &str,
     why: &str,
     dirty: bool,
     failed: bool,
@@ -98,7 +101,7 @@ fn record_blocked(
         Advance {
             branch: target.name,
             from: target.branch,
-            to: target.main,
+            to: trunk_main,
             checkout: Some(Checkout::RecordBlocked {
                 wd,
                 why,
@@ -119,9 +122,11 @@ fn follow_via_catch_up(
     wd: &mut WorkDir,
     root: PathBuf,
     target: &Target<'_>,
+    trunk_main: &str,
+    step: &FollowTarget,
     fallback_why: Option<String>,
 ) -> Result<AlignResult> {
-    match catch_up_outcome(center, wd, Some(target.name)) {
+    match catch_up_step(center, wd, target.name, true, target.branch, step) {
         Ok(CatchUpOutcome::CaughtUp) => Ok(AlignResult {
             caught_up: Some(root),
             failed: None,
@@ -139,7 +144,7 @@ fn follow_via_catch_up(
                     root.display()
                 )
             });
-            record_blocked(center, wd, target, &note_why, dirty, failed)?;
+            record_blocked(center, wd, target, trunk_main, &note_why, dirty, failed)?;
             Ok(AlignResult {
                 caught_up: None,
                 failed: failed.then_some(root),
@@ -155,10 +160,10 @@ fn follow_via_catch_up(
             let msg = e.message.clone();
             wd.state
                 .catch_up_error
-                .set(msg.clone(), target.main.to_string());
+                .set(msg.clone(), trunk_main.to_string());
             let _ = wd.save();
             if !transient {
-                record_blocked(center, wd, target, &msg, false, true)?;
+                record_blocked(center, wd, target, trunk_main, &msg, false, true)?;
             }
             Ok(AlignResult {
                 caught_up: None,
@@ -183,18 +188,48 @@ pub(crate) fn follow_main_checkout(
     main: &str,
     branch: &str,
 ) -> Result<AlignResult> {
+    if wd.state.following.is_some() || wd.state.merging.is_some() {
+        crate::workdir::catch_up::settle_in_progress(center, wd)?;
+    }
+    let head = wd.head()?;
+    if head != branch && !center.git.is_ancestor(branch, &head)? {
+        return Ok(AlignResult::default());
+    }
+    let branch = head.as_str();
+    let steps = FollowSteps::for_dir(center, wd, branch, main)?;
+    let mut result = AlignResult::default();
+    steps.walk(branch, |from, to| {
+        result = follow_checkout_step(center, wd, main_ref, main, to, from)?;
+        Ok(if wd.head()? == to.commit {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        })
+    })?;
+    Ok(result)
+}
+
+fn follow_checkout_step(
+    center: &Center,
+    wd: &mut WorkDir,
+    main_ref: &str,
+    trunk_main: &str,
+    step: &FollowTarget,
+    branch: &str,
+) -> Result<AlignResult> {
+    let main = step.commit.as_str();
     let target = Target {
         name: main_ref,
         main,
         branch,
     };
     let root = wd.root.clone();
-    let enlisted = wd.is_enlisted();
+    let enlisted = wd.is_enlisted() || wd.state.change.is_some();
     let by_program = wd.follow_command()?.is_some();
     let skip_ff =
         enlisted && (by_program || wd.state.following.is_some() || wd.state.merging.is_some());
     if skip_ff {
-        return follow_via_catch_up(center, wd, root, &target, None);
+        return follow_via_catch_up(center, wd, root, &target, trunk_main, step, None);
     }
     if enlisted && change_worked_on(center, wd)? {
         return Ok(AlignResult::default());
@@ -207,7 +242,6 @@ pub(crate) fn follow_main_checkout(
             to: target.main,
             checkout: Some(Checkout::Worktree {
                 wd,
-                journal: false,
                 record_dirty_note: !enlisted,
             }),
             who: Who::Follow,
@@ -221,12 +255,6 @@ pub(crate) fn follow_main_checkout(
             if !enlisted {
                 return Ok(AlignResult::default());
             }
-            if let Err(e) = after_main_checkout_ff(center, wd, target.branch, target.main) {
-                wd.state
-                    .catch_up_error
-                    .set(e.message, target.main.to_string());
-                let _ = wd.save();
-            }
             Ok(AlignResult {
                 caught_up: Some(root),
                 failed: None,
@@ -234,7 +262,7 @@ pub(crate) fn follow_main_checkout(
             })
         }
         AdvanceOutcome::Blocked { why, dirty: true } if enlisted => {
-            follow_via_catch_up(center, wd, root, &target, Some(why))
+            follow_via_catch_up(center, wd, root, &target, trunk_main, step, Some(why))
         }
         AdvanceOutcome::Blocked { dirty: false, .. } if enlisted => Ok(AlignResult {
             caught_up: None,
@@ -274,7 +302,7 @@ fn align_pass(
 ) -> Result<(Option<String>, AlignResult)> {
     let defer_rewrite = mode != AlignMode::Foreground;
     let after_batch = mode == AlignMode::AfterBatch;
-    let Some(looked) = take_in(center, false, defer_rewrite, fetch_attached)? else {
+    let Some(looked) = take_in(center, false, defer_rewrite, fetch_attached, None)? else {
         return Ok((
             None,
             AlignResult {
@@ -332,8 +360,8 @@ fn align_pass(
             let moved = matches!(out, AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere);
             Ok((moved.then_some(main), AlignResult::default()))
         }
-        CheckedOut::Unreachable { why } => {
-            worktree::warn_unreachable_once(std::path::Path::new(&name), &why);
+        CheckedOut::Unreachable { gitdir, why } => {
+            worktree::warn_unreachable_once(&gitdir, &why);
             Ok((None, AlignResult::default()))
         }
         CheckedOut::Live(wt) => {

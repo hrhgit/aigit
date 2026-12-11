@@ -3,6 +3,7 @@
 use super::done::reached_main;
 use super::finalize::FinalizeOutcome;
 use super::follow::FollowOutcome;
+use super::follow_steps::{FollowSteps, Target};
 use super::state::Following;
 use super::{WorkDir, ask, git_busy, strings, text};
 use crate::center::Center;
@@ -12,6 +13,7 @@ use aigit_core::error::Result;
 use aigit_core::git::MAIN;
 use serde_json::json;
 use std::collections::BTreeSet;
+use std::ops::ControlFlow;
 
 /// Detailed result of `catch_up_outcome` so `mirror::align` can distinguish
 /// transient busy/deferral from a genuine block (normal dirty vs failure).
@@ -51,7 +53,7 @@ fn restore_trust(
 
 /// Finish any in-progress `following` (from a killed `followCommand`) or
 /// resolved `merging` record, running `reached_main` on completion (W05 #2).
-fn settle_in_progress(center: &Center, wd: &mut WorkDir) -> Result<bool> {
+pub(crate) fn settle_in_progress(center: &Center, wd: &mut WorkDir) -> Result<bool> {
     let mut progressed = matches!(
         wd.settle_follow(center, Who::Follow)?,
         FollowOutcome::CaughtUp
@@ -63,6 +65,7 @@ fn settle_in_progress(center: &Center, wd: &mut WorkDir) -> Result<bool> {
         let tree = wd.snapshot(center)?;
         if wd.finalize(center, &tree, Who::Follow)? == FinalizeOutcome::Done {
             reached_main(center, wd, Some(&tree), &m.main, true)?;
+            wd.clear_write_step()?;
             progressed = true;
         }
     }
@@ -112,19 +115,46 @@ pub(crate) fn catch_up_outcome(
     let progressed = settle_in_progress(center, wd)?;
     wd.refresh_merging(center)?;
     wd.save_if_dirty()?;
-    let outcome = catch_up_step(center, wd, &main_ref, on_main)?;
-    Ok(if progressed {
-        CatchUpOutcome::CaughtUp
-    } else {
-        outcome
-    })
+    let Some(main) = center.git.ref_commit(MAIN)? else {
+        return Ok(CatchUpOutcome::Deferred);
+    };
+    let base = wd.base_against(center, &main)?;
+    let steps = FollowSteps::for_dir(center, wd, &base, &main)?;
+    run_steps(center, wd, &main_ref, on_main, &base, &steps, progressed)
 }
 
-fn catch_up_step(
+fn run_steps(
     center: &Center,
     wd: &mut WorkDir,
     main_ref: &str,
     on_main: bool,
+    base: &str,
+    steps: &FollowSteps,
+    mut progressed: bool,
+) -> Result<CatchUpOutcome> {
+    let stop = steps.walk(base, |from, to| {
+        let result = catch_up_step(center, wd, main_ref, on_main, from, to)?;
+        Ok(if matches!(result, CatchUpOutcome::CaughtUp) {
+            progressed = true;
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(result)
+        })
+    })?;
+    Ok(stop.unwrap_or(if progressed {
+        CatchUpOutcome::CaughtUp
+    } else {
+        CatchUpOutcome::Deferred
+    }))
+}
+
+pub(crate) fn catch_up_step(
+    center: &Center,
+    wd: &mut WorkDir,
+    main_ref: &str,
+    on_main: bool,
+    base: &str,
+    target: &Target,
 ) -> Result<CatchUpOutcome> {
     if let Some(why) = wd.midway(true) {
         return Ok(CatchUpOutcome::Blocked {
@@ -136,13 +166,7 @@ fn catch_up_step(
     let Some(main_now) = center.git.ref_commit(MAIN)? else {
         return Ok(CatchUpOutcome::Deferred);
     };
-    let Ok(base) = wd.base_against(center, &main_now) else {
-        return Ok(CatchUpOutcome::Deferred);
-    };
-    if main_now == base {
-        if wd.state.catch_up_error.clear() {
-            wd.save()?;
-        }
+    if wd.base_against(center, &main_now)? != base {
         return Ok(CatchUpOutcome::Deferred);
     }
     if wd.state.catch_up_error.matches_main(&main_now) {
@@ -159,7 +183,7 @@ fn catch_up_step(
     if change_worked_on(center, wd)? {
         return Ok(CatchUpOutcome::Deferred);
     }
-    apply_catch_up(center, wd, &base, &head, on_main)
+    apply_catch_up(center, wd, base, &head, on_main, target, &main_now)
 }
 
 fn apply_catch_up(
@@ -168,15 +192,15 @@ fn apply_catch_up(
     base: &str,
     head: &str,
     on_main: bool,
+    target: &Target,
+    error_main: &str,
 ) -> Result<CatchUpOutcome> {
     let had_trust = wd.state.index.is_some();
     let tree = wd.snapshot(center)?;
-    let m = wd.merge_main(center, &tree, base)?;
-    let (main, merged) = (text(&m["main"]), text(&m["tree"]));
-    if main == base {
-        restore_trust(wd, had_trust, &tree, head, base)?;
-        return Ok(CatchUpOutcome::Deferred);
-    }
+    let m = target.merge(center, wd.state.change.as_deref(), &tree, base)?;
+    let commit_base = target.commit_base(center, head, base)?;
+    let main = target.commit.clone();
+    let merged = text(&m["tree"]);
     let written = center.git.changed_paths(&tree, &merged)?;
     let own: BTreeSet<_> = center
         .git
@@ -186,7 +210,8 @@ fn apply_catch_up(
     if !strings(&m["conflicts"]).is_empty() || written.iter().any(|path| own.contains(path)) {
         restore_trust(wd, had_trust, &tree, head, base)?;
         return Ok(CatchUpOutcome::Blocked {
-            why: None,
+            why: (!strings(&m["conflicts"]).is_empty())
+                .then(|| "主干和工作目录有冲突，请运行 aigit merge".into()),
             dirty: true,
             failed: false,
         });
@@ -210,8 +235,9 @@ fn apply_catch_up(
             branch: wd.branch()?,
             from: tree,
             to: merged,
+            commit_base,
         };
-        return match wd.follow_by(center, &line, run, &written, own)? {
+        return match wd.follow_by(center, &line, run, &written, own, error_main)? {
             FollowOutcome::CaughtUp => Ok(CatchUpOutcome::CaughtUp),
             FollowOutcome::Blocked => Ok(CatchUpOutcome::Blocked {
                 why: wd.state.catch_up_error.message().map(str::to_string),
@@ -222,7 +248,14 @@ fn apply_catch_up(
             FollowOutcome::Aborted => Ok(CatchUpOutcome::Deferred),
         };
     }
-    match wd.apply(&tree, &merged) {
+    match wd.apply_merge(
+        main.clone(),
+        Some(base),
+        commit_base,
+        &tree,
+        &merged,
+        Vec::new(),
+    ) {
         Err(e) if e.code == "changed" && e.data["ignored"].is_array() => {
             return Ok(CatchUpOutcome::Blocked {
                 why: Some(e.message),
@@ -233,10 +266,68 @@ fn apply_catch_up(
         Err(e) if e.code == "changed" => return Ok(CatchUpOutcome::Deferred),
         other => other?,
     }
-    wd.merging_in(main.clone(), true)?;
-    match wd.taken_in(center, &merged, &main, base)? {
+    match wd.taken_in(center, &merged, &main)? {
         FinalizeOutcome::Done => Ok(CatchUpOutcome::CaughtUp),
         FinalizeOutcome::Busy => Ok(CatchUpOutcome::Busy),
         FinalizeOutcome::Moved => Ok(CatchUpOutcome::Deferred),
     }
+}
+
+/// A turn boundary shares spread's file, hold and conflict checks while holding
+/// the same worktree lock as the subsequent publish.
+pub(crate) fn before_publish(center: &Center, wd: &mut WorkDir) -> Result<()> {
+    let main = center.main_info(true)?.main;
+    let initial_base = wd.base_against(center, &main)?;
+    let initial_steps = FollowSteps::for_dir(center, wd, &initial_base, &main)?;
+    if initial_steps.missed().is_none()
+        && wd.state.following.is_none()
+        && wd.state.merging.is_none()
+    {
+        return Ok(());
+    }
+    if !crate::mirror::branch::follows(center) {
+        return aigit_core::error::err(
+            "blocked",
+            "自动跟随已关闭，请运行 aigit sync 并入错过的落地",
+        );
+    }
+    if super::hold::held(&wd.gitdir) {
+        return aigit_core::error::err("busy", "目录仍被占用，稍后再跟主干");
+    }
+    let main_ref = branch_ref(center);
+    let (head, branch) = wd.position()?;
+    let on_main = branch.as_deref() == Some(main_ref.as_str());
+    if on_main && center.cli.get(&seen_key(center))?.as_deref() != Some(&head) {
+        return aigit_core::error::err("busy", "主检出的位置已变化，请稍后再试");
+    }
+    let progressed = settle_in_progress(center, wd)?;
+    wd.refresh_merging(center)?;
+    wd.save_if_dirty()?;
+    let base = wd.base_against(center, &main)?;
+    let steps = FollowSteps::for_dir(center, wd, &base, &main)?;
+    if steps.missed().is_none() {
+        return Ok(());
+    }
+    let outcome = run_steps(center, wd, &main_ref, on_main, &base, &steps, progressed)?;
+    let now_base = wd.base_against(center, &main)?;
+    if wd.state.merging.is_none()
+        && wd.state.following.is_none()
+        && wd.state.unresolved.is_empty()
+        && steps.all_own_followed(center, &now_base)?
+    {
+        return Ok(());
+    }
+    let why = match outcome {
+        CatchUpOutcome::Blocked {
+            why: Some(reason), ..
+        } => reason,
+        CatchUpOutcome::Busy => "工作目录或引用正忙，稍后再试".to_string(),
+        _ => wd
+            .state
+            .catch_up_error
+            .message()
+            .unwrap_or("目录还没跟上主干，请运行 aigit sync")
+            .to_string(),
+    };
+    aigit_core::error::err("blocked", why)
 }

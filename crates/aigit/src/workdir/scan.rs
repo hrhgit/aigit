@@ -10,6 +10,9 @@ use std::path::Path;
 /// - any other I/O error (`EACCES`, `ENOTCONN`, etc.) -> `Err` so callers never
 ///   clear `unresolved` while a file is temporarily unreadable.
 pub(super) fn has_markers(path: &Path) -> Result<bool> {
+    if fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        return Ok(false);
+    }
     let data = match fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),

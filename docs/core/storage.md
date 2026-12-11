@@ -72,7 +72,7 @@ Aigit-Label: task=login
 | `queue.lock`、`refresh.lock` | 内核 | 队列写/主干推进锁、冲突重算锁 |
 | `runner.lock`、`spread.lock`、`event.lock`、`branch.lock` | 命令行 | 排队后台程序、铺主干、投递事件后台程序、`main` 分支对齐的排他锁 |
 | `queue.log`、`plugin.log` | 命令行 | 排队的后台程序（含 `git maintenance`）与投递事件的后台程序日志（超 1 MB 从头写） |
-| `mainhook.json`（及 `.tmp`） | 命令行 | 主检出 `post-commit` 钩子崩溃恢复日志 |
+| `mainhook.json`（及 `.tmp`） | 命令行 | 主检出提交重放和自动跟随的写入记录。分支目录在自己的 git 目录用同格式的 `aigit-apply.json` |
 | `tmp/` | 命令行 | 外调程序标准输入/输出/错误暂存（`hook-*`/`event-*`/`status-*`/`follow-*` 各带 `.in`/`.out`/`.err`） |
 | `hooks/pre-land`、`hooks/on-event`、`hooks/status` | 仓库 | 三个数据目录 hook 程序（不在工作目录里，改动碰不到） |
 | `<插件名>/`（含 `<插件名>/status.json`） | 各插件 | 各插件状态目录与 `aigit status` 原子状态文件 |

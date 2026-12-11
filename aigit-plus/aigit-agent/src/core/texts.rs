@@ -29,7 +29,7 @@ pub fn files(paths: &[String]) -> String {
 
 const MERGE: &str = MERGE_MAIN;
 
-pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次，提交会自动进主干（`aigit/main`）。";
+pub const SESSION_START: &str = "aigit 提示：这个目录和别的工作目录共用一个主干（`aigit/main`）。做完一个能跑的步骤就 `git commit` 一次，提交时会请求落地到主干（`aigit/main`）。";
 
 pub const CHECK_FAILED_NO_AUTO_LAND: &str =
     "最近一次检查失败，这一版先不自动落，提交或检查通过后落";
@@ -128,10 +128,11 @@ pub fn reverted_landing(title: &str, reason: &str, paths: &[String], landing: &s
     } else {
         title.trim()
     };
-    let reason = if reason.trim().is_empty() {
-        "未说明原因"
+    let reason = reason.trim();
+    let explanation = if reason.is_empty() || reason == format!("撤回：{title}") {
+        String::new()
     } else {
-        reason.trim()
+        format!("：{}", quoted(reason))
     };
     let file_list = if paths.is_empty() {
         "相关文件".to_string()
@@ -139,7 +140,21 @@ pub fn reverted_landing(title: &str, reason: &str, paths: &[String], landing: &s
         files(paths)
     };
     format!(
-        "你落地的“{title}”被撤回了：{reason}。改到的文件：{file_list}。原来的内容在提交 {landing}，用 `git show {landing}` 看；要的话自己从里面拿回来再改。"
+        "你落地的“{title}”被撤回了{explanation}。改到的文件：{file_list}。原来的内容在提交 {landing}，用 `git show {landing}` 看；要的话自己从里面拿回来再改。"
+    )
+}
+
+/// Extra reverted landings in this refresh beyond the 20-item status window.
+pub fn reverted_overflow(more: usize) -> String {
+    format!("另有 {more} 次撤回未列出，用 `aigit status --all-reverted` 看全部。")
+}
+
+/// Turn-end `publish --catch-up` failed: one todo telling the agent what to do,
+/// with the external/CLI error quoted below it.
+pub fn publish_failed(error: &str) -> String {
+    format!(
+        "当前目录还没跟上主干，请先按下面转述的原因处理，再运行 `aigit sync`。\n{}",
+        quoted(error)
     )
 }
 
@@ -269,6 +284,7 @@ pub struct Message {
     pub todos: Vec<String>,
     /// Things to know.
     pub notes: Vec<String>,
+    chars: usize,
 }
 
 impl Message {
@@ -278,13 +294,30 @@ impl Message {
 
     /// Add a line: a request (`todo`) or a note, aigit's own or one another
     /// plugin asked aigit to pass on (`relayed`).
-    pub fn add(&mut self, todo: bool, relayed: bool, text: &str) {
-        match (todo, relayed) {
-            (true, false) => self.todos.push(format!("aigit：{text}")),
-            (true, true) => self.todos.push(format!("aigit 转交：{text}")),
-            (false, false) => self.notes.push(format!("（aigit 附注）{text}")),
-            (false, true) => self.notes.push(format!("（aigit 转交）{text}")),
+    pub fn add(&mut self, todo: bool, relayed: bool, text: &str) -> bool {
+        let prefix = match (todo, relayed) {
+            (true, false) => "aigit：",
+            (true, true) => "aigit 转交：",
+            (false, false) => "（aigit 附注）",
+            (false, true) => "（aigit 转交）",
+        };
+        let mut line = format!("{prefix}{text}");
+        let mut size = line.chars().count();
+        if self.is_empty() && size > 9000 {
+            line = line.chars().take(8999).chain(['…']).collect();
+            size = 9000;
         }
+        size += usize::from(!self.is_empty());
+        if self.chars + size > 9000 {
+            return false;
+        }
+        self.chars += size;
+        if todo {
+            self.todos.push(line);
+        } else {
+            self.notes.push(line);
+        }
+        true
     }
 
     /// Todos first, then notes.
@@ -296,7 +329,7 @@ impl Message {
             .map(String::as_str)
             .collect();
         // Hosts cut what they are given at about ten thousand characters.
-        lines.join("\n").chars().take(9000).collect()
+        lines.join("\n")
     }
 }
 

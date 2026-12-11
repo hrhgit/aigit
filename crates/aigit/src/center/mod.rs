@@ -41,6 +41,7 @@ pub struct FinishOpts {
 pub struct CenterSession {
     dir: PathBuf,
     background: bool,
+    ordinary: bool,
     center: Option<Center>,
     db_id: Option<FileIdentity>,
     cli_db_id: Option<FileIdentity>,
@@ -55,6 +56,7 @@ impl CenterSession {
         Self {
             dir,
             background,
+            ordinary: false,
             center: None,
             db_id: None,
             cli_db_id: None,
@@ -92,6 +94,7 @@ impl CenterSession {
     /// unregistered `on-event` hooks/plugins, align `aigit.main`, and close
     /// gone worktree changes.
     pub fn prepare(&mut self) -> Result<&Center> {
+        self.ordinary = true;
         self.open_center()?;
         let center = self.center.as_ref().expect("opened center");
         if let Err(e) = plugin::ensure_noticed(center, &self.on_event_names) {
@@ -109,9 +112,7 @@ impl CenterSession {
                 eprintln!("aigit: 没能对齐分支 {name} 和主干：{}", e.message);
             }
         }
-        if let Err(e) = workdir::close_gone(center) {
-            eprintln!("aigit: 没能结束工作目录已经不在的改动：{}", e.message);
-        }
+        workdir::close_gone(center);
         Ok(self.center.as_ref().expect("opened center"))
     }
 
@@ -168,6 +169,9 @@ impl CenterSession {
         let Some(center) = self.center.as_ref() else {
             return;
         };
+        if self.ordinary {
+            workdir::close_gone(center);
+        }
         let need_runner = !opts.queue_run && !opts.is_hook;
         let need_events = !opts.handing_events && !opts.is_hook && !self.on_event_names.is_empty();
         // Coalesce `op: "main"` once across runner kick and plugin kick. When an

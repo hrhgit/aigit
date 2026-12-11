@@ -59,7 +59,8 @@ fn case1_idle_author_follows_like_every_other_directory() {
     assert!(history.contains("+landed edit"));
     let st = lab.quiet(&author, &["status"]);
     let rev = &st["reverted"][0];
-    assert_eq!(rev.as_object().unwrap().len(), 7);
+    assert_eq!(rev["default_reason"], false);
+    assert_eq!(st["reverted_total"], 1);
     assert_eq!(rev["landing"], entry["candidate"]);
     assert_eq!(rev["version"], entry["version"]);
     assert_eq!(rev["change"], entry["change"]);

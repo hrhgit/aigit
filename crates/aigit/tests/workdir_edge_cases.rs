@@ -326,7 +326,7 @@ fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
     );
 
     // Case B: interrupted merge (`merge_index` failpoint leaves `merging` with empty `unresolved`):
-    // `status` JSON and text both report `merging`, and idle `catch_up` can finish it.
+    // Opening status finishes the journal and preserves the local edit.
     let lab = Lab::new("m20-status-merging");
     lab.no_follow();
     let repo = lab.repo();
@@ -340,18 +340,10 @@ fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
     assert_eq!(died.code, 86, "{} {}", died.out, died.err);
 
     let st = lab.ok(&w1, &["status", "--no-plugins"]);
-    assert_eq!(
-        st["merging"],
-        json!(m1),
-        "status JSON must expose pending merging commit: {st}"
-    );
-    let txt = lab.text(&w1, &["status", "--no-plugins"]);
-    assert!(
-        txt.contains("HEAD 还没跟上") && txt.contains("aigit sync"),
-        "status text must mention pending merging: {txt}"
-    );
+    assert!(st["merging"].is_null(), "{st}");
+    assert_eq!(st["head"], m1);
+    assert_eq!(lab.line(&w1, "f.txt", 2), "w1-two");
 
-    // Re-enabling follow and advancing main lets catch_up finalize the resolved merging state.
     lab.git(&repo, &["config", "--unset", "aigit.follow"]);
     lab.write(&w2, "extra.txt", "extra\n");
     assert!(landed(&lab.ok(&w2, &["land"])));

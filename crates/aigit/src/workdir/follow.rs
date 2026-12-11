@@ -49,15 +49,15 @@ impl WorkDir {
         run: Following,
         paths: &[String],
         mut own: BTreeSet<String>,
+        error_main: &str,
     ) -> Result<FollowOutcome> {
         self.ensure_worktree()?;
-        let run_main = run.main.clone();
         if let Some(lost) = self.ignored_in_the_way(&run.from, &run.to)? {
             let msg = format!(
                 "没有运行 {KEY}：有被 git 忽略的文件挡着主干的新文件（{}）。把它们挪走或者删掉后再试",
                 lost.summary()
             );
-            self.state.catch_up_error.set(msg, run_main);
+            self.state.catch_up_error.set(msg, error_main.to_string());
             self.save()?;
             return Ok(FollowOutcome::Blocked);
         }
@@ -86,9 +86,10 @@ impl WorkDir {
         failpoint("follow_ran");
         if let Some(why) = ran.failure(limit, 400) {
             self.state.following = None;
-            self.state
-                .catch_up_error
-                .set(format!("{KEY} 没有把主干并进这个目录：{why}"), run_main);
+            self.state.catch_up_error.set(
+                format!("{KEY} 没有把主干并进这个目录：{why}"),
+                error_main.to_string(),
+            );
             self.save()?;
             return Ok(FollowOutcome::Blocked);
         }
@@ -98,7 +99,7 @@ impl WorkDir {
         let outcome = self.settle(center, Some(own), Who::Follow)?;
         if outcome == FollowOutcome::Blocked {
             let msg = format!("{KEY} 说做完了，但目录里的文件和目标树不一致，这次不算并上");
-            self.state.catch_up_error.set(msg, run_main);
+            self.state.catch_up_error.set(msg, error_main.to_string());
             self.save()?;
         }
         Ok(outcome)
@@ -138,26 +139,27 @@ impl WorkDir {
         // Check both the requested writes and local content the target keeps
         // relative to main. A follow program could have replaced either.
         let (now, paths) = match verified_paths {
-            Some(paths) if paths.is_empty() => (self.snapshot(center)?, paths),
-            Some(paths) => {
+            Some(paths) if !paths.is_empty() => {
                 let named: Vec<_> = paths.iter().cloned().collect();
                 let tree = self
                     .snapshot_scope(center, SnapshotScope::Named(&named))?
                     .tree;
                 (tree, paths)
             }
-            None => {
+            _ => {
                 let mut paths: BTreeSet<_> = center
                     .git
                     .changed_paths(&run.from, &run.to)?
                     .into_iter()
                     .collect();
                 paths.extend(center.git.changed_paths(&run.main, &run.to)?);
+                paths.extend(center.git.changed_paths(&run.base, &run.main)?);
                 (self.snapshot(center)?, paths)
             }
         };
         let left = center.git.changed_paths(&now, &run.to)?;
-        let done = !left.iter().any(|path| paths.contains(path));
+        let done =
+            left.is_empty() || (!paths.is_empty() && !left.iter().any(|path| paths.contains(path)));
         self.state.following = None;
         if !done {
             self.save()?;
@@ -168,8 +170,11 @@ impl WorkDir {
             head: run.head,
             branch: run.branch,
             auto: true,
+            follow_step: Some([run.base, run.from, run.to]),
+            commit_base: run.commit_base,
         });
-        match self.taken_in(center, &now, &run.main, &run.base)? {
+        self.save()?;
+        match self.taken_in(center, &now, &run.main)? {
             FinalizeOutcome::Done => Ok(FollowOutcome::CaughtUp),
             FinalizeOutcome::Busy => Ok(FollowOutcome::Deferred),
             FinalizeOutcome::Moved => Ok(FollowOutcome::Aborted),

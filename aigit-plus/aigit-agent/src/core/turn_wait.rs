@@ -14,7 +14,6 @@ use crate::contract::Reply;
 use aigit_plugin_kit::git as kit_git;
 use aigit_plugin_kit::platform as kit_platform;
 use serde::Deserialize;
-use serde_json::Value;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
@@ -28,39 +27,6 @@ pub(super) fn turn_is_fresh(
     state.session.id == *snap_session
         && state.session.hook_seq == snap_seq
         && state.session.ended.is_none()
-}
-
-/// Build a [`LandingView`] after `timing::wait` returns `waited`: reuses the
-/// returned entry without an extra `aigit status` subprocess when this turn
-/// is still fresh and the entry belongs to the current change (M-22); falls
-/// back to a live `aigit status` read if stale or timed out.
-fn view_after_wait(
-    call: &Call,
-    state: &DirState,
-    fresh: bool,
-    waited: Option<&Value>,
-) -> Option<LandingView> {
-    if fresh
-        && let Some(raw) = waited
-        && let Some(qe) = QueueEntry::from_value(raw)
-    {
-        let entry_change = raw["change"].as_str();
-        if entry_change.is_none() || entry_change == state.repo.change.as_deref() {
-            return Some(LandingView {
-                change: state.repo.change.clone(),
-                version: state.repo.version.clone(),
-                main: state.repo.main.clone(),
-                base: state.repo.head.clone(),
-                last_entry: Some(qe),
-                last_landed: None,
-                reverted: Vec::new(),
-            });
-        }
-    }
-    call.aigit
-        .status()
-        .ok()
-        .map(|v| Snapshot::from(&v).landing_view())
 }
 
 /// Reconcile a landing view at an agent boundary (`TurnEnd` or clean commit tool
@@ -110,8 +76,26 @@ pub(super) fn wait_for_landing(
         }
     };
     let fresh = turn_is_fresh(&locked.state, snap_session, snap_seq);
-    if let Some(view) = view_after_wait(call, &locked.state, fresh, waited.as_ref()) {
-        settle_boundary(call, &mut locked.state, &view, fresh);
+    match call.aigit.status() {
+        Ok(raw) => {
+            let mut view = Snapshot::from(&raw).landing_view();
+            // The waited entry belongs to the version this hook published. Its
+            // worktree may already have detached while the lock was released.
+            if fresh
+                && let Some(entry) = waited.as_ref()
+                && entry["change"]
+                    .as_str()
+                    .is_none_or(|c| Some(c) == locked.state.repo.change.as_deref())
+                && let Some(queue) = QueueEntry::from_value(entry)
+            {
+                view.change = locked.state.repo.change.clone();
+                view.version = locked.state.repo.version.clone();
+                view.last_entry = Some(queue);
+                view.last_landed = None;
+            }
+            settle_boundary(call, &mut locked.state, &view, fresh);
+        }
+        Err(e) => eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}"),
     }
     main_after_landing(call, &mut locked.state);
     if fresh {

@@ -173,3 +173,23 @@ fn r51_f39_main_checkout_preserves_other_staged_edit_when_crossing_own_revert() 
         "F39: non-conflicting staged edit must survive crossing own revert"
     );
 }
+
+#[test]
+fn divergent_staged_and_worktree_edits_on_incoming_path() {
+    let lab = Lab::new("revert-index-fallback");
+    let w = lab.connect("w");
+    let peer = lab.connect("peer");
+    lab.no_follow();
+    lab.set_line(&w, "f.txt", 7, "staged");
+    lab.git(&w, &["add", "f.txt"]);
+    lab.set_line(&w, "f.txt", 7, "worktree");
+    lab.set_line(&peer, "f.txt", 2, "main");
+    lab.quiet(&peer, &["land"]);
+    lab.quiet(&w, &["sync"]);
+    assert_eq!(
+        lab.git(&w, &["show", ":f.txt"]),
+        lab.git(&w, &["show", "HEAD:f.txt"])
+    );
+    assert_eq!(lab.line(&w, "f.txt", 7), "worktree");
+    assert_eq!(lab.line(&w, "f.txt", 2), "main");
+}

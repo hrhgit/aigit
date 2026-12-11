@@ -331,8 +331,13 @@ fn own_landing_after_unrelated_catch_up_excludes_own_lines_and_names_only_peer()
         "f.txt",
         &orig.replace("line 9\n", "line 9 by b\n"),
     );
+    // The earlier landing is already in b's baseline. Normal automatic landing
+    // can therefore merge these disjoint edits even with follow disabled.
+    let stop = Scene::said(&scene.stop("b", "sb", Some(0), false));
+    assert!(!stop.contains("aigit sync"), "{stop}");
+    scene.settle();
+    assert_eq!(scene.on_main("f.txt").as_deref(), Some(peer.as_str()));
     scene.config("aigit.follow", "true");
-    assert!(scene.stop("b", "sb", Some(0), false).is_null());
     wait_caught_up(&scene, "a", "f.txt", &peer);
 
     assert!(Scene::said(&scene.prompt("a", "sa")).is_empty());
@@ -341,4 +346,90 @@ fn own_landing_after_unrelated_catch_up_excludes_own_lines_and_names_only_peer()
         said.contains("`f.txt`（第 9 行） 刚被主干的新内容改过") && !said.contains("第 1 行"),
         "own landed line 1 must be excluded even when recorded predates caught_told: {said}"
     );
+}
+
+fn assert_partial_read_keeps_write_blocked(
+    scene: &Scene,
+    offset: usize,
+    limit: usize,
+    total: usize,
+    expected_line: &str,
+) {
+    let f_path = scene.dir("a").join("f.txt");
+    let partial = serde_json::json!({
+        "hook_event_name": "PostToolUse", "session_id": "sa", "cwd": scene.dir("a"),
+        "tool_name": "Read",
+        "tool_input": {"file_path": f_path, "offset": offset, "limit": limit},
+        "tool_response": {"file": {"startLine": offset, "numLines": limit, "totalLines": total}},
+    });
+    assert!(scene.hook_raw(&partial).status.success());
+    let pre_write = serde_json::json!({
+        "hook_event_name": "PreToolUse", "session_id": "sa", "cwd": scene.dir("a"),
+        "tool_name": "Write",
+        "tool_input": {"file_path": f_path, "content": "overwrite\n"},
+    });
+    let reply: serde_json::Value =
+        serde_json::from_slice(&scene.hook_raw(&pre_write).stdout).unwrap();
+    assert_eq!(
+        reply["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{reply}"
+    );
+    let reason = reply["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.contains(expected_line), "{reply}");
+}
+
+/// V07: Cross-refresh hunk preservation AND within/cross-refresh line-shift tracking
+/// keep `BeforeTool Write` whole-file guard active after partial reads.
+#[test]
+fn v07_cross_refresh_and_line_shift_keep_whole_file_write_blocked() {
+    let lines: String = (1..=20).map(|i| format!("line-{i}\n")).collect();
+
+    // Part A: Two separate hook refreshes (line 2 then line 18); partial read 15..=20
+    // must keep line 2 unread and deny whole-file Write.
+    let scene = Scene::new("v07-cross-refresh", &["a", "b", "c"]);
+    scene.edit("b", "sb", "f.txt", &lines);
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    wait_caught_up(&scene, "a", "f.txt", &lines);
+    wait_caught_up(&scene, "c", "f.txt", &lines);
+    scene.session_start("a", "sa");
+    assert!(Scene::said(&scene.read_file("a", "sa", "f.txt")).is_empty());
+
+    let step1 = lines.replace("line-2\n", "peer-b-line2\n");
+    scene.edit("b", "sb", "f.txt", &step1);
+    assert!(scene.stop("b", "sb", Some(0), false).is_null());
+    wait_caught_up(&scene, "a", "f.txt", &step1);
+    scene.prompt("a", "sa");
+
+    wait_caught_up(&scene, "c", "f.txt", &step1);
+    let step2 = step1.replace("line-18\n", "peer-c-line18\n");
+    scene.edit("c", "sc", "f.txt", &step2);
+    assert!(scene.stop("c", "sc", Some(0), false).is_null());
+    wait_caught_up(&scene, "a", "f.txt", &step2);
+    scene.prompt("a", "sa");
+    assert_partial_read_keeps_write_blocked(&scene, 15, 6, 20, "第 2 行");
+
+    // Part B: Step 1 edits line 18, Step 2 inserts 5 lines at top -> shifted to line 23;
+    // partial read 1..=20 must NOT clear shifted line 23.
+    let s2 = Scene::new("v07-line-shift", &["a", "b", "c"]);
+    s2.edit("b", "sb", "f.txt", &lines);
+    assert!(s2.stop("b", "sb", Some(0), false).is_null());
+    wait_caught_up(&s2, "a", "f.txt", &lines);
+    wait_caught_up(&s2, "c", "f.txt", &lines);
+    s2.session_start("a", "sa");
+    assert!(Scene::said(&s2.read_file("a", "sa", "f.txt")).is_empty());
+
+    let m1 = lines.replace("line-18\n", "from-b-18\n");
+    s2.edit("b", "sb", "f.txt", &m1);
+    assert!(s2.stop("b", "sb", Some(0), false).is_null());
+    wait_caught_up(&s2, "a", "f.txt", &m1);
+    wait_caught_up(&s2, "c", "f.txt", &m1);
+
+    let m2 = format!("ins1\nins2\nins3\nins4\nins5\n{m1}");
+    s2.edit("c", "sc", "f.txt", &m2);
+    assert!(s2.stop("c", "sc", Some(0), false).is_null());
+    wait_caught_up(&s2, "a", "f.txt", &m2);
+    s2.prompt("a", "sa");
+    assert_partial_read_keeps_write_blocked(&s2, 1, 20, 25, "第 23 行");
 }

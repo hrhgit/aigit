@@ -128,7 +128,7 @@ fn decisions(ctx: &Ctx, alarms: &[Value], main: &Value) -> Vec<Value> {
                 option("派一个人修", "在一个目录里修好后落地，测试过了报警自己消失"),
                 option(
                     "撤回那次落地（aigit revert）",
-                    "主干加一个撤回提交，那次落地的改动重新打开",
+                    "主干加一个撤回提交，各工作目录照常跟随主干",
                 ),
                 option("先不管", "后面的落地照常进主干，测试一直是坏的"),
             ],

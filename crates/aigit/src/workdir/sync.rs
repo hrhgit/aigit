@@ -9,21 +9,10 @@ use aigit_core::error::{Result, err};
 use aigit_core::platform::{now, test_pause};
 use serde_json::{Value, json};
 
-impl WorkDir {
-    /// Ask the kernel to merge from the version baseline onto its current main.
-    pub(super) fn merge_main(&self, center: &Center, tree: &str, base: &str) -> Result<Value> {
-        let merge = |change: Option<&str>| {
-            ask(
-                center,
-                json!({"op":"merge", "tree":tree, "base":base, "change":change}),
-            )
-        };
-        match merge(self.state.change.as_deref()) {
-            Err(e) if e.code == "not_found" && self.state.change.is_some() => merge(None),
-            result => result,
-        }
-    }
-}
+use super::follow_steps::FollowSteps;
+use super::recover_files::{Action, WriteStep};
+use super::state::TreeMove;
+use std::ops::ControlFlow;
 
 /// `aigit sync`: record the current version, bring main into the files,
 /// report. With `markers`, conflicts are written into the files to be resolved
@@ -36,7 +25,7 @@ pub fn sync(
 ) -> Result<Value> {
     wd.check_idle()?;
     if wd.branch()?.as_deref() == Some(branch_ref(center).as_str()) {
-        ensure_intake_synced(center)?;
+        ensure_intake_synced(center, wd)?;
     }
     wd.settle_follow(center, Who::User)?;
     wd.check_resolved()?;
@@ -73,39 +62,45 @@ pub fn sync(
                 continue;
             }
         }
-        // Empty-version guard and `closed` retry live in one place (`WorkDir::publish`).
-        match wd.publish(center, &tree, &base, describe, None, prefetched) {
-            Ok(Some((version, _))) => {
-                out.published = Some(version);
-                describe = &empty;
+        let defer_publish = wd.state.change.is_none()
+            && base != main
+            && FollowSteps::for_dir(center, wd, &base, &main)?
+                .missed()
+                .is_some();
+        if !defer_publish {
+            // Empty-version guard and `closed` retry live in one place (`WorkDir::publish`).
+            match wd.publish(center, &tree, &base, describe, None, prefetched) {
+                Ok(Some((version, _))) => {
+                    out.published = Some(version);
+                    describe = &empty;
+                }
+                Ok(None) => {}
+                Err(e) if e.code == "changed" => continue,
+                Err(e) => return Err(e),
             }
-            Ok(None) => {}
-            Err(e) if e.code == "changed" => continue,
-            Err(e) => return Err(e),
         }
         if base == main {
             break base;
         }
         test_pause("merge");
-        let m = wd.merge_main(center, &tree, &base)?;
-        main = text(&m["main"]);
-        if base == main {
-            break base;
-        }
-        let conflicts = strings(&m["conflicts"]);
-        if !conflicts.is_empty() && !markers {
-            out.conflicts = conflicts;
-            break base;
-        }
-        let merged = text(&m["tree"]);
-        wd.apply(&tree, &merged)?;
-        out.merged |= merged != tree;
-        tree = merged;
-        wd.merging_in(main.clone(), false)?;
-        wd.state.unresolved = conflicts;
-        wd.save()?;
-        if !wd.state.unresolved.is_empty() {
-            break base;
+        main = center
+            .git
+            .ref_commit(aigit_core::git::MAIN)?
+            .unwrap_or(main);
+        match walk_sync_steps(
+            center,
+            wd,
+            &base,
+            &main,
+            markers,
+            &mut tree,
+            &mut describe,
+            &empty,
+            &mut out,
+        )? {
+            Some(StepStop::Break(base)) => break base,
+            Some(StepStop::Retry) => continue,
+            None => {}
         }
         // Next round: move HEAD, and publish the version on its new base.
     };
@@ -116,6 +111,70 @@ pub fn sync(
         out.closed = Some((ended.change, ended.reason));
     }
     report_with(center, wd, out, ReportMode::Sync)
+}
+
+enum StepStop {
+    Break(String),
+    Retry,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_sync_steps<'a>(
+    center: &Center,
+    wd: &mut WorkDir,
+    base: &str,
+    main: &str,
+    markers: bool,
+    tree: &mut String,
+    describe: &mut &'a Describe,
+    empty: &'a Describe,
+    out: &mut Outcome,
+) -> Result<Option<StepStop>> {
+    let steps = FollowSteps::for_dir(center, wd, base, main)?;
+    steps.walk(base, |from, to| {
+        let m = to.merge(center, wd.state.change.as_deref(), tree, from)?;
+        let commit_base = to.commit_base(center, &wd.head()?, from)?;
+        let to_commit = to.commit.as_str();
+        let conflicts = strings(&m["conflicts"]);
+        if !conflicts.is_empty() && !markers {
+            out.conflicts = conflicts;
+            return Ok(ControlFlow::Break(StepStop::Break(from.to_owned())));
+        }
+        let merged = text(&m["tree"]);
+        wd.apply_merge(
+            to_commit.to_owned(),
+            None,
+            commit_base,
+            tree,
+            &merged,
+            conflicts,
+        )?;
+        out.merged |= merged != *tree;
+        *tree = merged;
+        if !wd.state.unresolved.is_empty() {
+            return Ok(ControlFlow::Break(StepStop::Break(from.to_owned())));
+        }
+        wd.finalize(center, tree, Who::User)?;
+        if wd.base_against(center, main)? != to_commit {
+            return err("busy", "并入期间 HEAD 已移动，稍后再试");
+        }
+        if to_commit != main
+            && (wd.state.change.is_some() || steps.all_own_followed(center, to_commit)?)
+        {
+            match wd.publish(center, tree, to_commit, describe, None, None) {
+                Ok(Some((version, _))) => {
+                    out.published = Some(version);
+                    *describe = empty;
+                }
+                Ok(None) => {}
+                Err(e) if e.code == "changed" => {
+                    return Ok(ControlFlow::Break(StepStop::Retry));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    })
 }
 
 /// Ask the center to close `change`, saying why.
@@ -136,6 +195,7 @@ pub fn new_change(center: &Center, wd: &mut WorkDir, title: Option<&str>) -> Res
         return Err(e);
     }
     wd.forget();
+    wd.clear_steps();
     wd.state.last_landed = None;
     wd.state.next_title = title.map(clean).filter(|t| !t.is_empty());
     wd.save()?;
@@ -185,7 +245,7 @@ struct AbandonPlan {
 fn prepare_abandon(center: &Center, wd: &mut WorkDir) -> Result<AbandonPlan> {
     wd.check_idle()?;
     if wd.branch()?.as_deref() == Some(branch_ref(center).as_str()) {
-        ensure_intake_synced(center)?;
+        ensure_intake_synced(center, wd)?;
     }
     wd.settle_follow(center, Who::User)?;
     wd.ensure_worktree()?;
@@ -229,13 +289,31 @@ pub fn abandon(center: &Center, wd: &mut WorkDir) -> Result<Value> {
         .git
         .update_ref(&kept, &backup, None, None)?
         .require_moved(&kept)?;
-    wd.apply(&plan.tree, &plan.main_tree)?;
+    let step = WriteStep {
+        branch: plan.branch.clone(),
+        from: plan.head.clone(),
+        to: plan.main.clone(),
+        files: TreeMove {
+            from: plan.tree.clone(),
+            to: plan.main_tree.clone(),
+        },
+        action: Action::Abandon,
+    };
+    wd.write_step(&step, "abandon_before_files")?;
     wd.reset_head_and_index(center, plan.branch.as_deref(), &plan.head, &plan.main)?;
-    wd.forget();
-    wd.state.last_landed = None;
-    wd.state.catch_up_error.clear();
-    wd.state.merging = None;
-    wd.state.unresolved.clear();
-    wd.save()?;
+    wd.end_abandon(Vec::new())?;
+    wd.clear_write_step()?;
     Ok(json!({"abandoned": change, "backup": backup, "main": plan.main}))
+}
+
+impl WorkDir {
+    pub(super) fn end_abandon(&mut self, unresolved: Vec<String>) -> Result<()> {
+        self.forget();
+        self.clear_steps();
+        self.state.last_landed = None;
+        self.state.catch_up_error.clear();
+        self.state.merging = None;
+        self.state.unresolved = unresolved;
+        self.save()
+    }
 }

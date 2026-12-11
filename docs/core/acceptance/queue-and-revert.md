@@ -58,4 +58,4 @@
 189. 后排的条目先收齐结论时先于前面的落地，前面的留着并在新主干上重做候选。
 190. 不要检查程序时，`land`、`revert`、`rollback` 的 `enqueue` 回答里就已经是 `landed`，主干已更新。
 191. `verdict` 带 `decision: null` 撤掉自己说过的话，不影响别的检查的结论，若原为 `pending` 则条目 `state` 回到 `queued`。
-195. `aigit revert` 和 `queue wait` 报撤回冲突时，列出主干上在该落地之后改过冲突文件的非合并提交。`data.blocking` 列落地，`data.blocking_commits` 列普通提交，文字提示先撤清单里的提交。
+195. `aigit revert` 和 `queue wait` 报撤回冲突时，列出主干上在该落地之后改过冲突文件的提交（含合并和侧支）。`data.blocking` 列落地，`data.blocking_commits` 列普通提交，文字注明可用 `aigit revert` 撤回清单里的落地。

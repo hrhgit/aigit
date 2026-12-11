@@ -46,7 +46,7 @@ fn wrong_format_bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
     assert!(raw_state["session"].get("writers").is_none());
 
     let dirs_home = scene.data().join("agent/dirs");
-    let prev_fmt = aigit_agent::core::state::FORMAT - 1;
+    let prev_fmt = aigit_agent::core::state::FORMAT - 2;
     let mut wrong_fmt = raw_state;
     wrong_fmt["format"] = json!(prev_fmt);
     fs::write(&state_path, serde_json::to_vec(&wrong_fmt).unwrap()).unwrap();

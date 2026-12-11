@@ -45,8 +45,7 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   `is_unconfirmed` 判断（见 [premise.md](premise.md)），普通投递、访客投递与回合结束
   移交共用纯函数 `stale_suffix`。
 - **主干并入附注（`caught-up`）**：按 `(agent, 路径)` 跟踪 `seen`，仅对读过或写过之后
-  才被主干改到的文件挂附注（只列本次改到与到期的文件），并在记录版本早于 `caught_told`
-  时按基线双侧归并排除本目录自有改动。该 agent 完整成功重读（`Tool::reads` 且
+  才被主干改到的文件挂附注（只列本次改到与到期的文件），按 `caught_up_step_list`（兼容旧 `caught_up_steps`）两端的树计算每步改到的行，跨步骤与跨刷新按后续增删平移旧未读行号再取并集。该 agent 完整成功重读（`Tool::reads` 且
   `ok == Some(true)`）静默清掉该文件；部分成功重读（`Tool::read_ranges`）从 `PerFile::hunks`
   排除已读行段并重算剩余位置（全部覆盖则静默清掉）；更新时原地修改 `inbox.notes[i]`。
   目录闲着且没有未落地改动时（`DirState::is_idle_without_work`）跳过新挂 `caught-up`
@@ -55,10 +54,8 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
   文件删除或会话结束），但目录休眠时不收进顶层 `held`（不交给 `aigit status` 转述）。
 - **和另一个未落地改动冲突（`peer:*`）**：与 `caught-up` 共用 `PerFile` + `told` 按文件投递，
   同一对方改动、同一文件只说一次；新重叠的文件只说新的，对方落地或不再重叠时撤掉。
-  本目录旧改动的自碰撞已由命令行直接剥离，不再在插件里多起请求查询。
-- **落地被撤回**：从命令行的 `reverted` 数组取落地提交号，用 `reverted:<落地提交>` 记一条主 agent 的待办。提交或回合边界送一次，空闲时叫醒。会话结束后未说的交给下一会话开头；当场不能带回文字的宿主在下一次可送话时交付。已说记录随目录保留，换会话仍能去重。
-- **和主干冲突**：第一条待办 `main-conflict` 置 `keep = true` 留存计数；送出一次即完成，
-  回合结束冲突仍在且未续行时挂 `main-conflict-again`。冲突文件变多算新冲突，从头计数。
+- **落地被撤回**：从命令行的 `reverted`（按撤回提交从新到旧）取详情，按撤回提交去重，挂为普通一次性文件待办（`todo: true, once: true`，挂在被撤的文件上，不经 `last_files` 在无关工具调用插话）。碰到被撤文件就说，后台任务挂着时等回合结束再交，其余在提交、回合或会话边界交付，空闲时叫醒。只有本轮新撤回超过 20 条窗口时才按 `reverted_total` 增量补一条同挂相关文件的溢出提示，指引 `aigit status --all-reverted`。
+- **和主干冲突**：挂 `main-conflict` 待办（`keep = true`），全文说一次即完成；回合结束冲突仍在且未续行时挂 `main-conflict-again`。冲突文件变多算新冲突，从头计数。
 - **已不在的路径不再提醒**：送话前与 `status` 列 `held` 前，对核心自己挂文件的附注
   （`from == CORE && !todo`，如 `caught-up`、`peer:*`）按当前工作目录核对路径；工作目录里
   已不存在的路径从附注（含 `told`/`due`/`PerFile`）去掉，全部路径都不在了就整条清掉
@@ -77,7 +74,7 @@ agent 干活时心思在手上这件事，插进无关的事会打乱上下文�
 | `session_ended` | `session.ended` 非空，且仍有未完成待办、未落地改动、在途落地或主干冲突 |
 | `waiting` | 最早的未完成待办距今和距 `last_hook` 均达到 `alarmAfter` |
 | `unlanded` | 会话未结束、已空闲且有未落地改动（无在途落地与冲突），静默达到 `alarmAfter` |
-| `corrupt_state` | 仓库级警报：存在坏 JSON、非当前格式号或字段无效的状态文件（必填 `since`，见 [state.md](state.md)） |
+| `corrupt_state` | 仓库级警报：存在坏 JSON、不可迁移的旧格式号（格式 9 透明迁移到格式 10）或字段无效的状态文件（必填 `since`，见 [state.md](state.md)） |
 
 ## 措辞与宿主回话能力
 

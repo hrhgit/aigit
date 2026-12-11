@@ -9,11 +9,17 @@ use super::journal;
 use super::{enabled, find_aigit, find_orig, skip};
 use crate::center::Center;
 use crate::mirror::branch::{self, Advance, AdvanceOutcome, Checkout, Who};
-use crate::workdir::{self, TryOpen, WorkDir};
+use crate::workdir::{
+    self, TreeMove, TryOpen, WorkDir,
+    apply::IndexMove,
+    follow_steps::FollowSteps,
+    recover_files::{Action, MAIN_JOURNAL, WriteStep},
+};
 use aigit_core::error::{Result, err};
 use aigit_core::git::MAIN;
 use aigit_core::{Git, git};
 use serde_json::{Value, json};
+use std::ops::ControlFlow;
 use std::path::Path;
 
 pub(super) const HOOK_NAME: &str = "post-commit";
@@ -194,33 +200,42 @@ fn linear_chain(git: &Git, fork: &str, head: &str) -> Result<Option<Vec<(String,
     Ok(Some(chain))
 }
 
-fn replay(
+fn report_conflict(conflicts: Vec<String>) -> Value {
+    let list = conflicts.join("、");
+    eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
+    eprintln!("请运行 git merge aigit/main 解决冲突后提交。");
+    json!({"action": "conflict", "paths": conflicts})
+}
+
+fn replay_chain(
     center: &Center,
-    wd: &mut WorkDir,
-    wanted_branch: &str,
-    head: &str,
-    fork: &str,
-    main: &str,
-) -> Result<Value> {
-    let Some(chain) = linear_chain(&center.git, fork, head)? else {
-        return Ok(skip("unreplayable_chain"));
-    };
-    let mut onto = main.to_string();
-    let mut onto_tree = center.git.tree_of(main)?;
-    for (parent, raw) in &chain {
+    wd: &WorkDir,
+    chain: &[(String, RawCommit)],
+    base_commit: &str,
+) -> Result<std::result::Result<String, Vec<String>>> {
+    let mut onto = base_commit.to_string();
+    let mut onto_tree = center.git.tree_of(base_commit)?;
+    for (parent, raw) in chain {
         let merged = center.merge_trees(parent, &raw.tree, &onto_tree)?;
         if !merged.clean() {
-            let list = merged.conflicts.join("、");
-            eprintln!("aigit: 这次提交和主干有冲突，没有接到主干后面：{list}");
-            eprintln!("请运行 git merge aigit/main 解决冲突后提交。");
-            return Ok(json!({"action": "conflict", "paths": merged.conflicts}));
+            return Ok(Err(merged.conflicts));
         }
         onto = create_commit(&wd.git, &merged.tree, &onto, raw)?;
         onto_tree = merged.tree;
     }
+    Ok(Ok(onto))
+}
+
+fn advance_worktree_step(
+    center: &Center,
+    wd: &mut WorkDir,
+    wanted_branch: &str,
+    head: &str,
+    onto: &str,
+    main: &str,
+) -> Result<Value> {
     let checkout = Checkout::Worktree {
         wd,
-        journal: true,
         record_dirty_note: false,
     };
     match branch::advance(
@@ -228,7 +243,7 @@ fn replay(
         Advance {
             branch: wanted_branch,
             from: head,
-            to: &onto,
+            to: onto,
             checkout: Some(checkout),
             who: Who::User,
             message: "aigit: main-hook",
@@ -255,9 +270,156 @@ fn replay(
     }
 }
 
+fn replay_step_files(
+    center: &Center,
+    wd: &mut WorkDir,
+    wanted_branch: &str,
+    cur_head: &str,
+    onto: &str,
+    cur_disk: &str,
+    disk_to: &str,
+) -> Result<Option<Value>> {
+    let step = WriteStep {
+        branch: Some(wanted_branch.to_string()),
+        from: cur_head.to_string(),
+        to: onto.to_string(),
+        files: TreeMove {
+            from: cur_disk.to_string(),
+            to: disk_to.to_string(),
+        },
+        action: Action::Replay,
+    };
+    let journal_path = center.dir.join(MAIN_JOURNAL);
+    step.save(&journal_path)?;
+    if let Err(e) = wd.apply(cur_disk, disk_to) {
+        WriteStep::clear(&journal_path)?;
+        if e.code == "changed" {
+            eprintln!("aigit: {}", e.message);
+            return Ok(Some(json!({"action": "blocked", "detail": e.message})));
+        }
+        return Err(e);
+    }
+    let adv = branch::advance(
+        center,
+        Advance {
+            branch: wanted_branch,
+            from: cur_head,
+            to: onto,
+            checkout: Some(Checkout::IndexOnly {
+                wd,
+                mode: IndexMove::Follow,
+            }),
+            who: Who::User,
+            message: "aigit: main-hook",
+            sync_seen: false,
+            lock_held: true,
+        },
+    )?;
+    match adv {
+        AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere => {
+            WriteStep::clear(&journal_path)?;
+            Ok(None)
+        }
+        AdvanceOutcome::Blocked { why, .. } => {
+            let _ = wd.apply(disk_to, cur_disk);
+            WriteStep::clear(&journal_path)?;
+            eprintln!("aigit: {why}");
+            Ok(Some(json!({"action": "blocked", "detail": why})))
+        }
+        AdvanceOutcome::Moved { .. } => {
+            let _ = wd.apply(disk_to, cur_disk);
+            WriteStep::clear(&journal_path)?;
+            let name = &center.main_branch;
+            eprintln!("aigit: 分支 {name} 在中途被别的程序移动了，这次提交没有接到主干后面。");
+            Ok(Some(skip("branch_moved")))
+        }
+        AdvanceOutcome::Busy { detail } => {
+            let name = &center.main_branch;
+            err("git", format!("移动分支 {name} 失败：{detail}"))
+        }
+    }
+}
+
+fn replay(
+    center: &Center,
+    wd: &mut WorkDir,
+    wanted_branch: &str,
+    head: &str,
+    fork: &str,
+    main: &str,
+) -> Result<Value> {
+    let Some(mut chain) = linear_chain(&center.git, fork, head)? else {
+        return Ok(skip("unreplayable_chain"));
+    };
+    let steps = FollowSteps::for_dir(center, wd, fork, main)?;
+    if steps.missed().is_none() {
+        let mut outcome = Ok(skip("up_to_date"));
+        steps.walk(fork, |_from, to| {
+            let onto = match replay_chain(center, wd, &chain, &to.commit)? {
+                Ok(onto) => onto,
+                Err(conflicts) => {
+                    outcome = Ok(report_conflict(conflicts));
+                    return Ok(ControlFlow::Break(()));
+                }
+            };
+            outcome = advance_worktree_step(center, wd, wanted_branch, head, &onto, main);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        return outcome;
+    }
+    let mut cur_head = head.to_string();
+    let mut cur_disk = wd.snapshot(center)?;
+    let mut stopped: Option<Value> = None;
+    steps.walk(fork, |from, to| {
+        let onto = match replay_chain(center, wd, &chain, &to.commit)? {
+            Ok(onto) => onto,
+            Err(conflicts) => {
+                stopped = Some(report_conflict(conflicts));
+                return Ok(ControlFlow::Break(()));
+            }
+        };
+        let merged = to.merge(center, wd.state.change.as_deref(), &cur_disk, from)?;
+        let conflicts = workdir::strings(&merged["conflicts"]);
+        if !conflicts.is_empty() {
+            stopped = Some(report_conflict(conflicts));
+            return Ok(ControlFlow::Break(()));
+        }
+        let disk_to = merged["tree"].as_str().unwrap_or(&cur_disk).to_string();
+        if let Some(early) = replay_step_files(
+            center,
+            wd,
+            wanted_branch,
+            &cur_head,
+            &onto,
+            &cur_disk,
+            &disk_to,
+        )? {
+            stopped = Some(early);
+            return Ok(ControlFlow::Break(()));
+        }
+        cur_head = onto;
+        cur_disk = disk_to;
+        wd.clear_position();
+        let Some(next_chain) = linear_chain(&center.git, &to.commit, &cur_head)? else {
+            stopped = Some(skip("unreplayable_chain"));
+            return Ok(ControlFlow::Break(()));
+        };
+        chain = next_chain;
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(stopped.unwrap_or_else(
+        || json!({"action": "rebased", "from": head, "to": cur_head, "main": main}),
+    ))
+}
+
 fn try_run(dir: &Path) -> Result<Value> {
     let center = Center::discover(dir)?;
-    let (root, gitdir) = WorkDir::find(&center, dir)?;
+    workdir::close_gone(&center);
+    replay_if_needed(&center, dir)
+}
+
+fn replay_if_needed(center: &Center, dir: &Path) -> Result<Value> {
+    let (root, gitdir) = WorkDir::find(center, dir)?;
     if !matches!(
         workdir::worktree::locate_at(&center.git, &root, &gitdir),
         workdir::worktree::Location::Live { .. }
@@ -274,21 +436,21 @@ fn try_run(dir: &Path) -> Result<Value> {
     if let Some(what) = workdir::git_busy(&gitdir) {
         return Ok(skip(what));
     }
-    let wanted_branch = branch::branch_ref(&center);
-    if let Some((_, on)) = git.head_in(&gitdir)
+    let wanted_branch = branch::branch_ref(center);
+    if let Ok((_, on)) = git.head_position(&gitdir)
         && on.as_deref() != Some(wanted_branch.as_str())
     {
         return Ok(skip("other_branch"));
     }
     // Global lock order: `aigit-work.lock` FIRST, then `branch.lock`.
     // Foreground `aigit hold` only blocks automatic main catch-up, not post-commit (M-05).
-    let TryOpen::Free(mut wd) = WorkDir::try_open_at(&center, root, gitdir)? else {
+    let TryOpen::Free(mut wd) = WorkDir::try_open_at(center, root, gitdir)? else {
         return Ok(skip("workdir_busy"));
     };
-    let Some(_branch_turn) = branch::branch_lock(&center, false)? else {
+    let Some(_branch_turn) = branch::branch_lock(center, false)? else {
         return Ok(skip("locked"));
     };
-    journal::recover(&center)?;
+    journal::recover(center, Some(&mut wd))?;
     if wd.midway(true).is_some() {
         return Ok(skip("busy"));
     }
@@ -305,7 +467,7 @@ fn try_run(dir: &Path) -> Result<Value> {
     if branch_tip != head {
         return Ok(skip("moved"));
     }
-    let seen = center.cli.get(&branch::seen_key(&center))?;
+    let seen = center.cli.get(&branch::seen_key(center))?;
     let Some(main) = center.git.ref_commit(MAIN)? else {
         return Ok(skip("no_main"));
     };
@@ -314,10 +476,10 @@ fn try_run(dir: &Path) -> Result<Value> {
         return Ok(skip("not_single_parent"));
     }
     let parent = &info.parents[0];
-    let Some(fork) = rebase_fork(&center, parent, &head, &main, seen.as_deref())? else {
+    let Some(fork) = rebase_fork(center, parent, &head, &main, seen.as_deref())? else {
         return Ok(skip("up_to_date"));
     };
-    replay(&center, &mut wd, &wanted_branch, &head, &fork, &main)
+    replay(center, &mut wd, &wanted_branch, &head, &fork, &main)
 }
 
 /// Entry point for `aigit main-hook`. Never fails loudly: the git commit is

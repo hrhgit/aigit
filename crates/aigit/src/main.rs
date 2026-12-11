@@ -295,10 +295,13 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let text = revert::text(&value);
             Ok(Out { value, text, code })
         }
-        Cmd::Status { no_plugins } => {
+        Cmd::Status {
+            no_plugins,
+            all_reverted,
+        } => {
             let center = session.prepare()?;
-            let r = workdir::status_command(center, &dir, no_plugins)?;
-            told(r, work_text)
+            let r = workdir::status_command(center, &dir, no_plugins, all_reverted)?;
+            told(r, work_text::status_text)
         }
         Cmd::New { title } => {
             let center = session.prepare()?;
@@ -344,13 +347,29 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         Cmd::Publish {
             paths,
             release_holds,
+            catch_up,
             describe: d,
         } => {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let center = session.prepare()?;
             let mut wd = WorkDir::open(center, &dir)?;
-            let mut r =
-                workdir::publish_only(center, &mut wd, &desc, &paths, &release_holds, &dir)?;
+            if catch_up {
+                for key in &release_holds {
+                    aigit_core::names::check_plain("占位键", key)?;
+                }
+                for key in &release_holds {
+                    workdir::hold::release_locked(&wd.gitdir, key)?;
+                }
+                workdir::catch_up::before_publish(center, &mut wd)?;
+            }
+            let mut r = workdir::publish_only(
+                center,
+                &mut wd,
+                &desc,
+                &paths,
+                if catch_up { &[] } else { &release_holds },
+                &dir,
+            )?;
             let main = r["main"].as_str().map(str::to_string);
             r["mirror"] = mirror::state_at(center, main.as_deref())?;
             told(r, work_text)

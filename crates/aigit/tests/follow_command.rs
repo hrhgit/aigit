@@ -22,6 +22,7 @@ old=$(printf '%s' "$input" | sed -n 's/.*"old_main":"\([0-9a-f]*\)".*/\1/p')
 new=$(printf '%s' "$input" | sed -n 's/.*"new_main":"\([0-9a-f]*\)".*/\1/p')
 paths=$(printf '%s' "$input" | sed -n 's/.*"paths":\[\([^]]*\)\].*/\1/p' | tr ',' ' ' | tr -d '"')
 case "$mode" in
+corrupt) echo damaged > f.txt; exit 0 ;;
 no) echo "not now" >&2; exit 1 ;;
 slow) sleep 30; exit 0 ;;
 half) set -- $paths; git diff --binary "$old" "$new" -- "$1" | git apply; exit 1 ;;
@@ -289,4 +290,23 @@ fn author_with_external_follow_receives_own_revert_as_a_normal_path_update() {
     assert_eq!(head(&lab, &w2), main);
     assert_eq!(lab.line(&w2, "f.txt", 2), "2");
     assert_eq!(lab.read(&w2, "independent"), "local\n");
+}
+
+#[test]
+fn successful_empty_path_follow_still_verifies_the_landed_file() {
+    let Setup { lab, w2, .. } = setup("fc-empty-paths-check", None);
+    let before = head(&lab, &w2);
+    set_mode(&lab, "corrupt");
+    lab.set_line(&w2, "f.txt", 2, "own");
+    lab.quiet(&w2, &["land", "--no-wait"]);
+    lab.quiet(&lab.repo(), &["queue", "run"]);
+    assert_eq!(calls(&lab).last().unwrap()["paths"], serde_json::json!([]));
+    assert_eq!(lab.read(&w2, "f.txt"), "damaged\n");
+    assert_eq!(head(&lab, &w2), before);
+    assert!(
+        lab.quiet(&w2, &["status"])["catch_up_error"]
+            .as_str()
+            .unwrap()
+            .contains("这次不算并上")
+    );
 }

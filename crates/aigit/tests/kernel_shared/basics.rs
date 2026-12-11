@@ -151,7 +151,9 @@ fn scenario2_side_branch_merge_keeps_second_parent_landings_and_rollback_finds_t
 fn verify_s2_rollback_and_rewrite(p: &Pair, ch_a1: &str, ch_a2: &str, ch_b: &str) {
     // Rollback to `p.base` via CLI `aigit revert --to` across merge `m` must revert
     // side-branch landings `la1`, `la2` and restore `f.txt` to `p.base`.
-    let rb = p.a.ok(&p.a.repo(), &["revert", "--to", &p.base]);
+    // Compare two kernel snapshots without a background spread closing attached
+    // empty changes between the incremental read and the rebuild.
+    let rb = p.a.quiet(&p.a.repo(), &["revert", "--to", &p.base]);
     assert_eq!(rb["entry"]["state"], "landed", "{rb}");
     assert_eq!(p.a.main_line("f.txt", 2), "2");
     assert_eq!(p.a.main_line("f.txt", 4), "4");

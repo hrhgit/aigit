@@ -225,12 +225,16 @@ pub(super) fn take_in(
     wait: bool,
     defer_rewrite: bool,
     fetch_attached: bool,
+    wd: Option<&mut crate::workdir::WorkDir>,
 ) -> Result<Option<Looked>> {
     let step = {
         let Some(_turn) = branch_lock(center, wait)? else {
             return Ok(None);
         };
-        journal::recover(center)?;
+        if let Err(e) = journal::recover(center, wd) {
+            eprintln!("aigit: 主检出更新未完成，下次重试：{}", e.message);
+            return Ok(None);
+        }
         inspect_intake_locked(center, defer_rewrite, fetch_attached)?
     };
     let looked = match step {
@@ -265,20 +269,29 @@ pub(super) fn take_in(
 ///
 /// Global lock order preserved: caller holds `aigit-work.lock`; we acquire
 /// `branch.lock(B)` only when `branch != main && seen != branch`.
-pub(crate) fn ensure_intake_synced(center: &Center) -> Result<()> {
-    let Some(main) = center.git.ref_commit(MAIN)? else {
-        return Ok(());
-    };
-    let Some(branch) = branch_at(center)? else {
-        return Ok(());
-    };
-    if branch == main {
-        return Ok(());
+pub(crate) fn ensure_intake_synced(
+    center: &Center,
+    wd: &mut crate::workdir::WorkDir,
+) -> Result<()> {
+    let has_journal = center
+        .dir
+        .join(crate::workdir::recover_files::MAIN_JOURNAL)
+        .exists();
+    if !has_journal {
+        let Some(main) = center.git.ref_commit(MAIN)? else {
+            return Ok(());
+        };
+        let Some(branch) = branch_at(center)? else {
+            return Ok(());
+        };
+        if branch == main {
+            return Ok(());
+        }
+        let seen = center.cli.get(&seen_key(center))?;
+        if seen.as_deref() == Some(branch.as_str()) {
+            return Ok(());
+        }
     }
-    let seen = center.cli.get(&seen_key(center))?;
-    if seen.as_deref() == Some(branch.as_str()) {
-        return Ok(());
-    }
-    let _ = take_in(center, true, false, false)?;
+    let _ = take_in(center, true, false, false, Some(wd))?;
     Ok(())
 }

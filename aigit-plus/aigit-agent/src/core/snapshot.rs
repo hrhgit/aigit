@@ -155,7 +155,11 @@ impl RevertedItem {
             change: v["change"].as_str().unwrap_or("").to_string(),
             version: v["version"].as_str().unwrap_or("").to_string(),
             title: v["title"].as_str().unwrap_or("").to_string(),
-            reason: v["reason"].as_str().unwrap_or("").to_string(),
+            reason: if v["default_reason"] == true {
+                String::new()
+            } else {
+                text(&v["reason"]).unwrap_or_default()
+            },
             files: strings(&v["files"]),
         })
     }
@@ -182,6 +186,7 @@ pub struct LandingView {
     pub last_landed: Option<LastLanded>,
     /// Reverted landings for this directory computed by CLI (`reverted`).
     pub reverted: Vec<RevertedItem>,
+    pub reverted_total: Option<usize>,
 }
 
 impl LandingView {
@@ -202,6 +207,11 @@ impl LandingView {
         let status = &dir_obj["status"];
         let main = text(&status["main"]).or_else(|| top_main.map(str::to_string));
         let base = text(&dir_obj["base"]);
+        let reverted_total = dir_obj["reverted"].as_array().map(|a| {
+            dir_obj["reverted_total"]
+                .as_u64()
+                .map_or(a.len(), |n| n as usize)
+        });
         let reverted = RevertedItem::from_array(&dir_obj["reverted"]);
         if change.is_none() || !status.is_object() {
             return LandingView {
@@ -211,6 +221,7 @@ impl LandingView {
                 base,
                 last_entry: None,
                 last_landed: None,
+                reverted_total,
                 reverted,
             };
         }
@@ -221,6 +232,7 @@ impl LandingView {
             base,
             last_entry: QueueEntry::from_value(&status["queue"]),
             last_landed: LastLanded::from_value(&status["last_landed"]),
+            reverted_total,
             reverted,
         }
     }
@@ -261,6 +273,8 @@ pub struct Snapshot {
     pub head: Option<String>,
     /// Main was caught up into the directory; the main commit it was on before.
     pub caught_up_from: Option<String>,
+    pub caught_up_steps: Vec<[String; 4]>,
+    pub missed_landing: Option<String>,
     /// Files in conflict with main.
     pub main_conflict: Vec<String>,
     /// Conflicts with other open changes: the other change, paths, and `opened_seq`.
@@ -271,6 +285,7 @@ pub struct Snapshot {
     pub last_landed: Option<LastLanded>,
     /// Reverted landings for this directory computed by CLI (`reverted`).
     pub reverted: Vec<RevertedItem>,
+    pub reverted_total: Option<usize>,
     /// Whether this snapshot came from `aigit status --json` (carrying `queue_alarms`).
     pub has_queue_alarms: bool,
     /// Overdue queue entry alarms from `aigit status --json` (`queue_alarms`).
@@ -292,6 +307,26 @@ pub fn strings(value: &Value) -> Vec<String> {
         .collect()
 }
 
+fn parse_caught_up_steps(value: &Value) -> Vec<[String; 4]> {
+    if let Some(arr) = value["caught_up_step_list"].as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            if let (Some(base), Some(main), Some(before), Some(after)) = (
+                item["base"].as_str(),
+                item["main"].as_str(),
+                item["before_tree"].as_str(),
+                item["after_tree"].as_str(),
+            ) {
+                out.push([base.into(), main.into(), before.into(), after.into()]);
+            }
+        }
+        if !out.is_empty() || arr.is_empty() {
+            return out;
+        }
+    }
+    serde_json::from_value(value["caught_up_steps"].clone()).unwrap_or_default()
+}
+
 impl Snapshot {
     pub fn from(value: &Value) -> Snapshot {
         let status = &value["status"];
@@ -306,6 +341,8 @@ impl Snapshot {
             main: text(&value["main"]),
             head: text(&value["head"]),
             caught_up_from: text(&value["caught_up_from"]),
+            missed_landing: text(&value["missed_landing"]),
+            caught_up_steps: parse_caught_up_steps(value),
             ..Snapshot::default()
         };
         if snap.change.is_some() && status["version"].is_object() {
@@ -332,6 +369,11 @@ impl Snapshot {
             snap.last_entry = QueueEntry::from_value(&status["queue"]);
             snap.last_landed = LastLanded::from_value(&status["last_landed"]);
         }
+        snap.reverted_total = value["reverted"].as_array().map(|a| {
+            value["reverted_total"]
+                .as_u64()
+                .map_or(a.len(), |n| n as usize)
+        });
         snap.reverted = RevertedItem::from_array(&value["reverted"]);
         if let Some(arr) = value.get("queue_alarms").and_then(Value::as_array) {
             snap.has_queue_alarms = true;
@@ -349,6 +391,7 @@ impl Snapshot {
             last_entry: self.last_entry.clone(),
             last_landed: self.last_landed.clone(),
             reverted: self.reverted.clone(),
+            reverted_total: self.reverted_total,
         }
     }
 }

@@ -31,8 +31,9 @@ pub use super::store::{
     temp_path, try_lock_wake,
 };
 
-/// The format of the files. A file of another format is treated as unrecognized and rebuilt on the next hook.
-pub const FORMAT: u32 = 9;
+/// The format of the files. Format 9 migrates transparently in `compat.rs`;
+/// any other format is treated as unrecognized and rebuilt on the next hook.
+pub const FORMAT: u32 = 10;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -373,6 +374,7 @@ impl Session {
 
     /// Clear active session state when the session ends.
     pub fn clear_on_end(&mut self, at: u64) {
+        self.reminded = None;
         self.ended = Some(at);
         self.idle = IdleState::Busy;
         self.wake_to = None;
@@ -431,10 +433,17 @@ pub struct RepoTrack {
 #[serde(default)]
 pub struct Inbox {
     /// Everything to be said: core notes and `tell` notes.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<Note>,
+    /// Revert commit SHAs already acknowledged in the CLI history window. None until the first snapshot.
+    pub reverted_seen: Option<std::collections::BTreeSet<String>>,
+    /// Total reverted landings reported by CLI on the last snapshot (`reverted_total`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverted_total: Option<usize>,
     /// Highest kernel event sequence number already applied by `on-event`.
     pub event_seq: i64,
+    /// Transitional format 9 landing keys awaiting first format 10 refresh (see `compat.rs`).
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub legacy_landings: std::collections::BTreeSet<String>,
     /// When the event reader first noticed something for this directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stirred: Option<u64>,
@@ -570,6 +579,7 @@ impl DirState {
             .iter_mut()
             .filter(|w| w.todo && !w.finished())
         {
+            w.due_next_turn = false;
             w.said = None;
             w.told.clear();
             w.waking_until = None;

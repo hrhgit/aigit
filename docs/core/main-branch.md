@@ -69,7 +69,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 | `spread` 与 `followCommand` | `runner.lock(E,T)`（已在 `queue run` 中持有）→ `spread.lock(E,B)` → `aigit-work.lock(E,T)` → 查 `aigit-hold/*` 占位 → `branch.lock(E,T)`（仅主检出移动分支时）→ `cli/state.db` 写；调 `aigit.followCommand` 时叠持 `spread.lock` + 该目录 `aigit-work.lock`（从 `align` 调入时不持 `spread.lock`） |
 | `sync` / `merge` / `publish` / `land` / `new` / `close` / `abandon` | `aigit-work.lock(E,B)` → `branch.lock(E,B)`（仅主检出移动分支或补齐 intake 时）→ 经请求调内核 / 写 `cli/state.db`；`land` 等落地前先写进程号占位 `aigit-hold/<前缀>-<pid>-<序号>` 再放开 `aigit-work.lock`，等完重新拿锁并核对 |
 | `aigit hold` | 写/放占位时短持 `aigit-work.lock(E,B)`，不连中心；不带参数查看不拿锁 |
-| `status` | `aigit-work.lock(E,B)`（读状态，不写本地文件）→ 放锁 → 问 `status` 插件 |
+| `status` | 准备阶段按需对齐 `main` 分支（`mirror::align`）；`aigit-work.lock(E,B)`（补完中断的 `WriteStep`、只读算状态、不写 `aigit-work.json`）→ 放锁 → 问 `status` 插件 |
 | `main-hook`（`post-commit`） | `aigit-work.lock(E,T)`（不看 `aigit-hold/*` 占位）→ `branch.lock(E,T)` → 读状态并落盘 `mainhook.json` |
 | `plugin run` 送事件 | `event.lock(E,T)`（与 `queue run` 一样在 `session.prepare()` 之前先试拿，拿不到立即返回；跨越整个 `on-event` 调用）→ `cli/state.db` 写 |
 
@@ -88,7 +88,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 `main` 分支上用 git 做的提交不绕过主干：提交一完成，就拿它和主干比一次。
 
 - **怎么接上。** `aigit init` 在仓库共用的 git hooks 目录（`<git-common-dir>/hooks`）里装主检出钩子（`post-commit`），所有工作目录共用这一份；对已经建好的中心再跑 `aigit init` 会补装并补写 `aigit.mainHookChained`，装过的不重复装。钩子调用 `aigit main-hook`，先看当前在不在 `aigit.main` 指的那个分支上，不在就什么都不做。仓库原来有 `post-commit` 钩子的，改名保留为同目录下的 `post-commit.aigit-orig`（已存在则依次加数字后缀），先照常运行原来的，再做这一步；是否串联原钩子记在本地 git 配置 `aigit.mainHookChained` 里。设了 `core.hooksPath` 的仓库（钩子目录在别处，可能跟着仓库内容走，或者管着别的仓库）不装，`aigit init` 和 `status` 均说明原因。关掉见“开关和报告”。
-- **合得上：接到主干后面。** 主干在上次对齐之后且在这个提交的父提交之后又往前走了：把这个提交按它原来的父提交和主干做三方合并，得到的内容做成一个新提交，父提交是主干，作者、提交者、时间（含时区）和说明照旧；再把这个目录的索引和文件从原来的提交更新到新提交（没提交的修改，包括已暂存和未暂存的，原样留着），将崩溃恢复日志 `mainhook.json` 落盘（fsync）后，再把分支移过去（带着原来的位置，这中间被人动过就不移并把索引和文件退回原提交）。崩溃恢复时除核对分支仍在原提交外，还会核对工作树和索引仍与重放结果一致；对不上（如用户已 `git reset --hard HEAD`）就不动分支、报警告并清掉恢复日志。于是 `main` 分支只比主干多这一个提交，主干直接走到它（“git 这一边怎么进主干”的第一种），两边不分叉，也不多出合并提交。效果和 `git pull --rebase` 一样：提交的号会变，git 打印的是原来的号。主干自上次对齐后没动过时（包括 `commit --amend` 和 `reset` 后提交）钩子不动这个提交，留给下一条 aigit 命令对齐。
+- **合得上：接到主干后面。** 主干在上次对齐之后且在这个提交的父提交之后又往前走了：按 `FollowSteps` 依次跨过本目录错过的自身落地再到主干，把提交链做三方合并做成新提交（父提交是目标，作者、提交者、时间含时区和说明照旧）；先把起点、目标和要移动的引用写入 `mainhook.json`，再更新工作树、索引和分支。中断后若 HEAD 已到目标只删记录，否则把盘上内容当起点上的未提交修改做三方合并跟到目标（合不上写冲突标记），再对齐索引与分支。于是 `main` 分支只比主干多这一个提交，主干直接走到它（“git 这一边怎么进主干”的第一种），两边不分叉，也不多出合并提交。效果和 `git pull --rebase` 一样：提交的号会变，git 打印的是原来的号。主干自上次对齐后没动过时（包括 `commit --amend` 和 `reset` 后提交）钩子不动这个提交，留给下一条 aigit 命令对齐。
 - **和主干冲突：不动，告诉提交的人。** 这个提交和主干改了同一处：钩子不动这个提交，在提交人的终端里说哪些文件和主干冲突，请运行 `git merge aigit/main` 解决后提交。这期间按“冲突”一节办：主干不收它，`main` 分支停在这个提交上，别人的落地照常进行；他解完提交之后，下一条 aigit 命令按“有人把主干并进了分支”收进主干。aigit 不替他撤销提交。
 - **被没提交的修改挡住：不算冲突。** 主干改到的文件，正是这个目录里没提交、正在改的文件，或有未跟踪文件、被 git 忽略的文件挡在主干新增文件的位置上：文件没法更新（也不盖掉被忽略的文件），钩子不动这个提交。它照“两边都动了”进主干（合得起来就加一个合并提交）；这个目录的文件等那些修改提交了再跟上，`status` 里说明，和现在一样。
 - **不做的时候。** 提交要签名的仓库（`commit.gpgsign`）或这个提交本身带签名头（如 `git commit -S`）：重做一遍就没有签名了，不动。合并提交或根提交（不是恰好一个父提交）、正在 `rebase`、`cherry-pick`、`merge`、`revert`、`sequencer`、`bisect`（或并入主干做到一半）的时候不动（注：单提交 `cherry-pick` 冲突后解决再提交时，git 会在调用 `post-commit` 前清掉 `CHERRY_PICK_HEAD`，此时已与普通提交无异）。aigit 自己启动的 git 叫起它时（带着 `AIGIT_NESTED`）不动（见 `workdir.md` 里“在 git 的 hook 里运行 aigit”）。`branch.lock` 或目录锁被别处占着时照现有规则跳过，留给下一条命令。钩子出错只在标准错误里说一句，不让 `git commit` 失败。

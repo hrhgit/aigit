@@ -206,7 +206,7 @@ impl WorkDir {
 
     /// Advance the real worktree index from `from_tree` to `to_tree` while
     /// preserving non-conflicting staged index edits (`git read-tree -m -i`, F39),
-    /// falling back to `read-tree --reset` only when a staged path conflicts.
+    /// resetting only incoming paths when a staged path conflicts.
     pub(crate) fn merge_index(&self, from_tree: &str, to_tree: &str) -> Result<IndexReset> {
         self.ensure_worktree()?;
         match self

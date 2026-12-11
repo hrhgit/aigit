@@ -451,7 +451,7 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     assert_eq!(r3["main_hook"]["state"], "installed", "{r3}");
     assert!(hook_path.is_file());
 
-    // Outdated pure-aigit hook is upgraded on re-init; a chained hook is left alone.
+    // Re-init upgrades both generated wrappers.
     let current = fs::read_to_string(&hook_path).unwrap();
     fs::write(
         &hook_path,
@@ -462,7 +462,11 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     assert_eq!(r4["main_hook"]["state"], "upgraded", "{r4}");
     assert_eq!(fs::read_to_string(&hook_path).unwrap(), current);
 
-    // Configured `aigit.mainHookChained=post-commit` leaves a chained hook untouched.
+    // An old wrapper without the original name can recover its sole backup.
+    write_exec(
+        &repo.join(".git/hooks/post-commit.aigit-orig"),
+        "#!/bin/sh\nexit 0\n",
+    );
     lab.git(
         &repo,
         &["config", "--local", "aigit.mainHookChained", "post-commit"],
@@ -470,8 +474,8 @@ fn existing_post_commit_hook_is_preserved_and_init_is_idempotent() {
     let chained_no_body = "#!/bin/sh\n# aigit-main-hook\n# custom chained wrapper\nexit 0\n";
     fs::write(&hook_path, chained_no_body).unwrap();
     let r6 = lab.ok(&repo, &["init"]);
-    assert_eq!(r6["main_hook"]["state"], "existing", "{r6}");
-    assert_eq!(fs::read_to_string(&hook_path).unwrap(), chained_no_body);
+    assert_eq!(r6["main_hook"]["state"], "upgraded", "{r6}");
+    assert_eq!(fs::read_to_string(&hook_path).unwrap(), snapshot);
 }
 
 // 137. 设了 core.hooksPath 的仓库不装钩子，不改那个目录里的文件，init 和 status 都说明原因。

@@ -17,7 +17,7 @@ git -C <目录> config --worktree aigit.followCommand 'aigit-readfs cow follow -
 
 运行的目录是这个工作目录，环境照 `environment.md` 的规则准备（有 `AIGIT_EXE`、`AIGIT_DIR`、`AIGIT_LOCKS`，没有 `GIT_DIR` 这些指路的 git 变量）。被叫时持有哪些锁、回调里再调 `aigit` 的规则见 `../core/main-branch.md` 的“锁顺序”。
 
-只有自动跟主干时叫它。目录里自己运行 `aigit sync`、`aigit merge`、`aigit abandon` 时，文件照旧由 aigit 写（要合并、要写冲突标记，这些程序做不了）。
+自动跟主干时调用，包括 `publish --catch-up` 补跟自身落地的每一步。目录里自己运行 `aigit sync`、`aigit merge`、`aigit abandon` 时，文件照旧由 aigit 写（要合并、要写冲突标记，这些程序做不了）。
 
 ## 标准输入
 
@@ -43,9 +43,9 @@ git -C <目录> config --worktree aigit.followCommand 'aigit-readfs cow follow -
 
 ## 做没做完，看文件
 
-程序退出非 0 或超时，这次跟随失败，`catch_up_error` 记录原因。程序退出 0 后，aigit 对照 `tree` 核对交给程序的路径和目录自己改过的路径。这样能发现程序写好了主干的新文件，却覆盖了独立的本地修改。
+程序退出非 0 或超时，这次跟随失败，`catch_up_error` 记录原因（记当前主干而非中间步提交）。程序退出 0 后，aigit 对照 `tree` 核对交给程序的路径和目录自己改过的路径；两组都空时核对 `from..to`、`main..to` 和 `base..main` 三组路径的并集，三组并集仍为空时核对整棵树。核对可发现程序写好了主干的新文件，却覆盖了独立的本地修改。
 
-- 都是：算并上了。aigit 把 HEAD 挪到新主干（自己提交过的接一个合并提交）、对齐 git 的索引（没变的文件留着原来的文件信息，不用重读）、记下 `caught_up_from`，和自己写完文件以后一样。
+- 都是：这一步完成。aigit 把 HEAD 挪到这一步的目标（自己提交过的接一个合并提交）、对齐 git 的索引（没变的文件留着原来的文件信息，不用重读）、记下 `caught_up_from` 与 `caught_up_steps`/`caught_up_step_list`，和自己写完文件以后一样。
 - 不都是：算没并成，把原因记进这个目录自己的 `catch_up_error`（在那个目录里 `aigit status` 看得到，不漏到当前命令的 stderr），别的都不动，等主干下一次动再叫。写了一半的那些路径，在 aigit 看来就是这个目录自己的修改，恰好和主干改得一样，不挡路（`../core/workdir.md`），下次只叫它写剩下的。
 - 核对时工作树不在（目录没了、已卸载或缺少 `.git`）：不下结论，报错记进 `catch_up_error` 并保留 `following`，等工作树回来再接着核对。
 

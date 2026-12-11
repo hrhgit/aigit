@@ -502,8 +502,8 @@ fn land_prints_dirty_mirror_once_and_never_mentions_unconfigured_follow_command(
 // L3 hot path: when `main == branch && spread_seen == main`, `mirror::align` reuses
 // the `refs/aigit/main` commit read by `take_in` (`op: "main"` = 1 read), and
 // `queue ls` then issues `op: "queue"`, which reconciles `refs/aigit/main` once
-// at request start (total 2 reads in `AIGIT_NO_LIB=1` mode; `mirror::align` itself
-// does not re-read `refs/aigit/main`).
+// at request start. Session exit reuses the cache built by `close_gone` during
+// `prepare` (2 reads; neither `mirror::align` nor `finish` re-reads `refs/aigit/main`).
 #[test]
 fn align_hot_path_reads_main_ref_once_in_no_lib_mode() {
     let lab = Lab::new("ba-l3-hot-path");
@@ -539,7 +539,7 @@ fn align_hot_path_reads_main_ref_once_in_no_lib_mode() {
     }
     assert_eq!(
         main_ref_reads, 2,
-        "hot path must read refs/aigit/main once for prepare/align and once for op:queue"
+        "one main read for prepare/align and op:queue each; finish reuses close_gone cache"
     );
 }
 

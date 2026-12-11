@@ -12,7 +12,6 @@ use super::outcome;
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
-use super::reverted;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::{self, DirState, IdleState, Locked};
@@ -267,22 +266,7 @@ fn agent_env(host: &dyn Host, event: &HookEvent, session: Option<&str>) -> Optio
     Some(format!("{vendor}/{session}"))
 }
 
-/// Note which session works here, whether it has ended, and who is above a
-/// subagent. Late events after `SessionEnd` have already been intercepted by
-/// [`is_late_after_end`] before reaching here.
-pub(super) fn seen(
-    locked: &mut Locked,
-    place: &Place,
-    host: &dyn Host,
-    event: &HookEvent,
-    at: u64,
-) -> Result<(), String> {
-    let state = &mut locked.state;
-    state.session.hook_seq = state.session.hook_seq.saturating_add(1);
-    state.session.last_hook = at;
-    state.session.host = Some(event.host.clone());
-    state.session.idle = IdleState::Busy;
-    state.withdraw(CORE, alarms::WAKE_FAILED);
+fn register_subagent(state: &mut DirState, host: &dyn Host, event: &HookEvent, at: u64) {
     if let Some(sub) = &event.subagent {
         let id = agent_of(event);
         let needs_resolve = sub.id.is_some()
@@ -303,6 +287,25 @@ pub(super) fn seen(
         };
         state.register_agent(&id, parent.as_deref(), is_root, unknown, at);
     }
+}
+
+/// Note which session works here, whether it has ended, and who is above a
+/// subagent. Late events after `SessionEnd` have already been intercepted by
+/// [`is_late_after_end`] before reaching here.
+pub(super) fn seen(
+    locked: &mut Locked,
+    place: &Place,
+    host: &dyn Host,
+    event: &HookEvent,
+    at: u64,
+) -> Result<(), String> {
+    let state = &mut locked.state;
+    state.session.hook_seq = state.session.hook_seq.saturating_add(1);
+    state.session.last_hook = at;
+    state.session.host = Some(event.host.clone());
+    state.session.idle = IdleState::Busy;
+    state.withdraw(CORE, alarms::WAKE_FAILED);
+    register_subagent(state, host, event, at);
     if event.subagent.is_some() {
         // Multi-turn standalone worktree subagent resuming after an earlier exit:
         // reopen `session.ended` only when no main session owns this directory.
@@ -329,7 +332,12 @@ pub(super) fn seen(
             match client.status() {
                 Ok(raw) => {
                     let snap = Snapshot::from(&raw);
-                    reverted::notify(state, &snap.reverted);
+                    outcome::settle(
+                        state,
+                        place,
+                        &snap.landing_view(),
+                        outcome::SettleAt::MidTurn,
+                    );
                 }
                 Err(error) => {
                     eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message)
@@ -401,8 +409,7 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
         record_agent_head(state, &agent, call.place.head_fast().as_deref());
         return Reply::Nothing;
     }
-    if let Some(snap) = snapshot_now(call, state) {
-        reverted::notify(state, &snap.reverted);
+    if snapshot_now(call, state).is_some() {
         let h = state.repo.head.clone();
         record_agent_head(state, &agent, h.as_deref());
     } else {
@@ -411,12 +418,9 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
     state.session.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
     if state.session.reminded.as_deref() == Some(session.as_str()) {
-        return Reply::Nothing;
-    }
-    for note in &mut state.inbox.notes {
-        if note.from == CORE && reverted::is_reverted_key(&note.key) && !note.finished() {
-            note.due_next_turn = true;
-        }
+        return deliver::say(state, call.host, call.event, &agent, &[], || {
+            Config::load_for(&call.place).wait
+        });
     }
     let mut reply = Reply::Context {
         text: texts::SESSION_START.into(),
@@ -481,10 +485,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
 
 pub(super) fn has_due_landing_failure(state: &DirState) -> bool {
     state.inbox.notes.iter().any(|w| {
-        (!w.finished() && w.due_next_turn)
-            || (w.from == CORE
-                && (outcome::is_landing_failure_key(&w.key) || reverted::is_reverted_key(&w.key))
-                && !w.due.is_empty())
+        (!w.finished() && w.due_next_turn) || (w.from == CORE && w.todo && !w.due.is_empty())
     })
 }
 

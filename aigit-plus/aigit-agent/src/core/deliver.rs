@@ -51,6 +51,9 @@ pub fn refresh(state: &mut DirState, place: &Place, aigit: &Client, snap: &Snaps
         let status_snap = Snapshot::from(&raw);
         outcome::sync_queue_alarms(state, place, &status_snap);
     }
+    if snap.missed_landing.is_none() && (snap.published.is_some() || snap.base == snap.main) {
+        state.withdraw(CORE, super::turn::PUBLISH_FAILED);
+    }
     caught_up(state, place, snap);
     state.inbox.stirred = None;
 }
@@ -122,11 +125,22 @@ pub fn compose<'a>(
 ) -> Message {
     let mut message = Message::default();
     for (note, changed, suffix) in notes {
-        let mut text = note.text_for(changed);
-        text.push_str(suffix);
-        message.add(note.todo, note.from == TELL, &text);
+        if !add_note(&mut message, note, changed, suffix) {
+            break;
+        }
     }
     message
+}
+
+pub(super) fn add_note(
+    message: &mut Message,
+    note: &Note,
+    changed: &[String],
+    suffix: &str,
+) -> bool {
+    let mut text = note.text_for(changed);
+    text.push_str(suffix);
+    message.add(note.todo, note.from == TELL, &text)
 }
 
 pub(super) fn stale_suffix(state: &DirState, note: &Note) -> &'static str {
@@ -150,7 +164,7 @@ pub fn say(
     changed: &[String],
     wait: impl FnMut() -> Wait,
 ) -> Reply {
-    say_read(state, host, event, agent, changed, &[], &[], wait)
+    say_read(state, host, event, agent, changed, &[], &[], false, wait)
 }
 
 /// Whether `agent` (at `event`) is allowed to hear note `w`.
@@ -188,6 +202,7 @@ pub fn say_read(
     changed: &[String],
     read: &[String],
     read_ranges: &[(String, usize, usize)],
+    commit: bool,
     mut wait: impl FnMut() -> Wait,
 ) -> Reply {
     state.prune_missing_note_paths();
@@ -198,37 +213,44 @@ pub fn say_read(
         },
     );
     let at = now();
-    let mut said: Vec<(usize, Vec<String>, &'static str)> = Vec::new();
+    let mut message = Message::default();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
         if w.finished() || w.is_waking(at) || !is_audible(state, event, agent, w) {
             continue;
         }
-        if event.moment == Moment::SessionStart && !(w.todo && w.due_next_turn) {
+        let at_boundary =
+            (commit || event.moment == Moment::SessionStart) && w.from == CORE && w.todo;
+        if event.moment == Moment::SessionStart && !(w.todo && (w.due_next_turn || at_boundary)) {
             continue;
         }
         if w.from == CORE && !w.todo && w.paths.is_empty() {
             if carry {
+                if !add_note(&mut message, w, &[], "") {
+                    continue;
+                }
                 state.inbox.notes[i].finish(at);
-                said.push((i, Vec::new(), ""));
             }
             continue;
         }
         if w.todo
-            && w.due_next_turn
-            && matches!(
-                event.moment,
-                Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
-            )
+            && (w.due_next_turn || at_boundary)
+            && (at_boundary
+                || matches!(
+                    event.moment,
+                    Moment::SessionStart | Moment::TurnStart | Moment::BeforeModel
+                ))
         {
             if carry {
                 let suffix = stale_suffix(state, &state.inbox.notes[i]);
+                if !add_note(&mut message, w, &[], suffix) {
+                    continue;
+                }
                 state.inbox.notes[i].finish(at);
-                said.push((i, Vec::new(), suffix));
             }
             continue;
         }
-        if let Some((mentioned, suffix)) = deliver_path_note(
+        deliver_path_note(
             state,
             i,
             agent,
@@ -238,14 +260,9 @@ pub fn say_read(
             carry,
             at,
             &mut wait,
-        ) {
-            said.push((i, mentioned, suffix));
-        }
+            &mut message,
+        );
     }
-    let message = compose(
-        said.iter()
-            .map(|(i, files, suffix)| (&state.inbox.notes[*i], files.as_slice(), *suffix)),
-    );
     state.tidy();
     if message.is_empty() {
         return Reply::Nothing;
@@ -266,7 +283,8 @@ fn deliver_path_note(
     carry: bool,
     at: u64,
     wait: &mut impl FnMut() -> Wait,
-) -> Option<(Vec<String>, &'static str)> {
+    message: &mut Message,
+) {
     let read_clears = state.inbox.notes[i].read_clears;
     if read_clears && !read.is_empty() {
         clear_read_paths(&mut state.inbox.notes[i], read, changed);
@@ -284,7 +302,7 @@ fn deliver_path_note(
         .cloned()
         .collect();
     if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
-        return None;
+        return;
     }
     if !hit_changed.is_empty() {
         let tree = state.repo.version_tree.clone();
@@ -299,18 +317,19 @@ fn deliver_path_note(
     w.owner.get_or_insert_with(|| agent.to_string());
     if !carry || waiting_confirm {
         queue_due(w, hit_changed);
-        return None;
+        return;
     }
-    let mentioned = take_due(w, hit_changed);
-    if mentioned.is_empty() {
-        return None;
+    let mut delivered = w.clone();
+    let mentioned = take_due(&mut delivered, hit_changed);
+    if mentioned.is_empty() || !add_note(message, w, &mentioned, suffix) {
+        return;
     }
+    *w = delivered;
     if w.todo || w.once {
         w.finish(at);
     } else {
         w.said.get_or_insert(at);
     }
-    Some((mentioned, suffix))
 }
 
 fn queue_due(w: &mut Note, hit_changed: Vec<String>) {

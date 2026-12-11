@@ -307,7 +307,7 @@ impl WorkDir {
     }
 }
 
-/// `aigit publish`: record the current version and nothing else. No file is touched.
+/// `aigit publish`: record the current version after any requested catch-up or interrupted merge.
 /// Any `--release-hold <key>` keys are released under `aigit-work.lock` once publishing finishes.
 pub fn publish_only(
     center: &Center,
@@ -355,7 +355,10 @@ pub fn publish_only(
     } else {
         (base, head)
     };
-    let mut out = Outcome::default();
+    let mut out = Outcome {
+        closed: wd.closed_change.take(),
+        ..Outcome::default()
+    };
     if base == main
         && let Some(ended) = reached_main(center, wd, Some(&tree), &main, false)?
     {

@@ -76,11 +76,11 @@
     `kind == "land"` 拒掉（只在被拒的版本仍是最新版本且未被 `last_landed` 覆盖时
     算数；已发更新版本、已落地、或别人 `revert` 被拒均不算）。有就挂 `land-failed:<entry>`
     待办（挂在 `detail.paths` 或该版本改动的文件上），全文说一次。
-  - **非边界不挂待办也不送话（`SettleAt::MidTurn`）**：包括中途时机（检查通过、信号 4、
+  - **落地被拒在非边界不挂待办也不送话（`SettleAt::MidTurn`）**：包括中途时机（检查通过、信号 4、
     信号 5）、忙碌期间的 `on-event` 刷新及其他非边界 hook；这些时候被拒只在
     `aigit agent status`（`rejected` 字段与文字行）和 `aigit status` 里看得到，
     下一个时机版本变了就照常再交。状态里不另存触发来源，只看此刻是不是边界和内核现状。
-- **落地被撤回**：本机作者目录从 `status` 或 `dirs --status` 的 `reverted` 历史生成一次待办，和落地被拒共用边界送话。空闲时叫醒，会话已结束时交给下一会话。消息列出撤回说明和文件，给出 `git show <落地提交>`。agent 自己取回内容再改时照常落地。
+- **落地被撤回**：CLI 给出按撤回提交从新到旧排的 `reverted` 和 `reverted_total`。插件挂为普通一次性文件待办（`todo: true, once: true`），碰到被撤文件就说（不经 `last_files` 插话无关调用），提交、回合或会话边界交付剩下的（后台任务挂着时等回合结束再交），空闲时叫醒；消息给出原因、文件和 `git show <落地提交>`，本轮新撤回超出窗口时指引 `aigit status --all-reverted`。六个自动落地时机只在有尚未跟过的自身落地（`missed_landing`）时先经 `publish --catch-up` 补跟，主干上别的无关提交不挡落地；补跟受阻时挂 `publish-failed` 待办（`aigit：` 开头、外部错误置入转述），回合边界照常结算。
 - **环境故障（`detail.infra == true`）照旧**：不挂阻塞待办；`land_env` 警报由内核现状
   现算，边界上按 `reported_env_entry` 每条只在 stderr 提示一次后放行。
 - **回合结束等待**：经 `aigit queue wait --settled --json` 最多等 `turnEndWait`
@@ -104,5 +104,4 @@
   每个落地时机仍冲突就记一次数，满 3 次经 `alarms::compute` 现算 `conflict` 警报。
 - **和另一个未落地改动冲突**：挂知道就行的附注，只告诉后开始的那一方；经 `PerFile`
   按文件记录 `told`，同一个文件只说一次，新冒出来的重叠文件只说新的；先落地的另一方
-  随后转为和主干冲突。本目录旧改动的自碰撞已由命令行在 `status`/`publish`/`dirs --status`
-  中直接剥离，插件不再额外起 `aigit request` 查对端目录。
+  随后转为和主干冲突。

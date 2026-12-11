@@ -165,11 +165,37 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
     let dirs = home(data).join("dirs");
     let key = key(dir);
     let lock_path = dirs.join(format!("{key}.lock"));
-    let lock = fsutil::try_lock_exclusive_checked_within(&lock_path, LOCK_WAIT)
-        .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?
-        .ok_or_else(|| format!("没能锁上 {}：等待文件锁超时", lock_path.display()))?;
     let path = dirs.join(format!("{key}.json"));
-    let (mut state, mut seen_loaded) = match read_path(&path, Some(dir))? {
+    let mut baseline = None;
+    let mut baseline_total = None;
+    let mut inspected = false;
+    let (lock, read) = loop {
+        let lock = fsutil::try_lock_exclusive_checked_within(&lock_path, LOCK_WAIT)
+            .map_err(|e| format!("没能锁上 {}：{e}", lock_path.display()))?
+            .ok_or_else(|| format!("没能锁上 {}：等待文件锁超时", lock_path.display()))?;
+        let read = read_path(&path, Some(dir))?;
+        if matches!(read, ReadResult::Ok(_)) || inspected {
+            break (lock, read);
+        }
+        drop(lock);
+        if Path::new(dir).is_dir() && super::place::Place::locate_at(Path::new(dir)).is_some() {
+            let status = aigit_plugin_kit::center::Client::new(dir)
+                .status()
+                .map_err(|e| e.to_string())?;
+            baseline = status["reverted"].as_array().map(|a| {
+                a.iter()
+                    .filter_map(|r| r["revert_commit"].as_str().map(str::to_owned))
+                    .collect()
+            });
+            baseline_total = status["reverted"].as_array().map(|a| {
+                status["reverted_total"]
+                    .as_u64()
+                    .map_or(a.len(), |n| n as usize)
+            });
+        }
+        inspected = true;
+    };
+    let (mut state, mut seen_loaded) = match read {
         ReadResult::Ok(s) => (*s, false),
         ReadResult::Missing => {
             let mut s = DirState::fresh(dir);
@@ -193,6 +219,10 @@ fn lock_inner(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String>
             (s, true)
         }
     };
+    if seen_loaded {
+        state.inbox.reverted_seen = baseline;
+        state.inbox.reverted_total = baseline_total;
+    }
     if !seen_loaded && load_seen {
         if seen_store::load(&path, &mut state.session)? {
             state.recovered = true;
@@ -225,7 +255,8 @@ fn file_mtime(path: &Path) -> Option<u64> {
 /// Single read path for a `<hash>.json` file at `path`.
 ///
 /// Only non-`NotFound` IO errors return `Err`. Missing files (including
-/// concurrent removal) return [`ReadResult::Missing`]; anything unparseable,
+/// concurrent removal) return [`ReadResult::Missing`]; format 9 migrates
+/// transparently via `compat::migrate`; anything unparseable, any other
 /// non-current `format`, invalid fields, missing `dir`, or mismatched
 /// `expected_dir` returns [`ReadResult::Corrupt`].
 pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, String> {
@@ -234,34 +265,35 @@ pub fn read_path(path: &Path, expected_dir: Option<&str>) -> Result<ReadResult, 
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReadResult::Missing),
         Err(e) => return Err(format!("没能读 {}：{e}", path.display())),
     };
-    let (reason, parsed_dir) = match serde_json::from_slice::<DirState>(&bytes) {
-        Ok(state) if state.format == FORMAT && !state.dir.is_empty() => {
-            if let Some(dir) = expected_dir
-                && state.dir != dir
-            {
-                return Ok(ReadResult::Corrupt {
-                    reason: format!("目录路径不匹配（期望 {dir}，文件里是 {}）", state.dir),
-                    dir: Some(state.dir),
-                    mtime: file_mtime(path),
-                });
+    let (reason, parsed_dir) =
+        match serde_json::from_slice::<DirState>(&bytes).map(super::compat::migrate) {
+            Ok(state) if state.format == FORMAT && !state.dir.is_empty() => {
+                if let Some(dir) = expected_dir
+                    && state.dir != dir
+                {
+                    return Ok(ReadResult::Corrupt {
+                        reason: format!("目录路径不匹配（期望 {dir}，文件里是 {}）", state.dir),
+                        dir: Some(state.dir),
+                        mtime: file_mtime(path),
+                    });
+                }
+                return Ok(ReadResult::Ok(Box::new(state)));
             }
-            return Ok(ReadResult::Ok(Box::new(state)));
-        }
-        Ok(state) if state.format != FORMAT => (
-            format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", state.format),
-            (!state.dir.is_empty()).then_some(state.dir),
-        ),
-        Ok(_) => ("缺少有效的 dir 字段".into(), None),
-        Err(err) => {
-            let dir = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
-                v.get("dir")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
-            });
-            (err.to_string(), dir)
-        }
-    };
+            Ok(state) if state.format != FORMAT => (
+                format!("格式号不匹配（文件里是 {}，期望 {FORMAT}）", state.format),
+                (!state.dir.is_empty()).then_some(state.dir),
+            ),
+            Ok(_) => ("缺少有效的 dir 字段".into(), None),
+            Err(err) => {
+                let dir = serde_json::from_slice::<Value>(&bytes).ok().and_then(|v| {
+                    v.get("dir")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                });
+                (err.to_string(), dir)
+            }
+        };
     Ok(ReadResult::Corrupt {
         reason,
         dir: parsed_dir,
@@ -378,7 +410,7 @@ mod tests {
         ));
 
         let prev_fmt = root.join("prev.json");
-        let prev = FORMAT - 1;
+        let prev = FORMAT - 2;
         fs::write(
             &prev_fmt,
             format!(r#"{{"format":{prev},"dir":"/wt","session":{{}}}}"#),

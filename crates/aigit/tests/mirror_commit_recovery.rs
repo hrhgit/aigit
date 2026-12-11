@@ -208,10 +208,10 @@ fn utf8_commit_replay_does_not_inherit_repo_commit_encoding() {
     assert_eq!(&raw[pos + 2..], msg.as_bytes());
 }
 
-// W11.5: post-commit 崩溃后用户运行 git reset --hard HEAD 使工作树不再是 pending.to 时，
-// 恢复必须拒绝移动分支并输出警告、清掉 mainhook.json，不留下反向暂存脏状态。
+// W11.5: post-commit 崩溃后用户运行 git reset --hard HEAD 使盘面回到起点，
+// 恢复按“再跟一次”补完这一步并推进分支、清掉 mainhook.json，不留下反向暂存脏状态。
 #[test]
-fn recover_refuses_to_move_branch_when_worktree_reset_after_crash() {
+fn recover_reapplies_source_paths_after_worktree_reset() {
     let (lab, _, landing) = ahead_lab("w11-mh-reset");
     let repo = lab.repo();
     let w2 = lab.connect("w2");
@@ -236,17 +236,9 @@ fn recover_refuses_to_move_branch_when_worktree_reset_after_crash() {
 
     let st = lab.run(&w2, &["status", "--no-plugins"], &[], None);
     assert_eq!(st.code, 0, "{} {}", st.out, st.err);
-    assert!(
-        st.err.contains("恢复日志") || st.err.contains("不再移动分支"),
-        "must warn when worktree no longer matches pending.to: {}",
-        st.err
-    );
-    assert!(!journal.exists(), "stale journal must be cleared");
-    assert_eq!(
-        lab.branch_main(),
-        unmoved,
-        "branch must NOT be moved to pending.to after user reset worktree"
-    );
+    assert!(!journal.exists());
+    assert_eq!(parents(&lab, &lab.branch_main()), [landing.as_str()]);
+    assert_eq!(lab.line(&repo, "f.txt", 2), "two");
     assert_eq!(
         lab.status(&repo),
         "",

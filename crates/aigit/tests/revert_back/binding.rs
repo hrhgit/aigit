@@ -45,17 +45,53 @@ fn requeued_detached_change_stays_open_until_the_entry_finishes() {
         assert_eq!(item["dir"]["attached"], false);
         if cancel {
             assert_eq!(
-                lab.request(json!({"op":"cancel", "entry":queued.json["entry"]}))
-                    .code,
+                lab.run(
+                    &dir,
+                    &["queue", "cancel", &queued.json["entry"].to_string()],
+                    &[("AIGIT_NO_RUNNER", "1")],
+                    None
+                )
+                .code,
                 0
             );
         } else {
             lab.quiet(&lab.repo(), &["queue", "run"]);
         }
-        let item = super::show(&lab, id.as_str().unwrap());
+        let raw = lab.request(json!({"op":"changes","ids":[id]}));
         assert_eq!(
-            item["change"]["close_reason"],
+            raw.json["changes"][0]["close_reason"],
             if cancel { "reverted" } else { "landed" }
         );
     }
+}
+
+#[test]
+fn failed_cleanup_warns_after_a_successful_revert_and_the_next_command_retries() {
+    let lab = Lab::new("rev-close-failed");
+    let author = lab.connect("author");
+    lab.write(&author, "file", "landed");
+    let entry = super::land(&lab, &author);
+    let id = entry["change"].as_str().unwrap();
+    let db = rusqlite::Connection::open(lab.data().join("state.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_close BEFORE UPDATE OF close_reason ON changes
+        WHEN NEW.close_reason = 'reverted' BEGIN SELECT RAISE(ABORT, 'test close failed'); END;",
+    )
+    .unwrap();
+    let rev = lab.run(
+        &lab.repo(),
+        &["revert", id],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(rev.code, 0, "{} {}", rev.out, rev.err);
+    assert_eq!(rev.json["entry"]["state"], "landed");
+    assert!(rev.err.contains("test close failed"), "{}", rev.err);
+    assert!(
+        lab.git(&lab.repo(), &["show", "-s", "--format=%B", &lab.main()])
+            .contains("撤回")
+    );
+    db.execute_batch("DROP TRIGGER fail_close").unwrap();
+    let report = super::show(&lab, id);
+    assert_eq!(report["change"]["close_reason"], "reverted");
 }

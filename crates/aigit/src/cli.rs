@@ -90,6 +90,9 @@ pub(crate) enum Cmd {
         /// 不查各插件的状态（只看这个目录本身）
         #[arg(long)]
         no_plugins: bool,
+        /// 列出全部被撤回的落地（默认只列最近 20 次）
+        #[arg(long)]
+        all_reverted: bool,
     },
     /// 从现在起算另一个改动
     New { title: Option<String> },
@@ -105,6 +108,9 @@ pub(crate) enum Cmd {
         /// 记完版本后顺带放开这个占位键，可以写多个
         #[arg(long = "release-hold", value_name = "键")]
         release_holds: Vec<String>,
+        /// 先按空闲目录的规则跟上主干，不能跟上时报出原因
+        #[arg(long)]
+        catch_up: bool,
         #[command(flatten)]
         describe: Describe,
     },

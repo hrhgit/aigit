@@ -509,12 +509,7 @@ impl DirState {
             .notes
             .iter()
             .enumerate()
-            .filter(|(_, w)| {
-                w.keep
-                    && w.finished()
-                    && !super::alarms::is_alarm_backing_note(w)
-                    && !(w.from == CORE && super::reverted::is_reverted_key(&w.key))
-            })
+            .filter(|(_, w)| w.keep && w.finished() && !super::alarms::is_alarm_backing_note(w))
             .map(|(i, w)| (i, w.said.unwrap_or(w.since)))
             .collect();
         if done_kept.len() <= MAX_KEPT_DONE {

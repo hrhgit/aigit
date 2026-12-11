@@ -159,6 +159,7 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
             &[],
             &read_a,
             &[],
+            false,
             Wait::default
         ),
         Reply::Nothing
@@ -309,6 +310,78 @@ fn once_plain_note_finishes_all_paths_on_first_delivery() {
             &["b.rs".into()],
             Wait::default
         ),
+        Reply::Nothing
+    );
+}
+
+#[test]
+fn truncated_handover_only_finishes_notices_in_the_message() {
+    use crate::core::{handover, reverted, snapshot::RevertedItem};
+    let mut state = DirState::fresh("work");
+    reverted::notify(&mut state, &[], 0);
+    let items = (0..20)
+        .map(|i| RevertedItem {
+            landing: format!("{i:040x}"),
+            revert_commit: format!("r{i}"),
+            title: format!("change {i}"),
+            reason: "长".repeat(900),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    reverted::notify(&mut state, &items, items.len());
+    let mut told = std::collections::BTreeSet::new();
+    while let Some((indices, text)) = handover::pick_todos(&state, |_| true, Default::default(), 1)
+    {
+        assert!(indices.len() < 20);
+        for i in &indices {
+            let key = &state.inbox.notes[*i].key;
+            assert!(text.contains(&format!("git show {}", key.rsplit(':').next().unwrap())));
+            assert!(told.insert(key.clone()));
+        }
+        let picked = handover::snapshot_picked(&state, &indices);
+        handover::finish_picked(&mut state, &picked, 1);
+    }
+    assert_eq!(told.len(), 20);
+    assert!(state.inbox.notes.is_empty());
+    reverted::notify(&mut state, &items[10..], 10);
+    assert_eq!(state.inbox.reverted_seen.unwrap().len(), 10);
+}
+
+#[test]
+fn revert_touched_at_a_silent_tool_waits_for_a_boundary_or_the_same_path() {
+    let mut s = DirState::fresh("/w");
+    let paths = vec!["f".into()];
+    s.put(
+        Note::new(CORE, "reverted:1", true, paths.clone(), "撤回".into()),
+        false,
+    );
+    assert_eq!(
+        say(
+            &mut s,
+            &StubHost { can_carry: false },
+            &event(),
+            MAIN,
+            &paths,
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+    let loud = StubHost { can_carry: true };
+    assert!(
+        text(say(
+            &mut s,
+            &loud,
+            &event(),
+            MAIN,
+            &["g".into()],
+            Wait::default
+        ))
+        .contains("撤回")
+    );
+    let mut next = event();
+    next.moment = Moment::TurnStart;
+    assert_eq!(
+        say(&mut s, &loud, &next, MAIN, &[], Wait::default),
         Reply::Nothing
     );
 }

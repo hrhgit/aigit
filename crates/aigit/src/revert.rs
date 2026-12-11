@@ -125,9 +125,6 @@ pub fn run(
     } else {
         entry
     };
-    if entry["state"] == "landed" {
-        crate::workdir::close_gone(center)?;
-    }
     if !wait {
         return Ok((json!({"entry": entry}), 0));
     }
@@ -195,7 +192,18 @@ pub(crate) fn enrich_revert_conflict(
         sections.push(sec);
     }
     if !sections.is_empty() {
-        sections.push("请先撤回上面列出的提交，再撤这次落地。".into());
+        let again = if entry["kind"] == "rollback" {
+            "退回"
+        } else {
+            "撤回这次落地"
+        };
+        if !blocking.is_empty() {
+            sections.push(format!(
+                "可以用 aigit revert <落地提交> 逐一撤回列出的落地，再{again}。"
+            ));
+        } else {
+            sections.push(format!("处理这些文件的冲突后再{again}。"));
+        }
         err.data["detail"] = json!(sections.join("\n"));
     }
     err.data["blocking"] = json!(blocking);
@@ -220,13 +228,10 @@ fn find_blocking_commits(
     }
     let range = format!("{after}..{at_main}");
     let mut args = vec![
-        "log",
-        "-z",
+        "rev-list",
         "--topo-order",
         "--full-history",
-        "--ancestry-path",
-        "--no-merges",
-        "--format=%H%x1f%s%x1f%B",
+        "--simplify-merges",
         &range,
         "--",
     ];
@@ -238,16 +243,10 @@ fn find_blocking_commits(
         .run_env(&args, &[("GIT_LITERAL_PATHSPECS", "1")], None)?;
     let mut candidates: Vec<(String, String, String)> = Vec::new();
     let mut plain: Vec<Value> = Vec::new();
-    for rec in out.split('\0') {
-        let rec = rec.trim_start_matches(['\n', '\r']);
-        if rec.is_empty() {
-            continue;
-        }
-        let mut parts = rec.splitn(3, '\x1f');
-        let (Some(sha), Some(subject), Some(body)) = (parts.next(), parts.next(), parts.next())
-        else {
-            continue;
-        };
+    for sha in out.lines() {
+        let info = center.git.commit_info(sha)?;
+        let body = &info.message;
+        let subject = info.subject();
         if !git::trailers(body, trailers::REVERT).is_empty() {
             continue;
         }

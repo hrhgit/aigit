@@ -207,11 +207,66 @@ fn bare_center_text(r: &Value) -> String {
 }
 
 pub(crate) fn work_text(r: &Value) -> String {
+    text_of(r, false)
+}
+
+/// `aigit status`: the work report plus this directory's reverted landings.
+pub(crate) fn status_text(r: &Value) -> String {
+    text_of(r, true)
+}
+
+fn text_of(r: &Value, with_reverted: bool) -> String {
     if r["workdir"].is_null() {
         return bare_center_text(r);
     }
     let st = &r["status"];
     let mut lines = work_header_lines(r, st);
+    if with_reverted {
+        lines.extend(reverted_lines(r));
+    }
+    lines.extend(work_details(r));
+    lines.join("\n")
+}
+
+/// The listed reverted landings, newest revert first, and how many more
+/// there are when the list stops short of `reverted_total`.
+fn reverted_lines(r: &Value) -> Vec<String> {
+    let listed: Vec<&Value> = items(&r["reverted"]).collect();
+    if listed.is_empty() {
+        return vec![];
+    }
+    let mut lines = vec!["这个目录被撤回的落地（最新的撤回在前）：".to_string()];
+    for row in &listed {
+        let title = match s(&row["title"]).trim() {
+            "" => format!("落地 {}", short(&row["landing"])),
+            title => format!("“{title}”（落地 {}）", short(&row["landing"])),
+        };
+        let reason = match s(&row["reason"]).lines().next() {
+            Some(said) if row["default_reason"] != true && !said.trim().is_empty() => {
+                format!("：{said}")
+            }
+            _ => String::new(),
+        };
+        let files = paths(&row["files"]);
+        lines.push(format!(
+            "  {title} 被 {} 撤回{reason}。改到的文件：{files}",
+            short(&row["revert_commit"])
+        ));
+    }
+    let more = r["reverted_total"]
+        .as_u64()
+        .map_or(0, |total| total.saturating_sub(listed.len() as u64));
+    if more > 0 {
+        lines.push(format!(
+            "另有 {more} 次，用 aigit status --all-reverted 看全部。"
+        ));
+    }
+    lines
+}
+
+pub(super) fn work_details(r: &Value) -> Vec<String> {
+    let st = &r["status"];
+    let mut lines = Vec::new();
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
     if !unresolved.is_empty() {
         lines.push(format!(
@@ -260,13 +315,6 @@ pub(crate) fn work_text(r: &Value) -> String {
             lines.push(format!("当前版本已落地（主干 {}）。", short(&hit["main"])));
         }
     }
-    for rev in items(&r["reverted"]).filter(|rev| rev["landing"] != r["last_landed"]["main"]) {
-        lines.push(format!(
-            "落地 {} “{}”已撤回。",
-            short(&rev["landing"]),
-            s(&rev["title"])
-        ));
-    }
     match s(&r["closed"]) {
         "landed" => lines.push("这个改动已全部落地，已关闭。".to_string()),
         "empty" => lines.push("这个目录已经和主干一样，改动已关闭。".to_string()),
@@ -276,5 +324,5 @@ pub(crate) fn work_text(r: &Value) -> String {
     if has_alarm_section {
         lines.extend(crate::queue_text::alarm_lines(r, mirror_alarm));
     }
-    lines.join("\n")
+    lines
 }

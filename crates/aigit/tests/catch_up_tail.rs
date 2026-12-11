@@ -30,9 +30,11 @@ fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     assert_eq!(rev.code, 0, "{}", rev.out);
     lab.quiet(&repo, &["queue", "run"]);
 
-    // The base and the new main have the same tree. The local edit survives.
+    // An independent edit survives both the landing and its revert.
+    lab.write(&w1, "extra.txt", "mine\n");
     let synced = lab.quiet(&w1, &["sync"]);
-    assert_eq!(lab.line(&w1, "f.txt", 2), "v1");
+    assert_eq!(lab.line(&w1, "f.txt", 2), "2");
+    assert_eq!(lab.read(&w1, "extra.txt"), "mine\n");
     assert!(synced["closed"].is_null(), "{synced}");
     assert_eq!(synced["status"]["change"]["id"], c1.as_str(), "{synced}");
 
@@ -47,7 +49,8 @@ fn reverted_change_keeps_binding_without_forget_rebind_loop() {
     );
     assert_eq!(st_run.json["status"]["change"]["id"], c1.as_str());
     let text = lab.text(&w1, &["status"]);
-    assert!(text.contains("已撤回"), "{text}");
+    assert!(!text.contains("已撤回"), "{text}");
+    assert_eq!(st_run.json["reverted"][0]["change"], c1);
 
     // `abandon` closes `c1` cleanly.
     lab.ok(&w1, &["abandon"]);

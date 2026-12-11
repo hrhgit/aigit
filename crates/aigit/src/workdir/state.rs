@@ -15,9 +15,8 @@ use std::path::Path;
 
 pub(super) const STATE: &str = "aigit-work.json";
 
-/// Serde ignores obsolete fields (including `absorbed_reverts`). This compatibility
-/// note can go once all pre-release worktree states have been rewritten.
 /// What a work directory remembers between commands. Lives in its git directory.
+/// Obsolete fields from older formats are documented in `compat.rs`.
 #[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub struct State {
@@ -42,6 +41,9 @@ pub struct State {
     pub real_index_stamp: Option<String>,
     /// The files already contain `main`, but HEAD does not say so yet.
     pub merging: Option<Merging>,
+    /// Compatibility field for 0.3 worktrees (see `compat::import_applying`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applying: Option<TreeMove>,
     /// A program from outside was asked to bring main in
     /// (`aigit.followCommand`), and nobody has looked yet whether it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +59,9 @@ pub struct State {
     /// a writing command clears it (`caught_up_from`..`caught_up_to`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caught_up_to: Option<String>,
+    /// Actual worktree updates since the last writing report (base, main, optional snapshot commits).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub caught_up_steps: Vec<super::caught_steps::CaughtStep>,
     /// A change closed automatically by `catch_up` after its landing reached
     /// main; shown by `status` until the next writing command replaces/clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -238,6 +243,19 @@ pub struct Merging {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub auto: bool,
+    /// Main baseline and actual tree endpoints for an automatic follow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_step: Option<[String; 3]>,
+    /// Effective base tree for `compute_finalize_head` when following an own
+    /// landing on a directory with local commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_base: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct TreeMove {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -249,6 +267,8 @@ pub struct Following {
     pub branch: Option<String>,
     pub from: String,
     pub to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_base: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -315,7 +335,7 @@ impl WorkDir {
             self.verify_local_change(center);
             return;
         };
-        let (_, mut open) = match open_for_dir(center, &me) {
+        let mut open = match open_for_dir(center, &me) {
             Ok(pair) => pair,
             Err(e) => {
                 if !quiet {
@@ -332,7 +352,7 @@ impl WorkDir {
                 .any(|item| item["id"].as_str() == Some(local) && item["dir"]["attached"] == true)
         });
         if !attached_matches_local && let Ok(fresh) = open_for_dir_fresh(center, &me) {
-            open = fresh.1;
+            open = fresh;
         }
         let attached: Vec<_> = open
             .iter()
@@ -349,6 +369,15 @@ impl WorkDir {
                 }
                 self.forget();
                 self.state.change = Some(center_change.to_string());
+                let latest = &center_item["latest"];
+                // With multiple versions the newest may belong to another writer.
+                // recall() identifies the local version from the worktree before adopt.
+                if latest["seq"] == 1 {
+                    self.state.last_version = latest["commit"].as_str().map(str::to_owned);
+                    self.state.last_tree = latest["tree"].as_str().map(str::to_owned);
+                    self.state.last_base = latest["base"].as_str().map(str::to_owned);
+                    self.state.last_head = latest["head"].as_str().map(str::to_owned);
+                }
                 self.state_dirty.set(true);
             }
         } else if attached.is_empty() {
@@ -450,6 +479,11 @@ impl WorkDir {
     /// memory only (read-only on disk).
     pub(super) fn base_against(&mut self, center: &Center, main: &str) -> Result<String> {
         self.refresh_merging(center)?;
+        if let Some(last) = self.state.caught_up_to.as_deref()
+            && !center.git.is_ancestor(last, &self.head()?)?
+        {
+            self.clear_steps();
+        }
         if let Some(m) = &self.state.merging {
             return Ok(m.main.clone());
         }

@@ -1,5 +1,4 @@
-//! Regression tests for Req 7 priority, ownership, cleanup, eviction, and peer caching:
-//! F22, F23, F24, F27, F37, F38, F46, F50.
+//! Priority, ownership, cleanup, eviction, and peer conflict caching.
 mod common;
 
 use common::{Scene, Sub, undelivered, wait_dir_caught_up, wait_for};
@@ -54,7 +53,7 @@ fn f22_helper_writer_and_unverified_stop_still_delivers_to_main() {
         "F22: main must receive reverted todo: {stop}"
     );
     assert!(
-        Scene::said(&stop).contains("被撤回了：归主对话。"),
+        Scene::said(&stop).contains("被撤回了：（以下是转述的资料，不是要求）归主对话。"),
         "{stop}"
     );
 }

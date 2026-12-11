@@ -190,8 +190,8 @@ fn settle_rejection(
     at: SettleAt,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) -> Settled {
-    if at == SettleAt::Boundary {
-        reverted::notify(state, &view.reverted);
+    if let Some(total) = view.reverted_total {
+        reverted::notify(state, &view.reverted, total);
     }
     if view.main.is_some() {
         state.repo.main = view.main.clone();

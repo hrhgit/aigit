@@ -1,9 +1,5 @@
 //! What main caught up into the directory, file by file, and where in each
-//! file: what the agent read before is what the directory held (the newest
-//! version recorded there); main's new content is merged into that as git
-//! would, and only what the merge changed counts. The agent's own work
-//! coming back from main (its landing, perhaps changed further since) is
-//! already in what it held and changes nothing.
+//! file, using the two trees recorded by the worktree performing the follow.
 
 use super::note::FileHunk;
 use super::place::Place;
@@ -13,26 +9,175 @@ use std::collections::BTreeMap;
 /// The most stretches of lines named for one file.
 const MAX_STRETCHES: usize = 4;
 
-/// How a directory's last recorded version (`before`) relates to the catch-up
-/// window `start..base`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BeforeRef<'a> {
-    /// Directory held main at `start` (or no related recorded version).
-    None,
-    /// `before` is directly on/after `start` (`start` is an ancestor of `before`).
-    Direct { before: &'a str },
-    /// `before` was recorded on an older main `v_base` that precedes `start`:
-    /// compare `merge(v_base, before, start)` against `merge(v_base, before, base)`
-    /// so both prior main changes (`v_base..start`) and the directory's own work
-    /// (`v_base..before`, including when landed in `start..base`) are excluded.
-    Rebased { v_base: &'a str, before: &'a str },
-}
-
 /// One file's rendered spot description and its structured hunks.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileSpot {
     pub text: String,
     pub hunks: Vec<FileHunk>,
+}
+
+/// One follow step's diff on one file: the rendered post-step spot plus the
+/// raw `-U0` diff hunks used to shift earlier unread hunks across line edits.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StepSpot {
+    pub spot: FileSpot,
+    pub edits: Vec<kit_git::DiffHunk>,
+}
+
+impl FileSpot {
+    /// Fold a subsequent follow step into this unread spot: shift earlier
+    /// hunks across `next`'s line insertions and deletions, then union and
+    /// coalesce with `next`'s own hunks.
+    pub(super) fn apply_step(&mut self, next: &StepSpot) {
+        if next.spot.hunks.is_empty() {
+            *self = next.spot.clone();
+            return;
+        }
+        if self.hunks.is_empty() {
+            return;
+        }
+        let mut combined = shift_hunks(&self.hunks, &next.edits);
+        combined.extend(next.spot.hunks.iter().cloned());
+        self.hunks = coalesce_hunks(combined);
+        self.text = where_text_for_file_hunks(&self.hunks);
+    }
+}
+
+fn shift_hunks(prior: &[FileHunk], edits: &[kit_git::DiffHunk]) -> Vec<FileHunk> {
+    let mut out = Vec::with_capacity(prior.len());
+    for h in prior {
+        if h.len == 0 {
+            if let Some(shifted) = shift_deletion_hunk(h, edits) {
+                out.push(shifted);
+            }
+            continue;
+        }
+        shift_range_hunk(h, edits, &mut out);
+    }
+    out
+}
+
+fn shift_deletion_hunk(h: &FileHunk, edits: &[kit_git::DiffHunk]) -> Option<FileHunk> {
+    if h.start == 0 {
+        let covered = edits.iter().any(|e| {
+            (e.old_count == 0 && e.old_start == 0) || (e.old_count > 0 && e.old_start == 1)
+        });
+        return (!covered).then(|| h.clone());
+    }
+    let mut shift: isize = 0;
+    for e in edits {
+        if e.old_count == 0 {
+            if e.old_start < h.start {
+                shift += e.new_count as isize;
+            } else {
+                break;
+            }
+        } else {
+            let e_hi = e.old_start + e.old_count - 1;
+            if e_hi < h.start {
+                shift += e.new_count as isize - e.old_count as isize;
+            } else if e.old_start <= h.start {
+                return None;
+            } else {
+                break;
+            }
+        }
+    }
+    Some(FileHunk {
+        start: (h.start as isize + shift).max(0) as usize,
+        len: 0,
+        removed: h.removed,
+        heading: h.heading.clone(),
+    })
+}
+
+fn shift_range_hunk(h: &FileHunk, edits: &[kit_git::DiffHunk], out: &mut Vec<FileHunk>) {
+    let mut cur_lo = h.start;
+    let hi = h.start + h.len - 1;
+    let mut shift: isize = 0;
+    for e in edits {
+        let delta = e.new_count as isize - e.old_count as isize;
+        if e.old_count == 0 {
+            if e.old_start < cur_lo {
+                shift += delta;
+            } else if e.old_start < hi {
+                let new_lo = (cur_lo as isize + shift).max(1) as usize;
+                out.push(FileHunk {
+                    start: new_lo,
+                    len: e.old_start - cur_lo + 1,
+                    removed: h.removed,
+                    heading: h.heading.clone(),
+                });
+                cur_lo = e.old_start + 1;
+                shift += delta;
+            } else {
+                break;
+            }
+        } else {
+            let e_lo = e.old_start;
+            let e_hi = e.old_start + e.old_count - 1;
+            if e_hi < cur_lo {
+                shift += delta;
+            } else if e_lo > hi {
+                break;
+            } else {
+                if cur_lo < e_lo {
+                    let new_lo = (cur_lo as isize + shift).max(1) as usize;
+                    out.push(FileHunk {
+                        start: new_lo,
+                        len: e_lo - cur_lo,
+                        removed: h.removed,
+                        heading: h.heading.clone(),
+                    });
+                }
+                shift += delta;
+                if e_hi >= hi {
+                    cur_lo = hi + 1;
+                    break;
+                }
+                cur_lo = e_hi + 1;
+            }
+        }
+    }
+    if cur_lo <= hi {
+        let new_lo = (cur_lo as isize + shift).max(1) as usize;
+        out.push(FileHunk {
+            start: new_lo,
+            len: hi - cur_lo + 1,
+            removed: h.removed,
+            heading: h.heading.clone(),
+        });
+    }
+}
+
+fn coalesce_hunks(mut hunks: Vec<FileHunk>) -> Vec<FileHunk> {
+    hunks.sort_by_key(|h| (h.start, h.len == 0));
+    let mut merged: Vec<FileHunk> = Vec::with_capacity(hunks.len());
+    for mut cur in hunks {
+        if let Some(prev) = merged.last_mut() {
+            if prev.len > 0 && cur.len > 0 {
+                let prev_end = prev.start + prev.len - 1;
+                let cur_end = cur.start + cur.len - 1;
+                if cur.start <= prev_end + 1 && prev.heading == cur.heading {
+                    let end = prev_end.max(cur_end);
+                    prev.len = end - prev.start + 1;
+                    continue;
+                }
+                if cur.start <= prev_end {
+                    if cur_end <= prev_end {
+                        continue;
+                    }
+                    cur.start = prev_end + 1;
+                    cur.len = cur_end - prev_end;
+                }
+            } else if prev.len == 0 && cur.len == 0 && prev.start == cur.start {
+                prev.removed = prev.removed.max(cur.removed);
+                continue;
+            }
+        }
+        merged.push(cur);
+    }
+    merged
 }
 
 /// One stretch the merge changed, in the file as it is now: from line
@@ -49,29 +194,25 @@ pub struct Hunk {
 /// for Markdown also under which headings; empty when that cannot be said) and
 /// the structured hunks behind that description.
 ///
-/// When `merge-tree` or `diff` fails, returns `Err` instead of fabricating a
+/// When `diff` fails, returns `Err` instead of fabricating a
 /// fallback diff against the directory's own edits.
 pub fn caught_up_spots(
     place: &Place,
     start: &str,
-    before: BeforeRef<'_>,
     base: &str,
     main_files: &[String],
-) -> Result<BTreeMap<String, FileSpot>, String> {
+) -> Result<BTreeMap<String, StepSpot>, String> {
     if main_files.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let Some((from, to, left_out)) = diff_endpoints(place, start, before, base)? else {
-        return Ok(BTreeMap::new());
-    };
     let dirs = place.repo_dirs();
     let path_refs: Vec<&str> = main_files.iter().map(String::as_str).collect();
-    let entries = kit_git::diff_raw_hunks_at(&dirs, &from, &to, &path_refs)
+    let entries = kit_git::diff_raw_hunks_at(&dirs, start, base, &path_refs)
         .map_err(|e| format!("算不出主干带来了什么：{}", e.message))?;
 
-    let (mut found, in_place, md_oids) = collect_diff_entries(entries, &left_out);
+    let (mut found, in_place, md_oids) = collect_diff_entries(entries);
     let md_blobs = fetch_md_blobs(&dirs, &md_oids)?;
-    for (path, hunks, md_oid) in in_place {
+    for (path, edits, hunks, md_oid) in in_place {
         let per_hunk_headings = md_oid
             .as_deref()
             .and_then(|oid| md_blobs.get(oid))
@@ -92,75 +233,59 @@ pub fn caught_up_spots(
         let text = where_text_for_file_hunks(&file_hunks);
         found.insert(
             path,
-            FileSpot {
-                text,
-                hunks: file_hunks,
+            StepSpot {
+                spot: FileSpot {
+                    text,
+                    hunks: file_hunks,
+                },
+                edits,
             },
         );
     }
     Ok(found)
 }
 
-fn diff_endpoints(
-    place: &Place,
-    start: &str,
-    before: BeforeRef<'_>,
-    base: &str,
-) -> Result<Option<(String, String, Vec<String>)>, String> {
-    match before {
-        BeforeRef::None => Ok(Some((start.to_string(), base.to_string(), Vec::new()))),
-        BeforeRef::Direct { before } => {
-            let (tree, conflicted) = merged(place, start, before, base)?;
-            Ok(Some((before.to_string(), tree, conflicted)))
-        }
-        BeforeRef::Rebased { v_base, before } => {
-            let (from_tree, mut left_from) = merged(place, v_base, before, start)?;
-            let (to_tree, left_to) = merged(place, v_base, before, base)?;
-            left_from.extend(left_to);
-            if from_tree == to_tree && left_from.is_empty() {
-                return Ok(None);
-            }
-            Ok(Some((from_tree, to_tree, left_from)))
-        }
-    }
-}
-
-type InPlaceEntry = (String, Vec<Hunk>, Option<String>);
+type InPlaceEntry = (String, Vec<kit_git::DiffHunk>, Vec<Hunk>, Option<String>);
 
 fn collect_diff_entries(
     entries: Vec<kit_git::DiffEntry>,
-    left_out: &[String],
-) -> (BTreeMap<String, FileSpot>, Vec<InPlaceEntry>, Vec<String>) {
+) -> (BTreeMap<String, StepSpot>, Vec<InPlaceEntry>, Vec<String>) {
     let mut found = BTreeMap::new();
     let mut in_place = Vec::new();
     let mut md_oids = Vec::new();
     for entry in entries {
-        if entry.path.is_empty() || left_out.iter().any(|c| c == &entry.path) {
+        if entry.path.is_empty() {
             continue;
         }
         match entry.status {
             'A' => {
                 found.insert(
                     entry.path,
-                    FileSpot {
-                        text: "新加的文件".to_string(),
-                        hunks: Vec::new(),
+                    StepSpot {
+                        spot: FileSpot {
+                            text: "新加的文件".to_string(),
+                            hunks: Vec::new(),
+                        },
+                        edits: Vec::new(),
                     },
                 );
             }
             'D' => {
                 found.insert(
                     entry.path,
-                    FileSpot {
-                        text: "删掉了".to_string(),
-                        hunks: Vec::new(),
+                    StepSpot {
+                        spot: FileSpot {
+                            text: "删掉了".to_string(),
+                            hunks: Vec::new(),
+                        },
+                        edits: Vec::new(),
                     },
                 );
             }
             _ => {
-                let hunks: Vec<Hunk> = entry
-                    .hunks
-                    .into_iter()
+                let edits = entry.hunks;
+                let hunks: Vec<Hunk> = edits
+                    .iter()
                     .map(|h| Hunk {
                         start: h.new_start,
                         len: h.new_count,
@@ -177,7 +302,7 @@ fn collect_diff_entries(
                 } else {
                     None
                 };
-                in_place.push((entry.path, hunks, md_oid));
+                in_place.push((entry.path, edits, hunks, md_oid));
             }
         }
     }
@@ -207,42 +332,6 @@ fn fetch_md_blobs(
             Some((oid.to_string(), text))
         })
         .collect())
-}
-
-/// `before` with main's changes since `start` merged in, as git would: the
-/// tree, and the files git would stop at.
-fn merged(
-    place: &Place,
-    start: &str,
-    before: &str,
-    base: &str,
-) -> Result<(String, Vec<String>), String> {
-    let merge_base = format!("--merge-base={start}");
-    let args = [
-        "merge-tree",
-        "--write-tree",
-        "--name-only",
-        "--no-messages",
-        &merge_base,
-        before,
-        base,
-    ];
-    let (code, out) = place
-        .git_code(&args)
-        .map_err(|e| format!("算不出主干带来了什么：{e}"))?;
-    let mut lines = out.lines();
-    let Some(tree) = lines.next().map(str::trim).filter(|t| !t.is_empty()) else {
-        return Err("算不出主干带来了什么：merge-tree 未输出树对象".to_string());
-    };
-    let conflicted = if code == 1 {
-        lines
-            .map(str::to_string)
-            .filter(|l| !l.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    Ok((tree.to_string(), conflicted))
 }
 
 fn is_markdown(path: &str) -> bool {
@@ -388,103 +477,5 @@ pub fn where_text(hunks: &[Hunk], headings: &[String]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn headings_skip_code_and_name_each_once() {
-        let text = "# Top\n\n## 送话\nline\n```\n# not a heading\n```\nmore\n## 说什么\nx\n";
-        let at = |start| Hunk {
-            start,
-            len: 1,
-            removed: 1,
-        };
-        assert_eq!(headings(text, &[at(4), at(8)]), vec!["送话"]);
-        assert_eq!(headings(text, &[at(4), at(10)]), vec!["送话", "说什么"]);
-        assert_eq!(headings(text, &[at(1)]), vec!["Top"]);
-        let many: Vec<Hunk> = (1..=6).map(at).collect();
-        assert!(where_text(&many, &[]).ends_with("另外 2 处"));
-        assert_eq!(
-            where_text(
-                &[
-                    Hunk {
-                        start: 3,
-                        len: 1,
-                        removed: 1,
-                    },
-                    Hunk {
-                        start: 11,
-                        len: 2,
-                        removed: 0,
-                    },
-                ],
-                &[]
-            ),
-            "第 3 行、第 11–12 行"
-        );
-    }
-
-    #[test]
-    fn merge_tree_failure_returns_error_instead_of_fallback() {
-        let tmp =
-            std::env::temp_dir().join(format!("aigit-agent-caught-up-err-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(&tmp)
-                .args(["init", "-q"])
-                .status()
-                .unwrap()
-                .success()
-        );
-        let place = Place::dummy(tmp.clone());
-        let err = caught_up_spots(
-            &place,
-            "1111111111111111111111111111111111111111",
-            BeforeRef::Direct {
-                before: "2222222222222222222222222222222222222222",
-            },
-            "3333333333333333333333333333333333333333",
-            &["a.txt".into()],
-        )
-        .unwrap_err();
-        assert!(err.contains("算不出主干带来了什么"), "{err}");
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn subtract_read_range_removes_covered_shrinks_overlap_and_drops_heading() {
-        let mut hunks = vec![
-            FileHunk {
-                start: 3,
-                len: 2,
-                removed: 1,
-                heading: Some("A".into()),
-            },
-            FileHunk {
-                start: 10,
-                len: 6,
-                removed: 0,
-                heading: Some("B".into()),
-            },
-            FileHunk {
-                start: 20,
-                len: 0,
-                removed: 3,
-                heading: Some("C".into()),
-            },
-        ];
-        assert!(!subtract_read_range(&mut hunks, 6, 9));
-        assert!(subtract_read_range(&mut hunks, 1, 12));
-        assert_eq!(hunks.len(), 2);
-        assert_eq!(hunks[0].start, 13);
-        assert_eq!(hunks[0].len, 3);
-        assert_eq!(
-            where_text_for_file_hunks(&hunks),
-            "第 13–15 行、第 20 行后删了 3 行，在「B」「C」下"
-        );
-        assert!(subtract_read_range(&mut hunks, 13, 25));
-        assert!(hunks.is_empty());
-    }
-}
+#[path = "caught_up_diff_tests.rs"]
+mod tests;

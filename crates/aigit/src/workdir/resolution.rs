@@ -1,4 +1,4 @@
-//! Extract conflict resolutions from a worktree without committing unrelated edits.
+//! Extract separable conflict edits, taking the full resolved path when necessary.
 use crate::center::Center;
 use aigit_core::error::{Error, Result, err};
 use aigit_core::{ExistingEntry, Git, Merge, TreeEdit, TreeEditor, TreeMode};
@@ -65,28 +65,19 @@ fn marker_regions(lines: &[&[u8]]) -> Vec<Range<usize>> {
     regions
 }
 
-/// Keep original bytes between marker blocks. If a single edit straddles a
-/// boundary Git cannot identify which part was meant for the commit.
+/// Keep only edits inside marker blocks when they can be separated. Binary
+/// content and edits crossing a block boundary take the whole resolved file.
 fn resolve_blob(
     git: &Git,
-    path: &str,
     marked: &str,
     resolved: &str,
     data: &BTreeMap<String, Vec<u8>>,
 ) -> Result<String> {
-    let ambiguous = || {
-        Error::new(
-            "conflict",
-            format!(
-                "无法分开 {path} 的冲突解法和工作区修改，请先用 git 提交该文件要保留的解法，再运行 aigit sync。"
-            ),
-        )
-    };
     let lines: Vec<_> = data[marked].split_inclusive(|b| *b == b'\n').collect();
     let new_lines: Vec<_> = data[resolved].split_inclusive(|b| *b == b'\n').collect();
     let regions = marker_regions(&lines);
-    if regions.is_empty() {
-        return Err(ambiguous());
+    if regions.is_empty() || data[marked].contains(&0) || data[resolved].contains(&0) {
+        return Ok(resolved.to_string());
     }
     let diff = git.exec_bytes(
         &[
@@ -122,13 +113,15 @@ fn resolve_blob(
         let old = line_range(old).ok_or_else(malformed)?;
         let new = line_range(new).ok_or_else(malformed)?;
         if !regions.iter().any(|r| {
-            r.start <= old.start && old.end <= r.end && (!old.is_empty() || old.start < r.end)
+            r.start <= old.start
+                && old.end <= r.end
+                && (!old.is_empty() || (r.start < old.start && old.start < r.end))
         }) {
             if regions
                 .iter()
                 .any(|r| old.start < r.end && r.start < old.end)
             {
-                return Err(ambiguous());
+                return Ok(resolved.to_string());
             }
             continue;
         }
@@ -146,14 +139,81 @@ fn resolve_blob(
     git.write_blob_bytes(&output)
 }
 
+/// Expand `merge-tree`'s `<path>~<object>` directory/file collision entries so
+/// both the relocated file and the colliding directory root are replaced together.
+fn expand_conflicts(
+    editor: &mut TreeEditor<'_>,
+    tree: &str,
+    raw: Vec<String>,
+) -> Result<BTreeSet<String>> {
+    let mut conflicts: BTreeSet<_> = raw.into_iter().collect();
+    let mut roots = BTreeSet::new();
+    for path in &conflicts {
+        if let Some((root, suffix)) = path.rsplit_once('~')
+            && suffix.len() >= 7
+            && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(
+                editor.lookup(tree, root.as_bytes())?,
+                Some(ExistingEntry::Dir { .. })
+            )
+        {
+            roots.insert(root.to_owned());
+        }
+    }
+    conflicts.retain(|p| !p.match_indices('/').any(|(i, _)| roots.contains(&p[..i])));
+    conflicts.extend(roots);
+    Ok(conflicts)
+}
+
+fn entry_edit(
+    center: &Center,
+    editor: &mut TreeEditor<'_>,
+    entry: Option<ExistingEntry>,
+) -> Result<TreeEdit> {
+    Ok(match entry {
+        Some(ExistingEntry::File { mode, oid }) => TreeEdit::Set { mode, oid },
+        Some(ExistingEntry::Dir { oid }) => {
+            let mut entries = Vec::new();
+            for p in center.git.changed_paths(&center.git.empty_tree()?, &oid)? {
+                if let Some(ExistingEntry::File { mode, oid }) =
+                    editor.lookup(&oid, p.as_bytes())?
+                {
+                    entries.push((p.into_bytes(), mode, oid));
+                }
+            }
+            TreeEdit::ReplaceDir(entries)
+        }
+        None => TreeEdit::Remove,
+    })
+}
+
+/// Keep every cleanly merged path in `merged.tree` and revert only conflicting
+/// paths (including relocated dir/file collisions) back to `fallback`.
+pub(super) fn keep_clean_paths(center: &Center, merged: Merge, fallback: &str) -> Result<String> {
+    if merged.clean() {
+        return Ok(merged.tree);
+    }
+    let mut editor = TreeEditor::new(&center.git);
+    let conflicts = expand_conflicts(&mut editor, &merged.tree, merged.conflicts)?;
+    let mut edits = Vec::new();
+    for path in conflicts {
+        let entry = editor.lookup(fallback, path.as_bytes())?;
+        let edit = entry_edit(center, &mut editor, entry)?;
+        edits.push((path.into_bytes(), edit));
+    }
+    editor.apply(&merged.tree, &edits)
+}
+
 pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Result<String> {
     if merged.clean() {
         return Ok(merged.tree);
     }
     let mut editor = TreeEditor::new(&center.git);
     let mut ids = BTreeSet::new();
+    let mut edits = Vec::new();
     let mut paths = Vec::new();
-    for path in merged.conflicts {
+    let conflicts = expand_conflicts(&mut editor, &merged.tree, merged.conflicts)?;
+    for path in conflicts {
         let file = |e| match e {
             Some(ExistingEntry::File {
                 mode: mode @ (TreeMode::Blob | TreeMode::BlobExecutable),
@@ -162,21 +222,23 @@ pub(super) fn resolved_tree(center: &Center, merged: Merge, work: &str) -> Resul
             _ => None,
         };
         let marked = file(editor.lookup(&merged.tree, path.as_bytes())?);
-        let resolved = file(editor.lookup(work, path.as_bytes())?);
-        let (Some((mode, marked)), Some((_, resolved))) = (marked, resolved) else {
-            return err(
-                "conflict",
-                format!("请用 git 提交 {path} 的删除、改名或类型冲突解法，再运行 aigit sync。"),
-            );
+        let entry = editor.lookup(work, path.as_bytes())?;
+        let resolved = file(entry.clone());
+        let (Some((_, marked)), Some((mode, resolved))) = (marked, resolved) else {
+            let edit = entry_edit(center, &mut editor, entry)?;
+            edits.push((path.into_bytes(), edit));
+            continue;
         };
         ids.insert(marked.clone());
         ids.insert(resolved.clone());
         paths.push((path, mode, marked, resolved));
     }
+    if paths.is_empty() {
+        return editor.apply(&merged.tree, &edits);
+    }
     let data = blobs(&center.git, &ids)?;
-    let mut edits = Vec::new();
     for (path, mode, marked, resolved) in paths {
-        let oid = resolve_blob(&center.git, &path, &marked, &resolved, &data)?;
+        let oid = resolve_blob(&center.git, &marked, &resolved, &data)?;
         edits.push((path.into_bytes(), TreeEdit::Set { mode, oid }));
     }
     editor.apply(&merged.tree, &edits)

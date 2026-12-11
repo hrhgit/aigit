@@ -254,5 +254,7 @@ fn r17_rejection_lists_descendants_including_remote_landings() {
         json!([{"commit":remote,"change":"aabbccdd","title":"remote change"}]),
         "{data}"
     );
-    assert!(data["blocking_commits"].is_null(), "{data}");
+    let plain = data["blocking_commits"].as_array().unwrap();
+    assert!(plain.iter().any(|v| v["commit"] == parallel));
+    assert!(plain.iter().any(|v| v["commit"] == merged));
 }

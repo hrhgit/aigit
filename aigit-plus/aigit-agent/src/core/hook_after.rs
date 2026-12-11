@@ -126,7 +126,7 @@ pub(super) fn after_tool(
     let observed_head = head
         .or_else(|| snap.as_ref().and_then(|s| s.head.clone()))
         .or_else(|| fast_head.clone());
-    let boundary_files = maybe_land_after_tool(
+    let commit_boundary = maybe_land_after_tool(
         call,
         state,
         &actor,
@@ -139,12 +139,12 @@ pub(super) fn after_tool(
         freed,
         || Config::load_for(&call.place),
     );
+    // Landing may have followed main first (`missed_landing`): `snap` is then
+    // the status after following, and its `HEAD` is newer than the one seen
+    // after the tool.
+    let observed_head = snap.as_ref().and_then(|s| s.head.clone()).or(observed_head);
     if let Some(snap) = &snap {
-        record::observe(
-            state,
-            snap,
-            observed_head.clone().or_else(|| snap.head.clone()),
-        );
+        record::observe(state, snap, observed_head.clone());
     } else if let Some(h) = &observed_head {
         state.repo.head = Some(h.clone());
     }
@@ -156,7 +156,7 @@ pub(super) fn after_tool(
         state,
         &agent,
         &step.files,
-        &boundary_files,
+        commit_boundary,
         &reads,
         &read_ranges,
         main_warnings,
@@ -180,7 +180,7 @@ fn deliver_after_tool(
     state: &mut DirState,
     agent: &str,
     step_files: &[String],
-    boundary_files: &[String],
+    commit_boundary: bool,
     reads: &[String],
     read_ranges: &[(String, usize, usize)],
     main_warnings: &[String],
@@ -188,25 +188,15 @@ fn deliver_after_tool(
     for warn in main_warnings {
         state.queue_unattached_note(agent, warn.clone());
     }
-    let combined: Vec<String>;
-    let changed = if boundary_files.is_empty() {
-        step_files
-    } else {
-        combined = step_files
-            .iter()
-            .chain(boundary_files.iter())
-            .cloned()
-            .collect();
-        combined.as_slice()
-    };
     deliver::say_read(
         state,
         call.host,
         call.event,
         agent,
-        changed,
+        step_files,
         reads,
         read_ranges,
+        commit_boundary,
         || Config::load_for(&call.place).wait,
     )
 }

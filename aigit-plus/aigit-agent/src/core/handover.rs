@@ -1,7 +1,7 @@
 //! Turning undelivered todos into a continuation request at turn end, or picking
 //! and marking them in-flight when waking an idle session.
 
-use super::deliver::{compose, stale_suffix};
+use super::deliver::stale_suffix;
 use super::premise::Wait;
 use super::run::now;
 use super::state::DirState;
@@ -27,31 +27,26 @@ pub fn pick_todos(
     wait: Wait,
     at: u64,
 ) -> Option<(Vec<usize>, String)> {
-    let picked: Vec<usize> = state
-        .inbox
-        .notes
-        .iter()
-        .enumerate()
-        .filter(|(_, w)| {
-            w.todo
-                && !w.finished()
-                && mine(w.owner.as_deref())
-                && !w.is_waking(at)
-                && !state.is_unconfirmed(w, wait, at)
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let mut picked = Vec::new();
+    let mut message = super::texts::Message::default();
+    for (i, w) in state.inbox.notes.iter().enumerate() {
+        if !w.todo
+            || w.finished()
+            || !mine(w.owner.as_deref())
+            || w.is_waking(at)
+            || state.is_unconfirmed(w, wait, at)
+        {
+            continue;
+        }
+        if !super::deliver::add_note(&mut message, w, &[], stale_suffix(state, w)) {
+            break;
+        }
+        picked.push(i);
+    }
     if picked.is_empty() {
         return None;
     }
-    let text = compose(picked.iter().map(|&i| {
-        (
-            &state.inbox.notes[i],
-            [].as_slice(),
-            stale_suffix(state, &state.inbox.notes[i]),
-        )
-    }))
-    .text();
+    let text = message.text();
     Some((picked, text))
 }
 
@@ -144,9 +139,13 @@ pub fn hand_over(
 /// When `TurnEnd` could not deliver an unfinished todo (e.g. `dsh turn/end`,
 /// Claude `StopFailure`, Codex `Interrupt`, Agy failed `Stop`, or `continued`),
 /// mark it `due_next_turn` so the next turn start / before-model delivers it (Req 6, F21).
-pub fn mark_due_next_turn(state: &mut DirState, mine: impl Fn(Option<&str>) -> bool) {
+pub fn mark_due_next_turn(
+    state: &mut DirState,
+    mine: impl Fn(Option<&str>) -> bool,
+    background: bool,
+) {
     for w in &mut state.inbox.notes {
-        if w.todo && !w.finished() && mine(w.owner.as_deref()) {
+        if w.todo && !w.finished() && mine(w.owner.as_deref()) && !background {
             w.due_next_turn = true;
         }
     }

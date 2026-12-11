@@ -12,13 +12,13 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 - `aigit sync`：记下当前版本；主干有新内容就并进工作目录；报告冲突。并入时文件有冲突就什么都不改，只报告；要在文件里看到冲突标记来解，跑 `aigit merge`，解完再跑 `sync`（只跑 `publish` 也会把已解完的并入收尾，把 HEAD 和索引跟上；还没收尾时 `status` 的 `merging` 字段和文字都会提示）。
 - `aigit land`：`sync`，然后请求把当前版本落地，等结果。
 
-什么时候跑 `sync`、`publish` 不归内核管。接入 agent 的做法是在它的 hook 里调：每次改完文件调 `publish`，每轮结束调 `sync`。
+什么时候跑 `sync`、`publish` 不归内核管。接入 agent 的做法是在它的 hook 里调：每次改完文件调 `publish`，每轮结束调 `publish --catch-up`。
 
 `aigit publish --path <路径>` 可以写多次。相对路径相对于运行命令的目录；用了 `-C` 时，就是 `-C` 指定的目录（先按真实目录解析，和 `git -C` 一致）。绝对路径可以写工作目录里的位置。路径换一种写法、指的还是工作目录里面时照样认得：经过符号链接到达的，按实际位置算；路径末尾写了 `/` 或 `/.`（或 `.`）时按目录穿越展开末尾的符号链接；在不分大小写的文件系统上（Windows），盘符、目录名、文件名的大小写和磁盘上不一样的，按磁盘上的名字算。目录表示它下面的全部内容。路径按字面传给 git，不展开通配符；带换行和非 UTF-8 路径经 NUL 分隔的标准输入传给 git。解析路径时中间每一段都必须是真实目录（不做词法 `..` 抵消，`real/a.txt/..`、`real/a.txt/child.txt`、`missing/../f.txt` 一律拒绝），也不能指向或穿过 `.git`（含经符号链接进入 `.git`）；路径落在工作目录外、不合法、或指向整个被 git 忽略的目录时直接报 `path` 拒绝，绝不退回全扫。直接说到 `.gitignore` 或 `.gitattributes` 时完整扫描，因为它们会影响同级其他未列出的路径。
 
 调用者保证上次记下的版本之后，只有这些路径发生变化。没有说到的改动不进这次版本。全量快照、目录 `--path`、单文件 `--path` 和 `followCommand` 核对走同一个快照入口（`snapshot_scope`）：新命中忽略规则（`.gitignore`、`.git/info/exclude`、`core.excludesFile`）的未跟踪已缓存文件一律剔除，不会泄漏进版本（已在 `HEAD` 跟踪的文件由内置 git 库进程内短路，不额外起 `ls-files` 或 `check-ignore`）。要是路径在文件和目录之间变化，给出这个位置即可；改名要给新旧两个路径。工作目录和上一版树里都没有的合法路径、或不在上一版树里的新增被忽略单文件路径，退回完整扫描。
 
-只看指定路径前，`aigit-work.json` 里的 `index_tree`、`index_head`、`index_base` 必须分别和上次成功记下的版本树、当前 HEAD、当前基线对上，改动必须已有版本，`aigit-index` 也必须存在。缺少任一项就完整扫描。首次发布没有可用的基线，也完整扫描。完整扫描、`sync`、`merge`、`land`、`abandon` 和自动并入都会清掉这份信任记录；`publish`（无论完整扫描还是只看路径）在版本被中心收下且树和版本树相同后都会重新记下这份信任记录，供后续 `publish --path` 复用。`status` 不扫描、不动 aigit 的索引，也不写 `aigit-work.json`。只看路径的发布在编辑树或改索引前先清掉信任记录。
+只看指定路径前，`aigit-work.json` 里的 `index_tree`、`index_head`、`index_base` 必须分别和上次成功记下的版本树、当前 HEAD、当前基线对上，改动必须已有版本，`aigit-index` 也必须存在。缺少任一项就完整扫描。首次发布没有可用的基线，也完整扫描。完整扫描、`sync`、`merge`、`land`、`abandon` 和自动并入都会清掉这份信任记录；`publish`（无论完整扫描还是只看路径）在版本被中心收下且树和版本树相同后都会重新记下这份信任记录，供后续 `publish --path` 复用。读取状态本身不做快照、也不写 `aigit-work.json`；命令准备阶段可能对齐 `main` 分支（`mirror::align`），打开目录时补完中断的写盘记录（`WriteStep`）。只看路径的发布在编辑树或改索引前先清掉信任记录。
 
 全量快照、`--path .` 和 `followCommand` 核对先写入临时私有索引（`aigit-index.tmp.<pid>`），完成 `add -A`、同步真实索引里强制跟踪的被忽略路径、新忽略清理与写树并再次核对工作树仍在后，才原子改名覆盖 `aigit-index`；中途工作树消失或卸载直接报 `worktree_missing`，不留半截或脏索引。`publish --path`（非 `.`）在信任条件满足时基于上一版树（`last_tree`）直接沿改到的路径编辑那几层目录树对象，不拷贝、不读也不改写 `aigit-index`；无 `.gitattributes`、`core.autocrlf`、`core.eol` 且有内置 git 库时，已跟踪单文件的 blob 与树编辑全在进程内完成，不起 git 进程（无库模式按层走 `ls-tree -z` 与 `mktree --missing -z`，同样不碰私有索引）。被忽略规则匹配的路径算不算已跟踪，加的方向以用户的真实索引（`<gitdir>/index`）为准：全量扫描在 `add -A` 之后，把真实索引里已跟踪、命中忽略规则、私有索引里还没有、且在工作树里存在的路径用 `git add -f` 带进私有索引（通过 `aigit-work.json` 里的 `real_index_stamp` 记下上次核对时真实索引的指纹，真实索引未变时跳过，不额外起 git 进程）；`publish --path` 给到的路径在真实索引里已跟踪时同样按已跟踪文件纳入，真实索引里没有的被忽略路径照旧不带。删的方向不按真实索引同步删除：私有索引里有、真实索引里没有的被忽略路径，也可能是刚从主干并进来、真实索引还没跟上的文件，照真实索引删会把别人落地的文件从主干删掉；因此已在 `HEAD` 跟踪的被忽略文件只执行 `git rm --cached` 而不提交时仍留在私有索引里，要它不再被跟踪可以提交这次 `git rm --cached`（离开 `HEAD` 和真实索引后会被新忽略清理自动剔除，本地文件留在原地），或者直接把工作树里的文件删掉或挪走；尚未进 `HEAD`、只在真实索引里 `git add -f` 过的文件在 `git rm --cached` 后会由新忽略清理剔除。
 
@@ -35,9 +35,9 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 
 ## 工作目录自己记的
 
-存在这个 worktree 的 git 目录里（`aigit-work.json`），不在工作文件里，只存中心不知道的事：上次记下的版本（`last_version`/`last_tree`/`last_base`/`last_head`）、索引可信三元组（`index_tree`/`index_head`/`index_base`）、已核对真实索引指纹（`real_index_stamp`）、未走完的跟随/并入和冲突文件（`following`/`merging`/`unresolved`）、事件游标 `cursor`、`caught_up_from`/`caught_up_to`、`last_landed`、`catch_up_error`（连同出错时的主干 `catch_up_error_main`）、`aigit new <标题>` 尚未发第一版前暂存的 `next_title`，以及本地绑定的改动号 `change`（只是中心 `changes.attached` 的缓存）。**标题和标签不再存本地**：要用时直接从中心读，`--title`/`--label` 直接交给 `publish`。
+存在这个 worktree 的 git 目录里（`aigit-work.json`），不在工作文件里，只存中心不知道的事：上次记下的版本（`last_version`/`last_tree`/`last_base`/`last_head`）、索引可信三元组（`index_tree`/`index_head`/`index_base`）、已核对真实索引指纹（`real_index_stamp`）、未走完的跟随/并入和冲突文件（`following`/`merging`/`unresolved`）、事件游标 `cursor`、`caught_up_from`/`caught_up_to` 和最近 20 步 `caught_up_steps`（提交号，工作树不同于提交树时另记快照提交）、`last_landed`、`catch_up_error`（连同出错时的主干 `catch_up_error_main`）、`aigit new <标题>` 尚未发第一版前暂存的 `next_title`，以及本地绑定的改动号 `change`（只是中心 `changes.attached` 的缓存）。**标题和标签不再存本地**：要用时直接从中心读，`--title`/`--label` 直接交给 `publish`。
 
-`WorkDir::load` 时只在一处和中心对齐绑定（查本机本目录所有开着的改动，缓存与本地绑定不一致时现查内核复核；绝不顺手发关闭请求），之后本条命令里都信它；发布中途撞上 `closed` 只在 `WorkDir::publish` 的有界循环（最多 8 轮）里清绑定并按新改动重发一次。`aigit status` 不写 `aigit-work.json`（绑定对齐、过时 `merging`/`unresolved` 清理、`last_landed`、`catch_up_error` 和 `reverted` 状态均在内存里现算，并全程持有目录锁避免读到撕裂快照），且顶层 `main`/`base`/`behind` 与 `status`/`mirror` 共享同一次主干快照。一个目录同一时刻只运行一条 aigit 命令（文件锁）；`land` 等结果的时候把锁放开。“事件读到第几号”只有 `sync` 和 `land` 往前挪：`status` 和 `publish` 给出那之后的新事件，不当成已经看过；被同一改动后来的条目接替了的被拒不再当新消息给出。
+`WorkDir::load` 时只在一处和中心对齐绑定（查本机本目录所有开着的改动，缓存与本地绑定不一致时现查内核复核；绝不顺手发关闭请求），之后本条命令里都信它；发布中途撞上 `closed` 只在 `WorkDir::publish` 的有界循环（最多 8 轮）里清绑定并按新改动重发一次。`aigit status` 在准备阶段对齐 `main` 分支、打开目录时补完中断的写盘记录，随后只读计算状态（绑定对齐、过时 `merging`/`unresolved` 与 `caught_up_steps` 清理、`last_landed`、`catch_up_error` 和 `reverted` 均在内存里现算，不写 `aigit-work.json`，并全程持有目录锁避免读到撕裂快照），且顶层 `main`/`base`/`behind` 与 `status`/`mirror` 共享同一次主干快照。一个目录同一时刻只运行一条 aigit 命令（文件锁）；`land` 等结果的时候把锁放开。“事件读到第几号”只有 `sync` 和 `land` 往前挪：`status` 和 `publish` 给出那之后的新事件，不当成已经看过；被同一改动后来的条目接替了的被拒不再当新消息给出。
 
 **发布记下了、这个目录没来得及记（或丢了 `aigit-work.json`）。** 进程在中心收下版本之后、写这份记录之前死掉，或状态文件缺失时，下一条写的命令这样认：
 
@@ -46,9 +46,11 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 
 ## 改动什么时候开始和结束
 
-目录里的内容和基线不一样，第一次 `sync` 或 `publish` 时就开始一个改动，号是随机生成的。目录的内容和主干完全一样时，这个改动自动关闭（已全部落地，或者改回去了）。所有把目录带到主干的路径（`sync`、`publish`、`catch_up`、`settle_follow`、`settle_in_progress` 的 `merging` 收尾、`after_main_checkout_ff`）在基线移到主干**之后**都走同一条收尾（`reached_main`）：确认目录停在主干最新提交上、没有并到一半的、文件和主干一模一样、最新一版是这个目录记的，且改动不在排着的条目集合（`workdir::IN_LINE`：`queued`、`waiting`）里；关的原因是 `landed`（有还算数的落地）或者 `empty`，自动追平关掉时同时记 `last_landed`。撤回落地后，目录仍挂着的改动照常发布和收尾。没有目录挂着的本机重开改动由 `close_gone` 关成 `reverted`。关闭带 `expect.queued: false`，有人已经把改动重新排队就保留。`status --json` 和 `dirs --status --json` 从同一份落地历史给出 `reverted`，包括 `landing`、`revert_commit`、`change`、`version`、`title`、`reason` 和 `files`。只用 `publish` 和排入落地、从不运行 `sync` 的目录（`aigit-agent` 就是这样），落地后由排队的后台程序带着跟上主干时直接关掉，不会留在 `aigit ls` 里；有排着的条目阻止自动关时，`sync` 与 `publish` 走同一空版本守卫，不再记和基线一样的空版本。`aigit new` 把现在的内容另算一个改动；`aigit close` 关掉改动、文件不动；改动被别处关掉后，这个目录里还剩的不同内容算一个新改动。
+目录里的内容和基线不一样，第一次 `sync` 或 `publish` 时就开始一个改动，号是随机生成的。目录的内容和主干完全一样时，这个改动自动关闭（已全部落地，或者改回去了）。所有把目录带到主干的路径（`sync`、`publish`、`catch_up`、`settle_follow`、`settle_in_progress` 的 `merging` 收尾、`after_main_checkout_ff`）在基线移到主干**之后**都走同一条收尾（`reached_main`）：确认目录停在主干最新提交上、没有并到一半的、文件和主干一模一样、最新一版是这个目录记的，且改动不在排着的条目集合（`workdir::IN_LINE`：`queued`、`waiting`、`running`）里；关的原因是 `landed`（有还算数的落地）或者 `empty`，自动追平关掉时同时记 `last_landed`。撤回落地后，目录仍挂着的改动照常发布和收尾。没有目录挂着的本机改动按下文的落地状态关闭。
 
-**目录没了，它的改动就结束。** 改动由发它的那一端结束：工作目录发布版本时把工作目录信息（`machine`、`path`、`git_dir` 和目录号 `aigit-dir-id`）随 `publish` 交给内核，由内核原子记在 `changes` 表里（只存这一份，不再另写 `meta`）。这几项是字符串，类型不对的请求报 `usage`。**哪个目录在做哪个改动只看一条记录：`changes.attached`。** 带 `dir` 的 `publish` 把它记成“这个目录在做”，改动不管为什么关掉，都在关它的同一次写里清掉。工作树在不在全仓走同一个判定（`worktree::locate`）：根是目录且根下 `.git` 指回对应的 git 目录才算 `Live`；未锁定的工作树目录已不存在（`NotFound`，含 `git worktree remove` 或直接删除目录）算 `Gone`，没有排着的 `land` 条目时直接把改动关掉（原因 `gone`）；用 `git worktree lock` 锁住、遇到 `EACCES`/`ENOTCONN` 读不了或路径非 UTF-8 时算 `Unreachable`，不关改动、不清冲突标记，跳过并提示一句。所有对工作目录跑的 git 命令都带上它自己的 `GIT_DIR`/`GIT_WORK_TREE`（或 `--git-dir`），不沿父目录逃逸到外层仓库。每条普通命令开头查一次本机开着的改动（含不挂着的重开改动，并复用到本条命令的绑定对齐；`aigit request` 原样转发，不顺手查）；来自别的机器的改动由发它的那台机器结束。状态文件缺失或损坏时按同一条记录找回改动。
+**目录没了，它的改动就结束。** 改动由发它的那一端结束：工作目录发布版本时把工作目录信息（`machine`、`path`、`git_dir` 和目录号 `aigit-dir-id`）随 `publish` 交给内核，由内核原子记在 `changes` 表里（只存这一份，不再另写 `meta`）。这几项是字符串，类型不对的请求报 `usage`。**哪个目录在做哪个改动只看一条记录：`changes.attached`。** 带 `dir` 的 `publish` 把它记成“这个目录在做”，改动不管为什么关掉，都在关它的同一次写里清掉。工作树在不在全仓走同一个判定（`worktree::locate`）：根是目录且根下 `.git` 指回对应的 git 目录才算 `Live`；未锁定的工作树目录已不存在（`NotFound`，含 `git worktree remove` 或直接删除目录）算 `Gone`，没有排着的 `land` 条目时直接把改动关掉（原因 `gone`）；用 `git worktree lock` 锁住、遇到 `EACCES`/`ENOTCONN` 读不了或路径非 UTF-8 时算 `Unreachable`，不关改动、不清冲突标记，跳过并提示一句。所有对工作目录跑的 git 命令都带上它自己的 `GIT_DIR`/`GIT_WORK_TREE`（或 `--git-dir`），不沿父目录逃逸到外层仓库。每条普通命令开头和收尾都检查本机开着的改动（含不挂着的重开改动，并复用到本条命令的绑定对齐；`aigit request` 原样转发，不顺手查）；来自别的机器的改动由发它的那台机器结束。状态文件缺失或损坏时按同一条记录找回改动。
+
+本机打开的改动没有目录挂着、最后一条落地请求也没有在等、排队或运行时，命令行检查还有没有生效的落地，有就关成 `landed`，没有就关成 `reverted`。查询与关闭之间若重排并当场落成，关闭原因可能仍写成 `reverted`。清理出错只记警告。
 
 `aigit abandon` 先请中心关掉改动（取消它排着的 `land` 条目），再存备份提交（`refs/aigit/abandoned/`），再把文件、索引（走 `apply.rs::reset_index`）和 HEAD 改到主干最新提交。
 
@@ -56,28 +58,28 @@ agent 照平时那样改文件，提交不提交都行。两条命令：
 
 `sync` 在并入前先把现状记成一个版本，所以并入不会丢东西。然后按这个顺序做：
 
-1. 改文件：用 `git read-tree -m -u` 一次改完。要改的文件里有任何一个在快照之后又被动过，或者有 git 不管的文件挡着，整次并入放弃，一个文件都不改。
+1. 在 `aigit-apply.json` 记下并入目标、分支、HEAD、冲突路径和要写的前后两棵树（`adopt` 和 `abandon` 同样经 `WriteStep` 写 `aigit-apply.json`）。主检出快进与提交后重放都先写 `mainhook.json`。
+2. 改文件：用 `git read-tree -m -u` 一次改完。要改的文件里有任何一个在快照之后又被动过，或者有 git 不管的文件挡着，整次并入放弃，一个文件都不改。
    被 git 忽略的文件（写在 `.gitignore` 里的那些）挡在要新增的文件的位置上时，也整次放弃，并说出是哪些文件（错误码 `changed`，`data.ignored`）。git 自己会不声不响地把这样的文件盖掉；它不在任何版本里，盖掉就找不回来了。把它挪走或者删掉之后再运行。要新增的是一个文件、那个位置上现在是个目录时，目录里被忽略的文件同样算。这项检查平时不起 git：只有要新增的文件的位置上已经有东西时，才起一个 `git check-ignore` 去问。并入（`apply`）、`followCommand`、`mirror::branch` 与 `abandon` 四处共用同一套被忽略文件检查：统一按工作树真实索引（`<gitdir>/index`，不用私有 `aigit-index`）判定，并以同一格式输出（最多列 20 个路径，超出写剩余个数，并注明非 UTF-8 文件名个数）。
-2. 记下“文件已经包含了主干的某个提交”。
 3. 把 git 的索引对齐到新的 HEAD 该有的内容，再移动 HEAD。
-4. 清掉第 2 步的记录。
+4. 清掉本次并入记录。
 
-在任何一步中断，下一条命令从记录接着做完：HEAD 已经包含那个主干提交，就只清记录；还没有，就把第 3 步重做一遍。断在第 1 步和第 2 步之间（文件改了、还没记）：下一条命令把文件现在的样子记成一版，再并主干时文件已经不用改，接着做第 2–4 步。中途内容都还在文件里，只是 git 暂时把一部分显示成未提交或已暂存的修改。先对齐索引、后移动 HEAD 是有意的：反过来做，中断后会留下一份和新 HEAD 对不上、也没人再去对齐的索引。
+写文件中断后，下一条打开目录的命令（包括 `status`）先核对记录的两端：若 HEAD 已到达或越过目标，说明这一步早已完成，只删记录、补收尾，不重写文件也不动暂存区；否则把盘上现在的内容当成起点上的未提交修改，按平常三方合并（基起点、我方盘上、他方目标）跟到目标（合不上就写冲突标记，走平常冲突流程），再对齐索引与引用并做完收尾。恢复仍受阻时保留记录，`status` 只警告不报错，而 `publish` 等会拍快照的命令拒绝拍半写工作树并说清卡在哪。
 
 第 3 步动手之前和对齐索引之后都核对 `<gitdir>/HEAD`；若在移动引用的窗口里 HEAD 被切走，退回索引不盖掉新分支。自动追平留下的 `following`/`merging` 记着发起时的分支名与提交，之后 `sync`/`publish`/`abandon` 收拾遗留状态时，若 HEAD 已不在记下的分支上或分支已被改动，不自动快进，清掉遗留状态并提示一句，也不在旧基线上发布主干的文件。
 
 `land` 落地成功后会接着做一次并入，让这个目录跟上主干。这一步失败（比如正好有文件被改）不算落地失败：命令照样报告已落地，同时说明目录还没跟上，再跑一次 `sync` 即可。
 
-**目录怎样跟上撤回。** `sync`、自动跟随、合并定稿、主检出快进和提交后重放都沿用普通合并基础。外部跟随收到同一棵结果树，路径为空也收到新旧主干。撤回和本地编辑改到同一处时，目录先停在原地，`aigit merge` 走平常的冲突处理。
+**目录怎样跟上撤回。** `sync`、自动跟随、主检出对齐和主检出 `post-commit` 共用同一串目标（`FollowSteps`，按 `aigit-dir-id` 从内核落地记录查，不依赖 `aigit-work.json`），按主干先后并入本目录还没跟过的落地，最后并入主干。每步单独定稿，只有走到主干才判断能否关闭改动。外部跟随收到同一棵结果树，路径为空也收到新旧主干。撤回和本地编辑改到同一处时，目录先停在原地，`aigit merge` 走平常的冲突处理。
 
 **主干在 `sync` 进行中又前进了。** `sync` 只把合并那一刻的主干并进来一次就结束，不去追更新的主干。结束时主干要是又往前走了，报告里的 `behind` 是 true，下次 `sync` 再并。落地不受影响：候选是队列对着当时最新的主干现做的，不要求目录先追上最新的主干。原来的做法是一直追到追上为止、最多 8 轮，十几个目录同时落地时有 1–5% 的命令因为追不上而失败。
 
 HEAD 怎么动：
 
 - agent 没有自己提交过：分支直接指向新主干，没落地的内容仍然是未提交状态。
-- agent 自己提交过：生成一个合并提交接在它的提交后面，末尾带 `Aigit-Catch-Up: <主干完整提交号>`，供外部工具识别。提交过的仍在提交里，没提交的仍然没提交。`HEAD` 停在这样的并入提交上时，`aigit status` 和 `sync` 从 trailer 和 `HEAD^1` 现算（不另存），只数这个目录自己的、主干还没有的提交，有未上主干的提交时输出“你的提交 `<short>` 等 N 个在并入主干之下（`git log --first-parent` 可见）”，都已在主干上时不输出文字（JSON 字段 `commits_under_catch_up` 照旧给，`count` 为 0）。
+- agent 自己提交过：生成一个合并提交接在它的提交后面，末尾带 `Aigit-Catch-Up: <主干完整提交号>`，供外部工具识别。定稿时，能分出文本冲突区就只取区内的解法。二进制、修改与删除、类型冲突或修改横跨标记边界时，取工作区的整条路径；路径已删就保留删除。提交过的仍在提交里，没提交的仍然没提交。`HEAD` 停在这样的并入提交上时，`aigit status` 和 `sync` 从 trailer 和 `HEAD^1` 现算（不另存），只数这个目录自己的、主干还没有的提交，有未上主干的提交时输出“你的提交 `<short>` 等 N 个在并入主干之下（`git log --first-parent` 可见）”，都已在主干上时不输出文字（JSON 字段 `commits_under_catch_up` 照旧给，`count` 为 0）。
 
-对齐 git 的索引会清掉暂存状态（`git add` 过但没提交的文件变回未暂存），文件内容不受影响；检出 `main` 分支的目录自动跟上主干时走 `mirror::follow_main_checkout`（`read-tree -m -u`），会保留不冲突的已暂存修改（见下节）。
+对齐索引保留无关的暂存修改。同一文件既有暂存版本又有不同的工作区修改，而主干也改了它时，暂存项回到新基础，工作区保留并入后的内容。
 
 ## 工作目录跟上主干
 
@@ -102,9 +104,9 @@ HEAD 怎么动：
 
 **文件交给外面的程序写。** 配了 `aigit.followCommand`（`git config --worktree`，默认没有）的目录，跑外部程序前先过 `locate` 和统一的被忽略文件检查（按工作树真实索引 `<gitdir>/index` 判定，最多列 20 个路径并注明剩余与非 UTF-8 个数）；写没写完看文件，区分“文件和主干不一样”（`Blocked`，记进 `catch_up_error`）和“定稿没成”（`Busy`/`Moved`，留到下次）；一轮 `queue run` 里若主检出在对齐阶段已经失败，随后的 `spread` 跳过该目录，不再重复跑第二次。叫之前先记下分支、提交与目标（`aigit-work.json` 的 `following`），叫它的命令死在半路，或核对时工作树不在/已卸载，记录都留着，下一条命令等工作树回来再接着做完或按分支校验作废。给写时复制的目录、文件在别处的目录用，见 `../plugins/follow.md`。
 
-**不替这个目录记新版本；已经全部落地时自动关改动。** 落地时没有等结果（`--no-wait`）或经 `enqueue` 落地的目录，自动并入后文件已经和主干一模一样、且没有排着的落地条目和未并入的新版时，改动随即自动关闭，并记下 `last_landed` 提示：`status` 只读展示“没有进行中的改动”与“上一个改动 … 已落地”，直到下一条会写的命令（`sync`、`publish`、`land`）把它换掉或清掉。HEAD 怎么动和 `sync` 一样：没有自己提交过的，分支直接指向新主干；提交过的，接一个合并提交。普通分支目录对齐索引时暂存状态同样会被清掉；检出 `main` 分支的目录经 `mirror::align` 与 `spread` 共用的 `read-tree -m -u` 路径跟上主干时，会保留不冲突的已暂存修改（受阻时统一记 `branch_note`）。git 的 reflog 里写着是 aigit 动的。
+**不替这个目录记新版本；已经全部落地时自动关改动。** 落地时没有等结果（`--no-wait`）或经 `enqueue` 落地的目录，自动并入后文件已经和主干一模一样、且没有排着的落地条目和未并入的新版时，改动随即自动关闭，并记下 `last_landed` 提示：`status` 只读展示“没有进行中的改动”与“上一个改动 … 已落地”，直到下一条会写的命令（`sync`、`publish`、`land`）把它换掉或清掉。HEAD 怎么动和 `sync` 一样：没有自己提交过的，分支直接指向新主干；提交过的，接一个合并提交。普通分支目录按上节的规则保留暂存修改；检出 `main` 分支的目录经 `mirror::align` 与 `spread` 共用的 `read-tree -m -u` 路径跟上主干时，会保留不冲突的已暂存修改（受阻时统一记 `branch_note`）。git 的 reflog 里写着是 aigit 动的。
 
-**怎么知道发生过。** 那个目录里下一条命令的输出里有 `caught_up_from` 和 `caught_up_to`：自动并入之前基于哪个提交、并到了哪一版主干（连续多次自动并入时 `caught_up_from` 记最早的、`caught_up_to` 记最新的）。`status` 严格只读仍每次都说（若之后主干又有新内容还没并入，后一句写“在那之后主干又有新内容还没并入，运行 aigit sync”）；`publish`、`sync`、`land` 说过一次后即清掉不再重复说。`aigit queue run` 的 JSON 输出总带 `brought`：这一遍把主干并进了哪些目录（没有并进任何目录、已有别的排队的后台程序在跑或并入出错时是空列表 `[]`）。
+**怎么知道发生过。** 那个目录里下一条命令的输出里有 `caught_up_from` 和 `caught_up_to`：自动并入之前基于哪个提交、并到了哪一版主干（连续多次自动并入时 `caught_up_from` 记最早的、`caught_up_to` 记最新的）。`status` 每次都说，保留提示供下次读取（若之后主干又有新内容还没并入，后一句写“在那之后主干又有新内容还没并入，运行 aigit sync”）；`publish`、`sync`、`land` 说过一次后即清掉不再重复说。`aigit queue run` 的 JSON 输出总带 `brought`：这一遍把主干并进了哪些目录（没有并进任何目录、已有别的排队的后台程序在跑或并入出错时是空列表 `[]`）。
 
 **开关。** 和带动 `main` 分支是同一个：`git config aigit.follow false` 之后，没有哪个目录会自己变，各自运行 `sync` 才跟上。
 

@@ -58,7 +58,7 @@ pub(crate) enum CheckedOut {
     /// Checked out in a live worktree.
     Live(Worktree),
     /// Checked out in a worktree that is currently unreachable.
-    Unreachable { why: String },
+    Unreachable { gitdir: PathBuf, why: String },
 }
 
 /// What git itself is in the middle of in `gitdir`.
@@ -147,7 +147,7 @@ fn join_relative(base: &Path, raw: &Path) -> PathBuf {
     }
 }
 
-fn resolve_gitdir(common: &Path, git_dir: &str) -> PathBuf {
+pub(super) fn resolve_gitdir(common: &Path, git_dir: &str) -> PathBuf {
     if git_dir == "." {
         common.to_path_buf()
     } else {
@@ -331,7 +331,7 @@ pub(crate) fn checked_out(center: &Center, branch_ref: &str) -> Result<CheckedOu
                 gitdir,
                 branch,
             }),
-            Location::Unreachable { why } => CheckedOut::Unreachable { why },
+            Location::Unreachable { why } => CheckedOut::Unreachable { gitdir, why },
             Location::Gone => continue,
         });
     }

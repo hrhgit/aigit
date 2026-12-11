@@ -69,6 +69,53 @@ pub fn install(center: &Center, dir: &Path) -> Result<Value> {
 
 type Build = fn(Option<&str>, Option<&str>) -> String;
 
+/// Original hooks may have numbered backups if an earlier install already occupied a name.
+fn chained_original(
+    dir: &Path,
+    script: &str,
+    prefix: &str,
+    chained: bool,
+) -> Result<Option<String>> {
+    let valid = |n: &str| {
+        n == prefix
+            || n.strip_prefix(prefix)
+                .and_then(|s| s.strip_prefix('.'))
+                .is_some_and(|s| s.parse::<u64>().is_ok())
+    };
+    if let Some(n) = script
+        .lines()
+        .find_map(|line| line.strip_prefix("orig=\"$hook_dir/\""))
+    {
+        let name = n.trim_matches('\'');
+        if valid(name) {
+            return Ok(Some(name.into()));
+        }
+        return err("hook", format!("原钩子名称无效：{name}"));
+    }
+    if !chained {
+        return Ok(None);
+    }
+    // Older chained scripts did not always name their backup. Upgrade only
+    // when the saved original can be identified without ambiguity.
+    let mut found = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some(n) = name.to_str().filter(|n| valid(n)) {
+            found.push(n.to_owned());
+        }
+    }
+    match found.as_slice() {
+        [name] => Ok(Some(name.clone())),
+        _ => err(
+            "hook",
+            format!(
+                "无法确定原钩子，请检查 {} 中的 {prefix} 备份",
+                dir.display()
+            ),
+        ),
+    }
+}
+
 /// Install one hook: returns `(state, backup_name, is_chained)`.
 fn install_one(
     center: &Center,
@@ -93,19 +140,20 @@ fn install_one(
                 return err("hook", text);
             }
             match fs::read(&hook_path) {
-                // Ours, and alone: written again when this aigit would
-                // write it differently, so a repository set up by an older
-                // one gets what is new. One that chains a pre-existing hook
-                // is left as it is.
                 Ok(bytes) if has_marker(&bytes, marker) => {
-                    let was_chained =
-                        configured_chained.is_some_and(|cfg| git::hook_is_chained(cfg, name));
-                    let now = platform::shell_script(&build(exe.as_deref(), None));
-                    if was_chained || bytes == now.as_bytes() {
-                        return Ok(("existing", None, was_chained));
+                    let script = String::from_utf8_lossy(&bytes);
+                    let original = chained_original(
+                        &hooks_dir,
+                        &script,
+                        orig_name,
+                        configured_chained.is_some_and(|cfg| git::hook_is_chained(cfg, name)),
+                    )?;
+                    let now = platform::shell_script(&build(exe.as_deref(), original.as_deref()));
+                    if bytes == now.as_bytes() {
+                        return Ok(("existing", None, original.is_some()));
                     }
                     upgraded = true;
-                    None
+                    original
                 }
                 _ => Some(pick_backup_name(&hooks_dir, orig_name)),
             }
@@ -117,7 +165,10 @@ fn install_one(
     platform::write_shell_script(&tmp, &body)?;
     // The one that was there steps aside first, and comes back if ours
     // cannot take its place.
-    let orig_path = orig.as_ref().map(|name| hooks_dir.join(name));
+    let orig_path = orig
+        .as_ref()
+        .filter(|_| !upgraded)
+        .map(|name| hooks_dir.join(name));
     let aside = orig_path
         .as_ref()
         .map_or(Ok(()), |o| fs::rename(&hook_path, o));

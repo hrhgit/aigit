@@ -1,7 +1,7 @@
 //! Listing aigit work directories (`aigit dirs`) and closing changes of gone work directories.
 use super::origin::{is_local_machine, is_strict_local_machine, read_dir_id};
 use super::worktree::{self, Location};
-use super::{WorkDir, ask, is_in_line, items, reverted_status, view};
+use super::{WorkDir, ask, is_in_line, reverted_status, view};
 use crate::center::Center;
 use aigit_core::error::Result;
 use serde_json::{Value, json};
@@ -9,15 +9,17 @@ use std::collections::HashMap;
 use std::path::Path;
 
 fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &str) -> String {
-    if let Some(m) = &state.merging {
-        return m.main.clone();
-    }
     if main.is_empty() {
         return String::new();
     }
     let Ok((head, _)) = center.git.head_position(gitdir) else {
         return String::new();
     };
+    if let Some(m) = &state.merging
+        && center.git.is_ancestor(&m.head, &head).unwrap_or(false)
+    {
+        return m.main.clone();
+    }
     center
         .git
         .merge_base(&head, main)
@@ -34,7 +36,7 @@ fn worktree_base(center: &Center, gitdir: &Path, state: &super::State, main: &st
 /// `"reverted"` from the directory’s landing history.
 pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
     let req = if with_status {
-        json!({"op":"changes", "all":true, "with":["dir", "conflicts", "landings", "queue"]})
+        json!({"op":"changes", "all":true, "on_disk":true, "with":["dir", "conflicts", "landings", "queue"]})
     } else {
         json!({"op":"changes", "open":true, "with":["dir"]})
     };
@@ -50,6 +52,7 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
             by_dir.entry(id.to_owned()).or_default().push(item.take());
         }
     }
+    let mut reports = reverted_status::Reports::new(center, by_dir.values().map(Vec::as_slice))?;
     let mut found = vec![];
     for wt in worktree::list(center)? {
         let id = read_dir_id(&wt.gitdir)?;
@@ -85,11 +88,11 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
         });
         if with_status {
             let base = worktree_base(center, &wt.gitdir, &state, main_str);
-            let mut status = item
+            let status = item
                 .map(|c| view::cli_dir_status(c, &main))
                 .unwrap_or(Value::Null);
-            reverted_status::remove_own_peers(&mut status, history);
-            let reverted = reverted_status::reports(center, history)?;
+            let (reverted, total) = reports.list(center, history, Some(reverted_status::SHOWN))?;
+            entry["reverted_total"] = json!(total);
             entry["status"] = status;
             entry["base"] = json!(base);
             entry["reverted"] = json!(reverted);
@@ -105,13 +108,22 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
 
 /// Close local changes whose worktree disappeared or whose landing was undone
 /// after the worktree had detached. Respect any concurrent landing request.
-pub fn close_gone(center: &Center) -> Result<Vec<String>> {
+pub fn close_gone(center: &Center) {
+    if let Err(e) = close_detached(center) {
+        eprintln!("aigit: 没能关闭脱离工作目录的改动：{}", e.message);
+    }
+}
+
+fn close_detached(center: &Center) -> Result<()> {
+    if center.close_gone_checked() {
+        return Ok(());
+    }
     let (main, open) = match center.take_pending_attached() {
         Some(pair) => pair,
         None => {
             let resp = ask(
                 center,
-                json!({"op": "changes", "open": true, "with": ["dir", "landings"], "on_disk": true}),
+                json!({"op": "changes", "open": true, "with": ["dir"], "on_disk": true}),
             )?;
             let main = resp["main"].as_str().unwrap_or("").to_string();
             let open = resp["changes"].as_array().cloned().unwrap_or_default();
@@ -120,10 +132,9 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
     };
     if open.is_empty() {
         center.cache_attached_after_close_gone(main, Vec::new());
-        return Ok(Vec::new());
+        return Ok(());
     }
     let ours = center.machine_id()?;
-    let mut closed = vec![];
     let mut attempted_close = false;
     let mut checked: HashMap<(String, Option<String>), Location> = HashMap::new();
     for item in &open {
@@ -137,17 +148,18 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
         if !is_strict_local_machine(item, &ours) {
             continue;
         }
-        let Some(git_dir) = dir["git_dir"].as_str() else {
-            continue;
-        };
-        let reverted = items(&item["landings"]).any(|l| l["reverted"].is_string());
-        let reason = if reverted && dir["attached"] == false {
+        // A detached change needs no worktree to tell: it is closed on its
+        // landings alone, `git_dir` or not.
+        let reason = if dir["attached"] == false {
             if item["last_landing"].is_null() {
                 "reverted"
             } else {
                 "landed"
             }
         } else {
+            let Some(git_dir) = dir["git_dir"].as_str() else {
+                continue;
+            };
             let key = (git_dir.to_string(), dir["id"].as_str().map(str::to_string));
             let loc = checked.entry(key).or_insert_with_key(|(git_dir, id)| {
                 worktree::locate_gitdir(center, git_dir, id.as_deref())
@@ -155,10 +167,12 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
             match loc {
                 Location::Live { .. } => continue,
                 Location::Unreachable { why } => {
-                    worktree::warn_unreachable_once(Path::new(change), why);
+                    worktree::warn_unreachable_once(
+                        &worktree::resolve_gitdir(&center.git.common, git_dir),
+                        why,
+                    );
                     continue;
                 }
-                Location::Gone if reverted && item["last_landing"].is_null() => "reverted",
                 Location::Gone => "gone",
             }
         };
@@ -169,16 +183,10 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
             "reason": reason,
             "expect": {"queued": false},
         });
-        let ended = match ask(center, close) {
-            Ok(ended) => ended,
-            Err(e) if e.code == "changed" && e.data["queued"] == true => continue,
-            Err(e) => return Err(e),
-        };
-        if ended["state"] == "open" {
-            continue;
-        }
-        if ended["close_reason"] == reason {
-            closed.push(change.to_string());
+        match ask(center, close) {
+            Ok(_) => {}
+            Err(e) if e.code == "changed" && e.data["queued"] == true => {}
+            Err(e) => eprintln!("aigit: 关闭改动 {change} 失败：{}", e.message),
         }
     }
     if !attempted_close {
@@ -188,5 +196,5 @@ pub fn close_gone(center: &Center) -> Result<Vec<String>> {
             .collect();
         center.cache_attached_after_close_gone(main, live);
     }
-    Ok(closed)
+    Ok(())
 }

@@ -366,14 +366,17 @@ fn run_b13(
     fs::write(&hook_path, script).unwrap();
     let said = if chained { "post-commit" } else { "none" };
     lab.git(&repo, &["config", "aigit.mainHookChained", said]);
-    let reinit = lab.ok(&repo, &["init"]);
     if chained {
-        prop_assert_eq!(&reinit["main_hook"]["state"], "existing", "{}", reinit);
-        prop_assert_eq!(fs::read_to_string(&hook_path).unwrap(), script);
-    } else {
-        prop_assert_eq!(&reinit["main_hook"]["state"], "upgraded", "{}", reinit);
-        prop_assert_ne!(fs::read_to_string(&hook_path).unwrap(), script);
+        fs::write(
+            hook_path.with_file_name("post-commit.aigit-orig"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
     }
+    let reinit = lab.ok(&repo, &["init"]);
+    prop_assert_eq!(&reinit["main_hook"]["state"], "upgraded", "{}", reinit);
+    let upgraded = fs::read_to_string(&hook_path).unwrap();
+    prop_assert_eq!(upgraded.contains("post-commit.aigit-orig"), chained);
     Ok(())
 }
 

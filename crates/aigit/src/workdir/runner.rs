@@ -238,6 +238,18 @@ struct DrainResult {
     align_busy: Option<BusyLock>,
 }
 
+/// Read the queue afresh, then close changes a landing just detached.
+/// Reading it can land entries that need no `pre-land` check, and an entry
+/// asked before may have landed by any verdict, so every entry `queue run`
+/// handles is followed by this before the next check, `spread` or
+/// `followCommand` sees the directories.
+fn read_queue(center: &Center) -> Result<Value> {
+    center.done();
+    let q = ask(center, json!({"op": "queue", "all": false}))?;
+    super::close_gone(center);
+    Ok(q)
+}
+
 /// Drain askable / due-reask queue entries while `runner.lock` is exported in
 /// `AIGIT_LOCKS`, then unexport and align `aigit.main`.
 fn drain_queue_loop(
@@ -256,8 +268,7 @@ fn drain_queue_loop(
     loop {
         lock.reexport(lock_path);
         loop {
-            center.done();
-            let q = ask(center, json!({"op": "queue", "all": false}))?;
+            let q = read_queue(center)?;
             let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
             let reask_after = center
                 .git
@@ -276,6 +287,8 @@ fn drain_queue_loop(
                 let cand = entry["candidate"].as_str().unwrap_or("").to_string();
                 reasked.insert((id, cand, by.clone()));
             }
+            // Whatever the outcome, the next `read_queue` closes what this
+            // entry detached before anything else runs.
             if pre_land::ask_and_submit(center, &entry, &by)? {
                 batch_processed += 1;
             }
@@ -288,8 +301,7 @@ fn drain_queue_loop(
         align_busy = record_align(after_batch(center), all, skip);
         aligned_branch = mirror::state::branch_at(center).ok().flatten();
 
-        center.done();
-        let q = ask(center, json!({"op": "queue", "all": false}))?;
+        let q = read_queue(center)?;
         let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         let reask_after = center
             .git
@@ -488,7 +500,6 @@ pub fn run_queue(
             &mut all,
             &mut skip,
         )?;
-        super::close_gone(center)?;
         processed += drained.processed;
         let align_busy = drained.align_busy.or_else(|| initial_busy.take());
 

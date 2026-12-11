@@ -162,7 +162,7 @@ fn is_installed(place: &Place) -> Result<bool, String> {
 /// Fetch live kernel [`LandingView`]s once via `aigit dirs --status --json`.
 /// In `AIGIT_IN_PLUGIN_STATUS=1` fast mode, only queries the kernel when some
 /// directory with an open change is ended, idle, has an env-fault entry, has a
-/// dormant `caught-up` candidate, or has a pending landing-failure/reverted
+/// dormant `caught-up` candidate, or has a pending landing-failure
 /// note so active worktrees stay O(0) git subprocesses.
 fn fetch_kernel_views(
     place: &Place,

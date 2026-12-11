@@ -1,9 +1,9 @@
 //! Single entry point (`advance`) for every move of the mirrored `aigit.main` branch.
 use super::state::{Note, finish_seen, set_note};
 use crate::center::Center;
-use crate::mainhook::journal::{self, JournalMove};
 use crate::workdir::WorkDir;
 use crate::workdir::apply::{IndexMove, ReadTreeOutcome};
+use crate::workdir::recover_files::{Action, MAIN_JOURNAL, WriteStep};
 use crate::workdir::worktree::{self, Location};
 use aigit_core::RefUpdate;
 use aigit_core::error::{Result, err};
@@ -35,11 +35,10 @@ pub(crate) enum Checkout<'a> {
     /// `read-tree` block is returned as `Blocked { dirty: true }` without writing
     /// `branch_note` yet so the caller can attempt 3-way `catch_up` first.
     Worktree {
-        wd: &'a WorkDir,
-        journal: bool,
+        wd: &'a mut WorkDir,
         record_dirty_note: bool,
     },
-    /// Files were already updated; update index (`read-tree --reset <to_tree>`)
+    /// Files were already updated; reconcile the index
     /// and branch ref inside `branch.lock` via `WorkDir::advance_index_and_ref`.
     IndexOnly { wd: &'a WorkDir, mode: IndexMove },
     /// Record a `Blocked` note inside `branch.lock` only if branch, `branch_seen`,
@@ -95,7 +94,7 @@ pub(crate) fn branch_lock(center: &Center, wait: bool) -> Result<Option<LockGuar
 
 /// Single entry point for moving `refs/heads/<main>` (with optional checkout
 /// update) inside `branch.lock`.
-pub(crate) fn advance(center: &Center, req: Advance<'_>) -> Result<AdvanceOutcome> {
+pub(crate) fn advance(center: &Center, mut req: Advance<'_>) -> Result<AdvanceOutcome> {
     let _turn = if req.lock_held {
         None
     } else {
@@ -136,20 +135,19 @@ pub(crate) fn advance(center: &Center, req: Advance<'_>) -> Result<AdvanceOutcom
         return Ok(AdvanceOutcome::Moved { now: current });
     }
 
-    match req.checkout {
+    match req.checkout.take() {
         None => advance_ref_only(center, &req, seen.as_deref(), on_main_line),
         Some(Checkout::Worktree {
             wd,
-            journal,
             record_dirty_note,
         }) => advance_worktree(
             center,
             &req,
             wd,
-            journal,
             record_dirty_note,
             seen.as_deref(),
             on_main_line,
+            main_now.as_deref(),
         ),
         Some(Checkout::IndexOnly { wd, mode }) => {
             advance_index_only(center, &req, wd, mode, seen.as_deref(), on_main_line)
@@ -344,14 +342,31 @@ fn rollback_worktree_tree(wd: &WorkDir, to_tree: &str, from_tree: &str) -> Resul
     }
 }
 
+fn worktree_step(req: &Advance<'_>, from_tree: &str, to_tree: &str) -> WriteStep {
+    WriteStep {
+        branch: Some(req.branch.into()),
+        from: req.from.into(),
+        to: req.to.into(),
+        action: if req.who == Who::Follow {
+            Action::Follow
+        } else {
+            Action::Replay
+        },
+        files: crate::workdir::TreeMove {
+            from: from_tree.into(),
+            to: to_tree.into(),
+        },
+    }
+}
+
 fn apply_worktree_tree(
     center: &Center,
     req: &Advance<'_>,
     wd: &WorkDir,
     from_tree: &str,
     to_tree: &str,
-    use_journal: bool,
     record_dirty_note: bool,
+    main_now: Option<&str>,
 ) -> Result<Option<AdvanceOutcome>> {
     if req.who == Who::Follow {
         test_pause("follow_merge");
@@ -359,6 +374,9 @@ fn apply_worktree_tree(
     if let Some(early) = check_ignored_in_way(center, req, wd, from_tree, to_tree)? {
         return Ok(Some(early));
     }
+    let pending = worktree_step(req, from_tree, to_tree);
+    pending.save(&center.dir.join(MAIN_JOURNAL))?;
+    failpoint("main_checkout_before_files");
     // Re-check branch & HEAD on any `read-tree` failure so a concurrent
     // switch/commit/reset is never mistaken for a lock race or local-edit block.
     let read_res =
@@ -368,6 +386,9 @@ fn apply_worktree_tree(
                     || !head_matches(wd, req.branch, req.from)?,
             )
         })?;
+    if !matches!(read_res, ReadTreeOutcome::Done) {
+        WriteStep::clear(&center.dir.join(MAIN_JOURNAL))?;
+    }
     match read_res {
         ReadTreeOutcome::Done => {}
         ReadTreeOutcome::Aborted => return Ok(Some(moved_now(center, req)?)),
@@ -380,9 +401,10 @@ fn apply_worktree_tree(
                 wd.root.display()
             );
             if req.who == Who::Follow && record_dirty_note {
+                let note_main = main_now.unwrap_or(req.to);
                 set_note(
                     center,
-                    (req.to, req.from),
+                    (note_main, req.from),
                     Note {
                         kind: "blocked",
                         reason: None,
@@ -397,28 +419,17 @@ fn apply_worktree_tree(
             return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
         }
     }
-    if use_journal {
-        let entry = JournalMove {
-            branch: req.branch.to_string(),
-            from: req.from.to_string(),
-            to: req.to.to_string(),
-        };
-        if let Err(e) = journal::save(center, &entry) {
-            let _ = rollback_worktree_tree(wd, to_tree, from_tree);
-            return Err(e);
-        }
-    }
     Ok(None)
 }
 
 fn advance_worktree(
     center: &Center,
     req: &Advance<'_>,
-    wd: &WorkDir,
-    use_journal: bool,
+    wd: &mut WorkDir,
     record_dirty_note: bool,
     seen: Option<&str>,
     on_main_line: bool,
+    main_now: Option<&str>,
 ) -> Result<AdvanceOutcome> {
     if let Some(early) = check_worktree_ready(center, req, wd)? {
         return Ok(early);
@@ -433,26 +444,27 @@ fn advance_worktree(
             wd,
             &from_tree,
             &to_tree,
-            use_journal,
             record_dirty_note,
+            main_now,
         )? {
             return Ok(early);
         }
-    } else if req.who == Who::Follow {
-        test_pause("follow_merge");
+    } else {
+        if req.who == Who::Follow {
+            test_pause("follow_merge");
+        }
+        worktree_step(req, &from_tree, &to_tree).save(&center.dir.join(MAIN_JOURNAL))?;
     }
-    if use_journal {
+    if req.who == Who::User {
         test_pause("main_hook_move");
         failpoint("main_hook_before_ref");
     }
     // Check 2: verify `<gitdir>/HEAD` still points to `branch` at `from` before moving the ref.
     if !head_matches(wd, req.branch, req.from)? {
         if updated_tree {
-            if use_journal {
-                journal::clear(center);
-            }
             let _ = rollback_worktree_tree(wd, &to_tree, &from_tree);
         }
+        WriteStep::clear(&center.dir.join(MAIN_JOURNAL))?;
         return moved_now(center, req);
     }
     let res = center
@@ -461,32 +473,19 @@ fn advance_worktree(
     wd.clear_position();
     match res {
         RefUpdate::Moved | RefUpdate::AlreadyThere => {
-            if use_journal && updated_tree {
-                journal::clear(center);
-            }
-            Ok(finish_update(center, req, res, seen, on_main_line))
+            let outcome = finish_update(center, req, res, seen, on_main_line);
+            worktree_step(req, &from_tree, &to_tree).finish_checkout(center, wd)?;
+            Ok(outcome)
         }
         RefUpdate::Raced { now } => {
-            if updated_tree {
-                if use_journal {
-                    journal::clear(center);
-                }
-                if let Some(detail) = rollback_worktree_tree(wd, &to_tree, &from_tree)?
-                    && use_journal
-                {
-                    return err("git", format!("撤回工作区更新失败：{detail}"));
-                }
+            if updated_tree && let Some(detail) = rollback_worktree_tree(wd, &to_tree, &from_tree)?
+            {
+                return err("git", format!("撤回工作区更新失败：{detail}"));
             }
+            WriteStep::clear(&center.dir.join(MAIN_JOURNAL))?;
             Ok(AdvanceOutcome::Moved { now })
         }
-        RefUpdate::LockBusy { detail } => {
-            // For `post-commit` journal, keep both the updated tree and journal so `recover`
-            // finishes the ref move once the transient lock clears.
-            if updated_tree && !use_journal {
-                let _ = rollback_worktree_tree(wd, &to_tree, &from_tree);
-            }
-            Ok(AdvanceOutcome::Busy { detail })
-        }
+        RefUpdate::LockBusy { detail } => Ok(AdvanceOutcome::Busy { detail }),
     }
 }
 

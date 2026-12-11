@@ -223,13 +223,23 @@ impl Center {
     }
 
     /// Take open changes already fetched during `mirror::align` for `close_gone`.
+    /// A snapshot `close_gone` itself left behind is kept (see `close_gone_checked`).
     pub fn take_pending_attached(&self) -> Option<(String, Vec<Value>)> {
         let mut slot = self.attached_snap.borrow_mut();
-        let snap = slot.as_ref()?;
-        if snap.close_gone_done {
+        if slot.as_ref().is_some_and(|s| s.close_gone_done) {
             return None;
         }
         slot.take().map(|s| (s.main, s.changes))
+    }
+
+    /// Whether `close_gone` already checked every open change since the last
+    /// write of this command: any write drops the snapshot it left, so a
+    /// read-only command checks once, not again in `finish()`.
+    pub fn close_gone_checked(&self) -> bool {
+        self.attached_snap
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.close_gone_done)
     }
 
     /// Cache live open local changes verified by `close_gone` for `WorkDir::open`
@@ -259,8 +269,8 @@ impl Center {
 
     /// Look up all open changes on this machine matching `dir_id` from the fresh
     /// same-command snapshot.
-    pub fn cached_open_for_dir(&self, dir_id: &str) -> Option<(String, Vec<Value>)> {
-        let (main, raw, needs_machine_filter) = {
+    pub fn cached_open_for_dir(&self, dir_id: &str) -> Option<Vec<Value>> {
+        let (raw, needs_machine_filter) = {
             let slot = self.attached_snap.borrow();
             let snap = slot.as_ref()?;
             let items: Vec<Value> = snap
@@ -269,10 +279,10 @@ impl Center {
                 .filter(|c| c["ok"] == true && c["dir"]["id"].as_str() == Some(dir_id))
                 .cloned()
                 .collect();
-            (snap.main.clone(), items, !snap.close_gone_done)
+            (items, !snap.close_gone_done)
         };
         if raw.is_empty() || !needs_machine_filter {
-            return Some((main, raw));
+            return Some(raw);
         }
         let ours = self.machine_id().ok()?;
         let items = raw
@@ -283,7 +293,7 @@ impl Center {
                     .is_none_or(|m| m.is_empty() || m == ours.as_str())
             })
             .collect();
-        Some((main, items))
+        Some(items)
     }
 
     /// Three-way merge of arbitrary commits/trees via `op: "merge"` (`theirs`).

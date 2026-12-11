@@ -7,11 +7,14 @@
 mod adopt;
 pub(crate) mod apply;
 pub(crate) mod catch_up;
+mod caught_steps;
+pub(crate) mod compat;
 mod connect;
 mod dirs;
 mod done;
 mod finalize;
 mod follow;
+pub(crate) mod follow_steps;
 pub mod hold;
 mod land;
 pub(crate) mod origin;
@@ -19,6 +22,7 @@ mod paths;
 mod publish;
 mod queue_ops;
 mod real_index;
+pub(crate) mod recover_files;
 mod report;
 mod resolution;
 mod reverted_status;
@@ -43,6 +47,7 @@ pub(crate) use report::show_rejection;
 pub use report::status_command;
 pub use runner::{RUNNER_LOCK, has_queue_work, kick_runner, run_queue};
 pub use state::State;
+pub(crate) use state::TreeMove;
 pub use sync::{abandon, close, new_change, sync};
 pub(crate) use view::item_err;
 pub use view::{cli_entry, cli_ls, cli_queue, cli_show};
@@ -62,9 +67,9 @@ use std::path::{Path, PathBuf};
 pub(crate) const LOCK: &str = "aigit-work.lock";
 
 /// Every read-time queue entry state that has not ended.
-pub const IN_LINE: &[&str] = &["queued", "waiting"];
+pub const IN_LINE: &[&str] = &["queued", "waiting", "running"];
 
-/// Whether read-time queue entry `state` is still active (`queued` or `waiting`).
+/// Whether read-time queue entry `state` is still active (`queued`, `waiting` or `running`).
 pub fn is_in_line(state: &str) -> bool {
     IN_LINE.contains(&state)
 }
@@ -165,6 +170,11 @@ pub struct WorkDir {
     pub git: Git,
     pub state: State,
     pub(super) state_dirty: Cell<bool>,
+    /// A journaled write (`WriteStep`) is being carried out by this process:
+    /// snapshots taken inside it are part of it.
+    pub(super) in_step: Cell<bool>,
+    /// Change closed by `reached_main` earlier in this command (e.g. `publish --catch-up`).
+    pub(super) closed_change: Option<(String, String)>,
     lock: Option<LockGuard>,
     waiting: Option<hold::PidHoldGuard>,
     at: RefCell<Option<CachedPosition>>,
@@ -212,7 +222,7 @@ impl WorkDir {
                 lock
             }
         };
-        Ok(WorkDir::with_lock(center, root, gitdir, lock, false))
+        WorkDir::with_lock(center, root, gitdir, lock, false)
     }
 
     /// Open a work directory without blocking on `aigit-work.lock`, ignoring
@@ -224,7 +234,7 @@ impl WorkDir {
         };
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
             center, root, gitdir, lock, true,
-        ))))
+        )?)))
     }
 
     /// Open a work directory whose `(root, gitdir)` are already resolved, unless
@@ -244,7 +254,7 @@ impl WorkDir {
         }
         Ok(TryOpen::Free(Box::new(WorkDir::with_lock(
             center, root, gitdir, lock, true,
-        ))))
+        )?)))
     }
 
     /// The top of the work tree around `start`, and its git directory.
@@ -275,20 +285,35 @@ impl WorkDir {
         gitdir: PathBuf,
         lock: LockGuard,
         quiet: bool,
-    ) -> WorkDir {
+    ) -> Result<WorkDir> {
         let mut wd = WorkDir {
             git: center.git.for_worktree(&root, &gitdir),
             root,
             gitdir,
             state: State::default(),
             state_dirty: Cell::new(false),
+            in_step: Cell::new(false),
+            closed_change: None,
             lock: Some(lock),
             waiting: None,
             at: RefCell::new(None),
             ident: OnceCell::new(),
         };
         wd.load(center, quiet);
-        wd
+        wd.recover(center);
+        Ok(wd)
+    }
+
+    /// Finish an interrupted write left by an earlier command. When it cannot
+    /// be finished now, say why; commands that take a snapshot refuse until it is.
+    fn recover(&mut self, center: &Center) {
+        if let Err(e) = self.recover_files(center) {
+            eprintln!(
+                "aigit: 恢复工作目录 {} 时受阻，下次重试：{}",
+                self.root.display(),
+                e.message
+            );
+        }
     }
 
     /// Let other commands use this directory while we wait for something
@@ -313,7 +338,9 @@ impl WorkDir {
         self.waiting = None;
         center.clear_attached_cache();
         self.clear_position();
+        self.closed_change = None;
         self.load(center, false);
+        self.recover(center);
         Ok(())
     }
 
@@ -436,6 +463,9 @@ impl WorkDir {
     /// records (which can still be settled automatically) are excluded.
     pub fn midway(&self, include_own_pending: bool) -> Option<String> {
         const MERGING: &str = "并入主干做到一半，在那里运行 aigit sync 把它做完";
+        if self.pending_write().exists() {
+            return Some("上一步写入未完成，稍后重试".into());
+        }
         if let Some(what) = git_busy(&self.gitdir) {
             return Some(format!(" git 的 {what} 还没做完"));
         }

@@ -28,11 +28,23 @@ pub enum Landing {
     /// A background task is still open in the directory: not asked; the
     /// task's end report (or the turn end) is the next chance.
     Held,
+    /// A landing of this directory is not followed yet and following it did
+    /// not get through: not asked, and the moment stays pending.
+    MissedLanding,
     /// The directory's latest check command failed: timing signals do not
     /// auto-land until the agent commits or a check passes.
     CheckFailed,
     /// Asked; the entry's number.
     Asked(i64),
+}
+
+impl Landing {
+    /// Not asked for a reason that passes (an open background task, or the
+    /// directory's own landing not followed yet): the moment that asked
+    /// (a commit, a passing check) is kept for a later chance, not used up.
+    pub fn waits(&self) -> bool {
+        matches!(self, Landing::Held | Landing::MissedLanding)
+    }
 }
 
 /// The most files the first line of a landing not asked for by a commit
@@ -57,6 +69,9 @@ pub fn land(
     let Some(change) = snap.change.as_deref() else {
         return Landing::Nothing;
     };
+    if snap.missed_landing.is_some() {
+        return Landing::MissedLanding;
+    }
     if !allow_after_failed_check && state.landing.has_failed_checks() {
         if already_handled(snap, version) {
             return Landing::Nothing;

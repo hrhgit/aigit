@@ -24,7 +24,7 @@ impl WorkDir {
     /// Unified index-and-ref advancement for both `aigit.main` (called inside
     /// `mirror::branch::advance` under `branch.lock`) and any other branch /
     /// detached HEAD: verifies worktree liveness, checks `<gitdir>/HEAD` before
-    /// and after `reset_index`, gates test hooks on `with_test_hooks`, checks
+    /// and after moving the index, checks
     /// `from == to` in one place, rolls back the index on race/busy, and always
     /// clears `self`'s position cache.
     pub(crate) fn advance_index_and_ref(
@@ -170,6 +170,8 @@ impl WorkDir {
             head,
             branch,
             auto,
+            follow_step: None,
+            commit_base: None,
         });
         Ok(())
     }
@@ -178,13 +180,14 @@ impl WorkDir {
     /// when `head` is an ancestor of `main`, or build a merge commit carrying
     /// `Aigit-Catch-Up: <main>` joining local commits with `main`.
     ///
-    /// Only conflict resolutions enter the commit. Other local edits stay in the files.
+    /// Separable marker resolutions enter the commit. Binary or overlapping edits use the whole resolved path.
     fn compute_finalize_head(
         &self,
         center: &Center,
         head: &str,
         main: &str,
         fork: Option<String>,
+        commit_base: Option<&str>,
         tree: &str,
     ) -> Result<String> {
         if fork.as_deref() == Some(head) {
@@ -192,9 +195,13 @@ impl WorkDir {
         }
         let fork =
             fork.ok_or_else(|| Error::new("unrelated", "这个目录的历史和主干没有共同的提交"))?;
+        let base_tree = match commit_base {
+            Some(tree) => tree.to_string(),
+            None => center.git.tree_of(&fork)?,
+        };
         let ours = center.git.tree_of(head)?;
         let main_tree = center.git.tree_of(main)?;
-        let committed = center.merge_trees(&fork, &ours, &main_tree)?;
+        let committed = center.merge_trees(&base_tree, &ours, &main_tree)?;
         let joined = super::resolution::resolved_tree(center, committed, tree)?;
         let message = format!(
             "aigit: 并入主干 {}\n\n{}: {main}\n",
@@ -224,6 +231,10 @@ impl WorkDir {
         let (head, branch) = self.position()?;
         let main_ref = mirror::branch::branch_ref(center);
         let stale_branch = m.branch.as_deref() != branch.as_deref();
+        if !stale_branch && m.auto && head != m.head && center.git.is_ancestor(&m.main, &head)? {
+            self.finish_follow(center, &m)?;
+            return Ok(FinalizeOutcome::Done);
+        }
         let stale_head = !center.git.is_ancestor(&m.head, &head)?
             || ((who == Who::Follow || m.auto) && head != m.head);
         if stale_branch || stale_head {
@@ -238,7 +249,11 @@ impl WorkDir {
             return Ok(FinalizeOutcome::Moved);
         }
         let on_main = branch.as_deref() == Some(main_ref.as_str());
-        let effective_who = if m.auto && on_main { Who::Follow } else { who };
+        let effective_who = if m.auto && on_main && !self.in_step.get() {
+            Who::Follow
+        } else {
+            who
+        };
         let fork = center.git.merge_base(&head, &m.main)?;
         if fork.as_deref() == Some(m.main.as_str()) {
             if on_main && head == m.main {
@@ -256,8 +271,7 @@ impl WorkDir {
                     },
                 )?;
             }
-            self.state.merging = None;
-            self.save()?;
+            self.finish_follow(center, &m)?;
             return Ok(FinalizeOutcome::Done);
         }
         if effective_who == Who::Follow && on_main && fork.as_deref() != Some(head.as_str()) {
@@ -265,19 +279,50 @@ impl WorkDir {
             self.save()?;
             return Ok(FinalizeOutcome::Moved);
         }
-        let new_head = self.compute_finalize_head(center, &head, &m.main, fork, tree)?;
+        let new_head = self.compute_finalize_head(
+            center,
+            &head,
+            &m.main,
+            fork,
+            m.commit_base.as_deref(),
+            tree,
+        )?;
+        let outcome = self.advance_finalize(
+            center,
+            on_main,
+            &main_ref,
+            branch.as_deref(),
+            &head,
+            &new_head,
+            effective_who,
+        )?;
+        self.clear_position();
+        self.finish_finalize(center, &m, branch.as_deref(), on_main, who, outcome)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_finalize(
+        &mut self,
+        center: &Center,
+        on_main: bool,
+        main_ref: &str,
+        branch: Option<&str>,
+        head: &str,
+        new_head: &str,
+        effective_who: Who,
+    ) -> Result<AdvanceOutcome> {
         let msg = if effective_who == Who::Follow {
             "aigit: follow main"
         } else {
             "aigit: sync"
         };
-        let outcome = if on_main {
+        if on_main {
             mirror::advance(
                 center,
                 Advance {
-                    branch: &main_ref,
-                    from: &head,
-                    to: &new_head,
+                    branch: main_ref,
+                    from: head,
+                    to: new_head,
                     checkout: Some(Checkout::IndexOnly {
                         wd: self,
                         mode: IndexMove::Follow,
@@ -287,19 +332,10 @@ impl WorkDir {
                     sync_seen: true,
                     lock_held: false,
                 },
-            )?
+            )
         } else {
-            self.advance_index_and_ref(
-                center,
-                branch.as_deref(),
-                &head,
-                &new_head,
-                msg,
-                IndexMove::Follow,
-            )?
-        };
-        self.clear_position();
-        self.finish_finalize(center, &m, branch.as_deref(), on_main, who, outcome)
+            self.advance_index_and_ref(center, branch, head, new_head, msg, IndexMove::Follow)
+        }
     }
 
     fn finish_finalize(
@@ -314,8 +350,7 @@ impl WorkDir {
         match outcome {
             AdvanceOutcome::Advanced | AdvanceOutcome::AlreadyThere => {
                 failpoint("merge_head");
-                self.state.merging = None;
-                self.save()?;
+                self.finish_follow(center, m)?;
                 Ok(FinalizeOutcome::Done)
             }
             AdvanceOutcome::Moved { .. } => {

@@ -11,7 +11,7 @@ use super::conflict;
 use super::deliver::{hand_over, refresh};
 use super::hold;
 use super::hook::{Call, confirm_wait, land_now, may_land, record_agent_head};
-use super::note::{MAIN, mains};
+use super::note::{CORE, MAIN, Note, mains};
 use super::outcome::{self, SettleAt};
 use super::premise::Wait;
 use super::record;
@@ -239,7 +239,7 @@ fn finish_lead<'a>(
 
     let snap_session = locked.state.session.id.clone();
     let snap_seq = locked.state.session.hook_seq;
-    let (asked, settle_view, publish_ok) =
+    let (asked, settle_view, publish_error) =
         publish_and_land_at_turn_end(call, &mut locked.state, actor, actor_id, plan);
 
     if let Some(entry) = asked {
@@ -267,8 +267,9 @@ fn finish_lead<'a>(
     }
     if plan.can_continue {
         locked.state.session.last_files.clear();
-        locked.state.clear_due();
     }
+    locked.state.clear_due();
+    hang_publish_failed(&mut locked.state, actor_id, publish_error.as_deref());
 
     let standalone = is_subagent.then_some(actor_id);
     let (mut locked, reply) = match hand_over_turn(
@@ -292,7 +293,7 @@ fn finish_lead<'a>(
         sub_ending,
         plan,
         continued,
-        publish_ok,
+        publish_error.is_none(),
         &reply,
     );
     if let Err(e) = locked.save(false) {
@@ -323,9 +324,7 @@ fn hand_over_turn<'a>(
         )
     });
     if !plan.can_continue {
-        if !bg_waiting {
-            super::handover::mark_due_next_turn(&mut locked.state, mine);
-        }
+        super::handover::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
         return Some((locked, Reply::Nothing));
     }
     // On `continued == true`, `hand_over` will not block again: do not put
@@ -348,10 +347,31 @@ fn hand_over_turn<'a>(
         locked = wait_confirmed(call, locked, &mine, wait, snap_session, snap_seq)?;
     }
     let reply = hand_over(&mut locked.state, call.host, call.event, mine, wait);
-    if reply == Reply::Nothing && !bg_waiting {
-        super::handover::mark_due_next_turn(&mut locked.state, mine);
+    if reply == Reply::Nothing {
+        super::handover::mark_due_next_turn(&mut locked.state, mine, bg_waiting);
     }
     Some((locked, reply))
+}
+
+/// Key of the todo hung when the turn-end `publish` failed.
+pub const PUBLISH_FAILED: &str = "publish-failed";
+
+/// The turn-end `publish` failed: one todo asking to deal with it, the error
+/// quoted under it. Handed over like every todo (now, or at the next moment
+/// that can carry it when this turn end cannot); taken back once a turn-end
+/// `publish` gets through. A conflict with main has its own todo.
+fn hang_publish_failed(state: &mut DirState, actor_id: &str, error: Option<&str>) {
+    match error.filter(|_| state.repo.main_conflict.is_none()) {
+        Some(error) => {
+            let text = super::texts::publish_failed(error);
+            let mut note = Note::new(CORE, PUBLISH_FAILED, true, Vec::new(), text);
+            note.owner = Some(actor_id.to_string());
+            state.put(note, false);
+        }
+        None => {
+            state.withdraw(CORE, PUBLISH_FAILED);
+        }
+    }
 }
 
 fn finalize_turn_state(
@@ -404,17 +424,23 @@ fn publish_and_land_at_turn_end(
     actor: &ActorRole,
     actor_id: &str,
     plan: TurnPlan,
-) -> (Option<i64>, Option<LandingView>, bool) {
-    let out = match call.aigit.publish(&[]) {
+) -> (Option<i64>, Option<LandingView>, Option<String>) {
+    let catch_up = !hold::has_open_task(state, now());
+    let publish = if catch_up {
+        call.aigit.json(&["publish", "--catch-up"])
+    } else {
+        call.aigit.publish(&[])
+    };
+    let out = match publish {
         Ok(out) => out,
         Err(e) => {
             eprintln!("aigit-agent: 回合结束时没能记下版本：{e}");
+            let view = super::hook::snapshot_now(call, state).map(|s| s.landing_view());
             record_agent_head(state, actor_id, call.place.head_fast().as_deref());
-            return (None, None, false);
+            return (None, view, Some(e.message));
         }
     };
-    let snap = Snapshot::from(&out);
-    super::reverted::notify(state, &snap.reverted);
+    let mut snap = Snapshot::from(&out);
     refresh(state, &call.place, &call.aigit, &snap);
     let active_in_kernel = snap
         .last_entry
@@ -423,11 +449,11 @@ fn publish_and_land_at_turn_end(
         .map(|e| e.entry);
     let allowed = may_land(actor, call.event);
     let (asked, skip_settle) = if plan.land && allowed && snap.version.is_some() {
-        match land_now(call, state, &snap) {
+        match land_now(call, state, &mut snap) {
             Landing::Asked(entry) => (Some(entry), false),
             Landing::Nothing | Landing::CheckFailed => (active_in_kernel, false),
             Landing::SameAsMain | Landing::Held => (None, true),
-            Landing::Blocked => (None, false),
+            Landing::MissedLanding | Landing::Blocked => (None, false),
         }
     } else if plan.can_continue {
         (active_in_kernel, false)
@@ -443,149 +469,9 @@ fn publish_and_land_at_turn_end(
     record::observe(state, &snap, snap.head.clone());
     let final_head = state.repo.head.clone().or_else(|| call.place.head_fast());
     record_agent_head(state, actor_id, final_head.as_deref());
-    (asked, settle_view, true)
+    (asked, settle_view, None)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decision_table_lead_dispositions_and_local_bg() {
-        // Host unknown (`None`) with confirmed local bg in subtree: keep bg holds, stay busy
-        // (`land_version` returns `Held` because the task is still open).
-        let lead_bg = decide_turn(TurnInput {
-            is_lead: true,
-            disposition: TurnDisposition::Unverified,
-            host_bg: None,
-            subtree_bg: true,
-        });
-        assert_eq!(
-            lead_bg,
-            TurnPlan {
-                holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
-                land: true,
-                can_continue: false,
-                idle: IdleMark::Busy,
-            }
-        );
-
-        // Lead Complete: land, release subtree, can continue, confirmed idle.
-        assert_eq!(
-            decide_turn(TurnInput {
-                is_lead: true,
-                disposition: TurnDisposition::Complete,
-                host_bg: Some(false),
-                subtree_bg: false,
-            }),
-            TurnPlan {
-                holds: HoldAction::ReleaseSubtreeAll,
-                land: true,
-                can_continue: true,
-                idle: IdleMark::Idle { confirmed: true },
-            }
-        );
-
-        // Lead Unverified without bg: still lands, unconfirmed idle.
-        assert_eq!(
-            decide_turn(TurnInput {
-                is_lead: true,
-                disposition: TurnDisposition::Unverified,
-                host_bg: None,
-                subtree_bg: false,
-            }),
-            TurnPlan {
-                holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
-                land: true,
-                can_continue: true,
-                idle: IdleMark::Idle { confirmed: false },
-            }
-        );
-
-        // Lead Failed: still lands, never continues, stays busy.
-        assert_eq!(
-            decide_turn(TurnInput {
-                is_lead: true,
-                disposition: TurnDisposition::Failed,
-                host_bg: Some(false),
-                subtree_bg: false,
-            }),
-            TurnPlan {
-                holds: HoldAction::ReleaseSubtreeAll,
-                land: true,
-                can_continue: false,
-                idle: IdleMark::Busy,
-            }
-        );
-
-        // Lead WaitingBackground: confirms bg holds, never continues, stays busy
-        // (`land_version` returns `Held` because the task is still open).
-        assert_eq!(
-            decide_turn(TurnInput {
-                is_lead: true,
-                disposition: TurnDisposition::WaitingBackground,
-                host_bg: Some(true),
-                subtree_bg: false,
-            }),
-            TurnPlan {
-                holds: HoldAction::ConfirmBackground,
-                land: true,
-                can_continue: false,
-                idle: IdleMark::Busy,
-            }
-        );
-    }
-
-    #[test]
-    fn decision_table_helper_and_host_bg_release_rules() {
-        // Host says no background (`Some(false)`): ALWAYS release actor + descendants.
-        for (is_lead, disposition, subtree_bg) in [
-            (true, TurnDisposition::Complete, true),
-            (true, TurnDisposition::Unverified, true),
-            (true, TurnDisposition::Failed, true),
-            (false, TurnDisposition::Complete, true),
-            (false, TurnDisposition::Unverified, true),
-            (false, TurnDisposition::Failed, true),
-        ] {
-            let p = decide_turn(TurnInput {
-                is_lead,
-                disposition,
-                host_bg: Some(false),
-                subtree_bg,
-            });
-            assert_eq!(p.holds, HoldAction::ReleaseSubtreeAll);
-        }
-
-        // Helper with local bg: stays busy and cannot continue.
-        assert_eq!(
-            decide_turn(TurnInput {
-                is_lead: false,
-                disposition: TurnDisposition::Unverified,
-                host_bg: None,
-                subtree_bg: true,
-            }),
-            TurnPlan {
-                holds: HoldAction::ReleaseSubtreeNonConfirmedBg,
-                land: false,
-                can_continue: false,
-                idle: IdleMark::Busy,
-            }
-        );
-
-        // Helper Complete: never lands, stays busy, can continue to hand over own todos.
-        assert_eq!(
-            decide_turn(TurnInput {
-                is_lead: false,
-                disposition: TurnDisposition::Complete,
-                host_bg: Some(false),
-                subtree_bg: false,
-            }),
-            TurnPlan {
-                holds: HoldAction::ReleaseSubtreeAll,
-                land: false,
-                can_continue: true,
-                idle: IdleMark::Busy,
-            }
-        );
-    }
-}
+#[path = "turn_tests.rs"]
+mod tests;

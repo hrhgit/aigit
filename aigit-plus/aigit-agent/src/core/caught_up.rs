@@ -5,17 +5,16 @@
 //! file whole.
 
 use super::caught_up_diff::{
-    BeforeRef, FileSpot, caught_up_spots, subtract_read_range, where_text_for_file_hunks,
+    FileSpot, StepSpot, caught_up_spots, subtract_read_range, where_text_for_file_hunks,
 };
 use super::config::Config;
 use super::note::{CORE, MAIN, Note, PerFile, path_matches};
 use super::place::Place;
-use super::record::diff;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
 use super::texts;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 pub const CAUGHT_UP: &str = "caught-up";
 const SUB_PREFIX: &str = "caught-up:";
@@ -53,7 +52,7 @@ pub enum CaughtUpPlan {
     ClearTold,
     Advance {
         told: Option<(String, String)>,
-        per_agent: BTreeMap<String, BTreeMap<String, FileSpot>>,
+        per_agent: BTreeMap<String, BTreeMap<String, Vec<StepSpot>>>,
         errors: Vec<String>,
     },
 }
@@ -90,33 +89,58 @@ pub fn plan_caught_up(
             errors: Vec::new(),
         };
     }
-    let changed = diff(place, &start, &base);
-    if changed.is_empty() {
-        return CaughtUpPlan::Advance {
-            told: Some((from, base)),
-            per_agent: BTreeMap::new(),
-            errors: Vec::new(),
-        };
-    }
-    let groups = collect_agent_groups(place, state, &start, &base, &changed);
-    if groups.shared.is_empty() {
-        return CaughtUpPlan::Advance {
-            told: Some((from, base)),
-            per_agent: BTreeMap::new(),
-            errors: Vec::new(),
-        };
-    }
-    let (computed, errors) = compute_spots(place, state, &base, groups.shared);
-    let mut per_agent = BTreeMap::new();
-    for (agent, pairs) in groups.per_agent {
-        let mut spots = BTreeMap::new();
-        for (eff_start, path) in pairs {
-            if let Some(spot) = computed.get(&(eff_start, path.clone())) {
-                spots.insert(path, spot.clone());
-            }
+    let mut per_agent: BTreeMap<String, BTreeMap<String, Vec<StepSpot>>> = BTreeMap::new();
+    let mut errors = Vec::new();
+    let mut seen_before = HashMap::new();
+    let paths = state
+        .session
+        .seen
+        .values()
+        .flat_map(|seen| seen.keys().cloned())
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let steps = &snap.caught_up_steps;
+    let begin = steps
+        .iter()
+        .rposition(|s| s[1] == start)
+        .map_or(0, |i| i + 1);
+    for [old_main, new_main, old_tree, new_tree] in &steps[begin..] {
+        if old_tree == new_tree {
+            continue;
         }
-        if !spots.is_empty() {
-            per_agent.insert(agent, spots);
+        match caught_up_spots(place, old_tree, new_tree, &paths) {
+            Ok(spots) => {
+                for (agent, seen) in &state.session.seen {
+                    for (path, spot) in &spots {
+                        if let Some(head) = seen.get(path)
+                            && (head == old_main
+                                || *seen_before.entry((head, new_main)).or_insert_with(|| {
+                                    match place.git_code(&[
+                                        "merge-base",
+                                        "--is-ancestor",
+                                        new_main,
+                                        head,
+                                    ]) {
+                                        Ok((code, _)) => code == 1,
+                                        Err(e) => {
+                                            errors.push(e);
+                                            false
+                                        }
+                                    }
+                                }))
+                        {
+                            per_agent
+                                .entry(agent.clone())
+                                .or_default()
+                                .entry(path.clone())
+                                .or_default()
+                                .push(spot.clone());
+                        }
+                    }
+                }
+            }
+            Err(e) => errors.push(e),
         }
     }
     let told = errors.is_empty().then_some((from, base));
@@ -159,214 +183,35 @@ pub fn caught_up(state: &mut DirState, place: &Place, snap: &Snapshot) {
     apply_caught_up(state, plan);
 }
 
-struct AgentGroups {
-    per_agent: BTreeMap<String, Vec<(String, String)>>,
-    shared: BTreeMap<String, BTreeSet<String>>,
-}
-
-/// For each agent whose `seen` overlaps `changed`, resolve each path's
-/// effective start commit (`eff_start`), sharing git merge-base caches across
-/// all agents and deduplicating `(eff_start, path)` work into `shared`.
-fn collect_agent_groups(
-    place: &Place,
-    state: &DirState,
-    start: &str,
-    base: &str,
-    changed: &[String],
-) -> AgentGroups {
-    let mut base_cache: HashMap<String, Option<String>> = HashMap::new();
-    let mut newer_cache: HashMap<String, bool> = HashMap::new();
-    let mut per_agent: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut shared: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (agent, seen_map) in &state.session.seen {
-        if seen_map.is_empty() {
-            continue;
-        }
-        for path in changed {
-            let Some(seen_head) = seen_map.get(path) else {
-                continue;
-            };
-            let Some(eff_start) = resolve_eff_start(
-                place,
-                start,
-                base,
-                seen_head,
-                &mut base_cache,
-                &mut newer_cache,
-            ) else {
-                continue;
-            };
-            shared
-                .entry(eff_start.clone())
-                .or_default()
-                .insert(path.clone());
-            per_agent
-                .entry(agent.clone())
-                .or_default()
-                .push((eff_start, path.clone()));
-        }
-    }
-    AgentGroups { per_agent, shared }
-}
-
-/// Resolve the earliest main commit after `seen_head` still relevant to
-/// `start..base`; returns `None` when `seen_head` is already at/after `base`.
-fn resolve_eff_start(
-    place: &Place,
-    start: &str,
-    base: &str,
-    seen_head: &str,
-    base_cache: &mut HashMap<String, Option<String>>,
-    newer_cache: &mut HashMap<String, bool>,
-) -> Option<String> {
-    if seen_head == base {
-        return None;
-    }
-    let seen_base = if seen_head == start {
-        Some(start.to_string())
-    } else {
-        base_cache
-            .entry(seen_head.to_string())
-            .or_insert_with(|| place.git(&["merge-base", seen_head, base]).ok())
-            .clone()
-    }?;
-    if seen_base == base {
-        return None;
-    }
-    if seen_base == start {
-        return Some(start.to_string());
-    }
-    let newer = *newer_cache.entry(seen_base.clone()).or_insert_with(|| {
-        place
-            .git(&["merge-base", "--is-ancestor", start, &seen_base])
-            .is_ok()
-    });
-    Some(if newer { seen_base } else { start.to_string() })
-}
-
-/// Compute changed-line spots per `(eff_start, path)`. Combines `rev-parse` and
-/// parent inspection into a single `git show -s --format=%H%x1f%T%x1f%P` call,
-/// skipping `merge-base --is-ancestor` whenever `eff_start` is an immediate
-/// parent of `before` (the normal version-commit case). When `before` was
-/// recorded on an older main `v_base` preceding `eff_start`, uses
-/// [`BeforeRef::Rebased`] so the directory's own landed work is still excluded.
-fn compute_spots(
-    place: &Place,
-    state: &DirState,
-    base: &str,
-    shared_groups: BTreeMap<String, BTreeSet<String>>,
-) -> (HashMap<(String, String), FileSpot>, Vec<String>) {
-    let mut before = None;
-    let mut same_tree = false;
-    let mut before_parents: Vec<String> = Vec::new();
-    if let Some(v) = state.repo.recorded.as_deref()
-        && let Ok(out) = place.git(&["show", "-s", "--format=%H%x1f%T%x1f%P", v, base])
-    {
-        let mut lines = out.lines();
-        if let (Some(v_line), Some(b_line), None) = (lines.next(), lines.next(), lines.next()) {
-            let mut vp = v_line.splitn(3, '\x1f');
-            let mut bp = b_line.splitn(3, '\x1f');
-            if let (Some(_v_sha), Some(v_tree), Some(v_pars), Some(_b_sha), Some(b_tree), Some(_)) = (
-                vp.next(),
-                vp.next(),
-                vp.next(),
-                bp.next(),
-                bp.next(),
-                bp.next(),
-            ) {
-                before = Some(v.to_string());
-                same_tree = v_tree == b_tree;
-                before_parents = v_pars.split_whitespace().map(str::to_string).collect();
-            }
-        }
-    }
-    let known_version_base = state
-        .repo
-        .version
-        .as_deref()
-        .filter(|v| Some(*v) == before.as_deref())
-        .and(state.repo.version_base.as_deref());
-    let mut cached_v_base: Option<Option<String>> = None;
-    let mut computed = HashMap::new();
-    let mut errors = Vec::new();
-    for (eff_start, path_set) in shared_groups {
-        let paths: Vec<String> = path_set.into_iter().collect();
-        let before_ref = resolve_before_ref(
-            place,
-            before.as_deref(),
-            known_version_base,
-            &before_parents,
-            &eff_start,
-            base,
-            &mut cached_v_base,
-        );
-        if matches!(before_ref, BeforeRef::Direct { .. }) && same_tree {
-            continue;
-        }
-        match caught_up_spots(place, &eff_start, before_ref, base, &paths) {
-            Ok(spots) => {
-                for (path, spot) in spots {
-                    computed.insert((eff_start.clone(), path), spot);
-                }
-            }
-            Err(err) => errors.push(err),
-        }
-    }
-    (computed, errors)
-}
-
-fn resolve_before_ref<'a>(
-    place: &Place,
-    before: Option<&'a str>,
-    known_version_base: Option<&str>,
-    before_parents: &[String],
-    eff_start: &str,
-    base: &str,
-    cached_v_base: &'a mut Option<Option<String>>,
-) -> BeforeRef<'a> {
-    let Some(v) = before else {
-        return BeforeRef::None;
+fn fold_steps(initial: Option<FileSpot>, steps: Vec<StepSpot>) -> Option<FileSpot> {
+    let mut it = steps.into_iter();
+    let mut acc = match initial {
+        Some(spot) => spot,
+        None => it.next()?.spot,
     };
-    if known_version_base == Some(eff_start)
-        || before_parents.iter().any(|p| p == eff_start)
-        || place
-            .git(&["merge-base", "--is-ancestor", eff_start, v])
-            .is_ok()
-    {
-        return BeforeRef::Direct { before: v };
+    for step in it {
+        acc.apply_step(&step);
     }
-    let v_base = cached_v_base
-        .get_or_insert_with(|| place.git(&["merge-base", v, base]).ok())
-        .as_deref();
-    if let Some(vb) = v_base
-        && place
-            .git(&["merge-base", "--is-ancestor", vb, eff_start])
-            .is_ok()
-    {
-        return BeforeRef::Rebased {
-            v_base: vb,
-            before: v,
-        };
-    }
-    BeforeRef::None
+    Some(acc)
 }
 
-/// Merge new caught-up spots directly into `agent`'s caught-up note in place,
-/// preserving any undelivered paths, their queued `due` marks, and `since` from
-/// an earlier stretch without withdraw-and-reinsert workarounds.
+/// Merge new caught-up steps directly into `agent`'s caught-up note in place,
+/// preserving any undelivered paths and hunks (shifted across newer line
+/// edits), their queued `due` marks, and `since` from an earlier stretch.
 fn upsert_agent_caught_up(
     state: &mut DirState,
     agent: &str,
-    mut file_spots: BTreeMap<String, FileSpot>,
+    mut step_map: BTreeMap<String, Vec<StepSpot>>,
 ) {
     let key = key_for(agent);
     if let Some(i) = state.find(CORE, &key) {
         let mut note = std::mem::take(&mut state.inbox.notes[i]);
         let old_pf = note.per_file.as_ref();
         let mut kept_old = false;
+        let mut file_spots: BTreeMap<String, FileSpot> = BTreeMap::new();
         for p in note.paths.iter().filter(|p| !note.told.contains(p)) {
             kept_old = true;
-            file_spots.entry(p.clone()).or_insert_with(|| FileSpot {
+            let prior = FileSpot {
                 text: old_pf
                     .and_then(|pf| pf.spots.get(p))
                     .cloned()
@@ -375,7 +220,16 @@ fn upsert_agent_caught_up(
                     .and_then(|pf| pf.hunks.get(p))
                     .cloned()
                     .unwrap_or_default(),
-            });
+            };
+            let steps = step_map.remove(p).unwrap_or_default();
+            if let Some(merged) = fold_steps(Some(prior), steps) {
+                file_spots.insert(p.clone(), merged);
+            }
+        }
+        for (p, steps) in step_map {
+            if let Some(merged) = fold_steps(None, steps) {
+                file_spots.insert(p, merged);
+            }
         }
         let (spots, hunks) = split_file_spots(file_spots);
         let old_told = std::mem::take(&mut note.told);
@@ -400,6 +254,10 @@ fn upsert_agent_caught_up(
         state.inbox.notes[i] = note;
         return;
     }
+    let file_spots: BTreeMap<String, FileSpot> = step_map
+        .into_iter()
+        .filter_map(|(p, steps)| Some((p, fold_steps(None, steps)?)))
+        .collect();
     let (spots, hunks) = split_file_spots(file_spots);
     let files: Vec<String> = spots.keys().cloned().collect();
     let text = texts::caught_up(&files, &spots);

@@ -168,6 +168,7 @@ impl WorkDir {
         scope: SnapshotScope<'_>,
     ) -> Result<Snapshot> {
         self.ensure_worktree()?;
+        self.check_no_pending_write(center)?;
         match scope {
             SnapshotScope::Full => {
                 let tree = self

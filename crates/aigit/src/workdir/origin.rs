@@ -49,7 +49,7 @@ pub(super) fn is_local_dir(item: &Value, dir_id: &str, machine: &str) -> bool {
 /// All open changes on this machine whose recorded `dir.id` matches `dir_id`
 /// (both `dir.attached == true` and detached reopened changes), together with
 /// the snapshot `main` commit. Reuses the fresh same-command cache when available.
-pub(super) fn open_for_dir(center: &Center, dir_id: &str) -> Result<(String, Vec<Value>)> {
+pub(super) fn open_for_dir(center: &Center, dir_id: &str) -> Result<Vec<Value>> {
     if let Some(hit) = center.cached_open_for_dir(dir_id) {
         return Ok(hit);
     }
@@ -58,25 +58,24 @@ pub(super) fn open_for_dir(center: &Center, dir_id: &str) -> Result<(String, Vec
 
 /// Fresh kernel query for all open changes belonging to `dir_id` on this
 /// machine, bypassing any same-command cache.
-pub(super) fn open_for_dir_fresh(center: &Center, dir_id: &str) -> Result<(String, Vec<Value>)> {
+pub(super) fn open_for_dir_fresh(center: &Center, dir_id: &str) -> Result<Vec<Value>> {
     let resp = center.ask(json!({
         "op": "changes",
         "open": true,
         "dir_id": dir_id,
-        "with": ["dir", "landings"],
+        "with": ["dir"],
         "on_disk": true,
     }))?;
-    let main = resp["main"].as_str().unwrap_or("").to_string();
     let raw = resp["changes"].as_array().cloned().unwrap_or_default();
     if raw.is_empty() {
-        return Ok((main, Vec::new()));
+        return Ok(Vec::new());
     }
     let ours = center.machine_id()?;
     let items = raw
         .into_iter()
         .filter(|c| is_local_dir(c, dir_id, &ours))
         .collect();
-    Ok((main, items))
+    Ok(items)
 }
 
 /// Whether the work directory a change was published from (`dir` of `show`) is

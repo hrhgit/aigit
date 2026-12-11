@@ -22,7 +22,27 @@ pub(crate) fn dirs_text(listed: &Value) -> String {
             None => "没有进行中的改动".to_string(),
         };
         let (dir, branch) = (s(&row["dir"]), s(&row["branch"]));
-        format!("{dir}  {branch}  {}", doing.trim_end())
+        let mut line = format!("{dir}  {branch}  {}", doing.trim_end());
+        if row.get("status").is_some() {
+            let mut status = row.clone();
+            status["workdir"] = row["dir"].clone();
+            status["main"] = listed["main"].clone();
+            status["behind"] = serde_json::json!(row["base"] != listed["main"]);
+            let base = short(&row["base"]);
+            let main = short(&listed["main"]);
+            if base.is_empty() {
+                line.push_str(&format!("\n  基线未知，主干 {main}"));
+            } else {
+                line.push_str(&format!("\n  基线 {base}，主干 {main}"));
+            }
+            if row["status"].is_object() || status["behind"] == true {
+                for detail in crate::work_text::work_details(&status) {
+                    line.push_str("\n  ");
+                    line.push_str(&detail);
+                }
+            }
+        }
+        line
     };
     lines_or(&listed["dirs"], line, "没有已接入的工作目录")
 }

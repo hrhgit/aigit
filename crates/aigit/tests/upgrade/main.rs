@@ -145,6 +145,13 @@ fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
             obj.insert("workdir".into(), json!(wd.replace(root, "<ROOT>")));
         }
         if is_f2 {
+            assert_eq!(obj.remove("caught_up_steps"), Some(json!([])));
+            assert_eq!(obj.remove("caught_up_step_list"), Some(json!([])));
+            assert!(obj.remove("missed_landing").is_some());
+            assert_eq!(
+                obj.remove("reverted_total").and_then(|v| v.as_u64()),
+                obj["reverted"].as_array().map(|rows| rows.len() as u64)
+            );
             assert!(
                 obj.remove("reverted").is_some_and(|r| r.is_array()),
                 "format 2 status must include `reverted` array"

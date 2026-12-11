@@ -1,6 +1,8 @@
 //! Recovering lost local/center version state (`recall`, `center_lost`,
 //! `newest_kept`) and adopting collaborator versions (`adopt`).
 use super::WorkDir;
+use super::recover_files::{Action, Taken, WriteStep};
+use super::state::TreeMove;
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
 use aigit_core::git::trailers;
@@ -24,6 +26,34 @@ pub(super) struct ChangeVersions {
     pub title: String,
     pub latest_labels: Value,
     pub versions: Vec<VersionMeta>,
+    /// `(main_commit, version)` of each landing, in trunk order (only with versions).
+    pub landings: Vec<(String, String)>,
+}
+
+impl ChangeVersions {
+    /// Which version the files here were made from, when this directory lost
+    /// its record: the one with the same tree (and base), else the version of
+    /// the newest landing this directory has already followed (its base
+    /// contains it), else the first.
+    pub(super) fn own_version(
+        &self,
+        center: &Center,
+        tree: &str,
+        base: &str,
+    ) -> Result<Option<&VersionMeta>> {
+        let by_tree = (self.versions.iter().rev())
+            .find(|v| v.tree == tree && v.base == base)
+            .or_else(|| self.versions.iter().rev().find(|v| v.tree == tree));
+        if by_tree.is_some() {
+            return Ok(by_tree);
+        }
+        for (main_commit, version) in self.landings.iter().rev() {
+            if center.git.is_ancestor(main_commit, base)? {
+                return Ok(self.versions.iter().find(|v| &v.commit == version));
+            }
+        }
+        Ok(self.versions.first())
+    }
 }
 
 fn parse_change_versions(item: &Value, with_versions: bool) -> ChangeVersions {
@@ -53,6 +83,14 @@ fn parse_change_versions(item: &Value, with_versions: bool) -> ChangeVersions {
         title: item["title"].as_str().unwrap_or("").to_string(),
         latest_labels: item["latest"]["labels"].clone(),
         versions,
+        landings: super::items(&item["landings"])
+            .filter_map(|l| {
+                Some((
+                    l["main_commit"].as_str()?.to_string(),
+                    l["version"].as_str()?.to_string(),
+                ))
+            })
+            .collect(),
     }
 }
 
@@ -67,7 +105,7 @@ pub(super) fn fetch_change_versions(
         return Ok(Some(parse_change_versions(&item, false)));
     }
     let req = if with_versions {
-        json!({"op": "changes", "ids": [change], "with": ["versions"], "on_disk": true})
+        json!({"op": "changes", "ids": [change], "with": ["versions", "landings"], "on_disk": true})
     } else {
         json!({"op": "changes", "ids": [change], "on_disk": true})
     };
@@ -130,14 +168,9 @@ impl WorkDir {
         if cv.state != "open" || cv.versions.is_empty() {
             return Ok(());
         }
-        let matched = cv
-            .versions
-            .iter()
-            .rev()
-            .find(|v| v.tree == tree && v.base == base)
-            .or_else(|| cv.versions.iter().rev().find(|v| v.tree == tree))
-            .unwrap_or(&cv.versions[0]);
-        self.note_meta(matched)?;
+        if let Some(matched) = cv.own_version(center, tree, base)? {
+            self.note_meta(matched)?;
+        }
         Ok(())
     }
 
@@ -212,15 +245,12 @@ impl WorkDir {
             }
             return Ok((Adopt::No, None));
         };
-        if self.state.last_version.is_none() && cv.state == "open" && !cv.versions.is_empty() {
-            let matched = cv
-                .versions
-                .iter()
-                .rev()
-                .find(|v| v.tree == tree && v.base == base)
-                .or_else(|| cv.versions.iter().rev().find(|v| v.tree == tree))
-                .unwrap_or(&cv.versions[0]);
-            self.note_meta(matched)?;
+        if self.state.last_version.is_none()
+            && cv.state == "open"
+            && let Some(matched) = cv.own_version(center, tree, base)?
+        {
+            let matched = matched.clone();
+            self.note_meta(&matched)?;
         }
         if cv.state != "open" {
             // Closed mid-flight: handled in the single closed handler inside `publish`.
@@ -270,12 +300,57 @@ impl WorkDir {
         if !merged.clean() && !markers {
             return Ok((Adopt::Conflict(merged.conflicts), None));
         }
-        self.apply(tree, &merged.tree)?;
-        if !center.git.is_ancestor(&latest.base, base)? {
-            self.merging_in(latest.base.clone(), false)?;
-        }
-        self.state.unresolved = merged.conflicts;
-        self.note_meta(latest)?;
+        let taken = Taken::from(latest);
+        let merging = (!center.git.is_ancestor(&latest.base, base)?).then(|| latest.base.clone());
+        self.write_adopted(tree, &merged.tree, merged.conflicts, taken, merging)?;
         Ok((Adopt::Done(merged.tree), None))
+    }
+
+    fn write_adopted(
+        &mut self,
+        from_tree: &str,
+        to_tree: &str,
+        conflicts: Vec<String>,
+        taken: Taken,
+        merging: Option<String>,
+    ) -> Result<()> {
+        let head = self.head()?;
+        let step = WriteStep {
+            branch: self.branch()?,
+            from: head.clone(),
+            to: head,
+            files: TreeMove {
+                from: from_tree.into(),
+                to: to_tree.into(),
+            },
+            action: Action::Adopt {
+                version: taken.clone(),
+                conflicts: conflicts.clone(),
+                merging: merging.clone(),
+            },
+        };
+        self.write_step(&step, "adopt_before_files")?;
+        if let Some(main) = merging {
+            self.merging_in(main, false)?;
+        }
+        self.state.unresolved = conflicts;
+        self.note_taken(&taken)?;
+        self.clear_write_step()
+    }
+
+    /// Note a version taken into the files as the last one recorded here.
+    pub(super) fn note_taken(&mut self, v: &Taken) -> Result<()> {
+        self.note_last_with_index(&v.commit, &v.tree, &v.base, v.head.as_deref(), None)
+    }
+}
+
+impl From<&VersionMeta> for Taken {
+    fn from(v: &VersionMeta) -> Self {
+        Taken {
+            commit: v.commit.clone(),
+            tree: v.tree.clone(),
+            base: v.base.clone(),
+            head: v.head.clone(),
+        }
     }
 }

@@ -55,6 +55,10 @@ fn end_if_done(
         return Ok(None);
     }
     // Someone else published a newer version (`adopt` takes it in): not in files yet.
+    // A directory that lost its record recalls its version from the center first.
+    if wd.state.last_version.is_none() {
+        wd.recall(center, tree, main)?;
+    }
     let newest = item["latest"]["commit"].as_str();
     if newest.is_some() && newest != wd.state.last_version.as_deref() {
         return Ok(None);
@@ -102,7 +106,7 @@ pub(super) fn reached_main(
     {
         return Ok(None);
     }
-    if wd.state.change.is_none() {
+    if wd.state.change.is_none() || center.git.ref_commit(MAIN)?.as_deref() != Some(main) {
         return Ok(None);
     }
     let owned_tree;
@@ -114,6 +118,9 @@ pub(super) fn reached_main(
         }
     };
     let ended = end_if_done(center, wd, tree, main)?;
+    if let Some(ref closed) = ended {
+        wd.closed_change = Some((closed.change.clone(), closed.reason.clone()));
+    }
     if remember_landed
         && let Some(ref closed) = ended
         && closed.reason == "landed"
@@ -132,29 +139,35 @@ pub(super) fn reached_main(
 }
 
 impl WorkDir {
+    /// Persist the notice and end the merge. Automatic follow keeps its journal through the close check.
+    pub(super) fn finish_follow(
+        &mut self,
+        center: &Center,
+        m: &super::state::Merging,
+    ) -> Result<()> {
+        self.record_follow(center, m)?;
+        self.state.merging = None;
+        self.save()?;
+        if !m.auto {
+            self.clear_write_step()?;
+        }
+        Ok(())
+    }
+
     /// Finalize an automatic catch-up (`merging` already set) and run `reached_main`.
     pub(super) fn taken_in(
         &mut self,
         center: &Center,
         merged: &str,
         main: &str,
-        base: &str,
     ) -> Result<FinalizeOutcome> {
-        let prev_caught = self.state.caught_up_from.clone();
-        let prev_to = self.state.caught_up_to.clone();
-        self.state.caught_up_from.get_or_insert(base.to_string());
-        self.state.caught_up_to = Some(main.to_string());
-        self.state.catch_up_error.clear();
-        self.save()?;
         test_pause("catch_up_before_finalize");
         let outcome = self.finalize(center, merged, Who::Follow)?;
         if outcome != FinalizeOutcome::Done {
-            self.state.caught_up_from = prev_caught;
-            self.state.caught_up_to = prev_to;
-            self.save()?;
             return Ok(outcome);
         }
         reached_main(center, self, Some(merged), main, true)?;
+        self.clear_write_step()?;
         Ok(FinalizeOutcome::Done)
     }
 }
@@ -168,9 +181,7 @@ pub(crate) fn after_main_checkout_ff(
     from: &str,
     main: &str,
 ) -> Result<()> {
-    wd.state.caught_up_from.get_or_insert(from.to_string());
-    wd.state.caught_up_to = Some(main.to_string());
-    wd.state.catch_up_error.clear();
+    wd.record_step(from, main, None);
     wd.save()?;
     if center.git.ref_commit(MAIN)?.as_deref() != Some(main) {
         return Ok(());

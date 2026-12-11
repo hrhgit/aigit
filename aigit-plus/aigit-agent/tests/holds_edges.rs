@@ -500,7 +500,7 @@ fn wrong_format_rebuilt_and_background_hold_clamped() {
     let state_path = scene.state_file("a");
     let dir_a = scene.git(&scene.dir("a"), &["rev-parse", "--show-toplevel"]);
     let wrong_fmt = json!({
-        "format": aigit_agent::core::state::FORMAT - 1,
+        "format": aigit_agent::core::state::FORMAT + 1,
         "dir": dir_a,
         "recovered": false,
         "session": {
