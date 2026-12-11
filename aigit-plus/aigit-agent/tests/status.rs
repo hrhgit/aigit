@@ -234,7 +234,10 @@ fn status_held_count_matches_pending_notes_in_state_file_across_idle_and_deliver
     );
 
     // Start a new turn on an unrelated file -> directory is no longer dormant,
-    // so top-level `held` now includes `caught-up` as well.
+    // so top-level `held` now includes `caught-up` as well. Lift `alarmAfter`
+    // first: a slow `status` (many git processes under `AIGIT_NO_LIB=1` or a
+    // loaded machine) must not let the new turn count as dormant by time again.
+    scene.config("aigit-agent.alarmAfter", "3600");
     scene.read_file("a", "sa", "g.txt");
     assert!(
         scene.state("a")["session"]["idle"].is_null(),
