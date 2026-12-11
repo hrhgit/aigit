@@ -42,6 +42,7 @@ pub use dirs::{close_gone, dirs};
 pub(crate) use done::{after_main_checkout_ff, reached_main};
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
+pub use peer_conflicts::{PeerHint, peer_conflict_hints};
 pub use publish::publish_only;
 pub use queue_ops::retry_entry;
 pub(crate) use report::show_rejection;

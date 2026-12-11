@@ -301,7 +301,13 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
         } => {
             let center = session.prepare_readonly()?;
             let r = workdir::status_command(center, &dir, no_plugins, all_reverted)?;
-            told(r, work_text::status_text)
+            let text = if cli.json {
+                String::new()
+            } else {
+                let peers = workdir::peer_conflict_hints(center, &r)?;
+                work_text::status_text_with_peers(&r, &peers)
+            };
+            out(r, text)
         }
         Cmd::New { title } => {
             let center = session.prepare()?;

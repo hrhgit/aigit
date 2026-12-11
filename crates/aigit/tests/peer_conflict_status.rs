@@ -1,5 +1,6 @@
 //! `aigit status` peer conflict formatting: directory name, >5-file truncation,
-//! and relay detection (direct ancestor and `git cherry`).
+//! and relay detection (direct ancestor and `git cherry`), while keeping
+//! `status --json` conflicts identical to the kernel.
 mod common;
 
 use common::{Lab, landed};
@@ -21,7 +22,7 @@ fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ances
     let (w1, w2) = (lab.connect("w1"), lab.connect("w2"));
 
     // 1. Genuine parallel edits across 6 files: status shows dir name, truncates
-    //    at 5 files with "等共 6 个文件", and does NOT mark as relay.
+    //    at 5 files with "等共 6 个文件", does NOT mark as relay, and keeps JSON intact.
     for i in 1..=6 {
         lab.write(
             &w1,
@@ -38,14 +39,13 @@ fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ances
     lab.quiet(&w2, &["publish", "--title", "w2 parallel"]);
 
     let st_par_json = lab.quiet(&w2, &["status", "--no-plugins"]);
-    let conflict = &st_par_json["status"]["conflicts"][0];
-    assert_eq!(conflict["contained_in_head"], false, "{st_par_json}");
-    assert_eq!(conflict["dir"]["gone"], false, "{st_par_json}");
-    assert!(
-        conflict["dir"]["path"]
-            .as_str()
-            .is_some_and(|p| p.ends_with("w1")),
-        "{st_par_json}"
+    assert_eq!(
+        st_par_json["status"]["conflicts"][0]["paths"]
+            .as_array()
+            .unwrap()
+            .len(),
+        6,
+        "JSON keeps full path list: {st_par_json}"
     );
     let st_par_txt = lab.text(&w2, &["status", "--no-plugins"]);
     assert!(st_par_txt.contains("目录 w1"), "{st_par_txt}");
@@ -57,7 +57,7 @@ fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ances
     assert!(!st_par_txt.contains("像是接力留下的"), "{st_par_txt}");
 
     // 2. Relay method 1 (direct ancestor): w1 commits C_W1 and publishes;
-    //    w2 fast-forwards onto C_W1 and edits further.
+    //    w_anc fast-forwards onto C_W1 and edits further.
     lab.git(&w1, &["add", "-A"]);
     lab.git(&w1, &["commit", "-q", "-m", "w1 committed"]);
     let c_w1 = lab.git(&w1, &["rev-parse", "HEAD"]);
@@ -81,14 +81,6 @@ fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ances
             .0,
         0
     );
-    let anc_json = lab.quiet(&w_anc, &["status", "--no-plugins"]);
-    let anc_c1 = anc_json["status"]["conflicts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["dir"]["path"].as_str().is_some_and(|p| p.ends_with("w1")))
-        .expect("conflict with w1");
-    assert_eq!(anc_c1["contained_in_head"], true, "{anc_json}");
     let anc_txt = lab.text(&w_anc, &["status", "--no-plugins"]);
     assert!(
         anc_txt.contains("目录 w1")
@@ -100,14 +92,15 @@ fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ances
     // Uncommitted edit in w1 breaks containment (w1 now has content not in w_anc).
     lab.write(&w1, "extra_uncommitted.txt", "only in w1\n");
     lab.quiet(&w1, &["publish"]);
-    let anc_dirty = lab.quiet(&w_anc, &["status", "--no-plugins"]);
-    let anc_dirty_c1 = anc_dirty["status"]["conflicts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["dir"]["path"].as_str().is_some_and(|p| p.ends_with("w1")))
-        .expect("conflict with w1");
-    assert_eq!(anc_dirty_c1["contained_in_head"], false, "{anc_dirty}");
+    let anc_dirty_txt = lab.text(&w_anc, &["status", "--no-plugins"]);
+    let w1_line = anc_dirty_txt
+        .lines()
+        .find(|l| l.contains("目录 w1"))
+        .expect("w1 conflict line");
+    assert!(
+        !w1_line.contains("像是接力留下的"),
+        "uncommitted peer work must not be marked as relay: {w1_line}"
+    );
 
     // Restore w1 clean at c_w1.
     std::fs::remove_file(w1.join("extra_uncommitted.txt")).unwrap();
@@ -134,19 +127,14 @@ fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ances
             .0,
         0
     );
-    let ch_json = lab.quiet(&w_cherry, &["status", "--no-plugins"]);
-    let ch_c1 = ch_json["status"]["conflicts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["dir"]["path"].as_str().is_some_and(|p| p.ends_with("w1")))
-        .expect("conflict with w1");
-    assert_eq!(ch_c1["contained_in_head"], true, "{ch_json}");
     let ch_txt = lab.text(&w_cherry, &["status", "--no-plugins"]);
+    let ch_w1_line = ch_txt
+        .lines()
+        .find(|l| l.contains("目录 w1"))
+        .expect("w1 conflict line");
     assert!(
-        ch_txt.contains("目录 w1")
-            && ch_txt.contains("（它的提交都已在这个目录里，像是接力留下的，可以关掉）"),
-        "{ch_txt}"
+        ch_w1_line.contains("（它的提交都已在这个目录里，像是接力留下的，可以关掉）"),
+        "{ch_w1_line}"
     );
 
     // An extra commit in w1 not cherry-picked into w_cherry must clear the relay note.
@@ -154,14 +142,15 @@ fn status_shows_peer_dir_name_truncates_over_five_files_and_marks_relay_by_ances
     lab.git(&w1, &["add", "-A"]);
     lab.git(&w1, &["commit", "-q", "-m", "w1 second commit"]);
     lab.quiet(&w1, &["publish"]);
-    let ch_after = lab.quiet(&w_cherry, &["status", "--no-plugins"]);
-    let ch_after_c1 = ch_after["status"]["conflicts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["dir"]["path"].as_str().is_some_and(|p| p.ends_with("w1")))
-        .expect("conflict with w1");
-    assert_eq!(ch_after_c1["contained_in_head"], false, "{ch_after}");
+    let ch_after_txt = lab.text(&w_cherry, &["status", "--no-plugins"]);
+    let ch_after_w1 = ch_after_txt
+        .lines()
+        .find(|l| l.contains("目录 w1"))
+        .expect("w1 conflict line");
+    assert!(
+        !ch_after_w1.contains("像是接力留下的"),
+        "extra unpicked commit must clear relay hint: {ch_after_w1}"
+    );
 }
 
 #[test]

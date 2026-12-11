@@ -1,7 +1,8 @@
 //! Human-readable formatting for `aigit` command outputs.
-use crate::workdir::{self, items};
+use crate::workdir::{self, PeerHint, items};
 use aigit_core::names::format_who;
 use serde_json::Value;
+use std::collections::HashMap;
 
 pub(crate) use crate::work_text::work_text;
 
@@ -84,7 +85,11 @@ fn dir_display_name<'a>(dir: &'a str, all_dirs: &[&str]) -> &'a str {
     }
 }
 
-pub(crate) fn conflict_line_with_dirs(c: &Value, all_dirs: &[&str]) -> String {
+pub(crate) fn conflict_line_with_hint(
+    c: &Value,
+    hint: Option<&PeerHint>,
+    all_dirs: &[&str],
+) -> String {
     let file_list = conflict_paths(&c["paths"]);
     if c["with"].is_null() {
         return format!("和主干冲突：{file_list}");
@@ -92,16 +97,15 @@ pub(crate) fn conflict_line_with_dirs(c: &Value, all_dirs: &[&str]) -> String {
     let who = format_who(&c["who"], s(&c["name"]));
     let title = s(&c["title"]);
     let id = short(&c["with"]);
-    let dir_name = (c["dir"]["gone"] != true)
-        .then(|| c["dir"]["path"].as_str())
-        .flatten()
+    let dir_name = hint
+        .and_then(|h| h.dir.as_deref())
         .filter(|p| !p.is_empty())
         .map(|p| dir_display_name(p, all_dirs));
     let detail = match dir_name {
         Some(name) => format!("目录 {name}，{id} “{title}”"),
         None => format!("{id} “{title}”"),
     };
-    let tail = if c["contained_in_head"] == true {
+    let tail = if hint.is_some_and(|h| h.contained_in_head) {
         "（它的提交都已在这个目录里，像是接力留下的，可以关掉）"
     } else {
         ""
@@ -110,22 +114,27 @@ pub(crate) fn conflict_line_with_dirs(c: &Value, all_dirs: &[&str]) -> String {
 }
 
 pub(crate) fn conflict_line(c: &Value) -> String {
-    conflict_line_with_dirs(c, &[])
+    conflict_line_with_hint(c, None, &[])
 }
 
-pub(crate) fn conflict_lines(conflicts: &Value, workdir: Option<&str>) -> Vec<String> {
+pub(crate) fn conflict_lines(
+    conflicts: &Value,
+    workdir: Option<&str>,
+    hints: &HashMap<String, PeerHint>,
+) -> Vec<String> {
     let mut dirs: Vec<&str> = workdir.filter(|w| !w.is_empty()).into_iter().collect();
-    for c in items(conflicts) {
-        if c["dir"]["gone"] != true
-            && let Some(p) = c["dir"]["path"].as_str().filter(|p| !p.is_empty())
-        {
+    for h in hints.values() {
+        if let Some(p) = h.dir.as_deref().filter(|p| !p.is_empty()) {
             dirs.push(p);
         }
     }
     dirs.sort_unstable();
     dirs.dedup();
     items(conflicts)
-        .map(|c| conflict_line_with_dirs(c, &dirs))
+        .map(|c| {
+            let hint = c["with"].as_str().and_then(|id| hints.get(id));
+            conflict_line_with_hint(c, hint, &dirs)
+        })
         .collect()
 }
 
@@ -450,8 +459,6 @@ mod tests {
                 "who": {"name": "Alice", "machine": "dev", "agent": null},
                 "title": "task relay",
                 "paths": ["p1", "p2", "p3", "p4", "p5", "p6"],
-                "dir": {"path": "/tmp/wt/w1", "gone": false},
-                "contained_in_head": true,
             },
             {
                 "with": "73cff16d22222222",
@@ -459,8 +466,6 @@ mod tests {
                 "who": {"name": "Alice", "machine": "dev", "agent": null},
                 "title": "gone dir",
                 "paths": ["p1", "p2"],
-                "dir": {"path": "/tmp/wt/old", "gone": true},
-                "contained_in_head": false,
             },
             {
                 "with": "9988776633333333",
@@ -468,11 +473,31 @@ mod tests {
                 "who": {"name": "Bob", "machine": "dev", "agent": null},
                 "title": "same basename",
                 "paths": ["x.rs"],
-                "dir": {"path": "/tmp/other/w3", "gone": false},
-                "contained_in_head": false,
             }
         ]);
-        let lines = conflict_lines(&conflicts, Some("/tmp/wt/w3"));
+        let mut hints = HashMap::new();
+        hints.insert(
+            "ff5730ea11111111".to_string(),
+            PeerHint {
+                dir: Some("/tmp/wt/w1".into()),
+                contained_in_head: true,
+            },
+        );
+        hints.insert(
+            "73cff16d22222222".to_string(),
+            PeerHint {
+                dir: None,
+                contained_in_head: false,
+            },
+        );
+        hints.insert(
+            "9988776633333333".to_string(),
+            PeerHint {
+                dir: Some("/tmp/other/w3".into()),
+                contained_in_head: false,
+            },
+        );
+        let lines = conflict_lines(&conflicts, Some("/tmp/wt/w3"), &hints);
         assert_eq!(
             lines[0],
             "和 Alice@dev 的改动冲突（目录 w1，ff5730ea “task relay”）：p1、p2、p3、p4、p5 等共 6 个文件（它的提交都已在这个目录里，像是接力留下的，可以关掉）"

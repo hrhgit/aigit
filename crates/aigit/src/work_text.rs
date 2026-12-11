@@ -4,8 +4,9 @@ use crate::text::{
     conflict_lines, entry_line, event_line, has_main_conflict, main_checkout_has_conflict,
     mirror_line, paths, s, short,
 };
-use crate::workdir::{self, IN_LINE, items};
+use crate::workdir::{self, IN_LINE, PeerHint, items};
 use serde_json::Value;
+use std::collections::HashMap;
 
 fn is_tests_source(item: &Value, first_line: &str) -> bool {
     match item["source"].as_str() {
@@ -230,15 +231,16 @@ fn bare_center_text(r: &Value) -> String {
 }
 
 pub(crate) fn work_text(r: &Value) -> String {
-    text_of(r, false)
+    text_of(r, false, &HashMap::new())
 }
 
-/// `aigit status`: the work report plus this directory's reverted landings.
-pub(crate) fn status_text(r: &Value) -> String {
-    text_of(r, true)
+/// `aigit status`: the work report plus this directory's reverted landings and
+/// peer-conflict display hints (directory name and relay containment).
+pub(crate) fn status_text_with_peers(r: &Value, peers: &HashMap<String, PeerHint>) -> String {
+    text_of(r, true, peers)
 }
 
-fn text_of(r: &Value, with_reverted: bool) -> String {
+fn text_of(r: &Value, with_reverted: bool, peers: &HashMap<String, PeerHint>) -> String {
     if r["workdir"].is_null() {
         return bare_center_text(r);
     }
@@ -247,7 +249,7 @@ fn text_of(r: &Value, with_reverted: bool) -> String {
     if with_reverted {
         lines.extend(reverted_lines(r));
     }
-    lines.extend(work_details(r));
+    lines.extend(work_details_with_peers(r, peers));
     lines.join("\n")
 }
 
@@ -297,6 +299,10 @@ fn reverted_lines(r: &Value) -> Vec<String> {
 }
 
 pub(super) fn work_details(r: &Value) -> Vec<String> {
+    work_details_with_peers(r, &HashMap::new())
+}
+
+fn work_details_with_peers(r: &Value, peers: &HashMap<String, PeerHint>) -> Vec<String> {
     let st = &r["status"];
     let mut lines = Vec::new();
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
@@ -335,7 +341,11 @@ pub(super) fn work_details(r: &Value) -> Vec<String> {
         lines.push(format!("未安装主检出钩子（post-commit）：{why}。"));
     }
     lines.extend(main_note_lines(&r["main_note"]));
-    lines.extend(conflict_lines(&st["conflicts"], r["workdir"].as_str()));
+    lines.extend(conflict_lines(
+        &st["conflicts"],
+        r["workdir"].as_str(),
+        peers,
+    ));
     let q = &st["queue"];
     if IN_LINE.contains(&s(&q["state"])) {
         lines.push(format!("落地请求：{}", entry_line(q)));

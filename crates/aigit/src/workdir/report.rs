@@ -72,12 +72,6 @@ pub fn status_command(
         Err(e) => return Err(e),
     };
     let main = r["main"].as_str().map(str::to_string);
-    if let Some(head) = r["head"].as_str().map(str::to_string)
-        && !head.is_empty()
-        && r["status"]["conflicts"].is_array()
-    {
-        super::peer_conflicts::enrich(center, &head, &mut r["status"]["conflicts"])?;
-    }
     r["main_note"] =
         notes::on_main(center, main.as_deref()).unwrap_or_else(|e| json!({"error": e.message}));
     r["queue_alarms"] = json!(queue_alarms(center, center.last_wanted())?);
