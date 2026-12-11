@@ -38,7 +38,14 @@ fn try_take_lock_contract() {
     let second = lock_at(&path).unwrap();
     assert!(!try_take(&second).unwrap());
     drop(first);
-    assert!(try_take(&second).unwrap());
+    // Another test thread may be starting git right now: between its fork and
+    // exec the child briefly holds a copy of `first`, so the lock is free a
+    // moment later rather than at once.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !try_take(&second).unwrap() {
+        assert!(std::time::Instant::now() < deadline, "lock never freed");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 #[test]
