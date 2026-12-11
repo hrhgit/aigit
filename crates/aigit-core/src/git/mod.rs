@@ -5,7 +5,6 @@
 mod config;
 mod exec;
 pub(crate) mod history;
-mod keep_clean;
 mod merge;
 mod policy;
 mod read;
@@ -16,7 +15,6 @@ pub(crate) use config::{normalize_config_key, parse_bool};
 pub use exec::LOCATION_VARS;
 pub use exec::{Out, RawOut};
 pub use history::{StepBatch, StepCommit};
-pub use keep_clean::{entry_edit, expand_conflicts};
 pub use merge::{Merge, MergeAsk};
 pub use policy::MergePolicy;
 pub(crate) use policy::{POLICY_CORE_KEYS, POLICY_SECTIONS};

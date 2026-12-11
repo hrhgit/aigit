@@ -278,12 +278,11 @@ fn trunk_landings_query_plans_avoid_table_scans() {
                 "trunk_landings_change",
             ),
             (
-                "earlier_live_landings_on",
-                "SELECT tl.main_commit, tl.step_no, lv.tree
+                "earlier_landings_on",
+                "SELECT tl.main_commit, tl.step_no, lv.tree, tl.reverted_by, tl.reverted_step
              FROM trunk_landings tl
              JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
-             WHERE tl.change_id='c1' AND lv.base='b' AND lv.seq<10
-               AND tl.step_no<=7 AND (tl.reverted_by IS NULL OR tl.reverted_step>7)
+             WHERE tl.change_id='c1' AND lv.base='b' AND lv.seq<10 AND tl.step_no<=7
              ORDER BY tl.step_no DESC, tl.batch_ord DESC",
                 "trunk_landings_change",
             ),

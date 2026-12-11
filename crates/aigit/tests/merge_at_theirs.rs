@@ -95,3 +95,102 @@ fn stepping_onto_an_own_landing_reverted_later_is_clean() {
         lab.git(&lab.repo(), &["rev-parse", &format!("{m0}^{{tree}}")])
     );
 }
+
+#[test]
+fn stepping_onto_a_relanding_after_a_revert_is_clean() {
+    // L1, revert R1, then L2 from the same base: base L1 still holds L1, so
+    // L2's own changes are relative to L1 (review X12).
+    let lab = Lab::new("merge-at-theirs-reland");
+    let w = lab.connect("w1");
+    let peer = lab.connect("peer");
+    lab.no_follow();
+    let m0 = lab.main();
+    lab.set_line(&w, "f.txt", 2, "v1");
+    let (change, l1) = land(&lab, &w, &peer);
+    lab.quiet(&peer, &["revert", &l1]);
+    lab.set_line(&w, "f.txt", 2, "v2");
+    let (_, l2) = land(&lab, &w, &peer);
+    lab.set_line(&w, "f.txt", 2, "v3");
+    let t3 = tree_of(&lab, &w);
+
+    let step1 = merge(&lab, &change, &m0, &t3, &l1);
+    assert_eq!(step1["conflicts"], json!([]), "{step1}");
+    let step2 = merge(&lab, &change, &l1, step1["tree"].as_str().unwrap(), &l2);
+    assert_eq!(step2["conflicts"], json!([]), "{step2}");
+    assert_eq!(line_2(&lab, &step2["tree"]), "v3");
+}
+
+#[test]
+fn short_ids_and_trees_are_resolved() {
+    let lab = Lab::new("merge-at-theirs-ids");
+    let w = lab.connect("w1");
+    let peer = lab.connect("peer");
+    lab.no_follow();
+    let m0 = lab.main();
+    lab.set_line(&w, "f.txt", 2, "v1");
+    let (change, l1) = land(&lab, &w, &peer);
+    lab.set_line(&w, "f.txt", 2, "v2");
+    land(&lab, &w, &peer);
+    lab.set_line(&w, "f.txt", 2, "v3");
+    let t3 = tree_of(&lab, &w);
+
+    // A short `theirs` counts as of that commit, like the full id (review X14).
+    let full = merge(&lab, &change, &m0, &t3, &l1);
+    let short = merge(&lab, &change, &m0[..10], &t3, &l1[..10]);
+    assert_eq!(short["conflicts"], json!([]), "{short}");
+    assert_eq!(short["base_tree"], full["base_tree"]);
+    // With `change`, `base` must be a commit (review X15).
+    let m0_tree = lab.git(&lab.repo(), &["rev-parse", &format!("{m0}^{{tree}}")]);
+    let r = lab.request(json!({"op":"merge","change":change,"base":m0_tree,"tree":t3}));
+    assert_ne!(r.code, 0, "{}", r.out);
+    assert!(r.out.contains("usage"), "{}", r.out);
+    // `tree` given as a commit answers with a tree.
+    let trivial = lab.request(json!({"op":"merge","base":m0,"tree":l1,"theirs":m0}));
+    assert_eq!(trivial.code, 0, "{}", trivial.out);
+    let id = trivial.json["tree"].as_str().unwrap();
+    assert_eq!(lab.git(&lab.repo(), &["cat-file", "-t", id]), "tree");
+}
+
+#[test]
+fn following_an_own_landing_after_starting_a_new_change_is_clean() {
+    // The step onto L1 counts L1's own change, not the directory's current
+    // one (review X13).
+    let lab = Lab::new("merge-at-theirs-new-change");
+    let w = lab.connect("w1");
+    let peer = lab.connect("peer");
+    lab.no_follow();
+    lab.set_line(&w, "f.txt", 2, "v1");
+    let (_, l1) = land(&lab, &w, &peer);
+    lab.quiet(&w, &["new", "next work"]);
+    lab.set_line(&w, "f.txt", 2, "v2");
+    let synced = lab.quiet(&w, &["sync"]);
+    assert_eq!(synced["pending"], json!([]), "{synced}");
+    assert_eq!(lab.git(&w, &["rev-parse", "HEAD"]), l1);
+    let content = std::fs::read_to_string(w.join("f.txt")).unwrap();
+    assert_eq!(content.lines().nth(1), Some("v2"));
+}
+
+#[test]
+fn following_two_landed_local_commits_keeps_uncommitted_edits_out_of_head() {
+    // H1 landed as L1, H2 as L2, then H3 and an uncommitted edit of the same
+    // line: H2 is measured from H1, so the catch-up commit takes no
+    // uncommitted content (review X11).
+    let lab = Lab::new("merge-at-theirs-local-commits");
+    let w = lab.connect("w1");
+    let peer = lab.connect("peer");
+    lab.no_follow();
+    for v in ["v1", "v2"] {
+        lab.set_line(&w, "f.txt", 2, v);
+        lab.git(&w, &["commit", "-qam", v]);
+        land(&lab, &w, &peer);
+    }
+    lab.set_line(&w, "f.txt", 2, "v3");
+    lab.git(&w, &["commit", "-qam", "v3"]);
+    lab.set_line(&w, "f.txt", 2, "uncommitted");
+    let synced = lab.quiet(&w, &["sync"]);
+    assert_eq!(synced["pending"], json!([]), "{synced}");
+    let head_f = lab.git(&w, &["show", "HEAD:f.txt"]);
+    assert_eq!(head_f.lines().nth(1), Some("v3"), "{head_f}");
+    let disk = std::fs::read_to_string(w.join("f.txt")).unwrap();
+    assert_eq!(disk.lines().nth(1), Some("uncommitted"));
+}

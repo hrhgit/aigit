@@ -350,25 +350,30 @@ pub(crate) fn latest_live_landed_version(
     row(db, &sql, params![change, ceiling, at])
 }
 
-/// `(main_commit, step_no, tree)` of landings live at trunk step `at` of the
-/// versions of `change` published on `base` before `before_seq`, newest
-/// landing first.
-pub(crate) fn earlier_live_landings_on(
+/// One landing of an earlier version: `(main_commit, step_no, tree,
+/// reverted_by, reverted_step)`.
+pub(crate) type EarlierLandingRow = (String, i64, String, Option<String>, Option<i64>);
+
+/// Landings made by trunk step `at` of the versions of `change` published on
+/// `base` before `before_seq`, newest landing first, with their reverts
+/// whenever made: whether one counts is judged against the base it is moved
+/// onto, which may hold a landing that is reverted later.
+pub(crate) fn earlier_landings_on(
     db: &Connection,
     change: &str,
     base: &str,
     before_seq: i64,
     at: i64,
-) -> Result<Vec<(String, i64, String)>> {
-    let sql = format!(
-        "SELECT tl.main_commit, tl.step_no, lv.tree
+) -> Result<Vec<EarlierLandingRow>> {
+    rows(
+        db,
+        "SELECT tl.main_commit, tl.step_no, lv.tree, tl.reverted_by, tl.reverted_step
          FROM trunk_landings tl
          JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
-         WHERE tl.change_id=?1 AND lv.base=?2 AND lv.seq<?3 AND {live}
+         WHERE tl.change_id=?1 AND lv.base=?2 AND lv.seq<?3 AND tl.step_no<=?4
          ORDER BY tl.step_no DESC, tl.batch_ord DESC",
-        live = live_at(4)
-    );
-    rows(db, &sql, params![change, base, before_seq, at])
+        params![change, base, before_seq, at],
+    )
 }
 
 /// Distinct workdir `head` commits recorded on known live landed versions of

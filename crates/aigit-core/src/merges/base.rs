@@ -85,25 +85,33 @@ pub(crate) fn effective_base(
     }
     let base_tree = store.git.tree_of(base)?;
     // Move the landed version's own changes onto `base`. When `base` already
-    // holds an earlier landed version published on the same base, the landed
-    // version's own changes are relative to that version, not to its base.
+    // holds an earlier landed version published on the same base (landed and
+    // not reverted as `base` stands), the landed version's own changes are
+    // relative to that version, not to its base.
     let mut landed_from = None;
-    for (earlier, earlier_step, earlier_tree) in
-        landings::earlier_live_landings_on(&store.db, change, &landed_base, landed_seq, at)?
+    for (earlier, earlier_step, earlier_tree, revert, revert_step) in
+        landings::earlier_landings_on(&store.db, change, &landed_base, landed_seq, at)?
     {
-        if is_contained_in_base(store, &earlier, earlier_step, base, base_pos)? {
-            landed_from = Some(earlier_tree);
-            break;
+        if !is_contained_in_base(store, &earlier, earlier_step, base, base_pos)? {
+            continue;
         }
+        if let (Some(revert), Some(revert_step)) = (revert, revert_step)
+            && is_contained_in_base(store, &revert, revert_step, base, base_pos)?
+        {
+            continue;
+        }
+        landed_from = Some(earlier_tree);
+        break;
     }
     let landed_from = match landed_from {
         Some(tree) => tree,
         None => store.git.tree_of(&landed_base)?,
     };
-    // Files the landed version cannot be put onto keep `base`'s content; the
-    // rest keep the landed version's changes.
+    // When the landed version cannot be put onto `base`, merge as if it had
+    // not landed: the whole base tree. Taking only some files would leave the
+    // other side of a rename or a directory split behind (docs/core/merge.md).
     let moved = store.merge3(&landed_from, &landed_tree, &base_tree)?;
-    store.git.keep_clean_paths(moved, &base_tree)
+    Ok(if moved.clean() { moved.tree } else { base_tree })
 }
 
 /// Merge one version onto a tree (usually the tree of main).

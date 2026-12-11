@@ -362,12 +362,19 @@ fn dispatch_merge(store: &Store, a: &Args<'_>, main: &str) -> Result<Value> {
     };
     let base_tree = match change.as_deref() {
         Some(change) => {
-            let at = merges::step_of(store, theirs)?;
-            merges::effective_base(store, change, None, base, at)?
+            // Landings are placed by commit ids: short ids and names are
+            // resolved first; a tree `theirs` counts as "now".
+            let Some(base) = store.git.rev(base)? else {
+                return err("usage", "带 change 时 base 要是提交，不能是树");
+            };
+            let theirs = theirs.map(|t| store.git.rev(t)).transpose()?.flatten();
+            let at = merges::step_of(store, theirs.as_deref())?;
+            merges::effective_base(store, change, None, &base, at)?
         }
         None => store.git.tree_of(base)?,
     };
-    let merged = store.merge3(&base_tree, tree, &theirs_tree)?;
+    let tree = store.git.tree_of(tree)?;
+    let merged = store.merge3(&base_tree, &tree, &theirs_tree)?;
     Ok(json!({
         "main": main,
         "main_tree": main_tree,

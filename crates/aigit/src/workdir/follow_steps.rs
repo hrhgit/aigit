@@ -13,8 +13,13 @@ pub(crate) struct FollowSteps {
 
 pub(crate) struct Target {
     pub commit: String,
-    version: Option<String>,
+    /// The change an own landing belongs to; `None` for current main.
+    change: Option<String>,
+    /// The directory's HEAD when it published the landed version.
     head: Option<String>,
+    /// `head` of the previous own landing in this walk when it lies in this
+    /// `head`'s ancestry: the local commits between them are this landing's own.
+    prev_head: Option<String>,
 }
 
 impl FollowSteps {
@@ -37,13 +42,15 @@ impl FollowSteps {
         if base != main {
             let mut own = HashMap::new();
             for c in history {
+                let Some(change) = c["id"].as_str() else {
+                    continue;
+                };
                 for l in items(&c["landings"]) {
-                    let (Some(id), Some(v)) = (l["main_commit"].as_str(), l["version"].as_str())
-                    else {
+                    let Some(id) = l["main_commit"].as_str() else {
                         continue;
                     };
                     if id != base && !own.contains_key(id) && center.git.is_ancestor(base, id)? {
-                        own.insert(id, (v, l["head"].as_str().map(str::to_string)));
+                        own.insert(id, (change, l["head"].as_str().map(str::to_string)));
                     }
                 }
             }
@@ -53,21 +60,36 @@ impl FollowSteps {
                     center
                         .git
                         .run(&["rev-list", "--first-parent", "--reverse", &range, "--"])?;
-                missed.extend(interval.lines().filter_map(|id| {
-                    own.get(id).map(|(v, head)| Target {
+                let mut last_head: Option<String> = None;
+                for id in interval.lines() {
+                    let Some((change, head)) = own.get(id) else {
+                        continue;
+                    };
+                    let prev_head = match (last_head.take(), head) {
+                        (Some(prev), Some(h))
+                            if prev != *h && center.git.is_ancestor(&prev, h)? =>
+                        {
+                            Some(prev)
+                        }
+                        _ => None,
+                    };
+                    last_head = head.clone();
+                    missed.push(Target {
                         commit: id.into(),
-                        version: Some((*v).into()),
+                        change: Some((*change).into()),
                         head: head.clone(),
-                    })
-                }));
+                        prev_head,
+                    });
+                }
             }
         }
         Ok(Self {
             missed,
             main: Target {
                 commit: main.into(),
-                version: None,
+                change: None,
                 head: None,
+                prev_head: None,
             },
         })
     }
@@ -105,6 +127,8 @@ impl Target {
     /// Merge `tree` (currently based on `base`) with `self.commit`. The kernel
     /// works out the effective base (`op: "merge"` with `change`), counting the
     /// change's landings and reverts as of `self.commit` (docs/core/merge.md).
+    /// A step onto an own landing uses the change that landing belongs to, which
+    /// may be closed or other than the directory's current `change`.
     pub(crate) fn merge(
         &self,
         center: &Center,
@@ -113,7 +137,7 @@ impl Target {
         base: &str,
     ) -> Result<Value> {
         let mut req = json!({"op": "merge", "base": base, "tree": tree, "theirs": self.commit});
-        if let Some(change) = change {
+        if let Some(change) = self.change.as_deref().or(change) {
             req["change"] = json!(change);
         }
         ask(center, req)
@@ -130,7 +154,7 @@ impl Target {
         head: &str,
         fork: &str,
     ) -> Result<Option<String>> {
-        if self.version.is_none() || head == fork {
+        if self.change.is_none() || head == fork {
             return Ok(None);
         }
         let Some(v_head) = self.head.as_deref() else {
@@ -143,11 +167,20 @@ impl Target {
         if center.git.is_ancestor(fork, v_head)? {
             return Ok(Some(v_head_tree));
         }
-        let Some(common) = center.git.merge_base(v_head, fork)? else {
+        // Local commits since the previous own landing (already in `fork`)
+        // are this landing's own: measure them from there (docs/core/merge.md,
+        // same base, earlier version).
+        let common = match &self.prev_head {
+            Some(prev) => Some(prev.clone()),
+            None => center.git.merge_base(v_head, fork)?,
+        };
+        let Some(common) = common else {
             return Ok(None);
         };
         let fork_tree = center.git.tree_of(fork)?;
         let shared = center.merge_trees(&common, &v_head_tree, &fork_tree)?;
-        Ok(Some(center.git.keep_clean_paths(shared, &fork_tree)?))
+        Ok(Some(super::resolution::keep_clean_paths(
+            center, shared, &fork_tree,
+        )?))
     }
 }
