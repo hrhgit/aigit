@@ -8,6 +8,7 @@
 //! delivered is handed over when its owner's turn is over (`turn.rs`). A note
 //! with no files can only be a todo (`tell` refuses plain notes without files).
 
+use super::peer::PeerMeta;
 use super::run::now;
 use super::state::DirState;
 use super::texts;
@@ -138,6 +139,9 @@ pub struct Note {
     /// Unfinished todo whose `TurnEnd` could not deliver; deliver on next turn start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub due_next_turn: bool,
+    /// Structured peer metadata for `peer:*` conflict notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<PeerMeta>,
 }
 
 /// Maximum finished `keep = true` notes retained per directory.
@@ -346,6 +350,7 @@ impl DirState {
                 && same_template
                 && o.read_clears == note.read_clears
                 && o.once == note.once
+                && o.peer == note.peer
             {
                 // The same note for another version or main: it still holds.
                 let new_ver = note.version().map(str::to_string);

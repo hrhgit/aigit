@@ -3,6 +3,7 @@
 
 use super::deliver::{compose, stale_suffix};
 use super::note::{CORE, Note, path_matches};
+use super::peer;
 use super::place::Place;
 use super::premise::Wait;
 use super::run::now;
@@ -34,7 +35,8 @@ pub fn say_visitor(
     let workdir = Path::new(&state.dir);
     let check_exists = workdir.is_dir();
     let mut matched: Vec<(&Note, Vec<String>, &'static str)> = Vec::new();
-    for w in &state.inbox.notes {
+    let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
+    for (idx, w) in state.inbox.notes.iter().enumerate() {
         if w.finished()
             || w.read_clears
             || w.is_waking(at)
@@ -56,14 +58,23 @@ pub fn say_visitor(
             .cloned()
             .collect();
         if !hit.is_empty() {
-            matched.push((w, hit, stale_suffix(state, w)));
+            if peer::is_peer_note(w) {
+                peer_hits.push((idx, hit));
+            } else {
+                matched.push((w, hit, stale_suffix(state, w)));
+            }
         }
     }
-    let message = compose(
+    let mut message = compose(
         matched
             .iter()
             .map(|(w, files, suffix)| (*w, files.as_slice(), *suffix)),
     );
+    for group in peer::group_peer_hits(&state.dir, &state.inbox.notes, &peer_hits) {
+        if !message.add(false, false, &group.text) {
+            break;
+        }
+    }
     if message.is_empty() {
         Reply::Nothing
     } else {

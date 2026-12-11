@@ -294,7 +294,7 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
     if let Some(snap) = &step.snapshot {
         refresh(state, &call.place, &call.aigit, snap);
-        conflict::peers(state, &call.aigit, snap, &step.files);
+        conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
         record::observe(state, snap, snap.head.clone());
     }
     deliver::say_visitor(state, call.host, call.event, &step.files, || {

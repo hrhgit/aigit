@@ -89,7 +89,7 @@ fn only_the_later_change_hears_of_a_conflict_between_two_unlanded_ones() {
     let scene = Scene::new("peers", &["a", "b"]);
     scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
     let said = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n"));
-    assert!(said.contains("另一个工作目录也在改 `f.txt`"), "{said}");
+    assert!(said.contains("目录 a 也在改 `f.txt`"), "{said}");
     assert!(
         said.starts_with("（aigit 附注）"),
         "a note, not a todo: {said}"
@@ -97,10 +97,10 @@ fn only_the_later_change_hears_of_a_conflict_between_two_unlanded_ones() {
     no_kernel_words(&said);
     // The one that started first is not told, even when it writes the file.
     let said = Scene::said(&scene.edit("a", "sa", "f.txt", "one\ntwo-a2\nthree\n"));
-    assert!(!said.contains("另一个工作目录"), "{said}");
+    assert!(!said.contains("也在改"), "{said}");
     // Said once.
     let said = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n"));
-    assert!(!said.contains("另一个工作目录"), "{said}");
+    assert!(!said.contains("也在改"), "{said}");
     // A note: the end of the turn does not keep it going for this.
     assert!(scene.stop("b", "sb", None, false).is_null());
 }
@@ -112,20 +112,20 @@ fn peer_overlap_growing_over_three_steps_tells_only_each_new_file_once() {
     // Step 1: both change f.txt -> b hears only f.txt.
     scene.edit("a", "sa", "f.txt", "one\ntwo-a\nthree\n");
     let said1 = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b\nthree\n"));
-    assert!(said1.contains("另一个工作目录也在改 `f.txt`"), "{said1}");
+    assert!(said1.contains("目录 a 也在改 `f.txt`"), "{said1}");
 
     // Step 2: a also changes g.txt; when b changes g.txt, b hears ONLY g.txt (not f.txt again).
     scene.edit("a", "sa", "g.txt", "g-a\n");
     let said2 = Scene::said(&scene.edit("b", "sb", "g.txt", "g-b\n"));
     assert!(
-        said2.contains("另一个工作目录也在改 `g.txt`") && !said2.contains("`f.txt`"),
+        said2.contains("目录 a 也在改 `g.txt`") && !said2.contains("`f.txt`"),
         "step 2 must mention only the new overlap g.txt: {said2}"
     );
 
     // Re-editing already-told f.txt stays silent.
     let repeat_f = Scene::said(&scene.edit("b", "sb", "f.txt", "one\ntwo-b2\nthree\n"));
     assert!(
-        !repeat_f.contains("另一个工作目录"),
+        !repeat_f.contains("也在改"),
         "already-told f.txt must stay silent: {repeat_f}"
     );
 
@@ -134,7 +134,7 @@ fn peer_overlap_growing_over_three_steps_tells_only_each_new_file_once() {
     scene.edit("a", "sa", "h.txt", "h-a\n");
     let said3 = Scene::said(&scene.edit("b", "sb", "h.txt", "h-b\n"));
     assert!(
-        said3.contains("另一个工作目录也在改 `h.txt`")
+        said3.contains("目录 a 也在改 `h.txt`")
             && !said3.contains("`f.txt`")
             && !said3.contains("`g.txt`"),
         "step 3 must mention only the new overlap h.txt: {said3}"

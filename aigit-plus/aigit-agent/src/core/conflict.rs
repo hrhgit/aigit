@@ -10,12 +10,15 @@
 //!   change, only for the side that started later.
 
 use super::note::{CORE, MAIN, Note, PerFile};
+use super::peer::{self, InspectResult, PeerMeta};
+use super::place::Place;
 use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::{DirState, MainConflict};
 use super::texts;
 use aigit_plugin_kit::center::Client;
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub const FIRST: &str = "main-conflict";
 pub const AGAIN: &str = "main-conflict-again";
@@ -110,61 +113,141 @@ pub fn blocked(state: &mut DirState) -> bool {
 
 /// The agent changed `files`: for each other change it conflicts with on
 /// one of them, a note on all the files they share, if this change started
-/// later. Notes on conflicts that went away are taken back.
-pub fn peers(state: &mut DirState, aigit: &Client, snap: &Snapshot, files: &[String]) {
+/// later and the peer's commits are not already contained in our `HEAD`.
+/// Notes on conflicts that went away (or became contained) are taken back.
+pub fn peers(
+    state: &mut DirState,
+    place: &Place,
+    aigit: &Client,
+    snap: &Snapshot,
+    files: &[String],
+) {
     let visible_peers = &snap.peers;
-    if let Some(own) = snap.change.as_deref()
-        && !visible_peers.is_empty()
-    {
-        if let Some(seq) = snap.change_opened_seq {
-            cache_opened(state, own, seq);
-        }
-        for peer in visible_peers {
-            if let Some(seq) = peer.opened_seq {
-                cache_opened(state, &peer.with, seq);
-            }
-        }
-        let mut missing: Vec<&str> = Vec::new();
-        if !state.repo.opened.contains_key(own) {
-            missing.push(own);
-        }
-        for peer in visible_peers {
-            if !state.repo.opened.contains_key(&peer.with) && !missing.contains(&peer.with.as_str())
-            {
-                missing.push(&peer.with);
-            }
-        }
-        if !missing.is_empty()
-            && let Err(e) = fetch_opened_batch(state, aigit, &missing)
-        {
-            eprintln!("aigit-agent: 没能查询改动顺序（{}）：{}", e.code, e.message);
+    let Some(own) = snap.change.clone() else {
+        state.inbox.notes.retain(|w| !peer::is_peer_note(w));
+        return;
+    };
+    if visible_peers.is_empty() {
+        state.inbox.notes.retain(|w| !peer::is_peer_note(w));
+        return;
+    }
+
+    if let Some(seq) = snap.change_opened_seq {
+        cache_opened(state, &own, seq);
+    }
+    for p in visible_peers {
+        if let Some(seq) = p.opened_seq {
+            cache_opened(state, &p.with, seq);
         }
     }
-    let keep: Vec<String> = visible_peers
-        .iter()
-        .map(|p| format!("peer:{}", p.with))
-        .collect();
+
+    let query_ids = peer_query_ids(state, &own, visible_peers, files);
+    let mut by_id: HashMap<String, Value> = HashMap::new();
+    if !query_ids.is_empty() {
+        match fetch_changes_batch(state, aigit, &query_ids) {
+            Ok(found) => by_id = found,
+            Err(e) => eprintln!("aigit-agent: 没能查询对方改动（{}）：{}", e.code, e.message),
+        }
+    }
+
+    let my_head = snap
+        .head
+        .clone()
+        .or_else(|| state.repo.head.clone())
+        .or_else(|| place.head_fast());
+    let at = now();
+    let mut alarm_after: Option<u64> = None;
+    let mut keep: BTreeSet<String> = BTreeSet::new();
+    let mut active_notes: Vec<(String, Vec<String>, PeerMeta)> = Vec::new();
+    for p in visible_peers {
+        let key = format!("{}{}", peer::KEY_PREFIX, p.with);
+        let existing = state.note(CORE, &key).is_some();
+        let touched = p.paths.iter().any(|path| files.contains(path));
+        if !existing && (!touched || !started_later(state, &own, &p.with)) {
+            continue;
+        }
+        if let InspectResult::Visible(meta) = peer::inspect(
+            place,
+            my_head.as_deref(),
+            &p.with,
+            by_id.get(&p.with),
+            at,
+            &mut alarm_after,
+        ) {
+            let mut paths = p.paths.clone();
+            paths.sort();
+            paths.dedup();
+            keep.insert(key.clone());
+            active_notes.push((key, paths, meta));
+        }
+    }
+
     state
         .inbox
         .notes
-        .retain(|w| w.from != CORE || !w.key.starts_with("peer:") || keep.contains(&w.key));
-    let Some(own) = snap.change.clone() else {
-        return;
-    };
-    for peer in visible_peers {
-        let key = format!("peer:{}", peer.with);
-        let mut paths = peer.paths.clone();
-        paths.sort();
+        .retain(|w| !peer::is_peer_note(w) || keep.contains(&w.key));
+    put_peer_notes(state, active_notes);
+}
+
+fn peer_query_ids<'a>(
+    state: &DirState,
+    own: &'a str,
+    visible_peers: &'a [super::snapshot::PeerConflict],
+    files: &[String],
+) -> Vec<&'a str> {
+    let mut query_ids: Vec<&'a str> = Vec::new();
+    let mut need_own = false;
+    for p in visible_peers {
+        let key = format!("{}{}", peer::KEY_PREFIX, p.with);
         let existing = state.note(CORE, &key).is_some();
+        let touched = p.paths.iter().any(|path| files.contains(path));
+        if !existing && !touched {
+            continue;
+        }
         if !existing
-            && (!paths.iter().any(|p| files.contains(p)) || !started_later(state, &own, &peer.with))
+            && state.repo.opened.contains_key(own)
+            && state.repo.opened.contains_key(&p.with)
+            && !started_later(state, own, &p.with)
         {
             continue;
         }
-        let mut note = Note::new(CORE, &key, false, paths.clone(), texts::peer(&paths));
+        if !state.repo.opened.contains_key(own) {
+            need_own = true;
+        }
+        if !query_ids.contains(&p.with.as_str()) {
+            query_ids.push(&p.with);
+        }
+    }
+    if need_own && !query_ids.contains(&own) {
+        query_ids.push(own);
+    }
+    query_ids
+}
+
+fn put_peer_notes(state: &mut DirState, active_notes: Vec<(String, Vec<String>, PeerMeta)>) {
+    if active_notes.is_empty() {
+        return;
+    }
+    let mut all_dirs_set: BTreeSet<String> = BTreeSet::new();
+    if !state.dir.is_empty() {
+        all_dirs_set.insert(state.dir.clone());
+    }
+    for (_, _, meta) in &active_notes {
+        if let Some(d) = meta.dir.as_deref().filter(|d| !d.is_empty()) {
+            all_dirs_set.insert(d.to_string());
+        }
+    }
+    let all_dirs_owned: Vec<String> = all_dirs_set.into_iter().collect();
+    let all_dirs: Vec<&str> = all_dirs_owned.iter().map(String::as_str).collect();
+
+    for (key, paths, meta) in active_notes {
+        let template = texts::peer_group_template(&[&meta], &all_dirs);
+        let text = texts::fill_at(&template, &paths, &BTreeMap::new());
+        let mut note = Note::new(CORE, &key, false, paths, text);
         note.keep = true;
+        note.peer = Some(meta);
         note.per_file = Some(PerFile {
-            template: texts::PEER_TEMPLATE.into(),
+            template,
             spots: BTreeMap::new(),
             hunks: BTreeMap::new(),
         });
@@ -181,21 +264,26 @@ fn started_later(state: &DirState, own: &str, other: &str) -> bool {
     }
 }
 
-fn fetch_opened_batch(
+fn fetch_changes_batch(
     state: &mut DirState,
     aigit: &Client,
     ids: &[&str],
-) -> aigit_plugin_kit::Result<()> {
+) -> aigit_plugin_kit::Result<HashMap<String, Value>> {
     let out = aigit.changes(ids, false)?;
+    let mut found = HashMap::new();
     for item in out["changes"].as_array().into_iter().flatten() {
         if item["ok"] != true {
             continue;
         }
-        if let (Some(id), Some(seq)) = (item["id"].as_str(), item["opened_seq"].as_i64()) {
+        let Some(id) = item["id"].as_str() else {
+            continue;
+        };
+        if let Some(seq) = item["opened_seq"].as_i64() {
             cache_opened(state, id, seq);
         }
+        found.insert(id.to_string(), item.clone());
     }
-    Ok(())
+    Ok(found)
 }
 
 fn cache_opened(state: &mut DirState, change: &str, seq: i64) {

@@ -1,7 +1,7 @@
 //! Human-readable formatting for work-directory and bare-center status outputs
 //! (`aigit status`, `aigit sync`, `aigit publish`, `aigit merge`).
 use crate::text::{
-    conflict_line, entry_line, event_line, has_main_conflict, main_checkout_has_conflict,
+    conflict_lines, entry_line, event_line, has_main_conflict, main_checkout_has_conflict,
     mirror_line, paths, s, short,
 };
 use crate::workdir::{self, IN_LINE, items};
@@ -326,7 +326,7 @@ pub(super) fn work_details(r: &Value) -> Vec<String> {
         lines.push(format!("未安装主检出钩子（post-commit）：{why}。"));
     }
     lines.extend(main_note_lines(&r["main_note"]));
-    lines.extend(items(&st["conflicts"]).map(conflict_line));
+    lines.extend(conflict_lines(&st["conflicts"], r["workdir"].as_str()));
     let q = &st["queue"];
     if IN_LINE.contains(&s(&q["state"])) {
         lines.push(format!("落地请求：{}", entry_line(q)));

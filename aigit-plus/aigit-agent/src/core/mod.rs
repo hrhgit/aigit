@@ -33,6 +33,8 @@ mod landing_state;
 mod looklog;
 pub mod note;
 mod outcome;
+pub mod peer;
+mod peer_texts;
 pub mod place;
 mod place_find;
 pub mod premise;

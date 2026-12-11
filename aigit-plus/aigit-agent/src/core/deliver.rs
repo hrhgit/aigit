@@ -17,6 +17,7 @@ pub use super::handover::{
 };
 use super::note::{CORE, MAIN, Note, TELL, path_matches};
 use super::outcome::{self, SettleAt};
+use super::peer;
 use super::place::Place;
 use super::premise::Wait;
 use super::record;
@@ -214,6 +215,7 @@ pub fn say_read(
     );
     let at = now();
     let mut message = Message::default();
+    let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();
     for i in 0..state.inbox.notes.len() {
         let w = &state.inbox.notes[i];
         if w.finished() || w.is_waking(at) || !is_audible(state, event, agent, w) {
@@ -250,6 +252,10 @@ pub fn say_read(
             }
             continue;
         }
+        if peer::is_peer_note(w) {
+            collect_peer_hit(state, i, agent, changed, carry, &mut peer_hits);
+            continue;
+        }
         deliver_path_note(
             state,
             i,
@@ -263,6 +269,7 @@ pub fn say_read(
             &mut message,
         );
     }
+    flush_peer_hits(state, &peer_hits, at, &mut message);
     state.tidy();
     if message.is_empty() {
         return Reply::Nothing;
@@ -352,6 +359,74 @@ fn take_due(w: &mut Note, hit_changed: Vec<String>) -> Vec<String> {
     }
     mentioned.sort();
     mentioned
+}
+
+fn collect_peer_hit(
+    state: &mut DirState,
+    i: usize,
+    agent: &str,
+    changed: &[String],
+    carry: bool,
+    peer_hits: &mut Vec<(usize, Vec<String>)>,
+) {
+    let hit_changed: Vec<String> = state.inbox.notes[i]
+        .paths
+        .iter()
+        .filter(|target| {
+            changed.iter().any(|f| path_matches(f, target))
+                && !state.inbox.notes[i].told.contains(target)
+        })
+        .cloned()
+        .collect();
+    if hit_changed.is_empty() && state.inbox.notes[i].due.is_empty() {
+        return;
+    }
+    let w = &mut state.inbox.notes[i];
+    w.owner.get_or_insert_with(|| agent.to_string());
+    if !carry {
+        queue_due(w, hit_changed);
+        return;
+    }
+    let mut mentioned = Vec::new();
+    for p in hit_changed.into_iter().chain(w.due.iter().cloned()) {
+        if !w.told.contains(&p) && !mentioned.contains(&p) {
+            mentioned.push(p);
+        }
+    }
+    mentioned.sort();
+    if !mentioned.is_empty() {
+        peer_hits.push((i, mentioned));
+    }
+}
+
+fn flush_peer_hits(
+    state: &mut DirState,
+    peer_hits: &[(usize, Vec<String>)],
+    at: u64,
+    message: &mut Message,
+) {
+    if peer_hits.is_empty() {
+        return;
+    }
+    let groups = peer::group_peer_hits(&state.dir, &state.inbox.notes, peer_hits);
+    for group in groups {
+        if !message.add(false, false, &group.text) {
+            break;
+        }
+        for idx in group.note_indices {
+            let w = &mut state.inbox.notes[idx];
+            for p in &group.files {
+                if !w.told.contains(p) {
+                    w.told.push(p.clone());
+                }
+            }
+            w.due.retain(|p| !group.files.contains(p));
+            if w.due.is_empty() {
+                w.set_due_tree(None);
+            }
+            w.said.get_or_insert(at);
+        }
+    }
 }
 
 #[cfg(test)]

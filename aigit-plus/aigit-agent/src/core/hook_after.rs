@@ -236,7 +236,7 @@ fn resolve_after_tool_snapshot(
     }
     if let Some(snap) = &snap {
         refresh(state, &call.place, &call.aigit, snap);
-        conflict::peers(state, &call.aigit, snap, &step.files);
+        conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
     }
     (snap, fast_head)
 }

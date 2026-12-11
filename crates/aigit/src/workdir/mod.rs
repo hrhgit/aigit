@@ -19,6 +19,7 @@ pub mod hold;
 mod land;
 pub(crate) mod origin;
 mod paths;
+mod peer_conflicts;
 mod publish;
 mod queue_ops;
 mod real_index;

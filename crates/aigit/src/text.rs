@@ -55,22 +55,78 @@ pub(crate) fn s(v: &Value) -> &str {
     v.as_str().unwrap_or("")
 }
 
+const MAX_CONFLICT_PATHS: usize = 5;
+
 pub(crate) fn paths(v: &Value) -> String {
     items(v).map(s).collect::<Vec<_>>().join("、")
 }
 
-pub(crate) fn conflict_line(c: &Value) -> String {
-    if c["with"].is_null() {
-        format!("和主干冲突：{}", paths(&c["paths"]))
+fn conflict_paths(v: &Value) -> String {
+    let all: Vec<&str> = items(v).map(s).collect();
+    if all.len() <= MAX_CONFLICT_PATHS {
+        all.join("、")
     } else {
-        let who = format_who(&c["who"], s(&c["name"]));
-        let title = s(&c["title"]);
         format!(
-            "和 {who} 的改动冲突（{} “{title}”）：{}",
-            short(&c["with"]),
-            paths(&c["paths"])
+            "{} 等共 {} 个文件",
+            all[..MAX_CONFLICT_PATHS].join("、"),
+            all.len()
         )
     }
+}
+
+fn dir_display_name<'a>(dir: &'a str, all_dirs: &[&str]) -> &'a str {
+    fn base(d: &str) -> Option<&str> {
+        std::path::Path::new(d).file_name().and_then(|n| n.to_str())
+    }
+    match base(dir) {
+        Some(b) if !b.is_empty() && all_dirs.iter().all(|&d| d == dir || base(d) != Some(b)) => b,
+        _ => dir,
+    }
+}
+
+pub(crate) fn conflict_line_with_dirs(c: &Value, all_dirs: &[&str]) -> String {
+    let file_list = conflict_paths(&c["paths"]);
+    if c["with"].is_null() {
+        return format!("和主干冲突：{file_list}");
+    }
+    let who = format_who(&c["who"], s(&c["name"]));
+    let title = s(&c["title"]);
+    let id = short(&c["with"]);
+    let dir_name = (c["dir"]["gone"] != true)
+        .then(|| c["dir"]["path"].as_str())
+        .flatten()
+        .filter(|p| !p.is_empty())
+        .map(|p| dir_display_name(p, all_dirs));
+    let detail = match dir_name {
+        Some(name) => format!("目录 {name}，{id} “{title}”"),
+        None => format!("{id} “{title}”"),
+    };
+    let tail = if c["contained_in_head"] == true {
+        "（它的提交都已在这个目录里，像是接力留下的，可以关掉）"
+    } else {
+        ""
+    };
+    format!("和 {who} 的改动冲突（{detail}）：{file_list}{tail}")
+}
+
+pub(crate) fn conflict_line(c: &Value) -> String {
+    conflict_line_with_dirs(c, &[])
+}
+
+pub(crate) fn conflict_lines(conflicts: &Value, workdir: Option<&str>) -> Vec<String> {
+    let mut dirs: Vec<&str> = workdir.filter(|w| !w.is_empty()).into_iter().collect();
+    for c in items(conflicts) {
+        if c["dir"]["gone"] != true
+            && let Some(p) = c["dir"]["path"].as_str().filter(|p| !p.is_empty())
+        {
+            dirs.push(p);
+        }
+    }
+    dirs.sort_unstable();
+    dirs.dedup();
+    items(conflicts)
+        .map(|c| conflict_line_with_dirs(c, &dirs))
+        .collect()
 }
 
 fn entry_state(state: &str) -> &str {
@@ -369,4 +425,65 @@ pub(crate) fn show_text(r: &Value) -> String {
     }
     lines.extend(items(&r["conflicts"]).map(conflict_line));
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn conflict_line_truncates_over_five_paths_and_shows_dir_name_and_relay_hint() {
+        let main_six = json!({
+            "with": null,
+            "paths": ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs", "f.rs"],
+        });
+        assert_eq!(
+            conflict_line(&main_six),
+            "和主干冲突：a.rs、b.rs、c.rs、d.rs、e.rs 等共 6 个文件"
+        );
+
+        let conflicts = json!([
+            {
+                "with": "ff5730ea11111111",
+                "name": "Alice",
+                "who": {"name": "Alice", "machine": "dev", "agent": null},
+                "title": "task relay",
+                "paths": ["p1", "p2", "p3", "p4", "p5", "p6"],
+                "dir": {"path": "/tmp/wt/w1", "gone": false},
+                "contained_in_head": true,
+            },
+            {
+                "with": "73cff16d22222222",
+                "name": "Alice",
+                "who": {"name": "Alice", "machine": "dev", "agent": null},
+                "title": "gone dir",
+                "paths": ["p1", "p2"],
+                "dir": {"path": "/tmp/wt/old", "gone": true},
+                "contained_in_head": false,
+            },
+            {
+                "with": "9988776633333333",
+                "name": "Bob",
+                "who": {"name": "Bob", "machine": "dev", "agent": null},
+                "title": "same basename",
+                "paths": ["x.rs"],
+                "dir": {"path": "/tmp/other/w3", "gone": false},
+                "contained_in_head": false,
+            }
+        ]);
+        let lines = conflict_lines(&conflicts, Some("/tmp/wt/w3"));
+        assert_eq!(
+            lines[0],
+            "和 Alice@dev 的改动冲突（目录 w1，ff5730ea “task relay”）：p1、p2、p3、p4、p5 等共 6 个文件（它的提交都已在这个目录里，像是接力留下的，可以关掉）"
+        );
+        assert_eq!(
+            lines[1],
+            "和 Alice@dev 的改动冲突（73cff16d “gone dir”）：p1、p2"
+        );
+        assert_eq!(
+            lines[2],
+            "和 Bob@dev 的改动冲突（目录 /tmp/other/w3，99887766 “same basename”）：x.rs"
+        );
+    }
 }

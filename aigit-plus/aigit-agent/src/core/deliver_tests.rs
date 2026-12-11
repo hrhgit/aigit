@@ -385,3 +385,69 @@ fn revert_touched_at_a_silent_tool_waits_for_a_boundary_or_the_same_path() {
         Reply::Nothing
     );
 }
+
+#[test]
+fn peer_notes_on_same_file_merge_into_one_sentence_even_across_due_delivery() {
+    use crate::core::peer::{PeerActivity, PeerMeta};
+    let mut s = DirState::fresh("/wt/me");
+    let make_peer = |id: &str, dir: &str, activity: PeerActivity| {
+        let mut w = Note::new(
+            CORE,
+            &format!("peer:{id}"),
+            false,
+            vec!["f.txt".into()],
+            String::new(),
+        );
+        w.keep = true;
+        w.peer = Some(PeerMeta {
+            change: id.into(),
+            dir: Some(dir.into()),
+            dir_gone: false,
+            activity,
+        });
+        w
+    };
+    s.put(
+        make_peer("11111111aaaa", "/wt/a", PeerActivity::Active),
+        false,
+    );
+    s.put(
+        make_peer("22222222bbbb", "/wt/b", PeerActivity::Active),
+        false,
+    );
+
+    // Silent hook queues `f.txt` into `due` on both peer notes.
+    let silent = StubHost { can_carry: false };
+    assert_eq!(
+        say(
+            &mut s,
+            &silent,
+            &event(),
+            MAIN,
+            &["f.txt".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+
+    // Next loud hook delivers both peers merged into a single sentence.
+    let loud = StubHost { can_carry: true };
+    let got = text(say(&mut s, &loud, &event(), MAIN, &[], Wait::default));
+    assert_eq!(got.lines().count(), 1, "must merge into one line: {got}");
+    assert_eq!(
+        got,
+        "（aigit 附注）目录 a、b 也在改 `f.txt`，它们还没进主干。尽量别动同一段；对方先进主干的话，你这边要合一次。"
+    );
+    // Both peer notes recorded `f.txt` as told, so re-editing stays silent.
+    assert_eq!(
+        say(
+            &mut s,
+            &loud,
+            &event(),
+            MAIN,
+            &["f.txt".into()],
+            Wait::default
+        ),
+        Reply::Nothing
+    );
+}

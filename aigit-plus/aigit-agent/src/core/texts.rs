@@ -9,6 +9,8 @@ use super::note::Note;
 use aigit_plugin_kit::aigit::MERGE_MAIN;
 use std::collections::BTreeMap;
 
+pub use super::peer_texts::{dir_display_name, peer_group, peer_group_template};
+
 /// The most files named in one sentence.
 const MAX_FILES: usize = 12;
 /// The most paths listed in a main-checkout write warning.
@@ -46,10 +48,6 @@ pub fn main_conflict_again(paths: &[String]) -> String {
 }
 
 pub const PEER_TEMPLATE: &str = "另一个工作目录也在改 {files}，它还没进主干。尽量别动同一段；对方先进主干的话，你这边要合一次。";
-
-pub fn peer(paths: &[String]) -> String {
-    fill_at(PEER_TEMPLATE, paths, &BTreeMap::new())
-}
 
 /// Placeholder replaced with the formatted list of files when a word is
 /// phrased for the files touched at delivery time.
