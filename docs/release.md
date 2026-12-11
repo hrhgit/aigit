@@ -93,7 +93,7 @@ sh release/install.sh --dry-run
 sh release/install.sh
 
 # 切换到已装过的某一版（不重解压），或从 ~/aigit-releases/ 安装指定版本
-sh release/install.sh --version 0.2.0
+sh release/install.sh --version 0.3.0
 
 # 退回上一版（不删当前版本）
 sh release/install.sh --rollback

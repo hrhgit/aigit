@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "aigit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-core",
  "clap",
@@ -25,7 +25,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "getrandom",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-bigfile"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "filetime",
  "getrandom",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-crosscheck"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-disk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-graph"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-mergedriver"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-multi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-plugin-kit"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "libc",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-readfs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-setup"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-test"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-graph",
  "aigit-plugin-kit",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "aigit-web"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aigit-plugin-kit",
  "clap",
