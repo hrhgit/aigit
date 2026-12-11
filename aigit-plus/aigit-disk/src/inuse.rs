@@ -108,10 +108,16 @@ pub fn decide(
         };
     }
 
-    let idle_i64 = i64::try_from(idle_secs).unwrap_or(i64::MAX);
     match procs {
         Some(table) => {
-            if let Some(verdict) = check_processes(cache, table, ignored_pids, idle_i64, now_secs) {
+            if let Some(verdict) = check_dir_processes(
+                &cache.candidate.path,
+                cache.candidate.scope.cwd_scope_dir(),
+                table,
+                ignored_pids,
+                Some(idle_secs),
+                now_secs,
+            ) {
                 return verdict;
             }
         }
@@ -125,6 +131,7 @@ pub fn decide(
         }
     }
 
+    let idle_i64 = i64::try_from(idle_secs).unwrap_or(i64::MAX);
     let recent = now_secs.saturating_sub(cache.written) < idle_i64;
     if !recent {
         return Verdict::Clean;
@@ -138,21 +145,29 @@ pub fn decide(
     }
 }
 
-fn check_processes(
-    cache: &MeasuredCache,
+/// 统一检查进程表里是否有非忽略进程占着 `target_dir`（`exe`/`open_files`）或停在 `scope_dir`（`cwd`）。
+///
+/// - `max_cwd_age` 为 `Some(idle)` 时，仅看启动时间在 `idle` 之内的 `cwd` 进程（清缓存用）；
+/// - `max_cwd_age` 为 `None` 时，任何当前目录在 `scope_dir` 里的进程都算占用（删整个工作目录用）。
+pub fn check_dir_processes(
+    target_dir: &Path,
+    scope_dir: &Path,
     table: &ProcessTable,
     ignored_pids: &HashSet<u32>,
-    idle_i64: i64,
+    max_cwd_age: Option<u64>,
     now_secs: i64,
 ) -> Option<Verdict> {
-    let cache_dir = normalize_path(&cache.candidate.path);
+    let target_norm = normalize_path(target_dir);
     let mut open_pids = Vec::new();
     for p in &table.procs {
         if ignored_pids.contains(&p.pid) {
             continue;
         }
-        let exe_in = p.exe.as_deref().is_some_and(|e| e.starts_with(&cache_dir));
-        let file_in = p.open_files.iter().any(|f| f.starts_with(&cache_dir));
+        let exe_in = p
+            .exe
+            .as_deref()
+            .is_some_and(|e| e.starts_with(&target_norm));
+        let file_in = p.open_files.iter().any(|f| f.starts_with(&target_norm));
         if exe_in || file_in {
             open_pids.push(p.pid);
         }
@@ -166,15 +181,18 @@ fn check_processes(
         });
     }
 
-    let scope_dir = normalize_path(cache.candidate.scope.cwd_scope_dir());
+    let scope_norm = normalize_path(scope_dir);
+    let max_age_i64 = max_cwd_age.map(|s| i64::try_from(s).unwrap_or(i64::MAX));
     let mut cwd_pids = Vec::new();
     for p in &table.procs {
         if ignored_pids.contains(&p.pid) {
             continue;
         }
-        if now_secs.saturating_sub(p.start_time) < idle_i64
-            && p.cwd.as_deref().is_some_and(|c| c.starts_with(&scope_dir))
-        {
+        let age_ok = match max_age_i64 {
+            Some(limit) => now_secs.saturating_sub(p.start_time) < limit,
+            None => true,
+        };
+        if age_ok && p.cwd.as_deref().is_some_and(|c| c.starts_with(&scope_norm)) {
             cwd_pids.push(p.pid);
         }
     }

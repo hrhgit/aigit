@@ -7,9 +7,10 @@ use crate::measure::{self, MeasuredCache, TreeStats};
 use crate::report::CacheReport;
 use crate::space::SpaceTracker;
 use crate::sweep;
+use crate::trunk;
 use crate::{Repo, Result, format_age, format_bytes, now};
 use aigit_plugin_kit::fsutil::{DirMap, normalize_path};
-use aigit_plugin_kit::{aigit, git, platform};
+use aigit_plugin_kit::{git, platform};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -52,6 +53,13 @@ fn group_evaluated(evaluated: Vec<(MeasuredCache, Verdict)>) -> GroupedCaches {
     g
 }
 
+struct DirTotals {
+    tracked: u64,
+    generated: u64,
+    ignored: u64,
+    untracked: u64,
+}
+
 fn build_dir_row(
     repo: &Repo,
     wt: &WorktreeScan,
@@ -59,14 +67,19 @@ fn build_dir_row(
     changes_by_dir: &DirMap<Option<String>>,
     held_map: &DirMap<bool>,
     caches: Vec<CacheReport>,
-    exclude_dirs: &[PathBuf],
-) -> Result<(Value, u64, u64, u64)> {
+    cache_paths: &[PathBuf],
+) -> Result<(Value, DirTotals)> {
     let change = changes_by_dir.get(&wt.path).cloned().flatten();
     let held = held_map.get(&wt.path).copied().unwrap_or(false);
-    let clean = is_worktree_clean(&wt.path)?;
-    let in_trunk = is_head_in_trunk(repo, &wt.path, main_commit)?;
+    let clean = trunk::is_worktree_clean(&wt.path)?;
+    let in_trunk = trunk::is_content_in_trunk(repo, &wt.path, main_commit)?;
     let tracked = measure_tracked(&wt.path)?;
-    let (ignored, ignored_top) = measure_ignored(wt, exclude_dirs);
+    let (generated, generated_entries) = measure_generated(wt, cache_paths);
+    let mut exclude_for_ignored: Vec<PathBuf> =
+        Vec::with_capacity(cache_paths.len() + wt.generated.len());
+    exclude_for_ignored.extend_from_slice(cache_paths);
+    exclude_for_ignored.extend(wt.generated.iter().map(|g| g.abs.clone()));
+    let (ignored, ignored_top) = measure_ignored(wt, &exclude_for_ignored);
     let untracked = measure_untracked(&wt.path)?;
 
     let row = json!({
@@ -78,6 +91,11 @@ fn build_dir_row(
         "in_trunk": in_trunk,
         "tracked": {"bytes": tracked.bytes, "files": tracked.files},
         "caches": caches,
+        "generated": {
+            "bytes": generated.bytes,
+            "files": generated.files,
+            "entries": generated_entries,
+        },
         "ignored": {
             "bytes": ignored.bytes,
             "files": ignored.files,
@@ -85,7 +103,15 @@ fn build_dir_row(
         },
         "untracked": {"bytes": untracked.bytes, "files": untracked.files},
     });
-    Ok((row, tracked.bytes, ignored.bytes, untracked.bytes))
+    Ok((
+        row,
+        DirTotals {
+            tracked: tracked.bytes,
+            generated: generated.bytes,
+            ignored: ignored.bytes,
+            untracked: untracked.bytes,
+        },
+    ))
 }
 
 fn measure_all_caches(
@@ -114,7 +140,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     let cfg = Config::load(repo)?;
     let discover = find::discover_all(repo, &cfg)?;
     let procs = platform::list_processes();
-    let changes_by_dir = query_aigit_changes(repo);
+    let changes_by_dir = trunk::query_aigit_changes(repo)?;
     let main_commit = repo.main_commit()?;
     let (held_map, all_measured) = measure_all_caches(&discover)?;
 
@@ -142,25 +168,27 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     );
     let mut grouped = group_evaluated(evaluated);
 
-    let (mut total_tracked, mut total_ignored, mut total_untracked) = (0u64, 0u64, 0u64);
+    let (mut total_tracked, mut total_generated, mut total_ignored, mut total_untracked) =
+        (0u64, 0u64, 0u64, 0u64);
     let mut dir_rows: Vec<Value> = Vec::with_capacity(discover.worktrees.len());
     for wt in &discover.worktrees {
         let key = normalize_path(&wt.path);
         let mut caches = grouped.wt_caches.remove(&key).unwrap_or_default();
         caches.sort_by(|a, b| a.path.cmp(&b.path));
-        let exclude_dirs = grouped.wt_cache_paths.remove(&key).unwrap_or_default();
-        let (row, tr, ig, un) = build_dir_row(
+        let cache_paths = grouped.wt_cache_paths.remove(&key).unwrap_or_default();
+        let (row, dt) = build_dir_row(
             repo,
             wt,
             main_commit.as_deref(),
             &changes_by_dir,
             &held_map,
             caches,
-            &exclude_dirs,
+            &cache_paths,
         )?;
-        total_tracked = total_tracked.saturating_add(tr);
-        total_ignored = total_ignored.saturating_add(ig);
-        total_untracked = total_untracked.saturating_add(un);
+        total_tracked = total_tracked.saturating_add(dt.tracked);
+        total_generated = total_generated.saturating_add(dt.generated);
+        total_ignored = total_ignored.saturating_add(dt.ignored);
+        total_untracked = total_untracked.saturating_add(dt.untracked);
         dir_rows.push(row);
     }
 
@@ -198,6 +226,7 @@ pub fn collect(repo: &Repo) -> Result<Value> {
         "totals": {
             "tracked": total_tracked,
             "caches": grouped.total_caches,
+            "generated": total_generated,
             "ignored": total_ignored,
             "untracked": total_untracked,
             "cleanable": grouped.cleanable_bytes,
@@ -227,53 +256,6 @@ pub fn build_notes(is_wsl: bool, has_max_size: bool, procs_skipped: Option<usize
     notes
 }
 
-fn query_aigit_changes(repo: &Repo) -> DirMap<Option<String>> {
-    let mut map = DirMap::new();
-    if !repo.data_dir.is_dir() {
-        return map;
-    }
-    let Some((true, val)) = aigit::json(&repo.common_dir, &["dirs", "--json"]) else {
-        return map;
-    };
-    let Some(dirs) = val["dirs"].as_array() else {
-        return map;
-    };
-    for item in dirs {
-        let Some(dir) = item["dir"].as_str() else {
-            continue;
-        };
-        let change = item["change"].as_str().map(str::to_string);
-        map.insert(PathBuf::from(dir), change);
-    }
-    map
-}
-
-fn is_worktree_clean(wt: &Path) -> Result<bool> {
-    let mut cmd = git::command(wt);
-    cmd.args(["status", "--porcelain"]);
-    let out = git::output(&mut cmd, None)?
-        .checked(|| format!("git -C {} status --porcelain", wt.display()))?;
-    Ok(out.stdout.is_empty())
-}
-
-fn is_head_in_trunk(repo: &Repo, wt: &Path, main_commit: Option<&str>) -> Result<bool> {
-    let Some(main) = main_commit else {
-        return Ok(false);
-    };
-    let mut head_cmd = git::command(wt);
-    head_cmd.args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
-    let head_out = git::output(&mut head_cmd, None)?;
-    if head_out.code != 0 {
-        return Ok(false);
-    }
-    let head = head_out.text();
-    if head.is_empty() {
-        return Ok(false);
-    }
-    let out = repo.run(&["merge-base", "--is-ancestor", &head, main])?;
-    Ok(out.code == 0)
-}
-
 fn measure_tracked(wt: &Path) -> Result<TreeStats> {
     let mut cmd = git::command(wt);
     cmd.args(["ls-files", "-z"]);
@@ -294,18 +276,35 @@ fn measure_untracked(wt: &Path) -> Result<TreeStats> {
     Ok(measure::measure_rel_files(wt, &out.records()))
 }
 
-fn measure_ignored(wt: &WorktreeScan, cache_paths: &[PathBuf]) -> (TreeStats, Vec<Value>) {
+fn measure_generated(wt: &WorktreeScan, cache_paths: &[PathBuf]) -> (TreeStats, Vec<Value>) {
+    let mut total = TreeStats::default();
+    let mut entries: Vec<Value> = Vec::with_capacity(wt.generated.len());
+    for g in &wt.generated {
+        let st = measure::measure_path_excluding(&g.abs, cache_paths);
+        total.bytes = total.bytes.saturating_add(st.bytes);
+        total.files = total.files.saturating_add(st.files);
+        entries.push(json!({
+            "path": g.abs.to_string_lossy(),
+            "bytes": st.bytes,
+            "files": st.files,
+            "pattern": g.pattern,
+        }));
+    }
+    (total, entries)
+}
+
+fn measure_ignored(wt: &WorktreeScan, exclude_paths: &[PathBuf]) -> (TreeStats, Vec<Value>) {
     let mut total = TreeStats::default();
     let mut per_entry: Vec<(String, u64)> = Vec::new();
     for entry in &wt.ignored_entries {
-        if cache_paths.iter().any(|c| c == &entry.abs) {
+        if exclude_paths.iter().any(|ex| ex == &entry.abs) {
             continue;
         }
-        let st = measure::measure_path_excluding(&entry.abs, cache_paths);
+        let st = measure::measure_path_excluding(&entry.abs, exclude_paths);
         if st.files == 0 && st.bytes == 0 && entry.is_dir {
-            // 若该被忽略目录里的所有文件都在子缓存里，则不再算入“其它被忽略的”。
-            let has_nested_cache = cache_paths.iter().any(|c| c.starts_with(&entry.abs));
-            if has_nested_cache {
+            // 若该被忽略目录里的所有文件都在子缓存或子生成物里，则不再算入“其它被忽略的”。
+            let has_nested_excluded = exclude_paths.iter().any(|ex| ex.starts_with(&entry.abs));
+            if has_nested_excluded {
                 continue;
             }
         }
@@ -332,6 +331,7 @@ pub fn render(report: &Value) -> String {
             let dir = d["dir"].as_str().unwrap_or("");
             let branch = d["branch"].as_str().unwrap_or("(游离)");
             let tracked = d["tracked"]["bytes"].as_u64().unwrap_or(0);
+            let generated = d["generated"]["bytes"].as_u64().unwrap_or(0);
             let ignored = d["ignored"]["bytes"].as_u64().unwrap_or(0);
             let untracked = d["untracked"]["bytes"].as_u64().unwrap_or(0);
             let caches = d["caches"].as_array().map_or(&[][..], Vec::as_slice);
@@ -359,9 +359,10 @@ pub fn render(report: &Value) -> String {
                 format!(" [{}]", flags.join("、"))
             };
             lines.push(format!(
-                "{dir} ({branch}){flag_str}：检出 {}，缓存 {}，其它忽略 {}，未跟踪 {}",
+                "{dir} ({branch}){flag_str}：检出 {}，缓存 {}，生成物 {}，其它忽略 {}，未跟踪 {}",
                 format_bytes(tracked),
                 format_bytes(cache_sum),
+                format_bytes(generated),
                 format_bytes(ignored),
                 format_bytes(untracked),
             ));
@@ -387,10 +388,11 @@ pub fn render(report: &Value) -> String {
 
     let t = &report["totals"];
     lines.push(format!(
-        "合计：检出 {}，缓存 {}（可清 {}），其它忽略 {}，未跟踪 {}",
+        "合计：检出 {}，缓存 {}（可清 {}），生成物 {}，其它忽略 {}，未跟踪 {}",
         format_bytes(t["tracked"].as_u64().unwrap_or(0)),
         format_bytes(t["caches"].as_u64().unwrap_or(0)),
         format_bytes(t["cleanable"].as_u64().unwrap_or(0)),
+        format_bytes(t["generated"].as_u64().unwrap_or(0)),
         format_bytes(t["ignored"].as_u64().unwrap_or(0)),
         format_bytes(t["untracked"].as_u64().unwrap_or(0)),
     ));

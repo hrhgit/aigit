@@ -112,8 +112,13 @@ fn help_hides_sweep_and_matches_install_config() {
         help.out
     );
     assert!(
-        !help.out.contains("dedup") && !help.out.contains("prune"),
-        "第一版不留第二版空壳命令:\n{}",
+        !help.out.contains("dedup"),
+        "未实现的 dedup 不应留空壳命令:\n{}",
+        help.out
+    );
+    assert!(
+        help.out.contains("prune"),
+        "prune 命令应出现在 --help 中:\n{}",
         help.out
     );
 
@@ -140,6 +145,7 @@ fn invalid_config_fails_with_config_error_code() {
         ("aigit-disk.minFree", "150%"),
         ("aigit-disk.maxSize", "10tb"),
         ("aigit-disk.auto", "sometimes"),
+        ("aigit-disk.pruneExpire", "not-a-duration"),
     ] {
         lab.config_set(key, val);
         let r = lab.disk(&["status", "--json"]);

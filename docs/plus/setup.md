@@ -50,6 +50,11 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
   逐个检查并列出缺失或漂移目录；`--remove` 同步清理所有本机目录。
 - **忽略未跟踪目录**：项目级安装把 `.claude/`、`.agents/` 写入公共 `info/exclude`
   （`# aigit-setup start` / `# aigit-setup end` 标记块），`--remove` 只撤自己加的行。
+- **登记生成物（`aigit.generated`）**：安装项目级宿主 hook 时，把实际安装的路径
+  （`claude` 写 `.claude/settings.json`，`agy` 写 `.agents/plugins/aigit-agent/`）写入本仓库
+  `aigit.generated`（公共约定，见 `../plugins/conventions.md`），让 `aigit disk prune` 知道这些
+  被忽略文件删掉后可重装、不挡目录回收；`aigit-setup.generated` 记下自己新加的条目，`--remove`
+  只撤自己加的、不动用户原有条目；`--check` 核查这些条目在不在；`dir_connected` 补装新宿主时一并补写。
 
 ## 汇总与提示
 
@@ -76,12 +81,13 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
   `steps[]`、`failed_step`、`error`、`message`、`hint`、`notices`、`host_summary`。
 - `--check`：`ok`、`mode`、`role`、`configured_role`、`global`、`center`、`plugins[]`、
   `hosts[]`（含 `dirs[]`、`missing_dirs[]`）、`versions`、`problems[]`、`dir_hook_registered`、
-  `host_summary`、`notices`。
+  `generated`（含 `ok`、`expected`、`missing`）、`host_summary`、`notices`。
 
 ## 配置与测试
 
 配置均存在本地 git 配置（`--local`），均有默认值：`aigit-setup.role`（`local`）、
 `aigit-setup.only`、`aigit-setup.skip`、`aigit-setup.plugins`（自动维护）、
+`aigit-setup.generated`（自动记录本程序写入 `aigit.generated` 的条目）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`hosts.rs`、`workdirs.rs`）。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`）。

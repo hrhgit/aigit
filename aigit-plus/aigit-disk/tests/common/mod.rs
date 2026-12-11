@@ -200,6 +200,23 @@ pub fn set_tree_age(root: &Path, age_secs: u64) {
     }
 }
 
+/// 把整个工作目录（含其 git 管理目录的 `index`、`HEAD`、`logs/HEAD`）的修改时间拨回 `age_secs` 秒前。
+pub fn set_worktree_age(wt: &Path, age_secs: u64) {
+    set_tree_age(wt, age_secs);
+    let ts = SystemTime::now()
+        .checked_sub(Duration::from_secs(age_secs))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    if let Ok(dirs) = aigit_plugin_kit::git::discover_dirs(wt, false) {
+        for rel in ["index", "HEAD", "logs/HEAD"] {
+            let p = dirs.git_dir.join(rel);
+            if p.is_file() {
+                let f = OpenOptions::new().write(true).open(&p).unwrap();
+                f.set_modified(ts).unwrap();
+            }
+        }
+    }
+}
+
 /// 解析 `GIT_TRACE2_EVENT` 目录下所有记录下来的 `git` 子命令名。
 pub fn collect_git_trace(trace_dir: &Path) -> Vec<String> {
     let mut gits = Vec::new();

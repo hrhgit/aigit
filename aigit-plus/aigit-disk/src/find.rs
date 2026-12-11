@@ -1,6 +1,7 @@
 //! 找缓存：从 `git worktree list` 的每个工作目录和中心数据目录里找出全部缓存块。
 
 use crate::config::Config;
+use crate::generated::{self, GeneratedEntry};
 use crate::{Repo, Result};
 use aigit_plugin_kit::fsutil::normalize_path;
 use aigit_plugin_kit::git::{self, WorktreeInfo};
@@ -77,12 +78,13 @@ pub struct CacheCandidate {
     pub has_worktree: bool,
 }
 
-/// 工作目录里一条被 git 忽略的叶项（供 `du` 统计“其它被忽略的”）。
+/// 工作目录里一条被 git 忽略的叶项（供 `du` 和 `prune` 分类统计）。
 #[derive(Debug, Clone)]
 pub struct IgnoredEntry {
     pub rel: String,
     pub abs: PathBuf,
     pub is_dir: bool,
+    pub is_symlink: bool,
 }
 
 /// 单个工作目录的扫描结果。
@@ -90,7 +92,11 @@ pub struct IgnoredEntry {
 pub struct WorktreeScan {
     pub path: PathBuf,
     pub branch: Option<String>,
+    pub is_main: bool,
+    pub locked: bool,
+    pub lock_reason: Option<String>,
     pub caches: Vec<CacheCandidate>,
+    pub generated: Vec<GeneratedEntry>,
     pub ignored_entries: Vec<IgnoredEntry>,
 }
 
@@ -169,7 +175,8 @@ pub fn discover_all(repo: &Repo, cfg: &Config) -> Result<DiscoverResult> {
     })
 }
 
-fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeScan>> {
+/// 扫描单个工作目录里的被忽略项、缓存与生成物（`discover_all` 和 `prune` 共用）。
+pub fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeScan>> {
     if !wt.path.is_dir() {
         return Ok(None);
     }
@@ -217,6 +224,7 @@ fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeScan>
             rel: rel.clone(),
             abs: abs.clone(),
             is_dir: is_dir_entry,
+            is_symlink,
         });
 
         if is_dir_entry {
@@ -242,10 +250,15 @@ fn scan_worktree(wt: &WorktreeInfo, cfg: &Config) -> Result<Option<WorktreeScan>
     }
 
     let caches = dedup_nested(found);
+    let generated = generated::find_generated(&wt.path, &cfg.generated, &ignored_entries, &caches)?;
     Ok(Some(WorktreeScan {
         path: wt.path.clone(),
         branch,
+        is_main: wt.is_main,
+        locked: wt.locked,
+        lock_reason: wt.lock_reason.clone(),
         caches,
+        generated,
         ignored_entries,
     }))
 }
@@ -327,7 +340,7 @@ fn dedup_nested(mut items: Vec<(String, CacheCandidate)>) -> Vec<CacheCandidate>
     out
 }
 
-fn resolve_matched_pattern(wt: &Path, rel: &str, patterns: &[String]) -> String {
+pub fn resolve_matched_pattern(wt: &Path, rel: &str, patterns: &[String]) -> String {
     if patterns.len() == 1 {
         return patterns[0].clone();
     }

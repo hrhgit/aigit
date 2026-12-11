@@ -1,4 +1,4 @@
-//! `aigit-disk`：把工作目录里能还的空间还回去（看占用、清没人用的缓存）。
+//! `aigit-disk`：把工作目录里能还的空间还回去（看占用、清没人用的缓存、回收做完的工作目录）。
 //!
 //! 和 aigit 只经命令、事件和 `--json` 来往，不依赖内核的代码。
 
@@ -6,14 +6,18 @@ pub mod config;
 pub mod du;
 pub mod events;
 pub mod find;
+pub mod generated;
 pub mod inuse;
 pub mod measure;
+pub mod prune;
+pub mod prune_report;
 pub mod remove;
 pub mod report;
 pub mod space;
 pub mod state;
 pub mod status;
 pub mod sweep;
+pub mod trunk;
 
 pub use aigit_plugin_kit::aigit::Point;
 use aigit_plugin_kit::git::Git;

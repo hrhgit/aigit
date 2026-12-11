@@ -167,6 +167,57 @@ pub fn measure_rel_files(root: &Path, rels: &[String]) -> TreeStats {
     stats
 }
 
+/// 计算工作目录最近一次被碰的时间（Unix 秒）：
+/// 取目录里非缓存/非生成物文件（不含目录自身 mtime，避免清缓存抬高父目录时间）
+/// 与该工作目录 git 管理目录里 `index`、`HEAD`、`logs/HEAD` 的最大修改时间。
+pub fn last_touched_time(wt_path: &Path, skip_paths: &[PathBuf]) -> i64 {
+    let mut latest: i64 = 0;
+
+    if let Ok(root_meta) = fs::symlink_metadata(wt_path) {
+        let root_fs = platform::file_disk_info(&root_meta).fs_id;
+        let dot_git = wt_path.join(".git");
+        let mut stack = vec![wt_path.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p == dot_git || skip_paths.iter().any(|s| s == &p) {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_dir() {
+                    let entry_fs = platform::file_disk_info(&meta).fs_id;
+                    if is_different_fs(root_fs, entry_fs) {
+                        continue;
+                    }
+                    stack.push(p);
+                } else {
+                    latest = latest.max(mtime_secs(&meta));
+                }
+            }
+        }
+    }
+
+    if let Ok(dirs) = aigit_plugin_kit::git::discover_dirs(wt_path, false) {
+        for rel in ["index", "HEAD", "logs/HEAD"] {
+            if let Ok(meta) = fs::metadata(dirs.git_dir.join(rel)) {
+                latest = latest.max(mtime_secs(&meta));
+            }
+        }
+    }
+
+    if latest == 0
+        && let Ok(meta) = fs::symlink_metadata(wt_path)
+    {
+        latest = mtime_secs(&meta);
+    }
+    latest
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

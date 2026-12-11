@@ -1,6 +1,6 @@
 # `aigit-disk`：清理规则、执行流程与边界
 
-本文记录 `aigit-disk` 的判定规则、一圈执行循环、后台脱开方式、删除与恢复机制，以及第二版规划、规则在猜的地方与不做的项。总览见 `README.md`。
+本文记录 `aigit-disk` 的判定规则、一圈执行循环、后台脱开方式、删除与恢复机制、`prune` 回收整个工作目录的六条条件，以及尚未实现项、规则在猜的地方与不做的项。总览见 `README.md`。
 
 ## 清什么
 
@@ -73,10 +73,29 @@
 
 清了什么不告诉 agent：没有要它办的事，只有空间紧且没得清、或连着 3 圈删不掉或整圈失败时在 `status` 里挂警报。
 
-## 第二版规划（未实现）
+## 删整个工作目录（`aigit disk prune`）
+
+只手动运行，不进 `on-event` 自动清理。命令为 `aigit disk prune [-n] [--expire <时间>] [<目录>…]`，不给目录看全部存在且非裸的工作目录，不给 `--expire` 读 `aigit-disk.pruneExpire`（默认 `7d`，支持 `now` 及 `s`/`m`/`h`/`d`/`w`）。
+
+必须同时满足下面六条才删，任一条不满足就留下并在 JSON/文字里给出原因码和一句话：
+
+1. **不是主检出、未被锁住、不含嵌套工作目录**：`git worktree list` 第一段（非裸主检出，原因 `main`）、被 `git worktree lock` 锁住（`locked`），或目录下包含本仓库另一个工作目录（`worktree`），一律不动。
+2. **没人用**：没有开着的改动（`aigit dirs --json`，`open_change`），没被 `aigit hold` 占着（`held`），没有进程打开或执行里面的文件（`open`），也没有进程当前目录在里面（含当前命令自己所在的工作目录，与清缓存共用进程判定逻辑，但对整个工作目录不按 `idle` 放过老进程，`cwd`）。
+3. **工作区干净**：`git --no-optional-locks status --porcelain` 为空（无未提交修改和未跟踪文件，不刷新索引修改时间；否则 `dirty`）。
+4. **内容全在主干里**：与 `du` 的 `in_trunk` 共用同一判定，不要求 `HEAD` 是 `refs/aigit/main` 的祖先（目录跟主干留下的“并入主干”合并提交永远不在主干历史上）：
+   - `HEAD` 是主干祖先，或相对 `base = merge-base(HEAD, main)` 改过的路径集合为空 → 是；
+   - 否则目录改过的每个路径，在当前主干上 `(mode, oid)`（或同为删除）完全一致 → 是；
+   - 否则 `git merge-tree --write-tree --merge-base base main HEAD` 无冲突且结果树等于 `main^{tree}` → 是；
+   - 否则余下不一致的每个路径，都在主干历史 `base..main` 上出现过与 `HEAD` 完全一致的 `(mode, oid)`（说明已进主干、主干后来又改过）→ 是；
+   - 其余一律留下（`not_in_trunk`），不误删未进主干的本地提交。
+5. **被忽略文件只能是缓存或生成物**：缓存（`CACHEDIR.TAG` 或 `aigit-disk.cache`，且不得是软链接 `link`、跨挂载点 `mount` 或含工作目录 `worktree`）与匹配 `aigit.generated`（见 `../../plugins/conventions.md`）的被忽略路径允许跟着删；若还存在任何其它被忽略文件（如 `.env`，或 `.claude/` 里非生成物文件），留下并列出这些路径（`other_ignored`）。
+6. **超过 `--expire` 没人碰**：目录里非缓存、非生成物文件（不含目录自身 mtime，避免清缓存抬高父目录时间）与该工作目录 git 管理目录里 `index`、`HEAD`、`logs/HEAD` 最近一次写入时间早于 `--expire`（`--expire now` 或 `0` 跳过此项；否则 `recent`）。
+
+全都满足时（非 `-n`）：拿排他锁 `disk/lock`（忙则退出 0 报 `busy: true`）、清空 `trash/`、动手前当场复核改动/占位/进程/工作区干净；先按上节办法把缓存改名进 `trash/` 再删掉，再跑 `git worktree remove -- <目录>`（**不加 `--force`**；git 拒绝就照原话报出并标 `remove_failed`，留下该目录）。**分支留着不删**，删完提示分支名及 `git worktree add` 找回方式。`-n` 不拿锁、不清空 `trash/`、不动任何文件。在问不出进程的系统上，普通 `--expire` 照常运行并给出提示，`--expire now` 报 `unsupported` 拒绝。
+
+## 尚未实现
 
 - **合（`aigit disk dedup [-n]`）**：在支持写时复制的文件系统（APFS、btrfs、XFS、Windows Dev Drive）上让不同目录里相同文件共用数据块；ext4、NTFS 不支持，明说做不了，不退成硬链接。
-- **删整个目录（`aigit disk prune [-n]`）**：只手动，要求无在途改动、工作区干净、`HEAD` 在主干历史里、不在用且超过 `pruneExpire`、除缓存外无其它被忽略文件、git 未锁，清缓存后 `git worktree remove`（分支留着）。
 
 ## 规则在猜的地方
 

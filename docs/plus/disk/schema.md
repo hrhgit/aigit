@@ -50,19 +50,20 @@
       "in_trunk": true,
       "tracked": {"bytes": 0, "files": 0},
       "caches": [],
+      "generated": {"bytes": 0, "files": 0, "entries": [{"path": "/abs/.claude/settings.json", "bytes": 0, "files": 1, "pattern": ".claude/settings.json"}]},
       "ignored": {"bytes": 0, "files": 0, "top": [{"path": "/abs/.env", "bytes": 0}]},
       "untracked": {"bytes": 0, "files": 0}
     }
   ],
   "center": {"dir": "/abs/.git/aigit", "bytes": 0, "caches": []},
   "filesystems": [{"path": "/abs", "total": 0, "free": 0, "tight": false}],
-  "totals": {"tracked": 0, "caches": 0, "ignored": 0, "untracked": 0, "cleanable": 0},
+  "totals": {"tracked": 0, "caches": 0, "generated": 0, "ignored": 0, "untracked": 0, "cleanable": 0},
   "notes": []
 }
 ```
 
-- `dirs[].change` 来自 `aigit dirs --json`（没接进 aigit 是 `null`）；`clean` 是 `git status --porcelain` 为空；`in_trunk` 是 `HEAD` 在主干历史（`refs/aigit/main`）里。
-- `dirs[].ignored.top` 给最大的 5 项其它被忽略条目（不含已认成缓存的部分）。
+- `dirs[].change` 来自 `aigit dirs --json`（没接进 aigit 是 `null`）；`clean` 是 `git --no-optional-locks status --porcelain` 为空；`in_trunk` 与 `prune` 共用“内容是否全在主干里”判定（含“并入主干”合并提交与主干后来再改的场景）。
+- `dirs[].generated` 单列匹配 `aigit.generated` 的被忽略条目（不含已认成缓存的部分）；`dirs[].ignored.top` 给最大的 5 项其它被忽略条目（不含缓存与生成物）。
 - `notes`：给人看的提示，例如 WSL 且未设 `aigit-disk.maxSize` 时提醒设置，或读取进程表跳过了多少个无权限进程。
 
 ## `aigit disk clean [-n] [--now] [<工作目录>…] --json`
@@ -89,6 +90,36 @@
 ```
 
 常见错误码：`config`（配置非法）、`no_dir`（指定的工作目录不在本仓库里）、`unsupported`（问不出进程的系统运行 `clean --now`）。
+
+## `aigit disk prune [-n] [--expire <时间>] [<目录>…] --json`
+
+正常跑完（锁忙时与 `clean` 一样返回 `{"ok": true, "busy": true}`）：
+
+```json
+{
+  "ok": true,
+  "dry_run": false,
+  "expire": "7d",
+  "dirs": [
+    {
+      "dir": "/abs/wt-old",
+      "branch": "aigit/wt-old",
+      "pruned": true,
+      "verdict": "prune",
+      "reason": null,
+      "message": "已删除（分支 aigit/wt-old 已保留，要找回可运行 git worktree add <目录> aigit/wt-old）",
+      "freed": 16384,
+      "written": 1796000000
+    }
+  ],
+  "freed": 16384,
+  "notes": []
+}
+```
+
+- `dirs[]` 每个工作目录一条：`verdict` 为 `"prune"` / `"keep"` / `"failed"`；`pruned` 仅在真实删除成功时为 `true`（`-n` 预演为 `false`）；`message` 为给人看的一句话说明；按需附带 `written`、`pids`、`ignored`、`change`。
+- `dirs[].reason` 固定词表：`null`（已删或 `-n` 可删）、`"main"`、`"locked"`、`"worktree"`、`"open_change"`、`"held"`、`"open"`、`"cwd"`、`"dirty"`、`"not_in_trunk"`、`"link"`、`"mount"`、`"other_ignored"`、`"recent"`、`"remove_failed"`。
+- 常见错误码：`usage`（`--expire` 非法）、`config`（配置非法）、`no_dir`（指定目录不是本仓库工作目录）、`unsupported`（问不出进程的系统运行 `--expire now`）。
 
 ## `aigit disk status --json`
 

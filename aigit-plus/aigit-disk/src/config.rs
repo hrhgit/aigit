@@ -9,6 +9,32 @@ pub const DEFAULT_IDLE: u64 = 10_800;
 pub const DEFAULT_INTERVAL: u64 = 600;
 /// 默认剩余空间的线：10%（1000 万分比）。
 pub const DEFAULT_MIN_FREE_BPS: u64 = 1_000;
+/// 默认工作目录多久没人碰才能整个删（7 天）。
+pub const DEFAULT_PRUNE_EXPIRE_SECS: u64 = 7 * 86_400;
+
+/// `prune` 的到期时长（支持 `now` 或 `7d`/`24h`/`30m`/`60s`/`2w`/整数秒）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PruneExpire {
+    /// 给人看的写法（如 `"now"`、`"7d"`）。
+    pub raw: String,
+    /// 到期秒数；`0` 表示 `now`（不按最近写入时间拦下）。
+    pub secs: u64,
+}
+
+impl Default for PruneExpire {
+    fn default() -> Self {
+        Self {
+            raw: "7d".to_string(),
+            secs: DEFAULT_PRUNE_EXPIRE_SECS,
+        }
+    }
+}
+
+impl PruneExpire {
+    pub fn is_now(&self) -> bool {
+        self.secs == 0
+    }
+}
 
 /// 剩余空间的线：百分数（万分比，0..=10000）或固定字节数。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,15 +73,17 @@ impl MinFree {
     }
 }
 
-/// `aigit-disk` 的全部配置（第一版）。
+/// `aigit-disk` 的全部配置（含公共约定 `aigit.generated`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub auto: bool,
     pub cache: Vec<String>,
+    pub generated: Vec<String>,
     pub idle: u64,
     pub interval: u64,
     pub min_free: MinFree,
     pub max_size: Option<u64>,
+    pub prune_expire: PruneExpire,
 }
 
 impl Default for Config {
@@ -63,24 +91,27 @@ impl Default for Config {
         Self {
             auto: true,
             cache: Vec::new(),
+            generated: Vec::new(),
             idle: DEFAULT_IDLE,
             interval: DEFAULT_INTERVAL,
             min_free: MinFree::PercentBps(DEFAULT_MIN_FREE_BPS),
             max_size: None,
+            prune_expire: PruneExpire::default(),
         }
     }
 }
 
 impl Config {
-    /// 一次 `git config --get-regexp` 读完 `aigit-disk.*`。
+    /// 一次 `git config --get-regexp` 读完 `aigit-disk.*` 与 `aigit.generated`。
     pub fn load(repo: &Repo) -> Result<Self> {
-        let pairs = repo.config_regexp_opt(r"^aigit-disk\.")?;
+        let pairs = repo.config_regexp_opt(r"^(aigit\.generated$|aigit-disk\.)")?;
         Self::from_pairs(&pairs)
     }
 
-    /// 一次 `git config --get-regexp` 同时读出 `aigit-disk.*` 与是否已登记到全部钩子点（给 `status` 用）。
+    /// 一次 `git config --get-regexp` 同时读出 `aigit-disk.*`、`aigit.generated` 与是否已登记到全部钩子点（给 `status` 用）。
     pub fn load_with_installed(repo: &Repo) -> Result<(Self, bool)> {
-        let pairs = repo.config_regexp_opt(r"^(aigit\.(onevent|status)|aigit-disk\.)")?;
+        let pairs =
+            repo.config_regexp_opt(r"^(aigit\.(onevent|status|generated)$|aigit-disk\.)")?;
         let mut disk_pairs = Vec::new();
         let mut on_event = false;
         let mut on_status = false;
@@ -93,7 +124,7 @@ impl Config {
                 if v.as_deref().is_some_and(|s| s.trim() == NAME) {
                     on_status = true;
                 }
-            } else if k.starts_with("aigit-disk.") {
+            } else if k == "aigit.generated" || k.starts_with("aigit-disk.") {
                 disk_pairs.push((k, v));
             }
         }
@@ -113,7 +144,9 @@ impl Config {
         let mut interval_val: Option<Option<&str>> = None;
         let mut min_free_val: Option<Option<&str>> = None;
         let mut max_size_val: Option<Option<&str>> = None;
+        let mut prune_expire_val: Option<Option<&str>> = None;
         let mut cache = Vec::new();
+        let mut generated = Vec::new();
 
         for (key, val) in pairs {
             let lower = key.to_ascii_lowercase();
@@ -123,6 +156,7 @@ impl Config {
                 "aigit-disk.interval" => interval_val = Some(val.as_deref()),
                 "aigit-disk.minfree" => min_free_val = Some(val.as_deref()),
                 "aigit-disk.maxsize" => max_size_val = Some(val.as_deref()),
+                "aigit-disk.pruneexpire" => prune_expire_val = Some(val.as_deref()),
                 "aigit-disk.cache" => match val.as_deref() {
                     Some(raw) => {
                         let trimmed = raw.trim();
@@ -132,6 +166,17 @@ impl Config {
                     }
                     None => {
                         return err("config", "aigit-disk.cache 不能没有值");
+                    }
+                },
+                "aigit.generated" => match val.as_deref() {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if !trimmed.is_empty() {
+                            generated.push(trimmed.to_string());
+                        }
+                    }
+                    None => {
+                        return err("config", "aigit.generated 不能没有值");
                     }
                 },
                 _ => {}
@@ -158,14 +203,20 @@ impl Config {
             Some(v) => Some(parse_size("aigit-disk.maxSize", v)?),
             None => None,
         };
+        let prune_expire = match prune_expire_val {
+            Some(v) => parse_prune_expire("aigit-disk.pruneExpire", v, "config")?,
+            None => PruneExpire::default(),
+        };
 
         Ok(Self {
             auto,
             cache,
+            generated,
             idle,
             interval,
             min_free,
             max_size,
+            prune_expire,
         })
     }
 }
@@ -226,6 +277,45 @@ pub fn parse_min_free(key: &str, raw: Option<&str>) -> Result<MinFree> {
     Ok(MinFree::Bytes(parse_size(key, Some(s))?))
 }
 
+/// 解析 `pruneExpire` / `--expire`：`now` 或非负整数加单位 `s`/`m`/`h`/`d`/`w`（不写单位按秒）。
+pub fn parse_prune_expire(
+    key: &str,
+    raw: Option<&str>,
+    err_code: &'static str,
+) -> Result<PruneExpire> {
+    let fail = |expect: &str| {
+        let shown = raw.unwrap_or("<未给值>");
+        Error::new(err_code, format!("{key} 的值 `{shown}` 不合法：{expect}"))
+    };
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(fail("需要 now 或非负时长（如 7d、24h、30m、60s、2w）"));
+    };
+    if s.eq_ignore_ascii_case("now") {
+        return Ok(PruneExpire {
+            raw: "now".to_string(),
+            secs: 0,
+        });
+    }
+    let last = s.as_bytes()[s.len() - 1];
+    let (digits, mult): (&str, u64) = match last {
+        b's' | b'S' => (&s[..s.len() - 1], 1),
+        b'm' | b'M' => (&s[..s.len() - 1], 60),
+        b'h' | b'H' => (&s[..s.len() - 1], 3_600),
+        b'd' | b'D' => (&s[..s.len() - 1], 86_400),
+        b'w' | b'W' => (&s[..s.len() - 1], 7 * 86_400),
+        _ => (s, 1),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(fail("需要 now 或非负时长（如 7d、24h、30m、60s、2w）"));
+    }
+    let n = digits.parse::<u64>().map_err(|_| fail("时长超出范围"))?;
+    let secs = n.checked_mul(mult).ok_or_else(|| fail("时长超出范围"))?;
+    Ok(PruneExpire {
+        raw: s.to_string(),
+        secs,
+    })
+}
+
 fn parse_percent_bps(num: &str) -> Option<u64> {
     if num.is_empty() {
         return None;
@@ -274,7 +364,9 @@ mod tests {
             ("aigit-disk.maxsize", Some("512M")),
             ("aigit-disk.cache", Some("node_modules")),
             ("aigit-disk.cache", Some(".venv")),
-            ("aigit-disk.pruneexpire", Some("7d")),
+            ("aigit-disk.pruneexpire", Some("14d")),
+            ("aigit.generated", Some(".claude/settings.json")),
+            ("aigit.generated", Some(".agents/plugins/aigit-agent/")),
         ]))
         .unwrap();
         assert!(!cfg.auto);
@@ -283,6 +375,47 @@ mod tests {
         assert_eq!(cfg.min_free, MinFree::Bytes(20 * 1024 * 1024 * 1024));
         assert_eq!(cfg.max_size, Some(512 * 1024 * 1024));
         assert_eq!(cfg.cache, vec!["node_modules", ".venv"]);
+        assert_eq!(
+            cfg.generated,
+            vec![".claude/settings.json", ".agents/plugins/aigit-agent/"]
+        );
+        assert_eq!(cfg.prune_expire.secs, 14 * 86_400);
+        assert_eq!(cfg.prune_expire.raw, "14d");
+    }
+
+    #[test]
+    fn prune_expire_formats() {
+        let now_e = parse_prune_expire("--expire", Some("NOW"), "usage").unwrap();
+        assert!(now_e.is_now());
+        assert_eq!(now_e.raw, "now");
+        assert_eq!(
+            parse_prune_expire("k", Some("7d"), "config").unwrap().secs,
+            7 * 86_400
+        );
+        assert_eq!(
+            parse_prune_expire("k", Some("24h"), "config").unwrap().secs,
+            86_400
+        );
+        assert_eq!(
+            parse_prune_expire("k", Some("30m"), "config").unwrap().secs,
+            1_800
+        );
+        assert_eq!(
+            parse_prune_expire("k", Some("45s"), "config").unwrap().secs,
+            45
+        );
+        assert_eq!(
+            parse_prune_expire("k", Some("2w"), "config").unwrap().secs,
+            14 * 86_400
+        );
+        assert_eq!(
+            parse_prune_expire("k", Some("120"), "config").unwrap().secs,
+            120
+        );
+        for bad in [None, Some(""), Some("-7d"), Some("1y"), Some("abc")] {
+            let e = parse_prune_expire("--expire", bad, "usage").unwrap_err();
+            assert_eq!(e.code, "usage");
+        }
     }
 
     #[test]
@@ -298,6 +431,9 @@ mod tests {
             ("aigit-disk.maxsize", Some("")),
             ("aigit-disk.maxsize", None),
             ("aigit-disk.cache", None),
+            ("aigit-disk.pruneexpire", Some("bogus")),
+            ("aigit-disk.pruneexpire", None),
+            ("aigit.generated", None),
         ] {
             let err = Config::from_pairs(&pairs(&[(k, v)])).unwrap_err();
             assert_eq!(err.code, "config", "{k}={v:?}: {err}");

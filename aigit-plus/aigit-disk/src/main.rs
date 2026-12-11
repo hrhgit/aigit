@@ -2,8 +2,10 @@
 
 use aigit_disk::{
     NAME, REGISTER_POINTS, Repo, Result, SUBSCRIBED_EVENTS,
-    config::Config,
-    du, events, now, state, status,
+    config::{Config, parse_prune_expire},
+    du, events, now,
+    prune::{self, PruneOptions},
+    state, status,
     sweep::{self, SweepOptions},
 };
 use aigit_plugin_kit::Global;
@@ -27,7 +29,7 @@ fn uninstall_about() -> String {
 #[command(
     name = "aigit-disk",
     version,
-    about = "把工作目录里能还的空间还回去：看占用、清没人用的缓存"
+    about = "把工作目录里能还的空间还回去：看占用、清没人用的缓存、回收做完的工作目录"
 )]
 struct Cli {
     #[command(flatten)]
@@ -54,6 +56,17 @@ enum Cmd {
         #[arg(long)]
         now: bool,
         /// 只清指定工作目录里的缓存（别的照量、照报）
+        dirs: Vec<PathBuf>,
+    },
+    /// 回收做完、内容已全在主干里的整个工作目录（只手动，保留分支）
+    Prune {
+        /// 预演，只列出会删哪些、为什么留下哪些，不动手
+        #[arg(short = 'n', long = "dry-run")]
+        dry_run: bool,
+        /// 多久没人碰才能删（支持 now、7d、24h 等；不给则用 aigit-disk.pruneExpire，默认 7d）
+        #[arg(long)]
+        expire: Option<String>,
+        /// 只检查指定工作目录（不给则看全部工作目录）
         dirs: Vec<PathBuf>,
     },
     /// 只读查看上一圈结果、剩余空间和警报（不扫目录）
@@ -121,6 +134,38 @@ fn dispatch(cli: &Cli) -> Result<()> {
                     now_mode: *now,
                     manual: true,
                     filter_dirs: resolved_dirs,
+                },
+            )?;
+            cli.global.say(outcome.to_json(), outcome.render_text());
+        }
+        Cmd::Prune {
+            dry_run,
+            expire,
+            dirs,
+        } => {
+            let cfg = Config::load(&repo)?;
+            let effective_expire = match expire.as_deref() {
+                Some(raw) => parse_prune_expire("--expire", Some(raw), "usage")?,
+                None => cfg.prune_expire.clone(),
+            };
+            let resolved_dirs: Vec<PathBuf> = dirs
+                .iter()
+                .map(|d| {
+                    if d.is_absolute() {
+                        d.clone()
+                    } else {
+                        start.join(d)
+                    }
+                })
+                .collect();
+            let outcome = prune::run(
+                &repo,
+                &cfg,
+                &PruneOptions {
+                    dry_run: *dry_run,
+                    expire: effective_expire,
+                    filter_dirs: resolved_dirs,
+                    start,
                 },
             )?;
             cli.global.say(outcome.to_json(), outcome.render_text());
