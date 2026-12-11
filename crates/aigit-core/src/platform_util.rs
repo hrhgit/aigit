@@ -171,13 +171,8 @@ pub(crate) fn program_identity(program: &Path) -> Option<String> {
         Some(program.to_path_buf())
     } else {
         let path = std::env::var_os("PATH")?;
-        let names = platform::program_candidates(program);
-        std::env::split_paths(&path).find_map(|dir| {
-            names
-                .iter()
-                .map(|name| dir.join(name))
-                .find(|p| p.is_file())
-        })
+        let exec = std::env::var_os("GIT_EXEC_PATH").map(PathBuf::from);
+        find_program(program, &path, exec.as_deref())
     }?;
     let meta = std::fs::metadata(&found).ok()?;
     let written = meta
@@ -186,6 +181,28 @@ pub(crate) fn program_identity(program: &Path) -> Option<String> {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map_or(0, |d| d.as_nanos());
     Some(format!("{}:{}:{written}", found.display(), meta.len()))
+}
+
+/// First `program` on `path`. Git puts its own helper directory
+/// (`GIT_EXEC_PATH`) in front of `PATH` while it runs a hook or an alias,
+/// once per nesting level; those entries are skipped so the same git is found
+/// inside and outside a hook. They are used only when nothing else has it.
+fn find_program(program: &Path, path: &std::ffi::OsStr, exec: Option<&Path>) -> Option<PathBuf> {
+    let names = platform::program_candidates(program);
+    let same = |dir: &Path, other: &Path| {
+        dir == other
+            || matches!(
+                (std::fs::canonicalize(dir), std::fs::canonicalize(other)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+    let in_dir = |dir: &Path| names.iter().map(|n| dir.join(n)).find(|p| p.is_file());
+    let dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    let is_exec = |dir: &Path| exec.is_some_and(|e| !e.as_os_str().is_empty() && same(dir, e));
+    dirs.iter()
+        .filter(|d| !is_exec(d))
+        .find_map(|d| in_dir(d))
+        .or_else(|| dirs.iter().find_map(|d| in_dir(d)))
 }
 
 /// Current UNIX timestamp in seconds.
@@ -235,5 +252,39 @@ pub fn test_pause(point: &str) {
     let until = Instant::now() + Duration::from_secs(30);
     while std::fs::remove_file(dir.join("go")).is_err() && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_program;
+    use std::path::Path;
+
+    fn fake_git(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        for name in super::platform::program_candidates(Path::new("git")) {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+    }
+
+    #[test]
+    fn git_helper_dir_in_front_of_path_is_skipped() {
+        let root = std::env::temp_dir().join(format!("aigit-find-program-{}", std::process::id()));
+        let (exec, bin) = (root.join("exec"), root.join("bin"));
+        fake_git(&exec);
+        fake_git(&bin);
+        let git = Path::new("git");
+        let plain = std::env::join_paths([&bin]).unwrap();
+        let hooked = std::env::join_paths([&exec, &exec, &bin]).unwrap();
+        let outside = find_program(git, &plain, None).unwrap();
+        assert_eq!(find_program(git, &hooked, Some(&exec)).unwrap(), outside);
+        assert!(find_program(git, &hooked, None).unwrap().starts_with(&exec));
+        let only_exec = std::env::join_paths([&exec]).unwrap();
+        assert!(
+            find_program(git, &only_exec, Some(&exec))
+                .unwrap()
+                .starts_with(&exec)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
