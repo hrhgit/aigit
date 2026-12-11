@@ -500,46 +500,55 @@ fn land_prints_dirty_mirror_once_and_never_mentions_unconfigured_follow_command(
 }
 
 // L3 hot path: when `main == branch && spread_seen == main`, `mirror::align` reuses
-// the `refs/aigit/main` commit read by `take_in` (`op: "main"` = 1 read), and
-// `queue ls` then issues `op: "queue"`, which reconciles `refs/aigit/main` once
-// at request start. Session exit reuses the cache built by `close_gone` during
-// `prepare` (2 reads; neither `mirror::align` nor `finish` re-reads `refs/aigit/main`).
+// the `refs/aigit/main` commit read by `take_in` (`op: "main"` = 1 read). A pure-read
+// command (`ls`, `op: "changes"`) reuses the `close_gone` cache at exit (2 reads total);
+// `queue ls` issues `op: "queue"` (which may land entries, W12), so exit re-runs
+// `close_gone` (3 reads total; `mirror::align` itself still does 0 extra reads).
 #[test]
 fn align_hot_path_reads_main_ref_once_in_no_lib_mode() {
     let lab = Lab::new("ba-l3-hot-path");
     let repo = lab.repo();
     lab.quiet(&repo, &["queue", "run"]);
 
-    let trace = lab.root.join("trace-l3");
-    fs::create_dir_all(&trace).unwrap();
-    let r = lab.run(
-        &repo,
-        &["queue", "ls"],
-        &[
-            ("AIGIT_NO_RUNNER", "1"),
-            ("AIGIT_NO_LIB", "1"),
-            ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
-        ],
-        None,
-    );
-    assert_eq!(r.code, 0, "{} {}", r.out, r.err);
-
-    let mut main_ref_reads = 0usize;
-    for entry in fs::read_dir(&trace).unwrap() {
-        for line in fs::read_to_string(entry.unwrap().path()).unwrap().lines() {
-            let ev: Value = serde_json::from_str(line).unwrap();
-            if ev["event"] == "start"
-                && ev["argv"]
-                    .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(MAIN)))
-            {
-                main_ref_reads += 1;
+    let count_reads = |name: &str, args: &[&str]| -> usize {
+        let trace = lab.root.join(name);
+        fs::create_dir_all(&trace).unwrap();
+        let r = lab.run(
+            &repo,
+            args,
+            &[
+                ("AIGIT_NO_RUNNER", "1"),
+                ("AIGIT_NO_LIB", "1"),
+                ("GIT_TRACE2_EVENT", trace.to_str().unwrap()),
+            ],
+            None,
+        );
+        assert_eq!(r.code, 0, "{} {}", r.out, r.err);
+        let mut reads = 0usize;
+        for entry in fs::read_dir(&trace).unwrap() {
+            for line in fs::read_to_string(entry.unwrap().path()).unwrap().lines() {
+                let ev: Value = serde_json::from_str(line).unwrap();
+                if ev["event"] == "start"
+                    && ev["argv"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|v| v.as_str() == Some(MAIN)))
+                {
+                    reads += 1;
+                }
             }
         }
-    }
+        reads
+    };
+
     assert_eq!(
-        main_ref_reads, 2,
-        "one main read for prepare/align and op:queue each; finish reuses close_gone cache"
+        count_reads("trace-l3-ls", &["ls"]),
+        2,
+        "pure-read ls: one main read for prepare/align and one for op:changes; finish reuses cache"
+    );
+    assert_eq!(
+        count_reads("trace-l3-queue", &["queue", "ls"]),
+        3,
+        "queue ls: op:queue may land entries (W12), so finish re-checks close_gone"
     );
 }
 

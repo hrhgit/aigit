@@ -326,7 +326,8 @@ fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
     );
 
     // Case B: interrupted merge (`merge_index` failpoint leaves `merging` with empty `unresolved`):
-    // Opening status finishes the journal and preserves the local edit.
+    // Read-only `status` reports `unfinished_write` without mutating (W22); `sync` finishes the journal
+    // and preserves the local edit.
     let lab = Lab::new("m20-status-merging");
     lab.no_follow();
     let repo = lab.repo();
@@ -340,8 +341,13 @@ fn resolved_merge_finished_by_publish_and_pending_merging_shown_in_status() {
     assert_eq!(died.code, 86, "{} {}", died.out, died.err);
 
     let st = lab.ok(&w1, &["status", "--no-plugins"]);
-    assert!(st["merging"].is_null(), "{st}");
-    assert_eq!(st["head"], m1);
+    assert_eq!(st["unfinished_write"], true, "{st}");
+    assert_ne!(st["head"], m1, "{st}");
+
+    let sy = lab.ok(&w1, &["sync"]);
+    assert!(sy["merging"].is_null(), "{sy}");
+    assert_eq!(sy["unfinished_write"], false, "{sy}");
+    assert_eq!(sy["head"], m1);
     assert_eq!(lab.line(&w1, "f.txt", 2), "w1-two");
 
     lab.git(&repo, &["config", "--unset", "aigit.follow"]);

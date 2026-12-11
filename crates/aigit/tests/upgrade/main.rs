@@ -148,6 +148,8 @@ fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
             assert_eq!(obj.remove("caught_up_steps"), Some(json!([])));
             assert_eq!(obj.remove("caught_up_step_list"), Some(json!([])));
             assert!(obj.remove("missed_landing").is_some());
+            assert_eq!(obj.remove("reverted_skipped"), Some(json!(0)));
+            assert_eq!(obj.remove("unfinished_write"), Some(json!(false)));
             assert_eq!(
                 obj.remove("reverted_total").and_then(|v| v.as_u64()),
                 obj["reverted"].as_array().map(|rows| rows.len() as u64)

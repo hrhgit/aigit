@@ -487,8 +487,12 @@ fn merge_head_failpoint_keeps_branch_seen_consistent() {
     );
     assert_eq!(st.code, 0, "{} {}", st.out, st.err);
     assert!(st.err.contains("分支被退回或改写过"), "{}", st.err);
+    assert_eq!(st.json["unfinished_write"], true, "{}", st.out);
     assert_eq!(lab2.main(), m1_2, "{}", st.out);
-    assert_eq!(lab2.branch_main(), m1_2, "{}", st.out);
-    assert_eq!(st.json["mirror"]["state"], "level", "{}", st.out);
+    // Read-only `status` leaves recovery to `sync` (W22).
+    let sy = lab2.run(&repo2, &["sync"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(sy.code, 0, "{} {}", sy.out, sy.err);
+    assert_eq!(lab2.branch_main(), m1_2, "{}", sy.out);
+    assert_eq!(sy.json["mirror"]["state"], "level", "{}", sy.out);
     assert_eq!(branch_note(&lab2), None);
 }
