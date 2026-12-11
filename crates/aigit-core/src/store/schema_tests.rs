@@ -60,10 +60,8 @@ fn schema_has_expected_tables_and_indexes() {
         "origins_attached",
         "versions_head",
         "trunk_landings_change",
-        "trunk_landings_ver",
         "trunk_landings_step",
         "trunk_landings_rev_step",
-        "trunk_landings_spell_rev_step",
     ];
     for idx in expected {
         let has: bool = db
@@ -179,32 +177,67 @@ fn trunk_landings_query_plans_avoid_table_scans() {
     db.execute_batch(SCHEMA).unwrap();
     let cases = [
         (
-            "live_version_spell",
-            "SELECT main_commit FROM trunk_landings
-             WHERE version='v1' AND change_id='c1' AND spell_live=1 AND spell_reverted_by IS NULL
+            "latest_known_live_for_version",
+            "SELECT main_commit, created FROM trunk_landings
+             WHERE change_id='c1' AND version='v1' AND reverted_by IS NULL
              ORDER BY step_no DESC, batch_ord DESC LIMIT 1",
-            "trunk_landings_ver",
+            "trunk_landings_change",
         ),
         (
             "version_live_commits",
             "SELECT main_commit, step_no, on_first_parent FROM trunk_landings
-             WHERE version='v1' AND change_id='c1' AND reverted_by IS NULL
+             WHERE change_id='c1' AND version='v1' AND reverted_by IS NULL
              ORDER BY step_no, batch_ord",
-            "trunk_landings_ver",
+            "trunk_landings_change",
         ),
         (
             "change_landings_list",
-            "SELECT tl.version, tl.main_commit FROM trunk_landings tl
-             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.change_id='c1' AND tl.spell_live=1
+            "SELECT tl.version, tl.main_commit, tl.reverted_by, tl.reverted_intent
+             FROM trunk_landings tl
+             LEFT JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             WHERE tl.change_id='c1'
              ORDER BY tl.step_no, tl.batch_ord",
             "trunk_landings_change",
         ),
         (
-            "last_landing",
+            "batch_change_landings",
+            "SELECT tl.change_id, tl.version, tl.main_commit, tl.reverted_by
+             FROM trunk_landings tl
+             LEFT JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             WHERE tl.change_id IN ('c1', 'c2')
+             ORDER BY tl.change_id, tl.step_no, tl.batch_ord",
+            "trunk_landings_change",
+        ),
+        (
+            "last_landing_with_versions_exists",
             "SELECT tl.main_commit FROM trunk_landings tl
-             WHERE tl.change_id='c1' AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
+             WHERE tl.change_id='c1' AND tl.reverted_by IS NULL
+               AND EXISTS(SELECT 1 FROM versions lv
+                          WHERE lv.commit_sha=tl.version AND lv.change_id=tl.change_id)
              ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1",
+            "trunk_landings_change",
+        ),
+        (
+            "latest_live_landed_version",
+            "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no
+             FROM trunk_landings tl
+             JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
+             WHERE tl.change_id='c1' AND lv.seq<=10 AND tl.reverted_by IS NULL
+             ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1",
+            "trunk_landings_change",
+        ),
+        (
+            "change_has_any_live_landing",
+            "SELECT 1 FROM trunk_landings
+             WHERE change_id='c1' AND reverted_by IS NULL LIMIT 1",
+            "trunk_landings_change",
+        ),
+        (
+            "promote_on_publish",
+            "SELECT main_commit, step_no, batch_ord, reverted_by
+             FROM trunk_landings
+             WHERE change_id='c1' AND version='v1'
+             ORDER BY step_no, batch_ord",
             "trunk_landings_change",
         ),
         (
@@ -218,10 +251,13 @@ fn trunk_landings_query_plans_avoid_table_scans() {
             "trunk_landings_rev_step",
         ),
         (
-            "undo_spell_reverted_step",
-            "UPDATE trunk_landings SET spell_reverted_by=NULL, spell_reverted_step=NULL
-             WHERE spell_reverted_step>10",
-            "trunk_landings_spell_rev_step",
+            "project_full_reverted",
+            "SELECT tl.main_commit, tl.reverted_by
+             FROM trunk_landings tl
+             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             WHERE tl.reverted_step IS NOT NULL
+             ORDER BY tl.reverted_step, tl.reverted_ord, tl.step_no, tl.batch_ord",
+            "trunk_landings_rev_step",
         ),
         (
             "undo_legacy_reverted_by_step",
@@ -230,10 +266,10 @@ fn trunk_landings_query_plans_avoid_table_scans() {
             "trunk_landings_step",
         ),
         (
-            "undo_legacy_reverted_by_spell_step",
+            "undo_legacy_reverted_by_rev_step",
             "DELETE FROM reverted
-             WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE spell_reverted_step>10)",
-            "trunk_landings_spell_rev_step",
+             WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE reverted_step>10)",
+            "trunk_landings_rev_step",
         ),
     ];
     for (name, sql, expected_idx) in cases {

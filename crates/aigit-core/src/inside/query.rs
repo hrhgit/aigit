@@ -1,7 +1,7 @@
 //! In-process first-parent history, tree-entry, and notes lookups (`gix`) for
 //! hot paths that avoid spawning `git merge-tree` or `git log`.
 use super::Inside;
-use crate::git::{Logged, is_id};
+use crate::git::Logged;
 use gix::objs::Kind;
 use gix::prelude::FindExt;
 
@@ -73,30 +73,6 @@ impl Inside {
             return None;
         }
         Some(commits)
-    }
-
-    /// Single-pass first-parent walk for main reconciliation: stops at `from`
-    /// returning `(true, incremental)`, or reaches root returning `(false, all)`
-    /// without restarting or spawning git.
-    pub(crate) fn log_first_parent_or_all(
-        &self,
-        from: &str,
-        to: &str,
-    ) -> Option<(bool, Vec<Logged>)> {
-        if !is_id(from) {
-            return None;
-        }
-        let stop = gix::ObjectId::from_hex(from.as_bytes()).ok()?;
-        if self
-            .repo
-            .try_find_header(stop)
-            .ok()
-            .flatten()
-            .is_some_and(|h| h.kind() == Kind::Tag)
-        {
-            return None;
-        }
-        self.walk_first_parent(Some(stop), to)
     }
 
     /// Non-empty git notes under `notes_ref` on the first `limit` commits of

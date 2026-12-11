@@ -1,12 +1,14 @@
 //! Format-1 inspection and upgrade-plan validation (`store/upgrade/`).
 use super::super::db::{column, meta_get, one, rows};
-use super::super::schema::{check_format, open_raw};
+use super::super::schema::check_format;
 use crate::error::{Error, Result, err};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 pub(super) const F1_TABLES: &str = "asked changes claims conflicts diffs dropped events landings merges meta \
@@ -68,26 +70,66 @@ fn sqlite_uri(path: &Path, query: &str) -> String {
     format!("file:{lead}{enc}?{query}")
 }
 
-/// Open `state.db` without mutating it or creating `-wal`/`-shm` files.
-pub(super) fn open_readonly(dir: &Path) -> Result<Connection> {
+/// Read-only handle to `state.db` that cleans up any temporary WAL snapshot
+/// directory on drop so `--dry-run` never creates `state.db-shm` inside the
+/// repository (R-45).
+pub(super) struct ReadOnlyDb {
+    db: Connection,
+    tmp_dir: Option<PathBuf>,
+}
+
+impl Deref for ReadOnlyDb {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.db
+    }
+}
+
+impl Drop for ReadOnlyDb {
+    fn drop(&mut self) {
+        if let Some(dir) = self.tmp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+static RO_TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Open `state.db` without mutating it or creating `-wal`/`-shm` files inside `dir`.
+pub(super) fn open_readonly(dir: &Path) -> Result<ReadOnlyDb> {
     let path = dir.join("state.db");
-    let wal_nonempty = std::fs::metadata(dir.join("state.db-wal")).is_ok_and(|m| m.len() > 0);
+    let wal = dir.join("state.db-wal");
+    let wal_nonempty = std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0);
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     if !wal_nonempty {
         let db = Connection::open_with_flags(sqlite_uri(&path, "immutable=1"), flags)?;
         db.busy_timeout(Duration::from_secs(60))?;
-        return Ok(db);
+        return Ok(ReadOnlyDb { db, tmp_dir: None });
     }
-    if let Ok(db) = Connection::open_with_flags(sqlite_uri(&path, "mode=ro"), flags) {
+    if dir.join("state.db-shm").is_file()
+        && let Ok(db) = Connection::open_with_flags(sqlite_uri(&path, "mode=ro"), flags)
+    {
         db.busy_timeout(Duration::from_secs(60))?;
-        return Ok(db);
+        return Ok(ReadOnlyDb { db, tmp_dir: None });
     }
-    let db = open_raw(dir)?;
+    // Non-empty WAL without `-shm`: copy `state.db` + `state.db-wal` into an
+    // isolated temp directory so SQLite can build `-shm` outside the repo (R-45).
+    let seq = RO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!("aigit-ro-core-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let tmp_db = tmp.join("state.db");
+    std::fs::copy(&path, &tmp_db)?;
+    std::fs::copy(&wal, tmp.join("state.db-wal"))?;
+    let db = Connection::open(&tmp_db)?;
+    db.busy_timeout(Duration::from_secs(60))?;
     db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     db.execute_batch("PRAGMA query_only=ON;")?;
-    Ok(db)
+    Ok(ReadOnlyDb {
+        db,
+        tmp_dir: Some(tmp),
+    })
 }
 
 pub(super) fn user_tables(db: &Connection) -> Result<Vec<String>> {

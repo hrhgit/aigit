@@ -139,6 +139,7 @@ pub(super) fn execute_unlocked(
                 title: a.text("title"),
                 dir: req.get("dir").filter(|v| v.is_object()),
                 head: a.text("head"),
+                reopen: a.flag("reopen"),
             };
             Ok((publish::publish(store, main, ask)?, false))
         }
@@ -158,16 +159,23 @@ pub(super) fn execute_locked(
     let a = Args(req);
     match op {
         "close" => {
-            let expect_not_queued = match Expect::of(req).opt_bool("queued") {
+            let exp = Expect::of(req);
+            let expect_not_queued = match exp.opt_bool("queued") {
                 None => false,
                 Some(false) => true,
                 Some(true) => return err("usage", "close 的 expect.queued 只认 false"),
+            };
+            let expect_not_landed = match exp.opt_bool("landed") {
+                None => false,
+                Some(false) => true,
+                Some(true) => return err("usage", "close 的 expect.landed 只认 false"),
             };
             publish::close_change(
                 store,
                 a.need("change")?,
                 a.text("reason").unwrap_or("closed"),
                 expect_not_queued,
+                expect_not_landed,
                 cur_main,
             )
         }
@@ -217,17 +225,38 @@ fn dispatch_enqueue(
         );
     }
     let message = a.text("message").unwrap_or("");
+    let intent = match a.text("intent") {
+        None => None,
+        Some("retry") => Some("retry"),
+        Some(other) => {
+            return err(
+                "usage",
+                format!("enqueue 的 intent 只认 retry，不认 {other:?}"),
+            );
+        }
+    };
     if has_to {
         let Some(exp_main) = Expect::of(req).str("main") else {
             return err("usage", "退回请求必须带 expect.main");
         };
         let to = a.need("to")?;
-        return queue::enqueue_rollback(store, to, exp_main, message, opt_who(req)?, cur_main);
+        return queue::enqueue_rollback(
+            store,
+            to,
+            exp_main,
+            message,
+            intent,
+            opt_who(req)?,
+            cur_main,
+        );
     }
     Expect::reject_any(req)?;
     if has_revert {
         let landing = a.need("revert")?;
-        return queue::enqueue_revert(store, landing, message, opt_who(req)?, cur_main);
+        return queue::enqueue_revert(store, landing, message, intent, opt_who(req)?, cur_main);
+    }
+    if intent.is_some() {
+        return err("usage", "enqueue 落一版不支持 intent，只在撤回或退回时用");
     }
     let change = a.need("change")?;
     let version = a.need("version")?;

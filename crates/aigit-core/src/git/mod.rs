@@ -69,6 +69,17 @@ pub(crate) struct DiffEntry {
 }
 
 type DiffCache = HashMap<(String, String), Arc<[DiffEntry]>>;
+type StepBatchCache = HashMap<(Option<String>, String), Vec<StepBatch>>;
+type RangeIdCache = HashMap<(String, String), Vec<String>>;
+type FirstParentWindowCache = HashMap<String, HashMap<String, usize>>;
+
+/// Per-request history caches cleared on `Git::rest()` (R-28, R-38).
+#[derive(Debug, Default)]
+struct HistoryCache {
+    step_batches: StepBatchCache,
+    range_ids: RangeIdCache,
+    fp_windows: FirstParentWindowCache,
+}
 
 #[derive(Clone, Debug)]
 pub struct Git {
@@ -86,6 +97,9 @@ pub struct Git {
     /// Structured tree-diff cache keyed by full `(a, b)` tree ids so `changed`
     /// and `added` avoid serializing/deserializing strings on miss or hit.
     diffs: Arc<Mutex<DiffCache>>,
+    /// Per-request trunk history caches so `advance` + `record_main` and
+    /// `effective_base` / `conflict::refresh` do not repeat walks (R-28, R-38).
+    history_cache: Arc<Mutex<HistoryCache>>,
     /// The git library's view of the same repository. A command asks dozens
     /// of small questions, and starting a git for each costs far more than
     /// the answers (tens of milliseconds apiece on Windows).
@@ -195,14 +209,18 @@ impl CommitInfo {
 /// one further up (a quoted message, say) is text.
 pub fn trailers(message: &str, key: &str) -> Vec<String> {
     let prefix = format!("{key}: ");
-    let lines: Vec<&str> = message.trim_end().lines().collect();
+    let bare = format!("{key}:");
+    let lines: Vec<&str> = message.trim_end_matches(['\n', '\r']).lines().collect();
     let start = lines
         .iter()
         .rposition(|l| l.trim().is_empty())
         .map_or(0, |blank| blank + 1);
     lines[start..]
         .iter()
-        .filter_map(|l| l.strip_prefix(&prefix))
+        .filter_map(|l| {
+            l.strip_prefix(&prefix)
+                .or_else(|| (l.trim_end() == bare).then_some(""))
+        })
         .map(|v| v.trim().to_string())
         .collect()
 }
@@ -224,6 +242,7 @@ impl Git {
             gitdir: None,
             facts: Arc::default(),
             diffs: Arc::default(),
+            history_cache: Arc::default(),
             lib: Arc::default(),
             started: Arc::default(),
         }
@@ -273,6 +292,7 @@ impl Git {
             gitdir,
             facts: self.facts.clone(),
             diffs: self.diffs.clone(),
+            history_cache: self.history_cache.clone(),
             lib: self.lib.clone(),
             started: self.started.clone(),
         }
@@ -505,6 +525,10 @@ impl Git {
     /// time, and on Windows git cannot tidy up files that are open.
     pub fn rest(&self) {
         self.lib.lock().unwrap().close();
+        let mut hc = self.history_cache.lock().unwrap();
+        hc.step_batches.clear();
+        hc.range_ids.clear();
+        hc.fp_windows.clear();
     }
 }
 

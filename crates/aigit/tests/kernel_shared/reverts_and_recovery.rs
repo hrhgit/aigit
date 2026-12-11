@@ -148,33 +148,44 @@ fn scenario4_double_land_clean_merge_and_commit_level_revert_request() {
         0
     );
 
-    // One live landing record for v1 (not two).
+    // Pure commit-level (Interface #2): both `la` and `lb` appear in `landings` as live.
     let view =
         p.a.request(json!({"op": "changes", "ids": [ch1], "with": ["landings"]}));
-    assert_eq!(view.json["changes"][0]["landing_count"], 1, "{}", view.out);
+    assert_eq!(view.json["changes"][0]["landing_count"], 2, "{}", view.out);
     assert_eq!(
         view.json["changes"][0]["landings"]
             .as_array()
             .unwrap()
             .len(),
-        1
+        2
     );
 
-    // Revert the side-branch commit `lb` by commit SHA (recognized via `trunk_landings`).
+    // Revert the side-branch commit `lb` by commit SHA: `lb` becomes reverted while `la` stays live.
     let rev_lb = p.a.request(json!({"op": "enqueue", "revert": lb}));
     assert_eq!(rev_lb.code, 0, "{}", rev_lb.out);
     assert_eq!(rev_lb.json["state"], "landed", "{}", rev_lb.out);
     let after_lb =
         p.a.request(json!({"op": "changes", "ids": [ch1], "with": ["landings"]}));
-    assert_eq!(after_lb.json["changes"][0]["landing_count"], 0);
+    assert_eq!(
+        after_lb.json["changes"][0]["landing_count"], 1,
+        "{}",
+        after_lb.out
+    );
     assert_eq!(p.a.count("reverted", Some(&ch1)), 1);
 
-    // Commit-level check: `la` itself was not directly reverted, so `enqueue revert la` is
-    // still accepted (does NOT reject as `reverted`), and emits no duplicate `reverted` event.
+    // Commit-level check: `la` itself is still live, so `enqueue revert la` succeeds and emits
+    // the second per-commit `reverted` event, dropping `landing_count` to 0.
     let rev_la = p.a.request(json!({"op": "enqueue", "revert": la}));
     assert_eq!(rev_la.code, 0, "{}", rev_la.out);
     assert_eq!(rev_la.json["state"], "landed", "{}", rev_la.out);
-    assert_eq!(p.a.count("reverted", Some(&ch1)), 1);
+    assert_eq!(p.a.count("reverted", Some(&ch1)), 2);
+    let after_la =
+        p.a.request(json!({"op": "changes", "ids": [ch1], "with": ["landings"]}));
+    assert_eq!(
+        after_la.json["changes"][0]["landing_count"], 0,
+        "{}",
+        after_la.out
+    );
     assert_rebuild_matches(&p.a, "s4-double-clean-after-reverts");
 }
 

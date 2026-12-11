@@ -1,6 +1,6 @@
 //! Transitional format 1 -> format 2 kernel database upgrade.
 //!
-//! Deletion condition: delete this directory (together with `crates/aigit/src/upgrade.rs`,
+//! Deletion condition: delete this directory (together with `crates/aigit/src/upgrade/`,
 //! `crates/aigit/tests/upgrade/`, `crates/aigit/tests/fixtures/format1/`, and
 //! `aigit_core::upgrade`) once `/srv/aigit` has switched to format 2 and one
 //! stable release has been cut afterward.
@@ -85,7 +85,7 @@ fn rebuild_queue(tx: &Connection, entries: &[QueueEntry], old_seq: i64) -> Resul
         "CREATE TABLE queue_v2(
            id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL DEFAULT 'land',
            change_id TEXT NOT NULL, version TEXT NOT NULL, reverts TEXT, target TEXT, upto TEXT,
-           who TEXT, message TEXT NOT NULL DEFAULT '', files INTEGER NOT NULL DEFAULT 0,
+           who TEXT, intent TEXT, message TEXT NOT NULL DEFAULT '', files INTEGER NOT NULL DEFAULT 0,
            enqueued INTEGER NOT NULL, candidate TEXT, main_at TEXT, attempts INTEGER NOT NULL DEFAULT 0,
            outcome TEXT, reason TEXT NOT NULL DEFAULT '', detail TEXT NOT NULL DEFAULT 'null', ended INTEGER);",
     )?;

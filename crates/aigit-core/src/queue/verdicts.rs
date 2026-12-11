@@ -378,6 +378,13 @@ pub(crate) fn is_verdict_target(store: &Store, commit_sha: &str, main: &str) -> 
     {
         return Ok(true);
     }
+    if store
+        .git
+        .first_parent_dist_from(main, commit_sha, 512)?
+        .is_some()
+    {
+        return Ok(true);
+    }
     store.git.is_ancestor(commit_sha, main)
 }
 

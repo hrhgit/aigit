@@ -120,10 +120,11 @@ proptest! {
                 said(prog.is_first_parent_ancestor(c, head)),
                 said(lib.is_first_parent_ancestor(c, head))
             );
-            let (p_hit, p_log) = prog.log_first_parent_or_all(c, head).unwrap();
-            let (l_hit, l_log) = lib.log_first_parent_or_all(c, head).unwrap();
-            prop_assert_eq!(p_hit, l_hit);
-            prop_assert_eq!(logged(Ok(p_log)), logged(Ok(l_log)));
+            let p_diff = prog.main_diff(c, head).unwrap();
+            let l_diff = lib.main_diff(c, head).unwrap();
+            prop_assert_eq!(p_diff.rewritten, l_diff.rewritten);
+            prop_assert_eq!(p_diff.fork_steps_back, l_diff.fork_steps_back);
+            prop_assert_eq!(p_diff.batches.len(), l_diff.batches.len());
         }
         // 确认内置库确实打开并回答了上面的对象/引用/历史问题，而不是静默退回外部 git。
         prop_assert!(

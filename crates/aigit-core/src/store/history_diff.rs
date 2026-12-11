@@ -1,120 +1,165 @@
 //! State-diff event emission and change reopening split from `history.rs`.
-
-use super::db::{event, row};
-use super::landings::{self, LiveSpell};
+//!
+//! Events are computed per landing commit: newly live known commits emit
+//! `landed`, and previously live known commits that became non-live emit
+//! `reverted`, interleaved in trunk `(step, ord)` order. Any `closed(landed)`
+//! change losing ANY live landing commit (known or pending) is reopened.
+use super::db::event;
+use super::landings::{self, LiveLanding};
 use crate::error::Result;
 use rusqlite::Connection;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-pub(super) type LiveMap = BTreeMap<(String, String), LiveSpell>;
+pub(super) type LiveMap = BTreeMap<String, LiveLanding>;
+
+enum DiffEvent<'a> {
+    Landed {
+        main_commit: &'a str,
+        row: &'a LiveLanding,
+    },
+    Reverted {
+        landing: &'a str,
+        row: &'a LiveLanding,
+        rev_main: String,
+        intent: Option<String>,
+    },
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_state_diff(
     db: &Connection,
-    before_live: &LiveMap,
-    before_change_live: &HashSet<String>,
-    after_live: &LiveMap,
-    land_entries: &HashMap<(String, String), i64>,
+    before_known: &LiveMap,
+    before_all: &BTreeMap<String, String>,
+    after_known: &LiveMap,
+    after_all: &BTreeMap<String, String>,
+    land_entries: &HashMap<String, i64>,
     rev_entries: &HashMap<String, i64>,
     new_main: &str,
     final_step: i64,
-) -> Result<()> {
-    let mut rev_items = Vec::new();
-    let mut lost_changes = BTreeSet::new();
-    for ((ch, ver), before_sp) in before_live {
-        if after_live.contains_key(&(ch.clone(), ver.clone())) {
-            continue;
+) -> Result<bool> {
+    // Reopen rule (Item 3): any change closed with `close_reason='landed'`
+    // reopens whenever ANY of its live landing commits (known OR pending)
+    // transitions from live to non-live (revert, rollback, or trunk rewrite).
+    let mut lost_changes: BTreeSet<&str> = BTreeSet::new();
+    for (mc, ch) in before_all {
+        if !after_all.contains_key(mc) {
+            lost_changes.insert(ch.as_str());
         }
-        let (rev_main, rev_step) =
-            lookup_reverting_commit(db, &before_sp.main_commit, new_main, final_step)?;
-        lost_changes.insert(ch.clone());
-        rev_items.push((
-            rev_step,
-            before_sp.step_no,
-            before_sp.batch_ord,
-            ch,
-            ver,
-            before_sp,
-            rev_main,
-        ));
     }
-    rev_items.sort_by(|a, b| (a.0, a.1, a.2, a.3, a.4).cmp(&(b.0, b.1, b.2, b.3, b.4)));
+    for (mc, row) in before_known {
+        if !after_known.contains_key(mc) {
+            lost_changes.insert(row.change_id.as_str());
+        }
+    }
 
     let mut reopened_changes = HashSet::new();
-    for ch in &lost_changes {
-        if before_change_live.contains(ch) && !landings::change_has_live_landing(db, ch)? {
-            // Keep `close_reason='landed'` to preserve `formal/queue-v3-golden.jsonl`
-            // Scenario #18 (`closed_change_refused`) and `Kernel.lean:75-84`.
-            let reopened = db.execute(
-                "UPDATE changes SET state='open', closed=NULL, close_reason=NULL
-                 WHERE id=?1 AND state='closed' AND close_reason='landed'",
-                [ch],
-            )? > 0;
-            if reopened {
-                reopened_changes.insert(ch.clone());
+    for ch in lost_changes {
+        // Keep `close_reason='landed'` to preserve `formal/queue-v3-golden.jsonl`
+        // Scenario #18 (`closed_change_refused`).
+        let reopened = db.execute(
+            "UPDATE changes SET state='open', closed=NULL, close_reason=NULL
+             WHERE id=?1 AND state='closed' AND close_reason='landed'",
+            [ch],
+        )? > 0;
+        if reopened {
+            reopened_changes.insert(ch.to_string());
+        }
+    }
+    let any_reopened = !reopened_changes.is_empty();
+
+    // Sort key: (event_step, event_ord, kind_ord, landing_step, landing_ord, main_commit)
+    let mut events: Vec<((i64, i64, u8, i64, i64, &str), DiffEvent<'_>)> = Vec::new();
+    for (mc, after_row) in after_known {
+        if !before_known.contains_key(mc) {
+            events.push((
+                (
+                    after_row.step_no,
+                    after_row.batch_ord,
+                    0,
+                    after_row.step_no,
+                    after_row.batch_ord,
+                    mc.as_str(),
+                ),
+                DiffEvent::Landed {
+                    main_commit: mc.as_str(),
+                    row: after_row,
+                },
+            ));
+        }
+    }
+    for (mc, before_row) in before_known {
+        if !after_known.contains_key(mc) {
+            let (rev_main, ev_step, ev_ord, intent) = match landings::commit_revert_info(db, mc)? {
+                Some(info) => (
+                    info.reverted_by,
+                    info.reverted_step.unwrap_or(final_step),
+                    info.reverted_ord.unwrap_or(i64::MAX),
+                    info.reverted_intent,
+                ),
+                None => (new_main.to_string(), final_step, i64::MAX, None),
+            };
+            events.push((
+                (
+                    ev_step,
+                    ev_ord,
+                    1,
+                    before_row.step_no,
+                    before_row.batch_ord,
+                    mc.as_str(),
+                ),
+                DiffEvent::Reverted {
+                    landing: mc.as_str(),
+                    row: before_row,
+                    rev_main,
+                    intent,
+                },
+            ));
+        }
+    }
+
+    events.sort_by(|a, b| a.0.cmp(&b.0));
+    let any_event = !events.is_empty();
+    for (_, ev) in events {
+        match ev {
+            DiffEvent::Landed { main_commit, row } => {
+                let entry = land_entries.get(main_commit).copied();
+                let mut data = json!({
+                    "entry": entry,
+                    "version": row.version,
+                    "main": main_commit,
+                });
+                if let Some(who) = &row.who {
+                    data["who"] = who.to_json();
+                }
+                event(db, "landed", Some(&row.change_id), data)?;
+            }
+            DiffEvent::Reverted {
+                landing,
+                row,
+                rev_main,
+                intent,
+            } => {
+                let reopened = reopened_changes.remove(&row.change_id);
+                let entry = rev_entries.get(&rev_main).copied();
+                let who = match &row.who {
+                    Some(w) => Some(w.clone()),
+                    None => crate::names::change_who(db, &row.change_id)?,
+                };
+                let mut data = json!({
+                    "entry": entry,
+                    "landing": landing,
+                    "version": row.version,
+                    "main": rev_main,
+                    "reopened": reopened,
+                    "who": who.map(|w| w.to_json()),
+                });
+                if let Some(intent) = intent {
+                    data["intent"] = json!(intent);
+                }
+                event(db, "reverted", Some(&row.change_id), data)?;
             }
         }
     }
-
-    for (_, _, _, ch, ver, before_sp, rev_main) in rev_items {
-        let reopened = reopened_changes.remove(ch);
-        let entry = rev_entries.get(&rev_main).copied();
-        let who = match &before_sp.who {
-            Some(w) => Some(w.clone()),
-            None => crate::names::change_who(db, ch)?,
-        };
-        let data = json!({
-            "entry": entry,
-            "landing": before_sp.main_commit,
-            "version": ver,
-            "main": rev_main,
-            "reopened": reopened,
-            "who": who.map(|w| w.to_json()),
-        });
-        event(db, "reverted", Some(ch), data)?;
-    }
-
-    let mut land_items = Vec::new();
-    for ((ch, ver), after_sp) in after_live {
-        if before_live.contains_key(&(ch.clone(), ver.clone())) {
-            continue;
-        }
-        land_items.push((after_sp.step_no, after_sp.batch_ord, ch, ver, after_sp));
-    }
-    land_items.sort_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
-
-    for (_, _, ch, ver, after_sp) in land_items {
-        let entry = land_entries.get(&(ch.clone(), ver.clone())).copied();
-        let mut data = json!({
-            "entry": entry,
-            "version": ver,
-            "main": after_sp.main_commit,
-        });
-        if let Some(who) = &after_sp.who {
-            data["who"] = who.to_json();
-        }
-        event(db, "landed", Some(ch), data)?;
-    }
-    Ok(())
-}
-
-fn lookup_reverting_commit(
-    db: &Connection,
-    landing: &str,
-    new_main: &str,
-    final_step: i64,
-) -> Result<(String, i64)> {
-    type Row = (Option<String>, Option<i64>, Option<String>, Option<i64>);
-    let sql = "SELECT spell_reverted_by, spell_reverted_step, reverted_by, reverted_step
-               FROM trunk_landings WHERE main_commit=?1";
-    if let Some((sr, srs, cr, crs)) = row::<Row>(db, sql, [landing])? {
-        if let Some(rev) = sr {
-            return Ok((rev, srs.unwrap_or(final_step)));
-        }
-        if let Some(rev) = cr {
-            return Ok((rev, crs.unwrap_or(final_step)));
-        }
-    }
-    Ok((new_main.to_string(), final_step))
+    Ok(any_reopened || any_event)
 }

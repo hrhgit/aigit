@@ -309,6 +309,21 @@ fn interrupted_upgrade_after_steps_2_3_4_recovers_to_identical_state() {
             })
             .unwrap();
         assert_eq!(mid_fmt == "2", expect_f2_mid, "{fp}");
+        // R-25: once `format=2` is committed (`upgrade_after_db`), obsolete hook
+        // and retired local configs are already gone even without re-running `--upgrade`.
+        if expect_f2_mid {
+            assert!(
+                !repo.join(".git/hooks/reference-transaction").exists(),
+                "{fp}"
+            );
+            assert_eq!(
+                fx.lab
+                    .git_code(&repo, &["config", "--local", "--get", "aigit.landHere"])
+                    .0,
+                1,
+                "{fp}"
+            );
+        }
 
         let resumed = fx.lab.quiet(&repo, &["init", "--upgrade"]);
         assert_eq!(resumed["to"], 2);
@@ -406,6 +421,20 @@ fn k16_and_k08_format1_upgrade_handles_side_branch_and_pending_landings() {
         known_view.out
     );
 
+    // R-18: format-1 upgrade emits `landed` for recovered side-branch known landing
+    // so a subsequent revert has a matching prior `landed` event.
+    let evs = fx.lab.quiet(&repo, &["events", "--since", "0"]);
+    assert!(
+        evs["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "landed"
+                && e["change"] == known_ch.as_str()
+                && e["data"]["main"] == side_land.as_str()),
+        "R-18: missing landed event for recovered side-branch landing: {evs}"
+    );
+
     // K-08: unpublished pending landing on main before upgrade is promoted on later `publish`.
     let pub_p = fx
         .lab
@@ -413,4 +442,108 @@ fn k16_and_k08_format1_upgrade_handles_side_branch_and_pending_landings() {
     assert_eq!(pub_p.code, 0, "{}", pub_p.out);
     assert_eq!(pub_p.json["landing_count"], 1, "{}", pub_p.out);
     assert_eq!(pub_p.json["latest_landed"], true, "{}", pub_p.out);
+}
+
+#[test]
+fn r20_failed_validation_and_interrupted_retry_never_leave_stale_cli_meta() {
+    // Subcase 1 (R-20): rejected kernel validation must not create `cli/state.db` or backup.
+    let fx_fail = Fixture::unpack("upgrade-r20-valfail");
+    let (repo_f, data_f) = (fx_fail.lab.repo(), fx_fail.lab.data());
+    {
+        let db = Connection::open(data_f.join("state.db")).unwrap();
+        // Force a kernel-upgrade validation error via corrupt queue kind on an existing row.
+        db.execute(
+            "UPDATE queue SET kind='bogus_kind' WHERE id=(SELECT id FROM queue LIMIT 1)",
+            [],
+        )
+        .unwrap();
+    }
+    let bad = fx_fail.lab.run(
+        &repo_f,
+        &["init", "--upgrade"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(bad.code, 1, "{} {}", bad.out, bad.err);
+    assert!(
+        !data_f.join("cli").join("state.db").exists(),
+        "R-20: validation failure created cli/state.db"
+    );
+    assert!(
+        !data_f.join("state.db.format1").exists(),
+        "R-20: validation failure created backup"
+    );
+
+    // Subcase 2 (R-20): interrupt at `upgrade_after_cli_meta`, advance format-1 meta
+    // (update `event_seen:echo`, delete `event_failed:failer`), then retry upgrade ->
+    // `cli/state.db` reflects latest format-1 values with stale keys pruned.
+    let fx = Fixture::unpack("upgrade-r20-retry");
+    let (repo, data) = (fx.lab.repo(), fx.lab.data());
+    let cut = fx.lab.run(
+        &repo,
+        &["init", "--upgrade"],
+        &[
+            ("AIGIT_NO_RUNNER", "1"),
+            ("AIGIT_FAILPOINT", "upgrade_after_cli_meta"),
+        ],
+        None,
+    );
+    assert_eq!(cut.code, 86);
+    {
+        let db = Connection::open(data.join("state.db")).unwrap();
+        db.execute("UPDATE meta SET value='99' WHERE key='event_seen:echo'", [])
+            .unwrap();
+        db.execute("DELETE FROM meta WHERE key='event_failed:failer'", [])
+            .unwrap();
+    }
+    let resumed = fx.lab.quiet(&repo, &["init", "--upgrade"]);
+    assert_eq!(resumed["to"], 2);
+    let cli = cli_db_map(&data);
+    assert_eq!(cli.get("event_seen:echo").map(String::as_str), Some("99"));
+    assert!(
+        !cli.contains_key("event_failed:failer"),
+        "R-20: stale event_failed:failer survived retry: {cli:?}"
+    );
+}
+
+#[test]
+fn r45_dry_run_with_nonempty_wal_and_missing_shm_creates_no_repo_shm() {
+    let fx = Fixture::unpack("upgrade-r45-wal");
+    let (repo, data) = (fx.lab.repo(), fx.lab.data());
+    // Ensure a non-empty WAL exists and remove `-shm`.
+    {
+        let db = Connection::open(data.join("state.db")).unwrap();
+        db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        )
+        .unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA wal_autocheckpoint=0;
+             UPDATE meta SET value='77' WHERE key='event_seen:echo';",
+        )
+        .unwrap();
+    }
+    let shm = data.join("state.db-shm");
+    let wal = data.join("state.db-wal");
+    if shm.exists() {
+        std::fs::remove_file(&shm).unwrap();
+    }
+    assert!(
+        std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0),
+        "expected non-empty WAL"
+    );
+    let before_db = std::fs::read(data.join("state.db")).unwrap();
+    let before_wal = std::fs::read(&wal).unwrap();
+
+    let dry = fx.lab.quiet(&repo, &["init", "--upgrade", "--dry-run"]);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["to"], 2);
+    assert!(
+        !shm.exists(),
+        "R-45: --dry-run must not create state.db-shm in .git/aigit/"
+    );
+    assert_eq!(std::fs::read(data.join("state.db")).unwrap(), before_db);
+    assert_eq!(std::fs::read(&wal).unwrap(), before_wal);
 }

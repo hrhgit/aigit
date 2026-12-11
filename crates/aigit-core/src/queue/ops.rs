@@ -131,6 +131,7 @@ fn external_landed_entry(
             files: 0,
             head,
             who,
+            intent: None,
         },
         required,
     )
@@ -237,6 +238,7 @@ pub(crate) fn enqueue_revert(
     store: &Store,
     raw_landing: &str,
     message: &str,
+    intent: Option<&str>,
     who: Option<Who>,
     cur_main: &str,
 ) -> Result<LockedOutcome> {
@@ -272,12 +274,15 @@ pub(crate) fn enqueue_revert(
     let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
         db.execute(
-            "INSERT INTO queue(kind, change_id, version, reverts, who, message, files, enqueued)
-             VALUES('revert', ?1, ?2, ?3, ?4, ?5, 0, ?6)",
-            params![change, version, landing, who_text, message, now()],
+            "INSERT INTO queue(kind, change_id, version, reverts, who, intent, message, files, enqueued)
+             VALUES('revert', ?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+            params![change, version, landing, who_text, intent, message, now()],
         )?;
         let id = db.last_insert_rowid();
-        let data = json!({"entry": id, "kind": "revert", "version": version, "reverts": landing});
+        let mut data = json!({"entry": id, "kind": "revert", "version": version, "reverts": landing});
+        if let Some(intent) = intent {
+            data["intent"] = json!(intent);
+        }
         event(db, "enqueued", Some(&change), data)?;
         Ok(id)
     })?;
@@ -290,6 +295,7 @@ pub(crate) fn enqueue_rollback(
     to: &str,
     expect_main: &str,
     message: &str,
+    intent: Option<&str>,
     who: Option<Who>,
     cur_main: &str,
 ) -> Result<LockedOutcome> {
@@ -332,14 +338,17 @@ pub(crate) fn enqueue_rollback(
     let who_text = initiator.to_json().to_string();
     let id = store.write(|db| {
         db.execute(
-            "INSERT INTO queue(kind, change_id, version, target, upto, who, message, files, enqueued)
-             VALUES('rollback', '', '', ?1, ?2, ?3, ?4, 0, ?5)",
-            params![target, cur_main, who_text, message, now()],
+            "INSERT INTO queue(kind, change_id, version, target, upto, who, intent, message, files, enqueued)
+             VALUES('rollback', '', '', ?1, ?2, ?3, ?4, ?5, 0, ?6)",
+            params![target, cur_main, who_text, intent, message, now()],
         )?;
         let id = db.last_insert_rowid();
-        let data = json!({
+        let mut data = json!({
             "entry": id, "kind": "rollback", "version": "", "to": target, "upto": cur_main,
         });
+        if let Some(intent) = intent {
+            data["intent"] = json!(intent);
+        }
         event(db, "enqueued", None, data)?;
         Ok(id)
     })?;

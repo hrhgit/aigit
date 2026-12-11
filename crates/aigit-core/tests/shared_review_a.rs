@@ -442,7 +442,7 @@ fn k03_out_of_order_publish_preserves_trunk_order() {
 }
 
 #[test]
-fn k04_reopen_only_when_change_loses_last_live_landing() {
+fn k04_reopen_on_any_live_landing_loss_per_item3() {
     let (repo, store, base) = init_one("k04-reopen");
     let ch = "41111111111111111111111111111111";
     let v1 = make_ver(&store, &repo, ch, &base, "a.txt", "1\n", "v1", true);
@@ -468,7 +468,7 @@ fn k04_reopen_only_when_change_loses_last_live_landing() {
         json!({"op": "close", "change": ch, "reason": "landed"}),
     );
 
-    // Subcase 1: revert v1 while v2 stays live -> stays closed, reopened=false.
+    // Subcase 1 (Item 3 / R-11): reverting l1 while l2 stays live REOPENS `closed(landed)`.
     assert_eq!(
         req(&store, json!({"op": "enqueue", "revert": l1}))["state"],
         "landed"
@@ -476,14 +476,19 @@ fn k04_reopen_only_when_change_loses_last_live_landing() {
     let c = &req(&store, json!({"op": "changes", "ids": [ch]}))["changes"][0];
     assert_eq!(
         (&c["state"], &c["landing_count"]),
-        (&json!("closed"), &json!(1))
+        (&json!("open"), &json!(1))
     );
     assert_eq!(
         events_of(&store, "reverted", ch).last().unwrap()["data"]["reopened"],
-        false
+        true
     );
 
-    // Subcase 2: same-batch revert of l2 + new landing of v1 -> stays closed.
+    // Subcase 2 (Item 2 & 3 / R-04): re-close, then same-batch revert of l2 + new landing l1b
+    // emits reverted(l2, reopened=true) + landed(l1b) and reopens the change.
+    req(
+        &store,
+        json!({"op": "close", "change": ch, "reason": "landed"}),
+    );
     let m_cur = store.git.ref_commit(MAIN).unwrap().unwrap();
     let (t_base, t_v1) = (
         store.git.tree_of(&base).unwrap(),
@@ -517,13 +522,17 @@ fn k04_reopen_only_when_change_loses_last_live_landing() {
     let c = &req(&store, json!({"op": "changes", "ids": [ch]}))["changes"][0];
     assert_eq!(
         (&c["state"], &c["landing_count"]),
-        (&json!("closed"), &json!(1))
+        (&json!("open"), &json!(1))
+    );
+    assert_eq!(
+        events_of(&store, "reverted", ch).last().unwrap()["data"]["reopened"],
+        true
     );
 
-    assert_linear_revert_reland_stays_closed(&store, ch, &v1, &t_base, &t_v1, &m2, &l1b);
+    assert_linear_revert_reland_emits_and_reopens(&store, ch, &v1, &t_base, &t_v1, &m2, &l1b);
 }
 
-fn assert_linear_revert_reland_stays_closed(
+fn assert_linear_revert_reland_emits_and_reopens(
     store: &Store,
     ch: &str,
     v1: &str,
@@ -532,6 +541,10 @@ fn assert_linear_revert_reland_stays_closed(
     m2: &str,
     l1b: &str,
 ) {
+    req(
+        store,
+        json!({"op": "close", "change": ch, "reason": "landed"}),
+    );
     let rev_before = events_of(store, "reverted", ch).len();
     let r1b = raw_commit(
         store,
@@ -553,9 +566,12 @@ fn assert_linear_revert_reland_stays_closed(
     );
     assert_eq!(
         req(store, json!({"op": "changes", "ids": [ch]}))["changes"][0]["state"],
-        "closed"
+        "open"
     );
-    assert_eq!(events_of(store, "reverted", ch).len(), rev_before);
+    let revs = events_of(store, "reverted", ch);
+    assert_eq!(revs.len(), rev_before + 1);
+    assert_eq!(revs.last().unwrap()["data"]["landing"], l1b);
+    assert_eq!(revs.last().unwrap()["data"]["reopened"], true);
 }
 
 #[test]

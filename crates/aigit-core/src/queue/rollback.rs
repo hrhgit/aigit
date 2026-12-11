@@ -23,6 +23,13 @@ pub(crate) fn on_main_line(store: &Store, commit: &str, main: &str) -> Result<bo
     {
         return Ok(cl.on_first_parent);
     }
+    if store
+        .git
+        .first_parent_dist_from(main, commit, 512)?
+        .is_some()
+    {
+        return Ok(true);
+    }
     store.git.is_first_parent_ancestor(commit, main)
 }
 
@@ -31,6 +38,7 @@ pub(crate) struct Back {
     pub target: String,
     pub upto: String,
     pub who: Option<Who>,
+    pub intent: Option<String>,
 }
 
 /// How the request ends without a candidate: `(outcome, reason, detail)`.
@@ -79,7 +87,15 @@ pub(crate) fn make(
             true => store.git.commit_info(&back.target)?.subject().to_string(),
             false => String::new(),
         };
-        crate::message::rollback(message, &back.target, &back.upto, &subject, &landings, &who)
+        crate::message::rollback(
+            message,
+            &back.target,
+            &back.upto,
+            &subject,
+            &landings,
+            back.intent.as_deref(),
+            &who,
+        )
     } else {
         String::new()
     };

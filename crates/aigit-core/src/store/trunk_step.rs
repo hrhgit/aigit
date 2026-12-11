@@ -1,9 +1,8 @@
-//! Pure, order-independent first-parent step state machine for trunk landings
-//! and reverts, matching `formal/AigitFormal/Multi/History.lean::liveVersionStep`.
+//! Pure, parent-order-independent first-parent step state machine for
+//! commit-level trunk landings and reverts.
 //!
 //! This is the sole definition of landing/revert recognition in the kernel:
-//! both incremental reconciliation (`store/history.rs`) and full verification
-//! (`store/reconcile.rs`) execute `eval_batch`.
+//! both incremental reconciliation and full rebuild execute `eval_batch`.
 use crate::error::Result;
 use crate::git::StepBatch;
 use crate::message::{CommitKind, CommitTrailers};
@@ -21,7 +20,6 @@ pub(crate) struct PriorCommit {
 /// Read-only view of trunk state frozen at the start of a batch.
 pub(crate) trait PriorTrunk {
     fn commit_info(&self, commit: &str) -> Result<Option<PriorCommit>>;
-    fn live_spell(&self, change: &str, version: &str) -> Result<Option<String>>;
     fn has_version(&self, change: &str, version: &str) -> Result<bool>;
 }
 
@@ -36,7 +34,8 @@ pub(crate) struct BatchInsert {
     pub on_first_parent: bool,
     pub reverted_by: Option<String>,
     pub reverted_step: Option<i64>,
-    pub spell_live: bool,
+    pub reverted_ord: Option<i64>,
+    pub reverted_intent: Option<String>,
     pub who: Who,
     pub prev_main: Option<String>,
 }
@@ -47,14 +46,8 @@ pub(crate) struct PriorCommitRevert {
     pub target: String,
     pub reverted_by: String,
     pub reverted_step: i64,
-}
-
-/// Version-spell `spell_reverted_by` update ending an earlier live spell.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PriorSpellRevert {
-    pub spell_commit: String,
-    pub reverted_by: String,
-    pub reverted_step: i64,
+    pub reverted_ord: i64,
+    pub reverted_intent: Option<String>,
 }
 
 /// Queue-settling record for a valid revert or rollback commit in a batch.
@@ -76,19 +69,26 @@ pub(crate) struct BatchRevertSettle {
 pub(crate) struct BatchPlan {
     pub inserts: Vec<BatchInsert>,
     pub prior_commit_reverts: Vec<PriorCommitRevert>,
-    pub prior_spell_reverts: Vec<PriorSpellRevert>,
     pub revert_settles: Vec<BatchRevertSettle>,
     pub external: usize,
-    pub touched_versions: BTreeSet<(String, String)>,
+    pub touched_commits: BTreeSet<String>,
+}
+
+/// Parse every commit in `batch` once into its classified [`CommitKind`].
+pub(crate) fn parse_batch_kinds(batch: &StepBatch) -> Vec<CommitKind> {
+    batch
+        .commits
+        .iter()
+        .map(|c| CommitTrailers::parse(&c.message).into_kind())
+        .collect()
 }
 
 struct ParsedBatch<'a> {
     by_id: HashMap<&'a str, usize>,
-    kinds: Vec<CommitKind>,
     /// Deterministic parent-order-independent rank for each commit index.
     ord_of: Vec<i64>,
-    /// In-batch landings keyed by commit SHA -> `(change, version, commit_idx)`.
-    landings: HashMap<&'a str, (String, String, usize)>,
+    /// In-batch landings keyed by commit SHA -> commit index.
+    landings: HashMap<&'a str, usize>,
 }
 
 /// Assign a deterministic, parent-order-independent topological rank to each
@@ -139,24 +139,18 @@ fn kahn_topo_ranks(batch: &StepBatch, by_id: &HashMap<&str, usize>) -> Vec<i64> 
     ord_of
 }
 
-fn parse_batch(batch: &StepBatch) -> ParsedBatch<'_> {
+fn prepare_parsed<'a>(batch: &'a StepBatch, kinds: &'a [CommitKind]) -> ParsedBatch<'a> {
     let mut by_id = HashMap::with_capacity(batch.commits.len());
-    for (idx, c) in batch.commits.iter().enumerate() {
-        by_id.insert(c.id.as_str(), idx);
-    }
-    let ord_of = kahn_topo_ranks(batch, &by_id);
-    let mut kinds = Vec::with_capacity(batch.commits.len());
     let mut landings = HashMap::new();
     for (idx, c) in batch.commits.iter().enumerate() {
-        let kind = CommitTrailers::parse(&c.message).into_kind();
-        if let CommitKind::Landing { change, version } = &kind {
-            landings.insert(c.id.as_str(), (change.clone(), version.clone(), idx));
+        by_id.insert(c.id.as_str(), idx);
+        if matches!(kinds[idx], CommitKind::Landing { .. }) {
+            landings.insert(c.id.as_str(), idx);
         }
-        kinds.push(kind);
     }
+    let ord_of = kahn_topo_ranks(batch, &by_id);
     ParsedBatch {
         by_id,
-        kinds,
         ord_of,
         landings,
     }
@@ -217,45 +211,70 @@ fn pick_min_in_dag(
         .min_by(|&a, &b| batch.commits[a].id.cmp(&batch.commits[b].id))
 }
 
-#[derive(Clone, Debug)]
-struct ValidRevEdge {
+fn intent_of(kind: &CommitKind) -> Option<String> {
+    match kind {
+        CommitKind::Revert { intent, .. } | CommitKind::Rollback { intent, .. } => intent.clone(),
+        _ => None,
+    }
+}
+
+fn collect_valid_reverts(
+    prior: &impl PriorTrunk,
+    parsed: &ParsedBatch<'_>,
     rev_idx: usize,
-    target: String,
-    is_in_batch: bool,
+    reverts: &[String],
+    in_batch_rev_by: &mut HashMap<usize, Vec<usize>>,
+    prior_rev_by: &mut BTreeMap<String, Vec<usize>>,
+    touched: &mut BTreeSet<String>,
+) -> Result<Vec<String>> {
+    let mut valid_targets = Vec::new();
+    let mut seen_target = HashSet::new();
+    for t in reverts {
+        if !seen_target.insert(t.as_str()) {
+            continue;
+        }
+        if let Some(&l_idx) = parsed.landings.get(t.as_str()) {
+            in_batch_rev_by.entry(l_idx).or_default().push(rev_idx);
+            touched.insert(t.clone());
+            valid_targets.push(t.clone());
+        } else if let Some(info) = prior.commit_info(t)?
+            && info.reverted_by.is_none()
+        {
+            prior_rev_by.entry(t.clone()).or_default().push(rev_idx);
+            touched.insert(t.clone());
+            valid_targets.push(t.clone());
+        }
+    }
+    Ok(valid_targets)
 }
 
-#[derive(Default)]
-struct BatchAccum {
-    ver_lands: BTreeMap<(String, String), Vec<usize>>,
-    ver_revs: BTreeMap<(String, String), Vec<ValidRevEdge>>,
-    in_batch_rev_by: HashMap<usize, Vec<usize>>,
-    prior_rev_by: BTreeMap<String, Vec<usize>>,
-}
-
-fn classify_batch_commits(
+/// Evaluate one first-parent step purely from `prior` (frozen at batch start),
+/// `batch`, and pre-parsed `kinds`. When `new_commits` is `Some`, only commits
+/// in that set count toward `external`.
+pub(crate) fn eval_batch_parsed(
     prior: &impl PriorTrunk,
     batch: &StepBatch,
-    parsed: &ParsedBatch<'_>,
+    kinds: &[CommitKind],
+    step_no: i64,
     new_commits: Option<&HashSet<&str>>,
-    plan: &mut BatchPlan,
-) -> Result<BatchAccum> {
-    let mut acc = BatchAccum::default();
+) -> Result<BatchPlan> {
+    debug_assert_eq!(batch.commits.len(), kinds.len());
+    let parsed = prepare_parsed(batch, kinds);
+    let mut plan = BatchPlan::default();
+    let mut in_batch_rev_by: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut prior_rev_by: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     let is_new = |id: &str| new_commits.is_none_or(|set| set.contains(id));
+
     for (idx, c) in batch.commits.iter().enumerate() {
         let prev_main = c.parents.first().cloned();
-        match &parsed.kinds[idx] {
+        match &kinds[idx] {
             CommitKind::Outside => {
                 if is_new(&c.id) {
                     plan.external += 1;
                 }
             }
             CommitKind::Landing { change, version } => {
-                acc.ver_lands
-                    .entry((change.clone(), version.clone()))
-                    .or_default()
-                    .push(idx);
-                plan.touched_versions
-                    .insert((change.clone(), version.clone()));
+                plan.touched_commits.insert(c.id.clone());
                 if is_new(&c.id) && !prior.has_version(change, version)? {
                     plan.external += 1;
                 }
@@ -264,16 +283,16 @@ fn classify_batch_commits(
                 target,
                 upto,
                 reverts,
+                ..
             } => {
                 let _ = collect_valid_reverts(
                     prior,
-                    parsed,
+                    &parsed,
                     idx,
                     reverts,
-                    &mut acc.ver_revs,
-                    &mut acc.in_batch_rev_by,
-                    &mut acc.prior_rev_by,
-                    &mut plan.touched_versions,
+                    &mut in_batch_rev_by,
+                    &mut prior_rev_by,
+                    &mut plan.touched_commits,
                 )?;
                 if let (Some(target), Some(upto)) = (target.clone(), upto.clone()) {
                     plan.revert_settles.push(BatchRevertSettle {
@@ -283,16 +302,15 @@ fn classify_batch_commits(
                     });
                 }
             }
-            CommitKind::Revert { reverts } => {
-                let (valid_targets, any_known) = collect_valid_reverts(
+            CommitKind::Revert { reverts, .. } => {
+                let valid_targets = collect_valid_reverts(
                     prior,
-                    parsed,
+                    &parsed,
                     idx,
                     reverts,
-                    &mut acc.ver_revs,
-                    &mut acc.in_batch_rev_by,
-                    &mut acc.prior_rev_by,
-                    &mut plan.touched_versions,
+                    &mut in_batch_rev_by,
+                    &mut prior_rev_by,
+                    &mut plan.touched_commits,
                 )?;
                 if !valid_targets.is_empty() {
                     plan.revert_settles.push(BatchRevertSettle {
@@ -300,226 +318,73 @@ fn classify_batch_commits(
                         prev_main,
                         kind: RevertSettleKind::Revert(valid_targets),
                     });
-                }
-                if is_new(&c.id) && !any_known {
+                } else if is_new(&c.id) {
+                    // Valid reverts targeting any live landing (known or pending)
+                    // are never counted as external (R-09).
                     plan.external += 1;
                 }
             }
         }
     }
-    Ok(acc)
-}
 
-/// Evaluate one first-parent step purely from `prior` (frozen at batch start)
-/// and `batch`. When `new_commits` is `Some`, only commits in that set count
-/// toward `external`.
-pub(crate) fn eval_batch(
-    prior: &impl PriorTrunk,
-    batch: &StepBatch,
-    step_no: i64,
-    new_commits: Option<&HashSet<&str>>,
-) -> Result<BatchPlan> {
-    let parsed = parse_batch(batch);
-    let mut plan = BatchPlan::default();
     let mut anc_cache: HashMap<usize, HashSet<usize>> = HashMap::new();
-    let acc = classify_batch_commits(prior, batch, &parsed, new_commits, &mut plan)?;
-
-    // Commit-level `reverted_by` for prior-batch targets.
-    for (target, rev_idxs) in acc.prior_rev_by {
+    for (target, rev_idxs) in prior_rev_by {
         if let Some(best) = pick_min_in_dag(batch, &parsed.by_id, &rev_idxs, &mut anc_cache) {
             plan.prior_commit_reverts.push(PriorCommitRevert {
                 target,
                 reverted_by: batch.commits[best].id.clone(),
                 reverted_step: step_no,
+                reverted_ord: parsed.ord_of[best],
+                reverted_intent: intent_of(&kinds[best]),
             });
         }
     }
 
-    let spell_winners = resolve_spells(
-        prior,
-        batch,
-        &parsed,
-        step_no,
-        &plan.touched_versions,
-        &acc.ver_lands,
-        &acc.ver_revs,
-        &mut anc_cache,
-        &mut plan.prior_spell_reverts,
-    )?;
-    plan.inserts = build_inserts(
-        batch,
-        &parsed,
-        step_no,
-        &acc.in_batch_rev_by,
-        &spell_winners,
-        &mut anc_cache,
-    );
-    Ok(plan)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn resolve_spells(
-    prior: &impl PriorTrunk,
-    batch: &StepBatch,
-    parsed: &ParsedBatch<'_>,
-    step_no: i64,
-    touched: &BTreeSet<(String, String)>,
-    ver_lands: &BTreeMap<(String, String), Vec<usize>>,
-    ver_revs: &BTreeMap<(String, String), Vec<ValidRevEdge>>,
-    anc_cache: &mut HashMap<usize, HashSet<usize>>,
-    prior_spell_reverts: &mut Vec<PriorSpellRevert>,
-) -> Result<HashSet<usize>> {
-    let mut spell_winners: HashSet<usize> = HashSet::new();
-    for key in touched {
-        let lands = ver_lands.get(key).map(Vec::as_slice).unwrap_or(&[]);
-        let revs = ver_revs.get(key).map(Vec::as_slice).unwrap_or(&[]);
-        let net_live = find_net_live(batch, &parsed.by_id, lands, revs, anc_cache);
-        let prior_rev_idxs: Vec<usize> = revs
-            .iter()
-            .filter(|e| !e.is_in_batch)
-            .map(|e| e.rev_idx)
-            .collect();
-        let prior_rev = pick_min_in_dag(batch, &parsed.by_id, &prior_rev_idxs, anc_cache);
-        let prior_spell = prior.live_spell(&key.0, &key.1)?;
-
-        match (prior_spell, prior_rev, net_live) {
-            (Some(old_spell), Some(r_idx), None) => {
-                prior_spell_reverts.push(PriorSpellRevert {
-                    spell_commit: old_spell,
-                    reverted_by: batch.commits[r_idx].id.clone(),
-                    reverted_step: step_no,
-                });
-            }
-            (Some(old_spell), Some(r_idx), Some(l_idx)) => {
-                prior_spell_reverts.push(PriorSpellRevert {
-                    spell_commit: old_spell,
-                    reverted_by: batch.commits[r_idx].id.clone(),
-                    reverted_step: step_no,
-                });
-                spell_winners.insert(l_idx);
-            }
-            (None, _, Some(l_idx)) => {
-                spell_winners.insert(l_idx);
-            }
-            _ => {}
-        }
-    }
-    Ok(spell_winners)
-}
-
-fn build_inserts(
-    batch: &StepBatch,
-    parsed: &ParsedBatch<'_>,
-    step_no: i64,
-    in_batch_rev_by: &HashMap<usize, Vec<usize>>,
-    spell_winners: &HashSet<usize>,
-    anc_cache: &mut HashMap<usize, HashSet<usize>>,
-) -> Vec<BatchInsert> {
-    let mut inserts = Vec::new();
     for (idx, c) in batch.commits.iter().enumerate() {
-        let CommitKind::Landing { change, version } = &parsed.kinds[idx] else {
+        let CommitKind::Landing { change, version } = &kinds[idx] else {
             continue;
         };
-        let rev_by = in_batch_rev_by
+        let best_rev = in_batch_rev_by
             .get(&idx)
-            .and_then(|rs| pick_min_in_dag(batch, &parsed.by_id, rs, anc_cache))
-            .map(|r_idx| batch.commits[r_idx].id.clone());
-        let reverted_step = rev_by.as_ref().map(|_| step_no);
-        inserts.push(BatchInsert {
+            .and_then(|rs| pick_min_in_dag(batch, &parsed.by_id, rs, &mut anc_cache));
+        let (reverted_by, reverted_step, reverted_ord, reverted_intent) = match best_rev {
+            Some(r_idx) => (
+                Some(batch.commits[r_idx].id.clone()),
+                Some(step_no),
+                Some(parsed.ord_of[r_idx]),
+                intent_of(&kinds[r_idx]),
+            ),
+            None => (None, None, None, None),
+        };
+        plan.inserts.push(BatchInsert {
             main_commit: c.id.clone(),
             change_id: change.clone(),
             version: version.clone(),
             step_no,
             batch_ord: parsed.ord_of[idx],
             on_first_parent: c.id == batch.tip_id,
-            reverted_by: rev_by,
+            reverted_by,
             reverted_step,
-            spell_live: spell_winners.contains(&idx),
+            reverted_ord,
+            reverted_intent,
             who: from_commit(&c.author, &c.message),
             prev_main: c.parents.first().cloned(),
         });
     }
-    inserts.sort_by_key(|ins| ins.batch_ord);
-    inserts
+    plan.inserts.sort_by_key(|ins| ins.batch_ord);
+    Ok(plan)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_valid_reverts(
+#[cfg(test)]
+pub(crate) fn eval_batch(
     prior: &impl PriorTrunk,
-    parsed: &ParsedBatch<'_>,
-    rev_idx: usize,
-    reverts: &[String],
-    ver_revs: &mut BTreeMap<(String, String), Vec<ValidRevEdge>>,
-    in_batch_rev_by: &mut HashMap<usize, Vec<usize>>,
-    prior_rev_by: &mut BTreeMap<String, Vec<usize>>,
-    touched: &mut BTreeSet<(String, String)>,
-) -> Result<(Vec<String>, bool)> {
-    let mut valid_targets = Vec::new();
-    let mut seen_target = HashSet::new();
-    let mut any_known = false;
-    for t in reverts {
-        if !seen_target.insert(t.as_str()) {
-            continue;
-        }
-        if let Some((ch, ver, l_idx)) = parsed.landings.get(t.as_str()) {
-            in_batch_rev_by.entry(*l_idx).or_default().push(rev_idx);
-            ver_revs
-                .entry((ch.clone(), ver.clone()))
-                .or_default()
-                .push(ValidRevEdge {
-                    rev_idx,
-                    target: t.clone(),
-                    is_in_batch: true,
-                });
-            touched.insert((ch.clone(), ver.clone()));
-            valid_targets.push(t.clone());
-            if prior.has_version(ch, ver)? {
-                any_known = true;
-            }
-        } else if let Some(info) = prior.commit_info(t)?
-            && info.reverted_by.is_none()
-        {
-            prior_rev_by.entry(t.clone()).or_default().push(rev_idx);
-            ver_revs
-                .entry((info.change_id.clone(), info.version.clone()))
-                .or_default()
-                .push(ValidRevEdge {
-                    rev_idx,
-                    target: t.clone(),
-                    is_in_batch: false,
-                });
-            touched.insert((info.change_id.clone(), info.version.clone()));
-            valid_targets.push(t.clone());
-            if prior.has_version(&info.change_id, &info.version)? {
-                any_known = true;
-            }
-        }
-    }
-    Ok((valid_targets, any_known))
-}
-
-fn find_net_live(
     batch: &StepBatch,
-    by_id: &HashMap<&str, usize>,
-    lands: &[usize],
-    revs: &[ValidRevEdge],
-    anc_cache: &mut HashMap<usize, HashSet<usize>>,
-) -> Option<usize> {
-    let mut surviving = Vec::new();
-    for &l_idx in lands {
-        let l_id = batch.commits[l_idx].id.as_str();
-        let canceled = revs.iter().any(|edge| {
-            edge.target == l_id
-                || in_batch_ancestors(batch, by_id, edge.rev_idx, anc_cache).contains(&l_idx)
-        });
-        if !canceled {
-            surviving.push(l_idx);
-        }
-    }
-    pick_min_in_dag(batch, by_id, &surviving, anc_cache)
+    step_no: i64,
+    new_commits: Option<&HashSet<&str>>,
+) -> Result<BatchPlan> {
+    let kinds = parse_batch_kinds(batch);
+    eval_batch_parsed(prior, batch, &kinds, step_no, new_commits)
 }
-
-pub(crate) use super::trunk_state::TrunkState;
 
 #[cfg(test)]
 #[path = "trunk_step_tests.rs"]

@@ -1,8 +1,6 @@
-//! History verification and upgrade rebuild helpers split from `reconcile.rs`.
-
+//! Format-1 upgrade verification and rebuild helpers split from `reconcile.rs`.
 use super::history::{ReconcileMode, apply_reconcile};
-use super::reconcile::{TRUNK_MAIN, TRUNK_STEP};
-use super::trunk_step::TrunkState;
+use super::reconcile::{TRUNK_MAIN, TRUNK_STEP, write_trunk_guard};
 use super::{MAIN, meta_get, meta_set, rows};
 use crate::error::{Result, err};
 use crate::git::Git;
@@ -10,19 +8,16 @@ use crate::message::{CommitKind, CommitTrailers};
 use rusqlite::Connection;
 use std::collections::{BTreeMap, HashSet};
 
-type TrunkCheckRow = (String, String, Option<String>, bool, Option<String>);
-
 /// Unified rebuild helper for format 1 -> 2 upgrade (`store/upgrade/`):
-/// populates `trunk_landings`, projects `landings`/`reverted` preserving
-/// existing timestamps, and writes `trunk_main`/`trunk_step` without events.
+/// invokes the single `FullRebuild` path (preserving existing timestamps and
+/// emitting state-diff events for newly discovered side-branch landings, R-18)
+/// and records `trunk_main`, `trunk_step`, and `trunk_guard`.
 pub(super) fn rebuild_trunk_in_tx(git: &Git, db: &Connection, main: &str) -> Result<()> {
     let batches = git.step_batches(None, main)?;
     let outcome = apply_reconcile(
         db,
         &batches,
         ReconcileMode::FullRebuild {
-            before_from_legacy: false,
-            emit_events: false,
             preserve_created: true,
         },
         None,
@@ -30,6 +25,7 @@ pub(super) fn rebuild_trunk_in_tx(git: &Git, db: &Connection, main: &str) -> Res
     )?;
     meta_set(db, TRUNK_MAIN, main)?;
     meta_set(db, TRUNK_STEP, &outcome.final_step.to_string())?;
+    write_trunk_guard(db, main, outcome.final_step)?;
     Ok(())
 }
 
@@ -43,8 +39,7 @@ pub(super) struct MainCheck {
 }
 
 /// Verify a format-1 database against format-1's first-parent history rule
-/// before upgrading it to format 2 (fixes K-16: valid format-1 repos with
-/// side-branch landings are not blocked by format-2's reachable-history rule).
+/// before upgrading it to format 2 (K-16).
 pub(super) fn verify_format1_main_history(git: &Git, db: &Connection) -> Result<MainCheck> {
     let main = check_last_main_ref(git, db)?;
     let versions: HashSet<(String, String)> =
@@ -61,7 +56,7 @@ pub(super) fn verify_format1_main_history(git: &Git, db: &Connection) -> Result<
             {
                 exp_l.insert(c.id.clone(), (change, version));
             }
-            CommitKind::Revert { reverts } | CommitKind::Rollback { reverts, .. } => {
+            CommitKind::Revert { reverts, .. } | CommitKind::Rollback { reverts, .. } => {
                 for target in reverts {
                     if exp_l.contains_key(&target) && !exp_r.contains_key(&target) {
                         exp_r.insert(target, c.id.clone());
@@ -75,28 +70,6 @@ pub(super) fn verify_format1_main_history(git: &Git, db: &Connection) -> Result<
     Ok(MainCheck {
         main,
         commits: commits.len(),
-        landings: exp_l.len(),
-        reverted: exp_r.len(),
-    })
-}
-
-/// Verify that `meta.last_main`, `trunk_landings`, `landings`, and `reverted`
-/// match `refs/aigit/main`'s reachable trunk history under `trunk_step::eval_batch`.
-#[allow(dead_code)]
-pub(super) fn verify_main_history(git: &Git, db: &Connection) -> Result<MainCheck> {
-    let main = check_last_main_ref(git, db)?;
-    let versions: HashSet<(String, String)> =
-        rows(db, "SELECT commit_sha, change_id FROM versions", [])?
-            .into_iter()
-            .collect();
-    let batches = git.step_batches(None, &main)?;
-    let expected = TrunkState::replay_all(&batches, versions)?;
-    let (exp_l, exp_r) = expected.projected_tables();
-    check_legacy_tables(db, &exp_l, &exp_r)?;
-    check_trunk_table(db, &expected)?;
-    Ok(MainCheck {
-        main,
-        commits: batches.len(),
         landings: exp_l.len(),
         reverted: exp_r.len(),
     })
@@ -138,46 +111,6 @@ fn check_legacy_tables(
             .collect();
     if let Some(msg) = diff_main_tables(exp_l, &db_l, exp_r, &db_r) {
         return err("reconcile", msg);
-    }
-    Ok(())
-}
-
-fn check_trunk_table(db: &Connection, expected: &TrunkState) -> Result<()> {
-    type Raw = (String, String, String, Option<String>, i64, Option<String>);
-    let actual: BTreeMap<String, TrunkCheckRow> = rows::<Raw>(
-        db,
-        "SELECT main_commit, change_id, version, reverted_by, spell_live, spell_reverted_by
-         FROM trunk_landings",
-        [],
-    )?
-    .into_iter()
-    .map(|(mc, ch, v, rb, sl, srb)| (mc, (ch, v, rb, sl != 0, srb)))
-    .collect();
-    let exp: BTreeMap<String, TrunkCheckRow> = expected
-        .rows
-        .iter()
-        .map(|(mc, r)| {
-            (
-                mc.clone(),
-                (
-                    r.change_id.clone(),
-                    r.version.clone(),
-                    r.reverted_by.clone(),
-                    r.spell_live,
-                    r.spell_reverted_by.clone(),
-                ),
-            )
-        })
-        .collect();
-    if actual != exp {
-        return err(
-            "reconcile",
-            format!(
-                "核对主干未通过：trunk_landings 应有 {} 条，库里有 {} 条",
-                exp.len(),
-                actual.len()
-            ),
-        );
     }
     Ok(())
 }

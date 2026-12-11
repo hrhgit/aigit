@@ -36,11 +36,11 @@
 | 哪一类 | 文件 | 路径 | 几处 | 为什么还在 |
 |---|---|---|---|---|
 | 借 | `crates/aigit/src/center/mod.rs` | `state.db` | 1 | 常量 `KERNEL_DB`，供 `center::is_initialized`（`queue run`/`plugin run` 拿锁前与 `plugin add` 探测中心是否已建）及 `CenterSession` 调 `platform::file_identity` 检测中心重建后重开会话共用 |
-| 步骤 | `crates/aigit/src/upgrade.rs` | `state.db` | 2 | 过渡：格式 1→2 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
-| 步骤 | `crates/aigit/src/upgrade.rs` | `queue.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
-| 步骤 | `crates/aigit/src/upgrade.rs` | `refresh.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `state.db` | 2 | 过渡：格式 1→2 升级（`open_readonly` 只读打开、`run` 检查是否存在）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `queue.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
+| 步骤 | `crates/aigit/src/upgrade/mod.rs` | `refresh.lock` | 1 | 过渡：格式 1→2 升级停锁清单（`CENTER_LOCKS`）；删除条件同 `upgrade::run` |
 
-命令行自己的 `cli/state.db` 不在限制之列（已由扫描器排除）；`crates/aigit/src/upgrade.rs` 另含格式 1→2 升级过渡用的 `state.db-wal`、`state.db.format1` 引用，随 `upgrade.rs` 一并删除。
+命令行自己的 `cli/state.db` 不在限制之列（已由扫描器排除）；`crates/aigit/src/upgrade/mod.rs` 另含格式 1→2 升级过渡用的 `state.db-wal`、`state.db.format1` 引用，随 `upgrade/` 一并删除。
 
 ## 四类的定义
 

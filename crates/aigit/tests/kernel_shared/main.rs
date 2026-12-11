@@ -146,7 +146,7 @@ pub fn advance_env(lab: &Lab, body: Value, envs: &[(&str, &str)]) -> Run {
     lab.run(&lab.repo(), &["request"], &all_envs, Some(&req.to_string()))
 }
 
-type TrunkLandingRow = (String, String, String, Option<String>, i64, Option<String>);
+type TrunkLandingRow = (String, String, String, Option<String>, Option<String>);
 
 /// Normalized snapshot of SQLite landing/revert tables + `changes` view for rebuild parity checks.
 #[derive(Debug, PartialEq, Eq)]
@@ -175,19 +175,12 @@ pub fn capture_landing_snapshot(lab: &Lab) -> LandingSnapshot {
         .collect();
     let trunk_landings = db
         .prepare(
-            "SELECT main_commit, change_id, version, reverted_by, spell_live, spell_reverted_by
+            "SELECT main_commit, change_id, version, reverted_by, reverted_intent
              FROM trunk_landings ORDER BY step_no, batch_ord, main_commit",
         )
         .unwrap()
         .query_map([], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .unwrap()
         .map(Result::unwrap)
@@ -224,7 +217,7 @@ pub fn assert_rebuild_matches(lab: &Lab, label: &str) {
             "DELETE FROM landings;
              DELETE FROM reverted;
              DELETE FROM trunk_landings;
-             DELETE FROM meta WHERE key='last_main';",
+             DELETE FROM meta WHERE key IN ('last_main', 'trunk_main', 'trunk_step', 'trunk_guard');",
         )
         .unwrap();
     }

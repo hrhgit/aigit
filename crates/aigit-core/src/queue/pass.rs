@@ -24,6 +24,7 @@ type RawActiveRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
     String,
     i64,
     Option<String>,
@@ -31,13 +32,26 @@ type RawActiveRow = (
 );
 
 fn load_active(store: &Store) -> Result<Vec<ActiveEntry>> {
-    let sql = "SELECT id, kind, change_id, version, reverts, target, upto, who,
+    let sql = "SELECT id, kind, change_id, version, reverts, target, upto, who, intent,
                       message, files, candidate, main_at
                FROM queue WHERE outcome IS NULL ORDER BY id";
     let raw: Vec<RawActiveRow> = rows(&store.db, sql, [])?;
     let mut out = Vec::with_capacity(raw.len());
-    for (id, kind, change, version, reverts, target, upto, who, message, files, cand, main_at) in
-        raw
+    for (
+        id,
+        kind,
+        change,
+        version,
+        reverts,
+        target,
+        upto,
+        who,
+        intent,
+        message,
+        files,
+        cand,
+        main_at,
+    ) in raw
     {
         out.push(ActiveEntry {
             id,
@@ -48,6 +62,7 @@ fn load_active(store: &Store) -> Result<Vec<ActiveEntry>> {
             target,
             upto,
             who: who.and_then(|s| Who::from_json(&parsed(s))),
+            intent,
             message,
             files,
             candidate: cand,
@@ -126,15 +141,20 @@ pub(crate) fn pass_locked(
     Ok((cur_main, main_moved))
 }
 
-/// Hard anti-spin guard (K-11): if a landed revert left its target commit
-/// still live, or a landed candidate failed to settle its own queue entry,
-/// end the entry with error and stop immediately instead of spinning.
+/// Hard anti-spin guard (K-11, R-23): only fires when `cur_main == cand`
+/// (main was not externally rewritten away from `cand` between `update_and_drop`
+/// and `record_main`). If a landed revert left its target commit still live, or
+/// a landed candidate failed to settle its own queue entry, end the entry with
+/// error and stop immediately instead of spinning.
 fn guard_landed_progress(
     store: &Store,
     entry: &ActiveEntry,
     cand: &str,
     cur_main: &str,
 ) -> Result<()> {
+    if cur_main != cand {
+        return Ok(());
+    }
     if entry.kind == Kind::Revert
         && let Some(target) = entry.reverts.as_deref()
         && store.is_live_landing(target)?
@@ -163,7 +183,7 @@ fn guard_landed_progress(
         [entry.id],
     )?
     .is_some();
-    if still_active && cur_main == cand {
+    if still_active {
         let msg = format!(
             "候选提交 {} 已落到主干，但排队条目 {} 未结算，停止排队",
             super::rollback::short(cand),

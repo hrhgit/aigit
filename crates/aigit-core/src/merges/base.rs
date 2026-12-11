@@ -3,7 +3,31 @@
 use crate::error::Result;
 use crate::git::Merge;
 use crate::publish::VersionSnap;
-use crate::store::{Store, TRUNK_MAIN, landings};
+use crate::store::{Store, TRUNK_MAIN, TRUNK_STEP, landings};
+
+/// Bounded first-parent window from `trunk_main` used to resolve recent
+/// non-landing plain `base` commits in O(1) without walking deep history (R-28).
+const BASE_FP_WINDOW: usize = 512;
+
+fn resolve_base_pos(
+    store: &Store,
+    trunk_main: Option<&str>,
+    base: &str,
+) -> Result<Option<(i64, bool)>> {
+    if let Some(cl) = landings::commit_landing(&store.db, base)? {
+        return Ok(Some((cl.step_no, cl.on_first_parent)));
+    }
+    if let Some(tm) = trunk_main
+        && let Some(ts) = store.meta(TRUNK_STEP)?.and_then(|s| s.parse::<i64>().ok())
+        && ts >= 1
+        && let Some(dist) = store.git.first_parent_dist_from(tm, base, BASE_FP_WINDOW)?
+        && let Ok(dist_i) = i64::try_from(dist)
+        && let Some(step) = ts.checked_sub(dist_i).filter(|&s| s >= 1)
+    {
+        return Ok(Some((step, true)));
+    }
+    Ok(None)
+}
 
 fn is_contained_in_base(
     store: &Store,
@@ -49,8 +73,7 @@ pub(crate) fn effective_base(
     let contained = if trunk_main.as_deref() == Some(base) {
         true
     } else {
-        let base_pos =
-            landings::commit_landing(&store.db, base)?.map(|c| (c.step_no, c.on_first_parent));
+        let base_pos = resolve_base_pos(store, trunk_main.as_deref(), base)?;
         let mut hit = is_contained_in_base(store, &main_commit, step_no, base, base_pos)?;
         if !hit {
             for (extra, extra_step, _) in

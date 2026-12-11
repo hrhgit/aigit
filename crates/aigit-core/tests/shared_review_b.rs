@@ -348,11 +348,15 @@ fn k10_double_land_revert_second_commit_event_matches_table_landing() {
         &store,
         json!({"op": "changes", "ids": [ch], "with": ["landings"]}),
     );
-    let table_landing = after["changes"][0]["landings"][0]["main_commit"]
-        .as_str()
-        .unwrap();
+    let rows = after["changes"][0]["landings"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{after}");
+    let rec_row = rows.iter().find(|r| r["main_commit"] == recorded).unwrap();
+    let oth_row = rows.iter().find(|r| r["main_commit"] == other).unwrap();
+    assert_eq!(rec_row["live"], true, "{after}");
+    assert_eq!(oth_row["live"], false, "{after}");
+    assert_eq!(rev_ev["data"]["landing"], other, "{rev_ev} vs {after}");
     assert_eq!(
-        rev_ev["data"]["landing"], table_landing,
+        rev_ev["data"]["main"], oth_row["reverted"],
         "{rev_ev} vs {after}"
     );
 }

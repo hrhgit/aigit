@@ -34,10 +34,7 @@ pub(crate) fn live_landing_of(
     change: &str,
     version: &str,
 ) -> Result<Option<(String, i64)>> {
-    Ok(
-        landings::known_live_version_spell(db, change, version)?
-            .map(|s| (s.main_commit, s.created)),
-    )
+    landings::latest_known_live_for_version(db, change, version)
 }
 
 /// Latest `queue` entry id that landed `(change, version)`, if any.

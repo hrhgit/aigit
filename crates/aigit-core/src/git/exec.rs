@@ -151,15 +151,18 @@ impl Git {
     ) -> Result<std::process::Child> {
         self.started.fetch_add(1, Ordering::SeqCst);
         let mut c = self.command();
-        // Disable GPG signature verification output globally so `git log` /
-        // `show` never inject `gpg:` lines into machine-parsed output when the
-        // user enables `log.showSignature=true`. Skip for `git config` so config
-        // queries still read the repository's real value.
+        // Disable GPG signature verification output and force UTF-8 log output
+        // globally so `git log` / `show` never inject `gpg:` lines or re-encode
+        // commit messages into non-UTF-8 bytes (e.g. ISO-8859-1 / UTF-16, R-07).
+        // Skip for `git config` so config queries still read the real value.
         let is_config = args
             .first()
             .is_some_and(|a| a.as_ref() == std::ffi::OsStr::new("config"));
         if !is_config {
-            c.arg("-c").arg("log.showSignature=false");
+            c.arg("-c")
+                .arg("log.showSignature=false")
+                .arg("-c")
+                .arg("i18n.logOutputEncoding=utf-8");
         }
         c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
         for (k, v) in envs {

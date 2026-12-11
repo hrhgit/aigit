@@ -31,10 +31,10 @@ const FIXED_BOUNDARY: &[(&str, usize)] = &[
 /// `refresh.lock`). Monotonic cap: counts may shrink, never grow or appear in new files.
 const KNOWN_KERNEL_PATHS: &[(&str, &str, usize)] = &[
     ("crates/aigit/src/center/mod.rs", "state.db", 1),
-    // Transitional format 1 -> 2 upgrade (removed together with `crates/aigit/src/upgrade.rs`).
-    ("crates/aigit/src/upgrade.rs", "queue.lock", 1),
-    ("crates/aigit/src/upgrade.rs", "refresh.lock", 1),
-    ("crates/aigit/src/upgrade.rs", "state.db", 2),
+    // Transitional format 1 -> 2 upgrade (removed together with `crates/aigit/src/upgrade/`).
+    ("crates/aigit/src/upgrade/mod.rs", "queue.lock", 1),
+    ("crates/aigit/src/upgrade/mod.rs", "refresh.lock", 1),
+    ("crates/aigit/src/upgrade/mod.rs", "state.db", 2),
 ];
 
 fn parse_kernel_line_doc(doc: &str) -> BTreeMap<String, (usize, String, String)> {

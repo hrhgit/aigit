@@ -469,36 +469,6 @@ impl Git {
             .collect())
     }
 
-    /// Walk `to`'s first-parent chain once. If `from` lies on it, returns
-    /// `(true, commits_after_from)`; otherwise returns `(false, all_commits_of_to)`.
-    /// Both lists are oldest first.
-    pub fn log_first_parent_or_all(&self, from: &str, to: &str) -> Result<(bool, Vec<Logged>)> {
-        if from == to {
-            return Ok((true, vec![]));
-        }
-        if let Some(found) = self.inside(|lib| lib.log_first_parent_or_all(from, to)) {
-            return Ok(found);
-        }
-        if let Some(from_id) = self.rev(from)? {
-            if from_id == to || (!is_id(to) && self.rev(to)?.as_deref() == Some(from_id.as_str())) {
-                return Ok((true, vec![]));
-            }
-            let commits = self.log_first_parent(Some(&from_id), to)?;
-            if commits
-                .first()
-                .is_some_and(|c| c.parent.as_deref() == Some(from_id.as_str()))
-            {
-                return Ok((true, commits));
-            }
-            // If `from..to` walked all the way to root, it already holds `to`'s
-            // complete first-parent history and needs no second `git log`.
-            if commits.first().is_some_and(|c| c.parent.is_none()) {
-                return Ok((false, commits));
-            }
-        }
-        Ok((false, self.log_first_parent(None, to)?))
-    }
-
     /// Non-empty git notes under `notes_ref` on the first `limit` commits of
     /// `from`'s first-parent line, newest first as `(commit_sha, behind, text)`.
     /// Answered in-process via `gix` when possible; falls back to `git log`.

@@ -3,11 +3,14 @@
 //!
 //! Every kernel subsystem (`queue`, `merges`, `publish`, `names`, `store`)
 //! asks landing/revert questions exclusively through this module (`trunk_landings`).
-use super::db::{column, event, one, row, rows};
-use super::now;
-use super::trunk_step::BatchPlan;
+use super::db::{column, one, row, rows};
+pub(crate) use super::landings_legacy::{
+    project_batch_delta, project_full, project_undo_above_step, promote_on_publish,
+};
 use crate::error::Result;
 use crate::names::{Who, opt_who};
+use rusqlite::{Connection, params, params_from_iter};
+use std::collections::{BTreeMap, HashMap};
 
 type OptWhoRow = (
     Option<String>,
@@ -16,9 +19,9 @@ type OptWhoRow = (
     Option<String>,
     Option<String>,
 );
-use rusqlite::{Connection, params};
-use serde_json::json;
-use std::collections::HashMap;
+
+/// Chunk size for `IN (...)` batch queries (well below SQLite's bind limit).
+const BATCH_CHUNK: usize = 400;
 
 /// Commit-level row from `trunk_landings`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,14 +35,24 @@ pub(crate) struct CommitLanding {
     pub on_first_parent: bool,
 }
 
-/// Active version-level spell from `trunk_landings`.
+/// Live landing snapshot used for state-diff event emission and `order`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LiveSpell {
+pub(crate) struct LiveLanding {
     pub main_commit: String,
+    pub change_id: String,
+    pub version: String,
     pub created: i64,
     pub step_no: i64,
     pub batch_ord: i64,
     pub who: Option<Who>,
+}
+
+/// Revert metadata for one landing commit (`history_diff.rs`).
+pub(crate) struct RevertInfo {
+    pub reverted_by: String,
+    pub reverted_step: Option<i64>,
+    pub reverted_ord: Option<i64>,
+    pub reverted_intent: Option<String>,
 }
 
 /// Row returned for `changes[*].landings`.
@@ -53,15 +66,16 @@ pub(crate) type ChangeLandingRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
 );
 
 /// Static SQL subqueries for `publish/changes.rs::base_select_sql`, querying
 /// `trunk_landings` directly in trunk order (`step_no, batch_ord`) via indexed
-/// lookups (`trunk_landings_change`, `trunk_landings_ver`).
+/// lookups (`trunk_landings_change`).
 macro_rules! change_landing_count_sql {
     () => {
         "(SELECT COUNT(*) FROM trunk_landings tl
-          WHERE tl.change_id=c.id AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
+          WHERE tl.change_id=c.id AND tl.reverted_by IS NULL
             AND EXISTS(SELECT 1 FROM versions lv
                        WHERE lv.commit_sha=tl.version AND lv.change_id=tl.change_id))"
     };
@@ -69,15 +83,15 @@ macro_rules! change_landing_count_sql {
 macro_rules! latest_version_landed_sql {
     () => {
         "EXISTS(SELECT 1 FROM trunk_landings tl
-                WHERE tl.version=v.commit_sha AND tl.change_id=c.id
-                  AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL)"
+                WHERE tl.change_id=c.id AND tl.version=v.commit_sha
+                  AND tl.reverted_by IS NULL)"
     };
 }
 macro_rules! last_landing_join_sql {
     () => {
         "LEFT JOIN trunk_landings ll ON ll.main_commit=(
            SELECT tl.main_commit FROM trunk_landings tl
-           WHERE tl.change_id=c.id AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
+           WHERE tl.change_id=c.id AND tl.reverted_by IS NULL
              AND EXISTS(SELECT 1 FROM versions lv
                         WHERE lv.commit_sha=tl.version AND lv.change_id=tl.change_id)
            ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1
@@ -114,6 +128,24 @@ pub(crate) fn commit_landing(db: &Connection, commit: &str) -> Result<Option<Com
     ))
 }
 
+/// Revert details for one landing commit, if reverted in `trunk_landings`.
+pub(crate) fn commit_revert_info(db: &Connection, commit: &str) -> Result<Option<RevertInfo>> {
+    type Raw = (Option<String>, Option<i64>, Option<i64>, Option<String>);
+    let sql = "SELECT reverted_by, reverted_step, reverted_ord, reverted_intent
+               FROM trunk_landings WHERE main_commit=?1";
+    let Some((Some(reverted_by), reverted_step, reverted_ord, reverted_intent)) =
+        row::<Raw>(db, sql, [commit])?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(RevertInfo {
+        reverted_by,
+        reverted_step,
+        reverted_ord,
+        reverted_intent,
+    }))
+}
+
 /// Whether `commit` is a trunk landing commit not yet directly reverted.
 pub(crate) fn is_commit_live(db: &Connection, commit: &str) -> Result<bool> {
     Ok(one::<i64>(
@@ -141,14 +173,30 @@ pub(crate) fn landing_who(db: &Connection, commit: &str) -> Result<Option<Who>> 
     Ok(row::<OptWhoRow>(db, sql, [commit])?.and_then(opt_who))
 }
 
-/// Current live spell of `(change, version)` purely from `trunk_landings`
-/// (does not check `versions`; used by `PriorTrunk` and state-diff).
-pub(crate) fn live_version_spell(
+/// Latest live landing commit for known `(change, version)` in trunk order.
+pub(crate) fn latest_known_live_for_version(
     db: &Connection,
     change: &str,
     version: &str,
-) -> Result<Option<LiveSpell>> {
+) -> Result<Option<(String, i64)>> {
+    if !has_version(db, change, version)? {
+        return Ok(None);
+    }
+    let sql = "SELECT main_commit, created
+               FROM trunk_landings
+               WHERE change_id=?1 AND version=?2 AND reverted_by IS NULL
+               ORDER BY step_no DESC, batch_ord DESC LIMIT 1";
+    row(db, sql, [change, version])
+}
+
+/// Live landing snapshot for one commit if present and unreverted (`known_only`
+/// filters to rows whose `(change_id, version)` exists in `versions`).
+pub(crate) fn live_commit_snapshot(
+    db: &Connection,
+    commit: &str,
+) -> Result<Option<(LiveLanding, bool)>> {
     type Raw = (
+        String,
         String,
         i64,
         i64,
@@ -158,34 +206,136 @@ pub(crate) fn live_version_spell(
         Option<String>,
         Option<String>,
         Option<String>,
+        i64,
     );
-    let sql = "SELECT main_commit, created, step_no, batch_ord,
-                      name, email, machine, machine_id, agent
-               FROM trunk_landings
-               WHERE version=?1 AND change_id=?2
-                 AND spell_live=1 AND spell_reverted_by IS NULL
-               ORDER BY step_no DESC, batch_ord DESC LIMIT 1";
-    Ok(row::<Raw>(db, sql, [version, change])?.map(
-        |(main_commit, created, step_no, batch_ord, n, e, m, mid, a)| LiveSpell {
-            main_commit,
-            created,
-            step_no,
-            batch_ord,
-            who: opt_who((n, e, m, mid, a)),
+    let sql = "SELECT tl.change_id, tl.version, tl.created, tl.step_no, tl.batch_ord,
+                      tl.name, tl.email, tl.machine, tl.machine_id, tl.agent,
+                      EXISTS(SELECT 1 FROM versions v
+                             WHERE v.commit_sha=tl.version AND v.change_id=tl.change_id)
+               FROM trunk_landings tl
+               WHERE tl.main_commit=?1 AND tl.reverted_by IS NULL";
+    Ok(row::<Raw>(db, sql, [commit])?.map(
+        |(change_id, version, created, step_no, batch_ord, n, e, m, mid, a, known)| {
+            (
+                LiveLanding {
+                    main_commit: commit.to_string(),
+                    change_id,
+                    version,
+                    created,
+                    step_no,
+                    batch_ord,
+                    who: opt_who((n, e, m, mid, a)),
+                },
+                known != 0,
+            )
         },
     ))
 }
 
-/// Whether known `(change, version)` currently has a live landing on trunk.
-pub(crate) fn known_live_version_spell(
+/// All live rows currently in `trunk_landings`, returning `(known_live, all_live_changes)`.
+pub(crate) fn all_live_from_trunk(
     db: &Connection,
-    change: &str,
-    version: &str,
-) -> Result<Option<LiveSpell>> {
-    if !has_version(db, change, version)? {
-        return Ok(None);
+) -> Result<(BTreeMap<String, LiveLanding>, BTreeMap<String, String>)> {
+    type Raw = (
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+    );
+    let sql = "SELECT tl.main_commit, tl.change_id, tl.version, tl.created,
+                      tl.step_no, tl.batch_ord,
+                      tl.name, tl.email, tl.machine, tl.machine_id, tl.agent,
+                      EXISTS(SELECT 1 FROM versions v
+                             WHERE v.commit_sha=tl.version AND v.change_id=tl.change_id)
+               FROM trunk_landings tl
+               WHERE tl.reverted_by IS NULL
+               ORDER BY tl.step_no, tl.batch_ord";
+    let mut known_live = BTreeMap::new();
+    let mut all_live = BTreeMap::new();
+    for (mc, ch, ver, created, step_no, batch_ord, n, e, m, mid, a, known) in
+        rows::<Raw>(db, sql, [])?
+    {
+        all_live.insert(mc.clone(), ch.clone());
+        if known != 0 {
+            known_live.insert(
+                mc.clone(),
+                LiveLanding {
+                    main_commit: mc,
+                    change_id: ch,
+                    version: ver,
+                    created,
+                    step_no,
+                    batch_ord,
+                    who: opt_who((n, e, m, mid, a)),
+                },
+            );
+        }
     }
-    live_version_spell(db, change, version)
+    Ok((known_live, all_live))
+}
+
+/// Known live landings previously visible to readers (`landings LEFT JOIN reverted`),
+/// used as the unified `before` baseline during full rebuild (handles format-1
+/// upgrade R-18, old-binary interop R-16/R-17, and cleared cache R-12 identically).
+pub(crate) fn announced_known_live(db: &Connection) -> Result<BTreeMap<String, LiveLanding>> {
+    type Raw = (
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let sql = "SELECT l.main_commit, l.change_id, l.version, l.created, l.rowid,
+                      l.name, l.email, l.machine, l.machine_id, l.agent
+               FROM landings l
+               JOIN versions v ON v.commit_sha=l.version AND v.change_id=l.change_id
+               LEFT JOIN reverted r ON r.landing=l.main_commit
+               WHERE r.landing IS NULL
+               ORDER BY l.rowid";
+    let mut out = BTreeMap::new();
+    for (mc, ch, ver, created, rowid, n, e, m, mid, a) in rows::<Raw>(db, sql, [])? {
+        out.insert(
+            mc.clone(),
+            LiveLanding {
+                main_commit: mc,
+                change_id: ch,
+                version: ver,
+                created,
+                step_no: rowid,
+                batch_ord: 0,
+                who: opt_who((n, e, m, mid, a)),
+            },
+        );
+    }
+    Ok(out)
+}
+
+/// Commit SHAs affected by undoing steps strictly above `fork_step`.
+pub(crate) fn commits_above_step(db: &Connection, fork_step: i64) -> Result<Vec<String>> {
+    let mut out = column::<String>(
+        db,
+        "SELECT main_commit FROM trunk_landings WHERE step_no>?1",
+        [fork_step],
+    )?;
+    out.extend(column::<String>(
+        db,
+        "SELECT main_commit FROM trunk_landings WHERE reverted_step>?1",
+        [fork_step],
+    )?);
+    Ok(out)
 }
 
 /// All unreverted landing commits (`reverted_by IS NULL`) for `(change, version)`
@@ -197,20 +347,20 @@ pub(crate) fn version_live_commits(
 ) -> Result<Vec<(String, i64, bool)>> {
     let sql = "SELECT main_commit, step_no, on_first_parent
                FROM trunk_landings
-               WHERE version=?1 AND change_id=?2 AND reverted_by IS NULL
+               WHERE change_id=?1 AND version=?2 AND reverted_by IS NULL
                ORDER BY step_no, batch_ord";
-    Ok(rows::<(String, i64, i64)>(db, sql, [version, change])?
+    Ok(rows::<(String, i64, i64)>(db, sql, [change, version])?
         .into_iter()
         .map(|(mc, step, fp)| (mc, step, fp != 0))
         .collect())
 }
 
-/// Whether `change` currently has at least one known live landing on trunk.
-pub(crate) fn change_has_live_landing(db: &Connection, change: &str) -> Result<bool> {
-    let sql = "SELECT 1 FROM trunk_landings tl
-               WHERE tl.change_id=?1 AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
-                 AND EXISTS(SELECT 1 FROM versions v
-                            WHERE v.commit_sha=tl.version AND v.change_id=tl.change_id)
+/// Whether `change` currently has ANY live landing on trunk (including pending
+/// landings whose version has not arrived locally yet). Used by `close`
+/// `expect.landed: false`.
+pub(crate) fn change_has_any_live_landing(db: &Connection, change: &str) -> Result<bool> {
+    let sql = "SELECT 1 FROM trunk_landings
+               WHERE change_id=?1 AND reverted_by IS NULL
                LIMIT 1";
     Ok(one::<i64>(db, sql, [change])?.is_some())
 }
@@ -218,7 +368,8 @@ pub(crate) fn change_has_live_landing(db: &Connection, change: &str) -> Result<b
 /// `(main_commit, version, tree, base, step_no)` for `merges/base.rs::effective_base`.
 pub(crate) type LiveLandedVersionRow = (String, String, String, String, i64);
 
-/// Latest known live landed version of `change` with `versions.seq <= ceiling`.
+/// Latest known live landed version of `change` with `versions.seq <= ceiling`,
+/// ordered strictly by trunk position (`step_no DESC, batch_ord DESC`, R-22).
 pub(crate) fn latest_live_landed_version(
     db: &Connection,
     change: &str,
@@ -227,9 +378,8 @@ pub(crate) fn latest_live_landed_version(
     let sql = "SELECT tl.main_commit, tl.version, lv.tree, lv.base, tl.step_no
                FROM trunk_landings tl
                JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
-               WHERE tl.change_id=?1 AND lv.seq<=?2
-                 AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
-               ORDER BY lv.seq DESC, tl.step_no DESC, tl.batch_ord DESC LIMIT 1";
+               WHERE tl.change_id=?1 AND lv.seq<=?2 AND tl.reverted_by IS NULL
+               ORDER BY tl.step_no DESC, tl.batch_ord DESC LIMIT 1";
     row(db, sql, params![change, ceiling])
 }
 
@@ -243,8 +393,7 @@ pub(crate) fn live_landed_heads_before(
     let sql = "SELECT DISTINCT lv.head
                FROM trunk_landings tl
                JOIN versions lv ON lv.commit_sha=tl.version AND lv.change_id=tl.change_id
-               WHERE tl.change_id=?1 AND lv.seq<?2
-                 AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
+               WHERE tl.change_id=?1 AND lv.seq<?2 AND tl.reverted_by IS NULL
                  AND lv.head IS NOT NULL AND lv.head<>''";
     column(db, sql, params![change, before_seq])
 }
@@ -258,220 +407,62 @@ pub(crate) fn newer_live_landing(
     let sql = "SELECT tl.main_commit, tl.version
                FROM trunk_landings tl
                JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-               WHERE tl.change_id=?1 AND tl.spell_live=1 AND tl.spell_reverted_by IS NULL
-                 AND v.seq>?2
-               ORDER BY v.seq DESC LIMIT 1";
+               WHERE tl.change_id=?1 AND tl.reverted_by IS NULL AND v.seq>?2
+               ORDER BY v.seq DESC, tl.step_no DESC, tl.batch_ord DESC LIMIT 1";
     row(db, sql, params![change, seq])
 }
 
-/// All known spell landings (live and reverted) of `change`, in trunk order.
+/// All reachable trunk landing commits (live, reverted, same-step canceled,
+/// duplicate-version, and pending) of `change`, in trunk order.
 pub(crate) fn change_landings_list(db: &Connection, change: &str) -> Result<Vec<ChangeLandingRow>> {
-    let sql = "SELECT tl.version, tl.main_commit, tl.spell_reverted_by,
+    let sql = "SELECT tl.version, tl.main_commit, tl.reverted_by, tl.reverted_intent,
                       tl.name, tl.email, tl.machine, tl.machine_id, tl.agent, v.head
                FROM trunk_landings tl
-               JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-               WHERE tl.change_id=?1 AND tl.spell_live=1
+               LEFT JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+               WHERE tl.change_id=?1
                ORDER BY tl.step_no, tl.batch_ord";
     rows(db, sql, [change])
 }
 
-// ---------------------------------------------------------------------------
-// Transitional projection to legacy format-2 tables (`landings`, `reverted`).
-// Deletion condition: remove once data directory format bumps to 3 (or legacy
-// format-2 readers prior to `trunk_landings` are no longer supported).
-// ---------------------------------------------------------------------------
-
-/// Rebuild `landings` and `reverted` completely from `trunk_landings` JOIN
-/// `versions` in trunk `(step_no, batch_ord)` order. Optional `old_rev_created`
-/// preserves original `reverted.created` timestamps during format-1 upgrade.
-pub(crate) fn project_full(
+/// Batch-load `change_landings_list` for many `change_ids` in chunked `IN (...)`
+/// queries to avoid N+1 SQL in `op: "changes"` (`revfixrev` R37).
+pub(crate) fn batch_change_landings(
     db: &Connection,
-    old_rev_created: Option<&HashMap<String, i64>>,
-) -> Result<()> {
-    db.execute("DELETE FROM reverted", [])?;
-    db.execute("DELETE FROM landings", [])?;
-    db.execute(
-        "INSERT INTO landings(
-           main_commit, change_id, version, created, name, email, machine, machine_id, agent)
-         SELECT tl.main_commit, tl.change_id, tl.version, tl.created,
-                tl.name, tl.email, tl.machine, tl.machine_id, tl.agent
-         FROM trunk_landings tl
-         JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-         WHERE tl.spell_live=1
-         ORDER BY tl.step_no, tl.batch_ord",
-        [],
-    )?;
-    let rev_rows = rows::<(String, String)>(
-        db,
-        "SELECT tl.main_commit, tl.spell_reverted_by
-         FROM trunk_landings tl
-         JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-         WHERE tl.spell_live=1 AND tl.spell_reverted_by IS NOT NULL
-         ORDER BY tl.spell_reverted_step, tl.step_no, tl.batch_ord",
-        [],
-    )?;
-    let ts = now();
-    let mut stmt = db.prepare_cached(
-        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
-    )?;
-    for (landing, rev_mc) in rev_rows {
-        let created = old_rev_created
-            .and_then(|m| m.get(&landing).copied())
-            .unwrap_or(ts);
-        stmt.execute(params![landing, rev_mc, created])?;
-    }
-    Ok(())
-}
-
-/// Remove legacy `landings` and `reverted` rows originating after `fork_step`
-/// (must run BEFORE `trunk_landings` rows above `fork_step` are undone).
-pub(crate) fn project_undo_above_step(db: &Connection, fork_step: i64) -> Result<()> {
-    db.prepare_cached(
-        "DELETE FROM reverted
-         WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE step_no>?1)",
-    )?
-    .execute([fork_step])?;
-    db.prepare_cached(
-        "DELETE FROM reverted
-         WHERE landing IN (SELECT main_commit FROM trunk_landings WHERE spell_reverted_step>?1)",
-    )?
-    .execute([fork_step])?;
-    db.prepare_cached(
-        "DELETE FROM landings
-         WHERE main_commit IN (SELECT main_commit FROM trunk_landings WHERE step_no>?1)",
-    )?
-    .execute([fork_step])?;
-    Ok(())
-}
-
-/// Incrementally project one `BatchPlan` into legacy `landings` and `reverted`.
-pub(crate) fn project_batch_delta(db: &Connection, plan: &BatchPlan, ts: i64) -> Result<()> {
-    for ins in &plan.inserts {
-        if !ins.spell_live || !has_version(db, &ins.change_id, &ins.version)? {
-            continue;
-        }
-        db.prepare_cached(
-            "INSERT OR IGNORE INTO landings(
-               main_commit, change_id, version, created, name, email, machine, machine_id, agent)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?
-        .execute(params![
-            ins.main_commit,
-            ins.change_id,
-            ins.version,
-            ts,
-            ins.who.name,
-            ins.who.email,
-            ins.who.machine,
-            ins.who.machine_id,
-            ins.who.agent,
-        ])?;
-    }
-    for sr in &plan.prior_spell_reverts {
-        let in_landings = one::<i64>(
-            db,
-            "SELECT 1 FROM landings WHERE main_commit=?1",
-            [&sr.spell_commit],
-        )?
-        .is_some();
-        if in_landings {
-            db.prepare_cached(
-                "INSERT OR IGNORE INTO reverted(landing, main_commit, created)
-                 VALUES(?1, ?2, ?3)",
-            )?
-            .execute(params![sr.spell_commit, sr.reverted_by, ts])?;
-        }
-    }
-    Ok(())
-}
-
-/// Called inside `publish`'s write transaction when a new `(change, version)`
-/// is inserted: project any pre-existing `trunk_landings` spells for that
-/// version into legacy `landings`/`reverted` (keeping `landings` ordered by
-/// trunk position even on out-of-order publish) and emit `landed` iff the
-/// version transitioned from not-live to live.
-pub(crate) fn promote_on_publish(db: &Connection, change: &str, version: &str) -> Result<()> {
-    type SpellRow = (
-        String,
-        i64,
-        i64,
-        Option<String>,
-        i64,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    );
-    let spells = rows::<SpellRow>(
-        db,
-        "SELECT main_commit, step_no, batch_ord, spell_reverted_by, created,
-                name, email, machine, machine_id, agent
-         FROM trunk_landings
-         WHERE version=?1 AND change_id=?2 AND spell_live=1
-         ORDER BY step_no, batch_ord",
-        [version, change],
-    )?;
-    if spells.is_empty() {
-        return Ok(());
-    }
-    let (min_step, min_ord) = (spells[0].1, spells[0].2);
-    let out_of_order = one::<i64>(
-        db,
-        "SELECT 1 FROM landings l
-         JOIN trunk_landings tl ON tl.main_commit=l.main_commit
-         WHERE l.change_id=?1 AND (tl.step_no>?2 OR (tl.step_no=?2 AND tl.batch_ord>?3))
-         LIMIT 1",
-        params![change, min_step, min_ord],
-    )?
-    .is_some();
-    let ts = now();
-    if out_of_order {
-        // Out-of-order publish: re-insert this change's `landings` rows in
-        // trunk `(step_no, batch_ord)` order so legacy rowid matches rebuild.
-        db.prepare_cached("DELETE FROM landings WHERE change_id=?1")?
-            .execute([change])?;
-        db.prepare_cached(
-            "INSERT INTO landings(
-               main_commit, change_id, version, created, name, email, machine, machine_id, agent)
-             SELECT tl.main_commit, tl.change_id, tl.version, tl.created,
-                    tl.name, tl.email, tl.machine, tl.machine_id, tl.agent
+    change_ids: &[&str],
+) -> Result<HashMap<String, Vec<ChangeLandingRow>>> {
+    let mut out: HashMap<String, Vec<ChangeLandingRow>> = HashMap::with_capacity(change_ids.len());
+    for chunk in change_ids.chunks(BATCH_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT tl.change_id, tl.version, tl.main_commit, tl.reverted_by, tl.reverted_intent,
+                    tl.name, tl.email, tl.machine, tl.machine_id, tl.agent, v.head
              FROM trunk_landings tl
-             JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.change_id=?1 AND tl.spell_live=1
-             ORDER BY tl.step_no, tl.batch_ord",
-        )?
-        .execute([change])?;
-    } else {
-        let mut ins = db.prepare_cached(
-            "INSERT OR IGNORE INTO landings(
-               main_commit, change_id, version, created, name, email, machine, machine_id, agent)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        )?;
-        for (mc, _, _, _, created, n, e, m, mid, a) in &spells {
-            ins.execute(params![mc, change, version, created, n, e, m, mid, a])?;
+             LEFT JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
+             WHERE tl.change_id IN ({marks})
+             ORDER BY tl.change_id, tl.step_no, tl.batch_ord"
+        );
+        let mut stmt = db.prepare(&sql)?;
+        let iter = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ),
+            ))
+        })?;
+        for item in iter {
+            let (cid, row) = item?;
+            out.entry(cid).or_default().push(row);
         }
     }
-    let mut rev_stmt = db.prepare_cached(
-        "INSERT OR IGNORE INTO reverted(landing, main_commit, created) VALUES(?1, ?2, ?3)",
-    )?;
-    for (mc, _, _, rev_by, ..) in &spells {
-        if let Some(rev) = rev_by {
-            rev_stmt.execute(params![mc, rev, ts])?;
-        }
-    }
-    // State-diff rule: version was not live before `publish`; emit `landed`
-    // iff it is NOW live (nothing emitted if already reverted on trunk).
-    if let Some(live) = live_version_spell(db, change, version)? {
-        let mut data = json!({
-            "entry": serde_json::Value::Null,
-            "version": version,
-            "main": live.main_commit,
-        });
-        if let Some(who) = live.who {
-            data["who"] = who.to_json();
-        }
-        event(db, "landed", Some(change), data)?;
-    }
-    Ok(())
+    Ok(out)
 }

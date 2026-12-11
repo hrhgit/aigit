@@ -137,7 +137,8 @@ fn resolve_shared_target(store: &Store, cur_main: &str, commit: &str) -> Result<
     if lca.as_deref() == Some(commit) {
         return Ok(Resolved::AlreadyIncluded);
     }
-    let is_descendant = if lca.as_deref() == Some(cur_main) {
+    let is_fp_ff = lca.as_deref() == Some(cur_main);
+    let is_descendant = if is_fp_ff {
         true
     } else if store.git.is_ancestor(commit, cur_main)? {
         return Ok(Resolved::AlreadyIncluded);
@@ -153,8 +154,11 @@ fn resolve_shared_target(store: &Store, cur_main: &str, commit: &str) -> Result<
         return Err(Error::new("not_fast_forward", text).with(json!({"main": cur_main})));
     }
     // Verify every commit, tree, and blob in `cur_main..commit` is present
-    // locally before touching `refs/aigit/main`.
-    store.git.verify_range_complete(cur_main, commit)?;
+    // locally before touching `refs/aigit/main`; on first-parent fast-forward,
+    // also populate the per-request `step_batches` cache in the same pass (R-38).
+    store
+        .git
+        .verify_range_complete(cur_main, commit, is_fp_ff)?;
     Ok(Resolved::MoveTo(commit.to_string()))
 }
 
@@ -164,11 +168,17 @@ fn resolve_outside_target(
     cur_main: &str,
     commit: &str,
 ) -> Result<Resolved> {
-    if store.git.is_ancestor(commit, cur_main)? {
+    // Share the lockstep first-parent LCA lookup with `resolve_shared_target` (R-47).
+    let lca = store.git.first_parent_lca(commit, cur_main)?;
+    if lca.as_deref() == Some(commit) {
         return Ok(Resolved::AlreadyIncluded);
     }
-    outside_only(store, cur_main, commit)?;
-    if store.git.is_first_parent_ancestor(cur_main, commit)? {
+    let is_fp_ff = lca.as_deref() == Some(cur_main);
+    if !is_fp_ff && store.git.is_ancestor(commit, cur_main)? {
+        return Ok(Resolved::AlreadyIncluded);
+    }
+    outside_only(store, cur_main, commit, is_fp_ff)?;
+    if is_fp_ff {
         return Ok(Resolved::MoveTo(commit.to_string()));
     }
     if ask.merge {
@@ -183,14 +193,30 @@ fn resolve_outside_target(
 }
 
 /// Refuse commits in `main..commit` that carry any landing/revert/rollback trailer:
-/// only the queue lands (`CommitTrailers::parse`).
-fn outside_only(store: &Store, main: &str, commit: &str) -> Result<()> {
-    let commits = store.git.range_commits(Some(main), commit)?;
-    let marked: Vec<String> = commits
-        .into_iter()
-        .filter(|c| CommitTrailers::parse(&c.message).has_any)
-        .map(|c| c.id)
-        .collect();
+/// only the queue lands (`CommitTrailers::parse`). Reports offending commits in
+/// newest-first order matching `git log` / `6a1fab4bd~1` (R-44), and reuses the
+/// cached `step_batches` walk on first-parent fast-forward (R-38).
+fn outside_only(store: &Store, main: &str, commit: &str, is_fp_ff: bool) -> Result<()> {
+    let marked: Vec<String> = if is_fp_ff {
+        store
+            .git
+            .step_batches(Some(main), commit)?
+            .into_iter()
+            .rev()
+            .flat_map(|b| b.commits.into_iter().rev())
+            .filter(|c| CommitTrailers::parse(&c.message).has_any)
+            .map(|c| c.id)
+            .collect()
+    } else {
+        store
+            .git
+            .range_commits(Some(main), commit)?
+            .into_iter()
+            .rev()
+            .filter(|c| CommitTrailers::parse(&c.message).has_any)
+            .map(|c| c.id)
+            .collect()
+    };
     if marked.is_empty() {
         return Ok(());
     }

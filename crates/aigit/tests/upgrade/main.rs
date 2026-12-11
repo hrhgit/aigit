@@ -1,7 +1,7 @@
 //! End-to-end tests for format 1 -> format 2 center upgrade (`aigit init --upgrade`).
 //!
 //! Deletion condition: delete this test (together with
-//! `crates/aigit-core/src/store/upgrade.rs`, `crates/aigit/src/upgrade.rs`,
+//! `crates/aigit-core/src/store/upgrade/`, `crates/aigit/src/upgrade/`,
 //! and `crates/aigit/tests/fixtures/format1/`) once `/srv/aigit` has switched
 //! to format 2 and one stable release has been cut afterward.
 mod cases;
@@ -316,6 +316,7 @@ fn upgrade_migrates_schema_cli_marks_hooks_configs_and_reruns() {
             | "last_main"
             | "trunk_main"
             | "trunk_step"
+            | "trunk_guard"
             | "merge_rules"
             | "events_durable"
     )));

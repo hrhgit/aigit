@@ -251,6 +251,44 @@ impl Git {
         Ok(res)
     }
 
+    /// First-parent distance from `tip` back to `target` within `max_steps`
+    /// (`0` when `target == tip`), cached per-request on `Git` (R-28).
+    pub(crate) fn first_parent_dist_from(
+        &self,
+        tip: &str,
+        target: &str,
+        max_steps: usize,
+    ) -> Result<Option<usize>> {
+        if tip == target {
+            return Ok(Some(0));
+        }
+        if is_id(tip)
+            && let Some(win) = self.history_cache.lock().unwrap().fp_windows.get(tip)
+        {
+            return Ok(win.get(target).copied());
+        }
+        let win = if let Some(win) = self.inside(|lib| lib.first_parent_window(tip, max_steps)) {
+            win
+        } else {
+            let max_count = format!("--max-count={}", max_steps + 1);
+            let out = self.run(&["rev-list", "--first-parent", &max_count, tip])?;
+            out.lines()
+                .filter(|l| !l.is_empty())
+                .enumerate()
+                .map(|(d, sha)| (sha.to_string(), d))
+                .collect()
+        };
+        let found = win.get(target).copied();
+        if is_id(tip) {
+            self.history_cache
+                .lock()
+                .unwrap()
+                .fp_windows
+                .insert(tip.to_string(), win);
+        }
+        Ok(found)
+    }
+
     fn compute_first_parent_lca(&self, a: &str, b: &str) -> Result<Option<(String, u64, u64)>> {
         if let Some(found) = self.inside(|lib| lib.first_parent_lca_with_dist(a, b)) {
             return Ok(found);
@@ -261,27 +299,61 @@ impl Git {
         if aid == bid {
             return Ok(Some((aid, 0, 0)));
         }
-        let a_list = self.run(&["rev-list", "--first-parent", &aid])?;
-        let mut a_lines: Vec<&str> = Vec::new();
-        for (da, line) in a_list.lines().filter(|l| !l.is_empty()).enumerate() {
-            if line == bid {
-                return Ok(Some((bid, da as u64, 0)));
+        // Bounded exponentially growing lockstep walk so `AIGIT_NO_LIB=1` scales
+        // with `O(max(da, db))` rather than total history depth (R-29).
+        let mut seen_a: HashMap<String, u64> = HashMap::new();
+        let mut seen_b: HashMap<String, u64> = HashMap::new();
+        let mut cur_a = Some((aid, 0u64));
+        let mut cur_b = Some((bid, 0u64));
+        let mut chunk = 64usize;
+        while cur_a.is_some() || cur_b.is_some() {
+            if let Some((start, base_d)) = cur_a.take() {
+                let (hit, next) =
+                    self.extend_fp_chunk(&start, base_d, chunk, &mut seen_a, &seen_b)?;
+                if let Some((sha, da, db)) = hit {
+                    return Ok(Some((sha, da, db)));
+                }
+                cur_a = next;
             }
-            a_lines.push(line);
-        }
-        let b_list = self.run(&["rev-list", "--first-parent", &bid])?;
-        let b_pos: HashMap<&str, u64> = b_list
-            .lines()
-            .filter(|l| !l.is_empty())
-            .enumerate()
-            .map(|(i, l)| (l, i as u64))
-            .collect();
-        for (da, line) in a_lines.into_iter().enumerate() {
-            if let Some(&db) = b_pos.get(line) {
-                return Ok(Some((line.to_string(), da as u64, db)));
+            if let Some((start, base_d)) = cur_b.take() {
+                let (hit, next) =
+                    self.extend_fp_chunk(&start, base_d, chunk, &mut seen_b, &seen_a)?;
+                if let Some((sha, db, da)) = hit {
+                    return Ok(Some((sha, da, db)));
+                }
+                cur_b = next;
             }
+            chunk = (chunk * 4).min(16_384);
         }
         Ok(None)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn extend_fp_chunk(
+        &self,
+        start: &str,
+        base_d: u64,
+        chunk: usize,
+        own: &mut HashMap<String, u64>,
+        other: &HashMap<String, u64>,
+    ) -> Result<(Option<(String, u64, u64)>, Option<(String, u64)>)> {
+        let max_count = format!("--max-count={}", chunk + 1);
+        let out = self.run(&["rev-list", "--first-parent", &max_count, start])?;
+        let lines: Vec<&str> = out.lines().filter(|l| !l.is_empty()).collect();
+        let take = lines.len().min(chunk);
+        for (i, &sha) in lines[..take].iter().enumerate() {
+            let d = base_d + i as u64;
+            if let Some(&od) = other.get(sha) {
+                return Ok((Some((sha.to_string(), d, od)), None));
+            }
+            own.insert(sha.to_string(), d);
+        }
+        let next = if lines.len() > chunk {
+            Some((lines[chunk].to_string(), base_d + chunk as u64))
+        } else {
+            None
+        };
+        Ok((None, next))
     }
 
     /// All commits reachable from `tip` and not reachable from `hidden` (if any),
@@ -314,68 +386,129 @@ impl Git {
         if hidden == tip {
             return Ok(Vec::new());
         }
-        if let Some(ids) = self.inside(|lib| lib.range_commit_ids(hidden, tip)) {
-            return Ok(ids);
+        let cacheable = is_id(hidden) && is_id(tip);
+        if cacheable
+            && let Some(cached) = self
+                .history_cache
+                .lock()
+                .unwrap()
+                .range_ids
+                .get(&(hidden.to_string(), tip.to_string()))
+                .cloned()
+        {
+            return Ok(cached);
         }
-        let range = format!("{hidden}..{tip}");
-        let out = self.run(&["rev-list", &range])?;
-        Ok(out
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(str::to_string)
-            .collect())
+        let ids = if let Some(ids) = self.inside(|lib| lib.range_commit_ids(hidden, tip)) {
+            ids
+        } else {
+            let range = format!("{hidden}..{tip}");
+            let out = self.run(&["rev-list", &range])?;
+            out.lines()
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        if cacheable {
+            self.history_cache
+                .lock()
+                .unwrap()
+                .range_ids
+                .insert((hidden.to_string(), tip.to_string()), ids.clone());
+        }
+        Ok(ids)
     }
 
     /// First-parent steps after `stop` (or from root when `None`) up to `to`,
-    /// oldest first, built in one single pass over `stop..to`.
+    /// oldest first, built in one single pass over `stop..to` and cached per request.
     pub fn step_batches(&self, stop: Option<&str>, to: &str) -> Result<Vec<StepBatch>> {
         if let Some(s) = stop
             && s == to
         {
             return Ok(Vec::new());
         }
-        if let Some(batches) = self.inside(|lib| lib.step_batches(stop, to)) {
-            return Ok(batches);
+        let cacheable = is_id(to) && stop.is_none_or(is_id);
+        let cache_key = cacheable.then(|| (stop.map(str::to_string), to.to_string()));
+        if let Some(key) = &cache_key
+            && let Some(cached) = self
+                .history_cache
+                .lock()
+                .unwrap()
+                .step_batches
+                .get(key)
+                .cloned()
+        {
+            return Ok(cached);
         }
-        let Some(tip_id) = self.rev(to)? else {
-            return Ok(Vec::new());
+        let batches = if let Some(batches) = self.inside(|lib| lib.step_batches(stop, to)) {
+            batches
+        } else {
+            let Some(tip_id) = self.rev(to)? else {
+                return Ok(Vec::new());
+            };
+            let stop_id = match stop {
+                Some(s) => self.rev(s)?,
+                None => None,
+            };
+            if stop_id.as_deref() == Some(tip_id.as_str()) {
+                return Ok(Vec::new());
+            }
+            let range = match &stop_id {
+                Some(s) => format!("{s}..{tip_id}"),
+                None => tip_id.clone(),
+            };
+            let out = self.run(&["log", "-z", "--format=%H %P%n%an%n%ae%n%B", &range])?;
+            build_step_batches(parse_step_log(&out), stop_id.as_deref(), &tip_id)
         };
-        let stop_id = match stop {
-            Some(s) => self.rev(s)?,
-            None => None,
-        };
-        if stop_id.as_deref() == Some(tip_id.as_str()) {
-            return Ok(Vec::new());
+        if let Some(key) = cache_key {
+            self.history_cache
+                .lock()
+                .unwrap()
+                .step_batches
+                .insert(key, batches.clone());
         }
-        let range = match &stop_id {
-            Some(s) => format!("{s}..{tip_id}"),
-            None => tip_id.clone(),
-        };
-        let out = self.run(&["log", "-z", "--format=%H %P%n%an%n%ae%n%B", &range])?;
-        Ok(build_step_batches(
-            parse_step_log(&out),
-            stop_id.as_deref(),
-            &tip_id,
-        ))
+        Ok(batches)
     }
 
     /// Verify every commit, tree, and blob newly introduced in `from..to` is
-    /// present in the object database before moving `refs/aigit/main`.
-    pub(crate) fn verify_range_complete(&self, from: &str, to: &str) -> Result<()> {
+    /// present in the object database before moving `refs/aigit/main`. Never
+    /// triggers promisor lazy fetch (`GIT_NO_LAZY_FETCH=1`, R-24). When
+    /// `collect_batches` is true (fast-forward along first-parent), populates
+    /// the per-request `step_batches` cache in the same pass (R-38).
+    pub(crate) fn verify_range_complete(
+        &self,
+        from: &str,
+        to: &str,
+        collect_batches: bool,
+    ) -> Result<()> {
         if from == to {
             return Ok(());
         }
-        if self.inside(|lib| lib.verify_range_complete(from, to)) == Some(true) {
+        if let Some(verified) =
+            self.inside(|lib| lib.verify_range_complete(from, to, collect_batches))
+        {
+            if is_id(from) && is_id(to) {
+                let mut hc = self.history_cache.lock().unwrap();
+                hc.range_ids
+                    .insert((from.to_string(), to.to_string()), verified.commit_ids);
+                if let Some(batches) = verified.step_batches {
+                    hc.step_batches
+                        .insert((Some(from.to_string()), to.to_string()), batches);
+                }
+            }
             return Ok(());
         }
         let range = format!("{from}..{to}");
-        let _ = self.run(&[
-            "rev-list",
-            "--objects",
-            "--missing=error",
-            "--count",
-            &range,
-        ])?;
+        let _ = self.run_env(
+            &[
+                "rev-list",
+                "--objects",
+                "--missing=error",
+                "--count",
+                &range,
+            ],
+            &[("GIT_NO_LAZY_FETCH", "1")],
+            None,
+        )?;
         Ok(())
     }
 

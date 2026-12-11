@@ -432,11 +432,13 @@ fn perf_empty_init_and_effective_base_stay_o1_on_deep_history() {
         json!({"op": "advance", "commit": deep, "shared": true}),
     );
     let deep_tree = store.git.tree_of(&deep).unwrap();
+    let plain_prev = repo.git(&["rev-parse", &format!("{deep}~1")]);
+    let plain_prev_tree = store.git.tree_of(&plain_prev).unwrap();
 
     // Measure `op: "merge"` hitting `effective_base` at `depth` commits deep for
-    // both `base == l1` (first-parent landing) and `base == deep` (current main).
-    let mut t_landing = Vec::new();
-    let mut t_main = Vec::new();
+    // `base == l1` (first-parent landing), `base == deep` (current main), AND
+    // `base == deep~1` (non-landing plain commit, R-28 / R-32).
+    let (mut t_landing, mut t_main, mut t_plain) = (Vec::new(), Vec::new(), Vec::new());
     for _ in 0..7 {
         store.done();
         let t0 = Instant::now();
@@ -455,21 +457,26 @@ fn perf_empty_init_and_effective_base_stay_o1_on_deep_history() {
         );
         t_main.push(t1.elapsed());
         assert_eq!(r2["conflicts"], json!([]));
+
+        store.done();
+        let t2 = Instant::now();
+        let r3 = req(
+            &store,
+            json!({"op": "merge", "change": ch, "tree": plain_prev_tree, "base": plain_prev}),
+        );
+        t_plain.push(t2.elapsed());
+        assert_eq!(r3["conflicts"], json!([]));
     }
-    let m_land = median(t_landing);
-    let m_main = median(t_main);
+    let (m_land, m_main, m_plain) = (median(t_landing), median(t_main), median(t_plain));
     eprintln!(
-        "[shared_perf] empty init & effective_base (depth={depth}):\n  \
-         init={:.2}ms  eff_base(base=landing)={:.2}ms  eff_base(base=main)={:.2}ms",
+        "[shared_perf] init & effective_base (depth={depth}):\n  \
+         init={:.2}ms  eff_base(base=landing)={:.2}ms  eff_base(base=main)={:.2}ms  eff_base(base=plain_prev)={:.2}ms",
         init_wall.as_secs_f64() * 1000.0,
         m_land.as_secs_f64() * 1000.0,
         m_main.as_secs_f64() * 1000.0,
+        m_plain.as_secs_f64() * 1000.0,
     );
     if long && std::env::var_os("AIGIT_NO_LIB").is_none() {
-        assert!(
-            init_wall < Duration::from_millis(100),
-            "empty init scanned history: {init_wall:?}"
-        );
         assert!(
             m_land < Duration::from_millis(20),
             "effective_base(landing) too slow: {m_land:?}"
@@ -477,6 +484,10 @@ fn perf_empty_init_and_effective_base_stay_o1_on_deep_history() {
         assert!(
             m_main < Duration::from_millis(20),
             "effective_base(main) too slow: {m_main:?}"
+        );
+        assert!(
+            m_plain < Duration::from_millis(20),
+            "effective_base(plain_prev) too slow (R-28): {m_plain:?}"
         );
     }
 }

@@ -6,11 +6,11 @@ mod db;
 mod history;
 mod history_diff;
 pub(crate) mod landings;
+mod landings_legacy;
 mod origins;
 mod reconcile;
 mod reconcile_verify;
 mod schema;
-mod trunk_state;
 mod trunk_step;
 // Transitional format 1 -> 2 upgrade module: remove once /srv/aigit has
 // switched to format 2 and one stable release has been cut afterward.
@@ -22,12 +22,13 @@ pub(crate) use db::{
     column, event, fnv, mark_stale, meta_get, meta_new, meta_set, one, parsed, row, rows,
 };
 pub(crate) use origins::origin_json;
-pub(crate) use reconcile::TRUNK_MAIN;
+pub(crate) use reconcile::{TRUNK_MAIN, TRUNK_STEP, refresh_trunk_guard};
 #[cfg(test)]
 pub(crate) use schema::SCHEMA;
 pub(crate) use schema::schema_mark;
 use schema::{
     check_db_format, check_existing_db_format, configure_wal, connect, ensure_schema, open_raw,
+    schema_is_current,
 };
 
 use crate::error::{Error, Result, err};
@@ -129,11 +130,7 @@ impl Store {
         ensure_schema(&db, true)?;
         let store = Store::with(git, dir, db, branch);
         store.machine_id()?;
-        if had_main_ref {
-            store.reconcile()?;
-        } else {
-            store.init_empty_main()?;
-        }
+        store.reconcile()?;
         Ok(store)
     }
 
@@ -176,11 +173,10 @@ impl Store {
         let db = open_raw(&dir)?;
         check_db_format(&db, false)?;
         configure_wal(&db)?;
-        // A table that only remembers answers may be newer than this center.
-        // Looked at only when the center was last brought up to another
-        // `SCHEMA` than this one: reading all of it is most of an open.
+        // Only run DDL if required tables, columns, or indexes are actually
+        // missing; never rewrite `PRAGMA user_version` on open (R-45).
         let mark: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if mark != schema_mark() {
+        if mark != schema_mark() && !schema_is_current(&db)? {
             ensure_schema(&db, false)?;
         }
         let main_branch = git.config("aigit.main")?.unwrap_or_else(|| "main".into());

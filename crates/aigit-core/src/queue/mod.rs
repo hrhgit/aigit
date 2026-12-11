@@ -84,7 +84,7 @@ pub(crate) fn has_active(db: &Connection) -> Result<bool> {
 
 const ENTRY_SELECT: &str =
     "SELECT q.id, q.kind, q.change_id, q.version, q.reverts, q.target, q.upto,
-            q.who, q.message, q.files, q.enqueued, q.candidate, q.main_at,
+            q.who, q.intent, q.message, q.files, q.enqueued, q.candidate, q.main_at,
             q.attempts, q.outcome, q.reason, q.detail, q.ended, v.head
      FROM queue q
      LEFT JOIN versions v ON v.commit_sha=q.version";
@@ -94,6 +94,7 @@ type RawEntryRow = (
     String,
     String,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -133,6 +134,7 @@ pub(super) struct EntryFields {
     pub files: i64,
     pub head: Option<String>,
     pub who: Value,
+    pub intent: Option<String>,
 }
 
 pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String]) -> Result<Value> {
@@ -145,7 +147,7 @@ pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String])
         ver_for_checks,
     )?;
     let change = (!f.change_id.is_empty()).then_some(f.change_id);
-    Ok(json!({
+    let mut out = json!({
         "entry": f.entry,
         "kind": f.kind,
         "change": change,
@@ -166,7 +168,11 @@ pub(super) fn format_entry(db: &Connection, f: EntryFields, required: &[String])
         "head": f.head,
         "who": f.who,
         "checks": checks,
-    }))
+    });
+    if let Some(intent) = f.intent {
+        out["intent"] = json!(intent);
+    }
+    Ok(out)
 }
 
 fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Result<Value> {
@@ -179,6 +185,7 @@ fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Resul
         target,
         upto,
         who,
+        intent,
         message,
         files,
         enqueued,
@@ -213,6 +220,7 @@ fn decode_entry(db: &Connection, raw: RawEntryRow, required: &[String]) -> Resul
             files,
             head,
             who: who.map(parsed).unwrap_or(Value::Null),
+            intent,
         },
         required,
     )
@@ -239,6 +247,7 @@ fn read_raw(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawEntryRow> {
         r.get(16)?,
         r.get(17)?,
         r.get(18)?,
+        r.get(19)?,
     ))
 }
 

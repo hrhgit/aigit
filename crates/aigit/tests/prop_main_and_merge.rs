@@ -1,8 +1,9 @@
 //! 内核主干历史核对、合并基础、冲突重算、合并规则缓存与说明原样保留的属性测试
-//! （B01–B07，docs/core/acceptance.md #14, #33；docs/core/storage.md、merge.md）。
+//! （B01–B07，docs/core/acceptance/trunk-and-shared.md #14, #33；docs/core/storage.md、merge.md）。
 
 mod common;
 
+use aigit_core::{CommitKind, CommitTrailers};
 use common::{Lab, MAIN};
 use proptest::prelude::*;
 use serde_json::{Value, json};
@@ -29,16 +30,8 @@ fn reachable_landed_versions(lab: &Lab) -> BTreeSet<String> {
     let raw = lab.git(&lab.repo(), &["log", "--format=%B%x1e", MAIN]);
     let mut out = BTreeSet::new();
     for msg in raw.split('\u{1e}') {
-        let trimmed = msg.trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        // 只认最后一个段落里的 trailer。
-        let last_para = trimmed.rsplit("\n\n").next().unwrap_or(trimmed);
-        for line in last_para.lines() {
-            if let Some(ver) = line.strip_prefix("Aigit-Version:") {
-                out.insert(ver.trim().to_string());
-            }
+        if let CommitKind::Landing { version, .. } = CommitTrailers::parse(msg).into_kind() {
+            out.insert(version);
         }
     }
     out

@@ -459,8 +459,30 @@ fn k05_same_batch_double_revert_is_parent_order_independent() {
             &store,
             json!({"op": "advance", "commit": m, "shared": true}),
         );
-        let c = &req(&store, json!({"op": "changes", "ids": [ch]}))["changes"][0];
-        assert_eq!(c["landing_count"], 0, "{name}: {c}");
-        assert_eq!(c["latest_landed"], false, "{name}: {c}");
+        // Pure commit-level: both r1 and r2 revert `l_old`, leaving `l_new` live
+        // identically regardless of merge parent order.
+        let c = &req(
+            &store,
+            json!({"op": "changes", "ids": [ch], "with": ["landings"]}),
+        )["changes"][0];
+        assert_eq!(c["landing_count"], 1, "{name}: {c}");
+        assert_eq!(c["latest_landed"], true, "{name}: {c}");
+        assert_eq!(c["last_landing"]["main_commit"], l_new, "{name}: {c}");
+        let old_row = c["landings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["main_commit"] == l_old)
+            .unwrap();
+        assert_eq!(old_row["live"], false, "{name}: {c}");
+
+        // Reverting `l_new` too leaves 0 live landings in either parent order.
+        assert_eq!(
+            req(&store, json!({"op": "enqueue", "revert": l_new}))["state"],
+            "landed"
+        );
+        let c2 = &req(&store, json!({"op": "changes", "ids": [ch]}))["changes"][0];
+        assert_eq!(c2["landing_count"], 0, "{name}: {c2}");
+        assert_eq!(c2["latest_landed"], false, "{name}: {c2}");
     }
 }

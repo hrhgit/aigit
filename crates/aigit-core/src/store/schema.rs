@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS versions(
   machine TEXT, machine_id TEXT, agent TEXT, head TEXT,
   UNIQUE(change_id, seq));
 CREATE INDEX IF NOT EXISTS versions_head ON versions(head, change_id) WHERE head IS NOT NULL;
+-- Transitional format-2 legacy tables (`landings`, `reverted`): projected from
+-- `trunk_landings` solely so format-2 readers prior to `trunk_landings` keep
+-- working. Deletion condition: remove once format bumps to 3 (or pre-`trunk_landings`
+-- format-2 binaries are no longer supported).
 CREATE TABLE IF NOT EXISTS landings(
   main_commit TEXT PRIMARY KEY, change_id TEXT NOT NULL, version TEXT NOT NULL,
   created INTEGER NOT NULL, name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
@@ -42,16 +46,13 @@ CREATE TABLE IF NOT EXISTS trunk_landings(
   on_first_parent INTEGER NOT NULL DEFAULT 1,
   reverted_by TEXT,
   reverted_step INTEGER,
-  spell_live INTEGER NOT NULL DEFAULT 0,
-  spell_reverted_by TEXT,
-  spell_reverted_step INTEGER,
+  reverted_ord INTEGER,
+  reverted_intent TEXT,
   created INTEGER NOT NULL,
   name TEXT, email TEXT, machine TEXT, machine_id TEXT, agent TEXT);
 CREATE INDEX IF NOT EXISTS trunk_landings_change ON trunk_landings(change_id, step_no, batch_ord);
-CREATE INDEX IF NOT EXISTS trunk_landings_ver ON trunk_landings(version, change_id, step_no, batch_ord);
-CREATE INDEX IF NOT EXISTS trunk_landings_step ON trunk_landings(step_no);
-CREATE INDEX IF NOT EXISTS trunk_landings_rev_step ON trunk_landings(reverted_step) WHERE reverted_step IS NOT NULL;
-CREATE INDEX IF NOT EXISTS trunk_landings_spell_rev_step ON trunk_landings(spell_reverted_step) WHERE spell_reverted_step IS NOT NULL;
+CREATE INDEX IF NOT EXISTS trunk_landings_step ON trunk_landings(step_no, batch_ord);
+CREATE INDEX IF NOT EXISTS trunk_landings_rev_step ON trunk_landings(reverted_step, reverted_ord) WHERE reverted_step IS NOT NULL;
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY AUTOINCREMENT, time INTEGER NOT NULL, kind TEXT NOT NULL,
   change_id TEXT, data TEXT NOT NULL);
@@ -71,6 +72,7 @@ CREATE TABLE IF NOT EXISTS queue(
   target TEXT,
   upto TEXT,
   who TEXT,
+  intent TEXT,
   message TEXT NOT NULL DEFAULT '',
   files INTEGER NOT NULL DEFAULT 0,
   enqueued INTEGER NOT NULL,
@@ -177,16 +179,98 @@ pub(super) fn check_existing_db_format(dir: &Path) -> Result<()> {
     check_db_format(&db, true)
 }
 
-/// Create any missing tables and indexes (`IF NOT EXISTS`) and update
-/// `PRAGMA user_version` in one atomic transaction. If a power cut loses this
-/// transaction before it reaches disk, `user_version` stays at the old mark
-/// and the next open runs it again cleanly.
+const REQUIRED_TABLES: &[&str] = &[
+    "changes",
+    "conflicts",
+    "diffs",
+    "events",
+    "landings",
+    "merges",
+    "meta",
+    "queue",
+    "reverted",
+    "stale",
+    "trunk_landings",
+    "verdicts",
+    "versions",
+];
+
+const REQUIRED_INDEXES: &[&str] = &[
+    "changes_state",
+    "origins_attached",
+    "versions_head",
+    "landings_change",
+    "trunk_landings_change",
+    "trunk_landings_step",
+    "trunk_landings_rev_step",
+    "events_change_kind",
+    "events_non_main",
+    "events_change_non_main",
+    "conflicts_b",
+    "queue_active",
+    "queue_change",
+    "queue_candidate",
+    "queue_reverts",
+    "queue_rollback",
+    "verdicts_commit",
+    "merges_time",
+    "diffs_time",
+];
+
+/// Read-only check whether all tables, columns, and indexes required by
+/// `SCHEMA` are already present (so opening a center touched by an older
+/// format-2 binary does not start a write transaction or rewrite `user_version`).
+pub(super) fn schema_is_current(db: &Connection) -> Result<bool> {
+    let tables: std::collections::HashSet<String> = super::db::column(
+        db,
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
+        [],
+    )?
+    .into_iter()
+    .collect();
+    if !REQUIRED_TABLES.iter().all(|t| tables.contains(*t)) {
+        return Ok(false);
+    }
+    let indexes: std::collections::HashSet<String> = super::db::column(
+        db,
+        "SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'",
+        [],
+    )?
+    .into_iter()
+    .collect();
+    if !REQUIRED_INDEXES.iter().all(|idx| indexes.contains(*idx)) {
+        return Ok(false);
+    }
+    let tl_cols: std::collections::HashSet<String> = super::db::column(
+        db,
+        "SELECT name FROM pragma_table_info('trunk_landings')",
+        [],
+    )?
+    .into_iter()
+    .collect();
+    if !tl_cols.contains("reverted_ord")
+        || !tl_cols.contains("reverted_intent")
+        || tl_cols.contains("spell_live")
+    {
+        return Ok(false);
+    }
+    let q_has_intent: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='intent')",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(q_has_intent)
+}
+
+/// Create any missing tables, columns, and indexes (`IF NOT EXISTS`) in one
+/// atomic transaction. Writes `PRAGMA user_version` only when `write_mark` is
+/// true (`Store::init`) so read-only opens never rewrite `user_version` (R-45).
 ///
 /// Cache tables like `trunk_landings` are populated solely by the single main
 /// reconciliation path (`store/reconcile.rs`), never seeded from legacy tables.
 pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
-    upgrade_old_trunk_landings(&tx)?;
+    upgrade_format2_preview_schema(&tx)?;
     tx.execute_batch(SCHEMA)?;
     if write_format {
         if let Some(existing) = meta_get(&tx, "format")? {
@@ -194,36 +278,56 @@ pub(super) fn ensure_schema(db: &Connection, write_format: bool) -> Result<()> {
         } else {
             meta_new(&tx, "format", FORMAT)?;
         }
+        tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     }
-    tx.execute_batch(&format!("PRAGMA user_version={}", schema_mark()))?;
     tx.commit()?;
     Ok(())
 }
 
-/// Transitional migration from the earlier format-2 `trunk_landings` layout
-/// (which lacked `step_no`): drop the old cache table and clear its watermark so
-/// `reconcile` rebuilds it from git history.
+/// Transitional migration for earlier format-2 layouts (`trunk_landings` with
+/// `spell_live` or without `reverted_intent`, and `queue` without `intent`):
+/// drop obsolete `trunk_landings` cache + watermarks so `reconcile` rebuilds it
+/// from git history, and add `queue.intent`.
 /// Deletion condition: remove once format bumps to 3 (or no earlier format-2
-/// preview databases remain).
-fn upgrade_old_trunk_landings(tx: &Connection) -> Result<()> {
-    let has_table: bool = tx.query_row(
+/// databases remain).
+fn upgrade_format2_preview_schema(tx: &Connection) -> Result<()> {
+    let has_tl: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trunk_landings')",
         [],
         |r| r.get(0),
     )?;
-    if !has_table {
-        return Ok(());
+    if has_tl {
+        let has_intent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trunk_landings') WHERE name='reverted_intent')",
+            [],
+            |r| r.get(0),
+        )?;
+        let has_spell: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trunk_landings') WHERE name='spell_live')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_intent || has_spell {
+            tx.execute_batch(
+                "DROP TABLE trunk_landings;
+                 DELETE FROM meta WHERE key IN ('trunk_main', 'trunk_step', 'trunk_guard');",
+            )?;
+        }
     }
-    let has_step_no: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trunk_landings') WHERE name='step_no')",
+    let has_queue: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='queue')",
         [],
         |r| r.get(0),
     )?;
-    if !has_step_no {
-        tx.execute_batch(
-            "DROP TABLE trunk_landings;
-             DELETE FROM meta WHERE key IN ('trunk_main', 'trunk_step');",
+    if has_queue {
+        let has_q_intent: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('queue') WHERE name='intent')",
+            [],
+            |r| r.get(0),
         )?;
+        if !has_q_intent {
+            tx.execute("ALTER TABLE queue ADD COLUMN intent TEXT", [])?;
+        }
     }
     Ok(())
 }

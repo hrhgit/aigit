@@ -24,7 +24,7 @@ pub use error::{Error, Result};
 pub use git::{
     ExistingEntry, Git, Ident, Located, Merge, MergeAsk, RefUpdate, TreeEdit, TreeEditor, TreeMode,
 };
-pub use message::trailers;
+pub use message::{CommitKind, CommitTrailers, trailers};
 pub use store::Store;
 
 /// Transitional format 1 -> 2 center database upgrade entry point.

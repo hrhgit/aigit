@@ -90,3 +90,92 @@ fn k11_old_binary_writes_without_trunk_landings_do_not_infinite_loop_on_revert()
     assert_eq!(view.json["changes"][0]["landing_count"], 0, "{}", view.out);
     assert_eq!(lab.git(&lab.repo(), &["rev-parse", MAIN]), lab.main());
 }
+
+/// R-23: `guard_landed_progress` must check `cur_main == cand` on both branches so
+/// a concurrent external rewrite of `refs/aigit/main` between `update_and_drop`
+/// and `record_main` during `Kind::Revert` never triggers false `reconcile` errors.
+#[test]
+fn r23_revert_guard_does_not_false_trigger_on_concurrent_external_rewrite() {
+    for (name, reader_before_rewrite) in [("r23-single", false), ("r23-reader", true)] {
+        let lab = Lab::new(name);
+        let (ch, _v1, l1) = land_line(&lab, "w1", 2, "two");
+        let tree_l1 = lab.git(&lab.repo(), &["rev-parse", &format!("{l1}^{{tree}}")]);
+        let other = lab.git(
+            &lab.repo(),
+            &["commit-tree", &tree_l1, "-p", &l1, "-m", "external rewrite"],
+        );
+        let pause_dir = lab.root.join("pause");
+        std::fs::create_dir_all(&pause_dir).unwrap();
+        let pause_env = format!("runner_landed={}", pause_dir.display());
+
+        let mut payload = json!({"protocol": 2, "op": "enqueue", "revert": l1});
+        let mut child = Command::new(AIGIT)
+            .current_dir(lab.repo())
+            .args(["request"])
+            .env("HOME", &lab.root)
+            .env("XDG_CONFIG_HOME", lab.root.join(".config"))
+            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("AIGIT_NO_RUNNER", "1")
+            .env("AIGIT_TEST_PAUSE", &pause_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.take().to_string().as_bytes())
+            .unwrap();
+
+        let arrived = pause_dir.join("reached");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !arrived.is_file() {
+            assert!(Instant::now() < deadline, "{name}: pause point not reached");
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if reader_before_rewrite {
+            // Concurrent reader settles the revert commit while main still points to `cand`.
+            let r = lab.request(json!({"op": "main"}));
+            assert_eq!(r.code, 0, "{name}: {}", r.out);
+        }
+        // External rewrite replaces `refs/aigit/main` with `other` (does not contain `cand`).
+        lab.git(&lab.repo(), &["update-ref", MAIN, &other]);
+        // Release the first pause, plus any second pause if `pass` retries the revert on `other`.
+        let go_path = pause_dir.join("go");
+        let wait_deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if !go_path.exists() {
+                let _ = std::fs::write(&go_path, "1");
+            }
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            assert!(Instant::now() < wait_deadline, "{name}: child timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "{name}: revert must not fail with false reconcile error: {stdout} {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let resp: Value = serde_json::from_str(&stdout).unwrap();
+        assert_ne!(resp["error"], "reconcile", "{name}: {resp}");
+        // Entry was never falsely marked `rejected/error` by `guard_landed_progress`.
+        let q = lab.request(json!({"op": "queue", "all": true}));
+        let rev_entry = q.json["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["kind"] == "revert")
+            .unwrap();
+        assert_ne!(rev_entry["reason"], "error", "{name}: {rev_entry}");
+        let view = lab.request(json!({"op": "changes", "ids": [ch]}));
+        assert_eq!(view.code, 0, "{name}: {}", view.out);
+    }
+}
