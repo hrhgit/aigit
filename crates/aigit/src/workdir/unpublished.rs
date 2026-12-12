@@ -92,6 +92,82 @@ fn count_changed_paths(git: &Git, a: &str, b: &str) -> Result<usize> {
     }
 }
 
+struct WalkResult {
+    commits: usize,
+    newest_own_tree: Option<String>,
+    oldest_parent: Option<String>,
+    crossed_catch_up_trunk: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_unpublished(
+    git: &Git,
+    head_info: CommitInfo,
+    base: &str,
+    main: &str,
+    published_head: Option<&str>,
+    published_tree: Option<&str>,
+    landed_heads: &HashSet<String>,
+) -> Result<WalkResult> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut result = WalkResult {
+        commits: 0,
+        newest_own_tree: None,
+        oldest_parent: None,
+        crossed_catch_up_trunk: None,
+    };
+    let mut pending_catch_up_trunk: Option<String> = None;
+    let mut cur = head_info.sha.clone();
+    let mut first_step = Some(head_info);
+
+    while seen.insert(cur.clone()) {
+        if cur == base
+            || cur == main
+            || git.is_ancestor(&cur, base)?
+            || (main != base && git.is_ancestor(&cur, main)?)
+        {
+            break;
+        }
+        if published_head.is_some_and(|ph| cur == ph || git.is_ancestor(&cur, ph).unwrap_or(false))
+            || landed_heads.contains(&cur)
+        {
+            break;
+        }
+        let info = match first_step.take() {
+            Some(i) => i,
+            None => git.commit_info(&cur)?,
+        };
+        if published_tree == Some(info.tree.as_str()) {
+            break;
+        }
+        if is_catch_up_merge(&info) {
+            if is_clean_catch_up_boundary(git, &info, base, main) {
+                break;
+            }
+            if result.newest_own_tree.is_some()
+                && pending_catch_up_trunk.is_none()
+                && let Some(p2) = info.parents.get(1)
+            {
+                pending_catch_up_trunk = Some(p2.clone());
+            }
+        } else {
+            result.commits += 1;
+            if result.newest_own_tree.is_none() {
+                result.newest_own_tree = Some(info.tree.clone());
+            }
+            if result.crossed_catch_up_trunk.is_none() && pending_catch_up_trunk.is_some() {
+                result.crossed_catch_up_trunk = pending_catch_up_trunk.clone();
+            }
+            result.oldest_parent = info.parents.first().cloned();
+        }
+        let Some(parent) = info.parents.first() else {
+            break;
+        };
+        cur = parent.clone();
+    }
+    Ok(result)
+}
+
 /// Compute how many local commits (and changed files in those commits) sit on
 /// `HEAD` relative to `base` and have not been published yet (or were committed
 /// after the open change's latest published version).
@@ -133,61 +209,27 @@ pub(super) fn detect(
     }
 
     let landed_heads = live_landed_heads_in_history(history, status);
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut commits = 0usize;
-    let mut newest_own_tree: Option<String> = None;
-    let mut oldest_parent: Option<String> = None;
-    let mut cur = head_info.sha.clone();
-    let mut first_step = Some(head_info);
-
-    while seen.insert(cur.clone()) {
-        if cur == base
-            || cur == main
-            || center.git.is_ancestor(&cur, base)?
-            || (main != base && center.git.is_ancestor(&cur, main)?)
-        {
-            break;
-        }
-        if published_head
-            .is_some_and(|ph| cur == ph || center.git.is_ancestor(&cur, ph).unwrap_or(false))
-            || landed_heads.contains(&cur)
-        {
-            break;
-        }
-        let info = match first_step.take() {
-            Some(i) => i,
-            None => center.git.commit_info(&cur)?,
-        };
-        if published_tree == Some(info.tree.as_str()) {
-            break;
-        }
-        if is_catch_up_merge(&info) {
-            if is_clean_catch_up_boundary(&center.git, &info, base, main) {
-                break;
-            }
-        } else {
-            commits += 1;
-            if newest_own_tree.is_none() {
-                newest_own_tree = Some(info.tree.clone());
-            }
-            oldest_parent = info.parents.first().cloned();
-        }
-        let Some(parent) = info.parents.first() else {
-            break;
-        };
-        cur = parent.clone();
-    }
-
-    if commits == 0 {
+    let walked = walk_unpublished(
+        &center.git,
+        head_info,
+        base,
+        main,
+        published_head,
+        published_tree,
+        &landed_heads,
+    )?;
+    if walked.commits == 0 {
         return Ok(Unpublished::default());
     }
-    let target_tree = newest_own_tree.unwrap_or_default();
-    let ref_tree = if open
+    let target_tree = walked.newest_own_tree.unwrap_or_default();
+    let ref_tree = if let Some(trunk) = walked.crossed_catch_up_trunk.as_deref() {
+        center.git.tree_of(trunk)?
+    } else if open
         && let Some(pt) = published_tree
         && published_base == Some(base)
     {
         pt.to_string()
-    } else if let Some(parent) = oldest_parent.as_deref() {
+    } else if let Some(parent) = walked.oldest_parent.as_deref() {
         center.git.tree_of(parent)?
     } else {
         center.git.empty_tree()?
@@ -196,5 +238,8 @@ pub(super) fn detect(
     if files == 0 {
         return Ok(Unpublished::default());
     }
-    Ok(Unpublished { commits, files })
+    Ok(Unpublished {
+        commits: walked.commits,
+        files,
+    })
 }
