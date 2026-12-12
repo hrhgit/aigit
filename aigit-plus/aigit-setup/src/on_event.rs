@@ -181,55 +181,13 @@ pub fn run_on_event(start: &Path) -> Result<()> {
 
     let mut failures = Vec::new();
     let mut generated_patterns: Vec<String> = Vec::new();
-    let scan = hosts::scan_all(
+    apply_hosts_to_dirs(
+        &git.data_dir,
         &dirs,
-        dirs.first().map(PathBuf::as_path),
         &resolved.dsh_profiles,
-        true,
+        &mut generated_patterns,
+        &mut failures,
     );
-    for (idx, dir_path) in dirs.iter().enumerate() {
-        for report in &scan {
-            let Some(probed) = &report.probe else {
-                continue;
-            };
-            if !report.host.supports_project() {
-                continue;
-            }
-            let Some(insp) = probed.per_dir.get(idx) else {
-                continue;
-            };
-            let host_name = insp.host.as_str();
-            if insp.is_ready(false) {
-                if insp.project_installed
-                    && let Some(pat) = insp.host.generated_pattern()
-                    && !generated_patterns
-                        .iter()
-                        .any(|p| generated::same_pattern(p, pat))
-                {
-                    generated_patterns.push(pat.to_string());
-                }
-                clear_alarm(&git.data_dir, dir_path, host_name);
-                continue;
-            }
-            match hosts::install_host(insp, Some(dir_path), dir_path, false) {
-                Ok(_) => {
-                    if let Some(pat) = insp.host.generated_pattern()
-                        && !generated_patterns
-                            .iter()
-                            .any(|p| generated::same_pattern(p, pat))
-                    {
-                        generated_patterns.push(pat.to_string());
-                    }
-                    clear_alarm(&git.data_dir, dir_path, host_name);
-                }
-                Err(e) => {
-                    let msg = format!("给新工作目录装 {host_name} hook 失败：{}", e.message);
-                    record_alarm(&git.data_dir, dir_path, host_name, msg.clone());
-                    failures.push(msg);
-                }
-            }
-        }
-    }
 
     if !generated_patterns.is_empty() {
         match generated::apply(&git, &generated_patterns) {
@@ -246,6 +204,58 @@ pub fn run_on_event(start: &Path) -> Result<()> {
         return err("host_hook_failed", failures.join("；"));
     }
     Ok(())
+}
+
+fn apply_hosts_to_dirs(
+    data_dir: &Path,
+    dirs: &[PathBuf],
+    dsh_profiles: &[String],
+    generated_patterns: &mut Vec<String>,
+    failures: &mut Vec<String>,
+) {
+    let scan = hosts::scan_all(dirs, dirs.first().map(PathBuf::as_path), dsh_profiles, true);
+    for (idx, dir_path) in dirs.iter().enumerate() {
+        for report in &scan {
+            let Some(probed) = &report.probe else {
+                continue;
+            };
+            if !report.host.supports_project() {
+                continue;
+            }
+            let Some(insp) = probed.per_dir.get(idx) else {
+                continue;
+            };
+            let host_name = insp.host.as_str();
+            if insp.is_ready(false) {
+                if insp.project_installed {
+                    push_host_generated(insp.host, generated_patterns);
+                }
+                clear_alarm(data_dir, dir_path, host_name);
+                continue;
+            }
+            match hosts::install_host(insp, Some(dir_path), dir_path, false) {
+                Ok(_) => {
+                    push_host_generated(insp.host, generated_patterns);
+                    clear_alarm(data_dir, dir_path, host_name);
+                }
+                Err(e) => {
+                    let msg = format!("给新工作目录装 {host_name} hook 失败：{}", e.message);
+                    record_alarm(data_dir, dir_path, host_name, msg.clone());
+                    failures.push(msg);
+                }
+            }
+        }
+    }
+}
+
+fn push_host_generated(host: hosts::Host, generated_patterns: &mut Vec<String>) {
+    if let Some(pat) = host.generated_pattern()
+        && !generated_patterns
+            .iter()
+            .any(|p| generated::same_pattern(p, pat))
+    {
+        generated_patterns.push(pat.to_string());
+    }
 }
 
 fn parse_dir_connected_events(input: &str) -> Vec<(String, Option<String>)> {

@@ -83,6 +83,26 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
   `hosts[]`（含 `dirs[]`、`missing_dirs[]`）、`versions`、`problems[]`、`dir_hook_registered`、
   `generated`（含 `ok`、`expected`、`missing`）、`host_summary`、`notices`。
 
+## 性能（多工作目录）
+
+仓库连着几十个工作目录时，`aigit setup --check`、重跑 `aigit setup` 和 `--dry-run` 经统一批量扫描（`hosts::scan_all`）避免随目录数线性叠加宿主子进程：
+
+- **每家宿主全局只问一次**：程序探测（`PATH`）、插件包定位、源包文件内容（`agy`）、以及各家宿主全局列表（`claude plugin list --json`、`agy plugin list --json`、`codex plugin list --json`、`dsh` 的 `package.json`）在单次运行里各只做一次，四家宿主之间并行探查。
+- **复用一次扫描结果**：`--check` 的宿主明细、`aigit.generated` 核查与末尾 `host_summary` 共用同一份扫描结果；`setup` 幂等重跑与 `--dry-run` 不重查宿主，仅当有目录实际执行了宿主安装时才增量刷新改动过的目录。
+- **逐目录并行与只读约束**：`agy` 逐目录检查仅做本地文件比对（0 子进程）；`claude` 命中首次 `plugin list --json` 返回的已登记项目集合且本地 `.claude/settings.json` 启用（无 `settings.local.json` 覆盖）时直接复用，未命中或需要复核的目录经 `aigit-plugin-kit::util::for_each_parallel`（默认并发上限 `MAX_WORKERS = 8`）并行检查并保持原有输出顺序；`--check` 与无改动的目录不起任何写子进程；插件状态与版本探查同步并行。
+
+实测（隔离仓库建 N 个工作目录，4 家假宿主，原始脚本与数据不在仓库内）：
+
+| 场景（N = 80 目录） | 改前耗时（宿主子进程数） | 改后耗时（宿主子进程数） | 加速 |
+|---|---|---|---|
+| 模拟真实宿主 CLI（0 ms 注入，`--check`） | 5,979 ms（claude 160、agy 160、codex 2） | 112 ms（claude 1、agy 1、codex 1） | 53.2× |
+| 模拟真实宿主 CLI（0 ms 注入，重跑 `setup`） | 6,375 ms（claude 161、agy 161、codex 2） | 112 ms（claude 1、agy 1、codex 1） | 56.8× |
+| 真实宿主延迟 1/10（50/20/10 ms，`--check`） | 17,616 ms（claude 160、agy 160、codex 2） | 171 ms（claude 1、agy 1、codex 1） | 103.0× |
+| 真实宿主延迟 1/10（50/20/10 ms，重跑 `setup`） | 22,173 ms（claude 161、agy 161、codex 2） | 165 ms（claude 1、agy 1、codex 1） | 134.2× |
+| 最坏逐目录回退（50/20/10 ms，`--check`） | 13,252 ms（claude 160、agy 160、codex 2） | 683 ms（claude 80 并发、agy 1、codex 1） | 19.4× |
+
+本机单次真实宿主 `plugin list --json` 实测耗时：`claude` 约 525 ms、`agy` 约 200 ms、`codex` 约 116 ms（`dsh` 直接读文件、0 子进程）。优化后剩下的墙钟耗时主要是 1 次 `claude plugin list --json` 与固定 O(1) 的 `aigit`/插件只读探查，不再随目录数增长。
+
 ## 配置与测试
 
 配置均存在本地 git 配置（`--local`），均有默认值：`aigit-setup.role`（`local`）、
@@ -90,4 +110,4 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit-setup.generated`（自动记录本程序写入 `aigit.generated` 的条目）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`）。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`scale.rs`）。
