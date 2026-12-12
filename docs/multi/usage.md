@@ -11,7 +11,7 @@
 | 把一个已经在用 aigit 的仓库接上远端 | `aigit multi install <远端>` | 已做 |
 | 只共用主干，在做的内容不上远端 | `aigit multi install <远端> --main-only`（`plugins.md`） | 已做 |
 | 退出 | `aigit multi uninstall` | 已做 |
-| 放远端的地方 | 没有命令：GitHub 建私有仓库，或服务器上 `git init --bare`，上面不装 aigit | — |
+| 放远端的地方 | 没有命令：GitHub 建私有仓库，或服务器上 `git init --bare --initial-branch=main`（不带的话 `HEAD` 指向 `master`，别的机器 `git clone` 下来是空的 `master`），上面不装 aigit | — |
 | 新机器加入 / 系统服务 / 通知程序 | `aigit setup --remote`、`install --service`、`aigit-multi wait` | 还没做 |
 
 `aigit multi install <远端>` 里的 `<远端>` 是 git 远端名（传 URL 且未配置该远端时报 `usage`）。按五步执行，报错均带步骤号并停在当步，不悄悄降级；重跑幂等补齐；`--dry-run` 不写任何引用或配置，JSON 带 `changed: false`：
