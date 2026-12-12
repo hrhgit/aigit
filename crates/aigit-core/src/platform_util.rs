@@ -64,7 +64,13 @@ pub fn spawn_detached(exe: &Path, args: &[&str], cwd: &Path, log: &Path) -> io::
         .env_remove("AIGIT_IN_PLUGIN_STATUS")
         .env_remove(crate::platform_locks::ENV);
     platform::detach_command(&mut cmd);
-    cmd.spawn().map(|_| ())
+    let mut child = cmd.spawn()?;
+    // Reap it when it ends: a long-lived caller (`aigit request --stream`) would
+    // otherwise collect zombies; a short-lived one exits first and init reaps it.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 /// Kill a child started with `own_group`, together with what it started.

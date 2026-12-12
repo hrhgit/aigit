@@ -125,3 +125,50 @@ fn process_alive_tracks_current_and_exited_child() {
     let _ = child.wait();
     assert!(!platform::process_alive(pid));
 }
+
+/// Children of this process that are zombies, read from `/proc` (empty where there is none).
+fn zombie_children() -> Vec<String> {
+    let me = std::process::id();
+    let Ok(tasks) = fs::read_dir(format!("/proc/{me}/task")) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for t in tasks.flatten() {
+        let kids = fs::read_to_string(t.path().join("children")).unwrap_or_default();
+        for pid in kids.split_whitespace() {
+            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            let state = stat.rsplit(") ").next().and_then(|s| s.split(' ').next());
+            if state == Some("Z") {
+                out.push(pid.to_string());
+            }
+        }
+    }
+    out
+}
+
+// A long-lived caller (`aigit request --stream`) starts background programs with
+// `spawn_detached`: each one is reaped when it ends, none is left a zombie.
+#[test]
+fn spawn_detached_leaves_no_zombie() {
+    let dir = std::env::temp_dir().join(format!("aigit-detached-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let git = std::path::Path::new("git");
+    for _ in 0..3 {
+        platform::spawn_detached(git, &["--version"], &dir, &dir.join("log")).unwrap();
+    }
+    let start = Instant::now();
+    let done = || {
+        let log = fs::read_to_string(dir.join("log")).unwrap_or_default();
+        log.matches("git version").count() == 3
+    };
+    while !done() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(done(), "the three programs did not run");
+    std::thread::sleep(Duration::from_millis(200));
+    while !zombie_children().is_empty() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(zombie_children(), Vec::<String>::new());
+    let _ = fs::remove_dir_all(&dir);
+}

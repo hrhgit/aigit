@@ -150,7 +150,13 @@ pub fn spawn_detached(
         .stdout(out)
         .envs(envs.iter().copied());
     imp::detach(&mut cmd);
-    cmd.spawn().map(|child| child.id())
+    let mut child = cmd.spawn()?;
+    let id = child.id();
+    // 子进程结束时回收：常驻的调用方不回收会攒下僵尸；短命的先退出，由 init 回收。
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(id)
 }
 
 /// 独立成组的子进程：Unix 上自成进程组（`process_group(0)`），Windows 上放进 Job Object
