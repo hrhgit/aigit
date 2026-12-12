@@ -198,9 +198,11 @@ fn part_mode_runs_only_affected_blocks_and_full_on_global_or_unmatched() {
     lab.git(&lab.repo(), &["config", "aigit-test.block.b.paths", "b/**"]);
     lab.git(&lab.repo(), &["config", "aigit-test.global", "global.cfg"]);
 
-    // Baseline run (first time -> full).
+    // Baseline run: the full suite as always, and in `part` mode each named
+    // block once too, since a block's result rests on its own run.
     assert_eq!(lab.test_run(false)["passed"], true);
-    assert_eq!(fs::read_to_string(&log).unwrap(), "all\n");
+    assert_eq!(fs::read_to_string(&log).unwrap(), "all\nblock-a\nblock-b\n");
+    fs::write(&log, "all\n").unwrap();
 
     let w = lab.connect("w1");
 

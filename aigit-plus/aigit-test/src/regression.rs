@@ -166,17 +166,20 @@ pub struct PassingReportPlan {
 /// Plan updates for a passing run's JUnit report without mutating `state.db`
 /// or calling `aigit agent tell` yet. Bisect probes (when batched landings
 /// hid the culprit) run here while leaving `test_cases` and `gone_alarms`
-/// untouched until the whole round commits atomically.
+/// untouched until the whole round commits atomically. With `judge_gone`
+/// off (the unit was redefined) the report only becomes the new baseline:
+/// tests that went with the old definition are no landing's doing.
 pub fn plan_passing_report(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
     prev_passed_commit: Option<&str>,
     main_commit: &str,
     curr: Vec<TestCase>,
+    judge_gone: bool,
 ) -> Result<PassingReportPlan> {
     let prev = ctx.db.list_test_cases(&unit.key)?;
     let diff = diff_cases(&prev, &curr);
-    let gone = if diff.has_regression() {
+    let gone = if judge_gone && diff.has_regression() {
         let culprit = find_gone_culprit(
             ctx,
             unit,

@@ -130,6 +130,10 @@ CREATE TABLE IF NOT EXISTS uncovered (
     since INTEGER NOT NULL,
     PRIMARY KEY (block_key, path)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS unit_defs (
+    block_key TEXT PRIMARY KEY,
+    def TEXT NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS pending_tells (
     target_dir TEXT NOT NULL,
     tell_key TEXT NOT NULL,
@@ -184,11 +188,15 @@ pub fn inspect_existing_format(
     conn: &Connection,
     db_path: &Path,
 ) -> std::result::Result<bool, SchemaError> {
-    let has_meta: bool = conn
+    // One statement, one snapshot: read apart, a schema committed by another
+    // opener in between looked like tables without `meta`, an old format.
+    // `meta` and its format row are only ever created in one transaction.
+    let (has_meta, any_table): (bool, bool) = conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'), \
+                    EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
             [],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(SchemaError::Sql)?;
     if has_meta {
@@ -201,13 +209,6 @@ pub fn inspect_existing_format(
         check_format(db_path, format.as_deref()).map_err(SchemaError::Format)?;
         return Ok(true);
     }
-    let any_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(SchemaError::Sql)?;
     if any_table {
         check_format(db_path, None).map_err(SchemaError::Format)?;
     }
@@ -318,9 +319,17 @@ mod tests {
         dir
     }
 
+    /// Many openers race on one brand-new file, again and again: none of them
+    /// may take the schema another one is committing for an old format.
     #[test]
     fn fresh_db_writes_format_and_handles_concurrent_open() {
-        let dir = temp_dir("concurrent-fresh");
+        for round in 0..20 {
+            concurrent_fresh_open(&format!("concurrent-fresh-{round}"));
+        }
+    }
+
+    fn concurrent_fresh_open(tag: &str) {
+        let dir = temp_dir(tag);
         let barrier = Arc::new(Barrier::new(6));
         std::thread::scope(|s| {
             let mut handles = Vec::new();

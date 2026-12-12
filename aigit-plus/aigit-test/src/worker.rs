@@ -4,6 +4,7 @@
 use crate::config::{Config, Mode};
 use crate::deliver;
 use crate::engine::{self, RunOpts, RunReport};
+use crate::evidence;
 use crate::git::Repo;
 use crate::round_commit;
 use crate::state::{StateDb, WorkerLock, is_worker_locked};
@@ -52,7 +53,7 @@ pub fn spawn_worker(repo: &Repo) -> Result<()> {
 }
 
 /// What there is to test now: the configuration, main and the state, when
-/// testing is on and main is not the commit tested last.
+/// testing is on and a round is due (main is new, or the configuration changed).
 fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
     let config = Config::load(repo)?;
     if !config.is_active() {
@@ -62,7 +63,7 @@ fn untested(repo: &Repo) -> Result<Option<(Config, String, StateDb)>> {
         return Ok(None);
     };
     let db = StateDb::open(&repo.state_dir)?;
-    if db.get_meta("last_tested")?.as_deref() == Some(main.as_str()) {
+    if !evidence::round_due(&db, &config, &main)? {
         return Ok(None);
     }
     Ok(Some((config, main, db)))
@@ -79,14 +80,15 @@ fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
     let Some(main) = repo.main_commit()? else {
         return Ok(None);
     };
-    let (last_tested, has_pending) = match StateDb::open_if_exists(&repo.state_dir)? {
-        Some(db) => (
-            db.get_meta("last_tested")?,
-            deliver::has_pending_tells(&db)? || round_commit::has_pending_note(&db)?,
-        ),
-        None => (None, false),
+    let due = match StateDb::open_if_exists(&repo.state_dir)? {
+        Some(db) => {
+            deliver::has_pending_tells(&db)?
+                || round_commit::has_pending_note(&db)?
+                || evidence::round_due(&db, &config, &main)?
+        }
+        None => true,
     };
-    Ok((has_pending || last_tested.as_deref() != Some(main.as_str())).then_some(main))
+    Ok(due.then_some(main))
 }
 
 /// If a previous worker crashed or was killed mid-command, terminate its

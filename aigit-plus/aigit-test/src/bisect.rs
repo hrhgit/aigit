@@ -18,7 +18,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// directory, what counts as passing); the package version is in it too.
 /// `v2`: up to `v1`, `AIGIT_DIR` reached test commands and made them fail.
 /// `v3`: auto-block dependency sets and missing-file presence enter cache keys.
-pub const CACHE_VERSION: &str = concat!("v3/", env!("CARGO_PKG_VERSION"));
+/// `v4`: the unit's definition (`evidence::unit_def`) enters the key, so a
+/// result is reused only under the definition it was made with.
+pub const CACHE_VERSION: &str = concat!("v4/", env!("CARGO_PKG_VERSION"));
 
 pub struct EvalCtx<'a> {
     pub repo: &'a Repo,
@@ -121,7 +123,8 @@ impl<'a> EvalCtx<'a> {
     /// dependencies (`paths ∪ globals ∪ read_sets ∪ graph`) plus `missing` presence.
     pub fn cache_key(&mut self, unit: &TestUnit, commit: &str) -> Result<String> {
         let mut buf = Vec::new();
-        for field in [CACHE_VERSION, &unit.key, &unit.cmd] {
+        let def = crate::evidence::unit_def(self.config, unit);
+        for field in [CACHE_VERSION, &def, &unit.key, &unit.cmd] {
             push_field(&mut buf, field);
         }
         if !unit.report.is_empty() {

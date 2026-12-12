@@ -9,6 +9,8 @@ pub mod config;
 pub mod coverage;
 pub mod deliver;
 pub mod engine;
+pub mod evidence;
+mod failed;
 pub mod git;
 pub mod glob;
 pub mod gone_store;

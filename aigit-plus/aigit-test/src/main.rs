@@ -154,7 +154,9 @@ fn render_run_text(r: &RunReport) -> String {
         if u.cached {
             line.push_str("（复用结果）");
         }
-        if u.timed_out {
+        if u.unverified {
+            line.push_str("（复核超时，待复核；旧失败仍记在原提交上）");
+        } else if u.timed_out {
             line.push_str("（超时）");
         }
         if let Some(c) = &u.culprit {

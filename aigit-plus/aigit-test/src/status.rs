@@ -37,6 +37,10 @@ pub struct FailureInfo {
     pub updated_at: i64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub failed_tests: Vec<String>,
+    /// Not confirmed on the last tested main (its recheck timed out, or a
+    /// suite-only round left it alone): the next `part` round checks it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -202,6 +206,7 @@ fn collect_block_items(
     held: &mut Vec<HeldInfo>,
     alarms: &mut Vec<AlarmInfo>,
 ) -> Result<()> {
+    let unverified = crate::evidence::unverified(db)?;
     for b in db.list_blocks()? {
         if !config.has_unit_key(&b.block_key) {
             continue;
@@ -224,6 +229,7 @@ fn collect_block_items(
                 output_tail: b.output_tail.clone(),
                 updated_at: b.updated_at,
                 failed_tests: b.failed_tests.clone(),
+                unverified: unverified.contains(&b.block_key),
             });
         }
         if let Some(text) = b.held_text {
@@ -409,6 +415,9 @@ pub fn render_text(s: &StatusReport) -> String {
         }
         if f.subsequent_failures > 0 {
             row.push_str(&format!("，之后又测了 {} 次仍失败", f.subsequent_failures));
+        }
+        if f.unverified {
+            row.push_str("，待复核（没在最近测的主干上确认，下一轮 part 测试会再核实）");
         }
         if !f.failed_tests.is_empty() {
             let preview: Vec<&str> = f.failed_tests.iter().take(5).map(String::as_str).collect();

@@ -1,23 +1,23 @@
-//! Commit testing orchestration: runs selected units sequentially, tracks
-//! per-block pass/fail/flaky state, triggers bisect on new failures, commits
-//! each round atomically to `state.db`, flushes durable agent notifications,
-//! and appends git notes.
+//! Commit testing orchestration: picks the units a round runs (selected by
+//! the changes plus what lacks evidence, see `evidence`), runs them in turn,
+//! tracks per-block pass/fail/flaky state, commits each round atomically to
+//! `state.db`, flushes durable agent notifications, and appends git notes.
 
 use crate::Result;
 use crate::auto;
-use crate::bisect::{BisectResult, EvalCtx, ReadsOutcome, bisect_unit};
+use crate::bisect::{EvalCtx, ReadsOutcome};
 use crate::config::{Config, TestUnit};
 use crate::coverage;
-use crate::deliver::{self, PendingBlock};
+use crate::deliver;
+use crate::evidence::{Evidence, META_PART_TESTED};
+use crate::failed;
 use crate::git::Repo;
 use crate::notify;
 pub use crate::notify::describe_problem;
 use crate::regression;
 use crate::round_commit::{
     ReadUpdate, RoundPlan, commit_round, finalize_round, flush_pending_note, mark_passed_record,
-    maybe_set_alarm,
 };
-use crate::runner::RunOutcome;
 use crate::state::{BlockRecord, StateDb};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,6 +33,9 @@ pub struct UnitSummary {
     pub failed_tests: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub report_error: Option<String>,
+    /// A recheck of a known failure that concluded nothing (timed out).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unverified: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +58,17 @@ pub struct RunOpts {
     pub fresh: bool,
 }
 
+/// What one round starts from: the records before it and the main it tests.
+pub(crate) struct RoundBase {
+    pub existing: BTreeMap<String, BlockRecord>,
+    /// Records of units no longer configured.
+    pub pruned_keys: BTreeSet<String>,
+    pub main: String,
+    pub is_new_commit: bool,
+    /// `--all` / `mode=all` with named blocks: only the suite command is verified.
+    pub suite_only: bool,
+}
+
 /// Evaluate `main_commit` according to `config` (or full suite when `force_all`),
 /// commit state and pending notifications atomically, deliver agent tells,
 /// check block coverage, and append a git note.
@@ -68,67 +82,68 @@ pub fn test_commit(
     flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
     let last_tested = db.get_meta("last_tested")?;
-    let is_new_commit = last_tested.as_deref() != Some(main_commit);
-
+    // `part` selects against the last round that settled every named block.
+    let part_tested = db
+        .get_meta(META_PART_TESTED)?
+        .or_else(|| last_tested.clone());
     let existing: BTreeMap<String, BlockRecord> = db
         .list_blocks()?
         .into_iter()
         .map(|b| (b.block_key.clone(), b))
         .collect();
-    let pruned_keys: BTreeSet<String> = existing
+    let pruned_keys = existing
         .keys()
         .filter(|k| !config.has_unit_key(k))
         .cloned()
         .collect();
+    let base = RoundBase {
+        existing,
+        pruned_keys,
+        main: main_commit.to_string(),
+        is_new_commit: last_tested.as_deref() != Some(main_commit),
+        suite_only: config.suite_only(opts.force_all),
+    };
 
+    let mut ev = Evidence::load(db, config)?;
     let mut ctx = EvalCtx::new(repo, db, config, main_commit);
     ctx.fresh = opts.fresh;
-    let (units, clean_refresh, cold_start) = auto::select_units(
+    let (mut units, clean_refresh, cold_start) = auto::select_units(
         &mut ctx,
-        &existing,
-        last_tested.as_deref(),
+        &base.existing,
+        part_tested.as_deref(),
         main_commit,
         opts,
+    )?;
+    ev.plan(
+        repo,
+        config,
+        &base.existing,
+        &mut units,
+        main_commit,
+        opts.force_all,
     )?;
     if clean_refresh {
         repo.clean_test_dir(&config.dir)?;
         ctx.fresh = true;
         ctx.clean = true;
     }
-    let told = mark_checking_if_new(repo, &existing, is_new_commit);
-    let mut round = match run_units(
-        &mut ctx,
-        &units,
-        &existing,
-        &pruned_keys,
-        main_commit,
-        is_new_commit,
-    ) {
+    let told = mark_checking_if_new(repo, &base.existing, base.is_new_commit);
+    let mut round = match run_units(&mut ctx, &mut ev, &base, &mut units) {
         Ok(res) => res,
         Err(e) => {
             deliver::release_checking_on_error(repo, db, config, &told, last_tested.as_deref());
             return Err(e);
         }
     };
-    finalize_round(
-        repo,
-        config,
-        &existing,
-        &pruned_keys,
-        &units,
-        &told,
-        main_commit,
-        is_new_commit,
-        &mut round,
-    );
+    finalize_round(repo, config, &base, &units, &told, &mut round);
+    round.config_def = ev.config_def();
     round.refresh_update = plan_refresh(
         &mut ctx,
-        &existing,
+        &base,
         &round,
         clean_refresh,
         opts.fresh,
         cold_start,
-        is_new_commit,
     )?;
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
     commit_round(db, &round, main_commit, gone_cutoff)?;
@@ -175,12 +190,11 @@ fn finish_report(
 
 fn plan_refresh(
     ctx: &mut EvalCtx<'_>,
-    existing: &BTreeMap<String, BlockRecord>,
+    base: &RoundBase,
     round: &RoundPlan,
     clean_refresh: bool,
     manual_fresh: bool,
     cold_start: bool,
-    is_new_commit: bool,
 ) -> Result<auto::RefreshUpdate> {
     let recorded_keys: BTreeSet<String> = round
         .read_updates
@@ -194,13 +208,13 @@ fn plan_refresh(
     auto::plan_refresh_update(
         ctx.db,
         ctx.config,
-        existing,
+        &base.existing,
         &round.upserts,
         &recorded_keys,
         clean_refresh,
         manual_fresh,
         cold_start,
-        is_new_commit,
+        base.is_new_commit,
         readfs_ok,
     )
 }
@@ -226,88 +240,113 @@ fn mark_checking_if_new(
     told
 }
 
-struct FailedEval {
-    rec: BlockRecord,
-    summary: UnitSummary,
-    delivery: Option<(String, PendingBlock)>,
-}
-
-/// Evaluate `units` on `main_commit` without mutating `block_state`,
-/// `test_cases`, or `gone_alarms` in SQLite.
+/// Evaluate `units` (and in `part` mode, after a passing `@all`, the named
+/// failures it did not test) on main without writing `block_state`,
+/// `test_cases` or `gone_alarms`; everything is staged in the returned plan.
 fn run_units(
     ctx: &mut EvalCtx<'_>,
-    units: &[TestUnit],
-    existing: &BTreeMap<String, BlockRecord>,
-    pruned_keys: &BTreeSet<String>,
-    main_commit: &str,
-    is_new_commit: bool,
+    ev: &mut Evidence,
+    base: &RoundBase,
+    units: &mut Vec<TestUnit>,
 ) -> Result<RoundPlan> {
     let mut round = RoundPlan::default();
-    for unit in units {
-        let eval = ctx.eval(unit, main_commit, "testing", true)?;
-        stage_read_update(
-            &mut round.read_updates,
-            unit,
-            ctx.config.auto_blocks,
-            eval.outcome.passed,
-            ctx.fresh,
-            eval.reads,
-        );
-        let prev = existing
-            .get(&unit.key)
-            .cloned()
-            .unwrap_or_else(|| BlockRecord::new_ok(unit.key.clone(), unit.name.clone()));
-        let main_report_error = eval.outcome.report_error.clone();
-        if eval.outcome.passed {
-            round.full_cmd_passed |= unit.key == "@all";
-            let prev_cases = prev
-                .cases_commit
-                .clone()
-                .or_else(|| prev.last_passed_commit.clone());
-            let (fresh, was_told) =
-                mark_passed_record(prev, main_commit, Some(main_report_error.clone()));
-            round.changed_dirs.extend(was_told);
-            round.upserts.insert(unit.key.clone(), fresh);
-            if let Some(cases) = eval.outcome.test_cases {
-                let rp = regression::plan_passing_report(
-                    ctx,
-                    unit,
-                    prev_cases.as_deref(),
-                    main_commit,
-                    cases,
-                )?;
-                round.passing_reports.push(rp);
-            }
-            round.summaries.push(UnitSummary {
-                block: unit.name.clone(),
-                state: "pass".to_string(),
-                cached: eval.cached,
-                timed_out: false,
-                culprit: None,
-                failed_tests: Vec::new(),
-                report_error: main_report_error,
-            });
-        } else {
-            let failed = eval_failed_unit(
-                ctx,
-                unit,
-                prev,
-                existing,
-                pruned_keys,
-                main_commit,
-                is_new_commit,
-                eval.cached,
-                eval.outcome,
-            )?;
-            if let Some((target, nb)) = failed.delivery {
-                round.changed_dirs.insert(target.clone());
-                round.new_blocks.entry(target).or_default().push(nb);
-            }
-            round.upserts.insert(unit.key.clone(), failed.rec);
-            round.summaries.push(failed.summary);
+    for unit in units.iter() {
+        eval_unit(ctx, ev, base, unit, &mut round)?;
+    }
+    if round.full_cmd_passed && !base.suite_only {
+        let extra = ev.after_suite_pass(ctx.config, &base.existing, units);
+        for unit in &extra {
+            eval_unit(ctx, ev, base, unit, &mut round)?;
         }
+        units.extend(extra);
     }
     Ok(round)
+}
+
+/// Evaluate one unit and stage its record, reads, report and delivery.
+fn eval_unit(
+    ctx: &mut EvalCtx<'_>,
+    ev: &Evidence,
+    base: &RoundBase,
+    unit: &TestUnit,
+    round: &mut RoundPlan,
+) -> Result<()> {
+    let eval = ctx.eval(unit, &base.main, "testing", true)?;
+    let mut prev = base
+        .existing
+        .get(&unit.key)
+        .cloned()
+        .unwrap_or_else(|| BlockRecord::new_ok(unit.key.clone(), unit.name.clone()));
+    let report_error = eval.outcome.report_error.clone();
+    if ev.rechecks.contains(&unit.key) && eval.outcome.timed_out {
+        // A recheck that timed out concludes nothing: the record stays as it
+        // was, and the time-out is not kept, so the next round runs it again.
+        let _ = ctx.db.delete_cache(&ctx.cache_key(unit, &base.main)?);
+        round.unverified.insert(unit.key.clone());
+        let mut summary = failed::summary_from(&prev, eval.cached, report_error);
+        (summary.timed_out, summary.unverified) = (true, true);
+        round.summaries.push(summary);
+        return Ok(());
+    }
+    let passed = eval.outcome.passed;
+    let (auto_blocks, fresh) = (ctx.config.auto_blocks, ctx.fresh);
+    stage_read_update(
+        &mut round.read_updates,
+        unit,
+        auto_blocks,
+        passed,
+        fresh,
+        eval.reads,
+    );
+    if let Some(def) = ev.def(&unit.key) {
+        round.defs.insert(unit.key.clone(), def.clone());
+    }
+    // Results of an earlier definition are no baseline for this one.
+    let redefined = ev.redefined(&unit.key);
+    if redefined {
+        (prev.last_passed_commit, prev.cases_commit) = (None, None);
+    }
+    if !passed {
+        let failed = failed::eval_failed_unit(ctx, base, unit, prev, eval.cached, eval.outcome)?;
+        if let Some((target, nb)) = failed.delivery {
+            round.changed_dirs.insert(target.clone());
+            round.new_blocks.entry(target).or_default().push(nb);
+        }
+        round.upserts.insert(unit.key.clone(), failed.rec);
+        round.summaries.push(failed.summary);
+        return Ok(());
+    }
+    round.full_cmd_passed |= unit.key == "@all";
+    let prev_cases = prev
+        .cases_commit
+        .clone()
+        .or_else(|| prev.last_passed_commit.clone());
+    let (fresh_rec, was_told) = mark_passed_record(prev, &base.main, Some(report_error.clone()));
+    round.changed_dirs.extend(was_told);
+    round.upserts.insert(unit.key.clone(), fresh_rec);
+    if let Some(cases) = eval.outcome.test_cases {
+        let judge_gone = !redefined;
+        let rp = regression::plan_passing_report(
+            ctx,
+            unit,
+            prev_cases.as_deref(),
+            &base.main,
+            cases,
+            judge_gone,
+        )?;
+        round.passing_reports.push(rp);
+    }
+    round.summaries.push(UnitSummary {
+        block: unit.name.clone(),
+        state: "pass".to_string(),
+        cached: eval.cached,
+        timed_out: false,
+        culprit: None,
+        failed_tests: Vec::new(),
+        report_error,
+        unverified: false,
+    });
+    Ok(())
 }
 
 fn stage_read_update(
@@ -329,246 +368,4 @@ fn stage_read_update(
         }
         _ => {}
     }
-}
-
-/// Evaluate a failed unit: continue an existing failure, or bisect a new
-/// (or previously `flaky`) failure to pinpoint its culprit and stage delivery.
-#[allow(clippy::too_many_arguments)]
-fn eval_failed_unit(
-    ctx: &mut EvalCtx<'_>,
-    unit: &TestUnit,
-    mut rec: BlockRecord,
-    existing: &BTreeMap<String, BlockRecord>,
-    pruned_keys: &BTreeSet<String>,
-    main_commit: &str,
-    is_new_commit: bool,
-    cached: bool,
-    outcome: RunOutcome,
-) -> Result<FailedEval> {
-    let main_report_error = outcome.report_error.clone();
-    rec.last_tested_commit = Some(main_commit.to_string());
-    rec.updated_at = crate::now();
-    if !outcome.timed_out {
-        rec.set_report_error(main_report_error.clone());
-    }
-    let failed_from = |o: &RunOutcome| -> Result<(Vec<String>, Vec<String>)> {
-        match o.test_cases.as_deref() {
-            Some(cases) => regression::failed_tests_for_run(ctx.db, &unit.key, cases),
-            None => Ok((Vec::new(), Vec::new())),
-        }
-    };
-    if rec.state == "failing" {
-        let delivery = continue_failing(ctx, &mut rec, is_new_commit, outcome, failed_from)?;
-        let summary = summary_from(&rec, cached, main_report_error);
-        return Ok(FailedEval {
-            rec,
-            summary,
-            delivery,
-        });
-    }
-
-    // Newly failing, or previously `flaky` (re-check so a later deterministic
-    // failure promotes to `failing` instead of staying hidden behind `flaky`).
-    let prev_flaky_since = (rec.state == "flaky")
-        .then(|| rec.first_failed_commit.clone())
-        .flatten();
-    let Some(last_good) = rec.last_passed_commit.clone() else {
-        let (failed_tests, failed_files) = failed_from(&outcome)?;
-        start_failing(
-            &mut rec,
-            "failing",
-            main_commit,
-            None,
-            outcome,
-            failed_tests,
-            failed_files,
-        );
-        let summary = summary_from(&rec, cached, main_report_error);
-        return Ok(FailedEval {
-            rec,
-            summary,
-            delivery: None,
-        });
-    };
-    let bisected = bisect_unit(ctx, unit, &last_good, main_commit)?;
-    let (summary, delivery) = apply_bisect_result(
-        ctx,
-        unit,
-        &mut rec,
-        existing,
-        pruned_keys,
-        last_good,
-        prev_flaky_since.as_deref(),
-        main_commit,
-        cached,
-        main_report_error,
-        outcome,
-        bisected,
-        failed_from,
-    )?;
-    Ok(FailedEval {
-        rec,
-        summary,
-        delivery,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_bisect_result<F>(
-    ctx: &EvalCtx<'_>,
-    unit: &TestUnit,
-    rec: &mut BlockRecord,
-    existing: &BTreeMap<String, BlockRecord>,
-    pruned_keys: &BTreeSet<String>,
-    last_good: String,
-    prev_flaky_since: Option<&str>,
-    main_commit: &str,
-    cached: bool,
-    main_report_error: Option<String>,
-    main_outcome: RunOutcome,
-    bisected: BisectResult,
-    failed_from: F,
-) -> Result<(UnitSummary, Option<(String, PendingBlock)>)>
-where
-    F: Fn(&RunOutcome) -> Result<(Vec<String>, Vec<String>)>,
-{
-    match bisected {
-        BisectResult::Flaky => {
-            let since = prev_flaky_since.unwrap_or(main_commit);
-            start_failing(
-                rec,
-                "flaky",
-                since,
-                Some(last_good),
-                main_outcome,
-                Vec::new(),
-                Vec::new(),
-            );
-            (rec.culprit_commit, rec.culprit_change, rec.culprit_dir) = (None, None, None);
-            rec.culprit_external = false;
-            (rec.alarm_text, rec.alarm_since) = (None, None);
-            rec.clear_held();
-            Ok((summary_from(rec, cached, main_report_error), None))
-        }
-        BisectResult::HistoryRewritten => {
-            let (failed_tests, failed_files) = failed_from(&main_outcome)?;
-            start_failing(
-                rec,
-                "failing",
-                main_commit,
-                Some(last_good),
-                main_outcome,
-                failed_tests,
-                failed_files,
-            );
-            rec.culprit_commit = None;
-            Ok((summary_from(rec, cached, main_report_error), None))
-        }
-        BisectResult::Culprit { commit, outcome } => {
-            let (failed_tests, failed_files) = failed_from(&outcome)?;
-            if unit.key == "@all" && tracked_by_named_block(existing, pruned_keys, &commit) {
-                // Keep `@all` out of `failing` in `block_state` so it will not
-                // linger in `part` mode, while still reporting `failing` for this run.
-                let summary = UnitSummary {
-                    block: unit.name.clone(),
-                    state: "failing".to_string(),
-                    cached,
-                    timed_out: outcome.timed_out,
-                    culprit: Some(commit),
-                    failed_tests,
-                    report_error: main_report_error,
-                };
-                return Ok((summary, None));
-            }
-            start_failing(
-                rec,
-                "failing",
-                &commit,
-                Some(last_good),
-                outcome,
-                failed_tests,
-                failed_files,
-            );
-            rec.culprit_commit = Some(commit.clone());
-            let delivery = deliver::stage_failure_delivery(ctx.repo, ctx.config, rec, &commit);
-            Ok((summary_from(rec, cached, main_report_error), delivery))
-        }
-    }
-}
-
-fn continue_failing<F>(
-    ctx: &EvalCtx<'_>,
-    rec: &mut BlockRecord,
-    is_new_commit: bool,
-    outcome: RunOutcome,
-    failed_from: F,
-) -> Result<Option<(String, PendingBlock)>>
-where
-    F: Fn(&RunOutcome) -> Result<(Vec<String>, Vec<String>)>,
-{
-    if is_new_commit {
-        rec.subsequent_failures += 1;
-    }
-    if !outcome.timed_out {
-        let (tests, files) = failed_from(&outcome)?;
-        rec.failed_tests = tests;
-        if outcome.test_cases.is_some() {
-            rec.failed_files = files;
-        }
-    }
-    rec.timed_out = outcome.timed_out;
-    rec.output_tail = outcome.output_tail;
-    maybe_set_alarm(rec, ctx.config.alarm_after);
-    if deliver::is_retryable_held(rec)
-        && let Some(culprit) = rec.culprit_commit.clone()
-    {
-        return Ok(deliver::stage_failure_delivery(
-            ctx.repo, ctx.config, rec, &culprit,
-        ));
-    }
-    Ok(None)
-}
-
-fn tracked_by_named_block(
-    existing: &BTreeMap<String, BlockRecord>,
-    pruned_keys: &BTreeSet<String>,
-    commit: &str,
-) -> bool {
-    existing.values().any(|b| {
-        !pruned_keys.contains(&b.block_key)
-            && b.block_key != "@all"
-            && b.state == "failing"
-            && b.culprit_commit.as_deref() == Some(commit)
-    })
-}
-
-fn summary_from(rec: &BlockRecord, cached: bool, report_error: Option<String>) -> UnitSummary {
-    UnitSummary {
-        block: rec.display_name.clone(),
-        state: rec.state.clone(),
-        cached,
-        timed_out: rec.timed_out,
-        culprit: rec.culprit_commit.clone(),
-        failed_tests: rec.failed_tests.clone(),
-        report_error,
-    }
-}
-
-fn start_failing(
-    rec: &mut BlockRecord,
-    state: &str,
-    first: &str,
-    last_good: Option<String>,
-    outcome: RunOutcome,
-    failed_tests: Vec<String>,
-    failed_files: Vec<String>,
-) {
-    rec.state = state.to_string();
-    rec.first_failed_commit = Some(first.to_string());
-    rec.last_good_commit = last_good;
-    rec.subsequent_failures = 0;
-    rec.timed_out = outcome.timed_out;
-    rec.output_tail = outcome.output_tail;
-    rec.failed_tests = failed_tests;
-    rec.failed_files = failed_files;
 }

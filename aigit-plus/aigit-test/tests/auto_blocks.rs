@@ -134,6 +134,10 @@ fn auto_blocks_off_by_default_preserves_step_one_and_suppresses_uncovered_when_o
         lab.test_status()["alarms"].as_array().unwrap().is_empty(),
         "autoBlocks=true must suppress Step 1 uncovered alarms"
     );
+    // A new dependency strategy is a new definition: each block is tested
+    // once under it, even on the same main.
+    let r1 = lab.test_run(false);
+    assert_eq!(ran_blocks(&r1), vec!["a", "b"], "{r1}");
     lab.land_file(&w, "shared/util.rs", "pub fn shared_fn() -> i32 { 12 }\n");
     let r2 = lab.test_run(false);
     assert_eq!(ran_blocks(&r2), vec!["a"], "must auto-select only a: {r2}");

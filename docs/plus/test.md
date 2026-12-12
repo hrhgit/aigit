@@ -16,7 +16,16 @@
 
 **怎么分块。** 仓库把测试分成几块，每块写两样：跑什么命令，它依赖哪些文件（路径通配）；以后自动算，见下面的“自动分块”。另列一组全局文件（比如 `Cargo.lock`、构建配置、测试工具本身）。这些都写在 git 的配置里，不从落地的内容里读：这次落地跑哪些检查，不由这次改动自己定。改动本来就要放松测试的（删掉测试、改松断言）照常落地；要放松的是检查本身（某块不跑、换命令），就改配置，是单独的一步，不会夹在代码改动里顺带发生。
 
-**`part` 怎么挑。** 和上次测过的主干比，某一块依赖的文件内容变了，这一块才跑。改到了不属于任何块的文件，或者改到了全局文件，整套跑；仓库没分块，也是整套跑。
+**`part` 怎么挑。** 和上次 `part` 轮次测过的主干比，某一块依赖的文件内容变了，这一块才跑。改到了不属于任何块的文件，或者改到了全局文件，整套跑；仓库没分块，也是整套跑。
+
+**按块结算：结论要有依据。** “上次测到哪个主干”只说明测试轮次走到哪，每块的结论各自要有依据：这一块的当前定义在某个主干上测出来的结果，而且之后它依赖的东西没变。定义是除文件内容外决定结果的配置：命令、`paths`、全局文件、报告通配和依赖策略（`autoBlocks`、`graphCheck`）；块测出结论时，定义的指纹随本轮状态一起记进 `state.db`（`unit_defs`）。判断集中在一处（`evidence.rs`），按一条规则：
+
+- **缺依据就补测，整套通过不算依据。** 本模式要的块（`part` 下是每个命名块，`all`、`--all` 或没分块时是整套）没有记录、定义变了、或是旧版留下的没有定义指纹的记录，这一轮就跑它，主干没动也跑，同一轮整套通过了也照跑：整套命令没跑过这一块，它的通过不是这一块的依据。所以 `part` 模式第一次测试时，整套照旧先跑一遍，各命名块再各跑一次，建立各自的依据。前台 `aigit test run` 直接补；后台进程醒来时，主干没变但配置变了（整套配置的指纹和上一轮记下的不同）也算有一轮要测。定义变了的块，旧定义下的二分基线和 JUnit 用例基线不再沿用：新定义下失败不怪任何落地，用例变少也不报 `tests_gone`；原来的失败、归因和挂出去的话照旧保留，通过时照常撤话。结果缓存的键里含定义指纹（`v4`），旧定义下的结果不会被复用，哪怕匹配到的文件一样；读集照旧只增不减，旧定义多记的依赖只会让选块更保守。
+- **全局约定照旧。** `part` 模式下改到全局文件或不属于任何块的文件，照旧只跑整套，不把每个命名块都重跑一遍：已有自己依据的命名块，结论随整套通过沿用，但它们的记录不改写（不记成在这个提交上跑过，也不拿整套的通过当它们的二分基线）；自己记着失败（含时好时坏）的块，本轮补测一次，按它自己的结果结算。整套失败时，坏着的命名块照“又测了一次仍坏”记。
+- **`--all` 和 `mode=all` 只验证整套命令。** 配了 `aigit-test.cmd` 又分了块时，这种轮次只跑整套，结论只看整套：命名块既不跑也不改写，坏着的命名块不计入这次的说明、不加失败次数，没在这个主干上确认过的在 `status` 里标 `unverified: true`；整套的失败归到同一肇事提交上已在记的命名块时，那条记录代表这次失败。下一次 `part` 轮次不从这种轮次算起，而是和上一次 `part` 轮次测的主干比（`meta` 里的 `part_tested`），期间改到的块、缺依据的块都会核实。
+- **整套失败不往新提交上盖。** `aigit-test.cmd`（`@all`）按整棵树算，坏着时主干一动它的结论就没了依据：本轮在跑完被选中的块之后主动复核一次整套，有结论才写说明。复核通过就撤掉失败；仍失败照“还坏着”记（失败次数加一，不再二分，不重复归因）；旧失败一直留在原来的提交和说明上，不转写成新提交的失败。同一轮只复核一次，攒着的多次落地合并成对最新主干的一次复核。没配 `paths` 的命名块同样按整棵树算，同样复核。
+- **复核超时不算结论，下一轮再复核。** 为复核已有失败而跑的块超时了：记录原样保留（失败次数不加），这次超时不进结果缓存，`aigit test run` 按没测成退出 2，`units[]` 和 `status` 的 `failures[]` 里这块标 `unverified: true`；这一轮不写 `tests: pass`，也不为它新写 `tests: fail`（别的块有确认过的失败时照写那些）。之后任何一轮（下一次落地，或手动 `aigit test run`，同一主干也算）都会真的再跑一次复核；后台进程不为此在同一主干上反复重试。新加或改了定义的块第一次就超时，照普通超时算。
+- 输入没变的块沿用结论：命名块依赖的文件没改，上次的结果照旧算数（坏着的照旧算“之后又测了一次仍坏”）。
 
 **自动分块（负责人 2026-12-07 定的，分两步，均已实现）。** 每块依赖哪些文件不用手写，由两样拼起来：依赖图上，从这块测试的代码一路引用下去的文件（见 `graph.md`）；这块测试以前真跑起来时读过的文件（运行时读集）。第一步只核对；第二步由 `aigit-test.autoBlocks`（默认 `false`）打开，自动选块并进缓存键。
 
@@ -27,7 +36,7 @@
 - **第二步自动选块与缓存键（`autoBlocks = true`）。**
   - **选块**：每块依赖集 = 手写的 `paths` ∪ 记下的读集（`seen` 与 `missing`）∪ 改动前后两张依赖图上走得到的包内依赖（`graphCheck = true` 时）。未配 `paths` 的命名块也按自动依赖集参与选块。
   - **安全退回全跑**：任意命名块还没有通过时记下的读集（冷启动，含未装 `aigit-readfs` 或关了 `readSet`），或者改动碰到 `aigit-graph` 标为 `unknown` 的文件（`unsupported_language`、`binary`、`parse_error`，`graphCheck = true` 时），或者改动落在全局文件 / 不属于任何块依赖集的文件上，或者主干历史被改写：安全退回全跑（冷启动时依次跑全部命名块以建立各块读集）。
-  - **缓存键**：非整树模式下纳入自动依赖集内所有存在文件的模式、对象号与路径，并把自动依赖集里此刻不存在的路径单独编入缓存键（含读时不存在的文件，以后出现或再次删除都会准确失效或复用缓存）；缓存版本号升至 `v3/<版本>`，不复用旧键。
+  - **缓存键**：非整树模式下纳入自动依赖集内所有存在文件的模式、对象号与路径，并把自动依赖集里此刻不存在的路径单独编入缓存键（含读时不存在的文件，以后出现或再次删除都会准确失效或复用缓存）；缓存版本号当时升至 `v3/<版本>`，不复用旧键（现为 `v4`，见“按块结算”）。
   - **定期干净重跑**：读集只增不减会越积越大。打开 `autoBlocks`、`readSet` 可用且当前无已知失败块时，距上次刷新达到 `aigit-test.readSetRefreshDays` 天（默认 `7`，写 `0` 关闭）或累计增量测试达到 `aigit-test.readSetRefreshRuns` 轮（默认 `50`，写 `0` 关闭）时，下一轮自动先清理测试目录里的未跟踪构建缓存（`git clean -fdx`）、置环境变量 `AIGIT_TEST_CLEAN=1`，绕过结果缓存全量重跑全部命名块，通过的块用当次新读集替换旧读集（全部通过后重置计时与计数）。
 - **开销与构建目录外置。** 经挂载跑本仓库的 `cargo test`：2026-12-07 在本仓库量的（WSL2，同时有五个 agent 在编译，负载 25–56，数会抖）：构建缓存热着时整套 `cargo test` 直接跑 169 秒，经挂载 371 秒，慢了约 2.2 倍（前一轮两边都在同一处失败停下，132 对 272 秒，也是约 2 倍）；改一个文件再 `cargo build --tests` 1.8 秒对 8.9 秒。慢在构建目录 `target/` 也在测试目录里、经过挂载：测试程序和编译产物的每次读写都绕一圈用户态。**开启读集时应把构建产物目录放到挂载点外**（例如 Rust 在测试命令里设 `CARGO_TARGET_DIR=<AIGIT_DIR>/test/target`，其他语言同理；见 `readfs.md` 与 `performance/readfs.md`），源码仍经挂载正常记入读集，编译产物不再走 FUSE，耗时与直接跑基本一致；外置缓存若也要随定期干净重跑一并清理，可在命令里按 `AIGIT_TEST_CLEAN=1` 判断（如 `test -n "$AIGIT_TEST_CLEAN" && cargo clean`）。想完全省去挂载开销，把 `aigit-test.readSet` 设成 `false`。原始数据和脚本不进仓库。
 
@@ -74,7 +83,8 @@
 - 顶层：`ok`、`configured`、`installed`、`mode`、`main`、`last_tested`、`last_passed`、`running`、`untested`、`failures`、`held`、`alarms`、`notice`。
 - `running`：后台在跑时为对象 `{"pid", "commit", "phase", "block", "started_at", "target_commit"?}`（`phase` 为 `starting`、`testing`、`bisecting` 等；`target_commit` 仅在二分/确认时给出），否则为 `null`。
 - `untested`：`{"count", "commits": [...]}`。
-- `failures[]`：每块一条，含 `block`、`state`（`"failing"` 或 `"flaky"`）、`since_commit`、`last_good_commit`、`culprit`、`subsequent_failures`、`timed_out`、`output_tail`、`updated_at`，按单个测试失败时附 `failed_tests`。
+- `failures[]`：每块一条，含 `block`、`state`（`"failing"` 或 `"flaky"`）、`since_commit`、`last_good_commit`、`culprit`、`subsequent_failures`、`timed_out`、`output_tail`、`updated_at`，按单个测试失败时附 `failed_tests`；失败没在最近测的主干上确认时（复核超时，或 `--all`、`mode=all` 轮次没跑它）附 `unverified: true`。
+- `aigit test run --json` 的 `units[]` 里，复核超时的那块同样附 `unverified: true`。
   - `culprit`：找不到或时好时坏时为 `null`；找到时为**对象** `{"commit", "change", "dir", "external"}`（`commit` 是完整提交号，`change` 与 `dir` 找不到时为 `null`，`external` 为 `true` 表示非落地提交）。
 - `held[]`：`{"dir", "key", "todo", "paths", "text", "reason", "since", "block", "commit", "change"}`。
 - `alarms[]`：`{"kind", "text", "since", "block", "subsequent_failures", "culprit_commit"}`，按种类附 `gone_tests`/`skipped_tests`/`added_tests`（`tests_gone`）或 `files: [{"path", "source", "since"}]`（`uncovered`）。`kind` 取值：`failing`、`report_error`、`tests_gone`、`uncovered`。
@@ -107,7 +117,7 @@
 
 ## 状态与后台进程
 
-- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`），以及按内容哈希（整套、`mode=all`、历史改写和自动分块退回全跑用整树 OID，手动分块用 `paths` 与全局文件的模式+对象号+路径，自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续补写主干说明并发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v3/<版本>`）：跑法或键结构改了，新程序不用旧结果；`state.db` 在 `meta['format']` 里记格式号（现为 `"2"`），打开时先核对格式号，对不上直接报 `format` 错误并提示删掉 `state.db`（及 `-wal`/`-shm`）重建，绝不悄悄覆盖或隔离；`status` 以只读方式打开并校验格式号与 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才初始化或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
+- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`）、每块测出结论时的定义指纹（`unit_defs`，另在 `meta` 记整套配置的指纹 `config_def`、上一轮没确认的失败 `unverified` 和上一次 `part` 轮次测的主干 `part_tested`），以及按内容哈希（整套、`mode=all`、历史改写和自动分块退回全跑用整树 OID，手动分块用 `paths` 与全局文件的模式+对象号+路径，自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动、定义指纹、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续补写主干说明并发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v4/<版本>`，并含块的定义指纹）：跑法或键结构改了，新程序不用旧结果；`state.db` 在 `meta['format']` 里记格式号（现为 `"2"`；`unit_defs` 是格式 2 内只加不改的新表，打开时按 `PRAGMA user_version` 补建，旧版程序照常读写其余表，旧记录缺定义指纹时只在需要时补测一次），打开时先核对格式号，对不上直接报 `format` 错误并提示删掉 `state.db`（及 `-wal`/`-shm`）重建，绝不悄悄覆盖或隔离；`status` 以只读方式打开并校验格式号与 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才初始化或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
 - 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程抢锁后会先终止 `running` 里记着的遗留测试子进程组（避免与旧进程并发踩踏共享测试目录），再继续接手。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 

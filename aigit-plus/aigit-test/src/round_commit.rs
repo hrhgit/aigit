@@ -1,15 +1,17 @@
 //! Staging (`RoundPlan`) and atomic SQLite commit for a completed test round.
 //!
 //! All `block_state`, `read_sets`, `test_cases`, `gone_alarms`, `pending_tells`,
-//! and `meta` (`last_tested`/`last_passed`) changes for one round commit inside
-//! a single `BEGIN IMMEDIATE` transaction once `run_units` succeeds.
+//! `unit_defs` and `meta` (`last_tested`/`last_passed`, the pending note) changes
+//! for one round commit inside a single `BEGIN IMMEDIATE` transaction once
+//! `run_units` succeeds.
 
 use crate::Result;
 use crate::auto::{META_REFRESHED_AT, META_RUNS_SINCE_REFRESH, RefreshUpdate};
 use crate::case_store::{self, GoneTarget};
-use crate::config::{Config, TestUnit, block_key};
+use crate::config::{Config, TestUnit};
 use crate::deliver::{self, PendingBlock, PendingGoneSend, PendingTell};
-use crate::engine::UnitSummary;
+use crate::engine::{RoundBase, UnitSummary};
+use crate::evidence;
 use crate::git::{Repo, short_id};
 use crate::gone_store::{self, NewGoneAlarm};
 use crate::notify::{self, TELL_KEY};
@@ -42,8 +44,18 @@ pub(crate) struct RoundPlan {
     pub new_blocks: BTreeMap<String, Vec<PendingBlock>>,
     pub pending_tells: Vec<PendingTell>,
     pub full_cmd_passed: bool,
+    /// Definitions of the units concluded this round (`unit_defs`).
+    pub defs: BTreeMap<String, String>,
+    /// Failures this round did not confirm on main: rechecks that timed out,
+    /// and named failures left alone by a suite-only round.
+    pub unverified: BTreeSet<String>,
+    /// Whether this round settled every named block (it is not suite-only).
+    pub part_round: bool,
+    /// The configuration this round ran under (`meta['config_def']`).
+    pub config_def: String,
     pub passed: bool,
-    pub note_text: String,
+    /// The note for main; `None` when nothing was concluded beyond unverified failures.
+    pub note_text: Option<String>,
     pub refresh_update: RefreshUpdate,
 }
 
@@ -78,100 +90,116 @@ pub(crate) fn maybe_set_alarm(rec: &mut BlockRecord, alarm_after: u32) {
     ));
 }
 
-/// Complete `round` after `run_units` succeeded: stage `@all`-cleared blocks,
-/// unrun failing blocks' alarm counts + held retries, pruned blocks, and
-/// durable `pending_tells`.
-#[allow(clippy::too_many_arguments)]
+/// Complete `round` after `run_units` succeeded: stage unrun failing blocks'
+/// alarm counts + held retries, pruned blocks, the note, and durable
+/// `pending_tells`.
 pub(crate) fn finalize_round(
     repo: &Repo,
     config: &Config,
-    existing: &BTreeMap<String, BlockRecord>,
-    pruned_keys: &BTreeSet<String>,
+    base: &RoundBase,
     units: &[TestUnit],
     told: &BTreeSet<String>,
-    main_commit: &str,
-    is_new_commit: bool,
     round: &mut RoundPlan,
 ) {
-    round.pruned_keys = pruned_keys.iter().cloned().collect();
-    for key in pruned_keys {
-        if let Some(b) = existing.get(key) {
+    round.pruned_keys = base.pruned_keys.iter().cloned().collect();
+    for key in &base.pruned_keys {
+        if let Some(b) = base.existing.get(key) {
             round.changed_dirs.extend(deliver::told_to(b));
         }
     }
-    if round.full_cmd_passed {
-        for name in config.blocks.keys() {
-            let key = block_key(name);
-            let prev = existing
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| BlockRecord::new_ok(key.clone(), name.clone()));
-            let (fresh, was_told) = mark_passed_record(prev, main_commit, None);
-            round.changed_dirs.extend(was_told);
-            round.upserts.insert(key, fresh);
-        }
-    } else {
-        update_unrun_failing_blocks(
-            repo,
-            config,
-            existing,
-            pruned_keys,
-            units,
-            is_new_commit,
-            round,
-        );
-    }
+    update_unrun_failing_blocks(repo, config, base, units, round);
 
     let mut final_blocks: Vec<&BlockRecord> = Vec::new();
-    for (key, b) in existing {
-        if pruned_keys.contains(key) || round.upserts.contains_key(key) {
+    for (key, b) in &base.existing {
+        if base.pruned_keys.contains(key) || round.upserts.contains_key(key) {
             continue;
         }
         final_blocks.push(b);
     }
-    for b in round.upserts.values() {
-        final_blocks.push(b);
-    }
+    final_blocks.extend(round.upserts.values());
     final_blocks
         .sort_by(|a, b| (&a.display_name, &a.block_key).cmp(&(&b.display_name, &b.block_key)));
-    let problems: Vec<&BlockRecord> = final_blocks
+    round.part_round = !base.suite_only;
+    let ran = |key: &str| units.iter().any(|u| u.key == key);
+    // A suite-only round concludes on the suite: named failures it left alone
+    // are outside its conclusion (unverified unless seen on this very main),
+    // except the one a failing suite was traced to, which stands for it.
+    let suite_blames: BTreeSet<&str> = round
+        .summaries
+        .iter()
+        .filter(|s| s.block == "all" && s.state == "failing")
+        .filter_map(|s| s.culprit.as_deref())
+        .collect();
+    let outside = |b: &BlockRecord| {
+        let blamed = b
+            .culprit_commit
+            .as_deref()
+            .is_some_and(|c| suite_blames.contains(c));
+        base.suite_only && b.block_key != "@all" && !ran(&b.block_key) && !blamed
+    };
+    let failing: Vec<&BlockRecord> = final_blocks
         .into_iter()
         .filter(|b| b.state == "failing" || b.state == "flaky")
         .collect();
-    round.passed = problems.is_empty();
-    round.note_text = notify::build_note(&round.summaries, &problems);
+    for b in &failing {
+        if outside(b) && b.last_tested_commit.as_deref() != Some(base.main.as_str()) {
+            round.unverified.insert(b.block_key.clone());
+        }
+    }
+    let (unverified, problems): (Vec<&BlockRecord>, Vec<&BlockRecord>) = failing
+        .into_iter()
+        .filter(|b| !outside(b) || round.unverified.contains(&b.block_key))
+        .partition(|b| round.unverified.contains(&b.block_key));
+    // A recheck that timed out is neither a pass nor a new failure on this main.
+    let inconclusive = round.unverified.iter().any(|k| ran(k));
+    round.passed = problems.is_empty() && !inconclusive;
+    round.note_text = (!problems.is_empty() || !inconclusive)
+        .then(|| notify::build_note(&round.summaries, &problems));
 
+    // A directory told only about unverified failures is confirmed where they were seen.
+    let verified: BTreeSet<String> = problems
+        .iter()
+        .filter_map(|b| deliver::told_to(b))
+        .collect();
+    let anchors: BTreeMap<String, String> = unverified
+        .iter()
+        .filter_map(|b| Some((deliver::told_to(b)?, b.last_tested_commit.clone()?)))
+        .collect();
     for dir in told.union(&round.changed_dirs) {
         let sync = round.changed_dirs.contains(dir) || round.new_blocks.contains_key(dir);
         let new_blocks = round.new_blocks.remove(dir).unwrap_or_default();
+        let anchor = anchors
+            .get(dir)
+            .filter(|_| !sync && !verified.contains(dir));
         round.pending_tells.push(PendingTell {
             target_dir: dir.clone(),
             tell_key: TELL_KEY.to_string(),
             action: if sync { "sync" } else { "confirm" }.to_string(),
-            main_commit: main_commit.to_string(),
+            main_commit: anchor.map_or(&base.main, |c| c).clone(),
             new_blocks,
             payload: None,
         });
     }
 }
 
+/// Failing blocks this round did not run: their inputs did not change, so
+/// the failure stands on this main too (counted toward the alarm).
 fn update_unrun_failing_blocks(
     repo: &Repo,
     config: &Config,
-    existing: &BTreeMap<String, BlockRecord>,
-    pruned_keys: &BTreeSet<String>,
+    base: &RoundBase,
     units: &[TestUnit],
-    is_new_commit: bool,
     round: &mut RoundPlan,
 ) {
-    for (key, b) in existing {
-        if pruned_keys.contains(key) || b.state != "failing" || units.iter().any(|u| u.key == *key)
-        {
+    for (key, b) in &base.existing {
+        let ran = units.iter().any(|u| u.key == *key);
+        if base.pruned_keys.contains(key) || b.state != "failing" || ran {
             continue;
         }
         let mut rec = b.clone();
         let mut dirty = false;
-        if is_new_commit {
+        // A suite-only round says nothing about a named block it did not run.
+        if base.is_new_commit && !base.suite_only {
             rec.subsequent_failures += 1;
             rec.updated_at = crate::now();
             maybe_set_alarm(&mut rec, config.alarm_after);
@@ -248,12 +276,22 @@ pub(crate) fn commit_round(
     for pt in &round.pending_tells {
         deliver::upsert_pending_tell_tx(&tx, pt)?;
     }
+    evidence::commit_tx(
+        &tx,
+        &round.defs,
+        &round.pruned_keys,
+        &round.config_def,
+        &round.unverified,
+        round.part_round.then_some(main_commit),
+    )?;
     state::set_meta_tx(&tx, "last_tested", main_commit)?;
     if round.passed {
         state::set_meta_tx(&tx, "last_passed", main_commit)?;
     }
-    state::set_meta_tx(&tx, META_PENDING_NOTE_COMMIT, main_commit)?;
-    state::set_meta_tx(&tx, META_PENDING_NOTE_TEXT, &round.note_text)?;
+    if let Some(text) = &round.note_text {
+        state::set_meta_tx(&tx, META_PENDING_NOTE_COMMIT, main_commit)?;
+        state::set_meta_tx(&tx, META_PENDING_NOTE_TEXT, text)?;
+    }
     match round.refresh_update {
         RefreshUpdate::None => {}
         RefreshUpdate::Reset(at) => {

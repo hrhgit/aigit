@@ -209,19 +209,48 @@ impl Config {
             .collect()
     }
 
-    /// The full suite: `aigit-test.cmd` if set, otherwise all blocks.
-    fn full(&self, whole_tree: bool) -> Vec<TestUnit> {
-        let Some(cmd) = &self.cmd else {
-            return self.all_blocks(whole_tree);
-        };
-        vec![TestUnit {
+    /// The whole-suite unit `@all` (`aigit-test.cmd`), if configured.
+    pub fn suite(&self) -> Option<TestUnit> {
+        let cmd = self.cmd.as_ref()?;
+        Some(TestUnit {
             key: "@all".to_string(),
             name: "all".to_string(),
             cmd: cmd.clone(),
             whole_tree: true,
             paths: vec![],
             report: self.report.clone(),
-        }]
+        })
+    }
+
+    /// Every configured unit: `@all` if set, then each named block.
+    pub fn units(&self) -> Vec<TestUnit> {
+        let mut units: Vec<TestUnit> = self.suite().into_iter().collect();
+        units.extend(self.all_blocks(false));
+        units
+    }
+
+    /// The units whose results make up a conclusion: the full suite under
+    /// `all`, `--all` or without blocks; every named block under `part`.
+    pub fn required(&self, force_all: bool) -> Vec<TestUnit> {
+        if force_all || self.blocks.is_empty() || self.mode == Mode::All {
+            self.full(true)
+        } else {
+            self.all_blocks(false)
+        }
+    }
+
+    /// `--all` or `mode=all` with both a suite command and named blocks: the
+    /// round verifies the suite command only and leaves named blocks alone.
+    pub fn suite_only(&self, force_all: bool) -> bool {
+        (force_all || self.mode == Mode::All) && self.cmd.is_some() && !self.blocks.is_empty()
+    }
+
+    /// The full suite: `aigit-test.cmd` if set, otherwise all blocks.
+    fn full(&self, whole_tree: bool) -> Vec<TestUnit> {
+        match self.suite() {
+            Some(suite) => vec![suite],
+            None => self.all_blocks(whole_tree),
+        }
     }
 
     /// Decide which units to run for a main commit (manual `paths` mode).
