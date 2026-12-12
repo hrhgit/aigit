@@ -244,6 +244,8 @@ fn idle_fingerprint_includes_repo_site_on_directory_move() {
     let cluster = Cluster::new("site-fp", &["alpha"]);
     let a = &cluster.machines[0];
     a.install_origin();
+    // install 第一轮开头远端为空，先跑一轮落稳指纹，再确认空转命中 noop: true。
+    a.run_once_ok();
     let idle = a.run_once_ok();
     assert_eq!(idle["noop"], true, "expected idle noop before move: {idle}");
 
