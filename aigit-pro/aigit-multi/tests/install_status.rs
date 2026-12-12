@@ -176,6 +176,16 @@ fn install_handles_stale_program_multivalue_global_versions_and_github_interval(
         std::path::Path::new(&recorded).is_file(),
         "recorded={recorded}"
     );
+    let expected_bin = a.inner.root.join("bin").join(if cfg!(windows) {
+        "aigit-multi.exe"
+    } else {
+        "aigit-multi"
+    });
+    assert_eq!(
+        std::path::Path::new(&recorded),
+        expected_bin,
+        "repairing stale program must keep PATH/symlink location instead of current_exe()"
+    );
 
     // 2. 全局 aigit-multi.versions=false 时，不带 --main-only 安装照实报 versions: false（F-28）。
     a.inner

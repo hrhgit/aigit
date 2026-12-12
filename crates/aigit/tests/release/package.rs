@@ -1,4 +1,5 @@
-//! `release/package.sh` 的默认排除 `aigit-readfs`、`--with-readfs` 选项、非 Linux 拒绝与全量级真打包测试。
+//! `release/package.sh` 的默认排除 `aigit-readfs` / `aigit-multi`、`--with-readfs` /
+//! `--with-multi` 选项、非 Linux 拒绝与全量级真打包测试。
 use crate::common::{self, Lab};
 use crate::{assert_valid_version_output, repo_root, run_install};
 use std::fs;
@@ -112,6 +113,185 @@ fn package_script_dry_run_readfs_defaults_and_flag() {
     }
 }
 
+#[test]
+fn package_script_dry_run_multi_defaults_and_flag() {
+    let lab = Lab::empty("package-multi-opts");
+    let dry_rel = lab.root.join("dry-rel");
+    let dry_rel_str = dry_rel.to_str().unwrap();
+
+    // 1. 所有平台默认都不含 aigit-multi，且排除说明提示 --with-multi。
+    for target in [
+        "x86_64-unknown-linux-gnu",
+        "x86_64-pc-windows-gnu",
+        "aarch64-apple-darwin",
+    ] {
+        let (code, out, err) = run_package_sh(
+            &["--dry-run", "--target", target],
+            &[("AIGIT_RELEASE_DIR", dry_rel_str)],
+        );
+        assert_eq!(code, 0, "target={target} out={out} err={err}");
+        let inc = included_line(&out);
+        assert!(
+            !inc.contains("aigit-multi"),
+            "default {target} package must exclude aigit-multi: {inc}"
+        );
+        assert!(
+            out.contains("排除程序：")
+                && out.contains("aigit-multi")
+                && out.contains("--with-multi"),
+            "default {target} dry-run must explain --with-multi:\n{out}"
+        );
+
+        // 2. 加 --with-multi 后 Linux、Windows、macOS 均带入 aigit-multi。
+        let (code, out, err) = run_package_sh(
+            &["--dry-run", "--target", target, "--with-multi"],
+            &[("AIGIT_RELEASE_DIR", dry_rel_str)],
+        );
+        assert_eq!(code, 0, "target={target} --with-multi out={out} err={err}");
+        let inc = included_line(&out);
+        assert!(
+            inc.contains("aigit-multi"),
+            "--with-multi on {target} must include aigit-multi: {inc}"
+        );
+        assert!(
+            !out.contains("aigit-multi (默认不包含"),
+            "--with-multi on {target} must not exclude aigit-multi:\n{out}"
+        );
+    }
+
+    // 3. Linux 同时带 --with-readfs --with-multi：两者都在，无排除程序一节。
+    let (code, out, err) = run_package_sh(
+        &[
+            "--dry-run",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--with-readfs",
+            "--with-multi",
+        ],
+        &[("AIGIT_RELEASE_DIR", dry_rel_str)],
+    );
+    assert_eq!(code, 0, "out={out} err={err}");
+    let inc = included_line(&out);
+    assert!(
+        inc.contains("aigit-readfs") && inc.contains("aigit-multi"),
+        "{inc}"
+    );
+    assert!(
+        !out.contains("排除程序："),
+        "both flags on Linux should leave nothing excluded:\n{out}"
+    );
+}
+
+fn build_real_aigit_pkg(pkgs: &Path, ver: &str, with_multi: bool) -> std::path::PathBuf {
+    let target = "x86_64-unknown-linux-gnu";
+    let pkg_root = format!("aigit-{ver}-{target}");
+    let stage = pkgs.join(format!("stage-{ver}"));
+    let dir = stage.join(&pkg_root);
+    fs::create_dir_all(dir.join("bin")).unwrap();
+    fs::copy(common::AIGIT, dir.join("bin/aigit")).unwrap();
+    if with_multi {
+        crate::write_exec_script(
+            &dir.join("bin/aigit-multi"),
+            &format!(
+                "if [ \"${{1:-}}\" = \"--help\" ]; then echo 'aigit-multi {ver} help'; else echo 'aigit-multi {ver} (deadbeef)'; fi"
+            ),
+        );
+    }
+    fs::write(dir.join("RELEASE.txt"), format!("aigit {ver}\n")).unwrap();
+    let archive_name = format!("{pkg_root}.tar.gz");
+    let archive = pkgs.join(&archive_name);
+    let tar = Command::new("tar")
+        .args(["-C", stage.to_str().unwrap(), "-czf"])
+        .arg(&archive)
+        .arg(&pkg_root)
+        .output()
+        .unwrap();
+    assert!(tar.status.success());
+    let sha_out = Command::new("sha256sum").arg(&archive).output().unwrap();
+    let hash = String::from_utf8(sha_out.stdout)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    fs::write(
+        pkgs.join(format!("{archive_name}.sha256")),
+        format!("{hash}  {archive_name}\n"),
+    )
+    .unwrap();
+    archive
+}
+
+#[test]
+fn install_script_with_multi_dispatches_help_and_follows_upgrade_rollback() {
+    let lab = Lab::empty("install-multi-dispatch");
+    let pkgs = lab.root.join("pkgs");
+    fs::create_dir_all(&pkgs).unwrap();
+    let home = lab.root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let root = home.join(".local/aigit");
+
+    let v1 = build_real_aigit_pkg(&pkgs, "0.1.0", true);
+    let v2 = build_real_aigit_pkg(&pkgs, "0.2.0", true);
+    let v3 = build_real_aigit_pkg(&pkgs, "0.3.0", false);
+
+    let run_aigit_multi = |args: &[&str]| {
+        let bin_dir = root.join("current/bin");
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let path_env = format!("{}:{base_path}", bin_dir.display());
+        let out = Command::new(bin_dir.join("aigit"))
+            .current_dir(&lab.root)
+            .env("HOME", &home)
+            .env("PATH", path_env)
+            .arg("multi")
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (code, out, err) =
+        run_install(&home, &["--no-modify-path", "--from", v1.to_str().unwrap()]);
+    assert_eq!(code, 0, "v1 install: out={out} err={err}");
+    let (code, out, err) = run_aigit_multi(&["--help"]);
+    assert_eq!(code, 0, "aigit multi --help failed: out={out} err={err}");
+    assert!(out.contains("aigit-multi 0.1.0 help"), "out={out}");
+
+    // 升级到 0.2.0（仍含 aigit-multi）：aigit multi 跟着 current 切到新版。
+    let (code, out, err) =
+        run_install(&home, &["--no-modify-path", "--from", v2.to_str().unwrap()]);
+    assert_eq!(code, 0, "v2 install: out={out} err={err}");
+    let (code, out, err) = run_aigit_multi(&["--help"]);
+    assert_eq!(code, 0, "v2 aigit multi --help failed: out={out} err={err}");
+    assert!(out.contains("aigit-multi 0.2.0 help"), "out={out}");
+
+    // 升级到 0.3.0（不含 aigit-multi）：aigit-multi 随旧版换下并明示。
+    let (code, out, err) =
+        run_install(&home, &["--no-modify-path", "--from", v3.to_str().unwrap()]);
+    assert_eq!(code, 0, "v3 install: out={out} err={err}");
+    assert!(!root.join("current/bin/aigit-multi").exists());
+    assert!(
+        out.contains("aigit-multi"),
+        "must report dropped aigit-multi: {out}"
+    );
+    let (code, _, _) = run_aigit_multi(&["--help"]);
+    assert_ne!(code, 0, "aigit multi should fail once removed");
+
+    // 退回 0.2.0：aigit-multi 跟着回来。
+    let (code, out, err) = run_install(&home, &["--rollback"]);
+    assert_eq!(code, 0, "rollback: out={out} err={err}");
+    let (code, out, err) = run_aigit_multi(&["--help"]);
+    assert_eq!(
+        code, 0,
+        "post-rollback aigit multi --help failed: out={out} err={err}"
+    );
+    assert!(out.contains("aigit-multi 0.2.0 help"), "out={out}");
+}
+
 fn verify_archive_sha(out_dir: &Path, archive_name: &str) -> String {
     let archive = out_dir.join(archive_name);
     let sha = out_dir.join(format!("{archive_name}.sha256"));
@@ -170,30 +350,8 @@ fn assert_installed_versions(home: &Path, bins: &[&str]) {
     }
 }
 
-#[test]
-fn package_script_real_linux_build_and_install() {
-    if !common::expensive() {
-        return;
-    }
-    let lab = Lab::empty("package-long");
-    let out_default = lab.root.join("out-default");
-    let out_readfs = lab.root.join("out-readfs");
-    let ver = env!("CARGO_PKG_VERSION");
-    let pkg_root = format!("aigit-{ver}-x86_64-unknown-linux-gnu");
-    let archive_name = format!("{pkg_root}.tar.gz");
-
-    // 1. 默认包：不含 aigit-readfs，RELEASE.txt 写清未带及 --with-readfs
-    let (code, out, err) = run_package_sh(
-        &[
-            "--target",
-            "x86_64-unknown-linux-gnu",
-            "--out",
-            out_default.to_str().unwrap(),
-        ],
-        &[],
-    );
-    assert_eq!(code, 0, "default package.sh failed:\n{out}\n{err}");
-    let entries = verify_archive_sha(&out_default, &archive_name);
+fn assert_default_linux_archive(out_default: &Path, archive_name: &str, pkg_root: &str) {
+    let entries = verify_archive_sha(out_default, archive_name);
     for needle in [
         "/bin/aigit\n",
         "/bin/aigit-agent\n",
@@ -207,16 +365,46 @@ fn package_script_real_linux_build_and_install() {
         assert!(entries.contains(needle), "missing `{needle}`:\n{entries}");
     }
     assert!(
-        !entries.contains("/bin/aigit-readfs\n") && !entries.contains("aigit-upstream"),
-        "default archive must exclude readfs and upstream:\n{entries}"
+        !entries.contains("/bin/aigit-readfs\n")
+            && !entries.contains("/bin/aigit-multi\n")
+            && !entries.contains("aigit-upstream"),
+        "default archive must exclude readfs, multi and upstream:\n{entries}"
     );
-    let release_txt = read_archive_release_txt(&out_default.join(&archive_name), &pkg_root);
+    let release_txt = read_archive_release_txt(&out_default.join(archive_name), pkg_root);
     assert!(
         release_txt.contains("excluded:")
             && release_txt.contains("aigit-readfs")
-            && release_txt.contains("--with-readfs"),
+            && release_txt.contains("--with-readfs")
+            && release_txt.contains("aigit-multi")
+            && release_txt.contains("--with-multi"),
         "default RELEASE.txt:\n{release_txt}"
     );
+}
+
+#[test]
+fn package_script_real_linux_build_and_install() {
+    if !common::expensive() {
+        return;
+    }
+    let lab = Lab::empty("package-long");
+    let out_default = lab.root.join("out-default");
+    let out_readfs = lab.root.join("out-readfs");
+    let ver = env!("CARGO_PKG_VERSION");
+    let pkg_root = format!("aigit-{ver}-x86_64-unknown-linux-gnu");
+    let archive_name = format!("{pkg_root}.tar.gz");
+
+    // 1. 默认包：不含 aigit-readfs 和 aigit-multi，RELEASE.txt 写清未带原因及参数
+    let (code, out, err) = run_package_sh(
+        &[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--out",
+            out_default.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "default package.sh failed:\n{out}\n{err}");
+    assert_default_linux_archive(&out_default, &archive_name, &pkg_root);
 
     // 2. --with-readfs 包：包含 aigit-readfs，RELEASE.txt 不列在 excluded 里
     let (code, out, err) = run_package_sh(
@@ -271,4 +459,73 @@ fn package_script_real_linux_build_and_install() {
     assert_eq!(code, 0, "force reinstall failed: out={out} err={err}");
     assert!(!home.join(".local/aigit/current/bin/aigit-readfs").exists());
     assert!(out.contains("aigit-readfs"), "out={out}");
+}
+
+#[test]
+fn package_script_real_linux_multi_build_and_install() {
+    if !common::expensive() {
+        return;
+    }
+    let lab = Lab::empty("package-long-multi");
+    let out_multi = lab.root.join("out-multi");
+    let ver = env!("CARGO_PKG_VERSION");
+    let pkg_root = format!("aigit-{ver}-x86_64-unknown-linux-gnu");
+    let archive_name = format!("{pkg_root}.tar.gz");
+
+    let (code, out, err) = run_package_sh(
+        &[
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--with-multi",
+            "--out",
+            out_multi.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert_eq!(code, 0, "--with-multi package.sh failed:\n{out}\n{err}");
+    let entries = verify_archive_sha(&out_multi, &archive_name);
+    assert!(entries.contains("/bin/aigit-multi\n"), "{entries}");
+    assert!(!entries.contains("/bin/aigit-readfs\n"), "{entries}");
+
+    let release_txt = read_archive_release_txt(&out_multi.join(&archive_name), &pkg_root);
+    let excluded = release_txt
+        .split_once("excluded:")
+        .map_or("", |(_, rest)| rest.split("\n\n").next().unwrap_or(""));
+    assert!(
+        release_txt.contains("- aigit-multi\n")
+            && !excluded.contains("aigit-multi")
+            && excluded.contains("aigit-readfs"),
+        "with-multi RELEASE.txt:\n{release_txt}"
+    );
+
+    let home = lab.root.join("multi-home");
+    fs::create_dir_all(&home).unwrap();
+    let (code, out, err) = run_install(
+        &home,
+        &[
+            "--no-modify-path",
+            "--from",
+            out_multi.join(&archive_name).to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "install failed: out={out} err={err}");
+    assert_installed_versions(&home, &["aigit", "aigit-agent", "aigit-multi"]);
+
+    let bin_dir = home.join(".local/aigit/current/bin");
+    let base_path = std::env::var("PATH").unwrap_or_default();
+    let help = Command::new(bin_dir.join("aigit"))
+        .current_dir(&lab.root)
+        .env("HOME", &home)
+        .env("PATH", format!("{}:{base_path}", bin_dir.display()))
+        .args(["multi", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        help.status.success(),
+        "aigit multi --help failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&help.stdout),
+        String::from_utf8_lossy(&help.stderr)
+    );
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(help_out.contains("aigit-multi"), "help={help_out}");
 }

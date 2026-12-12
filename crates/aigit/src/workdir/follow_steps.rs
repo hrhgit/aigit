@@ -3,8 +3,34 @@
 use super::{WorkDir, ask, items, reverted_status};
 use crate::center::Center;
 use aigit_core::error::Result;
+use aigit_core::git::StepBatch;
 use serde_json::{Value, json};
-use std::{collections::HashMap, ops::ControlFlow};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::ControlFlow,
+};
+
+type OwnLanding<'a> = (&'a str, Option<String>, Option<&'a str>);
+
+/// Pick the latest own landing in `batch` that is still live at `batch.tip_id`
+/// (i.e. not reverted within the same first-parent merge step).
+fn batch_own<'a>(
+    batch: &StepBatch,
+    own: &HashMap<&str, OwnLanding<'a>>,
+) -> Option<(&'a str, Option<String>)> {
+    let mut matches = batch
+        .commits
+        .iter()
+        .rev()
+        .filter_map(|c| own.get(c.id.as_str()))
+        .peekable();
+    matches.peek()?;
+    let in_batch: Option<HashSet<&str>> =
+        (batch.commits.len() > 1).then(|| batch.commits.iter().map(|c| c.id.as_str()).collect());
+    matches
+        .find(|(_, _, rev)| rev.is_none_or(|r| in_batch.as_ref().is_none_or(|s| !s.contains(r))))
+        .map(|(change, head, _)| (*change, head.clone()))
+}
 
 pub(crate) struct FollowSteps {
     missed: Vec<Target>,
@@ -50,22 +76,24 @@ impl FollowSteps {
                         continue;
                     };
                     if id != base && !own.contains_key(id) && center.git.is_ancestor(base, id)? {
-                        own.insert(id, (change, l["head"].as_str().map(str::to_string)));
+                        own.insert(
+                            id,
+                            (
+                                change,
+                                l["head"].as_str().map(str::to_string),
+                                l["reverted"].as_str(),
+                            ),
+                        );
                     }
                 }
             }
             if !own.is_empty() {
-                let range = format!("{base}..{main}");
-                let interval =
-                    center
-                        .git
-                        .run(&["rev-list", "--first-parent", "--reverse", &range, "--"])?;
                 let mut last_head: Option<String> = None;
-                for id in interval.lines() {
-                    let Some((change, head)) = own.get(id) else {
+                for batch in center.git.step_batches(Some(base), main)? {
+                    let Some((change, head)) = batch_own(&batch, &own) else {
                         continue;
                     };
-                    let prev_head = match (last_head.take(), head) {
+                    let prev_head = match (last_head.take(), &head) {
                         (Some(prev), Some(h))
                             if prev != *h && center.git.is_ancestor(&prev, h)? =>
                         {
@@ -75,9 +103,9 @@ impl FollowSteps {
                     };
                     last_head = head.clone();
                     missed.push(Target {
-                        commit: id.into(),
-                        change: Some((*change).into()),
-                        head: head.clone(),
+                        commit: batch.tip_id,
+                        change: Some(change.into()),
+                        head,
                         prev_head,
                     });
                 }

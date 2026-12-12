@@ -44,7 +44,7 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
     let (existing_cfg, already_installed) =
         Config::load_with_installed(repo).map_err(|e| step_err(1, "核对本机", e))?;
     let mut center = CenterConn::new(&repo.common_dir);
-    let (main_info, program_stale) = step1_check_local(repo, &mut center, opts.dry_run)?;
+    let main_info = step1_check_local(repo, &mut center, opts.dry_run)?;
 
     // 第 2 步：核对远端存在且可连。
     let (remote_url, remote_refs) = step2_check_remote(repo, &opts.remote, &main_info.branch)?;
@@ -83,7 +83,7 @@ pub fn install(repo: &Repo, opts: &InstallOpts) -> Result<(Value, String)> {
 
     // 第 4 步：写配置与登记插件，重读生效配置（全局 versions=false 时照实反映）。
     let (cfg, changed, set_github_interval) =
-        step4_configure_and_register(repo, opts, will_set_github_interval, program_stale)?;
+        step4_configure_and_register(repo, opts, will_set_github_interval)?;
 
     // 第 5 步：跑第一轮，第一份主干与现状单都由这一轮按三步顺序写出。
     step5_finish_install(
@@ -156,11 +156,7 @@ fn step5_finish_install(
     Ok((out, text))
 }
 
-fn step1_check_local(
-    repo: &Repo,
-    center: &mut CenterConn,
-    on_disk: bool,
-) -> Result<(MainInfo, bool)> {
+fn step1_check_local(repo: &Repo, center: &mut CenterConn, on_disk: bool) -> Result<MainInfo> {
     check_git_version(repo)?;
     let main_info = center.main_info(on_disk).map_err(|e| {
         if e.code == "not_initialized" {
@@ -175,11 +171,7 @@ fn step1_check_local(
     let recorded = repo
         .config("aigit.multi.program")
         .map_err(|e| step_err(1, "核对本机", e))?;
-    let program_stale = recorded
-        .as_deref()
-        .is_some_and(|p| !Path::new(p.trim()).is_file());
-    if !program_stale
-        && recorded.is_none()
+    if recorded.is_none()
         && find_plugin_in_dirs(&plugin_paths(repo), NAME).is_none()
         && std::env::current_exe()
             .ok()
@@ -191,7 +183,7 @@ fn step1_check_local(
             "步骤 1（核对本机）失败：找不到插件程序 aigit-multi；把它放进 PATH 或配进 aigit.pluginPath",
         );
     }
-    Ok((main_info, program_stale))
+    Ok(main_info)
 }
 
 fn step2_check_remote(
@@ -258,7 +250,6 @@ fn step4_configure_and_register(
     repo: &Repo,
     opts: &InstallOpts,
     set_github_interval: bool,
-    program_stale: bool,
 ) -> Result<(Config, bool, bool)> {
     let mut changed = false;
 
@@ -321,14 +312,15 @@ fn step4_configure_and_register(
     .map_err(|e| step_err(4, "写配置与登记", e))?;
     changed |= reg["changed"].as_bool().unwrap_or(false);
 
-    // 若登记的程序路径已失效或未能记下，重写为当前正在运行的程序。
+    // 若 aigit plugin add 未能在 aigit.pluginPath / PATH 上找到并修正登记路径，
+    // 再退回当前正在运行的程序路径，避免覆盖通过 current/bin 登记的路径。
     let after_program = repo
         .config("aigit.multi.program")
         .map_err(|e| step_err(4, "写配置与登记", e))?;
     let still_invalid = after_program
         .as_deref()
         .is_none_or(|p| !Path::new(p.trim()).is_file());
-    if program_stale || still_invalid {
+    if still_invalid {
         let exe = std::env::current_exe().map_err(|e| step_err(4, "写配置与登记", e.into()))?;
         let exe_str = exe.to_string_lossy();
         if after_program.as_deref() != Some(exe_str.as_ref()) {

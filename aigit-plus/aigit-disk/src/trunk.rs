@@ -71,7 +71,7 @@ pub fn query_aigit_changes(repo: &Repo) -> Result<DirMap<Option<String>>> {
 /// 2. 相对 `base = merge-base(HEAD, main)`，`HEAD` 改过的路径集合为空（例如刚做过“并入主干”合并提交且树与所并主干一致，即便之后主干又前进了）→ 是；
 /// 3. `HEAD` 改过的每个路径，在当前主干 `main` 上都是同样的 `(mode, oid)`（或同为删除）→ 是；
 /// 4. 否则若 `merge-tree --write-tree --merge-base base main HEAD` 无冲突且结果树等于 `main^{tree}`（例如并发改同一文件不同处并已落地但本目录未同步）→ 是；
-/// 5. 否则若余下每个不一致的路径都在主干历史 `base..main` 上出现过与 `HEAD` 完全一致的 `(mode, oid)`（即已进主干、主干后来又改过）→ 是；
+/// 5. 否则若余下每个不一致的路径都在主干可达历史 `base..main` 上出现过与 `HEAD` 完全一致的 `(mode, oid)`（含合并提交侧边带进来的落地，即已进主干、主干后来又改过）→ 是；
 /// 6. 其余一律返回 `false`，不误删未进主干的改动。
 pub fn is_content_in_trunk(repo: &Repo, wt: &Path, main_commit: Option<&str>) -> Result<bool> {
     let Some(main) = main_commit else {
@@ -208,7 +208,7 @@ fn all_appeared_in_trunk_history(
             "log",
             "--raw",
             "-m",
-            "--first-parent",
+            "--full-history",
             "--no-renames",
             "--no-abbrev",
             "-z",

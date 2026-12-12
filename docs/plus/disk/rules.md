@@ -86,7 +86,7 @@
    - `HEAD` 是主干祖先，或相对 `base = merge-base(HEAD, main)` 改过的路径集合为空 → 是；
    - 否则目录改过的每个路径，在当前主干上 `(mode, oid)`（或同为删除）完全一致 → 是；
    - 否则 `git merge-tree --write-tree --merge-base base main HEAD` 无冲突且结果树等于 `main^{tree}` → 是；
-   - 否则余下不一致的每个路径，都在主干历史 `base..main` 上出现过与 `HEAD` 完全一致的 `(mode, oid)`（说明已进主干、主干后来又改过）→ 是；
+   - 否则余下不一致的每个路径，都在主干可达历史 `base..main`（含合并提交侧边）上出现过与 `HEAD` 完全一致的 `(mode, oid)`（说明已进主干、主干后来又改过）→ 是；
    - 其余一律留下（`not_in_trunk`），不误删未进主干的本地提交。
 5. **被忽略文件只能是缓存或生成物**：缓存（`CACHEDIR.TAG` 或 `aigit-disk.cache`，且不得是软链接 `link`、跨挂载点 `mount` 或含工作目录 `worktree`）与匹配 `aigit.generated`（见 `../../plugins/conventions.md`）的被忽略路径允许跟着删；若还存在任何其它被忽略文件（如 `.env`，或 `.claude/` 里非生成物文件），留下并列出这些路径（`other_ignored`）。
 6. **超过 `--expire` 没人碰**：目录里非缓存、非生成物文件（不含目录自身 mtime，避免清缓存抬高父目录时间）与该工作目录 git 管理目录里 `index`、`HEAD`、`logs/HEAD` 最近一次写入时间早于 `--expire`（`--expire now` 或 `0` 跳过此项；否则 `recent`）。

@@ -4,6 +4,8 @@
 
 ## 上手：每件事一条命令
 
+装 aigit 时用带 `aigit-multi` 的包（`release/package.sh --with-multi`，支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后 `aigit multi ...` 即可直接用，升级和退回时随 `current` 一起切换。
+
 | 要做的事 | 命令 | 状态 |
 |---|---|---|
 | 把一个已经在用 aigit 的仓库接上远端 | `aigit multi install <远端>` | 已做 |
