@@ -13,13 +13,48 @@ pub use lock::{
 use crate::platform;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 /// 崩溃残留的 `*.tmp` 文件超过这个时间就可以清理（默认 1 小时）。
 pub const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
+
+/// 日志原地截断的默认上限（1 MiB）与保留尾部大小（512 KiB）。
+pub const DEFAULT_LOG_MAX: u64 = 1 << 20;
+pub const DEFAULT_LOG_KEEP: usize = 512 * 1024;
+
+/// 日志超过 `max_bytes` 时原地截掉前半、保留末尾至多 `keep_bytes`（按换行对齐，保持同 inode，
+/// 让已打开 `O_APPEND` 的句柄继续写入而不丢最近日志）。文件不存在或读失败时静默返回。
+pub fn trim_log_if_large(path: &Path, max_bytes: u64, keep_bytes: usize) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.len() <= max_bytes {
+        return;
+    }
+    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else {
+        return;
+    };
+    let keep = (meta.len() as usize).min(keep_bytes);
+    let start = meta.len().saturating_sub(keep as u64);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = Vec::with_capacity(keep);
+    if file.read_to_end(&mut buf).is_err() {
+        return;
+    }
+    let trim_idx = buf
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or(0, |pos| pos + 1);
+    let tail = &buf[trim_idx..];
+    if file.set_len(0).is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file.write_all(tail);
+    }
+}
 
 /// 与 `path` 同目录下的唯一临时文件名（`<文件名>.<pid>.<序号>.tmp`），
 /// 避免固定 `.new` 名在并发写入或 Windows 无锁读者场景下相撞。
@@ -526,5 +561,26 @@ mod tests {
             || Ok(None),
         );
         assert_eq!(timed, Ok(None));
+    }
+
+    #[test]
+    fn trim_log_if_large_truncates_in_place_preserving_tail_and_inode() {
+        let root = temp_root("trim-log");
+        let path = root.join("daemon.log");
+        let line = "entry line 0123456789abcdef\n";
+        let content: String = (0..120).map(|i| format!("{i:04} {line}")).collect();
+        fs::write(&path, &content).unwrap();
+        let before_id = platform::file_identity(&path);
+
+        trim_log_if_large(&path, 2048, 1024);
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(
+            after.len() <= 1024 && after.len() > 512,
+            "len={}",
+            after.len()
+        );
+        assert!(after.ends_with(&format!("0119 {line}")));
+        assert_eq!(platform::file_identity(&path), before_id);
+        let _ = fs::remove_dir_all(&root);
     }
 }

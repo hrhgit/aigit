@@ -70,7 +70,7 @@ impl Refused {
         None
     }
 
-    fn into_error(self) -> Error {
+    pub fn into_error(self) -> Error {
         let code = if self.code.is_empty() {
             Cow::Borrowed("aigit")
         } else {

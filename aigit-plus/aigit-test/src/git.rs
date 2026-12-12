@@ -86,11 +86,6 @@ impl Repo {
         })
     }
 
-    /// Return the root tree OID of `commit`.
-    pub fn tree_of(&self, commit: &str) -> Result<String> {
-        self.ok(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
-    }
-
     /// Whether `ancestor` is an ancestor of `descendant` (including `ancestor == descendant`).
     /// Returns `Ok(false)` when either commit is missing from the object store.
     pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
@@ -106,12 +101,6 @@ impl Repo {
                     .map(|_| false)
             }
         }
-    }
-
-    /// Parent commit OIDs of `commit` in parent order (`[p1, p2, ...]`).
-    pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
-        let line = self.ok(&["log", "-1", "--format=%P", commit])?;
-        Ok(line.split_whitespace().map(str::to_string).collect())
     }
 
     /// Commits along `to`'s first-parent line in `from..to` (oldest first) with their parents.
@@ -236,7 +225,7 @@ impl Repo {
     /// Candidate parent/side chains `(branch_good, commits)` to bisect when `bad`
     /// is a merge commit and `good` is the prior good commit.
     pub fn merge_drill_chains(&self, good: &str, bad: &str) -> Result<Vec<(String, Vec<String>)>> {
-        let parents = self.parents(bad)?;
+        let parents = self.commit_parents(bad)?;
         if parents.len() < 2 {
             return Ok(Vec::new());
         }

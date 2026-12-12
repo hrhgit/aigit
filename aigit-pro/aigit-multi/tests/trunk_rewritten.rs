@@ -55,34 +55,33 @@ fn scenario5_remote_rewritten_alarms_keeps_trunk_untouched_and_survives_state_lo
     );
 
     // 核对 remote_rewritten 警报：无插件名、给出两边提交号、办法写明“还没定，先别动远端，叫负责人看”。
-    let st_b = b.status_json();
-    let rr = st_b["alarms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["kind"] == "remote_rewritten")
-        .unwrap_or_else(|| panic!("expected remote_rewritten alarm: {}", st_b["alarms"]));
-    let text = rr["text"].as_str().unwrap();
-    assert!(!text.contains("aigit-multi"), "{text}");
-    assert!(text.contains(&l1), "{text}");
-    assert!(text.contains(&initial), "{text}");
-    assert!(text.contains("还没定，先别动远端，叫负责人看"), "{text}");
+    assert_remote_rewritten_alarm(&b.status_json(), &l1, &initial);
 
     // 版本照推照收：甲能收到乙的新改动 cb。
     let ra = a.run_once_ok();
     assert_eq!(ra["pushed_main"], false, "{ra}");
     assert_eq!(ra["received"], 1, "{ra}");
     assert!(a.open_changes().iter().any(|c| c["id"] == cb));
+    assert!(common::has_alarm(&a.status_json(), "remote_rewritten"));
+
+    // remote_rewritten 改由 status 现算，不再写入 state.json::trunk_alarm。
+    let st_file: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(b.data_dir().join("multi").join("state.json")).unwrap(),
+    )
+    .unwrap();
     assert!(
-        a.status_json()["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "remote_rewritten")
+        st_file
+            .get("trunk_alarm")
+            .is_none_or(serde_json::Value::is_null),
+        "remote_rewritten must not be persisted in trunk_alarm: {st_file}"
     );
 
-    // 删除乙的 state.json：从远端本机现状单取回 synced_shared，下一轮照样认出改写！
+    // 删除乙的 state.json 后无需重跑一轮，status 立刻从远端本机现状单抄本现算出 remote_rewritten！
     fs::remove_file(b.data_dir().join("multi").join("state.json")).unwrap();
+    assert!(
+        common::has_alarm(&b.status_json(), "remote_rewritten"),
+        "status must compute remote_rewritten live right after state.json loss"
+    );
     let rb2 = b.run_once_ok();
     assert_eq!(rb2["pushed_main"], false, "{rb2}");
     assert_eq!(
@@ -93,13 +92,19 @@ fn scenario5_remote_rewritten_alarms_keeps_trunk_untouched_and_survives_state_lo
         Some(initial.as_str())
     );
     assert!(
-        b.status_json()["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "remote_rewritten"),
+        common::has_alarm(&b.status_json(), "remote_rewritten"),
         "must still detect rewrite from remote self manifest after state.json loss"
     );
+}
+
+fn assert_remote_rewritten_alarm(st: &serde_json::Value, synced: &str, shared: &str) {
+    let rr = common::find_alarm(st, "remote_rewritten")
+        .unwrap_or_else(|| panic!("expected remote_rewritten alarm: {}", st["alarms"]));
+    let text = rr["text"].as_str().unwrap();
+    assert!(!text.contains("aigit-multi"), "{text}");
+    assert!(text.contains(synced), "{text}");
+    assert!(text.contains(shared), "{text}");
+    assert!(text.contains("还没定，先别动远端，叫负责人看"), "{text}");
 }
 
 /// 第 5 节：收版本“对面关了”的两个等之一——本机主干还没包含对端现状单的 `synced_shared` 时不关。
@@ -230,4 +235,72 @@ fn close_waits_when_revert_is_not_in_peer_synced_shared() {
     let rb_final = b.run_once_ok();
     assert_eq!(rb_final["closed"], 1, "{rb_final}");
     assert!(!b.open_changes().iter().any(|c| c["id"] == c2));
+}
+
+/// 空转指纹包含 `repo.site()`：仓库目录搬家后即使无事件也不误命中空转快路径，
+/// 而是走完整一轮核对本机现状单 `site`（并在 `--moved` 接管后刷新远端 `site`）。
+#[test]
+fn idle_fingerprint_includes_repo_site_on_directory_move() {
+    let cluster = Cluster::new("site-fp", &["alpha"]);
+    let a = &cluster.machines[0];
+    a.install_origin();
+    // install 第一轮开头远端为空，先跑一轮落稳指纹，再确认空转命中 noop: true。
+    a.run_once_ok();
+    let idle = a.run_once_ok();
+    assert_eq!(idle["noop"], true, "expected idle noop before move: {idle}");
+
+    let orig = a.repo().to_path_buf();
+    let moved = cluster.root.join("alpha-moved");
+    fs::rename(&orig, &moved).unwrap();
+
+    let aigit_exe = a.inner.aigit.to_string_lossy().into_owned();
+    let res = a.inner.exec(
+        common::MULTI,
+        &moved,
+        &["run", "--once", "--json"],
+        &[("AIGIT_EXE", aigit_exe.as_str())],
+        None,
+    );
+    // 先搬回原路径保证即便断言失败 Cluster::drop 也能正常清理。
+    fs::rename(&moved, &orig).unwrap();
+
+    assert_ne!(
+        res.code, 0,
+        "moved repo must break idle fingerprint and detect duplicate_machine: {}",
+        res.out
+    );
+    assert_eq!(res.json["error"], "duplicate_machine", "{}", res.out);
+}
+
+/// `offline_since` 按远端分桶：切到另一个可用远端再切回时保留原远端的离线起点。
+#[test]
+fn offline_since_tracked_per_remote_across_switch() {
+    let cluster = Cluster::new("off-per-rem", &["alpha"]);
+    let a = &cluster.machines[0];
+    a.install_origin();
+
+    // origin 断网 -> 记下 origin 的 offline_since。
+    let dead = cluster.root.join("dead-origin.git");
+    a.set_remote_url(dead.to_str().unwrap());
+    assert_ne!(a.run_once().code, 0);
+    let orig_since = a.status_json()["offline_since"]
+        .as_i64()
+        .expect("origin offline_since");
+
+    // 切到可连通的 backup 远端并成功同步一轮：backup 无离线起点。
+    a.inner.git(
+        a.repo(),
+        &["remote", "add", "backup", cluster.remote.to_str().unwrap()],
+    );
+    a.config("aigit-multi.remote", "backup");
+    assert!(a.status_json()["offline_since"].is_null());
+    a.run_once_ok();
+    assert!(a.status_json()["offline_since"].is_null());
+
+    // 切回 origin：原离线起点仍保留；恢复连通后清空。
+    a.config("aigit-multi.remote", "origin");
+    assert_eq!(a.status_json()["offline_since"].as_i64(), Some(orig_since));
+    a.set_remote_url(cluster.remote.to_str().unwrap());
+    a.run_once_ok();
+    assert!(a.status_json()["offline_since"].is_null());
 }

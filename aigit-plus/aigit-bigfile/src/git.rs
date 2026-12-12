@@ -62,12 +62,6 @@ impl Repo {
         })
     }
 
-    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
-        let out = self.run(&["merge-base", a, b])?;
-        let id = out.text();
-        Ok((out.code == 0 && !id.is_empty()).then_some(id))
-    }
-
     /// 两版之间改过的文件，不认改名（改名就是删一个、加一个）。
     pub fn diff(&self, from: &str, to: &str) -> Result<Vec<Change>> {
         let args = ["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to];

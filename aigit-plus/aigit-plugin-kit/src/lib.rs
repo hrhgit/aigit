@@ -20,6 +20,8 @@ pub mod testing;
 pub mod util;
 pub mod version;
 
+pub use util::{format_age, format_duration};
+
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fmt::Display;

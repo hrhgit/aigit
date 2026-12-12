@@ -21,7 +21,7 @@ pub mod trunk;
 
 pub use aigit_plugin_kit::aigit::Point;
 use aigit_plugin_kit::git::Git;
-pub use aigit_plugin_kit::{Error, Result, err, now};
+pub use aigit_plugin_kit::{Error, Result, err, format_age, now};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
@@ -91,19 +91,5 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", b / KIB)
     } else {
         format!("{bytes} B")
-    }
-}
-
-/// 给人看的时间差（多久之前）。
-pub fn format_age(now_secs: i64, ts: i64) -> String {
-    let diff = now_secs.saturating_sub(ts);
-    if diff < 60 {
-        format!("{diff} 秒前")
-    } else if diff < 3600 {
-        format!("{} 分钟前", diff / 60)
-    } else if diff < 86_400 {
-        format!("{:.1} 小时前", diff as f64 / 3600.0)
-    } else {
-        format!("{:.1} 天前", diff as f64 / 86_400.0)
     }
 }

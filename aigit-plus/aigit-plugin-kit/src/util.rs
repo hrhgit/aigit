@@ -1,5 +1,5 @@
 //! 插件共用的纯辅助小工具：FNV-1a 散列、路径前缀匹配、相对路径规整、
-//! 上限 8 线程的并行执行，以及带独立 stdin 写线程的子进程执行。
+//! 人类可读相对时间/时长格式、上限 8 线程的并行执行，以及带独立 stdin 写线程的子进程执行。
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -139,6 +139,26 @@ pub fn for_each_parallel_until<T: Sync>(
     }
 }
 
+/// 给人看的时间差（多久之前，如 `2 秒前`、`3 分钟前`、`2 小时前`、`3 天前`）。
+pub fn format_age(now_secs: i64, ts: i64) -> String {
+    let diff = now_secs.saturating_sub(ts);
+    format!("{}前", format_duration(diff))
+}
+
+/// 给人看的持续时长（如 `5 秒`、`12 分钟`、`2 小时`、`3 天`）。
+pub fn format_duration(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs} 秒")
+    } else if secs < 3600 {
+        format!("{} 分钟", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} 小时", secs / 3600)
+    } else {
+        format!("{} 天", secs / 86_400)
+    }
+}
+
 /// 限时等子进程自己退出；超过 `grace` 还没退就强杀并回收，避免留僵尸进程。
 pub fn reap_child(child: &mut Child, grace: Duration) {
     let deadline = Instant::now() + grace;
@@ -244,6 +264,21 @@ mod tests {
             sum.fetch_add(*n, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 7 + 465);
+    }
+
+    #[test]
+    fn format_duration_and_age_cover_units_and_clamp_negative() {
+        assert_eq!(format_duration(-5), "0 秒");
+        assert_eq!(format_duration(0), "0 秒");
+        assert_eq!(format_duration(59), "59 秒");
+        assert_eq!(format_duration(60), "1 分钟");
+        assert_eq!(format_duration(3599), "59 分钟");
+        assert_eq!(format_duration(3600), "1 小时");
+        assert_eq!(format_duration(86_399), "23 小时");
+        assert_eq!(format_duration(86_400), "1 天");
+        assert_eq!(format_age(1000, 995), "5 秒前");
+        assert_eq!(format_age(1000, 1050), "0 秒前");
+        assert_eq!(format_age(10_000, 10_000 - 7200), "2 小时前");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! git 布尔配置解析（对照真实 `git config --type=bool`）与配置文件戳监视测试。
 
-use aigit_plugin_kit::git::{ConfigWatch, Git, command, output, parse_bool};
+use aigit_plugin_kit::git::{ConfigWatch, Git, command, output, parse_bool, split_log_records};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -222,4 +222,113 @@ fn config_watch_reloads_only_when_repo_global_or_xdg_config_changes() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+fn commit_file(repo: &Path, git: &Git, file: &str, body: &str, msg: &str) -> String {
+    fs::write(repo.join(file), body).unwrap();
+    assert_eq!(
+        output(command(repo).args(["add", "."]), None).unwrap().code,
+        0
+    );
+    assert_eq!(
+        output(command(repo).args(["commit", "-qm", msg]), None)
+            .unwrap()
+            .code,
+        0
+    );
+    git.ok(&["rev-parse", "HEAD"]).unwrap()
+}
+
+#[test]
+fn git_ops_local_config_and_refs() {
+    let root = temp_root("git-ops-refs");
+    let repo = root.join("repo");
+    init_repo(&repo);
+    let git = Git::discover(&repo, false).unwrap();
+
+    git.set_local_config("user.name", "Kit Test").unwrap();
+    git.set_local_config("user.email", "kit@example.com")
+        .unwrap();
+    git.set_local_config("aigit-kit.k", "v1").unwrap();
+    git.set_local_config("aigit-kit.k", "v2").unwrap();
+    assert_eq!(git.config_local_all("aigit-kit.k").unwrap(), vec!["v2"]);
+    assert!(git.unset_local_config("aigit-kit.k").unwrap());
+    assert!(!git.unset_local_config("aigit-kit.k").unwrap());
+
+    let c1 = commit_file(&repo, &git, "a.txt", "1\n", "c1");
+    let c2 = commit_file(&repo, &git, "a.txt", "2\n", "c2");
+
+    git.update_ref("refs/test-a/one", &c1).unwrap();
+    git.update_ref("refs/test-b/two", &c2).unwrap();
+    assert_eq!(
+        git.read_ref("refs/test-a/one").unwrap().as_deref(),
+        Some(c1.as_str())
+    );
+    assert_eq!(git.read_ref("refs/test-a/missing").unwrap(), None);
+    let refs = git
+        .list_refs_many(&["refs/test-a/", "refs/test-b/"])
+        .unwrap();
+    assert_eq!(refs.len(), 2);
+    assert_eq!(
+        refs.get("refs/test-a/one").map(String::as_str),
+        Some(c1.as_str())
+    );
+    assert_eq!(
+        refs.get("refs/test-b/two").map(String::as_str),
+        Some(c2.as_str())
+    );
+    git.delete_ref("refs/test-a/one").unwrap();
+    assert_eq!(git.read_ref("refs/test-a/one").unwrap(), None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn git_ops_ancestry_commits_and_log_records() {
+    let root = temp_root("git-ops-hist");
+    let repo = root.join("repo");
+    init_repo(&repo);
+    let git = Git::discover(&repo, false).unwrap();
+    git.set_local_config("user.name", "Kit Test").unwrap();
+    git.set_local_config("user.email", "kit@example.com")
+        .unwrap();
+
+    let c1 = commit_file(&repo, &git, "a.txt", "1\n", "c1");
+    let c2 = commit_file(&repo, &git, "a.txt", "2\n", "c2");
+    let tree1 = git.tree_of(&c1).unwrap();
+    let orphan = git
+        .run_input(&["commit-tree", &tree1], Some(b"orphan\n"))
+        .unwrap()
+        .checked(|| "commit-tree".into())
+        .unwrap()
+        .text();
+
+    let fake_oid = "0".repeat(40);
+    assert!(git.has_commit(&c1).unwrap());
+    assert!(!git.has_commit(&fake_oid).unwrap());
+    assert_eq!(
+        git.missing_commits(&[c1.clone(), fake_oid.clone(), c2.clone()])
+            .unwrap(),
+        vec![fake_oid.clone()]
+    );
+    assert!(git.is_ancestor(&c1, &c2).unwrap());
+    assert!(!git.is_ancestor(&c2, &c1).unwrap());
+    assert!(git.is_reachable_ancestor(&c1, &c2).unwrap());
+    assert!(!git.is_reachable_ancestor(&fake_oid, &c2).unwrap());
+    assert_eq!(
+        git.merge_base(&c1, &c2).unwrap().as_deref(),
+        Some(c1.as_str())
+    );
+    assert!(git.merge_base_exists(&c1, &c2).unwrap());
+    assert!(!git.merge_base_exists(&c2, &orphan).unwrap());
+    assert_eq!(git.commit_parents(&c1).unwrap(), Vec::<String>::new());
+    assert_eq!(git.commit_parents(&c2).unwrap(), vec![c1.clone()]);
+    assert!(git.commit_time(&c2).unwrap() > 0);
+
+    let recs = git
+        .log_records(&["log", "--format=%H:%s%x1e", &c2], "读提交日志")
+        .unwrap();
+    assert_eq!(recs, vec![format!("{c2}:c2"), format!("{c1}:c1")]);
+    let split: Vec<&str> = split_log_records("\n\rfirst\x1e\nsecond\x1e\n").collect();
+    assert_eq!(split, vec!["first", "second"]);
+    let _ = fs::remove_dir_all(&root);
 }

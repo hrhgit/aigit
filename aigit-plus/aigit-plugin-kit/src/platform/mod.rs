@@ -27,9 +27,6 @@ use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitSta
 use std::sync::OnceLock;
 use std::time::Duration;
 
-/// 后台进程日志超过这么大就清空重写（1 MiB）。
-const LOG_MAX: u64 = 1 << 20;
-
 /// 每个程序启动时第一件事：自己的标准输入输出不交给自己起的程序（Windows 上才有事做，
 /// 见 `windows.rs` 的同名函数）。插件经 [`crate::version::handle`] 调到。
 pub fn keep_std_handles() {
@@ -143,9 +140,11 @@ pub fn spawn_detached(
     if let Some(parent) = log.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    if std::fs::metadata(log).is_ok_and(|m| m.len() > LOG_MAX) {
-        File::create(log)?;
-    }
+    crate::fsutil::trim_log_if_large(
+        log,
+        crate::fsutil::DEFAULT_LOG_MAX,
+        crate::fsutil::DEFAULT_LOG_KEEP,
+    );
     let out = File::options().create(true).append(true).open(log)?;
     let mut cmd = Command::new(exe);
     crate::aigit::clear_detached_env(&mut cmd);

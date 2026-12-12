@@ -7,7 +7,7 @@ use common::{
 };
 use serde_json::{Value, json};
 use std::fs;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[test]
 fn f11_f12_keep_days_config_change_and_hourly_expiry_timer() {
@@ -256,9 +256,24 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
             .map(|s| s.contains("配置"))
             .unwrap_or(false)
     });
-    let start = Instant::now();
-    std::thread::sleep(Duration::from_millis(1200));
-    let _ = start;
+    // 配置写坏期间，用旧配置照常跑出一轮真实同步：state.json 保留独立 config_error，不覆盖成功 last_round。
+    let wa = a.connect("wa");
+    let vref_bad = publish_file_vref(a, &wa, "during_bad_cfg.txt", "syncs with old cfg\n");
+    wait_until("f17 sync with old cfg", WAIT_LIMIT, || {
+        cluster.remote_refs().contains_key(&vref_bad)
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    let st_during = read_state_json(a).expect("state.json during bad config");
+    assert_eq!(
+        st_during["last_round"]["ok"], true,
+        "config error must not clobber real ok last_round: {st_during}"
+    );
+    assert!(
+        st_during["config_error"]["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("pollInterval")),
+        "expected dedicated config_error in state.json: {st_during}"
+    );
     let log = fs::read_to_string(&log_path).unwrap_or_default();
     let cfg_lines = log.lines().filter(|l| l.contains("配置")).count();
     assert!(
@@ -266,17 +281,12 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
         "daemon spammed config error log ({cfg_lines} lines):\n{log}"
     );
 
-    // 修好配置并发布改动，守护进程自动恢复并同步上远端。
+    // 修好配置并发布改动，守护进程自动清除 config_error 并同步上远端。
     a.config("aigit-multi.pollInterval", "1");
-    let wa = a.connect("wa");
-    a.write(&wa, "ok.txt", "recovered\n");
-    let p = a.publish(&wa);
-    let c = p["status"]["change"]["id"].as_str().unwrap().to_string();
-    let v = p["status"]["version"]["commit"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let vref = format!("refs/aigit/v/{c}/{v}");
+    wait_until("f17 config_error cleared", WAIT_LIMIT, || {
+        read_state_json(a).is_some_and(|v| v.get("config_error").is_none_or(Value::is_null))
+    });
+    let vref = publish_file_vref(a, &wa, "ok.txt", "recovered\n");
     wait_until("f17 recovered sync", WAIT_LIMIT, || {
         cluster.remote_refs().contains_key(&vref)
     });
@@ -289,6 +299,20 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
         .filter(|c| c == "config")
         .count();
     assert!(cfg_calls < 20, "too many git config calls: {cfg_calls}");
+}
+
+fn publish_file_vref(a: &common::Machine, wt: &std::path::Path, file: &str, body: &str) -> String {
+    a.write(wt, file, body);
+    let p = a.publish(wt);
+    let c = p["status"]["change"]["id"].as_str().unwrap();
+    let v = p["status"]["version"]["commit"].as_str().unwrap();
+    format!("refs/aigit/v/{c}/{v}")
+}
+
+fn read_state_json(a: &common::Machine) -> Option<Value> {
+    fs::read_to_string(a.data_dir().join("multi").join("state.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
 }
 
 #[test]

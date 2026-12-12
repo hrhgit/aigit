@@ -64,23 +64,24 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 - **常驻循环**：只有一处算“下次何时醒”，间隔不低于 `pollInterval`，任何出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；默认 `idleExit = 0` 不因闲着退出，设非 0 时有出错或欠推（`push_deferred`）也不退；每轮醒来比对启动时的程序文件（保留 `current` 软链/联接路径，先用文件身份+长度+修改时间快判，有变再算 FNV-1a-64 内容摘要），已换成新版本就记日志放锁退出、下一次事件拉起新程序（读不到文件时不退出）；找本机 `aigit` 优先用 `AIGIT_EXE`，其次同目录，最后查 `PATH`；起中心流失败时同一原因记一次日志、写入 `last_round`（错码 `center`）并出 `center` 警报；轮询中心用 `AIGIT_NO_RUNNER=1` 只读流，每轮独立开流、跑完即关，不留僵尸子进程；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；发现不再登记、`aigit-multi.remote` 没了或 `aigit-multi.paused=true` 即正常放锁退出。
 - **`<数据目录>/multi/` 目录**（`uninstall` 全删）：`daemon.lock`、`round.lock`、`state.json`、`daemon.log`（超过 1 MiB 原地截掉前半）。
 
-`state.json` 保存 13 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
+`state.json` 保存 14 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
 
 | 字段 | 记什么 | 丢了会怎样 |
 |---|---|---|
-| `fingerprint` | 上一完整轮开头的输入指纹（事件序号、主干、合并规则、机器名、配置、`ls-remote`） | 下一轮多做一次完整核对，结果不变 |
+| `fingerprint` | 上一完整轮开头的输入指纹（事件序号、主干、合并规则、机器名、位置 `site`、配置、`ls-remote`） | 下一轮多做一次完整核对，结果不变 |
 | `last_round` | 上一轮远端、时间、耗时、成败、错误码/说明、`peer_errors` 及该轮结束时的主干快照（`shared_main`、`synced_shared`） | `status` 暂不显示上一轮记录与瞬时远端错，下一轮重新记上 |
-| `offline_since` | 连续离线起点时间 | `status` 暂不显示离线起点，下一轮离线重新记上 |
+| `offline_since` | 按远端记下连续离线起点时间 | `status` 暂不显示离线起点，下一轮离线重新记上 |
 | `applied` | 每台对端机器上次用过的现状单 OID、当时本机主干、是否用完整 | 下一轮对各台重核一次（`publish`/`close` 均幂等） |
 | `last_push_attempt_at` | 上次试推的 Unix 秒 | 下一次推送不受上一次 `pushInterval` 节流 |
 | `push_deferred` | 上一轮是否有被节流延后的推送 | 下一轮按指纹重算，有待推项仍会照常推 |
 | `last_expire_check_at` | 上次检查 `keepDays` 过期的时间 | 下一轮立刻检查一次过期 |
 | `last_sweep_at` | 上次清扫孤儿引用的时间 | 下一轮立刻清扫一次 |
 | `synced_shared` | 按远端记下上次合上共有主干的提交号 | 回退到远端本机现状单；两处都没有才退回 `merge-base`（此时认不出刚发生的强推） |
-| `trunk_alarm` | 主干停下时挂出的 `main_conflict`/`remote_rewritten` 警报 | 下一轮重新核对并挂回 |
+| `trunk_alarm` | 主干停下时挂出的 `main_conflict` 警报（`remote_rewritten` 改在 `status` 现算） | 下一轮重新核对并挂回 |
+| `config_error` | 常驻运行中读配置失败的记录（独立于 `last_round`，不覆盖真实同步轮结果） | 下一次配置重读失败重新记上 |
 | `round_started_at` | 当前正在跑的一轮的开始时间（Unix 秒；本轮结束即清空） | `status` 暂看不出当前这一轮跑了多久或是否卡住，下一轮开始重新记上，不影响正确性 |
 | `daemon_version` | 当前在跑的常驻同步程序版本串（`aigit-multi --version`） | `status` 暂看不出常驻是否在跑旧版本，下一轮重新记上，不影响自退出换新与正确性 |
-| `daemon_pid` | 当前在跑的常驻同步程序进程号（Windows 读锁文件受阻时的回退） | `run`/`start` 暂不显示 PID，不影响互斥与正确性 |
+| `daemon_pid` | 当前在跑的常驻同步程序进程号（Windows 读锁文件受阻时的回退，读时核对进程存活） | `run`/`start` 暂不显示 PID，不影响互斥与正确性 |
 
 ## 配置
 
@@ -125,7 +126,7 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 
 ## 警报
 
-警报字段统一为 `kind`、`text`、`since`（`text` 不写插件名）。`duplicate_machine`、`forgotten`、`format`、`merge_rules`、`branch_mismatch`、`not_running` 均现算；`last_round` 类警报只认当前 `remote`。
+警报字段统一为 `kind`、`text`、`since`（`text` 不写插件名）。`duplicate_machine`、`forgotten`、`format`、`merge_rules`、`branch_mismatch`、`not_running`、`remote_rewritten` 均现算；`config` 读独立字段 `config_error`；`last_round` 类警报只认当前 `remote`。
 
 | 警报 | 什么时候 | 办法 | 状态 |
 |---|---|---|---|

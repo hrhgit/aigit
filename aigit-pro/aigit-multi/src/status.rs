@@ -156,7 +156,7 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
     let view = &snap.view;
     let last_round = state.and_then(|s| s.last_round_for(remote_name));
 
-    let (trunk_json, unshared) = build_trunk_json(
+    let (trunk_json, unshared, remote_rewritten) = build_trunk_json(
         repo,
         cfg,
         remote_name,
@@ -191,6 +191,7 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         seen_machines: &view.seen_machines,
         state,
         unshared,
+        remote_rewritten: remote_rewritten.as_deref(),
         now_secs,
     })
     .iter()
@@ -229,10 +230,17 @@ fn build_trunk_json(
     snap: &ConsistentSnapshot,
     last_round: Option<&LastRound>,
     now_secs: i64,
-) -> Result<(Value, UnsharedInfo)> {
+) -> Result<(Value, UnsharedInfo, Option<String>)> {
     let main_info = &snap.main_info;
     let (shared_main, synced_shared) = resolve_trunk_snapshot(repo, remote_name, snap, last_round)?;
     let rel = trunk::relation(repo, &main_info.main, shared_main.as_deref())?;
+    let remote_rewritten = trunk::check_remote_rewritten(
+        repo,
+        &main_info.main,
+        shared_main.as_deref(),
+        synced_shared.as_deref(),
+        Some(rel),
+    )?;
     let landed_calc = landed::compute(
         repo,
         center,
@@ -266,7 +274,7 @@ fn build_trunk_json(
         oldest_at: landed_calc.oldest_unshared_at,
         alarm_after: cfg.alarm_after,
     };
-    Ok((trunk_json, unshared))
+    Ok((trunk_json, unshared, remote_rewritten))
 }
 
 /// 一轮进行中时，“上一轮 / 共有 / 上次合上”统一取上一轮写完时落盘的那份快照，避免一屏内字段打架。

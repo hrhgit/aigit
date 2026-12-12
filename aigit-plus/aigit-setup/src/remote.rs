@@ -149,7 +149,7 @@ pub fn apply_machine_name(git: &Git, name: &str) -> Result<bool> {
     if cur.len() == 1 && cur[0] == name {
         return Ok(false);
     }
-    git.checked(&["config", "--local", "--replace-all", KEY_MACHINE_NAME, name])?;
+    git.set_local_config(KEY_MACHINE_NAME, name)?;
     Ok(true)
 }
 

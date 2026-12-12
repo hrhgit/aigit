@@ -8,13 +8,13 @@ use aigit_plugin_kit::fsutil::{self, FileLock};
 use aigit_plugin_kit::platform;
 use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 /// `daemon.log` 截断上限（1 MiB），超过后保留后半（512 KiB）。
-pub const DAEMON_LOG_MAX: u64 = 1 << 20;
-const DAEMON_LOG_KEEP: usize = 512 * 1024;
+pub const DAEMON_LOG_MAX: u64 = fsutil::DEFAULT_LOG_MAX;
+const DAEMON_LOG_KEEP: usize = fsutil::DEFAULT_LOG_KEEP;
 pub(crate) const MAX_BACKOFF: Duration = Duration::from_secs(60);
 pub(crate) const MIN_WAKE_STEP: Duration = Duration::from_millis(100);
 pub(crate) const START_WAIT_LIMIT: Duration = Duration::from_secs(5);
@@ -75,11 +75,13 @@ pub(crate) fn write_daemon_pid(lock: &FileLock) {
 }
 
 /// 读取当前常驻同步程序的 PID：优先读 `daemon.lock`（Unix 上立即可读），
-/// 读不到（如 Windows 上排他锁拒绝并发读）时回退 `state.json` 的 `daemon_pid`。
+/// 读不到（如 Windows 上排他锁拒绝并发读）或其中 PID 已退出时回退 `state.json` 的 `daemon_pid`；
+/// 两条路径均经 `platform::is_process_alive` 核对进程存活，避免强杀后极短窗口读到旧 PID。
 pub(crate) fn read_daemon_pid(repo: &Repo) -> Option<u32> {
     if let Ok(text) = fs::read_to_string(repo.daemon_lock_path())
         && let Ok(pid) = text.trim().parse::<u32>()
         && pid > 0
+        && platform::is_process_alive(pid)
     {
         return Some(pid);
     }
@@ -87,7 +89,7 @@ pub(crate) fn read_daemon_pid(repo: &Repo) -> Option<u32> {
         .ok()
         .flatten()
         .and_then(|st| st.daemon_pid)
-        .filter(|&pid| pid > 0)
+        .filter(|&pid| pid > 0 && platform::is_process_alive(pid))
 }
 
 /// 短暂重试读取常驻 PID（兜住刚拿到 `daemon.lock`、尚未写完 PID 的极短窗口）。
@@ -212,7 +214,7 @@ pub(crate) fn set_daemon_meta(repo: &Repo, version: Option<&str>, pid: Option<u3
                 &repo.round_lock_path(),
                 Duration::from_secs(2),
             ) {
-                ensure_daemon_meta_unlocked(repo, ver, pid);
+                ensure_daemon_meta_unlocked(repo, ver, pid, None);
             }
         }
         None => {
@@ -224,7 +226,8 @@ pub(crate) fn set_daemon_meta(repo: &Repo, version: Option<&str>, pid: Option<u3
             {
                 let v_cleared = st.daemon_version.take().is_some();
                 let p_cleared = st.daemon_pid.take().is_some();
-                if v_cleared || p_cleared {
+                let c_cleared = st.clear_config_error();
+                if v_cleared || p_cleared || c_cleared {
                     let _ = st.write(&repo.state_path());
                 }
             }
@@ -232,8 +235,14 @@ pub(crate) fn set_daemon_meta(repo: &Repo, version: Option<&str>, pid: Option<u3
     }
 }
 
-/// 持有 `round.lock` 时确保 `state.json` 里记着当前常驻程序版本与 PID（仅在缺失或不同才写盘）。
-pub(crate) fn ensure_daemon_meta_unlocked(repo: &Repo, version: &str, pid: Option<u32>) {
+/// 持有 `round.lock` 时确保 `state.json` 里记着当前常驻程序版本、PID 与运行中配置错误态
+/// （不改动 `last_round`，仅在缺失或不同才写盘）。
+pub(crate) fn ensure_daemon_meta_unlocked(
+    repo: &Repo,
+    version: &str,
+    pid: Option<u32>,
+    config_error: Option<&str>,
+) {
     if !repo.state_dir.is_dir() {
         return;
     }
@@ -241,39 +250,67 @@ pub(crate) fn ensure_daemon_meta_unlocked(repo: &Repo, version: &str, pid: Optio
         Ok(Some(s)) => s,
         _ => State::default(),
     };
-    if st.daemon_version.as_deref() != Some(version) || st.daemon_pid != pid {
+    let mut dirty = false;
+    if st.daemon_version.as_deref() != Some(version) {
         st.daemon_version = Some(version.to_string());
+        dirty = true;
+    }
+    if st.daemon_pid != pid {
         st.daemon_pid = pid;
+        dirty = true;
+    }
+    match config_error {
+        Some(msg) => {
+            if st.config_error.as_ref().map(|c| c.text.as_str()) != Some(msg) {
+                st.set_config_error(msg.to_string(), now());
+                dirty = true;
+            }
+        }
+        None => {
+            if st.clear_config_error() {
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
         let _ = st.write(&repo.state_path());
     }
 }
 
-/// 尽力拿 `round.lock` 把常驻层的错误（`config` / `center`）记入 `state.json`。
+/// 尽力拿 `round.lock` 单独更新 `state.json::config_error`（绝不覆盖 `last_round`）。
+pub(crate) fn set_config_error(repo: &Repo, msg: Option<&str>, version: &str) {
+    if let Ok(Some(_lock)) =
+        fsutil::try_lock_exclusive_checked_within(&repo.round_lock_path(), Duration::from_secs(2))
+    {
+        ensure_daemon_meta_unlocked(repo, version, Some(std::process::id()), msg);
+    }
+}
+
+/// 持有 `round.lock` 且配置刚成功读出时清除 `state.json` 里残留的 `config_error`（供 `run --once` 用）。
+pub(crate) fn clear_config_error_unlocked(repo: &Repo) {
+    if let Ok(Some(mut st)) = State::read(&repo.state_path())
+        && st.clear_config_error()
+    {
+        let _ = st.write(&repo.state_path());
+    }
+}
+
+/// 尽力拿 `round.lock` 把常驻连不上本机中心的错误（`center`）记入 `state.json`。
 pub(crate) fn record_daemon_error(repo: &Repo, cfg: &Config, code: &str, msg: &str, version: &str) {
     if let Ok(Some(_lock)) =
         fsutil::try_lock_exclusive_checked_within(&repo.round_lock_path(), Duration::from_secs(2))
     {
-        record_error_unlocked(repo, cfg, code, msg, version);
+        let remote = cfg.remote.as_deref().unwrap_or("");
+        let mut st = match State::read(&repo.state_path()) {
+            Ok(Some(s)) => s,
+            _ => State::default(),
+        };
+        st.daemon_version = Some(version.to_string());
+        st.daemon_pid = Some(std::process::id());
+        st.record_error(remote, now(), 0, code, msg.to_string());
+        // 尽力写入状态文件，写盘失败不影响常驻主循环继续运行。
+        let _ = st.write(&repo.state_path());
     }
-}
-
-pub(crate) fn record_error_unlocked(
-    repo: &Repo,
-    cfg: &Config,
-    code: &str,
-    msg: &str,
-    version: &str,
-) {
-    let remote = cfg.remote.as_deref().unwrap_or("");
-    let mut st = match State::read(&repo.state_path()) {
-        Ok(Some(s)) => s,
-        _ => State::default(),
-    };
-    st.daemon_version = Some(version.to_string());
-    st.daemon_pid = Some(std::process::id());
-    st.record_error(remote, now(), 0, code, msg.to_string());
-    // 尽力写入状态文件，写盘失败不影响常驻主循环继续运行。
-    let _ = st.write(&repo.state_path());
 }
 
 /// 写一行常驻日志：总是输出到 stderr；若当前进程不是经 `daemon.log` 重定向启动（如从终端直接运行），
@@ -293,32 +330,7 @@ pub(crate) fn log_daemon(repo: &Repo, msg: &str) {
 
 /// `daemon.log` 超过 1 MiB 时原地截掉前半（保持同 inode，让 `O_APPEND` 的 stderr 继续写入）。
 pub fn trim_log_if_large(path: &Path) {
-    let Ok(meta) = fs::metadata(path) else {
-        return;
-    };
-    if meta.len() <= DAEMON_LOG_MAX {
-        return;
-    }
-    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path) else {
-        return;
-    };
-    let keep = (meta.len() as usize).min(DAEMON_LOG_KEEP);
-    let start = meta.len().saturating_sub(keep as u64);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return;
-    }
-    let mut buf = Vec::with_capacity(keep);
-    if file.read_to_end(&mut buf).is_err() {
-        return;
-    }
-    let trim_idx = buf
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(0, |pos| pos + 1);
-    let tail = &buf[trim_idx..];
-    if file.set_len(0).is_ok() && file.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = file.write_all(tail);
-    }
+    fsutil::trim_log_if_large(path, DAEMON_LOG_MAX, DAEMON_LOG_KEEP);
 }
 
 #[cfg(test)]
@@ -412,5 +424,43 @@ mod tests {
         assert!(after.len() > DAEMON_LOG_KEEP / 2);
         assert!(after.ends_with(&format!("{:06} {line}", repeats - 1)));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_daemon_pid_filters_dead_pids_in_lock_and_state_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("aigit-multi-pid-check-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let out = aigit_plugin_kit::git::output(
+            aigit_plugin_kit::git::command(&dir).args(["init", "-q"]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.code, 0);
+        let repo = Repo::discover(&dir).unwrap();
+        fs::create_dir_all(&repo.state_dir).unwrap();
+
+        // 取一个已经退出的子进程 PID，确保它肯定不再活着。
+        let mut short_child = platform::shell_command("exit 0", &[]).spawn().unwrap();
+        let dead_pid = short_child.id();
+        let _ = short_child.wait();
+
+        // 1. state.json 回退里是死 PID、daemon.lock 缺失 -> 返回 None。
+        let mut st = State {
+            daemon_pid: Some(dead_pid),
+            ..State::default()
+        };
+        st.write(&repo.state_path()).unwrap();
+        assert_eq!(read_daemon_pid(&repo), None);
+
+        // 2. daemon.lock 写着死 PID，但 state.json 回退里是当前活进程 PID -> 跳过死 PID 返回活 PID。
+        fs::write(repo.daemon_lock_path(), format!("{dead_pid}\n")).unwrap();
+        let live_pid = std::process::id();
+        st.daemon_pid = Some(live_pid);
+        st.write(&repo.state_path()).unwrap();
+        assert_eq!(read_daemon_pid(&repo), Some(live_pid));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
