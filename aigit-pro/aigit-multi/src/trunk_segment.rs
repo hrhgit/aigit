@@ -241,8 +241,7 @@ pub fn handle_conflict(
         )));
     };
 
-    let landings = rolled_back_landings(&segment, &target, base);
-    let msg = format_yield_message(conflicts, &landings, self_machine);
+    let msg = format_yield_message(conflicts, self_machine);
     let req = json!({
         "op": "enqueue",
         "to": target,
@@ -261,29 +260,6 @@ pub fn handle_conflict(
         ))),
         Err(r) => Err(Error::new(r.code, r.message)),
     }
-}
-
-fn rolled_back_landings(segment: &LocalSegment, target: &str, base: &str) -> Vec<String> {
-    let slice = if target == base {
-        &segment.commits[..]
-    } else if let Some(idx) = segment.commits.iter().position(|c| c.sha == target) {
-        &segment.commits[idx + 1..]
-    } else {
-        &segment.commits[..]
-    };
-    let live: Vec<String> = slice
-        .iter()
-        .filter(|c| matches!(c.kind, SegmentCommitKind::OwnLanding { live: true, .. }))
-        .map(|c| c.sha.clone())
-        .collect();
-    if !live.is_empty() {
-        return live;
-    }
-    slice
-        .iter()
-        .filter(|c| matches!(c.kind, SegmentCommitKind::OwnLanding { .. }))
-        .map(|c| c.sha.clone())
-        .collect()
 }
 
 fn choose_rollback_target(

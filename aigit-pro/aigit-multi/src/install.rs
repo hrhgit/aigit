@@ -1,11 +1,13 @@
 //! `aigit multi install`：五步上手（核对本机与配置、核对远端、核对历史、写配置与登记、
 //! 走第一轮），每步不成就停在该步并标出步骤号；不再单独推空现状单试写。
 
+use crate::branch_check;
 use crate::config::{self, Config, GITHUB_PUSH_INTERVAL, is_github_url};
 use crate::daemon_support;
 use crate::install_report::{dry_run_report, render_install_text};
+use crate::manifest::{self, ParsedManifest};
 use crate::refs;
-use crate::remote::{self, FetchSpec, RemoteRefs};
+use crate::remote::{self, FetchSpec, RemoteError, RemoteRefs};
 use crate::round::{self, RoundOpts};
 use crate::trunk::Relation;
 use crate::{
@@ -17,6 +19,7 @@ use aigit_plugin_kit::aigit::{
 };
 use aigit_plugin_kit::fsutil::FileLock;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -220,7 +223,7 @@ fn step2_check_remote(
     timeout: Option<Duration>,
 ) -> Result<(String, RemoteRefs)> {
     let remote_url = resolve_remote_url(repo, remote_name)?;
-    let remote_refs = remote::ask(repo, remote_name, branch, timeout).map_err(|e| {
+    let remote_refs = remote::ask_for_install(repo, remote_name, branch, timeout).map_err(|e| {
         Error::new(
             e.code(),
             format!(
@@ -239,6 +242,22 @@ fn step3_check_history(
     remote_refs: &RemoteRefs,
     timeout: Option<Duration>,
 ) -> Result<()> {
+    let peer_manifests = load_peer_manifests_for_install(
+        repo,
+        remote_name,
+        &main_info.machine,
+        remote_refs,
+        timeout,
+    )?;
+    branch_check::check_install_branch(
+        &main_info.branch,
+        &main_info.machine,
+        remote_name,
+        &peer_manifests,
+        &remote_refs.heads,
+    )
+    .map_err(|e| step_err(3, "核对历史", e))?;
+
     let Some(remote_main) = &remote_refs.main else {
         return Ok(());
     };
@@ -288,6 +307,73 @@ fn step3_check_history(
         }
     }
     Ok(())
+}
+
+/// 仅把缺失的对端现状单对象拉进对象库（不写本机引用与 `FETCH_HEAD`），供 `install` 步骤 3 核对主分支名。
+fn load_peer_manifests_for_install(
+    repo: &Repo,
+    remote_name: &str,
+    self_machine: &str,
+    remote_refs: &RemoteRefs,
+    timeout: Option<Duration>,
+) -> Result<BTreeMap<String, ParsedManifest>> {
+    let mut missing_refs = Vec::new();
+    for (mid, oid) in &remote_refs.machines {
+        if mid == self_machine {
+            continue;
+        }
+        if !repo
+            .has_commit(oid)
+            .map_err(|e| step_err(3, "核对历史", e))?
+        {
+            missing_refs.push(refs::machine_ref(mid));
+        }
+    }
+    if !missing_refs.is_empty() {
+        match remote::fetch_objects(repo, remote_name, &missing_refs, timeout) {
+            Ok(()) => {}
+            Err(RemoteError::MissingRef(_)) => {
+                for r in &missing_refs {
+                    match remote::fetch_objects(repo, remote_name, std::slice::from_ref(r), timeout)
+                    {
+                        Ok(()) | Err(RemoteError::MissingRef(_)) => {}
+                        Err(e) => {
+                            return Err(Error::new(
+                                e.code(),
+                                format!(
+                                    "步骤 3（核对历史）失败：拉取对端现状单失败：{}",
+                                    e.message()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(Error::new(
+                    e.code(),
+                    format!(
+                        "步骤 3（核对历史）失败：拉取对端现状单失败：{}",
+                        e.message()
+                    ),
+                ));
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (mid, oid) in &remote_refs.machines {
+        if mid == self_machine {
+            continue;
+        }
+        if repo
+            .has_commit(oid)
+            .map_err(|e| step_err(3, "核对历史", e))?
+            && let Ok(parsed) = manifest::read_commit(repo, oid)
+        {
+            out.insert(mid.clone(), parsed);
+        }
+    }
+    Ok(out)
 }
 
 fn step4_configure_and_register(

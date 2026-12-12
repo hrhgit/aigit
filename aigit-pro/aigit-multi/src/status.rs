@@ -7,6 +7,7 @@ use crate::alarms::{self, UnsharedInfo};
 use crate::config::Config;
 use crate::landed;
 use crate::manifest::{self, ParsedManifest};
+use crate::recent_yields;
 use crate::refs;
 use crate::state::{LastRound, State};
 use crate::theirs;
@@ -77,6 +78,7 @@ fn collect_uninstalled(
         "machines": [],
         "waiting": [],
         "closed_here": [],
+        "recent_yields": [],
         "alarms": [],
         "held": [],
     }))
@@ -177,12 +179,25 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         .iter()
         .map(trunk_segment::PendingYieldRollback::to_json)
         .collect();
+    let recent_yield_list = recent_yields::collect(
+        repo,
+        &mut center,
+        &main_info.machine,
+        &main_info.main,
+        now_secs,
+        true,
+    )?;
+    let recent_yields_json: Vec<Value> = recent_yield_list
+        .iter()
+        .map(recent_yields::RecentYield::to_json)
+        .collect();
 
     let alarm_list = alarms::compute(
         remote_name,
         cfg.versions,
         running,
         cfg.paused,
+        &main_info.branch,
         &main_info.machine,
         &self_site,
         &main_info.merge_rules,
@@ -224,6 +239,7 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         "machines": view.machines,
         "waiting": view.waiting,
         "closed_here": view.closed_here,
+        "recent_yields": recent_yields_json,
         "alarms": alarms_json,
         "held": [],
     }))
@@ -360,10 +376,11 @@ fn build_machines_json(
     let mut rows: Vec<(bool, String, Value)> = Vec::new();
     for (id, parsed) in accepted {
         let is_self = id == self_machine;
-        let (name, site, written, seq, changes, forgotten) = match parsed {
+        let (name, site, branch, written, seq, changes, forgotten) = match parsed {
             ParsedManifest::Active(m) => (
                 m.name.as_str(),
                 m.site.as_str(),
+                m.branch.as_deref(),
                 m.written,
                 m.seq,
                 m.changes.len(),
@@ -372,13 +389,14 @@ fn build_machines_json(
             ParsedManifest::Forgotten(f) => (
                 f.name.as_deref().unwrap_or(""),
                 "",
+                None,
                 f.written,
                 f.seq,
                 0,
                 true,
             ),
             ParsedManifest::UnsupportedFormat { written, seq, .. } => {
-                ("", "", *written, seq.unwrap_or(0), 0, false)
+                ("", "", None, *written, seq.unwrap_or(0), 0, false)
             }
         };
         let missing_on_remote = !is_self && !seen_machines.contains(id);
@@ -393,6 +411,7 @@ fn build_machines_json(
                 "machine": id,
                 "name": name,
                 "site": site,
+                "branch": branch,
                 "self": is_self,
                 "written": written,
                 "seq": seq,

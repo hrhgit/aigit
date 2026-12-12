@@ -5,6 +5,12 @@ pub fn remote_main_ref(branch: &str) -> String {
     format!("refs/heads/{branch}")
 }
 
+/// 从 `refs/heads/<branch>` 解析出短分支名 `<branch>`（非空）。
+pub fn parse_head_ref(refname: &str) -> Option<&str> {
+    let rest = refname.strip_prefix("refs/heads/")?;
+    (!rest.is_empty()).then_some(rest)
+}
+
 /// 本机跟踪共有主干的引用名：`refs/remotes/<remote>/<branch>`。
 pub fn local_shared_main_ref(remote: &str, branch: &str) -> String {
     format!("refs/remotes/{remote}/{branch}")
@@ -64,6 +70,9 @@ pub const REMOTE_VERSIONS_GLOB: &str = "refs/aigit/v/*";
 
 /// 远端现状单引用的通配符前缀。
 pub const REMOTE_MACHINES_GLOB: &str = "refs/aigit/machines/*";
+
+/// 远端全部分支引用的通配符前缀（仅 `install` 核对主分支名时使用）。
+pub const REMOTE_HEADS_GLOB: &str = "refs/heads/*";
 
 /// 本机暂存某远端版本引用的名字：`refs/aigit/remote/<remote>/v/<change>/<commit>`。
 pub fn local_remote_version_ref(remote: &str, change: &str, commit: &str) -> String {

@@ -332,6 +332,7 @@ fn map_multi_error_code(raw: Option<&str>) -> &'static str {
         Some("offline") => "offline",
         Some("auth") => "auth",
         Some("timeout") => "timeout",
+        Some("branch_mismatch") => "branch_mismatch",
         Some("unrelated") => "unrelated",
         Some("refs_refused") => "refs_refused",
         Some("busy") => "busy",
@@ -351,6 +352,9 @@ fn hint_for_multi_error(code: &str, remote_name: &str) -> Option<String> {
         "auth" => Some(format!(
             "请检查远端 {remote_name} 的访问权限、SSH 密钥或凭据，修好后重跑同一条命令"
         )),
+        "branch_mismatch" => Some(
+            "本机主分支名与远端上的机器不一致，请先按提示切换分支并对齐 aigit.main 后再重跑".into(),
+        ),
         "unrelated" => Some("本机与远端没有共同提交，请人工决定留哪一边后再重试".into()),
         "refs_refused" => Some(format!(
             "远端拒收 refs/aigit/*：可换支持自定义引用的远端，或运行 aigit multi install {remote_name} --main-only 仅共用主干"

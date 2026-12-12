@@ -3,6 +3,7 @@
 //! 只通过普通的 git 远端搬提交与引用，对本机中心只发内核请求，不依赖内核代码。
 
 pub mod alarms;
+pub mod branch_check;
 pub mod config;
 pub mod control;
 pub mod daemon;
@@ -16,6 +17,7 @@ pub mod landed;
 pub mod manifest;
 pub mod own;
 pub mod peer_sync;
+pub mod recent_yields;
 pub mod refs;
 pub mod remote;
 mod remote_fault;

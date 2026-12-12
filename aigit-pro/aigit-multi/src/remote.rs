@@ -15,7 +15,7 @@ pub use crate::remote_parse::{
 };
 
 use crate::Repo;
-use crate::refs::{REMOTE_MACHINES_GLOB, REMOTE_VERSIONS_GLOB};
+use crate::refs::{REMOTE_HEADS_GLOB, REMOTE_MACHINES_GLOB, REMOTE_VERSIONS_GLOB};
 use crate::remote_fault::{apply_after_fault, apply_before_fault, check_errorpoint, maybe_pause};
 use crate::remote_parse::classify_remote_error;
 use aigit_plugin_kit::git::Out;
@@ -55,11 +55,32 @@ fn run_remote_git(
     }
 }
 
-/// 动作 1（问）：只问 `refs/heads/<branch>` 与 `refs/aigit/machines/*`，不列版本引用。
+/// 动作 1（问）：常规轮只问 `refs/heads/<branch>` 与 `refs/aigit/machines/*`，不列版本引用。
 pub fn ask(
     repo: &Repo,
     remote: &str,
     branch: &str,
+    timeout: Option<Duration>,
+) -> std::result::Result<RemoteRefs, RemoteError> {
+    ask_inner(repo, remote, branch, false, timeout)
+}
+
+/// `install` 专用问远端：一次 `ls-remote` 同时拿回全部 `refs/heads/*` 与 `refs/aigit/machines/*`，
+/// 供主分支一致性核对使用。
+pub fn ask_for_install(
+    repo: &Repo,
+    remote: &str,
+    branch: &str,
+    timeout: Option<Duration>,
+) -> std::result::Result<RemoteRefs, RemoteError> {
+    ask_inner(repo, remote, branch, true, timeout)
+}
+
+fn ask_inner(
+    repo: &Repo,
+    remote: &str,
+    branch: &str,
+    all_heads: bool,
     timeout: Option<Duration>,
 ) -> std::result::Result<RemoteRefs, RemoteError> {
     let call_n = ASK_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
@@ -68,11 +89,16 @@ pub fn ask(
     apply_before_fault(fault, "ask")?;
 
     let main_ref = remote_main_ref(branch);
+    let heads_pattern = if all_heads {
+        REMOTE_HEADS_GLOB
+    } else {
+        main_ref.as_str()
+    };
     let label = format!("git ls-remote {remote}");
     let out = run_remote_git(
         repo,
         &label,
-        &["ls-remote", remote, &main_ref, REMOTE_MACHINES_GLOB],
+        &["ls-remote", remote, heads_pattern, REMOTE_MACHINES_GLOB],
         timeout,
     )?;
 
@@ -88,6 +114,37 @@ pub fn ask(
         ));
     }
     Ok(parse_ls_remote(&out.text(), &main_ref))
+}
+
+/// 仅把远端引用对应的对象拉入本机对象库，不写任何本机引用或 `FETCH_HEAD`（供 `install` 预检对端现状单）。
+pub fn fetch_objects(
+    repo: &Repo,
+    remote: &str,
+    remote_refs: &[String],
+    timeout: Option<Duration>,
+) -> std::result::Result<(), RemoteError> {
+    if remote_refs.is_empty() {
+        return Ok(());
+    }
+    let label = format!("git fetch {remote}");
+    for chunk in remote_refs.chunks(REFSPEC_CHUNK) {
+        let mut args: Vec<&str> = vec![
+            "fetch",
+            "--no-write-fetch-head",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "--quiet",
+            remote,
+        ];
+        for r in chunk {
+            args.push(r.as_str());
+        }
+        let out = run_remote_git(repo, &label, &args, timeout)?;
+        if out.code != 0 {
+            return Err(classify_remote_error(repo, remote, &out.stderr, "fetch"));
+        }
+    }
+    Ok(())
 }
 
 /// 清扫专用：列出远端全部 `refs/aigit/v/*` 引用名。

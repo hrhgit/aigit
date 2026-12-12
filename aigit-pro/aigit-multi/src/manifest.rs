@@ -85,6 +85,8 @@ pub struct Manifest {
     pub site: String,
     pub written: i64,
     pub seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
     pub main: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_shared: Option<String>,
@@ -102,6 +104,7 @@ impl Manifest {
             && self.machine == other.machine
             && self.name == other.name
             && self.site == other.site
+            && self.branch == other.branch
             && self.main == other.main
             && self.synced_shared == other.synced_shared
             && self.merge_rules == other.merge_rules
@@ -332,6 +335,7 @@ mod tests {
             site: "laptop:/work/demo".into(),
             written: 1_700_000_000,
             seq,
+            branch: Some("main".into()),
             main: "0000".into(),
             synced_shared: Some("0000".into()),
             merge_rules: "0123456789abcdef".into(),
@@ -369,6 +373,16 @@ mod tests {
         let future_no_seq = br#"{"format": 99, "machine": "m2", "written": 123}"#;
         let parsed_no_seq = parse(future_no_seq).unwrap();
         assert!(is_newer(&parsed_no_seq, Some(&ParsedManifest::Active(m))));
+
+        // 旧版现状单（没有 branch 字段）照旧可解析，branch 为 None。
+        let legacy_no_branch = br#"{
+            "format": 1, "machine": "m1", "name": "box", "site": "box:/r",
+            "written": 100, "seq": 100, "main": "0000", "merge_rules": "1111"
+        }"#;
+        match parse(legacy_no_branch).unwrap() {
+            ParsedManifest::Active(lm) => assert_eq!(lm.branch, None),
+            other => panic!("expected Active, got {other:?}"),
+        }
     }
 
     #[test]

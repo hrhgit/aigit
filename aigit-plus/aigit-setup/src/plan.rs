@@ -14,6 +14,7 @@ use crate::plan_steps::{
 };
 use crate::plugins;
 use crate::remote::{self, MachineNamePlan};
+use crate::remote_preflight;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
@@ -259,7 +260,7 @@ fn build_setup_plan(
     }
 
     let remote_name = remote_plan.as_ref().map(|r| r.remote_name.clone());
-    if let Some(ref rname) = remote_name {
+    if let Some(ref rp) = remote_plan {
         let multi_insp = multi::inspect_multi(ctx, center.initialized)?;
         let plugin_will_change = steps.iter().any(|s| {
             matches!(
@@ -268,11 +269,23 @@ fn build_setup_plan(
             ) && s.record.status == StepStatus::Planned
         });
         let force_resync = machine_name.will_change || plugin_will_change;
-        steps.push(multi::make_multi_install_step(
-            rname,
-            &multi_insp,
-            force_resync,
-        ));
+        let mut multi_step =
+            multi::make_multi_install_step(&rp.remote_name, &multi_insp, force_resync);
+        let remote_blocked = steps
+            .iter()
+            .any(|s| s.record.id == "remote" && s.record.status == StepStatus::Blocked);
+        if !remote_blocked
+            && multi_step.record.status == StepStatus::Planned
+            && let Some(block) =
+                remote_preflight::check_remote_branch(ctx, &center, opts.main_branch.as_deref(), rp)
+        {
+            multi_step.record.status = StepStatus::Blocked;
+            multi_step.record.error = Some(block.code.into());
+            multi_step.record.message = Some(block.message);
+            multi_step.record.hint = Some(block.hint);
+            multi_step.action = None;
+        }
+        steps.push(multi_step);
     }
 
     Ok(SetupPlan {

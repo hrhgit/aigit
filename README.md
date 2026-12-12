@@ -28,7 +28,7 @@ aigit connect ../w1
 # 服务器建空裸仓库（须带 --initial-branch=main，或直接用 GitHub 私有仓库）：
 git init --bare --initial-branch=main /srv/demo.git
 
-# 机器 1（已有仓库与初始提交；不传 --machine-name 默认用主机名）：
+# 机器 1（已有仓库与初始提交；新建仓库时分支名须与远端一致，如 git init -b main；不传 --machine-name 默认用主机名）：
 aigit setup --remote /srv/demo.git --machine-name laptop
 
 # 机器 2：

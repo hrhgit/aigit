@@ -13,6 +13,10 @@ pub const KEY_MACHINE_NAME: &str = "aigit.machineName";
 pub(crate) struct RemotePlan {
     /// 最终交给 `aigit multi install <remote_name>` 的 git 远端名。
     pub remote_name: String,
+    /// 预检 `git ls-remote` 使用的目标（已有远端名或原始地址）。
+    pub remote_target: String,
+    /// 本机仓库中是否已存在名为 `remote_name` 的 git 远端。
+    pub remote_exists: bool,
     /// 若需要 `git remote add`、核对已有 `origin` 或报告冲突/缺失，则生成此步骤。
     pub step: Option<PlannedStep>,
 }
@@ -204,6 +208,8 @@ pub(crate) fn plan_remote(ctx: &RepoContext, raw: &str) -> Result<RemotePlan> {
     {
         return Ok(RemotePlan {
             remote_name: trimmed.to_string(),
+            remote_target: trimmed.to_string(),
+            remote_exists: true,
             step: None,
         });
     }
@@ -229,6 +235,8 @@ pub(crate) fn plan_remote(ctx: &RepoContext, raw: &str) -> Result<RemotePlan> {
         );
         return Ok(RemotePlan {
             remote_name: trimmed.to_string(),
+            remote_target: trimmed.to_string(),
+            remote_exists: false,
             step: Some(PlannedStep {
                 record: rec,
                 action: None,
@@ -247,6 +255,7 @@ fn plan_origin_address(ctx: &RepoContext, url: &str) -> Result<RemotePlan> {
         None => None,
     };
     let cmd = format!("git remote add origin {url}");
+    let remote_exists = existing_origin.is_some();
     let (rec, action) = match existing_origin {
         None => (
             StepRecord::simple("remote", "remote", "origin", StepStatus::Planned, cmd)
@@ -274,6 +283,8 @@ fn plan_origin_address(ctx: &RepoContext, url: &str) -> Result<RemotePlan> {
     };
     Ok(RemotePlan {
         remote_name: "origin".into(),
+        remote_target: url.to_string(),
+        remote_exists,
         step: Some(PlannedStep {
             record: rec,
             action,

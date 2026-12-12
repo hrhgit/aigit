@@ -8,10 +8,11 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
-/// `ask` 返回的远端引用现状（只问共有主干与现状单，不列版本引用）。
+/// `ask` 返回的远端引用现状（常规轮只问共有主干与现状单；`install` 另含全部 `refs/heads/*`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteRefs {
     pub main: Option<String>,
+    pub heads: BTreeMap<String, String>,
     pub machines: BTreeMap<String, String>,
 }
 
@@ -144,6 +145,9 @@ pub fn parse_ls_remote(stdout: &str, main_ref: &str) -> RemoteRefs {
         }
         if refname == main_ref {
             out.main = Some(oid.to_string());
+        }
+        if let Some(branch) = refs::parse_head_ref(refname) {
+            out.heads.insert(branch.to_string(), oid.to_string());
         } else if let Some(machine) = refs::parse_machine_ref(refname) {
             out.machines.insert(machine.to_string(), oid.to_string());
         }

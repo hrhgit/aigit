@@ -90,6 +90,7 @@ pub fn plan(
         site: repo.site(),
         written: now_secs,
         seq: manifest::next_seq(now_secs, self_sync.prev_seq),
+        branch: Some(main_info.branch.clone()),
         main: local_main.to_string(),
         synced_shared: synced_shared.map(str::to_string),
         merge_rules: main_info.merge_rules.clone(),

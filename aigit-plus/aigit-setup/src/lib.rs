@@ -16,6 +16,7 @@ mod plan_steps;
 pub mod platform;
 pub mod plugins;
 pub mod remote;
+mod remote_preflight;
 pub mod remove;
 mod remove_hosts;
 pub mod render;

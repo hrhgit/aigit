@@ -12,7 +12,7 @@
 # 远端建空裸仓库（须带 --initial-branch=main，否则默认 HEAD 指向 master）：
 git init --bare --initial-branch=main /srv/demo.git
 
-# 机器 1（已有 git 仓库和至少一个提交；不传 --machine-name 默认用主机名）：
+# 机器 1（已有 git 仓库和至少一个提交；新建仓库时分支名须与远端一致，如 git init -b main 或按远端的来；不传 --machine-name 默认用主机名）：
 aigit setup --remote /srv/demo.git --machine-name laptop
 
 # 机器 2（克隆后一条命令配齐中心、插件、机器名与多机同步）：
@@ -34,11 +34,13 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 
 1. **核对本机**：最先读配置（读不出来立刻停，什么都没写）；核对 git >= 2.43、中心已初始化（经 `main` 请求，未初始化时提示运行 `aigit setup`）、插件程序可定位（旧 `aigit.multi.program` 失效时重新登记为当前程序）。
 2. **核对远端**：远端名存在且连得上；连不上报 `offline`，无权限/认证失败报 `auth`。
-3. **核对历史**：远端有 `main` 时核对共同提交，无共同提交报 `unrelated`。
+3. **核对历史**：先核对本机主分支名与远端已有活跃机器现状单及远端已有分支是否一致，不一致在动手前停下报 `branch_mismatch`（不改仓库、不劈成两条分支）；远端有 `main` 时核对共同提交，无共同提交报 `unrelated`。
 4. **写配置与登记**（持 `round.lock`）：用 `--replace-all` 写 `aigit-multi.remote`（`--main-only` 写 `versions = false`），清除本机旧的 `aigit-multi.paused`；`github.com` 仅在用户未自设 `pushInterval` 时写 `30` 并说明；登记 `aigit.onEvent`（6 种事件）和 `aigit.status`，再重读生效配置（全局 `versions = false` 时照实反映）。
 5. **第一轮同步与启动常驻**：走一轮写出第一份主干与现状单（远端拒收 `refs/aigit/*` 照常报 `refs_refused`；被注销接回与 `--moved` 搬家直接作为本轮参数），完成后释放 `round.lock` 并在后台拉起常驻同步程序。开始前明说未落地内容和主机名/路径会推上去（`versions = false` 时不说）。
 
-**等多久**：对面落地后本机最多等一个问远端的间隔（默认 5 秒）才看见，抢输让路要两轮。
+**等多久**：无推送通知时默认每 5 秒问一次远端：对面发布或落地后约 5 秒内看见；双机并发无冲突落地约 2 轮（实测约 10 秒）双向收敛；抢输让路需 2～3 轮（退回、合并推送、对端拉回，实测约 10～16 秒）两边才完全收敛。
+
+**跨机撤回**：撤回别的机器的落地请传主干上的落地提交号（`git log` 查看），例如 `aigit revert <落地提交号>`；传改动号只在这台机器先前同步过该改动版本时才认得。
 
 ## 命令
 
@@ -108,15 +110,16 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
  "offline_since": null,
  "trunk": {"local": "<提交>", "shared": "<提交或 null>", "synced_shared": "<提交或 null>",
            "relation": "same", "unshared_landings": 0, "pending_yield_rollbacks": []},
- "machines": [{"machine": "…", "name": "…", "site": "…", "self": false, "written": 0, "seq": 0,
+ "machines": [{"machine": "…", "name": "…", "site": "…", "branch": "main", "self": false, "written": 0, "seq": 0,
                "changes": 0, "stale": false, "forgotten": false, "missing_on_remote": false}],
  "waiting": [{"change": "…", "machine": "…", "commit": "…", "base": "…"}],
  "closed_here": [{"change": "…", "machine": "…"}],
+ "recent_yields": [{"landing": "…", "yield_commit": "…", "change": "…", "title": "…", "dir": "…", "at": 0}],
  "alarms": [{"kind": "duplicate_machine", "text": "…", "since": 0}],
  "held": []}
 ```
 
-一屏里的“上一轮 / 共有 / 上次合上”从同一份快照读：正在跑一轮时（`round.lock` 被拿着），`current_round` 为 `{"started_at": 0, "elapsed_secs": 0, "timeout_secs": 120, "stuck": false}`，文字输出标出“这一轮进行中”并展示上一轮写完时的主干快照；超过 `aigit-multi.remoteTimeout`（非 0）时 `stuck` 为 `true`，直接标出本轮已卡住。各处机器数统一为“共 N 台（含本机）”，已注销的不计入并另列“已注销 M 台”。本机有落地还没推上去且常驻在线运行时，文字输出说明“等下一轮推上去”。停用时显示“已停（aigit multi start 恢复）”且不出未运行警报；未停用而常驻没在跑时同时提示并出 `not_running` 警报。常驻在跑且 `daemon_version` 与当前 `version` 不同时 `daemon_outdated` 为 `true`，文字输出提示“同步程序还在跑旧版本，下一轮会自己换”；`last_round.error_code` 为 `center` 时提示“同步程序连不上本机中心：<原因>”。
+一屏里的“上一轮 / 共有 / 上次合上”从同一份快照读：正在跑一轮时（`round.lock` 被拿着），`current_round` 为 `{"started_at": 0, "elapsed_secs": 0, "timeout_secs": 120, "stuck": false}`，文字输出标出“这一轮进行中”并展示上一轮写完时的主干快照；超过 `aigit-multi.remoteTimeout`（非 0）时 `stuck` 为 `true`，直接标出本轮已卡住。各处机器数统一为“共 N 台（含本机）”，已注销的不计入并另列“已注销 M 台”。本机有落地还没推上去且常驻在线运行时，文字输出说明“等下一轮推上去”。本机最近 24 小时内发生过抢输让路时，在主干行下给一行“近期让路”提示（列出最新被撤落地、所在目录与 `git show` 命令），无近期让路或超过 24 小时后不再出现。停用时首行简写“已停”、同步程序行写“已停（aigit multi start 恢复）”且不出未运行警报；未停用而常驻没在跑时同时提示并出 `not_running` 警报。常驻在跑且 `daemon_version` 与当前 `version` 不同时 `daemon_outdated` 为 `true`，文字输出提示“同步程序还在跑旧版本，下一轮会自己换”；`last_round.error_code` 为 `center` 时提示“同步程序连不上本机中心：<原因>”。
 
 ## 警报
 
@@ -132,6 +135,7 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 | `forgotten` | 本机已被注销 | 重跑 `aigit multi install <远端>` 接回 | 已做 |
 | `format` | 现状单格式比本机认得的新 | 升级同步程序 | 已做 |
 | `merge_rules` | 合并规则指纹与对端不一致（如只有一台装了 `aigit-mergedriver`） | 在两台各跑一次 `aigit setup` | 已做 |
+| `branch_mismatch` | 远端活跃机器用的主分支名与本机不同（`install` 动手前亦用同一规则拦截） | 统一主分支与 `aigit.main`（如 `git checkout <分支> && git config aigit.main <分支>`） | 已做 |
 | `config` | 运行中读配置失败（留用旧配置） | 修好 git 里的 `aigit-multi.*` | 已做 |
 | `center` | 常驻同步程序连不上本机中心（找不到 `aigit` 或请求流起不来） | 检查 `aigit` 安装位置与 `PATH`，查看 `daemon.log` | 已做 |
 | `peer_error` | 某台对端现状单或版本处理失败（已隔离不挡别台） | 查看该机现状单与改动 | 已做 |

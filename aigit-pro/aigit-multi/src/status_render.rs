@@ -108,6 +108,7 @@ pub fn render(report: &Value) -> String {
         }
     }
 
+    render_recent_yields_line(report, now_secs, &mut lines);
     render_machines_section(report, now_secs, &mut lines);
     render_lists_and_alarms(report, &mut lines);
     lines.join("\n")
@@ -124,7 +125,7 @@ fn render_headline(report: &Value, now_secs: i64) -> String {
         head.push(format_machine_counts(active, forgotten));
     }
     if paused {
-        head.push("已停（aigit multi start 恢复）".to_string());
+        head.push("已停".to_string());
     } else if let Some(since) = report["offline_since"].as_i64() {
         head.push(format!("离线 {}", format_duration(now_secs - since)));
     } else if let Some(lr) = report["last_round"].as_object() {
@@ -212,6 +213,34 @@ fn relation_label(rel: &str) -> &str {
         "diverged" => "分叉",
         "none" => "远端暂无主干",
         other => other,
+    }
+}
+
+fn render_recent_yields_line(report: &Value, now_secs: i64, lines: &mut Vec<String>) {
+    let Some(yields) = report["recent_yields"].as_array() else {
+        return;
+    };
+    let Some(first) = yields.first() else {
+        return;
+    };
+    let landing = short_id(first["landing"].as_str().unwrap_or(""));
+    if landing.is_empty() {
+        return;
+    }
+    let age = format_age(now_secs, first["at"].as_i64().unwrap_or(now_secs));
+    let where_desc = match first["dir"].as_str().filter(|s| !s.is_empty()) {
+        Some(dir) => format!("目录 {dir}，{age}"),
+        None => age,
+    };
+    if yields.len() == 1 {
+        lines.push(format!(
+            "近期让路：落地 {landing}（{where_desc}）因冲突已撤下；git show {landing} 看原改动"
+        ));
+    } else {
+        lines.push(format!(
+            "近期让路：落地 {landing}（{where_desc}）等 {} 次因冲突已撤下；git show {landing} 看最新原改动，各目录运行 aigit status 看全部",
+            yields.len()
+        ));
     }
 }
 

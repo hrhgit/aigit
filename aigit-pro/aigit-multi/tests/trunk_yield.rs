@@ -194,10 +194,9 @@ fn assert_yield_history_and_contents(
         yield_msg.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）"),
         "{yield_msg}"
     );
-    let beta_short = &beta_landing[..8];
     assert!(
-        yield_msg.contains(&format!("git show {beta_short}")),
-        "{yield_msg}"
+        !yield_msg.contains("git show") && !yield_msg.contains("内容没丢"),
+        "yield commit must not duplicate recovery wording:\n{yield_msg}"
     );
     let merge_subject = b
         .inner

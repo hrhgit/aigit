@@ -4,6 +4,7 @@
 //! `duplicate_machine`/`forgotten`/本机 `format` 全部经 `identity::classify_self_manifest`
 //! 从本机抄本现算，绝不从 `state.json` 读。
 
+use crate::branch_check;
 use crate::identity;
 use crate::manifest::ParsedManifest;
 use crate::state::State;
@@ -44,6 +45,7 @@ pub fn compute(
     versions: bool,
     running: bool,
     paused: bool,
+    local_branch: &str,
     self_machine: &str,
     self_site: &str,
     local_merge_rules: &str,
@@ -79,7 +81,7 @@ pub fn compute(
         alarms.push(Alarm { kind, text, since });
     }
 
-    // 2. 对端仍在远端上（seen 中存在）的现状单：报 format 与 merge_rules。
+    // 2. 对端仍在远端上（seen 中存在）的现状单：报 format、merge_rules 与 branch_mismatch。
     push_other_manifest_alarms(
         self_machine,
         local_merge_rules,
@@ -87,6 +89,12 @@ pub fn compute(
         seen_machines,
         &mut alarms,
     );
+    alarms.extend(branch_check::peer_branch_alarms(
+        local_branch,
+        self_machine,
+        accepted_manifests,
+        seen_machines,
+    ));
 
     // 3. 本机已收下抄本里损坏的单子：照实报出来，不静默隐藏。
     for (mid, err_msg) in corrupt_accepted {

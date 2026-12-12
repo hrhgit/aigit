@@ -15,6 +15,8 @@ use std::path::Path;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundFingerprint {
     pub last_event: i64,
+    #[serde(default)]
+    pub branch: String,
     pub main: String,
     pub merge_rules: String,
     pub machine_name: String,

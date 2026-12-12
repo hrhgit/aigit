@@ -1,20 +1,21 @@
 //! 抢输让路退回的提交说明构造与 `Aigit-Multi-Yield` 唯一识别入口（含旧格式兼容）。
 
-use crate::short_id;
 use std::collections::BTreeSet;
 
 /// 同步程序让路退回的识别行键名。
 pub const YIELD_TRAILER_KEY: &str = "Aigit-Multi-Yield";
 const YIELD_PREFIX: &str = "Aigit-Multi-Yield: ";
 
-/// 格式化文件名列表（去重排序，最多列 `max` 个，超出写 `等 N 个`）。
-pub fn format_file_list(files: &[String], max: usize) -> String {
-    let unique: Vec<&str> = files
+fn unique_sorted_files(files: &[String]) -> Vec<&str> {
+    files
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .collect();
+        .collect()
+}
+
+fn format_unique_file_list(unique: &[&str], max: usize) -> String {
     if unique.is_empty() {
         return "相关文件".to_string();
     }
@@ -26,50 +27,24 @@ pub fn format_file_list(files: &[String], max: usize) -> String {
     }
 }
 
-/// 构造抢输让路退回的提交说明：标题一行、空一行写正文（带原落地提交号与 `git show` 命令）、
-/// 再空一行放 `Aigit-Multi-Yield` 尾注，照 git 规矩分段。
-pub fn format_yield_message(
-    conflicts: &[String],
-    landings: &[String],
-    self_machine: &str,
-) -> String {
-    let files = format_file_list(conflicts, 5);
-    let subject =
-        format!("让路：和共有主干上先到的落地改了同一处（{files}），本机这几次落地先撤下");
-    let body = format_yield_body(landings);
-    format!("{subject}\n\n{body}\n\n{YIELD_TRAILER_KEY}: {self_machine}")
+/// 格式化文件名列表（去重排序，最多列 `max` 个，超出写 `等 N 个`）。
+pub fn format_file_list(files: &[String], max: usize) -> String {
+    let unique = unique_sorted_files(files);
+    format_unique_file_list(&unique, max)
 }
 
-fn format_yield_body(landings: &[String]) -> String {
-    let mut shorts: Vec<&str> = Vec::new();
-    for sha in landings {
-        let s = short_id(sha);
-        if !s.is_empty() && !shorts.contains(&s) {
-            shorts.push(s);
-        }
-    }
-    match shorts.len() {
-        0 => "内容没丢，在原来的落地提交里，`git show <提交号>` 可看，要的话在新主干上重做"
-            .to_string(),
-        1 => {
-            let id = shorts[0];
-            format!(
-                "内容没丢，在原来的落地提交 {id} 里，`git show {id}` 可看，要的话在新主干上重做"
-            )
-        }
-        2..=5 => {
-            let list = shorts.join("、");
-            let args = shorts.join(" ");
-            format!(
-                "内容没丢，在原来的落地提交 {list} 里，`git show {args}` 可看，要的话在新主干上重做"
-            )
-        }
-        n => {
-            let list = format!("{} 等 {n} 个", shorts[..5].join("、"));
-            format!(
-                "内容没丢，在原来的落地提交 {list}里，`git show <提交号>` 可看，要的话在新主干上重做"
-            )
-        }
+/// 构造抢输让路退回的提交说明：只写冲突原因与文件（找回指引交由 `aigit status` / `aigit-agent` 统一展示，
+/// 不重复写“内容没丢 / git show”），再空一行放 `Aigit-Multi-Yield` 尾注。
+pub fn format_yield_message(conflicts: &[String], self_machine: &str) -> String {
+    let unique = unique_sorted_files(conflicts);
+    let files = format_unique_file_list(&unique, 5);
+    let subject =
+        format!("让路：和共有主干上先到的落地改了同一处（{files}），本机这几次落地先撤下");
+    if unique.len() > 5 {
+        let all = unique.join("、");
+        format!("{subject}\n\n冲突文件：{all}\n\n{YIELD_TRAILER_KEY}: {self_machine}")
+    } else {
+        format!("{subject}\n\n{YIELD_TRAILER_KEY}: {self_machine}")
     }
 }
 
@@ -150,14 +125,14 @@ mod tests {
     #[test]
     fn yield_message_uses_git_paragraphs_and_recognizes_new_and_legacy_formats() {
         let conflicts = vec!["b.txt".into(), "a.txt".into(), "a.txt".into()];
-        let landings = vec!["1122334455667788".into()];
-        let msg = format_yield_message(&conflicts, &landings, "m-123");
+        let msg = format_yield_message(&conflicts, "m-123");
         assert_eq!(
             msg,
             "让路：和共有主干上先到的落地改了同一处（a.txt、b.txt），本机这几次落地先撤下\n\n\
-             内容没丢，在原来的落地提交 11223344 里，`git show 11223344` 可看，要的话在新主干上重做\n\n\
              Aigit-Multi-Yield: m-123"
         );
+        assert!(!msg.contains("内容没丢"));
+        assert!(!msg.contains("git show"));
         assert!(is_own_yield_message(&msg, "m-123"));
         assert!(!is_own_yield_message(&msg, "m-other"));
 
@@ -176,7 +151,15 @@ mod tests {
         assert!(is_rollback_commit(&merged_trailer_commit));
         assert!(is_own_yield_message(&merged_trailer_commit, "m-123"));
 
-        // 3. 旧格式无空行老提交（含内核尾注段）仍能经兼容路径认出。
+        // 3. 旧三段带“内容没丢”正文的老提交仍能认出。
+        let legacy_three_para = "让路：和共有主干上先到的落地改了同一处（a.txt），本机这几次落地先撤下\n\n\
+             内容没丢，在原来的落地提交 11223344 里，`git show 11223344` 可看，要的话在新主干上重做\n\n\
+             Aigit-Multi-Yield: m-prev\n\n\
+             Aigit-Rollback: 11111111\nAigit-Rollback-Upto: 22222222\nAigit-Revert: 33333333\n";
+        assert!(is_rollback_commit(legacy_three_para));
+        assert!(is_own_yield_message(legacy_three_para, "m-prev"));
+
+        // 4. 更早的单段无空行老提交（含内核尾注段）仍能经兼容路径认出。
         let legacy_commit = "让路：和共有主干上先到的落地改了同一处（a.txt），本机这几次落地先撤下\n\
              内容没丢，在原来的落地提交里，要的话在新主干上重做。\n\
              Aigit-Multi-Yield: m-old\n\n\
@@ -184,29 +167,25 @@ mod tests {
         assert!(is_rollback_commit(legacy_commit));
         assert!(is_own_yield_message(legacy_commit, "m-old"));
 
-        // 4. 正文中段随意引用（非尾注也非内核 rollback 紧前段）不误判。
+        // 5. 正文中段随意引用（非尾注也非内核 rollback 紧前段）不误判。
         let quoted_in_body = "普通提交\n\n这里引用了 Aigit-Multi-Yield: m-fake\n\nAigit-Multi-Yield: m-fake\n\n后面的正文段\n";
         assert_eq!(yield_machine(quoted_in_body), None);
     }
 
     #[test]
-    fn yield_body_formats_multiple_landings_and_overflow() {
-        let two = format_yield_message(
-            &["a.txt".into()],
-            &["aaaaaaaa1111".into(), "bbbbbbbb2222".into()],
-            "m1",
+    fn yield_message_lists_all_conflict_files_in_body_only_when_over_five() {
+        let many_files: Vec<String> = (1..=7).map(|i| format!("f{i}.txt")).collect();
+        let msg = format_yield_message(&many_files, "m1");
+        assert!(
+            msg.contains("（f1.txt、f2.txt、f3.txt、f4.txt、f5.txt 等 7 个）"),
+            "{msg}"
         );
         assert!(
-            two.contains("原来的落地提交 aaaaaaaa、bbbbbbbb 里，`git show aaaaaaaa bbbbbbbb` 可看"),
-            "{two}"
+            msg.contains("\n\n冲突文件：f1.txt、f2.txt、f3.txt、f4.txt、f5.txt、f6.txt、f7.txt\n\nAigit-Multi-Yield: m1"),
+            "{msg}"
         );
-
-        let six: Vec<String> = (1..=6).map(|i| format!("0000000{i}deadbeef")).collect();
-        let many = format_yield_message(&["a.txt".into()], &six, "m1");
-        assert!(
-            many.contains("等 6 个里，`git show <提交号>` 可看"),
-            "{many}"
-        );
+        assert!(!msg.contains("git show"), "{msg}");
+        assert!(is_own_yield_message(&msg, "m1"));
     }
 
     #[test]

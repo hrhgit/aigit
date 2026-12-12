@@ -196,6 +196,7 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
             site: "h:/p".into(),
             written: 1_700_000_000 + seq,
             seq,
+            branch: Some("main".into()),
             main: "0000".into(),
             synced_shared: None,
             merge_rules: "1111".into(),

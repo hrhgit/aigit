@@ -1,13 +1,16 @@
 //! `aigit multi install` 的 `--dry-run` 报告与人类可读总结。
 
+use crate::branch_check;
 use crate::config::GITHUB_PUSH_INTERVAL;
 use crate::install::InstallOpts;
+use crate::manifest::{self, ParsedManifest};
 use crate::remote::RemoteRefs;
 use crate::status_render::format_machine_counts;
 use crate::trunk::Relation;
-use crate::{MainInfo, Repo, Result, err, short_id};
+use crate::{Error, MainInfo, Repo, Result, err, short_id};
 use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dry_run_report(
@@ -21,7 +24,25 @@ pub(crate) fn dry_run_report(
     effective_versions: bool,
     will_set_github_interval: bool,
 ) -> Result<(Value, String)> {
-    // 顺序与实际执行（步骤 3 核对历史 -> 步骤 4 写配置与登记 -> 步骤 5 第一轮同步并拉起常驻）严格一致。
+    // 顺序与实际执行（步骤 3 核对分支与历史 -> 步骤 4 写配置与登记 -> 步骤 5 第一轮同步并拉起常驻）严格一致。
+    let mut local_peers: BTreeMap<String, ParsedManifest> = BTreeMap::new();
+    for (mid, oid) in &remote_refs.machines {
+        if mid != &main_info.machine
+            && repo.has_commit(oid)?
+            && let Ok(parsed) = manifest::read_commit(repo, oid)
+        {
+            local_peers.insert(mid.clone(), parsed);
+        }
+    }
+    branch_check::check_install_branch(
+        &main_info.branch,
+        &main_info.machine,
+        &opts.remote,
+        &local_peers,
+        &remote_refs.heads,
+    )
+    .map_err(|e| Error::new(e.code, format!("步骤 3（核对历史）预检失败：{}", e.message)))?;
+
     let mut actions = Vec::new();
     if let Some(rm) = &remote_refs.main {
         if repo.has_commit(rm)? && !repo.merge_base_exists(&main_info.main, rm)? {

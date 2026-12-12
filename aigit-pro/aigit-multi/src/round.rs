@@ -121,6 +121,7 @@ fn run_one_body(
 
     let fingerprint = RoundFingerprint {
         last_event: main_info.last_event,
+        branch: main_info.branch.clone(),
         main: main_info.main.clone(),
         merge_rules: main_info.merge_rules.clone(),
         machine_name: cfg.effective_machine_name(&main_info.machine),

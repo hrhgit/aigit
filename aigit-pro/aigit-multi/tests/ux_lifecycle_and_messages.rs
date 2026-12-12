@@ -114,9 +114,18 @@ fn stop_blocks_event_respawn_without_alarm_and_start_catches_up_idempotently() {
     assert_eq!(st_paused["running"], false);
     assert_eq!(st_paused["alarms"], json!([]), "paused must not alarm");
     let paused_text = aigit_multi::status::render(&st_paused);
+    assert_eq!(
+        paused_text
+            .matches("已停（aigit multi start 恢复）")
+            .count(),
+        1,
+        "paused hint must appear exactly once:\n{paused_text}"
+    );
+    let first_line = paused_text.lines().next().unwrap_or("");
+    assert!(first_line.contains("已停"), "{paused_text}");
     assert!(
-        paused_text.contains("已停（aigit multi start 恢复）"),
-        "{paused_text}"
+        !first_line.contains("aigit multi start"),
+        "headline should not duplicate start command:\n{paused_text}"
     );
 
     // 停着期间乙触发真实本机事件（publish_live + plugin run），on-event 不得拉起常驻。
@@ -457,26 +466,36 @@ fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() 
     assert!(!oneline.contains("内容没丢"), "{oneline}");
     assert!(!oneline.contains("Aigit-Multi-Yield"), "{oneline}");
 
-    // 2. 完整提交说明正文含原落地提交短号与 git show 命令。
+    // 2. 完整提交说明只写冲突原因（不重复写“内容没丢 / git show”），aigit status 固定加的那一行只出现一次。
     let full_msg = b
         .inner
         .git(b.repo(), &["show", "-s", "--format=%B", &yield_commit]);
     assert!(
-        full_msg.contains(&format!("在原来的落地提交 {beta_short} 里"))
-            && full_msg.contains(&format!("`git show {beta_short}`")),
-        "{full_msg}"
+        !full_msg.contains("内容没丢") && !full_msg.contains("git show"),
+        "yield commit body must not duplicate recovery hint:\n{full_msg}"
     );
     assert!(aigit_multi::yield_msg::is_own_yield_message(
         &full_msg,
         &b.machine_id()
     ));
 
-    // 3. 让路说明本身用 git interpret-trailers --parse 认得出 Aigit-Multi-Yield 尾注。
-    let formatted = aigit_multi::yield_msg::format_yield_message(
-        &["shared.txt".into()],
-        std::slice::from_ref(&beta_landing),
-        &b.machine_id(),
+    let wb_status = b
+        .inner
+        .aigit_plain(&wb, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(wb_status.code, 0, "{} {}", wb_status.out, wb_status.err);
+    assert_eq!(
+        wb_status
+            .out
+            .matches(&format!("git show {beta_short}"))
+            .count(),
+        1,
+        "aigit status must print recovery git show once:\n{}",
+        wb_status.out
     );
+
+    // 3. 让路说明本身用 git interpret-trailers --parse 认得出 Aigit-Multi-Yield 尾注。
+    let formatted =
+        aigit_multi::yield_msg::format_yield_message(&["shared.txt".into()], &b.machine_id());
     let out = b.inner.exec(
         platform::git_program(),
         b.repo(),
@@ -501,6 +520,33 @@ fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() 
         .git(b.repo(), &["show", "-s", "--format=%s", &merge_commit]);
     assert_eq!(merge_subject, "并入 beta 的让路退回");
     assert!(!merge_subject.contains("0 次落地"), "{merge_subject}");
+
+    // 5. 抢输让路收敛后，aigit multi status 仍给出一行近期让路提示（含落地号、目录与 git show），胜出方甲不出现。
+    a.run_once_ok();
+    let st_b = b.status_json();
+    let recent_b = st_b["recent_yields"].as_array().expect("recent_yields");
+    assert_eq!(recent_b.len(), 1, "{st_b}");
+    assert_eq!(recent_b[0]["landing"], beta_landing);
+    assert!(
+        recent_b[0]["dir"]
+            .as_str()
+            .is_some_and(|d| d.ends_with("wb")),
+        "{st_b}"
+    );
+    let rendered_b = aigit_multi::status::render(&st_b);
+    assert!(
+        rendered_b.contains("近期让路：")
+            && rendered_b.contains(beta_short)
+            && rendered_b.contains("wb")
+            && rendered_b.contains(&format!("git show {beta_short}")),
+        "expected recent yield line in beta multi status:\n{rendered_b}"
+    );
+    let st_a = a.status_json();
+    assert_eq!(st_a["recent_yields"], json!([]), "{st_a}");
+    assert!(
+        !aigit_multi::status::render(&st_a).contains("近期让路"),
+        "winner must not show recent yield line"
+    );
 
     cluster.stop_and_assert_clean();
 }

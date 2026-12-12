@@ -101,7 +101,7 @@
 - 第 0 步的模型：`formal/AigitFormal/Multi/` 做了两轮，两轮都被审出比它说的弱：八条性质里真成立的只有两条（共有主干只往后接；定局不动）。但它走出了协议本身的八处洞，改法已写进 `trunk.md`、`versions.md`（`model-findings.md` 最后一节）。下一轮模型照改过的协议重做。
 - 第 0 步的内核三样与单机撤回：内核三样（`advance` 的 `shared`、落地按主干够得着的历史认、主干往前走改成到后代）与单机不回目录的撤回流程（`../plan-revert.md`）均已完成并在主干上；多机四样曾加接口在内核收紧时拿掉，缺口按三问另报。
 - 第 1 步（底线，已做通）：代码在 `aigit-pro/aigit-multi/`。包含单点远端层（`remote.rs`，固定 `LC_ALL=C`、四类错误分类与故障注入）、唯一归属规则（只看 `dir.machine`）、现状单（`changes`、`synced_shared` 与每轮现算 `landed`、单调 `seq` 与已注销单子）、三步推送、对端现状单 `seen` 校验收下与 `synced_shared`/撤回关闭等待、每日与 `forget` 孤儿清扫、主干合入（落后 `advance(shared: true)` 跟上、无冲突分叉先推合并提交再 `advance`、冲突整段核查后抢输让路退回并标 `Aigit-Multi-Yield: <机器号>`、第三类提交停下报 `main_conflict`、共有主干强推改写报 `remote_rewritten`、`alarmAfter` 超时未共享报 `not_shared`）、两把锁与常驻循环、以及 `install`/`uninstall`/`run [--once]`/`status`/`forget`。两台/三台真机器共用一个主干的端到端场景（含 `--main-only`、故障注入、3 机随机收敛）均已通过测试。
-- 还没做的：`install --service`、`aigit setup --remote`、服务器通知 `wait`、多远端 `also`（第 2 步起）、结论共用（第 3 步）、把关和认人（第 4 步）。
+- 还没做的：`install --service`、服务器通知 `wait`、多远端 `also`（第 2 步起）、结论共用（第 3 步）、把关和认人（第 4 步）。
 
 ## 不做的
 

@@ -24,6 +24,7 @@
   "site": "laptop:/work/demo",
   "written": 1796893200,
   "seq": 1796893200,
+  "branch": "main",
   "main": "0f9cb57d…",
   "synced_shared": "0f9cb57d…",
   "merge_rules": "9a41c2e07b5d3f18",
@@ -44,6 +45,7 @@
 | `site` | 主机名加仓库路径（`<hostname>:<规范化仓库路径>`）。认“本机抄本丢了”和“两个地方撞了机器号”用 |
 | `written` | 写的时间（Unix 秒）。别的机器据此看出这台机器多久没来 |
 | `seq` | 取“现在的时间（Unix 秒）”和“手里见过的本机上一份的 `seq` 加 1”里大的那个。保证单调递增，远端回拨或卸载重装都不倒退 |
+| `branch` | 这台机器用的主干分支名（`aigit.main`，可缺省以兼容旧版现状单）。与本机不同时在 `install` 停下报 `branch_mismatch`，已接上后出 `branch_mismatch` 警报 |
 | `main` | 这台机器的主干现在在哪。只给人看，不拿它定先后 |
 | `synced_shared` | 这台机器上次合上共有主干的提交号（可缺省，现算写入）。用于识别远端被强推改写，以及收版本关闭时的等待判定 |
 | `merge_rules` | 合并规则的指纹（`main` 请求给的）。和别的机器不一样时出 `merge_rules` 警报 |
