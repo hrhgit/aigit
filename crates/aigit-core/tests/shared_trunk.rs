@@ -473,3 +473,79 @@ fn q1_double_land_same_batch_revert_and_post_merge_human_revert() {
         assert_eq!(view["changes"][0]["latest_landed"], false, "{view}");
     }
 }
+
+// A landing that reached this machine through the shared trunk but whose version never did
+// (a pending landing) can be reverted here like any other; the machine that landed it sees
+// the `Aigit-Revert` when the revert reaches it, counts the landing reverted and reopens.
+#[test]
+fn revert_a_pending_landing_from_another_machine() {
+    let (a_repo, a_store, b_repo, b_store, base) = init_pair("core-pending-revert");
+    let ch = "dddddddddddddddddddddddddddddddd";
+    let v1 = publish_ver(&a_store, &a_repo, ch, &base, "x.txt", "from a\n", "a1");
+    let e_a = req(
+        &a_store,
+        json!({"op": "enqueue", "change": ch, "version": v1}),
+    );
+    assert_eq!(e_a["state"], "landed", "{e_a}");
+    let l_a = a_store.git.ref_commit(MAIN).unwrap().unwrap();
+
+    // B takes A's trunk without A's version.
+    fetch_ref(&b_repo, &a_repo, MAIN, "refs/remotes/a/main");
+    req(
+        &b_store,
+        json!({"op": "advance", "commit": l_a, "shared": true}),
+    );
+    let rev = req(&b_store, json!({"op": "enqueue", "revert": l_a}));
+    assert_eq!(rev["state"], "landed", "{rev}");
+    let r_b = b_store.git.ref_commit(MAIN).unwrap().unwrap();
+    assert!(
+        !b_repo
+            .git(&["ls-tree", "--name-only", &r_b])
+            .contains("x.txt")
+    );
+    let again = req_err(&b_store, json!({"op": "enqueue", "revert": l_a}));
+    assert_eq!(again.code, "reverted", "{again:?}");
+
+    // A gets B's trunk: its own landing is reverted there and the change reopens.
+    fetch_ref(&a_repo, &b_repo, MAIN, "refs/remotes/b/main");
+    req(
+        &a_store,
+        json!({"op": "advance", "commit": r_b, "shared": true}),
+    );
+    let view = req(
+        &a_store,
+        json!({"op": "changes", "ids": [ch], "with": ["landings"]}),
+    );
+    let item = &view["changes"][0];
+    assert_eq!(item["latest_landed"], false, "{view}");
+    assert_eq!(item["landings"][0]["reverted"], json!(r_b), "{view}");
+    assert_eq!(item["state"], "open", "{view}");
+    let events = req(&a_store, json!({"op": "events", "since": 0}));
+    assert!(
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "reverted"
+                && e["change"] == ch
+                && e["data"]["main"] == json!(r_b)),
+        "{events}"
+    );
+
+    // B receives the version later: the landing is known there, already reverted.
+    fetch_ref(
+        &b_repo,
+        &a_repo,
+        &format!("refs/aigit/v/{v1}"),
+        "refs/remotes/a/v1",
+    );
+    req(
+        &b_store,
+        json!({"op": "publish", "change": ch, "commit": v1}),
+    );
+    let view = req(
+        &b_store,
+        json!({"op": "changes", "ids": [ch], "with": ["landings"]}),
+    );
+    assert_eq!(view["changes"][0]["latest_landed"], false, "{view}");
+}

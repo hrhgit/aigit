@@ -73,7 +73,9 @@ fn resolve_revert_landing(center: &Center, git: &Git, what: &str) -> Result<Stri
             last_commit.ok_or_else(|| Error::new("not_found", "主干上没有这次落地"))
         }
         (None, Err(e)) if e.code == "usage" => Err(e),
-        (None, Err(_)) if rev.is_some() => err("not_found", "主干上没有这次落地"),
+        // A commit that is no landing listed here may still be one whose version has
+        // not reached this center (landed on another machine): the kernel decides.
+        (None, Err(_)) if let Some(sha) = rev => Ok(sha),
         (None, Err(e)) => Err(e),
     }
 }

@@ -140,19 +140,10 @@ fn r06_r11_r12_reopen_on_any_live_landing_loss_known_or_pending() {
         json!({"op": "close", "change": ch, "reason": "landed"}),
     );
 
-    // R-06(1A): reverting pending L2 must reopen `ch` even though L1 is still live and v2 is unpublished!
-    assert_eq!(
-        req_err(&store, json!({"op":"enqueue", "revert":l2})).code,
-        "not_found"
-    );
-    let r2 = commit_file(
-        &repo,
-        &l2,
-        "b.txt",
-        "",
-        &format!("undo\n\nAigit-Revert: {l2}"),
-    );
-    req(&store, json!({"op":"advance", "commit":r2, "shared":true}));
+    // R-06(1A): reverting pending L2 must reopen `ch` even though L1 is still live and v2 is
+    // unpublished. A pending landing is reverted by commit like any other (as `rollback` does).
+    let r2 = req(&store, json!({"op":"enqueue", "revert":l2}));
+    assert_eq!(r2["state"], "landed", "{r2}");
     let view = req(&store, json!({"op": "changes", "ids": [ch]}));
     assert_eq!(
         view["changes"][0]["state"], "open",

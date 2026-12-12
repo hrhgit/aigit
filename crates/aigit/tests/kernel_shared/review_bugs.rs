@@ -179,3 +179,38 @@ fn r23_revert_guard_does_not_false_trigger_on_concurrent_external_rewrite() {
         assert_eq!(view.code, 0, "{name}: {}", view.out);
     }
 }
+
+/// `aigit revert <commit>` on a landing that came from another center whose version never
+/// reached this one: the revert lands here, and the center that landed it counts it reverted.
+#[test]
+fn cli_revert_of_a_landing_from_another_center() {
+    let p = crate::Pair::new("rev-foreign");
+    let (ch, _ver, la) = land_line(&p.a, "wa", 2, "from-a");
+    assert_eq!(crate::fetch_main(&p.b, &p.a), la);
+    let adv =
+        p.b.request(json!({"op": "advance", "commit": la, "shared": true}));
+    assert_eq!(adv.code, 0, "{} {}", adv.out, adv.err);
+
+    let r = p.b.run(&p.b.repo(), &["revert", &la], &[], None);
+    assert_eq!(r.code, 0, "out={} err={}", r.out, r.err);
+    let rb = p.b.main();
+    assert_ne!(rb, la);
+
+    assert_eq!(crate::fetch_main(&p.a, &p.b), rb);
+    let adv =
+        p.a.request(json!({"op": "advance", "commit": rb, "shared": true}));
+    assert_eq!(adv.code, 0, "{} {}", adv.out, adv.err);
+    let view =
+        p.a.request(json!({"op": "changes", "ids": [ch], "with": ["landings"]}));
+    assert_eq!(
+        view.json["changes"][0]["latest_landed"], false,
+        "{}",
+        view.out
+    );
+    assert_eq!(
+        view.json["changes"][0]["landings"][0]["reverted"],
+        json!(rb),
+        "{}",
+        view.out
+    );
+}

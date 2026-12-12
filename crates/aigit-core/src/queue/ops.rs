@@ -250,19 +250,10 @@ pub(crate) fn enqueue_revert(
     let Some(cl) = found else {
         return err("not_found", "主干上没有这次落地");
     };
+    // Any landing in `trunk_landings` can be reverted, including one whose version
+    // has not reached this center yet (landed on another machine): `rollback`
+    // already reverts those, and the revert commit only needs the landing commit.
     let (landing, change, version) = (cl.main_commit, cl.change_id, cl.version);
-    // A completed local candidate remains retractable after loss of its version row.
-    // A landing received before its first publication has no such queue entry.
-    if !crate::store::landings::has_version(&store.db, &change, &version)?
-        && one::<i64>(
-            &store.db,
-            "SELECT 1 FROM queue WHERE candidate=?1 AND kind='land' AND outcome='landed' LIMIT 1",
-            [&landing],
-        )?
-        .is_none()
-    {
-        return err("not_found", "主干上没有这次落地");
-    }
     if let Some(by) = cl.reverted_by {
         let text = format!("这次落地已经被 {} 撤回了", rollback::short(&by));
         return Err(Error::new("reverted", text).with(json!({"landing": landing, "by": by})));
