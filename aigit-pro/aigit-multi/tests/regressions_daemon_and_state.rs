@@ -2,8 +2,8 @@
 
 mod common;
 use common::{
-    Cluster, WAIT_LIMIT, collect_git_trace, spawn_daemon, spawn_daemon_with_log, spawn_paused,
-    wait_until, write_manifest_commit,
+    Cluster, PausedRun, WAIT_LIMIT, collect_git_trace, has_alarm, spawn_daemon,
+    spawn_daemon_with_log, wait_until,
 };
 use serde_json::{Value, json};
 use std::fs;
@@ -81,15 +81,14 @@ fn f13_concurrent_local_publish_during_theirs_not_swallowed() {
     b.run_once_ok();
 
     // 甲跑一轮并在 Step 6 拉乙版本前停住（fetch:1 是乙现状单，fetch:2 是乙版本）。
-    let pdir = cluster.root.join("p-f13");
-    fs::create_dir_all(&pdir).unwrap();
-    let ch = spawn_paused(
+    let paused = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_fetch:2={}", pdir.display()),
+        "before_fetch:2",
+        cluster.root.join("p-f13"),
         &[],
     );
-    wait_until("f13 pause", WAIT_LIMIT, || pdir.join("reached").exists());
+    paused.wait_ready("f13 pause");
 
     // 暂停期间本机并发发布一个新改动 c_local。
     let wa = a.connect("wa");
@@ -101,8 +100,7 @@ fn f13_concurrent_local_publish_during_theirs_not_swallowed() {
         .unwrap()
         .to_string();
 
-    fs::write(pdir.join("go"), "").unwrap();
-    let out = ch.wait_output("f13 round", WAIT_LIMIT);
+    let out = paused.release_and_wait("f13 round");
     assert!(out.status.success());
     let j1: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j1["received"], 1);
@@ -306,31 +304,23 @@ fn f19_forgotten_alarm_survives_deleting_state_json() {
         a.write(&wa, "a.txt", &format!("v{i}\n"));
         a.publish(&wa);
     }
-    let pdir = cluster.root.join("p-f19");
-    fs::create_dir_all(&pdir).unwrap();
-    let ch = spawn_paused(
+    let paused = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_push:2={}", pdir.display()),
+        "before_push:2",
+        cluster.root.join("p-f19"),
         &[],
     );
-    wait_until("f19 pause", WAIT_LIMIT, || pdir.join("reached").exists());
+    paused.wait_ready("f19 pause");
     b.run_once_ok();
     assert_eq!(b.multi(&["forget", "alpha", "--json"]).code, 0);
-    fs::write(pdir.join("go"), "").unwrap();
-    let out = ch.wait_output("f19 cas", WAIT_LIMIT);
+    let out = paused.release_and_wait("f19 cas");
     assert!(!out.status.success());
 
     // 删掉 state.json 后，status 仍从本机抄本现算出 forgotten 警报与 forgotten: true。
     let _ = fs::remove_file(a.data_dir().join("multi").join("state.json"));
     let st = a.status_json();
-    assert!(
-        st["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "forgotten")
-    );
+    assert!(has_alarm(&st, "forgotten"));
     let self_m = st["machines"]
         .as_array()
         .unwrap()
@@ -466,37 +456,16 @@ fn f27_f29_f32_corrupt_peer_isolated_remote_switch_and_waiting_cleanup() {
     let g_id = g.machine_id();
 
     // 1. 乙现状单损坏不影响甲收丙的改动，同时 status 报出 peer_error 警报。
-    let bad_oid = write_manifest_commit(a, b"{not valid json");
-    a.inner.git(
-        &cluster.remote,
-        &["fetch", "-q", a.repo().to_str().unwrap(), &bad_oid],
-    );
-    a.inner.git(
-        &cluster.remote,
-        &[
-            "update-ref",
-            &format!("refs/aigit/machines/{b_id}"),
-            &bad_oid,
-        ],
-    );
+    cluster.set_remote_manifest_bytes(a, &b_id, b"{not valid json");
     let wg = g.connect("wg");
     g.write(&wg, "g.txt", "from gamma\n");
-    let cg = g.publish(&wg)["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let cg = g.publish_id(&wg);
     g.run_once_ok();
 
     let ra = a.run_once_ok();
     assert_eq!(ra["received"], 1);
     assert!(a.open_changes().iter().any(|x| x["id"] == cg));
-    assert!(
-        a.status_json()["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "peer_error")
-    );
+    assert!(has_alarm(&a.status_json(), "peer_error"));
 
     // 2. 丙在远端消失：甲保留 cg 不关，且 status 标 missing_on_remote: true。
     cluster.delete_remote_ref(&format!("refs/aigit/machines/{g_id}"));

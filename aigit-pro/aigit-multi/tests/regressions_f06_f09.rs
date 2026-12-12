@@ -1,9 +1,8 @@
 //! 审计报告 F-06…F-09（landed 现算、同改动多次落地、归属唯一规则、手工推 main）回归测试。
 
 mod common;
-use common::{Cluster, Machine, WAIT_LIMIT, spawn_paused, wait_until, write_manifest_commit};
+use common::{Cluster, Machine, PausedRun};
 use serde_json::json;
-use std::fs;
 
 fn enqueue_and_land(m: &Machine, cid: &str, ver: &str) -> String {
     let ans = m.request(&json!({"op": "enqueue", "change": cid, "version": ver}));
@@ -111,28 +110,18 @@ fn f06_open_change_landed_then_new_version_then_closed_keeps_landed_version() {
     let l2 = enqueue_and_land(a, &c2, &vc2);
     a.request(&json!({"op": "close", "change": c2, "reason": "landed"}));
 
-    let pdir = cluster.root.join("p-f06");
-    fs::create_dir_all(&pdir).unwrap();
-    let ch = spawn_paused(
+    let paused = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_push:2={}", pdir.display()),
+        "before_push:2",
+        cluster.root.join("p-f06"),
         &[],
     );
-    wait_until("f06 pause", WAIT_LIMIT, || pdir.join("reached").exists());
+    paused.wait_ready("f06 pause");
     let mut same = cluster.remote_manifest_json(&a_id);
     same["seq"] = json!(same["seq"].as_i64().unwrap() + 1);
-    let oid = write_manifest_commit(a, &serde_json::to_vec(&same).unwrap());
-    a.inner.git(
-        &cluster.remote,
-        &["fetch", "-q", a.repo().to_str().unwrap(), &oid],
-    );
-    a.inner.git(
-        &cluster.remote,
-        &["update-ref", &format!("refs/aigit/machines/{a_id}"), &oid],
-    );
-    fs::write(pdir.join("go"), "").unwrap();
-    let out = ch.wait_output("f06 cas", WAIT_LIMIT);
+    cluster.set_remote_manifest_json(a, &a_id, &same);
+    let out = paused.release_and_wait("f06 cas");
     assert!(!out.status.success());
 
     a.run_once_ok();

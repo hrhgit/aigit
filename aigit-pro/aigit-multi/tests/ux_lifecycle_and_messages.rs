@@ -9,18 +9,13 @@
 mod common;
 use aigit_plugin_kit::platform;
 use common::{
-    Cluster, MULTI, Machine, TestRepo, WAIT_LIMIT, spawn_daemon, spawn_paused, wait_for_ok,
-    wait_until,
+    Cluster, MULTI, Machine, PausedRun, TestRepo, WAIT_LIMIT, find_alarm, spawn_daemon,
+    wait_for_ok, wait_until,
 };
 use serde_json::json;
 use std::fs;
+use std::path::Path;
 use std::time::Duration;
-
-fn read_daemon_pid(m: &Machine) -> Option<u32> {
-    fs::read_to_string(m.data_dir().join("multi").join("daemon.lock"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-}
 
 #[test]
 fn install_starts_daemon_receives_peer_without_local_event_and_alerts_when_killed() {
@@ -54,7 +49,7 @@ fn install_starts_daemon_receives_peer_without_local_event_and_alerts_when_kille
     );
 
     // 模拟常驻意外被杀（未停用）：multi status 不能只说“（一样）”，且 aigit status 插件警报也出这一条。
-    let pid_b = read_daemon_pid(b).expect("beta daemon pid");
+    let pid_b = b.daemon_pid().expect("beta daemon pid");
     assert!(platform::kill_pid(pid_b));
     wait_until("beta daemon dead", WAIT_LIMIT, || {
         b.status_json()["running"] == false
@@ -62,12 +57,9 @@ fn install_starts_daemon_receives_peer_without_local_event_and_alerts_when_kille
 
     let st_b = b.status_json();
     let expected = "同步程序没在跑，收不到别的机器的新内容；运行 aigit multi start";
-    assert!(
-        st_b["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "not_running" && x["text"] == expected),
+    assert_eq!(
+        find_alarm(&st_b, "not_running").and_then(|x| x["text"].as_str()),
+        Some(expected),
         "expected not_running alarm: {st_b}"
     );
     let rendered = aigit_multi::status::render(&st_b);
@@ -194,9 +186,9 @@ fn foreground_run_prints_startup_line_and_second_run_reports_pid_exit_zero() {
 
     let fg = spawn_daemon(a, &[]);
     wait_until("foreground daemon up", WAIT_LIMIT, || {
-        a.status_json()["running"] == true && read_daemon_pid(a).is_some()
+        a.status_json()["running"] == true && a.daemon_pid().is_some()
     });
-    let pid = read_daemon_pid(a).unwrap();
+    let pid = a.daemon_pid().unwrap();
 
     // 已有常驻在跑时再跑 aigit multi run：在 stderr 说出 PID 并退出 0。
     let second = a.multi(&["run"]);
@@ -394,17 +386,14 @@ fn status_snapshot_consistent_in_progress_and_shows_wait_next_round_hint() {
     let new_shared = a.main_commit();
     assert_ne!(new_shared, prev_shared);
 
-    let pdir = cluster.root.join("p-snap");
-    fs::create_dir_all(&pdir).unwrap();
-    let ch = spawn_paused(
+    let paused = PausedRun::spawn(
         b,
         &["run", "--once", "--json"],
-        &format!("before_push:1={}", pdir.display()),
+        "before_push:1",
+        cluster.root.join("p-snap"),
         &[],
     );
-    wait_until("snapshot pause reached", WAIT_LIMIT, || {
-        pdir.join("reached").exists()
-    });
+    paused.wait_ready("snapshot pause reached");
     let mid_st = b.status_json();
     assert!(
         mid_st["current_round"].is_object(),
@@ -423,8 +412,7 @@ fn status_snapshot_consistent_in_progress_and_shows_wait_next_round_hint() {
     let mid_txt = aigit_multi::status::render(&mid_st);
     assert!(mid_txt.contains("这一轮进行中"), "{mid_txt}");
 
-    fs::write(pdir.join("go"), "").unwrap();
-    let out = ch.wait_output("snapshot round finish", WAIT_LIMIT);
+    let out = paused.release_and_wait("snapshot round finish");
     assert!(out.status.success());
     let done_st = b.status_json();
     assert!(done_st["current_round"].is_null());
@@ -434,33 +422,16 @@ fn status_snapshot_consistent_in_progress_and_shows_wait_next_round_hint() {
     cluster.stop_and_assert_clean();
 }
 
-#[test]
-fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() {
-    let cluster = Cluster::new("ux-yield-msg", &["alpha", "beta"]);
-    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
-    a.install_origin();
-    b.install_origin();
-
-    let wa = a.connect("wa");
-    let wb = b.connect("wb");
-    a.write(&wa, "shared.txt", "alpha win\nbase line 2\n");
-    a.land(&wa);
-    a.run_once_ok();
-
-    b.write(&wb, "shared.txt", "beta lose\nbase line 2\n");
-    b.land(&wb);
-    let beta_landing = b.main_commit();
-    let beta_short = &beta_landing[..8];
-
-    // 乙第 1 轮排入让路退回并落主干。
-    let r1 = b.run_once_ok();
-    assert_eq!(r1["yielded"], true, "{r1}");
-    let yield_commit = b.main_commit();
-
+fn assert_yield_commit_format_and_trailers(
+    b: &Machine,
+    wb: &Path,
+    yield_commit: &str,
+    beta_short: &str,
+) {
     // 1. git log --oneline 只有标题一行，不含正文也不含 Aigit-Multi-Yield。
     let oneline = b
         .inner
-        .git(b.repo(), &["log", "-1", "--oneline", &yield_commit]);
+        .git(b.repo(), &["log", "-1", "--oneline", yield_commit]);
     assert_eq!(oneline.lines().count(), 1, "{oneline}");
     assert!(oneline.contains("让路："), "{oneline}");
     assert!(!oneline.contains("内容没丢"), "{oneline}");
@@ -469,7 +440,7 @@ fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() 
     // 2. 完整提交说明只写冲突原因（不重复写“内容没丢 / git show”），aigit status 固定加的那一行只出现一次。
     let full_msg = b
         .inner
-        .git(b.repo(), &["show", "-s", "--format=%B", &yield_commit]);
+        .git(b.repo(), &["show", "-s", "--format=%B", yield_commit]);
     assert!(
         !full_msg.contains("内容没丢") && !full_msg.contains("git show"),
         "yield commit body must not duplicate recovery hint:\n{full_msg}"
@@ -481,7 +452,7 @@ fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() 
 
     let wb_status = b
         .inner
-        .aigit_plain(&wb, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
+        .aigit_plain(wb, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
     assert_eq!(wb_status.code, 0, "{} {}", wb_status.out, wb_status.err);
     assert_eq!(
         wb_status
@@ -510,6 +481,31 @@ fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() 
         "interpret-trailers must recognize yield trailer: {}",
         out.out
     );
+}
+
+#[test]
+fn yield_commit_paragraphs_interpret_trailers_legacy_compat_and_merge_subject() {
+    let cluster = Cluster::new("ux-yield-msg", &["alpha", "beta"]);
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
+
+    let wa = a.connect("wa");
+    let wb = b.connect("wb");
+    a.write(&wa, "shared.txt", "alpha win\nbase line 2\n");
+    a.land(&wa);
+    a.run_once_ok();
+
+    b.write(&wb, "shared.txt", "beta lose\nbase line 2\n");
+    b.land(&wb);
+    let beta_landing = b.main_commit();
+    let beta_short = &beta_landing[..8];
+
+    // 乙第 1 轮排入让路退回并落主干。
+    let r1 = b.run_once_ok();
+    assert_eq!(r1["yielded"], true, "{r1}");
+    let yield_commit = b.main_commit();
+    assert_yield_commit_format_and_trailers(b, &wb, &yield_commit, beta_short);
 
     // 4. 乙第 2 轮合并（只带进让路退回，0 次有效落地）：合并说明写“并入 beta 的让路退回”，不写“0 次落地”。
     let r2 = b.run_once_ok();

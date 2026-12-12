@@ -1,52 +1,10 @@
 //! 审计报告 F-21…F-25（seq 单调、StaleLease 分类、空远端、forget 补删、locale/只读仓）回归测试。
 
 mod common;
-use common::{Cluster, Machine, WAIT_LIMIT, spawn_paused, wait_until, write_manifest_commit};
+use common::{Cluster, PausedRun, has_alarm, write_manifest_commit};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-
-fn batch_publish(m: &Machine, prefix: &str, count: usize) -> Vec<(String, String)> {
-    let git = aigit_plugin_kit::platform::git_program();
-    let base = m.main_commit();
-    let base_tree = m
-        .inner
-        .git(m.repo(), &["rev-parse", &format!("{base}^{{tree}}")]);
-    let mid = m.machine_id();
-    let mut created = Vec::with_capacity(count);
-    let mut reqs = String::new();
-    for i in 0..count {
-        let cid = format!("{prefix}{i:016x}");
-        let cid = cid[..32.min(cid.len())].to_string();
-        let msg = format!(
-            "batch {prefix} {i}\n\nAigit-Change: {cid}\nAigit-Machine: {mid} {}\n",
-            m.name
-        );
-        let c = m.inner.exec(
-            git,
-            m.repo(),
-            &["commit-tree", base_tree.trim(), "-p", &base],
-            &[],
-            Some(msg.as_bytes()),
-        );
-        assert_eq!(c.code, 0, "commit-tree {i}: {}", c.err);
-        let oid = c.out.trim().to_string();
-        reqs.push_str(
-            &json!({"protocol": 2, "op": "publish", "change": cid, "commit": oid, "dir": null})
-                .to_string(),
-        );
-        reqs.push('\n');
-        created.push((cid, oid));
-    }
-    let out = m.inner.aigit_plain(
-        m.repo(),
-        &["request", "--stream"],
-        &[("AIGIT_NO_RUNNER", "1")],
-        Some(reqs.as_bytes()),
-    );
-    assert_eq!(out.code, 0, "batch publish stream: {} {}", out.out, out.err);
-    created
-}
 
 #[test]
 fn f21_seq_never_regresses_after_rollback_or_reinstall() {
@@ -142,54 +100,38 @@ fn f22_stale_lease_classifies_forgotten_format_and_fetch_error() {
     let wa = a.connect("wa");
     a.write(&wa, "a.txt", "v1\n");
     a.publish(&wa);
-    let p1 = cluster.root.join("p-fmt");
-    fs::create_dir_all(&p1).unwrap();
-    let ch1 = spawn_paused(
+    let p1 = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_push:2={}", p1.display()),
+        "before_push:2",
+        cluster.root.join("p-fmt"),
         &[],
     );
-    wait_until("f22 fmt pause", WAIT_LIMIT, || p1.join("reached").exists());
+    p1.wait_ready("f22 fmt pause");
     let fut = json!({"format": 99, "machine": a_id, "seq": 9_999_999_999i64, "written": 1_700_000_000i64});
-    let fut_oid = write_manifest_commit(a, &serde_json::to_vec(&fut).unwrap());
-    a.inner.git(
-        &cluster.remote,
-        &["fetch", "-q", a.repo().to_str().unwrap(), &fut_oid],
-    );
-    a.inner
-        .git(&cluster.remote, &["update-ref", &mref, &fut_oid]);
-    fs::write(p1.join("go"), "").unwrap();
-    let out1 = ch1.wait_output("f22 fmt", WAIT_LIMIT);
+    cluster.set_remote_manifest_json(a, &a_id, &fut);
+    let out1 = p1.release_and_wait("f22 fmt");
     assert!(!out1.status.success());
     let j1: Value = serde_json::from_slice(&out1.stdout).unwrap();
     assert_eq!(j1["error"], "format");
-    assert!(
-        a.status_json()["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "format")
-    );
+    assert!(has_alarm(&a.status_json(), "format"));
 
     // 2. 恢复正常单后，StaleLease 后拉远端失败（fetch:1=offline）-> 照实报 offline，不吞错。
     cluster.delete_remote_ref(&mref);
     a.run_once_ok();
     a.write(&wa, "a.txt", "v2\n");
     a.publish(&wa);
-    let p2 = cluster.root.join("p-off");
-    fs::create_dir_all(&p2).unwrap();
-    let ch2 = spawn_paused(
+    let p2 = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_push:2={}", p2.display()),
+        "before_push:2",
+        cluster.root.join("p-off"),
         &[("AIGIT_TEST_ERRORPOINT", "fetch:1=offline")],
     );
-    wait_until("f22 off pause", WAIT_LIMIT, || p2.join("reached").exists());
+    p2.wait_ready("f22 off pause");
     b.run_once_ok();
     assert_eq!(b.multi(&["forget", "alpha", "--json"]).code, 0);
-    fs::write(p2.join("go"), "").unwrap();
-    let out2 = ch2.wait_output("f22 off", WAIT_LIMIT);
+    let out2 = p2.release_and_wait("f22 off");
     assert!(!out2.status.success());
     let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(
@@ -250,7 +192,7 @@ fn f24_forget_partial_delete_and_rerun_sweeps_remaining_refs() {
     a.install_origin();
     b.install_origin();
 
-    let created = batch_publish(b, "ff00000000000001", 155);
+    let created = b.batch_publish("ff00000000000001", 155);
     b.run_once_ok();
     a.run_once_ok();
 

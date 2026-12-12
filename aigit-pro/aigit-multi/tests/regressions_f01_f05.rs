@@ -1,14 +1,9 @@
 //! 审计报告 F-01…F-05（旧单覆盖、install 空单、非原子删除、版本拒收）回归测试。
 
 mod common;
-use common::{Cluster, WAIT_LIMIT, spawn_paused, wait_until, write_manifest_commit};
+use common::{Cluster, PausedRun, has_alarm};
 use serde_json::json;
 use std::fs;
-use std::path::Path;
-
-fn release_pause(dir: &Path) {
-    fs::write(dir.join("go"), "").expect("write go");
-}
 
 #[test]
 fn f01_fetch_killed_after_stale_manifest_does_not_close_peer_change() {
@@ -21,19 +16,13 @@ fn f01_fetch_killed_after_stale_manifest_does_not_close_peer_change() {
 
     let w1 = a.connect("w1");
     a.write(&w1, "f1.txt", "c1\n");
-    let c1 = a.publish(&w1)["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let c1 = a.publish_id(&w1);
     a.run_once_ok();
     let m1_oid = cluster.remote_refs()[&mref].clone();
 
     let w2 = a.connect("w2");
     a.write(&w2, "f2.txt", "c2\n");
-    let c2 = a.publish(&w2)["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let c2 = a.publish_id(&w2);
     a.run_once_ok();
     let m2_oid = cluster.remote_refs()[&mref].clone();
     b.run_once_ok();
@@ -187,33 +176,19 @@ fn f04_round_push_cas_failure_never_deletes_old_ref() {
 
     a.write(&wa, "a.txt", "v2\n");
     a.publish(&wa);
-    let p1 = cluster.root.join("p-round");
-    fs::create_dir_all(&p1).unwrap();
-    let ch1 = spawn_paused(
+    let p1 = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_push:2={}", p1.display()),
+        "before_push:2",
+        cluster.root.join("p-round"),
         &[],
     );
-    wait_until("round pause", WAIT_LIMIT, || p1.join("reached").exists());
+    p1.wait_ready("round pause");
     let mut dup = cluster.remote_manifest_json(&a_id);
     dup["site"] = json!("other-host:/elsewhere");
     dup["seq"] = json!(dup["seq"].as_i64().unwrap() + 10);
-    let dup_oid = write_manifest_commit(a, &serde_json::to_vec(&dup).unwrap());
-    a.inner.git(
-        &cluster.remote,
-        &["fetch", "-q", a.repo().to_str().unwrap(), &dup_oid],
-    );
-    a.inner.git(
-        &cluster.remote,
-        &[
-            "update-ref",
-            &format!("refs/aigit/machines/{a_id}"),
-            &dup_oid,
-        ],
-    );
-    release_pause(&p1);
-    let out1 = ch1.wait_output("round cas", WAIT_LIMIT);
+    cluster.set_remote_manifest_json(a, &a_id, &dup);
+    let out1 = p1.release_and_wait("round cas");
     assert!(!out1.status.success());
     assert!(
         cluster
@@ -246,15 +221,14 @@ fn f04_forget_cas_and_mutual_forget_keep_all_active_refs() {
     b.run_once_ok();
     a.run_once_ok();
 
-    let p2 = cluster.root.join("p-forget");
-    fs::create_dir_all(&p2).unwrap();
-    let ch2 = spawn_paused(
+    let p2 = PausedRun::spawn(
         a,
         &["forget", "beta", "--json"],
-        &format!("before_push:1={}", p2.display()),
+        "before_push:1",
+        cluster.root.join("p-forget"),
         &[],
     );
-    wait_until("forget pause", WAIT_LIMIT, || p2.join("reached").exists());
+    p2.wait_ready("forget pause");
     let wb2 = b.connect("wb2");
     b.write(&wb2, "b2.txt", "vb2\n");
     let pb2 = b.publish(&wb2);
@@ -264,8 +238,7 @@ fn f04_forget_cas_and_mutual_forget_keep_all_active_refs() {
         .unwrap()
         .to_string();
     b.run_once_ok();
-    release_pause(&p2);
-    let out2 = ch2.wait_output("forget cas", WAIT_LIMIT);
+    let out2 = p2.release_and_wait("forget cas");
     assert!(!out2.status.success());
     let refs = cluster.remote_refs();
     assert!(refs.contains_key(&format!("refs/aigit/v/{cb1}/{vb1}")));
@@ -280,20 +253,18 @@ fn f04_forget_cas_and_mutual_forget_keep_all_active_refs() {
     g.publish(&wg);
     g.run_once_ok();
     b.run_once_ok();
-    let p3 = cluster.root.join("p-mutual");
-    fs::create_dir_all(&p3).unwrap();
-    let ch3 = spawn_paused(
+    let p3 = PausedRun::spawn(
         b,
         &["forget", "gamma", "--json"],
-        &format!("before_push:1={}", p3.display()),
+        "before_push:1",
+        cluster.root.join("p-mutual"),
         &[],
     );
-    wait_until("mutual pause", WAIT_LIMIT, || p3.join("reached").exists());
+    p3.wait_ready("mutual pause");
     g.write(&wg, "g.txt", "vg2\n");
     g.publish(&wg);
     let _ = g.run_once();
-    release_pause(&p3);
-    let _ = ch3.wait_output("mutual forget", WAIT_LIMIT);
+    let _ = p3.release_and_wait("mutual forget");
     let refs_after = cluster.remote_refs();
     for mid in [b.machine_id(), g.machine_id()] {
         let m = cluster.remote_manifest_json(&mid);
@@ -337,13 +308,7 @@ fn f05_remote_rejects_version_refs_does_not_push_manifest_or_clear_alarm() {
                 .get(&cid)
                 .is_none()
         );
-        assert!(
-            a.status_json()["alarms"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|x| x["kind"] == "refs_refused")
-        );
+        assert!(has_alarm(&a.status_json(), "refs_refused"));
     }
 
     fs::remove_file(&hook).unwrap();

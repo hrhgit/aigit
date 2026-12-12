@@ -6,16 +6,20 @@
 //! 3. `aigit multi status` 的近期让路提示超过 24 小时窗口后不再常驻。
 
 mod common;
-use common::{Cluster, MULTI, TestRepo};
+use common::{Cluster, MULTI, Out, TestRepo, has_alarm};
 use serde_json::json;
 use std::fs;
 
-fn init_machine_on_branch(
-    root: &std::path::Path,
-    tag: &str,
-    branch: &str,
-    remote: &std::path::Path,
-) -> TestRepo {
+fn run_multi_on(r: &TestRepo, args: &[&str], no_runner: bool) -> Out {
+    let aigit_exe = r.aigit.to_string_lossy().into_owned();
+    let mut envs = vec![("AIGIT_EXE", aigit_exe.as_str())];
+    if no_runner {
+        envs.push(("AIGIT_NO_RUNNER", "1"));
+    }
+    r.exec(MULTI, &r.repo, args, &envs, None)
+}
+
+fn init_machine_on_branch(tag: &str, branch: &str, remote: &std::path::Path) -> TestRepo {
     let r = TestRepo::new(tag, branch, MULTI);
     // TestRepo::new 默认建了 main 分支且没提交；切到目标分支再初始提交。
     r.git(&r.repo, &["checkout", "-q", "-b", branch]);
@@ -27,8 +31,23 @@ fn init_machine_on_branch(
         &["remote", "add", "origin", remote.to_str().unwrap()],
     );
     r.init_aigit();
-    let _ = root;
     r
+}
+
+fn assert_peer_branch_mismatch_blocked(out: &Out, expect_step3: bool) {
+    assert_ne!(out.code, 0, "install must block: {} {}", out.out, out.err);
+    assert_eq!(out.json["error"], "branch_mismatch", "{}", out.out);
+    let msg = out.json["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("远端上的机器用的是 master，本机是 main"),
+        "unexpected message: {msg}"
+    );
+    if expect_step3 {
+        assert!(
+            msg.contains("步骤 3") && msg.contains("git checkout master"),
+            "unexpected message: {msg}"
+        );
+    }
 }
 
 #[test]
@@ -41,63 +60,25 @@ fn install_blocks_on_peer_branch_mismatch_even_when_both_branches_exist_and_leav
         .git(&remote, &["symbolic-ref", "HEAD", "refs/heads/main"]);
 
     // 机器 1 在 master 上建仓并接入远端（写出含 branch: "master" 的现状单）。
-    let m1 = init_machine_on_branch(&base.root, "b31-m1", "master", &remote);
-    let aigit_exe = m1.aigit.to_string_lossy().into_owned();
-    let inst1 = m1.exec(
-        MULTI,
-        &m1.repo,
-        &["install", "origin", "--json"],
-        &[("AIGIT_EXE", aigit_exe.as_str()), ("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
+    let m1 = init_machine_on_branch("b31-m1", "master", &remote);
+    let inst1 = run_multi_on(&m1, &["install", "origin", "--json"], true);
     assert_eq!(inst1.code, 0, "{} {}", inst1.out, inst1.err);
-    let _ = m1.exec(
-        MULTI,
-        &m1.repo,
-        &["stop", "--json"],
-        &[("AIGIT_EXE", aigit_exe.as_str())],
-        None,
-    );
+    let _ = run_multi_on(&m1, &["stop", "--json"], false);
     let remote_before = base.remote_refs();
     assert!(remote_before.contains_key("refs/heads/master"));
     assert!(!remote_before.contains_key("refs/heads/main"));
 
     // 机器 2 在 main 上建仓并已初始化中心，尝试 --dry-run 和正式 install：均须在步骤 3 停下报 branch_mismatch。
-    let m2 = init_machine_on_branch(&base.root, "b31-m2", "main", &remote);
-    let aigit2 = m2.aigit.to_string_lossy().into_owned();
+    let m2 = init_machine_on_branch("b31-m2", "main", &remote);
     let cfg_before = aigit_plugin_kit::testing::local_config_keys(&m2);
     let refs_before = m2.git(&m2.repo, &["for-each-ref"]);
 
-    let dry = m2.exec(
-        MULTI,
-        &m2.repo,
-        &["install", "origin", "--dry-run", "--json"],
-        &[("AIGIT_EXE", aigit2.as_str()), ("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
+    let dry = run_multi_on(&m2, &["install", "origin", "--dry-run", "--json"], true);
     assert_ne!(dry.code, 0, "dry-run must fail: {} {}", dry.out, dry.err);
     assert_eq!(dry.json["error"], "branch_mismatch", "{}", dry.out);
 
-    let fail = m2.exec(
-        MULTI,
-        &m2.repo,
-        &["install", "origin", "--json"],
-        &[("AIGIT_EXE", aigit2.as_str()), ("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
-    assert_ne!(
-        fail.code, 0,
-        "install must block: {} {}",
-        fail.out, fail.err
-    );
-    assert_eq!(fail.json["error"], "branch_mismatch", "{}", fail.out);
-    let msg = fail.json["message"].as_str().unwrap_or("");
-    assert!(
-        msg.contains("步骤 3")
-            && msg.contains("远端上的机器用的是 master，本机是 main")
-            && msg.contains("git checkout master"),
-        "unexpected message: {msg}"
-    );
+    let fail = run_multi_on(&m2, &["install", "origin", "--json"], true);
+    assert_peer_branch_mismatch_blocked(&fail, true);
 
     // 核对：机器 2 未写任何配置、未留本地多机引用、未建 multi/ 目录；远端未被改动。
     assert_eq!(
@@ -119,35 +100,10 @@ fn install_blocks_on_peer_branch_mismatch_even_when_both_branches_exist_and_leav
             &format!("{m2_head}:refs/heads/main"),
         ],
     );
-    let fail_both = m2.exec(
-        MULTI,
-        &m2.repo,
-        &["install", "origin", "--json"],
-        &[("AIGIT_EXE", aigit2.as_str()), ("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
-    assert_ne!(fail_both.code, 0);
-    assert_eq!(
-        fail_both.json["error"], "branch_mismatch",
-        "{}",
-        fail_both.out
-    );
-    assert!(
-        fail_both.json["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("远端上的机器用的是 master，本机是 main"),
-        "{}",
-        fail_both.out
-    );
+    let fail_both = run_multi_on(&m2, &["install", "origin", "--json"], true);
+    assert_peer_branch_mismatch_blocked(&fail_both, false);
 
-    let _ = m1.exec(
-        MULTI,
-        &m1.repo,
-        &["uninstall", "--json"],
-        &[("AIGIT_EXE", aigit_exe.as_str())],
-        None,
-    );
+    let _ = run_multi_on(&m1, &["uninstall", "--json"], false);
     base.stop_and_assert_clean();
 }
 
@@ -157,33 +113,13 @@ fn install_blocks_when_remote_only_has_other_branch_in_main_only_mode() {
     let remote = base.remote.clone();
 
     // 机器 1 用 --main-only 推上 master（远端无现状单，只有 refs/heads/master）。
-    let m1 = init_machine_on_branch(&base.root, "b31-mo-m1", "master", &remote);
-    let aigit1 = m1.aigit.to_string_lossy().into_owned();
-    let inst1 = m1.exec(
-        MULTI,
-        &m1.repo,
-        &["install", "origin", "--main-only", "--json"],
-        &[("AIGIT_EXE", aigit1.as_str()), ("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
+    let m1 = init_machine_on_branch("b31-mo-m1", "master", &remote);
+    let inst1 = run_multi_on(&m1, &["install", "origin", "--main-only", "--json"], true);
     assert_eq!(inst1.code, 0, "{} {}", inst1.out, inst1.err);
-    let _ = m1.exec(
-        MULTI,
-        &m1.repo,
-        &["stop", "--json"],
-        &[("AIGIT_EXE", aigit1.as_str())],
-        None,
-    );
+    let _ = run_multi_on(&m1, &["stop", "--json"], false);
 
-    let m2 = init_machine_on_branch(&base.root, "b31-mo-m2", "main", &remote);
-    let aigit2 = m2.aigit.to_string_lossy().into_owned();
-    let fail = m2.exec(
-        MULTI,
-        &m2.repo,
-        &["install", "origin", "--json"],
-        &[("AIGIT_EXE", aigit2.as_str()), ("AIGIT_NO_RUNNER", "1")],
-        None,
-    );
+    let m2 = init_machine_on_branch("b31-mo-m2", "main", &remote);
+    let fail = run_multi_on(&m2, &["install", "origin", "--json"], true);
     assert_ne!(fail.code, 0);
     assert_eq!(fail.json["error"], "branch_mismatch", "{}", fail.out);
     assert!(
@@ -195,13 +131,7 @@ fn install_blocks_when_remote_only_has_other_branch_in_main_only_mode() {
         fail.out
     );
 
-    let _ = m1.exec(
-        MULTI,
-        &m1.repo,
-        &["uninstall", "--json"],
-        &[("AIGIT_EXE", aigit1.as_str())],
-        None,
-    );
+    let _ = run_multi_on(&m1, &["uninstall", "--json"], false);
     base.stop_and_assert_clean();
 }
 
@@ -261,11 +191,7 @@ fn runtime_branch_mismatch_raises_alarm_in_multi_and_core_status_and_clears_when
     b.run_once_ok();
     let st_b2 = b.status_json();
     assert!(
-        !st_b2["alarms"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|x| x["kind"] == "branch_mismatch"),
+        !has_alarm(&st_b2, "branch_mismatch"),
         "branch_mismatch alarm must clear after aligning: {st_b2}"
     );
 

@@ -149,6 +149,46 @@ pub fn spawn_paused(
     ManagedChild::spawn(&mut cmd)
 }
 
+/// 封装暂停点目录创建、等待 `reached`、写 `go` 放行与收尾等待的测试帮手。
+pub struct PausedRun {
+    dir: PathBuf,
+    child: ManagedChild,
+}
+
+impl PausedRun {
+    pub fn spawn(
+        m: &Machine,
+        args: &[&str],
+        point: &str,
+        dir: PathBuf,
+        extra: &[(&str, &str)],
+    ) -> Self {
+        fs::create_dir_all(&dir).expect("create pause dir");
+        let spec = format!("{point}={}", dir.display());
+        let child = spawn_paused(m, args, &spec, extra);
+        Self { dir, child }
+    }
+
+    pub fn wait_ready(&self, what: &str) {
+        crate::common::wait_until(what, crate::common::WAIT_LIMIT, || {
+            self.dir.join("reached").exists()
+        });
+    }
+
+    pub fn release(&self) {
+        fs::write(self.dir.join("go"), "").expect("write pause go");
+    }
+
+    pub fn release_and_wait(self, what: &str) -> Output {
+        self.release();
+        self.child.wait_output(what, crate::common::WAIT_LIMIT)
+    }
+
+    pub fn kill_and_wait(&mut self) {
+        self.child.kill_and_wait();
+    }
+}
+
 /// 停止试验场里所有机器的常驻进程与后台锁：先删配置温和停机，超限未退则强杀残留进程。
 pub fn stop_cluster_daemons(machines: &[Machine], roots: &[PathBuf], multi_locks: &[PathBuf]) {
     for m in machines {

@@ -2,7 +2,7 @@
 
 mod common;
 use common::{Cluster, Machine};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 
@@ -14,70 +14,6 @@ fn clear_last_sweep(m: &Machine) {
         v["last_sweep_at"] = Value::Null;
         fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     }
-}
-
-/// 批量发布 `count` 个独立改动（经单次 `aigit request --stream` 加速）。
-fn batch_publish(m: &Machine, prefix: &str, count: usize) -> Vec<(String, String)> {
-    let git = aigit_plugin_kit::platform::git_program();
-    let base = m.main_commit();
-    let base_tree = m
-        .inner
-        .git(m.repo(), &["rev-parse", &format!("{base}^{{tree}}")]);
-    let mid = m.machine_id();
-    let mut created = Vec::with_capacity(count);
-    let mut reqs = String::new();
-    for i in 0..count {
-        let cid = format!("{prefix}{i:016x}");
-        let cid = cid[..32.min(cid.len())].to_string();
-        let msg = format!(
-            "batch {prefix} {i}\n\nAigit-Change: {cid}\nAigit-Machine: {mid} {}\n",
-            m.name
-        );
-        let c = m.inner.exec(
-            git,
-            m.repo(),
-            &["commit-tree", base_tree.trim(), "-p", &base],
-            &[],
-            Some(msg.as_bytes()),
-        );
-        assert_eq!(c.code, 0, "commit-tree {i}: {}", c.err);
-        let oid = c.out.trim().to_string();
-        reqs.push_str(
-            &json!({"protocol": 2, "op": "publish", "change": cid, "commit": oid, "dir": null})
-                .to_string(),
-        );
-        reqs.push('\n');
-        created.push((cid, oid));
-    }
-    let out = m.inner.aigit_plain(
-        m.repo(),
-        &["request", "--stream"],
-        &[("AIGIT_NO_RUNNER", "1")],
-        Some(reqs.as_bytes()),
-    );
-    assert_eq!(out.code, 0, "batch publish stream: {} {}", out.out, out.err);
-    for line in out.out.lines() {
-        let ans: Value = serde_json::from_str(line).unwrap();
-        assert_eq!(ans["ok"], true, "batch publish line failed: {ans}");
-    }
-    created
-}
-
-fn batch_close(m: &Machine, cids: &[String]) {
-    let mut reqs = String::new();
-    for cid in cids {
-        reqs.push_str(
-            &json!({"protocol": 2, "op": "close", "change": cid, "reason": "closed"}).to_string(),
-        );
-        reqs.push('\n');
-    }
-    let out = m.inner.aigit_plain(
-        m.repo(),
-        &["request", "--stream"],
-        &[("AIGIT_NO_RUNNER", "1")],
-        Some(reqs.as_bytes()),
-    );
-    assert_eq!(out.code, 0, "batch close stream: {} {}", out.out, out.err);
 }
 
 fn assert_remote_matches_manifest_exactly(cluster: &Cluster, machine_id: &str) {
@@ -155,7 +91,7 @@ fn three_step_push_batched_over_150_refs_kill_and_lost_reply_between_batches() {
     let a_id = a.machine_id();
 
     // 160 个改动 -> Step 1 分两批（150 + 10），Step 2 为 push:3。
-    let batch1 = batch_publish(a, "aa00000000000001", 160);
+    let batch1 = a.batch_publish("aa00000000000001", 160);
     let r1 = a.multi_env(
         &["run", "--once", "--json"],
         &[("AIGIT_TEST_ERRORPOINT", "push:1=kill_after")],
@@ -166,8 +102,8 @@ fn three_step_push_batched_over_150_refs_kill_and_lost_reply_between_batches() {
 
     // 换 160 个新改动并关旧 160 个 -> Step 1(push:1,2), Step 2(push:3), Step 3(push:4,5)。
     let old_ids: Vec<String> = batch1.iter().map(|(c, _)| c.clone()).collect();
-    batch_close(a, &old_ids);
-    let batch2 = batch_publish(a, "bb00000000000002", 160);
+    a.batch_close(&old_ids);
+    let batch2 = a.batch_publish("bb00000000000002", 160);
     let r2 = a.multi_env(
         &["run", "--once", "--json"],
         &[("AIGIT_TEST_ERRORPOINT", "push:2=lost_reply")],
@@ -179,8 +115,8 @@ fn three_step_push_batched_over_150_refs_kill_and_lost_reply_between_batches() {
 
     // 在 Step 3 删除两批之间（push:4=kill_after）强杀，重跑清扫后孤儿全清。
     let old_ids2: Vec<String> = batch2.iter().map(|(c, _)| c.clone()).collect();
-    batch_close(a, &old_ids2);
-    let _batch3 = batch_publish(a, "cc00000000000003", 160);
+    a.batch_close(&old_ids2);
+    let _batch3 = a.batch_publish("cc00000000000003", 160);
     let r3 = a.multi_env(
         &["run", "--once", "--json"],
         &[("AIGIT_TEST_ERRORPOINT", "push:4=kill_after")],
@@ -200,18 +136,12 @@ fn sweep_removes_self_orphans_but_keeps_unknown_and_other_machines() {
 
     let wa = a.connect("wa");
     a.write(&wa, "a.txt", "a\n");
-    let ca = a.publish(&wa)["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let ca = a.publish_id(&wa);
     a.run_once_ok();
 
     let wb = b.connect("wb");
     b.write(&wb, "b.txt", "b\n");
-    let cb = b.publish(&wb)["status"]["change"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let cb = b.publish_id(&wb);
     b.run_once_ok();
     a.run_once_ok();
 

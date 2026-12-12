@@ -3,8 +3,8 @@
 mod common;
 use aigit_plugin_kit::platform;
 use common::{
-    Cluster, Machine, WAIT_LIMIT, collect_git_trace, residual_cluster_processes, spawn_daemon,
-    spawn_paused, wait_for_ok, wait_until,
+    Cluster, Machine, PausedRun, WAIT_LIMIT, collect_git_trace, residual_cluster_processes,
+    spawn_daemon, wait_for_ok, wait_until,
 };
 use serde_json::json;
 use std::fs;
@@ -138,44 +138,6 @@ impl FakeSsh {
     }
 }
 
-fn batch_publish(m: &Machine, prefix: &str, count: usize) {
-    let git = platform::git_program();
-    let base = m.main_commit();
-    let tree = m
-        .inner
-        .git(m.repo(), &["rev-parse", &format!("{base}^{{tree}}")]);
-    let mid = m.machine_id();
-    let mut reqs = String::new();
-    for i in 0..count {
-        let cid = format!("{prefix}{i:016x}");
-        let cid = &cid[..32.min(cid.len())];
-        let msg = format!(
-            "batch {i}\n\nAigit-Change: {cid}\nAigit-Machine: {mid} {}\n",
-            m.name
-        );
-        let c = m.inner.exec(
-            git,
-            m.repo(),
-            &["commit-tree", tree.trim(), "-p", &base],
-            &[],
-            Some(msg.as_bytes()),
-        );
-        assert_eq!(c.code, 0, "commit-tree {i}: {}", c.err);
-        reqs.push_str(
-            &json!({"protocol": 2, "op": "publish", "change": cid, "commit": c.out.trim(), "dir": null})
-                .to_string(),
-        );
-        reqs.push('\n');
-    }
-    let out = m.inner.aigit_plain(
-        m.repo(),
-        &["request", "--stream"],
-        &[("AIGIT_NO_RUNNER", "1")],
-        Some(reqs.as_bytes()),
-    );
-    assert_eq!(out.code, 0, "batch publish: {} {}", out.out, out.err);
-}
-
 #[test]
 fn remote_timeout_kills_process_tree_records_timeout_and_recovers() {
     let cluster = Cluster::new("timeout-tree", &["alpha", "beta"]);
@@ -185,8 +147,7 @@ fn remote_timeout_kills_process_tree_records_timeout_and_recovers() {
 
     let ssh = FakeSsh::create(&cluster.root);
     let ssh_url = FakeSsh::remote_url(&cluster.remote);
-    a.inner
-        .git(a.repo(), &["remote", "set-url", "origin", &ssh_url]);
+    a.set_remote_url(&ssh_url);
     a.config("aigit-multi.remoteTimeout", "1");
     let (ssh_k, ssh_v) = ssh.env_pair();
 
@@ -268,8 +229,7 @@ fn remote_timeout_zero_allows_slow_remote_and_chunked_push_timeout_recovers() {
 
     let ssh = FakeSsh::create(&cluster.root);
     let ssh_url = FakeSsh::remote_url(&cluster.remote);
-    a.inner
-        .git(a.repo(), &["remote", "set-url", "origin", &ssh_url]);
+    a.set_remote_url(&ssh_url);
     let (ssh_k, ssh_v) = ssh.env_pair();
 
     // 1. remoteTimeout=0 不限时：远端慢 2 秒也能跑完。
@@ -284,7 +244,7 @@ fn remote_timeout_zero_allows_slow_remote_and_chunked_push_timeout_recovers() {
     ssh.clear_markers();
 
     // 2. 分批推（160 个改动 -> 第 1 批 150 条、第 2 批 10 条）在第 2 批超时 -> 下一轮幂等补齐。
-    batch_publish(a, "dd00000000000001", 160);
+    a.batch_publish("dd00000000000001", 160);
     a.config("aigit-multi.remoteTimeout", "1");
     fs::write(&ssh.hang_push_nth, "2").unwrap();
     let mid = a.multi_env(&["run", "--once", "--json"], &[(ssh_k, ssh_v.as_str())]);
@@ -310,17 +270,14 @@ fn status_reports_stuck_round_while_running_and_clears_after_finish_or_sigkill()
     a.install_origin();
     a.config("aigit-multi.remoteTimeout", "1");
 
-    let pdir = cluster.root.join("p-stuck");
-    fs::create_dir_all(&pdir).unwrap();
-    let ch = spawn_paused(
+    let paused = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_ask:1={}", pdir.display()),
+        "before_ask:1",
+        cluster.root.join("p-stuck"),
         &[],
     );
-    wait_until("stuck pause reached", WAIT_LIMIT, || {
-        pdir.join("reached").exists()
-    });
+    paused.wait_ready("stuck pause reached");
 
     // 等这一轮的耗时严格超过 remoteTimeout=1 秒，status JSON 与文字都要说出来。
     let stuck_st = wait_for_ok("status reports current_round.stuck", || {
@@ -341,8 +298,7 @@ fn status_reports_stuck_round_while_running_and_clears_after_finish_or_sigkill()
     );
 
     // 放行结束后 current_round 清空为 null。
-    fs::write(pdir.join("go"), "").unwrap();
-    let out = ch.wait_output("stuck round release", WAIT_LIMIT);
+    let out = paused.release_and_wait("stuck round release");
     assert!(
         out.status.success(),
         "{}",
@@ -351,18 +307,15 @@ fn status_reports_stuck_round_while_running_and_clears_after_finish_or_sigkill()
     assert!(a.status_json()["current_round"].is_null());
 
     // SIGKILL 强杀进行中的一轮后（round_started_at 留在 state.json 里），status 见 round.lock 无人拿，不误报卡住。
-    let pdir2 = cluster.root.join("p-kill");
-    fs::create_dir_all(&pdir2).unwrap();
-    let mut ch2 = spawn_paused(
+    let mut paused2 = PausedRun::spawn(
         a,
         &["run", "--once", "--json"],
-        &format!("before_ask:1={}", pdir2.display()),
+        "before_ask:1",
+        cluster.root.join("p-kill"),
         &[],
     );
-    wait_until("kill pause reached", WAIT_LIMIT, || {
-        pdir2.join("reached").exists()
-    });
-    ch2.kill_and_wait();
+    paused2.wait_ready("kill pause reached");
+    paused2.kill_and_wait();
     assert!(
         a.status_json()["current_round"].is_null(),
         "stale round_started_at after SIGKILL must not report stuck"

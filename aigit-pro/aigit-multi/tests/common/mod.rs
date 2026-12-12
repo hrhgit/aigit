@@ -1,22 +1,23 @@
-//! `aigit-multi` 集成测试共用帮手：临时裸远端、多台隔离机器、事件投递、`GIT_TRACE2` 统计。
+//! `aigit-multi` 集成测试共用帮手：临时裸远端、多台隔离机器、警报查询、`GIT_TRACE2` 统计。
 #![allow(dead_code, unused_imports)]
 
+mod machine;
 mod procs;
 
 pub use aigit_plugin_kit::testing::{
     RunOut as Out, TestRepo, WAIT_LIMIT, expensive, wait_for, wait_for_ok, wait_until,
     wait_until_ok,
 };
+pub use machine::Machine;
 pub use procs::{
-    ManagedChild, residual_cluster_processes, spawn_daemon, spawn_daemon_with_log, spawn_paused,
-    stop_cluster_daemons,
+    ManagedChild, PausedRun, residual_cluster_processes, spawn_daemon, spawn_daemon_with_log,
+    spawn_paused, stop_cluster_daemons,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 pub const MULTI: &str = env!("CARGO_BIN_EXE_aigit-multi");
 
@@ -32,12 +33,6 @@ pub struct Cluster {
     pub remote: PathBuf,
     pub seed: PathBuf,
     pub machines: Vec<Machine>,
-}
-
-/// 试验场里的一台机器（隔离的 `TestRepo`，已链接 `aigit-multi`，可独立运行 `aigit` / `aigit multi`）。
-pub struct Machine {
-    pub name: String,
-    pub inner: TestRepo,
 }
 
 impl Cluster {
@@ -144,6 +139,35 @@ impl Cluster {
         serde_json::from_str(&raw).expect("valid remote manifest json")
     }
 
+    /// 在 `m` 中造一份现状单提交并直接写入裸远端 `refs/aigit/machines/{machine_id}`，返回提交号。
+    pub fn set_remote_manifest_bytes(
+        &self,
+        m: &Machine,
+        machine_id: &str,
+        json_bytes: &[u8],
+    ) -> String {
+        let oid = write_manifest_commit(m, json_bytes);
+        m.inner.git(
+            &self.remote,
+            &["fetch", "-q", m.repo().to_str().unwrap(), &oid],
+        );
+        m.inner.git(
+            &self.remote,
+            &[
+                "update-ref",
+                &format!("refs/aigit/machines/{machine_id}"),
+                &oid,
+            ],
+        );
+        oid
+    }
+
+    /// 在 `m` 中序列化 JSON 现状单并直接写入裸远端 `refs/aigit/machines/{machine_id}`，返回提交号。
+    pub fn set_remote_manifest_json(&self, m: &Machine, machine_id: &str, val: &Value) -> String {
+        let bytes = serde_json::to_vec(val).expect("serialize manifest json");
+        self.set_remote_manifest_bytes(m, machine_id, &bytes)
+    }
+
     /// 把裸远端清空换成一个新的空裸仓库（场景 12）。
     pub fn replace_remote_with_empty(&self) {
         let _ = fs::remove_dir_all(&self.remote);
@@ -169,6 +193,7 @@ impl Cluster {
             .inner
             .git(&self.remote, &["update-ref", "-d", refname]);
     }
+
     /// 收集试验场与各台机器的全部临时根目录（用于残留进程检查）。
     pub fn all_roots(&self) -> Vec<PathBuf> {
         let mut roots = vec![self.root.clone()];
@@ -220,257 +245,20 @@ impl Drop for Cluster {
     }
 }
 
-impl Machine {
-    pub fn repo(&self) -> &Path {
-        &self.inner.repo
-    }
-
-    pub fn data_dir(&self) -> PathBuf {
-        self.inner.data_dir()
-    }
-
-    pub fn machine_id(&self) -> String {
-        let ans = self.request(&serde_json::json!({"op": "main"}));
-        ans["machine"].as_str().unwrap().to_string()
-    }
-
-    pub fn main_commit(&self) -> String {
-        self.inner.main_commit()
-    }
-
-    pub fn config(&self, k: &str, v: &str) {
-        self.inner.config(k, v);
-    }
-
-    pub fn config_unset(&self, k: &str) {
-        let _ = self
-            .inner
-            .git_try(&self.inner.repo, &["config", "--unset-all", k]);
-    }
-
-    pub fn connect(&self, name: &str) -> PathBuf {
-        self.inner.connect(name)
-    }
-
-    pub fn write(&self, dir: &Path, rel: &str, content: &str) {
-        self.inner.write(dir, rel, content);
-    }
-
-    /// 在主检出 `main` 上做一次手工 git 提交，并经内核 `advance` 并入本机主干，返回该提交号。
-    pub fn manual_commit_on_main(&self, rel: &str, content: &str, msg: &str) -> String {
-        self.inner.write(&self.inner.repo, rel, content);
-        self.inner.git(&self.inner.repo, &["add", rel]);
-        self.inner
-            .git(&self.inner.repo, &["commit", "-q", "-m", msg]);
-        let sha = self.inner.git(&self.inner.repo, &["rev-parse", "HEAD"]);
-        let adv = self.request(&serde_json::json!({
-            "op": "advance",
-            "commit": sha,
-        }));
-        assert_eq!(adv["ok"], true, "advance manual commit: {adv}");
-        sha
-    }
-
-    /// 运行一次 `aigit queue run` 与 `aigit sync` 让指定工作目录跟上主干。
-    pub fn sync_workdir(&self, wt: &Path) {
-        let env = [("AIGIT_NO_RUNNER", "1")];
-        let q = self
-            .inner
-            .aigit_raw(&self.inner.repo, &["queue", "run"], &env, None);
-        assert_eq!(
-            q.code, 0,
-            "{} queue run failed: {} {}",
-            self.name, q.out, q.err
-        );
-        let s = self.inner.aigit_raw(wt, &["sync"], &env, None);
-        assert_eq!(s.code, 0, "{} sync failed: {} {}", self.name, s.out, s.err);
-        // 只等内核队列与中心锁空闲，不等长期运行的常驻 daemon.lock。
-        self.inner
-            .settle_at(&self.inner.repo, &self.inner.data_dir(), &[]);
-    }
-
-    /// 跑 `aigit multi <args>`（不自动加 `--json`，不触发后台事件 runner）。
-    pub fn multi(&self, args: &[&str]) -> Out {
-        self.multi_env(args, &[])
-    }
-
-    pub fn multi_env(&self, args: &[&str], envs: &[(&str, &str)]) -> Out {
-        let mut full = vec!["multi"];
-        full.extend_from_slice(args);
-        let mut all_envs: Vec<(&str, &str)> = vec![("AIGIT_NO_RUNNER", "1")];
-        all_envs.extend_from_slice(envs);
-        self.inner
-            .aigit_plain(&self.inner.repo, &full, &all_envs, None)
-    }
-
-    /// 跑 `aigit multi install origin --json` 并保持后台常驻运行（真实上手行为）。
-    pub fn install_origin_live(&self) -> Value {
-        let r = self.multi(&["install", "origin", "--json"]);
-        assert_eq!(
-            r.code, 0,
-            "{} install failed: {} {}",
-            self.name, r.out, r.err
-        );
-        assert_eq!(r.json["ok"], true, "{}", r.out);
-        assert_eq!(r.json["running"], true, "{}", r.out);
-        self.config("aigit-multi.pushInterval", "0");
-        self.config("aigit-multi.pollInterval", "1");
-        r.json
-    }
-
-    /// 跑 `aigit multi install origin --json` 后立即 `stop` 停掉常驻，供确定性单步测试使用。
-    pub fn install_origin(&self) -> Value {
-        let v = self.install_origin_live();
-        self.stop_sync();
-        v
-    }
-
-    pub fn stop_sync(&self) -> Value {
-        let r = self.multi(&["stop", "--json"]);
-        assert_eq!(r.code, 0, "{} stop failed: {} {}", self.name, r.out, r.err);
-        assert_eq!(r.json["ok"], true, "{}", r.out);
-        r.json
-    }
-
-    pub fn start_sync(&self) -> Value {
-        let r = self.multi(&["start", "--json"]);
-        assert_eq!(r.code, 0, "{} start failed: {} {}", self.name, r.out, r.err);
-        assert_eq!(r.json["ok"], true, "{}", r.out);
-        r.json
-    }
-
-    pub fn run_once(&self) -> Out {
-        self.multi(&["run", "--once", "--json"])
-    }
-
-    pub fn run_once_ok(&self) -> Value {
-        let r = self.run_once();
-        assert_eq!(
-            r.code, 0,
-            "{} run --once failed: {} {}",
-            self.name, r.out, r.err
-        );
-        assert_eq!(r.json["ok"], true, "{} run --once: {}", self.name, r.out);
-        r.json
-    }
-
-    pub fn status_json(&self) -> Value {
-        let r = self.multi(&["status", "--json"]);
-        assert_eq!(
-            r.code, 0,
-            "{} status failed: {} {}",
-            self.name, r.out, r.err
-        );
-        r.json
-    }
-
-    pub fn publish(&self, wt: &Path) -> Value {
-        let r = self
-            .inner
-            .aigit_raw(wt, &["publish"], &[("AIGIT_NO_RUNNER", "1")], None);
-        assert_eq!(
-            r.code, 0,
-            "{} publish failed: {} {}",
-            self.name, r.out, r.err
-        );
-        r.json
-    }
-
-    /// 在工作目录记版本且允许后台事件投递（用于测试 `on-event` 拉起守护进程）。
-    pub fn publish_live(&self, wt: &Path) -> Value {
-        let r = self.inner.aigit_raw(wt, &["publish"], &[], None);
-        assert_eq!(
-            r.code, 0,
-            "{} publish_live failed: {} {}",
-            self.name, r.out, r.err
-        );
-        r.json
-    }
-
-    pub fn land(&self, wt: &Path) -> Value {
-        let env = [("AIGIT_NO_RUNNER", "1")];
-        let r = self.inner.aigit_raw(wt, &["land", "--no-wait"], &env, None);
-        assert_eq!(r.code, 0, "{} land failed: {} {}", self.name, r.out, r.err);
-        let q = self
-            .inner
-            .aigit_raw(&self.inner.repo, &["queue", "run"], &env, None);
-        assert_eq!(
-            q.code, 0,
-            "{} queue run failed: {} {}",
-            self.name, q.out, q.err
-        );
-        let s = self.inner.aigit_raw(wt, &["sync"], &env, None);
-        assert_eq!(
-            s.code, 0,
-            "{} sync after land failed: {} {}",
-            self.name, s.out, s.err
-        );
-        // 只等内核队列与中心锁空闲，不等长期运行的常驻 daemon.lock。
-        self.inner
-            .settle_at(&self.inner.repo, &self.inner.data_dir(), &[]);
-        r.json
-    }
-
-    /// 向本机中心发一条内核请求（protocol: 2 自动补全）。
-    pub fn request(&self, req: &Value) -> Value {
-        let mut copy = req.clone();
-        if copy.get("protocol").is_none() {
-            copy["protocol"] = serde_json::json!(2);
-        }
-        let body = copy.to_string();
-        let r = self.inner.aigit_plain(
-            &self.inner.repo,
-            &["request"],
-            &[("AIGIT_NO_RUNNER", "1")],
-            Some(body.as_bytes()),
-        );
-        assert_eq!(
-            r.code, 0,
-            "{} request {req}: {} {}",
-            self.name, r.out, r.err
-        );
-        r.json
-    }
-
-    pub fn open_changes(&self) -> Vec<Value> {
-        let ans = self.request(&serde_json::json!({
-            "op": "changes",
-            "open": true,
-            "with": ["dir", "conflicts"],
-        }));
-        ans["changes"].as_array().cloned().unwrap_or_default()
-    }
-
-    pub fn events(&self, kind: &str) -> Vec<Value> {
-        let ans = self.request(&serde_json::json!({
-            "op": "events",
-            "since": 0,
-            "kinds": [kind],
-        }));
-        ans["events"].as_array().cloned().unwrap_or_default()
-    }
-
-    pub fn local_refs(&self, prefix: &str) -> BTreeMap<String, String> {
-        let out = self.inner.git_try(
-            &self.inner.repo,
-            &["for-each-ref", "--format=%(refname)\t%(objectname)", prefix],
-        );
-        assert_eq!(
-            out.code, 0,
-            "for-each-ref {prefix}: {} {}",
-            out.out, out.err
-        );
-        let mut map = BTreeMap::new();
-        for line in out.out.lines() {
-            if let Some((r, o)) = line.split_once('\t') {
-                map.insert(r.to_string(), o.to_string());
-            }
-        }
-        map
-    }
+/// 在 `status_json()` 结果里按 `kind` 查找第一条匹配的警报。
+pub fn find_alarm<'a>(st: &'a Value, kind: &str) -> Option<&'a Value> {
+    st["alarms"]
+        .as_array()?
+        .iter()
+        .find(|a| a["kind"].as_str() == Some(kind))
 }
 
-/// 在 `m` 仓库里手写一个无父现状单提交并指到 `refname`（检查每一步退出码）。
+/// 判断 `status_json()` 结果里是否包含指定 `kind` 的警报。
+pub fn has_alarm(st: &Value, kind: &str) -> bool {
+    find_alarm(st, kind).is_some()
+}
+
+/// 在 `m` 仓库里手写一个无父现状单提交并返回其提交号（检查每一步退出码）。
 pub fn write_manifest_commit(m: &Machine, json_bytes: &[u8]) -> String {
     let git = aigit_plugin_kit::platform::git_program();
     let blob = m.inner.exec(

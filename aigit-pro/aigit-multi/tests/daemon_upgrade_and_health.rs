@@ -29,13 +29,6 @@ fn copy_with_marker(src: &Path, dst: &Path, marker: Option<&[u8]>) {
 }
 
 #[cfg(unix)]
-fn read_daemon_pid(m: &common::Machine) -> Option<u32> {
-    fs::read_to_string(m.data_dir().join("multi").join("daemon.lock"))
-        .ok()
-        .and_then(|s| s.trim().parse::<u32>().ok())
-}
-
-#[cfg(unix)]
 fn atomic_symlink(target: &str, link: &Path) {
     use std::os::unix::fs::symlink;
     let tmp = link.with_extension(format!("tmp-{}", std::process::id()));
@@ -91,9 +84,9 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
 
     wait_until("v1 daemon running", WAIT_LIMIT, || {
         let st = a.status_json();
-        st["running"] == true && st["daemon_version"].is_string() && read_daemon_pid(a).is_some()
+        st["running"] == true && st["daemon_version"].is_string() && a.daemon_pid().is_some()
     });
-    let pid1 = read_daemon_pid(a).unwrap();
+    let pid1 = a.daemon_pid().unwrap();
     let st1 = a.status_json();
     assert_eq!(st1["daemon_version"], aigit_multi::current_version());
     assert_eq!(st1["daemon_outdated"], false);
@@ -123,12 +116,12 @@ fn daemon_exits_on_binary_replace_and_next_event_spawns_new_binary() {
 
     wait_until("v2 daemon running and synced", WAIT_LIMIT, || {
         a.status_json()["running"] == true
-            && read_daemon_pid(a).is_some_and(|p| p != pid1)
+            && a.daemon_pid().is_some_and(|p| p != pid1)
             && cluster
                 .remote_refs()
                 .contains_key(&format!("refs/aigit/v/{cid}/{ver}"))
     });
-    let pid2 = read_daemon_pid(a).unwrap();
+    let pid2 = a.daemon_pid().unwrap();
     assert_ne!(pid2, pid1);
     #[cfg(target_os = "linux")]
     {
@@ -164,9 +157,9 @@ fn daemon_does_not_exit_when_binary_is_unreadable_then_exits_when_replaced() {
     let daemon = ManagedChild::spawn(&mut cmd);
 
     wait_until("daemon up", WAIT_LIMIT, || {
-        a.status_json()["running"] == true && read_daemon_pid(a).is_some()
+        a.status_json()["running"] == true && a.daemon_pid().is_some()
     });
-    let pid = read_daemon_pid(a).unwrap();
+    let pid = a.daemon_pid().unwrap();
 
     // 删除程序文件（读不到）：经过多轮常驻不得退出，仍正常同步新改动。
     fs::remove_file(&bin_path).unwrap();
@@ -185,7 +178,7 @@ fn daemon_does_not_exit_when_binary_is_unreadable_then_exits_when_replaced() {
             .contains_key(&format!("refs/aigit/v/{cid}/{ver}"))
     });
     assert_eq!(a.status_json()["running"], true);
-    assert_eq!(read_daemon_pid(a), Some(pid));
+    assert_eq!(a.daemon_pid(), Some(pid));
 
     // 放回一份内容不同的新程序：常驻在一轮内正常退出。
     copy_with_marker(Path::new(MULTI), &bin_path, Some(b"\n#replacement\n"));
@@ -474,9 +467,9 @@ fn daemon_leaves_no_zombie_children_after_multiple_rounds() {
     // 启动 alpha 常驻（不设 AIGIT_NO_RUNNER，让每轮写入中心时真实触发 plugin run / queue run）。
     let _daemon = spawn_daemon(a, &[]);
     wait_until("alpha daemon up", WAIT_LIMIT, || {
-        a.status_json()["running"] == true && read_daemon_pid(a).is_some()
+        a.status_json()["running"] == true && a.daemon_pid().is_some()
     });
-    let daemon_pid = read_daemon_pid(a).unwrap();
+    let daemon_pid = a.daemon_pid().unwrap();
 
     // 连续跑 4 轮：beta 发改动并落地，alpha 常驻拉回并写入本机中心（触发事件投递和主干推进）。
     let wb = b.connect("wb");

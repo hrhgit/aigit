@@ -2,10 +2,7 @@
 //! 常驻模式拒收 `--json`、`idleExit` 自动退出、`on-event` 零 git 进程、暂停后强杀恢复。
 
 mod common;
-use common::{
-    Cluster, MULTI, WAIT_LIMIT, collect_git_trace, spawn_daemon, spawn_paused, wait_for_ok,
-    wait_until,
-};
+use common::{Cluster, MULTI, PausedRun, WAIT_LIMIT, collect_git_trace, spawn_daemon, wait_for_ok};
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -168,16 +165,15 @@ fn pause_before_push_then_kill_and_recover() {
         .unwrap()
         .to_string();
 
-    let pause_dir = cluster.root.join("pause");
-    fs::create_dir_all(&pause_dir).unwrap();
-    let pause_spec = format!("before_push:1={}", pause_dir.display());
-
-    let mut child = spawn_paused(a, &["run", "--once", "--json"], &pause_spec, &[]);
-
-    wait_until("pause point reached", WAIT_LIMIT, || {
-        pause_dir.join("reached").exists()
-    });
-    child.kill_and_wait();
+    let mut paused = PausedRun::spawn(
+        a,
+        &["run", "--once", "--json"],
+        "before_push:1",
+        cluster.root.join("pause"),
+        &[],
+    );
+    paused.wait_ready("pause point reached");
+    paused.kill_and_wait();
 
     let ver_ref = format!("refs/aigit/v/{cid}/{ver}");
     assert!(!cluster.remote_refs().contains_key(&ver_ref));
