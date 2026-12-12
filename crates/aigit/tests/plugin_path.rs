@@ -122,8 +122,20 @@ fn missing_plugin_errors_suggest_plugin_path() {
     let repo = lab.repo();
     let dir = lab.connect("a");
 
-    // External missing plugin error suggests `git config --add aigit.pluginPath <目录>`.
-    let ext = lab.run(&repo, &["nope", "arg"], &[], None);
+    // Unknown non-plugin command (`aigit log`) points to `aigit --help` and related commands without `aigit.pluginPath`.
+    let log_cmd = lab.run(&repo, &["log"], &[], None);
+    assert_ne!(log_cmd.code, 0, "{}", log_cmd.out);
+    assert_eq!(log_cmd.json["error"], "plugin_not_found", "{}", log_cmd.out);
+    let log_msg = log_cmd.json["message"].as_str().unwrap();
+    assert!(
+        log_msg.contains("不是 aigit 的命令，见 aigit --help")
+            && log_msg.contains("git log")
+            && !log_msg.contains("aigit.pluginPath"),
+        "{log_msg}"
+    );
+
+    // External missing plugin-like command suggests `git config --add aigit.pluginPath <目录>`.
+    let ext = lab.run(&repo, &["nope", "status"], &[], None);
     assert_ne!(ext.code, 0, "{}", ext.out);
     assert_eq!(ext.json["error"], "plugin_not_found", "{}", ext.out);
     let ext_msg = ext.json["message"].as_str().unwrap();

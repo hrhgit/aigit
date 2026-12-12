@@ -30,6 +30,7 @@ pub(crate) enum CatchUpOutcome {
         why: Option<String>,
         dirty: bool,
         failed: bool,
+        files: Vec<String>,
     },
 }
 
@@ -127,6 +128,10 @@ pub(crate) fn catch_up_outcome(center: &Center, wd: &mut WorkDir) -> Result<Catc
     };
     let base = wd.base_against(center, &main)?;
     if base == main {
+        if wd.state.catch_up_blocked.clear() {
+            wd.state_dirty.set(true);
+            let _ = wd.save_if_dirty();
+        }
         let _ = super::done::close_if_done_at_main(center, wd, &main)?;
         return Ok(CatchUpWalk {
             progressed,
@@ -190,6 +195,7 @@ pub(crate) fn catch_up_step(
             why: Some(format!("检出它的目录 {} 里{why}", wd.root.display())),
             dirty: false,
             failed: true,
+            files: Vec::new(),
         });
     }
     let Some(main_now) = center.git.ref_commit(MAIN)? else {
@@ -215,6 +221,48 @@ pub(crate) fn catch_up_step(
     apply_catch_up(center, wd, base, &head, on_main, target, &main_now)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn record_local_block(
+    center: &Center,
+    wd: &mut WorkDir,
+    had_trust: bool,
+    tree: &str,
+    head: &str,
+    base: &str,
+    error_main: &str,
+    conflicts: &[String],
+    written: &[String],
+    own: &BTreeSet<String>,
+) -> Result<Option<CatchUpOutcome>> {
+    let mut blocked: BTreeSet<String> = conflicts.iter().cloned().collect();
+    for path in written {
+        if own.contains(path) {
+            blocked.insert(path.clone());
+        }
+    }
+    if blocked.is_empty() {
+        return Ok(None);
+    }
+    let files: Vec<String> = blocked.into_iter().collect();
+    let is_conflict = !conflicts.is_empty();
+    let uncommitted = center.git.tree_of(head).ok().as_deref() != Some(tree);
+    if wd.state.catch_up_blocked.set(
+        files.clone(),
+        error_main.to_string(),
+        is_conflict,
+        uncommitted,
+    ) {
+        wd.state_dirty.set(true);
+    }
+    restore_trust(wd, had_trust, tree, head, base)?;
+    Ok(Some(CatchUpOutcome::Blocked {
+        why: is_conflict.then(|| "主干和工作目录有冲突，请运行 aigit merge".into()),
+        dirty: true,
+        failed: false,
+        files,
+    }))
+}
+
 fn apply_catch_up(
     center: &Center,
     wd: &mut WorkDir,
@@ -236,14 +284,14 @@ fn apply_catch_up(
         .changed_paths(&text(&m["base_tree"]), &tree)?
         .into_iter()
         .collect();
-    if !strings(&m["conflicts"]).is_empty() || written.iter().any(|path| own.contains(path)) {
-        restore_trust(wd, had_trust, &tree, head, base)?;
-        return Ok(CatchUpOutcome::Blocked {
-            why: (!strings(&m["conflicts"]).is_empty())
-                .then(|| "主干和工作目录有冲突，请运行 aigit merge".into()),
-            dirty: true,
-            failed: false,
-        });
+    let conflicts = strings(&m["conflicts"]);
+    if let Some(blocked) = record_local_block(
+        center, wd, had_trust, &tree, head, base, error_main, &conflicts, &written, &own,
+    )? {
+        return Ok(blocked);
+    }
+    if wd.state.catch_up_blocked.clear() {
+        wd.state_dirty.set(true);
     }
     if on_main {
         let (now_head, now_branch) = wd.position()?;
@@ -272,6 +320,7 @@ fn apply_catch_up(
                 why: wd.state.catch_up_error.message().map(str::to_string),
                 dirty: false,
                 failed: true,
+                files: Vec::new(),
             }),
             FollowOutcome::Deferred => Ok(CatchUpOutcome::Busy),
             FollowOutcome::Aborted => Ok(CatchUpOutcome::Deferred),
@@ -293,6 +342,7 @@ fn apply_catch_up(
                 why: Some(e.message),
                 dirty: false,
                 failed: true,
+                files: Vec::new(),
             });
         }
         Err(e) if e.code == "changed" => return Ok(CatchUpOutcome::Deferred),

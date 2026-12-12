@@ -347,10 +347,7 @@ impl WorkDir {
             || Ok(false),
         )? {
             ReadTreeOutcome::Done => {
-                // Refresh stat cache for clean files; ignore exit code 1 (dirty worktree).
-                let _ = self
-                    .git
-                    .exec(&["update-index", "-q", "--refresh"], &[], None);
+                self.refresh_index_stat();
                 Ok(())
             }
             ReadTreeOutcome::LockBusy { .. } => err("busy", "index.lock 被占用"),

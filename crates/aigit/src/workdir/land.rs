@@ -1,6 +1,6 @@
 //! Work-directory `aigit land`, plus shared formatting of rejected/unlanded
 //! queue entries (`not_landed`, `rejection`).
-use super::runner::RUNNER_LOCK;
+use super::kick::RUNNER_LOCK;
 use super::sync::sync;
 use super::{Describe, WorkDir, ask, strings, text, view};
 use crate::center::Center;
@@ -27,6 +27,51 @@ pub fn rejection(entry: &Value) -> String {
     }
 }
 
+/// Result of `aigit land`: JSON report, exit code, and optional default change
+/// title used as the trunk commit message when neither `-m`, `--title`, nor a
+/// local commit message supplied one.
+pub struct LandResult {
+    pub report: Value,
+    pub code: i32,
+    pub default_title: Option<String>,
+}
+
+fn settle_land_entry(
+    center: &Center,
+    wd: &mut WorkDir,
+    entry: Value,
+    default_title: Option<String>,
+) -> Result<LandResult> {
+    match entry["state"].as_str().unwrap_or("") {
+        "landed" | "noop" => match sync(center, wd, false, &Describe::default()) {
+            Ok(work) => Ok(LandResult {
+                report: json!({"entry": entry, "work": work}),
+                code: 0,
+                default_title,
+            }),
+            // It did land. Only this directory could not catch up: say both.
+            Err(e) => {
+                let report =
+                    json!({"entry": entry, "work": Value::Null, "work_error": e.to_json()});
+                Ok(LandResult {
+                    report,
+                    code: 0,
+                    default_title,
+                })
+            }
+        },
+        _ => {
+            let why = rejection(&entry);
+            let (report, code) = not_landed(entry, "落地请求", why)?;
+            Ok(LandResult {
+                report,
+                code,
+                default_title: None,
+            })
+        }
+    }
+}
+
 /// `aigit land`: sync, then ask for the current version to be landed.
 /// Returns the report and the exit code (0: landed/queued/auto-waiting;
 /// 2: manual waiting).
@@ -36,7 +81,7 @@ pub fn land(
     message: Option<&str>,
     wait_done: bool,
     describe: &Describe,
-) -> Result<(Value, i32)> {
+) -> Result<LandResult> {
     if wait_done {
         platform::check_not_held(&center.lock_path(RUNNER_LOCK))?;
     }
@@ -64,6 +109,15 @@ pub fn land(
         )?
         .unwrap_or_default(),
     };
+    let default_title =
+        (message.is_none() && describe.title.is_none() && enqueue_message.is_empty())
+            .then(|| {
+                before["status"]["change"]["title"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .filter(|t| !t.is_empty());
     wd.pause("land")?;
     let entry = match ask(
         center,
@@ -77,7 +131,11 @@ pub fn land(
     };
     if !wait_done {
         wd.clear_pause();
-        return Ok((json!({"entry": entry}), 0));
+        return Ok(LandResult {
+            report: json!({"entry": entry}),
+            code: 0,
+            default_title,
+        });
     }
     let state = entry["state"].as_str().unwrap_or("");
     let entry = if state == "queued" {
@@ -93,21 +151,7 @@ pub fn land(
         wd.resume(center)?;
         entry
     };
-    match entry["state"].as_str().unwrap_or("") {
-        "landed" | "noop" => match sync(center, wd, false, &Describe::default()) {
-            Ok(work) => Ok((json!({"entry": entry, "work": work}), 0)),
-            // It did land. Only this directory could not catch up: say both.
-            Err(e) => {
-                let report =
-                    json!({"entry": entry, "work": Value::Null, "work_error": e.to_json()});
-                Ok((report, 0))
-            }
-        },
-        _ => {
-            let why = rejection(&entry);
-            not_landed(entry, "落地请求", why)
-        }
-    }
+    settle_land_entry(center, wd, entry, default_title)
 }
 
 /// A request waited for that has not landed (`what` it was): the hook said

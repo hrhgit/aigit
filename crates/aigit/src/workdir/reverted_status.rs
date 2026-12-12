@@ -54,7 +54,44 @@ pub(super) struct Reports {
 pub(super) struct RevertedList {
     pub items: Vec<Value>,
     pub total: usize,
+    pub superseded: usize,
     pub skipped: usize,
+}
+
+/// Distinct live (unreverted) landing commits in `history` reduced to their
+/// maximal (independent) tips so superseded checks are O(1) per revert row.
+fn live_landing_heads(center: &Center, history: &[Value]) -> Result<Vec<String>> {
+    let mut live = BTreeSet::new();
+    for change in history {
+        for l in items(&change["landings"]) {
+            if l["reverted"].is_null()
+                && let Some(commit) = l["main_commit"].as_str().filter(|s| !s.is_empty())
+            {
+                live.insert(commit);
+            }
+        }
+    }
+    let valid: Vec<&str> = live
+        .into_iter()
+        .filter(|id| center.git.commit_info(id).is_ok())
+        .collect();
+    if valid.len() <= 1 {
+        return Ok(valid.into_iter().map(str::to_owned).collect());
+    }
+    let mut heads: Vec<String> = Vec::new();
+    for batch in valid.chunks(128) {
+        let mut args = vec!["merge-base", "--independent"];
+        args.extend(heads.iter().map(String::as_str));
+        args.extend_from_slice(batch);
+        let out = center.git.run(&args)?;
+        heads = out
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+    }
+    Ok(heads)
 }
 
 /// `(change, landing, landing commit, revert commit)` for each reverted landing.
@@ -312,8 +349,14 @@ impl Reports {
         let mut rows: Vec<_> = rows(history).collect();
         let rank = |id: &str| self.rank.get(id).copied().unwrap_or(usize::MAX);
         rows.sort_by_key(|(_, _, landing, revert)| (rank(revert), rank(landing)));
+        let live_heads = if rows.is_empty() {
+            Vec::new()
+        } else {
+            live_landing_heads(center, history)?
+        };
         let mut list = Vec::new();
         let mut total = 0usize;
+        let mut superseded_total = 0usize;
         let mut skipped = 0usize;
         for (change, landing, commit, revert) in rows {
             let info = match center.git.commit_info(commit) {
@@ -329,6 +372,12 @@ impl Reports {
                 continue;
             };
             total += 1;
+            let superseded = live_heads.iter().any(|live| {
+                live != revert && center.git.is_ancestor(revert, live).unwrap_or(false)
+            });
+            if superseded {
+                superseded_total += 1;
+            }
             if limit.is_some_and(|n| list.len() >= n) {
                 continue;
             }
@@ -359,12 +408,14 @@ impl Reports {
                 "reason": reason,
                 "reason_body": reason_body,
                 "default_reason": default_reason,
+                "superseded": superseded,
                 "files": files,
             }));
         }
         Ok(RevertedList {
             items: list,
             total,
+            superseded: superseded_total,
             skipped,
         })
     }

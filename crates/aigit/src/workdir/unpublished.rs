@@ -255,6 +255,45 @@ pub enum UncommittedHint {
     Failed,
 }
 
+/// Paths in `changed_paths(from_tree, to_tree)` that have uncommitted local
+/// edits or untracked files in `wd` (read-only `GIT_OPTIONAL_LOCKS=0`), used
+/// only on the error path when `git read-tree -m -u` refuses a dirty main checkout.
+pub(crate) fn dirty_overlap_paths(wd: &WorkDir, from_tree: &str, to_tree: &str) -> Vec<String> {
+    let Ok(incoming) = wd.git.changed_paths(from_tree, to_tree) else {
+        return Vec::new();
+    };
+    if incoming.is_empty() {
+        return Vec::new();
+    }
+    let Ok(out) = wd.git.exec_bytes(
+        &["status", "--porcelain=v1", "-z"],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        None,
+    ) else {
+        return Vec::new();
+    };
+    if out.code != 0 {
+        return Vec::new();
+    }
+    let mut dirty = HashSet::new();
+    let mut fields = out.stdout.split(|&b| b == 0);
+    while let Some(rec) = fields.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        if let Ok(path) = std::str::from_utf8(&rec[3..]) {
+            dirty.insert(path.to_string());
+        }
+        if (matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C'))
+            && let Some(orig) = fields.next()
+            && let Ok(path) = std::str::from_utf8(orig)
+        {
+            dirty.insert(path.to_string());
+        }
+    }
+    incoming.into_iter().filter(|p| dirty.contains(p)).collect()
+}
+
 /// Count unique entries in `git status --porcelain=v1 -z` output, skipping the
 /// extra NUL-terminated original path emitted for rename/copy records.
 pub(crate) fn count_porcelain_z(stdout: &[u8]) -> usize {

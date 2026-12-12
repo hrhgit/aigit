@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const ALIGN_WAIT_LIMIT: Duration = Duration::from_millis(1500);
-const ALIGN_WAIT_STEP: Duration = Duration::from_millis(15);
+const ALIGN_WAIT_STEPS_MS: &[u64] = &[2, 4, 8, 15];
 const ALIGN_REKICK: Duration = Duration::from_millis(500);
 
 pub(crate) use super::intake::ensure_intake_synced;
@@ -106,12 +106,14 @@ struct Target<'a> {
     branch: &'a str,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_blocked(
     center: &Center,
     wd: &WorkDir,
     target: &Target<'_>,
     trunk_main: &str,
     why: &str,
+    paths: &[String],
     dirty: bool,
     failed: bool,
 ) -> Result<()> {
@@ -124,6 +126,7 @@ fn record_blocked(
             checkout: Some(Checkout::RecordBlocked {
                 wd,
                 why,
+                paths,
                 dirty,
                 failed,
             }),
@@ -156,14 +159,21 @@ fn follow_via_catch_up(
             busy: Some(BusyLock::detect(center, &wd.gitdir, Some(target.name))),
             ..AlignResult::default()
         }),
-        Ok(CatchUpOutcome::Blocked { why, dirty, failed }) => {
+        Ok(CatchUpOutcome::Blocked {
+            why,
+            dirty,
+            failed,
+            files,
+        }) => {
             let note_why = why.or(fallback_why).unwrap_or_else(|| {
                 format!(
                     "主检出 {} 有没提交的修改，暂时无法自动跟上主干；在那里运行 aigit sync 跟上",
                     root.display()
                 )
             });
-            record_blocked(center, wd, target, trunk_main, &note_why, dirty, failed)?;
+            record_blocked(
+                center, wd, target, trunk_main, &note_why, &files, dirty, failed,
+            )?;
             Ok(AlignResult {
                 caught_up: None,
                 failed: failed.then_some(root),
@@ -182,7 +192,7 @@ fn follow_via_catch_up(
                 .set(msg.clone(), trunk_main.to_string());
             let _ = wd.save();
             if !transient {
-                record_blocked(center, wd, target, trunk_main, &msg, false, true)?;
+                record_blocked(center, wd, target, trunk_main, &msg, &[], false, true)?;
             }
             Ok(AlignResult {
                 caught_up: None,
@@ -490,9 +500,12 @@ pub fn wait_aligned(center: &Center, target: &str) {
     crate::workdir::kick_runner(center, None);
     let deadline = Instant::now() + ALIGN_WAIT_LIMIT;
     let mut last_kick = Instant::now();
+    let mut step_idx = 0usize;
     while Instant::now() < deadline {
         center.done();
-        std::thread::sleep(ALIGN_WAIT_STEP);
+        let ms = ALIGN_WAIT_STEPS_MS[step_idx.min(ALIGN_WAIT_STEPS_MS.len() - 1)];
+        step_idx += 1;
+        std::thread::sleep(Duration::from_millis(ms));
         if aligned_or_settled(center, target) {
             return;
         }

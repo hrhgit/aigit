@@ -212,6 +212,38 @@ impl WorkDir {
         self.run_index_cmd_with_retry(args, None, abort_if)
     }
 
+    /// Populate real `ctime`/`mtime`/`size` stat fields on `<gitdir>/index`
+    /// after an index-only update (`read-tree -m -i`, `read-tree --reset`,
+    /// `reset -q`, or `update-index --index-info`), matching `git checkout` so
+    /// `git diff-files` does not false-positive and `git status` does not
+    /// re-hash clean files. Retries only on transient `index.lock` contention
+    /// and ignores dirty-worktree exit codes.
+    pub(super) fn refresh_index_stat(&self) {
+        let lock = self.gitdir.join("index.lock");
+        let args = [
+            "update-index",
+            "-q",
+            "--unmerged",
+            "--ignore-submodules",
+            "--refresh",
+        ];
+        let mut lock_tries = 0usize;
+        loop {
+            match self.git.exec(&args, &[], None) {
+                Ok(out) if out.code == 0 => return,
+                Ok(_) if lock.exists() => {
+                    if let Some(&ms) = INDEX_LOCK_BACKOFF_MS.get(lock_tries) {
+                        lock_tries += 1;
+                        std::thread::sleep(Duration::from_millis(ms));
+                        continue;
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+
     /// Advance the real worktree index from `from_tree` to `to_tree` while
     /// preserving non-conflicting staged index edits (`git read-tree -m -i`, F39),
     /// resetting only incoming paths when a staged path conflicts.
@@ -220,7 +252,10 @@ impl WorkDir {
         match self
             .read_tree_with_retry(&["read-tree", "-m", "-i", from_tree, to_tree], || Ok(false))?
         {
-            ReadTreeOutcome::Done => Ok(IndexReset::Done),
+            ReadTreeOutcome::Done => {
+                self.refresh_index_stat();
+                Ok(IndexReset::Done)
+            }
             ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
             ReadTreeOutcome::Failed { stderr } => {
                 // Git refused one staged path. Move only the paths changed by
@@ -238,7 +273,10 @@ impl WorkDir {
                 match self
                     .run_index_cmd_with_retry(&args, Some(pathspec.as_bytes()), || Ok(false))?
                 {
-                    ReadTreeOutcome::Done => Ok(IndexReset::Done),
+                    ReadTreeOutcome::Done => {
+                        self.refresh_index_stat();
+                        Ok(IndexReset::Done)
+                    }
                     ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
                     ReadTreeOutcome::Failed { stderr: reset_err } => {
                         err("git", format!("无法更新暂存区：{stderr}；{reset_err}"))
@@ -255,7 +293,10 @@ impl WorkDir {
     pub(crate) fn reset_index(&self, tree: &str) -> Result<IndexReset> {
         self.ensure_worktree()?;
         match self.read_tree_with_retry(&["read-tree", "--reset", tree], || Ok(false))? {
-            ReadTreeOutcome::Done => Ok(IndexReset::Done),
+            ReadTreeOutcome::Done => {
+                self.refresh_index_stat();
+                Ok(IndexReset::Done)
+            }
             ReadTreeOutcome::LockBusy { .. } => Ok(IndexReset::LockBusy),
             ReadTreeOutcome::Failed { stderr } => {
                 err("git", format!("git read-tree 失败：{stderr}"))

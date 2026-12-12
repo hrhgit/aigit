@@ -178,6 +178,193 @@ fn parse_outcome(source: &str, body: &str) -> Option<&'static str> {
         .and_then(|first| outcome_after_source(source, first))
 }
 
+const MAX_FAIL_BODY_LINES: usize = 5;
+
+fn is_tests_source(item: &Value, first_line: &str) -> bool {
+    match item["source"].as_str() {
+        Some(src) => src == "tests",
+        None => source_and_outcome(first_line).0 == Some("tests"),
+    }
+}
+
+fn item_outcome<'a>(item: &'a Value, first_line: &str) -> Option<&'a str> {
+    if let Some(val) = item.get("outcome") {
+        return val.as_str();
+    }
+    source_and_outcome(first_line).1
+}
+
+/// Current main (`behind == 0`) shows every latest note; older commits
+/// (`behind > 0`) only stay visible when the structured conclusion is `fail`.
+fn show_main_note_item(behind: u64, outcome: Option<&str>) -> bool {
+    behind == 0 || outcome == Some("fail")
+}
+
+fn format_main_note_group(is_tests: bool, behind: u64, commit: &str, said: &str) -> String {
+    match (is_tests, behind) {
+        (_, 0) => format!("主干 {commit} 上有说明：{said}"),
+        (true, n) => format!(
+            "最新测过的是较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交没测）：{said}"
+        ),
+        (false, n) => format!(
+            "较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交无新说明）上有说明：{said}"
+        ),
+    }
+}
+
+fn fail_body_lines(text: &str, commit: &str) -> Vec<String> {
+    let mut para: Vec<&str> = Vec::new();
+    for raw in text.lines().skip(1) {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            if para.is_empty() {
+                continue;
+            }
+            break;
+        }
+        para.push(line);
+    }
+    if para.is_empty() {
+        return vec![];
+    }
+    let mut out: Vec<String> = para
+        .iter()
+        .take(MAX_FAIL_BODY_LINES)
+        .map(|l| format!("  {l}"))
+        .collect();
+    if para.len() > MAX_FAIL_BODY_LINES {
+        let rest = para.len() - MAX_FAIL_BODY_LINES;
+        out.push(format!(
+            "  还有 {rest} 行，git notes --ref aigit show {commit}"
+        ));
+    }
+    out
+}
+
+enum NoteGroup<'a> {
+    Summary {
+        is_tests: bool,
+        behind: u64,
+        commit: String,
+        firsts: Vec<&'a str>,
+    },
+    Detail {
+        is_tests: bool,
+        behind: u64,
+        commit: String,
+        first: &'a str,
+        body: Vec<String>,
+    },
+}
+
+fn latest_note_lines(latest: &[Value], fallback_commit: &str, fallback_behind: u64) -> Vec<String> {
+    let mut groups: Vec<NoteGroup<'_>> = vec![];
+    for item in latest {
+        let Some(full) = item["text"].as_str() else {
+            continue;
+        };
+        let Some(first) = full.lines().next() else {
+            continue;
+        };
+        let behind = item["behind"].as_u64().unwrap_or(fallback_behind);
+        let outcome = item_outcome(item, first);
+        if !show_main_note_item(behind, outcome) {
+            continue;
+        }
+        let commit = match item["commit"].as_str() {
+            Some(_) => crate::text::short(&item["commit"]),
+            None => fallback_commit.to_string(),
+        };
+        let tests_tag = behind > 0 && is_tests_source(item, first);
+        let body = if outcome == Some("fail") {
+            fail_body_lines(full, &commit)
+        } else {
+            vec![]
+        };
+        if !body.is_empty() {
+            groups.push(NoteGroup::Detail {
+                is_tests: tests_tag,
+                behind,
+                commit,
+                first,
+                body,
+            });
+        } else if let Some(NoteGroup::Summary { firsts, .. }) = groups.iter_mut().find(|g| {
+            matches!(g, NoteGroup::Summary { is_tests: t, behind: b, commit: c, .. } if *t == tests_tag && *b == behind && *c == commit)
+        }) {
+            firsts.push(first);
+        } else {
+            groups.push(NoteGroup::Summary {
+                is_tests: tests_tag,
+                behind,
+                commit,
+                firsts: vec![first],
+            });
+        }
+    }
+    let mut out = Vec::new();
+    for g in groups {
+        match g {
+            NoteGroup::Summary {
+                is_tests,
+                behind,
+                commit,
+                firsts,
+            } => out.push(format_main_note_group(
+                is_tests,
+                behind,
+                &commit,
+                &firsts.join("；"),
+            )),
+            NoteGroup::Detail {
+                is_tests,
+                behind,
+                commit,
+                first,
+                body,
+            } => {
+                out.push(format_main_note_group(is_tests, behind, &commit, first));
+                out.extend(body);
+            }
+        }
+    }
+    out
+}
+
+/// Format `main_note` for `aigit status`: every `fail` note brings out the
+/// first paragraph of its body (capped at `MAX_FAIL_BODY_LINES` lines with an
+/// overflow pointer to `git notes --ref aigit show <commit>`), while all other
+/// outcomes stay single-line.
+pub(crate) fn main_note_lines(note: &Value) -> Vec<String> {
+    let Some(text) = note["text"].as_str() else {
+        return note["error"]
+            .as_str()
+            .map(|e| vec![format!("没能读主干上的说明：{e}")])
+            .unwrap_or_default();
+    };
+    let fallback_commit = crate::text::short(&note["commit"]);
+    let fallback_behind = note["behind"].as_u64().unwrap_or(0);
+    if let Some(latest) = note["latest"].as_array().filter(|a| !a.is_empty()) {
+        return latest_note_lines(latest, &fallback_commit, fallback_behind);
+    }
+    let first = text.lines().next().unwrap_or("");
+    let (source, outcome) = source_and_outcome(first);
+    if !show_main_note_item(fallback_behind, outcome) {
+        return vec![];
+    }
+    let tests_tag = fallback_behind > 0 && source == Some("tests");
+    let mut out = vec![format_main_note_group(
+        tests_tag,
+        fallback_behind,
+        &fallback_commit,
+        first,
+    )];
+    if outcome == Some("fail") {
+        out.extend(fail_body_lines(text, &fallback_commit));
+    }
+    out
+}
+
 #[cfg(test)]
 fn latest(note: &str) -> Vec<Value> {
     latest_pairs(note)
@@ -273,5 +460,78 @@ mod tests {
         );
         assert_eq!(got[2]["source"], "lint");
         assert_eq!(got[2]["text"], "lint: ok");
+    }
+
+    #[test]
+    fn main_note_lines_shows_fail_first_paragraph_and_keeps_others_single_line() {
+        use super::main_note_lines;
+        use serde_json::json;
+
+        let older_tests_fail = json!({
+            "commit": "1111111100000000", "behind": 20,
+            "text": "tests: fail\n- all：失败，源自 aaaa1111\nculprit: aaaa11110000\n\n第二段不显示",
+            "latest": [{
+                "source": "tests", "outcome": "fail", "commit": "1111111100000000", "behind": 20,
+                "text": "tests: fail\n- all：失败，源自 aaaa1111\nculprit: aaaa11110000\n\n第二段不显示"
+            }]
+        });
+        assert_eq!(
+            main_note_lines(&older_tests_fail),
+            vec![
+                "最新测过的是较早的主干提交 11111111（非当前主干，之后还有 20 个提交没测）：tests: fail",
+                "  - all：失败，源自 aaaa1111",
+                "  culprit: aaaa11110000",
+            ]
+        );
+
+        let overflow = json!({
+            "commit": "5555555500000000", "behind": 0,
+            "text": "lint: fail\nl1\nl2\nl3\nl4\nl5\nl6\nl7\n\nsecond",
+            "latest": [{
+                "source": "lint", "outcome": "fail", "commit": "5555555500000000", "behind": 0,
+                "text": "lint: fail\nl1\nl2\nl3\nl4\nl5\nl6\nl7\n\nsecond"
+            }]
+        });
+        assert_eq!(
+            main_note_lines(&overflow),
+            vec![
+                "主干 55555555 上有说明：lint: fail",
+                "  l1",
+                "  l2",
+                "  l3",
+                "  l4",
+                "  l5",
+                "  还有 2 行，git notes --ref aigit show 55555555",
+            ]
+        );
+
+        let older_flaky = json!({
+            "commit": "aaaa111100000000", "behind": 8,
+            "text": "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）",
+            "latest": [{"source": "tests", "outcome": "flaky", "commit": "aaaa111100000000", "behind": 8, "text": "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）"}]
+        });
+        assert!(main_note_lines(&older_flaky).is_empty());
+
+        let current_both = json!({
+            "commit": "3333333300000000", "behind": 0, "text": "lint: ok\n\ntests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏",
+            "latest": [
+                {"source": "lint", "outcome": "ok", "commit": "3333333300000000", "behind": 0, "text": "lint: ok"},
+                {"source": "tests", "outcome": "flaky", "commit": "3333333300000000", "behind": 0, "text": "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏"}
+            ]
+        });
+        assert_eq!(
+            main_note_lines(&current_both),
+            vec!["主干 33333333 上有说明：lint: ok；tests: flaky（时好时坏，不怪任何落地）"]
+        );
+
+        let fallback_fail =
+            json!({"commit": "4444444400000000", "behind": 3, "text": "tests: fail\n- x failed"});
+        assert_eq!(
+            main_note_lines(&fallback_fail),
+            vec![
+                "最新测过的是较早的主干提交 44444444（非当前主干，之后还有 3 个提交没测）：tests: fail",
+                "  - x failed",
+            ]
+        );
     }
 }

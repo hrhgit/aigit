@@ -169,6 +169,7 @@ pub fn cli_ls(resp: &Value) -> Value {
                 "name": item["name"],
                 "who": item["who"],
                 "state": item["state"],
+                "close_reason": item["close_reason"],
                 "created": item["created"],
                 "versions": item["version_count"],
                 "landed": item["landing_count"],

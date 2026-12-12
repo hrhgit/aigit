@@ -421,6 +421,7 @@ fn blocking_landings(
     let distinct: HashSet<_> = candidates.iter().map(|(_, change, _)| change).collect();
     let change_ids: Vec<_> = distinct.into_iter().collect();
     let mut undone = HashSet::new();
+    let mut found_in_center = HashSet::new();
     let mut titles = HashMap::new();
     for ids in change_ids.chunks(1000) {
         let resp = ask(
@@ -434,11 +435,11 @@ fn blocking_landings(
                 }
                 return Err(item_err(item));
             }
-            if let (Some(cid), Some(title)) = (
-                item["id"].as_str(),
-                item["title"].as_str().filter(|t| !t.is_empty()),
-            ) {
-                titles.insert(cid.to_owned(), title.to_owned());
+            if let Some(cid) = item["id"].as_str() {
+                found_in_center.insert(cid.to_owned());
+                if let Some(title) = item["title"].as_str().filter(|t| !t.is_empty()) {
+                    titles.insert(cid.to_owned(), title.to_owned());
+                }
             }
             for l in crate::workdir::items(&item["landings"]) {
                 if l["reverted"].is_string()
@@ -451,7 +452,10 @@ fn blocking_landings(
     }
     // A remote version may not have reached this center yet. Its landing and
     // any later revert still have trailers in the reachable git history.
-    if candidates.iter().any(|(_, id, _)| !titles.contains_key(id)) {
+    if candidates
+        .iter()
+        .any(|(_, id, _)| !found_in_center.contains(id))
+    {
         let messages =
             center
                 .git
@@ -465,7 +469,11 @@ fn blocking_landings(
         .into_iter()
         .filter(|(sha, _, _)| !undone.contains(sha))
         .map(|(sha, change, subject)| {
-            let title = titles.get(&change).cloned().unwrap_or(subject);
+            let title = if subject.trim().is_empty() {
+                titles.get(&change).cloned().unwrap_or_default()
+            } else {
+                subject
+            };
             json!({
                 "commit": sha,
                 "change": change,

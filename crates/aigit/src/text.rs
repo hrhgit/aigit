@@ -4,7 +4,7 @@ use aigit_core::names::format_who;
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub(crate) use crate::work_text::work_text;
+pub(crate) use crate::work_text::{dirs_text, work_text};
 
 /// One line for each item of the array `v`, or `none` when there are none.
 pub(crate) fn lines_or(v: &Value, line: impl Fn(&Value) -> String, none: &str) -> String {
@@ -14,42 +14,6 @@ pub(crate) fn lines_or(v: &Value, line: impl Fn(&Value) -> String, none: &str) -
     } else {
         lines.join("\n")
     }
-}
-
-pub(crate) fn dirs_text(listed: &Value) -> String {
-    let line = |row: &Value| {
-        let doing = match row["change"].as_str() {
-            Some(_) => format!("改动 {} {}", short(&row["change"]), s(&row["title"])),
-            None => "没有进行中的改动".to_string(),
-        };
-        let (dir, branch) = (s(&row["dir"]), s(&row["branch"]));
-        let mut line = format!("{dir}  {branch}  {}", doing.trim_end());
-        if row.get("status").is_some() {
-            let mut status = row.clone();
-            status["workdir"] = row["dir"].clone();
-            status["main"] = listed["main"].clone();
-            status["behind"] = serde_json::json!(row["base"] != listed["main"]);
-            let base = short(&row["base"]);
-            let main = short(&listed["main"]);
-            if base.is_empty() {
-                line.push_str(&format!("\n  基线未知，主干 {main}"));
-            } else {
-                line.push_str(&format!("\n  基线 {base}，主干 {main}"));
-            }
-            for rev in crate::reverted_text::summary_lines(&status) {
-                line.push_str("\n  ");
-                line.push_str(&rev);
-            }
-            if row["status"].is_object() || status["behind"] == true {
-                for detail in crate::work_text::work_details(&status) {
-                    line.push_str("\n  ");
-                    line.push_str(&detail);
-                }
-            }
-        }
-        line
-    };
-    lines_or(&listed["dirs"], line, "没有已接入的工作目录")
 }
 
 pub(crate) fn short(v: &Value) -> String {
@@ -66,7 +30,7 @@ pub(crate) fn paths(v: &Value) -> String {
     items(v).map(s).collect::<Vec<_>>().join("、")
 }
 
-fn conflict_paths(v: &Value) -> String {
+pub(crate) fn conflict_paths(v: &Value) -> String {
     let all: Vec<&str> = items(v).map(s).collect();
     if all.len() <= MAX_CONFLICT_PATHS {
         all.join("、")
@@ -182,7 +146,13 @@ pub(crate) fn change_line(c: &Value) -> String {
     );
     let mut line = format!("{id}  {} 版  {who}  {title}", c["versions"]);
     if c["state"] != "open" {
-        line.push_str("  [已关闭]");
+        let tag = match s(&c["close_reason"]) {
+            "landed" => "[已落地]",
+            "reverted" => "[已撤回]",
+            "abandoned" => "[已放弃]",
+            _ => "[已关闭]",
+        };
+        line.push_str(&format!("  {tag}"));
     }
     if c["conflicts"].as_i64().unwrap_or(0) > 0 {
         line.push_str(&format!("  [有 {} 处冲突]", c["conflicts"]));
@@ -289,15 +259,20 @@ pub(crate) fn mirror_line(m: &Value, conflict_here: bool) -> Option<String> {
                 0 => format!("{name} 落后主干"),
                 n => format!("{name} 落后主干 {n} 次落地"),
             };
+            let files = if paths.is_empty() {
+                String::new()
+            } else {
+                format!("（{paths}）")
+            };
             let action = if conflict_here {
                 "先解掉这里和主干的冲突（aigit merge）"
             } else {
                 "在那里运行 aigit sync 跟上"
             };
             if dir.is_empty() {
-                format!("主检出有没提交的修改，{lag}；{action}")
+                format!("主检出有没提交的修改{files}，{lag}；{action}")
             } else {
-                format!("主检出 {dir} 有没提交的修改，{lag}；{action}")
+                format!("主检出 {dir} 有没提交的修改{files}，{lag}；{action}")
             }
         }
         "blocked" | "behind" if !why.is_empty() => format!("分支 {name} 还没跟上主干：{why}"),
@@ -363,7 +338,7 @@ pub(crate) fn landing_mirror_line(m: &Value, conflict_here: bool) -> Option<Stri
     None
 }
 
-pub(crate) fn land_text(v: &Value) -> String {
+pub(crate) fn land_text(v: &Value, default_title: Option<&str>) -> String {
     let e = &v["entry"];
     match s(&e["state"]) {
         "landed" => {
@@ -374,6 +349,11 @@ pub(crate) fn land_text(v: &Value) -> String {
                 let main = short(&v["work"]["main"]);
                 format!("已落地，主干现在是 {main}。\n{}", work_text(&v["work"]))
             };
+            if let Some(title) = default_title.filter(|t| !t.is_empty()) {
+                text.push_str(&format!(
+                    "\n提示：未写提交说明，主干提交用了改动标题“{title}”；下次可用 aigit land -m \"<说明>\" 或先 git commit。"
+                ));
+            }
             let conflict_here =
                 v["work"].is_object() && main_checkout_has_conflict(&v["work"], &v["mirror"]);
             if let Some(line) = landing_mirror_line(&v["mirror"], conflict_here) {

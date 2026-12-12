@@ -8,7 +8,7 @@
 //! `cli/state.db` or opening a fresh center never skips spreading).
 use super::catch_up::{CatchUpOutcome, catch_up_outcome};
 use super::origin::is_tracked_dir;
-use super::worktree;
+use super::worktree::{self, Worktree};
 use super::{LOCK as WORK_LOCK, TryOpen, WorkDir};
 use crate::center::Center;
 use crate::mirror::{
@@ -18,7 +18,12 @@ use crate::mirror::{
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
 use aigit_core::platform::{self, LockGuard, test_pause};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Maximum concurrent workers spreading independent non-main worktrees.
+const SPREAD_WORKERS: usize = 4;
 
 /// The main that was last carried to the idle work directories (`spread`).
 pub(crate) const SPREAD_SEEN: &str = "spread_seen";
@@ -157,7 +162,7 @@ fn spread_main_checkout(
     };
     let has_in_progress = wd.state.following.is_some() || wd.state.merging.is_some();
     if head == main_now && !has_in_progress {
-        if wd.state.catch_up_error.clear() {
+        if wd.state.catch_up_error.clear() || wd.state.catch_up_blocked.clear() {
             wd.state_dirty.set(true);
         }
         let _ = super::done::close_if_done_at_main(center, wd, &main_now);
@@ -187,6 +192,167 @@ fn spread_main_checkout(
     Ok(true)
 }
 
+struct NonMainResult {
+    brought: Option<String>,
+    busy: Option<BusyLock>,
+}
+
+fn spread_opened_non_main(
+    center: &Center,
+    wd: &mut WorkDir,
+    wt_gitdir: &Path,
+    wt_branch: Option<&str>,
+    start_main: &str,
+) -> NonMainResult {
+    let mut brought = None;
+    let mut busy = None;
+    match catch_up_outcome(center, wd) {
+        Ok(walk) => {
+            if walk.progressed {
+                brought = Some(wd.root.to_string_lossy().into_owned());
+            }
+            if let Some(e) = walk.error {
+                if e.code == "busy" {
+                    busy = Some(BusyLock::detect(center, wt_gitdir, wt_branch));
+                } else {
+                    wd.state
+                        .catch_up_error
+                        .set(e.message, start_main.to_string());
+                    let _ = wd.save();
+                }
+            } else if matches!(walk.outcome, CatchUpOutcome::Busy) {
+                busy = Some(BusyLock::detect(center, wt_gitdir, wt_branch));
+            }
+        }
+        Err(e) if e.code == "busy" => {
+            busy = Some(BusyLock::detect(center, wt_gitdir, wt_branch));
+        }
+        Err(e) => {
+            wd.state
+                .catch_up_error
+                .set(e.message, start_main.to_string());
+            let _ = wd.save();
+        }
+    }
+    NonMainResult { brought, busy }
+}
+
+fn spread_one_non_main(center: &Center, wt: Worktree, start_main: &str) -> Result<NonMainResult> {
+    let wt_gitdir = wt.gitdir.clone();
+    let wt_branch = wt.branch.clone();
+    let mut wd = match WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)? {
+        TryOpen::Free(wd) => wd,
+        TryOpen::CommandBusy => {
+            return Ok(NonMainResult {
+                brought: None,
+                busy: Some(BusyLock::Flock(wt_gitdir.join(WORK_LOCK))),
+            });
+        }
+        TryOpen::Occupied => {
+            return Ok(NonMainResult {
+                brought: None,
+                busy: None,
+            });
+        }
+    };
+    Ok(spread_opened_non_main(
+        center,
+        &mut wd,
+        &wt_gitdir,
+        wt_branch.as_deref(),
+        start_main,
+    ))
+}
+
+fn has_follow_command(center: &Center, targets: &[Worktree]) -> bool {
+    if center
+        .git
+        .config(super::follow::KEY)
+        .ok()
+        .flatten()
+        .is_some()
+    {
+        return true;
+    }
+    targets.iter().any(|wt| {
+        std::fs::read_to_string(wt.gitdir.join("config.worktree"))
+            .is_ok_and(|s| s.to_ascii_lowercase().contains("followcommand"))
+    })
+}
+
+fn spread_non_main_batch(
+    center: &Center,
+    targets: Vec<Worktree>,
+    start_main: &str,
+    brought: &mut Vec<String>,
+    skipped_busy: &mut bool,
+    busy_locks: &mut Vec<BusyLock>,
+) -> Result<()> {
+    let sequential = targets.len() <= 1
+        || std::env::var_os("AIGIT_TEST_PAUSE").is_some()
+        || std::env::var_os("AIGIT_FAILPOINT").is_some()
+        || std::env::var_os("AIGIT_TEST_ERRORPOINT").is_some()
+        || has_follow_command(center, &targets);
+    if sequential {
+        for wt in targets {
+            let res = spread_one_non_main(center, wt, start_main)?;
+            if let Some(dir) = res.brought {
+                brought.push(dir);
+            }
+            if let Some(lock) = res.busy {
+                *skipped_busy = true;
+                busy_locks.push(lock);
+            }
+        }
+        return Ok(());
+    }
+    let count = targets.len();
+    let workers = count.min(SPREAD_WORKERS);
+    let snap = center.attached_snap_for(start_main);
+    let queue: Mutex<VecDeque<(usize, Worktree)>> =
+        Mutex::new(targets.into_iter().enumerate().collect());
+    let slots: Vec<Mutex<Option<Result<NonMainResult>>>> =
+        (0..count).map(|_| Mutex::new(None)).collect();
+    let common = center.git.common.as_path();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let opened = Center::open(common);
+                if let (Ok(c), Some((m, changes))) = (&opened, &snap) {
+                    c.seed_attached_snap(m.clone(), changes.clone());
+                }
+                loop {
+                    let item = queue.lock().ok().and_then(|mut q| q.pop_front());
+                    let Some((idx, wt)) = item else {
+                        break;
+                    };
+                    let res = match &opened {
+                        Ok(c) => spread_one_non_main(c, wt, start_main),
+                        Err(e) => Err(aigit_core::error::Error::new(e.code, e.message.clone())),
+                    };
+                    if let Ok(mut slot) = slots[idx].lock() {
+                        *slot = Some(res);
+                    }
+                }
+            });
+        }
+    });
+    for slot in slots {
+        let Some(res) = slot.into_inner().ok().flatten() else {
+            continue;
+        };
+        let res = res?;
+        if let Some(dir) = res.brought {
+            brought.push(dir);
+        }
+        if let Some(lock) = res.busy {
+            *skipped_busy = true;
+            busy_locks.push(lock);
+        }
+    }
+    Ok(())
+}
+
 /// Single non-blocking pass over live enlisted worktrees (skipping any directory
 /// in `skip`, e.g. a main checkout whose `followCommand` already failed in `align`).
 ///
@@ -209,12 +375,16 @@ pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
     let mut skipped_busy = false;
     let mut busy_locks = vec![];
     let mut enlisted = vec![];
-    // Pre-fetch all open changes once for this spread pass so every idle
-    // worktree reuses one cached snapshot (0 extra `op: "changes"` per dir, F49).
+    // Pre-fetch all open changes once for this spread pass (reusing a warm
+    // snapshot from `prepare` when already at `start_main`) so every idle
+    // worktree incurs 0 extra `op: "changes"` queries (F49).
     let worktrees = worktree::list(center)?;
-    if worktrees.iter().any(|wt| is_tracked_dir(&wt.gitdir)) {
+    if worktrees.iter().any(|wt| is_tracked_dir(&wt.gitdir))
+        && center.attached_snap_for(&start_main).is_none()
+    {
         let _ = center.fetch_attached();
     }
+    let mut non_main = Vec::new();
     for wt in worktrees {
         if !is_tracked_dir(&wt.gitdir) {
             continue;
@@ -223,19 +393,18 @@ pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
         if skip.iter().any(|p| p == &wt.root) {
             continue;
         }
-        let wt_gitdir = wt.gitdir.clone();
-        let wt_branch = wt.branch.clone();
-        let mut wd = match WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)? {
-            TryOpen::Free(wd) => wd,
-            TryOpen::CommandBusy => {
-                skipped_busy = true;
-                busy_locks.push(BusyLock::Flock(wt_gitdir.join(WORK_LOCK)));
-                continue;
-            }
-            TryOpen::Occupied => continue,
-        };
-        if wt_branch.as_deref() == Some(main_ref.as_str())
-            && spread_main_checkout(
+        if wt.branch.as_deref() == Some(main_ref.as_str()) {
+            let wt_gitdir = wt.gitdir.clone();
+            let mut wd = match WorkDir::open_if_free_at(center, wt.root.clone(), wt.gitdir)? {
+                TryOpen::Free(wd) => wd,
+                TryOpen::CommandBusy => {
+                    skipped_busy = true;
+                    busy_locks.push(BusyLock::Flock(wt_gitdir.join(WORK_LOCK)));
+                    continue;
+                }
+                TryOpen::Occupied => continue,
+            };
+            if spread_main_checkout(
                 center,
                 &mut wd,
                 &main_ref,
@@ -243,38 +412,37 @@ pub fn spread(center: &Center, skip: &[PathBuf]) -> Result<SpreadOutcome> {
                 &mut brought,
                 &mut skipped_busy,
                 &mut busy_locks,
-            )?
-        {
+            )? {
+                continue;
+            }
+            // Branch switched away from `main_ref` right before opening; handle as non-main.
+            let cur_branch = wd.branch().ok().flatten();
+            let res = spread_opened_non_main(
+                center,
+                &mut wd,
+                &wt_gitdir,
+                cur_branch.as_deref(),
+                &start_main,
+            );
+            if let Some(dir) = res.brought {
+                brought.push(dir);
+            }
+            if let Some(lock) = res.busy {
+                skipped_busy = true;
+                busy_locks.push(lock);
+            }
             continue;
         }
-        match catch_up_outcome(center, &mut wd) {
-            Ok(walk) => {
-                if walk.progressed {
-                    brought.push(wt.root.to_string_lossy().into_owned());
-                }
-                if let Some(e) = walk.error {
-                    if e.code == "busy" {
-                        skipped_busy = true;
-                        busy_locks.push(BusyLock::detect(center, &wt_gitdir, wt_branch.as_deref()));
-                    } else {
-                        wd.state.catch_up_error.set(e.message, start_main.clone());
-                        let _ = wd.save();
-                    }
-                } else if matches!(walk.outcome, CatchUpOutcome::Busy) {
-                    skipped_busy = true;
-                    busy_locks.push(BusyLock::detect(center, &wt_gitdir, wt_branch.as_deref()));
-                }
-            }
-            Err(e) if e.code == "busy" => {
-                skipped_busy = true;
-                busy_locks.push(BusyLock::detect(center, &wt_gitdir, wt_branch.as_deref()));
-            }
-            Err(e) => {
-                wd.state.catch_up_error.set(e.message, start_main.clone());
-                let _ = wd.save();
-            }
-        }
+        non_main.push(wt);
     }
+    spread_non_main_batch(
+        center,
+        non_main,
+        &start_main,
+        &mut brought,
+        &mut skipped_busy,
+        &mut busy_locks,
+    )?;
     test_pause("spread_before_seen");
     if !skipped_busy {
         let _ = center

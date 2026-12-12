@@ -13,9 +13,15 @@ use serde_json::{Value, json};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Kernel request protocol spoken by CLI wrappers.
 const CLIENT_PROTOCOL: u64 = 2;
+
+/// Process-local serialization around `request::handle` so concurrent worker
+/// threads (e.g. parallel `spread`) never collide on the kernel's process-wide
+/// `AIGIT_LOCKS` table (`queue.lock` / `refresh.lock`).
+static REQUEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Parsed answer from `op: "main"`.
 #[derive(Clone, Debug)]
@@ -121,7 +127,10 @@ impl Center {
         if Self::request_may_write(req) {
             self.invalidate_caches();
         }
-        let ans = request::handle(&self.store, req)?;
+        let ans = {
+            let _guard = REQUEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            request::handle(&self.store, req)?
+        };
         // Even a read request may observe an externally advanced `main` via
         // opening reconcile; drop stale caches whenever `main` moved.
         if let Some(main) = ans.get("main").and_then(Value::as_str)
@@ -254,6 +263,24 @@ impl Center {
             close_gone_done: false,
         });
         Ok((main, changes))
+    }
+
+    /// Return the cached attached snapshot if it already covers `main`, avoiding
+    /// redundant `op: "changes"` queries across `prepare` -> `spread` or worker threads.
+    pub fn attached_snap_for(&self, main: &str) -> Option<(String, Vec<Value>)> {
+        let snap = self.attached_snap.borrow();
+        let snap = snap.as_ref()?;
+        (snap.main == main).then(|| (snap.main.clone(), snap.changes.clone()))
+    }
+
+    /// Seed an isolated handle (e.g. a `spread` worker thread) with an
+    /// already-fetched attached snapshot so per-worktree open skips `op: "changes"`.
+    pub fn seed_attached_snap(&self, main: String, changes: Vec<Value>) {
+        *self.attached_snap.borrow_mut() = Some(AttachedSnap {
+            main,
+            changes,
+            close_gone_done: true,
+        });
     }
 
     /// Take open changes already fetched during `mirror::align` for `close_gone`.

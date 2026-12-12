@@ -66,7 +66,7 @@ pub fn status_command(
                 "status": Value::Null,
                 "unpublished": Value::Null,
                 "unfinished_write": false,
-                "reverted": [], "reverted_total": 0, "reverted_skipped": 0, "missed_landing": null,
+                "reverted": [], "reverted_total": 0, "reverted_superseded": 0, "reverted_skipped": 0, "missed_landing": null,
                 "events": [],
             });
             (r, center.git.common.clone())
@@ -94,6 +94,7 @@ pub fn status_command(
 
 struct ReportNotes {
     catch_up_error: Option<String>,
+    catch_up_blocked: Option<super::state_slots::CatchUpBlocked>,
     last_landed: Value,
 }
 
@@ -123,6 +124,7 @@ fn format_last_landed(history: &[Value], last: Option<&super::state::LastLanded>
 }
 
 fn compute_notes(
+    center: &Center,
     history: &[Value],
     wd: &mut WorkDir,
     has_change: bool,
@@ -134,11 +136,13 @@ fn compute_notes(
     if mode == ReportMode::Sync {
         let taken_landed = wd.state.last_landed.take();
         let cleared_err = wd.state.catch_up_error.clear();
-        if cleared_err || taken_landed.is_some() {
+        let cleared_blocked = wd.state.catch_up_blocked.clear();
+        if cleared_err || cleared_blocked || taken_landed.is_some() {
             wd.state_dirty.set(true);
         }
         return ReportNotes {
             catch_up_error: None,
+            catch_up_blocked: None,
             last_landed: if has_change {
                 Value::Null
             } else {
@@ -146,11 +150,15 @@ fn compute_notes(
             },
         };
     }
-    if mode == ReportMode::Publish
-        && ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
-        && wd.state.catch_up_error.clear()
-    {
-        wd.state_dirty.set(true);
+    if mode == ReportMode::Publish {
+        if ((at_main && !merging) || !wd.state.catch_up_error.matches_main(main))
+            && wd.state.catch_up_error.clear()
+        {
+            wd.state_dirty.set(true);
+        }
+        if at_main && !merging && wd.state.catch_up_blocked.clear() {
+            wd.state_dirty.set(true);
+        }
     }
     let last_landed = if has_change {
         Value::Null
@@ -169,6 +177,11 @@ fn compute_notes(
             .catch_up_error
             .visible(main, at_main, merging)
             .map(str::to_string),
+        catch_up_blocked: wd
+            .state
+            .catch_up_blocked
+            .visible(center, main, at_main)
+            .cloned(),
         last_landed,
     }
 }
@@ -426,7 +439,15 @@ fn report_listing(
     let caught_up_steps = caught_steps(center, wd, mode)?;
     let caught_up_from = caught_up_steps.first().map(|s| s.base.as_str());
     let caught_up_to = caught_up_steps.last().map(|s| s.main.as_str());
-    let notes = compute_notes(&history, wd, change.is_some(), &main, base == main, mode);
+    let notes = compute_notes(
+        center,
+        &history,
+        wd,
+        change.is_some(),
+        &main,
+        base == main,
+        mode,
+    );
     if mode != ReportMode::Status {
         wd.save_if_dirty()?;
     }
@@ -453,6 +474,9 @@ fn report_listing(
         "caught_up_steps": super::compat::legacy_caught_step_rows(&caught_up_steps),
         "caught_up_step_list": caught_up_steps,
         "catch_up_error": notes.catch_up_error,
+        "catch_up_blocked": notes.catch_up_blocked.as_ref().map(|b| &b.files[..]).unwrap_or(&[]),
+        "catch_up_blocked_conflict": notes.catch_up_blocked.as_ref().is_some_and(|b| b.conflict),
+        "catch_up_blocked_uncommitted": notes.catch_up_blocked.as_ref().is_some_and(|b| b.uncommitted),
         "following": wd.state.following.as_ref().map(|f| f.main.clone()),
         "merging": wd.state.merging.as_ref().map(|m| m.main.clone()),
         "unfinished_write": unfinished_write,
@@ -463,7 +487,7 @@ fn report_listing(
         "last_landed": notes.last_landed,
         "commits_under_catch_up": under_catch_up,
         "status": status,
-        "reverted": rev.items, "reverted_total": rev.total, "reverted_skipped": rev.skipped,
+        "reverted": rev.items, "reverted_total": rev.total, "reverted_superseded": rev.superseded, "reverted_skipped": rev.skipped,
         "events": events,
     });
     if mode == ReportMode::Status {

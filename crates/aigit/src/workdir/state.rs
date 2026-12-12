@@ -5,7 +5,7 @@
 //! Title and labels live only in the center (`changes`/`versions`).
 use super::WorkDir;
 use super::origin::{dir_id, ensure_dir_id, newest_attached, open_for_dir, open_for_dir_fresh};
-pub use super::state_slots::{CatchUpErrorSlot, IndexTrustSlot};
+pub use super::state_slots::{CatchUpBlockedSlot, CatchUpErrorSlot, IndexTrustSlot};
 use crate::center::Center;
 use aigit_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -69,6 +69,11 @@ pub struct State {
     /// by `status`.
     #[serde(flatten, default)]
     pub catch_up_error: CatchUpErrorSlot,
+    /// Files whose local modifications blocked automatic catch-up (paired with
+    /// the `main` commit observed when blocked), reused by `status` and
+    /// `dirs --status` without rescanning the workspace.
+    #[serde(flatten, default)]
+    pub catch_up_blocked: CatchUpBlockedSlot,
 }
 
 fn is_false(v: &bool) -> bool {

@@ -8,7 +8,7 @@ use std::fs;
 // F33 + F34 + F45:
 // - F33: wording says "后来改过同一个文件的" (not claiming they depend on target);
 // - F34: already-reverted later landing (even with zero-diff/net-zero revert) is excluded via kernel;
-// - F45: `blocking[].title` uses kernel change title (not `land -m` subject), and `--no-wait` + `queue wait` includes `blocking`/`detail`.
+// - F45 / ux4 4.4: `blocking[].title` uses landing commit subject (falling back to kernel change title when empty), and `--no-wait` + `queue wait` includes `blocking`/`detail`.
 #[test]
 fn f33_f34_f45_revert_blocking_list_and_queue_wait() {
     let lab = Lab::new("f33-f34-f45");
@@ -51,8 +51,8 @@ fn f33_f34_f45_revert_blocking_list_and_queue_wait() {
     assert_eq!(list[0]["commit"], l3.as_str());
     assert_eq!(list[0]["change"], c3.as_str());
     assert_eq!(
-        list[0]["title"], "real-change-title",
-        "F45: blocking title must come from kernel change title: {}",
+        list[0]["title"], "custom-land-subject",
+        "blocking title must use landing commit subject: {}",
         blocked.out
     );
     let detail = blocked.json["data"]["detail"].as_str().unwrap();
@@ -70,7 +70,7 @@ fn f33_f34_f45_revert_blocking_list_and_queue_wait() {
         .expect("F45: queue wait must include blocking list");
     assert_eq!(wait_list.len(), 1, "{}", waited.out);
     assert_eq!(wait_list[0]["commit"], l3.as_str());
-    assert_eq!(wait_list[0]["title"], "real-change-title");
+    assert_eq!(wait_list[0]["title"], "custom-land-subject");
     assert!(
         waited.json["data"]["detail"]
             .as_str()

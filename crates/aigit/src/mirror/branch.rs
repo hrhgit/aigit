@@ -52,6 +52,7 @@ pub(crate) enum Checkout<'a> {
     RecordBlocked {
         wd: &'a WorkDir,
         why: &'a str,
+        paths: &'a [String],
         dirty: bool,
         failed: bool,
     },
@@ -173,9 +174,19 @@ pub(crate) fn advance(center: &Center, mut req: Advance<'_>) -> Result<AdvanceOu
         Some(Checkout::RecordBlocked {
             wd,
             why,
+            paths,
             dirty,
             failed,
-        }) => record_blocked_locked(center, &req, wd, why, dirty, failed, main_now.as_deref()),
+        }) => record_blocked_locked(
+            center,
+            &req,
+            wd,
+            why,
+            paths,
+            dirty,
+            failed,
+            main_now.as_deref(),
+        ),
     }
 }
 
@@ -253,15 +264,7 @@ fn advance_ref_only(
             set_note(
                 center,
                 (main_now.unwrap_or(req.to), req.from),
-                Note {
-                    kind: "blocked",
-                    reason: None,
-                    paths: &[],
-                    why: &why,
-                    dir: None,
-                    dirty: false,
-                    failed: true,
-                },
+                Note::blocked(&why, &[], None, false, true),
             )?;
             return Ok(AdvanceOutcome::Blocked { why, dirty: false });
         }
@@ -294,15 +297,7 @@ fn check_worktree_ready(
         set_note(
             center,
             (main_now.unwrap_or(req.to), req.from),
-            Note {
-                kind: "blocked",
-                reason: None,
-                paths: &[],
-                why: &note_why,
-                dir: Some(&wd.root),
-                dirty: false,
-                failed: true,
-            },
+            Note::blocked(&note_why, &[], Some(&wd.root), false, true),
         )?;
         return Ok(Some(AdvanceOutcome::Blocked {
             why: note_why,
@@ -339,15 +334,7 @@ fn check_ignored_in_way(
         set_note(
             center,
             (main_now.unwrap_or(req.to), req.from),
-            Note {
-                kind: "blocked",
-                reason: None,
-                paths: &ignored.paths,
-                why: &why,
-                dir: Some(&wd.root),
-                dirty: false,
-                failed: true,
-            },
+            Note::blocked(&why, &ignored.paths, Some(&wd.root), false, true),
         )?;
     }
     Ok(Some(AdvanceOutcome::Blocked { why, dirty: false }))
@@ -424,18 +411,12 @@ fn apply_worktree_tree(
             );
             if req.who == Who::Follow && record_dirty_note {
                 let note_main = main_now.unwrap_or(req.to);
+                let paths =
+                    crate::workdir::unpublished::dirty_overlap_paths(wd, from_tree, to_tree);
                 set_note(
                     center,
                     (note_main, req.from),
-                    Note {
-                        kind: "blocked",
-                        reason: None,
-                        paths: &[],
-                        why: &why,
-                        dir: Some(&wd.root),
-                        dirty: true,
-                        failed: false,
-                    },
+                    Note::blocked(&why, &paths, Some(&wd.root), true, false),
                 )?;
             }
             return Ok(Some(AdvanceOutcome::Blocked { why, dirty: true }));
@@ -560,11 +541,13 @@ fn advance_index_only(
     Ok(outcome)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn record_blocked_locked(
     center: &Center,
     req: &Advance<'_>,
     wd: &WorkDir,
     why: &str,
+    paths: &[String],
     dirty: bool,
     failed: bool,
     main_now: Option<&str>,
@@ -575,15 +558,7 @@ fn record_blocked_locked(
     set_note(
         center,
         (req.to, req.from),
-        Note {
-            kind: "blocked",
-            reason: None,
-            paths: &[],
-            why,
-            dir: Some(&wd.root),
-            dirty,
-            failed,
-        },
+        Note::blocked(why, paths, Some(&wd.root), dirty, failed),
     )?;
     Ok(AdvanceOutcome::Blocked {
         why: why.to_string(),

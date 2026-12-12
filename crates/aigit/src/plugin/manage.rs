@@ -321,11 +321,10 @@ pub fn run_external(dir: &Path, switched_dir: bool, args: &[OsString]) -> Result
         return err("usage", format!("不认识的命令：{name}"));
     }
     let git = git_for_dir(dir);
-    let found = exec::locate(git.as_ref(), &name).map_err(|m| m.message);
-    let path = match found {
+    let path = match exec::locate(git.as_ref(), &name) {
         Ok(path) => path,
         Err(why) => {
-            let text = format!("不认识的命令：{name}（{why}）");
+            let text = super::unknown::format_missing_command(git.as_ref(), &name, args, &why);
             let data = json!({"name": name, "program": program});
             return Err(Error::new("plugin_not_found", text).with(data));
         }

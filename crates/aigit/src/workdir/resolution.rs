@@ -10,7 +10,7 @@ fn malformed() -> Error {
 }
 
 /// Read all blobs in one process. Sizes and content are byte-oriented.
-fn blobs(git: &Git, ids: &BTreeSet<String>) -> Result<BTreeMap<String, Vec<u8>>> {
+pub(super) fn blobs(git: &Git, ids: &BTreeSet<String>) -> Result<BTreeMap<String, Vec<u8>>> {
     let query = ids.iter().map(|id| format!("{id}\n")).collect::<String>();
     let out = git.exec_bytes(&["cat-file", "--batch"], &[], Some(query.as_bytes()))?;
     if out.code != 0 {

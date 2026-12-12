@@ -144,6 +144,29 @@ fn walk_sync_steps<'a>(
             return Ok(ControlFlow::Break(StepStop::Break(from.to_owned())));
         }
         let merged = text(&m["tree"]);
+        let merged = if conflicts.is_empty() {
+            merged
+        } else {
+            let branch = wd.branch()?;
+            let ours_label = branch
+                .as_deref()
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+                .unwrap_or("HEAD");
+            let base_label = format!("base ({})", &from[..from.len().min(8)]);
+            let theirs_label = format!(
+                "{} ({})",
+                center.main_branch,
+                &to_commit[..to_commit.len().min(8)]
+            );
+            super::markers::relabel_conflict_markers(
+                &center.git,
+                &merged,
+                &conflicts,
+                ours_label,
+                &base_label,
+                &theirs_label,
+            )?
+        };
         wd.apply_merge(
             center,
             to_commit.to_owned(),

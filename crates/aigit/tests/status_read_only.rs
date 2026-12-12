@@ -385,8 +385,9 @@ fn commits_under_catch_up_reported_in_status_and_sync_without_persistence() {
     );
     assert_eq!(synced["commits_under_catch_up"]["count"], 3, "{synced}");
     let sync_text = lab.text(&w1, &["sync"]);
-    let expected =
-        format!("你的提交 {short_own} 等 3 个在并入主干之下（git log --first-parent 可见）");
+    let expected = format!(
+        "主干已并入当前分支，你的 3 个未落地提交（最新 {short_own}）仍在分支历史里，照常 aigit land 即可（git log --first-parent 可见）。"
+    );
     assert!(
         sync_text.contains(&expected),
         "sync text missing hint:\n{sync_text}"
@@ -437,7 +438,7 @@ fn commits_under_catch_up_excludes_commits_already_on_main() {
     assert_eq!(st["commits_under_catch_up"]["count"], 0, "{st}");
     assert!(st["commits_under_catch_up"]["first"].is_null(), "{st}");
     let st_text = lab.text(&w1, &["status", "--no-plugins"]);
-    assert!(!st_text.contains("在并入主干之下"), "{st_text}");
+    assert!(!st_text.contains("仍在分支历史里"), "{st_text}");
 
     // Another landing from w2 + sync in w1 keeps count at 0.
     lab.write(&w2, "other1.txt", "o1\n");
@@ -446,7 +447,7 @@ fn commits_under_catch_up_excludes_commits_already_on_main() {
     let synced = lab.ok(&w1, &["sync"]);
     assert_eq!(synced["commits_under_catch_up"]["count"], 0, "{synced}");
     let sync_text = lab.text(&w1, &["sync"]);
-    assert!(!sync_text.contains("在并入主干之下"), "{sync_text}");
+    assert!(!sync_text.contains("仍在分支历史里"), "{sync_text}");
 
     // 2. Make 1 new unlanded commit C3 on top; after w2 lands and w1 syncs, only C3 is counted.
     lab.write(&w1, "fresh3.txt", "c3\n");
@@ -466,7 +467,10 @@ fn commits_under_catch_up_excludes_commits_already_on_main() {
     );
     let text_c3 = lab.text(&w1, &["status", "--no-plugins"]);
     assert!(
-        text_c3.contains(&format!("你的提交 {} 在并入主干之下", &c3[..7])),
+        text_c3.contains(&format!(
+            "主干已并入当前分支，你的未落地提交 {} 仍在分支历史里，照常 aigit land 即可（git log --first-parent 可见）。",
+            &c3[..7]
+        )),
         "{text_c3}"
     );
 

@@ -93,11 +93,18 @@ pub fn dirs(center: &Center, with_status: bool) -> Result<Value> {
                 .map(|c| view::cli_dir_status(c, &main))
                 .unwrap_or(Value::Null);
             let rev = reports.list(center, history, Some(reverted_status::SHOWN))?;
+            let blocked = state
+                .catch_up_blocked
+                .visible(center, main_str, base == main_str);
             entry["reverted_total"] = json!(rev.total);
+            entry["reverted_superseded"] = json!(rev.superseded);
             entry["reverted_skipped"] = json!(rev.skipped);
             entry["status"] = status;
             entry["base"] = json!(base);
             entry["reverted"] = json!(rev.items);
+            entry["catch_up_blocked"] = json!(blocked.map(|b| &b.files[..]).unwrap_or(&[]));
+            entry["catch_up_blocked_conflict"] = json!(blocked.is_some_and(|b| b.conflict));
+            entry["catch_up_blocked_uncommitted"] = json!(blocked.is_some_and(|b| b.uncommitted));
         }
         found.push(entry);
     }

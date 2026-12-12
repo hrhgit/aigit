@@ -17,7 +17,9 @@ mod follow;
 pub(crate) mod follow_steps;
 pub mod hold;
 pub(crate) mod index_undo;
+mod kick;
 mod land;
+mod markers;
 pub(crate) mod origin;
 mod paths;
 mod peer_conflicts;
@@ -36,7 +38,7 @@ mod state;
 mod state_slots;
 mod sync;
 mod tree_snap;
-mod unpublished;
+pub(crate) mod unpublished;
 mod view;
 pub(crate) mod worktree;
 
@@ -45,6 +47,7 @@ pub use dirs::{close_gone, dirs};
 pub(crate) use done::{
     after_main_checkout_ff, close_done_at_main, close_if_done_at_main, reached_main,
 };
+pub use kick::{RUNNER_LOCK, has_queue_work, kick_runner, kick_runner_with, probe_queue_work};
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
@@ -53,9 +56,8 @@ pub use queue_ops::retry_entry;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
 pub(crate) use reverted_status::split_reason_title_body;
-pub use runner::{
-    RUNNER_LOCK, has_queue_work, kick_runner, kick_runner_with, probe_queue_work, run_queue,
-};
+pub use runner::run_queue;
+pub use scan::unresolved_on_disk;
 pub use state::State;
 pub(crate) use state::TreeMove;
 pub use sync::{abandon, close, new_change, sync};

@@ -1,14 +1,20 @@
-//! Clap argument schema for the `aigit` command.
+//! Clap argument schema, localized help, and error formatting for `aigit`.
 use crate::plugin;
-use clap::{Args, CommandFactory, Parser, Subcommand};
+use aigit_core::error::Error;
+use clap::{
+    Arg, ArgAction, Args, Command, CommandFactory, FromArgMatches, Parser, Subcommand,
+    error::{ContextKind, ErrorKind},
+};
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
     name = "aigit",
     version,
+    disable_help_flag = true,
+    disable_version_flag = true,
     about = "面向 agent 的版本管理：改动互相看得见，冲突早发现，排队原子落地"
 )]
 pub(crate) struct Cli {
@@ -48,7 +54,7 @@ pub(crate) enum Cmd {
         #[arg(long, requires = "upgrade")]
         dry_run: bool,
     },
-    /// 新建一个工作目录
+    /// 新建工作目录，或接上这个仓库已有的工作树
     Connect {
         path: PathBuf,
         /// 分支叫 aigit/<名字>，默认用目录名
@@ -90,8 +96,8 @@ pub(crate) enum Cmd {
         /// 不查各插件的状态（只看这个目录本身）
         #[arg(long)]
         no_plugins: bool,
-        /// 列出全部被撤回的落地（默认只列最近 20 次）
-        #[arg(long)]
+        /// 列出全部被撤回的落地（默认只列最近 20 次，且之后已有新落地的旧撤回会收成一行）
+        #[arg(long, visible_alias = "all")]
         all_reverted: bool,
     },
     /// 从现在起算另一个改动
@@ -167,7 +173,7 @@ pub(crate) enum Cmd {
         #[arg(long, conflicts_with_all = ["secs", "release"])]
         list: bool,
     },
-    /// 插件：落地前要问的程序、有事件时要告诉的程序
+    /// 插件：管理落地前检查、事件订阅和状态汇报的程序
     Plugin {
         #[command(subcommand)]
         cmd: PluginCmd,
@@ -283,6 +289,44 @@ fn top_level_help_dir(raw: &[OsString]) -> Option<PathBuf> {
     Some(resolve_help_dir(dir.as_deref()))
 }
 
+fn localize_help_subcommand(mut cmd: Command) -> Command {
+    cmd.build();
+    if cmd.find_subcommand("help").is_some() {
+        cmd = cmd.mut_subcommand("help", |h| h.about("显示帮助信息或某个子命令的帮助"));
+    }
+    let names: Vec<String> = cmd
+        .get_subcommands()
+        .filter(|s| s.get_name() != "help")
+        .map(|s| s.get_name().to_string())
+        .collect();
+    for name in names {
+        cmd = cmd.mut_subcommand(&name, localize_help_subcommand);
+    }
+    cmd
+}
+
+/// Build the `aigit` clap command with Chinese descriptions for `-h`/`--help`,
+/// `-V`/`--version`, and the `help` subcommand.
+pub(crate) fn command() -> Command {
+    let cmd = Cli::command()
+        .arg(
+            Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(ArgAction::Help)
+                .global(true)
+                .help("显示帮助信息"),
+        )
+        .arg(
+            Arg::new("version")
+                .short('V')
+                .long("version")
+                .action(ArgAction::Version)
+                .help("显示版本号"),
+        );
+    localize_help_subcommand(cmd)
+}
+
 fn external_commands_section(dir: &Path) -> Option<String> {
     let cmd = Cli::command();
     let mut builtins: HashSet<&str> = cmd.get_subcommands().map(|s| s.get_name()).collect();
@@ -312,11 +356,117 @@ pub(crate) fn maybe_exit_top_level_help(raw: &[OsString]) {
         return;
     };
     let argv = std::iter::once(OsString::from("aigit")).chain(raw.iter().cloned());
-    if let Err(err) = Cli::command()
-        .after_help(section)
-        .try_get_matches_from(argv)
-    {
+    if let Err(err) = command().after_help(section).try_get_matches_from(argv) {
         err.exit();
+    }
+}
+
+pub(crate) fn has_json_flag<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> bool {
+    args.into_iter()
+        .take_while(|a| *a != "--")
+        .any(|a| a == "--json")
+}
+
+fn format_clap_error(e: &clap::Error) -> Option<String> {
+    let usage = e
+        .get(ContextKind::Usage)
+        .map(|v| v.to_string())
+        .unwrap_or_default();
+    let summary = match e.kind() {
+        ErrorKind::MissingRequiredArgument => {
+            let missing = e.get(ContextKind::InvalidArg)?.to_string();
+            format!(
+                "缺少必填参数：{}",
+                missing
+                    .lines()
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join("、")
+            )
+        }
+        ErrorKind::UnknownArgument => {
+            let arg = e.get(ContextKind::InvalidArg)?.to_string();
+            format!("不认识的选项或参数：{arg}")
+        }
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation => {
+            let arg = e
+                .get(ContextKind::InvalidArg)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let val = e
+                .get(ContextKind::InvalidValue)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if arg.is_empty() {
+                format!("参数值不合法：{val}")
+            } else {
+                format!("参数 {arg} 的值不合法：{val}")
+            }
+        }
+        ErrorKind::ArgumentConflict => {
+            let arg = e.get(ContextKind::InvalidArg)?.to_string();
+            let prior = e
+                .get(ContextKind::PriorArg)
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            if prior.is_empty() {
+                format!("参数 {arg} 不能这样组合使用")
+            } else {
+                format!("参数 {arg} 不能和 {prior} 一起使用")
+            }
+        }
+        ErrorKind::TooManyValues => {
+            let arg = e.get(ContextKind::InvalidArg)?.to_string();
+            format!("参数 {arg} 给多了")
+        }
+        ErrorKind::TooFewValues => {
+            let arg = e.get(ContextKind::InvalidArg)?.to_string();
+            format!("参数 {arg} 给少了")
+        }
+        _ => return None,
+    };
+    let mut lines = vec![format!("aigit: {summary}")];
+    if !usage.is_empty() {
+        let u = usage
+            .strip_prefix("Usage: ")
+            .unwrap_or(usage.as_str())
+            .trim();
+        lines.push(format!("用法：{u}"));
+    }
+    lines.push("用 --help 查看完整说明".to_string());
+    Some(lines.join("\n"))
+}
+
+pub(crate) fn parse_cli(say: impl Fn(&str)) -> Cli {
+    match command()
+        .try_get_matches()
+        .and_then(|m| Cli::from_arg_matches(&m))
+    {
+        Ok(cli) => cli,
+        Err(e) => {
+            let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+            if e.kind() == ErrorKind::DisplayHelp {
+                maybe_exit_top_level_help(&raw);
+                e.exit();
+            }
+            if e.kind() == ErrorKind::DisplayVersion {
+                e.exit();
+            }
+            if has_json_flag(raw.iter().map(OsString::as_os_str)) {
+                let msg = format_clap_error(&e).unwrap_or_else(|| e.to_string());
+                say(&Error::new("usage", msg.trim_end()).to_json().to_string());
+                std::process::exit(1);
+            }
+            if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
+                maybe_exit_top_level_help(&raw);
+                e.exit();
+            }
+            if let Some(msg) = format_clap_error(&e) {
+                eprintln!("{msg}");
+                std::process::exit(e.exit_code());
+            }
+            e.exit();
+        }
     }
 }
 
@@ -351,5 +501,27 @@ mod tests {
         assert!(top_level_help_dir(&os(&["help", "land"])).is_none());
         assert!(top_level_help_dir(&os(&["help", "--help"])).is_none());
         assert!(top_level_help_dir(&os(&["queue", "ls", "--help"])).is_none());
+    }
+
+    #[test]
+    fn localized_help_and_missing_argument_error_are_chinese() {
+        let rendered = super::command().render_help().to_string();
+        assert!(
+            rendered.contains("新建工作目录，或接上这个仓库已有的工作树"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("状态汇报"), "{rendered}");
+        assert!(rendered.contains("显示帮助信息"), "{rendered}");
+        assert!(rendered.contains("显示版本号"), "{rendered}");
+        assert!(!rendered.contains("Print help"), "{rendered}");
+        assert!(!rendered.contains("Print version"), "{rendered}");
+        assert!(!rendered.contains("Print this message"), "{rendered}");
+
+        let err = super::command()
+            .try_get_matches_from(["aigit", "show"])
+            .unwrap_err();
+        let msg = super::format_clap_error(&err).expect("formatted error");
+        assert!(msg.contains("缺少必填参数：<ID>"), "{msg}");
+        assert!(msg.contains("用法：aigit show <ID>"), "{msg}");
     }
 }

@@ -1,98 +1,13 @@
 //! Human-readable formatting for work-directory and bare-center status outputs
 //! (`aigit status`, `aigit sync`, `aigit publish`, `aigit merge`).
+use crate::notes::main_note_lines;
 use crate::text::{
-    conflict_lines, entry_line, event_line, has_main_conflict, main_checkout_has_conflict,
-    mirror_line, paths, s, short,
+    conflict_lines, conflict_paths, entry_line, event_line, has_main_conflict, lines_or,
+    main_checkout_has_conflict, mirror_line, paths, s, short,
 };
 use crate::workdir::{self, IN_LINE, PeerHint, UncommittedHint, items};
 use serde_json::Value;
-use std::collections::HashMap;
-
-fn is_tests_source(item: &Value, first_line: &str) -> bool {
-    match item["source"].as_str() {
-        Some(src) => src == "tests",
-        None => crate::notes::source_and_outcome(first_line).0 == Some("tests"),
-    }
-}
-
-fn item_outcome<'a>(item: &'a Value, first_line: &str) -> Option<&'a str> {
-    if let Some(val) = item.get("outcome") {
-        return val.as_str();
-    }
-    crate::notes::source_and_outcome(first_line).1
-}
-
-/// Current main (`behind == 0`) shows every latest note; older commits
-/// (`behind > 0`) only stay visible when the structured conclusion is `fail`.
-fn show_main_note_item(behind: u64, outcome: Option<&str>) -> bool {
-    behind == 0 || outcome == Some("fail")
-}
-
-fn format_main_note_group(is_tests: bool, behind: u64, commit: &str, said: &str) -> String {
-    match (is_tests, behind) {
-        (_, 0) => format!("主干 {commit} 上有说明：{said}"),
-        (true, n) => format!(
-            "最新测过的是较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交没测）：{said}"
-        ),
-        (false, n) => format!(
-            "较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交无新说明）上有说明：{said}"
-        ),
-    }
-}
-
-fn main_note_lines(note: &Value) -> Vec<String> {
-    let Some(text) = note["text"].as_str() else {
-        return note["error"]
-            .as_str()
-            .map(|e| vec![format!("没能读主干上的说明：{e}")])
-            .unwrap_or_default();
-    };
-    let fallback_commit = short(&note["commit"]);
-    let fallback_behind = note["behind"].as_u64().unwrap_or(0);
-    if let Some(latest) = note["latest"].as_array().filter(|a| !a.is_empty()) {
-        let mut groups: Vec<(bool, u64, String, Vec<&str>)> = vec![];
-        for item in latest {
-            let Some(first) = item["text"].as_str().and_then(|t| t.lines().next()) else {
-                continue;
-            };
-            let behind = item["behind"].as_u64().unwrap_or(fallback_behind);
-            if !show_main_note_item(behind, item_outcome(item, first)) {
-                continue;
-            }
-            let commit = match item["commit"].as_str() {
-                Some(_) => short(&item["commit"]),
-                None => fallback_commit.clone(),
-            };
-            let tests_tag = behind > 0 && is_tests_source(item, first);
-            if let Some((_, _, _, list)) = groups
-                .iter_mut()
-                .find(|(t, b, c, _)| *t == tests_tag && *b == behind && *c == commit)
-            {
-                list.push(first);
-            } else {
-                groups.push((tests_tag, behind, commit, vec![first]));
-            }
-        }
-        return groups
-            .into_iter()
-            .map(|(is_tests, behind, commit, list)| {
-                format_main_note_group(is_tests, behind, &commit, &list.join("；"))
-            })
-            .collect();
-    }
-    let first = text.lines().next().unwrap_or("");
-    let (source, outcome) = crate::notes::source_and_outcome(first);
-    if !show_main_note_item(fallback_behind, outcome) {
-        return vec![];
-    }
-    let tests_tag = fallback_behind > 0 && source == Some("tests");
-    vec![format_main_note_group(
-        tests_tag,
-        fallback_behind,
-        &fallback_commit,
-        first,
-    )]
-}
+use std::collections::{HashMap, HashSet};
 
 fn idle_last_landed_line(r: &Value) -> Option<String> {
     let last = &r["last_landed"];
@@ -210,7 +125,7 @@ fn work_header_lines(r: &Value, st: &Value, uncommitted: UncommittedHint) -> Vec
     if r["published"].is_string() {
         lines.push(format!("已记下新版本 {}。", short(&r["published"])));
     }
-    if r["merged"] == true {
+    if r["merged"] == true && paths(&r["unresolved"]).is_empty() {
         lines.push("已把新内容并进文件。".to_string());
     }
     if r["caught_up_from"].is_string() {
@@ -251,11 +166,11 @@ fn work_header_lines(r: &Value, st: &Value, uncommitted: UncommittedHint) -> Vec
         let short_sha: String = first.chars().take(7).collect();
         if count == 1 {
             lines.push(format!(
-                "你的提交 {short_sha} 在并入主干之下（git log --first-parent 可见）。"
+                "主干已并入当前分支，你的未落地提交 {short_sha} 仍在分支历史里，照常 aigit land 即可（git log --first-parent 可见）。"
             ));
         } else {
             lines.push(format!(
-                "你的提交 {short_sha} 等 {count} 个在并入主干之下（git log --first-parent 可见）。"
+                "主干已并入当前分支，你的 {count} 个未落地提交（最新 {short_sha}）仍在分支历史里，照常 aigit land 即可（git log --first-parent 可见）。"
             ));
         }
     }
@@ -325,53 +240,81 @@ fn bare_center_text(r: &Value) -> String {
     lines.join("\n")
 }
 
+pub(crate) struct StatusHints<'a> {
+    pub peers: &'a HashMap<String, PeerHint>,
+    pub uncommitted: UncommittedHint,
+    pub unresolved_on_disk: Option<&'a [String]>,
+    pub all_reverted: bool,
+}
+
 pub(crate) fn work_text(r: &Value) -> String {
-    text_of(r, false, &HashMap::new(), UncommittedHint::Skipped)
+    let empty = HashMap::new();
+    let hints = StatusHints {
+        peers: &empty,
+        uncommitted: UncommittedHint::Skipped,
+        unresolved_on_disk: None,
+        all_reverted: false,
+    };
+    text_of(r, false, &hints)
 }
 
 /// `aigit status`: the work report plus this directory's reverted landings,
-/// peer-conflict display hints, and uncommitted-edit hint.
-pub(crate) fn status_text_with_hints(
-    r: &Value,
-    peers: &HashMap<String, PeerHint>,
-    uncommitted: UncommittedHint,
-) -> String {
-    text_of(r, true, peers, uncommitted)
+/// peer-conflict display hints, disk marker check, and uncommitted-edit hint.
+pub(crate) fn status_text_with_hints(r: &Value, hints: &StatusHints<'_>) -> String {
+    text_of(r, true, hints)
 }
 
-fn text_of(
-    r: &Value,
-    with_reverted: bool,
-    peers: &HashMap<String, PeerHint>,
-    uncommitted: UncommittedHint,
-) -> String {
+fn text_of(r: &Value, with_reverted: bool, hints: &StatusHints<'_>) -> String {
     if r["workdir"].is_null() {
         return bare_center_text(r);
     }
     let st = &r["status"];
-    let mut lines = work_header_lines(r, st, uncommitted);
+    let mut lines = work_header_lines(r, st, hints.uncommitted);
     if with_reverted {
-        lines.extend(crate::reverted_text::status_lines(r));
+        lines.extend(crate::reverted_text::status_lines(r, hints.all_reverted));
     }
-    lines.extend(work_details_with_peers(r, peers));
+    lines.extend(work_details_with_hints(
+        r,
+        hints.peers,
+        hints.unresolved_on_disk,
+    ));
     lines.join("\n")
 }
 
 pub(super) fn work_details(r: &Value) -> Vec<String> {
-    work_details_with_peers(r, &HashMap::new())
+    work_details_with_hints(r, &HashMap::new(), None)
 }
 
-fn work_details_with_peers(r: &Value, peers: &HashMap<String, PeerHint>) -> Vec<String> {
-    let st = &r["status"];
+fn covered_main_conflict_paths(r: &Value) -> HashSet<&str> {
+    let mut shown = HashSet::new();
+    for key in ["unresolved", "pending"] {
+        for p in items(&r[key]).filter_map(Value::as_str) {
+            shown.insert(p);
+        }
+    }
+    shown
+}
+
+fn sync_state_lines(r: &Value, unresolved_on_disk: Option<&[String]>) -> Vec<String> {
     let mut lines = Vec::new();
     let (pending, unresolved) = (paths(&r["pending"]), paths(&r["unresolved"]));
     if r["unfinished_write"] == true {
         lines.push("有一步写盘没做完，运行 aigit sync 接着做。".to_string());
     }
     if !unresolved.is_empty() {
-        lines.push(format!(
-            "这些文件里有冲突标记要解，解完运行 aigit sync：{unresolved}"
-        ));
+        match unresolved_on_disk {
+            Some([]) => lines.push("冲突标记已去掉，运行 aigit sync 收尾。".to_string()),
+            Some(left) => lines.push(format!(
+                "这些文件里有冲突标记要解，解完运行 aigit sync：{}",
+                left.join("、")
+            )),
+            None if r["merged"] == true => lines.push(format!(
+                "已把冲突标记写进文件，解完运行 aigit sync：{unresolved}"
+            )),
+            None => lines.push(format!(
+                "这些文件里有冲突标记要解，解完运行 aigit sync：{unresolved}"
+            )),
+        }
     } else if r["merging"].is_string() {
         let to = short(&r["merging"]);
         lines.push(format!(
@@ -388,20 +331,55 @@ fn work_details_with_peers(r: &Value, peers: &HashMap<String, PeerHint>) -> Vec<
             lines.push("运行 aigit merge 把冲突写进文件来解。".to_string());
         }
     } else if r["behind"] == true {
-        if r["caught_up_from"].is_string() {
+        let blocked = conflict_paths(&r["catch_up_blocked"]);
+        if !blocked.is_empty() {
+            if r["catch_up_blocked_conflict"] == true {
+                lines.push(format!(
+                    "主干有新内容和这里的修改冲突，没有自动并入：{blocked}"
+                ));
+                lines.push("运行 aigit merge 把冲突写进文件来解。".to_string());
+            } else {
+                lines.push(format!(
+                    "主干的新内容改到了这里也在改的文件，没有自动并入：{blocked}。运行 aigit sync 并入。"
+                ));
+            }
+        } else if r["caught_up_from"].is_string() {
             lines.push("在那之后主干又有新内容还没并入，运行 aigit sync。".to_string());
         } else {
             lines.push("主干有新内容还没并入，运行 aigit sync。".to_string());
         }
     }
+    lines
+}
+
+fn work_details_with_hints(
+    r: &Value,
+    peers: &HashMap<String, PeerHint>,
+    unresolved_on_disk: Option<&[String]>,
+) -> Vec<String> {
+    let st = &r["status"];
+    let mut lines = sync_state_lines(r, unresolved_on_disk);
     let (has_alarm_section, inline_mirror, mirror_alarm) = split_mirror_for_alarms(r);
     lines.extend(inline_mirror);
     if let Some(why) = r["main_hook"]["why"].as_str() {
         lines.push(format!("未安装主检出钩子（post-commit）：{why}。"));
     }
     lines.extend(main_note_lines(&r["main_note"]));
+    let shown_main = covered_main_conflict_paths(r);
+    let filtered_conflicts = Value::Array(
+        items(&st["conflicts"])
+            .filter(|c| {
+                if !c["with"].is_null() || shown_main.is_empty() {
+                    return true;
+                }
+                let ps: Vec<&str> = items(&c["paths"]).filter_map(Value::as_str).collect();
+                ps.is_empty() || !ps.iter().all(|p| shown_main.contains(p))
+            })
+            .cloned()
+            .collect(),
+    );
     lines.extend(conflict_lines(
-        &st["conflicts"],
+        &filtered_conflicts,
         r["workdir"].as_str(),
         peers,
     ));
@@ -431,76 +409,45 @@ fn work_details_with_peers(r: &Value, peers: &HashMap<String, PeerHint>) -> Vec<
     lines
 }
 
-#[cfg(test)]
-mod tests {
-    use super::main_note_lines;
-    use serde_json::json;
-
-    #[test]
-    fn main_note_lines_filter_older_non_fail_and_show_current_or_older_fail() {
-        let older_tests_fail = json!({
-            "commit": "1111111100000000", "behind": 20, "text": "tests: fail\n- all：失败",
-            "latest": [{"source": "tests", "outcome": "fail", "commit": "1111111100000000", "behind": 20, "text": "tests: fail\n- all：失败"}]
-        });
-        assert_eq!(
-            main_note_lines(&older_tests_fail),
-            vec![
-                "最新测过的是较早的主干提交 11111111（非当前主干，之后还有 20 个提交没测）：tests: fail"
-            ]
-        );
-
-        let older_flaky = json!({
-            "commit": "aaaa111100000000", "behind": 8,
-            "text": "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）",
-            "latest": [{"source": "tests", "outcome": "flaky", "commit": "aaaa111100000000", "behind": 8, "text": "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）"}]
-        });
-        assert!(main_note_lines(&older_flaky).is_empty());
-
-        let mixed_older_non_fail = json!({
-            "commit": "2222222200000000", "behind": 5, "text": "tests: pass\n\nlint: ok",
-            "latest": [
-                {"source": "tests", "outcome": "pass", "commit": "2222222200000000", "behind": 5, "text": "tests: pass"},
-                {"source": "lint", "outcome": "ok", "commit": "2222222200000000", "behind": 5, "text": "lint: ok"}
-            ]
-        });
-        assert!(main_note_lines(&mixed_older_non_fail).is_empty());
-
-        let mixed_older_one_fail = json!({
-            "commit": "2222222200000000", "behind": 5, "text": "tests: pass\n\nlint: fail",
-            "latest": [
-                {"source": "tests", "outcome": "pass", "commit": "2222222200000000", "behind": 5, "text": "tests: pass"},
-                {"source": "lint", "outcome": "fail", "commit": "2222222200000000", "behind": 5, "text": "lint: fail"}
-            ]
-        });
-        assert_eq!(
-            main_note_lines(&mixed_older_one_fail),
-            vec![
-                "较早的主干提交 22222222（非当前主干，之后还有 5 个提交无新说明）上有说明：lint: fail"
-            ]
-        );
-
-        let current_both = json!({
-            "commit": "3333333300000000", "behind": 0, "text": "lint: ok\n\ntests: flaky（时好时坏，不怪任何落地）",
-            "latest": [
-                {"source": "lint", "outcome": "ok", "commit": "3333333300000000", "behind": 0, "text": "lint: ok"},
-                {"source": "tests", "outcome": "flaky", "commit": "3333333300000000", "behind": 0, "text": "tests: flaky（时好时坏，不怪任何落地）"}
-            ]
-        });
-        assert_eq!(
-            main_note_lines(&current_both),
-            vec!["主干 33333333 上有说明：lint: ok；tests: flaky（时好时坏，不怪任何落地）"]
-        );
-
-        let fallback_pass =
-            json!({"commit": "4444444400000000", "behind": 3, "text": "tests: pass"});
-        assert!(main_note_lines(&fallback_pass).is_empty());
-        let fallback_fail =
-            json!({"commit": "4444444400000000", "behind": 3, "text": "tests: fail"});
-        assert_eq!(
-            main_note_lines(&fallback_fail),
-            vec![
-                "最新测过的是较早的主干提交 44444444（非当前主干，之后还有 3 个提交没测）：tests: fail"
-            ]
-        );
-    }
+pub(crate) fn dirs_text(listed: &Value) -> String {
+    let line = |row: &Value| {
+        let doing = match row["change"].as_str() {
+            Some(_) => format!("改动 {} {}", short(&row["change"]), s(&row["title"])),
+            None if !paths(&row["catch_up_blocked"]).is_empty() => {
+                if row["catch_up_blocked_uncommitted"] == true {
+                    "有没提交的修改（未发布为改动）".to_string()
+                } else {
+                    "有未发布的提交".to_string()
+                }
+            }
+            None => "没有进行中的改动".to_string(),
+        };
+        let (dir, branch) = (s(&row["dir"]), s(&row["branch"]));
+        let mut line = format!("{dir}  {branch}  {}", doing.trim_end());
+        if row.get("status").is_some() {
+            let mut status = row.clone();
+            status["workdir"] = row["dir"].clone();
+            status["main"] = listed["main"].clone();
+            status["behind"] = serde_json::json!(row["base"] != listed["main"]);
+            let base = short(&row["base"]);
+            let main = short(&listed["main"]);
+            if base.is_empty() {
+                line.push_str(&format!("\n  基线未知，主干 {main}"));
+            } else {
+                line.push_str(&format!("\n  基线 {base}，主干 {main}"));
+            }
+            for rev in crate::reverted_text::summary_lines(&status) {
+                line.push_str("\n  ");
+                line.push_str(&rev);
+            }
+            if row["status"].is_object() || status["behind"] == true {
+                for detail in work_details(&status) {
+                    line.push_str("\n  ");
+                    line.push_str(&detail);
+                }
+            }
+        }
+        line
+    };
+    lines_or(&listed["dirs"], line, "没有已接入的工作目录")
 }

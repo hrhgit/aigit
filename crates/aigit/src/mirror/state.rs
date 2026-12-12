@@ -33,6 +33,26 @@ pub(crate) struct Note<'a> {
     pub failed: bool,
 }
 
+impl<'a> Note<'a> {
+    pub(crate) fn blocked(
+        why: &'a str,
+        paths: &'a [String],
+        dir: Option<&'a Path>,
+        dirty: bool,
+        failed: bool,
+    ) -> Self {
+        Self {
+            kind: "blocked",
+            reason: None,
+            paths,
+            why,
+            dir,
+            dirty,
+            failed,
+        }
+    }
+}
+
 pub(crate) fn branch_ref(center: &Center) -> String {
     format!("refs/heads/{}", center.main_branch)
 }

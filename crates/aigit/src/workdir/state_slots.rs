@@ -160,3 +160,111 @@ impl CatchUpErrorSlot {
         Some(err.message.as_str())
     }
 }
+
+/// Files whose local modifications prevented automatic catch-up (`spread` /
+/// `mirror::align`), paired with the `main` commit observed when blocked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchUpBlocked {
+    pub files: Vec<String>,
+    pub main: String,
+    pub conflict: bool,
+    pub uncommitted: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Serialize, Deserialize, Default)]
+#[serde(default)]
+struct RawCatchUpBlocked {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    catch_up_blocked_files: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catch_up_blocked_main: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    catch_up_blocked_conflict: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    catch_up_blocked_uncommitted: bool,
+}
+
+/// Optional `CatchUpBlocked` serialized as flat keys in `aigit-work.json`.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+#[serde(from = "RawCatchUpBlocked", into = "RawCatchUpBlocked")]
+pub struct CatchUpBlockedSlot(Option<CatchUpBlocked>);
+
+impl From<RawCatchUpBlocked> for CatchUpBlockedSlot {
+    fn from(raw: RawCatchUpBlocked) -> Self {
+        match raw.catch_up_blocked_main {
+            Some(main) if !main.is_empty() && !raw.catch_up_blocked_files.is_empty() => {
+                Self(Some(CatchUpBlocked {
+                    files: raw.catch_up_blocked_files,
+                    main,
+                    conflict: raw.catch_up_blocked_conflict,
+                    uncommitted: raw.catch_up_blocked_uncommitted,
+                }))
+            }
+            _ => Self(None),
+        }
+    }
+}
+
+impl From<CatchUpBlockedSlot> for RawCatchUpBlocked {
+    fn from(slot: CatchUpBlockedSlot) -> Self {
+        match slot.0 {
+            Some(b) => Self {
+                catch_up_blocked_files: b.files,
+                catch_up_blocked_main: Some(b.main),
+                catch_up_blocked_conflict: b.conflict,
+                catch_up_blocked_uncommitted: b.uncommitted,
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+impl CatchUpBlockedSlot {
+    /// Update the blocked record. Returns `true` when it changed.
+    pub fn set(
+        &mut self,
+        files: Vec<String>,
+        main: String,
+        conflict: bool,
+        uncommitted: bool,
+    ) -> bool {
+        let next = (!files.is_empty() && !main.is_empty()).then_some(CatchUpBlocked {
+            files,
+            main,
+            conflict,
+            uncommitted,
+        });
+        if self.0 == next {
+            return false;
+        }
+        self.0 = next;
+        true
+    }
+
+    pub fn clear(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+
+    /// Visible while behind `main` and `main` is still at or past the commit
+    /// where auto-follow recorded the blocking files.
+    pub fn visible(
+        &self,
+        center: &crate::center::Center,
+        main: &str,
+        at_main: bool,
+    ) -> Option<&CatchUpBlocked> {
+        if at_main || main.is_empty() {
+            return None;
+        }
+        let blocked = self.0.as_ref()?;
+        if blocked.main == main || center.git.is_ancestor(&blocked.main, main).unwrap_or(false) {
+            Some(blocked)
+        } else {
+            None
+        }
+    }
+}

@@ -379,10 +379,29 @@ impl WorkDir {
         if !merged.clean() && !markers {
             return Ok((Adopt::Conflict(merged.conflicts), None));
         }
+        let merged_tree = if merged.conflicts.is_empty() {
+            merged.tree
+        } else {
+            let branch = self.branch()?;
+            let ours_label = branch
+                .as_deref()
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(b))
+                .unwrap_or("HEAD");
+            let base_label = format!("base ({})", &merge_base[..merge_base.len().min(8)]);
+            let theirs_label = format!("version ({})", &commit[..commit.len().min(8)]);
+            super::markers::relabel_conflict_markers(
+                &center.git,
+                &merged.tree,
+                &merged.conflicts,
+                ours_label,
+                &base_label,
+                &theirs_label,
+            )?
+        };
         let taken = Taken::from(latest);
         let merging = (!center.git.is_ancestor(&latest.base, base)?).then(|| latest.base.clone());
-        self.write_adopted(center, tree, &merged.tree, merged.conflicts, taken, merging)?;
-        Ok((Adopt::Done(merged.tree), None))
+        self.write_adopted(center, tree, &merged_tree, merged.conflicts, taken, merging)?;
+        Ok((Adopt::Done(merged_tree), None))
     }
 
     fn write_adopted(

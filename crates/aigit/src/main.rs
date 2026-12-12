@@ -20,13 +20,12 @@ mod wait;
 mod work_text;
 mod workdir;
 
-use aigit_core::error::{Error, Result, err};
+use aigit_core::error::{Result, err};
 use aigit_core::git;
 use center::{Center, CenterSession, FinishOpts};
-use clap::{Parser, error::ErrorKind};
-use cli::{Cli, Cmd, PluginCmd, QueueCmd};
+use cli::{Cli, Cmd, PluginCmd, QueueCmd, has_json_flag};
 use serde_json::{Value, json};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io::Read;
 use text::{
     change_line, dirs_text, entry_line, event_line, land_text, lines_or, short, show_text,
@@ -52,38 +51,6 @@ fn out(value: Value, text: impl Into<String>) -> Result<Out> {
 fn told(value: Value, words: impl Fn(&Value) -> String) -> Result<Out> {
     let text = words(&value);
     out(value, text)
-}
-
-fn has_json_flag<'a>(args: impl IntoIterator<Item = &'a OsStr>) -> bool {
-    args.into_iter()
-        .take_while(|a| *a != "--")
-        .any(|a| a == "--json")
-}
-
-fn parse_cli() -> Cli {
-    match Cli::try_parse() {
-        Ok(cli) => cli,
-        Err(e) => {
-            let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
-            if e.kind() == ErrorKind::DisplayHelp {
-                cli::maybe_exit_top_level_help(&raw);
-                e.exit();
-            }
-            if e.kind() == ErrorKind::DisplayVersion {
-                e.exit();
-            }
-            if has_json_flag(raw.iter().map(OsString::as_os_str)) {
-                say(&Error::new("usage", e.to_string().trim_end())
-                    .to_json()
-                    .to_string());
-                std::process::exit(1);
-            }
-            if e.kind() == ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand {
-                cli::maybe_exit_top_level_help(&raw);
-            }
-            e.exit();
-        }
-    }
 }
 
 fn emit_result(result: Result<Out>, is_external: bool, as_json: bool, requesting: bool) -> i32 {
@@ -129,7 +96,7 @@ fn emit_result(result: Result<Out>, is_external: bool, as_json: bool, requesting
 
 fn main() {
     version::handle();
-    let cli = parse_cli();
+    let cli = cli::parse_cli(say);
     let requesting = matches!(cli.cmd, Cmd::Request { .. });
     let streaming = matches!(cli.cmd, Cmd::Request { stream: true });
     // A stream says its answers itself, a line each.
@@ -290,24 +257,27 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let desc = workdir::Describe::parse(d.title.as_deref(), &d.labels)?;
             let center = session.prepare()?;
             let mut wd = WorkDir::open(center, &dir)?;
-            let (mut value, code) =
-                workdir::land(center, &mut wd, message.as_deref(), !no_wait, &desc)?;
+            let mut res = workdir::land(center, &mut wd, message.as_deref(), !no_wait, &desc)?;
             drop(wd);
-            if !no_wait && value["ok"] != false && value["entry"]["state"] == "landed" {
-                let target = value["work"]["main"]
+            if !no_wait && res.report["ok"] != false && res.report["entry"]["state"] == "landed" {
+                let target = res.report["work"]["main"]
                     .as_str()
-                    .or_else(|| value["entry"]["candidate"].as_str())
+                    .or_else(|| res.report["entry"]["candidate"].as_str())
                     .map(str::to_string);
                 if let Some(target) = target.as_deref() {
                     mirror::wait_aligned(center, target);
                 }
             }
-            if value["ok"] != false {
-                let main = value["work"]["main"].as_str().map(str::to_string);
-                value["mirror"] = mirror::state_at(center, main.as_deref())?;
+            if res.report["ok"] != false {
+                let main = res.report["work"]["main"].as_str().map(str::to_string);
+                res.report["mirror"] = mirror::state_at(center, main.as_deref())?;
             }
-            let text = land_text(&value);
-            Ok(Out { value, text, code })
+            let text = land_text(&res.report, res.default_title.as_deref());
+            Ok(Out {
+                value: res.report,
+                text,
+                code: res.code,
+            })
         }
         Cmd::Revert {
             what,
@@ -338,7 +308,14 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             } else {
                 let peers = workdir::peer_conflict_hints(center, &r)?;
                 let uncommitted = workdir::uncommitted_hint(center, &r);
-                work_text::status_text_with_hints(&r, &peers, uncommitted)
+                let unresolved_on_disk = workdir::unresolved_on_disk(center, &r);
+                let hints = work_text::StatusHints {
+                    peers: &peers,
+                    uncommitted,
+                    unresolved_on_disk: unresolved_on_disk.as_deref(),
+                    all_reverted,
+                };
+                work_text::status_text_with_hints(&r, &hints)
             };
             out(r, text)
         }

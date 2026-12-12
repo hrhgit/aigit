@@ -1,4 +1,4 @@
-//! CLI-side queue runner (`aigit queue run`) and background runner kickoff (`kick_runner`).
+//! CLI-side queue runner loop (`aigit queue run`).
 //!
 //! Only one runner runs at a time, serialized by an exclusive lock on
 //! `runner.lock`. During the `pre-land` check-asking loop, `runner.lock` is
@@ -7,214 +7,24 @@
 //! from `AIGIT_LOCKS` while staying OS-locked so `followCommand` can still run
 //! `queue wait` and `runner_alive` remains true for the runner's full lifetime.
 use super::ask;
+use super::kick::{AskWork, RUNNER_LOCK, has_queue_work_with, next_ask_work, try_runner_lock};
 use super::spread::{
     BusyLock, SPREAD_SEEN, enlisted_gitdirs, needs_spread, needs_spread_at, spread,
 };
-use crate::center::{Center, MainInfo};
+use crate::center::Center;
 use crate::mirror::{self, AlignResult};
 use crate::plugin::{exec, pre_land};
 use aigit_core::error::Result;
 use aigit_core::git::MAIN;
-use aigit_core::platform::{self, LockGuard, lock_at, now, try_take};
+use aigit_core::platform::LockGuard;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-/// Exclusive runner lock file inside `<data-dir>`.
-pub const RUNNER_LOCK: &str = "runner.lock";
-
-/// Default `aigit.reaskAfter` seconds (10 minutes; 0 disables re-asking).
-const DEFAULT_REASK_SECS: u64 = 600;
 /// Cap on consecutive zero-progress post-unlock re-loops triggered solely by
 /// transient locks freeing.
 const MAX_BUSY_RELOOPS: u8 = 4;
-
-/// Try to take the exclusive runner lock (`runner.lock`) without blocking.
-pub fn try_runner_lock(data_dir: &Path) -> Result<Option<LockGuard>> {
-    LockGuard::try_take(&data_dir.join(RUNNER_LOCK))
-}
-
-/// Start `aigit queue run` in the background unless `AIGIT_NO_RUNNER` is set or
-/// a runner already holds `runner.lock`.
-///
-/// Wakeups are never lost without a separate `.kick` file: every caller finishes
-/// its state mutation (queue write, main ref move, `spread_seen` delete, or
-/// releasing `aigit-work.lock`) BEFORE testing `runner.lock`, and the active
-/// runner re-checks real state (queue work, `spread_seen`/newly enlisted
-/// worktrees/freed busy locks, and `main` branch alignment) AFTER dropping
-/// `runner.lock` (the exact same lock-drop + real-state recheck used by
-/// `aigit plugin run`).
-/// Returns `true` if a runner is now active (either already holding `runner.lock`
-/// or freshly spawned), `false` otherwise.
-fn spawn_runner(common: &Path, data_dir: &Path) -> bool {
-    if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
-        return false;
-    }
-    let ready = || try_take(&lock_at(&data_dir.join(RUNNER_LOCK))?);
-    match ready() {
-        Ok(true) => {}
-        Ok(false) => return true,
-        Err(error) => {
-            eprintln!("aigit: 没能检查队列处理程序的锁：{error}");
-            return false;
-        }
-    }
-    let Ok(exe) = std::env::current_exe() else {
-        return false;
-    };
-    let common_text = common.to_string_lossy().into_owned();
-    let log = data_dir.join("queue.log");
-    if let Err(e) =
-        platform::spawn_detached(&exe, &["-C", &common_text, "queue", "run"], common, &log)
-    {
-        eprintln!("aigit: 没能启动队列处理程序：{e}");
-        return false;
-    }
-    true
-}
-
-/// Next check to invoke for an active queue entry (`pre-land` check `by`).
-/// Kernel `op: "queue"` runs `pass` before returning, so candidate building,
-/// fail rejections, and all-passed landings happen automatically on read.
-struct AskWork {
-    entry: Value,
-    by: String,
-    is_reask: bool,
-}
-
-fn find_next_work(
-    entries: &[Value],
-    reask_after: i64,
-    ts: i64,
-    reasked: &HashSet<(i64, String, String)>,
-) -> Option<AskWork> {
-    for entry in entries {
-        let Some(cand) = entry["candidate"].as_str().filter(|c| !c.is_empty()) else {
-            continue;
-        };
-        let entry_id = entry["entry"].as_i64().unwrap_or(0);
-        let checks = entry["checks"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        for c in checks {
-            let Some(by) = c["by"].as_str() else {
-                continue;
-            };
-            match c["decision"].as_str() {
-                Some("pass") => continue,
-                None => {
-                    return Some(AskWork {
-                        entry: entry.clone(),
-                        by: by.to_string(),
-                        is_reask: false,
-                    });
-                }
-                Some("pending") => {
-                    let key = (entry_id, cand.to_string(), by.to_string());
-                    let due = reask_after > 0
-                        && !reasked.contains(&key)
-                        && c["time"].as_i64().is_some_and(|t| ts - t >= reask_after);
-                    if due {
-                        return Some(AskWork {
-                            entry: entry.clone(),
-                            by: by.to_string(),
-                            is_reask: true,
-                        });
-                    }
-                    // Stop asking later checks on this entry while this one is pending.
-                    break;
-                }
-                _ => break,
-            }
-        }
-    }
-    None
-}
-
-/// Whether the queue currently has askable or due-reask work (used by
-/// `kick_runner` and `mirror::align`).
-pub fn has_queue_work(center: &Center) -> Result<bool> {
-    let empty = HashSet::new();
-    has_queue_work_with(center, &empty)
-}
-
-fn has_queue_work_with(center: &Center, reasked: &HashSet<(i64, String, String)>) -> Result<bool> {
-    let info = center.main_info(true)?;
-    if info.wanted == 0 {
-        return Ok(false);
-    }
-    has_queue_work_when_wanted(center, reasked)
-}
-
-fn has_queue_work_when_wanted(
-    center: &Center,
-    reasked: &HashSet<(i64, String, String)>,
-) -> Result<bool> {
-    let q = ask(center, json!({"op": "queue", "all": false}))?;
-    let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    if entries.is_empty() {
-        return Ok(false);
-    }
-    let reask_after = center
-        .git
-        .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
-        .as_secs() as i64;
-    Ok(find_next_work(entries, reask_after, now(), reasked).is_some())
-}
-
-/// When entries are waiting (`info.wanted > 0`), read `op: "queue"` so the
-/// kernel runs a `queue::pass` and report whether any check needs asking.
-pub fn probe_queue_work(center: &Center, info: &MainInfo) -> bool {
-    if info.wanted <= 0 {
-        return false;
-    }
-    let empty = HashSet::new();
-    has_queue_work_when_wanted(center, &empty).unwrap_or(false)
-}
-
-/// Using a fresh `info` (read AFTER any `probe_queue_work` and `close_gone`),
-/// start `aigit queue run` in the background if queue checks need asking,
-/// idle work directories need `spread`, or `aigit.main` needs aligning.
-///
-/// Returns `true` when the queue is empty (`info.wanted == 0`) and an
-/// active/freshly-started runner is only catching up idle work directories
-/// (`spread`), so `CenterSession::finish` can defer `plugin::kick` to that
-/// runner's exit instead of racing `on-event` plugins against `spread`.
-pub fn kick_runner_with(center: &Center, info: &MainInfo, queue_work: bool) -> bool {
-    if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
-        return false;
-    }
-    let need_spread = !queue_work && needs_spread_at(center, Some(&info.main)).unwrap_or(false);
-    let need_align = !queue_work
-        && !need_spread
-        && mirror::needs_align(center, Some(&info.main)).unwrap_or(false);
-    if !queue_work && !need_spread && !need_align {
-        return false;
-    }
-    let active = spawn_runner(&center.git.common, &center.dir);
-    active && info.wanted == 0 && need_spread
-}
-
-/// Probe queue work (if any), re-read fresh main if a queue pass ran, and
-/// start `aigit queue run` in the background when work remains.
-pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) -> bool {
-    if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
-        return false;
-    }
-    let first = match known_main {
-        Some(info) => info.clone(),
-        None => match center.main_info(true) {
-            Ok(info) => info,
-            Err(_) => return false,
-        },
-    };
-    let queue_work = probe_queue_work(center, &first);
-    let fresh = if first.wanted > 0 {
-        center.main_info(true).unwrap_or(first)
-    } else {
-        first
-    };
-    kick_runner_with(center, &fresh, queue_work)
-}
 
 fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
     if !list.contains(&item) {
@@ -266,15 +76,45 @@ fn read_queue(center: &Center) -> Result<Value> {
 
 /// Drain askable / due-reask queue entries while `runner.lock` is exported in
 /// `AIGIT_LOCKS`, then unexport and align `aigit.main`.
+#[allow(clippy::too_many_arguments)]
 fn drain_queue_loop(
     center: &Center,
     lock: &mut LockGuard,
     lock_path: &Path,
+    first_pass: bool,
     reasked: &mut HashSet<(i64, String, String)>,
     after_batch: &dyn Fn(&Center) -> AlignResult,
     all: &mut Vec<String>,
     skip: &mut Vec<PathBuf>,
 ) -> Result<DrainResult> {
+    if first_pass {
+        let info = center.main_info(true)?;
+        if info.wanted == 0 {
+            let cur_branch = mirror::state::branch_at(center).ok().flatten();
+            let already_aligned = !mirror::branch::follows(center)
+                || cur_branch.is_none()
+                || cur_branch.as_deref() == Some(info.main.as_str());
+            if already_aligned {
+                return Ok(DrainResult {
+                    processed: 0,
+                    aligned_main: Some(info.main),
+                    aligned_branch: cur_branch,
+                    align_busy: None,
+                });
+            }
+            let aligned_main = Some(info.main);
+            let align_busy = record_align(after_batch(center), all, skip);
+            let aligned_branch = mirror::state::branch_at(center).ok().flatten();
+            if center.main_info(true).is_ok_and(|after| after.wanted == 0) {
+                return Ok(DrainResult {
+                    processed: 0,
+                    aligned_main,
+                    aligned_branch,
+                    align_busy,
+                });
+            }
+        }
+    }
     let mut batch_processed = 0u64;
     let mut aligned_main;
     let mut aligned_branch;
@@ -283,16 +123,11 @@ fn drain_queue_loop(
         lock.reexport(lock_path);
         loop {
             let q = read_queue(center)?;
-            let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-            let reask_after = center
-                .git
-                .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
-                .as_secs() as i64;
             let Some(AskWork {
                 entry,
                 by,
                 is_reask,
-            }) = find_next_work(entries, reask_after, now(), reasked)
+            }) = next_ask_work(center, &q, reasked)
             else {
                 break;
             };
@@ -315,13 +150,11 @@ fn drain_queue_loop(
         align_busy = record_align(after_batch(center), all, skip);
         aligned_branch = mirror::state::branch_at(center).ok().flatten();
 
+        if center.main_info(true).is_ok_and(|after| after.wanted == 0) {
+            break;
+        }
         let q = read_queue(center)?;
-        let entries = q["entries"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-        let reask_after = center
-            .git
-            .config_secs("aigit.reaskAfter", DEFAULT_REASK_SECS)
-            .as_secs() as i64;
-        if find_next_work(entries, reask_after, now(), reasked).is_none() {
+        if next_ask_work(center, &q, reasked).is_none() {
             break;
         }
     }
@@ -503,6 +336,7 @@ pub fn run_queue(
                 }
             },
         };
+        let is_first = first_pass;
         if !first_pass {
             skip.clear();
         }
@@ -513,6 +347,7 @@ pub fn run_queue(
             center,
             &mut lock,
             &lock_path,
+            is_first,
             &mut reasked,
             after_batch,
             &mut all,

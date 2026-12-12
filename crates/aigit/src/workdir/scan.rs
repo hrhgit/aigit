@@ -233,3 +233,27 @@ impl super::WorkDir {
         Ok(false)
     }
 }
+
+/// Inspect ONLY the recorded `unresolved` paths on disk for human-readable
+/// `aigit status` (never scans the workspace). Returns `None` when no
+/// unresolved paths are recorded or when disk inspection cannot run.
+pub fn unresolved_on_disk(
+    center: &crate::center::Center,
+    report: &serde_json::Value,
+) -> Option<Vec<String>> {
+    let recorded: Vec<String> = super::strings(&report["unresolved"]);
+    if recorded.is_empty() {
+        return None;
+    }
+    let workdir = report["workdir"].as_str().filter(|s| !s.is_empty())?;
+    let wd = super::WorkDir::open_readonly(center, Path::new(workdir)).ok()?;
+    let mut still = Vec::new();
+    for p in &recorded {
+        match wd.is_path_unresolved(center, p, &recorded) {
+            Ok(true) => still.push(p.clone()),
+            Ok(false) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(still)
+}
