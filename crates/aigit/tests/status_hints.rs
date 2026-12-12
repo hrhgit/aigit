@@ -232,6 +232,30 @@ fn same_tree_commit_and_auto_catch_up_do_not_false_positive_as_unpublished() {
         json!({"commits": 1, "files": 1}),
         "{st_after}"
     );
+
+    // Unpublished commit -> peer lands unrelated trunk files -> auto catch-up merge (no publish) ->
+    // second unpublished commit: trunk files merged in by catch-up must NOT inflate unpublished.files.
+    let w3 = lab.connect("w3");
+    lab.write(&w3, "u1.txt", "u1\n");
+    lab.git(&w3, &["add", "u1.txt"]);
+    lab.git(&w3, &["commit", "-q", "-m", "unpub 1"]);
+    lab.write(&w2, "trunk_x.txt", "x\n");
+    lab.write(&w2, "trunk_y.txt", "y\n");
+    assert!(landed(&lab.ok(&w2, &["land"])));
+    lab.settle();
+    lab.wait_until("w3 auto catches up over unpublished commit", || {
+        lab.read(&w3, "trunk_x.txt") == "x\n"
+    });
+    lab.write(&w3, "u2.txt", "u2\n");
+    lab.git(&w3, &["add", "u2.txt"]);
+    lab.git(&w3, &["commit", "-q", "-m", "unpub 2"]);
+    let st_cross = lab.ok(&w3, &["status", "--no-plugins"]);
+    assert!(st_cross["status"].is_null(), "{st_cross}");
+    assert_eq!(
+        st_cross["unpublished"],
+        json!({"commits": 2, "files": 2}),
+        "{st_cross}"
+    );
 }
 
 #[test]
