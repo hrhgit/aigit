@@ -19,6 +19,8 @@ const MAX_FILES: usize = 200;
 const SHOW_TTL: Duration = Duration::from_secs(60);
 /// `Cache.culprits` 上限，超出时按当前在用集裁剪。
 const MAX_CULPRITS: usize = 256;
+/// 单个合并步展开的侧边提交上限（避免异常巨大的外部合并撑爆总览）。
+const MAX_SIDE_PER_STEP: usize = 256;
 
 /// 一个插件问到的情况。
 #[derive(Debug, Clone)]
@@ -265,7 +267,8 @@ impl Source {
         (all, total)
     }
 
-    /// 主干第一父提交线上最近的几个提交，带落地的改动、版本、三段名字和说明（git notes）。
+    /// 主干最近几步的提交：按第一父提交线的步排先后，同一步里由合并提交带进来的
+    /// 侧边提交跟在那一步下面，带落地的改动、版本、三段名字和说明（git notes）。
     fn landings(&self) -> Fetched {
         let Some(_) = self.git.main_commit().map_err(|e| e.message)? else {
             return Ok(json!([]));
@@ -281,7 +284,31 @@ impl Source {
         ];
         let out = self.git.checked(&args).map_err(|e| e.message)?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        Ok(Value::Array(parse_landings(&text)))
+        let steps = parse_landings_with_parents(&text);
+        let side_n = format!("-n{}", self.landings.max(MAX_SIDE_PER_STEP));
+        let mut list = Vec::with_capacity(steps.len());
+        for (entry, parents) in steps {
+            list.push(entry);
+            if parents.len() > 1 {
+                let mut side_args: Vec<&str> = vec![
+                    "log",
+                    "--topo-order",
+                    &side_n,
+                    "--notes=aigit",
+                    LANDING_FORMAT,
+                ];
+                side_args.extend(parents[1..].iter().map(String::as_str));
+                side_args.extend(["--not", &parents[0]]);
+                let side_out = self.git.checked(&side_args).map_err(|e| e.message)?;
+                let side_text = String::from_utf8_lossy(&side_out.stdout).into_owned();
+                list.extend(
+                    parse_landings_with_parents(&side_text)
+                        .into_iter()
+                        .map(|(v, _)| v),
+                );
+            }
+        }
+        Ok(Value::Array(list))
     }
 
     /// 单独查某一次落地提交（用于超出最近 N 条的 `culprit`）。
@@ -292,7 +319,10 @@ impl Source {
             return Ok(None);
         }
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        Ok(parse_landings(&text).into_iter().next())
+        Ok(parse_landings_with_parents(&text)
+            .into_iter()
+            .next()
+            .map(|(v, _)| v))
     }
 
     /// 要问的插件：登记了的，加上 `KNOWN_PLUGINS` 里在 `aigit.pluginPath` 或 `PATH` 上有程序的。几个一起问。
@@ -334,7 +364,7 @@ fn plugin_has_live_state(v: &Value) -> bool {
     non_empty("alarms") || non_empty("held")
 }
 
-const LANDING_FORMAT: &str = "--format=%H%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Version,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Machine,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Agent,valueonly,separator=%x1d)%x1f%N%x1e";
+const LANDING_FORMAT: &str = "--format=%H%x1f%P%x1f%ct%x1f%an%x1f%ae%x1f%s%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Version,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Machine,valueonly,separator=%x1d)%x1f%(trailers:key=Aigit-Agent,valueonly,separator=%x1d)%x1f%N%x1e";
 
 fn last_trailer(raw: &str) -> Option<&str> {
     raw.split('\x1d').map(str::trim).rfind(|s| !s.is_empty())
@@ -349,24 +379,25 @@ fn parse_machine_trailer(raw: &str) -> (Option<&str>, Option<&str>) {
     }
 }
 
-fn parse_landings(text: &str) -> Vec<Value> {
+fn parse_landings_with_parents(text: &str) -> Vec<(Value, Vec<String>)> {
     let mut list = vec![];
     for rec in text.split('\x1e') {
         let f: Vec<&str> = rec.trim_start_matches('\n').split('\x1f').collect();
-        if f.len() < 10 {
+        if f.len() < 11 {
             continue;
         }
+        let parents: Vec<String> = f[1].split_whitespace().map(str::to_string).collect();
         let opt = |s: Option<&str>| s.map_or(Value::Null, |v| json!(v));
         let note = {
-            let s = f[9].trim();
+            let s = f[10].trim();
             if s.is_empty() { Value::Null } else { json!(s) }
         };
-        let (machine_id, machine) = parse_machine_trailer(f[7]);
-        let agent = last_trailer(f[8]);
+        let (machine_id, machine) = parse_machine_trailer(f[8]);
+        let agent = last_trailer(f[9]);
         let who = if machine_id.is_some() || agent.is_some() {
             json!({
-                "name": f[2],
-                "email": f[3],
+                "name": f[3],
+                "email": f[4],
                 "machine": machine,
                 "machine_id": machine_id,
                 "agent": agent,
@@ -374,16 +405,17 @@ fn parse_landings(text: &str) -> Vec<Value> {
         } else {
             Value::Null
         };
-        list.push(json!({
+        let entry = json!({
             "commit": f[0],
-            "time": f[1].parse::<i64>().unwrap_or(0),
-            "author": f[2],
-            "subject": f[4],
-            "change": opt(last_trailer(f[5])),
-            "version": opt(last_trailer(f[6])),
+            "time": f[2].parse::<i64>().unwrap_or(0),
+            "author": f[3],
+            "subject": f[5],
+            "change": opt(last_trailer(f[6])),
+            "version": opt(last_trailer(f[7])),
             "who": who,
             "note": note,
-        }));
+        });
+        list.push((entry, parents));
     }
     list
 }
