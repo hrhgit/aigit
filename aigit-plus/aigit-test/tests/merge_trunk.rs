@@ -177,12 +177,8 @@ fn bisect_blames_merge_commit_when_both_parents_pass() {
     );
 }
 
-#[test]
-fn descendant_via_second_parent_is_not_rewritten_for_status_auto_and_bisect() {
-    let lab = Lab::new("merge-descendant");
-    let log = lab.root.join("runs.log");
-    let log_s = norm(&log);
-
+fn configure_ab_blocks(lab: &Lab, log: &Path) {
+    let log_s = norm(log);
     lab.git(
         &lab.repo(),
         &[
@@ -203,6 +199,13 @@ fn descendant_via_second_parent_is_not_rewritten_for_status_auto_and_bisect() {
         ],
     );
     lab.git(&lab.repo(), &["config", "aigit-test.block.b.paths", "b/**"]);
+}
+
+#[test]
+fn descendant_via_second_parent_is_not_rewritten_for_status_and_auto() {
+    let lab = Lab::new("merge-descendant");
+    let log = lab.root.join("runs.log");
+    configure_ab_blocks(&lab, &log);
 
     let base = lab.main();
     assert_eq!(lab.test_run(false)["passed"], true);
@@ -213,8 +216,7 @@ fn descendant_via_second_parent_is_not_rewritten_for_status_auto_and_bisect() {
     assert_eq!(lab.test_run(false)["passed"], true);
     fs::write(&log, "").unwrap();
 
-    // Remote shared trunk advances with B1 (good, touches b/file.txt), then merges A1 as p2 -> M,
-    // then adds C1 (good, touches b/extra.txt).
+    // Shared trunk advances with B1 (touches b/file.txt), merges A1 as p2 -> M, then adds C1.
     let ch_b1 = "55555555555555555555555555555555";
     let ch_c1 = "66666666666666666666666666666666";
     let (vb1, b1) = commit_landing(
@@ -249,7 +251,7 @@ fn descendant_via_second_parent_is_not_rewritten_for_status_auto_and_bisect() {
     assert_eq!(r.json["ok"], true, "{}", r.out);
     publish_versions(&lab, &[(ch_b1, &vb1), (ch_c1, &vc1)]);
 
-    // 1. status: untested must count the 2 first-parent steps [M, C1], NOT fall back to [C1] (rewritten).
+    // 1. status: untested counts the 2 first-parent steps [M, C1], not fallback [C1].
     let st = lab.test_status();
     assert_eq!(
         st["untested"]["commits"],
@@ -258,7 +260,7 @@ fn descendant_via_second_parent_is_not_rewritten_for_status_auto_and_bisect() {
     );
     assert_eq!(st["untested"]["count"], 2, "{st}");
 
-    // 2. auto/part mode: diff A1..C1 only touched b/**, so ONLY block b runs (NOT rewritten full suite!).
+    // 2. auto/part mode: diff A1..C1 only touched b/**, so ONLY block b runs.
     let run = lab.test_run(false);
     assert_eq!(run["passed"], true, "{run}");
     let ran = fs::read_to_string(&log).unwrap();
@@ -270,38 +272,54 @@ fn descendant_via_second_parent_is_not_rewritten_for_status_auto_and_bisect() {
         !ran.lines().any(|l| l.starts_with("a:")),
         "A1 -> C1 is NOT a rewrite; block a must not run:\n{ran}"
     );
+}
 
-    // 3. Bisect when last_good is on p2 and p1 broke block b!
-    // Local lands A2 (good, a/file.txt) and passes -> last_good = A2.
-    let a2 = lab.land_file(&wa, "a/file.txt", "from-a2\n");
+#[test]
+fn bisect_from_second_parent_last_good_finds_first_parent_culprit() {
+    let lab = Lab::new("merge-desc-bisect");
+    let log = lab.root.join("runs.log");
+    configure_ab_blocks(&lab, &log);
+
+    let base = lab.main();
     assert_eq!(lab.test_run(false)["passed"], true);
 
-    // Remote branch from C1 has B2 (BAD! breaks b/file.txt), then M2(p1=B2, p2=A2).
-    let ch_b2 = "77777777777777777777777777777777";
-    let (vb2, b2) = commit_landing(&lab, &c1, &[("b/file.txt", "bad-b2\n")], ch_b2, "remote b2");
-    let m2 = merge_and_advance(
-        &lab,
-        &b2,
-        &a2,
-        &[("a/file.txt", "from-a2\n"), ("b/file.txt", "bad-b2\n")],
-        "merge a2 into bad b2",
-    );
-    publish_versions(&lab, &[(ch_b2, &vb2)]);
+    // Local lands A1 (good, a/file.txt) and passes -> last_good = A1.
+    let wa = lab.connect("wa");
+    let a1 = lab.land_file(&wa, "a/file.txt", "from-a1\n");
+    assert_eq!(lab.test_run(false)["passed"], true);
 
-    let run2 = lab.test_run(false);
-    assert_eq!(run2["passed"], false, "{run2}");
-    let st2 = lab.test_status();
-    let fb = st2["failures"]
+    // Shared trunk from base has B1 (BAD! breaks b/file.txt), then M(p1=B1, p2=A1).
+    let ch_b1 = "77777777777777777777777777777777";
+    let (vb1, b1) = commit_landing(
+        &lab,
+        &base,
+        &[("b/file.txt", "bad-b1\n")],
+        ch_b1,
+        "remote b1",
+    );
+    let m = merge_and_advance(
+        &lab,
+        &b1,
+        &a1,
+        &[("a/file.txt", "from-a1\n"), ("b/file.txt", "bad-b1\n")],
+        "merge a1 into bad b1",
+    );
+    publish_versions(&lab, &[(ch_b1, &vb1)]);
+
+    let run = lab.test_run(false);
+    assert_eq!(run["passed"], false, "{run}");
+    let st = lab.test_status();
+    let fb = st["failures"]
         .as_array()
         .unwrap()
         .iter()
         .find(|f| f["block"] == "b")
-        .unwrap_or_else(|| panic!("expected block b failure: {st2}"));
+        .unwrap_or_else(|| panic!("expected block b failure: {st}"));
     assert_eq!(
-        fb["culprit"]["commit"], b2,
-        "bisect from p2 last_good A2 to M2={m2} must find B2 (not HistoryRewritten): {st2}"
+        fb["culprit"]["commit"], b1,
+        "bisect from p2 last_good A1 to M={m} must find B1 (not HistoryRewritten): {st}"
     );
-    assert_eq!(fb["culprit"]["change"], ch_b2, "{st2}");
+    assert_eq!(fb["culprit"]["change"], ch_b1, "{st}");
 }
 
 #[test]
