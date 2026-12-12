@@ -47,7 +47,7 @@
 - **“请修”只对测的那个主干成立。** `--main` 写明是在哪个主干提交上测坏的。主干前进、开始测新的主干时，先给每个说过“请修”、还坏着的目录说 `aigit -C <目录> agent tell --key aigit-test --checking`：修复可能已经落地，测完之前这句话先不说，回合结束也不交。测完，这个目录的失败变了就撤掉或带着新主干重说；没变就只给 `--main <新主干>` 确认，确认不了（话没了、没装 `aigit-agent`）就重说一遍。规则见 `agent/premise.md`；测试跑多久都行，最多等 `aigit-agent.checkWait`（默认 1800 秒，和 `aigit-test.timeout` 的默认一样）。
 - **修不好就报警。** 同一块坏着，之后又测了 3 次主干（`aigit-test.alarmAfter`，默认 3）仍然坏（修复迟迟不落地或修了还不行），记一条警报在 `aigit test status` 的 `alarms` 里（`kind` 是 `failing`）；修好后撤掉。别的不做：不撤回、不挡落地。
 - **修复不插队。** 主干坏着不挡别人落地，修复照常排队。
-- **结果写在主干上。** 测完一个新的主干提交，用 `git notes --ref=aigit append` 把结果（经 `aigit-plugin-kit::notes` 组装：全部通过写 `tests: pass`；全为时好时坏写 `tests: flaky（时好时坏，不怪任何落地）` 及块明细；有失败块写 `tests: fail`、问题块明细，以及有确定归因时的结构化 `culprit: <完整提交号>` 行；时好时坏不写 `culprit:`）写到那个提交上，`aigit status` 的 `main_note` 会显示。同一个提交重测时按 `tests` 来源取最后一段比较（不受其他插件追加的说明影响），结果变了（失败变通过、失败的块变了）才再追加一段；结果没变不写。所以 `tests` 来源的最后一段总是最新的结果。
+- **结果写在主干上。** 测完一个新的主干提交，结果先随本轮状态原子持久化到 `state.db`（`pending_note_*`），再经 `git notes --ref=aigit append` 幂等写到那个提交上（经 `aigit-plugin-kit::notes` 组装：全部通过写 `tests: pass`；全为时好时坏写 `tests: flaky（时好时坏，不怪任何落地）` 及块明细；有失败块写 `tests: fail`、问题块明细，以及有确定归因时的结构化 `culprit: <完整提交号>` 行；时好时坏不写 `culprit:`）；若写 note 前进程中断，下次启动时即使无新提交也会自动补刷，避免漏挂导致停留在更早失败上。`aigit status` 的 `main_note` 按 `tests` 来源只显示最新测过提交的结论及之后未测提交数（最新测过为通过时不再显示更早的失败）。同一个提交重测或重放时按 `tests` 来源取最后一段比较（不受其他插件追加的说明影响），结果变了才追加一段；结果相同不重复写。
 
 ## 单个测试和只进不退
 
@@ -107,7 +107,7 @@
 
 ## 状态与后台进程
 
-- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`），以及按内容哈希（整套、`mode=all`、历史改写和自动分块退回全跑用整树 OID，手动分块用 `paths` 与全局文件的模式+对象号+路径，自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动与 `pending_tells` 在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v3/<版本>`）：跑法或键结构改了，新程序不用旧结果；`state.db` 在 `meta['format']` 里记格式号（现为 `"2"`），打开时先核对格式号，对不上直接报 `format` 错误并提示删掉 `state.db`（及 `-wal`/`-shm`）重建，绝不悄悄覆盖或隔离；`status` 以只读方式打开并校验格式号与 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才初始化或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
+- 状态目录在 `<AIGIT_DIR>/test/`：SQLite（WAL 模式）`state.db` 存测试记录、分块状态、单个测试基线（`test_cases`，`WITHOUT ROWID` 按块聚簇，单次事务只写增量变化）、`tests_gone` 警报（`gone_alarms`）、每块的读集（`read_sets`）、核对出的没写进配置的文件（`uncovered`）、待发给 `aigit-agent` 的通知队列（`pending_tells`），以及按内容哈希（整套、`mode=all`、历史改写和自动分块退回全跑用整树 OID，手动分块用 `paths` 与全局文件的模式+对象号+路径，自动分块纳入自动依赖集及 `missing` 存在性，配了报告时纳入报告通配；临时报告解析失败不进缓存）的结果缓存。每轮状态改动、`pending_tells` 与待写的主干说明（`pending_note_*`）在同一笔 `BEGIN IMMEDIATE` 事务里原子落盘，轮次中途出错或进程被杀不会撕裂状态、重启后会继续补写主干说明并发完待同步的通知或撤话。缓存键里还带着跑测试的方式号和 aigit-test 的版本（`bisect.rs` 的 `CACHE_VERSION`，现为 `v3/<版本>`）：跑法或键结构改了，新程序不用旧结果；`state.db` 在 `meta['format']` 里记格式号（现为 `"2"`），打开时先核对格式号，对不上直接报 `format` 错误并提示删掉 `state.db`（及 `-wal`/`-shm`）重建，绝不悄悄覆盖或隔离；`status` 以只读方式打开并校验格式号与 `PRAGMA user_version`，只在拿到 `worker.lock` 并在锁内复核后才初始化或把损坏库移作 `state.db.bad`，绝不干扰运行中的 worker。
 - 同一仓库同时只有一个后台测试进程，由操作系统排他文件锁 `worker.lock` 保证；进程异常退出时操作系统立即释放锁，新进程抢锁后会先终止 `running` 里记着的遗留测试子进程组（避免与旧进程并发踩踏共享测试目录），再继续接手。
 - 固定测试目录使用独立的 `.git` 加 `objects/info/alternates` 指向主仓库对象库，不占用主仓库 worktree 列表，也不受 `.git/aigit/` 路径影响。
 

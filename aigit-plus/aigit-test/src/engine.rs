@@ -14,7 +14,8 @@ use crate::notify;
 pub use crate::notify::describe_problem;
 use crate::regression;
 use crate::round_commit::{
-    ReadUpdate, RoundPlan, commit_round, finalize_round, mark_passed_record, maybe_set_alarm,
+    ReadUpdate, RoundPlan, commit_round, finalize_round, flush_pending_note, mark_passed_record,
+    maybe_set_alarm,
 };
 use crate::runner::RunOutcome;
 use crate::state::{BlockRecord, StateDb};
@@ -64,6 +65,7 @@ pub fn test_commit(
     main_commit: &str,
     opts: RunOpts,
 ) -> Result<RunReport> {
+    flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
     let last_tested = db.get_meta("last_tested")?;
     let is_new_commit = last_tested.as_deref() != Some(main_commit);
@@ -130,14 +132,16 @@ pub fn test_commit(
     )?;
     let gone_cutoff = crate::now() - i64::from(config.gone_days) * 86400;
     commit_round(db, &round, main_commit, gone_cutoff)?;
+    let note = flush_pending_note(repo, db)?;
     deliver::flush_pending_tells(repo, db, config)?;
 
     finish_report(
         &mut ctx,
         last_tested.as_deref(),
         main_commit,
-        is_new_commit,
+        round.passed,
         round.summaries,
+        note,
     )
 }
 
@@ -145,8 +149,9 @@ fn finish_report(
     ctx: &mut EvalCtx<'_>,
     last_tested: Option<&str>,
     main_commit: &str,
-    is_new_commit: bool,
+    passed: bool,
     summaries: Vec<UnitSummary>,
+    note: Option<String>,
 ) -> Result<RunReport> {
     let ran: Vec<&str> = summaries
         .iter()
@@ -157,13 +162,6 @@ fn finish_report(
         eprintln!("aigit-test：核对块的配置没做成：{}", e.message);
     }
 
-    let all_blocks = ctx.db.list_blocks()?;
-    let problems: Vec<&BlockRecord> = all_blocks
-        .iter()
-        .filter(|b| b.state == "failing" || b.state == "flaky")
-        .collect();
-    let passed = problems.is_empty();
-    let note = write_note_if_changed(ctx.repo, main_commit, is_new_commit, &summaries, &problems)?;
     Ok(RunReport {
         ok: true,
         skipped: false,
@@ -226,23 +224,6 @@ fn mark_checking_if_new(
         }
     }
     told
-}
-
-fn write_note_if_changed(
-    repo: &Repo,
-    main_commit: &str,
-    is_new_commit: bool,
-    summaries: &[UnitSummary],
-    problems: &[&BlockRecord],
-) -> Result<Option<String>> {
-    let text = notify::build_note(summaries, problems);
-    let last = repo.note(main_commit)?;
-    if is_new_commit || !notify::same_result(last.as_deref(), &text) {
-        repo.append_note(main_commit, &text)?;
-        Ok(Some(text))
-    } else {
-        Ok(None)
-    }
 }
 
 struct FailedEval {

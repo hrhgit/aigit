@@ -16,7 +16,11 @@ use crate::notify::{self, TELL_KEY};
 use crate::readset::{self, Touched};
 use crate::regression::{self, GoneDelivery, PassingReportPlan};
 use crate::state::{self, BlockRecord, StateDb};
+use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const META_PENDING_NOTE_COMMIT: &str = "pending_note_commit";
+pub(crate) const META_PENDING_NOTE_TEXT: &str = "pending_note_text";
 
 pub(crate) enum ReadUpdate {
     /// Merge reads into `read_sets`; 3rd field marks `block_state.read_set_at` on pass.
@@ -39,6 +43,7 @@ pub(crate) struct RoundPlan {
     pub pending_tells: Vec<PendingTell>,
     pub full_cmd_passed: bool,
     pub passed: bool,
+    pub note_text: String,
     pub refresh_update: RefreshUpdate,
 }
 
@@ -117,23 +122,24 @@ pub(crate) fn finalize_round(
         );
     }
 
-    let mut active_failing = false;
+    let mut final_blocks: Vec<&BlockRecord> = Vec::new();
     for (key, b) in existing {
         if pruned_keys.contains(key) || round.upserts.contains_key(key) {
             continue;
         }
-        if b.state == "failing" || b.state == "flaky" {
-            active_failing = true;
-        }
+        final_blocks.push(b);
     }
-    if round
-        .upserts
-        .values()
-        .any(|b| b.state == "failing" || b.state == "flaky")
-    {
-        active_failing = true;
+    for b in round.upserts.values() {
+        final_blocks.push(b);
     }
-    round.passed = !active_failing;
+    final_blocks
+        .sort_by(|a, b| (&a.display_name, &a.block_key).cmp(&(&b.display_name, &b.block_key)));
+    let problems: Vec<&BlockRecord> = final_blocks
+        .into_iter()
+        .filter(|b| b.state == "failing" || b.state == "flaky")
+        .collect();
+    round.passed = problems.is_empty();
+    round.note_text = notify::build_note(&round.summaries, &problems);
 
     for dir in told.union(&round.changed_dirs) {
         let sync = round.changed_dirs.contains(dir) || round.new_blocks.contains_key(dir);
@@ -246,6 +252,8 @@ pub(crate) fn commit_round(
     if round.passed {
         state::set_meta_tx(&tx, "last_passed", main_commit)?;
     }
+    state::set_meta_tx(&tx, META_PENDING_NOTE_COMMIT, main_commit)?;
+    state::set_meta_tx(&tx, META_PENDING_NOTE_TEXT, &round.note_text)?;
     match round.refresh_update {
         RefreshUpdate::None => {}
         RefreshUpdate::Reset(at) => {
@@ -258,6 +266,41 @@ pub(crate) fn commit_round(
     }
     tx.commit()?;
     Ok(())
+}
+
+/// Whether `state.db` holds a durable commit note that has not yet been flushed
+/// to `refs/notes/aigit` (e.g. after a crash right after `commit_round`).
+pub(crate) fn has_pending_note(db: &StateDb) -> Result<bool> {
+    let commit = db.get_meta(META_PENDING_NOTE_COMMIT)?;
+    let text = db.get_meta(META_PENDING_NOTE_TEXT)?;
+    Ok(commit.as_deref().is_some_and(|c| !c.is_empty()) && text.is_some())
+}
+
+/// Flush any durably staged `refs/notes/aigit` paragraph idempotently and clear
+/// the pending markers once the note matches. Returns `Some(text)` if a new
+/// paragraph was appended.
+pub(crate) fn flush_pending_note(repo: &Repo, db: &StateDb) -> Result<Option<String>> {
+    let commit = db.get_meta(META_PENDING_NOTE_COMMIT)?;
+    let text = db.get_meta(META_PENDING_NOTE_TEXT)?;
+    let wrote = match (commit.filter(|c| !c.is_empty()), text) {
+        (Some(commit), Some(text)) => {
+            let existing = repo.note(&commit)?;
+            if !notify::same_result(existing.as_deref(), &text) {
+                repo.append_note(&commit, &text)?;
+                Some(text)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let tx = db.immediate_tx()?;
+    tx.execute(
+        "DELETE FROM meta WHERE key IN (?1, ?2)",
+        params![META_PENDING_NOTE_COMMIT, META_PENDING_NOTE_TEXT],
+    )?;
+    tx.commit()?;
+    Ok(wrote)
 }
 
 fn commit_gone_plan(

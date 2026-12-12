@@ -156,3 +156,237 @@ fn cache_key_names_the_way_results_are_made() {
     assert!(v.starts_with("v3/"), "{v}");
     assert!(v.ends_with(env!("CARGO_PKG_VERSION")), "{v}");
 }
+
+/// Helper: run human-readable `aigit status --no-plugins` in `dir`.
+fn status_text(lab: &Lab, dir: &std::path::Path) -> String {
+    let out = lab.aigit_raw(dir, &["status", "--no-plugins"], &[], None);
+    assert_eq!(out.code, 0, "aigit status failed: {} {}", out.out, out.err);
+    out.out
+}
+
+/// Helper: advance `refs/aigit/main` by `count` untested commits without modifying the tree.
+fn advance_untested_commits(lab: &Lab, count: usize) -> String {
+    let repo = lab.repo();
+    let mut tip = lab.main();
+    let tree = lab.git(&repo, &["rev-parse", &format!("{tip}^{{tree}}")]);
+    for i in 1..=count {
+        let msg = format!("untested-{i}");
+        tip = lab.git(&repo, &["commit-tree", &tree, "-p", &tip, "-m", &msg]);
+    }
+    lab.git(&repo, &["update-ref", common::MAIN, &tip]);
+    tip
+}
+
+/// 失败后又有一次通过（包含之后主干继续前进未测、以及别的插件挂说明）：
+/// `aigit status` 只显示最新测过的通过提交及未测提交数，不再显示更早的失败。
+#[test]
+fn pass_after_fail_hides_earlier_failure_even_with_untested_commits_ahead() {
+    let lab = Lab::new("pass-after-fail");
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-test.block.a.cmd", "test ! -f a/bad.txt"],
+    );
+    lab.git(&lab.repo(), &["config", "aigit-test.block.a.paths", "a/"]);
+
+    // 1. 基线通过 -> 引入失败落地 c_fail -> 测出失败并挂 tests: fail。
+    assert_eq!(lab.test_run(false)["passed"], true);
+    let w = lab.connect("fix-flow");
+    let c_fail = lab.land_file(&w, "a/bad.txt", "broken\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    assert!(note(&lab, &c_fail).starts_with("tests: fail"));
+
+    // 2. 修复落地 c_pass -> 测通过并挂 tests: pass。
+    fs::remove_file(w.join("a/bad.txt")).unwrap();
+    let r_land = lab.aigit_ok(&w, &["land"]);
+    assert_eq!(r_land["entry"]["state"], "landed", "{r_land}");
+    lab.settle();
+    let c_pass = lab.main();
+    assert_eq!(lab.test_run(false)["passed"], true);
+    assert!(note(&lab, &c_pass).starts_with("tests: pass"));
+
+    let txt_cur = status_text(&lab, &w);
+    assert!(
+        txt_cur.contains("tests: pass")
+            && !txt_cur.contains("tests: fail")
+            && !txt_cur.contains(&c_fail[..8]),
+        "current main pass must hide earlier fail:\n{txt_cur}"
+    );
+
+    // 3. 主干往前走 3 个未测提交，且期间别的插件给中间提交挂了 lint: ok：
+    //    `aigit status` 只显示最新测过的 c_pass（之后还有 3 个提交没测），绝不提 c_fail。
+    let c_mid = advance_untested_commits(&lab, 2);
+    lab.git(
+        &lab.repo(),
+        &["notes", "--ref=aigit", "append", "-m", "lint: ok", &c_mid],
+    );
+    let _c_head = advance_untested_commits(&lab, 1);
+
+    let st = lab.aigit_ok(&w, &["status", "--no-plugins"]);
+    let tests_latest = st["main_note"]["latest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source"] == "tests")
+        .unwrap_or_else(|| panic!("missing tests source in main_note.latest: {st}"));
+    assert_eq!(tests_latest["commit"], c_pass.as_str(), "{st}");
+    assert_eq!(tests_latest["behind"], 3, "{st}");
+    assert!(
+        tests_latest["text"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("tests: pass"),
+        "{st}"
+    );
+
+    let txt_lag = status_text(&lab, &w);
+    assert!(
+        txt_lag.contains(&format!(
+            "最新测过的是较早的主干提交 {}（非当前主干，之后还有 3 个提交没测）：tests: pass",
+            &c_pass[..8]
+        )),
+        "expected latest tested pass with untested lag:\n{txt_lag}"
+    );
+    assert!(
+        !txt_lag.contains(&c_fail[..8]) && !txt_lag.contains("tests: fail"),
+        "older failure must never reappear after newer pass:\n{txt_lag}"
+    );
+}
+
+/// 失败后主干往前走 20 个提交但还没测：
+/// `aigit status` 只显示最新测过的那个失败提交，并明确标明“之后还有 20 个提交没测”。
+#[test]
+fn fail_followed_by_untested_main_commits_states_lag_count() {
+    let lab = Lab::new("fail-then-untested");
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-test.cmd", "test ! -f broken.txt"],
+    );
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    let w = lab.connect("breaker");
+    let c_fail = lab.land_file(&w, "broken.txt", "boom\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    assert!(note(&lab, &c_fail).starts_with("tests: fail"));
+
+    let _tip = advance_untested_commits(&lab, 20);
+    let st = lab.aigit_ok(&w, &["status", "--no-plugins"]);
+    assert_eq!(st["main_note"]["commit"], c_fail.as_str(), "{st}");
+    assert_eq!(st["main_note"]["behind"], 20, "{st}");
+    assert_eq!(
+        st["main_note"]["latest"].as_array().unwrap().len(),
+        1,
+        "{st}"
+    );
+
+    let txt = status_text(&lab, &w);
+    assert!(
+        txt.contains(&format!(
+            "最新测过的是较早的主干提交 {}（非当前主干，之后还有 20 个提交没测）：tests: fail",
+            &c_fail[..8]
+        )),
+        "expected untested count on older failing commit:\n{txt}"
+    );
+}
+
+/// 连续几次失败后主干继续往前走未测：
+/// `aigit status` 只显示最新测过的那一次失败提交及之后的未测数，不显示更早的失败提交。
+#[test]
+fn consecutive_failures_show_only_latest_tested_commit() {
+    let lab = Lab::new("consecutive-fails");
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-test.cmd", "test ! -f broken.txt"],
+    );
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    let w = lab.connect("series");
+    let c1 = lab.land_file(&w, "broken.txt", "fail-1\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let c2 = lab.land_file(&w, "other.txt", "still-broken-2\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    let c3 = lab.land_file(&w, "other.txt", "still-broken-3\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+
+    for c in [&c1, &c2, &c3] {
+        assert!(
+            note(&lab, c).starts_with("tests: fail"),
+            "missing note on {c}"
+        );
+    }
+
+    let _tip = advance_untested_commits(&lab, 2);
+    let st = lab.aigit_ok(&w, &["status", "--no-plugins"]);
+    assert_eq!(st["main_note"]["commit"], c3.as_str(), "{st}");
+    assert_eq!(st["main_note"]["behind"], 2, "{st}");
+
+    let txt = status_text(&lab, &w);
+    assert!(
+        txt.contains(&format!(
+            "最新测过的是较早的主干提交 {}（非当前主干，之后还有 2 个提交没测）：tests: fail",
+            &c3[..8]
+        )),
+        "must report latest failing commit c3:\n{txt}"
+    );
+    assert!(
+        !txt.contains(&c1[..8]) && !txt.contains(&c2[..8]),
+        "must not mention earlier failing commits c1/c2:\n{txt}"
+    );
+}
+
+/// 进程在 `commit_round` 记完 `last_tested` 后、尚未把 note 写入 `refs/notes/aigit` 前中断：
+/// 后台 worker 醒来时即使没有新提交，也必须把持久化在 `state.db` 里的 `pending_note`
+/// 补写到主干，避免 `aigit status` 永远停留在更早提交上的 `tests: fail`。
+#[test]
+fn interrupted_note_flush_recovers_on_worker_restart_and_hides_old_fail() {
+    let lab = Lab::new("pending-note-recover");
+    lab.git(
+        &lab.repo(),
+        &["config", "aigit-test.cmd", "test ! -f broken.txt"],
+    );
+    assert_eq!(lab.test_run(false)["passed"], true);
+
+    let w = lab.connect("recover");
+    let c_fail = lab.land_file(&w, "broken.txt", "boom\n");
+    assert_eq!(lab.test_run(false)["passed"], false);
+    assert!(note(&lab, &c_fail).starts_with("tests: fail"));
+
+    // 模拟 c_pass 已经通过并写入 state.db（last_tested = c_pass + pending_note），
+    // 但进程在写 git note 前中断，因此 refs/notes/aigit 上还没有 c_pass 的 note。
+    fs::remove_file(w.join("broken.txt")).unwrap();
+    let r_land = lab.aigit_ok(&w, &["land"]);
+    assert_eq!(r_land["entry"]["state"], "landed", "{r_land}");
+    lab.settle();
+    let c_pass = lab.main();
+
+    let db = aigit_test::state::StateDb::open(&lab.test_state_dir()).unwrap();
+    db.set_meta("last_tested", &c_pass).unwrap();
+    db.set_meta("last_passed", &c_pass).unwrap();
+    db.set_meta("pending_note_commit", &c_pass).unwrap();
+    db.set_meta("pending_note_text", "tests: pass").unwrap();
+    drop(db);
+
+    // 补写之前，aigit status 还只能看到更早的 c_fail。
+    let before = status_text(&lab, &w);
+    assert!(
+        before.contains(&c_fail[..8]) && before.contains("tests: fail"),
+        "{before}"
+    );
+
+    // 唤醒 `_worker`（没有新提交，`last_tested == main`）：必须补刷 pending_note。
+    let worker = lab.test_cmd(&["_worker"]);
+    assert_eq!(worker.code, 0, "{} {}", worker.out, worker.err);
+    assert_eq!(note(&lab, &c_pass), "tests: pass");
+
+    let db = aigit_test::state::StateDb::open(&lab.test_state_dir()).unwrap();
+    assert!(db.get_meta("pending_note_commit").unwrap().is_none());
+    assert!(db.get_meta("pending_note_text").unwrap().is_none());
+    drop(db);
+
+    let after = status_text(&lab, &w);
+    assert!(
+        after.contains(&format!("主干 {} 上有说明：tests: pass", &c_pass[..8]))
+            && !after.contains(&c_fail[..8])
+            && !after.contains("tests: fail"),
+        "recovered pass note must replace older fail in status:\n{after}"
+    );
+}

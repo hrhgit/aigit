@@ -5,6 +5,7 @@ use crate::config::{Config, Mode};
 use crate::deliver;
 use crate::engine::{self, RunOpts, RunReport};
 use crate::git::Repo;
+use crate::round_commit;
 use crate::state::{StateDb, WorkerLock, is_worker_locked};
 use crate::{Result, err, platform};
 use serde_json::Value;
@@ -81,7 +82,7 @@ fn untested_commit_readonly(repo: &Repo) -> Result<Option<String>> {
     let (last_tested, has_pending) = match StateDb::open_if_exists(&repo.state_dir)? {
         Some(db) => (
             db.get_meta("last_tested")?,
-            deliver::has_pending_tells(&db)?,
+            deliver::has_pending_tells(&db)? || round_commit::has_pending_note(&db)?,
         ),
         None => (None, false),
     };
@@ -111,6 +112,7 @@ pub fn run_worker(repo: &Repo) -> Result<()> {
         let tested = (|| -> Result<()> {
             if let Ok(db) = StateDb::open(&repo.state_dir) {
                 cleanup_stale_running(&db);
+                round_commit::flush_pending_note(repo, &db)?;
                 if let Ok(config) = Config::load(repo) {
                     deliver::flush_pending_tells(repo, &db, &config)?;
                 }
