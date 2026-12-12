@@ -9,7 +9,7 @@ use crate::config::Config;
 use crate::git::Repo;
 use crate::remind::{self, DirCache, Look};
 use crate::state::{self, ChangeRec, Locked, State};
-use crate::{Result, hot};
+use crate::{Result, hot, live};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -81,6 +81,7 @@ pub fn handle(repo: &Repo, input: &str) -> Result<()> {
         &mut latest,
         &mut cache,
     );
+    live::reconcile_live(repo, &cfg, &mut locked.state.changes, None);
     if today > 0 {
         locked.state.prune(today, KEEP_DAYS.max(cfg.days as i64));
     }
@@ -148,6 +149,12 @@ fn replay_history(
             Some(&mut replay_cleared),
         );
     }
+    live::reconcile_live(
+        repo,
+        cfg,
+        &mut locked.state.changes,
+        Some(&mut replay_cleared),
+    );
     // 仍挂着的拆分待办不撤，其余在历史重放里已经缩回的补发一次幂等 `--clear`。
     let still_live: BTreeSet<(String, String)> = locked
         .state
@@ -250,7 +257,7 @@ fn apply_event(
                 );
             }
         }
-        "closed" => handle_closed(repo, cfg, st, &change, ev, latest, cache, silent),
+        "closed" => handle_closed(repo, cfg, st, &change, ev, latest, silent),
         _ => {}
     }
     true
@@ -296,7 +303,6 @@ fn handle_version(
     hot::count_busy(st, &paths, day);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn handle_closed(
     repo: &Repo,
     cfg: &Config,
@@ -304,19 +310,43 @@ fn handle_closed(
     change: &str,
     ev: &Value,
     latest: &mut BTreeMap<String, Look>,
-    cache: &mut BatchCache,
     silent: bool,
 ) {
-    if !silent {
-        flush(repo, cfg, &mut st.changes, change, latest, cache);
-    }
+    latest.remove(change);
     if let Some(rec) = st.changes.get_mut(change) {
         if !silent {
             remind::closed(repo, rec);
         }
         rec.notices.clear();
         rec.paths.clear();
+        rec.crossed.clear();
         rec.closed = Some(ev["time"].as_i64().unwrap_or_else(crate::now));
+        if !silent && rec.live_splits().next().is_some() {
+            let main = repo.main_or_head().ok().flatten();
+            let live_dir = rec
+                .dir
+                .as_deref()
+                .map(std::path::Path::new)
+                .filter(|d| d.is_dir())
+                .map(std::path::Path::to_path_buf);
+            let done: Vec<String> = rec
+                .live_splits()
+                .filter(|(p, _)| {
+                    !live::split_still_valid(
+                        repo,
+                        cfg,
+                        rec,
+                        live_dir.as_deref(),
+                        main.as_deref(),
+                        p,
+                    )
+                })
+                .map(|(p, _)| p.clone())
+                .collect();
+            for path in done {
+                remind::clear_split(repo, rec, &path, None);
+            }
+        }
         if rec.live_splits().next().is_none() {
             st.changes.remove(change);
         }
@@ -368,39 +398,60 @@ fn handle_enqueued(
     if !silent {
         flush(repo, cfg, &mut st.changes, change, latest, cache);
     }
-    let crossed = if let Some(rec) = st.changes.get(change).filter(|r| r.version == version) {
-        rec.crossed.clone()
-    } else {
-        let current = cache.change_version(repo, change);
-        let is_latest = current.as_ref().is_some_and(|(v, _)| v == version);
-        let base = current
-            .filter(|(v, _)| v == version)
-            .map(|(_, b)| b)
-            .or_else(|| repo.commit(&format!("{version}^1")).ok().flatten());
-        match base {
-            Some(base) => {
-                let look = remind::look(repo, cfg, &base, version).unwrap_or_default();
-                let crossed = look.crossed.clone();
-                let should_update = if st.changes.contains_key(change) {
-                    is_latest
-                } else {
-                    !crossed.is_empty()
-                };
-                if should_update {
-                    let rec = st.changes.entry(change.to_string()).or_default();
-                    rec.closed = None;
-                    rec.version = version.to_string();
-                    rec.base = base;
-                    rec.paths = look.paths;
-                    rec.crossed = look.crossed;
+    let (crossed, check_commit) =
+        if let Some(rec) = st.changes.get(change).filter(|r| r.version == version) {
+            (rec.crossed.clone(), version.to_string())
+        } else {
+            let current = cache.change_version(repo, change);
+            let is_latest = current.as_ref().is_some_and(|(v, _)| v == version);
+            let fallback_ver = current
+                .as_ref()
+                .map(|(v, _)| v.clone())
+                .or_else(|| {
+                    st.changes
+                        .get(change)
+                        .filter(|r| !r.version.is_empty())
+                        .map(|r| r.version.clone())
+                })
+                .unwrap_or_else(|| version.to_string());
+            let base = current
+                .filter(|(v, _)| v == version)
+                .map(|(_, b)| b)
+                .or_else(|| repo.commit(&format!("{version}^1")).ok().flatten());
+            let crossed = match base {
+                Some(base) => {
+                    let look = remind::look(repo, cfg, &base, version).unwrap_or_default();
+                    let crossed = look.crossed.clone();
+                    let should_update = if st.changes.contains_key(change) {
+                        is_latest
+                    } else {
+                        !crossed.is_empty()
+                    };
+                    if should_update {
+                        let rec = st.changes.entry(change.to_string()).or_default();
+                        rec.closed = None;
+                        rec.version = version.to_string();
+                        rec.base = base;
+                        rec.paths = look.paths;
+                        rec.crossed = look.crossed;
+                    }
+                    crossed
                 }
-                crossed
-            }
-            None => BTreeMap::new(),
-        }
-    };
+                None => BTreeMap::new(),
+            };
+            (crossed, fallback_ver)
+        };
     if let Some(rec) = st.changes.get_mut(change) {
-        remind::split_on_land(repo, change, rec, &crossed, &mut cache.dirs, silent);
+        remind::split_on_land(
+            repo,
+            cfg,
+            change,
+            rec,
+            &crossed,
+            &check_commit,
+            &mut cache.dirs,
+            silent,
+        );
     }
 }
 

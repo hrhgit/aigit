@@ -9,6 +9,7 @@ pub mod files;
 pub mod git;
 pub mod glob;
 pub mod hot;
+pub mod live;
 pub mod outline;
 pub mod remind;
 pub mod rules;

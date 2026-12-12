@@ -7,6 +7,7 @@ use crate::aigit;
 use crate::config::Config;
 use crate::files::{is_regular, line_counts, lines_on, skipped_path};
 use crate::git::Repo;
+use crate::live;
 use crate::state::{ChangeRec, Notice};
 use crate::{Result, now};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -152,8 +153,18 @@ fn send_notice(
     }
 }
 
-/// 按最新的一版更新每个文件的附注：同文件同类别已送达时不因行数小幅波动重发；
-/// 不再超限/不再变长时撤掉该文件的键；已交拆分任务的文件降到上限以内时也撤掉。
+/// 撤掉一条按文件的附注（如已交过则发 `--clear`）。
+pub fn clear_notice(repo: &Repo, rec: &mut ChangeRec, path: &str) {
+    if let Some(old) = rec.notices.remove(path)
+        && old.sent
+        && let Some(dir) = rec.dir.as_deref()
+    {
+        aigit::clear(repo, dir, &aigit::notice_key(path));
+    }
+}
+
+/// 按最新的一版并核对文件此刻的内容更新每个文件的附注：
+/// 核对后已不超限/不再变长的不发话并撤掉已挂着的附注和拆分待办；同文件同类别已送达时不因行数波动重发。
 pub fn update(
     repo: &Repo,
     cfg: &Config,
@@ -162,22 +173,29 @@ pub fn update(
     look: &Look,
     dirs: &mut DirCache,
 ) {
+    let need_dir = !look.crossed.is_empty()
+        || !look.grown.is_empty()
+        || !rec.notices.is_empty()
+        || rec.live_splits().next().is_some();
+    let dir_res = need_dir.then(|| resolve_dir(repo, change, rec, dirs));
+    if dir_res == Some(Err("dir_remote")) {
+        return;
+    }
+    let live_dir = dir_res
+        .as_ref()
+        .and_then(|r| r.as_deref().ok())
+        .map(Path::new)
+        .filter(|d| d.is_dir());
+
+    let (live_crossed, desired) = live::live_desired(repo, cfg, live_dir, &rec.version, look);
+    rec.crossed = live_crossed;
+
     let gone_splits: Vec<String> = rec
         .live_splits()
-        .filter(|(p, _)| !look.crossed.contains_key(*p) && !look.grown.contains_key(*p))
-        .filter(|(p, _)| !still_over(repo, cfg, &rec.version, p))
+        .filter(|(p, _)| !desired.contains_key(*p))
+        .filter(|(p, _)| !live::still_over_now(repo, cfg, live_dir, Some(&rec.version), p))
         .map(|(p, _)| p.clone())
         .collect();
-
-    let mut desired: BTreeMap<String, (&'static str, String)> = BTreeMap::new();
-    for (path, (lines, max)) in &look.crossed {
-        desired.insert(path.clone(), ("crossed", crossed_text(path, *lines, *max)));
-    }
-    for (path, (lines, before, max)) in &look.grown {
-        desired
-            .entry(path.clone())
-            .or_insert_with(|| ("grown", grown_text(path, *lines, *before, *max)));
-    }
 
     // 不再需要提醒的文件逐个撤掉。
     let stale: Vec<String> = rec
@@ -187,17 +205,13 @@ pub fn update(
         .cloned()
         .collect();
     for path in stale {
-        if let Some(old) = rec.notices.remove(&path)
-            && old.sent
-            && let Some(dir) = rec.dir.as_deref()
-        {
-            aigit::clear(repo, dir, &aigit::notice_key(&path));
-        }
+        clear_notice(repo, rec, &path);
     }
 
     let to_send = collect_notices_to_send(rec, desired);
     if !to_send.is_empty() {
-        send_file_notices(repo, change, rec, to_send, dirs);
+        let dir_res = dir_res.unwrap_or_else(|| resolve_dir(repo, change, rec, dirs));
+        send_file_notices(repo, rec, dir_res, to_send);
     }
 
     for path in gone_splits {
@@ -230,12 +244,10 @@ fn collect_notices_to_send(
 
 fn send_file_notices(
     repo: &Repo,
-    change: &str,
     rec: &mut ChangeRec,
+    dir_res: std::result::Result<String, &'static str>,
     to_send: Vec<(String, &'static str, String)>,
-    dirs: &mut DirCache,
 ) {
-    let dir_res = resolve_dir(repo, change, rec, dirs);
     if dir_res == Err("dir_remote") {
         return;
     }
@@ -349,7 +361,7 @@ pub fn split_done_on_main(
 }
 
 /// 这一版里这个文件还过着必须拆的上限吗。读不出来当成还过着，不乱撤。
-fn still_over(repo: &Repo, cfg: &Config, version: &str, path: &str) -> bool {
+pub(crate) fn still_over(repo: &Repo, cfg: &Config, version: &str, path: &str) -> bool {
     match lines_on(repo, cfg, version, path) {
         Ok(Some(n)) => cfg.limits(path).max > 0 && n > cfg.limits(path).max,
         Ok(None) => false,
@@ -366,32 +378,54 @@ fn was_over(repo: &Repo, cfg: &Config, commit: &str, path: &str) -> bool {
 }
 
 /// 请求落地（回合结束、提交、验证通过这些收尾的时机）时，这一版里撑过上限的文件还超：
-/// 每个文件插一次话（先前未送达且未撤回的允许重试）；`silent` 仅重建状态不外呼 `tell`。
+/// 发话前按文件此刻内容（工作目录或最新提交）再判一次，已不超就不发并撤掉旧警报；
+/// `silent` 仅用于损坏后重放历史状态，不外呼 `tell`。
+#[allow(clippy::too_many_arguments)]
 pub fn split_on_land(
     repo: &Repo,
+    cfg: &Config,
     change: &str,
     rec: &mut ChangeRec,
     crossed: &BTreeMap<String, (u64, u64)>,
+    check_commit: &str,
     dirs: &mut DirCache,
     silent: bool,
 ) {
-    let targets: Vec<_> = crossed
-        .iter()
-        .filter(|(p, _)| match rec.splits.get(*p) {
-            None => true,
-            Some(n) => !n.sent && n.reason.as_deref() != Some("cleared"),
-        })
-        .collect();
-    if targets.is_empty() {
+    if crossed.is_empty() {
         return;
     }
     let dir_res = resolve_dir(repo, change, rec, dirs);
     if dir_res == Err("dir_remote") {
         return;
     }
+    let live_dir = dir_res
+        .as_deref()
+        .ok()
+        .map(Path::new)
+        .filter(|d| d.is_dir());
     let dir_ref = dir_res.as_deref().map_err(|e| *e);
-    for (path, (lines, max)) in targets {
-        let text = split_text(path, *lines, *max);
+
+    for (path, &(snap_lines, snap_max)) in crossed {
+        let (lines, max) = if silent {
+            (snap_lines, snap_max)
+        } else if let Some(pair) =
+            live::live_split_lines(repo, cfg, live_dir, check_commit, path, snap_lines)
+        {
+            pair
+        } else {
+            rec.crossed.remove(path);
+            clear_notice(repo, rec, path);
+            clear_split(repo, rec, path, None);
+            continue;
+        };
+        let needs_send = match rec.splits.get(path) {
+            None => true,
+            Some(n) => !n.sent && n.reason.as_deref() != Some("cleared"),
+        };
+        if !needs_send {
+            continue;
+        }
+        let text = split_text(path, lines, max);
         let prev = rec.splits.get(path);
         let mut n = if silent {
             let (sent, reason) = match dir_ref {

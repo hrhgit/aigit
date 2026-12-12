@@ -8,15 +8,15 @@ use crate::aigit;
 use crate::config::Config;
 use crate::files::{Over, is_regular, line_counts, skipped_path};
 use crate::git::{Entry, Repo};
-use crate::hot;
 use crate::state::State;
-use crate::{Result, list, state, text};
+use crate::{Result, hot, list, live, state, text};
 use aigit_plugin_kit::short_id;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub use crate::files::lines_on;
@@ -290,12 +290,16 @@ pub fn collect(repo: &Repo) -> Result<Value> {
     });
     let mut held = Vec::new();
     for (id, c) in &state.changes {
+        let live_dir = c.dir.as_deref().map(Path::new).filter(|d| d.is_dir());
         let per_file = c
             .notices
             .iter()
-            .filter(|(_, n)| !n.sent)
+            .filter(|(p, n)| !n.sent && live::notice_still_valid(repo, &cfg, c, live_dir, p, n))
             .map(|(p, n)| (aigit::notice_key(p), n));
-        let splits = c.kept_splits().map(|(p, n)| (aigit::split_key(p), n));
+        let splits = c
+            .kept_splits()
+            .filter(|(p, _)| live::split_still_valid(repo, &cfg, c, live_dir, main.as_deref(), p))
+            .map(|(p, n)| (aigit::split_key(p), n));
         for (key, n) in per_file.chain(splits) {
             held.push(json!({
                 "change": id,

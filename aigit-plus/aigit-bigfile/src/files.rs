@@ -3,6 +3,7 @@
 use crate::config::{Config, Limits};
 use crate::git::Repo;
 use crate::{Result, glob};
+use std::path::Path;
 
 /// 锁文件：工具生成、不该手改的那种。
 const LOCK_NAMES: [&str; 5] = [
@@ -60,6 +61,29 @@ pub fn lines_on(repo: &Repo, cfg: &Config, commit: &str, path: &str) -> Result<O
     Ok(count_lines(&bytes))
 }
 
+/// 工作目录里一个文件此刻的行数：不存在、跳过、非普通文件（链接、目录等）或二进制是 `Ok(None)`；
+/// 其他读取错误返回 `Err`（调用方保守处理，不误撤）。
+pub fn lines_in_workdir(cfg: &Config, dir: &Path, path: &str) -> Result<Option<u64>> {
+    if skipped_path(cfg, path) {
+        return Ok(None);
+    }
+    let full = dir.join(path);
+    let meta = match std::fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.file_type().is_file() {
+        return Ok(None);
+    }
+    let bytes = match std::fs::read(&full) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    Ok(count_lines(&bytes))
+}
+
 /// 过了哪条线。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Over {
@@ -109,5 +133,32 @@ mod tests {
         assert_eq!(Over::of(3, l), Over::Warn);
         assert_eq!(Over::of(5, l), Over::Max);
         assert_eq!(Over::of(9, Limits { warn: 0, max: 0 }), Over::None);
+    }
+
+    #[test]
+    fn lines_in_workdir_reads_regular_and_skips_absent_binary_and_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "aigit-bigfile-workdir-lines-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let cfg = Config::default();
+
+        std::fs::write(dir.join("src/a.rs"), "1\n2\n3\n").unwrap();
+        std::fs::write(dir.join("src/bin.dat"), b"a\0b\n").unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "1\n2\n3\n").unwrap();
+        std::fs::create_dir_all(dir.join("src/sub")).unwrap();
+
+        assert_eq!(lines_in_workdir(&cfg, &dir, "src/a.rs").unwrap(), Some(3));
+        assert_eq!(
+            lines_in_workdir(&cfg, &dir, "src/missing.rs").unwrap(),
+            None
+        );
+        assert_eq!(lines_in_workdir(&cfg, &dir, "src/bin.dat").unwrap(), None);
+        assert_eq!(lines_in_workdir(&cfg, &dir, "Cargo.lock").unwrap(), None);
+        assert_eq!(lines_in_workdir(&cfg, &dir, "src/sub").unwrap(), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
