@@ -381,7 +381,7 @@ fn step_diverged(
     }
 
     // 3. 有冲突：抢输让路（先看整段 -> 检查排队 -> 退回最早冲突落地或 merge-base）。
-    match trunk_segment::handle_conflict(
+    let res = trunk_segment::handle_conflict(
         repo,
         center,
         &main_info.machine,
@@ -389,39 +389,35 @@ fn step_diverged(
         &main_info.main,
         &base,
         &conflicts,
-    )? {
-        ConflictResolution::MainConflict(text) => Ok(TrunkStep {
-            local_main: main_info.main.clone(),
-            relation: Relation::Diverged,
-            push: None,
-            synced_shared: known_synced,
-            alarm: Some(("main_conflict", text)),
-            needs_retry: false,
-            advanced_main: false,
-            yielded: false,
-        }),
+    )?;
+    Ok(conflict_resolution_to_step(
+        res,
+        &main_info.main,
+        known_synced,
+    ))
+}
+
+fn conflict_resolution_to_step(
+    res: ConflictResolution,
+    local_main: &str,
+    known_synced: Option<String>,
+) -> TrunkStep {
+    let (alarm, needs_retry, yielded) = match res {
+        ConflictResolution::MainConflict(text) => (Some(("main_conflict", text)), false, false),
         ConflictResolution::WaitingQueuedYield | ConflictResolution::RetryNextRound => {
-            Ok(TrunkStep {
-                local_main: main_info.main.clone(),
-                relation: Relation::Diverged,
-                push: None,
-                synced_shared: known_synced,
-                alarm: None,
-                needs_retry: true,
-                advanced_main: false,
-                yielded: false,
-            })
+            (None, true, false)
         }
-        ConflictResolution::YieldEnqueued => Ok(TrunkStep {
-            local_main: main_info.main.clone(),
-            relation: Relation::Diverged,
-            push: None,
-            synced_shared: known_synced,
-            alarm: None,
-            needs_retry: true,
-            advanced_main: false,
-            yielded: true,
-        }),
+        ConflictResolution::YieldEnqueued => (None, true, true),
+    };
+    TrunkStep {
+        local_main: local_main.to_string(),
+        relation: Relation::Diverged,
+        push: None,
+        synced_shared: known_synced,
+        alarm,
+        needs_retry,
+        advanced_main: false,
+        yielded,
     }
 }
 

@@ -333,13 +333,9 @@ fn step4_configure_and_register(
         changed = true;
     }
 
-    let prev_paused = repo
-        .config_local_all("aigit-multi.paused")
-        .map_err(|e| step_err(4, "写配置与登记", e))?;
-    if !prev_paused.is_empty() {
-        unset_local_key(repo, "aigit-multi.paused").map_err(|e| step_err(4, "写配置与登记", e))?;
-        changed = true;
-    }
+    let (_, paused_changed) =
+        crate::control::clear_paused(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
+    changed |= paused_changed;
 
     if set_github_interval {
         let val = GITHUB_PUSH_INTERVAL.to_string();
@@ -363,34 +359,35 @@ fn step4_configure_and_register(
     )
     .map_err(|e| step_err(4, "写配置与登记", e))?;
     changed |= reg["changed"].as_bool().unwrap_or(false);
-
-    // 若 aigit plugin add 未能在 aigit.pluginPath / PATH 上找到并修正登记路径，
-    // 再退回当前正在运行的程序路径，避免覆盖通过 current/bin 登记的路径。
-    let after_program = repo
-        .config("aigit.multi.program")
-        .map_err(|e| step_err(4, "写配置与登记", e))?;
-    let still_invalid = after_program
-        .as_deref()
-        .is_none_or(|p| !Path::new(p.trim()).is_file());
-    if still_invalid {
-        let exe = aigit_plugin_kit::platform::invoked_exe()
-            .map_err(|e| step_err(4, "写配置与登记", e.into()))?;
-        let exe_str = exe.to_string_lossy();
-        if after_program.as_deref() != Some(exe_str.as_ref()) {
-            repo.checked(&[
-                "config",
-                "--local",
-                "--replace-all",
-                "aigit.multi.program",
-                exe_str.as_ref(),
-            ])
-            .map_err(|e| step_err(4, "写配置与登记", e))?;
-            changed = true;
-        }
-    }
+    changed |= ensure_program_config(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
 
     let cfg = Config::load(repo).map_err(|e| step_err(4, "写配置与登记", e))?;
     Ok((cfg, changed, set_github_interval))
+}
+
+/// 若 `aigit plugin add` 未能在 `aigit.pluginPath` / `PATH` 上找到并修正登记路径，
+/// 再退回当前正在运行的程序路径，避免覆盖通过 `current/bin` 登记的路径。
+fn ensure_program_config(repo: &Repo) -> Result<bool> {
+    let after_program = repo.config("aigit.multi.program")?;
+    let still_invalid = after_program
+        .as_deref()
+        .is_none_or(|p| !Path::new(p.trim()).is_file());
+    if !still_invalid {
+        return Ok(false);
+    }
+    let exe = aigit_plugin_kit::platform::invoked_exe()?;
+    let exe_str = exe.to_string_lossy();
+    if after_program.as_deref() == Some(exe_str.as_ref()) {
+        return Ok(false);
+    }
+    repo.checked(&[
+        "config",
+        "--local",
+        "--replace-all",
+        "aigit.multi.program",
+        exe_str.as_ref(),
+    ])?;
+    Ok(true)
 }
 
 fn unset_local_key(repo: &Repo, key: &str) -> Result<()> {

@@ -154,16 +154,9 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
     let main_info = &snap.main_info;
     let view = &snap.view;
 
-    // 一轮进行中时，“上一轮 / 共有 / 上次合上”统一取上一轮写完时落盘的那份快照，避免一屏内字段打架。
     let last_round = state_last_round_for(state, remote_name);
-    let use_last_snapshot = round_busy
-        && last_round.is_some_and(|lr| lr.shared_main.is_some() || lr.synced_shared.is_some());
-
-    let shared_main = if use_last_snapshot {
-        last_round.and_then(|lr| lr.shared_main.clone())
-    } else {
-        snap.shared_main
-    };
+    let (shared_main, synced_shared) =
+        resolve_trunk_snapshot(repo, remote_name, &snap, last_round)?;
     let rel = trunk::relation(repo, &main_info.main, shared_main.as_deref())?;
     let landed_calc = landed::compute(
         repo,
@@ -175,25 +168,6 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         now_secs,
         true,
     )?;
-
-    let self_manifest = view.accepted.get(&main_info.machine).and_then(|p| match p {
-        ParsedManifest::Active(m) => Some(m),
-        _ => None,
-    });
-    let synced_shared = if use_last_snapshot {
-        last_round
-            .and_then(|lr| lr.synced_shared.clone())
-            .or_else(|| state.and_then(|s| s.synced_shared_for(remote_name).map(str::to_string)))
-    } else {
-        trunk::resolve_synced_shared(
-            repo,
-            remote_name,
-            state,
-            self_manifest,
-            &main_info.main,
-            shared_main.as_deref(),
-        )?
-    };
     let pending_yield = if main_info.wanted > 0 {
         trunk_segment::pending_yield_rollbacks(&mut center, &main_info.machine, true)?
     } else {
@@ -253,6 +227,42 @@ fn collect_installed(repo: &Repo, cfg: &Config, running: bool, now_secs: i64) ->
         "alarms": alarms_json,
         "held": [],
     }))
+}
+
+/// 一轮进行中时，“上一轮 / 共有 / 上次合上”统一取上一轮写完时落盘的那份快照，避免一屏内字段打架。
+fn resolve_trunk_snapshot(
+    repo: &Repo,
+    remote_name: &str,
+    snap: &ConsistentSnapshot,
+    last_round: Option<&LastRound>,
+) -> Result<(Option<String>, Option<String>)> {
+    let state = snap.state.as_ref();
+    let use_last = snap.round_busy
+        && last_round.is_some_and(|lr| lr.shared_main.is_some() || lr.synced_shared.is_some());
+    if use_last {
+        let shared = last_round.and_then(|lr| lr.shared_main.clone());
+        let synced = last_round
+            .and_then(|lr| lr.synced_shared.clone())
+            .or_else(|| state.and_then(|s| s.synced_shared_for(remote_name).map(str::to_string)));
+        return Ok((shared, synced));
+    }
+    let self_manifest = snap
+        .view
+        .accepted
+        .get(&snap.main_info.machine)
+        .and_then(|p| match p {
+            ParsedManifest::Active(m) => Some(m),
+            _ => None,
+        });
+    let synced = trunk::resolve_synced_shared(
+        repo,
+        remote_name,
+        state,
+        self_manifest,
+        &snap.main_info.main,
+        snap.shared_main.as_deref(),
+    )?;
+    Ok((snap.shared_main.clone(), synced))
 }
 
 fn collect_versions_view(

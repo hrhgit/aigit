@@ -53,6 +53,7 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 | `tests/trunk_three_machines.rs` | 3 台机器固定种子交错落地与同步随机场景：最终主干一致、收敛、每笔落地要么生效要么被本机 `Aigit-Multi-Yield` 退回 |
 | `tests/remote_timeout.rs` | 远端命令超时强杀进程树、记 `timeout` 与 `offline_since`（不另报警）、分批推中途超时恢复、`remoteTimeout=0`、`status` 报本轮卡住、常驻超时退避恢复与断言失败不留残留进程、每轮远端命令次数合并校验 |
 | `tests/daemon_upgrade_and_health.rs` | 升级切换 `current`/替换程序后常驻一轮内自退出并由事件拉起新程序、程序不可读时不退出、`status` 报旧版本常驻与丢 `state.json` 兜底、连不上本机中心记日志不刷屏与 `center` 警报、同目录/`AIGIT_EXE` 找 `aigit`、多轮后 `/proc` 零僵尸子进程 |
+| `tests/ux_lifecycle_and_messages.rs` | `install` 后后台常驻自启且不靠本机事件收对端落地、未运行报 `not_running`、`stop`/`start` 停用不被事件拉起与恢复补齐、`run` 两种情形输出、`merge_rules` 警报与改齐自动重发、`--dry-run` 顺序/机器计数不含已注销/进行中快照一致/“等下一轮推上去”、让路提交分段与只含让路的合并说明 |
 | `tests/version.rs` | `version` 文本与 JSON 契约 |
 | `tests/bench_large.rs`（`AIGIT_TEST_LONG=1`） | 3 机 × 200 改动（600 改动）量空转耗时/进程数、1 版收发耗时/进程数与远端字节数（实测结果见 `versions.md`） |
 

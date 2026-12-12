@@ -499,12 +499,23 @@ fn daemon_leaves_no_zombie_children_after_multiple_rounds() {
         });
     }
 
-    // 再等一个轮询周期，确认常驻进程及所有后代（含 aigit request --stream）没有僵尸子进程。
+    // 再等一个轮询周期，确认常驻进程及所有后代（含 aigit request --stream）没有未回收的僵尸子进程
+    // （pollInterval=1 时单次瞬时快照可能正好撞上子进程刚退出、等待 try_wait 轮询回收的几十毫秒窗口；
+    // 真正泄漏的僵尸在常驻存活期间永远不会被回收，连续观察 2 秒必现）。
     std::thread::sleep(Duration::from_millis(1200));
     assert_eq!(a.status_json()["running"], true);
-    let zombies = descendant_zombies(daemon_pid);
+    let mut last_zombies = Vec::new();
+    let clean = (0..40).any(|_| {
+        last_zombies = descendant_zombies(daemon_pid);
+        if last_zombies.is_empty() {
+            true
+        } else {
+            std::thread::sleep(Duration::from_millis(50));
+            false
+        }
+    });
     assert!(
-        zombies.is_empty(),
-        "常驻进程（pid={daemon_pid}）底下不应有僵尸子进程：{zombies:?}"
+        clean,
+        "常驻进程（pid={daemon_pid}）底下存在未回收的僵尸子进程：{last_zombies:?}"
     );
 }

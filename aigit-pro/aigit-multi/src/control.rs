@@ -69,26 +69,7 @@ pub fn start(repo: &Repo) -> Result<(Value, String)> {
         );
     }
 
-    let prev_local = repo.config_local_all("aigit-multi.paused")?;
-    let mut cfg = prev_cfg.clone();
-    let mut changed = false;
-    if !prev_local.is_empty() && prev_cfg.paused {
-        unset_local_paused(repo)?;
-        changed = true;
-        cfg = Config::load(repo)?;
-    }
-    if cfg.paused {
-        // 上级（全局或系统）配置设了 aigit-multi.paused=true：在本仓库显式写 false 覆盖。
-        repo.checked(&[
-            "config",
-            "--local",
-            "--replace-all",
-            "aigit-multi.paused",
-            "false",
-        ])?;
-        changed = true;
-        cfg = Config::load(repo)?;
-    }
+    let (cfg, changed) = clear_paused(repo)?;
 
     let (started, pid) = ensure_daemon_started(repo, false)?;
     let remote = cfg.remote.as_deref().unwrap_or("");
@@ -116,6 +97,31 @@ pub fn start(repo: &Repo) -> Result<(Value, String)> {
         "aigit-multi：同步程序已在运行".to_string()
     };
     Ok((out, text))
+}
+
+/// 清除本仓库的停用标记（若上级配置设了 `paused=true`，在本仓库显式写 `false` 覆盖）。
+pub(crate) fn clear_paused(repo: &Repo) -> Result<(Config, bool)> {
+    let mut cfg = Config::load(repo)?;
+    let prev_local = repo.config_local_all("aigit-multi.paused")?;
+    let mut changed = false;
+    if !prev_local.is_empty() && cfg.paused {
+        unset_local_paused(repo)?;
+        changed = true;
+        cfg = Config::load(repo)?;
+    }
+    if cfg.paused {
+        // 上级（全局或系统）配置设了 aigit-multi.paused=true：在本仓库显式写 false 覆盖。
+        repo.checked(&[
+            "config",
+            "--local",
+            "--replace-all",
+            "aigit-multi.paused",
+            "false",
+        ])?;
+        changed = true;
+        cfg = Config::load(repo)?;
+    }
+    Ok((cfg, changed))
 }
 
 fn unset_local_paused(repo: &Repo) -> Result<()> {
