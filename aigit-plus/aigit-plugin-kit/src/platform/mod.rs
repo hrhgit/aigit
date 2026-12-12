@@ -30,6 +30,12 @@ use std::time::Duration;
 /// 后台进程日志超过这么大就清空重写（1 MiB）。
 const LOG_MAX: u64 = 1 << 20;
 
+/// 每个程序启动时第一件事：自己的标准输入输出不交给自己起的程序（Windows 上才有事做，
+/// 见 `windows.rs` 的同名函数）。插件经 [`crate::version::handle`] 调到。
+pub fn keep_std_handles() {
+    imp::keep_std_handles();
+}
+
 /// 要跑的 git 程序。
 pub fn git_program() -> &'static Path {
     static GIT: OnceLock<PathBuf> = OnceLock::new();

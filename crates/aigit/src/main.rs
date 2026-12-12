@@ -95,6 +95,7 @@ fn emit_result(result: Result<Out>, is_external: bool, as_json: bool, requesting
 }
 
 fn main() {
+    aigit_core::platform::keep_std_handles();
     version::handle();
     let cli = cli::parse_cli(say);
     let requesting = matches!(cli.cmd, Cmd::Request { .. });
