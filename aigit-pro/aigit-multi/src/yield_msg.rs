@@ -69,11 +69,11 @@ pub fn is_own_yield_message(message: &str, self_machine: &str) -> bool {
 }
 
 /// 兼容过渡（集中一处）：
-/// 1. 当前内核 `crates/aigit-core/src/message.rs::rollback` 在调用方 `message` 后无条件追加
-///    `\n\nAigit-Rollback: ...`，导致三段新格式的 `Aigit-Multi-Yield` 尾注段被隔在倒数第二段；
-/// 2. 旧格式老提交把 `Aigit-Multi-Yield` 无空行贴在正文末行，内核同样在其后追加 `\n\nAigit-Rollback: ...`。
+/// 1. 内核 `bfe9ca389` 之前，`rollback` 在调用方 `message` 后无条件追加 `\n\nAigit-Rollback: ...`，
+///    `Aigit-Multi-Yield` 尾注段被隔在倒数第二段；`bfe9ca389` 起内核把它接进同一段，新提交不再这样；
+/// 2. 更早的旧格式提交把 `Aigit-Multi-Yield` 无空行贴在正文末行，其后同样隔着 `Aigit-Rollback` 段。
 ///
-/// 删除条件：内核支持把调用方自定义尾注并入最后一段，且不再需要识别历史仓库里旧格式让路提交时整体删除。
+/// 删除条件：不再需要识别 `bfe9ca389` 之前写下的让路提交时整体删除。
 fn compat_yield_before_kernel_trailers<'a>(before_last: &'a str, last: &'a str) -> Option<&'a str> {
     if before_last.is_empty() {
         return None;
