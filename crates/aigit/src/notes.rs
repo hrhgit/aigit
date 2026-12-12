@@ -41,8 +41,10 @@ pub fn on_main(center: &Center, main: Option<&str>) -> Result<Value> {
     for (commit, behind, text) in found {
         for (source, body) in latest_pairs(&text) {
             if seen.insert(source.clone()) {
+                let outcome = parse_outcome(&source, &body);
                 per_source.push(json!({
                     "source": source,
+                    "outcome": outcome,
                     "text": body,
                     "commit": commit,
                     "behind": behind,
@@ -138,17 +140,58 @@ fn latest_pairs(note: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Parse `(source, outcome)` from the first line of a note paragraph.
+/// `source` is recognized from `<source>: ` or `<source>：` at column 0;
+/// `outcome` is recognized from the leading structured keyword immediately
+/// following the colon (`pass`, `ok`, `flaky`, `fail`), never guessed from prose.
+pub(crate) fn source_and_outcome(first_line: &str) -> (Option<&str>, Option<&'static str>) {
+    let Some(source) = source_header(first_line) else {
+        return (None, None);
+    };
+    (Some(source), outcome_after_source(source, first_line))
+}
+
+fn outcome_after_source(source: &str, first_line: &str) -> Option<&'static str> {
+    if source.is_empty() {
+        return None;
+    }
+    let rest = first_line.strip_prefix(source)?;
+    let rest = rest
+        .strip_prefix(':')
+        .or_else(|| rest.strip_prefix('：'))?
+        .trim_start();
+    let token = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .next()?;
+    match token.to_ascii_lowercase().as_str() {
+        "pass" => Some("pass"),
+        "ok" => Some("ok"),
+        "flaky" => Some("flaky"),
+        "fail" => Some("fail"),
+        _ => None,
+    }
+}
+
+fn parse_outcome(source: &str, body: &str) -> Option<&'static str> {
+    body.lines()
+        .next()
+        .and_then(|first| outcome_after_source(source, first))
+}
+
 #[cfg(test)]
 fn latest(note: &str) -> Vec<Value> {
     latest_pairs(note)
         .into_iter()
-        .map(|(source, text)| json!({"source": source, "text": text}))
+        .map(|(source, text)| {
+            let outcome = parse_outcome(&source, &text);
+            json!({"source": source, "outcome": outcome, "text": text})
+        })
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use super::latest;
+    use super::{latest, parse_outcome, source_and_outcome};
 
     #[test]
     fn each_says_what_it_said_last() {
@@ -156,8 +199,48 @@ mod tests {
         let got = latest(note);
         assert_eq!(got.len(), 2, "{got:?}");
         assert_eq!(got[0]["source"], "lint");
+        assert_eq!(got[0]["outcome"], "ok");
         assert_eq!(got[1]["text"], "tests: pass");
+        assert_eq!(got[1]["outcome"], "pass");
         assert_eq!(latest("hello")[0]["source"], "");
+        assert!(latest("hello")[0]["outcome"].is_null());
+    }
+
+    #[test]
+    fn outcome_parses_structured_header_tokens_without_guessing_prose() {
+        assert_eq!(parse_outcome("tests", "tests: pass"), Some("pass"));
+        assert_eq!(
+            parse_outcome("tests", "tests: pass (core, cli)"),
+            Some("pass")
+        );
+        assert_eq!(
+            parse_outcome(
+                "tests",
+                "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）"
+            ),
+            Some("flaky")
+        );
+        assert_eq!(
+            parse_outcome("tests", "tests: fail\n- all：失败\nculprit: abcdef0"),
+            Some("fail")
+        );
+        assert_eq!(parse_outcome("tests", "tests：FAIL"), Some("fail"));
+        assert_eq!(parse_outcome("lint", "lint: ok"), Some("ok"));
+        assert_eq!(parse_outcome("lint", "lint: fail\n- unused"), Some("fail"));
+
+        // Unsourced notes, partial word prefixes, and prose are never guessed.
+        assert_eq!(parse_outcome("", "fail"), None);
+        assert_eq!(parse_outcome("tests", "tests: passing"), None);
+        assert_eq!(
+            parse_outcome("tests", "tests: 时好时坏（不怪任何落地）"),
+            None
+        );
+        assert_eq!(parse_outcome("deploy", "deploy: v1.0"), None);
+        assert_eq!(
+            source_and_outcome("tests: flaky（时好时坏，不怪任何落地）"),
+            (Some("tests"), Some("flaky"))
+        );
+        assert_eq!(source_and_outcome("plain note"), (None, None));
     }
 
     #[test]

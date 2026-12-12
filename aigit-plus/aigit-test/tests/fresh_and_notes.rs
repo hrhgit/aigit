@@ -110,16 +110,33 @@ fn fresh_reruns_without_the_cache_and_the_note_follows_the_result() {
     assert_eq!(parsed.outcome, aigit_plugin_kit::notes::TestsOutcome::Flaky);
     assert!(parsed.culprits.is_empty(), "{parsed:?}");
 
-    // `aigit status` summary line must agree with flaky (never show `tests: fail`).
-    let status_out = std::process::Command::new(common::aigit_bin())
-        .current_dir(lab.repo())
-        .args(["status", "--no-plugins"])
-        .output()
-        .unwrap();
-    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    // `aigit status` summary line on CURRENT main (`behind == 0`) agrees with flaky.
+    let status_text_now = status_text(&lab, &lab.repo());
     assert!(
-        status_text.contains("时好时坏") && !status_text.contains("tests: fail"),
-        "aigit status summary should match flaky conclusion:\n{status_text}"
+        status_text_now.contains("时好时坏") && !status_text_now.contains("tests: fail"),
+        "aigit status summary on current main should match flaky conclusion:\n{status_text_now}"
+    );
+
+    // Once main advances past the flaky commit (`behind > 0`), JSON keeps the
+    // structured `outcome: "flaky"`, while `aigit status` text stays quiet.
+    let _later = advance_untested_commits(&lab, 3);
+    let st_later = lab.aigit_ok(&lab.repo(), &["status", "--no-plugins"]);
+    let flaky_entry = st_later["main_note"]["latest"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["source"] == "tests")
+        .unwrap_or_else(|| panic!("missing tests source in main_note.latest: {st_later}"));
+    assert_eq!(flaky_entry["commit"], flaky_main.as_str(), "{st_later}");
+    assert_eq!(flaky_entry["behind"], 3, "{st_later}");
+    assert_eq!(flaky_entry["outcome"], "flaky", "{st_later}");
+    let status_text_later = status_text(&lab, &lab.repo());
+    assert!(
+        !status_text_later.contains("flaky")
+            && !status_text_later.contains("时好时坏")
+            && !status_text_later.contains("较早的主干提交")
+            && !status_text_later.contains(&flaky_main[..8]),
+        "older flaky note must not linger in aigit status text:\n{status_text_later}"
     );
 }
 
@@ -178,7 +195,8 @@ fn advance_untested_commits(lab: &Lab, count: usize) -> String {
 }
 
 /// 失败后又有一次通过（包含之后主干继续前进未测、以及别的插件挂说明）：
-/// `aigit status` 只显示最新测过的通过提交及未测提交数，不再显示更早的失败。
+/// `--json` 的 `main_note.latest` 保留最新测过的通过提交及未测数，
+/// 给人看的 `aigit status` 文字不再常驻较早提交上的 pass/ok，也绝不重提更早的失败。
 #[test]
 fn pass_after_fail_hides_earlier_failure_even_with_untested_commits_ahead() {
     let lab = Lab::new("pass-after-fail");
@@ -213,7 +231,8 @@ fn pass_after_fail_hides_earlier_failure_even_with_untested_commits_ahead() {
     );
 
     // 3. 主干往前走 3 个未测提交，且期间别的插件给中间提交挂了 lint: ok：
-    //    `aigit status` 只显示最新测过的 c_pass（之后还有 3 个提交没测），绝不提 c_fail。
+    //    `--json` 仍按来源保留 c_pass（behind=3, outcome=pass）与 c_mid，
+    //    但给人看的 `aigit status` 文字不再常驻较早提交上的 pass/ok，也绝不提 c_fail。
     let c_mid = advance_untested_commits(&lab, 2);
     lab.git(
         &lab.repo(),
@@ -230,6 +249,7 @@ fn pass_after_fail_hides_earlier_failure_even_with_untested_commits_ahead() {
         .unwrap_or_else(|| panic!("missing tests source in main_note.latest: {st}"));
     assert_eq!(tests_latest["commit"], c_pass.as_str(), "{st}");
     assert_eq!(tests_latest["behind"], 3, "{st}");
+    assert_eq!(tests_latest["outcome"], "pass", "{st}");
     assert!(
         tests_latest["text"]
             .as_str()
@@ -240,11 +260,11 @@ fn pass_after_fail_hides_earlier_failure_even_with_untested_commits_ahead() {
 
     let txt_lag = status_text(&lab, &w);
     assert!(
-        txt_lag.contains(&format!(
-            "最新测过的是较早的主干提交 {}（非当前主干，之后还有 3 个提交没测）：tests: pass",
-            &c_pass[..8]
-        )),
-        "expected latest tested pass with untested lag:\n{txt_lag}"
+        !txt_lag.contains(&c_pass[..8])
+            && !txt_lag.contains("tests: pass")
+            && !txt_lag.contains("lint: ok")
+            && !txt_lag.contains("较早的主干提交"),
+        "older pass/ok notes must not linger in status text:\n{txt_lag}"
     );
     assert!(
         !txt_lag.contains(&c_fail[..8]) && !txt_lag.contains("tests: fail"),

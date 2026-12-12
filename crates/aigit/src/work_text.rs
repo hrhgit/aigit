@@ -11,13 +11,25 @@ use std::collections::HashMap;
 fn is_tests_source(item: &Value, first_line: &str) -> bool {
     match item["source"].as_str() {
         Some(src) => src == "tests",
-        None => first_line.starts_with("tests:") || first_line.starts_with("tests："),
+        None => crate::notes::source_and_outcome(first_line).0 == Some("tests"),
     }
 }
 
-fn main_note_lines(note: &Value) -> Vec<String> {
-    let format_at = |is_tests: bool, behind: u64, commit: &str, said: &str| match (is_tests, behind)
-    {
+fn item_outcome<'a>(item: &'a Value, first_line: &str) -> Option<&'a str> {
+    if let Some(val) = item.get("outcome") {
+        return val.as_str();
+    }
+    crate::notes::source_and_outcome(first_line).1
+}
+
+/// Current main (`behind == 0`) shows every latest note; older commits
+/// (`behind > 0`) only stay visible when the structured conclusion is `fail`.
+fn show_main_note_item(behind: u64, outcome: Option<&str>) -> bool {
+    behind == 0 || outcome == Some("fail")
+}
+
+fn format_main_note_group(is_tests: bool, behind: u64, commit: &str, said: &str) -> String {
+    match (is_tests, behind) {
         (_, 0) => format!("主干 {commit} 上有说明：{said}"),
         (true, n) => format!(
             "最新测过的是较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交没测）：{said}"
@@ -25,7 +37,10 @@ fn main_note_lines(note: &Value) -> Vec<String> {
         (false, n) => format!(
             "较早的主干提交 {commit}（非当前主干，之后还有 {n} 个提交无新说明）上有说明：{said}"
         ),
-    };
+    }
+}
+
+fn main_note_lines(note: &Value) -> Vec<String> {
     let Some(text) = note["text"].as_str() else {
         return note["error"]
             .as_str()
@@ -34,43 +49,49 @@ fn main_note_lines(note: &Value) -> Vec<String> {
     };
     let fallback_commit = short(&note["commit"]);
     let fallback_behind = note["behind"].as_u64().unwrap_or(0);
-    let mut groups: Vec<(bool, u64, String, Vec<&str>)> = vec![];
-    for item in items(&note["latest"]) {
-        let Some(first) = item["text"].as_str().and_then(|t| t.lines().next()) else {
-            continue;
-        };
-        let commit = match item["commit"].as_str() {
-            Some(_) => short(&item["commit"]),
-            None => fallback_commit.clone(),
-        };
-        let behind = item["behind"].as_u64().unwrap_or(fallback_behind);
-        let tests_tag = behind > 0 && is_tests_source(item, first);
-        if let Some((_, _, _, list)) = groups
-            .iter_mut()
-            .find(|(t, b, c, _)| *t == tests_tag && *b == behind && *c == commit)
-        {
-            list.push(first);
-        } else {
-            groups.push((tests_tag, behind, commit, vec![first]));
+    if let Some(latest) = note["latest"].as_array().filter(|a| !a.is_empty()) {
+        let mut groups: Vec<(bool, u64, String, Vec<&str>)> = vec![];
+        for item in latest {
+            let Some(first) = item["text"].as_str().and_then(|t| t.lines().next()) else {
+                continue;
+            };
+            let behind = item["behind"].as_u64().unwrap_or(fallback_behind);
+            if !show_main_note_item(behind, item_outcome(item, first)) {
+                continue;
+            }
+            let commit = match item["commit"].as_str() {
+                Some(_) => short(&item["commit"]),
+                None => fallback_commit.clone(),
+            };
+            let tests_tag = behind > 0 && is_tests_source(item, first);
+            if let Some((_, _, _, list)) = groups
+                .iter_mut()
+                .find(|(t, b, c, _)| *t == tests_tag && *b == behind && *c == commit)
+            {
+                list.push(first);
+            } else {
+                groups.push((tests_tag, behind, commit, vec![first]));
+            }
         }
+        return groups
+            .into_iter()
+            .map(|(is_tests, behind, commit, list)| {
+                format_main_note_group(is_tests, behind, &commit, &list.join("；"))
+            })
+            .collect();
     }
-    if groups.is_empty() {
-        let first = text.lines().next().unwrap_or("");
-        let tests_tag =
-            fallback_behind > 0 && (first.starts_with("tests:") || first.starts_with("tests："));
-        return vec![format_at(
-            tests_tag,
-            fallback_behind,
-            &fallback_commit,
-            first,
-        )];
+    let first = text.lines().next().unwrap_or("");
+    let (source, outcome) = crate::notes::source_and_outcome(first);
+    if !show_main_note_item(fallback_behind, outcome) {
+        return vec![];
     }
-    groups
-        .into_iter()
-        .map(|(is_tests, behind, commit, list)| {
-            format_at(is_tests, behind, &commit, &list.join("；"))
-        })
-        .collect()
+    let tests_tag = fallback_behind > 0 && source == Some("tests");
+    vec![format_main_note_group(
+        tests_tag,
+        fallback_behind,
+        &fallback_commit,
+        first,
+    )]
 }
 
 fn idle_last_landed_line(r: &Value) -> Option<String> {
@@ -476,87 +497,69 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn main_note_lines_distinguish_tests_lag_other_sources_and_current_main() {
-        let older_tests = json!({
-            "commit": "1111111100000000",
-            "behind": 20,
-            "text": "tests: fail\n- all：失败",
-            "latest": [
-                {
-                    "source": "tests",
-                    "commit": "1111111100000000",
-                    "behind": 20,
-                    "text": "tests: fail\n- all：失败"
-                }
-            ]
+    fn main_note_lines_filter_older_non_fail_and_show_current_or_older_fail() {
+        let older_tests_fail = json!({
+            "commit": "1111111100000000", "behind": 20, "text": "tests: fail\n- all：失败",
+            "latest": [{"source": "tests", "outcome": "fail", "commit": "1111111100000000", "behind": 20, "text": "tests: fail\n- all：失败"}]
         });
         assert_eq!(
-            main_note_lines(&older_tests),
+            main_note_lines(&older_tests_fail),
             vec![
                 "最新测过的是较早的主干提交 11111111（非当前主干，之后还有 20 个提交没测）：tests: fail"
             ]
         );
 
-        let mixed_same_older = json!({
-            "commit": "2222222200000000",
-            "behind": 5,
-            "text": "tests: pass\n\nlint: ok",
+        let older_flaky = json!({
+            "commit": "aaaa111100000000", "behind": 8,
+            "text": "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）",
+            "latest": [{"source": "tests", "outcome": "flaky", "commit": "aaaa111100000000", "behind": 8, "text": "tests: flaky（时好时坏，不怪任何落地）\n- all：时好时坏（不怪任何落地）"}]
+        });
+        assert!(main_note_lines(&older_flaky).is_empty());
+
+        let mixed_older_non_fail = json!({
+            "commit": "2222222200000000", "behind": 5, "text": "tests: pass\n\nlint: ok",
             "latest": [
-                {
-                    "source": "tests",
-                    "commit": "2222222200000000",
-                    "behind": 5,
-                    "text": "tests: pass"
-                },
-                {
-                    "source": "lint",
-                    "commit": "2222222200000000",
-                    "behind": 5,
-                    "text": "lint: ok"
-                }
+                {"source": "tests", "outcome": "pass", "commit": "2222222200000000", "behind": 5, "text": "tests: pass"},
+                {"source": "lint", "outcome": "ok", "commit": "2222222200000000", "behind": 5, "text": "lint: ok"}
+            ]
+        });
+        assert!(main_note_lines(&mixed_older_non_fail).is_empty());
+
+        let mixed_older_one_fail = json!({
+            "commit": "2222222200000000", "behind": 5, "text": "tests: pass\n\nlint: fail",
+            "latest": [
+                {"source": "tests", "outcome": "pass", "commit": "2222222200000000", "behind": 5, "text": "tests: pass"},
+                {"source": "lint", "outcome": "fail", "commit": "2222222200000000", "behind": 5, "text": "lint: fail"}
             ]
         });
         assert_eq!(
-            main_note_lines(&mixed_same_older),
+            main_note_lines(&mixed_older_one_fail),
             vec![
-                "最新测过的是较早的主干提交 22222222（非当前主干，之后还有 5 个提交没测）：tests: pass",
-                "较早的主干提交 22222222（非当前主干，之后还有 5 个提交无新说明）上有说明：lint: ok",
+                "较早的主干提交 22222222（非当前主干，之后还有 5 个提交无新说明）上有说明：lint: fail"
             ]
         );
 
         let current_both = json!({
-            "commit": "3333333300000000",
-            "behind": 0,
-            "text": "lint: ok\n\ntests: pass",
+            "commit": "3333333300000000", "behind": 0, "text": "lint: ok\n\ntests: flaky（时好时坏，不怪任何落地）",
             "latest": [
-                {
-                    "source": "lint",
-                    "commit": "3333333300000000",
-                    "behind": 0,
-                    "text": "lint: ok"
-                },
-                {
-                    "source": "tests",
-                    "commit": "3333333300000000",
-                    "behind": 0,
-                    "text": "tests: pass"
-                }
+                {"source": "lint", "outcome": "ok", "commit": "3333333300000000", "behind": 0, "text": "lint: ok"},
+                {"source": "tests", "outcome": "flaky", "commit": "3333333300000000", "behind": 0, "text": "tests: flaky（时好时坏，不怪任何落地）"}
             ]
         });
         assert_eq!(
             main_note_lines(&current_both),
-            vec!["主干 33333333 上有说明：lint: ok；tests: pass"]
+            vec!["主干 33333333 上有说明：lint: ok；tests: flaky（时好时坏，不怪任何落地）"]
         );
 
-        let fallback_tests = json!({
-            "commit": "4444444400000000",
-            "behind": 3,
-            "text": "tests: pass"
-        });
+        let fallback_pass =
+            json!({"commit": "4444444400000000", "behind": 3, "text": "tests: pass"});
+        assert!(main_note_lines(&fallback_pass).is_empty());
+        let fallback_fail =
+            json!({"commit": "4444444400000000", "behind": 3, "text": "tests: fail"});
         assert_eq!(
-            main_note_lines(&fallback_tests),
+            main_note_lines(&fallback_fail),
             vec![
-                "最新测过的是较早的主干提交 44444444（非当前主干，之后还有 3 个提交没测）：tests: pass"
+                "最新测过的是较早的主干提交 44444444（非当前主干，之后还有 3 个提交没测）：tests: fail"
             ]
         );
     }
