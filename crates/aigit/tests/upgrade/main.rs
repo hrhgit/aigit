@@ -146,10 +146,17 @@ fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
             obj.insert("workdir".into(), json!(wd.replace(root, "<ROOT>")));
         }
         if is_f2 {
+            assert_eq!(obj.remove("catch_up_blocked"), Some(json!([])));
+            assert_eq!(obj.remove("catch_up_blocked_conflict"), Some(json!(false)));
+            assert_eq!(
+                obj.remove("catch_up_blocked_uncommitted"),
+                Some(json!(false))
+            );
             assert_eq!(obj.remove("caught_up_steps"), Some(json!([])));
             assert_eq!(obj.remove("caught_up_step_list"), Some(json!([])));
             assert!(obj.remove("missed_landing").is_some());
             assert_eq!(obj.remove("reverted_skipped"), Some(json!(0)));
+            assert_eq!(obj.remove("reverted_superseded"), Some(json!(0)));
             assert_eq!(obj.remove("unfinished_write"), Some(json!(false)));
             assert_eq!(
                 obj.remove("unpublished"),
@@ -171,6 +178,36 @@ fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
             && let Some(q) = st.remove("queue")
         {
             st.insert("queue".into(), norm_entry(q, is_f2));
+        }
+    }
+    v
+}
+
+/// Allowed format 1 -> format 3 `ls --json` diff: `close_reason` added in uxcli
+/// (verified `null` on open changes and non-empty string on closed changes before stripping).
+fn norm_ls(mut v: Value) -> Value {
+    if let Some(arr) = v.get_mut("changes").and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let is_open = obj.get("state").and_then(Value::as_str) == Some("open");
+            let reason = obj.remove("close_reason");
+            if is_open {
+                assert_eq!(
+                    reason,
+                    Some(Value::Null),
+                    "open change close_reason: {obj:?}"
+                );
+            } else {
+                assert!(
+                    reason
+                        .as_ref()
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()),
+                    "closed change close_reason: {obj:?}"
+                );
+            }
         }
     }
     v
@@ -443,7 +480,7 @@ fn upgrade_outputs_match_format_1_snapshots() {
         .as_array_mut()
         .unwrap()
         .retain(|c| c["id"] != fx.meta["c2"]);
-    assert_eq!(fx.lab.quiet(&repo, &["ls"]), expected_open);
+    assert_eq!(norm_ls(fx.lab.quiet(&repo, &["ls"])), expected_open);
     let mut expected_all = fx.expected("ls_all.json");
     let reopened = expected_all["changes"]
         .as_array_mut()
@@ -452,7 +489,7 @@ fn upgrade_outputs_match_format_1_snapshots() {
         .find(|c| c["id"] == fx.meta["c2"])
         .unwrap();
     reopened["state"] = json!("closed");
-    assert_eq!(fx.lab.quiet(&repo, &["ls", "--all"]), expected_all);
+    assert_eq!(norm_ls(fx.lab.quiet(&repo, &["ls", "--all"])), expected_all);
     for (key, file, attached) in [
         ("c1", "show_landed.json", false),
         ("c2", "show_reverted.json", false),

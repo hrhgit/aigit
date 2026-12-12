@@ -45,12 +45,37 @@ fn without_ids(text: &str) -> String {
             run.push(c);
             continue;
         }
-        out += if run.len() >= 12 { "<id>" } else { &run };
+        let short_marker_id = run.len() == 8 && out.ends_with('(') && c == ')';
+        out += if run.len() >= 12 || short_marker_id {
+            "<id>"
+        } else {
+            &run
+        };
         run.clear();
         out.push(c);
     }
     out.pop();
     out
+}
+
+/// Scrub blob hashes of files whose working content carries a commit-id conflict marker.
+fn scrub_conflict_blob(ls_files: &str, path: &str) -> String {
+    let suffix = format!("\t{path}");
+    ls_files
+        .lines()
+        .map(|line| {
+            if line.ends_with(&suffix) {
+                let mut parts = line.splitn(3, ' ');
+                if let (Some(mode), Some(_oid), Some(rest)) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    return format!("{mode} <id> {rest}");
+                }
+            }
+            line.to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// What can be seen of a directory: its files, git's index, the
@@ -75,7 +100,12 @@ fn look(lab: &Lab, dir: &Path, step: &str) -> String {
             .output()
             .unwrap();
         assert!(out.status.success());
-        seen.push(String::from_utf8_lossy(&out.stdout).into_owned());
+        let own_ls = String::from_utf8_lossy(&out.stdout).into_owned();
+        seen.push(if step == "conflict" {
+            scrub_conflict_blob(&own_ls, "f.txt")
+        } else {
+            own_ls
+        });
     }
     let history = ["log", "--graph", "--format=%T %s%n%b", "HEAD"];
     seen.push(without_ids(&lab.git(dir, &history)));
