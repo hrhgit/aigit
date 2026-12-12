@@ -1,8 +1,10 @@
 //! 一轮：按次序协调 问/指纹 -> 拉（主干、本机现状单、对端现状单）-> 主干 -> 本机改动 ->
 //! 三步推 -> 别的机器的改动 -> 每日清扫。
 
+pub use crate::round_outcome::{RoundOpts, RoundOutcome};
+
 use crate::config::Config;
-use crate::identity::{self, SelfSync};
+use crate::identity::{self, SelfManifestState, SelfSync};
 use crate::own::{self, OwnPlan};
 use crate::peer_sync::{self, PeerSyncOutcome};
 use crate::refs;
@@ -13,7 +15,7 @@ use crate::sweep;
 use crate::theirs::{self, TheirsResult};
 use crate::trunk::{self, Relation};
 use crate::{CenterConn, MainInfo, Repo, Result, now};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -21,81 +23,6 @@ use std::time::Instant;
 pub const EXPIRE_CHECK_INTERVAL_SECS: i64 = 3600;
 /// 远端孤儿引用清扫间隔（秒）：每天一次。
 pub const SWEEP_INTERVAL_SECS: i64 = 86_400;
-
-/// 一轮的运行选项。
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RoundOpts {
-    /// 是否遵守 `aigit-multi.pushInterval`（常驻循环开，手动 `--once` 和 `install` 关）。
-    pub respect_push_interval: bool,
-    /// 强制跳过开头指纹空转快路径。
-    pub force_full: bool,
-    /// 允许远端本机现状单是已注销时写出更大 `seq` 接回来（`install` 传 `true`）。
-    pub allow_rejoin: bool,
-    /// 允许远端本机现状单 `site` 不同时按新 `site` 覆盖（`install --moved` 传 `true`）。
-    pub allow_moved: bool,
-}
-
-/// 一轮结束后的摘要（`aigit multi run --once --json` 的唯一输出形状）。
-#[derive(Debug, Clone, Default)]
-pub struct RoundOutcome {
-    pub noop: bool,
-    pub pushed_main: bool,
-    pub pushed_manifest: bool,
-    pub pushed_versions: usize,
-    pub deleted_refs: usize,
-    pub push_deferred: bool,
-    pub trunk_relation: Option<Relation>,
-    pub remote_machines: usize,
-    pub received: usize,
-    pub closed: usize,
-    pub waiting: usize,
-    pub swept_refs: usize,
-    pub ms: u64,
-    /// 本轮开头读到的本机事件序号（供常驻循环推进游标，不吞并发事件）。
-    pub start_event: i64,
-    /// 本轮是否真正尝试了推送（供常驻循环同步试推时间）。
-    pub attempted_push: bool,
-}
-
-impl RoundOutcome {
-    pub fn to_json(&self) -> Value {
-        json!({
-            "ok": true,
-            "noop": self.noop,
-            "pushed_main": self.pushed_main,
-            "pushed_manifest": self.pushed_manifest,
-            "pushed_versions": self.pushed_versions,
-            "deleted_refs": self.deleted_refs,
-            "push_deferred": self.push_deferred,
-            "trunk_relation": self.trunk_relation.map(Relation::as_str),
-            "remote_machines": self.remote_machines,
-            "received": self.received,
-            "closed": self.closed,
-            "waiting": self.waiting,
-            "swept_refs": self.swept_refs,
-            "ms": self.ms,
-        })
-    }
-
-    pub fn render_text(&self) -> String {
-        if self.noop {
-            format!("aigit-multi：没有变化（{} ms）", self.ms)
-        } else {
-            format!(
-                "aigit-multi：完成一轮（{} ms；推主干={}、推现状单={}、推版本={}、删引用={}、收={}、关={}、等主干={}、清扫={}）",
-                self.ms,
-                if self.pushed_main { "是" } else { "否" },
-                if self.pushed_manifest { "是" } else { "否" },
-                self.pushed_versions,
-                self.deleted_refs,
-                self.received,
-                self.closed,
-                self.waiting,
-                self.swept_refs,
-            )
-        }
-    }
-}
 
 struct RoundCtx<'a> {
     repo: &'a Repo,
@@ -211,28 +138,55 @@ fn run_active_steps(
     // 2. 拉共有主干、本机现状单和对端现状单（拉入 seen 校验后才收下）。
     let (shared_main, self_sync, peer_sync) = step2_fetch(ctx, st)?;
 
-    // 3. 主干这一步（这一轮只做 None / Ahead 往后推）。
-    let rel = trunk::relation(ctx.repo, &ctx.main_info.main, shared_main.as_deref())?;
-    let trunk_push = trunk::plan_push(&ctx.main_info.main, &ctx.main_info.branch, rel);
+    // 3. 主干这一步（改写检查、落后快进、分叉合并或抢输让路）。
+    let self_manifest = self_sync.as_ref().and_then(|s| match &s.state {
+        SelfManifestState::Own(m) => Some(m),
+        _ => None,
+    });
+    let machine_name = ctx.cfg.effective_machine_name(&ctx.main_info.machine);
+    let trunk_step = trunk::prepare_step(
+        ctx.repo,
+        center,
+        ctx.remote_name,
+        ctx.main_info,
+        &machine_name,
+        shared_main.as_deref(),
+        st,
+        self_manifest,
+    )?;
+    if let Some((kind, text)) = &trunk_step.alarm {
+        st.set_trunk_alarm(ctx.remote_name, kind, text.clone(), ctx.started_at);
+    } else {
+        st.clear_trunk_alarm(ctx.remote_name);
+    }
+    let mut cur_main = trunk_step.local_main.clone();
+    let mut synced_shared = trunk_step.synced_shared.clone();
+    if let Some(ss) = &synced_shared {
+        st.set_synced_shared(ctx.remote_name, ss.clone());
+    }
 
     // 4. 本机的改动（versions 开着才做）。
     let (own_plan, open_cache) = step4_own(
         ctx,
         center,
+        &cur_main,
         shared_main.as_deref(),
+        synced_shared.as_deref(),
         self_sync.as_ref(),
         opts,
         st,
     )?;
 
-    // 5. 三步推（加 -> 换单 -> 删；遵守 pushInterval）。
+    // 5. 三步推（加 -> 换单 -> 删；遵守 pushInterval；合并提交推成后再 advance）。
     let prev_push_attempt = st.last_push_attempt_at;
     let push_res = round_push::execute(
         ctx.repo,
         ctx.cfg,
         ctx.remote_name,
+        center,
         ctx.main_info,
-        trunk_push,
+        &cur_main,
+        trunk_step.push,
         &own_plan,
         st,
         opts.respect_push_interval,
@@ -240,14 +194,25 @@ fn run_active_steps(
         ctx.started,
     )?;
     let attempted_push = st.last_push_attempt_at != prev_push_attempt;
-    let final_rel = push_res.updated_relation.unwrap_or(rel);
+    if let Some(m) = &push_res.new_local_main {
+        cur_main = m.clone();
+    }
+    if let Some(ss) = &push_res.new_synced_shared {
+        synced_shared = Some(ss.clone());
+    }
+    if let Some(ss) = &synced_shared {
+        st.set_synced_shared(ctx.remote_name, ss.clone());
+    }
+    let final_rel = push_res.updated_relation.unwrap_or(trunk_step.relation);
+    let trunk_needs_retry = trunk_step.needs_retry || push_res.trunk_needs_retry;
 
     if ctx.cfg.versions && !push_res.deferred {
         st.last_expire_check_at = Some(ctx.started_at);
     }
 
     // 6. 别的机器的改动（versions 开着才做；按机器隔离，单台出错记警报不挡别的）。
-    let theirs_res = step6_theirs(ctx, center, open_cache, &peer_sync, st)?;
+    let theirs_open = (!push_res.advanced_main).then_some(open_cache).flatten();
+    let theirs_res = step6_theirs(ctx, center, &cur_main, theirs_open, &peer_sync, st)?;
 
     // 7. 每日孤儿引用清扫（versions 开着、本轮没延推、到点或 state.json 丢失时执行）。
     let swept_refs = step7_sweep(ctx, center, &own_plan, &push_res, st)?;
@@ -255,6 +220,9 @@ fn run_active_steps(
     finish_round(
         ctx,
         final_rel,
+        trunk_step.advanced_main || push_res.advanced_main,
+        trunk_step.yielded,
+        trunk_needs_retry,
         &push_res,
         attempted_push,
         peer_sync.peer_errors,
@@ -352,10 +320,13 @@ fn step2_fetch(
     Ok((shared_main, Some(self_sync), peer_sync))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step4_own(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
+    local_main: &str,
     shared_main: Option<&str>,
+    synced_shared: Option<&str>,
     self_sync: Option<&SelfSync>,
     opts: RoundOpts,
     st: &mut State,
@@ -370,8 +341,10 @@ fn step4_own(
         ctx.remote_name,
         center,
         ctx.main_info,
+        local_main,
         &open,
         shared_main,
+        synced_shared,
         self_sync,
         opts.allow_rejoin,
         opts.allow_moved,
@@ -394,6 +367,7 @@ fn step4_own(
 fn step6_theirs(
     ctx: &RoundCtx<'_>,
     center: &mut CenterConn,
+    local_main: &str,
     open_cache: Option<Vec<Value>>,
     peer_sync: &PeerSyncOutcome,
     st: &mut State,
@@ -407,7 +381,7 @@ fn step6_theirs(
     };
     let targets = select_theirs_targets(
         &ctx.main_info.machine,
-        &ctx.main_info.main,
+        local_main,
         ctx.remote_refs,
         peer_sync,
         st,
@@ -417,7 +391,7 @@ fn step6_theirs(
         ctx.remote_name,
         center,
         &ctx.main_info.machine,
-        &ctx.main_info.main,
+        local_main,
         &open,
         &targets,
         &peer_sync.accepted,
@@ -506,6 +480,9 @@ fn step7_sweep(
 fn finish_round(
     ctx: &RoundCtx<'_>,
     rel: Relation,
+    advanced_main: bool,
+    yielded: bool,
+    trunk_needs_retry: bool,
     push_res: &Step5Outcome,
     attempted_push: bool,
     mut peer_errors: Vec<PeerError>,
@@ -527,8 +504,8 @@ fn finish_round(
     }
     peer_errors.extend(theirs_res.peer_errors);
 
-    // 只有这一轮完整做完（无延推、无对端报错）才把开头算的指纹记下。
-    if !push_res.deferred && peer_errors.is_empty() {
+    // 只有这一轮完整做完（无延推、无对端报错、主干无待续步）才把开头算的指纹记下。
+    if !push_res.deferred && peer_errors.is_empty() && !trunk_needs_retry {
         st.fingerprint = Some(ctx.fingerprint.clone());
     } else {
         st.fingerprint = None;
@@ -541,6 +518,9 @@ fn finish_round(
     Ok(RoundOutcome {
         noop: false,
         pushed_main: push_res.pushed_main,
+        advanced_main,
+        merged_main: push_res.merged_main,
+        yielded,
         pushed_manifest: push_res.pushed_manifest,
         pushed_versions: push_res.pushed_versions,
         deleted_refs: push_res.deleted_refs,

@@ -38,7 +38,7 @@
 - **常驻循环**：只有一处算“下次何时醒”，间隔不低于 `pollInterval`，任何出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；有出错或欠着的推送（`push_deferred`）时不因 `idleExit` 退出；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；中心流断了退避重开；发现不再登记或 `aigit-multi.remote` 没了即退出。
 - **`<数据目录>/multi/` 目录**（`uninstall` 全删）：`daemon.lock`、`round.lock`、`state.json`、`daemon.log`（超过 1 MiB 原地截掉前半）。
 
-`state.json` 只有 8 个字段，全部丢了也不影响正确性：
+`state.json` 保存 10 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
 
 | 字段 | 记什么 | 丢了会怎样 |
 |---|---|---|
@@ -50,6 +50,8 @@
 | `push_deferred` | 上一轮是否有被节流延后的推送 | 下一轮按指纹重算，有待推项仍会照常推 |
 | `last_expire_check_at` | 上次检查 `keepDays` 过期的时间 | 下一轮立刻检查一次过期 |
 | `last_sweep_at` | 上次清扫孤儿引用的时间 | 下一轮立刻清扫一次 |
+| `synced_shared` | 按远端记下上次合上共有主干的提交号 | 回退到远端本机现状单；两处都没有才退回 `merge-base`（此时认不出刚发生的强推） |
+| `trunk_alarm` | 主干停下时挂出的 `main_conflict`/`remote_rewritten` 警报 | 下一轮重新核对并挂回 |
 
 ## 配置
 
@@ -64,7 +66,8 @@
 | `aigit-multi.idleExit` | 本机多少秒无事件自动退出（有错或欠推时不退）；`0` 不退 | `600` | 已做 |
 | `aigit-multi.keepDays` | 落过地版本进共有主干后再留几天；`0` 表示进了共有主干就不留 | `14` | 已做 |
 | `aigit-multi.staleDays` | 机器多少天没来标 `stale: true`；`0` 关闭标记 | `30` | 已做 |
-| `aigit-multi.also` / `alarmAfter` | 只拉来源 / 落地未进共有主干报警秒数 | 无 / `600` | 还没做 |
+| `aigit-multi.alarmAfter` | 远端连得上时，本机落地多少秒还没进共有主干才报 `not_shared`；`0` 关闭 | `600` | 已做 |
+| `aigit-multi.also` | 只拉来源（不止一个远端） | 无 | 还没做 |
 
 ## 状态与 `--json`
 
@@ -74,7 +77,8 @@
 {"ok": true, "installed": true, "remote": "origin", "versions": true, "running": false,
  "last_round": {"remote": "origin", "at": 0, "ms": 0, "ok": true, "error": null},
  "offline_since": null,
- "trunk": {"local": "<提交>", "shared": "<提交或 null>", "relation": "same", "unshared_landings": 0},
+ "trunk": {"local": "<提交>", "shared": "<提交或 null>", "synced_shared": "<提交或 null>",
+           "relation": "same", "unshared_landings": 0, "pending_yield_rollbacks": []},
  "machines": [{"machine": "…", "name": "…", "site": "…", "self": false, "written": 0, "seq": 0,
                "changes": 0, "stale": false, "forgotten": false, "missing_on_remote": false}],
  "waiting": [{"change": "…", "machine": "…", "commit": "…", "base": "…"}],
@@ -99,6 +103,8 @@
 | `config` | 运行中读配置失败（留用旧配置） | 修好 git 里的 `aigit-multi.*` | 已做 |
 | `peer_error` | 某台对端现状单或版本处理失败（已隔离不挡别台） | 查看该机现状单与改动 | 已做 |
 | `unrelated` | `install` 时主干无共同提交（安装出错码） | 人工决定留哪边 | 已做（安装报错） |
-| `main_conflict` / `not_shared` | 主干手动提交冲突 / 落地久未进共有主干 | `trunk.md` | 还没做 |
+| `main_conflict` | 分叉冲突且本机主干段含第三类提交（手工提交、人工撤回等） | 在检出 `main` 的目录里 `git revert <提交>` | 已做 |
+| `remote_rewritten` | 拉下的共有主干不是 `synced_shared` 的后代（远端被强推改写） | 还没定，先别动远端，叫负责人看 | 已做 |
+| `not_shared` | 远端连得上且本机落地超过 `aigit-multi.alarmAfter` 未进共有主干 | 查看 `aigit multi status` 或跑 `aigit multi run --once` | 已做 |
 
 不报警的：断网（写 `offline_since`）、主干因别人先推被拒（落后/分叉）、`waiting`、`stale`。

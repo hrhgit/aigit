@@ -3,7 +3,7 @@
 
 pub use crate::status_render::render;
 
-use crate::alarms;
+use crate::alarms::{self, UnsharedInfo};
 use crate::config::Config;
 use crate::landed;
 use crate::manifest::{self, ParsedManifest};
@@ -11,6 +11,7 @@ use crate::refs;
 use crate::state::{LastRound, State};
 use crate::theirs;
 use crate::trunk::{self, Relation};
+use crate::trunk_segment;
 use crate::{CenterConn, MainInfo, Repo, Result, now};
 use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
@@ -39,8 +40,10 @@ fn collect_uninstalled(
         Ok(info) => Some(json!({
             "local": info.main,
             "shared": Value::Null,
+            "synced_shared": Value::Null,
             "relation": Relation::None.as_str(),
             "unshared_landings": 0,
+            "pending_yield_rollbacks": [],
         })),
         Err(e) if e.code == "not_initialized" => None,
         Err(e) => return Err(e),
@@ -94,7 +97,7 @@ fn collect_installed(
     let shared_ref = refs::local_shared_main_ref(remote_name, &main_info.branch);
     let shared_main = repo.read_ref(&shared_ref)?;
     let rel = trunk::relation(repo, &main_info.main, shared_main.as_deref())?;
-    let unshared_count = landed::compute(
+    let landed_calc = landed::compute(
         repo,
         &mut center,
         &main_info.machine,
@@ -103,10 +106,31 @@ fn collect_installed(
         cfg.keep_days,
         now_secs,
         true,
-    )?
-    .unshared_count;
+    )?;
 
     let view = collect_versions_view(repo, cfg, remote_name, &mut center, &main_info, now_secs)?;
+    let self_manifest = view.accepted.get(&main_info.machine).and_then(|p| match p {
+        ParsedManifest::Active(m) => Some(m),
+        _ => None,
+    });
+    let synced_shared = trunk::resolve_synced_shared(
+        repo,
+        remote_name,
+        state,
+        self_manifest,
+        &main_info.main,
+        shared_main.as_deref(),
+    )?;
+    let pending_yield = if main_info.wanted > 0 {
+        trunk_segment::pending_yield_rollbacks(&mut center, &main_info.machine, true)?
+    } else {
+        Vec::new()
+    };
+    let pending_yield_json: Vec<Value> = pending_yield
+        .iter()
+        .map(trunk_segment::PendingYieldRollback::to_json)
+        .collect();
+
     let alarm_list = alarms::compute(
         remote_name,
         cfg.versions,
@@ -117,6 +141,11 @@ fn collect_installed(
         &view.corrupt_accepted,
         &view.seen_machines,
         state,
+        UnsharedInfo {
+            count: landed_calc.unshared_count,
+            oldest_at: landed_calc.oldest_unshared_at,
+            alarm_after: cfg.alarm_after,
+        },
         now_secs,
     );
     let alarms_json: Vec<Value> = alarm_list.iter().map(alarms::Alarm::to_json).collect();
@@ -132,8 +161,10 @@ fn collect_installed(
         "trunk": {
             "local": main_info.main,
             "shared": shared_main,
+            "synced_shared": synced_shared,
             "relation": rel.as_str(),
-            "unshared_landings": unshared_count,
+            "unshared_landings": landed_calc.unshared_count,
+            "pending_yield_rollbacks": pending_yield_json,
         },
         "machines": view.machines,
         "waiting": view.waiting,

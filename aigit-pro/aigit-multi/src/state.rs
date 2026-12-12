@@ -1,6 +1,7 @@
-//! `<数据目录>/multi/state.json`：仅保存 8 个可随时丢弃重算的运行记录。
+//! `<数据目录>/multi/state.json`：可随时丢弃重算的运行记录。
 //!
-//! 丢掉这份文件不影响下一轮正确性：下一轮会跳过空转快路径，重做一轮并重写它。
+//! 丢掉这份文件不影响主干与版本正确性；唯一特例是 `synced_shared` 丢了会回退到远端本机现状单，
+//! 若两处都没有则退到 `merge-base`（此时认不出刚发生过的强推改写）。
 
 use crate::Result;
 use aigit_plugin_kit::fsutil;
@@ -60,7 +61,16 @@ pub struct AppliedPeer {
     pub complete: bool,
 }
 
-/// `<数据目录>/multi/state.json` 的全部 8 个字段（不含能从本机抄本现算的冗余缓存）。
+/// 主干这一步停下时记下的阻断警报（`main_conflict` 或 `remote_rewritten`；版本照推照收）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrunkAlarm {
+    pub remote: String,
+    pub kind: String,
+    pub text: String,
+    pub since: i64,
+}
+
+/// `<数据目录>/multi/state.json` 的运行记录（不含能从本机抄本现算的冗余缓存）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct State {
     /// 上一次完整一轮开头读到的输入指纹。
@@ -87,6 +97,12 @@ pub struct State {
     /// 上次清扫远端孤儿引用的时间（Unix 秒；每天一次，空转的轮不动它）。
     #[serde(default)]
     pub last_sweep_at: Option<i64>,
+    /// 按远端名记下上次合上共有主干的提交号（认强推改写用）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub synced_shared: BTreeMap<String, String>,
+    /// 主干这一步停下时挂出的警报（`main_conflict` / `remote_rewritten`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trunk_alarm: Option<TrunkAlarm>,
 }
 
 impl State {
@@ -166,6 +182,42 @@ impl State {
             prev.error_since.or(Some(prev.at))
         } else {
             None
+        }
+    }
+
+    pub fn synced_shared_for(&self, remote: &str) -> Option<&str> {
+        self.synced_shared.get(remote).map(String::as_str)
+    }
+
+    pub fn set_synced_shared(&mut self, remote: &str, commit: String) {
+        self.synced_shared.insert(remote.to_string(), commit);
+    }
+
+    pub fn trunk_alarm_for(&self, remote: &str) -> Option<&TrunkAlarm> {
+        self.trunk_alarm.as_ref().filter(|a| a.remote == remote)
+    }
+
+    pub fn set_trunk_alarm(&mut self, remote: &str, kind: &str, text: String, at: i64) {
+        let since = self
+            .trunk_alarm
+            .as_ref()
+            .filter(|a| a.remote == remote && a.kind == kind)
+            .map_or(at, |a| a.since);
+        self.trunk_alarm = Some(TrunkAlarm {
+            remote: remote.to_string(),
+            kind: kind.to_string(),
+            text,
+            since,
+        });
+    }
+
+    pub fn clear_trunk_alarm(&mut self, remote: &str) {
+        if self
+            .trunk_alarm
+            .as_ref()
+            .is_some_and(|a| a.remote == remote)
+        {
+            self.trunk_alarm = None;
         }
     }
 }

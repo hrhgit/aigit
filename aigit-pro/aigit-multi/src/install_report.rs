@@ -133,10 +133,9 @@ pub(crate) fn render_install_text(
     }
     match rel {
         Relation::Behind => lines
-            .push("主干状态：本机落后于共有主干，这一版的同步程序还不会合并；版本照常同步".into()),
-        Relation::Diverged => lines.push(
-            "主干状态：本机与共有主干已分叉，这一版的同步程序还不会合并；版本照常同步".into(),
-        ),
+            .push("主干状态：本机在后，尚未合上共有主干（可运行 aigit multi status 查看）".into()),
+        Relation::Diverged => lines
+            .push("主干状态：与共有主干分叉，尚未合上（可运行 aigit multi status 查看）".into()),
         _ => {}
     }
     if !effective_versions {

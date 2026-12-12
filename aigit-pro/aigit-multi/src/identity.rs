@@ -237,6 +237,7 @@ mod tests {
             written: 100,
             seq: 10,
             main: "0000".into(),
+            synced_shared: None,
             merge_rules: "1111".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),

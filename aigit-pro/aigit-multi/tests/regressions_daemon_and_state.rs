@@ -367,10 +367,10 @@ fn f20_waiting_change_recovers_after_versions_toggle_and_main_advance() {
     a.install_origin();
     b.install_origin();
 
+    // 甲落地 shared.txt 并基于 L1 发新版 c2；乙在 main 上手工冲突提交使乙暂不合主干 -> c2 停在 waiting=1。
     let w1 = a.connect("w1");
-    a.write(&w1, "m.txt", "main step\n");
+    a.write(&w1, "shared.txt", "alpha step\nbase line 2\n");
     a.land(&w1);
-    let l1 = a.main_commit();
     let w2 = a.connect("w2");
     a.write(&w2, "after.txt", "on l1\n");
     let c2 = a.publish(&w2)["status"]["change"]["id"]
@@ -379,15 +379,17 @@ fn f20_waiting_change_recovers_after_versions_toggle_and_main_advance() {
         .to_string();
     a.run_once_ok();
 
-    // 乙收到 c2 时基线 L1 未到 -> waiting=1。
+    let manual_sha =
+        b.manual_commit_on_main("shared.txt", "beta manual\nbase line 2\n", "b manual");
     let rb1 = b.run_once_ok();
     assert_eq!(rb1["waiting"], 1);
     assert!(!b.open_changes().iter().any(|x| x["id"] == c2));
 
-    // 乙切 versions=false、主干推进到 L1 并跑一轮，再切回 versions=true。
+    // 乙切 versions=false，撤掉手工冲突提交并跑一轮使主干合上 L1，再切回 versions=true。
     b.config("aigit-multi.versions", "false");
-    b.inner
-        .git(b.repo(), &["update-ref", "refs/aigit/main", &l1]);
+    b.inner.git(b.repo(), &["revert", "--no-edit", &manual_sha]);
+    let rev_sha = b.inner.git(b.repo(), &["rev-parse", "HEAD"]);
+    b.request(&json!({"op": "advance", "commit": rev_sha}));
     b.run_once_ok();
     b.config("aigit-multi.versions", "true");
 
@@ -544,7 +546,7 @@ fn f27_f29_f32_corrupt_peer_isolated_remote_switch_and_waiting_cleanup() {
     // 4. waiting 改动在对端关闭后，本机暂存引用被清理干净。
     a.config("aigit-multi.remote", "origin");
     let w1 = g.connect("w1");
-    g.write(&w1, "m.txt", "g main\n");
+    g.write(&w1, "shared.txt", "g main\nbase line 2\n");
     g.land(&w1);
     let w2 = g.connect("w2");
     g.write(&w2, "wait.txt", "waiting\n");
@@ -553,6 +555,7 @@ fn f27_f29_f32_corrupt_peer_isolated_remote_switch_and_waiting_cleanup() {
         .unwrap()
         .to_string();
     g.run_once_ok();
+    a.manual_commit_on_main("shared.txt", "a manual\nbase line 2\n", "a manual");
     a.run_once_ok();
     let st_prefix = format!("refs/aigit/remote/origin/v/{cw}/");
     assert!(

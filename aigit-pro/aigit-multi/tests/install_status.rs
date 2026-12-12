@@ -319,6 +319,8 @@ fn invalid_config_fails_with_config_error_code() {
         ("aigit-multi.idleExit", "abc"),
         ("aigit-multi.keepDays", "-7"),
         ("aigit-multi.staleDays", "30d"),
+        ("aigit-multi.alarmAfter", "-1"),
+        ("aigit-multi.alarmAfter", "10m"),
     ] {
         a.config(key, val);
         let r = a.multi(&["status", "--json"]);
@@ -464,6 +466,7 @@ fn assert_usage_doc_matches(hook_added: &BTreeSet<String>) {
         "aigit-multi.idleExit",
         "aigit-multi.keepDays",
         "aigit-multi.staleDays",
+        "aigit-multi.alarmAfter",
     ] {
         assert!(usage.contains(key), "docs/multi/usage.md missing {key}");
     }

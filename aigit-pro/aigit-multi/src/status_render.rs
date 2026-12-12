@@ -40,8 +40,25 @@ pub fn render(report: &Value) -> String {
     if let Some(trunk) = report["trunk"].as_object() {
         let local = short_id(trunk["local"].as_str().unwrap_or(""));
         let shared = trunk["shared"].as_str().map(short_id).unwrap_or("<无>");
-        let rel = trunk["relation"].as_str().unwrap_or("");
-        lines.push(format!("主干：本机 {local}，共有 {shared}（{rel}）"));
+        let synced = trunk["synced_shared"]
+            .as_str()
+            .map(short_id)
+            .unwrap_or("<无>");
+        let rel = relation_label(trunk["relation"].as_str().unwrap_or(""));
+        lines.push(format!(
+            "主干：本机 {local}，共有 {shared}（{rel}），上次合上 {synced}"
+        ));
+        if let Some(pending) = trunk["pending_yield_rollbacks"].as_array()
+            && !pending.is_empty()
+        {
+            lines.push(format!("排着的让路退回（{} 条）：", pending.len()));
+            for item in pending {
+                let entry = item["entry"].as_i64().unwrap_or(0);
+                let to = short_id(item["to"].as_str().unwrap_or(""));
+                let st = item["state"].as_str().unwrap_or("");
+                lines.push(format!("  - 条目 #{entry}（退回到 {to}，{st}）"));
+            }
+        }
     }
 
     render_machines_section(report, now_secs, &mut lines);
@@ -83,15 +100,32 @@ fn render_headline(report: &Value, now_secs: i64) -> String {
         parts.push(format!("本机有 {unshared} 次落地还没进共有主干"));
     }
     match report["trunk"]["relation"].as_str() {
-        Some("behind") => parts.push("主干落后，这一版的同步程序还不会合".to_string()),
-        Some("diverged") => parts.push("主干分叉，这一版的同步程序还不会合".to_string()),
+        Some("behind") => parts.push("主干本机在后".to_string()),
+        Some("diverged") => parts.push("主干分叉".to_string()),
         _ => {}
+    }
+    let pending_n = report["trunk"]["pending_yield_rollbacks"]
+        .as_array()
+        .map_or(0, Vec::len);
+    if pending_n > 0 {
+        parts.push(format!("有 {pending_n} 条让路退回正在排队"));
     }
     let waiting_n = report["waiting"].as_array().map_or(0, Vec::len);
     if waiting_n > 0 {
         parts.push(format!("{waiting_n} 个别的机器的改动在等主干"));
     }
     parts.join("；")
+}
+
+fn relation_label(rel: &str) -> &str {
+    match rel {
+        "same" => "一样",
+        "ahead" => "本机在前",
+        "behind" => "本机在后",
+        "diverged" => "分叉",
+        "none" => "远端暂无主干",
+        other => other,
+    }
 }
 
 fn render_machines_section(report: &Value, now_secs: i64, lines: &mut Vec<String>) {

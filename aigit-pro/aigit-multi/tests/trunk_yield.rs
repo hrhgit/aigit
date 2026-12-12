@@ -1,0 +1,421 @@
+//! 端到端场景 3：抢输让路（单笔冲突 + aigit-agent 通知、多笔只退到最早冲突落地、两步退到 merge-base）。
+
+mod common;
+use common::{Cluster, MULTI, Machine, wait_for};
+use serde_json::{Value, json};
+use std::fs;
+use std::path::Path;
+
+fn agent_bin() -> std::path::PathBuf {
+    aigit_plugin_kit::testing::build_bin(Path::new(MULTI), "aigit-agent", "aigit-agent")
+}
+
+fn run_agent_hook(m: &Machine, agent: &Path, event: &str, payload: &Value) -> Value {
+    let aigit_exe = m.inner.aigit.to_string_lossy().into_owned();
+    let out = m.inner.exec(
+        agent,
+        m.repo(),
+        &["hook", "claude", event],
+        &[("AIGIT_EXE", aigit_exe.as_str())],
+        Some(payload.to_string().as_bytes()),
+    );
+    assert_eq!(out.code, 0, "hook {event}: {} {}", out.out, out.err);
+    let trimmed = out.out.trim();
+    if trimmed.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(trimmed).expect("hook output JSON")
+    }
+}
+
+/// 场景 3：甲乙断开各落改同一行；后推的乙自动让路退回（带 `Aigit-Multi-Yield`），
+/// 最终主干一致且保留甲的内容；乙的 `aigit-agent` 照平常转述撤回说明一次。
+#[test]
+fn scenario3_yield_rollback_converges_and_notifies_aigit_agent() {
+    let agent = agent_bin();
+    let cluster = Cluster::new("s3-yield-agent", &["alpha", "beta"]);
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    b.inner.link_bin(&agent, "aigit-agent");
+
+    a.install_origin();
+
+    // 在乙上安装 aigit-agent，使撤回事件照平常送给写它的目录。
+    let inst_agent = b.inner.aigit_plain(
+        b.repo(),
+        &["agent", "install", "--json"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(
+        inst_agent.code, 0,
+        "agent install: {} {}",
+        inst_agent.out, inst_agent.err
+    );
+    b.config("aigit-agent.turnEndWait", "30");
+
+    let wa = a.connect("wa");
+    let wb = b.connect("wb");
+
+    // 乙断开时开启 agent 会话、改 shared.txt 并经回合结束落地。
+    let beta_landing =
+        land_via_agent_session(b, &agent, &wb, "s-beta", "beta line 1\nbase line 2\n");
+
+    // 甲同时改了 shared.txt 同一行并先推上共有主干。
+    a.write(&wa, "shared.txt", "alpha winner\nbase line 2\n");
+    a.land(&wa);
+    assert_eq!(a.run_once_ok()["pushed_main"], true);
+
+    // 乙接入远端（install 的第一轮同步发现分叉冲突 -> 自动排入让路退回，不等它落）。
+    b.install_origin();
+    b.config("aigit-multi.idleExit", "1");
+
+    // 核验：在合并进共有主干之前，aigit status 的 reverted[] 能看到刚退回的 beta_landing。
+    let st_after_yield = b
+        .inner
+        .aigit_raw(&wb, &["status"], &[("AIGIT_NO_RUNNER", "1")], None);
+    assert_eq!(st_after_yield.code, 0, "{}", st_after_yield.err);
+    assert!(
+        st_after_yield.json["reverted"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|r| r["landing"] == beta_landing)),
+        "reverted after yield before merge: {}",
+        st_after_yield.json
+    );
+
+    // 投递事件（aigit-agent 收到 reverted 事件记下撤回附注；同时 aigit-multi on-event 可能已拉起后台完成合并）。
+    wait_for("aigit plugin run delivers revert", || {
+        let out = b.inner.aigit_raw(
+            b.repo(),
+            &["plugin", "run"],
+            &[("AIGIT_NO_RUNNER", "1")],
+            None,
+        );
+        out.code == 0 && out.json["running"] == false
+    });
+
+    // 确保乙合并进共有主干并让甲跟上，检查两台主干一致、保留甲内容与带 Aigit-Multi-Yield 的历史。
+    let rb2 = b.run_once_ok();
+    assert_eq!(rb2["trunk_relation"], "same", "{rb2}");
+    a.run_once_ok();
+    let final_main = a.main_commit();
+    assert_yield_history_and_contents(a, b, &cluster, &final_main, &beta_landing);
+
+    // 工作目录跟上主干，验证 aigit-agent 在 status 和 Stop hook 中照平常转述撤回说明一次。
+    b.sync_workdir(&wb);
+    assert_eq!(
+        fs::read_to_string(wb.join("shared.txt")).unwrap(),
+        "alpha winner\nbase line 2\n"
+    );
+    assert_agent_delivered_yield_revert_once(b, &agent, &wb, "s-beta", &beta_landing);
+}
+
+fn land_via_agent_session(
+    m: &Machine,
+    agent: &Path,
+    wt: &Path,
+    session_id: &str,
+    content: &str,
+) -> String {
+    run_agent_hook(
+        m,
+        agent,
+        "SessionStart",
+        &json!({
+            "cwd": wt,
+            "session_id": session_id,
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+        }),
+    );
+    m.write(wt, "shared.txt", content);
+    run_agent_hook(
+        m,
+        agent,
+        "PostToolUse",
+        &json!({
+            "cwd": wt,
+            "session_id": session_id,
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Edit",
+            "tool_input": {"file_path": wt.join("shared.txt")},
+        }),
+    );
+    let stop_land = run_agent_hook(
+        m,
+        agent,
+        "Stop",
+        &json!({
+            "cwd": wt,
+            "session_id": session_id,
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "background_tasks": [],
+        }),
+    );
+    assert!(stop_land.is_null(), "clean land stop: {stop_land}");
+    m.sync_workdir(wt);
+    let landing = m.main_commit();
+    assert_eq!(
+        m.inner
+            .git(m.repo(), &["show", &format!("{landing}:shared.txt")]),
+        content.trim_end_matches('\n')
+    );
+    landing
+}
+
+fn assert_yield_history_and_contents(
+    a: &Machine,
+    b: &Machine,
+    cluster: &Cluster,
+    final_main: &str,
+    beta_landing: &str,
+) {
+    assert_eq!(b.main_commit(), final_main);
+    assert_eq!(
+        cluster
+            .remote_refs()
+            .get("refs/heads/main")
+            .map(String::as_str),
+        Some(final_main)
+    );
+    let log_all = b
+        .inner
+        .git(b.repo(), &["log", "--format=%B%x1e", final_main]);
+    let yield_marker = format!("Aigit-Multi-Yield: {}", b.machine_id());
+    let yield_msg = log_all
+        .split('\x1e')
+        .find(|m| m.contains(&yield_marker))
+        .unwrap_or_else(|| panic!("missing {yield_marker} in history:\n{log_all}"));
+    assert!(
+        yield_msg.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）"),
+        "{yield_msg}"
+    );
+    assert!(yield_msg.contains("Aigit-Rollback:"), "{yield_msg}");
+    assert!(
+        yield_msg.contains(&format!("Aigit-Revert: {beta_landing}")),
+        "{yield_msg}"
+    );
+    for m in [a, b] {
+        assert_eq!(
+            m.inner
+                .git(m.repo(), &["show", &format!("{final_main}:shared.txt")]),
+            "alpha winner\nbase line 2"
+        );
+    }
+    assert_eq!(
+        b.inner
+            .git(b.repo(), &["show", &format!("{beta_landing}:shared.txt")]),
+        "beta line 1\nbase line 2"
+    );
+}
+
+fn assert_agent_delivered_yield_revert_once(
+    b: &Machine,
+    agent: &Path,
+    wb: &Path,
+    session_id: &str,
+    beta_landing: &str,
+) {
+    let agent_st = b.inner.aigit_plain(
+        wb,
+        &["agent", "status", "--json"],
+        &[("AIGIT_NO_RUNNER", "1")],
+        None,
+    );
+    assert_eq!(
+        agent_st.code, 0,
+        "agent status: {} {}",
+        agent_st.out, agent_st.err
+    );
+    let held = agent_st.json["held"].as_array().expect("held array");
+    assert!(
+        held.iter().any(|n| {
+            let txt = n["text"].as_str().unwrap_or("");
+            txt.contains("被撤回了")
+                && txt.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）")
+                && txt.contains(&format!("git show {beta_landing}"))
+        }),
+        "expected yield revert notice in aigit agent status held={held:?}"
+    );
+    assert_eq!(agent_st.json["alarms"], json!([]));
+
+    let stop_after = run_agent_hook(
+        b,
+        agent,
+        "Stop",
+        &json!({
+            "cwd": wb,
+            "session_id": session_id,
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "background_tasks": [],
+        }),
+    );
+    let said = stop_after["reason"]
+        .as_str()
+        .or(stop_after["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or("");
+    assert!(said.contains("被撤回了"), "{stop_after}");
+    assert!(
+        said.contains("让路：和共有主干上先到的落地改了同一处（shared.txt）"),
+        "{stop_after}"
+    );
+    assert!(
+        said.contains(&format!("git show {beta_landing}")),
+        "{stop_after}"
+    );
+    let stop_again = run_agent_hook(
+        b,
+        agent,
+        "Stop",
+        &json!({
+            "cwd": wb,
+            "session_id": session_id,
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "background_tasks": [],
+        }),
+    );
+    assert!(
+        stop_again.is_null(),
+        "must not repeat revert notice: {stop_again}"
+    );
+}
+
+/// 场景 3 补充：本机连续落 3 笔（L1 不冲突、L2 改冲突文件、L3 压在后面），
+/// 抢输只退到 L2 的父提交（L1），保留 L1 并入共有主干，仅撤下 L2 和 L3。
+#[test]
+fn scenario3_partial_yield_keeps_earlier_non_conflicting_landing() {
+    let cluster = Cluster::new("s3-partial", &["alpha", "beta"]);
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
+
+    let wa = a.connect("wa");
+    a.write(&wa, "shared.txt", "alpha shared\nbase line 2\n");
+    a.land(&wa);
+    a.run_once_ok();
+
+    let wb = b.connect("wb");
+    b.write(&wb, "keep.txt", "must stay\n");
+    b.land(&wb);
+    let l1_keep = b.main_commit();
+
+    b.write(&wb, "shared.txt", "beta conflict\nbase line 2\n");
+    b.land(&wb);
+    let l2_conflict = b.main_commit();
+
+    b.write(&wb, "drop.txt", "after conflict\n");
+    b.land(&wb);
+    let l3_after = b.main_commit();
+
+    let rb1 = b.run_once_ok();
+    assert_eq!(rb1["yielded"], true, "{rb1}");
+    let rb_commit = b.main_commit();
+    let rb_msg = b
+        .inner
+        .git(b.repo(), &["show", "-s", "--format=%B", &rb_commit]);
+    assert!(
+        rb_msg.contains(&format!("Aigit-Rollback: {l1_keep}")),
+        "{rb_msg}"
+    );
+    assert!(
+        rb_msg.contains(&format!("Aigit-Revert: {l2_conflict}")),
+        "{rb_msg}"
+    );
+    assert!(
+        rb_msg.contains(&format!("Aigit-Revert: {l3_after}")),
+        "{rb_msg}"
+    );
+    assert!(
+        !rb_msg.contains(&format!("Aigit-Revert: {l1_keep}")),
+        "{rb_msg}"
+    );
+
+    let rb2 = b.run_once_ok();
+    assert_eq!(rb2["merged_main"], true, "{rb2}");
+    a.run_once_ok();
+
+    let final_main = a.main_commit();
+    assert_eq!(b.main_commit(), final_main);
+    assert_eq!(
+        a.inner
+            .git(a.repo(), &["show", &format!("{final_main}:keep.txt")]),
+        "must stay"
+    );
+    assert_eq!(
+        a.inner
+            .git(a.repo(), &["show", &format!("{final_main}:shared.txt")]),
+        "alpha shared\nbase line 2"
+    );
+    assert_ne!(
+        a.inner
+            .git_try(
+                a.repo(),
+                &["cat-file", "-e", &format!("{final_main}:drop.txt")]
+            )
+            .code,
+        0,
+        "drop.txt must have been rolled back"
+    );
+}
+
+/// 场景 3 补充：第一轮只退到 L1 后若共有主干又在 L1 改的文件上新增冲突，
+/// 第二轮自动直接退到 merge-base，第三轮干净合入。
+#[test]
+fn scenario3_second_conflict_falls_back_to_merge_base() {
+    let cluster = Cluster::new("s3-fallback-base", &["alpha", "beta"]);
+    let (a, b) = (&cluster.machines[0], &cluster.machines[1]);
+    a.install_origin();
+    b.install_origin();
+    let merge_base = a.main_commit();
+
+    let wa = a.connect("wa");
+    a.write(&wa, "shared.txt", "alpha shared\nbase line 2\n");
+    a.land(&wa);
+    a.run_once_ok();
+
+    let wb = b.connect("wb");
+    b.write(&wb, "README.md", "# beta readme\nline2\nline3\n");
+    b.land(&wb);
+    let l1_readme = b.main_commit();
+
+    b.write(&wb, "shared.txt", "beta shared\nbase line 2\n");
+    b.land(&wb);
+
+    // 乙第 1 轮只退到 l1_readme（因为此时共有主干只改了 shared.txt）。
+    assert_eq!(b.run_once_ok()["yielded"], true);
+    let r1 = b.main_commit();
+    assert!(
+        b.inner
+            .git(b.repo(), &["show", "-s", "--format=%B", &r1])
+            .contains(&format!("Aigit-Rollback: {l1_readme}"))
+    );
+
+    // 在乙第 2 轮之前，甲又落了一个改 README.md 的提交上共有主干。
+    a.write(&wa, "README.md", "# alpha readme\nline2\nline3\n");
+    a.land(&wa);
+    a.run_once_ok();
+
+    // 乙第 2 轮看到本机段已有本机让路退回且依然冲突 -> 直接退到 merge_base。
+    assert_eq!(b.run_once_ok()["yielded"], true);
+    let r2 = b.main_commit();
+    assert!(
+        b.inner
+            .git(b.repo(), &["show", "-s", "--format=%B", &r2])
+            .contains(&format!("Aigit-Rollback: {merge_base}"))
+    );
+
+    // 乙第 3 轮干净合入共有主干。
+    let rb3 = b.run_once_ok();
+    assert_eq!(rb3["merged_main"], true, "{rb3}");
+    a.run_once_ok();
+    assert_eq!(a.main_commit(), b.main_commit());
+    assert_eq!(
+        b.inner.git(
+            b.repo(),
+            &["show", &format!("{}:README.md", b.main_commit())]
+        ),
+        "# alpha readme\nline2\nline3"
+    );
+}

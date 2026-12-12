@@ -16,12 +16,16 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct LandedCalc {
     pub entries: BTreeMap<String, LandedEntry>,
     pub unshared_count: usize,
+    /// 最早一笔尚未进共有主干的本机有效落地的提交时间（Unix 秒；用于 `alarmAfter` 判定）。
+    pub oldest_unshared_at: Option<i64>,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 struct LandingCandidates {
     /// `landing_commit_sha -> change_id`（保持去重）。
     by_commit: BTreeMap<String, String>,
+    /// `landing_commit_sha -> commit_time`（Unix 秒）。
+    commit_times: BTreeMap<String, i64>,
     /// 属于第 1 段（尚未进入 `shared_main`）的落地提交号。
     unshared_shas: BTreeSet<String>,
 }
@@ -97,6 +101,12 @@ pub fn compute(
         }
         if !reverted && (shared_main.is_none() || cands.unshared_shas.contains(&landing_sha)) {
             out.unshared_count += 1;
+            if let Some(&ts) = cands.commit_times.get(&landing_sha) {
+                out.oldest_unshared_at = Some(match out.oldest_unshared_at {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
         }
         out.entries.insert(
             landing_sha,
@@ -219,6 +229,7 @@ fn record_commit_and_side_branch(
         && !cid.is_empty()
     {
         cands.by_commit.entry(c.sha.clone()).or_insert(cid);
+        cands.commit_times.entry(c.sha.clone()).or_insert(c.time);
         if unshared {
             cands.unshared_shas.insert(c.sha.clone());
         }
@@ -254,6 +265,7 @@ fn record_commit_and_side_branch(
                 && !cid.is_empty()
             {
                 cands.by_commit.entry(sha.to_string()).or_insert(cid);
+                cands.commit_times.entry(sha.to_string()).or_insert(c.time);
                 if unshared {
                     cands.unshared_shas.insert(sha.to_string());
                 }

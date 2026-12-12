@@ -27,6 +27,8 @@ pub struct OwnPlan {
     pub add_version_ops: Vec<PushOp>,
     /// 推第 2 步：带条件替换的本机新现状单。
     pub pending_manifest: Option<PendingManifest>,
+    /// 若内容原与远端一致但第 1 步推进了主干或 `synced_shared`，用它直接补换现状单。
+    pub fallback_manifest: Option<PendingManifest>,
     /// 推第 3 步：上一份在远端、新一份不再需要的本机版本引用（已核对归属本机）。
     pub delete_version_ops: Vec<PushOp>,
     /// 推完之后本机远端现状单所列的版本引用集合（供每日清扫保留）。
@@ -49,8 +51,10 @@ pub fn plan(
     remote_name: &str,
     center: &mut CenterConn,
     main_info: &MainInfo,
+    local_main: &str,
     open_changes: &[Value],
     shared_main: Option<&str>,
+    synced_shared: Option<&str>,
     self_sync: &SelfSync,
     allow_rejoin: bool,
     allow_moved: bool,
@@ -72,7 +76,7 @@ pub fn plan(
         repo,
         center,
         &main_info.machine,
-        &main_info.main,
+        local_main,
         shared_main,
         cfg.keep_days,
         now_secs,
@@ -86,7 +90,8 @@ pub fn plan(
         site: repo.site(),
         written: now_secs,
         seq: manifest::next_seq(now_secs, self_sync.prev_seq),
-        main: main_info.main.clone(),
+        main: local_main.to_string(),
+        synced_shared: synced_shared.map(str::to_string),
         merge_rules: main_info.merge_rules.clone(),
         changes,
         landed: landed_calc.entries,
@@ -98,6 +103,10 @@ pub fn plan(
         && rm.same_content(&desired)
     {
         return Ok(OwnPlan {
+            fallback_manifest: Some(PendingManifest {
+                manifest: desired,
+                lease,
+            }),
             current_remote_refs: desired_refs,
             ..OwnPlan::default()
         });
@@ -117,6 +126,7 @@ pub fn plan(
             manifest: desired,
             lease,
         }),
+        fallback_manifest: None,
         delete_version_ops,
         current_remote_refs: desired_refs,
     })

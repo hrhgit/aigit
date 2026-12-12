@@ -16,6 +16,8 @@ pub const DEFAULT_IDLE_EXIT: u64 = 600;
 pub const DEFAULT_KEEP_DAYS: u64 = 14;
 /// 默认一台机器多少天没来在状态里标为过期（0 是不标过期）。
 pub const DEFAULT_STALE_DAYS: u64 = 30;
+/// 默认远端连得上时，本机落地多少秒还没进共有主干才报警（0 是不报警）。
+pub const DEFAULT_ALARM_AFTER: u64 = 600;
 
 /// 读取的 `aigit-multi.*` 配置（附带 `aigit.machineName`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +31,7 @@ pub struct Config {
     pub idle_exit: u64,
     pub keep_days: u64,
     pub stale_days: u64,
+    pub alarm_after: u64,
     /// `aigit.machineName`（随同一条 `git config --get-regexp` 顺带读出）。
     pub machine_name: Option<String>,
 }
@@ -44,6 +47,7 @@ impl Default for Config {
             idle_exit: DEFAULT_IDLE_EXIT,
             keep_days: DEFAULT_KEEP_DAYS,
             stale_days: DEFAULT_STALE_DAYS,
+            alarm_after: DEFAULT_ALARM_AFTER,
             machine_name: None,
         }
     }
@@ -95,6 +99,7 @@ impl Config {
         let mut idle_val: Option<Option<&str>> = None;
         let mut keep_val: Option<Option<&str>> = None;
         let mut stale_val: Option<Option<&str>> = None;
+        let mut alarm_after_val: Option<Option<&str>> = None;
         let mut machine_name: Option<String> = None;
 
         for (key, val) in pairs {
@@ -106,6 +111,7 @@ impl Config {
                 "aigit-multi.idleexit" => idle_val = Some(val.as_deref()),
                 "aigit-multi.keepdays" => keep_val = Some(val.as_deref()),
                 "aigit-multi.staledays" => stale_val = Some(val.as_deref()),
+                "aigit-multi.alarmafter" => alarm_after_val = Some(val.as_deref()),
                 "aigit.machinename" => {
                     machine_name = val
                         .as_deref()
@@ -154,6 +160,14 @@ impl Config {
             )?,
             None => DEFAULT_STALE_DAYS,
         };
+        let alarm_after = match alarm_after_val {
+            Some(v) => parse_u64(
+                "aigit-multi.alarmAfter",
+                v,
+                "需要非负整数秒（0 表示不报警）",
+            )?,
+            None => DEFAULT_ALARM_AFTER,
+        };
 
         Ok(Self {
             remote,
@@ -164,6 +178,7 @@ impl Config {
             idle_exit,
             keep_days,
             stale_days,
+            alarm_after,
             machine_name,
         })
     }
@@ -289,6 +304,7 @@ mod tests {
             ("aigit-multi.idleexit", Some("0")),
             ("aigit-multi.keepdays", Some("7")),
             ("aigit-multi.staledays", Some("60")),
+            ("aigit-multi.alarmafter", Some("120")),
             ("aigit-multi.futurekey", Some("ignored")),
         ]))
         .unwrap();
@@ -300,6 +316,7 @@ mod tests {
         assert_eq!(cfg.idle_exit, 0);
         assert_eq!(cfg.keep_days, 7);
         assert_eq!(cfg.stale_days, 60);
+        assert_eq!(cfg.alarm_after, 120);
     }
 
     #[test]
@@ -315,6 +332,9 @@ mod tests {
             ("aigit-multi.idleExit", Some("-10")),
             ("aigit-multi.keepDays", Some("14d")),
             ("aigit-multi.staleDays", None),
+            ("aigit-multi.alarmAfter", Some("-5")),
+            ("aigit-multi.alarmAfter", Some("10m")),
+            ("aigit-multi.alarmAfter", None),
         ] {
             let err = Config::from_pairs(&pairs(&[(k, v)])).unwrap_err();
             assert_eq!(err.code, "config", "{k}={v:?}: {err}");

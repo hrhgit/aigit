@@ -86,6 +86,8 @@ pub struct Manifest {
     pub written: i64,
     pub seq: i64,
     pub main: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synced_shared: Option<String>,
     pub merge_rules: String,
     #[serde(default)]
     pub changes: BTreeMap<String, ChangeEntry>,
@@ -101,6 +103,7 @@ impl Manifest {
             && self.name == other.name
             && self.site == other.site
             && self.main == other.main
+            && self.synced_shared == other.synced_shared
             && self.merge_rules == other.merge_rules
             && self.changes == other.changes
             && self.landed == other.landed
@@ -330,6 +333,7 @@ mod tests {
             written: 1_700_000_000,
             seq,
             main: "0000".into(),
+            synced_shared: Some("0000".into()),
             merge_rules: "0123456789abcdef".into(),
             changes,
             landed,

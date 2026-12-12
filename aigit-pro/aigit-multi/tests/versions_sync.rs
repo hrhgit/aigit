@@ -98,6 +98,14 @@ fn waiting_for_base_when_remote_landed_and_continued() {
     a.install_origin();
     b.install_origin();
 
+    // 乙先落地并推进共有主干，甲在 main 上手工提交冲突改动（触发 main_conflict），
+    // 使甲主干暂未进共有主干而版本照推；随后甲在本地落地并基于本地主干发新版 c2。
+    let wb = b.connect("wb");
+    b.write(&wb, "shared.txt", "beta shared\nbase line 2\n");
+    b.land(&wb);
+    b.run_once_ok();
+
+    a.manual_commit_on_main("shared.txt", "alpha manual\nbase line 2\n", "alpha manual");
     let wa = a.connect("wa");
     a.write(&wa, "a_file.txt", "first landing\n");
     a.land(&wa);
@@ -112,7 +120,7 @@ fn waiting_for_base_when_remote_landed_and_continued() {
         .to_string();
 
     let ra = a.run_once_ok();
-    assert_eq!(ra["pushed_main"], true);
+    assert_eq!(ra["pushed_main"], false);
     let rb = b.run_once_ok();
     assert_eq!(rb["waiting"], 1);
 
@@ -122,13 +130,8 @@ fn waiting_for_base_when_remote_landed_and_continued() {
 
     let st = b.status_json();
     assert!(st.get("summary").is_none(), "summary removed: {st}");
-    assert_eq!(st["trunk"]["relation"], "behind");
+    assert_eq!(st["trunk"]["relation"], "same");
     assert_eq!(st["alarms"], json!([]));
-    let text = aigit_multi::status::render(&st);
-    assert!(
-        text.contains("主干落后，这一版的同步程序还不会合"),
-        "{text}"
-    );
 
     let waiting = st["waiting"].as_array().unwrap();
     assert_eq!(waiting.len(), 1, "waiting={waiting:?}");
@@ -286,12 +289,14 @@ fn change_with_unshared_landing_is_not_closed_on_other_machine() {
     assert!(b.open_changes().iter().any(|c| c["id"] == c3));
 
     let wb = b.connect("wb");
-    b.write(&wb, "b_only.txt", "beta main\n");
+    b.write(&wb, "shared.txt", "beta main\nbase line 2\n");
     b.land(&wb);
     b.run_once_ok();
 
+    // 甲先落地 c3（版本仍是 v3），再在 main 上做冲突手工提交，使甲主干停在分叉态但现状单照推。
     a.land(&wa3);
     let landing_sha = a.main_commit();
+    a.manual_commit_on_main("shared.txt", "alpha manual\nbase line 2\n", "alpha manual");
     a.run_once_ok();
 
     // 核验甲的远端现状单确实把 c3 记在 landed（而不是 changes），且乙不会关掉 c3。
@@ -303,8 +308,16 @@ fn change_with_unshared_landing_is_not_closed_on_other_machine() {
     let st_a = a.status_json();
     assert_eq!(st_a["trunk"]["relation"], "diverged");
     assert_eq!(st_a["trunk"]["unshared_landings"], 1);
-    assert_eq!(st_a["alarms"], json!([]));
-    assert!(aigit_multi::status::render(&st_a).contains("主干分叉，这一版的同步程序还不会合"));
+    assert!(
+        st_a["alarms"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["kind"] == "main_conflict"),
+        "alarms={}",
+        st_a["alarms"]
+    );
+    assert!(aigit_multi::status::render(&st_a).contains("分叉"));
 
     let rb = b.run_once_ok();
     assert_eq!(rb["noop"], false);

@@ -19,6 +19,7 @@ pub mod remote;
 mod remote_fault;
 pub mod remote_parse;
 pub mod round;
+mod round_outcome;
 pub mod round_push;
 pub mod state;
 pub mod status;
@@ -27,6 +28,7 @@ pub mod sweep;
 pub mod theirs;
 pub mod theirs_receive;
 pub mod trunk;
+pub mod trunk_segment;
 pub mod uninstall;
 
 pub use aigit_plugin_kit::aigit::Point;
@@ -218,14 +220,69 @@ impl Repo {
         }
     }
 
-    /// 判断两个提交是否有共同祖先：退出码 0 有，1 无共同历史，其它是错。
-    pub fn merge_base_exists(&self, a: &str, b: &str) -> Result<bool> {
+    /// 返回两个提交的共同祖先；退出码 0 返回 `Some(sha)`，1 无共同历史返回 `None`，其它是错。
+    pub fn merge_base(&self, a: &str, b: &str) -> Result<Option<String>> {
         let out = self.run(&["merge-base", a, b])?;
         match out.code {
-            0 => Ok(true),
-            1 => Ok(false),
+            0 => {
+                let sha = out.text();
+                if sha.is_empty() {
+                    err("git", "git merge-base 返回空输出")
+                } else {
+                    Ok(Some(sha))
+                }
+            }
+            1 => Ok(None),
             _ => err("git", format!("git merge-base 失败：{}", out.stderr.trim())),
         }
+    }
+
+    /// 判断两个提交是否有共同祖先：退出码 0 有，1 无共同历史，其它是错。
+    pub fn merge_base_exists(&self, a: &str, b: &str) -> Result<bool> {
+        Ok(self.merge_base(a, b)?.is_some())
+    }
+
+    /// 读一个提交对象的树号。
+    pub fn tree_of(&self, commit: &str) -> Result<String> {
+        let spec = format!("{commit}^{{tree}}");
+        self.ok(&["rev-parse", "--verify", &spec])
+    }
+
+    /// 按内核约定解析本机提交身份 `(name, email)`（`aigit.name`/`user.name`、`aigit.email`/`user.email`）。
+    pub fn local_ident(&self) -> Result<(String, String)> {
+        let pairs = self.config_regexp_opt(r"^(aigit|user)\.(name|email)$")?;
+        let mut aigit_name: Option<String> = None;
+        let mut user_name: Option<String> = None;
+        let mut aigit_email: Option<String> = None;
+        let mut user_email: Option<String> = None;
+        for (k, v) in pairs {
+            let val = v
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+                .map(str::to_string);
+            match k.as_str() {
+                "aigit.name" => aigit_name = val,
+                "user.name" => user_name = val,
+                "aigit.email" => aigit_email = val,
+                "user.email" => user_email = val,
+                _ => {}
+            }
+        }
+        let name = aigit_name
+            .or(user_name)
+            .or_else(|| {
+                std::env::var("USER")
+                    .or_else(|_| std::env::var("USERNAME"))
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+            })
+            .unwrap_or_else(|| "aigit".to_string());
+        let email = aigit_email
+            .or(user_email)
+            .unwrap_or_else(|| format!("{name}@aigit.local"));
+        Ok((name, email))
     }
 
     /// 检查本地对象库里有没有这个提交对象（经 `cat-file --batch-check`，不把仓库错误折成 false）。
@@ -301,6 +358,7 @@ pub struct MainInfo {
     pub machine: String,
     pub merge_rules: String,
     pub last_event: i64,
+    pub wanted: i64,
 }
 
 /// 复用同一条 `aigit request --stream` 和本机中心来往；断流时按 kit 幂等规则自动重开一次。
@@ -389,12 +447,14 @@ impl CenterConn {
             .to_string();
         let merge_rules = ans["merge_rules"].as_str().unwrap_or("").to_string();
         let last_event = ans["last_event"].as_i64().unwrap_or(0);
+        let wanted = ans["wanted"].as_i64().unwrap_or(0);
         Ok(MainInfo {
             main,
             branch,
             machine,
             merge_rules,
             last_event,
+            wanted,
         })
     }
 

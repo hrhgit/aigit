@@ -222,6 +222,37 @@ impl Machine {
         self.inner.write(dir, rel, content);
     }
 
+    /// 在主检出 `main` 上做一次手工 git 提交，并经内核 `advance` 并入本机主干，返回该提交号。
+    pub fn manual_commit_on_main(&self, rel: &str, content: &str, msg: &str) -> String {
+        self.inner.write(&self.inner.repo, rel, content);
+        self.inner.git(&self.inner.repo, &["add", rel]);
+        self.inner
+            .git(&self.inner.repo, &["commit", "-q", "-m", msg]);
+        let sha = self.inner.git(&self.inner.repo, &["rev-parse", "HEAD"]);
+        let adv = self.request(&serde_json::json!({
+            "op": "advance",
+            "commit": sha,
+        }));
+        assert_eq!(adv["ok"], true, "advance manual commit: {adv}");
+        sha
+    }
+
+    /// 运行一次 `aigit queue run` 与 `aigit sync` 让指定工作目录跟上主干。
+    pub fn sync_workdir(&self, wt: &Path) {
+        let env = [("AIGIT_NO_RUNNER", "1")];
+        let q = self
+            .inner
+            .aigit_raw(&self.inner.repo, &["queue", "run"], &env, None);
+        assert_eq!(
+            q.code, 0,
+            "{} queue run failed: {} {}",
+            self.name, q.out, q.err
+        );
+        let s = self.inner.aigit_raw(wt, &["sync"], &env, None);
+        assert_eq!(s.code, 0, "{} sync failed: {} {}", self.name, s.out, s.err);
+        self.inner.settle();
+    }
+
     /// 跑 `aigit multi <args>`（不自动加 `--json`，不触发后台事件 runner）。
     pub fn multi(&self, args: &[&str]) -> Out {
         self.multi_env(args, &[])

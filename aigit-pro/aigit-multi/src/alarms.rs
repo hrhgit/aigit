@@ -6,10 +6,18 @@
 
 use crate::identity;
 use crate::manifest::ParsedManifest;
-use crate::short_id;
 use crate::state::State;
+use crate::{format_duration, short_id};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// 未进共有主干的本机落地汇总（供 `not_shared` 警报判定）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnsharedInfo {
+    pub count: usize,
+    pub oldest_at: Option<i64>,
+    pub alarm_after: u64,
+}
 
 /// 一条多机警报。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,10 +49,11 @@ pub fn compute(
     corrupt_accepted: &[(String, String)],
     seen_machines: &BTreeSet<String>,
     state: Option<&State>,
+    unshared: UnsharedInfo,
     now_secs: i64,
 ) -> Vec<Alarm> {
     let mut alarms = Vec::new();
-    push_state_alarms(remote, versions, state, now_secs, &mut alarms);
+    push_state_alarms(remote, versions, state, unshared, now_secs, &mut alarms);
     if !versions {
         return alarms;
     }
@@ -84,9 +93,27 @@ fn push_state_alarms(
     remote: &str,
     versions: bool,
     state: Option<&State>,
+    unshared: UnsharedInfo,
     now_secs: i64,
     alarms: &mut Vec<Alarm>,
 ) {
+    if let Some(ta) = state.and_then(|s| s.trunk_alarm_for(remote)) {
+        let kind = match ta.kind.as_str() {
+            "main_conflict" => Some("main_conflict"),
+            "remote_rewritten" => Some("remote_rewritten"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            alarms.push(Alarm {
+                kind,
+                text: ta.text.clone(),
+                since: ta.since,
+            });
+        }
+    }
+
+    push_not_shared_alarm(remote, state, unshared, now_secs, alarms);
+
     let Some(last) = state.and_then(|s| s.last_round.as_ref()) else {
         return;
     };
@@ -158,6 +185,45 @@ fn push_state_alarms(
             since: if pe.since > 0 { pe.since } else { now_secs },
         });
     }
+}
+
+/// 远端连得上、本机落地过了 `aigit-multi.alarmAfter` 还没进共有主干才报 `not_shared`；正常的“还没进”不报。
+fn push_not_shared_alarm(
+    remote: &str,
+    state: Option<&State>,
+    unshared: UnsharedInfo,
+    now_secs: i64,
+    alarms: &mut Vec<Alarm>,
+) {
+    if unshared.alarm_after == 0 || unshared.count == 0 {
+        return;
+    }
+    let Some(oldest_at) = unshared.oldest_at else {
+        return;
+    };
+    let Some(st) = state else {
+        return;
+    };
+    let Some(last) = st.last_round.as_ref().filter(|lr| lr.remote == remote) else {
+        return;
+    };
+    if st.offline_since.is_some() || last.error_code.as_deref() == Some("offline") {
+        return;
+    }
+    let age = now_secs.saturating_sub(oldest_at);
+    let threshold = i64::try_from(unshared.alarm_after).unwrap_or(i64::MAX);
+    if age < threshold {
+        return;
+    }
+    alarms.push(Alarm {
+        kind: "not_shared",
+        text: format!(
+            "本机有 {} 次落地已超过 {} 还没进共有主干：运行 aigit multi status 查看原因或运行 aigit multi run --once",
+            unshared.count,
+            format_duration(age)
+        ),
+        since: oldest_at,
+    });
 }
 
 fn push_other_manifest_alarms(

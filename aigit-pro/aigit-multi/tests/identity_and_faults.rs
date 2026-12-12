@@ -197,6 +197,7 @@ fn stale_manifest_does_not_overwrite_newer_unit_and_end_to_end() {
             written: 1_700_000_000 + seq,
             seq,
             main: "0000".into(),
+            synced_shared: None,
             merge_rules: "1111".into(),
             changes: BTreeMap::new(),
             landed: BTreeMap::new(),

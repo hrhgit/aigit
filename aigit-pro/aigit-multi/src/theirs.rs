@@ -8,6 +8,7 @@ use crate::remote::RemoteError;
 use crate::state::{AppliedPeer, PeerError};
 use crate::theirs_receive;
 use crate::{CenterConn, Repo, Result, change_owner, now, short_id};
+use aigit_plugin_kit::git::trailers;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -297,17 +298,58 @@ fn close_gone_changes(
     out: &mut TheirsResult,
 ) -> std::result::Result<PeerStepFlags, RemoteError> {
     let mut flags = PeerStepFlags::default();
-    let mut targets: Vec<(String, &'static str)> = Vec::new();
-    for (cid, info) in open_map {
-        if info.owner != machine_id || manifest.changes.contains_key(cid) {
-            continue;
+    let gone: Vec<(&String, &OpenInfo)> = open_map
+        .iter()
+        .filter(|(cid, info)| info.owner == machine_id && !manifest.changes.contains_key(*cid))
+        .collect();
+    if gone.is_empty() {
+        return Ok(flags);
+    }
+
+    // 等 1：本机主干还没包含那张现状单的 synced_shared，先等。
+    if let Some(peer_synced) = manifest.synced_shared.as_deref() {
+        let synced_in_local = repo
+            .has_commit(peer_synced)
+            .map_err(|e| RemoteError::RemoteError(e.message))?
+            && repo
+                .is_ancestor(peer_synced, local_main)
+                .map_err(|e| RemoteError::RemoteError(e.message))?;
+        if !synced_in_local {
+            flags.waiting_main = true;
+            return Ok(flags);
         }
-        // 对面现状单的 landed 里有一条落地提交还不在本机主干历史里：先不关。
+    }
+
+    let gone_ids: Vec<String> = gone.iter().map(|(cid, _)| (*cid).clone()).collect();
+    let reverts_by_change = load_reverted_commits(center, &gone_ids)?;
+    let reverted_after_synced = match manifest.synced_shared.as_deref() {
+        Some(ps) if ps != local_main && !manifest.landed.is_empty() => {
+            collect_reverted_landings_since(repo, ps, local_main)?
+        }
+        _ => BTreeSet::new(),
+    };
+
+    let mut targets: Vec<(String, &'static str)> = Vec::new();
+    for (cid, info) in gone {
+        // 等 2：对面现状单的 landed 里有一条落地提交还不在本机主干历史里，先等。
         if has_unseen_landing(repo, local_main, manifest, cid)? {
             flags.waiting_main = true;
             continue;
         }
-        let reason = if info.landing_count > 0 {
+        // 等 3：本机主干上有它的撤回提交、而这个撤回还不在 synced_shared 历史里，先等。
+        if has_unseen_revert(
+            repo,
+            local_main,
+            manifest,
+            cid,
+            reverts_by_change.get(cid),
+            &reverted_after_synced,
+        )? {
+            flags.waiting_main = true;
+            continue;
+        }
+        let has_manifest_landing = manifest.landed.values().any(|e| e.change == *cid);
+        let reason = if info.landing_count > 0 || has_manifest_landing {
             "landed"
         } else {
             "closed"
@@ -329,6 +371,95 @@ fn close_gone_changes(
         flags.retry_next = true;
     }
     Ok(flags)
+}
+
+fn load_reverted_commits(
+    center: &mut CenterConn,
+    change_ids: &[String],
+) -> std::result::Result<BTreeMap<String, Vec<String>>, RemoteError> {
+    let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let items = center
+        .changes_by_ids(change_ids, &["landings"], false)
+        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    for item in items {
+        if item["ok"] != true {
+            continue;
+        }
+        let Some(cid) = item["id"].as_str() else {
+            continue;
+        };
+        let revs: Vec<String> = item["landings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|l| l["reverted"].as_str().map(str::to_string))
+            .collect();
+        if !revs.is_empty() {
+            map.insert(cid.to_string(), revs);
+        }
+    }
+    Ok(map)
+}
+
+fn collect_reverted_landings_since(
+    repo: &Repo,
+    peer_synced: &str,
+    local_main: &str,
+) -> std::result::Result<BTreeSet<String>, RemoteError> {
+    let range = format!("{peer_synced}..{local_main}");
+    let out = repo
+        .run(&["log", "--format=%B%x1e", &range])
+        .map_err(|e| RemoteError::RemoteError(e.message))?;
+    if out.code != 0 {
+        return Err(RemoteError::RemoteError(format!(
+            "读取撤回历史 {range} 失败：{}",
+            out.stderr.trim()
+        )));
+    }
+    let mut reverted = BTreeSet::new();
+    for msg in String::from_utf8_lossy(&out.stdout).split('\x1e') {
+        for sha in trailers(msg, "Aigit-Revert") {
+            if !sha.is_empty() {
+                reverted.insert(sha);
+            }
+        }
+    }
+    Ok(reverted)
+}
+
+fn has_unseen_revert(
+    repo: &Repo,
+    local_main: &str,
+    manifest: &Manifest,
+    cid: &str,
+    known_reverts: Option<&Vec<String>>,
+    reverted_after_synced: &BTreeSet<String>,
+) -> std::result::Result<bool, RemoteError> {
+    if let Some(revs) = known_reverts {
+        match manifest.synced_shared.as_deref() {
+            None if !revs.is_empty() => return Ok(true),
+            Some(peer_synced) if peer_synced != local_main => {
+                for rev_sha in revs {
+                    let in_peer = repo
+                        .has_commit(rev_sha)
+                        .map_err(|e| RemoteError::RemoteError(e.message))?
+                        && repo
+                            .is_ancestor(rev_sha, peer_synced)
+                            .map_err(|e| RemoteError::RemoteError(e.message))?;
+                    if !in_peer {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (landing_sha, entry) in &manifest.landed {
+        if entry.change == cid && reverted_after_synced.contains(landing_sha) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn has_unseen_landing(
