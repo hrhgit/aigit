@@ -12,6 +12,8 @@ OUT_DIR=""
 RELEASE_ROOT="${AIGIT_RELEASE_DIR:-$HOME/aigit-releases}"
 WITH_READFS=0
 WITH_MULTI=0
+NATIVE_GLIBC=0
+LINUX_GLIBC_VERSION="2.28"
 DRY_RUN=0
 ALLOW_VERSION_MISMATCH=0
 
@@ -27,6 +29,7 @@ usage() {
   --out <目录>              输出目录（默认 ~/aigit-releases/<版本>/，可用 AIGIT_RELEASE_DIR 改根目录）
   --with-readfs             把已冻结的 aigit-readfs 一并打进包（默认所有目标都不带；仅限 Linux 目标）
   --with-multi              把多机同步插件 aigit-multi 一并打进包（默认所有目标都不带；支持 Linux、Windows、macOS 目标）
+  --native-glibc            Linux gnu 目标改用本机 cargo build，不走 cargo zigbuild（会在 RELEASE.txt 写明实际最低 glibc）
   --dry-run                 只打印打包计划，不编译、不写文件
   --allow-version-mismatch  允许 --version 与 Cargo.toml 版本不同（仅供测试）
   -h, --help                显示本说明
@@ -67,6 +70,10 @@ while [ $# -gt 0 ]; do
             ;;
         --with-multi)
             WITH_MULTI=1
+            shift
+            ;;
+        --native-glibc)
+            NATIVE_GLIBC=1
             shift
             ;;
         --dry-run)
@@ -128,6 +135,7 @@ fi
 
 IS_WINDOWS=0
 IS_LINUX=0
+IS_LINUX_GNU=0
 IS_MACOS=0
 EXT=""
 ARCHIVE_EXT="tar.gz"
@@ -136,6 +144,11 @@ case "$TARGET" in
         IS_WINDOWS=1
         EXT=".exe"
         ARCHIVE_EXT="zip"
+        ;;
+    *-linux-gnu)
+        IS_LINUX=1
+        IS_LINUX_GNU=1
+        ARCHIVE_EXT="tar.gz"
         ;;
     *-linux-*)
         IS_LINUX=1
@@ -146,7 +159,7 @@ case "$TARGET" in
         ARCHIVE_EXT="tar.gz"
         ;;
     *)
-        die "检查目标平台" "不支持的目标平台：$TARGET" "常用目标：x86_64-unknown-linux-gnu、x86_64-pc-windows-gnu、aarch64-apple-darwin、x86_64-apple-darwin"
+        die "检查目标平台" "不支持的目标平台：$TARGET" "常用目标：x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu、x86_64-pc-windows-gnu、aarch64-apple-darwin、x86_64-apple-darwin"
         ;;
 esac
 
@@ -154,6 +167,19 @@ if [ "$WITH_READFS" -eq 1 ] && [ "$IS_LINUX" -eq 0 ]; then
     die "检查参数" \
         "--with-readfs 仅支持 Linux 目标，不能用于 $TARGET（aigit-readfs 依赖 Linux FUSE）" \
         "请去掉 --with-readfs，或改用 Linux 目标（例如 --target x86_64-unknown-linux-gnu）"
+fi
+
+if [ "$NATIVE_GLIBC" -eq 1 ] && [ "$IS_LINUX_GNU" -eq 0 ]; then
+    die "检查参数" \
+        "--native-glibc 仅用于 Linux gnu 目标，不能用于 $TARGET" \
+        "请去掉 --native-glibc"
+fi
+
+USE_ZIGBUILD=0
+CARGO_BUILD_TARGET="$TARGET"
+if [ "$IS_LINUX_GNU" -eq 1 ] && [ "$NATIVE_GLIBC" -eq 0 ]; then
+    USE_ZIGBUILD=1
+    CARGO_BUILD_TARGET="${TARGET}.${LINUX_GLIBC_VERSION}"
 fi
 
 # 解析全部 workspace 可执行目标：每行 "<package>\t<bin>"。
@@ -245,6 +271,13 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo "[dry-run] 打包计划："
     echo "  版本：    $VERSION（commit: $COMMIT, dirty: $DIRTY）"
     echo "  目标平台：$TARGET"
+    if [ "$IS_LINUX_GNU" -eq 1 ]; then
+        if [ "$USE_ZIGBUILD" -eq 1 ]; then
+            echo "  构建方式：cargo zigbuild --target $CARGO_BUILD_TARGET（Linux 需要 glibc $LINUX_GLIBC_VERSION 以上）"
+        else
+            echo "  构建方式：cargo build --target $TARGET（--native-glibc，按本机 glibc 构建）"
+        fi
+    fi
     echo "  包含程序（${#INCLUDED_BINS[@]} 个）：${INCLUDED_BINS[*]}"
     if [ "${#EXCLUDED_LINES[@]}" -gt 0 ]; then
         echo "  排除程序："
@@ -285,8 +318,41 @@ if [ "$TARGET" = "x86_64-pc-windows-gnu" ] && [ "$(uname -s)" != "MINGW"* ] && [
     export AR_x86_64_pc_windows_gnu="${AR_x86_64_pc_windows_gnu:-x86_64-w64-mingw32-ar}"
 fi
 
+if [ "$USE_ZIGBUILD" -eq 1 ]; then
+    MISSING_ZIG_TOOLS=()
+    if ! command -v cargo-zigbuild >/dev/null 2>&1; then
+        MISSING_ZIG_TOOLS+=("cargo-zigbuild")
+    fi
+    if ! command -v zig >/dev/null 2>&1; then
+        MISSING_ZIG_TOOLS+=("zig")
+    fi
+    if [ "${#MISSING_ZIG_TOOLS[@]}" -gt 0 ]; then
+        missing_str="$(IFS=,; echo "${MISSING_ZIG_TOOLS[*]}")"
+        die "检查构建工具" \
+            "缺 cargo-zigbuild/zig（未找到：${missing_str}），装法见 docs/release.md" \
+            "安装 cargo-zigbuild 和 zig 后重试（见 docs/release.md）；若确需按本机构建环境 glibc 打包，可显式传 --native-glibc（不悄悄退回）"
+    fi
+fi
+
+ELF_TOOL=""
+if [ "$IS_LINUX_GNU" -eq 1 ]; then
+    if command -v objdump >/dev/null 2>&1; then
+        ELF_TOOL="objdump"
+    elif command -v readelf >/dev/null 2>&1; then
+        ELF_TOOL="readelf"
+    else
+        die "检查核对工具" \
+            "未找到 objdump 或 readelf，无法核对 Linux 程序所需 glibc 版本" \
+            "请安装 binutils（Ubuntu：sudo apt install binutils）"
+    fi
+fi
+
 # 去重 package 列表并编译 release。
-BUILD_ARGS=(build --manifest-path "$REPO_ROOT/Cargo.toml" --release --target "$TARGET")
+CARGO_SUBCMD="build"
+if [ "$USE_ZIGBUILD" -eq 1 ]; then
+    CARGO_SUBCMD="zigbuild"
+fi
+BUILD_ARGS=("$CARGO_SUBCMD" --manifest-path "$REPO_ROOT/Cargo.toml" --release --target "$CARGO_BUILD_TARGET")
 SEEN_PKGS=" "
 for pkg in "${INCLUDED_PKGS[@]}"; do
     case "$SEEN_PKGS" in
@@ -298,9 +364,9 @@ for pkg in "${INCLUDED_PKGS[@]}"; do
     esac
 done
 
-echo "==> 编译 release（target=$TARGET，程序 ${#INCLUDED_BINS[@]} 个）..."
+echo "==> 编译 release（cmd=cargo $CARGO_SUBCMD，target=$CARGO_BUILD_TARGET，程序 ${#INCLUDED_BINS[@]} 个）..."
 AIGIT_BUILD_COMMIT="$COMMIT" AIGIT_BUILD_DIRTY="$DIRTY" cargo "${BUILD_ARGS[@]}" \
-    || die "编译 release" "cargo build 失败（target=$TARGET）" "检查上方编译错误与交叉工具链配置"
+    || die "编译 release" "cargo $CARGO_SUBCMD 失败（target=$CARGO_BUILD_TARGET）" "检查上方编译错误与交叉工具链配置"
 
 TARGET_DIR="$(printf '%s' "$METADATA_JSON" | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
 BIN_OUT_DIR="$TARGET_DIR/$TARGET/release"
@@ -325,6 +391,89 @@ if [ -d "$HOSTS_SRC" ]; then
     cp -a "$HOSTS_SRC/." "$PKG_DIR/hosts/"
 fi
 
+GLIBC_NOTE=""
+if [ "$IS_LINUX_GNU" -eq 1 ]; then
+    if [ "$USE_ZIGBUILD" -eq 1 ]; then
+        echo "==> 核对 Linux 程序所需 glibc 版本（工具：$ELF_TOOL，上限：GLIBC_${LINUX_GLIBC_VERSION}）..."
+    else
+        echo "==> 核对 Linux 程序所需 glibc 版本（工具：$ELF_TOOL，模式：--native-glibc）..."
+    fi
+    GLIBC_MAX_FILE="$STAGE_DIR/max-glibc.txt"
+    GLIBC_LIMIT=""
+    if [ "$USE_ZIGBUILD" -eq 1 ]; then
+        GLIBC_LIMIT="$LINUX_GLIBC_VERSION"
+    fi
+    python3 - "$ELF_TOOL" "$GLIBC_LIMIT" "$GLIBC_MAX_FILE" "$PKG_DIR/bin" "${INCLUDED_BINS[@]}" <<'PY' \
+        || die "核对 glibc" "Linux 程序所需 glibc 核对未通过（见上方明细）" "确认通过 cargo zigbuild --target ${TARGET}.${LINUX_GLIBC_VERSION} 构建且未链接宿主新版系统库"
+import os, re, subprocess, sys
+
+tool, limit_str, out_file, bin_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+bins = sys.argv[5:]
+
+def parse_ver(v):
+    return tuple(int(p) for p in v.split("."))
+
+def inspect_elf(path):
+    if tool == "objdump":
+        res = subprocess.run(["objdump", "-T", path], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"objdump -T 失败（{os.path.basename(path)}）：{res.stderr.strip()}")
+        text = res.stdout
+    else:
+        res = subprocess.run(["readelf", "-W", "--dyn-syms", "--version-info", path], capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"readelf 失败（{os.path.basename(path)}）：{res.stderr.strip()}")
+        text = res.stdout
+    has_private = bool(re.search(r'\bGLIBC_PRIVATE\b', text))
+    vers = sorted(set(re.findall(r'GLIBC_(\d+(?:\.\d+)*)', text)), key=parse_ver)
+    return (vers[-1] if vers else None, has_private)
+
+limit = parse_ver(limit_str) if limit_str else None
+overall = None
+violations = []
+
+for name in bins:
+    path = os.path.join(bin_dir, name)
+    try:
+        top, has_private = inspect_elf(path)
+    except RuntimeError as exc:
+        print(f"  {exc}", file=sys.stderr)
+        sys.exit(1)
+    label = f"GLIBC_{top}" if top else "none"
+    if has_private:
+        label = f"{label} + GLIBC_PRIVATE"
+    print(f"  {name}: {label}")
+    if top and (overall is None or parse_ver(top) > parse_ver(overall)):
+        overall = top
+    if limit is not None:
+        if has_private:
+            violations.append(f"{name} (GLIBC_PRIVATE)")
+        elif top is not None and parse_ver(top) > limit:
+            violations.append(f"{name} (GLIBC_{top} > GLIBC_{limit_str})")
+
+with open(out_file, "w", encoding="utf-8") as fh:
+    fh.write(overall or "none")
+
+if violations:
+    print(f"以下程序所需 glibc 超过 GLIBC_{limit_str}：{', '.join(violations)}", file=sys.stderr)
+    sys.exit(1)
+PY
+    MAX_GLIBC_FOUND="$(cat "$GLIBC_MAX_FILE")"
+    if [ "$USE_ZIGBUILD" -eq 1 ]; then
+        if [ "$MAX_GLIBC_FOUND" = "none" ]; then
+            GLIBC_NOTE="Linux 需要 glibc ${LINUX_GLIBC_VERSION} 以上"
+        else
+            GLIBC_NOTE="Linux 需要 glibc ${LINUX_GLIBC_VERSION} 以上（实测最高：GLIBC_${MAX_GLIBC_FOUND}）"
+        fi
+    else
+        if [ "$MAX_GLIBC_FOUND" = "none" ]; then
+            GLIBC_NOTE="Linux（--native-glibc，未检出动态 GLIBC 符号）"
+        else
+            GLIBC_NOTE="Linux 需要 glibc ${MAX_GLIBC_FOUND} 以上（--native-glibc，按本机环境构建）"
+        fi
+    fi
+fi
+
 BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DIRTY_LABEL="clean"
 if [ "$DIRTY" = "1" ]; then
@@ -336,6 +485,9 @@ fi
     echo "target: $TARGET"
     echo "commit: $COMMIT ($DIRTY_LABEL)"
     echo "built_at: $BUILT_AT"
+    if [ -n "$GLIBC_NOTE" ]; then
+        echo "glibc: $GLIBC_NOTE"
+    fi
     echo ""
     echo "binaries (${#INCLUDED_BINS[@]}):"
     for bin in "${INCLUDED_BINS[@]}"; do

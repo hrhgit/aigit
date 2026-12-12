@@ -2,6 +2,8 @@
 #[path = "../common/mod.rs"]
 mod common;
 #[cfg(unix)]
+mod glibc;
+#[cfg(unix)]
 mod install;
 #[cfg(unix)]
 mod package;

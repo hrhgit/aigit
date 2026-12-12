@@ -42,7 +42,7 @@
 直接运行 `release/package.sh` 即可按目标平台自动执行 release 编译并打包，**不需要事先运行 `cargo build --release`**（`cargo build --release` 输出在 `target/release/`，而带 `--target` 的构建输出在 `target/<triple>/release/`，提前手编会白编一遍）。
 
 ```sh
-# 打包本机 Linux 版，默认输出到 ~/aigit-releases/<版本>/（默认不含 aigit-readfs、aigit-multi）
+# 打包本机 Linux 版（默认走 cargo zigbuild，要求 glibc 2.28 以上；默认不含 aigit-readfs、aigit-multi）
 release/package.sh --target x86_64-unknown-linux-gnu
 
 # 带上多机同步插件 aigit-multi（Linux、Windows、macOS 目标均支持）
@@ -52,6 +52,9 @@ release/package.sh --target x86_64-pc-windows-gnu --with-multi
 # 如需在 Linux 包里一并带上已冻结的 aigit-readfs
 release/package.sh --target x86_64-unknown-linux-gnu --with-readfs
 
+# 显式改用本机 cargo build（不走 zigbuild；会在 RELEASE.txt 写明实测最低 glibc）
+release/package.sh --target x86_64-unknown-linux-gnu --native-glibc
+
 # 交叉打包 Windows 版（默认不含 aigit-multi），同样落到 ~/aigit-releases/<版本>/
 release/package.sh --target x86_64-pc-windows-gnu
 
@@ -59,19 +62,31 @@ release/package.sh --target x86_64-pc-windows-gnu
 release/package.sh --dry-run
 ```
 
+- **Linux 构建前提与 glibc 2.28 基线**：新构建机（如 Ubuntu 24.04，glibc 2.39）直接 `cargo build` 编出的程序在较旧服务器（如 Ubuntu 22.04，glibc 2.35）上会因缺少新版 `GLIBC_x.y` 符号无法启动。打 Linux GNU 目标（`x86_64-unknown-linux-gnu`、`aarch64-unknown-linux-gnu`）时，`release/package.sh` 默认改用 `cargo zigbuild --target <triple>.2.28`（产物目录名和包名仍为 `<triple>`），把最低要求钉在 **glibc 2.28**——刚好覆盖 Debian 10、RHEL/Rocky/Alma 8、Ubuntu 20.04/22.04 及之后的常见 Linux 发行版，同时与 Rust 及 `rusqlite`/`gix` 依赖链兼容。平时开发和跑测试照常用 `cargo build` / `cargo test`，只在打包时用 `cargo zigbuild`。
+  - 安装前提（任选一种装好 `zig` 并放入 `PATH`）：
+    ```sh
+    cargo install cargo-zigbuild
+    # 安装 zig（示例：经独立 Python venv 装 ziglang 并链接到 ~/.local/bin/zig，或直接放入官方 zig 发行包）
+    python3 -m venv ~/.local/zigvenv && ~/.local/zigvenv/bin/pip install ziglang
+    mkdir -p ~/.local/bin && ln -sf ~/.local/zigvenv/bin/python-zig ~/.local/bin/zig
+    # 核对可用：zig version && cargo zigbuild --help
+    ```
+  - 缺少 `cargo-zigbuild` 或 `zig` 时，脚本立即停下报错，不悄悄退回成要求新版 glibc 的本机构建；确需按本机 glibc 打包时须显式传 `--native-glibc`。
+  - 编译完成后，脚本自动用 `objdump -T`（或 `readelf`）检查包内每个 ELF 程序所需的最高 `GLIBC_x.y`：默认模式下超过 `2.28`（或含 `GLIBC_PRIVATE`）直接失败；通过后在 `RELEASE.txt` 写明 `Linux 需要 glibc 2.28 以上`（`--native-glibc` 模式下写明实测最低 glibc 版本）。
+
 - **默认输出位置**：不给 `--out` 时默认输出到 `~/aigit-releases/<版本>/`（可用 `AIGIT_RELEASE_DIR` 改根目录，或用 `--out <目录>` 直接指定目录），压缩包和 `.sha256` 并排放。
 - **动态程序清单、`--with-multi` 与 `--with-readfs`**：从 `cargo metadata` 读取 workspace 成员里的全部可执行目标，不手写清单；后续加入 workspace 的插件（如 `aigit-setup`）自动进入发行包。已停用的 `aigit-upstream` 不在 workspace 里（见 `docs/plan.md`），不编译、不打包、不安装。属于 `aigit-pro` 系列的 `aigit-multi` 默认所有目标都不进包，传 `--with-multi` 可一并带入（Linux、Windows、macOS 目标均支持）。已冻结的 `aigit-readfs` 仍在 workspace 里照常编译与测试，但所有目标默认都不打进发行包；仅 Linux 目标支持传 `--with-readfs` 一并带入，非 Linux 目标传 `--with-readfs` 时明确报错拒绝，不悄悄忽略。
 - **产物**：输出 `aigit-<版本>-<目标>.tar.gz`（Windows 为 `.zip`）及同目录的 `<压缩包>.sha256`。
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 下包含：
   - `bin/`：当前平台适用的全部可执行程序；
   - `hosts/`：照 `aigit-plus/aigit-agent/hosts/` 原样带上的各家宿主插件包（`agy/`、`claude/`、`codex/`、`dsh/`，含隐藏配置目录）；
-  - `RELEASE.txt`：版本号、提交号、目标平台、包含与排除的程序清单（含未带原因及 `--with-readfs` / `--with-multi` 说明）、安装命令（含指定安装目录参数）及装完后的下一步提示。
+  - `RELEASE.txt`：版本号、提交号、目标平台、Linux 最低 glibc 要求、包含与排除的程序清单（含未带原因及 `--with-readfs` / `--with-multi` 说明）、安装命令（含指定安装目录参数）及装完后的下一步提示。
 
 各目标平台情况：
 
 | 目标平台 | 包格式 | 排除的程序与说明 |
 |---|---|---|
-| `x86_64-unknown-linux-gnu` | `.tar.gz` | 默认排除 `aigit-multi`（传 `--with-multi` 可带入）与 `aigit-readfs`（已冻结，传 `--with-readfs` 可带入）；本机 Linux/WSL 直接编译 |
+| `x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu` | `.tar.gz` | 默认排除 `aigit-multi`（传 `--with-multi` 可带入）与 `aigit-readfs`（已冻结，传 `--with-readfs` 可带入）；默认走 `cargo zigbuild --target <triple>.2.28`（需 `cargo-zigbuild` 与 `zig`，要求 glibc 2.28 以上），传 `--native-glibc` 可改用本机 `cargo build` |
 | `x86_64-pc-windows-gnu` | `.zip` | 默认排除 `aigit-multi`（传 `--with-multi` 可带入）与 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；Linux/WSL 下经 mingw-w64 交叉编译 |
 | `aarch64-apple-darwin` / `x86_64-apple-darwin` | `.tar.gz` | 默认排除 `aigit-multi`（传 `--with-multi` 可带入）与 `aigit-readfs`（依赖 Linux FUSE，传 `--with-readfs` 报错拒绝）；脚本保留目标参数，Linux/WSL 机器无法编译，需在 macOS 上或配好交叉 SDK 的环境构建 |
 
