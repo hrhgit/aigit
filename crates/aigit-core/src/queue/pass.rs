@@ -123,7 +123,7 @@ pub(crate) fn pass_locked(
     // Drop any cached git config snapshot before reading `aigit.preLand`: a
     // long-lived `Store` (e.g. `aigit events --wait` exiting into `finish()` or
     // `aigit queue wait`) must never bypass a newly added `pre-land` check.
-    store.git.rest();
+    store.git.refresh_config();
     store.sync_merge_rules()?;
     let required = required_checks(store)?;
     let mut cur_main = main.to_string();

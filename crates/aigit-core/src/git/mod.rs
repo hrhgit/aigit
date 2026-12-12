@@ -519,11 +519,17 @@ impl Git {
         facts.insert(key, answer);
     }
 
+    /// Reopen repositories and reread mutable configuration after waiting
+    /// for a lock. Keep verified immutable commit ranges within this request.
+    pub(crate) fn refresh_config(&self) {
+        self.lib.lock().unwrap().close();
+    }
+
     /// Let go of what the library has open; the next question opens it
     /// again. For before a long wait: the packs would stay open all that
     /// time, and on Windows git cannot tidy up files that are open.
     pub fn rest(&self) {
-        self.lib.lock().unwrap().close();
+        self.refresh_config();
         let mut hc = self.history_cache.lock().unwrap();
         hc.step_batches.clear();
         hc.range.clear();
