@@ -8,8 +8,145 @@ use aigit_core::error::{Error, Result, err};
 use aigit_core::git::{self, Git, MAIN};
 use aigit_core::{names, platform, trailers};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
+
+/// Maximum first-parent trunk steps walked when falling back to git history for
+/// an unknown change ID (landed on another machine whose version never reached
+/// this center). Covers all side branches merged within this window while
+/// bounding worst-case miss latency on large legacy repositories.
+const TRUNK_CHANGE_SEARCH_LIMIT: usize = 10_000;
+
+/// Extract `Aigit-Change` from a valid landing commit's trailing trailer block,
+/// matching the kernel's `CommitTrailers::into_kind` (`Landing`) rules.
+fn landing_change_id(body: &str) -> Option<String> {
+    if !git::trailers(body, trailers::REVERT).is_empty()
+        || !git::trailers(body, trailers::ROLLBACK).is_empty()
+        || !git::trailers(body, trailers::ROLLBACK_UPTO).is_empty()
+    {
+        return None;
+    }
+    let mut changes = git::trailers(body, trailers::CHANGE);
+    let versions = git::trailers(body, trailers::VERSION);
+    if changes.is_empty()
+        || versions.is_empty()
+        || changes.iter().any(String::is_empty)
+        || versions.iter().any(String::is_empty)
+    {
+        return None;
+    }
+    changes.pop()
+}
+
+/// Whether `body` is a valid revert/rollback commit whose trailers revert `landing`.
+fn is_revert_of(body: &str, landing: &str) -> bool {
+    if !git::trailers(body, trailers::CHANGE).is_empty()
+        || !git::trailers(body, trailers::VERSION).is_empty()
+    {
+        return false;
+    }
+    let rollbacks = git::trailers(body, trailers::ROLLBACK);
+    let rollback_uptos = git::trailers(body, trailers::ROLLBACK_UPTO);
+    if (!rollback_uptos.is_empty() && rollbacks.is_empty())
+        || rollbacks.iter().any(String::is_empty)
+        || rollback_uptos.iter().any(String::is_empty)
+    {
+        return false;
+    }
+    let reverts = git::trailers(body, trailers::REVERT);
+    !reverts.iter().any(String::is_empty) && reverts.iter().any(|r| r == landing)
+}
+
+fn not_found_change_err(what: &str, bounded: bool) -> Error {
+    let text = if bounded {
+        format!(
+            "没有改动 {what}（已在本机中心和主干最近 {TRUNK_CHANGE_SEARCH_LIMIT} 个提交里查找）。如果是更早或别的机器的落地，请用 git log 查看主干上的落地提交号，改传落地提交号运行 aigit revert <落地提交号>"
+        )
+    } else {
+        format!(
+            "没有改动 {what}（本机中心和主干历史里都没有这个改动）。如果是撤回别的机器的落地，请用 git log 查看主干上的落地提交号，改传落地提交号运行 aigit revert <落地提交号>"
+        )
+    };
+    Error::new("not_found", text)
+}
+
+fn is_landing_reverted_on_trunk(center: &Center, landing: &str, main: &str) -> Result<bool> {
+    if landing == main {
+        return Ok(false);
+    }
+    let range = format!("{landing}..{main}");
+    let grep = format!("--grep=^Aigit-Revert: {landing}");
+    let out = center
+        .git
+        .run(&["log", "-z", &grep, "--format=%B", &range])?;
+    Ok(out.split('\0').any(|msg| is_revert_of(msg, landing)))
+}
+
+/// Fallback for `aigit revert <change-id>` when the local center has never seen
+/// the change (e.g. landed directly on another machine): search reachable trunk
+/// history (`refs/aigit/main`, bounded by `TRUNK_CHANGE_SEARCH_LIMIT` first-parent
+/// steps) for landing commits carrying `Aigit-Change: <prefix>`, and return the
+/// newest landing that has not been reverted on trunk.
+fn find_remote_landing_on_trunk(center: &Center, what: &str) -> Result<String> {
+    let prefix = what.to_ascii_lowercase();
+    if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(not_found_change_err(what, false));
+    }
+    let Some(main) = center.git.ref_commit(MAIN)? else {
+        return Err(not_found_change_err(what, false));
+    };
+    let bounded_stop = center
+        .git
+        .rev(&format!("{main}~{TRUNK_CHANGE_SEARCH_LIMIT}"))?;
+    let range = match &bounded_stop {
+        Some(stop) => format!("{stop}..{main}"),
+        None => main.clone(),
+    };
+    let grep = format!("--grep=^Aigit-Change: {prefix}");
+    let out = center.git.run(&[
+        "log",
+        "-z",
+        "--topo-order",
+        &grep,
+        "--format=%H%n%B",
+        &range,
+    ])?;
+    let mut distinct = BTreeSet::new();
+    let mut landings = Vec::new();
+    for rec in out.split('\0') {
+        let rec = rec.trim_start_matches(['\n', '\r']);
+        let Some((sha, body)) = rec.split_once('\n') else {
+            continue;
+        };
+        let Some(cid) = landing_change_id(body) else {
+            continue;
+        };
+        if cid.starts_with(&prefix) {
+            distinct.insert(cid);
+            landings.push(sha.to_string());
+        }
+    }
+    match distinct.len() {
+        0 => Err(not_found_change_err(what, bounded_stop.is_some())),
+        1 => {
+            for sha in landings {
+                if !is_landing_reverted_on_trunk(center, &sha, &main)? {
+                    return Ok(sha);
+                }
+            }
+            Err(Error::new("not_found", "主干上没有这次落地"))
+        }
+        _ => {
+            let mut ids: Vec<String> = distinct.into_iter().collect();
+            let more = ids.len() > 10;
+            ids.truncate(10);
+            let shown = ids.join("、");
+            let suffix = if more { " 等" } else { "" };
+            let msg = format!("{what} 对应不止一个改动（{shown}{suffix}），请多写几位");
+            Err(Error::new("usage", msg).with(json!({"candidates": ids})))
+        }
+    }
+}
 
 /// Resolve a `what` argument (either a landing commit SHA or a change ID/prefix)
 /// to the landing commit SHA to revert.
@@ -76,6 +213,9 @@ fn resolve_revert_landing(center: &Center, git: &Git, what: &str) -> Result<Stri
         // A commit that is no landing listed here may still be one whose version has
         // not reached this center (landed on another machine): the kernel decides.
         (None, Err(_)) if let Some(sha) = rev => Ok(sha),
+        // Not a known local change and not a commit SHA: search reachable trunk
+        // history for a remote landing carrying `Aigit-Change: <what>`.
+        (None, Err(e)) if e.code == "not_found" => find_remote_landing_on_trunk(center, what),
         (None, Err(e)) => Err(e),
     }
 }
@@ -132,7 +272,15 @@ pub fn run(
     }
     let main = center.git.ref_commit(MAIN)?;
     match s(&entry["state"]) {
-        "landed" | "noop" => Ok((json!({"entry": entry, "main": main}), 0)),
+        "landed" | "noop" => {
+            if s(&entry["state"]) == "landed"
+                && let Some(target) = main.as_deref()
+            {
+                crate::mirror::wait_aligned(center, target);
+            }
+            let mirror = crate::mirror::state_at(center, main.as_deref())?;
+            Ok((json!({"entry": entry, "main": main, "mirror": mirror}), 0))
+        }
         _ => {
             let why = rejection(&entry);
             let res = not_landed(entry.clone(), "请求", why);
@@ -335,9 +483,46 @@ pub fn text(v: &Value) -> String {
         _ => format!("撤回落地 {}", short(&e["reverts"])),
     };
     match s(&e["state"]) {
-        "landed" => format!("已{what}，主干现在是 {}。", short(&v["main"])),
+        "landed" => {
+            let mut out = format!("已{what}，主干现在是 {}。", short(&v["main"]));
+            if let Some(line) = crate::text::landing_mirror_line(&v["mirror"], false) {
+                out.push('\n');
+                out.push_str(&line);
+            }
+            out
+        }
         "noop" => "主干里已经没有要退的内容。".to_string(),
         "waiting" => waiting_text(e),
         _ => format!("已排队，第 {} 号：{what}。", e["entry"]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_revert_of, landing_change_id};
+
+    #[test]
+    fn landing_and_revert_trailer_parsers_reject_body_quotes_and_mixed_kinds() {
+        let valid_landing = "add feature\n\nAigit-Change: 91c0852dabcdef01\nAigit-Version: 1111111111111111111111111111111111111111\n";
+        assert_eq!(
+            landing_change_id(valid_landing).as_deref(),
+            Some("91c0852dabcdef01")
+        );
+
+        let body_quote = "discuss change\n\nAigit-Change: 91c0852dabcdef01\nAigit-Version: 1111111111111111111111111111111111111111\n\nplain trailing paragraph\n";
+        assert_eq!(landing_change_id(body_quote), None);
+
+        let mixed =
+            "bad\n\nAigit-Change: 91c0852dabcdef01\nAigit-Version: 1111\nAigit-Revert: 2222\n";
+        assert_eq!(landing_change_id(mixed), None);
+        assert!(!is_revert_of(mixed, "2222"));
+
+        let valid_revert = "undo\n\nAigit-Revert: b4caa0f411111111\n";
+        assert!(is_revert_of(valid_revert, "b4caa0f411111111"));
+        assert!(!is_revert_of(valid_revert, "other"));
+
+        let valid_rollback = "yield\n\nAigit-Rollback: 0000\nAigit-Rollback-Upto: 1111\nAigit-Revert: b4caa0f411111111\nAigit-Revert: c5dbb10522222222\n";
+        assert!(is_revert_of(valid_rollback, "b4caa0f411111111"));
+        assert!(is_revert_of(valid_rollback, "c5dbb10522222222"));
     }
 }

@@ -59,6 +59,7 @@ pub use runner::{
 pub use state::State;
 pub(crate) use state::TreeMove;
 pub use sync::{abandon, close, new_change, sync};
+pub use unpublished::{UncommittedHint, uncommitted_hint};
 pub(crate) use view::item_err;
 pub use view::{cli_entry, cli_ls, cli_queue, cli_show};
 pub(crate) use worktree::git_busy;

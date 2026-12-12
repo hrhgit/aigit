@@ -19,6 +19,11 @@ use aigit_core::error::Result;
 use aigit_core::git::MAIN;
 use std::ops::ControlFlow;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+const ALIGN_WAIT_LIMIT: Duration = Duration::from_millis(1500);
+const ALIGN_WAIT_STEP: Duration = Duration::from_millis(15);
+const ALIGN_REKICK: Duration = Duration::from_millis(500);
 
 pub(crate) use super::intake::ensure_intake_synced;
 
@@ -448,4 +453,52 @@ pub fn align_prepare_opts(
         }
     }
     Ok(result)
+}
+
+/// Whether `aigit.main` has reached (or passed) `target`, or has already
+/// settled into a non-alignable state (blocked note recorded, held, diverged,
+/// missing/bad ref, or `aigit.follow = false`).
+fn aligned_or_settled(center: &Center, target: &str) -> bool {
+    let branch = match branch_at(center) {
+        Ok(Some(b)) => b,
+        Ok(None) | Err(_) => return true,
+    };
+    if branch == target || center.git.is_ancestor(target, &branch).unwrap_or(false) {
+        return true;
+    }
+    if !center.git.is_ancestor(&branch, target).unwrap_or(false) {
+        return true;
+    }
+    let cur_main = center.git.ref_commit(MAIN).ok().flatten();
+    !needs_align(center, cur_main.as_deref()).unwrap_or(false)
+}
+
+/// After a foreground `land` or `revert` lands `target` on `refs/aigit/main`,
+/// kick the background runner early and wait up to `ALIGN_WAIT_LIMIT` for
+/// `aigit.main` and the main checkout to align.
+///
+/// Alignment stays in the background runner so a slow git hook in the main
+/// checkout never stalls landings indefinitely (Acceptance #102), while normal
+/// landings (~15 ms) return with `main` and its files already aligned.
+pub fn wait_aligned(center: &Center, target: &str) {
+    if target.is_empty() || !follows(center) || std::env::var_os("AIGIT_NO_RUNNER").is_some() {
+        return;
+    }
+    if aligned_or_settled(center, target) {
+        return;
+    }
+    crate::workdir::kick_runner(center, None);
+    let deadline = Instant::now() + ALIGN_WAIT_LIMIT;
+    let mut last_kick = Instant::now();
+    while Instant::now() < deadline {
+        center.done();
+        std::thread::sleep(ALIGN_WAIT_STEP);
+        if aligned_or_settled(center, target) {
+            return;
+        }
+        if last_kick.elapsed() >= ALIGN_REKICK {
+            crate::workdir::kick_runner(center, None);
+            last_kick = Instant::now();
+        }
+    }
 }

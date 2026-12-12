@@ -10,6 +10,7 @@ mod plugin_status;
 mod queue_text;
 mod request_cmd;
 mod revert;
+mod reverted_text;
 mod text;
 // Transitional format 1/2 -> 3 upgrade module (removed once `/srv/aigit` is on
 // format 3 + one stable release).
@@ -291,6 +292,16 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
             let mut wd = WorkDir::open(center, &dir)?;
             let (mut value, code) =
                 workdir::land(center, &mut wd, message.as_deref(), !no_wait, &desc)?;
+            drop(wd);
+            if !no_wait && value["ok"] != false && value["entry"]["state"] == "landed" {
+                let target = value["work"]["main"]
+                    .as_str()
+                    .or_else(|| value["entry"]["candidate"].as_str())
+                    .map(str::to_string);
+                if let Some(target) = target.as_deref() {
+                    mirror::wait_aligned(center, target);
+                }
+            }
             if value["ok"] != false {
                 let main = value["work"]["main"].as_str().map(str::to_string);
                 value["mirror"] = mirror::state_at(center, main.as_deref())?;
@@ -326,7 +337,8 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 String::new()
             } else {
                 let peers = workdir::peer_conflict_hints(center, &r)?;
-                work_text::status_text_with_peers(&r, &peers)
+                let uncommitted = workdir::uncommitted_hint(center, &r);
+                work_text::status_text_with_hints(&r, &peers, uncommitted)
             };
             out(r, text)
         }

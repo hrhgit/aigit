@@ -42,6 +42,8 @@ git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine
 
 **跨机撤回**：撤回别的机器的落地请传主干上的落地提交号（`git log` 查看），例如 `aigit revert <落地提交号>`；传改动号只在这台机器先前同步过该改动版本时才认得。
 
+**日常命令**：接了 agent 宿主后，改动由 hook 自动发布、落地；在终端里手动试用时，改完文件运行 `aigit publish`（让别的目录和机器看见）或 `aigit land`（落地到主干）。
+
 ## 命令
 
 | 命令 | 做什么 | 状态 |

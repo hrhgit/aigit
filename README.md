@@ -20,6 +20,8 @@ aigit setup
 aigit connect ../w1
 ```
 
+接了 agent 宿主后，改动由 hook 自动发布、落地；在终端里手动试用时，改完文件运行 `aigit publish`（让别的目录看见）或 `aigit land`（落地到主干）。
+
 ## 两台机器上手
 
 通过一个普通 git 远端同步（GitHub 私有仓库或空裸仓库，远端不装 aigit；详看 [docs/multi/usage.md](docs/multi/usage.md)）：

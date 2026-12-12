@@ -4,7 +4,7 @@ use crate::text::{
     conflict_lines, entry_line, event_line, has_main_conflict, main_checkout_has_conflict,
     mirror_line, paths, s, short,
 };
-use crate::workdir::{self, IN_LINE, PeerHint, items};
+use crate::workdir::{self, IN_LINE, PeerHint, UncommittedHint, items};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -120,8 +120,6 @@ fn idle_last_landed_line(r: &Value) -> Option<String> {
     None
 }
 
-const MAX_REVERT_BODY_LINES: usize = 4;
-
 fn unpublished_counts(r: &Value) -> (u64, u64) {
     let u = &r["unpublished"];
     (
@@ -181,13 +179,23 @@ fn unpublished_line(r: &Value, has_change: bool) -> Option<String> {
     }
 }
 
-fn work_header_lines(r: &Value, st: &Value) -> Vec<String> {
+fn work_header_lines(r: &Value, st: &Value, uncommitted: UncommittedHint) -> Vec<String> {
     let mut lines = vec![];
     if st.is_null() {
         if let Some(line) = unpublished_line(r, false) {
             lines.push(line);
         } else if paths(&r["unresolved"]).is_empty() {
-            lines.push("这个目录没有进行中的改动。".to_string());
+            match uncommitted {
+                UncommittedHint::Dirty(n) => lines.push(format!(
+                    "这个目录有没提交的修改（{n} 个文件），提交后或运行 aigit publish 才算进改动。"
+                )),
+                UncommittedHint::Failed => lines.push(
+                    "这个目录没有已发布或已提交的改动（未能检查未提交的工作区修改）。".to_string(),
+                ),
+                UncommittedHint::Skipped | UncommittedHint::Clean => {
+                    lines.push("这个目录没有进行中的改动。".to_string());
+                }
+            }
         }
         if let Some(line) = idle_last_landed_line(r) {
             lines.push(line);
@@ -318,103 +326,35 @@ fn bare_center_text(r: &Value) -> String {
 }
 
 pub(crate) fn work_text(r: &Value) -> String {
-    text_of(r, false, &HashMap::new())
+    text_of(r, false, &HashMap::new(), UncommittedHint::Skipped)
 }
 
-/// `aigit status`: the work report plus this directory's reverted landings and
-/// peer-conflict display hints (directory name and relay containment).
-pub(crate) fn status_text_with_peers(r: &Value, peers: &HashMap<String, PeerHint>) -> String {
-    text_of(r, true, peers)
+/// `aigit status`: the work report plus this directory's reverted landings,
+/// peer-conflict display hints, and uncommitted-edit hint.
+pub(crate) fn status_text_with_hints(
+    r: &Value,
+    peers: &HashMap<String, PeerHint>,
+    uncommitted: UncommittedHint,
+) -> String {
+    text_of(r, true, peers, uncommitted)
 }
 
-fn text_of(r: &Value, with_reverted: bool, peers: &HashMap<String, PeerHint>) -> String {
+fn text_of(
+    r: &Value,
+    with_reverted: bool,
+    peers: &HashMap<String, PeerHint>,
+    uncommitted: UncommittedHint,
+) -> String {
     if r["workdir"].is_null() {
         return bare_center_text(r);
     }
     let st = &r["status"];
-    let mut lines = work_header_lines(r, st);
+    let mut lines = work_header_lines(r, st, uncommitted);
     if with_reverted {
-        lines.extend(reverted_lines(r));
+        lines.extend(crate::reverted_text::status_lines(r));
     }
     lines.extend(work_details_with_peers(r, peers));
     lines.join("\n")
-}
-
-/// The listed reverted landings, newest revert first, and how many more
-/// there are when the list stops short of `reverted_total`.
-fn reverted_lines(r: &Value) -> Vec<String> {
-    let listed: Vec<&Value> = items(&r["reverted"]).collect();
-    let skipped = r["reverted_skipped"].as_u64().unwrap_or(0);
-    if listed.is_empty() && skipped == 0 {
-        return vec![];
-    }
-    let mut lines = Vec::new();
-    if !listed.is_empty() {
-        lines.push("这个目录被撤回的落地（最新的撤回在前）：".to_string());
-        for row in &listed {
-            let landing = short(&row["landing"]);
-            let revert_commit = short(&row["revert_commit"]);
-            let title = match s(&row["title"]).trim() {
-                "" => format!("落地 {landing}"),
-                title => format!("“{title}”（落地 {landing}）"),
-            };
-            let (reason_title, reason_body) = if row["default_reason"] == true {
-                (String::new(), String::new())
-            } else {
-                let (parsed_title, parsed_body) =
-                    workdir::split_reason_title_body(s(&row["reason"]));
-                let body = match row.get("reason_body").and_then(Value::as_str) {
-                    Some(b) if !b.trim().is_empty() => b.to_string(),
-                    Some(_) => String::new(),
-                    None => parsed_body,
-                };
-                (parsed_title, body)
-            };
-            let reason = if reason_title.is_empty() {
-                String::new()
-            } else {
-                format!("：{reason_title}")
-            };
-            let sep = if reason.ends_with('。') { "" } else { "。" };
-            let files = paths(&row["files"]);
-            lines.push(format!(
-                "  {title} 被 {revert_commit} 撤回{reason}{sep}改到的文件：{files}"
-            ));
-            let body_lines: Vec<&str> = reason_body
-                .lines()
-                .map(str::trim_end)
-                .filter(|l| !l.trim().is_empty() && !l.starts_with("Aigit-"))
-                .collect();
-            for line in body_lines.iter().take(MAX_REVERT_BODY_LINES) {
-                lines.push(format!("    {line}"));
-            }
-            if body_lines.len() > MAX_REVERT_BODY_LINES {
-                let rest = body_lines.len() - MAX_REVERT_BODY_LINES;
-                lines.push(format!(
-                    "    ……（另有 {rest} 行，完整说明见 git show {revert_commit}）"
-                ));
-            }
-            if !landing.is_empty() {
-                lines.push(format!(
-                    "    原内容未丢：git show {landing} 看原改动（要的话在新主干上重做）"
-                ));
-            }
-        }
-        let more = r["reverted_total"]
-            .as_u64()
-            .map_or(0, |total| total.saturating_sub(listed.len() as u64));
-        if more > 0 {
-            lines.push(format!(
-                "另有 {more} 次，用 aigit status --all-reverted 看全部。"
-            ));
-        }
-    }
-    if skipped > 0 {
-        lines.push(format!(
-            "另有 {skipped} 条撤回记录的目标提交找不到，已跳过。"
-        ));
-    }
-    lines
 }
 
 pub(super) fn work_details(r: &Value) -> Vec<String> {

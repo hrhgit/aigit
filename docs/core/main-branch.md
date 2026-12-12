@@ -36,7 +36,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 
 ## 主干这一边怎么到 `main` 分支
 
-排队的后台程序把队列处理完一批之后做一次，所以一口气落地很多个，分支只移动一次。别的普通命令开始时也看：队列里没有排着的条目、分支又落后，就由这条命令带（排队的后台程序死了、上次没带成，靠这个补上）；队列里有排着的条目时留给排队的后台程序。
+排队的后台程序把队列处理完一批之后做一次，所以一口气落地很多个，分支只移动一次。别的普通命令开始时也看：队列里没有排着的条目、分支又落后，就由这条命令带（排队的后台程序死了、上次没带成，靠这个补上）；队列里有排着的条目时留给排队的后台程序。前台等待结果的 `land` 和 `revert` 落成后（未关 `aigit.follow` 时）会提前拉起后台程序并最多等 1.5 秒让 `main` 分支与主检出对齐（不把对齐放进前台，免得主检出里的慢钩子卡住后续落地）；超时仍未对齐时在输出里照实说明“主检出还在对齐”。
 
 所有移动 `refs/heads/<main>` 的路径（`align`、工作目录 `finalize`/`abandon`、`post-commit` 与崩溃恢复）都走统一入口 `mirror::branch::advance`，在 `branch.lock` 内按期望旧值一次完成，返回值（`Advanced`/`AlreadyThere`/`Moved`/`Blocked`/`Busy`）在锁内定好，调用方不在锁外重读猜测：
 
@@ -102,7 +102,7 @@ aigit 记着上次对齐时 `main` 分支在哪个提交，所以看得出这之
 - `git config aigit.mainHook false`：`main` 分支上的主检出钩子（`post-commit`）不再做事（钩子还在），提交照“谁动了，怎么办”处理。
 - 对齐是每条普通命令开始时做的，只看不改的普通命令（`status`、`ls`、`show`）也做（`aigit request` 原样转发，发请求前不顺手对齐；在主检出里运行 `aigit abandon` 时同样跳过对齐，避免顺手把未收编的普通提交收进主干）。所以这些命令也可能移动主干、移动 `main` 分支、更新检出它的目录里的文件；其中 `status` 遇到主检出存在中断写盘、`merging`/`following` 或损坏的 `aigit-work.json` 时跳过主检出对齐，不恢复、不收尾、不改名状态文件。
 - 对齐这一步出了错（比如引用被别的程序锁着）：命令在标准错误里说一句，然后按主干现在的样子接着做，不因此失败。
-- `status`、`sync`、`merge`、`publish`、`land` 以及经 `aigit request` 发的 `{"protocol":2,"op":"main"}`（命令行层补上）的 JSON 输出里有一项 `mirror`：`branch`（分支名）、`at`（分支在哪个提交）、`follow`（开关）、`state`、`reason`（结构化原因码，如被拒收时的 `landing_outside`）、`alarm`（是否真正卡住报警）、`behind_count`（落后主干几次落地）、`dir`（检出目录，受阻时给出）、`dirty`/`failed`、`paths`（冲突或被忽略的文件）、`why`（原因）、`since`（起始时间戳）。
+- `status`、`sync`、`merge`、`publish`、`land`、`revert`（等待结果时）以及经 `aigit request` 发的 `{"protocol":2,"op":"main"}`（命令行层补上）的 JSON 输出里有一项 `mirror`：`branch`（分支名）、`at`（分支在哪个提交）、`follow`（开关）、`state`、`reason`（结构化原因码，如被拒收时的 `landing_outside`）、`alarm`（是否真正卡住报警）、`behind_count`（落后主干几次落地）、`dir`（检出目录，受阻时给出）、`dirty`/`failed`、`paths`（冲突或被忽略的文件）、`why`（原因）、`since`（起始时间戳）。
 
 | `state` | 意思 |
 |---|---|

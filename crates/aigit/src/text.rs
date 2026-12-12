@@ -36,6 +36,10 @@ pub(crate) fn dirs_text(listed: &Value) -> String {
             } else {
                 line.push_str(&format!("\n  基线 {base}，主干 {main}"));
             }
+            for rev in crate::reverted_text::summary_lines(&status) {
+                line.push_str("\n  ");
+                line.push_str(&rev);
+            }
             if row["status"].is_object() || status["behind"] == true {
                 for detail in crate::work_text::work_details(&status) {
                     line.push_str("\n  ");
@@ -334,6 +338,31 @@ pub(crate) fn main_checkout_has_conflict(r: &Value, m: &Value) -> bool {
     has_main_conflict(r)
 }
 
+/// Mirror status line after `land` / `revert` finishes landing: uses
+/// `mirror_line` when a specific block/conflict exists, and otherwise states
+/// honestly when `aigit.follow` is on but the main checkout is still aligning.
+pub(crate) fn landing_mirror_line(m: &Value, conflict_here: bool) -> Option<String> {
+    if let Some(line) = mirror_line(m, conflict_here) {
+        return Some(line);
+    }
+    let state = match s(&m["state"]) {
+        "" => s(&m["kind"]),
+        st => st,
+    };
+    if state == "behind" && m["follow"] == true {
+        let name = match s(&m["branch"]) {
+            "" => s(&m["name"]),
+            b => b,
+        };
+        let at = short(&m["at"]);
+        return Some(match (name.is_empty(), at.is_empty()) {
+            (false, false) => format!("主检出还在对齐（分支 {name} 当前在 {at}）。"),
+            _ => "主检出还在对齐。".to_string(),
+        });
+    }
+    None
+}
+
 pub(crate) fn land_text(v: &Value) -> String {
     let e = &v["entry"];
     match s(&e["state"]) {
@@ -347,7 +376,7 @@ pub(crate) fn land_text(v: &Value) -> String {
             };
             let conflict_here =
                 v["work"].is_object() && main_checkout_has_conflict(&v["work"], &v["mirror"]);
-            if let Some(line) = mirror_line(&v["mirror"], conflict_here) {
+            if let Some(line) = landing_mirror_line(&v["mirror"], conflict_here) {
                 text.push('\n');
                 text.push_str(&line);
             }

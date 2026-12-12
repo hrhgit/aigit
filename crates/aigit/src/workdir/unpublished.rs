@@ -243,3 +243,97 @@ pub(super) fn detect(
         files,
     })
 }
+
+/// Working-tree uncommitted change count for human-readable `aigit status`
+/// when no open change and no unpublished commits exist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UncommittedHint {
+    #[default]
+    Skipped,
+    Clean,
+    Dirty(usize),
+    Failed,
+}
+
+/// Count unique entries in `git status --porcelain=v1 -z` output, skipping the
+/// extra NUL-terminated original path emitted for rename/copy records.
+pub(crate) fn count_porcelain_z(stdout: &[u8]) -> usize {
+    let mut count = 0usize;
+    let mut fields = stdout.split(|&b| b == 0);
+    while let Some(rec) = fields.next() {
+        if rec.len() < 4 || rec[2] != b' ' {
+            continue;
+        }
+        count += 1;
+        if matches!(rec[0], b'R' | b'C') || matches!(rec[1], b'R' | b'C') {
+            let _ = fields.next();
+        }
+    }
+    count
+}
+
+/// Check uncommitted working-tree modifications (modified, deleted, staged, or
+/// untracked non-ignored entries) strictly read-only (`GIT_OPTIONAL_LOCKS=0`)
+/// for human-readable `aigit status` when no open change or unpublished commit
+/// exists. Never runs on `--json`.
+pub fn uncommitted_hint(center: &Center, report: &Value) -> UncommittedHint {
+    let Some(workdir) = report["workdir"].as_str().filter(|s| !s.is_empty()) else {
+        return UncommittedHint::Skipped;
+    };
+    if !report["status"].is_null()
+        || report["unpublished"]["commits"].as_u64().unwrap_or(0) > 0
+        || report["unresolved"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    {
+        return UncommittedHint::Skipped;
+    }
+    let (root, gitdir) = match WorkDir::find(center, std::path::Path::new(workdir)) {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("aigit: 没能检查工作区未提交修改：{}", e.message);
+            return UncommittedHint::Failed;
+        }
+    };
+    let git = center.git.for_worktree(&root, &gitdir);
+    match git.exec_bytes(
+        &["status", "--porcelain=v1", "-z"],
+        &[("GIT_OPTIONAL_LOCKS", "0")],
+        None,
+    ) {
+        Ok(out) if out.code == 0 => match count_porcelain_z(&out.stdout) {
+            0 => UncommittedHint::Clean,
+            n => UncommittedHint::Dirty(n),
+        },
+        Ok(out) => {
+            eprintln!("aigit: 没能检查工作区未提交修改：{}", out.stderr.trim());
+            UncommittedHint::Failed
+        }
+        Err(e) => {
+            eprintln!("aigit: 没能检查工作区未提交修改：{}", e.message);
+            UncommittedHint::Failed
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::count_porcelain_z;
+
+    #[test]
+    fn count_porcelain_z_counts_modified_untracked_and_renames_accurately() {
+        assert_eq!(count_porcelain_z(b""), 0);
+        assert_eq!(count_porcelain_z(b" M README.md\0"), 1);
+        assert_eq!(
+            count_porcelain_z(b" M a.txt\0?? b.txt\0A  c.txt\0 D d.txt\0"),
+            4
+        );
+        // Rename/copy emits a second NUL-delimited original path that must not double-count.
+        assert_eq!(
+            count_porcelain_z(b"R  new.txt\0old.txt\0C  copy.txt\0src.txt\0 M other.txt\0"),
+            3
+        );
+        // Non-UTF-8 path bytes are counted cleanly.
+        assert_eq!(count_porcelain_z(b"?? bad\xff.bin\0"), 1);
+    }
+}
