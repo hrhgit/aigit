@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// Schema version for normalized [`HookInput`] passed across the adapter/core boundary.
+pub const CONTRACT_VERSION: u32 = 1;
+
+fn default_contract_version() -> u32 {
+    CONTRACT_VERSION
+}
+
 /// Lifecycle state reported by a host background-task management event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +88,23 @@ impl HookEvent {
         (self.moment == Moment::SessionStart)
             .then(|| self.raw.get("source")?.as_str())
             .flatten()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Clone all structured fields while leaving native `raw` payload behind.
+    pub fn without_raw(&self) -> Self {
+        Self {
+            host: self.host.clone(),
+            moment: self.moment.clone(),
+            hook_name: self.hook_name.clone(),
+            session: self.session.clone(),
+            subagent: self.subagent.clone(),
+            cwd: self.cwd.clone(),
+            tool: self.tool.clone(),
+            turn_end: self.turn_end.clone(),
+            raw: Value::Null,
+        }
     }
 
     pub fn is_subagent_end(&self) -> bool {
@@ -327,6 +351,174 @@ impl HostCapabilities {
     }
 }
 
+/// Reply variants this specific hook invocation can return to its host.
+/// `Reply::Nothing` is always valid.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReplyCapabilities {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub context: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub deny: bool,
+    #[serde(rename = "continue", skip_serializing_if = "std::ops::Not::not")]
+    pub continue_turn: bool,
+}
+
+impl ReplyCapabilities {
+    /// Whether this invocation can carry `reply` back to the host.
+    pub fn allows(&self, reply: &Reply) -> bool {
+        match reply {
+            Reply::Nothing => true,
+            Reply::Context { .. } => self.context,
+            Reply::Deny { .. } => self.deny,
+            Reply::Continue { .. } => self.continue_turn,
+        }
+    }
+}
+
+/// Resolved subagent parent relationship returned by lazy lineage lookup.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lineage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub parent_is_root: bool,
+}
+
+/// Wake-address witness extracted from a hook event without expensive I/O.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WakeWitness {
+    /// No wake address observed on this call; preserve any stored address.
+    #[default]
+    Keep,
+    /// Explicit opaque wake address witnessed by this hook.
+    Address { address: String },
+    /// Stateful or deferred wake address (e.g. cached port discovery).
+    Deferred {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint: Option<String>,
+    },
+}
+
+/// Reverse-wake capabilities declared independently of hook parsing/rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WakeCapabilities {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub can_wake: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub checks_idle: bool,
+}
+
+/// Normalized, host-neutral facts and per-call capabilities consumed by the core.
+/// Native `raw` payloads stay inside the host adapter (`event.raw == Value::Null`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HookInput {
+    #[serde(default = "default_contract_version")]
+    pub version: u32,
+    pub event: HookEvent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_source: Option<String>,
+    #[serde(default)]
+    pub replies: ReplyCapabilities,
+    #[serde(default)]
+    pub before_model: bool,
+    #[serde(default)]
+    pub foreground_hold: bool,
+    #[serde(default)]
+    pub wake_witness: WakeWitness,
+}
+
+/// Lazy lookups invoked by the core ONLY when directory state proves an
+/// expensive host query is needed (always called outside the directory lock).
+pub trait HookResolvers {
+    fn can_resolve_lineage(&self) -> bool {
+        false
+    }
+
+    fn resolve_lineage(&self) -> Option<Lineage> {
+        None
+    }
+
+    fn needs_wake_resolve(&self, _prev: Option<&str>) -> bool {
+        false
+    }
+
+    fn resolve_wake_address(&self, _prev: Option<&str>) -> Option<String> {
+        None
+    }
+}
+
+/// Zero-cost resolver for adapters with no deferred lookups.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoResolvers;
+
+impl HookResolvers for NoResolvers {}
+
+/// Thin bridge adapting a native [`Host`] + [`HookEvent`] into [`HookResolvers`].
+pub struct HostHookResolvers<'a> {
+    host: &'a dyn Host,
+    event: &'a HookEvent,
+}
+
+impl<'a> HostHookResolvers<'a> {
+    pub fn new(host: &'a dyn Host, event: &'a HookEvent) -> Self {
+        Self { host, event }
+    }
+}
+
+impl HookResolvers for HostHookResolvers<'_> {
+    fn can_resolve_lineage(&self) -> bool {
+        self.host.can_resolve_lineage()
+    }
+
+    fn resolve_lineage(&self) -> Option<Lineage> {
+        self.host
+            .resolve_lineage(self.event)
+            .map(|(parent, parent_is_root)| Lineage {
+                parent,
+                parent_is_root,
+            })
+    }
+
+    fn needs_wake_resolve(&self, prev: Option<&str>) -> bool {
+        self.host.needs_wake_resolve(self.event, prev)
+    }
+
+    fn resolve_wake_address(&self, prev: Option<&str>) -> Option<String> {
+        self.host.wake_address_with_prev(self.event, prev)
+    }
+}
+
+/// Minimal reverse-wake interface consumed by `core/wake.rs`.
+pub trait WakeAdapter {
+    fn wake_capabilities(&self) -> WakeCapabilities;
+    fn wake(&self, call: &WakeCall) -> WakeOutcome;
+}
+
+/// Lookup table resolving a stored `session.host` id to its [`WakeAdapter`].
+pub trait WakeRegistry {
+    fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>>;
+}
+
+/// Adapts a boxed native [`Host`] into [`WakeAdapter`].
+pub struct HostWakeAdapter(pub Box<dyn Host>);
+
+impl WakeAdapter for HostWakeAdapter {
+    fn wake_capabilities(&self) -> WakeCapabilities {
+        WakeCapabilities {
+            can_wake: self.0.can_wake(),
+            checks_idle: self.0.wake_checks_idle(),
+        }
+    }
+
+    fn wake(&self, call: &WakeCall) -> WakeOutcome {
+        self.0.wake(call)
+    }
+}
+
 /// Normalize a reply by turning whitespace-only `Context`/`Continue` into `Nothing`.
 pub fn normalize_reply(reply: &Reply) -> &Reply {
     crate::hosts::non_empty_reply(reply)
@@ -378,10 +570,21 @@ pub trait Host {
         hook_name == "PreToolUse"
     }
 
+    /// Whether this host supports lazy disk-based lineage resolution when
+    /// subagent parent fields are absent.
+    fn can_resolve_lineage(&self) -> bool {
+        true
+    }
+
     /// Lazily resolve a subagent's `(parent, parent_is_root)` from host disk
     /// logs only when the core has not yet recorded that subagent in state (L-11).
     fn resolve_lineage(&self, _event: &HookEvent) -> Option<(Option<String>, bool)> {
         None
+    }
+
+    /// Explicit normalized session start source extracted from native payload.
+    fn session_source(&self, event: &HookEvent) -> Option<String> {
+        event.session_source().map(str::to_string)
     }
 
     /// Single-source `BeforeTool` hold table used by both the stdin fast-path
@@ -400,6 +603,30 @@ pub trait Host {
     /// Lifecycle and per-moment reply capabilities declared by this host.
     fn capabilities(&self) -> HostCapabilities;
 
+    /// Explicit reply variants available for this specific hook call.
+    fn reply_capabilities(&self, event: &HookEvent) -> ReplyCapabilities {
+        ReplyCapabilities {
+            context: self.can_reply(
+                event,
+                &Reply::Context {
+                    text: String::new(),
+                },
+            ),
+            deny: self.can_reply(
+                event,
+                &Reply::Deny {
+                    reason: String::new(),
+                },
+            ),
+            continue_turn: self.can_reply(
+                event,
+                &Reply::Continue {
+                    reason: String::new(),
+                },
+            ),
+        }
+    }
+
     /// Can this particular hook call carry this reply? When it cannot, the
     /// core keeps the note in `inbox.notes` for a later moment.
     fn can_reply(&self, event: &HookEvent, reply: &Reply) -> bool {
@@ -411,6 +638,45 @@ pub trait Host {
                 event.moment == Moment::TurnEnd
                     && event.turn_end.as_ref().is_some_and(|t| t.can_continue)
             }
+        }
+    }
+
+    /// Cheap wake-address witness extracted from `event` without expensive I/O.
+    fn wake_witness(&self, event: &HookEvent) -> WakeWitness {
+        if event.subagent.is_some() || event.moment == Moment::SessionEnd {
+            return WakeWitness::Keep;
+        }
+        match self.wake_address(event) {
+            Some(address) if !address.is_empty() => WakeWitness::Address { address },
+            _ => WakeWitness::Keep,
+        }
+    }
+
+    /// Whether resolving `WakeWitness::Deferred` requires I/O outside the directory lock.
+    fn needs_wake_resolve(&self, _event: &HookEvent, _prev: Option<&str>) -> bool {
+        false
+    }
+
+    /// Convert a parsed native [`HookEvent`] into normalized [`HookInput`] with
+    /// explicit capabilities and without leaking `raw` into the core.
+    fn normalize(&self, event: &HookEvent) -> HookInput {
+        let mut clean = event.without_raw();
+        if clean.host.is_empty() {
+            clean.host = self.name().to_string();
+        }
+        let foreground_hold = event.moment == Moment::BeforeTool
+            && event
+                .tool
+                .as_ref()
+                .is_some_and(|tool| self.needs_foreground_hold(tool));
+        HookInput {
+            version: CONTRACT_VERSION,
+            event: clean,
+            session_source: self.session_source(event),
+            replies: self.reply_capabilities(event),
+            before_model: self.capabilities().before_model,
+            foreground_hold,
+            wake_witness: self.wake_witness(event),
         }
     }
 

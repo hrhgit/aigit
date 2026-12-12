@@ -45,6 +45,20 @@ impl Host for Dsh {
         family(hook_name) == "before-tool"
     }
 
+    fn can_resolve_lineage(&self) -> bool {
+        false
+    }
+
+    fn session_source(&self, event: &HookEvent) -> Option<String> {
+        if event.moment != Moment::SessionStart {
+            return None;
+        }
+        event
+            .session_source()
+            .map(str::to_string)
+            .or_else(|| (event.hook_name == "compaction/end").then(|| "compact".to_string()))
+    }
+
     fn before_tool_spec(&self) -> ToolHoldSpec {
         HOLD_SPEC
     }

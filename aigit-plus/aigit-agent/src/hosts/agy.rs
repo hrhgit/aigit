@@ -14,7 +14,7 @@ use self::bg::{
 use super::{Obj, RawTurnEnd, object, opt_bool, opt_str, opt_u64, trim_non_empty};
 use crate::contract::{
     HookEvent, Host, HostCapabilities, Moment, Output, ReadRange, Reply, Tool, ToolHoldSpec,
-    TurnEnd, WakeCall, WakeOutcome,
+    TurnEnd, WakeCall, WakeOutcome, WakeWitness,
 };
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
@@ -84,6 +84,19 @@ impl Host for Agy {
 
     fn can_wake(&self) -> bool {
         true
+    }
+
+    fn wake_witness(&self, event: &HookEvent) -> WakeWitness {
+        if event.subagent.is_some() || event.moment == Moment::SessionEnd {
+            return WakeWitness::Keep;
+        }
+        WakeWitness::Deferred {
+            hint: wake::wake_address(&event.raw),
+        }
+    }
+
+    fn needs_wake_resolve(&self, event: &HookEvent, prev: Option<&str>) -> bool {
+        wake::needs_log_scan(event, prev)
     }
 
     fn wake_address(&self, event: &HookEvent) -> Option<String> {

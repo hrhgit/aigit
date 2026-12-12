@@ -10,7 +10,7 @@ use super::run::now;
 use super::state::{self, DirState, IdleState, Locked, Woken};
 use super::tell::failure;
 use super::texts;
-use crate::contract::{Host, WakeCall, WakeOutcome};
+use crate::contract::{WakeAdapter, WakeCall, WakeOutcome, WakeRegistry};
 use crate::hosts;
 use aigit_plugin_kit::fsutil;
 use serde_json::{Value, json};
@@ -76,12 +76,28 @@ fn generate_token() -> Result<String, String> {
     Ok(hex)
 }
 
-/// Fast in-memory eligibility check: whether this directory could be woken.
-pub fn may_wake(state: &DirState) -> bool {
-    wake_candidate(state).is_some()
+struct BuiltinWakeRegistry;
+
+impl WakeRegistry for BuiltinWakeRegistry {
+    fn get(&self, host: &str) -> Option<Box<dyn WakeAdapter>> {
+        hosts::wake_adapter(host)
+    }
 }
 
-fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> {
+/// Fast in-memory eligibility check: whether this directory could be woken.
+pub fn may_wake(state: &DirState) -> bool {
+    may_wake_with(state, &BuiltinWakeRegistry)
+}
+
+/// Host-agnostic eligibility check against an arbitrary [`WakeRegistry`].
+pub fn may_wake_with(state: &DirState, registry: &dyn WakeRegistry) -> bool {
+    wake_candidate(state, registry).is_some()
+}
+
+fn wake_candidate(
+    state: &DirState,
+    registry: &dyn WakeRegistry,
+) -> Option<(String, Box<dyn WakeAdapter>, PathBuf)> {
     if !state.session.idle.is_idle() || state.session.ended.is_some() {
         return None;
     }
@@ -91,15 +107,20 @@ fn wake_candidate(state: &DirState) -> Option<(String, Box<dyn Host>, PathBuf)> 
         .as_deref()
         .filter(|s| !s.is_empty())?
         .to_owned();
-    let host = state.session.host.as_deref().and_then(hosts::by_name)?;
-    if !host.can_wake() || (state.session.idle.is_unconfirmed() && !host.wake_checks_idle()) {
+    let adapter = state
+        .session
+        .host
+        .as_deref()
+        .and_then(|h| registry.get(h))?;
+    let caps = adapter.wake_capabilities();
+    if !caps.can_wake || (state.session.idle.is_unconfirmed() && !caps.checks_idle) {
         return None;
     }
     let dir = PathBuf::from(&state.dir);
     if !dir.is_dir() {
         return None;
     }
-    Some((session, host, dir))
+    Some((session, adapter, dir))
 }
 
 /// Upper bound on wake re-check passes when concurrent callers mark `wake_dirty`
@@ -115,8 +136,18 @@ const WAKE_INFLIGHT_SECS: u64 = 30;
 /// Lock ordering: `try_lock_wake` is non-blocking, so taking and dropping the
 /// wake lock while holding the directory state lock cannot deadlock, and
 /// linearizes `wake_dirty` handoffs against concurrent callers.
-pub fn wake(data: &Path, mut locked: Locked) -> Result<Locked, String> {
-    if wake_candidate(&locked.state).is_none() {
+pub fn wake(data: &Path, locked: Locked) -> Result<Locked, String> {
+    wake_with(data, locked, &BuiltinWakeRegistry)
+}
+
+/// Host-agnostic wake entry point taking a [`WakeRegistry`] so tests and future
+/// external host adapters can wake idle sessions without modifying built-in lists.
+pub fn wake_with(
+    data: &Path,
+    mut locked: Locked,
+    registry: &dyn WakeRegistry,
+) -> Result<Locked, String> {
+    if wake_candidate(&locked.state, registry).is_none() {
         return Ok(locked);
     }
     let dir_str = locked.state.dir.clone();
@@ -129,7 +160,7 @@ pub fn wake(data: &Path, mut locked: Locked) -> Result<Locked, String> {
         return Ok(locked);
     };
 
-    let result = wake_loop(data, &dir_str, locked);
+    let result = wake_loop(data, &dir_str, locked, registry);
     // Drop `wake_guard` while `dir_lock` is still held (on Ok), or on error exit.
     drop(wake_guard);
     result
@@ -143,90 +174,21 @@ struct RefreshSnap {
     session: String,
 }
 
-fn wake_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, String> {
+enum PassOutcome {
+    Continue(Locked),
+    Done(Locked),
+}
+
+fn wake_loop(
+    data: &Path,
+    dir_str: &str,
+    mut locked: Locked,
+    registry: &dyn WakeRegistry,
+) -> Result<Locked, String> {
     for _ in 0..MAX_WAKE_PASSES {
-        locked.state.inbox.wake_dirty = false;
-        let Some((snap_session, _, dir)) = wake_candidate(&locked.state) else {
-            locked.save(true)?;
-            return Ok(locked);
-        };
-        let needs_refresh = locked.state.inbox.stirred.is_some();
-        let snap = RefreshSnap {
-            stir_seq: locked.state.inbox.stir_seq,
-            hook_seq: locked.state.session.hook_seq,
-            session: snap_session,
-        };
-        let snap_state = needs_refresh.then(|| locked.state.clone());
-        locked.save(true)?;
-        drop(locked);
-
-        let config = Config::load(&dir);
-        if !config.wake {
-            return state::lock(data, dir_str);
-        }
-        let fetched = snap_state
-            .as_ref()
-            .and_then(|st| deliver::prepare_stirred(&dir, st, config.alarm_after));
-
-        locked = state::lock(data, dir_str)?;
-        if let Some(refresh_data) = fetched {
-            match apply_refresh(&mut locked.state, &snap, refresh_data) {
-                RefreshOutcome::Applied => {}
-                RefreshOutcome::Retry => continue,
-                RefreshOutcome::Stop => {
-                    locked.save(true)?;
-                    return Ok(locked);
-                }
-            }
-        }
-        let Some((session, host, dir)) = wake_candidate(&locked.state) else {
-            locked.save(true)?;
-            return Ok(locked);
-        };
-        let at = now();
-        let Some((picked_idx, text)) = deliver::pick_todos(&locked.state, mains, config.wait, at)
-        else {
-            let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
-            if locked.state.inbox.wake_dirty || newly_stirred {
-                continue;
-            }
-            locked.save(true)?;
-            return Ok(locked);
-        };
-        let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
-        let address = locked.state.session.wake_to.clone();
-        let hook_seq_before = locked.state.session.hook_seq;
-        deliver::mark_waking(
-            &mut locked.state,
-            &picked_idx,
-            at.saturating_add(WAKE_INFLIGHT_SECS),
-        );
-        locked.save(true)?;
-        drop(locked);
-
-        // Run external host wake I/O with the directory lock released.
-        let token = read_token(data);
-        let wake_res = host.wake(&WakeCall {
-            session: &session,
-            dir: &dir,
-            data,
-            token: token.as_deref(),
-            address: address.as_deref(),
-            text: &text,
-        });
-
-        locked = state::lock(data, dir_str)?;
-        record_wake_outcome(
-            &mut locked.state,
-            &session,
-            hook_seq_before,
-            &picked,
-            at,
-            wake_res,
-        );
-        locked.save(true)?;
-        if !locked.state.inbox.wake_dirty || wake_candidate(&locked.state).is_none() {
-            return Ok(locked);
+        match run_wake_pass(data, dir_str, locked, registry)? {
+            PassOutcome::Continue(next) => locked = next,
+            PassOutcome::Done(done) => return Ok(done),
         }
     }
     // Exhausted all wake passes without settling: clear `wake_dirty` so it
@@ -237,6 +199,99 @@ fn wake_loop(data: &Path, dir_str: &str, mut locked: Locked) -> Result<Locked, S
         .put_alarm_note(alarms::WAKE_FAILED, texts::ALARM_WAKE_FAILED.to_string());
     locked.save(true)?;
     Ok(locked)
+}
+
+fn run_wake_pass(
+    data: &Path,
+    dir_str: &str,
+    mut locked: Locked,
+    registry: &dyn WakeRegistry,
+) -> Result<PassOutcome, String> {
+    locked.state.inbox.wake_dirty = false;
+    let Some((snap_session, _, dir)) = wake_candidate(&locked.state, registry) else {
+        locked.save(true)?;
+        return Ok(PassOutcome::Done(locked));
+    };
+    let needs_refresh = locked.state.inbox.stirred.is_some();
+    let snap = RefreshSnap {
+        stir_seq: locked.state.inbox.stir_seq,
+        hook_seq: locked.state.session.hook_seq,
+        session: snap_session,
+    };
+    let snap_state = needs_refresh.then(|| locked.state.clone());
+    locked.save(true)?;
+    drop(locked);
+
+    let config = Config::load(&dir);
+    if !config.wake {
+        return Ok(PassOutcome::Done(state::lock(data, dir_str)?));
+    }
+    let fetched = snap_state
+        .as_ref()
+        .and_then(|st| deliver::prepare_stirred(&dir, st, config.alarm_after));
+
+    locked = state::lock(data, dir_str)?;
+    if let Some(refresh_data) = fetched {
+        match apply_refresh(&mut locked.state, &snap, refresh_data, registry) {
+            RefreshOutcome::Applied => {}
+            RefreshOutcome::Retry => return Ok(PassOutcome::Continue(locked)),
+            RefreshOutcome::Stop => {
+                locked.save(true)?;
+                return Ok(PassOutcome::Done(locked));
+            }
+        }
+    }
+    let Some((session, adapter, dir)) = wake_candidate(&locked.state, registry) else {
+        locked.save(true)?;
+        return Ok(PassOutcome::Done(locked));
+    };
+    let at = now();
+    let Some((picked_idx, text)) = deliver::pick_todos(&locked.state, mains, config.wait, at)
+    else {
+        let newly_stirred = !needs_refresh && locked.state.inbox.stirred.is_some();
+        if locked.state.inbox.wake_dirty || newly_stirred {
+            return Ok(PassOutcome::Continue(locked));
+        }
+        locked.save(true)?;
+        return Ok(PassOutcome::Done(locked));
+    };
+    let picked = deliver::snapshot_picked(&locked.state, &picked_idx);
+    let address = locked.state.session.wake_to.clone();
+    let hook_seq_before = locked.state.session.hook_seq;
+    deliver::mark_waking(
+        &mut locked.state,
+        &picked_idx,
+        at.saturating_add(WAKE_INFLIGHT_SECS),
+    );
+    locked.save(true)?;
+    drop(locked);
+
+    // Run external host wake I/O with the directory lock released.
+    let token = read_token(data);
+    let wake_res = adapter.wake(&WakeCall {
+        session: &session,
+        dir: &dir,
+        data,
+        token: token.as_deref(),
+        address: address.as_deref(),
+        text: &text,
+    });
+
+    locked = state::lock(data, dir_str)?;
+    record_wake_outcome(
+        &mut locked.state,
+        &session,
+        hook_seq_before,
+        &picked,
+        at,
+        wake_res,
+    );
+    locked.save(true)?;
+    if !locked.state.inbox.wake_dirty || wake_candidate(&locked.state, registry).is_none() {
+        Ok(PassOutcome::Done(locked))
+    } else {
+        Ok(PassOutcome::Continue(locked))
+    }
 }
 
 enum RefreshOutcome {
@@ -257,8 +312,9 @@ fn apply_refresh(
     state: &mut DirState,
     snap: &RefreshSnap,
     prepared: PreparedRefresh,
+    registry: &dyn WakeRegistry,
 ) -> RefreshOutcome {
-    if wake_candidate(state).is_none() {
+    if wake_candidate(state, registry).is_none() {
         return RefreshOutcome::Stop;
     }
     if is_refresh_fresh(state, snap) {
@@ -321,8 +377,13 @@ fn record_wake_outcome(
 
 /// Lock and attempt to wake one directory (used by `on-event` after durable marking).
 pub fn wake_dir(data: &Path, dir: &str) -> Result<(), String> {
+    wake_dir_with(data, dir, &BuiltinWakeRegistry)
+}
+
+/// Host-agnostic version of [`wake_dir`] taking a [`WakeRegistry`].
+pub fn wake_dir_with(data: &Path, dir: &str, registry: &dyn WakeRegistry) -> Result<(), String> {
     let locked = state::lock(data, dir)?;
-    let _ = wake(data, locked)?;
+    let _ = wake_with(data, locked, registry)?;
     Ok(())
 }
 

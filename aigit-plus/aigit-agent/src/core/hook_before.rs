@@ -17,7 +17,7 @@ use super::run::now;
 use super::state::{self, DirState, Locked};
 use super::texts;
 use super::where_dir::{self, Target};
-use crate::contract::{HookEvent, Host, Reply, Tool};
+use crate::contract::{HookEvent, HookInput, HookResolvers, Reply, Tool};
 use aigit_plugin_kit::center::Client;
 use std::collections::BTreeMap;
 
@@ -41,13 +41,15 @@ pub(super) fn visitor_agent(event: &HookEvent) -> String {
 
 /// Handle `BeforeTool`:
 /// 1. Block whole-file overwrites of existing local files that have an
-///    undelivered `caught-up` note for this agent (without acquiring any hold).
+///    undelivered `caught-up` note for this agent when this call can carry
+///    `Reply::Deny` (without acquiring any hold).
 /// 2. Pre-acquire kernel `aigit hold` before a background, async-capable, or
 ///    foreground shell/multi-file tool starts executing, and snapshot the
 ///    current version for local foreground shell commands.
-pub(super) fn before_tool(host: &dyn Host, event: &HookEvent, tool: &Tool) -> Reply {
-    let needs_hold = tool.background != Some(false) || host.needs_foreground_hold(tool);
-    let has_whole_write = !tool.whole_file_writes.is_empty();
+pub(super) fn before_tool(input: &HookInput, resolvers: &dyn HookResolvers, tool: &Tool) -> Reply {
+    let event = &input.event;
+    let needs_hold = tool.background != Some(false) || input.foreground_hold;
+    let has_whole_write = input.replies.deny && !tool.whole_file_writes.is_empty();
     if !needs_hold && !has_whole_write {
         return Reply::Nothing;
     }
@@ -90,28 +92,19 @@ pub(super) fn before_tool(host: &dyn Host, event: &HookEvent, tool: &Tool) -> Re
             return Reply::Nothing;
         }
         if !existing_writes.is_empty() {
-            let local_agent = agent_of(event);
-            match check_whole_file_guard(
-                host,
-                event,
+            match run_whole_file_guard(
+                input,
+                resolvers,
                 &place,
-                &mut locked,
-                &local_agent,
+                locked,
                 &existing_writes,
                 at,
                 &mut did_seen,
                 &mut state_dirty,
             ) {
-                Ok(Some(reason)) => {
-                    if state_dirty && let Err(e) = locked.save(false) {
-                        eprintln!("aigit-agent: {e}");
-                    }
-                    return Reply::Deny { reason };
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    eprintln!("aigit-agent: {e}");
-                }
+                GuardStep::Deny(reason) => return Reply::Deny { reason },
+                GuardStep::Stop => return Reply::Nothing,
+                GuardStep::Continue(next) => locked = next,
             }
         }
     }
@@ -123,12 +116,80 @@ pub(super) fn before_tool(host: &dyn Host, event: &HookEvent, tool: &Tool) -> Re
         return Reply::Nothing;
     }
 
+    finish_before_tool_hold(
+        locked, &place, input, resolvers, tool, visitor, did_seen, at,
+    );
+    Reply::Nothing
+}
+
+enum GuardStep {
+    Deny(String),
+    Stop,
+    Continue(Locked),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_whole_file_guard(
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
+    place: &Place,
+    locked: Locked,
+    existing_writes: &[String],
+    at: u64,
+    did_seen: &mut bool,
+    state_dirty: &mut bool,
+) -> GuardStep {
+    let local_agent = agent_of(&input.event);
+    match check_whole_file_guard(
+        input,
+        resolvers,
+        place,
+        locked,
+        &local_agent,
+        existing_writes,
+        at,
+        did_seen,
+        state_dirty,
+    ) {
+        Ok(Some((mut next_locked, Some(reason)))) => {
+            if *state_dirty && let Err(e) = next_locked.save(false) {
+                eprintln!("aigit-agent: {e}");
+            }
+            GuardStep::Deny(reason)
+        }
+        Ok(Some((next_locked, None))) => GuardStep::Continue(next_locked),
+        Ok(None) => GuardStep::Stop,
+        Err((next_locked, e)) => {
+            eprintln!("aigit-agent: {e}");
+            next_locked.map_or(GuardStep::Stop, GuardStep::Continue)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_before_tool_hold(
+    mut locked: Locked,
+    place: &Place,
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
+    tool: &Tool,
+    visitor: bool,
+    did_seen: bool,
+    at: u64,
+) {
+    let event = &input.event;
     let agent = if visitor {
         visitor_agent(event)
     } else {
-        if !did_seen && let Err(e) = seen(&mut locked, &place, host, event, at) {
-            eprintln!("aigit-agent: {e}");
-            return Reply::Nothing;
+        if !did_seen {
+            locked = match seen(locked, place, input, resolvers, at, false) {
+                Ok(Some(locked)) => locked,
+                Ok(None) => return,
+                Err(e) => {
+                    eprintln!("aigit-agent: {e}");
+                    return;
+                }
+            };
         }
         let local_agent = agent_of(event);
         if let Some(head) = place.head_fast() {
@@ -138,12 +199,10 @@ pub(super) fn before_tool(host: &dyn Host, event: &HookEvent, tool: &Tool) -> Re
         }
         local_agent
     };
-
-    acquire_before_tool_hold(&mut locked.state, &place, tool, &agent, visitor, at);
+    acquire_before_tool_hold(&mut locked.state, place, tool, &agent, visitor, at);
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
-    Reply::Nothing
 }
 
 fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {
@@ -164,17 +223,19 @@ fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {
 /// advanced since `agent` last saw one of these files or events stirred the dir.
 #[allow(clippy::too_many_arguments)]
 fn check_whole_file_guard(
-    host: &dyn Host,
-    event: &HookEvent,
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
     place: &Place,
-    locked: &mut Locked,
+    mut locked: Locked,
     agent: &str,
     existing_writes: &[String],
     at: u64,
     did_seen: &mut bool,
     state_dirty: &mut bool,
-) -> Result<Option<String>, String> {
-    locked.ensure_seen_loaded()?;
+) -> Result<Option<(Locked, Option<String>)>, (Option<Locked>, String)> {
+    if let Err(e) = locked.ensure_seen_loaded() {
+        return Err((Some(locked), e));
+    }
     let cur_head = place.head_fast();
     let needs_refresh = locked.state.inbox.stirred.is_some()
         || cur_head.as_deref().is_none_or(|h| {
@@ -190,7 +251,11 @@ fn check_whole_file_guard(
                 })
         });
     if needs_refresh {
-        seen(locked, place, host, event, at)?;
+        locked = match seen(locked, place, input, resolvers, at, true) {
+            Ok(Some(locked)) => locked,
+            Ok(None) => return Ok(None),
+            Err(e) => return Err((None, e)),
+        };
         *did_seen = true;
         let aigit = Client::new(&place.root);
         let _ = snapshot_now_at(place, &aigit, &mut locked.state);
@@ -201,11 +266,8 @@ fn check_whole_file_guard(
     if locked.state.inbox.notes.len() != before_len {
         *state_dirty = true;
     }
-    Ok(caught_up_block_reason(
-        &locked.state,
-        agent,
-        existing_writes,
-    ))
+    let reason = caught_up_block_reason(&locked.state, agent, existing_writes);
+    Ok(Some((locked, reason)))
 }
 
 fn caught_up_block_reason(
@@ -290,14 +352,22 @@ pub(super) fn visitor_after_tool(call: &Call, state: &mut DirState, at: u64) -> 
         return Reply::Nothing;
     };
     let v_agent = visitor_agent(call.event);
-    hold::on_after_tool(state, &call.place, call.host, tool, &v_agent, at, at);
+    hold::on_after_tool(
+        state,
+        &call.place,
+        call.before_model,
+        tool,
+        &v_agent,
+        at,
+        at,
+    );
     let step = record::after_tool(state, &call.place, &call.aigit, tool);
     if let Some(snap) = &step.snapshot {
         refresh(state, &call.place, &call.aigit, snap);
         conflict::peers(state, &call.place, &call.aigit, snap, &step.files);
         record::observe(state, snap, snap.head.clone());
     }
-    deliver::say_visitor(state, call.host, call.event, &step.files, || {
+    deliver::say_visitor(state, call.replies, &step.files, || {
         Config::load_for(&call.place).wait
     })
 }

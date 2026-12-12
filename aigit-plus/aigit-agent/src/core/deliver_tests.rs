@@ -1,48 +1,12 @@
 use super::*;
-use crate::contract::{HostCapabilities, Moment, Output};
+use crate::contract::Moment;
 use crate::core::note::{CORE, MAIN, PerFile};
-use serde_json::{Value, json};
+use serde_json::json;
 
-struct StubHost {
-    can_carry: bool,
-}
-
-impl Host for StubHost {
-    fn name(&self) -> &'static str {
-        "stub"
-    }
-
-    fn parse_fields(
-        &self,
-        _hook: Option<&str>,
-        _payload: &Value,
-    ) -> Result<Option<HookEvent>, String> {
-        Ok(None)
-    }
-
-    fn capabilities(&self) -> HostCapabilities {
-        HostCapabilities {
-            before_model: true,
-            context_session_start: self.can_carry,
-            context_turn_start: self.can_carry,
-            context_before_model: self.can_carry,
-            context_before_tool: self.can_carry,
-            context_after_tool: self.can_carry,
-            context_task_update: self.can_carry,
-        }
-    }
-
-    fn body(&self, _event: &HookEvent, _reply: &Reply) -> Option<Value> {
-        None
-    }
-
-    fn render_hook(
-        &self,
-        _event: Option<&HookEvent>,
-        _hook: Option<&str>,
-        _reply: &Reply,
-    ) -> Output {
-        Output::quiet()
+fn caps(can_carry: bool) -> ReplyCapabilities {
+    ReplyCapabilities {
+        context: can_carry,
+        ..ReplyCapabilities::default()
     }
 }
 
@@ -88,11 +52,11 @@ fn per_file_note_names_only_touched_and_due_files() {
     s.put(w, false);
 
     // First call cannot carry: queues a.rs as due.
-    let silent = StubHost { can_carry: false };
+    let silent = caps(false);
     assert_eq!(
         say(
             &mut s,
-            &silent,
+            silent,
             &event(),
             MAIN,
             &["a.rs".into()],
@@ -102,10 +66,10 @@ fn per_file_note_names_only_touched_and_due_files() {
     );
 
     // Next call can carry and also touches c.rs: says a.rs and c.rs, not b.rs.
-    let loud = StubHost { can_carry: true };
+    let loud = caps(true);
     let got = text(say(
         &mut s,
-        &loud,
+        loud,
         &event(),
         MAIN,
         &["c.rs".into()],
@@ -116,7 +80,7 @@ fn per_file_note_names_only_touched_and_due_files() {
     // Remaining file b.rs is still undelivered and named alone when touched.
     let got = text(say(
         &mut s,
-        &loud,
+        loud,
         &event(),
         MAIN,
         &["b.rs".into()],
@@ -147,13 +111,13 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
     let other = Note::new(CORE, "o", false, vec!["a.rs".into()], "别的".into());
     s.put(other, false);
 
-    let loud = StubHost { can_carry: true };
+    let loud = caps(true);
     let read_a = ["a.rs".to_string()];
     // Reading a.rs silently clears a.rs from caught-up without saying anything.
     assert_eq!(
         say_read(
             &mut s,
-            &loud,
+            loud,
             &event(),
             MAIN,
             &[],
@@ -165,12 +129,12 @@ fn note_with_read_clears_is_cleared_silently_on_read_and_warns_only_on_edit() {
         Reply::Nothing
     );
     // Editing a.rs afterwards says only the unrelated note, not caught-up.
-    let got = text(say(&mut s, &loud, &event(), MAIN, &read_a, Wait::default));
+    let got = text(say(&mut s, loud, &event(), MAIN, &read_a, Wait::default));
     assert_eq!(got, "（aigit 附注）别的");
     // Editing b.rs (never re-read) warns with CAUGHT_UP_TEMPLATE and finishes the note.
     let got = text(say(
         &mut s,
-        &loud,
+        loud,
         &event(),
         MAIN,
         &["b.rs".into()],
@@ -195,12 +159,12 @@ fn directory_prefix_note_matches_files_under_directory_not_siblings() {
     );
     s.put(w, false);
 
-    let loud = StubHost { can_carry: true };
+    let loud = caps(true);
     // Sibling prefix `ab/x.rs` must NOT match `a`.
     assert_eq!(
         say(
             &mut s,
-            &loud,
+            loud,
             &event(),
             MAIN,
             &["ab/x.rs".into()],
@@ -211,7 +175,7 @@ fn directory_prefix_note_matches_files_under_directory_not_siblings() {
     // File inside `a/` matches and marks `"a"` told.
     let got = text(say(
         &mut s,
-        &loud,
+        loud,
         &event(),
         MAIN,
         &["a/sub/x.rs".into()],
@@ -222,7 +186,7 @@ fn directory_prefix_note_matches_files_under_directory_not_siblings() {
     assert_eq!(
         say(
             &mut s,
-            &loud,
+            loud,
             &event(),
             MAIN,
             &["a/other.rs".into()],
@@ -262,7 +226,7 @@ fn maybe_stale_distinguishes_files_main_and_both_premises() {
 #[test]
 fn once_plain_note_finishes_all_paths_on_first_delivery() {
     let mut s = DirState::fresh("/w");
-    let loud = StubHost { can_carry: true };
+    let loud = caps(true);
     let mut w = Note::new(
         CORE,
         "check-failed",
@@ -278,7 +242,7 @@ fn once_plain_note_finishes_all_paths_on_first_delivery() {
     assert_eq!(
         say(
             &mut s,
-            &loud,
+            loud,
             &event(),
             MAIN,
             &["c.rs".into()],
@@ -291,7 +255,7 @@ fn once_plain_note_finishes_all_paths_on_first_delivery() {
     // First matching edit delivers once and finishes the entire note.
     let got = text(say(
         &mut s,
-        &loud,
+        loud,
         &event(),
         MAIN,
         &["a.rs".into()],
@@ -304,7 +268,7 @@ fn once_plain_note_finishes_all_paths_on_first_delivery() {
     assert_eq!(
         say(
             &mut s,
-            &loud,
+            loud,
             &event(),
             MAIN,
             &["b.rs".into()],
@@ -356,21 +320,14 @@ fn revert_touched_at_a_silent_tool_waits_for_a_boundary_or_the_same_path() {
         false,
     );
     assert_eq!(
-        say(
-            &mut s,
-            &StubHost { can_carry: false },
-            &event(),
-            MAIN,
-            &paths,
-            Wait::default
-        ),
+        say(&mut s, caps(false), &event(), MAIN, &paths, Wait::default),
         Reply::Nothing
     );
-    let loud = StubHost { can_carry: true };
+    let loud = caps(true);
     assert!(
         text(say(
             &mut s,
-            &loud,
+            loud,
             &event(),
             MAIN,
             &["g".into()],
@@ -381,7 +338,7 @@ fn revert_touched_at_a_silent_tool_waits_for_a_boundary_or_the_same_path() {
     let mut next = event();
     next.moment = Moment::TurnStart;
     assert_eq!(
-        say(&mut s, &loud, &next, MAIN, &[], Wait::default),
+        say(&mut s, loud, &next, MAIN, &[], Wait::default),
         Reply::Nothing
     );
 }
@@ -417,11 +374,11 @@ fn peer_notes_on_same_file_merge_into_one_sentence_even_across_due_delivery() {
     );
 
     // Silent hook queues `f.txt` into `due` on both peer notes.
-    let silent = StubHost { can_carry: false };
+    let silent = caps(false);
     assert_eq!(
         say(
             &mut s,
-            &silent,
+            silent,
             &event(),
             MAIN,
             &["f.txt".into()],
@@ -431,8 +388,8 @@ fn peer_notes_on_same_file_merge_into_one_sentence_even_across_due_delivery() {
     );
 
     // Next loud hook delivers both peers merged into a single sentence.
-    let loud = StubHost { can_carry: true };
-    let got = text(say(&mut s, &loud, &event(), MAIN, &[], Wait::default));
+    let loud = caps(true);
+    let got = text(say(&mut s, loud, &event(), MAIN, &[], Wait::default));
     assert_eq!(got.lines().count(), 1, "must merge into one line: {got}");
     assert_eq!(
         got,
@@ -442,7 +399,7 @@ fn peer_notes_on_same_file_merge_into_one_sentence_even_across_due_delivery() {
     assert_eq!(
         say(
             &mut s,
-            &loud,
+            loud,
             &event(),
             MAIN,
             &["f.txt".into()],

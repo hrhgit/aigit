@@ -247,7 +247,7 @@ pub(super) fn wait_confirmed(
         reason: String::new(),
     };
     let continued = call.event.turn_end.as_ref().is_some_and(|t| t.continued);
-    if continued || !call.host.can_reply(call.event, &carried) {
+    if continued || !call.replies.allows(&carried) {
         return Some(locked);
     }
     let until = now().saturating_add(wait.confirm);

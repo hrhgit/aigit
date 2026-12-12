@@ -5,7 +5,7 @@ use super::deliver::stale_suffix;
 use super::premise::Wait;
 use super::run::now;
 use super::state::DirState;
-use crate::contract::{HookEvent, Host, Reply};
+use crate::contract::{HookEvent, Reply, ReplyCapabilities};
 
 /// Identity snapshot of a picked todo so it can be matched safely after
 /// releasing and re-acquiring the directory state lock around external wake I/O.
@@ -117,7 +117,7 @@ pub fn finish_picked(state: &mut DirState, picked: &[PickedNote], at: u64) {
 /// next end.
 pub fn hand_over(
     state: &mut DirState,
-    host: &dyn Host,
+    replies: ReplyCapabilities,
     event: &HookEvent,
     mine: impl Fn(Option<&str>) -> bool,
     wait: Wait,
@@ -130,7 +130,7 @@ pub fn hand_over(
         return Reply::Nothing;
     };
     let reply = Reply::Continue { reason };
-    if !host.can_reply(event, &reply) {
+    if !replies.allows(&reply) {
         return Reply::Nothing;
     }
     finish_todos(state, &picked, at);

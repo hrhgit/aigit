@@ -8,7 +8,7 @@ use super::place::Place;
 use super::premise::Wait;
 use super::run::now;
 use super::state::{self, DirState};
-use crate::contract::{HookEvent, Host, Reply};
+use crate::contract::{Reply, ReplyCapabilities};
 use std::path::Path;
 
 /// Read-only delivery for a visitor cross-directory write: report active
@@ -16,19 +16,11 @@ use std::path::Path;
 /// without mutating target-directory session, `told`, `said`, `due`, or `owner`.
 pub fn say_visitor(
     state: &DirState,
-    host: &dyn Host,
-    event: &HookEvent,
+    replies: ReplyCapabilities,
     changed: &[String],
     mut wait: impl FnMut() -> Wait,
 ) -> Reply {
-    if changed.is_empty()
-        || !host.can_reply(
-            event,
-            &Reply::Context {
-                text: String::new(),
-            },
-        )
-    {
+    if changed.is_empty() || !replies.context {
         return Reply::Nothing;
     }
     let at = now();
@@ -90,8 +82,7 @@ pub fn say_visitor(
 /// `origin_place`'s `inbox.notes` so `agent` hears them on its next hook that
 /// can carry `Context` (e.g. `agy` `BeforeModel` / `TurnStart`).
 pub fn deliver_notes(
-    host: &dyn Host,
-    event: &HookEvent,
+    replies: ReplyCapabilities,
     reply: Reply,
     origin_place: Option<&Place>,
     agent: &str,
@@ -100,12 +91,7 @@ pub fn deliver_notes(
     if notes.is_empty() {
         return reply;
     }
-    if host.can_reply(
-        event,
-        &Reply::Context {
-            text: String::new(),
-        },
-    ) {
+    if replies.context {
         let items: Vec<Note> = notes
             .iter()
             .enumerate()

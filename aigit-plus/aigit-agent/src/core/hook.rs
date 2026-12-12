@@ -18,23 +18,39 @@ use super::state::{self, DirState, IdleState, Locked};
 use super::texts;
 use super::turn;
 use super::where_dir::{self, Target};
-use crate::contract::{HookEvent, Host, Moment, Reply};
+use crate::contract::{
+    HookEvent, HookInput, HookResolvers, Host, HostHookResolvers, Lineage, Moment, Reply,
+    ReplyCapabilities, WakeWitness,
+};
 use aigit_plugin_kit::center::Client;
+use std::path::Path;
 
 pub use super::hook_land::{land_now, may_land};
 
 /// One hook call in one workdir.
 pub struct Call<'a> {
-    pub host: &'a dyn Host,
     pub event: &'a HookEvent,
+    pub replies: ReplyCapabilities,
+    pub before_model: bool,
     pub place: Place,
     pub aigit: Client,
 }
 
+/// Backward-compatible wrapper normalizing a native [`Host`] + [`HookEvent`]
+/// into [`decide_input`].
 pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
+    let input = host.normalize(event);
+    let resolvers = HostHookResolvers::new(host, event);
+    decide_input(&input, &resolvers)
+}
+
+/// Core decision entry point taking normalized facts, per-call capabilities,
+/// and optional lazy resolvers without depending on native [`Host`].
+pub fn decide_input(input: &HookInput, resolvers: &dyn HookResolvers) -> Reply {
+    let event = &input.event;
     if event.moment == Moment::BeforeTool {
         return match event.tool.as_ref() {
-            Some(tool) => before_tool(host, event, tool),
+            Some(tool) => before_tool(input, resolvers, tool),
             None => Reply::Nothing,
         };
     }
@@ -48,8 +64,7 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         Target::OutsideMainWrite => {
             let agent = agent_of(event);
             return deliver::deliver_notes(
-                host,
-                event,
+                input.replies,
                 Reply::Nothing,
                 None,
                 &agent,
@@ -58,8 +73,9 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         }
     };
     let mut call = Call {
-        host,
         event,
+        replies: input.replies,
+        before_model: input.before_model,
         aigit: Client::new(&place.root),
         place,
     };
@@ -92,17 +108,21 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
         handle_late_after_end(&mut locked, &call.place, event, at);
         return Reply::Nothing;
     }
-    if let Err(e) = seen(&mut locked, &call.place, host, event, at) {
-        eprintln!("aigit-agent: {e}");
-        return Reply::Nothing;
-    }
+    locked = match seen(locked, &call.place, input, resolvers, at, false) {
+        Ok(Some(locked)) => locked,
+        Ok(None) => return Reply::Nothing,
+        Err(e) => {
+            eprintln!("aigit-agent: {e}");
+            return Reply::Nothing;
+        }
+    };
     let session_id = locked
         .state
         .session
         .id
         .as_deref()
         .or(event.session.as_deref());
-    call.aigit.set_agent(agent_env(host, event, session_id));
+    call.aigit.set_agent(agent_env(event, session_id));
     dispatch_moment(&call, locked, at, &resolved.main_warnings)
 }
 
@@ -117,25 +137,15 @@ fn decide_visitor(
         eprintln!("aigit-agent: {e}");
         return Reply::Nothing;
     }
-    call.aigit.set_agent(agent_env(
-        call.host,
-        call.event,
-        call.event.session.as_deref(),
-    ));
+    call.aigit
+        .set_agent(agent_env(call.event, call.event.session.as_deref()));
     let reply = visitor_after_tool(call, &mut locked.state, at);
     if let Err(e) = locked.save(false) {
         eprintln!("aigit-agent: {e}");
     }
     drop(locked);
     let agent = agent_of(call.event);
-    deliver::deliver_notes(
-        call.host,
-        call.event,
-        reply,
-        cwd_place,
-        &agent,
-        main_warnings,
-    )
+    deliver::deliver_notes(call.replies, reply, cwd_place, &agent, main_warnings)
 }
 
 fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[String]) -> Reply {
@@ -246,12 +256,8 @@ pub(super) fn record_agent_head(state: &mut DirState, agent: &str, head: Option<
 }
 
 /// Value for `AIGIT_AGENT` (`<host>/<session>`) when recording versions.
-fn agent_env(host: &dyn Host, event: &HookEvent, session: Option<&str>) -> Option<String> {
-    let vendor = if !event.host.is_empty() {
-        event.host.as_str()
-    } else {
-        host.name()
-    };
+fn agent_env(event: &HookEvent, session: Option<&str>) -> Option<String> {
+    let vendor = event.host.as_str();
     let plain = vendor.starts_with(|c: char| c.is_ascii_alphanumeric())
         && vendor
             .chars()
@@ -266,46 +272,240 @@ fn agent_env(host: &dyn Host, event: &HookEvent, session: Option<&str>) -> Optio
     Some(format!("{vendor}/{session}"))
 }
 
-fn register_subagent(state: &mut DirState, host: &dyn Host, event: &HookEvent, at: u64) {
-    if let Some(sub) = &event.subagent {
-        let id = agent_of(event);
-        let needs_resolve = sub.id.is_some()
-            && sub.parent.is_none()
-            && !sub.parent_is_root
-            && !state.session.agents.contains_key(&id);
-        let (parent, is_root, unknown) = if sub.parent_is_root {
-            (None, true, false)
-        } else if sub.parent.is_some() {
-            (sub.parent.clone(), false, false)
-        } else if needs_resolve {
-            match host.resolve_lineage(event) {
-                Some((p, r)) => (p, r, false),
-                None => (None, false, true),
+struct SessionGuard {
+    id: Option<String>,
+    session_gen: u64,
+    ended: Option<u64>,
+}
+
+impl SessionGuard {
+    fn capture(state: &DirState) -> Self {
+        Self {
+            id: state.session.id.clone(),
+            session_gen: state.session.session_gen,
+            ended: state.session.ended,
+        }
+    }
+
+    fn matches(&self, state: &DirState) -> bool {
+        state.session.session_gen == self.session_gen
+            && state.session.ended == self.ended
+            && (self.id.is_none() || state.session.id == self.id)
+    }
+}
+
+enum LineageLookup {
+    NotRun,
+    Resolved(Option<Lineage>),
+}
+
+fn relock(data: &Path, dir: &str, load_seen: bool) -> Result<Locked, String> {
+    if load_seen {
+        state::lock(data, dir)
+    } else {
+        state::lock_light(data, dir)
+    }
+}
+
+fn needs_deferred_lineage(state: &DirState, event: &HookEvent) -> bool {
+    let Some(sub) = &event.subagent else {
+        return false;
+    };
+    let id = agent_of(event);
+    sub.id.is_some()
+        && sub.parent.is_none()
+        && !sub.parent_is_root
+        && !state.session.agents.contains_key(&id)
+}
+
+/// Resolve missing subagent lineage outside the directory lock, verifying
+/// session identity and generation before resuming.
+fn resolve_deferred_lineage(
+    locked: Locked,
+    place: &Place,
+    event: &HookEvent,
+    resolvers: &dyn HookResolvers,
+    at: u64,
+    keep_seen_loaded: bool,
+) -> Result<Option<(Locked, LineageLookup)>, String> {
+    if !needs_deferred_lineage(&locked.state, event) || !resolvers.can_resolve_lineage() {
+        return Ok(Some((locked, LineageLookup::NotRun)));
+    }
+    let snap = SessionGuard::capture(&locked.state);
+    let dir = locked.state.dir.clone();
+    drop(locked);
+    let lineage = resolvers.resolve_lineage();
+    let mut locked = relock(&place.data(), &dir, keep_seen_loaded)?;
+    hold::expire_stale(&mut locked.state, at);
+    if is_late_after_end(&locked.state, event) {
+        handle_late_after_end(&mut locked, place, event, at);
+        return Ok(None);
+    }
+    if !snap.matches(&locked.state) {
+        return Ok(None);
+    }
+    Ok(Some((locked, LineageLookup::Resolved(lineage))))
+}
+
+fn register_subagent(state: &mut DirState, event: &HookEvent, lookup: LineageLookup, at: u64) {
+    let Some(sub) = &event.subagent else {
+        return;
+    };
+    let id = agent_of(event);
+    let (parent, is_root, unknown) = if sub.parent_is_root {
+        (None, true, false)
+    } else if sub.parent.is_some() {
+        (sub.parent.clone(), false, false)
+    } else {
+        match lookup {
+            LineageLookup::Resolved(Some(l)) => (l.parent, l.parent_is_root, false),
+            LineageLookup::Resolved(None) => (None, false, true),
+            LineageLookup::NotRun if !state.session.agents.contains_key(&id) => (None, false, true),
+            LineageLookup::NotRun => (None, false, false),
+        }
+    };
+    state.register_agent(&id, parent.as_deref(), is_root, unknown, at);
+}
+
+fn handle_session_end(state: &mut DirState, place: &Place, event: &HookEvent, at: u64) {
+    if event.session.is_none() || event.session == state.session.id {
+        hold::drain_all(state, place, at);
+        // Close the session BEFORE settling so any revert discovered at
+        // `SessionEnd` is recorded as a post-session informational note
+        // (`todo = false`) instead of a blocking todo (X35).
+        state.close_session();
+        state.landing.reset_session();
+        let client = Client::new(&place.root);
+        match client.status() {
+            Ok(raw) => {
+                let snap = Snapshot::from(&raw);
+                outcome::settle(
+                    state,
+                    place,
+                    &snap.landing_view(),
+                    outcome::SettleAt::MidTurn,
+                );
             }
-        } else {
-            (None, false, false)
-        };
-        state.register_agent(&id, parent.as_deref(), is_root, unknown, at);
+            Err(error) => {
+                eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message)
+            }
+        }
+    }
+}
+
+fn sync_session_id(
+    locked: &mut Locked,
+    place: &Place,
+    event: &HookEvent,
+    at: u64,
+) -> Result<(), String> {
+    let Some(new_id) = &event.session else {
+        return Ok(());
+    };
+    if locked.state.session.id.as_deref() == Some(new_id.as_str()) {
+        return Ok(());
+    }
+    // A mid-session main-agent hook arriving before any `SessionStart` (e.g.
+    // a shared-dir subagent hook arrived first) attaches `session.id` without
+    // ending live subagents; an explicit `SessionStart`, post-`SessionEnd`
+    // restart, or genuine session change runs full `switch_session` (S-19).
+    let is_attach = locked.state.session.id.is_none()
+        && locked.state.session.ended.is_none()
+        && event.moment != Moment::SessionStart;
+    if is_attach {
+        locked.ensure_seen_loaded()?;
+        let old_tag = locked.state.session.looklog_tag();
+        looklog::retag(
+            &place.data(),
+            &mut locked.state,
+            old_tag.as_deref(),
+            Some(new_id),
+        )?;
+        locked.state.session.id = Some(new_id.clone());
+        locked.state.session.look_agent = None;
+        if !locked.state.session.seen.is_empty() || !locked.state.session.writers.is_empty() {
+            locked.state.session.seen_dirty = true;
+        }
+    } else {
+        hold::drain_all(&mut locked.state, place, at);
+        locked.state.switch_session(new_id.clone());
+    }
+    Ok(())
+}
+
+fn apply_wake_witness(
+    mut locked: Locked,
+    place: &Place,
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
+    at: u64,
+    keep_seen_loaded: bool,
+) -> Result<Option<Locked>, String> {
+    match &input.wake_witness {
+        WakeWitness::Keep => Ok(Some(locked)),
+        WakeWitness::Address { address } => {
+            if !address.is_empty() {
+                locked.state.session.wake_to = Some(address.clone());
+            }
+            Ok(Some(locked))
+        }
+        WakeWitness::Deferred { .. } => {
+            let prev = locked.state.session.wake_to.clone();
+            if !resolvers.needs_wake_resolve(prev.as_deref()) {
+                if let Some(to) = resolvers.resolve_wake_address(prev.as_deref()) {
+                    locked.state.session.wake_to = Some(to);
+                }
+                return Ok(Some(locked));
+            }
+            let snap = SessionGuard::capture(&locked.state);
+            let dir = locked.state.dir.clone();
+            locked.save(false)?;
+            drop(locked);
+            let resolved = resolvers.resolve_wake_address(prev.as_deref());
+            locked = relock(&place.data(), &dir, keep_seen_loaded)?;
+            hold::expire_stale(&mut locked.state, at);
+            if is_late_after_end(&locked.state, &input.event) {
+                handle_late_after_end(&mut locked, place, &input.event, at);
+                return Ok(None);
+            }
+            if !snap.matches(&locked.state) {
+                return Ok(None);
+            }
+            if let Some(to) = resolved
+                && locked.state.session.wake_to == prev
+            {
+                locked.state.session.wake_to = Some(to);
+            }
+            Ok(Some(locked))
+        }
     }
 }
 
 /// Note which session works here, whether it has ended, and who is above a
 /// subagent. Late events after `SessionEnd` have already been intercepted by
-/// [`is_late_after_end`] before reaching here.
+/// [`is_late_after_end`] before reaching here. Returns `Ok(None)` if the
+/// session ended or switched while an out-of-lock lookup ran.
 pub(super) fn seen(
-    locked: &mut Locked,
+    locked: Locked,
     place: &Place,
-    host: &dyn Host,
-    event: &HookEvent,
+    input: &HookInput,
+    resolvers: &dyn HookResolvers,
     at: u64,
-) -> Result<(), String> {
+    keep_seen_loaded: bool,
+) -> Result<Option<Locked>, String> {
+    let event = &input.event;
+    let Some((mut locked, lineage)) =
+        resolve_deferred_lineage(locked, place, event, resolvers, at, keep_seen_loaded)?
+    else {
+        return Ok(None);
+    };
     let state = &mut locked.state;
     state.session.hook_seq = state.session.hook_seq.saturating_add(1);
     state.session.last_hook = at;
     state.session.host = Some(event.host.clone());
     state.session.idle = IdleState::Busy;
     state.withdraw(CORE, alarms::WAKE_FAILED);
-    register_subagent(state, host, event, at);
+    register_subagent(state, event, lineage, at);
     if event.subagent.is_some() {
         // Multi-turn standalone worktree subagent resuming after an earlier exit:
         // reopen `session.ended` only when no main session owns this directory.
@@ -323,69 +523,15 @@ pub(super) fn seen(
             }
             state.session.ended = None;
         }
-        return Ok(());
+        return Ok(Some(locked));
     }
     if event.moment == Moment::SessionEnd {
-        if event.session.is_none() || event.session == state.session.id {
-            hold::drain_all(state, place, at);
-            // Close the session BEFORE settling so any revert discovered at
-            // `SessionEnd` is recorded as a post-session informational note
-            // (`todo = false`) instead of a blocking todo (X35).
-            state.close_session();
-            state.landing.reset_session();
-            let client = Client::new(&place.root);
-            match client.status() {
-                Ok(raw) => {
-                    let snap = Snapshot::from(&raw);
-                    outcome::settle(
-                        state,
-                        place,
-                        &snap.landing_view(),
-                        outcome::SettleAt::MidTurn,
-                    );
-                }
-                Err(error) => {
-                    eprintln!("aigit-agent: 会话结束时读取撤回记录失败：{}", error.message)
-                }
-            }
-        }
-        return Ok(());
+        handle_session_end(state, place, event, at);
+        return Ok(Some(locked));
     }
-    if let Some(new_id) = &event.session
-        && state.session.id.as_deref() != Some(new_id.as_str())
-    {
-        // A mid-session main-agent hook arriving before any `SessionStart` (e.g.
-        // a shared-dir subagent hook arrived first) attaches `session.id` without
-        // ending live subagents; an explicit `SessionStart`, post-`SessionEnd`
-        // restart, or genuine session change runs full `switch_session` (S-19).
-        let is_attach = state.session.id.is_none()
-            && state.session.ended.is_none()
-            && event.moment != Moment::SessionStart;
-        if is_attach {
-            locked.ensure_seen_loaded()?;
-            let old_tag = locked.state.session.looklog_tag();
-            looklog::retag(
-                &place.data(),
-                &mut locked.state,
-                old_tag.as_deref(),
-                Some(new_id),
-            )?;
-            locked.state.session.id = Some(new_id.clone());
-            locked.state.session.look_agent = None;
-            if !locked.state.session.seen.is_empty() || !locked.state.session.writers.is_empty() {
-                locked.state.session.seen_dirty = true;
-            }
-        } else {
-            hold::drain_all(state, place, at);
-            state.switch_session(new_id.clone());
-        }
-    }
-    let state = &mut locked.state;
-    if let Some(to) = host.wake_address_with_prev(event, state.session.wake_to.as_deref()) {
-        state.session.wake_to = Some(to);
-    }
-    state.session.ended = None;
-    Ok(())
+    sync_session_id(&mut locked, place, event, at)?;
+    locked.state.session.ended = None;
+    apply_wake_witness(locked, place, input, resolvers, at, keep_seen_loaded)
 }
 
 /// How the directory is now, and what is to be said caught up.
@@ -421,19 +567,21 @@ fn session_start(call: &Call, state: &mut DirState) -> Reply {
     state.session.last_files.clear();
     let session = call.event.session.clone().unwrap_or_default();
     if state.session.reminded.as_deref() == Some(session.as_str()) {
-        return deliver::say(state, call.host, call.event, &agent, &[], || {
+        return deliver::say(state, call.replies, call.event, &agent, &[], || {
             Config::load_for(&call.place).wait
         });
     }
     let mut reply = Reply::Context {
         text: texts::SESSION_START.into(),
     };
-    if !call.host.can_reply(call.event, &reply) {
+    if !call.replies.allows(&reply) {
         return Reply::Nothing;
     }
-    if let Reply::Context { text } = deliver::say(state, call.host, call.event, &agent, &[], || {
-        Config::load_for(&call.place).wait
-    }) {
+    if let Reply::Context { text } =
+        deliver::say(state, call.replies, call.event, &agent, &[], || {
+            Config::load_for(&call.place).wait
+        })
+    {
         reply = Reply::Context {
             text: format!("{}\n{text}", texts::SESSION_START),
         };
@@ -478,7 +626,7 @@ fn due(call: &Call, locked: &mut Locked, at: u64) -> Result<Reply, String> {
     }
     Ok(deliver::say(
         &mut locked.state,
-        call.host,
+        call.replies,
         call.event,
         &agent,
         &[],

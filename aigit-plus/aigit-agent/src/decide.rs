@@ -7,7 +7,7 @@
 //!   event instead of the core's, so a test can check how the adapter
 //!   renders it.
 
-use crate::contract::{HookEvent, Host, Reply};
+use crate::contract::{HookEvent, HookInput, HookResolvers, Host, HostHookResolvers, Reply};
 use std::io::Write;
 use std::path::Path;
 
@@ -15,13 +15,30 @@ pub fn decide(host: &dyn Host, event: &HookEvent) -> Reply {
     if let Some(path) = std::env::var_os("AIGIT_AGENT_LOG") {
         append_log(Path::new(&path), event);
     }
-    if let Some(reply) = std::env::var("AIGIT_AGENT_REPLY")
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-    {
+    if let Some(reply) = override_reply() {
         return reply;
     }
-    crate::core::decide(host, event)
+    let input = host.normalize(event);
+    let resolvers = HostHookResolvers::new(host, event);
+    crate::core::decide_input(&input, &resolvers)
+}
+
+/// Decision entry point taking normalized [`HookInput`] and optional lazy
+/// [`HookResolvers`] directly (without requiring a native [`Host`]).
+pub fn decide_input(input: &HookInput, resolvers: &dyn HookResolvers) -> Reply {
+    if let Some(path) = std::env::var_os("AIGIT_AGENT_LOG") {
+        append_log(Path::new(&path), &input.event);
+    }
+    if let Some(reply) = override_reply() {
+        return reply;
+    }
+    crate::core::decide_input(input, resolvers)
+}
+
+fn override_reply() -> Option<Reply> {
+    std::env::var("AIGIT_AGENT_REPLY")
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
 }
 
 fn write_event_line(writer: &mut impl Write, event: &HookEvent) -> std::io::Result<()> {

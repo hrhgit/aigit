@@ -10,6 +10,14 @@
   四家支持矩阵统一见 [hosts/README.md](hosts/README.md)。
 - **只经命令和 JSON 与 aigit 来往。** 统一走 `aigit-plugin-kit::center`
   （`publish`、`hold`、`queue wait`、`status`、`dirs`、`request` / `latest`）。
+- **规范化事实与能力边界**：四家内置适配器先把宿主原生载荷归约为显式数据结构 `HookInput`
+  （带版本号 `CONTRACT_VERSION`、剥离 `raw` 的 `HookEvent`、`session_source`、本次调用的
+  `ReplyCapabilities`、`before_model`、`foreground_hold` 与 `WakeWitness`），核心决策入口
+  `core::decide_input` 与反向叫醒入口 `core::wake_dir_with`（经 `WakeAdapter` / `WakeRegistry`）
+  均不依赖原生 `Host` 或四家名字；保留旧命令 `aigit-agent hook <宿主> [<事件>]`、`hosts --json`、
+  `hosts --emit-matchers` 与兼容入口 `core::decide`。未知事实保留未知；子 agent 谱系
+  （`resolve_lineage`）与延迟叫醒地址发现（如 `agy` 扫日志缓存端口）只在状态确有需要时经
+  `HookResolvers` 在目录锁外按需执行，写回前核对会话代数，普通工具调用不做昂贵查询。
 - **跨目录写与会话所有权分开。** 只有显式写路径走跨目录路由，一次扫描全部写路径，
   区分 `Local`、`Visitor`、`OutsideMainWrite`，详见 [subagents.md](subagents.md)。
 
@@ -18,9 +26,9 @@
 | 时刻 | 做什么 |
 |---|---|
 | `SessionStart` | 用普通 git 说法提醒一次（每会话一次）：改动会自动落到主干，`git commit`、一轮结束、测试跑通、转去改别处等时候都会落（时机见 `landing.md`），不用另外操作；同一会话再次开始也刷新快照并交付未说的撤回和延期待办，清理已删目录状态 |
-| `BeforeTool` | 按宿主唯一的 `ToolHoldSpec` 表对后台与前台 shell/多文件工具占 `hold`；对整文件覆写工具检查未读的 `caught-up`，命中则回 `Reply::Deny` 要求先读再写（不占 `hold`）；其余普通工具经轻量 serde 窥探直接短路返回 |
+| `BeforeTool` | 按显式 `foreground_hold` 与后台标志占 `hold`（内置四家来自单一 `ToolHoldSpec` 表）；仅在本次调用支持 `Reply::Deny`（`replies.deny`）时对整文件覆写检查未读 `caught-up`，命中则回 `Reply::Deny` 且不占 `hold`（不支持阻止时保留附注到后续时机并照常按需占 `hold`）；其余普通工具经轻量 serde 窥探直接短路返回 |
 | `AfterTool` | 知道改了哪些文件就 `publish --path`，命令类整目录 `publish`，只读不记；按时机请求落地（提交、检查通过、信号 4/5）；送出该说的话 |
-| `BeforeModel` | 清理未确认的试探占位并同步 HEAD；宿主工具后带不回话时（`agy`）在此送出 `inbox.notes` 里的话；是否能回话由 `can_reply` 决定 |
+| `BeforeModel` | 清理未确认的试探占位并同步 HEAD；宿主工具后带不回话时（`agy`）在此送出 `inbox.notes` 里的话；是否能回话由本次 `replies.context` 决定 |
 | `TurnEnd` | 先放掉这一轮该放的占位，无开着的后台任务时用 `publish --catch-up` 发版并请求落地（见 [landing.md](landing.md)），并按边界结算退回、交出未说完的待办或冲突 |
 | 子 agent 结束 | 只看 `session.agents` 判角色：共目录（`Helper`）只放自身占位并移交代办、不落地；独立工作目录（`Lead`）走完整回合结束表 |
 
@@ -29,7 +37,10 @@
 
 ## 每次工具调用的开销
 
-下表为 WSL2 release 实测中位数（脚本见 `aigit-plus/aigit-agent/bench/hookbench.py`）：
+下表为 WSL2 release 实测中位数（脚本见 `aigit-plus/aigit-agent/bench/hookbench.py`，支持
+`--host claude|codex|agy|dsh`、`--entry`、`--compare-bin-dir`、`--compare-entry` 切换与对照入口，
+并输出样本数、中位数、P90、P95、最大值及 `aigit-agent`/`aigit`/`git` 进程数；普通 `BeforeTool`
+短路时额外启动底座和 `aigit`/`git` 次数均为 0）：
 
 | hook | 仓库 10 个文件 | 2000 个文件 | 另挂着 200 条话 |
 |---|---|---|---|

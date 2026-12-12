@@ -9,7 +9,7 @@ use super::hold::{
 };
 use super::place::Place;
 use super::state::{DirState, HoldKind};
-use crate::contract::{Host, TaskState, Tool};
+use crate::contract::{TaskState, Tool};
 
 fn collect_promotable_foreground(state: &DirState, agent: &str) -> Vec<(String, Option<String>)> {
     state
@@ -80,7 +80,7 @@ pub fn confirm_turn_background(
 pub fn on_after_tool(
     state: &mut DirState,
     place: &Place,
-    host: &dyn Host,
+    has_before_model: bool,
     tool: &Tool,
     agent: &str,
     at: u64,
@@ -109,7 +109,7 @@ pub fn on_after_tool(
     }
 
     let released_fg = release_by_tool_id(state, place, agent, tool.id.as_deref(), at);
-    if !released_fg && !host.capabilities().before_model {
+    if !released_fg && !has_before_model {
         // M-06(1): hosts without `BeforeModel` (Codex) serialize mutating tools,
         // so a later unrelated tool completing reclaims any denied foreground hold.
         drain_agent_foreground(state, place, agent, at);

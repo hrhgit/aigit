@@ -8,7 +8,9 @@ pub mod dsh;
 mod lineage;
 mod util;
 
-use crate::contract::{Host, Moment, Reply, Subagent, TurnEnd, TurnOutcome};
+use crate::contract::{
+    Host, HostWakeAdapter, Moment, Reply, Subagent, TurnEnd, TurnOutcome, WakeAdapter,
+};
 use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
@@ -354,6 +356,11 @@ pub fn by_name(name: &str) -> Option<Box<dyn Host>> {
         "dsh" => Some(Box::new(dsh::Dsh)),
         _ => None,
     }
+}
+
+/// Resolve a built-in host's reverse-wake adapter by name.
+pub fn wake_adapter(name: &str) -> Option<Box<dyn WakeAdapter>> {
+    by_name(name).map(|host| Box::new(HostWakeAdapter(host)) as Box<dyn WakeAdapter>)
 }
 
 /// Derived host-bundle `BeforeTool` matchers emitted from each host's single

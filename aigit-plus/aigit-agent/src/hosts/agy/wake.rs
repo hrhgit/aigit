@@ -86,6 +86,21 @@ pub(super) fn wake_address(raw: &Value) -> Option<String> {
     None
 }
 
+/// Whether [`wake_address_with_prev`] needs to scan agy logs on disk
+/// (expensive I/O that must run outside the directory lock).
+pub(super) fn needs_log_scan(event: &HookEvent, prev: Option<&str>) -> bool {
+    if !matches!(event.moment, Moment::SessionStart | Moment::TurnEnd) {
+        return false;
+    }
+    if event.session.as_deref().is_none_or(str::is_empty) {
+        return false;
+    }
+    let prev_addr = parse_address(prev);
+    let event_app_dir = wake_address(&event.raw);
+    let app_dir_changed = event_app_dir.is_some() && event_app_dir != prev_addr.app_dir;
+    !(prev_addr.port.is_some() && !app_dir_changed)
+}
+
 /// Resolve agy's `wake_to`, caching the discovered HTTP port once per session
 /// on `SessionStart`/`TurnEnd` without rescanning logs on hot tool hooks or
 /// overwriting an already-cached port.

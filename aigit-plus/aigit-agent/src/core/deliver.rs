@@ -25,7 +25,7 @@ use super::run::now;
 use super::snapshot::Snapshot;
 use super::state::DirState;
 use super::texts::{self, Message};
-use crate::contract::{HookEvent, Host, Moment, Reply};
+use crate::contract::{HookEvent, Moment, Reply, ReplyCapabilities};
 use aigit_plugin_kit::center::Client;
 use std::path::Path;
 
@@ -244,13 +244,13 @@ pub(super) fn stale_suffix(state: &DirState, note: &Note) -> &'static str {
 /// word actually awaits confirmation (M-08).
 pub fn say(
     state: &mut DirState,
-    host: &dyn Host,
+    replies: ReplyCapabilities,
     event: &HookEvent,
     agent: &str,
     changed: &[String],
     wait: impl FnMut() -> Wait,
 ) -> Reply {
-    say_read(state, host, event, agent, changed, &[], &[], false, wait)
+    say_read(state, replies, event, agent, changed, &[], &[], false, wait)
 }
 
 /// Whether `agent` (at `event`) is allowed to hear note `w`.
@@ -282,7 +282,7 @@ fn is_audible(state: &DirState, event: &HookEvent, agent: &str, w: &Note) -> boo
 #[allow(clippy::too_many_arguments)]
 pub fn say_read(
     state: &mut DirState,
-    host: &dyn Host,
+    replies: ReplyCapabilities,
     event: &HookEvent,
     agent: &str,
     changed: &[String],
@@ -292,12 +292,7 @@ pub fn say_read(
     mut wait: impl FnMut() -> Wait,
 ) -> Reply {
     state.prune_missing_note_paths();
-    let carry = host.can_reply(
-        event,
-        &Reply::Context {
-            text: String::new(),
-        },
-    );
+    let carry = replies.context;
     let at = now();
     let mut message = Message::default();
     let mut peer_hits: Vec<(usize, Vec<String>)> = Vec::new();

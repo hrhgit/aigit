@@ -95,7 +95,7 @@ pub(super) fn after_tool(
     hold::on_after_tool(
         &mut locked.state,
         &call.place,
-        call.host,
+        call.before_model,
         tool,
         &agent,
         at,
@@ -190,7 +190,7 @@ fn deliver_after_tool(
     }
     deliver::say_read(
         state,
-        call.host,
+        call.replies,
         call.event,
         agent,
         step_files,
