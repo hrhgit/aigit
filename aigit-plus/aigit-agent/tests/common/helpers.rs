@@ -98,7 +98,11 @@ fn wait_caught_up_inner(scene: &Scene, dir: &str, file_check: Option<(&str, &str
         let head = scene.git(&dir_path, &["rev-parse", "HEAD"]);
         let ws = work_state_readonly(scene, &dir_path);
         let reached = head == main || is_ancestor(scene, &dir_path, &main, &head);
-        if content_ok && ws["caught_up_from"].is_string() && ws["merging"].is_null() && reached {
+        // 状态文件只存跟主干的步子（`caught_up_from` 由 status 从步子算出来，不落盘）。
+        let caught = ws["caught_up_steps"]
+            .as_array()
+            .is_some_and(|steps| !steps.is_empty());
+        if content_ok && caught && ws["merging"].is_null() && reached {
             Ok(())
         } else {
             let content = file_check.map(|(f, _)| fs::read_to_string(dir_path.join(f)).ok());
