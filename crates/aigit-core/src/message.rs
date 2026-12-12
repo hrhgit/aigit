@@ -169,8 +169,9 @@ pub(crate) fn landing(l: &Landing, changed: &[String]) -> String {
             text.push_str(subject);
         }
     }
+    begin_trailers(&mut text);
     text.push_str(&format!(
-        "\n\n{}: {}\n{}: {}\n",
+        "{}: {}\n{}: {}\n",
         trailers::CHANGE,
         l.change,
         trailers::VERSION,
@@ -185,6 +186,36 @@ pub(crate) fn landing(l: &Landing, changed: &[String]) -> String {
         ));
     }
     text
+}
+
+/// Start the kernel's trailers the way `git commit --trailer` does: in the
+/// message's own trailer block when its last paragraph is one, so a caller's
+/// trailers stay trailers; else after a blank line. A block naming a key the
+/// kernel writes stays a paragraph of its own, where the kernel never reads it.
+fn begin_trailers(text: &mut String) {
+    const KERNEL: [&str; 10] = [
+        trailers::CHANGE,
+        trailers::VERSION,
+        trailers::PREVIOUS,
+        trailers::LABEL,
+        trailers::REVERT,
+        trailers::ROLLBACK,
+        trailers::ROLLBACK_UPTO,
+        trailers::MACHINE,
+        trailers::AGENT,
+        trailers::CATCH_UP,
+    ];
+    let own = |line: &str| {
+        line.split_once(": ").is_some_and(|(key, _)| {
+            !key.is_empty()
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                && !KERNEL.iter().any(|k| k.eq_ignore_ascii_case(key))
+        })
+    };
+    let joins = text
+        .rsplit_once("\n\n")
+        .is_some_and(|(_, last)| !last.trim().is_empty() && last.lines().all(own));
+    text.push_str(if joins { "\n" } else { "\n\n" });
 }
 
 /// `a、b、c`, or `a、b、c 等 N 个文件` past `max` of them, in name order.
@@ -213,7 +244,8 @@ pub(crate) fn revert(message: &str, change: &str, title: &str, landing: &str, wh
         };
         text = format!("撤回：{what}");
     }
-    text.push_str(&format!("\n\n{}: {landing}\n", trailers::REVERT));
+    begin_trailers(&mut text);
+    text.push_str(&format!("{}: {landing}\n", trailers::REVERT));
     who.push_trailers(&mut text);
     text
 }
@@ -234,8 +266,9 @@ pub(crate) fn rollback(
         let at = &target[..12.min(target.len())];
         text = format!("退回到 {at}：{subject}");
     }
+    begin_trailers(&mut text);
     text.push_str(&format!(
-        "\n\n{}: {target}\n{}: {upto}\n",
+        "{}: {target}\n{}: {upto}\n",
         trailers::ROLLBACK,
         trailers::ROLLBACK_UPTO,
     ));
@@ -315,6 +348,38 @@ mod tests {
             text,
             "退回到 111111111111：init\n\nAigit-Rollback: 1111111111111111\nAigit-Rollback-Upto: 2222222222222222\nAigit-Revert: aaaa\nAigit-Revert: bbbb\n"
         );
+    }
+
+    #[test]
+    fn a_callers_trailers_share_the_kernels_block_unless_they_name_its_keys() {
+        let who = Who::from_ident(crate::Ident {
+            name: "n".into(),
+            email: "e".into(),
+        });
+        // Its own trailers join the block, so `git interpret-trailers` sees them.
+        let text = rollback("让路\n\n内容没丢\n\nX-Yield: m2", "t", "u", "", &[], &who);
+        assert_eq!(
+            text,
+            "让路\n\n内容没丢\n\nX-Yield: m2\nAigit-Rollback: t\nAigit-Rollback-Upto: u\n"
+        );
+        assert_eq!(read_trailers(&text, "X-Yield"), ["m2"]);
+        let text = revert("撤\n\nCo-Authored-By: a <a@b>", "c", "", "l", &who);
+        assert_eq!(text, "撤\n\nCo-Authored-By: a <a@b>\nAigit-Revert: l\n");
+        // A key the kernel writes keeps the caller's block apart: it is never read.
+        let text = revert("撤\n\nAigit-Revert: forged", "c", "", "l", &who);
+        assert_eq!(read_trailers(&text, trailers::REVERT), ["l"]);
+        let text = revert("撤\n\naigit-change: forged\nX: y", "c", "", "l", &who);
+        assert_eq!(
+            text,
+            "撤\n\naigit-change: forged\nX: y\n\nAigit-Revert: l\n"
+        );
+        // A one-paragraph message or a plain last paragraph is not a block.
+        assert_eq!(
+            revert("Fix: x", "c", "", "l", &who),
+            "Fix: x\n\nAigit-Revert: l\n"
+        );
+        let text = revert("撤\n\n原因: 测试挂了 很久", "c", "", "l", &who);
+        assert_eq!(text, "撤\n\n原因: 测试挂了 很久\n\nAigit-Revert: l\n");
     }
 
     #[test]
