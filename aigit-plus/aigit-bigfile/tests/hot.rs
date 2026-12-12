@@ -330,8 +330,10 @@ fn rst_heading_conflict_not_misclassified_as_inserts() {
 #[test]
 fn small_files_and_same_section_do_not_give_contradictory_split_advice() {
     let lab = Lab::new("small-consistent");
-    // 1. 10 行文件反复撞在同一段（same）：说“拆文件没用”，且绝不再说“现在适合拆”。
+    // 1. 11 行文件反复撞在同一段（same）：说“拆文件没用”，且绝不再说“现在适合拆”。
+    // 2. 11 行文件只撞过 1 次（单段单次）：不标“散在各处”，不建议“按主题拆文件”，也不说“现在适合拆”。
     base(&lab, "src/greet.py", CODE);
+    base(&lab, "src/app.py", CODE);
     let dirs: Vec<_> = ["a", "b", "c"].iter().map(|n| lab.connect(n)).collect();
     for (i, d) in dirs.iter().enumerate() {
         lab.publish(
@@ -340,8 +342,6 @@ fn small_files_and_same_section_do_not_give_contradictory_split_advice() {
             &CODE.replace("    2\n", &format!("    2{i}\n")),
         );
     }
-    // 2. 11 行文件只撞过 1 次（单段单次）：不标“散在各处”，不建议“按主题拆文件”，也不说“现在适合拆”。
-    base(&lab, "src/app.py", CODE);
     lab.publish(&dirs[0], "src/app.py", &CODE.replace("    1\n", "    1a\n"));
     lab.publish(&dirs[1], "src/app.py", &CODE.replace("    1\n", "    1b\n"));
 
