@@ -175,7 +175,9 @@ fn resolve_self_policy<'a>(
 fn build_open_changes(open_changes: &[Value], self_machine: &str) -> BTreeMap<String, ChangeEntry> {
     let mut changes = BTreeMap::new();
     for ch in open_changes {
-        if !is_own_change(ch, self_machine) {
+        // 没有目录挂着的改动（落地被撤回、内核重开时目录早已收尾）不是谁在做的活，
+        // 命令行下一次收尾就关掉它；推出去会在对端闪现一个“进行中的改动”。
+        if !is_own_change(ch, self_machine) || ch["dir"]["attached"] == Value::Bool(false) {
             continue;
         }
         let Some(cid) = ch["id"].as_str() else {
@@ -257,4 +259,18 @@ fn build_delete_ops(
         .filter(|(_, cid)| own_ids.contains(cid))
         .map(|(remote_ref, _)| PushOp::Delete { remote_ref })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_change_no_directory_holds_is_not_listed_as_in_progress() {
+        let held = json!({"id": "c1", "latest": {"commit": "v1"}, "dir": {"machine": "m", "attached": true}});
+        let reopened = json!({"id": "c2", "latest": {"commit": "v2"}, "dir": {"machine": "m", "attached": false}});
+        let changes = build_open_changes(&[held, reopened], "m");
+        assert_eq!(changes.keys().collect::<Vec<_>>(), ["c1"]);
+    }
 }
