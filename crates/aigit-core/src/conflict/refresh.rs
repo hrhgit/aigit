@@ -34,12 +34,25 @@ fn shapes_of(
     open: Vec<VersionSnap>,
     out: &mut Computed,
 ) -> Result<Vec<Shape>> {
-    let mut shapes: Vec<Shape> = open.into_iter().filter_map(|l| cx.shape(l)).collect();
+    let mut shapes = Vec::with_capacity(open.len());
+    for version in open {
+        let id = version.change.clone();
+        match cx.shape(version) {
+            Ok(shape) => shapes.push(shape),
+            Err(e) => out.incomplete(&id, &e),
+        }
+    }
     let all: Vec<usize> = (0..shapes.len()).collect();
     cx.settle(&mut shapes, &all, false, &mut out.batch)?;
     // A change whose merge failed gets no advice, and must not take
     // everyone else's away. Asking to land it says what is wrong with it.
-    shapes.retain(|s| !matches!(s.onto, Onto::Failed));
+    shapes.retain(|s| {
+        if let Onto::Failed(e) = &s.onto {
+            out.incomplete(&s.latest.change, e);
+            return false;
+        }
+        true
+    });
     Ok(shapes)
 }
 
@@ -47,8 +60,6 @@ fn shapes_of(
 fn note_main(s: &Shape, main: &str, out: &mut Computed) -> bool {
     let change = s.latest.change.clone();
     let version = s.latest.version.clone();
-    out.evaluated_main.insert(change.clone(), version.clone());
-    out.evaluated_paths.insert(change.clone(), version.clone());
     match &s.onto {
         Onto::Merged(onto) if !onto.clean() => {
             out.dirty_on_main.insert(change.clone());
@@ -77,7 +88,12 @@ fn compute_conflicts(
         (!scopes.is_empty()).then(|| scopes.iter().map(String::as_str).collect());
     let mut out = Computed::default();
     let mut cx = Context::new(store, main_tree, policy);
-    let (wanted, deferred): (Vec<_>, Vec<_>) = latest_open(&store.db)?.into_iter().partition(|l| {
+    let open = latest_open(&store.db)?;
+    out.versions = open
+        .iter()
+        .map(|v| (v.change.clone(), v.version.clone()))
+        .collect();
+    let (wanted, deferred): (Vec<_>, Vec<_>) = open.into_iter().partition(|l| {
         scope_set
             .as_ref()
             .is_none_or(|s| s.contains(l.change.as_str()))
@@ -96,8 +112,6 @@ fn compute_conflicts(
     // Phase 2: the rest, as far as pairs need: those that met main are
     // merged onto it, so cross-baseline renames are indexed.
     for s in shapes_of(&mut cx, deferred, &mut out)? {
-        out.evaluated_paths
-            .insert(s.latest.change.clone(), s.latest.version.clone());
         if !s.onto.is_clean() {
             out.dirty_on_main.insert(s.latest.change.clone());
         }
@@ -127,25 +141,33 @@ fn refresh_locked(store: &Store, scopes: &[String]) -> Result<()> {
     let mut computed = compute_conflicts(store, &main, &main_tree, scopes, policy)?;
     let wrote = computed.batch.wrote();
     test_pause("refresh_before_write");
-    store.write(|db| {
+    let incomplete = store.write(|db| {
         computed.batch.flush(db)?;
         if meta_get(db, "last_main")?.as_deref() != Some(main.as_str()) {
-            return Ok(()); // main moved while we computed; the mover refreshes
+            return Ok(false); // main moved while we computed; the mover refreshes
         }
         if meta_get(db, "merge_rules")?.as_deref() != Some(rules.as_str()) {
-            return Ok(()); // the rules changed; whoever saw it left a note
+            return Ok(false); // the rules changed; whoever saw it left a note
         }
-        apply_computed(db, scopes, &computed)?;
+        // Consume only work held at the start. Another refresh may have
+        // finished it while we waited: a late failure cannot undo its work.
+        let mut removed = 0;
         if scopes.is_empty() {
-            db.execute("DELETE FROM stale WHERE id<=?1", [owed])?;
+            removed = db.execute("DELETE FROM stale WHERE id<=?1", [owed])?;
         } else {
             let mut stmt = db.prepare_cached("DELETE FROM stale WHERE id<=?1 AND change_id=?2")?;
             for change in scopes {
-                stmt.execute(params![owed, change])?;
+                removed += stmt.execute(params![owed, change])?;
             }
         }
-        Ok(())
+        if removed == 0 {
+            return Ok(false);
+        }
+        apply_computed(db, scopes, &computed)
     })?;
+    if incomplete && let Some(failure) = computed.failure {
+        return err("git", format!("{failure}，未完成的比较留待下次请求重算"));
+    }
     if wrote || scopes.is_empty() {
         store.trim_caches()?;
     }
@@ -155,20 +177,21 @@ fn refresh_locked(store: &Store, scopes: &[String]) -> Result<()> {
 /// Do the refreshes that were asked for and never finished: whoever asked died
 /// before doing them, or is about to. Advice only, so a failure here is not
 /// the caller's failure; the note stays and the next command tries again.
-pub fn catch_up(store: &Store) {
-    let owed = column::<String>(&store.db, "SELECT DISTINCT change_id FROM stale", []);
-    let Ok(owed) = owed else { return };
+/// Return false when busy, so this session will look again next time.
+pub fn catch_up(store: &Store) -> Result<bool> {
+    let owed = column::<String>(&store.db, "SELECT DISTINCT change_id FROM stale", [])?;
     if owed.is_empty() {
-        return;
+        return Ok(true);
     }
     // Someone is refreshing right now, so they are alive. What they do not
     // cover keeps its note, and the next command looks again.
-    let Ok(Some(_lock)) = store.try_take_lock("refresh.lock") else {
-        return;
+    let Some(_lock) = store.try_take_lock("refresh.lock")? else {
+        return Ok(false);
     };
     if owed.iter().any(String::is_empty) {
-        let _ = refresh_locked(store, &[]);
+        refresh_locked(store, &[])
     } else {
-        let _ = refresh_locked(store, &owed);
-    }
+        refresh_locked(store, &owed)
+    }?;
+    Ok(true)
 }

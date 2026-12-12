@@ -152,13 +152,15 @@ fn land_all(
             p.y_lands = cx.onto_tree(&shapes[p.y]);
         }
     }
-    let failed = |s: &Shape| matches!(s.onto, Onto::Failed);
     let mut ready = vec![];
     for p in pairs {
         if p.x_lands.is_some() && p.y_lands.is_some() {
             ready.push(p);
-        } else if failed(&shapes[p.x]) || failed(&shapes[p.y]) {
-            out.skipped_pairs.insert(ids(&p, shapes));
+        } else if let Some(e) = [p.x, p.y].iter().find_map(|&i| match &shapes[i].onto {
+            Onto::Failed(e) => Some(e),
+            _ => None,
+        }) {
+            out.skip_pair(ids(&p, shapes), e);
         }
     }
 
@@ -177,28 +179,24 @@ fn record(
 ) {
     for (k, p) in ready.iter().enumerate() {
         let found = match (&first[k], second_of[k].map(|j| &second[j])) {
-            (Err(_), _) | (Ok(_), Some(Err(_))) => None,
-            (Ok(m), _) if !m.clean() => Some(m.conflicts.clone()),
-            (Ok(_), Some(Ok(m))) => Some(m.conflicts.clone()),
-            (Ok(_), None) => Some(vec![]),
+            (Err(e), _) | (Ok(_), Some(Err(e))) => {
+                out.skip_pair(ids(p, shapes), e);
+                continue;
+            }
+            (Ok(m), _) if !m.clean() => m,
+            (Ok(_), Some(Ok(m))) => m,
+            (Ok(m), None) => m,
         };
-        let (x_id, y_id) = ids(p, shapes);
-        match found {
-            Some(paths) if !paths.is_empty() => {
-                let found = Found {
-                    a: x_id.clone(),
-                    b: y_id.clone(),
-                    a_version: shapes[p.x].latest.version.clone(),
-                    b_version: shapes[p.y].latest.version.clone(),
-                    paths,
-                };
-                out.active.insert((x_id, y_id), found);
-            }
-            Some(_) => {}
-            // No advice; what was known stays.
-            None => {
-                out.skipped_pairs.insert((x_id, y_id));
-            }
+        if !found.clean() {
+            let (a, b) = ids(p, shapes);
+            let conflict = Found {
+                a: a.clone(),
+                b: b.clone(),
+                a_version: shapes[p.x].latest.version.clone(),
+                b_version: shapes[p.y].latest.version.clone(),
+                paths: found.conflicts.clone(),
+            };
+            out.active.insert((a, b), conflict);
         }
     }
 }

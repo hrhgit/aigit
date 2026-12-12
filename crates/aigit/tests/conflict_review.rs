@@ -553,3 +553,6 @@ fn m4_main_deleting_elsewhere_in_a_shared_top_directory_needs_no_merges() {
         assert_eq!(n, 0);
     }
 }
+
+#[path = "conflict_review/retry.rs"]
+mod retry;

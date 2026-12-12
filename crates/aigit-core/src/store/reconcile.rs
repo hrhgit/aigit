@@ -161,9 +161,15 @@ impl Store {
         if main_moved && !main.is_empty() {
             return self.recorded(main);
         }
-        crate::conflict::catch_up(self);
-        if !main.is_empty() && self.refresh_errors.borrow().is_empty() {
-            *self.reconciled_main.borrow_mut() = Some(main.clone());
+        match crate::conflict::catch_up(self) {
+            Err(e) => self.note_refresh_error(e),
+            Ok(false) => {
+                self.reconciled_main.take();
+            }
+            Ok(true) if !main.is_empty() && self.refresh_errors.borrow().is_empty() => {
+                *self.reconciled_main.borrow_mut() = Some(main.clone());
+            }
+            Ok(true) => {}
         }
         Ok(main)
     }
@@ -426,6 +432,7 @@ impl Store {
     }
 
     pub(crate) fn note_refresh_error(&self, error: Error) {
+        self.reconciled_main.take();
         self.refresh_errors.borrow_mut().push(error);
     }
 

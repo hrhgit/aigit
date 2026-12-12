@@ -56,16 +56,28 @@ pub(crate) fn purge(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// The same current view for detail and counts. With unfinished work, a
+/// new version may have arrived without a matching comparison. A full
+/// invalidation (main or rules) retires all rows until the writeback.
+pub(crate) const CURRENT: &str = "(SELECT * FROM conflicts x
+    WHERE x.a_version<>'' AND (NOT EXISTS (SELECT 1 FROM stale) OR (
+        NOT EXISTS (SELECT 1 FROM stale WHERE change_id='')
+        AND x.a_version=(SELECT commit_sha FROM versions WHERE change_id=x.a ORDER BY seq DESC LIMIT 1)
+        AND (x.b='' OR x.b_version=(SELECT commit_sha FROM versions WHERE change_id=x.b ORDER BY seq DESC LIMIT 1))
+    )))";
+
 /// Current conflicts of one change, for display.
 pub(crate) fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
-    let sql = "SELECT CASE WHEN x.a=?1 THEN x.b ELSE x.a END, x.paths, x.since,
+    let sql = format!(
+        "SELECT CASE WHEN x.a=?1 THEN x.b ELSE x.a END, x.paths, x.since,
                       c.title, c.name, v.name, v.email, v.machine, v.machine_id, v.agent
-               FROM conflicts x
+               FROM {CURRENT} x
                LEFT JOIN changes c ON c.id = CASE WHEN x.a=?1 THEN x.b ELSE x.a END
                LEFT JOIN versions v ON v.change_id = c.id
                  AND v.seq = (SELECT MAX(seq) FROM versions WHERE change_id = c.id)
                WHERE x.a=?1 OR x.b=?1
-               ORDER BY x.since";
+               ORDER BY x.since"
+    );
     type Row = (
         String,
         String,
@@ -80,7 +92,7 @@ pub(crate) fn of_change(db: &Connection, change: &str) -> Result<Vec<Value>> {
     );
     let mut out = vec![];
     for (other, paths, since, title, name, v_name, v_email, v_mach, v_mid, v_agent) in
-        rows::<Row>(db, sql, [change])?
+        rows::<Row>(db, &sql, [change])?
     {
         let paths: Value = serde_json::from_str(&paths)?;
         if other.is_empty() {

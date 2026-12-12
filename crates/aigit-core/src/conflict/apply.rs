@@ -3,7 +3,7 @@ use super::announce;
 use crate::error::Result;
 use crate::merges::MergeBatch;
 use crate::publish::latest_open;
-use crate::store::{now, rows};
+use crate::store::{mark_stale, now, rows};
 use rusqlite::{Connection, params};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -19,11 +19,50 @@ pub(super) struct Found {
 #[derive(Default)]
 pub(super) struct Computed {
     pub(super) active: BTreeMap<(String, String), Found>,
-    pub(super) evaluated_main: HashMap<String, String>,
-    pub(super) evaluated_paths: HashMap<String, String>,
+    /// The exact versions read at the start, including changes we could
+    /// not compare. A late failure is as stale as a late success.
+    pub(super) versions: HashMap<String, String>,
     pub(super) dirty_on_main: HashSet<String>,
+    pub(super) failed_shapes: HashSet<String>,
     pub(super) skipped_pairs: HashSet<(String, String)>,
+    pub(super) failure: Option<String>,
     pub(super) batch: MergeBatch,
+}
+
+impl Computed {
+    pub(super) fn incomplete(&mut self, change: &str, error: &crate::error::Error) {
+        self.failed_shapes.insert(change.to_owned());
+        self.failure.get_or_insert_with(|| error.to_string());
+    }
+
+    pub(super) fn skip_pair(&mut self, key: (String, String), error: &crate::error::Error) {
+        self.skipped_pairs.insert(key);
+        self.failure.get_or_insert_with(|| error.to_string());
+    }
+
+    fn current(&self, open: &Open, id: &str) -> bool {
+        open.get(id)
+            .is_some_and(|v| self.versions.get(id) == Some(v))
+    }
+
+    /// Keep the retry inside the writeback. One end suffices for a pair.
+    fn retry(&self, db: &Connection, open: &Open) -> Result<bool> {
+        let mut retry = HashSet::new();
+        for id in &self.failed_shapes {
+            if self.current(open, id) {
+                retry.insert(id);
+            }
+        }
+        for (a, b) in &self.skipped_pairs {
+            if self.current(open, a) && self.current(open, b) {
+                retry.insert(a);
+            }
+        }
+        for id in &retry {
+            mark_stale(db, id)?;
+        }
+        Ok(!retry.is_empty())
+    }
 }
 
 type ExistingRow = (String, String, String, String, String);
@@ -35,7 +74,7 @@ pub(super) fn apply_computed(
     db: &Connection,
     scopes: &[String],
     computed: &Computed,
-) -> Result<()> {
+) -> Result<bool> {
     let current_open: Open = latest_open(db)?
         .into_iter()
         .map(|l| (l.change, l.version))
@@ -54,7 +93,8 @@ pub(super) fn apply_computed(
         )?
     };
     write_active(db, computed, &current_open, &existing)?;
-    clear_gone(db, scopes, computed, &current_open, &existing)
+    clear_gone(db, scopes, computed, &current_open, &existing)?;
+    computed.retry(db, &current_open)
 }
 
 /// Inserts or updates the conflicts found, skipping rows that did not change
@@ -133,41 +173,40 @@ fn clear_gone(
     let scope_set: Option<HashSet<&str>> =
         (!scopes.is_empty()).then(|| scopes.iter().map(String::as_str).collect());
     let in_scope = |id: &str| scope_set.as_ref().is_none_or(|s| s.contains(id));
-    let still = |map: &HashMap<String, String>, id: &str| -> bool {
-        current_open
-            .get(id)
-            .is_some_and(|cur| map.get(id) == Some(cur))
-    };
-    for (a, b, _, _, _) in existing {
+    for (a, b, av, _, _) in existing {
         let closed =
             !current_open.contains_key(a) || (!b.is_empty() && !current_open.contains_key(b));
-        let clear = if closed {
-            true
-        } else {
-            let key = (a.clone(), b.clone());
-            if computed.active.contains_key(&key) || computed.skipped_pairs.contains(&key) {
-                false
-            } else if b.is_empty() {
-                in_scope(a) && still(&computed.evaluated_main, a)
-            } else if in_scope(a) || in_scope(b) {
-                let a_dirty = computed.dirty_on_main.contains(a)
-                    && still(&computed.evaluated_paths, a)
-                    && current_open.contains_key(b);
-                let b_dirty = computed.dirty_on_main.contains(b)
-                    && still(&computed.evaluated_paths, b)
-                    && current_open.contains_key(a);
-                a_dirty
-                    || b_dirty
-                    || (still(&computed.evaluated_paths, a) && still(&computed.evaluated_paths, b))
-            } else {
-                false
+        if !closed {
+            if !(in_scope(a) || (!b.is_empty() && in_scope(b)))
+                || !computed.current(current_open, a)
+                || (!b.is_empty() && !computed.current(current_open, b))
+            {
+                continue;
             }
-        };
-        if clear {
-            db.prepare_cached("DELETE FROM conflicts WHERE a=?1 AND b=?2")?
-                .execute([a, b])?;
-            announce(db, "conflict_cleared", a, b, &[])?;
+            let key = (a.clone(), b.clone());
+            if computed.active.contains_key(&key) {
+                continue;
+            }
+            // If one side conflicts with main, their pair is inapplicable
+            // even if we could not read the other side.
+            let unchecked = !computed.dirty_on_main.contains(a)
+                && !computed.dirty_on_main.contains(b)
+                && (computed.skipped_pairs.contains(&key)
+                    || computed.failed_shapes.contains(a)
+                    || computed.failed_shapes.contains(b));
+            if unchecked {
+                // Keep paths and since for event comparison. Withhold the
+                // endorsement even if only the merge rules changed.
+                if !av.is_empty() {
+                    db.prepare_cached("UPDATE conflicts SET a_version='' WHERE a=?1 AND b=?2")?
+                        .execute([a, b])?;
+                }
+                continue;
+            }
         }
+        db.prepare_cached("DELETE FROM conflicts WHERE a=?1 AND b=?2")?
+            .execute([a, b])?;
+        announce(db, "conflict_cleared", a, b, &[])?;
     }
     Ok(())
 }

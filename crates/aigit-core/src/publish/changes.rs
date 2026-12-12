@@ -22,8 +22,8 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
             "SELECT c.id, c.title, c.name, c.state, c.created, c.closed, c.close_reason,
                     (SELECT seq FROM events WHERE change_id=c.id AND kind='opened' ORDER BY seq LIMIT 1),
                     (SELECT COUNT(*) FROM versions WHERE change_id=c.id),
-                    (SELECT COUNT(*) FROM conflicts WHERE a=c.id)
-                      + (SELECT COUNT(*) FROM conflicts WHERE b=c.id),
+                    (SELECT COUNT(*) FROM {current_conflicts} WHERE a=c.id)
+                      + (SELECT COUNT(*) FROM {current_conflicts} WHERE b=c.id),
                     ",
             crate::store::landings::change_landing_count_sql!(),
             ",
@@ -48,6 +48,7 @@ fn base_select_sql(with_dir: bool, filter: &str) -> String {
              LEFT JOIN versions llv ON llv.commit_sha=ll.version
              {filter}"
         ),
+        current_conflicts = crate::conflict::CURRENT,
         dir_cols = dir_cols,
         filter = filter,
     )

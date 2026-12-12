@@ -18,7 +18,7 @@ pub(super) enum Onto {
     Lazy,
     Merged(Merge),
     /// The merge failed; no advice for this change.
-    Failed,
+    Failed(crate::error::Error),
 }
 
 pub(super) struct Shape {
@@ -49,7 +49,7 @@ impl Onto {
         match self {
             Onto::Lazy => true,
             Onto::Merged(m) => m.clean(),
-            Onto::Pending | Onto::Failed => false,
+            Onto::Pending | Onto::Failed(_) => false,
         }
     }
 }
@@ -89,9 +89,8 @@ impl<'a> Context<'a> {
         self.main_diffs.get(base_tree)?.as_ref()
     }
 
-    /// What can be known of a change before merging anything. `None`: its
-    /// version cannot be read; it gets no advice, and takes nobody else's.
-    pub(super) fn shape(&mut self, latest: VersionSnap) -> Option<Shape> {
+    /// What can be known of a change before merging anything.
+    pub(super) fn shape(&mut self, latest: VersionSnap) -> Result<Shape> {
         let store = self.store;
         let base_tree = effective_base(
             store,
@@ -99,9 +98,8 @@ impl<'a> Context<'a> {
             Some(latest.seq),
             &latest.base,
             i64::MAX,
-        )
-        .ok()?;
-        let diff = store.diff(&base_tree, &latest.tree).ok()?;
+        )?;
+        let diff = store.diff(&base_tree, &latest.tree)?;
         let has_add = diff.iter().any(|e| e.kind == DiffKind::Added);
         let has_del = diff.iter().any(|e| e.kind == DiffKind::Deleted);
         let touches_attrs = touches(&diff);
@@ -124,13 +122,13 @@ impl<'a> Context<'a> {
                 conflicts: vec![],
             });
             shape.independent = true;
-            return Some(shape);
+            return Ok(shape);
         }
         let clear = self.policy.clear;
         let Some(main_diff) = self.main_diff(&shape.base_tree) else {
             shape.exposed = true;
             shape.base_attrs_as_main = false;
-            return Some(shape);
+            return Ok(shape);
         };
         shape.base_attrs_as_main = !main_diff.touches_attrs();
         if clear && main_diff.is_independent(&shape.diff) {
@@ -139,7 +137,7 @@ impl<'a> Context<'a> {
         } else {
             shape.exposed = main_diff.exposes(&shape.diff);
         }
-        Some(shape)
+        Ok(shape)
     }
 
     /// Merge onto main every shape in `want` that is `Pending` (and `Lazy`
@@ -173,7 +171,7 @@ impl<'a> Context<'a> {
             let was_lazy = matches!(s.onto, Onto::Lazy);
             s.onto = match answer {
                 Ok(m) => Onto::Merged(m),
-                Err(_) => Onto::Failed,
+                Err(e) => Onto::Failed(e),
             };
             if !was_lazy {
                 self.after_merge(s);
