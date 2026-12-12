@@ -419,3 +419,53 @@ fn dead_worker_stale_child_group_is_cleaned_up_before_takeover() {
         !platform::is_process_alive(orphan_pid)
     });
 }
+
+// Test the process boundary, including the worker launched by on-event.
+// An explicit agent set *inside* a test command is checked by paths_resolve.
+#[test]
+fn foreground_and_worker_do_not_inherit_the_callers_session() {
+    for background in [false, true] {
+        let mut lab = Lab::new("test-env-isolation");
+        lab.git(
+            &lab.repo(),
+            &[
+                "config",
+                "aigit-test.cmd",
+                r#"
+            set -eu
+            test -z "${AIGIT_AGENT+x}"
+            test -z "${AIGIT_AGENT_LOG+x}"
+            test -z "${CLAUDE_CODE_MESSAGING_SOCKET+x}"
+            test -z "${AIGIT_DIR+x}"
+            test -z "${AIGIT_EXE+x}"
+            test -z "${GIT_SUPER_PREFIX+x}"
+            test "$AIGIT_TEST_CUSTOM" = "keep"
+            test "$CARGO_BUILD_JOBS" = "3"
+            test -n "$AIGIT_TEST_COMMIT"
+            git rev-parse --show-toplevel
+        "#,
+            ],
+        );
+        let main = lab.main();
+        lab.env.extend([
+            ("AIGIT_AGENT".into(), "codex/review".into()),
+            ("AIGIT_AGENT_LOG".into(), "outer-log".into()),
+            ("CLAUDE_CODE_MESSAGING_SOCKET".into(), "outer-socket".into()),
+            ("GIT_SUPER_PREFIX".into(), "outer/".into()),
+            ("AIGIT_TEST_CUSTOM".into(), "keep".into()),
+            ("CARGO_BUILD_JOBS".into(), "3".into()),
+        ]);
+        if background {
+            let event = serde_json::json!({
+                "seq":1,"time":1,"kind":"landed","change":"x","data":{"main":main}
+            });
+            let (out, _) = lab.call_on_event(&format!("{event}\n"));
+            assert_eq!(out.code, 0, "{} {}", out.out, out.err);
+            lab.wait_tested(&main);
+        } else {
+            lab.test_run(false);
+        }
+        let st = lab.test_status();
+        assert_eq!(st["last_passed"], main, "background={background}: {st}");
+    }
+}

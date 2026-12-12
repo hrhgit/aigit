@@ -87,4 +87,5 @@
   5. 断言“紧接着的这一条命令当场对齐了分支、当场说了某句话、或当场跑完 `queue run` / `plugin run`”，或给该命令挂 `GIT_TRACE2_EVENT`、故障点（`AIGIT_FAILPOINT`）或暂停点（`AIGIT_TEST_PAUSE`）。
   测环境初始化的公共帮手（`Lab::new`、`TestRepo::init_aigit`、`Scene::new` 等）和封装 `land` 的公共帮手统一用 `AIGIT_NO_RUNNER=1` 做初始化并排空，避免把竞态留给每个测试。
 - **验证真正触发了路径**：用门控/暂停点测竞态时必须断言 `reached` 确实发生过；测缓存/内置库/过滤逻辑时必须断言目标路径确实生效，防止删掉被测代码后测试仍“静默通过”。
+- **子进程的身份**。CLI 测试一律通过 `Lab::command` 启动受测命令，非 UTF-8 的参数直接用 `.arg(OsString)`。插件测试的 `TestRepo::command` 和主干测试执行器共用 `aigit_plugin_kit::testing::isolate_test_env`，清掉外层 `AIGIT_AGENT`、会话回话地址、hook 上下文与 Git 仓库指向，保留工具链、配置目录和 `AIGIT_TEST_*`。需要验证作者的用例再给那一条命令显式设置身份。
 - **文件大小**：遵守 `AGENTS.md`，单个测试文件按主题划分，超过 600 行及时拆分、不超过 1000 行。

@@ -1,7 +1,5 @@
 //! 插件集成测试共用的隔离临时仓库与命令执行器（`TestRepo` / `RunOut`）。
 
-use crate::aigit::HOOK_ENV_VARS;
-use crate::git::LOCATION_VARS;
 use crate::testing::{aigit_bin, link_bin, test_path, wait_center_idle, write_exec, write_stdin};
 use serde_json::Value;
 use std::fs;
@@ -142,13 +140,7 @@ impl TestRepo {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("PATH", test_path([self.bin_dir.clone()]))
             .stdin(Stdio::null());
-        for var in LOCATION_VARS {
-            cmd.env_remove(var);
-        }
-        for var in HOOK_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        cmd.env_remove("AIGIT_EXE");
+        super::isolate_test_env(&mut cmd);
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -349,6 +341,8 @@ mod tests {
                 "missing strip of {var}: {removed:?}"
             );
         }
-        assert!(removed.iter().any(|k| k == "AIGIT_EXE"));
+        for var in ["AIGIT_EXE", "AIGIT_AGENT", "GIT_QUARANTINE_PATH"] {
+            assert!(removed.iter().any(|k| k == var), "{var}");
+        }
     }
 }

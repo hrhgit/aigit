@@ -3,8 +3,8 @@
 //! - [`aigit_bin`] / [`build_bin`]：按源码时间戳决定是否调用 `cargo build`（避免与并发
 //!   `cargo clippy` 在 `target/.cargo-lock` 上互等）。
 //! - [`test_path`]：构造剥离宿主机已装 `aigit`/`aigit-*` 目录的隔离 `PATH`。
-//! - [`TestRepo`] / [`RunOut`]：建临时隔离仓库、硬链接测试二进制、统一清理 7 个 git 指路变量
-//!   与 4 个 hook 变量、`Drop` 时统一等中心后台锁释放再删目录。
+//! - [`TestRepo`] / [`RunOut`]：建临时隔离仓库、硬链接测试二进制、统一隔离调用者的仓库和会话、
+//!   `Drop` 时统一等中心后台锁释放再删目录。
 //! - [`wait_center_idle`]：把内核 `.git/aigit/*.lock` 的释放等待集中在一处。
 
 mod build;
@@ -22,7 +22,30 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::ChildStdin;
+use std::process::{ChildStdin, Command};
+
+/// 被测命令和临时仓库都从自己的现场出发。工具链、宿主配置目录和
+/// AIGIT_TEST_* 保留。需要特定作者或 hook 的用例在这之后显式传入。
+pub fn isolate_test_env(cmd: &mut Command) {
+    crate::aigit::clear_detached_env(cmd);
+    for name in [
+        "AIGIT_EXE",
+        "AIGIT_AGENT",
+        "AIGIT_AGENT_LOG",
+        "AIGIT_AGENT_REPLY",
+        "CLAUDE_CODE_MESSAGING_SOCKET",
+        "CLAUDE_CODE_MESSAGING_TOKEN",
+        "ANTIGRAVITY_SERVER_CSRF_TOKEN",
+        "GIT_NAMESPACE",
+        "GIT_SHALLOW_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_QUARANTINE_PATH",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_SUPER_PREFIX",
+    ] {
+        cmd.env_remove(name);
+    }
+}
 
 /// 测试专用的 `PATH`：把测试自己的程序目录放最前面，后面接继承的 `PATH`，
 /// 但过滤掉任何包含已安装 `aigit` 或 `aigit-*` 程序的目录，防止宿主机上的旧版本混入测试。

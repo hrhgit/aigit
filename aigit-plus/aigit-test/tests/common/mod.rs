@@ -350,7 +350,8 @@ impl Lab {
     /// (`aigit-readfs check`); tests that need it return when it cannot.
     pub fn install_readfs(&self) -> bool {
         let dst = self.link_bin(readfs_bin(), "aigit-readfs");
-        let ok = Command::new(&dst)
+        let ok = self
+            .base_cmd(&dst, &self.repo())
             .arg("check")
             .output()
             .is_ok_and(|o| o.status.success());

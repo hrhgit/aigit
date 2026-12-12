@@ -2,14 +2,10 @@
 //! for `publish --path` (docs/core/acceptance/README.md #79, #81).
 mod common;
 
-#[cfg(unix)]
-use common::AIGIT;
-use common::Lab;
+use common::{AIGIT, Lab};
 #[cfg(unix)]
 use std::fs;
 use std::path::Path;
-#[cfg(unix)]
-use std::process::Command;
 
 fn publish_tree(lab: &Lab, dir: &Path, paths: &[String], title: &str) -> (String, String) {
     let mut args = vec!["publish".to_string()];
@@ -170,15 +166,8 @@ fn path_publish_accepts_an_untouched_non_utf8_tracked_path() {
     let full_tree = full_publish_tree(&lab, &full, "first version");
     assert_eq!(fast_tree, full_tree);
 
-    let mut command = Command::new(AIGIT);
-    command
-        .current_dir(&fast)
-        .env("PATH", common::test_path([lab.root.join("bin")]))
-        .env("HOME", &lab.root)
-        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["--json", "publish", "--path"])
-        .arg(bad);
+    let mut command = lab.command(AIGIT, &fast);
+    command.args(["--json", "publish", "--path"]).arg(bad);
     let out = command.output().unwrap();
     assert_eq!(
         out.status.code(),
@@ -210,15 +199,8 @@ fn path_publish_transmits_non_utf8_path_bytes_and_matches_full_scan_error() {
         fs::write(dir.join(name), b"content\n").unwrap();
     }
     let path = OsString::from_vec(vec![b'b', b'a', b'd', 0xff, b'.', b't']);
-    let mut command = Command::new(AIGIT);
-    command
-        .current_dir(&fast)
-        .env("PATH", common::test_path([lab.root.join("bin")]))
-        .env("HOME", &lab.root)
-        .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .args(["--json", "publish", "--path"])
-        .arg(path);
+    let mut command = lab.command(AIGIT, &fast);
+    command.args(["--json", "publish", "--path"]).arg(path);
     let fast = command.output().unwrap();
     assert_eq!(fast.status.code(), Some(1));
     let fast_json: serde_json::Value = serde_json::from_slice(&fast.stdout).unwrap();
@@ -517,4 +499,43 @@ fn path_publish_rejects_dot_git_paths_and_external_symlinks_into_dot_git() {
         );
         assert_eq!(res.json["error"], "path", "{}", res.out);
     }
+}
+
+#[test]
+fn path_publish_uses_only_the_explicit_test_identity() {
+    let lab = Lab::new("paths-env-isolation");
+    let dir = lab.connect("work");
+    lab.write(&dir, "f.txt", "first version\n");
+    full_publish_tree(&lab, &dir, "first");
+
+    // Even when the outer test runner sets AIGIT_AGENT, lab.command strips it
+    // so publishing an untouched path does not re-record a version.
+    let out = lab
+        .command(AIGIT, &dir)
+        .args(["--json", "publish", "--path", "f.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let dup: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(dup["snapshot"], "paths", "{dup}");
+    assert!(dup["published"].is_null(), "{dup}");
+
+    // Explicitly passing AIGIT_AGENT still records the caller's agent identity.
+    let explicit = lab.run(
+        &dir,
+        &["publish", "--path", "f.txt"],
+        &[("AIGIT_AGENT", "codex/explicit-paths")],
+        None,
+    );
+    assert_eq!(explicit.code, 0, "{} {}", explicit.out, explicit.err);
+    assert_eq!(explicit.json["snapshot"], "paths", "{}", explicit.out);
+    assert!(
+        explicit.json["published"].is_string(),
+        "explicit AIGIT_AGENT must record a version: {}",
+        explicit.out
+    );
+    assert_eq!(
+        explicit.json["status"]["version"]["who"]["agent"],
+        "codex/explicit-paths"
+    );
 }

@@ -3,7 +3,7 @@
 mod common;
 
 use common::Lab;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[test]
 fn output_into_closed_pipe_exits_quietly_with_141() {
@@ -11,12 +11,8 @@ fn output_into_closed_pipe_exits_quietly_with_141() {
     for args in [&["status"][..], &["status", "--json"]] {
         let (reader, writer) = std::io::pipe().unwrap();
         drop(reader);
-        let out = Command::new(common::AIGIT_TEST)
-            .current_dir(lab.repo())
-            .env("HOME", &lab.root)
-            .env("GIT_CONFIG_GLOBAL", lab.root.join("gitconfig"))
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("PATH", common::test_path([lab.root.join("bin")]))
+        let out = lab
+            .command(common::AIGIT_TEST, &lab.repo())
             .args(args)
             .stdin(Stdio::null())
             .stdout(writer)

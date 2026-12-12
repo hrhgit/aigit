@@ -69,9 +69,7 @@ pub fn execute_command(
         cmd.env_remove("AIGIT_TEST_CLEAN");
     }
 
-    // Clear repository/hook overrides so test commands interact cleanly with `test_dir`.
-    aigit_plugin_kit::aigit::clear_detached_env(&mut cmd);
-    cmd.env_remove("AIGIT_EXE");
+    aigit_plugin_kit::testing::isolate_test_env(&mut cmd);
 
     platform::own_group(&mut cmd);
     let spawned = cmd.spawn();
