@@ -194,3 +194,48 @@ fn following_two_landed_local_commits_keeps_uncommitted_edits_out_of_head() {
     let disk = std::fs::read_to_string(w.join("f.txt")).unwrap();
     assert_eq!(disk.lines().nth(1), Some("uncommitted"));
 }
+
+/// `version`: the tree holds the change only up to that version, so a later
+/// version's landing (say a collaborator's) does not move the base and is not
+/// read as being taken back (X10).
+#[test]
+fn version_bounds_which_landings_move_the_base() {
+    let lab = Lab::new("merge-version-bound");
+    let w = lab.connect("w1");
+    let peer = lab.connect("peer");
+    lab.no_follow();
+    let m0 = lab.main();
+    lab.set_line(&w, "f.txt", 2, "v1");
+    let p1 = lab.quiet(&w, &["publish"]);
+    let change = p1["status"]["change"]["id"].as_str().unwrap().to_string();
+    let v1 = p1["published"].as_str().unwrap().to_string();
+    let t1 = p1["status"]["version"]["tree"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    lab.request(json!({"op":"enqueue","change":change,"version":v1}));
+    lab.quiet(&peer, &["queue", "run"]);
+    lab.set_line(&w, "f.txt", 3, "v2");
+    let (_, l2) = land(&lab, &w, &peer);
+
+    let line_3 = |tree: &Value| {
+        let content = lab.git(
+            &lab.repo(),
+            &["show", &format!("{}:f.txt", tree.as_str().unwrap())],
+        );
+        content.lines().nth(2).unwrap().to_string()
+    };
+    let bounded = lab.request(json!({"op":"merge","change":change,"version":&v1[..12],
+        "base":m0,"tree":t1,"theirs":l2}));
+    assert_eq!(bounded.code, 0, "{}", bounded.out);
+    assert_eq!(bounded.json["conflicts"], json!([]));
+    assert_eq!(line_3(&bounded.json["tree"]), "v2", "{}", bounded.out);
+    // Without `version` the later landing moves the base and v2 reads as taken back.
+    let unbounded = merge(&lab, &change, &m0, &t1, &l2);
+    assert_eq!(line_3(&unbounded["tree"]), "3", "{unbounded}");
+
+    let stray = lab.request(json!({"op":"merge","version":v1,"base":m0,"tree":t1}));
+    assert_eq!(stray.json["error"], "usage", "{}", stray.out);
+    let other = lab.request(json!({"op":"merge","change":change,"version":m0,"base":m0,"tree":t1}));
+    assert_eq!(other.json["error"], "not_found", "{}", other.out);
+}

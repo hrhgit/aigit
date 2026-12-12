@@ -349,12 +349,37 @@ fn dispatch_connect(store: &Store, a: &Args<'_>) -> Result<Value> {
     Ok(json!({"seq": seq}))
 }
 
+/// Sequence number of `version` (a commit, short ids allowed) within `change`.
+fn version_seq(store: &Store, change: &str, version: &str) -> Result<i64> {
+    let sha = store
+        .git
+        .rev(version)?
+        .unwrap_or_else(|| version.to_string());
+    let owner: Option<(String, i64)> = crate::store::row(
+        &store.db,
+        "SELECT change_id, seq FROM versions WHERE commit_sha=?1",
+        [&sha],
+    )?;
+    match owner {
+        Some((c, seq)) if c == change => Ok(seq),
+        _ => err("not_found", "这个改动没有这个版本"),
+    }
+}
+
 fn dispatch_merge(store: &Store, a: &Args<'_>, main: &str) -> Result<Value> {
     let change = a.text("change");
     let tree = a.need("tree")?;
     let base = a.need("base")?;
     let theirs = opt_non_empty_str(a, "theirs")?;
+    let version = opt_non_empty_str(a, "version")?;
     let change = change.map(|c| publish::resolve(&store.db, c)).transpose()?;
+    // `version`: `tree` holds this change only up to that version, so only
+    // landings of it and earlier versions move the base.
+    let max_seq = match (change.as_deref(), version) {
+        (_, None) => None,
+        (None, Some(_)) => return err("usage", "带 version 时也要带 change"),
+        (Some(change), Some(version)) => Some(version_seq(store, change, version)?),
+    };
     let main_tree = store.git.tree_of(main)?;
     let theirs_tree = match theirs {
         Some(t) => store.git.tree_of(t)?,
@@ -369,7 +394,7 @@ fn dispatch_merge(store: &Store, a: &Args<'_>, main: &str) -> Result<Value> {
             };
             let theirs = theirs.map(|t| store.git.rev(t)).transpose()?.flatten();
             let at = merges::step_of(store, theirs.as_deref())?;
-            merges::effective_base(store, change, None, &base, at)?
+            merges::effective_base(store, change, max_seq, &base, at)?
         }
         None => store.git.tree_of(base)?,
     };

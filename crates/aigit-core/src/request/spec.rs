@@ -150,6 +150,7 @@ pub(super) const REQUEST_SPECS: &[RequestSpec] = &[
             ("op", Ty::Str),
             ("protocol", Ty::Int),
             ("change", Ty::Str),
+            ("version", Ty::Str),
             ("tree", Ty::Str),
             ("base", Ty::Str),
             ("theirs", Ty::Str),
