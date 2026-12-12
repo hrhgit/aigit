@@ -14,7 +14,7 @@ use super::note::{CORE, agent_of, path_matches};
 use super::place::Place;
 use super::record;
 use super::run::now;
-use super::state::{self, DirState, Locked};
+use super::state::{self, DirState};
 use super::texts;
 use super::where_dir::{self, Target};
 use crate::contract::{HookEvent, HookInput, HookResolvers, Reply, Tool};
@@ -73,136 +73,92 @@ pub(super) fn before_tool(input: &HookInput, resolvers: &dyn HookResolvers, tool
         return Reply::Nothing;
     }
 
-    let at = now();
-    let dir = place.root.to_string_lossy().into_owned();
-    let mut locked = match state::lock_light(&place.data(), &dir) {
-        Ok(locked) => locked,
-        Err(e) => {
-            eprintln!("aigit-agent: {e}");
-            return Reply::Nothing;
-        }
-    };
-    hold::expire_stale(&mut locked.state, at);
-
-    let mut did_seen = false;
-    let mut state_dirty = false;
-    if !visitor {
-        if is_late_after_end(&locked.state, event) {
-            handle_late_after_end(&mut locked, &place, event, at);
-            return Reply::Nothing;
-        }
-        if !existing_writes.is_empty() {
-            match run_whole_file_guard(
-                input,
-                resolvers,
-                &place,
-                locked,
-                &existing_writes,
-                at,
-                &mut did_seen,
-                &mut state_dirty,
-            ) {
-                GuardStep::Deny(reason) => return Reply::Deny { reason },
-                GuardStep::Stop => return Reply::Nothing,
-                GuardStep::Continue(next) => locked = next,
-            }
-        }
-    }
-
-    if !needs_hold {
-        if state_dirty && let Err(e) = locked.save(false) {
-            eprintln!("aigit-agent: {e}");
-        }
-        return Reply::Nothing;
-    }
-
-    finish_before_tool_hold(
-        locked, &place, input, resolvers, tool, visitor, did_seen, at,
-    );
-    Reply::Nothing
-}
-
-enum GuardStep {
-    Deny(String),
-    Stop,
-    Continue(Locked),
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_whole_file_guard(
-    input: &HookInput,
-    resolvers: &dyn HookResolvers,
-    place: &Place,
-    locked: Locked,
-    existing_writes: &[String],
-    at: u64,
-    did_seen: &mut bool,
-    state_dirty: &mut bool,
-) -> GuardStep {
-    let local_agent = agent_of(&input.event);
-    match check_whole_file_guard(
+    prepare_tool(
         input,
         resolvers,
-        place,
-        locked,
-        &local_agent,
-        existing_writes,
-        at,
-        did_seen,
-        state_dirty,
-    ) {
-        Ok(Some((mut next_locked, Some(reason)))) => {
-            if *state_dirty && let Err(e) = next_locked.save(false) {
-                eprintln!("aigit-agent: {e}");
-            }
-            GuardStep::Deny(reason)
-        }
-        Ok(Some((next_locked, None))) => GuardStep::Continue(next_locked),
-        Ok(None) => GuardStep::Stop,
-        Err((next_locked, e)) => {
-            eprintln!("aigit-agent: {e}");
-            next_locked.map_or(GuardStep::Stop, GuardStep::Continue)
-        }
-    }
+        tool,
+        &place,
+        visitor,
+        needs_hold,
+        &existing_writes,
+    )
+    .unwrap_or_else(|e| {
+        eprintln!("aigit-agent: {e}");
+        Reply::Nothing
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_before_tool_hold(
-    mut locked: Locked,
-    place: &Place,
+/// If an existing file needs a new snapshot, record this hook before
+/// refreshing it. Otherwise a hold, if requested, records the hook once.
+fn prepare_tool(
     input: &HookInput,
     resolvers: &dyn HookResolvers,
     tool: &Tool,
+    place: &Place,
     visitor: bool,
-    did_seen: bool,
-    at: u64,
-) {
+    needs_hold: bool,
+    existing_writes: &[String],
+) -> Result<Reply, String> {
     let event = &input.event;
+    let at = now();
+    let mut locked = state::lock_light(&place.data(), &place.root.to_string_lossy())?;
+    hold::expire_stale(&mut locked.state, at);
     let agent = if visitor {
         visitor_agent(event)
     } else {
-        if !did_seen {
-            locked = match seen(locked, place, input, resolvers, at, false) {
-                Ok(Some(locked)) => locked,
-                Ok(None) => return,
-                Err(e) => {
-                    eprintln!("aigit-agent: {e}");
-                    return;
-                }
-            };
+        if is_late_after_end(&locked.state, event) {
+            handle_late_after_end(&mut locked, place, event, at);
+            return Ok(Reply::Nothing);
         }
-        let local_agent = agent_of(event);
+        let agent = agent_of(event);
+        let mut seen_here = false;
+        if !existing_writes.is_empty() {
+            match locked.ensure_seen_loaded() {
+                Err(e) => eprintln!("aigit-agent: {e}"),
+                Ok(()) => {
+                    let refresh = needs_snapshot(&locked.state, place, &agent, existing_writes);
+                    if refresh {
+                        let Some(next) = seen(locked, place, input, resolvers, at, true)? else {
+                            return Ok(Reply::Nothing);
+                        };
+                        locked = next;
+                        seen_here = true;
+                        let aigit = Client::new(&place.root);
+                        let _ = snapshot_now_at(place, &aigit, &mut locked.state);
+                    }
+                    let before = locked.state.inbox.notes.len();
+                    locked.state.prune_missing_note_paths();
+                    let denied = caught_up_block_reason(&locked.state, &agent, existing_writes);
+                    if denied.is_some() || !needs_hold {
+                        if (refresh || before != locked.state.inbox.notes.len())
+                            && let Err(e) = locked.save(false)
+                        {
+                            eprintln!("aigit-agent: {e}");
+                        }
+                        return Ok(denied.map_or(Reply::Nothing, |reason| Reply::Deny { reason }));
+                    }
+                }
+            }
+        }
+        if !needs_hold {
+            return Ok(Reply::Nothing);
+        }
+        if !seen_here {
+            let Some(next) = seen(locked, place, input, resolvers, at, false)? else {
+                return Ok(Reply::Nothing);
+            };
+            locked = next;
+        }
         if let Some(head) = place.head_fast() {
-            record_agent_head(&mut locked.state, &local_agent, Some(&head));
-            let key = hold::tool_key(&local_agent, tool.id.as_deref());
+            record_agent_head(&mut locked.state, &agent, Some(&head));
+            let key = hold::tool_key(&agent, tool.id.as_deref());
             locked.state.landing.record_tool_head(key, head);
         }
-        local_agent
+        agent
     };
     acquire_before_tool_hold(&mut locked.state, place, tool, &agent, visitor, at);
-    if let Err(e) = locked.save(false) {
-        eprintln!("aigit-agent: {e}");
-    }
+    locked.save(false)?;
+    Ok(Reply::Nothing)
 }
 
 fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {
@@ -218,56 +174,15 @@ fn existing_whole_file_writes(place: &Place, tool: &Tool) -> Vec<String> {
     existing
 }
 
-/// Check whether any existing file in `existing_writes` has an undelivered
-/// `caught-up` note for `agent`, lazily refreshing `caught-up` if `HEAD`
-/// advanced since `agent` last saw one of these files or events stirred the dir.
-#[allow(clippy::too_many_arguments)]
-fn check_whole_file_guard(
-    input: &HookInput,
-    resolvers: &dyn HookResolvers,
-    place: &Place,
-    mut locked: Locked,
-    agent: &str,
-    existing_writes: &[String],
-    at: u64,
-    did_seen: &mut bool,
-    state_dirty: &mut bool,
-) -> Result<Option<(Locked, Option<String>)>, (Option<Locked>, String)> {
-    if let Err(e) = locked.ensure_seen_loaded() {
-        return Err((Some(locked), e));
-    }
-    let cur_head = place.head_fast();
-    let needs_refresh = locked.state.inbox.stirred.is_some()
-        || cur_head.as_deref().is_none_or(|h| {
-            locked
-                .state
-                .session
-                .seen
-                .get(agent)
-                .is_some_and(|seen_map| {
-                    existing_writes
-                        .iter()
-                        .any(|p| seen_map.get(p).is_some_and(|old| old != h))
-                })
-        });
-    if needs_refresh {
-        locked = match seen(locked, place, input, resolvers, at, true) {
-            Ok(Some(locked)) => locked,
-            Ok(None) => return Ok(None),
-            Err(e) => return Err((None, e)),
-        };
-        *did_seen = true;
-        let aigit = Client::new(&place.root);
-        let _ = snapshot_now_at(place, &aigit, &mut locked.state);
-        *state_dirty = true;
-    }
-    let before_len = locked.state.inbox.notes.len();
-    locked.state.prune_missing_note_paths();
-    if locked.state.inbox.notes.len() != before_len {
-        *state_dirty = true;
-    }
-    let reason = caught_up_block_reason(&locked.state, agent, existing_writes);
-    Ok(Some((locked, reason)))
+fn needs_snapshot(state: &DirState, place: &Place, agent: &str, writes: &[String]) -> bool {
+    state.inbox.stirred.is_some()
+        || place.head_fast().as_deref().is_none_or(|head| {
+            state.session.seen.get(agent).is_some_and(|seen| {
+                writes
+                    .iter()
+                    .any(|p| seen.get(p).is_some_and(|old| old != head))
+            })
+        })
 }
 
 fn caught_up_block_reason(
@@ -305,7 +220,7 @@ fn acquire_before_tool_hold(
     at: u64,
 ) {
     let config = Config::load_for(place);
-    if tool.background == Some(true) {
+    let record_start = if tool.background == Some(true) {
         let call_seq = if visitor { at } else { state.session.hook_seq };
         hold::acquire_background(
             state,
@@ -319,6 +234,7 @@ fn acquire_before_tool_hold(
             at,
             config.background_hold,
         );
+        config.background_hold > 0
     } else {
         let may_promote_async = !visitor && tool.background.is_none();
         hold::acquire_foreground(
@@ -331,14 +247,12 @@ fn acquire_before_tool_hold(
             at,
             config.foreground_hold,
         );
-        if !visitor
-            && config.foreground_hold > 0
-            && tool.command.is_some()
-            && let Some(ver) = state.repo.version.clone()
-        {
-            let key = hold::tool_key(agent, tool.id.as_deref());
-            state.landing.record_check_start(key, ver);
-        }
+        config.foreground_hold > 0
+    };
+    if !visitor && record_start && tool.command.is_some() {
+        let key = hold::tool_key(agent, tool.id.as_deref());
+        let ver = state.repo.version.clone().unwrap_or_default();
+        state.landing.record_check_start(key, ver);
     }
 }
 

@@ -468,3 +468,76 @@ fn stale_background_check_pass_does_not_clear_newer_version_failure() {
         "TurnEnd must still not land v2 after stale v1 check passed"
     );
 }
+
+#[test]
+fn stale_background_fail_and_clean_start_pass_do_not_alter_newer_version() {
+    let scene = Scene::new("check-stale-bg-fail", &["a"]);
+    let dir = scene.dir("a");
+    agy_hook(
+        &scene,
+        "SessionStart",
+        &agy_base(&dir, CONV, "SessionStart"),
+    );
+
+    // 1. Check 1 starts on v1, then agent fixes to v2; stale Check 1 failing on v1
+    //    must NOT mark check_failed on v2 or block TurnEnd.
+    agy_pre_inv(&scene, CONV, 1);
+    agy_edit(&scene, CONV, "e1", "src/lib.rs", "pub fn v1_bad() {}\n");
+    let args1 = json!({"CommandLine": "cargo test", "WaitMsBeforeAsync": 10000});
+    let mut pre1 = agy_base(&dir, CONV, "PreToolUse");
+    pre1["stepIndex"] = json!(2);
+    pre1["toolCall"] = json!({"id": "call-2", "name": "run_command", "args": args1});
+    agy_hook(&scene, "PreToolUse", &pre1);
+
+    agy_pre_inv(&scene, CONV, 2);
+    agy_edit(&scene, CONV, "e3", "src/lib.rs", "pub fn v2_good() {}\n");
+    let mut post1 = agy_base(&dir, CONV, "PostToolUse");
+    post1["stepIndex"] = json!(2);
+    post1["toolCall"] = json!({"id": "call-2", "name": "run_command", "args": args1});
+    post1["error"] = json!("");
+    post1["result"] = json!("Duration: 15s\nCommand exited with code 1.\n");
+    agy_hook(&scene, "PostToolUse", &post1);
+
+    assert!(
+        scene.state("a")["landing"]["check_failed"].is_null(),
+        "stale v1 failure must not poison v2"
+    );
+    agy_stop(&scene, CONV);
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn v2_good() {}\n")
+    );
+
+    // 2. Clean repo (no active version): Check 2 starts before v3 exists, then v3 is edited
+    //    and fails `cargo test`. Stale Check 2 passing must NOT clear v3's failure.
+    agy_pre_inv(&scene, CONV, 3);
+    let mut pre2 = agy_base(&dir, CONV, "PreToolUse");
+    pre2["stepIndex"] = json!(5);
+    pre2["toolCall"] = json!({"id": "call-5", "name": "run_command", "args": args1});
+    agy_hook(&scene, "PreToolUse", &pre2);
+
+    agy_pre_inv(&scene, CONV, 4);
+    agy_edit(&scene, CONV, "e6", "src/lib.rs", "pub fn v3_bad() {}\n");
+    agy_run_command(&scene, CONV, 7, "cargo test", 1);
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
+
+    let mut post2 = agy_base(&dir, CONV, "PostToolUse");
+    post2["stepIndex"] = json!(5);
+    post2["toolCall"] = json!({"id": "call-5", "name": "run_command", "args": args1});
+    post2["error"] = json!("");
+    post2["result"] = json!("Duration: 10s\nCommand exited with code 0.\n");
+    agy_hook(&scene, "PostToolUse", &post2);
+
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"]),
+        "stale clean-repo check pass must not clear v3 failure"
+    );
+    let queued = scene.queue().len();
+    agy_stop(&scene, CONV);
+    assert_eq!(scene.queue().len(), queued);
+}

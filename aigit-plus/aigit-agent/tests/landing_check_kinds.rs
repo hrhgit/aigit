@@ -1,11 +1,16 @@
-//! Per-check-kind failure tracking:
+//! Per-check-kind failure tracking and compound `&&` command chains:
 //! - Passing a different check kind (`cargo clippy`) does not clear `cargo test` failure;
 //! - Multiple failed kinds (`cargo test`, `pytest`) must each pass before auto-landing;
+//! - Foreground `cargo test && cargo clippy` (in either order) clears both failed kinds;
+//! - Ambiguous compound failure does not blame an unproved kind or land, while repeated
+//!   single-kind chains (`cargo test -p a && cargo test -p b`) prove that kind failed;
+//! - Pipes, conditionals, quotes, comments, background commands, and unknown outcomes
+//!   never clear failed checks or trigger check-pass landing;
 //! - Custom `aigit-agent.check` prefixes participate by their own prefix.
 
 mod common;
 
-use common::{Scene, base};
+use common::{Scene, base, post_tool};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -136,32 +141,226 @@ fn multiple_failed_check_kinds_stay_blocked_until_every_kind_passes() {
     assert_eq!(scene.on_main("g.txt").as_deref(), Some("custom check\n"));
 }
 
-#[test]
-fn chained_check_commands_use_the_last_matching_check_segment() {
-    let scene = Scene::new("check-kind-chained", &["a"]);
-    scene.session_start("a", "s1");
-    scene.edit("a", "s1", "src/lib.rs", "pub fn chained() {}\n");
+fn unknown_ok_bash(scene: &Scene, dir: &str, session: &str, command: &str) -> Value {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = format!("unk-ok-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    scene.pre_bash(dir, session, &id, command);
+    let mut payload = post_tool(
+        &scene.dir(dir),
+        session,
+        "Bash",
+        json!({"command": command}),
+    );
+    payload["tool_use_id"] = json!(id);
+    payload["tool_response"] = json!({});
+    scene.hook(&payload)
+}
 
-    fail_bash(&scene, "a", "s1", "cargo fmt && cargo test");
+fn bg_bash(scene: &Scene, dir: &str, session: &str, command: &str) -> Value {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let id = format!("bg-chk-{}", SEQ.fetch_add(1, Ordering::Relaxed));
+    let mut pre = base(&scene.dir(dir), session, "PreToolUse");
+    pre["tool_name"] = json!("Bash");
+    pre["tool_use_id"] = json!(id);
+    pre["tool_input"] = json!({"command": command, "run_in_background": true});
+    scene.hook(&pre);
+    let mut post = post_tool(
+        &scene.dir(dir),
+        session,
+        "Bash",
+        json!({"command": command, "run_in_background": true}),
+    );
+    post["tool_use_id"] = json!(id);
+    post["tool_response"] = json!({"backgroundTaskId": format!("task-{id}")});
+    scene.hook(&post)
+}
+
+#[test]
+fn foreground_and_chain_clears_both_failed_kinds_in_either_order() {
+    let scene = Scene::new("check-kind-and-order", &["a"]);
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn order_a() {}\n");
+
+    fail_bash(&scene, "a", "s1", "cargo test");
+    fail_bash(&scene, "a", "s1", "cargo clippy");
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo clippy", "cargo test"])
+    );
+
+    // `cargo test && cargo clippy` passing clears BOTH failed kinds and lands.
+    scene.checked_bash("a", "s1", "cargo test && cargo clippy");
+    assert!(scene.state("a")["landing"]["check_failed"].is_null());
+    assert_eq!(scene.queue().len(), 1);
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn order_a() {}\n")
+    );
+
+    // Swapped order `cargo clippy && cargo test` gives the exact same result.
+    scene.edit("a", "s1", "src/lib.rs", "pub fn order_b() {}\n");
+    fail_bash(&scene, "a", "s1", "cargo test");
+    fail_bash(&scene, "a", "s1", "cargo clippy");
+    scene.checked_bash("a", "s1", "cargo clippy && cargo test");
+    assert!(scene.state("a")["landing"]["check_failed"].is_null());
+    assert_eq!(scene.queue().len(), 2);
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn order_b() {}\n")
+    );
+
+    // Partial clearance: a third failed kind (`pytest`) still blocks until it passes.
+    scene.edit("a", "s1", "src/lib.rs", "pub fn order_c() {}\n");
+    fail_bash(&scene, "a", "s1", "cargo test");
+    fail_bash(&scene, "a", "s1", "cargo clippy");
+    fail_bash(&scene, "a", "s1", "pytest");
+    scene.checked_bash("a", "s1", "cargo test && cargo clippy");
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["pytest"])
+    );
+    assert_eq!(scene.queue().len(), 2);
+    scene.checked_bash("a", "s1", "pytest");
+    assert_eq!(scene.queue().len(), 3);
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn order_c() {}\n")
+    );
+}
+
+#[test]
+fn compound_failure_stays_diagnostic_while_repeated_single_kind_blocks() {
+    let scene = Scene::new("check-kind-compound-fail", &["a"]);
+    scene.config("aigit-agent.idleSteps", "2");
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn comp_v1() {}\n");
+
+    // Ambiguous compound failures do NOT record unproved kinds and do NOT land on this call.
+    for cmd in [
+        "cargo test && cargo clippy",
+        "cargo clippy && cargo test",
+        "cargo fmt && cargo test",
+        "cd . && cargo test",
+    ] {
+        fail_bash(&scene, "a", "s1", cmd);
+        assert!(
+            scene.state("a")["landing"]["check_failed"].is_null(),
+            "ambiguous compound failure must not record unproved kind: {cmd}"
+        );
+        assert!(scene.queue().is_empty(), "compound failure must not land");
+    }
+    // Because no specific failure was proved, TurnEnd still lands.
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn comp_v1() {}\n")
+    );
+
+    // Repeated same-kind chain failing DOES prove that kind failed.
+    scene.edit("a", "s1", "src/lib.rs", "pub fn comp_v2() {}\n");
+    fail_bash(&scene, "a", "s1", "cargo test -p a && cargo test -p b");
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
         json!(["cargo test"])
     );
+    // Subsequent compound failure keeps proved `cargo test` and does not add `cargo clippy`.
+    fail_bash(&scene, "a", "s1", "cargo test && cargo clippy");
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo test"])
+    );
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert_eq!(scene.queue().len(), 1);
 
-    // `cargo test && cargo clippy`: last segment is `cargo clippy`, so `cargo test` remains failed.
-    scene.checked_bash("a", "s1", "cargo test && cargo clippy");
+    // Repeated same-kind chain passing clears `cargo test` and lands.
+    scene.checked_bash("a", "s1", "cargo test -p a && cargo test -p b");
+    assert!(scene.state("a")["landing"]["check_failed"].is_null());
+    assert_eq!(scene.queue().len(), 2);
+    scene.settle();
+    assert_eq!(
+        scene.on_main("src/lib.rs").as_deref(),
+        Some("pub fn comp_v2() {}\n")
+    );
+}
+
+#[test]
+fn non_proved_syntax_never_clears_checks_while_env_and_cd_chains_do() {
+    let scene = Scene::new("check-kind-guards", &["a"]);
+    scene.session_start("a", "s1");
+    scene.edit("a", "s1", "src/lib.rs", "pub fn guarded() {}\n");
+
+    fail_bash(&scene, "a", "s1", "cargo test");
+    fail_bash(&scene, "a", "s1", "cargo clippy");
+    let both = json!(["cargo clippy", "cargo test"]);
+
+    // Pipes, conditionals, quotes, comments, background `&`, and unknown commands never clear.
+    for cmd in [
+        "cargo test | tail -20 && cargo clippy",
+        "cargo test && cargo clippy | tail -20",
+        "cargo test || true",
+        "cargo test && cargo clippy || true",
+        "true || (echo a; cargo test )",
+        "! cargo test",
+        "echo $(echo a; cargo test )",
+        "echo \"cargo test && cargo clippy\"",
+        "echo 'cargo test && cargo clippy'",
+        "sh -c \"cargo test && cargo clippy\"",
+        "echo ok # && cargo test",
+        "cargo test && cargo clippy &",
+        "cargo test & cargo clippy",
+        "exit 0; cargo test",
+        "./unknown-check",
+    ] {
+        scene.checked_bash("a", "s1", cmd);
+        assert_eq!(
+            scene.state("a")["landing"]["check_failed"],
+            both,
+            "unproved command must not clear checks: {cmd}"
+        );
+        assert!(scene.queue().is_empty(), "must not land for: {cmd}");
+    }
+
+    // Unknown tool exit status (`ok == None`) and host-reported background never clear.
+    unknown_ok_bash(&scene, "a", "s1", "cargo test && cargo clippy");
+    assert_eq!(scene.state("a")["landing"]["check_failed"], both);
+    bg_bash(&scene, "a", "s1", "cargo test && cargo clippy");
+    assert_eq!(scene.state("a")["landing"]["check_failed"], both);
+    assert!(scene.stop("a", "s1", Some(0), false).is_null());
+    assert!(scene.queue().is_empty());
+
+    // Quoted env value and trailing comment must not clear `cargo clippy`!
+    scene.checked_bash("a", "s1", "FOO=\"a && cargo clippy\" cargo test");
+    assert_eq!(
+        scene.state("a")["landing"]["check_failed"],
+        json!(["cargo clippy"])
+    );
+    assert!(scene.queue().is_empty());
+
+    // Re-fail `cargo test`; `;` only proves the last statement (`cargo clippy`).
+    fail_bash(&scene, "a", "s1", "cargo test");
+    scene.checked_bash("a", "s1", "cargo test; cargo clippy");
     assert_eq!(
         scene.state("a")["landing"]["check_failed"],
         json!(["cargo test"])
     );
     assert!(scene.queue().is_empty());
 
-    // `cargo clippy && cargo test`: last segment is `cargo test` -> clears and lands.
-    scene.checked_bash("a", "s1", "cargo clippy && cargo test");
-    assert!(!scene.queue().is_empty());
+    // Re-fail `cargo clippy`; `cd` + quoted env + `env -u` chain clears BOTH and lands.
+    fail_bash(&scene, "a", "s1", "cargo clippy");
+    scene.checked_bash(
+        "a",
+        "s1",
+        "cd . && RUSTFLAGS=\"-D warnings\" env -u AIGIT_AGENT cargo test && cargo clippy",
+    );
+    assert!(scene.state("a")["landing"]["check_failed"].is_null());
+    assert_eq!(scene.queue().len(), 1);
     scene.settle();
     assert_eq!(
         scene.on_main("src/lib.rs").as_deref(),
-        Some("pub fn chained() {}\n")
+        Some("pub fn guarded() {}\n")
     );
 }

@@ -10,6 +10,7 @@
 
 use super::agents::ActorRole;
 use super::area::{self, is_new_area};
+use super::check_cmd::{self, CheckRun};
 use super::config::Config;
 use super::deliver::refresh;
 use super::hold;
@@ -76,13 +77,14 @@ pub(super) fn maybe_land_after_tool<'a>(
         )
     };
     let allowed = may_land(actor, call.event);
+    let check = analyze_tool_check(tool, || &config().checks);
     let failed_check = update_check_outcome(
         state,
         tool,
         step,
         snap.as_ref(),
         start_ver.as_deref(),
-        || &config().checks,
+        check.as_ref(),
     );
 
     if snap.is_none() {
@@ -99,10 +101,7 @@ pub(super) fn maybe_land_after_tool<'a>(
 
     let mut check_due = false;
     if !failed_check && let Some(cur_snap) = step.snapshot.as_ref().filter(|_| !blocked) {
-        if allowed
-            && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), || {
-                &config().checks
-            })
+        if allowed && is_verified_check(tool, step, cur_snap, start_ver.as_deref(), check.as_ref())
         {
             state.landing.checked_version = cur_snap.version.clone();
             check_due = cur_snap.version.is_some();
@@ -148,30 +147,41 @@ pub(super) fn maybe_land_after_tool<'a>(
 }
 
 /// Update `check_failed` / `checked_version` / `idle_steps` from a completed
-/// check command (`AfterTool`). Returns whether `tool` was a failed check.
-fn update_check_outcome<'a>(
+/// check command (`AfterTool`). Returns whether `tool` was a non-stale failed
+/// check (either a proved single check kind or an ambiguous compound failure).
+fn update_check_outcome(
     state: &mut DirState,
     tool: &Tool,
     step: &Step,
     snap: Option<&Snapshot>,
     start_ver: Option<&str>,
-    checks: impl Fn() -> &'a [String],
+    check: Option<&CheckRun<'_>>,
 ) -> bool {
-    if let Some(kind) = failed_check(tool, &checks) {
+    let Some(check) = check else {
+        return false;
+    };
+    if !matches_check_version(state, step, snap, start_ver) {
+        return false;
+    }
+    if tool.ok == Some(false) {
         state.landing.checked_version = None;
         state.landing.idle_steps = 0;
-        let cur_snap = step.snapshot.as_ref().or(snap);
-        let has_change = cur_snap.map_or(state.repo.change.is_some(), |s| s.change.is_some());
-        if has_change {
-            let last_landed = cur_snap
-                .and_then(|s| s.last_landed.as_ref())
-                .map(|ll| ll.version.as_str());
-            state.landing.mark_check_failed(kind, last_landed);
+        if let Some(kind) = check.on_fail {
+            let cur_snap = step.snapshot.as_ref().or(snap);
+            let has_change = cur_snap.map_or(state.repo.change.is_some(), |s| s.change.is_some());
+            if has_change {
+                let last_landed = cur_snap
+                    .and_then(|s| s.last_landed.as_ref())
+                    .map(|ll| ll.version.as_str());
+                state.landing.mark_check_failed(kind, last_landed);
+            }
         }
         return true;
     }
-    if let Some(kind) = passed_check(tool, step, start_ver, &checks) {
-        state.clear_check_kind(kind);
+    if tool.ok == Some(true) && step.snapshot.is_some() {
+        for kind in &check.on_pass {
+            state.clear_check_kind(kind);
+        }
     }
     false
 }
@@ -478,73 +488,77 @@ fn hang_check_failed_note(call: &Call, state: &mut DirState, version: &str) {
     }
 }
 
-/// Return the check prefix when `tool` is a check command that ran to completion and failed.
-fn failed_check<'a>(tool: &Tool, checks: impl FnOnce() -> &'a [String]) -> Option<&'a str> {
-    if tool.ok != Some(false) || tool.background == Some(true) {
+/// Parse `tool.command` once when `tool` completed in the foreground with a
+/// known exit status (`Some(true)` or `Some(false)`).
+fn analyze_tool_check<'a>(
+    tool: &Tool,
+    checks: impl FnOnce() -> &'a [String],
+) -> Option<CheckRun<'a>> {
+    if tool.background == Some(true) || tool.ok.is_none() {
         return None;
     }
     tool.command
         .as_deref()
-        .and_then(|c| timing::is_check_lazy(c, checks))
+        .and_then(|c| check_cmd::analyze_lazy(c, checks))
 }
 
-/// Return the check prefix when `tool` is a check command that ran to completion
-/// and passed on the current version (excluding stale background checks superseded
-/// by another step's edits while running).
-fn passed_check<'a>(
-    tool: &Tool,
+/// Whether a completed check command has a valid `BeforeTool` snapshot that
+/// still applies to the current version (excluding calls missing `BeforeTool`,
+/// calls whose `check_starts` entry was cleared across a change/session switch,
+/// or background checks superseded by edits in between).
+fn matches_check_version(
+    state: &DirState,
     step: &Step,
+    snap: Option<&Snapshot>,
     start_ver: Option<&str>,
-    checks: impl FnOnce() -> &'a [String],
-) -> Option<&'a str> {
-    if tool.ok != Some(true) || tool.background == Some(true) || step.snapshot.is_none() {
-        return None;
-    }
-    let cur_ver = step.snapshot.as_ref().and_then(|s| s.version.as_deref());
-    let stale_bg = match (start_ver, cur_ver) {
-        (Some(sv), Some(cv)) if sv != cv => {
-            !step.touched && !(step.catch_up_only && step.before.as_deref() == Some(sv))
-        }
-        _ => false,
-    };
-    if stale_bg {
-        return None;
-    }
-    tool.command
-        .as_deref()
-        .and_then(|c| timing::is_check_lazy(c, checks))
-}
-
-/// Whether `tool` verified the current version:
-/// 1. Foreground shell tool that entered `BeforeTool` (`start_ver` captured);
-/// 2. Check command (`is_check_lazy`);
-/// 3. Succeeded (`ok == Some(true)`);
-/// 4. Version unchanged from `BeforeTool` (allowing pure catch-up base bump whose
-///    predecessor `step.before` equals `start_ver` and changed zero user files).
-fn is_verified_check<'a>(
-    tool: &Tool,
-    step: &Step,
-    snap: &Snapshot,
-    start_ver: Option<&str>,
-    checks: impl FnOnce() -> &'a [String],
 ) -> bool {
     let Some(sv) = start_ver else {
         return false;
     };
-    if tool.background == Some(true) || tool.ok != Some(true) {
+    let cur_snap = step.snapshot.as_ref().or(snap);
+    let cur_ver = match cur_snap {
+        Some(s) => s.version.as_deref(),
+        None => state.repo.version.as_deref(),
+    };
+    if sv.is_empty() {
+        if cur_ver.is_none() {
+            return true;
+        }
+        return step.touched
+            && step.before.is_none()
+            && cur_snap.is_some_and(|s| s.version_seq == 1);
+    }
+    match cur_ver {
+        Some(cv) if cv == sv => true,
+        Some(_) => step.before.as_deref() == Some(sv) && (step.catch_up_only || step.touched),
+        None => false,
+    }
+}
+
+/// Whether `tool` verified the current version:
+/// 1. Foreground shell tool that entered `BeforeTool` with an active version;
+/// 2. Recognized check command (`check.is_some()`);
+/// 3. Succeeded (`ok == Some(true)`);
+/// 4. Version unchanged from `BeforeTool` (allowing pure catch-up base bump whose
+///    predecessor `step.before` equals `start_ver` and changed zero user files).
+fn is_verified_check(
+    tool: &Tool,
+    step: &Step,
+    snap: &Snapshot,
+    start_ver: Option<&str>,
+    check: Option<&CheckRun<'_>>,
+) -> bool {
+    let Some(sv) = start_ver.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if tool.background == Some(true) || tool.ok != Some(true) || check.is_none() {
         return false;
     }
-    let version_unchanged = match snap.version.as_deref() {
+    match snap.version.as_deref() {
         Some(cv) if cv == sv => true,
         Some(_) if step.catch_up_only && step.before.as_deref() == Some(sv) => true,
         _ => false,
-    };
-    version_unchanged
-        && tool
-            .command
-            .as_deref()
-            .and_then(|c| timing::is_check_lazy(c, checks))
-            .is_some()
+    }
 }
 
 #[cfg(test)]
