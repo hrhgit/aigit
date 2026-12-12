@@ -544,7 +544,7 @@ fn plugin_remove_mergedriver_is_caught_by_check_and_cleaned_by_skip() {
 
 #[test]
 fn init_in_non_git_and_empty_repo_discloses_git_init_and_empty_commit() {
-    let env = Env::empty("init-disclose");
+    let env = Env::new("init-disclose");
 
     // 1. 非 git 目录：dry-run 与实际 setup 都明说自动新建 git 仓库和初始空提交。
     let nogit = env.repo.root.join("nogit");
