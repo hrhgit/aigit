@@ -114,6 +114,33 @@ impl Place {
         git_code_at(&self.repo_dirs(), args)
     }
 
+    /// Whether `anc` is an ancestor of (or equal to) `desc`.
+    pub fn is_ancestor(&self, anc: &str, desc: &str) -> bool {
+        anc == desc
+            || self
+                .git_code(&["merge-base", "--is-ancestor", anc, desc])
+                .is_ok_and(|(code, _)| code == 0)
+    }
+
+    /// Whether `commit`'s tree SHA equals `tree`.
+    pub fn tree_equals(&self, commit: &str, tree: &str) -> bool {
+        let expr = format!("{commit}^{{tree}}");
+        self.git(&["rev-parse", "--verify", "--quiet", &expr])
+            .ok()
+            .is_some_and(|out| out.trim() == tree)
+    }
+
+    /// Whether commits `a` and `b` have the same tree SHA.
+    pub fn same_tree(&self, a: &str, b: &str) -> bool {
+        let ta = format!("{a}^{{tree}}");
+        let tb = format!("{b}^{{tree}}");
+        let Ok(out) = self.git(&["rev-parse", &ta, &tb]) else {
+            return false;
+        };
+        let mut lines = out.lines();
+        matches!((lines.next(), lines.next(), lines.next()), (Some(x), Some(y), None) if x == y)
+    }
+
     /// The center's data directory (`<common>/aigit`).
     pub fn data(&self) -> PathBuf {
         self.data_dir.clone()

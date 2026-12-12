@@ -207,7 +207,7 @@ fn fetch_kernel_views(
                 return false;
             }
             let lim = *alarm_after.get_or_insert_with(|| Config::load_for(place).alarm_after);
-            lim > 0 && s.session.last_hook > 0 && read_at.saturating_sub(s.session.last_hook) >= lim
+            s.session.quiet_secs(read_at, lim).is_some()
         });
         if !needs_check {
             return None;

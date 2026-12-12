@@ -60,17 +60,8 @@ fn is_clean_at_main(place: &Place, snap: &Snapshot) -> bool {
     let (Some(head), Some(main)) = (snap.head.as_deref(), snap.main.as_deref()) else {
         return false;
     };
-    if head != main {
-        let th = format!("{head}^{{tree}}");
-        let tm = format!("{main}^{{tree}}");
-        let Ok(out) = place.git(&["rev-parse", &th, &tm]) else {
-            return false;
-        };
-        let mut lines = out.lines();
-        if !matches!((lines.next(), lines.next(), lines.next()), (Some(a), Some(b), None) if a == b)
-        {
-            return false;
-        }
+    if head != main && !place.same_tree(head, main) {
+        return false;
     }
     place
         .git(&["status", "--porcelain", "--untracked-files=normal"])

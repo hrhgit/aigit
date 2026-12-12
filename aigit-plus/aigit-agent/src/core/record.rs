@@ -249,7 +249,7 @@ fn unlanded_branch_subject_at(
     // If a previous change landed and closed via a catch-up merge commit
     // `[old_commit, main]`, the new change has `last_landed == None` while
     // `HEAD`'s tree already equals `base`'s tree; do not reuse that old title.
-    if same_tree(place, head, base) {
+    if place.same_tree(head, base) {
         return None;
     }
     let mut stop = vec![base];
@@ -266,31 +266,6 @@ fn unlanded_branch_subject_at(
         stop.push(lh);
     }
     own_commit_subject(place, head, &stop, Some(base), main).filter(|s| !s.trim().is_empty())
-}
-
-fn same_tree(place: &Place, a: &str, b: &str) -> bool {
-    let ta = format!("{a}^{{tree}}");
-    let tb = format!("{b}^{{tree}}");
-    let Ok(out) = place.git(&["rev-parse", &ta, &tb]) else {
-        return false;
-    };
-    let mut lines = out.lines();
-    matches!((lines.next(), lines.next(), lines.next()), (Some(x), Some(y), None) if x == y)
-}
-
-fn tree_equals(place: &Place, commit: &str, tree: &str) -> bool {
-    let expr = format!("{commit}^{{tree}}");
-    place
-        .git(&["rev-parse", &expr])
-        .ok()
-        .is_some_and(|out| out.trim() == tree)
-}
-
-fn is_ancestor(place: &Place, anc: &str, desc: &str) -> bool {
-    anc == desc
-        || place
-            .git_code(&["merge-base", "--is-ancestor", anc, desc])
-            .is_ok_and(|(code, _)| code == 0)
 }
 
 /// Find the subject of the newest non-merge commit reachable from `new` that
@@ -379,11 +354,11 @@ fn clean_catch_up_stop(
         let Some(p2) = catch_up_main_parent(parents, trailer) else {
             continue;
         };
-        if !tree_equals(place, p2, tree) {
+        if !place.tree_equals(p2, tree) {
             continue;
         }
-        let on_trunk = base.is_some_and(|b| is_ancestor(place, p2, b))
-            || main.is_some_and(|m| Some(m) != base && is_ancestor(place, p2, m));
+        let on_trunk = base.is_some_and(|b| place.is_ancestor(p2, b))
+            || main.is_some_and(|m| Some(m) != base && place.is_ancestor(p2, m));
         if on_trunk || (base.is_none() && main.is_none()) {
             return Some(sha.to_string());
         }
@@ -427,9 +402,6 @@ pub fn observe(state: &mut DirState, snap: &Snapshot, head: Option<String>) {
     state.repo.version_seq = snap.version_seq;
     state.repo.version_tree = snap.version_tree.clone();
     state.repo.version_base = snap.version_base.clone();
-    if snap.version.is_some() {
-        state.repo.recorded = snap.version.clone();
-    }
     state.repo.base = snap.base.clone();
     if head.is_some() {
         state.repo.head = head;

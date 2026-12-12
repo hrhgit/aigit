@@ -4,7 +4,7 @@
 
 状态存在仓库数据目录 `<data>/agent/` 下，文件名按规范工作目录路径散列（`<hash>`）：
 
-1. **`dirs/<hash>.json`**（格式号 `10`，格式 `9` 经 `compat.rs` 透明迁移）：唯一的 `DirState` 类型，分 `session`、`repo`、
+1. **`dirs/<hash>.json`**（格式号 `11`，格式 `9`、`10` 经 `compat.rs` 透明迁移）：唯一的 `DirState` 类型，分 `session`、`repo`、
    `landing`、`inbox` 四组。`session.holds` 统一保存本目录与访客占位（每条唯一到期时间
    `until`，后台来源记 `tool_id -> Pending | Confirmed`）；`inbox.notes` 存全部待说的话。
    不持久化警报列表或 `stale_since`。
@@ -19,7 +19,7 @@
 重置；`Session::clear_on_end` 同步清零 `wake_to`；写主状态前先同步更新或删掉侧车与
 `looklog`（`sync_sidecars`），避免旧代际串进新会话（含同 id 重启）。`landing.check_failed`
 （按检查种类记失败集合）与 `check_failed_landed` 属于目录当前未落地改动的持久状态，换会话不清零，
-在全部失败种类通过、后续落地、改动关闭或回到与主干一致时清零。格式 10 按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
+在全部失败种类通过、后续落地、改动关闭或回到与主干一致时清零。格式 10 起按撤回提交在 `inbox.reverted_seen` 去重并记录 `inbox.reverted_total`，只有读到撤回列表才更新。首次建状态或损坏重建时，先在锁外读列表，再拿锁核对并记为起点。`SessionEnd` 清除开场提醒标记，同一会话恢复时也会交付待办。
 
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
 限 256 条（未说完和支撑警报的条目另外保留）；`agents` 限 512；`opened` 限 64。
@@ -31,7 +31,7 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 - **`Ok(Box<DirState>)`**：当前格式有效状态；
 - **`Missing`**：文件不存在或并发被删，不算损坏；
-- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON、无法迁移的非当前格式号（格式 `9` 透明迁移到 `FORMAT`，其余不等于 `FORMAT` 均算损坏）、
+- **`Corrupt { reason, dir, mtime }`**：不可解析或截断的 JSON、无法迁移的非当前格式号（格式 `9`、`10` 透明迁移到 `FORMAT`，其余不等于 `FORMAT` 均算损坏）、
   字段不匹配或目录不匹配，均算损坏（非 `NotFound` 的磁盘读错误直接向上报错）。
 
 **`corrupt_state` 警报与自动重建**：

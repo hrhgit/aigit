@@ -103,9 +103,15 @@ pub fn plan_caught_up(
     let steps = &snap.caught_up_steps;
     let begin = steps
         .iter()
-        .rposition(|s| s[1] == start)
+        .rposition(|s| s.main == start)
         .map_or(0, |i| i + 1);
-    for [old_main, new_main, old_tree, new_tree] in &steps[begin..] {
+    for step in &steps[begin..] {
+        let (old_main, new_main, old_tree, new_tree) = (
+            step.base.as_str(),
+            step.main.as_str(),
+            step.before_tree.as_str(),
+            step.after_tree.as_str(),
+        );
         if old_tree == new_tree {
             continue;
         }

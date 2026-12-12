@@ -84,5 +84,5 @@ pub fn notify(state: &mut DirState, items: &[RevertedItem], total: usize) {
             put_without_last_files_due(state, note);
         }
     }
-    state.inbox.legacy_landings.clear();
+    super::compat::clear_legacy_landings(state);
 }

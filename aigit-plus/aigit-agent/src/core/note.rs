@@ -49,10 +49,6 @@ pub struct Premise {
     pub checking: Option<u64>,
 }
 
-fn is_zero_u32(n: &u32) -> bool {
-    *n == 0
-}
-
 fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
@@ -133,9 +129,6 @@ pub struct Note {
     /// runs outside the directory lock, preventing duplicate delivery.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waking_until: Option<u64>,
-    /// Number of landing moments blocked by this conflict note.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub blocked: u32,
     /// Unfinished todo whose `TurnEnd` could not deliver; deliver on next turn start.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub due_next_turn: bool,
@@ -394,7 +387,6 @@ impl DirState {
             }
             note.said = o.said;
             note.owner = o.owner.clone();
-            note.blocked = o.blocked;
         }
         if note.owner.is_none() {
             note.owner = self.owner_of(&note.paths);

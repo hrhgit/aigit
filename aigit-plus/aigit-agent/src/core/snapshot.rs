@@ -5,6 +5,15 @@ use aigit_plugin_kit::fsutil::DirMap;
 use serde_json::Value;
 use std::path::PathBuf;
 
+/// One catch-up step reported by `aigit` (`caught_up_step_list`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaughtUpStep {
+    pub base: String,
+    pub main: String,
+    pub before_tree: String,
+    pub after_tree: String,
+}
+
 /// One conflict with another open change reported by `aigit status`/`publish`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PeerConflict {
@@ -276,7 +285,7 @@ pub struct Snapshot {
     pub head: Option<String>,
     /// Main was caught up into the directory; the main commit it was on before.
     pub caught_up_from: Option<String>,
-    pub caught_up_steps: Vec<[String; 4]>,
+    pub caught_up_steps: Vec<CaughtUpStep>,
     pub missed_landing: Option<String>,
     /// Files in conflict with main.
     pub main_conflict: Vec<String>,
@@ -318,24 +327,20 @@ pub fn strings(value: &Value) -> Vec<String> {
         .collect()
 }
 
-fn parse_caught_up_steps(value: &Value) -> Vec<[String; 4]> {
-    if let Some(arr) = value["caught_up_step_list"].as_array() {
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            if let (Some(base), Some(main), Some(before), Some(after)) = (
-                item["base"].as_str(),
-                item["main"].as_str(),
-                item["before_tree"].as_str(),
-                item["after_tree"].as_str(),
-            ) {
-                out.push([base.into(), main.into(), before.into(), after.into()]);
-            }
-        }
-        if !out.is_empty() || arr.is_empty() {
-            return out;
-        }
-    }
-    super::compat::legacy_caught_up_steps(&value["caught_up_steps"])
+fn parse_caught_up_steps(value: &Value) -> Vec<CaughtUpStep> {
+    let Some(arr) = value["caught_up_step_list"].as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            Some(CaughtUpStep {
+                base: item["base"].as_str()?.into(),
+                main: item["main"].as_str()?.into(),
+                before_tree: item["before_tree"].as_str()?.into(),
+                after_tree: item["after_tree"].as_str()?.into(),
+            })
+        })
+        .collect()
 }
 
 impl Snapshot {

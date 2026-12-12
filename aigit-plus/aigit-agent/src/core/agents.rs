@@ -9,9 +9,83 @@
 
 use super::note::{MAIN, drop_note};
 use super::run::now;
-use super::state::{AgentEntry, DirState};
+use super::state::DirState;
 use crate::contract::HookEvent;
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+/// One subagent registered in `session.agents`: its parent, last hook time,
+/// whether it has ended, and whether host lineage lookup failed (cached so
+/// subsequent hooks do not re-scan host storage).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentEntry {
+    /// Direct superior (`""` = main agent).
+    pub parent: String,
+    /// When a hook from this subagent was last observed.
+    pub last_seen: u64,
+    /// Whether this subagent has finished.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ended: bool,
+    /// True when host lineage could not be resolved on disk.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lineage_unknown: bool,
+}
+
+/// Unique subagent registry for a directory (`id -> {parent, last_seen, ended}`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct AgentRegistry(pub BTreeMap<String, AgentEntry>);
+
+impl AgentRegistry {
+    pub fn entry(&self, id: &str) -> Option<&AgentEntry> {
+        self.0.get(id)
+    }
+
+    pub fn entry_mut(&mut self, id: &str) -> Option<&mut AgentEntry> {
+        self.0.get_mut(id)
+    }
+
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.0.contains_key(id)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub fn insert(&mut self, id: String, entry: AgentEntry) -> Option<AgentEntry> {
+        self.0.insert(id, entry)
+    }
+
+    pub fn remove(&mut self, id: &str) -> Option<AgentEntry> {
+        self.0.remove(id)
+    }
+
+    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, String, AgentEntry> {
+        self.0.iter()
+    }
+
+    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, String, AgentEntry> {
+        self.0.keys()
+    }
+
+    pub fn values(&self) -> std::collections::btree_map::Values<'_, String, AgentEntry> {
+        self.0.values()
+    }
+
+    pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, String, AgentEntry> {
+        self.0.values_mut()
+    }
+}
 
 /// Role of the actor finishing a turn in this workdir.
 #[derive(Clone, Debug, PartialEq, Eq)]

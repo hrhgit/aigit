@@ -40,10 +40,7 @@ pub fn track_main_paths(state: &mut DirState, mut paths: Vec<String>) {
         return;
     }
     let text = texts::main_conflict(&paths);
-    let mut first = Note::new(CORE, FIRST, true, paths.clone(), text);
-    // Keep `main-conflict` after delivery so its `blocked` count stays available
-    // for dynamically computing the `conflict` alarm until the conflict clears.
-    first.keep = true;
+    let first = Note::new(CORE, FIRST, true, paths.clone(), text);
     match &mut state.repo.main_conflict {
         // The same conflict, maybe with fewer files: undelivered notes name the
         // files as they are now; what was delivered of them stays delivered.
@@ -95,19 +92,15 @@ fn again(state: &mut DirState) {
     state.put(note, false);
 }
 
-/// A landing moment while there is a conflict with main: no landing; count
-/// it on the `main-conflict` note (the `conflict` alarm is computed dynamically
-/// once `blocked >= 3`). Returns whether landing is blocked.
+/// A landing moment while there is a conflict with main: no landing; count it
+/// on `repo.main_conflict` (the `conflict` alarm is computed dynamically once
+/// `count >= 3`). Returns whether landing is blocked.
 pub fn blocked(state: &mut DirState) -> bool {
     let Some(conflict) = state.repo.main_conflict.as_mut() else {
         return false;
     };
-    conflict.count += 1;
-    let count = conflict.count;
-    state.repo.blocked += 1;
-    if let Some(i) = state.find(CORE, FIRST) {
-        state.inbox.notes[i].blocked = state.inbox.notes[i].blocked.saturating_add(1).max(count);
-    }
+    conflict.count = conflict.count.saturating_add(1);
+    state.repo.blocked = state.repo.blocked.saturating_add(1);
     true
 }
 
@@ -160,7 +153,7 @@ pub fn peers(
     let mut keep: BTreeSet<String> = BTreeSet::new();
     let mut active_notes: Vec<(String, Vec<String>, PeerMeta)> = Vec::new();
     for p in visible_peers {
-        let key = format!("{}{}", peer::KEY_PREFIX, p.with);
+        let key = peer::key_for(&p.with);
         let existing = state.note(CORE, &key).is_some();
         let touched = p.paths.iter().any(|path| files.contains(path));
         if !existing && (!touched || !started_later(state, &own, &p.with)) {
@@ -198,7 +191,7 @@ fn peer_query_ids<'a>(
     let mut query_ids: Vec<&'a str> = Vec::new();
     let mut need_own = false;
     for p in visible_peers {
-        let key = format!("{}{}", peer::KEY_PREFIX, p.with);
+        let key = peer::key_for(&p.with);
         let existing = state.note(CORE, &key).is_some();
         let touched = p.paths.iter().any(|path| files.contains(path));
         if !existing && !touched {
@@ -228,29 +221,24 @@ fn put_peer_notes(state: &mut DirState, active_notes: Vec<(String, Vec<String>, 
     if active_notes.is_empty() {
         return;
     }
-    let mut all_dirs_set: BTreeSet<String> = BTreeSet::new();
-    if !state.dir.is_empty() {
-        all_dirs_set.insert(state.dir.clone());
-    }
-    for (_, _, meta) in &active_notes {
-        if let Some(d) = meta.dir.as_deref().filter(|d| !d.is_empty()) {
-            all_dirs_set.insert(d.to_string());
-        }
-    }
-    let all_dirs_owned: Vec<String> = all_dirs_set.into_iter().collect();
-    let all_dirs: Vec<&str> = all_dirs_owned.iter().map(String::as_str).collect();
-
-    for (key, paths, meta) in active_notes {
-        let template = texts::peer_group_template(&[&meta], &all_dirs);
-        let text = texts::fill_at(&template, &paths, &BTreeMap::new());
-        let mut note = Note::new(CORE, &key, false, paths, text);
-        note.keep = true;
-        note.peer = Some(meta);
-        note.per_file = Some(PerFile {
-            template,
-            spots: BTreeMap::new(),
-            hunks: BTreeMap::new(),
-        });
+    let all_dirs = peer::collect_dirs(&state.dir, active_notes.iter().map(|(_, _, m)| m));
+    let notes_to_put: Vec<Note> = active_notes
+        .iter()
+        .map(|(key, paths, meta)| {
+            let template = texts::peer_group_template(&[meta], &all_dirs);
+            let text = texts::fill_at(&template, paths, &BTreeMap::new());
+            let mut note = Note::new(CORE, key, false, paths.clone(), text);
+            note.keep = true;
+            note.peer = Some(meta.clone());
+            note.per_file = Some(PerFile {
+                template,
+                spots: BTreeMap::new(),
+                hunks: BTreeMap::new(),
+            });
+            note
+        })
+        .collect();
+    for note in notes_to_put {
         state.put(note, true);
     }
 }

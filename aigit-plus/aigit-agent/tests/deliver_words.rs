@@ -177,7 +177,7 @@ fn alarms_are_computed_dynamically_with_no_inbox_alarms_persisted() {
         }
     });
 
-    // Three blocked landing moments trigger computed `conflict` alarm from `main-conflict.blocked`.
+    // Three blocked landing moments trigger computed `conflict` alarm from `repo.main_conflict.count`.
     let b1 = scene.stop("b", "sb", Some(0), false);
     assert_eq!(b1["decision"], "block", "{b1}");
     assert!(scene.stop("b", "sb", Some(0), true).is_null());
@@ -195,7 +195,7 @@ fn alarms_are_computed_dynamically_with_no_inbox_alarms_persisted() {
             .unwrap()
             .iter()
             .any(|a| a["kind"] == "conflict"),
-        "conflict alarm must be computed dynamically from main-conflict word: {st}"
+        "conflict alarm must be computed dynamically from repo.main_conflict: {st}"
     );
 }
 

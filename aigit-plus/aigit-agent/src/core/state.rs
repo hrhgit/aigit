@@ -23,6 +23,7 @@ use super::snapshot::LandingView;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use super::agents::{AgentEntry, AgentRegistry};
 pub use super::landing_state::LandingTrack;
 pub use super::prune::prune_missing;
 pub use super::store::{
@@ -31,9 +32,11 @@ pub use super::store::{
     temp_path, try_lock_wake,
 };
 
-/// The format of the files. Format 9 migrates transparently in `compat.rs`;
+/// The format of the files. Formats 9 and 10 migrate transparently in `compat.rs`;
 /// any other format is treated as unrecognized and rebuilt on the next hook.
-pub const FORMAT: u32 = 10;
+pub const FORMAT: u32 = 11;
+/// Lowest state-file format transparently migrated to [`FORMAT`] in `compat.rs`.
+pub const MIN_FORMAT: u32 = 9;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -181,79 +184,6 @@ fn is_zero(n: &u64) -> bool {
     *n == 0
 }
 
-/// One subagent registered in `session.agents`: its parent, last hook time,
-/// whether it has ended, and whether host lineage lookup failed (cached so
-/// subsequent hooks do not re-scan host storage).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AgentEntry {
-    /// Direct superior (`""` = main agent).
-    pub parent: String,
-    /// When a hook from this subagent was last observed.
-    pub last_seen: u64,
-    /// Whether this subagent has finished.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub ended: bool,
-    /// True when host lineage could not be resolved on disk.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub lineage_unknown: bool,
-}
-
-/// Unique subagent registry for a directory (`id -> {parent, last_seen, ended}`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct AgentRegistry(pub BTreeMap<String, AgentEntry>);
-
-impl AgentRegistry {
-    pub fn entry(&self, id: &str) -> Option<&AgentEntry> {
-        self.0.get(id)
-    }
-
-    pub fn entry_mut(&mut self, id: &str) -> Option<&mut AgentEntry> {
-        self.0.get_mut(id)
-    }
-
-    pub fn contains_key(&self, id: &str) -> bool {
-        self.0.contains_key(id)
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    pub fn insert(&mut self, id: String, entry: AgentEntry) -> Option<AgentEntry> {
-        self.0.insert(id, entry)
-    }
-
-    pub fn remove(&mut self, id: &str) -> Option<AgentEntry> {
-        self.0.remove(id)
-    }
-
-    pub fn iter(&self) -> std::collections::btree_map::Iter<'_, String, AgentEntry> {
-        self.0.iter()
-    }
-
-    pub fn keys(&self) -> std::collections::btree_map::Keys<'_, String, AgentEntry> {
-        self.0.keys()
-    }
-
-    pub fn values(&self) -> std::collections::btree_map::Values<'_, String, AgentEntry> {
-        self.0.values()
-    }
-
-    pub fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, String, AgentEntry> {
-        self.0.values_mut()
-    }
-}
-
 /// Session-scoped state for one work directory. Reset in one place (`reset_for`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -372,6 +302,16 @@ impl Session {
         self.reset_session_generation();
     }
 
+    /// Elapsed seconds since `last_hook` when `lim > 0`, `last_hook > 0`, and
+    /// the session has been quiet for at least `lim` seconds.
+    pub fn quiet_secs(&self, at: u64, lim: u64) -> Option<u64> {
+        if lim == 0 || self.last_hook == 0 {
+            return None;
+        }
+        let elapsed = at.saturating_sub(self.last_hook);
+        (elapsed >= lim).then_some(elapsed)
+    }
+
     /// Clear active session state when the session ends.
     pub fn clear_on_end(&mut self, at: u64) {
         self.reminded = None;
@@ -422,9 +362,6 @@ pub struct RepoTrack {
     /// Main caught up into this directory: up to which commit told (`caught_up_from`, base).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caught_told: Option<(String, String)>,
-    /// The newest version recorded here, of whatever change; kept when change closes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub recorded: Option<String>,
 }
 
 /// Pending notes, event cursor, and wake coordination.
@@ -441,7 +378,7 @@ pub struct Inbox {
     pub reverted_total: Option<usize>,
     /// Highest kernel event sequence number already applied by `on-event`.
     pub event_seq: i64,
-    /// Transitional format 9 landing keys awaiting first format 10 refresh (see `compat.rs`).
+    /// Transitional format-9 landing keys awaiting first refresh (accessed only in `compat.rs`).
     #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub legacy_landings: std::collections::BTreeSet<String>,
     /// When the event reader first noticed something for this directory.
@@ -521,8 +458,7 @@ impl DirState {
         if self.session.idle.is_idle() {
             return true;
         }
-        let lim = alarm_after();
-        lim > 0 && self.session.last_hook > 0 && at.saturating_sub(self.session.last_hook) >= lim
+        self.session.quiet_secs(at, alarm_after()).is_some()
     }
 
     /// Clear one failed check kind, withdrawing the once-only notice once no

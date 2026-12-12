@@ -252,10 +252,8 @@ fn main_commit(place: &Place, given: &str) -> Result<(String, String), Value> {
     let (Some(commit), Some(main)) = (lines.next(), lines.next()) else {
         return Err(refused());
     };
-    if commit != main {
-        place
-            .git(&["merge-base", "--is-ancestor", commit, main])
-            .map_err(|_| refused())?;
+    if !place.is_ancestor(commit, main) {
+        return Err(refused());
     }
     Ok((commit.to_string(), main.to_string()))
 }

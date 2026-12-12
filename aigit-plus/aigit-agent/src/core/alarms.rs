@@ -1,12 +1,11 @@
 //! Single dynamic alarm computation shared by `status` and hooks.
 //!
 //! No alarm list is persisted in `DirState`: every alarm is derived on demand
-//! from current words (`conflict` from `main-conflict`'s `blocked` count,
-//! `wake_failed` from the `wake-failed` word), live kernel landing state
-//! (`land_env` from `LandingView::last_entry` when `detail.infra == true`),
+//! from current repo state (`conflict` from `repo.main_conflict.count`),
+//! kept alarm notes (`wake_failed` from `wake-failed`), live kernel landing
+//! state (`land_env` from `LandingView::last_entry` when `detail.infra == true`),
 //! and session/change state (`session_ended`, `waiting`, `unlanded`).
 
-use super::conflict;
 use super::note::{CORE, Note};
 use super::outcome;
 use super::snapshot::LandingView;
@@ -18,7 +17,7 @@ pub const WAKE_FAILED: &str = "wake-failed";
 
 /// Whether `note` backs a computed alarm and must not be evicted by `trim_kept_done`.
 pub fn is_alarm_backing_note(note: &Note) -> bool {
-    note.from == CORE && (note.key == conflict::FIRST || note.key == WAKE_FAILED)
+    note.from == CORE && note.key == WAKE_FAILED
 }
 
 /// One computed alarm ready for `status` or hook inspection.
@@ -54,13 +53,13 @@ pub fn compute(
 ) -> Vec<ComputedAlarm> {
     let mut out = Vec::new();
 
-    if let Some(w) = state.note(CORE, conflict::FIRST)
-        && w.blocked >= 3
+    if let Some(c) = state.repo.main_conflict.as_ref()
+        && c.count >= 3
     {
         out.push(ComputedAlarm {
             kind: "conflict",
-            text: texts::alarm_conflict(&w.paths, w.blocked),
-            since: w.since,
+            text: texts::alarm_conflict(&c.paths, c.count),
+            since: c.since,
         });
     }
 

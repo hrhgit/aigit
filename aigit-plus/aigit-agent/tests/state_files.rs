@@ -46,12 +46,12 @@ fn wrong_format_bad_json_and_invalid_fields_report_corrupt_and_rebuild() {
     assert!(raw_state["session"].get("writers").is_none());
 
     let dirs_home = scene.data().join("agent/dirs");
-    let prev_fmt = aigit_agent::core::state::FORMAT - 2;
+    let prev_fmt = aigit_agent::core::state::MIN_FORMAT - 1;
     let mut wrong_fmt = raw_state;
     wrong_fmt["format"] = json!(prev_fmt);
     fs::write(&state_path, serde_json::to_vec(&wrong_fmt).unwrap()).unwrap();
 
-    // Any non-current format counts as corrupt (no legacy format compatibility).
+    // Any unmigrated non-current format counts as corrupt.
     let st = scene.agent(&scene.repo, &["status", "--json"]);
     let alarm = st["alarms"]
         .as_array()
@@ -362,4 +362,91 @@ fn ask_git_symlink_normalizes_to_same_state_key() {
         })
         .collect();
     assert_eq!(state_files.len(), 1, "{state_files:?}");
+}
+
+fn write_format10_fixture(path: &std::path::Path) {
+    let mut st: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    st["format"] = json!(10);
+    st["repo"]["recorded"] = json!("deadbeef");
+    st["repo"]["main_conflict"] = json!({"paths": ["f.txt"], "count": 2, "since": 100});
+    st["inbox"]["notes"] = json!([
+        {
+            "key": "main-conflict", "from": "aigit-agent", "todo": true,
+            "paths": ["f.txt"], "owner": "", "text": "主干冲突",
+            "since": 100, "said": 120, "keep": true, "blocked": 3
+        },
+        {
+            "key": "peer:abcd12345678", "from": "aigit-agent", "todo": false,
+            "paths": ["g.txt"], "due": ["g.txt"], "text": "legacy peer",
+            "since": 100, "keep": true
+        }
+    ]);
+    fs::write(path, serde_json::to_vec(&st).unwrap()).unwrap();
+}
+
+#[test]
+fn format10_state_upgrades_to_current_preserving_conflict_alarm_and_legacy_peer() {
+    let scene = Scene::new("fmt10-upgrade", &["a"]);
+    let a = scene.dir("a");
+    let start = json!({
+        "hookEventName": "SessionStart", "conversationId": "ag-upg",
+        "rootConversationId": "ag-upg", "cwd": a, "workspacePaths": [a],
+    });
+    assert!(
+        scene
+            .host_hook("agy", "SessionStart", &start)
+            .status
+            .success()
+    );
+    let state_path = scene.state_file("a");
+    write_format10_fixture(&state_path);
+
+    let status = scene.agent(&scene.repo, &["status", "--json"]);
+    let alarms = status["alarms"].as_array().unwrap();
+    assert!(
+        !alarms.iter().any(|a| a["kind"] == "corrupt_state"),
+        "{status}"
+    );
+    assert!(alarms.iter().any(|a| a["kind"] == "conflict"), "{status}");
+    let dir_a = scene.agent_status("a");
+    assert_eq!(dir_a["main_conflict"]["count"], 3, "{dir_a}");
+    assert!(
+        dir_a["held"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["key"] == "peer:abcd12345678"),
+        "{dir_a}"
+    );
+
+    let pre = json!({
+        "hookEventName": "PreInvocation", "conversationId": "ag-upg",
+        "rootConversationId": "ag-upg", "cwd": a, "workspacePaths": [a], "invocationNum": 2,
+    });
+    let out = scene.host_hook("agy", "PreInvocation", &pre);
+    assert!(out.status.success(), "{out:?}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("另一个工作目录（abcd1234）") && stdout.contains("`g.txt`"),
+        "backfilled peer note must deliver cleanly: {stdout}"
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(saved["format"], aigit_agent::core::state::FORMAT);
+    assert!(saved["repo"].get("recorded").is_none());
+    assert_eq!(saved["repo"]["main_conflict"]["count"], 3);
+    assert!(
+        !saved["inbox"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["key"] == "main-conflict"),
+        "{saved}"
+    );
+    let peer_note = saved["inbox"]["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["key"] == "peer:abcd12345678")
+        .expect("kept peer note saved in format 11");
+    assert_eq!(peer_note["peer"]["change"], "abcd12345678");
 }

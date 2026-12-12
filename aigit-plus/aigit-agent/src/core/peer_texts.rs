@@ -115,9 +115,8 @@ fn stale_close_action(stale: &[&PeerMeta]) -> String {
 /// the same files, distinguishing active parallel work from ended/quiet dirs
 /// and offering a single concrete close command when stale.
 pub fn peer_group_template(peers: &[&PeerMeta], all_dirs: &[&str]) -> String {
-    let is_stale = |p: &&PeerMeta| p.dir_gone || p.activity != PeerActivity::Active;
-    let active: Vec<&PeerMeta> = peers.iter().copied().filter(|p| !is_stale(p)).collect();
-    let stale: Vec<&PeerMeta> = peers.iter().copied().filter(is_stale).collect();
+    let active: Vec<&PeerMeta> = peers.iter().copied().filter(|p| !p.is_stale()).collect();
+    let stale: Vec<&PeerMeta> = peers.iter().copied().filter(|p| p.is_stale()).collect();
     match (active.is_empty(), stale.is_empty()) {
         (true, true) => PEER_TEMPLATE.to_string(),
         (false, true) => {

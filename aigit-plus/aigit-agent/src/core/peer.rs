@@ -15,6 +15,11 @@ use std::path::Path;
 /// Key prefix for peer-conflict notes stored in `DirState::inbox.notes`.
 pub const KEY_PREFIX: &str = "peer:";
 
+/// Key for the peer-conflict note tracking `change_id`.
+pub fn key_for(change_id: &str) -> String {
+    format!("{KEY_PREFIX}{change_id}")
+}
+
 /// Whether a conflicting peer workdir is actively being edited, its agent
 /// session has ended, or it has been quiet for at least `alarmAfter`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -45,19 +50,29 @@ pub struct PeerMeta {
 }
 
 impl PeerMeta {
-    /// Recover metadata from `note` (falling back cleanly for older format-10
-    /// `peer:*` notes persisted without `peer`).
-    pub fn from_note(note: &Note) -> Self {
-        if let Some(meta) = &note.peer {
-            return meta.clone();
-        }
-        Self {
-            change: note.key.strip_prefix(KEY_PREFIX).unwrap_or("").to_string(),
-            dir: None,
-            dir_gone: false,
-            activity: PeerActivity::Active,
+    /// Whether this peer is no longer actively being edited (workdir gone,
+    /// session ended, or quiet past `alarmAfter`).
+    pub fn is_stale(&self) -> bool {
+        self.dir_gone || self.activity != PeerActivity::Active
+    }
+}
+
+/// Collect the sorted, deduplicated set of known directory paths (self plus
+/// peers) used to disambiguate duplicate directory basenames.
+pub fn collect_dirs<'a>(
+    self_dir: &'a str,
+    metas: impl IntoIterator<Item = &'a PeerMeta>,
+) -> Vec<&'a str> {
+    let mut dirs: BTreeSet<&'a str> = BTreeSet::new();
+    if !self_dir.is_empty() {
+        dirs.insert(self_dir);
+    }
+    for meta in metas {
+        if let Some(dir) = meta.dir.as_deref().filter(|d| !d.is_empty()) {
+            dirs.insert(dir);
         }
     }
+    dirs.into_iter().collect()
 }
 
 /// Result of inspecting one conflicting peer change against this workdir.
@@ -158,7 +173,7 @@ fn commits_in_head(place: &Place, my_head: Option<&str>, latest: &Value) -> bool
         if other_base == Some(commit) {
             return false;
         }
-        return is_ancestor(place, commit, my_head);
+        return place.is_ancestor(commit, my_head);
     };
 
     // Fast path: no local commits beyond base means all edits are uncommitted.
@@ -168,25 +183,13 @@ fn commits_in_head(place: &Place, my_head: Option<&str>, latest: &Value) -> bool
     let Some(expected_tree) = ver_tree else {
         return false;
     };
-    let head_tree_expr = format!("{head}^{{tree}}");
-    let Ok((0, head_tree)) = place.git_code(&["rev-parse", "--verify", "--quiet", &head_tree_expr])
-    else {
-        return false;
-    };
-    if head_tree.trim() != expected_tree {
+    if !place.tree_equals(head, expected_tree) {
         return false;
     }
-    if is_ancestor(place, head, my_head) {
+    if place.is_ancestor(head, my_head) {
         return true;
     }
     all_commits_cherry_matched(place, my_head, head, other_base)
-}
-
-fn is_ancestor(place: &Place, anc: &str, desc: &str) -> bool {
-    anc == desc
-        || place
-            .git_code(&["merge-base", "--is-ancestor", anc, desc])
-            .is_ok_and(|(code, _)| code == 0)
 }
 
 fn all_commits_cherry_matched(
@@ -266,16 +269,13 @@ fn peer_activity(
         return PeerActivity::Ended;
     }
     let lim = *alarm_after.get_or_insert_with(|| Config::load_for(place).alarm_after);
-    if lim > 0 && peer_state.session.last_hook > 0 {
-        let elapsed = at.saturating_sub(peer_state.session.last_hook);
-        if elapsed >= lim {
-            let secs = if elapsed >= 60 {
-                (elapsed / 60) * 60
-            } else {
-                elapsed
-            };
-            return PeerActivity::Quiet { secs };
-        }
+    if let Some(elapsed) = peer_state.session.quiet_secs(at, lim) {
+        let secs = if elapsed >= 60 {
+            (elapsed / 60) * 60
+        } else {
+            elapsed
+        };
+        return PeerActivity::Quiet { secs };
     }
     PeerActivity::Active
 }
@@ -299,26 +299,20 @@ pub fn group_peer_hits(
     if hits.is_empty() {
         return Vec::new();
     }
-    let mut metas: BTreeMap<usize, PeerMeta> = BTreeMap::new();
-    let mut all_dirs_set: BTreeSet<String> = BTreeSet::new();
-    if !self_dir.is_empty() {
-        all_dirs_set.insert(self_dir.to_string());
-    }
+    let mut metas: BTreeMap<usize, &PeerMeta> = BTreeMap::new();
     for (idx, files) in hits {
         if files.is_empty() {
             continue;
         }
-        let meta = PeerMeta::from_note(&notes[*idx]);
-        if let Some(dir) = meta.dir.as_deref().filter(|d| !d.is_empty()) {
-            all_dirs_set.insert(dir.to_string());
-        }
+        let Some(meta) = notes[*idx].peer.as_ref() else {
+            continue;
+        };
         metas.insert(*idx, meta);
     }
     if metas.is_empty() {
         return Vec::new();
     }
-    let all_dirs_owned: Vec<String> = all_dirs_set.into_iter().collect();
-    let all_dirs: Vec<&str> = all_dirs_owned.iter().map(String::as_str).collect();
+    let all_dirs = collect_dirs(self_dir, metas.values().copied());
 
     let mut by_file: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, files) in hits {
@@ -333,18 +327,17 @@ pub fn group_peer_hits(
         }
     }
     fn sort_key<'a>(m: &'a PeerMeta, all_dirs: &[&str]) -> (bool, &'a str, &'a str) {
-        let stale = m.activity != PeerActivity::Active;
         let name = m
             .dir
             .as_deref()
             .map(|d| texts::dir_display_name(d, all_dirs))
             .unwrap_or("");
-        (stale, name, m.change.as_str())
+        (m.is_stale(), name, m.change.as_str())
     }
     for peer_list in by_file.values_mut() {
         peer_list.sort_by(|a, b| {
-            sort_key(&metas[a], &all_dirs)
-                .cmp(&sort_key(&metas[b], &all_dirs))
+            sort_key(metas[a], &all_dirs)
+                .cmp(&sort_key(metas[b], &all_dirs))
                 .then_with(|| a.cmp(b))
         });
     }
@@ -360,7 +353,7 @@ pub fn group_peer_hits(
     groups
         .into_iter()
         .map(|(note_indices, files)| {
-            let peer_refs: Vec<&PeerMeta> = note_indices.iter().map(|i| &metas[i]).collect();
+            let peer_refs: Vec<&PeerMeta> = note_indices.iter().map(|i| metas[i]).collect();
             let text = texts::peer_group(&peer_refs, &files, &all_dirs);
             PeerDeliveryGroup {
                 note_indices,
