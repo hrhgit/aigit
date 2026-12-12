@@ -14,7 +14,7 @@ pub enum SelfManifestState {
     /// 远端上没有本机名下的现状单。
     Missing,
     /// 是本机自己的现状单（机器号和 `site` 都对）。
-    Own(Manifest),
+    Own(Box<Manifest>),
     /// 另一个地方在用同一个机器号（`site` 或 `machine` 不一致）。
     DuplicateMachine { other_site: String, since: i64 },
     /// 本机已被注销。
@@ -76,7 +76,7 @@ pub fn classify_self_manifest(
                     since: m.written,
                 }
             } else {
-                SelfManifestState::Own(m.clone())
+                SelfManifestState::Own(Box::new(m.clone()))
             }
         }
     }

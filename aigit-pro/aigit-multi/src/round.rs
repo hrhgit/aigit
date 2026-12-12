@@ -305,7 +305,7 @@ fn step3_trunk(
     st: &mut State,
 ) -> Result<trunk::TrunkStep> {
     let self_manifest = self_sync.and_then(|s| match &s.state {
-        SelfManifestState::Own(m) => Some(m),
+        SelfManifestState::Own(m) => Some(m.as_ref()),
         _ => None,
     });
     let machine_name = ctx.cfg.effective_machine_name(&ctx.main_info.machine);

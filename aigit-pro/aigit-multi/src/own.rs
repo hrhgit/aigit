@@ -144,7 +144,7 @@ fn resolve_self_policy<'a>(
     match &self_sync.state {
         SelfManifestState::Missing => Ok((None, None, true, false)),
         SelfManifestState::Own(m) => Ok((
-            Some(m),
+            Some(m.as_ref()),
             self_sync.remote_oid.clone(),
             self_sync.rolled_back,
             self_sync.rolled_back,
