@@ -254,58 +254,79 @@ fn forget_peer(
                 warning,
             )
         }
-        ParsedManifest::Active(m) => {
-            let remote_seq = manifest::read_commit(repo, remote_oid)
-                .ok()
-                .and_then(|p| p.seq());
-            let prev_seq = remote_seq.map_or(m.seq, |rs| rs.max(m.seq));
-            let push_out = forget_machine(
-                repo,
-                remote_name,
-                target_id,
-                remote_oid,
-                m,
-                prev_seq,
-                now(),
-                timeout,
-            )?;
-            let swept = sweep::sweep_machine(
-                repo,
-                remote_name,
-                center,
-                self_machine,
-                target_id,
-                &BTreeSet::new(),
-                timeout,
-            )
-            .map_err(|e| e.into_error())?;
-            let closed = close_peer_open(
-                repo,
-                remote_name,
-                center,
-                self_machine,
-                target_id,
-                open_changes,
-            )?;
-            let total_deleted = push_out.deleted_refs + swept.deleted;
-            let remaining_failed = swept
-                .failed
-                .max(push_out.failed_deletes.saturating_sub(swept.deleted));
-            let warning = (remaining_failed > 0).then(|| {
-                format!(
-                    "仍有 {remaining_failed} 个远端版本引用未能删除，可重跑 aigit multi forget 补清"
-                )
-            });
-            format_forget_result(
-                target_id,
-                Some(m.name.as_str()),
-                false,
-                total_deleted,
-                closed,
-                warning,
-            )
-        }
+        ParsedManifest::Active(m) => forget_active_peer(
+            repo,
+            remote_name,
+            center,
+            self_machine,
+            target_id,
+            remote_oid,
+            m,
+            open_changes,
+            timeout,
+        ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forget_active_peer(
+    repo: &Repo,
+    remote_name: &str,
+    center: &mut CenterConn,
+    self_machine: &str,
+    target_id: &str,
+    remote_oid: &str,
+    m: &Manifest,
+    open_changes: &[Value],
+    timeout: Option<Duration>,
+) -> Result<(Value, String)> {
+    let remote_seq = manifest::read_commit(repo, remote_oid)
+        .ok()
+        .and_then(|p| p.seq());
+    let prev_seq = remote_seq.map_or(m.seq, |rs| rs.max(m.seq));
+    let push_out = forget_machine(
+        repo,
+        remote_name,
+        target_id,
+        remote_oid,
+        m,
+        prev_seq,
+        now(),
+        timeout,
+    )?;
+    let swept = sweep::sweep_machine(
+        repo,
+        remote_name,
+        center,
+        self_machine,
+        target_id,
+        &BTreeSet::new(),
+        timeout,
+    )
+    .map_err(|e| e.into_error())?;
+    let closed = close_peer_open(
+        repo,
+        remote_name,
+        center,
+        self_machine,
+        target_id,
+        open_changes,
+    )?;
+    let total_deleted = push_out.deleted_refs + swept.deleted;
+    let remaining_failed = swept
+        .failed
+        .max(push_out.failed_deletes.saturating_sub(swept.deleted));
+    let warning = (remaining_failed > 0).then(|| {
+        format!("仍有 {remaining_failed} 个远端版本引用未能删除，可重跑 aigit multi forget 补清")
+    });
+    format_forget_result(
+        target_id,
+        Some(m.name.as_str()),
+        false,
+        total_deleted,
+        closed,
+        warning,
+    )
 }
 
 fn close_peer_open(

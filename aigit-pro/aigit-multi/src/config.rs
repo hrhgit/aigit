@@ -138,51 +138,49 @@ impl Config {
             Some(v) => parse_bool("aigit-multi.versions", v)?,
             None => true,
         };
-        let poll_interval = match poll_val {
-            Some(v) => parse_u64("aigit-multi.pollInterval", v, "需要非负整数秒")?,
-            None => DEFAULT_POLL_INTERVAL,
-        };
+        let poll_interval = opt_u64(
+            poll_val,
+            "aigit-multi.pollInterval",
+            DEFAULT_POLL_INTERVAL,
+            "需要非负整数秒",
+        )?;
         let has_explicit_push_interval = push_val.is_some();
-        let push_interval = match push_val {
-            Some(v) => parse_u64("aigit-multi.pushInterval", v, "需要非负整数秒")?,
-            None => DEFAULT_PUSH_INTERVAL,
-        };
-        let idle_exit = match idle_val {
-            Some(v) => parse_u64("aigit-multi.idleExit", v, "需要非负整数秒（0 表示不退出）")?,
-            None => DEFAULT_IDLE_EXIT,
-        };
-        let keep_days = match keep_val {
-            Some(v) => parse_u64(
-                "aigit-multi.keepDays",
-                v,
-                "需要非负整数天（0 表示进了共有主干就不留）",
-            )?,
-            None => DEFAULT_KEEP_DAYS,
-        };
-        let stale_days = match stale_val {
-            Some(v) => parse_u64(
-                "aigit-multi.staleDays",
-                v,
-                "需要非负整数天（0 表示不标过期）",
-            )?,
-            None => DEFAULT_STALE_DAYS,
-        };
-        let alarm_after = match alarm_after_val {
-            Some(v) => parse_u64(
-                "aigit-multi.alarmAfter",
-                v,
-                "需要非负整数秒（0 表示不报警）",
-            )?,
-            None => DEFAULT_ALARM_AFTER,
-        };
-        let remote_timeout = match remote_timeout_val {
-            Some(v) => parse_u64(
-                "aigit-multi.remoteTimeout",
-                v,
-                "需要非负整数秒（0 表示不限）",
-            )?,
-            None => DEFAULT_REMOTE_TIMEOUT,
-        };
+        let push_interval = opt_u64(
+            push_val,
+            "aigit-multi.pushInterval",
+            DEFAULT_PUSH_INTERVAL,
+            "需要非负整数秒",
+        )?;
+        let idle_exit = opt_u64(
+            idle_val,
+            "aigit-multi.idleExit",
+            DEFAULT_IDLE_EXIT,
+            "需要非负整数秒（0 表示不退出）",
+        )?;
+        let keep_days = opt_u64(
+            keep_val,
+            "aigit-multi.keepDays",
+            DEFAULT_KEEP_DAYS,
+            "需要非负整数天（0 表示进了共有主干就不留）",
+        )?;
+        let stale_days = opt_u64(
+            stale_val,
+            "aigit-multi.staleDays",
+            DEFAULT_STALE_DAYS,
+            "需要非负整数天（0 表示不标过期）",
+        )?;
+        let alarm_after = opt_u64(
+            alarm_after_val,
+            "aigit-multi.alarmAfter",
+            DEFAULT_ALARM_AFTER,
+            "需要非负整数秒（0 表示不报警）",
+        )?;
+        let remote_timeout = opt_u64(
+            remote_timeout_val,
+            "aigit-multi.remoteTimeout",
+            DEFAULT_REMOTE_TIMEOUT,
+            "需要非负整数秒（0 表示不限）",
+        )?;
 
         Ok(Self {
             remote,
@@ -275,6 +273,13 @@ fn parse_remote(key: &str, raw: Option<&str>) -> Result<String> {
         return Err(bad_config(key, raw, "git 远端名不能包含空白或换行"));
     }
     Ok(s.to_string())
+}
+
+fn opt_u64(raw: Option<Option<&str>>, key: &str, default: u64, expect: &str) -> Result<u64> {
+    match raw {
+        Some(v) => parse_u64(key, v, expect),
+        None => Ok(default),
+    }
 }
 
 fn parse_u64(key: &str, raw: Option<&str>, expect: &str) -> Result<u64> {

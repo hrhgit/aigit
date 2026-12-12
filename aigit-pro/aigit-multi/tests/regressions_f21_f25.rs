@@ -1,25 +1,10 @@
 //! 审计报告 F-21…F-25（seq 单调、StaleLease 分类、空远端、forget 补删、locale/只读仓）回归测试。
 
 mod common;
-use common::{Cluster, MULTI, Machine, WAIT_LIMIT, wait_until, write_manifest_commit};
+use common::{Cluster, Machine, WAIT_LIMIT, spawn_paused, wait_until, write_manifest_commit};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
-
-fn spawn_paused(m: &Machine, args: &[&str], pause_spec: &str, extra: &[(&str, &str)]) -> Child {
-    let mut cmd = m.inner.command(MULTI, m.repo());
-    cmd.args(args)
-        .env("AIGIT_EXE", &m.inner.aigit)
-        .env("AIGIT_NO_RUNNER", "1")
-        .env("AIGIT_TEST_PAUSE", pause_spec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in extra {
-        cmd.env(k, v);
-    }
-    cmd.spawn().expect("spawn paused aigit-multi")
-}
 
 fn batch_publish(m: &Machine, prefix: &str, count: usize) -> Vec<(String, String)> {
     let git = aigit_plugin_kit::platform::git_program();
@@ -175,7 +160,7 @@ fn f22_stale_lease_classifies_forgotten_format_and_fetch_error() {
     a.inner
         .git(&cluster.remote, &["update-ref", &mref, &fut_oid]);
     fs::write(p1.join("go"), "").unwrap();
-    let out1 = aigit_plugin_kit::testing::wait_child_output("f22 fmt", ch1, WAIT_LIMIT);
+    let out1 = ch1.wait_output("f22 fmt", WAIT_LIMIT);
     assert!(!out1.status.success());
     let j1: Value = serde_json::from_slice(&out1.stdout).unwrap();
     assert_eq!(j1["error"], "format");
@@ -204,7 +189,7 @@ fn f22_stale_lease_classifies_forgotten_format_and_fetch_error() {
     b.run_once_ok();
     assert_eq!(b.multi(&["forget", "alpha", "--json"]).code, 0);
     fs::write(p2.join("go"), "").unwrap();
-    let out2 = aigit_plugin_kit::testing::wait_child_output("f22 off", ch2, WAIT_LIMIT);
+    let out2 = ch2.wait_output("f22 off", WAIT_LIMIT);
     assert!(!out2.status.success());
     let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
     assert_eq!(

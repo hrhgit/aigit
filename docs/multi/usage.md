@@ -40,7 +40,7 @@
 - **常驻循环**：只有一处算“下次何时醒”，间隔不低于 `pollInterval`，任何出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；有出错或欠着的推送（`push_deferred`）时不因 `idleExit` 退出；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；中心流断了退避重开；发现不再登记或 `aigit-multi.remote` 没了即退出。
 - **`<数据目录>/multi/` 目录**（`uninstall` 全删）：`daemon.lock`、`round.lock`、`state.json`、`daemon.log`（超过 1 MiB 原地截掉前半）。
 
-`state.json` 保存 10 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
+`state.json` 保存 11 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
 
 | 字段 | 记什么 | 丢了会怎样 |
 |---|---|---|
@@ -54,6 +54,7 @@
 | `last_sweep_at` | 上次清扫孤儿引用的时间 | 下一轮立刻清扫一次 |
 | `synced_shared` | 按远端记下上次合上共有主干的提交号 | 回退到远端本机现状单；两处都没有才退回 `merge-base`（此时认不出刚发生的强推） |
 | `trunk_alarm` | 主干停下时挂出的 `main_conflict`/`remote_rewritten` 警报 | 下一轮重新核对并挂回 |
+| `round_started_at` | 当前正在跑的一轮的开始时间（Unix 秒；本轮结束即清空） | `status` 暂看不出当前这一轮跑了多久或是否卡住，下一轮开始重新记上，不影响正确性 |
 
 ## 配置
 
@@ -69,6 +70,7 @@
 | `aigit-multi.keepDays` | 落过地版本进共有主干后再留几天；`0` 表示进了共有主干就不留 | `14` | 已做 |
 | `aigit-multi.staleDays` | 机器多少天没来标 `stale: true`；`0` 关闭标记 | `30` | 已做 |
 | `aigit-multi.alarmAfter` | 远端连得上时，本机落地多少秒还没进共有主干才报 `not_shared`；`0` 关闭 | `600` | 已做 |
+| `aigit-multi.remoteTimeout` | 单条远端 git 命令的时限（秒），超时强杀整棵进程树并记 `timeout`；`0` 不限 | `120` | 已做 |
 | `aigit-multi.also` | 只拉来源（不止一个远端） | 无 | 还没做 |
 
 ## 状态与 `--json`
@@ -77,7 +79,8 @@
 
 ```json
 {"ok": true, "installed": true, "remote": "origin", "versions": true, "running": false,
- "last_round": {"remote": "origin", "at": 0, "ms": 0, "ok": true, "error": null},
+ "last_round": {"at": 0, "ms": 0, "ok": true, "error_code": null, "error": null},
+ "current_round": null,
  "offline_since": null,
  "trunk": {"local": "<提交>", "shared": "<提交或 null>", "synced_shared": "<提交或 null>",
            "relation": "same", "unshared_landings": 0, "pending_yield_rollbacks": []},
@@ -88,6 +91,8 @@
  "alarms": [{"kind": "duplicate_machine", "text": "…", "since": 0}],
  "held": []}
 ```
+
+正在跑一轮时（`round.lock` 被拿着且 `state.json` 记着 `round_started_at`），`current_round` 为 `{"started_at": 0, "elapsed_secs": 0, "timeout_secs": 120, "stuck": false}`；超过 `aigit-multi.remoteTimeout`（非 0）时 `stuck` 为 `true`，`status` 文字输出直接标出本轮已卡住。
 
 ## 警报
 
@@ -109,4 +114,4 @@
 | `remote_rewritten` | 拉下的共有主干不是 `synced_shared` 的后代（远端被强推改写） | 还没定，先别动远端，叫负责人看 | 已做 |
 | `not_shared` | 远端连得上且本机落地超过 `aigit-multi.alarmAfter` 未进共有主干 | 查看 `aigit multi status` 或跑 `aigit multi run --once` | 已做 |
 
-不报警的：断网（写 `offline_since`）、主干因别人先推被拒（落后/分叉）、`waiting`、`stale`。
+不报警的：断网与远端命令超时（均写 `offline_since`，`last_round.error_code` 记 `offline` 或 `timeout`）、主干因别人先推被拒（落后/分叉）、`waiting`、`stale`。

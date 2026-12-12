@@ -1,21 +1,9 @@
 //! 审计报告 F-06…F-09（landed 现算、同改动多次落地、归属唯一规则、手工推 main）回归测试。
 
 mod common;
-use common::{Cluster, MULTI, Machine, WAIT_LIMIT, wait_until, write_manifest_commit};
+use common::{Cluster, Machine, WAIT_LIMIT, spawn_paused, wait_until, write_manifest_commit};
 use serde_json::json;
 use std::fs;
-use std::process::{Child, Stdio};
-
-fn spawn_paused(m: &Machine, args: &[&str], pause_spec: &str) -> Child {
-    let mut cmd = m.inner.command(MULTI, m.repo());
-    cmd.args(args)
-        .env("AIGIT_EXE", &m.inner.aigit)
-        .env("AIGIT_NO_RUNNER", "1")
-        .env("AIGIT_TEST_PAUSE", pause_spec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd.spawn().expect("spawn paused aigit-multi")
-}
 
 fn enqueue_and_land(m: &Machine, cid: &str, ver: &str) -> String {
     let ans = m.request(&json!({"op": "enqueue", "change": cid, "version": ver}));
@@ -129,6 +117,7 @@ fn f06_open_change_landed_then_new_version_then_closed_keeps_landed_version() {
         a,
         &["run", "--once", "--json"],
         &format!("before_push:2={}", pdir.display()),
+        &[],
     );
     wait_until("f06 pause", WAIT_LIMIT, || pdir.join("reached").exists());
     let mut same = cluster.remote_manifest_json(&a_id);
@@ -143,7 +132,7 @@ fn f06_open_change_landed_then_new_version_then_closed_keeps_landed_version() {
         &["update-ref", &format!("refs/aigit/machines/{a_id}"), &oid],
     );
     fs::write(pdir.join("go"), "").unwrap();
-    let out = aigit_plugin_kit::testing::wait_child_output("f06 cas", ch, WAIT_LIMIT);
+    let out = ch.wait_output("f06 cas", WAIT_LIMIT);
     assert!(!out.status.success());
 
     a.run_once_ok();

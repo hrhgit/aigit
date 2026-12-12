@@ -2,35 +2,12 @@
 
 mod common;
 use common::{
-    Cluster, MULTI, Machine, WAIT_LIMIT, collect_git_trace, wait_until, write_manifest_commit,
+    Cluster, WAIT_LIMIT, collect_git_trace, spawn_daemon, spawn_daemon_with_log, spawn_paused,
+    wait_until, write_manifest_commit,
 };
 use serde_json::{Value, json};
 use std::fs;
-use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
-
-fn spawn_paused(m: &Machine, args: &[&str], pause_spec: &str) -> Child {
-    let mut cmd = m.inner.command(MULTI, m.repo());
-    cmd.args(args)
-        .env("AIGIT_EXE", &m.inner.aigit)
-        .env("AIGIT_NO_RUNNER", "1")
-        .env("AIGIT_TEST_PAUSE", pause_spec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd.spawn().expect("spawn paused aigit-multi")
-}
-
-fn spawn_daemon(m: &Machine, extra: &[(&str, &str)]) -> Child {
-    let mut cmd = m.inner.command(MULTI, m.repo());
-    cmd.args(["run"])
-        .env("AIGIT_EXE", &m.inner.aigit)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    for (k, v) in extra {
-        cmd.env(k, v);
-    }
-    cmd.spawn().expect("spawn daemon")
-}
 
 #[test]
 fn f11_f12_keep_days_config_change_and_hourly_expiry_timer() {
@@ -110,6 +87,7 @@ fn f13_concurrent_local_publish_during_theirs_not_swallowed() {
         a,
         &["run", "--once", "--json"],
         &format!("before_fetch:2={}", pdir.display()),
+        &[],
     );
     wait_until("f13 pause", WAIT_LIMIT, || pdir.join("reached").exists());
 
@@ -124,7 +102,7 @@ fn f13_concurrent_local_publish_during_theirs_not_swallowed() {
         .to_string();
 
     fs::write(pdir.join("go"), "").unwrap();
-    let out = aigit_plugin_kit::testing::wait_child_output("f13 round", ch, WAIT_LIMIT);
+    let out = ch.wait_output("f13 round", WAIT_LIMIT);
     assert!(out.status.success());
     let j1: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(j1["received"], 1);
@@ -167,7 +145,7 @@ fn f14_daemon_all_rejected_does_not_busy_spin() {
 
     // 删掉 remote 让守护进程自行退出并统计全部 git 进程数（原缺陷 1.9s 起 352 个）。
     a.config_unset("aigit-multi.remote");
-    let out = aigit_plugin_kit::testing::wait_child_output("f14 daemon", child, WAIT_LIMIT);
+    let out = child.wait_output("f14 daemon", WAIT_LIMIT);
     assert!(
         out.status.success(),
         "{}",
@@ -235,7 +213,7 @@ fn f15_daemon_with_deferred_push_does_not_exit_after_idle_exit() {
     wait_until("f15 deferred push landed on remote", WAIT_LIMIT, || {
         cluster.remote_refs().contains_key(&v2_ref)
     });
-    let out = aigit_plugin_kit::testing::wait_child_output("f15 daemon exit", child, WAIT_LIMIT);
+    let out = child.wait_output("f15 daemon exit", WAIT_LIMIT);
     assert!(
         out.status.success(),
         "{}",
@@ -261,13 +239,11 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
         .append(true)
         .open(&log_path)
         .unwrap();
-    let mut cmd = a.inner.command(MULTI, a.repo());
-    cmd.args(["run"])
-        .env("AIGIT_EXE", &a.inner.aigit)
-        .env("GIT_TRACE2_EVENT", trace_dir.to_str().unwrap())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(log_file));
-    let child = cmd.spawn().expect("spawn f17 daemon");
+    let child = spawn_daemon_with_log(
+        a,
+        log_file,
+        &[("GIT_TRACE2_EVENT", trace_dir.to_str().unwrap())],
+    );
     wait_until("f17 daemon up", WAIT_LIMIT, || {
         a.status_json()["running"] == true
     });
@@ -305,7 +281,7 @@ fn f17_daemon_broken_config_does_not_spam_log_or_git_config() {
     });
 
     a.config_unset("aigit-multi.remote");
-    let out = aigit_plugin_kit::testing::wait_child_output("f17 daemon", child, WAIT_LIMIT);
+    let out = child.wait_output("f17 daemon", WAIT_LIMIT);
     assert!(out.status.success());
     let cfg_calls = collect_git_trace(&trace_dir)
         .into_iter()
@@ -333,12 +309,13 @@ fn f19_forgotten_alarm_survives_deleting_state_json() {
         a,
         &["run", "--once", "--json"],
         &format!("before_push:2={}", pdir.display()),
+        &[],
     );
     wait_until("f19 pause", WAIT_LIMIT, || pdir.join("reached").exists());
     b.run_once_ok();
     assert_eq!(b.multi(&["forget", "alpha", "--json"]).code, 0);
     fs::write(pdir.join("go"), "").unwrap();
-    let out = aigit_plugin_kit::testing::wait_child_output("f19 cas", ch, WAIT_LIMIT);
+    let out = ch.wait_output("f19 cas", WAIT_LIMIT);
     assert!(!out.status.success());
 
     // 删掉 state.json 后，status 仍从本机抄本现算出 forgotten 警报与 forgotten: true。

@@ -2,9 +2,11 @@
 //! 常驻模式拒收 `--json`、`idleExit` 自动退出、`on-event` 零 git 进程、暂停后强杀恢复。
 
 mod common;
-use common::{Cluster, MULTI, WAIT_LIMIT, collect_git_trace, wait_for_ok, wait_until};
+use common::{
+    Cluster, MULTI, WAIT_LIMIT, collect_git_trace, spawn_daemon, spawn_paused, wait_for_ok,
+    wait_until,
+};
 use std::fs;
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 #[test]
@@ -125,14 +127,9 @@ fn daemon_exits_automatically_after_idle_exit() {
     a.config("aigit-multi.pushInterval", "0");
     a.config("aigit-multi.idleExit", "3");
 
-    let mut cmd = a.inner.command(MULTI, a.repo());
-    cmd.args(["run"])
-        .env("AIGIT_EXE", &a.inner.aigit)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let child = cmd.spawn().unwrap();
+    let child = spawn_daemon(a, &[]);
 
-    // 等锁被拿住，或者若极高负载下已跑完退出也接受（通过 wait_child_output 验证正常退出 0）。
+    // 等锁被拿住，或者若极高负载下已跑完退出也接受（通过 wait_output 验证正常退出 0）。
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
         if a.status_json()["running"] == true {
@@ -141,7 +138,7 @@ fn daemon_exits_automatically_after_idle_exit() {
         std::thread::sleep(Duration::from_millis(25));
     }
 
-    let out = aigit_plugin_kit::testing::wait_child_output("daemon idleExit", child, WAIT_LIMIT);
+    let out = child.wait_output("daemon idleExit", WAIT_LIMIT);
     assert!(
         out.status.success(),
         "daemon failed: {} {}",
@@ -173,20 +170,12 @@ fn pause_before_push_then_kill_and_recover() {
     fs::create_dir_all(&pause_dir).unwrap();
     let pause_spec = format!("before_push:1={}", pause_dir.display());
 
-    let mut cmd = a.inner.command(MULTI, a.repo());
-    cmd.args(["run", "--once", "--json"])
-        .env("AIGIT_EXE", &a.inner.aigit)
-        .env("AIGIT_NO_RUNNER", "1")
-        .env("AIGIT_TEST_PAUSE", &pause_spec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+    let mut child = spawn_paused(a, &["run", "--once", "--json"], &pause_spec, &[]);
 
     wait_until("pause point reached", WAIT_LIMIT, || {
         pause_dir.join("reached").exists()
     });
-    let _ = child.kill();
-    let _ = child.wait();
+    child.kill_and_wait();
 
     let ver_ref = format!("refs/aigit/v/{cid}/{ver}");
     assert!(!cluster.remote_refs().contains_key(&ver_ref));

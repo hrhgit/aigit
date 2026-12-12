@@ -200,31 +200,9 @@ fn run_active_steps(
     )?;
 
     // 3. 主干这一步（改写检查、落后快进、分叉合并或抢输让路）。
-    let self_manifest = self_sync.as_ref().and_then(|s| match &s.state {
-        SelfManifestState::Own(m) => Some(m),
-        _ => None,
-    });
-    let machine_name = ctx.cfg.effective_machine_name(&ctx.main_info.machine);
-    let trunk_step = trunk::prepare_step(
-        ctx.repo,
-        center,
-        ctx.remote_name,
-        ctx.main_info,
-        &machine_name,
-        shared_main.as_deref(),
-        st,
-        self_manifest,
-    )?;
-    if let Some((kind, text)) = &trunk_step.alarm {
-        st.set_trunk_alarm(ctx.remote_name, kind, text.clone(), ctx.started_at);
-    } else {
-        st.clear_trunk_alarm(ctx.remote_name);
-    }
+    let trunk_step = step3_trunk(ctx, center, shared_main.as_deref(), self_sync.as_ref(), st)?;
     let mut cur_main = trunk_step.local_main.clone();
     let mut synced_shared = trunk_step.synced_shared.clone();
-    if let Some(ss) = &synced_shared {
-        st.set_synced_shared(ctx.remote_name, ss.clone());
-    }
 
     // 4. 本机的改动（versions 开着才做）。
     let (own_plan, open_cache) = step4_own(
@@ -266,7 +244,6 @@ fn run_active_steps(
     }
     let final_rel = push_res.updated_relation.unwrap_or(trunk_step.relation);
     let trunk_needs_retry = trunk_step.needs_retry || push_res.trunk_needs_retry;
-
     if ctx.cfg.versions && !push_res.deferred {
         st.last_expire_check_at = Some(ctx.started_at);
     }
@@ -291,6 +268,39 @@ fn run_active_steps(
         swept_refs,
         st,
     )
+}
+
+fn step3_trunk(
+    ctx: &RoundCtx<'_>,
+    center: &mut CenterConn,
+    shared_main: Option<&str>,
+    self_sync: Option<&SelfSync>,
+    st: &mut State,
+) -> Result<trunk::TrunkStep> {
+    let self_manifest = self_sync.and_then(|s| match &s.state {
+        SelfManifestState::Own(m) => Some(m),
+        _ => None,
+    });
+    let machine_name = ctx.cfg.effective_machine_name(&ctx.main_info.machine);
+    let trunk_step = trunk::prepare_step(
+        ctx.repo,
+        center,
+        ctx.remote_name,
+        ctx.main_info,
+        &machine_name,
+        shared_main,
+        st,
+        self_manifest,
+    )?;
+    if let Some((kind, text)) = &trunk_step.alarm {
+        st.set_trunk_alarm(ctx.remote_name, kind, text.clone(), ctx.started_at);
+    } else {
+        st.clear_trunk_alarm(ctx.remote_name);
+    }
+    if let Some(ss) = &trunk_step.synced_shared {
+        st.set_synced_shared(ctx.remote_name, ss.clone());
+    }
+    Ok(trunk_step)
 }
 
 #[allow(clippy::too_many_arguments)]

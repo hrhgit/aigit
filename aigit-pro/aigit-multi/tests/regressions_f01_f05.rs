@@ -1,22 +1,10 @@
 //! 审计报告 F-01…F-05（旧单覆盖、install 空单、非原子删除、版本拒收）回归测试。
 
 mod common;
-use common::{Cluster, MULTI, Machine, WAIT_LIMIT, wait_until, write_manifest_commit};
+use common::{Cluster, WAIT_LIMIT, spawn_paused, wait_until, write_manifest_commit};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
-use std::process::{Child, Stdio};
-
-fn spawn_paused(m: &Machine, args: &[&str], pause_spec: &str) -> Child {
-    let mut cmd = m.inner.command(MULTI, m.repo());
-    cmd.args(args)
-        .env("AIGIT_EXE", &m.inner.aigit)
-        .env("AIGIT_NO_RUNNER", "1")
-        .env("AIGIT_TEST_PAUSE", pause_spec)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd.spawn().expect("spawn paused aigit-multi")
-}
 
 fn release_pause(dir: &Path) {
     fs::write(dir.join("go"), "").expect("write go");
@@ -205,6 +193,7 @@ fn f04_round_push_cas_failure_never_deletes_old_ref() {
         a,
         &["run", "--once", "--json"],
         &format!("before_push:2={}", p1.display()),
+        &[],
     );
     wait_until("round pause", WAIT_LIMIT, || p1.join("reached").exists());
     let mut dup = cluster.remote_manifest_json(&a_id);
@@ -224,7 +213,7 @@ fn f04_round_push_cas_failure_never_deletes_old_ref() {
         ],
     );
     release_pause(&p1);
-    let out1 = aigit_plugin_kit::testing::wait_child_output("round cas", ch1, WAIT_LIMIT);
+    let out1 = ch1.wait_output("round cas", WAIT_LIMIT);
     assert!(!out1.status.success());
     assert!(
         cluster
@@ -263,6 +252,7 @@ fn f04_forget_cas_and_mutual_forget_keep_all_active_refs() {
         a,
         &["forget", "beta", "--json"],
         &format!("before_push:1={}", p2.display()),
+        &[],
     );
     wait_until("forget pause", WAIT_LIMIT, || p2.join("reached").exists());
     let wb2 = b.connect("wb2");
@@ -275,7 +265,7 @@ fn f04_forget_cas_and_mutual_forget_keep_all_active_refs() {
         .to_string();
     b.run_once_ok();
     release_pause(&p2);
-    let out2 = aigit_plugin_kit::testing::wait_child_output("forget cas", ch2, WAIT_LIMIT);
+    let out2 = ch2.wait_output("forget cas", WAIT_LIMIT);
     assert!(!out2.status.success());
     let refs = cluster.remote_refs();
     assert!(refs.contains_key(&format!("refs/aigit/v/{cb1}/{vb1}")));
@@ -296,13 +286,14 @@ fn f04_forget_cas_and_mutual_forget_keep_all_active_refs() {
         b,
         &["forget", "gamma", "--json"],
         &format!("before_push:1={}", p3.display()),
+        &[],
     );
     wait_until("mutual pause", WAIT_LIMIT, || p3.join("reached").exists());
     g.write(&wg, "g.txt", "vg2\n");
     g.publish(&wg);
     let _ = g.run_once();
     release_pause(&p3);
-    let _ = aigit_plugin_kit::testing::wait_child_output("mutual forget", ch3, WAIT_LIMIT);
+    let _ = ch3.wait_output("mutual forget", WAIT_LIMIT);
     let refs_after = cluster.remote_refs();
     for mid in [b.machine_id(), g.machine_id()] {
         let m = cluster.remote_manifest_json(&mid);

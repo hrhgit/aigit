@@ -1,9 +1,15 @@
 //! `aigit-multi` 集成测试共用帮手：临时裸远端、多台隔离机器、事件投递、`GIT_TRACE2` 统计。
 #![allow(dead_code, unused_imports)]
 
+mod procs;
+
 pub use aigit_plugin_kit::testing::{
     RunOut as Out, TestRepo, WAIT_LIMIT, expensive, wait_for, wait_for_ok, wait_until,
     wait_until_ok,
+};
+pub use procs::{
+    ManagedChild, residual_cluster_processes, spawn_daemon, spawn_daemon_with_log, spawn_paused,
+    stop_cluster_daemons,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -163,25 +169,53 @@ impl Cluster {
             .inner
             .git(&self.remote, &["update-ref", "-d", refname]);
     }
-}
-
-impl Drop for Cluster {
-    fn drop(&mut self) {
+    /// 收集试验场与各台机器的全部临时根目录（用于残留进程检查）。
+    pub fn all_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.root.clone()];
         for m in &self.machines {
-            let _ = m.inner.git_try(
-                &m.inner.repo,
-                &["config", "--unset-all", "aigit-multi.remote"],
-            );
+            roots.push(m.inner.root.clone());
         }
-        let mut locks = Vec::new();
+        roots
+    }
+
+    /// 收集全部机器的 `daemon.lock` 与 `round.lock` 路径。
+    pub fn all_multi_locks(&self) -> Vec<PathBuf> {
+        let mut locks = Vec::with_capacity(self.machines.len() * 2);
         for m in &self.machines {
             locks.push(m.inner.data_dir().join("multi").join("daemon.lock"));
             locks.push(m.inner.data_dir().join("multi").join("round.lock"));
         }
-        aigit_plugin_kit::testing::wait_locks_free(&locks, Duration::from_secs(10));
+        locks
+    }
+
+    /// 显式停掉全部机器的常驻同步程序并断言无残留进程。
+    pub fn stop_and_assert_clean(&self) {
+        let roots = self.all_roots();
+        let locks = self.all_multi_locks();
+        procs::stop_cluster_daemons(&self.machines, &roots, &locks);
+        let residual = procs::residual_cluster_processes(&roots, &locks);
+        assert!(
+            residual.is_empty(),
+            "试验场仍有残留进程或未释放锁：{residual:?}"
+        );
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let roots = self.all_roots();
+        let locks = self.all_multi_locks();
+        procs::stop_cluster_daemons(&self.machines, &roots, &locks);
+        let residual = procs::residual_cluster_processes(&roots, &locks);
         self.machines.clear();
         if std::env::var_os("AIGIT_TEST_KEEP").is_none() && !std::thread::panicking() {
             let _ = fs::remove_dir_all(&self.root);
+        }
+        if !std::thread::panicking() {
+            assert!(
+                residual.is_empty(),
+                "测试结束仍有残留进程或未释放锁：{residual:?}"
+            );
         }
     }
 }
@@ -457,14 +491,16 @@ fn run_git(dir: &Path, gitconfig: &Path, args: &[&str]) {
     );
 }
 
-/// 统计 `GIT_TRACE2_EVENT` 目录下所有记录下来的 `git` 子命令名。
+/// 统计 `GIT_TRACE2_EVENT` 目录下所有记录下来的 `git` 子命令名（按文件名时间顺序排序）。
 pub fn collect_git_trace(trace_dir: &Path) -> Vec<String> {
     let mut gits = Vec::new();
     let Ok(entries) = fs::read_dir(trace_dir) else {
         return gits;
     };
-    for entry in entries.flatten() {
-        let Ok(text) = fs::read_to_string(entry.path()) else {
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for path in paths {
+        let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
         for line in text.lines() {

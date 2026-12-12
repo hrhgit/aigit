@@ -51,6 +51,7 @@ Lean 模型放 `formal/AigitFormal/Multi/`，旧的 `Upstream/` 留着对照。
 | `tests/trunk_rewritten.rs` | 远端强推改写报 `remote_rewritten`（含丢 `state.json` 后从现状单恢复识别）、收版本关闭等待 `synced_shared` 与未同步撤回（`model-findings.md` 第 3 处） |
 | `tests/trunk_faults.rs` | 推合并提交后 `advance` 前强杀恢复无多余合并提交、并发新落地重并收敛、排着让路退回不重复排且 `status` 展示 |
 | `tests/trunk_three_machines.rs` | 3 台机器固定种子交错落地与同步随机场景：最终主干一致、收敛、每笔落地要么生效要么被本机 `Aigit-Multi-Yield` 退回 |
+| `tests/remote_timeout.rs` | 远端命令超时强杀进程树、记 `timeout` 与 `offline_since`（不另报警）、分批推中途超时恢复、`remoteTimeout=0`、`status` 报本轮卡住、常驻超时退避恢复与断言失败不留残留进程、每轮远端命令次数合并校验 |
 | `tests/version.rs` | `version` 文本与 JSON 契约 |
 | `tests/bench_large.rs`（`AIGIT_TEST_LONG=1`） | 3 机 × 200 改动（600 改动）量空转耗时/进程数、1 版收发耗时/进程数与远端字节数（实测结果见 `versions.md`） |
 
