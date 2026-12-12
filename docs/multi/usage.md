@@ -4,7 +4,7 @@
 
 ## 上手：每件事一条命令
 
-装 aigit 时用带 `aigit-multi` 的包（`release/package.sh --with-multi`，支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后 `aigit multi ...` 即可直接用，升级和退回时随 `current` 一起切换。
+装 aigit 时用带 `aigit-multi` 的包（`release/package.sh --with-multi`，支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后 `aigit multi ...` 即可直接用，升级和退回时随 `current` 一起切换。升级后同步程序下一轮自己换成新版本，不用手工停。
 
 | 要做的事 | 命令 | 状态 |
 |---|---|---|
@@ -37,10 +37,10 @@
 
 - **两把锁**：`<数据目录>/multi/daemon.lock`（同时只跑一个常驻，活着就拿着）；`<数据目录>/multi/round.lock`（跑一轮、`forget`、`uninstall`、`install` 写阶段拿，最多等 30 秒，等不到报 `busy`）。
 - **拉起（`on-event`）**：读完标准输入，探测 `daemon.lock`；没人拿着即脱开拉起 `aigit-multi run`（0 个 git 进程）。被拉起的 `run` 若见 `daemon.lock` 正被拿着，等 1 秒再看一次，仍被拿着才退出。
-- **常驻循环**：只有一处算“下次何时醒”，间隔不低于 `pollInterval`，任何出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；有出错或欠着的推送（`push_deferred`）时不因 `idleExit` 退出；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；中心流断了退避重开；发现不再登记或 `aigit-multi.remote` 没了即退出。
+- **常驻循环**：只有一处算“下次何时醒”，间隔不低于 `pollInterval`，任何出错不空转（指数退避最长 60 秒）；推送节流按“上次**试**推的时间”算；有出错或欠着的推送（`push_deferred`）时不因 `idleExit` 退出；每轮醒来比对启动时的程序文件（保留 `current` 软链/联接路径，先用文件身份+长度+修改时间快判，有变再算 FNV-1a-64 内容摘要），已换成新版本就记日志放锁退出、下一次事件拉起新程序（读不到文件时不退出）；找本机 `aigit` 优先用 `AIGIT_EXE`，其次同目录，最后查 `PATH`；起中心流失败时同一原因记一次日志、写入 `last_round`（错码 `center`）并出 `center` 警报；轮询中心用 `AIGIT_NO_RUNNER=1` 只读流，每轮独立开流、跑完即关，不留僵尸子进程；运行中配置读不出来时留用上一份好配置、记一次日志并出 `config` 警报，配置文件再变才重读；发现不再登记或 `aigit-multi.remote` 没了即退出。
 - **`<数据目录>/multi/` 目录**（`uninstall` 全删）：`daemon.lock`、`round.lock`、`state.json`、`daemon.log`（超过 1 MiB 原地截掉前半）。
 
-`state.json` 保存 11 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
+`state.json` 保存 12 个运行记录字段，丢了也不影响主干与版本正确性（`synced_shared` 会回退到远端本机现状单，两处都没有才退回 `merge-base`）：
 
 | 字段 | 记什么 | 丢了会怎样 |
 |---|---|---|
@@ -55,6 +55,7 @@
 | `synced_shared` | 按远端记下上次合上共有主干的提交号 | 回退到远端本机现状单；两处都没有才退回 `merge-base`（此时认不出刚发生的强推） |
 | `trunk_alarm` | 主干停下时挂出的 `main_conflict`/`remote_rewritten` 警报 | 下一轮重新核对并挂回 |
 | `round_started_at` | 当前正在跑的一轮的开始时间（Unix 秒；本轮结束即清空） | `status` 暂看不出当前这一轮跑了多久或是否卡住，下一轮开始重新记上，不影响正确性 |
+| `daemon_version` | 当前在跑的常驻同步程序版本串（`aigit-multi --version`） | `status` 暂看不出常驻是否在跑旧版本，下一轮重新记上，不影响自退出换新与正确性 |
 
 ## 配置
 
@@ -79,6 +80,7 @@
 
 ```json
 {"ok": true, "installed": true, "remote": "origin", "versions": true, "running": false,
+ "version": "aigit-multi 0.3.0 (…)", "daemon_version": null, "daemon_outdated": false,
  "last_round": {"at": 0, "ms": 0, "ok": true, "error_code": null, "error": null},
  "current_round": null,
  "offline_since": null,
@@ -92,7 +94,7 @@
  "held": []}
 ```
 
-正在跑一轮时（`round.lock` 被拿着且 `state.json` 记着 `round_started_at`），`current_round` 为 `{"started_at": 0, "elapsed_secs": 0, "timeout_secs": 120, "stuck": false}`；超过 `aigit-multi.remoteTimeout`（非 0）时 `stuck` 为 `true`，`status` 文字输出直接标出本轮已卡住。
+正在跑一轮时（`round.lock` 被拿着且 `state.json` 记着 `round_started_at`），`current_round` 为 `{"started_at": 0, "elapsed_secs": 0, "timeout_secs": 120, "stuck": false}`；超过 `aigit-multi.remoteTimeout`（非 0）时 `stuck` 为 `true`，`status` 文字输出直接标出本轮已卡住。常驻在跑且 `daemon_version` 与当前 `version` 不同时 `daemon_outdated` 为 `true`，文字输出提示“同步程序还在跑旧版本，下一轮会自己换”；`last_round.error_code` 为 `center` 时提示“同步程序连不上本机中心：<原因>”。
 
 ## 警报
 
@@ -108,6 +110,7 @@
 | `format` | 现状单格式比本机认得的新 | 升级同步程序 | 已做 |
 | `merge_rules` | 合并规则指纹与对端不一致 | 把合并配置装成一样 | 已做 |
 | `config` | 运行中读配置失败（留用旧配置） | 修好 git 里的 `aigit-multi.*` | 已做 |
+| `center` | 常驻同步程序连不上本机中心（找不到 `aigit` 或请求流起不来） | 检查 `aigit` 安装位置与 `PATH`，查看 `daemon.log` | 已做 |
 | `peer_error` | 某台对端现状单或版本处理失败（已隔离不挡别台） | 查看该机现状单与改动 | 已做 |
 | `unrelated` | `install` 时主干无共同提交（安装出错码） | 人工决定留哪边 | 已做（安装报错） |
 | `main_conflict` | 分叉冲突且本机主干段含第三类提交（手工提交、人工撤回等） | 在检出 `main` 的目录里 `git revert <提交>` | 已做 |
@@ -115,3 +118,34 @@
 | `not_shared` | 远端连得上且本机落地超过 `aigit-multi.alarmAfter` 未进共有主干 | 查看 `aigit multi status` 或跑 `aigit multi run --once` | 已做 |
 
 不报警的：断网与远端命令超时（均写 `offline_since`，`last_round.error_code` 记 `offline` 或 `timeout`）、主干因别人先推被拒（落后/分叉）、`waiting`、`stale`。
+
+## 经 ssh 的远端
+
+经 SSH 连远端时，未开复用前每条远端 git 命令都要单独握手（实测可达 4–5 秒）；另外 `ServerAliveInterval` 只在登录完成后生效，握手中途被网络丢掉的连接它管不到，需同时配 `ConnectTimeout`（以及 `aigit-multi.remoteTimeout` 兜底）。
+
+建议在 `~/.ssh/config` 给远端主机加上：
+
+```sshconfig
+Host your-git-host
+    ConnectTimeout 15
+    ServerAliveInterval 15
+    ServerAliveCountMax 3
+    # 以下三行仅 Linux / macOS：复用连接，一轮只握手一次
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%C
+    ControlPersist 10m
+```
+
+**Windows 注意**：Windows 自带的 OpenSSH 不支持 `ControlMaster` 复用连接，不要写上述三行 `Control*` 配置（仍建议保留 `ConnectTimeout` 与 `ServerAliveInterval`）。
+
+同一轮里能合并的 `fetch` 已合并，当前各场景执行的远端 git 命令次数（未开连接复用时即 SSH 连接数）：
+
+| 场景 | 远端命令次数与序列 |
+|---|---|
+| 空转一轮 | 1：`ls-remote` |
+| 拿到一次落地的一轮 | 3：`ls-remote`、`fetch`、`push` |
+| 推一次版本的一轮（新变动 v1 / 更新 v1→v2） | 3：`ls-remote`、`push`、`push` / 4：`ls-remote`、`push`、`push`、`push` |
+| 推一次落地的一轮 | 3：`ls-remote`、`push`、`push` |
+| 收 1 台或 2 台对端新版（无主干变化） | 3：`ls-remote`、`fetch`、`fetch` |
+| 收 2 台对端新版 + 1 次落地 | 4：`ls-remote`、`fetch`、`push`、`fetch` |
+| 首次 `install`（第 1 台 / 第 2 台，已有克隆） | 3：`ls-remote`、`push`、`ls-remote` / 4：`ls-remote`、`fetch`、`push`、`ls-remote` |

@@ -124,69 +124,8 @@ fn push_state_alarms(
     if let Some(code) = last.error_code.as_deref() {
         let since = last.error_since.unwrap_or(last.at);
         let detail = last.error.as_deref().unwrap_or("");
-        match code {
-            "auth" => {
-                let text = if detail.is_empty() {
-                    format!("远端 {remote} 拒绝访问（没权限或认证失败）：修好远端权限后重试")
-                } else {
-                    format!("远端 {remote} 拒绝访问（修好权限后重试）：{detail}")
-                };
-                alarms.push(Alarm {
-                    kind: "auth",
-                    text,
-                    since,
-                });
-            }
-            "refs_refused" if versions => {
-                let text = if detail.is_empty() {
-                    format!("远端 {remote} 不收 refs/aigit/… 引用：换一个支持自定义引用的远端")
-                } else {
-                    detail.to_string()
-                };
-                alarms.push(Alarm {
-                    kind: "refs_refused",
-                    text,
-                    since,
-                });
-            }
-            "remote_error" => {
-                let text = if detail.is_empty() {
-                    format!("访问远端 {remote} 出错")
-                } else {
-                    format!("访问远端 {remote} 出错：{detail}")
-                };
-                alarms.push(Alarm {
-                    kind: "remote_error",
-                    text,
-                    since,
-                });
-            }
-            "config" => {
-                let text = if detail.is_empty() {
-                    "多机配置无法读取，同步程序正留用上一份配置".to_string()
-                } else {
-                    format!("多机配置无法读取（正留用上一份配置）：{detail}")
-                };
-                alarms.push(Alarm {
-                    kind: "config",
-                    text,
-                    since,
-                });
-            }
-            "center" => {
-                let text = if detail.is_empty() {
-                    "同步程序连不上本机中心".to_string()
-                } else {
-                    format!("同步程序连不上本机中心：{detail}")
-                };
-                alarms.push(Alarm {
-                    kind: "center",
-                    text,
-                    since,
-                });
-            }
-            // duplicate_machine / forgotten / format 由抄本现算；offline / timeout / changed 不报警。
-            _ => {}
+        if let Some(alarm) = last_round_error_alarm(remote, versions, code, detail, since) {
+            alarms.push(alarm);
         }
     }
 
@@ -197,6 +136,60 @@ fn push_state_alarms(
             since: if pe.since > 0 { pe.since } else { now_secs },
         });
     }
+}
+
+fn last_round_error_alarm(
+    remote: &str,
+    versions: bool,
+    code: &str,
+    detail: &str,
+    since: i64,
+) -> Option<Alarm> {
+    let (kind, text) = match code {
+        "auth" => {
+            let text = if detail.is_empty() {
+                format!("远端 {remote} 拒绝访问（没权限或认证失败）：修好远端权限后重试")
+            } else {
+                format!("远端 {remote} 拒绝访问（修好权限后重试）：{detail}")
+            };
+            ("auth", text)
+        }
+        "refs_refused" if versions => {
+            let text = if detail.is_empty() {
+                format!("远端 {remote} 不收 refs/aigit/… 引用：换一个支持自定义引用的远端")
+            } else {
+                detail.to_string()
+            };
+            ("refs_refused", text)
+        }
+        "remote_error" => {
+            let text = if detail.is_empty() {
+                format!("访问远端 {remote} 出错")
+            } else {
+                format!("访问远端 {remote} 出错：{detail}")
+            };
+            ("remote_error", text)
+        }
+        "config" => {
+            let text = if detail.is_empty() {
+                "多机配置无法读取，同步程序正留用上一份配置".to_string()
+            } else {
+                format!("多机配置无法读取（正留用上一份配置）：{detail}")
+            };
+            ("config", text)
+        }
+        "center" => {
+            let text = if detail.is_empty() {
+                "同步程序连不上本机中心".to_string()
+            } else {
+                format!("同步程序连不上本机中心：{detail}")
+            };
+            ("center", text)
+        }
+        // duplicate_machine / forgotten / format 由抄本现算；offline / timeout / changed 不报警。
+        _ => return None,
+    };
+    Some(Alarm { kind, text, since })
 }
 
 /// 远端连得上、本机落地过了 `aigit-multi.alarmAfter` 还没进共有主干才报 `not_shared`；正常的“还没进”不报。

@@ -356,3 +356,112 @@ fn zdiff3_mixed_hunk_trailing_newline_conflicts_stay_accurate() {
         assert_eq!(fs::read_to_string(&a).unwrap(), expected, "{tag}");
     }
 }
+
+#[test]
+fn unexpanded_label_placeholders_from_old_git_never_appear_in_markers() {
+    let base = "top\nold\nend\n";
+    let ours = "top\nours-line\nend\n";
+    let theirs = "top\ntheirs-line\nend\n";
+
+    let lab = Lab::new("old-git-placeholders", "f.txt", base);
+    lab.install();
+    let repo = lab.repo();
+    let dir = lab.root.join("placeholders");
+    fs::create_dir_all(&dir).unwrap();
+
+    for (style, expect_diff3) in [("merge", false), ("diff3", true), ("zdiff3", true)] {
+        lab.config("merge.conflictStyle", style);
+        let (o, a, b) = (
+            dir.join(format!("{style}-o")),
+            dir.join(format!("{style}-a")),
+            dir.join(format!("{style}-b")),
+        );
+        fs::write(&o, base).unwrap();
+        fs::write(&a, ours).unwrap();
+        fs::write(&b, theirs).unwrap();
+
+        let out = Command::new(DRIVER)
+            .current_dir(&repo)
+            .args(["driver"])
+            .arg(&o)
+            .arg(&a)
+            .arg(&b)
+            .args(["7", "f.txt", "%S", "%X", "%Y"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "style={style}");
+        let merged = fs::read_to_string(&a).unwrap();
+        for raw in ["%S", "%X", "%Y"] {
+            assert!(
+                !merged.contains(raw),
+                "style={style} 冲突标记不得出现原样占位符 {raw}：\n{merged}"
+            );
+        }
+        assert!(
+            merged.contains("<<<<<<< ours\n"),
+            "style={style}:\n{merged}"
+        );
+        assert!(
+            merged.contains(">>>>>>> theirs\n"),
+            "style={style}:\n{merged}"
+        );
+        if expect_diff3 {
+            assert!(
+                merged.contains("||||||| base\n"),
+                "style={style}:\n{merged}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unexpanded_label_placeholders_are_resolved_for_external_tool() {
+    let base = "top\nold\nend\n";
+    let ours = "top\nours-line\nend\n";
+    let theirs = "top\ntheirs-line\nend\n";
+
+    let lab = Lab::new("old-git-tool-placeholders", "f.txt", base);
+    lab.install();
+    let repo = lab.repo();
+    let dir = lab.root.join("tool-placeholders");
+    fs::create_dir_all(&dir).unwrap();
+
+    let cap_file = dir.join("tool-args.txt");
+    let tool = lab.bin().join("capture-labels");
+    fs::write(
+        &tool,
+        format!(
+            "#!/bin/sh\nprintf '%s|%s|%s\\n' \"$1\" \"$2\" \"$3\" > '{}'\nexit 1\n",
+            cap_file.display()
+        ),
+    )
+    .unwrap();
+    aigit_plugin_kit::platform::set_executable(&tool).unwrap();
+    lab.config("merge.aigit-mergedriver.tool", "capture-labels %S %X %Y");
+
+    let (o, a, b) = (dir.join("t-o"), dir.join("t-a"), dir.join("t-b"));
+    fs::write(&o, base).unwrap();
+    fs::write(&a, ours).unwrap();
+    fs::write(&b, theirs).unwrap();
+    let mut path = vec![lab.bin()];
+    path.extend(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    ));
+    let out = Command::new(DRIVER)
+        .current_dir(&repo)
+        .env("PATH", std::env::join_paths(path).unwrap())
+        .args(["driver"])
+        .arg(&o)
+        .arg(&a)
+        .arg(&b)
+        .args(["7", "f.txt", "%S", "%X", "%Y"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(&cap_file).unwrap().trim(),
+        "base|ours|theirs"
+    );
+}

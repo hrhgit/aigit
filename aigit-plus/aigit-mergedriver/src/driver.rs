@@ -61,11 +61,12 @@ fn parse_args(raw: &[String]) -> Option<Args> {
     if raw.len() < 5 {
         return None;
     }
-    let label = |i: usize, default: &str| {
+    let label = |i: usize, placeholder: &str, default: &str| {
         raw.get(i)
-            .filter(|s| !s.is_empty())
-            .cloned()
-            .unwrap_or_else(|| default.to_string())
+            .map(String::as_str)
+            .filter(|s| !s.is_empty() && *s != placeholder)
+            .unwrap_or(default)
+            .to_string()
     };
     Some(Args {
         base: raw[0].clone(),
@@ -73,7 +74,11 @@ fn parse_args(raw: &[String]) -> Option<Args> {
         theirs: raw[2].clone(),
         marker: raw[3].parse().ok().filter(|n| *n > 0).unwrap_or(7),
         path: raw[4].clone(),
-        labels: [label(5, "base"), label(6, "ours"), label(7, "theirs")],
+        labels: [
+            label(5, "%S", "base"),
+            label(6, "%X", "ours"),
+            label(7, "%Y", "theirs"),
+        ],
     })
 }
 
@@ -227,4 +232,29 @@ fn solve_builtin(
         solved.content.clone()
     };
     Ok((output, solved))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    fn strings(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_args_treats_raw_placeholders_as_default_labels() {
+        let old_git = parse_args(&strings(&["o", "a", "b", "7", "f.txt", "%S", "%X", "%Y"]))
+            .expect("valid args");
+        assert_eq!(old_git.labels, ["base", "ours", "theirs"]);
+
+        let missing = parse_args(&strings(&["o", "a", "b", "7", "f.txt"])).expect("valid args");
+        assert_eq!(missing.labels, ["base", "ours", "theirs"]);
+
+        let new_git = parse_args(&strings(&[
+            "o", "a", "b", "7", "f.txt", "BASE", "HEAD", "main",
+        ]))
+        .expect("valid args");
+        assert_eq!(new_git.labels, ["BASE", "HEAD", "main"]);
+    }
 }

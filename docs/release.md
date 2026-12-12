@@ -78,7 +78,7 @@ release/package.sh --dry-run
 **安装目录**：
 
 - 每个版本装在 `~/.local/aigit/<版本>/`（可通过 `--install-dir` 或 `AIGIT_INSTALL_ROOT` 改位置）。
-- `~/.local/aigit/current` 指向当前生效的版本：Linux/macOS 用临时符号链接原子替换；Windows 用目录联接（Junction），不需要管理员权限。正在跑的旧进程不受影响。
+- `~/.local/aigit/current` 指向当前生效的版本：Linux/macOS 用临时符号链接原子替换；Windows 用目录联接（Junction），不需要管理员权限。正在跑的旧进程不受影响；升级后 `aigit-multi` 常驻同步程序会在下一轮自动发现程序已换并退出，下一次事件拉起新版本，不用手工停。
 - 各家宿主插件包在 `~/.local/aigit/current/hosts/`。在目标仓库里跑 `aigit setup` 会自动找到并装好（见 `docs/plus/setup.md`），也可照各目录里的 `README.md` 手动安装。
 
 **默认从本机找包**：

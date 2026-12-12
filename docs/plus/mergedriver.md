@@ -17,7 +17,7 @@ merge.default                  = aigit-mergedriver
 aigit.status                   = mergedriver
 ```
 
-`%S %X %Y`（三边的名字，写进冲突标记）git 2.44 起才有，更旧的 git 只写到 `%P`。驱动按名字在 PATH 上找，和别的插件一样。`install` 一律写本仓库（`--local`）配置，并经 `aigit plugin add mergedriver --status` 登记到 `aigit.status`；`merge.default` 已经是别的驱动时不动它，按来源（本地或全局/外部）给出提示并报 `taken`。`install --no-default` 只写驱动定义并登记 `aigit.status`、不动 `merge.default`，供在 `.gitattributes` 里按文件启用。`uninstall` 只撤本仓库里的 `merge.default`（只在指着它时）、`name`/`driver` 与 `aigit.status` 登记（保留 `merge.aigit-mergedriver.tool` 和已记下的日志），返回当前实际生效的 `installed` / `as_default`（若全局配置仍启用会在文字里说明）。
+`install` 不管 git 版本统一写全 `%S %X %Y`（避免 git 2.43 与 2.44+ 机器算出的 `merge_rules` 指纹不一致）；旧版 git（< 2.44）原样传进来的 `%S`/`%X`/`%Y` 驱动当成未提供标签，改用平常的默认标签（`base`/`ours`/`theirs`）。已装过旧命令的仓库重跑 `aigit mergedriver install` 即可换成新命令。驱动按名字在 PATH 上找，和别的插件一样。`install` 一律写本仓库（`--local`）配置，并经 `aigit plugin add mergedriver --status` 登记到 `aigit.status`；`merge.default` 已经是别的驱动时不动它，按来源（本地或全局/外部）给出提示并报 `taken`。`install --no-default` 只写驱动定义并登记 `aigit.status`、不动 `merge.default`，供在 `.gitattributes` 里按文件启用。`uninstall` 只撤本仓库里的 `merge.default`（只在指着它时）、`name`/`driver` 与 `aigit.status` 登记（保留 `merge.aigit-mergedriver.tool` 和已记下的日志），返回当前实际生效的 `installed` / `as_default`（若全局配置仍启用会在文字里说明）。
 
 在 git 2.56 上核实过：
 

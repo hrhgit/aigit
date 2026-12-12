@@ -1,8 +1,8 @@
 //! `platform::ExeWatch`、`platform::invoked_exe`、`platform::stderr_is_file` 与同目录 `aigit` 查找测试。
 
-use aigit_plugin_kit::platform::{
-    ExeStatus, ExeWatch, invoked_exe, set_executable, stderr_is_file,
-};
+use aigit_plugin_kit::platform::{ExeStatus, ExeWatch, stderr_is_file};
+#[cfg(unix)]
+use aigit_plugin_kit::platform::{invoked_exe, set_executable};
 use std::fs::{self, File};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

@@ -7,7 +7,7 @@
 //! 配置在 git 的公共目录里，各个工作目录共用：内核的合并、`aigit sync`、agent 自己
 //! 跑的 `git merge` 用的都是它。
 
-use crate::git::{self, Repo};
+use crate::git::Repo;
 use crate::{NAME, PLUGIN_NAME, REGISTER_POINTS, Result, err};
 
 /// 默认合并驱动的那一项配置。
@@ -32,13 +32,10 @@ pub fn driver_key() -> String {
     DRIVER_KEY.to_string()
 }
 
-/// git 叫驱动的命令。`%S %X %Y`（三边的名字）git 2.44 起才有，旧的 git 会原样传过来。
-pub fn driver_command(version: (u32, u32)) -> String {
-    let mut c = format!("{NAME} driver %O %A %B %L %P");
-    if version >= (2, 44) {
-        c.push_str(" %S %X %Y");
-    }
-    c
+/// git 叫驱动的命令：不随 git 版本变化，统一带 `%S %X %Y`（保证不同 git 版本的机器
+/// 算出的 `merge_rules` 指纹一致；旧版 git < 2.44 原样传进来的 `%S`/`%X`/`%Y` 由驱动回退为默认标签）。
+pub fn driver_command() -> String {
+    format!("{NAME} driver %O %A %B %L %P %S %X %Y")
 }
 
 /// 当前仓库里驱动的生效状态（综合全局与本仓库配置）。
@@ -97,7 +94,7 @@ pub fn install(repo: &Repo, no_default: bool) -> Result<bool> {
         cur
     };
     let mut changed = false;
-    let driver_cmd = driver_command(git::version(repo)?);
+    let driver_cmd = driver_command();
     for &key in REGISTER_KEYS {
         match key {
             NAME_KEY => {

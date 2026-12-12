@@ -12,16 +12,6 @@ pub fn state_dir(repo: &Repo) -> PathBuf {
     repo.data_dir.join("mergedriver")
 }
 
-/// git 的版本，(主, 次)。
-pub fn version(repo: &Repo) -> Result<(u32, u32)> {
-    let text = repo.ok(&["version"])?;
-    let mut nums = text
-        .split(|c: char| !c.is_ascii_digit())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.parse::<u32>().unwrap_or(0));
-    Ok((nums.next().unwrap_or(0), nums.next().unwrap_or(0)))
-}
-
 /// 三方合并一个文件，冲突块照 `style` 与 `labels`（`[我方, 基础, 对方]`）留着，标记长 `marker`。
 /// 不改任何文件，返回 `(退出码, 标准输出)`：退出码 0 表示无冲突，正数是冲突块的个数（最多 127）。
 pub fn merge_file(

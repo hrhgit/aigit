@@ -138,9 +138,9 @@ fn init_daemon_ctx(repo: &Repo, initial_cfg: Config) -> Option<DaemonCtx> {
         Ok(_) => return None,
         Err(_) => initial_cfg,
     };
-    let exe_watch = platform::ExeWatch::for_current_exe();
     let version = crate::current_version();
     set_daemon_version(repo, Some(&version));
+    let exe_watch = platform::ExeWatch::for_current_exe();
 
     let now_inst = Instant::now();
     let mut poll_center = CenterConn::new_no_runner(&repo.common_dir);

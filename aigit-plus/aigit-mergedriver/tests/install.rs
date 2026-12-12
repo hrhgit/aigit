@@ -36,10 +36,7 @@ fn install_and_uninstall_only_touch_the_config() {
     );
     assert_eq!(config(&lab, "aigit.status").as_deref(), Some("mergedriver"));
     let driver = config(&lab, "merge.aigit-mergedriver.driver").unwrap();
-    assert!(
-        driver.starts_with("aigit-mergedriver driver %O %A %B %L %P"),
-        "{driver}"
-    );
+    assert_eq!(driver, "aigit-mergedriver driver %O %A %B %L %P %S %X %Y");
     assert_eq!(
         lab.git(&lab.repo(), &["rev-parse", "refs/aigit/main"]),
         main_before,
@@ -428,4 +425,26 @@ fn aigit_status_queries_mergedriver_and_surfaces_tool_missing_alarm() {
         find_plugin(&after).is_none(),
         "卸载后 aigit status 不应再询问 mergedriver：{after}"
     );
+}
+
+#[test]
+fn rerun_install_upgrades_legacy_driver_command_without_label_placeholders() {
+    let lab = Lab::new("upgrade-driver-cmd", "f.txt", BASE);
+    lab.install();
+    lab.config(
+        "merge.aigit-mergedriver.driver",
+        "aigit-mergedriver driver %O %A %B %L %P",
+    );
+
+    let upgraded = lab.driver(&["install", "--json"]);
+    assert_eq!(upgraded.code, 0, "{} {}", upgraded.out, upgraded.err);
+    assert_eq!(upgraded.json["changed"], true, "{}", upgraded.out);
+    assert_eq!(
+        config(&lab, "merge.aigit-mergedriver.driver").as_deref(),
+        Some("aigit-mergedriver driver %O %A %B %L %P %S %X %Y")
+    );
+
+    let idempotent = lab.driver(&["install", "--json"]);
+    assert_eq!(idempotent.code, 0, "{} {}", idempotent.out, idempotent.err);
+    assert_eq!(idempotent.json["changed"], false, "{}", idempotent.out);
 }
