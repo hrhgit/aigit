@@ -229,7 +229,7 @@ fn close_main_checkout_at_trunk(
     new_main: &str,
 ) {
     if let Some(wd) = wd {
-        let _ = crate::workdir::reached_main(center, wd, None, new_main, true);
+        let _ = crate::workdir::close_if_done_at_main(center, wd, new_main);
         return;
     }
     let Ok(crate::workdir::worktree::CheckedOut::Live(wt)) =
@@ -240,7 +240,8 @@ fn close_main_checkout_at_trunk(
     if let Ok(crate::workdir::TryOpen::Free(mut main_wd)) =
         crate::workdir::WorkDir::try_open_at(center, wt.root, wt.gitdir)
     {
-        let _ = crate::workdir::reached_main(center, &mut main_wd, None, new_main, true);
+        let _ = crate::workdir::close_if_done_at_main(center, &mut main_wd, new_main);
+        let _ = main_wd.save_if_dirty();
     }
 }
 

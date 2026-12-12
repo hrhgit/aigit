@@ -26,7 +26,7 @@ mod queue_ops;
 mod real_index;
 pub(crate) mod recover_files;
 mod report;
-mod resolution;
+pub(crate) mod resolution;
 mod reverted_status;
 mod runner;
 mod scan;
@@ -40,7 +40,9 @@ pub(crate) mod worktree;
 
 pub use connect::{connect_command, init_command};
 pub use dirs::{close_gone, dirs};
-pub(crate) use done::{after_main_checkout_ff, reached_main};
+pub(crate) use done::{
+    after_main_checkout_ff, close_done_at_main, close_if_done_at_main, reached_main,
+};
 pub use land::{land, not_landed, rejection};
 pub use origin::tell_gone;
 pub use peer_conflicts::{PeerHint, peer_conflict_hints};
@@ -48,7 +50,9 @@ pub use publish::publish_only;
 pub use queue_ops::retry_entry;
 pub(crate) use report::show_rejection;
 pub use report::status_command;
-pub use runner::{RUNNER_LOCK, has_queue_work, kick_runner, run_queue};
+pub use runner::{
+    RUNNER_LOCK, has_queue_work, kick_runner, kick_runner_with, probe_queue_work, run_queue,
+};
 pub use state::State;
 pub(crate) use state::TreeMove;
 pub use sync::{abandon, close, new_change, sync};
@@ -136,6 +140,15 @@ pub struct Outcome {
     /// Paths that conflict; nothing was changed because of them (JSON `"pending"`).
     pub conflicts: Vec<String>,
     pub closed: Option<(String, String)>,
+}
+
+impl Outcome {
+    pub(super) fn from_workdir(wd: &mut WorkDir) -> Self {
+        Self {
+            closed: wd.closed_change.take(),
+            ..Self::default()
+        }
+    }
 }
 
 /// Result of attempting to open a work directory without blocking (`open_if_free`).
@@ -321,6 +334,7 @@ impl WorkDir {
         if do_recover {
             wd.recover(center);
         }
+        let _ = wd.refresh_merging(center);
         Ok(wd)
     }
 
@@ -361,6 +375,7 @@ impl WorkDir {
         self.closed_change = None;
         self.load(center, false);
         self.recover(center);
+        let _ = self.refresh_merging(center);
         Ok(())
     }
 

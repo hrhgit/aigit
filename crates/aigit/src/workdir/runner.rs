@@ -161,36 +161,28 @@ fn has_queue_work_when_wanted(
     Ok(find_next_work(entries, reask_after, now(), reasked).is_some())
 }
 
-/// At command exit: reuse `known_main` (from `CenterSession::finish`, or fetch
-/// `op: "main"` with `on_disk: true` if absent); if `wanted > 0` and checks need
-/// asking or re-asking, idle work directories need `spread`, or `aigit.main`
-/// needs aligning, start `aigit queue run` in the background.
+/// When entries are waiting (`info.wanted > 0`), read `op: "queue"` so the
+/// kernel runs a `queue::pass` and report whether any check needs asking.
+pub fn probe_queue_work(center: &Center, info: &MainInfo) -> bool {
+    if info.wanted <= 0 {
+        return false;
+    }
+    let empty = HashSet::new();
+    has_queue_work_when_wanted(center, &empty).unwrap_or(false)
+}
+
+/// Using a fresh `info` (read AFTER any `probe_queue_work` and `close_gone`),
+/// start `aigit queue run` in the background if queue checks need asking,
+/// idle work directories need `spread`, or `aigit.main` needs aligning.
 ///
-/// Returns `true` when the queue is completely empty (`wanted == 0`) and an
+/// Returns `true` when the queue is empty (`info.wanted == 0`) and an
 /// active/freshly-started runner is only catching up idle work directories
 /// (`spread`), so `CenterSession::finish` can defer `plugin::kick` to that
 /// runner's exit instead of racing `on-event` plugins against `spread`.
-pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) -> bool {
+pub fn kick_runner_with(center: &Center, info: &MainInfo, queue_work: bool) -> bool {
     if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return false;
     }
-    let owned;
-    let info = match known_main {
-        Some(info) => info,
-        None => {
-            let Ok(fetched) = center.main_info(true) else {
-                return false;
-            };
-            owned = fetched;
-            &owned
-        }
-    };
-    let empty = HashSet::new();
-    let queue_work = if info.wanted > 0 {
-        has_queue_work_when_wanted(center, &empty).unwrap_or(false)
-    } else {
-        false
-    };
     let need_spread = !queue_work && needs_spread_at(center, Some(&info.main)).unwrap_or(false);
     let need_align = !queue_work
         && !need_spread
@@ -200,6 +192,28 @@ pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) -> bool {
     }
     let active = spawn_runner(&center.git.common, &center.dir);
     active && info.wanted == 0 && need_spread
+}
+
+/// Probe queue work (if any), re-read fresh main if a queue pass ran, and
+/// start `aigit queue run` in the background when work remains.
+pub fn kick_runner(center: &Center, known_main: Option<&MainInfo>) -> bool {
+    if std::env::var_os("AIGIT_NO_RUNNER").is_some() {
+        return false;
+    }
+    let first = match known_main {
+        Some(info) => info.clone(),
+        None => match center.main_info(true) {
+            Ok(info) => info,
+            Err(_) => return false,
+        },
+    };
+    let queue_work = probe_queue_work(center, &first);
+    let fresh = if first.wanted > 0 {
+        center.main_info(true).unwrap_or(first)
+    } else {
+        first
+    };
+    kick_runner_with(center, &fresh, queue_work)
 }
 
 fn push_unique<T: PartialEq>(list: &mut Vec<T>, item: T) {
@@ -409,6 +423,7 @@ fn post_unlock_recheck(
     center: &Center,
     reasked: &HashSet<(i64, String, String)>,
     pass: &SpreadPass,
+    close_busy: &[BusyLock],
     busy_reloops: u8,
 ) -> Result<Recheck> {
     if has_queue_work_with(center, reasked)? {
@@ -443,6 +458,9 @@ fn post_unlock_recheck(
         {
             return Ok(Recheck::BusyFreed);
         }
+    }
+    if busy_reloops < MAX_BUSY_RELOOPS && close_busy.iter().any(BusyLock::is_free) {
+        return Ok(Recheck::BusyFreed);
     }
     Ok(Recheck::Done)
 }
@@ -512,6 +530,7 @@ pub fn run_queue(
             &mut all,
             &mut skip,
         );
+        let close_busy = super::close_done_at_main(center, true).unwrap_or_default();
         if drained.processed > 0 {
             run_maintenance(center);
         }
@@ -521,7 +540,7 @@ pub fn run_queue(
         drop(lock);
         center.done();
 
-        match post_unlock_recheck(center, &reasked, &pass, busy_reloops)? {
+        match post_unlock_recheck(center, &reasked, &pass, &close_busy, busy_reloops)? {
             Recheck::Done => break,
             Recheck::Work => busy_reloops = 0,
             Recheck::BusyFreed => busy_reloops += 1,

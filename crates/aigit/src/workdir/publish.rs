@@ -60,8 +60,10 @@ impl WorkDir {
         let head = self.head()?;
         let force = !describe.is_empty();
         for _ in 0..MAX_PUBLISH_ROUNDS {
-            self.recall(center, tree, base)?;
-            let reused = prefetched.take();
+            let reused = match prefetched.take() {
+                Some(cv) => Some(cv),
+                None => self.recall(center)?,
+            };
             if self.state.last_tree.as_deref() == Some(tree)
                 && self.state.last_base.as_deref() == Some(base)
                 && !force
@@ -355,10 +357,7 @@ pub fn publish_only(
     } else {
         (base, head)
     };
-    let mut out = Outcome {
-        closed: wd.closed_change.take(),
-        ..Outcome::default()
-    };
+    let mut out = Outcome::from_workdir(wd);
     if base == main
         && let Some(ended) = reached_main(center, wd, Some(&tree), &main, false)?
     {

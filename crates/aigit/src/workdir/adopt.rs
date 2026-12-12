@@ -31,53 +31,62 @@ pub(super) struct ChangeVersions {
     pub landings: Vec<(String, String)>,
 }
 
-impl ChangeVersions {
-    /// Which version the files here were made from when this directory lost
-    /// `aigit-work.json`: prefer the newest version published by this directory
-    /// itself (`head` set and matching `machine_id`) so discarded or edited own
-    /// versions are never resurrected or falsely conflicted (W04); if newer
-    /// collaborator versions follow it, match exact tree among them first.
-    pub(super) fn own_version(
-        &self,
-        center: &Center,
-        tree: &str,
-        base: &str,
-        our_machine_id: &str,
-    ) -> Result<Option<&VersionMeta>> {
-        if let Some(own_idx) = self
-            .versions
-            .iter()
-            .rposition(|v| v.head.is_some() && v.machine_id.as_deref() == Some(our_machine_id))
-        {
-            let tail = &self.versions[own_idx..];
-            if tail.len() > 1 {
-                let by_tree = tail
-                    .iter()
-                    .rev()
-                    .find(|v| v.tree == tree && v.base == base)
-                    .or_else(|| tail.iter().rev().find(|v| v.tree == tree));
-                if by_tree.is_some() {
-                    return Ok(by_tree);
-                }
-            }
-            return Ok(Some(&self.versions[own_idx]));
-        }
-        let by_tree = (self.versions.iter().rev())
-            .find(|v| v.tree == tree && v.base == base)
-            .or_else(|| self.versions.iter().rev().find(|v| v.tree == tree));
-        if by_tree.is_some() {
-            return Ok(by_tree);
-        }
-        for (main_commit, version) in self.landings.iter().rev() {
-            if center.git.is_ancestor(main_commit, base)? {
-                return Ok(self.versions.iter().find(|v| &v.commit == version));
+/// Whether `commit` lies in `head`'s ancestry, treating commits absent from
+/// this repository (e.g. from another machine or pruned) as not in history.
+fn is_in_history(center: &Center, commit: &str, head: &str) -> Result<bool> {
+    if commit == head {
+        return Ok(true);
+    }
+    match center.git.is_ancestor(commit, head) {
+        Ok(yes) => Ok(yes),
+        Err(e) => {
+            if center.git.rev(commit)?.is_none() {
+                Ok(false)
+            } else {
+                Err(e)
             }
         }
-        Ok(self.versions.first())
     }
 }
 
-fn parse_change_versions(item: &Value, with_versions: bool) -> ChangeVersions {
+impl ChangeVersions {
+    /// Single rule for which version of this change a directory at `dir_head`
+    /// currently carries: among `self.versions`, take the newest version that
+    /// either was published from this directory (`head` is in `dir_head`'s
+    /// history on this machine) or already reached this directory through
+    /// trunk (any landing commit of that version, live or reverted, is in
+    /// `dir_head`'s history).
+    ///
+    /// `cached` (`aigit-work.json`'s `last_version`) is only a cache: if it is
+    /// in `self.versions` and newer than the computed version, keep it; if
+    /// older or absent, use the computed version.
+    pub(super) fn carried_version(
+        &self,
+        center: &Center,
+        dir_head: &str,
+        our_machine_id: &str,
+        cached: Option<&str>,
+    ) -> Result<Option<&VersionMeta>> {
+        let cached_idx = cached.and_then(|c| self.versions.iter().position(|v| v.commit == c));
+        let start = cached_idx.map_or(0, |ci| ci + 1);
+        for v in self.versions[start..].iter().rev() {
+            if v.machine_id.as_deref() == Some(our_machine_id)
+                && let Some(h) = v.head.as_deref()
+                && is_in_history(center, h, dir_head)?
+            {
+                return Ok(Some(v));
+            }
+            for (main_commit, version) in &self.landings {
+                if version == &v.commit && is_in_history(center, main_commit, dir_head)? {
+                    return Ok(Some(v));
+                }
+            }
+        }
+        Ok(cached_idx.map(|ci| &self.versions[ci]))
+    }
+}
+
+pub(super) fn parse_change_versions(item: &Value, with_versions: bool) -> ChangeVersions {
     let parse_ver = |v: &Value| -> VersionMeta {
         VersionMeta {
             commit: v["commit"].as_str().unwrap_or("").to_string(),
@@ -152,6 +161,14 @@ pub(super) enum Adopt {
     Conflict(Vec<String>),
 }
 
+/// Fast cache hit when `mine` is already the open change's latest version
+/// in this command's attached-changes snapshot.
+fn cached_at_latest(center: &Center, change: &str, mine: Option<&str>) -> Option<Value> {
+    let mine = mine?;
+    let item = center.cached_attached_item(change)?;
+    (item["state"] == "open" && item["latest"]["commit"].as_str() == Some(mine)).then_some(item)
+}
+
 impl WorkDir {
     /// Note `version`, made of `tree` on `base`, as the last one recorded here.
     pub(super) fn note_last_with_index(
@@ -177,24 +194,66 @@ impl WorkDir {
         self.note_last_with_index(&v.commit, &v.tree, &v.base, v.head.as_deref(), None)
     }
 
-    /// Recover `last_version` when this directory is bound to `change` without
-    /// a locally recorded version (e.g. lost `aigit-work.json` or crash before
-    /// `save()`).
-    pub(super) fn recall(&mut self, center: &Center, tree: &str, base: &str) -> Result<()> {
-        let (None, Some(change)) = (&self.state.last_version, self.state.change.clone()) else {
-            return Ok(());
+    /// Which version of `change` this directory currently carries, for bounding
+    /// kernel `op: "merge"` (`version` parameter) so later landings not yet in
+    /// this worktree do not raise the effective base.
+    pub(super) fn carried_version_for(
+        &self,
+        center: &Center,
+        change: &str,
+    ) -> Result<Option<String>> {
+        let cached = (self.state.change.as_deref() == Some(change))
+            .then_some(self.state.last_version.as_deref())
+            .flatten();
+        if cached_at_latest(center, change, cached).is_some() {
+            return Ok(cached.map(str::to_string));
+        }
+        let Some(cv) = fetch_change_versions(center, change, true)? else {
+            return Ok(None);
         };
+        if cv.versions.is_empty() {
+            return Ok(None);
+        }
+        let head = self.head()?;
+        let ours = center.machine_id()?;
+        Ok(cv
+            .carried_version(center, &head, &ours, cached)?
+            .map(|v| v.commit.clone()))
+    }
+
+    /// Refresh cached `last_version` from `carried_version` when missing (e.g.
+    /// lost `aigit-work.json`) or older than what this directory already carries
+    /// through trunk, leaving center-lost `last_version` intact for `newest_kept`.
+    pub(super) fn recall(&mut self, center: &Center) -> Result<Option<ChangeVersions>> {
+        let Some(change) = self.state.change.clone() else {
+            return Ok(None);
+        };
+        if let Some(item) = cached_at_latest(center, &change, self.state.last_version.as_deref()) {
+            return Ok(Some(parse_change_versions(&item, false)));
+        }
         let Some(cv) = fetch_change_versions(center, &change, true)? else {
-            return Ok(());
+            return Ok(None);
         };
         if cv.state != "open" || cv.versions.is_empty() {
-            return Ok(());
+            return Ok(Some(cv));
         }
+        // Leave center-lost `last_version` alone so power-cut recovery (`newest_kept`)
+        // handles it instead of silently rewinding.
+        if let Some(mine) = self.state.last_version.as_deref()
+            && !cv.versions.iter().any(|v| v.commit == mine)
+        {
+            return Ok(Some(cv));
+        }
+        let head = self.head()?;
         let ours = center.machine_id()?;
-        if let Some(matched) = cv.own_version(center, tree, base, &ours)? {
-            self.note_meta(matched)?;
+        if let Some(matched) = cv
+            .carried_version(center, &head, &ours, self.state.last_version.as_deref())?
+            .cloned()
+            && self.state.last_version.as_deref() != Some(matched.commit.as_str())
+        {
+            self.note_meta(&matched)?;
         }
-        Ok(())
+        Ok(Some(cv))
     }
 
     /// When the center has lost the version noted here last, or the whole
@@ -255,11 +314,7 @@ impl WorkDir {
         let Some(change) = self.state.change.clone() else {
             return Ok((Adopt::No, None));
         };
-        if let Some(mine) = self.state.last_version.as_deref()
-            && let Some(item) = center.cached_attached_item(&change)
-            && item["state"] == "open"
-            && item["latest"]["commit"].as_str() == Some(mine)
-        {
+        if let Some(item) = cached_at_latest(center, &change, self.state.last_version.as_deref()) {
             return Ok((Adopt::No, Some(parse_change_versions(&item, false))));
         }
         let Some(cv) = fetch_change_versions(center, &change, true)? else {
@@ -268,13 +323,6 @@ impl WorkDir {
             }
             return Ok((Adopt::No, None));
         };
-        if self.state.last_version.is_none() && cv.state == "open" {
-            let ours = center.machine_id()?;
-            if let Some(matched) = cv.own_version(center, tree, base, &ours)? {
-                let matched = matched.clone();
-                self.note_meta(&matched)?;
-            }
-        }
         if cv.state != "open" {
             // Closed mid-flight: handled in the single closed handler inside `publish`.
             return Ok((Adopt::No, Some(cv)));
@@ -283,9 +331,6 @@ impl WorkDir {
             return Ok((Adopt::No, Some(cv)));
         };
         let commit = latest.commit.as_str();
-        if self.state.last_version.as_deref() == Some(commit) {
-            return Ok((Adopt::No, Some(cv)));
-        }
         if let Some(mine) = self.state.last_version.as_deref()
             && !cv.versions.iter().any(|v| v.commit == mine)
         {
@@ -304,22 +349,33 @@ impl WorkDir {
                 }
             }
         }
-        let Some(mine) = self.state.last_version.clone() else {
+        let head = self.head()?;
+        let ours = center.machine_id()?;
+        let carried = cv
+            .carried_version(center, &head, &ours, self.state.last_version.as_deref())?
+            .cloned();
+        if let Some(ref matched) = carried
+            && self.state.last_version.as_deref() != Some(matched.commit.as_str())
+        {
+            self.note_meta(matched)?;
+        }
+        if carried.as_ref().map(|v| v.commit.as_str()) == Some(commit) {
             return Ok((Adopt::No, Some(cv)));
-        };
-        let my_base = self
-            .state
-            .last_base
-            .clone()
-            .unwrap_or_else(|| base.to_string());
-        if !center.git.is_ancestor(&my_base, &latest.base)? {
+        }
+        let my_base = carried
+            .as_ref()
+            .map(|v| v.base.as_str())
+            .or(self.state.last_base.as_deref())
+            .unwrap_or(base);
+        if !center.git.is_ancestor(my_base, &latest.base)? {
             let e = Error::new(
                 "stale",
                 "这个改动有别人发的新版本，但它基于更旧的主干，接不上；可以用 aigit new 从现在的文件另起一个改动",
             );
             return Err(e.with(json!({"latest": commit})));
         }
-        let merged = center.merge_trees(&mine, tree, &latest.tree)?;
+        let merge_base = carried.as_ref().map(|v| v.commit.as_str()).unwrap_or(base);
+        let merged = center.merge_trees(merge_base, tree, &latest.tree)?;
         if !merged.clean() && !markers {
             return Ok((Adopt::Conflict(merged.conflicts), None));
         }

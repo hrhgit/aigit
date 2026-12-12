@@ -147,6 +147,21 @@ fn main() {
             }
         ),
         is_hook: matches!(cli.cmd, Cmd::MainHook),
+        writing: matches!(
+            cli.cmd,
+            Cmd::Connect { .. }
+                | Cmd::Sync(_)
+                | Cmd::Merge(_)
+                | Cmd::Land { .. }
+                | Cmd::Revert { .. }
+                | Cmd::New { .. }
+                | Cmd::Close { .. }
+                | Cmd::Abandon
+                | Cmd::Publish { .. }
+                | Cmd::Queue {
+                    cmd: QueueCmd::Retry { .. } | QueueCmd::Cancel { .. }
+                }
+        ),
     };
     let mut session: Option<CenterSession> = None;
     let result = run(cli, &mut session);

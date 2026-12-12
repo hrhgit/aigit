@@ -272,6 +272,94 @@ fn file_entry_as_index(entry: Option<ExistingEntry>) -> Option<super::index_undo
     }
 }
 
+/// Apply file-level removals first, then file-level sets that do not collide
+/// with surviving files/directories in the resulting tree.
+fn apply_file_edits(
+    editor: &mut TreeEditor<'_>,
+    base_tree: &str,
+    removals: &[(Vec<u8>, TreeEdit)],
+    sets: Vec<(Vec<u8>, TreeEdit)>,
+) -> Result<String> {
+    let after_rm = editor.apply(base_tree, removals)?;
+    let mut safe_sets = Vec::new();
+    for (path, edit) in sets {
+        let collides = match editor.lookup(&after_rm, &path)? {
+            Some(ExistingEntry::Dir { .. }) => true,
+            _ => path
+                .iter()
+                .enumerate()
+                .filter(|&(_, &b)| b == b'/')
+                .any(|(i, _)| {
+                    matches!(
+                        editor.lookup(&after_rm, &path[..i]).ok().flatten(),
+                        Some(ExistingEntry::File { .. })
+                    )
+                }),
+        };
+        if !collides {
+            safe_sets.push((path, edit));
+        }
+    }
+    editor.apply(&after_rm, &safe_sets)
+}
+
+/// Build a per-file base tree for replaying a commit (`parent_tree -> commit_tree`)
+/// when the kernel raised the effective base to `eff_base`:
+/// - paths untouched by the commit keep `commit_tree` (= `parent_tree`), so an
+///   uncommitted own landing on an untouched file is never mistaken for a revert;
+/// - paths touched by the commit take `eff_base` so edits continuing an own
+///   landing merge cleanly against later trunk changes.
+pub(crate) fn scoped_effective_base(
+    center: &Center,
+    parent_tree: &str,
+    commit_tree: &str,
+    eff_base: &str,
+) -> Result<String> {
+    if eff_base == parent_tree {
+        return Ok(eff_base.to_string());
+    }
+    let touched: BTreeSet<Vec<u8>> =
+        super::index_undo::diff_tree_entries(&center.git, parent_tree, commit_tree)?
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+    if touched.is_empty() {
+        return Ok(parent_tree.to_string());
+    }
+    let eff_diffs = super::index_undo::diff_tree_entries(&center.git, parent_tree, eff_base)?;
+    let mut removals = Vec::new();
+    let mut sets = Vec::new();
+    let mut all_eff_touched = true;
+    for diff in eff_diffs {
+        if !touched.contains(&diff.path) {
+            all_eff_touched = false;
+            continue;
+        }
+        match diff.dst {
+            None => removals.push((diff.path, TreeEdit::Remove)),
+            Some(entry) => {
+                if let Some(mode) = tree_mode_from_octal(&entry.mode) {
+                    sets.push((
+                        diff.path,
+                        TreeEdit::Set {
+                            mode,
+                            oid: entry.oid,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    if all_eff_touched {
+        return Ok(eff_base.to_string());
+    }
+    if removals.is_empty() && sets.is_empty() {
+        return Ok(parent_tree.to_string());
+    }
+    let mut editor = TreeEditor::new(&center.git);
+    apply_file_edits(&mut editor, parent_tree, &removals, sets)
+}
+
 /// Undo file-level changes between `step_from` and `step_to` (`diff-tree -r`):
 /// every path whose current entry in `now` still equals `step_to` (including
 /// absent) is restored to `step_from` (deletions first, then writes, so
@@ -312,25 +400,5 @@ pub(super) fn rollback_tree(
             }
         }
     }
-    let after_rm = editor.apply(now, &removals)?;
-    let mut safe_sets = Vec::new();
-    for (path, edit) in sets {
-        let collides = match editor.lookup(&after_rm, &path)? {
-            Some(ExistingEntry::Dir { .. }) => true,
-            _ => path
-                .iter()
-                .enumerate()
-                .filter(|&(_, &b)| b == b'/')
-                .any(|(i, _)| {
-                    matches!(
-                        editor.lookup(&after_rm, &path[..i]).ok().flatten(),
-                        Some(ExistingEntry::File { .. })
-                    )
-                }),
-        };
-        if !collides {
-            safe_sets.push((path, edit));
-        }
-    }
-    editor.apply(&after_rm, &safe_sets)
+    apply_file_edits(&mut editor, now, &removals, sets)
 }

@@ -436,7 +436,7 @@ impl WorkDir {
 
     /// Persist in-memory state updates (from `align_binding` or `refresh_merging`)
     /// for writing commands, without enlisting an unrelated directory.
-    pub(super) fn save_if_dirty(&self) -> Result<()> {
+    pub(crate) fn save_if_dirty(&self) -> Result<()> {
         if self.state_dirty.get() && (self.is_enlisted() || self.state.change.is_some()) {
             self.save()?;
         }

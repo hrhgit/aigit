@@ -217,12 +217,28 @@ fn replay_chain(
     let mut onto_tree = center.git.tree_of(&to.commit)?;
     for (idx, (parent, raw)) in chain.iter().enumerate() {
         let next_tree = if idx == 0 {
-            let m = to.merge(center, wd.state.change.as_deref(), &raw.tree, parent)?;
-            let conflicts = workdir::strings(&m["conflicts"]);
-            if !conflicts.is_empty() {
-                return Ok(Err(conflicts));
+            let m = to.merge(center, wd, &raw.tree, parent)?;
+            let parent_tree = center.git.tree_of(parent)?;
+            let eff_base = m["base_tree"].as_str().unwrap_or(&parent_tree);
+            let scoped_base = workdir::resolution::scoped_effective_base(
+                center,
+                &parent_tree,
+                &raw.tree,
+                eff_base,
+            )?;
+            if scoped_base == eff_base {
+                let conflicts = workdir::strings(&m["conflicts"]);
+                if !conflicts.is_empty() {
+                    return Ok(Err(conflicts));
+                }
+                m["tree"].as_str().unwrap_or(&onto_tree).to_string()
+            } else {
+                let merged = center.merge_trees(&scoped_base, &raw.tree, &onto_tree)?;
+                if !merged.clean() {
+                    return Ok(Err(merged.conflicts));
+                }
+                merged.tree
             }
-            m["tree"].as_str().unwrap_or(&onto_tree).to_string()
         } else {
             let merged = center.merge_trees(parent, &raw.tree, &onto_tree)?;
             if !merged.clean() {
@@ -430,7 +446,7 @@ fn replay(
             stopped = Some(json!({"action": "blocked", "detail": why}));
             return Ok(ControlFlow::Break(()));
         }
-        let merged = to.merge(center, wd.state.change.as_deref(), &cur_disk, from)?;
+        let merged = to.merge(center, wd, &cur_disk, from)?;
         let conflicts = workdir::strings(&merged["conflicts"]);
         if !conflicts.is_empty() {
             stopped = Some(report_conflict(conflicts));

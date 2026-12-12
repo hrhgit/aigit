@@ -119,6 +119,14 @@ pub(crate) fn catch_up_outcome(
         return Ok(CatchUpOutcome::Deferred);
     };
     let base = wd.base_against(center, &main)?;
+    if base == main {
+        let _ = super::done::close_if_done_at_main(center, wd, &main)?;
+        return Ok(if progressed {
+            CatchUpOutcome::CaughtUp
+        } else {
+            CatchUpOutcome::Deferred
+        });
+    }
     let steps = FollowSteps::for_dir(center, wd, &base, &main)?;
     run_steps(center, wd, &main_ref, on_main, &base, &steps, progressed)
 }
@@ -197,7 +205,7 @@ fn apply_catch_up(
 ) -> Result<CatchUpOutcome> {
     let had_trust = wd.state.index.is_some();
     let tree = wd.snapshot(center)?;
-    let m = target.merge(center, wd.state.change.as_deref(), &tree, base)?;
+    let m = target.merge(center, wd, &tree, base)?;
     let commit_base = target.commit_base(center, head, base)?;
     let main = target.commit.clone();
     let merged = text(&m["tree"]);

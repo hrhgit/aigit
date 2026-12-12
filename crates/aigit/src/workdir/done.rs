@@ -35,7 +35,7 @@ fn end_if_done(
     }
     let resp = ask(
         center,
-        json!({"op": "changes", "ids": [change], "with": ["landings"], "on_disk": true}),
+        json!({"op": "changes", "ids": [change], "with": ["versions", "landings"], "on_disk": true}),
     )?;
     let Some(item) = resp["changes"].as_array().and_then(|a| a.first()) else {
         return Ok(None);
@@ -54,13 +54,14 @@ fn end_if_done(
     if is_in_line(qstate) {
         return Ok(None);
     }
-    // Someone else published a newer version (`adopt` takes it in): not in files yet.
-    // A directory that lost its record recalls its version from the center first.
-    if wd.state.last_version.is_none() {
-        wd.recall(center, tree, main)?;
-    }
-    let newest = item["latest"]["commit"].as_str();
-    if newest.is_some() && newest != wd.state.last_version.as_deref() {
+    // Someone else published a newer version not yet carried by this directory
+    // (neither published from here nor landed into HEAD's history): wait for `adopt`.
+    let cv = super::adopt::parse_change_versions(item, true);
+    let head = wd.head()?;
+    let ours = center.machine_id()?;
+    let carried = cv.carried_version(center, &head, &ours, wd.state.last_version.as_deref())?;
+    let newest = cv.versions.last().map(|v| v.commit.as_str());
+    if newest.is_some() && newest != carried.map(|v| v.commit.as_str()) {
         return Ok(None);
     }
     let landed_main = item["last_landing"]["main_commit"]
@@ -167,6 +168,96 @@ impl WorkDir {
         self.clear_write_step()?;
         Ok(FinalizeOutcome::Done)
     }
+}
+
+/// Close an already-opened directory's open change if it is clean at `main`
+/// (`HEAD == main`, no in-progress merge/follow), without disturbing
+/// `aigit-index` or private-index trust when files are still dirty.
+pub(crate) fn close_if_done_at_main(
+    center: &Center,
+    wd: &mut WorkDir,
+    main: &str,
+) -> Result<Option<ClosedChange>> {
+    if wd.state.change.is_none()
+        || wd.state.following.is_some()
+        || wd.state.merging.is_some()
+        || !wd.state.unresolved.is_empty()
+        || wd.head().ok().as_deref() != Some(main)
+    {
+        return Ok(None);
+    }
+    let tree = wd.peek_tree(center)?;
+    reached_main(center, wd, Some(&tree), main, true)
+}
+
+/// Close any live tracked worktree's open change whose HEAD is already on
+/// `refs/aigit/main` and whose files match `main` (X25, X39).
+///
+/// Pre-filters by reading only `aigit-work.json` and `HEAD`; queries the kernel
+/// only when a directory is clean on `main` with an open change. When
+/// `check_same_base` is `false` (ordinary writing commands), skips worktrees
+/// whose `last_base == main` so active worktrees on current trunk incur zero
+/// extra HEAD reads or snapshots. Transiently busy locks are returned without
+/// error so callers can retry on the next pass.
+pub(crate) fn close_done_at_main(
+    center: &Center,
+    check_same_base: bool,
+) -> Result<Vec<super::spread::BusyLock>> {
+    let Some(main) = center.git.ref_commit(MAIN)? else {
+        return Ok(Vec::new());
+    };
+    let main_journal = center.dir.join(super::recover_files::MAIN_JOURNAL).exists();
+    let mut busy = Vec::new();
+    for wt in super::worktree::list(center)? {
+        if !super::origin::is_tracked_dir(&wt.gitdir) {
+            continue;
+        }
+        let (candidate, same_base) = match WorkDir::glance_gitdir(&wt.gitdir) {
+            Some(st) => {
+                let same = st.last_base.as_deref() == Some(main.as_str());
+                let ok =
+                    st.change.is_some() && st.following.is_none() && (check_same_base || !same);
+                (ok, same)
+            }
+            None => {
+                let ok = check_same_base
+                    || super::origin::dir_id(&wt.gitdir).is_some_and(|id| {
+                        center
+                            .cached_open_for_dir(&id)
+                            .is_some_and(|list| list.iter().any(|c| c["dir"]["attached"] == true))
+                    });
+                (ok, false)
+            }
+        };
+        if !candidate
+            || super::hold::held(&wt.gitdir)
+            || super::git_busy(&wt.gitdir).is_some()
+            || wt.gitdir.join(super::recover_files::WORK_JOURNAL).exists()
+            || (main_journal && super::worktree::same_gitdir(&wt.gitdir, &center.git.common))
+        {
+            continue;
+        }
+        let Ok((head, _)) = center.git.head_position(&wt.gitdir) else {
+            continue;
+        };
+        if head != main {
+            continue;
+        }
+        let wt_gitdir = wt.gitdir.clone();
+        let mut wd = match WorkDir::open_if_free_at(center, wt.root, wt.gitdir) {
+            Ok(super::TryOpen::Free(wd)) => wd,
+            Ok(super::TryOpen::CommandBusy) => {
+                if !same_base {
+                    busy.push(super::spread::BusyLock::Flock(wt_gitdir.join(super::LOCK)));
+                }
+                continue;
+            }
+            Ok(super::TryOpen::Occupied) | Err(_) => continue,
+        };
+        let _ = close_if_done_at_main(center, &mut wd, &main);
+        let _ = wd.save_if_dirty();
+    }
+    Ok(busy)
 }
 
 /// Called right after `mirror::branch::advance` fast-forwarded an enlisted main

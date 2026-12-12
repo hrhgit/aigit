@@ -125,20 +125,25 @@ impl FollowSteps {
 
 impl Target {
     /// Merge `tree` (currently based on `base`) with `self.commit`. The kernel
-    /// works out the effective base (`op: "merge"` with `change`), counting the
-    /// change's landings and reverts as of `self.commit` (docs/core/merge.md).
-    /// A step onto an own landing uses the change that landing belongs to, which
-    /// may be closed or other than the directory's current `change`.
+    /// works out the effective base (`op: "merge"` with `change` and `version`),
+    /// counting only landings up to the version this directory carries and as of
+    /// `self.commit` (docs/core/merge.md). A step onto an own landing uses the
+    /// change that landing belongs to, which may be closed or other than the
+    /// directory's current `change`. When no carried version can be identified,
+    /// `change` is omitted.
     pub(crate) fn merge(
         &self,
         center: &Center,
-        change: Option<&str>,
+        wd: &WorkDir,
         tree: &str,
         base: &str,
     ) -> Result<Value> {
         let mut req = json!({"op": "merge", "base": base, "tree": tree, "theirs": self.commit});
-        if let Some(change) = self.change.as_deref().or(change) {
+        if let Some(change) = self.change.as_deref().or(wd.state.change.as_deref())
+            && let Some(version) = wd.carried_version_for(center, change)?
+        {
             req["change"] = json!(change);
+            req["version"] = json!(version);
         }
         ask(center, req)
     }

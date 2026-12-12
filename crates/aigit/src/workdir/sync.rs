@@ -31,7 +31,7 @@ pub fn sync(
     wd.check_resolved(center)?;
     wd.enlist()?;
     wd.save_if_dirty()?;
-    let mut out = Outcome::default();
+    let mut out = Outcome::from_workdir(wd);
     let empty = Describe::default();
     let mut describe = describe;
     let mut main = center.main_info(true)?.main;
@@ -135,7 +135,7 @@ fn walk_sync_steps<'a>(
 ) -> Result<Option<StepStop>> {
     let steps = FollowSteps::for_dir(center, wd, base, main)?;
     steps.walk(base, |from, to| {
-        let m = to.merge(center, wd.state.change.as_deref(), tree, from)?;
+        let m = to.merge(center, wd, tree, from)?;
         let commit_base = to.commit_base(center, &wd.head()?, from)?;
         let to_commit = to.commit.as_str();
         let conflicts = strings(&m["conflicts"]);

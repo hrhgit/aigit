@@ -237,6 +237,26 @@ impl WorkDir {
         Ok(self.snapshot_scope(center, SnapshotScope::Full)?.tree)
     }
 
+    fn build_full_temp_index(&self) -> Result<(TempIndex, String, Option<Option<String>>)> {
+        let tmp = TempIndex::prepare(&self.gitdir);
+        let index = tmp.tmp_path.to_string_lossy().into_owned();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        check_wt_on_err(self, self.git.run_env(&["add", "-A"], &env, None))?;
+        let synced = check_wt_on_err(self, self.sync_real_ignored(&index, tmp.had_private))?;
+        check_wt_on_err(self, self.drop_newly_ignored(&index, None, synced.cache))?;
+        let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
+        Ok((tmp, tree, synced.next_stamp))
+    }
+
+    /// Compute the current full worktree tree without updating `aigit-index` or
+    /// invalidating private-index trust (for read-only cleanliness checks).
+    pub(crate) fn peek_tree(&mut self, center: &Center) -> Result<String> {
+        self.ensure_worktree()?;
+        self.check_no_pending_write(center)?;
+        let (_tmp, tree, _) = self.build_full_temp_index()?;
+        Ok(tree)
+    }
+
     /// Execute one atomic snapshot pass into a `TempIndex`.
     /// Returns `Ok(None)` only when a scoped `git add -A` exited non-zero on a
     /// live worktree so the caller may fall back to a full scan.
@@ -246,18 +266,12 @@ impl WorkDir {
         fp: Option<&str>,
     ) -> Result<Option<String>> {
         self.clear_index_snapshot()?;
-        let tmp = TempIndex::prepare(&self.gitdir);
-        let index = tmp.tmp_path.to_string_lossy().into_owned();
-        let env = [("GIT_INDEX_FILE", index.as_str())];
-        let next_stamp = match scoped {
-            None => {
-                check_wt_on_err(self, self.git.run_env(&["add", "-A"], &env, None))?;
-                let synced =
-                    check_wt_on_err(self, self.sync_real_ignored(&index, tmp.had_private))?;
-                check_wt_on_err(self, self.drop_newly_ignored(&index, None, synced.cache))?;
-                synced.next_stamp
-            }
+        let (tmp, tree, next_stamp) = match scoped {
+            None => self.build_full_temp_index()?,
             Some(specs) => {
+                let tmp = TempIndex::prepare(&self.gitdir);
+                let index = tmp.tmp_path.to_string_lossy().into_owned();
+                let env = [("GIT_INDEX_FILE", index.as_str())];
                 let input: Vec<u8> = specs
                     .iter()
                     .flat_map(|p| p.iter().copied().chain([0]))
@@ -274,10 +288,10 @@ impl WorkDir {
                     return Ok(None);
                 }
                 check_wt_on_err(self, self.drop_newly_ignored_scoped(&index, specs))?;
-                None
+                let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
+                (tmp, tree, None)
             }
         };
-        let tree = check_wt_on_err(self, self.git.write_tree(&index))?;
         tmp.commit()?;
         if let Some(stamp) = next_stamp
             && self.state.real_index_stamp != stamp

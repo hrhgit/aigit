@@ -35,6 +35,9 @@ pub struct FinishOpts {
     pub handing_events: bool,
     /// Current command is an internal git hook (`main-hook`).
     pub is_hook: bool,
+    /// Current command writes repository/workdir state (eligible to close clean
+    /// changes already on main).
+    pub writing: bool,
 }
 
 /// Long- or short-lived center handle shared across single commands and stream lines.
@@ -173,33 +176,47 @@ impl CenterSession {
     }
 
     /// Single unified post-command / post-stream-line finish step:
-    /// 1. Kick the queue/spread runner if queue work is due or `spread_seen != main`.
-    /// 2. Kick event delivery if on-event plugins have undelivered events.
+    /// 1. Let the kernel run `queue::pass` when entries are waiting.
+    /// 2. Close detached/gone changes (and, for writing commands, clean changes at main).
+    /// 3. Re-read fresh main to decide whether to kick `queue run` and `plugin run`.
     pub fn finish(&mut self, opts: FinishOpts) {
         let Some(center) = self.center.as_ref() else {
             return;
         };
-        if self.ordinary {
-            workdir::close_gone(center);
-        }
         let need_runner = !opts.queue_run && !opts.is_hook;
         let need_events = !opts.handing_events && !opts.is_hook && !self.on_event_names.is_empty();
-        // Coalesce `op: "main"` once across runner kick and plugin kick. When an
-        // unfiltered `on-event` plugin is registered, ask without `on_disk` so
-        // `last_event` is exact (0 fsync when idle; skips `op: "events"` probe).
+        // When an unfiltered `on-event` plugin is registered, ask without
+        // `on_disk` so `last_event` is exact (0 fsync when idle).
         let exact_events = need_events && plugin::has_unfiltered(center, &self.on_event_names);
-        let main = if (need_runner || need_events) && std::env::var_os("AIGIT_NO_RUNNER").is_none()
-        {
+        let allow_runner = std::env::var_os("AIGIT_NO_RUNNER").is_none();
+        let queue_work = if need_runner && allow_runner {
+            center
+                .main_info(!exact_events)
+                .ok()
+                .is_some_and(|info| workdir::probe_queue_work(center, &info))
+        } else {
+            false
+        };
+        if self.ordinary {
+            workdir::close_gone(center);
+            if opts.writing {
+                let _ = workdir::close_done_at_main(center, false);
+            }
+        }
+        let main = if (need_runner || need_events) && allow_runner {
             center.main_info(!exact_events).ok()
         } else {
             None
         };
-        // Before plugins are kicked: an overdue alarm raised here is theirs too.
         // When main just advanced with an empty queue and idle workdirs need
         // `spread`, let the spread runner's own `finish()` spawn `plugin run`
         // right after `spread` completes (while still initializing missing
         // event cursors synchronously here).
-        let defer_events = need_runner && workdir::kick_runner(center, main.as_ref());
+        let defer_events = need_runner
+            && allow_runner
+            && main
+                .as_ref()
+                .is_some_and(|info| workdir::kick_runner_with(center, info, queue_work));
         if need_events {
             plugin::kick(
                 center,

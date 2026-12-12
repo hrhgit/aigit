@@ -160,6 +160,7 @@ fn spread_main_checkout(
         if wd.state.catch_up_error.clear() {
             wd.state_dirty.set(true);
         }
+        let _ = super::done::close_if_done_at_main(center, wd, &main_now);
         let _ = wd.save_if_dirty();
         return Ok(true);
     }
