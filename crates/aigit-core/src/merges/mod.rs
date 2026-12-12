@@ -12,7 +12,7 @@ use crate::error::Result;
 use crate::git::{Merge, MergeAsk, MergePolicy};
 use crate::store::{Store, mark_stale, meta_get, meta_set, now, row, test_pause};
 use rusqlite::{Connection, params};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Where the key of the policy the remembered merges were made under is
@@ -25,6 +25,14 @@ const TOUCH_AFTER: i64 = 3600;
 /// Merges worked out are written this many at a time (`merge_batched`).
 const WRITE_EVERY: usize = 1024;
 
+/// A pairwise comparison needs paths only. Intermediate results and
+/// public answers must name trees that are still in the object store.
+#[derive(Clone, Copy)]
+pub(crate) enum MergeNeed {
+    Paths,
+    Tree,
+}
+
 /// Merges worked out during one conflict refresh, written in one SQLite
 /// write transaction at the end of each round instead of one write each.
 #[derive(Default)]
@@ -35,10 +43,12 @@ pub(crate) struct MergeBatch {
     written: usize,
 }
 
-const INSERT: &str =
-    "INSERT OR IGNORE INTO merges(rules, base, ours, theirs, tree, conflicts, time)
+const INSERT: &str = "INSERT INTO merges(rules, base, ours, theirs, tree, conflicts, time)
      SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
-     WHERE EXISTS (SELECT 1 FROM meta WHERE key='merge_rules' AND value=?1)";
+     WHERE EXISTS (SELECT 1 FROM meta WHERE key='merge_rules' AND value=?1)
+     ON CONFLICT(rules, base, ours, theirs) DO UPDATE
+       SET tree=excluded.tree, conflicts=excluded.conflicts, time=excluded.time
+     WHERE tree<>excluded.tree OR conflicts<>excluded.conflicts";
 const TOUCH: &str =
     "UPDATE merges SET time=?5 WHERE rules=?1 AND base=?2 AND ours=?3 AND theirs=?4";
 const LOOKUP: &str = "SELECT tree, conflicts, time FROM merges
@@ -99,21 +109,15 @@ impl Store {
     pub(crate) fn merge3(&self, base: &str, ours: &str, theirs: &str) -> Result<Merge> {
         let ask = MergeAsk::new(base, ours, theirs);
         let mut batch = MergeBatch::default();
-        self.merge_cached(std::slice::from_ref(&ask), &mut batch, true)
+        let answer = self
+            .merge_batched(std::slice::from_ref(&ask), &mut batch, MergeNeed::Tree)
             .into_iter()
             .next()
-            .unwrap_or_else(|| crate::error::err("git", "合并没有结果"))
-    }
-
-    /// Many merges at once, for a conflict refresh: what is remembered is
-    /// used, the rest is asked of git together (`Git::merge_many`) and kept
-    /// in `batch` for its write.
-    pub(crate) fn merge_batched(
-        &self,
-        asks: &[MergeAsk],
-        batch: &mut MergeBatch,
-    ) -> Vec<Result<Merge>> {
-        self.merge_cached(asks, batch, false)
+            .unwrap_or_else(|| crate::error::err("git", "合并没有结果"))?;
+        if !batch.pending.is_empty() || !batch.touched.is_empty() {
+            self.write(|db| batch.flush(db))?;
+        }
+        Ok(answer)
     }
 
     fn remembered(&self, key: &str, ask: &MergeAsk) -> Result<Option<(Merge, i64)>> {
@@ -129,13 +133,13 @@ impl Store {
         Ok(Some((Merge { tree, conflicts }, time)))
     }
 
-    /// Single cache lookup, touch renewal, and write-back path shared by
-    /// `merge3` and `merge_batched`.
-    fn merge_cached(
+    /// Look up cached merges, checking objects only when needed, then
+    /// ask Git for all misses together. The caller flushes the batch.
+    pub(crate) fn merge_batched(
         &self,
         asks: &[MergeAsk],
         batch: &mut MergeBatch,
-        flush_now: bool,
+        need: MergeNeed,
     ) -> Vec<Result<Merge>> {
         let mut out: Vec<Option<Result<Merge>>> = asks
             .iter()
@@ -157,19 +161,16 @@ impl Store {
                     .collect();
             }
         };
-        let missing = self.look_up_cache(&policy, asks, &mut out, batch);
-        let wanted: Vec<MergeAsk> = missing.iter().map(|&i| asks[i].clone()).collect();
+        self.look_up_cache(&policy, asks, &mut out, batch, need);
+        let mut unique = HashSet::new();
+        let wanted: Vec<_> = asks
+            .iter()
+            .zip(&out)
+            .filter(|(ask, result)| result.is_none() && unique.insert(*ask))
+            .map(|(ask, _)| ask.clone())
+            .collect();
         if !wanted.is_empty() {
             self.compute_and_record(&policy, asks, &wanted, &mut out, batch);
-        }
-        if flush_now
-            && (!batch.pending.is_empty() || !batch.touched.is_empty())
-            && let Err(e) = self.write(|db| batch.flush(db))
-        {
-            return asks
-                .iter()
-                .map(|_| Err(crate::error::Error::new(e.code, e.message.clone())))
-                .collect();
         }
         out.into_iter()
             .zip(asks)
@@ -192,40 +193,54 @@ impl Store {
         asks: &[MergeAsk],
         out: &mut [Option<Result<Merge>>],
         batch: &mut MergeBatch,
-    ) -> Vec<usize> {
-        let mut missing = vec![];
+        need: MergeNeed,
+    ) {
+        let mut hits = Vec::new();
         for (i, ask) in asks.iter().enumerate() {
             if out[i].is_some() {
                 continue;
             }
             let k = (policy.key.clone(), ask.clone());
-            if let Some(known) = batch.seen.get(&k) {
-                out[i] = Some(Ok(known.clone()));
-                continue;
-            }
-            if policy.clear {
+            let merged = if let Some(known) = batch.seen.get(&k) {
+                known.clone()
+            } else if policy.clear {
                 match self.remembered(&policy.key, ask) {
                     Ok(Some((merged, time))) => {
                         if now() - time > TOUCH_AFTER {
                             batch.touched.push(k.clone());
                         }
                         batch.seen.insert(k, merged.clone());
-                        out[i] = Some(Ok(merged));
-                        continue;
+                        merged
                     }
-                    Ok(None) => {}
+                    Ok(None) => continue,
                     Err(e) => {
                         out[i] = Some(Err(e));
                         continue;
                     }
                 }
+            } else {
+                continue;
+            };
+            if matches!(need, MergeNeed::Tree) {
+                hits.push((i, merged.tree.clone()));
             }
-            // The same merge asked twice in one round is worked out once.
-            if !missing.iter().any(|&j| asks[j] == *ask) {
-                missing.push(i);
+            out[i] = Some(Ok(merged));
+        }
+        if hits.is_empty() {
+            return;
+        }
+        let missing = self.git.missing_trees(hits.iter().map(|(_, t)| t.as_str()));
+        for (i, tree) in hits {
+            match &missing {
+                Ok(absent) if absent.contains(&tree) => {
+                    // Drop the in-memory hit too: record() will repair the row.
+                    batch.seen.remove(&(policy.key.clone(), asks[i].clone()));
+                    out[i] = None;
+                }
+                Ok(_) => {}
+                Err(e) => out[i] = Some(Err(crate::error::Error::new(e.code, e.message.clone()))),
             }
         }
-        missing
     }
 
     fn compute_and_record(

@@ -15,6 +15,11 @@ impl Inside {
         Some(self.find(name, Kind::Tree)?.id.to_string())
     }
 
+    /// A positive answer only: confirm uncertain or absent objects with Git.
+    pub(crate) fn has_tree(&self, id: &str) -> Option<()> {
+        self.object(id, Kind::Tree).map(|_| ())
+    }
+
     /// The resolved commit id and raw commit bytes `name` leads to, as git stores it.
     pub(crate) fn commit_raw(&self, name: &str) -> Option<(String, Vec<u8>)> {
         let found = self.find(name, Kind::Commit)?;

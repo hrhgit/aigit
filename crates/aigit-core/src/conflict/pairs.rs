@@ -6,6 +6,7 @@ use super::filter::{Footprint, candidate_pairs};
 use super::shape::{Context, Onto, Shape};
 use crate::error::Result;
 use crate::git::{Merge, MergeAsk};
+use crate::merges::MergeNeed;
 use std::collections::HashSet;
 
 /// One candidate pair and what it is merged against.
@@ -89,7 +90,9 @@ pub(super) fn eval_pairs(
         .iter()
         .map(|p| ask(&shapes[p.y], p.x_lands.as_ref().expect("ready")))
         .collect();
-    let first = cx.store.merge_batched(&first, &mut out.batch);
+    let first = cx
+        .store
+        .merge_batched(&first, &mut out.batch, MergeNeed::Paths);
 
     // Round 3: the other order, where the order can matter: different
     // bases, met main, `.gitattributes` changed, or a merge driver of
@@ -107,7 +110,9 @@ pub(super) fn eval_pairs(
             second.push(ask(&shapes[p.x], p.y_lands.as_ref().expect("ready")));
         }
     }
-    let second = cx.store.merge_batched(&second, &mut out.batch);
+    let second = cx
+        .store
+        .merge_batched(&second, &mut out.batch, MergeNeed::Paths);
     cx.store.write(|db| out.batch.flush(db))?;
 
     record(shapes, &ready, &first, &second_of, &second, out);

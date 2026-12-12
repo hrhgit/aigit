@@ -4,7 +4,7 @@
 use super::filter::{DirsIn, Footprint, MainDiff, attr_dir};
 use crate::error::Result;
 use crate::git::{DiffEntry, DiffKind, Merge, MergeAsk, MergePolicy};
-use crate::merges::{MergeBatch, effective_base};
+use crate::merges::{MergeBatch, MergeNeed, effective_base};
 use crate::publish::VersionSnap;
 use crate::store::Store;
 use std::collections::HashMap;
@@ -167,7 +167,7 @@ impl<'a> Context<'a> {
             .iter()
             .map(|&i| MergeAsk::new(&shapes[i].base_tree, &shapes[i].latest.tree, self.main_tree))
             .collect();
-        let answers = self.store.merge_batched(&asks, batch);
+        let answers = self.store.merge_batched(&asks, batch, MergeNeed::Tree);
         for (i, answer) in pick.into_iter().zip(answers) {
             let s = &mut shapes[i];
             let was_lazy = matches!(s.onto, Onto::Lazy);

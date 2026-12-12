@@ -123,3 +123,48 @@ fn trimmed_after_refresh_keeping_what_was_used() {
         0
     );
 }
+
+// A cached comparison outlives its (unreferenced) result tree. The very
+// first reader needing that tree must rebuild it, including when landing.
+#[test]
+fn pruned_result_is_recomputed_before_return_or_land() {
+    use serde_json::json;
+    let mut lab = Lab::new("merge-cache-pruned");
+    lab.env.push(("AIGIT_NO_RUNNER".into(), "1".into()));
+    lab.no_follow();
+    let repo = lab.repo();
+    let base = lab.main();
+    let edited = |line, text: &str, id| {
+        let contents = LINES.replacen(line, text, 1);
+        make_commit(&lab, &repo, &base, id, &[("f.txt", Some(&contents))])
+    };
+    let peer = edited("1\n", "one\n", C3);
+    let ours = edited("10\n", "ten\n", C1);
+    lab.git(&repo, &["update-ref", "refs/aigit/main", &peer]);
+    publish_raw(&lab, C1, &ours);
+    let merge = || {
+        let r = lab.request(json!({"op":"merge", "base":base, "tree":ours}));
+        assert_eq!(r.code, 0, "{}", r.out);
+        r.json["tree"].as_str().unwrap().to_owned()
+    };
+    let tree = merge();
+    let present = || lab.git_code(&repo, &["cat-file", "-e", &tree]).0 == 0;
+    let prune = || {
+        assert!(present());
+        lab.git(&repo, &["prune", "--expire=now"]);
+        assert!(!present());
+    };
+    prune();
+    assert_eq!(merge(), tree);
+    assert!(present(), "merge returned an absent tree");
+    assert_eq!(merge(), tree);
+    prune();
+    let r = lab.request(json!({"op":"enqueue","change":C1,"version":ours}));
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(
+        lab.git(&repo, &["rev-parse", "refs/aigit/main^{tree}"]),
+        tree
+    );
+    let file = lab.git(&repo, &["show", "refs/aigit/main:f.txt"]);
+    assert!(file.starts_with("one\n") && file.ends_with("ten"), "{file}");
+}

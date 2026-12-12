@@ -83,6 +83,49 @@ impl Git {
         Ok(tree.unwrap_or_default())
     }
 
+    /// Merge result trees can be collected between requests. Do not use
+    /// cached rev-parse answers. Confirm uncertain headers in one batch.
+    pub(crate) fn missing_trees<'a>(
+        &self,
+        trees: impl IntoIterator<Item = &'a str>,
+    ) -> Result<HashSet<String>> {
+        let mut missing = HashSet::new();
+        let mut query = String::new();
+        for tree in trees.into_iter().collect::<HashSet<_>>() {
+            if !is_id(tree) {
+                return err("git", "合并缓存里的树号不完整");
+            }
+            if self.inside(|lib| lib.has_tree(tree)).is_none() {
+                query.push_str(tree);
+                query.push('\n');
+            }
+        }
+        if query.is_empty() {
+            return Ok(missing);
+        }
+        let args = ["cat-file", "--batch-check=%(objectname) %(objecttype)"];
+        let out = self.exec(&args, &[], Some(&query))?;
+        if out.code != 0 {
+            return err("git", format!("核对合并树失败：{}", out.stderr.trim()));
+        }
+        let mut lines = out.stdout.lines();
+        for id in query.lines() {
+            match lines.next().and_then(|line| line.split_once(' ')) {
+                Some((got, "tree")) if got == id => {}
+                Some((got, "missing")) if got == id => {
+                    // A read error (e.g. permission denied) can look like
+                    // a missing object on stdout. Do not hide the error.
+                    if !out.stderr.trim().is_empty() {
+                        return err("git", format!("核对合并树失败：{}", out.stderr.trim()));
+                    }
+                    missing.insert(id.to_string());
+                }
+                _ => return err("git", format!("无法核对合并树 {id}")),
+            }
+        }
+        Ok(missing)
+    }
+
     /// Which of `paths` exist as non-tree entries in the tree of `rev`.
     /// Checks only the asked paths rather than walking the whole tree.
     pub fn tree_paths_present(&self, rev: &str, paths: &[&str]) -> Result<BTreeSet<String>> {
