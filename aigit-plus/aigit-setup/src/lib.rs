@@ -9,6 +9,7 @@ pub mod generated;
 pub mod hosts;
 pub mod notices;
 pub mod on_event;
+mod parallel;
 pub mod plan;
 mod plan_steps;
 pub mod platform;

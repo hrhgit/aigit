@@ -3,9 +3,10 @@
 use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
 use crate::generated;
-use crate::hosts::{self, HostInspection};
+use crate::hosts::{self, Host, HostInspection, HostReport};
 use crate::notices;
 use crate::on_event;
+use crate::parallel::map_parallel;
 use crate::plan_steps::{
     add_host_install_steps, append_stale_steps, make_config_step, make_dir_hook_step,
     make_exclude_step, make_generated_step, make_init_step, make_plugin_install_step,
@@ -14,6 +15,7 @@ use crate::plugins;
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
+use serde_json::Value;
 use std::path::PathBuf;
 
 /// `aigit setup` 的参数。
@@ -52,6 +54,19 @@ pub(crate) struct PlannedStep {
     pub(crate) disclose_global: bool,
 }
 
+struct SetupPlan {
+    steps: Vec<PlannedStep>,
+    workdirs: Vec<PathBuf>,
+    host_scan: Vec<HostReport>,
+    test_status: Option<Value>,
+}
+
+#[derive(Default)]
+struct ExecutionEffects {
+    touched_hosts: Vec<(Host, Option<PathBuf>)>,
+    recheck_test: bool,
+}
+
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup`。
 pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunReport> {
     let mut ctx = RepoContext::inspect(&opts.start)?;
@@ -68,37 +83,74 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
         RunMode::Setup
     };
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
-    let plan = build_setup_plan(&ctx, &resolved, opts)?;
+    let mut built = build_setup_plan(&ctx, &resolved, opts)?;
 
     if opts.dry_run {
-        finish_dry_run(&mut report, plan);
-        attach_post_notices(&ctx, &resolved, opts.global, false, &mut report);
+        finish_dry_run(&mut report, built.steps);
+        attach_post_notices(
+            &ctx,
+            &resolved,
+            opts.global,
+            false,
+            &built.workdirs,
+            &mut built.host_scan,
+            built.test_status.as_ref(),
+            &ExecutionEffects::default(),
+            &mut report,
+        );
         return Ok(report);
     }
-    execute_setup_plan(&mut ctx, &resolved, opts, plan, &mut report, emit);
-    attach_post_notices(&ctx, &resolved, opts.global, true, &mut report);
+    let effects = execute_setup_plan(&mut ctx, &resolved, opts, built.steps, &mut report, emit);
+    attach_post_notices(
+        &ctx,
+        &resolved,
+        opts.global,
+        true,
+        &built.workdirs,
+        &mut built.host_scan,
+        built.test_status.as_ref(),
+        &effects,
+        &mut report,
+    );
     Ok(report)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_post_notices(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
     global: bool,
     query_test: bool,
+    workdirs: &[PathBuf],
+    host_scan: &mut [HostReport],
+    cached_test_status: Option<&Value>,
+    effects: &ExecutionEffects,
     report: &mut RunReport,
 ) {
     if cfg.plugins.contains(&Plugin::Agent) {
-        let workdirs = repo::list_workdirs(ctx);
-        report.host_summary = Some(notices::summarize_hosts(
-            &workdirs,
-            &cfg.dsh_profiles,
-            global,
+        if !effects.touched_hosts.is_empty() {
+            hosts::refresh_touched(
+                host_scan,
+                workdirs,
+                ctx.project_dir(),
+                &cfg.dsh_profiles,
+                global,
+                &effects.touched_hosts,
+            );
+        }
+        report.host_summary = Some(notices::summarize_hosts_from_scan(
+            host_scan, workdirs, global,
         ));
     }
     if query_test && report.ok && cfg.plugins.contains(&Plugin::Test) {
-        let test_st = plugins::query_plugin_status(ctx, Plugin::Test);
-        if let Some(notice) = notices::unconfigured_test_notice(test_st.as_ref(), ctx.project_dir())
-        {
+        let fresh;
+        let test_st = if !effects.recheck_test && cached_test_status.is_some() {
+            cached_test_status
+        } else {
+            fresh = plugins::query_plugin_status(ctx, Plugin::Test);
+            fresh.as_ref()
+        };
+        if let Some(notice) = notices::unconfigured_test_notice(test_st, ctx.project_dir()) {
             report.notices.push(notice);
         }
     }
@@ -108,7 +160,7 @@ fn build_setup_plan(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
     opts: &SetupOpts,
-) -> Result<Vec<PlannedStep>> {
+) -> Result<SetupPlan> {
     let mut steps = Vec::new();
     let center = repo::inspect_center(ctx);
     steps.push(make_init_step(&center, opts.main_branch.as_deref()));
@@ -116,11 +168,19 @@ fn build_setup_plan(
 
     append_stale_steps(ctx, cfg, &mut steps)?;
 
-    for &plugin in &cfg.plugins {
-        let insp = plugins::inspect_plugin(ctx, plugin)?;
+    let inspected: Vec<Result<plugins::PluginInspection>> =
+        map_parallel(&cfg.plugins, |&plugin| plugins::inspect_plugin(ctx, plugin));
+    let mut test_status: Option<Value> = None;
+    for item in inspected {
+        let insp = item?;
+        if insp.plugin == Plugin::Test {
+            test_status = insp.status.clone();
+        }
         steps.push(make_plugin_install_step(&insp));
     }
 
+    let mut workdirs = Vec::new();
+    let mut host_scan = Vec::new();
     if cfg.plugins.contains(&Plugin::Agent) {
         if !ctx.bare {
             steps.push(make_dir_hook_step(ctx)?);
@@ -128,15 +188,27 @@ fn build_setup_plan(
                 steps.push(make_exclude_step(ctx)?);
             }
         }
-        add_host_install_steps(ctx, cfg, opts.global, &mut steps);
+        workdirs = repo::list_workdirs(ctx);
+        host_scan = hosts::scan_all(
+            &workdirs,
+            ctx.project_dir(),
+            &cfg.dsh_profiles,
+            !opts.global,
+        );
+        add_host_install_steps(ctx, &workdirs, &host_scan, opts.global, &mut steps);
         if !ctx.bare
             && !opts.global
-            && let Some(step) = make_generated_step(ctx, cfg)?
+            && let Some(step) = make_generated_step(ctx, cfg, &host_scan)?
         {
             steps.push(step);
         }
     }
-    Ok(steps)
+    Ok(SetupPlan {
+        steps,
+        workdirs,
+        host_scan,
+        test_status,
+    })
 }
 
 fn finish_dry_run(report: &mut RunReport, plan: Vec<PlannedStep>) {
@@ -163,8 +235,9 @@ fn execute_setup_plan(
     plan: Vec<PlannedStep>,
     report: &mut RunReport,
     emit: &mut dyn FnMut(&str),
-) {
+) -> ExecutionEffects {
     let mut stopped = false;
+    let mut effects = ExecutionEffects::default();
     for planned in plan {
         let mut rec = planned.record;
         if stopped {
@@ -182,6 +255,20 @@ fn execute_setup_plan(
                 rec.target,
                 rec.affects.join("、")
             ));
+        }
+        match &action {
+            Action::Init { .. } | Action::InstallPlugin(Plugin::Test) => {
+                effects.recheck_test = true;
+            }
+            Action::InstallHost { insp, target_dir } => {
+                effects.touched_hosts.push((
+                    insp.host,
+                    target_dir
+                        .clone()
+                        .or_else(|| ctx.project_dir().map(PathBuf::from)),
+                ));
+            }
+            _ => {}
         }
         match run_one_action(ctx, cfg, opts, action) {
             Ok((changed, note)) => {
@@ -205,6 +292,7 @@ fn execute_setup_plan(
         }
         report.steps.push(rec);
     }
+    effects
 }
 
 fn run_one_action(

@@ -4,7 +4,7 @@ use crate::Result;
 use crate::config::{Plugin, ResolvedConfig};
 use crate::exclude;
 use crate::generated;
-use crate::hosts::{self, Host, HostInspection};
+use crate::hosts::{self, HostInspection, HostReport};
 use crate::on_event;
 use crate::plan::{Action, PlannedStep};
 use crate::plugins::{self, PluginInspection};
@@ -167,9 +167,9 @@ pub(crate) fn make_exclude_step(ctx: &RepoContext) -> Result<PlannedStep> {
 pub(crate) fn make_generated_step(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
+    scan: &[HostReport],
 ) -> Result<Option<PlannedStep>> {
-    let desired =
-        generated::desired_patterns_for_setup(ctx, &cfg.plugins, &cfg.dsh_profiles, false);
+    let desired = generated::desired_patterns_from_scan(ctx, &cfg.plugins, scan, false);
     if desired.is_empty() {
         return Ok(None);
     }
@@ -355,34 +355,33 @@ pub(crate) fn make_plugin_install_step(insp: &PluginInspection) -> PlannedStep {
 
 pub(crate) fn add_host_install_steps(
     ctx: &RepoContext,
-    cfg: &ResolvedConfig,
+    workdirs: &[PathBuf],
+    scan: &[HostReport],
     global: bool,
     steps: &mut Vec<PlannedStep>,
 ) {
-    let workdirs = repo::list_workdirs(ctx);
-    for host in Host::ALL {
+    let labels = hosts::dir_labels(workdirs);
+    for report in scan {
+        let Some(probed) = &report.probe else {
+            continue;
+        };
+        let host = report.host;
         if global || !host.supports_project() || workdirs.len() <= 1 {
             let dir = workdirs.first().map(PathBuf::as_path).or(ctx.project_dir());
-            if let Some(insp) = hosts::inspect_one(host, dir, &cfg.dsh_profiles) {
-                let id = format!("host:{}", host.as_str());
-                let target = host.as_str().to_string();
-                steps.push(make_host_install_step(
-                    ctx,
-                    insp,
-                    dir.map(PathBuf::from),
-                    id,
-                    target,
-                    global,
-                ));
-            }
+            let id = format!("host:{}", host.as_str());
+            let target = host.as_str().to_string();
+            steps.push(make_host_install_step(
+                ctx,
+                probed.single.clone(),
+                dir.map(PathBuf::from),
+                id,
+                target,
+                global,
+            ));
             continue;
         }
-        for (idx, dir) in workdirs.iter().enumerate() {
-            let Some(insp) = hosts::inspect_one(host, Some(dir.as_path()), &cfg.dsh_profiles)
-            else {
-                break;
-            };
-            let label = hosts::dir_label(dir, &workdirs);
+        for ((idx, dir), insp) in workdirs.iter().enumerate().zip(probed.per_dir.iter()) {
+            let label = &labels[idx];
             let (id, target) = if idx == 0 {
                 (format!("host:{}", host.as_str()), host.as_str().to_string())
             } else {
@@ -393,7 +392,7 @@ pub(crate) fn add_host_install_steps(
             };
             steps.push(make_host_install_step(
                 ctx,
-                insp,
+                insp.clone(),
                 Some(dir.clone()),
                 id,
                 target,

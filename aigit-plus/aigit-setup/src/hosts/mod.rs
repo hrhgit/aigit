@@ -1,9 +1,12 @@
 //! Agent 宿主（`claude`、`codex`、`agy`、`dsh`）的探测、插件包定位、安装、检查和卸载。
 
 pub mod agy;
+pub mod batch;
 pub mod claude;
 pub mod codex;
 pub mod dsh;
+
+pub use batch::{HostProbed, HostReport, refresh_touched, scan_all};
 
 use crate::{Error, Result, platform};
 use aigit_plugin_kit::{aigit, git};
@@ -289,6 +292,34 @@ pub fn dir_label(dir: &Path, all: &[PathBuf]) -> String {
         }
     }
     dir.display().to_string()
+}
+
+/// 批量计算与 `dirs` 一一对应的简短标签（O(N)，避免对每个目录重复遍历 `dirs`）。
+pub fn dir_labels(dirs: &[PathBuf]) -> Vec<String> {
+    let mut counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::with_capacity(dirs.len());
+    for dir in dirs {
+        if let Some(name) = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+        {
+            *counts.entry(name).or_insert(0) += 1;
+        }
+    }
+    dirs.iter()
+        .map(|dir| {
+            if let Some(name) = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                && counts.get(&name).copied().unwrap_or(0) <= 1
+            {
+                return name;
+            }
+            dir.display().to_string()
+        })
+        .collect()
 }
 
 /// 安装一个宿主的 hook。返回是否实际产生改动及可选附注。

@@ -1,7 +1,6 @@
 //! 宿主汇总一行总结与 `aigit-test` 未配测试命令的提示（`setup` 与 `--check` 共用）。
 
-use crate::hosts::{self, Host};
-use crate::platform;
+use crate::hosts::{self, Host, HostReport};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -16,19 +15,22 @@ pub struct HostSummary {
     pub codex_needs_trust: bool,
 }
 
-/// 按当前磁盘上的实际状态汇总四家宿主（供 `setup` 结束与 `--check` 共用）。
-pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bool) -> HostSummary {
+/// 从已完成的批量宿主扫描结果汇总四家宿主（纯内存计算，不再起子进程）。
+pub fn summarize_hosts_from_scan(
+    scan: &[HostReport],
+    workdirs: &[PathBuf],
+    global: bool,
+) -> HostSummary {
     let mut summary = HostSummary::default();
-    for host in Host::ALL {
+    for report in scan {
+        let host = report.host;
         let name = host.as_str().to_string();
-        if platform::find_program(host.as_str()).is_none() {
+        let Some(probed) = &report.probe else {
             summary.not_found.push(name);
             continue;
-        }
+        };
         if !global && !host.supports_project() {
-            let insp =
-                hosts::inspect_one(host, workdirs.first().map(PathBuf::as_path), dsh_profiles);
-            if insp.is_some_and(|i| i.is_ready(true)) {
+            if probed.single.is_ready(true) {
                 if host == Host::Codex {
                     summary.codex_needs_trust = true;
                 }
@@ -39,9 +41,7 @@ pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bo
             continue;
         }
         if global {
-            let insp =
-                hosts::inspect_one(host, workdirs.first().map(PathBuf::as_path), dsh_profiles);
-            if insp.is_some_and(|i| i.is_ready(true)) {
+            if probed.single.is_ready(true) {
                 if host == Host::Codex {
                     summary.codex_needs_trust = true;
                 }
@@ -51,19 +51,15 @@ pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bo
             }
             continue;
         }
-        // 支持项目级的宿主（claude、agy），逐个目录检查是否都已就绪。
         if workdirs.is_empty() {
-            let insp = hosts::inspect_one(host, None, dsh_profiles);
-            if insp.is_some_and(|i| i.is_ready(true)) {
+            if probed.single.is_ready(true) {
                 summary.connected.push(name);
             } else {
                 summary.incomplete.push(name);
             }
         } else {
-            let all_ready = workdirs.iter().all(|dir| {
-                hosts::inspect_one(host, Some(dir.as_path()), dsh_profiles)
-                    .is_some_and(|i| i.is_ready(false))
-            });
+            let all_ready = probed.per_dir.len() == workdirs.len()
+                && probed.per_dir.iter().all(|i| i.is_ready(false));
             if all_ready {
                 summary.connected.push(name);
             } else {
@@ -72,6 +68,17 @@ pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bo
         }
     }
     summary
+}
+
+/// 按当前磁盘上的实际状态汇总四家宿主（供 `setup` 结束与 `--check` 共用）。
+pub fn summarize_hosts(workdirs: &[PathBuf], dsh_profiles: &[String], global: bool) -> HostSummary {
+    let scan = hosts::scan_all(
+        workdirs,
+        workdirs.first().map(PathBuf::as_path),
+        dsh_profiles,
+        !global,
+    );
+    summarize_hosts_from_scan(&scan, workdirs, global)
 }
 
 /// 渲染成一行简洁中文宿主汇总（接上了哪几家、哪几家未接全、哪几家要 `--global`、哪几家本机没有；

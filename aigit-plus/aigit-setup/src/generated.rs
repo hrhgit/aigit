@@ -4,7 +4,7 @@
 //! 条目记在 `aigit-setup.generated` 里；`--remove` 时只撤自己加过的那几条，不动用户或别的工具写的。
 
 use crate::config::Plugin;
-use crate::hosts::{self, Host};
+use crate::hosts::{self, HostReport};
 use crate::repo::{self, RepoContext};
 use crate::{Result, err};
 use aigit_plugin_kit::git::Git;
@@ -41,6 +41,39 @@ pub fn same_pattern(a: &str, b: &str) -> bool {
     a.trim().trim_start_matches('/') == b.trim().trim_start_matches('/')
 }
 
+/// 从已完成的宿主扫描结果算出本次 `aigit setup` 需要写进 `aigit.generated` 的条目（不再重查宿主）。
+pub fn desired_patterns_from_scan(
+    ctx: &RepoContext,
+    plugins: &[Plugin],
+    scan: &[HostReport],
+    global: bool,
+) -> Vec<String> {
+    if global || ctx.bare || !plugins.contains(&Plugin::Agent) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for report in scan {
+        let Some(pat) = report.host.generated_pattern() else {
+            continue;
+        };
+        let Some(probed) = &report.probe else {
+            continue;
+        };
+        let needs_project = if !probed.per_dir.is_empty() {
+            probed
+                .per_dir
+                .iter()
+                .any(|insp| insp.project_installed || !insp.is_ready(false))
+        } else {
+            probed.single.project_installed || !probed.single.is_ready(false)
+        };
+        if needs_project && !out.iter().any(|p: &String| same_pattern(p, pat)) {
+            out.push(pat.to_string());
+        }
+    }
+    out
+}
+
 /// 算出本次 `aigit setup` 需要写进 `aigit.generated` 的项目级宿主 hook 条目。
 pub fn desired_patterns_for_setup(
     ctx: &RepoContext,
@@ -52,25 +85,8 @@ pub fn desired_patterns_for_setup(
         return Vec::new();
     }
     let workdirs = repo::list_workdirs(ctx);
-    let mut out = Vec::new();
-    for host in Host::ALL {
-        let Some(pat) = host.generated_pattern() else {
-            continue;
-        };
-        let needs_project = if workdirs.is_empty() {
-            hosts::inspect_one(host, ctx.project_dir(), dsh_profiles)
-                .is_some_and(|insp| insp.project_installed || !insp.is_ready(false))
-        } else {
-            workdirs.iter().any(|dir| {
-                hosts::inspect_one(host, Some(dir.as_path()), dsh_profiles)
-                    .is_some_and(|insp| insp.project_installed || !insp.is_ready(false))
-            })
-        };
-        if needs_project && !out.iter().any(|p: &String| same_pattern(p, pat)) {
-            out.push(pat.to_string());
-        }
-    }
-    out
+    let scan = hosts::scan_all(&workdirs, ctx.project_dir(), dsh_profiles, true);
+    desired_patterns_from_scan(ctx, plugins, &scan, global)
 }
 
 /// 读取当前 `aigit-setup.generated` 中由本程序写入的条目。

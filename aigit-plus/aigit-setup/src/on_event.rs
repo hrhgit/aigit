@@ -181,12 +181,23 @@ pub fn run_on_event(start: &Path) -> Result<()> {
 
     let mut failures = Vec::new();
     let mut generated_patterns: Vec<String> = Vec::new();
-    for dir_path in &dirs {
-        let detected = hosts::detect_all(Some(dir_path), &resolved.dsh_profiles);
-        for insp in detected {
-            if !insp.host.supports_project() {
+    let scan = hosts::scan_all(
+        &dirs,
+        dirs.first().map(PathBuf::as_path),
+        &resolved.dsh_profiles,
+        true,
+    );
+    for (idx, dir_path) in dirs.iter().enumerate() {
+        for report in &scan {
+            let Some(probed) = &report.probe else {
+                continue;
+            };
+            if !report.host.supports_project() {
                 continue;
             }
+            let Some(insp) = probed.per_dir.get(idx) else {
+                continue;
+            };
             let host_name = insp.host.as_str();
             if insp.is_ready(false) {
                 if insp.project_installed
@@ -200,7 +211,7 @@ pub fn run_on_event(start: &Path) -> Result<()> {
                 clear_alarm(&git.data_dir, dir_path, host_name);
                 continue;
             }
-            match hosts::install_host(&insp, Some(dir_path), dir_path, false) {
+            match hosts::install_host(insp, Some(dir_path), dir_path, false) {
                 Ok(_) => {
                     if let Some(pat) = insp.host.generated_pattern()
                         && !generated_patterns

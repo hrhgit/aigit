@@ -14,36 +14,33 @@ pub(crate) fn add_host_remove_steps(
     steps: &mut Vec<PlannedRemove>,
 ) {
     let workdirs = repo::list_workdirs(ctx);
+    let labels = hosts::dir_labels(&workdirs);
+    let scan = hosts::scan_all(&workdirs, ctx.project_dir(), &cfg.dsh_profiles, true);
     let mut saw_agy = false;
-    for host in Host::ALL {
+    for report in &scan {
+        let Some(probed) = &report.probe else {
+            continue;
+        };
+        let host = report.host;
+        if host == Host::Agy {
+            saw_agy = true;
+        }
         if global || !host.supports_project() || workdirs.len() <= 1 {
             let dir = workdirs.first().map(PathBuf::as_path).or(ctx.project_dir());
-            if let Some(insp) = hosts::inspect_one(host, dir, &cfg.dsh_profiles) {
-                if host == Host::Agy {
-                    saw_agy = true;
-                }
-                steps.push(make_host_remove_step(
-                    insp,
-                    dir.map(PathBuf::from),
-                    format!("host:{}", host.as_str()),
-                    host.as_str().to_string(),
-                    global,
-                ));
-            }
+            steps.push(make_host_remove_step(
+                probed.single.clone(),
+                dir.map(PathBuf::from),
+                format!("host:{}", host.as_str()),
+                host.as_str().to_string(),
+                global,
+            ));
             if global && host.supports_project() {
-                add_project_host_removes(host, &workdirs, &cfg.dsh_profiles, steps);
+                add_project_host_removes(host, &workdirs, &labels, &probed.per_dir, steps);
             }
             continue;
         }
-        for (idx, dir) in workdirs.iter().enumerate() {
-            let Some(insp) = hosts::inspect_one(host, Some(dir.as_path()), &cfg.dsh_profiles)
-            else {
-                break;
-            };
-            if host == Host::Agy {
-                saw_agy = true;
-            }
-            let label = hosts::dir_label(dir, &workdirs);
+        for ((idx, dir), insp) in workdirs.iter().enumerate().zip(probed.per_dir.iter()) {
+            let label = &labels[idx];
             let (id, target) = if idx == 0 {
                 (format!("host:{}", host.as_str()), host.as_str().to_string())
             } else {
@@ -53,7 +50,7 @@ pub(crate) fn add_host_remove_steps(
                 )
             };
             steps.push(make_host_remove_step(
-                insp,
+                insp.clone(),
                 Some(dir.clone()),
                 id,
                 target,
@@ -64,7 +61,7 @@ pub(crate) fn add_host_remove_steps(
     if !saw_agy {
         for (idx, dir) in workdirs.iter().enumerate() {
             if hosts::has_orphan_agy_project(Some(dir.as_path())) {
-                let label = hosts::dir_label(dir, &workdirs);
+                let label = &labels[idx];
                 let (id, target) = if idx == 0 {
                     ("host:agy".to_string(), "agy".to_string())
                 } else {
@@ -80,17 +77,15 @@ pub(crate) fn add_host_remove_steps(
 fn add_project_host_removes(
     host: Host,
     workdirs: &[PathBuf],
-    dsh_profiles: &[String],
+    labels: &[String],
+    per_dir: &[HostInspection],
     steps: &mut Vec<PlannedRemove>,
 ) {
-    for dir in workdirs {
-        let Some(insp) = hosts::inspect_one(host, Some(dir.as_path()), dsh_profiles) else {
-            break;
-        };
+    for ((idx, dir), insp) in workdirs.iter().enumerate().zip(per_dir.iter()) {
         if !insp.project_installed {
             continue;
         }
-        let label = hosts::dir_label(dir, workdirs);
+        let label = &labels[idx];
         let (id, target) = if workdirs.len() <= 1 {
             (
                 format!("host:{}:project", host.as_str()),
@@ -103,7 +98,7 @@ fn add_project_host_removes(
             )
         };
         steps.push(make_host_remove_step(
-            insp,
+            insp.clone(),
             Some(dir.clone()),
             id,
             target,

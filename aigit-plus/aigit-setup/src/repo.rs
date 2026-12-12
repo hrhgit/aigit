@@ -5,6 +5,7 @@ use aigit_plugin_kit::aigit;
 use aigit_plugin_kit::git::{self, Git};
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -249,12 +250,13 @@ pub fn find_aigit_on_path() -> Option<PathBuf> {
 /// 列出的所有仍存在的本机目录，按真实路径去重并保持顺序。
 pub fn list_workdirs(ctx: &RepoContext) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push_unique = |p: PathBuf| {
-        if p.is_dir()
-            && !dirs
-                .iter()
-                .any(|existing| platform::same_path(existing, &p))
-        {
+        if !p.is_dir() {
+            return;
+        }
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
             dirs.push(p);
         }
     };

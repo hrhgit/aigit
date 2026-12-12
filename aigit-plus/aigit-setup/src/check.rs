@@ -4,9 +4,10 @@
 use crate::Result;
 use crate::config::{self, Plugin, Role, SavedConfig};
 use crate::generated::{self, GeneratedCheck};
-use crate::hosts::{self, Host, HostInspection};
+use crate::hosts::{self, HostInspection, HostProbed};
 use crate::notices::{self, HostSummary};
 use crate::on_event;
+use crate::parallel::map_parallel;
 use crate::plugins::{self, PluginInspection};
 use crate::repo::{self, CenterState, RepoContext};
 use serde::Serialize;
@@ -174,15 +175,20 @@ fn check_plugins(
     resolved: &config::ResolvedConfig,
     problems: &mut Vec<String>,
 ) -> Result<(Vec<PluginCheck>, Vec<ProgramVersion>, Option<Value>)> {
-    let mut plugin_checks = Vec::new();
-    let mut plugin_versions = Vec::new();
+    let probed: Vec<Result<(PluginInspection, ProgramVersion)>> =
+        map_parallel(&resolved.plugins, |&plugin| {
+            let insp = plugins::inspect_plugin(ctx, plugin)?;
+            let ver = probe_binary_version(plugin.program_name(), insp.path.as_deref());
+            Ok((insp, ver))
+        });
+    let mut plugin_checks = Vec::with_capacity(probed.len());
+    let mut plugin_versions = Vec::with_capacity(probed.len());
     let mut test_status: Option<Value> = None;
-    for &plugin in &resolved.plugins {
-        let insp = plugins::inspect_plugin(ctx, plugin)?;
-        if plugin == Plugin::Test {
+    for item in probed {
+        let (insp, ver) = item?;
+        if insp.plugin == Plugin::Test {
             test_status = insp.status.clone();
         }
-        let ver = probe_binary_version(plugin.program_name(), insp.path.as_deref());
         let check = build_plugin_check(&insp, &ver);
         if !check.ok
             && let Some(p) = &check.problem
@@ -227,27 +233,33 @@ fn check_hosts_and_dir_hook(
         None
     };
     let workdirs = repo::list_workdirs(ctx);
+    let scan = hosts::scan_all(
+        &workdirs,
+        ctx.project_dir(),
+        &resolved.dsh_profiles,
+        !global,
+    );
     let mut host_checks = Vec::new();
     let mut expected_generated: Vec<String> = Vec::new();
-    for host in Host::ALL {
-        if let Some((hc, has_project)) =
-            check_one_host(host, &workdirs, &resolved.dsh_profiles, global)
+    for report in &scan {
+        let Some(probed) = &report.probe else {
+            continue;
+        };
+        let (hc, has_project) = check_one_host_from_probe(probed, &workdirs, global);
+        if has_project
+            && let Some(pat) = report.host.generated_pattern()
+            && !expected_generated
+                .iter()
+                .any(|p| generated::same_pattern(p, pat))
         {
-            if has_project
-                && let Some(pat) = host.generated_pattern()
-                && !expected_generated
-                    .iter()
-                    .any(|p| generated::same_pattern(p, pat))
-            {
-                expected_generated.push(pat.to_string());
-            }
-            if !hc.ok
-                && let Some(p) = &hc.problem
-            {
-                problems.push(format!("宿主 {}：{p}", hc.name));
-            }
-            host_checks.push(hc);
+            expected_generated.push(pat.to_string());
         }
+        if !hc.ok
+            && let Some(p) = &hc.problem
+        {
+            problems.push(format!("宿主 {}：{p}", hc.name));
+        }
+        host_checks.push(hc);
     }
     if !global
         && !ctx.bare
@@ -276,11 +288,7 @@ fn check_hosts_and_dir_hook(
     } else {
         None
     };
-    let host_summary = Some(notices::summarize_hosts(
-        &workdirs,
-        &resolved.dsh_profiles,
-        global,
-    ));
+    let host_summary = Some(notices::summarize_hosts_from_scan(&scan, &workdirs, global));
     Ok((
         host_checks,
         dir_hook_registered,
@@ -289,27 +297,24 @@ fn check_hosts_and_dir_hook(
     ))
 }
 
-fn check_one_host(
-    host: Host,
+fn check_one_host_from_probe(
+    probed: &HostProbed,
     workdirs: &[PathBuf],
-    dsh_profiles: &[String],
     global: bool,
-) -> Option<(HostCheck, bool)> {
+) -> (HostCheck, bool) {
+    let host = probed.single.host;
     if global || !host.supports_project() || workdirs.is_empty() {
-        let insp = hosts::inspect_one(host, workdirs.first().map(PathBuf::as_path), dsh_profiles)?;
-        let has_project = !global && insp.project_installed;
-        return Some((
-            build_host_check(&insp, global, Vec::new(), Vec::new()),
+        let has_project = !global && probed.single.project_installed;
+        return (
+            build_host_check(&probed.single, global, Vec::new(), Vec::new()),
             has_project,
-        ));
+        );
     }
-    let mut dirs = Vec::new();
+    let mut dirs = Vec::with_capacity(workdirs.len());
     let mut missing = Vec::new();
     let mut outdated_dirs = Vec::new();
-    let mut first_insp: Option<HostInspection> = None;
     let mut any_project = false;
-    for dir in workdirs {
-        let insp = hosts::inspect_one(host, Some(dir.as_path()), dsh_profiles)?;
+    for (dir, insp) in workdirs.iter().zip(&probed.per_dir) {
         any_project |= insp.project_installed;
         let ready = insp.is_ready(false);
         let dir_str = dir.display().to_string();
@@ -326,18 +331,15 @@ fn check_one_host(
             outdated: insp.project_outdated,
             ok: ready,
         });
-        if first_insp.is_none() {
-            first_insp = Some(insp);
-        }
     }
-    let insp = first_insp?;
+    let insp = &probed.per_dir[0];
     let mut missing_all = missing.clone();
     missing_all.extend(outdated_dirs.iter().cloned());
     if workdirs.len() == 1 {
-        return Some((
-            build_host_check(&insp, false, dirs, missing_all),
+        return (
+            build_host_check(insp, false, dirs, missing_all),
             any_project,
-        ));
+        );
     }
     let all_ok = missing_all.is_empty();
     let scope = if all_ok {
@@ -359,7 +361,7 @@ fn check_one_host(
         }
         (Some(parts.join("；")), Some("运行 aigit setup 补齐".into()))
     };
-    Some((
+    (
         HostCheck {
             name: insp.host.as_str().into(),
             program: insp.program.display().to_string(),
@@ -375,7 +377,7 @@ fn check_one_host(
             missing_dirs: missing_all,
         },
         any_project,
-    ))
+    )
 }
 
 fn build_plugin_check(insp: &PluginInspection, ver: &ProgramVersion) -> PluginCheck {

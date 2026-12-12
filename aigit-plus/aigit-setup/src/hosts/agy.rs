@@ -21,52 +21,94 @@ fn global_plugins_dir() -> Option<PathBuf> {
     platform::home_dir().map(|h| h.join(".gemini").join("config").join("plugins"))
 }
 
+/// 跨多个工作目录共享的 `agy` 一次性只读探测结果：
+/// 全局插件列表（`agy plugin list --json`）与源插件包内容各只读一次。
+pub(crate) struct AgyGlobal {
+    program: PathBuf,
+    package: Option<PathBuf>,
+    searched_packages: Vec<PathBuf>,
+    package_files: Option<BTreeMap<PathBuf, Vec<u8>>>,
+    global_installed: bool,
+    global_disabled: bool,
+    affects_global: Vec<String>,
+}
+
+impl AgyGlobal {
+    pub(crate) fn probe(
+        program: PathBuf,
+        package: Option<PathBuf>,
+        searched_packages: Vec<PathBuf>,
+        cwd: Option<&Path>,
+    ) -> Self {
+        let global_root = global_plugins_dir();
+        let (global_installed, global_disabled) = match &global_root {
+            Some(dir) if dir.exists() => query_global(&program, dir, cwd),
+            _ => (false, false),
+        };
+        let affects_global = match &global_root {
+            Some(d) => vec![d.join(PLUGIN_NAME).display().to_string()],
+            None => vec!["~/.gemini/config/plugins/aigit-agent/".into()],
+        };
+        let package_files = package.as_deref().and_then(|src| collect_files(src).ok());
+        Self {
+            program,
+            package,
+            searched_packages,
+            package_files,
+            global_installed,
+            global_disabled,
+            affects_global,
+        }
+    }
+
+    /// 检查单个工作目录的项目级 `.agents/plugins/aigit-agent/`（纯本地读，不起子进程）。
+    pub(crate) fn inspect_dir(&self, repo_root: Option<&Path>) -> HostInspection {
+        let proj_dir = repo_root.map(project_dir);
+        let project_installed = proj_dir
+            .as_ref()
+            .is_some_and(|d| d.join("plugin.json").is_file() && d.join("hooks.json").is_file());
+        let project_outdated = match (project_installed, &proj_dir, &self.package_files) {
+            (true, Some(dst), Some(src_files)) => {
+                collect_files(dst).ok().as_ref() != Some(src_files)
+            }
+            (true, Some(dst), None) => self
+                .package
+                .as_deref()
+                .is_some_and(|src| !dirs_equal(src, dst)),
+            _ => false,
+        };
+        let affects_project = match &proj_dir {
+            Some(d) => vec![d.display().to_string()],
+            None => vec![".agents/plugins/aigit-agent/".into()],
+        };
+
+        HostInspection {
+            host: Host::Agy,
+            program: self.program.clone(),
+            package: self.package.clone(),
+            searched_packages: self.searched_packages.clone(),
+            project_installed,
+            project_outdated,
+            local_installed: false,
+            global_installed: self.global_installed,
+            global_disabled: self.global_disabled,
+            dsh_installed_profiles: Vec::new(),
+            dsh_missing_profiles: Vec::new(),
+            affects_project,
+            affects_global: self.affects_global.clone(),
+            note: None,
+        }
+    }
+}
+
 pub fn inspect(
     program: PathBuf,
     package: Option<PathBuf>,
     searched_packages: Vec<PathBuf>,
     repo_root: Option<&Path>,
 ) -> HostInspection {
-    let proj_dir = repo_root.map(project_dir);
-    let project_installed = proj_dir
-        .as_ref()
-        .is_some_and(|d| d.join("plugin.json").is_file() && d.join("hooks.json").is_file());
-    let project_outdated = match (project_installed, &proj_dir, &package) {
-        (true, Some(dst), Some(src)) => !dirs_equal(src, dst),
-        _ => false,
-    };
-
-    let global_root = global_plugins_dir();
-    let (global_installed, global_disabled) = match &global_root {
-        Some(dir) if dir.exists() => query_global(&program, dir, repo_root),
-        _ => (false, false),
-    };
-
-    let affects_project = match &proj_dir {
-        Some(d) => vec![d.display().to_string()],
-        None => vec![".agents/plugins/aigit-agent/".into()],
-    };
-    let affects_global = match &global_root {
-        Some(d) => vec![d.join(PLUGIN_NAME).display().to_string()],
-        None => vec!["~/.gemini/config/plugins/aigit-agent/".into()],
-    };
-
-    HostInspection {
-        host: Host::Agy,
-        program,
-        package,
-        searched_packages,
-        project_installed,
-        project_outdated,
-        local_installed: false,
-        global_installed,
-        global_disabled,
-        dsh_installed_profiles: Vec::new(),
-        dsh_missing_profiles: Vec::new(),
-        affects_project,
-        affects_global,
-        note: None,
-    }
+    let global = AgyGlobal::probe(program, package, searched_packages, repo_root);
+    global.inspect_dir(repo_root)
 }
 
 fn query_global(program: &Path, plugins_dir: &Path, repo_root: Option<&Path>) -> (bool, bool) {
