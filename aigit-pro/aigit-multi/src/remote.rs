@@ -10,8 +10,8 @@ pub use crate::refs::{
 };
 pub use crate::remote_parse::{
     FetchSpec, PushItemResult, PushItemStatus, PushOp, PushReport, RejectKind, RemoteError,
-    RemoteRefs, classify_remote_stderr, map_push_rejection, parse_ls_remote, parse_push_porcelain,
-    parse_version_ls_remote,
+    RemoteRefs, SyncError, classify_remote_stderr, map_push_rejection, parse_ls_remote,
+    parse_push_porcelain, parse_version_ls_remote,
 };
 
 use crate::Repo;
@@ -145,6 +145,85 @@ pub fn fetch_objects(
         }
     }
     Ok(())
+}
+
+/// 批量拉取对象，遇 `MissingRef` 时退回逐条跳过已消失的远端引用（不掩盖离线/认证/超时错误）。
+pub fn fetch_objects_resilient(
+    repo: &Repo,
+    remote: &str,
+    remote_refs: &[String],
+    timeout: Option<Duration>,
+) -> std::result::Result<(), RemoteError> {
+    resilient_missing_ref(remote_refs, |batch| {
+        fetch_objects(repo, remote, batch, timeout)
+    })
+}
+
+/// 批量拉取引用，遇 `MissingRef` 时退回逐条跳过已消失的远端引用（不掩盖离线/认证/超时错误）。
+pub fn fetch_resilient(
+    repo: &Repo,
+    remote: &str,
+    specs: &[FetchSpec],
+    timeout: Option<Duration>,
+) -> std::result::Result<(), RemoteError> {
+    resilient_missing_ref(specs, |batch| fetch(repo, remote, batch, timeout))
+}
+
+fn resilient_missing_ref<T, F>(
+    items: &[T],
+    mut run_batch: F,
+) -> std::result::Result<(), RemoteError>
+where
+    F: FnMut(&[T]) -> std::result::Result<(), RemoteError>,
+{
+    if items.is_empty() {
+        return Ok(());
+    }
+    match run_batch(items) {
+        Ok(()) => Ok(()),
+        Err(RemoteError::MissingRef(_)) => {
+            if items.len() <= 1 {
+                return Ok(());
+            }
+            for item in items {
+                match run_batch(std::slice::from_ref(item)) {
+                    Ok(()) | Err(RemoteError::MissingRef(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 批量删除远端引用并统计 `(成功删掉条数, 失败条数)`（`round_push`、`forget`、`sweep` 共用）。
+pub fn delete_refs(
+    repo: &Repo,
+    remote: &str,
+    remote_refs: &[String],
+    timeout: Option<Duration>,
+) -> std::result::Result<(usize, usize), RemoteError> {
+    if remote_refs.is_empty() {
+        return Ok((0, 0));
+    }
+    let ops: Vec<PushOp> = remote_refs
+        .iter()
+        .map(|r| PushOp::Delete {
+            remote_ref: r.clone(),
+        })
+        .collect();
+    let report = push(repo, remote, &ops, false, timeout)?;
+    let mut deleted = 0usize;
+    let mut failed = 0usize;
+    for r in remote_refs {
+        if report.status_of(r).is_some_and(PushItemStatus::is_ok) {
+            deleted += 1;
+        } else {
+            failed += 1;
+        }
+    }
+    Ok((deleted, failed))
 }
 
 /// 清扫专用：列出远端全部 `refs/aigit/v/*` 引用名。

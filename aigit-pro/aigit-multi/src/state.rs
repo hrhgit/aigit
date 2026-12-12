@@ -174,9 +174,7 @@ impl State {
     pub fn record_ok(&mut self, remote: &str, at: i64, ms: u64, peer_errors: Vec<PeerError>) {
         let synced = self.synced_shared_for(remote).map(str::to_string);
         let prev_shared = self
-            .last_round
-            .as_ref()
-            .filter(|lr| lr.remote == remote)
+            .last_round_for(remote)
             .and_then(|lr| lr.shared_main.clone());
         self.record_ok_with_snapshot(remote, at, ms, peer_errors, prev_shared, synced);
     }
@@ -190,31 +188,7 @@ impl State {
         code: &str,
         message: String,
     ) {
-        let same_remote = self.last_round.as_ref().is_some_and(|r| r.remote == remote);
-        let (prev_shared, prev_synced) = if same_remote {
-            let lr = self.last_round.as_ref().expect("checked");
-            (lr.shared_main.clone(), lr.synced_shared.clone())
-        } else {
-            (None, None)
-        };
-        if !same_remote || self.offline_since.is_none() {
-            self.offline_since = Some(at);
-        }
-        let prev_since = self.same_error_since(remote, code).unwrap_or(at);
-        self.last_round = Some(LastRound {
-            remote: remote.to_string(),
-            at,
-            ms,
-            ok: false,
-            error_code: Some(code.to_string()),
-            error: Some(message),
-            error_since: Some(prev_since),
-            peer_errors: Vec::new(),
-            shared_main: prev_shared,
-            synced_shared: prev_synced
-                .or_else(|| self.synced_shared_for(remote).map(str::to_string)),
-        });
-        self.round_started_at = None;
+        self.record_failure(remote, at, ms, code, message, true);
     }
 
     /// 记录一次离线失败：只在同一远端保留原有 `offline_since`，切换远端则重新计时。
@@ -224,15 +198,31 @@ impl State {
 
     /// 记录一次非离线的失败（如 `auth`、`refs_refused`、`remote_error`、`config`、`changed`）。
     pub fn record_error(&mut self, remote: &str, at: i64, ms: u64, code: &str, message: String) {
-        let same_remote = self.last_round.as_ref().is_some_and(|r| r.remote == remote);
-        let (prev_shared, prev_synced) = if same_remote {
-            let lr = self.last_round.as_ref().expect("checked");
-            (lr.shared_main.clone(), lr.synced_shared.clone())
+        self.record_failure(remote, at, ms, code, message, false);
+    }
+
+    fn record_failure(
+        &mut self,
+        remote: &str,
+        at: i64,
+        ms: u64,
+        code: &str,
+        message: String,
+        unreachable: bool,
+    ) {
+        let prev = self.last_round_for(remote);
+        let same_remote = prev.is_some();
+        let (prev_shared, prev_synced) = prev
+            .map(|lr| (lr.shared_main.clone(), lr.synced_shared.clone()))
+            .unwrap_or((None, None));
+        if unreachable {
+            if !same_remote || self.offline_since.is_none() {
+                self.offline_since = Some(at);
+            }
         } else {
-            (None, None)
-        };
+            self.offline_since = None;
+        }
         let prev_since = self.same_error_since(remote, code).unwrap_or(at);
-        self.offline_since = None;
         self.last_round = Some(LastRound {
             remote: remote.to_string(),
             at,
@@ -250,12 +240,23 @@ impl State {
     }
 
     fn same_error_since(&self, remote: &str, code: &str) -> Option<i64> {
-        let prev = self.last_round.as_ref()?;
-        if prev.remote == remote && prev.error_code.as_deref() == Some(code) {
+        let prev = self.last_round_for(remote)?;
+        if prev.error_code.as_deref() == Some(code) {
             prev.error_since.or(Some(prev.at))
         } else {
             None
         }
+    }
+
+    /// 取属于指定远端的上一轮记录（切换远端后旧远端记录不串过来）。
+    pub fn last_round_for(&self, remote: &str) -> Option<&LastRound> {
+        self.last_round.as_ref().filter(|lr| lr.remote == remote)
+    }
+
+    /// 取属于指定远端的连续离线起点。
+    pub fn offline_since_for(&self, remote: &str) -> Option<i64> {
+        self.last_round_for(remote)?;
+        self.offline_since
     }
 
     pub fn synced_shared_for(&self, remote: &str) -> Option<&str> {

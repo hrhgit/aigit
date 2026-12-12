@@ -85,6 +85,8 @@ pub struct Manifest {
     pub site: String,
     pub written: i64,
     pub seq: i64,
+    /// 兼容过渡：早期格式 1 现状单未写 `branch` 字段，缺省按 `None` 读入（见 `docs/multi/remote.md`）。
+    /// 删除条件：升至格式 2 或所有旧版现状单不再需要兼容时改为必填 `String`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
     pub main: String,
@@ -300,6 +302,30 @@ pub fn read_ref(repo: &Repo, refname: &str) -> Result<Option<(String, ParsedMani
     };
     let parsed = read_commit(repo, &oid)?;
     Ok(Some((oid, parsed)))
+}
+
+/// 一次 `git cat-file --batch` 批量读出并解析多个现状单提交，结果与 `oids` 一一对应。
+pub fn read_commits_batch(repo: &Repo, oids: &[&str]) -> Result<Vec<Result<ParsedManifest>>> {
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let specs: Vec<String> = oids
+        .iter()
+        .map(|oid| format!("{oid}:manifest.json"))
+        .collect();
+    let spec_refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    let blobs = aigit_plugin_kit::git::cat_file_batch(&repo.common_dir, &spec_refs)?;
+    let mut out = Vec::with_capacity(oids.len());
+    for (oid, blob) in oids.iter().zip(blobs) {
+        match blob {
+            Some(bytes) => out.push(parse(&bytes)),
+            None => out.push(err(
+                "manifest",
+                format!("读现状单 {oid} 失败：缺少 manifest.json"),
+            )),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

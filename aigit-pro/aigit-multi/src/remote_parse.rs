@@ -131,6 +131,34 @@ impl RemoteError {
     }
 }
 
+/// 同步步骤的错误：区分远端错（保留 `offline`/`timeout`/`auth`/`refs_refused` 分类）与本机错。
+#[derive(Debug)]
+pub enum SyncError {
+    Remote(RemoteError),
+    Local(Error),
+}
+
+impl SyncError {
+    pub fn into_error(self) -> Error {
+        match self {
+            Self::Remote(r) => r.into_error(),
+            Self::Local(e) => e,
+        }
+    }
+}
+
+impl From<RemoteError> for SyncError {
+    fn from(e: RemoteError) -> Self {
+        Self::Remote(e)
+    }
+}
+
+impl From<Error> for SyncError {
+    fn from(e: Error) -> Self {
+        Self::Local(e)
+    }
+}
+
 /// 解析 `git ls-remote` 输出（只提取共有主干和机器现状单）。
 pub fn parse_ls_remote(stdout: &str, main_ref: &str) -> RemoteRefs {
     let mut out = RemoteRefs::default();

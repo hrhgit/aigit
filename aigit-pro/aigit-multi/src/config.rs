@@ -3,6 +3,7 @@
 use crate::{Error, NAME, REGISTER_POINTS, Repo, Result, err, short_id};
 use aigit_plugin_kit::git::parse_bool;
 use aigit_plugin_kit::platform;
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// 默认没有通知时隔几秒问一次远端。
@@ -97,113 +98,81 @@ impl Config {
         Ok((cfg, installed))
     }
 
-    /// 从配置键值对解析 `Config`（单值项取最后一个）。
+    /// 从配置键值对解析 `Config`（单值项取最后一个，与 git config 优先级一致）。
     pub fn from_pairs(pairs: &[(String, Option<String>)]) -> Result<Self> {
-        let mut remote_val: Option<Option<&str>> = None;
-        let mut paused_val: Option<Option<&str>> = None;
-        let mut versions_val: Option<Option<&str>> = None;
-        let mut poll_val: Option<Option<&str>> = None;
-        let mut push_val: Option<Option<&str>> = None;
-        let mut idle_val: Option<Option<&str>> = None;
-        let mut keep_val: Option<Option<&str>> = None;
-        let mut stale_val: Option<Option<&str>> = None;
-        let mut alarm_after_val: Option<Option<&str>> = None;
-        let mut remote_timeout_val: Option<Option<&str>> = None;
-        let mut machine_name: Option<String> = None;
-
+        let mut last: BTreeMap<String, Option<&str>> = BTreeMap::new();
         for (key, val) in pairs {
-            match key.to_ascii_lowercase().as_str() {
-                "aigit-multi.remote" => remote_val = Some(val.as_deref()),
-                "aigit-multi.paused" => paused_val = Some(val.as_deref()),
-                "aigit-multi.versions" => versions_val = Some(val.as_deref()),
-                "aigit-multi.pollinterval" => poll_val = Some(val.as_deref()),
-                "aigit-multi.pushinterval" => push_val = Some(val.as_deref()),
-                "aigit-multi.idleexit" => idle_val = Some(val.as_deref()),
-                "aigit-multi.keepdays" => keep_val = Some(val.as_deref()),
-                "aigit-multi.staledays" => stale_val = Some(val.as_deref()),
-                "aigit-multi.alarmafter" => alarm_after_val = Some(val.as_deref()),
-                "aigit-multi.remotetimeout" => remote_timeout_val = Some(val.as_deref()),
-                "aigit.machinename" => {
-                    machine_name = val
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
-                        .map(str::to_string);
-                }
-                _ => {}
-            }
+            last.insert(key.to_ascii_lowercase(), val.as_deref());
         }
+        let mut cfg = Self::default();
+        for (key, val) in last {
+            cfg.apply_pair(&key, val)?;
+        }
+        Ok(cfg)
+    }
 
-        let remote = match remote_val {
-            Some(v) => Some(parse_remote("aigit-multi.remote", v)?),
-            None => None,
-        };
-        let paused = match paused_val {
-            Some(v) => parse_bool("aigit-multi.paused", v)?,
-            None => false,
-        };
-        let versions = match versions_val {
-            Some(v) => parse_bool("aigit-multi.versions", v)?,
-            None => true,
-        };
-        let poll_interval = opt_u64(
-            poll_val,
-            "aigit-multi.pollInterval",
-            DEFAULT_POLL_INTERVAL,
-            "需要非负整数秒",
-        )?;
-        let has_explicit_push_interval = push_val.is_some();
-        let push_interval = opt_u64(
-            push_val,
-            "aigit-multi.pushInterval",
-            DEFAULT_PUSH_INTERVAL,
-            "需要非负整数秒",
-        )?;
-        let idle_exit = opt_u64(
-            idle_val,
-            "aigit-multi.idleExit",
-            DEFAULT_IDLE_EXIT,
-            "需要非负整数秒（0 表示不退出）",
-        )?;
-        let keep_days = opt_u64(
-            keep_val,
-            "aigit-multi.keepDays",
-            DEFAULT_KEEP_DAYS,
-            "需要非负整数天（0 表示进了共有主干就不留）",
-        )?;
-        let stale_days = opt_u64(
-            stale_val,
-            "aigit-multi.staleDays",
-            DEFAULT_STALE_DAYS,
-            "需要非负整数天（0 表示不标过期）",
-        )?;
-        let alarm_after = opt_u64(
-            alarm_after_val,
-            "aigit-multi.alarmAfter",
-            DEFAULT_ALARM_AFTER,
-            "需要非负整数秒（0 表示不报警）",
-        )?;
-        let remote_timeout = opt_u64(
-            remote_timeout_val,
-            "aigit-multi.remoteTimeout",
-            DEFAULT_REMOTE_TIMEOUT,
-            "需要非负整数秒（0 表示不限）",
-        )?;
-
-        Ok(Self {
-            remote,
-            paused,
-            versions,
-            poll_interval,
-            push_interval,
-            has_explicit_push_interval,
-            idle_exit,
-            keep_days,
-            stale_days,
-            alarm_after,
-            remote_timeout,
-            machine_name,
-        })
+    fn apply_pair(&mut self, key: &str, val: Option<&str>) -> Result<()> {
+        match key {
+            "aigit-multi.remote" => {
+                self.remote = Some(parse_remote("aigit-multi.remote", val)?);
+            }
+            "aigit-multi.paused" => {
+                self.paused = parse_bool("aigit-multi.paused", val)?;
+            }
+            "aigit-multi.versions" => {
+                self.versions = parse_bool("aigit-multi.versions", val)?;
+            }
+            "aigit-multi.pollinterval" => {
+                self.poll_interval = parse_u64("aigit-multi.pollInterval", val, "需要非负整数秒")?;
+            }
+            "aigit-multi.pushinterval" => {
+                self.has_explicit_push_interval = true;
+                self.push_interval = parse_u64("aigit-multi.pushInterval", val, "需要非负整数秒")?;
+            }
+            "aigit-multi.idleexit" => {
+                self.idle_exit = parse_u64(
+                    "aigit-multi.idleExit",
+                    val,
+                    "需要非负整数秒（0 表示不退出）",
+                )?;
+            }
+            "aigit-multi.keepdays" => {
+                self.keep_days = parse_u64(
+                    "aigit-multi.keepDays",
+                    val,
+                    "需要非负整数天（0 表示进了共有主干就不留）",
+                )?;
+            }
+            "aigit-multi.staledays" => {
+                self.stale_days = parse_u64(
+                    "aigit-multi.staleDays",
+                    val,
+                    "需要非负整数天（0 表示不标过期）",
+                )?;
+            }
+            "aigit-multi.alarmafter" => {
+                self.alarm_after = parse_u64(
+                    "aigit-multi.alarmAfter",
+                    val,
+                    "需要非负整数秒（0 表示不报警）",
+                )?;
+            }
+            "aigit-multi.remotetimeout" => {
+                self.remote_timeout = parse_u64(
+                    "aigit-multi.remoteTimeout",
+                    val,
+                    "需要非负整数秒（0 表示不限）",
+                )?;
+            }
+            "aigit.machinename" => {
+                self.machine_name = val
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains(['\n', '\r', '\0']))
+                    .map(str::to_string);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// 单条远端 git 命令的超时时间；`0` 表示不限（返回 `None`）。
@@ -282,13 +251,6 @@ fn parse_remote(key: &str, raw: Option<&str>) -> Result<String> {
         return Err(bad_config(key, raw, "git 远端名不能包含空白或换行"));
     }
     Ok(s.to_string())
-}
-
-fn opt_u64(raw: Option<Option<&str>>, key: &str, default: u64, expect: &str) -> Result<u64> {
-    match raw {
-        Some(v) => parse_u64(key, v, expect),
-        None => Ok(default),
-    }
 }
 
 fn parse_u64(key: &str, raw: Option<&str>, expect: &str) -> Result<u64> {
