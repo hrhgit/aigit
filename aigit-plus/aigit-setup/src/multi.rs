@@ -284,8 +284,13 @@ pub fn install_multi(
         let mut notices = Vec::new();
         if let Some(arr) = val["notices"].as_array() {
             for item in arr {
-                if let Some(s) = item.as_str().filter(|s| !s.trim().is_empty()) {
-                    notices.push(s.to_string());
+                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let clean = s.strip_prefix("说明：").unwrap_or(s);
+                    let clean = clean.replace(
+                        "请加 --main-only",
+                        &format!("请运行 aigit multi install {remote_name} --main-only"),
+                    );
+                    notices.push(clean);
                 }
             }
         }
