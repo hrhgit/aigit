@@ -33,6 +33,11 @@ impl Deref for Repo {
     }
 }
 
+struct CommitParents {
+    sha: String,
+    parents: Vec<String>,
+}
+
 /// One blob/file entry from `git ls-tree -r -z`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
@@ -86,15 +91,35 @@ impl Repo {
         self.ok(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
     }
 
-    /// List commits strictly after `from` up to and including `to` along `to`'s
-    /// first-parent line, in chronological order (oldest first).
-    ///
-    /// Returns `Ok(Some(vec![]))` when `from == to`, and `Ok(None)` when `from`
-    /// is not on `to`'s first-parent line (e.g., history was rewritten).
-    pub fn first_parent_chain(&self, from: &str, to: &str) -> Result<Option<Vec<String>>> {
-        if from == to {
-            return Ok(Some(vec![]));
+    /// Whether `ancestor` is an ancestor of `descendant` (including `ancestor == descendant`).
+    /// Returns `Ok(false)` when either commit is missing from the object store.
+    pub fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool> {
+        let out = self.run(&["merge-base", "--is-ancestor", ancestor, descendant])?;
+        match out.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => {
+                if self.commit(ancestor)?.is_none() || self.commit(descendant)?.is_none() {
+                    return Ok(false);
+                }
+                out.checked(|| format!("git merge-base --is-ancestor {ancestor} {descendant}"))
+                    .map(|_| false)
+            }
         }
+    }
+
+    /// Parent commit OIDs of `commit` in parent order (`[p1, p2, ...]`).
+    pub fn parents(&self, commit: &str) -> Result<Vec<String>> {
+        let line = self.ok(&["log", "-1", "--format=%P", commit])?;
+        Ok(line.split_whitespace().map(str::to_string).collect())
+    }
+
+    /// Commits along `to`'s first-parent line in `from..to` (oldest first) with their parents.
+    fn first_parent_log_with_parents(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Option<Vec<CommitParents>>> {
         let range = format!("{from}..{to}");
         let args = [
             "log",
@@ -108,18 +133,139 @@ impl Repo {
             return Ok(None);
         }
         let text = out.text();
-        let lines: Vec<Vec<&str>> = text
+        let rows = text
             .lines()
-            .map(|l| l.split_whitespace().collect::<Vec<_>>())
-            .filter(|words| !words.is_empty())
+            .filter_map(|l| {
+                let mut words = l.split_whitespace();
+                let sha = words.next()?.to_string();
+                let parents = words.map(str::to_string).collect();
+                Some(CommitParents { sha, parents })
+            })
             .collect();
-        // `from` is on the line only if it is the first parent of the oldest.
-        if lines.first().and_then(|words| words.get(1)) != Some(&from) {
+        Ok(Some(rows))
+    }
+
+    /// List first-parent steps on `to` strictly after `from` (oldest first).
+    ///
+    /// Returns `Ok(Some(vec![]))` when `from == to`, and `Ok(None)` when `from`
+    /// is not an ancestor of `to` (history was rewritten). When `from` is an
+    /// ancestor of `to` via a merged side branch, the list starts at the earliest
+    /// merge step on `to`'s first-parent line that absorbed `from`.
+    pub fn first_parent_chain(&self, from: &str, to: &str) -> Result<Option<Vec<String>>> {
+        if from == to {
+            return Ok(Some(vec![]));
+        }
+        let Some(lines) = self.first_parent_log_with_parents(from, to)? else {
+            return Ok(None);
+        };
+        // Fast path: `from` lies directly on `to`'s first-parent line.
+        if lines
+            .first()
+            .and_then(|c| c.parents.first())
+            .map(String::as_str)
+            == Some(from)
+        {
+            return Ok(Some(lines.into_iter().map(|c| c.sha).collect()));
+        }
+        if !self.is_ancestor(from, to)? {
             return Ok(None);
         }
-        Ok(Some(
-            lines.iter().map(|words| words[0].to_string()).collect(),
-        ))
+        if lines.is_empty() {
+            return Ok(Some(vec![]));
+        }
+        let Some(from_oid) = self.commit(from)? else {
+            return Ok(None);
+        };
+        if lines
+            .first()
+            .and_then(|c| c.parents.first())
+            .map(String::as_str)
+            == Some(from_oid.as_str())
+        {
+            return Ok(Some(lines.into_iter().map(|c| c.sha).collect()));
+        }
+        let merges: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (c.parents.len() > 1).then_some(i))
+            .collect();
+        let start = match merges.as_slice() {
+            [] => return Ok(None),
+            [only] => *only,
+            _ if lines[merges[0]]
+                .parents
+                .iter()
+                .skip(1)
+                .any(|p| p == &from_oid) =>
+            {
+                merges[0]
+            }
+            _ => {
+                let (mut lo, mut hi) = (0usize, merges.len() - 1);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if self.is_ancestor(from, &lines[merges[mid]].sha)? {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                merges[lo]
+            }
+        };
+        Ok(Some(lines[start..].iter().map(|c| c.sha.clone()).collect()))
+    }
+
+    /// Walk `tip`'s own first-parent line back to its fork point with `exclude`,
+    /// returning `(fork, commits)` in chronological order (oldest first).
+    pub fn side_branch_chain(
+        &self,
+        exclude: &str,
+        tip: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let Some(lines) = self.first_parent_log_with_parents(exclude, tip)? else {
+            return Ok(None);
+        };
+        let Some(fork) = lines.first().and_then(|c| c.parents.first()).cloned() else {
+            return Ok(None);
+        };
+        let commits = lines.into_iter().map(|c| c.sha).collect();
+        Ok(Some((fork, commits)))
+    }
+
+    /// Candidate parent/side chains `(branch_good, commits)` to bisect when `bad`
+    /// is a merge commit and `good` is the prior good commit.
+    pub fn merge_drill_chains(&self, good: &str, bad: &str) -> Result<Vec<(String, Vec<String>)>> {
+        let parents = self.parents(bad)?;
+        if parents.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let p1 = &parents[0];
+        let mut out = Vec::new();
+        if good == p1 {
+            for p in &parents[1..] {
+                if let Some(chain) = self.side_branch_chain(p1, p)? {
+                    out.push(chain);
+                }
+            }
+        } else {
+            if let Some(chain) = self.side_branch_chain(good, p1)? {
+                out.push(chain);
+            }
+            for p in &parents[1..] {
+                if p == good {
+                    continue;
+                }
+                if let Some(after) = self.first_parent_chain(good, p)? {
+                    if !after.is_empty() {
+                        out.push((good.to_string(), after));
+                    }
+                } else if let Some(chain) = self.side_branch_chain(good, p)? {
+                    out.push(chain);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Changed repository-relative paths between commits `from` and `to`.

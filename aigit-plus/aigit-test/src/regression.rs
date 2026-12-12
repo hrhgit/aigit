@@ -308,8 +308,9 @@ fn fallback_unit_paths(patterns: &[String]) -> Vec<String> {
 }
 
 /// Find the first commit after `prev_passed` where any of `gone` became absent
-/// or any of `skipped` became `Skip`. For a single landing, returns `main_commit`
-/// immediately without extra runs; for batched landings, uses cached bisect.
+/// or any of `skipped` became `Skip`. For a single non-merge landing, returns
+/// `main_commit` immediately without extra runs; for batched landings or merges,
+/// uses cached bisect along first-parent steps and drills into merge side branches.
 fn find_gone_culprit(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
@@ -324,16 +325,36 @@ fn find_gone_culprit(
     let Some(after) = ctx.repo.first_parent_chain(prev, main_commit)? else {
         return Ok(main_commit.to_string());
     };
-    if after.len() <= 1 {
+    if after.is_empty() {
         return Ok(main_commit.to_string());
     }
     let chain: Vec<String> = std::iter::once(prev.to_string()).chain(after).collect();
+    let Some((mut cur_good, mut cur_bad)) = bisect_gone_chain(ctx, unit, &chain, gone, skipped)?
+    else {
+        return Ok(main_commit.to_string());
+    };
+    while let Some((sub_good, sub_bad)) =
+        drill_merge_gone(ctx, unit, &cur_good, &cur_bad, gone, skipped)?
+    {
+        cur_good = sub_good;
+        cur_bad = sub_bad;
+    }
+    Ok(cur_bad)
+}
+
+fn bisect_gone_chain(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    chain: &[String],
+    gone: &[String],
+    skipped: &[String],
+) -> Result<Option<(String, String)>> {
     let (mut lo, mut hi) = (0usize, chain.len() - 1);
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
         let eval = ctx.eval(unit, &chain[mid], "bisecting", true)?;
         let Some(cases) = eval.outcome.test_cases.as_deref() else {
-            return Ok(main_commit.to_string());
+            return Ok(None);
         };
         if has_gone_or_skipped(cases, gone, skipped) {
             hi = mid;
@@ -341,7 +362,43 @@ fn find_gone_culprit(
             lo = mid;
         }
     }
-    Ok(chain[hi].clone())
+    Ok(Some((chain[lo].clone(), chain[hi].clone())))
+}
+
+fn drill_merge_gone(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    good: &str,
+    bad: &str,
+    gone: &[String],
+    skipped: &[String],
+) -> Result<Option<(String, String)>> {
+    for (branch_good, after) in ctx.repo.merge_drill_chains(good, bad)? {
+        let Some(branch_tip) = after.last() else {
+            continue;
+        };
+        let tip_eval = ctx.eval(unit, branch_tip, "bisecting", true)?;
+        let Some(tip_cases) = tip_eval.outcome.test_cases.as_deref() else {
+            continue;
+        };
+        if !has_gone_or_skipped(tip_cases, gone, skipped) {
+            continue;
+        }
+        if branch_good != good {
+            let good_eval = ctx.eval(unit, &branch_good, "bisecting", true)?;
+            let Some(good_cases) = good_eval.outcome.test_cases.as_deref() else {
+                continue;
+            };
+            if has_gone_or_skipped(good_cases, gone, skipped) {
+                continue;
+            }
+        }
+        let chain: Vec<String> = std::iter::once(branch_good).chain(after).collect();
+        if let Some(pair) = bisect_gone_chain(ctx, unit, &chain, gone, skipped)? {
+            return Ok(Some(pair));
+        }
+    }
+    Ok(None)
 }
 
 fn has_gone_or_skipped(cases: &[TestCase], gone: &[String], skipped: &[String]) -> bool {

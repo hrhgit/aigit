@@ -215,7 +215,7 @@ pub fn select_units(
         None => SelectScope::Initial,
         _ if opts.fresh => SelectScope::Initial,
         Some(prev) if prev == main_commit => SelectScope::Changed(&[]),
-        Some(prev) if ctx.repo.first_parent_chain(prev, main_commit)?.is_some() => {
+        Some(prev) if ctx.repo.is_ancestor(prev, main_commit)? => {
             changed_buf = ctx.repo.changed_paths(prev, main_commit)?;
             SelectScope::Changed(&changed_buf)
         }

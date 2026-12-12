@@ -101,9 +101,9 @@ impl BlockConfig {
 pub enum SelectScope<'a> {
     /// First test run (no `last_tested`) or `--fresh`: run all blocks under their own cache keys.
     Initial,
-    /// History was rewritten (`last_tested` is not on main's first-parent line): key on whole tree.
+    /// History was rewritten (`last_tested` is not an ancestor of main): key on whole tree.
     Rewritten,
-    /// Incremental diff along the first-parent line since `last_tested`.
+    /// Incremental diff since `last_tested` (an ancestor of main).
     Changed(&'a [String]),
 }
 

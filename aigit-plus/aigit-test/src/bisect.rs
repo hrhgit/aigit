@@ -349,9 +349,11 @@ impl<'a> EvalCtx<'a> {
 }
 
 /// Binary search between `last_good` and `bad_commit` along `bad_commit`'s
-/// first-parent line, running only `unit`. Confirms `bad_commit` once before
+/// first-parent steps, running only `unit`. Confirms `bad_commit` once before
 /// bisecting a multi-commit batch (catching transient flakes in 1 run instead
-/// of `log2(N)+2`), then confirms both sides of the boundary twice without cache.
+/// of `log2(N)+2`), confirms both sides of the boundary twice without cache,
+/// and drills into a merge commit's side-branch commits when the culprit step
+/// is a merge commit.
 pub fn bisect_unit(
     ctx: &mut EvalCtx<'_>,
     unit: &TestUnit,
@@ -376,6 +378,43 @@ pub fn bisect_unit(
         pre_confirmed_tip = Some(outcome);
     }
 
+    let (good, bad) = binary_search_pass_fail(ctx, unit, &chain)?;
+    let (mut cur_good, mut cur_bad, mut cur_outcome) =
+        match confirm_boundary(ctx, unit, &good, &bad, &tip_key, pre_confirmed_tip)? {
+            BisectResult::Culprit { commit, outcome } => (good, commit, outcome),
+            other => return Ok(other),
+        };
+
+    while let Some(step) = drill_merge_culprit(ctx, unit, &cur_good, &cur_bad)? {
+        match step {
+            DrillStep::Culprit { good, bad, outcome } => {
+                cur_good = good;
+                cur_bad = bad;
+                cur_outcome = outcome;
+            }
+            DrillStep::Flaky => return Ok(BisectResult::Flaky),
+        }
+    }
+    Ok(BisectResult::Culprit {
+        commit: cur_bad,
+        outcome: cur_outcome,
+    })
+}
+
+enum DrillStep {
+    Culprit {
+        good: String,
+        bad: String,
+        outcome: RunOutcome,
+    },
+    Flaky,
+}
+
+fn binary_search_pass_fail(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    chain: &[String],
+) -> Result<(String, String)> {
     let (mut lo, mut hi) = (0, chain.len() - 1);
     while hi - lo > 1 {
         let mid = lo + (hi - lo) / 2;
@@ -389,14 +428,48 @@ pub fn bisect_unit(
             hi = mid;
         }
     }
-    confirm_boundary(
-        ctx,
-        unit,
-        &chain[lo],
-        &chain[hi],
-        &tip_key,
-        pre_confirmed_tip,
-    )
+    Ok((chain[lo].clone(), chain[hi].clone()))
+}
+
+fn drill_merge_culprit(
+    ctx: &mut EvalCtx<'_>,
+    unit: &TestUnit,
+    good: &str,
+    bad: &str,
+) -> Result<Option<DrillStep>> {
+    for (branch_good, after) in ctx.repo.merge_drill_chains(good, bad)? {
+        let Some(branch_tip) = after.last() else {
+            continue;
+        };
+        let tip_eval = ctx.eval(unit, branch_tip, "bisecting", true)?;
+        if tip_eval.outcome.passed {
+            continue;
+        }
+        if branch_good != good
+            && !ctx
+                .eval(unit, &branch_good, "bisecting", true)?
+                .outcome
+                .passed
+        {
+            continue;
+        }
+        let branch_tip_key = ctx.cache_key(unit, branch_tip)?;
+        let pre = (!tip_eval.cached).then_some(tip_eval.outcome);
+        let chain: Vec<String> = std::iter::once(branch_good).chain(after).collect();
+        let (sub_good, sub_bad) = binary_search_pass_fail(ctx, unit, &chain)?;
+        return Ok(Some(
+            match confirm_boundary(ctx, unit, &sub_good, &sub_bad, &branch_tip_key, pre)? {
+                BisectResult::Culprit { commit, outcome } => DrillStep::Culprit {
+                    good: sub_good,
+                    bad: commit,
+                    outcome,
+                },
+                BisectResult::Flaky => DrillStep::Flaky,
+                BisectResult::HistoryRewritten => unreachable!(),
+            },
+        ));
+    }
+    Ok(None)
 }
 
 /// Confirm the bad side (`bad`) first, then the good side (`good`), twice each
