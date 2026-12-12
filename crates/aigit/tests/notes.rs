@@ -337,6 +337,7 @@ fn older_flaky_and_pass_notes_are_hidden_in_text_while_older_fail_and_current_ar
     note(&lab, &commits[3], "lint: ok");
     let c_head = &commits[8];
     lab.git(&repo, &["update-ref", common::MAIN, c_head]);
+    lab.quiet(&w, &["sync"]);
     let st_old_flaky = lab.quiet(&w, &["status", "--no-plugins"]);
     let latest = st_old_flaky["main_note"]["latest"].as_array().unwrap();
     let tests_entry = latest.iter().find(|x| x["source"] == "tests").unwrap();
@@ -352,6 +353,8 @@ fn older_flaky_and_pass_notes_are_hidden_in_text_while_older_fail_and_current_ar
             && !txt_old_flaky.contains("时好时坏")
             && !txt_old_flaky.contains("lint: ok")
             && !txt_old_flaky.contains("tests: fail")
+            && !txt_old_flaky.contains("有说明")
+            && !txt_old_flaky.contains("最新测过")
             && !txt_old_flaky.contains("较早的主干提交")
             && !txt_old_flaky.contains(&c_flaky[..8]),
         "older flaky/ok notes must not appear in status text:\n{txt_old_flaky}"
