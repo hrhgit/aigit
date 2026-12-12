@@ -5,28 +5,31 @@
 //! them (`op: "events"`). Any command that leaves events behind starts it, so a
 //! plugin needs no process of its own that stays up: it hands the events not
 //! handed over yet to `hooks/on-event` and to every plugin named in
-//! `aigit.onEvent` (filtered by optional `aigit.<name>.events` subscriptions).
+//! `aigit.onEvent` (filtered by optional `aigit.<name>.events` subscriptions),
+//! locking and confirming each subscriber independently.
 //!
 //! Missing-value semantics in `cli/state.db`:
 //! - `event_seen:<plugin>`: treated as newly registered; initialized to the
 //!   current newest event sequence (no historical replay).
 //! - `event_failed:<plugin>`: treated as healthy; retries delivery immediately.
+mod delivery;
 pub(crate) mod exec;
 pub(crate) mod locate;
+mod locks;
 mod manage;
 pub(crate) mod pre_land;
 mod unknown;
 
+pub use delivery::{run, run_text};
+pub use locks::run_busy_before_prepare;
 pub use manage::{
     Points, add, add_text, external_commands, list, list_text, remove, remove_text, run_external,
 };
 
 use crate::center::{Center, MainInfo};
-use aigit_core::error::{Result, err};
-use aigit_core::platform::{self, LockGuard, lock_at, now, test_pause, try_take};
-use serde_json::{Map, Value, json};
-use std::collections::BTreeSet;
-use std::fs::File;
+use aigit_core::error::Result;
+use aigit_core::platform::{self, now};
+use serde_json::{Value, json};
 
 pub const POINT: &str = "on-event";
 pub const KEY: &str = "aigit.onEvent";
@@ -34,7 +37,6 @@ pub const KEY: &str = "aigit.onEvent";
 const SEEN: &str = "event_seen";
 /// The last failure of a program, until it is told again with success.
 const FAILED: &str = "event_failed";
-pub const LOCK: &str = "event.lock";
 /// So many events at a time.
 const BATCH: i64 = 1000;
 
@@ -43,15 +45,31 @@ fn seen(center: &Center, name: &str) -> Result<Option<i64>> {
     Ok(text.and_then(|text| text.parse().ok()))
 }
 
-fn failure(center: &Center, name: &str) -> Option<Value> {
+fn failure_raw(center: &Center, name: &str) -> Option<(String, Value)> {
     let text = center.cli.get(&format!("{FAILED}:{name}")).ok().flatten()?;
-    parse_failure(&text)
+    let val = parse_failure(&text)?;
+    Some((text, val))
+}
+
+fn failure(center: &Center, name: &str) -> Option<Value> {
+    failure_raw(center, name).map(|(_, v)| v)
+}
+
+/// Whether a recorded `event_failed:<name>` entry still applies at cursor `at`.
+/// An entry with `seq <= at` belongs to an already-confirmed or pre-reinstall
+/// batch and must neither block delivery nor appear as an active failure.
+pub(super) fn failure_applies(failed: &Value, at: i64) -> bool {
+    failed["seq"].as_i64().is_none_or(|seq| seq > at)
 }
 
 fn parse_failure(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(text)
         .ok()
         .filter(Value::is_object)
+}
+
+fn is_registered(center: &Center, name: &str) -> Result<bool> {
+    Ok(exec::names(center, POINT, KEY)?.iter().any(|n| n == name))
 }
 
 /// Event kinds subscribed by plugin `name` (`aigit.<name>.events`).
@@ -123,103 +141,11 @@ pub fn notice(center: &Center) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn advance_seen(center: &Center, name: &str, from: i64, to: i64) -> Result<()> {
-    if to > from {
-        let key = format!("{SEEN}:{name}");
-        let _ = center
-            .cli
-            .cas(&key, Some(&from.to_string()), &to.to_string())?;
-    }
-    Ok(())
-}
-
 /// Whether any plugin in `names` subscribes to all event kinds (no filter).
 pub fn has_unfiltered(center: &Center, names: &[String]) -> bool {
     names
         .iter()
         .any(|name| subscribed_events(center, name).is_ok_and(|k| k.is_empty()))
-}
-
-/// Is anyone in `names` owed matching events, and is it time to hand them over?
-/// Coalesces CLI state reads and kernel `op: "events"` probes so unmatched
-/// events never trigger a WAL fsync or extra queries.
-fn events_due_for(
-    center: &Center,
-    names: &[String],
-    skip: &BTreeSet<String>,
-    known_main: Option<&MainInfo>,
-    main_exact: bool,
-) -> Result<bool> {
-    if names.is_empty() {
-        return Ok(false);
-    }
-    let mut keys = Vec::with_capacity(names.len() * 2);
-    for name in names {
-        if !skip.contains(name) {
-            keys.push(format!("{SEEN}:{name}"));
-            keys.push(format!("{FAILED}:{name}"));
-        }
-    }
-    if keys.is_empty() {
-        return Ok(false);
-    }
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let mut state = center.cli.get_many(&key_refs)?;
-    let missing: Vec<String> = names
-        .iter()
-        .filter(|name| {
-            !skip.contains(*name)
-                && state
-                    .get(&format!("{SEEN}:{name}"))
-                    .and_then(|t| t.parse::<i64>().ok())
-                    .is_none()
-        })
-        .cloned()
-        .collect();
-    if !missing.is_empty() {
-        ensure_noticed(center, &missing)?;
-        let added_keys: Vec<String> = missing.iter().map(|n| format!("{SEEN}:{n}")).collect();
-        let added_refs: Vec<&str> = added_keys.iter().map(String::as_str).collect();
-        state.extend(center.cli.get_many(&added_refs)?);
-    }
-    let mut unfiltered_min: Option<i64> = None;
-    let mut filtered: Vec<(&str, i64, Vec<String>)> = Vec::new();
-    let cur_now = now();
-
-    for name in names {
-        if skip.contains(name) {
-            continue;
-        }
-        let Some(at) = state
-            .get(&format!("{SEEN}:{name}"))
-            .and_then(|t| t.parse::<i64>().ok())
-        else {
-            continue;
-        };
-        if state
-            .get(&format!("{FAILED}:{name}"))
-            .and_then(|t| parse_failure(t))
-            .is_some_and(|f| cur_now < retry_at(center, &f))
-        {
-            continue;
-        }
-        let kinds = subscribed_events(center, name)?;
-        if kinds.is_empty() {
-            unfiltered_min = Some(unfiltered_min.map_or(at, |m| m.min(at)));
-        } else {
-            filtered.push((name.as_str(), at, kinds));
-        }
-    }
-
-    if let Some(min_at) = unfiltered_min
-        && unfiltered_events_due(center, min_at, known_main, main_exact)?
-    {
-        return Ok(true);
-    }
-    if filtered.is_empty() {
-        return Ok(false);
-    }
-    filtered_events_due(center, &filtered)
 }
 
 fn unfiltered_events_due(
@@ -253,8 +179,7 @@ fn filtered_events_due(center: &Center, filtered: &[(&str, i64, Vec<String>)]) -
     let resp = center.ask(json!({
         "op": "events", "since": min_at, "limit": 1, "kinds": union,
     }))?;
-    let list = resp["events"].as_array();
-    if let Some(first) = list.and_then(|a| a.first()) {
+    if let Some(first) = resp["events"].as_array().and_then(|a| a.first()) {
         let ev_seq = first["seq"].as_i64().unwrap_or(0);
         let ev_kind = first["kind"].as_str().unwrap_or("");
         if filtered
@@ -263,7 +188,6 @@ fn filtered_events_due(center: &Center, filtered: &[(&str, i64, Vec<String>)]) -
         {
             return Ok(true);
         }
-        // Multiple filtered plugins at different cursors: check each remaining one individually.
         for (name, at, kinds) in filtered {
             let one = center.ask(json!({
                 "op": "events", "since": at, "limit": 1, "kinds": kinds,
@@ -272,226 +196,137 @@ fn filtered_events_due(center: &Center, filtered: &[(&str, i64, Vec<String>)]) -
                 return Ok(true);
             }
             let next = one["next"].as_i64().unwrap_or(*at);
-            advance_seen(center, name, *at, next)?;
+            delivery::advance_unmatched_locked(center, name, *at, next, kinds)?;
         }
         return Ok(false);
     }
     let next = resp["next"].as_i64().unwrap_or(min_at);
-    for (name, at, _) in filtered {
-        advance_seen(center, name, *at, next)?;
+    for (name, at, kinds) in filtered {
+        delivery::advance_unmatched_locked(center, name, *at, next, kinds)?;
     }
     Ok(false)
 }
 
-enum Told {
-    /// So many events, and it has them all now.
-    All(usize),
-    /// So many events, and then it failed.
-    Failed(usize),
-    /// It failed not long ago, and is left alone for now.
-    Later,
-}
-
-/// Fetch the next batch of events for `program` after `at` via `op: "events"`.
-/// The kernel guarantees `next` (and every returned event) is durable before
-/// returning. Returns `Ok(None)` when no matching events remain (after
-/// advancing `event_seen:<name>` past any trailing unmatched durable events).
-fn next_batch(
+/// Whether any idle (non-busy) subscriber in `names` is owed matching events
+/// and eligible to run now. Always ensures missing `event_seen:*` cursors are
+/// initialized synchronously.
+fn events_due_for_kick(
     center: &Center,
-    name: &str,
-    at: i64,
-    kinds: &[String],
-) -> Result<Option<(Vec<Value>, i64)>> {
-    let req = if kinds.is_empty() {
-        json!({"op": "events", "since": at, "limit": BATCH})
-    } else {
-        json!({"op": "events", "since": at, "limit": BATCH, "kinds": kinds})
-    };
-    let batch = center.ask(req)?;
-    let list = batch["events"].as_array().cloned().unwrap_or_default();
-    let next = batch["next"].as_i64().unwrap_or(at);
-    if list.is_empty() {
-        advance_seen(center, name, at, next)?;
-        return Ok(None);
+    names: &[String],
+    known_main: Option<&MainInfo>,
+    main_exact: bool,
+) -> Result<bool> {
+    if names.is_empty() {
+        return Ok(false);
     }
-    let last = list.last().and_then(|e| e["seq"].as_i64()).unwrap_or(at);
-    Ok(Some((list, next.max(last))))
+    let mut keys = Vec::with_capacity(names.len() * 2);
+    for name in names {
+        keys.push(format!("{SEEN}:{name}"));
+        keys.push(format!("{FAILED}:{name}"));
+    }
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let mut state = center.cli.get_many(&key_refs)?;
+    let missing: Vec<String> = names
+        .iter()
+        .filter(|name| {
+            state
+                .get(&format!("{SEEN}:{name}"))
+                .and_then(|t| t.parse::<i64>().ok())
+                .is_none()
+        })
+        .cloned()
+        .collect();
+    if !missing.is_empty() {
+        ensure_noticed(center, &missing)?;
+        let added_keys: Vec<String> = missing.iter().map(|n| format!("{SEEN}:{n}")).collect();
+        let added_refs: Vec<&str> = added_keys.iter().map(String::as_str).collect();
+        state.extend(center.cli.get_many(&added_refs)?);
+    }
+
+    let mut unfiltered_min: Option<i64> = None;
+    let mut filtered: Vec<(&str, i64, Vec<String>)> = Vec::new();
+    let cur_now = now();
+
+    for name in names {
+        let Some(at) = state
+            .get(&format!("{SEEN}:{name}"))
+            .and_then(|t| t.parse::<i64>().ok())
+        else {
+            continue;
+        };
+        if state
+            .get(&format!("{FAILED}:{name}"))
+            .and_then(|t| parse_failure(t))
+            .filter(|f| failure_applies(f, at))
+            .is_some_and(|f| cur_now < retry_at(center, &f))
+        {
+            continue;
+        }
+        if main_exact && known_main.is_some_and(|m| m.last_event <= at) {
+            continue;
+        }
+        if locks::is_busy(&center.dir, name) {
+            continue;
+        }
+        let kinds = subscribed_events(center, name)?;
+        if kinds.is_empty() {
+            unfiltered_min = Some(unfiltered_min.map_or(at, |m| m.min(at)));
+        } else {
+            filtered.push((name.as_str(), at, kinds));
+        }
+    }
+
+    if let Some(min_at) = unfiltered_min
+        && unfiltered_events_due(center, min_at, known_main, main_exact)?
+    {
+        return Ok(true);
+    }
+    if filtered.is_empty() {
+        return Ok(false);
+    }
+    filtered_events_due(center, &filtered)
 }
 
-/// Hand one program what it is owed, a batch at a time. The place it has
-/// got to moves only when it says it took a batch (it ends with success):
-/// after a failure or a crash of ours it is handed the same events again.
-fn tell(center: &Center, program: &exec::Program) -> Result<Told> {
-    let name = &program.name;
-    let mut at = match seen(center, name)? {
+/// Post-unlock recheck for a single subscriber: returns `true` when `name` is
+/// still registered, not in backoff, and owed matching events.
+fn subscriber_due(center: &Center, name: &str) -> Result<bool> {
+    if !is_registered(center, name)? {
+        return Ok(false);
+    }
+    let at = match seen(center, name)? {
         Some(at) => at,
         None => {
-            ensure_noticed(center, std::slice::from_ref(name))?;
+            ensure_noticed(center, &[name.to_string()])?;
             let Some(at) = seen(center, name)? else {
-                return Ok(Told::All(0));
+                return Ok(false);
             };
             at
         }
     };
-    let mut failed = failure(center, name);
-    if failed.as_ref().is_some_and(|f| now() < retry_at(center, f)) {
-        return Ok(Told::Later);
+    if failure(center, name)
+        .filter(|f| failure_applies(f, at))
+        .is_some_and(|f| now() < retry_at(center, &f))
+    {
+        return Ok(false);
     }
     let kinds = subscribed_events(center, name)?;
-    let places = exec::Places::of(center);
-    let limit = center.git.config_secs("aigit.eventTimeout", 60);
-    let part = Some(name.as_str()).filter(|n| !n.is_empty());
-    let scratch = exec::scratch(&center.dir, &format!("event-{}", part.unwrap_or("hook")))?;
-    let mut told = 0;
-    loop {
-        let Some((events, next_seen)) = next_batch(center, name, at, &kinds)? else {
-            return Ok(Told::All(told));
-        };
-        let first = events.first().and_then(|e| e["seq"].as_i64());
-        let input: String = events.iter().map(|event| format!("{event}\n")).collect();
-        test_pause("tell");
-        // It holds nothing of ours and may run any command of ours
-        // (`exec::Called::OnEvent`).
-        let why = match program.command(POINT, exec::Called::OnEvent, &places) {
-            Err(why) => Some(why.message),
-            Ok(mut cmd) => {
-                cmd.current_dir(&center.git.common);
-                center.done(); // it may run for a while
-                exec::run(cmd, &scratch, &input, limit, &|| Ok(false))?.failure(limit, 2000)
-            }
-        };
-        let note = format!("{FAILED}:{name}");
-        match why {
-            None => {
-                let seen_key = format!("{SEEN}:{name}");
-                let next_text = next_seen.to_string();
-                let at_text = at.to_string();
-                center
-                    .cli
-                    .cas_and_delete(&seen_key, Some(&at_text), &next_text, &note)?;
-                at = next_seen;
-                told += events.len();
-                failed = None; // a failure after this one is the first in a row
-            }
-            Some(why) => {
-                let tries = failed.as_ref().and_then(|f| f["tries"].as_i64());
-                let tries = tries.unwrap_or(0);
-                let record = json!({"seq": first, "time": now(), "tries": tries + 1, "why": why});
-                center.cli.set(&note, &record.to_string())?;
-                return Ok(Told::Failed(told));
-            }
-        }
+    if kinds.is_empty() {
+        return unfiltered_events_due(center, at, None, false);
     }
+    let one = center.ask(json!({
+        "op": "events", "since": at, "limit": 1, "kinds": kinds,
+    }))?;
+    if one["events"].as_array().is_some_and(|a| !a.is_empty()) {
+        return Ok(true);
+    }
+    let next = one["next"].as_i64().unwrap_or(at);
+    delivery::advance_unmatched_locked(center, name, at, next, &kinds)?;
+    Ok(false)
 }
 
-/// Tell every program in `programs` what it is owed, all at once: one that
-/// takes long (up to `aigit.eventTimeout`) holds up none of the others.
-/// Each is told with a center handle of its own (not shared between threads);
-/// what each has been told is kept under its own name.
-fn tell_all(center: &Center, programs: &[exec::Program]) -> Vec<(String, Result<Told>)> {
-    if let [program] = programs {
-        return vec![(program.shown(POINT), tell(center, program))];
-    }
-    let common = &center.git.common;
-    center.done();
-    std::thread::scope(|scope| {
-        let running: Vec<_> = programs
-            .iter()
-            .map(|program| {
-                let told = scope.spawn(move || tell(&Center::open(common)?, program));
-                (program.shown(POINT), told)
-            })
-            .collect();
-        running
-            .into_iter()
-            .map(|(shown, told)| {
-                let told = told
-                    .join()
-                    .unwrap_or_else(|_| err("internal", "送事件的线程异常退出"));
-                (shown, told)
-            })
-            .collect()
-    })
-}
-
-/// Hand over what is owed. One at a time: a second one returns at once.
-/// `told`: how many events each program took.
-pub fn run(center: &Center, mut initial_lock: Option<LockGuard>) -> Result<Value> {
-    let mut told = Map::new();
-    let mut skip = BTreeSet::new();
-    let mut first_pass = true;
-    loop {
-        let lock = match initial_lock.take() {
-            Some(g) => g,
-            None => match LockGuard::try_take(&center.lock_path(LOCK))? {
-                Some(g) => g,
-                None => {
-                    if first_pass {
-                        return Ok(json!({"running": true, "told": told}));
-                    }
-                    return Ok(json!({"running": false, "told": told}));
-                }
-            },
-        };
-        first_pass = false;
-        // Only the one holding the lock tells: what is in `tmp/` is left
-        // by one that was killed.
-        exec::sweep(&center.dir, "event-", std::time::Duration::ZERO);
-        let programs: Vec<exec::Program> = exec::programs(center, POINT, KEY)?
-            .into_iter()
-            .filter(|program| !skip.contains(&program.name))
-            .collect();
-        // When any plugin filters by event kinds, flush the durability watermark
-        // once via `op: "main"` so `op: "events"` can advance `next` past
-        // trailing unmatched events all the way to the current newest event.
-        let has_filtered = programs
-            .iter()
-            .any(|p| subscribed_events(center, &p.name).is_ok_and(|k| !k.is_empty()));
-        if has_filtered {
-            let _ = center.main_info(false)?;
-        }
-        let mut first_error = None;
-        for (program, (shown, result)) in programs.iter().zip(tell_all(center, &programs)) {
-            let count = match result {
-                Ok(Told::All(count)) => count,
-                Ok(Told::Failed(count)) => {
-                    skip.insert(program.name.clone());
-                    count
-                }
-                Ok(Told::Later) => {
-                    skip.insert(program.name.clone());
-                    0
-                }
-                Err(e) => {
-                    skip.insert(program.name.clone());
-                    first_error.get_or_insert(e);
-                    0
-                }
-            };
-            let sum = told.entry(shown).or_insert(json!(0));
-            *sum = json!(sum.as_u64().unwrap_or(0) + count as u64);
-        }
-        drop(lock);
-        if let Some(e) = first_error {
-            return Err(e);
-        }
-        center.done();
-        // Events may have come while we were letting go, to someone who found the lock taken.
-        let names = exec::names(center, POINT, KEY)?;
-        if !events_due_for(center, &names, &skip, None, false)? {
-            return Ok(json!({"running": false, "told": told}));
-        }
-    }
-}
-
-/// After a command (or request stream line): if anyone in `names` is owed
-/// matching events, start a program that hands them over. Nobody waits for it.
-/// While one is handing over none is started: that one looks again before it
-/// ends (`run`), and what this command left is there for it to find.
-///
-/// When `defer_spawn` is true (a spread-only runner was just kicked), still
-/// run `events_due_for` so missing `event_seen:*` cursors are initialized
-/// synchronously, but let that runner's exit spawn `plugin run` after `spread`.
+/// After a command (or request stream line): if any idle subscriber in `names`
+/// is owed matching events, start `aigit plugin run` in the background. Busy
+/// subscribers are skipped here and recheck after releasing their own locks.
 pub fn kick(
     center: &Center,
     names: &[String],
@@ -502,15 +337,10 @@ pub fn kick(
     if names.is_empty() || std::env::var_os("AIGIT_NO_RUNNER").is_some() {
         return;
     }
-    if !events_due_for(center, names, &BTreeSet::new(), known_main, main_exact).unwrap_or(false) {
+    if !events_due_for_kick(center, names, known_main, main_exact).unwrap_or(false) {
         return;
     }
-    if defer_spawn {
-        return;
-    }
-    // Let go at once, before the one we start asks for it.
-    let taken = |lock: File| matches!(try_take(&lock), Ok(false));
-    if lock_at(&center.lock_path(LOCK)).is_ok_and(taken) {
+    if defer_spawn || locks::legacy_exclusive_busy(&center.dir) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {

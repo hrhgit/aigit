@@ -309,3 +309,102 @@ fn plugin_status_reads_status_json_without_spawning_and_remove_deletes_it() {
         "must spawn process when status.json is absent"
     );
 }
+
+#[test]
+fn filtered_subscriber_advances_independently_while_peer_is_paused() {
+    let lab = Lab::new("sub-filtered-with-busy-peer");
+    let repo = lab.repo();
+    let entered = lab.root.join("slow-entered");
+    let go = lab.root.join("slow-go");
+    let slow_script = format!(
+        "[ \"$1\" = on-event ] || exit 9\n\
+         if [ ! -e '{entered}' ]; then\n\
+           touch '{entered}'\n\
+           n=0\n\
+           while [ ! -e '{go}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n\
+         fi\n\
+         cat >> '{}'",
+        lab.root.join("slow").display(),
+        entered = entered.display(),
+        go = go.display(),
+    );
+    lab.plugin("slow", &slow_script);
+    lab.quiet(&repo, &["plugin", "add", "slow", "--on-event"]);
+
+    let hit_file = lab.root.join("land-only-hits");
+    let ev_file = lab.root.join("land-only-events");
+    let filter_script = format!(
+        "[ \"$1\" = on-event ] || exit 9\necho x >> '{}'\ncat >> '{}'",
+        hit_file.display(),
+        ev_file.display(),
+    );
+    lab.plugin("landonly", &filter_script);
+    lab.quiet(
+        &repo,
+        &[
+            "plugin",
+            "add",
+            "landonly",
+            "--on-event",
+            "--events",
+            "landed",
+        ],
+    );
+
+    // First publish pauses `slow` and emits no `landed` event.
+    let a = work(&lab, "a", 2);
+    lab.ok(&a, &["publish"]);
+    lab.wait_until("slow enters barrier", || entered.exists());
+    assert!(
+        !hit_file.exists(),
+        "unmatched publish must not spawn filtered plugin"
+    );
+
+    // Explicit `plugin run` while `slow` is paused advances `landonly` past unmatched events.
+    let ran = lab.quiet(&repo, &["plugin", "run"]);
+    assert_eq!(ran["running"], true, "{ran}");
+    assert_eq!(ran["told"]["aigit-landonly"], 0, "{ran}");
+    assert!(!hit_file.exists());
+    let ls = lab.quiet(&repo, &["plugin", "ls"]);
+    let row = ls["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "landonly")
+        .unwrap();
+    assert_eq!(row["behind"], 0, "filtered cursor must advance: {row}");
+
+    // Land while `slow` is STILL paused: `landonly` receives `landed` immediately.
+    lab.ok(&a, &["land"]);
+    lab.wait_until("landonly receives landed while slow paused", || {
+        fs::read_to_string(&ev_file)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|e| e["kind"] == "landed")
+    });
+    assert_eq!(fs::read_to_string(&hit_file).unwrap().lines().count(), 1);
+
+    // Release slow and wait for all locks to clear.
+    fs::write(&go, "").unwrap();
+    lab.wait_until("slow catches up with landed", || {
+        fs::read_to_string(lab.root.join("slow"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|e| e["kind"] == "landed")
+    });
+    let locks_dir = lab.data().join("event-locks");
+    lab.wait_until("event locks released", || {
+        fs::read_dir(&locks_dir).map_or(true, |entries| {
+            entries.flatten().all(|entry| {
+                fs::File::options()
+                    .write(true)
+                    .open(entry.path())
+                    .or_else(|_| fs::File::open(entry.path()))
+                    .map_or(true, |f| f.try_lock().is_ok())
+            })
+        })
+    });
+    lab.settle();
+}

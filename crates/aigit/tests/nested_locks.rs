@@ -169,8 +169,16 @@ fn follow_command_matrix_self_dir_returns_nested_and_queue_wait_succeeds() {
     );
 }
 
+fn exported_lock_paths(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<Value>>(raw.trim())
+        .unwrap_or_else(|e| panic!("bad AIGIT_LOCKS `{raw}`: {e}"))
+        .into_iter()
+        .filter_map(|item| item["path"].as_str().map(str::to_string))
+        .collect()
+}
+
 #[test]
-fn on_event_exports_event_lock_and_allows_status_publish_and_plugin_run() {
+fn on_event_exports_subscriber_lock_and_allows_status_publish_and_plugin_run() {
     let lab = Lab::new("nested-on-event");
     let repo = lab.repo();
     let w = lab.connect("w");
@@ -207,13 +215,92 @@ fn on_event_exports_event_lock_and_allows_status_publish_and_plugin_run() {
     );
 
     let locks_env = fs::read_to_string(&env_out).unwrap();
+    let paths = exported_lock_paths(&locks_env);
     assert!(
-        locks_env.contains("event.lock"),
-        "on-event must receive event.lock in AIGIT_LOCKS: {locks_env}"
+        paths.iter().any(|p| {
+            let path = Path::new(p);
+            path.parent().and_then(|d| d.file_name()) == Some("event-locks".as_ref())
+                && path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("p-watcher-") && n.ends_with(".event.lock"))
+        }),
+        "on-event must export watcher's own per-subscriber lock under event-locks/: {locks_env}"
+    );
+    assert!(
+        !paths
+            .iter()
+            .any(|p| Path::new(p).file_name() == Some("event.lock".as_ref())),
+        "shared event.lock must not be exported as an exclusive lock: {locks_env}"
     );
     let st = read_json(&st_out);
     assert_eq!(st["ok"], true, "status in on-event must succeed: {st}");
     let pr = read_json(&run_out);
     assert_eq!(pr["ok"], true, "nested plugin run must return fast: {pr}");
     assert_eq!(pr["running"], true, "{pr}");
+}
+
+#[test]
+fn on_event_nested_plugin_run_serves_idle_peer_without_exporting_peer_lock() {
+    let lab = Lab::new("nested-on-event-peer");
+    let repo = lab.repo();
+    let w = lab.connect("w");
+    let aigit = common::AIGIT;
+
+    let peer_out = lab.root.join("peer-events.log");
+    let entered = lab.root.join("w-entered");
+    let go = lab.root.join("w-go");
+    let env2 = lab.root.join("w2-locks.txt");
+    let run2 = lab.root.join("w2-run.json");
+    let body = format!(
+        "cat > /dev/null\n\
+         if [ ! -e '{entered}' ]; then\n\
+           printf '%s' \"${{AIGIT_LOCKS:-}}\" > '{env2}'\n\
+           touch '{entered}'\n\
+           n=0\n\
+           while [ ! -e '{go}' ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done\n\
+           '{aigit}' -C '{repo}' --json plugin run > '{run2}' 2>&1 || true\n\
+         fi\n\
+         exit 0\n",
+        entered = entered.display(),
+        env2 = env2.display(),
+        go = go.display(),
+        aigit = aigit,
+        repo = repo.display(),
+        run2 = run2.display(),
+    );
+    lab.plugin("watcher", &body);
+    lab.quiet(&repo, &["plugin", "add", "watcher", "--on-event"]);
+    lab.plugin("peer", &format!("cat >> '{}'", peer_out.display()));
+    lab.quiet(&repo, &["plugin", "add", "peer", "--on-event"]);
+
+    lab.set_line(&w, "f.txt", 3, "second-event");
+    lab.quiet(&w, &["publish"]);
+    std::thread::scope(|scope| {
+        let h = scope.spawn(|| lab.quiet(&repo, &["plugin", "run"]));
+        lab.wait_until("watcher paused and peer done batch 1", || {
+            entered.exists() && fs::read_to_string(&peer_out).is_ok_and(|s| !s.is_empty())
+        });
+        lab.set_line(&w, "f.txt", 4, "third-event");
+        lab.quiet(&w, &["publish"]);
+        fs::write(&go, "").unwrap();
+        let _ = h.join().unwrap();
+    });
+    let paths = exported_lock_paths(&fs::read_to_string(&env2).unwrap());
+    assert!(
+        paths.iter().any(|p| p.contains("p-watcher-")),
+        "watcher must export its own lock: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.contains("p-peer-")),
+        "watcher must not export sibling peer's lock: {paths:?}"
+    );
+    let pr = read_json(&run2);
+    assert_eq!(pr["ok"], true, "{pr}");
+    assert_eq!(pr["running"], true, "{pr}");
+    assert!(
+        pr["told"]["aigit-peer"].as_u64().unwrap_or(0) >= 1,
+        "nested plugin run must deliver to idle peer: {pr}"
+    );
+    lab.wait_idle();
 }

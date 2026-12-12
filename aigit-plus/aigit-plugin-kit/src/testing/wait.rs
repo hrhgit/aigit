@@ -14,12 +14,13 @@ use std::time::{Duration, Instant};
 /// 整个测试树共用的条件等待截止时间（防卡死，按高负载机器定）。
 pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
 
-/// 内核后台辅助进程可能持有的中心锁文件名。
+/// 内核后台辅助进程可能持有的静态中心锁文件名。
 ///
 /// 集中保留在此一处的原因（`#42`）：
 /// 1. 现有内核命令（`aigit queue ls`、`aigit plugin ls` 等）只报告状态，不提供阻塞等待
 ///    已脱离后台进程（`runner` 持 `runner.lock`、`spread` 持 `spread.lock`/`branch.lock`、
-///    `plugin run` 持 `event.lock`、`refresh` 持 `refresh.lock`）释放句柄的命令；
+///    `plugin run` 持 `event.lock` 共享锁及 `event-locks/*.event.lock`、`refresh` 持 `refresh.lock`）
+///    释放句柄的命令；
 /// 2. `Drop` 清理临时仓库时，测试可能已故意损坏或删掉 `.git/aigit`，此时再起 `aigit` 子进程会失败。
 ///
 /// 若日后内核新增 `wait-idle` 等排空命令，只需改这里一处即可让所有插件测试一起切换。
@@ -40,6 +41,20 @@ fn lock_is_free(path: &Path) -> bool {
         .map_or(true, |f| f.try_lock().is_ok())
 }
 
+/// 检查 `<data_dir>/event-locks/*.event.lock` 是否全部空闲；目录不存在时直接返回 true，避免无谓扫描。
+fn dynamic_event_locks_free(data_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("event-locks")) else {
+        return true;
+    };
+    entries.flatten().all(|entry| {
+        let is_event_lock = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.ends_with(".event.lock"));
+        !is_event_lock || lock_is_free(&entry.path())
+    })
+}
+
 /// 等待指定锁文件列表全部连续两次可无阻塞加锁（已释放），最多等 `limit`。
 pub fn wait_locks_free(locks: &[PathBuf], limit: Duration) {
     let until = Instant::now() + limit;
@@ -51,8 +66,8 @@ pub fn wait_locks_free(locks: &[PathBuf], limit: Duration) {
     }
 }
 
-/// 等待中心数据目录 `data_dir` 下的内核后台锁（以及调用方追加的插件锁如 `worker.lock`）全部释放，
-/// 防止后台辅助进程在临时目录删除时继续写入或留下竞态。
+/// 等待中心数据目录 `data_dir` 下的内核后台锁、动态订阅者事件锁（`event-locks/*.event.lock`）
+/// 以及调用方追加的插件锁（如 `worker.lock`）全部释放，防止后台辅助进程在临时目录删除时继续写入或留下竞态。
 pub fn wait_center_idle(data_dir: &Path, extra_locks: &[PathBuf], limit: Duration) {
     if !data_dir.is_dir() && extra_locks.is_empty() {
         return;
@@ -62,7 +77,13 @@ pub fn wait_center_idle(data_dir: &Path, extra_locks: &[PathBuf], limit: Duratio
         .map(|name| data_dir.join(name))
         .collect();
     locks.extend(extra_locks.iter().cloned());
-    wait_locks_free(&locks, limit);
+    let until = Instant::now() + limit;
+    let mut quiet = 0;
+    while quiet < 2 && Instant::now() < until {
+        let all = locks.iter().all(|p| lock_is_free(p)) && dynamic_event_locks_free(data_dir);
+        quiet = if all { quiet + 1 } else { 0 };
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// 轮询等待 `done()` 成立，超过 `limit` 则 panic；返回实际耗时。
@@ -238,6 +259,35 @@ mod tests {
         handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(elapsed >= Duration::from_millis(40), "elapsed={elapsed:?}");
+    }
+
+    #[test]
+    fn wait_center_idle_waits_for_dynamic_event_lock_to_release() {
+        let dir = std::env::temp_dir().join(format!(
+            "aigit-kit-evlock-{}-{}",
+            std::process::id(),
+            crate::now()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let locks_dir = dir.join("event-locks");
+        std::fs::create_dir_all(&locks_dir).unwrap();
+        let lock_path = locks_dir.join("p-demo-64656d6f.event.lock");
+        let file = File::create(&lock_path).unwrap();
+        file.lock().unwrap();
+        let released = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_child = released.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            released_child.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(file);
+        });
+        wait_center_idle(&dir, &[], Duration::from_secs(2));
+        assert!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            "wait_center_idle returned before dynamic event lock was released"
+        );
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

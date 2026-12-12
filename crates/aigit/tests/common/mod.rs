@@ -18,7 +18,9 @@ pub const AIGIT: &str = env!("CARGO_BIN_EXE_aigit");
 pub const LINES: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n";
 /// Main: a ref of the center's own, not a branch.
 pub const MAIN: &str = "refs/aigit/main";
-/// All center locks a background runner / event delivery / conflict refresh may hold.
+/// Static center locks a background runner / event delivery / conflict refresh may hold.
+/// Dynamic per-subscriber locks under `event-locks/*.event.lock` are also checked by
+/// `wait::wait_locks_free` whenever `event-locks/` exists.
 pub const CENTER_LOCKS: &[&str] = &[
     "runner.lock",
     "queue.lock",

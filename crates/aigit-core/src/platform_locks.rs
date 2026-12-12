@@ -17,7 +17,13 @@ use std::time::Duration;
 pub const ENV: &str = "AIGIT_LOCKS";
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
-static HELD: LazyLock<Mutex<Vec<(u64, PathBuf)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+struct Held {
+    token: u64,
+    path: PathBuf,
+    private: bool,
+}
+
+static HELD: LazyLock<Mutex<Vec<Held>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
 /// A file to take a lock on, made if missing; not taken yet.
 pub fn lock_at(path: &Path) -> io::Result<File> {
@@ -44,7 +50,7 @@ pub struct LockGuard {
 impl Drop for LockGuard {
     fn drop(&mut self) {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(t, _)| *t == self.token) {
+        if let Some(pos) = held.iter().position(|h| h.token == self.token) {
             held.swap_remove(pos);
         }
     }
@@ -58,7 +64,7 @@ impl LockGuard {
         check_not_held(path)?;
         let file = lock_at(path)?;
         file.lock()?;
-        Ok(Self::register(file, path))
+        Ok(Self::register(file, path, false))
     }
 
     /// Acquire an exclusive lock on `path`, blocking up to `timeout`. Fails
@@ -70,12 +76,27 @@ impl LockGuard {
         let Some(file) = platform::lock_timeout(file, timeout)? else {
             return Ok(None);
         };
-        Ok(Some(Self::register(file, path)))
+        Ok(Some(Self::register(file, path, false)))
     }
 
     /// Try to acquire an exclusive lock on `path` without blocking. Returns
     /// `Ok(None)` if already held; registers in `HELD` on success.
     pub fn try_take(path: &Path) -> Result<Option<Self>> {
+        Self::try_take_scoped(path, false)
+    }
+
+    /// Keep this lock visible for re-entry checks, but export it to just
+    /// the child explicitly chosen by the holder. Parallel callbacks must
+    /// never transiently inherit a sibling's lock.
+    pub fn try_take_private(path: &Path) -> Result<Option<Self>> {
+        Self::try_take_scoped(path, true)
+    }
+
+    pub fn child_env(&self) -> Option<String> {
+        export_for(Some(self.token))
+    }
+
+    fn try_take_scoped(path: &Path, private: bool) -> Result<Option<Self>> {
         if find_holder(path).is_some() {
             return Ok(None);
         }
@@ -83,7 +104,7 @@ impl LockGuard {
         if !try_take(&file)? {
             return Ok(None);
         }
-        Ok(Some(Self::register(file, path)))
+        Ok(Some(Self::register(file, path, private)))
     }
 
     /// Remove this lock from the in-process `AIGIT_LOCKS` export table while
@@ -91,7 +112,7 @@ impl LockGuard {
     /// its `pre-land` check loop so `followCommand` during `spread` can wait).
     pub fn unexport(&mut self) {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = held.iter().position(|(t, _)| *t == self.token) {
+        if let Some(pos) = held.iter().position(|h| h.token == self.token) {
             held.swap_remove(pos);
         }
     }
@@ -100,17 +121,23 @@ impl LockGuard {
     pub fn reexport(&mut self, path: &Path) {
         let norm = normalize(path);
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if !held.iter().any(|(t, _)| *t == self.token) {
-            held.push((self.token, norm));
+        if !held.iter().any(|h| h.token == self.token) {
+            held.push(Held {
+                token: self.token,
+                path: norm,
+                private: false,
+            });
         }
     }
 
-    fn register(file: File, path: &Path) -> Self {
+    fn register(file: File, path: &Path, private: bool) -> Self {
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         let norm = normalize(path);
-        HELD.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((token, norm));
+        HELD.lock().unwrap_or_else(|e| e.into_inner()).push(Held {
+            token,
+            path: norm,
+            private,
+        });
         Self { _file: file, token }
     }
 }
@@ -162,8 +189,8 @@ fn find_holder(path: &Path) -> Option<(u32, PathBuf)> {
     let want = normalize(path);
     {
         let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, p)) = held.iter().find(|(_, p)| same_path(p, &want)) {
-            return Some((std::process::id(), p.clone()));
+        if let Some(h) = held.iter().find(|h| same_path(&h.path, &want)) {
+            return Some((std::process::id(), h.path.clone()));
         }
     }
     inherited_live()
@@ -197,10 +224,15 @@ pub fn check_not_held(path: &Path) -> Result<()> {
 /// by this process) for `AIGIT_LOCKS` in a child external command. Returns
 /// `None` when no locks are held.
 pub fn export_env() -> Option<String> {
+    export_for(None)
+}
+
+fn export_for(token: Option<u64>) -> Option<String> {
     let mut entries: Vec<(u32, PathBuf)> = inherited_live();
     let me = std::process::id();
     let held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, p) in held.iter() {
+    for h in held.iter().filter(|h| !h.private || token == Some(h.token)) {
+        let p = &h.path;
         if !entries
             .iter()
             .any(|(pid, existing)| *pid == me && same_path(existing, p))
@@ -259,6 +291,28 @@ mod tests {
         drop(guard);
         assert!(check_not_held(&lock_path).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_locks_belong_to_one_callback_and_still_detect_reentry() {
+        let dir = std::env::temp_dir().join(format!("aigit-private-locks-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("first.lock");
+        let a = LockGuard::try_take_private(&path).unwrap().unwrap();
+        let b = LockGuard::try_take_private(&dir.join("second.lock"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(check_not_held(&path).unwrap_err().code, "nested");
+        let contains = |env: Option<String>| {
+            parse_live(&env.unwrap_or_default())
+                .into_iter()
+                .any(|(_, p)| same_path(&p, &normalize(&path)))
+        };
+        assert!(contains(a.child_env()));
+        assert!(!contains(b.child_env()));
+        assert!(!contains(export_env()));
+        drop((a, b));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

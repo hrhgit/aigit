@@ -68,17 +68,23 @@ pub struct Program {
 
 /// Who there is for `point`, by name: "" for `hooks/<point>` if present, then
 /// every unique name under `key` in config order.
-pub fn names(center: &Center, point: &str, key: &str) -> Result<Vec<String>> {
+pub fn names_at(data_dir: &Path, git: &git::Git, point: &str, key: &str) -> Result<Vec<String>> {
     let mut found = vec![];
-    if platform::find_hook(&center.dir.join("hooks"), point).is_some() {
+    if platform::find_hook(&data_dir.join("hooks"), point).is_some() {
         found.push(String::new());
     }
-    for name in center.git.config_all(key)? {
+    for name in git.config_all(key)? {
         if !found.contains(&name) {
             found.push(name);
         }
     }
     Ok(found)
+}
+
+/// Who there is for `point`, by name: "" for `hooks/<point>` if present, then
+/// every unique name under `key` in config order.
+pub fn names(center: &Center, point: &str, key: &str) -> Result<Vec<String>> {
+    names_at(&center.dir, &center.git, point, key)
 }
 
 /// The programs for `point` (see `names`), each with where it is.
@@ -188,7 +194,7 @@ impl Places {
 pub enum Called {
     /// Asked before a landing (runner holds `runner.lock`, no kernel lock held).
     PreLand,
-    /// Told of events (holds `event.lock`).
+    /// Told of events (holds only this subscriber's `.event.lock`).
     OnEvent,
     /// Asked how it stands, for `aigit status` (holds no locks).
     Status,

@@ -2,6 +2,7 @@
 //! dispatch (`aigit <name> …`).
 use super::exec;
 use super::locate;
+use super::locks;
 use super::pre_land;
 use super::{FAILED, KEY, POINT, SEEN, failure, seen, subscribed_events};
 use crate::center::{Center, CliDb};
@@ -30,7 +31,9 @@ pub fn list(center: &Center) -> Result<Value> {
             if point == POINT {
                 let at = seen(center, &program.name)?;
                 row["behind"] = json!(at.map_or(0, |at| (last - at).max(0)));
-                row["failed"] = failure(center, &program.name).unwrap_or(Value::Null);
+                let active_fail = failure(center, &program.name)
+                    .filter(|f| at.is_none_or(|cur| super::failure_applies(f, cur)));
+                row["failed"] = active_fail.unwrap_or(Value::Null);
                 row["events"] = json!(subscribed_events(center, &program.name)?);
             }
             rows.push(row);
@@ -125,13 +128,8 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
         }
     }
     let git = Git::new(common);
+    let was_on_event = points.on_event && git.config_all(KEY)?.iter().any(|v| v == name);
     let mut changed = false;
-    for (_, key) in &list {
-        if !git.config_local_all(key)?.iter().any(|v| v == name) {
-            git.config_local_add(key, name)?;
-            changed = true;
-        }
-    }
     let ev_key = exec::events_key(name);
     if !want_events.is_empty() {
         let before_events = git.config_local_all(&ev_key)?;
@@ -155,6 +153,12 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
         git.config_local_set(&key, path)?;
         changed = true;
     }
+    for (_, key) in &list {
+        if !git.config_local_all(key)?.iter().any(|v| v == name) {
+            git.config_local_add(key, name)?;
+            changed = true;
+        }
+    }
     let points_list: Vec<&str> = list.iter().map(|(p, _)| *p).collect();
     let mut out = json!({
         "name": name,
@@ -167,6 +171,9 @@ pub fn add(common: &Path, name: &str, points: Points, events: &[String]) -> Resu
         if crate::center::is_initialized(common) {
             let center = Center::open(common)?;
             super::ensure_noticed(&center, &[name.to_string()])?;
+            if !was_on_event {
+                center.cli.delete(&format!("{FAILED}:{name}"))?;
+            }
         }
         out["events"] = json!(git.config_all(&ev_key)?);
     }
@@ -211,10 +218,11 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
             still.push(*point);
         }
     }
+    let off_on_event = !git.config_all(KEY)?.iter().any(|v| v == name);
     let cli_path = common.join("aigit").join("cli").join("state.db");
     if cli_path.is_file() {
         let mut drop_keys = Vec::new();
-        if !git.config_all(KEY)?.iter().any(|v| v == name) {
+        if off_on_event {
             drop_keys.push(format!("{SEEN}:{name}"));
             drop_keys.push(format!("{FAILED}:{name}"));
         }
@@ -226,6 +234,9 @@ pub fn remove(common: &Path, name: &str, points: Points) -> Result<Value> {
             let refs: Vec<&str> = drop_keys.iter().map(String::as_str).collect();
             cli.delete_many(&refs)?;
         }
+    }
+    if removing_on_event && off_on_event {
+        locks::cleanup_removed_scratch(&common.join("aigit"), name);
     }
     let removing_status = list.iter().any(|(p, _)| *p == plugin_status::POINT);
     if removing_status

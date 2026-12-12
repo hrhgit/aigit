@@ -511,23 +511,13 @@ fn run(cli: Cli, session_slot: &mut Option<CenterSession>) -> Result<Out> {
                 told(r, plugin::list_text)
             }
             PluginCmd::Run => {
-                let event_lock = match try_bg_lock(&dir, plugin::LOCK, false)? {
-                    BgLock::Taken(lock) => Some(lock),
-                    BgLock::Busy => {
-                        let r = json!({"running": true, "told": {}});
-                        return out(r, "已经有一个程序在送事件");
-                    }
-                    BgLock::NoCenter => None,
-                };
+                if plugin::run_busy_before_prepare(&dir) {
+                    let r = json!({"running": true, "told": {}});
+                    return out(r, "已经有一个程序在送事件");
+                }
                 let center = session.prepare()?;
-                let r = plugin::run(center, event_lock)?;
-                let text = if r["running"] == true {
-                    "已经有一个程序在送事件".to_string()
-                } else {
-                    let told = r["told"].as_object().into_iter().flatten();
-                    let sum: u64 = told.filter_map(|(_, n)| n.as_u64()).sum();
-                    format!("交出了 {sum} 个事件")
-                };
+                let r = plugin::run(center)?;
+                let text = plugin::run_text(&r);
                 out(r, text)
             }
             PluginCmd::Add {

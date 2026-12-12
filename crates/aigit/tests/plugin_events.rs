@@ -190,8 +190,8 @@ fn nobody_has_to_start_the_handing_over() {
     });
 }
 
-// 71（续）. 有一个在送的时候，后面留下事件的命令不再起新的：在送的那个结束前会再看
-//     一眼，把新来的也送掉。后台程序的日志长了就从头写，不会一直长下去。
+// 71（续）. 同一订阅者（或全部欠着事件的订阅者）都在送的时候，后面留下事件的命令不再起新的：
+//     在送的那个放开自己的锁后会再看一眼，把新来的也送掉。后台程序的日志长了就从头写，不会一直长下去。
 #[test]
 fn while_one_hands_over_no_other_is_started() {
     let lab = Lab::new("busy");
@@ -317,7 +317,7 @@ fn a_program_told_of_events_may_run_any_command_of_ours() {
     assert_eq!(dirs["dirs"].as_array().map(Vec::len), Some(1), "{dirs}");
 }
 
-// 73. 同一时刻只有一个程序在送：第二个立刻返回，事件不会送两遍。
+// 73. 同一个订阅者同一时刻只有一个程序在送：第二个立刻返回，事件不会送两遍。
 #[test]
 fn events_are_handed_over_by_one_at_a_time() {
     let lab = quiet_lab("one");
@@ -431,6 +431,7 @@ fn with_nobody_named_nothing_is_started() {
     lab.settle();
     assert!(!lab.data().join("plugin.log").exists());
     assert!(!lab.data().join("event.lock").exists());
+    assert!(!lab.data().join("event-locks").exists());
     assert_eq!(
         lab.ok(&lab.repo(), &["plugin", "ls"])["plugins"],
         serde_json::json!([])

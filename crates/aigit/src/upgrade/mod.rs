@@ -141,24 +141,65 @@ fn locked_error(name: &str, holder: &str, path: &Path) -> Error {
         .with(json!({"lock": name, "holder": holder, "path": path.to_string_lossy()}))
 }
 
+const DYNAMIC_EVENT_LOCK_HOLDER: &str = "事件订阅者投递（aigit plugin run）";
+
+fn list_dynamic_event_locks(data_dir: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let dir = data_dir.join("event-locks");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with(".event.lock") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_file() {
+            found.push((format!("event-locks/{name_str}"), path));
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found)
+}
+
+fn check_or_take_lock(
+    path: &Path,
+    name: &str,
+    holder: &str,
+    dry_run: bool,
+    held: &mut Vec<LockGuard>,
+) -> Result<()> {
+    platform::check_not_held(path)?;
+    if dry_run {
+        if path.is_file() {
+            let f = File::options().read(true).write(true).open(path)?;
+            if !platform::try_take(&f)? {
+                return Err(locked_error(name, holder, path));
+            }
+        }
+        return Ok(());
+    }
+    let Some(guard) = LockGuard::try_take(path)? else {
+        return Err(locked_error(name, holder, path));
+    };
+    held.push(guard);
+    Ok(())
+}
+
 fn acquire_center_locks(data_dir: &Path, dry_run: bool) -> Result<Vec<LockGuard>> {
     let mut held = Vec::new();
     for &(name, holder) in CENTER_LOCKS {
-        let path = data_dir.join(name);
-        platform::check_not_held(&path)?;
-        if dry_run {
-            if path.is_file() {
-                let f = File::options().read(true).write(true).open(&path)?;
-                if !platform::try_take(&f)? {
-                    return Err(locked_error(name, holder, &path));
-                }
-            }
-            continue;
-        }
-        let Some(guard) = LockGuard::try_take(&path)? else {
-            return Err(locked_error(name, holder, &path));
-        };
-        held.push(guard);
+        check_or_take_lock(&data_dir.join(name), name, holder, dry_run, &mut held)?;
+    }
+    for (name, path) in list_dynamic_event_locks(data_dir)? {
+        check_or_take_lock(&path, &name, DYNAMIC_EVENT_LOCK_HOLDER, dry_run, &mut held)?;
     }
     Ok(held)
 }

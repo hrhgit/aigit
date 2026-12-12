@@ -176,8 +176,9 @@ fn connect_existing_behind_main_clears_spread_seen_and_catches_up() {
     assert_eq!(lab.read(&w2, "ahead.txt"), "ahead\n");
 }
 
-// A.2-4: `plugin run` 先拿 `event.lock`，拿不到直接退出，不做 `prepare()`
-// （不对齐 `main` 分支，也不关已消失目录的改动）。
+// A.2-4: `plugin run` 在 `prepare()` 前先核对旧版/升级排他 `event.lock` 以及全部已登记订阅者锁；
+// 全忙时直接退出，不做 `prepare()`（不对齐 `main` 分支，也不关已消失目录的改动）；
+// 但只要有空闲订阅者，就正常执行并向空闲订阅者投递。
 #[test]
 fn plugin_run_takes_lock_before_prepare() {
     let lab = Lab::new("plugin-run-lock-first");
@@ -200,7 +201,8 @@ fn plugin_run_takes_lock_before_prepare() {
     let b_before = lab.branch_main();
     assert_ne!(m_after, b_before);
 
-    // Hold `event.lock` while invoking `aigit plugin run`.
+    // 1. Exclusive `event.lock` held (pre-upgrade `plugin run` / `init --upgrade`):
+    //    exits before `prepare()`.
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -212,17 +214,53 @@ fn plugin_run_takes_lock_before_prepare() {
     let run = lab.quiet(&repo, &["plugin", "run"]);
     assert_eq!(run["running"], true, "{run}");
     assert_eq!(run["told"], json!({}), "{run}");
-
-    // Neither `mirror::align` nor `close_gone` ran.
     assert_eq!(
         lab.branch_main(),
         b_before,
-        "plugin run aligned main while event.lock was held"
+        "plugin run aligned main while exclusive event.lock was held"
     );
     let ch = lab.request(json!({"op": "changes", "ids": [gone_change]}));
     assert_eq!(ch.code, 0, "{}", ch.out);
     assert_eq!(ch.json["changes"][0]["state"], "open", "{}", ch.out);
     drop(lock);
+
+    // 2. All configured subscribers busy (only `watch` registered, its per-subscriber lock held):
+    //    also exits before `prepare()` without aligning `main` or closing gone changes.
+    lab.plugin("watch", "cat >/dev/null");
+    lab.quiet(&repo, &["plugin", "add", "watch", "--on-event"]);
+    let locks_dir = lab.data().join("event-locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    let sub_lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(locks_dir.join("p-watch-7761746368.event.lock"))
+        .unwrap();
+    sub_lock.lock().unwrap();
+
+    let run_sub = lab.quiet(&repo, &["plugin", "run"]);
+    assert_eq!(run_sub["running"], true, "{run_sub}");
+    assert_eq!(run_sub["told"], json!({}), "{run_sub}");
+    assert_eq!(
+        lab.branch_main(),
+        b_before,
+        "plugin run aligned main while all subscriber locks were held"
+    );
+    let ch2 = lab.request(json!({"op": "changes", "ids": [gone_change]}));
+    assert_eq!(ch2.json["changes"][0]["state"], "open", "{}", ch2.out);
+
+    // 3. Adding an idle peer while `watch` is still busy lets `plugin run` proceed and deliver.
+    let fast_log = lab.root.join("fast.log");
+    lab.plugin("fast", &format!("cat >> '{}'", fast_log.display()));
+    lab.quiet(&repo, &["plugin", "add", "fast", "--on-event"]);
+    let run_peer = lab.quiet(&repo, &["plugin", "run"]);
+    assert_eq!(run_peer["running"], true, "{run_peer}");
+    assert!(
+        run_peer["told"].get("aigit-fast").is_some(),
+        "idle peer must be served while watch is busy: {run_peer}"
+    );
+    drop(sub_lock);
 }
 
 // A.2-10: `queue run` 的 `processed` 只数真问过 `pre-land` 检查程序的次数；
