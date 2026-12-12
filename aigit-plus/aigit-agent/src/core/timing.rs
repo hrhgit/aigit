@@ -1,17 +1,16 @@
 //! Requesting landings and waiting for them to settle.
 //!
 //! Landing asks the kernel for one exact version (`enqueue` with `version`),
-//! deduplicating solely against the kernel's `last_entry` and `last_landed`
-//! (no local queue mirrors).
+//! keeping the exact intent until a reply or a kernel read confirms its fate.
 
 use super::conflict;
+use super::landing_request;
 use super::outcome;
 use super::place::Place;
 use super::run::MAIN_REF;
 use super::snapshot::Snapshot;
-use super::state::DirState;
+use super::state::{DirState, Locked};
 use aigit_plugin_kit::center::Client;
-use serde_json::{Value, json};
 use std::time::Duration;
 
 pub use super::check_cmd::{is_check, is_check_lazy};
@@ -21,7 +20,7 @@ pub use super::check_cmd::{is_check, is_check_lazy};
 pub enum Landing {
     /// In conflict with main: not asked; counted.
     Blocked,
-    /// Nothing to land, or this version is already queued/landed or rejected on this main.
+    /// No request needed for this snapshot.
     Nothing,
     /// Version tree already matches main: nothing to land and prior failures cleared.
     SameAsMain,
@@ -34,8 +33,14 @@ pub enum Landing {
     /// The directory's latest check command failed: timing signals do not
     /// auto-land until the agent commits or a check passes.
     CheckFailed,
-    /// Asked; the entry's number.
+    /// Accepted and still active. The exact target is in the updated snapshot.
     Asked(i64),
+    /// The requested version landed or was a noop.
+    Done,
+    /// Explicit refusal, cancellation, closure or supersession.
+    Refused,
+    /// The exact request is retained until its outcome can be checked.
+    Unconfirmed,
 }
 
 impl Landing {
@@ -47,32 +52,38 @@ impl Landing {
     }
 }
 
-/// The most files the first line of a landing not asked for by a commit
-/// names: `dir：a、b、c 等 N 个文件`.
-const LANDED_FILES: i64 = 3;
-
 /// Ask to land `version` of the directory's change.
-/// When `use_files_summary` is true, asks aigit to append the changed-file
-/// summary (`files: 3`) to `message`; otherwise `message` is used verbatim
-/// (a commit subject written by the agent).
-#[allow(clippy::too_many_arguments)]
+/// `describe` supplies the message and optional file count for a new intent.
 pub fn land(
-    state: &mut DirState,
+    locked: &mut Locked,
     place: &Place,
     aigit: &Client,
-    snap: &Snapshot,
+    snap: &mut Snapshot,
     version: &str,
-    message: &str,
-    use_files_summary: bool,
     allow_after_failed_check: bool,
+    describe: impl FnOnce(&DirState, &Snapshot) -> (String, Option<i64>),
 ) -> Landing {
-    let Some(change) = snap.change.as_deref() else {
+    let state = &mut locked.state;
+    let Some(change) = snap.change.clone() else {
         return Landing::Nothing;
     };
     if snap.missed_landing.is_some() {
         return Landing::MissedLanding;
     }
-    if !allow_after_failed_check && state.landing.has_failed_checks() {
+    if state
+        .landing
+        .request_error
+        .as_ref()
+        .is_some_and(|e| e.stops(&change, version))
+    {
+        return Landing::Refused;
+    }
+    let pending_commit = state
+        .landing
+        .pending
+        .as_ref()
+        .is_some_and(|p| p.change == change && p.version == version && p.commit);
+    if !allow_after_failed_check && !pending_commit && state.landing.has_failed_checks() {
         if already_handled(snap, version) {
             return Landing::Nothing;
         }
@@ -85,38 +96,40 @@ pub fn land(
     if conflict::blocked(state) {
         return Landing::Blocked;
     }
-    let cur_main = snap.main.as_deref().unwrap_or("");
-    let same_rejected = snap.last_entry.as_ref().is_some_and(|e| {
-        e.kind == "land"
-            && e.state == "rejected"
-            && e.version == version
-            && !cur_main.is_empty()
-            && e.rejected_main() == Some(cur_main)
-    });
-    if already_handled(snap, version) || same_rejected {
+    if already_handled(snap, version) {
         return Landing::Nothing;
     }
     if same_as_main(state, place, snap, version) {
         clear_same_as_main(state);
         return Landing::SameAsMain;
     }
-    let mut req =
-        json!({"op": "enqueue", "change": change, "version": version, "message": message});
-    if use_files_summary {
-        req["files"] = json!(LANDED_FILES);
+    let result = landing_request::submit(
+        locked,
+        aigit,
+        snap,
+        &change,
+        version,
+        allow_after_failed_check,
+        describe,
+    );
+    if result != Landing::Unconfirmed {
+        outcome::settle(
+            &mut locked.state,
+            place,
+            &snap.landing_view(),
+            outcome::SettleAt::MidTurn,
+        );
     }
-    let Ok(entry) = aigit.request(&req) else {
-        return Landing::Nothing;
-    };
-    let Some(id) = entry["entry"].as_i64() else {
-        return Landing::Nothing;
-    };
-    Landing::Asked(id)
+    result
 }
 
 fn already_handled(snap: &Snapshot, version: &str) -> bool {
     snap.last_entry.as_ref().is_some_and(|e| {
-        e.kind == "land" && e.version == version && (e.is_active() || e.state == "noop")
+        e.kind == "land"
+            && e.version == version
+            && (e.is_active()
+                || e.state == "canceled"
+                || (e.state == "rejected" && !e.needs_recheck(snap.main.as_deref())))
     }) || snap
         .last_landed
         .as_ref()
@@ -124,6 +137,8 @@ fn already_handled(snap: &Snapshot, version: &str) -> bool {
 }
 
 fn clear_same_as_main(state: &mut DirState) {
+    state.landing.pending = None;
+    state.landing.request_error = None;
     state.landing.clear_batch();
     state.landing.idle_steps = 0;
     state.landing.checked_version = None;
@@ -177,29 +192,12 @@ fn same_as_main(state: &mut DirState, place: &Place, snap: &Snapshot, version: &
     trees[0] == trees[1]
 }
 
-/// Wait up to `limit` for a landing to finish in a single `aigit queue wait`
-/// subprocess, returning the latest entry JSON so callers avoid a second
-/// `request queue` subprocess (M-22).
-pub fn wait(aigit: &Client, entry: i64, limit: Duration) -> Option<Value> {
+/// Wait once. The boundary reads the current directory snapshot after relocking.
+pub fn wait(aigit: &Client, entry: i64, limit: Duration) {
     let timeout = if limit.is_zero() {
         0
     } else {
         limit.as_secs().max(1)
     };
-    match aigit.queue_wait(entry, timeout, true) {
-        Ok((_, val)) => {
-            if val["error"].as_str() == Some("not_found") {
-                return Some(json!({"entry": entry, "kind": "land", "state": "canceled"}));
-            }
-            val.get("entry")
-                .filter(|v| v.is_object())
-                .or_else(|| {
-                    val.get("data")
-                        .and_then(|d| d.get("entry"))
-                        .filter(|v| v.is_object())
-                })
-                .cloned()
-        }
-        Err(_) => None,
-    }
+    let _ = aigit.queue_wait(entry, timeout, true);
 }

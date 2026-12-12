@@ -159,6 +159,9 @@ fn fetch_kernel_views(
     if fast_plugin {
         let mut alarm_after: Option<u64> = None;
         let needs_check = states.iter().any(|s| {
+            if s.landing.pending.is_some() || s.landing.request_error.is_some() {
+                return true;
+            }
             if s.inbox
                 .notes
                 .iter()
@@ -320,6 +323,18 @@ fn dir_json(
             "infra": e.is_infra(),
         })
     });
+    let unconfirmed = s
+        .landing
+        .pending
+        .as_ref()
+        .filter(|p| view.is_none_or(|v| p.current(v)))
+        .map(|p| p.status());
+    let request_error = s
+        .landing
+        .request_error
+        .as_ref()
+        .filter(|e| view.is_none_or(|v| e.current(v)))
+        .map(|e| e.status());
     let woken = s
         .session
         .woken
@@ -348,6 +363,8 @@ fn dir_json(
             "main_conflict": conflict,
             "landing": landing,
             "rejected": rejected,
+            "unconfirmed": unconfirmed,
+            "request_error": request_error,
             "recovered": s.recovered,
             "read": read,
             "read_error": read_error,
@@ -392,6 +409,18 @@ pub fn text(value: &Value) -> String {
             let entry = rej.get("entry").and_then(Value::as_i64).unwrap_or(0);
             let reason = rej.get("reason").and_then(Value::as_str).unwrap_or("");
             lines.push(format!("  最近落地被拒（#{entry}）：{reason}"));
+        }
+        if let Some(version) = dir["unconfirmed"]["version"].as_str() {
+            let reason = dir["unconfirmed"]["reason"].as_str().unwrap_or_default();
+            lines.push(format!("  版本 {version} 的落地请求未确认，{reason}"));
+        }
+        if let Some(version) = dir["request_error"]["version"].as_str() {
+            let error = &dir["request_error"];
+            let code = error["code"].as_str().unwrap_or_default();
+            let reason = error["reason"].as_str().unwrap_or_default();
+            lines.push(format!(
+                "  版本 {version} 的落地请求被拒（{code}），{reason}"
+            ));
         }
         if dir["woken"]["ok"] == false {
             let why = dir["woken"]["why"].as_str().unwrap_or("");

@@ -27,6 +27,7 @@ pub(crate) fn safe_rev(store: &Store, raw: &str) -> Result<Option<String>> {
 pub(crate) struct Asked<'a> {
     pub message: &'a str,
     pub files: i64,
+    pub observed: Option<&'a Value>,
 }
 
 /// Reuse a terminal merge result only if the same inputs evaluated now
@@ -174,6 +175,21 @@ pub(crate) fn enqueue_land(
         return err("closed", "这个改动已经关闭");
     }
 
+    // Compare under the same queue lock as insertion or replacement. An
+    // empty active queue alone cannot distinguish "never sent" from a
+    // request made and canceled between the caller's read and this write.
+    if let Some(expected) = asked.observed {
+        let actual = super::last_entry(&store.db, &change, &required)?
+            .map(|e| json!({"entry":e["entry"],"version":e["version"],"state":e["state"]}))
+            .unwrap_or(Value::Null);
+        if expected != &actual {
+            return Err(expect::changed(
+                "queue",
+                actual,
+                "这个改动的排队记录已经改变，请核对后再决定是否落地",
+            ));
+        }
+    }
     let active: Vec<(i64, String, Option<String>)> = rows(
         &store.db,
         "SELECT id, version, candidate FROM queue

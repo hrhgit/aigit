@@ -24,6 +24,18 @@
 容量上限：`seen`/`writers` 满 4096 按 LRU 淘汰；已说完且 `keep = true` 的 `Note`
 限 256 条（未说完和支撑警报的条目另外保留）；`agents` 限 512；`opened` 限 64。
 
+### 还没收到回执的落地请求
+
+每个目录至多有一条 `landing.pending`，跟随改动跨 hook 和进程保存。目录路径沿用顶层 `dir`，
+请求记下能查到的目录号 `dir_id`、完整 `change`、目标 `version`、发送时的 `latest`、
+`message` 和 `files`（空值表示省略该参数）。`previous` 是发送前的条目号和版本，
+`previous_landing` 是当时最近一次仍生效的落地提交。另记是否由提交触发、最近诊断、
+核实失败原因和边界是否已报告。确认、失效或被新意图取代时清掉，见[重试条件](landing.md)。
+没有队列条目的明确拒绝用 `landing.request_error` 留下改动、版本、错误码和原因。
+
+这两个字段沿用格式 11，缺省为空，空时省略。格式 9、10 走原迁移路径。旧程序读取后再保存
+会丢掉它不认识的字段，退回前应先核实未决请求。无需单独的旧字段转换代码。
+
 ## 一条读路径与损坏重建
 
 hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `scan_all`，
@@ -54,7 +66,9 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
 
 - **锁**：目录锁与叫醒锁统一用 `aigit-plugin-kit::fsutil::FileLock`（进程退出自动释放）。
 - **原子写**：经 `fsutil::write_private_atomic` 写唯一临时文件再改名换上。
-  hook 不等落盘；`tell`、`on-event` 返回前落盘。
+  普通 hook 收尾不等落盘，`tell`、`on-event` 返回前落盘。新落地意图在首次发送前多走一次
+  `Locked::save(true)`，同步主文件和父目录，脏侧车按原顺序先写。相同意图重试复用已写的记录。
+  直接落成的轮末主文件共写两次（发送前、收尾），需要放锁等待的多一次放锁前保存。
 - **读写错误不吞**：主文件与侧车的非 `NotFound` 磁盘错误一律向上报错，不拿空白状态覆盖活文件；
   仅 JSON 损坏或不可迁移的格式号不匹配时重建并置 `recovered = true`。
 
@@ -89,6 +103,10 @@ hook、`on-event`、`status` 和清理统一走 `store::read` / `read_path` / `s
     `caught-up` 附注，其余待办与 `tell` 附注照旧收入。
   - 每目录新增 **`"rejected"`** 字段（`{entry, version, reason, infra}` 或 `null`），
     直接展示最新版本的当前被拒（含尚未到边界挂入 `held` 的中途被拒）；文字模式同样输出。
+  - `dirs[].unconfirmed` 给出 `{change, version, message, files, reason}`，
+    `dirs[].request_error` 给出 `{change, version, code, reason}`。没有对应问题时为 `null`。
+    文字模式显示版本和原因。这两项复用 `dirs --status` 批量现状过滤已解决的记录，
+    查询不会补发请求。传输故障不进入 `held`。
   - 目录警报带 `dir`，插件**不再**给 `text` 拼 `目录 <名>：` 前缀（由内核 `aigit status`
     统一按目录分组显示）；仓库级 `corrupt_state` 警报不带 `dir`，文字模式同样输出。
   - 每目录 `idle` 输出空闲起始时间戳 `since`（`IdleState::Idle { since, confirmed }`）。

@@ -242,7 +242,7 @@ fn finish_lead<'a>(
     let snap_session = locked.state.session.id.clone();
     let snap_seq = locked.state.session.hook_seq;
     let (asked, settle_view, publish_error) =
-        publish_and_land_at_turn_end(call, &mut locked.state, actor, actor_id, plan);
+        publish_and_land_at_turn_end(call, &mut locked, actor, actor_id, plan);
 
     if let Some(entry) = asked {
         locked = match wait_for_landing(
@@ -259,6 +259,7 @@ fn finish_lead<'a>(
     } else if let Some(view) = settle_view {
         settle_boundary(call, &mut locked.state, &view, true);
     }
+    super::landing_request::report_boundary(&mut locked.state);
 
     if confirmed_idle {
         if is_subagent {
@@ -424,11 +425,12 @@ fn finalize_turn_state(
 /// `entry_to_wait` includes any active landing request already in the kernel queue.
 fn publish_and_land_at_turn_end(
     call: &Call,
-    state: &mut DirState,
+    locked: &mut Locked,
     actor: &ActorRole,
     actor_id: &str,
     plan: TurnPlan,
 ) -> (Option<i64>, Option<LandingView>, Option<String>) {
+    let state = &mut locked.state;
     let catch_up = !hold::has_open_task(state, now());
     let publish = if catch_up {
         call.aigit.json(&["publish", "--catch-up"])
@@ -449,15 +451,17 @@ fn publish_and_land_at_turn_end(
     let active_in_kernel = snap
         .last_entry
         .as_ref()
-        .filter(|e| e.kind == "land" && e.is_active())
+        .filter(|e| e.kind == "land" && e.is_active() && snap.version.as_ref() == Some(&e.version))
         .map(|e| e.entry);
     let allowed = may_land(actor, call.event);
     let (asked, skip_settle) = if plan.land && allowed && snap.version.is_some() {
-        match land_now(call, state, &mut snap) {
+        match land_now(call, locked, &mut snap) {
             Landing::Asked(entry) => (Some(entry), false),
             Landing::Nothing | Landing::CheckFailed => (active_in_kernel, false),
-            Landing::SameAsMain | Landing::Held => (None, true),
-            Landing::MissedLanding | Landing::Blocked => (None, false),
+            Landing::SameAsMain | Landing::Held | Landing::Unconfirmed => (None, true),
+            Landing::Done | Landing::Refused | Landing::MissedLanding | Landing::Blocked => {
+                (None, false)
+            }
         }
     } else if plan.can_continue {
         (active_in_kernel, false)
@@ -470,6 +474,7 @@ fn publish_and_land_at_turn_end(
         None
     };
 
+    let state = &mut locked.state;
     record::observe(state, &snap, snap.head.clone());
     let final_head = state.repo.head.clone().or_else(|| call.place.head_fast());
     record_agent_head(state, actor_id, final_head.as_deref());

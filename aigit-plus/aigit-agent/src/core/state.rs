@@ -486,6 +486,8 @@ impl DirState {
         self.repo.version_tree = None;
         self.repo.version_base = None;
         self.repo.main_conflict = None;
+        self.landing.pending = None;
+        self.landing.request_error = None;
         self.landing.clear_batch();
         self.landing.idle_steps = 0;
         self.landing.checked_version = None;

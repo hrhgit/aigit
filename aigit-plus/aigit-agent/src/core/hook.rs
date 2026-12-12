@@ -184,17 +184,16 @@ fn dispatch_moment(call: &Call, mut locked: Locked, at: u64, main_warnings: &[St
                 at,
             );
             let freed = held_before && !hold::has_open_task(&locked.state, at);
-            if freed && locked.state.landing.checked_version.is_some() {
+            if freed
+                && (locked.state.landing.checked_version.is_some()
+                    || locked.state.landing.pending.is_some())
+            {
                 if let Err(e) = locked.ensure_seen_loaded() {
                     eprintln!("aigit-agent: {e}");
                     return Reply::Nothing;
                 }
                 let actor = locked.state.actor_role(call.event, at);
-                super::hook_land::maybe_land_checked_on_task_update(
-                    call,
-                    &mut locked.state,
-                    &actor,
-                );
+                super::hook_land::maybe_land_checked_on_task_update(call, &mut locked, &actor);
             }
             record_agent_head(&mut locked.state, &agent, call.place.head_fast().as_deref());
             Reply::Nothing

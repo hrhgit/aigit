@@ -227,15 +227,17 @@ fn dispatch_enqueue(
         return err("usage", "撤回和退回请求不带 files");
     }
     let message = a.text("message").unwrap_or("");
+    let expect = Expect::of(req);
     if has_to {
-        let Some(exp_main) = Expect::of(req).str("main") else {
+        expect.only(&["main"])?;
+        let Some(exp_main) = expect.str("main") else {
             return err("usage", "退回请求必须带 expect.main");
         };
         let to = a.need("to")?;
         return queue::enqueue_rollback(store, to, exp_main, message, opt_who(req)?, cur_main);
     }
-    Expect::reject_any(req)?;
     if has_revert {
+        expect.only(&[])?;
         let landing = a.need("revert")?;
         return queue::enqueue_revert(store, landing, message, opt_who(req)?, cur_main);
     }
@@ -246,7 +248,12 @@ fn dispatch_enqueue(
         Some(n) if n >= 0 => n,
         Some(_) => return err("usage", "请求的 files 要是不小于 0 的整数"),
     };
-    let asked = queue::Asked { message, files };
+    expect.only(&["queue"])?;
+    let asked = queue::Asked {
+        message,
+        files,
+        observed: expect.get("queue"),
+    };
     queue::enqueue_land(store, change, version, asked, cur_main)
 }
 

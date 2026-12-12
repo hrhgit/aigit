@@ -14,12 +14,13 @@ use super::config::Config;
 use super::deliver::refresh;
 use super::hold;
 use super::hook::Call;
+use super::landing_request;
 use super::note::{CORE, Note};
 use super::outcome;
 use super::record::{self, Step};
 use super::run::now;
 use super::snapshot::Snapshot;
-use super::state::DirState;
+use super::state::{DirState, Locked};
 use super::texts;
 use super::timing::{self, Landing};
 use super::turn_wait::settle_boundary;
@@ -53,7 +54,7 @@ pub fn may_land(actor: &ActorRole, event: &HookEvent) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_land_after_tool<'a>(
     call: &Call,
-    state: &mut DirState,
+    locked: &mut Locked,
     actor: &ActorRole,
     agent: &str,
     tool: &Tool,
@@ -64,6 +65,7 @@ pub(super) fn maybe_land_after_tool<'a>(
     freed: bool,
     config: impl Fn() -> &'a Config,
 ) -> bool {
+    let state = &mut locked.state;
     let tool_key = hold::tool_key(agent, tool.id.as_deref());
     let (start_ver, start_head) = if tool.background == Some(true) {
         (None, None)
@@ -86,14 +88,13 @@ pub(super) fn maybe_land_after_tool<'a>(
     if snap.is_none() {
         *snap = step.snapshot.clone();
     }
+    let area = allowed && should_land_new_area(state, agent, step);
     let mut blocked = false;
-    if allowed
-        && should_land_new_area(state, agent, step)
-        && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_mut())
-    {
-        blocked = land_version(call, state, cur_snap, before, None, false) == Landing::Blocked;
+    if area && let (Some(before), Some(cur_snap)) = (step.before.as_deref(), snap.as_mut()) {
+        blocked = land_version(call, locked, cur_snap, before, None, false) == Landing::Blocked;
     }
 
+    let state = &mut locked.state;
     count_step(state, agent, step);
 
     let mut check_due = false;
@@ -125,7 +126,8 @@ pub(super) fn maybe_land_after_tool<'a>(
         head,
     ) && let Some(land_snap) = snap.as_mut()
     {
-        let landing = land_with_subject(call, state, land_snap, Some(&subject), true);
+        let landing = land_with_subject(call, locked, land_snap, Some(&subject), true);
+        let state = &mut locked.state;
         if !landing.waits()
             && let Some(h) = land_snap.head.as_deref().or(head)
         {
@@ -135,12 +137,12 @@ pub(super) fn maybe_land_after_tool<'a>(
     }
 
     if check_due {
-        land_checked_version(call, state, snap);
+        land_checked_version(call, locked, snap);
         return false;
     }
 
-    if !failed_check {
-        maybe_land_idle(call, state, snap, config);
+    if !failed_check && !area {
+        maybe_land_idle(call, locked, snap, config);
     }
     false
 }
@@ -178,27 +180,31 @@ fn update_check_outcome<'a>(
 /// the directory's last open background task.
 pub(super) fn maybe_land_checked_on_task_update(
     call: &Call,
-    state: &mut DirState,
+    locked: &mut Locked,
     actor: &ActorRole,
 ) {
-    if !may_land(actor, call.event) || state.landing.checked_version.is_none() {
+    if !may_land(actor, call.event) {
         return;
     }
     let mut snap = None;
-    land_checked_version(call, state, &mut snap);
+    if locked.state.landing.checked_version.is_some() {
+        land_checked_version(call, locked, &mut snap);
+    } else {
+        resume_pending(call, locked, &mut snap);
+    }
     if let Some(snap) = &snap {
-        record::observe(state, snap, snap.head.clone());
+        record::observe(&mut locked.state, snap, snap.head.clone());
     }
 }
 
-fn land_checked_version(call: &Call, state: &mut DirState, snap: &mut Option<Snapshot>) {
-    ensure_snapshot(call, state, snap);
+fn land_checked_version(call: &Call, locked: &mut Locked, snap: &mut Option<Snapshot>) {
+    ensure_snapshot(call, &mut locked.state, snap);
     if let Some(land_snap) = snap.as_mut()
         && land_snap.version.is_some()
-        && land_snap.version == state.landing.checked_version
-        && !land_with_subject(call, state, land_snap, None, false).waits()
+        && land_snap.version == locked.state.landing.checked_version
+        && !land_with_subject(call, locked, land_snap, None, false).waits()
     {
-        state.landing.checked_version = None;
+        locked.state.landing.checked_version = None;
     }
 }
 
@@ -247,8 +253,12 @@ fn settle_commit_boundary(
     if landing == Landing::Held {
         return false;
     }
+    landing_request::report_boundary(state);
     let view = land_snap.landing_view();
-    if !matches!(landing, Landing::Asked(_) | Landing::SameAsMain) {
+    if !matches!(
+        landing,
+        Landing::Asked(_) | Landing::SameAsMain | Landing::Unconfirmed
+    ) {
         settle_boundary(call, state, &view, true);
     }
     let has_main_conflict = state.repo.main_conflict.is_some();
@@ -263,25 +273,44 @@ fn settle_commit_boundary(
 
 fn maybe_land_idle<'a>(
     call: &Call,
-    state: &mut DirState,
+    locked: &mut Locked,
     snap: &mut Option<Snapshot>,
     config: impl Fn() -> &'a Config,
 ) {
+    let state = &mut locked.state;
     if state.landing.batch.is_empty()
         || state.landing.idle_steps == 0
         || state.landing.idle_steps < config().idle_steps
-        || hold::has_open_task(state, now())
     {
+        resume_pending(call, locked, snap);
+        return;
+    }
+    if hold::has_open_task(state, now()) {
         return;
     }
     state.landing.idle_steps = 0;
     ensure_snapshot(call, state, snap);
     if let Some(cur_snap) = snap.as_mut() {
         if cur_snap.version.is_some() {
-            land_with_subject(call, state, cur_snap, None, false);
+            land_with_subject(call, locked, cur_snap, None, false);
         } else {
             state.landing.clear_batch();
         }
+    }
+}
+
+/// Only a lead hook without a newer signal may retry. Do not publish again or
+/// catch up to a different target on behalf of an interrupted request.
+fn resume_pending(call: &Call, locked: &mut Locked, snap: &mut Option<Snapshot>) {
+    if locked.state.landing.pending.is_none() || hold::has_open_task(&locked.state, now()) {
+        return;
+    }
+    ensure_snapshot(call, &mut locked.state, snap);
+    if let Some(snap) = snap
+        && snap.missed_landing.is_none()
+        && let Some(pending) = locked.state.landing.pending.clone()
+    {
+        land_version(call, locked, snap, &pending.version, None, pending.commit);
     }
 }
 
@@ -321,18 +350,18 @@ fn count_step(state: &mut DirState, agent: &str, step: &Step) {
 
 /// Ask to land the version of this moment (turn end). `snap` becomes the
 /// directory's status after following main when that had to come first.
-pub fn land_now(call: &Call, state: &mut DirState, snap: &mut Snapshot) -> Landing {
-    land_with_subject(call, state, snap, None, false)
+pub fn land_now(call: &Call, locked: &mut Locked, snap: &mut Snapshot) -> Landing {
+    land_with_subject(call, locked, snap, None, false)
 }
 
 fn land_with_subject(
     call: &Call,
-    state: &mut DirState,
+    locked: &mut Locked,
     snap: &mut Snapshot,
     subject: Option<&str>,
     allow_after_failed_check: bool,
 ) -> Landing {
-    if hold::has_open_task(state, now()) {
+    if hold::has_open_task(&locked.state, now()) {
         return Landing::Held;
     }
     let Some(version) = snap.version.clone() else {
@@ -340,7 +369,7 @@ fn land_with_subject(
     };
     land_version(
         call,
-        state,
+        locked,
         snap,
         &version,
         subject,
@@ -356,12 +385,13 @@ fn land_with_subject(
 /// commits main brought in along the way land as usual with the new version.
 fn land_version(
     call: &Call,
-    state: &mut DirState,
+    locked: &mut Locked,
     snap: &mut Snapshot,
     version: &str,
     subject: Option<&str>,
     allow_after_failed_check: bool,
 ) -> Landing {
+    let state = &mut locked.state;
     if hold::has_open_task(state, now()) {
         return Landing::Held;
     }
@@ -385,35 +415,28 @@ fn land_version(
         }
     }
     let version = version.as_str();
-    let snap = &*snap;
     let (place, aigit) = (&call.place, &call.aigit);
-    let (message, use_files_summary) = if let Some(commit_subject) = subject {
-        (commit_subject.to_string(), false)
-    } else if let Some(branch_msg) = record::unlanded_branch_subject(state, place, snap) {
-        (branch_msg, false)
-    } else {
-        let name = place.root.file_name().unwrap_or_default().to_string_lossy();
-        (name.to_string(), true)
-    };
     let landing = timing::land(
-        state,
+        locked,
         place,
         aigit,
         snap,
         version,
-        &message,
-        use_files_summary,
         allow_after_failed_check,
+        |state, snap| {
+            let title = subject
+                .map(str::to_owned)
+                .or_else(|| record::unlanded_branch_subject(state, place, snap));
+            if let Some(title) = title {
+                return (title, None);
+            }
+            // Ask the center to append up to three changed file names.
+            let name = place.root.file_name().unwrap_or_default().to_string_lossy();
+            (name.into_owned(), Some(3))
+        },
     );
     if landing == Landing::CheckFailed {
-        hang_check_failed_note(call, state, version);
-    }
-    if matches!(landing, Landing::Asked(_)) {
-        state.landing.clear_batch();
-        state.landing.idle_steps = 0;
-        if state.landing.checked_version.as_deref() == Some(version) {
-            state.landing.checked_version = None;
-        }
+        hang_check_failed_note(call, &mut locked.state, version);
     }
     landing
 }

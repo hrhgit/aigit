@@ -197,3 +197,56 @@ fn a_resubmission_does_not_reuse_a_canceled_candidate_even_in_the_same_second() 
         assert_eq!(lab.main(), main);
     }
 }
+
+#[test]
+fn conditional_enqueue_distinguishes_cancellation_replacement_and_no_prior_entry() {
+    let lab = quiet_lab("observe-queue");
+    lab.name_plugin("aigit.preLand", "gate");
+    let dir = lab.connect("w");
+    lab.set_line(&dir, "f.txt", 2, "first");
+    let first = lab.quiet(&dir, &["publish"])["published"].clone();
+    let request = |version: &Value, observed: Value| {
+        json!({
+            "op":"enqueue", "change":lab.change(&dir), "version":version, "expect":{"queue":observed}
+        })
+    };
+    let view = |e: &Value| json!({"entry":e["entry"],"state":e["state"],"version":e["version"]});
+    let one = ask(&lab, request(&first, Value::Null));
+    assert_eq!(one["state"], "queued");
+    let before = view(&one);
+    let stale = lab.request(request(&first, Value::Null));
+    assert_eq!(stale.json["error"], "changed");
+    assert_eq!(stale.json["data"]["queue"], before);
+    lab.set_line(&dir, "f.txt", 2, "second");
+    let second = lab.quiet(&dir, &["publish"])["published"].clone();
+    let two = ask(&lab, request(&second, before.clone()));
+    assert_eq!(one["entry"], two["entry"]);
+    assert_ne!(one["version"], two["version"]);
+    let stale = lab.request(request(&second, before));
+    assert_eq!(stale.json["error"], "changed");
+    let cancelled = ask(&lab, json!({"op":"cancel","entry":two["entry"]}));
+    let stale = lab.request(request(&second, view(&two)));
+    assert_eq!(stale.json["error"], "changed");
+    assert_eq!(stale.json["data"]["queue"], view(&cancelled));
+    assert_eq!(
+        lab.entry(two["entry"].as_i64().unwrap())["state"],
+        "canceled"
+    );
+    let intentional = ask(&lab, request(&second, view(&cancelled)));
+    assert_ne!(intentional["entry"], two["entry"]);
+    for bad in [
+        json!({}),
+        json!(false),
+        json!({"entry":1,"version":second,"state":"bogus"}),
+        json!({"entry":1,"version":second,"state":"queued","x":false}),
+    ] {
+        assert_eq!(lab.request(request(&second, bad)).json["error"], "usage");
+    }
+    for req in [
+        json!({"op":"enqueue","revert":lab.main(),"expect":{"queue":null}}),
+        json!({"op":"enqueue","to":lab.main(),"expect":{"main":lab.main(),"queue":null}}),
+        json!({"op":"enqueue","change":lab.change(&dir),"version":second,"expect":{"main":lab.main()}}),
+    ] {
+        assert_eq!(lab.request(req).json["error"], "usage");
+    }
+}

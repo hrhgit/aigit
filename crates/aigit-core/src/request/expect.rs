@@ -18,11 +18,10 @@ impl<'a> Expect<'a> {
         Self(req.get("expect").and_then(Value::as_object))
     }
 
-    /// Reject any key inside `expect` (used by `enqueue` `land`/`revert` modes,
-    /// since `enqueue` permits `expect.main` only for `to`).
-    pub(crate) fn reject_any(req: &'a Value) -> Result<()> {
-        if let Some(map) = Self::of(req).0
-            && let Some(key) = map.keys().next()
+    /// Reject expectations belonging to another form of this operation.
+    pub(crate) fn only(&self, allowed: &[&str]) -> Result<()> {
+        if let Some(map) = self.0
+            && let Some(key) = map.keys().find(|k| !allowed.contains(&k.as_str()))
         {
             return err("usage", format!("这个请求不支持 expect.{key}"));
         }

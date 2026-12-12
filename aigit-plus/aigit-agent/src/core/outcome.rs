@@ -202,6 +202,7 @@ fn settle_rejection(
     at: SettleAt,
     resolve_files: impl FnOnce(&QueueEntry) -> Vec<String>,
 ) -> Settled {
+    super::landing_request::reconcile(state, view);
     if let Some(total) = view.reverted_total {
         reverted::notify(state, &view.reverted, total);
     }

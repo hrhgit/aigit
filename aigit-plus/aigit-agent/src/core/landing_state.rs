@@ -2,6 +2,7 @@
 //! counters for Signals 4/5, model-step separation for parallel multi-file
 //! writes, verification-start snapshots, and turn-end env-fault report cursor.
 
+use super::landing_request::{Pending, RequestError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -21,6 +22,12 @@ fn is_zero_u32(n: &u32) -> bool {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LandingTrack {
+    /// The exact enqueue whose receipt is still unknown, across hook processes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) pending: Option<Pending>,
+    /// An explicit command refusal without a queue row to show in status.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) request_error: Option<RequestError>,
     /// Files written since landing was last asked for (Signals 4 and 5).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub batch: Vec<String>,

@@ -86,7 +86,7 @@ impl QueueEntry {
             version: value["version"].as_str().unwrap_or("").to_string(),
             candidate: text(&value["candidate"]),
             reason: value["reason"].as_str().unwrap_or("").to_string(),
-            main_at: text(&value["main_at"]),
+            main_at: text(&value["main_at"]).or_else(|| text(&value["main"])),
             detail: value.get("detail").cloned().unwrap_or(Value::Null),
             head: text(&value["head"]),
             updated,
@@ -95,6 +95,14 @@ impl QueueEntry {
 
     pub fn is_active(&self) -> bool {
         matches!(self.state.as_str(), "queued" | "waiting")
+    }
+
+    /// Merge refusals and empty results depend on today's *rules*, even
+    /// when main has not moved. Only the center can re-evaluate them.
+    pub(super) fn needs_recheck(&self, main: Option<&str>) -> bool {
+        self.state == "noop"
+            || (self.state == "rejected"
+                && (self.reason == "conflict" || main.is_none() || self.rejected_main() != main))
     }
 
     pub fn is_infra(&self) -> bool {
@@ -133,7 +141,9 @@ pub struct LastLanded {
 impl LastLanded {
     pub fn from_value(value: &Value) -> Option<LastLanded> {
         let version = text(&value["version"]).filter(|s| !s.is_empty())?;
-        let main = text(&value["main"]).unwrap_or_default();
+        let main = text(&value["main"])
+            .or_else(|| text(&value["main_commit"]))
+            .unwrap_or_default();
         Some(LastLanded {
             version,
             head: text(&value["head"]),

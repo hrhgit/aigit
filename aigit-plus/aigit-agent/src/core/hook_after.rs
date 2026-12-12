@@ -42,6 +42,7 @@ fn need_seen_for_after_tool(
     step: &record::Step,
 ) -> bool {
     !reads.is_empty()
+        || state.landing.pending.is_some()
         || !read_ranges.is_empty()
         || !step.files.is_empty()
         || state.inbox.stirred.is_some()
@@ -128,7 +129,7 @@ pub(super) fn after_tool(
         .or_else(|| fast_head.clone());
     let commit_boundary = maybe_land_after_tool(
         call,
-        state,
+        locked,
         &actor,
         &agent,
         tool,
@@ -139,6 +140,7 @@ pub(super) fn after_tool(
         freed,
         || Config::load_for(&call.place),
     );
+    let state = &mut locked.state;
     // Landing may have followed main first (`missed_landing`): `snap` is then
     // the status after following, and its `HEAD` is newer than the one seen
     // after the tool.

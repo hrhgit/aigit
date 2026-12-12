@@ -114,6 +114,9 @@ fn ordinary_pre_tool_use_short_circuits_with_zero_git() {
 #[test]
 fn turn_end_uses_queue_wait_and_skips_redundant_entry_queries() {
     let scene = Scene::new("turn-queue-wait", &["a"]);
+    // Without a required check, enqueue itself can return `landed`. Exercise
+    // the queue-wait path with a real outstanding check.
+    scene.pre_land("exit 0");
     scene.session_start("a", "s1");
     scene.edit("a", "s1", "src/lib.rs", "pub fn x() { 22; }\n");
 

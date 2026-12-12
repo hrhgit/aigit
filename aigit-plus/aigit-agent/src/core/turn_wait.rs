@@ -7,7 +7,7 @@ use super::note::Premise;
 use super::outcome::{self, SettleAt};
 use super::premise::{Wait, premise_unconfirmed};
 use super::run::{MAIN_REF, now};
-use super::snapshot::{LandingView, QueueEntry, Snapshot};
+use super::snapshot::{LandingView, Snapshot};
 use super::state::{self, DirState, Locked};
 use super::timing;
 use crate::contract::Reply;
@@ -65,9 +65,10 @@ pub(super) fn wait_for_landing(
     snap_seq: u64,
     limit: Duration,
 ) -> Option<Locked> {
-    let mut waited = None;
+    let change = locked.state.repo.change.clone();
+    let version = locked.state.repo.version.clone();
     locked = match locked.pause(&call.place.data(), || {
-        waited = timing::wait(&call.aigit, entry, limit);
+        timing::wait(&call.aigit, entry, limit);
     }) {
         Ok(relocked) => relocked,
         Err(e) => {
@@ -78,22 +79,20 @@ pub(super) fn wait_for_landing(
     let fresh = turn_is_fresh(&locked.state, snap_session, snap_seq);
     match call.aigit.status() {
         Ok(raw) => {
-            let mut view = Snapshot::from(&raw).landing_view();
-            // The waited entry belongs to the version this hook published. Its
-            // worktree may already have detached while the lock was released.
-            if fresh
-                && let Some(entry) = waited.as_ref()
-                && entry["change"]
-                    .as_str()
-                    .is_none_or(|c| Some(c) == locked.state.repo.change.as_deref())
-                && let Some(queue) = QueueEntry::from_value(entry)
+            // The number we waited on can now hold another version. A plain
+            // CLI publish or external landing also need not advance hook_seq.
+            // Settle only the change, version and entry read together now.
+            let view = Snapshot::from(&raw).landing_view();
+            if view.change == change
+                && view.version == version
+                && view.last_entry.as_ref().is_some_and(|e| {
+                    e.kind == "land" && e.entry == entry && Some(&e.version) == version.as_ref()
+                })
             {
-                view.change = locked.state.repo.change.clone();
-                view.version = locked.state.repo.version.clone();
-                view.last_entry = Some(queue);
-                view.last_landed = None;
+                settle_boundary(call, &mut locked.state, &view, fresh);
+            } else {
+                outcome::settle(&mut locked.state, &call.place, &view, SettleAt::MidTurn);
             }
-            settle_boundary(call, &mut locked.state, &view, fresh);
         }
         Err(e) => eprintln!("aigit-agent: 等落地后读取目录现状失败：{e}"),
     }

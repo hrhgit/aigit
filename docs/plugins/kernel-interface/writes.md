@@ -39,7 +39,7 @@
 
 | 模式 | 必填参数 | 可选参数 |
 |---|---|---|
-| 落一版（`land`） | `change`（支持前缀）、`version`（版本提交号） | `message`（string，默认 `""`）、`files`（>=0 整数，默认 `0`） |
+| 落一版（`land`） | `change`（支持前缀）、`version`（版本提交号） | `message`（string，默认 `""`）、`files`（>=0 整数，默认 `0`）、`expect.queue`（下述快照或 `null`） |
 | 撤回一次落地（`revert`） | `revert`（主干够得着历史上的落地提交，按该提交本身是否已被直接撤回判定；按改动撤回由调用方先查 `changes`） | `message`（默认 `""`）、`who`（三段名字对象，省略用本机身份） |
 | 退回到某个提交（`rollback`） | `to`（第一父提交线上的提交）、`expect.main`（当前主干，**必填**） | `message`（默认 `""`）、`who`（三段名字对象） |
 
@@ -49,7 +49,11 @@
 
 三种的 `message` 末段若整段是尾注（`Key: value`，键只含字母、数字和 `-`），内核的 `Aigit-*` 尾注接在这一段里，和 `git commit --trailer` 一样，`git interpret-trailers` 读得到调用方的尾注；这一段用了内核写的键（不分大小写）就仍隔一空行，内核不读它。
 
-`land` 与 `revert` 不支持任何 `expect` 键（可省略或写 `null`/`{}`）。三种之间不混用参数：`land` 带 `who` 报 `usage`（落地记的是这一版的作者），`revert` 和 `rollback` 带 `files` 报 `usage`，不再静默丢掉。
+`land` 可带 `expect.queue`。取 `changes` 的 `with:["queue"]` 所见最近一次落一版的条目，只保留 `entry`（正整数）、`version`（提交号）和 `state`（条目状态）三个字段。尚无条目用 `null`。在 `queue.lock` 内比较，原位换版、取消、结局变化或出现了新条目都报 `changed`，`data.queue` 返回实值。省略这个条件则按现状请求。
+
+重试时，先查到队列为空，另一方排入后又取消，单看还有没有条目在排无法发现这次取消。用 `expect.queue` 可以让这次重试停住。另一种用途是在界面上确认某行后提交，有人已经在原位换版时，让操作者先看到新版本。该条件只检查最近的落地条目，不能用来判断工作树是否变化。
+
+`revert` 不支持任何 `expect` 键。三种之间不混用参数：`land` 带 `who` 报 `usage`（落地记的是这一版的作者），`revert` 和 `rollback` 带 `files` 报 `usage`，不再静默丢掉。
 
 回答：单个条目对象（同 `reads.md` 的 `queue` 单条，不包 `entries`）。若该版已被外部直接落地且库里无对应队列行，返回合成 `landed` 条目（`entry: null`、`attempts: 0`、`candidate` 为该落地提交、`main` 为落地提交的第一父[落地前主干，根提交为 `null`]、`who` 取 `trunk_landings` 表所记作者）。
 
@@ -133,7 +137,8 @@
 |---|---|---|---|
 | `publish` | `latest` | string \| null | 改动当前最新版精确相等（尚无版本写 `null`） |
 | `close` | `queued` | 仅 `false` | 改动没有排着的 `land` 条目（写 `true` 报 `usage`） |
+| `enqueue`（`land`） | `queue` | object 或 null | 当前改动最近一次落一版的条目号、版本和状态都相同，或都不存在 |
 | `enqueue`（`to`） | `main` | string（必填） | 与当前主干精确相等（`null` 报 `usage`） |
 | `advance` | `main` | string | 是当前主干或其祖先（`null` 报 `usage`） |
 | `cancel` | `version` | string \| null | 该条目当前版本精确相等（无论是否已结束均核对；`revert`/`rollback` 视作 `null`） |
-| `enqueue`（`land`/`revert`）、`verdict`、`connect` | 无 | 仅允许省略/`null`/`{}` | 写任何键报 `usage` |
+| `enqueue`（`revert`）、`verdict`、`connect` | 无 | 仅允许省略/`null`/`{}` | 写任何键报 `usage` |

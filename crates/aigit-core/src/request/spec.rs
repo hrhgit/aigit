@@ -37,6 +37,8 @@ pub(super) enum ExpectTy {
     Str,
     /// String or `null` (`publish` `expect.latest`, `cancel` `expect.version`).
     StrOrNull,
+    /// Exact observed land row, or no row at all.
+    QueueOrNull,
     /// Non-null boolean (`close` `expect.queued`).
     Bool,
 }
@@ -206,7 +208,7 @@ pub(super) const REQUEST_SPECS: &[RequestSpec] = &[
             ("who", Ty::Object(WHO_PARAMS)),
             ("expect", Ty::Expect),
         ],
-        expect: &[("main", ExpectTy::Str)],
+        expect: &[("main", ExpectTy::Str), ("queue", ExpectTy::QueueOrNull)],
         with: &[],
     },
     RequestSpec {
@@ -396,6 +398,21 @@ fn check_expect(val: &Value, allowed: &[(&str, ExpectTy)]) -> Result<()> {
             }
             ExpectTy::StrOrNull if !v.is_string() && !v.is_null() => {
                 return err("usage", format!("请求的 expect.{key} 要是字符串或 null"));
+            }
+            ExpectTy::QueueOrNull if !v.is_null() => {
+                if !v.as_object().is_some_and(|m| m.len() == 3)
+                    || !v["entry"].as_i64().is_some_and(|n| n > 0)
+                    || !v["version"].as_str().is_some_and(|s| !s.is_empty())
+                    || !matches!(
+                        v["state"].as_str(),
+                        Some("queued" | "waiting" | "rejected" | "canceled" | "noop" | "landed")
+                    )
+                {
+                    return err(
+                        "usage",
+                        "expect.queue 要是 null，或只含 entry、version 和 state 的条目",
+                    );
+                }
             }
             ExpectTy::Bool if !v.is_boolean() => {
                 return err("usage", format!("请求的 expect.{key} 要是布尔值"));

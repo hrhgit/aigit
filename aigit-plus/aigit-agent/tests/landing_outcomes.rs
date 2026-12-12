@@ -3,6 +3,11 @@
 //! and regression guards for coherence audit #03 (items #1–#8), #112, and S-12.
 
 mod common;
+#[path = "landing_outcomes/merge_rules.rs"]
+mod merge_rules;
+#[cfg(unix)]
+#[path = "landing_outcomes/requests.rs"]
+mod requests;
 
 #[cfg(unix)]
 use common::base;

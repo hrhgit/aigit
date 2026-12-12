@@ -1,0 +1,437 @@
+//! Keep one exact enqueue until the center acknowledges it. A queue number alone
+//! is not a receipt: a newer version can take over that number in place.
+
+use super::place::same_dir;
+use super::snapshot::{LandingView, LastLanded, QueueEntry, Snapshot};
+use super::state::{DirState, Locked};
+use super::timing::Landing;
+use aigit_plugin_kit::center::{Client, Refused};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::Path;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Observed {
+    entry: i64,
+    version: String,
+    state: String,
+}
+
+impl From<&QueueEntry> for Observed {
+    fn from(e: &QueueEntry) -> Self {
+        Self {
+            entry: e.entry,
+            version: e.version.clone(),
+            state: e.state.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Pending {
+    pub change: String,
+    pub version: String,
+    message: String,
+    files: Option<i64>,
+    /// Signal 4 asks for the previous version, while `latest` is already newer.
+    latest: String,
+    dir_id: Option<String>,
+    previous: Option<Observed>,
+    previous_landing: Option<String>,
+    pub commit: bool,
+    reason: String,
+    lookup_error: Option<String>,
+    reported: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct RequestError {
+    change: String,
+    version: String,
+    latest: String,
+    code: String,
+    reason: String,
+}
+
+impl RequestError {
+    pub fn current(&self, view: &LandingView) -> bool {
+        view.change.as_ref() == Some(&self.change)
+            && view.version.as_ref() == Some(&self.latest)
+            && view
+                .last_landed
+                .as_ref()
+                .is_none_or(|l| l.version != self.version)
+            && view
+                .last_entry
+                .as_ref()
+                .is_none_or(|e| e.version != self.version)
+    }
+
+    pub fn stops(&self, change: &str, version: &str) -> bool {
+        self.change == change
+            && self.version == version
+            && matches!(
+                self.code.as_str(),
+                "canceled" | "replaced" | "closed" | "reverted"
+            )
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "change": self.change, "version": self.version,
+            "code": self.code, "reason": self.reason,
+        })
+    }
+}
+
+impl Pending {
+    pub fn current(&self, view: &LandingView) -> bool {
+        view.change.as_ref() == Some(&self.change)
+            && view.version.as_ref() == Some(&self.latest)
+            && view
+                .last_landed
+                .as_ref()
+                .is_none_or(|l| l.version != self.version)
+            && view
+                .last_entry
+                .as_ref()
+                .is_none_or(|e| self.previous_entry(e))
+    }
+
+    fn previous_entry(&self, entry: &QueueEntry) -> bool {
+        self.previous
+            .as_ref()
+            .is_some_and(|e| e.entry == entry.entry && e.version == entry.version)
+    }
+
+    fn diagnostic(&self) -> String {
+        match &self.lookup_error {
+            Some(error) => format!("{}。核实失败，{error}", self.reason),
+            None => self.reason.clone(),
+        }
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "change": self.change, "version": self.version, "message": self.message,
+            "files": self.files, "reason": self.diagnostic(),
+        })
+    }
+
+    fn request(&self) -> Value {
+        let mut req = json!({
+            "op": "enqueue", "change": self.change, "version": self.version,
+            "message": self.message, "expect": {"queue": self.previous},
+        });
+        if let Some(files) = self.files {
+            req["files"] = json!(files);
+        }
+        req
+    }
+}
+
+/// `status` uses the same predicates without writing the state back.
+pub fn reconcile(state: &mut DirState, view: &LandingView) {
+    let track = &mut state.landing;
+    if track.pending.as_ref().is_some_and(|p| !p.current(view)) {
+        track.pending = None;
+    }
+    if track
+        .request_error
+        .as_ref()
+        .is_some_and(|e| !e.current(view))
+    {
+        track.request_error = None;
+    }
+}
+
+pub fn report_boundary(state: &mut DirState) {
+    if let Some(pending) = &mut state.landing.pending
+        && !pending.reported
+    {
+        eprintln!(
+            "aigit-agent: 版本 {} 的落地请求未确认，{}",
+            pending.version,
+            pending.diagnostic()
+        );
+        pending.reported = true;
+    }
+}
+
+/// Persist before the first send. Only a fresh request resolves a new subject.
+pub fn submit(
+    locked: &mut Locked,
+    client: &Client,
+    snap: &mut Snapshot,
+    change: &str,
+    version: &str,
+    commit: bool,
+    describe: impl FnOnce(&DirState, &Snapshot) -> (String, Option<i64>),
+) -> Landing {
+    let mut pending = if let Some(pending) = locked.state.landing.pending.take()
+        && pending.change == change
+        && pending.version == version
+    {
+        pending
+    } else {
+        let (message, files) = describe(&locked.state, snap);
+        let track = &mut locked.state.landing;
+        let mut pending = Pending {
+            change: change.to_owned(),
+            version: version.to_owned(),
+            message,
+            files,
+            latest: snap.version.clone().unwrap_or_else(|| version.to_owned()),
+            dir_id: None,
+            previous: snap.last_entry.as_ref().map(Observed::from),
+            previous_landing: snap.last_landed.as_ref().map(|l| l.main.clone()),
+            commit,
+            reason: "已记录请求，尚未收到回执".into(),
+            lookup_error: None,
+            reported: false,
+        };
+        track.request_error = None;
+        track.clear_batch();
+        track.idle_steps = 0;
+        if track.checked_version.as_deref() == Some(version) {
+            track.checked_version = None;
+        }
+        // `publish` has no directory id. Capture it through `changes`, also
+        // respecting any cancellation or replacement since the publish. A
+        // failed read must not consume a new signal, but cannot allow a retry.
+        if let Ok(Some(landing)) = probe(client, snap, &mut pending, true) {
+            return landing;
+        }
+        track.pending = Some(pending.clone());
+        if let Err(e) = locked.save(true) {
+            pending.reason = format!("发送前保存请求失败，{e}");
+            locked.state.landing.pending = Some(pending);
+            return Landing::Unconfirmed;
+        }
+        locked.state.landing.pending = None;
+        if let Some(landing) = send(&mut locked.state, client, snap, &mut pending) {
+            return landing;
+        }
+        pending
+    };
+
+    // Every hook gets one retry, and verifies again if that reply is lost too.
+    pending.lookup_error = None;
+    for retry in [true, false] {
+        match probe(client, snap, &mut pending, false) {
+            Ok(Some(landing)) => return landing,
+            Ok(None) if retry => {
+                if let Some(landing) = send(&mut locked.state, client, snap, &mut pending) {
+                    return landing;
+                }
+            }
+            Ok(None) => break,
+            Err(reason) => {
+                pending.lookup_error = Some(reason);
+                break;
+            }
+        }
+    }
+    locked.state.landing.pending = Some(pending);
+    Landing::Unconfirmed
+}
+
+/// A transport failure or an error during the post-enqueue pass can arrive
+/// *after* the queue write. Semantic refusals are final for this attempt.
+fn uncertain(error: &Refused) -> bool {
+    matches!(
+        error.code.as_str(),
+        "" | "changed"
+            | "timeout"
+            | "timed_out"
+            | "disconnected"
+            | "io"
+            | "db"
+            | "git"
+            | "reconcile"
+    )
+}
+
+fn send(
+    state: &mut DirState,
+    client: &Client,
+    snap: &mut Snapshot,
+    pending: &mut Pending,
+) -> Option<Landing> {
+    pending.reason = match client.answer(&pending.request()) {
+        Ok(Ok(raw)) => match receipt(snap, pending, &raw) {
+            Ok(landing) => return Some(landing),
+            Err(reason) => reason.into(),
+        },
+        Ok(Err(error)) if uncertain(&error) => format!("{} {}", error.code, error.message),
+        Ok(Err(error)) => {
+            state.landing.request_error = Some(RequestError {
+                change: pending.change.clone(),
+                version: pending.version.clone(),
+                latest: pending.latest.clone(),
+                code: error.code,
+                reason: error.message,
+            });
+            return Some(Landing::Refused);
+        }
+        Err(error) => error.to_string(),
+    };
+    None
+}
+
+/// A receipt must name the exact operation and target, even when the answer is
+/// valid JSON. A landing brought in by Git can have no queue row.
+fn receipt(snap: &mut Snapshot, pending: &Pending, raw: &Value) -> Result<Landing, &'static str> {
+    if raw["kind"] != "land" || raw["change"] != pending.change || raw["version"] != pending.version
+    {
+        return Err("回执缺少或不匹配请求的改动和版本");
+    }
+    if raw["state"] == "landed"
+        && raw
+            .get("entry")
+            .is_some_and(|id| id.is_null() || id.is_i64())
+    {
+        snap.last_landed = Some(LastLanded {
+            version: pending.version.clone(),
+            main: raw["candidate"].as_str().unwrap_or_default().to_owned(),
+            head: raw["head"].as_str().map(str::to_owned),
+        });
+        snap.last_entry = QueueEntry::from_value(raw);
+        return Ok(Landing::Done);
+    }
+    let entry = QueueEntry::from_value(raw).ok_or("回执缺少条目号或状态")?;
+    let result = match entry.state.as_str() {
+        "queued" | "waiting" => Landing::Asked(entry.entry),
+        "noop" => Landing::Done,
+        "rejected" if !raw["reason"].is_string() || raw.get("detail").is_none() => {
+            return Err("回执缺少拒绝原因或明细");
+        }
+        "rejected" | "canceled" => Landing::Refused,
+        _ => return Err("回执里的条目状态无法识别"),
+    };
+    snap.last_entry = Some(entry);
+    Ok(result)
+}
+
+/// Only an unchanged, complete view is evidence of non-delivery. A different
+/// last row might hide a cancellation or replacement, so never retry through it.
+fn probe(
+    client: &Client,
+    snap: &mut Snapshot,
+    pending: &mut Pending,
+    initial: bool,
+) -> Result<Option<Landing>, String> {
+    let mut fields = vec!["dir", "queue"];
+    if !initial {
+        fields.push("landings");
+    }
+    let raw = client
+        .request(&json!({
+            "op": "changes", "ids": [pending.change], "with": fields, "on_disk": true,
+        }))
+        .map_err(|e| e.to_string())?;
+    let item = &raw["changes"][0];
+    if item["ok"] != true || item["id"] != pending.change {
+        return Err(item["message"].as_str().unwrap_or("找不到原改动").into());
+    }
+    let dir = &item["dir"];
+    if item["state"] == "closed" || dir["attached"] == false || dir["gone"] == true {
+        return Ok(Some(Landing::Refused));
+    }
+    let id = dir["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or("缺少目录号")?;
+    let path = dir["path"].as_str().ok_or("缺少目录路径")?;
+    let latest = item["latest"]["commit"].as_str().ok_or("缺少最新版本")?;
+    if item["state"] != "open" || dir["attached"] != true || dir["gone"] != false {
+        return Err("无法核实目录归属".into());
+    }
+    if !same_dir(client.dir(), Path::new(path)) || latest != pending.latest {
+        return Ok(Some(Landing::Refused));
+    }
+    if initial {
+        pending.dir_id = Some(id.to_owned());
+    } else if pending.dir_id.as_deref().is_some_and(|old| old != id) {
+        return Ok(Some(Landing::Refused));
+    }
+    // A live external landing takes precedence over a stale local denial.
+    let last = item.get("last_landing").ok_or("缺少最近落地记录")?;
+    if !last.is_null() {
+        let landed = LastLanded::from_value(last).ok_or("最近落地记录不完整")?;
+        if landed.version == pending.version {
+            snap.last_landed = Some(landed);
+            return Ok(Some(Landing::Done));
+        }
+    }
+    let main = raw["main"].as_str().ok_or("缺少主干提交")?;
+    if let Some(result) = check_queue(item, main, snap, pending, initial)? {
+        return Ok(Some(result));
+    }
+    if initial {
+        return Ok(None);
+    }
+    check_landings(item, pending)
+}
+
+fn check_queue(
+    item: &Value,
+    main: &str,
+    snap: &mut Snapshot,
+    pending: &mut Pending,
+    initial: bool,
+) -> Result<Option<Landing>, String> {
+    let queue = item.get("queue").ok_or("缺少队列记录")?;
+    if !queue.is_null() {
+        let entry = QueueEntry::from_value(queue).ok_or("队列记录不完整")?;
+        if queue["kind"] != "land"
+            || queue["change"] != pending.change
+            || entry.version.is_empty()
+            || item["last_entry_state"] != entry.state
+        {
+            return Err("队列记录与原改动不符".into());
+        }
+        // A row that predates the current intent cannot be a receipt
+        // for its re-evaluation. Re-submit idempotently to the center.
+        let previous = pending.previous_entry(&entry);
+        if entry.version == pending.version && !(previous && entry.needs_recheck(Some(main))) {
+            return receipt(snap, pending, queue)
+                .map(Some)
+                .map_err(String::from);
+        }
+        // An older enqueue made between publish and the first send should not
+        // consume the opportunity to submit the latest version.
+        if previous
+            || (initial && entry.version != pending.version && pending.version == pending.latest)
+        {
+            pending.previous = Some(Observed::from(&entry));
+        } else {
+            return Ok(Some(Landing::Refused));
+        }
+    } else if pending.previous.is_some() || item.get("last_entry_state") != Some(&Value::Null) {
+        return Err("原有队列记录已不可查".into());
+    }
+    Ok(None)
+}
+
+fn check_landings(item: &Value, pending: &Pending) -> Result<Option<Landing>, String> {
+    let landings = item["landings"].as_array().ok_or("缺少落地明细")?;
+    let mut reverted = false;
+    for row in landings {
+        let version = row["version"].as_str().ok_or("落地明细缺少版本")?;
+        if version == pending.version {
+            if row["live"].as_bool().ok_or("缺少落地生效状态")? {
+                return Ok(Some(Landing::Done));
+            }
+            reverted = true;
+        }
+    }
+    // A new landing may require catch-up or supersede an earlier Signal 4
+    // target. A retry must never restore an intervening revert.
+    if reverted
+        || item["last_landing"]["main_commit"].as_str() != pending.previous_landing.as_deref()
+    {
+        return Ok(Some(Landing::Refused));
+    }
+    Ok(None)
+}
