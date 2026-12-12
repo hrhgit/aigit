@@ -29,7 +29,7 @@ impl Deref for Repo {
     }
 }
 
-/// 主干第一父提交线上的一个提交。
+/// 主干上的一个提交（含合并提交侧边带进来的提交）。
 #[derive(Debug, Clone)]
 pub struct MainCommit {
     pub commit: String,
@@ -232,8 +232,7 @@ impl Repo {
         let f_arg = diff_filter.map(|f| format!("--diff-filter={f}"));
         let mut args = vec![
             "log",
-            "--first-parent",
-            "--diff-merges=first-parent",
+            "--topo-order",
             "--no-patch",
             "-1",
             "--format=%H%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
@@ -302,10 +301,9 @@ impl Repo {
         let s_arg = needle.map(|n| format!("-S{n}"));
         let mut args = vec![
             "log",
-            "--first-parent",
-            "--diff-merges=first-parent",
+            "--topo-order",
             "--no-patch",
-            "--format=%H%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
+            "--format=%H%x1f%P%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)",
         ];
         if pickaxe_regex && s_arg.is_some() {
             args.push("--pickaxe-regex");
@@ -323,11 +321,24 @@ impl Repo {
         }
         let text = String::from_utf8_lossy(&out.stdout);
         let mut mine = false;
+        let mut merge_fallback: Option<MainWho> = None;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-            let (commit, change) = line.split_once('\x1f').unwrap_or((line, ""));
-            match first_change(change) {
-                Some(c) if c == me => mine = true,
-                other => {
+            let mut parts = line.splitn(3, '\x1f');
+            let commit = parts.next().unwrap_or("");
+            let parents = parts.next().unwrap_or("");
+            let change = parts.next().unwrap_or("");
+            let is_merge = parents.split_whitespace().nth(1).is_some();
+            match (first_change(change), is_merge) {
+                (Some(c), _) if c == me => mine = true,
+                (None, true) => {
+                    if merge_fallback.is_none() && !commit.is_empty() {
+                        merge_fallback = Some(MainWho {
+                            commit: Some(commit.to_string()),
+                            change: None,
+                        });
+                    }
+                }
+                (other, _) => {
                     return Ok(Some(MainWho {
                         commit: (!commit.is_empty()).then(|| commit.to_string()),
                         change: other,
@@ -335,12 +346,17 @@ impl Repo {
                 }
             }
         }
-        Ok(if mine { None } else { Some(MainWho::default()) })
+        if mine {
+            Ok(None)
+        } else {
+            Ok(Some(merge_fallback.unwrap_or_default()))
+        }
     }
 
-    /// 主干第一父提交线，最新的在前，最多 `limit` 个，带落地的改动号和 `refs/notes/aigit` 的说明。
+    /// 主干最近 `limit` 步（按第一父提交线的步排先后，同一步里由合并提交带进来的侧边提交
+    /// 跟在那一步下面，最新的在前），带落地的改动号和 `refs/notes/aigit` 的说明。
     pub fn main_log(&self, limit: usize) -> Result<Vec<MainCommit>> {
-        if self.main_commit()?.is_none() {
+        if limit == 0 || self.main_commit()?.is_none() {
             return Ok(vec![]);
         }
         let n = format!("-n{limit}");
@@ -349,26 +365,60 @@ impl Repo {
             "--first-parent",
             &n,
             "--notes=aigit",
-            "--format=%H%x1f%ct%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)%x1f%N%x1e",
+            MAIN_LOG_FORMAT,
             MAIN_REF,
         ])?;
-        Ok(text
-            .split('\x1e')
-            .filter_map(|rec| {
-                let mut f = rec.trim_start_matches('\n').splitn(4, '\x1f');
-                let commit = f.next()?.trim().to_string();
-                if commit.is_empty() {
-                    return None;
-                }
-                Some(MainCommit {
+        let steps = parse_main_commits(&text);
+        let side_n = format!("-n{}", limit.max(256));
+        let mut out = Vec::with_capacity(steps.len());
+        for (commit, parents) in steps {
+            out.push(commit);
+            if parents.len() > 1 {
+                let mut args: Vec<&str> = vec![
+                    "log",
+                    "--topo-order",
+                    &side_n,
+                    "--notes=aigit",
+                    MAIN_LOG_FORMAT,
+                ];
+                args.extend(parents[1..].iter().map(String::as_str));
+                args.extend(["--not", &parents[0]]);
+                let side_text = self.ok(&args)?;
+                out.extend(parse_main_commits(&side_text).into_iter().map(|(c, _)| c));
+            }
+        }
+        Ok(out)
+    }
+}
+
+const MAIN_LOG_FORMAT: &str =
+    "--format=%H%x1f%P%x1f%ct%x1f%(trailers:key=Aigit-Change,valueonly,separator=%x2c)%x1f%N%x1e";
+
+fn parse_main_commits(text: &str) -> Vec<(MainCommit, Vec<String>)> {
+    text.split('\x1e')
+        .filter_map(|rec| {
+            let mut f = rec.trim_start_matches('\n').splitn(5, '\x1f');
+            let commit = f.next()?.trim().to_string();
+            if commit.is_empty() {
+                return None;
+            }
+            let parents = f
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            Some((
+                MainCommit {
                     commit,
                     time: f.next()?.trim().parse().unwrap_or(0),
                     change: first_change(f.next().unwrap_or("")),
                     note: f.next().unwrap_or("").trim().to_string(),
-                })
-            })
-            .collect())
-    }
+                },
+                parents,
+            ))
+        })
+        .collect()
 }
 
 /// `git grep` 的退出码：0 有命中，1 无命中，其余（包括被信号杀死的 -1）都是失败。

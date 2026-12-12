@@ -1,6 +1,6 @@
 //! `aigit crosscheck status`：记下的命中，和落地之后测试真坏的情况对照。
 //!
-//! 对照每次现算，不存：只读主干第一父提交线上 `refs/notes/aigit` 里 `tests` 来源的最后一段
+//! 对照每次现算，不存：读主干最近 1000 步（含合并提交带进来的侧边落地）上 `refs/notes/aigit` 里 `tests` 来源的最后一段
 //! （经 `aigit_plugin_kit::notes` 统一解析 `tests: pass` / `tests: fail` 及结构化 `culprit: <提交>`），
 //! 不嵌套调用 `aigit test status`。
 
