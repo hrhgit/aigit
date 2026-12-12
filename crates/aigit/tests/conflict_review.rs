@@ -332,7 +332,8 @@ fn s6_relative_and_double_slash_attributes_files_count() {
     }
 }
 
-// S7：core.ignoreCase、filter.*、git 版本都算进合并规则：改了就重算，结果和 git 一致。
+// S7：core.ignoreCase、filter.*、git 版本都算进合并规则的缓存键：改了就重算，结果和 git 一致。
+// 它们是本机安装的设定，不进给别的机器比对的指纹（`merge_rules`，见 kernel_merge_rules）。
 #[test]
 fn s7_ignore_case_filters_and_git_version_count() {
     let (mut lab, repo) = same_line_pair("review-s7");
@@ -344,19 +345,26 @@ fn s7_ignore_case_filters_and_git_version_count() {
     lab.git(&repo, &["config", "core.ignoreCase", "false"]);
     lab.quiet(&repo, &["ls"]);
     assert!(conflict_partners(&lab, C1).contains(C2));
-    let before = fingerprint(&lab);
+    let (before, key) = (fingerprint(&lab), rules_key(&lab));
     lab.git(&repo, &["config", "core.ignoreCase", "true"]);
-    assert_ne!(fingerprint(&lab), before);
     lab.quiet(&repo, &["ls"]);
+    assert_eq!(fingerprint(&lab), before, "ignoreCase is per machine");
+    assert_ne!(rules_key(&lab), key, "ignoreCase is in the cache key");
     assert!(
         conflicts_of(&lab, C1).is_empty(),
         "{:?}",
         conflicts_of(&lab, C1)
     );
 
-    let before = fingerprint(&lab);
+    let (before, key) = (fingerprint(&lab), rules_key(&lab));
     lab.git(&repo, &["config", "filter.lower.clean", "tr A-Z a-z"]);
-    assert_ne!(fingerprint(&lab), before);
+    lab.quiet(&repo, &["ls"]);
+    assert_eq!(
+        fingerprint(&lab),
+        before,
+        "filters count only under renormalize"
+    );
+    assert_ne!(rules_key(&lab), key, "filters are in the cache key");
 
     // Another git: the merges remembered are of the old one.
     let old = rules_key(&lab);

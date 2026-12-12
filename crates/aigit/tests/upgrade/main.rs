@@ -140,6 +140,7 @@ fn norm_entry(mut v: Value, is_f2: bool) -> Value {
 /// - `reverted` (`[]`) added in format 2 (verified explicitly before stripping);
 /// - `status.queue` follows `norm_entry`.
 fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
+    strip_merge_rules(&mut v);
     if let Some(obj) = v.as_object_mut() {
         if let Some(wd) = obj.get("workdir").and_then(Value::as_str) {
             obj.insert("workdir".into(), json!(wd.replace(root, "<ROOT>")));
@@ -175,6 +176,7 @@ fn norm_status(mut v: Value, root: &str, is_f2: bool) -> Value {
 /// - `queue` follows `norm_entry`;
 /// - `dir.attached` was added in format 2 (`kreq2`) and is verified explicitly before stripping.
 fn norm_show(mut v: Value, is_f2: bool, expect_attached: bool) -> Value {
+    strip_merge_rules(&mut v);
     if let Some(obj) = v.as_object_mut() {
         if let Some(q) = obj.remove("queue") {
             obj.insert("queue".into(), norm_entry(q, is_f2));
@@ -184,6 +186,26 @@ fn norm_show(mut v: Value, is_f2: bool, expect_attached: bool) -> Value {
         }
     }
     v
+}
+
+/// The merge-rules fingerprint changed algorithm in 3c61bb397 (only the portable part counts),
+/// so the format 1 snapshots hold old values: check each is still a 16-hex string and drop it.
+/// The fingerprint itself is tested in `kernel_merge_rules`.
+fn strip_merge_rules(v: &mut Value) {
+    match v {
+        Value::Object(obj) => {
+            if let Some(fp) = obj.remove("merge_rules") {
+                let fp = fp.as_str().unwrap_or_default();
+                assert!(
+                    fp.len() == 16 && fp.chars().all(|c| c.is_ascii_hexdigit()),
+                    "merge_rules: {fp:?}"
+                );
+            }
+            obj.values_mut().for_each(strip_merge_rules);
+        }
+        Value::Array(rows) => rows.iter_mut().for_each(strip_merge_rules),
+        _ => {}
+    }
 }
 
 fn norm_queue(mut v: Value, is_f2: bool) -> Value {
