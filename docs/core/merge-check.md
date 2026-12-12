@@ -55,7 +55,7 @@ git 说冲突、却没列出冲突的文件时（目录改名分到了几处，S
 
 `.gitattributes` 取自树，已经包含在三棵树里。这些内容拼成一段规范文字，每段带长度，进程内的 git 库和 `git config` 读出的结果完全一样（L1）。由它得到两个值：
 
-- **指纹**（`merge_rules`，16 位十六进制）：只含配置和属性文件，`status` 里显示，几台机器之间比较用。
+- **指纹**（`merge_rules`，16 位十六进制）：`status` 里显示，几台机器之间比较用，所以只取会改变合并结果、又不是装 git 或磁盘自带的那部分：`merge.*`，两段的 `diff.*`（`diff.renames`、`diff.renameLimit`、`diff.algorithm` 这类），属性文件里管合并的行（`merge`、`binary`、`conflict-marker-size` 和设了它们的宏）；`merge.renormalize` 为真时再加 `filter.*`、`core.autocrlf`、`core.eol` 和属性里的 `text`、`eol`、`crlf`、`filter`、`ident`、`working-tree-encoding`。不取 `core.ignoreCase`（不分大小写的盘自动写）、`core.attributesFile` 的路径本身、diff 驱动和 textconv：Git for Windows 自带 `core.autocrlf`、LFS 过滤和 `diff=astextplain`，算进去的话一台 Windows 和一台 Linux 永远报不一致。
 - **缓存键**：再加上 git 程序和模拟版本。`merges` 表按它存取；每个请求开头和库里记的比，不同（或库里缺 `meta.merge_rules` 键）就清掉旧合并，留一条“全部重算”的记号（全部标为 `stale`）。重算写结果时在写事务里再核对一次键没变（S5），规则中途变了就不写。
 
 有一项读不清时（布尔值写成 git 不认的样子、`merge.directoryRenames` 或 `core.attributesFile` 没有值、属性文件读不出来、找不到 git 程序），这份规则就算“读不清”：合并结果不记，上面的结构快路径和投影也都不走，每个合并都问 git，两个方向都问。

@@ -106,11 +106,13 @@ fn global_attributes_and_diff_core_settings_invalidate_merge_cache() {
         s3.out
     );
 
-    // 3. diff.renames, diff.renameLimit, core.autocrlf, core.eol each change merge_rules.
+    // 3. diff.renames, diff.renameLimit, merge.renormalize each change merge_rules;
+    // under renormalize, core.autocrlf and core.eol do too.
     let mut prev = fp0.clone();
     for (k, v) in [
         ("diff.renames", "false"),
         ("diff.renameLimit", "5"),
+        ("merge.renormalize", "true"),
         ("core.autocrlf", "input"),
         ("core.eol", "lf"),
     ] {
@@ -127,6 +129,7 @@ fn global_attributes_and_diff_core_settings_invalidate_merge_cache() {
         &["config", "core.attributesFile", attrs.to_str().unwrap()],
     );
     lab.git(&repo, &["config", "--unset", "diff.renames"]);
+    lab.git(&repo, &["config", "--unset", "merge.renormalize"]);
     assert_eq!(lab.ok(&w1, &["land"])["entry"]["state"], "landed");
     lab.settle();
     let landed = lab.ok(&w2, &["land"]);
@@ -426,4 +429,62 @@ fn rule_switch_recomputes_conflicts_for_all_entries_under_fallback_modes() {
             );
         }
     }
+}
+
+// 机器之间比较的指纹只看改变合并结果的规则：Git for Windows 自带的换行、LFS 过滤、
+// diff 驱动和 textconv，以及不分大小写的盘自动写的 core.ignoreCase，都不让两台机器报不一致；
+// 属性文件里管合并的行（含 binary 和自定义的宏）照样算。
+#[test]
+fn installation_defaults_leave_the_machine_fingerprint_alone() {
+    let lab = Lab::new("rules-portable");
+    let repo = lab.repo();
+    let w1 = lab.connect("w1");
+    let fp = |lab: &Lab| {
+        lab.ok(&w1, &["status", "--no-plugins"])["merge_rules"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let fp0 = fp(&lab);
+
+    let attrs = lab.root.join("win-attrs");
+    std::fs::write(&attrs, "*.pdf\tdiff=astextplain\n*.doc diff=astextplain\n").unwrap();
+    for (k, v) in [
+        ("core.autocrlf", "true"),
+        ("core.ignoreCase", "true"),
+        ("filter.lfs.clean", "git-lfs clean -- %f"),
+        ("filter.lfs.smudge", "git-lfs smudge -- %f"),
+        ("filter.lfs.required", "true"),
+        ("diff.astextplain.textconv", "astextplain"),
+        ("core.attributesFile", attrs.to_str().unwrap()),
+    ] {
+        lab.git(&repo, &["config", k, v]);
+    }
+    assert_eq!(
+        fp(&lab),
+        fp0,
+        "installation defaults must not change merge_rules"
+    );
+
+    std::fs::write(&attrs, "*.pdf diff=astextplain\n*.bin binary\n").unwrap();
+    let fp1 = fp(&lab);
+    assert_ne!(fp1, fp0, "a binary attribute changes merges");
+
+    std::fs::write(
+        &attrs,
+        "*.pdf diff=astextplain\n*.bin binary\n[attr]keep merge=union\n*.k keep\n",
+    )
+    .unwrap();
+    assert_ne!(fp(&lab), fp1, "a macro that sets merge= counts");
+
+    // Under renormalize the line-ending settings count again.
+    std::fs::write(&attrs, "*.pdf diff=astextplain\n").unwrap();
+    lab.git(&repo, &["config", "merge.renormalize", "true"]);
+    let fp2 = fp(&lab);
+    lab.git(&repo, &["config", "core.autocrlf", "input"]);
+    assert_ne!(
+        fp(&lab),
+        fp2,
+        "core.autocrlf counts under merge.renormalize"
+    );
 }

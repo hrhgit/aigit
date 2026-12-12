@@ -35,7 +35,9 @@ fn policy_pattern() -> String {
 pub struct MergePolicy {
     /// All of it, as one canonical text: the same under the library and git.
     pub(crate) rules: String,
-    /// 16 hex digits of `rules`: what `status` shows, and machines compare.
+    /// 16 hex digits of the part of `rules` that changes merge results and
+    /// does not come with an installation or disk (`Portable`): what
+    /// `status` shows, and machines compare.
     pub fingerprint: String,
     /// What remembered merges are kept under: the rules and the git program.
     pub(crate) key: String,
@@ -93,19 +95,144 @@ impl Rules {
     }
 
     /// An attributes file: its content, that there is none, or that it
-    /// cannot be read (and then the reading is not clear).
-    fn file(&mut self, name: &str, path: Option<PathBuf>) {
+    /// cannot be read (and then the reading is not clear). Gives back what
+    /// it read: `Ok(None)` for no file, `Err` for unreadable.
+    fn file(
+        &mut self,
+        name: &str,
+        path: Option<PathBuf>,
+    ) -> std::result::Result<Option<String>, ()> {
         let Some(path) = path else {
-            return self.piece(name, Some("<none>"));
+            self.piece(name, Some("<none>"));
+            return Ok(None);
         };
         match std::fs::read(&path) {
-            Ok(bytes) => self.piece(name, Some(&String::from_utf8_lossy(&bytes))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.piece(name, Some("<none>")),
+            Ok(bytes) => {
+                let text = String::from_utf8_lossy(&bytes).into_owned();
+                self.piece(name, Some(&text));
+                Ok(Some(text))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.piece(name, Some("<none>"));
+                Ok(None)
+            }
             Err(e) => {
                 self.clear = false;
                 self.piece(name, Some(&format!("<unreadable: {e}>")));
+                Err(())
             }
         }
+    }
+}
+
+/// What machines compare (`MergePolicy::fingerprint`): only what changes
+/// what `git merge-tree` gives for the same trees, and not what an
+/// installation or file system sets up on its own (Git for Windows ships
+/// `core.autocrlf`, LFS filters and `diff=astextplain` attributes; a
+/// case-insensitive disk gets `core.ignoreCase`). Line endings and filters
+/// count only under `merge.renormalize`; diff drivers and textconv never do.
+#[derive(Default)]
+struct Portable {
+    rules: Rules,
+    renormalize: bool,
+}
+
+/// Attributes that decide how a path merges; `binary` is git's built-in
+/// macro for `-diff -merge -text`.
+const MERGE_ATTRS: &[&str] = &["merge", "binary", "conflict-marker-size"];
+/// Attributes that change a merge only when both sides are renormalized.
+const RENORMALIZE_ATTRS: &[&str] = &[
+    "text",
+    "eol",
+    "crlf",
+    "filter",
+    "ident",
+    "working-tree-encoding",
+];
+
+impl Portable {
+    fn new(effective: &BTreeMap<String, Option<String>>) -> Self {
+        let renormalize = effective
+            .get("merge.renormalize")
+            .and_then(|v| parse_bool(v.as_deref()))
+            == Some(true);
+        let mut p = Portable {
+            renormalize,
+            ..Portable::default()
+        };
+        for (k, v) in effective {
+            if p.counts_key(k) {
+                p.rules.piece(k, v.as_deref());
+            }
+        }
+        p
+    }
+
+    fn counts_key(&self, key: &str) -> bool {
+        if key.starts_with("merge.") {
+            return true;
+        }
+        // `diff.renames`, `diff.renameLimit`, `diff.algorithm` feed merges;
+        // `diff.<driver>.*` only shapes diffs shown to people.
+        if let Some(rest) = key.strip_prefix("diff.") {
+            return !rest.contains('.');
+        }
+        self.renormalize
+            && (key.starts_with("filter.") || key == "core.autocrlf" || key == "core.eol")
+    }
+
+    fn counts_attr(&self, attr: &str, macros: &[String]) -> bool {
+        let name = attr.trim_start_matches(['-', '!']);
+        let name = name.split('=').next().unwrap_or(name);
+        MERGE_ATTRS.contains(&name)
+            || (self.renormalize && RENORMALIZE_ATTRS.contains(&name))
+            || macros.iter().any(|m| m == name)
+    }
+
+    /// The lines of an attributes file that touch merges, macros that set
+    /// such attributes included (followed until no new one is found).
+    fn file(&mut self, name: &str, read: std::result::Result<Option<String>, ()>) {
+        let text = match read {
+            Ok(Some(text)) => text,
+            Ok(None) => String::new(),
+            Err(()) => return self.rules.piece(name, Some("<unreadable>")),
+        };
+        let lines: Vec<(&str, Vec<&str>)> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| {
+                let mut parts = l.split_whitespace();
+                Some((parts.next()?, parts.collect()))
+            })
+            .collect();
+        let mut macros: Vec<String> = Vec::new();
+        loop {
+            let before = macros.len();
+            for (head, attrs) in &lines {
+                if let Some(m) = head.strip_prefix("[attr]")
+                    && !macros.iter().any(|x| x == m)
+                    && attrs.iter().any(|a| self.counts_attr(a, &macros))
+                {
+                    macros.push(m.to_string());
+                }
+            }
+            if macros.len() == before {
+                break;
+            }
+        }
+        let mut kept = String::new();
+        for (head, attrs) in &lines {
+            if attrs.iter().any(|a| self.counts_attr(a, &macros)) {
+                kept.push_str(head);
+                for a in attrs {
+                    kept.push(' ');
+                    kept.push_str(a);
+                }
+                kept.push('\n');
+            }
+        }
+        self.rules.piece(name, Some(&kept));
     }
 }
 
@@ -144,8 +271,9 @@ fn read_policy(
             .is_some()
     });
 
+    let mut portable = Portable::new(&effective);
     let info = git.common.join("info").join("attributes");
-    rules.file("info/attributes", Some(info));
+    portable.file("info/attributes", rules.file("info/attributes", Some(info)));
     let global = match global_attributes(git, effective.get("core.attributesfile"), ask)? {
         Some(Ok(path)) => path,
         Some(Err(())) => {
@@ -154,17 +282,18 @@ fn read_policy(
         }
         None => return Ok(None),
     };
-    rules.file("global attributes", global);
+    portable.file("global attributes", rules.file("global attributes", global));
     match system_attributes() {
-        Ok(path) => rules.file("system attributes", path),
+        Ok(path) => portable.file("system attributes", rules.file("system attributes", path)),
         Err(()) => {
             rules.clear = false;
             rules.piece("system attributes", Some("<unknown>"));
+            portable.file("system attributes", Err(()));
         }
     }
 
     let text = rules.text;
-    let fingerprint = format!("{:016x}", crate::store::fnv(text.as_bytes()));
+    let fingerprint = format!("{:016x}", crate::store::fnv(portable.rules.text.as_bytes()));
     let program = platform::git_program();
     let identity = platform::program_identity(program);
     let clear = rules.clear && identity.is_some();
