@@ -76,9 +76,20 @@ fn local_role_setup_rerun_repair_and_check() {
 #[test]
 fn multi_machine_roles_and_upstream_plugin_are_explicitly_rejected() {
     let env = Env::new("disabled-multi");
-    let expected = "多机同步现在停用，等重做（docs/plan.md）";
+    let expected = "--remote";
 
-    // 1. --role client / --role server（含 --dry-run、--check、纯文本输出）均明确拒绝且不改仓库、不降级成 local。
+    // 0. --help 不再宣称“多机同步现已停用”，且列出 --remote 与 --machine-name。
+    let help = env.setup_plain(&env.repo.repo, &["--help"]);
+    assert_eq!(help.code, 0, "{} {}", help.out, help.err);
+    assert!(
+        !help.out.contains("多机同步现已停用") && !help.out.contains("多机同步现在停用"),
+        "--help still mentions multi-machine disabled:\n{}",
+        help.out
+    );
+    assert!(help.out.contains("--remote"), "{}", help.out);
+    assert!(help.out.contains("--machine-name"), "{}", help.out);
+
+    // 1. --role client / --role server（含 --dry-run、--check、纯文本输出）均明确拒绝、指向 --remote 且不改仓库。
     for args in [
         &["--role", "client"][..],
         &["--role", "server"][..],

@@ -13,13 +13,17 @@ pub fn render_run(r: &RunReport) -> String {
     } else {
         "本仓库"
     };
+    let remote_suffix = match &r.remote {
+        Some(rem) => format!("，远端：{rem}"),
+        None => String::new(),
+    };
     let title = match r.mode {
         RunMode::Setup => format!(
-            "aigit setup（角色：{}，宿主范围：{scope}）",
+            "aigit setup（角色：{}，宿主范围：{scope}{remote_suffix}）",
             r.role.as_str()
         ),
         RunMode::DryRun => format!(
-            "aigit setup --dry-run（预览，不动手；角色：{}，宿主范围：{scope}）",
+            "aigit setup --dry-run（预览，不动手；角色：{}，宿主范围：{scope}{remote_suffix}）",
             r.role.as_str()
         ),
         RunMode::Remove => format!(
@@ -86,9 +90,17 @@ fn render_summary(r: &RunReport) -> String {
             RunMode::DryRun | RunMode::RemoveDryRun => {
                 format!("预览发现前置条件未满足（卡在 {step}），请先按上面提示处理。")
             }
-            RunMode::Setup | RunMode::Remove => format!(
-                "已停在 {step}，后续步骤未执行，已完成步骤已保留；修好后重跑同一条命令即可继续。"
-            ),
+            RunMode::Setup | RunMode::Remove => {
+                if !r.changed && r.steps.iter().all(|s| s.status != StepStatus::Done) {
+                    format!(
+                        "前置条件未满足（卡在 {step}），未对仓库做任何改动；请按上面提示处理后重跑同一条命令。"
+                    )
+                } else {
+                    format!(
+                        "已停在 {step}，后续步骤未执行，已完成步骤已保留；修好后重跑同一条命令即可继续。"
+                    )
+                }
+            }
         };
     }
     match r.mode {
@@ -130,6 +142,9 @@ fn render_summary(r: &RunReport) -> String {
                 "一切已就绪，本次无改动。".to_string()
             };
             let next = match r.role {
+                Role::Local if r.remote.is_some() => {
+                    "下一步：用 aigit connect <目录> 新建工作目录，或用 aigit multi status 查看多机状态。"
+                }
                 Role::Local => "下一步：用 aigit connect <目录> 新建工作目录，或直接开始干活。",
                 Role::Client | Role::Server => "",
             };

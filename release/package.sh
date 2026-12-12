@@ -360,9 +360,17 @@ fi
     if [ "$IS_WINDOWS" -eq 1 ]; then
         echo "  powershell -ExecutionPolicy Bypass -File release\\install.ps1"
         echo "  powershell -ExecutionPolicy Bypass -File release\\install.ps1 -From <本压缩包路径>"
+        echo "  powershell -ExecutionPolicy Bypass -File release\\install.ps1 -From <本压缩包路径> -InstallDir <安装目录>"
     else
         echo "  sh release/install.sh"
         echo "  sh release/install.sh --from <本压缩包路径>"
+        echo "  sh release/install.sh --from <本压缩包路径> --install-dir <安装目录>"
+    fi
+    echo ""
+    echo "next:"
+    echo "  aigit setup                       # 单机仓库：初始化中心、装插件并接入宿主 hook"
+    if [ "$WITH_MULTI" -eq 1 ]; then
+        echo "  aigit setup --remote <远端>       # 多机仓库：同上并接上多机同步（可传远端名或地址，可加 --machine-name <名>）"
     fi
 } > "$PKG_DIR/RELEASE.txt"
 

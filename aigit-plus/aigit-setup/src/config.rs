@@ -13,7 +13,8 @@ pub const KEY_DSH_PROFILES: &str = "aigit-setup.dshProfiles";
 
 const DEFAULT_DSH_PROFILES: [&str; 2] = ["headless", "web"];
 
-pub const MULTI_MACHINE_DISABLED_MSG: &str = "多机同步现在停用，等重做（docs/plan.md）";
+pub const LEGACY_MULTI_DISABLED_MSG: &str =
+    "旧的 --role client/server 与 upstream 插件已停用；多机同步请用 aigit setup --remote <远端>";
 
 /// 仓库在协作拓扑里的角色。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize)]
@@ -21,9 +22,11 @@ pub const MULTI_MACHINE_DISABLED_MSG: &str = "多机同步现在停用，等重�
 pub enum Role {
     /// 单机多工作目录（默认）
     Local,
-    /// 连接上游服务器的客户端机器（多机同步现已停用）
+    /// 旧版客户端角色（已停用，改用 --remote）
+    #[value(hide = true)]
     Client,
-    /// 集中排队、测试与展示的服务器仓库（多机同步现已停用）
+    /// 旧版服务器角色（已停用，改用 --remote）
+    #[value(hide = true)]
     Server,
 }
 
@@ -43,7 +46,7 @@ impl Role {
             "server" => Ok(Self::Server),
             other => err(
                 "config",
-                format!("不认识的角色 {other:?}（只支持 local；client、server 多机同步已停用）"),
+                format!("不认识的角色 {other:?}（只支持 local；多机同步请用 --remote <远端>）"),
             ),
         }
     }
@@ -111,7 +114,11 @@ impl Plugin {
         match raw.trim().to_ascii_lowercase().as_str() {
             "upstream" => err(
                 "disabled",
-                format!("upstream 插件不可用：{MULTI_MACHINE_DISABLED_MSG}"),
+                format!("upstream 插件不可用：{LEGACY_MULTI_DISABLED_MSG}"),
+            ),
+            "multi" => err(
+                "usage",
+                "multi 是多机同步插件，不通过 --only/--skip 管理；要接上多机同步请用 aigit setup --remote <远端>",
             ),
             "agent" => Ok(Self::Agent),
             "crosscheck" => Ok(Self::Crosscheck),
@@ -227,7 +234,7 @@ pub fn resolve(
     if matches!(role, Role::Client | Role::Server) {
         return err(
             "disabled",
-            format!("--role {}：{MULTI_MACHINE_DISABLED_MSG}", role.as_str()),
+            format!("--role {}：{LEGACY_MULTI_DISABLED_MSG}", role.as_str()),
         );
     }
     let role_switched = cli_role.is_some() && saved.role.is_some_and(|prev| prev != role);
@@ -412,7 +419,7 @@ mod tests {
         for role in [Role::Client, Role::Server] {
             let err_role = resolve(&saved, Some(role), None, None).unwrap_err();
             assert_eq!(err_role.code, "disabled");
-            assert!(err_role.message.contains(MULTI_MACHINE_DISABLED_MSG));
+            assert!(err_role.message.contains("--remote"));
 
             let saved_role = SavedConfig {
                 role: Some(role),
@@ -420,16 +427,20 @@ mod tests {
             };
             let err_saved = resolve(&saved_role, None, None, None).unwrap_err();
             assert_eq!(err_saved.code, "disabled");
-            assert!(err_saved.message.contains(MULTI_MACHINE_DISABLED_MSG));
+            assert!(err_saved.message.contains("--remote"));
         }
 
         let err_only = resolve(&saved, None, Some(&["upstream".into()]), None).unwrap_err();
         assert_eq!(err_only.code, "disabled");
-        assert!(err_only.message.contains(MULTI_MACHINE_DISABLED_MSG));
+        assert!(err_only.message.contains("--remote"));
 
         let err_skip = resolve(&saved, None, None, Some(&["upstream".into()])).unwrap_err();
         assert_eq!(err_skip.code, "disabled");
-        assert!(err_skip.message.contains(MULTI_MACHINE_DISABLED_MSG));
+        assert!(err_skip.message.contains("--remote"));
+
+        let err_multi = resolve(&saved, None, Some(&["multi".into()]), None).unwrap_err();
+        assert_eq!(err_multi.code, "usage");
+        assert!(err_multi.message.contains("--remote"));
 
         let err_unknown = resolve(&saved, None, Some(&["bogus".into()]), None).unwrap_err();
         assert_eq!(err_unknown.code, "usage");

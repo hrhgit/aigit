@@ -4,6 +4,7 @@ use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
 use crate::generated;
 use crate::hosts::{self, Host, HostInspection, HostReport};
+use crate::multi;
 use crate::notices;
 use crate::on_event;
 use crate::parallel::map_parallel;
@@ -12,6 +13,7 @@ use crate::plan_steps::{
     make_exclude_step, make_generated_step, make_init_step, make_plugin_install_step,
 };
 use crate::plugins;
+use crate::remote::{self, MachineNamePlan};
 use crate::repo::{self, RepoContext};
 use crate::steps::{RunMode, RunReport, StepRecord, StepStatus, hint_for_error};
 use crate::{Error, Result};
@@ -27,13 +29,17 @@ pub struct SetupOpts {
     pub global: bool,
     pub dry_run: bool,
     pub main_branch: Option<String>,
+    pub remote: Option<String>,
+    pub machine_name: Option<String>,
 }
 
 pub(crate) enum Action {
     Init {
         main_branch: Option<String>,
     },
+    AddOriginRemote(String),
     SaveConfig,
+    SetMachineName(String),
     UninstallPlugin(Plugin),
     UnregisterDirHook,
     RemoveExclude,
@@ -45,6 +51,9 @@ pub(crate) enum Action {
     InstallHost {
         insp: Box<HostInspection>,
         target_dir: Option<PathBuf>,
+    },
+    InstallMulti {
+        remote_name: String,
     },
 }
 
@@ -59,12 +68,16 @@ struct SetupPlan {
     workdirs: Vec<PathBuf>,
     host_scan: Vec<HostReport>,
     test_status: Option<Value>,
+    remote_name: Option<String>,
+    machine_name: MachineNamePlan,
+    center_machine: Option<String>,
 }
 
 #[derive(Default)]
 struct ExecutionEffects {
     touched_hosts: Vec<(Host, Option<PathBuf>)>,
     recheck_test: bool,
+    multi_notices: Vec<String>,
 }
 
 /// 规划并执行（或仅预览 `--dry-run`）一次 `aigit setup`。
@@ -84,17 +97,23 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
     };
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
     let mut built = build_setup_plan(&ctx, &resolved, opts)?;
+    report.remote = built.remote_name.clone();
+    if opts.remote.is_some() || opts.machine_name.is_some() {
+        report.machine_name = built.machine_name.effective.clone();
+    }
 
     if opts.dry_run {
         finish_dry_run(&mut report, built.steps);
         attach_post_notices(
             &ctx,
             &resolved,
-            opts.global,
+            opts,
             false,
             &built.workdirs,
             &mut built.host_scan,
             built.test_status.as_ref(),
+            &built.machine_name,
+            built.center_machine.as_deref(),
             &ExecutionEffects::default(),
             &mut report,
         );
@@ -104,11 +123,13 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
     attach_post_notices(
         &ctx,
         &resolved,
-        opts.global,
+        opts,
         true,
         &built.workdirs,
         &mut built.host_scan,
         built.test_status.as_ref(),
+        &built.machine_name,
+        built.center_machine.as_deref(),
         &effects,
         &mut report,
     );
@@ -119,14 +140,17 @@ pub fn run_setup(opts: &SetupOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRepo
 fn attach_post_notices(
     ctx: &RepoContext,
     cfg: &ResolvedConfig,
-    global: bool,
+    opts: &SetupOpts,
     query_test: bool,
     workdirs: &[PathBuf],
     host_scan: &mut [HostReport],
     cached_test_status: Option<&Value>,
+    machine_name: &MachineNamePlan,
+    center_machine: Option<&str>,
     effects: &ExecutionEffects,
     report: &mut RunReport,
 ) {
+    let global = opts.global;
     if cfg.plugins.contains(&Plugin::Agent) {
         if !effects.touched_hosts.is_empty() {
             hosts::refresh_touched(
@@ -141,6 +165,22 @@ fn attach_post_notices(
         report.host_summary = Some(notices::summarize_hosts_from_scan(
             host_scan, workdirs, global,
         ));
+    }
+    if (opts.remote.is_some() || opts.machine_name.is_some()) && report.ok {
+        let mid = center_machine.map(str::to_string).or_else(|| {
+            if machine_name.effective.is_none() {
+                repo::inspect_center(ctx).machine
+            } else {
+                None
+            }
+        });
+        report.notices.push(remote::format_machine_name_notice(
+            machine_name,
+            mid.as_deref(),
+        ));
+    }
+    for n in &effects.multi_notices {
+        report.notices.push(n.clone());
     }
     if query_test && report.ok && cfg.plugins.contains(&Plugin::Test) {
         let fresh;
@@ -163,8 +203,22 @@ fn build_setup_plan(
 ) -> Result<SetupPlan> {
     let mut steps = Vec::new();
     let center = repo::inspect_center(ctx);
+    let mut remote_plan = match opts.remote.as_deref() {
+        Some(raw) => Some(remote::plan_remote(ctx, raw)?),
+        None => None,
+    };
+    let mut machine_name = remote::plan_machine_name(ctx, opts.machine_name.as_deref())?;
+
     steps.push(make_init_step(&center, opts.main_branch.as_deref()));
+    if let Some(rp) = &mut remote_plan
+        && let Some(step) = rp.step.take()
+    {
+        steps.push(step);
+    }
     steps.push(make_config_step(cfg));
+    if let Some(step) = machine_name.step.take() {
+        steps.push(step);
+    }
 
     append_stale_steps(ctx, cfg, &mut steps)?;
 
@@ -203,11 +257,32 @@ fn build_setup_plan(
             steps.push(step);
         }
     }
+
+    let remote_name = remote_plan.as_ref().map(|r| r.remote_name.clone());
+    if let Some(ref rname) = remote_name {
+        let multi_insp = multi::inspect_multi(ctx, center.initialized)?;
+        let plugin_will_change = steps.iter().any(|s| {
+            matches!(
+                s.record.kind.as_str(),
+                "plugin_install" | "plugin_uninstall"
+            ) && s.record.status == StepStatus::Planned
+        });
+        let force_resync = machine_name.will_change || plugin_will_change;
+        steps.push(multi::make_multi_install_step(
+            rname,
+            &multi_insp,
+            force_resync,
+        ));
+    }
+
     Ok(SetupPlan {
         steps,
         workdirs,
         host_scan,
         test_status,
+        remote_name,
+        machine_name,
+        center_machine: center.machine,
     })
 }
 
@@ -236,6 +311,9 @@ fn execute_setup_plan(
     report: &mut RunReport,
     emit: &mut dyn FnMut(&str),
 ) -> ExecutionEffects {
+    if abort_on_preflight_block(&plan, report) {
+        return ExecutionEffects::default();
+    }
     let mut stopped = false;
     let mut effects = ExecutionEffects::default();
     for planned in plan {
@@ -270,7 +348,7 @@ fn execute_setup_plan(
             }
             _ => {}
         }
-        match run_one_action(ctx, cfg, opts, action) {
+        match run_one_action(ctx, cfg, opts, action, &mut effects) {
             Ok((changed, note)) => {
                 rec.status = StepStatus::Done;
                 rec.changed = changed;
@@ -295,11 +373,42 @@ fn execute_setup_plan(
     effects
 }
 
+/// 若多机前置条件（远端冲突/缺失、或缺少 `aigit-multi` 程序）已明确受阻，
+/// 在动手改仓库之前立刻停下，避免把仓库悄悄配成单机。
+fn abort_on_preflight_block(plan: &[PlannedStep], report: &mut RunReport) -> bool {
+    let Some(blocker_idx) = plan.iter().position(|p| {
+        p.record.status == StepStatus::Blocked && matches!(p.record.id.as_str(), "remote" | "multi")
+    }) else {
+        return false;
+    };
+    for (idx, planned) in plan.iter().enumerate() {
+        let mut rec = planned.record.clone();
+        if idx == blocker_idx {
+            let code = rec.error.clone().unwrap_or_else(|| "blocked".into());
+            let msg = rec
+                .message
+                .clone()
+                .unwrap_or_else(|| "前置条件不满足".into());
+            let hint = rec.hint.clone();
+            rec.status = StepStatus::Failed;
+            report.mark_failed(rec.id.clone(), &code, msg, hint);
+        } else if rec.status != StepStatus::Skip {
+            rec.status = StepStatus::NotRun;
+            rec.error = None;
+            rec.message = None;
+            rec.hint = None;
+        }
+        report.steps.push(rec);
+    }
+    true
+}
+
 fn run_one_action(
     ctx: &mut RepoContext,
     cfg: &ResolvedConfig,
     opts: &SetupOpts,
     action: Action,
+    effects: &mut ExecutionEffects,
 ) -> std::result::Result<(bool, Option<String>), (Error, Option<String>)> {
     match action {
         Action::Init { main_branch } => {
@@ -308,12 +417,28 @@ fn run_one_action(
             *ctx = RepoContext::inspect(&opts.start).map_err(|e| (e, None))?;
             Ok((true, None))
         }
+        Action::AddOriginRemote(url) => {
+            let git = ctx
+                .git
+                .as_ref()
+                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
+            let changed = remote::apply_add_origin(git, &url).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
         Action::SaveConfig => {
             let git = ctx
                 .git
                 .as_ref()
                 .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
             let changed = config::save(git, cfg).map_err(|e| (e, None))?;
+            Ok((changed, None))
+        }
+        Action::SetMachineName(name) => {
+            let git = ctx
+                .git
+                .as_ref()
+                .ok_or_else(|| (Error::new("not_a_repo", "找不到 git 仓库"), None))?;
+            let changed = remote::apply_machine_name(git, &name).map_err(|e| (e, None))?;
             Ok((changed, None))
         }
         Action::UninstallPlugin(plugin) => {
@@ -390,6 +515,11 @@ fn run_one_action(
                 on_event::clear_alarm(&git.data_dir, d, host_name);
             }
             Ok(res)
+        }
+        Action::InstallMulti { remote_name } => {
+            let (out, notices) = multi::install_multi(ctx, &remote_name)?;
+            effects.multi_notices.extend(notices);
+            Ok((out.changed, out.note))
         }
     }
 }

@@ -19,9 +19,17 @@ struct Cli {
     #[command(flatten)]
     global: Global,
 
-    /// 仓库角色：local（单机默认；client、server 多机同步现已停用）
+    /// 仓库角色（目前只有 local；多机同步请用 --remote <远端>）
     #[arg(long, value_enum)]
     role: Option<Role>,
+
+    /// 接上多机同步（可传 git 远端名如 origin，或远端地址 URL/路径/host:path）
+    #[arg(long, value_name = "远端", conflicts_with_all = ["check", "remove"])]
+    remote: Option<String>,
+
+    /// 设置本机机器名（写入本仓库 aigit.machineName；不给时沿用已有配置或默认主机名）
+    #[arg(long = "machine-name", value_name = "名", conflicts_with_all = ["check", "remove"])]
+    machine_name: Option<String>,
 
     /// 只装这些插件（逗号分隔或重复传入；与 --skip 互斥）
     #[arg(long, value_delimiter = ',', conflicts_with = "skip")]
@@ -150,6 +158,8 @@ fn dispatch(cli: &Cli) -> aigit_setup::Result<i32> {
             global: cli.global_scope,
             dry_run: cli.dry_run,
             main_branch: cli.main.clone(),
+            remote: cli.remote.clone(),
+            machine_name: cli.machine_name.clone(),
         },
         &mut emit,
     )?;

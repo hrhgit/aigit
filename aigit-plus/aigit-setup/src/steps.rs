@@ -108,6 +108,10 @@ pub struct RunReport {
     pub notices: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host_summary: Option<HostSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
 }
 
 impl RunReport {
@@ -127,6 +131,8 @@ impl RunReport {
             data: None,
             notices: Vec::new(),
             host_summary: None,
+            remote: None,
+            machine_name: None,
         }
     }
 

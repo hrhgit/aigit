@@ -13,14 +13,23 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 |---|---|---|
 | `local`（默认） | `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test` | 一台机器上多个工作目录 |
 
-多机同步现在停用（等在内核外面重做，见 `../plan.md`）：`--role client`、`--role server`
-以及 `--only`/`--skip upstream` 均明确拒绝（退出码非 0，错误码 `disabled`，提示“多机同步现在停用，等重做（docs/plan.md）”），
-不悄悄跳过，也不降级成 `local`。
+旧的多机方案（`aigit-upstream`）已停用：`--role client`、`--role server` 以及 `--only`/`--skip upstream`
+仍明确拒绝（退出码非 0，错误码 `disabled`），并提示改用 `aigit setup --remote <远端>`；
+不悄悄跳过，也不降级成单机。多机同步现由 `aigit-multi` 提供，通过 `--remote` 接入（见下节）。
 
-插件接口统一：所有插件均经 `aigit <插件> install`、`uninstall` 和 `status --json`
+插件接口统一：本机插件均经 `aigit <插件> install`、`uninstall` 和 `status --json`
 顶层的 `installed` 字段管理。可用 `--only <插件…>` 或 `--skip <插件…>`（逗号分隔或重复传入，
 两者互斥；可选 `agent`、`crosscheck`、`bigfile`、`mergedriver`、`test`、`web`）调整清单。
 选定的配置写入本仓库 `aigit-setup.*` git 配置；不再包含的旧托管插件自动卸载。
+
+## 多机同步与机器名
+
+传入 `--remote <远端>` 时，`aigit setup` 在装好中心、本机插件和宿主 hook 之后，最后一步通过命令和 JSON 调用 `aigit multi install <远端名>`，把“接上多机同步”并进一条命令（详看 `../multi/usage.md`）：
+
+- **远端名或地址**：`<远端>` 是本机已有的 git 远端名就直接用；是地址（URL、本地路径、`host:path`）时，若没有 `origin` 就执行 `git remote add origin <地址>` 再用 `origin`，若 `origin` 已存在且地址不同则立即停下说清（不覆盖）。
+- **机器名（`--machine-name <名>`）**：写入本仓库 `aigit.machineName`；不给时沿用已有配置，都没有时默认用主机名，并在输出里说明本机叫什么、怎么改。
+- **不降级与幂等**：机器上没装 `aigit-multi` 时在动手改仓库前立即停下报错，说明需用带 `--with-multi` 的安装包重装，绝不悄悄配成单机。已接上同一远端时重跑跳过；`--dry-run` 列出每一步（含 `git remote add`、写机器名、`aigit multi install`）且不改任何文件。
+- **`--check` 核对 `multi`**：仓库已接多机（配置了 `aigit-multi.remote` 或登记了 `multi`）时，`aigit setup --check` 一并核对 `aigit-multi` 的登记与版本，并将其纳入版本一致性检查；没接多机的单机仓库不列出也不报。
 
 ## Agent 宿主 hook 与新工作目录自动接入
 
@@ -66,9 +75,9 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 
 | 命令 | 做什么 |
 |---|---|
-| `aigit setup [--role local]` | 无中心先 `aigit init`，装本机插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；重跑幂等（`--role client`/`server` 现已停用并明确拒绝） |
-| `aigit setup --dry-run` | 只读预览计划与影响文件，前置条件不满足时标 `blocked` 并退出 1 |
-| `aigit setup --check` | 只读检查中心、插件、事件登记、各工作目录宿主 hook 与版本一致性 |
+| `aigit setup [--remote <远端>] [--machine-name <名>]` | 无中心先 `aigit init`，装本机插件、登记 `dir_connected`、写 `info/exclude` 并接宿主 hook；带 `--remote` 时最后接上多机同步；重跑幂等（旧的 `--role client`/`server` 已停用并提示改用 `--remote`） |
+| `aigit setup --dry-run [--remote <远端>]` | 只读预览计划与影响文件（含 `git remote add`、写机器名、`multi install`），前置条件不满足时标 `blocked` 并退出 1 |
+| `aigit setup --check` | 只读检查中心、插件（接了多机时含 `multi`）、事件登记、各工作目录宿主 hook 与版本一致性 |
 | `aigit setup --remove [--purge]` | 反序撤宿主 hook、`info/exclude`、`setup` 登记、插件与配置；`--purge` 才删中心 |
 | `aigit setup status [--json]` | 只读报告 `setup` 的 `installed`、`alarms`、`held` |
 | `aigit setup --version [--json]` | 打印版本号（`--json` 输出 `{"name","version","commit","dirty"}`） |
@@ -78,7 +87,7 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 **`--json` 固定字段**（只加不改）：
 
 - `setup` / `--dry-run` / `--remove`：`ok`、`mode`、`role`、`global`、`changed`、`plugins`、
-  `steps[]`、`failed_step`、`error`、`message`、`hint`、`notices`、`host_summary`。
+  `steps[]`、`failed_step`、`error`、`message`、`hint`、`notices`、`host_summary`（传 `--remote` / `--machine-name` 时另带 `remote`、`machine_name`）。
 - `--check`：`ok`、`mode`、`role`、`configured_role`、`global`、`center`、`plugins[]`、
   `hosts[]`（含 `dirs[]`、`missing_dirs[]`）、`versions`、`problems[]`、`dir_hook_registered`、
   `generated`（含 `ok`、`expected`、`missing`）、`host_summary`、`notices`。
@@ -110,4 +119,4 @@ agent 宿主的 README 装 hook。中间某一步失败（例如缺少插件程�
 `aigit-setup.generated`（自动记录本程序写入 `aigit.generated` 的条目）、
 `aigit-setup.dshProfiles`（`headless,web`）。
 
-集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`scale.rs`）。
+集成测试在 `aigit-plus/aigit-setup/tests/`（`setup.rs`、`multi.rs`、`hosts.rs`、`workdirs.rs`、`generated.rs`、`scale.rs`）。

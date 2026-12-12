@@ -4,15 +4,31 @@
 
 ## 上手：每件事一条命令
 
-装 aigit 时用带 `aigit-multi` 的包（`release/package.sh --with-multi`，支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后 `aigit multi ...` 即可直接用，升级和退回时随 `current` 一起切换。升级后同步程序下一轮自己换成新版本，不用手工停。
+装 aigit 时用带 `aigit-multi` 的包（`release/package.sh --with-multi`，支持 Linux、Windows 和 macOS，见 `../release.md`）；用 `install.sh` / `install.ps1` 装完后即可直接用，升级和退回时随 `current` 一起切换。升级后同步程序下一轮自己换成新版本，不用手工停。
+
+两台机器上手各一条命令（远端用 GitHub 私有仓库，或服务器上的空裸仓库，上面不装 aigit）：
+
+```sh
+# 远端建空裸仓库（须带 --initial-branch=main，否则默认 HEAD 指向 master）：
+git init --bare --initial-branch=main /srv/demo.git
+
+# 机器 1（已有 git 仓库和至少一个提交；不传 --machine-name 默认用主机名）：
+aigit setup --remote /srv/demo.git --machine-name laptop
+
+# 机器 2（克隆后一条命令配齐中心、插件、机器名与多机同步）：
+git clone /srv/demo.git demo && cd demo && aigit setup --remote origin --machine-name desktop
+```
+
+两台都通过 `aigit setup` 接入，本机插件（含 `aigit-mergedriver`）自动装成一致，合并规则指纹自然对齐。机器名存在本仓库 `aigit.machineName`（不传 `--machine-name` 时沿用已有配置或默认主机名），随时可用 `git config aigit.machineName <名字>` 修改（详见 `../core/names.md`）。
 
 | 要做的事 | 命令 | 状态 |
 |---|---|---|
+| 新仓库或新机器一条命令配好并接上远端 | `aigit setup --remote <远端或地址> [--machine-name <名>]` | 已做 |
 | 把一个已经在用 aigit 的仓库接上远端 | `aigit multi install <远端>` | 已做 |
 | 只共用主干，在做的内容不上远端 | `aigit multi install <远端> --main-only`（`plugins.md`） | 已做 |
 | 退出 | `aigit multi uninstall` | 已做 |
 | 放远端的地方 | 没有命令：GitHub 建私有仓库，或服务器上 `git init --bare --initial-branch=main`（不带的话 `HEAD` 指向 `master`，别的机器 `git clone` 下来是空的 `master`），上面不装 aigit | — |
-| 新机器加入 / 系统服务 / 通知程序 | `aigit setup --remote`、`install --service`、`aigit-multi wait` | 还没做 |
+| 系统服务 / 通知程序 | `install --service`、`aigit-multi wait` | 还没做 |
 
 `aigit multi install <远端>` 里的 `<远端>` 是 git 远端名（传 URL 且未配置该远端时报 `usage`）。按五步执行，报错均带步骤号并停在当步，不悄悄降级；重跑幂等补齐；`--dry-run` 不写任何引用或配置，JSON 带 `changed: false`：
 

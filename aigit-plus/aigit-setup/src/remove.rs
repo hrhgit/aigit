@@ -5,6 +5,7 @@ use crate::config::{self, Plugin, ResolvedConfig, Role, SavedConfig};
 use crate::exclude;
 use crate::generated;
 use crate::hosts::{self, HostInspection};
+use crate::multi;
 use crate::on_event;
 use crate::plugins;
 use crate::remove_hosts::add_host_remove_steps;
@@ -70,6 +71,12 @@ pub fn run_remove(opts: &RemoveOpts, emit: &mut dyn FnMut(&str)) -> Result<RunRe
     let mut report = RunReport::new(mode, resolved.role, opts.global, resolved.plugins.clone());
 
     let plan = build_remove_plan(&ctx, &saved, &resolved, opts, partial)?;
+
+    if !partial && multi::is_multi_configured(git)? {
+        report
+            .notices
+            .push("本仓库仍接有多机同步；如需退出多机请另行运行 aigit multi uninstall".into());
+    }
 
     if opts.dry_run {
         for p in plan {

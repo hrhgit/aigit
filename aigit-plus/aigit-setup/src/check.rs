@@ -5,6 +5,7 @@ use crate::Result;
 use crate::config::{self, Plugin, Role, SavedConfig};
 use crate::generated::{self, GeneratedCheck};
 use crate::hosts::{self, HostInspection, HostProbed};
+use crate::multi;
 use crate::notices::{self, HostSummary};
 use crate::on_event;
 use crate::parallel::map_parallel;
@@ -126,7 +127,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
     let setup_ver = own_setup_version();
 
     let (plugin_checks, plugin_versions, test_status) =
-        check_plugins(&ctx, &resolved, &mut problems)?;
+        check_plugins(&ctx, &resolved, center.initialized, &mut problems)?;
     if let Some(n) = notices::unconfigured_test_notice(test_status.as_ref(), ctx.project_dir()) {
         notices.push(n);
     }
@@ -173,6 +174,7 @@ pub fn run_check(opts: &CheckOpts) -> Result<CheckReport> {
 fn check_plugins(
     ctx: &RepoContext,
     resolved: &config::ResolvedConfig,
+    center_initialized: bool,
     problems: &mut Vec<String>,
 ) -> Result<(Vec<PluginCheck>, Vec<ProgramVersion>, Option<Value>)> {
     let probed: Vec<Result<(PluginInspection, ProgramVersion)>> =
@@ -181,8 +183,8 @@ fn check_plugins(
             let ver = probe_binary_version(plugin.program_name(), insp.path.as_deref());
             Ok((insp, ver))
         });
-    let mut plugin_checks = Vec::with_capacity(probed.len());
-    let mut plugin_versions = Vec::with_capacity(probed.len());
+    let mut plugin_checks = Vec::with_capacity(probed.len() + 1);
+    let mut plugin_versions = Vec::with_capacity(probed.len() + 1);
     let mut test_status: Option<Value> = None;
     for item in probed {
         let (insp, ver) = item?;
@@ -197,6 +199,17 @@ fn check_plugins(
         }
         plugin_versions.push(ver);
         plugin_checks.push(check);
+    }
+    if let Some((multi_check, multi_ver)) =
+        multi::check_multi_if_configured(ctx, center_initialized)?
+    {
+        if !multi_check.ok
+            && let Some(p) = &multi_check.problem
+        {
+            problems.push(format!("{}：{p}", multi_check.name));
+        }
+        plugin_versions.push(multi_ver);
+        plugin_checks.push(multi_check);
     }
     Ok((plugin_checks, plugin_versions, test_status))
 }

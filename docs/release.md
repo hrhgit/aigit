@@ -39,6 +39,8 @@
 
 ## 打包（`release/package.sh`）
 
+直接运行 `release/package.sh` 即可按目标平台自动执行 release 编译并打包，**不需要事先运行 `cargo build --release`**（`cargo build --release` 输出在 `target/release/`，而带 `--target` 的构建输出在 `target/<triple>/release/`，提前手编会白编一遍）。
+
 ```sh
 # 打包本机 Linux 版，默认输出到 ~/aigit-releases/<版本>/（默认不含 aigit-readfs、aigit-multi）
 release/package.sh --target x86_64-unknown-linux-gnu
@@ -63,7 +65,7 @@ release/package.sh --dry-run
 - **包内结构**：顶层目录 `aigit-<版本>-<目标>/` 下包含：
   - `bin/`：当前平台适用的全部可执行程序；
   - `hosts/`：照 `aigit-plus/aigit-agent/hosts/` 原样带上的各家宿主插件包（`agy/`、`claude/`、`codex/`、`dsh/`，含隐藏配置目录）；
-  - `RELEASE.txt`：版本号、提交号、目标平台、包含与排除的程序清单（含未带原因及 `--with-readfs` / `--with-multi` 说明）及安装提示。
+  - `RELEASE.txt`：版本号、提交号、目标平台、包含与排除的程序清单（含未带原因及 `--with-readfs` / `--with-multi` 说明）、安装命令（含指定安装目录参数）及装完后的下一步提示。
 
 各目标平台情况：
 

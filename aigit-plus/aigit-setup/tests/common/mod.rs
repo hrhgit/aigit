@@ -34,6 +34,12 @@ fn cached_real_bins() -> &'static Vec<(&'static str, PathBuf)> {
     })
 }
 
+/// 按需缓存编译好的 `aigit-multi` 路径（与 `aigit-setup` 同构建目录，照 `testing/build.rs`）。
+pub fn cached_multi_bin() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| build_bin(Path::new(SETUP_BIN), "aigit-multi", "aigit-multi"))
+}
+
 /// 源码仓库里的 `aigit-plus/aigit-agent/hosts` 目录。
 pub fn source_hosts_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -119,6 +125,11 @@ impl Env {
             .map(|(_, p)| p)
             .unwrap_or_else(|| panic!("unknown plugin {bin_name}"));
         link_bin(&self.repo.bin_dir, path, bin_name);
+    }
+
+    /// 按需链接真实 `aigit-multi` 程序到隔离 `bin/`。
+    pub fn link_multi(&self) {
+        link_bin(&self.repo.bin_dir, cached_multi_bin(), "aigit-multi");
     }
 
     pub fn remove_bin(&self, bin_name: &str) {
