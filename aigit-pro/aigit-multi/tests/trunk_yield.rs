@@ -94,8 +94,12 @@ fn scenario3_yield_rollback_converges_and_notifies_aigit_agent() {
     });
 
     // 确保乙合并进共有主干并让甲跟上，检查两台主干一致、保留甲内容与带 Aigit-Multi-Yield 的历史。
+    // 后台那一轮可能已经并完：这一轮就空转（不报两边关系），并没并上由下面比对主干来查。
     let rb2 = b.run_once_ok();
-    assert_eq!(rb2["trunk_relation"], "same", "{rb2}");
+    assert!(
+        rb2["noop"] == true || rb2["trunk_relation"] == "same",
+        "{rb2}"
+    );
     a.run_once_ok();
     let final_main = a.main_commit();
     assert_yield_history_and_contents(a, b, &cluster, &final_main, &beta_landing);
