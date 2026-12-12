@@ -381,6 +381,26 @@ pub fn file_stamp(path: &Path) -> Option<super::FileStamp> {
     })
 }
 
+pub fn stderr_is_file(path: &Path) -> bool {
+    let Some(target) = super::file_identity(path) else {
+        return false;
+    };
+    let handle = std::io::stderr().as_raw_handle();
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    let mut info = std::mem::MaybeUninit::<ByHandleFileInformation>::zeroed();
+    // SAFETY: `handle` is stderr's Win32 handle and `info` points to writable memory.
+    let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+    if ok == 0 {
+        return false;
+    }
+    let info = unsafe { info.assume_init() };
+    let idx = (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low);
+    let id = super::FileIdentity::new(u64::from(info.volume_serial_number), idx);
+    id == target
+}
+
 pub fn set_executable(_path: &Path) -> io::Result<()> {
     Ok(())
 }

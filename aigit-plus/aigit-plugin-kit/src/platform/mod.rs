@@ -9,10 +9,12 @@ mod imp;
 #[path = "windows.rs"]
 mod imp;
 
+mod exe;
 mod procs;
 mod run;
 mod space;
 
+pub use exe::{ExeStatus, ExeWatch, invoked_exe};
 pub use procs::{ProcessInfo, ProcessTable, is_wsl, list_processes, supports_process_table};
 pub use run::{TimedOutput, run_with_timeout};
 pub use space::{FileDiskInfo, FsSpace, file_disk_info, fs_space};
@@ -259,6 +261,11 @@ pub fn file_stamp(path: &Path) -> Option<FileStamp> {
 /// 读取 `path` 的稳定文件身份（不存在或不可访问时返回 `None`）。
 pub fn file_identity(path: &Path) -> Option<FileIdentity> {
     file_stamp(path).map(|s| s.id)
+}
+
+/// 当前进程的标准错误（stderr）是否正指向 `path` 同一个文件（用于避免日志重复写入）。
+pub fn stderr_is_file(path: &Path) -> bool {
+    imp::stderr_is_file(path)
 }
 
 /// 给脚本或程序文件加上可执行权限（Unix 在原有权限位上 `| 0o111`，Windows 无操作）。

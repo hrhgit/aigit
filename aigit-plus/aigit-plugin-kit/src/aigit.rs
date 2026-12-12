@@ -47,15 +47,33 @@ pub fn set_default_exe(path: impl Into<OsString>) {
     let _ = DEFAULT_EXE.set(path.into());
 }
 
-/// 叫起我们的那个 aigit（优先读 `AIGIT_EXE`；未设时取进程内登记的默认路径，再没有才用 PATH 上的）。
+/// 叫起我们的那个 aigit：优先读 `AIGIT_EXE`（由 aigit 调插件时注入）；未设时取进程内登记的
+/// 默认路径；再看当前程序同目录下的 `aigit`（如安装包 `bin/`）；都没有才查 `PATH`。
 pub fn exe() -> OsString {
-    match std::env::var_os("AIGIT_EXE") {
-        Some(v) if !v.is_empty() => v,
-        _ => DEFAULT_EXE
-            .get()
-            .cloned()
-            .unwrap_or_else(|| OsString::from("aigit")),
+    if let Some(v) = std::env::var_os("AIGIT_EXE")
+        && !v.is_empty()
+    {
+        return v;
     }
+    if let Some(v) = DEFAULT_EXE.get() {
+        return v.clone();
+    }
+    if let Some(sibling) = sibling_aigit() {
+        return sibling.into_os_string();
+    }
+    OsString::from("aigit")
+}
+
+fn sibling_aigit() -> Option<std::path::PathBuf> {
+    if let Ok(invoked) = crate::platform::invoked_exe()
+        && let Some(dir) = invoked.parent()
+        && let Some(found) = crate::platform::find_in_dir(dir, "aigit")
+    {
+        return Some(found);
+    }
+    let real = std::env::current_exe().ok()?;
+    let dir = real.parent()?;
+    crate::platform::find_in_dir(dir, "aigit")
 }
 
 /// 在 `cwd` 里准备一条 aigit 命令，允许指定可执行路径（`None` 时走 `exe()`）；

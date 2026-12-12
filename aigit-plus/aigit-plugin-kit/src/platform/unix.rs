@@ -143,6 +143,20 @@ pub fn file_stamp(path: &Path) -> Option<super::FileStamp> {
     })
 }
 
+pub fn stderr_is_file(path: &Path) -> bool {
+    let Some(target) = super::file_identity(path) else {
+        return false;
+    };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `STDERR_FILENO` is fd 2 and `st` points to valid writable storage.
+    if unsafe { libc::fstat(libc::STDERR_FILENO, &mut st) } != 0 {
+        return false;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let id = super::FileIdentity::new(st.st_dev as u64, st.st_ino as u64);
+    id == target
+}
+
 pub fn set_executable(path: &Path) -> io::Result<()> {
     let mode = std::fs::metadata(path)?.permissions().mode();
     std::fs::set_permissions(path, Permissions::from_mode(mode | 0o111))
