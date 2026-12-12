@@ -405,9 +405,18 @@ pub(crate) fn newer_live_landing(
     row(db, sql, params![change, seq])
 }
 
+/// SQL condition on `tl`: the landing was made on this machine (its
+/// `Aigit-Machine` is this center's). Each machine lands only its own
+/// changes, so such a landing was live on this main before anything undid it.
+const LANDED_HERE: &str = "tl.machine_id=(SELECT value FROM meta WHERE key='machine')";
+
 /// Known landings of the selected changes in trunk order, reverted ones
-/// included. A landing reverted in the step it arrived in was never live on
-/// any main a reader saw, and is left out.
+/// included. A landing reverted in the step it arrived in was never live on a
+/// main this center held, and is left out, unless it was landed here
+/// (`LANDED_HERE`): a landing made here, undone here, then carried under a
+/// shared-trunk merge sits in its revert's step once the steps are counted
+/// again, yet readers here saw it live. Both rules read only trunk history and
+/// this center's own machine id, so a rebuilt center lists the same.
 pub(crate) fn batch_change_landings(
     db: &Connection,
     change_ids: &[&str],
@@ -420,7 +429,8 @@ pub(crate) fn batch_change_landings(
                     tl.name, tl.email, tl.machine, tl.machine_id, tl.agent, v.head
              FROM trunk_landings tl
              JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.change_id IN ({marks}) AND tl.reverted_step IS NOT tl.step_no
+             WHERE tl.change_id IN ({marks})
+               AND (tl.reverted_step IS NOT tl.step_no OR {LANDED_HERE})
              ORDER BY tl.change_id, tl.step_no, tl.batch_ord"
         );
         let mut stmt = db.prepare(&sql)?;

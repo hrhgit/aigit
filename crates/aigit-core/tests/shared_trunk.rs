@@ -46,8 +46,21 @@ fn publish_ver(
     content: &str,
     title: &str,
 ) -> String {
+    publish_ver_with(store, repo, change, base, (file, content), title, "")
+}
+
+/// `publish_ver` with extra trailer lines (each ending in `\n`) after `Aigit-Change`.
+fn publish_ver_with(
+    store: &Store,
+    repo: &Repo,
+    change: &str,
+    base: &str,
+    (file, content): (&str, &str),
+    title: &str,
+    trailers: &str,
+) -> String {
     let tree = tree_with(repo, base, &[(file, content)]);
-    let msg = format!("{title}\n\nAigit-Change: {change}\n");
+    let msg = format!("{title}\n\nAigit-Change: {change}\n{trailers}");
     let commit = store
         .git
         .commit_tree(&tree, &[base], &msg, &store.git.ident(), 1_700_000_000)
@@ -271,6 +284,105 @@ fn side_branch_merge_keeps_landings_verdict_targets_and_effective_base() {
         json!({"op": "merge", "change": ch_a, "tree": va2_tree, "base": base}),
     );
     assert_eq!(m_res["conflicts"], json!([]), "{m_res}");
+}
+
+fn listed_landings(store: &Store, ch: &str) -> Vec<(String, Value)> {
+    let view = req(
+        store,
+        json!({"op": "changes", "ids": [ch], "with": ["landings"]}),
+    );
+    view["changes"][0]["landings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| {
+            (
+                l["main_commit"].as_str().unwrap().to_string(),
+                l["reverted"].clone(),
+            )
+        })
+        .collect()
+}
+
+// B lands its own change, rolls it back (yielding to A), then takes a shared
+// merge whose first parent is A's trunk: B's landing and its rollback now sit
+// in one step. B landed it (its `Aigit-Machine`), so B had it live and keeps
+// listing it as reverted; A never had it live, so A leaves it out.
+#[test]
+fn own_landing_rolled_back_then_merged_stays_listed_where_it_was_live() {
+    let (a_repo, a_store, b_repo, b_store, base) = init_pair("core-yield");
+    let ch_a = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
+    let ch_b = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
+    let va = publish_ver(&a_store, &a_repo, ch_a, &base, "x.txt", "from-a\n", "a");
+    req(
+        &a_store,
+        json!({"op": "enqueue", "change": ch_a, "version": va}),
+    );
+    let l_a = a_store.git.ref_commit(MAIN).unwrap().unwrap();
+
+    let b_machine = req(&b_store, json!({"op": "main", "on_disk": true}))["machine"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let vb = publish_ver_with(
+        &b_store,
+        &b_repo,
+        ch_b,
+        &base,
+        ("x.txt", "from-b\n"),
+        "b",
+        &format!("Aigit-Machine: {b_machine} b-box\n"),
+    );
+    req(
+        &b_store,
+        json!({"op": "enqueue", "change": ch_b, "version": vb}),
+    );
+    let l_b = b_store.git.ref_commit(MAIN).unwrap().unwrap();
+    let yielded = req(
+        &b_store,
+        json!({"op": "enqueue", "to": base, "expect": {"main": l_b}, "message": "yield"}),
+    );
+    assert_eq!(yielded["state"], "landed", "{yielded}");
+    let r_b = b_store.git.ref_commit(MAIN).unwrap().unwrap();
+    assert_eq!(listed_landings(&b_store, ch_b), [(l_b.clone(), json!(r_b))]);
+
+    fetch_ref(&b_repo, &a_repo, MAIN, "refs/remotes/a/main");
+    let m = b_store
+        .git
+        .commit_tree(
+            &b_store.git.tree_of(&l_a).unwrap(),
+            &[&l_a, &r_b],
+            "merge after yield",
+            &b_store.git.ident(),
+            1_700_000_300,
+        )
+        .unwrap();
+    req(
+        &b_store,
+        json!({"op": "advance", "commit": m, "shared": true}),
+    );
+    assert_eq!(
+        listed_landings(&b_store, ch_b),
+        [(l_b.clone(), json!(r_b))],
+        "B had l_b live before the merge counted it in r_b's step"
+    );
+
+    fetch_ref(&a_repo, &b_repo, MAIN, "refs/remotes/b/main");
+    fetch_ref(
+        &a_repo,
+        &b_repo,
+        &format!("refs/aigit/v/{vb}"),
+        "refs/remotes/b/vb",
+    );
+    req(
+        &a_store,
+        json!({"op": "publish", "change": ch_b, "commit": vb}),
+    );
+    req(
+        &a_store,
+        json!({"op": "advance", "commit": m, "shared": true}),
+    );
+    assert_eq!(listed_landings(&a_store, ch_b), []);
 }
 
 #[test]

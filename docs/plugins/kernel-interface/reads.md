@@ -69,7 +69,7 @@
 | `version_count` / `conflict_count` / `landing_count` | 总是 | i64：总版本数、当前冲突数、未撤回落地数 |
 | `versions` | `with` 含 `versions` | 全部版本对象数组（按 `seq` 升序，每项 11 键同 `latest`） |
 | `conflicts` | `with` 含 `conflicts` | 当前冲突数组。与主干冲突 5 键：`with: null`、`with_who: null`、`paths`、`since`（i64）、`opened_seq: null`；与另一改动冲突 8 键：另含 `title`、`name`、`who`（与 `with_who` 同为对方作者），`with` 为对方改动号、`opened_seq` 为对方 `opened` 序号 |
-| `landings` | `with` 含 `landings` | 本机已有版本且曾经生效的落地，每个提交一条，按主干位置升序；待认版本的落地和同一第一父步内落了又撤的不列。每条带 `version`、`main_commit`、`live`、`reverted`（撤回提交或 `null`）、`who`、`head`。 |
+| `landings` | `with` 含 `landings` | 本机已有版本且曾经生效的落地，每个提交一条，按主干位置升序；待认版本的落地和同一第一父步内落了又撤的不列，但本机落的（落地提交的 `Aigit-Machine` 是本机）照列：它在本机主干上生效过，比如本机落了又让路退回、之后被共有主干的合并带进同一步。每条带 `version`、`main_commit`、`live`、`reverted`（撤回提交或 `null`）、`who`、`head`。 |
 | `queue` | `with` 含 `queue` | 最近一条 `land` 条目的 20 键对象（同 `queue` 单条）或 `null` |
 | `dir` | `with` 含 `dir` | 工作目录对象或 `null`。`machine`/`path`/`git_dir`/`id` 四个均为空时返回 `null`，否则省略为空的键，始终含 `attached`（bool；关闭后及撤回重开未再发版时为 `false`）；`gone` 由命令行层 `aigit request` 补上 |
 

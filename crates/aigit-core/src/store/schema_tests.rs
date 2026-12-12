@@ -254,7 +254,9 @@ fn trunk_landings_query_plans_avoid_table_scans() {
                 "SELECT tl.change_id, tl.version, tl.main_commit, tl.reverted_by, v.head
              FROM trunk_landings tl
              JOIN versions v ON v.commit_sha=tl.version AND v.change_id=tl.change_id
-             WHERE tl.change_id IN ('c1', 'c2') AND tl.reverted_step IS NOT tl.step_no
+             WHERE tl.change_id IN ('c1', 'c2')
+               AND (tl.reverted_step IS NOT tl.step_no
+                    OR tl.machine_id=(SELECT value FROM meta WHERE key='machine'))
              ORDER BY tl.change_id, tl.step_no, tl.batch_ord",
                 "trunk_landings_change",
             ),
