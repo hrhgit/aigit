@@ -251,6 +251,20 @@ function Push-History {
     Write-History $Root ($existing + $Ver)
 }
 
+# 删掉不再用的版本目录。新版本此时已经放好，删不掉（多半是还在跑的 aigit-multi 同步程序占着它的 exe）
+# 不算安装失败：留着，下次安装再删，并告诉用户哪个程序还在跑旧版本。
+function Remove-OldBackup {
+    param([string]$Dir)
+    try {
+        Remove-Item -LiteralPath $Dir -Recurse -Force -ErrorAction Stop
+    } catch {
+        # 进程记的是启动时的路径（常经 current 联接），所以按整个安装目录找。
+        $busy = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($InstallDir, [StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { "$($_.ProcessName)（PID $($_.Id)）" })
+        $who = if ($busy.Count -gt 0) { "，还在跑旧程序：" + ($busy -join "、") } else { "" }
+        Write-Warning "旧文件被占用，暂时留在 $Dir$who。新版本已装好；这些程序退出后旧文件会在下次安装时清掉。"
+    }
+}
+
 function Prune-OldVersions {
     param([string]$Root, [string]$CurrentVer)
     $ordered = New-Object System.Collections.Generic.List[string]
@@ -266,7 +280,13 @@ function Prune-OldVersions {
     for ($i = $Keep; $i -lt $ordered.Count; $i++) {
         $oldDir = Join-Path $Root $ordered[$i]
         if ($DryRun) { Write-Host "[dry-run] 将清理旧版本：$oldDir（保留最近 $Keep 个版本）" }
-        else { Write-Host "清理旧版本：$oldDir（保留最近 $Keep 个版本）"; Remove-Item -LiteralPath $oldDir -Recurse -Force }
+        else { Write-Host "清理旧版本：$oldDir（保留最近 $Keep 个版本）"; Remove-OldBackup $oldDir }
+    }
+    # 上次因文件被占用没删掉的同版本备份，这次顺手再删一遍。
+    if (-not $DryRun -and (Test-Path -LiteralPath $Root)) {
+        Get-ChildItem -LiteralPath $Root -Directory -Force | Where-Object { $_.Name -like ".old-*" } | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
     if (-not $DryRun) {
         $kept = @(Read-History $Root | Where-Object { Test-InstalledVersion $Root $_ })
@@ -557,15 +577,20 @@ try {
     if (Test-Path -LiteralPath $destDir) {
         if ($Force) {
             $backup = Join-Path $InstallDir (".old-$finalVer-$PID")
-            Move-Item -LiteralPath $destDir -Destination $backup -Force
             try {
-                Move-Item -LiteralPath $extractedRoot -Destination $destDir -Force
-                if ($cur -eq $finalVer) { $removedBins = @(Get-RemovedBins (Join-Path $backup "bin") (Join-Path $destDir "bin")) }
-                Remove-Item -LiteralPath $backup -Recurse -Force
+                Move-Item -LiteralPath $destDir -Destination $backup -Force -ErrorAction Stop
             } catch {
-                try { Move-Item -LiteralPath $backup -Destination $destDir -Force } catch {}
+                Fail-Step "写入版本目录" "无法挪开已装的 $destDir：$($_.Exception.Message)" "检查目录权限与文件占用"
+            }
+            try {
+                Move-Item -LiteralPath $extractedRoot -Destination $destDir -Force -ErrorAction Stop
+            } catch {
+                # 新目录没放进去，$destDir 不存在：把旧的原样挪回来。
+                try { Move-Item -LiteralPath $backup -Destination $destDir -Force -ErrorAction Stop } catch {}
                 Fail-Step "写入版本目录" "无法将解压结果移到 $destDir：$($_.Exception.Message)" "检查目录权限与文件占用"
             }
+            if ($cur -eq $finalVer) { $removedBins = @(Get-RemovedBins (Join-Path $backup "bin") (Join-Path $destDir "bin")) }
+            Remove-OldBackup $backup
         } else {
             Write-Host "版本 $finalVer 目录已存在，直接切换过去。"
         }
